@@ -1,0 +1,44 @@
+<script>
+addEventListener("message", (event) => {
+    if (event.data.setName !== undefined) {
+        window.name = event.data.setName;
+        parent.postMessage("sent", "*");
+        return;
+    }
+
+    if (event.data.query == "print") {
+        parent.postMessage({ print: matchMedia("print").matches }, "*");
+        return;
+    }
+
+    if (event.data.query == "parentLength") {
+        parent.postMessage({ parentLength: parent.length }, "*");
+        return;
+    }
+
+    if (event.data.createFrame) {
+        document.body.appendChild(document.createElement("iframe"));
+        parent.postMessage("created", "*");
+        return;
+    }
+
+    if (event.data.query == "opener") {
+        parent.postMessage({ openerIsParent: window.opener === parent }, "*");
+        return;
+    }
+
+    if (event.data.disownOpener) {
+        window.opener = null;
+        parent.postMessage("disowned", "*");
+        return;
+    }
+
+    const destinationID = event.data.destinationID !== undefined ? event.data.destinationID : IPC.pageID;
+    IPC.sendMessage("UI", destinationID, IPC.messages[event.data.name].name, event.data.args);
+    parent.postMessage("sent", "*");
+});
+
+onload = () => {
+    parent.postMessage({ loaded: window.IPC ? IPC.frameID[0].toString() : "" }, "*");
+};
+</script>

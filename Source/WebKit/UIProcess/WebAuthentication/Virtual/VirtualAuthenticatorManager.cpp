@@ -29,6 +29,7 @@
 #if ENABLE(WEB_AUTHN)
 
 #include <VirtualService.h>
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/UUID.h>
 
@@ -47,7 +48,7 @@ VirtualAuthenticatorManager::VirtualAuthenticatorManager() = default;
 
 String VirtualAuthenticatorManager::createAuthenticator(const VirtualAuthenticatorConfiguration& config)
 {
-    auto id = createVersion4UUIDString();
+    String id = createVersion4UUIDString();
     m_virtualAuthenticators.set(id, makeUniqueRef<VirtualAuthenticatorConfiguration>(config));
     Vector<VirtualCredential> credentials;
     m_credentialsByAuthenticator.set(id, WTF::move(credentials));
@@ -68,8 +69,9 @@ void VirtualAuthenticatorManager::addCredential(const String& authenticatorId, V
 Vector<VirtualCredential> VirtualAuthenticatorManager::credentialsMatchingList(const String& authenticatorId, const String& rpId, const Vector<Vector<uint8_t>>& credentialIds)
 {
     Vector<VirtualCredential> matching;
-    auto it = m_credentialsByAuthenticator.find(authenticatorId);
-    for (auto& credential : it->value) {
+    Borrow credentialsByAuthenticator { m_credentialsByAuthenticator };
+    auto it = credentialsByAuthenticator->find(authenticatorId);
+    for (auto& credential : borrow(it->value)) {
         if (credential.rpId == rpId && ((credentialIds.isEmpty() && credential.isResidentCredential) || credentialIds.contains(credential.credentialId)))
             matching.append(credential);
     }
@@ -79,8 +81,9 @@ Vector<VirtualCredential> VirtualAuthenticatorManager::credentialsMatchingList(c
 Ref<AuthenticatorTransportService> VirtualAuthenticatorManager::createService(WebCore::AuthenticatorTransport transport, AuthenticatorTransportServiceObserver& observer) const
 {
     Vector<std::pair<String, VirtualAuthenticatorConfiguration>> configs;
-    for (auto& id : m_virtualAuthenticators.keys()) {
-        auto config = m_virtualAuthenticators.get(id);
+    Borrow virtualAuthenticators { m_virtualAuthenticators };
+    for (auto& id : virtualAuthenticators.keys()) {
+        auto config = virtualAuthenticators->get(id);
         if (config->transport == transport)
             configs.append(std::pair { id, *config });
     }
@@ -100,7 +103,7 @@ void VirtualAuthenticatorManager::runPanel()
 
 void VirtualAuthenticatorManager::selectAssertionResponse(Vector<Ref<WebCore::AuthenticatorAssertionResponse>>&& responses, WebAuthenticationSource source, CompletionHandler<void(WebCore::AuthenticatorAssertionResponse*)>&& completionHandler)
 {
-    completionHandler(responses[0].ptr());
+    completionHandler(protect(responses[0]).ptr());
 }
 
 void VirtualAuthenticatorManager::decidePolicyForLocalAuthenticator(CompletionHandler<void(LocalAuthenticatorPolicy)>&& completionHandler)

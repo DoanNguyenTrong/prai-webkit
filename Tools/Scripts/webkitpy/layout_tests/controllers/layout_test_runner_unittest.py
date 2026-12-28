@@ -27,7 +27,9 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import errno
 import unittest
+from unittest import mock
 
 from webkitpy.common.host_mock import MockHost
 from webkitpy.common.system.systemhost_mock import MockSystemHost
@@ -36,12 +38,15 @@ from webkitpy.layout_tests.controllers.layout_test_runner import (
     LayoutTestRunner,
     Sharder,
     TestRunInterruptedException,
+    Worker,
 )
 from webkitpy.layout_tests.models import test_expectations, test_failures
 from webkitpy.layout_tests.models.test import Test
 from webkitpy.layout_tests.models.test_input import TestInput
 from webkitpy.layout_tests.models.test_results import TestResult
 from webkitpy.layout_tests.models.test_run_results import TestRunResults
+from webkitpy.layout_tests.servers.server_lock_unittest import FakeServerLocks, busy
+from webkitpy.port.driver import DriverPostTestOutput
 from webkitpy.port.test import TestPort
 
 TestExpectations = test_expectations.TestExpectations
@@ -50,6 +55,9 @@ TestExpectations = test_expectations.TestExpectations
 class FakePrinter(object):
     num_started = 0
     num_tests = 0
+
+    def begin_tests(self, num_tests, retrying):
+        pass
 
     def print_expected(self, run_results, get_tests_with_result_type):
         pass
@@ -268,6 +276,171 @@ class LayoutTestRunnerTests(unittest.TestCase):
         self.assertEqual(self.web_platform_test_server_stopped, False)
 
 
+class FakeDriverWithSavedWorldLeaks(object):
+    def __init__(self, world_leaks_dict):
+        self.saved_post_test_output = DriverPostTestOutput(world_leaks_dict)
+        self.stopped = False
+
+    def take_saved_post_test_output(self):
+        saved_post_test_output, self.saved_post_test_output = self.saved_post_test_output, None
+        return saved_post_test_output
+
+    def do_post_tests_work(self):
+        return self.take_saved_post_test_output()
+
+    def stop(self):
+        self.stopped = True
+
+
+class WorkerTests(unittest.TestCase):
+    def _worker(self):
+        port = MockHost().port_factory.get('test-mac-snowleopard')
+        return Worker(port, port.results_directory())
+
+    def test_post_tests_work_reports_world_leaks_saved_by_a_driver_killed_after_a_timeout(self):
+        worker = self._worker()
+        driver = FakeDriverWithSavedWorldLeaks({'fast/harness/zero.html': ['about:blank']})
+        worker._driver = driver
+        worker._clean_up_after_test(TestInput(Test('fast/harness/first.html'), 6000), TestResult('fast/harness/first.html', failures=[test_failures.FailureTimeout()]))
+        self.assertIsNone(worker._driver)
+        self.assertTrue(driver.stopped)
+
+        results = worker._do_post_tests_work(worker._driver)
+        self.assertEqual([(result.test_name, type(result.failures[0])) for result in results], [('fast/harness/zero.html', test_failures.FailureDocumentLeak)])
+        self.assertEqual(worker._do_post_tests_work(worker._driver), [])
+
+    def test_post_tests_work_reports_world_leaks_of_killed_and_current_drivers(self):
+        worker = self._worker()
+        worker._driver = FakeDriverWithSavedWorldLeaks({'fast/harness/zero.html': ['about:blank']})
+        worker._kill_driver()
+        worker._driver = FakeDriverWithSavedWorldLeaks({'fast/harness/second.html': ['about:srcdoc']})
+
+        results = worker._do_post_tests_work(worker._driver)
+        self.assertEqual(sorted(result.test_name for result in results), ['fast/harness/second.html', 'fast/harness/zero.html'])
+
+
+class LayoutTestRunnerServerLockTests(unittest.TestCase):
+    def _runner(self, failures=None, always_busy=(), http_already_running=False, websocket_already_running=False, wpt_already_running=False,
+                needs_http=False, needs_websockets=False, needs_wpt=False):
+        self.events = []
+        self.locks = FakeServerLocks(self.events, failures=failures, always_busy=always_busy)
+
+        host = MockHost()
+        host.make_file_lock = self.locks.make_file_lock
+        port = host.port_factory.get('test-mac-leopard')
+        port.is_http_server_running = lambda: http_already_running
+        port.is_websocket_server_running = lambda: websocket_already_running
+        port.is_wpt_server_running = lambda: wpt_already_running
+        for name, label in (('http_server', 'http'), ('websocket_server', 'websocket'), ('web_platform_test_server', 'wpt')):
+            setattr(port, 'start_' + name, lambda *args, label=label, **kwargs: self.events.append('start ' + label))
+            setattr(port, 'stop_' + name, lambda label=label: self.events.append('stop ' + label))
+
+        options = run_webkit_tests.parse_args(['--platform', 'test-mac-leopard'])[0]
+        runner = LayoutTestRunner(options, port, FakePrinter(), port.results_directory())
+        runner._needs_http = needs_http
+        runner._needs_websockets = needs_websockets
+        runner._needs_web_platform_test_server = needs_wpt
+        return runner
+
+    def test_http_lock_spans_server_lifetime(self):
+        runner = self._runner(needs_http=True)
+        runner.start_servers()
+        self.assertEqual(self.events, ['acquire http', 'start http'])
+
+        runner.stop_servers()
+        self.assertEqual(self.events, ['acquire http', 'start http', 'stop http', 'release http'])
+
+    def test_wpt_run_takes_only_the_wpt_lock(self):
+        runner = self._runner(needs_wpt=True)
+        runner.start_servers()
+        runner.stop_servers()
+        self.assertEqual(self.events, ['acquire wpt', 'start wpt', 'stop wpt', 'release wpt'])
+        self.assertEqual([path for path, _ in self.locks.requests], ['/tmp/WebKit/layout-test-wpt-servers.lock'])
+
+    def test_websocket_server_shares_the_http_lock(self):
+        runner = self._runner(needs_websockets=True)
+        runner.start_servers()
+        runner.stop_servers()
+        self.assertEqual(self.events, ['acquire http', 'start websocket', 'stop websocket', 'release http'])
+
+    def test_both_locks_are_taken_http_first_and_released_wpt_first(self):
+        runner = self._runner(needs_http=True, needs_wpt=True)
+        runner.start_servers()
+        self.assertEqual(self.events, ['acquire http', 'acquire wpt', 'start http', 'start wpt'])
+        runner.stop_servers()
+        self.assertEqual(self.events[4:], ['stop http', 'stop wpt', 'release wpt', 'release http'])
+
+    def test_wpt_run_does_not_wait_for_an_http_run(self):
+        runner = self._runner(always_busy=('http',), needs_wpt=True)
+        with mock.patch('time.sleep') as sleep:
+            runner.start_servers()
+        sleep.assert_not_called()
+        self.assertEqual(self.events, ['acquire wpt', 'start wpt'])
+
+    def test_waits_while_another_run_holds_the_lock(self):
+        runner = self._runner(failures={'http': [busy(), busy()]}, needs_http=True)
+        with mock.patch('time.sleep') as sleep:
+            runner.start_servers()
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(self.events, ['busy http', 'busy http', 'acquire http', 'start http'])
+
+    def test_lock_released_when_the_servers_are_already_running(self):
+        runner = self._runner(http_already_running=True, needs_http=True)
+        runner.start_servers()
+        self.assertEqual(self.events, ['acquire http', 'release http'])
+
+    def test_each_lock_is_released_on_its_own_when_its_servers_are_already_running(self):
+        runner = self._runner(wpt_already_running=True, needs_http=True, needs_wpt=True)
+        runner.start_servers()
+        self.assertEqual(self.events, ['acquire http', 'acquire wpt', 'start http', 'release wpt'])
+
+    def test_every_server_is_stopped_and_the_locks_released_when_stopping_one_fails(self):
+        runner = self._runner(needs_http=True, needs_wpt=True)
+        runner.start_servers()
+
+        def failing_stop():
+            raise RuntimeError('Failed to stop httpd')
+
+        runner._port.stop_http_server = failing_stop
+        self.assertRaises(RuntimeError, runner.stop_servers)
+        self.assertEqual(self.events[4:], ['stop wpt', 'release wpt', 'release http'])
+
+        runner.stop_servers()
+        self.assertEqual(self.events[4:], ['stop wpt', 'release wpt', 'release http'])
+
+    def test_servers_already_started_are_stopped_when_a_later_one_fails_to_start(self):
+        runner = self._runner(needs_http=True, needs_wpt=True)
+
+        def failing_start(*args, **kwargs):
+            raise RuntimeError('Failed to start the WPT server')
+
+        runner._port.start_web_platform_test_server = failing_start
+        self.assertRaises(RuntimeError, runner.start_servers)
+        self.assertEqual(self.events, ['acquire http', 'acquire wpt', 'start http', 'stop http', 'release wpt', 'release http'])
+
+    def test_locks_are_released_when_interrupted_while_waiting_for_the_second_lock(self):
+        runner = self._runner(failures={'wpt': [KeyboardInterrupt()]}, needs_http=True, needs_wpt=True)
+        self.assertRaises(KeyboardInterrupt, runner.start_servers)
+        self.assertEqual(self.events, ['acquire http', 'busy wpt', 'release http'])
+
+    def test_no_lock_when_no_server_is_needed(self):
+        runner = self._runner()
+        runner.start_servers()
+        runner.stop_servers()
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.locks.requests, [])
+
+    def test_starts_servers_when_the_lock_cannot_be_taken(self):
+        runner = self._runner(failures={'http': [OSError(errno.ENOENT, 'No such file or directory')]}, needs_http=True)
+        with mock.patch('time.sleep') as sleep:
+            runner.start_servers()
+        sleep.assert_not_called()
+        self.assertEqual(self.events, ['busy http', 'start http'])
+
+        runner.stop_servers()
+        self.assertEqual(self.events, ['busy http', 'start http', 'stop http'])
+
+
 class SharderTests(unittest.TestCase):
 
     test_list = [
@@ -290,6 +463,29 @@ class SharderTests(unittest.TestCase):
         self.sharder = Sharder(port.split_test)
         test_list = test_list or self.test_list
         return self.sharder.shard_tests([self.get_test_input(test) for test in test_list], num_workers, fully_parallel)
+
+    def test_sort_by_duration(self):
+        shards = self.get_shards(num_workers=2, fully_parallel=False)
+        test_times = {
+            'animations/keyframes.html': 1.0,
+            'dom/html/level2/html/HTMLAnchorElement03.html': 30.0,
+            'fast/css/display-none-inline-style-change-crash.html': 5.0,
+            'http/tests/security/view-source-no-refresh.html': 0.1,
+        }
+        self.assertEqual([shard.name for shard in self.sharder.sort_by_duration(shards, test_times)], [
+            'dom/html/level2/html',
+            'http/tests/websocket/tests',
+            'http/tests/xmlhttprequest',
+            'ietestcenter/Javascript',
+            'fast/css',
+            'animations',
+            'http/tests/security',
+        ])
+
+    def test_sort_by_duration_without_test_times(self):
+        shards = self.get_shards(num_workers=2, fully_parallel=False)
+        for test_times in (None, {}):
+            self.assertEqual(self.sharder.sort_by_duration(shards, test_times), shards)
 
     def assert_shards(self, actual_shards, expected_shard_names):
         self.assertEqual(len(actual_shards), len(expected_shard_names))

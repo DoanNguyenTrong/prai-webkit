@@ -34,8 +34,7 @@
 #include <wtf/PriorityQueue.h>
 #include <wtf/unicode/CharacterNames.h>
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
 // Ideally, the act of balancing inline content will use the same number of lines as if the inline content
 // was laid out via `text-wrap: wrap`. However, adhering to this ideal is expensive (quadratic in the number
@@ -47,54 +46,51 @@ static const size_t maximumLinesToBalanceWithLineRequirement { 12 };
 // Define the penalty associated with show text wider/narrower than ideal bounds.
 // Separating stretchability and shrinkability allows us to weight under/over
 // filling the ideal bounds differently.
-static const InlineLayoutUnit textWrapPrettyStretchability = 15;
-static const InlineLayoutUnit textWrapPrettyShrinkability = 15;
+static const InlineLayoutUnit textWrapStretchability = 15;
+static const InlineLayoutUnit textWrapShrinkability = 15;
 
-// Defines the maximum shrink/stretch factor allowed for text-wrap-pretty.
-static const float textWrapPrettyMaxStretch = 3;
-static const float textWrapPrettyMaxShrink = 3;
+// Defines the maximum shrink factor allowed for text-wrap-pretty, whose lines are never wider than the ideal line width.
+static const float textWrapPrettyMaxShrink = 6;
 
 // We would like 2 or more items on the last line for text-wrap-style:pretty to avoid orphans.
 static const size_t lastLinePreferredInlineItemCount = 2;
 
-static size_t NODELETE lastLineBreakingPointOffset()
+NODELETE static size_t lastLineBreakingPointOffset()
 {
     return 2 * lastLinePreferredInlineItemCount + 1;
 }
 
-// Use auto layout if ideal line width is too short relative to the largest inline item.
+// Use auto layout if the available width is too short relative to the largest inline item.
 // In these situations, text-wrap-pretty does very little of note other than take up time.
-static bool NODELETE validIdealLineWidth(InlineLayoutUnit maxItemWidth, InlineLayoutUnit idealLineWidth, InlineLayoutUnit maxTextIndent)
+NODELETE static bool canFitLargestInlineItem(InlineLayoutUnit maxItemWidth, InlineLayoutUnit availableWidth, InlineLayoutUnit maxTextIndent)
 {
-    return idealLineWidth >= maxItemWidth + maxTextIndent;
+    return availableWidth >= maxItemWidth + maxTextIndent;
 }
 
-static bool NODELETE validLineWidthPretty(InlineLayoutUnit candidateLineWidth, InlineLayoutUnit idealLineWidth)
+NODELETE static bool validLineWidthPretty(InlineLayoutUnit candidateLineWidth, InlineLayoutUnit idealLineWidth)
 {
-    auto difference = candidateLineWidth - idealLineWidth;
-    if (difference > 0)
-        return difference <= textWrapPrettyStretchability * textWrapPrettyMaxStretch;
-    return abs(difference) <= textWrapPrettyShrinkability * textWrapPrettyMaxShrink;
+    ASSERT(candidateLineWidth <= idealLineWidth);
+    return idealLineWidth - candidateLineWidth <= textWrapShrinkability * textWrapPrettyMaxShrink;
 }
 
 // Full implementation of the raggedness function defined in:
 // http://www.eprg.org/G53DOC/pdfs/knuth-plass-breaking.pdf
-static float NODELETE computeRaggedness(InlineLayoutUnit candidateLineWidth, InlineLayoutUnit idealLineWidth)
+NODELETE static float computeRaggedness(InlineLayoutUnit candidateLineWidth, InlineLayoutUnit idealLineWidth)
 {
     auto difference = candidateLineWidth - idealLineWidth;
-    auto intermediate = difference / (difference > 0 ? textWrapPrettyStretchability : textWrapPrettyShrinkability);
+    auto intermediate = difference / (difference > 0 ? textWrapStretchability : textWrapShrinkability);
     return 100 * abs(pow(intermediate, 3));
 };
 
-static float NODELETE computeCostBalance(InlineLayoutUnit candidateLineWidth, InlineLayoutUnit idealLineWidth)
+NODELETE static float computeCostBalance(InlineLayoutUnit candidateLineWidth, InlineLayoutUnit idealLineWidth)
 {
     return computeRaggedness(candidateLineWidth, idealLineWidth);
 };
 
-static float NODELETE computeCostPretty(InlineLayoutUnit candidateLineWidth, InlineLayoutUnit idealLineWidth, size_t breakIndex, size_t numberOfBreakOpportunities, InlineLayoutUnit)
+NODELETE static float computeCostPretty(InlineLayoutUnit candidateLineWidth, InlineLayoutUnit idealLineWidth, size_t breakIndex, size_t numberOfBreakOpportunities, InlineLayoutUnit)
 {
     // FIXME: add support for river minimization.
-    // Force max/minimum line width bounds if there are more then lastLinePreferredInlineItemCount items to be laid out after the candidate line.
+    // Force the minimum line width bound if there are more then lastLinePreferredInlineItemCount items to be laid out after the candidate line.
     if (breakIndex < numberOfBreakOpportunities - lastLineBreakingPointOffset()) {
         if (!validLineWidthPretty(candidateLineWidth, idealLineWidth))
             return std::numeric_limits<float>::infinity();
@@ -107,7 +103,7 @@ static LayoutUnit computeLineWidthFromSlidingWidth(InlineLayoutUnit indentWidth,
     return LayoutUnit::fromFloatCeil(indentWidth + slidingWidth.width() + LayoutUnit::epsilon());
 }
 
-static bool NODELETE containsTrailingSoftHyphen(const InlineItem& inlineItem)
+NODELETE static bool containsTrailingSoftHyphen(const InlineItem& inlineItem)
 {
     if (inlineItem.style().hyphens() == Hyphens::None)
         return false;
@@ -117,7 +113,7 @@ static bool NODELETE containsTrailingSoftHyphen(const InlineItem& inlineItem)
     return textItem->hasTrailingSoftHyphen();
 }
 
-static bool NODELETE containsPreservedTab(const InlineItem& inlineItem)
+NODELETE static bool containsPreservedTab(const InlineItem& inlineItem)
 {
     auto* textItem = dynamicDowncast<InlineTextItem>(inlineItem);
     if (!textItem)
@@ -137,12 +133,15 @@ static bool NODELETE containsPreservedTab(const InlineItem& inlineItem)
     return false;
 }
 
-static bool NODELETE cannotConstrainInlineItem(const InlineItem& inlineItem)
+NODELETE static bool cannotConstrainInlineItem(const InlineItem& inlineItem)
 {
     // Out-of-flow items are ignored by inline layout and do not affect constraint calculations.
     if (inlineItem.isOutOfFlow())
         return false;
-    if (!inlineItem.isText() && !inlineItem.isSoftLineBreak() && !inlineItem.layoutBox().isInlineLevelBox())
+    // A block level box takes a line of its own, so it bounds the text we constrain rather than being part of it.
+    if (inlineItem.isBlock())
+        return false;
+    if (!inlineItem.isText() && !inlineItem.isSoftLineBreak() && !inlineItem.layoutBox().isInlineLevelBox() && !inlineItem.layoutBox().isLineBreakBox())
         return true;
     if (containsTrailingSoftHyphen(inlineItem))
         return true;
@@ -155,7 +154,7 @@ static bool NODELETE cannotConstrainInlineItem(const InlineItem& inlineItem)
 
 static PreviousLine buildPreviousLine(size_t lineIndex, LineLayoutResult lineLayoutResult)
 {
-    return PreviousLine { lineIndex, lineLayoutResult.contentGeometry.trailingOverflowingContentWidth, lineLayoutResult.endsWithLineBreak(), lineLayoutResult.hasContentfulInFlowContent(), lineLayoutResult.directionality.inlineBaseDirection, WTF::move(lineLayoutResult.floatContent.suspendedFloats) };
+    return PreviousLine { lineIndex, lineLayoutResult.contentGeometry.trailingOverflowingContentWidth, lineLayoutResult.endsWithLineBreak() || lineLayoutResult.isBlockContent(), lineLayoutResult.hasContentfulInFlowContent(), lineLayoutResult.directionality.inlineBaseDirection, WTF::move(lineLayoutResult.floatContent.suspendedFloats) };
 }
 
 InlineContentConstrainer::InlineContentConstrainer(InlineFormattingContext& inlineFormattingContext, const InlineItemList& inlineItemList, HorizontalConstraints horizontalConstraints)
@@ -199,13 +198,13 @@ void InlineContentConstrainer::checkCanConstrainInlineItems()
     }
 }
 
-InlineContentConstrainer::EntryPretty InlineContentConstrainer::layoutSingleLineForPretty(InlineItemRange layoutRange, InlineLayoutUnit idealLineWidth, EntryPretty lastValidEntry, size_t previousBreakIndex)
+InlineContentConstrainer::EntryPretty InlineContentConstrainer::layoutSingleLineForPretty(InlineItemRange layoutRange, EntryPretty lastValidEntry, size_t previousBreakIndex)
 {
     auto lineBuilder = LineBuilder { m_inlineFormattingContext, m_horizontalConstraints, m_inlineItemList };
-    // Hyphenation occurs when we require more space than is available. In this case, we should apply max stretch to idealLineWidth.
-    InlineRect lineInitialRect = InlineRect { 0.f, m_horizontalConstraints.logicalLeft, idealLineWidth + textWrapPrettyStretchability * textWrapPrettyMaxStretch, 0.f };
+    // Hyphenation occurs when we require more space than is available. In this case, the line takes the whole available width.
+    InlineRect lineInitialRect = InlineRect { 0.f, m_horizontalConstraints.logicalLeft, m_maximumLineWidthConstraint, 0.f };
     LineLayoutResult lineLayoutResult = lineBuilder.layoutInlineContent({ layoutRange, lineInitialRect }, lastValidEntry.previousLine, !lastValidEntry.previousLine);
-    InlineItemPosition lineEnd = InlineFormattingUtils::leadingInlineItemPositionForNextLine(lineLayoutResult.inlineItemRange.end, lastValidEntry.lineEnd, !lineLayoutResult.floatContent.hasIntrusiveFloat.isEmpty() || !lineLayoutResult.floatContent.placedFloats.isEmpty(), layoutRange.end);
+    InlineItemPosition lineEnd = InlineFormattingUtils::leadingInlineItemPositionForNextLine(lineLayoutResult, lastValidEntry.lineEnd, layoutRange.end);
     bool didLayoutAllItems = lineEnd.index == layoutRange.endIndex();
     bool hasEnoughItemsForCurrentLine = layoutRange.endIndex() - layoutRange.startIndex() > lastLineBreakingPointOffset();
     bool hasEnoughItemsForNextLine = lineEnd.index + lastLineBreakingPointOffset() < layoutRange.endIndex();
@@ -213,9 +212,9 @@ InlineContentConstrainer::EntryPretty InlineContentConstrainer::layoutSingleLine
         return { lastValidEntry.accumulatedCost,
             // This function is only called when there are no more viable break points for PrettifyRange.
             // Use the last valid entry's accumulated cost as we must use this breakpoint no matter what.
+            lineLayoutResult.contentGeometry.logicalWidth,
             previousBreakIndex,
             lastValidEntry.lineIndex + 1,
-            lineLayoutResult.contentGeometry.logicalWidth,
             lineEnd,
             buildPreviousLine(lastValidEntry.lineIndex + 1, lineLayoutResult)
         };
@@ -225,16 +224,22 @@ InlineContentConstrainer::EntryPretty InlineContentConstrainer::layoutSingleLine
     auto shortenedLayoutRange = layoutRange;
     shortenedLayoutRange.end.index -= lastLineBreakingPointOffset();
     LineLayoutResult shortenedLineLayoutResult = lineBuilder.layoutInlineContent({ shortenedLayoutRange, lineInitialRect }, lastValidEntry.previousLine, !lastValidEntry.previousLine);
-    InlineItemPosition shortenedLineEnd = InlineFormattingUtils::leadingInlineItemPositionForNextLine(shortenedLineLayoutResult.inlineItemRange.end, lastValidEntry.lineEnd, !shortenedLineLayoutResult.floatContent.hasIntrusiveFloat.isEmpty() || !shortenedLineLayoutResult.floatContent.placedFloats.isEmpty(), shortenedLayoutRange.end);
+    InlineItemPosition shortenedLineEnd = InlineFormattingUtils::leadingInlineItemPositionForNextLine(shortenedLineLayoutResult, lastValidEntry.lineEnd, shortenedLayoutRange.end);
     return { lastValidEntry.accumulatedCost,
         // This function is only called when there are no more viable break points for PrettifyRange.
         // Use the last valid entry's accumulated cost as we must use this breakpoint no matter what.
+        shortenedLineLayoutResult.contentGeometry.logicalWidth,
         previousBreakIndex,
         lastValidEntry.lineIndex + 1,
-        shortenedLineLayoutResult.contentGeometry.logicalWidth,
         shortenedLineEnd,
         buildPreviousLine(lastValidEntry.lineIndex + 1, shortenedLineLayoutResult)
     };
+}
+
+bool InlineContentConstrainer::constrainsContent(const Style::ComputedStyle& style)
+{
+    auto textWrapStyle = style.textWrapStyle();
+    return style.textWrapMode() == TextWrapMode::Wrap && (textWrapStyle == TextWrapStyle::Balance || textWrapStyle == TextWrapStyle::Pretty);
 }
 
 void InlineContentConstrainer::initialize()
@@ -272,23 +277,35 @@ void InlineContentConstrainer::initialize()
     auto lineIndex = 0lu;
     while (!layoutRange.isEmpty()) {
         auto lineInitialRect = InlineRect { 0.f, m_horizontalConstraints.logicalLeft, m_horizontalConstraints.logicalWidth, 0.f };
-        auto lineLayoutResult = lineBuilder.layoutInlineContent({ layoutRange, lineInitialRect }, previousLine, isFirstFormattedLineCandidate);
+        // "If the element is affected by line-clamp, the clamping effect is applied first, then the remaining lines are balanced."
+        // https://drafts.csswg.org/css-text-4/#valdef-text-wrap-style-balance
+        // so the clamped line is measured with the block ellipsis, which displaces content from it, the same way as in the actual layout.
+        auto blockEllipsis = m_inlineFormattingContext.formattingUtils().blockEllipsisForLine(lineIndex);
+        auto lineLayoutResult = lineBuilder.layoutInlineContent({ layoutRange, lineInitialRect, blockEllipsis }, previousLine, isFirstFormattedLineCandidate);
 
         // Record relevant geometry measurements from one line layout
         m_originalLineInlineItemRanges.append(lineLayoutResult.inlineItemRange);
         m_originalLineEndsWithForcedBreak.append(lineLayoutResult.endsWithLineBreak());
+        m_originalLineIsBlockContent.append(lineLayoutResult.isBlockContent());
         bool useFirstLineStyle = !lineIndex;
         bool isFirstLineInChunk = !lineIndex || m_originalLineEndsWithForcedBreak[lineIndex - 1];
         SlidingWidth lineSlidingWidth { *this, m_inlineItemList, lineLayoutResult.inlineItemRange.startIndex(), lineLayoutResult.inlineItemRange.endIndex(), useFirstLineStyle, isFirstLineInChunk };
-        auto previousLineEndsWithLineBreak = lineIndex ? std::make_optional(m_originalLineEndsWithForcedBreak[lineIndex - 1] ? InlineFormattingUtils::LineEndsWithLineBreak::Yes : InlineFormattingUtils::LineEndsWithLineBreak::No) : std::nullopt;
-        auto textIndent = m_inlineFormattingContext.formattingUtils().computedTextIndent(InlineFormattingUtils::IsIntrinsicWidthMode::No, isFirstFormattedLineCandidate ? IsFirstFormattedLine::Yes : IsFirstFormattedLine::No, previousLineEndsWithLineBreak, m_maximumLineWidthConstraint);
-        m_originalLineConstraints.append(computeLineWidthFromSlidingWidth(textIndent, lineSlidingWidth));
+        auto previousLineEndsParagraph = lineIndex ? std::make_optional(m_originalLineEndsWithForcedBreak[lineIndex - 1] ? InlineFormattingUtils::PreviousLineEndsParagraph::Yes : InlineFormattingUtils::PreviousLineEndsParagraph::No) : std::nullopt;
+        auto textIndent = m_inlineFormattingContext.formattingUtils().computedTextIndent(InlineFormattingUtils::IsIntrinsicWidthMode::No, isFirstFormattedLineCandidate ? IsFirstFormattedLine::Yes : IsFirstFormattedLine::No, previousLineEndsParagraph, m_maximumLineWidthConstraint);
+        // The block ellipsis takes room on the clamped line just like its content, so that line is as wide as both together.
+        if (lineLayoutResult.blockEllipsis) {
+            m_clampedLineBlockEllipsisWidth = lineLayoutResult.blockEllipsis->logicalWidth;
+            // The block ellipsis is placed eagerly. Whether the content fits within the maximum number of lines without it (and so is not
+            // clamped after all) is up to this line layout: the balanced lines may push content off the clamped line that fits here.
+            m_contentFitsWithinMaximumLines = lineLayoutResult.isLastLineWithoutBlockEllipsis;
+        }
+        m_originalLineConstraints.append(computeLineWidthFromSlidingWidth(textIndent, lineSlidingWidth) + (lineLayoutResult.blockEllipsis ? lineLayoutResult.blockEllipsis->logicalWidth : 0.f));
 
         // If next line count would match (or exceed) the number of visible lines due to line-clamp, we can bail out early.
         if (numberOfVisibleLinesAllowed && (lineIndex + 1 >= numberOfVisibleLinesAllowed))
             break;
 
-        layoutRange.start = InlineFormattingUtils::leadingInlineItemPositionForNextLine(lineLayoutResult.inlineItemRange.end, previousLineEnd, !lineLayoutResult.floatContent.hasIntrusiveFloat.isEmpty() || !lineLayoutResult.floatContent.placedFloats.isEmpty(), layoutRange.end);
+        layoutRange.start = InlineFormattingUtils::leadingInlineItemPositionForNextLine(lineLayoutResult, previousLineEnd, layoutRange.end);
         previousLineEnd = layoutRange.start;
         isFirstFormattedLineCandidate &= !lineLayoutResult.hasContentfulInFlowContent();
         previousLine = buildPreviousLine(lineIndex, lineLayoutResult);
@@ -315,9 +332,18 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::computeParagraphLeve
 
     // If forced line breaks exist, then we can constrain each forced-break-delimited
     // chunk of text separately. This helps simplify first line/indentation logic.
+    // A line holding a block level box is a chunk of its own: it ends the run of text before it and takes no part
+    // in balancing, so the text on either side of it is balanced separately.
     Vector<size_t> chunkSizes; // Number of lines per chunk of text
     size_t currentChunkSize = 0;
     for (size_t i = 0; i < m_originalLineInlineItemRanges.size(); i++) {
+        if (m_originalLineIsBlockContent[i]) {
+            if (currentChunkSize)
+                chunkSizes.append(currentChunkSize);
+            chunkSizes.append(1);
+            currentChunkSize = 0;
+            continue;
+        }
         currentChunkSize++;
         if (m_originalLineEndsWithForcedBreak[i]) {
             chunkSizes.append(currentChunkSize);
@@ -329,25 +355,27 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::computeParagraphLeve
 
     // Constrain each chunk
     auto constrainChunk = [&](auto chunkStart, auto chunkSize) -> std::optional<Vector<LayoutUnit>> {
+        if (m_originalLineIsBlockContent[chunkStart])
+            return { };
         const bool isFirstChunk = !chunkStart;
         auto rangeToConstrain = InlineItemRange { m_originalLineInlineItemRanges[chunkStart].startIndex(), m_originalLineInlineItemRanges[chunkStart + chunkSize - 1].endIndex() };
         if (rangeToConstrain.startIndex() >= rangeToConstrain.endIndex())
             return { };
         if (wrapStyle == TextWrapStyle::Balance) {
+            // "The width of the ellipsis is taken into account when balancing": the last line of the clamped content also holds the block ellipsis.
+            auto trailingWidth = chunkStart + chunkSize == m_originalLineConstraints.size() ? m_clampedLineBlockEllipsisWidth : 0.f;
             InlineLayoutUnit totalWidth = 0.f;
             for (size_t line = 0; line < chunkSize; line++)
                 totalWidth += m_originalLineConstraints[chunkStart + line];
 
             const InlineLayoutUnit idealLineWidth = totalWidth / chunkSize;
             if (m_numberOfLinesInOriginalLayout <= maximumLinesToBalanceWithLineRequirement)
-                return balanceRangeWithLineRequirement(rangeToConstrain, idealLineWidth, chunkSize, isFirstChunk);
-            return balanceRangeWithNoLineRequirement(rangeToConstrain, idealLineWidth, isFirstChunk);
+                return balanceRangeWithLineRequirement(rangeToConstrain, idealLineWidth, chunkSize, isFirstChunk, trailingWidth);
+            return balanceRangeWithNoLineRequirement(rangeToConstrain, idealLineWidth, isFirstChunk, trailingWidth);
         }
 
-        if (wrapStyle == TextWrapStyle::Pretty) {
-            const InlineLayoutUnit idealLineWidth = m_maximumLineWidthConstraint  - textWrapPrettyStretchability * textWrapPrettyMaxStretch;
-            return prettifyRange(rangeToConstrain, idealLineWidth, isFirstChunk);
-        }
+        if (wrapStyle == TextWrapStyle::Pretty)
+            return prettifyRange(rangeToConstrain, isFirstChunk);
 
         ASSERT_NOT_REACHED();
         return { };
@@ -370,7 +398,7 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::computeParagraphLeve
     return constrainedLineWidths;
 }
 
-std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithLineRequirement(InlineItemRange range, InlineLayoutUnit idealLineWidth, size_t numberOfLines, bool isFirstChunk)
+std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithLineRequirement(InlineItemRange range, InlineLayoutUnit idealLineWidth, size_t numberOfLines, bool isFirstChunk, InlineLayoutUnit trailingWidth)
 {
     ASSERT(range.startIndex() < range.endIndex());
 
@@ -382,9 +410,13 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithLine
     auto numberOfBreakOpportunities = breakOpportunities.size();
 
     // Indentation offsets
-    auto previousLineEndsWithLineBreak = isFirstChunk ? std::nullopt : std::make_optional(InlineFormattingUtils::LineEndsWithLineBreak::Yes);
-    auto firstLineTextIndent = computedTextIndent(isFirstChunk ? IsFirstFormattedLine::Yes : IsFirstFormattedLine::No, previousLineEndsWithLineBreak);
-    auto textIndent = computedTextIndent(IsFirstFormattedLine::No, { InlineFormattingUtils::LineEndsWithLineBreak::No });
+    auto previousLineEndsParagraph = isFirstChunk ? std::nullopt : std::make_optional(InlineFormattingUtils::PreviousLineEndsParagraph::Yes);
+    auto firstLineTextIndent = computedTextIndent(isFirstChunk ? IsFirstFormattedLine::Yes : IsFirstFormattedLine::No, previousLineEndsParagraph);
+    auto textIndent = computedTextIndent(IsFirstFormattedLine::No, { InlineFormattingUtils::PreviousLineEndsParagraph::No });
+    // The last line of the range also holds the block ellipsis (if any).
+    auto trailingWidthForLineEndingAt = [&](size_t end) {
+        return end == range.endIndex() ? trailingWidth : 0.f;
+    };
     // state[i][j] holds the optimal set of line breaks where the jth line break (1-indexed) is
     // right before m_inlineItemList[breakOpportunities[i]]. "Optimal" in this context means the
     // lowest possible accumulated cost.
@@ -397,7 +429,7 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithLine
         auto end = breakOpportunities[breakIndex];
         firstLineSlidingWidth.advanceEndTo(end);
 
-        auto firstLineCandidateWidth = computeLineWidthFromSlidingWidth(firstLineTextIndent, firstLineSlidingWidth);
+        auto firstLineCandidateWidth = computeLineWidthFromSlidingWidth(firstLineTextIndent, firstLineSlidingWidth) + trailingWidthForLineEndingAt(end);
         if (firstLineCandidateWidth > m_maximumLineWidthConstraint)
             break;
 
@@ -412,8 +444,9 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithLine
         size_t end = breakOpportunities[breakIndex];
         slidingWidth.advanceEndTo(end);
 
+        auto lineTrailingWidth = trailingWidthForLineEndingAt(end);
         // We prune our search space by limiting the possible starting positions for our candidate line.
-        while (computeLineWidthFromSlidingWidth(textIndent, slidingWidth) > m_maximumLineWidthConstraint) {
+        while (computeLineWidthFromSlidingWidth(textIndent, slidingWidth) + lineTrailingWidth > m_maximumLineWidthConstraint) {
             firstStartIndex++;
             if (firstStartIndex > breakIndex)
                 break;
@@ -426,7 +459,7 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithLine
             size_t start = breakOpportunities[startIndex];
             ASSERT(start != range.startIndex());
             innerSlidingWidth.advanceStartTo(start);
-            auto candidateLineWidth = computeLineWidthFromSlidingWidth(textIndent, innerSlidingWidth);
+            auto candidateLineWidth = computeLineWidthFromSlidingWidth(textIndent, innerSlidingWidth) + lineTrailingWidth;
             auto candidateLineCost = computeCostBalance(candidateLineWidth, idealLineWidth);
             ASSERT(candidateLineWidth <= m_maximumLineWidthConstraint);
 
@@ -457,7 +490,7 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithLine
     return computeLineWidthsFromBreaks(range, breaks, isFirstChunk);
 }
 
-std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithNoLineRequirement(InlineItemRange range, InlineLayoutUnit idealLineWidth, bool isFirstChunk)
+std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithNoLineRequirement(InlineItemRange range, InlineLayoutUnit idealLineWidth, bool isFirstChunk, InlineLayoutUnit trailingWidth)
 {
     ASSERT(range.startIndex() < range.endIndex());
 
@@ -471,9 +504,13 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithNoLi
     auto numberOfBreakOpportunities = breakOpportunities.size();
 
     // Indentation offsets
-    auto previousLineEndsWithLineBreak = isFirstChunk ? std::nullopt : std::make_optional(InlineFormattingUtils::LineEndsWithLineBreak::Yes);
-    auto firstLineTextIndent = computedTextIndent(isFirstChunk ? IsFirstFormattedLine::Yes : IsFirstFormattedLine::No, previousLineEndsWithLineBreak);
-    auto textIndent = computedTextIndent(IsFirstFormattedLine::No, { InlineFormattingUtils::LineEndsWithLineBreak::No });
+    auto previousLineEndsParagraph = isFirstChunk ? std::nullopt : std::make_optional(InlineFormattingUtils::PreviousLineEndsParagraph::Yes);
+    auto firstLineTextIndent = computedTextIndent(isFirstChunk ? IsFirstFormattedLine::Yes : IsFirstFormattedLine::No, previousLineEndsParagraph);
+    auto textIndent = computedTextIndent(IsFirstFormattedLine::No, { InlineFormattingUtils::PreviousLineEndsParagraph::No });
+    // The last line of the range also holds the block ellipsis (if any).
+    auto trailingWidthForLineEndingAt = [&](size_t end) {
+        return end == range.endIndex() ? trailingWidth : 0.f;
+    };
 
     // state[i] holds the optimal set of line breaks where the last line break is right
     // before m_inlineItemList[breakOpportunities[i]]. "Optimal" in this context means the
@@ -487,7 +524,7 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithNoLi
         auto end = breakOpportunities[breakIndex];
         firstLineSlidingWidth.advanceEndTo(end);
 
-        auto firstLineCandidateWidth = computeLineWidthFromSlidingWidth(firstLineTextIndent, firstLineSlidingWidth);
+        auto firstLineCandidateWidth = computeLineWidthFromSlidingWidth(firstLineTextIndent, firstLineSlidingWidth) + trailingWidthForLineEndingAt(end);
         if (firstLineCandidateWidth > m_maximumLineWidthConstraint)
             break;
 
@@ -502,8 +539,9 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithNoLi
         size_t end = breakOpportunities[breakIndex];
         slidingWidth.advanceEndTo(end);
 
+        auto lineTrailingWidth = trailingWidthForLineEndingAt(end);
         // We prune our search space by limiting the possible starting positions for our candidate line.
-        while (computeLineWidthFromSlidingWidth(textIndent, slidingWidth) > m_maximumLineWidthConstraint) {
+        while (computeLineWidthFromSlidingWidth(textIndent, slidingWidth) + lineTrailingWidth > m_maximumLineWidthConstraint) {
             firstStartIndex++;
             if (firstStartIndex > breakIndex)
                 break;
@@ -516,7 +554,7 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithNoLi
             size_t start = breakOpportunities[startIndex];
             ASSERT(start != range.startIndex());
             innerSlidingWidth.advanceStartTo(start);
-            auto candidateLineWidth = computeLineWidthFromSlidingWidth(textIndent, innerSlidingWidth);
+            auto candidateLineWidth = computeLineWidthFromSlidingWidth(textIndent, innerSlidingWidth) + lineTrailingWidth;
             auto candidateLineCost = computeCostBalance(candidateLineWidth, idealLineWidth);
             ASSERT(candidateLineWidth <= m_maximumLineWidthConstraint);
 
@@ -544,11 +582,11 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::balanceRangeWithNoLi
     return computeLineWidthsFromBreaks(range, breaks, isFirstChunk);
 }
 
-std::optional<Vector<LayoutUnit>> InlineContentConstrainer::prettifyRange(InlineItemRange range, InlineLayoutUnit idealLineWidth, bool isFirstChunk)
+std::optional<Vector<LayoutUnit>> InlineContentConstrainer::prettifyRange(InlineItemRange range, bool isFirstChunk)
 {
     ASSERT(range.startIndex() < range.endIndex());
-    // Fall back to auto layout if the ideal line width is too narrow relative to the width of the largest inline item.
-    if (!validIdealLineWidth(m_inlineItemWidthsMax, idealLineWidth, computeMaxTextIndent()))
+    // Fall back to auto layout if the available width is too narrow relative to the width of the largest inline item.
+    if (!canFitLargestInlineItem(m_inlineItemWidthsMax, m_maximumLineWidthConstraint, computeMaxTextIndent()))
         return { };
 
     // breakOpportunities holds the indices i such that a line break can occur before m_inlineItemList[i].
@@ -561,9 +599,9 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::prettifyRange(Inline
     auto numberOfBreakOpportunities = breakOpportunities.size();
 
     // Indentation offsets
-    auto previousLineEndsWithLineBreak = isFirstChunk ? std::nullopt : std::make_optional(InlineFormattingUtils::LineEndsWithLineBreak::Yes);
-    auto firstLineTextIndent = computedTextIndent(isFirstChunk ? IsFirstFormattedLine::Yes : IsFirstFormattedLine::No, previousLineEndsWithLineBreak);
-    auto textIndent = computedTextIndent(IsFirstFormattedLine::No, { InlineFormattingUtils::LineEndsWithLineBreak::No });
+    auto previousLineEndsParagraph = isFirstChunk ? std::nullopt : std::make_optional(InlineFormattingUtils::PreviousLineEndsParagraph::Yes);
+    auto firstLineTextIndent = computedTextIndent(isFirstChunk ? IsFirstFormattedLine::Yes : IsFirstFormattedLine::No, previousLineEndsParagraph);
+    auto textIndent = computedTextIndent(IsFirstFormattedLine::No, { InlineFormattingUtils::PreviousLineEndsParagraph::No });
 
     // state[i] holds the optimal set of line breaks where the last line break is right
     // before m_inlineItemList[breakOpportunities[i]]. "Optimal" in this context means the
@@ -582,7 +620,7 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::prettifyRange(Inline
         if (firstLineCandidateWidth > m_maximumLineWidthConstraint)
             break;
 
-        auto cost = computeCostPretty(firstLineCandidateWidth, idealLineWidth, breakIndex, numberOfBreakOpportunities, idealLineWidth);
+        auto cost = computeCostPretty(firstLineCandidateWidth, m_maximumLineWidthConstraint, breakIndex, numberOfBreakOpportunities, m_maximumLineWidthConstraint);
         if (cost < state[breakIndex].accumulatedCost) {
             lastValidStateIndex = breakIndex;
             state[breakIndex].accumulatedCost = cost;
@@ -600,7 +638,7 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::prettifyRange(Inline
     // If we are unable to build a valid line from without hyphenation,
     // try to build a valid line using hyphenation from the beginning.
     if (!lastValidStateIndex.has_value()) {
-        auto newEntry = layoutSingleLineForPretty({ breakOpportunities[0], range.endIndex() }, idealLineWidth, state[0], 0);
+        auto newEntry = layoutSingleLineForPretty({ breakOpportunities[0], range.endIndex() }, state[0], 0);
         auto it = std::ranges::find(breakOpportunities, newEntry.lineEnd.index);
         if (it == breakOpportunities.end())
             return { };
@@ -645,7 +683,7 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::prettifyRange(Inline
                 return { };
             }
 
-            auto newEntry = layoutSingleLineForPretty({ state[lastValidStateIndex.value()].lineEnd.index, range.endIndex() }, idealLineWidth, state[lastValidStateIndex.value()], lastValidStateIndex.value());
+            auto newEntry = layoutSingleLineForPretty({ state[lastValidStateIndex.value()].lineEnd.index, range.endIndex() }, state[lastValidStateIndex.value()], lastValidStateIndex.value());
             auto it = std::ranges::find(breakOpportunities, newEntry.lineEnd.index);
             // If hyphenation does not create a valid solution, we should return early.
             if (it == breakOpportunities.end())
@@ -667,7 +705,7 @@ std::optional<Vector<LayoutUnit>> InlineContentConstrainer::prettifyRange(Inline
             innerSlidingWidth.advanceStartTo(start);
             auto candidateLineWidth = computeLineWidthFromSlidingWidth(textIndent, innerSlidingWidth);
             // TODO: update candidateLineWidth here using state[startIndex].lineEnd.offset.
-            auto candidateLineCost = computeCostPretty(candidateLineWidth, idealLineWidth, breakIndex, numberOfBreakOpportunities, state[startIndex].lastLineWidth);
+            auto candidateLineCost = computeCostPretty(candidateLineWidth, m_maximumLineWidthConstraint, breakIndex, numberOfBreakOpportunities, state[startIndex].lastLineWidth);
             auto accumulatedCost = candidateLineCost + state[startIndex].accumulatedCost;
 
             if (accumulatedCost < state[breakIndex].accumulatedCost) {
@@ -863,12 +901,12 @@ Vector<size_t> InlineContentConstrainer::computeBreakOpportunities(InlineItemRan
     return breakOpportunities;
 }
 
-Vector<LayoutUnit> InlineContentConstrainer::computeLineWidthsFromBreaks(InlineItemRange inlineItems, const Vector<size_t>& breaks, bool isFirstChunk) const
+Vector<LayoutUnit> InlineContentConstrainer::computeLineWidthsFromBreaks(InlineItemRange inlineItems, std::span<const size_t> breaks, bool isFirstChunk) const
 {
     Vector<LayoutUnit> lineWidths(breaks.size());
-    auto previousLineEndsWithLineBreak = isFirstChunk ? std::nullopt : std::make_optional(InlineFormattingUtils::LineEndsWithLineBreak::Yes);
-    auto firstLineTextIndent = computedTextIndent(isFirstChunk ? IsFirstFormattedLine::Yes : IsFirstFormattedLine::No, previousLineEndsWithLineBreak);
-    auto textIndent = computedTextIndent(IsFirstFormattedLine::No, { InlineFormattingUtils::LineEndsWithLineBreak::No });
+    auto previousLineEndsParagraph = isFirstChunk ? std::nullopt : std::make_optional(InlineFormattingUtils::PreviousLineEndsParagraph::Yes);
+    auto firstLineTextIndent = computedTextIndent(isFirstChunk ? IsFirstFormattedLine::Yes : IsFirstFormattedLine::No, previousLineEndsParagraph);
+    auto textIndent = computedTextIndent(IsFirstFormattedLine::No, { InlineFormattingUtils::PreviousLineEndsParagraph::No });
     for (size_t i = 0; i < breaks.size(); i++) {
         auto start = !i ? inlineItems.startIndex() : breaks[i - 1];
         auto end = breaks[i];
@@ -882,17 +920,16 @@ Vector<LayoutUnit> InlineContentConstrainer::computeLineWidthsFromBreaks(InlineI
 InlineLayoutUnit InlineContentConstrainer::computeMaxTextIndent() const
 {
     auto noPreviousLineTextIndent = computedTextIndent(IsFirstFormattedLine::Yes, { });
-    auto firstLineTextIndent = computedTextIndent(IsFirstFormattedLine::Yes, { InlineFormattingUtils::LineEndsWithLineBreak::Yes });
-    auto textIndent = computedTextIndent(IsFirstFormattedLine::No, { InlineFormattingUtils::LineEndsWithLineBreak::No });
+    auto firstLineTextIndent = computedTextIndent(IsFirstFormattedLine::Yes, { InlineFormattingUtils::PreviousLineEndsParagraph::Yes });
+    auto textIndent = computedTextIndent(IsFirstFormattedLine::No, { InlineFormattingUtils::PreviousLineEndsParagraph::No });
 
     // Return the maximum indent value
     return std::max({ noPreviousLineTextIndent, firstLineTextIndent, textIndent });
 }
 
-InlineLayoutUnit InlineContentConstrainer::computedTextIndent(IsFirstFormattedLine isFirstFormattedLine, std::optional<InlineFormattingUtils::LineEndsWithLineBreak> previousLineEndsWithLineBreak) const
+InlineLayoutUnit InlineContentConstrainer::computedTextIndent(IsFirstFormattedLine isFirstFormattedLine, std::optional<InlineFormattingUtils::PreviousLineEndsParagraph> previousLineEndsParagraph) const
 {
-    return m_inlineFormattingContext.formattingUtils().computedTextIndent(InlineFormattingUtils::IsIntrinsicWidthMode::No, isFirstFormattedLine, previousLineEndsWithLineBreak, m_maximumLineWidthConstraint);
+    return m_inlineFormattingContext.formattingUtils().computedTextIndent(InlineFormattingUtils::IsIntrinsicWidthMode::No, isFirstFormattedLine, previousLineEndsParagraph, m_maximumLineWidthConstraint);
 }
 
-}
 }

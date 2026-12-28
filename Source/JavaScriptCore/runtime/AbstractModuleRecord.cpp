@@ -66,9 +66,10 @@ auto AbstractModuleRecord::AsyncEvaluationOrder::order(int64_t order) -> AsyncEv
     return *this;
 }
 
-AbstractModuleRecord::AbstractModuleRecord(VM& vm, Structure* structure, Identifier moduleKey)
+AbstractModuleRecord::AbstractModuleRecord(VM& vm, Structure* structure, Identifier moduleKey, SourceProviderSourceType sourceType)
     : Base(vm, structure)
     , m_moduleKey(WTF::move(moduleKey))
+    , m_sourceType(sourceType)
 {
 }
 
@@ -97,8 +98,6 @@ void AbstractModuleRecord::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(thisObject->m_asyncCapability);
     Locker locker { thisObject->cellLock() };
     visitor.append(thisObject->m_asyncParentModules.begin(), thisObject->m_asyncParentModules.end());
-    auto values = thisObject->m_dependencies.values();
-    visitor.append(values.begin(), values.end());
     for (const auto& [key, loadedModule] : thisObject->m_loadedModules)
         visitor.append(loadedModule.m_module);
 }
@@ -140,9 +139,9 @@ void AbstractModuleRecord::appendRequestedModule(const Identifier& moduleName, R
     m_requestedModules.append({ moduleName, WTF::move(attributes), phase });
 }
 
-void AbstractModuleRecord::addStarExportEntry(const Identifier& moduleName)
+void AbstractModuleRecord::addStarExportEntry(const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType)
 {
-    m_starExportEntries.add(moduleName.impl());
+    m_starExportEntries.add({ moduleName.impl(), moduleRequestType });
 }
 
 void AbstractModuleRecord::addImportEntry(const ImportEntry& entry)
@@ -175,17 +174,17 @@ auto AbstractModuleRecord::tryGetExportEntry(UniquedStringImpl* exportName) -> s
 
 auto AbstractModuleRecord::ExportEntry::createLocal(const Identifier& exportName, const Identifier& localName) -> ExportEntry
 {
-    return ExportEntry { Type::Local, exportName, Identifier(), Identifier(), localName };
+    return ExportEntry { Type::Local, ScriptFetchParameters::Type::JavaScript, exportName, Identifier(), Identifier(), localName };
 }
 
-auto AbstractModuleRecord::ExportEntry::createIndirect(const Identifier& exportName, const Identifier& importName, const Identifier& moduleName) -> ExportEntry
+auto AbstractModuleRecord::ExportEntry::createIndirect(const Identifier& exportName, const Identifier& importName, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType) -> ExportEntry
 {
-    return ExportEntry { Type::Indirect, exportName, moduleName, importName, Identifier() };
+    return ExportEntry { Type::Indirect, moduleRequestType, exportName, moduleName, importName, Identifier() };
 }
 
-auto AbstractModuleRecord::ExportEntry::createNamespace(const Identifier& exportName, const Identifier& moduleName) -> ExportEntry
+auto AbstractModuleRecord::ExportEntry::createNamespace(const Identifier& exportName, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType) -> ExportEntry
 {
-    return ExportEntry { Type::Namespace, exportName, moduleName, Identifier(), Identifier() };
+    return ExportEntry { Type::Namespace, moduleRequestType, exportName, moduleName, Identifier(), Identifier() };
 }
 
 auto AbstractModuleRecord::Resolution::notFound() -> Resolution
@@ -203,11 +202,11 @@ auto AbstractModuleRecord::Resolution::ambiguous() -> Resolution
     return Resolution { Type::Ambiguous, nullptr, Identifier() };
 }
 
-AbstractModuleRecord* AbstractModuleRecord::hostResolveImportedModule(JSGlobalObject* globalObject, const Identifier& moduleName)
+AbstractModuleRecord* AbstractModuleRecord::hostResolveImportedModule(JSGlobalObject*, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType)
 {
-    if (auto iter = m_dependencies.find(moduleName.string()); iter != m_dependencies.end())
-        return iter->value.get();
-    return globalObject->moduleLoader()->maybeGetImportedModule(this, moduleName);
+    if (auto iter = m_loadedModules.find(ModuleMapKey { moduleName.impl(), moduleRequestType }); iter != m_loadedModules.end())
+        return iter->value.m_module.get();
+    return nullptr;
 }
 
 auto AbstractModuleRecord::resolveImport(JSGlobalObject* globalObject, const Identifier& localName) -> Resolution
@@ -223,7 +222,7 @@ auto AbstractModuleRecord::resolveImport(JSGlobalObject* globalObject, const Ide
     if (importEntry.type == AbstractModuleRecord::ImportEntryType::Namespace)
         return Resolution::notFound();
 
-    AbstractModuleRecord* importedModule = hostResolveImportedModule(globalObject, importEntry.moduleRequest);
+    AbstractModuleRecord* importedModule = hostResolveImportedModule(globalObject, importEntry.moduleRequest, importEntry.moduleRequestType);
     RETURN_IF_EXCEPTION(scope, Resolution::error());
 
     RELEASE_AND_RETURN(scope, importedModule->resolveExport(globalObject, importEntry.importName));
@@ -260,12 +259,12 @@ struct AbstractModuleRecord::ResolveQuery {
     {
     }
 
-    bool NODELETE isEmptyValue() const
+    NODELETE bool isEmptyValue() const
     {
         return !exportName;
     }
 
-    bool NODELETE isDeletedValue() const
+    NODELETE bool isDeletedValue() const
     {
         return exportName.isHashTableDeletedValue();
     }
@@ -285,12 +284,12 @@ struct AbstractModuleRecord::ResolveQuery {
     RefPtr<UniquedStringImpl> exportName;
 };
 
-inline unsigned NODELETE AbstractModuleRecord::ResolveQuery::Hash::hash(const ResolveQuery& query)
+NODELETE inline unsigned AbstractModuleRecord::ResolveQuery::Hash::hash(const ResolveQuery& query)
 {
     return WTF::PtrHash<AbstractModuleRecord*>::hash(query.moduleRecord) + IdentifierRepHash::hash(query.exportName);
 }
 
-inline bool NODELETE AbstractModuleRecord::ResolveQuery::Hash::equal(const ResolveQuery& lhs, const ResolveQuery& rhs)
+NODELETE inline bool AbstractModuleRecord::ResolveQuery::Hash::equal(const ResolveQuery& lhs, const ResolveQuery& rhs)
 {
     return lhs.moduleRecord == rhs.moduleRecord && lhs.exportName == rhs.exportName;
 }
@@ -551,7 +550,7 @@ auto AbstractModuleRecord::resolveExportImpl(JSGlobalObject* globalObject, const
     //  4. Once we follow star links, we should not retrieve the result from the cache and should not cache the result.
     //  5. Once we see star links, even if we have not yet traversed that star link path, we should disable caching.
 
-    using ResolveSet = WTF::UncheckedKeyHashSet<ResolveQuery, ResolveQuery::Hash, ResolveQuery::HashTraits>;
+    using ResolveSet = WTF::HashSet<ResolveQuery, ResolveQuery::Hash, ResolveQuery::HashTraits>;
     enum class Type { Query, IndirectFallback, GatherStars };
     struct Task {
         ResolveQuery query;
@@ -589,7 +588,7 @@ auto AbstractModuleRecord::resolveExportImpl(JSGlobalObject* globalObject, const
         // Rationale to this error: A default export cannot be provided by an export *.
         VM& vm = globalObject->vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
-        if (query.exportName == vm.propertyNames->defaultKeyword.impl())
+        if (query.exportName == Identifiers::defaultAtom().impl())
             return false;
 
         // Enqueue the task to gather the results of the stars.
@@ -600,8 +599,8 @@ auto AbstractModuleRecord::resolveExportImpl(JSGlobalObject* globalObject, const
 
         // Enqueue the tasks in reverse order.
         for (auto iterator = query.moduleRecord->starExportEntries().rbegin(), end = query.moduleRecord->starExportEntries().rend(); iterator != end; ++iterator) {
-            const RefPtr<UniquedStringImpl>& starModuleName = *iterator;
-            AbstractModuleRecord* importedModuleRecord = query.moduleRecord->hostResolveImportedModule(globalObject, Identifier::fromUid(vm, starModuleName.get()));
+            const auto& [starModuleName, starModuleRequestType] = *iterator;
+            AbstractModuleRecord* importedModuleRecord = query.moduleRecord->hostResolveImportedModule(globalObject, Identifier::fromUid(vm, starModuleName.get()), starModuleRequestType);
             RETURN_IF_EXCEPTION(scope, false);
             pendingTasks.append(Task { ResolveQuery(importedModuleRecord, query.exportName.get()), Type::Query });
         }
@@ -630,7 +629,7 @@ auto AbstractModuleRecord::resolveExportImpl(JSGlobalObject* globalObject, const
 
     auto cacheResolutionForQuery = [] (const ResolveQuery& query, const Resolution& resolution) {
         ASSERT(resolution.type == Resolution::Type::Resolved);
-        query.moduleRecord->cacheResolution(query.exportName.get(), resolution);
+        query.moduleRecord->cacheResolution(protect(query.exportName).get(), resolution);
     };
 
     pendingTasks.append(Task { root, Type::Query });
@@ -690,7 +689,7 @@ auto AbstractModuleRecord::resolveExportImpl(JSGlobalObject* globalObject, const
                     }
                 }
 
-                AbstractModuleRecord* importedModuleRecord = moduleRecord->hostResolveImportedModule(globalObject, exportEntry.moduleName);
+                AbstractModuleRecord* importedModuleRecord = moduleRecord->hostResolveImportedModule(globalObject, exportEntry.moduleName, exportEntry.moduleRequestType);
                 RETURN_IF_EXCEPTION(scope, Resolution::error());
 
                 // When the imported module does not produce any resolved binding, we need to look into the stars in the *current*
@@ -703,9 +702,9 @@ auto AbstractModuleRecord::resolveExportImpl(JSGlobalObject* globalObject, const
             }
 
             case ExportEntry::Type::Namespace: {
-                AbstractModuleRecord* importedModuleRecord = moduleRecord->hostResolveImportedModule(globalObject, exportEntry.moduleName);
+                AbstractModuleRecord* importedModuleRecord = moduleRecord->hostResolveImportedModule(globalObject, exportEntry.moduleName, exportEntry.moduleRequestType);
                 RETURN_IF_EXCEPTION(scope, Resolution::error());
-                Resolution resolution { Resolution::Type::Resolved, importedModuleRecord, vm.propertyNames->starNamespacePrivateName };
+                Resolution resolution { Resolution::Type::Resolved, importedModuleRecord, Identifiers::starNamespacePrivateName() };
                 if (!mergeToCurrentTop(resolution))
                     return Resolution::ambiguous();
                 continue;
@@ -774,9 +773,9 @@ auto AbstractModuleRecord::resolveExport(JSGlobalObject* globalObject, const Ide
             ASSERT(!entry.localName.isNull());
             return Resolution { Resolution::Type::Resolved, this, entry.localName };
         case ExportEntry::Type::Namespace: {
-            AbstractModuleRecord* importedModuleRecord = hostResolveImportedModule(globalObject, entry.moduleName);
+            AbstractModuleRecord* importedModuleRecord = hostResolveImportedModule(globalObject, entry.moduleName, entry.moduleRequestType);
             RETURN_IF_EXCEPTION(scope, Resolution::error());
-            return Resolution { Resolution::Type::Resolved, importedModuleRecord, vm.propertyNames->starNamespacePrivateName };
+            return Resolution { Resolution::Type::Resolved, importedModuleRecord, Identifiers::starNamespacePrivateName() };
         }
         case ExportEntry::Type::Indirect:
             if (std::optional<Resolution> cachedResolution = tryGetCachedResolution(exportName.impl()))
@@ -822,7 +821,7 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
     IdentifierSet slowPathNames;
     Vector<std::pair<Identifier, Resolution>> resolutions;
 
-    UncheckedKeyHashSet<AbstractModuleRecord*> exportStarSet;
+    HashSet<AbstractModuleRecord*> exportStarSet;
     Vector<AbstractModuleRecord*, 8> pendingModules;
     pendingModules.append(this);
 
@@ -840,7 +839,7 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
             if (isRoot)
                 rootShadowedNames.add(exportName);
             else {
-                if (vm.propertyNames->defaultKeyword == exportEntry.exportName)
+                if (Identifiers::defaultAtom() == exportEntry.exportName)
                     continue;
                 // Both sets do not include exportName during the root iteration (root is always the first
                 // module popped from pendingModules), so we only need to probe them for non-root.
@@ -856,9 +855,9 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
                 candidate = { Resolution::Type::Resolved, moduleRecord, exportEntry.localName };
                 break;
             case ExportEntry::Type::Namespace: {
-                AbstractModuleRecord* importedModuleRecord = moduleRecord->hostResolveImportedModule(globalObject, exportEntry.moduleName);
+                AbstractModuleRecord* importedModuleRecord = moduleRecord->hostResolveImportedModule(globalObject, exportEntry.moduleName, exportEntry.moduleRequestType);
                 RETURN_IF_EXCEPTION(scope, nullptr);
-                candidate = { Resolution::Type::Resolved, importedModuleRecord, vm.propertyNames->starNamespacePrivateName };
+                candidate = { Resolution::Type::Resolved, importedModuleRecord, Identifiers::starNamespacePrivateName() };
                 break;
             }
             case ExportEntry::Type::Indirect:
@@ -883,8 +882,8 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
             }
         }
 
-        for (const auto& starModuleName : moduleRecord->starExportEntries()) {
-            AbstractModuleRecord* requestedModuleRecord = moduleRecord->hostResolveImportedModule(globalObject, Identifier::fromUid(vm, starModuleName.get()));
+        for (const auto& [starModuleName, starModuleRequestType] : moduleRecord->starExportEntries()) {
+            AbstractModuleRecord* requestedModuleRecord = moduleRecord->hostResolveImportedModule(globalObject, Identifier::fromUid(vm, starModuleName.get()), starModuleRequestType);
             RETURN_IF_EXCEPTION(scope, nullptr);
             pendingModules.append(requestedModuleRecord);
         }
@@ -904,7 +903,7 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
         RETURN_IF_EXCEPTION(scope, nullptr);
         switch (resolution.type) {
         case Resolution::Type::NotFound:
-            throwSyntaxError(globalObject, scope, makeString("Exported binding name '"_s, StringView(name.get()), "' is not found."_s));
+            throwSyntaxError(globalObject, scope, makeString("Exported binding name '"_s, StringView(name.get()), "' is not found."_s).impl());
             return nullptr;
 
         case Resolution::Type::Error:
@@ -933,7 +932,7 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
         bool putResult = false;
         constexpr bool shouldThrowReadOnlyError = false;
         constexpr bool ignoreReadOnlyErrors = true;
-        symbolTablePutTouchWatchpointSet(m_moduleEnvironment.get(), globalObject, vm.propertyNames->starNamespacePrivateName, moduleNamespaceObject, shouldThrowReadOnlyError, ignoreReadOnlyErrors, putResult);
+        symbolTablePutTouchWatchpointSet(m_moduleEnvironment.get(), globalObject, Identifiers::starNamespacePrivateName(), moduleNamespaceObject, shouldThrowReadOnlyError, ignoreReadOnlyErrors, putResult);
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
     m_moduleNamespaceObject.set(vm, this, moduleNamespaceObject);
@@ -942,7 +941,7 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
 }
 
 // https://tc39.es/proposal-defer-import-eval/#sec-GatherAsynchronousTransitiveDependencies
-void AbstractModuleRecord::gatherAsynchronousTransitiveDependencies(OrderedHashSet<AbstractModuleRecord*>& result, UncheckedKeyHashSet<AbstractModuleRecord*>& seen)
+void AbstractModuleRecord::gatherAsynchronousTransitiveDependencies(OrderedHashSet<AbstractModuleRecord*>& result, HashSet<AbstractModuleRecord*>& seen)
 {
     // The spec text is recursive; we use an explicit work list to avoid native stack overflow on
     // deep graphs. Children are pushed in reverse to preserve the spec's pre-order discovery order.
@@ -958,8 +957,8 @@ void AbstractModuleRecord::gatherAsynchronousTransitiveDependencies(OrderedHashS
         auto* cyclic = dynamicDowncast<CyclicModuleRecord>(module);
         if (!cyclic)
             continue;
-        // 6. If module.[[Status]] is either EVALUATING or EVALUATED, return result.
-        if (cyclic->status() == CyclicModuleRecord::Status::Evaluating || cyclic->status() == CyclicModuleRecord::Status::Evaluated)
+        // 6. If module.[[Status]] is either EVALUATING or IsModuleSCCEvaluated(module), return result.
+        if (cyclic->status() == CyclicModuleRecord::Status::Evaluating || cyclic->isSCCEvaluated())
             continue;
         // 7. If module.[[HasTLA]] is true, then
         if (cyclic->hasTLA()) {
@@ -983,7 +982,7 @@ void AbstractModuleRecord::gatherAsynchronousTransitiveDependencies(OrderedHashS
 bool AbstractModuleRecord::readyForSyncExecution()
 {
     // The spec text is recursive; we use an explicit work list to avoid native stack overflow on deep graphs.
-    UncheckedKeyHashSet<AbstractModuleRecord*> seen;
+    HashSet<AbstractModuleRecord*> seen;
     Vector<AbstractModuleRecord*, 8> stack;
     stack.append(this);
     while (!stack.isEmpty()) {
@@ -996,14 +995,17 @@ bool AbstractModuleRecord::readyForSyncExecution()
         // 4. Append module to seen.
         if (!seen.add(module).isNewEntry)
             continue;
-        // 5. If module.[[Status]] is EVALUATED, return true.
-        if (cyclic->status() == CyclicModuleRecord::Status::Evaluated)
+        // 5. If IsModuleSCCEvaluated(module), return true.
+        if (cyclic->isSCCEvaluated())
             continue;
         // 6. If module.[[Status]] is either EVALUATING or EVALUATING-ASYNC, return false.
         if (cyclic->status() == CyclicModuleRecord::Status::Evaluating || cyclic->status() == CyclicModuleRecord::Status::EvaluatingAsync)
             return false;
-        // 7. Assert: module.[[Status]] is LINKED.
-        ASSERT(cyclic->status() == CyclicModuleRecord::Status::Linked);
+        // 7. Assert: module.[[Status]] is LINKED or EVALUATED.
+        // EVALUATED is reachable for a module whose own body has run inside a cycle that is still
+        // awaiting; the walk below then reaches its EVALUATING-ASYNC cycle root and returns false.
+        // https://github.com/tc39/proposal-defer-import-eval/issues/86
+        ASSERT(cyclic->status() == CyclicModuleRecord::Status::Linked || cyclic->status() == CyclicModuleRecord::Status::Evaluated);
         // 8. If module.[[HasTLA]] is true, return false.
         if (cyclic->hasTLA())
             return false;
@@ -1064,7 +1066,7 @@ void AbstractModuleRecord::setModuleEnvironment(JSGlobalObject* globalObject, JS
         bool putResult = false;
         constexpr bool shouldThrowReadOnlyError = false;
         constexpr bool ignoreReadOnlyErrors = true;
-        symbolTablePutTouchWatchpointSet(moduleEnvironment, globalObject, vm.propertyNames->starNamespacePrivateName, m_moduleNamespaceObject.get(), shouldThrowReadOnlyError, ignoreReadOnlyErrors, putResult);
+        symbolTablePutTouchWatchpointSet(moduleEnvironment, globalObject, Identifiers::starNamespacePrivateName(), m_moduleNamespaceObject.get(), shouldThrowReadOnlyError, ignoreReadOnlyErrors, putResult);
         RETURN_IF_EXCEPTION(scope, void());
     }
     m_moduleEnvironment.set(vm, this, moduleEnvironment);
@@ -1207,7 +1209,7 @@ unsigned AbstractModuleRecord::innerModuleEvaluation(JSGlobalObject* globalObjec
             // 11.b.i. Let additionalModules be GatherAsynchronousTransitiveDependencies(requiredModule).
             // 11.b.ii. For each Module Record additionalModule of additionalModules, do
             //   11.b.ii.1. If evaluationList does not contain additionalModule, then append additionalModule to evaluationList.
-            UncheckedKeyHashSet<AbstractModuleRecord*> seen;
+            HashSet<AbstractModuleRecord*> seen;
             requiredModule->gatherAsynchronousTransitiveDependencies(evaluationList, seen);
         } else {
             // 11.c. Else if evaluationList does not contain requiredModule, then
@@ -1347,10 +1349,6 @@ unsigned AbstractModuleRecord::innerModuleLinking(JSGlobalObject* globalObject, 
     for (const ModuleRequest& request : module->requestedModules()) {
         // 9.a. Let requiredModule be GetImportedModule(module, request).
         AbstractModuleRecord* requiredModule = JSModuleLoader::getImportedModule(module, request);
-        {
-            Locker locker { cellLock() };
-            m_dependencies.set(request.m_specifier.string(), WriteBarrier<AbstractModuleRecord>(vm, this, requiredModule));
-        }
         checkSafeToRecurse(globalObject, scope);
         RETURN_IF_EXCEPTION(scope, invalid);
         // 9.b. Set index to ? InnerModuleLinking(requiredModule, stack, index).
@@ -1414,16 +1412,23 @@ static String printableName(const Identifier& ident)
 
 ScriptFetchParameters::Type AbstractModuleRecord::moduleType() const
 {
-    if (is<JSModuleRecord>(this))
-        return ScriptFetchParameters::JavaScript;
-    if (is<SyntheticModuleRecord>(this))
-        return ScriptFetchParameters::JSON;
-#if ENABLE(WEBASSEMBLY)
-    if (is<WebAssemblyModuleRecord>(this))
-        return ScriptFetchParameters::WebAssembly;
-#endif
-    RELEASE_ASSERT_NOT_REACHED();
-    return ScriptFetchParameters::None;
+    switch (m_sourceType) {
+    case SourceProviderSourceType::Text:
+        return ScriptFetchParameters::Type::Text;
+    case SourceProviderSourceType::JSON:
+        return ScriptFetchParameters::Type::JSON;
+    case SourceProviderSourceType::Module:
+    case SourceProviderSourceType::Program:
+        return ScriptFetchParameters::Type::JavaScript;
+    case SourceProviderSourceType::WebAssembly:
+        return ScriptFetchParameters::Type::WebAssembly;
+    case SourceProviderSourceType::CSS:
+        return ScriptFetchParameters::Type::CSS;
+    case SourceProviderSourceType::ImportMap:
+        RELEASE_ASSERT_NOT_REACHED();
+        return ScriptFetchParameters::Type::None;
+    }
+    return ScriptFetchParameters::Type::None;
 }
 
 void AbstractModuleRecord::setCycleRoot(VM& vm, CyclicModuleRecord* newRoot)
@@ -1478,8 +1483,8 @@ void AbstractModuleRecord::dump()
             break;
         }
     }
-    for (const auto& moduleName : m_starExportEntries)
-        dataLog("      [Star] module(", printableName(moduleName.get()), ")\n");
+    for (const auto& starExportEntry : m_starExportEntries)
+        dataLog("      [Star] module(", printableName(starExportEntry.first), ")\n");
 }
 
 } // namespace JSC

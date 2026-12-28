@@ -34,6 +34,7 @@
 #include "HTMLTokenizer.h"
 #include "InputTypeNames.h"
 #include "JSRequestPriority.h"
+#include "LazyLoading.h"
 #include "LinkLoader.h"
 #include "LinkRelAttribute.h"
 #include "Logging.h"
@@ -148,6 +149,15 @@ public:
             setURLToLoadAllowingReplacement(imageCandidate.string.view);
         }
 
+        // Resolve between href and imagesrcset for <link rel=preload as=image>, the same way
+        // LinkLoader::preloadIfNeeded does. Otherwise the scanner would fetch href while the
+        // link element fetches the source set candidate, downloading the image twice.
+        if (m_tagId == TagId::Link && m_linkIsPreload && !m_srcSetAttribute.isEmpty() && resourceType() == CachedResource::Type::ImageResource) {
+            auto sourceSize = SizesAttributeParser(m_sizesAttribute, m_document).effectiveSize();
+            ImageCandidate imageCandidate = bestFitSourceForImageAttributes(m_deviceScaleFactor, m_urlToLoad, m_srcSetAttribute, sourceSize);
+            setURLToLoadAllowingReplacement(imageCandidate.string.view);
+        }
+
         if (m_metaIsViewport && !m_metaContent.isNull())
             m_document->processViewport(m_metaContent, ViewportArguments::Type::ViewportMeta);
 
@@ -168,7 +178,7 @@ public:
             return nullptr;
 
         // Do not preload if lazyload is possible but metadata fetch is disabled.
-        if (HTMLImageElement::hasLazyLoadableAttributeValue(m_lazyloadAttribute))
+        if (LazyLoading::hasLazyAttributeValue(m_lazyloadAttribute))
             return nullptr;
 
         std::optional<ScriptType> scriptType;
@@ -195,10 +205,10 @@ public:
 
     bool isLazyloadingImage() const
     {
-        return m_tagId == TagId::Img && HTMLImageElement::hasLazyLoadableAttributeValue(m_lazyloadAttribute);
+        return m_tagId == TagId::Img && LazyLoading::hasLazyAttributeValue(m_lazyloadAttribute);
     }
 
-    static bool NODELETE match(const AtomString& name, const QualifiedName& qName)
+    NODELETE static bool match(const AtomString& name, const QualifiedName& qName)
     {
         ASSERT(isMainThread());
         return qName.localName() == name;
@@ -333,6 +343,10 @@ private:
                 m_fetchPriority = parseEnumerationFromString<RequestPriority>(attributeValue.toString()).value_or(RequestPriority::Auto);
             else if (match(attributeName, disabledAttr))
                 m_linkIsDisabled = true;
+            else if (match(attributeName, imagesrcsetAttr) && m_srcSetAttribute.isNull())
+                m_srcSetAttribute = attributeValue.toString();
+            else if (match(attributeName, imagesizesAttr) && m_sizesAttribute.isNull())
+                m_sizesAttribute = attributeValue.toString();
             break;
         case TagId::Input:
             if (match(attributeName, srcAttr))
@@ -350,7 +364,10 @@ private:
             }
             break;
         case TagId::Video:
-            processVideoAttribute(attributeName, attributeValue);
+            if (m_document->settings().lazyMediaLoadingEnabled() && match(attributeName, loadingAttr) && m_lazyloadAttribute.isNull())
+                m_lazyloadAttribute = attributeValue.toString();
+            else
+                processVideoAttribute(attributeName, attributeValue);
             break;
         case TagId::Base:
         case TagId::Style:
@@ -362,7 +379,7 @@ private:
         }
     }
 
-    static bool NODELETE relAttributeIsStyleSheet(const LinkRelAttribute& parsedAttribute)
+    NODELETE static bool relAttributeIsStyleSheet(const LinkRelAttribute& parsedAttribute)
     {
         return parsedAttribute.isStyleSheet && !parsedAttribute.isAlternate && !parsedAttribute.iconType && !parsedAttribute.isDNSPrefetch;
     }
@@ -384,7 +401,7 @@ private:
         m_urlToLoad = trimmedURL.toString();
     }
 
-    const String& NODELETE charset() const
+    NODELETE const String& charset() const LIFETIME_BOUND
     {
         return m_charset;
     }
@@ -601,7 +618,7 @@ void TokenPreloadScanner::updatePredictedBaseURL(const HTMLToken& token, bool sh
     auto* hrefAttribute = findAttribute(token.attributes(), hrefAsUTF16);
     if (!hrefAttribute)
         return;
-    URL temp { m_documentURL, StringImpl::create8BitIfPossible(hrefAttribute->value) };
+    URL temp { m_documentURL, StringImpl::create8BitIfPossible(hrefAttribute->value).ptr() };
     if (temp.isValid() && (!shouldRestrictBaseURLSchemes || SecurityPolicy::isBaseURLSchemeAllowed(temp)))
         m_predictedBaseElementURL = WTF::move(temp);
 }
@@ -619,7 +636,7 @@ void HTMLPreloadScanner::appendToEnd(const SegmentedString& source)
 
 void HTMLPreloadScanner::scan(HTMLResourcePreloader& preloader, Document& document)
 {
-    ASSERT(isMainThread()); // HTMLTokenizer::updateStateFor only works on the main thread.
+    RELEASE_ASSERT(isMainThread()); // HTMLTokenizer::updateStateFor only works on the main thread.
 
     const URL& startingBaseElementURL = document.baseElementURL();
 

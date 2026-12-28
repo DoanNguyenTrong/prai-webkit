@@ -55,6 +55,24 @@ std::optional<CalendarID> isBuiltinCalendar(StringView string)
     return entry->value;
 }
 
+void throwInvalidCalendarIdentifier(JSGlobalObject* globalObject, ThrowScope& scope, StringView identifier)
+{
+    throwRangeError(globalObject, scope, makeString("'"_s, ellipsizeAt(100, identifier), "' is not a valid calendar identifier"_s).impl());
+}
+
+// CanonicalizeCalendar ( id )
+// https://tc39.es/proposal-temporal/#sec-temporal-canonicalizecalendar
+CalendarID canonicalizeCalendar(JSGlobalObject* globalObject, StringView identifier)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    if (auto calendarId = isBuiltinCalendar(identifier)) [[likely]]
+        return *calendarId;
+    throwInvalidCalendarIdentifier(globalObject, scope, identifier);
+    return iso8601CalendarID();
+}
+
 // https://tc39.es/proposal-temporal/#sec-temporal-gettemporalcalendarslotvaluewithisodefault
 CalendarID getTemporalCalendarIdentifierWithISODefault(JSGlobalObject* globalObject, JSObject* item)
 {
@@ -75,7 +93,7 @@ CalendarID getTemporalCalendarIdentifierWithISODefault(JSGlobalObject* globalObj
         return zdt->calendarID();
 
     // Step 2: Let calendarLike be ? Get(item, "calendar").
-    JSValue calendarLike = item->get(globalObject, vm.propertyNames->calendar);
+    JSValue calendarLike = item->get(globalObject, Identifiers::calendarAtom());
     RETURN_IF_EXCEPTION(scope, iso8601CalendarID());
     // Step 3: If calendarLike is undefined, return "iso8601".
     if (calendarLike.isUndefined())
@@ -84,50 +102,30 @@ CalendarID getTemporalCalendarIdentifierWithISODefault(JSGlobalObject* globalObj
     RELEASE_AND_RETURN(scope, toTemporalCalendarIdentifier(globalObject, calendarLike));
 }
 
-// https://tc39.es/proposal-temporal/#sec-temporal-calendarresolvefields
-static void calendarResolveFields(JSGlobalObject* globalObject, std::optional<int32_t> year, unsigned month, std::optional<ParsedMonthCode> monthCode, TemporalDateFormat format, CalendarID calendarId)
-{
-    VM& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    bool isISO = calendarId == iso8601CalendarID();
-
-    if ((format == TemporalDateFormat::Date || format == TemporalDateFormat::YearMonth)
-        && !year) [[unlikely]] {
-        throwTypeError(globalObject, scope, "year must be supplied for this Temporal type"_s);
-        return;
-    }
-    if (monthCode) {
-        if (isISO) {
-            if (monthCode->isLeapMonth) [[unlikely]] {
-                throwRangeError(globalObject, scope, "iso8601 calendar does not have leap months"_s);
-                return;
-            }
-            if (monthCode->monthNumber > 12) [[unlikely]] {
-                throwRangeError(globalObject, scope, "month must be <= 12 with iso8601 calendar"_s);
-                return;
-            }
-            if (month != monthCode->monthNumber) [[unlikely]] {
-                throwRangeError(globalObject, scope, "month does not match month code"_s);
-                return;
-            }
-        }
-        // For non-ISO calendars, monthCode validation is handled by the ICU calendar.
-    }
-}
-
 // temporal_rs: CalendarFields::from_prop_bag
 // https://tc39.es/proposal-temporal/#sec-temporal-preparecalendarfields
 template<FieldSetType type>
-TemporalCore::CalendarFieldsIn readCalendarFieldsFromObject(JSGlobalObject* globalObject, JSObject* bag, CalendarID calendarId)
+TemporalCore::CalendarFieldsIn readCalendarFieldsFromObject(JSGlobalObject* globalObject, JSObject* bag, CalendarID calendarId, TemporalCore::TimeFieldsIn* timeFieldsOut)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     TemporalCore::CalendarFieldsIn fields;
 
+    auto readTimeField = [&](JSValue val, std::optional<double>& target) {
+        if (val.isUndefined())
+            return;
+        double d = val.toIntegerWithTruncation(globalObject);
+        RETURN_IF_EXCEPTION(scope, void());
+        if (!std::isfinite(d)) [[unlikely]] {
+            throwRangeError(globalObject, scope, "Temporal time properties must be finite"_s);
+            return;
+        }
+        target = d;
+    };
+
     // day (not read for YearMonth per spec)
     if constexpr (type != FieldSetType::YearMonth) {
-        JSValue dayProp = bag->get(globalObject, vm.propertyNames->day);
+        JSValue dayProp = bag->get(globalObject, Identifiers::dayAtom());
         RETURN_IF_EXCEPTION(scope, fields);
         if (!dayProp.isUndefined()) {
             double d = dayProp.toIntegerWithTruncation(globalObject);
@@ -142,13 +140,13 @@ TemporalCore::CalendarFieldsIn readCalendarFieldsFromObject(JSGlobalObject* glob
 
     // era, eraYear (only for calendars with eras)
     if (TemporalCore::calendarHasEras(calendarId)) {
-        JSValue eraProp = bag->get(globalObject, Identifier::fromString(vm, "era"_s));
+        JSValue eraProp = bag->get(globalObject, Identifiers::eraAtom());
         RETURN_IF_EXCEPTION(scope, fields);
         if (!eraProp.isUndefined()) {
             fields.era = eraProp.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, fields);
         }
-        JSValue eraYearProp = bag->get(globalObject, Identifier::fromString(vm, "eraYear"_s));
+        JSValue eraYearProp = bag->get(globalObject, Identifiers::eraYearAtom());
         RETURN_IF_EXCEPTION(scope, fields);
         if (!eraYearProp.isUndefined()) {
             double ey = eraYearProp.toIntegerWithTruncation(globalObject);
@@ -159,16 +157,35 @@ TemporalCore::CalendarFieldsIn readCalendarFieldsFromObject(JSGlobalObject* glob
             }
             fields.eraYear = clampTo<int32_t>(ey);
         }
-        // era and eraYear must be provided together or not at all.
-        if (fields.era.has_value() != fields.eraYear.has_value()) [[unlikely]] {
-            throwTypeError(globalObject, scope, "era and eraYear must both be present or both absent"_s);
-            return fields;
-        }
+    }
+
+    // hour, microsecond, millisecond, minute (DateTime only; alphabetically before month)
+    if constexpr (type == FieldSetType::DateTime) {
+        ASSERT(timeFieldsOut);
+        JSValue hourProp = bag->get(globalObject, Identifiers::hourAtom());
+        RETURN_IF_EXCEPTION(scope, fields);
+        readTimeField(hourProp, timeFieldsOut->hour);
+        RETURN_IF_EXCEPTION(scope, fields);
+
+        JSValue microsecondProp = bag->get(globalObject, Identifiers::microsecondAtom());
+        RETURN_IF_EXCEPTION(scope, fields);
+        readTimeField(microsecondProp, timeFieldsOut->microsecond);
+        RETURN_IF_EXCEPTION(scope, fields);
+
+        JSValue millisecondProp = bag->get(globalObject, Identifiers::millisecondAtom());
+        RETURN_IF_EXCEPTION(scope, fields);
+        readTimeField(millisecondProp, timeFieldsOut->millisecond);
+        RETURN_IF_EXCEPTION(scope, fields);
+
+        JSValue minuteProp = bag->get(globalObject, Identifiers::minuteAtom());
+        RETURN_IF_EXCEPTION(scope, fields);
+        readTimeField(minuteProp, timeFieldsOut->minute);
+        RETURN_IF_EXCEPTION(scope, fields);
     }
 
     // month
     {
-        JSValue monthProp = bag->get(globalObject, vm.propertyNames->month);
+        JSValue monthProp = bag->get(globalObject, Identifiers::monthAtom());
         RETURN_IF_EXCEPTION(scope, fields);
         if (!monthProp.isUndefined()) {
             double m = monthProp.toIntegerWithTruncation(globalObject);
@@ -181,28 +198,32 @@ TemporalCore::CalendarFieldsIn readCalendarFieldsFromObject(JSGlobalObject* glob
         }
     }
 
-    // monthCode
+    // monthCode (~to-month-code~: ParseMonthCode)
     {
-        JSValue mcProp = bag->get(globalObject, vm.propertyNames->monthCode);
+        JSValue mcProp = bag->get(globalObject, Identifiers::monthCodeAtom());
         RETURN_IF_EXCEPTION(scope, fields);
         if (!mcProp.isUndefined()) {
-            auto mcPrimitive = mcProp.toPrimitive(globalObject, PreferString);
+            fields.monthCode = parseMonthCode(globalObject, mcProp);
             RETURN_IF_EXCEPTION(scope, fields);
-            if (mcPrimitive.isString()) {
-                auto mcStr = asString(mcPrimitive)->value(globalObject);
-                RETURN_IF_EXCEPTION(scope, fields);
-                fields.monthCode = ISO8601::parseMonthCode(mcStr);
-                if (!fields.monthCode) [[unlikely]] {
-                    throwRangeError(globalObject, scope, "Invalid monthCode"_s);
-                    return fields;
-                }
-            }
         }
+    }
+
+    // nanosecond, second (DateTime only; alphabetically before year)
+    if constexpr (type == FieldSetType::DateTime) {
+        JSValue nanosecondProp = bag->get(globalObject, Identifiers::nanosecondAtom());
+        RETURN_IF_EXCEPTION(scope, fields);
+        readTimeField(nanosecondProp, timeFieldsOut->nanosecond);
+        RETURN_IF_EXCEPTION(scope, fields);
+
+        JSValue secondProp = bag->get(globalObject, Identifiers::secondAtom());
+        RETURN_IF_EXCEPTION(scope, fields);
+        readTimeField(secondProp, timeFieldsOut->second);
+        RETURN_IF_EXCEPTION(scope, fields);
     }
 
     // year
     {
-        JSValue yearProp = bag->get(globalObject, vm.propertyNames->year);
+        JSValue yearProp = bag->get(globalObject, Identifiers::yearAtom());
         RETURN_IF_EXCEPTION(scope, fields);
         if (!yearProp.isUndefined()) {
             double y = yearProp.toIntegerWithTruncation(globalObject);
@@ -243,7 +264,7 @@ ZonedDateTimeFields readZonedDateTimeFieldsFromObject(JSGlobalObject* globalObje
     // day (~to-positive-integer-with-truncation~)
     // Not in requiredFieldNames («time-zone» only) — a missing day is caught later in CalendarResolveFields.
     {
-        JSValue v = bag->get(globalObject, vm.propertyNames->day);
+        JSValue v = bag->get(globalObject, Identifiers::dayAtom());
         RETURN_IF_EXCEPTION(scope, result);
         if (!v.isUndefined()) {
             double d = v.toIntegerWithTruncation(globalObject);
@@ -261,14 +282,14 @@ ZonedDateTimeFields readZonedDateTimeFieldsFromObject(JSGlobalObject* globalObje
     // era (~to-string~), eraYear (~to-integer-with-truncation~)
     // CalendarExtraFields contributes these for era-based calendars (alphabetically between day and hour).
     if (TemporalCore::calendarHasEras(calendarId)) {
-        JSValue eraVal = bag->get(globalObject, Identifier::fromString(vm, "era"_s));
+        JSValue eraVal = bag->get(globalObject, Identifiers::eraAtom());
         RETURN_IF_EXCEPTION(scope, result);
         if (!eraVal.isUndefined()) {
             result.dateFields.era = eraVal.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, result);
             result.anyFieldSet = true;
         }
-        JSValue eraYearVal = bag->get(globalObject, Identifier::fromString(vm, "eraYear"_s));
+        JSValue eraYearVal = bag->get(globalObject, Identifiers::eraYearAtom());
         RETURN_IF_EXCEPTION(scope, result);
         if (!eraYearVal.isUndefined()) {
             double ey = eraYearVal.toIntegerWithTruncation(globalObject);
@@ -279,11 +300,6 @@ ZonedDateTimeFields readZonedDateTimeFieldsFromObject(JSGlobalObject* globalObje
             }
             result.dateFields.eraYear = clampTo<int32_t>(ey);
             result.anyFieldSet = true;
-        }
-        // CalendarResolveFields requires era and eraYear to be present together or both absent.
-        if (result.dateFields.era.has_value() != result.dateFields.eraYear.has_value()) [[unlikely]] {
-            throwTypeError(globalObject, scope, "era and eraYear must both be present or both absent"_s);
-            return result;
         }
     }
 
@@ -304,18 +320,18 @@ ZonedDateTimeFields readZonedDateTimeFieldsFromObject(JSGlobalObject* globalObje
     };
 
     // hour, microsecond, millisecond, minute (~to-integer-with-truncation~)
-    readTimeField(vm.propertyNames->hour, result.hour);
+    readTimeField(Identifiers::hourAtom(), result.hour);
     RETURN_IF_EXCEPTION(scope, result);
-    readTimeField(vm.propertyNames->microsecond, result.microsecond);
+    readTimeField(Identifiers::microsecondAtom(), result.microsecond);
     RETURN_IF_EXCEPTION(scope, result);
-    readTimeField(vm.propertyNames->millisecond, result.millisecond);
+    readTimeField(Identifiers::millisecondAtom(), result.millisecond);
     RETURN_IF_EXCEPTION(scope, result);
-    readTimeField(vm.propertyNames->minute, result.minute);
+    readTimeField(Identifiers::minuteAtom(), result.minute);
     RETURN_IF_EXCEPTION(scope, result);
 
     // month (~to-positive-integer-with-truncation~)
     {
-        JSValue v = bag->get(globalObject, vm.propertyNames->month);
+        JSValue v = bag->get(globalObject, Identifiers::monthAtom());
         RETURN_IF_EXCEPTION(scope, result);
         if (!v.isUndefined()) {
             double m = v.toIntegerWithTruncation(globalObject);
@@ -332,7 +348,7 @@ ZonedDateTimeFields readZonedDateTimeFieldsFromObject(JSGlobalObject* globalObje
 
     // monthCode (~to-month-code~: ParseMonthCode)
     {
-        JSValue v = bag->get(globalObject, vm.propertyNames->monthCode);
+        JSValue v = bag->get(globalObject, Identifiers::monthCodeAtom());
         RETURN_IF_EXCEPTION(scope, result);
         if (!v.isUndefined()) {
             result.dateFields.monthCode = parseMonthCode(globalObject, v);
@@ -343,13 +359,13 @@ ZonedDateTimeFields readZonedDateTimeFieldsFromObject(JSGlobalObject* globalObje
     }
 
     // nanosecond (~to-integer-with-truncation~)
-    readTimeField(vm.propertyNames->nanosecond, result.nanosecond);
+    readTimeField(Identifiers::nanosecondAtom(), result.nanosecond);
     RETURN_IF_EXCEPTION(scope, result);
 
     // offset (~to-offset-string~: ToPrimitive + String check + ParseDateTimeUTCOffset)
     // Pre-parsed to nanoseconds rather than storing the raw string.
     {
-        JSValue v = bag->get(globalObject, vm.propertyNames->offset);
+        JSValue v = bag->get(globalObject, Identifiers::offsetAtom());
         RETURN_IF_EXCEPTION(scope, result);
         if (!v.isUndefined()) {
             JSValue prim = v.toPrimitive(globalObject, PreferString);
@@ -358,11 +374,11 @@ ZonedDateTimeFields readZonedDateTimeFieldsFromObject(JSGlobalObject* globalObje
                 throwTypeError(globalObject, scope, "offset must be a string"_s);
                 return result;
             }
-            String offsetStr = asString(prim)->value(globalObject);
+            String offsetStr { asString(prim)->value(globalObject)->get() };
             RETURN_IF_EXCEPTION(scope, result);
             auto parsed = ISO8601::parseUTCOffset(offsetStr);
             if (!parsed) [[unlikely]] {
-                throwRangeError(globalObject, scope, makeString("'"_s, ellipsizeAt(100, offsetStr), "' is not a valid UTC offset string"_s));
+                throwRangeError(globalObject, scope, makeString("'"_s, ellipsizeAt(100, offsetStr), "' is not a valid UTC offset string"_s).impl());
                 return result;
             }
             result.offsetNs = *parsed;
@@ -371,27 +387,33 @@ ZonedDateTimeFields readZonedDateTimeFieldsFromObject(JSGlobalObject* globalObje
     }
 
     // second (~to-integer-with-truncation~)
-    readTimeField(vm.propertyNames->second, result.second);
+    readTimeField(Identifiers::secondAtom(), result.second);
     RETURN_IF_EXCEPTION(scope, result);
 
-    // timeZone (~to-temporal-time-zone-identifier~; Full mode only — step 9.d required field)
+    // timeZone (~to-temporal-time-zone-identifier~): required only for Full (step 9.d); read but
+    // optional for RelativeToDuration; not read at all for Partial (with() has no timeZone field).
     if constexpr (mode != ZonedDateTimeFieldMode::Partial) {
-        JSValue v = bag->get(globalObject, vm.propertyNames->timeZone);
+        JSValue v = bag->get(globalObject, Identifiers::timeZoneAtom());
         RETURN_IF_EXCEPTION(scope, result);
-        if (v.isUndefined()) [[unlikely]] {
-            throwTypeError(globalObject, scope, "Temporal.ZonedDateTime.from: timeZone property is required"_s);
-            return result;
+        if constexpr (mode == ZonedDateTimeFieldMode::Full) {
+            if (v.isUndefined()) [[unlikely]] {
+                throwTypeError(globalObject, scope, "Temporal.ZonedDateTime.from: timeZone property is required"_s);
+                return result;
+            }
         }
-        // ToTemporalTimeZoneIdentifier: accepts ZonedDateTime or String.
-        auto timeZone = toTemporalTimeZoneIdentifier(globalObject, v);
-        RETURN_IF_EXCEPTION(scope, result);
-        ASSERT(timeZone);
-        result.timeZone = *timeZone;
+        if (!v.isUndefined()) {
+            // ToTemporalTimeZoneIdentifier: accepts ZonedDateTime or String.
+            auto timeZone = toTemporalTimeZoneIdentifier(globalObject, v);
+            RETURN_IF_EXCEPTION(scope, result);
+            ASSERT(timeZone);
+            result.timeZone = *timeZone;
+            result.timeZonePresent = true;
+        }
     }
 
     // year (~to-integer-with-truncation~)
     {
-        JSValue v = bag->get(globalObject, vm.propertyNames->year);
+        JSValue v = bag->get(globalObject, Identifiers::yearAtom());
         RETURN_IF_EXCEPTION(scope, result);
         if (!v.isUndefined()) {
             // Step 9.c: apply ~to-integer-with-truncation~.
@@ -445,56 +467,6 @@ std::optional<ParsedMonthCode> parseMonthCode(JSGlobalObject* globalObject, JSVa
     return parsed;
 }
 
-// https://tc39.es/proposal-temporal/#sec-temporal-isodatefromfields
-ISO8601::PlainDate isoDateFromFields(JSGlobalObject* globalObject, TemporalDateFormat format, int32_t year, uint32_t month, uint32_t day, std::optional<ParsedMonthCode> monthCode, TemporalOverflow overflow, CalendarID calendarId)
-{
-
-    VM& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    calendarResolveFields(globalObject, year, month, monthCode, format, calendarId);
-    RETURN_IF_EXCEPTION(scope, { });
-
-    ASSERT(month > 0);
-    ASSERT(day > 0);
-
-    if (calendarId != iso8601CalendarID()) {
-        auto result = TemporalCore::calendarDateFromFields(
-            calendarId, std::optional<int32_t>(year), static_cast<uint8_t>(month), static_cast<uint8_t>(day),
-            std::nullopt, std::nullopt, monthCode, overflow);
-        if (!result) [[unlikely]] {
-            throwRangeError(globalObject, scope, String(result.error().message));
-            return { };
-        }
-        return *result;
-    }
-
-    if (overflow == TemporalOverflow::Constrain) {
-        month = std::min<uint32_t>(month, 12);
-        day = std::min<uint32_t>(day, ISO8601::daysInMonth(year, month));
-    }
-
-    auto plainDate = TemporalPlainDate::validateAndCreateISODateRecord(globalObject, ISO8601::Duration(year, month, 0LL, day, 0LL, 0LL, 0LL, 0LL, Int128(0), Int128(0)));
-    RETURN_IF_EXCEPTION(scope, { });
-
-    bool valid = true;
-    switch (format) {
-    case TemporalDateFormat::YearMonth:
-        valid = ISO8601::isYearMonthWithinLimits(plainDate.year(), plainDate.month());
-        break;
-    default:
-        valid = ISO8601::isDateTimeWithinLimits(plainDate.year(), plainDate.month(), plainDate.day(), 12, 0, 0, 0, 0, 0);
-        break;
-    }
-
-    if (!valid) [[unlikely]] {
-        throwRangeError(globalObject, scope, "date time is out of range of ECMAScript representation"_s);
-        return { };
-    }
-
-    return plainDate;
-}
-
 // https://tc39.es/proposal-temporal/#sec-temporal-interprettemporaldatetimefields
 ISO8601::PlainDateTime interpretTemporalDateTimeFields(JSGlobalObject* globalObject, CalendarID calendarId,
     const TemporalCore::CalendarFieldsIn& dateFields, const TemporalCore::TimeFieldsIn& timeFields,
@@ -507,9 +479,9 @@ ISO8601::PlainDateTime interpretTemporalDateTimeFields(JSGlobalObject* globalObj
     auto dateResult = TemporalCore::dateFromFields(calendarId, dateFields, overflow);
     if (!dateResult) [[unlikely]] {
         if (dateResult.error().kind == TemporalErrorKind::TypeError)
-            throwTypeError(globalObject, scope, String(dateResult.error().message));
+            throwTypeError(globalObject, scope, dateResult.error().message.get());
         else
-            throwRangeError(globalObject, scope, String(dateResult.error().message));
+            throwRangeError(globalObject, scope, dateResult.error().message.get());
         return { };
     }
 
@@ -534,7 +506,7 @@ ISO8601::PlainDate isoDateAdd(JSGlobalObject* globalObject, const ISO8601::Plain
     if (!result) [[unlikely]] {
         VM& vm = globalObject->vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
-        throwRangeError(globalObject, scope, result.error().message);
+        throwRangeError(globalObject, scope, result.error().message.get());
         return { };
     }
     return *result;
@@ -549,28 +521,30 @@ ISO8601::PlainDate calendarDateAdd(JSGlobalObject* globalObject, CalendarID cale
     if (!result) [[unlikely]] {
         VM& vm = globalObject->vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
-        throwRangeError(globalObject, scope, result.error().message);
+        throwRangeError(globalObject, scope, result.error().message.get());
         return { };
     }
     return *result;
 }
 
-// https://tc39.es/proposal-temporal/#sec-temporal-calendardateuntil
-ISO8601::Duration calendarDateUntil(CalendarID calendarId, const ISO8601::PlainDate& one, const ISO8601::PlainDate& two, TemporalUnit largestUnit)
+ISO8601::Duration calendarDateUntil(JSGlobalObject* globalObject, CalendarID calendarId, const ISO8601::PlainDate& one, const ISO8601::PlainDate& two, TemporalUnit largestUnit)
 {
-    if (calendarId == iso8601CalendarID())
-        return TemporalCore::calendarDateUntil(one, two, largestUnit);
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     auto result = TemporalCore::calendarDateUntil(calendarId, one, two, largestUnit);
-    if (!result) [[unlikely]]
+    if (!result) [[unlikely]] {
+        throwTemporalError(globalObject, scope, result.error());
         return { };
+    }
     return *result;
 }
 
-template TemporalCore::CalendarFieldsIn readCalendarFieldsFromObject<FieldSetType::Date>(JSGlobalObject*, JSObject*, CalendarID);
-template TemporalCore::CalendarFieldsIn readCalendarFieldsFromObject<FieldSetType::YearMonth>(JSGlobalObject*, JSObject*, CalendarID);
-template TemporalCore::CalendarFieldsIn readCalendarFieldsFromObject<FieldSetType::MonthDay>(JSGlobalObject*, JSObject*, CalendarID);
+template TemporalCore::CalendarFieldsIn readCalendarFieldsFromObject<FieldSetType::Date>(JSGlobalObject*, JSObject*, CalendarID, TemporalCore::TimeFieldsIn*);
+template TemporalCore::CalendarFieldsIn readCalendarFieldsFromObject<FieldSetType::YearMonth>(JSGlobalObject*, JSObject*, CalendarID, TemporalCore::TimeFieldsIn*);
+template TemporalCore::CalendarFieldsIn readCalendarFieldsFromObject<FieldSetType::MonthDay>(JSGlobalObject*, JSObject*, CalendarID, TemporalCore::TimeFieldsIn*);
+template TemporalCore::CalendarFieldsIn readCalendarFieldsFromObject<FieldSetType::DateTime>(JSGlobalObject*, JSObject*, CalendarID, TemporalCore::TimeFieldsIn*);
 
 template ZonedDateTimeFields readZonedDateTimeFieldsFromObject<ZonedDateTimeFieldMode::Full>(JSGlobalObject*, JSObject*, CalendarID);
 template ZonedDateTimeFields readZonedDateTimeFieldsFromObject<ZonedDateTimeFieldMode::Partial>(JSGlobalObject*, JSObject*, CalendarID);
+template ZonedDateTimeFields readZonedDateTimeFieldsFromObject<ZonedDateTimeFieldMode::RelativeToDuration>(JSGlobalObject*, JSObject*, CalendarID);
 
 } // namespace JSC

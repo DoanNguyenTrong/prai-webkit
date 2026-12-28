@@ -33,7 +33,7 @@
 #include "FTLState.h"
 #include "Options.h"
 
-namespace JSC { namespace B3 {
+namespace JSC::B3 {
 
 bool shouldDumpIR(Procedure& procedure, B3CompilationMode mode)
 {
@@ -71,11 +71,9 @@ bool shouldSaveIRBeforePhase()
 
 GPRReg extendedOffsetAddrRegister()
 {
-    RELEASE_ASSERT(isARM64() || isRISCV64() || isARM_THUMB2());
+    RELEASE_ASSERT(isARM64() || isRISCV64());
 #if CPU(ARM64) || CPU(RISCV64)
     return MacroAssembler::linkRegister;
-#elif CPU(ARM)
-    return MacroAssembler::dataTempRegister;
 #elif CPU(X86_64)
     return GPRReg::InvalidGPRReg;
 #else
@@ -83,6 +81,6 @@ GPRReg extendedOffsetAddrRegister()
 #endif
 }
 
-} } // namespace JSC::B3
+} // namespace JSC::B3
 
 #endif // ENABLE(B3_JIT)

@@ -30,7 +30,7 @@
 #include "ObjectConstructor.h"
 #include "ProfilerDumper.h"
 
-namespace JSC { namespace Profiler {
+namespace JSC::Profiler {
 
 OSRExit::OSRExit(unsigned id, const OriginStack& origin, ExitKind kind, bool isWatchpoint)
     : m_origin(origin)
@@ -46,13 +46,12 @@ OSRExit::~OSRExit() = default;
 Ref<JSON::Value> OSRExit::toJSON(Dumper& dumper) const
 {
     auto result = JSON::Object::create();
-    result->setDouble(dumper.keys().m_id, m_id);
-    result->setValue(dumper.keys().m_origin, m_origin.toJSON(dumper));
-    result->setString(dumper.keys().m_exitKind, enumName(m_exitKind));
-    result->setBoolean(dumper.keys().m_isWatchpoint, !!m_isWatchpoint);
-    result->setDouble(dumper.keys().m_count, m_counter);
+    result->setDouble(dumper.keys().m_id.get(), m_id);
+    result->setValue(dumper.keys().m_origin.get(), m_origin.toJSON(dumper));
+    result->setString(dumper.keys().m_exitKind.get(), enumName(m_exitKind));
+    result->setBoolean(dumper.keys().m_isWatchpoint.get(), !!m_isWatchpoint);
+    result->setDouble(dumper.keys().m_count.get(), m_counter);
     return result;
 }
 
-} } // namespace JSC::Profiler
-
+} // namespace JSC::Profiler

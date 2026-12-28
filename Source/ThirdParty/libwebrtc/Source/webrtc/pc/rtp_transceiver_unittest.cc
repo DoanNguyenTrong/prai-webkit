@@ -12,6 +12,7 @@
 
 #include "pc/rtp_transceiver.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -28,6 +29,7 @@
 #include "api/media_types.h"
 #include "api/peer_connection_interface.h"
 #include "api/rtc_error.h"
+#include "api/rtp_header_extension_id.h"
 #include "api/rtp_parameters.h"
 #include "api/rtp_transceiver_direction.h"
 #include "api/scoped_refptr.h"
@@ -40,6 +42,7 @@
 #include "media/base/fake_media_engine.h"
 #include "media/base/media_channel.h"
 #include "media/base/media_config.h"
+#include "media/base/stream_params.h"
 #include "media/engine/fake_webrtc_call.h"
 #include "p2p/dtls/fake_dtls_transport.h"
 #include "pc/codec_vendor.h"
@@ -100,14 +103,15 @@ scoped_refptr<RtpTransceiver> CreateAudioTransceiverWithChannel(
       CryptoOptions(), nullptr, std::vector<RtpHeaderExtensionCapability>(),
       false, std::vector<SimulcastLayer>(), [] {});
 
-  ScopedOperationsBatcher worker_tasks(context->worker_thread());
+  ScopedOperationsBatcher worker_tasks(context->network_thread());
   ScopedOperationsBatcher network_tasks(context->network_thread());
   transceiver->CreateChannel("0", call, MediaConfig(), false, CryptoOptions(),
-                             audio_options, VideoOptions(), nullptr,
-                             std::move(transport_lookup), worker_tasks,
+                             nullptr, std::move(transport_lookup), worker_tasks,
                              network_tasks);
 
-  RTC_CHECK(worker_tasks.Run().ok());
+  // CreateChannel does not schedule any worker tasks when the transceiver is
+  // constructed with pre-allocated channels, so `worker_tasks` should be empty.
+  RTC_CHECK(worker_tasks.IsEmpty());
   RTC_CHECK(network_tasks.Run().ok());
 
   return transceiver;
@@ -129,14 +133,15 @@ scoped_refptr<RtpTransceiver> CreateVideoTransceiverWithChannel(
       CryptoOptions(), nullptr, std::vector<RtpHeaderExtensionCapability>(),
       false, std::vector<SimulcastLayer>(), [] {});
 
-  ScopedOperationsBatcher worker_tasks(context->worker_thread());
+  ScopedOperationsBatcher worker_tasks(context->network_thread());
   ScopedOperationsBatcher network_tasks(context->network_thread());
   transceiver->CreateChannel("0", call, MediaConfig(), false, CryptoOptions(),
-                             AudioOptions(), video_options, nullptr,
-                             std::move(transport_lookup), worker_tasks,
+                             nullptr, std::move(transport_lookup), worker_tasks,
                              network_tasks);
 
-  RTC_CHECK(worker_tasks.Run().ok());
+  // CreateChannel does not schedule any worker tasks when the transceiver is
+  // constructed with pre-allocated channels, so `worker_tasks` should be empty.
+  RTC_CHECK(worker_tasks.IsEmpty());
   RTC_CHECK(network_tasks.Run().ok());
 
   return transceiver;
@@ -171,7 +176,6 @@ class RtpTransceiverTest : public testing::Test {
   static PeerConnectionFactoryDependencies MakeDependencies() {
     PeerConnectionFactoryDependencies d;
     d.network_thread = Thread::Current();
-    d.worker_thread = Thread::Current();
     d.signaling_thread = Thread::Current();
     EnableFakeMedia(d, std::make_unique<FakeMediaEngine>());
     return d;
@@ -189,21 +193,18 @@ class RtpTransceiverDoubleThreadTest : public testing::Test {
   RtpTransceiverDoubleThreadTest()
       : env_(CreateTestEnvironment()),
         network_thread_(Thread::Create()),
-        worker_thread_(Thread::Create()),
-        dependencies_(
-            MakeDependencies(network_thread_.get(), worker_thread_.get())),
+        dependencies_(MakeDependencies(network_thread_.get())),
         context_(ConnectionContext::Create(env_, &dependencies_)),
         codec_lookup_helper_(context_.get(), env_.field_trials()) {
     network_thread_->Start();
-    worker_thread_->Start();
-    context_->worker_thread()->BlockingCall([&]() {
+    context_->network_thread()->BlockingCall([&]() {
       media_engine_ref_ =
           std::make_unique<ConnectionContext::MediaEngineReference>(context_);
     });
   }
 
   ~RtpTransceiverDoubleThreadTest() override {
-    context_->worker_thread()->BlockingCall(
+    context_->network_thread()->BlockingCall(
         [&]() { media_engine_ref_.reset(); });
   }
 
@@ -217,11 +218,9 @@ class RtpTransceiverDoubleThreadTest : public testing::Test {
 
  private:
   static PeerConnectionFactoryDependencies MakeDependencies(
-      Thread* network_thread,
-      Thread* worker_thread) {
+      Thread* network_thread) {
     PeerConnectionFactoryDependencies d;
     d.network_thread = network_thread;
-    d.worker_thread = worker_thread;
     d.signaling_thread = Thread::Current();
     RTC_LOG(LS_INFO) << "MakeDependencies signaling_thread="
                      << d.signaling_thread;
@@ -232,7 +231,6 @@ class RtpTransceiverDoubleThreadTest : public testing::Test {
   test::RunLoop main_thread_;
   Environment env_;
   std::unique_ptr<Thread> network_thread_;
-  std::unique_ptr<Thread> worker_thread_;
   PeerConnectionFactoryDependencies dependencies_;
   scoped_refptr<ConnectionContext> context_;
   std::unique_ptr<ConnectionContext::MediaEngineReference> media_engine_ref_;
@@ -254,7 +252,8 @@ class RtpTransceiverTestWithFakeCall : public RtpTransceiverTest {
 TEST_F(RtpTransceiverTest, CannotSetChannelOnStoppedTransceiver) {
   const std::string content_name("my_mid");
   auto transceiver = make_ref_counted<RtpTransceiver>(
-      env(), MediaType::AUDIO, context(), codec_lookup_helper(), nullptr);
+      env(), MediaType::AUDIO, context(), codec_lookup_helper(), nullptr,
+      AudioOptions(), VideoOptions());
   transceiver->set_mid(content_name);
   auto channel1 = std::make_unique<NiceMock<MockChannelInterface>>();
   EXPECT_CALL(*channel1, media_type()).WillRepeatedly(Return(MediaType::AUDIO));
@@ -285,7 +284,8 @@ TEST_F(RtpTransceiverTest, CannotSetChannelOnStoppedTransceiver) {
 TEST_F(RtpTransceiverTest, CanUnsetChannelOnStoppedTransceiver) {
   const std::string content_name("my_mid");
   auto transceiver = make_ref_counted<RtpTransceiver>(
-      env(), MediaType::VIDEO, context(), codec_lookup_helper(), nullptr);
+      env(), MediaType::VIDEO, context(), codec_lookup_helper(), nullptr,
+      AudioOptions(), VideoOptions());
   transceiver->set_mid(content_name);
   auto channel = std::make_unique<NiceMock<MockChannelInterface>>();
   EXPECT_CALL(*channel, media_type()).WillRepeatedly(Return(MediaType::VIDEO));
@@ -307,7 +307,8 @@ TEST_F(RtpTransceiverTest, CanUnsetChannelOnStoppedTransceiver) {
 TEST_F(RtpTransceiverTestWithFakeCall, TransportNameIsUpdated) {
   const std::string content_name("my_mid");
 
-  auto fake_dtls = std::make_unique<FakeDtlsTransport>("test_transport", false);
+  auto fake_dtls =
+      std::make_unique<FakeDtlsTransport>(env(), "test_transport", false);
   auto rtp_transport = std::make_unique<RtpTransport>(/*rtcp_mux_enabled=*/true,
                                                       env().field_trials());
   rtp_transport->SetRtpPacketTransport(fake_dtls.get());
@@ -362,7 +363,7 @@ class RtpTransceiverUnifiedPlanTest : public RtpTransceiverTest {
             Thread::Current(), Thread::Current(), std::move(receiver)),
         context(), codec_lookup_helper(),
         media_engine()->voice().GetRtpHeaderExtensions(&env().field_trials()),
-        /* on_negotiation_needed= */ [] {});
+        /* on_negotiation_needed= */ [] {}, AudioOptions(), VideoOptions());
   }
 };
 
@@ -387,6 +388,46 @@ TEST_F(RtpTransceiverUnifiedPlanTest, StopSetsDirection) {
   EXPECT_EQ(RtpTransceiverDirection::kStopped, transceiver->direction());
   EXPECT_EQ(RtpTransceiverDirection::kStopped,
             *transceiver->current_direction());
+}
+
+// Applying content to the channel can fail after the media channel has been
+// partially updated. The parameters that the senders cache must still be
+// updated with the parameters of the media channel.
+TEST_F(RtpTransceiverUnifiedPlanTest,
+       UpdatesSenderParametersWhenSettingContentFails) {
+  constexpr uint32_t kSsrc = 1234;
+  scoped_refptr<MockRtpSenderInternal> sender = MockSender(MediaType::AUDIO);
+  EXPECT_CALL(*sender, ssrc()).WillRepeatedly(Return(kSsrc));
+  scoped_refptr<RtpTransceiver> transceiver =
+      CreateTransceiver(sender, MockReceiver(MediaType::AUDIO));
+
+  FakeVoiceMediaSendChannel send_channel(AudioOptions(), Thread::Current());
+  send_channel.AddSendStream(StreamParams::CreateLegacy(kSsrc));
+  const RtpParameters expected_parameters =
+      send_channel.GetRtpSendParameters(kSsrc);
+  ASSERT_EQ(expected_parameters.encodings.size(), 1u);
+
+  const std::string content_name("my_mid");
+  transceiver->set_mid(content_name);
+  auto channel = std::make_unique<NiceMock<MockChannelInterface>>();
+  EXPECT_CALL(*channel, media_type()).WillRepeatedly(Return(MediaType::AUDIO));
+  EXPECT_CALL(*channel, mid()).WillRepeatedly(ReturnRef(content_name));
+  EXPECT_CALL(*channel, SetRtpTransport(_)).WillRepeatedly(Return(true));
+  EXPECT_CALL(*channel, media_send_channel())
+      .WillRepeatedly(Return(&send_channel));
+  EXPECT_CALL(*channel, SetLocalContent(_, _))
+      .WillOnce(Return(RTCError::InvalidParameter()));
+  ASSERT_TRUE(transceiver->SetChannelForTest(std::move(channel)).ok());
+
+  EXPECT_CALL(*sender, SetCachedParameters(Optional(expected_parameters)));
+
+  AudioContentDescription description;
+  ScopedOperationsBatcher batcher(context()->network_thread());
+  transceiver->SetChannelLocalContent(&description, SdpType::kOffer, batcher);
+  EXPECT_FALSE(batcher.Run().ok());
+
+  EXPECT_CALL(*sender, SetMediaChannel(IsNull())).WillRepeatedly(Return());
+  transceiver->ClearChannel();
 }
 
 class RtpTransceiverFilteredCodecPreferencesTest
@@ -727,16 +768,12 @@ class RtpTransceiverTestForHeaderExtensions
   RtpTransceiverTestForHeaderExtensions()
       : extensions_(
             {RtpHeaderExtensionCapability("uri1",
-                                          1,
                                           RtpTransceiverDirection::kSendOnly),
              RtpHeaderExtensionCapability("uri2",
-                                          2,
                                           RtpTransceiverDirection::kRecvOnly),
              RtpHeaderExtensionCapability(RtpExtension::kMidUri,
-                                          3,
                                           RtpTransceiverDirection::kSendRecv),
              RtpHeaderExtensionCapability(RtpExtension::kVideoRotationUri,
-                                          4,
                                           RtpTransceiverDirection::kSendRecv)}),
         transceiver_(make_ref_counted<RtpTransceiver>(
             env(),
@@ -750,7 +787,9 @@ class RtpTransceiverTestForHeaderExtensions
             context(),
             codec_lookup_helper(),
             extensions_,
-            /* on_negotiation_needed= */ [] {})) {}
+            /* on_negotiation_needed= */ [] {},
+            AudioOptions(),
+            VideoOptions())) {}
 
   void ClearChannel() {
     EXPECT_CALL(*sender_.get(), SetMediaChannel(IsNull()))
@@ -893,8 +932,9 @@ TEST_F(RtpTransceiverTestForHeaderExtensions, ReturnsNegotiatedHdrExts) {
   EXPECT_CALL(*mock_channel, mid()).WillRepeatedly(ReturnRef(content_name));
   EXPECT_CALL(*mock_channel, SetRtpTransport(_)).WillRepeatedly(Return(true));
 
-  RtpHeaderExtensions extensions = {RtpExtension("uri1", 1),
-                                    RtpExtension("uri2", 2)};
+  RtpHeaderExtensions extensions = {
+      RtpExtension("uri1", RtpHeaderExtensionId(1)),
+      RtpExtension("uri2", RtpHeaderExtensionId(2))};
   AudioContentDescription description;
   description.set_rtp_header_extensions(extensions);
   transceiver_->OnNegotiationUpdate(SdpType::kAnswer, &description);
@@ -926,8 +966,9 @@ TEST_F(RtpTransceiverTestForHeaderExtensions,
   EXPECT_CALL(*mock_channel, mid()).WillRepeatedly(ReturnRef(content_name));
   EXPECT_CALL(*mock_channel, SetRtpTransport(_)).WillRepeatedly(Return(true));
 
-  RtpHeaderExtensions extensions = {RtpExtension("uri1", 1),
-                                    RtpExtension("uri2", 2)};
+  RtpHeaderExtensions extensions = {
+      RtpExtension("uri1", RtpHeaderExtensionId(1)),
+      RtpExtension("uri2", RtpHeaderExtensionId(2))};
   AudioContentDescription description;
   description.set_rtp_header_extensions(extensions);
   transceiver_->OnNegotiationUpdate(SdpType::kPrAnswer, &description);
@@ -963,7 +1004,8 @@ TEST_F(RtpTransceiverTestForHeaderExtensions,
   transceiver_->SetChannelForTest(std::move(mock_channel));
 
   AudioContentDescription description_pr_answer;
-  description_pr_answer.set_rtp_header_extensions({RtpExtension("uri1", 1)});
+  description_pr_answer.set_rtp_header_extensions(
+      {RtpExtension("uri1", RtpHeaderExtensionId(1))});
   transceiver_->OnNegotiationUpdate(SdpType::kPrAnswer, &description_pr_answer);
 
   EXPECT_THAT(transceiver_->GetNegotiatedHeaderExtensions(),
@@ -978,7 +1020,8 @@ TEST_F(RtpTransceiverTestForHeaderExtensions,
 
   AudioContentDescription description_answer;
   description_answer.set_rtp_header_extensions(
-      {RtpExtension("uri1", 1), RtpExtension("uri2", 2)});
+      {RtpExtension("uri1", RtpHeaderExtensionId(1)),
+       RtpExtension("uri2", RtpHeaderExtensionId(2))});
   transceiver_->OnNegotiationUpdate(SdpType::kAnswer, &description_answer);
 
   EXPECT_THAT(transceiver_->GetNegotiatedHeaderExtensions(),
@@ -996,8 +1039,9 @@ TEST_F(RtpTransceiverTestForHeaderExtensions,
 
 TEST_F(RtpTransceiverTestForHeaderExtensions,
        ReturnsNegotiatedHdrExtsSecondTime) {
-  RtpHeaderExtensions extensions = {RtpExtension("uri1", 1),
-                                    RtpExtension("uri2", 2)};
+  RtpHeaderExtensions extensions = {
+      RtpExtension("uri1", RtpHeaderExtensionId(1)),
+      RtpExtension("uri2", RtpHeaderExtensionId(2))};
   AudioContentDescription description;
   description.set_rtp_header_extensions(extensions);
   transceiver_->OnNegotiationUpdate(SdpType::kAnswer, &description);
@@ -1011,7 +1055,8 @@ TEST_F(RtpTransceiverTestForHeaderExtensions,
                                 RtpTransceiverDirection::kStopped),
                           Field(&RtpHeaderExtensionCapability::direction,
                                 RtpTransceiverDirection::kStopped)));
-  extensions = {RtpExtension("uri3", 4), RtpExtension("uri5", 6)};
+  extensions = {RtpExtension("uri3", RtpHeaderExtensionId(4)),
+                RtpExtension("uri5", RtpHeaderExtensionId(6))};
   description.set_rtp_header_extensions(extensions);
   transceiver_->OnNegotiationUpdate(SdpType::kAnswer, &description);
 
@@ -1029,9 +1074,9 @@ TEST_F(RtpTransceiverTestForHeaderExtensions,
 TEST_F(RtpTransceiverTestForHeaderExtensions,
        SimulcastOrSvcEnablesExtensionsByDefault) {
   std::vector<RtpHeaderExtensionCapability> extensions = {
-      {RtpExtension::kDependencyDescriptorUri, 1,
+      {RtpExtension::kDependencyDescriptorUri,
        RtpTransceiverDirection::kStopped},
-      {RtpExtension::kVideoLayersAllocationUri, 2,
+      {RtpExtension::kVideoLayersAllocationUri,
        RtpTransceiverDirection::kStopped},
   };
 
@@ -1045,7 +1090,7 @@ TEST_F(RtpTransceiverTestForHeaderExtensions,
       RtpReceiverProxyWithInternal<RtpReceiverInternal>::Create(
           Thread::Current(), Thread::Current(), receiver),
       context(), codec_lookup_helper(), extensions,
-      /* on_negotiation_needed= */ [] {});
+      /* on_negotiation_needed= */ [] {}, AudioOptions(), VideoOptions());
   ASSERT_EQ(sender->media_type(), MediaType::VIDEO);
   std::vector<RtpHeaderExtensionCapability> header_extensions =
       transceiver->GetHeaderExtensionsToNegotiate();
@@ -1059,7 +1104,7 @@ TEST_F(RtpTransceiverTestForHeaderExtensions,
   RtpParameters simulcast_parameters;
   simulcast_parameters.encodings.resize(2);
   auto simulcast_sender = MockSender(MediaType::VIDEO);
-  EXPECT_CALL(*simulcast_sender, GetParametersInternal(_, _))
+  EXPECT_CALL(*simulcast_sender, GetParametersInternal(_))
       .WillRepeatedly(Return(simulcast_parameters));
   auto simulcast_transceiver = make_ref_counted<RtpTransceiver>(
       env(),
@@ -1068,7 +1113,7 @@ TEST_F(RtpTransceiverTestForHeaderExtensions,
       RtpReceiverProxyWithInternal<RtpReceiverInternal>::Create(
           Thread::Current(), Thread::Current(), receiver),
       context(), codec_lookup_helper(), extensions,
-      /* on_negotiation_needed= */ [] {});
+      /* on_negotiation_needed= */ [] {}, AudioOptions(), VideoOptions());
   auto simulcast_extensions =
       simulcast_transceiver->GetHeaderExtensionsToNegotiate();
   ASSERT_EQ(simulcast_extensions.size(), 2u);
@@ -1087,7 +1132,7 @@ TEST_F(RtpTransceiverTestForHeaderExtensions,
   svc_parameters.encodings[0].scalability_mode = "L3T3";
 
   auto svc_sender = MockSender(MediaType::VIDEO);
-  EXPECT_CALL(*svc_sender, GetParametersInternal(_, _))
+  EXPECT_CALL(*svc_sender, GetParametersInternal(_))
       .WillRepeatedly(Return(svc_parameters));
   auto svc_transceiver = make_ref_counted<RtpTransceiver>(
       env(),
@@ -1096,7 +1141,7 @@ TEST_F(RtpTransceiverTestForHeaderExtensions,
       RtpReceiverProxyWithInternal<RtpReceiverInternal>::Create(
           Thread::Current(), Thread::Current(), receiver),
       context(), codec_lookup_helper(), extensions,
-      /* on_negotiation_needed= */ [] {});
+      /* on_negotiation_needed= */ [] {}, AudioOptions(), VideoOptions());
   std::vector<RtpHeaderExtensionCapability> svc_extensions =
       svc_transceiver->GetHeaderExtensionsToNegotiate();
   ASSERT_EQ(svc_extensions.size(), 2u);
@@ -1120,7 +1165,7 @@ TEST_F(RtpTransceiverTestWithFakeCall,
   auto* fake_channel = static_cast<FakeVoiceMediaSendChannel*>(voice_channel);
   EXPECT_TRUE(fake_channel->options().audio_network_adaptor);
 
-  ScopedOperationsBatcher worker_tasks(context()->worker_thread());
+  ScopedOperationsBatcher worker_tasks(context()->network_thread());
   ScopedOperationsBatcher network_tasks(context()->network_thread());
   network_tasks.Add(transceiver->GetClearChannelNetworkTask());
   worker_tasks.Add(
@@ -1130,7 +1175,8 @@ TEST_F(RtpTransceiverTestWithFakeCall,
 TEST_F(RtpTransceiverTestWithFakeCall, OnNetworkRouteChangedForwardsToChannel) {
   const std::string content_name("my_mid");
 
-  auto fake_dtls = std::make_unique<FakeDtlsTransport>("test_transport", false);
+  auto fake_dtls =
+      std::make_unique<FakeDtlsTransport>(env(), "test_transport", false);
   auto rtp_transport = std::make_unique<RtpTransport>(/*rtcp_mux_enabled=*/true,
                                                       env().field_trials());
   rtp_transport->SetRtpPacketTransport(fake_dtls.get());
@@ -1165,7 +1211,7 @@ TEST_F(RtpTransceiverTestWithFakeCall, OnNetworkRouteChangedForwardsToChannel) {
   EXPECT_EQ(100, fake_channel->last_network_route().last_sent_packet_id);
   EXPECT_EQ(28, fake_channel->transport_overhead_per_packet());
 
-  ScopedOperationsBatcher worker_tasks(context()->worker_thread());
+  ScopedOperationsBatcher worker_tasks(context()->network_thread());
   ScopedOperationsBatcher network_tasks(context()->network_thread());
   network_tasks.Add(transceiver->GetClearChannelNetworkTask());
   worker_tasks.Add(
@@ -1176,7 +1222,8 @@ TEST_F(RtpTransceiverTestWithFakeCall,
        OnNetworkRouteChangedForwardsToVideoChannel) {
   const std::string content_name("my_mid");
 
-  auto fake_dtls = std::make_unique<FakeDtlsTransport>("test_transport", false);
+  auto fake_dtls =
+      std::make_unique<FakeDtlsTransport>(env(), "test_transport", false);
   auto rtp_transport = std::make_unique<RtpTransport>(/*rtcp_mux_enabled=*/true,
                                                       env().field_trials());
   rtp_transport->SetRtpPacketTransport(fake_dtls.get());
@@ -1211,7 +1258,7 @@ TEST_F(RtpTransceiverTestWithFakeCall,
   EXPECT_EQ(100, fake_channel->last_network_route().last_sent_packet_id);
   EXPECT_EQ(28, fake_channel->transport_overhead_per_packet());
 
-  ScopedOperationsBatcher worker_tasks(context()->worker_thread());
+  ScopedOperationsBatcher worker_tasks(context()->network_thread());
   ScopedOperationsBatcher network_tasks(context()->network_thread());
   network_tasks.Add(transceiver->GetClearChannelNetworkTask());
   worker_tasks.Add(
@@ -1231,11 +1278,11 @@ TEST_F(RtpTransceiverDoubleThreadTest,
                                                       env().field_trials());
   context()->network_thread()->BlockingCall([&]() {
     fake_dtls = std::make_unique<FakeDtlsTransport>(
-        "test_transport", 0, context()->network_thread());
+        env(), "test_transport", 0, context()->network_thread());
     rtp_transport->SetRtpPacketTransport(fake_dtls.get());
   });
 
-  auto call = std::make_unique<FakeCall>(env(), context()->worker_thread(),
+  auto call = std::make_unique<FakeCall>(env(), context()->network_thread(),
                                          context()->network_thread());
 
   auto transceiver = CreateAudioTransceiverWithChannel(
@@ -1276,7 +1323,7 @@ TEST_F(RtpTransceiverDoubleThreadTest,
       [&]() { return fake_channel->transport_overhead_per_packet(); });
   EXPECT_EQ(28, overhead);
 
-  ScopedOperationsBatcher worker_tasks(context()->worker_thread());
+  ScopedOperationsBatcher worker_tasks(context()->network_thread());
   ScopedOperationsBatcher network_tasks(context()->network_thread());
   network_tasks.Add(transceiver->GetClearChannelNetworkTask());
   worker_tasks.Add(
@@ -1290,6 +1337,17 @@ TEST_F(RtpTransceiverDoubleThreadTest,
 
 // Sframe tests
 
+// Gives `transceiver` a mock audio channel, as negotiation would. `mid` must
+// outlive the channel.
+void SetMockAudioChannel(RtpTransceiver& transceiver, const std::string& mid) {
+  transceiver.set_mid(mid);
+  auto mock_channel = std::make_unique<NiceMock<MockChannelInterface>>();
+  ON_CALL(*mock_channel, media_type).WillByDefault(Return(MediaType::AUDIO));
+  ON_CALL(*mock_channel, mid).WillByDefault(ReturnRef(mid));
+  ON_CALL(*mock_channel, SetRtpTransport).WillByDefault(Return(true));
+  transceiver.SetChannelForTest(std::move(mock_channel));
+}
+
 TEST_F(RtpTransceiverUnifiedPlanTest, SframeEnabledIsNulloptByDefault) {
   scoped_refptr<RtpTransceiver> transceiver = CreateTransceiver(
       MockSender(MediaType::AUDIO), MockReceiver(MediaType::AUDIO));
@@ -1300,19 +1358,51 @@ TEST_F(RtpTransceiverUnifiedPlanTest, SframeEnabledIsNulloptByDefault) {
 TEST_F(RtpTransceiverUnifiedPlanTest, TryToEnableSframeSetsValueToTrue) {
   scoped_refptr<RtpTransceiver> transceiver = CreateTransceiver(
       MockSender(MediaType::AUDIO), MockReceiver(MediaType::AUDIO));
+  const std::string mid = "audio";
+  SetMockAudioChannel(*transceiver, mid);
 
   EXPECT_TRUE(transceiver->TryToEnableSframe().ok());
   EXPECT_THAT(transceiver->SframeEnabled(), Optional(true));
+
+  transceiver->ClearChannel();
 }
 
 TEST_F(RtpTransceiverUnifiedPlanTest,
        TryToEnableSframeCanBeCalledMultipleTimes) {
   scoped_refptr<RtpTransceiver> transceiver = CreateTransceiver(
       MockSender(MediaType::AUDIO), MockReceiver(MediaType::AUDIO));
+  const std::string mid = "audio";
+  SetMockAudioChannel(*transceiver, mid);
 
   EXPECT_TRUE(transceiver->TryToEnableSframe().ok());
   EXPECT_TRUE(transceiver->TryToEnableSframe().ok());
   EXPECT_THAT(transceiver->SframeEnabled(), Optional(true));
+
+  transceiver->ClearChannel();
+}
+
+TEST_F(RtpTransceiverUnifiedPlanTest,
+       TryToEnableSframeFailsWithoutMediaChannel) {
+  scoped_refptr<RtpTransceiver> transceiver = CreateTransceiver(
+      MockSender(MediaType::AUDIO), MockReceiver(MediaType::AUDIO));
+
+  RTCError error = transceiver->TryToEnableSframe();
+  EXPECT_EQ(error.type(), RTCErrorType::INVALID_STATE);
+  EXPECT_EQ(transceiver->SframeEnabled(), std::nullopt);
+}
+
+TEST_F(RtpTransceiverUnifiedPlanTest, TryToEnableSframeFailsWhenStopping) {
+  scoped_refptr<RtpTransceiver> transceiver = CreateTransceiver(
+      MockSender(MediaType::AUDIO), MockReceiver(MediaType::AUDIO));
+  const std::string mid = "audio";
+  SetMockAudioChannel(*transceiver, mid);
+  transceiver->StopStandard();
+
+  RTCError error = transceiver->TryToEnableSframe();
+  EXPECT_EQ(error.type(), RTCErrorType::INVALID_STATE);
+  EXPECT_EQ(transceiver->SframeEnabled(), std::nullopt);
+
+  transceiver->ClearChannel();
 }
 
 TEST_F(RtpTransceiverUnifiedPlanTest,
@@ -1345,6 +1435,46 @@ TEST_F(RtpTransceiverUnifiedPlanTest, ApplySframeEnabledFalseSetsState) {
 
   transceiver->ApplySframeEnabled(false);
   EXPECT_THAT(transceiver->SframeEnabled(), Optional(false));
+}
+
+TEST_F(RtpTransceiverUnifiedPlanTest,
+       ApplySframeEnabledTrueEnablesSframeOnChannel) {
+  scoped_refptr<RtpTransceiver> transceiver = CreateTransceiver(
+      MockSender(MediaType::AUDIO), MockReceiver(MediaType::AUDIO));
+  const std::string content_name = "audio";
+  transceiver->set_mid(content_name);
+
+  auto mock_channel = std::make_unique<NiceMock<MockChannelInterface>>();
+  ON_CALL(*mock_channel, media_type).WillByDefault(Return(MediaType::AUDIO));
+  ON_CALL(*mock_channel, mid).WillByDefault(ReturnRef(content_name));
+  ON_CALL(*mock_channel, SetRtpTransport).WillByDefault(Return(true));
+
+  EXPECT_CALL(*mock_channel, EnableSframe);
+  transceiver->SetChannelForTest(std::move(mock_channel));
+
+  transceiver->ApplySframeEnabled(true);
+
+  transceiver->ClearChannel();
+}
+
+TEST_F(RtpTransceiverUnifiedPlanTest,
+       ApplySframeEnabledFalseDoesNotEnableSframeOnChannel) {
+  scoped_refptr<RtpTransceiver> transceiver = CreateTransceiver(
+      MockSender(MediaType::AUDIO), MockReceiver(MediaType::AUDIO));
+  const std::string content_name = "audio";
+  transceiver->set_mid(content_name);
+
+  auto mock_channel = std::make_unique<NiceMock<MockChannelInterface>>();
+  ON_CALL(*mock_channel, media_type).WillByDefault(Return(MediaType::AUDIO));
+  ON_CALL(*mock_channel, mid).WillByDefault(ReturnRef(content_name));
+  ON_CALL(*mock_channel, SetRtpTransport).WillByDefault(Return(true));
+
+  EXPECT_CALL(*mock_channel, EnableSframe).Times(0);
+  transceiver->SetChannelForTest(std::move(mock_channel));
+
+  transceiver->ApplySframeEnabled(false);
+
+  transceiver->ClearChannel();
 }
 
 }  // namespace

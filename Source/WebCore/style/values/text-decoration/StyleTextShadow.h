@@ -30,18 +30,17 @@
 #include <WebCore/StylePrimitiveNumericTypes.h>
 #include <WebCore/StyleShadow.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 struct TextShadow {
     Color color;
-    SpaceSeparatedPoint<Length<CSS::AllUnzoomed>> location;
-    Length<CSS::NonnegativeUnzoomed> blur;
+    SpaceSeparatedPoint<Length<>> location;
+    Length<CSS::Nonnegative> blur;
 
     bool operator==(const TextShadow&) const = default;
 };
 
-template<size_t I> const auto& get(const TextShadow& value)
+template<size_t I> const auto& get(const TextShadow& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.color;
@@ -78,7 +77,7 @@ template<> struct Blending<TextShadow> {
 };
 
 template<> struct Blending<TextShadows> {
-    auto canBlend(const TextShadows&, const TextShadows&, CompositeOperation) -> bool;
+    NODELETE bool canBlend(const TextShadows&, const TextShadows&, CompositeOperation);
     constexpr auto requiresInterpolationForAccumulativeIteration(const TextShadows&, const TextShadows&) -> bool { return true; }
     auto blend(const TextShadows&, const TextShadows&, const Style::ComputedStyle&, const Style::ComputedStyle&, const BlendingContext&) -> TextShadows;
 };
@@ -100,8 +99,7 @@ constexpr LayoutUnit paintingSpread(const TextShadow&, const Style::ZoomFactor&)
     return LayoutUnit();
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style
 
 DEFINE_SPACE_SEPARATED_TUPLE_LIKE_CONFORMANCE(WebCore::Style::TextShadow, 3)
 DEFINE_VARIANT_LIKE_CONFORMANCE(WebCore::Style::TextShadows)

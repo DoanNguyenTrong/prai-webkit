@@ -90,11 +90,7 @@ void RemoteInspector::updateFromGlobalNotifyState()
 
 RemoteInspector& RemoteInspector::singleton()
 {
-    static LazyNeverDestroyed<RemoteInspector> shared;
-    static dispatch_once_t onceConstructKey;
-    dispatch_once(&onceConstructKey, ^{
-        shared.construct();
-    });
+    static NeverDestroyed<RemoteInspector> shared;
 
 #if PLATFORM(COCOA)
     if (needMachSandboxExtension)
@@ -127,7 +123,7 @@ RemoteInspector& RemoteInspector::singleton()
 }
 
 RemoteInspector::RemoteInspector()
-    : m_xpcQueue(adoptOSObject(dispatch_queue_create("com.apple.JavaScriptCore.remote-inspector-xpc", DISPATCH_QUEUE_SERIAL)))
+    : m_xpcQueue(adoptOSObject(dispatch_queue_create("com.apple.JavaScriptCore.remote-inspector-xpc", serialQueueWithAutoreleasePoolAttrSingleton())))
 {
 }
 
@@ -301,7 +297,7 @@ void RemoteInspector::stopInternal(StopSource source)
 
     m_pushScheduled = false;
 
-    for (const auto& targetConnection : m_targetConnectionMap.values())
+    for (RefPtr targetConnection : m_targetConnectionMap.values())
         targetConnection->close();
     m_targetConnectionMap.clear();
 
@@ -337,8 +333,7 @@ void RemoteInspector::setupXPCConnectionIfNeeded()
         return;
     }
 
-    // FIXME: This is a false positive. <rdar://164843889>
-    SUPPRESS_RETAINPTR_CTOR_ADOPT auto connection = adoptOSObject(xpc_connection_create_mach_service(WIRXPCMachPortName, m_xpcQueue.get(), 0));
+    OSObjectPtr connection = adoptOSObject(xpc_connection_create_mach_service(WIRXPCMachPortName, m_xpcQueue.get(), 0));
     if (!connection) {
         WTFLogAlways("RemoteInspector failed to create XPC connection.");
         return;
@@ -443,7 +438,7 @@ void RemoteInspector::xpcConnectionFailed(RemoteInspectorXPCConnection* relayCon
 
     m_pushScheduled = false;
 
-    for (const auto& targetConnection : m_targetConnectionMap.values())
+    for (RefPtr targetConnection : m_targetConnectionMap.values())
         targetConnection->close();
     m_targetConnectionMap.clear();
 
@@ -491,32 +486,32 @@ RetainPtr<NSDictionary> RemoteInspector::listingForInspectionTarget(const Remote
 
     switch (target.type()) {
     case RemoteInspectionTarget::Type::ITML:
-        [listing setObject:target.name().createNSString().get() forKey:WIRTitleKey];
-        [listing setObject:target.nameOverride().createNSString().get() forKey:WIROverrideNameKey];
+        [listing setObject:createNSString(target.name()).get() forKey:WIRTitleKey];
+        [listing setObject:createNSString(target.nameOverride()).get() forKey:WIROverrideNameKey];
         [listing setObject:WIRTypeITML forKey:WIRTypeKey];
         break;
     case RemoteInspectionTarget::Type::JavaScript:
-        [listing setObject:target.name().createNSString().get() forKey:WIRTitleKey];
-        [listing setObject:target.nameOverride().createNSString().get() forKey:WIROverrideNameKey];
+        [listing setObject:createNSString(target.name()).get() forKey:WIRTitleKey];
+        [listing setObject:createNSString(target.nameOverride()).get() forKey:WIROverrideNameKey];
         [listing setObject:WIRTypeJavaScript forKey:WIRTypeKey];
         break;
     case RemoteInspectionTarget::Type::ServiceWorker:
-        [listing setObject:target.url().createNSString().get() forKey:WIRURLKey];
-        [listing setObject:target.name().createNSString().get() forKey:WIRTitleKey];
-        [listing setObject:target.nameOverride().createNSString().get() forKey:WIROverrideNameKey];
+        [listing setObject:createNSString(target.url()).get() forKey:WIRURLKey];
+        [listing setObject:createNSString(target.name()).get() forKey:WIRTitleKey];
+        [listing setObject:createNSString(target.nameOverride()).get() forKey:WIROverrideNameKey];
         [listing setObject:WIRTypeServiceWorker forKey:WIRTypeKey];
         break;
     case RemoteInspectionTarget::Type::WebPage:
     case RemoteInspectionTarget::Type::LegacyWebPage:
-        [listing setObject:target.url().createNSString().get() forKey:WIRURLKey];
-        [listing setObject:target.name().createNSString().get() forKey:WIRTitleKey];
-        [listing setObject:target.nameOverride().createNSString().get() forKey:WIROverrideNameKey];
+        [listing setObject:createNSString(target.url()).get() forKey:WIRURLKey];
+        [listing setObject:createNSString(target.name()).get() forKey:WIRTitleKey];
+        [listing setObject:createNSString(target.nameOverride()).get() forKey:WIROverrideNameKey];
         [listing setObject:WIRTypeWebPage forKey:WIRTypeKey];
         break;
     case RemoteInspectionTarget::Type::WasmDebugger:
-        [listing setObject:target.url().createNSString().get() forKey:WIRURLKey];
-        [listing setObject:target.name().createNSString().get() forKey:WIRTitleKey];
-        [listing setObject:target.nameOverride().createNSString().get() forKey:WIROverrideNameKey];
+        [listing setObject:createNSString(target.url()).get() forKey:WIRURLKey];
+        [listing setObject:createNSString(target.name()).get() forKey:WIRTitleKey];
+        [listing setObject:createNSString(target.nameOverride()).get() forKey:WIROverrideNameKey];
         [listing setObject:WIRTypeWasmDebugger forKey:WIRTypeKey];
         if (auto pid = target.webContentProcessPID()) {
             RetainPtr<NSMutableDictionary> userInfo = adoptNS([[NSMutableDictionary alloc] init]);
@@ -552,7 +547,7 @@ RetainPtr<NSDictionary> RemoteInspector::listingForAutomationTarget(const Remote
 
     RetainPtr<NSMutableDictionary> listing = adoptNS([[NSMutableDictionary alloc] init]);
     [listing setObject:@(target.targetIdentifier()) forKey:WIRTargetIdentifierKey];
-    [listing setObject:target.name().createNSString().get() forKey:WIRSessionIdentifierKey];
+    [listing setObject:createNSString(target.name()).get() forKey:WIRSessionIdentifierKey];
     [listing setObject:WIRTypeAutomation forKey:WIRTypeKey];
     [listing setObject:@(target.isPaired()) forKey:WIRAutomationTargetIsPairedKey];
     if (m_clientCapabilities) {
@@ -869,6 +864,11 @@ void RemoteInspector::receivedAutomationSessionRequestMessage(NSDictionary *user
     if (NSNumber *value = forwardedCapabilities[WIRSiteIsolationEnabled]) {
         if ([value isKindOfClass:NSNumber.class])
             sessionCapabilities.siteIsolationEnabled = value.boolValue;
+    }
+
+    if (NSNumber *value = forwardedCapabilities[WIRControlledByExternalAgent]) {
+        if ([value isKindOfClass:NSNumber.class])
+            sessionCapabilities.controlledByExternalAgent = value.boolValue;
     }
 
     if (!m_client)

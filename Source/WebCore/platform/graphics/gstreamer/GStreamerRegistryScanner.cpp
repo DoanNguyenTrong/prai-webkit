@@ -22,9 +22,9 @@
 #include "GStreamerQuirks.h"
 
 #if USE(GSTREAMER)
-#include "ContentType.h"
 #include "GStreamerCodecUtilities.h"
 #include "GStreamerCommon.h"
+#include "MIMEType.h"
 #include "PlatformScreen.h"
 #include "ScreenProperties.h"
 #include <fnmatch.h>
@@ -35,10 +35,6 @@
 #include <wtf/WeakPtr.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringToIntegerConversion.h>
-
-#if USE(GSTREAMER_WEBRTC)
-#include <gst/rtp/rtp.h>
-#endif
 
 #if ENABLE(VIDEO)
 #include "VideoEncoderPrivateGStreamer.h"
@@ -190,10 +186,6 @@ GStreamerRegistryScanner::ElementFactories::ElementFactories(OptionSet<ElementFa
         videoEncoderFactories = gst_element_factory_list_get_elements(GST_ELEMENT_FACTORY_TYPE_ENCODER | GST_ELEMENT_FACTORY_TYPE_MEDIA_VIDEO, GST_RANK_MARGINAL);
     if (types.contains(Type::Muxer))
         muxerFactories = gst_element_factory_list_get_elements(GST_ELEMENT_FACTORY_TYPE_MUXER, GST_RANK_MARGINAL);
-    if (types.contains(Type::RtpPayloader))
-        rtpPayloaderFactories = gst_element_factory_list_get_elements(GST_ELEMENT_FACTORY_TYPE_PAYLOADER, GST_RANK_MARGINAL);
-    if (types.contains(Type::RtpDepayloader))
-        rtpDepayloaderFactories = gst_element_factory_list_get_elements(GST_ELEMENT_FACTORY_TYPE_DEPAYLOADER, GST_RANK_MARGINAL);
     if (types.contains(Type::Decryptor))
         decryptorFactories = gst_element_factory_list_get_elements(GST_ELEMENT_FACTORY_TYPE_DECRYPTOR, GST_RANK_MARGINAL);
     if (types.contains(Type::CaptionEncoder))
@@ -210,8 +202,6 @@ GStreamerRegistryScanner::ElementFactories::~ElementFactories()
     gst_plugin_feature_list_free(audioEncoderFactories);
     gst_plugin_feature_list_free(videoEncoderFactories);
     gst_plugin_feature_list_free(muxerFactories);
-    gst_plugin_feature_list_free(rtpPayloaderFactories);
-    gst_plugin_feature_list_free(rtpDepayloaderFactories);
     gst_plugin_feature_list_free(decryptorFactories);
     gst_plugin_feature_list_free(captionEncoderFactories);
 }
@@ -236,10 +226,6 @@ ASCIILiteral GStreamerRegistryScanner::ElementFactories::elementFactoryTypeToStr
         return "video encoder"_s;
     case Type::Muxer:
         return "muxer"_s;
-    case Type::RtpPayloader:
-        return "RTP payloader"_s;
-    case Type::RtpDepayloader:
-        return "RTP depayloader"_s;
     case Type::Decryptor:
         return "Decryptor"_s;
     case Type::CaptionEncoder:
@@ -271,10 +257,6 @@ GList* GStreamerRegistryScanner::ElementFactories::factory(GStreamerRegistryScan
         return videoEncoderFactories;
     case GStreamerRegistryScanner::ElementFactories::Type::Muxer:
         return muxerFactories;
-    case GStreamerRegistryScanner::ElementFactories::Type::RtpPayloader:
-        return rtpPayloaderFactories;
-    case GStreamerRegistryScanner::ElementFactories::Type::RtpDepayloader:
-        return rtpDepayloaderFactories;
     case GStreamerRegistryScanner::ElementFactories::Type::Decryptor:
         return decryptorFactories;
     case GStreamerRegistryScanner::ElementFactories::Type::CaptionEncoder:
@@ -297,8 +279,7 @@ GStreamerRegistryScanner::RegistryLookupResult GStreamerRegistryScanner::Element
 
 static Vector<GRefPtr<GstElementFactory>> findCompatibleFactories(GList* list, const GRefPtr<GstCaps>& caps, GstPadDirection direction, std::optional<Vector<String>> disallowedList)
 {
-    Vector<GRefPtr<GstElementFactory>> results;
-    results.reserveInitialCapacity(g_list_length(list));
+    Vector<GRefPtr<GstElementFactory>> results(ReserveCapacityTag { }, g_list_length(list));
     for (; list; list = g_list_next(list)) {
         auto factory = GST_ELEMENT_FACTORY_CAST(list->data);
         const auto templates = gst_element_factory_get_static_pad_templates(factory);
@@ -334,7 +315,7 @@ GStreamerRegistryScanner::RegistryLookupResult GStreamerRegistryScanner::Element
     RELEASE_ASSERT(!gst_caps_is_any(caps.get()));
 
     GstPadDirection padDirection = GST_PAD_SINK;
-    if (factoryType == Type::AudioEncoder || factoryType == Type::VideoEncoder || factoryType == Type::Muxer || factoryType == Type::RtpDepayloader || factoryType == Type::CaptionEncoder)
+    if (factoryType == Type::AudioEncoder || factoryType == Type::VideoEncoder || factoryType == Type::Muxer || factoryType == Type::CaptionEncoder)
         padDirection = GST_PAD_SRC;
 
     // We can't use gst_element_factory_list_filter here because it would allow-list elements with
@@ -386,11 +367,6 @@ GStreamerRegistryScanner::GStreamerRegistryScanner(bool isMediaSource)
 
 void GStreamerRegistryScanner::refresh()
 {
-#if USE(GSTREAMER_WEBRTC)
-    m_audioRtpExtensions.reset();
-    m_videoRtpExtensions.reset();
-#endif
-
     ElementFactories factories(OptionSet<ElementFactories::Type>::fromRaw(static_cast<unsigned>(ElementFactories::Type::All)));
     initializeDecoders(factories);
     initializeEncoders(factories);
@@ -398,13 +374,13 @@ void GStreamerRegistryScanner::refresh()
 #ifndef GST_DISABLE_GST_DEBUG
     GST_DEBUG("%s registry scanner initialized", m_isMediaSource ? "MSE" : "Regular playback");
     for (auto& mimeType : m_decoderMimeTypeSet)
-        GST_DEBUG("Decoder mime-type registered: %s", mimeType.utf8().data());
+        GST_DEBUG("Decoder mime-type registered: %s", mimeType);
     for (auto& [codec, result] : m_decoderCodecMap)
-        GST_DEBUG("%s decoder codec pattern registered: %s", result.isUsingHardware ? "Hardware" : "Software", codec.utf8().data());
+        GST_DEBUG("%s decoder codec pattern registered: %s", result.isUsingHardware ? "Hardware" : "Software", codec);
     for (auto& mimeType : m_encoderMimeTypeSet)
-        GST_DEBUG("Encoder mime-type registered: %s", mimeType.utf8().data());
+        GST_DEBUG("Encoder mime-type registered: %s", mimeType);
     for (auto& [codec, result] : m_encoderCodecMap)
-        GST_DEBUG("%s encoder codec pattern registered: %s", result.isUsingHardware ? "Hardware" : "Software", codec.utf8().data());
+        GST_DEBUG("%s encoder codec pattern registered: %s", result.isUsingHardware ? "Hardware" : "Software", codec);
 #endif
 }
 
@@ -482,7 +458,7 @@ void GStreamerRegistryScanner::initializeDecoders(const GStreamerRegistryScanner
         m_decoderCodecMap.add("mp4a.40.29"_s, result); // MPEG-4 HE-AAC v2 (AAC LC + SBR + PS)
         // As of writing, support for Extended HE-AAC (MPEG-D USAC) and xHE-AAC (MPEG-D USAC + MPEG-D DRC) -- which uses the
         // USAC AOT, is not yet widely available enough to be enabled by default except in platforms with a mechanism to autodetect it.
-        auto envCanPlayUsac = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_CAN_PLAY_USAC"));
+        auto envCanPlayUsac = UTF8CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_CAN_PLAY_USAC"));
         bool canPlayUsac;
         if (envCanPlayUsac.isEmpty()) {
             // A few hardware platforms (Amlogic and MediaTek) explicitly report support for USAC via stream-format=usac.
@@ -660,12 +636,12 @@ void GStreamerRegistryScanner::initializeDecoders(const GStreamerRegistryScanner
         { ElementFactories::Type::Demuxer, "video/x-ms-asf"_s, { }, { } },
     };
 
-    if (auto hlsSupport = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_HLS_SUPPORT"))) {
+    if (auto hlsSupport = UTF8CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_HLS_SUPPORT"))) {
         if (hlsSupport == "1"_s)
             mapping.append({ ElementFactories::Type::Demuxer, "application/x-hls"_s, { "application/vnd.apple.mpegurl"_s, "application/x-mpegurl"_s }, { } });
     }
 
-    if (auto dashSupport = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_DASH_SUPPORT"))) {
+    if (auto dashSupport = UTF8CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_DASH_SUPPORT"))) {
         if (dashSupport == "1"_s)
             mapping.append({ ElementFactories::Type::Demuxer, "application/dash+xml"_s, { }, { } });
     }
@@ -820,7 +796,7 @@ GStreamerRegistryScanner::CodecLookupResult GStreamerRegistryScanner::isHEVCCode
     }
 
     if (!GStreamerCodecUtilities::parseHEVCProfile(codec)) {
-        GST_ERROR("HEVC codec string is invalid: %s", codec.utf8().data());
+        GST_ERROR("HEVC codec string is invalid: %s", codec);
         return { false, nullptr };
     }
 
@@ -843,8 +819,9 @@ GStreamerRegistryScanner::CodecLookupResult GStreamerRegistryScanner::isCodecSup
         result = { false, nullptr };
     else {
         auto& codecMap = configuration == Configuration::Decoding ? m_decoderCodecMap : m_encoderCodecMap;
+        auto utf8CodecName = makeUTF8CString(codecName);
         for (const auto& [codecId, lookupResult] : codecMap) {
-            if (!fnmatch(codecId.utf8().data(), codecName.utf8().data(), 0)) {
+            if (!fnmatch(makeUTF8CString(codecId).legacyCStringPointer(), utf8CodecName.legacyCStringPointer(), 0)) {
                 bool isSupported = shouldCheckForHardwareUse ? lookupResult.isUsingHardware : true;
                 if (isSupported) {
                     result.isSupported = true;
@@ -857,7 +834,7 @@ GStreamerRegistryScanner::CodecLookupResult GStreamerRegistryScanner::isCodecSup
 
 #ifndef GST_DISABLE_GST_DEBUG
     ASCIILiteral configLogString = configurationNameForLogging(configuration);
-    GST_LOG("Checked %s %s codec \"%s\" supported %s", shouldCheckForHardwareUse ? "hardware" : "software", configLogString.characters(), codec.utf8().data(), boolForPrinting(result.isSupported));
+    GST_LOG("Checked %s %s codec \"%s\" supported %s", shouldCheckForHardwareUse ? "hardware" : "software", configLogString.characters(), codec, boolForPrinting(result.isSupported));
 #endif
     return result;
 }
@@ -872,7 +849,7 @@ bool GStreamerRegistryScanner::supportsFeatures(const String& features) const
     return false;
 }
 
-MediaPlayerEnums::SupportsType GStreamerRegistryScanner::isContentTypeSupported(Configuration configuration, const ContentType& contentType, const Vector<ContentType>& contentTypesRequiringHardwareSupport, CaseSensitiveCodecName caseSensitive) const
+MediaPlayerEnums::SupportsType GStreamerRegistryScanner::isMIMETypeSupported(Configuration configuration, const MIMEType& mimeType, const Vector<MIMEType>& mimeTypesRequiringHardwareSupport, CaseSensitiveCodecName caseSensitive) const
 {
     VideoDecodingLimits* videoDecodingLimits = nullptr;
     if (configuration == Configuration::Decoding)
@@ -880,25 +857,25 @@ MediaPlayerEnums::SupportsType GStreamerRegistryScanner::isContentTypeSupported(
 
     using SupportsType = MediaPlayerEnums::SupportsType;
 
-    const auto containerType = contentType.containerType().convertToASCIILowercase();
+    const auto& containerType = mimeType.essence();
     if (!isContainerTypeSupported(configuration, containerType))
         return SupportsType::IsNotSupported;
 
-    int channels = parseInteger<int>(contentType.parameter("channels"_s)).value_or(1);
-    String features = contentType.parameter("features"_s);
+    int channels = parseInteger<int>(mimeType.parameter("channels"_s)).value_or(1);
+    auto features = mimeType.parameter("features"_s);
     if (channels > MEDIA_MAX_AAC_CHANNELS || channels <= 0
         || !(features.isEmpty() || supportsFeatures(features)))
         return SupportsType::IsNotSupported;
 
     bool ok;
-    float width = contentType.parameter("width"_s).toFloat(&ok);
+    float width = mimeType.parameter("width"_s).toFloat(&ok);
     if (!ok)
         width = 0;
-    float height = contentType.parameter("height"_s).toFloat(&ok);
+    float height = mimeType.parameter("height"_s).toFloat(&ok);
     if (!ok)
         height = 0;
 
-    float frameRate = contentType.parameter("framerate"_s).toFloat(&ok);
+    float frameRate = mimeType.parameter("framerate"_s).toFloat(&ok);
     if (!ok)
         frameRate = 0;
 
@@ -906,10 +883,10 @@ MediaPlayerEnums::SupportsType GStreamerRegistryScanner::isContentTypeSupported(
         || frameRate > videoDecodingLimits->mediaMaxFrameRate))
         return SupportsType::IsNotSupported;
 
-    const auto& codecs = contentType.codecs();
+    const auto codecs = mimeType.codecs();
 
 #if ENABLE(ENCRYPTED_MEDIA)
-    String cryptoblockformat = contentType.parameter("cryptoblockformat"_s);
+    auto cryptoblockformat = mimeType.parameter("cryptoblockformat"_s);
     if (!cryptoblockformat.isEmpty()) {
         OptionSet<ElementFactories::Type> factoryTypes;
         factoryTypes.add(ElementFactories::Type::Decryptor);
@@ -936,9 +913,9 @@ MediaPlayerEnums::SupportsType GStreamerRegistryScanner::isContentTypeSupported(
                 else if (mimeCodec == "av1"_s)
                     mimeCodec = "av01"_s;
             }
-            GRefPtr codecCaps = adoptGRef(gst_codec_utils_caps_from_mime_codec(mimeCodec.ascii().data()));
+            GRefPtr codecCaps = adoptGRef(gst_codec_utils_caps_from_mime_codec(makeUTF8CString(mimeCodec).legacyCStringPointer()));
             if (!codecCaps) {
-                GST_WARNING("Unable to convert codec %s to caps", mimeCodec.ascii().data());
+                GST_WARNING("Unable to convert codec %s to caps", mimeCodec);
                 continue;
             }
             auto structure = gst_caps_get_structure(codecCaps.get(), 0);
@@ -959,16 +936,14 @@ MediaPlayerEnums::SupportsType GStreamerRegistryScanner::isContentTypeSupported(
         return SupportsType::MayBeSupported;
 
     for (const auto& codec : codecs) {
-        bool requiresHardwareSupport = contentTypesRequiringHardwareSupport
-            .findIf([containerType, codec](auto& hardwareContentType) -> bool {
-            auto hardwareContainer = hardwareContentType.containerType();
-            if (!hardwareContainer.isEmpty()
-                && fnmatch(hardwareContainer.utf8().data(), containerType.utf8().data(), 0))
+        bool requiresHardwareSupport = mimeTypesRequiringHardwareSupport
+            .findIf([containerType, codec](auto& hardwareMIMEType) -> bool {
+            if (fnmatch(makeUTF8CString(hardwareMIMEType.essence()).legacyCStringPointer(), makeUTF8CString(containerType).legacyCStringPointer(), 0))
                 return false;
-            auto hardwareCodecs = hardwareContentType.codecs();
+            auto hardwareCodecs = hardwareMIMEType.codecs();
             return hardwareCodecs.isEmpty()
                 || hardwareCodecs.findIf([codec](auto& hardwareCodec) -> bool {
-                    return !fnmatch(hardwareCodec.utf8().data(), codec.utf8().data(), 0);
+                    return !fnmatch(makeUTF8CString(hardwareCodec).legacyCStringPointer(), makeUTF8CString(codec).legacyCStringPointer(), 0);
             }) != notFound;
         }) != notFound;
         if (!isCodecSupported(configuration, codec, requiresHardwareSupport, caseSensitive))
@@ -978,7 +953,7 @@ MediaPlayerEnums::SupportsType GStreamerRegistryScanner::isContentTypeSupported(
     // The 'eotf' additional mime-type parameter must be supported to be compliant with
     // "YouTube TV HTML5 Technical Requirements"
     // (point 16.3.1 from https://developers.google.com/youtube/devices/living-room/files/pdf-guides/YouTube_TV_HTML5_Technical_Requirements_2018.pdf).
-    const auto eotf = contentType.parameter("eotf"_s);
+    const auto eotf = mimeType.parameter("eotf"_s);
     if (!eotf.isEmpty()) {
         if (eotf != "bt709"_s && eotf != "smpte2084"_s && eotf != "arib-std-b67"_s)
             return SupportsType::IsNotSupported;
@@ -1023,13 +998,13 @@ GStreamerRegistryScanner::CodecLookupResult GStreamerRegistryScanner::isAVC1Code
 
     auto [profile, level] = GStreamerCodecUtilities::parseH264ProfileAndLevel(codec);
     if (!profile || !level) {
-        GST_ERROR("H.264 profile / level was not recognised in codec %s", codec.utf8().data());
+        GST_ERROR("H.264 profile / level was not recognised in codec %s", codec);
         return { false, nullptr };
     }
 
-    CString levelAsCString = level.ascii();
-    if (auto maxVideoResolution = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_MAX_AVC1_RESOLUTION"))) {
-        uint8_t levelAsInteger = gst_codec_utils_h264_get_level_idc(levelAsCString.data());
+    auto levelAsCString = makeUTF8CString(level);
+    if (auto maxVideoResolution = UTF8CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_MAX_AVC1_RESOLUTION"))) {
+        uint8_t levelAsInteger = gst_codec_utils_h264_get_level_idc(levelAsCString.legacyCStringPointer());
         GST_DEBUG("Maximum video resolution requested: %s, supplied codec level IDC: %u", maxVideoResolution.utf8(), levelAsInteger);
         uint8_t maxLevel = 0;
         ASCIILiteral maxLevelString;
@@ -1054,7 +1029,7 @@ GStreamerRegistryScanner::CodecLookupResult GStreamerRegistryScanner::isAVC1Code
     }
 
     GST_DEBUG("Checking video decoders for constrained caps");
-    gst_caps_set_simple(h264Caps.get(), "level", G_TYPE_STRING, levelAsCString.data(), "profile", G_TYPE_STRING, profile.utf8(), nullptr);
+    gst_caps_set_simple(h264Caps.get(), "level", G_TYPE_STRING, levelAsCString.legacyCStringPointer(), "profile", G_TYPE_STRING, profile.utf8(), nullptr);
     return areCapsSupported(configuration, h264Caps, shouldCheckForHardwareUse);
 }
 
@@ -1078,7 +1053,7 @@ static bool parseAC4LevelAndProfile(const String& codec)
     // Full format requires exactly 4 components: ["ac-4", bitstream_version, presentation_version, mdcompat].
     // See ETSI TS 103 190-2 v1.3.1 Appendix E.13.
     if (parts.size() != 4) {
-        GST_WARNING("AC-4 codec string has wrong number of components: %s", codec.utf8().data());
+        GST_WARNING("AC-4 codec string has wrong number of components: %s", codec);
         return false;
     }
 
@@ -1088,14 +1063,14 @@ static bool parseAC4LevelAndProfile(const String& codec)
     // presentation_version must be 1 (stereo/5.1); value 2 denotes IMS which is assumed not supported.
     auto presentationVersion = parseInteger<unsigned>(parts[2]);
     if (!presentationVersion || *presentationVersion != 1) {
-        GST_DEBUG("AC-4 codec string has unsupported presentation_version: %s", codec.utf8().data());
+        GST_DEBUG("AC-4 codec string has unsupported presentation_version: %s", codec);
         return false;
     }
     // md_compat (level): only levels 0-3 are assumed supported.
     // Levels 4-6 are reserved by the AC-4 spec. Level 7 (unlimited number of tracks) is assumed unsupported.
     auto mdcompat = parseInteger<unsigned>(parts[3]);
     if (!mdcompat || *mdcompat > 3) {
-        GST_DEBUG("AC-4 codec string has unsupported mdcompat level: %s", codec.utf8().data());
+        GST_DEBUG("AC-4 codec string has unsupported mdcompat level: %s", codec);
         return false;
     }
     return true;
@@ -1114,7 +1089,7 @@ GStreamerRegistryScanner::RegistryLookupResult GStreamerRegistryScanner::isConfi
         auto& videoConfiguration = mediaConfiguration.video.value();
 #ifndef GST_DISABLE_GST_DEBUG
         GST_DEBUG("Checking %s support for video configuration: \"%s\" size: %ux%u bitrate: %" G_GUINT64_FORMAT " framerate: %f", configLogString.characters(),
-            videoConfiguration.contentType.utf8().data(),
+            videoConfiguration.contentType,
             videoConfiguration.width, videoConfiguration.height,
             videoConfiguration.bitrate, videoConfiguration.framerate);
 #endif
@@ -1150,11 +1125,11 @@ GStreamerRegistryScanner::RegistryLookupResult GStreamerRegistryScanner::isConfi
         }
 #endif
 
-        auto contentType = ContentType(videoConfiguration.contentType);
-        if (!isContainerTypeSupported(configuration, contentType.containerType()))
+        auto mimeType = MIMEType::parse(videoConfiguration.contentType);
+        if (!mimeType || !isContainerTypeSupported(configuration, mimeType->essence()))
             return { false, false, nullptr };
 
-        auto codecs = contentType.codecs();
+        auto codecs = mimeType->codecs();
         allCodecs.appendVector(codecs);
         videoCodecs.appendVector(WTF::move(codecs));
     }
@@ -1163,14 +1138,14 @@ GStreamerRegistryScanner::RegistryLookupResult GStreamerRegistryScanner::isConfi
         auto& audioConfiguration = mediaConfiguration.audio.value();
 #ifndef GST_DISABLE_GST_DEBUG
         GST_DEBUG("Checking %s support for audio configuration: \"%s\" %s channels, bitrate: %" G_GUINT64_FORMAT " samplerate: %u", configLogString.characters(),
-            audioConfiguration.contentType.utf8().data(), audioConfiguration.channels.utf8().data(),
+            audioConfiguration.contentType, audioConfiguration.channels,
             audioConfiguration.bitrate.value_or(0), audioConfiguration.samplerate.value_or(0));
 #endif
-        auto contentType = ContentType(audioConfiguration.contentType);
-        if (!isContainerTypeSupported(configuration, contentType.containerType()))
+        auto mimeType = MIMEType::parse(audioConfiguration.contentType);
+        if (!mimeType || !isContainerTypeSupported(configuration, mimeType->essence()))
             return { false, false, nullptr };
 
-        allCodecs.appendVector(contentType.codecs());
+        allCodecs.appendVector(mimeType->codecs());
     }
 
     bool isUsingHardware = false;
@@ -1182,210 +1157,6 @@ GStreamerRegistryScanner::RegistryLookupResult GStreamerRegistryScanner::isConfi
 
     return { true, isUsingHardware, nullptr };
 }
-
-#if USE(GSTREAMER_WEBRTC)
-RTCRtpCapabilities GStreamerRegistryScanner::audioRtpCapabilities(Configuration configuration)
-{
-    RTCRtpCapabilities capabilities;
-    fillAudioRtpCapabilities(configuration, capabilities);
-    return capabilities;
-}
-
-RTCRtpCapabilities GStreamerRegistryScanner::videoRtpCapabilities(Configuration configuration)
-{
-    RTCRtpCapabilities capabilities;
-    fillVideoRtpCapabilities(configuration, capabilities);
-    return capabilities;
-}
-
-static inline Vector<RTCRtpCapabilities::HeaderExtensionCapability> probeRtpExtensions(const Vector<ASCIILiteral>& candidates)
-{
-    Vector<RTCRtpCapabilities::HeaderExtensionCapability> extensions;
-    for (const auto& uri : candidates) {
-        if (GRefPtr extension = adoptGRef(gst_rtp_header_extension_create_from_uri(uri.characters())))
-            extensions.append(String(byteCast<char8_t>(unsafeSpan(uri))));
-    }
-    return extensions;
-}
-
-void GStreamerRegistryScanner::fillAudioRtpCapabilities(Configuration configuration, RTCRtpCapabilities& capabilities)
-{
-    if (!m_audioRtpExtensions) {
-        auto extensions = m_commonRtpExtensions;
-        extensions.appendVector(m_allAudioRtpExtensions);
-        m_audioRtpExtensions = probeRtpExtensions(extensions);
-    }
-    if (m_audioRtpExtensions)
-        capabilities.headerExtensions = copyToVector(*m_audioRtpExtensions);
-
-    auto codecElement = ElementFactories::Type::AudioDecoder;
-    auto rtpElement = ElementFactories::Type::RtpDepayloader;
-    if (configuration == Configuration::Encoding) {
-        codecElement = ElementFactories::Type::AudioEncoder;
-        rtpElement = ElementFactories::Type::RtpPayloader;
-    }
-
-    auto factories = ElementFactories({ codecElement, rtpElement });
-    if (factories.hasElementForMediaType(codecElement, "audio/x-opus"_s) && factories.hasElementForMediaType(rtpElement, "audio/x-opus"_s))
-        capabilities.codecs.append({ .mimeType = "audio/opus"_s, .clockRate = 48000, .channels = 2, .sdpFmtpLine = "minptime=10;useinbandfec=1"_s });
-
-    if (factories.hasElementForMediaType(codecElement, "audio/G722"_s) && factories.hasElementForMediaType(rtpElement, "audio/G722"_s))
-        capabilities.codecs.append({ .mimeType = "audio/G722"_s, .clockRate = 8000, .channels = 1, .sdpFmtpLine = emptyString() });
-
-    if (factories.hasElementForMediaType(codecElement, "audio/x-mulaw"_s) && factories.hasElementForMediaType(rtpElement, "audio/x-mulaw"_s))
-        capabilities.codecs.append({ .mimeType = "audio/PCMU"_s, .clockRate = 8000, .channels = 1, .sdpFmtpLine = emptyString() });
-
-    if (factories.hasElementForMediaType(codecElement, "audio/x-alaw"_s) && factories.hasElementForMediaType(rtpElement, "audio/x-alaw"_s))
-        capabilities.codecs.append({ .mimeType = "audio/PCMA"_s, .clockRate = 8000, .channels = 1, .sdpFmtpLine = emptyString() });
-
-    bool hasDtmfSupport = false;
-    if (configuration == Configuration::Encoding) {
-        if (GRefPtr factory = adoptGRef(gst_element_factory_find("rtpdtmfsrc")))
-            hasDtmfSupport = true;
-    } else
-        hasDtmfSupport = factories.hasElementForMediaType(rtpElement, "audio/x-raw, format=(string)S16LE"_s);
-
-    if (hasDtmfSupport) {
-        for (unsigned long clockRate : { 48000, 8000 })
-            capabilities.codecs.append({ .mimeType = "audio/telephone-event"_s, .clockRate = clockRate, .channels = 1, .sdpFmtpLine = emptyString() });
-    }
-}
-
-void GStreamerRegistryScanner::fillVideoRtpCapabilities(Configuration configuration, RTCRtpCapabilities& capabilities)
-{
-    if (!m_videoRtpExtensions) {
-        auto extensions = m_commonRtpExtensions;
-        extensions.appendVector(m_allVideoRtpExtensions);
-        m_videoRtpExtensions = probeRtpExtensions(extensions);
-    }
-    if (m_videoRtpExtensions)
-        capabilities.headerExtensions = copyToVector(*m_videoRtpExtensions);
-
-    auto codecElement = ElementFactories::Type::VideoDecoder;
-    auto rtpElement = ElementFactories::Type::RtpDepayloader;
-    if (configuration == Configuration::Encoding) {
-        codecElement = ElementFactories::Type::VideoEncoder;
-        rtpElement = ElementFactories::Type::RtpPayloader;
-    }
-
-    auto factories = ElementFactories({ codecElement, rtpElement });
-    auto codecLookupResult = factories.hasElementForMediaType(codecElement, "video/x-h264"_s);
-    if (codecLookupResult && factories.hasElementForMediaType(rtpElement, "video/x-h264"_s)) {
-        GRefPtr<GstElement> element;
-        if (configuration == Configuration::Decoding)
-            element = gst_element_factory_create(codecLookupResult.factory.get(), nullptr);
-        else
-            element = gst_element_factory_make("webkitvideoencoder", nullptr);
-
-        if (element) {
-            static constexpr std::array<std::pair<ASCIILiteral, unsigned>, 5> profiles = { {
-                { "42c01f"_s, 0x42c01f },
-                { "42e01f"_s, 0x42e01f },
-                { "640c1f"_s, 0x640c1f },
-                { "42001f"_s, 0x42001f },
-                { "4d001f"_s, 0x4d001f },
-            } };
-
-            for (auto& [profileLevelId, spsAsInteger] : profiles) {
-                if (WEBKIT_IS_VIDEO_ENCODER(element.get())) {
-                    auto codec = makeString("avc1."_s, profileLevelId);
-                    if (!videoEncoderSupportsCodec(WEBKIT_VIDEO_ENCODER(element.get()), codec))
-                        continue;
-                } else {
-                    std::array<uint8_t, 3> sps;
-                    sps[0] = spsAsInteger >> 16;
-                    sps[1] = (spsAsInteger >> 8) & 0xff;
-                    sps[2] = spsAsInteger & 0xff;
-
-                    GRefPtr caps = adoptGRef(gst_caps_new_empty_simple("video/x-h264"));
-                    gst_codec_utils_h264_caps_set_level_and_profile(caps.get(), sps.data(), 3);
-                    if (!gst_element_factory_can_sink_any_caps(gst_element_get_factory(element.get()), caps.get()))
-                        continue;
-                }
-
-                capabilities.codecs.append({ .mimeType = "video/H264"_s, .clockRate = 90000, .channels = { }, .sdpFmtpLine = makeString("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id="_s, profileLevelId) });
-                capabilities.codecs.append({ .mimeType = "video/H264"_s, .clockRate = 90000, .channels = { }, .sdpFmtpLine = makeString("level-asymmetry-allowed=1;packetization-mode=0;profile-level-id="_s, profileLevelId) });
-            }
-        }
-    }
-
-    if (factories.hasElementForMediaType(codecElement, "video/x-h265"_s) && factories.hasElementForMediaType(rtpElement, "video/x-h265"_s)) {
-        // FIXME: Probe for video/H265 encoder capabilities.
-        capabilities.codecs.append({ .mimeType = "video/H265"_s, .clockRate = 90000, .channels = { }, .sdpFmtpLine = { } });
-    }
-
-    if (factories.hasElementForMediaType(codecElement, "video/x-av1"_s) && factories.hasElementForMediaType(rtpElement, "video/x-av1"_s))
-        capabilities.codecs.append({ .mimeType = "video/AV1"_s, .clockRate = 90000, .channels = { }, .sdpFmtpLine = { } });
-
-    if (factories.hasElementForMediaType(codecElement, "video/x-vp8"_s) && factories.hasElementForMediaType(rtpElement, "video/x-vp8"_s))
-        capabilities.codecs.append({ .mimeType = "video/VP8"_s, .clockRate = 90000, .channels = { }, .sdpFmtpLine = { } });
-
-    if (factories.hasElementForMediaType(codecElement, "video/x-vp9"_s) && factories.hasElementForMediaType(rtpElement, "video/x-vp9"_s)) {
-        // FIXME: Profile levels are hardcoded here for the time being. It might be a good idea to
-        // actually probe those on the selected encoder.
-        capabilities.codecs.append({ .mimeType = "video/VP9"_s, .clockRate = 90000, .channels = { }, .sdpFmtpLine = "profile-id=0"_s });
-        capabilities.codecs.append({ .mimeType = "video/VP9"_s, .clockRate = 90000, .channels = { }, .sdpFmtpLine = "profile-id=2"_s });
-    }
-}
-
-Vector<RTCRtpCapabilities::HeaderExtensionCapability> GStreamerRegistryScanner::audioRtpExtensions()
-{
-    if (!m_audioRtpExtensions) {
-        auto extensions = m_commonRtpExtensions;
-        extensions.appendVector(m_allAudioRtpExtensions);
-        m_audioRtpExtensions = probeRtpExtensions(extensions);
-    }
-    return *m_audioRtpExtensions;
-}
-
-Vector<RTCRtpCapabilities::HeaderExtensionCapability> GStreamerRegistryScanner::videoRtpExtensions()
-{
-    if (!m_videoRtpExtensions) {
-        auto extensions = m_commonRtpExtensions;
-        extensions.appendVector(m_allVideoRtpExtensions);
-        m_videoRtpExtensions = probeRtpExtensions(extensions);
-    }
-    return *m_videoRtpExtensions;
-}
-
-GStreamerRegistryScanner::RegistryLookupResult GStreamerRegistryScanner::isRtpPacketizerSupported(const String& encoding)
-{
-    static HashMap<String, ASCIILiteral> mapping = {
-        { "h264"_s, "video/x-h264"_s }, { "vp8"_s, "video/x-vp8"_s }, { "vp9"_s, "video/x-vp9"_s }, { "av1"_s, "video/x-av1"_s }, { "h265"_s, "video/x-h265"_s },
-        { "avc1"_s, "video/x-h264"_s }, { "vp08"_s, "video/x-vp8"_s }, { "vp09"_s, "video/x-vp9"_s }, { "av01"_s, "video/x-av1"_s }, { "hvc1"_s, "video/x-h265"_s },
-        { "opus"_s, "audio/x-opus"_s }, { "g722"_s, "audio/G722"_s }, { "pcma"_s, "audio/x-alaw"_s }, { "pcmu"_s, "audio/x-mulaw"_s } };
-    auto gstCapsName = mapping.getOptional(encoding);
-    if (!gstCapsName) {
-        GST_WARNING("Unhandled RTP encoding-name: %s", encoding.ascii().data());
-        return { };
-    }
-
-    ElementFactories factories(ElementFactories::Type::RtpPayloader);
-    return factories.hasElementForMediaType(ElementFactories::Type::RtpPayloader, *gstCapsName);
-}
-
-bool GStreamerRegistryScanner::isRtpHeaderExtensionSupported(const String& uri)
-{
-#if GST_CHECK_VERSION(1, 20, 0)
-    return adoptGRef(gst_rtp_header_extension_create_from_uri(uri.utf8().data()));
-#endif
-
-    for (auto& u : m_commonRtpExtensions) {
-        if (u == uri)
-            return true;
-    }
-    for (auto& u : m_allAudioRtpExtensions) {
-        if (u == uri)
-            return true;
-    }
-    for (auto& u : m_allVideoRtpExtensions) {
-        if (u == uri)
-            return true;
-    }
-    return false;
-}
-
-#endif // USE(GSTREAMER_WEBRTC)
 
 #undef GST_CAT_DEFAULT
 

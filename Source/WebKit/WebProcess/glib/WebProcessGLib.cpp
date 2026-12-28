@@ -93,7 +93,7 @@
 
 #if USE(VULKAN)
 #include <WebCore/VulkanUtilities.h>
-#include <wtf/text/CStringView.h>
+#include <wtf/text/UTF8CStringView.h>
 #endif
 
 #define RELEASE_LOG_SESSION_ID (m_sessionID ? m_sessionID->toUInt64() : 0)
@@ -194,7 +194,7 @@ void WebProcess::initializeVulkanIfNeeded()
 {
 #if USE(VULKAN)
     bool useVulkan = false;
-    if (const auto envValue = CStringView::unsafeFromUTF8(getenv("WEBKIT_VULKAN_ENABLED")))
+    if (const auto envValue = UTF8CStringView::unsafeFromUTF8(getenv("WEBKIT_VULKAN_ENABLED")))
         useVulkan = (envValue == "1"_s && envValue != "0"_s);
 
     if (!useVulkan)
@@ -229,19 +229,16 @@ void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters& para
     m_rendererBufferTransportMode = parameters.rendererBufferTransportMode;
 #if PLATFORM(WPE)
 #if USE(WPE_RENDERER)
-    if (!parameters.isServiceWorkerProcess) {
-        if (m_rendererBufferTransportMode.isEmpty()) {
-            auto& implementationLibraryName = parameters.implementationLibraryName;
-            if (!implementationLibraryName.isNull() && implementationLibraryName.data()[0] != '\0')
-                wpe_loader_init(parameters.implementationLibraryName.data());
-            PlatformDisplay::setSharedDisplay(PlatformDisplayLibWPE::create(parameters.hostClientFileDescriptor.release()));
-        } else
-            initializePlatformDisplayIfNeeded();
+    if (!parameters.isServiceWorkerProcess && m_rendererBufferTransportMode.isEmpty()) {
+        auto& implementationLibraryName = parameters.implementationLibraryName;
+        if (!implementationLibraryName.isNull() && implementationLibraryName.data()[0] != u8'\0')
+            wpe_loader_init(implementationLibraryName.legacyCStringPointer());
+        PlatformDisplay::setSharedDisplay(PlatformDisplayLibWPE::create(parameters.hostClientFileDescriptor.release()));
     }
-#else
-    initializePlatformDisplayIfNeeded();
 #endif
+#if !ENABLE(WPE_PLATFORM)
     initializeVulkanIfNeeded();
+#endif
 #endif // PLATFORM(WPE)
 
     m_availableInputDevices = parameters.availableInputDevices;

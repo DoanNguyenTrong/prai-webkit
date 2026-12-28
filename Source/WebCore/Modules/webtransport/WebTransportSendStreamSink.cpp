@@ -27,7 +27,6 @@
 #include "WebTransportSendStreamSink.h"
 
 #include "AbortSignal.h"
-#include "EventLoop.h"
 #include "Exception.h"
 #include "IDLTypes.h"
 #include "JSDOMConvertBufferSource.h"
@@ -36,6 +35,7 @@
 #include "JSDOMPromiseDeferred.h"
 #include "JSWebTransportError.h"
 #include "ScriptExecutionContextInlines.h"
+#include "TaskSource.h"
 #include "WebTransport.h"
 #include "WebTransportError.h"
 #include "WebTransportSession.h"
@@ -55,7 +55,7 @@ WebTransportSendStreamSink::WebTransportSendStreamSink(WebTransport& transport, 
 WebTransportSendStreamSink::~WebTransportSendStreamSink()
 {
     if (m_abortSignal && m_abortAlgorithmIdentifier)
-        protect(m_abortSignal)->removeAlgorithm(*m_abortAlgorithmIdentifier);
+        m_abortSignal->removeAlgorithm(*m_abortAlgorithmIdentifier);
 }
 
 void WebTransportSendStreamSink::start(std::unique_ptr<WritableStreamDefaultController>&& controller)
@@ -69,7 +69,7 @@ void WebTransportSendStreamSink::start(std::unique_ptr<WritableStreamDefaultCont
             if (RefPtr protectedThis = weakThis.get())
                 protectedThis->cancel(reason);
         });
-        m_abortSignal = WTF::move(signal);
+        lazyInitialize(m_abortSignal, signal.releaseNonNull());
     }
 }
 
@@ -85,7 +85,7 @@ void WebTransportSendStreamSink::sendError(JSDOMGlobalObject& globalObject, JSC:
     m_isCancelled = true;
 
     if (RefPtr stream = m_stream.get()) {
-        Locker<JSC::JSLock> locker(globalObject.vm().apiLock());
+        JSC::JSLockHolder lock(globalObject.vm());
         stream->errorIfPossible(globalObject, error);
     }
 
@@ -97,10 +97,6 @@ void WebTransportSendStreamSink::write(ScriptExecutionContext& context, JSC::JSV
 {
     RefPtr transport = m_transport.get();
     if (!transport)
-        return promise.reject(Exception { ExceptionCode::InvalidStateError });
-
-    RefPtr session = transport->session();
-    if (!session)
         return promise.reject(Exception { ExceptionCode::InvalidStateError });
 
     if (!context.globalObject())
@@ -118,7 +114,7 @@ void WebTransportSendStreamSink::write(ScriptExecutionContext& context, JSC::JSV
 
     WTF::switchOn(bufferSource.releaseReturnValue(), [&] (auto&& arrayBufferOrView) {
         constexpr bool withFin { false };
-        context.enqueueTaskWhenSettled(session->streamSendBytes(m_identifier, arrayBufferOrView->span(), withFin), TaskSource::Networking, [promise = WTF::move(promise)] (auto&& exception) mutable {
+        context.enqueueTaskWhenSettled(transport->session()->streamSendBytes(m_identifier, arrayBufferOrView->span(), withFin), TaskSource::Networking, [promise = WTF::move(promise)] (auto&& exception) mutable {
             if (!exception)
                 promise.settle(Exception { ExceptionCode::NetworkError });
             else if (*exception)
@@ -144,7 +140,7 @@ void WebTransportSendStreamSink::close(JSDOMGlobalObject& globalObject, DOMPromi
 
     // Defer the FIN so a racing abort() can suppress it and reset the stream instead.
     // FIXME: Validate this abort-after-close behavior. https://bugs.webkit.org/show_bug.cgi?id=320232
-    protect(context->eventLoop())->queueTask(TaskSource::Networking, [protectedThis = Ref { *this }, context = Ref { *context }] {
+    context->queueTask(TaskSource::Networking, [protectedThis = Ref { *this }, context = Ref { *context }] {
         protectedThis->sendFin(context.get());
     });
 }
@@ -155,7 +151,7 @@ void WebTransportSendStreamSink::sendFin(ScriptExecutionContext& context)
         return;
 
     RefPtr transport = m_transport.get();
-    RefPtr session = transport ? transport->session() : nullptr;
+    RefPtr session = transport ? transport->session().ptr() : nullptr;
     if (!transport || !session)
         return std::exchange(m_closeDeferred, nullptr)->reject(Exception { ExceptionCode::InvalidStateError });
 
@@ -197,17 +193,13 @@ void WebTransportSendStreamSink::cancel(JSC::JSValue reason)
 
     transport->sendStreamClosed(m_identifier);
 
-    RefPtr session = transport->session();
-    if (!session)
-        return;
-
     std::optional<uint64_t> errorCode;
     if (auto* jsWebTransportError = dynamicDowncast<JSWebTransportError>(reason)) {
         auto& webTransportError = jsWebTransportError->wrapped();
         if (auto webTransportErrorCode = webTransportError.streamErrorCode())
             errorCode = static_cast<uint64_t>(*webTransportErrorCode);
     }
-    session->cancelSendStream(m_identifier, errorCode);
+    transport->session()->cancelSendStream(m_identifier, errorCode);
 }
 
 }

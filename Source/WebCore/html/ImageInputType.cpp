@@ -32,8 +32,10 @@
 #include "HTMLInputElement.h"
 #include "HTMLNames.h"
 #include "HTMLParserIdioms.h"
+#include "ImageInputTypeSizing.h"
 #include "InputTypeNames.h"
 #include "MouseEvent.h"
+#include "NodeRenderStyle.h"
 #include "RenderBoxInlines.h"
 #include "RenderElementStyleInlines.h"
 #include "RenderImage.h"
@@ -108,20 +110,17 @@ void ImageInputType::handleDOMActivateEvent(Event& event)
     event.setDefaultHandled();
 }
 
-RenderPtr<RenderElement> ImageInputType::createInputRenderer(Style::ComputedStyle&& style)
+RenderPtr<RenderElement> ImageInputType::createInputRenderer(UniqueRef<Style::ComputedStyle>&& style)
 {
     ASSERT(element());
-    // FIXME: https://github.com/llvm/llvm-project/pull/142471 Moving style is not unsafe.
-    SUPPRESS_UNCOUNTED_ARG return createRenderer<RenderImage>(RenderObject::Type::Image, *protect(element()), WTF::move(style));
+    return createRenderer<RenderImage>(RenderObject::Type::Image, *protect(element()), WTF::move(style));
 }
 
 void ImageInputType::attributeChanged(const QualifiedName& name)
 {
     if (name == altAttr) {
-        if (RefPtr element = this->element()) {
-            if (CheckedPtr renderImage = dynamicDowncast<RenderImage>(element->renderer()))
-                renderImage->updateAltText();
-        }
+        if (RefPtr element = this->element())
+            element->invalidateRendererState();
     } else if (name == srcAttr) {
         if (RefPtr element = this->element()) {
             if (element->renderer())
@@ -146,12 +145,11 @@ void ImageInputType::attach()
     if (imageLoader->hasPendingBeforeLoadEvent())
         return;
 
-    CheckedRef imageResource = renderer->imageResource();
-    imageResource->setCachedImage(protect(imageLoader->image()));
+    renderer->setImage(imageLoader->styleImage());
 
     // If we have no image at all because we have no src attribute, set
     // image height and width for the alt text instead.
-    if (!imageLoader->image() && !imageResource->cachedImage())
+    if (!imageLoader->image() && !renderer->cachedImage())
         renderer->setImageSizeForAltText();
 }
 
@@ -170,6 +168,12 @@ bool ImageInputType::shouldRespectHeightAndWidthAttributes()
     return true;
 }
 
+static NaturalDimensions imageNaturalDimensions(const HTMLInputElement& element, const Image& image)
+{
+    Ref document = element.document();
+    return image.naturalDimensions(ImageRenditionOptions::forStyle(document, protect(element.renderStyle()), document->encodingParseURL(element.imageSourceURL())));
+}
+
 unsigned ImageInputType::height() const
 {
     ASSERT(element());
@@ -179,7 +183,7 @@ unsigned ImageInputType::height() const
 
     CheckedPtr renderer = element->renderer();
     if (renderer)
-        return Style::adjustForAbsoluteZoom(downcast<RenderBox>(*renderer).contentBoxHeight(), *renderer);
+        return Style::unapplyingZoom<int>(downcast<RenderBox>(*renderer).contentBoxHeight(), *renderer);
 
     // Check the attribute first for an explicit pixel value.
     if (auto optionalHeight = parseHTMLNonNegativeInteger(element->attributeWithoutSynchronization(heightAttr)))
@@ -187,8 +191,10 @@ unsigned ImageInputType::height() const
 
     // If the image is available, use its height.
     RefPtr imageLoader = element->imageLoader();
-    if (imageLoader && imageLoader->image())
-        return protect(imageLoader->image())->imageSizeForRenderer(renderer.get(), 1).height().toUnsigned();
+    if (imageLoader && imageLoader->image()) {
+        if (RefPtr image = protect(imageLoader->image())->image())
+            return LayoutUnit(ImageInputTypeSizing { }.resolve(imageNaturalDimensions(element, *image)).size().height()).toUnsigned();
+    }
 
     return 0;
 }
@@ -202,7 +208,7 @@ unsigned ImageInputType::width() const
 
     CheckedPtr renderer = element->renderer();
     if (renderer)
-        return Style::adjustForAbsoluteZoom(downcast<RenderBox>(*renderer).contentBoxWidth(), *renderer);
+        return Style::unapplyingZoom<int>(downcast<RenderBox>(*renderer).contentBoxWidth(), *renderer);
 
     // Check the attribute first for an explicit pixel value.
     if (auto optionalWidth = parseHTMLNonNegativeInteger(element->attributeWithoutSynchronization(widthAttr)))
@@ -210,8 +216,10 @@ unsigned ImageInputType::width() const
 
     // If the image is available, use its width.
     RefPtr imageLoader = element->imageLoader();
-    if (imageLoader && imageLoader->image())
-        return protect(imageLoader->image())->imageSizeForRenderer(renderer.get(), 1).width().toUnsigned();
+    if (imageLoader && imageLoader->image()) {
+        if (RefPtr image = protect(imageLoader->image())->image())
+            return LayoutUnit(ImageInputTypeSizing { }.resolve(imageNaturalDimensions(element, *image)).size().width()).toUnsigned();
+    }
 
     return 0;
 }

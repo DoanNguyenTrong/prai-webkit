@@ -32,6 +32,7 @@
 #include "JSCellInlines.h"
 #include "JSFunctionInlines.h"
 #include <wtf/text/MakeString.h>
+#include <wtf/text/StringBuilder.h>
 
 namespace JSC {
 
@@ -170,8 +171,8 @@ String StackFrame::sourceURL(VM& vm, AllowURLOverride allowOverride) const
             return processSourceURL(vm, *this, jsFrame.codeBlock->ownerExecutable()->sourceURL(), allowOverride);
         },
         [](const WasmFrameData& wasmFrame) -> String {
-            auto moduleName = wasmFrame.functionIndexOrName.moduleName();
-            if (moduleName.empty())
+            const auto& moduleName = wasmFrame.functionIndexOrName.moduleName();
+            if (moduleName.isEmpty())
                 return makeString("wasm-function["_s, wasmFrame.functionIndex, ']');
             return makeString(moduleName, ":wasm-function["_s, wasmFrame.functionIndex, ']');
         }
@@ -194,8 +195,8 @@ String StackFrame::sourceURLStripped(VM& vm) const
             return processSourceURL(vm, *this, jsFrame.codeBlock->ownerExecutable()->sourceURLStripped());
         },
         [](const WasmFrameData& wasmFrame) -> String {
-            auto moduleName = wasmFrame.functionIndexOrName.moduleName();
-            if (moduleName.empty())
+            const auto& moduleName = wasmFrame.functionIndexOrName.moduleName();
+            if (moduleName.isEmpty())
                 return makeString("wasm-function["_s, wasmFrame.functionIndex, ']');
             return makeString(moduleName, ":wasm-function["_s, wasmFrame.functionIndex, ']');
         }
@@ -239,7 +240,8 @@ String StackFrame::functionName(VM& vm) const
                 return "wasm-stub"_s;
             if (wasmFrame.functionIndexOrName.isIndex())
                 return WTF::toString(wasmFrame.functionIndexOrName.index());
-            return WTF::toString(wasmFrame.functionIndexOrName.name()->span());
+            const String& name = *wasmFrame.functionIndexOrName.name();
+            return name.isEmpty() ? emptyString() : name;
         }
     );
 }
@@ -260,16 +262,41 @@ LineColumn StackFrame::computeLineAndColumn() const
     return { };
 }
 
-String StackFrame::toString(VM& vm) const
+// A `data:` URL is the whole script, so one frame can be tens of thousands of characters long.
+// Sentry caps its own stack lines at 1024, so use the same number.
+// FIXME: other schemes, and other places that print a source URL, are not capped.
+// https://bugs.webkit.org/show_bug.cgi?id=323716
+static constexpr unsigned maximumDataURLLengthInStackTrace = 1024;
+
+static StringView truncateLongDataURL(StringView sourceURL)
+{
+    if (sourceURL.length() <= maximumDataURLLengthInStackTrace)
+        return sourceURL;
+    if (!protocolIs(sourceURL, "data"_s))
+        return sourceURL;
+
+    // Don't cut in the middle of a %XX escape, or the URL won't decode.
+    unsigned length = maximumDataURLLengthInStackTrace;
+    size_t lastPercent = sourceURL.reverseFind('%', length - 1);
+    if (lastPercent != notFound && length - lastPercent < 3)
+        length = lastPercent;
+    return sourceURL.left(length);
+}
+
+void StackFrame::appendTo(VM& vm, StringBuilder& builder) const
 {
     String functionName = this->functionName(vm);
-    String sourceURL = this->sourceURLStripped(vm);
+    // sourceURL points into fullSourceURL, so keep fullSourceURL around.
+    String fullSourceURL = this->sourceURLStripped(vm);
+    auto sourceURL = truncateLongDataURL(fullSourceURL);
 
-    if (sourceURL.isEmpty() || !hasLineAndColumnInfo())
-        return makeString(functionName, '@', sourceURL);
+    if (sourceURL.isEmpty() || !hasLineAndColumnInfo()) {
+        builder.append(functionName, '@', sourceURL);
+        return;
+    }
 
     auto lineColumn = computeLineAndColumn();
-    return makeString(functionName, '@', sourceURL, ':', lineColumn.line, ':', lineColumn.column);
+    builder.append(functionName, '@', sourceURL, ':', lineColumn.line, ':', lineColumn.column);
 }
 
 } // namespace JSC

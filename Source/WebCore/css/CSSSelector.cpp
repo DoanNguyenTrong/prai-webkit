@@ -30,6 +30,7 @@
 #include "CSSSelectorInlines.h"
 #include "CSSSelectorList.h"
 #include "CommonAtomStrings.h"
+#include "CompiledSelector.h"
 #include "HTMLNames.h"
 #include "MutableCSSSelector.h"
 #include "SelectorPseudoTypeMap.h"
@@ -74,7 +75,7 @@ CSSSelector::CSSSelector(const QualifiedName& tagQName, bool tagIsForNamespaceRu
 
 void CSSSelector::createRareData()
 {
-    ASSERT(match() != Match::Tag);
+    ASSERT_WITH_SECURITY_IMPLICATION(match() != Match::Tag);
     if (m_hasRareData)
         return;
     // Move the value to the rare data stucture.
@@ -86,11 +87,11 @@ struct SelectorSpecificity {
     unsigned specificity { 0 };
 
     SelectorSpecificity() = default;
-    SelectorSpecificity(unsigned);
-    SelectorSpecificity(SelectorSpecificityIncrement);
-    SelectorSpecificity& operator+=(SelectorSpecificity);
+    NODELETE SelectorSpecificity(unsigned);
+    NODELETE SelectorSpecificity(SelectorSpecificityIncrement);
+    NODELETE SelectorSpecificity& operator+=(SelectorSpecificity);
 
-    std::array<uint8_t, 3> NODELETE specificityTuple() const
+    NODELETE std::array<uint8_t, 3> specificityTuple() const
     {
         uint8_t a = specificity >> 16;
         uint8_t b = specificity >> 8;
@@ -125,16 +126,14 @@ SelectorSpecificity::SelectorSpecificity(SelectorSpecificityIncrement specificit
 
 SelectorSpecificity& SelectorSpecificity::operator+=(SelectorSpecificity other)
 {
-    auto addSaturating = [&](unsigned mask) {
-        unsigned otherValue = (other.specificity & mask);
+    static constexpr unsigned masks[] = { 0xFF0000, 0xFF00, 0xFF };
+    for (unsigned mask : masks) {
+        unsigned otherValue = other.specificity & mask;
         if (((specificity & mask) + otherValue) & ~mask)
             specificity |= mask;
         else
             specificity += otherValue;
-    };
-    addSaturating(0xFF0000);
-    addSaturating(0xFF00);
-    addSaturating(0xFF);
+    }
     return *this;
 }
 
@@ -196,6 +195,7 @@ SelectorSpecificity simpleSelectorSpecificity(const CSSSelector& simpleSelector,
         }
     case CSSSelector::Match::Exact:
     case CSSSelector::Match::Class:
+    case CSSSelector::Match::ClassPrefix:
     case CSSSelector::Match::Set:
     case CSSSelector::Match::List:
     case CSSSelector::Match::Hyphen:
@@ -215,13 +215,14 @@ SelectorSpecificity simpleSelectorSpecificity(const CSSSelector& simpleSelector,
         // so whether we add the ClassC specificity shouldn't be observable.
         case CSSSelector::PseudoElement::Slotted:
             return maxSpecificity(simpleSelector.selectorList());
+        case CSSSelector::PseudoElement::Highlight:
         case CSSSelector::PseudoElement::ViewTransitionGroup:
         case CSSSelector::PseudoElement::ViewTransitionImagePair:
         case CSSSelector::PseudoElement::ViewTransitionNew:
         case CSSSelector::PseudoElement::ViewTransitionOld:
             ASSERT(simpleSelector.stringList() && simpleSelector.stringList()->size());
             // Standalone universal selector gets 0 specificity.
-            if (simpleSelector.stringList()->first() == starAtom() && simpleSelector.stringList()->size() == 1)
+            if (simpleSelector.stringList()->first() == universalPseudoElementNameAtom() && simpleSelector.stringList()->size() == 1)
                 return 0;
             break;
         default:
@@ -252,22 +253,23 @@ unsigned CSSSelector::specificityForPage() const
 {
     ASSERT(isForPage());
 
-    // See http://dev.w3.org/csswg/css3-page/#cascading-and-page-context
-    unsigned s = 0;
+    // https://drafts.csswg.org/css-page/#cascading-and-page-context
+    SelectorSpecificity total;
 
     for (const CSSSelector* component = this; component; component = component->precedingInComplexSelector()) {
         switch (component->match()) {
         case Match::Tag:
-            s += component->tagQName().localName() == starAtom() ? 0 : 4;
+            if (component->tagQName().localName() != starAtom())
+                total += SelectorSpecificityIncrement::ClassA;
             break;
         case Match::PagePseudoClass:
             switch (component->pagePseudoClass()) {
             case PagePseudoClass::First:
-                s += 2;
+                total += SelectorSpecificityIncrement::ClassB;
                 break;
             case PagePseudoClass::Left:
             case PagePseudoClass::Right:
-                s += 1;
+                total += SelectorSpecificityIncrement::ClassC;
                 break;
             }
             break;
@@ -275,7 +277,7 @@ unsigned CSSSelector::specificityForPage() const
             break;
         }
     }
-    return s;
+    return total.specificity;
 }
 
 std::optional<PseudoElementType> CSSSelector::stylePseudoElementTypeFor(PseudoElement type)
@@ -356,7 +358,7 @@ std::optional<CSSSelector::PseudoElement> CSSSelector::parsePseudoElementName(St
 
     auto type = findPseudoElementName(name);
     if (!type) {
-        ASSERT_WITH_MESSAGE(!isUASheetBehavior(context.mode), "Unknown pseudo-element %s in user-agent stylesheet", name.toString().utf8().data());
+        ASSERT_WITH_MESSAGE(!isUASheetBehavior(context.mode), "Unknown pseudo-element %s in user-agent stylesheet", name.toString());
         if (name.startsWithIgnoringASCIICase("-webkit-"_s))
             return PseudoElement::WebKitUnknown;
         return type;
@@ -505,6 +507,10 @@ String CSSSelector::selectorText(StringView separator, StringView rightSide) con
         } else if (selector->match() == Match::Class) {
             builder.append('.');
             serializeIdentifier(builder, selector->serializingValue());
+        } else if (selector->match() == Match::ClassPrefix) {
+            builder.append('.');
+            serializeIdentifier(builder, selector->serializingValue());
+            builder.append('*');
         } else if (selector->match() == Match::ForgivingUnknown || selector->match() == Match::ForgivingUnknownNestContaining) {
             builder.append(selector->value());
         } else if (selector->match() == Match::HasScope) {
@@ -593,12 +599,15 @@ String CSSSelector::selectorText(StringView separator, StringView rightSide) con
             case PseudoElement::ViewTransitionImagePair:
             case PseudoElement::ViewTransitionOld:
             case PseudoElement::ViewTransitionNew:
-                // Name or universal selector always comes first, followed by classes.
+                // Name or universal selector always comes first, followed by classes (view-transition pseudo-elements only).
                 ASSERT(selector->stringList() && !selector->stringList()->isEmpty());
 
                 builder.append("::"_s, selector->serializingValue(), '(',
                     interleave(*selector->stringList(), [&](auto& builder, auto& nameOrClass) {
-                        serializeIdentifierOrStar(nameOrClass, builder);
+                        if (nameOrClass == universalPseudoElementNameAtom())
+                            builder.append('*');
+                        else
+                            serializeIdentifier(builder, nameOrClass);
                     }, '.'),
                 ')');
                 break;
@@ -791,19 +800,19 @@ void CSSSelector::setNth(int a, int b)
 
 bool CSSSelector::matchNth(int count) const
 {
-    ASSERT(m_hasRareData);
+    ASSERT_WITH_SECURITY_IMPLICATION(m_hasRareData);
     return m_data.rareData->matchNth(count);
 }
 
 int CSSSelector::nthA() const
 {
-    ASSERT(m_hasRareData);
+    ASSERT_WITH_SECURITY_IMPLICATION(m_hasRareData);
     return m_data.rareData->a;
 }
 
 int CSSSelector::nthB() const
 {
-    ASSERT(m_hasRareData);
+    ASSERT_WITH_SECURITY_IMPLICATION(m_hasRareData);
     return m_data.rareData->b;
 }
 
@@ -834,17 +843,27 @@ auto CSSSelector::RareData::deepCopy() const -> Ref<RareData>
 
 CSSSelector::RareData::~RareData() = default;
 
-auto CSSSelector::RareData::create(AtomString value) -> Ref<RareData>
+auto CSSSelector::RareData::create(AtomString&& value) -> Ref<RareData>
 {
     return adoptRef(*new RareData(WTF::move(value)));
 }
 
 bool CSSSelector::RareData::matchNth(int count)
 {
-    if (a > 0)
-        return count >= b && !((count - b) % a);
-    if (a < 0)
-        return count <= b && !((b - count) % -a);
+    if (a > 0) {
+        // Normalize a negative b to [0, a) so count - b cannot overflow.
+        int offset = b;
+        if (offset < 0) {
+            offset %= a;
+            if (offset)
+                offset += a;
+        }
+        return count >= offset && !((count - offset) % a);
+    }
+    if (a < 0) {
+        // % a, not % -a, since -a overflows for INT_MIN.
+        return count <= b && !((b - count) % a);
+    }
     return count == b;
 }
 
@@ -874,6 +893,7 @@ CSSSelector::CSSSelector(const CSSSelector& other)
     , m_tagIsForNamespaceRule(other.m_tagIsForNamespaceRule)
     , m_attributeMatchType(other.m_attributeMatchType)
     , m_isImplicit(other.m_isImplicit)
+    , m_isEquivalentToClassSelector(other.m_isEquivalentToClassSelector)
 {
     // Manually ref count the m_data union because they are stored as raw ptr, not as Ref.
     if (other.m_hasRareData)
@@ -895,7 +915,27 @@ CSSSelector::CSSSelector(const CSSSelector& other, MutableSelectorCopyTag)
     m_isLastInComplexSelector = true;
 }
 
-bool CSSSelector::visitSimpleSelectors(VisitFunctor&& functor, VisitFunctionalPseudoClasses visitFunctionalPseudoClasses, VisitOnlySubject visitOnlySubject) const
+#if ENABLE(CSS_SELECTOR_JIT)
+CompiledSelector& CSSSelector::compiledHasArgumentSelector(unsigned index) const
+{
+    ASSERT(isHasPseudoClass());
+    auto& compiledSelectors = m_data.rareData->compiledHasArgumentSelectors;
+    if (compiledSelectors.isEmpty())
+        compiledSelectors = FixedVector<CompiledSelector>(selectorList()->size());
+    return compiledSelectors[index];
+}
+
+void CSSSelector::releaseCompiledHasArgumentSelectors() const
+{
+    visitSimpleSelectors([](auto& selector) {
+        if (selector.isHasPseudoClass())
+            selector.m_data.rareData->compiledHasArgumentSelectors = { };
+        return false;
+    }, VisitFunctionalPseudoClasses::Yes);
+}
+#endif
+
+bool CSSSelector::visitSimpleSelectors(NOESCAPE const VisitFunctor& functor, VisitFunctionalPseudoClasses visitFunctionalPseudoClasses, VisitOnlySubject visitOnlySubject) const
 {
     Deque<const CSSSelector*, 16> worklist;
     worklist.append(this);
@@ -953,6 +993,11 @@ bool CSSSelector::isHostPseudoClass() const
 bool CSSSelector::isScopePseudoClass() const
 {
     return match() == Match::PseudoClass && pseudoClass() == PseudoClass::Scope;
+}
+
+bool CSSSelector::isHasPseudoClass() const
+{
+    return match() == Match::PseudoClass && pseudoClass() == PseudoClass::Has;
 }
 
 bool CSSSelector::hasScope() const
@@ -1047,7 +1092,7 @@ bool isElementBackedPseudoElement(CSSSelector::PseudoElement pseudoElement)
     }
 }
 
-static bool NODELETE shouldSkipForEqualMode(const CSSSelector& simpleSelector, ComplexSelectorsEqualMode mode)
+NODELETE static bool shouldSkipForEqualMode(const CSSSelector& simpleSelector, ComplexSelectorsEqualMode mode)
 {
     if (mode == ComplexSelectorsEqualMode::IgnoreNonElementBackedPseudoElements)
         return simpleSelector.matchesPseudoElement() && !isElementBackedPseudoElement(simpleSelector.pseudoElement());
@@ -1080,7 +1125,7 @@ bool complexSelectorsEqual(const CSSSelector& complexA, const CSSSelector& compl
     return true;
 }
 
-static void NODELETE addSimpleSelector(Hasher& hasher, const CSSSelector& simpleSelector)
+NODELETE static void addSimpleSelector(Hasher& hasher, const CSSSelector& simpleSelector)
 {
     // This hash does try to include every possible thing in a selector.
     add(hasher, simpleSelector.match());

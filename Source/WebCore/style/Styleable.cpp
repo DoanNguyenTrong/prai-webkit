@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2021 Apple Inc. All rights reserved.
+ * Copyright (C) 2021-2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -28,6 +28,7 @@
 
 #include "AnimationEffect.h"
 #include "AnimationTimeline.h"
+#include "AnimationTriggersController.h"
 #include "CSSAnimation.h"
 #include "CSSCustomPropertyValue.h"
 #include "CSSTransition.h"
@@ -44,7 +45,6 @@
 #include "RenderElement.h"
 #include "RenderElementInlines.h"
 #include "RenderListItem.h"
-#include "RenderListMarker.h"
 #include "RenderView.h"
 #include "StyleAnimations.h"
 #include "StyleableInlines.h"
@@ -62,6 +62,11 @@
 #include "WebAnimation.h"
 #include "WebAnimationUtilities.h"
 #include <ranges>
+#include <wtf/Borrow.h>
+
+#if ENABLE(CONTENT_CHANGE_OBSERVER)
+#include "ContentChangeObserver.h"
+#endif
 
 namespace WebCore {
 
@@ -77,23 +82,19 @@ const std::optional<const Styleable> Styleable::fromRenderer(const RenderElement
     switch (*pseudoElementType) {
     case PseudoElementType::Backdrop:
         for (auto& topLayerElement : renderer.document().topLayerElements()) {
-            if (topLayerElement->renderer() && topLayerElement->renderer()->pseudoElementRenderer(PseudoElementType::Backdrop) == &renderer)
+            if (CheckedPtr topLayerRenderer = topLayerElement->renderer(); topLayerRenderer && topLayerRenderer->pseudoElementRenderer(PseudoElementType::Backdrop) == &renderer)
                 return Styleable(topLayerElement.get(), Style::PseudoElementIdentifier { PseudoElementType::Backdrop });
         }
         break;
     case PseudoElementType::Marker: {
-        auto* ancestor = renderer.parent();
-        while (ancestor) {
-            auto* renderListItem = dynamicDowncast<RenderListItem>(ancestor);
-            if (renderListItem && ancestor->element() && renderListItem->markerRenderer() == &renderer)
-                return Styleable(*ancestor->element(), Style::PseudoElementIdentifier { PseudoElementType::Marker });
-            ancestor = ancestor->parent();
-        }
+        CheckedPtr renderListItem = RenderListItem::listItemForMarker(renderer);
+        if (renderListItem && renderListItem->element())
+            return Styleable(*renderListItem->element(), Style::PseudoElementIdentifier { PseudoElementType::Marker });
         break;
     }
     case PseudoElementType::Checkmark:
     case PseudoElementType::PickerIcon: {
-        auto* ancestor = renderer.parent();
+        CheckedPtr ancestor = renderer.parent();
         while (ancestor) {
             if (ancestor->element() && ancestor->pseudoElementRenderer(*pseudoElementType) == &renderer)
                 return Styleable(*ancestor->element(), Style::PseudoElementIdentifier { *pseudoElementType });
@@ -117,6 +118,16 @@ const std::optional<const Styleable> Styleable::fromRenderer(const RenderElement
         if (auto* element = renderer.element())
             return fromElement(*element);
         break;
+    case PseudoElementType::FirstLetter:
+        // ::first-letter is a typographic (non-tree-abiding) pseudo-element realized as an anonymous
+        // renderer with no element of its own. Walk up to the originating block (the one carrying the
+        // pseudo style) to recover the Styleable that owns any animations targeting the pseudo-element.
+        // ::first-line has no associated renderer, so it cannot get here.
+        for (CheckedPtr ancestor = renderer.parent(); ancestor; ancestor = ancestor->parent()) {
+            if (RefPtr element = ancestor->element(); element && ancestor->style().hasPseudoStyle(PseudoElementType::FirstLetter))
+                return Styleable(*element, Style::PseudoElementIdentifier { PseudoElementType::FirstLetter });
+        }
+        break;
     default:
         return std::nullopt;
     }
@@ -127,33 +138,33 @@ const std::optional<const Styleable> Styleable::fromRenderer(const RenderElement
 RenderElement* Styleable::renderer() const
 {
     if (!pseudoElementIdentifier)
-        return element.renderer();
+        return element->renderer();
 
     switch (pseudoElementIdentifier->type) {
     case PseudoElementType::After:
-        if (auto* afterPseudoElement = element.afterPseudoElement())
+        if (auto* afterPseudoElement = element->afterPseudoElement())
             return afterPseudoElement->renderer();
         break;
     case PseudoElementType::Backdrop:
     case PseudoElementType::Checkmark:
     case PseudoElementType::PickerIcon:
-        if (auto* hostRenderer = element.renderer())
+        if (CheckedPtr hostRenderer = element->renderer())
             return hostRenderer->pseudoElementRenderer(pseudoElementIdentifier->type).get();
         break;
     case PseudoElementType::Before:
-        if (auto* beforePseudoElement = element.beforePseudoElement())
+        if (auto* beforePseudoElement = element->beforePseudoElement())
             return beforePseudoElement->renderer();
         break;
     case PseudoElementType::Marker:
-        if (auto* renderListItem = dynamicDowncast<RenderListItem>(element.renderer())) {
+        if (auto* renderListItem = dynamicDowncast<RenderListItem>(element->renderer())) {
             auto* markerRenderer = renderListItem->markerRenderer();
             if (markerRenderer && !markerRenderer->style().hasUsedContentNone())
                 return markerRenderer;
         }
         break;
     case PseudoElementType::ViewTransition:
-        if (element.renderer() && element.renderer()->isDocumentElementRenderer()) {
-            if (WeakPtr containingBlock = element.renderer()->view().viewTransitionContainingBlock())
+        if (element->renderer() && element->renderer()->isDocumentElementRenderer()) {
+            if (WeakPtr containingBlock = element->renderer()->view().viewTransitionContainingBlock())
                 return containingBlock->firstChildBox();
         }
         break;
@@ -161,11 +172,11 @@ RenderElement* Styleable::renderer() const
     case PseudoElementType::ViewTransitionImagePair:
     case PseudoElementType::ViewTransitionNew:
     case PseudoElementType::ViewTransitionOld: {
-        if (!element.renderer() || !element.renderer()->isDocumentElementRenderer())
+        if (!element->renderer() || !element->renderer()->isDocumentElementRenderer())
             return nullptr;
 
         // Find the right ::view-transition-group().
-        WeakPtr correctGroup = element.renderer()->view().viewTransitionGroupForName(pseudoElementIdentifier->nameOrPart);
+        WeakPtr correctGroup = element->renderer()->view().viewTransitionGroupForName(pseudoElementIdentifier->nameOrPart);
         if (!correctGroup)
             return nullptr;
 
@@ -174,9 +185,10 @@ RenderElement* Styleable::renderer() const
             return correctGroup.get();
 
         // Go through all descendants until we find the relevant pseudo element otherwise.
-        for (auto& descendant : descendantsOfType<RenderBox>(*correctGroup)) {
-            if (descendant.style().pseudoElementType() == pseudoElementIdentifier->type)
-                return &descendant;
+        auto descendants = descendantsOfType<RenderBox>(*correctGroup);
+        for (auto it = descendants.begin(); it != descendants.end(); ++it) {
+            if (it->style().pseudoElementType() == pseudoElementIdentifier->type)
+                return &*it;
         }
         break;
     }
@@ -195,7 +207,7 @@ std::unique_ptr<Style::ComputedStyle> Styleable::computeAnimatedStyle() const
     if (!effectStack)
         return animatedStyle;
 
-    for (const auto& effect : effectStack->sortedEffects())
+    for (RefPtr effect : effectStack->sortedEffects())
         effect->getAnimatedStyle(animatedStyle);
 
     return animatedStyle;
@@ -223,18 +235,18 @@ bool Styleable::computeAnimationExtent(LayoutRect& bounds) const
 
 bool Styleable::mayHaveNonZeroOpacity() const
 {
-    auto* renderer = this->renderer();
+    CheckedPtr renderer = this->renderer();
     if (!renderer)
         return false;
 
     if (!renderer->style().opacity().isZero())
         return true;
 
-    if (renderer->style().willChange().containsProperty(CSSPropertyOpacity))
+    if (renderer->style().willChange().containsProperty(CSSPropertyID::Opacity))
         return true;
 
     auto* effectStack = keyframeEffectStack();
-    return effectStack && effectStack->containsProperty(CSSPropertyOpacity);
+    return effectStack && effectStack->containsProperty(CSSPropertyID::Opacity);
 }
 
 bool Styleable::isRunningAcceleratedAnimationOfProperty(CSSPropertyID property) const
@@ -250,6 +262,14 @@ bool Styleable::isRunningAcceleratedTransformRelatedAnimation() const
     auto* effectStack = keyframeEffectStack();
     return effectStack && effectStack->hasMatchingEffect([](auto& effect) {
         return effect.isRunningAcceleratedTransformRelatedAnimation();
+    });
+}
+
+bool Styleable::isRunningOrAboutToRunAcceleratedTransformRelatedAnimation() const
+{
+    auto* effectStack = keyframeEffectStack();
+    return effectStack && effectStack->hasMatchingEffect([](auto& effect) {
+        return effect.isRunningOrAboutToRunAcceleratedTransformRelatedAnimation();
     });
 }
 
@@ -312,15 +332,25 @@ void Styleable::animationWasRemoved(WebAnimation& animation) const
 void Styleable::elementWasRemoved() const
 {
     cancelStyleOriginatedAnimations();
-    if (CheckedPtr styleOriginatedTimelinesController = element.document().styleOriginatedTimelinesController())
+    if (CheckedPtr styleOriginatedTimelinesController = element->document().styleOriginatedTimelinesController())
         styleOriginatedTimelinesController->styleableWasRemoved(*this);
 }
 
 void Styleable::willChangeRenderer() const
 {
     if (auto* animations = this->animations()) {
-        for (const auto& animation : *animations)
+        for (Ref animation : *animations)
             animation->willChangeRenderer();
+    }
+}
+
+void Styleable::anchorsDidChange() const
+{
+    if (auto* animations = this->animations()) {
+        for (const auto& animation : *animations) {
+            if (RefPtr keyframeEffect = animation->keyframeEffect())
+                keyframeEffect->anchorsDidChange();
+        }
     }
 }
 
@@ -334,11 +364,11 @@ void Styleable::cancelStyleOriginatedAnimations() const
     // It is important we don't cancel style-originated animations when entering the page cache
     // since any JS wrapper that is kept alive in the page cache could be associated with an animation
     // that itself has not been kept alive (or rather canceled) when entering the page cache.
-    if (element.document().backForwardCacheState() != Document::NotInBackForwardCache)
+    if (element->document().backForwardCacheState() != Document::NotInBackForwardCache)
         return;
 
     cancelStyleOriginatedAnimations({ });
-    if (CheckedPtr styleOriginatedTimelinesController = element.document().styleOriginatedTimelinesController())
+    if (CheckedPtr styleOriginatedTimelinesController = element->document().styleOriginatedTimelinesController())
         styleOriginatedTimelinesController->unregisterNamedTimelinesAssociatedWithElement(*this);
 }
 
@@ -394,7 +424,7 @@ void Styleable::updateCSSAnimations(const Style::ComputedStyle* currentStyle, co
     // that animations restart when the subtree becomes visible again).
     if (((!currentStyle || currentStyle->display() != Style::DisplayType::None) && newStyle.display() == Style::DisplayType::None)
         || isInDisplayNoneTree == Style::IsInDisplayNoneTree::Yes) {
-        for (auto& cssAnimation : animationsCreatedByMarkup())
+        for (Ref cssAnimation : animationsCreatedByMarkup())
             cssAnimation->cancelFromStyle();
         keyframeEffectStack.setCSSAnimationList(std::nullopt);
         setAnimationsCreatedByMarkup({ });
@@ -403,7 +433,7 @@ void Styleable::updateCSSAnimations(const Style::ComputedStyle* currentStyle, co
 
     auto& currentAnimationList = newStyle.animations();
     auto& previousAnimationList = keyframeEffectStack.cssAnimationList();
-    if (!element.hasPendingKeyframesUpdate(pseudoElementIdentifier) && previousAnimationList && !previousAnimationList->isInitial() && !newStyle.animations().isInitial() && *previousAnimationList == newStyle.animations() && !animationListContainsNewlyValidAnimation(newStyle.animations()))
+    if (!element->hasPendingKeyframesUpdate(pseudoElementIdentifier) && previousAnimationList && !previousAnimationList->isInitial() && !newStyle.animations().isInitial() && *previousAnimationList == newStyle.animations() && !animationListContainsNewlyValidAnimation(newStyle.animations()))
         return;
 
     CSSAnimationCollection newAnimations;
@@ -434,7 +464,7 @@ void Styleable::updateCSSAnimations(const Style::ComputedStyle* currentStyle, co
             auto& currentAnimationName = keyframesName->name;
 
             bool foundMatchingAnimation = false;
-            for (auto& previousAnimation : previousAnimations) {
+            for (Ref previousAnimation : previousAnimations) {
                 if (previousAnimation->animationName() == currentAnimationName) {
                     // Timing properties or play state may have changed so we need to update the backing animation with
                     // the Animation found in the current style.
@@ -463,7 +493,7 @@ void Styleable::updateCSSAnimations(const Style::ComputedStyle* currentStyle, co
     for (auto& previousAnimation : previousAnimations) {
         if (!newAnimations.contains(previousAnimation)) {
             if (previousAnimation->owningElement())
-                previousAnimation->cancelFromStyle();
+                protect(previousAnimation)->cancelFromStyle();
         }
     }
 
@@ -474,13 +504,13 @@ void Styleable::updateCSSAnimations(const Style::ComputedStyle* currentStyle, co
     protect(element)->cssAnimationsDidUpdate(pseudoElementIdentifier);
 }
 
-static KeyframeEffect* keyframeEffectForElementAndProperty(const Styleable& styleable, const AnimatableCSSProperty& property)
+static RefPtr<KeyframeEffect> keyframeEffectForElementAndProperty(const Styleable& styleable, const AnimatableCSSProperty& property)
 {
     if (auto* keyframeEffectStack = styleable.keyframeEffectStack()) {
         auto& effects = keyframeEffectStack->sortedEffects();
-        for (const auto& effect : effects | std::views::reverse) {
+        for (RefPtr effect : effects | std::views::reverse) {
             if (effect->animatesProperty(property))
-                return effect.get();
+                return effect;
         }
     }
 
@@ -559,9 +589,9 @@ static void compileTransitionPropertiesInStyle(const Style::ComputedStyle& style
                 auto resolvedPropertyID = CSSProperty::resolveDirectionAwareProperty(singleProperty.propertyID, style.writingMode());
                 if (isShorthand(resolvedPropertyID)) {
                     for (auto longhand : shorthandForProperty(resolvedPropertyID))
-                        transitionProperties.m_properties.set(longhand);
-                } else if (resolvedPropertyID != CSSPropertyInvalid)
-                    transitionProperties.m_properties.set(resolvedPropertyID);
+                        transitionProperties.m_properties.set(std::to_underlying(longhand));
+                } else if (resolvedPropertyID != CSSPropertyID::Invalid)
+                    transitionProperties.m_properties.set(std::to_underlying(resolvedPropertyID));
             }
         );
     }
@@ -581,7 +611,7 @@ static void updateCSSTransitionsForStyleableAndProperty(const Styleable& styleab
     if (animation && !isDeclarative)
         return;
 
-    Ref document = styleable.element.document();
+    Ref document = styleable.element->document();
 
     auto hasMatchingTransitionProperty = false;
     auto matchingTransitionDuration = 0.0;
@@ -603,13 +633,13 @@ static void updateCSSTransitionsForStyleableAndProperty(const Styleable& styleab
     // https://drafts.csswg.org/css-transitions-1/#before-change-style
     // Define the before-change style as the computed values of all properties on the element as of the previous style change event, except with
     // any styles derived from declarative animations such as CSS Transitions, CSS Animations, and SMIL Animations updated to the current time.
-    auto beforeChangeStyle = [&]() -> const Style::ComputedStyle {
-        if (auto* lastStyleChangeEventStyle = styleable.lastStyleChangeEventStyle()) {
+    auto beforeChangeStyle = [&] -> UniqueRef<Style::ComputedStyle> {
+        if (CheckedPtr lastStyleChangeEventStyle = styleable.lastStyleChangeEventStyle()) {
             auto style = Style::ComputedStyle::clone(*lastStyleChangeEventStyle);
             if (auto* keyframeEffectStack = styleable.keyframeEffectStack()) {
-                for (const auto& effect : keyframeEffectStack->sortedEffects()) {
+                for (RefPtr effect : keyframeEffectStack->sortedEffects()) {
                     if (effect->animatesProperty(property))
-                        protect(*effect)->apply(style, { nullptr });
+                        effect->apply(style, { nullptr });
                 }
             }
             return style;
@@ -622,14 +652,17 @@ static void updateCSSTransitionsForStyleableAndProperty(const Styleable& styleab
     // of that style change event, but using the computed values of the animation-* properties from the before-change style, excluding any styles
     // from CSS Transitions in the computation, and inheriting from the after-change style of the parent. Note that this means the after-change
     // style does not differ from the before-change style due to newly created or canceled CSS Animations.
-    auto afterChangeStyle = [&]() -> const Style::ComputedStyle {
-        if (is<CSSAnimation>(animation) && animation->isRelevant()) {
-            auto animatedStyle = Style::ComputedStyle::clone(newStyle);
-            animation->resolve(animatedStyle, { nullptr });
-            return animatedStyle;
+    auto afterChangeStyle = [&] -> UniqueRef<Style::ComputedStyle> {
+        auto style = Style::ComputedStyle::clone(newStyle);
+        // As for the before-change style, apply every effect for this property and not just the topmost one, since an effect can depend
+        // on the effects below it through implicit keyframes or a composite operation other than replace.
+        if (auto* keyframeEffectStack = styleable.keyframeEffectStack()) {
+            for (RefPtr effect : keyframeEffectStack->sortedEffects()) {
+                if (effect->animatesProperty(property) && !is<CSSTransition>(effect->animation()))
+                    effect->apply(style, { nullptr });
+            }
         }
-
-        return Style::ComputedStyle::clone(newStyle);
+        return style;
     }();
 
     auto allowsDiscreteTransitions = matchingTransition && matchingTransition->behavior() == TransitionBehavior::AllowDiscrete;
@@ -639,6 +672,9 @@ static void updateCSSTransitionsForStyleableAndProperty(const Styleable& styleab
 
     auto createCSSTransition = [&](const Style::ComputedStyle& oldStyle, Seconds delay, Seconds duration, const Style::ComputedStyle& reversingAdjustedStartStyle, double reversingShorteningFactor) {
         auto cssTransition = CSSTransition::create(styleable, property, generationTime, *matchingTransition, oldStyle, afterChangeStyle, delay, duration, reversingAdjustedStartStyle, reversingShorteningFactor);
+#if ENABLE(CONTENT_CHANGE_OBSERVER)
+        protect(document->contentChangeObserver())->didAddTransition(cssTransition);
+#endif
         newStyleOriginatedAnimations.append(cssTransition.ptr());
         styleable.ensureRunningTransitionsByProperty().set(property, WTF::move(cssTransition));
     };
@@ -669,9 +705,8 @@ static void updateCSSTransitionsForStyleableAndProperty(const Styleable& styleab
         ASSERT(matchingTransition);
         auto delay = Seconds(matchingTransition->delay().value);
         auto duration = Seconds(matchingTransition->duration().value);
-        auto& reversingAdjustedStartStyle = beforeChangeStyle;
         auto reversingShorteningFactor = 1;
-        createCSSTransition(beforeChangeStyle, delay, duration, reversingAdjustedStartStyle, reversingShorteningFactor);
+        createCSSTransition(beforeChangeStyle, delay, duration, beforeChangeStyle, reversingShorteningFactor);
         ASSERT(styleable.hasRunningTransitionForProperty(property));
         hasRunningTransition = true;
     } else if (styleable.hasCompletedTransitionForProperty(property) && !propertyInStyleMatchesValueForTransitionInMap(property, afterChangeStyle, styleable.ensureCompletedTransitionsByProperty(), document)) {
@@ -694,7 +729,7 @@ static void updateCSSTransitionsForStyleableAndProperty(const Styleable& styleab
     if (hasRunningTransition && !propertyInStyleMatchesValueForTransitionInMap(property, afterChangeStyle, styleable.ensureRunningTransitionsByProperty(), document)) {
         auto previouslyRunningTransition = styleable.ensureRunningTransitionsByProperty().take(property);
         auto previouslyRunningTransitionCurrentStyle = [&] {
-            if (auto* lastStyleChangeEventStyle = styleable.lastStyleChangeEventStyle()) {
+            if (CheckedPtr lastStyleChangeEventStyle = styleable.lastStyleChangeEventStyle()) {
                 auto style = Style::ComputedStyle::clone(*lastStyleChangeEventStyle);
                 ASSERT(previouslyRunningTransition->keyframeEffect());
                 protect(*previouslyRunningTransition->keyframeEffect())->apply(style, { nullptr });
@@ -769,7 +804,7 @@ void Styleable::updateCSSTransitions(const Style::ComputedStyle& currentStyle, c
     if (!currentStyle.transitions().isInitial() && currentStyle.display() != Style::DisplayType::None && newStyle.display() == Style::DisplayType::None && !styleHasDisplayTransition(newStyle, protect(element))) {
         if (hasRunningTransitions()) {
             auto runningTransitions = ensureRunningTransitionsByProperty();
-            for (const auto& cssTransitionsByAnimatableCSSPropertyMapItem : runningTransitions)
+            for (const auto& cssTransitionsByAnimatableCSSPropertyMapItem : borrow(runningTransitions))
                 protect(cssTransitionsByAnimatableCSSPropertyMapItem.value)->cancelFromStyle();
         }
         return;
@@ -793,30 +828,30 @@ void Styleable::updateCSSTransitions(const Style::ComputedStyle& currentStyle, c
                 [&](CSSPropertyID propertyId) {
                     if (isShorthand(propertyId)) {
                         for (auto longhand : shorthandForProperty(propertyId))
-                            transitionProperties.m_properties.set(longhand);
-                    } else if (propertyId != CSSPropertyInvalid)
-                        transitionProperties.m_properties.set(propertyId);
+                            transitionProperties.m_properties.set(std::to_underlying(longhand));
+                    } else if (propertyId != CSSPropertyID::Invalid)
+                        transitionProperties.m_properties.set(std::to_underlying(propertyId));
                 },
                 [&](const AtomString&) { }
             );
         };
 
-        const Style::ComputedStyle* targetStyle = &currentStyle;
+        CheckedPtr<const Style::ComputedStyle> targetStyle = &currentStyle;
         if (auto* lastStyleChangeEventStyle = this->lastStyleChangeEventStyle())
             targetStyle = lastStyleChangeEventStyle;
 
         auto collectionQuirks = [&] {
             EnumSet<Style::AnimatablePropertiesCollectionQuirks> quirks;
-            if (protect(element.document())->quirks().shouldComparareUsedValuesForBorderWidthForTriggeringTransitions())
+            if (protect(element->document())->quirks().shouldComparareUsedValuesForBorderWidthForTriggeringTransitions())
                 quirks.add(Style::AnimatablePropertiesCollectionQuirks::ComparareUsedValuesForBorderWidth);
             return quirks;
         }();
 
-        Style::conservativelyCollectChangedAnimatableProperties(*targetStyle, newStyle, transitionProperties, collectionQuirks);
+        Style::conservativelyCollectChangedAnimatableProperties(*targetStyle, newStyle, transitionProperties, protect(element->document())->settings(), collectionQuirks);
 
         // When we have keyframeEffectStack, it can affect on properties. So we just add them.
         if (keyframeEffectStack()) {
-            for (const auto& effect : keyframeEffectStack()->sortedEffects()) {
+            for (RefPtr effect : keyframeEffectStack()->sortedEffects()) {
                 for (const auto& property : effect->animatedProperties())
                     addProperty(property);
                 if (RefPtr transition = dynamicDowncast<CSSTransition>(effect->animation()))
@@ -824,12 +859,12 @@ void Styleable::updateCSSTransitions(const Style::ComputedStyle& currentStyle, c
             }
         }
 
-        if (auto* properties = element.runningTransitionsByProperty(pseudoElementIdentifier)) {
-            for (const auto& [property, transition] : *properties)
+        if (auto* properties = element->runningTransitionsByProperty(pseudoElementIdentifier)) {
+            for (const auto& [property, transition] : borrow(*properties))
                 addProperty(property);
         }
-        if (auto* properties = element.completedTransitionsByProperty(pseudoElementIdentifier)) {
-            for (const auto& [property, transition] : *properties)
+        if (auto* properties = element->completedTransitionsByProperty(pseudoElementIdentifier)) {
+            for (const auto& [property, transition] : borrow(*properties))
                 addProperty(property);
         }
 
@@ -865,7 +900,7 @@ void Styleable::updateCSSScrollTimelines(const Style::ComputedStyle* currentStyl
     if (currentStyle && currentStyle->scrollTimelines() == afterChangeStyle.scrollTimelines())
         return;
 
-    CheckedRef styleOriginatedTimelinesController = protect(element.document())->ensureStyleOriginatedTimelinesController();
+    CheckedRef styleOriginatedTimelinesController = protect(element->document())->ensureStyleOriginatedTimelinesController();
 
     HashSet<AtomString> registeredScrollTimelineNames;
 
@@ -874,9 +909,9 @@ void Styleable::updateCSSScrollTimelines(const Style::ComputedStyle* currentStyl
             [](CSS::Keyword::None) {
                 // Nothing to register.
             },
-            [&](const Style::CustomIdent& identifier) {
-                styleOriginatedTimelinesController->registerNamedScrollTimeline(identifier.value, *this, scrollTimeline.axis());
-                registeredScrollTimelineNames.add(identifier.value);
+            [&](const Style::ScopedName& scopedName) {
+                styleOriginatedTimelinesController->registerNamedScrollTimeline(scopedName, *this, scrollTimeline.axis());
+                registeredScrollTimelineNames.add(scopedName.name);
             }
         );
     }
@@ -889,20 +924,20 @@ void Styleable::updateCSSScrollTimelines(const Style::ComputedStyle* currentStyl
             [](CSS::Keyword::None) {
                 // Nothing to unregister.
             },
-            [&](const Style::CustomIdent& identifier) {
-                if (!registeredScrollTimelineNames.contains(identifier.value))
-                    styleOriginatedTimelinesController->unregisterNamedTimeline(identifier.value, *this);
+            [&](const Style::ScopedName& scopedName) {
+                if (!registeredScrollTimelineNames.contains(scopedName.name))
+                    styleOriginatedTimelinesController->unregisterNamedTimeline(scopedName.name, *this);
             }
         );
     }
-};
+}
 
 void Styleable::updateCSSViewTimelines(const Style::ComputedStyle* currentStyle, const Style::ComputedStyle& afterChangeStyle) const
 {
     if (currentStyle && currentStyle->viewTimelines() == afterChangeStyle.viewTimelines())
         return;
 
-    CheckedRef styleOriginatedTimelinesController = protect(element.document())->ensureStyleOriginatedTimelinesController();
+    CheckedRef styleOriginatedTimelinesController = protect(element->document())->ensureStyleOriginatedTimelinesController();
 
     HashSet<AtomString> registeredViewTimelineNames;
 
@@ -911,9 +946,9 @@ void Styleable::updateCSSViewTimelines(const Style::ComputedStyle* currentStyle,
             [](CSS::Keyword::None) {
                 // Nothing to register.
             },
-            [&](const Style::CustomIdent& identifier) {
-                styleOriginatedTimelinesController->registerNamedViewTimeline(identifier.value, *this, viewTimeline.axis(), viewTimeline.inset());
-                registeredViewTimelineNames.add(identifier.value);
+            [&](const Style::ScopedName& scopedName) {
+                styleOriginatedTimelinesController->registerNamedViewTimeline(scopedName, *this, viewTimeline.axis(), viewTimeline.inset(), afterChangeStyle.usedZoomForLength());
+                registeredViewTimelineNames.add(scopedName.name);
             }
         );
     }
@@ -926,13 +961,61 @@ void Styleable::updateCSSViewTimelines(const Style::ComputedStyle* currentStyle,
             [](CSS::Keyword::None) {
                 // Nothing to unregister.
             },
-            [&](const Style::CustomIdent& identifier) {
-                if (!registeredViewTimelineNames.contains(identifier.value))
-                    styleOriginatedTimelinesController->unregisterNamedTimeline(identifier.value, *this);
+            [&](const Style::ScopedName& scopedName) {
+                if (!registeredViewTimelineNames.contains(scopedName.name))
+                    styleOriginatedTimelinesController->unregisterNamedTimeline(scopedName.name, *this);
             }
         );
     }
-};
+}
+
+void Styleable::updateCSSTimelineTriggers(const Style::ComputedStyle* currentStyle, const Style::ComputedStyle& afterChangeStyle) const
+{
+    if (currentStyle && currentStyle->timelineTriggers() == afterChangeStyle.timelineTriggers())
+        return;
+
+    CheckedRef animationTriggersController = protect(element->document())->ensureAnimationTriggersController();
+
+    HashSet<AtomString> registeredTimelineNames;
+
+    for (auto& timelineTrigger : afterChangeStyle.timelineTriggers().usedValues()) {
+        WTF::switchOn(timelineTrigger.name(),
+            [](CSS::Keyword::None) {
+                // Nothing to register.
+            },
+            [&](const Style::ScopedName& scopedName) {
+                auto zoom = afterChangeStyle.usedZoomForLength();
+                animationTriggersController->registerNamedTimeline(scopedName, *this, timelineTrigger.source(), {
+                    .start = timelineTrigger.activationRangeStart(),
+                    .end = timelineTrigger.activationRangeEnd(),
+                    .startZoom = zoom,
+                    .endZoom = zoom,
+                }, {
+                    .start = timelineTrigger.activeRangeStart().resolve(timelineTrigger.activationRangeStart()),
+                    .end = timelineTrigger.activeRangeEnd().resolve(timelineTrigger.activationRangeEnd()),
+                    .startZoom = zoom,
+                    .endZoom = zoom,
+                });
+                registeredTimelineNames.add(scopedName.name);
+            }
+        );
+    }
+
+    if (!currentStyle)
+        return;
+
+    for (auto& previousTimelineTrigger : currentStyle->timelineTriggers().usedValues()) {
+        WTF::switchOn(previousTimelineTrigger.name(),
+            [](CSS::Keyword::None) {
+                // Nothing to unregister.
+            },
+            [&](const Style::ScopedName& scopedName) {
+                if (!registeredTimelineNames.contains(scopedName.name))
+                    animationTriggersController->unregisterNamedTimeline(scopedName.name, *this);
+            }
+        );
+    }
+}
 
 void Styleable::queryContainerDidChange() const
 {
@@ -971,10 +1054,10 @@ bool Styleable::viewportSizeDidChange() const
 
 bool Styleable::capturedInViewTransition() const
 {
-    return !element.viewTransitionCapturedName(pseudoElementIdentifier).isNull();
+    return !element->viewTransitionCapturedName(pseudoElementIdentifier).isNull();
 }
 
-void Styleable::setCapturedInViewTransition(AtomString captureName)
+void Styleable::setCapturedInViewTransition(const AtomString& captureName)
 {
     protect(element)->setViewTransitionCapturedName(pseudoElementIdentifier, captureName);
     if (CheckedPtr renderer = this->renderer()) {
@@ -986,7 +1069,7 @@ void Styleable::setCapturedInViewTransition(AtomString captureName)
 
 WTF::TextStream& operator<<(WTF::TextStream& ts, const Styleable& styleable)
 {
-    ts << protect(styleable.element) << ", "_s << styleable.pseudoElementIdentifier;
+    ts << styleable.element.get() << ", "_s << styleable.pseudoElementIdentifier;
     return ts;
 }
 

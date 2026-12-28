@@ -38,7 +38,9 @@ NSString * const dynamicRulesetID = @"_dynamic";
 #import "CocoaHelpers.h"
 #import "WKContentRuleListInternal.h"
 #import "WebExtensionUtilities.h"
+#import <WebCore/HTTPParsers.h>
 #import <WebCore/LocalizedStrings.h>
+#import <wtf/cocoa/TypeCastsCocoa.h>
 
 // If any changes are made to the rule translation logic here, make sure to increment currentDeclarativeNetRequestRuleTranslatorVersion in WebExtensionContextCocoa.
 
@@ -431,13 +433,6 @@ using namespace WebKit;
 
                 return nil;
             }
-
-            if (URL { String { regexSubstitutionString } }.protocolIsJavaScript()) {
-                if (outErrorString)
-                    *outErrorString = [[NSString alloc] initWithFormat:@"Rule with id %ld is invalid. `redirect` specified a `javascript:` `regexSubstitution`.", (long)_ruleID];
-
-                return nil;
-            }
         }
 
         if (extensionPathString && ![extensionPathString hasPrefix:@"/"]) {
@@ -549,7 +544,7 @@ using namespace WebKit;
         }
 
         for (NSDictionary *headerInfo in requestHeadersInfo) {
-            NSString *errorString = [self _validateHeaderInfoDictionary:headerInfo];
+            NSString *errorString = [self _validateHeaderInfoDictionary:headerInfo isRequestHeader:YES];
             if (errorString) {
                 if (outErrorString)
                     *outErrorString = errorString;
@@ -559,7 +554,7 @@ using namespace WebKit;
         }
 
         for (NSDictionary *headerInfo in responseHeadersInfo) {
-            NSString *errorString = [self _validateHeaderInfoDictionary:headerInfo];
+            NSString *errorString = [self _validateHeaderInfoDictionary:headerInfo isRequestHeader:NO];
             if (errorString) {
                 if (outErrorString)
                     *outErrorString = errorString;
@@ -572,7 +567,7 @@ using namespace WebKit;
     return self;
 }
 
-- (NSString *)_validateHeaderInfoDictionary:(NSDictionary *)headerInfo
+- (NSString *)_validateHeaderInfoDictionary:(NSDictionary *)headerInfo isRequestHeader:(BOOL)isRequestHeader
 {
     static NSArray *requiredKeysInModifyHeadersDictionary = @[
         declarativeNetRequestRuleHeaderKey,
@@ -608,108 +603,33 @@ using namespace WebKit;
     if ((isSetOperation || isAppendOperation) && !headerValue)
         return [[NSString alloc] initWithFormat:@"Rule with id %ld is invalid. You must provide a value when modifying a header.", (long)_ruleID];
 
+    if (headerValue && !isHeaderValueValid(headerValue))
+        return [[NSString alloc] initWithFormat:@"Rule with id %ld is invalid. The value for the header `%@` is not valid.", (long)_ruleID, headerName];
+
+    if (isRequestHeader && (isSetOperation || isAppendOperation) && WebCore::isRequestHeaderUnsafeToModify(headerName, String(headerValue)))
+        return [[NSString alloc] initWithFormat:@"Rule with id %ld is invalid. The request header `%@` cannot be modified.", (long)_ruleID, headerName];
+
+    if (isRequestHeader && isAppendOperation && !WebCore::requestHeaderAppendDelimiter(headerName))
+        return [[NSString alloc] initWithFormat:@"Rule with id %ld is invalid. The request header `%@` does not support the `append` operation.", (long)_ruleID, headerName];
+
     return nil;
 }
 
 static BOOL isHeaderNameValid(NSString *headerName)
 {
-    static NSArray<NSString *> *acceptedHeaderNames = @[
-        @"accept",
-        @"accept-charset",
-        @"accept-language",
-        @"accept-encoding",
-        @"accept-ranges",
-        @"access-control-allow-credentials",
-        @"access-control-allow-headers",
-        @"access-control-allow-methods",
-        @"access-control-allow-origin",
-        @"access-control-expose-headers",
-        @"access-control-max-age",
-        @"access-control-request-headers",
-        @"access-control-request-method",
-        @"age",
-        @"authorization",
-        @"cache-control",
-        @"connection",
-        @"content-disposition",
-        @"content-encoding",
-        @"content-language",
-        @"content-length",
-        @"content-location",
-        @"content-security-policy",
-        @"content-security-policy-report-only",
-        @"content-type",
-        @"content-range",
-        @"cookie",
-        @"cookie2",
-        @"cross-origin-embedder-policy",
-        @"cross-origin-embedder-policy-report-only",
-        @"cross-origin-opener-policy",
-        @"cross-origin-opener-policy-report-only",
-        @"cross-origin-resource-policy",
-        @"date",
-        @"dnt",
-        @"default-style",
-        @"etag",
-        @"expect",
-        @"expires",
-        @"host",
-        @"if-match",
-        @"if-modified-since",
-        @"if-none-match",
-        @"if-range",
-        @"if-unmodified-since",
-        @"keep-alive",
-        @"last-event-id",
-        @"last-modified",
-        @"link",
-        @"location",
-        @"origin",
-        @"ping-from",
-        @"ping-to",
-        @"purpose",
-        @"pragma",
-        @"proxy-authorization",
-        @"range",
-        @"referer",
-        @"referrer-policy",
-        @"refresh",
-        @"report-to",
-        @"reporting-endpoints",
-        @"sec-fetch-dest",
-        @"sec-fetch-mode",
-        @"sec-gpc",
-        @"sec-websocket-accept",
-        @"sec-websocket-extensions",
-        @"sec-websocket-key",
-        @"sec-websocket-protocol",
-        @"sec-websocket-version",
-        @"server-timing",
-        @"service-worker",
-        @"service-worker-allowed",
-        @"service-worker-navigation-preload",
-        @"set-cookie",
-        @"set-cookie2",
-        @"sourcemap",
-        @"te",
-        @"timing-allow-origin",
-        @"trailer",
-        @"transfer-encoding",
-        @"upgrade",
-        @"upgrade-insecure-requests",
-        @"user-agent",
-        @"vary",
-        @"via",
-        @"x-content-type-options",
-        @"x-frame-options",
-        @"x-sourcemap",
-        @"x-xss-protection",
-        @"x-temp-tablet",
-        @"icy-metaint",
-        @"icy-metadata",
-    ];
+    return WebCore::isValidHTTPToken(String(headerName));
+}
 
-    return [acceptedHeaderNames containsObject:headerName.lowercaseString];
+static BOOL isHeaderValueValid(NSString *headerValue)
+{
+    // A header value can't contain NUL, CR or LF.
+    for (NSUInteger i = 0; i < headerValue.length; ++i) {
+        unichar character = [headerValue characterAtIndex:i];
+        if (!character || character == '\r' || character == '\n')
+            return NO;
+    }
+
+    return YES;
 }
 
 static BOOL isArrayOfDomainsValid(NSArray<NSString *> *domains)
@@ -733,6 +653,44 @@ static BOOL isArrayOfExcludedDomainsValid(NSArray<NSString *> *excludedDomains)
     }
 
     return YES;
+}
+
+// A regexFilter that accepts every URL, or every http(s) URL, does not narrow a rule. The content blocker parser has no
+// alternation, so a short list of spellings covers them.
+static BOOL isRegexFilterUnrestrictive(NSString *regexFilter)
+{
+    static NSArray<NSString *> *schemePrefixes = @[ @"https?://", @"https?:", @"[^:]+://", @".*://", @"(https?)://", @"(?:https?)://", @"http[s]?://" ];
+    static NSArray<NSString *> *anyTextPatterns = @[ @".*", @".+", @"(.*)", @".*?" ];
+
+    NSString *pattern = regexFilter;
+
+    BOOL hasStartAnchor = [pattern hasPrefix:@"^"];
+    if (hasStartAnchor)
+        pattern = [pattern substringFromIndex:1];
+
+    BOOL hasEndAnchor = [pattern hasSuffix:@"$"];
+    if (hasEndAnchor)
+        pattern = [pattern substringToIndex:pattern.length - 1];
+
+    // ^$ matches only the empty string.
+    if (!pattern.length)
+        return !hasStartAnchor || !hasEndAnchor;
+
+    if ([anyTextPatterns containsObject:pattern])
+        return YES;
+
+    for (NSString *schemePrefix in schemePrefixes) {
+        if (![pattern hasPrefix:schemePrefix])
+            continue;
+
+        // A scheme with an end anchor and nothing after it, such as ^https?://$, matches only that text.
+        NSString *remainder = [pattern substringFromIndex:schemePrefix.length];
+        BOOL matchesEveryURL = remainder.length ? [anyTextPatterns containsObject:remainder] : !hasEndAnchor;
+        if (matchesEveryURL)
+            return YES;
+    }
+
+    return NO;
 }
 
 static NSSet<NSString *> *validRequestMethods(void)
@@ -832,17 +790,21 @@ static BOOL isArrayOfRequestMethodsValid(NSArray<NSString *> *requestMethods)
             [convertedRules addObjectsFromArray:[self _convertRulesWithModifiedCondition:createModifiedConditionsForRequestMethod(_condition, excludedRequestMethod) webKitActionType:@"ignore-following-rules" chromeActionType:chromeActionType includeIdentifier:NO]];
     }
 
-    // ... and we also have to create one rule per request domain (unless we have a regex filter) and request method.
-    if (requestDomains && !_condition[declarativeNetRequestRuleConditionRegexFilterKey]) {
+    // ... and also one rule per request domain and request method. A regex filter can't be combined with a request domain,
+    // so a regex filter that narrows the rule, or that a regexSubstitution needs, still drops the request domains.
+    NSString *regexFilter = _condition[declarativeNetRequestRuleConditionRegexFilterKey];
+    BOOL regexFilterIsNeeded = regexFilter && (!isRegexFilterUnrestrictive(regexFilter) || _action[declarativeNetRequestRuleActionRedirect][declarativeNetRequestRuleRedirectRegexSubstitution]);
+    if (requestDomains && !regexFilterIsNeeded) {
         for (NSString *requestDomain in requestDomains) {
-            NSString *combinedRequestDomainAndURLFilter = [self _combineRequestDomain:requestDomain withURLFilter:_condition[declarativeNetRequestRuleConditionURLFilterKey]];
-            NSDictionary *modifiedConditionsForURLFilter = createModifiedConditionsForURLFilter(_condition, combinedRequestDomainAndURLFilter);
+            for (NSString *combinedRequestDomainAndURLFilter in [self _combineRequestDomain:requestDomain withURLFilter:checked_objc_cast<NSString>(_condition[declarativeNetRequestRuleConditionURLFilterKey])]) {
+                NSDictionary *modifiedConditionsForURLFilter = createModifiedConditionsForURLFilter(_condition, combinedRequestDomainAndURLFilter);
 
-            if (requestMethods && !isRuleForAllowAllRequests) {
-                for (NSString *requestMethod in requestMethods)
-                    [convertedRules addObjectsFromArray:[self _convertRulesWithModifiedCondition:createModifiedConditionsForRequestMethod(modifiedConditionsForURLFilter, requestMethod) webKitActionType:webKitActionType chromeActionType:chromeActionType includeIdentifier:YES]];
-            } else
-                [convertedRules addObjectsFromArray:[self _convertRulesWithModifiedCondition:modifiedConditionsForURLFilter webKitActionType:webKitActionType chromeActionType:chromeActionType includeIdentifier:YES]];
+                if (requestMethods && !isRuleForAllowAllRequests) {
+                    for (NSString *requestMethod in requestMethods)
+                        [convertedRules addObjectsFromArray:[self _convertRulesWithModifiedCondition:createModifiedConditionsForRequestMethod(modifiedConditionsForURLFilter, requestMethod) webKitActionType:webKitActionType chromeActionType:chromeActionType includeIdentifier:YES]];
+                } else
+                    [convertedRules addObjectsFromArray:[self _convertRulesWithModifiedCondition:modifiedConditionsForURLFilter webKitActionType:webKitActionType chromeActionType:chromeActionType includeIdentifier:YES]];
+            }
         }
     } else if (requestMethods && !isRuleForAllowAllRequests) {
         for (NSString *requestMethod in requestMethods)
@@ -896,17 +858,17 @@ static BOOL isArrayOfRequestMethodsValid(NSArray<NSString *> *requestMethods)
         triggerDictionary[@"url-filter"] = @".*";
 
         if ([condition[declarativeNetRequestRuleConditionResourceTypeKey] containsObject:@"main_frame"])
-            triggerDictionary[@"if-top-url"] = @[ [self _regexURLFilterForChromeURLFilter:condition[declarativeNetRequestRuleConditionURLFilterKey]] ?: condition[declarativeNetRequestRuleConditionRegexFilterKey] ?: @".*" ];
+            triggerDictionary[@"if-top-url"] = @[ [self _regexURLFilterForChromeURLFilter:checked_objc_cast<NSString>(condition[declarativeNetRequestRuleConditionURLFilterKey])] ?: condition[declarativeNetRequestRuleConditionRegexFilterKey] ?: @".*" ];
         else {
             // FIXME: rdar://154124673 (dNR: fix sub_frame resourceType allowAllRequests rules)
-            triggerDictionary[@"if-frame-url"] = @[ [self _regexURLFilterForChromeURLFilter:condition[declarativeNetRequestRuleConditionURLFilterKey]] ?: condition[declarativeNetRequestRuleConditionRegexFilterKey] ?: @".*" ];
+            triggerDictionary[@"if-frame-url"] = @[ [self _regexURLFilterForChromeURLFilter:checked_objc_cast<NSString>(condition[declarativeNetRequestRuleConditionURLFilterKey])] ?: condition[declarativeNetRequestRuleConditionRegexFilterKey] ?: @".*" ];
             triggerDictionary[@"load-context"] = @[ @"child-frame" ];
         }
 
         return [convertedRule copy];
     }
 
-    NSString *filter = [self _regexURLFilterForChromeURLFilter:condition[declarativeNetRequestRuleConditionURLFilterKey]] ?: condition[declarativeNetRequestRuleConditionRegexFilterKey] ?: @".*";
+    NSString *filter = [self _regexURLFilterForChromeURLFilter:checked_objc_cast<NSString>(condition[declarativeNetRequestRuleConditionURLFilterKey])] ?: condition[declarativeNetRequestRuleConditionRegexFilterKey] ?: @".*";
     NSArray *webKitResourceTypes = [self _convertedResourceTypesForChromeResourceTypes:[self _allChromeResourceTypesForCondition:condition]];
 
     if (filter) {
@@ -927,6 +889,8 @@ static BOOL isArrayOfRequestMethodsValid(NSArray<NSString *> *requestMethods)
     }
 
     if ([chromeActionType isEqualToString:declarativeNetRequestRuleActionTypeRedirect]) {
+        actionDictionary[@"priority"] = @(_priority);
+
         NSDictionary<NSString *, id> *inputRedirectDictonary = _action[declarativeNetRequestRuleActionRedirect];
         NSMutableDictionary<NSString *, id> *outputRedirectDictonary = [NSMutableDictionary dictionary];
 
@@ -1099,36 +1063,111 @@ static BOOL isArrayOfRequestMethodsValid(NSArray<NSString *> *requestMethods)
     return longestCommonSubstring.length ? longestCommonSubstring : nil;
 }
 
-- (NSString *)_combineRequestDomain:(NSString *)requestDomain withURLFilter:(NSString *)urlFilter
+static BOOL isEndOfHostInURLFilter(NSString *urlFilter, NSUInteger index)
+{
+    if (index >= urlFilter.length)
+        return YES;
+
+    unichar character = [urlFilter characterAtIndex:index];
+    return character == '/' || character == ':' || character == '^' || character == '*' || character == '?' || character == '#' || character == '|';
+}
+
+- (NSArray<NSString *> *)_combineRequestDomain:(NSString *)requestDomain withStartAnchoredURLFilter:(NSString *)urlFilter
+{
+    // A filter anchored at both ends names the whole URL, so there is no place for the request domain.
+    if ([urlFilter hasSuffix:@"|"])
+        return @[ urlFilter ];
+
+    // A wildcard right after the anchor makes the anchor meaningless.
+    NSString *anchoredURLFilter = [urlFilter substringFromIndex:1];
+    if ([anchoredURLFilter hasPrefix:@"*"])
+        return [self _combineRequestDomain:requestDomain withURLFilter:anchoredURLFilter];
+
+    NSRange schemeSeparatorRange = [anchoredURLFilter rangeOfString:@"://"];
+    if (schemeSeparatorRange.location == NSNotFound) {
+        NSString *wildcard = [anchoredURLFilter hasSuffix:@"*"] ? @"" : @"*";
+        return @[ [[urlFilter stringByAppendingString:wildcard] stringByAppendingString:requestDomain] ];
+    }
+
+    // A scheme alone gets the request domain, and its subdomains, after the scheme.
+    // E.g. requestDomain = example.com, urlFilter = |https://, result = |https://example.com and |https://*.example.com
+    NSString *afterScheme = [anchoredURLFilter substringFromIndex:NSMaxRange(schemeSeparatorRange)];
+    if (!afterScheme.length)
+        return @[ [urlFilter stringByAppendingString:requestDomain], [[urlFilter stringByAppendingString:@"*."] stringByAppendingString:requestDomain] ];
+
+    // Otherwise combine the rest of the filter as if it began at the scheme separator.
+    // E.g. requestDomain = example.com, urlFilter = |https://example.com/ads, result = |https://example.com/ads
+    NSString *scheme = [anchoredURLFilter substringToIndex:schemeSeparatorRange.location];
+    NSMutableArray<NSString *> *combinedURLFilters = [NSMutableArray array];
+    for (NSString *combinedURLFilter in [self _combineRequestDomain:requestDomain withURLFilter:[anchoredURLFilter substringFromIndex:schemeSeparatorRange.location]])
+        [combinedURLFilters addObject:[[@"|" stringByAppendingString:scheme] stringByAppendingString:combinedURLFilter]];
+
+    return combinedURLFilters;
+}
+
+- (NSArray<NSString *> *)_combineRequestDomain:(NSString *)requestDomain withURLFilter:(NSString *)urlFilter
 {
     // If we don't have a URL filter, just return the request domain; there's nothing to combine here.
     // Also add the domain name anchor to make sure that the request domain only matches domains though.
     if (!urlFilter)
-        return [@"||" stringByAppendingString:requestDomain];
+        return @[ [@"||" stringByAppendingString:requestDomain] ];
 
-    // If the URL filter contains the request domain, we can just use the URL filter.
+    if ([urlFilter hasPrefix:@"|"] && ![urlFilter hasPrefix:@"||"])
+        return [self _combineRequestDomain:requestDomain withStartAnchoredURLFilter:urlFilter];
+
+    // Only the host part of the URL filter (up to the path, query or fragment) can overlap with the request domain.
+    NSString *anchor = [urlFilter hasPrefix:@"||"] ? @"||" : ([urlFilter hasPrefix:@"://"] ? @"://" : @"");
+    NSString *body = [urlFilter substringFromIndex:anchor.length];
+    NSRange endOfHostRange = [body rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#"]];
+    NSString *hostPart = endOfHostRange.location == NSNotFound ? body : [body substringToIndex:endOfHostRange.location];
+    NSString *afterHostPart = [body substringFromIndex:hostPart.length];
+    NSString *mergedAnchor = anchor.length ? anchor : @"||";
+
+    NSString *(^mergedURLFilterForHost)(NSString *) = ^NSString *(NSString *host) {
+        return [[mergedAnchor stringByAppendingString:host] stringByAppendingString:afterHostPart];
+    };
+
+    // If the URL filter names the request domain as a host (or the end of one), we can just use the URL filter.
+    // A leading dot needs a wildcard in front to match from the start of the host.
     //
     // E.g.
-    // requestDomain = com, urlFilter = .com/foo/bar, result = \\.com/foo/bar
-    NSString *trimmedDomain = requestDomain;
-    NSString *trimmedFilter = urlFilter;
-    while ([trimmedDomain hasPrefix:@"."])
-        trimmedDomain = [trimmedDomain substringFromIndex:1];
-    while ([trimmedFilter hasPrefix:@"."])
-        trimmedFilter = [trimmedFilter substringFromIndex:1];
+    // requestDomain = com, urlFilter = .com/foo/bar, result = *.com/foo/bar
+    // requestDomain = example.com, urlFilter = example.com, result = example.com
+    NSRange requestDomainRange = [hostPart rangeOfString:requestDomain];
+    if (requestDomainRange.location != NSNotFound && isEndOfHostInURLFilter(hostPart, NSMaxRange(requestDomainRange))
+        && (!requestDomainRange.location || [@".*" containsString:[hostPart substringWithRange:NSMakeRange(requestDomainRange.location - 1, 1)]]))
+        return @[ mergedURLFilterForHost((!anchor.length && [hostPart hasPrefix:@"."]) ? [@"*" stringByAppendingString:hostPart] : hostPart) ];
 
-    if ([trimmedFilter hasPrefix:requestDomain])
-        return [urlFilter hasPrefix:@"||"] ? urlFilter : [@"||" stringByAppendingString:urlFilter];
+    // If the URL filter names a parent of the request domain, the request domain is the host (unless :// pins the host).
+    // E.g. requestDomain = cdn.example.com, urlFilter = ||*.example.com, result = ||cdn.example.com
+    NSRange firstLabelCharacterRange = [hostPart rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"*."].invertedSet];
+    NSString *hostLabels = firstLabelCharacterRange.location == NSNotFound ? @"" : [hostPart substringFromIndex:firstLabelCharacterRange.location];
+    BOOL hostEndsWithSeparator = [hostLabels hasSuffix:@"^"];
+    if (hostEndsWithSeparator)
+        hostLabels = [hostLabels substringToIndex:hostLabels.length - 1];
 
-    // If part of the request domain is in the URL filter, insert the entire request domain into the URL filter at that place.
+    BOOL hostLabelsAreLiteral = hostLabels.length && [hostLabels rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"*^|"]].location == NSNotFound;
+    if (hostLabelsAreLiteral && ![anchor isEqualToString:@"://"] && [requestDomain hasSuffix:[@"." stringByAppendingString:hostLabels]])
+        return @[ mergedURLFilterForHost(hostEndsWithSeparator ? [requestDomain stringByAppendingString:@"^"] : requestDomain) ];
+
+    // If the URL filter starts like the request domain, or ends a wildcard like it, merge the two.
     //
     // E.g.
     // requestDomain = foo.com, urlFilter = foo.*/bar/baz, result = foo.com*/bar/baz
-    // requstDomain = foo.com, urlFilter = bar-*.com^, result = bar-*foo.com^
-    if (NSString *longestCommonSubstring = [self _findLongestCommonSubstringWithString:requestDomain andString:urlFilter]) {
-        if (longestCommonSubstring.length > 1) {
-            NSString *modifiedURLFilter = [urlFilter hasPrefix:@"||"] ? urlFilter : [@"||" stringByAppendingString:urlFilter];
-            return [modifiedURLFilter stringByReplacingCharactersInRange:[modifiedURLFilter rangeOfString:longestCommonSubstring] withString:requestDomain];
+    // requestDomain = foo.com, urlFilter = bar-*.com, result = bar-*.foo.com
+    NSString *longestCommonSubstring = [self _findLongestCommonSubstringWithString:requestDomain andString:hostPart];
+    if (longestCommonSubstring.length > 1) {
+        NSRange commonRange = [hostPart rangeOfString:longestCommonSubstring];
+        NSUInteger commonEnd = NSMaxRange(commonRange);
+
+        BOOL followedByWildcard = commonEnd < hostPart.length && [hostPart characterAtIndex:commonEnd] == '*';
+        BOOL isWholeURLFilter = commonEnd == hostPart.length && !afterHostPart.length;
+        if (!commonRange.location && [requestDomain hasPrefix:longestCommonSubstring] && (followedByWildcard || isWholeURLFilter))
+            return @[ mergedURLFilterForHost([requestDomain stringByAppendingString:[hostPart substringFromIndex:commonEnd]]) ];
+
+        if (commonRange.location && [hostPart characterAtIndex:commonRange.location - 1] == '*' && [requestDomain hasSuffix:longestCommonSubstring] && isEndOfHostInURLFilter(hostPart, commonEnd)) {
+            NSString *dot = [longestCommonSubstring hasPrefix:@"."] ? @"." : @"";
+            return @[ mergedURLFilterForHost([[[hostPart substringToIndex:commonRange.location] stringByAppendingString:dot] stringByAppendingString:requestDomain]) ];
         }
     }
 
@@ -1138,29 +1177,18 @@ static BOOL isArrayOfRequestMethodsValid(NSArray<NSString *> *requestMethods)
     // requestDomain = com, urlFilter = ||foo, result = ||foo*com
     // requestDomain = com, urlFilter = ://www., result = ://www.*com
     // requestDomain = com, urlFilter = ://www.*/foo/bar, result = ://www.*com/foo/bar
-    if ([urlFilter hasPrefix:@"||"] || [urlFilter hasPrefix:@"://"]) {
-        if ([[urlFilter stringByReplacingOccurrencesOfString:@"://" withString:@""] containsString:@"/"]) {
-            NSMutableArray<NSString *> *urlFilterParts = [[[urlFilter substringFromIndex:3] componentsSeparatedByString:@"/"] mutableCopy];
-
-            if (![urlFilterParts.firstObject hasSuffix:@"*"])
-                [urlFilterParts replaceObjectAtIndex:0 withObject:[[urlFilterParts.firstObject stringByAppendingString:@"*"] stringByAppendingString:requestDomain]];
-            else
-                [urlFilterParts replaceObjectAtIndex:0 withObject:[urlFilterParts.firstObject stringByAppendingString:requestDomain]];
-
-            return [@"://" stringByAppendingString:[urlFilterParts componentsJoinedByString:@"/"]];
-        }
-
-        return [urlFilter hasSuffix:@"*"] ?
-            [urlFilter stringByAppendingString:requestDomain] :
-            [[urlFilter stringByAppendingString:@"*"] stringByAppendingString:requestDomain];
+    if (anchor.length) {
+        NSString *wildcard = [hostPart hasSuffix:@"*"] ? @"" : @"*";
+        return @[ [NSString stringWithFormat:@"%@%@%@%@%@", anchor, hostPart, wildcard, requestDomain, afterHostPart] ];
     }
 
     // Otherwise, we can just combine the request domain and URL filter with a wildcard character sandwiched in between.
+    // Filter text that falls in a subdomain (ads with example.com) is missed: one regex can't test the filter and the host independently.
     //
     // E.g.
     // requestDomain = com, urlFilter = /foo/bar, result = com*/foo/bar
     // requestDomain = com, urlFilter = &foo=bar|, result = com*&foo=bar|
-    return [@"||" stringByAppendingString:[[requestDomain stringByAppendingString:@"*"] stringByAppendingString:urlFilter]];
+    return @[ [NSString stringWithFormat:@"||%@%@%@", requestDomain, [urlFilter hasPrefix:@"*"] ? @"" : @"*", urlFilter] ];
 }
 
 - (NSString *)_regexURLFilterForChromeURLFilter:(NSString *)chromeURLFilter
@@ -1215,10 +1243,19 @@ static BOOL isArrayOfRequestMethodsValid(NSArray<NSString *> *requestMethods)
     if (_priority > rule.priority)
         return NSOrderedAscending;
 
-    if (priorityForRuleType(_action[declarativeNetRequestRuleActionTypeKey]) < priorityForRuleType(rule.action[declarativeNetRequestRuleActionTypeKey]))
+    NSInteger actionTypePriority = priorityForRuleType(checked_objc_cast<NSString>(_action[declarativeNetRequestRuleActionTypeKey]));
+    NSInteger otherActionTypePriority = priorityForRuleType(checked_objc_cast<NSString>(rule.action[declarativeNetRequestRuleActionTypeKey]));
+    if (actionTypePriority < otherActionTypePriority)
         return NSOrderedDescending;
-    if (priorityForRuleType(_action[declarativeNetRequestRuleActionTypeKey]) > priorityForRuleType(rule.action[declarativeNetRequestRuleActionTypeKey]))
+    if (actionTypePriority > otherActionTypePriority)
         return NSOrderedAscending;
+
+    if (actionTypePriority == DeclarativeNetRequestRuleActionTypeRedirect) {
+        if (_declarationOrder > rule.declarationOrder)
+            return NSOrderedAscending;
+        if (_declarationOrder < rule.declarationOrder)
+            return NSOrderedDescending;
+    }
 
     return NSOrderedSame;
 }

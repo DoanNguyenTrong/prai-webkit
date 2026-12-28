@@ -28,19 +28,22 @@
 
 #include "ImageOverlayController.h"
 #include "ImageQualityController.h"
+#include "NaturalDimensions.h"
 #include "PaintInfo.h"
+#include "RenderBoxInlines.h"
 #include "RenderBoxModelObjectInlines.h"
 #include "RenderLayer.h"
 #include "RenderObjectInlines.h"
 #include "StyleContain.h"
 #include "StyleObjectViewBox.h"
+#include <wtf/HexNumber.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderViewTransitionCapture);
 
-RenderViewTransitionCapture::RenderViewTransitionCapture(Type type, Document& document, Style::ComputedStyle&& style, bool isRootElement)
+RenderViewTransitionCapture::RenderViewTransitionCapture(Type type, Document& document, UniqueRef<Style::ComputedStyle>&& style, bool isRootElement)
     : RenderReplaced(type, document, WTF::move(style), { }, ReplacedFlag::IsViewTransitionCapture)
     , m_isRootElementCapture(isRootElement)
 {
@@ -64,32 +67,53 @@ void RenderViewTransitionCapture::setImage(RefPtr<ImageBuffer> oldImage)
 {
     m_oldImage = oldImage;
     if (hasLayer())
-        layer()->contentChanged(ContentChangeType::Image);
+        protect(layer())->contentChanged(ContentChangeType::Image);
+    if (parent())
+        repaint();
+}
+
+RefPtr<NativeImage> RenderViewTransitionCapture::displayOnlyImage() const
+{
+    // FIXME: An object-view-box needs a source sub-rect, which GraphicsLayer cannot express, so such
+    // a capture is painted, and shows nothing.
+    if (!style().objectViewBox().isNone())
+        return nullptr;
+    return m_oldDisplayOnlyImage;
+}
+
+void RenderViewTransitionCapture::setDisplayOnlyImage(RefPtr<NativeImage>&& oldImage)
+{
+    if (m_oldDisplayOnlyImage == oldImage)
+        return;
+
+    m_oldDisplayOnlyImage = WTF::move(oldImage);
+    if (hasLayer())
+        protect(layer())->contentChanged(ContentChangeType::Image);
     if (parent())
         repaint();
 }
 
 bool RenderViewTransitionCapture::setCapturedSize(const LayoutSize& size, const LayoutRect& overflowRect, const LayoutPoint& layerToLayoutOffset)
 {
-    if (m_overflowRect == overflowRect && intrinsicSize() == size && m_layerToLayoutOffset == layerToLayoutOffset)
+    if (m_overflowRect == overflowRect && naturalSizeWithDefaultObjectSizeFallback() == size && m_layerToLayoutOffset == layerToLayoutOffset)
         return false;
-    m_imageIntrinsicSize = size;
-    setIntrinsicSize(size);
+    m_imageNaturalSize = size;
+    setNaturalSize(size);
     m_overflowRect = overflowRect;
     m_layerToLayoutOffset = layerToLayoutOffset;
     return true;
 }
 
-void RenderViewTransitionCapture::intrinsicSizeChanged()
+void RenderViewTransitionCapture::naturalSizeChanged()
 {
-    if (intrinsicSize() == m_imageIntrinsicSize)
+    if (naturalSizeWithDefaultObjectSizeFallback() == m_imageNaturalSize)
         return;
-    setIntrinsicSize(m_imageIntrinsicSize);
+    setNaturalSize(m_imageNaturalSize);
     invalidateContentLogicalWidths();
     setNeedsLayout();
 }
 
-void RenderViewTransitionCapture::paintReplaced(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
+void RenderViewTransitionCapture::paintReplaced(PaintInfo& paintInfo, const LayoutPoint& paintOffset) const
 {
     auto& context = paintInfo.context();
     if (context.detectingContentfulPaint())
@@ -102,7 +126,7 @@ void RenderViewTransitionCapture::paintReplaced(PaintInfo& paintInfo, const Layo
     LayoutRect replacedContentRect = this->replacedContentRect();
     replacedContentRect.moveBy(paintOffset);
 
-    auto viewBox = resolvedObjectViewBox(FloatSize(intrinsicSize()));
+    auto viewBox = resolvedObjectViewBox(FloatSize(naturalSizeWithDefaultObjectSizeFallback()));
 
     // dstRect: where to draw on screen.
     // srcRect: which portion of the snapshot to draw (defaults to the full image).
@@ -116,7 +140,7 @@ void RenderViewTransitionCapture::paintReplaced(PaintInfo& paintInfo, const Layo
             srcRect = FloatRect(*viewBox);
         } else {
             // Overflow-visible: scale the full image so the view-box region maps onto replacedContentRect.
-            dstRect = snapRectToDevicePixels(computePaintRectForObjectViewBox(replacedContentRect), document().deviceScaleFactor());
+            dstRect = snapRectToDevicePixels(computePaintRectForObjectViewBox(replacedContentRect), documentState().deviceScaleFactor);
         }
     }
 
@@ -131,11 +155,11 @@ void RenderViewTransitionCapture::layout()
     // our replaced content rect.
     m_localOverflowRect = m_overflowRect;
     m_localOverflowRect.moveBy(-m_layerToLayoutOffset);
-    m_scale = { replacedContentRect().width().toFloat() / intrinsicSize().width().toFloat() , replacedContentRect().height().toFloat() / intrinsicSize().height().toFloat()  };
+    m_scale = { replacedContentRect().width().toFloat() / naturalSizeWithDefaultObjectSizeFallback().width().toFloat() , replacedContentRect().height().toFloat() / naturalSizeWithDefaultObjectSizeFallback().height().toFloat()  };
     m_localOverflowRect.scale(m_scale.width(), m_scale.height());
     m_localOverflowRect.moveBy(replacedContentRect().location());
 
-    auto viewBox = resolvedObjectViewBox(FloatSize(intrinsicSize()));
+    auto viewBox = resolvedObjectViewBox(FloatSize(naturalSizeWithDefaultObjectSizeFallback()));
 
     // For the clipped view-box case, don't expand visual overflow: the element clips to its
     // own border, and expanding would expose stale CA contents outside the painted area.
@@ -162,14 +186,6 @@ void RenderViewTransitionCapture::updateFromStyle()
         || style().usedContain().contains(Style::ContainValue::Paint)
         || (m_isRootElementCapture && style().pseudoElementType() == PseudoElementType::ViewTransitionNew))
         setHasNonVisibleOverflow();
-}
-
-void RenderViewTransitionCapture::styleDidChange(Style::Difference diff, const Style::ComputedStyle* oldStyle)
-{
-    RenderReplaced::styleDidChange(diff, oldStyle);
-
-    if (oldStyle && oldStyle->usedVisibility() != style().usedVisibility() && hasLayer())
-        layer()->setNeedsCompositingLayerConnection();
 }
 
 LayoutPoint RenderViewTransitionCapture::captureContentInset() const
@@ -201,6 +217,11 @@ String RenderViewTransitionCapture::debugDescription() const
     builder.append(" ::view-transition-"_s, style().pseudoElementType() == PseudoElementType::ViewTransitionNew ? "new("_s : "old("_s);
     builder.append(style().pseudoElementNameArgument(), ')');
     return builder.toString();
+}
+
+NaturalDimensions RenderViewTransitionCapture::zoomedNaturalDimensions() const
+{
+    return NaturalDimensions::fixed(FloatSize { naturalSizeWithDefaultObjectSizeFallback() });
 }
 
 } // namespace WebCore

@@ -24,10 +24,9 @@
  */
 
 #include "config.h"
+#include "JSHTMLMediaElement.h"
 
 #if ENABLE(VIDEO)
-
-#include "JSHTMLMediaElement.h"
 
 #include "TrackOpaqueRoot.h"
 #include "WebCoreOpaqueRootInlines.h"
@@ -44,4 +43,4 @@ DEFINE_VISIT_ADDITIONAL_CHILDREN_IN_GC_THREAD(JSHTMLMediaElement);
 
 } // namespace WebCore
 
-#endif
+#endif // ENABLE(VIDEO)

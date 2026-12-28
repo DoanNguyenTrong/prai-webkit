@@ -89,11 +89,6 @@ CursorDuplicity IDBCursorInfo::duplicity() const
     return m_direction == IndexedDB::CursorDirection::Nextunique || m_direction == IndexedDB::CursorDirection::Prevunique ? CursorDuplicity::NoDuplicates : CursorDuplicity::Duplicates;
 }
 
-IDBCursorInfo IDBCursorInfo::isolatedCopy() const
-{
-    return { m_cursorIdentifier.isolatedCopy(), m_transactionIdentifier.isolatedCopy(), m_objectStoreIdentifier, m_sourceIdentifier, m_range.isolatedCopy(), m_source, m_direction, m_type };
-}
-
 std::optional<IDBIndexIdentifier> IDBCursorInfo::sourceIndexIdentifier() const
 {
     if (m_source == IndexedDB::CursorSource::Index)
@@ -105,7 +100,7 @@ std::optional<IDBIndexIdentifier> IDBCursorInfo::sourceIndexIdentifier() const
 
 String IDBCursorInfo::loggingString() const
 {
-    auto sourceIdentifier = std::holds_alternative<IDBObjectStoreIdentifier>(m_sourceIdentifier) ? std::get<IDBObjectStoreIdentifier>(m_sourceIdentifier).toRawValue() : std::get<IDBIndexIdentifier>(m_sourceIdentifier).toRawValue();
+    auto sourceIdentifier = std::holds_alternative<IDBObjectStoreIdentifier>(m_sourceIdentifier) ? std::get<IDBObjectStoreIdentifier>(m_sourceIdentifier).toUInt64() : std::get<IDBIndexIdentifier>(m_sourceIdentifier).toUInt64();
 
     if (m_source == IndexedDB::CursorSource::Index)
         return makeString("<Crsr: "_s, m_cursorIdentifier.loggingString(), " Idx "_s, sourceIdentifier, ", OS "_s, m_objectStoreIdentifier, ", tx "_s, m_transactionIdentifier.loggingString(), '>');

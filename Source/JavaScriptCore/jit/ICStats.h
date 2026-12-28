@@ -124,8 +124,18 @@ static constexpr bool traceHandlerChains = false;
     macro(GetByIdCustomValueHandler) \
     macro(GetByIdGetterHandler) \
     macro(GetByIdMegamorphicGetterHandler) \
+    macro(GetByIdLoadMegamorphicHandler) \
     macro(GetByIdProxyObjectLoadHandler) \
     macro(GetByIdModuleNamespaceLoadHandler) \
+    macro(GetByIdArrayLengthHandler) \
+    macro(GetByIdStringLengthHandler) \
+    macro(GetByIdDirectArgumentsLengthHandler) \
+    macro(GetByIdScopedArgumentsLengthHandler) \
+    macro(GetByIdRegExpLastIndexLoadHandler) \
+    macro(GetByIdLoadPolyProtoHandler) \
+    macro(GetByIdMissPolyProtoHandler) \
+    macro(GetByIdGetterPolyProtoHandler) \
+    macro(GetByIdIntrinsicGetterHandler) \
     /* PutById handlers */ \
     macro(PutByIdReplaceHandler) \
     macro(PutByIdTransitionHandler) \
@@ -134,9 +144,20 @@ static constexpr bool traceHandlerChains = false;
     macro(PutByIdCustomValueHandler) \
     macro(PutByIdStrictSetterHandler) \
     macro(PutByIdSloppySetterHandler) \
+    macro(PutByIdArrayLengthStoreHandler) \
+    macro(PutByIdRegExpLastIndexStoreHandler) \
+    macro(PutByIdStoreMegamorphicHandler) \
+    macro(PutByIdTransitionPolyProtoHandler) \
+    macro(PutByIdStrictSetterPolyProtoHandler) \
+    macro(PutByIdSloppySetterPolyProtoHandler) \
+    macro(PutByIdProxyObjectStoreHandler) \
     /* InById handlers */ \
     macro(InByIdHitHandler) \
     macro(InByIdMissHandler) \
+    macro(InByIdMegamorphicHandler) \
+    macro(InByIdHitPolyProtoHandler) \
+    macro(InByIdMissPolyProtoHandler) \
+    macro(InByIdProxyObjectInHandler) \
     /* DeleteById handlers */ \
     macro(DeleteByIdDeleteHandler) \
     macro(DeleteByIdMissHandler) \
@@ -144,6 +165,7 @@ static constexpr bool traceHandlerChains = false;
     /* InstanceOf handlers */ \
     macro(InstanceOfHitHandler) \
     macro(InstanceOfMissHandler) \
+    macro(InstanceOfMegamorphicHandler) \
     /* GetByVal handlers */ \
     macro(GetByValLoadOwnPropertyHandler) \
     macro(GetByValLoadPrototypePropertyHandler) \
@@ -151,21 +173,40 @@ static constexpr bool traceHandlerChains = false;
     macro(GetByValCustomAccessorHandler) \
     macro(GetByValCustomValueHandler) \
     macro(GetByValGetterHandler) \
+    macro(GetByValIndexedLoadHandler) \
+    macro(GetByValIndexedProxyObjectLoadHandler) \
+    macro(GetByValIndexedMegamorphicLoadHandler) \
+    macro(GetByValLoadPolyProtoHandler) \
+    macro(GetByValMissPolyProtoHandler) \
+    macro(GetByValGetterPolyProtoHandler) \
+    macro(GetByValIndexedNoIndexingMissHandler) \
     /* PutByVal handlers */ \
     macro(PutByValReplaceHandler) \
     macro(PutByValTransitionHandler) \
     macro(PutByValTransitionOutOfLineHandler) \
+    macro(PutByValTransitionPolyProtoHandler) \
+    macro(PutByValTransitionOutOfLinePolyProtoHandler) \
     macro(PutByValCustomAccessorHandler) \
     macro(PutByValCustomValueHandler) \
     macro(PutByValStrictSetterHandler) \
     macro(PutByValSloppySetterHandler) \
+    macro(PutByValIndexedStoreHandler) \
+    macro(PutByValIndexedProxyObjectStoreHandler) \
+    macro(PutByValIndexedMegamorphicStoreHandler) \
     /* InByVal handlers */ \
     macro(InByValHitHandler) \
     macro(InByValMissHandler) \
+    macro(InByValIndexedInHandler) \
+    macro(InByValIndexedProxyObjectInHandler) \
+    macro(InByValIndexedMegamorphicInHandler) \
+    macro(InByValHitPolyProtoHandler) \
+    macro(InByValMissPolyProtoHandler) \
+    macro(InByValIndexedNoIndexingInMissHandler) \
     /* DeleteByVal handlers */ \
     macro(DeleteByValDeleteHandler) \
     macro(DeleteByValMissHandler) \
     macro(DeleteByValNonConfigurableHandler) \
+    macro(DeleteByValIndexedDeleteHandler) \
     /* Other handlers */ \
     macro(CheckPrivateBrandHandler) \
     macro(SetPrivateBrandHandler) \
@@ -217,7 +258,7 @@ public:
     {
     }
     
-    bool NODELETE operator==(const ICEvent& other) const
+    NODELETE bool operator==(const ICEvent& other) const
     {
         return m_kind == other.m_kind
             && m_classInfo == other.m_classInfo
@@ -237,12 +278,12 @@ public:
     Kind kind() const { return m_kind; }
     const ClassInfo* classInfo() const { return m_classInfo; }
     
-    unsigned NODELETE hash() const
+    NODELETE unsigned hash() const
     {
         return static_cast<unsigned>(m_kind) + static_cast<unsigned>(m_propertyLocation) + WTF::PtrHash<const ClassInfo*>::hash(m_classInfo);
     }
     
-    bool NODELETE isHashTableDeletedValue() const
+    NODELETE bool isHashTableDeletedValue() const
     {
         return *this == ICEvent(WTF::HashTableDeletedValue);
     }
@@ -293,7 +334,7 @@ public:
 private:
 
     Spectrum<ICEvent, uint64_t> m_spectrum;
-    RefPtr<Thread> m_thread;
+    const RefPtr<Thread> m_thread;
     Lock m_lock;
     Condition m_condition;
     bool m_shouldStop { false };

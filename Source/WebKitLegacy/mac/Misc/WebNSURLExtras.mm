@@ -35,11 +35,11 @@
 #import <Foundation/NSURLRequest.h>
 #import <WebCore/LoaderNSURLExtras.h>
 #import <WebCore/WebCoreNSURLExtras.h>
-#import <pal/text/TextEncoding.h>
 #import <unicode/uchar.h>
 #import <unicode/uscript.h>
 #import <wtf/Assertions.h>
 #import <wtf/URL.h>
+#import <wtf/URLEscapeSequences.h>
 #import <wtf/cocoa/NSURLExtras.h>
 #import <wtf/cocoa/TypeCastsCocoa.h>
 
@@ -72,7 +72,7 @@
 
 - (NSString *)_web_originalDataAsString
 {
-    return adoptNS([[NSString alloc] initWithData:WTF::originalURLData(self) encoding:NSISOLatin1StringEncoding]).autorelease();
+    return adoptNS([[NSString alloc] initWithData:protect(WTF::originalURLData(self)) encoding:NSISOLatin1StringEncoding]).autorelease();
 }
 
 - (NSString *)_web_userVisibleString
@@ -84,13 +84,13 @@
 {
     if (!CFURLGetBaseURL(bridge_cast(self)))
         return !CFURLGetBytes(bridge_cast(self), nullptr, 0);
-    return ![WTF::originalURLData(self) length];
+    return ![protect(WTF::originalURLData(self)) length];
 }
 
 - (const char*)_web_URLCString
 {
     NSMutableData *data = [NSMutableData data];
-    [data appendData:WTF::originalURLData(self)];
+    [data appendData:protect(WTF::originalURLData(self))];
     [data appendBytes:"\0" length:1];
     return (const char*)[data bytes];
  }
@@ -185,7 +185,7 @@
 
 - (NSString *)_webkit_stringByReplacingValidPercentEscapes
 {
-    return PAL::decodeURLEscapeSequences(String(self)).createNSString().autorelease();
+    return String { decodeURLEscapeSequences(String(self)) }.createNSString().autorelease();
 }
 
 - (NSString *)_webkit_scriptIfJavaScriptURL

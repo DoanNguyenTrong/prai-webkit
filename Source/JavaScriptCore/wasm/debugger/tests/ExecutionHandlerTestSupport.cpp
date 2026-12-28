@@ -54,6 +54,7 @@
 #include <wtf/MainThread.h>
 #include <wtf/MonotonicTime.h>
 #include <wtf/NakedPtr.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/SentinelLinkedList.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/Threading.h>
@@ -68,6 +69,20 @@ using JSC::Wasm::ExecutionHandler;
 
 std::atomic<unsigned> replyCount { 0 };
 
+static Lock lastReplyLock;
+
+static String& lastReplyStorage() WTF_REQUIRES_LOCK(lastReplyLock)
+{
+    static NeverDestroyed<String> storage;
+    return storage.get();
+}
+
+String lastReply()
+{
+    Locker locker { lastReplyLock };
+    return lastReplyStorage();
+}
+
 // ========== Worker/Workers classes (duplicated from jsc.cpp) ==========
 // These are essential for proper VM tracking and $.agent.start() support
 
@@ -81,7 +96,7 @@ public:
     Workers() = default;
     ~Workers() = default;
 
-    static Workers& NODELETE singleton()
+    NODELETE static Workers& singleton()
     {
         static Workers* workers = new Workers();
         return *workers;
@@ -111,7 +126,7 @@ public:
         remove();
     }
 
-    bool NODELETE isMain() const { return m_isMain; }
+    NODELETE bool isMain() const { return m_isMain; }
 
     static Worker& current()
     {
@@ -121,11 +136,7 @@ public:
 private:
     static ThreadSpecific<Worker*>& currentWorker()
     {
-        static ThreadSpecific<Worker*>* worker;
-        static std::once_flag onceFlag;
-        std::call_once(onceFlag, [] {
-            worker = new ThreadSpecific<Worker*>();
-        });
+        static ThreadSpecific<Worker*>* worker = new ThreadSpecific<Worker*>();
         return *worker;
     }
 
@@ -138,6 +149,7 @@ private:
 class TestGlobalObject;
 static JSC_DECLARE_HOST_FUNCTION(functionDollarAgentStart);
 static JSC_DECLARE_HOST_FUNCTION(functionShouldExit);
+static JSC_DECLARE_HOST_FUNCTION(functionHoldDestructionOf);
 
 class TestGlobalObject final : public JSC::JSGlobalObject {
 public:
@@ -168,13 +180,16 @@ private:
         Base::finishCreation(vm);
         JSC::JSObject* dollar = JSC::JSFinalObject::create(vm, JSC::JSFinalObject::createStructure(vm, this, objectPrototype(), 0));
         JSC::JSObject* agent = JSC::JSFinalObject::create(vm, JSC::JSFinalObject::createStructure(vm, this, objectPrototype(), 0));
-        JSC::Identifier startId = JSC::Identifier::fromString(vm, "start"_s);
+        JSC::Identifier startId = JSC::Identifiers::startAtom();
         agent->putDirect(vm, startId, JSC::JSFunction::create(vm, this, 1, "start"_s, functionDollarAgentStart, JSC::ImplementationVisibility::Public));
-        dollar->putDirect(vm, JSC::Identifier::fromString(vm, "agent"_s), agent);
+        dollar->putDirect(vm, JSC::Identifiers::agentAtom(), agent);
 
         // Add shouldExit() function to $
-        JSC::Identifier shouldExitId = JSC::Identifier::fromString(vm, "shouldExit"_s);
+        JSC::Identifier shouldExitId = JSC::Identifiers::shouldExitAtom();
         dollar->putDirect(vm, shouldExitId, JSC::JSFunction::create(vm, this, 0, "shouldExit"_s, functionShouldExit, JSC::ImplementationVisibility::Public));
+
+        JSC::Identifier holdDestructionOfId = JSC::Identifier::fromString(vm, "holdDestructionOf"_s);
+        dollar->putDirect(vm, holdDestructionOfId, JSC::JSFunction::create(vm, this, 1, "holdDestructionOf"_s, functionHoldDestructionOf, JSC::ImplementationVisibility::Public));
 
         putDirect(vm, JSC::Identifier::fromString(vm, "$"_s), dollar);
     }
@@ -203,7 +218,7 @@ JSC_DEFINE_HOST_FUNCTION(functionDollarAgentStart, (JSC::JSGlobalObject * global
     Condition didStartCondition;
     bool didStart = false;
 
-    Thread::create("JSC Agent"_s, [script = script.isolatedCopy(), &didStartLock, &didStartCondition, &didStart] {
+    Thread::create("JSC Agent"_s, [script = WTF::move(script), &didStartLock, &didStartCondition, &didStart] {
         Worker worker(Workers::singleton(), false);
         VM& workerVM = VM::create(JSC::HeapType::Large).leakRef();
 
@@ -248,6 +263,24 @@ JSC_DEFINE_HOST_FUNCTION(functionShouldExit, (JSC::JSGlobalObject*, JSC::CallFra
     return JSC::JSValue::encode(JSC::jsBoolean(ExecutionHandlerTest::doneTesting));
 }
 
+// Runs in ~VM()'s heap shutdown, after the VM has left VMManager and before the cell is swept, and blocks there
+// until the test sets releaseVMDestruction.
+static void holdVMDestruction(JSC::JSCell*)
+{
+    ExecutionHandlerTest::vmDestructionIsHeld = true;
+    while (!ExecutionHandlerTest::releaseVMDestruction)
+        WTF::sleep(1_ms);
+    ExecutionHandlerTest::vmDestructionIsHeld = false;
+}
+
+JSC_DEFINE_HOST_FUNCTION(functionHoldDestructionOf, (JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame))
+{
+    JSC::JSValue value = callFrame->argument(0);
+    if (value.isCell())
+        globalObject->vm().heap.addFinalizer(value.asCell(), holdVMDestruction);
+    return JSC::JSValue::encode(JSC::jsUndefined());
+}
+
 // ========== Helper functions ==========
 
 bool waitForCondition(std::function<bool()> predicate, Seconds timeout)
@@ -267,11 +300,15 @@ void setupTestEnvironment(DebugServer*& debugServer, ExecutionHandler*& executio
 
     debugServer = &DebugServer::singleton();
     debugServer->startRWI([](const String& packet) {
+        {
+            Locker locker { lastReplyLock };
+            lastReplyStorage() = packet;
+        }
         replyCount++;
         dataLogLnIf(verboseLogging, RWI_REPLY_PREFIX, packet);
         return true;
     });
-    RELEASE_ASSERT(debugServer->hasDebugger(), "DebugServer has no debug client after RWI start");
+    RELEASE_ASSERT(debugServer->isConnected(), "DebugServer has no debug client after RWI start");
 
     executionHandler = &debugServer->execution();
     executionHandler->setDebugServerThreadId(Thread::currentSingleton().uid());

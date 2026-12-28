@@ -21,6 +21,7 @@
 
 #include "ImageBuffer.h"
 #include "LegacyRenderSVGResourceContainer.h"
+#include "NativeImage.h"
 #include "SVGUnitTypes.h"
 #include <wtf/EnumeratedArray.h>
 #include <wtf/HashMap.h>
@@ -31,8 +32,10 @@ namespace WebCore {
 class GraphicsContext;
 class SVGClipPathElement;
 
-struct ClipperData {
-    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(ClipperData);
+class ClipperData : public RefCounted<ClipperData> {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(ClipperData);
+public:
+    static Ref<ClipperData> create() { return adoptRef(*new ClipperData); }
 
     struct Inputs {
         bool operator==(const Inputs& other) const = default;
@@ -46,22 +49,36 @@ struct ClipperData {
 
     bool invalidate(const Inputs& inputs)
     {
-        if (this->inputs != inputs) {
-            imageBuffer = nullptr;
-            this->inputs = inputs;
+        if (m_inputs != inputs) {
+            m_image = nullptr;
+            m_inputs = inputs;
         }
-        return !imageBuffer;
+        return !m_image;
     }
 
-    RefPtr<ImageBuffer> imageBuffer;
-    Inputs inputs;
+    void clear()
+    {
+        m_image = nullptr;
+        m_inputs = { };
+    }
+
+    const Inputs& inputs() const LIFETIME_BOUND { return m_inputs; }
+
+    NativeImage* image() const LIFETIME_BOUND { return m_image.get(); }
+    void setImage(RefPtr<NativeImage>&& image) { m_image = WTF::move(image); }
+
+private:
+    ClipperData() = default;
+
+    RefPtr<NativeImage> m_image;
+    Inputs m_inputs;
 };
 
 class LegacyRenderSVGResourceClipper final : public LegacyRenderSVGResourceContainer {
     WTF_MAKE_TZONE_ALLOCATED(LegacyRenderSVGResourceClipper);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(LegacyRenderSVGResourceClipper);
 public:
-    LegacyRenderSVGResourceClipper(SVGClipPathElement&, Style::ComputedStyle&&);
+    LegacyRenderSVGResourceClipper(SVGClipPathElement&, UniqueRef<Style::ComputedStyle>&&);
     virtual ~LegacyRenderSVGResourceClipper();
 
     inline SVGClipPathElement& clipPathElement() const;
@@ -86,7 +103,7 @@ public:
     inline SVGUnitTypes::SVGUnitType clipPathUnits() const;
 
 private:
-    bool selfNeedsClientInvalidation() const override { return (everHadLayout() || !m_clipperMap.isEmptyIgnoringNullReferences()) && selfNeedsLayout(); }
+    bool selfNeedsClientInvalidation() const override { return m_hasClientsWithProvisionalBounds || LegacyRenderSVGResourceContainer::selfNeedsClientInvalidation(); }
 
     void element() const = delete;
 
@@ -98,7 +115,8 @@ private:
     void calculateClipContentRepaintRect(RepaintRectCalculation);
 
     EnumeratedArray<RepaintRectCalculation, FloatRect, RepaintRectCalculation::Accurate> m_clipBoundaries;
-    WeakHashMap<const RenderObject, std::unique_ptr<ClipperData>, SingleThreadWeakPtrImpl> m_clipperMap;
+    WeakHashMap<const RenderObject, Ref<ClipperData>, SingleThreadWeakPtrImpl> m_clipperMap;
+    bool m_hasClientsWithProvisionalBounds { false };
 };
 
 }

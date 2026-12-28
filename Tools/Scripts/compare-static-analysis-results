@@ -28,8 +28,12 @@ import json
 import sys
 import re
 
+from webkitpy.port.linux_container_sdk_utils import maybe_enter_webkit_container_sdk
+maybe_enter_webkit_container_sdk()
+
 from webkitpy.results.upload import Upload
 from webkitpy.results.options import upload_args
+from webkitpy.safer_cpp.analyzer import find_scan_build
 from webkitpy.safer_cpp.checkers import Checker
 from libraries.webkitscmpy.webkitscmpy import Commit
 from libraries.webkitscmpy.webkitscmpy import local, log, remote
@@ -38,7 +42,6 @@ STATIC_ANALYZER_UNEXPECTED = 'StaticAnalyzerUnexpectedRegressions'
 UNEXPECTED_PASS = {'actual': 'PASS', 'expected': 'FAIL'}
 UNEXPECTED_FAILURE = {'actual': 'FAIL', 'expected': 'PASS'}
 EXPECTED_FAILURE = {'actual': 'FAIL', 'expected': 'FAIL'}
-DERIVED_SOURCES_RE = r'(^|.*\/)DerivedSources\/WebCore\/JS.*'
 EXPECTATION_LINE_RE = r'(\s*\[\s*(?P<platform>\w+)\s*\]\s*)?(?P<path>.+)'
 
 
@@ -73,7 +76,7 @@ def parser():
     parser.add_argument(
         '--scan-build-path',
         dest='scan_build',
-        help='Path to scan-build executable',
+        help='Path to scan-build executable (default: the newest one in PATH)',
         required='--generate-results-only' in sys.argv
     )
     parser.add_argument(
@@ -139,12 +142,7 @@ def find_diff(args, expectation_file_path, results_file_path):
         # Find fixes
         diff_baseline_from_new = set(baseline_list) - set(new_file_list)
 
-    # FIXME: Ignore DerivedSources until autogenerator scripts are clean
-    filtered_regressions = [file for file in diff_new_from_baseline if not re.match(DERIVED_SOURCES_RE, file)]
-    filtered_fixes = [file for file in diff_baseline_from_new if not re.match(DERIVED_SOURCES_RE, file)]
-    filtered_new_files = [file for file in new_file_list if not re.match(DERIVED_SOURCES_RE, file)]
-
-    return set(filtered_regressions), set(filtered_fixes), filtered_new_files
+    return diff_new_from_baseline, diff_baseline_from_new, new_file_list
 
 
 def create_filtered_results_dir(args, project, result_paths, category='StaticAnalyzerRegressions'):
@@ -397,6 +395,7 @@ def generate_filtered_results(args):
 
 def main():
     args = parser()
+    args.scan_build = args.scan_build or find_scan_build()
 
     if not args.generate_filtered_results:
         results_for_upload = compare_results(args)

@@ -35,14 +35,15 @@
 #include "APIObject.h"
 #include "APISecurityOrigin.h"
 #include "APIString.h"
+#include "DisplayOnlyImageProxy.h"
 #include "DrawingArea.h"
 #include "FindController.h"
 #include "FrameInfoData.h"
 #include "HangDetectionDisabler.h"
 #include "ImageBufferShareableBitmapBackend.h"
 #include "InjectedBundleNodeHandle.h"
+#include "LoginDetectionMethod.h"
 #include "MessageSenderInlines.h"
-#include "ModelDowncastConvertToBackingContext.h"
 #include "NavigationActionData.h"
 #include "NetworkConnectionToWebProcessMessages.h"
 #include "NetworkProcessConnection.h"
@@ -59,10 +60,11 @@
 #include "WebColorChooser.h"
 #include "WebDataListSuggestionPicker.h"
 #include "WebDateTimeChooser.h"
+#include "WebExtensionContentRuleListBlockedLoadInfo.h"
+#include "WebExtensionControllerProxy.h"
 #include "WebFrame.h"
 #include "WebFullScreenManager.h"
-#include "WebGPUDowncastConvertToBackingContext.h"
-#include "WebHitTestResultData.h"
+#include "WebHitTestResultDataWebProcess.h"
 #include "WebImage.h"
 #include "WebLocalFrameLoaderClient.h"
 #include "WebOpenPanelResultListener.h"
@@ -71,7 +73,6 @@
 #include "WebPageProxyMessages.h"
 #include "WebPopupMenu.h"
 #include "WebProcess.h"
-#include "WebProcessPoolMessages.h"
 #include "WebProcessProxyMessages.h"
 #include "WebSearchPopupMenu.h"
 #include "WebWorkerClient.h"
@@ -84,6 +85,7 @@
 #if ENABLE(CONTENT_CHANGE_OBSERVER)
 #include <WebCore/ContentChangeObserver.h>
 #endif
+#include <WebCore/ContentRuleListBlockedLoadInfo.h>
 #include <WebCore/ContentRuleListMatchedRule.h>
 #include <WebCore/ContentRuleListResults.h>
 #include <WebCore/DataListSuggestionPicker.h>
@@ -104,6 +106,7 @@
 #include <WebCore/FrameDestructionObserverInlines.h>
 #include <WebCore/FrameInlines.h>
 #include <WebCore/FrameLoader.h>
+#include <WebCore/HTMLFrameOwnerElement.h>
 #include <WebCore/HTMLInputElement.h>
 #include <WebCore/HTMLMediaElement.h>
 #include <WebCore/HTMLNames.h>
@@ -123,6 +126,7 @@
 #include <WebCore/SecurityOrigin.h>
 #include <WebCore/SecurityOriginData.h>
 #include <WebCore/Settings.h>
+#include <WebCore/Site.h>
 #include <WebCore/SystemPreviewInfo.h>
 #include <WebCore/TextDetectorInterface.h>
 #include <WebCore/TextIndicator.h>
@@ -131,6 +135,7 @@
 #include <WebCore/ViewportConfiguration.h>
 #include <WebCore/WindowFeatures.h>
 #include <wtf/JSONValues.h>
+#include <wtf/NativePromise.h>
 #include <wtf/TZoneMallocInlines.h>
 
 #if HAVE(WEBGPU_IMPLEMENTATION)
@@ -167,6 +172,11 @@
 #include "RemoteGraphicsContextGLProxy.h"
 #endif
 
+#if ENABLE(WEBGL) && ENABLE(GPU_PROCESS) && ENABLE(WEBGL_WEBGPU)
+#include "RemoteWebGPUInstanceProxy.h"
+#include <WebCore/GraphicsContextGLANGLEWebGPU.h>
+#endif
+
 #if ENABLE(WEBGL)
 #include <WebCore/GraphicsContextGL.h>
 #endif
@@ -176,7 +186,6 @@
 #endif
 
 #if PLATFORM(MAC)
-#include "TiledCoreAnimationScrollingCoordinator.h"
 #endif
 
 #if USE(COORDINATED_GRAPHICS)
@@ -199,7 +208,7 @@
 #include "ScrollbarsControllerCoordinated.h"
 #endif
 
-#if ENABLE(DAMAGE_TRACKING)
+#if ENABLE(DAMAGE_TESTING)
 #include <WebCore/Damage.h>
 #endif
 
@@ -331,16 +340,18 @@ void WebChromeClient::focusedSelectElementDidChangeOptions(const WebCore::HTMLSe
 
 #endif
 
-#if PLATFORM(COCOA)
-
-#endif
-
 #if PLATFORM(GTK) || PLATFORM(WPE)
 
 void WebChromeClient::focusedElementDidChangeReadOnly(Element& element)
 {
     if (RefPtr page = m_page.get())
         page->focusedElementDidChangeReadOnly(element);
+}
+
+void WebChromeClient::focusedElementDidChangeType(Element& element)
+{
+    if (RefPtr page = m_page.get())
+        page->focusedElementDidChangeType(element);
 }
 
 #endif
@@ -373,13 +384,11 @@ void WebChromeClient::takeFocus(FocusDirection direction)
         page->send(Messages::WebPageProxy::TakeFocus(direction));
 }
 
-void WebChromeClient::focusedElementChanged(Element* element, LocalFrame* frame, FocusOptions options, BroadcastFocusedElement broadcast)
+void WebChromeClient::focusedElementChanged(Element* element, LocalFrame* frame, FocusOptions)
 {
     RefPtr coreFrame =  element ? element->document().frame() : frame;
     RefPtr webFrame = coreFrame ? WebFrame::fromCoreFrame(*coreFrame) : nullptr;
     RefPtr page = m_page.get();
-    if (page && broadcast == BroadcastFocusedElement::Yes)
-        protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebPageProxy::FocusedElementChanged(webFrame ? std::make_optional(webFrame->frameID()) : std::nullopt, options), page->identifier());
 
     RefPtr inputElement = dynamicDowncast<HTMLInputElement>(element);
     if (!inputElement || !inputElement->isText())
@@ -427,7 +436,7 @@ RefPtr<Page> WebChromeClient::createWindow(LocalFrame& frame, const String& open
         page->canHandleRequest(navigationAction.originalRequest()),
         navigationAction.shouldOpenExternalURLsPolicy(),
         navigationAction.downloadAttribute(),
-        mouseEventData ? mouseEventData->locationInRootViewCoordinates : FloatPoint { },
+        mouseEventData ? mouseEventData->locationInMainFrameViewCoordinates : FloatPoint { },
         { }, /* redirectResponse */
         navigationAction.isRequestFromClientOrUserInput(),
         false, /* hasOpenedFrames */
@@ -437,10 +446,13 @@ RefPtr<Page> WebChromeClient::createWindow(LocalFrame& frame, const String& open
         navigationAction.isInitialFrameSrcLoad(),
         navigationAction.isContentRuleListRedirect(),
         openedMainFrameName,
+        navigationAction.openedByScriptDomain(), /* openedByScriptDomain */
         std::nullopt, /* targetBackForwardItemIdentifier */
         std::nullopt, /* sourceBackForwardItemIdentifier */
         WebCore::LockHistory::No,
         WebCore::LockBackForwardList::No,
+        WebCore::NavigationHistoryBehavior::Auto,
+        WebCore::ReplaceIfNotCompletelyLoaded::No,
         { }, /* clientRedirectSourceForHistory */
         frame.effectiveSandboxFlags(),
         frame.document()->referrerPolicy(),
@@ -450,6 +462,7 @@ RefPtr<Page> WebChromeClient::createWindow(LocalFrame& frame, const String& open
         { }, /* originatorAdvancedPrivacyProtections */
 #if PLATFORM(MAC) || HAVE(UIKIT_WITH_MOUSE_SUPPORT)
         std::nullopt, /* webHitTestResultData */
+        std::nullopt, /* hitTestJSHandleInfo */
 #endif
         webFrame->info(), /* originatingFrameInfoData */
         webFrame->page()->webPageProxyIdentifier(),
@@ -459,6 +472,7 @@ RefPtr<Page> WebChromeClient::createWindow(LocalFrame& frame, const String& open
         originalRequest, /* request */
         originalRequest.url().isValid() ? String() : originalRequest.url().string(), /* invalidURLString */
         navigationAction.requester(), /* requester */
+        { }, /* pendingNavigateEventID */
     };
 
     auto sendResult = protect(webProcess.parentProcessConnection())->sendSync(Messages::WebPageProxy::CreateNewPage(windowFeatures, navigationActionData), page->identifier(), IPC::Timeout::infinity(), { IPC::SendSyncOption::MaintainOrderingWithAsyncMessages });
@@ -484,7 +498,7 @@ bool WebChromeClient::testProcessIncomingSyncMessagesWhenWaitingForSyncReply()
 
     IPC::UnboundedSynchronousIPCScope unboundedSynchronousIPCScope;
 
-    auto sendResult = WebProcess::singleton().ensureNetworkProcessConnection().connection().sendSync(Messages::NetworkConnectionToWebProcess::TestProcessIncomingSyncMessagesWhenWaitingForSyncReply(m_page->webPageProxyIdentifier()), 0);
+    auto sendResult = protect(WebProcess::singleton().ensureNetworkProcessConnection().connection())->sendSync(Messages::NetworkConnectionToWebProcess::TestProcessIncomingSyncMessagesWhenWaitingForSyncReply(m_page->webPageProxyIdentifier()), 0);
     auto [handled] = sendResult.takeReplyOr(false);
     return handled;
 }
@@ -507,11 +521,6 @@ void WebChromeClient::runModal()
         page->runModal();
 }
 
-void WebChromeClient::reportProcessCPUTime(Seconds cpuTime, ActivityStateForCPUSampling activityState)
-{
-    WebProcess::singleton().send(Messages::WebProcessPool::ReportWebContentCPUTime(cpuTime, static_cast<uint64_t>(activityState)), 0);
-}
-
 bool WebChromeClient::isPopup() const
 {
     auto* page = m_page.get();
@@ -519,6 +528,19 @@ bool WebChromeClient::isPopup() const
         return false;
     return page->isPopup();
 }
+
+#if ENABLE(DOCUMENT_PIP)
+bool WebChromeClient::supportsDocumentPictureInPicture() const
+{
+    return true;
+}
+
+void WebChromeClient::startDocumentPictureInPictureWindowDrag()
+{
+    if (RefPtr page = m_page)
+        page->send(Messages::WebPageProxy::StartDocumentPictureInPictureWindowDrag());
+}
+#endif
 
 void WebChromeClient::setResizable(bool resizable)
 {
@@ -604,7 +626,7 @@ void WebChromeClient::rootFrameRemoved(const WebCore::LocalFrame& frame)
         drawingArea->removeRootFrame(frame.frameID());
 }
 
-static bool NODELETE shouldSuppressJavaScriptDialogs(LocalFrame& frame)
+NODELETE static bool shouldSuppressJavaScriptDialogs(LocalFrame& frame)
 {
     if (frame.opener() && frame.loader().stateMachine().isDisplayingInitialEmptyDocument() && frame.loader().provisionalDocumentLoader())
         return true;
@@ -859,6 +881,15 @@ IntRect WebChromeClient::rootViewToAccessibilityScreen(const IntRect& rect) cons
     return page ? page->rootViewToAccessibilityScreen(rect) : IntRect();
 }
 
+void WebChromeClient::translateAccessibilityAnnouncementStrings(const Vector<String>& strings, const String& targetLocaleIdentifier, CompletionHandler<void(Vector<String>&&)>&& completion)
+{
+    RefPtr page = m_page.get();
+    if (!page)
+        return completion({ });
+
+    page->sendWithAsyncReply(Messages::WebPageProxy::TranslateAccessibilityAnnouncementStrings(strings, targetLocaleIdentifier), WTF::move(completion));
+}
+
 #if ENABLE(ACCESSIBILITY_LOCAL_FRAME)
 void WebChromeClient::requestFrameScreenPosition(FrameIdentifier frameID) const
 {
@@ -890,6 +921,36 @@ void WebChromeClient::setHasModelElement(bool hasModelElement)
 {
     if (RefPtr page = m_page.get())
         page->setHasModelElement(hasModelElement);
+}
+#endif
+
+#if ENABLE(CONNECTED_VOLUMETRIC_SCENE)
+void WebChromeClient::enterVolumetricSceneForElement(WebCore::Element& element, CompletionHandler<void(bool)>&& completion)
+{
+    RefPtr page = m_page.get();
+    if (!page)
+        return completion(false);
+    page->enterVolumetricSceneForElement(element, WTF::move(completion));
+}
+
+void WebChromeClient::exitVolumetricSceneForElement(WebCore::Element& element)
+{
+    if (RefPtr page = m_page.get())
+        page->exitVolumetricSceneForElement(element);
+}
+
+void WebChromeClient::reconnectVolumetricSceneForElement(WebCore::Element& element)
+{
+    if (RefPtr page = m_page.get())
+        page->reconnectVolumetricSceneForElement(element);
+}
+
+void WebChromeClient::volumetricSceneAsTextForTesting(WebCore::Element& element, CompletionHandler<void(String&&)>&& completionHandler)
+{
+    RefPtr page = m_page;
+    if (!page)
+        return completionHandler({ });
+    page->volumetricSceneAsTextForTesting(element, WTF::move(completionHandler));
 }
 #endif
 
@@ -998,7 +1059,7 @@ void WebChromeClient::mouseDidMoveOverElement(const HitTestResult& hitTestResult
         return;
 
     // Notify the UIProcess.
-    WebHitTestResultData webHitTestResultData(hitTestResult, toolTip);
+    auto webHitTestResultData = makeWebHitTestResultData(hitTestResult, toolTip);
     webHitTestResultData.elementBoundingBox = webHitTestResultData.elementBoundingBox.toRectWithExtentsClippedToNumericLimits();
     page->send(Messages::WebPageProxy::MouseDidMoveOverElement(webHitTestResultData, wkModifiers));
 }
@@ -1097,7 +1158,7 @@ void WebChromeClient::showContactPicker(WebCore::ContactsRequestData&& requestDa
 }
 
 #if ENABLE(WEB_AUTHN)
-void WebChromeClient::showDigitalCredentialsChooser(const WebCore::DigitalCredentialsRequestData& requestData, WTF::CompletionHandler<void(Expected<WebCore::DigitalCredentialsResponseData, WebCore::ExceptionData>&&)>&& callback)
+void WebChromeClient::showDigitalCredentialsChooser(const WebCore::DigitalCredentialsRequestData& requestData, WTF::CompletionHandler<void(std::expected<WebCore::DigitalCredentialsResponseData, WebCore::ExceptionData>&&)>&& callback)
 {
     if (RefPtr page = m_page.get())
         page->showDigitalCredentialsChooser(std::nullopt, requestData, WTF::move(callback));
@@ -1180,7 +1241,22 @@ WebCore::DisplayRefreshMonitorFactory* WebChromeClient::displayRefreshMonitorFac
 }
 
 #if ENABLE(GPU_PROCESS)
-RefPtr<ImageBuffer> WebChromeClient::createImageBuffer(const FloatSize& size, RenderingMode renderingMode, RenderingPurpose purpose, float resolutionScale, const DestinationColorSpace& colorSpace, ImageBufferFormat pixelFormat) const
+#if HAVE(IOSURFACE)
+bool WebChromeClient::useIOSurfaceWebKitBehavior() const
+{
+#if USE(APPLE_INTERNAL_SDK)
+    RefPtr page = m_page.get();
+    if (!page)
+        return false;
+    auto preferences = page->sharedPreferencesForWebProcess();
+    return preferences && preferences->useIOSurfaceWebKitBehavior;
+#else
+    return false;
+#endif
+}
+#endif
+
+RefPtr<ImageBuffer> WebChromeClient::createImageBuffer(const FloatSize& size, RenderingMode renderingMode, RenderingPurpose purpose, float resolutionScale, const ColorSpace& colorSpace, ImageBufferFormat pixelFormat) const
 {
     if (WebProcess::singleton().shouldUseRemoteRenderingFor(purpose)) {
         RefPtr page = m_page.get();
@@ -1207,6 +1283,25 @@ RefPtr<ImageBuffer> WebChromeClient::sinkIntoImageBuffer(std::unique_ptr<Seriali
     auto remote = std::unique_ptr<RemoteSerializedImageBufferProxy>(static_cast<RemoteSerializedImageBufferProxy*>(imageBuffer.release()));
     return RemoteSerializedImageBufferProxy::sinkIntoImageBuffer(WTF::move(remote), protect(page->ensureRemoteRenderingBackendProxy()));
 }
+
+RefPtr<WebCore::ImageBuffer> WebChromeClient::createImageBufferFromTransferHandle(const WebCore::ImageBufferTransferHandle& handle)
+{
+    RefPtr page = m_page.get();
+    if (!page)
+        return nullptr;
+    return protect(page->ensureRemoteRenderingBackendProxy())->takeTransferredBuffer(handle);
+}
+
+#if HAVE(IOSURFACE)
+RefPtr<NativePromise<Ref<WebCore::NativeImage>, void>> WebChromeClient::createDisplayOnlyImage(WebCore::FrameIdentifier rootFrameIdentifier, const WebCore::FloatSize& size, float scale, const WebCore::ColorSpace& colorSpace, NOESCAPE const Function<void(WebCore::GraphicsContext&)>& paint)
+{
+    RefPtr page = m_page.get();
+    // Only layers composited in the UI process can display the result.
+    if (!page || !page->corePage()->settings().remoteSnapshottingEnabled() || !isUsingUISideCompositing())
+        return nullptr;
+    return DisplayOnlyImageProxy::create(*page, rootFrameIdentifier, size, scale, colorSpace, paint);
+}
+#endif
 #endif
 
 std::unique_ptr<WebCore::WorkerClient> WebChromeClient::createWorkerClient(SerialFunctionDispatcher& dispatcher)
@@ -1218,34 +1313,82 @@ std::unique_ptr<WebCore::WorkerClient> WebChromeClient::createWorkerClient(Seria
 }
 
 #if ENABLE(WEBGL)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGL_WEBGPU)
+// A context that runs ANGLE in the Web Process on its WebGPU backend, over a WebGPU device of its own
+// in the GPU process.
+static RefPtr<GraphicsContextGL> createWebGPUGraphicsContextGL(const GraphicsContextGLAttributes& attributes, WebPage& page)
+{
+    RefPtr gpu = RemoteGPUProxy::create(page);
+    if (!gpu)
+        return nullptr;
+
+    // The adapter and the device of the GPU process reply synchronously. The futures of the C API
+    // that ANGLE waits for on the device complete through this instance, which dispatches the
+    // replies of this GPU proxy only.
+    std::optional<::WebGPU::PowerPreference> powerPreference;
+    if (attributes.powerPreference == GraphicsContextGLPowerPreference::LowPower)
+        powerPreference = ::WebGPU::PowerPreference::LowPower;
+    else if (attributes.powerPreference == GraphicsContextGLPowerPreference::HighPerformance)
+        powerPreference = ::WebGPU::PowerPreference::HighPerformance;
+    RefPtr<::WebGPU::Adapter> adapter;
+    gpu->ensureInstance()->requestAdapter({ .powerPreference = powerPreference, .forceFallbackAdapter = false, .xrCompatible = false }, [&](RefPtr<::WebGPU::Adapter>&& result) {
+        adapter = WTF::move(result);
+    });
+    if (!adapter)
+        return nullptr;
+
+    // ANGLE derives the GL limits from the limits of the device, so the device has the limits of the
+    // adapter instead of the defaults of WebGPU.
+    RefPtr<::WebGPU::Device> device;
+    adapter->requestDevice({ .label = "WebGL"_s, .requiredFeatures = { }, .requiredLimits = adapter->limits() }, [&](std::expected<Ref<::WebGPU::Device>, String>&& result) {
+        if (result)
+            device = WTF::move(*result);
+    });
+    if (!device)
+        return nullptr;
+
+    return WebCore::GraphicsContextGLANGLEWebGPU::create(attributes, gpu.releaseNonNull(), device.releaseNonNull());
+}
+#endif
+
 RefPtr<GraphicsContextGL> WebChromeClient::createGraphicsContextGL(const GraphicsContextGLAttributes& attributes) const
 {
-#if PLATFORM(GTK)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGL_WEBGPU)
+    if (RefPtr page = m_page) {
+        auto& settings = page->corePage()->settings();
+        if (settings.webGLOnWebGPUEnabled() && settings.webGPUEnabled())
+            return createWebGPUGraphicsContextGL(attributes, *page);
+    }
+#endif
+#if PLATFORM(GTK) || ENABLE(WPE_PLATFORM)
     WebProcess::singleton().initializePlatformDisplayIfNeeded();
     WebProcess::singleton().initializeVulkanIfNeeded();
 #endif
-#if ENABLE(GPU_PROCESS)
-    if (WebProcess::singleton().shouldUseRemoteRenderingForWebGL()) {
-        RefPtr page = m_page.get();
-        if (!page)
-            return nullptr;
-        return RemoteGraphicsContextGLProxy::create(attributes, page.releaseNonNull());
-    }
+#if ENABLE(GPU_PROCESS) && !PLATFORM(COCOA)
+    if (!WebProcess::singleton().shouldUseRemoteRenderingForWebGL())
+        return WebCore::createWebProcessGraphicsContextGL(attributes);
 #endif
+#if ENABLE(GPU_PROCESS)
+    RefPtr page = m_page.get();
+    if (!page)
+        return nullptr;
+    return RemoteGraphicsContextGLProxy::create(attributes, page.releaseNonNull());
+#else
     return WebCore::createWebProcessGraphicsContextGL(attributes);
+#endif
 }
 #endif
 
 #if HAVE(WEBGPU_IMPLEMENTATION)
-RefPtr<WebCore::WebGPU::GPU> WebChromeClient::createGPUForWebGPU() const
+RefPtr<WebCore::WebGPUIntegration> WebChromeClient::createGPUForWebGPU() const
 {
 #if ENABLE(GPU_PROCESS)
     RefPtr page = m_page.get();
     if (!page)
         return nullptr;
-    return RemoteGPUProxy::create(WebGPU::DowncastConvertToBackingContext::create(), ModelDowncastConvertToBackingContext::create(), page.releaseNonNull());
+    return RemoteGPUProxy::create(page.releaseNonNull());
 #else
-    return WebCore::WebGPU::create([](WebCore::WebGPU::WorkItem&& workItem) {
+    return WebCore::createWebGPUIntegration([](Function<void()>&& workItem) {
         callOnMainRunLoop(WTF::move(workItem));
     }, nullptr);
 #endif
@@ -1382,6 +1525,12 @@ void WebChromeClient::renderingUpdateFramesPerSecondChanged()
         drawingArea->renderingUpdateFramesPerSecondChanged();
 }
 
+void WebChromeClient::syncLocalFrameInfoToRemote()
+{
+    if (RefPtr page = m_page.get())
+        page->broadcastFrameGeometryUpdatesIfNeeded();
+}
+
 unsigned WebChromeClient::remoteImagesCountForTesting() const
 {
     RefPtr page = m_page.get();
@@ -1390,7 +1539,7 @@ unsigned WebChromeClient::remoteImagesCountForTesting() const
 
 void WebChromeClient::registerBlobPathForTesting(const String& path, CompletionHandler<void()>&& completionHandler)
 {
-    WebProcess::singleton().ensureNetworkProcessConnection().connection().sendWithAsyncReply(Messages::NetworkConnectionToWebProcess::RegisterBlobPathForTesting(path), WTF::move(completionHandler));
+    protect(WebProcess::singleton().ensureNetworkProcessConnection().connection())->sendWithAsyncReply(Messages::NetworkConnectionToWebProcess::RegisterBlobPathForTesting(path), WTF::move(completionHandler));
 }
 
 
@@ -1399,6 +1548,71 @@ void WebChromeClient::contentRuleListNotification(const URL& url, const ContentR
 #if ENABLE(CONTENT_EXTENSIONS)
     if (RefPtr page = m_page.get())
         page->send(Messages::WebPageProxy::ContentRuleListNotification(url, results));
+#endif
+}
+
+#if ENABLE(WK_WEB_EXTENSIONS) && ENABLE(CONTENT_EXTENSIONS) && PLATFORM(COCOA)
+static ResourceLoadInfo::Type toResourceLoadInfoType(OptionSet<WebCore::ContentExtensions::ResourceType> type)
+{
+    using WebCore::ContentExtensions::ResourceType;
+    if (type.containsAny({ ResourceType::TopDocument, ResourceType::ChildDocument }))
+        return ResourceLoadInfo::Type::Document;
+    if (type.contains(ResourceType::Image))
+        return ResourceLoadInfo::Type::Image;
+    if (type.contains(ResourceType::StyleSheet))
+        return ResourceLoadInfo::Type::Stylesheet;
+    if (type.contains(ResourceType::Script))
+        return ResourceLoadInfo::Type::Script;
+    if (type.contains(ResourceType::Font))
+        return ResourceLoadInfo::Type::Font;
+    if (type.contains(ResourceType::Media))
+        return ResourceLoadInfo::Type::Media;
+    if (type.contains(ResourceType::Ping))
+        return ResourceLoadInfo::Type::Ping;
+    if (type.contains(ResourceType::Fetch))
+        return ResourceLoadInfo::Type::Fetch;
+    if (type.contains(ResourceType::CSPReport))
+        return ResourceLoadInfo::Type::CSPReport;
+    return ResourceLoadInfo::Type::Other;
+}
+
+static std::optional<WebCore::FrameIdentifier> parentFrameIDForBlockedLoad(WebCore::FrameIdentifier frameID)
+{
+    RefPtr webFrame = WebFrame::webFrame(frameID);
+    RefPtr coreFrame = webFrame ? webFrame->coreLocalFrame() : nullptr;
+    if (!coreFrame)
+        return std::nullopt;
+    RefPtr ownerElement = coreFrame->ownerElement();
+    if (!ownerElement)
+        return std::nullopt;
+    RefPtr parentFrame = ownerElement->document().frame();
+    if (!parentFrame)
+        return std::nullopt;
+    return parentFrame->loader().frameID();
+}
+#endif
+
+void WebChromeClient::contentRuleListDidBlockLoad(const ContentRuleListBlockedLoadInfo& info)
+{
+#if ENABLE(WK_WEB_EXTENSIONS) && ENABLE(CONTENT_EXTENSIONS) && PLATFORM(COCOA)
+    RefPtr page = m_page.get();
+    if (!page)
+        return;
+
+    RefPtr extensionControllerProxy = page->webExtensionControllerProxy();
+    if (!extensionControllerProxy || !extensionControllerProxy->hasLoadedContexts())
+        return;
+
+    page->send(Messages::WebPageProxy::ContentRuleListDidBlockLoad(WebExtensionContentRuleListBlockedLoadInfo {
+        info.frameID,
+        parentFrameIDForBlockedLoad(info.frameID),
+        info.url,
+        info.httpMethod,
+        toResourceLoadInfoType(info.resourceType),
+        info.blockingContentRuleListIdentifiers
+    }));
+#else
+    UNUSED_PARAM(info);
 #endif
 }
 
@@ -1431,14 +1645,7 @@ RefPtr<WebCore::ScrollingCoordinator> WebChromeClient::createScrollingCoordinato
         return nullptr;
 
     ASSERT_UNUSED(corePage, page->corePage() == &corePage);
-#if ENABLE(TILED_CA_DRAWING_AREA)
-    switch (protect(page->drawingArea())->type()) {
-    case DrawingAreaType::TiledCoreAnimation:
-        return TiledCoreAnimationScrollingCoordinator::create(page.get());
-    case DrawingAreaType::RemoteLayerTree:
-        return RemoteScrollingCoordinator::create(page.get());
-    }
-#elif PLATFORM(COCOA)
+#if PLATFORM(COCOA)
     return RemoteScrollingCoordinator::create(page.get());
 #elif USE(COORDINATED_GRAPHICS)
     return ScrollingCoordinatorCoordinated::create(page.get());
@@ -1465,26 +1672,10 @@ void WebChromeClient::ensureScrollbarsController(Page& corePage, ScrollableArea&
     }
 
 #if PLATFORM(MAC)
-#if ENABLE(TILED_CA_DRAWING_AREA)
-    switch (protect(page->drawingArea())->type()) {
-    case DrawingAreaType::RemoteLayerTree: {
-        if (!area.usesCompositedScrolling() && (!currentScrollbarsController || is<RemoteScrollbarsController>(currentScrollbarsController)))
-            area.setScrollbarsController(ScrollbarsController::create(area));
-        else if (area.usesCompositedScrolling() && (!currentScrollbarsController || !is<RemoteScrollbarsController>(currentScrollbarsController)))
-            area.setScrollbarsController(makeUnique<RemoteScrollbarsController>(area, corePage.scrollingCoordinator()));
-        return;
-    }
-    default: {
-        if (!currentScrollbarsController)
-            area.setScrollbarsController(ScrollbarsController::create(area));
-    }
-    }
-#else
     if (!area.usesCompositedScrolling() && (!currentScrollbarsController || is<RemoteScrollbarsController>(currentScrollbarsController)))
         area.setScrollbarsController(ScrollbarsController::create(area));
     else if (area.usesCompositedScrolling() && (!currentScrollbarsController || !is<RemoteScrollbarsController>(currentScrollbarsController)))
         area.setScrollbarsController(makeUnique<RemoteScrollbarsController>(area, corePage.scrollingCoordinator()));
-#endif
 #elif USE(COORDINATED_GRAPHICS_ASYNC_SCROLLBAR)
     if (area.usesCompositedScrolling()) {
         if (!currentScrollbarsController || !is<ScrollbarsControllerCoordinated>(currentScrollbarsController))
@@ -1543,6 +1734,18 @@ void WebChromeClient::enterVideoFullscreenForVideoElement(HTMLVideoElement& vide
 #endif
     if (RefPtr page = m_page.get())
         protect(page->videoPresentationManager())->enterVideoFullscreenForVideoElement(videoElement, mode, standby);
+}
+
+void WebChromeClient::videoProjectionLayerChanged(HTMLVideoElement& videoElement, std::optional<WebCore::PlatformLayerIdentifier> layerID, bool rendererStopped)
+{
+    if (RefPtr page = m_page)
+        protect(page->videoPresentationManager())->videoProjectionLayerChanged(videoElement, layerID, rendererStopped);
+}
+
+void WebChromeClient::videoSpatialCameraChanged(HTMLVideoElement& videoElement, double yaw, double pitch, double fieldOfView)
+{
+    if (RefPtr page = m_page)
+        protect(page->videoPresentationManager())->videoSpatialCameraChanged(videoElement, yaw, pitch, fieldOfView);
 }
 
 void WebChromeClient::setPlayerIdentifierForVideoElement(HTMLVideoElement& videoElement)
@@ -1625,6 +1828,18 @@ bool WebChromeClient::supportsFullScreenForElement(const Element& element, bool 
 {
     RefPtr page = m_page.get();
     return page && protect(page->fullScreenManager())->supportsFullScreenForElement(element, withKeyboard);
+}
+
+void WebChromeClient::beginRequestFullscreen()
+{
+    if (RefPtr page = m_page)
+        protect(page->fullScreenManager())->beginRequestFullscreen();
+}
+
+void WebChromeClient::endRequestFullscreen()
+{
+    if (RefPtr page = m_page)
+        protect(page->fullScreenManager())->endRequestFullscreen();
 }
 
 void WebChromeClient::enterFullScreenForElement(Element& element, HTMLMediaElementEnums::VideoFullscreenMode mode, CompletionHandler<void(ExceptionOr<void>)>&& willEnterFullscreen, CompletionHandler<bool(bool)>&& didEnterFullscreen)
@@ -1731,7 +1946,7 @@ std::optional<ScrollbarOverlayStyle> WebChromeClient::preferredScrollbarOverlayS
 
 Color WebChromeClient::underlayColor() const
 {
-    auto* page = m_page.get();
+    RefPtr page = m_page;
     return page ? page->underlayColor() : Color();
 }
 
@@ -1741,17 +1956,9 @@ void WebChromeClient::themeColorChanged() const
         page->themeColorChanged();
 }
 
-void WebChromeClient::pageExtendedBackgroundColorDidChange() const
-{
-    if (auto* page = m_page.get())
-        page->pageExtendedBackgroundColorDidChange();
-}
-
-void WebChromeClient::sampledPageTopColorChanged() const
-{
-    if (auto* page = m_page.get())
-        page->sampledPageTopColorChanged();
-}
+#if __has_include(<WebKitAdditions/WebChromeClientAdditions.cpp>)
+#include <WebKitAdditions/WebChromeClientAdditions.cpp>
+#endif
 
 #if ENABLE(MODEL_ELEMENT_IMMERSIVE)
 void WebChromeClient::allowImmersiveElement(CompletionHandler<void(bool)>&& completion) const
@@ -1762,10 +1969,10 @@ void WebChromeClient::allowImmersiveElement(CompletionHandler<void(bool)>&& comp
         completion(false);
 }
 
-void WebChromeClient::presentImmersiveElement(const LayerHostingContextIdentifier contextID, CompletionHandler<void(bool)>&& completion) const
+void WebChromeClient::presentImmersiveElement(ImmersiveElement& element, CompletionHandler<void(bool)>&& completion) const
 {
     if (RefPtr page = m_page.get())
-        page->presentImmersiveElement(contextID, WTF::move(completion));
+        page->presentImmersiveElement(element, WTF::move(completion));
     else
         completion(false);
 }
@@ -1864,7 +2071,7 @@ void WebChromeClient::isAnyAnimationAllowedToPlayDidChange(bool anyAnimationCanP
 }
 #endif
 
-void WebChromeClient::resolveAccessibilityHitTestForTesting(FrameIdentifier frameID, const IntPoint& point, CompletionHandler<void(String)>&& callback)
+void WebChromeClient::resolveAccessibilityHitTestForTesting(FrameIdentifier frameID, const IntPoint& point, CompletionHandler<void(String&&)>&& callback)
 {
     if (RefPtr page = m_page.get())
         page->sendWithAsyncReply(Messages::WebPageProxy::ResolveAccessibilityHitTestForTesting(frameID, point), WTF::move(callback));
@@ -1887,6 +2094,12 @@ void WebChromeClient::continueAccessibilitySearchFromChildFrame(FrameIdentifier 
         page->sendWithAsyncReply(Messages::WebPageProxy::ContinueAccessibilitySearchFromChildFrame(childFrameID, criteria), WTF::move(callback));
     else
         callback({ });
+}
+
+void WebChromeClient::relayAccessibilitySelectedTextChangeToMainFrame(FrameIdentifier frameID, AXRemoteFrameSelectedTextChange&& change)
+{
+    if (RefPtr page = m_page)
+        page->send(Messages::WebPageProxy::RelayAccessibilitySelectedTextChangeToMainFrame(frameID, WTF::move(change)));
 }
 #endif
 
@@ -1947,16 +2160,16 @@ bool WebChromeClient::hasRelevantSelectionServices(bool isTextOnly) const
     return (isTextOnly && WebProcess::singleton().hasSelectionServices()) || WebProcess::singleton().hasRichContentServices();
 }
 
-void WebChromeClient::handleImageServiceClick(WebCore::FrameIdentifier frameID, const IntPoint& point, Image& image, HTMLImageElement& element)
+bool WebChromeClient::handleImageServiceClick(WebCore::FrameIdentifier frameID, const IntPoint& point, HTMLImageElement& element)
 {
-    if (RefPtr page = m_page.get())
-        page->handleImageServiceClick(frameID, point, image, element);
+    RefPtr page = m_page.get();
+    return page && page->handleImageServiceClick(frameID, point, element);
 }
 
-void WebChromeClient::handlePDFServiceClick(WebCore::FrameIdentifier frameID, const IntPoint& point, HTMLAttachmentElement& element)
+bool WebChromeClient::handlePDFServiceClick(WebCore::FrameIdentifier frameID, const IntPoint& point, HTMLAttachmentElement& element)
 {
-    if (RefPtr page = m_page.get())
-        page->handlePDFServiceClick(frameID, point, element);
+    RefPtr page = m_page.get();
+    return page && page->handlePDFServiceClick(frameID, point, element);
 }
 
 #endif
@@ -1965,6 +2178,12 @@ bool WebChromeClient::shouldDispatchFakeMouseMoveEvents() const
 {
     auto* page = m_page.get();
     return page && page->shouldDispatchFakeMouseMoveEvents();
+}
+
+void WebChromeClient::dispatchFakeMouseMoveEventInRemoteFrame(FrameIdentifier frameID, const DoublePoint& eventPoint, const DoublePoint& globalPoint)
+{
+    if (RefPtr page = m_page)
+        page->send(Messages::WebPageProxy::DispatchFakeMouseMoveEventInRemoteFrame(frameID, eventPoint, globalPoint));
 }
 
 RefPtr<API::Object> userDataFromJSONData(JSON::Value& value)
@@ -1984,14 +2203,14 @@ RefPtr<API::Object> userDataFromJSONData(JSON::Value& value)
         auto result = API::Dictionary::create();
         RefPtr jsonObject = value.asObject();
         for (auto [key, value] : *jsonObject)
-            result->add(key, userDataFromJSONData(value));
+            result->add(key.get(), userDataFromJSONData(protect(value)));
         return result;
     }
     case JSON::Value::Type::Array: {
         auto array = value.asArray();
         Vector<RefPtr<API::Object>> result;
         RefPtr jsonArray = value.asArray();
-        for (auto& item : *jsonArray)
+        for (Ref item : *jsonArray)
             result.append(userDataFromJSONData(item));
         return API::Array::create(WTF::move(result));
     }
@@ -2024,6 +2243,40 @@ void WebChromeClient::handleAutoFillButtonClick(HTMLInputElement& inputElement)
     page->send(Messages::WebPageProxy::HandleAutoFillButtonClick(UserData(WebProcess::singleton().transformObjectsToHandles(userData.get()).get())));
 }
 
+void WebChromeClient::didCompleteAutofill(HTMLInputElement& inputElement)
+{
+    if (!inputElement.hasEverBeenPasswordField() || inputElement.value()->isEmpty())
+        return;
+
+    RefPtr page = m_page;
+    if (!page)
+        return;
+
+    if (RefPtr frame = inputElement.document().frame())
+        page->didDetectPossibleLogin(*frame, LoginDetectionMethod::Autofill);
+}
+
+void WebChromeClient::didObserveFirstPartyUserGesture()
+{
+    RefPtr page = m_page.get();
+    if (!page)
+        return;
+
+    RefPtr corePage = page->corePage();
+    if (!corePage)
+        return;
+
+    auto site = Site { corePage->mainFrameURL() };
+    if (site.isEmpty())
+        return;
+
+    if (m_lastReportedFirstPartyUserGestureSite == site)
+        return;
+
+    m_lastReportedFirstPartyUserGestureSite = site;
+    protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebProcessProxy::DidObserveFirstPartyUserGesture(site), 0);
+}
+
 void WebChromeClient::inputElementDidResignStrongPasswordAppearance(HTMLInputElement& inputElement)
 {
     RefPtr page = m_page.get();
@@ -2052,18 +2305,13 @@ void WebChromeClient::removePlaybackTargetPickerClient(PlaybackTargetClientConte
         page->send(Messages::WebPageProxy::RemovePlaybackTargetPickerClient(contextId));
 }
 
-void WebChromeClient::showPlaybackTargetPicker(PlaybackTargetClientContextIdentifier contextId, const IntPoint& position, bool isVideo)
+void WebChromeClient::showPlaybackTargetPicker(PlaybackTargetClientContextIdentifier contextId, const IntPoint& positionInMainFrameView, bool isVideo)
 {
     RefPtr page = m_page.get();
     if (!page)
         return;
 
-    RefPtr frameView = page->localMainFrameView();
-    if (!frameView)
-        return;
-
-    FloatRect rect(frameView->contentsToRootView(frameView->windowToContents(position)), FloatSize());
-    page->send(Messages::WebPageProxy::ShowPlaybackTargetPicker(contextId, rect, isVideo));
+    page->send(Messages::WebPageProxy::ShowPlaybackTargetPicker(contextId, FloatRect(positionInMainFrameView, FloatSize()), isVideo));
 }
 
 void WebChromeClient::playbackTargetPickerClientStateDidChange(PlaybackTargetClientContextIdentifier contextId, MediaProducerMediaStateFlags state)
@@ -2088,6 +2336,15 @@ void WebChromeClient::mockMediaPlaybackTargetPickerDismissPopup()
 {
     if (RefPtr page = m_page.get())
         page->send(Messages::WebPageProxy::MockMediaPlaybackTargetPickerDismissPopup());
+}
+
+void WebChromeClient::mockMediaPlaybackTargetPickerRect(CompletionHandler<void(FloatRect)>&& completionHandler)
+{
+    RefPtr page = m_page.get();
+    if (!page)
+        return completionHandler({ });
+
+    page->sendWithAsyncReply(Messages::WebPageProxy::MockMediaPlaybackTargetPickerRect(), WTF::move(completionHandler));
 }
 #endif
 
@@ -2123,10 +2380,10 @@ void WebChromeClient::requestStorageAccess(RegistrableDomain&& subFrameDomain, R
         completionHandler({ });
 }
 
-void WebChromeClient::setLoginStatus(RegistrableDomain&& domain, IsLoggedIn loggedInStatus, CompletionHandler<void()>&& completionHandler)
+void WebChromeClient::setLoginStatus(LocalFrame& frame, RegistrableDomain&& domain, IsLoggedIn loggedInStatus, CompletionHandler<void()>&& completionHandler)
 {
     if (RefPtr page = m_page.get())
-        page->setLoginStatus(WTF::move(domain), loggedInStatus, WTF::move(completionHandler));
+        page->setLoginStatus(frame, WTF::move(domain), loggedInStatus, WTF::move(completionHandler));
     else
         completionHandler();
 }
@@ -2164,6 +2421,12 @@ IntDegrees WebChromeClient::deviceOrientation() const
     return 0;
 }
 #endif
+
+WebCore::DevicePostureType WebChromeClient::devicePostureType() const
+{
+    RefPtr page = m_page.get();
+    return page ? page->devicePostureType() : WebCore::DevicePostureType::Continuous;
+}
 
 void WebChromeClient::configureLoggingChannel(const String& channelName, WTFLogChannelState state, WTFLogLevel level)
 {
@@ -2242,10 +2505,10 @@ std::pair<URL, DidFilterLinkDecoration> WebChromeClient::applyLinkDecorationFilt
     return page->applyLinkDecorationFilteringWithResult(url, trigger);
 }
 
-URL WebChromeClient::allowedQueryParametersForAdvancedPrivacyProtections(const URL& url) const
+URL WebChromeClient::adjustedLinkComponentsParametersForAdvancedPrivacyProtections(const URL& url, const URL& navigationSourceURL) const
 {
     RefPtr page = m_page.get();
-    return page ? page->allowedQueryParametersForAdvancedPrivacyProtections(url) : URL();
+    return page ? page->adjustedLinkComponentsParametersForAdvancedPrivacyProtections(url, navigationSourceURL) : URL();
 }
 
 void WebChromeClient::didAddOrRemoveViewportConstrainedObjects()
@@ -2254,15 +2517,11 @@ void WebChromeClient::didAddOrRemoveViewportConstrainedObjects()
         page->didAddOrRemoveViewportConstrainedObjects();
 }
 
-#if ENABLE(TEXT_AUTOSIZING)
-
 void WebChromeClient::textAutosizingUsesIdempotentModeChanged()
 {
     if (RefPtr page = m_page.get())
         page->textAutosizingUsesIdempotentModeChanged();
 }
-
-#endif
 
 bool WebChromeClient::needsScrollGeometryUpdates() const
 {
@@ -2298,7 +2557,7 @@ void WebChromeClient::showMediaControlsContextMenu(FloatRect&& targetFrame, Vect
 void WebChromeClient::enumerateImmersiveXRDevices(CompletionHandler<void(const PlatformXR::DeviceList&)>&& completionHandler)
 {
     if (RefPtr page = m_page.get())
-        page->xrSystemProxy().enumerateImmersiveXRDevices(WTF::move(completionHandler));
+        protect(page->xrSystemProxy())->enumerateImmersiveXRDevices(WTF::move(completionHandler));
     else
         completionHandler({ });
 }
@@ -2306,7 +2565,7 @@ void WebChromeClient::enumerateImmersiveXRDevices(CompletionHandler<void(const P
 void WebChromeClient::requestPermissionOnXRSessionFeatures(const SecurityOriginData& origin, PlatformXR::SessionMode mode, const PlatformXR::Device::FeatureList& granted, const PlatformXR::Device::FeatureList& consentRequired, const PlatformXR::Device::FeatureList& consentOptional, const PlatformXR::Device::FeatureList& requiredFeaturesRequested, const PlatformXR::Device::FeatureList& optionalFeaturesRequested,  CompletionHandler<void(std::optional<PlatformXR::Device::FeatureList>&&)>&& completionHandler)
 {
     if (RefPtr page = m_page.get())
-        page->xrSystemProxy().requestPermissionOnSessionFeatures(origin, mode, granted, consentRequired, consentOptional, requiredFeaturesRequested, optionalFeaturesRequested, WTF::move(completionHandler));
+        protect(page->xrSystemProxy())->requestPermissionOnSessionFeatures(origin, mode, granted, consentRequired, consentOptional, requiredFeaturesRequested, optionalFeaturesRequested, WTF::move(completionHandler));
     else
         completionHandler(std::nullopt);
 }
@@ -2342,10 +2601,7 @@ void WebChromeClient::beginSystemPreview(const URL& url, const SecurityOriginDat
 
 bool WebChromeClient::isUsingUISideCompositing() const
 {
-#if ENABLE(TILED_CA_DRAWING_AREA)
-    RefPtr page = m_page.get();
-    return page && protect(page->drawingArea())->type() == DrawingAreaType::RemoteLayerTree;
-#elif PLATFORM(COCOA)
+#if PLATFORM(COCOA)
     return true;
 #else
     return false;
@@ -2415,7 +2671,7 @@ void WebChromeClient::addSourceTextAnimationForActiveWritingToolsSession(const W
         page->addSourceTextAnimationForActiveWritingToolsSession(sourceAnimationUUID, destinationAnimationUUID, finished, range, string, WTF::move(completionHandler));
 }
 
-void WebChromeClient::addDestinationTextAnimationForActiveWritingToolsSession(const WTF::UUID& sourceAnimationUUID, const WTF::UUID& destinationAnimationUUID, const std::optional<CharacterRange>& range, const String& string)
+void WebChromeClient::addDestinationTextAnimationForActiveWritingToolsSession(Markable<WTF::UUID> sourceAnimationUUID, Markable<WTF::UUID> destinationAnimationUUID, const std::optional<CharacterRange>& range, const String& string)
 {
     if (RefPtr page = m_page.get())
         page->addDestinationTextAnimationForActiveWritingToolsSession(sourceAnimationUUID, destinationAnimationUUID, range, string);
@@ -2431,6 +2687,18 @@ void WebChromeClient::clearAnimationsForActiveWritingToolsSession()
 {
     if (RefPtr page = m_page.get())
         page->clearAnimationsForActiveWritingToolsSession();
+}
+
+void WebChromeClient::showWritingToolsAffordance()
+{
+    if (RefPtr page = m_page.get())
+        page->showWritingToolsAffordance();
+}
+
+bool WebChromeClient::writingToolsAvailable() const
+{
+    RefPtr page = m_page.get();
+    return page && page->writingToolsAvailable();
 }
 
 #if ENABLE(WRITING_TOOLS_TEXT_EFFECTS)
@@ -2455,12 +2723,6 @@ void WebChromeClient::setIsInRedo(bool isInRedo)
         page->setIsInRedo(isInRedo);
 }
 
-void WebChromeClient::hasActiveNowPlayingSessionChanged(bool hasActiveNowPlayingSession)
-{
-    if (RefPtr page = m_page.get())
-        page->hasActiveNowPlayingSessionChanged(hasActiveNowPlayingSession);
-}
-
 #if ENABLE(GPU_PROCESS)
 void WebChromeClient::getImageBufferResourceLimitsForTesting(CompletionHandler<void(std::optional<ImageBufferResourceLimits>)>&& callback) const
 {
@@ -2474,6 +2736,11 @@ void WebChromeClient::getImageBufferResourceLimitsForTesting(CompletionHandler<v
 bool WebChromeClient::requiresScriptTrackingPrivacyProtections(const URL& url, const SecurityOrigin& topOrigin) const
 {
     return WebProcess::singleton().requiresScriptTrackingPrivacyProtections(url, topOrigin);
+}
+
+bool WebChromeClient::requiresScriptTrackingPrivacyProtections(const Vector<String>& cnameChain, const SecurityOrigin& topOrigin) const
+{
+    return WebProcess::singleton().requiresScriptTrackingPrivacyProtections(cnameChain, topOrigin);
 }
 
 HTMLFrameOwnerElement* WebChromeClient::frameOwnerElementForFrameID(FrameIdentifier frameID) const
@@ -2517,13 +2784,21 @@ void WebChromeClient::didDispatchClickEvent(const PlatformMouseEvent& event, Nod
         page->didDispatchClickEvent(event, node);
 }
 
+#if PLATFORM(COCOA)
+void WebChromeClient::mousePressWasNotHandledByPageOverlays(LocalFrame& frame, const PlatformMouseEvent& event)
+{
+    if (RefPtr page { m_page })
+        page->findController().mousePressWasNotHandledByPageOverlays(frame, event);
+}
+#endif
+
 void WebChromeClient::didProgrammaticallyClearTextFormControl(const HTMLTextFormControlElement& element)
 {
     if (RefPtr page = m_page.get())
         page->didProgrammaticallyClearTextFormControl(element);
 }
 
-#if ENABLE(DAMAGE_TRACKING)
+#if ENABLE(DAMAGE_TESTING)
 void WebChromeClient::resetDamageHistoryForTesting()
 {
     if (!m_page)
@@ -2540,6 +2815,17 @@ void WebChromeClient::foreachRegionInDamageHistoryForTesting(Function<void(const
 
     if (const RefPtr drawingArea = m_page->drawingArea())
         drawingArea->foreachRegionInDamageHistoryForTesting(WTF::move(callback));
+}
+
+bool WebChromeClient::hasPendingRenderingUpdatesForTesting() const
+{
+    if (!m_page)
+        return false;
+
+    if (const RefPtr drawingArea = m_page->drawingArea())
+        return drawingArea->hasPendingRenderingUpdatesForTesting();
+
+    return false;
 }
 #endif
 
@@ -2579,14 +2865,8 @@ void WebChromeClient::showCaptionDisplaySettings(HTMLMediaElement& element, cons
 void WebChromeClient::didFinishContentChangeObserving(WebCore::LocalFrame& frame, WebCore::ContentChange observedContentChange)
 {
     if (RefPtr page = m_page.get())
-        page->didFinishContentChangeObserving(frame.frameID(), observedContentChange);
+        page->didFinishContentChangeObserving(frame.rootFrame().frameID(), observedContentChange);
 }
 #endif
-
-void WebChromeClient::updateRemoteIntersectionObserversInOtherWebProcesses()
-{
-    if (RefPtr page = m_page.get())
-        page->send(Messages::WebPageProxy::UpdateRemoteIntersectionObserversInOtherWebProcesses());
-}
 
 } // namespace WebKit

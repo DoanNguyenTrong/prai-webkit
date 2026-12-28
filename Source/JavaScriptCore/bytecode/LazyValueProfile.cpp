@@ -34,18 +34,19 @@ namespace JSC {
 
 WTF_MAKE_STRUCT_TZONE_ALLOCATED_IMPL(CompressedLazyValueProfileHolder::LazyValueProfileHolder);
 
-void CompressedLazyValueProfileHolder::computeUpdatedPredictions(const ConcurrentJSLocker& locker, CodeBlock* codeBlock)
+void CompressedLazyValueProfileHolder::computeUpdatedPredictions(CodeBlock* codeBlock)
 {
     if (!m_data)
         return;
 
-    for (auto& profile : m_data->operandValueProfiles)
-        profile.computeUpdatedPrediction(locker);
+    m_data->operandValueProfiles.forEachConcurrently([](auto& profile) {
+        profile.computeUpdatedPrediction();
+    });
 
-    for (auto& pair : m_data->speculationFailureValueProfileBuckets) {
+    m_data->speculationFailureValueProfileBuckets.forEachConcurrently([&](auto& pair) {
         ValueProfile& profile = codeBlock->valueProfileForBytecodeIndex(pair.first);
-        profile.computeUpdatedPredictionForExtraValue(locker, pair.second);
-    }
+        profile.computeUpdatedPredictionForExtraValue(pair.second);
+    });
 }
 
 void CompressedLazyValueProfileHolder::initializeData()
@@ -92,13 +93,13 @@ JSValue* CompressedLazyValueProfileHolder::addSpeculationFailureValueProfile(Byt
     return &m_data->speculationFailureValueProfileBuckets.last().second;
 }
 
-UncheckedKeyHashMap<BytecodeIndex, JSValue*> CompressedLazyValueProfileHolder::speculationFailureValueProfileBucketsMap()
+HashMap<BytecodeIndex, JSValue*> CompressedLazyValueProfileHolder::speculationFailureValueProfileBucketsMap()
 {
-    UncheckedKeyHashMap<BytecodeIndex, JSValue*> result;
+    HashMap<BytecodeIndex, JSValue*> result;
     if (m_data) {
-        result.reserveInitialCapacity(m_data->speculationFailureValueProfileBuckets.size());
-        for (auto& pair : m_data->speculationFailureValueProfileBuckets)
+        m_data->speculationFailureValueProfileBuckets.forEachConcurrently([&](auto& pair) {
             result.add(pair.first, &pair.second);
+        });
     }
 
     return result;
@@ -111,8 +112,9 @@ void LazyOperandValueProfileParser::initialize(CompressedLazyValueProfileHolder&
     if (!holder.m_data)
         return;
 
-    for (auto& profile : holder.m_data->operandValueProfiles)
+    holder.m_data->operandValueProfiles.forEachConcurrently([&](auto& profile) {
         m_map.add(profile.key(), &profile);
+    });
 }
 
 LazyOperandValueProfile* LazyOperandValueProfileParser::getIfPresent(const LazyOperandValueProfileKey& key) const
@@ -125,13 +127,13 @@ LazyOperandValueProfile* LazyOperandValueProfileParser::getIfPresent(const LazyO
     return iter->value;
 }
 
-SpeculatedType LazyOperandValueProfileParser::prediction(const ConcurrentJSLocker& locker, const LazyOperandValueProfileKey& key) const
+SpeculatedType LazyOperandValueProfileParser::prediction(const LazyOperandValueProfileKey& key) const
 {
     LazyOperandValueProfile* profile = getIfPresent(key);
     if (!profile)
         return SpecNone;
 
-    return profile->computeUpdatedPrediction(locker);
+    return profile->computeUpdatedPrediction();
 }
 
 } // namespace JSC

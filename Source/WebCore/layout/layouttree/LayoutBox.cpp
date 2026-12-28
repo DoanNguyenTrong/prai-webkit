@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2018-2024 Apple Inc. All rights reserved.
+ * Copyright (C) 2018-2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -31,68 +31,56 @@
 #include "LayoutContainingBlockChainIterator.h"
 #include "LayoutElementBox.h"
 #include "LayoutInitialContainingBlock.h"
-#include "LayoutPhase.h"
+#include "LayoutInlineTextBox.h"
 #include "LayoutShape.h"
 #include "LayoutState.h"
-#include "RenderObject.h"
+#include "RenderElementInlines.h"
+#include "StyleComputedStyle+ConstructionInlines.h"
 #include "StyleComputedStyle+GettersInlines.h"
 #include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
-WTF_MAKE_TZONE_ALLOCATED_IMPL(Box);
 WTF_MAKE_TZONE_ALLOCATED_IMPL(Box::BoxRareData);
 
-
-Box::Box(ElementAttributes&& elementAttributes, Style::ComputedStyle&& style, std::unique_ptr<Style::ComputedStyle>&& firstLineStyle, EnumSet<BaseTypeFlag> baseTypeFlags)
+Box::Box(UniqueRef<Style::ComputedStyle>&& style, ElementAttributes elementAttributes, EnumSet<BaseTypeFlag> baseTypeFlags)
     : m_nodeType(elementAttributes.nodeType)
-    , m_isAnonymous(static_cast<bool>(elementAttributes.isAnonymous))
+    , m_isAnonymous(elementAttributes.isAnonymous == IsAnonymous::Yes)
     , m_baseTypeFlags(baseTypeFlags.toRaw())
-    , m_style(WTF::move(style))
+    , m_formControlKind(std::to_underlying(elementAttributes.formControlKind))
+    , m_style(WTF::move(style.get()))
 {
-    if (firstLineStyle)
-        ensureRareData().firstLineStyle = WTF::move(firstLineStyle);
+}
+
+Box::Box(const Style::ComputedStyle& style, ElementAttributes elementAttributes, EnumSet<BaseTypeFlag> baseTypeFlags)
+    : m_nodeType(elementAttributes.nodeType)
+    , m_isAnonymous(elementAttributes.isAnonymous == IsAnonymous::Yes)
+    , m_baseTypeFlags(baseTypeFlags.toRaw())
+    , m_formControlKind(std::to_underlying(elementAttributes.formControlKind))
+    , m_style(style, Style::ComputedStyle::Clone)
+{
 }
 
 Box::~Box()
 {
     if (m_hasRareData) [[unlikely]]
-        removeRareData();
-    if (m_renderer)
-        m_renderer->clearLayoutBox();
+        removeBoxRareData();
 }
 
-UniqueRef<Box> Box::removeFromParent()
+void Box::clearFormattingContextData()
 {
-    auto& nextOrFirst = m_previousSibling ? m_previousSibling->m_nextSibling : m_parent->m_firstChild;
-    auto& previousOrLast = m_nextSibling ? m_nextSibling->m_previousSibling : m_parent->m_lastChild;
-
-    ASSERT(nextOrFirst.get() == this);
-    ASSERT(previousOrLast.get() == this);
-
-    auto ownedSelf = std::exchange(nextOrFirst, std::exchange(m_nextSibling, nullptr));
-
-    previousOrLast = std::exchange(m_previousSibling, nullptr);
-    m_parent = nullptr;
-
-    return makeUniqueRefFromNonNullUniquePtr(WTF::move(ownedSelf));
-}
-
-void Box::updateStyle(Style::ComputedStyle&& newStyle, std::unique_ptr<Style::ComputedStyle>&& newFirstLineStyle)
-{
-    m_style = WTF::move(newStyle);
-    if (newFirstLineStyle)
-        ensureRareData().firstLineStyle = WTF::move(newFirstLineStyle);
-    else if (hasRareData())
-        rareData().firstLineStyle = { };
+    if (hasBoxRareData())
+        removeBoxRareData();
+    m_isAnonymousTextIndentCandidateForIntegration = false;
+#if ASSERT_ENABLED
+    m_primaryLayoutState = nullptr;
+#endif
+    m_cachedGeometryForPrimaryLayoutState = nullptr;
 }
 
 bool Box::establishesFormattingContext() const
 {
-    // We need the final tree structure to tell whether a box establishes a certain formatting context. 
-    ASSERT(!Phase::isInTreeBuilding());
     return establishesInlineFormattingContext()
         || establishesBlockFormattingContext()
         || establishesTableFormattingContext()
@@ -108,9 +96,6 @@ bool Box::establishesBlockFormattingContext() const
 
     // ICB always creates a new (inital) block formatting context.
     if (is<InitialContainingBlock>(*this))
-        return true;
-
-    if (isTableWrapperBox())
         return true;
 
     // A block box that establishes an independent formatting context establishes a new block formatting context for its contents.
@@ -180,22 +165,22 @@ bool Box::establishesIndependentFormattingContext() const
 
 bool Box::isRelativelyPositioned() const
 {
-    return m_style.position() == PositionType::Relative;
+    return m_style.position() == Style::PositionType::Relative;
 }
 
 bool Box::isStickyPositioned() const
 {
-    return m_style.position() == PositionType::Sticky;
+    return m_style.position() == Style::PositionType::Sticky;
 }
 
 bool Box::isAbsolutelyPositioned() const
 {
-    return m_style.position() == PositionType::Absolute || isFixedPositioned(); 
+    return isAbsoluteOrSpatialAbsolute(m_style.position()) || isFixedPositioned();
 }
 
 bool Box::isFixedPositioned() const
 {
-    return m_style.position() == PositionType::Fixed;
+    return m_style.position() == Style::PositionType::Fixed;
 }
 
 bool Box::isFloatingPositioned() const
@@ -203,11 +188,15 @@ bool Box::isFloatingPositioned() const
     // FIXME: Rendering code caches values like this. (style="position: absolute; float: left")
     if (isOutOfFlowPositioned())
         return false;
+    if (isInlineBox())
+        return false;
     return m_style.floating() != Float::None;
 }
 
 bool Box::hasFloatClear() const
 {
+    if (isWordBreakOpportunity())
+        return false;
     return m_style.clear() != Clear::None && (isBlockLevelBox() || isLineBreakBox());
 }
 
@@ -221,7 +210,10 @@ bool Box::isFloatAvoider() const
 
 bool Box::isInlineBlockBox() const
 {
-    return m_style.display() == Style::DisplayType::InlineFlowRoot;
+    auto display = m_style.display();
+    if (display == Style::DisplayType::InlineFlowRoot)
+        return true;
+    return display == Style::DisplayType::InlineFlow && is<ElementBox>(*this) && !isInlineBox() && !isReplacedBox();
 }
 
 bool Box::isInlineTableBox() const
@@ -229,10 +221,21 @@ bool Box::isInlineTableBox() const
     return m_style.display() == Style::DisplayType::InlineTable;
 }
 
+NODELETE static bool isInsideTable(const Box& box)
+{
+    auto& parent = box.parent();
+    return parent.isTableBox() || parent.style().display().isInternalTableBox();
+}
+
 bool Box::isBlockLevelBox() const
 {
+    if (isInlineBox())
+        return false;
+
     // Block level elements generate block level boxes.
     auto display = m_style.display();
+    if (display.isInternalTableBox() || display == Style::DisplayType::TableCaption)
+        return !isInsideTable(*this);
     return display == Style::DisplayType::BlockFlow
         || display == Style::DisplayType::BlockFlowRoot
         || display == Style::DisplayType::BlockTable
@@ -251,6 +254,9 @@ bool Box::isBlockBox() const
 
 bool Box::isInlineLevelBox() const
 {
+    if (isInlineBox())
+        return true;
+
     // Inline level elements generate inline level boxes.
     auto display = m_style.display();
     return is<ElementBox>(*this) &&
@@ -269,12 +275,7 @@ bool Box::isInlineLevelBox() const
 bool Box::isInlineBox() const
 {
     // An inline box is one that is both inline-level and whose contents participate in its containing inline formatting context.
-    // A non-replaced element with a 'display' value of 'inline' generates an inline box.
-    auto display = m_style.display();
-    return is<ElementBox>(*this) &&
-          (display == Style::DisplayType::InlineFlow
-        || display == Style::DisplayType::InlineRuby
-        || display == Style::DisplayType::RubyBase) && !isReplacedBox();
+    return m_nodeType == NodeType::InlineBox || isLineBreakBox();
 }
 
 bool Box::isAtomicInlineBox() const
@@ -297,11 +298,15 @@ bool Box::isGridItem() const
 
 bool Box::isBlockContainer() const
 {
+    if (isInlineBox())
+        return false;
+
     auto display = m_style.display();
     return display == Style::DisplayType::BlockFlow
         || display == Style::DisplayType::BlockFlowRoot
         || display == Style::DisplayType::BlockFlowListItem
         || display == Style::DisplayType::BlockRuby
+        || display == Style::DisplayType::InlineFlowRoot
         || isTableCell()
         || isTableCaption(); // TODO && !replaced element
 }
@@ -325,7 +330,7 @@ bool Box::isLayoutContainmentBox() const
 
 bool Box::isRubyAnnotationBox() const
 {
-    return m_style.display() == Style::DisplayType::RubyText;
+    return m_style.display() == Style::DisplayType::RubyText && parent().isRuby();
 }
 
 bool Box::isInterlinearRubyAnnotationBox() const
@@ -335,8 +340,7 @@ bool Box::isInterlinearRubyAnnotationBox() const
 
 bool Box::isInternalRubyBox() const
 {
-    return m_style.display() == Style::DisplayType::RubyBase
-        || m_style.display() == Style::DisplayType::RubyText;
+    return isRubyBase() || isRubyAnnotationBox();
 }
 
 bool Box::isSizeContainmentBox() const
@@ -371,7 +375,7 @@ bool Box::isInternalTableBox() const
 
 bool Box::isRubyBase() const
 {
-    return style().display() == Style::DisplayType::RubyBase;
+    return style().display() == Style::DisplayType::RubyBase && parent().isRuby();
 }
 
 const Box* Box::nextInFlowSibling() const
@@ -456,34 +460,7 @@ bool Box::isInFormattingContextEstablishedBy(const ElementBox& formattingContext
 
 bool Box::isOverflowVisible() const
 {
-    auto isOverflowVisible = m_style.overflowX() == Overflow::Visible || m_style.overflowY() == Overflow::Visible;
-    // UAs must apply the 'overflow' property set on the root element to the viewport. When the root element is an HTML "HTML" element
-    // or an XHTML "html" element, and that element has an HTML "BODY" element or an XHTML "body" element as a child,
-    // user agents must instead apply the 'overflow' property from the first such child element to the viewport,
-    // if the value on the root element is 'visible'. The 'visible' value when used for the viewport must be interpreted as 'auto'.
-    // The element from which the value is propagated must have a used value for 'overflow' of 'visible'.
-    if (isBodyBox()) {
-        auto& documentBox = parent();
-        if (!documentBox.isDocumentBox())
-            return isOverflowVisible;
-        if (!documentBox.isOverflowVisible())
-            return isOverflowVisible;
-        return true;
-    }
-    if (is<InitialContainingBlock>(*this)) {
-        auto* documentBox = downcast<ElementBox>(*this).firstChild();
-        if (!documentBox || !documentBox->isDocumentBox())
-            return isOverflowVisible;
-        auto* elementBox = dynamicDowncast<ElementBox>(*documentBox);
-        if (!elementBox)
-            return isOverflowVisible;
-        auto* bodyBox = elementBox->firstChild();
-        if (!bodyBox || !bodyBox->isBodyBox())
-            return isOverflowVisible;
-        auto& bodyBoxStyle = bodyBox->style();
-        return bodyBoxStyle.overflowX() == Overflow::Visible || bodyBoxStyle.overflowY() == Overflow::Visible;
-    }
-    return isOverflowVisible;
+    return m_style.overflowX() == Overflow::Visible || m_style.overflowY() == Overflow::Visible;
 }
 
 bool Box::isPaddingApplicable() const
@@ -506,96 +483,114 @@ bool Box::isPaddingApplicable() const
         && !isTableColumn();
 }
 
-void Box::setRowSpan(size_t rowSpan)
-{
-    ensureRareData().tableCellSpan.row = rowSpan;
-}
-
-void Box::setColumnSpan(size_t columnSpan)
-{
-    ensureRareData().tableCellSpan.column = columnSpan;
-}
-
-size_t Box::rowSpan() const
-{
-    if (!hasRareData())
-        return 1;
-    return rareData().tableCellSpan.row;
-}
-
-size_t Box::columnSpan() const
-{
-    if (!hasRareData())
-        return 1;
-    return rareData().tableCellSpan.column;
-}
-
-void Box::setColumnWidth(LayoutUnit columnWidth)
-{
-    ensureRareData().columnWidth = columnWidth;
-}
-
-std::optional<LayoutUnit> Box::columnWidth() const
-{
-    if (!hasRareData())
-        return { };
-    return rareData().columnWidth;
-}
-
 const LayoutShape* Box::shape() const
 {
-    if (!hasRareData())
+    if (!hasBoxRareData())
         return nullptr;
-    return rareData().shape.get();
+    return boxRareData().shape.get();
 }
 
 void Box::setShape(RefPtr<const LayoutShape> shape)
 {
-    ensureRareData().shape = WTF::move(shape);
+    ensureBoxRareData().shape = WTF::move(shape);
 }
 
 const ElementBox* Box::associatedRubyAnnotationBox() const
 {
-    if (style().display() != Style::DisplayType::RubyBase)
+    if (isLineBreakBox() || style().display() != Style::DisplayType::RubyBase)
         return nullptr;
 
     auto* next = nextSibling();
-    if (!next || next->style().display() != Style::DisplayType::RubyText)
+    if (!next || next->isLineBreakBox() || next->style().display() != Style::DisplayType::RubyText)
         return nullptr;
 
     return dynamicDowncast<ElementBox>(next);
 }
 
-Box::RareDataMap& Box::rareDataMap()
+Box::BoxRareDataMap& Box::boxRareDataMap()
 {
-    static NeverDestroyed<RareDataMap> map;
+    static NeverDestroyed<BoxRareDataMap> map;
     return map;
 }
 
-const Box::BoxRareData& Box::rareData() const
+// The analyzer cannot verify that HashMap::get() does not destroy anything; a lookup never does.
+SUPPRESS_NODELETE const Box::BoxRareData& Box::boxRareData() const
 {
-    ASSERT(hasRareData());
-    return *rareDataMap().get(this);
+    ASSERT(hasBoxRareData());
+    return *boxRareDataMap().get(this);
 }
 
-Box::BoxRareData& Box::rareData()
+Box::BoxRareData& Box::boxRareData()
 {
-    ASSERT(hasRareData());
-    return *rareDataMap().get(this);
+    ASSERT(hasBoxRareData());
+    return *boxRareDataMap().get(this);
 }
 
-Box::BoxRareData& Box::ensureRareData()
+Box::BoxRareData& Box::ensureBoxRareData()
 {
     setHasRareData(true);
-    return *rareDataMap().ensure(this, [] { return makeUnique<BoxRareData>(); }).iterator->value;
+    return *boxRareDataMap().ensure(this, [] {
+        return makeUnique<BoxRareData>();
+    }).iterator->value;
 }
 
-void Box::removeRareData()
+void Box::removeBoxRareData()
 {
-    rareDataMap().remove(this);
+    boxRareDataMap().remove(this);
     setHasRareData(false);
 }
 
-}
+const ElementBox& containingBlock(const Box& layoutBox)
+{
+    // If we ever end up here with the ICB, we must be doing something not-so-great.
+    RELEASE_ASSERT(!is<InitialContainingBlock>(layoutBox));
+    // The containing block in which the root element lives is a rectangle called the initial containing block.
+    // For other elements, if the element's position is 'relative' or 'static', the containing block is formed by the
+    // content edge of the nearest block container ancestor box or which establishes a formatting context.
+    // If the element has 'position: fixed', the containing block is established by the viewport
+    // If the element has 'position: absolute', the containing block is established by the nearest ancestor with a
+    // 'position' of 'absolute', 'relative' or 'fixed'.
+    if (!layoutBox.isPositioned() || layoutBox.isInFlowPositioned()) {
+        SUPPRESS_UNCHECKED_LOCAL auto* ancestor = &layoutBox.parent();
+        for (; !is<InitialContainingBlock>(*ancestor); ancestor = &ancestor->parent()) {
+            if (ancestor->isContainingBlockForInFlow())
+                return *ancestor;
+        }
+        return *ancestor;
+    }
+
+    if (layoutBox.isFixedPositioned()) {
+        SUPPRESS_UNCHECKED_LOCAL auto* ancestor = &layoutBox.parent();
+        for (; !is<InitialContainingBlock>(*ancestor); ancestor = &ancestor->parent()) {
+            if (ancestor->isContainingBlockForFixedPosition())
+                return *ancestor;
+        }
+        return *ancestor;
+    }
+
+    if (layoutBox.isOutOfFlowPositioned()) {
+        SUPPRESS_UNCHECKED_LOCAL auto* ancestor = &layoutBox.parent();
+        for (; !is<InitialContainingBlock>(*ancestor); ancestor = &ancestor->parent()) {
+            if (ancestor->isContainingBlockForOutOfFlowPosition())
+                return *ancestor;
+        }
+        return *ancestor;
+    }
+
+    ASSERT_NOT_REACHED();
+    return layoutBox.parent();
 }
 
+const Style::ComputedStyle& Box::firstLineStyleSlowCase() const
+{
+    ASSERT(!isInitialContainingBlock());
+    SUPPRESS_UNCHECKED_LOCAL auto& renderer = RenderObject::fromLayoutBox(*this);
+    if (!isInlineTextBox())
+        return uncheckedDowncast<RenderElement>(renderer).firstLineStyle();
+    SUPPRESS_UNCHECKED_LOCAL auto* parent = renderer.parent();
+    ASSERT(parent);
+    auto& parentFirstLineStyle = parent->firstLineStyle();
+    return &parentFirstLineStyle == &parent->style() ? m_style : parentFirstLineStyle;
+}
+
+}

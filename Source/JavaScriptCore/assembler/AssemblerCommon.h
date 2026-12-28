@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2012-2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2012-2023, 2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -38,10 +38,13 @@ enum class RepatchingFlag : uint8_t {
     Atomic = 1 << 0,
     Memcpy = 1 << 1, // or JITMemcpy
     Flush = 1 << 2,
+    // The caller holds a JITWriteScope, so JIT memory is already writable from this thread.
+    Writable = 1 << 3,
 };
 
 using RepatchingInfo = WTF::ConstexprOptionSet<RepatchingFlag>;
 constexpr RepatchingInfo jitMemcpyRepatch = RepatchingInfo { };
+constexpr RepatchingInfo jitMemcpyRepatchWritable = RepatchingInfo { RepatchingFlag::Writable };
 constexpr RepatchingInfo jitMemcpyRepatchAtomic = RepatchingInfo { RepatchingFlag::Atomic };
 constexpr RepatchingInfo jitMemcpyRepatchFlush = RepatchingInfo { RepatchingFlag::Flush };
 constexpr RepatchingInfo memcpyRepatchFlush = RepatchingInfo { RepatchingFlag::Memcpy, RepatchingFlag::Flush };
@@ -57,9 +60,11 @@ ALWAYS_INLINE constexpr RepatchingInfo noFlush(RepatchingInfo i)
 template<size_t bits, typename Type>
 ALWAYS_INLINE constexpr bool isInt(Type t)
 {
+    static_assert(std::is_signed_v<Type>);
     constexpr size_t shift = sizeof(Type) * CHAR_BIT - bits;
     static_assert(sizeof(Type) * CHAR_BIT > shift, "shift is larger than the size of the value");
-    return ((t << shift) >> shift) == t;
+    using UnsignedType = std::make_unsigned_t<Type>;
+    return (static_cast<Type>(static_cast<UnsignedType>(t) << shift) >> shift) == t;
 }
 
 ALWAYS_INLINE bool isInt9(int32_t value)
@@ -68,9 +73,10 @@ ALWAYS_INLINE bool isInt9(int32_t value)
 }
 
 template<typename Type>
-ALWAYS_INLINE bool isUInt12(Type value)
+ALWAYS_INLINE constexpr bool isUInt12(Type value)
 {
-    return !(value & ~static_cast<Type>(0xfff));
+    using Promoted = std::common_type_t<Type, int>;
+    return !(static_cast<Promoted>(value) & ~static_cast<Promoted>(0xfff));
 }
 
 template<int datasize>
@@ -178,6 +184,7 @@ public:
 
     bool is64bit() const
     {
+        ASSERT(isValid());
         return m_value & (1 << 12);
     }
 
@@ -660,41 +667,26 @@ private:
     uint8_t m_rightShift { 0 };
 };
 
-ALWAYS_INLINE bool isValidARMThumb2Immediate(int64_t value)
-{
-    if (value < 0)
-        return false;
-    if (value > UINT32_MAX)
-        return false;
-    if (value < 256)
-        return true;
-    // If it can be expressed as an 8-bit number, left sifted by a constant
-    const int64_t mask = (value ^ (value & (value - 1))) * 0xff;
-    if ((value & mask) == value)
-        return true;
-    // FIXME: there are a few more valid forms, see section 4.2 in the Thumb-2 Supplement
-    return false;
-}
-
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 ALWAYS_INLINE void* memcpyAtomic(void* dst, const void* src, size_t n)
 {
-    // This produces a much nicer error message for unaligned accesses.
-    if constexpr (is32Bit())
-        RELEASE_ASSERT(!(reinterpret_cast<uintptr_t>(dst) & static_cast<uintptr_t>(n - 1)));
+    // Note: The `opaque` here matters because the compiler can backwards propagate the alignment from the
+    // cast when n is constant. e.g. if `n == 4`, we cast `dst` to `uint32_t*`, so Clang can assume it's
+    // already 4 byte aligned and remove the check.
+    ASSERT(isPowerOfTwo(n) && WTF::isAligned(WTF::opaque(dst), n));
     switch (n) {
     case 1:
-        WTF::atomicStore(std::bit_cast<uint8_t*>(dst), *std::bit_cast<const uint8_t*>(src), std::memory_order_relaxed);
+        WTF::atomicStore<MemoryOrder::Relaxed>(std::bit_cast<uint8_t*>(dst), *std::bit_cast<const uint8_t*>(src));
         return dst;
     case 2:
-        WTF::atomicStore(std::bit_cast<uint16_t*>(dst), *std::bit_cast<const uint16_t*>(src), std::memory_order_relaxed);
+        WTF::atomicStore<MemoryOrder::Relaxed>(std::bit_cast<uint16_t*>(dst), *std::bit_cast<const uint16_t*>(src));
         return dst;
     case 4:
-        WTF::atomicStore(std::bit_cast<uint32_t*>(dst), *std::bit_cast<const uint32_t*>(src), std::memory_order_relaxed);
+        WTF::atomicStore<MemoryOrder::Relaxed>(std::bit_cast<uint32_t*>(dst), *std::bit_cast<const uint32_t*>(src));
         return dst;
     case 8:
-        WTF::atomicStore(std::bit_cast<uint64_t*>(dst), *std::bit_cast<const uint64_t*>(src), std::memory_order_relaxed);
+        WTF::atomicStore<MemoryOrder::Relaxed>(std::bit_cast<uint64_t*>(dst), *std::bit_cast<const uint64_t*>(src));
         return dst;
     default:
         break;
@@ -719,7 +711,7 @@ ALWAYS_INLINE void* memcpyTearing(void* dst, const void* src, size_t n)
 
 static ALWAYS_INLINE void* memcpyAtomicIfPossible(void* dst, const void* src, size_t n)
 {
-    if (isPowerOfTwo(n) && n <= sizeof(CPURegister))
+    if (isPowerOfTwo(n) && n <= sizeof(CPURegister) && WTF::isAligned(dst, n))
         return memcpyAtomic(dst, src, n);
     return memcpyTearing(dst, src, n);
 }
@@ -731,12 +723,6 @@ template<RepatchingInfo repatch>
 ALWAYS_INLINE void* machineCodeCopy(void* dst, const void* src, size_t n)
 {
     static_assert(!(*repatch).contains(RepatchingFlag::Flush));
-    if constexpr (is32Bit()) {
-        // Avoid unaligned accesses.
-        if (WTF::isAligned(dst, n))
-            return memcpyAtomicIfPossible(dst, src, n);
-        return memcpyTearing(dst, src, n);
-    }
     if constexpr ((*repatch).contains(RepatchingFlag::Memcpy) && (*repatch).contains(RepatchingFlag::Atomic))
         return memcpyAtomic(dst, src, n);
     else if constexpr ((*repatch).contains(RepatchingFlag::Memcpy))

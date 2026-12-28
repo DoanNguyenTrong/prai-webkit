@@ -17,17 +17,24 @@
  * Boston, MA 02110-1301, USA.
  */
 
-#ifndef FontMetrics_h
-#define FontMetrics_h
+#pragma once
 
 #include <WebCore/FontBaseline.h>
+#include <wtf/CheckedRef.h>
 #include <wtf/Markable.h>
 #include <wtf/MathExtras.h>
+#include <wtf/Noncopyable.h>
+#include <wtf/TZoneMalloc.h>
 
 namespace WebCore {
 
-class FontMetrics {
+class FontMetrics : public CanMakeCheckedPtr<FontMetrics> {
+    WTF_MAKE_TZONE_ALLOCATED(FontMetrics);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(FontMetrics);
+    WTF_MAKE_NONCOPYABLE(FontMetrics);
 public:
+    FontMetrics() = default;
+
     static constexpr unsigned defaultUnitsPerEm = 1000;
 
     unsigned unitsPerEm() const { return m_unitsPerEm; }
@@ -176,5 +183,3 @@ static inline float scaleEmToUnits(float x, unsigned unitsPerEm)
 }
 
 } // namespace WebCore
-
-#endif // FontMetrics_h

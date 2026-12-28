@@ -28,7 +28,7 @@
 
 #include <JavaScriptCore/CachedCallInlines.h>
 #include <JavaScriptCore/IterationModeMetadata.h>
-#include <JavaScriptCore/JSArrayIterator.h>
+#include <JavaScriptCore/JSArrayIteratorInlines.h>
 #include <JavaScriptCore/JSCJSValue.h>
 #include <JavaScriptCore/JSGlobalObjectInlines.h>
 #include <JavaScriptCore/JSMapInlines.h>
@@ -65,9 +65,10 @@ JS_EXPORT_PRIVATE JSObject* createIteratorResultObject(JSGlobalObject*, JSValue,
 
 Structure* createIteratorResultObjectStructure(VM&, JSGlobalObject&);
 
-JS_EXPORT_PRIVATE JSValue iteratorMethod(JSGlobalObject*, JSObject*);
+// https://tc39.es/ecma262/multipage/abstract-operations.html#sec-getiterator, SYNC kind
 JS_EXPORT_PRIVATE IterationRecord iteratorForIterable(JSGlobalObject*, JSObject*, JSValue iteratorMethod);
 JS_EXPORT_PRIVATE IterationRecord iteratorForIterable(JSGlobalObject*, JSValue iterable);
+
 JS_EXPORT_PRIVATE IterationRecord iteratorDirect(JSGlobalObject*, JSValue);
 IterationRecord getAsyncIterator(JSGlobalObject&, JSValue);
 JS_EXPORT_PRIVATE IterationRecord getAsyncIteratorExported(JSGlobalObject&, JSValue);
@@ -98,6 +99,17 @@ JS_EXPORT_PRIVATE ASCIILiteral getIteratorErrorMessage(IterableValidationResult,
 JS_EXPORT_PRIVATE IterationMode getIterationMode(JSValue iterable);
 JS_EXPORT_PRIVATE IterationMode getIterationMode(VM&, JSGlobalObject*, JSValue iterable, JSValue symbolIterator);
 
+ALWAYS_INLINE bool iteratorNextFastArray(JSGlobalObject* globalObject, JSArray* array, JSValue& indexValue, JSValue& value)
+{
+    int64_t index = indexValue.asAnyInt();
+    auto indexToLoad = JSArrayIterator::nextWithAdvance(array, index);
+    indexValue = jsNumber(index);
+    if (!indexToLoad)
+        return false;
+
+    value = array->getIndex(globalObject, *indexToLoad);
+    return true;
+}
 
 static ALWAYS_INLINE void forEachInMapStorage(VM& vm, JSGlobalObject* globalObject, JSCell* storageCell, JSMap::Helper::Entry startEntry, IterationKind iterationKind, NOESCAPE const auto& callback, NOESCAPE const auto& callbackExceptionHandler)
 {
@@ -208,13 +220,16 @@ static ALWAYS_INLINE void forEachInFastArray(JSGlobalObject* globalObject, JSVal
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     for (unsigned index = 0; index < array->length(); ++index) {
-        JSValue nextValue = array->getIndex(globalObject, index);
-        RETURN_IF_EXCEPTION(scope, void());
+        JSValue nextValue = array->tryGetIndexQuickly(index);
+        if (!nextValue) [[unlikely]] {
+            nextValue = array->getIndex(globalObject, index);
+            RETURN_IF_EXCEPTION(scope, void());
+        }
         callback(vm, globalObject, nextValue);
         if (scope.exception()) [[unlikely]] {
             scope.release();
             JSArrayIterator* iterator = JSArrayIterator::create(vm, array->realm()->arrayIteratorStructure(), array, IterationKind::Values);
-            iterator->internalField(JSArrayIterator::Field::Index).setWithoutWriteBarrier(jsNumber(index + 1));
+            iterator->setIndex(index + 1);
             iteratorClose(globalObject, iterator);
             return;
         }
@@ -325,7 +340,7 @@ void forEachInIterable(JSGlobalObject& globalObject, JSObject* iterable, JSValue
             if (scope.exception()) [[unlikely]] {
                 scope.release();
                 JSArrayIterator* iterator = JSArrayIterator::create(vm, globalObject.arrayIteratorStructure(), array, IterationKind::Values);
-                iterator->internalField(JSArrayIterator::Field::Index).setWithoutWriteBarrier(jsNumber(index + 1));
+                iterator->setIndex(index + 1);
                 iteratorClose(&globalObject, iterator);
                 return;
             }

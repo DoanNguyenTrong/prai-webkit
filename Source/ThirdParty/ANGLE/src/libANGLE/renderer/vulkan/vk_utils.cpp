@@ -14,6 +14,7 @@
 #include "common/unsafe_buffers.h"
 
 #include "common/span.h"
+
 #include "libANGLE/Context.h"
 #include "libANGLE/Display.h"
 #include "libANGLE/renderer/vulkan/BufferVk.h"
@@ -62,7 +63,7 @@ VkImageUsageFlags GetStagingBufferUsageFlags(vk::StagingUsage usage)
     }
 }
 
-bool FindCompatibleMemory(const VkPhysicalDeviceMemoryProperties &memoryProperties,
+bool FindCompatibleMemory(angle::Span<const VkMemoryType> memoryTypes,
                           const VkMemoryRequirements &memoryRequirements,
                           VkMemoryPropertyFlags requestedMemoryPropertyFlags,
                           VkMemoryPropertyFlags *memoryPropertyFlagsOut,
@@ -70,13 +71,12 @@ bool FindCompatibleMemory(const VkPhysicalDeviceMemoryProperties &memoryProperti
 {
     for (size_t memoryIndex : angle::BitSet32<32>(memoryRequirements.memoryTypeBits))
     {
-        ASSERT(memoryIndex < memoryProperties.memoryTypeCount);
+        ASSERT(memoryIndex < memoryTypes.size());
 
-        if ((ANGLE_UNSAFE_TODO(memoryProperties.memoryTypes[memoryIndex]).propertyFlags &
-             requestedMemoryPropertyFlags) == requestedMemoryPropertyFlags)
+        if ((memoryTypes[memoryIndex].propertyFlags & requestedMemoryPropertyFlags) ==
+            requestedMemoryPropertyFlags)
         {
-            *memoryPropertyFlagsOut =
-                ANGLE_UNSAFE_TODO(memoryProperties.memoryTypes[memoryIndex]).propertyFlags;
+            *memoryPropertyFlagsOut = memoryTypes[memoryIndex].propertyFlags;
             *typeIndexOut           = static_cast<uint32_t>(memoryIndex);
             return true;
         }
@@ -353,6 +353,58 @@ const angle::FeaturesVk &ErrorContext::getFeatures() const
     return mRenderer->getFeatures();
 }
 
+void ErrorContext::accumulateFromTaskContext(const ErrorContext &task)
+{
+    const angle::VulkanPerfCounters &taskCounters = task.getPerfCounters();
+
+#define ANGLE_ACCUMULATE_PERF_COUNTERS(COUNTER) mPerfCounters.COUNTER += taskCounters.COUNTER;
+    ANGLE_VK_PERF_COUNTERS_X(ANGLE_ACCUMULATE_PERF_COUNTERS)
+#undef ANGLE_ACCUMULATE_PERF_COUNTERS
+
+    // Latency is only recorded from pipeline creation feedback.
+    if (!kEnablePipelineCreationDurationLog ||
+        !getFeatures().supportsPipelineCreationFeedback.enabled)
+    {
+        return;
+    }
+
+    ASSERT(taskCounters.pipelineLatencyDataHits.size() +
+               taskCounters.pipelineLatencyDataMisses.size() ==
+           1);
+    if (taskCounters.pipelineLatencyDataHits.size() == 1)
+    {
+        recordPipelineLatency(taskCounters.pipelineLatencyDataHits[0], true);
+    }
+    else
+    {
+        recordPipelineLatency(taskCounters.pipelineLatencyDataMisses[0], false);
+    }
+}
+
+void LogVulkanPerformanceCounters(const ContextVk *contextVk,
+                                  const angle::VulkanPerfCounters &perfCounters)
+{
+    ASSERT(kEnablePerfCountersDump);
+
+    std::stringstream statsString;
+    statsString << "Dumping performance counters for context " << contextVk << ":";
+    INFO() << statsString.str();
+
+#define ANGLE_LOG_PERF_COUNTER(COUNTER)                               \
+    do                                                                \
+    {                                                                 \
+        if (perfCounters.COUNTER > 0)                                 \
+        {                                                             \
+            std::stringstream pcString;                               \
+            pcString << "    " #COUNTER ": " << perfCounters.COUNTER; \
+            INFO() << pcString.str();                                 \
+        }                                                             \
+    } while (0);
+
+    ANGLE_VK_PERF_COUNTERS_X(ANGLE_LOG_PERF_COUNTER)
+#undef ANGLE_LOG_PERF_COUNTER
+}
+
 // MemoryProperties implementation.
 MemoryProperties::MemoryProperties() : mMemoryProperties{} {}
 
@@ -370,10 +422,8 @@ void MemoryProperties::destroy()
 
 bool MemoryProperties::hasLazilyAllocatedMemory() const
 {
-    for (uint32_t typeIndex = 0; typeIndex < mMemoryProperties.memoryTypeCount; ++typeIndex)
+    for (const VkMemoryType &memoryType : getMemoryTypes())
     {
-        const VkMemoryType &memoryType =
-            ANGLE_UNSAFE_TODO(mMemoryProperties.memoryTypes[typeIndex]);
         if ((memoryType.propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0)
         {
             return true;
@@ -404,7 +454,7 @@ VkResult MemoryProperties::findCompatibleMemoryIndex(
     // Not finding a valid memory pool means an out-of-spec driver, or internal error.
     // TODO(jmadill): Determine if it is possible to cache indexes.
     // TODO(jmadill): More efficient memory allocation.
-    if (FindCompatibleMemory(mMemoryProperties, memoryRequirements, requestedMemoryPropertyFlags,
+    if (FindCompatibleMemory(getMemoryTypes(), memoryRequirements, requestedMemoryPropertyFlags,
                              memoryPropertyFlagsOut, typeIndexOut))
     {
         return VK_SUCCESS;
@@ -421,7 +471,7 @@ VkResult MemoryProperties::findCompatibleMemoryIndex(
         constexpr VkMemoryPropertyFlags fallbackMemoryPropertyFlags =
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-        if (FindCompatibleMemory(mMemoryProperties, memoryRequirements, fallbackMemoryPropertyFlags,
+        if (FindCompatibleMemory(getMemoryTypes(), memoryRequirements, fallbackMemoryPropertyFlags,
                                  memoryPropertyFlagsOut, typeIndexOut))
         {
             return VK_SUCCESS;
@@ -433,7 +483,7 @@ VkResult MemoryProperties::findCompatibleMemoryIndex(
     // driver decides being compatible with external memory import.
     if (isExternalMemory)
     {
-        if (FindCompatibleMemory(mMemoryProperties, memoryRequirements, 0, memoryPropertyFlagsOut,
+        if (FindCompatibleMemory(getMemoryTypes(), memoryRequirements, 0, memoryPropertyFlagsOut,
                                  typeIndexOut))
         {
             return VK_SUCCESS;
@@ -446,11 +496,13 @@ VkResult MemoryProperties::findCompatibleMemoryIndex(
 
 uint32_t MemoryProperties::findTileMemoryTypeIndex() const
 {
+    const angle::Span<const VkMemoryHeap> memoryHeaps = getMemoryHeaps();
+    const angle::Span<const VkMemoryType> memoryTypes = getMemoryTypes();
+
     uint32_t tileMemoryHeapIndex = kInvalidMemoryHeapIndex;
-    for (uint32_t heapIndex = 0; heapIndex < mMemoryProperties.memoryTypeCount; heapIndex++)
+    for (uint32_t heapIndex = 0; heapIndex < memoryHeaps.size(); heapIndex++)
     {
-        if (ANGLE_UNSAFE_TODO(mMemoryProperties.memoryHeaps[heapIndex]).flags &
-            VK_MEMORY_HEAP_TILE_MEMORY_BIT_QCOM)
+        if (memoryHeaps[heapIndex].flags & VK_MEMORY_HEAP_TILE_MEMORY_BIT_QCOM)
         {
             // There should be only one tile memory heap
             ASSERT(tileMemoryHeapIndex == kInvalidMemoryHeapIndex);
@@ -461,11 +513,9 @@ uint32_t MemoryProperties::findTileMemoryTypeIndex() const
     uint32_t tileMemoryTypeIndex = kInvalidMemoryTypeIndex;
     if (tileMemoryHeapIndex != kInvalidMemoryHeapIndex)
     {
-        for (uint32_t memoryTypeIndex = 0; memoryTypeIndex < mMemoryProperties.memoryTypeCount;
-             memoryTypeIndex++)
+        for (uint32_t memoryTypeIndex = 0; memoryTypeIndex < memoryTypes.size(); memoryTypeIndex++)
         {
-            if (ANGLE_UNSAFE_TODO(mMemoryProperties.memoryTypes[memoryTypeIndex]).heapIndex ==
-                tileMemoryHeapIndex)
+            if (memoryTypes[memoryTypeIndex].heapIndex == tileMemoryHeapIndex)
             {
                 // There should be only one memoryTypeIndex that matches the tile memory heap
                 ASSERT(tileMemoryTypeIndex == kInvalidMemoryTypeIndex);
@@ -478,15 +528,17 @@ uint32_t MemoryProperties::findTileMemoryTypeIndex() const
 
 void MemoryProperties::log(std::ostringstream &out) const
 {
+    const angle::Span<const VkMemoryHeap> memoryHeaps = getMemoryHeaps();
+    const angle::Span<const VkMemoryType> memoryTypes = getMemoryTypes();
+
     out << "\nmMemoryProperties.memoryHeaps[" << mMemoryProperties.memoryHeapCount << "] = {\n"
         << std::hex;
-    for (uint32_t heapIndex = 0; heapIndex < mMemoryProperties.memoryHeapCount; heapIndex++)
+    for (uint32_t heapIndex = 0; heapIndex < memoryHeaps.size(); heapIndex++)
     {
-        out << "\t{ .size=0x" << ANGLE_UNSAFE_TODO(mMemoryProperties.memoryHeaps[heapIndex]).size;
-        out << " .flags=0x" << ANGLE_UNSAFE_TODO(mMemoryProperties.memoryHeaps[heapIndex]).flags
-            << " }";
+        out << "\t{ .size=0x" << memoryHeaps[heapIndex].size;
+        out << " .flags=0x" << memoryHeaps[heapIndex].flags << " }";
 
-        if (heapIndex < mMemoryProperties.memoryHeapCount - 1)
+        if (heapIndex < memoryHeaps.size() - 1)
         {
             out << "\n";
         }
@@ -495,16 +547,12 @@ void MemoryProperties::log(std::ostringstream &out) const
 
     out << "\nmMemoryProperties.memoryTypes[" << mMemoryProperties.memoryTypeCount << "] = {\n"
         << std::hex;
-    for (uint32_t memoryTypeIndex = 0; memoryTypeIndex < mMemoryProperties.memoryTypeCount;
-         memoryTypeIndex++)
+    for (uint32_t memoryTypeIndex = 0; memoryTypeIndex < memoryTypes.size(); memoryTypeIndex++)
     {
-        out << "\t{ .heapIndex=0x"
-            << ANGLE_UNSAFE_TODO(mMemoryProperties.memoryTypes[memoryTypeIndex]).heapIndex;
-        out << " .propertyFlags=0x"
-            << ANGLE_UNSAFE_TODO(mMemoryProperties.memoryTypes[memoryTypeIndex]).propertyFlags
-            << " }";
+        out << "\t{ .heapIndex=0x" << memoryTypes[memoryTypeIndex].heapIndex;
+        out << " .propertyFlags=0x" << memoryTypes[memoryTypeIndex].propertyFlags << " }";
 
-        if (memoryTypeIndex < mMemoryProperties.memoryTypeCount - 1)
+        if (memoryTypeIndex < memoryTypes.size() - 1)
         {
             out << "\n";
         }
@@ -1081,22 +1129,109 @@ void ClampViewport(VkViewport *viewport)
 }
 
 void ApplyPipelineCreationFeedback(ErrorContext *context,
-                                   const VkPipelineCreationFeedback &feedback)
+                                   const VkPipelineCreationFeedback &pipelineCreationFeedback,
+                                   const GraphicsPipelineSubset subset,
+                                   const CacheLookUpFeedback cacheLookUpFeedback)
 {
-    const bool cacheHit =
-        (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
+    ASSERT(subset != GraphicsPipelineSubset::InvalidEnum);
+    ASSERT(cacheLookUpFeedback != CacheLookUpFeedback::None &&
+           cacheLookUpFeedback != CacheLookUpFeedback::InvalidEnum);
+
+    // Do not accumulate GPL-linked complete pipeline creation feedback to vulkan performance
+    // counters since this feedback is inconsistent across vendors
+    if (cacheLookUpFeedback == CacheLookUpFeedback::LinkedDrawHit ||
+        cacheLookUpFeedback == CacheLookUpFeedback::LinkedDrawMiss)
+    {
+        return;
+    }
+
+    const bool cacheHit = (pipelineCreationFeedback.flags &
+                           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
 
     angle::VulkanPerfCounters &perfCounters = context->getPerfCounters();
 
     if (cacheHit)
     {
         ++perfCounters.pipelineCreationCacheHits;
-        perfCounters.pipelineCreationTotalCacheHitsDurationNs += feedback.duration;
+        perfCounters.pipelineCreationCacheHitsDurationNs += pipelineCreationFeedback.duration;
+        if (cacheLookUpFeedback == CacheLookUpFeedback::DrawHit)
+        {
+            ++perfCounters.pipelineCreationCacheDrawHits;
+            perfCounters.pipelineCreationCacheDrawHitsDurationNs +=
+                pipelineCreationFeedback.duration;
+        }
+        switch (subset)
+        {
+            case GraphicsPipelineSubset::Complete:
+                ++perfCounters.pipelineCreationCompleteCacheHits;
+                perfCounters.pipelineCreationCompleteCacheHitsDurationNs +=
+                    pipelineCreationFeedback.duration;
+                break;
+            case GraphicsPipelineSubset::Shaders:
+                ++perfCounters.pipelineCreationShadersCacheHits;
+                perfCounters.pipelineCreationShadersCacheHitsDurationNs +=
+                    pipelineCreationFeedback.duration;
+                break;
+            default:
+                UNREACHABLE();
+        }
     }
     else
     {
         ++perfCounters.pipelineCreationCacheMisses;
-        perfCounters.pipelineCreationTotalCacheMissesDurationNs += feedback.duration;
+        perfCounters.pipelineCreationCacheMissesDurationNs += pipelineCreationFeedback.duration;
+        if (cacheLookUpFeedback == CacheLookUpFeedback::DrawMiss)
+        {
+            ++perfCounters.pipelineCreationCacheDrawMisses;
+            perfCounters.pipelineCreationCacheDrawMissesDurationNs +=
+                pipelineCreationFeedback.duration;
+        }
+        switch (subset)
+        {
+            case GraphicsPipelineSubset::Complete:
+                ++perfCounters.pipelineCreationCompleteCacheMisses;
+                perfCounters.pipelineCreationCompleteCacheMissesDurationNs +=
+                    pipelineCreationFeedback.duration;
+                break;
+            case GraphicsPipelineSubset::Shaders:
+                ++perfCounters.pipelineCreationShadersCacheMisses;
+                perfCounters.pipelineCreationShadersCacheMissesDurationNs +=
+                    pipelineCreationFeedback.duration;
+                break;
+            default:
+                UNREACHABLE();
+        }
+    }
+
+    if (kEnablePipelineCreationDurationLog)
+    {
+        constexpr angle::PackedEnumMap<CacheLookUpFeedback, const char *> kCacheLookUpFeedback = {{
+            {CacheLookUpFeedback::WarmUpHit, "CacheLookup WarmUp Hit, "},
+            {CacheLookUpFeedback::WarmUpMiss, "CacheLookup WarmUp Miss, "},
+            {CacheLookUpFeedback::DrawHit, "CacheLookup Draw Hit, "},
+            {CacheLookUpFeedback::DrawMiss, "CacheLookup Draw Miss, "},
+            {CacheLookUpFeedback::UtilsHit, "CacheLookup Utils Hit, "},
+            {CacheLookUpFeedback::UtilsMiss, "CacheLookup Utils Miss, "},
+            {CacheLookUpFeedback::DispatchHit, "CacheLookup Dispatch Hit, "},
+            {CacheLookUpFeedback::DispatchMiss, "CacheLookup Dispatch Miss, "},
+        }};
+
+        constexpr angle::PackedEnumMap<GraphicsPipelineSubset, const char *> kBaseString = {{
+            {GraphicsPipelineSubset::Complete, "Complete Pipeline creation duration (ms): "},
+            {GraphicsPipelineSubset::Shaders, "Shaders Pipeline creation duration (ms): "},
+        }};
+
+        const float durationMs = static_cast<float>(
+            static_cast<double>(pipelineCreationFeedback.duration) / kNanoSecToMilliSec);
+
+        if (!cacheHit)
+        {
+            std::stringstream durationString;
+            durationString << kCacheLookUpFeedback[cacheLookUpFeedback] << kBaseString[subset]
+                           << durationMs;
+            INFO() << durationString.str();
+        }
+        context->recordPipelineLatency(durationMs, cacheHit);
     }
 }
 
@@ -1194,6 +1329,13 @@ PFN_vkGetAndroidHardwareBufferPropertiesANDROID vkGetAndroidHardwareBufferProper
 PFN_vkGetMemoryAndroidHardwareBufferANDROID vkGetMemoryAndroidHardwareBufferANDROID = nullptr;
 #    endif
 
+// VK_KHR_pipeline_binary
+PFN_vkGetPipelineKeyKHR vkGetPipelineKeyKHR                           = nullptr;
+PFN_vkCreatePipelineBinariesKHR vkCreatePipelineBinariesKHR           = nullptr;
+PFN_vkDestroyPipelineBinaryKHR vkDestroyPipelineBinaryKHR             = nullptr;
+PFN_vkGetPipelineBinaryDataKHR vkGetPipelineBinaryDataKHR             = nullptr;
+PFN_vkReleaseCapturedPipelineDataKHR vkReleaseCapturedPipelineDataKHR = nullptr;
+
 #    define GET_INSTANCE_FUNC(vkName)                                                              \
         do                                                                                         \
         {                                                                                          \
@@ -1234,16 +1376,31 @@ PFN_vkCmdSetPatchControlPointsEXT vkCmdSetPatchControlPointsEXT           = null
 PFN_vkCmdSetPrimitiveRestartEnableEXT vkCmdSetPrimitiveRestartEnableEXT   = nullptr;
 PFN_vkCmdSetRasterizerDiscardEnableEXT vkCmdSetRasterizerDiscardEnableEXT = nullptr;
 
+// VK_EXT_extended_dynamic_state3
+PFN_vkCmdSetColorWriteMaskEXT vkCmdSetColorWriteMaskEXT                       = nullptr;
+PFN_vkCmdSetColorBlendEnableEXT vkCmdSetColorBlendEnableEXT                   = nullptr;
+PFN_vkCmdSetColorBlendEquationEXT vkCmdSetColorBlendEquationEXT               = nullptr;
+PFN_vkCmdSetSampleMaskEXT vkCmdSetSampleMaskEXT                               = nullptr;
+PFN_vkCmdSetAlphaToCoverageEnableEXT vkCmdSetAlphaToCoverageEnableEXT         = nullptr;
+PFN_vkCmdSetRasterizationSamplesEXT vkCmdSetRasterizationSamplesEXT           = nullptr;
+PFN_vkCmdSetAlphaToOneEnableEXT vkCmdSetAlphaToOneEnableEXT                   = nullptr;
+PFN_vkCmdSetDepthClipNegativeOneToOneEXT vkCmdSetDepthClipNegativeOneToOneEXT = nullptr;
+PFN_vkCmdSetDepthClampEnableEXT vkCmdSetDepthClampEnableEXT                   = nullptr;
+PFN_vkCmdSetPolygonModeEXT vkCmdSetPolygonModeEXT                             = nullptr;
+PFN_vkCmdSetLogicOpEnableEXT vkCmdSetLogicOpEnableEXT                         = nullptr;
+PFN_vkCmdSetTessellationDomainOriginEXT vkCmdSetTessellationDomainOriginEXT   = nullptr;
+PFN_vkCmdSetColorBlendAdvancedEXT vkCmdSetColorBlendAdvancedEXT               = nullptr;
+PFN_vkCmdSetProvokingVertexModeEXT vkCmdSetProvokingVertexModeEXT             = nullptr;
+PFN_vkCmdSetRasterizationStreamEXT vkCmdSetRasterizationStreamEXT             = nullptr;
+PFN_vkCmdSetLineRasterizationModeEXT vkCmdSetLineRasterizationModeEXT         = nullptr;
+PFN_vkCmdSetLineStippleEnableEXT vkCmdSetLineStippleEnableEXT                 = nullptr;
+
 // VK_EXT_vertex_input_dynamic_state
 PFN_vkCmdSetVertexInputEXT vkCmdSetVertexInputEXT = nullptr;
 
 // VK_KHR_dynamic_rendering
 PFN_vkCmdBeginRenderingKHR vkCmdBeginRenderingKHR = nullptr;
 PFN_vkCmdEndRenderingKHR vkCmdEndRenderingKHR     = nullptr;
-
-// VK_KHR_dynamic_rendering_local_read
-PFN_vkCmdSetRenderingAttachmentLocationsKHR vkCmdSetRenderingAttachmentLocationsKHR       = nullptr;
-PFN_vkCmdSetRenderingInputAttachmentIndicesKHR vkCmdSetRenderingInputAttachmentIndicesKHR = nullptr;
 
 // VK_KHR_fragment_shading_rate
 PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR vkGetPhysicalDeviceFragmentShadingRatesKHR = nullptr;
@@ -1369,6 +1526,53 @@ void InitExtendedDynamicState2EXTFunctions(VkDevice device)
     GET_DEVICE_FUNC(vkCmdSetRasterizerDiscardEnableEXT);
 }
 
+// VK_EXT_extended_dynamic_state3
+void InitExtendedDynamicState3EXTFunctions(VkDevice device)
+{
+    GET_DEVICE_FUNC(vkCmdSetColorWriteMaskEXT);
+    GET_DEVICE_FUNC(vkCmdSetColorBlendEnableEXT);
+    GET_DEVICE_FUNC(vkCmdSetColorBlendEquationEXT);
+    GET_DEVICE_FUNC(vkCmdSetSampleMaskEXT);
+    GET_DEVICE_FUNC(vkCmdSetAlphaToCoverageEnableEXT);
+    GET_DEVICE_FUNC(vkCmdSetRasterizationSamplesEXT);
+    GET_DEVICE_FUNC(vkCmdSetAlphaToOneEnableEXT);
+    GET_DEVICE_FUNC(vkCmdSetDepthClampEnableEXT);
+    GET_DEVICE_FUNC(vkCmdSetPolygonModeEXT);
+    GET_DEVICE_FUNC(vkCmdSetLogicOpEnableEXT);
+    GET_DEVICE_FUNC(vkCmdSetTessellationDomainOriginEXT);
+}
+
+// VK_EXT_extended_dynamic_state3 + VK_EXT_depth_clip_control
+void InitExtendedDynamicState3EXTWithDepthClipControlEXTFunctions(VkDevice device)
+{
+    GET_DEVICE_FUNC(vkCmdSetDepthClipNegativeOneToOneEXT);
+}
+
+// VK_EXT_extended_dynamic_state3 + VK_EXT_blend_operation_advanced
+void InitExtendedDynamicState3EXTWithBlendOperationAdvancedEXTFunctions(VkDevice device)
+{
+    GET_DEVICE_FUNC(vkCmdSetColorBlendAdvancedEXT);
+}
+
+// VK_EXT_extended_dynamic_state3 + VK_EXT_provoking_vertex
+void InitExtendedDynamicState3EXTWithProvokingVertexEXTFunctions(VkDevice device)
+{
+    GET_DEVICE_FUNC(vkCmdSetProvokingVertexModeEXT);
+}
+
+// VK_EXT_extended_dynamic_state3 + VK_EXT_transform_feedback
+void InitExtendedDynamicState3EXTWithTransformFeedbackEXTFunctions(VkDevice device)
+{
+    GET_DEVICE_FUNC(vkCmdSetRasterizationStreamEXT);
+}
+
+// VK_EXT_extended_dynamic_state3 + VK_EXT_line_rasterization
+void InitExtendedDynamicState3EXTWithLineRasterizationEXTFunctions(VkDevice device)
+{
+    GET_DEVICE_FUNC(vkCmdSetLineRasterizationModeEXT);
+    GET_DEVICE_FUNC(vkCmdSetLineStippleEnableEXT);
+}
+
 // VK_EXT_vertex_input_dynamic_state
 void InitVertexInputDynamicStateEXTFunctions(VkDevice device)
 {
@@ -1380,13 +1584,6 @@ void InitDynamicRenderingFunctions(VkDevice device)
 {
     GET_DEVICE_FUNC(vkCmdBeginRenderingKHR);
     GET_DEVICE_FUNC(vkCmdEndRenderingKHR);
-}
-
-// VK_KHR_dynamic_rendering_local_read
-void InitDynamicRenderingLocalReadFunctions(VkDevice device)
-{
-    GET_DEVICE_FUNC(vkCmdSetRenderingAttachmentLocationsKHR);
-    GET_DEVICE_FUNC(vkCmdSetRenderingInputAttachmentIndicesKHR);
 }
 
 // VK_KHR_fragment_shading_rate
@@ -1455,6 +1652,15 @@ void InitExternalMemoryHostFunctions(VkDevice device)
 void InitBufferDeviceAddressFunctions(VkDevice device)
 {
     GET_DEVICE_FUNC(vkGetBufferDeviceAddressKHR);
+}
+
+void InitPipelineBinaryKHRFunctions(VkDevice device)
+{
+    GET_DEVICE_FUNC(vkGetPipelineKeyKHR);
+    GET_DEVICE_FUNC(vkCreatePipelineBinariesKHR);
+    GET_DEVICE_FUNC(vkDestroyPipelineBinaryKHR);
+    GET_DEVICE_FUNC(vkGetPipelineBinaryDataKHR);
+    GET_DEVICE_FUNC(vkReleaseCapturedPipelineDataKHR);
 }
 
 #    undef GET_INSTANCE_FUNC
@@ -1534,9 +1740,11 @@ GLenum CalculateGenerateMipmapFilter(ContextVk *contextVk, angle::FormatID forma
 bool HasRequiredGlobalPriority(const VkQueueFamilyGlobalPriorityProperties &globalPriorityProperty,
                                VkQueueGlobalPriority requiredGlobalPriority)
 {
-    for (uint32_t i = 0; i < globalPriorityProperty.priorityCount; i++)
+    const angle::Span<const VkQueueGlobalPriority> priorities =
+        angle::Span(globalPriorityProperty.priorities).first(globalPriorityProperty.priorityCount);
+    for (VkQueueGlobalPriority priority : priorities)
     {
-        if (ANGLE_UNSAFE_TODO(globalPriorityProperty.priorities[i]) == requiredGlobalPriority)
+        if (priority == requiredGlobalPriority)
         {
             return true;
         }
@@ -1802,6 +2010,104 @@ VkLogicOp GetLogicOp(const GLenum logicOp)
 {
     // GL's logic op values are 0x1500 + op, where op is the same value as Vulkan's VkLogicOp.
     return static_cast<VkLogicOp>(logicOp - GL_CLEAR);
+}
+
+VkBlendOp GetBlendOp(const gl::BlendEquationType blendOp)
+{
+    switch (blendOp)
+    {
+        case gl::BlendEquationType::Add:
+            return VK_BLEND_OP_ADD;
+        case gl::BlendEquationType::Subtract:
+            return VK_BLEND_OP_SUBTRACT;
+        case gl::BlendEquationType::ReverseSubtract:
+            return VK_BLEND_OP_REVERSE_SUBTRACT;
+        case gl::BlendEquationType::Min:
+            return VK_BLEND_OP_MIN;
+        case gl::BlendEquationType::Max:
+            return VK_BLEND_OP_MAX;
+        case gl::BlendEquationType::Multiply:
+            return VK_BLEND_OP_MULTIPLY_EXT;
+        case gl::BlendEquationType::Screen:
+            return VK_BLEND_OP_SCREEN_EXT;
+        case gl::BlendEquationType::Overlay:
+            return VK_BLEND_OP_OVERLAY_EXT;
+        case gl::BlendEquationType::Darken:
+            return VK_BLEND_OP_DARKEN_EXT;
+        case gl::BlendEquationType::Lighten:
+            return VK_BLEND_OP_LIGHTEN_EXT;
+        case gl::BlendEquationType::Colordodge:
+            return VK_BLEND_OP_COLORDODGE_EXT;
+        case gl::BlendEquationType::Colorburn:
+            return VK_BLEND_OP_COLORBURN_EXT;
+        case gl::BlendEquationType::Hardlight:
+            return VK_BLEND_OP_HARDLIGHT_EXT;
+        case gl::BlendEquationType::Softlight:
+            return VK_BLEND_OP_SOFTLIGHT_EXT;
+        case gl::BlendEquationType::Difference:
+            return VK_BLEND_OP_DIFFERENCE_EXT;
+        case gl::BlendEquationType::Exclusion:
+            return VK_BLEND_OP_EXCLUSION_EXT;
+        case gl::BlendEquationType::HslHue:
+            return VK_BLEND_OP_HSL_HUE_EXT;
+        case gl::BlendEquationType::HslSaturation:
+            return VK_BLEND_OP_HSL_SATURATION_EXT;
+        case gl::BlendEquationType::HslColor:
+            return VK_BLEND_OP_HSL_COLOR_EXT;
+        case gl::BlendEquationType::HslLuminosity:
+            return VK_BLEND_OP_HSL_LUMINOSITY_EXT;
+        default:
+            UNREACHABLE();
+            return VK_BLEND_OP_ADD;
+    }
+}
+
+VkBlendFactor GetBlendFactor(const gl::BlendFactorType blendFactor)
+{
+    switch (blendFactor)
+    {
+        case gl::BlendFactorType::Zero:
+            return VK_BLEND_FACTOR_ZERO;
+        case gl::BlendFactorType::One:
+            return VK_BLEND_FACTOR_ONE;
+        case gl::BlendFactorType::SrcColor:
+            return VK_BLEND_FACTOR_SRC_COLOR;
+        case gl::BlendFactorType::DstColor:
+            return VK_BLEND_FACTOR_DST_COLOR;
+        case gl::BlendFactorType::OneMinusSrcColor:
+            return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+        case gl::BlendFactorType::SrcAlpha:
+            return VK_BLEND_FACTOR_SRC_ALPHA;
+        case gl::BlendFactorType::OneMinusSrcAlpha:
+            return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        case gl::BlendFactorType::DstAlpha:
+            return VK_BLEND_FACTOR_DST_ALPHA;
+        case gl::BlendFactorType::OneMinusDstAlpha:
+            return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        case gl::BlendFactorType::OneMinusDstColor:
+            return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+        case gl::BlendFactorType::SrcAlphaSaturate:
+            return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+        case gl::BlendFactorType::ConstantColor:
+            return VK_BLEND_FACTOR_CONSTANT_COLOR;
+        case gl::BlendFactorType::ConstantAlpha:
+            return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        case gl::BlendFactorType::OneMinusConstantColor:
+            return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+        case gl::BlendFactorType::OneMinusConstantAlpha:
+            return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        case gl::BlendFactorType::Src1Color:
+            return VK_BLEND_FACTOR_SRC1_COLOR;
+        case gl::BlendFactorType::Src1Alpha:
+            return VK_BLEND_FACTOR_SRC1_ALPHA;
+        case gl::BlendFactorType::OneMinusSrc1Color:
+            return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+        case gl::BlendFactorType::OneMinusSrc1Alpha:
+            return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+        default:
+            UNREACHABLE();
+            return VK_BLEND_FACTOR_ZERO;
+    }
 }
 
 void GetOffset(const gl::Offset &glOffset, VkOffset3D *vkOffset)

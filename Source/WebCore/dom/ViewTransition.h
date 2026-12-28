@@ -32,11 +32,13 @@
 #include "ImageBuffer.h"
 #include "LayoutRect.h"
 #include "MutableStyleProperties.h"
+#include "NativeImage.h"
 #include "Styleable.h"
 #include "ViewTransitionUpdateCallback.h"
 #include "VisibilityChangeClient.h"
 #include <wtf/CheckedRef.h>
-#include <wtf/OrderedHashSet.h>
+#include <wtf/NativePromise.h>
+#include <wtf/OrderedHashMap.h>
 #include <wtf/Ref.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/text/AtomString.h>
@@ -63,6 +65,7 @@ enum class ViewTransitionPhase : uint8_t {
     CapturingOldState, // Not part of the spec.
     UpdateCallbackCalled,
     Animating,
+    PendingDone,
     Done
 };
 
@@ -82,6 +85,9 @@ public:
     // std::nullopt represents an non-capturable element.
     // nullptr represents an absent snapshot on an capturable element.
     std::optional<RefPtr<ImageBuffer>> oldImage;
+    // Instead of *oldImage when the capture includes a frame hosted in another process.
+    RefPtr<NativeImage> oldDisplayOnlyImage;
+    RefPtr<NativePromise<Ref<NativeImage>, void>> pendingCapture;
     State oldState;
 
     WeakStyleable newElement;
@@ -91,74 +97,7 @@ public:
     RefPtr<MutableStyleProperties> groupStyleProperties;
 };
 
-struct OrderedNamedElementsMap {
-public:
-    bool contains(const AtomString& key) const
-    {
-        return m_keys.contains(key);
-    }
-
-    void add(const AtomString& key, CapturedElement& value)
-    {
-        m_keys.add(key);
-        m_map.set(key, makeUniqueRef<CapturedElement>(value));
-    }
-
-    void remove(const AtomString& key)
-    {
-        m_map.remove(key);
-        m_keys.remove(key);
-    }
-
-    auto& keys() const
-    {
-        return m_keys;
-    }
-
-    auto& map() const
-    {
-        return m_map;
-    }
-
-    auto& map()
-    {
-        return m_map;
-    }
-
-    bool isEmpty() const
-    {
-        return m_keys.isEmpty();
-    }
-
-    size_t size() const
-    {
-        return m_keys.size();
-    }
-
-    CapturedElement* find(const AtomString& key)
-    {
-        if (auto it = m_map.find(key); it != m_map.end())
-            return &it->value;
-        return nullptr;
-    }
-
-    const CapturedElement* find(const AtomString& key) const
-    {
-        if (auto it = m_map.find(key); it != m_map.end())
-            return &it->value;
-        return nullptr;
-    }
-
-    void swap(OrderedNamedElementsMap& other)
-    {
-        m_keys.swap(other.m_keys);
-        m_map.swap(other.m_map);
-    }
-
-private:
-    OrderedHashSet<AtomString> m_keys;
-    HashMap<AtomString, UniqueRef<CapturedElement>> m_map;
-};
+using OrderedNamedElementsMap = OrderedHashMap<AtomString, UniqueRef<CapturedElement>>;
 
 struct ViewTransitionParams {
     WTF_MAKE_TZONE_ALLOCATED(ViewTransitionParams);
@@ -176,7 +115,10 @@ class ViewTransition : public RefCounted<ViewTransition>, public VisibilityChang
 public:
     static Ref<ViewTransition> createSamePage(Document&, RefPtr<ViewTransitionUpdateCallback>&&, Vector<AtomString>&&);
     static RefPtr<ViewTransition> resolveInboundCrossDocumentViewTransition(Document&, std::unique_ptr<ViewTransitionParams>);
-    static Ref<ViewTransition> setupCrossDocumentViewTransition(Document&);
+    // Given the old document's params once its state has been captured, or null if the transition was
+    // skipped. Proceeds with the navigation, which must not happen before then.
+    using OutboundPostCaptureSteps = CompletionHandler<void(std::unique_ptr<ViewTransitionParams>&&)>;
+    static Ref<ViewTransition> setupCrossDocumentViewTransition(Document&, OutboundPostCaptureSteps&&);
     ~ViewTransition();
 
     // ContextDestructionObserver.
@@ -194,20 +136,18 @@ public:
 
     LayoutRect containingBlockRect();
 
-    UniqueRef<ViewTransitionParams> takeViewTransitionParams();
-
-    DOMPromise& NODELETE ready();
-    DOMPromise& NODELETE updateCallbackDone();
-    DOMPromise& NODELETE finished();
+    NODELETE DOMPromise& ready();
+    NODELETE DOMPromise& updateCallbackDone();
+    NODELETE DOMPromise& finished();
 
     ViewTransitionPhase phase() const { return m_phase; }
-    const OrderedNamedElementsMap& namedElements() const { return m_namedElements; };
+    const OrderedNamedElementsMap& namedElements() const LIFETIME_BOUND { return m_namedElements; }
 
-    Document* NODELETE document() const;
+    NODELETE Document* document() const;
 
-    bool NODELETE documentElementIsCaptured() const;
+    NODELETE bool documentElementIsCaptured() const;
 
-    const ViewTransitionTypeSet& types() const { return m_types; }
+    const ViewTransitionTypeSet& types() const LIFETIME_BOUND { return m_types; }
     void setTypes(Ref<ViewTransitionTypeSet>&&);
 
     RenderViewTransitionCapture* viewTransitionNewPseudoForCapturedElement(RenderLayerModelObject&);
@@ -229,6 +169,8 @@ private:
     void setupDynamicStyleSheet(const AtomString&, const CapturedElement&);
 
     void callUpdateCallback();
+    void scheduleUpdateCallback();
+    static void flushUpdateCallbackQueue(Document&);
 
     ExceptionOr<void> updatePseudoElementStylesRead();
     void updatePseudoElementStylesWrite();
@@ -236,6 +178,13 @@ private:
     ExceptionOr<void> checkForViewportSizeChange();
 
     void clearViewTransition();
+
+    void whenPendingCapturesComplete(Function<void()>&&);
+    void didCompletePendingCapture(const AtomString& name, RefPtr<NativeImage>&&);
+    void stopWaitingForPendingCaptures();
+    bool hasPendingCaptures() const;
+    UniqueRef<ViewTransitionParams> takeViewTransitionParams();
+    void runOutboundPostCaptureSteps();
 
     // VisibilityChangeClient.
     void visibilityStateChanged() final;
@@ -251,14 +200,20 @@ private:
     FloatSize m_initialLargeViewportSize;
     float m_initialPageZoom { 1 };
 
-    RefPtr<ViewTransitionUpdateCallback> m_updateCallback;
+    const RefPtr<ViewTransitionUpdateCallback> m_updateCallback;
     bool m_isCrossDocument { false };
+
+    EventLoopTimerHandle m_pendingCapturesTimeout;
+    Function<void()> m_whenPendingCapturesComplete;
 
     using PromiseAndWrapper = std::pair<Ref<DOMPromise>, Ref<DeferredPromise>>;
     PromiseAndWrapper m_ready;
     PromiseAndWrapper m_updateCallbackDone;
     PromiseAndWrapper m_finished;
     EventLoopTimerHandle m_updateCallbackTimeout;
+
+    // Set on the old document's transition while a cross-document navigation waits for it to capture.
+    OutboundPostCaptureSteps m_outboundPostCaptureSteps;
 
     Ref<ViewTransitionTypeSet> m_types;
 };

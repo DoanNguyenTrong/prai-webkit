@@ -25,18 +25,14 @@
 
 #pragma once
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
-#include "WebGPUBlendComponent.h"
-#include <optional>
+#include <WebCore/WebGPUCppAPI.h>
 
 namespace WebKit::WebGPU {
 
-struct BlendState {
-    BlendComponent color;
-    BlendComponent alpha;
-};
+using BlendState = ::WebGPU::BlendState;
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

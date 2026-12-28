@@ -61,6 +61,7 @@ public:
     void removeNodeWithActiveRubberBanding(WebCore::ScrollingNodeID);
     
     void setCurrentWheelEventWillStartSwipe(std::optional<bool> value) { m_currentWheelEventWillStartSwipe = value; }
+    void requestFullScrollingTreeCommit(WebCore::FrameIdentifier rootFrameID);
 
     struct NodeAndGestureState {
         std::optional<WebCore::ScrollingNodeID> wheelGestureNode;
@@ -120,7 +121,8 @@ private:
     NodeAndGestureState m_currentWheelGestureInfo;
 
     bool m_clearScrollLatchingInNextTransaction { false };
-    
+    HashSet<WebCore::FrameIdentifier> m_rootFramesNeedingFullCommit;
+
     std::optional<bool> m_currentWheelEventWillStartSwipe;
 };
 

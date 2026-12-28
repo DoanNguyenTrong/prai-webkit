@@ -21,6 +21,7 @@
 #pragma once
 
 #include "SVGFitToViewBox.h"
+#include "SVGFragmentIdentifier.h"
 #include "SVGZoomAndPan.h"
 #include <wtf/TZoneMalloc.h>
 #include <wtf/WeakPtr.h>
@@ -39,22 +40,22 @@ public:
         return adoptRef(*new SVGViewSpec(contextElement));
     }
 
-    bool parseViewSpec(StringView);
+    void apply(const SVGFragmentIdentifier::ViewSpecification&);
     void reset();
     void resetContextElement() { m_contextElement = nullptr; }
 
     String transformString() const { return m_transform->valueAsString(); }
-    Ref<SVGTransformList>& transform() { return m_transform; }
+    const Ref<SVGTransformList>& transform() LIFETIME_BOUND { return m_transform; }
 
     SVGElement* contextElementConcurrently() const { return m_contextElement; }
 
-    using PropertyRegistry = SVGPropertyOwnerRegistry<SVGViewSpec, SVGFitToViewBox>;
+    using PropertyRegistry = SVGPropertyOwnerRegistryBase<SVGViewSpec, SVGFitToViewBox>;
 
 private:
     explicit SVGViewSpec(SVGElement&);
 
     WeakPtr<SVGElement, WeakPtrImplWithEventTargetData> m_contextElement;
-    Ref<SVGTransformList> m_transform;
+    const Ref<SVGTransformList> m_transform;
 };
 
 } // namespace WebCore

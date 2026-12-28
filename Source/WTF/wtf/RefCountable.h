@@ -42,7 +42,7 @@ public:
     template<typename... Arguments>
     static Ref<RefCountable> create(Arguments&&... arguments)
     {
-        static_assert(!HasRefPtrMemberFunctions<T>::value, "T should not be RefCounted");
+        static_assert(!HasRefPtrMemberFunctions<T>, "T should not be RefCounted");
         return adoptRef(*new RefCountable(std::forward<Arguments>(arguments)...));
     }
 
@@ -54,12 +54,13 @@ public:
 #ifdef __swift__
     // FIXME: rdar://165684636 means we have to define these at this level of the
     // type hierarchy.
-    void ref() const
+    // FIXME: (rdar://192180931) Safe Swift can call a shared reference's retain and release, so they are SWIFT_UNSAFE.
+    SWIFT_UNSAFE void ref() const
     {
         ThreadSafeRefCounted<RefCountable<T>>::ref();
     }
 
-    void deref() const
+    SWIFT_UNSAFE void deref() const
     {
         ThreadSafeRefCounted<RefCountable<T>>::deref();
     }
@@ -80,10 +81,10 @@ private:
     RefCountable(Arguments&&... arguments)
         : m_value(std::forward<Arguments>(arguments)...)
     {
-        static_assert(!HasRefPtrMemberFunctions<T>::value, "T should not be RefCounted");
+        static_assert(!HasRefPtrMemberFunctions<T>, "T should not be RefCounted");
     }
 
     T m_value;
-} SWIFT_SHARED_REFERENCE(.ref, .deref);
+} DERIVED_CLASS_SWIFT_SHARED_REFERENCE(.ref, .deref);
 
 } // namespace WTF

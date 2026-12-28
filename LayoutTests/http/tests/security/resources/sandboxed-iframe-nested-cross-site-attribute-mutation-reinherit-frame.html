@@ -9,7 +9,7 @@
 // remove) and re-navigates it cross-site. Correct behavior: the nested document
 // stays sandboxed on the second navigation because the embedder's sandbox flags are
 // re-unioned and propagated to the nested frame's process. See rdar://183142030.
-var crossSiteBase = "http://localhost:8000/sar4/security/resources/sandboxed-iframe-nested-cross-site-attribute-mutation-reinherit-probe.html";
+var crossSiteBase = "http://localhost:8000/security/resources/sandboxed-iframe-nested-cross-site-attribute-mutation-reinherit-probe.html";
 
 window.onload = function () {
     var nested = document.createElement("iframe");

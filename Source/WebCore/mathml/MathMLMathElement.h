@@ -41,12 +41,11 @@ public:
 
 private:
     MathMLMathElement(const QualifiedName& tagName, Document&);
-    void attributeChanged(const QualifiedName&, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason) final;
     void didAttachRenderers() final;
 
     bool acceptsLegacyMathVariantAttribute() final;
 
-    RenderPtr<RenderElement> createElementRenderer(Style::ComputedStyle&&, const RenderTreePosition&) final;
+    RenderPtr<RenderElement> createElementRenderer(UniqueRef<Style::ComputedStyle>&&, const RenderTreePosition&) final;
 };
 
 }

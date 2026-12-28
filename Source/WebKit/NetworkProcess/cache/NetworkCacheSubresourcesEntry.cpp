@@ -29,6 +29,7 @@
 #include "Logging.h"
 #include "NetworkCacheCoders.h"
 #include <WebCore/RegistrableDomain.h>
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/persistence/PersistentEncoder.h>
 
@@ -42,7 +43,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(SubresourcesEntry);
 bool SubresourceInfo::isFirstParty() const
 {
     WebCore::RegistrableDomain firstPartyDomain { m_firstPartyForCookies };
-    return firstPartyDomain.matches(URL(URL(), key().identifier()));
+    return firstPartyDomain.matches(URL(URL(), key().identifier().impl()));
 }
 
 Storage::Record SubresourcesEntry::encodeAsStorageRecord() const
@@ -81,7 +82,7 @@ SubresourcesEntry::SubresourcesEntry(const Storage::Record& storageEntry)
     ASSERT(m_key.type() == "SubResources"_s);
 }
 
-SubresourceInfo::SubresourceInfo(const Key& key, const WebCore::ResourceRequest& request, const SubresourceInfo* previousInfo)
+SubresourceInfo::SubresourceInfo(const Key& key, const WebCore::ResourceRequest& request, WebCore::StoredCredentialsPolicy storedCredentialsPolicy, const SubresourceInfo* previousInfo)
     : m_key(key)
     , m_lastSeen(WallTime::now())
     , m_firstSeen(previousInfo ? previousInfo->firstSeen() : m_lastSeen)
@@ -90,34 +91,34 @@ SubresourceInfo::SubresourceInfo(const Key& key, const WebCore::ResourceRequest&
     , m_isAppInitiated(request.isAppInitiated())
     , m_firstPartyForCookies(request.firstPartyForCookies())
     , m_requestHeaders(request.httpHeaderFields())
-    , m_priority(request.priority())
+    , m_priority(request.internalPriority())
+    , m_allowCookies(request.allowCookies() ? AllowCookies::Yes : AllowCookies::No)
+    , m_storedCredentialsPolicy(storedCredentialsPolicy)
 {
 }
 
 static Vector<SubresourceInfo> makeSubresourceInfoVector(const Vector<std::unique_ptr<SubresourceLoad>>& subresourceLoads, Vector<SubresourceInfo>* previousSubresources)
 {
-    Vector<SubresourceInfo> result;
-    result.reserveInitialCapacity(subresourceLoads.size());
+    Vector<SubresourceInfo> result(ReserveCapacityTag { }, subresourceLoads.size());
     
     HashMap<Key, unsigned> previousMap;
     if (previousSubresources) {
         for (unsigned i = 0; i < previousSubresources->size(); ++i)
-            previousMap.add(previousSubresources->at(i).key(), i);
+            previousMap.add(borrow(*previousSubresources)->at(i).key(), i);
     }
 
     HashSet<Key> deduplicationSet;
-    for (auto& load : subresourceLoads) {
+    for (auto& load : borrow(subresourceLoads)) {
         if (!deduplicationSet.add(load->key).isNewEntry)
             continue;
         
         SubresourceInfo* previousInfo = nullptr;
         if (previousSubresources) {
-            auto it = previousMap.find(load->key);
-            if (it != previousMap.end())
-                previousInfo = &(*previousSubresources)[it->value];
+            if (auto index = previousMap.getOptional(load->key))
+                previousInfo = &(*previousSubresources)[*index];
         }
         
-        result.append({ load->key, load->request, previousInfo });
+        result.append({ load->key, load->request, load->storedCredentialsPolicy, previousInfo });
         
         // FIXME: We should really consider all resources seen for the first time transient.
         if (!previousSubresources)

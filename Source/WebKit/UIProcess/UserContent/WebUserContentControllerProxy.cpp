@@ -41,6 +41,7 @@
 #include "WebUserContentControllerMessages.h"
 #include <WebCore/SerializedScriptValue.h>
 #include <WebCore/SharedMemory.h>
+#include <wtf/Borrow.h>
 #include <wtf/CheckedPtr.h>
 
 #if ENABLE(CONTENT_EXTENSIONS)
@@ -60,7 +61,7 @@ namespace WebKit {
 
 using namespace WebCore;
 
-static HashMap<UserContentControllerIdentifier, WeakRef<WebUserContentControllerProxy>>& NODELETE webUserContentControllerProxies()
+NODELETE static HashMap<UserContentControllerIdentifier, WeakRef<WebUserContentControllerProxy>>& webUserContentControllerProxies()
 {
     static NeverDestroyed<HashMap<UserContentControllerIdentifier, WeakRef<WebUserContentControllerProxy>>> proxies;
     return proxies;
@@ -129,14 +130,26 @@ void WebUserContentControllerProxy::resetTransferStringCache()
     m_transferStringCache.clear();
 }
 
-WebCoreUserScriptData WebUserContentControllerProxy::dataFromUserScript(const WebCore::UserScript& script) const
+WebCoreUserScriptData WebUserContentControllerProxy::dataFromUserScript(const API::UserScript& userScript, WebProcessProxy& process) const
 {
-    return { cachedTransferString(script.source()), script.url(), script.allowlist(), script.blocklist(), script.injectionTime(), script.injectedFrames(), script.matchParentFrame() };
+    auto& script = userScript.userScript();
+
+    std::optional<WebCore::PageIdentifier> pageID;
+    if (RefPtr page = userScript.page())
+        pageID = page->webPageIDInProcess(process);
+
+    return { cachedTransferString(script.source()), script.url(), script.allowlist(), script.blocklist(), script.injectionTime(), script.injectedFrames(), script.matchParentFrame(), pageID };
 }
 
-WebCoreUserStyleSheetData WebUserContentControllerProxy::dataFromUserStyleSheet(const WebCore::UserStyleSheet& sheet) const
+WebCoreUserStyleSheetData WebUserContentControllerProxy::dataFromUserStyleSheet(const API::UserStyleSheet& userStyleSheet, WebProcessProxy& process) const
 {
-    return { cachedTransferString(sheet.source()), sheet.url(), sheet.allowlist(), sheet.blocklist(), sheet.injectedFrames(), sheet.matchParentFrame(), sheet.level(), sheet.pageID() };
+    auto& sheet = userStyleSheet.userStyleSheet();
+
+    std::optional<WebCore::PageIdentifier> pageID;
+    if (RefPtr page = userStyleSheet.page())
+        pageID = page->webPageIDInProcess(process);
+
+    return { cachedTransferString(sheet.source()), sheet.url(), sheet.allowlist(), sheet.blocklist(), sheet.injectedFrames(), sheet.matchParentFrame(), sheet.level(), pageID, sheet.persistsAcrossDocuments() };
 }
 
 UserContentControllerParameters WebUserContentControllerProxy::parametersForProcess(WebProcessProxy& process) const
@@ -144,21 +157,28 @@ UserContentControllerParameters WebUserContentControllerProxy::parametersForProc
     m_processes.add(process);
 
     Vector<WebUserScriptData> userScripts;
-    for (RefPtr userScript : m_userScripts->elementsOfType<API::UserScript>())
-        userScripts.append({ userScript->identifier(), Ref { userScript->contentWorld() }->worldDataForProcess(process), dataFromUserScript(userScript->userScript()) });
+    for (RefPtr userScript : m_userScripts->elementsOfType<API::UserScript>()) {
+        if (userScript->isOrphaned())
+            continue;
+
+        userScripts.append({ userScript->identifier(), Ref { userScript->contentWorld() }->worldDataForProcess(process), dataFromUserScript(*userScript, process) });
+    }
 
     Vector<WebUserStyleSheetData> userStyleSheets;
-    for (RefPtr userStyleSheet : m_userStyleSheets->elementsOfType<API::UserStyleSheet>())
-        userStyleSheets.append({ userStyleSheet->identifier(), Ref { userStyleSheet->contentWorld() }->worldDataForProcess(process), dataFromUserStyleSheet(userStyleSheet->userStyleSheet()) });
+    for (RefPtr userStyleSheet : m_userStyleSheets->elementsOfType<API::UserStyleSheet>()) {
+        if (userStyleSheet->isOrphaned())
+            continue;
+        userStyleSheets.append({ userStyleSheet->identifier(), Ref { userStyleSheet->contentWorld() }->worldDataForProcess(process), dataFromUserStyleSheet(*userStyleSheet, process) });
+    }
 
     Vector<WebJSBufferData> buffers;
-    for (auto& [pair, buffer] : m_buffers) {
+    for (auto& [pair, buffer] : borrow(m_buffers)) {
         if (RefPtr world = API::ContentWorld::worldForIdentifier(pair.first))
             buffers.append(WebJSBufferData { buffer, world->worldDataForProcess(process), pair.second });
     }
 
     auto messageHandlers = WTF::map(m_scriptMessageHandlers, [&](auto entry) {
-        return WebScriptMessageHandlerData { entry.value->identifier(), entry.value->world().worldDataForProcess(process), entry.value->name() };
+        return WebScriptMessageHandlerData { entry.value->identifier(), protect(entry.value->world())->worldDataForProcess(process), entry.value->name() };
     });
 
     return {
@@ -188,8 +208,11 @@ void WebUserContentControllerProxy::addUserScript(API::UserScript& userScript, I
 
     m_userScripts->elements().append(&userScript);
 
+    if (userScript.isOrphaned())
+        return;
+
     for (Ref process : m_processes)
-        process->send(Messages::WebUserContentController::AddUserScripts({ { userScript.identifier(), world->worldDataForProcess(process), dataFromUserScript(userScript.userScript()) } }, immediately), identifier());
+        process->send(Messages::WebUserContentController::AddUserScripts({ { userScript.identifier(), world->worldDataForProcess(process), dataFromUserScript(userScript, process) } }, immediately), identifier());
 }
 
 void WebUserContentControllerProxy::removeUserScript(API::UserScript& userScript)
@@ -200,6 +223,28 @@ void WebUserContentControllerProxy::removeUserScript(API::UserScript& userScript
         process->send(Messages::WebUserContentController::RemoveUserScript(world->identifier(), userScript.identifier()), identifier());
 
     m_userScripts->elements().removeAll(&userScript);
+    resetTransferStringCache();
+}
+
+void WebUserContentControllerProxy::removeUserScripts(const Vector<Ref<API::UserScript>>& userScripts)
+{
+    if (userScripts.isEmpty())
+        return;
+
+    // Remove everything in one pass over the list, since removing one script at a time is quadratic.
+    HashSet<const API::Object*> removedUserScripts;
+    for (auto& userScript : borrow(userScripts)) {
+        Ref<API::ContentWorld> world = userScript->contentWorld();
+
+        for (Ref process : m_processes)
+            process->send(Messages::WebUserContentController::RemoveUserScript(world->identifier(), userScript->identifier()), identifier());
+
+        removedUserScripts.add(userScript.ptr());
+    }
+
+    m_userScripts->elements().removeAllMatching([&](auto& element) {
+        return removedUserScripts.contains(element.get());
+    });
     resetTransferStringCache();
 }
 
@@ -226,7 +271,7 @@ void WebUserContentControllerProxy::removeAllUserScripts()
     {
         HashCountedSet<RefPtr<API::ContentWorld>> worlds;
         for (RefPtr userScript : m_userScripts->elementsOfType<API::UserScript>())
-            worlds.add(const_cast<API::ContentWorld*>(&userScript->contentWorld()));
+            worlds.add(&userScript->contentWorld());
 
         auto worldIdentifiers = WTF::map(worlds, [](auto& entry) {
             return entry.key->identifier();
@@ -244,15 +289,17 @@ void WebUserContentControllerProxy::removeAllUserScripts()
 #if ENABLE(WK_WEB_EXTENSIONS)
     ASSERT(removeWebExtensions == RemoveWebExtensions::No);
 
-    Vector<Ref<API::UserScript>> scriptsToRemove;
-    for (RefPtr userScript : m_userScripts->elementsOfType<API::UserScript>()) {
-        if (WebExtensionMatchPattern::isWebExtensionURL(userScript->userScript().url()))
-            continue;
-        scriptsToRemove.append(const_cast<API::UserScript&>(*userScript));
-    }
+    const Vector scriptsToRemove = [&] {
+        Vector<Ref<API::UserScript>> scriptsToRemove;
+        for (RefPtr userScript : m_userScripts->elementsOfType<API::UserScript>()) {
+            if (WebExtensionMatchPattern::isWebExtensionURL(userScript->userScript().url()))
+                continue;
+            scriptsToRemove.append(*userScript);
+        }
+        return scriptsToRemove;
+    }();
 
-    for (auto& userScript : scriptsToRemove)
-        removeUserScript(userScript.get());
+    removeUserScripts(scriptsToRemove);
 #endif
 }
 
@@ -262,8 +309,11 @@ void WebUserContentControllerProxy::addUserStyleSheet(API::UserStyleSheet& userS
 
     m_userStyleSheets->elements().append(&userStyleSheet);
 
+    if (userStyleSheet.isOrphaned())
+        return;
+
     for (Ref process : m_processes)
-        process->send(Messages::WebUserContentController::AddUserStyleSheets({ { userStyleSheet.identifier(), world->worldDataForProcess(process), dataFromUserStyleSheet(userStyleSheet.userStyleSheet()) } }), identifier());
+        process->send(Messages::WebUserContentController::AddUserStyleSheets({ { userStyleSheet.identifier(), world->worldDataForProcess(process), dataFromUserStyleSheet(userStyleSheet, process) } }), identifier());
 }
 
 void WebUserContentControllerProxy::removeUserStyleSheet(API::UserStyleSheet& userStyleSheet)
@@ -274,6 +324,27 @@ void WebUserContentControllerProxy::removeUserStyleSheet(API::UserStyleSheet& us
         process->send(Messages::WebUserContentController::RemoveUserStyleSheet(world->identifier(), userStyleSheet.identifier()), identifier());
 
     m_userStyleSheets->elements().removeAll(&userStyleSheet);
+    resetTransferStringCache();
+}
+
+void WebUserContentControllerProxy::removeUserStyleSheets(const Vector<Ref<API::UserStyleSheet>>& userStyleSheets)
+{
+    if (userStyleSheets.isEmpty())
+        return;
+
+    HashSet<const API::Object*> removedUserStyleSheets;
+    for (auto& userStyleSheet : borrow(userStyleSheets)) {
+        Ref<API::ContentWorld> world = userStyleSheet->contentWorld();
+
+        for (Ref process : m_processes)
+            process->send(Messages::WebUserContentController::RemoveUserStyleSheet(world->identifier(), userStyleSheet->identifier()), identifier());
+
+        removedUserStyleSheets.add(userStyleSheet.ptr());
+    }
+
+    m_userStyleSheets->elements().removeAllMatching([&](auto& element) {
+        return removedUserStyleSheets.contains(element.get());
+    });
     resetTransferStringCache();
 }
 
@@ -300,7 +371,7 @@ void WebUserContentControllerProxy::removeAllUserStyleSheets()
     {
         HashCountedSet<RefPtr<API::ContentWorld>> worlds;
         for (RefPtr userStyleSheet : m_userStyleSheets->elementsOfType<API::UserStyleSheet>())
-            worlds.add(const_cast<API::ContentWorld*>(&userStyleSheet->contentWorld()));
+            worlds.add(&userStyleSheet->contentWorld());
 
         auto worldIdentifiers = WTF::map(worlds, [](auto& entry) {
             return entry.key->identifier();
@@ -318,15 +389,17 @@ void WebUserContentControllerProxy::removeAllUserStyleSheets()
 #if ENABLE(WK_WEB_EXTENSIONS)
     ASSERT(removeWebExtensions == RemoveWebExtensions::No);
 
-    Vector<Ref<API::UserStyleSheet>> styleSheetsToRemove;
-    for (RefPtr userStyleSheet : m_userStyleSheets->elementsOfType<API::UserStyleSheet>()) {
-        if (WebExtensionMatchPattern::isWebExtensionURL(userStyleSheet->userStyleSheet().url()))
-            continue;
-        styleSheetsToRemove.append(const_cast<API::UserStyleSheet&>(*userStyleSheet));
-    }
+    const Vector styleSheetsToRemove = [&] {
+        Vector<Ref<API::UserStyleSheet>> styleSheetsToRemove;
+        for (RefPtr userStyleSheet : m_userStyleSheets->elementsOfType<API::UserStyleSheet>()) {
+            if (WebExtensionMatchPattern::isWebExtensionURL(userStyleSheet->userStyleSheet().url()))
+                continue;
+            styleSheetsToRemove.append(*userStyleSheet);
+        }
+        return styleSheetsToRemove;
+    }();
 
-    for (auto& userStyleSheet : styleSheetsToRemove)
-        removeUserStyleSheet(userStyleSheet.get());
+    removeUserStyleSheets(styleSheetsToRemove);
 #endif
 }
 
@@ -349,16 +422,17 @@ bool WebUserContentControllerProxy::addUserScriptMessageHandler(WebScriptMessage
 
 void WebUserContentControllerProxy::removeUserMessageHandlerForName(const String& name, API::ContentWorld& world)
 {
-    for (auto it = m_scriptMessageHandlers.begin(), end = m_scriptMessageHandlers.end(); it != end; ++it) {
-        if (it->value->name() == name && it->value->world().identifier() == world.identifier()) {
-            for (Ref process : m_processes)
-                process->send(Messages::WebUserContentController::RemoveUserScriptMessageHandler(world.identifier(), it->value->identifier()), identifier());
+    bool removed = false;
+    m_scriptMessageHandlers.removeIf([&](auto& entry) {
+        if (removed || entry.value->name() != name || entry.value->world().identifier() != world.identifier())
+            return false;
 
-            m_scriptMessageHandlers.remove(it);
+        for (Ref process : m_processes)
+            process->send(Messages::WebUserContentController::RemoveUserScriptMessageHandler(world.identifier(), entry.value->identifier()), identifier());
 
-            return;
-        }
-    }
+        removed = true;
+        return true;
+    });
 }
 
 void WebUserContentControllerProxy::removeAllUserMessageHandlers(API::ContentWorld& world)
@@ -379,7 +453,7 @@ void WebUserContentControllerProxy::removeAllUserMessageHandlers()
     m_scriptMessageHandlers.clear();
 }
 
-void WebUserContentControllerProxy::didPostMessage(WebPageProxy& page, FrameInfoData&& frameInfoData, ScriptMessageHandlerIdentifier messageHandlerID, JavaScriptEvaluationResult&& message, CompletionHandler<void(Expected<WebKit::JavaScriptEvaluationResult, String>&&)>&& reply) const
+void WebUserContentControllerProxy::didPostMessage(WebPageProxy& page, FrameInfoData&& frameInfoData, ScriptMessageHandlerIdentifier messageHandlerID, JavaScriptEvaluationResult&& message, CompletionHandler<void(std::expected<WebKit::JavaScriptEvaluationResult, String>&&)>&& reply) const
 {
     RefPtr handler = m_scriptMessageHandlers.get(messageHandlerID);
     if (!handler)
@@ -436,14 +510,17 @@ void WebUserContentControllerProxy::removeAllContentRuleLists()
 #if ENABLE(WK_WEB_EXTENSIONS)
     ASSERT(removeWebExtensions == RemoveWebExtensions::No);
 
-    Vector<String> ruleListsToRemove;
-    for (auto& entry : m_contentRuleLists) {
-        const auto& contentRuleListName = entry.key;
-        const auto& extensionBaseURL = std::get<URL>(entry.value);
+    const Vector ruleListsToRemove = [&] {
+        Vector<String> ruleListsToRemove;
+        for (auto& entry : borrow(m_contentRuleLists)) {
+            const auto& contentRuleListName = entry.key;
+            const auto& extensionBaseURL = std::get<URL>(entry.value);
 
-        if (!WebExtensionMatchPattern::isWebExtensionURL(extensionBaseURL))
-            ruleListsToRemove.append(contentRuleListName);
-    }
+            if (!WebExtensionMatchPattern::isWebExtensionURL(extensionBaseURL))
+                ruleListsToRemove.append(contentRuleListName);
+        }
+        return ruleListsToRemove;
+    }();
 
     for (auto& name : ruleListsToRemove)
         removeContentRuleList(name);

@@ -30,6 +30,7 @@
 #include "MathMLOperatorDictionary.h"
 #include "MathMLTokenElement.h"
 #include <array>
+#include <wtf/text/StringView.h>
 
 namespace WebCore {
 
@@ -54,7 +55,7 @@ public:
             {
             }
     };
-    static OperatorChar parseOperatorChar(const String&);
+    static OperatorChar parseOperatorChar(StringView);
     const OperatorChar& operatorChar() LIFETIME_BOUND;
     void setOperatorFormDirty();
     MathMLOperatorDictionary::Form form() { return dictionaryProperty().form; }
@@ -68,7 +69,7 @@ public:
 
 private:
     MathMLOperatorElement(const QualifiedName&, Document&);
-    RenderPtr<RenderElement> createElementRenderer(Style::ComputedStyle&&, const RenderTreePosition&) final;
+    RenderPtr<RenderElement> createElementRenderer(UniqueRef<Style::ComputedStyle>&&, const RenderTreePosition&) final;
     void childrenChanged(const ChildChange&) final;
     void attributeChanged(const QualifiedName&, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason) final;
 
@@ -79,7 +80,7 @@ private:
     const MathMLOperatorDictionary::Property& dictionaryProperty() LIFETIME_BOUND;
 
     struct OperatorProperties {
-        unsigned short flags;
+        unsigned short flags { 0 };
         unsigned short dirtyFlags { MathMLOperatorDictionary::allFlags };
     };
     OperatorProperties m_properties;

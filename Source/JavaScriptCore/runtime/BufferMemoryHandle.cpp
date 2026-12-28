@@ -30,7 +30,6 @@
 #include "Options.h"
 #include "WasmFaultSignalHandler.h"
 #include <cstring>
-#include <mutex>
 #include <wtf/DataLog.h>
 #include <wtf/FastMalloc.h>
 #include <wtf/Lock.h>
@@ -63,10 +62,15 @@ size_t BufferMemoryHandle::fastMappedRedzoneBytes()
 
 size_t BufferMemoryHandle::fastMappedBytes()
 {
-    // MAX_ARRAY_BUFFER_SIZE is 4GB on 64bit and 2GB on 32bit platforms.
-    // This code should never be called in 32bit platforms they don't
-    // support fast memory.
-    return MAX_ARRAY_BUFFER_SIZE + fastMappedRedzoneBytes();
+    // Signaling memory is memory32 only, and reserves memory32's whole address range up front. A
+    // 32-bit process cannot reserve its entire address space, so it never uses this mode, and the
+    // range does not fit its size_t either.
+#if CPU(ADDRESS32)
+    RELEASE_ASSERT_NOT_REACHED();
+    return 0;
+#else
+    return PageCount::maxMemory32Bytes + fastMappedRedzoneBytes();
+#endif
 }
 
 void BufferMemoryResult::dump(PrintStream& out) const
@@ -81,7 +85,12 @@ BufferMemoryResult BufferMemoryManager::tryAllocateFastMemory()
         if (m_fastMemories.size() >= m_maxFastMemoryCount)
             return BufferMemoryResult(nullptr, BufferMemoryResult::Kind::SyncTryToReclaimMemory);
 
+#if OS(WINDOWS)
+        // Windows has no overcommit, so reserve the region and commit lazily.
+        void* result = OSAllocator::tryReserveUncommitted(BufferMemoryHandle::fastMappedBytes());
+#else
         void* result = Gigacage::tryAllocateZeroedVirtualPages(Gigacage::Primitive, BufferMemoryHandle::fastMappedBytes());
+#endif
         if (!result)
             return BufferMemoryResult(nullptr, BufferMemoryResult::Kind::SyncTryToReclaimMemory);
 
@@ -101,7 +110,11 @@ void BufferMemoryManager::freeFastMemory(void* basePtr)
 {
     {
         Locker locker { m_lock };
+#if OS(WINDOWS)
+        OSAllocator::releaseDecommitted(basePtr, BufferMemoryHandle::fastMappedBytes(), 0);
+#else
         Gigacage::freeVirtualPages(Gigacage::Primitive, basePtr, BufferMemoryHandle::fastMappedBytes());
+#endif
         m_fastMemories.removeFirst(basePtr);
     }
 
@@ -112,7 +125,11 @@ BufferMemoryResult BufferMemoryManager::tryAllocateGrowableBoundsCheckingMemory(
 {
     BufferMemoryResult result = [&] {
         Locker locker { m_lock };
+#if OS(WINDOWS)
+        void* result = OSAllocator::tryReserveUncommitted(mappedCapacity);
+#else
         void* result = Gigacage::tryAllocateZeroedVirtualPages(Gigacage::Primitive, mappedCapacity);
+#endif
         if (!result)
             return BufferMemoryResult(nullptr, BufferMemoryResult::Kind::SyncTryToReclaimMemory);
 
@@ -130,11 +147,27 @@ void BufferMemoryManager::freeGrowableBoundsCheckingMemory(void* basePtr, size_t
 {
     {
         Locker locker { m_lock };
+#if OS(WINDOWS)
+        OSAllocator::releaseDecommitted(basePtr, mappedCapacity, 0);
+#else
         Gigacage::freeVirtualPages(Gigacage::Primitive, basePtr, mappedCapacity);
+#endif
         m_growableBoundsCheckingMemories.erase(std::make_pair(std::bit_cast<uintptr_t>(basePtr), mappedCapacity));
     }
 
     dataLogLnIf(Options::logWasmMemory(), "Freed virtual; state: ", *this);
+}
+
+bool BufferMemoryManager::tryMakeReadableAndWritable(void* address, size_t bytes)
+{
+    constexpr bool readable = true;
+    constexpr bool writable = true;
+#if OS(WINDOWS)
+    return OSAllocator::tryProtect(address, bytes, readable, writable);
+#else
+    OSAllocator::protect(address, bytes, readable, writable);
+    return true;
+#endif
 }
 
 bool BufferMemoryManager::isInGrowableOrFastMemory(void* address)
@@ -198,11 +231,7 @@ void BufferMemoryManager::dump(PrintStream& out) const
 
 BufferMemoryManager& BufferMemoryManager::singleton()
 {
-    static std::once_flag onceFlag;
-    static LazyNeverDestroyed<BufferMemoryManager> manager;
-    std::call_once(onceFlag, []{
-        manager.construct();
-    });
+    static NeverDestroyed<BufferMemoryManager> manager;
     return manager.get();
 }
 
@@ -226,18 +255,15 @@ BufferMemoryHandle::BufferMemoryHandle(void* memory, size_t size, size_t mappedC
 
 void* BufferMemoryHandle::nullBasePointer()
 {
-    static void* result = nullptr;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&]() {
+    static void* result = [] -> void* {
 #if GIGACAGE_ENABLED
-        if (Gigacage::isEnabled(Gigacage::Primitive)) {
-            result = Gigacage::basePtr(Gigacage::Primitive);
-            return;
-        }
+        if (Gigacage::isEnabled(Gigacage::Primitive))
+            return Gigacage::basePtr(Gigacage::Primitive);
 #endif
-        result = fastAlignedMalloc(PageCount::pageSize, PageCount::pageSize);
+        void* result = fastAlignedMalloc(PageCount::pageSize, PageCount::pageSize);
         WTF::fastDecommitAlignedMemory(result, PageCount::pageSize);
-    });
+        return result;
+    }();
     return result;
 }
 
@@ -256,10 +282,15 @@ BufferMemoryHandle::~BufferMemoryHandle()
         switch (m_mode) {
         case MemoryMode::Signaling: {
             // nullBasePointer's zero-sized memory is not used for MemoryMode::Signaling.
+#if OS(WINDOWS)
+            // The region was only reserved; releasing frees it without re-committing.
+            BufferMemoryManager::singleton().freeFastMemory(memory);
+#else
             constexpr bool readable = true;
             constexpr bool writable = true;
             OSAllocator::protect(memory, BufferMemoryHandle::fastMappedBytes(), readable, writable);
             BufferMemoryManager::singleton().freeFastMemory(memory);
+#endif
             break;
         }
         case MemoryMode::BoundsChecking: {
@@ -273,10 +304,14 @@ BufferMemoryHandle::~BufferMemoryHandle()
                     ASSERT(!m_size);
                     return;
                 }
+#if OS(WINDOWS)
+                BufferMemoryManager::singleton().freeGrowableBoundsCheckingMemory(memory, m_mappedCapacity);
+#else
                 constexpr bool readable = true;
                 constexpr bool writable = true;
                 OSAllocator::protect(memory, m_mappedCapacity, readable, writable);
                 BufferMemoryManager::singleton().freeGrowableBoundsCheckingMemory(memory, m_mappedCapacity);
+#endif
                 break;
             }
             }

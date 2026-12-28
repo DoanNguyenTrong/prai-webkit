@@ -32,9 +32,7 @@
 #include <wtf/TZoneMalloc.h>
 #include <wtf/Vector.h>
 
-namespace WebCore {
-namespace Style {
-namespace Calculation {
+namespace WebCore::Style::Calculation {
 
 // `Style::Calculation::Tree` is a reduced representation of `CSSCalc::Tree` used in cases where everything else (e.g all non-canonical dimensions) has been resolved except percentages, which can't be resolved until they are used as they need some value to resolve against. Currently, these are only used by the `Length` type to represent <length-percentage> values, but are implemented generically so can be used for any <*-percentage> type if the need ever arises.
 
@@ -76,9 +74,6 @@ struct ProgressNoClamp;
 struct Random;
 struct CalcMix;
 
-// Non-standard
-struct Blend;
-
 template<typename Op>
 concept Leaf = requires(Op) {
     Op::isLeaf == true;
@@ -117,6 +112,14 @@ struct Dimension {
     bool operator==(const Dimension&) const = default;
 };
 
+// The `size` keyword of calc-size(). Carries no value because it stands for the used value of the
+// calc-size basis, which is not known until layout resolves it.
+struct Size {
+    static constexpr bool isLeaf = true;
+
+    bool operator==(const Size&) const = default;
+};
+
 template<typename Op> struct IndirectNode {
     UniqueRef<Op> op;
 
@@ -135,6 +138,7 @@ using Node = Variant<
     Number,
     Percentage,
     Dimension,
+    Size,
     IndirectNode<Sum>,
     IndirectNode<Product>,
     IndirectNode<Negate>,
@@ -165,8 +169,7 @@ using Node = Variant<
     IndirectNode<Progress>,
     IndirectNode<ProgressNoClamp>,
     IndirectNode<Random>,
-    IndirectNode<CalcMix>,
-    IndirectNode<Blend>
+    IndirectNode<CalcMix>
 >;
 
 struct Child {
@@ -211,21 +214,21 @@ struct Children {
     Children& operator=(Vector<Child>&&);
     ~Children();
 
-    iterator begin() LIFETIME_BOUND;
-    iterator end() LIFETIME_BOUND;
-    reverse_iterator rbegin() LIFETIME_BOUND;
-    reverse_iterator rend() LIFETIME_BOUND;
+    NODELETE iterator begin() LIFETIME_BOUND;
+    NODELETE iterator end() LIFETIME_BOUND;
+    NODELETE reverse_iterator rbegin() LIFETIME_BOUND;
+    NODELETE reverse_iterator rend() LIFETIME_BOUND;
 
-    const_iterator begin() const LIFETIME_BOUND;
-    const_iterator end() const LIFETIME_BOUND;
-    const_reverse_iterator rbegin() const LIFETIME_BOUND;
-    const_reverse_iterator rend() const LIFETIME_BOUND;
+    NODELETE const_iterator begin() const LIFETIME_BOUND;
+    NODELETE const_iterator end() const LIFETIME_BOUND;
+    NODELETE const_reverse_iterator rbegin() const LIFETIME_BOUND;
+    NODELETE const_reverse_iterator rend() const LIFETIME_BOUND;
 
-    bool isEmpty() const;
-    size_t size() const;
+    NODELETE bool isEmpty() const;
+    NODELETE size_t size() const;
 
-    Child& operator[](size_t i) LIFETIME_BOUND;
-    const Child& operator[](size_t i) const LIFETIME_BOUND;
+    NODELETE Child& operator[](size_t i) LIFETIME_BOUND;
+    NODELETE const Child& operator[](size_t i) const LIFETIME_BOUND;
 
     bool operator==(const Children&) const = default;
 };
@@ -237,6 +240,11 @@ struct Tree {
 };
 
 size_t computeDepth(const Tree&);
+
+// Distinct from computeDepth(): substitution multiplies a tree rather than deepening it, so the two
+// bound different things.
+size_t computeNodeCount(const Tree&);
+size_t computeNodeCount(const Child&);
 
 // Math Operators.
 
@@ -436,7 +444,7 @@ struct Atan2 {
 
 // Exponential Functions - https://drafts.csswg.org/css-values-4/#exponent-funcs
 struct Pow {
-    WTF_MAKE_STRUCT_TZONE_ALLOCATED(Atan2);
+    WTF_MAKE_STRUCT_TZONE_ALLOCATED(Pow);
     static constexpr auto op = CSSCalc::Operator::Pow;
 
     Child a;
@@ -560,18 +568,6 @@ struct CalcMix {
     bool operator==(const CalcMix&) const = default;
 };
 
-// Non-standard
-struct Blend {
-    WTF_MAKE_STRUCT_TZONE_ALLOCATED(Blend);
-    static constexpr auto op = CSSCalc::Operator::Blend;
-
-    double progress;
-    Child from;
-    Child to;
-
-    bool operator==(const Blend&) const = default;
-};
-
 // MARK: Construction
 
 // Default implementation of ChildConstruction used for all indirect nodes.
@@ -591,9 +587,9 @@ template<typename Op> Child makeChild(Op&& op)
 
 // Convenience constructors
 
-Child number(double value);
-Child percentage(double value);
-Child dimension(double value);
+NODELETE Child number(double value);
+NODELETE Child percentage(double value);
+NODELETE Child dimension(double value);
 Child add(Child&& a, Child&& b);
 Child multiply(Child&& a, Child&& b);
 Child subtract(Child&& a, Child&& b);
@@ -607,43 +603,43 @@ TextStream& operator<<(TextStream&, const Tree&);
 
 // get<> overload (along with std::tuple_size and std::tuple_element below) to support destructuring of operation nodes.
 
-template<size_t I> const auto& get(const Sum& root)
+template<size_t I> const auto& get(const Sum& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.children;
 }
 
-template<size_t I> const auto& get(const Product& root)
+template<size_t I> const auto& get(const Product& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.children;
 }
 
-template<size_t I> const auto& get(const Negate& root)
+template<size_t I> const auto& get(const Negate& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.a;
 }
 
-template<size_t I> const auto& get(const Invert& root)
+template<size_t I> const auto& get(const Invert& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.a;
 }
 
-template<size_t I> const auto& get(const Min& root)
+template<size_t I> const auto& get(const Min& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.children;
 }
 
-template<size_t I> const auto& get(const Max& root)
+template<size_t I> const auto& get(const Max& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.children;
 }
 
-template<size_t I> const auto& get(const Clamp& root)
+template<size_t I> const auto& get(const Clamp& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.min;
@@ -653,7 +649,7 @@ template<size_t I> const auto& get(const Clamp& root)
         return root.max;
 }
 
-template<size_t I> const auto& get(const RoundNearest& root)
+template<size_t I> const auto& get(const RoundNearest& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.a;
@@ -661,7 +657,7 @@ template<size_t I> const auto& get(const RoundNearest& root)
         return root.b;
 }
 
-template<size_t I> const auto& get(const RoundUp& root)
+template<size_t I> const auto& get(const RoundUp& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.a;
@@ -669,7 +665,7 @@ template<size_t I> const auto& get(const RoundUp& root)
         return root.b;
 }
 
-template<size_t I> const auto& get(const RoundDown& root)
+template<size_t I> const auto& get(const RoundDown& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.a;
@@ -677,7 +673,7 @@ template<size_t I> const auto& get(const RoundDown& root)
         return root.b;
 }
 
-template<size_t I> const auto& get(const RoundToZero& root)
+template<size_t I> const auto& get(const RoundToZero& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.a;
@@ -685,7 +681,7 @@ template<size_t I> const auto& get(const RoundToZero& root)
         return root.b;
 }
 
-template<size_t I> const auto& get(const Mod& root)
+template<size_t I> const auto& get(const Mod& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.a;
@@ -693,7 +689,7 @@ template<size_t I> const auto& get(const Mod& root)
         return root.b;
 }
 
-template<size_t I> const auto& get(const Rem& root)
+template<size_t I> const auto& get(const Rem& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.a;
@@ -701,43 +697,43 @@ template<size_t I> const auto& get(const Rem& root)
         return root.b;
 }
 
-template<size_t I> const auto& get(const Sin& root)
+template<size_t I> const auto& get(const Sin& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.a;
 }
 
-template<size_t I> const auto& get(const Cos& root)
+template<size_t I> const auto& get(const Cos& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.a;
 }
 
-template<size_t I> const auto& get(const Tan& root)
+template<size_t I> const auto& get(const Tan& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.a;
 }
 
-template<size_t I> const auto& get(const Asin& root)
+template<size_t I> const auto& get(const Asin& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.a;
 }
 
-template<size_t I> const auto& get(const Acos& root)
+template<size_t I> const auto& get(const Acos& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.a;
 }
 
-template<size_t I> const auto& get(const Atan& root)
+template<size_t I> const auto& get(const Atan& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.a;
 }
 
-template<size_t I> const auto& get(const Atan2& root)
+template<size_t I> const auto& get(const Atan2& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.a;
@@ -745,7 +741,7 @@ template<size_t I> const auto& get(const Atan2& root)
         return root.b;
 }
 
-template<size_t I> const auto& get(const Pow& root)
+template<size_t I> const auto& get(const Pow& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.a;
@@ -753,19 +749,19 @@ template<size_t I> const auto& get(const Pow& root)
         return root.b;
 }
 
-template<size_t I> const auto& get(const Sqrt& root)
+template<size_t I> const auto& get(const Sqrt& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.a;
 }
 
-template<size_t I> const auto& get(const Hypot& root)
+template<size_t I> const auto& get(const Hypot& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.children;
 }
 
-template<size_t I> const auto& get(const Log& root)
+template<size_t I> const auto& get(const Log& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.a;
@@ -773,25 +769,25 @@ template<size_t I> const auto& get(const Log& root)
         return root.b;
 }
 
-template<size_t I> const auto& get(const Exp& root)
+template<size_t I> const auto& get(const Exp& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.a;
 }
 
-template<size_t I> const auto& get(const Abs& root)
+template<size_t I> const auto& get(const Abs& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.a;
 }
 
-template<size_t I> const auto& get(const Sign& root)
+template<size_t I> const auto& get(const Sign& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.a;
 }
 
-template<size_t I> const auto& get(const Progress& root)
+template<size_t I> const auto& get(const Progress& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.progress;
@@ -801,7 +797,7 @@ template<size_t I> const auto& get(const Progress& root)
         return root.to;
 }
 
-template<size_t I> const auto& get(const ProgressNoClamp& root)
+template<size_t I> const auto& get(const ProgressNoClamp& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.progress;
@@ -811,7 +807,7 @@ template<size_t I> const auto& get(const ProgressNoClamp& root)
         return root.to;
 }
 
-template<size_t I> const auto& get(const Random& root)
+template<size_t I> const auto& get(const Random& root LIFETIME_BOUND)
 {
     if constexpr (!I)
         return root.fixed;
@@ -823,20 +819,10 @@ template<size_t I> const auto& get(const Random& root)
         return root.step;
 }
 
-template<size_t I> const auto& get(const CalcMix& root)
+template<size_t I> const auto& get(const CalcMix& root LIFETIME_BOUND)
 {
     static_assert(!I);
     return root.children;
-}
-
-template<size_t I> const auto& get(const Blend& root)
-{
-    if constexpr (!I)
-        return root.progress;
-    else if constexpr (I == 1)
-        return root.from;
-    else if constexpr (I == 2)
-        return root.to;
 }
 
 // MARK: Child Definition
@@ -848,9 +834,7 @@ Child::Child(T&& value)
 {
 }
 
-} // namespace Calculation
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style::Calculation
 
 namespace std {
 
@@ -893,7 +877,6 @@ OP_TUPLE_LIKE_CONFORMANCE(Progress, 3);
 OP_TUPLE_LIKE_CONFORMANCE(ProgressNoClamp, 3);
 OP_TUPLE_LIKE_CONFORMANCE(Random, 4);
 OP_TUPLE_LIKE_CONFORMANCE(CalcMix, 1);
-OP_TUPLE_LIKE_CONFORMANCE(Blend, 3);
 
 #undef OP_TUPLE_LIKE_CONFORMANCE
 

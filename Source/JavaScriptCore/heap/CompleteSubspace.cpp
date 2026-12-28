@@ -26,7 +26,6 @@
 #include "config.h"
 #include "CompleteSubspace.h"
 
-#include "AlignedMemoryAllocator.h"
 #include "AllocatorInlines.h"
 #include "JSCellInlines.h"
 #include "LocalAllocatorInlines.h"
@@ -37,8 +36,8 @@
 
 namespace JSC {
 
-CompleteSubspace::CompleteSubspace(CString name, JSC::Heap& heap, const HeapCellType& heapCellType, AlignedMemoryAllocator* alignedMemoryAllocator)
-    : Subspace(SubspaceKind::CompleteSubspace, name, heap)
+CompleteSubspace::CompleteSubspace(ASCIICString name, JSC::Heap& heap, const HeapCellType& heapCellType, AlignedMemoryAllocator* alignedMemoryAllocator)
+    : Subspace(SubspaceKind::CompleteSubspace, WTF::move(name), heap)
 {
     initialize(heapCellType, alignedMemoryAllocator);
 }
@@ -62,15 +61,15 @@ Allocator CompleteSubspace::allocatorForSlow(size_t size)
     // just-as-good solution would be to return null if we're in the JIT since the JIT treats null
     // allocator as "please always take the slow path". But, that could lead to performance
     // surprises and the algorithm here is pretty easy. Only this code has to hold the lock, to
-    // prevent simultaneously BlockDirectory creations from multiple threads. This code ensures
-    // that any "forEachAllocator" traversals will only see this allocator after it's initialized
-    // enough: it will have 
+    // prevent simultaneously BlockDirectory creations from multiple threads. Readers that do not take
+    // the lock, such as allocatorFor() on JIT threads and "forEachAllocator" traversals, must only see
+    // this allocator after it is fully initialized.
     Locker locker { m_space.directoryLock() };
     if (Allocator allocator = m_allocatorForSizeStep[index])
         return allocator;
 
     if (false)
-        dataLog("Creating BlockDirectory/LocalAllocator for ", m_name, ", ", attributes(), ", ", sizeClass, ".\n");
+        dataLog("Creating BlockDirectory/LocalAllocator for ", name(), ", ", attributes(), ", ", sizeClass, ".\n");
     
     std::unique_ptr<BlockDirectory> uniqueDirectory = makeUnique<BlockDirectory>(sizeClass);
     BlockDirectory* directory = uniqueDirectory.get();
@@ -85,6 +84,7 @@ Allocator CompleteSubspace::allocatorForSlow(size_t size)
     m_localAllocators.append(WTF::move(uniqueLocalAllocator));
     
     Allocator allocator(localAllocator);
+    WTF::storeStoreFence();
     
     index = MarkedSpace::sizeClassToIndex(sizeClass);
     for (;;) {
@@ -98,7 +98,6 @@ Allocator CompleteSubspace::allocatorForSlow(size_t size)
     }
     
     directory->setNextDirectoryInSubspace(m_firstDirectory);
-    m_alignedMemoryAllocator->registerDirectory(m_space.heap(), directory);
     WTF::storeStoreFence();
     m_firstDirectory = directory;
     return allocator;
@@ -128,7 +127,23 @@ void* CompleteSubspace::tryAllocateSlow(VM& vm, size_t size, GCDeferralContext* 
         dataLog("Requested allocation size: ", size, "\n");
         RELEASE_ASSERT_NOT_REACHED();
     }
-    
+
+    return tryAllocatePrecise(vm, size, deferralContext, /* zeroed */ false);
+}
+
+void* CompleteSubspace::tryAllocateZeroedLarge(VM& vm, size_t size, GCDeferralContext* deferralContext)
+{
+    if constexpr (validateDFGDoesGC)
+        vm.verifyCanGC();
+
+    ASSERT(size > MarkedSpace::largeCutoff);
+    sanitizeStackForVM(vm);
+
+    return tryAllocatePrecise(vm, size, deferralContext, /* zeroed */ true);
+}
+
+void* CompleteSubspace::tryAllocatePrecise(VM& vm, size_t size, GCDeferralContext* deferralContext, bool zeroed)
+{
     vm.heap.collectIfNecessaryOrDefer(deferralContext);
     if (Options::maxHeapSizeAsRAMSizeMultiple()) [[unlikely]] {
         if (vm.heap.capacity() > static_cast<uint64_t>(Options::maxHeapSizeAsRAMSizeMultiple()) * static_cast<uint64_t>(WTF::ramSize()))
@@ -136,10 +151,10 @@ void* CompleteSubspace::tryAllocateSlow(VM& vm, size_t size, GCDeferralContext* 
     }
 
     size = WTF::roundUpToMultipleOf<MarkedSpace::sizeStep>(size);
-    PreciseAllocation* allocation = PreciseAllocation::tryCreate(vm.heap, size, this, m_space.m_preciseAllocations.size());
+    PreciseAllocation* allocation = PreciseAllocation::tryCreate(vm.heap, size, this, m_space.m_preciseAllocations.size(), zeroed);
     if (!allocation)
         return nullptr;
-    
+
     m_preciseAllocations.append(allocation);
     m_space.registerPreciseAllocation(allocation, /* isNewAllocation */ true);
     return allocation->cell();
@@ -203,7 +218,7 @@ void* CompleteSubspace::reallocatePreciseAllocationNonVirtual(VM& vm, HeapCell* 
 
 void CompleteSubspace::prepareAllAllocators()
 {
-    for (unsigned i = MarkedSpace::numSizeClasses - 1; i--;) {
+    for (unsigned i = MarkedSpace::numSizeClasses; i--;) {
         if (!m_allocatorForSizeStep[i])
             allocatorForSlow(MarkedSpace::s_sizeClassForSizeStep[i]);
         ASSERT(m_allocatorForSizeStep[i]);

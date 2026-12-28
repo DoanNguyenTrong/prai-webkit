@@ -26,10 +26,12 @@
 #pragma once
 
 #include "AuxiliaryProcess.h"
+#include "BidiPreloadScripts.h"
 #include "CacheModel.h"
 #include "EventDispatcher.h"
 #include "IdentifierTypes.h"
 #include "NetworkProcessConnection.h"
+#include "RemoteSnapshotIdentifier.h"
 #include "ScriptTrackingPrivacyFilter.h"
 #include "SharedPreferencesForWebProcess.h"
 #include "StorageAreaMapIdentifier.h"
@@ -40,12 +42,15 @@
 #include <WebCore/ActivityState.h>
 #include <WebCore/BackForwardFrameItemIdentifier.h>
 #include <WebCore/CaptionUserPreferences.h>
+#include <WebCore/FourCC.h>
 #include <WebCore/FrameIdentifier.h>
-#include <WebCore/NetworkStorageSession.h>
+#include <WebCore/MediaSessionIdentifier.h>
 #include <WebCore/PageIdentifier.h>
 #include <WebCore/ProcessIdentity.h>
 #include <WebCore/RegistrableDomain.h>
+#include <WebCore/RenderingMode.h>
 #include <WebCore/ServiceWorkerTypes.h>
+#include <WebCore/ThirdPartyCookieBlockingMode.h>
 #include <WebCore/Timer.h>
 #include <WebCore/UserGestureTokenIdentifier.h>
 #include <pal/HysteresisActivity.h>
@@ -81,7 +86,7 @@ OBJC_CLASS NSMutableDictionary;
 #include "RendererBufferTransportMode.h"
 #endif
 
-#if PLATFORM(IOS_FAMILY)
+#if ENABLE(UI_SIDE_COMPOSITING)
 #include "ViewUpdateDispatcher.h"
 #endif
 
@@ -110,6 +115,7 @@ class SecurityOriginData;
 class Site;
 class UserGestureToken;
 
+enum class AccessibilityMode : uint8_t;
 enum class EventMakesGamepadsVisible : bool;
 enum class PlatformMediaSessionRemoteControlCommandType : uint8_t;
 enum class RenderAsTextFlag : uint16_t;
@@ -180,13 +186,8 @@ struct WebTransportSessionIdentifierType;
 struct WebsiteData;
 struct WebsiteDataStoreParameters;
 
-#if USE(LIBRICE)
-class RiceBackendProxy;
-struct RiceBackendIdentifierType;
-using RiceBackendIdentifier = ObjectIdentifier<RiceBackendIdentifierType>;
-#endif
-
 enum class RemoteWorkerType : uint8_t;
+enum class SelectionInSnapshot : bool;
 enum class WebsiteDataType : uint32_t;
 
 using ContentWorldIdentifier = WebCore::ProcessQualified<ObjectIdentifier<ContentWorldIdentifierType>>;
@@ -232,10 +233,10 @@ public:
         m_supplements.add(T::supplementName(), const_cast<std::unique_ptr<WebProcessSupplement>&&>(makeUniqueWithoutRefCountedCheck<T, WebProcessSupplement>(*this)));
     }
 
-    WebNotificationManager& notificationManager();
-    WebGeolocationManager& geolocationManager();
+    WebNotificationManager& notificationManager() LIFETIME_BOUND;
+    WebGeolocationManager& geolocationManager() LIFETIME_BOUND;
 #if ENABLE(MEDIA_STREAM)
-    UserMediaCaptureManager& userMediaCaptureManager();
+    UserMediaCaptureManager& userMediaCaptureManager() LIFETIME_BOUND;
 #endif
 
     // ref() & deref() do nothing since WebProcess is a singleton object.
@@ -245,15 +246,20 @@ public:
 
     WebPage* webPage(WebCore::PageIdentifier) const;
     void createWebPage(WebCore::PageIdentifier, WebPageCreationParameters&&);
+#if ENABLE(WEBDRIVER_BIDI)
+    void setBidiPreloadScripts(WebCore::PageIdentifier, BidiPreloadScripts&&, CompletionHandler<void()>&&);
+    void clearBidiPreloadScripts(const String& sessionIdentifier);
+#endif
     Awaitable<unsigned> countWebPagesForTesting();
     void removeWebPage(WebCore::PageIdentifier);
-    WebPage* NODELETE focusedWebPage() const;
+    NODELETE WebPage* focusedWebPage() const;
     bool hasEverHadAnyWebPages() const { return m_hasEverHadAnyWebPages; }
     bool isBroadcastChannelEnabled() const { return m_isBroadcastChannelEnabled; }
 
-    InjectedBundle* injectedBundle() const { return m_injectedBundle.get(); }
+    InjectedBundle* injectedBundle() const LIFETIME_BOUND { return m_injectedBundle.get(); }
     
     PAL::SessionID sessionID() const { ASSERT(m_sessionID); return *m_sessionID; }
+    std::optional<PAL::SessionID> sessionIDIfExists() const { return m_sessionID; }
 
     WebCore::ThirdPartyCookieBlockingMode thirdPartyCookieBlockingMode() const { return m_thirdPartyCookieBlockingMode; }
 
@@ -273,7 +279,7 @@ public:
 
     void updateStorageAccessUserAgentStringQuirks(HashMap<WebCore::RegistrableDomain, String>&&);
 
-    WebFrame* NODELETE webFrame(std::optional<WebCore::FrameIdentifier>) const;
+    NODELETE WebFrame* webFrame(std::optional<WebCore::FrameIdentifier>) const;
     void addWebFrame(WebCore::FrameIdentifier, WebFrame*);
     void removeWebFrame(WebCore::FrameIdentifier, WebPage*);
 
@@ -286,68 +292,63 @@ public:
     void setTextCheckerState(OptionSet<TextCheckerState>);
 
     EventDispatcher& eventDispatcher() LIFETIME_BOUND { return m_eventDispatcher; }
-    const SharedPreferencesForWebProcess& sharedPreferencesForWebProcessValue() const LIFETIME_BOUND { return m_sharedPreferencesForWebProcess; }
 
-    const String& uiProcessBundleIdentifier() const LIFETIME_BOUND { return m_uiProcessBundleIdentifier; }
-    WebCacheStorageProvider& cacheStorageProvider() { return m_cacheStorageProvider.get(); }
-    WebBadgeClient& badgeClient() { return m_badgeClient.get(); }
-    WebBroadcastChannelRegistry& broadcastChannelRegistry() { return m_broadcastChannelRegistry.get(); }
-    WebCookieJar& cookieJar() { return m_cookieJar.get(); }
-    WebSocketChannelManager& webSocketChannelManager() LIFETIME_BOUND { return m_webSocketChannelManager; }
-
-    NetworkProcessConnection& ensureNetworkProcessConnection();
+    NetworkProcessConnection& ensureNetworkProcessConnection() LIFETIME_BOUND;
 
     void networkProcessConnectionClosed(NetworkProcessConnection*);
-    NetworkProcessConnection* existingNetworkProcessConnection() { return m_networkProcessConnection.get(); }
-    WebLoaderStrategy& NODELETE webLoaderStrategy() LIFETIME_BOUND;
-    WebFileSystemStorageConnection& fileSystemStorageConnection();
+    NetworkProcessConnection* existingNetworkProcessConnection() LIFETIME_BOUND { return m_networkProcessConnection.get(); }
+    NODELETE WebLoaderStrategy& webLoaderStrategy() LIFETIME_BOUND;
+    WebFileSystemStorageConnection& fileSystemStorageConnection() LIFETIME_BOUND;
 
     RefPtr<WebTransportSession> webTransportSession(WebTransportSessionIdentifier);
     void addWebTransportSession(WebTransportSessionIdentifier, WebTransportSession&);
     void removeWebTransportSession(WebTransportSessionIdentifier);
 
     std::optional<SharedPreferencesForWebProcess> sharedPreferencesForWebProcess() const { return m_sharedPreferencesForWebProcess; }
+    const SharedPreferencesForWebProcess& sharedPreferencesForWebProcessValue() const LIFETIME_BOUND { return m_sharedPreferencesForWebProcess; }
     void updateSharedPreferencesForWebProcess(SharedPreferencesForWebProcess sharedPreferencesForWebProcess) { m_sharedPreferencesForWebProcess = WTF::move(sharedPreferencesForWebProcess); }
 
-#if USE(LIBRICE)
-    RefPtr<RiceBackendProxy> gstreamerIceBackend(RiceBackendIdentifier);
-    void addRiceBackend(RiceBackendIdentifier, RiceBackendProxy&);
-    void removeRiceBackend(RiceBackendIdentifier);
+#if ENABLE(GPU_PROCESS) && ENABLE(VIDEO)
+    const Vector<WebCore::FourCC>& videoCodecsDecodedInContentProcess() const LIFETIME_BOUND { return m_videoCodecsDecodedInContentProcess; }
 #endif
 
 #if ENABLE(GPU_PROCESS)
-    GPUProcessConnection& ensureGPUProcessConnection();
+    GPUProcessConnection& ensureGPUProcessConnection() LIFETIME_BOUND;
+    // Resolves a frame of a snapshot that will not be recorded, so that the snapshot does not wait for it.
+    void abandonSnapshotFrame(RemoteSnapshotIdentifier, WebCore::FrameIdentifier);
+    // Fails a snapshot whose root will not be recorded, so that nothing waits for it.
+    void failSnapshot(RemoteSnapshotIdentifier);
     GPUProcessConnection* existingGPUProcessConnection() WTF_REQUIRES_CAPABILITY(mainRunLoop) { return m_gpuProcessConnection.get(); }
     // Thread-safe.
-    RefPtr<GPUProcessConnection> existingGPUProcessConnectionOffMainThread();
+    RefPtr<GPUProcessConnection> existingGPUProcessConnectionOffMainThread() WTF_IGNORES_THREAD_SAFETY_ANALYSIS;
     // Returns timeout duration for GPU process connections. Thread-safe.
-    Seconds NODELETE gpuProcessTimeoutDuration() const;
+    NODELETE Seconds gpuProcessTimeoutDuration() const;
     void gpuProcessConnectionClosed();
     void gpuProcessConnectionDidBecomeUnresponsive();
 
 #if PLATFORM(COCOA) && USE(LIBWEBRTC)
-    LibWebRTCCodecs& libWebRTCCodecs();
+    LibWebRTCCodecs& libWebRTCCodecs() LIFETIME_BOUND;
 #endif
 #if ENABLE(MEDIA_STREAM) && PLATFORM(COCOA)
-    AudioMediaStreamTrackRendererInternalUnitManager& audioMediaStreamTrackRendererInternalUnitManager();
+    AudioMediaStreamTrackRendererInternalUnitManager& audioMediaStreamTrackRendererInternalUnitManager() LIFETIME_BOUND;
 #endif
 #if ENABLE(LEGACY_ENCRYPTED_MEDIA)
-    RemoteLegacyCDMFactory& legacyCDMFactory();
+    RemoteLegacyCDMFactory& legacyCDMFactory() LIFETIME_BOUND;
 #endif
 #if ENABLE(ENCRYPTED_MEDIA)
-    RemoteCDMFactory& cdmFactory();
+    RemoteCDMFactory& cdmFactory() LIFETIME_BOUND;
 #endif
-    RemoteMediaEngineConfigurationFactory& mediaEngineConfigurationFactory();
+    RemoteMediaEngineConfigurationFactory& mediaEngineConfigurationFactory() LIFETIME_BOUND;
 #endif // ENABLE(GPU_PROCESS)
 
 #if ENABLE(MODEL_PROCESS)
-    ModelProcessConnection& ensureModelProcessConnection();
+    ModelProcessConnection& ensureModelProcessConnection() LIFETIME_BOUND;
     void modelProcessConnectionClosed(ModelProcessConnection&);
-    ModelProcessConnection* existingModelProcessConnection() { return m_modelProcessConnection.get(); }
+    ModelProcessConnection* existingModelProcessConnection() LIFETIME_BOUND { return m_modelProcessConnection.get(); }
 #endif // ENABLE(MODEL_PROCESS)
 
 #if USE(LIBWEBRTC)
-    LibWebRTCNetwork& libWebRTCNetwork();
+    LibWebRTCNetwork& libWebRTCNetwork() LIFETIME_BOUND;
 #endif
 
     void setCacheModel(CacheModel);
@@ -363,7 +364,7 @@ public:
 
     void registerStorageAreaMap(StorageAreaMap&);
     void unregisterStorageAreaMap(StorageAreaMap&);
-    WeakPtr<StorageAreaMap> NODELETE storageAreaMap(StorageAreaMapIdentifier) const;
+    NODELETE WeakPtr<StorageAreaMap> storageAreaMap(StorageAreaMapIdentifier) const;
 
 #if PLATFORM(COCOA)
     RetainPtr<CFDataRef> sourceApplicationAuditData() const;
@@ -376,13 +377,19 @@ public:
     void releaseSystemMallocMemory();
 #endif
 
+    const String& uiProcessBundleIdentifier() const LIFETIME_BOUND { return m_uiProcessBundleIdentifier; }
+
     void updateActivePages(const String& overrideDisplayName);
     void getActivePagesOriginsForTesting(CompletionHandler<void(Vector<String>&&)>&&);
+    void getUnhandledMessagesForTesting(CompletionHandler<void(std::optional<uint64_t>, Vector<String>&&)>&&);
     void pageActivityStateDidChange(WebCore::PageIdentifier, OptionSet<WebCore::ActivityState> changed);
 
     void setHiddenPageDOMTimerThrottlingIncreaseLimit(Seconds);
 
     void releaseMemory(CompletionHandler<void()>&&);
+#if PLATFORM(COCOA)
+    void simulateMemoryPressureForTesting(bool isCritical);
+#endif
     void prepareToSuspend(bool isSuspensionImminent, MonotonicTime estimatedSuspendTime, CompletionHandler<void()>&&);
     void processDidResume();
 
@@ -407,14 +414,19 @@ public:
 
     WebAutomationSessionProxy* automationSessionProxy() LIFETIME_BOUND { return m_automationSessionProxy.get(); }
 #if ENABLE(MODEL_PROCESS)
-    ModelProcessModelPlayerManager& modelProcessModelPlayerManager() { return m_modelProcessModelPlayerManager.get(); }
+    ModelProcessModelPlayerManager& modelProcessModelPlayerManager() LIFETIME_BOUND { return m_modelProcessModelPlayerManager.get(); }
 #endif
+    WebCacheStorageProvider& cacheStorageProvider() LIFETIME_BOUND { return m_cacheStorageProvider.get(); }
+    WebBadgeClient& badgeClient() LIFETIME_BOUND { return m_badgeClient.get(); }
 #if ENABLE(GPU_PROCESS) && ENABLE(VIDEO)
-    RemoteMediaPlayerManager& remoteMediaPlayerManager() { return m_remoteMediaPlayerManager.get(); }
+    RemoteMediaPlayerManager& remoteMediaPlayerManager() LIFETIME_BOUND { return m_remoteMediaPlayerManager.get(); }
 #endif
 #if ENABLE(GPU_PROCESS) && HAVE(AVASSETREADER)
-    RemoteImageDecoderAVFManager& remoteImageDecoderAVFManager() { return m_remoteImageDecoderAVFManager.get(); }
+    RemoteImageDecoderAVFManager& remoteImageDecoderAVFManager() LIFETIME_BOUND { return m_remoteImageDecoderAVFManager.get(); }
 #endif
+    WebBroadcastChannelRegistry& broadcastChannelRegistry() LIFETIME_BOUND { return m_broadcastChannelRegistry.get(); }
+    WebCookieJar& cookieJar() LIFETIME_BOUND { return m_cookieJar.get(); }
+    WebSocketChannelManager& webSocketChannelManager() LIFETIME_BOUND { return m_webSocketChannelManager; }
 
 #if PLATFORM(IOS_FAMILY) && !PLATFORM(MACCATALYST)
     float backlightLevel() const { return m_backlightLevel; }
@@ -430,7 +442,9 @@ public:
 #if PLATFORM(MAC) || PLATFORM(MACCATALYST)
     static void setAllowAXAuthenticationForTesting(bool);
 #endif
-    void NODELETE powerSourceDidChange(bool);
+#if PLATFORM(MAC)
+    NODELETE void powerSourceDidChange(bool);
+#endif
 #endif
 
 #if PLATFORM(MAC)
@@ -442,6 +456,10 @@ public:
     void postObserverNotification(const String& message);
     void getNotifyStateForTesting(const String&, CompletionHandler<void(std::optional<uint64_t>)>&&);
     void setNotifyState(const String&, uint64_t state);
+#endif
+
+#if ENABLE(SCRIPT_SOURCE_PROFILING) && ENABLE(IPC_TESTING_API)
+    void flushScriptSourceProfilerForTesting(CompletionHandler<void()>&&);
 #endif
 
 #if ENABLE(CONTENT_EXTENSIONS)
@@ -467,19 +485,33 @@ public:
     void disableURLSchemeCheckInDataDetectors() const;
 
 #if PLATFORM(MAC)
-    void NODELETE updatePageScreenProperties();
+    NODELETE void updatePageScreenProperties();
 #endif
 
-    void NODELETE setChildProcessDebuggabilityEnabled(bool);
+    NODELETE void setChildProcessDebuggabilityEnabled(bool);
+
+    void updateProcessPreferences(const WebPreferencesStore&);
+    void updateRemoteWorkerPreferences(const WebPreferencesStore&);
+
+#if PLATFORM(COCOA)
+    // Blocks IOKit in the sandbox. The process cannot use IOKit after this, so call this only when the
+    // rendering and the media use the GPU process.
+    void blockIOKit();
+#endif
 
 #if ENABLE(GPU_PROCESS)
-    void NODELETE setUseGPUProcessForCanvasRendering(bool);
-    void NODELETE setUseGPUProcessForDOMRendering(bool);
+    // Sets the GPU process use for canvas, media and WebGL from the preferences. The pages call this when
+    // they are created, so changing the preferences later does not change the use for the existing pages.
+    void setUseGPUProcessFromPreferences(const WebPreferencesStore&);
+    NODELETE void setUseGPUProcessForCanvasRendering(bool);
+#if !PLATFORM(COCOA)
+    NODELETE void setUseGPUProcessForDOMRendering(bool);
+#endif
     void setUseGPUProcessForMedia(bool);
-    bool NODELETE shouldUseRemoteRenderingFor(WebCore::RenderingPurpose);
-#if ENABLE(WEBGL)
-    void NODELETE setUseGPUProcessForWebGL(bool);
-    bool NODELETE shouldUseRemoteRenderingForWebGL() const;
+    NODELETE bool shouldUseRemoteRenderingFor(WebCore::RenderingPurpose);
+#if ENABLE(WEBGL) && !PLATFORM(COCOA)
+    NODELETE void setUseGPUProcessForWebGL(bool);
+    NODELETE bool shouldUseRemoteRenderingForWebGL() const;
 #endif
 #endif
 
@@ -490,14 +522,16 @@ public:
 #endif
 
 #if ENABLE(MEDIA_STREAM)
-    SpeechRecognitionRealtimeMediaSourceManager& ensureSpeechRecognitionRealtimeMediaSourceManager();
+    SpeechRecognitionRealtimeMediaSourceManager& ensureSpeechRecognitionRealtimeMediaSourceManager() LIFETIME_BOUND;
 #endif
 
     bool requiresScriptTrackingPrivacyProtections(const URL&, const WebCore::SecurityOrigin& topOrigin) const;
+    bool requiresScriptTrackingPrivacyProtections(const Vector<String>& cnameChain, const WebCore::SecurityOrigin& topOrigin) const;
     bool shouldAllowScriptAccess(const URL&, const WebCore::SecurityOrigin& topOrigin, WebCore::ScriptTrackingPrivacyCategory) const;
     bool requiresConsistentPrivacyQuirkForDomain(const URL&) const;
 
     bool isLockdownModeEnabled() const { return m_isLockdownModeEnabled.value(); }
+    bool isPrintProcess() const { return m_isPrintProcess; }
     bool imageAnimationEnabled() const { return m_imageAnimationEnabled; }
     bool videoAutoplayPreviewsEnabled() const { return m_videoAutoplayPreviewsEnabled; }
 #if ENABLE(ACCESSIBILITY_NON_BLINKING_CURSOR)
@@ -544,7 +578,7 @@ public:
     void registerFontMap(HashMap<String, URL>&&, HashMap<String, Vector<String>>&&, Vector<SandboxExtension::Handle>&& sandboxExtensions);
 #endif
 
-    void didReceiveRemoteCommand(WebCore::PlatformMediaSessionRemoteControlCommandType, const WebCore::PlatformMediaSessionRemoteCommandArgument&);
+    void didReceiveRemoteCommand(WebCore::PlatformMediaSessionRemoteControlCommandType, const WebCore::PlatformMediaSessionRemoteCommandArgument&, std::optional<WebCore::MediaSessionIdentifier> targetSession);
 
 #if ENABLE(INITIALIZE_ACCESSIBILITY_ON_DEMAND)
     void initializeAccessibility(Vector<SandboxExtension::Handle>&&);
@@ -583,7 +617,7 @@ private:
 
     void platformTerminate();
 
-    void NODELETE setHasSuspendedPageProxy(bool);
+    NODELETE void setHasSuspendedPageProxy(bool);
     void setIsInProcessCache(bool, CompletionHandler<void()>&&);
     void markIsNoLongerPrewarmed();
 
@@ -605,23 +639,31 @@ private:
     void registerURLSchemeAsWebExtension(const String&) const;
 #endif
 
-    void NODELETE setDefaultRequestTimeoutInterval(double);
-    void NODELETE setAlwaysUsesComplexTextCodePath(bool);
-    void NODELETE setDisableFontSubpixelAntialiasingForTesting(bool);
+    NODELETE void setDefaultRequestTimeoutInterval(double);
+    NODELETE void setAlwaysUsesComplexTextCodePath(bool);
+    NODELETE void setDisableFontSubpixelAntialiasingForTesting(bool);
     void setTrackingPreventionEnabled(bool);
     void clearResourceLoadStatistics();
     void flushResourceLoadStatistics();
     void seedResourceLoadStatisticsForTesting(const WebCore::RegistrableDomain& firstPartyDomain, const WebCore::RegistrableDomain& thirdPartyDomain, bool shouldScheduleNotification, CompletionHandler<void()>&&);
     void userPreferredLanguagesChanged(const Vector<String>&) const;
-    void NODELETE fullKeyboardAccessModeChanged(bool fullKeyboardAccessEnabled);
+    NODELETE void fullKeyboardAccessModeChanged(bool fullKeyboardAccessEnabled);
 #if ENABLE(OPT_IN_PARTITIONED_COOKIES)
     void setOptInCookiePartitioningEnabled(bool);
 #endif
 
-    void NODELETE platformSetCacheModel(CacheModel);
+    NODELETE void platformSetCacheModel(CacheModel);
 
     void setEnhancedAccessibility(bool);
+    void setAccessibilityMode(WebCore::AccessibilityMode);
     void bindAccessibilityFrameWithData(WebCore::FrameIdentifier, std::span<const uint8_t>);
+
+#if ENABLE(GPU_PROCESS)
+    void drawFrameToSnapshot(WebCore::FrameIdentifier, const WebCore::IntRect& rectRelativeToVisibleContent, RemoteSnapshotIdentifier, WebCore::RenderingMode, const WebCore::FloatSize& scale, SelectionInSnapshot);
+#endif
+#if ENABLE(GPU_PROCESS) && PLATFORM(COCOA)
+    void prepareForPrinting(CompletionHandler<void(bool)>&&);
+#endif
 
     void startMemorySampler(SandboxExtension::Handle&&, const String&, const double);
     void stopMemorySampler();
@@ -652,29 +694,31 @@ private:
     void clearCachedPage(WebCore::BackForwardFrameItemIdentifier, CompletionHandler<void()>&&);
 
 #if ENABLE(SERVICE_CONTROLS)
-    void NODELETE setEnabledServices(bool hasImageServices, bool hasSelectionServices, bool hasRichContentServices);
+    NODELETE void setEnabledServices(bool hasImageServices, bool hasSelectionServices, bool hasRichContentServices);
 #endif
 
     void handleInjectedBundleMessage(const String& messageName, const UserData& messageBody);
     void setInjectedBundleParameter(const String& key, std::span<const uint8_t>);
     void setInjectedBundleParameters(std::span<const uint8_t>);
 
-    bool NODELETE areAllPagesSuspended() const;
+    NODELETE bool areAllPagesSuspended() const;
 
     void ensureAutomationSessionProxy(const String& sessionIdentifier);
     void destroyAutomationSessionProxy();
 
     void logDiagnosticMessageForNetworkProcessCrash();
-    bool NODELETE hasVisibleWebPage() const;
+    NODELETE bool hasVisibleWebPage() const;
     void updateCPULimit();
     enum class CPUMonitorUpdateReason { LimitHasChanged, VisibilityHasChanged };
     void updateCPUMonitorState(CPUMonitorUpdateReason);
 
     // AuxiliaryProcess
     void initializeProcess(const AuxiliaryProcessInitializationParameters&) override;
+    const IPC::MessageTable& messageTable() const final;
     void initializeProcessName(const AuxiliaryProcessInitializationParameters&) override;
     void initializeSandbox(const AuxiliaryProcessInitializationParameters&, SandboxInitializationParameters&) override;
     void initializeConnection(IPC::Connection*) override;
+    Thread::QOS connectionReceiveQueueQOS() const override { return Thread::QOS::UserInteractive; }
     bool shouldTerminate() override;
     void terminate() override;
 
@@ -728,6 +772,10 @@ private:
     void scrollerStylePreferenceChanged(bool useOverlayScrollbars);
 #endif
 
+#if HAVE(TEXT_SCALE_FACTOR)
+    void setTextScaleFactor(std::optional<float>);
+#endif
+
 #if PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)
     void setScreenProperties(WebCore::ScreenProperties&&);
 #endif
@@ -765,7 +813,7 @@ private:
     void resumeAllMediaBuffering();
 #endif
 
-    void NODELETE clearCurrentModifierStateForTesting();
+    NODELETE void clearCurrentModifierStateForTesting();
 
 #if PLATFORM(GTK) || PLATFORM(WPE)
     void sendMessageToWebProcessExtension(UserMessage&&);
@@ -781,17 +829,26 @@ private:
     void accessibilityRelayProcessSuspended(bool);
 
 #if ENABLE(LOGD_BLOCKING_IN_WEBCONTENT)
-    void initializeLogForwarding(const WebProcessCreationParameters&);
+#if ENABLE(STREAMING_IPC_IN_LOG_FORWARDING)
+    void sendCreateLogStreamToParent(IPC::Connection&, IPC::StreamServerConnectionHandle&&, LogStreamIdentifier, CompletionHandler<void()>&&) override;
+#else
+    void sendCreateLogStreamToParent(IPC::Connection&, LogStreamIdentifier, CompletionHandler<void()>&&) override;
+#endif
 #endif
 
-    bool NODELETE isProcessBeingCachedForPerformance();
+    NODELETE bool isProcessBeingCachedForPerformance();
 
     HashMap<WebCore::PageIdentifier, Ref<WebPage>> m_pageMap;
+#if ENABLE(WEBDRIVER_BIDI)
+    HashMap<WebCore::PageIdentifier, BidiPreloadScripts> m_pendingBidiPreloadScripts;
+#endif
     HashMap<PageGroupIdentifier, Ref<WebPageGroupProxy>> m_pageGroupMap;
     const RefPtr<InjectedBundle> m_injectedBundle;
 
+    Seconds m_hiddenPageDOMTimerThrottlingIncreaseLimit;
+
     EventDispatcher m_eventDispatcher;
-#if PLATFORM(IOS_FAMILY)
+#if ENABLE(UI_SIDE_COMPOSITING)
     ViewUpdateDispatcher m_viewUpdateDispatcher;
 #endif
     WebInspectorInterruptDispatcher m_webInspectorInterruptDispatcher;
@@ -829,13 +886,13 @@ private:
     Lock m_gpuProcessConnectionLock;
     RefPtr<GPUProcessConnection> m_gpuProcessConnection WTF_GUARDED_BY_CAPABILITY(mainRunLoop);
 #if PLATFORM(COCOA) && USE(LIBWEBRTC)
-    RefPtr<LibWebRTCCodecs> m_libWebRTCCodecs;
+    const RefPtr<LibWebRTCCodecs> m_libWebRTCCodecs;
 #if ENABLE(WEB_CODECS)
     RemoteVideoCodecFactory m_remoteVideoCodecFactory;
 #endif
 #endif
 #if ENABLE(MEDIA_STREAM) && PLATFORM(COCOA)
-    std::unique_ptr<AudioMediaStreamTrackRendererInternalUnitManager> m_audioMediaStreamTrackRendererInternalUnitManager;
+    const std::unique_ptr<AudioMediaStreamTrackRendererInternalUnitManager> m_audioMediaStreamTrackRendererInternalUnitManager;
 #endif
 #endif
 
@@ -885,7 +942,7 @@ private:
     bool m_loggedProcessLimitCriticalMemoryStatistics { false };
     bool m_wasVisibleSinceLastProcessSuspensionEvent { false };
 #if PLATFORM(MAC)
-    std::unique_ptr<WebCore::CPUMonitor> m_cpuMonitor;
+    const std::unique_ptr<WebCore::CPUMonitor> m_cpuMonitor;
     std::optional<double> m_cpuLimit;
 
     String m_uiProcessName;
@@ -912,6 +969,9 @@ private:
     bool m_allowExitOnMemoryPressure { true };
     std::optional<bool> m_isLockdownModeEnabled;
     std::optional<bool> m_isEnhancedSecurityEnabled;
+    static constexpr size_t maxUnhandledMessagesForTesting { 16 };
+    uint64_t m_unhandledMessageCountForTesting { 0 };
+    Vector<std::pair<IPC::MessageName, uint64_t>> m_unhandledMessagesForTesting;
 
 #if ENABLE(MEDIA_STREAM) && ENABLE(SANDBOX_EXTENSIONS)
     HashMap<String, Ref<SandboxExtension>> m_mediaCaptureSandboxExtensions;
@@ -927,11 +987,13 @@ private:
 
     HashMap<StorageAreaMapIdentifier, WeakPtr<StorageAreaMap>> m_storageAreaMaps;
 
-    void NODELETE updateIsBroadcastChannelEnabled();
+    NODELETE void updateIsBroadcastChannelEnabled();
     
     // Prewarmed WebProcesses do not have an associated sessionID yet, which is why this is an optional.
     // By the time the WebProcess gets a WebPage, it is guaranteed to have a sessionID.
     std::optional<PAL::SessionID> m_sessionID;
+
+    bool m_isPrintProcess { false };
 
     WebCore::ThirdPartyCookieBlockingMode m_thirdPartyCookieBlockingMode { WebCore::ThirdPartyCookieBlockingMode::All };
 
@@ -940,16 +1002,19 @@ private:
 #if PLATFORM(COCOA)
     HashCountedSet<String> m_pendingPasteboardWriteCounts;
     std::optional<audit_token_t> m_auditTokenForSelf;
-    RetainPtr<NSMutableDictionary> m_accessibilityRemoteFrameTokenCache;
+    const RetainPtr<NSMutableDictionary> m_accessibilityRemoteFrameTokenCache;
 #endif
 
     bool m_childProcessDebuggabilityEnabled { false };
+    Seconds m_gpuProcessTimeoutForTesting;
 
 #if ENABLE(GPU_PROCESS)
     bool m_useGPUProcessForCanvasRendering { false };
+#if !PLATFORM(COCOA)
     bool m_useGPUProcessForDOMRendering { false };
+#endif
     bool m_useGPUProcessForMedia { false };
-#if ENABLE(WEBGL)
+#if ENABLE(WEBGL) && !PLATFORM(COCOA)
     bool m_useGPUProcessForWebGL { false };
 #endif
 #endif
@@ -977,16 +1042,15 @@ private:
     Lock m_webTransportSessionsLock;
     HashMap<WebTransportSessionIdentifier, ThreadSafeWeakPtr<WebTransportSession>> m_webTransportSessions WTF_GUARDED_BY_LOCK(m_webTransportSessionsLock);
 
-#if USE(LIBRICE)
-    HashMap<RiceBackendIdentifier, ThreadSafeWeakPtr<RiceBackendProxy>> m_gstreamerIceBackends;
-#endif
-
     HashSet<WebCore::RegistrableDomain> m_domainsWithStorageAccessQuirks;
     std::unique_ptr<ScriptTrackingPrivacyFilter> m_scriptTrackingPrivacyFilter;
     std::unique_ptr<ScriptTrackingPrivacyFilter> m_consistentPrivacyQuirkFilter;
     bool m_mediaPlaybackEnabled { false };
 
     SharedPreferencesForWebProcess m_sharedPreferencesForWebProcess;
+#if ENABLE(GPU_PROCESS) && ENABLE(VIDEO)
+    Vector<WebCore::FourCC> m_videoCodecsDecodedInContentProcess;
+#endif
 
 #if ENABLE(NOTIFY_BLOCKING)
     HashMap<String, int> m_notifyTokens;

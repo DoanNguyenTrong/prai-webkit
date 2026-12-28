@@ -33,100 +33,127 @@
 #import "WebExtensionAPIKeys.h"
 #import "WebExtensionAPINamespace.h"
 #import "WebExtensionAPIWebRequest.h"
+#import <WebCore/AuthenticationChallenge.h>
+#import <WebCore/AuthenticationCocoa.h>
 #import <WebCore/HTTPStatusCodes.h>
+#import <WebCore/ResourceRequest.h>
 #import <WebCore/ResourceResponse.h>
+#import <wtf/Borrow.h>
 #import <wtf/URLParser.h>
 
 #if ENABLE(WK_WEB_EXTENSIONS)
 
 namespace WebKit {
 
-WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onBeforeRequest()
+SUPPRESS_NODELETE NSDictionary *WebExtensionAPIWebRequest::resourceType()
+{
+    // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/ResourceType
+
+    static NSDictionary *types = @{
+        @"MAIN_FRAME": mainFrameKey,
+        @"SUB_FRAME": subFrameKey,
+        @"STYLESHEET": stylesheetKey,
+        @"SCRIPT": scriptKey,
+        @"IMAGE": imageKey,
+        @"FONT": fontKey,
+        @"OBJECT": objectKey,
+        @"XMLHTTPREQUEST": xmlhttprequestKey,
+        @"PING": pingKey,
+        @"CSP_REPORT": cspReportKey,
+        @"MEDIA": mediaKey,
+        @"WEBSOCKET": websocketKey,
+        @"OTHER": otherKey,
+    };
+
+    return types;
+}
+
+WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onBeforeRequest() LIFETIME_BOUND
 {
     // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onBeforeRequest
 
     if (!m_onBeforeRequestEvent)
-        m_onBeforeRequestEvent = WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnBeforeRequest);
+        lazyInitialize(m_onBeforeRequestEvent, WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnBeforeRequest));
 
     return *m_onBeforeRequestEvent;
 }
 
-WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onBeforeSendHeaders()
+WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onBeforeSendHeaders() LIFETIME_BOUND
 {
     // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onBeforeSendHeaders
 
     if (!m_onBeforeSendHeadersEvent)
-        m_onBeforeSendHeadersEvent = WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnBeforeSendHeaders);
+        lazyInitialize(m_onBeforeSendHeadersEvent, WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnBeforeSendHeaders));
 
     return *m_onBeforeSendHeadersEvent;
 }
 
-WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onSendHeaders()
+WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onSendHeaders() LIFETIME_BOUND
 {
     // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onSendHeaders
 
     if (!m_onSendHeadersEvent)
-        m_onSendHeadersEvent = WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnSendHeaders);
+        lazyInitialize(m_onSendHeadersEvent, WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnSendHeaders));
 
     return *m_onSendHeadersEvent;
 }
 
-WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onHeadersReceived()
+WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onHeadersReceived() LIFETIME_BOUND
 {
     // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onHeadersReceived
 
     if (!m_onHeadersReceivedEvent)
-        m_onHeadersReceivedEvent = WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnHeadersReceived);
+        lazyInitialize(m_onHeadersReceivedEvent, WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnHeadersReceived));
 
     return *m_onHeadersReceivedEvent;
 }
 
-WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onAuthRequired()
+WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onAuthRequired() LIFETIME_BOUND
 {
     // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onAuthRequired
 
     if (!m_onAuthRequiredEvent)
-        m_onAuthRequiredEvent = WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnAuthRequired);
+        lazyInitialize(m_onAuthRequiredEvent, WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnAuthRequired));
 
     return *m_onAuthRequiredEvent;
 }
 
-WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onBeforeRedirect()
+WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onBeforeRedirect() LIFETIME_BOUND
 {
     // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onBeforeRedirect
 
     if (!m_onBeforeRedirectEvent)
-        m_onBeforeRedirectEvent = WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnBeforeRedirect);
+        lazyInitialize(m_onBeforeRedirectEvent, WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnBeforeRedirect));
 
     return *m_onBeforeRedirectEvent;
 }
 
-WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onResponseStarted()
+WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onResponseStarted() LIFETIME_BOUND
 {
     // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onResponseStarted
 
     if (!m_onResponseStartedEvent)
-        m_onResponseStartedEvent = WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnResponseStarted);
+        lazyInitialize(m_onResponseStartedEvent, WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnResponseStarted));
 
     return *m_onResponseStartedEvent;
 }
 
-WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onCompleted()
+WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onCompleted() LIFETIME_BOUND
 {
     // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onCompleted
 
     if (!m_onCompletedEvent)
-        m_onCompletedEvent = WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnCompleted);
+        lazyInitialize(m_onCompletedEvent, WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnCompleted));
 
     return *m_onCompletedEvent;
 }
 
-WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onErrorOccurred()
+WebExtensionAPIWebRequestEvent& WebExtensionAPIWebRequest::onErrorOccurred() LIFETIME_BOUND
 {
     // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onErrorOccurred
 
     if (!m_onErrorOccurredEvent)
-        m_onErrorOccurredEvent = WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnErrorOccurred);
+        lazyInitialize(m_onErrorOccurredEvent, WebExtensionAPIWebRequestEvent::create(*this, WebExtensionEventListenerType::WebRequestOnErrorOccurred));
 
     return *m_onErrorOccurredEvent;
 }
@@ -145,11 +172,11 @@ static NSString *toWebAPI(const WebCore::FormData& formData, const String& conte
     for (const WebCore::FormDataElement& element : formData.elements()) {
         if (auto* data = std::get_if<Vector<uint8_t>>(&element.data)) {
             if (isURLEncoded) {
-                auto dataString = String::fromUTF8(data->span());
+                auto dataString = String::fromUTF8(borrow(*data)->span());
 
                 for (auto& pair : URLParser::parseURLEncodedForm(dataString)) {
-                    RetainPtr key = pair.key.createNSString();
-                    RetainPtr value = pair.value.createNSString();
+                    RetainPtr key = createNSString(pair.key);
+                    RetainPtr value = createNSString(pair.value);
 
                     NSMutableArray *array = formDataDictionary[key.get()];
                     if (!array) {
@@ -230,19 +257,23 @@ static NSString *toWebAPI(ResourceLoadInfo::Type type)
 
 static NSMutableDictionary *webRequestDetailsForResourceLoad(const ResourceLoadInfo& resourceLoad, WebExtensionTabIdentifier tabIdentifier)
 {
+    auto parentFrameIdentifier = WebExtensionFrameConstants::NoneIdentifier;
+    if (resourceLoad.parentFrameID)
+        parentFrameIdentifier = resourceLoad.parentFrameIsMainFrame ? WebExtensionFrameConstants::MainFrameIdentifier : toWebExtensionFrameIdentifier(resourceLoad.parentFrameID);
+
     NSMutableDictionary *result = [@{
         @"frameId": resourceLoad.parentFrameID ? @(toWebAPI(toWebExtensionFrameIdentifier(resourceLoad.frameID))) : @(toWebAPI(WebExtensionFrameConstants::MainFrameIdentifier)),
-        parentFrameIdKey: resourceLoad.parentFrameID ? @(toWebAPI(toWebExtensionFrameIdentifier(resourceLoad.parentFrameID))) : @(toWebAPI(WebExtensionFrameConstants::NoneIdentifier)),
+        parentFrameIdKey: @(toWebAPI(parentFrameIdentifier)),
         requestIdKey: adoptNS([[NSString alloc] initWithFormat:@"%llu", resourceLoad.resourceLoadID.toUInt64()]).get(),
         timeStampKey: @(floor(resourceLoad.eventTimestamp.approximate<WallTime>().secondsSinceEpoch().milliseconds())),
-        @"url": resourceLoad.originalURL.string().createNSString().get(),
+        @"url": createNSString(resourceLoad.originalURL.string()).get(),
         @"tabId": @(toWebAPI(tabIdentifier)),
-        typeKey: toWebAPI(resourceLoad.type),
+        typeKey: resourceLoad.type == ResourceLoadInfo::Type::Document && resourceLoad.parentFrameID ? @"sub_frame" : toWebAPI(resourceLoad.type),
         methodKey: resourceLoad.originalHTTPMethod.createNSString().get(),
     } mutableCopy];
 
     if (resourceLoad.documentID)
-        result[@"documentId"] = resourceLoad.documentID.value().toString().createNSString().get();
+        result[@"documentId"] = createNSString(resourceLoad.documentID.value().toString()).get();
 
     return result;
 }
@@ -270,7 +301,6 @@ static NSMutableDictionary *headersReceivedDetails(const ResourceLoadInfo& resou
         statusLineKey: response.httpStatusText().createNSString().get(),
         statusCodeKey: @(response.httpStatusCode()),
         fromCacheKey: @(resourceLoad.loadedFromCache),
-        // FIXME: <rdar://problem/57132290> Add ip.
     }];
 
     return details;
@@ -284,7 +314,7 @@ void WebExtensionContextProxy::resourceLoadDidSendRequest(WebExtensionTabIdentif
     auto contentType = request.httpContentType();
 
     enumerateNamespaceObjects([&](auto& namespaceObject) {
-        namespaceObject.webRequest().onBeforeRequest().enumerateListeners(tabID, windowID, resourceLoad, [&](auto& listener, auto& extraInfo) {
+        protect(protect(namespaceObject.webRequest())->onBeforeRequest())->enumerateListeners(tabID, windowID, resourceLoad, [&](auto& listener, auto& extraInfo) {
             if (formData && extraInfo.contains(String(requestBodyKey))) {
                 if (auto *requestBody = toWebAPI(*formData, contentType, listener.globalContext()))
                     [details setObject:requestBody forKey:requestBodyKey];
@@ -298,7 +328,7 @@ void WebExtensionContextProxy::resourceLoadDidSendRequest(WebExtensionTabIdentif
 
     RetainPtr<NSArray> requestHeaders;
 
-    auto handleListeners = [&](auto& listeners) {
+    auto handleListeners = [&](WebExtensionAPIWebRequestEvent& listeners) {
         listeners.enumerateListeners(tabID, windowID, resourceLoad, [&](auto& listener, auto& extraInfo) {
             if (extraInfo.contains(String(requestHeadersKey))) {
                 if (!requestHeaders)
@@ -313,8 +343,19 @@ void WebExtensionContextProxy::resourceLoadDidSendRequest(WebExtensionTabIdentif
     };
 
     enumerateNamespaceObjects([&](auto& namespaceObject) {
-        handleListeners(namespaceObject.webRequest().onBeforeSendHeaders());
-        handleListeners(namespaceObject.webRequest().onSendHeaders());
+        handleListeners(protect(protect(namespaceObject.webRequest())->onBeforeSendHeaders()));
+        handleListeners(protect(protect(namespaceObject.webRequest())->onSendHeaders()));
+    });
+}
+
+void WebExtensionContextProxy::resourceLoadDidBlockBeforeRequest(WebExtensionTabIdentifier tabID, WebExtensionWindowIdentifier windowID, const ResourceLoadInfo& resourceLoad)
+{
+    auto *details = webRequestDetailsForResourceLoad(resourceLoad, tabID);
+
+    enumerateNamespaceObjects([&](auto& namespaceObject) {
+        protect(protect(namespaceObject.webRequest())->onBeforeRequest())->enumerateListeners(tabID, windowID, resourceLoad, [&](auto& listener, auto&) {
+            listener.call(toJSValueRef(listener.globalContext(), details));
+        });
     });
 }
 
@@ -323,7 +364,7 @@ void WebExtensionContextProxy::resourceLoadDidPerformHTTPRedirection(WebExtensio
     auto *details = headersReceivedDetails(resourceLoad, tabID, response);
     NSArray *responseHeaders;
 
-    auto handleListeners = [&](auto& listeners) {
+    auto handleListeners = [&](WebExtensionAPIWebRequestEvent& listeners) {
         listeners.enumerateListeners(tabID, windowID, resourceLoad, [&](auto& listener, auto& extraInfo) {
             if (extraInfo.contains(String(responseHeadersKey))) {
                 if (!responseHeaders)
@@ -338,19 +379,21 @@ void WebExtensionContextProxy::resourceLoadDidPerformHTTPRedirection(WebExtensio
     };
 
     enumerateNamespaceObjects([&](auto& namespaceObject) {
-        handleListeners(namespaceObject.webRequest().onHeadersReceived());
+        handleListeners(protect(protect(namespaceObject.webRequest())->onHeadersReceived()));
     });
 
-    details[redirectURLKey] = newRequest.url().string().createNSString().get();
+    details[redirectURLKey] = createNSString(newRequest.url().string()).get();
+    if (!resourceLoad.remoteIPAddress.isEmpty())
+        details[ipKey] = resourceLoad.remoteIPAddress.createNSString().get();
 
     enumerateNamespaceObjects([&](auto& namespaceObject) {
-        handleListeners(namespaceObject.webRequest().onBeforeRedirect());
+        handleListeners(protect(protect(namespaceObject.webRequest())->onBeforeRedirect()));
     });
 }
 
 void WebExtensionContextProxy::resourceLoadDidReceiveChallenge(WebExtensionTabIdentifier tabID, WebExtensionWindowIdentifier windowID, const WebCore::AuthenticationChallenge& webCoreChallenge, const ResourceLoadInfo& resourceLoad)
 {
-    auto *challenge = webCoreChallenge.nsURLAuthenticationChallenge();
+    auto *challenge = WebCore::mac(webCoreChallenge);
     auto *httpResponse = dynamic_objc_cast<NSHTTPURLResponse>(challenge.failureResponse);
     if (!httpResponse)
         return;
@@ -374,7 +417,7 @@ void WebExtensionContextProxy::resourceLoadDidReceiveChallenge(WebExtensionTabId
         details[realmKey] = realm;
 
     enumerateNamespaceObjects([&](auto& namespaceObject) {
-        namespaceObject.webRequest().onAuthRequired().invokeListenersWithArgument(details, tabID, windowID, resourceLoad);
+        protect(protect(namespaceObject.webRequest())->onAuthRequired())->invokeListenersWithArgument(details, tabID, windowID, resourceLoad);
     });
 }
 
@@ -383,8 +426,10 @@ void WebExtensionContextProxy::resourceLoadDidReceiveResponse(WebExtensionTabIde
     auto *details = headersReceivedDetails(resourceLoad, tabID, response);
     NSArray *responseHeaders;
 
-    auto handleListeners = [&](auto& listeners) {
+    auto handleListeners = [&](WebExtensionAPIWebRequestEvent& listeners, const String& ipAddress) {
         listeners.enumerateListeners(tabID, windowID, resourceLoad, [&](auto& listener, auto& extraInfo) {
+            if (!ipAddress.isEmpty())
+                details[ipKey] = ipAddress.createNSString().get();
             if (extraInfo.contains(String(responseHeadersKey))) {
                 if (!responseHeaders)
                     responseHeaders = convertHeaderFieldsToWebExtensionFormat(response.httpHeaderFields());
@@ -394,12 +439,13 @@ void WebExtensionContextProxy::resourceLoadDidReceiveResponse(WebExtensionTabIde
             listener.call(toJSValueRef(listener.globalContext(), details));
 
             [details removeObjectForKey:responseHeadersKey];
+            [details removeObjectForKey:ipKey];
         });
     };
 
     enumerateNamespaceObjects([&](auto& namespaceObject) {
-        handleListeners(namespaceObject.webRequest().onHeadersReceived());
-        handleListeners(namespaceObject.webRequest().onResponseStarted());
+        handleListeners(protect(protect(namespaceObject.webRequest())->onHeadersReceived()), { });
+        handleListeners(protect(protect(namespaceObject.webRequest())->onResponseStarted()), resourceLoad.remoteIPAddress);
     });
 }
 
@@ -410,22 +456,26 @@ void WebExtensionContextProxy::resourceLoadDidCompleteWithError(WebExtensionTabI
     if (!error.isNull()) {
         [details addEntriesFromDictionary:@{
             @"tabId": @(toWebAPI(tabID)),
-            errorKey: @"net::ERR_ABORTED"
+            errorKey: error.localizedDescription().createNSString().get()
         }];
+        if (!resourceLoad.remoteIPAddress.isEmpty())
+            details[ipKey] = resourceLoad.remoteIPAddress.createNSString().get();
 
         enumerateNamespaceObjects([&](auto& namespaceObject) {
-            namespaceObject.webRequest().onErrorOccurred().invokeListenersWithArgument(details, tabID, windowID, resourceLoad);
+            protect(protect(namespaceObject.webRequest())->onErrorOccurred())->invokeListenersWithArgument(details, tabID, windowID, resourceLoad);
         });
 
         return;
     }
 
     [details addEntriesFromDictionary:headersReceivedDetails(resourceLoad, tabID, response)];
+    if (!resourceLoad.remoteIPAddress.isEmpty())
+        details[ipKey] = resourceLoad.remoteIPAddress.createNSString().get();
 
     NSArray *responseHeaders;
 
     enumerateNamespaceObjects([&](auto& namespaceObject) {
-        namespaceObject.webRequest().onCompleted().enumerateListeners(tabID, windowID, resourceLoad, [&](auto& listener, auto& extraInfo) {
+        protect(protect(namespaceObject.webRequest())->onCompleted())->enumerateListeners(tabID, windowID, resourceLoad, [&](auto& listener, auto& extraInfo) {
             if (extraInfo.contains(String(responseHeadersKey))) {
                 if (!responseHeaders)
                     responseHeaders = convertHeaderFieldsToWebExtensionFormat(response.httpHeaderFields());

@@ -48,6 +48,7 @@ static inline std::ostream& operator<<(std::ostream& os, const ApplicationManife
     case RTL:
         return os << "ApplicationManifest::Direction::RTL";
     }
+    RELEASE_ASSERT_NOT_REACHED();
 }
 
 static inline std::ostream& operator<<(std::ostream& os, const ApplicationManifest::Display& display)
@@ -62,6 +63,7 @@ static inline std::ostream& operator<<(std::ostream& os, const ApplicationManife
     case ApplicationManifest::Display::Fullscreen:
         return os << "ApplicationManifest::Display::Fullscreen";
     }
+    RELEASE_ASSERT_NOT_REACHED();
 }
 
 static inline std::ostream& operator<<(std::ostream& os, const ScreenOrientationLockType& orientation)
@@ -84,6 +86,7 @@ static inline std::ostream& operator<<(std::ostream& os, const ScreenOrientation
     case WebCore::ScreenOrientationLockType::PortraitSecondary:
         return os << "WebCore::ScreenOrientationLockType::PortraitSecondary";
     }
+    RELEASE_ASSERT_NOT_REACHED();
 }
 
 } // namespace WebCore
@@ -155,33 +158,33 @@ public:
         auto manifest = parseString(rawJSON);
         auto value = manifest.rawJSON;
         if (isValidJSON)
-            EXPECT_STREQ(rawJSON.utf8().data(), value.utf8().data());
+            EXPECT_EQ(rawJSON, value);
         else
-            ASSERT_STREQ(rawJSON.utf8().data(), value.utf8().data());
+            ASSERT_EQ(rawJSON, value);
     }
 
     void testManifestURL(const String& expectedValue)
     {
-        testManifestURL(URL { expectedValue });
+        testManifestURL(URL { expectedValue.impl() });
     }
 
     void testManifestURL(const URL& expectedValue)
     {
         auto manifest = ApplicationManifestParser::parse("{ \"name\": \"Example\" }"_s, expectedValue, m_documentURL);
         auto value = manifest.manifestURL;
-        EXPECT_STREQ(expectedValue.string().utf8().data(), value.string().utf8().data());
+        EXPECT_EQ(expectedValue, value);
     }
 
     void testStartURL(const String& rawJSON, const String& expectedValue)
     {
-        testStartURL(rawJSON, { { }, expectedValue });
+        testStartURL(rawJSON, { { }, expectedValue.impl() });
     }
 
     void testStartURL(const String& rawJSON, const URL& expectedValue)
     {
         auto manifest = parseTopLevelProperty("start_url"_s, rawJSON);
         auto value = manifest.startURL;
-        EXPECT_STREQ(expectedValue.string().utf8().data(), value.string().utf8().data());
+        EXPECT_EQ(expectedValue, value);
     }
 
     void testDir(const String& rawJSON, ApplicationManifest::Direction expectedValue)
@@ -212,21 +215,21 @@ public:
     {
         auto manifest = parseTopLevelProperty("name"_s, rawJSON);
         auto value = manifest.name;
-        EXPECT_STREQ(expectedValue.utf8().data(), value.utf8().data());
+        EXPECT_EQ(expectedValue, value);
     }
 
     void testDescription(const String& rawJSON, const String& expectedValue)
     {
         auto manifest = parseTopLevelProperty("description"_s, rawJSON);
         auto value = manifest.description;
-        EXPECT_STREQ(expectedValue.utf8().data(), value.utf8().data());
+        EXPECT_EQ(expectedValue, value);
     }
 
     void testShortName(const String& rawJSON, const String& expectedValue)
     {
         auto manifest = parseTopLevelProperty("short_name"_s, rawJSON);
         auto value = manifest.shortName;
-        EXPECT_STREQ(expectedValue.utf8().data(), value.utf8().data());
+        EXPECT_EQ(expectedValue, value);
     }
 
     void testScope(const String& rawJSON, const String& startURL, const String& expectedValue, bool expectedIsDefaultScope)
@@ -234,7 +237,7 @@ public:
         auto manifestContent = makeString("{ \"scope\" : "_s, rawJSON, ", \"start_url\" : \""_s, startURL, "\" }"_s);
         auto manifest = parseString(manifestContent);
         auto value = manifest.scope;
-        EXPECT_STREQ(expectedValue.utf8().data(), value.string().utf8().data());
+        EXPECT_EQ(expectedValue, value.string());
         EXPECT_EQ(expectedIsDefaultScope, manifest.isDefaultScope);
     }
 
@@ -295,22 +298,22 @@ public:
     {
         auto manifest = parseIconFirstTopLevelPropertyForSrc("src"_s, rawJSON);
         auto value = manifest.icons[0].src;
-        EXPECT_STREQ(expectedValue.string().utf8().data(), value.string().utf8().data());
+        EXPECT_EQ(expectedValue, value);
 
         auto shortcutManifest = parseShortcutIconFirstTopLevelPropertyForSrc("src"_s, rawJSON);
         auto shortcutValue = shortcutManifest.shortcuts[0].icons[0].src;
-        EXPECT_STREQ(expectedValue.string().utf8().data(), shortcutValue.string().utf8().data());
+        EXPECT_EQ(expectedValue, shortcutValue);
     }
 
     void testIconsType(const String &rawJSON, const String& expectedValue)
     {
         auto manifest = parseIconFirstTopLevelProperty("type"_s, rawJSON);
         auto value = manifest.icons[0].type;
-        EXPECT_STREQ(expectedValue.utf8().data(), value.utf8().data());
+        EXPECT_EQ(expectedValue, value);
 
         auto shortcutManifest = parseShortcutIconFirstTopLevelProperty("type"_s, rawJSON);
         auto shortcutValue = shortcutManifest.shortcuts[0].icons[0].type;
-        EXPECT_STREQ(expectedValue.utf8().data(), shortcutValue.utf8().data());
+        EXPECT_EQ(expectedValue, shortcutValue);
     }
 
     void testIconsSizes(const String &rawJSON, size_t expectedCount, size_t testIndex, const String& expectedValue)
@@ -319,13 +322,13 @@ public:
         auto value = manifest.icons[0].sizes;
         EXPECT_EQ(expectedCount, value.size());
         EXPECT_TRUE(testIndex < value.size());
-        EXPECT_STREQ(expectedValue.utf8().data(), value[testIndex].utf8().data());
+        EXPECT_EQ(expectedValue, value[testIndex]);
 
         auto shortcutManifest = parseShortcutIconFirstTopLevelProperty("sizes"_s, rawJSON);
         auto shortcutValue = shortcutManifest.shortcuts[0].icons[0].sizes;
         EXPECT_EQ(expectedCount, shortcutValue.size());
         EXPECT_TRUE(testIndex < shortcutValue.size());
-        EXPECT_STREQ(expectedValue.utf8().data(), shortcutValue[testIndex].utf8().data());
+        EXPECT_EQ(expectedValue, shortcutValue[testIndex]);
     }
 
     void testIconsPurposes(const String &rawJSON, OptionSet<ApplicationManifest::Icon::Purpose> expectedValues)
@@ -343,29 +346,29 @@ public:
     {
         auto manifest = parseShortcutFirstTopLevelPropertyForURL("url"_s, rawJSON);
         auto value = manifest.shortcuts[0].url;
-        EXPECT_STREQ(expectedValue.string().utf8().data(), value.string().utf8().data());
+        EXPECT_EQ(expectedValue, value);
     }
 
     void testShortcutsName(const String &rawJSON, const String& expectedValue)
     {
         auto manifest = parseShortcutFirstTopLevelProperty("name"_s, rawJSON);
         auto value = manifest.shortcuts[0].name;
-        EXPECT_STREQ(expectedValue.utf8().data(), value.utf8().data());
+        EXPECT_EQ(expectedValue, value);
     }
 
     void testId(const String& rawJSON, const URL& expectedValue)
     {
         auto manifest = parseTopLevelProperty("id"_s, rawJSON);
         auto value = manifest.id;
-        EXPECT_STREQ(expectedValue.string().utf8().data(), value.string().utf8().data());
+        EXPECT_EQ(expectedValue, value);
     }
 
     void testId(const String& rawJSON, const URL& startURL, const String& expectedValue)
     {
-        auto manifestContent = makeString("{ \"id\" : \""_s, rawJSON, "\", \"start_url\" : \""_s, startURL.string(), "\" }"_s);
+        auto manifestContent = makeString("{ \"id\" : \""_s, rawJSON, "\", \"start_url\" : \""_s, protect(startURL.string()), "\" }"_s);
         auto manifest = parseString(manifestContent);
         auto value = manifest.id;
-        EXPECT_STREQ(expectedValue.utf8().data(), value.string().utf8().data());
+        EXPECT_EQ(expectedValue, value.string());
     }
 };
 
@@ -374,9 +377,9 @@ static void assertManifestHasDefaultValues(const URL& manifestURL, const URL& do
     EXPECT_TRUE(manifest.name.isNull());
     EXPECT_TRUE(manifest.shortName.isNull());
     EXPECT_TRUE(manifest.description.isNull());
-    EXPECT_STREQ("https://example.com/", manifest.scope.string().utf8().data());
-    EXPECT_STREQ(documentURL.string().utf8().data(), manifest.startURL.string().utf8().data());
-    EXPECT_STREQ(manifest.id.string().utf8().data(), manifest.startURL.string().utf8().data());
+    EXPECT_EQ("https://example.com/"_s, String { manifest.scope.string() });
+    EXPECT_EQ(documentURL, manifest.startURL);
+    EXPECT_EQ(manifest.id, manifest.startURL);
 }
 
 TEST_F(ApplicationManifestParserTest, DefaultManifest)
@@ -800,7 +803,7 @@ TEST_F(ApplicationManifestParserTest, Whitespace)
 {
     auto manifest = parseString("  { \"name\": \"PASS\" }\n"_s);
 
-    EXPECT_STREQ("PASS", manifest.name.utf8().data());
+    EXPECT_EQ("PASS"_s, manifest.name);
 }
 
 TEST_F(ApplicationManifestParserTest, Icons)

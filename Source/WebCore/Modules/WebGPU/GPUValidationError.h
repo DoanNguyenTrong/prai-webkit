@@ -25,6 +25,9 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
+#include "GPUError.h"
 #include "WebGPUValidationError.h"
 #include <wtf/Ref.h>
 #include <wtf/RefCounted.h>
@@ -32,32 +35,35 @@
 
 namespace WebCore {
 
-class GPUValidationError : public RefCounted<GPUValidationError> {
+class GPUValidationError final : public GPUError {
 public:
     static Ref<GPUValidationError> create(String&& message)
     {
         return adoptRef(*new GPUValidationError(WTF::move(message)));
     }
 
-    static Ref<GPUValidationError> create(Ref<WebGPU::ValidationError>&& backing)
+    static Ref<GPUValidationError> create(Ref<WebGPUValidationError>&& backing)
     {
         return adoptRef(*new GPUValidationError(WTF::move(backing)));
     }
 
     ~GPUValidationError();
 
-    const String& NODELETE message() const LIFETIME_BOUND;
+    Type type() const final { return Type::Validation; }
+    NODELETE const String& message() const LIFETIME_BOUND final;
 
-    WebGPU::ValidationError* backing() { return m_backing.get(); }
-    const WebGPU::ValidationError* backing() const { return m_backing.get(); }
+    WebGPUValidationError* backing() LIFETIME_BOUND { return m_backing.get(); }
+    const WebGPUValidationError* backing() const LIFETIME_BOUND { return m_backing.get(); }
     String stack() const { return "_"_s; }
 
 private:
     GPUValidationError(String&& message);
-    GPUValidationError(Ref<WebGPU::ValidationError>&&);
+    GPUValidationError(Ref<WebGPUValidationError>&&);
 
     String m_message;
-    RefPtr<WebGPU::ValidationError> m_backing;
+    const RefPtr<WebGPUValidationError> m_backing;
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

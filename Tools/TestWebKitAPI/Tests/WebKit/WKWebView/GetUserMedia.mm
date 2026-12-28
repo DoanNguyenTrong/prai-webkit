@@ -30,6 +30,7 @@
 #import "Helpers/cocoa/HTTPServer.h"
 #import "Helpers/PlatformUtilities.h"
 #import "Helpers/Test.h"
+#import "Helpers/cocoa/SiteIsolationTestUtilities.h"
 #import "Helpers/cocoa/TestNavigationDelegate.h"
 #import "Helpers/cocoa/TestProtocol.h"
 #import "Helpers/cocoa/TestWKWebView.h"
@@ -157,7 +158,7 @@ bool waitUntilCaptureState(WKWebView *webView, _WKMediaCaptureStateDeprecated ex
             break;
     } while (true);
 
-    NSLog(@"Expected state %s, but after 10 seconds state is %s", wkMediaCaptureStateString(expectedState).utf8().data(), wkMediaCaptureStateString(state).utf8().data());
+    SAFE_WTFLOGALWAYS("Expected state %s, but after 10 seconds state is %s", wkMediaCaptureStateString(expectedState), wkMediaCaptureStateString(state));
     return false;
 }
 
@@ -1699,6 +1700,22 @@ TEST(WebKit2, DoNotUnmuteWhenTakingAThumbnail)
 #endif
 
 #if WK_HAVE_C_SPI
+// media-session-capture.html records MediaSession action handler calls, track mute/unmute events and
+// setXXXActive() promise resolutions into a single list. Unmuting an audio capture track waits on the
+// audio session activation, so arm a wait before triggering it and await it before triggering the next
+// operation.
+static void armActionState(TestWKWebView *webView, NSString *state)
+{
+    [webView objectByCallingAsyncFunction:@"return armActionState(state)" withArguments:@{ @"state": state }];
+}
+
+static void waitForActionState(TestWKWebView *webView, NSString *state)
+{
+    NSError *error = nil;
+    [webView objectByCallingAsyncFunction:@"return awaitActionState(state)" withArguments:@{ @"state": state } error:&error];
+    EXPECT_NULL(error);
+}
+
 TEST(WebKit2, WebRTCAndRemoteCommands)
 {
     [TestProtocol registerWithScheme:@"https"];
@@ -1831,13 +1848,16 @@ TEST(WebKit2, ToggleCameraCaptureWhenRestarting)
     EXPECT_TRUE(waitUntilCameraState(webView.get(), WKMediaCaptureStateMuted));
     EXPECT_TRUE(waitUntilMicrophoneState(webView.get(), WKMediaCaptureStateMuted));
 
-    // Unmute via MediaSession.
+    // Unmute via MediaSession. Unmuting waits on the audio session activation, so arm a wait before
+    // triggering it and await it before checking the recorded order.
     cameraCaptureStateChange = false;
     done = false;
+    armActionState(webView.get(), @"unmuting camera");
     [webView stringByEvaluatingJavaScript:@"setCameraActive(true)"];
     TestWebKitAPI::Util::run(&done);
 
     EXPECT_TRUE(waitUntilCameraState(webView.get(), WKMediaCaptureStateActive));
+    waitForActionState(webView.get(), @"unmuting camera");
 
     // Validate handlers/events order.
     done = false;
@@ -1897,15 +1917,20 @@ TEST(WebKit2, ToggleMicrophoneCaptureWhenRestarting)
     EXPECT_TRUE(waitUntilCameraState(webView.get(), WKMediaCaptureStateMuted));
     EXPECT_TRUE(waitUntilMicrophoneState(webView.get(), WKMediaCaptureStateMuted));
 
-    // Unmute via MediaSession.
+    // Unmute via MediaSession. Unmuting waits on the audio session activation, so arm a wait before
+    // triggering it and await it before checking the recorded order.
     cameraCaptureStateChange = false;
     microphoneCaptureStateChange = false;
     done = false;
+    armActionState(webView.get(), @"unmuting microphone");
     [webView stringByEvaluatingJavaScript:@"setMicrophoneActive(true)"];
     TestWebKitAPI::Util::run(&done);
 
     EXPECT_TRUE(waitUntilMicrophoneState(webView.get(), WKMediaCaptureStateActive));
+    waitForActionState(webView.get(), @"unmuting microphone");
 
+    // The camera must stay muted. There is no event for "nothing happened", so give any stray unmute a
+    // chance to arrive before checking.
     sleep(0.5_s);
     EXPECT_TRUE(waitUntilCameraState(webView.get(), WKMediaCaptureStateMuted));
 
@@ -1975,7 +2000,6 @@ TEST(GetUserMedia, ClearRemoteVideoFrameObjectHeapPixelConformerUnderMemoryPress
     WKPreferencesSetBoolValueForKeyForTesting((__bridge WKPreferencesRef)[configuration preferences], true, WKStringCreateWithUTF8CString("CaptureVideoInGPUProcessEnabled"));
     WKPreferencesSetBoolValueForKeyForTesting((__bridge WKPreferencesRef)[configuration preferences], true, WKStringCreateWithUTF8CString("UseGPUProcessForMediaEnabled"));
     WKPreferencesSetBoolValueForKeyForTesting((__bridge WKPreferencesRef)[configuration preferences], true, WKStringCreateWithUTF8CString("UseGPUProcessForCanvasRenderingEnabled"));
-    WKPreferencesSetBoolValueForKeyForTesting((__bridge WKPreferencesRef)[configuration preferences], false, WKStringCreateWithUTF8CString("UseGPUProcessForDOMRenderingEnabled"));
 
     configuration.get()._mediaCaptureEnabled = YES;
     auto preferences = [configuration preferences];
@@ -2241,6 +2265,48 @@ TEST(GetUserMedia, OriginAndWebArchivePermission)
     EXPECT_EQ([delegate numberOfPrompts], 1);
     [webView removeObserver:observer.get() forKeyPath:@"microphoneCaptureState"];
     [webView removeObserver:observer.get() forKeyPath:@"cameraCaptureState"];
+}
+
+TEST(GetUserMedia, WebArchiveCrossOriginSubframe)
+{
+    RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    initializeMediaCaptureConfiguration(configuration.get());
+    enableSiteIsolation(configuration.get());
+
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500) configuration:configuration.get()]);
+    RetainPtr delegate = adoptNS([[UserMediaCaptureUIDelegate alloc] init]);
+    [webView setUIDelegate:delegate.get()];
+
+    NSDictionary *archive = @{
+        @"WebMainResource" : @{
+            @"WebResourceData" : [@"<iframe src='https://webkit.org/frame' allow='camera'></iframe>" dataUsingEncoding:NSUTF8StringEncoding],
+            @"WebResourceFrameName" : @"",
+            @"WebResourceMIMEType" : @"text/html",
+            @"WebResourceTextEncodingName" : @"UTF-8",
+            @"WebResourceURL" : @"https://example.com/"
+        },
+        @"WebSubframeArchives" : @[ @{
+            @"WebMainResource" : @{
+                @"WebResourceData" : [@"frame" dataUsingEncoding:NSUTF8StringEncoding],
+                @"WebResourceFrameName" : @"<!--frame1-->",
+                @"WebResourceMIMEType" : @"text/html",
+                @"WebResourceTextEncodingName" : @"UTF-8",
+                @"WebResourceURL" : @"https://webkit.org/frame"
+            }
+        } ],
+    };
+    RetainPtr archiveURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"WebArchiveCrossOriginSubframe.webarchive"]];
+    [[NSPropertyListSerialization dataWithPropertyList:archive format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil] writeToURL:archiveURL.get() atomically:YES];
+    [webView loadFileURL:archiveURL.get() allowingReadAccessToURL:archiveURL.get()];
+    [webView _test_waitForDidFinishNavigation];
+    [[NSFileManager defaultManager] removeItemAtURL:archiveURL.get() error:nil];
+
+    __block bool doneEvaluatingJavaScript { false };
+    [webView callAsyncJavaScript:@"try { await navigator.mediaDevices.getUserMedia({ audio: false, video: true }); return null; } catch (err) { return err.name; }" arguments:nil inFrame:[webView firstChildFrame] inContentWorld:WKContentWorld.pageWorld completionHandler:^(id result, NSError *error) {
+        EXPECT_NULL(error);
+        doneEvaluatingJavaScript = true;
+    }];
+    TestWebKitAPI::Util::run(&doneEvaluatingJavaScript);
 }
 #endif
 

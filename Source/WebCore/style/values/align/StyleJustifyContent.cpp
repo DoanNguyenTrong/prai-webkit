@@ -30,51 +30,7 @@
 #include "StyleBuilderChecking.h"
 #include "StylePrimitiveNumericTypes+CSSValueConversion.h"
 
-namespace WebCore {
-namespace Style {
-
-StyleContentAlignmentData JustifyContent::resolve(std::optional<StyleContentAlignmentData> valueForNormal) const
-{
-    auto resolveOverflowPosition = [&](auto contentPosition) -> StyleContentAlignmentData {
-        switch (overflowPosition()) {
-        case OverflowPositionKind::None:
-            return { contentPosition, ContentDistribution::Default };
-        case OverflowPositionKind::Unsafe:
-            return { contentPosition, ContentDistribution::Default, OverflowAlignment::Unsafe };
-        case OverflowPositionKind::Safe:
-            return { contentPosition, ContentDistribution::Default, OverflowAlignment::Safe };
-        }
-        RELEASE_ASSERT_NOT_REACHED();
-    };
-
-    switch (primary()) {
-    case PrimaryKind::Normal:
-        return valueForNormal.value_or(ContentPosition::Normal);
-    case PrimaryKind::SpaceBetween:
-        return { ContentPosition::Normal, ContentDistribution::SpaceBetween };
-    case PrimaryKind::SpaceAround:
-        return { ContentPosition::Normal, ContentDistribution::SpaceAround };
-    case PrimaryKind::SpaceEvenly:
-        return { ContentPosition::Normal, ContentDistribution::SpaceEvenly };
-    case PrimaryKind::Stretch:
-        return { ContentPosition::Normal, ContentDistribution::Stretch };
-    case PrimaryKind::Center:
-        return resolveOverflowPosition(ContentPosition::Center);
-    case PrimaryKind::Start:
-        return resolveOverflowPosition(ContentPosition::Start);
-    case PrimaryKind::End:
-        return resolveOverflowPosition(ContentPosition::End);
-    case PrimaryKind::FlexStart:
-        return resolveOverflowPosition(ContentPosition::FlexStart);
-    case PrimaryKind::FlexEnd:
-        return resolveOverflowPosition(ContentPosition::FlexEnd);
-    case PrimaryKind::Left:
-        return resolveOverflowPosition(ContentPosition::Left);
-    case PrimaryKind::Right:
-        return resolveOverflowPosition(ContentPosition::Right);
-    }
-    RELEASE_ASSERT_NOT_REACHED();
-}
+namespace WebCore::Style {
 
 // MARK: - Conversion
 
@@ -83,31 +39,31 @@ auto CSSValueConversion<JustifyContent>::operator()(BuilderState& state, const C
     if (RefPtr keywordValue = dynamicDowncast<CSSKeywordValue>(value)) {
         switch (keywordValue->valueID()) {
         // <normal>
-        case CSSValueNormal:
+        case CSSValueID::Normal:
             return CSS::Keyword::Normal { };
         // <content-distribution>
-        case CSSValueSpaceBetween:
+        case CSSValueID::SpaceBetween:
             return CSS::Keyword::SpaceBetween { };
-        case CSSValueSpaceAround:
+        case CSSValueID::SpaceAround:
             return CSS::Keyword::SpaceAround { };
-        case CSSValueSpaceEvenly:
+        case CSSValueID::SpaceEvenly:
             return CSS::Keyword::SpaceEvenly { };
-        case CSSValueStretch:
+        case CSSValueID::Stretch:
             return CSS::Keyword::Stretch { };
         // <overflow-position>? [ <content-position> | left | right ]
-        case CSSValueCenter:
+        case CSSValueID::Center:
             return CSS::Keyword::Center { };
-        case CSSValueStart:
+        case CSSValueID::Start:
             return CSS::Keyword::Start { };
-        case CSSValueEnd:
+        case CSSValueID::End:
             return CSS::Keyword::End { };
-        case CSSValueFlexStart:
+        case CSSValueID::FlexStart:
             return CSS::Keyword::FlexStart { };
-        case CSSValueFlexEnd:
+        case CSSValueID::FlexEnd:
             return CSS::Keyword::FlexEnd { };
-        case CSSValueLeft:
+        case CSSValueID::Left:
             return CSS::Keyword::Left { };
-        case CSSValueRight:
+        case CSSValueID::Right:
             return CSS::Keyword::Right { };
         default:
             state.setCurrentPropertyInvalidAtComputedValueTime();
@@ -121,19 +77,19 @@ auto CSSValueConversion<JustifyContent>::operator()(BuilderState& state, const C
 
     auto consumeAfterOverflowPosition = [&](auto overflowPosition, auto secondValueID) -> JustifyContent {
         switch (secondValueID) {
-        case CSSValueCenter:
+        case CSSValueID::Center:
             return { CSS::Keyword::Center { }, overflowPosition };
-        case CSSValueStart:
+        case CSSValueID::Start:
             return { CSS::Keyword::Start { }, overflowPosition };
-        case CSSValueEnd:
+        case CSSValueID::End:
             return { CSS::Keyword::End { }, overflowPosition };
-        case CSSValueFlexStart:
+        case CSSValueID::FlexStart:
             return { CSS::Keyword::FlexStart { }, overflowPosition };
-        case CSSValueFlexEnd:
+        case CSSValueID::FlexEnd:
             return { CSS::Keyword::FlexEnd { }, overflowPosition };
-        case CSSValueLeft:
+        case CSSValueID::Left:
             return { CSS::Keyword::Left { }, overflowPosition };
-        case CSSValueRight:
+        case CSSValueID::Right:
             return { CSS::Keyword::Right { }, overflowPosition };
         default:
             state.setCurrentPropertyInvalidAtComputedValueTime();
@@ -142,9 +98,9 @@ auto CSSValueConversion<JustifyContent>::operator()(BuilderState& state, const C
     };
 
     switch (pair->first->valueID()) {
-    case CSSValueUnsafe:
+    case CSSValueID::Unsafe:
         return consumeAfterOverflowPosition(CSS::Keyword::Unsafe { }, pair->second->valueID());
-    case CSSValueSafe:
+    case CSSValueID::Safe:
         return consumeAfterOverflowPosition(CSS::Keyword::Safe { }, pair->second->valueID());
     default:
         state.setCurrentPropertyInvalidAtComputedValueTime();
@@ -152,5 +108,4 @@ auto CSSValueConversion<JustifyContent>::operator()(BuilderState& state, const C
     }
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

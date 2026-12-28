@@ -48,6 +48,7 @@
 #import <WebCore/ScrollingTreeFrameScrollingNode.h>
 #import <WebCore/ScrollingTreeScrollingNode.h>
 #import <wtf/BlockObjCExceptions.h>
+#import <wtf/Scope.h>
 #import <wtf/SetForScope.h>
 #import <wtf/SystemTracing.h>
 #import <wtf/TZoneMallocInlines.h>
@@ -108,12 +109,14 @@
             _scrollPerfIntervalState = ScrollPerfIntervalState::Inactive;
         }
         if (_scrollPerfIntervalState == ScrollPerfIntervalState::Inactive) {
-            WTFBeginSignpostAlways(nullptr, ScrollingPerformanceTestFingerDownInterval, "isAnimation=YES;");
+            WTFBeginSignpostAlways(nullptr, ScrollingPerformanceTestFingerDownInterval, "isAnimation=YES; currentURL=%" PRIVATE_LOG_STRING, makeUTF8CString(scrollingTreeNodeDelegate->currentURL()));
             _scrollPerfIntervalState = ScrollPerfIntervalState::FingerDown;
         }
     }
 
     _inUserInteraction = YES;
+    _pendingSnapContentOffset = std::nullopt;
+    _isAnimatingToSnapContentOffset = NO;
 
     if (scrollView.panGestureRecognizer.state == UIGestureRecognizerStateBegan)
         scrollingTreeNodeDelegate->scrollViewWillStartPanGesture();
@@ -159,6 +162,15 @@
             targetContentOffset->y = potentialSnapPosition;
     }
 
+    // FIXME: Remove this workaround once UIKit no longer decelerates very slowly towards a target that lies against the
+    // direction of the velocity (rdar://189252768). This happens when flicking past the last snap position. Stop the
+    // momentum here and animate to the snap position once dragging ends.
+    CGPoint currentContentOffset = scrollView.contentOffset;
+    if (!snapOffsetsInfo.isEmpty() && ((targetContentOffset->x - currentContentOffset.x) * velocity.x < 0 || (targetContentOffset->y - currentContentOffset.y) * velocity.y < 0)) {
+        _pendingSnapContentOffset = *targetContentOffset;
+        *targetContentOffset = currentContentOffset;
+    }
+
     if (originalHorizontalSnapPosition != scrollingNode->currentHorizontalSnapPointIndex()
         || originalVerticalSnapPosition != scrollingNode->currentVerticalSnapPointIndex()) {
         scrollingTreeNodeDelegate->currentSnapPointIndicesDidChange(scrollingNode->currentHorizontalSnapPointIndex(), scrollingNode->currentVerticalSnapPointIndex());
@@ -177,9 +189,15 @@
             _scrollPerfIntervalState = ScrollPerfIntervalState::Inactive;
         }
         if (willDecelerate && _scrollPerfIntervalState == ScrollPerfIntervalState::Inactive) {
-            WTFBeginSignpostAlways(nullptr, ScrollingPerformanceTestMomentumInterval, "isAnimation=YES;");
+            WTFBeginSignpostAlways(nullptr, ScrollingPerformanceTestMomentumInterval, "isAnimation=YES; currentURL=%" PRIVATE_LOG_STRING, makeUTF8CString(scrollingTreeNodeDelegate->currentURL()));
             _scrollPerfIntervalState = ScrollPerfIntervalState::Momentum;
         }
+    }
+
+    if (auto pendingSnapContentOffset = std::exchange(_pendingSnapContentOffset, std::nullopt); pendingSnapContentOffset && !willDecelerate) {
+        _isAnimatingToSnapContentOffset = YES;
+        [scrollView setContentOffset:*pendingSnapContentOffset animated:YES];
+        return;
     }
 
     if (_inUserInteraction && !willDecelerate) {
@@ -214,6 +232,15 @@
     CheckedPtr scrollingTreeNodeDelegate = _scrollingTreeNodeDelegate.get();
     if (!scrollingTreeNodeDelegate) [[unlikely]]
         return;
+
+    // Replacing a running scroll animation ends it, but scrolling goes on with the new animation.
+    if (_isReplacingScrollAnimation)
+        return;
+
+    if (std::exchange(_isAnimatingToSnapContentOffset, NO) && _inUserInteraction) {
+        _inUserInteraction = NO;
+        scrollingTreeNodeDelegate->scrollViewDidScroll(scrollView.contentOffset, _inUserInteraction);
+    }
 
     scrollingTreeNodeDelegate->scrollDidEnd();
 }
@@ -377,7 +404,7 @@ void ScrollingTreeScrollingNodeDelegateIOS::commitStateAfterChildren(const Scrol
         RetainPtr scrollView = this->scrollView();
         if (scrollingStateNode.hasChangedProperty(ScrollingStateNode::Property::ScrollContainerLayer)) {
             if (!m_scrollViewDelegate)
-                m_scrollViewDelegate = adoptNS([[WKScrollingNodeScrollViewDelegate alloc] initWithScrollingTreeNodeDelegate:*this]);
+                lazyInitialize(m_scrollViewDelegate, adoptNS([[WKScrollingNodeScrollViewDelegate alloc] initWithScrollingTreeNodeDelegate:*this]));
 
             scrollView.get().scrollsToTop = NO;
             scrollView.get().delegate = m_scrollViewDelegate.get();
@@ -385,7 +412,7 @@ void ScrollingTreeScrollingNodeDelegateIOS::commitStateAfterChildren(const Scrol
 
             bool useAdaptiveDecelerationTracking = false;
 #if HAVE(UISCROLLVIEW_DECELERATION_TRACKING_BEHAVIOR)
-            if (CheckedPtr scrollingCoordinatorProxy = downcast<RemoteScrollingTree>(scrollingTree())->scrollingCoordinatorProxy())
+            if (RefPtr scrollingCoordinatorProxy = downcast<RemoteScrollingTree>(scrollingTree())->scrollingCoordinatorProxy())
                 useAdaptiveDecelerationTracking = protect(protect(scrollingCoordinatorProxy->webPageProxy())->preferences())->scrollViewAdaptiveDecelerationTrackingEnabled();
 
             if (useAdaptiveDecelerationTracking) [[unlikely]] {
@@ -481,12 +508,17 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 #endif
 }
 
-bool ScrollingTreeScrollingNodeDelegateIOS::startAnimatedScrollToPosition(FloatPoint scrollPosition)
+bool ScrollingTreeScrollingNodeDelegateIOS::startAnimatedScrollToPosition(FloatPoint scrollPosition, ScrollAnimationCurve)
 {
     auto scrollOffset = ScrollableArea::scrollOffsetFromPosition(scrollPosition, toFloatSize(scrollOrigin()));
 
     BEGIN_BLOCK_OBJC_EXCEPTIONS
-    [protect(scrollView()) setContentOffset:scrollOffset animated:YES];
+    RetainPtr scrollView = this->scrollView();
+    RetainPtr scrollViewDelegate = m_scrollViewDelegate;
+    // A running animation is replaced, not stopped, so that scrollend fires only once the new one has finished.
+    [scrollViewDelegate setIsReplacingScrollAnimation:[scrollView _wk_isScrollAnimating]];
+    [scrollView setContentOffset:scrollOffset animated:YES];
+    [scrollViewDelegate setIsReplacingScrollAnimation:NO];
     END_BLOCK_OBJC_EXCEPTIONS
     return true;
 }
@@ -515,7 +547,7 @@ void ScrollingTreeScrollingNodeDelegateIOS::stopAnimatedScroll(EnumSet<AnimatedS
 #if HAVE(UISCROLLVIEW_ASYNCHRONOUS_SCROLL_EVENT_HANDLING)
 void ScrollingTreeScrollingNodeDelegateIOS::handleAsynchronousCancelableScrollEvent(WKBaseScrollView *scrollView, WKBEScrollViewScrollUpdate *update, void (^completion)(BOOL handled))
 {
-    CheckedPtr scrollingCoordinatorProxy = downcast<WebKit::RemoteScrollingTree>(scrollingTree())->scrollingCoordinatorProxy();
+    RefPtr scrollingCoordinatorProxy = downcast<WebKit::RemoteScrollingTree>(scrollingTree())->scrollingCoordinatorProxy();
     if (scrollingCoordinatorProxy) {
         if (RefPtr pageClient = protect(scrollingCoordinatorProxy->webPageProxy())->pageClient())
             pageClient->handleAsynchronousCancelableScrollEvent(scrollView, update, completion);
@@ -557,12 +589,29 @@ bool ScrollingTreeScrollingNodeDelegateIOS::isScrollingPerformanceTestingEnabled
     return scrollingTree()->scrollingPerformanceTestingEnabled();
 }
 
+String ScrollingTreeScrollingNodeDelegateIOS::currentURL() const
+{
+    RefPtr scrollingCoordinatorProxy = downcast<RemoteScrollingTree>(scrollingTree())->scrollingCoordinatorProxy();
+    if (!scrollingCoordinatorProxy)
+        return { };
+
+    return protect(scrollingCoordinatorProxy->webPageProxy())->currentURL();
+}
+
 void ScrollingTreeScrollingNodeDelegateIOS::scrollViewDidScroll(const FloatPoint& scrollOffset, bool inUserInteraction)
 {
     if (m_updatingFromStateNode)
         return;
 
     auto scrollPosition = ScrollableArea::scrollPositionFromOffset(scrollOffset, toFloatSize(scrollOrigin()));
+
+    // Scroll updates sent to the web process carry only a position, so mark user scrolls as
+    // delta scrolls here.
+    scrollingTree()->setIsApplyingDeltaScroll(inUserInteraction);
+    auto clearApplyingDeltaScroll = WTF::makeScopeExit([&] {
+        scrollingTree()->setIsApplyingDeltaScroll(false);
+    });
+
     scrollingNode()->wasScrolledByDelegatedScrolling(scrollPosition, { }, inUserInteraction ? ScrollingLayerPositionAction::Sync : ScrollingLayerPositionAction::Set);
 }
 
@@ -576,8 +625,7 @@ void ScrollingTreeScrollingNodeDelegateIOS::currentSnapPointIndicesDidChange(std
 
 WKBaseScrollView *ScrollingTreeScrollingNodeDelegateIOS::scrollView() const
 {
-    // FIXME: This is a static analyzer false positive.
-    SUPPRESS_UNRETAINED_LOCAL if (auto* delegate = protect(scrollLayer()).get().delegate) {
+    if (auto* delegate = protect(scrollLayer()).get().delegate) {
         ASSERT(is_objc<WKBaseScrollView>(delegate));
         return dynamic_objc_cast<WKBaseScrollView>(delegate);
     }
@@ -588,7 +636,7 @@ UIScrollView *ScrollingTreeScrollingNodeDelegateIOS::findActingScrollParent(UISc
 {
     ASSERT(scrollView == this->scrollView());
 
-    CheckedPtr scrollingCoordinatorProxy = downcast<RemoteScrollingTree>(scrollingTree())->scrollingCoordinatorProxy();
+    RefPtr scrollingCoordinatorProxy = downcast<RemoteScrollingTree>(scrollingTree())->scrollingCoordinatorProxy();
     if (!scrollingCoordinatorProxy)
         return nil;
 
@@ -613,7 +661,7 @@ bool ScrollingTreeScrollingNodeDelegateIOS::shouldAllowPanGestureRecognizerToRec
 
 void ScrollingTreeScrollingNodeDelegateIOS::computeActiveTouchActionsForGestureRecognizer(UIGestureRecognizer* gestureRecognizer)
 {
-    CheckedPtr scrollingCoordinatorProxy = dynamicDowncast<RemoteScrollingCoordinatorProxyIOS>(downcast<RemoteScrollingTree>(scrollingTree())->scrollingCoordinatorProxy());
+    RefPtr scrollingCoordinatorProxy = dynamicDowncast<RemoteScrollingCoordinatorProxyIOS>(downcast<RemoteScrollingTree>(scrollingTree())->scrollingCoordinatorProxy());
     if (!scrollingCoordinatorProxy)
         return;
 
@@ -627,7 +675,7 @@ void ScrollingTreeScrollingNodeDelegateIOS::computeActiveTouchActionsForGestureR
 
 void ScrollingTreeScrollingNodeDelegateIOS::cancelPointersForGestureRecognizer(UIGestureRecognizer* gestureRecognizer)
 {
-    CheckedPtr scrollingCoordinatorProxy = downcast<RemoteScrollingTree>(scrollingTree())->scrollingCoordinatorProxy();
+    RefPtr scrollingCoordinatorProxy = downcast<RemoteScrollingTree>(scrollingTree())->scrollingCoordinatorProxy();
     if (!scrollingCoordinatorProxy)
         return;
 

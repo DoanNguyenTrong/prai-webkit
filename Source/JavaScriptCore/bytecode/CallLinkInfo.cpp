@@ -29,9 +29,11 @@
 #include "BaselineJITRegisters.h"
 #include "CCallHelpers.h"
 #include "CallFrameShuffleData.h"
+#include "CollectorPhase.h"
 #include "DFGJITCode.h"
 #include "DisallowMacroScratchRegisterUsage.h"
 #include "FunctionCodeBlock.h"
+#include "HeapInlines.h"
 #include "JITThunks.h"
 #include "JSCellInlines.h"
 #include "JSWebAssemblyModule.h"
@@ -60,6 +62,7 @@ CallLinkInfo::CallType CallLinkInfo::callTypeFor(OpcodeID opcodeID)
         return Call;
 
     case op_call_varargs:
+    case op_call_varargs_with_spread:
         return CallVarargs;
 
     case op_construct:
@@ -170,7 +173,7 @@ bool CallLinkInfo::haveLastSeenCallee() const
     return !!m_lastSeenCallee;
 }
 
-void CallLinkInfo::visitWeak(VM& vm)
+void CallLinkInfo::reconcileWeakReferencesAtGCEnd(VM& vm)
 {
     auto handleSpecificCallee = [&] (JSFunction* callee) {
         if (vm.heap.isMarked(callee->executable()))
@@ -185,7 +188,7 @@ void CallLinkInfo::visitWeak(VM& vm)
         break;
     case Mode::Polymorphic: {
         if (stub()) {
-            if (!stub()->visitWeak(vm)) {
+            if (!stub()->reconcileWeakReferencesAtGCEnd(vm)) {
                 dataLogLnIf(Options::verboseOSR(), "At ", codeOrigin(), ", ", RawPointer(this), ": clearing call stub to ", listDump(stub()->variants()), ", stub routine ", RawPointer(stub()), ".");
                 unlinkOrUpgrade(vm, nullptr, nullptr);
                 m_clearedByGC = true;
@@ -216,6 +219,24 @@ void CallLinkInfo::visitWeak(VM& vm)
             m_clearedByGC = true;
         m_lastSeenCallee.clear();
     }
+}
+
+bool CallLinkInfo::hasDeadWeakReferenceAtGCEnd(VM& vm) const
+{
+    switch (mode()) {
+    case Mode::Init:
+    case Mode::Virtual:
+        break;
+    case Mode::Polymorphic:
+        if (stub() && stub()->hasDeadWeakReferenceAtGCEnd(vm))
+            return true;
+        break;
+    case Mode::Monomorphic:
+        if (auto* callee = m_callee.get(); callee && !vm.heap.isMarked(callee))
+            return true;
+        break;
+    }
+    return haveLastSeenCallee() && !vm.heap.isMarked(lastSeenCallee());
 }
 
 void CallLinkInfo::revertCallToStub()
@@ -322,15 +343,10 @@ void CallLinkInfo::setStub(Ref<PolymorphicCallStubRoutine>&& newStub)
 
 #if ENABLE(JIT)
 
-void CallLinkInfo::emitFastPathImpl(CallLinkInfo* callLinkInfo, CCallHelpers& jit, bool isTailCall, ScopedLambda<void()>&& prepareForTailCall)
+void CallLinkInfo::emitFastPathImpl(CallLinkInfo* callLinkInfo, CCallHelpers& jit, bool isTailCall, NOESCAPE const ScopedLambda<void()>& prepareForTailCall)
 {
     if (callLinkInfo)
         jit.move(CCallHelpers::TrustedImmPtr(callLinkInfo), BaselineJITRegisters::Call::callLinkInfoGPR);
-#if USE(JSVALUE32_64)
-    // We need this on JSVALUE32_64 only as on JSVALUE64 a pointer comparison in the DataIC fast
-    // path catches this.
-    auto failed = jit.branchIfNotCell(BaselineJITRegisters::Call::calleeJSR);
-#endif
 
     // For RISCV64, scratch register usage here collides with MacroAssembler's internal usage
     // that's necessary for the test-and-branch operation but is avoidable by loading from the callee
@@ -350,9 +366,6 @@ void CallLinkInfo::emitFastPathImpl(CallLinkInfo* callLinkInfo, CCallHelpers& ji
         found.append(jit.branchTestPtr(CCallHelpers::NonZero, scratchGPR, CCallHelpers::TrustedImm32(polymorphicCalleeMask)));
     }
 
-#if USE(JSVALUE32_64)
-    failed.link(&jit);
-#endif
     jit.move(CCallHelpers::TrustedImmPtr(LLInt::defaultCall().code().taggedPtr()), BaselineJITRegisters::Call::callTargetGPR);
 
     found.link(&jit);
@@ -372,9 +385,9 @@ void CallLinkInfo::emitDataICFastPath(CCallHelpers& jit)
     emitFastPathImpl(nullptr, jit, false, nullptr);
 }
 
-void CallLinkInfo::emitTailCallDataICFastPath(CCallHelpers& jit, ScopedLambda<void()>&& prepareForTailCall)
+void CallLinkInfo::emitTailCallDataICFastPath(CCallHelpers& jit, NOESCAPE const ScopedLambda<void()>& prepareForTailCall)
 {
-    emitFastPathImpl(nullptr, jit, true, WTF::move(prepareForTailCall));
+    emitFastPathImpl(nullptr, jit, true, prepareForTailCall);
 }
 
 void CallLinkInfo::emitFastPath(CCallHelpers& jit, CompileTimeCallLinkInfo callLinkInfo)
@@ -385,12 +398,12 @@ void CallLinkInfo::emitFastPath(CCallHelpers& jit, CompileTimeCallLinkInfo callL
     return CallLinkInfo::emitDataICFastPath(jit);
 }
 
-void CallLinkInfo::emitTailCallFastPath(CCallHelpers& jit, CompileTimeCallLinkInfo callLinkInfo, ScopedLambda<void()>&& prepareForTailCall)
+void CallLinkInfo::emitTailCallFastPath(CCallHelpers& jit, CompileTimeCallLinkInfo callLinkInfo, NOESCAPE const ScopedLambda<void()>& prepareForTailCall)
 {
     if (std::holds_alternative<OptimizingCallLinkInfo*>(callLinkInfo))
-        return std::get<OptimizingCallLinkInfo*>(callLinkInfo)->emitTailCallFastPath(jit, WTF::move(prepareForTailCall));
+        return std::get<OptimizingCallLinkInfo*>(callLinkInfo)->emitTailCallFastPath(jit, prepareForTailCall);
 
-    return CallLinkInfo::emitTailCallDataICFastPath(jit, WTF::move(prepareForTailCall));
+    return CallLinkInfo::emitTailCallDataICFastPath(jit, prepareForTailCall);
 }
 
 void OptimizingCallLinkInfo::emitFastPath(CCallHelpers& jit)
@@ -399,10 +412,10 @@ void OptimizingCallLinkInfo::emitFastPath(CCallHelpers& jit)
     emitFastPathImpl(this, jit, isTailCall(), nullptr);
 }
 
-void OptimizingCallLinkInfo::emitTailCallFastPath(CCallHelpers& jit, ScopedLambda<void()>&& prepareForTailCall)
+void OptimizingCallLinkInfo::emitTailCallFastPath(CCallHelpers& jit, NOESCAPE const ScopedLambda<void()>& prepareForTailCall)
 {
     RELEASE_ASSERT(isTailCall());
-    emitFastPathImpl(this, jit, isTailCall(), WTF::move(prepareForTailCall));
+    emitFastPathImpl(this, jit, isTailCall(), prepareForTailCall);
 }
 
 #if ENABLE(DFG_JIT)
@@ -422,25 +435,30 @@ void DirectCallLinkInfo::reset()
     if (!isDataIC())
         initialize();
 #endif
-    m_target = { };
-    m_codeBlock = nullptr;
+    clearTarget();
 }
 
-void DirectCallLinkInfo::unlinkOrUpgradeImpl(VM&, CodeBlock* oldCodeBlock, CodeBlock* newCodeBlock)
+void DirectCallLinkInfo::unlinkOrUpgradeImpl(VM& vm, CodeBlock* oldCodeBlock, CodeBlock* newCodeBlock)
 {
     if (isOnList())
         remove();
 
     if (!!m_target) {
-        if (m_codeBlock && newCodeBlock && oldCodeBlock == m_codeBlock) {
+        ASSERT(m_owner);
+        // An unmarked owner at stopped GC End is dead and can never run again, so skip repatching its machine code.
+        if (vm.heap.worldIsStopped() && vm.heap.isInPhase(CollectorPhase::End) && !vm.heap.isMarked(m_owner)) {
+            dataLogLnIf(Options::dumpDisassembly(), "Unlinking CallLinkInfo without repatching: ", RawPointer(this));
+            clearTarget();
+        } else if (m_codeBlock && newCodeBlock && oldCodeBlock == m_codeBlock) {
             ArityCheckMode arityCheck = oldCodeBlock->jitCode()->addressForCall(ArityCheckMode::ArityCheckNotRequired) == m_target ? ArityCheckMode::ArityCheckNotRequired : ArityCheckMode::MustCheckArity;
             auto target = newCodeBlock->jitCode()->addressForCall(arityCheck);
             setCallTarget(newCodeBlock, CodeLocationLabel { target });
             newCodeBlock->linkIncomingCall(nullptr, this); // This is just relinking. So owner and caller frame can be nullptr.
             return;
+        } else {
+            dataLogLnIf(Options::dumpDisassembly(), "Unlinking CallLinkInfo: ", RawPointer(this));
+            reset();
         }
-        dataLogLnIf(Options::dumpDisassembly(), "Unlinking CallLinkInfo: ", RawPointer(this));
-        reset();
     }
 
     // Either we were unlinked, in which case we should not have been on any list, or we unlinked
@@ -448,12 +466,17 @@ void DirectCallLinkInfo::unlinkOrUpgradeImpl(VM&, CodeBlock* oldCodeBlock, CodeB
     RELEASE_ASSERT(!isOnList());
 }
 
-void DirectCallLinkInfo::visitWeak(VM& vm)
+void DirectCallLinkInfo::reconcileWeakReferencesAtGCEnd(VM& vm)
 {
-    if (m_codeBlock && !vm.heap.isMarked(m_codeBlock)) {
+    if (hasDeadWeakReferenceAtGCEnd(vm)) {
         dataLogLnIf(Options::verboseOSR(), "Clearing call to ", RawPointer(m_codeBlock), " (", pointerDump(m_codeBlock), ").");
         unlinkOrUpgrade(vm, nullptr, nullptr);
     }
+}
+
+bool DirectCallLinkInfo::hasDeadWeakReferenceAtGCEnd(VM& vm) const
+{
+    return m_codeBlock && !vm.heap.isMarked(m_codeBlock);
 }
 
 CCallHelpers::JumpList DirectCallLinkInfo::emitDirectFastPath(CCallHelpers& jit)
@@ -481,7 +504,7 @@ CCallHelpers::JumpList DirectCallLinkInfo::emitDirectFastPath(CCallHelpers& jit)
     return { };
 }
 
-CCallHelpers::JumpList DirectCallLinkInfo::emitDirectTailCallFastPath(CCallHelpers& jit, ScopedLambda<void()>&& prepareForTailCall)
+CCallHelpers::JumpList DirectCallLinkInfo::emitDirectTailCallFastPath(CCallHelpers& jit, NOESCAPE const ScopedLambda<void()>& prepareForTailCall)
 {
     RELEASE_ASSERT(isTailCall());
 
@@ -531,17 +554,44 @@ void DirectCallLinkInfo::setCallTarget(CodeBlock* codeBlock, CodeLocationLabel<J
     m_codeBlock = codeBlock;
     m_target = target;
 
-    if (!isDataIC()) {
-        if (isTailCall()) {
-            RELEASE_ASSERT(fastPathStart());
-            // We reserved this many bytes for the jump at fastPathStart(). Make that
-            // code nops now so we fall through to the jump to the fast path.
-            CCallHelpers::replaceWithNops(fastPathStart(), CCallHelpers::patchableJumpSize());
-        }
+    if (isDataIC())
+        return;
 
-        MacroAssembler::repatchNearCall(m_callLocation, target);
-        MacroAssembler::repatchPointer(m_codeBlockLocation, codeBlock);
+    if (isTailCall())
+        RELEASE_ASSERT(fastPathStart());
+
+#if CPU(ARM64)
+    // A call within direct branch range is patched under one permission switch and one cache flush. Making a
+    // jump island would switch the permissions back, so out-of-range targets take the per-write path.
+    uintptr_t callInstruction = m_callLocation.dataLocation<uintptr_t>() - (isTailCall() ? 0 : sizeof(uint32_t));
+    if (ARM64Assembler::canEmitJump(std::bit_cast<void*>(callInstruction), target.untaggedPtr())) {
+        uintptr_t codeBlockLocation = m_codeBlockLocation.dataLocation<uintptr_t>();
+        uintptr_t begin = isTailCall() ? fastPathStart().dataLocation<uintptr_t>() : codeBlockLocation;
+        uintptr_t end = callInstruction + sizeof(uint32_t);
+        RELEASE_ASSERT(begin < end);
+        ASSERT(!isTailCall() || fastPathStart().dataLocation<uintptr_t>() + CCallHelpers::patchableJumpSize() <= codeBlockLocation);
+        ASSERT(begin <= codeBlockLocation);
+        ASSERT(codeBlockLocation + ARM64Assembler::NUMBER_OF_ADDRESS_ENCODING_INSTRUCTIONS * sizeof(uint32_t) <= callInstruction);
+        {
+            JITWriteScope writeScope;
+            if (isTailCall())
+                ARM64Assembler::fillNops<jitMemcpyRepatchWritable>(fastPathStart().dataLocation(), CCallHelpers::patchableJumpSize());
+            ARM64Assembler::repatchPointer<jitMemcpyRepatchWritable>(m_codeBlockLocation.dataLocation(), codeBlock);
+            MacroAssembler::repatchNearCall<jitMemcpyRepatchWritable>(m_callLocation, target);
+        }
+        MacroAssembler::cacheFlush(std::bit_cast<void*>(begin), end - begin);
+        return;
     }
+#endif
+
+    if (isTailCall()) {
+        // We reserved this many bytes for the jump at fastPathStart(). Make that
+        // code nops now so we fall through to the jump to the fast path.
+        CCallHelpers::replaceWithNops(fastPathStart(), CCallHelpers::patchableJumpSize());
+    }
+
+    MacroAssembler::repatchNearCall(m_callLocation, target);
+    MacroAssembler::repatchPointer(m_codeBlockLocation, codeBlock);
 }
 
 void DirectCallLinkInfo::setMaxArgumentCountIncludingThis(unsigned value)

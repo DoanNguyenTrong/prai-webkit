@@ -46,7 +46,7 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(CSSScale);
 
-static bool NODELETE isValidScaleCoord(const CSSNumericValue& coord)
+NODELETE static bool isValidScaleCoord(const CSSNumericValue& coord)
 {
     return coord.type().matchesNumber();
 }
@@ -55,7 +55,7 @@ ExceptionOr<Ref<CSSScale>> CSSScale::create(CSSNumberish x, CSSNumberish y, std:
 {
     auto rectifiedX = CSSNumericValue::rectifyNumberish(WTF::move(x));
     auto rectifiedY = CSSNumericValue::rectifyNumberish(WTF::move(y));
-    auto rectifiedZ = z ? CSSNumericValue::rectifyNumberish(WTF::move(*z)) : Ref<CSSNumericValue> { CSSUnitValue::create(1.0, CSSUnitType::CSS_NUMBER) };
+    auto rectifiedZ = z ? CSSNumericValue::rectifyNumberish(WTF::move(*z)) : Ref<CSSNumericValue> { CSSUnitValue::create(1.0, CSSUnitType::Number) };
 
     // https://drafts.css-houdini.org/css-typed-om/#dom-cssscale-cssscale
     if (!isValidScaleCoord(rectifiedX) || !isValidScaleCoord(rectifiedY) || !isValidScaleCoord(rectifiedZ))
@@ -85,25 +85,25 @@ ExceptionOr<Ref<CSSScale>> CSSScale::create(Ref<const CSSFunctionValue> cssFunct
     };
 
     switch (cssFunctionValue->name()) {
-    case CSSValueScaleX:
+    case CSSValueID::ScaleX:
         return makeScale([](Vector<Ref<CSSNumericValue>>&& components) {
             return CSSScale::create(WTF::move(components[0]), CSSNumericFactory::number(1), std::nullopt);
         }, 1);
-    case CSSValueScaleY:
+    case CSSValueID::ScaleY:
         return makeScale([](Vector<Ref<CSSNumericValue>>&& components) {
             return CSSScale::create(CSSNumericFactory::number(1), WTF::move(components[0]), std::nullopt);
         }, 1);
-    case CSSValueScaleZ:
+    case CSSValueID::ScaleZ:
         return makeScale([](Vector<Ref<CSSNumericValue>>&& components) {
             return CSSScale::create(CSSNumericFactory::number(1), CSSNumericFactory::number(1), WTF::move(components[0]));
         }, 1);
-    case CSSValueScale:
+    case CSSValueID::Scale:
         return makeScale([](Vector<Ref<CSSNumericValue>>&& components) {
             return components.size() == 2
                 ? CSSScale::create(WTF::move(components[0]), WTF::move(components[1]), std::nullopt)
                 : CSSScale::create(components[0], components[0], std::nullopt);
         }, 1, 2);
-    case CSSValueScale3d:
+    case CSSValueID::Scale3d:
         return makeScale([](Vector<Ref<CSSNumericValue>>&& components) {
             return CSSScale::create(WTF::move(components[0]), WTF::move(components[1]), WTF::move(components[2]));
         }, 3);
@@ -121,19 +121,31 @@ CSSScale::CSSScale(CSSTransformComponent::Is2D is2D, Ref<CSSNumericValue>&& x, R
 {
 }
 
-void CSSScale::setX(CSSNumberish x)
+ExceptionOr<void> CSSScale::setX(CSSNumberish x)
 {
-    m_x = CSSNumericValue::rectifyNumberish(WTF::move(x));
+    auto rectified = CSSNumericValue::rectifyNumberish(WTF::move(x));
+    if (!isValidScaleCoord(rectified))
+        return Exception { ExceptionCode::TypeError };
+    m_x = WTF::move(rectified);
+    return { };
 }
 
-void CSSScale::setY(CSSNumberish y)
+ExceptionOr<void> CSSScale::setY(CSSNumberish y)
 {
-    m_y = CSSNumericValue::rectifyNumberish(WTF::move(y));
+    auto rectified = CSSNumericValue::rectifyNumberish(WTF::move(y));
+    if (!isValidScaleCoord(rectified))
+        return Exception { ExceptionCode::TypeError };
+    m_y = WTF::move(rectified);
+    return { };
 }
 
-void CSSScale::setZ(CSSNumberish z)
+ExceptionOr<void> CSSScale::setZ(CSSNumberish z)
 {
-    m_z = CSSNumericValue::rectifyNumberish(WTF::move(z));
+    auto rectified = CSSNumericValue::rectifyNumberish(WTF::move(z));
+    if (!isValidScaleCoord(rectified))
+        return Exception { ExceptionCode::TypeError };
+    m_z = WTF::move(rectified);
+    return { };
 }
 
 void CSSScale::serialize(StringBuilder& builder) const
@@ -180,13 +192,13 @@ RefPtr<CSSValue> CSSScale::toCSSValue() const
         return nullptr;
 
     if (is2D())
-        return CSSFunctionValue::create(CSSValueScale, x.releaseNonNull(), y.releaseNonNull());
+        return CSSFunctionValue::create(CSSValueID::Scale, x.releaseNonNull(), y.releaseNonNull());
 
     auto z = protect(m_z)->toCSSValue();
     if (!z)
         return nullptr;
 
-    return CSSFunctionValue::create(CSSValueScale3d, x.releaseNonNull(), y.releaseNonNull(), z.releaseNonNull());
+    return CSSFunctionValue::create(CSSValueID::Scale3d, x.releaseNonNull(), y.releaseNonNull(), z.releaseNonNull());
 }
 
 } // namespace WebCore

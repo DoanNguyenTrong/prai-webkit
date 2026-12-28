@@ -35,7 +35,7 @@
 #include <wtf/text/ASCIILiteral.h>
 #include <wtf/text/WTFString.h>
 
-namespace JSC { namespace B3 { namespace Air {
+namespace JSC::B3::Air {
 
 #define PHASE_STATS_MEMBER(name) unsigned name { 0 };
 #define PHASE_STATS_PRINT(name) out.print("\n   " #name ": ", name);
@@ -46,7 +46,7 @@ namespace JSC { namespace B3 { namespace Air {
 public:                                                                 \
     forEachMacro(PHASE_STATS_MEMBER)                                    \
                                                                         \
-    void setLabel(const String& label) { m_label = label; }             \
+    void setLabel(RefPtr<StringImpl>&& label) { m_label = WTF::move(label); } \
                                                                         \
     void dump(PrintStream& out) const {                                 \
         forEachMacro(PHASE_STATS_PRINT)                                 \
@@ -60,8 +60,8 @@ public:                                                                 \
     }                                                                   \
                                                                         \
 private:                                                                \
-    String m_label;
+    RefPtr<StringImpl> m_label;
 
-} } } // namespace JSC::B3::Air
+} // namespace JSC::B3::Air
 
 #endif // ENABLE(B3_JIT)

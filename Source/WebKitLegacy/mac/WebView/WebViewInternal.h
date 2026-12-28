@@ -49,18 +49,17 @@
 #import <WebCore/WebCoreKeyboardUIMode.h>
 #import <functional>
 #import <wtf/Forward.h>
-#import <wtf/NakedPtr.h>
 #import <wtf/RetainPtr.h>
 
 #if !TARGET_OS_IPHONE
-extern NSString *_WebCanGoBackKey;
-extern NSString *_WebCanGoForwardKey;
-extern NSString *_WebEstimatedProgressKey;
-extern NSString *_WebIsLoadingKey;
-extern NSString *_WebMainFrameIconKey;
-extern NSString *_WebMainFrameTitleKey;
-extern NSString *_WebMainFrameURLKey;
-extern NSString *_WebMainFrameDocumentKey;
+extern NSString * const _WebCanGoBackKey;
+extern NSString * const _WebCanGoForwardKey;
+extern NSString * const _WebEstimatedProgressKey;
+extern NSString * const _WebIsLoadingKey;
+extern NSString * const _WebMainFrameIconKey;
+extern NSString * const _WebMainFrameTitleKey;
+extern NSString * const _WebMainFrameURLKey;
+extern NSString * const _WebMainFrameDocumentKey;
 #endif
 
 namespace WebCore {
@@ -211,7 +210,7 @@ WebLayoutMilestones kitLayoutMilestones(OptionSet<WebCore::LayoutMilestone>);
 + (WebCacheModel)_cacheModel;
 
 #ifdef __cplusplus
-- (NakedPtr<WebCore::Page>)page;
+- (WebCore::Page*)page;
 - (WTF::String)_userAgentString;
 #endif
 
@@ -319,7 +318,7 @@ WebLayoutMilestones kitLayoutMilestones(OptionSet<WebCore::LayoutMilestone>);
 
 #if ENABLE(VIDEO) && defined(__cplusplus)
 #if ENABLE(VIDEO_PRESENTATION_MODE)
-- (void)_enterVideoFullscreenForVideoElement:(NakedPtr<WebCore::HTMLVideoElement>)videoElement mode:(WebCore::HTMLMediaElementEnums::VideoFullscreenMode)mode;
+- (void)_enterVideoFullscreenForVideoElement:(WebCore::HTMLVideoElement*)videoElement mode:(WebCore::HTMLMediaElementEnums::VideoFullscreenMode)mode;
 - (void)_exitVideoFullscreen;
 #if PLATFORM(MAC)
 - (BOOL)_hasActiveVideoForControlsInterface;
@@ -331,9 +330,9 @@ WebLayoutMilestones kitLayoutMilestones(OptionSet<WebCore::LayoutMilestone>);
 #endif
 
 #if ENABLE(FULLSCREEN_API) && !PLATFORM(IOS_FAMILY) && defined(__cplusplus)
-- (BOOL)_supportsFullScreenForElement:(NakedPtr<WebCore::Element>)element withKeyboard:(BOOL)withKeyboard;
-- (void)_enterFullScreenForElement:(NakedPtr<WebCore::Element>)element willEnterFullscreen:(CompletionHandler<void(WebCore::ExceptionOr<void>)>&&)willEnterFullscreen didEnterFullscreen:(CompletionHandler<void(bool)>&&)didEnterFullscreen;
-- (void)_exitFullScreenForElement:(NakedPtr<WebCore::Element>)element completionHandler:(CompletionHandler<void()>&&)completionHandler;
+- (BOOL)_supportsFullScreenForElement:(WebCore::Element*)element withKeyboard:(BOOL)withKeyboard;
+- (void)_enterFullScreenForElement:(WebCore::Element*)element willEnterFullscreen:(CompletionHandler<void(WebCore::ExceptionOr<void>)>&&)willEnterFullscreen didEnterFullscreen:(CompletionHandler<void(bool)>&&)didEnterFullscreen;
+- (void)_exitFullScreenForElement:(WebCore::Element*)element completionHandler:(CompletionHandler<void()>&&)completionHandler;
 #endif
 
 // Conversion functions between WebCore root view coordinates and web view coordinates.
@@ -373,6 +372,9 @@ WebLayoutMilestones kitLayoutMilestones(OptionSet<WebCore::LayoutMilestone>);
 
 - (void)showFormValidationMessage:(NSString *)message withAnchorRect:(NSRect)anchorRect;
 - (void)hideFormValidationMessage;
+
+- (void)_registerWithGeolocationProvider;
+- (void)_unregisterFromGeolocationProvider;
 
 #if !PLATFORM(IOS_FAMILY)
 - (void)_setMainFrameIcon:(NSImage *)icon;

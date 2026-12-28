@@ -34,6 +34,10 @@
 #include <wtf/RunLoop.h>
 #include <wtf/RuntimeApplicationChecks.h>
 
+#if ENABLE(GPU_PROCESS)
+#include "ObjectIdentifierDomains.h"
+#endif
+
 namespace WebKit {
 
 class AuxiliaryProcessMainCommon {
@@ -45,7 +49,7 @@ protected:
     AuxiliaryProcessInitializationParameters m_parameters;
 };
 
-template<typename AuxiliaryProcessType, bool HasSingleton = true>
+template<typename AuxiliaryProcessType>
 class AuxiliaryProcessMainBase : public AuxiliaryProcessMainCommon {
 public:
     virtual bool platformInitialize() { return true; }
@@ -53,8 +57,7 @@ public:
 
     virtual void initializeAuxiliaryProcess(AuxiliaryProcessInitializationParameters&& parameters)
     {
-        if constexpr (HasSingleton)
-            AuxiliaryProcessType::singleton().initialize(WTF::move(parameters));
+        AuxiliaryProcessType::singleton().initialize(WTF::move(parameters));
     }
 
     int run(int argc, char** argv)
@@ -71,6 +74,10 @@ public:
         if (!parseCommandLine(argc, argv))
             return EXIT_FAILURE;
 
+#if ENABLE(GPU_PROCESS)
+        if (AuxiliaryProcessType::processType == WTF::AuxiliaryProcessType::GPU)
+            WTF::initializeObjectIdentifierDomain(gpuProcessObjectIdentifierDomain);
+#endif
         InitializeWebKit2();
 
         initializeAuxiliaryProcess(WTF::move(m_parameters));
@@ -79,20 +86,6 @@ public:
 
         return EXIT_SUCCESS;
     }
-};
-
-template<typename AuxiliaryProcessType>
-class AuxiliaryProcessMainBaseNoSingleton : public AuxiliaryProcessMainBase<AuxiliaryProcessType, false> {
-public:
-    AuxiliaryProcessType& process() { return *m_process; };
-
-    void initializeAuxiliaryProcess(AuxiliaryProcessInitializationParameters&& parameters) override
-    {
-        m_process = AuxiliaryProcessType::create(WTF::move(parameters));
-    }
-
-protected:
-    RefPtr<AuxiliaryProcessType> m_process;
 };
 
 template<typename AuxiliaryProcessMainType>

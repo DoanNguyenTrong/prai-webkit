@@ -25,19 +25,25 @@ from buildbot.process import buildstep, logobserver, properties, remotecommand
 from buildbot.process.results import Results, SUCCESS, FAILURE, CANCELLED, WARNINGS, SKIPPED, EXCEPTION, RETRY
 from buildbot.steps import master, shell, transfer, trigger
 from buildbot.steps.source import git
-from buildbot.steps.worker import CompositeStepMixin
-from datetime import date
+from buildbot.util import datetime2epoch
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import date, datetime
 from shlex import quote
+from typing import Any, Generator, NamedTuple
 from unittest import mock
 
 from twisted.internet import defer, reactor, task
 
 from .layout_test_failures import LayoutTestFailures
-from .send_email import send_email_to_patch_author, send_email_to_bot_watchers, send_email_to_github_admin, FROM_EMAIL
-from .results_db import ResultsDatabase
+from .send_email import send_email_to_change_author, send_email_to_bot_watchers, send_email_to_github_admin, FROM_EMAIL
+from .results_db import EWSPayload, EWSRowDetails, FlakyVerdict, ResultsDatabase
 from .twisted_additions import TwistedAdditions
 from .utils import load_password, get_custom_suffix
 
+import abc
+import collections
+import fnmatch
 import json
 import os
 import re
@@ -45,7 +51,7 @@ import socket
 import sys
 import time
 
-from Shared.steps import ShellMixin, SetBuildSummary, SetO3OptimizationLevel, WaitForDuration, InstallSwiftToolchain, SWIFT_TOOLCHAIN_NAME, SWIFT_TOOLCHAIN_BUNDLE_IDENTIFIER, SWIFT_DIR, USER_TOOLCHAINS_DIR
+from Shared.steps import ShellMixin, SetBuildSummary, SetO3OptimizationLevel, WaitForDuration, InstallSwiftToolchain, cmake_tools_path, FAILED_RESULTS_UPLOAD_MESSAGE, SCAN_BUILD_PATH, SWIFT_TOOLCHAIN_NAME, SWIFT_TOOLCHAIN_BUNDLE_IDENTIFIER, SWIFT_DIR, USER_TOOLCHAINS_DIR, needs_swift_toolchain_setup
 from Shared import generate_s3_url
 
 if sys.version_info < (3, 9):  # noqa: UP036
@@ -68,18 +74,25 @@ WithProperties = properties.WithProperties
 Interpolate = properties.Interpolate
 GITHUB_URL = 'https://github.com/'
 # First project is treated as the default
-GITHUB_PROJECTS = load_password('GITHUB_PROJECTS', default=['WebKit/WebKit', 'WebKit/WebKit-security'])
+GITHUB_PROJECTS = load_password('GITHUB_PROJECTS', default=['WebKit/WebKit', 'WebKit/WebKit-security', 'WebKit/WebKit-experiments'])
 CANONICAL_GITHUB_PROJECT = 'WebKit/WebKit'
+# Must match security-level in metadata/git_config_extension.
+GITHUB_PROJECT_SECURITY_LEVELS = {
+    'WebKit/WebKit': 0,
+    'WebKit/WebKit-security': 1,
+    'WebKit/WebKit-experiments': 1,
+}
 HASH_LENGTH_TO_DISPLAY = 8
 DEFAULT_BRANCH = 'main'
 DEFAULT_REMOTE = 'origin'
+FEATURE_BRANCHES = [re.compile(r'^swift-adoption-experiments$'), re.compile(r'^feature/.+$')]
 LAYOUT_TESTS_URL = '{}{}/blob/{}/LayoutTests/'.format(GITHUB_URL, CANONICAL_GITHUB_PROJECT, DEFAULT_BRANCH)
 MAX_COMMITS_IN_PR_SERIES = 50
-QUEUES_WITH_PUSH_ACCESS = ('commit-queue', 'merge-queue', 'unsafe-merge-queue')
+MAX_UPLOAD_SIZE = 7 * 1024 * 1024 * 1024
+QUEUES_WITH_PUSH_ACCESS = ('merge-queue', 'unsafe-merge-queue')
 THRESHOLD_FOR_EXCESSIVE_LOGS_DEFAULT = 1000000
 MSG_FOR_EXCESSIVE_LOGS = f'Stopped due to excessive logging, limit: {THRESHOLD_FOR_EXCESSIVE_LOGS_DEFAULT}'
 SCAN_BUILD_OUTPUT_DIR = 'scan-build-output'
-LLVM_DIR = 'llvm-project'
 STATIC_ANALYSIS_ARCHIVE_PATH = '/tmp/static-analysis.zip'
 SHOULD_FILTER_LOGS = load_password('SHOULD_FILTER_LOGS', default=True)
 SHOULD_LOAD_CONTRIBUTORS_FROM_NETWORK = load_password('SHOULD_LOAD_CONTRIBUTORS_FROM_NETWORK', default=True)
@@ -89,6 +102,10 @@ USE_GITHUB_PROJECTS_FOR_HOOKS = load_password('USE_GITHUB_PROJECTS_FOR_HOOKS', d
 
 if CURRENT_HOSTNAME in EWS_BUILD_HOSTNAMES:
     CURRENT_HOSTNAME = 'ews-build.webkit.org'
+
+
+def is_feature_branch(branch):
+    return any(candidate.match(branch or '') for candidate in FEATURE_BRANCHES)
 
 
 class ParseByLineLogObserver(logobserver.LineConsumerLogObserver):
@@ -132,10 +149,11 @@ class GitHub(object):
     BLOCKED_LABEL = 'merging-blocked'
     SKIP_EWS_LABEL = 'skip-ews'
     NO_FAILURE_LIMITS_LABEL = 'no-failure-limits'
+    RERUN_EWS_LABEL = 'rerun-ews'
     LABELS = [
         MERGE_QUEUE_LABEL, UNSAFE_MERGE_QUEUE_LABEL, SAFE_MERGE_QUEUE_LABEL,
         REQUEST_MERGE_QUEUE_LABEL, BLOCKED_LABEL,
-        SKIP_EWS_LABEL, NO_FAILURE_LIMITS_LABEL,
+        SKIP_EWS_LABEL, NO_FAILURE_LIMITS_LABEL, RERUN_EWS_LABEL,
     ]
 
     @classmethod
@@ -204,6 +222,13 @@ class GitHub(object):
         return cls._cache[prefix]
 
     @classmethod
+    def credentials_env(cls, step):
+        if step.getProperty('remote', DEFAULT_REMOTE) == DEFAULT_REMOTE:
+            return {}
+        username, access_token = cls.credentials(user=cls.user_for_queue(step.getProperty('buildername', '')))
+        return dict(GIT_USER=username, GIT_PASSWORD=access_token)
+
+    @classmethod
     @defer.inlineCallbacks
     def email_for_owners(cls, owners):
         if not owners:
@@ -220,22 +245,32 @@ class GitHubMixin(object):
     NUM_PAGE_LIMIT = 10
 
     @defer.inlineCallbacks
-    def fetch_data_from_url_with_authentication_github(self, url):
+    def fetch_data_from_url_with_authentication_github(self, url, retry=0):
         headers = {'Accept': ['application/vnd.github.v3+json']}
         username, access_token = GitHub.credentials(user=GitHub.user_for_queue(self.getProperty('buildername', '')))
         if username and access_token:
             headers['Authorization'] = [f'Bearer {access_token}']
 
-        response = yield TwistedAdditions.request(
-            url, type=b'GET',
-            headers=headers,
-            logger=lambda content: self._addToLog('stdio', content),
-        )
-        if response and response.status_code // 100 != 2:
-            yield self._addToLog('stdio', f'Accessed {url} with unexpected status code {response.status_code}.\n')
-            defer.returnValue(False if response.status_code // 100 == 4 else None)
-        else:
-            defer.returnValue(response)
+        for attempt in range(retry + 1):
+            response = yield TwistedAdditions.request(
+                url, type=b'GET',
+                headers=headers,
+                logger=lambda content: self._addToLog('stdio', content),
+            )
+            if response and response.status_code // 100 == 2:
+                return defer.returnValue(response)
+            if response:
+                yield self._addToLog('stdio', f'Accessed {url} with unexpected status code {response.status_code}.\n')
+                if response.status_code in (404, 410):
+                    return defer.returnValue(False)
+                # Rate limits (403, 429) outlast this backoff, and retrying while limited makes them worse.
+                if response.status_code // 100 != 5:
+                    return defer.returnValue(None)
+            if attempt < retry:
+                wait_for = (attempt + 1) * 15
+                yield self._addToLog('stdio', f'\nBacking off for {wait_for} seconds before retrying.\n')
+                yield task.deferLater(reactor, wait_for, lambda: None)
+        return defer.returnValue(None)
 
     @defer.inlineCallbacks
     def query_graph_ql(self, payload):
@@ -293,25 +328,18 @@ class GitHubMixin(object):
             return defer.returnValue(None)
 
         pr_url = f'{api_url}/pulls/{pr_number}'
-        content = yield self.fetch_data_from_url_with_authentication_github(pr_url)
+        content = yield self.fetch_data_from_url_with_authentication_github(pr_url, retry=retry)
         if not content:
             return defer.returnValue(content)
 
-        for attempt in range(retry + 1):
-            try:
-                pr_json = content.json()
-                if pr_json and len(pr_json):
-                    return defer.returnValue(pr_json)
-            except Exception as e:
-                yield self._addToLog('stdio', f'Failed to get pull request data from {pr_url}, error: {e}')
+        try:
+            pr_json = content.json()
+            if pr_json:
+                return defer.returnValue(pr_json)
+        except Exception as e:
+            yield self._addToLog('stdio', f'Failed to get pull request data from {pr_url}, error: {e}')
 
-            yield self._addToLog('stdio', f'Unable to fetch pull request {pr_number}.\n')
-            if attempt >= retry:
-                return defer.returnValue(None)
-            wait_for = (attempt + 1) * 15
-            yield self._addToLog('stdio', f'\nBacking off for {wait_for} seconds before retrying.\n')
-            yield task.deferLater(reactor, wait_for, lambda: None)
-
+        yield self._addToLog('stdio', f'Unable to fetch pull request {pr_number}.\n')
         return defer.returnValue(None)
 
     @defer.inlineCallbacks
@@ -353,7 +381,7 @@ class GitHubMixin(object):
 
     @defer.inlineCallbacks
     def _is_pr_closed(self, pr_json):
-        # If pr_json is "False", we received a 400 family error, which likely means the PR was deleted
+        # If pr_json is "False", GitHub returned 404 or 410, which means the PR was deleted
         if pr_json is False:
             return defer.returnValue(1)
         if not pr_json or not pr_json.get('state'):
@@ -365,14 +393,14 @@ class GitHubMixin(object):
 
     @defer.inlineCallbacks
     def _is_hash_outdated(self, pr_json):
-        # If pr_json is "False", we received a 400 family error, which likely means the PR was deleted
+        # If pr_json is "False", GitHub returned 404 or 410, which means the PR was deleted
         if pr_json is False:
             return defer.returnValue(1)
         pr_sha = (pr_json or {}).get('head', {}).get('sha', '')
         if not pr_sha:
             yield self._addToLog('stdio', 'Cannot determine if hash is outdated or not.\n')
             return defer.returnValue(-1)
-        return defer.returnValue(0 if pr_sha == self.getProperty('github.head.sha', '?') else 1)
+        return defer.returnValue(0 if pr_sha in (self.getProperty('github.head.sha', '?'), self.getProperty('pushed_head_sha')) else 1)
 
     def _is_pr_blocked(self, pr_json):
         for label in (pr_json or {}).get('labels', {}):
@@ -561,6 +589,440 @@ class AddToLogMixin(object):
         log.addStdout(message)
 
 
+class PerBuildStdioLogMixin(object):
+    def makeRemoteShellCommand(self, collectStdout=False, collectStderr=False, stdioLogName='stdio', **overrides):
+        if self.getProperty('sensitive', False):
+            stdioLogName = None
+        return super().makeRemoteShellCommand(
+            collectStdout=collectStdout, collectStderr=collectStderr,
+            stdioLogName=stdioLogName, **overrides
+        )
+
+
+class FlakinessVerdicts(NamedTuple):
+    flaky: dict  # Every test with a flaky verdict, mapped to its flaky type, whether excused or not.
+    unsupported: list  # Flaky between builds with no evidence from within a build, never excused.
+    unknown: list
+    excused: set
+
+
+class LayoutTestResultsDBVerdicts(NamedTuple):
+    failing_tests_filtered: list  # The failures it could not account for.
+    pre_existing_failures: list
+    flakiness: FlakinessVerdicts
+    tests_modified_by_change: list  # Never checked: the database only knows them without the change.
+
+    @property
+    def pre_existing_flakes(self):
+        return self.flakiness.flaky
+
+    @property
+    def unsupported_flakes(self):
+        return self.flakiness.unsupported
+
+    @property
+    def unknown_flakes(self):
+        return self.flakiness.unknown
+
+
+def layout_test_matches_pattern(test, pattern):
+    """Exact match, or glob match confined to the same directory unless the pattern's directory contains '*'."""
+    if '*' in pattern:
+        dirname = pattern.rpartition('/')[0]
+        return ('*' in dirname or test.rpartition('/')[0] == dirname) and fnmatch.fnmatchcase(test, pattern)
+    return test == pattern
+
+
+class ResultsDBReportMixin(abc.ABC):
+    """
+    Reports test results to the results database. Hosts supply AddToLogMixin, a `suite`, and
+    call report_to_results_db() once per report as soon as that report is derived.
+    """
+    results_db_log_name = 'results-db'
+    reports_to_results_db = True
+    INCLUDED_FLAKY_VERDICTS = frozenset({
+        ResultsDatabase.CLEAN_TREE_VERDICT,
+        ResultsDatabase.DIRTY_TREE_VERDICT,
+        ResultsDatabase.BETWEEN_BUILDS_VERDICT,
+    })
+    MAX_FAILURES_TO_CHECK_RESULTS_DB = 50
+    NUM_FAILURES_TO_DISPLAY = 10
+    prefix = ''
+    results_db_flavor_override = None
+
+    # From Tools/Scripts/libraries/resultsdbpy/resultsdbpy/controller/configuration.py
+    RESULTS_REQUIRED_CONFIG = ['platform', 'is_simulator', 'version', 'architecture']
+    RESULTS_OPTIONAL_CONFIG = ['version_name', 'model', 'style', 'flavor']
+
+    @property
+    @abc.abstractmethod
+    def suite(self) -> str:
+        """The resultsdb suite this step's tests belong to."""
+
+    def results_db_query_configuration(self) -> dict:
+        """Partial config for querying. Fetches all values from the missing dimensions."""
+        configuration = {}
+        if platform := self.getProperty('platform', None):
+            configuration['platform'] = ResultsDatabase.platform_for_query(platform)
+        if (style := self.getProperty('configuration', None)) in ('debug', 'release'):
+            configuration['style'] = style
+        # A step that runs more than one driver (run-webkit-tests -2 -1) queries and reports each
+        # driver's results under that driver's flavor, which overrides the build's `flavor`.
+        flavor = self.results_db_flavor_override or self.getProperty('flavor', None)
+        if flavor in ('wk1', 'wk2', 'site-isolation'):
+            configuration['flavor'] = flavor
+        # GTK, WPE and mac bots run on more than one architecture. Pooling their history can excuse a
+        # failure on this architecture with failures seen only on another one, and on mac, where most
+        # runs are arm64, it hides a failure seen only on x86_64 behind a high pooled pass rate.
+        if platform and platform.lower() in ('gtk', 'wpe', 'mac'):
+            architecture = self.getProperty('machine_architecture', None) or self.getProperty('architecture', None)
+            if architecture and ' ' not in architecture:
+                configuration['architecture'] = architecture
+        return configuration
+
+    @contextmanager
+    def overriding_results_db_flavor(self, flavor):
+        previous = self.results_db_flavor_override
+        self.results_db_flavor_override = flavor
+        try:
+            yield
+        finally:
+            self.results_db_flavor_override = previous
+
+    @defer.inlineCallbacks
+    def is_test_pre_existing_failure_in_results_db(self, test, configuration, commit=None, suite=None):
+        data = yield ResultsDatabase.is_test_pre_existing_failure(test, configuration=configuration, commit=commit, suite=suite)
+        if data.get('request_failed') and 'architecture' in configuration and (configuration.get('platform') or '').lower() == 'mac':
+            pooled_configuration = {key: value for key, value in configuration.items() if key != 'architecture'}
+            pooled_data = yield ResultsDatabase.is_test_pre_existing_failure(test, configuration=pooled_configuration, commit=commit, suite=suite)
+            pooled_data['logs'] = f"{data.get('logs', '')}No {configuration['architecture']} results, querying across architectures\n{pooled_data.get('logs', '')}"
+            data = pooled_data
+        return data
+
+    def results_db_configuration(self):
+        architecture = self.getProperty('machine_architecture', None) or self.getProperty('architecture', None)
+        return {
+            **self.results_db_query_configuration(),
+            'version': self.getProperty('os_version', None) or self.getProperty('webkit_version', None) or None,
+            'architecture': architecture if architecture and ' ' not in architecture else None,
+            'is_simulator': 'simulator' in (self.getProperty('fullPlatform', '') or ''),
+        }
+
+    def results_db_details(self) -> EWSRowDetails:
+        """Extra build metadata folded into each row's `details` blob, non-queryable."""
+        authors = self.getProperty('owners', [])
+        return EWSRowDetails(
+            worker=self.getProperty('workername', None),
+            remote=self.getProperty('remote', None),
+            pr_number=self.getProperty('github.number', None),
+            commit_hash=self.getProperty('github.head.sha', None),
+            retry_count=self.getProperty('retry_count', 0),
+            authors=[author for author in authors if author],
+            build_url=f'{self.master.config.buildbotURL}#/builders/{self.build._builderid}/builds/{self.build.number}',
+        )
+
+    def feature_branch_point_identifier(self):
+        """
+        The identifier on the default branch that the feature branch a change targets was branched from,
+        e.g. 1234@main for 1234.56@feature-branch. None if the change doesn't target a feature branch, or
+        the build has no usable identifier.
+        """
+        branch = self.getProperty('github.base.ref', DEFAULT_BRANCH)
+        identifier = self.getProperty('identifier', None)
+        if not is_feature_branch(branch) or not isinstance(identifier, str):
+            return None
+        match = re.match(r'^(?P<branch_point>\d+)(\.\d+@(?P<branch>.+)|@(?P<default_branch>.+))$', identifier)
+        if not match:
+            return None
+        if match.group('default_branch') == DEFAULT_BRANCH or match.group('branch') == branch:
+            return f"{match.group('branch_point')}@{DEFAULT_BRANCH}"
+        return None
+
+    def should_check_results_db(self):
+        # Changes to a feature branch are compared against the default branch's history at the branch point.
+        return self.getProperty('github.base.ref', DEFAULT_BRANCH) == DEFAULT_BRANCH or bool(self.feature_branch_point_identifier())
+
+    @defer.inlineCallbacks
+    def resolve_identifier_for_results_db(self, configuration: dict, has_failures: bool, falls_back_to_tip_of_tree=True) -> Generator[Any, Any, tuple]:
+        identifier = self.feature_branch_point_identifier() or self.getProperty('identifier', None)
+        yield self._addToLog(self.results_db_log_name, f'Checking Results database for failing tests. Identifier: {identifier}, configuration: {configuration}\n')
+        has_commit = False
+        if has_failures and identifier:
+            has_commit = yield ResultsDatabase.has_commit(commit=identifier)
+            if not has_commit:
+                fallback = 'falling back to tip-of-tree' if falls_back_to_tip_of_tree else 'treating every failure as new'
+                yield self._addToLog(self.results_db_log_name, f"'{identifier}' could not be found on the results database, {fallback}\n")
+        defer.returnValue((identifier, has_commit))
+
+    def merged_results(self, test_filter, runs):
+        """
+        One result per test in test_filter, across every run in `runs`, which maps a stage name to
+        the property holding that stage's results.
+
+        A single run already reports `actual` as the outcomes of its own retries in the order they
+        happened ('TIMEOUT PASS'), so merging concatenates those sequences and drops repeats without
+        reordering. That flattening loses the run boundaries — 'TEXT PASS TIMEOUT' could be
+        'TEXT PASS' then 'TIMEOUT' or 'TEXT' then 'PASS TIMEOUT' — so each run's own outcome is kept
+        alongside it in actual_by_run. `actual` keeps the shape run-webkit-tests uses, since that is
+        what anything reading it will expect.
+
+        ```
+        self.setProperty('first_run_results', {'foo.html': {'actual': 'CRASH'}})
+        self.setProperty('second_run_results', {'foo.html': {'actual': 'TEXT'}})
+        self.merged_results({'foo.html'}, {'first-run': 'first_run_results', 'second-run': 'second_run_results'})
+        {'foo.html': {'actual': 'CRASH TEXT', 'actual_by_run': {'first-run': 'CRASH', 'second-run': 'TEXT'}}}
+        ```
+        """
+        merged = {}
+        for stage, name in runs.items():
+            for test, result in self.getProperty(name, {}).items():
+                if test not in test_filter:
+                    continue
+
+                prev = merged.get(test, {})
+                seen = f"{prev.get('actual', '')} {result.get('actual', '')}".split()
+                merged[test] = {
+                    **result,
+                    'actual': ' '.join(dict.fromkeys(seen)),
+                    'actual_by_run': {**prev.get('actual_by_run', {}), stage: result.get('actual', '')},
+                }
+        return merged
+
+    @defer.inlineCallbacks
+    def report_to_results_db(self, results, flaky_type=None, stage=None):
+        """
+        Never raises and never returns a step result: an unreachable results database does not
+        change the verdict of the step that ran the tests.
+        """
+        if not self.reports_to_results_db or not results:
+            return False
+
+        config = self.results_db_configuration()
+        if missing := [m for m in self.RESULTS_REQUIRED_CONFIG if config.get(m) is None]:
+            yield self._addToLog(self.results_db_log_name, f"Not reporting to the resultsdb, this build has no {', '.join(missing)}\n")
+            return False
+
+        commit = {
+            'repository_id': 'webkit',
+            'hash': self.getProperty('ews_revision') or self.getProperty('got_revision'),
+            'branch': self.getProperty('github.base.ref', DEFAULT_BRANCH),
+        }
+
+        if commit_timestamp := self.getProperty('commit_timestamp'):
+            commit['timestamp'] = commit_timestamp
+            if identifier := self.getProperty('identifier', None):
+                commit['identifier'] = identifier
+        else:
+            yield self._addToLog(self.results_db_log_name, 'No commit timestamp, so the commit has to be looked up instead of registered\n')
+
+        try:
+            reported = yield ResultsDatabase.report_ews(
+                EWSPayload(
+                    configuration=config,
+                    suite=self.suite,
+                    commits=[commit],
+                    flaky_type=flaky_type,
+                    results=results,
+                    timestamp=getattr(self, 'run_started_at', None) or int(time.time()),
+                    details=replace(self.results_db_details(), stage=stage),
+                ),
+                logger=lambda log: self._addToLog(self.results_db_log_name, log),
+            )
+        except Exception as error:
+            yield self._addToLog(self.results_db_log_name, f'Failed to report to the results database: {error}\n')
+            return False
+        return reported
+
+    def results_db_ignored_tests(self) -> tuple[list[str], list[str]]:
+        return list(self.pre_existing_failures_in_results_db), sorted(self.pre_existing_flakes_in_results_db)
+
+    def results_db_ignore_message(self) -> str:
+        failures, flakes = self.results_db_ignored_tests()
+        parts = []
+        if failures:
+            parts.append(f"Ignored pre-existing failures: {', '.join(failures)}")
+        if flakes:
+            parts.append(f"Ignored pre-existing flakes: {', '.join(flakes)}")
+        return '\n'.join(parts)
+
+    def results_db_ignore_counts_message(self) -> str:
+        failures, flakes = self.results_db_ignored_tests()
+        counts = []
+        if failures:
+            counts.append(f'{len(failures)} pre-existing')
+        if flakes:
+            counts.append(f'{len(flakes)} flaky')
+        return f"Ignored {' and '.join(counts)} failure(s)"
+
+    def modified_test_names(self):
+        """Tests this change modifies, named as run-webkit-tests reports failures."""
+        # modified_tests carries a 'LayoutTests/' prefix, failing tests are named relative to it.
+        prefix = 'LayoutTests/'
+        changed = set()
+        for test in self.getProperty('modified_tests', None) or []:
+            changed.add(test[len(prefix):] if test.startswith(prefix) else test)
+        return changed
+
+    @staticmethod
+    def is_modified_test(test, modified_names):
+        # A failing test may carry a WPT ?variant or #fragment, and modified_names can contain a glob
+        # for tests that only the checkout knows (as run-webkit-tests accepts them).
+        base = test.split('?', 1)[0].split('#', 1)[0]
+        if test in modified_names or base in modified_names:
+            return True
+        return any(layout_test_matches_pattern(base, name) for name in modified_names if '*' in name)
+
+    @defer.inlineCallbacks
+    def filter_failures_using_results_db(self, failing_tests):
+        """
+        Sets failing_tests_filtered to `failing_tests` without the ones the results database knows to fail
+        or flake without this change, and records those in pre_existing_failures_in_results_db and
+        pre_existing_flakes_in_results_db.
+        """
+        verdicts = yield self.results_db_verdicts_for(failing_tests)
+        self.failing_tests_filtered = verdicts.failing_tests_filtered
+        self.pre_existing_failures_in_results_db = verdicts.pre_existing_failures
+        self.pre_existing_flakes_in_results_db = verdicts.pre_existing_flakes
+        self.unsupported_flakes_in_results_db = verdicts.unsupported_flakes
+        self.unknown_flakes_in_results_db = verdicts.unknown_flakes
+        self.tests_modified_by_change = verdicts.tests_modified_by_change
+        self.set_flaky_verdict_properties(verdicts.flakiness, self.prefix)
+
+    @defer.inlineCallbacks
+    def results_db_verdicts_for(self, failing_tests) -> Generator[Any, Any, LayoutTestResultsDBVerdicts]:
+        """
+        Checks one driver's failing tests against the results database, and returns the verdicts
+        without recording them on the step. Queries use the build's flavor unless the caller
+        overrides it with overriding_results_db_flavor().
+        """
+        failing_tests_filtered = list(failing_tests)
+        pre_existing_failures = []
+        configuration = self.results_db_query_configuration()
+
+        # The database only knows the test without this change, so it cannot vouch for one it modifies.
+        modified = self.modified_test_names()
+        tests_modified_by_change = []
+        candidates = []
+        for test in failing_tests:
+            if self.is_modified_test(test, modified):
+                tests_modified_by_change.append(test)
+            else:
+                candidates.append(test)
+        if tests_modified_by_change:
+            yield self._addToLog(
+                self.results_db_log_name,
+                f"Not consulting the results database for {len(tests_modified_by_change)} failing test(s) modified by this change: {', '.join(tests_modified_by_change)}\n",
+            )
+
+        # Tip-of-tree can fail tests that a feature branch never inherited.
+        is_feature_branch_change = bool(self.feature_branch_point_identifier())
+        identifier, has_commit = yield self.resolve_identifier_for_results_db(configuration, bool(candidates), falls_back_to_tip_of_tree=not is_feature_branch_change)
+        if candidates and not has_commit and is_feature_branch_change:
+            defer.returnValue(LayoutTestResultsDBVerdicts(
+                failing_tests_filtered=list(failing_tests),
+                pre_existing_failures=[],
+                flakiness=FlakinessVerdicts(flaky={}, unsupported=[], unknown=[], excused=set()),
+                tests_modified_by_change=tests_modified_by_change,
+            ))
+            return
+
+        tests = candidates[:self.MAX_FAILURES_TO_CHECK_RESULTS_DB]
+        unexplained = set()
+        for test in tests:
+            data = yield self.is_test_pre_existing_failure_in_results_db(
+                test, configuration=configuration,
+                commit=identifier if has_commit else None,
+            )
+            if data['is_existing_failure']:
+                pre_existing_failures.append(test)
+                failing_tests_filtered.remove(test)
+            else:
+                unexplained.add(test)
+
+            yield self._addToLog(
+                self.results_db_log_name,
+                f"\n{test}: pass_rate: {data['pass_rate']}, pre-existing-failure={data['is_existing_failure']}\n"
+                f"Response from results-db: {data['raw_data']}\n"
+                f"{data['logs']}"
+            )
+
+        flakiness = yield self.flaky_verdicts_using_results_db(unexplained)
+        for test in flakiness.excused:
+            failing_tests_filtered.remove(test)
+
+        defer.returnValue(LayoutTestResultsDBVerdicts(
+            failing_tests_filtered=failing_tests_filtered,
+            pre_existing_failures=pre_existing_failures,
+            flakiness=flakiness,
+            tests_modified_by_change=tests_modified_by_change,
+        ))
+
+    @defer.inlineCallbacks
+    def pre_existing_flakes_using_results_db(self, new_failures: set[str]) -> Generator[Any, Any, set[str]]:
+        """
+        The subset of `new_failures` whose results-database verdict is in INCLUDED_FLAKY_VERDICTS.
+        Only the first MAX_FAILURES_TO_CHECK_RESULTS_DB names, sorted, are queried; the rest are
+        absent from the result rather than reported as unexcused. Every verdict seen is recorded on
+        the step and in the results-db_<prefix>flaky, _flaky_unsupported and _flaky_unknown properties.
+        """
+        verdicts = yield self.flaky_verdicts_using_results_db(new_failures)
+        self.pre_existing_flakes_in_results_db = verdicts.flaky
+        self.unsupported_flakes_in_results_db = verdicts.unsupported
+        self.unknown_flakes_in_results_db = verdicts.unknown
+        self.set_flaky_verdict_properties(verdicts, self.prefix)
+        defer.returnValue(verdicts.excused)
+
+    def set_flaky_verdict_properties(self, verdicts: FlakinessVerdicts, prefix: str):
+        self.setProperty('results-db_' + prefix + 'flaky', verdicts.flaky)
+        self.setProperty('results-db_' + prefix + 'flaky_unsupported', sorted(verdicts.unsupported))
+        self.setProperty('results-db_' + prefix + 'flaky_unknown', sorted(verdicts.unknown))
+
+    @defer.inlineCallbacks
+    def flaky_verdicts_using_results_db(self, new_failures: set[str]) -> Generator[Any, Any, FlakinessVerdicts]:
+        """
+        The results database's flakiness verdicts for `new_failures`, without recording them on the
+        step; pre_existing_flakes_using_results_db() describes which tests are queried and excused.
+        """
+        tests = sorted(new_failures)[:self.MAX_FAILURES_TO_CHECK_RESULTS_DB]
+        configuration = self.results_db_query_configuration()
+        yield self._addToLog(self.results_db_log_name, f'Checking Results database for flakiness of {len(tests)} new failure(s). Configuration: {configuration}\n')
+
+        flakes, flake_logs = yield ResultsDatabase.flaky_verdicts_for(
+            tests, configuration=configuration, suite=self.suite,
+            authors=self.getProperty('owners', []),
+            pr_number=self.getProperty('github.number', None),
+        )
+        if flake_logs:
+            yield self._addToLog(self.results_db_log_name, flake_logs)
+
+        flaky, unsupported, unknown, ignored, shadowed = {}, [], [], [], []
+        for test in tests:
+            flake = flakes.get(test, FlakyVerdict(request_failed=True))
+            flake_summary = 'False'
+            if flake.is_flaky:
+                flaky[test] = flake.flaky_type
+                if flake.flaky_type == ResultsDatabase.BETWEEN_BUILDS_VERDICT and not flake.intra_build_evidence:
+                    unsupported.append(test)
+                flake_summary = f'{flake.flaky_type}: {flake.evidence}'
+                if flake.flaky_type in self.INCLUDED_FLAKY_VERDICTS and test not in unsupported:
+                    ignored.append(test)
+                else:
+                    shadowed.append(test)
+            elif flake.request_failed:
+                unknown.append(test)
+                flake_summary = 'Unknown'
+
+            yield self._addToLog(self.results_db_log_name, f'\n{test}: pre-existing-flake={flake_summary}\n')
+
+        for action, acted_on in (('Ignored', ignored), ('Would have ignored', shadowed)):
+            if acted_on:
+                yield self._addToLog(
+                    self.results_db_log_name,
+                    f"\n{action} {len(acted_on)} flaky test(s): {', '.join(sorted(acted_on))}\n",
+                )
+        defer.returnValue(FlakinessVerdicts(flaky=flaky, unsupported=unsupported, unknown=unknown, excused=set(ignored)))
+
+
 class Contributors(object):
     url = f'https://raw.githubusercontent.com/{CANONICAL_GITHUB_PROJECT}/main/metadata/contributors.json'
     contributors = {}
@@ -657,6 +1119,7 @@ class ConfigureBuild(buildstep.BuildStep, AddToLogMixin):
     name = 'configure-build'
     description = ['configuring build']
     descriptionDone = ['Configured build']
+    haltOnFailure = True
 
     def __init__(self, platform, configuration, architectures, buildOnly, triggers, remotes, additionalArguments, triggered_by=None, rebuild_without_change_on_builder=False, deployment_target=None):
         super().__init__()
@@ -700,17 +1163,14 @@ class ConfigureBuild(buildstep.BuildStep, AddToLogMixin):
         if self.deployment_target:
             self.setProperty('deployment_target', self.deployment_target, 'config.json')
 
-        self.add_patch_id_url()
         yield self.add_pr_details()
 
-        defer.returnValue(SUCCESS)
+        if self.getProperty('github.number') and not self.getProperty('change_id'):
+            yield self._addToLog('stdio', 'Unable to determine change_id for this pull request.\n')
+            self.descriptionDone = 'Failed to determine change_id'
+            return defer.returnValue(FAILURE)
 
-    def add_patch_id_url(self):
-        patch_id = self.getProperty('patch_id', '')
-        if patch_id:
-            self.setProperty('remote', 'origin')
-            self.setProperty('change_id', patch_id, 'ConfigureBuild')
-            self.addURL('Patch {}'.format(patch_id), Bugzilla.patch_url(patch_id))
+        defer.returnValue(SUCCESS)
 
     @defer.inlineCallbacks
     def add_pr_details(self):
@@ -733,7 +1193,8 @@ class ConfigureBuild(buildstep.BuildStep, AddToLogMixin):
         else:
             self.setProperty('sensitive', True)
 
-        self.setProperty('change_id', revision[:HASH_LENGTH_TO_DISPLAY], 'ConfigureBuild')
+        if revision:
+            self.setProperty('change_id', revision[:HASH_LENGTH_TO_DISPLAY], 'ConfigureBuild')
 
         title = f': {title}' if title else ''
         self.addURL(f'PR {pr_number}{title}', GitHub.pr_url(pr_number, repository_url))
@@ -802,12 +1263,7 @@ class CheckOutSource(git.Git):
     @defer.inlineCallbacks
     def run(self):
         self.branch = self.getProperty('github.base.ref') or self.branch
-
-        username, access_token = GitHub.credentials(user=GitHub.user_for_queue(self.getProperty('buildername', '')))
-        self.env = dict(
-            GIT_USER=username,
-            GIT_PASSWORD=access_token,
-        )
+        self.env = GitHub.credentials_env(self)
 
         rc = yield super().run()
         if rc == SUCCESS and self.getProperty('buildername', '').lower() not in QUEUES_WITH_PUSH_ACCESS:
@@ -921,12 +1377,7 @@ class FetchBranches(steps.ShellSequence, ShellMixin):
                 ['git', 'fetch', remote, '--prune'],
             ]:
                 self.commands.append(util.ShellArg(command=command, logname='stdio', haltOnFailure=True))
-
-            username, access_token = GitHub.credentials(user=GitHub.user_for_queue(self.getProperty('buildername', '')))
-            self.env = dict(
-                GIT_USER=username,
-                GIT_PASSWORD=access_token,
-            )
+            self.env = GitHub.credentials_env(self)
 
         return super().run()
 
@@ -936,7 +1387,6 @@ class FetchBranches(steps.ShellSequence, ShellMixin):
 
 class ShowIdentifier(shell.ShellCommand):
     name = 'show-identifier'
-    identifier_re = r'^Identifier: (.*)$'
     flunkOnFailure = False
     haltOnFailure = False
 
@@ -956,18 +1406,23 @@ class ShowIdentifier(shell.ShellCommand):
                 revision = candidate
                 break
 
-        self.command = ['python3', 'Tools/Scripts/git-webkit', 'find', revision]
+        # --json reports the commit timestamp as a Unix timestamp
+        self.command = ['python3', 'Tools/Scripts/git-webkit', 'find', revision, '--json']
         rc = yield super().run()
 
         if rc != SUCCESS:
             return defer.returnValue(rc)
 
-        log_text = self.log_observer.getStdout()
-        match = re.search(self.identifier_re, log_text, re.MULTILINE)
-        if match:
-            identifier = match.group(1)
-            if identifier:
-                identifier = identifier.replace('master', DEFAULT_BRANCH)
+        try:
+            commit = json.loads(self.log_observer.getStdout())
+        except json.JSONDecodeError:
+            commit = {}
+
+        if commit_timestamp := commit.get('timestamp'):
+            self.setProperty('commit_timestamp', commit_timestamp)
+
+        if identifier := commit.get('identifier'):
+            identifier = identifier.replace('master', DEFAULT_BRANCH)
             self.setProperty('identifier', identifier)
             if CheckOutSpecificRevision.doCheckOutSpecificRevision(self):
                 step = self.getLastBuildStepByName(CheckOutSpecificRevision.name)
@@ -1000,6 +1455,50 @@ class ShowIdentifier(shell.ShellCommand):
         return results == SUCCESS
 
 
+class ShowWebKitVersion(shell.ShellCommand, ShellMixin):
+    """The GTK and WPE port release, which is what results.webkit.org stores for those platforms.
+
+    Its own step rather than part of ShowIdentifier: the version comes from the checkout, so a
+    failure to resolve an identifier says nothing about whether it can be read, and neither
+    failure should hide the other in a shared log.
+    """
+    name = 'show-webkit-version'
+    flunkOnFailure = False
+    haltOnFailure = False
+    warnOnFailure = False
+    SUPPORTED_PLATFORMS = ('gtk', 'wpe')
+
+    def __init__(self, **kwargs):
+        super().__init__(timeout=60, logEnviron=False, **kwargs)
+
+    def doStepIf(self, step):
+        return self.getProperty('platform', '') in self.SUPPORTED_PLATFORMS
+
+    def hideStepIf(self, results, step):
+        return not self.doStepIf(step)
+
+    @defer.inlineCallbacks
+    def run(self):
+        self.log_observer = logobserver.BufferLogObserver()
+        self.addLogObserver('stdio', self.log_observer)
+
+        platform = self.getProperty('platform', '')
+        self.command = ['grep', 'SET_PROJECT_VERSION', f'Source/cmake/Options{platform.upper()}.cmake']
+
+        rc = yield super().run()
+        if rc != SUCCESS:
+            return defer.returnValue(rc)
+
+        # GLibPort uploads the port release rather than the OS version, and drops the micro version.
+        if match := re.search(r'SET_PROJECT_VERSION\((\d+)\s+(\d+)\s+(\d+)\)', self.log_observer.getStdout()):
+            self.setProperty('webkit_version', f'{match.group(1)}.{match.group(2)}')
+        return defer.returnValue(rc)
+
+    def getResultSummary(self):
+        version = self.getProperty('webkit_version', None)
+        return {'step': f'WebKit version: {version}' if version else 'Failed to find WebKit version'}
+
+
 class InstallHooks(steps.ShellSequence):
     name = 'install-hooks'
     flunkOnFailure = False
@@ -1019,7 +1518,8 @@ class InstallHooks(steps.ShellSequence):
 
         if USE_GITHUB_PROJECTS_FOR_HOOKS:
             if project in GITHUB_PROJECTS and source:
-                install_hooks_command += ['--level', 'github.com:{}={}'.format(source, GITHUB_PROJECTS.index(project))]
+                level = GITHUB_PROJECT_SECURITY_LEVELS.get(project, GITHUB_PROJECTS.index(project))
+                install_hooks_command += ['--level', f'github.com:{source}={level}']
         else:
             install_hooks_command += ['--level', 'github.com:{}={}'.format(source, 2)]
 
@@ -1108,70 +1608,7 @@ class UpdateWorkingDirectory(steps.ShellSequence, ShellMixin):
         defer.returnValue(rc)
 
 
-class ApplyPatch(steps.ShellSequence, CompositeStepMixin, ShellMixin):
-    name = 'apply-patch'
-    description = ['apply-patch']
-    descriptionDone = ['Applied patch']
-    haltOnFailure = True
-    env = dict(FILTER_BRANCH_SQUELCH_WARNING='1')
-    FILTER_BRANCH_PROGRAM = '''import re
-import sys
-
-lines = [l for l in sys.stdin]
-for s in re.split(r' (Need the bug URL \\(OOPS!\\).)|(\\S+:\\/\\/\\S+)', lines[0].rstrip()):
-    if s and s != ' ':
-        print(s)
-for l in lines[1:]:
-    sys.stdout.write(l)
-'''
-
-    def __init__(self, **kwargs):
-        super().__init__(timeout=10 * 60, logEnviron=False, **kwargs)
-
-    def doStepIf(self, step):
-        return self.getProperty('patch_id', False)
-
-    def hideStepIf(self, results, step):
-        return not self.doStepIf(step) or (results == SUCCESS and self.getProperty('sensitive', False))
-
-    def _get_patch(self):
-        sourcestamp = self.build.getSourceStamp(self.getProperty('codebase', ''))
-        if not sourcestamp or not sourcestamp.patch:
-            return None
-        return sourcestamp.patch[1]
-
-    @defer.inlineCallbacks
-    def run(self):
-        self.commands = []
-        patch = self._get_patch()
-
-        commands = []
-        if not patch:
-            commands += [['curl', '-L', 'https://bugs.webkit.org/attachment.cgi?id={}'.format(self.getProperty('patch_id', '')), '-o', '.buildbot-diff']]
-        commands += [
-            ['git', 'config', 'user.name', 'EWS'],
-            ['git', 'config', 'user.email', FROM_EMAIL],
-            ['git', 'am', '--keep-non-patch', '.buildbot-diff'],
-        ]
-        if not self.has_windows_shell():
-            commands.append(['git', 'filter-branch', '-f', '--msg-filter', 'python3 -c "{}"'.format(self.FILTER_BRANCH_PROGRAM), 'HEAD...HEAD~1'])
-
-        for command in commands:
-            self.commands.append(util.ShellArg(command=command, logname='stdio', haltOnFailure=True))
-
-        _ = yield self.downloadFileContentToWorker('.buildbot-diff', patch)
-        res = yield super().run()
-        defer.returnValue(res)
-
-    def getResultSummary(self):
-        if self.results == SKIPPED:
-            return {'step': "Skipping applying patch since patch_id isn't provided"}
-        if self.results != SUCCESS:
-            return {'step': 'git failed to apply patch to trunk'}
-        return super().getResultSummary()
-
-
-class CheckOutPullRequest(steps.ShellSequence, ShellMixin):
+class CheckOutPullRequest(PerBuildStdioLogMixin, steps.ShellSequence, ShellMixin):
     name = 'checkout-pull-request'
     description = ['checking-out-pull-request']
     descriptionDone = ['Checked out pull request']
@@ -1179,6 +1616,8 @@ class CheckOutPullRequest(steps.ShellSequence, ShellMixin):
 
     def __init__(self, **kwargs):
         super().__init__(timeout=10 * 60, logEnviron=False, **kwargs)
+        self.verify_unlanded_commits_command = None
+        self.summary = ''
 
     def doStepIf(self, step):
         return self.getProperty('github.number', False)
@@ -1186,20 +1625,21 @@ class CheckOutPullRequest(steps.ShellSequence, ShellMixin):
     def hideStepIf(self, results, step):
         return not self.doStepIf(step)
 
-    def makeRemoteShellCommand(self, collectStdout=False, collectStderr=False, stdioLogName='stdio', **overrides):
-        if self.getProperty('sensitive', False):
-            stdioLogName = None
-        return super().makeRemoteShellCommand(
-            collectStdout=collectStdout, collectStderr=collectStderr,
-            stdioLogName=stdioLogName, **overrides
-        )
-
     def getCommandList(self):
         remote, repo_name = self.getProperty('github.head.repo.full_name', DEFAULT_REMOTE).split('/', 1)
         if '-' in repo_name:
             remote = f"{remote}-{repo_name.split('-', 1)[-1]}"
         project = self.getProperty('github.head.repo.full_name', self.getProperty('project'))
         pr_branch = self.getProperty('github.head.ref', DEFAULT_BRANCH)
+        base_ref = f"remotes/{self.getProperty('remote', DEFAULT_REMOTE)}/{self.getProperty('github.base.ref', DEFAULT_BRANCH)}"
+        pr_commits = quote(f'HEAD..remotes/{remote}/{pr_branch}')
+        cherry_pick = 'git cherry-pick --allow-empty "$commit"'
+        stopped_mid_cherry_pick = 'git rev-parse -q --verify CHERRY_PICK_HEAD'
+        nothing_left_to_commit = 'git diff-index --quiet HEAD --'
+        skip_cherry_pick = 'git cherry-pick --abort'
+        skip_if_already_landed = f'{{ {stopped_mid_cherry_pick} && {nothing_left_to_commit} && {skip_cherry_pick}; }}'
+        cherry_pick_or_skip = f'{cherry_pick} || {skip_if_already_landed} || exit 1'
+        self.verify_unlanded_commits_command = self.shell_command(f'test "$(git rev-parse HEAD)" != "$(git rev-parse {quote(base_ref)})"')
 
         return [
             ['git', 'config', 'credential.helper', '!echo_credentials() { sleep 1; echo "username=${GIT_USER}"; echo "password=${GIT_PASSWORD}"; }; echo_credentials'],
@@ -1207,55 +1647,61 @@ class CheckOutPullRequest(steps.ShellSequence, ShellMixin):
             ['git', 'remote', 'set-url', remote, f'{GITHUB_URL}{project}.git'],
             ['git', 'fetch', remote, pr_branch],
             ['git', 'checkout', '--progress', '-B', pr_branch],
-            ['git', 'cherry-pick', '--allow-empty', f'HEAD..remotes/{remote}/{pr_branch}'],
+            self.shell_command(f'commits=$(git rev-list --reverse {pr_commits}) && for commit in $commits; do {cherry_pick_or_skip}; done'),
+            self.verify_unlanded_commits_command,
         ]
 
+    @defer.inlineCallbacks
     def run(self):
         self.commands = []
         for command in self.getCommandList():
             self.commands.append(util.ShellArg(command=command, logname='stdio', haltOnFailure=True))
 
-        username, access_token = GitHub.credentials(user=GitHub.user_for_queue(self.getProperty('buildername', '')))
         self.env = dict(
             GIT_COMMITTER_NAME='EWS',
             GIT_COMMITTER_EMAIL=FROM_EMAIL,
-            GIT_USER=username,
-            GIT_PASSWORD=access_token,
+            **GitHub.credentials_env(self),
         )
 
-        return super().run()
+        rc = yield super().run()
+        if rc == FAILURE and self.last_command == self.verify_unlanded_commits_command:
+            pr_number = self.getProperty('github.number')
+            base = self.getProperty('github.base.ref', DEFAULT_BRANCH)
+            self.summary = f'Changes in PR {pr_number} have already landed on {base}'
+            if self.getProperty('buildername', '').lower() in QUEUES_WITH_PUSH_ACCESS:
+                self.setProperty('build_finish_summary', self.summary)
+                self.setProperty('comment_text', f'Changes in PR #{pr_number} have already landed on {base}, blocking PR #{pr_number}. Update the pull request to contain only unlanded changes or close it.')
+                self.haltOnFailure = False
+                self.build.addStepsAfterCurrentStep([LeaveComment(), BlockPullRequest()])
+        defer.returnValue(rc)
 
     def getResultSummary(self):
         if self.results == SKIPPED:
             return {'step': 'No pull request to checkout'}
+        if self.summary:
+            return {'step': self.summary}
         if self.results != SUCCESS:
             return {'step': 'Failed to checkout and rebase branch from PR {}'.format(self.getProperty('github.number'))}
         return super().getResultSummary()
 
 
-class AnalyzeChange(buildstep.BuildStep, AddToLogMixin):
-    flunkOnFailure = True
-    haltOnFailure = True
-
-    def _get_patch(self):
+class ChangedFilesMixin(object):
+    def _get_changed_files(self):
         sourcestamp = self.build.getSourceStamp(self.getProperty('codebase', ''))
         if sourcestamp and sourcestamp.changes:
             return '\n'.join(sourcestamp.changes[0].files).encode('utf-8')
-        if sourcestamp and sourcestamp.patch:
-            return sourcestamp.patch[1]
         return None
 
-    @property
-    def change_type(self):
-        if self.getProperty('github.number', False):
-            return 'Pull request'
-        return 'Patch'
+
+class AnalyzeChange(buildstep.BuildStep, AddToLogMixin, ChangedFilesMixin):
+    flunkOnFailure = True
+    haltOnFailure = True
 
     def getResultSummary(self):
         if self.results in [FAILURE, SKIPPED]:
-            return {'step': '{} doesn\'t have relevant changes'.format(self.change_type)}
+            return {'step': "Pull request doesn't have relevant changes"}
         if self.results == SUCCESS:
-            return {'step': '{} contains relevant changes'.format(self.change_type)}
+            return {'step': 'Pull request contains relevant changes'}
         return buildstep.BuildStep.getResultSummary(self)
 
 
@@ -1263,132 +1709,175 @@ class CheckChangeRelevance(AnalyzeChange):
     name = 'check-change-relevance'
     description = ['check-change-relevance running']
     descriptionDone = ['Change contains relevant changes']
-    MAX_LINE_SIZE = 250
 
-    bindings_path_regexes = [
-        re.compile(rb'Source/WebCore', re.IGNORECASE),
-        re.compile(rb'Tools', re.IGNORECASE),
-    ]
-
-    services_path_regexes = [
-        re.compile(rb'Tools/CISupport/build-webkit-org', re.IGNORECASE),
-        re.compile(rb'Tools/CISupport/ews-build', re.IGNORECASE),
-        re.compile(rb'Tools/CISupport/Shared', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/libraries/resultsdbpy', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/libraries/webkitcorepy', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/libraries/webkitscmpy', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/webkitpy/autoinstalled', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/webkitpy/__init__.py', re.IGNORECASE),
-    ]
-
-    jsc_path_regexes = [
-        re.compile(rb'.*javascriptcore.*', re.IGNORECASE),
-        re.compile(rb'JSTests/', re.IGNORECASE),
-        re.compile(rb'LayoutTests/js.*', re.IGNORECASE),  # This catches both js/ and jsc-layout-tests.yaml
-        re.compile(rb'Source/WTF/', re.IGNORECASE),
-        re.compile(rb'Source/bmalloc/', re.IGNORECASE),
-        re.compile(rb'Source/cmake/', re.IGNORECASE),
-        re.compile(rb'.*Makefile.*', re.IGNORECASE),
-        re.compile(rb'Tools/.*jsc.*', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/build-webkit', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/webkitdirs.pm', re.IGNORECASE),
-    ]
-
-    wk1_path_regexes = [
-        re.compile(rb'Source/WebKitLegacy', re.IGNORECASE),
-        re.compile(rb'Source/WebCore', re.IGNORECASE),
-        re.compile(rb'Source/WebInspectorUI', re.IGNORECASE),
-        re.compile(rb'Source/WebDriver', re.IGNORECASE),
-        re.compile(rb'Source/WTF', re.IGNORECASE),
-        re.compile(rb'Source/bmalloc', re.IGNORECASE),
-        re.compile(rb'Source/JavaScriptCore', re.IGNORECASE),
-        re.compile(rb'Source/ThirdParty', re.IGNORECASE),
-        re.compile(rb'LayoutTests', re.IGNORECASE),
-        re.compile(rb'Tools', re.IGNORECASE),
-    ]
-
-    monterey_builder_path_regexes = [
-        re.compile(rb'Source/', re.IGNORECASE),
-        re.compile(rb'Tools/', re.IGNORECASE),
-    ]
-
-    webkitpy_path_regexes = [
-        re.compile(rb'Tools/Scripts/webkitpy', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/libraries', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/commit-log-editor', re.IGNORECASE),
-        re.compile(rb'Source/WebKit/Scripts', re.IGNORECASE),
-        re.compile(rb'metadata/contributors.json', re.IGNORECASE),
-    ]
-
-    safer_cpp_path_regexes = [
-        re.compile(rb'Source/WebCore', re.IGNORECASE),
-        re.compile(rb'Source/WebDriver', re.IGNORECASE),
-        re.compile(rb'Source/WebGPU', re.IGNORECASE),
-        re.compile(rb'Source/WebInspectorUI', re.IGNORECASE),
-        re.compile(rb'Source/WebKit', re.IGNORECASE),
-        re.compile(rb'Source/WebKitLegacy', re.IGNORECASE),
-        re.compile(rb'Source/WTF', re.IGNORECASE),
-        re.compile(rb'Source/JavaScriptCore', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/build-and-analyze', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/generate-dirty-files', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/compare-static-analysis-results', re.IGNORECASE),
-        re.compile(rb'Tools/Scripts/generate-dirty-files', re.IGNORECASE),
-        re.compile(rb'Tools/CISupport/Shared/download-and-install-build-tools', re.IGNORECASE),
-        re.compile(rb'Tools/CISupport/safer-cpp-llvm-version', re.IGNORECASE),
-        re.compile(rb'Tools/CISupport/safer-cpp-swift-version', re.IGNORECASE)
-    ]
-
-    group_to_paths_mapping = {
-        'bindings': bindings_path_regexes,
-        'monterey-release-build': monterey_builder_path_regexes,
-        'services-ews': services_path_regexes,
-        'jsc': jsc_path_regexes,
-        'webkitpy': webkitpy_path_regexes,
-        'wk1-tests': wk1_path_regexes,
-        'safer-cpp': safer_cpp_path_regexes,
-    }
-
-    def _patch_is_relevant(self, patch, builderName, timeout=30):
-        group = [group for group in self.group_to_paths_mapping.keys() if group.lower() in builderName.lower()]
-        if not group:
-            # This builder doesn't have paths defined, all patches are relevant.
-            return True
-
-        relevant_path_regexes = self.group_to_paths_mapping.get(group[0], [])
-        start = time.time()
-
-        for change in patch.splitlines():
-            for regex in relevant_path_regexes:
-                if type(change) == str:
-                    change = change.encode(encoding='utf-8', errors='replace')
-                if regex.search(change[:self.MAX_LINE_SIZE]):
-                    return True
-            if time.time() > start + timeout:
-                return False
-        return False
+    def __init__(self, relevance, **kwargs):
+        self.relevance = relevance
+        super().__init__(**kwargs)
 
     @defer.inlineCallbacks
     def run(self):
-        patch = self._get_patch()
-        if not patch:
-            # This build doesn't have a patch, it might be a force build.
+        changed_files = self._get_changed_files()
+        if not changed_files:
+            # This build doesn't have a change, it might be a force build.
             defer.returnValue(SUCCESS)
 
-        if self._patch_is_relevant(patch, self.getProperty('buildername', '')):
-            yield self._addToLog('stdio', f'This {self.change_type.lower()} contains relevant changes.')
+        if self.relevance.is_relevant(changed_files):
+            yield self._addToLog('stdio', 'This pull request contains relevant changes.')
             defer.returnValue(SUCCESS)
 
-        yield self._addToLog('stdio', f'This {self.change_type.lower()} does not have relevant changes.')
+        yield self._addToLog('stdio', 'This pull request does not have relevant changes.')
         self.build.results = SKIPPED
-        self.build.buildFinished(['{} {} doesn\'t have relevant changes'.format(
-            self.change_type,
-            self.getProperty('patch_id', '') or self.getProperty('github.number', ''),
-        )], SKIPPED)
+        self.build.buildFinished([f"Pull request {self.getProperty('github.number', '')} doesn't have relevant changes"], SKIPPED)
         defer.returnValue(FAILURE)
+
+
+class DetermineChangeRelevance(AnalyzeChange):
+    # Unlike CheckChangeRelevance, this never finishes the build: the merge queue still has to land the change.
+    # It looks at the changed files rather than at how other queues reported, because a pull request labeled
+    # skip-ews is also reported as skipped there, and the merge queue's build and tests are the safety net for it.
+    name = 'determine-change-relevance'
+    description = ['determine-change-relevance running']
+    descriptionDone = ['Determined change relevance']
+    flunkOnFailure = False
+    haltOnFailure = False
+
+    def __init__(self, relevance, **kwargs):
+        self.relevance = relevance
+        super().__init__(**kwargs)
+
+    @defer.inlineCallbacks
+    def run(self):
+        changed_files = self._get_changed_files()
+        if not changed_files or self.relevance.is_relevant(changed_files):
+            # Without a list of files (a force build, or a repository that redacts them) we can't tell, so build.
+            self.setProperty('build_relevant', True)
+            yield self._addToLog('stdio', 'This pull request contains relevant changes.')
+            defer.returnValue(SUCCESS)
+
+        self.setProperty('build_relevant', False)
+        yield self._addToLog('stdio', 'This pull request does not have relevant changes, it will not be built or tested.')
+        defer.returnValue(SKIPPED)
+
+    def getResultSummary(self):
+        if self.results == SKIPPED:
+            return {'step': 'Pull request has no relevant changes'}
+        return super().getResultSummary()
+
+
+class CheckEquivalentBuild(buildstep.BuildStep, AddToLogMixin):
+    name = 'check-equivalent-build'
+    description = ['check-equivalent-build running']
+    descriptionDone = ['Checked for an equivalent build']
+    flunkOnFailure = False
+    haltOnFailure = False
+
+    # Set by the GitHub hook when a push only changed commit messages or comments since equivalent_sha.
+    MESSAGE_ONLY = 'message_only'
+    COMMENT_ONLY = 'comment_only'
+    CHANGE_DESCRIPTIONS = {MESSAGE_ONLY: 'the commit message', COMMENT_ONLY: 'comments'}
+    # ews-app looks for this to explain the skip in status bubbles.
+    ALREADY_PASSED = 'which already passed'
+    # Skipping for an outdated hash, a closed pull request or a label depends on when the build ran, so
+    # only these skips carry over.
+    CARRIED_OVER_SKIPS = ("doesn't have relevant changes", ALREADY_PASSED)
+    MAX_RESULT_AGE = 24 * 60 * 60
+    BUILD_URL_RE = re.compile(r'#/builders/(?P<builderid>\d+)/builds/(?P<number>\d+)$')
+
+    def __init__(self, change_kinds=(MESSAGE_ONLY, COMMENT_ONLY), **kwargs):
+        self.change_kinds = change_kinds
+        self.summary = ''
+        super().__init__(**kwargs)
+
+    def doStepIf(self, step):
+        return bool(self.getProperty('equivalent_sha')) and self.getProperty('equivalent_change_kind') in self.change_kinds
+
+    def hideStepIf(self, results, step):
+        return not self.doStepIf(step)
+
+    def getResultSummary(self):
+        if self.summary:
+            return {'step': self.summary}
+        return super().getResultSummary()
+
+    def queues(self):
+        # A build stands for its own queue and the queues of the testers it triggers.
+        try:
+            queues = [self.build.builder.config.description]
+            for scheduler_name in self.getProperty('triggers') or []:
+                for builder_name in self.master.scheduler_manager.namedServices[scheduler_name].builderNames:
+                    queues.append(self.master.botmaster.builders[builder_name].config.description)
+        except (AttributeError, KeyError, TypeError):
+            return None
+        return queues if all(queues) else None
+
+    @defer.inlineCallbacks
+    def statuses(self, sha):
+        url = f'{EWS_URL}status/{sha}/'
+        response = yield TwistedAdditions.request(url, logger=lambda content: self._addToLog('stdio', content))
+        if not response or response.status_code != 200:
+            yield self._addToLog('stdio', f"Failed to access {url} with status code {response.status_code if response else 'unknown'}\n")
+            return defer.returnValue(None)
+        try:
+            statuses = response.json()
+        except ValueError:
+            yield self._addToLog('stdio', f'Unable to parse the response from {url}\n')
+            return defer.returnValue(None)
+        return defer.returnValue(statuses if isinstance(statuses, dict) else None)
+
+    @defer.inlineCallbacks
+    def passed(self, status):
+        state = (status or {}).get('state')
+        match = self.BUILD_URL_RE.search((status or {}).get('url') or '')
+        timestamp = (status or {}).get('timestamp')
+        if state not in (SUCCESS, SKIPPED) or not match:
+            return defer.returnValue(False)
+        if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool) or timestamp <= 0 or time.time() - timestamp > self.MAX_RESULT_AGE:
+            return defer.returnValue(False)
+
+        build = yield self.master.data.get(('builders', int(match.group('builderid')), 'builds', int(match.group('number'))))
+        if not build or build.get('results') != state:
+            return defer.returnValue(False)
+        if state == SKIPPED and not any(reason in (build.get('state_string') or '') for reason in self.CARRIED_OVER_SKIPS):
+            return defer.returnValue(False)
+
+        # The same commit may have been tested against another base branch, either by another pull request or before this one was retargeted.
+        properties = yield self.master.data.get(('builds', build.get('buildid'), 'properties'))
+        return defer.returnValue(all(
+            (properties or {}).get(name, [None])[0] == self.getProperty(name)
+            for name in ('project', 'github.base.ref')
+        ))
+
+    @defer.inlineCallbacks
+    def run(self):
+        equivalent_sha = self.getProperty('equivalent_sha')
+        short_sha = equivalent_sha[:HASH_LENGTH_TO_DISPLAY]
+
+        queues = self.queues()
+        if not queues:
+            self.summary = 'Unable to determine the queues to check'
+            return defer.returnValue(SUCCESS)
+
+        statuses = yield self.statuses(equivalent_sha)
+        if statuses is None:
+            self.summary = f'Unable to retrieve results for {short_sha}'
+            return defer.returnValue(SUCCESS)
+
+        for queue in queues:
+            passed = yield self.passed(statuses.get(queue))
+            yield self._addToLog('stdio', f"{queue}: {'passed' if passed else 'not passed'} on {equivalent_sha}\n")
+            if not passed:
+                self.summary = f"{queue} hasn't passed on {short_sha}"
+                return defer.returnValue(SUCCESS)
+
+        self.summary = f"Only {self.CHANGE_DESCRIPTIONS[self.getProperty('equivalent_change_kind')]} changed since {short_sha}, {self.ALREADY_PASSED}"
+        self.build.results = SKIPPED
+        self.build.buildFinished([self.summary], SKIPPED)
+        return defer.returnValue(SUCCESS)
 
 
 class GetTestExpectationsBaseline(shell.ShellCommand, ShellMixin):
     name = 'get-test-expectations-baseline'
+    logEnviron = False
     description = 'get-test-expectations-baseline running'
     descriptionDone = 'Found baseline expectations for layout tests'
     command = ['python3', 'Tools/Scripts/run-webkit-tests', '--print-expectations', WithProperties('--%(configuration)s')]
@@ -1400,10 +1889,6 @@ class GetTestExpectationsBaseline(shell.ShellCommand, ShellMixin):
 
         platform = self.getProperty('platform')
         self.command += customBuildFlag(platform, self.getProperty('fullPlatform'))
-
-        patch_author = self.getProperty('patch_author')
-        if patch_author in ['webkit-wpt-import-bot@igalia.com']:
-            self.command += ['imported/w3c/web-platform-tests']
 
         additionalArguments = self.getProperty('additionalArguments', '')
         if additionalArguments:
@@ -1421,6 +1906,7 @@ class GetTestExpectationsBaseline(shell.ShellCommand, ShellMixin):
 
 class GetUpdatedTestExpectations(steps.ShellSequence, ShellMixin):
     name = 'get-updated-test-expectations'
+    logEnviron = False
     description = 'get-updated-test-expectations running'
     descriptionDone = 'Found updated expectations for layout tests'
 
@@ -1432,10 +1918,6 @@ class GetUpdatedTestExpectations(steps.ShellSequence, ShellMixin):
         configuration_flag = [f"--{self.getProperty('configuration')}"] if self.getProperty('configuration') else []
         platform_flag = customBuildFlag(self.getProperty('platform'), self.getProperty('fullPlatform'))
         run_webkit_command = ['python3', 'Tools/Scripts/run-webkit-tests', '--print-expectations'] + configuration_flag + platform_flag
-
-        patch_author = self.getProperty('patch_author')
-        if patch_author in ['webkit-wpt-import-bot@igalia.com']:
-            run_webkit_command += ['imported/w3c/web-platform-tests']
 
         additionalArguments = self.getProperty('additionalArguments', '')
         if additionalArguments:
@@ -1464,15 +1946,133 @@ class FindModifiedLayoutTests(shell.ShellCommand, AnalyzeChange):
     name = 'find-modified-layout-tests'
     description = 'find-modified-layout tests running'
     descriptionDone = 'Found modified layout tests'
-    RE_LAYOUT_TEST = br'^(\+\+\+).*(LayoutTests.*\.html|LayoutTests.*\.svg|LayoutTests.*\.xml)'
+    # Matches supported_test_extensions and is_test_file() in
+    # Tools/Scripts/webkitpy/layout_tests/controllers/layout_test_finder.py.
+    TEST_EXTENSIONS = ('html', 'shtml', 'xhtml', 'xht', 'htm', 'svg', 'xml', 'mht', 'php', 'pl', 'py')
+    RE_CHANGED_FILE = re.compile(br'^\+\+\+ (?P<path>LayoutTests/.+)$')
+    EXPECTED_FILE_SUFFIX = '-expected.txt'
+    # Expectation lines look like "path/to/test.html  ['PASS']", with a variant after the extension if any.
+    RE_TEST_IN_EXPECTATIONS = re.compile(r'^\+(?P<test_name>.+?\.(?:{}))(?=[?#\s]|$)'.format('|'.join(TEST_EXTENSIONS)), re.MULTILINE)
     DIRECTORIES_TO_IGNORE = ['reference', 'reftest', 'resources', 'support', 'script-tests', 'tools']
-    SUFFIXES_TO_IGNORE = ['-expected', '-expected-mismatch', '-ref', '-notref']
+    PREFIXES_TO_IGNORE = ('ref-', 'notref-')
+    SUFFIXES_TO_IGNORE = ('-expected', '-expected-mismatch', '-ref', '-notref')
+    IGNORED_BASENAMES = ('boot.xml', 'root.xml')
+    IMPORTED_W3C_PREFIX = 'LayoutTests/imported/w3c/'
+    # Web platform tests written in JavaScript run through the HTML files checked in beside them.
+    # A window or worker test maps to its one wrapper, and an any test (which can have several)
+    # to a glob that FILTER_TESTS_TO_RUN_SCRIPT expands against new-expectations.txt (or that
+    # run-webkit-tests resolves in the checkout if new-expectations.txt cannot be read).
+    # Outside the web platform tests, such as the WebGPU conformance tests, these names are worker scripts.
+    WPT_DIRECTORIES = ('LayoutTests/imported/w3c/web-platform-tests/', 'LayoutTests/http/wpt/')
+    WPT_JS_TESTS = (('.any.js', '.any.*html'), ('.window.js', '.window.html'), ('.worker.js', '.worker.html'))
     MAX_MODIFIED_TESTS = 100
+    LAYOUT_TESTS_PREFIX = 'LayoutTests/'
+    EXPECTATIONS_FILE = 'new-expectations.txt'
+    # Keep each stdin payload well below Twisted PB's 640 KB message limit.
+    MAX_STDIN_BYTES = 256 * 1024
+    # Reads candidate test paths or globs (one per line, relative to LayoutTests/) from stdin and
+    # prints the concrete tests that appear under a "Tests to run" section of new-expectations.txt.
+    # A candidate ending in -expected.txt selects the tests whose baseline it is, named as in
+    # webkitpy's Port (test_name_and_variant, sanitized_variant).
+    # Exits non-zero if the file is missing or has no "Tests to run" section, so the caller can fall back.
+    FILTER_TESTS_TO_RUN_SCRIPT = '\n'.join([
+        'import fnmatch, os, re, sys',
+        'candidates = [line.strip() for line in sys.stdin if line.strip()]',
+        'baselines = {c[:-len("-expected.txt")] for c in candidates if c.endswith("-expected.txt")}',
+        'exact = {c for c in candidates if "*" not in c}',
+        'globs_by_dir = {}',
+        'other_globs = []',
+        'for c in candidates:',
+        '    if "*" in c:',
+        '        dirname = c.rpartition("/")[0]',
+        '        if "*" in dirname:',
+        '            other_globs.append(c)',
+        '        else:',
+        '            globs_by_dir.setdefault(dirname, []).append(c)',
+        'def baseline_root(test):',
+        '    name, separator, variant = test.partition("?" if "?" in test else "#")',
+        '    root = os.path.splitext(name)[0]',
+        '    return root + "_" + re.sub(r"[|* <>:/%]", "_", variant) if separator else root',
+        'in_tests_to_run = False',
+        'saw_tests_to_run = False',
+        'matched = set()',
+        'try:',
+        '    with open(sys.argv[1], encoding="utf-8", errors="replace") as expectations:',
+        '        for line in expectations:',
+        '            stripped = line.strip()',
+        '            if not stripped:',
+        '                continue',
+        '            if stripped.startswith(("Tests to run (", "Tests to run for ")) and stripped.endswith(")"):',
+        '                in_tests_to_run = True',
+        '                saw_tests_to_run = True',
+        '            elif stripped.startswith("Tests to skip (") and stripped.endswith(")"):',
+        '                in_tests_to_run = False',
+        '            elif in_tests_to_run:',
+        '                full_name = stripped.split()[0]',
+        '                test = full_name.split("?", 1)[0].split("#", 1)[0]',
+        '                if test in exact or any(fnmatch.fnmatchcase(test, p) for p in globs_by_dir.get(test.rpartition("/")[0], ())) or (other_globs and any(fnmatch.fnmatchcase(test, p) for p in other_globs)) or (baselines and baseline_root(full_name) in baselines):',
+        '                    matched.add(test)',
+        'except OSError:',
+        '    sys.exit(2)',
+        'if not saw_tests_to_run:',
+        '    sys.exit(2)',
+        'for test in sorted(matched):',
+        '    print(test)',
+    ])
 
     def __init__(self, skipBuildIfNoResult=True):
         self.skipBuildIfNoResult = skipBuildIfNoResult
+        self.no_modified_tests = False
         self.command = ['bash', '-c', f'diff -u -w base-expectations.txt new-expectations.txt | grep "^+[^+]" | grep -v "\\[.SKIP.\\]" | head -n {self.MAX_MODIFIED_TESTS * 10} || true']
         super().__init__(logEnviron=False)
+
+    @classmethod
+    def _strip_layout_tests_prefix(cls, test):
+        return test[len(cls.LAYOUT_TESTS_PREFIX):] if test.startswith(cls.LAYOUT_TESTS_PREFIX) else test
+
+    @staticmethod
+    def _candidate_matched(candidate, runnable_tests):
+        if '*' in candidate:
+            return any(layout_test_matches_pattern(test, candidate) for test in runnable_tests)
+        return candidate in runnable_tests
+
+    @classmethod
+    def _chunk_lines(cls, lines, max_bytes=None):
+        if max_bytes is None:
+            max_bytes = cls.MAX_STDIN_BYTES
+        chunk = []
+        chunk_bytes = 0
+        for line in lines:
+            line_bytes = len(line.encode('utf-8')) + 1
+            if chunk and chunk_bytes + line_bytes > max_bytes:
+                yield '\n'.join(chunk) + '\n'
+                chunk = []
+                chunk_bytes = 0
+            chunk.append(line)
+            chunk_bytes += line_bytes
+        if chunk:
+            yield '\n'.join(chunk) + '\n'
+
+    @defer.inlineCallbacks
+    def _filter_tests_in_expectations(self, tests):
+        """
+        Returns the concrete tests (each a LayoutTests/... path) matching `tests` (which may include
+        globs) that appear under a "Tests to run" section of new-expectations.txt on the worker, or
+        None if the file cannot be used.
+        """
+        relative_paths = sorted({self._strip_layout_tests_prefix(test) for test in tests})
+        matched = set()
+        for stdin_chunk in self._chunk_lines(relative_paths):
+            command = yield self.makeRemoteShellCommand(
+                command=['python3', '-c', self.FILTER_TESTS_TO_RUN_SCRIPT, self.EXPECTATIONS_FILE],
+                collectStdout=True,
+                initialStdin=stdin_chunk,
+            )
+            yield self.runCommand(command)
+            if command.results() != SUCCESS:
+                defer.returnValue(None)
+            matched.update(line.strip() for line in command.stdout.splitlines() if line.strip())
+        defer.returnValue([f'{self.LAYOUT_TESTS_PREFIX}{test}' for test in sorted(matched)])
 
     @defer.inlineCallbacks
     def run(self):
@@ -1481,27 +2081,45 @@ class FindModifiedLayoutTests(shell.ShellCommand, AnalyzeChange):
         rc = yield super().run()
         modified_tests = set()
         log_text = self.log_observer.getStdout()
-        match = re.findall(r'\+(.*\.html)', log_text) + re.findall(r'\+(.*\.svg)', log_text) + re.findall(r'\+(.*\.xml)', log_text)
+        match = self.RE_TEST_IN_EXPECTATIONS.findall(log_text)
         yield self._addToLog('stdio', '\nLooking for test expectation changes...\n')
         for test in match:
             yield self._addToLog('stdio', f'    LayoutTests/{test}\n')
             modified_tests.add(f'LayoutTests/{test}')
         modified_tests = list(modified_tests)
 
-        patch = self._get_patch()
-        if not patch:
-            yield self._addToLog('stdio', 'Unable to access the patch/PR content.\n')
+        changed_files = self._get_changed_files()
+        if not changed_files:
+            yield self._addToLog('stdio', 'Unable to access the PR content.\n')
             self.results = WARNINGS
             if self.skipBuildIfNoResult:
-                self.build.buildFinished(['{} {} could not be accessed'.format(
-                    self.change_type,
-                    self.getProperty('patch_id', '') or self.getProperty('github.number', ''),
-                )], WARNINGS)
+                self.build.buildFinished([f"Pull request {self.getProperty('github.number', '')} could not be accessed"], WARNINGS)
             return defer.returnValue(self.results)
 
         yield self._addToLog('stdio', '\nLooking for layout test changes...\n')
-        tests_from_patch = self.find_test_names_from_patch(patch)
-        modified_tests += tests_from_patch
+        tests_from_changed_files = self.find_test_names_from_changed_files(changed_files)
+        expected_files = self.find_expected_files_from_changed_files(changed_files)
+        if tests_from_changed_files or expected_files:
+            # Changed files can include tests that this queue excludes (e.g. WPT on a non-WPT queue) or
+            # skips. GetUpdatedTestExpectations already ran run-webkit-tests --print-expectations with
+            # this queue's additionalArguments, so keep only tests it listed under "Tests to run".
+            # An -expected.txt doesn't say its test's extension or variant, so the filter finds its tests.
+            runnable_tests = yield self._filter_tests_in_expectations(tests_from_changed_files + expected_files)
+            if runnable_tests is None:
+                yield self._addToLog('stdio', f'\nCould not read runnable tests from {self.EXPECTATIONS_FILE}; keeping all modified layout tests.\n')
+            else:
+                runnable_set = set(runnable_tests)
+                tests_not_run = [test for test in tests_from_changed_files if not self._candidate_matched(test, runnable_set)]
+                if tests_not_run:
+                    yield self._addToLog('stdio', '\nIgnoring {} modified layout test(s) that this queue does not run: {}\n'.format(len(tests_not_run), tests_not_run[:self.MAX_MODIFIED_TESTS]))
+                tests_from_expected_files = [test for test in runnable_tests if not any(layout_test_matches_pattern(test, changed) for changed in tests_from_changed_files)]
+                if tests_from_expected_files:
+                    yield self._addToLog('stdio', f'\nTests for changed {self.EXPECTED_FILE_SUFFIX} files: {tests_from_expected_files[:self.MAX_MODIFIED_TESTS]}\n')
+                tests_from_changed_files = runnable_tests
+
+        for test in tests_from_changed_files:
+            if test not in modified_tests:
+                modified_tests.append(test)
 
         if modified_tests:
             total_tests = len(modified_tests)
@@ -1513,282 +2131,68 @@ class FindModifiedLayoutTests(shell.ShellCommand, AnalyzeChange):
             self.results = SUCCESS
         else:
             yield self._addToLog('stdio', 'This change does not modify any layout tests\n')
+            if not self.skipBuildIfNoResult:
+                self.results = SUCCESS
+                self.no_modified_tests = True
+                return defer.returnValue(self.results)
             self.results = SKIPPED
-            if self.skipBuildIfNoResult:
-                self.build.results = SKIPPED
-                self.build.buildFinished(['{} {} doesn\'t have relevant changes'.format(
-                    self.change_type,
-                    self.getProperty('patch_id', '') or self.getProperty('github.number', ''),
-                )], SKIPPED)
+            self.build.results = SKIPPED
+            self.build.buildFinished([f"Pull request {self.getProperty('github.number', '')} doesn't have relevant changes"], SKIPPED)
         return defer.returnValue(self.results)
 
-    def find_test_names_from_patch(self, patch):
-        tests = []
-        for line in patch.splitlines():
-            match = re.search(self.RE_LAYOUT_TEST, line, re.IGNORECASE)
-            if match:
-                if any(((suffix + '.html').encode('utf-8') or (suffix + '.svg').encode('utf-8') or (suffix + '.xml').encode('utf-8')) in line for suffix in self.SUFFIXES_TO_IGNORE):
-                    continue
-                test_name = match.group(2).decode('utf-8')
-                if any(directory in test_name.split('/') for directory in self.DIRECTORIES_TO_IGNORE):
-                    continue
-                tests.append(test_name)
-        return list(set(tests))
+    def find_expected_files_from_changed_files(self, changed_files):
+        expected_files = set()
+        for line in changed_files.splitlines():
+            match = self.RE_CHANGED_FILE.search(line)
+            path = match.group('path').decode('utf-8', errors='replace') if match else ''
+            if path.endswith(self.EXPECTED_FILE_SUFFIX):
+                # The test may be under platform/<name>/ or in the shared directory.
+                expected_files |= {path, re.sub(r'^LayoutTests/platform/[^/]+/', 'LayoutTests/', path)}
+        return sorted(expected_files)
+
+    def find_test_names_from_changed_files(self, changed_files):
+        tests = set()
+        for line in changed_files.splitlines():
+            match = self.RE_CHANGED_FILE.search(line)
+            if not match:
+                continue
+            test_name = self.test_name_for_path(match.group('path').decode('utf-8'))
+            if test_name:
+                tests.add(test_name)
+        return list(tests)
+
+    def test_name_for_path(self, path):
+        """What run-webkit-tests is to run when this file changes, if anything."""
+        if any(directory in path.split('/') for directory in self.DIRECTORIES_TO_IGNORE):
+            return None
+        if path.startswith(self.WPT_DIRECTORIES):
+            for source_suffix, test_suffix in self.WPT_JS_TESTS:
+                if path.endswith(source_suffix):
+                    return path[:-len(source_suffix)] + test_suffix
+        basename = path.rpartition('/')[2]
+        if basename in self.IGNORED_BASENAMES or basename.endswith('_wsh.py'):
+            return None
+        if path.startswith(self.IMPORTED_W3C_PREFIX) and basename.endswith('.py'):
+            return None
+        stem, _, extension = path.rpartition('.')
+        if extension in self.TEST_EXTENSIONS and not stem.endswith(self.SUFFIXES_TO_IGNORE) and not basename.startswith(self.PREFIXES_TO_IGNORE):
+            return path
+        return None
 
     def getResultSummary(self):
         if self.results == WARNINGS:
-            return {'step': '{} could not be accessed'.format(self.change_type)}
+            return {'step': 'Pull request could not be accessed'}
+        if self.no_modified_tests:
+            return {'step': 'Pull request does not modify any layout tests'}
         return super().getResultSummary()
 
 
-class Bugzilla(object):
-    @classmethod
-    def bug_url(cls, bug_id):
-        if not bug_id:
-            return ''
-        return '{}show_bug.cgi?id={}'.format(BUG_SERVER_URL, bug_id)
-
-    @classmethod
-    def patch_url(cls, patch_id):
-        if not patch_id:
-            return ''
-        return '{}attachment.cgi?id={}&action=prettypatch'.format(BUG_SERVER_URL, patch_id)
-
-
 class BugzillaMixin(AddToLogMixin):
-    addURLs = False
-    bug_open_statuses = ['UNCONFIRMED', 'NEW', 'ASSIGNED', 'REOPENED']
-    bug_closed_statuses = ['RESOLVED', 'VERIFIED', 'CLOSED']
-    fast_cq_preambles = ('revert of ', 'fast-cq', '[fast-cq]')
-
-    @defer.inlineCallbacks
-    def fetch_data_from_url_with_authentication_bugzilla(self, url):
-        response = None
-        try:
-            response = yield TwistedAdditions.request(
-                url, type=b'GET', timeout=60,
-                params={'Bugzilla_api_key': self.get_bugzilla_api_key()},
-                logger=lambda content: self._addToLog('stdio', content),
-            )
-            if response.status_code != 200:
-                yield self._addToLog('stdio', 'Accessed {url} with unexpected status code {status_code}.\n'.format(url=url, status_code=response.status_code))
-                return defer.returnValue(None)
-        except Exception as e:
-            # Catching all exceptions here to safeguard api key.
-            yield self._addToLog('stdio', 'Failed to access {url}.\n'.format(url=url))
-            return defer.returnValue(None)
-        return defer.returnValue(response)
-
-    @defer.inlineCallbacks
-    def get_patch_json(self, patch_id):
-        patch_url = '{}rest/bug/attachment/{}'.format(BUG_SERVER_URL, patch_id)
-        patch = yield self.fetch_data_from_url_with_authentication_bugzilla(patch_url)
-        if not patch:
-            return defer.returnValue(None)
-        try:
-            patch_json = patch.json().get('attachments')
-        except Exception as e:
-            yield self._addToLog('stdio', f'Failed to fetch patch json from {patch_url}, error: {e}')
-            return defer.returnValue(None)
-        if not patch_json or len(patch_json) == 0:
-            return defer.returnValue(None)
-        return defer.returnValue(patch_json.get(str(patch_id)))
-
-    @defer.inlineCallbacks
-    def get_bug_json(self, bug_id):
-        bug_url = '{}rest/bug/{}'.format(BUG_SERVER_URL, bug_id)
-        bug = yield self.fetch_data_from_url_with_authentication_bugzilla(bug_url)
-        if not bug:
-            return defer.returnValue(None)
-        try:
-            bugs_json = bug.json().get('bugs')
-        except Exception as e:
-            yield self._addToLog('stdio', f'Failed to fetch bug json from {bug_url}, error: {e}')
-            return defer.returnValue(None)
-        if not bugs_json or len(bugs_json) == 0:
-            return defer.returnValue(None)
-        return defer.returnValue(bugs_json[0])
-
-    @defer.inlineCallbacks
-    def get_bug_id_from_patch(self, patch_id):
-        patch_json = yield self.get_patch_json(patch_id)
-        if not patch_json:
-            yield self._addToLog('stdio', 'Unable to fetch patch {}.\n'.format(patch_id))
-            return defer.returnValue(-1)
-        return defer.returnValue(patch_json.get('bug_id'))
-
-    @defer.inlineCallbacks
-    def _is_patch_obsolete(self, patch_id):
-        patch_json = yield self.get_patch_json(patch_id)
-        if not patch_json:
-            yield self._addToLog('stdio', 'Unable to fetch patch {}.\n'.format(patch_id))
-            return defer.returnValue(-1)
-
-        if str(patch_json.get('id')) != self.getProperty('patch_id', ''):
-            yield self._addToLog('stdio', 'Fetched patch id {} does not match with requested patch id {}. Unable to validate.\n'.format(patch_json.get('id'), self.getProperty('patch_id', '')))
-            return defer.returnValue(-1)
-
-        patch_author = patch_json.get('creator')
-        self.setProperty('patch_author', patch_author)
-        patch_title = patch_json.get('summary')
-        if patch_title.lower().startswith(self.fast_cq_preambles):
-            self.setProperty('fast_commit_queue', True)
-        if self.addURLs:
-            self.addURL('Patch by: {}'.format(patch_author), '')
-        return defer.returnValue(patch_json.get('is_obsolete'))
-
-    @defer.inlineCallbacks
-    def _is_patch_review_denied(self, patch_id):
-        patch_json = yield self.get_patch_json(patch_id)
-        if not patch_json:
-            yield self._addToLog('stdio', 'Unable to fetch patch {}.\n'.format(patch_id))
-            return defer.returnValue(-1)
-
-        for flag in patch_json.get('flags', []):
-            if flag.get('name') == 'review' and flag.get('status') == '-':
-                return defer.returnValue(1)
-        return defer.returnValue(0)
-
-    @defer.inlineCallbacks
-    def _is_patch_cq_plus(self, patch_id):
-        patch_json = yield self.get_patch_json(patch_id)
-        if not patch_json:
-            yield self._addToLog('stdio', 'Unable to fetch patch {}.\n'.format(patch_id))
-            return defer.returnValue(-1)
-
-        for flag in patch_json.get('flags', []):
-            if flag.get('name') == 'commit-queue' and flag.get('status') == '+':
-                self.setProperty('patch_committer', flag.get('setter', ''))
-                return defer.returnValue(1)
-        return defer.returnValue(0)
-
-    @defer.inlineCallbacks
-    def _does_patch_have_acceptable_review_flag(self, patch_id):
-        patch_json = yield self.get_patch_json(patch_id)
-        if not patch_json:
-            yield self._addToLog('stdio', 'Unable to fetch patch {}.\n'.format(patch_id))
-            return defer.returnValue(-1)
-
-        for flag in patch_json.get('flags', []):
-            if flag.get('name') == 'review':
-                review_status = flag.get('status')
-                if review_status == '+':
-                    reviewer = flag.get('setter', '')
-                    self.setProperty('reviewer', reviewer)
-                    if self.addURLs:
-                        self.addURL('Reviewed by: {}'.format(reviewer), '')
-                    return defer.returnValue(1)
-                if review_status in ['-', '?']:
-                    yield self._addToLog('stdio', 'Patch {} is marked r{}.\n'.format(patch_id, review_status))
-                    return defer.returnValue(0)
-        return defer.returnValue(1)  # Patch without review flag is acceptable, since the ChangeLog might have 'Reviewed by' in it.
-
-    @defer.inlineCallbacks
-    def _is_bug_closed(self, bug_id):
-        if not bug_id:
-            yield self._addToLog('stdio', 'Skipping bug status validation since bug id is None.\n')
-            return defer.returnValue(-1)
-
-        bug_json = yield self.get_bug_json(bug_id)
-        if not bug_json or not bug_json.get('status'):
-            yield self._addToLog('stdio', 'Unable to fetch bug {}.\n'.format(bug_id))
-            return defer.returnValue(-1)
-
-        bug_title = bug_json.get('summary')
-        sensitive = bug_json.get('product') == 'Security'
-        if sensitive:
-            self.setProperty('sensitive', True)
-            bug_title = ''
-        self.setProperty('bug_title', bug_title)
-        if self.addURLs:
-            self.addURL('Bug {} {}'.format(bug_id, bug_title), Bugzilla.bug_url(bug_id))
-        if bug_json.get('status') in self.bug_closed_statuses:
-            return defer.returnValue(1)
-        return defer.returnValue(0)
-
-    @defer.inlineCallbacks
-    def should_send_email_for_patch(self, patch_id):
-        patch_json = yield self.get_patch_json(patch_id)
-        if not patch_json:
-            yield self._addToLog('stdio', 'Unable to fetch patch {}'.format(patch_id))
-            return defer.returnValue(True)
-
-        obsolete = patch_json.get('is_obsolete')
-        if obsolete == 1:
-            yield self._addToLog('stdio', 'Skipping email since patch {} is obsolete'.format(patch_id))
-            return defer.returnValue(False)
-
-        review_denied = False
-        for flag in patch_json.get('flags', []):
-            if flag.get('name') == 'review' and flag.get('status') == '-':
-                review_denied = True
-
-        if review_denied:
-            yield self._addToLog('stdio', 'Skipping email since patch {} is marked r-'.format(patch_id))
-            return defer.returnValue(False)
-        return defer.returnValue(True)
-
-    def send_email_for_infrastructure_issue(self, infrastructure_issue_text):
-        try:
-            builder_name = self.getProperty('buildername', '')
-            worker_name = self.getProperty('workername', '')
-            pr_number = self.getProperty('github.number')
-            sha = self.getProperty('github.head.sha', '')[:HASH_LENGTH_TO_DISPLAY]
-            owners = self.getProperty('owners', [])
-            author = owners[0] if owners else '?'
-            build_url = '{}#/builders/{}/builds/{}'.format(self.master.config.buildbotURL, self.build._builderid, self.build.number)
-            email_subject = f'Infrastructure issue at {builder_name}'
-            email_text = f'The following infrastructure issue happened at:\n\n'
-            email_text += f'    - Build : <a href="{build_url}">{build_url}</a>\n'
-            email_text += f'    - Builder : {builder_name}\n'
-            email_text += f'    - Worker : {worker_name}\n'
-            email_text += f'    - PR: {pr_number}, Hash: {sha}, By: {author}\n'
-            email_text += f'    - Issue: {infrastructure_issue_text}\n'
-            send_email_to_bot_watchers(email_subject, email_text, builder_name, f'infrastructure-{builder_name}')
-        except Exception as e:
-            print(f'Error in sending email for infrastructure issue: {e}')
-
     def get_bugzilla_api_key(self):
         password = load_password('BUGZILLA_API_KEY', default='')
         if not password:
             print('Error in reading Bugzilla api key')
         return password
-
-    @defer.inlineCallbacks
-    def remove_flags_on_patch(self, patch_id):
-        flags = [{'name': 'review', 'status': 'X'}, {'name': 'commit-queue', 'status': 'X'}]
-        try:
-            response = yield TwistedAdditions.request(
-                f'{BUG_SERVER_URL}rest/bug/attachment/{patch_id}', type=b'PUT',
-                json={'flags': flags, 'Bugzilla_api_key': self.get_bugzilla_api_key()},
-                logger=lambda content: self._addToLog('stdio', content),
-            )
-            if response.status_code not in [200, 201]:
-                yield self._addToLog('stdio', f'Unable to remove flags on patch {patch_id}. Unexpected response code from bugzilla: {response.status_code}\n')
-                defer.returnValue(FAILURE)
-            defer.returnValue(SUCCESS)
-        except Exception as e:
-            yield self._addToLog('stdio', f'Error in removing flags on Patch {patch_id}\n    {e}\n')
-            defer.returnValue(FAILURE)
-
-    @defer.inlineCallbacks
-    def set_cq_minus_flag_on_patch(self, patch_id):
-        flags = [{'name': 'commit-queue', 'status': '-'}]
-        try:
-            patch_url = f'{BUG_SERVER_URL}rest/bug/attachment/{patch_id}'
-            response = yield TwistedAdditions.request(
-                patch_url, type=b'PUT',
-                json={'flags': flags, 'Bugzilla_api_key': self.get_bugzilla_api_key()},
-                logger=lambda content: self._addToLog('stdio', content),
-            )
-            if response.status_code not in [200, 201]:
-                yield self._addToLog('stdio', f'Unable to set cq- flag on patch {patch_id}. Unexpected response code from bugzilla: {response.status_code}')
-                defer.returnValue(FAILURE)
-                return
-            defer.returnValue(SUCCESS)
-        except Exception as e:
-            yield self._addToLog('stdio', f'Error in setting cq- flag on patch {patch_id}\n    {e}\n')
-            defer.returnValue(FAILURE)
 
     @defer.inlineCallbacks
     def close_bug(self, bug_id):
@@ -1829,7 +2233,7 @@ class BugzillaMixin(AddToLogMixin):
             defer.returnValue(FAILURE)
 
 
-class ValidateChange(buildstep.BuildStep, BugzillaMixin, GitHubMixin):
+class ValidateChange(buildstep.BuildStep, AddToLogMixin, GitHubMixin):
     name = 'validate-change'
     description = ['validate-change running']
     descriptionDone = ['Validated change']
@@ -1839,23 +2243,21 @@ class ValidateChange(buildstep.BuildStep, BugzillaMixin, GitHubMixin):
     def __init__(
         self,
         verifyObsolete=True,
-        verifyBugClosed=True,
-        verifyReviewDenied=True,
+        verifyPRClosed=True,
         addURLs=True,
-        verifycqplus=False,
         verifyMergeQueue=False,
         verifyNoDraftForMergeQueue=False,
         enableSkipEWSLabel=True,
         branches=None,
         excluded_branches=None,
+        excludeFeatureBranches=None,
     ):
         self.verifyObsolete = verifyObsolete
-        self.verifyBugClosed = verifyBugClosed
-        self.verifyReviewDenied = verifyReviewDenied
-        self.verifycqplus = verifycqplus
+        self.verifyPRClosed = verifyPRClosed
         self.verifyMergeQueue = verifyMergeQueue
         self.verifyNoDraftForMergeQueue = verifyNoDraftForMergeQueue
         self.enableSkipEWSLabel = enableSkipEWSLabel
+        self.excludeFeatureBranches = excludeFeatureBranches
         self.addURLs = addURLs
 
         branches = branches or [r'.+']
@@ -1892,47 +2294,40 @@ class ValidateChange(buildstep.BuildStep, BugzillaMixin, GitHubMixin):
 
     @defer.inlineCallbacks
     def run(self):
-        patch_id = self.getProperty('patch_id', '')
         pr_number = self.getProperty('github.number', self.getProperty('pr_number', ''))
         branch = self.getProperty('github.base.ref', DEFAULT_BRANCH)
 
         if any(candidate.match(branch) for candidate in self.excluded_branches):
-            rc = yield self.skip_build(f"Skipping as {'PR ' + str(pr_number) if pr_number else 'patch'} targets '{branch}' branch")
+            rc = yield self.skip_build(f"Skipping as PR {pr_number} targets '{branch}' branch")
+            return defer.returnValue(rc)
+
+        excludeFeatureBranches = self.excludeFeatureBranches
+        if excludeFeatureBranches is None:
+            excludeFeatureBranches = self.getProperty('exclude_feature_branches', True)
+        else:
+            self.setProperty('exclude_feature_branches', excludeFeatureBranches, 'ValidateChange')
+
+        if excludeFeatureBranches and is_feature_branch(branch):
+            rc = yield self.skip_build(f"Skipping as PR {pr_number} targets the '{branch}' feature branch")
             return defer.returnValue(rc)
 
         if not any(candidate.match(branch) for candidate in self.branches):
             rc = yield self.skip_build(f"Changes to '{branch}' are not tested")
             return defer.returnValue(rc)
 
-        if not patch_id and not pr_number:
-            yield self._addToLog('stdio', 'No patch_id or pr_number found. Unable to proceed without one of them.\n')
+        if not pr_number:
+            yield self._addToLog('stdio', 'No pr_number found. Unable to proceed without one.\n')
             self.descriptionDone = 'No change found'
             defer.returnValue(FAILURE)
             return
 
-        if patch_id and pr_number:
-            yield self._addToLog('stdio', 'Both patch_id and pr_number found. Unable to proceed with both.\n')
-            self.descriptionDone = 'Error: both PR and patch number found'
-            defer.returnValue(FAILURE)
-            return
-
-        if patch_id:
-            status = yield self.validate_bugzilla(patch_id)
-        if pr_number:
-            status = yield self.validate_github(pr_number)
+        status = yield self.validate_github(pr_number)
         if status != SUCCESS:
             defer.returnValue(status)
             return
 
-        if self.verifyBugClosed and patch_id:
-            yield self._addToLog('stdio', 'Bug is open.\n')
         if self.verifyObsolete:
             yield self._addToLog('stdio', 'Change is not obsolete.\n')
-        if self.verifyReviewDenied and patch_id:
-            yield self._addToLog('stdio', 'Change has not been denied.\n')
-        if self.verifycqplus and patch_id:
-            yield self._addToLog('stdio', 'Change is in commit queue.\n')
-            yield self._addToLog('stdio', 'Change has been reviewed.\n')
         if self.verifyNoDraftForMergeQueue and pr_number:
             yield self._addToLog('stdio', 'Change is not a draft.\n')
         if self.verifyMergeQueue and pr_number:
@@ -1940,50 +2335,6 @@ class ValidateChange(buildstep.BuildStep, BugzillaMixin, GitHubMixin):
         if self.enableSkipEWSLabel and pr_number:
             yield self._addToLog('stdio', f'PR does not have {GitHub.SKIP_EWS_LABEL} label.\n')
         defer.returnValue(SUCCESS)
-
-    @defer.inlineCallbacks
-    def validate_bugzilla(self, patch_id):
-        if self.getProperty('sensitive', False) and self.getProperty('buildername', '').lower() == 'commit-queue':
-            message = 'Cannot land security changes with Commit-Queue, please use a GitHub PR against a secret remote'
-            self.build.results = FAILURE
-            self.descriptionDone = message
-            self.setProperty('build_finish_summary', message)
-            self.setProperty('comment_text', message)
-            self.build.addStepsAfterCurrentStep([LeaveComment(), SetCommitQueueMinusFlagOnPatch()])
-            return defer.returnValue(FAILURE)
-
-        bug_id = self.getProperty('bug_id', '')
-        if not bug_id:
-            bug_id = yield self.get_bug_id_from_patch(patch_id)
-
-        bug_closed = yield self._is_bug_closed(bug_id) if self.verifyBugClosed else 0
-        if bug_closed == 1:
-            rc = yield self.skip_build('Bug {} is already closed'.format(bug_id))
-            return defer.returnValue(rc)
-
-        obsolete = yield self._is_patch_obsolete(patch_id) if self.verifyObsolete else 0
-        if obsolete == 1:
-            rc = yield self.skip_build('Patch {} is obsolete'.format(patch_id))
-            return defer.returnValue(rc)
-
-        review_denied = yield self._is_patch_review_denied(patch_id) if self.verifyReviewDenied else 0
-        if review_denied == 1:
-            rc = yield self.skip_build('Patch {} is marked r-'.format(patch_id))
-            return defer.returnValue(rc)
-
-        cq_plus = yield self._is_patch_cq_plus(patch_id) if self.verifycqplus else 1
-        if cq_plus != 1:
-            rc = yield self.skip_build('Patch {} is not marked cq+.'.format(patch_id))
-            return defer.returnValue(rc)
-
-        acceptable_review_flag = yield self._does_patch_have_acceptable_review_flag(patch_id) if self.verifycqplus else 1
-        if acceptable_review_flag != 1:
-            rc = yield self.skip_build('Patch {} does not have acceptable review flag.'.format(patch_id))
-            return defer.returnValue(rc)
-
-        if obsolete == -1 or review_denied == -1 or bug_closed == -1:
-            return defer.returnValue(WARNINGS)
-        return defer.returnValue(SUCCESS)
 
     @defer.inlineCallbacks
     def validate_github(self, pr_number):
@@ -2013,7 +2364,7 @@ class ValidateChange(buildstep.BuildStep, BugzillaMixin, GitHubMixin):
                 if data.get('name') in GitHub.LABELS
             ])
 
-        pr_closed = yield self._is_pr_closed(pr_json) if self.verifyBugClosed else 0
+        pr_closed = yield self._is_pr_closed(pr_json) if self.verifyPRClosed else 0
         if pr_closed == 1:
             rc = yield self.skip_build('Pull request {} is already closed'.format(pr_number))
             return defer.returnValue(rc)
@@ -2081,7 +2432,7 @@ class ValidateChange(buildstep.BuildStep, BugzillaMixin, GitHubMixin):
             email_text += '\n\nFull details are available at: {}\n\nChange author: {}'.format(build_url, change_author)
             email_text += '\n\nPlease contact one of the WebKit administrators on Slack or email admin@webkit.org to fix the issue.'
             yield self._addToLog('stdio', 'Sending email notification to {}.\nPlease contact an admin to fix the issue.\n'.format(change_author))
-            send_email_to_patch_author(change_author, email_subject, email_text, self.getProperty('github.head.sha', ''))
+            send_email_to_change_author(change_author, email_subject, email_text, self.getProperty('github.head.sha', ''))
         except Exception as e:
             yield self._addToLog('stdio', f'Error in sending email for github failure: {e}')
         return defer.returnValue(None)
@@ -2118,10 +2469,7 @@ class ValidateUserForQueue(buildstep.BuildStep, AddToLogMixin):
             return
 
         pr_number = self.getProperty('github.number', '')
-        if pr_number:
-            committer = (self.getProperty('owners', []) or [''])[0]
-        else:
-            committer = self.getProperty('patch_committer', '').lower()
+        committer = (self.getProperty('owners', []) or [''])[0]
 
         if not self.is_committer(committer):
             yield self._addToLog('stdio', f'{committer} does not have committer status.\n')
@@ -2139,8 +2487,8 @@ class ValidateCommitterAndReviewer(buildstep.BuildStep, GitHubMixin, AddToLogMix
     name = 'validate-committer-and-reviewer'
     descriptionDone = ['Validated committer and reviewer']
     VALIDATORS_FOR = {
-        # FIXME: Remove manual validators once bot is finished
-        'apple': ['webkit-bug-bridge'],
+        # Allow Ops folks to manually approve to bypass bots
+        'apple': ['webkit-bug-bridge', 'rjepstein', 'JonWBedard', 'ryanhaddad', 'mogey', 'ik128484'],
     }
 
     def __init__(self, *args, **kwargs):
@@ -2153,33 +2501,27 @@ class ValidateCommitterAndReviewer(buildstep.BuildStep, GitHubMixin, AddToLogMix
         return buildstep.BuildStep.getResultSummary(self)
 
     def fail_build_due_to_invalid_status(self, email_or_username, status):
-        patch_id = self.getProperty('patch_id', '')
         pr_number = self.getProperty('github.number', '')
 
         reason = f'{email_or_username} does not have {status} permissions'
-        comment = f'{"@" if pr_number else ""}{email_or_username} does not have {status} permissions according to {Contributors.url}.'
-        if patch_id:
-            comment += f'\n\nRejecting attachment {patch_id} from commit queue.'
-        elif pr_number:
+        comment = f'@{email_or_username} does not have {status} permissions according to {Contributors.url}.'
+        if pr_number:
             comment += f'\n\nIf you do have {status} permissions, please ensure that your GitHub username is added to contributors.json.'
             comment += f'\n\nRejecting {self.getProperty("github.head.sha", f"#{pr_number}")} from merge queue.'
         return self.fail_build(reason, comment)
 
     def fail_build_due_to_no_validators(self, validators):
-        patch_id = self.getProperty('patch_id', '')
         pr_number = self.getProperty('github.number', '')
         remote = self.getProperty('remote', DEFAULT_REMOTE)
 
-        user_prefix = "@" if pr_number else ""
+        user_prefix = "@"
         if len(validators) == 1:
             validator_list = f'{user_prefix}{validators[0]}'
         else:
             validator_list = f'{", ".join(f"{user_prefix}{v}" for v in validators[:-1])} or {user_prefix}{validators[-1]}'
         reason = f"Landing changes on '{remote}' remote requires validation from {validator_list}"
         comment = reason
-        if patch_id:
-            comment += f'\n\nRejecting attachment {patch_id} from commit queue.'
-        elif pr_number:
+        if pr_number:
             comment += f'\n\nRejecting {self.getProperty("github.head.sha", f"#{pr_number}")} from merge queue.'
 
         return self.fail_build(reason, comment)
@@ -2194,7 +2536,7 @@ class ValidateCommitterAndReviewer(buildstep.BuildStep, GitHubMixin, AddToLogMix
             comment += f'\n\nSafe-Merge-Queue: Build {url}.'
             self.build.addStepsAfterCurrentStep([LeaveComment(), CheckStatusOfPR(pr_number=self.getProperty('github.number'))])
         else:
-            self.build.addStepsAfterCurrentStep([LeaveComment(), BlockPullRequest(), SetCommitQueueMinusFlagOnPatch()])
+            self.build.addStepsAfterCurrentStep([LeaveComment(), BlockPullRequest()])
         self.setProperty('comment_text', comment)
         self.descriptionDone = reason
         defer.returnValue(FAILURE)
@@ -2230,10 +2572,7 @@ class ValidateCommitterAndReviewer(buildstep.BuildStep, GitHubMixin, AddToLogMix
         pr_number = self.getProperty('github.number', '')
         builder_name = self.getProperty('buildername', '')
 
-        if pr_number:
-            committer = (self.getProperty('owners', []) or [''])[0]
-        else:
-            committer = self.getProperty('patch_committer', '').lower()
+        committer = (self.getProperty('owners', []) or [''])[0]
 
         if not self.is_committer(committer):
             if builder_name == 'Safe-Merge-Queue':
@@ -2249,11 +2588,7 @@ class ValidateCommitterAndReviewer(buildstep.BuildStep, GitHubMixin, AddToLogMix
             self.build.addStepsAfterCurrentStep([CheckStatusOfPR(pr_number=self.getProperty('github.number'))])
             return defer.returnValue(SUCCESS)
 
-        if pr_number:
-            reviewers = yield self.get_reviewers(pr_number, self.getProperty('repository', ''))
-        else:
-            reviewer = self.getProperty('reviewer', '').lower()
-            reviewers = [reviewer] if reviewer else []
+        reviewers = yield self.get_reviewers(pr_number, self.getProperty('repository', ''))
 
         remote = self.getProperty('remote', DEFAULT_REMOTE)
         lower_case_reviewers = [reviewer.lower() for reviewer in reviewers]
@@ -2351,6 +2686,10 @@ class DetermineLabelOwner(buildstep.BuildStep, GitHubMixin, AddToLogMixin):
 
         owner = None
         label = builder_name.lower()
+        # events.py sends pull requests for feature branches that are labeled for merge-queue to Unsafe-Merge-Queue.
+        if label == GitHub.UNSAFE_MERGE_QUEUE_LABEL and is_feature_branch(self.getProperty('github.base.ref', DEFAULT_BRANCH)) \
+                and not any(event['label']['name'] == label for event in label_events):
+            label = GitHub.MERGE_QUEUE_LABEL
         for event in reversed(label_events):
             if event['label']['name'] == label:
                 owner = event['actor']['login']
@@ -2375,35 +2714,6 @@ class DetermineLabelOwner(buildstep.BuildStep, GitHubMixin, AddToLogMixin):
             return {'step': f"Owner of PR {self.getProperty('github.number')} determined to be {self.getProperty('owners')[0]}\n"}
         elif self.results == FAILURE:
             return {'step': f"Unable to determine owner of PR {self.getProperty('github.number')}\n", 'build': 'Unexpected issue with GitHub API, please try again by re-adding the merge-queue label on the PR\n'}
-
-
-class SetCommitQueueMinusFlagOnPatch(buildstep.BuildStep, BugzillaMixin):
-    name = 'set-cq-minus-flag-on-patch'
-
-    @defer.inlineCallbacks
-    def run(self):
-        patch_id = self.getProperty('patch_id', '')
-        build_finish_summary = self.getProperty('build_finish_summary', None)
-
-        rc = SKIPPED
-        if CURRENT_HOSTNAME in EWS_BUILD_HOSTNAMES:
-            rc = yield self.set_cq_minus_flag_on_patch(patch_id)
-        if build_finish_summary:
-            self.build.buildFinished([build_finish_summary], FAILURE)
-        defer.returnValue(rc)
-
-    def getResultSummary(self):
-        if self.results == SUCCESS:
-            return {'step': 'Set cq- flag on patch'}
-        elif self.results == SKIPPED:
-            return buildstep.BuildStep.getResultSummary(self)
-        return {'step': 'Failed to set cq- flag on patch'}
-
-    def doStepIf(self, step):
-        return self.getProperty('patch_id', False)
-
-    def hideStepIf(self, results, step):
-        return not self.doStepIf(step)
 
 
 class BlockPullRequest(buildstep.BuildStep, GitHubMixin, AddToLogMixin):
@@ -2448,37 +2758,6 @@ class BlockPullRequest(buildstep.BuildStep, GitHubMixin, AddToLogMixin):
 
     def doStepIf(self, step):
         return self.getProperty('github.number')
-
-    def hideStepIf(self, results, step):
-        return not self.doStepIf(step)
-
-
-class RemoveFlagsOnPatch(buildstep.BuildStep, BugzillaMixin):
-    name = 'remove-flags-from-patch'
-    flunkOnFailure = False
-    haltOnFailure = False
-
-    @defer.inlineCallbacks
-    def run(self):
-        patch_id = self.getProperty('patch_id', '')
-        if not patch_id:
-            yield self._addToLog('stdio', 'patch_id build property not found.\n')
-            self.descriptionDone = 'No patch id found'
-            defer.returnValue(FAILURE)
-            return None
-
-        rc = yield self.remove_flags_on_patch(patch_id)
-        defer.returnValue(rc)
-
-    def getResultSummary(self):
-        if self.results == SKIPPED:
-            return buildstep.BuildStep.getResultSummary(self)
-        if self.results == SUCCESS:
-            return {'step': 'Removed flags on bugzilla patch'}
-        return {'step': 'Failed to remove flags on bugzilla patch'}
-
-    def doStepIf(self, step):
-        return self.getProperty('patch_id')
 
     def hideStepIf(self, results, step):
         return not self.doStepIf(step)
@@ -2591,8 +2870,7 @@ class RetrievePRDataFromLabel(buildstep.BuildStep, GitHubMixin, AddToLogMixin):
 
     def __init__(self, project=CANONICAL_GITHUB_PROJECT, label='', **kwargs):
         self.project = project
-        owner, name = project.lower().split('/', 1)
-        self.name = f'{self.name}-{owner}-{name}'
+        self.name = f"{self.name}-{project.lower().split('/', 1)[-1]}"
         self.label = label
         super().__init__(**kwargs)
 
@@ -2672,10 +2950,9 @@ class CheckStatusOfPR(buildstep.BuildStep, GitHubMixin, AddToLogMixin):
     name = 'check-status-of-pr'
     flunkOnFailure = False
     haltOnFailure = False
-    EMBEDDED_CHECKS = ['ios', 'ios-safer-cpp', 'ios-sim', 'ios-wk2', 'ios-wk2-wpt', 'api-ios', 'vision', 'vision-sim', 'vision-wk2', 'tv', 'tv-sim', 'watch', 'watch-sim']
-    MACOS_CHECKS = ['mac', 'mac-AS-debug', 'api-mac', 'api-mac-debug', 'mac-wk2', 'mac-AS-debug-wk2', 'mac-wk2-stress', 'mac-safer-cpp', 'jsc-x86-64', 'jsc-debug-arm64']
-    LINUX_CHECKS = ['gtk', 'gtk-wk2', 'api-gtk', 'wpe', 'gtk3-libwebrtc', 'wpe-wk2', 'api-wpe']
-    EXTRA_LINUX_CHECKS = ['jsc-armv7', 'jsc-armv7-tests']
+    EMBEDDED_CHECKS = ['ios', 'ios-safer-cpp', 'ios-sim-cmake', 'ios-cmake-wk2', 'ios-cmake-wk2-wpt', 'api-ios-cmake', 'vision', 'vision-sim', 'vision-wk2', 'tv', 'watch', 'watch-sim']
+    MACOS_CHECKS = ['mac', 'mac-cmake-debug', 'api-mac', 'api-mac-cmake-debug', 'mac-wk2', 'mac-cmake-debug-wk2', 'mac-wk2-stress', 'mac-safer-cpp', 'jsc-x86-64', 'jsc-debug-arm64']
+    LINUX_CHECKS = ['gtk', 'gtk-wk2', 'api-gtk', 'wpe', 'gtk3-gcc', 'wpe-wk2', 'api-wpe', 'jsc-wpe']
     WINDOWS_CHECKS = ['win']
     EWS_WEBKIT_FAILED = 0
     EWS_WEBKIT_PASSED = 1
@@ -2766,7 +3043,7 @@ class CheckStatusOfPR(buildstep.BuildStep, GitHubMixin, AddToLogMixin):
         branch = self.getProperty('github.base.ref', DEFAULT_BRANCH)
         is_glib_stable_branch = bool(re.match(r'webkitglib/\d+\.\d+', branch))
         if is_glib_stable_branch:
-            queues_for_safe_merge = self.LINUX_CHECKS + self.EXTRA_LINUX_CHECKS
+            queues_for_safe_merge = self.LINUX_CHECKS
         else:
             queues_for_safe_merge = self.EMBEDDED_CHECKS + self.MACOS_CHECKS
             if self.getProperty('project') == CANONICAL_GITHUB_PROJECT:
@@ -2775,10 +3052,7 @@ class CheckStatusOfPR(buildstep.BuildStep, GitHubMixin, AddToLogMixin):
 
         for queue in queues_for_safe_merge:
             queue_data = response.json().get(queue, None)
-            # jsc-arm7-tests will not set its status if skipped, so we condition on jsc-armv7
-            if queue == 'jsc-armv7-tests' and response.json().get('jsc-armv7', {}).get('state', None) == 3:
-                yield self._addToLog('stdio', f'{queue}: Skipped\n')
-            elif queue_data:
+            if queue_data:
                 status = queue_data.get('state', None)
                 if status == 0:  # success
                     yield self._addToLog('stdio', f'{queue}: Success\n')
@@ -2963,23 +3237,58 @@ class RevertAppliedChanges(steps.ShellSequence):
 
         platform = self.getProperty('platform')
         if platform in ('gtk', 'wpe'):
-            # Force cmake reconfigure to ensure the recovery after patches breaking cmake configure step
+            # Force cmake reconfigure to ensure the recovery after changes breaking cmake configure step
             platform = platform.upper()
             config = self.getProperty('configuration').capitalize()
             target = os.path.join("WebKitBuild", platform, config, "build-webkit-options.txt")
             self.commands.append(util.ShellArg(command=['rm', '-f', target], logname='stdio'))
+        elif '--cmake' in (self.getProperty('additionalArguments') or []):
+            config = self.getProperty('configuration').capitalize()
+            if platform == 'ios':
+                is_simulator = 'simulator' in self.getProperty('fullPlatform')
+                platform_dir = 'cmake-iphonesimulator' if is_simulator else 'cmake-iphoneos'
+            else:
+                platform_dir = f'cmake-{platform}'  # e.g. 'cmake-mac'
+            target = os.path.join('WebKitBuild', platform_dir, config, 'build-webkit-options.txt')
+            self.commands.append(util.ShellArg(command=['rm', '-f', target], logname='stdio'))
         return super().run()
+
+
+# A tester that will skip a change still waits for a free worker before CheckChangeRelevance can skip it.
+# loadConfig gives each such tester a '-fast' copy of its Triggerable scheduler with a higher priority,
+# so the next free worker skips the change first.
+FAST_SKIP_SCHEDULER_SUFFIX = '-fast'
+
+
+def partition_triggers_by_relevance(triggers, changed_files, master_config):
+    if not changed_files or not master_config:
+        return list(triggers), []
+
+    schedulers = master_config.schedulers or {}
+    builders_by_name = {builder.name: builder for builder in (master_config.builders or [])}
+    relevant_triggers = []
+    fast_skip_triggers = []
+    for trigger_name in triggers:
+        scheduler = schedulers.get(trigger_name)
+        builder_names = getattr(scheduler, 'builderNames', None) or []
+        builder = builders_by_name.get(builder_names[0]) if len(builder_names) == 1 else None
+        rule = getattr(builder.factory, 'changeRelevance', None) if builder else None
+        if rule and trigger_name + FAST_SKIP_SCHEDULER_SUFFIX in schedulers and not rule.is_relevant(changed_files):
+            fast_skip_triggers.append(trigger_name + FAST_SKIP_SCHEDULER_SUFFIX)
+        else:
+            relevant_triggers.append(trigger_name)
+    return relevant_triggers, fast_skip_triggers
 
 
 class Trigger(trigger.Trigger):
     # By default, set updateSourceStamp=False so that the triggered build uses the sourcestamp of the triggering build.
-    def __init__(self, schedulerNames, include_revision=True, triggers=None, patch=True, pull_request=False, updateSourceStamp=False, **kwargs):
+    def __init__(self, schedulerNames, include_revision=True, triggers=None, pull_request=False, updateSourceStamp=False, **kwargs):
         self.include_revision = include_revision
         self.triggers = triggers
-        set_properties = self.propertiesToPassToTriggers(patch=patch, pull_request=pull_request) or {}
+        set_properties = self.propertiesToPassToTriggers(pull_request=pull_request) or {}
         super().__init__(schedulerNames=schedulerNames, set_properties=set_properties, updateSourceStamp=updateSourceStamp, **kwargs)
 
-    def propertiesToPassToTriggers(self, patch=True, pull_request=False):
+    def propertiesToPassToTriggers(self, pull_request=False):
         property_names = [
             'configuration',
             'platform',
@@ -2987,18 +3296,17 @@ class Trigger(trigger.Trigger):
             'architecture',
             'codebase',
         ]
-        if patch:
-            property_names += ['patch_id', 'bug_id', 'owner']
         if pull_request:
             property_names += [
                 'github.base.ref', 'github.head.ref', 'github.head.sha',
                 'github.head.repo.full_name', 'github.number', 'github.title',
                 'repository', 'project', 'owners', 'classification', 'identifier',
             ]
-        if self.triggers:
-            property_names.append('triggers')
-
+            if not self.triggers:
+                property_names += ['equivalent_sha', 'equivalent_change_kind']
         properties_to_pass = {prop: properties.Property(prop) for prop in property_names}
+        if self.triggers:
+            properties_to_pass['triggers'] = self.triggers
         properties_to_pass['retry_count'] = properties.Property('retry_count', default=0)
         if not self.triggers:
             properties_to_pass['os_version_builder'] = properties.Property('os_version', default='')
@@ -3012,18 +3320,20 @@ class Trigger(trigger.Trigger):
         return properties_to_pass
 
 
-class TestWithFailureCount(shell.Test):
+class TestWithFailureCount(PerBuildStdioLogMixin, shell.Test):
     failedTestsFormatString = '%d test%s failed'
     failedTestCount = 0
 
     @defer.inlineCallbacks
     def run(self):
-        self.log_observer = logobserver.BufferLogObserver(wantStderr=True)
-        self.addLogObserver('stdio', self.log_observer)
+        yield self.setup_suppression()
+        cmd = yield self.makeRemoteShellCommand(collectStdout=True, collectStderr=True)
+        yield self.runCommand(cmd)
+        yield self.finish_logs()
+        yield self.createSummary()
+        rc = self.evaluateCommand(cmd)
 
-        rc = yield super().run()
-
-        self.failedTestCount = self.countFailures(rc)
+        self.failedTestCount = self.countFailures(cmd.stdout + cmd.stderr)
         self.failedTestPluralSuffix = '' if self.failedTestCount == 1 else 's'
 
         if self.failedTestCount:
@@ -3031,7 +3341,12 @@ class TestWithFailureCount(shell.Test):
         else:
             defer.returnValue(rc)
 
-    def countFailures(self, returncode):
+    @defer.inlineCallbacks
+    def finish_logs(self):
+        if 'stdio' in self.logs:
+            yield super().finish_logs()
+
+    def countFailures(self, output):
         raise NotImplementedError
 
     def getResultSummary(self):
@@ -3057,10 +3372,8 @@ class CheckStyle(TestWithFailureCount):
     def __init__(self, **kwargs):
         super().__init__(logEnviron=False, **kwargs)
 
-    def countFailures(self, returncode):
-        log_text = self.log_observer.getStdout() + self.log_observer.getStderr()
-
-        match = re.search(r'Total errors found: (?P<errors>\d+) in (?P<files>\d+) files', log_text)
+    def countFailures(self, output):
+        match = re.search(r'Total errors found: (?P<errors>\d+) in (?P<files>\d+) files', output)
         if not match:
             return 0
         return int(match.group('errors'))
@@ -3111,8 +3424,8 @@ class RunWebKitPerlTests(shell.ShellCommand):
     name = 'webkitperl-tests'
     description = ['webkitperl-tests running']
     descriptionDone = ['webkitperl-tests']
-    flunkOnFailure = False
-    haltOnFailure = False
+    flunkOnFailure = True
+    haltOnFailure = True
     command = ['perl', 'Tools/Scripts/test-webkitperl']
 
     def __init__(self, **kwargs):
@@ -3124,21 +3437,6 @@ class RunWebKitPerlTests(shell.ShellCommand):
             self.build.buildFinished([message], SUCCESS)
             return {'step': message}
         return {'step': 'Failed webkitperl tests'}
-
-    def evaluateCommand(self, cmd):
-        rc = super().evaluateCommand(self, cmd)
-        if rc == FAILURE:
-            self.build.addStepsAfterCurrentStep([KillOldProcesses(), ReRunWebKitPerlTests()])
-        return rc
-
-
-class ReRunWebKitPerlTests(RunWebKitPerlTests):
-    name = 're-run-webkitperl-tests'
-    flunkOnFailure = True
-    haltOnFailure = True
-
-    def evaluateCommand(self, cmd):
-        return shell.ShellCommand.evaluateCommand(self, cmd)
 
 
 class RunBuildWebKitOrgUnitTests(shell.ShellCommand):
@@ -3181,6 +3479,20 @@ class RunSharedUnitTests(shell.ShellCommand):
         if self.results == SUCCESS:
             return {'step': 'Passed Shared unit tests'}
         return {'step': 'Failed Shared unit tests'}
+
+
+class RunBuiltProductArchiveUnitTests(shell.ShellCommand):
+    name = 'built-product-archive-unit-tests'
+    description = ['built-product-archive-unit-tests running']
+    command = ['python3', './run-tests', 'built_product_archive_unittest']
+
+    def __init__(self, **kwargs):
+        super().__init__(workdir='build/Tools/CISupport', timeout=2 * 60, logEnviron=False, **kwargs)
+
+    def getResultSummary(self):
+        if self.results == SUCCESS:
+            return {'step': 'Passed built-product-archive unit tests'}
+        return {'step': 'Failed built-product-archive unit tests'}
 
 
 class RunBuildbotCheckConfig(shell.ShellCommand):
@@ -3324,6 +3636,15 @@ def customBuildFlag(platform, fullPlatform):
     return ['--' + platform]
 
 
+def usesBuildWebKitForJSC(platform):
+    # GTK and WPE use build-webkit rather than build-jsc, so the whole build process (build flags, etc.) matches what post-commit bots do.
+    return platform in ('gtk', 'wpe')
+
+
+def shouldBuildJSCOnly(group_name, platform):
+    return group_name == 'jsc' and not usesBuildWebKitForJSC(platform)
+
+
 class BuildLogLineObserver(ParseByLineLogObserver):
     def __init__(self, errorReceived, searchString='rror:', includeRelatedLines=True, thresholdExceedCallBack=None):
         self.errorReceived = errorReceived
@@ -3361,7 +3682,7 @@ class BuildLogLineObserver(ParseByLineLogObserver):
             self.error_context_buffer = []
 
 
-class CompileWebKit(shell.Compile, AddToLogMixin, ShellMixin):
+class CompileWebKit(shell.Compile, AddToLogMixin, ShellMixin, ChangedFilesMixin):
     name = 'compile-webkit'
     description = ['compiling']
     descriptionDone = ['Compiled WebKit']
@@ -3369,16 +3690,21 @@ class CompileWebKit(shell.Compile, AddToLogMixin, ShellMixin):
     haltOnFailure = False
     build_command = ['perl', 'Tools/Scripts/build-webkit']
     filter_command = ['perl', 'Tools/Scripts/filter-build-webkit', '-logfile', 'build-log.txt']
-    VALID_ADDITIONAL_ARGUMENTS_LIST = []  # If additionalArguments is added to config.json for CompileWebKit step, it should be added here as well.
+    VALID_ADDITIONAL_ARGUMENTS_LIST = ['--cmake']  # If additionalArguments is added to config.json for CompileWebKit step, it should be added here as well.
     APPLE_PLATFORMS = ('mac', 'ios', 'visionos', 'tvos', 'watchos')
+    CMAKE_C_FAMILY_COMPILERS = (('C', 'clang'), ('ASM', 'clang'), ('CXX', 'clang++'), ('OBJC', 'clang'), ('OBJCXX', 'clang++'))
+    SWIFT_ORG_TOOLCHAIN_FILES = ('Tools/CISupport/swift-toolchain-version', 'Tools/CISupport/install-swift-org-toolchain')
+    MAX_ERROR_LINES = 1000
 
     def __init__(self, skipUpload=False, **kwargs):
         self.skipUpload = skipUpload
         self.cancelled_due_to_huge_logs = False
+        self.error_lines = collections.deque(maxlen=self.MAX_ERROR_LINES)
         super().__init__(timeout=60 * 60, logEnviron=False, **kwargs)
 
     def doStepIf(self, step):
-        return not (self.getProperty('fast_commit_queue') and self.getProperty('buildername', '').lower() == 'commit-queue')
+        # DetermineChangeRelevance only sets this on the merge queue.
+        return bool(self.getProperty('build_relevant', True))
 
     @defer.inlineCallbacks
     def run(self):
@@ -3398,27 +3724,53 @@ class CompileWebKit(shell.Compile, AddToLogMixin, ShellMixin):
         for additionalArgument in (additionalArguments or []):
             if additionalArgument in self.VALID_ADDITIONAL_ARGUMENTS_LIST:
                 build_command += [additionalArgument]
+        if '--cmake' in (additionalArguments or []):
+            self.env['PATH'] = cmake_tools_path(self.getProperty('builddir'))
         if platform in self.APPLE_PLATFORMS:
-            # FIXME: Once WK_VALIDATE_DEPENDENCIES is set via xcconfigs, it can
-            # be removed here. We can't have build-webkit pass this by default
-            # without invalidating local builds made by Xcode, and we set it
-            # via xcconfigs until all building of Xcode-based webkit is done in
-            # workspaces (rdar://88135402).
+            use_cmake = '--cmake' in (additionalArguments or [])
             if architecture:
                 build_command += ['--architecture', f'"{architecture}"']
-            if CompileJSC.name not in self.name:
-                build_command += ['-hideShellScriptEnvironment']
-            build_command += ['WK_VALIDATE_DEPENDENCIES=YES']
-            build_command += ['WK_ENABLE_SLOW_BUILD_VERIFICATION=YES']
-            if buildOnly:
-                # For build-only bots, the expectation is that tests will be run on separate machines,
-                # so we need to package debug info as dSYMs. Only generating line tables makes
-                # this much faster than full debug info, and crash logs still have line numbers.
-                # Some projects (namely lldbWebKitTester) require full debug info, and may override this.
-                build_command += ['DEBUG_INFORMATION_FORMAT=dwarf-with-dsym', 'CLANG_DEBUG_INFORMATION_LEVEL=$(WK_OVERRIDE_DEBUG_INFORMATION_LEVEL:default=line-tables-only)']
             deployment_target = self.getProperty('deployment_target')
-            if deployment_target and platform == 'mac':
-                build_command += [f'MACOSX_DEPLOYMENT_TARGET={deployment_target}']
+            if use_cmake:
+                cmake_args = []
+                if buildOnly:
+                    # Tests run on separate machines. Package debug info as
+                    # dSYMs and only include line tables to reduce size.
+                    build_command += ['--dsym']
+                    cmake_args += [f'-DCMAKE_{lang}_FLAGS=-gline-tables-only' for lang in ('C', 'CXX', 'OBJC', 'OBJCXX')]
+                if deployment_target and platform == 'mac':
+                    cmake_args += [f'-DCMAKE_OSX_DEPLOYMENT_TARGET={deployment_target}']
+                swift_toolchain_identifier = self.getProperty('swift_toolchain_identifier')
+                if swift_toolchain_identifier:
+                    self.env = {**self.env, 'TOOLCHAINS': swift_toolchain_identifier}
+                    # TOOLCHAINS also makes xcrun pick the swift.org toolchain's clang, but WebKit needs Apple's.
+                    xcode_toolchain = self.getProperty('xcode_toolchain')
+                    cmake_args += [quote(f'-DCMAKE_{language}_COMPILER={xcode_toolchain}/usr/bin/{compiler}') for language, compiler in self.CMAKE_C_FAMILY_COMPILERS]
+                if cmake_args:
+                    build_command += [f'--cmakeargs="{" ".join(cmake_args)}"']
+            else:
+                # FIXME: Once WK_VALIDATE_DEPENDENCIES is set via xcconfigs, it can
+                # be removed here. We can't have build-webkit pass this by default
+                # without invalidating local builds made by Xcode, and we set it
+                # via xcconfigs until all building of Xcode-based webkit is done in
+                # workspaces (rdar://88135402).
+                if CompileJSC.name not in self.name:
+                    build_command += ['-hideShellScriptEnvironment']
+                build_command += ['WK_VALIDATE_DEPENDENCIES=YES']
+                build_command += ['WK_ENABLE_SLOW_BUILD_VERIFICATION=YES']
+                if buildOnly:
+                    # For build-only bots, the expectation is that tests will be run on separate machines,
+                    # so we need to package debug info as dSYMs. Only generating line tables makes
+                    # this much faster than full debug info, and crash logs still have line numbers.
+                    # Some projects (namely lldbWebKitTester) require full debug info, and may override this.
+                    build_command += ['DEBUG_INFORMATION_FORMAT=dwarf-with-dsym', 'CLANG_DEBUG_INFORMATION_LEVEL=$(WK_OVERRIDE_DEBUG_INFORMATION_LEVEL:default=line-tables-only)']
+                if deployment_target and platform == 'mac':
+                    build_command += [f'MACOSX_DEPLOYMENT_TARGET={deployment_target}']
+        elif platform == 'win' and self.getProperty('triggers'):
+            # EWS build factories always set buildOnly to False, so use 'triggers' to find
+            # Windows builders whose product is tested on separate machines. Only generating
+            # line tables makes the build faster, and crash logs still have line numbers.
+            build_command += ['--cmakeargs=-DDEBUG_LINE_TABLES_ONLY=ON']
 
         build_command += customBuildFlag(platform, self.getProperty('fullPlatform'))
 
@@ -3432,11 +3784,12 @@ class CompileWebKit(shell.Compile, AddToLogMixin, ShellMixin):
             self.command = build_command
 
         rc = yield super().run()
+        if self.error_lines:
+            yield self._addToLog('errors', '\n'.join(self.error_lines) + '\n')
         defer.returnValue(rc)
 
     def errorReceived(self, error):
-        # FIXME: Re-enable error filtering from logs.
-        pass
+        self.error_lines.append(error)
 
     def handleExcessiveLogging(self):
         build_url = f'{self.master.config.buildbotURL}#/builders/{self.build._builderid}/builds/{self.build.number}'
@@ -3445,7 +3798,7 @@ class CompileWebKit(shell.Compile, AddToLogMixin, ShellMixin):
         self.build.stopBuild(reason=MSG_FOR_EXCESSIVE_LOGS, results=FAILURE)
         self.build.buildFinished([MSG_FOR_EXCESSIVE_LOGS], FAILURE)
 
-    def follow_up_steps(self):
+    def follow_up_steps(self, alwaysRun=False):
         if self.getProperty('platform') in self.APPLE_PLATFORMS and USE_S3 and SHOULD_FILTER_LOGS and CURRENT_HOSTNAME in EWS_BUILD_HOSTNAMES + TESTING_ENVIRONMENT_HOSTNAMES:
             return [
                 GenerateS3URL(
@@ -3453,10 +3806,12 @@ class CompileWebKit(shell.Compile, AddToLogMixin, ShellMixin):
                     extension='txt',
                     additions=f'{self.build.number}',
                     content_type='text/plain',
+                    alwaysRun=alwaysRun,
                 ), UploadFileToS3(
                     'build-log.txt',
                     links={self.name: 'Full build log'},
                     content_type='text/plain',
+                    alwaysRun=alwaysRun,
                 )
             ]
         return []
@@ -3464,14 +3819,17 @@ class CompileWebKit(shell.Compile, AddToLogMixin, ShellMixin):
     def evaluateCommand(self, cmd):
         steps_to_add = self.follow_up_steps()
 
-        if cmd.didFail():
-            steps_to_add += [RevertAppliedChanges(), CleanWorkingDirectory(), ValidateChange(verifyBugClosed=False, addURLs=False)]
+        if cmd.didFail() and self.changes_swift_org_toolchain():
+            # Building without the change would use the toolchain it installed, so the failure is the change's.
+            steps_to_add.append(AnalyzeCompileWebKitResults())
+        elif cmd.didFail():
+            steps_to_add += [RevertAppliedChanges(), CleanWorkingDirectory(), ValidateChange(verifyPRClosed=False, addURLs=False)]
             platform = self.getProperty('platform')
             if platform == 'wpe':
                 steps_to_add.append(InstallWpeDependencies())
             elif platform == 'gtk':
                 steps_to_add.append(InstallGtkDependencies())
-            if self.getProperty('group') == 'jsc':
+            if shouldBuildJSCOnly(self.getProperty('group'), platform):
                 steps_to_add.append(CompileJSCWithoutChange())
             else:
                 steps_to_add.append(CompileWebKitWithoutChange())
@@ -3488,20 +3846,24 @@ class CompileWebKit(shell.Compile, AddToLogMixin, ShellMixin):
                 else:
                     steps_to_add.extend([UploadBuiltProduct()])
                 if triggers:
+                    relevant_triggers, fast_skip_triggers = partition_triggers_by_relevance(triggers, self._get_changed_files(), self.master.config)
+                    # Each Triggerable scheduler sets the priority of the build requests it creates.
                     steps_to_add.append(Trigger(
-                        schedulerNames=triggers,
-                        patch=bool(self.getProperty('patch_id')),
+                        schedulerNames=relevant_triggers + fast_skip_triggers,
                         pull_request=bool(self.getProperty('github.number')),
                     ))
 
                     if self.getProperty('rebuild_without_change_on_builder', False):
+                        # The author can't act on a failure to build without the change, so it shouldn't fail the build.
+                        warn_on_failure = dict(flunkOnFailure=False, warnOnFailure=True)
                         steps_to_add.extend([
-                            RevertAppliedChanges(),
-                            ValidateChange(verifyBugClosed=False, addURLs=False),
-                            CompileWebKitWithoutChange(),
-                            ArchiveBuiltProduct(),
+                            ReportBuildResultBeforeBaseline(),
+                            RevertAppliedChanges(**warn_on_failure),
+                            ValidateChange(verifyPRClosed=False, addURLs=False),
+                            CompileWebKitWithoutChange(haltOnFailure=True, **warn_on_failure),
+                            ArchiveBuiltProduct(**warn_on_failure),
                             GenerateS3URL(f"{self.getProperty('fullPlatform')}-{self.getProperty('archForUpload')}-{self.getProperty('configuration')}{SUFFIX_WITHOUT_CHANGE}"),
-                            UploadFileToS3(f"WebKitBuild/{self.getProperty('configuration')}.zip", links={self.name: 'Archive without change'}),
+                            UploadFileToS3(f"WebKitBuild/{self.getProperty('configuration')}.zip", links={self.name: 'Archive without change'}, **warn_on_failure),
                         ])
 
         # Using a single addStepsAfterCurrentStep because of https://github.com/buildbot/buildbot/issues/4874
@@ -3509,16 +3871,45 @@ class CompileWebKit(shell.Compile, AddToLogMixin, ShellMixin):
 
         return super().evaluateCommand(cmd)
 
+    def changes_swift_org_toolchain(self):
+        changed_files = (self._get_changed_files() or b'').decode('utf-8').splitlines()
+        return any(line[len('+++ '):] in self.SWIFT_ORG_TOOLCHAIN_FILES for line in changed_files if line.startswith(('+++ ', '--- ')))
+
     def getResultSummary(self):
         if self.results == FAILURE:
             return {'step': 'Failed to compile WebKit'}
         if self.results == SKIPPED:
-            if self.getProperty('fast_commit_queue'):
-                return {'step': 'Skipped compiling WebKit in fast-cq mode'}
             return {'step': 'Skipped compiling WebKit'}
         if self.results == CANCELLED and self.cancelled_due_to_huge_logs:
             return {'step': 'Cancelled step due to huge logs', 'build': 'Cancelled build due to huge logs'}
         return super().getResultSummary()
+
+
+class ReportBuildResultBeforeBaseline(buildstep.BuildStep):
+    name = 'report-build-result-before-baseline'
+    description = ['reporting build result']
+    descriptionDone = ['Reported build result']
+    flunkOnFailure = False
+    haltOnFailure = False
+
+    @defer.inlineCallbacks
+    def run(self):
+        # The build without the change only serves tester retries. The final build finished event overwrites this result.
+        try:
+            build = dict((yield self.master.data.get(('builds', self.build.buildid))))
+            started_at = build.get('started_at')
+            build.update(
+                started_at=datetime2epoch(started_at) if isinstance(started_at, datetime) else started_at,
+                complete_at=int(time.time()),
+                results=self.build.results,
+                state_string='build successful',
+            )
+            # Consumed by Events.buildFinishedBeforeBaseline, which runs on the webserver master.
+            self.master.mq.produce(('ews', 'builds', str(self.build.buildid), 'finished-before-baseline'), build)
+        except Exception as e:
+            print(f'Failed to report result of build {self.build.buildid} before baseline: {e}')
+            return WARNINGS
+        return SUCCESS
 
 
 class CompileWebKitWithoutChange(CompileWebKit):
@@ -3532,7 +3923,8 @@ class CompileWebKitWithoutChange(CompileWebKit):
     def evaluateCommand(self, cmd):
         rc = shell.Compile.evaluateCommand(self, cmd)
 
-        self.build.addStepsAfterCurrentStep(self.follow_up_steps())
+        # The full build log is needed to diagnose a failure, even if it halts the build.
+        self.build.addStepsAfterCurrentStep(self.follow_up_steps(alwaysRun=self.haltOnFailure))
 
         if rc == FAILURE and self.retry_build_on_failure:
             message = 'Unable to build WebKit without change, retrying build'
@@ -3560,63 +3952,71 @@ class CompileWebKitWithoutChange(CompileWebKit):
             print(f'Error in sending email for unexpected build failure: {e}')
 
 
-class AnalyzeCompileWebKitResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin):
+class AnalyzeCompileWebKitResults(buildstep.BuildStep, AddToLogMixin, GitHubMixin):
     name = 'analyze-compile-webkit-results'
     description = ['analyze-compile-webkit-results']
     descriptionDone = ['analyze-compile-webkit-results']
+    DISK_FULL_ERROR = 'No space left on device'
 
     @defer.inlineCallbacks
     def run(self):
         self.error_logs = {}
         self.compile_webkit_step = CompileWebKit.name
-        if self.getProperty('group') == 'jsc':
+        self.compile_without_change_step = CompileWebKitWithoutChange.name
+        if shouldBuildJSCOnly(self.getProperty('group'), self.getProperty('platform')):
             self.compile_webkit_step = CompileJSC.name
+            self.compile_without_change_step = CompileJSCWithoutChange.name
         yield self.getResults(self.compile_webkit_step)
+        yield self.getResults(self.compile_without_change_step)
         rc = yield self.analyzeResults()
         defer.returnValue(rc)
 
+    def ran_out_of_disk_space(self, compile_without_change_result):
+        steps_to_check = [self.compile_webkit_step]
+        if compile_without_change_result == FAILURE:
+            steps_to_check.append(self.compile_without_change_step)
+        for step_name in steps_to_check:
+            for line in (self.error_logs.get(step_name) or '').splitlines():
+                if self.DISK_FULL_ERROR in line and 'error' in line.lower():
+                    return True
+        return False
+
     @defer.inlineCallbacks
     def analyzeResults(self):
-        compile_without_patch_step = CompileWebKitWithoutChange.name
-        if self.getProperty('group') == 'jsc':
-            compile_without_patch_step = CompileJSCWithoutChange.name
-        compile_without_patch_result = self.getStepResult(compile_without_patch_step)
+        compile_without_change_result = self.getStepResult(self.compile_without_change_step)
 
-        patch_id = self.getProperty('patch_id', '')
         pr_number = self.getProperty('github.number')
 
-        if compile_without_patch_result == FAILURE:
+        if self.ran_out_of_disk_space(compile_without_change_result):
+            message = 'Ran out of disk space, retrying build'
+            self.descriptionDone = message
+            yield self.send_email_for_disk_full()
+            self.build.workerforbuilder.worker.putInQuarantine()
+            self.build.buildFinished([message], RETRY)
+            return defer.returnValue(FAILURE)
+
+        if compile_without_change_result == FAILURE:
             if pr_number and self.getProperty('github.base.ref') != 'main':
                 message = 'Unable to build WebKit without PR, please check manually'
                 self.descriptionDone = message
                 self.build.buildFinished([message], FAILURE)
                 return defer.returnValue(FAILURE)
 
-            message = 'Unable to build WebKit without {}, retrying build'.format('PR' if pr_number else 'patch')
+            message = 'Unable to build WebKit without PR, retrying build'
             self.descriptionDone = message
             yield self.send_email_for_preexisting_build_failure()
             self.build.buildFinished([message], RETRY)
             return defer.returnValue(FAILURE)
 
         self.build.results = FAILURE
-        sha = self.getProperty('github.head.sha')
-        if sha and pr_number:
-            message = 'Hash {} for PR {} does not build'.format(sha[:HASH_LENGTH_TO_DISPLAY], pr_number)
-        else:
-            message = 'Patch {} does not build'.format(patch_id)
+        sha = self.getProperty('github.head.sha', '')
+        message = 'Hash {} for PR {} does not build'.format(sha[:HASH_LENGTH_TO_DISPLAY], pr_number)
         yield self.send_email_for_new_build_failure()
 
         self.descriptionDone = message
         self.setProperty('build_finish_summary', message)
 
-        if patch_id:
-            if self.getProperty('buildername', '').lower() == 'commit-queue':
-                self.setProperty('comment_text', message)
-                self.build.addStepsAfterCurrentStep([LeaveComment(), SetCommitQueueMinusFlagOnPatch()])
-            else:
-                self.build.addStepsAfterCurrentStep([SetCommitQueueMinusFlagOnPatch()])
-        else:
-            self.build.addStepsAfterCurrentStep([BlockPullRequest()])
+        self.build.addStepsAfterCurrentStep([BlockPullRequest()])
 
         return defer.returnValue(FAILURE)
 
@@ -3664,40 +4064,28 @@ class AnalyzeCompileWebKitResults(buildstep.BuildStep, BugzillaMixin, GitHubMixi
     @defer.inlineCallbacks
     def send_email_for_new_build_failure(self):
         try:
-            patch_id = self.getProperty('patch_id', '')
             pr_number = self.getProperty('github.number', '')
             sha = self.getProperty('github.head.sha', '')[:HASH_LENGTH_TO_DISPLAY]
 
-            if patch_id:
-                should_send_email = yield self.should_send_email_for_patch(patch_id)
-                if not should_send_email:
-                    return
             if pr_number:
                 should_send_email = yield self.should_send_email_for_pr(pr_number, self.getProperty('repository'))
                 if not should_send_email:
                     return
-            if not patch_id and not (pr_number and sha):
+            if not (pr_number and sha):
                 yield self._addToLog('stderr', 'Unrecognized change type')
                 return
 
-            change_string = None
-            change_author = None
-            if patch_id:
-                change_author = self.getProperty('patch_author', '')
-                change_string = 'Patch {}'.format(patch_id)
-            elif pr_number and sha:
-                change_string = 'Hash {}'.format(sha)
-                change_author, errors = yield GitHub.email_for_owners(self.getProperty('owners', []))
-                for error in errors:
-                    yield self._addToLog('stdio', error)
+            change_string = 'Hash {}'.format(sha)
+            change_author, errors = yield GitHub.email_for_owners(self.getProperty('owners', []))
+            for error in errors:
+                yield self._addToLog('stdio', error)
 
             if not change_author:
                 yield self._addToLog('stderr', 'Unable to determine email address for {} from metadata/contributors.json. Skipping sending email.'.format(self.getProperty('owners', [])))
                 return
 
             builder_name = self.getProperty('buildername', '')
-            bug_id = self.getProperty('bug_id', '') or pr_number
-            title = self.getProperty('bug_title', '') or self.getProperty('github.title', '')
+            title = self.getProperty('github.title', '')
             worker_name = self.getProperty('workername', '')
             platform = self.getProperty('platform', '')
             build_url = '{}#/builders/{}/builds/{}'.format(self.master.config.buildbotURL, self.build._builderid, self.build.number)
@@ -3709,9 +4097,6 @@ class AnalyzeCompileWebKitResults(buildstep.BuildStep, BugzillaMixin, GitHubMixi
 
             email_subject = 'Build failure for {}: {}'.format(change_string, title)
             email_text = 'EWS has detected build failure on {}'.format(builder_name)
-            if patch_id:
-                email_text += ' while testing <a href="{}">{}</a>'.format(Bugzilla.patch_url(patch_id), change_string)
-                email_text += ' for <a href="{}">Bug {}</a>.'.format(Bugzilla.bug_url(bug_id), bug_id)
             if sha:
                 repository = self.getProperty('repository')
                 email_text += ' while testing <a href="{}">{}</a>'.format(GitHub.commit_url(sha, repository), change_string)
@@ -3722,7 +4107,7 @@ class AnalyzeCompileWebKitResults(buildstep.BuildStep, BugzillaMixin, GitHubMixi
                 email_text += '\n\nError lines:\n\n<code>{}</code>'.format(logs)
             email_text += '\n\nTo unsubscribe from these notifications or to provide any feedback please email aakash_jain@apple.com'
             yield self._addToLog('stdio', 'Sending email notification to {}'.format(change_author))
-            send_email_to_patch_author(change_author, email_subject, email_text, patch_id or self.getProperty('github.head.sha', ''))
+            send_email_to_change_author(change_author, email_subject, email_text, self.getProperty('github.head.sha', ''))
         except Exception as e:
             yield self._addToLog('stdio', f'Error in sending email for new build failure: {e}')
 
@@ -3751,6 +4136,19 @@ class AnalyzeCompileWebKitResults(buildstep.BuildStep, BugzillaMixin, GitHubMixi
         except Exception as e:
             yield self._addToLog('stdio', f'Error in sending email for build failure: {e}')
 
+    @defer.inlineCallbacks
+    def send_email_for_disk_full(self):
+        try:
+            builder_name = self.getProperty('buildername', '')
+            worker_name = self.getProperty('workername', '')
+            build_url = f'{self.master.config.buildbotURL}#/builders/{self.build._builderid}/builds/{self.build.number}'
+            email_subject = f'{worker_name} ran out of disk space while building WebKit'
+            email_text = f'{worker_name} ran out of disk space while building WebKit.'
+            email_text += f'\n\nBuild: {build_url}\n\nBuilder: {builder_name}\n'
+            send_email_to_bot_watchers(email_subject, email_text, builder_name, f'disk-full-{worker_name}')
+        except Exception as e:
+            yield self._addToLog('stdio', f'Error in sending email for disk full: {e}')
+
 
 class CompileJSC(CompileWebKit):
     name = 'compile-jsc'
@@ -3776,18 +4174,27 @@ class CompileJSCWithoutChange(CompileJSC):
         return shell.Compile.evaluateCommand(self, cmd)
 
 
-class RunJavaScriptCoreTests(shell.Test, AddToLogMixin, ShellMixin):
+class RunJavaScriptCoreTests(shell.Test, ResultsDBReportMixin, AddToLogMixin, ShellMixin):
     name = 'jscore-test'
     description = ['jscore-tests running']
     descriptionDone = ['jscore-tests']
     flunkOnFailure = True
     jsonFileName = 'jsc_results.json'
     logfiles = {'json': jsonFileName}
-    results_db_log_name = 'results-db'
     command = ['perl', 'Tools/Scripts/run-javascriptcore-tests', '--no-build', '--no-fail-fast', f'--json-output={jsonFileName}', WithProperties('--%(configuration)s')]
-    # We rely on run-jsc-stress-tests to weed out any flaky tests
-    command_extra = ['--treat-failing-as-flaky=0.6,10,200']
+    # We rely on run-jsc-stress-tests to weed out any flaky tests. We also cap
+    # the effective timeout to avoid the dreaded "command timed out: 1200
+    # seconds without output" with buildbot killing the whole run because of a
+    # hanging stress test.
+    # NB: The default JSCTEST_hardTimeout is 300s (and is additive, see
+    # https://commits.webkit.org/227144@main), so use 800 here to also allow for
+    # some slack (run-jsc-stress-test spends some time silently collecting test
+    # results before printing out the summary).
+    command_extra = ['--treat-failing-as-flaky=0.6,10,200', '--max-timeout', '800']
     prefix = 'jsc_'
+    suite = 'javascriptcore-tests'
+    results_db_flaky_type = 'WithinStepDirtyTree'
+    results_db_stage = 'with-change'
     NUM_FAILURES_TO_DISPLAY_IN_STATUS = 5
     FAILURE_THRESHOLD = 1000
 
@@ -3798,7 +4205,10 @@ class RunJavaScriptCoreTests(shell.Test, AddToLogMixin, ShellMixin):
         self.flaky = {}
         self.stressTestFailures_filtered = []
         self.binaryFailures_filtered = []
-        self.preexisting_failures_in_results_db = []
+        self.pre_existing_failures_in_results_db = []
+        self.pre_existing_flakes_in_results_db = {}
+        self.unsupported_flakes_in_results_db = []
+        self.unknown_flakes_in_results_db = []
 
     @defer.inlineCallbacks
     def run(self):
@@ -3822,9 +4232,6 @@ class RunJavaScriptCoreTests(shell.Test, AddToLogMixin, ShellMixin):
         if platform in ('gtk', 'wpe', 'jsc-only'):
             self.command.extend(['--memory-limited', '--verbose'])
 
-        if self.getProperty('architecture') in ["armv7"]:
-            self.command = ["linux32"] + self.command
-
         self.command += customBuildFlag(self.getProperty('platform'), self.getProperty('fullPlatform'))
         self.command.extend(self.command_extra)
 
@@ -3835,6 +4242,7 @@ class RunJavaScriptCoreTests(shell.Test, AddToLogMixin, ShellMixin):
 
     @defer.inlineCallbacks
     def runCommand(self, command):
+        self.run_started_at = int(time.time())
         yield super().runCommand(command)
 
         yield self._addToLog('json', '\n')
@@ -3856,9 +4264,19 @@ class RunJavaScriptCoreTests(shell.Test, AddToLogMixin, ShellMixin):
             self.binaryFailures.append('testdfg')
         if jsc_results.get('allApiTestsPassed') is False:
             self.binaryFailures.append('testapi')
-        self.flaky = jsc_results.get('flakyAndPassed')
+        if jsc_results.get('allLibJSCToolsTestsPassed') is False:
+            self.binaryFailures.append('testLibJSCTools')
+        flaky = jsc_results.get('flaky') or {}
+        # run-javascriptcore-tests builds this from jsc-stress-results/flaky, where 'S' is that file's successful
+        # int: nonzero means the retries ended in a pass, zero a test retried to the threshold and still failing.
+        self.flaky = {test: info for test, info in flaky.items() if info.get('S')}
         if self.flaky:
             self.setProperty(self.prefix + 'flaky_and_passed', self.flaky)
+        results = jsc_results.get('results') or {}
+        yield self.report_to_results_db(
+            {test: results[test] for test in self.flaky if test in results},
+            flaky_type=self.results_db_flaky_type, stage=self.results_db_stage,
+        )
         if self.binaryFailures:
             self.setProperty(self.prefix + 'binary_failures', self.binaryFailures)
 
@@ -3869,14 +4287,17 @@ class RunJavaScriptCoreTests(shell.Test, AddToLogMixin, ShellMixin):
             return
 
         self.setProperty(self.prefix + 'stress_test_failures', self.stressTestFailures)
+        if results:
+            self.setProperty(self.prefix + 'results', results)
         is_main = self.getProperty('github.base.ref', DEFAULT_BRANCH) == DEFAULT_BRANCH
         if is_main and (self.stressTestFailures or self.binaryFailures):
             yield self.filter_failures_using_results_db(self.stressTestFailures, self.binaryFailures)
-            self.setProperty('jsc_stress_test_failures_filtered', sorted(self.stressTestFailures_filtered))
-            self.setProperty('jsc_binary_failures_filtered', sorted(self.binaryFailures_filtered))
-            self.setProperty('results-db_jsc_pre_existing', sorted(self.preexisting_failures_in_results_db))
+            self.setProperty(self.prefix + 'stress_test_failures_filtered', sorted(self.stressTestFailures_filtered))
+            self.setProperty(self.prefix + 'binary_failures_filtered', sorted(self.binaryFailures_filtered))
+            self.setProperty('results-db_' + self.prefix + 'pre_existing', sorted(self.pre_existing_failures_in_results_db))
 
     def evaluateCommand(self, cmd):
+        platform = self.getProperty('platform')
         rc = super().evaluateCommand(cmd)
         steps_to_add = []
         if SHOULD_FILTER_LOGS is True:
@@ -3898,27 +4319,31 @@ class RunJavaScriptCoreTests(shell.Test, AddToLogMixin, ShellMixin):
             message = 'Passed JSC tests'
             self.descriptionDone = message
             self.build.results = SUCCESS
-        elif (self.preexisting_failures_in_results_db and not self.stressTestFailures_filtered and not self.binaryFailures_filtered):
-            # This means all the tests which failed in this run were also failing or flaky in results database
-            message = f"Ignored pre-existing failure: {', '.join(self.preexisting_failures_in_results_db)}"
+        elif ((self.pre_existing_failures_in_results_db or self.pre_existing_flakes_in_results_db) and not self.stressTestFailures_filtered and not self.binaryFailures_filtered):
+            message = self.results_db_ignore_message()
             self.descriptionDone = message
             self.build.results = SUCCESS
             self.setProperty('build_summary', message)
-            steps_to_add += [ArchiveTestResults(), UploadTestResults(), ExtractTestResults()]
             return WARNINGS
         else:
             steps_to_add += [
                 RevertAppliedChanges(),
                 CleanWorkingDirectory(),
-                ValidateChange(verifyBugClosed=False, addURLs=False),
-                SetO3OptimizationLevel()
+                ValidateChange(verifyPRClosed=False, addURLs=False),
             ]
+            if platform == 'wpe':
+                steps_to_add.append(InstallWpeDependencies())
+            elif platform == 'gtk':
+                steps_to_add.append(InstallGtkDependencies())
+            else:
+                # SetO3OptimizationLevel is only needed by the macOS JSC O3 debug queue (see 305715@main).
+                steps_to_add.append(SetO3OptimizationLevel())
             if self.getProperty('rebuild_without_change_on_builder', False):
                 steps_to_add.extend([DownloadBuiltProduct(suffix=SUFFIX_WITHOUT_CHANGE), ExtractBuiltProduct()])
             else:
-                steps_to_add.extend([CompileJSCWithoutChange()])
+                steps_to_add.append(CompileWebKitWithoutChange() if usesBuildWebKitForJSC(platform) else CompileJSCWithoutChange())
             steps_to_add += [
-                ValidateChange(verifyBugClosed=False, addURLs=False),
+                ValidateChange(verifyPRClosed=False, addURLs=False),
                 KillOldProcesses(),
                 RunJSCTestsWithoutChange(),
                 AnalyzeJSCTestsResults()
@@ -3927,49 +4352,45 @@ class RunJavaScriptCoreTests(shell.Test, AddToLogMixin, ShellMixin):
         return rc
 
     @defer.inlineCallbacks
-    def _check_for_preexisting_failures(self, tests, filtered_tests, configuration, identifier, has_commit):
-        for test in tests:
-            data = yield ResultsDatabase.is_test_pre_existing_failure(
+    def _check_for_pre_existing_failures(self, tests, filtered_tests, configuration, identifier, has_commit):
+        for test in tests[:self.MAX_FAILURES_TO_CHECK_RESULTS_DB]:
+            data = yield self.is_test_pre_existing_failure_in_results_db(
                 test, configuration=configuration,
                 commit=identifier if has_commit else None,
                 suite='javascriptcore-tests'
             )
             yield self._addToLog(self.results_db_log_name, f"\n{test}: pass_rate: {data['pass_rate']}, pre-existing-failure={data['is_existing_failure']}\nResponse from results-db: {data['raw_data']}\n{data['logs']}")
             if data['is_existing_failure']:
-                self.preexisting_failures_in_results_db.append(test)
+                self.pre_existing_failures_in_results_db.append(test)
                 filtered_tests.remove(test)
             else:
                 yield self._addToLog(self.results_db_log_name, f'{test} is not a pre-existing failure, continuing with retry...')
-                # Optimization to skip consulting results-db for every failure if we encounter any new failure,
-                # since until there is atleast one failure which is not pre-existing, we will anayways have to continue with retry logic.
-                break
 
     @defer.inlineCallbacks
     def filter_failures_using_results_db(self, stress_test_failures, binary_failures):
         self.stressTestFailures_filtered = stress_test_failures.copy()
         self.binaryFailures_filtered = binary_failures.copy()
 
-        identifier = self.getProperty('identifier', None)
-        platform = self.getProperty('platform', None)
-        configuration = {}
-        if platform:
-            configuration['platform'] = platform
-        style = self.getProperty('configuration', None)
-        if style and style in ['debug', 'release']:
-            configuration['style'] = style
+        configuration = self.results_db_query_configuration()
 
-        yield self._addToLog(self.results_db_log_name, f'Checking Results database for failing JSC tests. Identifier: {identifier}, configuration: {configuration}')
-        has_commit = False
-        if (stress_test_failures or binary_failures) and identifier:
-            has_commit = yield ResultsDatabase.has_commit(commit=identifier)
-            if not has_commit:
-                yield self._addToLog(self.results_db_log_name, f"'{identifier}' could not be found on the results database, falling back to tip-of-tree\n")
+        identifier, has_commit = yield self.resolve_identifier_for_results_db(configuration, bool(stress_test_failures or binary_failures))
 
-        yield self._check_for_preexisting_failures(stress_test_failures, self.stressTestFailures_filtered, configuration, identifier, has_commit)
-        yield self._check_for_preexisting_failures(binary_failures, self.binaryFailures_filtered, configuration, identifier, has_commit)
+        yield self._check_for_pre_existing_failures(stress_test_failures, self.stressTestFailures_filtered, configuration, identifier, has_commit)
+        yield self._check_for_pre_existing_failures(binary_failures, self.binaryFailures_filtered, configuration, identifier, has_commit)
+
+        # TODO: Ask for a verdict on binary failures too. AnalyzeJSCTestsResults.report_failure reports
+        # only stress failures, so the database holds no binary-test row to match one against.
+        checked = stress_test_failures[:self.MAX_FAILURES_TO_CHECK_RESULTS_DB]
+        unexplained = {test for test in checked if test in self.stressTestFailures_filtered}
+        excused = yield self.pre_existing_flakes_using_results_db(unexplained)
+        for test in excused:
+            if test in self.stressTestFailures_filtered:
+                self.stressTestFailures_filtered.remove(test)
 
     def getResultSummary(self):
-        if self.results != SUCCESS and (self.stressTestFailures or self.binaryFailures):
+        if self.results != SUCCESS and not self.stressTestFailures_filtered and not self.binaryFailures_filtered and (self.pre_existing_failures_in_results_db or self.pre_existing_flakes_in_results_db):
+            return {'step': self.results_db_ignore_message()}
+        elif self.results != SUCCESS and (self.stressTestFailures or self.binaryFailures):
             status = ''
             if self.stressTestFailures:
                 num_failures = len(self.stressTestFailures)
@@ -4010,8 +4431,11 @@ class RunJavaScriptCoreTests(shell.Test, AddToLogMixin, ShellMixin):
 
 
 class RunJSCTestsWithoutChange(RunJavaScriptCoreTests):
+    results_db_flaky_type = 'WithinStepCleanTree'
+    results_db_stage = 'clean-tree'
     name = 'jscore-test-without-change'
     prefix = 'jsc_clean_tree_'
+    INCLUDED_FLAKY_VERDICTS = ()
 
     def evaluateCommand(self, cmd):
         rc = shell.Test.evaluateCommand(self, cmd)
@@ -4019,11 +4443,11 @@ class RunJSCTestsWithoutChange(RunJavaScriptCoreTests):
         return rc
 
 
-class AnalyzeJSCTestsResults(buildstep.BuildStep, AddToLogMixin):
+class AnalyzeJSCTestsResults(ResultsDBReportMixin, buildstep.BuildStep, AddToLogMixin):
     name = 'analyze-jsc-tests-results'
+    suite = 'javascriptcore-tests'
     description = ['analyze-jsc-test-results']
     descriptionDone = ['analyze-jsc-tests-results']
-    NUM_FAILURES_TO_DISPLAY = 10
 
     @defer.inlineCallbacks
     def run(self):
@@ -4039,11 +4463,6 @@ class AnalyzeJSCTestsResults(buildstep.BuildStep, AddToLogMixin):
         flaky_stress_failures = sorted(list(flaky_stress_failures_with_change) + list(clean_tree_flaky_stress_failures))[:self.NUM_FAILURES_TO_DISPLAY]
         flaky_failures_string = ', '.join(flaky_stress_failures)
 
-        new_stress_failures = stress_failures_with_change - clean_tree_stress_failures
-        new_binary_failures = binary_failures_with_change - clean_tree_binary_failures
-        self.new_stress_failures_to_display = ', '.join(sorted(list(new_stress_failures))[:self.NUM_FAILURES_TO_DISPLAY])
-        self.new_binary_failures_to_display = ', '.join(sorted(list(new_binary_failures))[:self.NUM_FAILURES_TO_DISPLAY])
-
         yield self._addToLog('stderr', '\nFailures with change: {}'.format(list(binary_failures_with_change) + list(stress_failures_with_change))[:self.NUM_FAILURES_TO_DISPLAY])
         yield self._addToLog('stderr', '\nFlaky Tests with change: {}'.format(', '.join(flaky_stress_failures_with_change)))
         yield self._addToLog('stderr', '\nFailures on clean tree: {}'.format(clean_tree_failures_string))
@@ -4054,15 +4473,29 @@ class AnalyzeJSCTestsResults(buildstep.BuildStep, AddToLogMixin):
             # there should have been some test failures. Otherwise there is some unexpected issue.
             clean_tree_run_status = self.getProperty('clean_tree_run_status', FAILURE)
             if clean_tree_run_status in [SUCCESS, WARNINGS]:
-                self.report_failure(set(), set())
+                yield self.report_failure(set(), set())
                 defer.returnValue(FAILURE)
             # TODO: email EWS admins
             self.retry_build('Unexpected infrastructure issue, retrying build')
             defer.returnValue(RETRY)
 
+        # Only set for builds against the default branch, hence the fallback. After the empty-check
+        # above, which needs the raw lists to tell an infrastructure issue from a filtered-away run.
+        stress_failures_filtered = self.getProperty('jsc_stress_test_failures_filtered', None)
+        if stress_failures_filtered is not None:
+            stress_failures_with_change = set(stress_failures_filtered)
+        binary_failures_filtered = self.getProperty('jsc_binary_failures_filtered', None)
+        if binary_failures_filtered is not None:
+            binary_failures_with_change = set(binary_failures_filtered)
+
+        new_stress_failures = stress_failures_with_change - clean_tree_stress_failures
+        new_binary_failures = binary_failures_with_change - clean_tree_binary_failures
+        self.new_stress_failures_to_display = ', '.join(sorted(list(new_stress_failures))[:self.NUM_FAILURES_TO_DISPLAY])
+        self.new_binary_failures_to_display = ', '.join(sorted(list(new_binary_failures))[:self.NUM_FAILURES_TO_DISPLAY])
+
         if new_stress_failures or new_binary_failures:
             yield self._addToLog('stderr', '\nNew binary failures: {}.\nNew stress test failures: {}\n'.format(self.new_binary_failures_to_display, self.new_stress_failures_to_display))
-            self.report_failure(new_binary_failures, new_stress_failures)
+            yield self.report_failure(new_binary_failures, new_stress_failures)
             defer.returnValue(FAILURE)
         else:
             yield self._addToLog('stderr', '\nNo new failures\n')
@@ -4087,7 +4520,12 @@ class AnalyzeJSCTestsResults(buildstep.BuildStep, AddToLogMixin):
         self.descriptionDone = message
         self.build.buildFinished([message], RETRY)
 
+    @defer.inlineCallbacks
     def report_failure(self, new_binary_failures, new_stress_failures):
+        # TODO: Include new_binary_failures, run-javascriptcore-tests:838-839 runs testapi twice under
+        # the one 'testapi' key in %reportData, so the second run's result overwrites the first's failure.
+        results = self.getProperty('jsc_results', None) or {}
+        yield self.report_to_results_db({test: results[test] for test in new_stress_failures if test in results})
         message = ''
         if (not new_binary_failures) and (not new_stress_failures):
             message = 'Found unexpected failure with change'
@@ -4135,6 +4573,7 @@ class AnalyzeJSCTestsResults(buildstep.BuildStep, AddToLogMixin):
 
 class CleanBuild(shell.Compile):
     name = 'delete-WebKitBuild-directory'
+    logEnviron = False
     description = ['deleting WebKitBuild directory']
     descriptionDone = ['Deleted WebKitBuild directory']
     command = ['python3', 'Tools/CISupport/clean-build', WithProperties('--platform=%(fullPlatform)s'), WithProperties('--%(configuration)s')]
@@ -4195,18 +4634,73 @@ class WaitForCrashCollection(shell.Compile):
         return super().getResultSummary()
 
 
-class RunWebKitTests(shell.Test, AddToLogMixin, ShellMixin):
+# `run-webkit-tests -2 -1` runs WebKitTestRunner, then DumpRenderTree, and writes the DumpRenderTree
+# results to a wk1/ subdirectory with its own full_results.json. The same test can fail under one
+# driver and pass under the other, so WK1 results are kept in their own properties (first_run_wk1_failures,
+# ...). Where both drivers' failures are compared as one set, WK1 tests carry WK1_TEST_SUFFIX, so a test
+# is only ever matched against results from the same driver.
+WK1_TEST_SUFFIX = ' (WK1)'
+
+
+def tag_wk1_tests(tests):
+    return {f'{test}{WK1_TEST_SUFFIX}' for test in tests or []}
+
+
+def strip_wk1_tag(test):
+    return test[:-len(WK1_TEST_SUFFIX)] if test.endswith(WK1_TEST_SUFFIX) else test
+
+
+def split_wk1_tagged_tests(tests):
+    wk2_tests, wk1_tests = set(), set()
+    for test in tests:
+        if test.endswith(WK1_TEST_SUFFIX):
+            wk1_tests.add(strip_wk1_tag(test))
+        else:
+            wk2_tests.add(test)
+    return wk2_tests, wk1_tests
+
+
+def layout_test_failures_for_run(step, run, use_filtered=False):
+    """
+    Both drivers' failing tests for `run` ('first_run', 'second_run' or 'clean_tree_run'), WK1 ones tagged.
+    With use_filtered, a driver's results-db filtered list replaces its raw list where there is one.
+    """
+    failures = {}
+    for driver_prefix in (f'{run}_', f'{run}_wk1_'):
+        tests = step.getProperty(f'{driver_prefix}failures', None) or []
+        if use_filtered:
+            filtered = step.getProperty(f'{driver_prefix}failures_filtered', None)
+            if filtered is not None:
+                tests = filtered
+        failures[driver_prefix] = set(tests)
+    return failures[f'{run}_'] | tag_wk1_tests(failures[f'{run}_wk1_'])
+
+
+def layout_tests_exceeded_failure_limit(step, results):
+    return step.getProperty(f'{results}_exceed_failure_limit', False) or step.getProperty(f'{results}_wk1_exceed_failure_limit', False)
+
+
+def layout_test_failures_with_change(step, use_filtered=False):
+    return layout_test_failures_for_run(step, 'first_run', use_filtered) | layout_test_failures_for_run(step, 'second_run', use_filtered)
+
+
+class RunWebKitTests(shell.Test, ResultsDBReportMixin, AddToLogMixin, ShellMixin):
     name = 'layout-tests'
     description = ['layout-tests running']
     descriptionDone = ['layout-tests']
     resultDirectory = 'layout-test-results'
     jsonFileName = 'layout-test-results/full_results.json'
     logfiles = {'json': jsonFileName}
+    wk1JsonFileName = 'layout-test-results/wk1/full_results.json'
+    wk1_json_log_name = 'json-wk1'
     test_failures_log_name = 'test-failures'
-    results_db_log_name = 'results-db'
+    results_db_flavor = 'wk2'
+    suite = 'layout-tests'
+    prefix = 'first_run_'
     ENABLE_GUARD_MALLOC = False
     ENABLE_ADDITIONAL_ARGUMENTS = True
     EXIT_AFTER_FAILURES = '60'
+    MAX_FAILURES_TO_CHECK_RESULTS_DB = 60
     STRESS_MODE = False
     command = ['python3', 'Tools/Scripts/run-webkit-tests',
                '--no-build',
@@ -4219,12 +4713,33 @@ class RunWebKitTests(shell.Test, AddToLogMixin, ShellMixin):
         super().__init__(logEnviron=False, timeout=5.5 * 60 * 60, **kwargs)
         self.incorrectLayoutLines = []
         self.failing_tests_filtered = []
-        self.preexisting_failures_in_results_db = []
+        self.pre_existing_failures_in_results_db = []
+        self.pre_existing_flakes_in_results_db = {}
+        self.unsupported_flakes_in_results_db = []
+        self.unknown_flakes_in_results_db = []
+        self.tests_modified_by_change = []
         self.layout_test_driver = None
+        self.log_observer_json_wk1 = None
+        self.wk1_results_db_verdicts = None
+        # Failures, WK1 ones tagged, that had to be left unchecked against the results database
+        # (e.g. that driver's run hit the failure limit), so they can never be excused.
+        self.failures_not_checked_in_results_db = []
 
     def doStepIf(self, step):
-        return not ((self.getProperty('buildername', '').lower() in ['commit-queue', 'merge-queue']) and
-                    (self.getProperty('fast_commit_queue') or self.getProperty('passed_mac_wk2')))
+        if self.getProperty('buildername', '').lower() != 'merge-queue':
+            return True
+        # The merge queue only builds and tests changes that can affect its port, and doesn't repeat what mac-wk2 already passed.
+        return bool(self.getProperty('build_relevant', True)) and not self.getProperty('passed_mac_wk2')
+
+    def runs_wk1_in_subdirectory(self):
+        if not self.ENABLE_ADDITIONAL_ARGUMENTS:
+            return False
+        additional_arguments = self.getProperty('additionalArguments') or []
+        # Only these literal flags, as the queues pass them in config.json, are recognized. Any other
+        # way of selecting the drivers leaves the WK1 results unread.
+        runs_wk1 = '-1' in additional_arguments or '--dump-render-tree' in additional_arguments
+        runs_wk2 = '-2' in additional_arguments or '--webkit-test-runner' in additional_arguments or self.layout_test_driver == 'WebKitTestRunner'
+        return runs_wk1 and runs_wk2
 
     def setLayoutTestCommand(self):
         platform = self.getProperty('platform')
@@ -4238,10 +4753,7 @@ class RunWebKitTests(shell.Test, AddToLogMixin, ShellMixin):
         self.command += ['--results-directory', self.resultDirectory]
         self.command += ['--debug-rwt-logging']
 
-        patch_author = self.getProperty('patch_author')
-        if patch_author in ['webkit-wpt-import-bot@igalia.com']:
-            self.command += ['imported/w3c/web-platform-tests']
-        elif GitHub.NO_FAILURE_LIMITS_LABEL in self.getProperty('github_labels', []):
+        if GitHub.NO_FAILURE_LIMITS_LABEL in self.getProperty('github_labels', []):
             self.command += ['--no-retry']
             self.maxTime = 60 * 90
         else:
@@ -4275,6 +4787,18 @@ class RunWebKitTests(shell.Test, AddToLogMixin, ShellMixin):
         self.log_observer_json = logobserver.BufferLogObserver()
         self.addLogObserver('json', self.log_observer_json)
         self.setLayoutTestCommand()
+        if self.runs_wk1_in_subdirectory():
+            # A missing file just leaves the log empty, e.g. when the WK2 pass stopped at the
+            # failure limit and run-webkit-tests never started the WK1 one.
+            self.logfiles = {**self.logfiles, self.wk1_json_log_name: self.wk1JsonFileName}
+            self.log_observer_json_wk1 = logobserver.BufferLogObserver()
+            self.addLogObserver(self.wk1_json_log_name, self.log_observer_json_wk1)
+
+        # Only the step that starts a run labels the build: every queue reruns with
+        # ReRunWebKitTests, so a wk1 queue would relabel itself wk2 halfway through.
+        if self.results_db_flavor:
+            self.setProperty('flavor', self.results_db_flavor)
+
         if SHOULD_FILTER_LOGS is True:
             self.command = self.shell_command(' '.join(quote(str(c)) for c in self.command) + ' 2>&1 | Tools/Scripts/filter-test-logs layout')
         rc = yield super().run()
@@ -4298,10 +4822,14 @@ class RunWebKitTests(shell.Test, AddToLogMixin, ShellMixin):
             ('failures', re.compile(r'Regressions: Unexpected.+\((\d+)\)')),
         ]
         testFailures = {}
+        failed_results_upload = False
 
         for line in logText.splitlines():
             if line.find('Exiting early') >= 0 or line.find('leaks found') >= 0:
                 incorrectLayoutLines.append(self._strip_python_logging_prefix(line))
+                continue
+            if line.find(FAILED_RESULTS_UPLOAD_MESSAGE) >= 0:
+                failed_results_upload = True
                 continue
             for name, expression in expressions:
                 match = expression.search(line)
@@ -4314,11 +4842,14 @@ class RunWebKitTests(shell.Test, AddToLogMixin, ShellMixin):
 
         for name in testFailures:
             incorrectLayoutLines.append(str(testFailures[name]) + ' ' + name)
+        if failed_results_upload:
+            incorrectLayoutLines.append('results upload failed')
 
         self.incorrectLayoutLines = incorrectLayoutLines
 
     @defer.inlineCallbacks
     def runCommand(self, command):
+        self.run_started_at = int(time.time())
         yield super().runCommand(command)
 
         yield self._addToLog('json', '\n')
@@ -4326,59 +4857,81 @@ class RunWebKitTests(shell.Test, AddToLogMixin, ShellMixin):
         logTextJson = self.log_observer_json.getStdout().rstrip()
 
         first_results = LayoutTestFailures.results_from_string(logTextJson)
-        is_main = self.getProperty('github.base.ref', DEFAULT_BRANCH) == DEFAULT_BRANCH
+        should_check_results_db = self.should_check_results_db()
 
         if first_results:
             self.setProperty('first_results_exceed_failure_limit', first_results.did_exceed_test_failure_limit)
             self.setProperty('first_run_failures', sorted(first_results.failing_tests))
-            self.setProperty('first_run_flakies', sorted(first_results.flaky_tests))
+            self.setProperty('first_run_flakies', sorted(first_results.flaky_results))
+            self.setProperty('first_run_results', first_results.results)
+
             if first_results.failing_tests:
                 yield self._addToLog(self.test_failures_log_name, '\n'.join(first_results.failing_tests))
 
-            if is_main and first_results.failing_tests and not first_results.did_exceed_test_failure_limit:
+            if should_check_results_db and first_results.failing_tests and not first_results.did_exceed_test_failure_limit:
                 yield self.filter_failures_using_results_db(first_results.failing_tests)
                 self.setProperty('first_run_failures_filtered', sorted(self.failing_tests_filtered))
-                self.setProperty('results-db_first_run_pre_existing', sorted(self.preexisting_failures_in_results_db))
+                self.setProperty('results-db_' + self.prefix + 'pre_existing', sorted(self.pre_existing_failures_in_results_db))
+            else:
+                self.failures_not_checked_in_results_db += first_results.failing_tests
 
+            yield self.report_to_results_db(first_results.flaky_results, flaky_type='WithinStepDirtyTree', stage='first-run')
+
+        yield self.process_wk1_results('first_run', 'first_results', stage='first-run', flaky_type='WithinStepDirtyTree', check_results_db=should_check_results_db)
         self._parseRunWebKitTestsOutput(logText)
 
     @defer.inlineCallbacks
-    def filter_failures_using_results_db(self, failing_tests):
-        self.failing_tests_filtered = failing_tests.copy()
-        identifier = self.getProperty('identifier', None)
-        platform = self.getProperty('platform', None)
-        configuration = {}
-        if platform:
-            configuration['platform'] = platform
-        style = self.getProperty('configuration', None)
-        if style and style in ['debug', 'release']:
-            configuration['style'] = style
+    def process_wk1_results(self, run, results, stage, flaky_type, check_results_db=False, keep_results=True):
+        """
+        The WK1 counterpart of the full_results.json handling in runCommand(): records this run's
+        DumpRenderTree results as `{run}_wk1_*` properties, and checks its failures against the
+        results database under the wk1 flavor. Returns None when this run has no WK1 results.
+        """
+        if not self.log_observer_json_wk1:
+            return None
+        yield self._addToLog(self.wk1_json_log_name, '\n')
+        wk1_results = LayoutTestFailures.results_from_string(self.log_observer_json_wk1.getStdout().rstrip())
+        if not wk1_results:
+            yield self._addToLog(self.wk1_json_log_name, f'No WK1 results for {run}: wk1/full_results.json is missing or unreadable, e.g. because the WK2 run stopped at the failure limit before DumpRenderTree started\n')
+            return None
 
-        if self.layout_test_driver == 'DumpRenderTree':
-            configuration['flavor'] = 'wk1'
-        elif self.layout_test_driver == 'WebKitTestRunner':
-            configuration['flavor'] = 'wk2'
+        self.setProperty(f'{results}_wk1_exceed_failure_limit', wk1_results.did_exceed_test_failure_limit)
+        self.setProperty(f'{run}_wk1_failures', sorted(wk1_results.failing_tests))
+        self.setProperty(f'{run}_wk1_flakies', sorted(wk1_results.flaky_results))
+        if keep_results:
+            self.setProperty(f'{run}_wk1_results', wk1_results.results)
 
-        yield self._addToLog(self.results_db_log_name, f'Checking Results database for failing tests. Identifier: {identifier}, configuration: {configuration}')
-        has_commit = False
-        if failing_tests and identifier:
-            has_commit = yield ResultsDatabase.has_commit(commit=identifier)
-            if not has_commit:
-                yield self._addToLog(self.results_db_log_name, f"'{identifier}' could not be found on the results database, falling back to tip-of-tree\n")
-
-        for test in failing_tests:
-            data = yield ResultsDatabase.is_test_pre_existing_failure(
-                test, configuration=configuration,
-                commit=identifier if has_commit else None,
-            )
-            yield self._addToLog(self.results_db_log_name, f"\n{test}: pass_rate: {data['pass_rate']}, pre-existing-failure={data['is_existing_failure']}\nResponse from results-db: {data['raw_data']}\n{data['logs']}")
-            if data['is_existing_failure']:
-                self.preexisting_failures_in_results_db.append(test)
-                self.failing_tests_filtered.remove(test)
+        if wk1_results.failing_tests:
+            yield self._addToLog(f'{self.test_failures_log_name}-wk1', '\n'.join(sorted(wk1_results.failing_tests)))
+            if check_results_db and not wk1_results.did_exceed_test_failure_limit:
+                with self.overriding_results_db_flavor('wk1'):
+                    verdicts = yield self.results_db_verdicts_for(wk1_results.failing_tests)
+                self.wk1_results_db_verdicts = verdicts
+                self.set_flaky_verdict_properties(verdicts.flakiness, f'{self.prefix}wk1_')
+                self.setProperty(f'{run}_wk1_failures_filtered', sorted(verdicts.failing_tests_filtered))
+                self.setProperty(f'results-db_{self.prefix}wk1_pre_existing', sorted(verdicts.pre_existing_failures))
             else:
-                # Optimization to skip consulting results-db for every failure if we encounter any new failure,
-                # since until there is atleast one failure which is not pre-existing, we will anayways have to continue with retry logic.
-                break
+                self.failures_not_checked_in_results_db += sorted(tag_wk1_tests(wk1_results.failing_tests))
+
+        with self.overriding_results_db_flavor('wk1'):
+            yield self.report_to_results_db(wk1_results.flaky_results, flaky_type=flaky_type, stage=stage)
+        return wk1_results
+
+    def results_db_excused_every_failure(self):
+        wk1 = self.wk1_results_db_verdicts
+        excused_any = (
+            self.pre_existing_failures_in_results_db or self.pre_existing_flakes_in_results_db
+            or (wk1 and (wk1.pre_existing_failures or wk1.pre_existing_flakes))
+        )
+        unexcused_any = self.failing_tests_filtered or (wk1 and wk1.failing_tests_filtered) or self.failures_not_checked_in_results_db
+        return bool(excused_any) and not unexcused_any
+
+    def results_db_ignored_tests(self):
+        failures, flakes = super().results_db_ignored_tests()
+        if wk1 := self.wk1_results_db_verdicts:
+            failures += sorted(tag_wk1_tests(wk1.pre_existing_failures))
+            flakes += sorted(tag_wk1_tests(wk1.pre_existing_flakes))
+        return failures, flakes
 
     def evaluateResult(self, cmd):
         result = SUCCESS
@@ -4401,6 +4954,9 @@ class RunWebKitTests(shell.Test, AddToLogMixin, ShellMixin):
             return FAILURE
 
         return result
+
+    def rerun_step(self):
+        return ReRunWebKitTests()
 
     def evaluateCommand(self, cmd):
         rc = self.evaluateResult(cmd)
@@ -4428,33 +4984,33 @@ class RunWebKitTests(shell.Test, AddToLogMixin, ShellMixin):
             self.build.results = SUCCESS
             if RunWebKitTestsInStressMode.FAILURE_MSG_IN_STRESS_MODE not in previous_build_summary:
                 self.setProperty('build_summary', message)
-        elif (self.preexisting_failures_in_results_db and len(self.failing_tests_filtered) == 0):
-            # This means all the tests which failed in this run were also failing or flaky in results database
-            message = f"Ignored pre-existing failure: {', '.join(self.preexisting_failures_in_results_db)}"
+        elif self.results_db_excused_every_failure():
+            # All tests that failed this run, under every driver, were pre-existing failures or known flaky in the results database
+            message = self.results_db_ignore_message()
             self.descriptionDone = message
             self.build.results = SUCCESS
+            self.setProperty('force_build_success', True)
             if RunWebKitTestsInStressMode.FAILURE_MSG_IN_STRESS_MODE not in previous_build_summary:
                 self.setProperty('build_summary', message)
-            steps_to_add += [ArchiveTestResults(), UploadTestResults(), ExtractTestResults()]
-            self.build.addStepsAfterCurrentStep(steps_to_add)
-            return WARNINGS
+            steps_to_add += [ArchiveTestResults(), UploadTestResults()]
+            rc = WARNINGS
         else:
             steps_to_add += [
                 ArchiveTestResults(),
                 UploadTestResults(),
                 ExtractTestResults(),
-                ValidateChange(verifyBugClosed=False, addURLs=False),
+                ValidateChange(verifyPRClosed=False, addURLs=False),
             ]
             if GitHub.NO_FAILURE_LIMITS_LABEL not in self.getProperty('github_labels', []):
                 steps_to_add += [
                     KillOldProcesses(),
-                    ReRunWebKitTests(),
+                    self.rerun_step(),
                 ]
             elif platform != 'win':
                 steps_to_add += [
                     RevertAppliedChanges(),
                     CleanWorkingDirectory(),
-                    ValidateChange(verifyBugClosed=False, addURLs=False)
+                    ValidateChange(verifyPRClosed=False, addURLs=False)
                 ]
                 if self.getProperty('rebuild_without_change_on_builder', False):
                     steps_to_add.extend([DownloadBuiltProduct(suffix=SUFFIX_WITHOUT_CHANGE), ExtractBuiltProduct()])
@@ -4462,7 +5018,7 @@ class RunWebKitTests(shell.Test, AddToLogMixin, ShellMixin):
                     steps_to_add.append(CompileWebKitWithoutChange(retry_build_on_failure=True))
 
                 steps_to_add += [
-                    ValidateChange(verifyBugClosed=False, addURLs=False),
+                    ValidateChange(verifyPRClosed=False, addURLs=False),
                     KillOldProcesses(),
                     RunWebKitTestsWithoutChange(),
                 ]
@@ -4474,32 +5030,53 @@ class RunWebKitTests(shell.Test, AddToLogMixin, ShellMixin):
         status = self.name
 
         if self.results != SUCCESS:
-            if (self.preexisting_failures_in_results_db and len(self.failing_tests_filtered) == 0):
-                status = f"Ignored {len(self.preexisting_failures_in_results_db)} pre-existing failure based on results-db"
-                return {'step': status}
+            if self.results_db_excused_every_failure():
+                return {'step': self.results_db_ignore_counts_message()}
             if self.incorrectLayoutLines:
                 status = ' '.join(self.incorrectLayoutLines)
                 return {'step': status}
         if self.results == SKIPPED:
-            if self.getProperty('fast_commit_queue'):
-                return {'step': 'Skipped layout-tests in fast-cq mode'}
             return {'step': 'Skipped layout-tests'}
 
         return super().getResultSummary()
 
 
 class RunWebKitTestsInStressMode(RunWebKitTests):
+    reports_to_results_db = False
+    results_db_flavor = None
     name = 'run-layout-tests-in-stress-mode'
     suffix = 'stress-mode'
     EXIT_AFTER_FAILURES = '10'
+    # The queue's test paths and exclusions are not repeated: the tests to stress are listed explicitly,
+    # and a path such as imported/w3c/web-platform-tests would add its whole directory to the run.
+    # The child process count still applies, see setLayoutTestCommand.
     ENABLE_ADDITIONAL_ARGUMENTS = False
     STRESS_MODE = True
     FAILURE_MSG_IN_STRESS_MODE = 'Found test failures in stress mode'
+    BLOCK_PULL_REQUEST_ON_FAILURE = True
 
     def __init__(self, num_iterations=100, layout_test_class=RunWebKitTests):
         self.num_iterations = num_iterations
         self.layout_test_class = layout_test_class
         super().__init__()
+
+    @staticmethod
+    def child_processes_arguments(additional_arguments):
+        """Extracts --child-processes (with attached or separate value) from a queue's additionalArguments."""
+        result = []
+        arguments = list(additional_arguments or [])
+        index = 0
+        while index < len(arguments):
+            argument = arguments[index]
+            index += 1
+            if argument.startswith('--child-processes='):
+                if argument.partition('=')[2]:
+                    result.append(argument)
+            elif argument == '--child-processes' and index < len(arguments):
+                if arguments[index] and not arguments[index].startswith('-'):
+                    result += [argument, arguments[index]]
+                    index += 1
+        return result
 
     def setLayoutTestCommand(self):
         if self.layout_test_class == RunWebKit1Tests:
@@ -4508,6 +5085,7 @@ class RunWebKitTestsInStressMode(RunWebKitTests):
             self.layout_test_driver = 'WebKitTestRunner'
         RunWebKitTests.setLayoutTestCommand(self)
 
+        self.command += self.child_processes_arguments(self.getProperty('additionalArguments'))
         self.command += ['--iterations', self.num_iterations]
         modified_tests = self.getProperty('modified_tests')
         if modified_tests:
@@ -4544,6 +5122,8 @@ class RunWebKitTestsInStressMode(RunWebKitTests):
                 UploadTestResults(identifier=self.suffix),
                 ExtractTestResults(identifier=self.suffix),
             ]
+            if self.BLOCK_PULL_REQUEST_ON_FAILURE:
+                steps_to_add.append(BlockPullRequest())
         self.build.addStepsAfterCurrentStep(steps_to_add)
         return rc
 
@@ -4561,6 +5141,7 @@ class RunWebKitTestsInSiteIsolationMode(RunWebKitTestsInStressMode):
     name = 'run-layout-tests-in-site-isolation'
     suffix = 'site-isolation'
     FAILURE_MSG_IN_STRESS_MODE = 'Found test failures in site isolation mode'
+    BLOCK_PULL_REQUEST_ON_FAILURE = False
 
     def __init__(self, layout_test_class=RunWebKitTests):
         self.layout_test_class = layout_test_class
@@ -4582,95 +5163,18 @@ class RunWebKitTestsInSiteIsolationMode(RunWebKitTestsInStressMode):
         return self.getProperty('modified_tests', False) and self.getProperty('stress_mode_passed', False)
 
 
-class RunWebKitTestsEWSSiteIsolation(RunWebKitTests):
-    name = 'layout-tests-site-isolation'
-
-    @defer.inlineCallbacks
-    def filter_failures_using_results_db(self, failing_tests):
-        self.failing_tests_filtered = failing_tests.copy()
-        identifier = self.getProperty('identifier', None)
-        # Use flavor='site-isolation' without a platform filter so that results from
-        # Apple-Tahoe-Release-WK2-Site-Isolation-Tree-Tests (the closest post-commit queue)
-        # are consulted. Once a mac-sequoia site-isolation post-commit bot exists its
-        # results will automatically be included as well.
-        configuration = {'flavor': 'site-isolation'}
-        style = self.getProperty('configuration', None)
-        if style and style in ['debug', 'release']:
-            configuration['style'] = style
-
-        yield self._addToLog(self.results_db_log_name, f'Checking Results database for failing tests. Identifier: {identifier}, configuration: {configuration}')
-        has_commit = False
-        if failing_tests and identifier:
-            has_commit = yield ResultsDatabase.has_commit(commit=identifier)
-            if not has_commit:
-                yield self._addToLog(self.results_db_log_name, f"'{identifier}' could not be found on the results database, falling back to tip-of-tree\n")
-
-        for test in failing_tests:
-            data = yield ResultsDatabase.is_test_pre_existing_failure(
-                test, configuration=configuration,
-                commit=identifier if has_commit else None,
-            )
-            yield self._addToLog(self.results_db_log_name, f"\n{test}: pass_rate: {data['pass_rate']}, pre-existing-failure={data['is_existing_failure']}\nResponse from results-db: {data['raw_data']}\n{data['logs']}")
-            if data['is_existing_failure']:
-                self.preexisting_failures_in_results_db.append(test)
-                self.failing_tests_filtered.remove(test)
-            else:
-                break
-
-    def evaluateCommand(self, cmd):
-        rc = self.evaluateResult(cmd)
-        previous_build_summary = self.getProperty('build_summary', '')
-        steps_to_add = []
-
-        if SHOULD_FILTER_LOGS is True:
-            steps_to_add = [
-                GenerateS3URL(
-                    f"{self.getProperty('fullPlatform')}-{self.getProperty('archForUpload')}-{self.getProperty('configuration')}-{self.name}",
-                    extension='txt',
-                    additions=f'{self.build.number}',
-                    content_type='text/plain',
-                ), UploadFileToS3(
-                    'logs.txt',
-                    links={self.name: 'Full logs'},
-                    content_type='text/plain',
-                )
-            ]
-
-        if rc == SUCCESS or rc == WARNINGS:
-            message = 'Passed layout tests'
-            self.descriptionDone = message
-            self.build.results = SUCCESS
-            if RunWebKitTestsInStressMode.FAILURE_MSG_IN_STRESS_MODE not in previous_build_summary:
-                self.setProperty('build_summary', message)
-        elif (self.preexisting_failures_in_results_db and len(self.failing_tests_filtered) == 0):
-            message = f"Ignored pre-existing failure: {', '.join(self.preexisting_failures_in_results_db)}"
-            self.descriptionDone = message
-            self.build.results = SUCCESS
-            if RunWebKitTestsInStressMode.FAILURE_MSG_IN_STRESS_MODE not in previous_build_summary:
-                self.setProperty('build_summary', message)
-            steps_to_add += [ArchiveTestResults(), UploadTestResults(), ExtractTestResults()]
-            self.build.addStepsAfterCurrentStep(steps_to_add)
-            return WARNINGS
-        else:
-            steps_to_add += [
-                ArchiveTestResults(),
-                UploadTestResults(),
-                ExtractTestResults(),
-            ]
-        self.build.addStepsAfterCurrentStep(steps_to_add)
-        return rc
-
-
 class ReRunWebKitTests(RunWebKitTests):
     name = 're-run-layout-tests'
-    NUM_FAILURES_TO_DISPLAY = 10
+    results_db_flavor = None
+    prefix = 'second_run_'
 
     def evaluateCommand(self, cmd):
         rc = self.evaluateResult(cmd)
-        first_results_did_exceed_test_failure_limit = self.getProperty('first_results_exceed_failure_limit', False)
-        first_results_failing_tests = set(self.getProperty('first_run_failures', []))
-        second_results_did_exceed_test_failure_limit = self.getProperty('second_results_exceed_failure_limit', False)
-        second_results_failing_tests = set(self.getProperty('second_run_failures', []))
+        # Both drivers' failures, WK1 ones tagged, so a test only flakes if it changed under the same driver.
+        first_results_did_exceed_test_failure_limit = layout_tests_exceeded_failure_limit(self, 'first_results')
+        first_results_failing_tests = layout_test_failures_for_run(self, 'first_run')
+        second_results_did_exceed_test_failure_limit = layout_tests_exceeded_failure_limit(self, 'second_results')
+        second_results_failing_tests = layout_test_failures_for_run(self, 'second_run')
         # FIXME: here it can be a good idea to also use the info from second_run_flakies and first_run_flakies
         tests_that_consistently_failed = first_results_failing_tests.intersection(second_results_failing_tests)
         flaky_failures = first_results_failing_tests.union(second_results_failing_tests) - first_results_failing_tests.intersection(second_results_failing_tests)
@@ -4707,14 +5211,15 @@ class ReRunWebKitTests(RunWebKitTests):
             if RunWebKitTestsInStressMode.FAILURE_MSG_IN_STRESS_MODE not in previous_build_summary:
                 self.setProperty('build_summary', message)
             self.build.addStepsAfterCurrentStep(steps_to_add)
-        elif (self.preexisting_failures_in_results_db and len(self.failing_tests_filtered) == 0):
-            # This means all the tests which failed in this run were also failing or flaky in results database
-            message = f"Ignored pre-existing failure: {', '.join(self.preexisting_failures_in_results_db)}"
+        elif self.results_db_excused_every_failure():
+            # All tests that failed this run, under every driver, were pre-existing failures or known flaky in the results database
+            message = self.results_db_ignore_message()
             self.descriptionDone = message
             self.build.results = SUCCESS
+            self.setProperty('force_build_success', True)
             if RunWebKitTestsInStressMode.FAILURE_MSG_IN_STRESS_MODE not in previous_build_summary:
                 self.setProperty('build_summary', message)
-            steps_to_add += [ArchiveTestResults(), UploadTestResults(identifier='rerun'), ExtractTestResults(identifier='rerun')]
+            steps_to_add += [ArchiveTestResults(), UploadTestResults(identifier='rerun')]
             self.build.addStepsAfterCurrentStep(steps_to_add)
             return WARNINGS
         else:
@@ -4743,7 +5248,7 @@ class ReRunWebKitTests(RunWebKitTests):
                     ExtractTestResults(identifier='rerun'),
                     RevertAppliedChanges(),
                     CleanWorkingDirectory(),
-                    ValidateChange(verifyBugClosed=False, addURLs=False),
+                    ValidateChange(verifyPRClosed=False, addURLs=False),
                 ]
                 if self.getProperty('rebuild_without_change_on_builder', False):
                     steps_to_add.extend([DownloadBuiltProduct(suffix=SUFFIX_WITHOUT_CHANGE), ExtractBuiltProduct()])
@@ -4751,7 +5256,7 @@ class ReRunWebKitTests(RunWebKitTests):
                     steps_to_add.append(CompileWebKitWithoutChange(retry_build_on_failure=True))
 
                 steps_to_add += [
-                    ValidateChange(verifyBugClosed=False, addURLs=False),
+                    ValidateChange(verifyPRClosed=False, addURLs=False),
                     KillOldProcesses(),
                     RunWebKitTestsWithoutChange()
                 ]
@@ -4760,6 +5265,7 @@ class ReRunWebKitTests(RunWebKitTests):
 
     @defer.inlineCallbacks
     def runCommand(self, command):
+        self.run_started_at = int(time.time())
         yield shell.Test.runCommand(self, command)
 
         yield self._addToLog('json', '\n')
@@ -4767,28 +5273,52 @@ class ReRunWebKitTests(RunWebKitTests):
         logTextJson = self.log_observer_json.getStdout().rstrip()
 
         second_results = LayoutTestFailures.results_from_string(logTextJson)
-        is_main = self.getProperty('github.base.ref', DEFAULT_BRANCH) == DEFAULT_BRANCH
+        should_check_results_db = self.should_check_results_db()
 
         if second_results:
             self.setProperty('second_results_exceed_failure_limit', second_results.did_exceed_test_failure_limit)
             self.setProperty('second_run_failures', sorted(second_results.failing_tests))
-            self.setProperty('second_run_flakies', sorted(second_results.flaky_tests))
+            self.setProperty('second_run_flakies', sorted(second_results.flaky_results))
+            self.setProperty('second_run_results', second_results.results)
             if second_results.failing_tests:
                 yield self._addToLog(self.test_failures_log_name, '\n'.join(second_results.failing_tests))
 
-            if is_main and second_results.failing_tests and not second_results.did_exceed_test_failure_limit:
+            if should_check_results_db and second_results.failing_tests and not second_results.did_exceed_test_failure_limit:
                 yield self.filter_failures_using_results_db(second_results.failing_tests)
                 self.setProperty('second_run_failures_filtered', sorted(self.failing_tests_filtered))
-                self.setProperty('results-db_second_run_pre_existing', sorted(self.preexisting_failures_in_results_db))
+                self.setProperty('results-db_' + self.prefix + 'pre_existing', sorted(self.pre_existing_failures_in_results_db))
+            else:
+                self.failures_not_checked_in_results_db += second_results.failing_tests
+
+            yield self.report_to_results_db(second_results.flaky_results, flaky_type='WithinStepDirtyTree', stage='second-run')
+
+            # A test failing one of the two runs and passing the other flaked across the steps.
+            if (first_run_failures := self.getProperty('first_run_failures', None)) is not None:
+                if self.getProperty('first_results_exceed_failure_limit', False) or second_results.did_exceed_test_failure_limit:
+                    yield self._addToLog(self.results_db_log_name, 'A run exceeded the failure limit, so the two runs are not comparable\n')
+                else:
+                    unique_fails = set(first_run_failures) ^ set(second_results.failing_tests)
+                    results = self.merged_results(unique_fails, {'first-run': 'first_run_results', 'second-run': 'second_run_results'})
+                    yield self.report_to_results_db(results, flaky_type='BetweenStepsDirtyTree')
+
+        second_wk1_results = yield self.process_wk1_results('second_run', 'second_results', stage='second-run', flaky_type='WithinStepDirtyTree', check_results_db=should_check_results_db)
+        if second_wk1_results and (first_run_wk1_failures := self.getProperty('first_run_wk1_failures', None)) is not None:
+            if self.getProperty('first_results_wk1_exceed_failure_limit', False) or second_wk1_results.did_exceed_test_failure_limit:
+                yield self._addToLog(self.results_db_log_name, 'A WK1 run exceeded the failure limit, so the two WK1 runs are not comparable\n')
+            else:
+                unique_fails = set(first_run_wk1_failures) ^ set(second_wk1_results.failing_tests)
+                results = self.merged_results(unique_fails, {'first-run': 'first_run_wk1_results', 'second-run': 'second_run_wk1_results'})
+                with self.overriding_results_db_flavor('wk1'):
+                    yield self.report_to_results_db(results, flaky_type='BetweenStepsDirtyTree')
         self._parseRunWebKitTestsOutput(logText)
 
     def send_email_for_flaky_failure(self, test_name):
         try:
             builder_name = self.getProperty('buildername', '')
             worker_name = self.getProperty('workername', '')
-            test_url = '{}{}'.format(LAYOUT_TESTS_URL, test_name)
+            test_url = '{}{}'.format(LAYOUT_TESTS_URL, strip_wk1_tag(test_name))
             build_url = '{}#/builders/{}/builds/{}'.format(self.master.config.buildbotURL, self.build._builderid, self.build.number)
-            history_url = '{}?suite=layout-tests&test={}'.format(RESULTS_DB_URL, test_name)
+            history_url = '{}?suite=layout-tests&test={}'.format(RESULTS_DB_URL, strip_wk1_tag(test_name))
 
             email_subject = 'Flaky test: {}'.format(test_name)
             email_text = 'Test <a href="{}">{}</a> flaked in {}\n\nBuilder: {}'.format(test_url, test_name, build_url, builder_name)
@@ -4801,6 +5331,7 @@ class ReRunWebKitTests(RunWebKitTests):
 
 class RunWebKitTestsWithoutChange(RunWebKitTests):
     name = 'run-layout-tests-without-change'
+    results_db_flavor = None
 
     @defer.inlineCallbacks
     def run(self):
@@ -4829,13 +5360,17 @@ class RunWebKitTestsWithoutChange(RunWebKitTests):
                     content_type='text/plain',
                 )
             ]
-        steps_to_add += [ArchiveTestResults(), UploadTestResults(identifier='clean-tree'), ExtractTestResults(identifier='clean-tree'), AnalyzeLayoutTestsResults()]
+        steps_to_add += [ArchiveTestResults(), UploadTestResults(identifier='clean-tree')]
+        if rc not in (SUCCESS, WARNINGS):
+            steps_to_add.append(ExtractTestResults(identifier='clean-tree'))
+        steps_to_add.append(AnalyzeLayoutTestsResults())
         self.build.addStepsAfterCurrentStep(steps_to_add)
         self.setProperty('clean_tree_run_status', rc)
         return rc
 
     @defer.inlineCallbacks
     def runCommand(self, command):
+        self.run_started_at = int(time.time())
         yield shell.Test.runCommand(self, command)
 
         yield self._addToLog('json', '\n')
@@ -4847,9 +5382,14 @@ class RunWebKitTestsWithoutChange(RunWebKitTests):
         if clean_tree_results:
             self.setProperty('clean_tree_results_exceed_failure_limit', clean_tree_results.did_exceed_test_failure_limit)
             self.setProperty('clean_tree_run_failures', clean_tree_results.failing_tests)
-            self.setProperty('clean_tree_run_flakies', sorted(clean_tree_results.flaky_tests))
+            self.setProperty('clean_tree_run_flakies', sorted(clean_tree_results.flaky_results))
+            self.setProperty('clean_tree_run_results', clean_tree_results.results)
             if clean_tree_results.failing_tests:
                 yield self._addToLog(self.test_failures_log_name, '\n'.join(clean_tree_results.failing_tests))
+
+            yield self.report_to_results_db(clean_tree_results.flaky_results, flaky_type='WithinStepCleanTree', stage='clean-tree')
+
+        yield self.process_wk1_results('clean_tree_run', 'clean_tree_results', stage='clean-tree', flaky_type='WithinStepCleanTree', keep_results=False)
         self._parseRunWebKitTestsOutput(logText)
 
     def setLayoutTestCommand(self):
@@ -4872,12 +5412,12 @@ class RunWebKitTestsWithoutChange(RunWebKitTests):
         # it is passed as an argument on the command-line)
         # The flag '--skip-failing-tests' that is passed by default (in combination with '--skipped=always')
         # avoids running tests marked as failing on the Expectation files even when those are passed as arguments.
-        first_results_did_exceed_test_failure_limit = self.getProperty('first_results_exceed_failure_limit', False)
-        second_results_did_exceed_test_failure_limit = self.getProperty('second_results_exceed_failure_limit', False)
-        if not first_results_did_exceed_test_failure_limit and not second_results_did_exceed_test_failure_limit:
-            first_results_failing_tests = set(self.getProperty('first_run_failures', set()))
-            second_results_failing_tests = set(self.getProperty('second_run_failures', set()))
-            list_failed_tests_with_change = sorted(first_results_failing_tests.union(second_results_failing_tests))
+        # On a queue running both drivers, a test failing under either one is passed, and runs under both.
+        if not layout_tests_exceeded_failure_limit(self, 'first_results') and not layout_tests_exceeded_failure_limit(self, 'second_results'):
+            # Skip tests that results-db already flagged as pre-existing (use the filtered lists); the
+            # analysis step ignores them anyways, so re-running them on the clean tree is wasted work.
+            failed_tests_with_change = layout_test_failures_with_change(self, use_filtered=True)
+            list_failed_tests_with_change = sorted({strip_wk1_tag(test) for test in failed_tests_with_change})
             if list_failed_tests_with_change:
                 positional_test_paths = self.positional_test_paths_from_additional_arguments()
                 if positional_test_paths:
@@ -4902,11 +5442,48 @@ class RunWebKitTestsWithoutChange(RunWebKitTests):
         return positional_test_paths
 
 
-class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin):
+class SiteIsolationResultsDBMixin(object):
+    # Precedes ReRunWebKitTests in the MRO so a rerun keeps this flavor instead of inheriting None.
+    results_db_flavor = 'site-isolation'
+
+
+class RunWebKitTestsEWSSiteIsolation(SiteIsolationResultsDBMixin, RunWebKitTests):
+    name = 'layout-tests-site-isolation'
+
+    def rerun_step(self):
+        return ReRunWebKitTestsEWSSiteIsolation()
+
+
+class ReRunWebKitTestsEWSSiteIsolation(SiteIsolationResultsDBMixin, ReRunWebKitTests):
+    name = 're-run-layout-tests-site-isolation'
+
+
+class AnalyzeLayoutTestsResults(ResultsDBReportMixin, buildstep.BuildStep, AddToLogMixin, GitHubMixin):
     name = 'analyze-layout-tests-results'
+    suite = 'layout-tests'
+    MAX_FAILURES_TO_CHECK_RESULTS_DB = RunWebKitTests.MAX_FAILURES_TO_CHECK_RESULTS_DB
     description = ['analyze-layout-test-results']
     descriptionDone = ['analyze-layout-tests-results']
-    NUM_FAILURES_TO_DISPLAY = 10
+
+    def send_email_for_infrastructure_issue(self, infrastructure_issue_text):
+        try:
+            builder_name = self.getProperty('buildername', '')
+            worker_name = self.getProperty('workername', '')
+            pr_number = self.getProperty('github.number')
+            sha = self.getProperty('github.head.sha', '')[:HASH_LENGTH_TO_DISPLAY]
+            owners = self.getProperty('owners', [])
+            author = owners[0] if owners else '?'
+            build_url = '{}#/builders/{}/builds/{}'.format(self.master.config.buildbotURL, self.build._builderid, self.build.number)
+            email_subject = f'Infrastructure issue at {builder_name}'
+            email_text = f'The following infrastructure issue happened at:\n\n'
+            email_text += f'    - Build : <a href="{build_url}">{build_url}</a>\n'
+            email_text += f'    - Builder : {builder_name}\n'
+            email_text += f'    - Worker : {worker_name}\n'
+            email_text += f'    - PR: {pr_number}, Hash: {sha}, By: {author}\n'
+            email_text += f'    - Issue: {infrastructure_issue_text}\n'
+            send_email_to_bot_watchers(email_subject, email_text, builder_name, f'infrastructure-{builder_name}')
+        except Exception as e:
+            print(f'Error in sending email for infrastructure issue: {e}')
 
     @defer.inlineCallbacks
     def report_failure(self, new_failures=None, exceed_failure_limit=False, failure_message=''):
@@ -4914,9 +5491,23 @@ class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin)
         if not new_failures:
             message = 'Found unexpected failure with change' if not failure_message else failure_message
         else:
+            wk2_new_failures, wk1_new_failures = split_wk1_tagged_tests(new_failures)
+            self.setProperty('new_failures_introduced_by_change', sorted(wk2_new_failures))
+            if wk1_new_failures:
+                self.setProperty('new_wk1_failures_introduced_by_change', sorted(wk1_new_failures))
+            runs = {
+                'first-run': 'first_run_results',
+                'second-run': 'second_run_results',
+                'redtree-with-change': 'with_change_repeat_results',
+            }
+            yield self.report_to_results_db(self.merged_results(wk2_new_failures, runs))
+            if wk1_new_failures:
+                with self.overriding_results_db_flavor('wk1'):
+                    yield self.report_to_results_db(self.merged_results(wk1_new_failures, {'first-run': 'first_run_wk1_results', 'second-run': 'second_run_wk1_results'}))
+
             pluralSuffix = 's' if len(new_failures) > 1 else ''
             if exceed_failure_limit:
-                message = 'Failure limit exceed. At least found'
+                message = 'Failure limit exceeded. Found at least'
             else:
                 message = 'Found'
             new_failures_string = ' '.join(sorted(new_failures)[:self.NUM_FAILURES_TO_DISPLAY])
@@ -4927,14 +5518,10 @@ class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin)
         self.descriptionDone = message
         self.setProperty('build_finish_summary', message)
 
-        if self.getProperty('buildername', '').lower() == 'commit-queue':
-            self.setProperty('comment_text', message)
-            self.build.addStepsAfterCurrentStep([LeaveComment(), SetCommitQueueMinusFlagOnPatch()])
-        else:
-            self.build.addStepsAfterCurrentStep([SetCommitQueueMinusFlagOnPatch(), BlockPullRequest()])
+        self.build.addStepsAfterCurrentStep([BlockPullRequest()])
         defer.returnValue(FAILURE)
 
-    def report_pre_existing_failures(self, clean_tree_failures, flaky_failures):
+    def report_pre_existing_failures(self, clean_tree_failures, flaky_failures, clean_tree_flaky_failures=None):
         self.build.results = SUCCESS
         self.descriptionDone = 'Passed layout tests'
         previous_build_summary = self.getProperty('build_summary', '')
@@ -4957,6 +5544,15 @@ class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin)
             for flaky_failure in list(flaky_failures)[:self.NUM_FAILURES_TO_DISPLAY]:
                 self.send_email_for_flaky_failure(flaky_failure)
 
+        if clean_tree_flaky_failures:
+            clean_tree_flaky_failures_string = ', '.join(sorted(clean_tree_flaky_failures)[:self.NUM_FAILURES_TO_DISPLAY])
+            pluralSuffix = 's' if len(clean_tree_flaky_failures) > 1 else ''
+            message += f' Found test{pluralSuffix} flaky on the clean tree: {clean_tree_flaky_failures_string}'
+            if len(clean_tree_flaky_failures) > self.NUM_FAILURES_TO_DISPLAY:
+                message += ' ...'
+            for clean_tree_flaky_failure in list(clean_tree_flaky_failures)[:self.NUM_FAILURES_TO_DISPLAY]:
+                self.send_email_for_flaky_failure(clean_tree_flaky_failure, step_str=RunWebKitTestsWithoutChange.name)
+
         if RunWebKitTestsInStressMode.FAILURE_MSG_IN_STRESS_MODE not in previous_build_summary:
             self.setProperty('build_summary', message)
         return SUCCESS
@@ -4974,7 +5570,6 @@ class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin)
                 schedulerNames=triggered_by,
                 include_revision=False,
                 triggers=[schduler_for_current_queue],
-                patch=bool(self.getProperty('patch_id')),
                 pull_request=bool(self.getProperty('github.number')),
             )])
             self.setProperty('build_summary', message)
@@ -4986,13 +5581,29 @@ class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin)
     def _results_failed_different_tests(self, first_results_failing_tests, second_results_failing_tests):
         return first_results_failing_tests != second_results_failing_tests
 
+    def _clean_tree_flakes_matching_failures(self, tests):
+        clean_tree_flakies = set(self.getProperty('clean_tree_run_flakies', None) or [])
+        clean_tree_results = self.getProperty('clean_tree_run_results', None) or {}
+        candidates = {test for test in tests if test in clean_tree_flakies and test in clean_tree_results}
+        results_with_change = self.merged_results(candidates, {'first-run': 'first_run_results', 'second-run': 'second_run_results'})
+
+        def failure_types(result):
+            return set((result or {}).get('actual', '').split()) - {'PASS'}
+
+        excused = set()
+        for test in candidates:
+            types_with_change = failure_types(results_with_change.get(test))
+            if types_with_change and types_with_change <= failure_types(clean_tree_results[test]):
+                excused.add(test)
+        return excused
+
     def send_email_for_flaky_failure(self, test_name, step_str=None):
         try:
             builder_name = self.getProperty('buildername', '')
             worker_name = self.getProperty('workername', '')
-            test_url = '{}{}'.format(LAYOUT_TESTS_URL, test_name)
+            test_url = '{}{}'.format(LAYOUT_TESTS_URL, strip_wk1_tag(test_name))
             build_url = '{}#/builders/{}/builds/{}'.format(self.master.config.buildbotURL, self.build._builderid, self.build.number)
-            history_url = '{}?suite=layout-tests&test={}'.format(RESULTS_DB_URL, test_name)
+            history_url = '{}?suite=layout-tests&test={}'.format(RESULTS_DB_URL, strip_wk1_tag(test_name))
 
             email_subject = 'Flaky test: {}'.format(test_name)
             email_text = 'Flaky test: <a href="{}">{}</a>\n\nBuild: {}\n\nBuilder: {}\n\nWorker: {}\n\nHistory: {}'.format(test_url, test_name, build_url, builder_name, worker_name, history_url)
@@ -5006,9 +5617,9 @@ class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin)
         try:
             builder_name = self.getProperty('buildername', '')
             worker_name = self.getProperty('workername', '')
-            test_url = '{}{}'.format(LAYOUT_TESTS_URL, test_name)
+            test_url = '{}{}'.format(LAYOUT_TESTS_URL, strip_wk1_tag(test_name))
             build_url = '{}#/builders/{}/builds/{}'.format(self.master.config.buildbotURL, self.build._builderid, self.build.number)
-            history_url = '{}?suite=layout-tests&test={}'.format(RESULTS_DB_URL, test_name)
+            history_url = '{}?suite=layout-tests&test={}'.format(RESULTS_DB_URL, strip_wk1_tag(test_name))
 
             email_subject = 'Pre-existing test failure: {}'.format(test_name)
             email_text = 'Test <a href="{}">{}</a> failed on clean tree run in {}.\n\nBuilder: {}\n\nWorker: {}\n\nHistory: {}'.format(test_url, test_name, build_url, builder_name, worker_name, history_url)
@@ -5019,59 +5630,42 @@ class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin)
     @defer.inlineCallbacks
     def send_email_for_new_test_failures(self, test_names, exceed_failure_limit=False):
         try:
-            patch_id = self.getProperty('patch_id', '')
             pr_number = self.getProperty('github.number', '')
             sha = self.getProperty('github.head.sha', '')[:HASH_LENGTH_TO_DISPLAY]
 
-            if patch_id:
-                should_send_email = yield self.should_send_email_for_patch(patch_id)
-                if not should_send_email:
-                    return
             if pr_number:
                 should_send_email = yield self.should_send_email_for_pr(pr_number, self.getProperty('repository'))
                 if not should_send_email:
                     return
-            if not patch_id and not (pr_number and sha):
+            if not (pr_number and sha):
                 yield self._addToLog('stderr', 'Unrecognized change type')
                 return
 
-            change_string = None
-            change_author = None
-            if patch_id:
-                change_author = self.getProperty('patch_author', '')
-                change_string = 'Patch {}'.format(patch_id)
-            elif pr_number and sha:
-                change_string = 'Hash {}'.format(sha)
-                change_author, errors = yield GitHub.email_for_owners(self.getProperty('owners', []))
-                for error in errors:
-                    yield self._addToLog('stdio', error)
+            change_string = 'Hash {}'.format(sha)
+            change_author, errors = yield GitHub.email_for_owners(self.getProperty('owners', []))
+            for error in errors:
+                yield self._addToLog('stdio', error)
 
             if not change_author:
                 yield self._addToLog('stderr', 'Unable to determine email address for {} from metadata/contributors.json. Skipping sending email.'.format(self.getProperty('owners', [])))
                 return
 
             builder_name = self.getProperty('buildername', '')
-            bug_id = self.getProperty('bug_id', '') or pr_number
-            title = self.getProperty('bug_title', '') or self.getProperty('github.title', '')
+            title = self.getProperty('github.title', '')
             worker_name = self.getProperty('workername', '')
-            patch_author = self.getProperty('patch_author', '')
             build_url = '{}#/builders/{}/builds/{}'.format(self.master.config.buildbotURL, self.build._builderid, self.build.number)
             test_names_string = ''
             for test_name in sorted(test_names):
-                test_url = '{}{}'.format(LAYOUT_TESTS_URL, test_name)
-                history_url = '{}?suite=layout-tests&test={}'.format(RESULTS_DB_URL, test_name)
+                test_url = '{}{}'.format(LAYOUT_TESTS_URL, strip_wk1_tag(test_name))
+                history_url = '{}?suite=layout-tests&test={}'.format(RESULTS_DB_URL, strip_wk1_tag(test_name))
                 test_names_string += '\n- <a href="{}">{}</a> (<a href="{}">test history</a>)'.format(test_url, test_name, history_url)
 
             pluralSuffix = 's' if len(test_names) > 1 else ''
             email_subject = 'Layout test failure for {}: {}'.format(change_string, title)
             email_text = 'EWS has detected layout test failure{} on {}'.format(pluralSuffix, builder_name)
-            if patch_id:
-                email_text += ' while testing <a href="{}">{}</a>'.format(Bugzilla.patch_url(patch_id), change_string)
-                email_text += ' for <a href="{}">Bug {}</a>.'.format(Bugzilla.bug_url(bug_id), bug_id)
-            else:
-                repository = self.getProperty('repository')
-                email_text += ' while testing <a href="{}">{}</a>'.format(GitHub.commit_url(sha, repository), change_string)
-                email_text += ' for <a href="{}">PR #{}</a>.'.format(GitHub.pr_url(pr_number, repository), pr_number)
+            repository = self.getProperty('repository')
+            email_text += ' while testing <a href="{}">{}</a>'.format(GitHub.commit_url(sha, repository), change_string)
+            email_text += ' for <a href="{}">PR #{}</a>.'.format(GitHub.pr_url(pr_number, repository), pr_number)
             email_text += '\n\nFull details are available at: {}\n\nChange author: {}'.format(build_url, change_author)
 
             if exceed_failure_limit:
@@ -5079,7 +5673,7 @@ class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin)
             email_text += '\n\nLayout test failure{}:\n{}'.format(pluralSuffix, test_names_string)
             email_text += '\n\nTo unsubscribe from these notifications or to provide any feedback please email aakash_jain@apple.com'
             yield self._addToLog('stdio', 'Sending email notification to {}'.format(change_author))
-            send_email_to_patch_author(change_author, email_subject, email_text, patch_id or self.getProperty('github.head.sha', ''))
+            send_email_to_change_author(change_author, email_subject, email_text, self.getProperty('github.head.sha', ''))
         except Exception as e:
             print('Error in sending email for new layout test failures: {}'.format(e))
 
@@ -5089,15 +5683,30 @@ class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin)
 
     @defer.inlineCallbacks
     def run(self):
-        first_results_did_exceed_test_failure_limit = self.getProperty('first_results_exceed_failure_limit')
-        first_results_failing_tests = set(self.getProperty('first_run_failures', []))
-        second_results_did_exceed_test_failure_limit = self.getProperty('second_results_exceed_failure_limit')
-        second_results_failing_tests = set(self.getProperty('second_run_failures', []))
-        clean_tree_results_did_exceed_test_failure_limit = self.getProperty('clean_tree_results_exceed_failure_limit')
-        clean_tree_results_failing_tests = set(self.getProperty('clean_tree_run_failures', []))
-        flaky_failures = first_results_failing_tests.union(second_results_failing_tests) - first_results_failing_tests.intersection(second_results_failing_tests)
-        num_flaky_failures = len(flaky_failures)
-        flaky_failures_string = ', '.join(sorted(flaky_failures)[:self.NUM_FAILURES_TO_DISPLAY])
+        analyze_wk1_failures = True
+        if self.getProperty('clean_tree_run_wk1_failures', None) is None:
+            # The WK1 failures the analysis would otherwise blame: results-db already excused the rest,
+            # so the clean tree had no reason to run them.
+            wk1_failures_to_analyze = split_wk1_tagged_tests(layout_test_failures_with_change(self, use_filtered=True))[1]
+            if wk1_failures_to_analyze:
+                # Without WK1 results from the clean tree, nothing can tell a new WK1 failure from a
+                # pre-existing one, so leave them out rather than blame all of them on the change.
+                analyze_wk1_failures = False
+                message = f"The clean tree run produced no WK1 results, so these WK1 failures are left out of the analysis instead of being blamed on the change: {', '.join(sorted(wk1_failures_to_analyze))}\n"
+                if not split_wk1_tagged_tests(layout_test_failures_with_change(self))[0]:
+                    message += 'No other test failed with the change, so the runs with the change are handled as if they had reported no failing tests.\n'
+                yield self._addToLog('stdio', message)
+
+        def failures_for_run(run, use_filtered=False):
+            failures = layout_test_failures_for_run(self, run, use_filtered=use_filtered)
+            return failures if analyze_wk1_failures else split_wk1_tagged_tests(failures)[0]
+
+        first_results_did_exceed_test_failure_limit = layout_tests_exceeded_failure_limit(self, 'first_results')
+        first_results_failing_tests = failures_for_run('first_run')
+        second_results_did_exceed_test_failure_limit = layout_tests_exceeded_failure_limit(self, 'second_results')
+        second_results_failing_tests = failures_for_run('second_run')
+        clean_tree_results_did_exceed_test_failure_limit = layout_tests_exceeded_failure_limit(self, 'clean_tree_results')
+        clean_tree_results_failing_tests = layout_test_failures_for_run(self, 'clean_tree_run')
 
         if (not first_results_failing_tests) and (not second_results_failing_tests):
             # If we've made it here, then layout-tests and re-run-layout-tests failed, which means
@@ -5106,8 +5715,10 @@ class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin)
             if clean_tree_run_status in [SUCCESS, WARNINGS]:
                 rc = yield self.report_failure(set())
                 return defer.returnValue(rc)
-            self.send_email_for_infrastructure_issue('Both first and second layout-test runs with patch generated no list of results but exited with error, and the clean_tree without change retry also failed.')
-            if (self.getProperty('first_run_flakies', False) or self.getProperty('second_run_flakies', False)) and self.getProperty('clean_tree_run_flakies', False):
+            self.send_email_for_infrastructure_issue('Both first and second layout-test runs with change generated no list of results but exited with error, and the clean_tree without change retry also failed.')
+            flakies_with_change = any(self.getProperty(name, False) for name in ('first_run_flakies', 'second_run_flakies', 'first_run_wk1_flakies', 'second_run_wk1_flakies'))
+            flakies_on_clean_tree = self.getProperty('clean_tree_run_flakies', False) or self.getProperty('clean_tree_run_wk1_flakies', False)
+            if flakies_with_change and flakies_on_clean_tree:
                 self.build.results = SUCCESS
                 message = 'Passed layout tests with flaky tests'
                 self.descriptionDone = message
@@ -5115,34 +5726,32 @@ class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin)
                 return defer.returnValue(SUCCESS)
             return defer.returnValue(self.retry_build('Unexpected infrastructure issue, retrying build'))
 
-        if first_results_did_exceed_test_failure_limit and second_results_did_exceed_test_failure_limit:
-            if (len(first_results_failing_tests) - len(clean_tree_results_failing_tests)) <= 5:
-                # If we've made it here, then many tests are failing with the patch applied, but
-                # if the clean tree is also failing many tests, even if it's not quite as many,
-                # then we can't be certain that the discrepancy isn't due to flakiness, and hence we must defer judgement.
-                return defer.returnValue(self.retry_build())
-            rc = yield self.report_failure(first_results_failing_tests)
-            return defer.returnValue(rc)
+        # Ignore failures results-db already flagged as pre-existing (use the filtered lists) so a
+        # pre-existing flaky test is not blamed on the change. Done after the empty-check above, which
+        # must use the raw lists to detect the infrastructure 'no results' case.
+        first_results_failing_tests = failures_for_run('first_run', use_filtered=True)
+        second_results_failing_tests = failures_for_run('second_run', use_filtered=True)
+        flaky_failures = first_results_failing_tests.union(second_results_failing_tests) - first_results_failing_tests.intersection(second_results_failing_tests)
+        num_flaky_failures = len(flaky_failures)
+        flaky_failures_string = ', '.join(sorted(flaky_failures)[:self.NUM_FAILURES_TO_DISPLAY])
 
-        if second_results_did_exceed_test_failure_limit:
+        # An early-exit run doesn't retry its failures, so blame only what failed in both runs and was clean without the change.
+        if first_results_did_exceed_test_failure_limit or second_results_did_exceed_test_failure_limit:
             if clean_tree_results_did_exceed_test_failure_limit:
                 return defer.returnValue(self.retry_build())
-            failures_introduced_by_patch = first_results_failing_tests - clean_tree_results_failing_tests
-            if failures_introduced_by_patch:
-                rc = yield self.report_failure(failures_introduced_by_patch)
+            clean_tree_results_flaky_tests = set(self.getProperty('clean_tree_run_flakies', []))
+            failures_introduced_by_change = first_results_failing_tests.intersection(second_results_failing_tests) - clean_tree_results_failing_tests - clean_tree_results_flaky_tests
+            # Completed runs already consulted the results database.
+            both_runs_exceeded_failure_limit = first_results_did_exceed_test_failure_limit and second_results_did_exceed_test_failure_limit
+            if failures_introduced_by_change and both_runs_exceeded_failure_limit and self.should_check_results_db():
+                yield self.filter_failures_using_results_db(sorted(failures_introduced_by_change))
+                failures_introduced_by_change = set(self.failing_tests_filtered)
+            if failures_introduced_by_change:
+                rc = yield self.report_failure(failures_introduced_by_change, exceed_failure_limit=both_runs_exceeded_failure_limit)
                 return defer.returnValue(rc)
             return defer.returnValue(self.retry_build())
 
-        if first_results_did_exceed_test_failure_limit:
-            if clean_tree_results_did_exceed_test_failure_limit:
-                return defer.returnValue(self.retry_build())
-            failures_introduced_by_patch = second_results_failing_tests - clean_tree_results_failing_tests
-            if failures_introduced_by_patch:
-                rc = yield self.report_failure(failures_introduced_by_patch)
-                return defer.returnValue(rc)
-            return defer.returnValue(self.retry_build())
-
-        # FIXME: Here it could be a good idea to also use the info of results.flaky_tests from the runs
+        # FIXME: Here it could be a good idea to also use the info of results.flaky_results from the runs
         if self._results_failed_different_tests(first_results_failing_tests, second_results_failing_tests):
             tests_that_only_failed_first = first_results_failing_tests.difference(second_results_failing_tests)
             self._report_flaky_tests(tests_that_only_failed_first)
@@ -5151,36 +5760,43 @@ class AnalyzeLayoutTestsResults(buildstep.BuildStep, BugzillaMixin, GitHubMixin)
             self._report_flaky_tests(tests_that_only_failed_second)
 
             tests_that_consistently_failed = first_results_failing_tests.intersection(second_results_failing_tests)
+            clean_tree_flaky_failures = set()
             if tests_that_consistently_failed:
                 if clean_tree_results_did_exceed_test_failure_limit:
                     return defer.returnValue(self.retry_build())
-                failures_introduced_by_patch = tests_that_consistently_failed - clean_tree_results_failing_tests
-                if failures_introduced_by_patch:
-                    rc = yield self.report_failure(failures_introduced_by_patch)
+                failures_introduced_by_change = tests_that_consistently_failed - clean_tree_results_failing_tests
+                clean_tree_flaky_failures = self._clean_tree_flakes_matching_failures(failures_introduced_by_change)
+                failures_introduced_by_change -= clean_tree_flaky_failures
+                if failures_introduced_by_change:
+                    rc = yield self.report_failure(failures_introduced_by_change)
                     return defer.returnValue(rc)
             elif num_flaky_failures > 10:
                 rc = yield self.report_failure(failure_message=f'Too many flaky failures: {flaky_failures_string}')
                 return defer.returnValue(rc)
 
             # At this point we know that at least one test flaked, but no consistent failures
-            # were introduced. This is a bit of a grey-zone. It's possible that the patch introduced some flakiness.
+            # were introduced. This is a bit of a grey-zone. It's possible that the change introduced some flakiness.
             # We still mark the build as SUCCESS.
-            return defer.returnValue(self.report_pre_existing_failures(clean_tree_results_failing_tests, flaky_failures))
+            return defer.returnValue(self.report_pre_existing_failures(clean_tree_results_failing_tests, flaky_failures, clean_tree_flaky_failures))
 
         if clean_tree_results_did_exceed_test_failure_limit:
             return defer.returnValue(self.retry_build())
-        failures_introduced_by_patch = first_results_failing_tests - clean_tree_results_failing_tests
-        if failures_introduced_by_patch:
-            rc = yield self.report_failure(failures_introduced_by_patch)
+        failures_introduced_by_change = first_results_failing_tests - clean_tree_results_failing_tests
+        clean_tree_flaky_failures = self._clean_tree_flakes_matching_failures(failures_introduced_by_change)
+        failures_introduced_by_change -= clean_tree_flaky_failures
+        if failures_introduced_by_change:
+            rc = yield self.report_failure(failures_introduced_by_change)
             return defer.returnValue(rc)
 
         # At this point, we know that the first and second runs had the exact same failures,
-        # and that those failures are all present on the clean tree, so we can say with certainty
-        # that the patch is good.
-        return defer.returnValue(self.report_pre_existing_failures(clean_tree_results_failing_tests, flaky_failures))
+        # and that those failures are all present on the clean tree (or flaked there the same way),
+        # so we consider the change good.
+        return defer.returnValue(self.report_pre_existing_failures(clean_tree_results_failing_tests, flaky_failures, clean_tree_flaky_failures))
 
 
 class RunWebKit1Tests(RunWebKitTests):
+    results_db_flavor = 'wk1'
+
     @defer.inlineCallbacks
     def run(self):
         self.layout_test_driver = 'DumpRenderTree'
@@ -5188,9 +5804,15 @@ class RunWebKit1Tests(RunWebKitTests):
         defer.returnValue(rc)
 
 
+def results_db_pre_existing_failures(step):
+    # A test the results database reports as failing on the base commit would most likely fail without
+    # the change too, so repeating it with and without the change would only reach that verdict after a rebuild.
+    return set(step.getProperty('results-db_first_run_pre_existing', None) or [])
+
+
 # This is a specialized class designed to cope with a tree that is not always green.
 # It tries hard to avoid reporting any false positive, so it will only report new
-# consistent failures (fail always with the patch and pass always without it).
+# consistent failures (fail always with the change and pass always without it).
 class RunWebKitTestsRedTree(RunWebKitTests):
     EXIT_AFTER_FAILURES = 500
 
@@ -5204,7 +5826,8 @@ class RunWebKitTestsRedTree(RunWebKitTests):
         return False
 
     def evaluateCommand(self, cmd):
-        first_results_failing_tests = set(self.getProperty('first_run_failures', []))
+        first_run_failures = set(self.getProperty('first_run_failures', []))
+        first_results_failing_tests = first_run_failures - results_db_pre_existing_failures(self)
         first_results_flaky_tests = set(self.getProperty('first_run_flakies', []))
         platform = self.getProperty('platform')
         rc = self.evaluateResult(cmd)
@@ -5223,21 +5846,39 @@ class RunWebKitTestsRedTree(RunWebKitTests):
                     content_type='text/plain',
                 )
             ]
-        steps_to_add += [ArchiveTestResults(), UploadTestResults(), ExtractTestResults()]
         if first_results_failing_tests:
-            steps_to_add.extend([ValidateChange(verifyBugClosed=False, addURLs=False), KillOldProcesses(), RunWebKitTestsRepeatFailuresRedTree()])
+            steps_to_add.extend([
+                ArchiveTestResults(),
+                UploadTestResults(),
+                ExtractTestResults(),
+                ValidateChange(verifyPRClosed=False, addURLs=False),
+                KillOldProcesses(),
+                RunWebKitTestsRepeatFailuresRedTree(),
+            ])
         elif first_results_flaky_tests:
-            steps_to_add.append(AnalyzeLayoutTestsResultsRedTree())
+            steps_to_add.extend([ArchiveTestResults(), UploadTestResults(), AnalyzeLayoutTestsResultsRedTree()])
+        elif first_run_failures:
+            # Every failure is one the results database reports as failing on main.
+            steps_to_add.extend([ArchiveTestResults(), UploadTestResults()])
+            rc = WARNINGS
+            message = self.results_db_ignore_message()
+            self.descriptionDone = message
+            self.build.results = SUCCESS
+            self.setProperty('force_build_success', True)
+            if RunWebKitTestsInStressMode.FAILURE_MSG_IN_STRESS_MODE not in self.getProperty('build_summary', ''):
+                self.setProperty('build_summary', message)
         elif rc == SUCCESS or rc == WARNINGS:
             steps_to_add = None
             message = 'Passed layout tests'
             self.descriptionDone = message
             self.build.results = SUCCESS
-            self.setProperty('build_summary', message)
+            if RunWebKitTestsInStressMode.FAILURE_MSG_IN_STRESS_MODE not in self.getProperty('build_summary', ''):
+                self.setProperty('build_summary', message)
         else:
             # We have a failure return code but not a list of failed or flaky tests, so we can't run the repeat steps.
-            # If we are on the last retry then run the whole layout tests without patch.
+            # If we are on the last retry then run the whole layout tests without change.
             # If not, then go to analyze-layout-tests-results where we will retry everything hoping this was a random failure.
+            steps_to_add.extend([ArchiveTestResults(), UploadTestResults(), ExtractTestResults()])
             retry_count = int(self.getProperty('retry_count', 0))
             if retry_count < AnalyzeLayoutTestsResultsRedTree.MAX_RETRY:
                 steps_to_add.append(AnalyzeLayoutTestsResultsRedTree())
@@ -5249,7 +5890,7 @@ class RunWebKitTestsRedTree(RunWebKitTests):
                     steps_to_add.append(InstallGtkDependencies())
                 steps_to_add.extend([
                     CompileWebKitWithoutChange(retry_build_on_failure=True),
-                    ValidateChange(verifyBugClosed=False, addURLs=False),
+                    ValidateChange(verifyPRClosed=False, addURLs=False),
                     RunWebKitTestsWithoutChangeRedTree(),
                 ])
         if steps_to_add:
@@ -5270,7 +5911,7 @@ class RunWebKitTestsRepeatFailuresRedTree(RunWebKitTestsRedTree):
         super().setLayoutTestCommand()
         # On the repeat steps we don't enable coredump generation (makes the run much slower if there are crashes)
         self.command = [arg for arg in self.command if arg != '--enable-core-dumps-nolimit']
-        first_results_failing_tests = set(self.getProperty('first_run_failures', []))
+        first_results_failing_tests = set(self.getProperty('first_run_failures', [])) - results_db_pre_existing_failures(self)
         self.command += ['--fully-parallel', '--repeat-each=%s' % self.NUM_REPEATS_PER_TEST] + sorted(first_results_failing_tests)
 
     def evaluateCommand(self, cmd):
@@ -5296,10 +5937,12 @@ class RunWebKitTestsRepeatFailuresRedTree(RunWebKitTestsRedTree):
                     content_type='text/plain',
                 )
             ]
-        steps_to_add += [ArchiveTestResults(), UploadTestResults(identifier='repeat-failures'), ExtractTestResults(identifier='repeat-failures')]
         if with_change_repeat_failures_results_nonflaky_failures or with_change_repeat_failures_timedout:
             steps_to_add.extend([
-                ValidateChange(verifyBugClosed=False, addURLs=False),
+                ArchiveTestResults(),
+                UploadTestResults(identifier='repeat-failures'),
+                ExtractTestResults(identifier='repeat-failures'),
+                ValidateChange(verifyPRClosed=False, addURLs=False),
                 KillOldProcesses(),
                 RevertAppliedChanges(),
                 CleanWorkingDirectory(),
@@ -5310,10 +5953,13 @@ class RunWebKitTestsRepeatFailuresRedTree(RunWebKitTestsRedTree):
                 steps_to_add.append(InstallGtkDependencies())
             steps_to_add.extend([
                 CompileWebKitWithoutChange(retry_build_on_failure=True),
-                ValidateChange(verifyBugClosed=False, addURLs=False),
+                ValidateChange(verifyPRClosed=False, addURLs=False),
                 RunWebKitTestsRepeatFailuresWithoutChangeRedTree(),
             ])
         else:
+            steps_to_add.extend([ArchiveTestResults(), UploadTestResults(identifier='repeat-failures')])
+            if rc not in (SUCCESS, WARNINGS):
+                steps_to_add.append(ExtractTestResults(identifier='repeat-failures'))
             steps_to_add.append(AnalyzeLayoutTestsResultsRedTree())
         if steps_to_add:
             self.build.addStepsAfterCurrentStep(steps_to_add)
@@ -5321,6 +5967,7 @@ class RunWebKitTestsRepeatFailuresRedTree(RunWebKitTestsRedTree):
 
     @defer.inlineCallbacks
     def runCommand(self, command):
+        self.run_started_at = int(time.time())
         yield shell.Test.runCommand(self, command)
         yield self._addToLog('json', '\n')
         logText = self.log_observer.getStdout() + self.log_observer.getStderr()
@@ -5329,9 +5976,15 @@ class RunWebKitTestsRepeatFailuresRedTree(RunWebKitTestsRedTree):
         if with_change_repeat_failures_results:
             self.setProperty('with_change_repeat_failures_results_exceed_failure_limit', with_change_repeat_failures_results.did_exceed_test_failure_limit)
             self.setProperty('with_change_repeat_failures_results_nonflaky_failures', sorted(with_change_repeat_failures_results.failing_tests))
-            self.setProperty('with_change_repeat_failures_results_flakies', sorted(with_change_repeat_failures_results.flaky_tests))
+            self.setProperty('with_change_repeat_failures_results_flakies', sorted(with_change_repeat_failures_results.flaky_results))
+            self.setProperty('with_change_repeat_results', with_change_repeat_failures_results.results)
             if with_change_repeat_failures_results.failing_tests:
                 yield self._addToLog(self.test_failures_log_name, '\n'.join(with_change_repeat_failures_results.failing_tests))
+
+            yield self.report_to_results_db(
+                with_change_repeat_failures_results.flaky_results,
+                flaky_type='WithinStepDirtyTree', stage='redtree-with-change',
+            )
         command_timedout = self._did_command_timed_out(self.log_observer.getHeaders())
         self.setProperty('with_change_repeat_failures_timedout', command_timedout)
         self._parseRunWebKitTestsOutput(logText)
@@ -5357,7 +6010,7 @@ class RunWebKitTestsRepeatFailuresWithoutChangeRedTree(RunWebKitTestsRedTree):
         # On the repeat steps we don't enable coredump generation (makes the run much slower if there are crashes)
         self.command = [arg for arg in self.command if arg != '--enable-core-dumps-nolimit']
         with_change_nonflaky_failures = set(self.getProperty('with_change_repeat_failures_results_nonflaky_failures', []))
-        first_run_failures = set(self.getProperty('first_run_failures', []))
+        first_run_failures = set(self.getProperty('first_run_failures', [])) - results_db_pre_existing_failures(self)
         with_change_repeat_failures_timedout = self.getProperty('with_change_repeat_failures_timedout', False)
         failures_to_repeat = first_run_failures if with_change_repeat_failures_timedout else with_change_nonflaky_failures
         # Pass '--skipped=always' to ensure that any test passed via command line arguments
@@ -5384,12 +6037,16 @@ class RunWebKitTestsRepeatFailuresWithoutChangeRedTree(RunWebKitTestsRedTree):
                     content_type='text/plain',
                 )
             ]
-        steps_to_add += [ArchiveTestResults(), UploadTestResults(identifier='repeat-failures-without-change'), ExtractTestResults(identifier='repeat-failures-without-change'), AnalyzeLayoutTestsResultsRedTree()]
+        steps_to_add += [ArchiveTestResults(), UploadTestResults(identifier='repeat-failures-without-change')]
+        if rc not in (SUCCESS, WARNINGS):
+            steps_to_add.append(ExtractTestResults(identifier='repeat-failures-without-change'))
+        steps_to_add.append(AnalyzeLayoutTestsResultsRedTree())
         self.build.addStepsAfterCurrentStep(steps_to_add)
         return rc
 
     @defer.inlineCallbacks
     def runCommand(self, command):
+        self.run_started_at = int(time.time())
         yield shell.Test.runCommand(self, command)
         yield self._addToLog('json', '\n')
         logText = self.log_observer.getStdout() + self.log_observer.getStderr()
@@ -5398,9 +6055,14 @@ class RunWebKitTestsRepeatFailuresWithoutChangeRedTree(RunWebKitTestsRedTree):
         if without_change_repeat_failures_results:
             self.setProperty('without_change_repeat_failures_results_exceed_failure_limit', without_change_repeat_failures_results.did_exceed_test_failure_limit)
             self.setProperty('without_change_repeat_failures_results_nonflaky_failures', sorted(without_change_repeat_failures_results.failing_tests))
-            self.setProperty('without_change_repeat_failures_results_flakies', sorted(without_change_repeat_failures_results.flaky_tests))
+            self.setProperty('without_change_repeat_failures_results_flakies', sorted(without_change_repeat_failures_results.flaky_results))
             if without_change_repeat_failures_results.failing_tests:
                 yield self._addToLog(self.test_failures_log_name, '\n'.join(without_change_repeat_failures_results.failing_tests))
+
+            yield self.report_to_results_db(
+                without_change_repeat_failures_results.flaky_results,
+                flaky_type='WithinStepCleanTree', stage='redtree-without-change',
+            )
         command_timedout = self._did_command_timed_out(self.log_observer.getHeaders())
         self.setProperty('without_change_repeat_failures_timedout', command_timedout)
         self._parseRunWebKitTestsOutput(logText)
@@ -5433,7 +6095,10 @@ class RunWebKitTestsWithoutChangeRedTree(RunWebKitTestsWithoutChange):
                 )
             ]
 
-        steps_to_add += [ArchiveTestResults(), UploadTestResults(identifier='clean-tree'), ExtractTestResults(identifier='clean-tree'), AnalyzeLayoutTestsResultsRedTree()]
+        steps_to_add += [ArchiveTestResults(), UploadTestResults(identifier='clean-tree')]
+        if rc not in (SUCCESS, WARNINGS):
+            steps_to_add.append(ExtractTestResults(identifier='clean-tree'))
+        steps_to_add.append(AnalyzeLayoutTestsResultsRedTree())
         self.build.addStepsAfterCurrentStep(steps_to_add)
         self.setProperty('clean_tree_run_status', rc)
         return rc
@@ -5445,8 +6110,8 @@ class AnalyzeLayoutTestsResultsRedTree(AnalyzeLayoutTestsResults):
     def report_success(self):
         self.build.results = SUCCESS
         self.descriptionDone = 'Passed layout tests'
-        message = ''
-        self.setProperty('build_summary', message)
+        if RunWebKitTestsInStressMode.FAILURE_MSG_IN_STRESS_MODE not in self.getProperty('build_summary', ''):
+            self.setProperty('build_summary', '')
         return SUCCESS
 
     def report_infrastructure_issue_and_maybe_retry_build(self, message):
@@ -5515,8 +6180,9 @@ class AnalyzeLayoutTestsResultsRedTree(AnalyzeLayoutTestsResults):
         first_results_exceed_failure_limit = self.getProperty('first_results_exceed_failure_limit', False)
         first_run_failures = set(self.getProperty('first_run_failures', []))
         first_run_flakies = set(self.getProperty('first_run_flakies', []))
+        first_run_failures_not_pre_existing_in_results_db = first_run_failures - results_db_pre_existing_failures(self)
 
-        # Run with change, running first_run_failures 10 times each test
+        # Run with change, running first_run_failures_not_pre_existing_in_results_db 10 times each test
         with_change_repeat_failures_results_exceed_failure_limit = self.getProperty('with_change_repeat_failures_results_exceed_failure_limit', False)
         with_change_repeat_failures_results_nonflaky_failures = set(self.getProperty('with_change_repeat_failures_results_nonflaky_failures', []))
         with_change_repeat_failures_results_flakies = set(self.getProperty('with_change_repeat_failures_results_flakies', []))
@@ -5556,7 +6222,7 @@ class AnalyzeLayoutTestsResultsRedTree(AnalyzeLayoutTestsResults):
             # The change is causing the step 'layout-tests-repeat-failures-with-change' to timeout, likely the change is adding many failures or long timeouts needing lot of time to test the repeats.
             # Report the tests that failed on the first run as we don't have the information of the ones that failed on 'layout-tests-repeat-failures-with-change' because it was interrupted due to the timeout.
             # There is no point in repeating this run, it would happen the same on next runs and consume lot of time.
-            likely_new_non_flaky_failures = first_run_failures - without_change_repeat_failures_results_nonflaky_failures.union(without_change_repeat_failures_results_flakies)
+            likely_new_non_flaky_failures = first_run_failures_not_pre_existing_in_results_db - without_change_repeat_failures_results_nonflaky_failures.union(without_change_repeat_failures_results_flakies)
             self.send_email_for_infrastructure_issue('The step "layout-tests-repeat-failures-with-change" reached the timeout but the step "layout-tests-repeat-failures-without-change" ended. Not trying to repeat this. Reporting {} failures from the first run.'.format(len(likely_new_non_flaky_failures)))
             rc = yield self.report_failure(likely_new_non_flaky_failures, first_results_exceed_failure_limit)
             return defer.returnValue(rc)
@@ -5564,7 +6230,7 @@ class AnalyzeLayoutTestsResultsRedTree(AnalyzeLayoutTestsResults):
         # The checks below need to be after the timeout ones (above) because when a timeout is trigerred no results will be generated for the step.
         # The step with_change_repeat_failures generated an error code. That means there should be either tests failing or tests flakies. Check that.
         with_change_repeat_failures_retcode = self.getProperty('with_change_repeat_failures_retcode', FAILURE)
-        if first_run_failures and with_change_repeat_failures_retcode not in [SUCCESS, WARNINGS]:
+        if first_run_failures_not_pre_existing_in_results_db and with_change_repeat_failures_retcode not in [SUCCESS, WARNINGS]:
             if not with_change_repeat_failures_results_nonflaky_failures and not with_change_repeat_failures_results_flakies:
                 return defer.returnValue(self.report_infrastructure_issue_and_maybe_retry_build('The step "layout-tests-repeat-failures" failed to generate any list of failures or flakies and returned an error code.'))
             elif with_change_repeat_failures_results_nonflaky_failures:
@@ -5577,7 +6243,7 @@ class AnalyzeLayoutTestsResultsRedTree(AnalyzeLayoutTestsResults):
         # Warn EWS bot watchers about flakies so they can garden those. Include the step where the flaky was found in the e-mail to know if it was found with change or without it.
         # Due to the way this class works most of the flakies are filtered on the step with change even when those were pre-existent issues (so this is also useful for bot watchers).
         all_flaky_failures = first_run_flakies.union(with_change_repeat_failures_results_flakies).union(without_change_repeat_failures_results_flakies)
-        all_flaky_failures.update(first_run_failures - with_change_repeat_failures_results_nonflaky_failures)
+        all_flaky_failures.update(first_run_failures_not_pre_existing_in_results_db - with_change_repeat_failures_results_nonflaky_failures)
         flaky_steps_dict = {}
         for flaky_failure in all_flaky_failures:
             step_names = []
@@ -5628,6 +6294,7 @@ class UploadBuiltProduct(transfer.FileUpload):
         kwargs['masterdest'] = self.masterdest
         kwargs['mode'] = 0o0644
         kwargs['blocksize'] = 1024 * 256
+        kwargs['maxsize'] = MAX_UPLOAD_SIZE
         super().__init__(**kwargs)
 
     def getResultSummary(self):
@@ -5641,12 +6308,15 @@ class UploadFileToS3(shell.ShellCommand, AddToLogMixin):
     descriptionDone = name
     haltOnFailure = True
     flunkOnFailure = True
+    MAX_ATTEMPTS = 3
 
-    def __init__(self, file, links=None, content_type=None, **kwargs):
+    def __init__(self, file, links=None, content_type=None, attempt=1, **kwargs):
         super().__init__(timeout=31 * 60, logEnviron=False, **kwargs)
         self.file = file
         self.links = links or dict()
         self.content_type = content_type
+        self.attempt = attempt
+        self.retrying = False
 
     def getLastBuildStepByName(self, name):
         for step in reversed(self.build.executedSteps):
@@ -5680,12 +6350,38 @@ class UploadFileToS3(shell.ShellCommand, AddToLogMixin):
                     continue
                 step.addURL(message, self.build.s3_archives[-1])
 
+        if rc == FAILURE and self.attempt < self.MAX_ATTEMPTS:
+            generate_step = self.getLastBuildStepByName(GenerateS3URL.name)
+            if generate_step:
+                # The presigned URL can expire mid-upload, so each attempt needs a freshly generated one.
+                self.build.addStepsAfterCurrentStep([
+                    GenerateS3URL(
+                        generate_step.identifier,
+                        extension=generate_step.extension,
+                        additions=generate_step.additions,
+                        content_type=generate_step.content_type,
+                        alwaysRun=self.alwaysRun,
+                    ), UploadFileToS3(
+                        self.file,
+                        links=self.links,
+                        content_type=self.content_type,
+                        attempt=self.attempt + 1,
+                        flunkOnFailure=self.flunkOnFailure,
+                        warnOnFailure=self.warnOnFailure,
+                        alwaysRun=self.alwaysRun,
+                    )
+                ])
+                self.retrying = True
+                rc = WARNINGS
+
         return defer.returnValue(rc)
 
     def doStepIf(self, step):
         return USE_S3 and CURRENT_HOSTNAME in EWS_BUILD_HOSTNAMES + TESTING_ENVIRONMENT_HOSTNAMES
 
     def getResultSummary(self):
+        if self.retrying:
+            return {'step': f'Failed to upload {self.file} to S3 (attempt {self.attempt} of {self.MAX_ATTEMPTS}), retrying'}
         if self.results == FAILURE:
             return {'step': f'Failed to upload {self.file} to S3. Please inform an admin.'}
         if self.results == SKIPPED:
@@ -5949,16 +6645,19 @@ class ExtractBuiltProduct(shell.ShellCommand):
         super().__init__(logEnviron=False, **kwargs)
 
 
-class RunAPITests(shell.Test, AddToLogMixin, ShellMixin):
+class RunAPITests(shell.Test, ResultsDBReportMixin, AddToLogMixin, ShellMixin):
     name = 'run-api-tests'
+    suite = 'api-tests'
     description = ['api tests running']
     descriptionDone = ['api-tests']
     jsonFileName = 'api_test_results.json'
     logfiles = {'json': jsonFileName}
     test_failures_log_name = 'test-failures'
-    results_db_log_name = 'results-db'
-    suffix = 'first_run'
-    MAX_FAILURES_TO_CHECK_RESULTS_DB = 50
+    suffix = 'api_first_run'
+    prefix = 'api_'
+    results_db_flaky_type = 'WithinStepDirtyTree'
+    results_db_stage = 'first-run'
+    MAX_FAILURES_TO_CHECK_RESULTS_DB = 60
     command = ['python3', 'Tools/Scripts/run-api-tests', '--timestamps', '--no-build',
                WithProperties('--%(configuration)s'), '--verbose', '--json-output={0}'.format(jsonFileName)]
     failedTestsFormatString = '%d api test%s failed or timed out'
@@ -5967,12 +6666,17 @@ class RunAPITests(shell.Test, AddToLogMixin, ShellMixin):
     line_count = 0
     THRESHOLD_FOR_EXCESSIVE_LOGS_API_TESTS = 100000
     MSG_FOR_EXCESSIVE_LOGS_API_TEST = f'Stopped due to excessive logging, limit: {THRESHOLD_FOR_EXCESSIVE_LOGS_API_TESTS}'
+    EXIT_AFTER_FAILURES = '60'
 
     def __init__(self, **kwargs):
         super().__init__(logEnviron=False, timeout=20 * 60, **kwargs)
         self.failing_tests_filtered = []
-        self.preexisting_failures_in_results_db = []
+        self.pre_existing_failures_in_results_db = []
+        self.pre_existing_flakes_in_results_db = {}
         self.steps_to_add = []
+
+    def _should_apply_failure_limits(self):
+        return GitHub.NO_FAILURE_LIMITS_LABEL not in self.getProperty('github_labels', [])
 
     @defer.inlineCallbacks
     def run(self):
@@ -5989,15 +6693,21 @@ class RunAPITests(shell.Test, AddToLogMixin, ShellMixin):
                            '--json-output={0}'.format(self.jsonFileName)]
         else:
             self.command = self.command + customBuildFlag(platform, self.getProperty('fullPlatform'))
+            if self._should_apply_failure_limits():
+                if self.EXIT_AFTER_FAILURES is not None:
+                    self.command += ['--exit-after-n-failures', f'{self.EXIT_AFTER_FAILURES}']
+                self.command += ['--skip-failing-tests', '--retry-failures']
 
         additionalArguments = self.getProperty('additionalArguments')
         if additionalArguments:
             self.command += additionalArguments
 
         if self.name == RunAPITestsWithoutChange.name:
-            first_results_failing_tests = set(self.getProperty('first_run_failures', set()))
-            second_results_failing_tests = set(self.getProperty('second_run_failures', set()))
+            first_results_failing_tests = set(self.getProperty('api_first_run_failures', set()))
+            second_results_failing_tests = set(self.getProperty('api_second_run_failures', set()))
             list_failed_tests_with_change = sorted(first_results_failing_tests.union(second_results_failing_tests))
+            if platform in ['gtk', 'wpe']:
+                list_failed_tests_with_change = sorted({test.split(':', 1)[0] for test in list_failed_tests_with_change})
             if list_failed_tests_with_change:
                 self.command = self.command + [quote(t) for t in list_failed_tests_with_change]
         if SHOULD_FILTER_LOGS is True:
@@ -6007,6 +6717,11 @@ class RunAPITests(shell.Test, AddToLogMixin, ShellMixin):
 
         if self.failedTestCount:
             rc = FAILURE
+
+        if (self.EXIT_AFTER_FAILURES is not None
+                and self._should_apply_failure_limits()
+                and self.failedTestCount >= int(self.EXIT_AFTER_FAILURES)):
+            self.setProperty(f'{self.suffix}_exceeded_failure_limit', True)
 
         failures = yield self.parse_and_set_failures()
         yield self.analyze_failures_using_results_db(failures)
@@ -6028,33 +6743,42 @@ class RunAPITests(shell.Test, AddToLogMixin, ShellMixin):
         if rc in [SUCCESS, WARNINGS]:
             message = 'Passed API tests'
             if self.name == ReRunAPITests.name:
-                first_results_failing_tests = self.getProperty('first_run_failures', [])
-                flaky_failures_string = ', '.join(first_results_failing_tests)
-                pluralSuffix = 's' if len(first_results_failing_tests) > 1 else ''
-                message = f'Found flaky test{pluralSuffix}: {flaky_failures_string}'
+                first_results_failing_tests = self.getProperty('api_first_run_failures', [])
+                if first_results_failing_tests:
+                    flaky_failures_string = ', '.join(first_results_failing_tests)
+                    pluralSuffix = 's' if len(first_results_failing_tests) > 1 else ''
+                    message = f'Found flaky test{pluralSuffix}: {flaky_failures_string}'
+                else:
+                    message = 'Passed API tests on re-run, the first run produced no results'
 
             self.descriptionDone = message
             if self.name != RunAPITestsWithoutChange.name:
                 self.build.results = SUCCESS
                 self.setProperty('build_summary', message)
-                # Add parallel safety testing for modified API tests (only for initial run)
-                if self.name == RunAPITests.name:
-                    self.steps_to_add += [
-                        FindModifiedAPITests(skipBuildIfNoResult=False),
-                        FilterAPITestsForPlatform(),
-                        RunAPITestsParallelSafety(),
-                    ]
-        elif (self.name != RunAPITestsWithoutChange.name and self.preexisting_failures_in_results_db and len(self.failing_tests_filtered) == 0):
+                self.add_parallel_safety_steps()
+        elif (self.name != RunAPITestsWithoutChange.name and self.pre_existing_failures_in_results_db and len(self.failing_tests_filtered) == 0):
             # This means all the tests which failed in this run were also failing or flaky in results database
-            message = f"Ignored pre-existing failure: {', '.join(self.preexisting_failures_in_results_db)}"
+            message = self.results_db_ignore_message()
             self.descriptionDone = message
             self.build.results = SUCCESS
             self.setProperty('build_summary', message)
+            self.add_parallel_safety_steps()
         else:
-            self.doOnFailure()
+            yield self.doOnFailure()
 
         self.build.addStepsAfterCurrentStep(self.steps_to_add)
         defer.returnValue(rc)
+
+    def add_parallel_safety_steps(self):
+        if self.name not in (RunAPITests.name, ReRunAPITests.name):
+            return
+        if self.getProperty('platform') in RunAPITestsParallelSafety.UNSUPPORTED_PLATFORMS:
+            return
+        self.steps_to_add += [
+            FindModifiedAPITests(skipBuildIfNoResult=False),
+            FilterAPITestsForPlatform(),
+            RunAPITestsParallelSafety(),
+        ]
 
     def parseOutputLine(self, line):
         self.line_count += 1
@@ -6091,28 +6815,44 @@ class RunAPITests(shell.Test, AddToLogMixin, ShellMixin):
     @defer.inlineCallbacks
     def parse_and_set_failures(self):
         yield self._addToLog('json', '\n')
-        failures = self.parse_api_failures_from_string(self.log_observer_json.getStdout().rstrip())
+        results = self.parse_api_test_json(self.log_observer_json.getStdout().rstrip())
+        failures = self.api_failures_from_json(results)
+        if results.get('results'):
+            self.setProperty(f'{self.suffix}_results', results['results'])
         self.setProperty(f'{self.suffix}_failures', sorted(failures))
+        yield self.report_to_results_db(results.get('flaky_results'), flaky_type=self.results_db_flaky_type, stage=self.results_db_stage)
         defer.returnValue(failures)
 
     @defer.inlineCallbacks
     def analyze_failures_using_results_db(self, failures):
         if failures:
             yield self._addToLog(self.test_failures_log_name, '\n'.join(failures))
-            yield self.filter_api_test_failures_using_results_db(failures)
-            self.setProperty(f'{self.suffix}_failures_filtered', sorted(self.failing_tests_filtered))
-            self.setProperty(f'results-db_{self.suffix}_pre_existing', sorted(self.preexisting_failures_in_results_db))
+            if self.getProperty(f'{self.suffix}_exceeded_failure_limit', False):
+                yield self._addToLog(self.results_db_log_name, 'This run exceeded --exit-after-n-failures, so results-db filtering is skipped\n')
+            else:
+                yield self.filter_api_test_failures_using_results_db(failures)
+                self.setProperty(f'{self.suffix}_failures_filtered', sorted(self.failing_tests_filtered))
+                self.setProperty(f'results-db_{self.suffix}_pre_existing', sorted(self.pre_existing_failures_in_results_db))
 
     def doOnFailure(self):
         self.steps_to_add += [
-            ValidateChange(verifyBugClosed=False, addURLs=False),
+            ValidateChange(verifyPRClosed=False, addURLs=False),
             KillOldProcesses(),
             ReRunAPITests(),
         ]
 
     def parse_api_failures_from_string(self, string):
+        return self.api_failures_from_json(self.parse_api_test_json(string))
+
+    @staticmethod
+    def api_failures_from_json(result):
+        return ([failure.get('name') for failure in result.get('Timedout', [])] +
+                [failure.get('name') for failure in result.get('Crashed', [])] +
+                [failure.get('name') for failure in result.get('Failed', [])])
+
+    def parse_api_test_json(self, string):
         if not string:
-            return []
+            return {}
         try:
             # Workaround for https://github.com/buildbot/buildbot/issues/4906
             string = ''.join(string.splitlines())
@@ -6126,53 +6866,135 @@ class RunAPITests(shell.Test, AddToLogMixin, ShellMixin):
                 result = json.loads(string)
             except Exception as e:
                 print(f'ERROR: unable to parse data, exception: {e}')
-                return []
+                return {}
         except Exception as e:
             print(f'ERROR: unexcepted error while parsing data: {e}')
-            return []
+            return {}
 
-        failures = ([failure.get('name') for failure in result.get('Timedout', [])] +
-                    [failure.get('name') for failure in result.get('Crashed', [])] +
-                    [failure.get('name') for failure in result.get('Failed', [])])
-        return failures
+        return result
 
     @defer.inlineCallbacks
     def filter_api_test_failures_using_results_db(self, failing_tests):
         self.failing_tests_filtered = failing_tests.copy()
-        identifier = self.getProperty('identifier', None)
-        platform = self.getProperty('platform', None)
-        configuration = {}
-        if platform:
-            configuration['platform'] = platform
-        style = self.getProperty('configuration', None)
-        if style and style in ['debug', 'release']:
-            configuration['style'] = style
+        configuration = self.results_db_query_configuration()
 
-        yield self._addToLog(self.results_db_log_name, f'Checking Results database for failing tests. Identifier: {identifier}, configuration: {configuration}')
-        has_commit = False
-        if failing_tests and identifier:
-            has_commit = yield ResultsDatabase.has_commit(commit=identifier)
-            if not has_commit:
-                yield self._addToLog(self.results_db_log_name, f"'{identifier}' could not be found on the results database, falling back to tip-of-tree\n")
+        identifier, has_commit = yield self.resolve_identifier_for_results_db(configuration, bool(failing_tests))
 
         for test in failing_tests[:self.MAX_FAILURES_TO_CHECK_RESULTS_DB]:
-            data = yield ResultsDatabase.is_test_pre_existing_failure(
+            data = yield self.is_test_pre_existing_failure_in_results_db(
                 test, configuration=configuration,
                 commit=identifier if has_commit else None,
                 suite='api-tests',
             )
             yield self._addToLog(self.results_db_log_name, f"\n{test}: pass_rate: {data['pass_rate']}, pre-existing-failure={data['is_existing_failure']}\nResponse from results-db: {data['raw_data']}\n{data['logs']}")
             if data['is_existing_failure']:
-                self.preexisting_failures_in_results_db.append(test)
+                self.pre_existing_failures_in_results_db.append(test)
                 self.failing_tests_filtered.remove(test)
 
 
 class ReRunAPITests(RunAPITests):
     name = 're-run-api-tests'
-    suffix = 'second_run'
+    suffix = 'api_second_run'
+    results_db_stage = 'second-run'
 
-    def doOnFailure(self):
-        self.steps_to_add += [RevertAppliedChanges(), CleanWorkingDirectory(), ValidateChange(verifyBugClosed=False, addURLs=False)]
+    @defer.inlineCallbacks
+    def parse_and_set_failures(self):
+        failures = yield super().parse_and_set_failures()
+
+        # A test failing one of the two runs and passing the other flaked across the steps.
+        if (first_run_failures := self.getProperty('api_first_run_failures', None)) is not None:
+            unique_failures = set(first_run_failures) ^ set(failures)
+            if self.getProperty('api_first_run_exceeded_failure_limit', False) or self.getProperty('api_second_run_exceeded_failure_limit', False):
+                yield self._addToLog(self.results_db_log_name, 'A run exceeded the failure limit, so the two runs are not comparable\n')
+            elif len(unique_failures) > 10:
+                yield self._addToLog(self.results_db_log_name, f'{len(unique_failures)} tests failed in only one of the two runs, which is too many to attribute to flakiness; skipping BetweenStepsDirtyTree report\n')
+            else:
+                results = self.merged_results(unique_failures, {
+                    'first-run': 'api_first_run_results',
+                    'second-run': 'api_second_run_results',
+                })
+                yield self.report_to_results_db(results, flaky_type='BetweenStepsDirtyTree')
+        defer.returnValue(failures)
+
+    def failures_with_change(self, run: str) -> set[str]:
+        failures = self.getProperty(f'api_{run}_run_failures_filtered', None)
+        if failures is None:
+            failures = self.getProperty(f'api_{run}_run_failures', [])
+        return set(failures)
+
+    def failures_in_both_dirty_runs(self) -> set[str]:
+        """
+        The failures AnalyzeAPITestsResults would attribute to the change, before the clean-tree run
+        subtracts its own from them.
+        """
+        return self.failures_with_change('first') & self.failures_with_change('second')
+
+    def no_failure_repeated_across_runs(self) -> bool:
+        if not self.getProperty('api_first_run_failures') or not self.getProperty('api_second_run_failures'):
+            return False
+        if self.getProperty('api_first_run_exceeded_failure_limit', False) or self.getProperty('api_second_run_exceeded_failure_limit', False):
+            return False
+        if len(self.flaky_across_dirty_runs()) > 10:
+            return False
+        return not self.failures_in_both_dirty_runs()
+
+    def flaky_across_dirty_runs(self) -> set[str]:
+        """
+        Tests that failed one of the two dirty runs and passed the other.
+        """
+        return self.failures_with_change('first') ^ self.failures_with_change('second')
+
+    @defer.inlineCallbacks
+    def doOnFailure(self) -> Generator[Any, Any, None]:
+        if not self.getProperty('api_first_run_failures') or not self.getProperty('api_second_run_failures'):
+            message = 'Unable to parse API test results'
+            yield self._addToLog('stderr', message)
+            self.descriptionDone = message
+            self.build.buildFinished([message], RETRY)
+            return
+
+        if self.no_failure_repeated_across_runs():
+            flaky_failures = sorted(self.failures_with_change('first') | self.failures_with_change('second'))
+            pluralSuffix = 's' if len(flaky_failures) > 1 else ''
+            message = f"Found flaky test{pluralSuffix}: {', '.join(flaky_failures[:self.NUM_FAILURES_TO_DISPLAY])}"
+            if len(flaky_failures) > self.NUM_FAILURES_TO_DISPLAY:
+                message += ' ...'
+            self.descriptionDone = message
+            self.build.results = SUCCESS
+            self.setProperty('force_build_success', True)
+            self.setProperty('build_summary', message)
+            self.add_parallel_safety_steps()
+            return
+
+        first_exceeded = self.getProperty('api_first_run_exceeded_failure_limit', False)
+        second_exceeded = self.getProperty('api_second_run_exceeded_failure_limit', False)
+        is_main = self.getProperty('github.base.ref', DEFAULT_BRANCH) == DEFAULT_BRANCH
+        if (is_main and not first_exceeded and not second_exceeded
+                and len(self.flaky_across_dirty_runs()) <= 10
+                and (candidates := self.failures_in_both_dirty_runs())):
+            # parse_and_set_failures has already reported this build's BetweenStepsDirtyTree
+            # evidence, the only evidence the revert and clean-tree run would have added.
+            excused = yield self.pre_existing_flakes_using_results_db(candidates)
+            if excused == candidates:
+                flaky = self.getProperty('results-db_api_flaky', {})
+                self.pre_existing_flakes_in_results_db = {test: flaky.get(test) for test in excused}
+                message = self.results_db_ignore_message()
+                self.descriptionDone = message
+                self.build.results = SUCCESS
+                self.setProperty('force_build_success', True)
+                self.setProperty('build_summary', message)
+
+                # AnalyzeAPITestsResults never runs on this path, so nothing else reports these
+                # candidates.
+                results = self.merged_results(candidates, {
+                    'first-run': 'api_first_run_results',
+                    'second-run': 'api_second_run_results',
+                })
+                yield self.report_to_results_db(results)
+                self.add_parallel_safety_steps()
+                return
+
+        self.steps_to_add += [RevertAppliedChanges(), CleanWorkingDirectory(), ValidateChange(verifyPRClosed=False, addURLs=False)]
         platform = self.getProperty('platform')
         if platform == 'wpe':
             self.steps_to_add.append(InstallWpeDependencies())
@@ -6184,7 +7006,7 @@ class ReRunAPITests(RunAPITests):
         else:
             self.steps_to_add.append(CompileWebKitWithoutChange(retry_build_on_failure=True))
 
-        self.steps_to_add.append(ValidateChange(verifyBugClosed=False, addURLs=False))
+        self.steps_to_add.append(ValidateChange(verifyPRClosed=False, addURLs=False))
         self.steps_to_add.append(KillOldProcesses())
         self.steps_to_add.append(RunAPITestsWithoutChange())
         self.steps_to_add.append(AnalyzeAPITestsResults())
@@ -6192,7 +7014,10 @@ class ReRunAPITests(RunAPITests):
 
 class RunAPITestsWithoutChange(RunAPITests):
     name = 'run-api-tests-without-change'
-    suffix = 'clean_tree_run'
+    suffix = 'api_clean_tree_run'
+    results_db_flaky_type = 'WithinStepCleanTree'
+    results_db_stage = 'clean-tree'
+    EXIT_AFTER_FAILURES = None
 
     def doOnFailure(self):
         pass
@@ -6201,16 +7026,17 @@ class RunAPITestsWithoutChange(RunAPITests):
         pass
 
 
-class AnalyzeAPITestsResults(buildstep.BuildStep, AddToLogMixin):
+class AnalyzeAPITestsResults(ResultsDBReportMixin, buildstep.BuildStep, AddToLogMixin):
     name = 'analyze-api-tests-results'
+    suite = 'api-tests'
     description = ['analyze-api-test-results']
     descriptionDone = ['analyze-api-tests-results']
-    NUM_FAILURES_TO_DISPLAY = 10
+    prefix = 'api_'
 
     @defer.inlineCallbacks
     def run(self):
-        first_run_failures = set(self.getProperty('first_run_failures', []))
-        second_run_failures = set(self.getProperty('second_run_failures', []))
+        first_run_failures = set(self.getProperty('api_first_run_failures', []))
+        second_run_failures = set(self.getProperty('api_second_run_failures', []))
 
         # This step runs only after both runs failed, so a missing or empty failure list means a run
         # failed without producing parseable results: an infrastructure issue that should retry.
@@ -6222,22 +7048,47 @@ class AnalyzeAPITestsResults(buildstep.BuildStep, AddToLogMixin):
 
         # Prefer the results-db-filtered lists (pre-existing failures already removed) so a known
         # pre-existing flaky failure is not reported as new even if it passed on the clean tree.
-        first_run_failures_filtered = self.getProperty('first_run_failures_filtered', None)
+        first_run_failures_filtered = self.getProperty('api_first_run_failures_filtered', None)
         if first_run_failures_filtered is not None:
             first_run_failures = set(first_run_failures_filtered)
-        second_run_failures_filtered = self.getProperty('second_run_failures_filtered', None)
+        second_run_failures_filtered = self.getProperty('api_second_run_failures_filtered', None)
         if second_run_failures_filtered is not None:
             second_run_failures = set(second_run_failures_filtered)
 
-        clean_tree_failures = set(self.getProperty('clean_tree_run_failures', []))
+        clean_tree_failures = set(self.getProperty('api_clean_tree_run_failures', []))
         clean_tree_failures_to_display = list(clean_tree_failures)[:self.NUM_FAILURES_TO_DISPLAY]
         clean_tree_failures_string = ', '.join(clean_tree_failures_to_display)
 
-        failures_with_patch = first_run_failures.intersection(second_run_failures)
-        flaky_failures = first_run_failures.union(second_run_failures) - first_run_failures.intersection(second_run_failures)
-        flaky_failures = list(flaky_failures)[:self.NUM_FAILURES_TO_DISPLAY]
-        flaky_failures_string = ', '.join(flaky_failures)
-        new_failures = failures_with_patch - clean_tree_failures
+        first_run_exceeded = self.getProperty('api_first_run_exceeded_failure_limit', False)
+        second_run_exceeded = self.getProperty('api_second_run_exceeded_failure_limit', False)
+
+        ignored_flaky_failures = set()
+        if first_run_exceeded or second_run_exceeded:
+            # When either run hit --exit-after-n-failures, first_run_failures and
+            # second_run_failures are nondeterministic truncated subsets; the intersection
+            # can drop real regressions and misclassify them as flaky. Fall back to the
+            # union of the two runs, relying on the clean-tree run (which re-ran their
+            # union) to separate pre-existing from new failures.
+            new_failures = (first_run_failures | second_run_failures) - clean_tree_failures
+            flaky_failures = []
+            flaky_failures_string = ''
+            exceed_note = ' (failure limit exceeded)'
+        else:
+            failures_with_change = first_run_failures.intersection(second_run_failures)
+            flaky_failures = first_run_failures.union(second_run_failures) - failures_with_change
+            flaky_failures = list(flaky_failures)[:self.NUM_FAILURES_TO_DISPLAY]
+            flaky_failures_string = ', '.join(flaky_failures)
+            new_failures = failures_with_change - clean_tree_failures
+            exceed_note = ''
+
+        if new_failures:
+            ignored_flaky_failures = yield self.pre_existing_flakes_using_results_db(new_failures)
+            results = self.merged_results(new_failures, {
+                'first-run': 'api_first_run_results',
+                'second-run': 'api_second_run_results',
+            })
+            yield self.report_to_results_db(results)
+            new_failures = new_failures - ignored_flaky_failures
         new_failures_to_display = list(new_failures)[:self.NUM_FAILURES_TO_DISPLAY]
         new_failures_string = ', '.join(new_failures_to_display)
 
@@ -6248,9 +7099,10 @@ class AnalyzeAPITestsResults(buildstep.BuildStep, AddToLogMixin):
 
         if new_failures:
             yield self._addToLog('stderr', '\nNew failures: {}\n'.format(new_failures_string))
+            self.setProperty('new_api_failures_introduced_by_change', sorted(new_failures))
             self.build.results = FAILURE
             pluralSuffix = 's' if len(new_failures) > 1 else ''
-            message = 'Found {} new API test failure{}: {}'.format(len(new_failures), pluralSuffix, new_failures_string)
+            message = 'Found {} new API test failure{}{}: {}'.format(len(new_failures), pluralSuffix, exceed_note, new_failures_string)
             if len(new_failures) > self.NUM_FAILURES_TO_DISPLAY:
                 message += ' ...'
             self.descriptionDone = message
@@ -6272,6 +7124,9 @@ class AnalyzeAPITestsResults(buildstep.BuildStep, AddToLogMixin):
                 message += ' Found flaky tests: {}'.format(flaky_failures_string)
                 for flaky_failure in flaky_failures:
                     self.send_email_for_flaky_failure(flaky_failure)
+            if ignored_flaky_failures:
+                message += f" Ignored pre-existing flakes: {', '.join(sorted(ignored_flaky_failures))}"
+                self.setProperty('build_summary', message.strip())
             self.build.buildFinished([message], SUCCESS)
             defer.returnValue(SUCCESS)
 
@@ -6302,130 +7157,405 @@ class AnalyzeAPITestsResults(buildstep.BuildStep, AddToLogMixin):
             print('Error in sending email for pre-existing failure: {}'.format(e))
 
 
+class RunWebDriverTests(shell.Test, AddToLogMixin, ShellMixin):
+    name = 'webdriver-tests'
+    description = ['webdriver-tests running']
+    descriptionDone = ['webdriver-tests']
+    jsonFileName = 'webdriver_tests.json'
+    logfiles = {'json': jsonFileName}
+    command = ['python3', 'Tools/Scripts/run-webdriver-tests', '--verbose', WithProperties('--%(configuration)s'), f'--json-output={jsonFileName}']
+    run_name = 'first_run'
+    FAILING_STATUSES = ('FAIL', 'ERROR', 'TIMEOUT')
+    NUM_FAILURES_TO_DISPLAY = 10
+
+    def __init__(self, **kwargs):
+        super().__init__(logEnviron=False, timeout=90 * 60, maxTime=3 * 60 * 60, sigtermTime=30, **kwargs)
+        self.failures = set()
+        self.error = None
+        self.steps_to_add = []
+
+    @staticmethod
+    def test_files(failures):
+        return sorted({failure.split('::', 1)[0] for failure in failures})
+
+    def failures_of_run(self, run_name):
+        return set(self.getProperty(f'webdriver_{run_name}_failures', []))
+
+    def tests_to_run(self):
+        return []
+
+    @defer.inlineCallbacks
+    def run(self):
+        self.log_observer_json = logobserver.BufferLogObserver()
+        self.addLogObserver('json', self.log_observer_json)
+
+        self.command = self.command + customBuildFlag(self.getProperty('platform'), self.getProperty('fullPlatform'))
+        self.command = self.command + (self.getProperty('additionalArguments') or []) + self.tests_to_run()
+        if SHOULD_FILTER_LOGS is True:
+            self.command = self.shell_command(' '.join(quote(argument) for argument in self.command) + ' 2>&1 | Tools/Scripts/filter-test-logs webdriver')
+
+        rc = yield super().run()
+
+        if SHOULD_FILTER_LOGS is True:
+            self.steps_to_add += [
+                GenerateS3URL(
+                    f"{self.getProperty('fullPlatform')}-{self.getProperty('archForUpload')}-{self.getProperty('configuration')}-{self.name}",
+                    extension='txt',
+                    additions=f'{self.build.number}',
+                    content_type='text/plain',
+                ), UploadFileToS3(
+                    'logs.txt',
+                    links={self.name: 'Full logs'},
+                    content_type='text/plain',
+                )
+            ]
+
+        failures = self.parse_failures()
+        if failures is None:
+            self.error = 'run-webdriver-tests produced no results'
+        elif not failures and rc != SUCCESS:
+            self.error = 'run-webdriver-tests failed without reporting a test failure'
+        if self.error:
+            yield self._addToLog('stderr', self.error)
+            self.set_build_summary(self.error)
+            self.build.addStepsAfterCurrentStep(self.steps_to_add)
+            defer.returnValue(FAILURE)
+            return
+
+        self.failures = failures
+        self.setProperty(f'webdriver_{self.run_name}_failures', sorted(failures))
+        if failures:
+            yield self._addToLog('test-failures', '\n'.join(sorted(failures)))
+            rc = FAILURE
+        self.evaluate()
+        self.build.addStepsAfterCurrentStep(self.steps_to_add)
+        defer.returnValue(rc)
+
+    def parse_failures(self):
+        try:
+            results = json.loads(''.join(self.log_observer_json.getStdout().splitlines()))['results']
+        except (ValueError, KeyError, TypeError):
+            return None
+
+        failures = set()
+        for result in results:
+            if result.get('status') == 'ERROR':
+                failures.add(result['test'])
+            for subtest in result.get('subtests', []):
+                if subtest.get('status') in self.FAILING_STATUSES:
+                    failures.add(f"{result['test']}::{subtest['name']}")
+        return failures
+
+    @classmethod
+    def describe(cls, label, tests):
+        tests = sorted(tests)
+        message = f"{label}{'s' if len(tests) > 1 else ''}: {', '.join(tests[:cls.NUM_FAILURES_TO_DISPLAY])}"
+        if len(tests) > cls.NUM_FAILURES_TO_DISPLAY:
+            message += ' ...'
+        return message
+
+    def set_build_summary(self, message, force_success=False):
+        self.descriptionDone = message
+        self.setProperty('build_summary', message)
+        if force_success:
+            self.build.results = SUCCESS
+            self.setProperty('force_build_success', True)
+
+    def evaluate(self):
+        if not self.failures:
+            self.set_build_summary('Passed WebDriver tests')
+            return
+        self.steps_to_add += [
+            ValidateChange(verifyPRClosed=False, addURLs=False),
+            KillOldProcesses(),
+            ReRunWebDriverTests(),
+        ]
+
+    def getResultSummary(self):
+        if self.results == SUCCESS:
+            return super().getResultSummary()
+        if self.failures:
+            return {'step': self.describe(f'{len(self.failures)} WebDriver test failure', self.failures)}
+        if self.error:
+            return {'step': self.error}
+        return super().getResultSummary()
+
+
+class ReRunWebDriverTests(RunWebDriverTests):
+    name = 're-run-webdriver-tests'
+    run_name = 'second_run'
+
+    def tests_to_run(self):
+        return self.test_files(self.failures_of_run('first_run'))
+
+    def evaluate(self):
+        first_run_failures = self.failures_of_run('first_run')
+        if not first_run_failures & self.failures:
+            self.set_build_summary(self.describe('Found flaky test', first_run_failures | self.failures), force_success=True)
+            return
+
+        self.steps_to_add += [RevertAppliedChanges(), CleanWorkingDirectory(), ValidateChange(verifyPRClosed=False, addURLs=False)]
+        if self.getProperty('rebuild_without_change_on_builder', False):
+            self.steps_to_add += [DownloadBuiltProduct(suffix=SUFFIX_WITHOUT_CHANGE), ExtractBuiltProduct()]
+        else:
+            self.steps_to_add.append(CompileWebKitWithoutChange(retry_build_on_failure=True))
+        self.steps_to_add += [
+            ValidateChange(verifyPRClosed=False, addURLs=False),
+            KillOldProcesses(),
+            RunWebDriverTestsWithoutChange(),
+            AnalyzeWebDriverTestsResults(),
+        ]
+
+
+class RunWebDriverTestsWithoutChange(RunWebDriverTests):
+    name = 'run-webdriver-tests-without-change'
+    run_name = 'clean_tree_run'
+
+    def tests_to_run(self):
+        return self.test_files(self.failures_of_run('first_run') & self.failures_of_run('second_run'))
+
+    def evaluate(self):
+        pass
+
+
+class AnalyzeWebDriverTestsResults(buildstep.BuildStep, AddToLogMixin):
+    name = 'analyze-webdriver-tests-results'
+    description = ['analyze-webdriver-tests-results']
+    descriptionDone = ['analyze-webdriver-tests-results']
+
+    @defer.inlineCallbacks
+    def run(self):
+        repeated_failures = set(self.getProperty('webdriver_first_run_failures', [])) & set(self.getProperty('webdriver_second_run_failures', []))
+        clean_tree_failures = self.getProperty('webdriver_clean_tree_run_failures')
+        if clean_tree_failures is None:
+            message = 'Unable to run the WebDriver tests without the change'
+            self.descriptionDone = message
+            self.setProperty('build_summary', message)
+            self.build.results = FAILURE
+            defer.returnValue(FAILURE)
+            return
+
+        clean_tree_failures = set(clean_tree_failures)
+        new_failures = repeated_failures - clean_tree_failures
+
+        yield self._addToLog('stdio', f'Failures in both runs with the change: {sorted(repeated_failures)}\nFailures without the change: {sorted(clean_tree_failures)}\n')
+        if new_failures:
+            message = RunWebDriverTests.describe(f'Found {len(new_failures)} new WebDriver test failure', new_failures)
+            self.descriptionDone = message
+            self.setProperty('build_summary', message)
+            self.build.results = FAILURE
+            defer.returnValue(FAILURE)
+            return
+
+        message = 'Passed WebDriver tests'
+        if pre_existing_failures := repeated_failures & clean_tree_failures:
+            message += '; ' + RunWebDriverTests.describe('ignored pre-existing failure', pre_existing_failures)
+        self.descriptionDone = message
+        self.setProperty('build_summary', message)
+        self.setProperty('force_build_success', True)
+        self.build.results = SUCCESS
+        defer.returnValue(SUCCESS)
+
+    def getResultSummary(self):
+        return {'step': self.descriptionDone}
+
+
 class FindModifiedAPITests(shell.ShellCommand, AnalyzeChange):
     name = 'find-modified-api-tests'
     description = ['find-modified-api tests running']
     descriptionDone = ['Found modified API tests']
-    RE_API_TEST = br'^(\+\+\+).*(Tools/TestWebKitAPI/Tests/.*\.(cpp|mm|m))'
-    RE_TEST_F = re.compile(r'TEST_F\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)')
-    RE_TEST = re.compile(r'TEST\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)')
+    RE_API_TEST = br'^(\+\+\+).*(Tools/TestWebKitAPI/Tests/.*\.(cpp|mm|m|swift))'
+    RE_TEST_DEFINITION = re.compile(r'^[ \t]*TEST(?:_F)?\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)', re.MULTILINE)
+    RE_SWIFT_TYPE = re.compile(r'^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|private|fileprivate|internal|final)\s+)*(?:struct|class|enum|actor|extension)\s+(\w+)')
+    RE_SWIFT_TEST = re.compile(r'^\s*@Test\b')
+    RE_SWIFT_FUNCTION = re.compile(r'\bfunc\s+(\w+)\s*\(')
+    RE_HUNK = re.compile(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', re.MULTILINE)
+    RE_RAW_STRING_START = re.compile(r'R"([^()\\\s]{0,16})\(')
     API_TEST_PATHS = ['Tools/TestWebKitAPI/Tests/']
+    BINARY_FOR_DIRECTORY = {
+        'Tools/TestWebKitAPI/Tests/IPC/': 'TestIPC',
+        'Tools/TestWebKitAPI/Tests/WGSL/': 'TestWGSL',
+        'Tools/TestWebKitAPI/Tests/WebGPU/': 'TestWGSL',
+        'Tools/TestWebKitAPI/Tests/WTF/': 'TestWTF',
+    }
+    MAX_TESTS = 250
 
     def __init__(self, skipBuildIfNoResult=True):
         self.skipBuildIfNoResult = skipBuildIfNoResult
         super().__init__(logEnviron=False)
 
-    @staticmethod
-    def _extract_test_names_from_content(content):
-        """Extract test names from file content string"""
-        test_names = []
-        for pattern in [FindModifiedAPITests.RE_TEST_F, FindModifiedAPITests.RE_TEST]:
-            matches = pattern.findall(content)
-            for suite, test in matches:
-                test_names.append(f'{suite}.{test}')
-        return test_names
+    @classmethod
+    def _open_raw_string_terminator(cls, line, terminator):
+        position = 0
+        while True:
+            if terminator:
+                found = line.find(terminator, position)
+                if found == -1:
+                    return terminator
+                position = found + len(terminator)
+            match = cls.RE_RAW_STRING_START.search(line, position)
+            if not match:
+                return None
+            terminator = f'){match.group(1)}"'
+            position = match.end()
 
-    @staticmethod
-    def _get_binary_for_test_path(file_path):
-        """Determine which test binary a file belongs to"""
-        binaries = ['TestWTF', 'TestWebCore', 'TestIPC', 'TestWGSL']
-        for binary in binaries:
-            if binary in file_path:
+    @classmethod
+    def _closing_brace_line(cls, lines, definition, indentation, bound, swift):
+        in_string_literal = False
+        raw_string_terminator = None
+        for number in range(definition + 1, bound + 1):
+            line = lines[number - 1]
+            was_in_string_literal = in_string_literal or raw_string_terminator is not None
+            if swift:
+                in_string_literal ^= line.count('\"\"\"') % 2 == 1
+            else:
+                raw_string_terminator = cls._open_raw_string_terminator(line, raw_string_terminator)
+            if not was_in_string_literal and line.rstrip() in (indentation + '}', indentation + '};'):
+                return number
+        return bound
+
+    @classmethod
+    def _test_spans_from_content(cls, content, swift=False):
+        lines = content.splitlines()
+        starts = []
+        if swift:
+            suite = None
+            pending_swift_test = None
+            in_string_literal = False
+            for number, line in enumerate(lines, 1):
+                was_in_string_literal = in_string_literal
+                in_string_literal ^= line.count('\"\"\"') % 2 == 1
+                if was_in_string_literal:
+                    continue
+                type_match = cls.RE_SWIFT_TYPE.match(line)
+                if type_match and pending_swift_test is None:
+                    suite = type_match.group(1)
+                    starts.append((None, None, number, number, ''))
+                if cls.RE_SWIFT_TEST.match(line):
+                    pending_swift_test = number
+                if pending_swift_test is not None and (function := cls.RE_SWIFT_FUNCTION.search(line)):
+                    if suite:
+                        starts.append((suite, function.group(1), pending_swift_test, number, line[:len(line) - len(line.lstrip())]))
+                    pending_swift_test = None
+        else:
+            for match in cls.RE_TEST_DEFINITION.finditer(content):
+                number = content.count('\n', 0, match.start()) + 1
+                line = lines[number - 1]
+                starts.append((match.group(1), match.group(2), number, number, line[:len(line) - len(line.lstrip())]))
+        spans = []
+        for index, (span_suite, test, first, definition, indentation) in enumerate(starts):
+            if test is None:
+                continue
+            bound = starts[index + 1][2] - 1 if index + 1 < len(starts) else len(lines)
+            spans.append((span_suite, test, first, cls._closing_brace_line(lines, definition, indentation, bound, swift)))
+        return spans
+
+    @classmethod
+    def _changed_line_ranges(cls, diff):
+        ranges = []
+        for start, count in cls.RE_HUNK.findall(diff):
+            first = int(start)
+            ranges.append((first, first + max(int(count or 1), 1) - 1))
+        return ranges
+
+    @classmethod
+    def _get_binary_for_test_path(cls, file_path):
+        """FilterAPITestsForPlatform corrects the tests this guesses wrong using run-api-tests --dump."""
+        for directory, binary in cls.BINARY_FOR_DIRECTORY.items():
+            if file_path.startswith(directory):
                 return binary
         return 'TestWebKitAPI'
 
+    @classmethod
+    def _tests_in_file(cls, file_path, content, diff):
+        swift = file_path.endswith('.swift')
+        binary = cls._get_binary_for_test_path(file_path)
+        changed = cls._changed_line_ranges(diff)
+        tests = []
+        for suite, test, first, last in cls._test_spans_from_content(content, swift=swift):
+            item = {
+                'file': file_path,
+                'test': f'{binary}.{suite}/{test}()' if swift else f'{binary}.{suite}.{test}',
+                'touched': any(first <= changed_last and changed_first <= last for changed_first, changed_last in changed),
+            }
+            if swift:
+                item['swift'] = [suite, test]
+            tests.append(item)
+        return sorted(tests, key=lambda item: not item['touched'])
+
+    @defer.inlineCallbacks
+    def _command_output(self, command):
+        log_observer = logobserver.BufferLogObserver()
+        self.addLogObserver('stdio', log_observer)
+        self.command = command
+        rc = yield super().run()
+        defer.returnValue(log_observer.getStdout() if rc == SUCCESS else None)
+
     @defer.inlineCallbacks
     def run(self):
-        self.log_observer = logobserver.BufferLogObserver()
-        self.addLogObserver('stdio', self.log_observer)
+        remote = self.getProperty('remote', 'origin')
+        base_ref = self.getProperty('github.base.ref', 'main')
+        # Use triple-dot diff to compare merge-base with HEAD (only PR changes)
+        merge_base_range = f'remotes/{remote}/{base_ref}...HEAD'
 
-        patch = self._get_patch()
-        if not patch:
-            yield self._addToLog('stdio', 'No patch found, using git diff against base branch\n')
-            remote = self.getProperty('remote', 'origin')
-            base_ref = self.getProperty('github.base.ref', 'main')
-            # Use triple-dot diff to compare merge-base with HEAD (only PR changes)
-            self.command = ['git', 'diff', f'remotes/{remote}/{base_ref}...HEAD', '--name-only']
-            rc = yield super().run()
-
-            if rc != SUCCESS:
+        all_changed_files = self._get_changed_files()
+        if not all_changed_files:
+            yield self._addToLog('stdio', 'No changed files found, using git diff against base branch\n')
+            log_text = yield self._command_output(['git', 'diff', merge_base_range, '--name-only'])
+            if log_text is None:
                 return defer.returnValue(SKIPPED)
-
-            log_text = self.log_observer.getStdout()
             changed_files = [f for f in log_text.splitlines() if any(f.startswith(path) for path in self.API_TEST_PATHS)]
         else:
-            yield self._addToLog('stdio', 'Found patch, analyzing for API test changes\n')
-            changed_files = self.find_test_names_from_patch(patch)
+            yield self._addToLog('stdio', 'Found changed files, analyzing for API test changes\n')
+            changed_files = self.find_test_names_from_changed_files(all_changed_files)
 
         if not changed_files:
             yield self._addToLog('stdio', 'No API test files were modified\n')
             self.setProperty('modified_api_tests', [])
             if self.skipBuildIfNoResult:
                 self.build.results = SKIPPED
-                self.build.buildFinished(['{} {} doesn\'t modify any API tests'.format(
-                    self.change_type,
-                    self.getProperty('patch_id', '') or self.getProperty('github.number', ''),
-                )], SKIPPED)
+                self.build.buildFinished([f"Pull request {self.getProperty('github.number', '')} doesn't modify any API tests"], SKIPPED)
             return defer.returnValue(SKIPPED)
 
         yield self._addToLog('stdio', f'Found {len(changed_files)} modified API test file(s):\n')
-        for file_path in changed_files:
+        for file_path in sorted(changed_files):
             yield self._addToLog('stdio', f'  - {file_path}\n')
 
-        # Extract test names from modified files, keyed by file for round-robin selection
         # Note: Files are on the worker, not master, so we use git show to read content
-        tests_by_file = {}
-        for file_path in changed_files:
-            # Create fresh log observer for each file to avoid accumulation
-            file_log_observer = logobserver.BufferLogObserver()
-            self.addLogObserver('stdio', file_log_observer)
-
-            self.command = ['git', 'show', f'HEAD:{file_path}']
-            rc = yield super().run()
-
-            if rc != SUCCESS:
+        all_tests = []
+        seen_tests = set()
+        for file_path in sorted(changed_files):
+            content = yield self._command_output(['git', 'show', f'HEAD:{file_path}'])
+            if content is None:
                 yield self._addToLog('stdio', f'  Warning: Could not read {file_path} via git show\n')
                 continue
+            diff = yield self._command_output(['git', 'diff', '-U0', merge_base_range, '--', file_path])
+            tests = [item for item in self._tests_in_file(file_path, content, diff or '') if item['test'] not in seen_tests]
+            seen_tests.update(item['test'] for item in tests)
+            touched_count = sum(1 for item in tests if item['touched'])
+            yield self._addToLog('stdio', f'  Extracted {len(tests)} test(s) from {file_path}, {touched_count} of them added or modified\n')
+            all_tests.extend(tests)
 
-            content = file_log_observer.getStdout()
-            binary = self._get_binary_for_test_path(file_path)
-            test_names = self._extract_test_names_from_content(content)
-            yield self._addToLog('stdio', f'  Extracted {len(test_names)} test(s) from {file_path}\n')
-
-            if test_names:
-                tests_by_file[file_path] = [(binary, test) for test in test_names]
-
-        if not tests_by_file:
+        if not all_tests:
             yield self._addToLog('stdio', '\nCould not extract test names from modified files, will skip parallel safety testing\n')
             self.setProperty('modified_api_tests', [])
             return defer.returnValue(SKIPPED)
 
-        # Collect all tests with file info for round-robin selection in later step
-        seen_tests = {}
-        for file_path, tests in tests_by_file.items():
-            for binary, test in tests:
-                full_test_name = f'{binary}.{test}'
-                if full_test_name not in seen_tests:
-                    seen_tests[full_test_name] = {'file': file_path, 'test': full_test_name}
-        all_tests = list(seen_tests.values())
-
-        MAX_TESTS = 250
-        if all_tests:
-            total_tests = len(all_tests)
-            if total_tests > MAX_TESTS:
-                yield self._addToLog('stdio', f'\nWarning: Truncating to {MAX_TESTS} tests (was {total_tests})\n')
-                all_tests = all_tests[:MAX_TESTS]
-            yield self._addToLog('stdio', f'\nIdentified {len(all_tests)} API test(s) for parallel safety testing:\n')
-            for item in all_tests:
-                yield self._addToLog('stdio', f'  - {item["test"]}\n')
+        all_tests.sort(key=lambda item: not item['touched'])
+        if len(all_tests) > self.MAX_TESTS:
+            yield self._addToLog('stdio', f'\nWarning: Truncating to {self.MAX_TESTS} tests (was {len(all_tests)})\n')
+            all_tests = all_tests[:self.MAX_TESTS]
+        yield self._addToLog('stdio', f'\nIdentified {len(all_tests)} API test(s) for parallel safety testing:\n')
+        for item in all_tests:
+            yield self._addToLog('stdio', f"  - {item['test']}{' (added or modified)' if item['touched'] else ''}\n")
 
         self.setProperty('modified_api_tests', all_tests)
-        defer.returnValue(SUCCESS if all_tests else SKIPPED)
+        defer.returnValue(SUCCESS)
 
-    def find_test_names_from_patch(self, patch):
-        """Find modified API test files from patch"""
+    def find_test_names_from_changed_files(self, changed_files):
+        """Find modified API test files from changed files"""
         test_files = []
-        for line in patch.splitlines():
+        for line in changed_files.splitlines():
             match = re.search(self.RE_API_TEST, line, re.IGNORECASE)
             if match:
                 test_name = match.group(2).decode('utf-8')
@@ -6446,6 +7576,7 @@ class FilterAPITestsForPlatform(shell.ShellCommand, AddToLogMixin):
     description = ['filtering api tests for platform']
     descriptionDone = ['filtered api tests']
     UNSUPPORTED_PLATFORMS = ['gtk', 'wpe']
+    DEFAULT_IOS_SIMULATORS = 3
 
     def __init__(self, **kwargs):
         super().__init__(logEnviron=False, timeout=120, **kwargs)
@@ -6468,8 +7599,7 @@ class FilterAPITestsForPlatform(shell.ShellCommand, AddToLogMixin):
         platform = self.getProperty('platform')
         configuration = self.getProperty('configuration', 'debug')
 
-        # iOS simulators have significant boot overhead, so use a lower cap
-        MAX_TESTS = 5 if platform == 'ios' else 30
+        MAX_TESTS = max(1, self.child_processes(self.getProperty('additionalArguments')) - 1) if platform == 'ios' else 30
 
         self.log_observer = logobserver.BufferLogObserver(wantStdout=True, wantStderr=True)
         self.addLogObserver('stdio', self.log_observer)
@@ -6477,6 +7607,7 @@ class FilterAPITestsForPlatform(shell.ShellCommand, AddToLogMixin):
         self.command = [
             'python3', 'Tools/Scripts/run-api-tests',
             '--dump',
+            '--skip-blocklisted',
             f'--{configuration}',
         ]
         self.command += customBuildFlag(platform, self.getProperty('fullPlatform'))
@@ -6502,38 +7633,26 @@ class FilterAPITestsForPlatform(shell.ShellCommand, AddToLogMixin):
 
         yield self._addToLog('stdio', f'\nFound {len(available_tests)} available tests on this platform\n')
 
-        # Filter by availability and group by file
-        tests_by_file = {}
+        touched_by_file = {}
+        untouched_by_file = {}
         filtered_out = 0
+        available_by_name = self.index_available_tests(available_tests)
         for item in modified_tests:
-            test_name = item['test']
-            file_path = item['file']
-            if test_name in available_tests:
-                if file_path not in tests_by_file:
-                    tests_by_file[file_path] = []
-                tests_by_file[file_path].append(test_name)
-            else:
+            test_names = self.available_test_names(item, available_by_name)
+            if not test_names:
                 filtered_out += 1
+                continue
+            tests_by_file = touched_by_file if item.get('touched') else untouched_by_file
+            tests_by_file.setdefault(item['file'], []).extend(test_names)
 
         if filtered_out:
             yield self._addToLog('stdio', f'Filtered out {filtered_out} test(s) not available on this platform\n')
 
-        # Round-robin selection up to MAX_TESTS
         selected_tests = []
-        file_iterators = {f: iter(tests) for f, tests in tests_by_file.items()}
-        active_files = list(file_iterators.keys())
+        for tests_by_file in (touched_by_file, untouched_by_file):
+            selected_tests += self.round_robin(tests_by_file, MAX_TESTS - len(selected_tests), set(selected_tests))
 
-        while active_files and len(selected_tests) < MAX_TESTS:
-            for file_path in list(active_files):
-                if len(selected_tests) >= MAX_TESTS:
-                    break
-                try:
-                    test = next(file_iterators[file_path])
-                    selected_tests.append(test)
-                except StopIteration:
-                    active_files.remove(file_path)
-
-        total_available = sum(len(tests) for tests in tests_by_file.values())
+        total_available = len({test for tests_by_file in (touched_by_file, untouched_by_file) for tests in tests_by_file.values() for test in tests})
         truncated_count = total_available - len(selected_tests)
 
         if selected_tests:
@@ -6547,6 +7666,51 @@ class FilterAPITestsForPlatform(shell.ShellCommand, AddToLogMixin):
 
         self.setProperty('modified_api_tests', selected_tests)
         defer.returnValue(SUCCESS if selected_tests else SKIPPED)
+
+    @staticmethod
+    def child_processes(additional_arguments):
+        for argument in additional_arguments or []:
+            if argument.startswith('--child-processes='):
+                return int(argument.split('=', 1)[1])
+        return FilterAPITestsForPlatform.DEFAULT_IOS_SIMULATORS
+
+    @staticmethod
+    def index_available_tests(available_tests):
+        by_name = {}
+        by_swift_function = {}
+        for test in available_tests:
+            if '.' not in test:
+                continue
+            name = test.split('.', 1)[1]
+            by_name.setdefault(name, []).append(test)
+            if '/' in name and name.endswith(')'):
+                components = name.split('/')
+                by_swift_function.setdefault(components[-1].split('(', 1)[0], []).append((components[:-1], test))
+        return by_name, by_swift_function
+
+    @staticmethod
+    def available_test_names(item, available_by_name):
+        by_name, by_swift_function = available_by_name
+        if item.get('swift'):
+            suite, function = item['swift']
+            return sorted(test for suites, test in by_swift_function.get(function, []) if suite in suites)
+        return sorted(by_name.get(item['test'].split('.', 1)[1], []))
+
+    @staticmethod
+    def round_robin(tests_by_file, limit, already_selected):
+        selected = []
+        iterators = [iter(tests) for tests in tests_by_file.values()]
+        while iterators and len(selected) < limit:
+            for iterator in list(iterators):
+                if len(selected) >= limit:
+                    break
+                test = next(iterator, None)
+                if test is None:
+                    iterators.remove(iterator)
+                elif test not in already_selected:
+                    already_selected.add(test)
+                    selected.append(test)
+        return selected
 
     def doStepIf(self, step):
         return bool(self.getProperty('modified_api_tests', []))
@@ -6581,6 +7745,8 @@ class RunAPITestsParallelSafety(RunAPITests):
 
     @defer.inlineCallbacks
     def run(self):
+        self.log_observer_json = logobserver.BufferLogObserver()
+        self.addLogObserver('json', self.log_observer_json)
         self.log_observer = ParseByLineLogObserver(self.parseOutputLine)
         self.addLogObserver('stdio', self.log_observer)
 
@@ -6611,15 +7777,19 @@ class RunAPITestsParallelSafety(RunAPITests):
             '--verbose',
             f'--json-output={self.jsonFileName}'
         ]
+        if self._should_apply_failure_limits():
+            self.command.append('--skip-failing-tests')
 
         self.command += customBuildFlag(platform, self.getProperty('fullPlatform'))
+        self.command += self.getProperty('additionalArguments') or []
+        self.command.append('--skip-blocklisted')
 
         # Add each test with its own --test-parallel-safety flag
         for test in modified_tests:
             self.command += ['--test-parallel-safety', test]
 
         if SHOULD_FILTER_LOGS is True:
-            self.command = self.shell_command(' '.join(self.command) + ' 2>&1 | Tools/Scripts/filter-test-logs api')
+            self.command = self.shell_command(' '.join(quote(str(argument)) for argument in self.command) + ' 2>&1 | Tools/Scripts/filter-test-logs api')
 
         yield self._addToLog('stdio', f'Running parallel safety testing on {len(modified_tests)} test(s)\n')
         yield self._addToLog('stdio', f'Command: {" ".join(self.command)}\n\n')
@@ -6628,6 +7798,19 @@ class RunAPITestsParallelSafety(RunAPITests):
 
         if self.failedTestCount:
             rc = FAILURE
+
+        if rc == FAILURE:
+            failures = yield self.parse_and_set_failures()
+            unsafe_tests = sorted(set(failures).intersection(modified_tests))
+            background_failures = sorted(set(failures).difference(modified_tests))
+            if background_failures:
+                yield self._addToLog('background-failures', f"Ignoring {len(background_failures)} failure(s) in tests that only ran as background load: {', '.join(background_failures)}\n")
+            if unsafe_tests:
+                self.failedTestCount = len(unsafe_tests)
+                self.report_tests_unsafe_in_parallel(unsafe_tests)
+            elif failures:
+                self.failedTestCount = len(background_failures)
+                rc = WARNINGS
 
         if SHOULD_FILTER_LOGS is True:
             self.steps_to_add += [
@@ -6650,6 +7833,19 @@ class RunAPITestsParallelSafety(RunAPITests):
         # No retry needed for parallel safety tests - failures are legitimate
         pass
 
+    def report_tests_unsafe_in_parallel(self, tests):
+        """Fail the build even though the API test runs passed, which would otherwise make SetBuildSummary report success."""
+        pluralSuffix = 's' if len(tests) > 1 else ''
+        pronoun = 'them' if len(tests) > 1 else 'it'
+        message = f"Found {len(tests)} API test{pluralSuffix} that failed when run in parallel: {', '.join(tests[:self.NUM_FAILURES_TO_DISPLAY])}"
+        if len(tests) > self.NUM_FAILURES_TO_DISPLAY:
+            message += ' ...'
+        message += f'. Fix {pronoun} or add {pronoun} to Tools/Scripts/webkitpy/api_tests/blocklist.txt'
+        self.descriptionDone = message
+        self.build.results = FAILURE
+        self.setProperty('force_build_success', False)
+        self.setProperty('build_summary', message)
+
     def analyze_failures_using_results_db(self, failures):
         # Skip results DB checking for parallel safety tests
         pass
@@ -6661,6 +7857,8 @@ class RunAPITestsParallelSafety(RunAPITests):
         modified_tests = self.getProperty('modified_api_tests', [])
         if self.results == SUCCESS:
             return {'step': f'Passed parallel safety for {len(modified_tests)} test(s)'}
+        if self.results == WARNINGS:
+            return {'step': f'Passed parallel safety for {len(modified_tests)} test(s), ignored {self.failedTestCount} background failure(s)'}
 
         if self.failedTestCount:
             self.failedTestPluralSuffix = '' if self.failedTestCount == 1 else 's'
@@ -6668,6 +7866,142 @@ class RunAPITestsParallelSafety(RunAPITests):
             return {'step': status}
 
         return super().getResultSummary()
+
+
+class FindChangedAPITests(shell.ShellCommand):
+    name = 'find-changed-api-tests'
+    description = ['finding changed api tests']
+    descriptionDone = ['Found changed API tests']
+    RE_CHANGED_TEST = re.compile(r'^    (?P<test>\S+) \((?P<path>\S+)\)$')
+
+    def __init__(self, **kwargs):
+        super().__init__(logEnviron=False, timeout=5 * 60, **kwargs)
+
+    @defer.inlineCallbacks
+    def run(self):
+        self.log_observer = logobserver.BufferLogObserver()
+        self.addLogObserver('stdio', self.log_observer)
+
+        platform = self.getProperty('platform')
+        base = f"remotes/{self.getProperty('remote', 'origin')}/{self.getProperty('github.base.ref', DEFAULT_BRANCH)}"
+        self.command = ['python3', f'Tools/Scripts/run-{platform}-tests', f"--{self.getProperty('configuration')}", '--changed-since', base, '-l']
+
+        rc = yield super().run()
+        changed_tests = {}
+        if rc == SUCCESS:
+            for line in self.log_observer.getStdout().splitlines():
+                if match := self.RE_CHANGED_TEST.match(line):
+                    changed_tests[match.group('test')] = match.group('path')
+        self.setProperty('changed_api_tests', changed_tests)
+
+        if rc != SUCCESS:
+            return defer.returnValue(WARNINGS)
+        return defer.returnValue(SUCCESS if changed_tests else SKIPPED)
+
+    def hideStepIf(self, results, step):
+        return results == SKIPPED
+
+    def getResultSummary(self):
+        changed_tests = self.getProperty('changed_api_tests', {})
+        if self.results == SUCCESS:
+            return {'step': f'Found {len(changed_tests)} changed API test(s)'}
+        if self.results == SKIPPED:
+            return {'step': 'No API tests changed'}
+        if self.results == WARNINGS:
+            return {'step': 'Unable to find changed API tests'}
+        return super().getResultSummary()
+
+
+class RunAPITestsInStressMode(RunAPITests):
+    name = 'run-api-tests-in-stress-mode'
+    description = ['running changed API tests in stress mode']
+    suffix = 'api_stress_mode'
+    haltOnFailure = True
+    REPEAT_EACH = 20
+
+    def doStepIf(self, step):
+        return bool(self.getProperty('changed_api_tests', {}))
+
+    def hideStepIf(self, results, step):
+        return not self.doStepIf(step)
+
+    def changed_expectations(self):
+        tests = set()
+        for test, path in self.getProperty('changed_api_tests', {}).items():
+            if path.endswith('TestExpectations.json'):
+                program, separator, test_case = test.partition(':')
+                tests.add(f'{program}.{test_case}' if separator and not test_case.startswith('/') else test)
+        return tests
+
+    def has_changed_expectation(self, failure):
+        tests = self.changed_expectations()
+        return failure in tests or any(failure.startswith((f'{test}:', f'{test}.')) for test in tests)
+
+    @defer.inlineCallbacks
+    def run(self):
+        self.log_observer_json = logobserver.BufferLogObserver()
+        self.addLogObserver('json', self.log_observer_json)
+        self.log_observer = ParseByLineLogObserver(self.parseOutputLine)
+        self.addLogObserver('stdio', self.log_observer)
+
+        platform = self.getProperty('platform')
+        changed_tests = sorted(self.getProperty('changed_api_tests', {}))
+        self.command = ['python3', f'Tools/Scripts/run-{platform}-tests', f"--{self.getProperty('configuration')}",
+                        f'--json-output={self.jsonFileName}', '--repeat-each', str(self.REPEAT_EACH)] + [quote(test) for test in changed_tests]
+        if SHOULD_FILTER_LOGS is True:
+            self.command = self.shell_command(' '.join(self.command) + ' 2>&1 | Tools/Scripts/filter-test-logs api')
+
+        rc = yield shell.Test.run(self)
+        failures = yield self.parse_and_set_failures()
+        if rc not in [SUCCESS, WARNINGS] and not failures:
+            message = f'{RunWebKitTestsInStressMode.FAILURE_MSG_IN_STRESS_MODE}, but its results could not be parsed'
+            self.descriptionDone = message
+            self.setProperty('build_summary', message)
+        elif failures:
+            yield self._addToLog(self.test_failures_log_name, '\n'.join(failures))
+            excusable = [failure for failure in failures if not self.has_changed_expectation(failure)]
+            excused_flakes = set()
+            if excusable:
+                yield self.filter_api_test_failures_using_results_db(excusable)
+                if remaining := set(self.failing_tests_filtered):
+                    excused_flakes = yield self.pre_existing_flakes_using_results_db(remaining)
+                    self.pre_existing_flakes_in_results_db = {test: self.pre_existing_flakes_in_results_db[test] for test in excused_flakes}
+            excused = set(self.pre_existing_failures_in_results_db) | excused_flakes
+            if blamed := sorted(set(failures) - excused):
+                message = f"{RunWebKitTestsInStressMode.FAILURE_MSG_IN_STRESS_MODE}: {', '.join(blamed[:self.NUM_FAILURES_TO_DISPLAY])}"
+                if len(blamed) > self.NUM_FAILURES_TO_DISPLAY:
+                    message += ' ...'
+                self.descriptionDone = message
+                self.setProperty('build_summary', message)
+                rc = FAILURE
+            else:
+                self.descriptionDone = self.results_db_ignore_message()
+                rc = SUCCESS
+        else:
+            self.descriptionDone = f'Passed {len(changed_tests)} changed API test(s) {self.REPEAT_EACH} times'
+
+        if SHOULD_FILTER_LOGS is True:
+            self.steps_to_add += [
+                GenerateS3URL(
+                    f"{self.getProperty('fullPlatform')}-{self.getProperty('archForUpload')}-{self.getProperty('configuration')}-{self.name}",
+                    extension='txt',
+                    additions=f'{self.build.number}',
+                    content_type='text/plain',
+                    alwaysRun=True,
+                ), UploadFileToS3(
+                    'logs.txt',
+                    links={self.name: 'Full logs'},
+                    content_type='text/plain',
+                    alwaysRun=True,
+                )
+            ]
+        self.build.addStepsAfterCurrentStep(self.steps_to_add)
+        defer.returnValue(rc)
+
+    def getResultSummary(self):
+        if self.cancelled_due_to_huge_logs:
+            return {'step': MSG_FOR_EXCESSIVE_LOGS, 'build': MSG_FOR_EXCESSIVE_LOGS}
+        return {'step': self.descriptionDone if isinstance(self.descriptionDone, str) else self.name}
 
 
 class ArchiveTestResults(shell.ShellCommand):
@@ -6695,7 +8029,31 @@ class UploadTestResults(transfer.FileUpload):
         kwargs['masterdest'] = Interpolate('public_html/results/%(prop:buildername)s/%(prop:change_id)s-%(prop:buildnumber)s{}.zip'.format(identifier))
         kwargs['mode'] = 0o0644
         kwargs['blocksize'] = 1024 * 256
+        kwargs['maxsize'] = MAX_UPLOAD_SIZE
         super().__init__(**kwargs)
+
+    def resultsDownloadURL(self):
+        path = self.masterdest.replace('public_html/results/', '')
+        return '{}{}'.format(S3_RESULTS_URL, path)
+
+    def getLastBuildStepByName(self, name):
+        for step in reversed(self.build.executedSteps):
+            if name in step.name:
+                return step
+        return None
+
+    def addCustomURLs(self):
+        step = self.getLastBuildStepByName(RunWebKitTests.name)
+        if not step:
+            step = self
+        step.addURL('download layout test results', self.resultsDownloadURL())
+
+    @defer.inlineCallbacks
+    def run(self):
+        rc = yield super().run()
+        if rc == SUCCESS:
+            self.addCustomURLs()
+        defer.returnValue(rc)
 
 
 class ExtractTestResults(master.MasterShellCommand):
@@ -6711,16 +8069,12 @@ class ExtractTestResults(master.MasterShellCommand):
 
         self.zipFile = Interpolate('public_html/results/%(prop:buildername)s/%(prop:change_id)s-%(prop:buildnumber)s{}.zip'.format(identifier))
         self.resultDirectory = Interpolate('public_html/results/%(prop:buildername)s/%(prop:change_id)s-%(prop:buildnumber)s{}'.format(identifier))
-        self.command = ['unzip', '-q', '-o', self.zipFile, '-d', self.resultDirectory]
+        self.command = ['python3', '../Shared/extract-zip', self.zipFile, self.resultDirectory]
 
         super().__init__(command=self.command, logEnviron=False)
 
     def resultDirectoryURL(self):
         path = self.resultDirectory.replace('public_html/results/', '') + '/'
-        return '{}{}'.format(S3_RESULTS_URL, path)
-
-    def resultsDownloadURL(self):
-        path = self.zipFile.replace('public_html/results/', '')
         return '{}{}'.format(S3_RESULTS_URL, path)
 
     def getLastBuildStepByName(self, name):
@@ -6734,12 +8088,27 @@ class ExtractTestResults(master.MasterShellCommand):
         if not step:
             step = self
         step.addURL('view layout test results', self.resultDirectoryURL() + 'results.html')
-        step.addURL('download layout test results', self.resultsDownloadURL())
+
+    def archiveSizeText(self):
+        try:
+            size = os.path.getsize(self.zipFile)
+        except OSError:
+            return ''
+        return f' ({size / (1024 * 1024):.1f} MB archive)'
 
     @defer.inlineCallbacks
     def run(self):
-        rc = yield super().run()
+        size_text = self.archiveSizeText()
+        try:
+            rc = yield super().run()
+        except Exception as e:
+            # Extraction just unzips the already-uploaded results archive on the buildmaster; a
+            # stall or kill here (e.g. disk pressure) shouldn't fail the build, the tests already ran.
+            if getattr(self, 'stdio_log', None) is not None:
+                yield self.stdio_log.addStdout(f'\nFailed to extract test results{size_text}: {e}\n')
+            rc = FAILURE
         self.addCustomURLs()
+        self.descriptionDone = [f'Extracted test results{size_text}' if rc == SUCCESS else f'Failed to extract test results{size_text}']
         defer.returnValue(rc)
 
 
@@ -6751,8 +8120,9 @@ class PrintConfiguration(steps.ShellSequence, ShellMixin):
     warnOnFailure = False
     logEnviron = False
     command_list_generic = [['hostname']]
-    command_list_apple = [['df', '-hl'], ['date'], ['sw_vers'], ['system_profiler', 'SPSoftwareDataType', 'SPHardwareDataType'], ['cat', '/usr/share/zoneinfo/+VERSION'], ['xcodebuild', '-sdk', '-version']]
-    command_list_linux = [['df', '-hl', '--exclude-type=fuse.portal'], ['date'], ['uname', '-a'], ['uptime']]
+    command_list_apple = [['df', '-hl'], ['date'], ['sw_vers'], ['uname', '-m'], ['system_profiler', 'SPSoftwareDataType', 'SPHardwareDataType'], ['cat', '/usr/share/zoneinfo/+VERSION'], ['xcodebuild', '-sdk', '-version']]
+    command_list_linux = [['df', '-hl', '--exclude-type=fuse.portal'], ['date'], ['uname', '-a'], ['uname', '-m'], ['uptime']]
+    command_list_win = [['cmd', '/c', 'ver']]
 
     def __init__(self, **kwargs):
         super().__init__(timeout=60, **kwargs)
@@ -6772,6 +8142,8 @@ class PrintConfiguration(steps.ShellSequence, ShellMixin):
             command_list.extend(self.command_list_linux)
             if platform in ('gtk', 'wpe'):
                 command_list.append(self.shell_command('if test -f /etc/build-info; then cat /etc/build-info; else cat /etc/os-release; fi'))
+        elif platform == 'win':
+            command_list.extend(self.command_list_win)
 
         for command in command_list:
             self.commands.append(util.ShellArg(command=command, logname='stdio'))
@@ -6785,6 +8157,7 @@ class PrintConfiguration(steps.ShellSequence, ShellMixin):
             return 'Unknown'
 
         build_to_name_mapping = {
+            '27': 'Golden Gate',
             '26': 'Tahoe',
             '15': 'Sequoia',
             '14': 'Sonoma'
@@ -6797,10 +8170,21 @@ class PrintConfiguration(steps.ShellSequence, ShellMixin):
 
     def parseAndValidate(self, logText):
         os_version, os_name, xcode_version = '', '', ''
+
+        # GlibPort.architecture maps aarch64 to arm64, which is the name results.webkit.org stores.
+        if match := re.search(r'^(arm64|arm64_32|aarch64|x86_64)$', logText, re.MULTILINE):
+            self.setProperty('machine_architecture', 'arm64' if match.group(1) == 'aarch64' else match.group(1))
+
         match = re.search('ProductVersion:[ \t]*(.+?)\n', logText)
         if match:
             os_version = match.group(1).strip()
             os_name = self.convert_build_to_os_name(os_version)
+
+        # Windows post-commit testers report platform.win32_ver()'s major.minor.build ('10.0.26100'),
+        # which `ver` prints followed by the revision, and name it after the major version.
+        if match := re.search(r'Microsoft Windows \[Version (\d+)\.(\d+)\.(\d+)', logText):
+            os_version = '.'.join(match.groups())
+            os_name = f'Win{match.group(1)}'
 
         xcode_re = sdk_re = 'Xcode[ \t]+?([0-9.]+?)\n'
         match = re.search(xcode_re, logText)
@@ -6833,10 +8217,12 @@ class PrintConfiguration(steps.ShellSequence, ShellMixin):
                 self.build.stopBuild(reason=details, results=FAILURE)
                 self.build.buildFinished([message], FAILURE)
         elif os_version_builder and xcode_version_builder:
-            ob_major, ob_minor = os_version_builder.split('.')[:2]
-            xb_major, xb_minor = xcode_version_builder.split('.')[:2]
-            xc_major, xc_minor = xcode_version.split('.')[:2]
-            if (os_major, os_minor) != (ob_major, ob_minor) or (xc_major, xc_minor) != (xb_major, xb_minor):
+            # Binaries built on one minor OS or Xcode release run fine on another minor release of the same major version.
+            # FIXME: Make the fleet uniform so builders and testers run the same minor OS and Xcode releases, then compare minor versions again.
+            ob_major = os_version_builder.split('.')[0]
+            xb_major = xcode_version_builder.split('.')[0]
+            xc_major = xcode_version.split('.')[0]
+            if os_major != ob_major or xc_major != xb_major:
                 message = f'Error: OS/SDK version mismatch, please inform an admin.'
                 detailed_message = message + f' Builder: OS={os_version_builder}, Xcode={xcode_version_builder}; Tester: OS={os_version}, Xcode={xcode_version}'
                 self.build.stopBuild(reason=detailed_message, results=FAILURE)
@@ -6849,7 +8235,7 @@ class PrintConfiguration(steps.ShellSequence, ShellMixin):
         configuration = 'Printed configuration'
         os_version = self.getProperty('os_version', '')
         if os_version:
-            os_name = self.convert_build_to_os_name(os_version)
+            os_name = self.getProperty('os_name', '') or self.convert_build_to_os_name(os_version)
             configuration = 'OS: {} ({})'.format(os_name, os_version)
 
         xcode_version = self.getProperty('xcode_version', '')
@@ -6858,7 +8244,6 @@ class PrintConfiguration(steps.ShellSequence, ShellMixin):
         return {'step': configuration}
 
 
-# FIXME: We should be able to remove this step once abandoning patch workflows
 class CleanGitRepo(steps.ShellSequence, ShellMixin):
     name = 'clean-up-git-repo'
     haltOnFailure = False
@@ -6884,7 +8269,6 @@ class CleanGitRepo(steps.ShellSequence, ShellMixin):
 
         for command in [
             self.shell_command('git rebase --abort || {}'.format(self.shell_exit_0())),
-            self.shell_command('git am --abort || {}'.format(self.shell_exit_0())),
             self.shell_command('git cherry-pick --abort || {}'.format(self.shell_exit_0())),
             ['git', 'clean', '-f', '-d'],  # Remove any left-over layout test results, added files, etc.
             self.shell_command(f'git switch --progress -d --discard-changes {self.git_remote}/{self.default_branch} || git switch --progress -d --discard-changes {self.default_branch} || git switch --progress -d --discard-changes'),  # Detach to either origin/main or main or HEAD
@@ -6933,12 +8317,89 @@ class CleanWebKitBuildIfBaseChanged(steps.ShellSequence):
         return {'step': self.descriptionDone[0]}
 
 
-class PushCommitToWebKitRepo(shell.ShellCommand):
+class AcquireLandingLock(buildstep.BuildStep, AddToLogMixin):
+    # Builds must take turns from the rebase in Canonicalize to the push in PushCommitToWebKitRepo, and buildbot locks can
+    # only be held by a single step or by a whole build. PushCommitToWebKitRepo releases the lock; a build that stops
+    # earlier releases it by finishing.
+    name = 'acquire-landing-lock'
+    description = ['Waiting for other pull requests to land']
+    descriptionDone = ['Acquired landing lock']
+    POLL_INTERVAL = 2
+
+    holder = None
+    waiting = []
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.deferred = None
+
+    @classmethod
+    def release(cls, build):
+        if cls.holder is build:
+            cls.holder = None
+
+    @classmethod
+    def blocker(cls, build):
+        for other in [cls.holder] + cls.waiting:
+            if other is build:
+                return None
+            if other and not other.finished:
+                return other
+        return None
+
+    @defer.inlineCallbacks
+    def run(self):
+        start_time = time.time()
+        last_blocker = None
+        AcquireLandingLock.waiting.append(self.build)
+        try:
+            while blocker := self.blocker(self.build):
+                if self.stopped:
+                    return CANCELLED
+                if blocker is not last_blocker:
+                    last_blocker = blocker
+                    yield self._addToLog('stdio', f"Waiting for {blocker.getProperty('buildername', '')} build {blocker.getProperty('buildnumber', '')} (PR #{blocker.getProperty('github.number', '')}) to land.\n")
+                self.deferred = task.deferLater(reactor, self.POLL_INTERVAL, lambda: None)
+                try:
+                    yield self.deferred
+                except defer.CancelledError:
+                    return CANCELLED
+            AcquireLandingLock.holder = self.build
+        finally:
+            AcquireLandingLock.waiting.remove(self.build)
+
+        if last_blocker:
+            yield self._addToLog('stdio', f'Acquired the landing lock after {int(time.time() - start_time)} seconds.\n')
+        return SUCCESS
+
+    def getResultSummary(self):
+        if self.results == SUCCESS:
+            return {'step': 'Acquired landing lock'}
+        return {'step': 'Stopped waiting for landing lock'}
+
+    def interrupt(self, reason):
+        if self.deferred and not self.deferred.called:
+            self.deferred.cancel()
+        return super().interrupt(reason)
+
+
+class PushedCommitMixin(object):
+    # The push output doesn't name the commit when the remote already has it, as on a retry after GitHub applied a push
+    # but reported it as failed, so ask git.
+    @defer.inlineCallbacks
+    def pushed_commit(self):
+        command = yield self.makeRemoteShellCommand(command=['git', 'rev-parse', 'HEAD'], collectStdout=True)
+        yield self.runCommand(command)
+        sha = command.stdout.strip()
+        return sha if command.results() == SUCCESS and re.fullmatch(r'[0-9a-f]{40}', sha) else None
+
+
+class PushCommitToWebKitRepo(shell.ShellCommand, PushedCommitMixin):
     name = 'push-commit-to-webkit-repo'
     descriptionDone = ['Pushed commit to WebKit repository']
     haltOnFailure = False
     MAX_RETRY = 2
-    HASH_RE = re.compile(r'\s+[0-9a-f]+\.\.+(?P<hash>[0-9a-f]+)\s+')
+    RETRY_DELAY = 10
 
     def __init__(self, **kwargs):
         super().__init__(logEnviron=False, timeout=300, **kwargs)
@@ -6953,67 +8414,40 @@ class PushCommitToWebKitRepo(shell.ShellCommand):
         self.env['GIT_USER'] = username
         self.env['GIT_PASSWORD'] = access_token
 
-        self.log_observer = logobserver.BufferLogObserver(wantStderr=True)
-        self.addLogObserver('stdio', self.log_observer)
-
         rc = yield super().run()
 
         if rc == SUCCESS:
-            log_text = self.log_observer.getStdout() + self.log_observer.getStderr()
-            landed_hash = self.hash_from_commit_text(log_text)
+            AcquireLandingLock.release(self.build)
+            landed_hash = yield self.pushed_commit()
             if landed_hash:
                 self.setProperty('landed_hash', landed_hash)
 
             steps_to_add = [
                 DetermineLandedIdentifier(),
                 LeaveComment(),
-                RemoveFlagsOnPatch(), RemoveLabelsFromPullRequest(),
+                RemoveLabelsFromPullRequest(),
                 CloseBug(),
             ]
             self.build.addStepsAfterCurrentStep(steps_to_add)
 
         else:
+            self.setProperty('build_summary', '')
             retry_count = int(self.getProperty('retry_count', 0))
             if retry_count < self.MAX_RETRY:
                 self.setProperty('retry_count', retry_count + 1)
                 if self.getProperty('github.number', ''):
+                    # This is for GitHub errors. Only merge queue builds push, and this build still holds the landing
+                    # lock, so the same commit can be pushed again.
                     self.build.addStepsAfterCurrentStep([
-                        CleanGitRepo(),
-                        CheckOutSource(),
-                        FetchBranches(),
-                        UpdateWorkingDirectory(),
-                        ShowIdentifier(),
-                        CheckOutPullRequest(),
-                        AddReviewerToCommitMessage(),
-                        Canonicalize(),
-                        ValidateChange(verifyMergeQueue=True, verifyNoDraftForMergeQueue=True, verifyObsolete=False, enableSkipEWSLabel=False),
-                        PushPullRequestBranch(),
-                        UpdatePullRequest(),
-                        PushCommitToWebKitRepo(),
-                    ])
-                else:
-                    self.build.addStepsAfterCurrentStep([
-                        CleanGitRepo(),
-                        CheckOutSource(),
-                        FetchBranches(),
-                        UpdateWorkingDirectory(),
-                        ShowIdentifier(),
-                        ApplyPatch(),
-                        AddReviewerToCommitMessage(),
-                        Canonicalize(),
-                        ValidateChange(addURLs=False, verifycqplus=True),
+                        WaitForDuration(duration=self.RETRY_DELAY),
                         PushCommitToWebKitRepo(),
                     ])
                 return defer.returnValue(rc)
 
-            if self.getProperty('github.number', ''):
-                self.setProperty('comment_text', 'merge-queue failed to commit PR to repository. To retry, remove any blocking labels and re-apply merge-queue label')
-            else:
-                patch_id = self.getProperty('patch_id', '')
-                self.setProperty('comment_text', f'commit-queue failed to commit attachment {patch_id} to WebKit repository. To retry, please set cq+ flag again.')
-
+            AcquireLandingLock.release(self.build)
+            self.setProperty('comment_text', 'merge-queue failed to commit PR to repository. To retry, remove any blocking labels and re-apply merge-queue label')
             self.setProperty('build_finish_summary', 'Failed to commit to WebKit repository')
-            self.build.addStepsAfterCurrentStep([LeaveComment(), SetCommitQueueMinusFlagOnPatch(), BlockPullRequest()])
+            self.build.addStepsAfterCurrentStep([LeaveComment(), BlockPullRequest()])
 
         defer.returnValue(rc)
 
@@ -7024,12 +8458,6 @@ class PushCommitToWebKitRepo(shell.ShellCommand):
 
     def doStepIf(self, step):
         return CURRENT_HOSTNAME in EWS_BUILD_HOSTNAMES
-
-    def hash_from_commit_text(self, commit_text):
-        match = self.HASH_RE.search(commit_text)
-        if match:
-            return match.group('hash')
-        return None
 
 
 class DetermineLandedIdentifier(shell.ShellCommand):
@@ -7076,8 +8504,11 @@ class DetermineLandedIdentifier(shell.ShellCommand):
             else:
                 rc = FAILURE
 
-        self.setProperty('comment_text', self.comment_text_for_bug(landed_hash, self.identifier))
-        commit_summary = f'Committed {self.identifier or landed_hash}'
+        # landed_hash is a full hash, and comments and summaries have always shown the 12 characters that git push prints.
+        # identifier_for_hash() returns the hash it was given when it can't find an identifier.
+        short_hash = landed_hash[:12] if landed_hash else landed_hash
+        self.setProperty('comment_text', self.comment_text_for_bug(short_hash, self.identifier))
+        commit_summary = f"Committed {self.identifier if self.identifier and '@' in self.identifier else short_hash}"
         self.descriptionDone = commit_summary
         self.setProperty('build_summary', commit_summary)
         self.addURL(self.identifier, self.url_for_identifier(self.identifier))
@@ -7108,21 +8539,16 @@ class DetermineLandedIdentifier(shell.ShellCommand):
 
     def comment_text_for_bug(self, hash=None, identifier=None):
         identifier_str = identifier if identifier and '@' in identifier else '?'
-        comment = '{} {} ({}): <{}>'.format(
-            'Test gardening commit' if self.getProperty('is_test_gardening') else 'Committed',
-            identifier_str, hash, self.url_for_identifier(identifier),
-        )
+        commit_type = 'Test gardening commit' if self.getProperty('is_test_gardening') else 'Committed'
+        comment = f'{commit_type} {identifier_str} ({hash}): <{self.url_for_identifier(identifier)}>'
 
-        patch_id = self.getProperty('patch_id', '')
-        if patch_id:
-            comment += f'\n\nAll reviewed patches have been landed. Closing bug and clearing flags on attachment {patch_id}.'
         pr_number = self.getProperty('github.number', '')
         if pr_number:
             comment += f'\n\nReviewed commits have been landed. Closing PR #{pr_number} and removing active labels.'
         return comment
 
 
-class CheckStatusOnEWSQueues(buildstep.BuildStep, BugzillaMixin):
+class CheckStatusOnEWSQueues(buildstep.BuildStep, AddToLogMixin):
     name = 'check-status-on-other-ewses'
     descriptionDone = ['Checked change status on other queues']
 
@@ -7146,7 +8572,7 @@ class CheckStatusOnEWSQueues(buildstep.BuildStep, BugzillaMixin):
 
     @defer.inlineCallbacks
     def run(self):
-        change_id = self.getProperty('github.head.sha', self.getProperty('patch_id', ''))
+        change_id = self.getProperty('github.head.sha', '')
         change_status_on_mac_wk2 = yield self.get_change_status(change_id, 'mac-wk2')
         if change_status_on_mac_wk2 == SUCCESS:
             self.setProperty('passed_mac_wk2', True)
@@ -7156,7 +8582,13 @@ class CheckStatusOnEWSQueues(buildstep.BuildStep, BugzillaMixin):
             self.setProperty('passed_mac_wk2', None)
         defer.returnValue(SUCCESS)
 
+    def doStepIf(self, step):
+        # Without relevant changes, nothing will be tested, so there is no status to wait for.
+        return bool(self.getProperty('build_relevant', True))
+
     def getResultSummary(self):
+        if self.results == SKIPPED:
+            return {'step': 'Skipped checking change status on other queues'}
         passed_mac_wk2 = self.getProperty('passed_mac_wk2')
         if passed_mac_wk2 is True:
             return {'step': 'mac-wk2 tests already passed'}
@@ -7286,13 +8718,15 @@ class MapBranchAlias(shell.ShellCommand):
     def doStepIf(self, step):
         if not self.getProperty('github.number'):
             return False
-        return self.getProperty('github.base.ref', DEFAULT_BRANCH) != DEFAULT_BRANCH
+        # Feature branches may be contained by the default branch or a production branch, but should never be re-mapped
+        branch = self.getProperty('github.base.ref', DEFAULT_BRANCH)
+        return branch != DEFAULT_BRANCH and not is_feature_branch(branch)
 
     def hideStepIf(self, results, step):
         return not self.doStepIf(step)
 
 
-class ValidateChangeContent(shell.ShellCommand, AddToLogMixin):
+class ValidateChangeContent(PerBuildStdioLogMixin, shell.ShellCommand, AddToLogMixin):
     name = 'validate-change-content'
     haltOnFailure = True
     flunkOnFailure = True
@@ -7349,21 +8783,20 @@ class ValidateChangeContent(shell.ShellCommand, AddToLogMixin):
         return results == SUCCESS or not self.doStepIf(step)
 
     @defer.inlineCallbacks
-    def run(self, BufferLogObserverClass=logobserver.BufferLogObserver):
+    def run(self):
         remote = self.getProperty('remote', DEFAULT_REMOTE)
         base_ref = self.getProperty('github.base.ref', DEFAULT_BRANCH)
         self.command = ['git', '-c', 'color.ui=false', 'diff', f'remotes/{remote}/{base_ref}...HEAD']
 
-        self.log_observer = BufferLogObserverClass(wantStderr=True)
-        self.addLogObserver('stdio', self.log_observer)
-
-        rc = yield super().run()
+        cmd = yield self.makeRemoteShellCommand(collectStdout=True)
+        yield self.runCommand(cmd)
+        rc = cmd.results()
 
         if rc != SUCCESS:
             self.summary = 'Failed to check for conflict markers'
             return defer.returnValue(SKIPPED)
 
-        locations = self.conflict_markers_in_diff(self.log_observer.getStdout())
+        locations = self.conflict_markers_in_diff(cmd.stdout)
         if not locations:
             self.summary = 'No conflict markers found'
             return defer.returnValue(SUCCESS)
@@ -7427,21 +8860,18 @@ class ValidateSquashed(shell.ShellCommand, AddToLogMixin):
         yield self._addToLog('stdio', '\n')
 
         pr_number = self.getProperty('github.number')
-        patch_id = self.getProperty('patch_id')
 
         if rc != SUCCESS:
             self.summary = 'Failed to check if commit is squashed'
             comment = self.summary
             if pr_number:
                 comment = f"{self.summary}, please re-add `Merge-Queue` to PR #{pr_number} to land it."
-            elif patch_id:
-                comment = f"{self.summary}, please add cq+ to attachment {patch_id} to land it."
 
             self.setProperty('build_finish_summary', self.summary)
             self.setProperty('comment_text', comment)
             self.build.addStepsAfterCurrentStep([
                 LeaveComment(),
-                BlockPullRequest() if pr_number else SetCommitQueueMinusFlagOnPatch(),
+                BlockPullRequest(),
             ])
             return defer.returnValue(rc)
 
@@ -7471,15 +8901,13 @@ class ValidateSquashed(shell.ShellCommand, AddToLogMixin):
             comment = 'This change contains multiple commits which are not squashed together'
             if pr_number:
                 comment = f"{comment}, blocking PR #{pr_number}"
-            elif patch_id:
-                comment = f"{comment}, rejecting attachment {patch_id} from commit queue"
             comment += '. Please squash the commits to land.'
 
         self.setProperty('comment_text', comment)
         self.setProperty('build_finish_summary', self.summary)
         self.build.addStepsAfterCurrentStep([
             LeaveComment(),
-            BlockPullRequest() if pr_number else SetCommitQueueMinusFlagOnPatch(),
+            BlockPullRequest(),
         ])
         defer.returnValue(FAILURE)
 
@@ -7578,7 +9006,6 @@ class ValidateCommitMessage(steps.ShellSequence, ShellMixin, AddToLogMixin):
         'Unreviewed',
         'Versioning.',
     )
-    RE_CHANGELOG = br'^(\+\+\+)\s+(.*/ChangeLog.*)'
     BY_RE = re.compile(r'.+\s+by\s+(.+)$')
     SPLIT_RE = re.compile(r'\s+and\s+|,\s*and\s*|,\s*')
 
@@ -7608,13 +9035,6 @@ class ValidateCommitMessage(steps.ShellSequence, ShellMixin, AddToLogMixin):
         sourcestamp = self.build.getSourceStamp(self.getProperty('codebase', ''))
         if sourcestamp and sourcestamp.changes:
             return sourcestamp.changes[0].files
-        if sourcestamp and sourcestamp.patch:
-            files = []
-            for line in sourcestamp.patch[1].splitlines():
-                match = re.search(self.RE_CHANGELOG, line)
-                if match:
-                    files.append(match.group(1).decode('utf-8'))
-            return files
         return []
 
     @defer.inlineCallbacks
@@ -7623,22 +9043,20 @@ class ValidateCommitMessage(steps.ShellSequence, ShellMixin, AddToLogMixin):
         head_ref = self.getProperty('github.head.ref', 'HEAD')
         valid_reviewers = self.getProperty('valid_reviewers', [])
         invalid_reviewers = self.getProperty('invalid_reviewers', [])
+        is_cherry_pick = self.getProperty('classification', []) == ['Cherry-pick']
         reviewer_error_msg = '' if valid_reviewers else ' and no valid reviewer found'
         invalid_msg = ' and {} are not reviewers' if len(invalid_reviewers) > 1 else ' and {} is not a reviewer'
         if invalid_reviewers:
             reviewer_error_msg = invalid_msg.format(', '.join(invalid_reviewers))
 
         self.commands = []
+        reviewed_strings = '\\|'.join(self.REVIEWED_STRINGS)
+        reviewed_by_strings = '\\|'.join(self.REVIEWED_STRINGS[:3])
         commands = [
             f"git log {head_ref} ^{base_ref} | grep -q '{self.OOPS_RE}' && echo 'Commit message contains (OOPS!){reviewer_error_msg}' || test $? -eq 1",
             f"git log {head_ref} ^{base_ref} | grep -q 'by NOBODY' && echo 'Commit message contains \"by NOBODY\"{reviewer_error_msg}' || test $? -eq 1",
-            "git log {} ^{} > commit_msg.txt; grep -q '\\({}\\)' commit_msg.txt || echo 'No reviewer information in commit message';".format(
-                head_ref, base_ref,
-                '\\|'.join(self.REVIEWED_STRINGS)
-            ), "git log {} ^{} | grep '\\({}\\)' || true".format(
-                head_ref, base_ref,
-                '\\|'.join(self.REVIEWED_STRINGS[:3]),
-            ),
+            f"git log --format=%B {head_ref} ^{base_ref} > commit_msg.txt; grep -q '^[[:space:]]*\\({reviewed_strings}\\)' commit_msg.txt || echo 'No reviewer information in commit message';",
+            f"git log --format=%B {head_ref} ^{base_ref} | grep '^[[:space:]]*\\({reviewed_by_strings}\\)' || true",
         ]
         for command in commands:
             self.commands.append(util.ShellArg(command=self.shell_command(command), logname='stdio', haltOnFailure=True))
@@ -7649,7 +9067,7 @@ class ValidateCommitMessage(steps.ShellSequence, ShellMixin, AddToLogMixin):
         rc = yield super().run()
 
         if rc == SKIPPED:
-            self.summary = 'Patches have no commit message'
+            self.summary = 'Change has no commit message'
             defer.returnValue(rc)
             return
 
@@ -7679,7 +9097,7 @@ class ValidateCommitMessage(steps.ShellSequence, ShellMixin, AddToLogMixin):
                     if not self.is_reviewer(reviewer):
                         self.summary = self.summary.format(reviewer)
                         break
-            elif reviewers and author and any([author.startswith(reviewer) for reviewer in reviewers]):
+            elif reviewers and author and not is_cherry_pick and any([author.startswith(reviewer) for reviewer in reviewers]):
                 self.summary = f"'{author}' cannot review their own change"
                 rc = FAILURE
             else:
@@ -7693,7 +9111,7 @@ class ValidateCommitMessage(steps.ShellSequence, ShellMixin, AddToLogMixin):
             url_to_show = f'[Build #{self.getProperty("buildnumber", "")}]({build_url})'
             self.setProperty('comment_text', f"{self.summary}, blocking PR #{self.getProperty('github.number')}. Details: {url_to_show}")
             self.setProperty('build_finish_summary', 'Commit message validation failed')
-            self.build.addStepsAfterCurrentStep([LeaveComment(), SetCommitQueueMinusFlagOnPatch(), BlockPullRequest()])
+            self.build.addStepsAfterCurrentStep([LeaveComment(), BlockPullRequest()])
         defer.returnValue(rc)
 
     def getResultSummary(self):
@@ -7702,7 +9120,7 @@ class ValidateCommitMessage(steps.ShellSequence, ShellMixin, AddToLogMixin):
         return super().getResultSummary()
 
 
-class Canonicalize(steps.ShellSequence, ShellMixin, AddToLogMixin):
+class Canonicalize(PerBuildStdioLogMixin, steps.ShellSequence, ShellMixin, AddToLogMixin):
     name = 'canonicalize-commit'
     description = ['canonicalize-commit']
     descriptionDone = ['Canonicalize Commit']
@@ -7712,6 +9130,8 @@ class Canonicalize(steps.ShellSequence, ShellMixin, AddToLogMixin):
         super().__init__(logEnviron=False, timeout=300, **kwargs)
         self.rebase_enabled = rebase_enabled
         self.contributors = {}
+        self.verify_commit_count_command = None
+        self.summary = ''
 
     def number_commits_to_canonicalize(self):
         commit_count = self.getProperty('commit_count', 1)
@@ -7732,16 +9152,20 @@ class Canonicalize(steps.ShellSequence, ShellMixin, AddToLogMixin):
 
         commands = [self.shell_command('rm .git/identifiers.json || {}'.format(self.shell_exit_0()))]
         if self.rebase_enabled:
+            if head_ref:
+                commands += [['git', 'checkout', '--progress', head_ref]]
             commands += [['git', 'pull', remote, base_ref, '--rebase']]
+            self.verify_commit_count_command = self.shell_command(f'test "$(git rev-list --count FETCH_HEAD..HEAD)" -eq {self.getProperty("commit_count", 1)}')
+            commands.append(self.verify_commit_count_command)
             if head_ref:
                 commands += [['git', 'branch', '-f', base_ref, head_ref]]
             commands += [['git', 'checkout', '--progress', base_ref]]
+            # Otherwise git-webkit canonicalize may name the identifier after the pull request branch.
+            if head_ref and head_ref != base_ref:
+                commands += [['git', 'branch', '-D', head_ref]]
         commands.append(['python3', 'Tools/Scripts/git-webkit', 'canonicalize', '-n', str(self.number_commits_to_canonicalize())])
 
-        if self.getProperty('github.number', ''):
-            committer = (self.getProperty('owners', []) or [''])[0]
-        else:
-            committer = self.getProperty('patch_committer', '').lower()
+        committer = (self.getProperty('owners', []) or [''])[0]
 
         contributor = self.contributors.get(committer.lower()) if committer else {}
         committer_name = contributor.get('name', committer or 'WebKit Commit Queue')
@@ -7765,9 +9189,22 @@ class Canonicalize(steps.ShellSequence, ShellMixin, AddToLogMixin):
         for command in commands:
             self.commands.append(util.ShellArg(command=command, logname='stdio', haltOnFailure=True))
         rc = yield super().run()
+
+        if rc == FAILURE:
+            self.setProperty('build_summary', '')
+
+        if rc == FAILURE and self.verify_commit_count_command and self.last_command == self.verify_commit_count_command:
+            pr_number = self.getProperty('github.number')
+            self.summary = f'Changes already landed on {base_ref}'
+            self.setProperty('build_finish_summary', self.summary)
+            self.setProperty('comment_text', f'Commits in PR #{pr_number} were dropped when rebasing onto {base_ref} because their changes have already landed, blocking PR #{pr_number}. Update the pull request to contain only unlanded changes, or close it.')
+            self.haltOnFailure = False
+            self.build.addStepsAfterCurrentStep([LeaveComment(), BlockPullRequest()])
         defer.returnValue(rc)
 
     def getResultSummary(self):
+        if self.summary:
+            return {'step': self.summary}
         commit_pluralized = "commit" if self.number_commits_to_canonicalize() == 1 else "commits"
         if self.results == SUCCESS:
             return {'step': f'Canonicalized {commit_pluralized}'}
@@ -7776,13 +9213,16 @@ class Canonicalize(steps.ShellSequence, ShellMixin, AddToLogMixin):
         return super().getResultSummary()
 
 
-class PushPullRequestBranch(shell.ShellCommand):
+class PushPullRequestBranch(shell.ShellCommand, PushedCommitMixin):
     name = 'push-pull-request-branch'
     haltOnFailure = True
+    MAX_RETRY = 2
+    RETRY_DELAY = 10
 
     def __init__(self, **kwargs):
         super().__init__(logEnviron=False, timeout=300, **kwargs)
 
+    @defer.inlineCallbacks
     def run(self, BufferLogObserverClass=logobserver.BufferLogObserver):
         remote, repo_name = self.getProperty('github.head.repo.full_name', DEFAULT_REMOTE).split('/', 1)
         if '-' in repo_name:
@@ -7794,7 +9234,26 @@ class PushPullRequestBranch(shell.ShellCommand):
         self.env['GIT_USER'] = username
         self.env['GIT_PASSWORD'] = access_token
 
-        return super().run()
+        rc = yield super().run()
+
+        if rc == SUCCESS:
+            # The pull request now points to this commit, which is the same change. Record it, so that BlockPullRequest
+            # doesn't take it for a newer version of the pull request.
+            pushed_sha = yield self.pushed_commit()
+            if pushed_sha:
+                self.setProperty('pushed_head_sha', pushed_sha)
+            return rc
+
+        # This is for GitHub errors. Other failures, such as a fork that doesn't let the merge queue push, fail again.
+        retry_count = int(self.getProperty('push_pull_request_branch_retry_count', 0))
+        if retry_count < self.MAX_RETRY:
+            self.setProperty('push_pull_request_branch_retry_count', retry_count + 1)
+            self.haltOnFailure = False
+            self.build.addStepsAfterCurrentStep([
+                WaitForDuration(duration=self.RETRY_DELAY),
+                PushPullRequestBranch(),
+            ])
+        return rc
 
     def getResultSummary(self):
         if self.results == SUCCESS:
@@ -7978,6 +9437,7 @@ class BuildSwift(steps.ShellSequence, ShellMixin):
 
         self.commands = [
             util.ShellArg(command=self.shell_command('rm -rf ../build'), logname='stdio', haltOnFailure=False),
+            util.ShellArg(command=self.shell_command(f'rm -rf {swift_install_dir} {swift_symroot_dir}'), logname='stdio', haltOnFailure=False),
             util.ShellArg(command=self.shell_command('rm -rf "$(getconf DARWIN_USER_CACHE_DIR)org.llvm.clang"'), logname='stdio', haltOnFailure=False),
             util.ShellArg(command=self.shell_command('rm -rf /Users/buildbot/Library/Developer/Xcode/DerivedData'), logname='stdio'),
             util.ShellArg(command=self.shell_command(filter_command), logname='stdio', haltOnFailure=True),
@@ -8000,7 +9460,7 @@ class BuildSwift(steps.ShellSequence, ShellMixin):
         ]
 
         if rc != SUCCESS:
-            if self.getProperty('current_swift_tag', '') and self.getProperty('has_swift_toolchain', False):
+            if self.getProperty('has_swift_toolchain', False):
                 return WARNINGS
             self.build.buildFinished(['Failed to set up swift, retrying update'], RETRY)
         else:
@@ -8021,7 +9481,7 @@ class BuildSwift(steps.ShellSequence, ShellMixin):
         return {'step': 'Successfully built Swift'}
 
     def doStepIf(self, step):
-        return self.getProperty('canonical_swift_tag') and self.getProperty('current_swift_tag', '') != self.getProperty('canonical_swift_tag')
+        return needs_swift_toolchain_setup(self)
 
 
 # FIXME: Share static analyzer steps with build-webkit-org since they have a lot of similarities
@@ -8044,7 +9504,7 @@ class ScanBuild(steps.ShellSequence, ShellMixin):
         build_command = f"Tools/Scripts/build-and-analyze --output-dir {os.path.join(self.getProperty('builddir'), f'build/{self.output_directory}')} --configuration {self.build.getProperty('configuration')} --only-smart-pointers "
         sdkroot = 'iphonesimulator' if self.getProperty('platform', '').lower() == 'ios' else 'macosx'
         build_command += f'--toolchains={SWIFT_TOOLCHAIN_BUNDLE_IDENTIFIER} --swift-conditions=SWIFT_WEBKIT_TOOLCHAIN '
-        build_command += f'--scan-build-path=../llvm-project/clang/tools/scan-build/bin/scan-build --sdkroot={sdkroot} '
+        build_command += f'--scan-build-path={SCAN_BUILD_PATH} --sdkroot={sdkroot} '
         if SHOULD_FILTER_LOGS is True:
             build_command += '2>&1 | python3 Tools/Scripts/filter-test-logs scan-build --output build-log.txt'
 
@@ -8081,7 +9541,7 @@ class ScanBuild(steps.ShellSequence, ShellMixin):
         if rc == SUCCESS:
             steps_to_add += self.addResultsSteps()
         else:
-            steps_to_add += [ValidateChange(verifyBugClosed=False, addURLs=False), RevertAppliedChanges(exclude=['new*', 'scan-build-output*']), ScanBuildWithoutChange(analyze_safercpp_results=False)]
+            steps_to_add += [ValidateChange(verifyPRClosed=False, addURLs=False), RevertAppliedChanges(exclude=['new*', 'scan-build-output*']), ScanBuildWithoutChange(analyze_safercpp_results=False)]
 
         self.build.addStepsAfterCurrentStep(steps_to_add)
 
@@ -8125,13 +9585,9 @@ class ScanBuildWithoutChange(ScanBuild):
             steps_to_add += self.addResultsSteps()
         # If this step is run after a build failure, we need to either raise the PR failure or retry the build.
         elif rc == SUCCESS:
-            patch_id = self.getProperty('patch_id', '')
             pr_number = self.getProperty('github.number')
-            sha = self.getProperty('github.head.sha')
-            if sha and pr_number:
-                message = 'Hash {} for PR {} does not build'.format(sha[:HASH_LENGTH_TO_DISPLAY], pr_number)
-            else:
-                message = 'Patch {} does not build'.format(patch_id)
+            sha = self.getProperty('github.head.sha', '')
+            message = 'Hash {} for PR {} does not build'.format(sha[:HASH_LENGTH_TO_DISPLAY], pr_number)
             self.build.buildFinished([message], FAILURE)
         elif rc == FAILURE:
             pr_number = self.getProperty('github.number')
@@ -8226,12 +9682,23 @@ class ParseStaticAnalyzerResultsWithoutChange(ParseStaticAnalyzerResults):
 
 class FindModifiedSaferCPPExpectations(shell.ShellCommand, AddToLogMixin):
     name = 'find-modified-safer-cpp-expectations'
-    RE_FILE = r'^(\+|-)(?P<file>[^/+/-].+(?:\.cpp|\.mm|\.h|\.m|\.c))$'
-    RE_EXPECTATIONS = r'^(\+\+\+).+(Source/(?P<project>.+)/SaferCPPExpectations/(?P<checker>.+)Expectations)$'
+    RE_FILE = r'^(?P<sign>\+|-)(\s*\[\s*(?P<platform>\w+)\s*\]\s*)?(?P<file>[^/+\-\[].+(?:\.cpp|\.mm|\.h|\.m|\.c))$'
+    RE_EXPECTATIONS = r'^(\+\+\+|---).+(Source/(?P<project>.+)/SaferCPPExpectations/(?P<checker>.+)Expectations)$'
     command = ['git', 'diff', 'HEAD~1', '--', '*Expectations']
 
     def __init__(self, **kwargs):
         super().__init__(logEnviron=False, **kwargs)
+
+    @staticmethod
+    def normalize_platform(platform):
+        if not platform:
+            return None
+        platform = platform.lower()
+        if platform == 'mac' or platform == 'macos':
+            return 'macOS'
+        elif platform == 'ios':
+            return 'iOS'
+        return None
 
     @defer.inlineCallbacks
     def run(self):
@@ -8248,9 +9715,12 @@ class FindModifiedSaferCPPExpectations(shell.ShellCommand, AddToLogMixin):
             yield self._addToLog('stdio', 'This change does not modify Safer CPP expectations.\n')
             return defer.returnValue(rc)
 
+        builder_platform = self.normalize_platform(self.getProperty('platform', ''))
+
         yield self._addToLog('stdio', '\nLooking for changes to Safer CPP expectations...\n')
         removed_tests = []
         added_tests = []
+        project = checker = None
         for line in logText.splitlines():
             expectation_match = re.search(self.RE_EXPECTATIONS, line, re.IGNORECASE)
             if expectation_match:
@@ -8258,14 +9728,24 @@ class FindModifiedSaferCPPExpectations(shell.ShellCommand, AddToLogMixin):
                 checker = expectation_match.group('checker')
                 yield self._addToLog('stdio', f'Changes for {project}/{checker}...\n')
             file_match = re.search(self.RE_FILE, line, re.IGNORECASE)
-            if file_match:
+            if file_match and project and checker:
+                line_platform = self.normalize_platform(file_match.group('platform'))
+                if line_platform and builder_platform and line_platform != builder_platform:
+                    continue
                 test_name = f"{project}/{file_match.group('file')}/{checker}"
-                if file_match.group(1) == '+':
+                if file_match.group('sign') == '+':
                     added_tests.append(test_name)
                     yield self._addToLog('stdio', f'    {test_name} was added to {checker} expectations.\n')
-                elif file_match.group(1) == '-':
+                elif file_match.group('sign') == '-':
                     removed_tests.append(test_name)
                     yield self._addToLog('stdio', f'    {test_name} was removed from {checker} expectations.\n')
+
+        added_set, removed_set = set(added_tests), set(removed_tests)
+        cancelled = added_set & removed_set
+        if cancelled:
+            yield self._addToLog('stdio', f'\nThe following retagged tests had no net expectation change and will be ignored: {sorted(cancelled)}\n')
+        added_tests = [t for t in dict.fromkeys(added_tests) if t not in removed_set]
+        removed_tests = [t for t in dict.fromkeys(removed_tests) if t not in added_set]
 
         self.setProperty('user_removed_tests', removed_tests)
         self.setProperty('user_added_tests', added_tests)
@@ -8280,7 +9760,7 @@ class FindModifiedSaferCPPExpectations(shell.ShellCommand, AddToLogMixin):
             return {'step': f'Unable to find modified expectations'}
 
 
-class FindUnexpectedStaticAnalyzerResults(shell.ShellCommand, AnalyzeChange, AddToLogMixin):
+class FindUnexpectedStaticAnalyzerResults(shell.ShellCommand, ResultsDBReportMixin, AnalyzeChange, AddToLogMixin):
     name = 'find-unexpected-static-analyzer-results'
     description = ['finding unexpected static analyzer results']
     descriptionDone = ['found unexpected static analyzer results']
@@ -8355,7 +9835,7 @@ class FindUnexpectedStaticAnalyzerResults(shell.ShellCommand, AnalyzeChange, Add
                 if not successful_filter:
                     yield self._addToLog('stdio', f'\nFailed to consult results database. Falling back to tip-of-tree...\n')
                     # If results db failed, rebuild without changes to verify causation
-                    self.build.addStepsAfterCurrentStep([ValidateChange(verifyBugClosed=False, addURLs=False), RevertAppliedChanges(exclude=['new*', 'scan-build-output*']), ScanBuildWithoutChange()])
+                    self.build.addStepsAfterCurrentStep([ValidateChange(verifyPRClosed=False, addURLs=False), RevertAppliedChanges(exclude=['new*', 'scan-build-output*']), ScanBuildWithoutChange()])
                     self.result_message = self.createResultMessage()
                     return defer.returnValue(rc)
 
@@ -8415,43 +9895,53 @@ class FindUnexpectedStaticAnalyzerResults(shell.ShellCommand, AnalyzeChange, Add
     def filter_results_using_results_db(self, results_json):
         self.unexpected_results_filtered = results_json
         identifier = self.getProperty('identifier', None) or self.getProperty('got_revision', None)
-        platform = self.getProperty('platform', None)
-        configuration = {}
-        if platform:
-            configuration['platform'] = platform
-        style = self.getProperty('configuration', None)
-        if style and style in ['debug', 'release']:
-            configuration['style'] = style
+        configuration = self.results_db_query_configuration()
 
         yield self._addToLog(self.results_db_log_name, f'Checking Results database for unexpected results. Identifier: {identifier}, configuration: {configuration}\n')
-        has_commit = False
-        if identifier:
-            has_commit = yield ResultsDatabase.has_commit(commit=identifier)
-            if not has_commit:
-                yield self._addToLog(self.results_db_log_name, f"'{identifier}' could not be found on the results database, falling back to tip-of-tree\n")
-                return defer.returnValue(False)
-        else:
+        if not identifier:
             yield self._addToLog(self.results_db_log_name, f"Could not find the commit identifier, falling back to tip-of-tree\n")
             return defer.returnValue(False)
 
-        has_results = yield ResultsDatabase.get_results(self.suite, commit=identifier, configuration=configuration)
+        # Post-commit results for a commit land well after it does, so the exact commit is often missing. For a change
+        # to main, use the newest run at or shortly before it instead, and have check_results_db() rebuild without the
+        # change for anything that earlier run cannot vouch for.
+        run = dict(commit=identifier)
+        from_earlier_commit = False
+        has_commit = yield ResultsDatabase.has_commit(commit=identifier)
+        has_results = has_commit and (yield ResultsDatabase.get_results(self.suite, commit=identifier, configuration=configuration))
         if not has_results:
-            yield self._addToLog(self.results_db_log_name, f"{self.suite} results for '{identifier}' could not be found on the results database, falling back to tip-of-tree\n")
-            return defer.returnValue(False)
+            reason = 'could not be found' if not has_commit else f'{self.suite} results could not be found'
+            if self.getProperty('github.base.ref', DEFAULT_BRANCH) != DEFAULT_BRANCH or ResultsDatabase.number_on_default_branch(identifier) is None:
+                yield self._addToLog(self.results_db_log_name, f"'{identifier}' {reason} on the results database, and only a change to {DEFAULT_BRANCH} based on a {DEFAULT_BRANCH} identifier can use an earlier run, falling back to tip-of-tree\n")
+                return defer.returnValue(False)
 
-        filtered_failures = yield self.check_results_db(results_json.get('failures'), 'failures', configuration, identifier)
-        filtered_passes = yield self.check_results_db(results_json.get('passes'), 'passes', configuration, identifier)
+            yield self._addToLog(self.results_db_log_name, f"'{identifier}' {reason} on the results database, looking for the newest {self.suite} run within {ResultsDatabase.RECENT_RUN_COMMIT_WINDOW} commits before it\n")
+            logs = []
+            newest = yield ResultsDatabase.newest_run_at_or_before(self.suite, identifier, configuration=configuration, has_commit=has_commit, logger=logs.append)
+            yield self._addToLog(self.results_db_log_name, ''.join(logs))
+            if not newest:
+                yield self._addToLog(self.results_db_log_name, f"No {self.suite} run at or shortly before '{identifier}' could be found on the results database, falling back to tip-of-tree\n")
+                return defer.returnValue(False)
+
+            run = dict(uuid=newest['uuid'])
+            from_earlier_commit = newest['distance'] != 0
+            yield self._addToLog(self.results_db_log_name, f"Using the {self.suite} run at '{newest['identifier'] or 'an unknown commit'}' (uuid {newest['uuid']}, {newest['distance'] if newest['distance'] is not None else 'unknown'} commit(s) before '{identifier}')\n")
+
+        filtered_failures = yield self.check_results_db(results_json.get('failures'), 'failures', configuration, from_earlier_commit=from_earlier_commit, **run)
+        filtered_passes = yield self.check_results_db(results_json.get('passes'), 'passes', configuration, from_earlier_commit=from_earlier_commit, **run)
         if filtered_failures is not None:
             if self.was_filtered:
                 self.setProperty('num_unexpected_issues', 0)
             self.setProperty('num_failing_files', len(filtered_failures))
         if filtered_passes is not None:
             self.setProperty('num_passing_files', len(filtered_passes))
-        successful_filter = filtered_failures is not None or filtered_passes is not None
+        successful_filter = filtered_failures is not None and filtered_passes is not None
         return defer.returnValue(successful_filter)
 
     @defer.inlineCallbacks
-    def check_results_db(self, results_json, result_type, configuration, identifier):
+    def check_results_db(self, results_json, result_type, configuration, commit=None, uuid=None, from_earlier_commit=False):
+        # Every query is pinned to one run, by the change's own commit or by the uuid of the run standing in for it.
+        where = f'in the run at uuid {uuid}' if uuid else f"at '{commit}'"
         yield self._addToLog(self.results_db_log_name, f'\nChecking for unexpected {result_type}...\n')
         filtered_results = set()
         user_removed_tests = self.getProperty('user_removed_tests', [])
@@ -8465,12 +9955,13 @@ class FindUnexpectedStaticAnalyzerResults(shell.ShellCommand, AnalyzeChange, Add
                     data = yield ResultsDatabase.does_result_match(
                         test_name, result_type='FAIL' if result_type == 'failures' else 'PASS',
                         configuration=configuration,
-                        commit=identifier,
+                        commit=commit,
+                        uuid=uuid,
                         suite=self.suite,
-                        default='PASS'
                     )
                     if not data:
-                        yield self._addToLog(self.results_db_log_name, f"Failed to match results for {test_name}, falling back to tip-of-tree\n")
+                        yield self._addToLog(self.results_db_log_name, f"Could not determine from results-db whether {test_name} is pre-existing {where} with configuration {configuration}, falling back to tip-of-tree\n")
+                        yield self._addToLog('stdio', f'Results database cannot say whether {test_name} is pre-existing, rebuilding without the change to find out.\n')
                         return defer.returnValue(None)
                     yield self._addToLog(self.results_db_log_name, f"\n{test_name}: pre-existing={data['does_result_match']}\nResponse from results-db: {data}\n{data['logs']}")
 
@@ -8481,6 +9972,11 @@ class FindUnexpectedStaticAnalyzerResults(shell.ShellCommand, AnalyzeChange, Add
                     if data['does_result_match'] and skip_filter:
                         yield self._addToLog('stdio', f'Skipping {result_type} filter for {test_name}.\n')
                         filtered_results.add(file)
+                    elif from_earlier_commit and not data['does_result_match']:
+                        # The run predates the change's base commit, so it cannot prove this is new.
+                        yield self._addToLog(self.results_db_log_name, f'{test_name} is not pre-existing {where}, which predates the base commit, falling back to tip-of-tree\n')
+                        yield self._addToLog('stdio', f'{test_name} is not pre-existing in earlier results, rebuilding without the change to find out.\n')
+                        return defer.returnValue(None)
                     elif data['does_result_match'] and not skip_filter:
                         yield self._addToLog('stdio', f'Removing {test_name} from unexpected {result_type}.\n')
                         self.was_filtered = True
@@ -8547,7 +10043,7 @@ class FindUnexpectedStaticAnalyzerResultsWithoutChange(FindUnexpectedStaticAnaly
 
         self.command = ['python3', 'Tools/Scripts/compare-static-analysis-results', os.path.join(self.getProperty('builddir'), 'build/new')]
         self.command += ['--build-output', SCAN_BUILD_OUTPUT_DIR, '--archived-dir', os.path.join(self.getProperty('builddir'), 'build/baseline')]
-        self.command += ['--scan-build-path', '../llvm-project/clang/tools/scan-build/bin/scan-build']  # Only generate results page on the second comparison
+        self.command += ['--scan-build-path', SCAN_BUILD_PATH]  # Only generate results page on the second comparison
         if CURRENT_HOSTNAME in EWS_BUILD_HOSTNAMES + TESTING_ENVIRONMENT_HOSTNAMES and self.getProperty('github.base.ref', DEFAULT_BRANCH) == DEFAULT_BRANCH:
             self.command += [
                 '--builder-name', self.getProperty('buildername', ''),
@@ -8702,7 +10198,7 @@ class GenerateSaferCPPResultsIndex(shell.ShellCommand):
     def run(self):
         self.command = ['python3', 'Tools/Scripts/compare-static-analysis-results', os.path.join(self.getProperty('builddir'), 'build/new')]
         self.command += ['--build-output', SCAN_BUILD_OUTPUT_DIR]
-        self.command += ['--scan-build-path', '../llvm-project/clang/tools/scan-build/bin/scan-build']
+        self.command += ['--scan-build-path', SCAN_BUILD_PATH]
         self.command += ['--generate-results-only']
 
         self.log_observer = logobserver.BufferLogObserver()
@@ -8806,7 +10302,7 @@ class DisplaySaferCPPResults(buildstep.BuildStep, AddToLogMixin):
         if num_passes:
             pluralSuffix = 's' if num_passes > 1 else ''
             pluralCommand = 's' if len(commands_for_comment) > 1 else ''
-            comment += f'\n:warning: Found {num_passes} fixed file{pluralSuffix}! Please update expectations in `Source/[Project]/SaferCPPExpectations` by running the following command{pluralCommand} and update your {self.change_type}:\n'
+            comment += f'\n:warning: Found {num_passes} fixed file{pluralSuffix}! Please update expectations in `Source/[Project]/SaferCPPExpectations` by running the following command{pluralCommand} and update your pull request:\n'
             comment += '\n'.join([f"- `{c}`" for c in commands_for_comment])
         if not self.formattedPlatform:
             comment += '\nUnable to find associated platform. See build for details.'
@@ -8821,12 +10317,6 @@ class DisplaySaferCPPResults(buildstep.BuildStep, AddToLogMixin):
         elif self.getProperty('platform', '').lower() == 'mac':
             return 'macOS'
         return ''
-
-    @property
-    def change_type(self):
-        if self.getProperty('github.number', False):
-            return 'pull request'
-        return 'patch'
 
     def doStepIf(self, step):
         return self.getProperty('num_failing_files', 0) or self.getProperty('num_passing_files', 0) or self.getProperty('num_unexpected_issues', 0)
@@ -8887,6 +10377,9 @@ class UploadStaticAnalyzerResults(UploadTestResults):
     name = "upload-static-analyzer-results"
     workersrc = STATIC_ANALYSIS_ARCHIVE_PATH
     haltOnFailure = True
+
+    def addCustomURLs(self):
+        pass
 
 
 class ExtractStaticAnalyzerTestResults(ExtractTestResults):

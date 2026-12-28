@@ -34,7 +34,8 @@
 namespace WebCore {
 
 class FontCreationContext;
-class FontDescription;
+class FontPaletteValues;
+struct FontPalette;
 
 class UnrealizedCoreTextFont {
 public:
@@ -49,7 +50,7 @@ public:
     }
 
     template <typename T>
-    void modify(T&& functor)
+    void modify(NOESCAPE const T& functor)
     {
         if (static_cast<bool>(*this))
             functor(m_attributes.get());
@@ -70,16 +71,12 @@ public:
 private:
     CGFloat getSize() const;
 
-    enum class OpticalSizingType : uint8_t {
-        None,
-        JustVariation,
-        Everything,
-    };
-
-    static void modifyFromContext(CFMutableDictionaryRef attributes, const FontDescription&, const FontCreationContext&, ApplyTraitsVariations, float weight, float width, float slope, CGFloat size, const OpticalSizingType&);
+    void modifyFromContext(CFMutableDictionaryRef attributes, const FontDescription&, const FontCreationContext&, ApplyTraitsVariations, float weight, float width, float slope, FontStyleAxis, CGFloat size, ResolvedOpticalSizing) const;
+    void addAttributesForFontPalettes(CFMutableDictionaryRef attributes, const FontPalette&, const FontPaletteValues*) const;
+    RetainPtr<CFDataRef> copyColorPaletteTable() const;
 
     using VariationsMap = HashMap<FontTag, float, FourCharacterTagHash, FourCharacterTagHashTraits>;
-    static void addAttributesForOpticalSizing(CFMutableDictionaryRef attributes, VariationsMap& variationsToBeApplied, const OpticalSizingType&, CGFloat size);
+    static void addAttributesForOpticalSizing(CFMutableDictionaryRef attributes, VariationsMap& variationsToBeApplied, ResolvedOpticalSizing, CGFloat size);
     static void applyVariations(CFMutableDictionaryRef attributes, const VariationsMap& variationsToBeApplied);
 
     Variant<RetainPtr<CTFontRef>, RetainPtr<CTFontDescriptorRef>> m_baseFont;
@@ -91,7 +88,7 @@ private:
     float m_slope { 0 };
     CGFloat m_size { 0 };
     FontStyleAxis m_fontStyleAxis { FontStyleAxis::normal };
-    OpticalSizingType m_opticalSizingType { OpticalSizingType::None };
+    ResolvedOpticalSizing m_resolvedOpticalSizing { ResolvedOpticalSizing::None };
     FontVariationSettings m_variationSettings;
 };
 

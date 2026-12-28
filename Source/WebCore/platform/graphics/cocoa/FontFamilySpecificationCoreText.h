@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include <wtf/Forward.h>
 #include <wtf/RetainPtr.h>
 
 typedef const struct __CTFontDescriptor* CTFontDescriptorRef;
@@ -36,10 +37,10 @@ class FontRanges;
 
 class FontFamilySpecificationCoreText {
 public:
-    FontFamilySpecificationCoreText(CTFontDescriptorRef);
+    explicit FontFamilySpecificationCoreText(RetainPtr<CTFontDescriptorRef>&&);
     ~FontFamilySpecificationCoreText();
 
-    FontRanges fontRanges(const FontDescription&) const;
+    UniqueRef<FontRanges> fontRanges(const FontDescription&) const;
 
 private:
     RetainPtr<CTFontDescriptorRef> m_fontDescriptor;

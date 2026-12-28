@@ -27,11 +27,14 @@ public import Foundation
 
 // MARK: Supporting types
 
+@available(anyAppleOSAndDownlevels 26.0, *)
+@_spi_available(watchOSAndOpenSource 27.3, *)
+@_spi_available(tvOSAndOpenSource 27.3, *)
 extension WebPage {
     /// The result of handling a JavaScript confirm invocation.
     @available(anyAppleOSAndDownlevels 26.0, *)
-    @available(watchOS, unavailable)
-    @available(tvOS, unavailable)
+    @_spi_available(watchOSAndOpenSource 27.3, *)
+    @_spi_available(tvOSAndOpenSource 27.3, *)
     public enum JavaScriptConfirmResult: Hashable, Sendable {
         /// Signals an affirmative action was produced by the invocation.
         case ok
@@ -42,8 +45,8 @@ extension WebPage {
 
     /// The result of handling a JavaScript confirm invocation.
     @available(anyAppleOSAndDownlevels 26.0, *)
-    @available(watchOS, unavailable)
-    @available(tvOS, unavailable)
+    @_spi_available(watchOSAndOpenSource 27.3, *)
+    @_spi_available(tvOSAndOpenSource 27.3, *)
     public enum JavaScriptPromptResult: Hashable, Sendable {
         /// Signals an affirmative action was produced by the invocation with the specified text.
         case ok(Swift.String)
@@ -54,8 +57,8 @@ extension WebPage {
 
     /// The result of handling a JavaScript open invocation.
     @available(anyAppleOSAndDownlevels 26.0, *)
-    @available(watchOS, unavailable)
-    @available(tvOS, unavailable)
+    @_spi_available(watchOSAndOpenSource 27.3, *)
+    @_spi_available(tvOSAndOpenSource 27.3, *)
     public enum FileInputPromptResult: Hashable, Sendable {
         /// Signals an affirmative action was produced by the invocation with the specified files.
         case selected([Foundation.URL])
@@ -63,10 +66,25 @@ extension WebPage {
         /// Signals a negative action was produced by the invocation.
         case cancel
     }
+
+    /// The result of handling a request from a webpage to confirm that the user wants to leave it.
+    @available(TBA, *)
+    @_spi_available(watchOSAndOpenSourceTBA, *)
+    @_spi_available(tvOSAndOpenSourceTBA, *)
+    public enum BeforeUnloadPromptResult: Hashable, Sendable {
+        /// Signals the user chose to leave the webpage.
+        case leave
+
+        /// Signals the user chose to stay on the webpage.
+        case stay
+    }
 }
 
 // MARK: DialogPresenting protocol
 
+@available(anyAppleOSAndDownlevels 26.0, *)
+@_spi_available(watchOSAndOpenSource 27.3, *)
+@_spi_available(tvOSAndOpenSource 27.3, *)
 extension WebPage {
     /// Allows providing custom behavior to handle JavaScript actions and provide a response.
     ///
@@ -75,8 +93,8 @@ extension WebPage {
     ///
     /// When these methods are invoked, JavaScript is blocked until the async method returns.
     @available(anyAppleOSAndDownlevels 26.0, *)
-    @available(watchOS, unavailable)
-    @available(tvOS, unavailable)
+    @_spi_available(watchOSAndOpenSource 27.3, *)
+    @_spi_available(tvOSAndOpenSource 27.3, *)
     public protocol DialogPresenting {
         /// A JavaScript `alert()` function has been invoked.
         ///
@@ -120,14 +138,28 @@ extension WebPage {
             parameters: WKOpenPanelParameters,
             initiatedBy frame: WebPage.FrameInfo
         ) async -> WebPage.FileInputPromptResult
+
+        /// A webpage the user has interacted with asked for confirmation before it is unloaded, from a JavaScript `beforeunload` event handler.
+        ///
+        /// This happens, for example, because of a navigation, a reload, or the webpage closing.
+        ///
+        /// - Parameters:
+        ///   - message: The text the `beforeunload` event handler provided, or an empty string if it provided none.
+        ///   - frame: Information about the frame whose `beforeunload` event handler asked for confirmation.
+        /// - Returns: The result of handling the request.
+        @available(TBA, *)
+        @_spi_available(watchOSAndOpenSourceTBA, *)
+        @_spi_available(tvOSAndOpenSourceTBA, *)
+        @MainActor
+        func handleBeforeUnloadPrompt(message: Swift.String, initiatedBy frame: WebPage.FrameInfo) async -> WebPage.BeforeUnloadPromptResult
     }
 }
 
 // MARK: Default implementation
 
 @available(anyAppleOSAndDownlevels 26.0, *)
-@available(watchOS, unavailable)
-@available(tvOS, unavailable)
+@_spi_available(watchOSAndOpenSource 27.3, *)
+@_spi_available(tvOSAndOpenSource 27.3, *)
 extension WebPage.DialogPresenting {
     /// By default, this method immediately returns.
     @MainActor
@@ -160,6 +192,18 @@ extension WebPage.DialogPresenting {
         initiatedBy frame: WebPage.FrameInfo
     ) async -> WebPage.FileInputPromptResult {
         .cancel
+    }
+
+    /// By default, this method immediately returns with a result of `.leave`.
+    @available(TBA, *)
+    @_spi_available(watchOSAndOpenSourceTBA, *)
+    @_spi_available(tvOSAndOpenSourceTBA, *)
+    @MainActor
+    public func handleBeforeUnloadPrompt(
+        message: Swift.String,
+        initiatedBy frame: WebPage.FrameInfo
+    ) async -> WebPage.BeforeUnloadPromptResult {
+        .leave
     }
 }
 

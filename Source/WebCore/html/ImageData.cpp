@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2008-2026 Apple Inc. All rights reserved.
  * Copyright (C) 2014 Adobe Systems Incorporated. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -37,9 +37,14 @@
 
 namespace WebCore {
 
-static CheckedUint32 NODELETE computeDataSize(const IntSize& size, ImageDataPixelFormat pixelFormat)
+NODELETE static CheckedUint32 computeDataSize(const IntSize& size, ImageDataPixelFormat pixelFormat)
 {
     return PixelBuffer::computePixelComponentCount(toPixelFormat(pixelFormat), size);
+}
+
+NODELETE static CheckedUint32 computeDataByteSize(const IntSize& size, ImageDataPixelFormat pixelFormat)
+{
+    return PixelBuffer::computeBufferSize(toPixelFormat(pixelFormat), size);
 }
 
 PredefinedColorSpace ImageData::computeColorSpace(std::optional<ImageDataSettings> settings, PredefinedColorSpace defaultColorSpace)
@@ -49,42 +54,31 @@ PredefinedColorSpace ImageData::computeColorSpace(std::optional<ImageDataSetting
     return defaultColorSpace;
 }
 
-static ImageDataPixelFormat NODELETE computePixelFormat(std::optional<ImageDataSettings> settings, ImageDataPixelFormat defaultPixelFormat = ImageDataPixelFormat::RgbaUnorm8)
+NODELETE static ImageDataPixelFormat computePixelFormat(std::optional<ImageDataSettings> settings)
 {
-    return settings ? settings->pixelFormat : defaultPixelFormat;
+    return settings ? settings->pixelFormat : ImageDataPixelFormat::RgbaUnorm8;
 }
 
-Ref<ImageData> ImageData::create(Ref<ByteArrayPixelBuffer>&& pixelBuffer, std::optional<ImageDataPixelFormat> overridingPixelFormat)
+Ref<ImageData> ImageData::create(Ref<ArrayPixelBuffer>&& pixelBufferMoveIn, std::optional<ImageDataPixelFormat> overridingPixelFormat)
 {
-    auto colorSpace = toPredefinedColorSpace(pixelBuffer->format().colorSpace);
-    return adoptRef(*new ImageData(pixelBuffer->size(), WTF::move(pixelBuffer.get()).takeData(), *colorSpace, overridingPixelFormat));
-}
-
-#if ENABLE(PIXEL_FORMAT_RGBA16F)
-Ref<ImageData> ImageData::create(Ref<Float16ArrayPixelBuffer>&& pixelBuffer, std::optional<ImageDataPixelFormat> overridingPixelFormat)
-{
-    auto colorSpace = toPredefinedColorSpace(pixelBuffer->format().colorSpace);
+    const Ref pixelBuffer = WTF::move(pixelBufferMoveIn);
     auto size = pixelBuffer->size();
-    return adoptRef(*new ImageData(size, WTF::move(pixelBuffer.get()).takeData(), *colorSpace, overridingPixelFormat));
-}
-#endif // ENABLE(PIXEL_FORMAT_RGBA16F)
-
-RefPtr<ImageData> ImageData::create(RefPtr<ByteArrayPixelBuffer>&& pixelBuffer, std::optional<ImageDataPixelFormat> overridingPixelFormat)
-{
-    if (!pixelBuffer)
-        return nullptr;
-    return create(pixelBuffer.releaseNonNull(), overridingPixelFormat);
+    auto colorSpace = toPredefinedColorSpace(pixelBuffer->format().colorSpace);
+    return adoptRef(*new ImageData(size, ImageDataArray(WTF::move(pixelBuffer.get()).takeData()), *colorSpace, overridingPixelFormat));
 }
 
 RefPtr<ImageData> ImageData::create(Ref<PixelBuffer>&& pixelBuffer, std::optional<ImageDataPixelFormat> overridingPixelFormat)
 {
-    if (is<ByteArrayPixelBuffer>(pixelBuffer))
-        return create(uncheckedDowncast<ByteArrayPixelBuffer>(WTF::move(pixelBuffer)), overridingPixelFormat);
-#if ENABLE(PIXEL_FORMAT_RGBA16F)
-    if (is<Float16ArrayPixelBuffer>(pixelBuffer))
-        return create(uncheckedDowncast<Float16ArrayPixelBuffer>(WTF::move(pixelBuffer)), overridingPixelFormat);
-#endif // ENABLE(PIXEL_FORMAT_RGBA16F)
+    if (is<ArrayPixelBuffer>(pixelBuffer))
+        return create(uncheckedDowncast<ArrayPixelBuffer>(WTF::move(pixelBuffer)), overridingPixelFormat);
     return nullptr;
+}
+
+RefPtr<ImageData> ImageData::create(RefPtr<ArrayPixelBuffer>&& pixelBuffer, std::optional<ImageDataPixelFormat> overridingPixelFormat)
+{
+    if (!pixelBuffer)
+        return nullptr;
+    return create(pixelBuffer.releaseNonNull(), overridingPixelFormat);
 }
 
 RefPtr<ImageData> ImageData::create(const IntSize& size, PredefinedColorSpace colorSpace, ImageDataPixelFormat imageDataPixelFormat)
@@ -128,20 +122,33 @@ ExceptionOr<Ref<ImageData>> ImageData::create(unsigned sw, unsigned sh, Predefin
     return adoptRef(*new ImageData(size, WTF::move(*array), colorSpace));
 }
 
-ExceptionOr<Ref<ImageData>> ImageData::create(unsigned sw, unsigned sh, std::optional<ImageDataSettings> settings)
+ExceptionOr<Ref<ImageData>> ImageData::create(ScriptExecutionContext& context, unsigned sw, unsigned sh, std::optional<ImageDataSettings> settings)
 {
+    if (settings && settings->colorSpace && !isPredefinedColorSpaceEnabled(*settings->colorSpace, context))
+        return unsupportedPredefinedColorSpaceException();
+
     return create(sw, sh, PredefinedColorSpace::SRGB, settings);
 }
 
-ExceptionOr<Ref<ImageData>> ImageData::create(ImageDataArray&& array, unsigned sw, std::optional<unsigned> sh, std::optional<ImageDataSettings> settings)
+ExceptionOr<Ref<ImageData>> ImageData::create(ScriptExecutionContext& context, Ref<JSC::ArrayBufferView>&& arrayBufferView, unsigned sw, std::optional<unsigned> sh, std::optional<ImageDataSettings> settings)
 {
-    auto length = array.length();
-    if (!length || length % 4)
-        return Exception { ExceptionCode::InvalidStateError, "Length is not a non-zero multiple of 4"_s };
+    if (settings && settings->colorSpace && !isPredefinedColorSpaceEnabled(*settings->colorSpace, context))
+        return unsupportedPredefinedColorSpaceException();
 
-    auto pixels = length / 4;
+    auto array = ImageDataArray(WTF::move(arrayBufferView));
+
+    auto pixelFormat = computePixelFormat(settings);
+    if (pixelFormat != array.pixelFormat())
+        return Exception { ExceptionCode::InvalidStateError, "Mismatched pixel formats in data and settings"_s };
+
+    auto bytesPerPixel = PixelBuffer::bytesPerPixel(toPixelFormat(pixelFormat));
+    auto byteLength = array.byteLength();
+    if (!byteLength || byteLength % bytesPerPixel)
+        return Exception { ExceptionCode::InvalidStateError, "Byte length is not a non-zero multiple of bytes-per-pixel"_s };
+
+    auto pixels = byteLength / bytesPerPixel;
     if (!sw || pixels % sw)
-        return Exception { ExceptionCode::IndexSizeError, "Length is not a multiple of sw"_s };
+        return Exception { ExceptionCode::IndexSizeError, "Pixel length is not a multiple of sw"_s };
 
     Checked<int, RecordOverflow> height = pixels / sw;
     if (height.hasOverflowed())
@@ -151,8 +158,8 @@ ExceptionOr<Ref<ImageData>> ImageData::create(ImageDataArray&& array, unsigned s
         return Exception { ExceptionCode::IndexSizeError, "sh value is not equal to height"_s };
 
     IntSize size(sw, height.value());
-    auto dataSize = computeDataSize(size, computePixelFormat(settings));
-    if (dataSize.hasOverflowed() || dataSize != length)
+    auto dataByteSize = computeDataByteSize(size, pixelFormat);
+    if (dataByteSize.hasOverflowed() || dataByteSize != byteLength)
         return Exception { ExceptionCode::RangeError };
 
     auto colorSpace = computeColorSpace(settings);
@@ -163,6 +170,7 @@ ImageData::ImageData(const IntSize& size, ImageDataArray&& data, PredefinedColor
     : m_size(size)
     , m_data(WTF::move(data))
     , m_colorSpace(colorSpace)
+    , m_memoryCost(m_data.byteLength())
 {
 }
 
@@ -170,6 +178,7 @@ ImageData::ImageData(const IntSize& size, ImageDataArray&& data, PredefinedColor
     : m_size(size)
     , m_data(WTF::move(data), overridingPixelFormat)
     , m_colorSpace(colorSpace)
+    , m_memoryCost(m_data.byteLength())
 {
 }
 
@@ -178,7 +187,7 @@ ImageData::~ImageData() = default;
 Ref<ByteArrayPixelBuffer> ImageData::byteArrayPixelBuffer() const
 {
     Ref uint8Data = m_data.asUint8ClampedArray();
-    PixelBufferFormat format { AlphaPremultiplication::Unpremultiplied, PixelFormat::RGBA8, toDestinationColorSpace(m_colorSpace) };
+    PixelBufferFormat format { AlphaPremultiplication::Unpremultiplied, PixelFormat::RGBA8, toColorSpace(m_colorSpace) };
     return ByteArrayPixelBuffer::create(format, m_size, uint8Data.get());
 }
 
@@ -186,7 +195,7 @@ Ref<ByteArrayPixelBuffer> ImageData::byteArrayPixelBuffer() const
 Ref<Float16ArrayPixelBuffer> ImageData::float16ArrayPixelBuffer() const
 {
     Ref float16Data = m_data.asFloat16Array();
-    PixelBufferFormat format { AlphaPremultiplication::Unpremultiplied, PixelFormat::RGBA16F, toDestinationColorSpace(m_colorSpace) };
+    PixelBufferFormat format { AlphaPremultiplication::Unpremultiplied, PixelFormat::RGBA16F, toExtendedColorSpace(m_colorSpace) };
     return Float16ArrayPixelBuffer::create(format, m_size, float16Data.get());
 }
 #endif // ENABLE(PIXEL_FORMAT_RGBA16F)
@@ -196,11 +205,9 @@ Ref<PixelBuffer> ImageData::pixelBuffer() const
     switch (m_data.pixelFormat()) {
     case ImageDataPixelFormat::RgbaUnorm8:
         return byteArrayPixelBuffer();
-    case ImageDataPixelFormat::RgbaFloat16:
 #if ENABLE(PIXEL_FORMAT_RGBA16F)
+    case ImageDataPixelFormat::RgbaFloat16:
         return float16ArrayPixelBuffer();
-#else
-        RELEASE_ASSERT_NOT_REACHED("Unexpected ImageDataPixelFormat::RgbaFloat16");
 #endif
     }
     RELEASE_ASSERT_NOT_REACHED("Unexpected ImageDataPixelFormat value");

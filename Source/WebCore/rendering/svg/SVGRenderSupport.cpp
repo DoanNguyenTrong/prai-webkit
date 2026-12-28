@@ -28,6 +28,7 @@
 #include "config.h"
 #include "SVGRenderSupport.h"
 
+#include "ContainerNodeInlines.h"
 #include "DashArray.h"
 #include "ElementAncestorIteratorInlines.h"
 #include "LegacyRenderSVGForeignObject.h"
@@ -51,6 +52,7 @@
 #include "RenderIterator.h"
 #include "RenderLayer.h"
 #include "RenderObjectInlines.h"
+#include "RenderObjectTypeSwitch.h"
 #include "RenderSVGResourceClipper.h"
 #include "RenderSVGRoot.h"
 #include "RenderSVGShapeInlines.h"
@@ -60,6 +62,7 @@
 #include "SVGGeometryElement.h"
 #include "SVGResources.h"
 #include "SVGResourcesCache.h"
+#include "SVGSVGElement.h"
 #include "Settings.h"
 #include "StyleComputedStyle+GettersInlines.h"
 #include "TransformOperationData.h"
@@ -67,9 +70,13 @@
 #include "VisibleRectContext.h"
 #include <numbers>
 
+#if ENABLE(ADAPTIVE_DARK_MODE)
+#include <WebKitAdditions/AXCustomColorSVGClassifier.h>
+#endif
+
 namespace WebCore {
 
-LayoutRect SVGRenderSupport::clippedOverflowRectForRepaint(const RenderElement& renderer, const RenderLayerModelObject* repaintContainer, VisibleRectContext context)
+LayoutRect SVGRenderSupport::clippedOverflowRectForRepaint(const RenderElement& renderer, const RenderLayerModelObject* repaintContainer, const VisibleRectContext& context)
 {
     // Return early for any cases where we don't actually paint
     if (renderer.isInsideEntirelyHiddenLayer())
@@ -80,38 +87,35 @@ LayoutRect SVGRenderSupport::clippedOverflowRectForRepaint(const RenderElement& 
     return enclosingLayoutRect(renderer.computeFloatRectForRepaint(renderer.repaintRectInLocalCoordinates(context.repaintRectCalculation()), repaintContainer));
 }
 
-std::optional<FloatRect> SVGRenderSupport::computeFloatVisibleRectInContainer(const RenderElement& renderer, const FloatRect& rect, const RenderLayerModelObject* container, VisibleRectContext context)
+std::optional<FloatRect> SVGRenderSupport::computeFloatVisibleRectInContainer(const RenderElement& renderer, const FloatRect& rect, const RenderLayerModelObject* container, const VisibleRectContext& context, VisibleRectState state)
 {
     // Ensure our parent is an SVG object.
     ASSERT(renderer.parent());
-    auto& parent = *renderer.parent();
-    if (!is<SVGElement>(parent.element()))
+    CheckedRef parent = *renderer.parent();
+    if (!is<SVGElement>(parent->element()))
         return FloatRect();
 
-    CheckedRef style = renderer.style();
-
     FloatRect adjustedRect = rect;
-    adjustedRect.inflate(style->usedOutlineSize(style->usedZoomForLength(), style->deviceScaleFactor()));
+    adjustedRect.inflate(renderer.usedStyle().outlineSize());
 
     // Translate to coords in our parent renderer, and then call computeFloatVisibleRectInContainer() on our parent.
     adjustedRect = renderer.localToParentTransform().mapRect(adjustedRect);
 
-    return parent.computeFloatVisibleRectInContainer(adjustedRect, container, context);
+    return parent->computeFloatVisibleRectInContainer(adjustedRect, container, context, state);
 }
 
 const RenderElement& SVGRenderSupport::localToParentTransform(const RenderElement& renderer, AffineTransform &transform)
 {
     ASSERT(renderer.parent());
-    auto& parent = *renderer.parent();
 
     // At the SVG/HTML boundary (aka LegacyRenderSVGRoot), we apply the localToBorderBoxTransform
     // to map an element from SVG viewport coordinates to CSS box coordinates.
-    if (auto* svgRoot = dynamicDowncast<LegacyRenderSVGRoot>(parent))
+    if (CheckedPtr svgRoot = dynamicDowncast<LegacyRenderSVGRoot>(renderer.parent()))
         transform = svgRoot->localToBorderBoxTransform() * renderer.localToParentTransform();
     else
         transform = renderer.localToParentTransform();
 
-    return parent;
+    return *renderer.parent();
 }
 
 void SVGRenderSupport::mapLocalToContainer(const RenderElement& renderer, const RenderLayerModelObject* ancestorContainer, TransformState& transformState, bool* wasFixed)
@@ -120,23 +124,23 @@ void SVGRenderSupport::mapLocalToContainer(const RenderElement& renderer, const 
         return;
 
     AffineTransform transform;
-    auto& parent = localToParentTransform(renderer, transform);
+    CheckedRef parent = localToParentTransform(renderer, transform);
 
     transformState.applyTransform(transform);
 
     OptionSet<MapCoordinatesMode> mode = MapCoordinatesMode::UseTransforms;
-    parent.mapLocalToContainer(ancestorContainer, transformState, mode, wasFixed);
+    parent->mapLocalToContainer(ancestorContainer, transformState, mode, wasFixed);
 }
 
-const RenderElement* SVGRenderSupport::pushMappingToContainer(const RenderElement& renderer, const RenderLayerModelObject* ancestorToStopAt, RenderGeometryMap& geometryMap)
+CheckedPtr<const RenderElement> SVGRenderSupport::pushMappingToContainer(const RenderElement& renderer, const RenderLayerModelObject* ancestorToStopAt, RenderGeometryMap& geometryMap)
 {
     ASSERT_UNUSED(ancestorToStopAt, ancestorToStopAt != &renderer);
 
     AffineTransform transform;
-    auto& parent = localToParentTransform(renderer, transform);
+    localToParentTransform(renderer, transform);
 
     geometryMap.push(&renderer, transform);
-    return &parent;
+    return renderer.parent();
 }
 
 LayoutRepainter::CheckForRepaint SVGRenderSupport::checkForSVGRepaintDuringLayout(const RenderElement& renderer)
@@ -155,22 +159,26 @@ LayoutRepainter::CheckForRepaint SVGRenderSupport::checkForSVGRepaintDuringLayou
 // https://svgwg.org/svg2-draft/coords.html#BoundingBoxes
 static bool hasValidBoundingBoxForContainer(const RenderObject& object)
 {
-    if (auto* shape = dynamicDowncast<LegacyRenderSVGShape>(object))
-        return !shape->isRenderingDisabled();
-
-    if (auto* text = dynamicDowncast<RenderSVGText>(object))
-        return text->isObjectBoundingBoxValid();
-
-    if (auto* container = dynamicDowncast<LegacyRenderSVGContainer>(object))
-        return !container->isLegacyRenderSVGHiddenContainer();
-
-    if (auto* foreignObject = dynamicDowncast<LegacyRenderSVGForeignObject>(object))
-        return foreignObject->isObjectBoundingBoxValid();
-
-    if (auto* image = dynamicDowncast<LegacyRenderSVGImage>(object))
-        return image->isObjectBoundingBoxValid();
-
-    return false;
+    return switchOnType(object,
+        [](const LegacyRenderSVGShape& shape) {
+            return !shape.isRenderingDisabled();
+        },
+        [](const RenderSVGText& text) {
+            return text.isObjectBoundingBoxValid();
+        },
+        [](const LegacyRenderSVGContainer& container) {
+            return !container.isLegacyRenderSVGHiddenContainer();
+        },
+        [](const LegacyRenderSVGForeignObject& foreignObject) {
+            return foreignObject.isObjectBoundingBoxValid();
+        },
+        [](const LegacyRenderSVGImage& image) {
+            return image.isObjectBoundingBoxValid();
+        },
+        [](const RenderObject&) {
+            return false;
+        }
+    );
 }
 
 auto SVGRenderSupport::computeContainerBoundingBoxes(const RenderElement& container, RepaintRectCalculation repaintRectCalculation) -> ContainerBoundingBoxes
@@ -248,12 +256,12 @@ bool SVGRenderSupport::paintInfoIntersectsRepaintRect(const FloatRect& localRepa
 
 LegacyRenderSVGRoot* SVGRenderSupport::findTreeRootObject(RenderElement& start)
 {
-    return lineageOfType<LegacyRenderSVGRoot>(start).first();
+    return selfOrAncestorOfType<LegacyRenderSVGRoot>(start);
 }
 
 const LegacyRenderSVGRoot* SVGRenderSupport::findTreeRootObject(const RenderElement& start)
 {
-    return lineageOfType<LegacyRenderSVGRoot>(start).first();
+    return selfOrAncestorOfType<LegacyRenderSVGRoot>(start);
 }
 
 static inline void invalidateResourcesOfChildren(RenderElement& renderer)
@@ -262,11 +270,11 @@ static inline void invalidateResourcesOfChildren(RenderElement& renderer)
     if (auto* resources = SVGResourcesCache::cachedResourcesForRenderer(renderer))
         resources->removeClientFromCacheAndMarkForInvalidation(renderer, false);
 
-    for (auto& child : childrenOfType<RenderElement>(renderer))
+    for (CheckedRef child : childrenOfType<RenderElement>(renderer))
         invalidateResourcesOfChildren(child);
 }
 
-static inline bool NODELETE layoutSizeOfNearestViewportChanged(const RenderElement& renderer)
+NODELETE static inline bool layoutSizeOfNearestViewportChanged(const RenderElement& renderer)
 {
     for (auto* start = &renderer; start; start = start->parent()) {
         if (auto* svgRoot = dynamicDowncast<LegacyRenderSVGRoot>(*start))
@@ -278,8 +286,9 @@ static inline bool NODELETE layoutSizeOfNearestViewportChanged(const RenderEleme
     return false;
 }
 
-bool SVGRenderSupport::transformToRootChanged(RenderElement* ancestor)
+bool SVGRenderSupport::transformToRootChanged(RenderElement* renderer)
 {
+    CheckedPtr ancestor = renderer;
     while (ancestor && !ancestor->isRenderOrLegacyRenderSVGRoot()) {
         if (CheckedPtr container = dynamicDowncast<LegacyRenderSVGTransformableContainer>(*ancestor))
             return container->didTransformToRootUpdate();
@@ -303,9 +312,9 @@ void SVGRenderSupport::layoutChildren(RenderElement& start, bool selfNeedsLayout
     bool transformChanged = transformToRootChanged(&start);
     SingleThreadWeakHashSet<RenderElement> elementsThatDidNotReceiveLayout;
 
-    for (auto& child : childrenOfType<RenderObject>(start)) {
+    for (CheckedRef child : childrenOfType<RenderObject>(start)) {
         bool needsLayout = selfNeedsLayout;
-        bool childEverHadLayout = child.everHadLayout();
+        bool childEverHadLayout = child->everHadLayout();
 
         if (transformChanged) {
             // If the transform changed we need to update the text metrics (note: this also happens for layoutSizeChanged=true).
@@ -316,7 +325,7 @@ void SVGRenderSupport::layoutChildren(RenderElement& start, bool selfNeedsLayout
 
         if (layoutSizeChanged) {
             // When selfNeedsLayout is false and the layout size changed, we have to check whether this child uses relative lengths
-            if (RefPtr element = dynamicDowncast<SVGElement>(child.node()); element && element->hasRelativeLengths()) {
+            if (RefPtr element = dynamicDowncast<SVGElement>(child->node()); element && element->hasRelativeLengths()) {
                 // When the layout size changed and when using relative values tell the LegacyRenderSVGShape to update its shape object
                 if (auto* shape = dynamicDowncast<LegacyRenderSVGShape>(child))
                     shape->setNeedsShapeUpdate();
@@ -324,15 +333,15 @@ void SVGRenderSupport::layoutChildren(RenderElement& start, bool selfNeedsLayout
                     svgText->setNeedsTextMetricsUpdate();
                     svgText->setNeedsPositioningValuesUpdate();
                 }
-                child.setNeedsTransformUpdate();
+                child->setNeedsTransformUpdate();
                 needsLayout = true;
             }
         }
 
         if (needsLayout)
-            child.setNeedsLayout(MarkingBehavior::MarkOnlyThis);
+            child->setNeedsLayout(MarkingBehavior::OnlyThis);
 
-        if (child.needsLayout()) {
+        if (child->needsLayout()) {
             CheckedRef childElement = downcast<RenderElement>(child);
             layoutDifferentRootIfNeeded(childElement);
             childElement->layout();
@@ -341,22 +350,22 @@ void SVGRenderSupport::layoutChildren(RenderElement& start, bool selfNeedsLayout
             // We could handle this in the individual objects, but for now it's easier to have
             // parent containers call repaint().  (RenderBlock::layout* has similar logic.)
             if (!childEverHadLayout)
-                child.repaint();
+                child->repaint();
         } else if (layoutSizeChanged) {
             if (CheckedPtr childElement = dynamicDowncast<RenderElement>(child))
                 elementsThatDidNotReceiveLayout.add(*childElement);
         }
 
-        ASSERT(!child.needsLayout());
+        ASSERT(!child->needsLayout());
     }
 
     if (!layoutSizeChanged) {
-        ASSERT(elementsThatDidNotReceiveLayout.isEmptyIgnoringNullReferences());
+        ASSERT(elementsThatDidNotReceiveLayout.computeIsEmpty());
         return;
     }
 
     // If the layout size changed, invalidate all resources of all children that didn't go through the layout() code path.
-    for (auto& element : elementsThatDidNotReceiveLayout)
+    for (CheckedRef element : elementsThatDidNotReceiveLayout)
         invalidateResourcesOfChildren(element);
 }
 
@@ -379,13 +388,13 @@ void SVGRenderSupport::intersectRepaintRectWithResources(const RenderElement& re
     if (!resources)
         return;
 
-    if (LegacyRenderSVGResourceFilter* filter = resources->filter())
+    if (CheckedPtr filter = resources->filter())
         repaintRect = filter->resourceBoundingBox(renderer, repaintRectCalculation);
 
-    if (LegacyRenderSVGResourceClipper* clipper = resources->clipper())
+    if (CheckedPtr clipper = resources->clipper())
         repaintRect.intersect(clipper->resourceBoundingBox(renderer, repaintRectCalculation));
 
-    if (auto* masker = resources->masker())
+    if (CheckedPtr masker = resources->masker())
         repaintRect.intersect(masker->resourceBoundingBox(renderer, repaintRectCalculation));
 }
 
@@ -393,15 +402,15 @@ FloatRect SVGRenderSupport::computeContainerDecoratedBoundingBox(const RenderEle
 {
     FloatRect decoratedBoundingBox;
 
-    for (auto& current : childrenOfType<RenderObject>(container)) {
-        if (current.isLegacyRenderSVGHiddenContainer())
+    for (CheckedRef current : childrenOfType<RenderObject>(container)) {
+        if (current->isLegacyRenderSVGHiddenContainer())
             continue;
-        if (auto* shape = dynamicDowncast<LegacyRenderSVGShape>(current); shape && shape->isRenderingDisabled())
+        if (CheckedPtr shape = dynamicDowncast<LegacyRenderSVGShape>(current); shape && shape->isRenderingDisabled())
             continue;
 
-        FloatRect childDecoratedBox = current.decoratedBoundingBox();
+        FloatRect childDecoratedBox = current->decoratedBoundingBox();
 
-        const AffineTransform& transform = current.localToParentTransform();
+        const AffineTransform& transform = current->localToParentTransform();
         if (!transform.isIdentity())
             childDecoratedBox = transform.mapRect(childDecoratedBox);
 
@@ -426,11 +435,21 @@ bool SVGRenderSupport::filtersForceContainerLayout(const RenderElement& renderer
     return true;
 }
 
+FloatSize SVGRenderSupport::svgContentLocationOffset(const RenderObject& renderer)
+{
+    // A <foreignObject> keeps its bounding boxes origin-relative, but paints its content at location().
+    if (auto* foreignObject = dynamicDowncast<LegacyRenderSVGForeignObject>(renderer))
+        return toFloatSize(FloatPoint { foreignObject->location() });
+    return { };
+}
+
 inline FloatRect clipPathReferenceBox(const RenderElement& renderer, CSSBoxType boxType)
 {
     FloatRect referenceBox;
+    bool isBoxRelativeToRendererGeometry = true;
     switch (boxType) {
     case CSSBoxType::BorderBox:
+    case CSSBoxType::HalfBorderBox:
     case CSSBoxType::MarginBox:
     case CSSBoxType::StrokeBox:
     case CSSBoxType::BoxMissing:
@@ -439,10 +458,12 @@ inline FloatRect clipPathReferenceBox(const RenderElement& renderer, CSSBoxType 
         break;
     case CSSBoxType::ViewBox:
         if (renderer.element()) {
-            auto viewportSize = SVGLengthContext(downcast<SVGElement>(renderer.element())).viewportSize();
-            if (viewportSize)
+            auto viewportSize = SVGLengthContext(downcast<SVGElement>(protect(renderer.element()))).viewportSize();
+            if (viewportSize) {
                 referenceBox.setSize(*viewportSize);
-            break;
+                isBoxRelativeToRendererGeometry = false;
+                break;
+            }
         }
         [[fallthrough]];
     case CSSBoxType::ContentBox:
@@ -451,6 +472,10 @@ inline FloatRect clipPathReferenceBox(const RenderElement& renderer, CSSBoxType 
         referenceBox = renderer.objectBoundingBox();
         break;
     }
+
+    if (isBoxRelativeToRendererGeometry)
+        referenceBox.move(SVGRenderSupport::svgContentLocationOffset(renderer));
+
     return referenceBox;
 }
 
@@ -479,15 +504,8 @@ void SVGRenderSupport::clipContextToCSSClippingArea(GraphicsContext& context, co
 {
     WTF::switchOn(renderer.style().clipPath(),
         [&](const Style::BasicShapePath& clipPath) {
-            auto localToParentTransform = renderer.localToParentTransform();
-
             auto referenceBox = clipPathReferenceBox(renderer, clipPath.referenceBox());
-            referenceBox = localToParentTransform.mapRect(referenceBox);
-
-            auto path = Style::path(clipPath.shape(), referenceBox, renderer.style().usedZoomForLength());
-            path.transform(valueOrDefault(localToParentTransform.inverse()));
-
-            context.clipPath(path, Style::windRule(clipPath.shape()));
+            context.clipPath(Style::path(clipPath.shape(), referenceBox, renderer.style().usedZoomForLength()), Style::windRule(clipPath.shape()));
         },
         [&](const Style::BoxPath& clipPath) {
             auto referenceBox = clipPathReferenceBox(renderer, clipPath.referenceBox());
@@ -499,7 +517,7 @@ void SVGRenderSupport::clipContextToCSSClippingArea(GraphicsContext& context, co
 
 bool SVGRenderSupport::pointInClippingArea(const RenderElement& renderer, const FloatPoint& point)
 {
-    RELEASE_ASSERT(!renderer.document().settings().layerBasedSVGEngineEnabled());
+    RELEASE_ASSERT(!renderer.pageSettings().layerBasedSVGEngineEnabled);
 
     if (WTF::holdsAlternative<Style::BasicShapePath>(renderer.style().clipPath()) || WTF::holdsAlternative<Style::BoxPath>(renderer.style().clipPath()))
         return isPointInCSSClippingArea(renderer, point);
@@ -510,10 +528,50 @@ bool SVGRenderSupport::pointInClippingArea(const RenderElement& renderer, const 
     if (!resources)
         return true;
 
-    if (LegacyRenderSVGResourceClipper* clipper = resources->clipper())
+    if (CheckedPtr clipper = resources->clipper())
         return clipper->hitTestClipContent(renderer.objectBoundingBox(), point);
 
     return true;
+}
+
+AffineTransform SVGRenderSupport::legacyNonScalingStrokeTransform(const SVGElement& element)
+{
+    // We intentionally do NOT use getScreenCTM() here. getScreenCTM() now returns
+    // the full accumulated CSS transform matrix (including transforms from HTML
+    // ancestors like a scaled <body>). However, the legacy SVG paint context only
+    // includes SVG-internal transforms plus position offsets — HTML ancestor CSS
+    // transforms are applied at the compositing/layer level. Using the full
+    // getScreenCTM() would cause non-scaling-stroke to over-compensate for
+    // transforms that are already handled by the layer system.
+    //
+    // Instead, walk the SVG ancestor chain accumulating SVG-internal transforms,
+    // and at the outermost <svg>, use localToAbsolute (point-mapping only) which
+    // correctly discards the rotation/scale components of HTML ancestor CSS transforms.
+    AffineTransform ctm;
+    RefPtr<const SVGSVGElement> outermostSVG;
+    for (RefPtr<const Element> current = &element; current; current = current->parentOrShadowHostElement()) {
+        RefPtr svgElement = dynamicDowncast<SVGElement>(*current);
+        if (!svgElement)
+            break;
+        ctm = svgElement->localCoordinateSpaceTransform(CTMScope::NearestViewportScope).multiply(ctm);
+        if (RefPtr svgSVGElement = dynamicDowncast<SVGSVGElement>(*svgElement))
+            outermostSVG = WTF::move(svgSVGElement);
+    }
+
+    // Now add the outermost SVG's screen position as a translation.
+    if (outermostSVG) {
+        if (CheckedPtr renderer = outermostSVG->renderer()) {
+            if (CheckedPtr legacyRoot = dynamicDowncast<LegacyRenderSVGRoot>(*renderer)) {
+                FloatPoint location = legacyRoot->localToBorderBoxTransform().mapPoint(FloatPoint());
+                float zoomFactor = 1 / renderer->style().usedZoom();
+                location = renderer->localToAbsolute(location, MapCoordinatesMode::UseTransforms);
+                location.scale(zoomFactor);
+                ctm = AffineTransform::makeTranslation(toFloatSize(location)) * ctm;
+            }
+        }
+    }
+
+    return ctm;
 }
 
 void SVGRenderSupport::applyStrokeStyleToContext(GraphicsContext& context, const Style::ComputedStyle& style, const RenderElement& renderer)
@@ -556,7 +614,7 @@ void SVGRenderSupport::applyStrokeStyleToContext(GraphicsContext& context, const
         }
         
         bool canSetLineDash = false;
-        auto dashArray = DashArray::map(dashes, [&lengthContext, usedZoom, scaleFactor, &canSetLineDash](auto& dash) -> DashArrayElement {
+        auto dashArray = DashArray::map(dashes, [&lengthContext, usedZoom, scaleFactor, &canSetLineDash](const Style::SVGStrokeDasharrayValue& dash) -> DashArrayElement {
             auto value = lengthContext.valueForLength(dash, usedZoom) * scaleFactor;
             if (value > 0)
                 canSetLineDash = true;
@@ -572,13 +630,17 @@ void SVGRenderSupport::applyStrokeStyleToContext(GraphicsContext& context, const
 
 void SVGRenderSupport::styleChanged(RenderElement& renderer, const Style::ComputedStyle* oldStyle)
 {
-    if (renderer.element() && renderer.element()->isSVGElement() && (!oldStyle || (renderer.style().blendMode() != BlendMode::Normal) != (oldStyle->blendMode() != BlendMode::Normal)))
+    if (renderer.element() && renderer.element()->isSVGElement() && (!oldStyle || (renderer.style().usedBlendMode() != BlendMode::Normal) != (oldStyle->usedBlendMode() != BlendMode::Normal)))
         SVGRenderSupport::updateMaskedAncestorShouldIsolateBlending(renderer);
 
     bool hadNonScalingStroke = oldStyle && oldStyle->vectorEffect() == VectorEffect::NonScalingStroke;
     bool hasNonScalingStroke = renderer.style().vectorEffect() == VectorEffect::NonScalingStroke;
     if (hadNonScalingStroke != hasNonScalingStroke)
         updateAncestorNonScalingStrokeCounts(renderer, hasNonScalingStroke ? 1 : -1);
+
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    AXCustomColorSVGClassifier::styleDidChange(renderer, oldStyle);
+#endif
 }
 
 void SVGRenderSupport::updateAncestorNonScalingStrokeCounts(RenderElement& renderer, int delta)
@@ -593,8 +655,8 @@ void SVGRenderSupport::updateAncestorNonScalingStrokeCounts(RenderElement& rende
 
 bool SVGRenderSupport::computeHasScalingAncestor(const RenderElement& renderer)
 {
-    auto* parent = renderer.parent();
-    if (auto* svgModelObject = dynamicDowncast<LegacyRenderSVGModelObject>(parent))
+    CheckedPtr parent = renderer.parent();
+    if (CheckedPtr svgModelObject = dynamicDowncast<LegacyRenderSVGModelObject>(parent))
         return svgModelObject->hasScalingAncestor() || !svgModelObject->localToParentTransform().isIdentityOrTranslation();
     if (auto* root = dynamicDowncast<LegacyRenderSVGRoot>(parent))
         return !root->localToBorderBoxTransform().isIdentityOrTranslation();
@@ -617,7 +679,7 @@ bool SVGRenderSupport::isolatesBlending(const Style::ComputedStyle& style)
 {
     return style.hasPositionedMask()
         || !style.filter().isNone()
-        || style.blendMode() != BlendMode::Normal
+        || style.usedBlendMode() != BlendMode::Normal
         || !style.opacity().isOpaque();
 }
 
@@ -627,23 +689,23 @@ void SVGRenderSupport::updateMaskedAncestorShouldIsolateBlending(const RenderEle
     ASSERT(element);
     ASSERT(element->isSVGElement());
     for (Ref ancestor : ancestorsOfType<SVGGraphicsElement>(*element)) {
-        auto* style = ancestor->computedStyle();
+        CheckedPtr style = ancestor->computedStyle();
         if (!style || !isolatesBlending(*style))
             continue;
         if (style->hasPositionedMask())
-            ancestor->setShouldIsolateBlending(renderer.style().blendMode() != BlendMode::Normal);
+            ancestor->setShouldIsolateBlending(renderer.style().usedBlendMode() != BlendMode::Normal);
         return;
     }
 }
 
-FloatRect SVGRenderSupport::calculateApproximateStrokeBoundingBox(const RenderElement& renderer)
+FloatRect SVGRenderSupport::calculateApproximateStrokeBoundingBox(const RenderElement& renderer, StrokeBoundingBoxPurpose purpose)
 {
     auto calculateApproximateScalingStrokeBoundingBox = [&]<typename Renderer>(const Renderer& renderer, FloatRect fillBoundingBox) -> FloatRect {
         // Implementation of
-        // https://drafts.fxtf.org/css-masking/#compute-stroke-bounding-box
+        // https://drafts.csswg.org/css-masking-1/#compute-stroke-bounding-box
         // except that we ignore whether the stroke is none.
 
-        ASSERT(!renderer.style().stroke().isNone());
+        ASSERT(purpose == StrokeBoundingBoxPurpose::HitTesting || !renderer.style().stroke().isNone());
 
         auto strokeBoundingBox = fillBoundingBox;
         const float strokeWidth = renderer.strokeWidth();
@@ -671,14 +733,9 @@ FloatRect SVGRenderSupport::calculateApproximateStrokeBoundingBox(const RenderEl
         case Renderer::ShapeType::Path:
         case Renderer::ShapeType::Line: {
             auto& style = renderer.style();
-            if (renderer.shapeType() == Renderer::ShapeType::Path && style.joinStyle() == LineJoin::Miter) {
-                auto miter = style.strokeMiterLimit().value.value;
-                if (miter < std::numbers::sqrt2 && style.capStyle() == LineCap::Square)
-                    delta *= std::numbers::sqrt2;
-                else
-                    delta *= std::max(miter, 1.0f);
-            } else if (style.capStyle() == LineCap::Square)
-                delta *= std::numbers::sqrt2;
+            // Lines have no joins.
+            auto joinStyle = renderer.shapeType() == Renderer::ShapeType::Path ? style.joinStyle() : LineJoin::Round;
+            delta *= strokeOutsetScale(style.capStyle(), joinStyle, style.strokeMiterLimit().value.value);
             break;
         }
         }
@@ -689,14 +746,13 @@ FloatRect SVGRenderSupport::calculateApproximateStrokeBoundingBox(const RenderEl
 
     auto calculateApproximateNonScalingStrokeBoundingBox = [&](const auto& renderer, FloatRect fillBoundingBox) -> FloatRect {
         ASSERT(renderer.hasPath());
-        ASSERT(!renderer.style().stroke().isNone());
+        ASSERT(purpose == StrokeBoundingBoxPurpose::HitTesting || !renderer.style().stroke().isNone());
         ASSERT(renderer.hasNonScalingStroke());
 
         auto strokeBoundingBox = fillBoundingBox;
-        auto nonScalingTransform = renderer.nonScalingStrokeTransform();
+        auto nonScalingTransform = renderer.computeNonScalingStrokeTransform();
         if (auto inverse = nonScalingTransform.inverse()) {
-            auto* usePath = renderer.nonScalingStrokePath(&renderer.path(), nonScalingTransform);
-            auto strokeBoundingRect = calculateApproximateScalingStrokeBoundingBox(renderer, usePath->fastBoundingRect());
+            auto strokeBoundingRect = calculateApproximateScalingStrokeBoundingBox(renderer, renderer.nonScalingStrokePath(renderer.path(), nonScalingTransform).fastBoundingRect());
             strokeBoundingRect = inverse.value().mapRect(strokeBoundingRect);
             if (!strokeBoundingRect.isNaN())
                 strokeBoundingBox.unite(strokeBoundingRect);
@@ -705,18 +761,25 @@ FloatRect SVGRenderSupport::calculateApproximateStrokeBoundingBox(const RenderEl
     };
 
     auto calculate = [&](const auto& renderer) {
-        if (renderer.style().stroke().isNone())
+        if (renderer.style().stroke().isNone() && purpose == StrokeBoundingBoxPurpose::Painting)
             return renderer.objectBoundingBox();
         if (renderer.hasNonScalingStroke())
             return calculateApproximateNonScalingStrokeBoundingBox(renderer, renderer.objectBoundingBox());
         return calculateApproximateScalingStrokeBoundingBox(renderer, renderer.objectBoundingBox());
     };
 
-    if (CheckedPtr shape = dynamicDowncast<LegacyRenderSVGShape>(renderer))
-        return shape->adjustStrokeBoundingBoxForMarkersAndZeroLengthLinecaps(RepaintRectCalculation::Fast, calculate(*shape));
+    if (CheckedPtr shape = dynamicDowncast<LegacyRenderSVGShape>(renderer)) {
+        auto strokeBoundingBox = calculate(*shape);
+        if (purpose == StrokeBoundingBoxPurpose::HitTesting)
+            return strokeBoundingBox;
+        return shape->adjustStrokeBoundingBoxForMarkersAndZeroLengthLinecaps(RepaintRectCalculation::Fast, strokeBoundingBox);
+    }
 
-    const auto& shape = downcast<RenderSVGShape>(renderer);
-    return shape.adjustStrokeBoundingBoxForZeroLengthLinecaps(RepaintRectCalculation::Fast, calculate(shape));
+    CheckedRef shape = downcast<RenderSVGShape>(renderer);
+    auto strokeBoundingBox = calculate(shape.get());
+    if (purpose == StrokeBoundingBoxPurpose::HitTesting)
+        return strokeBoundingBox;
+    return shape->adjustStrokeBoundingBoxForZeroLengthLinecaps(RepaintRectCalculation::Fast, strokeBoundingBox);
 }
 
 }

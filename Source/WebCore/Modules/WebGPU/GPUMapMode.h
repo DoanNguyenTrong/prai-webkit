@@ -25,8 +25,10 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUIntegralTypes.h"
-#include "WebGPUMapMode.h"
+#include <WebCore/WebGPUCppAPI.h>
 #include <cstdint>
 #include <wtf/RefCounted.h>
 
@@ -40,14 +42,16 @@ public:
     static constexpr GPUFlagsConstant WRITE = 0x0002;
 };
 
-inline WebGPU::MapModeFlags convertMapModeFlagsToBacking(GPUMapModeFlags mapModeFlags)
+inline OptionSet<::WebGPU::MapMode> convertMapModeFlagsToBacking(GPUMapModeFlags mapModeFlags)
 {
-    WebGPU::MapModeFlags result;
+    OptionSet<::WebGPU::MapMode> result;
     if (mapModeFlags & GPUMapMode::READ)
-        result.add(WebGPU::MapMode::Read);
+        result.add(::WebGPU::MapMode::Read);
     if (mapModeFlags & GPUMapMode::WRITE)
-        result.add(WebGPU::MapMode::Write);
+        result.add(::WebGPU::MapMode::Write);
     return result;
 }
 
 }
+
+#endif // ENABLE(WEBGPU)

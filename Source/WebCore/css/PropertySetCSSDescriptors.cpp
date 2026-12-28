@@ -36,6 +36,7 @@
 #include "MutableStyleProperties.h"
 #include "Settings.h"
 #include "StyleAttributeMutationScope.h"
+#include "StyleRuleType.h"
 #include "StyleSheetContents.h"
 #include "StyledElement.h"
 #include <wtf/TZoneMallocInlines.h>
@@ -97,9 +98,23 @@ ExceptionOr<void> PropertySetCSSDescriptors::setCssText(const String& text)
     return { };
 }
 
-RefPtr<DeprecatedCSSOMValue> PropertySetCSSDescriptors::getPropertyCSSValue(const String& propertyName)
+CSSPropertyID PropertySetCSSDescriptors::resolvePropertyName(const String& propertyName) const
 {
     auto propertyID = cssPropertyID(propertyName);
+    if (propertyID == CSSPropertyID::Size && ruleType() == StyleRuleType::Page)
+        return CSSPropertyID::PageSize;
+    return propertyID;
+}
+
+// https://drafts.csswg.org/css-mixins-1/#local-variables
+bool PropertySetCSSDescriptors::isLocalVariableName(const String& propertyName) const
+{
+    return styleDeclarationType() == StyleDeclarationType::Function && isCustomPropertyName(propertyName);
+}
+
+RefPtr<DeprecatedCSSOMValue> PropertySetCSSDescriptors::getPropertyCSSValue(const String& propertyName)
+{
+    auto propertyID = resolvePropertyName(propertyName);
     if (!isExposed(propertyID))
         return nullptr;
     return wrapForDeprecatedCSSOM(protect(propertySet())->getPropertyCSSValue(propertyID).get());
@@ -107,10 +122,10 @@ RefPtr<DeprecatedCSSOMValue> PropertySetCSSDescriptors::getPropertyCSSValue(cons
 
 String PropertySetCSSDescriptors::getPropertyValue(const String& propertyName)
 {
-    if (styleDeclarationType() == StyleDeclarationType::Function && isCustomPropertyName(propertyName))
+    if (isLocalVariableName(propertyName))
         return protect(propertySet())->getCustomPropertyValue(propertyName);
 
-    auto propertyID = cssPropertyID(propertyName);
+    auto propertyID = resolvePropertyName(propertyName);
     if (!isExposed(propertyID))
         return String();
     return getPropertyValueInternal(propertyID);
@@ -118,7 +133,10 @@ String PropertySetCSSDescriptors::getPropertyValue(const String& propertyName)
 
 String PropertySetCSSDescriptors::getPropertyPriority(const String& propertyName)
 {
-    auto propertyID = cssPropertyID(propertyName);
+    if (isLocalVariableName(propertyName))
+        return protect(propertySet())->customPropertyIsImportant(propertyName) ? "important"_s : emptyString();
+
+    auto propertyID = resolvePropertyName(propertyName);
     if (!isExposed(propertyID))
         return emptyString();
     return protect(propertySet())->propertyIsImportant(propertyID) ? "important"_s : emptyString();
@@ -126,7 +144,7 @@ String PropertySetCSSDescriptors::getPropertyPriority(const String& propertyName
 
 String PropertySetCSSDescriptors::getPropertyShorthand(const String& propertyName)
 {
-    auto propertyID = cssPropertyID(propertyName);
+    auto propertyID = resolvePropertyName(propertyName);
     if (!isExposed(propertyID))
         return String();
     return protect(propertySet())->getPropertyShorthand(propertyID);
@@ -134,25 +152,34 @@ String PropertySetCSSDescriptors::getPropertyShorthand(const String& propertyNam
 
 bool PropertySetCSSDescriptors::isPropertyImplicit(const String& propertyName)
 {
-    return protect(propertySet())->isPropertyImplicit(cssPropertyID(propertyName));
+    return protect(propertySet())->isPropertyImplicit(resolvePropertyName(propertyName));
 }
 
 ExceptionOr<void> PropertySetCSSDescriptors::setProperty(const String& propertyName, const String& value, const String& priority)
 {
     StyleAttributeMutationScope mutationScope { parentElement() };
 
-    auto propertyID = cssPropertyID(propertyName);
-    if (!isExposed(propertyID))
-        return { };
-
-    if (!willMutate())
+    bool isLocalVariable = isLocalVariableName(propertyName);
+    auto propertyID = resolvePropertyName(propertyName);
+    if (!isLocalVariable && !isExposed(propertyID))
         return { };
 
     bool important = equalLettersIgnoringASCIICase(priority, "important"_s);
     if (!important && !priority.isEmpty())
         return { };
 
-    bool changed = protect(propertySet())->setProperty(propertyID, value, cssParserContext(), important ? IsImportant::Yes : IsImportant::No);
+    // !important is invalid in function bodies, even from the CSSOM: https://github.com/w3c/csswg-drafts/issues/14212
+    if (important && !value.isEmpty() && styleDeclarationType() == StyleDeclarationType::Function)
+        return { };
+
+    if (!willMutate())
+        return { };
+
+    bool changed;
+    if (isLocalVariable)
+        changed = protect(propertySet())->setCustomProperty(propertyName, value, cssParserContext(), important ? IsImportant::Yes : IsImportant::No);
+    else
+        changed = protect(propertySet())->setProperty(propertyID, value, cssParserContext(), important ? IsImportant::Yes : IsImportant::No);
 
     didMutate(changed ? MutationType::PropertyChanged : MutationType::NoChanges);
 
@@ -169,15 +196,16 @@ ExceptionOr<String> PropertySetCSSDescriptors::removeProperty(const String& prop
 {
     StyleAttributeMutationScope mutationScope { parentElement() };
 
-    auto propertyID = cssPropertyID(propertyName);
-    if (!isExposed(propertyID))
+    bool isLocalVariable = isLocalVariableName(propertyName);
+    auto propertyID = resolvePropertyName(propertyName);
+    if (!isLocalVariable && !isExposed(propertyID))
         return String();
 
     if (!willMutate())
         return String();
 
     String result;
-    bool changed = protect(propertySet())->removeProperty(propertyID, &result);
+    bool changed = isLocalVariable ? protect(propertySet())->removeCustomProperty(propertyName, &result) : protect(propertySet())->removeProperty(propertyID, &result);
 
     didMutate(changed ? MutationType::PropertyChanged : MutationType::NoChanges);
 
@@ -219,7 +247,7 @@ ExceptionOr<void> PropertySetCSSDescriptors::setPropertyInternal(CSSPropertyID p
 
 bool PropertySetCSSDescriptors::isExposed(CSSPropertyID propertyID) const
 {
-    if (propertyID == CSSPropertyInvalid)
+    if (propertyID == CSSPropertyID::Invalid)
         return false;
 
     auto parserContext = cssParserContext();
@@ -244,11 +272,6 @@ RefPtr<DeprecatedCSSOMValue> PropertySetCSSDescriptors::wrapForDeprecatedCSSOM(C
 
 bool PropertySetCSSDescriptors::willMutate()
 {
-    if (styleDeclarationType() == StyleDeclarationType::Function) {
-        // FIXME: Use <declaration-rule-list> parsing.
-        return false;
-    }
-
     RefPtr strongParentRule = m_parentRule.get();
     ASSERT(strongParentRule);
     if (!strongParentRule)

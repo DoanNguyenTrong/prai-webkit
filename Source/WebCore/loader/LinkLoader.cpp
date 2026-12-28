@@ -35,6 +35,7 @@
 
 #include "CSSStyleSheet.h"
 #include "CachedCSSStyleSheet.h"
+#include "CachedRawResource.h"
 #include "CachedResourceLoader.h"
 #include "CachedResourceRequest.h"
 #include "ContainerNode.h"
@@ -87,6 +88,8 @@ LinkLoader::~LinkLoader()
         cachedLinkResource->removeClient(*this);
     if (RefPtr client = m_preloadResourceClient)
         client->clear();
+    if (RefPtr client = m_compressionDictionaryLoadResourceClient)
+        client->clear();
 }
 
 void LinkLoader::triggerEvents(const CachedResource& resource)
@@ -95,10 +98,12 @@ void LinkLoader::triggerEvents(const CachedResource& resource)
     if (!client)
         return;
 
-    if (resource.errorOccurred())
+    if (resource.errorOccurred()) {
         client->linkLoadingErrored();
-    else
-        client->linkLoaded();
+        return;
+    }
+
+    client->linkLoaded();
 }
 
 void LinkLoader::triggerError()
@@ -132,13 +137,13 @@ void LinkLoader::loadLinksFromHeader(const String& headerValue, const URL& baseU
         }
 
         LinkRelAttribute relAttribute(document, header.rel());
-        URL url(baseURL, header.url());
+        URL url(baseURL, header.url().impl());
         // Sanity check to avoid re-entrancy here.
         if (equalIgnoringFragmentIdentifier(url, baseURL))
             continue;
 
         auto fetchPriority = parseEnumerationFromString<RequestPriority>(header.fetchPriority()).value_or(RequestPriority::Auto);
-        LinkLoadParameters params { relAttribute, url, header.as(), header.media(), header.mimeType(), header.crossOrigin(), header.imageSrcSet(), header.imageSizes(), header.nonce(),
+        LinkLoadParameters params { relAttribute, url, header.as(), header.media(), header.mimeType(), header.crossOrigin(), header.imageSrcSet(), header.imageSizes(), header.nonce(), { },
             parseReferrerPolicy(header.referrerPolicy(), ReferrerPolicySource::ReferrerPolicyAttribute).value_or(ReferrerPolicy::EmptyString), fetchPriority };
 
         preconnectIfNeeded(params, document);
@@ -146,20 +151,47 @@ void LinkLoader::loadLinksFromHeader(const String& headerValue, const URL& baseU
     }
 }
 
+void LinkLoader::loadCompressionDictionariesFromHeader(const String& headerValue, const URL& baseURL, Document& document)
+{
+    if (headerValue.isEmpty())
+        return;
+    LinkHeaderSet headerSet(headerValue);
+    for (auto& header : headerSet) {
+        if (!header.valid() || header.url().isEmpty() || header.rel().isEmpty())
+            continue;
+
+        LinkRelAttribute relAttribute(document, header.rel());
+        if (!relAttribute.isCompressionDictionary)
+            continue;
+
+        URL url(baseURL, header.url().impl());
+        // Sanity check to avoid re-entrancy here.
+        if (equalIgnoringFragmentIdentifier(url, baseURL))
+            continue;
+
+        auto fetchPriority = parseEnumerationFromString<RequestPriority>(header.fetchPriority()).value_or(RequestPriority::Auto);
+        LinkLoadParameters params { relAttribute, url, header.as(), header.media(), header.mimeType(), header.crossOrigin(), header.imageSrcSet(), header.imageSizes(), header.nonce(), { },
+            parseReferrerPolicy(header.referrerPolicy(), ReferrerPolicySource::ReferrerPolicyAttribute).value_or(ReferrerPolicy::EmptyString), fetchPriority };
+
+        loadCompressionDictionaryIfNeeded(params, document, nullptr);
+    }
+}
+
 std::optional<CachedResource::Type> LinkLoader::resourceTypeFromAsAttribute(const String& as, Document& document, ShouldLog shouldLogError, IsModulePreload isModulePreload)
 {
     if (equalLettersIgnoringASCIICase(as, "fetch"_s))
         return CachedResource::Type::RawResource;
-    auto destination = parseEnumerationFromString<FetchRequestDestination>(as);
+    // `as` is an enumerated attribute, so its keywords are matched ASCII case-insensitively.
+    auto destination = parseEnumerationFromString<FetchRequestDestination>(as.convertToASCIILowercase());
     if (!destination) {
         if (shouldLogError == ShouldLog::Yes)
-            document.addConsoleMessage(MessageSource::Other, MessageLevel::Error, "<link rel=preload> must have a valid `as` value"_s);
+            document.addConsoleMessage(MessageSource::Network, MessageLevel::Error, "<link rel=preload> must have a valid `as` value"_s);
         return std::nullopt;
     }
     switch (*destination) {
     case FetchRequestDestination::EmptyString:
         if (shouldLogError == ShouldLog::Yes)
-            document.addConsoleMessage(MessageSource::Other, MessageLevel::Error, "<link rel=preload> cannot have the empty string as `as` value"_s);
+            document.addConsoleMessage(MessageSource::Network, MessageLevel::Error, "<link rel=preload> cannot have the empty string as `as` value"_s);
         return std::nullopt;
     case FetchRequestDestination::Audio:
         if (document.settings().mediaPreloadingEnabled())
@@ -168,6 +200,8 @@ std::optional<CachedResource::Type> LinkLoader::resourceTypeFromAsAttribute(cons
     case FetchRequestDestination::Audioworklet:
         return CachedResource::Type::Script;
     case FetchRequestDestination::Document:
+        return std::nullopt;
+    case FetchRequestDestination::CompressionDictionary:
         return std::nullopt;
     case FetchRequestDestination::Embed:
         return std::nullopt;
@@ -183,7 +217,7 @@ std::optional<CachedResource::Type> LinkLoader::resourceTypeFromAsAttribute(cons
         if (isModulePreload == IsModulePreload::Yes)
             return CachedResource::Type::JSON;
         if (shouldLogError == ShouldLog::Yes)
-            document.addConsoleMessage(MessageSource::Other, MessageLevel::Error, "<link rel=preload> does not support `json` as `as` value"_s);
+            document.addConsoleMessage(MessageSource::Network, MessageLevel::Error, "<link rel=preload> does not support `json` as `as` value"_s);
         return std::nullopt;
     case FetchRequestDestination::Manifest:
         return std::nullopt;
@@ -205,6 +239,12 @@ std::optional<CachedResource::Type> LinkLoader::resourceTypeFromAsAttribute(cons
         return CachedResource::Type::Script;
     case FetchRequestDestination::Style:
         return CachedResource::Type::CSSStyleSheet;
+    case FetchRequestDestination::Text:
+        if (isModulePreload == IsModulePreload::Yes)
+            return CachedResource::Type::Text;
+        if (shouldLogError == ShouldLog::Yes)
+            document.addConsoleMessage(MessageSource::Network, MessageLevel::Error, "<link rel=preload> does not support `text` as `as` value"_s);
+        return std::nullopt;
     case FetchRequestDestination::Track:
 #if ENABLE(VIDEO)
         return CachedResource::Type::TextTrackResource;
@@ -229,6 +269,7 @@ static RefPtr<LinkPreloadResourceClient> createLinkPreloadResourceClient(CachedR
     case CachedResource::Type::ImageResource:
         return LinkPreloadImageResourceClient::create(loader, downcast<CachedImage>(resource));
     case CachedResource::Type::JSON:
+    case CachedResource::Type::Text:
     case CachedResource::Type::Script:
         return LinkPreloadDefaultResourceClient::create(loader, downcast<CachedScript>(resource));
     case CachedResource::Type::CSSStyleSheet:
@@ -245,6 +286,7 @@ static RefPtr<LinkPreloadResourceClient> createLinkPreloadResourceClient(CachedR
     case CachedResource::Type::RawResource:
         return LinkPreloadRawResourceClient::create(loader, downcast<CachedRawResource>(resource));
     case CachedResource::Type::MainResource:
+    case CachedResource::Type::MainResourcePrefetch:
     case CachedResource::Type::Icon:
     case CachedResource::Type::SVGFontResource:
     case CachedResource::Type::SVGDocumentResource:
@@ -278,6 +320,8 @@ bool LinkLoader::isSupportedType(CachedResource::Type resourceType, const String
         return MIMETypeRegistry::isSupportedJSONMIMEType(mimeType);
     case CachedResource::Type::Script:
         return MIMETypeRegistry::isSupportedJavaScriptMIMEType(mimeType);
+    case CachedResource::Type::Text:
+        return true;
     case CachedResource::Type::CSSStyleSheet:
         return MIMETypeRegistry::isSupportedStyleSheetMIMEType(mimeType);
     case CachedResource::Type::FontResource:
@@ -325,15 +369,15 @@ void LinkLoader::preconnectIfNeeded(const LinkLoadParameters& params, Document& 
     if (equalLettersIgnoringASCIICase(params.crossOrigin, "anonymous"_s) && !protect(document.securityOrigin())->isSameOriginDomain(SecurityOrigin::create(params.href)))
         storageCredentialsPolicy = StoredCredentialsPolicy::DoNotUse;
     ASSERT(document.frame()->loader().networkingContext());
-    platformStrategies()->loaderStrategy()->preconnectTo(document.frame()->loader(), WTF::move(request), storageCredentialsPolicy, LoaderStrategy::ShouldPreconnectAsFirstParty::No, [weakDocument = WeakPtr { document }, href = params.href](ResourceError error) {
+    platformStrategies()->loaderStrategy()->preconnectTo(protect(document.frame()->loader()), WTF::move(request), storageCredentialsPolicy, LoaderStrategy::ShouldPreconnectAsFirstParty::No, [weakDocument = WeakPtr { document }, href = params.href](ResourceError error) {
         RefPtr document = weakDocument.get();
         if (!document)
             return;
 
         if (!error.isNull())
-            document->addConsoleMessage(MessageSource::Network, MessageLevel::Error, makeString("Failed to preconnect to "_s, href.string(), ". Error: "_s, error.localizedDescription()));
+            document->addConsoleMessage(MessageSource::Network, MessageLevel::Error, makeString("Failed to preconnect to "_s, protect(href.string()), ". Error: "_s, error.localizedDescription()));
         else
-            document->addConsoleMessage(MessageSource::Network, MessageLevel::Info, makeString("Successfully preconnected to "_s, href.string()));
+            document->addConsoleMessage(MessageSource::Network, MessageLevel::Info, makeString("Successfully preconnected to "_s, protect(href.string())));
     });
 }
 
@@ -347,7 +391,7 @@ RefPtr<LinkPreloadResourceClient> LinkLoader::preloadIfNeeded(const LinkLoadPara
         type = LinkLoader::resourceTypeFromAsAttribute(params.as, document, ShouldLog::No, IsModulePreload::Yes);
         if (!type)
             type = CachedResource::Type::Script;
-        if (type && type != CachedResource::Type::Script && type != CachedResource::Type::JSON) {
+        if (type && type != CachedResource::Type::Script && type != CachedResource::Type::JSON && type != CachedResource::Type::Text) {
             if (loader)
                 loader->triggerError();
             return nullptr;
@@ -364,17 +408,17 @@ RefPtr<LinkPreloadResourceClient> LinkLoader::preloadIfNeeded(const LinkLoadPara
     if (type == CachedResource::Type::ImageResource && !params.imageSrcSet.isEmpty()) {
         auto sourceSize = SizesAttributeParser(params.imageSizes, document).effectiveSize();
         auto candidate = bestFitSourceForImageAttributes(document.deviceScaleFactor(), params.href.string(), params.imageSrcSet, sourceSize);
-        url = document.encodingParseURL(URL({ }, candidate.string.toString()).string());
+        url = document.encodingParseURL(URL({ }, candidate.string.toString().impl()).string());
     } else
         url = document.encodingParseURL(params.href.string());
 
     if (!url.isValid()) {
         if (params.relAttribute.isLinkModulePreload)
-            document.addConsoleMessage(MessageSource::Other, MessageLevel::Error, "<link rel=modulepreload> has an invalid `href` value"_s);
+            document.addConsoleMessage(MessageSource::Network, MessageLevel::Error, "<link rel=modulepreload> has an invalid `href` value"_s);
         else if (params.imageSrcSet.isEmpty())
-            document.addConsoleMessage(MessageSource::Other, MessageLevel::Error, "<link rel=preload> has an invalid `href` value"_s);
+            document.addConsoleMessage(MessageSource::Network, MessageLevel::Error, "<link rel=preload> has an invalid `href` value"_s);
         else
-            document.addConsoleMessage(MessageSource::Other, MessageLevel::Error, "<link rel=preload> has an invalid `imagesrcset` value"_s);
+            document.addConsoleMessage(MessageSource::Network, MessageLevel::Error, "<link rel=preload> has an invalid `imagesrcset` value"_s);
         return nullptr;
     }
     auto queries = MQ::MediaQueryParser::parse(params.media, document.cssParserContext());
@@ -385,8 +429,9 @@ RefPtr<LinkPreloadResourceClient> LinkLoader::preloadIfNeeded(const LinkLoadPara
 
     auto options = CachedResourceLoader::defaultCachedResourceOptions();
     options.referrerPolicy = params.referrerPolicy;
-    options.fetchPriority = params.fetchPriority;
+    options.priority = params.fetchPriority;
     options.nonce = params.nonce;
+    options.integrity = params.integrity;
 
     auto linkRequest = [&]() {
         if (params.relAttribute.isLinkModulePreload) {
@@ -400,12 +445,10 @@ RefPtr<LinkPreloadResourceClient> LinkLoader::preloadIfNeeded(const LinkLoadPara
         }
         return createPotentialAccessControlRequest(WTF::move(url), WTF::move(options), document, params.crossOrigin);
     }();
-    linkRequest.setPriority(DefaultResourceLoadPriority::forResourceType(type.value()));
+    linkRequest.setInternalPriority(DefaultResourceLoadPriority::forResourceType(type.value()));
     linkRequest.setInitiatorType("link"_s);
     linkRequest.setIgnoreForRequestCount(true);
     linkRequest.setIsLinkPreload();
-    if (params.relAttribute.isLinkModulePreload)
-        linkRequest.setIsLinkModulePreload();
 
     RefPtr<CachedResource> cachedLinkResource;
     if (auto result = protect(document.cachedResourceLoader())->preload(type.value(), WTF::move(linkRequest)))
@@ -459,6 +502,8 @@ void LinkLoader::cancelLoad()
 {
     if (RefPtr client = m_preloadResourceClient)
         client->clear();
+    if (RefPtr client = m_compressionDictionaryLoadResourceClient)
+        client->clear();
 }
 
 void LinkLoader::loadLink(const LinkLoadParameters& params, Document& document)
@@ -480,6 +525,61 @@ void LinkLoader::loadLink(const LinkLoadParameters& params, Document& document)
         if (resourceClient)
             m_preloadResourceClient = WTF::move(resourceClient);
     }
+}
+
+// https://whatpr.org/html/11620/links.html#load-a-compression-dictionary
+RefPtr<LinkPreloadResourceClient> LinkLoader::loadCompressionDictionaryIfNeeded(const LinkLoadParameters& params, Document& document, LinkLoader* loader)
+{
+    if (!document.loader())
+        return nullptr;
+
+    URL url = document.encodingParseURL(params.href.string());
+    if (!url.isValid()) {
+        document.addConsoleMessage(MessageSource::Network, MessageLevel::Error, "rel=compression-dictionary has an invalid URL"_s);
+        return nullptr;
+    }
+
+    auto options = CachedResourceLoader::defaultCachedResourceOptions();
+    options.referrerPolicy = params.referrerPolicy;
+    options.priority = params.fetchPriority;
+    options.nonce = params.nonce;
+    options.destination = FetchOptions::Destination::CompressionDictionary;
+
+    // No CORS is coerced to Anonymous, so this is always a CORS fetch.
+    auto crossOrigin = params.crossOrigin.isNull() ? String { "anonymous"_s } : params.crossOrigin;
+    auto linkRequest = createPotentialAccessControlRequest(ResourceRequest { WTF::move(url) }, WTF::move(options), document, crossOrigin);
+    linkRequest.setInternalPriority(DefaultResourceLoadPriority::forResourceType(CachedResource::Type::RawResource));
+    linkRequest.setInitiatorType("link"_s);
+    linkRequest.setIgnoreForRequestCount(true);
+
+    RefPtr<CachedResource> cachedLinkResource;
+    if (auto result = protect(document.cachedResourceLoader())->requestRawResource(WTF::move(linkRequest)))
+        cachedLinkResource = WTF::move(result.value());
+
+    if (cachedLinkResource && loader)
+        return createLinkPreloadResourceClient(*cachedLinkResource, *loader, document);
+
+    if (loader)
+        loader->triggerError();
+    return nullptr;
+}
+
+void LinkLoader::loadCompressionDictionaryLink(const LinkLoadParameters& params, Document& document)
+{
+    RefPtr client = m_client.get();
+    if (!client || !client->shouldLoadLink())
+        return;
+
+    document.queueCompressionDictionaryLoad([protectedThis = Ref { *this }, params, weakDocument = WeakPtr { document }] {
+        RefPtr document = weakDocument.get();
+        if (!document)
+            return;
+        auto resourceClient = loadCompressionDictionaryIfNeeded(params, *document, protectedThis.ptr());
+        if (RefPtr existingClient = protectedThis->m_compressionDictionaryLoadResourceClient)
+            existingClient->clear();
+        if (resourceClient)
+            protectedThis->m_compressionDictionaryLoadResourceClient = WTF::move(resourceClient);
+    });
 }
 
 }

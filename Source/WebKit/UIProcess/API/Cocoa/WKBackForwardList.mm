@@ -28,7 +28,6 @@
 
 #import "WKBackForwardListItemInternal.h"
 #import "WKNSArray.h"
-#import <WebCore/WebCoreObjCExtras.h>
 #import <wtf/AlignedStorage.h>
 
 @implementation WKBackForwardList {
@@ -37,11 +36,10 @@
 
 WK_OBJECT_DISABLE_DISABLE_KVC_IVAR_ACCESS;
 
+WK_OBJECT_DEALLOC_ON_MAIN_THREAD(WKBackForwardList);
+
 - (void)dealloc
 {
-    if (WebCoreObjCScheduleDeallocateOnMainRunLoop(WKBackForwardList.class, self))
-        return;
-
 #if ENABLE(BACK_FORWARD_LIST_SWIFT)
     protect(*_list)->~WebBackForwardListWrapper();
 #else
@@ -53,7 +51,8 @@ WK_OBJECT_DISABLE_DISABLE_KVC_IVAR_ACCESS;
 
 - (WKBackForwardListItem *)currentItem
 {
-    return WebKit::wrapper(protect((*_list).currentItem()).get());
+    RefPtr currentItem = protect(*_list)->currentItem();
+    return WebKit::wrapper(currentItem.get());
 }
 
 - (WKBackForwardListItem *)backItem

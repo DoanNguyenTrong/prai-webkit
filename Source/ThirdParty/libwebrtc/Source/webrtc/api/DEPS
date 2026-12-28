@@ -84,6 +84,7 @@ specific_include_rules = {
   "candidate\\.h": [
     "+rtc_base/network_constants.h",
     "+rtc_base/socket_address.h",
+    "+rtc_base/ssl_fingerprint.h",
   ],
 
   "create_peerconnection_factory\\.h": [
@@ -252,8 +253,8 @@ specific_include_rules = {
 
   "rtp_parameters\\.h": [
     "+absl/strings/str_format.h",
-    "+rtc_base/strings/str_join.h",
-    "+rtc_base/strong_alias.h"
+    "+rtc_base/containers/flat_map.h",
+    "+rtc_base/strings/str_join.h"
   ],
 
   "sequence_checker\\.h": [
@@ -263,6 +264,10 @@ specific_include_rules = {
 
   "video_encoder_factory_template.*\\.h": [
     "+modules/video_coding",
+  ],
+
+  "video_encoder_builders\\.h": [
+    "+rtc_base/numerics",
   ],
 
   "video_encoder_factory_interface\\.h": [
@@ -302,6 +307,12 @@ specific_include_rules = {
     "+p2p/base/port_allocator.h",
   ],
 
+  "webrtc_sdp_planb\\.h": [
+    "+media/base/stream_params.h",
+    "+pc/session_description.h",
+    "+rtc_base/strings/string_builder.h",
+  ],
+
   # .cc files in api/ should not be restricted in what they can #include,
   # so we re-add all the top-level directories here. (That's because .h
   # files leak their #includes to whoever's #including them, but .cc files
@@ -328,5 +339,9 @@ specific_include_rules = {
     "+tools_webrtc",
     "+video",
     "+third_party",
+  ],
+
+  "webrtc_sdp_benchmark\\.cc": [
+    "+benchmark",
   ],
 }

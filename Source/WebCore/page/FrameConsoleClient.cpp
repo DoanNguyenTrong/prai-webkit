@@ -33,11 +33,14 @@
 #include "CanvasRenderingContext2D.h"
 #include "Chrome.h"
 #include "ChromeClient.h"
+#include "DefaultSizing.h"
 #include "Document.h"
 #include "DocumentPage.h"
 #include "DocumentView.h"
+#include "DrawableImage.h"
 #include "ElementChildIteratorInlines.h"
 #include "Frame.h"
+#include "FrameInlines.h"
 #include "FrameSnapshotting.h"
 #include "HTMLCanvasElement.h"
 #include "HTMLImageElement.h"
@@ -49,6 +52,7 @@
 #include "ImageBuffer.h"
 #include "ImageData.h"
 #include "ImageUtilities.h"
+#include "InspectorBackendClient.h"
 #include "InspectorCanvas.h"
 #include "InspectorInstrumentation.h"
 #include "IntRect.h"
@@ -65,15 +69,18 @@
 #include "LocalFrameView.h"
 #include "Node.h"
 #include "PageInspectorController.h"
+#include "RemoteFrame.h"
 #include "ScriptableDocumentParser.h"
 #include "Settings.h"
 #include "StringCallback.h"
 #include <JavaScriptCore/ConsoleMessage.h>
+#include <JavaScriptCore/IdentifiersFactory.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/ScriptArguments.h>
 #include <JavaScriptCore/ScriptCallStack.h>
 #include <JavaScriptCore/ScriptCallStackFactory.h>
 #include <JavaScriptCore/StrongInlines.h>
+#include <wtf/Borrow.h>
 #include <wtf/Stopwatch.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/WTFString.h>
@@ -94,6 +101,10 @@
 
 #if ENABLE(WEBDRIVER_BIDI)
 #include "AutomationInstrumentation.h"
+#endif
+
+#if ENABLE(WEBGPU)
+#include "JSGPUDevice.h"
 #endif
 
 namespace WebCore {
@@ -139,7 +150,7 @@ void FrameConsoleClient::logMessageToSystemConsole(const Inspector::ConsoleMessa
         ConsoleClient::printConsoleMessageWithArguments(consoleMessage.source(), consoleMessage.type(), consoleMessage.level(), arguments->globalObject(), *arguments);
         return;
     }
-    ConsoleClient::printConsoleMessage(consoleMessage.source(), consoleMessage.type(), consoleMessage.level(), consoleMessage.toString(), consoleMessage.url(), consoleMessage.line(), consoleMessage.column());
+    ConsoleClient::printConsoleMessage(consoleMessage.source(), consoleMessage.type(), consoleMessage.level(), consoleMessage.toString(), protect(consoleMessage.url()), consoleMessage.line(), consoleMessage.column());
 }
 
 void FrameConsoleClient::addMessage(std::unique_ptr<Inspector::ConsoleMessage>&& consoleMessage)
@@ -156,7 +167,7 @@ void FrameConsoleClient::addMessage(std::unique_ptr<Inspector::ConsoleMessage>&&
         if (consoleMessage->type() == MessageType::Image) {
             messageArgumentsVector = RefPtr { consoleMessage->arguments() }->getArgumentsAsStrings();
             if (!messageArgumentsVector.isEmpty()) {
-                message = messageArgumentsVector.first();
+                message = borrow(messageArgumentsVector)->first();
                 additionalArguments = messageArgumentsVector.subspan(1);
             }
         } else
@@ -172,7 +183,7 @@ void FrameConsoleClient::addMessage(std::unique_ptr<Inspector::ConsoleMessage>&&
     }
 
 #if ENABLE(WEBDRIVER_BIDI)
-    AutomationInstrumentation::addMessageToConsole(consoleMessage);
+    AutomationInstrumentation::addMessageToConsole(frame->frameID(), consoleMessage);
 #endif
     InspectorInstrumentation::addMessageToConsole(frame.get(), WTF::move(consoleMessage));
 }
@@ -201,21 +212,23 @@ void FrameConsoleClient::addMessage(MessageSource source, MessageLevel level, co
     std::unique_ptr<Inspector::ConsoleMessage> message;
 
     if (callStack)
-        message = makeUnique<Inspector::ConsoleMessage>(source, MessageType::Log, level, messageText, callStack.releaseNonNull(), requestIdentifier);
+        message = makeUnique<Inspector::ConsoleMessage>(source, MessageType::Log, level, messageText.impl(), callStack.releaseNonNull(), requestIdentifier);
     else
-        message = makeUnique<Inspector::ConsoleMessage>(source, MessageType::Log, level, messageText, suggestedURL, suggestedLineNumber, suggestedColumnNumber, lexicalGlobalObject, requestIdentifier);
+        message = makeUnique<Inspector::ConsoleMessage>(source, MessageType::Log, level, messageText.impl(), suggestedURL.impl(), suggestedLineNumber, suggestedColumnNumber, lexicalGlobalObject, requestIdentifier);
 
     addMessage(WTF::move(message));
 }
 
-void FrameConsoleClient::messageWithTypeAndLevel(MessageType type, MessageLevel level, JSC::JSGlobalObject* lexicalGlobalObject, Ref<Inspector::ScriptArguments>&& arguments)
+void FrameConsoleClient::messageWithTypeAndLevel(MessageType type, MessageLevel level, JSC::JSGlobalObject* lexicalGlobalObject, Ref<Inspector::ScriptArguments>&& argumentsMoveIn)
 {
+    Ref arguments = WTF::move(argumentsMoveIn);
     String messageText;
-    arguments->getFirstArgumentAsString(messageText);
+    bool messageIsFirstArgument = arguments->getFirstArgumentAsString(messageText);
 
-    auto message = makeUnique<Inspector::ConsoleMessage>(MessageSource::ConsoleAPI, type, level, messageText, arguments.copyRef(), lexicalGlobalObject);
+    auto message = makeUnique<Inspector::ConsoleMessage>(MessageSource::ConsoleAPI, type, level, messageText.impl(), arguments.copyRef(), lexicalGlobalObject);
+    message->setMessageIsFirstArgument(messageIsFirstArgument);
 
-    auto url = message->url();
+    String url = message->url();
     auto lineNumber = message->line();
     auto columnNumber = message->column();
 
@@ -223,11 +236,13 @@ void FrameConsoleClient::messageWithTypeAndLevel(MessageType type, MessageLevel 
     if (level == MessageLevel::Error && domGlobalObject && domGlobalObject->hasScriptErrorCallbacks())
         domGlobalObject->invokeScriptErrorCallbacks(messageText, url, lineNumber, columnNumber);
 
+    // Automation runs script, which can remove the frame and this client with it.
+    Ref frame = m_frame;
+
 #if ENABLE(WEBDRIVER_BIDI)
-    AutomationInstrumentation::addMessageToConsole(message);
+    AutomationInstrumentation::addMessageToConsole(frame->frameID(), message);
 #endif
 
-    Ref frame = m_frame.get();
     InspectorInstrumentation::addMessageToConsole(frame.get(), WTF::move(message));
 
     RefPtr page = frame->page();
@@ -248,50 +263,52 @@ void FrameConsoleClient::messageWithTypeAndLevel(MessageType type, MessageLevel 
         ConsoleClient::printConsoleMessageWithArguments(MessageSource::ConsoleAPI, type, level, lexicalGlobalObject, WTF::move(arguments));
 }
 
-void FrameConsoleClient::count(JSC::JSGlobalObject* lexicalGlobalObject, const String& label)
+// FIXME: WebDriver BiDi's log.entryAdded should report count(), countReset(), time(), timeLog() and timeEnd() too. Their
+// counters and timers only exist in Web Inspector's console agent, which only runs when developer extras are enabled.
+void FrameConsoleClient::count(JSC::JSGlobalObject* lexicalGlobalObject, StringImpl* label)
 {
     Ref frame = m_frame.get();
     InspectorInstrumentation::consoleCount(frame.get(), lexicalGlobalObject, label);
 }
 
-void FrameConsoleClient::countReset(JSC::JSGlobalObject* lexicalGlobalObject, const String& label)
+void FrameConsoleClient::countReset(JSC::JSGlobalObject* lexicalGlobalObject, StringImpl* label)
 {
     Ref frame = m_frame.get();
     InspectorInstrumentation::consoleCountReset(frame.get(), lexicalGlobalObject, label);
 }
 
-void FrameConsoleClient::profile(JSC::JSGlobalObject*, const String& title)
+void FrameConsoleClient::profile(JSC::JSGlobalObject*, StringImpl* title)
 {
     Ref frame = m_frame.get();
     InspectorInstrumentation::startProfiling(frame.get(), title);
 }
 
-void FrameConsoleClient::profileEnd(JSC::JSGlobalObject*, const String& title)
+void FrameConsoleClient::profileEnd(JSC::JSGlobalObject*, StringImpl* title)
 {
     Ref frame = m_frame.get();
     // FIXME: <https://webkit.org/b/153499> Web Inspector: console.profile should use the new Sampling Profiler
     InspectorInstrumentation::stopProfiling(frame.get(), title);
 }
 
-void FrameConsoleClient::takeHeapSnapshot(JSC::JSGlobalObject*, const String& title)
+void FrameConsoleClient::takeHeapSnapshot(JSC::JSGlobalObject*, StringImpl* title)
 {
     Ref frame = m_frame.get();
     InspectorInstrumentation::takeHeapSnapshot(frame.get(), title);
 }
 
-void FrameConsoleClient::time(JSC::JSGlobalObject* lexicalGlobalObject, const String& label)
+void FrameConsoleClient::time(JSC::JSGlobalObject* lexicalGlobalObject, StringImpl* label)
 {
     Ref frame = m_frame.get();
     InspectorInstrumentation::startConsoleTiming(frame.get(), lexicalGlobalObject, label);
 }
 
-void FrameConsoleClient::timeLog(JSC::JSGlobalObject* lexicalGlobalObject, const String& label, Ref<ScriptArguments>&& arguments)
+void FrameConsoleClient::timeLog(JSC::JSGlobalObject* lexicalGlobalObject, StringImpl* label, Ref<ScriptArguments>&& arguments)
 {
     Ref frame = m_frame.get();
     InspectorInstrumentation::logConsoleTiming(frame.get(), lexicalGlobalObject, label, WTF::move(arguments));
 }
 
-void FrameConsoleClient::timeEnd(JSC::JSGlobalObject* lexicalGlobalObject, const String& label)
+void FrameConsoleClient::timeEnd(JSC::JSGlobalObject* lexicalGlobalObject, StringImpl* label)
 {
     Ref frame = m_frame.get();
     InspectorInstrumentation::stopConsoleTiming(frame.get(), lexicalGlobalObject, label);
@@ -303,7 +320,7 @@ void FrameConsoleClient::timeStamp(JSC::JSGlobalObject*, Ref<ScriptArguments>&& 
     InspectorInstrumentation::consoleTimeStamp(frame.get(), WTF::move(arguments));
 }
 
-static JSC::JSObject* objectArgumentAt(ScriptArguments& arguments, unsigned index)
+NODELETE static JSC::JSObject* objectArgumentAt(ScriptArguments& arguments, unsigned index)
 {
     return arguments.argumentCount() > index ? arguments.argumentAt(index).getObject() : nullptr;
 }
@@ -337,8 +354,13 @@ void FrameConsoleClient::record(JSC::JSGlobalObject* lexicalGlobalObject, Ref<Sc
         return;
 
     if (auto* target = objectArgumentAt(arguments, 0)) {
-        if (RefPtr context = canvasRenderingContext(lexicalGlobalObject->vm(), target))
+        JSC::VM& vm = lexicalGlobalObject->vm();
+        if (RefPtr context = canvasRenderingContext(vm, target))
             InspectorInstrumentation::consoleStartRecordingCanvas(*context, *lexicalGlobalObject, objectArgumentAt(arguments, 1));
+#if ENABLE(WEBGPU)
+        else if (RefPtr device = JSGPUDevice::toWrapped(vm, target))
+            InspectorInstrumentation::consoleStartRecordingCanvas(*device, *lexicalGlobalObject, objectArgumentAt(arguments, 1));
+#endif
     }
 }
 
@@ -348,11 +370,52 @@ void FrameConsoleClient::recordEnd(JSC::JSGlobalObject* lexicalGlobalObject, Ref
         return;
 
     if (auto* target = objectArgumentAt(arguments, 0)) {
-        if (RefPtr context = canvasRenderingContext(lexicalGlobalObject->vm(), target))
+        JSC::VM& vm = lexicalGlobalObject->vm();
+        if (RefPtr context = canvasRenderingContext(vm, target))
             InspectorInstrumentation::consoleStopRecordingCanvas(*context);
+#if ENABLE(WEBGPU)
+        else if (RefPtr device = JSGPUDevice::toWrapped(vm, target))
+            InspectorInstrumentation::consoleStopRecordingCanvas(*device);
+#endif
     }
 }
 
+// Under Site Isolation this process cannot paint frames that other processes host. Then the client takes
+// the screenshot of the page instead, so that no WebContent process receives another site's pixels.
+static bool shouldTakeScreenshotInClient(const LocalFrame& frame)
+{
+    RefPtr page = frame.page();
+    auto* client = page ? page->inspectorController().inspectorBackendClient() : nullptr;
+    if (!client || !client->canTakeConsoleScreenshot())
+        return false;
+
+    Ref settings = page->settings();
+    if (!settings->siteIsolationEnabled() || !settings->remoteSnapshottingEnabled())
+        return false;
+
+    for (RefPtr pageFrame = &page->mainFrame(); pageFrame; pageFrame = pageFrame->tree().traverseNext()) {
+        if (is<RemoteFrame>(*pageFrame))
+            return true;
+    }
+    return false;
+}
+
+// The message goes to the console without an image. The client sends the image to the frontend under the same identifier.
+static void takeScreenshotInClient(const LocalFrame& frame, Inspector::ConsoleMessage& message, const std::optional<IntRect>& rect)
+{
+    RefPtr page = frame.page();
+    auto* client = page ? page->inspectorController().inspectorBackendClient() : nullptr;
+    if (!client)
+        return;
+
+    String identifier { Inspector::IdentifiersFactory::createIdentifier() };
+    message.setScreenshot(identifier, client->takeConsoleScreenshot(frame.frameID(), identifier, rect));
+}
+
+// A DOMRect is in the page's coordinates, that is the main frame's document coordinates, from any frame.
+// Without frames of other processes, the main frame is the frame's local root, which paints the snapshot.
+// Otherwise the client takes viewport and DOMRect screenshots.
+// FIXME: <https://webkit.org/b/332050> For a node that contains frames of other processes, those frames still stay blank.
 void FrameConsoleClient::screenshot(JSC::JSGlobalObject* lexicalGlobalObject, Ref<ScriptArguments>&& arguments)
 {
     JSC::VM& vm = lexicalGlobalObject->vm();
@@ -360,6 +423,12 @@ void FrameConsoleClient::screenshot(JSC::JSGlobalObject* lexicalGlobalObject, Re
     JSC::JSValue target;
 
     auto timestamp = WallTime::now();
+
+    bool canTakeScreenshotInClient = false;
+    if (InspectorInstrumentation::hasFrontends()) [[unlikely]]
+        canTakeScreenshotInClient = shouldTakeScreenshotInClient(protect(m_frame));
+    bool takesScreenshotInClient = false;
+    std::optional<IntRect> clientScreenshotRect;
 
     if (arguments->argumentCount()) {
         auto possibleTarget = arguments->argumentAt(0);
@@ -372,12 +441,16 @@ void FrameConsoleClient::screenshot(JSC::JSGlobalObject* lexicalGlobalObject, Re
                 // Only try to do something special for subclasses of Node if they're detached from the DOM tree.
                 if (!node->document().contains(*node)) {
                     auto snapshotImageElement = [&snapshot] (HTMLImageElement& imageElement) {
-                        if (RefPtr cachedImage = imageElement.cachedImage()) {
-                            if (RefPtr image = cachedImage->image(); image && image != &Image::nullImage()) {
-                                snapshot = ImageBuffer::create(image->size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, /* scale */ 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8);
-                                snapshot->context().drawImage(*image, FloatPoint(0, 0));
-                            }
-                        }
+                        auto drawableImage = imageElement.drawableImageForSourceImage(DefaultSizing { });
+                        if (!drawableImage || !protect(drawableImage->image)->hasSomethingToDraw())
+                            return;
+                        auto size = drawableImage->descriptor.concreteObjectSize.size();
+                        if (size.isEmpty())
+                            return;
+                        snapshot = ImageBuffer::create(size, RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, /* scale */ 1, ColorSpace::SRGB(), PixelFormat::BGRA8);
+                        if (!snapshot)
+                            return;
+                        protect(drawableImage->image)->draw(snapshot->context(), drawableImage->descriptor);
                     };
 
                     if (RefPtr imgElement = dynamicDowncast<HTMLImageElement>(node))
@@ -390,7 +463,7 @@ void FrameConsoleClient::screenshot(JSC::JSGlobalObject* lexicalGlobalObject, Re
                     else if (RefPtr videoElement = dynamicDowncast<HTMLVideoElement>(node)) {
                         unsigned videoWidth = videoElement->videoWidth();
                         unsigned videoHeight = videoElement->videoHeight();
-                        snapshot = ImageBuffer::create(FloatSize(videoWidth, videoHeight), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, /* scale */ 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8);
+                        snapshot = ImageBuffer::create(FloatSize(videoWidth, videoHeight), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, /* scale */ 1, ColorSpace::SRGB(), PixelFormat::BGRA8);
                         videoElement->paintCurrentFrameInContext(snapshot->context(), FloatRect(0, 0, videoWidth, videoHeight));
                     }
 #endif
@@ -404,9 +477,10 @@ void FrameConsoleClient::screenshot(JSC::JSGlobalObject* lexicalGlobalObject, Re
 
                 if (dataURL.isEmpty()) {
                     if (!snapshot) {
-                        Ref frame = m_frame.get();
-                        if (RefPtr localMainFrame = frame->localMainFrame())
-                            snapshot = WebCore::snapshotNode(*localMainFrame, *node, { { }, PixelFormat::BGRA8, DestinationColorSpace::SRGB() });
+                        if (RefPtr nodeFrame = node->document().frame()) {
+                            Ref rootFrame = nodeFrame->rootFrame();
+                            snapshot = WebCore::snapshotNode(rootFrame, *node, { { }, PixelFormat::BGRA8, ColorSpace::SRGB() });
+                        }
                     }
 
                     if (snapshot)
@@ -416,7 +490,7 @@ void FrameConsoleClient::screenshot(JSC::JSGlobalObject* lexicalGlobalObject, Re
         } else if (RefPtr imageData = JSImageData::toWrapped(vm, possibleTarget)) {
             target = possibleTarget;
             if (InspectorInstrumentation::hasFrontends()) [[unlikely]] {
-                if (RefPtr imageBuffer = ImageBuffer::create(imageData->size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, /* scale */ 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8)) {
+                if (RefPtr imageBuffer = ImageBuffer::create(imageData->size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, /* scale */ 1, ColorSpace::SRGB(), PixelFormat::BGRA8)) {
                     imageBuffer->putPixelBuffer(imageData->byteArrayPixelBuffer().get(), IntRect(IntPoint(), imageData->size()));
                     dataURL = encodeDataURL(WTF::move(imageBuffer), "image/png"_s);
                 }
@@ -436,44 +510,51 @@ void FrameConsoleClient::screenshot(JSC::JSGlobalObject* lexicalGlobalObject, Re
         } else if (RefPtr rect = JSDOMRectReadOnly::toWrapped(vm, possibleTarget)) {
             target = possibleTarget;
             if (InspectorInstrumentation::hasFrontends()) [[unlikely]] {
-                Ref frame = m_frame.get();
-                if (RefPtr localMainFrame = frame->localMainFrame()) {
-                    if (RefPtr snapshot = WebCore::snapshotFrameRect(*localMainFrame, enclosingIntRect(rect->toFloatRect()), { { }, PixelFormat::BGRA8, DestinationColorSpace::SRGB() }))
+                if (canTakeScreenshotInClient) {
+                    takesScreenshotInClient = true;
+                    clientScreenshotRect = enclosingIntRect(rect->toFloatRect());
+                } else {
+                    Ref rootFrame = protect(m_frame)->rootFrame();
+                    if (RefPtr snapshot = WebCore::snapshotFrameRect(rootFrame, enclosingIntRect(rect->toFloatRect()), { { }, PixelFormat::BGRA8, ColorSpace::SRGB() }))
                         dataURL = encodeDataURL(WTF::move(snapshot), "image/png"_s);
                 }
             }
         } else {
-            String base64;
-            if (possibleTarget.getString(lexicalGlobalObject, base64) && base64.length() > 5 && startsWithLettersIgnoringASCIICase(base64, "data:"_s)) {
+            String base64 = possibleTarget.getString(lexicalGlobalObject);
+            if (!base64.isNull() && base64.length() > 5 && startsWithLettersIgnoringASCIICase(base64, "data:"_s)) {
                 target = possibleTarget;
-                dataURL = base64;
+                dataURL = WTF::move(base64);
             }
         }
     }
 
     if (InspectorInstrumentation::hasFrontends()) [[unlikely]] {
         if (!target) {
-            Ref frame = m_frame.get();
-            if (RefPtr localMainFrame = frame->localMainFrame()) {
-                // If no target is provided, capture an image of the viewport.
-                auto viewportRect = protect(localMainFrame->view())->unobscuredContentRect();
-                if (RefPtr snapshot = WebCore::snapshotFrameRect(*localMainFrame, viewportRect, { { }, PixelFormat::BGRA8, DestinationColorSpace::SRGB() }))
+            // If no target is provided, capture an image of the viewport. The client takes the main frame's without a rect.
+            if (canTakeScreenshotInClient)
+                takesScreenshotInClient = true;
+            else {
+                Ref rootFrame = protect(m_frame)->rootFrame();
+                auto viewportRect = protect(rootFrame->view())->unobscuredContentRect();
+                if (RefPtr snapshot = WebCore::snapshotFrameRect(rootFrame, viewportRect, { { }, PixelFormat::BGRA8, ColorSpace::SRGB() }))
                     dataURL = encodeDataURL(WTF::move(snapshot), "image/png"_s);
             }
         }
 
-        if (dataURL.isEmpty()) {
-            addMessage(makeUnique<Inspector::ConsoleMessage>(MessageSource::ConsoleAPI, MessageType::Image, MessageLevel::Error, "Could not capture screenshot"_s, WTF::move(arguments)));
+        if (dataURL.isEmpty() && !takesScreenshotInClient) {
+            addMessage(makeUnique<Inspector::ConsoleMessage>(MessageSource::ConsoleAPI, MessageType::Image, MessageLevel::Error, "Could not capture screenshot"_si, WTF::move(arguments)));
             return;
         }
     }
 
-    Vector<JSC::Strong<JSC::Unknown>> adjustedArguments;
-    adjustedArguments.reserveInitialCapacity(arguments->argumentCount() + !target);
+    Vector<JSC::Strong<JSC::Unknown>> adjustedArguments(ReserveCapacityTag { }, arguments->argumentCount() + !target);
     adjustedArguments.append({ vm, target ? target : JSC::jsNontrivialString(vm, "Viewport"_s) });
     for (size_t i = (!target ? 0 : 1); i < arguments->argumentCount(); ++i)
         adjustedArguments.append({ vm, arguments->argumentAt(i) });
-    addMessage(makeUnique<Inspector::ConsoleMessage>(MessageSource::ConsoleAPI, MessageType::Image, MessageLevel::Log, dataURL, ScriptArguments::create(lexicalGlobalObject, WTF::move(adjustedArguments)), lexicalGlobalObject, /* requestIdentifier */ 0, timestamp));
+    auto message = makeUnique<Inspector::ConsoleMessage>(MessageSource::ConsoleAPI, MessageType::Image, MessageLevel::Log, dataURL.releaseImpl(), ScriptArguments::create(lexicalGlobalObject, WTF::move(adjustedArguments)), lexicalGlobalObject, /* requestIdentifier */ 0, timestamp);
+    if (takesScreenshotInClient)
+        takeScreenshotInClient(protect(m_frame), *message, clientScreenshotRect);
+    addMessage(WTF::move(message));
 }
 
 } // namespace WebCore

@@ -30,13 +30,15 @@
 #if PLATFORM(COCOA)
 
 #import "AXObjectCacheInlines.h"
+#import "ChromeClient.h"
 #import "FontCascadeInlines.h"
+#import "StyleBaselineShift.h"
 #import "StyleComputedStyle.h"
 #import "StyleShadow.h"
 #import "StyleSpeakAs.h"
 #import "StyleTextShadow.h"
-#import "StyleVerticalAlign.h"
 #import "TextIterator.h"
+#import <pal/cocoa/SPIConstants.h>
 #import <wtf/cocoa/TypeCastsCocoa.h>
 
 #if PLATFORM(MAC)
@@ -44,15 +46,21 @@
 #import <AppKit/NSAccessibilityConstants.h>
 #else
 #import "StyleSpeakAs.h"
+#import "WAKResponder.h"
 #import "WebAccessibilityObjectWrapperIOS.h"
 #endif
 
 namespace WebCore {
 
+void AccessibilityObject::makeFirstResponderForPlatformWidget(ChromeClient& client, Widget& widget)
+{
+    client.makeFirstResponder((NSResponder *)protect(widget.platformWidget()).get());
+}
+
 Style::SpeakAs AccessibilityObject::speakAs() const
 {
     if (auto* style = this->style())
-        return Style::speakAs(*style);
+        return style->speakAsOutOfLine();
     return CSS::Keyword::Normal { };
 }
 
@@ -88,9 +96,15 @@ std::optional<NSRange> AccessibilityObject::visibleCharacterRange() const
     if (!range)
         return std::nullopt;
 
+    auto elementStart = range->start;
     auto contentRect = unobscuredContentRect();
     auto elementRect = snappedIntRect(this->elementRect());
-    return makeNSRange(visibleCharacterRangeInternal(*range, contentRect, elementRect));
+    std::optional visibleRange = visibleCharacterRangeInternal(*range, contentRect, elementRect);
+    if (!visibleRange)
+        return NSMakeRange(NSNotFound, 0);
+
+    auto characters = characterRange(elementStart, *visibleRange);
+    return NSMakeRange(characters.location, characters.length);
 }
 
 // NSAttributedString support.
@@ -99,7 +113,7 @@ static constexpr UniChar attachmentCharacterValue = 0xfffc;
 
 static void addObjectWrapperToArray(const AccessibilityObject& object, NSMutableArray *array)
 {
-    auto* wrapper = object.wrapper();
+    RetainPtr wrapper = object.wrapper();
     if (!wrapper)
         return;
 
@@ -131,7 +145,7 @@ static void attributedStringAppendWrapper(NSMutableAttributedString *attrString,
 #if PLATFORM(MAC)
         attributes:@{ NSAccessibilityAttachmentTextAttribute : (__bridge id)adoptCF(NSAccessibilityCreateAXUIElementRef(wrapper)).get() }
 #else
-        attributes:@{ AccessibilityTokenAttachment : wrapper }
+        attributes:@{ PAL::UIAccessibilityTokenAttachment : wrapper }
 #endif
     ]).get()];
 }
@@ -179,16 +193,13 @@ RetainPtr<NSAttributedString> AccessibilityObject::attributedStringForRange(cons
 
     auto contents = contentForRange(range, spellCheck);
     for (id content in contents.get()) {
-        auto item = retainPtr(content);
-        if ([item isKindOfClass:[WebAccessibilityObjectWrapper class]]) {
-            attributedStringAppendWrapper(result.get(), item.get());
+        if (RetainPtr wrapper = dynamic_objc_cast<WebAccessibilityObjectWrapper>(content)) {
+            attributedStringAppendWrapper(result.get(), wrapper);
             continue;
         }
 
-        if (![item isKindOfClass:[NSAttributedString class]])
-            continue;
-
-        [result appendAttributedString:item.get()];
+        if (RetainPtr attributedString = dynamic_objc_cast<NSAttributedString>(content))
+            [result appendAttributedString:attributedString];
     }
 
     return result;
@@ -196,7 +207,7 @@ RetainPtr<NSAttributedString> AccessibilityObject::attributedStringForRange(cons
 
 RetainPtr<CTFontRef> fontFrom(const Style::ComputedStyle& style)
 {
-    return Style::fontCascade(style).primaryFont().ctFont();
+    return style.primaryFont().ctFont();
 }
 
 Color textColorFrom(const Style::ComputedStyle& style)
@@ -219,7 +230,7 @@ RetainPtr<CTFontRef> AccessibilityObject::font() const
 FontOrientation AccessibilityObject::fontOrientation() const
 {
     if (CheckedPtr style = this->style())
-        return const_cast<Style::ComputedStyle*>(style.get())->fontAndGlyphOrientation().first;
+        return style->fontAndGlyphOrientation().first;
     return FontOrientation::Horizontal;
 }
 #endif
@@ -239,19 +250,19 @@ Color AccessibilityObject::backgroundColor() const
 bool AccessibilityObject::isSubscript() const
 {
     const CheckedPtr style = this->style();
-    return style && WTF::holdsAlternative<CSS::Keyword::Sub>(Style::verticalAlign(*style));
+    return style && style->baselineShiftOutOfLine().isSub();
 }
 
 bool AccessibilityObject::isSuperscript() const
 {
     const CheckedPtr style = this->style();
-    return style && WTF::holdsAlternative<CSS::Keyword::Super>(Style::verticalAlign(*style));
+    return style && style->baselineShiftOutOfLine().isSuper();
 }
 
 bool AccessibilityObject::hasTextShadow() const
 {
     const CheckedPtr style = this->style();
-    return style && !Style::textShadow(*style).isNone();
+    return style && !style->textShadowOutOfLine().isNone();
 }
 
 LineDecorationStyle AccessibilityObject::lineDecorationStyle() const
@@ -266,14 +277,14 @@ AttributedStringStyle AccessibilityObject::stylesForAttributedString() const
     if (!style)
         return { };
 
-    auto& alignment = Style::verticalAlign(*style);
+    auto& alignment = style->baselineShiftOutOfLine();
     return {
         fontFrom(*style),
         textColorFrom(*style),
         backgroundColorFrom(*style),
-        WTF::holdsAlternative<CSS::Keyword::Sub>(alignment),
-        WTF::holdsAlternative<CSS::Keyword::Super>(alignment),
-        !Style::textShadow(*style).isNone(),
+        alignment.isSub(),
+        alignment.isSuper(),
+        !style->textShadowOutOfLine().isNone(),
         lineDecorationStyle()
     };
 }

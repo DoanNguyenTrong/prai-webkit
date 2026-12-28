@@ -27,6 +27,7 @@
 #import "config.h"
 #import "NodeHTMLConverter.h"
 
+#import "AccessibilityObject.h"
 #import "ArchiveResource.h"
 #import "BoundaryPointInlines.h"
 #import "CSSColorValue.h"
@@ -52,6 +53,7 @@
 #import "FontAttributes.h"
 #import "FontCascadeInlines.h"
 #import "FrameDestructionObserverInlines.h"
+#import "FrameIdentifier.h"
 #import "FrameLoader.h"
 #import "HTMLAttachmentElement.h"
 #import "HTMLConverter.h"
@@ -64,6 +66,7 @@
 #import "HTMLMetaElement.h"
 #import "HTMLNames.h"
 #import "HTMLOListElement.h"
+#import "HTMLParserIdioms.h"
 #import "HTMLTableCellElement.h"
 #import "HTMLTextAreaElement.h"
 #import "ImageAdapter.h"
@@ -73,7 +76,9 @@
 #import "NodeName.h"
 #import "RemoteFrame.h"
 #import "RenderImage.h"
+#import "RenderListItem.h"
 #import "RenderText.h"
+#import "SpaceSplitString.h"
 #import "StyleComputedStyle+GettersInlines.h"
 #import "StyleExtractor.h"
 #import "StylePrimitiveNumericTypes+DeprecatedCSSValueConversion.h"
@@ -86,14 +91,18 @@
 #import "WebCoreTextAttachment.h"
 #import "markup.h"
 #import <objc/runtime.h>
+#import <pal/cocoa/SPIConstants.h>
 #import <pal/spi/cocoa/NSAttributedStringSPI.h>
 #import <pal/spi/cocoa/UIFoundationSPI.h>
+#import <ranges>
 #import <wtf/ASCIICType.h>
+#import <wtf/Borrow.h>
 #import <wtf/TZoneMallocInlines.h>
 #import <wtf/text/MakeString.h>
 #import <wtf/text/ParsingUtilities.h>
 #import <wtf/text/StringBuilder.h>
 #import <wtf/text/StringToIntegerConversion.h>
+#import <wtf/unicode/CharacterNames.h>
 
 #if ENABLE(DATA_DETECTION)
 #import "DataDetection.h"
@@ -137,6 +146,7 @@ enum {
 
 // Additional control Unicode characters
 const unichar WebNextLineCharacter = 0x0085;
+const unichar WebThematicBreakCharacter = 0x2E3B; // Horizontal Rule
 
 static const CGFloat defaultFontSize = 12;
 static const CGFloat minimumFontSize = 1;
@@ -156,8 +166,8 @@ public:
     RefPtr<CSSValue> computedStylePropertyForElement(Element&, CSSPropertyID);
     RefPtr<CSSValue> inlineStylePropertyForElement(Element&, CSSPropertyID);
 
-    Node* cacheAncestorsOfStartToBeConverted(const Position&, const Position&);
-    bool NODELETE isAncestorsOfStartToBeConverted(Node& node) const { return m_ancestorsUnderCommonAncestor.contains(&node); }
+    RefPtr<Node> cacheAncestorsOfStartToBeConverted(const Position&, const Position&);
+    NODELETE bool isAncestorsOfStartToBeConverted(Node& node) const { return m_ancestorsUnderCommonAncestor.contains(&node); }
 
 private:
     HashMap<Element*, std::unique_ptr<WebCore::Style::Extractor>> m_computedStyles;
@@ -174,9 +184,22 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(HTMLConverterCaches);
 + (void)document:(NSObject **)outDocument attachment:(NSTextAttachment **)outAttachment forURL:(NSURL *)url;
 @end
 
+static std::optional<bool> presentationIntentHTMLInterchangeEnabledForTesting;
+
+// In a web content process, which uses CFPREFS_DIRECT_MODE, this only sees the default in the global domain, not in the
+// app's own domain, and sees changes to it only once the UI process forwards them, which it does while a WKPreferenceObserver is running.
+bool WebCore::presentationIntentHTMLInterchangeEnabled()
+{
+    if (presentationIntentHTMLInterchangeEnabledForTesting)
+        return *presentationIntentHTMLInterchangeEnabledForTesting;
+    // On unless the default is explicitly set to NO.
+    RetainPtr value = dynamic_objc_cast<NSNumber>([[NSUserDefaults standardUserDefaults] objectForKey:@"__NSPresentationIntentHTMLInterchange"]);
+    return !value || [value boolValue];
+}
+
 class HTMLConverter {
 public:
-    explicit HTMLConverter(const SimpleRange&, IgnoreUserSelectNone, HashMap<FrameIdentifier, AttributedString>&& remoteFrameContent);
+    explicit HTMLConverter(const SimpleRange&, IgnoreUserSelectNone, MarkRemoteFrameContentPositions);
     ~HTMLConverter();
 
     AttributedString convert();
@@ -185,14 +208,18 @@ private:
     Position m_start;
     Position m_end;
     SingleThreadWeakPtr<DocumentLoader> m_dataSource;
-    const HashMap<FrameIdentifier, AttributedString> m_remoteFrameContent;
+    const MarkRemoteFrameContentPositions m_markRemoteFrameContentPositions;
 
     HashMap<Ref<Element>, RetainPtr<NSDictionary>> m_attributesForElements;
     HashMap<RetainPtr<CFTypeRef>, Ref<Element>> m_textTableFooters;
     HashMap<Ref<Element>, RetainPtr<NSDictionary>> m_aggregatedAttributesForElements;
+    HashMap<Ref<Element>, RetainPtr<NSPresentationIntent>> m_presentationIntentsForElements;
+    HashMap<Ref<Element>, NSInlinePresentationIntent> m_inlinePresentationIntentsForElements;
 
     UserSelectNoneStateCache m_userSelectNoneStateCache;
     bool m_ignoreUserSelectNoneContent { false };
+    const bool m_readsAllPresentationIntents;
+    NSInteger m_lastPresentationIntentIdentity { 0 };
 
     RetainPtr<NSMutableAttributedString> _attrStr;
     RetainPtr<NSMutableDictionary> _documentAttrs;
@@ -243,11 +270,15 @@ private:
     void _newLineForElement(Element&);
     void _newTabForElement(Element&);
     BOOL _addAttachmentForElement(Element&, NSURL *url, BOOL needsParagraph, BOOL usePlaceholder);
+    void _addRemoteFrameMarker(FrameIdentifier);
     void _addQuoteForElement(Element&, BOOL opening, NSInteger level);
     void _addValue(NSString *value, Element&);
     void _fillInBlock(NSTextBlock *block, Element&, PlatformColor *backgroundColor, CGFloat extraMargin, CGFloat extraPadding, BOOL isTable);
     void _enterBlockquote();
     void _exitBlockquote();
+    RetainPtr<NSPresentationIntent> _createPresentationIntentForElement(Element&, NSPresentationIntent *parentIntent);
+    RetainPtr<NSPresentationIntent> _presentationIntentForElement(Element&);
+    NSInlinePresentationIntent _inlinePresentationIntentForElement(Element&);
 
     BOOL _enterElement(Element&, BOOL embedded);
     BOOL _processElement(Element&, NSInteger depth);
@@ -259,17 +290,18 @@ private:
     void _addLinkForElement(Element&, NSRange);
     void _addTableForElement(Element* tableElement);
     void _addTableCellForElement(Element* tableCellElement);
-    void _addMarkersToList(NSTextList *list, NSRange range);
+    void _addMarkersToList(NSTextList *, NSRange, NSPresentationIntent *listIntent);
     void _processText(Text&);
     void _adjustTrailingNewline();
 };
 
-HTMLConverter::HTMLConverter(const SimpleRange& range, IgnoreUserSelectNone treatment, HashMap<FrameIdentifier, AttributedString>&& remoteFrameContent)
+HTMLConverter::HTMLConverter(const SimpleRange& range, IgnoreUserSelectNone treatment, MarkRemoteFrameContentPositions markRemoteFrameContentPositions)
     : m_start(makeContainerOffsetPosition(range.start))
     , m_end(makeContainerOffsetPosition(range.end))
-    , m_remoteFrameContent(WTF::move(remoteFrameContent))
+    , m_markRemoteFrameContentPositions(markRemoteFrameContentPositions)
     , m_userSelectNoneStateCache(ComposedTree)
     , m_ignoreUserSelectNoneContent(treatment == IgnoreUserSelectNone::Yes && !protect(range.start.document())->quirks().needsToCopyUserSelectNoneQuirk())
+    , m_readsAllPresentationIntents(presentationIntentHTMLInterchangeEnabled())
 {
     _attrStr = adoptNS([[NSMutableAttributedString alloc] init]);
     _documentAttrs = adoptNS([[NSMutableDictionary alloc] init]);
@@ -311,7 +343,7 @@ AttributedString HTMLConverter::convert()
 
     RefPtr document = commonAncestorContainer->document();
     if (RefPtr body = document->bodyOrFrameset()) {
-        if (auto backgroundColor = _colorForElement(*body, CSSPropertyBackgroundColor))
+        if (auto backgroundColor = _colorForElement(*body, CSSPropertyID::BackgroundColor))
             [_documentAttrs setObject:backgroundColor.get() forKey:NSBackgroundColorDocumentAttribute];
     }
 
@@ -331,7 +363,7 @@ static RetainPtr<NSFileWrapper> fileWrapperForURL(DocumentLoader* dataSource, NS
 
     if (dataSource) {
         if (RefPtr<ArchiveResource> resource = dataSource->subresource(URL)) {
-            auto wrapper = adoptNS([[NSFileWrapper alloc] initRegularFileWithContents:resource->data().makeContiguous()->createNSData().get()]);
+            RetainPtr wrapper = adoptNS([[NSFileWrapper alloc] initRegularFileWithContents:protect(resource->data())->makeContiguous()->createNSData().get()]);
             RetainPtr filename = resource->response().suggestedFilename().createNSString();
             if (!filename || ![filename length])
                 filename = suggestedFilenameWithMIMEType(resource->url().createNSURL().get(), resource->mimeType());
@@ -362,7 +394,7 @@ static PlatformFont *_fontForNameAndSize(NSString *fontName, CGFloat size, NSMut
 #else
     NSFontManager *fontManager = [NSFontManager sharedFontManager];
     if (font) {
-        font = [fontManager convertFont:font.get() toSize:size];
+        font = [fontManager convertFont:checked_objc_cast<NSFont>(font.get()) toSize:size];
         return font.autorelease();
     }
     font = [fontManager fontWithFamily:fontName traits:0 weight:0 size:size];
@@ -384,7 +416,8 @@ static PlatformFont *_fontForNameAndSize(NSString *fontName, CGFloat size, NSMut
 #if PLATFORM(IOS_FAMILY)
                 NSString *faceName = [fontName substringFromIndex:(dividingRange.location + dividingRange.length)];
                 NSArray *familyMemberFaceNames = [PlatformFontClass fontNamesForFamilyName:familyName];
-                for (NSString *familyMemberFaceName in familyMemberFaceNames) {
+                // FIXME: Remove the suppression once https://github.com/llvm/llvm-project/pull/230818 is deployed (rdar://189710680).
+                for (SUPPRESS_UNRETAINED_LOCAL NSString *familyMemberFaceName in familyMemberFaceNames) {
                     if ([familyMemberFaceName compare:faceName options:NSCaseInsensitiveSearch] == NSOrderedSame) {
                         font = [PlatformFontClass fontWithName:familyMemberFaceName size:size];
                         break;
@@ -393,11 +426,11 @@ static PlatformFont *_fontForNameAndSize(NSString *fontName, CGFloat size, NSMut
                 if (!font && [familyMemberFaceNames count])
                     font = [PlatformFontClass fontWithName:familyName size:size];
 #else
-                NSArray *familyMemberArray;
+                RetainPtr<NSArray> familyMemberArray;
                 NSString *faceName = [fontName substringFromIndex:(dividingRange.location + dividingRange.length)];
                 NSArray *familyMemberArrays = [fontManager availableMembersOfFontFamily:familyName];
                 NSEnumerator *familyMemberArraysEnum = [familyMemberArrays objectEnumerator];
-                while ((familyMemberArray = [familyMemberArraysEnum nextObject])) {
+                while ((familyMemberArray = checked_objc_cast<NSArray>([familyMemberArraysEnum nextObject]))) {
                     NSString *familyMemberFaceName = [familyMemberArray objectAtIndex:1];
                     if ([familyMemberFaceName compare:faceName options:NSCaseInsensitiveSearch] == NSOrderedSame) {
                         NSFontTraitMask traits = [[familyMemberArray objectAtIndex:3] integerValue];
@@ -432,7 +465,7 @@ static PlatformFont *_fontForNameAndSize(NSString *fontName, CGFloat size, NSMut
     if (!font)
         font = [NSFont userFontOfSize:size];
     if (!font)
-        font = [fontManager convertFont:WebDefaultFont() toSize:size];
+        font = [fontManager convertFont:protect(WebDefaultFont()) toSize:size];
     if (!font)
         font = WebDefaultFont();
 #endif
@@ -454,7 +487,7 @@ static NSParagraphStyle *defaultParagraphStyle()
 
 RefPtr<CSSValue> HTMLConverterCaches::computedStylePropertyForElement(Element& element, CSSPropertyID propertyId)
 {
-    if (propertyId == CSSPropertyInvalid)
+    if (propertyId == CSSPropertyID::Invalid)
         return nullptr;
 
     auto result = m_computedStyles.add(&element, nullptr);
@@ -466,7 +499,7 @@ RefPtr<CSSValue> HTMLConverterCaches::computedStylePropertyForElement(Element& e
 
 RefPtr<CSSValue> HTMLConverterCaches::inlineStylePropertyForElement(Element& element, CSSPropertyID propertyId)
 {
-    if (propertyId == CSSPropertyInvalid)
+    if (propertyId == CSSPropertyID::Invalid)
         return nullptr;
 
     RefPtr styledElement = dynamicDowncast<StyledElement>(element);
@@ -481,7 +514,7 @@ RefPtr<CSSValue> HTMLConverterCaches::inlineStylePropertyForElement(Element& ele
 
 static std::optional<String> stringFromCSSValue(CSSValue& value)
 {
-    if (value.isValueList() || value.isAppleColorFilterValue() || value.isFilterValue() || value.isTextShadowPropertyValue() || value.isBoxShadowPropertyValue() || value.isURL() || value.isKeywordValue() || value.isStringValue() || value.isAttrValue())
+    if (value.isValueList() || value.isAppleColorFilterValue() || value.isFilterValue() || value.isTextShadowPropertyValue() || value.isBoxShadowPropertyValue() || value.isURL() || value.isKeywordValue() || value.isStringValue())
         return value.cssText(CSS::defaultSerializationContext());
 
     return std::nullopt;
@@ -505,14 +538,14 @@ String HTMLConverterCaches::propertyValueForNode(Node& node, CSSPropertyID prope
     }
 
     if (RefPtr value = inlineStylePropertyForElement(*element, propertyId)) {
-        if (isValueID(*value, CSSValueInherit))
+        if (isValueID(*value, CSSValueID::Inherit))
             inherit = true;
         else if (auto result = stringFromCSSValue(*value))
             return *result;
     }
 
     switch (propertyId) {
-    case CSSPropertyDisplay:
+    case CSSPropertyID::Display:
         switch (element->elementName()) {
         case HTML::head:
         case HTML::script:
@@ -573,22 +606,22 @@ String HTMLConverterCaches::propertyValueForNode(Node& node, CSSPropertyID prope
             break;
         }
         break;
-    case CSSPropertyWhiteSpace:
+    case CSSPropertyID::WhiteSpace:
         if (element->hasTagName(preTag))
             return "pre"_s;
         inherit = true;
         break;
-    case CSSPropertyFontStyle:
+    case CSSPropertyID::FontStyle:
         if (element->hasTagName(iTag) || element->hasTagName(citeTag) || element->hasTagName(emTag) || element->hasTagName(varTag) || element->hasTagName(addressTag))
             return "italic"_s;
         inherit = true;
         break;
-    case CSSPropertyFontWeight:
+    case CSSPropertyID::FontWeight:
         if (element->hasTagName(bTag) || element->hasTagName(strongTag) || element->hasTagName(thTag))
             return "bolder"_s;
         inherit = true;
         break;
-    case CSSPropertyTextDecorationLine:
+    case CSSPropertyID::TextDecorationLine:
         switch (element->elementName()) {
         case HTML::u:
         case HTML::ins:
@@ -602,17 +635,29 @@ String HTMLConverterCaches::propertyValueForNode(Node& node, CSSPropertyID prope
         }
         inherit = true; // FIXME: This is not strictly correct
         break;
-    case CSSPropertyTextAlign:
+    case CSSPropertyID::TextAlign:
         if (element->hasTagName(centerTag) || element->hasTagName(captionTag) || element->hasTagName(thTag))
             return "center"_s;
         inherit = true;
         break;
-    case CSSPropertyVerticalAlign:
+    // vertical-align is a shorthand of these two longhands (and baseline-source).
+    case CSSPropertyID::BaselineShift:
         switch (element->elementName()) {
         case HTML::sup:
             return "super"_s;
         case HTML::sub:
             return "sub"_s;
+        case HTML::tr:
+        case HTML::th:
+        case HTML::td:
+            inherit = true;
+            break;
+        default:
+            break;
+        }
+        break;
+    case CSSPropertyID::AlignmentBaseline:
+        switch (element->elementName()) {
         case HTML::thead:
         case HTML::tbody:
         case HTML::tfoot:
@@ -626,16 +671,16 @@ String HTMLConverterCaches::propertyValueForNode(Node& node, CSSPropertyID prope
             break;
         }
         break;
-    case CSSPropertyFontFamily:
-    case CSSPropertyFontVariantCaps:
-    case CSSPropertyTextTransform:
-    case CSSPropertyTextShadow:
-    case CSSPropertyVisibility:
-    case CSSPropertyBorderCollapse:
-    case CSSPropertyEmptyCells:
-    case CSSPropertyWordSpacing:
-    case CSSPropertyListStyleType:
-    case CSSPropertyDirection:
+    case CSSPropertyID::FontFamily:
+    case CSSPropertyID::FontVariantCaps:
+    case CSSPropertyID::TextTransform:
+    case CSSPropertyID::TextShadow:
+    case CSSPropertyID::Visibility:
+    case CSSPropertyID::BorderCollapse:
+    case CSSPropertyID::EmptyCells:
+    case CSSPropertyID::WordSpacing:
+    case CSSPropertyID::ListStyleType:
+    case CSSPropertyID::Direction:
         inherit = true; // FIXME: Let classes in the css component figure this out.
         break;
     default:
@@ -653,7 +698,7 @@ String HTMLConverterCaches::propertyValueForNode(Node& node, CSSPropertyID prope
 static inline bool floatValueFromPrimitiveValue(CSSPrimitiveValue& primitiveValue, float& result)
 {
     if (primitiveValue.isFontIndependentLength()) {
-        result = WebCore::Style::deprecatedToStyleFromCSSValue<WebCore::Style::Length<CSS::AllUnzoomed, float>>(primitiveValue)->resolveZoom(WebCore::Style::ZoomFactor::none());
+        result = WebCore::Style::deprecatedToStyleFromCSSValue<WebCore::Style::Length<CSS::All, float>>(primitiveValue)->resolveZoom(WebCore::Style::ZoomFactor::none());
         return true;
     }
     return false;
@@ -677,17 +722,17 @@ bool HTMLConverterCaches::floatPropertyValueForNode(Node& node, CSSPropertyID pr
     if (RefPtr value = inlineStylePropertyForElement(*element, propertyId)) {
         if (RefPtr primitiveValue = dynamicDowncast<CSSPrimitiveValue>(*value); primitiveValue && floatValueFromPrimitiveValue(*primitiveValue, result))
             return true;
-        if (isValueID(*value, CSSValueInherit))
+        if (isValueID(*value, CSSValueID::Inherit))
             inherit = true;
     }
 
     switch (propertyId) {
-    case CSSPropertyTextIndent:
-    case CSSPropertyLetterSpacing:
-    case CSSPropertyWordSpacing:
-    case CSSPropertyLineHeight:
-    case CSSPropertyWidows:
-    case CSSPropertyOrphans:
+    case CSSPropertyID::TextIndent:
+    case CSSPropertyID::LetterSpacing:
+    case CSSPropertyID::WordSpacing:
+    case CSSPropertyID::LineHeight:
+    case CSSPropertyID::Widows:
+    case CSSPropertyID::Orphans:
         inherit = true;
         break;
     default:
@@ -719,7 +764,11 @@ static inline NSShadow *_shadowForShadowStyle(NSString *shadowStyle)
             CGFloat green = [[components objectAtIndex:1] floatValue] / 255;
             CGFloat blue = [[components objectAtIndex:2] floatValue] / 255;
             CGFloat alpha = ([components count] >= 4) ? [[components objectAtIndex:3] floatValue] / 255 : 1;
-            NSColor *shadowColor = [PlatformNSColorClass colorWithCalibratedRed:red green:green blue:blue alpha:alpha];
+#if PLATFORM(MAC)
+            RetainPtr<PlatformColor> shadowColor = [NSColor colorWithCalibratedRed:red green:green blue:blue alpha:alpha];
+#else
+            RetainPtr shadowColor = checked_objc_cast<PlatformColor>([PlatformColorClass colorWithRed:red green:green blue:blue alpha:alpha]);
+#endif
             NSSize shadowOffset;
             CGFloat shadowBlurRadius;
             firstRange = [shadowStyle rangeOfString:@"px"];
@@ -758,10 +807,10 @@ static inline NSShadow *_shadowForShadowStyle(NSString *shadowStyle)
 
 bool HTMLConverterCaches::isBlockElement(Element& element)
 {
-    String displayValue = propertyValueForNode(element, CSSPropertyDisplay);
+    String displayValue = propertyValueForNode(element, CSSPropertyID::Display);
     if (displayValue == "block"_s || displayValue == "list-item"_s || displayValue.startsWith("table"_s))
         return true;
-    String floatValue = propertyValueForNode(element, CSSPropertyFloat);
+    String floatValue = propertyValueForNode(element, CSSPropertyID::Float);
     if (floatValue == "left"_s || floatValue == "right"_s)
         return true;
     return false;
@@ -773,7 +822,7 @@ bool HTMLConverterCaches::elementHasOwnBackgroundColor(Element& element)
         return false;
     // In the text system, text blocks (table elements) and documents (body elements)
     // have their own background colors, which should not be inherited.
-    return element.hasTagName(htmlTag) || element.hasTagName(bodyTag) || propertyValueForNode(element, CSSPropertyDisplay).startsWith("table"_s);
+    return element.hasTagName(htmlTag) || element.hasTagName(bodyTag) || propertyValueForNode(element, CSSPropertyID::Display).startsWith("table"_s);
 }
 
 RefPtr<Element> HTMLConverter::_blockLevelElementForNode(Node* node)
@@ -791,7 +840,7 @@ static Color normalizedColor(Color color, bool ignoreDefaultColor, Element& elem
     if (!ignoreDefaultColor)
         return color;
 
-    bool useDarkAppearance = protect(element.document())->useDarkAppearance(element.existingComputedStyle());
+    bool useDarkAppearance = protect(element.document())->useDarkAppearance(protect(element.existingComputedStyle()));
     if (useDarkAppearance && Color::isWhiteColor(color))
         return Color();
 
@@ -810,7 +859,7 @@ Color HTMLConverterCaches::colorPropertyValueForNode(Node& node, CSSPropertyID p
         return Color();
     }
 
-    bool ignoreDefaultColor = propertyId == CSSPropertyColor;
+    bool ignoreDefaultColor = propertyId == CSSPropertyID::Color;
 
     if (auto value = computedStylePropertyForElement(*element, propertyId); value && value->isColor())
         return normalizedColor(CSSColorValue::absoluteColor(*value), ignoreDefaultColor, *element);
@@ -819,15 +868,15 @@ Color HTMLConverterCaches::colorPropertyValueForNode(Node& node, CSSPropertyID p
     if (auto value = inlineStylePropertyForElement(*element, propertyId)) {
         if (value->isColor())
             return normalizedColor(CSSColorValue::absoluteColor(*value), ignoreDefaultColor, *element);
-        if (isValueID(*value, CSSValueInherit))
+        if (isValueID(*value, CSSValueID::Inherit))
             inherit = true;
     }
 
     switch (propertyId) {
-    case CSSPropertyColor:
+    case CSSPropertyID::Color:
         inherit = true;
         break;
-    case CSSPropertyBackgroundColor:
+    case CSSPropertyID::BackgroundColor:
         if (!elementHasOwnBackgroundColor(*element)) {
             if (RefPtr parentElement = node.parentElement()) {
                 if (!elementHasOwnBackgroundColor(*parentElement))
@@ -853,7 +902,7 @@ RetainPtr<PlatformColor> HTMLConverter::_colorForElement(Element& element, CSSPr
     if (!result.isValid())
         return nil;
     auto platformResult = cocoaColor(result);
-    if ([[PlatformColorClass clearColor] isEqual:platformResult.get()] || ([platformResult alphaComponent] == 0.0))
+    if ([[PlatformColorClass clearColor] isEqual:platformResult.get()] || !result.isVisible())
         return nil;
     return platformResult;
 }
@@ -876,14 +925,14 @@ NSDictionary *HTMLConverter::computedAttributesForElement(Element& element)
     NSFontManager *fontManager = [NSFontManager sharedFontManager];
 #endif
 
-    PlatformFont *font = nil;
-    PlatformFont *actualFont = _font(element);
-    auto foregroundColor = _colorForElement(element, CSSPropertyColor);
-    auto backgroundColor = _colorForElement(element, CSSPropertyBackgroundColor);
-    auto strokeColor = _colorForElement(element, CSSPropertyWebkitTextStrokeColor);
+    RetainPtr<PlatformFont> font;
+    RetainPtr actualFont = _font(element);
+    auto foregroundColor = _colorForElement(element, CSSPropertyID::Color);
+    auto backgroundColor = _colorForElement(element, CSSPropertyID::BackgroundColor);
+    auto strokeColor = _colorForElement(element, CSSPropertyID::WebkitTextStrokeColor);
 
     float fontSize = 0;
-    if (!_caches->floatPropertyValueForNode(element, CSSPropertyFontSize, fontSize) || fontSize <= 0.0)
+    if (!_caches->floatPropertyValueForNode(element, CSSPropertyID::FontSize, fontSize) || fontSize <= 0.0)
         fontSize = defaultFontSize;
     if (fontSize < minimumFontSize)
         fontSize = minimumFontSize;
@@ -903,15 +952,15 @@ NSDictionary *HTMLConverter::computedAttributesForElement(Element& element)
         font = [fontManager convertFont:actualFont toSize:fontSize];
 #endif
     if (!font) {
-        String fontName = _caches->propertyValueForNode(element, CSSPropertyFontFamily);
+        String fontName = _caches->propertyValueForNode(element, CSSPropertyID::FontFamily);
         if (fontName.length())
             font = _fontForNameAndSize(fontName.convertToASCIILowercase().createNSString().get(), fontSize, _fontCache.get());
         if (!font)
             font = [PlatformFontClass fontWithName:@"Times" size:fontSize];
 
-        String fontStyle = _caches->propertyValueForNode(element, CSSPropertyFontStyle);
+        String fontStyle = _caches->propertyValueForNode(element, CSSPropertyID::FontStyle);
         if (fontStyle == "italic"_s || fontStyle == "oblique"_s) {
-            PlatformFont *originalFont = font;
+            RetainPtr originalFont = font;
 #if PLATFORM(IOS_FAMILY)
             font = [PlatformFontClass fontWithFamilyName:[font familyName] traits:UIFontTraitItalic size:[font pointSize]];
 #else
@@ -921,10 +970,10 @@ NSDictionary *HTMLConverter::computedAttributesForElement(Element& element)
                 font = originalFont;
         }
 
-        String fontWeight = _caches->propertyValueForNode(element, CSSPropertyFontStyle);
+        String fontWeight = _caches->propertyValueForNode(element, CSSPropertyID::FontWeight);
         if (fontWeight.startsWith("bold"_s) || parseIntegerAllowingTrailingJunk<int>(fontWeight).value_or(0) >= 700) {
             // ??? handle weight properly using NSFontManager
-            PlatformFont *originalFont = font;
+            RetainPtr originalFont = font;
 #if PLATFORM(IOS_FAMILY)
             font = [PlatformFontClass fontWithFamilyName:[font familyName] traits:UIFontTraitBold size:[font pointSize]];
 #else
@@ -934,9 +983,9 @@ NSDictionary *HTMLConverter::computedAttributesForElement(Element& element)
                 font = originalFont;
         }
 #if !PLATFORM(IOS_FAMILY) // IJB: No small caps support on iOS
-        if (_caches->propertyValueForNode(element, CSSPropertyFontVariantCaps) == "small-caps"_s) {
+        if (_caches->propertyValueForNode(element, CSSPropertyID::FontVariantCaps) == "small-caps"_s) {
             // ??? synthesize small-caps if [font isEqual:originalFont]
-            NSFont *originalFont = font;
+            RetainPtr originalFont = font;
             font = [fontManager convertFont:font toHaveTrait:NSSmallCapsFontMask];
             if (!font)
                 font = originalFont;
@@ -951,15 +1000,15 @@ NSDictionary *HTMLConverter::computedAttributesForElement(Element& element)
         [attrs setObject:backgroundColor.get() forKey:NSBackgroundColorAttributeName];
 
     float strokeWidth = 0.0;
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyWebkitTextStrokeWidth, strokeWidth)) {
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::WebkitTextStrokeWidth, strokeWidth)) {
         float textStrokeWidth = strokeWidth / ([font pointSize] * 0.01);
         [attrs setObject:@(textStrokeWidth) forKey:NSStrokeWidthAttributeName];
     }
     if (strokeColor)
         [attrs setObject:strokeColor.get() forKey:NSStrokeColorAttributeName];
 
-    String fontKerning = _caches->propertyValueForNode(element, CSSPropertyFontKerning);
-    String letterSpacing = _caches->propertyValueForNode(element, CSSPropertyLetterSpacing);
+    String fontKerning = _caches->propertyValueForNode(element, CSSPropertyID::FontKerning);
+    String letterSpacing = _caches->propertyValueForNode(element, CSSPropertyID::LetterSpacing);
     if (fontKerning.length() || letterSpacing.length()) {
         if (fontKerning == noneAtom())
             [attrs setObject:@0.0 forKey:NSKernAttributeName];
@@ -972,7 +1021,7 @@ NSDictionary *HTMLConverter::computedAttributesForElement(Element& element)
         }
     }
 
-    String fontLigatures = _caches->propertyValueForNode(element, CSSPropertyFontVariantLigatures);
+    String fontLigatures = _caches->propertyValueForNode(element, CSSPropertyID::FontVariantLigatures);
     if (fontLigatures.length()) {
         if (fontLigatures.contains("normal"_s))
             ;   // default: whatever the system decides to do
@@ -982,7 +1031,7 @@ NSDictionary *HTMLConverter::computedAttributesForElement(Element& element)
             [attrs setObject:@0 forKey:NSLigatureAttributeName];  // explicitly disabled
     }
 
-    String textDecoration = _caches->propertyValueForNode(element, CSSPropertyTextDecorationLine);
+    String textDecoration = _caches->propertyValueForNode(element, CSSPropertyID::TextDecorationLine);
     if (textDecoration.length()) {
         if (textDecoration.contains("underline"_s))
             [attrs setObject:[NSNumber numberWithInteger:NSUnderlineStyleSingle] forKey:NSUnderlineStyleAttributeName];
@@ -990,19 +1039,21 @@ NSDictionary *HTMLConverter::computedAttributesForElement(Element& element)
             [attrs setObject:[NSNumber numberWithInteger:NSUnderlineStyleSingle] forKey:NSStrikethroughStyleAttributeName];
     }
 
-    String verticalAlign = _caches->propertyValueForNode(element, CSSPropertyVerticalAlign);
-    if (verticalAlign.length()) {
-        if (verticalAlign == "super"_s)
+    // vertical-align is a shorthand, so look at baseline-shift, which holds super, sub and lengths.
+    String baselineShift = _caches->propertyValueForNode(element, CSSPropertyID::BaselineShift);
+    if (baselineShift.length()) {
+        if (baselineShift == "super"_s)
             [attrs setObject:[NSNumber numberWithInteger:1] forKey:NSSuperscriptAttributeName];
-        else if (verticalAlign == "sub"_s)
+        else if (baselineShift == "sub"_s)
             [attrs setObject:[NSNumber numberWithInteger:-1] forKey:NSSuperscriptAttributeName];
     }
 
+    // A shift of zero, which is the initial value, doesn't offset the baseline.
     float baselineOffset = 0.0;
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyVerticalAlign, baselineOffset))
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::BaselineShift, baselineOffset) && baselineOffset)
         [attrs setObject:@(baselineOffset) forKey:NSBaselineOffsetAttributeName];
 
-    String textShadow = _caches->propertyValueForNode(element, CSSPropertyTextShadow);
+    String textShadow = _caches->propertyValueForNode(element, CSSPropertyID::TextShadow);
     if (textShadow.length() > 4) {
         RetainPtr shadow = _shadowForShadowStyle(textShadow.createNSString().get());
         if (shadow)
@@ -1013,17 +1064,24 @@ NSDictionary *HTMLConverter::computedAttributesForElement(Element& element)
     if (&element != blockElement && [_writingDirectionArray count] > 0)
         [attrs setObject:[NSArray arrayWithArray:_writingDirectionArray.get()] forKey:NSWritingDirectionAttributeName];
 
+    if (m_readsAllPresentationIntents) {
+        if (RetainPtr presentationIntent = _presentationIntentForElement(element))
+            [attrs setObject:presentationIntent forKey:NSPresentationIntentAttributeName];
+        if (auto inlinePresentationIntent = _inlinePresentationIntentForElement(element))
+            [attrs setObject:@(inlinePresentationIntent) forKey:NSInlinePresentationIntentAttributeName];
+    }
+
     if (blockElement) {
-        Element& coreBlockElement = *blockElement;
+        Ref coreBlockElement = *blockElement;
         RetainPtr<NSMutableParagraphStyle> paragraphStyle = adoptNS([defaultParagraphStyle() mutableCopy]);
         unsigned heading = 0;
         if (RefPtr headingElement = dynamicDowncast<HTMLHeadingElement>(coreBlockElement))
             heading = headingElement->level();
-        else if (coreBlockElement.hasTagName(blockquoteTag) && _topPresentationIntent)
+        else if (!m_readsAllPresentationIntents && coreBlockElement->hasTagName(blockquoteTag) && _topPresentationIntent)
             [attrs setObject:_topPresentationIntent.get() forKey:NSPresentationIntentAttributeName];
-        bool isParagraph = coreBlockElement.hasTagName(pTag) || coreBlockElement.hasTagName(liTag) || heading || coreBlockElement.hasTagName(blockquoteTag);
+        bool isParagraph = coreBlockElement->hasTagName(pTag) || coreBlockElement->hasTagName(liTag) || heading || coreBlockElement->hasTagName(blockquoteTag);
 
-        String textAlign = _caches->propertyValueForNode(coreBlockElement, CSSPropertyTextAlign);
+        String textAlign = _caches->propertyValueForNode(coreBlockElement, CSSPropertyID::TextAlign);
         if (textAlign.length()) {
             // WebKit can return -khtml-left, -khtml-right, -khtml-center
             if (textAlign.endsWith("left"_s))
@@ -1036,7 +1094,7 @@ NSDictionary *HTMLConverter::computedAttributesForElement(Element& element)
                 [paragraphStyle setAlignment:NSTextAlignmentJustified];
         }
 
-        String direction = _caches->propertyValueForNode(coreBlockElement, CSSPropertyDirection);
+        String direction = _caches->propertyValueForNode(coreBlockElement, CSSPropertyID::Direction);
         if (direction.length()) {
             if (direction == "ltr"_s)
                 [paragraphStyle setBaseWritingDirection:NSWritingDirectionLeftToRight];
@@ -1044,7 +1102,7 @@ NSDictionary *HTMLConverter::computedAttributesForElement(Element& element)
                 [paragraphStyle setBaseWritingDirection:NSWritingDirectionRightToLeft];
         }
 
-        String hyphenation = _caches->propertyValueForNode(coreBlockElement, CSSPropertyHyphens);
+        String hyphenation = _caches->propertyValueForNode(coreBlockElement, CSSPropertyID::Hyphens);
         if (hyphenation.length()) {
             if (hyphenation == autoAtom())
                 [paragraphStyle setHyphenationFactor:1.0];
@@ -1056,16 +1114,16 @@ NSDictionary *HTMLConverter::computedAttributesForElement(Element& element)
         if (isParagraph) {
             // FIXME: Why are we ignoring margin-top?
             float marginLeft = 0.0;
-            if (_caches->floatPropertyValueForNode(coreBlockElement, CSSPropertyMarginLeft, marginLeft) && marginLeft > 0.0)
+            if (_caches->floatPropertyValueForNode(coreBlockElement, CSSPropertyID::MarginLeft, marginLeft) && marginLeft > 0.0)
                 [paragraphStyle setHeadIndent:marginLeft];
             float textIndent = 0.0;
-            if (_caches->floatPropertyValueForNode(coreBlockElement, CSSPropertyTextIndent, textIndent) && textIndent > 0.0)
+            if (_caches->floatPropertyValueForNode(coreBlockElement, CSSPropertyID::TextIndent, textIndent) && textIndent > 0.0)
                 [paragraphStyle setFirstLineHeadIndent:[paragraphStyle headIndent] + textIndent];
             float marginRight = 0.0;
-            if (_caches->floatPropertyValueForNode(coreBlockElement, CSSPropertyMarginRight, marginRight) && marginRight > 0.0)
+            if (_caches->floatPropertyValueForNode(coreBlockElement, CSSPropertyID::MarginRight, marginRight) && marginRight > 0.0)
                 [paragraphStyle setTailIndent:-marginRight];
             float marginBottom = 0.0;
-            if (_caches->floatPropertyValueForNode(coreBlockElement, CSSPropertyMarginBottom, marginBottom) && marginBottom > 0.0)
+            if (_caches->floatPropertyValueForNode(coreBlockElement, CSSPropertyID::MarginBottom, marginBottom) && marginBottom > 0.0)
                 [paragraphStyle setParagraphSpacing:marginBottom];
         }
         if ([_textLists count] > 0)
@@ -1102,7 +1160,7 @@ RetainPtr<NSDictionary> HTMLConverter::aggregatedAttributesForElementAndItsAnces
     if (cachedAttributes)
         return cachedAttributes.get();
 
-    NSDictionary* attributesForCurrentElement = attributesForElement(element);
+    RetainPtr<NSDictionary> attributesForCurrentElement = attributesForElement(element);
     ASSERT(attributesForCurrentElement);
 
     RefPtr ancestor = element.parentInComposedTree();
@@ -1125,7 +1183,9 @@ void HTMLConverter::_newParagraphForElement(Element& element, NSString *tag, BOO
 {
     NSUInteger textLength = [_attrStr length];
     unichar lastChar = (textLength > 0) ? [[_attrStr string] characterAtIndex:textLength - 1] : '\n';
-    NSRange rangeToReplace = (suppressTrailingSpace && _flags.isSoft && (lastChar == ' ' || lastChar == NSLineSeparatorCharacter)) ? NSMakeRange(textLength - 1, 1) : NSMakeRange(textLength, 0);
+    // When reading every presentation intent, a trailing line break, which preformatted text can end with, also gives way to the paragraph break.
+    bool replacesTrailingCharacter = suppressTrailingSpace && ((_flags.isSoft && (lastChar == ' ' || lastChar == NSLineSeparatorCharacter)) || (m_readsAllPresentationIntents && lastChar == NSLineSeparatorCharacter));
+    NSRange rangeToReplace = replacesTrailingCharacter ? NSMakeRange(textLength - 1, 1) : NSMakeRange(textLength, 0);
     BOOL needBreak = (flag || lastChar != '\n');
     if (needBreak) {
         NSString *string = (([@"BODY" isEqualToString:tag] || [@"HTML" isEqualToString:tag]) ? @"" : @"\n");
@@ -1134,9 +1194,22 @@ void HTMLConverter::_newParagraphForElement(Element& element, NSString *tag, BOO
         if (rangeToReplace.location < _domRangeStartIndex)
             _domRangeStartIndex += [string length] - rangeToReplace.length;
         rangeToReplace.length = [string length];
-        NSDictionary *attrs = attributesForElement(element);
+        RetainPtr<NSDictionary> attrs = attributesForElement(element);
         if (rangeToReplace.length > 0)
             [_attrStr setAttributes:attrs range:rangeToReplace];
+        if (m_readsAllPresentationIntents && rangeToReplace.length > 0 && rangeToReplace.location > 0 && [[_attrStr string] characterAtIndex:rangeToReplace.location - 1] != '\n') {
+            // A paragraph separator belongs to the paragraph it ends. A separator that follows another
+            // one is an empty paragraph of its own, so it keeps the element's attributes.
+            NSUInteger previousIndex = rangeToReplace.location - 1;
+            auto copyAttributeFromPreviousCharacter = [&](NSAttributedStringKey key) {
+                if (id value = [_attrStr attribute:key atIndex:previousIndex effectiveRange:nil])
+                    [_attrStr addAttribute:key value:value range:rangeToReplace];
+                else
+                    [_attrStr removeAttribute:key range:rangeToReplace];
+            };
+            copyAttributeFromPreviousCharacter(NSPresentationIntentAttributeName);
+            copyAttributeFromPreviousCharacter(NSInlinePresentationIntentAttributeName);
+        }
         _flags.isSoft = YES;
     }
 }
@@ -1151,7 +1224,7 @@ void HTMLConverter::_newLineForElement(Element& element)
     rangeToReplace.length = [string length];
     if (rangeToReplace.location < _domRangeStartIndex)
         _domRangeStartIndex += rangeToReplace.length;
-    NSDictionary *attrs = attributesForElement(element);
+    RetainPtr<NSDictionary> attrs = attributesForElement(element);
     if (rangeToReplace.length > 0)
         [_attrStr setAttributes:attrs range:rangeToReplace];
     _flags.isSoft = YES;
@@ -1167,7 +1240,7 @@ void HTMLConverter::_newTabForElement(Element& element)
     rangeToReplace.length = [string length];
     if (rangeToReplace.location < _domRangeStartIndex)
         _domRangeStartIndex += rangeToReplace.length;
-    NSDictionary *attrs = attributesForElement(element);
+    RetainPtr<NSDictionary> attrs = attributesForElement(element);
     if (rangeToReplace.length > 0)
         [_attrStr setAttributes:attrs range:rangeToReplace];
     _flags.isSoft = YES;
@@ -1220,6 +1293,21 @@ BOOL HTMLConverter::_addMultiRepresentationHEICAttachmentForImageElement(HTMLIma
 }
 #endif // ENABLE(MULTI_REPRESENTATION_HEIC)
 
+void HTMLConverter::_addRemoteFrameMarker(FrameIdentifier frameIdentifier)
+{
+    RetainPtr string = adoptNS([[NSString alloc] initWithFormat:@"%C", static_cast<unichar>(objectReplacementCharacter)]);
+    NSRange rangeToReplace = NSMakeRange([_attrStr length], 0);
+
+    [_attrStr replaceCharactersInRange:rangeToReplace withString:string];
+    rangeToReplace.length = [string length];
+    if (rangeToReplace.location < _domRangeStartIndex)
+        _domRangeStartIndex += rangeToReplace.length;
+
+    [_attrStr addAttribute:protect(remoteFrameIdentifierAttributeName()) value:makeString(frameIdentifier.toUInt64()).createNSString() range:rangeToReplace];
+
+    _flags.isSoft = NO;
+}
+
 BOOL HTMLConverter::_addAttachmentForElement(Element& element, NSURL *url, BOOL needsParagraph, BOOL usePlaceholder)
 {
     BOOL retval = NO;
@@ -1238,8 +1326,8 @@ BOOL HTMLConverter::_addAttachmentForElement(Element& element, NSURL *url, BOOL 
         if (auto resource = dataSource->subresource(url)) {
             auto& mimeType = resource->mimeType();
             if (!usePlaceholder || mimeType != textHTMLContentTypeAtom()) {
-                fileWrapper = adoptNS([[NSFileWrapper alloc] initRegularFileWithContents:resource->data().makeContiguous()->createNSData().get()]);
-                [fileWrapper setPreferredFilename:suggestedFilenameWithMIMEType(url, mimeType)];
+                fileWrapper = adoptNS([[NSFileWrapper alloc] initRegularFileWithContents:protect(resource->data())->makeContiguous()->createNSData().get()]);
+                [fileWrapper setPreferredFilename:protect(suggestedFilenameWithMIMEType(url, mimeType))];
             } else
                 notFound = YES;
         }
@@ -1253,7 +1341,7 @@ BOOL HTMLConverter::_addAttachmentForElement(Element& element, NSURL *url, BOOL 
             fileWrapper = nil;
     }
     if (!fileWrapper && !notFound) {
-        fileWrapper = fileWrapperForURL(m_dataSource.get(), url);
+        fileWrapper = fileWrapperForURL(protect(m_dataSource.get()), url);
         if (usePlaceholder && fileWrapper && [[[[fileWrapper preferredFilename] pathExtension] lowercaseString] hasPrefix:@"htm"])
             notFound = YES;
         if (notFound)
@@ -1279,7 +1367,7 @@ BOOL HTMLConverter::_addAttachmentForElement(Element& element, NSURL *url, BOOL 
         NSUInteger textLength = [_attrStr length];
         RetainPtr string = adoptNS([[NSString alloc] initWithFormat:(needsParagraph ? @"%C\n" : @"%C"), static_cast<unichar>(NSAttachmentCharacter)]);
         NSRange rangeToReplace = NSMakeRange(textLength, 0);
-        NSDictionary *attrs;
+        RetainPtr<NSDictionary> attrs;
 
 #if ENABLE(MULTI_REPRESENTATION_HEIC)
         if ([fileWrapper isRegularFile]) {
@@ -1303,7 +1391,7 @@ BOOL HTMLConverter::_addAttachmentForElement(Element& element, NSURL *url, BOOL 
 
 #if PLATFORM(IOS_FAMILY)
             float verticalAlign = 0.0;
-            _caches->floatPropertyValueForNode(element, CSSPropertyVerticalAlign, verticalAlign);
+            _caches->floatPropertyValueForNode(element, CSSPropertyID::BaselineShift, verticalAlign);
             [textAttachment setBounds:CGRectMake(0, (verticalAlign / 100) * element.clientHeight(), element.clientWidth(), element.clientHeight())];
 #endif
             if (fileWrapper) {
@@ -1315,7 +1403,7 @@ BOOL HTMLConverter::_addAttachmentForElement(Element& element, NSURL *url, BOOL 
 #endif
             } else {
                 textAttachment = adoptNS([[PlatformNSTextAttachment alloc] initWithData:nil ofType:nil]);
-                [textAttachment setImage:webCoreTextAttachmentMissingPlatformImage()];
+                [textAttachment setImage:protect(webCoreTextAttachmentMissingPlatformImage())];
             }
 
             attachment = textAttachment;
@@ -1349,7 +1437,7 @@ void HTMLConverter::_addQuoteForElement(Element& element, BOOL opening, NSIntege
         _domRangeStartIndex += rangeToReplace.length;
     RetainPtr<NSDictionary> attrs = attributesForElement(element);
     if (rangeToReplace.length > 0)
-        [_attrStr setAttributes:attrs.get() range:rangeToReplace];
+        [_attrStr setAttributes:attrs range:rangeToReplace];
     _flags.isSoft = NO;
 }
 
@@ -1365,9 +1453,31 @@ void HTMLConverter::_addValue(NSString *value, Element& element)
             _domRangeStartIndex += rangeToReplace.length;
         RetainPtr<NSDictionary> attrs = attributesForElement(element);
         if (rangeToReplace.length > 0)
-            [_attrStr setAttributes:attrs.get() range:rangeToReplace];
+            [_attrStr setAttributes:attrs range:rangeToReplace];
         _flags.isSoft = NO;
     }
+}
+
+static void setBlockWidthForRectEdge(NSTextBlock *block, CGFloat width, NSTextBlockLayer layer, CGRectEdge edge)
+{
+#if HAVE(NSTEXTBLOCK_RECT_EDGE_API)
+    [block setWidth:width type:NSTextBlockValueTypeAbsolute forLayer:layer rectEdge:edge];
+#else
+ALLOW_DEPRECATED_DECLARATIONS_BEGIN
+    [block setWidth:width type:NSTextBlockValueTypeAbsolute forLayer:layer edge:static_cast<NSRectEdge>(edge)];
+ALLOW_DEPRECATED_DECLARATIONS_END
+#endif
+}
+
+static void setBlockBorderColorForRectEdge(NSTextBlock *block, PlatformColor *color, CGRectEdge edge)
+{
+#if HAVE(NSTEXTBLOCK_RECT_EDGE_API)
+    [block setBorderColor:color rectEdge:edge];
+#else
+ALLOW_DEPRECATED_DECLARATIONS_BEGIN
+    [block setBorderColor:color forEdge:static_cast<NSRectEdge>(edge)];
+ALLOW_DEPRECATED_DECLARATIONS_END
+#endif
 }
 
 void HTMLConverter::_fillInBlock(NSTextBlock *block, Element& element, PlatformColor *backgroundColor, CGFloat extraMargin, CGFloat extraPadding, BOOL isTable)
@@ -1376,82 +1486,80 @@ void HTMLConverter::_fillInBlock(NSTextBlock *block, Element& element, PlatformC
 
     RetainPtr width = element.getAttribute(widthAttr).createNSString();
     if ((width && [width length]) || !isTable) {
-        if (_caches->floatPropertyValueForNode(element, CSSPropertyWidth, result))
+        if (_caches->floatPropertyValueForNode(element, CSSPropertyID::Width, result))
             [block setValue:result type:NSTextBlockValueTypeAbsolute forDimension:NSTextBlockDimensionWidth];
     }
 
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyMinWidth, result))
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::MinWidth, result))
         [block setValue:result type:NSTextBlockValueTypeAbsolute forDimension:NSTextBlockDimensionMinimumWidth];
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyMaxWidth, result))
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::MaxWidth, result))
         [block setValue:result type:NSTextBlockValueTypeAbsolute forDimension:NSTextBlockDimensionMaximumWidth];
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyMinHeight, result))
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::MinHeight, result))
         [block setValue:result type:NSTextBlockValueTypeAbsolute forDimension:NSTextBlockDimensionMinimumHeight];
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyMaxHeight, result))
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::MaxHeight, result))
         [block setValue:result type:NSTextBlockValueTypeAbsolute forDimension:NSTextBlockDimensionMaximumHeight];
 
-ALLOW_DEPRECATED_DECLARATIONS_BEGIN
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyPaddingLeft, result))
-        [block setWidth:result + extraPadding type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerPadding edge:NSRectEdgeMinX];
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::PaddingLeft, result))
+        setBlockWidthForRectEdge(block, result + extraPadding, NSTextBlockLayerPadding, CGRectMinXEdge);
     else
-        [block setWidth:extraPadding type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerPadding edge:NSRectEdgeMinX];
+        setBlockWidthForRectEdge(block, extraPadding, NSTextBlockLayerPadding, CGRectMinXEdge);
 
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyPaddingTop, result))
-        [block setWidth:result + extraPadding type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerPadding edge:NSRectEdgeMinY];
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::PaddingTop, result))
+        setBlockWidthForRectEdge(block, result + extraPadding, NSTextBlockLayerPadding, CGRectMinYEdge);
     else
-        [block setWidth:extraPadding type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerPadding edge:NSRectEdgeMinY];
+        setBlockWidthForRectEdge(block, extraPadding, NSTextBlockLayerPadding, CGRectMinYEdge);
 
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyPaddingRight, result))
-        [block setWidth:result + extraPadding type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerPadding edge:NSRectEdgeMaxX];
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::PaddingRight, result))
+        setBlockWidthForRectEdge(block, result + extraPadding, NSTextBlockLayerPadding, CGRectMaxXEdge);
     else
-        [block setWidth:extraPadding type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerPadding edge:NSRectEdgeMaxX];
+        setBlockWidthForRectEdge(block, extraPadding, NSTextBlockLayerPadding, CGRectMaxXEdge);
 
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyPaddingBottom, result))
-        [block setWidth:result + extraPadding type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerPadding edge:NSRectEdgeMaxY];
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::PaddingBottom, result))
+        setBlockWidthForRectEdge(block, result + extraPadding, NSTextBlockLayerPadding, CGRectMaxYEdge);
     else
-        [block setWidth:extraPadding type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerPadding edge:NSRectEdgeMaxY];
+        setBlockWidthForRectEdge(block, extraPadding, NSTextBlockLayerPadding, CGRectMaxYEdge);
 
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyBorderLeftWidth, result))
-        [block setWidth:result type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerBorder edge:NSRectEdgeMinX];
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyBorderTopWidth, result))
-        [block setWidth:result type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerBorder edge:NSRectEdgeMinY];
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyBorderRightWidth, result))
-        [block setWidth:result type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerBorder edge:NSRectEdgeMaxX];
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyBorderBottomWidth, result))
-        [block setWidth:result type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerBorder edge:NSRectEdgeMaxY];
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::BorderLeftWidth, result))
+        setBlockWidthForRectEdge(block, result, NSTextBlockLayerBorder, CGRectMinXEdge);
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::BorderTopWidth, result))
+        setBlockWidthForRectEdge(block, result, NSTextBlockLayerBorder, CGRectMinYEdge);
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::BorderRightWidth, result))
+        setBlockWidthForRectEdge(block, result, NSTextBlockLayerBorder, CGRectMaxXEdge);
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::BorderBottomWidth, result))
+        setBlockWidthForRectEdge(block, result, NSTextBlockLayerBorder, CGRectMaxYEdge);
 
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyMarginLeft, result))
-        [block setWidth:result + extraMargin type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerMargin edge:NSRectEdgeMinX];
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::MarginLeft, result))
+        setBlockWidthForRectEdge(block, result + extraMargin, NSTextBlockLayerMargin, CGRectMinXEdge);
     else
-        [block setWidth:extraMargin type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerMargin edge:NSRectEdgeMinX];
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyMarginTop, result))
-        [block setWidth:result + extraMargin type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerMargin edge:NSRectEdgeMinY];
+        setBlockWidthForRectEdge(block, extraMargin, NSTextBlockLayerMargin, CGRectMinXEdge);
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::MarginTop, result))
+        setBlockWidthForRectEdge(block, result + extraMargin, NSTextBlockLayerMargin, CGRectMinYEdge);
     else
-        [block setWidth:extraMargin type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerMargin edge:NSRectEdgeMinY];
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyMarginRight, result))
-        [block setWidth:result + extraMargin type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerMargin edge:NSRectEdgeMaxX];
+        setBlockWidthForRectEdge(block, extraMargin, NSTextBlockLayerMargin, CGRectMinYEdge);
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::MarginRight, result))
+        setBlockWidthForRectEdge(block, result + extraMargin, NSTextBlockLayerMargin, CGRectMaxXEdge);
     else
-        [block setWidth:extraMargin type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerMargin edge:NSRectEdgeMaxX];
-    if (_caches->floatPropertyValueForNode(element, CSSPropertyMarginBottom, result))
-        [block setWidth:result + extraMargin type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerMargin edge:NSRectEdgeMaxY];
+        setBlockWidthForRectEdge(block, extraMargin, NSTextBlockLayerMargin, CGRectMaxXEdge);
+    if (_caches->floatPropertyValueForNode(element, CSSPropertyID::MarginBottom, result))
+        setBlockWidthForRectEdge(block, result + extraMargin, NSTextBlockLayerMargin, CGRectMaxYEdge);
     else
-        [block setWidth:extraMargin type:NSTextBlockValueTypeAbsolute forLayer:NSTextBlockLayerMargin edge:NSRectEdgeMaxY];
+        setBlockWidthForRectEdge(block, extraMargin, NSTextBlockLayerMargin, CGRectMaxYEdge);
 
     RetainPtr<PlatformColor> color;
-    if ((color = _colorForElement(element, CSSPropertyBackgroundColor)))
+    if ((color = _colorForElement(element, CSSPropertyID::BackgroundColor)))
         [block setBackgroundColor:color.get()];
     if (!color && backgroundColor)
         [block setBackgroundColor:backgroundColor];
 
-    if ((color = _colorForElement(element, CSSPropertyBorderLeftColor)))
-        [block setBorderColor:color.get() forEdge:NSRectEdgeMinX];
+    if ((color = _colorForElement(element, CSSPropertyID::BorderLeftColor)))
+        setBlockBorderColorForRectEdge(block, color, CGRectMinXEdge);
 
-    if ((color = _colorForElement(element, CSSPropertyBorderTopColor)))
-        [block setBorderColor:color.get() forEdge:NSRectEdgeMinY];
-    if ((color = _colorForElement(element, CSSPropertyBorderRightColor)))
-        [block setBorderColor:color.get() forEdge:NSRectEdgeMaxX];
-    if ((color = _colorForElement(element, CSSPropertyBorderBottomColor)))
-        [block setBorderColor:color.get() forEdge:NSRectEdgeMaxY];
-ALLOW_DEPRECATED_DECLARATIONS_END
+    if ((color = _colorForElement(element, CSSPropertyID::BorderTopColor)))
+        setBlockBorderColorForRectEdge(block, color, CGRectMinYEdge);
+    if ((color = _colorForElement(element, CSSPropertyID::BorderRightColor)))
+        setBlockBorderColorForRectEdge(block, color, CGRectMaxXEdge);
+    if ((color = _colorForElement(element, CSSPropertyID::BorderBottomColor)))
+        setBlockBorderColorForRectEdge(block, color, CGRectMaxYEdge);
 }
 
 static inline BOOL read2DigitNumber(std::span<const char>& p, int8_t& outval)
@@ -1522,16 +1630,16 @@ void HTMLConverter::_processMetaElementWithName(NSString *name, NSString *conten
         CGFloat versionNumber = [content doubleValue];
         if (versionNumber > 0.0) {
             // ??? this should be keyed off of version number in future
-            [_documentAttrs removeObjectForKey:NSConvertedDocumentAttribute];
+            [_documentAttrs removeObjectForKey:PAL::NSConvertedDocumentAttribute];
             [_documentAttrs setObject:@(versionNumber) forKey:NSCocoaVersionDocumentAttribute];
         }
 #if PLATFORM(IOS_FAMILY)
     } else if (NSOrderedSame == [@"Generator" compare:name options:NSCaseInsensitiveSearch]) {
-        key = NSGeneratorDocumentAttribute;
+        key = PAL::NSGeneratorDocumentAttribute;
 #endif
     } else if (NSOrderedSame == [@"Keywords" compare:name options:NSCaseInsensitiveSearch]) {
         if (content && [content length] > 0) {
-            NSArray *array;
+            RetainPtr<NSArray> array;
             // ??? need better handling here and throughout
             if ([content rangeOfString:@", "].length == 0 && [content rangeOfString:@","].length > 0)
                 array = [content componentsSeparatedByString:@","];
@@ -1539,39 +1647,39 @@ void HTMLConverter::_processMetaElementWithName(NSString *name, NSString *conten
                 array = [content componentsSeparatedByString:@" "];
             else
                 array = [content componentsSeparatedByString:@", "];
-            [_documentAttrs setObject:array forKey:NSKeywordsDocumentAttribute];
+            [_documentAttrs setObject:array.get() forKey:PAL::NSKeywordsDocumentAttribute];
         }
     } else if (NSOrderedSame == [@"Author" compare:name options:NSCaseInsensitiveSearch])
-        key = NSAuthorDocumentAttribute;
+        key = PAL::NSAuthorDocumentAttribute;
     else if (NSOrderedSame == [@"LastAuthor" compare:name options:NSCaseInsensitiveSearch])
-        key = NSEditorDocumentAttribute;
+        key = PAL::NSEditorDocumentAttribute;
     else if (NSOrderedSame == [@"Company" compare:name options:NSCaseInsensitiveSearch])
-        key = NSCompanyDocumentAttribute;
+        key = PAL::NSCompanyDocumentAttribute;
     else if (NSOrderedSame == [@"Copyright" compare:name options:NSCaseInsensitiveSearch])
-        key = NSCopyrightDocumentAttribute;
+        key = PAL::NSCopyrightDocumentAttribute;
     else if (NSOrderedSame == [@"Subject" compare:name options:NSCaseInsensitiveSearch])
-        key = NSSubjectDocumentAttribute;
+        key = PAL::NSSubjectDocumentAttribute;
     else if (NSOrderedSame == [@"Description" compare:name options:NSCaseInsensitiveSearch] || NSOrderedSame == [@"Comment" compare:name options:NSCaseInsensitiveSearch])
-        key = NSCommentDocumentAttribute;
+        key = PAL::NSCommentDocumentAttribute;
     else if (NSOrderedSame == [@"CreationTime" compare:name options:NSCaseInsensitiveSearch]) {
         if (content && [content length] > 0) {
-            NSDate *date = _dateForString(content);
+            RetainPtr date = _dateForString(content);
             if (date)
-                [_documentAttrs setObject:date forKey:NSCreationTimeDocumentAttribute];
+                [_documentAttrs setObject:date forKey:PAL::NSCreationTimeDocumentAttribute];
         }
     } else if (NSOrderedSame == [@"ModificationTime" compare:name options:NSCaseInsensitiveSearch]) {
         if (content && [content length] > 0) {
-            NSDate *date = _dateForString(content);
+            RetainPtr date = _dateForString(content);
             if (date)
-                [_documentAttrs setObject:date forKey:NSModificationTimeDocumentAttribute];
+                [_documentAttrs setObject:date forKey:PAL::NSModificationTimeDocumentAttribute];
         }
     }
 #if PLATFORM(IOS_FAMILY)
     else if (NSOrderedSame == [@"DisplayName" compare:name options:NSCaseInsensitiveSearch] || NSOrderedSame == [@"IndexTitle" compare:name options:NSCaseInsensitiveSearch])
-        key = NSDisplayNameDocumentAttribute;
+        key = PAL::NSDisplayNameDocumentAttribute;
     else if (NSOrderedSame == [@"robots" compare:name options:NSCaseInsensitiveSearch]) {
         if ([content rangeOfString:@"noindex" options:NSCaseInsensitiveSearch].length > 0)
-            [_documentAttrs setObject:[NSNumber numberWithInteger:1] forKey:NSNoIndexDocumentAttribute];
+            [_documentAttrs setObject:[NSNumber numberWithInteger:1] forKey:PAL::NSNoIndexDocumentAttribute];
     }
 #endif
     if (key && content && [content length] > 0)
@@ -1601,17 +1709,309 @@ void HTMLConverter::_exitBlockquote()
         _topPresentationIntent = [_topPresentationIntent parentIntent];
 }
 
+static std::optional<NSPresentationIntentKind> presentationIntentKindForElement(const Element& element)
+{
+    using namespace ElementNames;
+
+    if (element.hasAttributeWithoutSynchronization(roleAttr)) {
+        switch (AccessibilityObject::ariaRoleToWebCoreRole(element.attributeWithoutSynchronization(roleAttr))) {
+        case AccessibilityRole::Unknown:
+            break;
+        case AccessibilityRole::Paragraph:
+            return NSPresentationIntentKindParagraph;
+        case AccessibilityRole::Heading:
+            return NSPresentationIntentKindHeader;
+        case AccessibilityRole::List:
+            return element.hasTagName(olTag) ? NSPresentationIntentKindOrderedList : NSPresentationIntentKindUnorderedList;
+        case AccessibilityRole::ListItem:
+            return NSPresentationIntentKindListItem;
+        case AccessibilityRole::Blockquote:
+            return NSPresentationIntentKindBlockQuote;
+        case AccessibilityRole::Splitter:
+            return NSPresentationIntentKindThematicBreak;
+        case AccessibilityRole::Code:
+            // Other elements with role="code" are inline code.
+            if (element.hasTagName(preTag))
+                return NSPresentationIntentKindCodeBlock;
+            return std::nullopt;
+        default:
+            // Any other role, including presentation and none, replaces the meaning of the tag.
+            return std::nullopt;
+        }
+    }
+
+    switch (element.elementName()) {
+    case HTML::p:
+        return NSPresentationIntentKindParagraph;
+    case HTML::h1:
+    case HTML::h2:
+    case HTML::h3:
+    case HTML::h4:
+    case HTML::h5:
+    case HTML::h6:
+        return NSPresentationIntentKindHeader;
+    case HTML::ol:
+        return NSPresentationIntentKindOrderedList;
+    case HTML::ul:
+        return NSPresentationIntentKindUnorderedList;
+    case HTML::li:
+        return NSPresentationIntentKindListItem;
+    case HTML::blockquote:
+        return NSPresentationIntentKindBlockQuote;
+    case HTML::pre:
+        // Other preformatted text holds phrasing content like a paragraph does, but isn't necessarily code.
+        if (codeElementOfCodeBlock(element))
+            return NSPresentationIntentKindCodeBlock;
+        return NSPresentationIntentKindParagraph;
+    case HTML::hr:
+        return NSPresentationIntentKindThematicBreak;
+    default:
+        return std::nullopt;
+    }
+}
+
+static NSInteger headerLevelForElement(const Element& element)
+{
+    if (auto level = parseHTMLInteger(element.attributeWithoutSynchronization(aria_levelAttr)); level && *level > 0)
+        return std::min(*level, 6);
+    if (RefPtr headingElement = dynamicDowncast<HTMLHeadingElement>(element))
+        return headingElement->level();
+    // The default level for role="heading".
+    return 2;
+}
+
+static bool isListItemElement(const Element& element)
+{
+    return presentationIntentKindForElement(element) == NSPresentationIntentKindListItem;
+}
+
+static std::optional<int> listItemValueForElement(const Element& element)
+{
+    if (!element.hasTagName(liTag))
+        return std::nullopt;
+    if (auto value = parseHTMLInteger(element.attributeWithoutSynchronization(valueAttr)))
+        return *value;
+    return std::nullopt;
+}
+
+static NSInteger listItemOrdinalForElement(const Element& element)
+{
+    if (CheckedPtr listItemRenderer = dynamicDowncast<RenderListItem>(element.renderer()))
+        return listItemRenderer->value();
+
+    // Without a list item renderer, number the item as RenderListItem does: from the closest
+    // preceding item with a value, or else from the start of the enclosing list.
+    if (auto value = listItemValueForElement(element))
+        return *value;
+
+    RefPtr orderedList = dynamicDowncast<HTMLOListElement>(element.parentElement());
+    NSInteger increment = orderedList && orderedList->isReversed() ? -1 : 1;
+
+    NSInteger itemsBefore = 0;
+    for (RefPtr sibling = element.previousElementSibling(); sibling; sibling = sibling->previousElementSibling()) {
+        if (!isListItemElement(*sibling))
+            continue;
+        ++itemsBefore;
+        if (auto value = listItemValueForElement(*sibling))
+            return *value + itemsBefore * increment;
+    }
+
+    NSInteger start = 1;
+    if (orderedList && orderedList->hasExplicitStart())
+        start = orderedList->start();
+    else if (orderedList && orderedList->isReversed()) {
+        // HTMLOListElement::start() counts list item renderers, which this item does not have.
+        start = itemsBefore + 1;
+        for (RefPtr sibling = element.nextElementSibling(); sibling; sibling = sibling->nextElementSibling()) {
+            if (isListItemElement(*sibling))
+                ++start;
+        }
+    }
+    return start + itemsBefore * increment;
+}
+
+static constexpr auto languageClassPrefix = "language-"_s;
+
+static String languageHintFromClassAttribute(const Element& element)
+{
+    // Element::classNames() folds case in quirks mode, so read the attribute to keep the hint as written.
+    for (auto& classToken : SpaceSplitString { element.attributeWithoutSynchronization(classAttr), SpaceSplitString::ShouldFoldCase::No }) {
+        StringView className = classToken;
+        if (className.length() > languageClassPrefix.length() && className.startsWith(languageClassPrefix))
+            return className.substring(languageClassPrefix.length()).toString();
+    }
+    return { };
+}
+
+static String languageHintForCodeBlockElement(const Element& element)
+{
+    if (auto languageHint = languageHintFromClassAttribute(element); !languageHint.isEmpty())
+        return languageHint;
+
+    // <pre><code class="language-x"> is the CommonMark form.
+    if (RefPtr codeElement = codeElementOfCodeBlock(element))
+        return languageHintFromClassAttribute(*codeElement);
+    return { };
+}
+
+RetainPtr<NSPresentationIntent> HTMLConverter::_createPresentationIntentForElement(Element& element, NSPresentationIntent *parentIntent)
+{
+    auto kind = presentationIntentKindForElement(element);
+    if (!kind)
+        return nil;
+
+    NSInteger identity = ++m_lastPresentationIntentIdentity;
+    switch (*kind) {
+    case NSPresentationIntentKindParagraph:
+        return [NSPresentationIntent paragraphIntentWithIdentity:identity nestedInsideIntent:parentIntent];
+    case NSPresentationIntentKindHeader:
+        return [NSPresentationIntent headerIntentWithIdentity:identity level:headerLevelForElement(element) nestedInsideIntent:parentIntent];
+    case NSPresentationIntentKindOrderedList:
+        return [NSPresentationIntent orderedListIntentWithIdentity:identity nestedInsideIntent:parentIntent];
+    case NSPresentationIntentKindUnorderedList:
+        return [NSPresentationIntent unorderedListIntentWithIdentity:identity nestedInsideIntent:parentIntent];
+    case NSPresentationIntentKindListItem:
+        return [NSPresentationIntent listItemIntentWithIdentity:identity ordinal:listItemOrdinalForElement(element) nestedInsideIntent:parentIntent];
+    case NSPresentationIntentKindCodeBlock:
+        return [NSPresentationIntent codeBlockIntentWithIdentity:identity languageHint:nsStringNilIfEmpty(languageHintForCodeBlockElement(element)) nestedInsideIntent:parentIntent];
+    case NSPresentationIntentKindBlockQuote:
+        return [NSPresentationIntent blockQuoteIntentWithIdentity:identity nestedInsideIntent:parentIntent];
+    case NSPresentationIntentKindThematicBreak:
+        return [NSPresentationIntent thematicBreakIntentWithIdentity:identity nestedInsideIntent:parentIntent];
+    case NSPresentationIntentKindTable:
+    case NSPresentationIntentKindTableHeaderRow:
+    case NSPresentationIntentKindTableRow:
+    case NSPresentationIntentKindTableCell:
+        // presentationIntentKindForElement() does not return table kinds.
+        break;
+    }
+
+    ASSERT_NOT_REACHED();
+    return nil;
+}
+
+static std::optional<BlockPresentationIntent> blockPresentationIntentForElement(const Element& element)
+{
+    using Kind = BlockPresentationIntent::Kind;
+
+    auto kind = presentationIntentKindForElement(element);
+    if (!kind)
+        return std::nullopt;
+
+    switch (*kind) {
+    case NSPresentationIntentKindParagraph:
+        return BlockPresentationIntent { Kind::Paragraph };
+    case NSPresentationIntentKindHeader:
+        return BlockPresentationIntent { Kind::Header, static_cast<uint8_t>(headerLevelForElement(element)) };
+    case NSPresentationIntentKindOrderedList:
+        return BlockPresentationIntent { Kind::OrderedList };
+    case NSPresentationIntentKindUnorderedList:
+        return BlockPresentationIntent { Kind::UnorderedList };
+    case NSPresentationIntentKindListItem:
+        return BlockPresentationIntent { Kind::ListItem, 0, static_cast<int>(listItemOrdinalForElement(element)) };
+    case NSPresentationIntentKindCodeBlock:
+        return BlockPresentationIntent { Kind::CodeBlock, 0, 0, languageHintForCodeBlockElement(element) };
+    case NSPresentationIntentKindBlockQuote:
+        return BlockPresentationIntent { Kind::BlockQuote };
+    case NSPresentationIntentKindThematicBreak:
+        return BlockPresentationIntent { Kind::ThematicBreak };
+    case NSPresentationIntentKindTable:
+    case NSPresentationIntentKindTableHeaderRow:
+    case NSPresentationIntentKindTableRow:
+    case NSPresentationIntentKindTableCell:
+        // presentationIntentKindForElement() does not return table kinds.
+        break;
+    }
+
+    ASSERT_NOT_REACHED();
+    return std::nullopt;
+}
+
+// An element's intent is its own intent nested inside its parent's, or its parent's if the element has none.
+RetainPtr<NSPresentationIntent> HTMLConverter::_presentationIntentForElement(Element& element)
+{
+    if (auto cachedIntent = m_presentationIntentsForElements.getOptional(element))
+        return *cachedIntent;
+
+    RetainPtr<NSPresentationIntent> parentIntent;
+    if (RefPtr parent = element.parentElementInComposedTree())
+        parentIntent = _presentationIntentForElement(*parent);
+
+    RetainPtr intent = _createPresentationIntentForElement(element, parentIntent);
+    if (!intent)
+        intent = parentIntent;
+    m_presentationIntentsForElements.add(element, intent);
+    return intent;
+}
+
+static NSInlinePresentationIntent inlinePresentationIntentForElement(const Element& element)
+{
+    using namespace ElementNames;
+
+    if (element.hasAttributeWithoutSynchronization(roleAttr)) {
+        switch (AccessibilityObject::ariaRoleToWebCoreRole(element.attributeWithoutSynchronization(roleAttr))) {
+        case AccessibilityRole::Unknown:
+            break;
+        case AccessibilityRole::Emphasis:
+            return NSInlinePresentationIntentEmphasized;
+        case AccessibilityRole::Strong:
+            return NSInlinePresentationIntentStronglyEmphasized;
+        case AccessibilityRole::Code:
+            return NSInlinePresentationIntentCode;
+        case AccessibilityRole::Deletion:
+            return NSInlinePresentationIntentStrikethrough;
+        default:
+            return 0;
+        }
+    }
+
+    switch (element.elementName()) {
+    case HTML::em:
+        return NSInlinePresentationIntentEmphasized;
+    case HTML::strong:
+        return NSInlinePresentationIntentStronglyEmphasized;
+    case HTML::code:
+        return NSInlinePresentationIntentCode;
+    case HTML::del:
+        return NSInlinePresentationIntentStrikethrough;
+    default:
+        return 0;
+    }
+}
+
+// An element's inline intent combines its own inline intent with its ancestors'.
+NSInlinePresentationIntent HTMLConverter::_inlinePresentationIntentForElement(Element& element)
+{
+    if (auto iterator = m_inlinePresentationIntentsForElements.find(element); iterator != m_inlinePresentationIntentsForElements.end())
+        return iterator->value;
+
+    NSInlinePresentationIntent intent = 0;
+    if (RefPtr parent = element.parentElementInComposedTree())
+        intent = _inlinePresentationIntentForElement(*parent);
+
+    auto elementIntent = inlinePresentationIntentForElement(element);
+    if (elementIntent & NSInlinePresentationIntentCode) {
+        // The <code> in <pre><code> is part of the code block, not inline code.
+        RetainPtr presentationIntent = _presentationIntentForElement(element);
+        if (presentationIntent && [presentationIntent intentKind] == NSPresentationIntentKindCodeBlock)
+            elementIntent &= ~NSInlinePresentationIntentCode;
+    }
+    intent |= elementIntent;
+    m_inlinePresentationIntentsForElements.add(element, intent);
+    return intent;
+}
+
 BOOL HTMLConverter::_enterElement(Element& element, BOOL embedded)
 {
-    String displayValue = _caches->propertyValueForNode(element, CSSPropertyDisplay);
-    if (element.hasTagName(blockquoteTag))
+    String displayValue = _caches->propertyValueForNode(element, CSSPropertyID::Display);
+    if (!m_readsAllPresentationIntents && element.hasTagName(blockquoteTag))
         _enterBlockquote();
 
     if (element.hasTagName(headTag) && !embedded)
         _processHeadElement(element);
     else if ((!m_ignoreUserSelectNoneContent || !m_userSelectNoneStateCache.nodeOnlyContainsUserSelectNone(element)) && (!displayValue.length() || !(displayValue == noneAtom() || displayValue == "table-column"_s || displayValue == "table-column-group"_s))) {
         if (_caches->isBlockElement(element) && !element.hasTagName(brTag) && !(displayValue == "table-cell"_s && ![_textTables count])
-            && !([_textLists count] > 0 && displayValue == "block"_s && !element.hasTagName(liTag) && !element.hasTagName(ulTag) && !element.hasTagName(olTag)))
+            && !(!m_readsAllPresentationIntents && [_textLists count] > 0 && displayValue == "block"_s && !element.hasTagName(liTag) && !element.hasTagName(ulTag) && !element.hasTagName(olTag)))
             _newParagraphForElement(element, element.tagName().createNSString().get(), NO, YES);
         return YES;
     }
@@ -1649,24 +2049,24 @@ void HTMLConverter::_addTableForElement(Element *tableElement)
 
     if (tableElement) {
         ASSERT(tableElement);
-        Element& coreTableElement = *tableElement;
+        Ref coreTableElement = *tableElement;
 
-        RetainPtr cellSpacing = coreTableElement.getAttribute(cellspacingAttr).createNSString();
+        RetainPtr cellSpacing = coreTableElement->getAttribute(cellspacingAttr).createNSString();
         if (cellSpacing && [cellSpacing length] > 0 && ![cellSpacing hasSuffix:@"%"])
             cellSpacingVal = [cellSpacing floatValue];
-        RetainPtr cellPadding = coreTableElement.getAttribute(cellpaddingAttr).createNSString();
+        RetainPtr cellPadding = coreTableElement->getAttribute(cellpaddingAttr).createNSString();
         if (cellPadding && [cellPadding length] > 0 && ![cellPadding hasSuffix:@"%"])
             cellPaddingVal = [cellPadding floatValue];
 
         _fillInBlock(table.get(), coreTableElement, nil, 0, 0, YES);
 
-        if (_caches->propertyValueForNode(coreTableElement, CSSPropertyBorderCollapse) == "collapse"_s) {
+        if (_caches->propertyValueForNode(coreTableElement, CSSPropertyID::BorderCollapse) == "collapse"_s) {
             [table setCollapsesBorders:YES];
             cellSpacingVal = 0;
         }
-        if (_caches->propertyValueForNode(coreTableElement, CSSPropertyEmptyCells) == "hide"_s)
+        if (_caches->propertyValueForNode(coreTableElement, CSSPropertyID::EmptyCells) == "hide"_s)
             [table setHidesEmptyCells:YES];
-        if (_caches->propertyValueForNode(coreTableElement, CSSPropertyTableLayout) == "fixed"_s)
+        if (_caches->propertyValueForNode(coreTableElement, CSSPropertyID::TableLayout) == "fixed"_s)
             [table setLayoutAlgorithm:NSTextTableLayoutAlgorithmFixed];
     }
 
@@ -1687,11 +2087,10 @@ void HTMLConverter::_addTableCellForElement(Element* element)
     NSMutableArray *rowArray = [_textTableRowArrays lastObject];
     NSUInteger count = [rowArray count];
     PlatformColor *color = ([_textTableRowBackgroundColors count] > 0) ? [_textTableRowBackgroundColors lastObject] : nil;
-    NSTextTableBlock *previousBlock;
     CGFloat cellSpacingVal = [[_textTableSpacings lastObject] floatValue];
     if ([color isEqual:[PlatformColorClass clearColor]]) color = nil;
     for (NSUInteger i = 0; i < count; i++) {
-        previousBlock = [rowArray objectAtIndex:i];
+        RetainPtr previousBlock = checked_objc_cast<NSTextTableBlock>([rowArray objectAtIndex:i]);
         if (columnNumber >= [previousBlock startingColumn] && columnNumber < [previousBlock startingColumn] + [previousBlock columnSpan])
             columnNumber = [previousBlock startingColumn] + [previousBlock columnSpan];
     }
@@ -1710,17 +2109,19 @@ void HTMLConverter::_addTableCellForElement(Element* element)
 
         block = adoptNS([[PlatformNSTextTableBlock alloc] initWithTable:table startingRow:rowNumber rowSpan:rowSpan startingColumn:columnNumber columnSpan:colSpan]);
 
-        String verticalAlign = _caches->propertyValueForNode(*element, CSSPropertyVerticalAlign);
+        // vertical-align is a shorthand: top and bottom are values of baseline-shift, middle and baseline are values of alignment-baseline.
+        String baselineShift = _caches->propertyValueForNode(*element, CSSPropertyID::BaselineShift);
+        String alignmentBaseline = _caches->propertyValueForNode(*element, CSSPropertyID::AlignmentBaseline);
 
         _fillInBlock(block.get(), *element, color, cellSpacingVal / 2, 0, NO);
-        if (verticalAlign == "middle"_s)
-            [block setVerticalAlignment:NSTextBlockVerticalAlignmentMiddle];
-        else if (verticalAlign == "bottom"_s)
-            [block setVerticalAlignment:NSTextBlockVerticalAlignmentBottom];
-        else if (verticalAlign == "baseline"_s)
-            [block setVerticalAlignment:NSTextBlockVerticalAlignmentBaseline];
-        else if (verticalAlign == "top"_s)
+        if (baselineShift == "top"_s)
             [block setVerticalAlignment:NSTextBlockVerticalAlignmentTop];
+        else if (baselineShift == "bottom"_s)
+            [block setVerticalAlignment:NSTextBlockVerticalAlignmentBottom];
+        else if (alignmentBaseline == "middle"_s)
+            [block setVerticalAlignment:NSTextBlockVerticalAlignmentMiddle];
+        else if (alignmentBaseline == "baseline"_s)
+            [block setVerticalAlignment:NSTextBlockVerticalAlignmentBaseline];
     } else {
         block = adoptNS([[PlatformNSTextTableBlock alloc] initWithTable:table startingRow:rowNumber rowSpan:rowSpan startingColumn:columnNumber columnSpan:colSpan]);
     }
@@ -1734,19 +2135,19 @@ BOOL HTMLConverter::_processElement(Element& element, NSInteger depth)
 {
     BOOL retval = YES;
     BOOL isBlockLevel = _caches->isBlockElement(element);
-    String displayValue = _caches->propertyValueForNode(element, CSSPropertyDisplay);
+    String displayValue = _caches->propertyValueForNode(element, CSSPropertyID::Display);
     if (isBlockLevel)
         [_writingDirectionArray removeAllObjects];
     else {
-        String bidi = _caches->propertyValueForNode(element, CSSPropertyUnicodeBidi);
+        String bidi = _caches->propertyValueForNode(element, CSSPropertyID::UnicodeBidi);
         if (bidi == "embed"_s) {
             NSUInteger val = NSWritingDirectionEmbedding;
-            if (_caches->propertyValueForNode(element, CSSPropertyDirection) == "rtl"_s)
+            if (_caches->propertyValueForNode(element, CSSPropertyID::Direction) == "rtl"_s)
                 val |= NSWritingDirectionRightToLeft;
             [_writingDirectionArray addObject:[NSNumber numberWithUnsignedInteger:val]];
         } else if (bidi == "bidi-override"_s) {
             NSUInteger val = NSWritingDirectionOverride;
-            if (_caches->propertyValueForNode(element, CSSPropertyDirection) == "rtl"_s)
+            if (_caches->propertyValueForNode(element, CSSPropertyID::Direction) == "rtl"_s)
                 val |= NSWritingDirectionRightToLeft;
             [_writingDirectionArray addObject:[NSNumber numberWithUnsignedInteger:val]];
         }
@@ -1756,7 +2157,7 @@ BOOL HTMLConverter::_processElement(Element& element, NSInteger depth)
         if (displayValue == "table-row-group"_s) {
             // If we are starting in medias res, the first thing we see may be the tbody, so go up to the table
             tableElement = _blockLevelElementForNode(protect(element.parentInComposedTree()));
-            if (!tableElement || _caches->propertyValueForNode(*tableElement, CSSPropertyDisplay) != "table"_s)
+            if (!tableElement || _caches->propertyValueForNode(*tableElement, CSSPropertyID::Display) != "table"_s)
                 tableElement = &element;
         }
         while ([_textTables count] > [_textBlocks count])
@@ -1766,7 +2167,7 @@ BOOL HTMLConverter::_processElement(Element& element, NSInteger depth)
         m_textTableFooters.add((__bridge CFTypeRef)[_textTables lastObject], element);
         retval = NO;
     } else if (displayValue == "table-row"_s && [_textTables count] > 0) {
-        auto color = _colorForElement(element, CSSPropertyBackgroundColor);
+        auto color = _colorForElement(element, CSSPropertyID::BackgroundColor);
         if (!color)
             color = (PlatformColor *)[PlatformColorClass clearColor];
         [_textTableRowBackgroundColors addObject:color.get()];
@@ -1823,15 +2224,13 @@ BOOL HTMLConverter::_processElement(Element& element, NSInteger depth)
             if (url)
                 retval = !_addAttachmentForElement(element, url.get(), isBlockLevel, NO);
         }
-    } else if (auto* frameElement = dynamicDowncast<HTMLFrameElementBase>(element)) {
+    } else if (RefPtr frameElement = dynamicDowncast<HTMLFrameElementBase>(element)) {
         if (RefPtr contentDocument = frameElement->contentDocument()) {
             _traverseNode(*contentDocument, depth + 1, true /* embedded */);
             retval = NO;
         } else if (RefPtr remoteFrame = dynamicDowncast<RemoteFrame>(frameElement->contentFrame())) {
-            if (auto it = m_remoteFrameContent.find(remoteFrame->frameID()); it != m_remoteFrameContent.end()) {
-                if (RetainPtr subframeAttrString = it->value.nsAttributedString())
-                    [_attrStr appendAttributedString:subframeAttrString];
-            }
+            if (m_markRemoteFrameContentPositions == MarkRemoteFrameContentPositions::Yes)
+                _addRemoteFrameMarker(remoteFrame->frameID());
             retval = NO;
         }
     } else if (element.hasTagName(brTag)) {
@@ -1886,19 +2285,34 @@ BOOL HTMLConverter::_processElement(Element& element, NSInteger depth)
                 _addValue(value.get(), element);
         }
         retval = NO;
+    } else if (m_readsAllPresentationIntents && !element.hasChildNodes() && presentationIntentKindForElement(element) == NSPresentationIntentKindThematicBreak) {
+        // Only a childless element like <hr> gets the break character, so it never lands among other content.
+        _addValue(adoptNS([[NSString alloc] initWithCharacters:&WebThematicBreakCharacter length:1]), element);
     }
     return retval;
 }
 
-void HTMLConverter::_addMarkersToList(NSTextList *list, NSRange range)
+// The item of the given list that contains the intent, skipping items of lists nested inside it.
+static RetainPtr<NSPresentationIntent> listItemIntentInList(NSPresentationIntent *intent, NSPresentationIntent *listIntent)
+{
+    if (!listIntent)
+        return nil;
+    for (; intent; intent = intent.parentIntent) {
+        if (intent.intentKind == NSPresentationIntentKindListItem && intent.parentIntent && intent.parentIntent.identity == listIntent.identity)
+            return intent;
+    }
+    return nil;
+}
+
+void HTMLConverter::_addMarkersToList(NSTextList *list, NSRange range, NSPresentationIntent *listIntent)
 {
     NSInteger itemNum = [list startingItemNumber];
     NSString *string = [_attrStr string];
-    NSString *stringToInsert;
+    RetainPtr<NSString> stringToInsert;
     NSDictionary *attrsToInsert = nil;
-    NSParagraphStyle *paragraphStyle;
+    RetainPtr<NSParagraphStyle> paragraphStyle;
     NSTextTab *tab = nil;
-    NSTextTab *tabToRemove;
+    RetainPtr<NSTextTab> tabToRemove;
     NSRange paragraphRange;
     NSRange styleRange;
     NSUInteger textLength = [_attrStr length];
@@ -1906,29 +2320,50 @@ void HTMLConverter::_addMarkersToList(NSTextList *list, NSRange range)
     NSUInteger insertLength;
     NSUInteger i;
     NSUInteger count;
-    NSArray *textLists;
+    RetainPtr<NSArray> textLists;
     CGFloat markerLocation;
     CGFloat listLocation;
+    RetainPtr<NSPresentationIntent> previousListItemIntent;
 
     if (range.length == 0 || range.location >= textLength)
         return;
     if (NSMaxRange(range) > textLength)
         range.length = textLength - range.location;
-    paragraphStyle = [_attrStr attribute:NSParagraphStyleAttributeName atIndex:range.location effectiveRange:NULL];
+    paragraphStyle = dynamic_objc_cast<NSParagraphStyle>([_attrStr attribute:NSParagraphStyleAttributeName atIndex:range.location effectiveRange:NULL]);
     if (paragraphStyle) {
         textLists = [paragraphStyle textLists];
         listIndex = [textLists indexOfObject:list];
         if (textLists && listIndex != NSNotFound) {
             for (NSUInteger idx = range.location; idx < NSMaxRange(range);) {
                 paragraphRange = [string paragraphRangeForRange:NSMakeRange(idx, 0)];
-                paragraphStyle = [_attrStr attribute:NSParagraphStyleAttributeName atIndex:idx effectiveRange:&styleRange];
+                paragraphStyle = dynamic_objc_cast<NSParagraphStyle>([_attrStr attribute:NSParagraphStyleAttributeName atIndex:idx effectiveRange:&styleRange]);
                 if ([[paragraphStyle textLists] count] == listIndex + 1) {
+                    if (m_readsAllPresentationIntents) {
+                        // Each block in a list item is its own paragraph, but only the item's first paragraph gets a marker.
+                        RetainPtr listItemIntent = listItemIntentInList(dynamic_objc_cast<NSPresentationIntent>([_attrStr attribute:NSPresentationIntentAttributeName atIndex:paragraphRange.location effectiveRange:NULL]), listIntent);
+                        if (listItemIntent && previousListItemIntent && [listItemIntent identity] == [previousListItemIntent identity]) {
+                            RetainPtr newStyle = adoptNS([paragraphStyle mutableCopy]);
+                            listLocation = (listIndex + 1) * 36;
+                            [newStyle setFirstLineHeadIndent:listLocation];
+                            [newStyle setHeadIndent:listLocation];
+                            [_attrStr addAttribute:NSParagraphStyleAttributeName value:newStyle range:paragraphRange];
+                            idx = NSMaxRange(paragraphRange);
+                            continue;
+                        }
+                        previousListItemIntent = WTF::move(listItemIntent);
+                    }
                     stringToInsert = [NSString stringWithFormat:@"\t%@\t", [list markerForItemNumber:itemNum++]];
                     insertLength = [stringToInsert length];
                     attrsToInsert = [PlatformNSTextList _standardMarkerAttributesForAttributes:[_attrStr attributesAtIndex:paragraphRange.location effectiveRange:NULL]];
+                    RetainPtr<NSPresentationIntent> paragraphIntent;
+                    if (m_readsAllPresentationIntents)
+                        paragraphIntent = dynamic_objc_cast<NSPresentationIntent>([_attrStr attribute:NSPresentationIntentAttributeName atIndex:paragraphRange.location effectiveRange:NULL]);
 
-                    [_attrStr replaceCharactersInRange:NSMakeRange(paragraphRange.location, 0) withString:stringToInsert];
+                    [_attrStr replaceCharactersInRange:NSMakeRange(paragraphRange.location, 0) withString:stringToInsert.get()];
                     [_attrStr setAttributes:attrsToInsert range:NSMakeRange(paragraphRange.location, insertLength)];
+                    // _standardMarkerAttributesForAttributes: is not known to keep other attributes, so give the marker the intent of the paragraph it starts.
+                    if (paragraphIntent)
+                        [_attrStr addAttribute:NSPresentationIntentAttributeName value:paragraphIntent range:NSMakeRange(paragraphRange.location, insertLength)];
                     range.length += insertLength;
                     paragraphRange.length += insertLength;
                     if (paragraphRange.location < _domRangeStartIndex)
@@ -1950,8 +2385,8 @@ void HTMLConverter::_addMarkersToList(NSTextList *list, NSRange range)
                         else
                             break;
                     }
-                    [newStyle addTabStop:adoptNS([[PlatformNSTextTab alloc] initWithType:NSLeftTabStopType location:markerLocation]).get()];
-                    [newStyle addTabStop:adoptNS([[PlatformNSTextTab alloc] initWithTextAlignment:NSTextAlignmentNatural location:listLocation options:@{ }]).get()];
+                    [newStyle addTabStop:checked_objc_cast<NSTextTab>(adoptNS([[PlatformNSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:markerLocation options:@{ }]))];
+                    [newStyle addTabStop:checked_objc_cast<NSTextTab>(adoptNS([[PlatformNSTextTab alloc] initWithTextAlignment:NSTextAlignmentNatural location:listLocation options:@{ }]))];
                     [_attrStr addAttribute:NSParagraphStyleAttributeName value:newStyle.get() range:paragraphRange];
 
                     idx = NSMaxRange(paragraphRange);
@@ -1966,7 +2401,7 @@ void HTMLConverter::_addMarkersToList(NSTextList *list, NSRange range)
 
 void HTMLConverter::_exitElement(Element& element, NSInteger depth, NSUInteger startIndex)
 {
-    String displayValue = _caches->propertyValueForNode(element, CSSPropertyDisplay);
+    String displayValue = _caches->propertyValueForNode(element, CSSPropertyID::Display);
     NSRange range = NSMakeRange(startIndex, [_attrStr length] - startIndex);
     if (range.length > 0 && element.hasTagName(aTag))
         _addLinkForElement(element, range);
@@ -1974,13 +2409,13 @@ void HTMLConverter::_exitElement(Element& element, NSInteger depth, NSUInteger s
         [_writingDirectionArray removeAllObjects];
         if (displayValue == "table-cell"_s && ![_textBlocks count]) {
             _newTabForElement(element);
-        } else if ([_textLists count] > 0 && displayValue == "block"_s && !element.hasTagName(liTag) && !element.hasTagName(ulTag) && !element.hasTagName(olTag)) {
+        } else if (!m_readsAllPresentationIntents && [_textLists count] > 0 && displayValue == "block"_s && !element.hasTagName(liTag) && !element.hasTagName(ulTag) && !element.hasTagName(olTag)) {
             _newLineForElement(element);
         } else {
             _newParagraphForElement(element, element.tagName().createNSString().get(), !range.length, YES);
         }
     } else if ([_writingDirectionArray count] > 0) {
-        String bidi = _caches->propertyValueForNode(element, CSSPropertyUnicodeBidi);
+        String bidi = _caches->propertyValueForNode(element, CSSPropertyID::UnicodeBidi);
         if (bidi == "embed"_s || bidi == "bidi-override"_s)
             [_writingDirectionArray removeLastObject];
     }
@@ -2001,8 +2436,9 @@ void HTMLConverter::_exitElement(Element& element, NSInteger depth, NSUInteger s
         [_textTableRowArrays removeLastObject];
     } else if (displayValue == "table-row"_s && [_textTables count] > 0) {
         NSTextTable *table = [_textTables lastObject];
-        NSTextTableBlock *block;
-        NSMutableArray *rowArray = [_textTableRowArrays lastObject], *previousRowArray;
+        RetainPtr<NSTextTableBlock> block;
+        NSMutableArray *rowArray = [_textTableRowArrays lastObject];
+        RetainPtr<NSMutableArray> previousRowArray;
         NSUInteger i, count;
         auto numberOfColumns = [table numberOfColumns];
         NSInteger openColumn;
@@ -2013,17 +2449,17 @@ void HTMLConverter::_exitElement(Element& element, NSInteger depth, NSUInteger s
             rowArray = [NSMutableArray array];
             count = [previousRowArray count];
             for (i = 0; i < count; i++) {
-                block = [previousRowArray objectAtIndex:i];
+                block = checked_objc_cast<NSTextTableBlock>([previousRowArray objectAtIndex:i]);
                 if ([block startingColumn] + [block columnSpan] > static_cast<NSInteger>(numberOfColumns))
                     numberOfColumns = [block startingColumn] + [block columnSpan];
 
                 if ([block startingRow] + [block rowSpan] > rowNumber)
-                    [rowArray addObject:block];
+                    [rowArray addObject:block.get()];
             }
             count = [rowArray count];
             openColumn = 0;
             for (i = 0; i < count; i++) {
-                block = [rowArray objectAtIndex:i];
+                block = checked_objc_cast<NSTextTableBlock>([rowArray objectAtIndex:i]);
                 if (openColumn >= [block startingColumn] && openColumn < [block startingColumn] + [block columnSpan]) openColumn = [block startingColumn] + [block columnSpan];
             }
         } while (openColumn >= static_cast<NSInteger>(numberOfColumns));
@@ -2046,13 +2482,16 @@ void HTMLConverter::_exitElement(Element& element, NSInteger depth, NSUInteger s
         [_textBlocks removeLastObject];
     } else if ((element.hasTagName(ulTag) || element.hasTagName(olTag)) && [_textLists count] > 0) {
         NSTextList *list = [_textLists lastObject];
-        _addMarkersToList(list, range);
+        RetainPtr<NSPresentationIntent> listIntent;
+        if (m_readsAllPresentationIntents)
+            listIntent = _presentationIntentForElement(element);
+        _addMarkersToList(list, range, listIntent);
         [_textLists removeLastObject];
     } else if (element.hasTagName(qTag)) {
         _addQuoteForElement(element, NO, --_quoteLevel);
     } else if (element.hasTagName(spanTag)) {
         RetainPtr className = element.getAttribute(classAttr).createNSString();
-        NSMutableString *mutableString;
+        RetainPtr<NSMutableString> mutableString;
         NSUInteger i, count = 0;
         unichar c;
         if ([@"Apple-converted-space" isEqualToString:className.get()]) {
@@ -2090,7 +2529,7 @@ void HTMLConverter::_exitElement(Element& element, NSInteger depth, NSUInteger s
         }
     }
 
-    if (element.hasTagName(blockquoteTag))
+    if (!m_readsAllPresentationIntents && element.hasTagName(blockquoteTag))
         _exitBlockquote();
 }
 
@@ -2121,11 +2560,20 @@ void HTMLConverter::_processText(Text& text)
 
     // FIXME: Use RenderText's content instead.
     bool wasSpace = false;
-    if (_caches->propertyValueForNode(text, CSSPropertyWhiteSpace).startsWith("pre"_s)) {
+    if (_caches->propertyValueForNode(text, CSSPropertyID::WhiteSpace).startsWith("pre"_s)) {
         if (textLength && originalString.length() && _flags.isSoft) {
             unichar c = originalString.codeUnitAt(0);
             if (c == '\n' || c == '\r' || c == NSParagraphSeparatorCharacter || c == NSLineSeparatorCharacter || c == NSFormFeedCharacter || c == WebNextLineCharacter)
                 rangeToReplace = NSMakeRange(textLength - 1, 1);
+        }
+        if (m_readsAllPresentationIntents) {
+            RetainPtr<NSPresentationIntent> intent;
+            if (RefPtr parent = text.parentElementInComposedTree())
+                intent = _presentationIntentForElement(*parent);
+            if (intent && [intent intentKind] != NSPresentationIntentKindCodeBlock) {
+                unsigned firstReplacedIndex = rangeToReplace.length ? 1 : 0;
+                outputString = makeString(StringView { outputString }.left(firstReplacedIndex), makeStringByReplacingAll(outputString.substring(firstReplacedIndex), '\n', NSLineSeparatorCharacter));
+            }
         }
     } else {
         unsigned count = originalString.length();
@@ -2144,7 +2592,7 @@ void HTMLConverter::_processText(Text& text)
                     builder.append(c);
                 else {
                     if (!noBreakSpaceRepresentation)
-                        noBreakSpaceRepresentation = _caches->propertyValueForNode(text, CSSPropertyWebkitNbspMode) == "space"_s ? ' ' : noBreakSpace;
+                        noBreakSpaceRepresentation = _caches->propertyValueForNode(text, CSSPropertyID::WebkitNbspMode) == "space"_s ? ' ' : noBreakSpace;
                     builder.append(noBreakSpaceRepresentation);
                 }
                 wasSpace = false;
@@ -2157,7 +2605,7 @@ void HTMLConverter::_processText(Text& text)
     }
 
     if (outputString.length()) {
-        String textTransform = _caches->propertyValueForNode(text, CSSPropertyTextTransform);
+        String textTransform = _caches->propertyValueForNode(text, CSSPropertyID::TextTransform);
         if (textTransform == "capitalize"_s)
             outputString = capitalize(outputString, nullAtom()); // FIXME: Needs to take locale into account to work correctly.
         else if (textTransform == "uppercase"_s)
@@ -2291,7 +2739,7 @@ void HTMLConverter::_adjustTrailingNewline()
         [_attrStr replaceCharactersInRange:NSMakeRange(textLength, 0) withString:@"\n"];
 }
 
-Node* HTMLConverterCaches::cacheAncestorsOfStartToBeConverted(const Position& start, const Position& end)
+RefPtr<Node> HTMLConverterCaches::cacheAncestorsOfStartToBeConverted(const Position& start, const Position& end)
 {
     RefPtr commonAncestor = commonInclusiveAncestor(start, end);
     RefPtr ancestor = start.containerNode();
@@ -2303,15 +2751,106 @@ Node* HTMLConverterCaches::cacheAncestorsOfStartToBeConverted(const Position& st
         ancestor = ancestor->parentInComposedTree();
     }
 
-    return commonAncestor.unsafeGet();
+    return commonAncestor;
 }
 
 namespace WebCore {
 
 // This function supports more HTML features than the editing variant below, such as tables.
-AttributedString attributedString(const SimpleRange& range, IgnoreUserSelectNone treatment, HashMap<FrameIdentifier, AttributedString>&& remoteFrameContent)
+NSString *remoteFrameIdentifierAttributeName()
 {
-    return HTMLConverter { range, treatment, WTF::move(remoteFrameContent) }.convert();
+    return @"WebKitRemoteFrameIdentifier";
+}
+
+RetainPtr<NSAttributedString> attributedStringByReplacingRemoteFrameMarkers(RetainPtr<NSAttributedString>&& string, const HashMap<FrameIdentifier, AttributedString>& remoteFrameContent)
+{
+    HashMap<String, AttributedString> contentByFrameIdentifier;
+    for (auto& [frameIdentifier, content] : borrow(remoteFrameContent))
+        contentByFrameIdentifier.set(makeString(frameIdentifier.toUInt64()), content);
+
+    RetainPtr result = adoptNS([[NSMutableAttributedString alloc] initWithAttributedString:string]);
+    HashSet<String> replacedFrameIdentifiers;
+    while (true) {
+        Vector<std::pair<NSRange, String>> markers;
+        [result enumerateAttribute:protect(remoteFrameIdentifierAttributeName()) inRange:NSMakeRange(0, [result length]) options:0 usingBlock:[&](id value, NSRange range, BOOL *) {
+            if (RetainPtr identifier = dynamic_objc_cast<NSString>(value))
+                markers.append({ range, identifier.get() });
+        }];
+
+        if (markers.isEmpty())
+            break;
+
+        // Replace back to front so that each range stays valid as earlier ones are substituted.
+        for (auto& [range, frameIdentifier] : borrow(markers).get() | std::views::reverse) {
+            RetainPtr<NSAttributedString> content;
+            if (replacedFrameIdentifiers.add(frameIdentifier).isNewEntry) {
+                Borrow borrowedContentByFrameIdentifier { contentByFrameIdentifier };
+                if (auto it = borrowedContentByFrameIdentifier->find(frameIdentifier); it != borrowedContentByFrameIdentifier->end())
+                    content = it->value.nsAttributedString();
+            }
+
+            if (content)
+                [result replaceCharactersInRange:range withAttributedString:content];
+            else
+                [result deleteCharactersInRange:range];
+        }
+    }
+    return result;
+}
+
+#if ASSERT_ENABLED
+
+bool containsRemoteFrameContentMarkers(NSAttributedString *string)
+{
+    __block bool foundMarker = false;
+    [string enumerateAttribute:remoteFrameIdentifierAttributeName() inRange:NSMakeRange(0, string.length) options:0 usingBlock:^(id value, NSRange, BOOL *stop) {
+        if (!value)
+            return;
+
+        foundMarker = true;
+        *stop = YES;
+    }];
+    return foundMarker;
+}
+
+#endif // ASSERT_ENABLED
+
+AttributedString attributedString(const SimpleRange& range, IgnoreUserSelectNone treatment, MarkRemoteFrameContentPositions markRemoteFrameContentPositions)
+{
+    return HTMLConverter { range, treatment, markRemoteFrameContentPositions }.convert();
+}
+
+void setPresentationIntentHTMLInterchangeEnabledForTesting(std::optional<bool> enabled)
+{
+    presentationIntentHTMLInterchangeEnabledForTesting = enabled;
+}
+
+Vector<BlockPresentationIntent> blockPresentationIntentsAtPosition(const Position& position)
+{
+    if (!presentationIntentHTMLInterchangeEnabled())
+        return { };
+
+    RefPtr container = position.containerNode();
+    if (!container)
+        return { };
+
+    // The editable root and the blocks around it hold the content being edited rather than being part of it, and
+    // applying a block intent cannot change them, so even <h1 contenteditable> reports no intent of its own.
+    RefPtr editableRoot = highestEditableRoot(position);
+    if (!editableRoot)
+        return { };
+
+    RefPtr element = dynamicDowncast<Element>(*container);
+    if (!element)
+        element = container->parentElement();
+
+    Vector<BlockPresentationIntent> intents;
+    for (; element && element != editableRoot; element = element->parentElement()) {
+        if (auto intent = blockPresentationIntentForElement(*element))
+            intents.append(WTF::move(*intent));
+    }
+    intents.reverse();
+    return intents;
 }
 
 }

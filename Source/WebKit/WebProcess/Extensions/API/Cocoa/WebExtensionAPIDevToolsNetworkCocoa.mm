@@ -40,12 +40,12 @@
 
 namespace WebKit {
 
-WebExtensionAPIEvent& WebExtensionAPIDevToolsNetwork::onNavigated()
+WebExtensionAPIEvent& WebExtensionAPIDevToolsNetwork::onNavigated() LIFETIME_BOUND
 {
     // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/devtools/network/onNavigated
 
     if (!m_onNavigated)
-        m_onNavigated = WebExtensionAPIEvent::create(*this, WebExtensionEventListenerType::DevToolsNetworkOnNavigated);
+        lazyInitialize(m_onNavigated, WebExtensionAPIEvent::create(*this, WebExtensionEventListenerType::DevToolsNetworkOnNavigated));
 
     return *m_onNavigated;
 }
@@ -54,10 +54,10 @@ void WebExtensionContextProxy::dispatchDevToolsNetworkNavigatedEvent(const URL& 
 {
     // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/devtools/network/onNavigated
 
-    RetainPtr urlString = url.string().createNSString();
+    RetainPtr urlString = createNSString(url.string());
 
     enumerateNamespaceObjects([&](auto& namespaceObject) {
-        namespaceObject.devtools().network().onNavigated().invokeListenersWithArgument(urlString.get());
+        protect(protect(protect(namespaceObject.devtools())->network())->onNavigated())->invokeListenersWithArgument(urlString.get());
     });
 }
 

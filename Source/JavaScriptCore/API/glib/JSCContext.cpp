@@ -325,7 +325,7 @@ static GRefPtr<GPtrArray> jscContextJSArrayToGArray(JSCContext* context, JSValue
     if (*exception)
         return nullptr;
 
-    JSRetainPtr<JSStringRef> lengthString(Adopt, JSStringCreateWithUTF8CString("length"));
+    RefPtr lengthString = adoptRef(JSStringCreateWithUTF8CString("length"));
     auto* jsLength = JSObjectGetProperty(priv->jsContext.get(), jsArrayObject, lengthString.get(), exception);
     if (*exception)
         return nullptr;
@@ -364,7 +364,7 @@ GUniquePtr<char*> jscContextJSArrayToGStrv(JSCContext* context, JSValueRef jsArr
     if (*exception)
         return nullptr;
 
-    JSRetainPtr<JSStringRef> lengthString(Adopt, JSStringCreateWithUTF8CString("length"));
+    RefPtr lengthString = adoptRef(JSStringCreateWithUTF8CString("length"));
     auto* jsLength = JSObjectGetProperty(priv->jsContext.get(), jsArrayObject, lengthString.get(), exception);
     if (*exception)
         return nullptr;
@@ -385,7 +385,7 @@ GUniquePtr<char*> jscContextJSArrayToGStrv(JSCContext* context, JSValueRef jsArr
 
         auto jsValueItem = jscContextGetOrCreateValue(context, jsItem);
         if (!jsc_value_is_string(jsValueItem.get())) {
-            *exception = toRef(JSC::createTypeError(globalObject, makeString("invalid js type for GStrv: item "_s, i, " is not a string"_s)));
+            *exception = toRef(JSC::createTypeError(globalObject, makeString("invalid js type for GStrv: item "_s, i, " is not a string"_s).impl()));
             return nullptr;
         }
         strv[i] = jsc_value_to_string(jsValueItem.get());
@@ -427,7 +427,7 @@ JSValueRef jscContextGValueToJSValue(JSCContext* context, const GValue* value, J
         return JSValueMakeNumber(priv->jsContext.get(), value->data[0].v_uint64);
     case G_TYPE_STRING:
         if (const char* stringValue = g_value_get_string(value)) {
-            JSRetainPtr<JSStringRef> jsString(Adopt, JSStringCreateWithUTF8CString(stringValue));
+            RefPtr jsString = adoptRef(JSStringCreateWithUTF8CString(stringValue));
             return JSValueMakeString(priv->jsContext.get(), jsString.get());
         }
         return JSValueMakeNull(priv->jsContext.get());
@@ -465,7 +465,7 @@ JSValueRef jscContextGValueToJSValue(JSCContext* context, const GValue* value, J
         break;
     }
 
-    *exception = toRef(JSC::createTypeError(globalObject, makeString("unsupported type "_s, unsafeSpan(g_type_name(G_VALUE_TYPE(value))))));
+    *exception = toRef(JSC::createTypeError(globalObject, makeString("unsupported type "_s, unsafeSpan(g_type_name(G_VALUE_TYPE(value)))).impl()));
     return JSValueMakeUndefined(priv->jsContext.get());
 }
 
@@ -498,7 +498,7 @@ void jscContextJSValueToGValue(JSCContext* context, JSValueRef jsValue, GType ty
         break;
     case G_TYPE_STRING:
         if (!JSValueIsNull(priv->jsContext.get(), jsValue)) {
-            JSRetainPtr<JSStringRef> jsString(Adopt, JSValueToStringCopy(priv->jsContext.get(), jsValue, exception));
+            RefPtr jsString = adoptRef(JSValueToStringCopy(priv->jsContext.get(), jsValue, exception));
             if (*exception)
                 return;
             size_t maxSize = JSStringGetMaximumUTF8CStringSize(jsString.get());
@@ -585,7 +585,7 @@ void jscContextJSValueToGValue(JSCContext* context, JSValueRef jsValue, GType ty
     case G_TYPE_INTERFACE:
     case G_TYPE_VARIANT:
     default:
-        *exception = toRef(JSC::createTypeError(globalObject, makeString("unsupported type "_s, unsafeSpan(g_type_name(G_VALUE_TYPE(value))))));
+        *exception = toRef(JSC::createTypeError(globalObject, makeString("unsupported type "_s, unsafeSpan(g_type_name(G_VALUE_TYPE(value)))).impl()));
         break;
     }
 }
@@ -853,8 +853,8 @@ JSCValue* jsc_context_evaluate(JSCContext* context, const char* code, gssize len
 
 static JSValueRef evaluateScriptInContext(JSGlobalContextRef jsContext, String&& script, const char* uri, unsigned lineNumber, JSValueRef* exception)
 {
-    JSRetainPtr<JSStringRef> scriptJS(Adopt, OpaqueJSString::tryCreate(WTF::move(script)).leakRef());
-    JSRetainPtr<JSStringRef> sourceURI = uri ? adopt(JSStringCreateWithUTF8CString(uri)) : nullptr;
+    RefPtr scriptJS = OpaqueJSString::tryCreate(script.releaseImpl());
+    RefPtr sourceURI = uri ? adoptRef(JSStringCreateWithUTF8CString(uri)) : nullptr;
     return JSEvaluateScript(jsContext, scriptJS.get(), nullptr, sourceURI.get(), lineNumber, exception);
 }
 
@@ -977,7 +977,7 @@ JSCCheckSyntaxResult jsc_context_check_syntax(JSCContext* context, const char* c
     Ref vm = globalObject->vm();
     JSC::JSLockHolder locker(vm);
 
-    URL sourceURL = uri ? URL(String::fromLatin1(uri)) : URL();
+    URL sourceURL = uri ? URL(String::fromLatin1(uri).releaseImpl()) : URL();
     JSC::SourceCode source = JSC::makeSource(length < 0 ? String::fromUTF8(code) : String::fromUTF8(unsafeMakeSpan(code, length)), JSC::SourceOrigin { sourceURL }, JSC::SourceTaintedOrigin::Untainted,
         sourceURL.string() , TextPosition(OrdinalNumber::fromOneBasedInt(lineNumber), OrdinalNumber()));
     bool success = false;

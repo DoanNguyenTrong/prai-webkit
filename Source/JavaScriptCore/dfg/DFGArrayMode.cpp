@@ -33,13 +33,24 @@
 #include "DFGAbstractValue.h"
 #include "DFGGraph.h"
 #include "JSCInlines.h"
+#include "JSTypedArrays.h"
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
-ArrayMode ArrayMode::fromObserved(const ConcurrentJSLocker& locker, ArrayProfile* profile, Array::Action action, bool makeSafe)
+ArrayMode ArrayMode::fromObserved(ArrayProfile profile, Array::Action action, bool makeSafe)
+{
+    ArrayMode arrayMode = fromObservedArrayModes(profile, action, makeSafe);
+    // A frozen array cannot be made writable, so convert to the SlowPutArrayStorage that its read-only
+    // elements need instead.
+    if (arrayMode.conversion() == Array::Convert && profile.mayBeFrozenCopyOnWrite())
+        return ArrayMode(Array::SlowPutArrayStorage, arrayMode.arrayClass(), Array::Convert, action).withProfile(profile, makeSafe);
+    return arrayMode;
+}
+
+ArrayMode ArrayMode::fromObservedArrayModes(ArrayProfile profile, Array::Action action, bool makeSafe)
 {
     Array::Class nonArray;
-    if (profile->usesOriginalArrayStructures(locker))
+    if (profile.usesOriginalArrayStructures())
         nonArray = Array::OriginalNonArray;
     else
         nonArray = Array::NonArray;
@@ -63,27 +74,27 @@ ArrayMode ArrayMode::fromObserved(const ConcurrentJSLocker& locker, ArrayProfile
         else
             converts = Array::AsIs;
 
-        return ArrayMode(type, isArray, converts, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(type, isArray, converts, action).withProfile(profile, makeSafe);
     };
 
-    ArrayModes observed = profile->observedArrayModes(locker);
+    ArrayModes observed = profile.observedArrayModes();
     switch (observed) {
     case 0:
         return ArrayMode(Array::Unprofiled);
     case asArrayModesIgnoringTypedArrays(NonArray):
-        if (action == Array::Write && !profile->mayInterceptIndexedAccesses(locker))
+        if (action == Array::Write && !profile.mayInterceptIndexedAccesses())
             return ArrayMode(Array::SelectUsingArguments, nonArray, Array::OutOfBounds, Array::Convert, action);
-        return ArrayMode(Array::SelectUsingPredictions, nonArray, action).withSpeculationFromProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::SelectUsingPredictions, nonArray, action).withSpeculationFromProfile(profile, makeSafe);
 
     case asArrayModesIgnoringTypedArrays(ArrayWithUndecided):
         if (action == Array::Write)
             return ArrayMode(Array::SelectUsingArguments, Array::Array, Array::OutOfBounds, Array::Convert, action);
-        return ArrayMode(Array::Undecided, Array::Array, Array::OutOfBounds, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::Undecided, Array::Array, Array::OutOfBounds, Array::AsIs, action).withProfile(profile, makeSafe);
         
     case asArrayModesIgnoringTypedArrays(NonArray) | asArrayModesIgnoringTypedArrays(ArrayWithUndecided):
-        if (action == Array::Write && !profile->mayInterceptIndexedAccesses(locker))
+        if (action == Array::Write && !profile.mayInterceptIndexedAccesses())
             return ArrayMode(Array::SelectUsingArguments, Array::PossiblyArray, Array::OutOfBounds, Array::Convert, action);
-        return ArrayMode(Array::SelectUsingPredictions, action).withSpeculationFromProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::SelectUsingPredictions, action).withSpeculationFromProfile(profile, makeSafe);
 
     case asArrayModesIgnoringTypedArrays(NonArrayWithInt32):
     case asArrayModesIgnoringTypedArrays(ArrayWithInt32):
@@ -113,52 +124,52 @@ ArrayMode ArrayMode::fromObserved(const ConcurrentJSLocker& locker, ArrayProfile
         return handleContiguousModes(Array::Contiguous, observed);
 
     case asArrayModesIgnoringTypedArrays(NonArrayWithArrayStorage):
-        return ArrayMode(Array::ArrayStorage, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::ArrayStorage, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case asArrayModesIgnoringTypedArrays(NonArrayWithSlowPutArrayStorage):
     case asArrayModesIgnoringTypedArrays(NonArrayWithArrayStorage) | asArrayModesIgnoringTypedArrays(NonArrayWithSlowPutArrayStorage):
-        return ArrayMode(Array::SlowPutArrayStorage, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::SlowPutArrayStorage, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case asArrayModesIgnoringTypedArrays(ArrayWithArrayStorage):
-        return ArrayMode(Array::ArrayStorage, Array::Array, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::ArrayStorage, Array::Array, Array::AsIs, action).withProfile(profile, makeSafe);
     case asArrayModesIgnoringTypedArrays(ArrayWithSlowPutArrayStorage):
     case asArrayModesIgnoringTypedArrays(ArrayWithArrayStorage) | asArrayModesIgnoringTypedArrays(ArrayWithSlowPutArrayStorage):
-        return ArrayMode(Array::SlowPutArrayStorage, Array::Array, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::SlowPutArrayStorage, Array::Array, Array::AsIs, action).withProfile(profile, makeSafe);
     case asArrayModesIgnoringTypedArrays(NonArrayWithArrayStorage) | asArrayModesIgnoringTypedArrays(ArrayWithArrayStorage):
-        return ArrayMode(Array::ArrayStorage, Array::PossiblyArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::ArrayStorage, Array::PossiblyArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case asArrayModesIgnoringTypedArrays(NonArrayWithSlowPutArrayStorage) | asArrayModesIgnoringTypedArrays(ArrayWithSlowPutArrayStorage):
     case asArrayModesIgnoringTypedArrays(NonArrayWithArrayStorage) | asArrayModesIgnoringTypedArrays(ArrayWithArrayStorage) | asArrayModesIgnoringTypedArrays(NonArrayWithSlowPutArrayStorage) | asArrayModesIgnoringTypedArrays(ArrayWithSlowPutArrayStorage):
-        return ArrayMode(Array::SlowPutArrayStorage, Array::PossiblyArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::SlowPutArrayStorage, Array::PossiblyArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case Int8ArrayMode:
-        return ArrayMode(Array::Int8Array, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::Int8Array, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case Int16ArrayMode:
-        return ArrayMode(Array::Int16Array, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::Int16Array, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case Int32ArrayMode:
-        return ArrayMode(Array::Int32Array, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::Int32Array, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case Uint8ArrayMode:
-        return ArrayMode(Array::Uint8Array, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::Uint8Array, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case Uint8ClampedArrayMode:
-        return ArrayMode(Array::Uint8ClampedArray, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::Uint8ClampedArray, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case Uint16ArrayMode:
-        return ArrayMode(Array::Uint16Array, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::Uint16Array, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case Uint32ArrayMode:
-        return ArrayMode(Array::Uint32Array, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::Uint32Array, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case Float16ArrayMode:
-        return ArrayMode(Array::Float16Array, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::Float16Array, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case Float32ArrayMode:
-        return ArrayMode(Array::Float32Array, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::Float32Array, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case Float64ArrayMode:
-        return ArrayMode(Array::Float64Array, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::Float64Array, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case BigInt64ArrayMode:
-        return ArrayMode(Array::BigInt64Array, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::BigInt64Array, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
     case BigUint64ArrayMode:
-        return ArrayMode(Array::BigUint64Array, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(Array::BigUint64Array, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
 
     default:
         // If we have seen multiple TypedArray types, or a TypedArray and non-typed array, it doesn't make sense to try to convert the object since you can't convert typed arrays.
         if (observed & ALL_TYPED_ARRAY_MODES)
-            return ArrayMode(Array::Generic, nonArray, Array::AsIs, action).withProfile(locker, profile, makeSafe);
+            return ArrayMode(Array::Generic, nonArray, Array::AsIs, action).withProfile(profile, makeSafe);
 
-        if ((observed & asArrayModesIgnoringTypedArrays(NonArray)) && profile->mayInterceptIndexedAccesses(locker))
-            return ArrayMode(Array::SelectUsingPredictions).withSpeculationFromProfile(locker, profile, makeSafe);
+        if ((observed & asArrayModesIgnoringTypedArrays(NonArray)) && profile.mayInterceptIndexedAccesses())
+            return ArrayMode(Array::SelectUsingPredictions).withSpeculationFromProfile(profile, makeSafe);
         
         Array::Type type;
         Array::Class arrayClass;
@@ -185,18 +196,18 @@ ArrayMode ArrayMode::fromObserved(const ConcurrentJSLocker& locker, ArrayProfile
         else
             arrayClass = Array::PossiblyArray;
         
-        return ArrayMode(type, arrayClass, Array::Convert, action).withProfile(locker, profile, makeSafe);
+        return ArrayMode(type, arrayClass, Array::Convert, action).withProfile(profile, makeSafe);
     }
 }
 
-static bool NODELETE canBecomeGetArrayLength(Graph& graph, Node* node)
+NODELETE static bool canBecomeGetArrayLength(Node* node)
 {
     if (node->op() == GetArrayLength)
         return true;
     if (node->op() != GetById)
         return false;
     auto uid = node->cacheableIdentifier().uid();
-    return uid == graph.m_vm.propertyNames->length.impl();
+    return uid == Identifiers::lengthAtom().impl();
 }
 
 ArrayMode ArrayMode::refine(
@@ -211,11 +222,19 @@ ArrayMode ArrayMode::refine(
         return ArrayMode(Array::ForceExit, action());
     }
     
-    if (!isInt32Speculation(index) && !mayBeLargeTypedArray())
-        return ArrayMode(Array::Generic, action());
+    if (!isInt32Speculation(index) && !mayBeLargeTypedArray()) {
+        // A flow-insensitive local initialized to null or undefined is predicted Int32|Other even
+        // when only Int32 indices reach the access; the Int32 index check exits with BadType otherwise.
+        if (!isInt32Speculation(index & ~SpecOther)
+            || type() == Array::Unprofiled
+            || type() == Array::Generic
+            || type() == Array::ForceExit
+            || graph.hasExitSite(node->origin.semantic, BadType))
+            return ArrayMode(Array::Generic, action());
+    }
     
     // If we had exited because of an exotic object behavior, then don't try to specialize.
-    if (graph.hasExitSite(node->origin.semantic, ExoticObjectMode))
+    if (!isJSArray() && graph.hasExitSite(node->origin.semantic, ExoticObjectMode))
         return ArrayMode(Array::Generic, action());
 
     if (isInBounds() && graph.hasExitSite(node->origin.semantic, LoadFromHole))
@@ -256,7 +275,7 @@ ArrayMode ArrayMode::refine(
         return withTypeAndConversion(Array::Contiguous, Array::Convert);
     case Array::Undecided: {
         // As long as we have a JSArray getting its length shouldn't require any sane chainness.
-        if (canBecomeGetArrayLength(graph, node) && isJSArray())
+        if (canBecomeGetArrayLength(node) && isJSArray())
             return *this;
 
         // If we have an OriginalArray and the JSArray prototype chain is sane,
@@ -674,6 +693,21 @@ bool ArrayMode::alreadyChecked(Graph& graph, Node* node, const AbstractValue& va
     return false;
 }
 
+bool ArrayMode::structureWouldPassArrayModeFiltering(Structure* structure) const
+{
+    if (isSomeTypedArrayView() && !mayBeResizableOrGrowableSharedTypedArray()
+        && isResizableOrGrowableSharedTypedArrayIncludingDataView(structure->classInfoForCells()))
+        return false;
+    switch (type()) {
+    case Array::DirectArguments:
+        return structure->typeInfo().type() == DirectArgumentsType;
+    case Array::ScopedArguments:
+        return structure->typeInfo().type() == ScopedArgumentsType;
+    default:
+        return arrayModesAlreadyChecked(arrayModesFromStructure(structure), arrayModesThatPassFiltering());
+    }
+}
+
 IndexingType toIndexingShape(Array::Type type)
 {
     switch (type) {
@@ -818,7 +852,7 @@ void ArrayMode::dump(PrintStream& out) const
         out.print("+ResizableOrGrowableSharedTypedArray");
 }
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 namespace WTF {
 

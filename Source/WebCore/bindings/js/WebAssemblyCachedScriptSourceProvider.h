@@ -43,7 +43,7 @@ class WebAssemblyCachedScriptSourceProvider final : public JSC::BaseWebAssemblyS
 public:
     static Ref<WebAssemblyCachedScriptSourceProvider> create(CachedScript* cachedScript, Ref<CachedScriptFetcher>&& scriptFetcher)
     {
-        return adoptRef(*new WebAssemblyCachedScriptSourceProvider(cachedScript, JSC::SourceOrigin { cachedScript->response().url(), WTF::move(scriptFetcher) }, cachedScript->response().url().string()));
+        return adoptRef(*new WebAssemblyCachedScriptSourceProvider(cachedScript, JSC::SourceOrigin { cachedScript->response().url(), WTF::move(scriptFetcher) }, String { cachedScript->response().url().string() }));
     }
 
     virtual ~WebAssemblyCachedScriptSourceProvider()
@@ -67,13 +67,13 @@ public:
         if (!m_buffer->isContiguous())
             m_buffer = RefPtr { m_buffer }->makeContiguous();
 
-        return downcast<SharedBuffer>(m_buffer)->span().data();
+        return protect(downcast<SharedBuffer>(m_buffer))->span().data();
     }
 
     void lockUnderlyingBufferImpl() final
     {
         ASSERT(!m_buffer);
-        m_buffer = m_cachedScript->resourceBufferConcurrently();
+        m_buffer = m_cachedScript->resourceBuffer();
     }
 
     void unlockUnderlyingBufferImpl() final
@@ -83,7 +83,7 @@ public:
     }
 
 private:
-    WebAssemblyCachedScriptSourceProvider(CachedScript* cachedScript, const JSC::SourceOrigin& sourceOrigin, String sourceURL)
+    WebAssemblyCachedScriptSourceProvider(CachedScript* cachedScript, const JSC::SourceOrigin& sourceOrigin, String&& sourceURL)
         : BaseWebAssemblySourceProvider(sourceOrigin, WTF::move(sourceURL))
         , m_cachedScript(cachedScript)
     {

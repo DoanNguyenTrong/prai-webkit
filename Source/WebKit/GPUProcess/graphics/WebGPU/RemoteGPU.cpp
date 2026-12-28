@@ -26,7 +26,7 @@
 #include "config.h"
 #include "RemoteGPU.h"
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
 #include "GPUConnectionToWebProcess.h"
 #include "Logging.h"
@@ -36,18 +36,20 @@
 #include "RemoteCompositorIntegration.h"
 #include "RemoteGPUMessages.h"
 #include "RemoteGPUProxyMessages.h"
+#include "RemoteImageBufferSet.h"
 #include "RemoteMesh.h"
 #include "RemotePresentationContext.h"
 #include "RemoteRenderingBackend.h"
 #include "StreamServerConnection.h"
+#include "WebGPUDescriptorDeserializers.h"
 #include "WebGPUObjectHeap.h"
-#include <WebCore/GraphicsContext.h>
-#include <WebCore/NativeImage.h>
+#include <WebCore/ImageBuffer.h>
 #include <WebCore/RenderingResourceIdentifier.h>
 #include <WebCore/WebGPU.h>
-#include <WebCore/WebGPUAdapter.h>
-#include <WebCore/WebGPUPresentationContext.h>
+#include <WebCore/WebGPUCppAPI.h>
 #include <WebCore/WebGPUPresentationContextDescriptor.h>
+#include <wtf/Borrow.h>
+#include <wtf/Scope.h>
 #include <wtf/threads/BinarySemaphore.h>
 
 #if HAVE(WEBGPU_IMPLEMENTATION)
@@ -66,7 +68,7 @@ namespace WebKit {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RemoteGPU);
 
-RemoteGPU::RemoteGPU(WebGPUIdentifier identifier, GPUConnectionToWebProcess& gpuConnectionToWebProcess, RemoteRenderingBackend& renderingBackend, Ref<IPC::StreamServerConnection>&& streamConnection)
+RemoteGPU::RemoteGPU(RemoteGPUIdentifier identifier, GPUConnectionToWebProcess& gpuConnectionToWebProcess, RemoteRenderingBackend& renderingBackend, Ref<IPC::StreamServerConnection>&& streamConnection)
     : m_gpuConnectionToWebProcess(gpuConnectionToWebProcess)
     , m_sharedPreferencesForWebProcess(gpuConnectionToWebProcess.sharedPreferencesForWebProcessValue())
     , m_workQueue(IPC::StreamConnectionWorkQueue::create("WebGPU work queue"_s))
@@ -84,7 +86,7 @@ RemoteGPU::~RemoteGPU() = default;
 void RemoteGPU::initialize()
 {
     assertIsMainRunLoop();
-    protect(m_workQueue)->dispatch([protectedThis = protect(*this)]() mutable {
+    m_workQueue->dispatch([protectedThis = protect(*this)]() mutable {
         protectedThis->workQueueInitialize();
     });
 }
@@ -92,11 +94,21 @@ void RemoteGPU::initialize()
 void RemoteGPU::stopListeningForIPC()
 {
     assertIsMainRunLoop();
-    Ref workQueue = m_workQueue;
-    workQueue->dispatch([protectedThis = protect(*this)]() {
+    m_workQueue->dispatch([protectedThis = protect(*this)]() {
         protectedThis->workQueueUninitialize();
     });
-    workQueue->stopAndWaitForCompletion();
+    m_workQueue->stopAndWaitForCompletion([this] {
+        assertIsCurrent(workQueue());
+        // The work that ran while the work queue was stopping can create objects, such as asynchronously created pipelines.
+        clearObjectHeaps();
+    });
+}
+
+void RemoteGPU::clearObjectHeaps()
+{
+    assertIsCurrent(workQueue());
+    m_objectHeap->clear();
+    m_modelObjectHeap->clear();
 }
 
 void RemoteGPU::workQueueInitialize()
@@ -114,17 +126,17 @@ void RemoteGPU::workQueueInitialize()
     // (because the callbacks handle resource cleanup, etc.).
     // The retain cycle is broken in workQueueUninitialize().
     auto gpuProcessConnection = m_gpuConnectionToWebProcess.get();
-    auto backing = WebCore::WebGPU::create([protectedThis = protect(*this)](WebCore::WebGPU::WorkItem&& workItem) {
-        protect(protectedThis->m_workQueue)->dispatch(WTF::move(workItem));
+    auto backing = WebCore::createWebGPUIntegration([protectedThis = protect(*this)](Function<void()>&& workItem) {
+        protectedThis->m_workQueue->dispatch(WTF::move(workItem));
     }, gpuProcessConnection ? &gpuProcessConnection->webProcessIdentity() : nullptr);
 #else
-    RefPtr<WebCore::WebGPU::GPU> backing;
+    RefPtr<WebCore::WebGPUIntegration> backing;
 #endif
     if (backing) {
         m_backing = backing.releaseNonNull();
-        send(Messages::RemoteGPUProxy::WasCreated(true, workQueue->wakeUpSemaphore(), streamConnection->clientWaitSemaphore()));
+        send(Messages::RemoteGPUProxy::WasCreated(true));
     } else
-        send(Messages::RemoteGPUProxy::WasCreated(false, { }, { }));
+        send(Messages::RemoteGPUProxy::WasCreated(false));
 }
 
 void RemoteGPU::workQueueUninitialize()
@@ -134,9 +146,15 @@ void RemoteGPU::workQueueUninitialize()
     streamConnection->stopReceivingMessages(Messages::RemoteGPU::messageReceiverName(), m_identifier.toUInt64());
     streamConnection->invalidate();
     m_streamConnection = nullptr;
-    protect(m_objectHeap)->clear();
-    protect(m_modelObjectHeap)->clear();
-    m_backing = nullptr;
+    // Once the instance is released, the devices' queues drop the work that would call their pending
+    // callbacks, so destroying the devices calls them now.
+    for (Ref device : m_objectHeap->devices())
+        device->destroy();
+    clearObjectHeaps();
+    // Destroying the instance waits for the compiles and the command buffers in flight, so that the
+    // instance and the objects it keeps alive are released here, on the work queue.
+    if (RefPtr backing = std::exchange(m_backing, nullptr))
+        backing->destroy();
 }
 
 void RemoteGPU::didReceiveInvalidMessage(IPC::StreamServerConnection&, IPC::MessageName messageName, const Vector<uint32_t>&)
@@ -145,28 +163,22 @@ void RemoteGPU::didReceiveInvalidMessage(IPC::StreamServerConnection&, IPC::Mess
     uint64_t webProcessID = gpuConnectionToWebProcess ? gpuConnectionToWebProcess->webProcessIdentifier().toUInt64() : 0;
     UNUSED_VARIABLE(webProcessID);
     RELEASE_LOG_FAULT_WITH_PAYLOAD(IPC, "Received an invalid message %s from WebContent process %" PRIu64 ", requesting for it to be terminated.", description(messageName), webProcessID);
-    callOnMainRunLoop([weakGPUConnectionToWebProcess = m_gpuConnectionToWebProcess] {
+    callOnMainRunLoop([weakGPUConnectionToWebProcess = m_gpuConnectionToWebProcess, messageName] {
         if (RefPtr gpuConnectionToWebProcess = weakGPUConnectionToWebProcess.get())
-            gpuConnectionToWebProcess->terminateWebProcess();
+            gpuConnectionToWebProcess->terminateWebProcess(messageName);
     });
 }
 
 
-void RemoteGPU::requestAdapter(const WebGPU::RequestAdapterOptions& options, WebGPUIdentifier identifier, CompletionHandler<void(std::optional<RemoteGPURequestAdapterResponse>&&)>&& callback)
+void RemoteGPU::requestAdapter(const WebGPU::RequestAdapterOptions& options, WebGPUAdapterIdentifier identifier, CompletionHandler<void(std::optional<RemoteGPURequestAdapterResponse>&&)>&& callback)
 {
     assertIsCurrent(workQueue());
     RefPtr backing = m_backing;
     ASSERT(backing);
 
     Ref objectHeap = m_objectHeap;
-    auto convertedOptions = objectHeap->convertFromBacking(options);
-    ASSERT(convertedOptions);
-    if (!convertedOptions) {
-        callback(std::nullopt);
-        return;
-    }
-
-    backing->requestAdapter(*convertedOptions, [callback = WTF::move(callback), objectHeap, streamConnection = protect(*m_streamConnection), identifier, gpuConnectionToWebProcess = m_gpuConnectionToWebProcess.get(), gpu = protect(*this)] (RefPtr<WebCore::WebGPU::Adapter>&& adapter) mutable {
+    backing->requestAdapter(options, [callback = WTF::move(callback), objectHeap, streamConnection = protect(*m_streamConnection), identifier, gpuConnectionToWebProcess = m_gpuConnectionToWebProcess.get(), gpu = protect(*this)](RefPtr<::WebGPU::Adapter>&& adapterMoveIn) mutable {
+        const RefPtr adapter = WTF::move(adapterMoveIn);
         if (!adapter) {
             callback(std::nullopt);
             return;
@@ -175,57 +187,19 @@ void RemoteGPU::requestAdapter(const WebGPU::RequestAdapterOptions& options, Web
         auto remoteAdapter = RemoteAdapter::create(*gpuConnectionToWebProcess, gpu, *adapter, objectHeap, WTF::move(streamConnection), identifier);
         objectHeap->addObject(identifier, remoteAdapter);
 
-        auto name = adapter->name();
-        Ref features = adapter->features();
-        Ref limits = adapter->limits();
-        callback({ { WTF::move(name), WebGPU::SupportedFeatures { features->features() }, WebGPU::SupportedLimits {
-            limits->maxTextureDimension1D(),
-            limits->maxTextureDimension2D(),
-            limits->maxTextureDimension3D(),
-            limits->maxTextureArrayLayers(),
-            limits->maxBindGroups(),
-            limits->maxBindGroupsPlusVertexBuffers(),
-            limits->maxBindingsPerBindGroup(),
-            limits->maxDynamicUniformBuffersPerPipelineLayout(),
-            limits->maxDynamicStorageBuffersPerPipelineLayout(),
-            limits->maxSampledTexturesPerShaderStage(),
-            limits->maxSamplersPerShaderStage(),
-            limits->maxStorageBuffersPerShaderStage(),
-            limits->maxStorageTexturesPerShaderStage(),
-            limits->maxUniformBuffersPerShaderStage(),
-            limits->maxUniformBufferBindingSize(),
-            limits->maxStorageBufferBindingSize(),
-            limits->minUniformBufferOffsetAlignment(),
-            limits->minStorageBufferOffsetAlignment(),
-            limits->maxVertexBuffers(),
-            limits->maxBufferSize(),
-            limits->maxVertexAttributes(),
-            limits->maxVertexBufferArrayStride(),
-            limits->maxInterStageShaderVariables(),
-            limits->maxColorAttachments(),
-            limits->maxColorAttachmentBytesPerSample(),
-            limits->maxComputeWorkgroupStorageSize(),
-            limits->maxComputeInvocationsPerWorkgroup(),
-            limits->maxComputeWorkgroupSizeX(),
-            limits->maxComputeWorkgroupSizeY(),
-            limits->maxComputeWorkgroupSizeZ(),
-            limits->maxComputeWorkgroupsPerDimension(),
-            limits->maxStorageBuffersInFragmentStage(),
-            limits->maxStorageTexturesInFragmentStage(),
-            limits->maxStorageBuffersInVertexStage(),
-            limits->maxStorageTexturesInVertexStage(),
-        }, adapter->isFallbackAdapter(), adapter->subgroupMinSize(), adapter->subgroupMaxSize() } });
+        auto info = adapter->info();
+        callback({ { WTF::move(info.name), adapter->features(), adapter->limits(), info.isFallbackAdapter, info.subgroupMinSize, info.subgroupMaxSize, info.hasUnifiedMemory } });
     });
 }
 
-void RemoteGPU::createPresentationContext(const WebGPU::PresentationContextDescriptor& descriptor, WebGPUIdentifier identifier)
+void RemoteGPU::createPresentationContext(const WebGPU::PresentationContextDescriptor& descriptor, WebGPUPresentationContextIdentifier identifier)
 {
     assertIsCurrent(workQueue());
     RefPtr backing = m_backing;
     ASSERT(backing);
 
     Ref objectHeap = m_objectHeap;
-    auto convertedDescriptor = objectHeap->convertFromBacking(descriptor);
+    auto convertedDescriptor = deserialize(objectHeap, descriptor);
     MESSAGE_CHECK(convertedDescriptor);
 
     auto presentationContext = backing->createPresentationContext(*convertedDescriptor);
@@ -239,7 +213,7 @@ RefPtr<GPUConnectionToWebProcess> RemoteGPU::gpuConnectionToWebProcess() const
     return m_gpuConnectionToWebProcess.get();
 }
 
-void RemoteGPU::createCompositorIntegration(WebGPUIdentifier identifier)
+void RemoteGPU::createCompositorIntegration(WebGPUCompositorIntegrationIdentifier identifier)
 {
     assertIsCurrent(workQueue());
     RefPtr backing = m_backing;
@@ -253,34 +227,74 @@ void RemoteGPU::createCompositorIntegration(WebGPUIdentifier identifier)
     objectHeap->addObject(identifier, remoteCompositorIntegration);
 }
 
-void RemoteGPU::paintNativeImageToImageBuffer(WebCore::NativeImage& nativeImage, WebCore::RenderingResourceIdentifier imageBufferIdentifier)
+Ref<RemoteSharedResourceCache> RemoteGPU::sharedResourceCache()
+{
+    return m_renderingBackend->sharedResourceCache();
+}
+
+RefPtr<WebCore::WebGPUIntegration> RemoteGPU::backing()
+{
+    assertIsCurrent(workQueue());
+    return m_backing;
+}
+
+RefPtr<WebCore::ImageBuffer> RemoteGPU::imageBuffer(WebCore::RenderingResourceIdentifier imageBufferIdentifier)
 {
     assertIsCurrent(workQueue());
     BinarySemaphore semaphore;
 
-    RefPtr gpu = m_backing.get();
+    RefPtr<WebCore::ImageBuffer> result;
     Ref renderingBackend = m_renderingBackend;
-    Ref protectedNativeImage = nativeImage;
     renderingBackend->dispatch([&]() mutable {
-        if (auto imageBuffer = renderingBackend->imageBuffer(imageBufferIdentifier)) {
-            gpu->paintToCanvas(protectedNativeImage, imageBuffer->backendSize(), imageBuffer->context());
+        if (RefPtr imageBuffer = renderingBackend->imageBuffer(imageBufferIdentifier)) {
             imageBuffer->flushDrawingContext();
+            result = WTF::move(imageBuffer);
         }
         semaphore.signal();
     });
     semaphore.wait();
+
+    return result;
 }
 
+#if ENABLE(GPU_PROCESS_MODEL) && ENABLE(SPATIAL_PORTAL) && HAVE(IOSURFACE)
+Vector<RemoteImageBufferSet::ExternalReadResult> RemoteGPU::fetchPortalContentSurfaces(const Vector<PortalContentRequest>& requests)
+{
+    assertIsCurrent(workQueue());
+    BinarySemaphore semaphore;
+
+    Vector<RemoteImageBufferSet::ExternalReadResult> surfaces;
+    Ref renderingBackend = m_renderingBackend;
+    renderingBackend->dispatch([&, signalOnExit = makeScopeExit([&] { semaphore.signal(); })] mutable {
+        surfaces = requests.map([&](auto& request) -> RemoteImageBufferSet::ExternalReadResult {
+            RefPtr bufferSet = renderingBackend->imageBufferSet(request.bufferSet);
+            if (!bufferSet)
+                return { };
+
+            return bufferSet->frontBufferSurfaceForExternalRead(request.mappedBuffers);
+        });
+        signalOnExit.release();
+        semaphore.signal();
+    });
+    semaphore.wait();
+
+    return surfaces;
+}
+#endif
 
 #if ENABLE(GPU_PROCESS_MODEL)
 Vector<UniqueRef<WebCore::IOSurface>> RemoteGPU::createRenderBuffers(unsigned width, unsigned height, const WebCore::ProcessIdentity& processIdentity, bool standardDynamicRange)
 {
-    const auto colorFormat = standardDynamicRange ? WebCore::IOSurface::Format::BGRA : WebCore::IOSurface::Format::RGBA16F;
-    const auto colorSpace = standardDynamicRange ? WebCore::DestinationColorSpace::LinearDisplayP3() : WebCore::DestinationColorSpace::ExtendedLinearDisplayP3();
+#if ENABLE(PIXEL_FORMAT_RGBA16F)
+    const auto colorFormat = WebKit::Mesh::renderBuffersHaveFloatComponents(standardDynamicRange) ? WebCore::IOSurface::Format::RGBA16F : WebCore::IOSurface::Format::BGRA;
+#else
+    const auto colorFormat = WebCore::IOSurface::Format::BGRA;
+#endif
+    const auto& colorSpace = WebKit::Mesh::renderBufferColorSpace(standardDynamicRange);
 
     Vector<UniqueRef<WebCore::IOSurface>> ioSurfaces;
 
-    constexpr auto surfaceCount = 2;
+    constexpr auto surfaceCount = 3;
     for (auto i = 0; i < surfaceCount; ++i) {
         if (auto buffer = WebCore::IOSurface::create(nullptr, WebCore::IntSize(width, height), colorSpace, WebCore::IOSurface::Name::WebGPU, colorFormat)) {
             buffer->setOwnershipIdentity(processIdentity);
@@ -297,7 +311,7 @@ static RefPtr<WebKit::Mesh> createModelBackingInternal(unsigned width, unsigned 
 {
     auto ioSurfaceVector = RemoteGPU::createRenderBuffers(width, height, processIdentity, standardDynamicRange);
     Vector<RetainPtr<IOSurfaceRef>> ioSurfaces;
-    for (auto& ioSurface : ioSurfaceVector)
+    for (auto& ioSurface : borrow(ioSurfaceVector))
         ioSurfaces.append(ioSurface->surface());
 
     WebModelCreateMeshDescriptor backingDescriptor {
@@ -310,7 +324,7 @@ static RefPtr<WebKit::Mesh> createModelBackingInternal(unsigned width, unsigned 
         .standardDynamicRange = standardDynamicRange
     };
 
-    auto mesh = WebKit::MeshImpl::create(WebMesh::create(backingDescriptor), WTF::move(ioSurfaceVector));
+    auto mesh = WebKit::MeshImpl::create(WebMesh::create(backingDescriptor), WTF::move(ioSurfaceVector), WebCore::IntSize(static_cast<int>(width), static_cast<int>(height)), standardDynamicRange);
     callback(mesh->ioSurfaceHandles());
     return mesh;
 }
@@ -321,8 +335,7 @@ void RemoteGPU::createModelBacking(unsigned width, unsigned height, WebModel::Im
 #if ENABLE(GPU_PROCESS_MODEL)
     assertIsCurrent(workQueue());
 
-    constexpr auto max2dTextureSize = 16384;
-    MESSAGE_CHECK(width <= max2dTextureSize && height <= max2dTextureSize);
+    MESSAGE_CHECK(width <= WKBridgeMaximumTextureDimension && height <= WKBridgeMaximumTextureDimension);
     auto& inputSpecularTexture = specularTexture;
     auto& inputDiffuseTexture = diffuseTexture;
     {
@@ -349,6 +362,7 @@ void RemoteGPU::createModelBacking(unsigned width, unsigned height, WebModel::Im
     auto gpuProcessConnection = m_gpuConnectionToWebProcess.get();
     MESSAGE_CHECK(gpuProcessConnection);
 
+    standardDynamicRange = !WebKit::Mesh::renderBuffersHaveFloatComponents(standardDynamicRange);
     auto mesh = createModelBackingInternal(width, height, WTF::move(diffuseTexture), WTF::move(specularTexture), gpuProcessConnection->webProcessIdentity(), standardDynamicRange, WTF::move(callback));
     auto remoteMesh = RemoteMesh::create(*m_gpuConnectionToWebProcess.get(), *this, *mesh, objectHeap, protect(*m_streamConnection), identifier, standardDynamicRange);
     objectHeap->addObject(identifier, remoteMesh);
@@ -365,14 +379,14 @@ void RemoteGPU::createModelBacking(unsigned width, unsigned height, WebModel::Im
 
 void RemoteGPU::isValid(WebGPUIdentifier identifier, CompletionHandler<void(bool, bool)>&& completionHandler)
 {
+    // FIXME: should not be used. Figure out if still needed.
     assertIsCurrent(workQueue());
-    RefPtr gpu = static_cast<WebCore::WebGPU::GPU*>(m_backing.get());
-    if (!gpu) {
+    if (!m_backing) {
         completionHandler(false, false);
         return;
     }
 
-    auto result = protect(m_objectHeap)->objectExistsAndValid(*gpu, identifier);
+    auto result = m_objectHeap->objectExistsAndValid(identifier);
     completionHandler(result.valid, result.exists);
 }
 
@@ -380,4 +394,4 @@ void RemoteGPU::isValid(WebGPUIdentifier identifier, CompletionHandler<void(bool
 
 #undef MESSAGE_CHECK
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

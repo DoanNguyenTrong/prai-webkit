@@ -30,11 +30,7 @@
 #include "B3Type.h"
 #include "WasmOps.h"
 
-namespace JSC { namespace Wasm {
-
-AddressType::AddressType(AddressType::Kind addressType) : m_type(addressType) { };
-
-AddressType::AddressType(bool is64Bit) : m_type(is64Bit ? AddressType::I64 : AddressType::I32) { };
+namespace JSC::Wasm {
 
 static constexpr const char* invalidAddressTypeConversion = "Invalid Wasm Type to AddressType conversion";
 
@@ -116,6 +112,6 @@ bool operator!=(const AddressType& lhs, const AddressType& rhs)
     return lhs.m_type != rhs.m_type;
 }
 
-} }
+}
 
 #endif // ENABLE(WEBASSEMBLY)

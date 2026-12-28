@@ -26,6 +26,7 @@
 #pragma once
 
 #include <WebCore/LayerHostingContextIdentifier.h>
+#include <WebCore/NodeIdentifier.h>
 #include <WebCore/PlatformLayerIdentifier.h>
 #include <WebCore/SharedBuffer.h>
 #include <WebCore/TransformationMatrix.h>
@@ -35,6 +36,7 @@
 
 namespace WebCore {
 
+class Document;
 class FloatPoint3D;
 class GraphicsLayer;
 class HTMLModelElement;
@@ -45,8 +47,8 @@ class WEBCORE_EXPORT ModelPlayerClient : public AbstractRefCountedAndCanMakeWeak
 public:
     virtual ~ModelPlayerClient();
 
-    virtual void didFinishLoading(ModelPlayer&) = 0;
-    virtual void didFailLoading(ModelPlayer&, const ResourceError&) = 0;
+    virtual void didFinishLoading(ModelPlayer&, NodeIdentifier) = 0;
+    virtual void didFailLoading(ModelPlayer&, NodeIdentifier, const ResourceError&) = 0;
 #if ENABLE(MODEL_PROCESS)
     virtual void didConvertModelData(ModelPlayer&, Ref<SharedBuffer>&& convertedData, const String& convertedMIMEType) = 0;
 #endif
@@ -58,12 +60,19 @@ public:
     virtual void didUpdate(ModelPlayer&) = 0;
 
 #if ENABLE(MODEL_ELEMENT_ENTITY_TRANSFORM)
-    virtual void didUpdateEntityTransform(ModelPlayer&, const TransformationMatrix&) = 0;
+    virtual void didUpdateEntityTransform(ModelPlayer&, NodeIdentifier, const TransformationMatrix&) = 0;
+#endif
+#if ENABLE(SPATIAL_PORTAL)
+    virtual void didUpdatePortalTransform(ModelPlayer&, const TransformationMatrix&) = 0;
+    virtual bool willRenderPortalFrame(ModelPlayer&);
+    virtual void didUpdateHostedPortalChildren(ModelPlayer&);
+    virtual void didUpdateAnchoredPortalChildTransforms(ModelPlayer&);
 #endif
 #if ENABLE(MODEL_ELEMENT_BOUNDING_BOX)
-    virtual void didUpdateBoundingBox(ModelPlayer&, const FloatPoint3D&, const FloatPoint3D&) = 0;
+    virtual void didUpdateBoundingBox(ModelPlayer&, NodeIdentifier, const FloatPoint3D&, const FloatPoint3D&) = 0;
 #endif
 
+    virtual Document* modelPlayerDocument() const = 0;
     virtual RefPtr<GraphicsLayer> graphicsLayer() const = 0;
 
     virtual bool isVisible() const = 0;

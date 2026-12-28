@@ -31,7 +31,9 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <span>
+#include <wtf/Noncopyable.h>
 #include <wtf/text/CString.h>
 
 #if PLATFORM(COCOA)
@@ -55,19 +57,18 @@ namespace WTF {
 
 class SHA1 {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(SHA1);
+    WTF_MAKE_NONCOPYABLE(SHA1);
 public:
     WTF_EXPORT_PRIVATE SHA1();
+#if !PLATFORM(COCOA) && USE(OPENSSL)
+    WTF_EXPORT_PRIVATE ~SHA1();
+#endif
 
     WTF_EXPORT_PRIVATE void addBytes(std::span<const std::byte>);
 
     void addBytes(std::span<const uint8_t> input)
     {
         addBytes(std::as_bytes(input));
-    }
-
-    void addBytes(const CString& input)
-    {
-        addBytes(std::as_bytes(input.span()));
     }
 
     WTF_EXPORT_PRIVATE void addUTF8Bytes(StringView);
@@ -88,15 +89,20 @@ public:
     WTF_EXPORT_PRIVATE void computeHash(Digest&);
 
     // Get a hex hash from the digest.
-    WTF_EXPORT_PRIVATE static CString hexDigest(const Digest&);
+    WTF_EXPORT_PRIVATE static ASCIICString hexDigest(const Digest&);
 
     // Compute the hex digest directly.
-    WTF_EXPORT_PRIVATE CString computeHexDigest();
+    WTF_EXPORT_PRIVATE ASCIICString computeHexDigest();
 
 private:
 #if PLATFORM(COCOA)
     CC_SHA1_CTX m_context;
 #else
+#if USE(OPENSSL)
+    struct EVPContext;
+    std::unique_ptr<EVPContext> m_context;
+#endif
+
     void finalize();
     void processBlock();
     void reset();

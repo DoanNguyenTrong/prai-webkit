@@ -41,12 +41,16 @@
 #include "JSDOMConvertStrings.h"
 #include "JSDOMFormData.h"
 #include "JSDOMPromiseDeferred.h"
+#include "MIMEType.h"
+#include "PendingStreamState.h"
 #include "ReadableStreamSource.h"
+#include "ReadableStreamToSharedBufferSink.h"
+#include "SharedBuffer.h"
 #include "StreamPipeOptions.h"
 #include "TransformStream.h"
 #include "WritableStream.h"
 #include <JavaScriptCore/ArrayBufferView.h>
-#include <pal/text/TextCodecUTF8.h>
+#include <wtf/Borrow.h>
 #include <wtf/text/MakeString.h>
 
 namespace WebCore {
@@ -56,15 +60,17 @@ FetchBody::~FetchBody() = default;
 ExceptionOr<FetchBody> FetchBody::extract(Init&& value, String& contentType)
 {
     return WTF::switchOn(WTF::move(value),
-        [&](Ref<Blob>&& blob) -> ExceptionOr<FetchBody> {
+        [&](Ref<Blob>&& blobMoveIn) -> ExceptionOr<FetchBody> {
+            Ref blob = WTF::move(blobMoveIn);
             if (!blob->type().isEmpty())
                 contentType = blob->type();
             return FetchBody(WTF::move(blob));
         },
-        [&](Ref<DOMFormData>&& domFormData) -> ExceptionOr<FetchBody> {
+        [&](Ref<DOMFormData>&& domFormDataMoveIn) -> ExceptionOr<FetchBody> {
+            Ref domFormData = WTF::move(domFormDataMoveIn);
             auto formData = FormData::createMultiPart(domFormData.get());
             contentType = makeString("multipart/form-data; boundary="_s, formData->boundary());
-            return FetchBody(WTF::move(formData));
+            return FetchBody(WTF::move(formData), WTF::move(domFormData));
         },
         [&](Ref<URLSearchParams>&& params) -> ExceptionOr<FetchBody> {
             contentType = HTTPHeaderValues::formURLEncodedContentType();
@@ -76,7 +82,8 @@ ExceptionOr<FetchBody> FetchBody::extract(Init&& value, String& contentType)
         [&](Ref<ArrayBufferView>&& buffer) -> ExceptionOr<FetchBody> {
             return FetchBody(WTF::move(buffer));
         },
-        [&](Ref<ReadableStream>&& stream) -> ExceptionOr<FetchBody> {
+        [&](Ref<ReadableStream>&& streamMoveIn) -> ExceptionOr<FetchBody> {
+            Ref stream = WTF::move(streamMoveIn);
             if (stream->isDisturbed())
                 return Exception { ExceptionCode::TypeError, "Input body is disturbed."_s };
             if (stream->isLocked())
@@ -91,8 +98,9 @@ ExceptionOr<FetchBody> FetchBody::extract(Init&& value, String& contentType)
     );
 }
 
-std::optional<FetchBody> FetchBody::fromFormData(ScriptExecutionContext& context, Ref<FormData>&& formData)
+std::optional<FetchBody> FetchBody::fromFormData(ScriptExecutionContext& context, Ref<FormData>&& formDataMoveIn)
 {
+    Ref formData = WTF::move(formDataMoveIn);
     ASSERT(!formData->isEmpty());
 
     if (auto buffer = formData->asSharedBuffer()) {
@@ -139,8 +147,9 @@ void FetchBody::json(FetchBodyOwner& owner, Ref<DeferredPromise>&& promise)
     consume(owner, WTF::move(promise));
 }
 
-void FetchBody::text(FetchBodyOwner& owner, Ref<DeferredPromise>&& promise)
+void FetchBody::text(FetchBodyOwner& owner, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (isText()) {
         promise->resolve<IDLDOMString>(textBody());
         return;
@@ -189,7 +198,7 @@ void FetchBody::consume(FetchBodyOwner& owner, Ref<DeferredPromise>&& promise)
         return;
     }
 
-    protect(consumer())->resolve(WTF::move(promise), owner.contentType(), &owner, m_readableStream.get());
+    protect(consumer())->resolve(WTF::move(promise), owner.mimeType(), &owner, protect(m_readableStream).get());
 }
 
 void FetchBody::consumeAsStream(FetchBodyOwner& owner, FetchBodySource& source)
@@ -200,11 +209,11 @@ void FetchBody::consumeAsStream(FetchBodyOwner& owner, FetchBodySource& source)
     else if (isArrayBufferView())
         closeStream = source.enqueue(ArrayBuffer::tryCreate(protect(arrayBufferViewBody())->span()));
     else if (isText()) {
-        auto data = PAL::TextCodecUTF8::encodeUTF8(textBody());
-        closeStream = source.enqueue(ArrayBuffer::tryCreate(data));
+        auto data = utf8Bytes(textBody());
+        closeStream = source.enqueue(ArrayBuffer::tryCreate(borrow(data)->span()));
     } else if (isURLSearchParams()) {
-        auto data = PAL::TextCodecUTF8::encodeUTF8(protect(urlSearchParamsBody())->toString());
-        closeStream = source.enqueue(ArrayBuffer::tryCreate(data));
+        auto data = utf8Bytes(protect(urlSearchParamsBody())->toString());
+        closeStream = source.enqueue(ArrayBuffer::tryCreate(borrow(data)->span()));
     } else if (isBlob())
         owner.loadBlob(protect(blobBody()).get(), nullptr);
     else if (isFormData())
@@ -220,20 +229,20 @@ void FetchBody::consumeAsStream(FetchBodyOwner& owner, FetchBodySource& source)
 
 void FetchBody::consumeArrayBuffer(FetchBodyOwner& owner, Ref<DeferredPromise>&& promise)
 {
-    protect(consumer())->resolveWithData(WTF::move(promise), owner.contentType(), protect(arrayBufferBody())->span());
+    protect(consumer())->resolveWithData(WTF::move(promise), owner.mimeType(), protect(arrayBufferBody())->span());
     m_data = nullptr;
 }
 
 void FetchBody::consumeArrayBufferView(FetchBodyOwner& owner, Ref<DeferredPromise>&& promise)
 {
-    protect(consumer())->resolveWithData(WTF::move(promise), owner.contentType(), protect(arrayBufferViewBody())->span());
+    protect(consumer())->resolveWithData(WTF::move(promise), owner.mimeType(), protect(arrayBufferViewBody())->span());
     m_data = nullptr;
 }
 
 void FetchBody::consumeText(FetchBodyOwner& owner, Ref<DeferredPromise>&& promise, const String& text)
 {
-    auto data = PAL::TextCodecUTF8::encodeUTF8(text);
-    protect(consumer())->resolveWithData(WTF::move(promise), owner.contentType(), data.span());
+    auto data = utf8Bytes(text);
+    protect(consumer())->resolveWithData(WTF::move(promise), owner.mimeType(), borrow(data)->span());
     m_data = nullptr;
 }
 
@@ -248,7 +257,7 @@ void FetchBody::consumeBlob(FetchBodyOwner& owner, Ref<DeferredPromise>&& promis
 
 void FetchBody::consumeFormData(FetchBodyOwner& owner, Ref<DeferredPromise>&& promise)
 {
-    protect(consumer())->resolveWithFormData(WTF::move(promise), owner.contentType(), protect(formDataBody()).get(), protect(owner.scriptExecutionContext()).get());
+    protect(consumer())->resolveWithFormData(WTF::move(promise), owner.mimeType(), protect(formDataBody()).get(), protect(owner.scriptExecutionContext()).get());
     m_data = nullptr;
 }
 
@@ -257,17 +266,17 @@ void FetchBody::loadingFailed(const Exception& exception)
     protect(consumer())->loadingFailed(exception);
 }
 
-void FetchBody::loadingSucceeded(const String& contentType)
+void FetchBody::loadingSucceeded(const std::optional<MIMEType>& mimeType)
 {
-    protect(consumer())->loadingSucceeded(contentType);
+    protect(consumer())->loadingSucceeded(mimeType);
 }
 
 RefPtr<FormData> FetchBody::bodyAsFormData() const
 {
     if (isText())
-        return FormData::create(PAL::TextCodecUTF8::encodeUTF8(textBody()));
+        return FormData::create(utf8Bytes(textBody()));
     if (isURLSearchParams())
-        return FormData::create(PAL::TextCodecUTF8::encodeUTF8(protect(urlSearchParamsBody())->toString()));
+        return FormData::create(utf8Bytes(protect(urlSearchParamsBody())->toString()));
     if (isBlob()) {
         auto body = FormData::create();
         body->appendBlob(blobBody().url());
@@ -281,9 +290,62 @@ RefPtr<FormData> FetchBody::bodyAsFormData() const
         return &const_cast<FormData&>(formDataBody());
     if (RefPtr data = protect(const_cast<FetchBody*>(this)->consumer())->data())
         return FormData::create(data->makeContiguous()->span());
+    if (isReadableStream()) {
+        ASSERT(m_pendingStreamState);
+        Ref formData = FormData::create(PendingStreamIdentifier::generate(), protect(m_pendingStreamState));
+        return formData;
+    }
 
     ASSERT_NOT_REACHED();
     return nullptr;
+}
+
+Ref<ReadableStreamToSharedBufferSink> FetchBody::startPendingStreamUpload(ScriptExecutionContext& context)
+{
+    ASSERT(isReadableStream());
+    ASSERT(!m_pendingStreamState);
+
+    Ref state = PendingStreamState::create();
+    m_pendingStreamState = state.copyRef();
+
+    static constexpr size_t desiredBufferingSize = 64 * 1024;
+    Ref sink = ReadableStreamToSharedBufferSink::create([state](auto&& result) mutable {
+        WTF::switchOn(result,
+            [&](std::nullptr_t) { state->endStream(); },
+            [&](std::span<const uint8_t> chunk) { state->appendData(SharedBuffer::create(chunk)); },
+            [&](JSC::JSValue) { state->errorStream(-1); },
+            [&](Exception&) { state->errorStream(-1); }
+        );
+    }, desiredBufferingSize);
+
+    state->setQueueDrainedHandler([weakSink = WeakPtr { sink.get() }, identifier = context.identifier()] {
+        ScriptExecutionContext::postTaskTo(identifier, [weakSink](auto&) {
+            if (RefPtr sink = weakSink)
+                sink->resumeReading();
+        });
+    });
+    state->setCancelCallback([weakSink = WeakPtr { sink }, contextIdentifier = context.identifier()] {
+        ScriptExecutionContext::postTaskTo(contextIdentifier, [weakSink](auto& context) {
+            auto* globalObject = downcast<JSDOMGlobalObject>(context.globalObject());
+            if (!globalObject)
+                return;
+
+            if (RefPtr sink = weakSink) {
+                JSC::JSLockHolder lock(globalObject->vm());
+                // FIXME: Provide a meaningful reason.
+                sink->cancel(*globalObject, JSC::jsUndefined());
+            }
+        });
+    });
+
+    sink->pipeFrom(protect(readableStreamBody()));
+    return sink;
+}
+
+void FetchBody::cancelReadableStream()
+{
+    if (m_consumer)
+        protect(m_consumer)->cancelReadableStream();
 }
 
 void FetchBody::convertReadableStreamToArrayBuffer(FetchBodyOwner& owner, CompletionHandler<void(std::optional<Exception>&&)>&& completionHandler)
@@ -329,9 +391,9 @@ FetchBody::TakenData FetchBody::take()
         return formDataBody();
 
     if (isText())
-        return SharedBuffer::create(PAL::TextCodecUTF8::encodeUTF8(textBody()));
+        return SharedBuffer::create(utf8Bytes(textBody()));
     if (isURLSearchParams())
-        return SharedBuffer::create(PAL::TextCodecUTF8::encodeUTF8(protect(urlSearchParamsBody())->toString()));
+        return SharedBuffer::create(utf8Bytes(protect(urlSearchParamsBody())->toString()));
 
     if (isArrayBuffer())
         return SharedBuffer::create(protect(arrayBufferBody())->span());
@@ -350,7 +412,9 @@ FetchBodyConsumer& FetchBody::consumer()
 
 FetchBody FetchBody::clone(JSDOMGlobalObject& globalObject)
 {
-    FetchBody clone(protect(consumer())->clone());
+    ASSERT(!isFormData() || !protect(formDataBody())->isPendingStream());
+
+    FetchBody clone(protect(consumer())->clone(), RefPtr { m_formDataSource });
 
     if (isArrayBuffer())
         clone.m_data = protect(arrayBufferBody());
@@ -369,10 +433,10 @@ FetchBody FetchBody::clone(JSDOMGlobalObject& globalObject)
         ASSERT(!clones.hasException());
         if (!clones.hasException()) {
             auto pair = clones.releaseReturnValue();
-            m_data = pair[0];
-            m_readableStream = WTF::move(pair[0]);
-            clone.m_data = pair[1];
-            clone.m_readableStream = WTF::move(pair[1]);
+            m_data = borrow(pair)[0];
+            m_readableStream = WTF::move(borrow(pair)[0]);
+            clone.m_data = borrow(pair)[1];
+            clone.m_readableStream = WTF::move(borrow(pair)[1]);
         }
     }
     return clone;
@@ -384,6 +448,7 @@ FetchBody FetchBody::createProxy(JSDOMGlobalObject& globalObject)
 
     proxy.m_consumer = std::exchange(m_consumer, { });
     proxy.m_data = std::exchange(m_data, { });
+    proxy.m_formDataSource = std::exchange(m_formDataSource, { });
 
     if (!proxy.isReadableStream())
         return proxy;

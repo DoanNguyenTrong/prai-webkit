@@ -31,7 +31,7 @@
 #include "B3Width.h"
 #include "WasmCallingConvention.h"
 
-namespace JSC { namespace B3 {
+namespace JSC::B3 {
 
 class Value;
 
@@ -69,22 +69,11 @@ public:
     }
 
 #if ENABLE(WEBASSEMBLY)
-#if USE(JSVALUE32_64)
-    ConstrainedValue(Value* value, const Wasm::ArgumentLocation& loc)
-        : m_value(value)
-    {
-        if (loc.location.isGPR() && loc.usedWidth == Width32)
-            m_rep = B3::ValueRep(loc.location.jsr().payloadGPR());
-        else
-            m_rep = B3::ValueRep(loc.location);
-    }
-#else
     ConstrainedValue(Value* value, const Wasm::ArgumentLocation& loc)
         : m_value(value)
         , m_rep(loc.location)
     {
     }
-#endif // USE(JSVALUE32_64)
 #endif // ENABLE(WEBASSEMBLY)
 
     explicit operator bool() const { return m_value || m_rep; }
@@ -99,6 +88,6 @@ private:
     ValueRep m_rep;
 };
 
-} } // namespace JSC::B3
+} // namespace JSC::B3
 
 #endif // ENABLE(B3_JIT)

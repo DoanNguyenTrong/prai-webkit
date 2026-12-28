@@ -45,6 +45,7 @@
 #include <wtf/Atomics.h>
 #include <wtf/Condition.h>
 #include <wtf/DataMutex.h>
+#include <wtf/Deque.h>
 #include <wtf/Forward.h>
 #include <wtf/Lock.h>
 #include <wtf/LoggerHelper.h>
@@ -105,8 +106,6 @@ class InbandMetadataTextTrackPrivateGStreamer;
 class InbandTextTrackPrivateGStreamer;
 class VideoTrackPrivateGStreamer;
 
-enum class TextureMapperFlags : uint16_t;
-
 void registerWebKitGStreamerElements();
 
 // Use eager initialization for the WeakPtrFactory since we construct WeakPtrs on another thread.
@@ -148,6 +147,7 @@ public:
     void pause() override;
     bool paused() const final;
     bool ended() const final;
+    void setBufferingPolicy(MediaPlayer::BufferingPolicy) override;
     Ref<MediaTimePromise> seekToTarget(const SeekTarget&) override;
     void setRate(float) override;
     double rate() const final;
@@ -176,7 +176,7 @@ public:
     AudioSourceProvider* audioSourceProvider() final;
 #endif
     void paint(GraphicsContext&, const FloatRect&) final;
-    DestinationColorSpace colorSpace() final;
+    ColorSpace colorSpace() final;
     bool supportsFullscreen() const final;
     MediaPlayer::MovieLoadType movieLoadType() const final;
 
@@ -191,8 +191,10 @@ public:
     GstElement* pipeline() const { return m_pipeline.get(); }
 
 #if USE(COORDINATED_GRAPHICS)
-    PlatformLayer* NODELETE platformLayer() const override;
+    NODELETE PlatformLayer* platformLayer() override { return nullptr; }
     bool supportsAcceleratedRendering() const override { return true; }
+    void setPlatformLayerBufferProxy(Ref<CoordinatedPlatformLayerBufferProxy>&&) override;
+    RefPtr<CoordinatedPlatformLayerBufferProxy> platformLayerBufferProxy() const override;
 #endif
 
 #if ENABLE(ENCRYPTED_MEDIA)
@@ -305,15 +307,40 @@ protected:
     };
     ChangePipelineStateResult changePipelineState(GstState);
 
+    struct VideoSinkStats {
+    public:
+        // This second videoSink reference is used to ensure access to a valid videoSink from any
+        // thread for statistics computing purposes. All the videoSink assignments happen on the
+        // main thread.
+        GRefPtr<GstElement> videoSink;
+        bool isProbeInstalled { false };
+        gulong videoSinkStatsProbeId { 0 };
+
+        // Used to avoid resetting during the mediaplayer load() that happens after restoring the
+        // player from suspend. The rest of the load() calls must reset the stats, as per the
+        // Media playback quality support spec.
+        bool isResetAllowed { true };
+
+        // Cached 3-state condition.
+        std::optional<bool> supportsLifetimeStats;
+
+        uint64_t totalDecodedVideoFrames { 0 };
+        uint64_t decodedVideoFrames { 0 };
+        uint64_t totalDroppedVideoFrames { 0 };
+        uint64_t droppedVideoFrames { 0 };
+    };
+
     static bool isAvailable();
 
     virtual void durationChanged();
     virtual void sourceSetup(GstElement*);
     virtual void updatePlaybackRate();
 
+    enum class IsInitialBuffer : bool { No, Yes };
+
     bool isHolePunchRenderingEnabled() const;
     GstElement* createHolePunchVideoSink();
-    void pushNextHolePunchBuffer();
+    void pushNextHolePunchBuffer(IsInitialBuffer = IsInitialBuffer::No);
     bool shouldIgnoreIntrinsicSize() final;
 
 #if USE(GSTREAMER_GL)
@@ -321,7 +348,8 @@ protected:
 #endif
 
 #if USE(COORDINATED_GRAPHICS)
-    void pushTextureToCompositor(bool isDuplicateSample);
+    enum class IsDuplicateSample : bool { No, Yes };
+    void pushTextureToCompositor(IsDuplicateSample, IsInitialBuffer = IsInitialBuffer::No);
 #endif
 
     GstElement* videoSink() const { return m_videoSink.get(); }
@@ -344,19 +372,16 @@ protected:
     void ensureAudioSourceProvider();
     virtual void checkPlayingConsistency();
 
-    virtual bool doSeek(const SeekTarget&, float rate, bool isAsync = false, bool isSegment = false);
+    virtual bool doSeek(const SeekTarget&, float rate, bool isSegment = false);
     void invalidateCachedPosition() const;
-    bool prepareSeek(const SeekTarget&);
+    enum class IsResumingDataFlow : bool { No, Yes };
+    bool prepareSeek(const SeekTarget&, IsResumingDataFlow = IsResumingDataFlow::No);
 
     static void sourceSetupCallback(MediaPlayerPrivateGStreamer*, GstElement*);
 
     void timeChanged();
     void loadingFailed(MediaPlayer::NetworkState, MediaPlayer::ReadyState = MediaPlayer::ReadyState::HaveNothing, bool forceNotifications = false);
     void loadStateChanged();
-
-#if USE(TEXTURE_MAPPER)
-    void updateTextureMapperFlags();
-#endif
 
     void setCachedPosition(const MediaTime&) const;
 
@@ -365,9 +390,22 @@ protected:
 
     virtual void didEnd();
     void tearDown(bool clearMediaPlayer);
+    virtual void willSetPipelineToNull() { }
+
+    // Data flow suspension, driven by setBufferingPolicy(). When the policy becomes purgeable, the pipeline
+    // is flushed and its data flow stopped, as soon as the client has paused it, it has prerolled and no
+    // seek is in flight. Data flow is resumed with a flushing seek when the policy goes back to non-purgeable
+    // (e.g. before play()) or when the client seeks.
+    enum class RestorePosition : bool { No, Yes };
+    void suspendDataFlowIfNeeded();
+    bool isPipelineReadyForDataFlowSuspension() const;
+    virtual bool canSuspendDataFlow() const;
+    virtual void suspendDataFlow();
+    // RestorePosition::No is only for seekToTarget(), where the seek requested by the client restores the position.
+    virtual void resumeDataFlow(RestorePosition);
 
     URL m_url;
-    Ref<MainThreadNotifier<MainThreadNotification>> m_notifier;
+    const Ref<MainThreadNotifier<MainThreadNotification>> m_notifier;
     ThreadSafeWeakPtr<MediaPlayer> m_player;
     String m_referrer;
     mutable MediaTime m_cachedPosition;
@@ -381,6 +419,17 @@ protected:
     mutable std::optional<bool> m_isLiveStream;
 
     bool isSeamlessSeekingEnabled() const;
+    void primeInitialSegmentSeek();
+    void queueLoopIteration();
+    void handleSegmentDone();
+    void handleSinkEvent(GstEvent*);
+    void segmentReachedSink(uint32_t seqnum, GstClockTime runningTime);
+    std::optional<GstClockTime> loopWrapClockTime() const;
+    bool isLoopWrapDue() const;
+    void scheduleLoopWrap();
+    void unscheduleLoopWrap();
+    void cancelLoopIteration();
+    void installAudioSinkLoopProbe();
     bool m_isSegmentSeekAllowed { true };
 
     // Must reflect whether the last successfull call to gst_element_set_state() was for PLAYING.
@@ -407,7 +456,14 @@ protected:
     bool m_isSeeking { false };
     std::optional<MediaTimePromise::AutoRejectProducer> m_seekPromise;
     bool m_isSeekPending { false };
-    bool m_isLoopRestartSeekPending { false };
+    Vector<uint32_t> m_queuedLoopIterationSeqnums;
+    bool m_isLoopIterationDeferred { false };
+    Deque<GstClockTime> m_loopWrapRunningTimes;
+    GRefPtr<GstClockEntry> m_loopWrapClockId;
+    GstClockTime m_loopWrapLatency { 0 };
+    RefPtr<PadProbeHandle<MediaPlayerPrivateGStreamer>> m_audioSinkLoopProbe;
+    bool m_isReportingLoopWrap { false };
+    bool m_isInitialPrimingSeekPending { false };
     SeekTarget m_seekTarget;
     GRefPtr<GstElement> m_source { nullptr };
     bool m_areVolumeAndMuteInitialized { false };
@@ -415,11 +471,10 @@ protected:
     // Reflects whether the pipeline was suspended due to the HTMLMediaElement being both muted and invisible in the viewport.
     bool isSuspended() const { return m_isSuspended; };
 
-#if USE(TEXTURE_MAPPER)
-    OptionSet<TextureMapperFlags> m_textureMapperFlags;
-#endif
-
     GRefPtr<GstElement> m_audioSink;
+    // If m_videoSink is changed, change also the videoSink reference in m_videoSinkStatsDataMutex.
+    // This is important to prevent access to a stale or cleared m_videoSink from a non-main thread
+    // in updateVideoSinkStatistics(), while m_videoSink is being cleared from the main thread.
     GRefPtr<GstElement> m_videoSink;
     GRefPtr<GstElement> m_pipeline;
     IntSize m_size;
@@ -441,6 +496,8 @@ protected:
 
     ImageOrientation m_videoSourceOrientation;
 
+    DataMutex<VideoSinkStats> m_videoSinkStatsDataMutex;
+
 #if ENABLE(ENCRYPTED_MEDIA)
     Lock m_cdmAttachmentLock;
     Condition m_cdmAttachmentCondition;
@@ -454,6 +511,9 @@ protected:
 
     std::optional<GstVideoDecoderPlatform> m_videoDecoderPlatform;
 
+    bool m_dataFlowSuspended { false };
+    MediaTime m_dataFlowSuspendedCurrentTime { MediaTime::invalidTime() };
+
     TrackIDHashMap<Ref<AudioTrackPrivateGStreamer>> m_audioTracks;
     TrackIDHashMap<Ref<VideoTrackPrivateGStreamer>> m_videoTracks;
     TrackIDHashMap<Ref<InbandTextTrackPrivateGStreamer>> m_textTracks;
@@ -464,13 +524,8 @@ protected:
 
     String errorMessage() const override { return m_errorMessage; }
 
-    void incrementDecodedVideoFramesCount() { m_decodedVideoFrames++; }
-    uint64_t decodedVideoFramesCount() const { return m_decodedVideoFrames; }
-
     bool updateVideoSinkStatistics();
-
-    uint64_t m_framesReceived { 0 };
-    uint64_t m_decodedKeyFrames { 0 };
+    void resetVideoSinkStatistics();
 
 private:
     class TaskAtMediaTimeScheduler {
@@ -512,9 +567,13 @@ private:
 
     ImageOrientation getVideoOrientation(const GstTagList*);
 
+    void maybeNotifyClientOfReadyAndNetworkChanges(MediaPlayerEnums::NetworkState, MediaPlayerEnums::ReadyState);
+
     GstElement* createVideoSink();
     GstElement* createAudioSink();
     GstElement* audioSink() const { return m_audioSink.get(); }
+    void installVideoSinkStatsProbe(const GRefPtr<GstElement>& videoSink);
+    void uninstallVideoSinkStatsProbe();
 
     friend class MediaPlayerFactoryGStreamer;
     static void getSupportedTypes(HashSet<String>&);
@@ -570,7 +629,9 @@ private:
     void setPlaybinURL(const URL& urlString);
 
     void updateTracks(const GRefPtr<GstObject>& collectionOwner, const GRefPtr<GstStreamCollection>&);
-    void updateVideoSizeAndOrientationFromCaps(const GstCaps*);
+    bool updateVideoSizeAndOrientationFromCaps(GstCaps*);
+    bool updateVideoSizeAndOrientationFromCapsAndTags(const GRefPtr<GstCaps>&, const GRefPtr<GstTagList>&);
+    bool updateVideoSizeAndOrientationFromStream(GstStream*);
     bool hasFirstVideoSampleReachedSink() const;
 
 #if ENABLE(ENCRYPTED_MEDIA)
@@ -651,7 +712,7 @@ private:
     std::optional<TrackID> m_requestedTextStreamId;
 
 #if ENABLE(WEB_AUDIO)
-    RefPtr<AudioSourceProviderGStreamer> m_audioSourceProvider;
+    const RefPtr<AudioSourceProviderGStreamer> m_audioSourceProvider;
 #endif
     GRefPtr<GstElement> m_downloadBuffer;
 
@@ -661,22 +722,10 @@ private:
     uint64_t m_networkReadPosition { 0 };
     mutable uint64_t m_readPositionAtLastDidLoadingProgress { 0 };
 
-    uint64_t m_totalVideoFrames { 0 };
-    uint64_t m_droppedVideoFrames { 0 };
-    uint64_t m_decodedVideoFrames { 0 };
-    double m_averageFrameRate { 0 };
-
-    // https://www.w3.org/TR/webrtc-stats/#dom-rtcinboundrtpstreamstats-totaldecodetime
-    MediaTime m_totalVideoDecodeTime { MediaTime::zeroTime() };
-
     DataMutex<TaskAtMediaTimeScheduler> m_TaskAtMediaTimeSchedulerDataMutex;
 
 private:
     std::optional<VideoFrameMetadata> videoFrameMetadata() final;
-#if ENABLE(MEDIA_STREAM)
-    std::pair<String, GRefPtr<GstDevice>> resolveAudioOutputDevice(const String& deviceId);
-#endif
-    bool applyAudioSinkDevice(GstElement* audioSink, const GRefPtr<GstDevice>&, const String& deviceId);
 
     uint64_t m_sampleCount { 0 };
     uint64_t m_lastVideoFrameMetadataSampleCount { 0 };
@@ -704,7 +753,6 @@ private:
     // Specific to MediaStream playback.
     MediaTime m_startTime;
     std::optional<MediaTime> m_pausedTime;
-    String m_videoDecoderName;
 
     void setupCodecProbe(GstElement*);
     Lock m_decoderConfigurationLock;
@@ -712,23 +760,34 @@ private:
     Lock m_codecsLock;
     TrackIDHashMap<String> m_codecs WTF_GUARDED_BY_LOCK(m_codecsLock);
 
-    Ref<PlatformMediaResourceLoader> m_loader;
+    const Ref<PlatformMediaResourceLoader> m_loader;
 
-    RefPtr<GStreamerQuirksManager> m_quirksManagerForTesting;
+    const RefPtr<GStreamerQuirksManager> m_quirksManagerForTesting;
     HashMap<const GStreamerQuirk*, std::unique_ptr<GStreamerQuirkBase::GStreamerQuirkState>> m_quirkStates;
 
     std::optional<VideoFrameGStreamer::Info> m_videoInfo WTF_GUARDED_BY_LOCK(m_sampleMutex);
-    RefPtr<PadProbeHandle<MediaPlayerPrivateGStreamer>> m_videoFrameInputProbe WTF_GUARDED_BY_LOCK(m_decoderConfigurationLock);
-    RefPtr<PadProbeHandle<MediaPlayerPrivateGStreamer>> m_videoFrameOutputProbe WTF_GUARDED_BY_LOCK(m_decoderConfigurationLock);
 
     bool m_volumeLocked { false };
 
     void determineContainerTypeFromCaps(const GstCaps*);
     enum ContainerType {
         Ogg,
+        WebM,
         Other
     };
     ContainerType m_containerType { ContainerType::Other };
+
+    GRefPtr<GstElement> m_urisourceBin;
+
+    void resetDataFlowSuspension();
+
+    MediaPlayer::BufferingPolicy m_bufferingPolicy { MediaPlayer::BufferingPolicy::Default };
+    bool m_isDataFlowSuspensionPending { false };
+    // Whether the client paused this player (pause()) or never started it, as opposed to playback paused
+    // for buffering or a zero rate. m_isPaused doesn't track this in this class (see its FIXME).
+    bool m_isPausedByClient { true };
+    // The source that got FLUSH_START when suspending the data flow.
+    GRefPtr<GstElement> m_dataFlowSuspendedSource;
 };
 
 } // namespace WebCore

@@ -29,6 +29,7 @@
 
 #import "Logging.h"
 #import "WKFoundation.h"
+#import "WebKitSharedExportMacros.h"
 
 #import <type_traits>
 #import <wtf/Forward.h>
@@ -103,7 +104,7 @@ using WebKit::wrapper;
 
 @end
 
-@interface WKObject : NSProxy <WKObject>
+WEBKIT_SHARED_EXPORT @interface WKObject : NSProxy <WKObject>
 
 - (NSObject *)_web_createTarget NS_RETURNS_RETAINED;
 
@@ -139,7 +140,7 @@ WK_OBJECT_DEALLOC_ON_MAIN_THREAD(objcClass); \
 \
 - (void)dealloc \
 { \
-    ASSERT(isMainRunLoop()); \
+    ASSERT_WITH_SECURITY_IMPLICATION(isMainRunLoop()); \
     SUPPRESS_UNCOUNTED_ARG storageVar->~implClass(); \
 } \
 \
@@ -153,7 +154,7 @@ using __thisIsHereToForceASemicolonAfterThisMacro UNUSED_TYPE_ALIAS = int
 #define WK_OBJECT_DEALLOC_IMPL_ON_MAIN_THREAD(objcClass, implClass, storageVar) \
 - (void)dealloc \
 { \
-    ASSERT(isMainRunLoop()); \
+    ASSERT_WITH_SECURITY_IMPLICATION(isMainRunLoop()); \
     storageVar->~implClass(); \
 } \
 \

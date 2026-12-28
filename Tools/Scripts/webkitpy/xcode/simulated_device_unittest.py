@@ -21,15 +21,23 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import json
+import plistlib
+import re
 import unittest
+from unittest import mock
 
 from webkitcorepy import Version
 
 from webkitpy.common.system.executive_mock import MockExecutive2
+from webkitpy.common.system.filesystem import FileSystem
 from webkitpy.common.system.filesystem_mock import MockFileSystem
 from webkitpy.common.system.systemhost_mock import MockSystemHost
+from webkitpy.common.webkit_finder import WebKitFinder
+from webkitpy.port.device import Device
 from webkitpy.xcode.device_type import DeviceType
+from webkitpy.xcode import simulated_device, simulator_daemons
 from webkitpy.xcode.simulated_device import DeviceRequest, SimulatedDeviceManager, SimulatedDevice
+from webkitpy.xcode.simulator_daemons import disabled_launchd_jobs, quiet_logging_preferences
 
 simctl_json_output = """{
  "devicetypes" : [
@@ -519,7 +527,7 @@ class SimulatedDeviceTest(unittest.TestCase):
         SimulatedDeviceManager.AVAILABLE_DEVICES = []
         SimulatedDeviceManager.INITIALIZED_DEVICES = None
         SimulatedDeviceManager._device_identifier_to_name = {}
-        SimulatedDeviceManager._managing_simulator_app = False
+        SimulatedDeviceManager._managed_simulator_ui_process = None
 
     def tearDown(self):
         SimulatedDeviceTest.reset_simulated_device_manager()
@@ -606,7 +614,7 @@ class SimulatedDeviceTest(unittest.TestCase):
         host = SimulatedDeviceTest.mock_host_for_simctl()
         SimulatedDeviceManager.available_devices(host)
 
-        SimulatedDeviceManager.initialize_devices(DeviceRequest(DeviceType.from_string('iPhone', Version(11))), host=host)
+        SimulatedDeviceManager.initialize_devices(DeviceRequest(DeviceType.from_string('iPhone', Version(11))), host=host, simulator_ui=False)
 
         self.assertEqual(1, len(SimulatedDeviceManager.INITIALIZED_DEVICES))
         self.assertEqual('34FB476C-6FA0-43C8-8945-1BD7A4EBF0DE', SimulatedDeviceManager.INITIALIZED_DEVICES[0].udid)
@@ -616,12 +624,43 @@ class SimulatedDeviceTest(unittest.TestCase):
         SimulatedDeviceManager.tear_down(host)
         self.assertIsNone(SimulatedDeviceManager.INITIALIZED_DEVICES)
 
+    def test_simulator_ui_is_launched_with_every_device_in_use(self):
+        SimulatedDeviceTest.reset_simulated_device_manager()
+        host = SimulatedDeviceTest.mock_host_for_simctl()
+        SimulatedDeviceManager.available_devices(host)
+
+        with mock.patch.object(SimulatedDeviceManager, '_launch_simulator_ui') as launch_simulator_ui:
+            SimulatedDeviceManager.initialize_devices(DeviceRequest(DeviceType.from_string('iPhone', Version(11))), host=host)
+
+        launch_simulator_ui.assert_called_once_with(host, ['34FB476C-6FA0-43C8-8945-1BD7A4EBF0DE'])
+        SimulatedDeviceManager.tear_down(host)
+
+    def _initialize_a_new_device(self, simulator_ui):
+        SimulatedDeviceTest.reset_simulated_device_manager()
+        host = SimulatedDeviceTest.mock_host_for_simctl()
+        SimulatedDeviceManager.available_devices(host)
+        calls = mock.Mock()
+        device = mock.Mock(udid='NEW-UDID')
+        with mock.patch.object(SimulatedDeviceManager, '_stop_simulator_ui_to_relaunch', calls.stop), \
+                mock.patch.object(SimulatedDeviceManager, '_create_or_find_device_for_request', return_value=device), \
+                mock.patch.object(SimulatedDeviceManager, '_boot_device', calls.boot), \
+                mock.patch.object(SimulatedDeviceManager, '_launch_simulator_ui', calls.launch):
+            SimulatedDeviceManager.initialize_devices(DeviceRequest(DeviceType.from_string('iPad', Version(11))), host=host, simulator_ui=simulator_ui)
+        SimulatedDeviceManager.tear_down(host)
+        return [call[0] for call in calls.mock_calls]
+
+    def test_simulator_ui_is_stopped_before_a_device_boots(self):
+        self.assertEqual(['stop', 'boot', 'launch'], self._initialize_a_new_device(simulator_ui=True))
+
+    def test_simulator_ui_is_not_stopped_when_running_without_one(self):
+        self.assertEqual(['boot'], self._initialize_a_new_device(simulator_ui=False))
+
     def test_lower_case_device_type(self):
         SimulatedDeviceTest.reset_simulated_device_manager()
         host = SimulatedDeviceTest.mock_host_for_simctl()
         SimulatedDeviceManager.available_devices(host)
 
-        SimulatedDeviceManager.initialize_devices(DeviceRequest(DeviceType.from_string('iphone 5s', Version(11))), host=host)
+        SimulatedDeviceManager.initialize_devices(DeviceRequest(DeviceType.from_string('iphone 5s', Version(11))), host=host, simulator_ui=False)
 
         self.assertEqual(1, len(SimulatedDeviceManager.INITIALIZED_DEVICES))
         self.assertEqual('34FB476C-6FA0-43C8-8945-1BD7A4EBF0DE', SimulatedDeviceManager.INITIALIZED_DEVICES[0].udid)
@@ -655,3 +694,379 @@ class SimulatedDeviceTest(unittest.TestCase):
 
         for device in devices:
             self.assertEqual(SimulatedDevice.DeviceState.SHUT_DOWN, device.state(force_update=True))
+
+
+class LaunchAppTest(unittest.TestCase):
+
+    class RecordingExecutive(MockExecutive2):
+        def run_command(self, args, env=None, **kwargs):
+            self.env = env
+            return '{}: {}\n'.format(args[4], 1234)
+
+        def check_running_pid(self, pid):
+            return True
+
+    def test_simctl_child_variable_wins(self):
+        executive = self.RecordingExecutive()
+        device = SimulatedDevice('iPhone 12', 'UDID-1', MockSystemHost(executive=executive), DeviceType.from_string('iPhone 12', Version(15)), '19A1', '/runtime')
+        self.assertEqual(1234, device.launch_app('com.apple.test', [], env={'SIMCTL_CHILD_TSAN_OPTIONS': 'halt_on_error=1', 'TSAN_OPTIONS': 'suppressions=/a.txt', 'FOO': 'bar'}))
+        self.assertEqual({'SIMCTL_CHILD_TSAN_OPTIONS': 'halt_on_error=1', 'SIMCTL_CHILD_FOO': 'bar'}, executive.env)
+
+
+class LaunchdConfigurationBeforeBootTest(unittest.TestCase):
+    """Configuration a device needs launchd to have is written before it boots, so it applies to the boot itself.
+    webkitpy defines the configuration; ports add to it through apple_additions."""
+
+    class FakeDevice(object):
+        udid = 'UDID-1'
+
+        def __init__(self, configuration):
+            self.platform_device = self
+            self.launchd_configuration = configuration
+
+    def _write(self, configuration, files=None):
+        host = MockSystemHost(filesystem=MockFileSystem(files=files or {}))
+        SimulatedDeviceManager._configure_launchd_before_booting(self.FakeDevice(configuration), host)
+        return host
+
+    def _path(self, name='example.plist'):
+        return '/private/var/tmp/com.apple.CoreSimulator.SimDevice.UDID-1/' + name
+
+    def test_configuration_is_written_before_boot(self):
+        host = self._write({'example.plist': {'first': True, 'second': False}})
+        self.assertEqual(
+            plistlib.loads(host.filesystem.read_binary_file(self._path())),
+            {'first': True, 'second': False})
+
+    def test_every_named_file_is_written(self):
+        host = self._write({'one.plist': {'a': True}, 'two.plist': {'b': True}})
+        self.assertEqual(plistlib.loads(host.filesystem.read_binary_file(self._path('one.plist'))), {'a': True})
+        self.assertEqual(plistlib.loads(host.filesystem.read_binary_file(self._path('two.plist'))), {'b': True})
+
+    def test_nothing_written_without_configuration(self):
+        host = self._write({})
+        self.assertFalse(host.filesystem.exists(self._path()))
+
+    def test_existing_keys_are_kept(self):
+        existing = plistlib.dumps({'keep': False})
+        host = self._write({'example.plist': {'first': True}}, files={self._path(): existing})
+        self.assertEqual(
+            plistlib.loads(host.filesystem.read_binary_file(self._path())),
+            {'keep': False, 'first': True})
+
+    def test_unreadable_file_is_replaced_rather_than_raising(self):
+        host = self._write({'example.plist': {'first': True}}, files={self._path(): b'not a plist'})
+        self.assertEqual(plistlib.loads(host.filesystem.read_binary_file(self._path())), {'first': True})
+
+    def test_failure_to_write_is_not_fatal(self):
+        host = MockSystemHost(filesystem=MockFileSystem())
+
+        def refuse(path, contents):
+            raise IOError('read-only')
+
+        host.filesystem.write_binary_file = refuse
+        # A device that boots unconfigured is better than a run that cannot start.
+        SimulatedDeviceManager._configure_launchd_before_booting(
+            self.FakeDevice({'example.plist': {'first': True}}), host)
+
+
+class LaunchdStateCleanupTest(unittest.TestCase):
+    """The configuration we write lives in the device's temp directory, so it goes away when the device does."""
+
+    def test_state_directory_is_removed_on_tear_down(self):
+        SimulatedDeviceTest.reset_simulated_device_manager()
+        host = SimulatedDeviceTest.mock_host_for_simctl()
+        devices = SimulatedDeviceManager.available_devices(host)
+        self.assertTrue(devices)
+
+        device = devices[0]
+        SimulatedDeviceManager.INITIALIZED_DEVICES = [device]
+        path = host.filesystem.join(
+            SimulatedDeviceManager.launchd_state_path.format(device.udid), 'disabled.plist')
+        host.filesystem.maybe_make_directory(host.filesystem.dirname(path))
+        host.filesystem.write_binary_file(path, b'contents')
+        self.assertTrue(host.filesystem.exists(path))
+
+        SimulatedDeviceManager.tear_down(host)
+        self.assertFalse(host.filesystem.exists(path), 'the plist we wrote should not outlive the device')
+
+
+class LaunchdConfigurationDefaultTest(unittest.TestCase):
+    """webkitpy defines the configuration a simulator boots with; apple_additions only adds to it."""
+
+    def test_unneeded_daemons_are_disabled_by_default(self):
+        host = SimulatedDeviceTest.mock_host_for_simctl()
+        SimulatedDeviceTest.reset_simulated_device_manager()
+        devices = SimulatedDeviceManager.available_devices(host)
+        self.assertTrue(devices)
+        self.assertEqual(
+            devices[0].platform_device.launchd_configuration.get('disabled.plist'),
+            disabled_launchd_jobs())
+
+    def test_daemons_testing_needs_are_not_disabled(self):
+        for label in ('com.apple.sharingd', 'com.apple.eligibilityd', 'com.apple.sleepd'):
+            self.assertNotIn(label, disabled_launchd_jobs())
+
+
+class LoggingConfigurationTest(unittest.TestCase):
+
+    def tearDown(self):
+        SimulatedDeviceTest.reset_simulated_device_manager()
+
+    def _device(self):
+        SimulatedDeviceTest.reset_simulated_device_manager()
+        host = SimulatedDeviceTest.mock_host_for_simctl()
+        return host, SimulatedDeviceManager.available_devices(host)[0].platform_device
+
+    def test_logging_configuration_is_written_where_log_config_writes_it(self):
+        host, device = self._device()
+        device.write_quiet_logging_preferences()
+        path = '/Users/mock/Library/Developer/CoreSimulator/Devices/{}/data/Library/Preferences/Logging/Subsystems/com.apple.WebKit.plist'.format(device.udid)
+        self.assertEqual(plistlib.loads(host.filesystem.read_binary_file(path)), {'DEFAULT-OPTIONS': {'Level': {'Enable': 'off', 'Persist': 'off'}}})
+
+    def test_every_quiet_subsystem_is_written(self):
+        host, device = self._device()
+        device.write_quiet_logging_preferences()
+        directory = '/Users/mock/Library/Developer/CoreSimulator/Devices/{}/data/Library/Preferences/Logging/Subsystems'.format(device.udid)
+        self.assertEqual(sorted(host.filesystem.listdir(directory)), sorted(quiet_logging_preferences()))
+
+    def test_failure_to_write_is_not_fatal(self):
+        host, device = self._device()
+
+        def refuse(path, contents):
+            raise IOError('read-only')
+
+        host.filesystem.write_binary_file = refuse
+        device.write_quiet_logging_preferences()
+
+
+class KeyboardPreferencesTest(unittest.TestCase):
+    """WebKitTestRunner switches to a US keyboard before each test and rebuilds the keyboard to do it, so webkitpy makes
+    that keyboard current on the simulators it creates, before their first boot."""
+
+    BOOTED_UDID = '34FB476C-6FA0-43C8-8945-1BD7A4EBF0DE'
+    CREATED_UDID = 'A1B2C3D4-0000-4000-8000-000000000001'
+    GLOBAL_PREFERENCES = {'AppleKeyboards': ['en_US@sw=QWERTY;hw=US', 'emoji@sw=Emoji']}
+    KEYBOARD_PREFERENCES = {'KeyboardLastUsed': 'en_US@sw=QWERTY;hw=US'}
+
+    def setUp(self):
+        SimulatedDeviceTest.reset_simulated_device_manager()
+
+    def tearDown(self):
+        SimulatedDeviceTest.reset_simulated_device_manager()
+
+    @staticmethod
+    def _path(udid, name):
+        return '/Users/mock/Library/Developer/CoreSimulator/Devices/{}/data/Library/Preferences/{}'.format(udid, name)
+
+    @classmethod
+    def _read(cls, host, udid, name):
+        return plistlib.loads(host.filesystem.read_binary_file(cls._path(udid, name)))
+
+    def _device(self):
+        host = SimulatedDeviceTest.mock_host_for_simctl()
+        return host, SimulatedDeviceManager.available_devices(host)[0].platform_device
+
+    def test_keyboard_preferences_are_written_where_the_device_reads_them(self):
+        host, device = self._device()
+        device.write_keyboard_preferences()
+        self.assertEqual(self.GLOBAL_PREFERENCES, self._read(host, device.udid, '.GlobalPreferences.plist'))
+        self.assertEqual(self.KEYBOARD_PREFERENCES, self._read(host, device.udid, 'com.apple.keyboard.preferences.plist'))
+
+    def test_global_preferences_from_simctl_create_are_kept(self):
+        host, device = self._device()
+        created = {'AppleLanguages': ['en'], 'AppleLocale': 'en_US'}
+        host.filesystem.write_binary_file(self._path(device.udid, '.GlobalPreferences.plist'), plistlib.dumps(created, fmt=plistlib.FMT_BINARY))
+
+        device.write_keyboard_preferences()
+
+        self.assertEqual(dict(created, **self.GLOBAL_PREFERENCES), self._read(host, device.udid, '.GlobalPreferences.plist'))
+
+    def test_unreadable_global_preferences_are_not_replaced(self):
+        host, device = self._device()
+        path = self._path(device.udid, '.GlobalPreferences.plist')
+        host.filesystem.write_binary_file(path, b'not a plist')
+
+        with self.assertLogs(simulated_device._log, level='WARNING'):
+            device.write_keyboard_preferences()
+
+        self.assertEqual(b'not a plist', host.filesystem.read_binary_file(path))
+
+    def test_failure_to_write_keyboard_preferences_is_not_fatal(self):
+        host, device = self._device()
+
+        def refuse(path, contents):
+            raise IOError('read-only')
+
+        host.filesystem.write_binary_file = refuse
+        with self.assertLogs(simulated_device._log, level='WARNING'):
+            device.write_keyboard_preferences()
+
+    def test_keyboard_preferences_are_written_to_a_created_device(self):
+        host = SimulatedDeviceTest.mock_host_for_simctl()
+        SimulatedDeviceManager.available_devices(host)
+        SimulatedDeviceManager.INITIALIZED_DEVICES = []
+        request = DeviceRequest(DeviceType.from_string('iPhone X', Version(11)), use_existing_simulator=False)
+        device_type = SimulatedDeviceManager._disambiguate_device_type(request.device_type)
+
+        def simctl_create(host=None):
+            SimulatedDeviceManager.AVAILABLE_DEVICES.append(Device(SimulatedDevice('Managed 0', self.CREATED_UDID, host, device_type, '15A8401', '/runtime')))
+
+        with mock.patch.object(SimulatedDeviceManager, 'populate_available_devices', side_effect=simctl_create):
+            device = SimulatedDeviceManager._create_or_find_device_for_request(request, host)
+
+        self.assertEqual(self.CREATED_UDID, device.udid)
+        self.assertEqual(self.GLOBAL_PREFERENCES, self._read(host, self.CREATED_UDID, '.GlobalPreferences.plist'))
+        self.assertEqual(self.KEYBOARD_PREFERENCES, self._read(host, self.CREATED_UDID, 'com.apple.keyboard.preferences.plist'))
+
+    def test_keyboard_preferences_are_not_written_to_an_existing_booted_device(self):
+        host = SimulatedDeviceTest.mock_host_for_simctl()
+        SimulatedDeviceManager.available_devices(host)
+
+        SimulatedDeviceManager.initialize_devices(DeviceRequest(DeviceType.from_string('iPhone', Version(11))), host=host, simulator_ui=False)
+
+        self.assertEqual([self.BOOTED_UDID], [device.udid for device in SimulatedDeviceManager.INITIALIZED_DEVICES])
+        self.assertFalse(host.filesystem.exists(self._path(self.BOOTED_UDID, '.GlobalPreferences.plist')))
+        self.assertFalse(host.filesystem.exists(self._path(self.BOOTED_UDID, 'com.apple.keyboard.preferences.plist')))
+        SimulatedDeviceManager.tear_down(host)
+
+    def test_keyboard_input_mode_matches_webkittestrunner(self):
+        filesystem = FileSystem()
+        path = WebKitFinder(filesystem).path_from_webkit_base('Tools', 'WebKitTestRunner', 'ios', 'TestControllerIOS.mm')
+        source = filesystem.read_text_file(path)
+        function = source[source.index('void TestController::restoreDefaultKeyboardInputModeIfNeeded()'):]
+        identifier = re.search(r'keyboardInputModeWithIdentifier:@"([^"]+)"', function).group(1)
+        self.assertEqual(identifier, simulator_daemons.KEYBOARD_INPUT_MODE)
+
+
+class SimulatorUIAppTest(unittest.TestCase):
+    """Xcode 27 replaced Simulator.app with DeviceHub.app, so the active Xcode decides which app we launch.
+    The lookup is by path because `open -b` resolves through LaunchServices, which ignores xcode-select."""
+
+    XCODE_26_DIRS = [
+        '/Xcode26.app/Contents/Developer/Applications/Simulator.app',
+        '/Xcode26.app/Contents/Applications/Devices.app',
+    ]
+    XCODE_27_DIRS = ['/Xcode27.app/Contents/Applications/DeviceHub.app']
+
+    @staticmethod
+    def _host(developer_dir, dirs, running_processes=(), open_exit_code=0, survives_kill=False):
+        running = set(running_processes)
+
+        def run_command(args):
+            if args[0] == 'xcode-select':
+                return developer_dir + '\n'
+            if args[0] == 'killall':
+                if args[1] == '-9' and not survives_kill:
+                    running.discard(args[-1])
+                return 0 if args[-1] in running else 1
+            if args[0] == 'open':
+                return open_exit_code
+            return ''
+
+        return MockSystemHost(
+            executive=MockExecutive2(run_command_fn=run_command),
+            filesystem=MockFileSystem(dirs=dirs),
+        )
+
+    def setUp(self):
+        SimulatedDeviceManager.INITIALIZED_DEVICES = None
+        SimulatedDeviceManager._managed_simulator_ui_process = None
+
+    def tearDown(self):
+        SimulatedDeviceManager._managed_simulator_ui_process = None
+
+    def test_xcode_27_resolves_to_device_hub(self):
+        host = self._host('/Xcode27.app/Contents/Developer', self.XCODE_27_DIRS)
+        self.assertEqual(
+            ('/Xcode27.app/Contents/Applications/DeviceHub.app', [], {'pasteboardSyncEnabled': False}, 'DeviceHub', False),
+            SimulatedDeviceManager._find_simulator_ui_app(host))
+
+    def test_xcode_26_resolves_to_simulator(self):
+        host = self._host('/Xcode26.app/Contents/Developer', self.XCODE_26_DIRS)
+        self.assertEqual(
+            ('/Xcode26.app/Contents/Developer/Applications/Simulator.app', ['-PasteboardAutomaticSync', '0', '-EnableKeyboardSync', 'NO'], {}, 'Simulator', True),
+            SimulatedDeviceManager._find_simulator_ui_app(host))
+
+    def test_xcode_without_a_ui_app_resolves_to_nothing(self):
+        host = self._host('/Xcode.app/Contents/Developer', ['/Xcode.app/Contents/Developer'])
+        self.assertIsNone(SimulatedDeviceManager._find_simulator_ui_app(host))
+
+    def test_device_hub_is_launched_with_pasteboard_sync_disabled_for_each_device(self):
+        host = self._host('/Xcode27.app/Contents/Developer', self.XCODE_27_DIRS)
+        SimulatedDeviceManager._launch_simulator_ui(host, ['UDID-1', 'UDID-2'])
+        [launch] = [call for call in host.executive.calls if call[0] == 'open']
+        self.assertEqual(['open', '-g', '-a', '/Xcode27.app/Contents/Applications/DeviceHub.app', '--args'], launch[:5])
+        self.assertEqual(['-UDID-1', '-UDID-2'], launch[5::2])
+        for settings in launch[6::2]:
+            self.assertIs(False, plistlib.loads(settings.encode('utf-8'))['pasteboardSyncEnabled'])
+        self.assertEqual('DeviceHub', SimulatedDeviceManager._managed_simulator_ui_process)
+
+    def test_device_hub_is_launched_without_arguments_when_there_are_no_devices(self):
+        host = self._host('/Xcode27.app/Contents/Developer', self.XCODE_27_DIRS)
+        SimulatedDeviceManager._launch_simulator_ui(host, [])
+        self.assertIn(['open', '-g', '-a', '/Xcode27.app/Contents/Applications/DeviceHub.app'], host.executive.calls)
+
+    def test_simulator_is_launched_with_pasteboard_and_keyboard_sync_disabled(self):
+        host = self._host('/Xcode26.app/Contents/Developer', self.XCODE_26_DIRS)
+        SimulatedDeviceManager._launch_simulator_ui(host, ['UDID-1'])
+        self.assertIn(
+            ['open', '-g', '-a', '/Xcode26.app/Contents/Developer/Applications/Simulator.app', '--args', '-PasteboardAutomaticSync', '0', '-EnableKeyboardSync', 'NO'],
+            host.executive.calls)
+        self.assertEqual('Simulator', SimulatedDeviceManager._managed_simulator_ui_process)
+
+    def test_the_app_is_never_launched_by_bundle_identifier(self):
+        host = self._host('/Xcode26.app/Contents/Developer', self.XCODE_26_DIRS)
+        SimulatedDeviceManager._launch_simulator_ui(host, [])
+        for call in host.executive.calls:
+            self.assertNotIn('-b', call, 'LaunchServices would ignore xcode-select and may pick another Xcode')
+
+    def test_an_already_running_device_hub_is_left_alone(self):
+        host = self._host('/Xcode27.app/Contents/Developer', self.XCODE_27_DIRS, running_processes=('DeviceHub',))
+        SimulatedDeviceManager._stop_simulator_ui_to_relaunch(host)
+        SimulatedDeviceManager._launch_simulator_ui(host, [])
+        self.assertNotIn(['killall', '-9', 'DeviceHub'], host.executive.calls)
+        self.assertFalse([call for call in host.executive.calls if call[0] == 'open'])
+        self.assertIsNone(
+            SimulatedDeviceManager._managed_simulator_ui_process,
+            'we did not launch it, so we must not kill it')
+
+    def test_an_already_running_simulator_is_killed_and_relaunched_with_its_arguments(self):
+        host = self._host('/Xcode26.app/Contents/Developer', self.XCODE_26_DIRS, running_processes=('Simulator',))
+        SimulatedDeviceManager._stop_simulator_ui_to_relaunch(host)
+        SimulatedDeviceManager._launch_simulator_ui(host, ['UDID-1'])
+        kill = ['killall', '-9', 'Simulator']
+        launch = ['open', '-g', '-a', '/Xcode26.app/Contents/Developer/Applications/Simulator.app', '--args', '-PasteboardAutomaticSync', '0', '-EnableKeyboardSync', 'NO']
+        self.assertIn(kill, host.executive.calls)
+        self.assertIn(launch, host.executive.calls)
+        self.assertLess(host.executive.calls.index(kill), host.executive.calls.index(launch))
+        self.assertEqual('Simulator', SimulatedDeviceManager._managed_simulator_ui_process)
+
+    def test_a_simulator_which_does_not_exit_is_not_launched_again(self):
+        host = self._host('/Xcode26.app/Contents/Developer', self.XCODE_26_DIRS, running_processes=('Simulator',), survives_kill=True)
+        with mock.patch.object(SimulatedDeviceManager, 'SIMULATOR_UI_EXIT_TIMEOUT', -1):
+            SimulatedDeviceManager._stop_simulator_ui_to_relaunch(host)
+        SimulatedDeviceManager._launch_simulator_ui(host, ['UDID-1'])
+        self.assertIn(['killall', '-9', 'Simulator'], host.executive.calls)
+        self.assertFalse([call for call in host.executive.calls if call[0] == 'open'])
+        self.assertIsNone(SimulatedDeviceManager._managed_simulator_ui_process)
+
+    def test_a_failed_launch_is_not_torn_down(self):
+        host = self._host('/Xcode27.app/Contents/Developer', self.XCODE_27_DIRS, open_exit_code=1)
+        SimulatedDeviceManager._launch_simulator_ui(host, [])
+        self.assertIsNone(SimulatedDeviceManager._managed_simulator_ui_process)
+
+    def test_a_failed_relaunch_of_simulator_is_not_torn_down(self):
+        host = self._host('/Xcode26.app/Contents/Developer', self.XCODE_26_DIRS, running_processes=('Simulator',), open_exit_code=1)
+        SimulatedDeviceManager._stop_simulator_ui_to_relaunch(host)
+        SimulatedDeviceManager._launch_simulator_ui(host, ['UDID-1'])
+        self.assertEqual(1, len([call for call in host.executive.calls if call[0] == 'open']))
+        self.assertIsNone(SimulatedDeviceManager._managed_simulator_ui_process)
+
+    def test_tear_down_kills_the_app_which_was_launched(self):
+        host = self._host('/Xcode26.app/Contents/Developer', self.XCODE_26_DIRS)
+        SimulatedDeviceManager._launch_simulator_ui(host, [])
+        SimulatedDeviceManager.tear_down(host)
+        # 'Simulator.app' would match no process at all; killall matches process names.
+        self.assertIn(['killall', '-9', 'Simulator'], host.executive.calls)
+        self.assertIsNone(SimulatedDeviceManager._managed_simulator_ui_process)

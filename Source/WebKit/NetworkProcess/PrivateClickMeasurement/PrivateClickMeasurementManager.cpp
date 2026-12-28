@@ -39,6 +39,7 @@
 #include <WebCore/ResourceRequest.h>
 #include <WebCore/ResourceResponse.h>
 #include <pal/crypto/CryptoDigest.h>
+#include <wtf/Borrow.h>
 #include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/RuntimeApplicationChecks.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -95,9 +96,7 @@ void PrivateClickMeasurementManager::storeUnattributed(PrivateClickMeasurement&&
     if (measurement.ephemeralSourceNonce()) {
         auto measurementCopy = measurement;
         // This is guaranteed to be close in time to the navigational click which makes it likely to be personally identifiable.
-
-        auto pcmDataCarried = pcmDataPersonallyIdentifiableMode();
-        getTokenPublicKey(WTF::move(measurementCopy), WebCore::PCM::AttributionReportEndpoint::Source, pcmDataCarried, [weakThis = WeakPtr { *this }] (PrivateClickMeasurement&& measurement, const String& publicKeyBase64URL) {
+        getTokenPublicKey(WTF::move(measurementCopy), WebCore::PCM::AttributionReportEndpoint::Source, PrivateClickMeasurement::PcmDataCarried::PersonallyIdentifiable, [weakThis = WeakPtr { *this }] (PrivateClickMeasurement&& measurement, const String& publicKeyBase64URL) {
             RefPtr protectedThis = weakThis.get();
             if (!protectedThis)
                 return;
@@ -110,7 +109,7 @@ void PrivateClickMeasurementManager::storeUnattributed(PrivateClickMeasurement&&
 #if PLATFORM(COCOA)
             else {
                 if (auto errorMessage = measurement.calculateAndUpdateSourceUnlinkableToken(publicKeyBase64URL)) {
-                    RELEASE_LOG_INFO(PrivateClickMeasurement, "Got the following error in calculateAndUpdateSourceUnlinkableToken(): '%" PUBLIC_LOG_STRING "'", errorMessage->utf8().data());
+                    RELEASE_LOG_INFO(PrivateClickMeasurement, "Got the following error in calculateAndUpdateSourceUnlinkableToken(): '%" PUBLIC_LOG_STRING "'", *errorMessage);
                     protectedThis->m_client->broadcastConsoleMessage(MessageLevel::Error, makeString("[Private Click Measurement] "_s, *errorMessage));
                     return;
                 }
@@ -149,14 +148,14 @@ void PrivateClickMeasurementManager::getTokenPublicKey(PrivateClickMeasurement&&
     if (tokenPublicKeyURL.isEmpty() || !tokenPublicKeyURL.isValid())
         return;
 
-    if (debugModeEnabled())
-        pcmDataCarried = pcmDataPersonallyIdentifiableMode();
+    if (shouldBypassPrivateRelay())
+        pcmDataCarried = PrivateClickMeasurement::PcmDataCarried::PersonallyIdentifiable;
 
     RELEASE_LOG_INFO(PrivateClickMeasurement, "About to fire a token public key request.");
     m_client->broadcastConsoleMessage(MessageLevel::Log, "[Private Click Measurement] About to fire a token public key request."_s);
 
     PCM::NetworkLoader::start(WTF::move(tokenPublicKeyURL), nullptr, pcmDataCarried, m_applicationBundleIdentifier, [weakThis = WeakPtr { *this }, attribution = WTF::move(attribution), callback = WTF::move(callback)] (auto& errorDescription, auto& jsonObject) mutable {
-        WeakPtr protectedThis = weakThis.get();
+        RefPtr protectedThis = weakThis;
         if (!protectedThis)
             return;
 
@@ -198,8 +197,8 @@ void PrivateClickMeasurementManager::getTokenPublicKey(AttributionTriggerData&& 
     if (tokenPublicKeyURL.isEmpty() || !tokenPublicKeyURL.isValid())
         return;
 
-    if (debugModeEnabled())
-        pcmDataCarried = pcmDataPersonallyIdentifiableMode();
+    if (shouldBypassPrivateRelay())
+        pcmDataCarried = PrivateClickMeasurement::PcmDataCarried::PersonallyIdentifiable;
 
     RELEASE_LOG_INFO(PrivateClickMeasurement, "About to fire a token public key request.");
     m_client->broadcastConsoleMessage(MessageLevel::Log, "[Private Click Measurement] About to fire a token public key request."_s);
@@ -228,11 +227,11 @@ void PrivateClickMeasurementManager::getTokenPublicKey(AttributionTriggerData&& 
 void PrivateClickMeasurementManager::configureForTokenSigning(PrivateClickMeasurement::PcmDataCarried& pcmDataCarried, URL& tokenSignatureURL, std::optional<URL> givenTokenSignatureURL)
 {
     // This is guaranteed to be close in time to a page load which can identify the user, either the source or the destination.
-    pcmDataCarried = pcmDataPersonallyIdentifiableMode();
+    pcmDataCarried = PrivateClickMeasurement::PcmDataCarried::PersonallyIdentifiable;
     if (m_tokenSignatureURLForTesting) {
         tokenSignatureURL = *m_tokenSignatureURLForTesting;
         // FIXME(225364)
-        if (!debugModeEnabled())
+        if (!shouldBypassPrivateRelay())
             pcmDataCarried = PrivateClickMeasurement::PcmDataCarried::NonPersonallyIdentifiable;
     } else if (givenTokenSignatureURL)
         tokenSignatureURL = *givenTokenSignatureURL;
@@ -250,7 +249,7 @@ std::optional<String> PrivateClickMeasurementManager::getSignatureBase64URLFromT
         return std::nullopt;
     }
 
-    auto signatureBase64URL = jsonObject->getString("unlinkable_token"_s);
+    String signatureBase64URL = jsonObject->getString("unlinkable_token"_s);
     if (signatureBase64URL.isEmpty()) {
         m_client->broadcastConsoleMessage(MessageLevel::Error, makeString("[Private Click Measurement] JSON response doesn't have the key 'unlinkable_token' for token signing request."_s));
         return std::nullopt;
@@ -275,7 +274,7 @@ void PrivateClickMeasurementManager::getSignedUnlinkableTokenForSource(PrivateCl
     m_client->broadcastConsoleMessage(MessageLevel::Log, "[Private Click Measurement] About to fire a unlinkable token signing request for the click source."_s);
 
     PCM::NetworkLoader::start(WTF::move(tokenSignatureURL), measurement.tokenSignatureJSON(), pcmDataCarried, m_applicationBundleIdentifier, [weakThis = WeakPtr { *this }, measurement = WTF::move(measurement)] (auto& errorDescription, auto& jsonObject) mutable {
-        WeakPtr protectedThis = weakThis.get();
+        RefPtr protectedThis = weakThis;
         if (!protectedThis)
             return;
 
@@ -292,7 +291,7 @@ void PrivateClickMeasurementManager::getSignedUnlinkableTokenForSource(PrivateCl
 #if PLATFORM(COCOA)
         } else {
             if (auto errorMessage = measurement.calculateAndUpdateSourceSecretToken(*signatureBase64URL)) {
-                RELEASE_LOG_INFO(PrivateClickMeasurement, "Got the following error in calculateAndUpdateSourceSecretToken(): '%" PUBLIC_LOG_STRING "'", errorMessage->utf8().data());
+                RELEASE_LOG_INFO(PrivateClickMeasurement, "Got the following error in calculateAndUpdateSourceSecretToken(): '%" PUBLIC_LOG_STRING "'", *errorMessage);
                 protectedThis->m_client->broadcastConsoleMessage(MessageLevel::Error, makeString("[Private Click Measurement] "_s, *errorMessage));
                 return;
             }
@@ -321,7 +320,7 @@ void PrivateClickMeasurementManager::getSignedUnlinkableTokenForDestination(Sour
     RELEASE_LOG_INFO(PrivateClickMeasurement, "About to fire a unlinkable token signing request for the click destination.");
     m_client->broadcastConsoleMessage(MessageLevel::Log, "[Private Click Measurement] About to fire a unlinkable token signing request for the click destination."_s);
 
-    PCM::NetworkLoader::start(WTF::move(tokenSignatureURL), attributionTriggerData.tokenSignatureJSON(), pcmDataCarried, m_applicationBundleIdentifier, [weakThis = WeakPtr { *this }, sourceSite = WTF::move(sourceSite), destinationSite = WTF::move(destinationSite), attributionTriggerData = WTF::move(attributionTriggerData), applicationBundleIdentifier = applicationBundleIdentifier.isolatedCopy()] (auto& errorDescription, auto& jsonObject) mutable {
+    PCM::NetworkLoader::start(WTF::move(tokenSignatureURL), attributionTriggerData.tokenSignatureJSON(), pcmDataCarried, m_applicationBundleIdentifier, [weakThis = WeakPtr { *this }, sourceSite = WTF::move(sourceSite), destinationSite = WTF::move(destinationSite), attributionTriggerData = WTF::move(attributionTriggerData), applicationBundleIdentifier](auto& errorDescription, auto& jsonObject) mutable {
         RefPtr protectedThis = weakThis.get();
         if (!protectedThis)
             return;
@@ -340,7 +339,7 @@ void PrivateClickMeasurementManager::getSignedUnlinkableTokenForDestination(Sour
             auto result = PrivateClickMeasurement::calculateAndUpdateDestinationSecretToken(*signatureBase64URL, *attributionTriggerData.destinationUnlinkableToken);
             if (!result) {
                 auto errorMessage = result.error().isEmpty() ? "Unknown"_s : result.error();
-                RELEASE_LOG_INFO(PrivateClickMeasurement, "Got the following error in calculateAndUpdateSourceSecretToken(): '%" PUBLIC_LOG_STRING "'", errorMessage.utf8().data());
+                RELEASE_LOG_INFO(PrivateClickMeasurement, "Got the following error in calculateAndUpdateSourceSecretToken(): '%" PUBLIC_LOG_STRING "'", errorMessage);
                 protectedThis->m_client->broadcastConsoleMessage(MessageLevel::Error, makeString("[Private Click Measurement] "_s, errorMessage));
                 return;
             }
@@ -373,6 +372,12 @@ void PrivateClickMeasurementManager::setDebugModeIsEnabled(bool enabled)
     m_client->broadcastConsoleMessage(MessageLevel::Info, message);
 }
 
+void PrivateClickMeasurementManager::setPrivateRelayEnforcementIsEnabled(bool enabled)
+{
+    auto message = enabled ? "[Private Click Measurement] Turned Private Relay Enforcement on."_s : "[Private Click Measurement] Turned Private Relay Enforcement off."_s;
+    m_client->broadcastConsoleMessage(MessageLevel::Info, message);
+}
+
 void PrivateClickMeasurementManager::handleAttribution(AttributionTriggerData&& attributionTriggerData, const URL& requestURL, WebCore::RegistrableDomain&& redirectDomain, const URL& firstPartyURL, const ApplicationBundleIdentifier& applicationBundleIdentifier)
 {
     if (!featureEnabled())
@@ -402,9 +407,8 @@ void PrivateClickMeasurementManager::handleAttribution(AttributionTriggerData&& 
     if (attributionTriggerData.ephemeralDestinationNonce) {
         auto attributionTriggerDataCopy = attributionTriggerData;
         // This is guaranteed to be close in time to the triggering event which makes it likely to be personally identifiable.
-        auto pcmDataCarried = pcmDataPersonallyIdentifiableMode();
-        getTokenPublicKey(WTF::move(attributionTriggerDataCopy), WebCore::PCM::AttributionReportEndpoint::Destination, pcmDataCarried, [weakThis = WeakPtr { *this }, sourceSite = SourceSite { WTF::move(sourceDomain) }, destinationSite = AttributionDestinationSite { firstPartyURL }, applicationBundleIdentifier = applicationBundleIdentifier.isolatedCopy()] (AttributionTriggerData&& attributionTriggerData, const String& publicKeyBase64URL) mutable {
-            WeakPtr protectedThis = weakThis.get();
+        getTokenPublicKey(WTF::move(attributionTriggerDataCopy), WebCore::PCM::AttributionReportEndpoint::Destination, PrivateClickMeasurement::PcmDataCarried::PersonallyIdentifiable, [weakThis = WeakPtr { *this }, sourceSite = SourceSite { WTF::move(sourceDomain) }, destinationSite = AttributionDestinationSite { firstPartyURL }, applicationBundleIdentifier](AttributionTriggerData&& attributionTriggerData, const String& publicKeyBase64URL) mutable {
+            RefPtr protectedThis = weakThis;
             if (!protectedThis)
                 return;
 
@@ -426,7 +430,7 @@ void PrivateClickMeasurementManager::handleAttribution(AttributionTriggerData&& 
                 }
 
                 auto errorMessage = result.error().isEmpty() ? "Unknown"_s : result.error();
-                RELEASE_LOG_INFO(PrivateClickMeasurement, "Got the following error in calculateAndUpdateDestinationUnlinkableToken(): '%" PUBLIC_LOG_STRING "'", errorMessage.utf8().data());
+                RELEASE_LOG_INFO(PrivateClickMeasurement, "Got the following error in calculateAndUpdateDestinationUnlinkableToken(): '%" PUBLIC_LOG_STRING "'", errorMessage);
                 protectedThis->m_client->broadcastConsoleMessage(MessageLevel::Error, makeString("[Private Click Measurement] "_s, errorMessage));
                 return;
             }
@@ -467,7 +471,7 @@ void PrivateClickMeasurementManager::attribute(SourceSite&& sourceSite, Attribut
         return;
 
     protect(store())->attributePrivateClickMeasurement(WTF::move(sourceSite), WTF::move(destinationSite), applicationBundleIdentifier, WTF::move(attributionTriggerData), m_isRunningTest ? WebCore::PrivateClickMeasurement::IsRunningLayoutTest::Yes : WebCore::PrivateClickMeasurement::IsRunningLayoutTest::No, [weakThis = WeakPtr { *this }] (auto attributionSecondsUntilSendData, auto debugInfo) {
-        WeakPtr protectedThis = weakThis.get();
+        RefPtr protectedThis = weakThis;
         if (!protectedThis)
             return;
         
@@ -475,7 +479,7 @@ void PrivateClickMeasurementManager::attribute(SourceSite&& sourceSite, Attribut
             return;
 
         if (protectedThis->debugModeEnabled()) [[unlikely]] {
-            for (auto& message : debugInfo.messages)
+            for (auto& message : borrow(debugInfo.messages))
                 protectedThis->m_client->broadcastConsoleMessage(message.messageLevel, message.message);
         }
 
@@ -518,14 +522,14 @@ void PrivateClickMeasurementManager::fireConversionRequest(const PrivateClickMea
             if (!protectedThis)
                 return;
 
-            auto publicKeyData = base64URLDecode(publicKeyBase64URL);
+            const auto publicKeyData = base64URLDecode(publicKeyBase64URL);
             if (!publicKeyData)
                 return;
 
             auto crypto = PAL::Crypto::CryptoDigest::create(PAL::Crypto::CryptoDigest::Algorithm::SHA_256);
             crypto->addBytes(publicKeyData->span());
 
-            auto keyID = base64URLEncodeToString(crypto->computeHash());
+            String keyID = base64URLEncodeToString(crypto->computeHash());
             if (keyID != attribution.sourceSecretToken()->keyIDBase64URL)
                 return;
 
@@ -538,14 +542,14 @@ void PrivateClickMeasurementManager::fireConversionRequest(const PrivateClickMea
                     if (!protectedThis)
                         return;
 
-                    auto publicKeyData = base64URLDecode(publicKeyBase64URL);
+                    const auto publicKeyData = base64URLDecode(publicKeyBase64URL);
                     if (!publicKeyData)
                         return;
 
                     auto crypto = PAL::Crypto::CryptoDigest::create(PAL::Crypto::CryptoDigest::Algorithm::SHA_256);
                     crypto->addBytes(publicKeyData->span());
 
-                    auto keyID = base64URLEncodeToString(crypto->computeHash());
+                    String keyID = base64URLEncodeToString(crypto->computeHash());
                     if (keyID != attribution.attributionTriggerData()->destinationSecretToken->keyIDBase64URL)
                         return;
 
@@ -564,14 +568,14 @@ void PrivateClickMeasurementManager::fireConversionRequest(const PrivateClickMea
         if (!protectedThis)
             return;
 
-        auto publicKeyData = base64URLDecode(publicKeyBase64URL);
+        const auto publicKeyData = base64URLDecode(publicKeyBase64URL);
         if (!publicKeyData)
             return;
 
         auto crypto = PAL::Crypto::CryptoDigest::create(PAL::Crypto::CryptoDigest::Algorithm::SHA_256);
         crypto->addBytes(publicKeyData->span());
 
-        auto keyID = base64URLEncodeToString(crypto->computeHash());
+        String keyID = base64URLEncodeToString(crypto->computeHash());
         if (!attribution.attributionTriggerData()->destinationSecretToken || keyID != attribution.attributionTriggerData()->destinationSecretToken->keyIDBase64URL)
             return;
 
@@ -593,7 +597,12 @@ void PrivateClickMeasurementManager::fireConversionRequestImpl(const PrivateClic
     if (attributionURL.isEmpty() || !attributionURL.isValid())
         return;
 
-    auto pcmDataCarried = debugModeEnabled() ? PrivateClickMeasurement::PcmDataCarried::PersonallyIdentifiable : PrivateClickMeasurement::PcmDataCarried::NonPersonallyIdentifiable;
+    auto pcmDataCarried = shouldBypassPrivateRelay() ? PrivateClickMeasurement::PcmDataCarried::PersonallyIdentifiable : PrivateClickMeasurement::PcmDataCarried::NonPersonallyIdentifiable;
+
+    if (debugModeEnabled()) [[unlikely]] {
+        auto message = shouldBypassPrivateRelay() ? "[Private Click Measurement] Private Relay is not required for the attribution request because Debug Mode is enabled."_s : "[Private Click Measurement] Private Relay is required for the attribution request."_s;
+        m_client->broadcastConsoleMessage(MessageLevel::Log, message);
+    }
 
     RELEASE_LOG_INFO(PrivateClickMeasurement, "About to fire an attribution request.");
     m_client->broadcastConsoleMessage(MessageLevel::Log, "[Private Click Measurement] About to fire an attribution request."_s);
@@ -636,7 +645,7 @@ void PrivateClickMeasurementManager::firePendingAttributionRequests()
         auto nextTimeToFire = Seconds::infinity();
         bool hasSentAttribution = false;
 
-        for (auto& attribution : attributions) {
+        for (auto& attribution : borrow(attributions)) {
             std::optional<WallTime> earliestTimeToSend = attribution.timesToSend().earliestTimeToSend();
             std::optional<WebCore::PCM::AttributionReportEndpoint> attributionReportEndpoint = attribution.timesToSend().attributionReportEndpoint();
 
@@ -687,7 +696,12 @@ void PrivateClickMeasurementManager::firePendingAttributionRequests()
 void PrivateClickMeasurementManager::clear(CompletionHandler<void()>&& completionHandler)
 {
     m_firePendingAttributionRequestsTimer.stop();
+    m_isRunningTest = false;
+    m_tokenPublicKeyURLForTesting = std::nullopt;
+    m_tokenSignatureURLForTesting = std::nullopt;
     m_privateClickMeasurementAppBundleIDForTesting = std::nullopt;
+    m_attributionReportTestConfig = std::nullopt;
+    m_fraudPreventionValuesForTesting = std::nullopt;
 
     if (!featureEnabled())
         return completionHandler();
@@ -711,7 +725,7 @@ void PrivateClickMeasurementManager::clearExpired()
     protect(store())->clearExpiredPrivateClickMeasurement();
 }
 
-void PrivateClickMeasurementManager::toStringForTesting(CompletionHandler<void(String)>&& completionHandler) const
+void PrivateClickMeasurementManager::toStringForTesting(CompletionHandler<void(String&&)>&& completionHandler) const
 {
     if (!featureEnabled())
         return completionHandler("\nNo stored Private Click Measurement data.\n"_s);
@@ -722,8 +736,9 @@ void PrivateClickMeasurementManager::toStringForTesting(CompletionHandler<void(S
 void PrivateClickMeasurementManager::setTokenPublicKeyURLForTesting(URL&& testURL)
 {
     if (testURL.isEmpty())
-        return;
-    m_tokenPublicKeyURLForTesting = WTF::move(testURL);
+        m_tokenPublicKeyURLForTesting = std::nullopt;
+    else
+        m_tokenPublicKeyURLForTesting = WTF::move(testURL);
 }
 
 void PrivateClickMeasurementManager::setTokenSignatureURLForTesting(URL&& testURL)
@@ -767,9 +782,9 @@ bool PrivateClickMeasurementManager::debugModeEnabled() const
     return m_client->debugModeEnabled();
 }
 
-PrivateClickMeasurement::PcmDataCarried PrivateClickMeasurementManager::pcmDataPersonallyIdentifiableMode() const
+bool PrivateClickMeasurementManager::shouldBypassPrivateRelay() const
 {
-    return debugModeEnabled() ? PrivateClickMeasurement::PcmDataCarried::PersonallyIdentifiable : PrivateClickMeasurement::PcmDataCarried::PersonallyIdentifiableEnforcingPrivacyProxy;
+    return debugModeEnabled() && !m_client->privateRelayEnforcementEnabled();
 }
 
 void PrivateClickMeasurementManager::markAttributedPrivateClickMeasurementsAsExpiredForTesting(CompletionHandler<void()>&& completionHandler)
@@ -792,13 +807,13 @@ void PrivateClickMeasurementManager::initializeStore() const
         m_store = PCM::PersistentStore::create(m_storageDirectory);
 }
 
-PCM::Store& PrivateClickMeasurementManager::store()
+PCM::Store& PrivateClickMeasurementManager::store() LIFETIME_BOUND
 {
     initializeStore();
     return *m_store;
 }
 
-const PCM::Store& PrivateClickMeasurementManager::store() const
+const PCM::Store& PrivateClickMeasurementManager::store() const LIFETIME_BOUND
 {
     initializeStore();
     return *m_store;

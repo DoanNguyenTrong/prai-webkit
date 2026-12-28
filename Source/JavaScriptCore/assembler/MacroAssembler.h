@@ -34,11 +34,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 #if ENABLE(ASSEMBLER)
 
-#if CPU(ARM_THUMB2)
-#define TARGET_MACROASSEMBLER MacroAssemblerARMv7
-#include <JavaScriptCore/MacroAssemblerARMv7.h>
-
-#elif CPU(ARM64E)
+#if CPU(ARM64E)
 #define TARGET_MACROASSEMBLER MacroAssemblerARM64E
 #include <JavaScriptCore/MacroAssemblerARM64E.h>
 
@@ -120,6 +116,32 @@ public:
         return numberOfRegisters() + numberOfFPRegisters();
     }
 
+    static constexpr bool isCalleeSaved(RegisterID reg)
+    {
+        switch (reg) {
+#define CASE_GP_REGISTER(id, name, isReserved, calleeSaved) \
+        case RegisterNames::id: \
+            return calleeSaved;
+            FOR_EACH_GP_REGISTER(CASE_GP_REGISTER)
+#undef CASE_GP_REGISTER
+        default:
+            return false;
+        }
+    }
+
+    static constexpr bool isCalleeSaved(FPRegisterID reg)
+    {
+        switch (reg) {
+#define CASE_FP_REGISTER(id, name, isReserved, calleeSaved) \
+        case RegisterNames::id: \
+            return calleeSaved;
+            FOR_EACH_FP_REGISTER(CASE_FP_REGISTER)
+#undef CASE_FP_REGISTER
+        default:
+            return false;
+        }
+    }
+
     DEFINE_PTR_FUNC(moveConditionallyTest)
 
     using MacroAssemblerBase::pop;
@@ -137,7 +159,7 @@ public:
     using MacroAssemblerBase::and32;
     using MacroAssemblerBase::branchAdd32;
     using MacroAssemblerBase::branchMul32;
-#if CPU(ARM64) || CPU(ARM_THUMB2) || CPU(X86_64) || CPU(RISCV64)
+#if CPU(ARM64) || CPU(X86_64) || CPU(RISCV64)
     using MacroAssemblerBase::branchPtr;
 #endif
 #if CPU(X86_64)
@@ -155,7 +177,7 @@ public:
     using MacroAssemblerBase::urshift32;
     using MacroAssemblerBase::xor32;
 
-#if CPU(ARM64) || CPU(X86_64) || CPU(RISCV64) || CPU(ARM_THUMB2)
+#if CPU(ARM64) || CPU(X86_64) || CPU(RISCV64)
     using MacroAssemblerBase::convertInt32ToDouble;
 #endif
 #if CPU(ARM64) || CPU(X86_64) || CPU(RISCV64)
@@ -430,7 +452,7 @@ public:
         branchTestPtr(cond, reg).linkTo(target, this);
     }
 
-#if !CPU(ARM_THUMB2) && !CPU(ARM64)
+#if !CPU(ARM64)
     PatchableJump patchableBranchPtr(RelationalCondition cond, Address left, TrustedImmPtr right = TrustedImmPtr(nullptr))
     {
         padBeforePatch();
@@ -529,11 +551,7 @@ public:
     // consumes some register in some way.
     void retVoid() { ret(); }
     void ret32(RegisterID) { ret(); }
-#if CPU(ARM_THUMB2)
-    void ret64(RegisterID, RegisterID) { ret(); }
-#else
     void ret64(RegisterID) { ret(); }
-#endif
     void retFloat(FPRegisterID) { ret(); }
     void retDouble(FPRegisterID) { ret(); }
 
@@ -587,11 +605,9 @@ public:
         case Width32:
             load32(address, dest);
             break;
-#if USE(JSVALUE64)
         case Width64:
             load64(address, dest);
             break;
-#endif
         default:
             RELEASE_ASSERT_NOT_REACHED();
             break;
@@ -631,11 +647,9 @@ public:
         case Width32:
             store32(src, address);
             break;
-#if USE(JSVALUE64)
         case Width64:
             store64(src, address);
             break;
-#endif
         default:
             RELEASE_ASSERT_NOT_REACHED();
             break;
@@ -871,9 +885,6 @@ public:
 
     void loadPtr(BaseIndex address, RegisterID dest)
     {
-#if CPU(NEEDS_ALIGNED_ACCESS)
-        ASSERT(address.scale == ScalePtr || address.scale == TimesOne);
-#endif
         load32(address, dest);
     }
 
@@ -1285,9 +1296,6 @@ public:
 
     void loadPtr(BaseIndex address, RegisterID dest)
     {
-#if CPU(NEEDS_ALIGNED_ACCESS)
-        ASSERT(address.scale == ScalePtr || address.scale == TimesOne);
-#endif
         load64(address, dest);
     }
 
@@ -1494,7 +1502,6 @@ public:
 
 #endif // !CPU(ADDRESS64)
 
-#if CPU(REGISTER64)
     void loadRegWord(Address address, RegisterID dest)
     {
         load64(address, dest);
@@ -1502,9 +1509,6 @@ public:
 
     void loadRegWord(BaseIndex address, RegisterID dest)
     {
-#if CPU(NEEDS_ALIGNED_ACCESS)
-        ASSERT(address.scale == ScaleRegWord || address.scale == TimesOne);
-#endif
         load64(address, dest);
     }
 
@@ -1533,49 +1537,6 @@ public:
         store64(imm, address);
     }
 
-#elif CPU(REGISTER32)
-    void loadRegWord(Address address, RegisterID dest)
-    {
-        load32(address, dest);
-    }
-
-    void loadRegWord(BaseIndex address, RegisterID dest)
-    {
-#if CPU(NEEDS_ALIGNED_ACCESS)
-        ASSERT(address.scale == ScaleRegWord || address.scale == TimesOne);
-#endif
-        load32(address, dest);
-    }
-
-    void loadRegWord(const void* address, RegisterID dest)
-    {
-        load32(address, dest);
-    }
-
-    void storeRegWord(RegisterID src, Address address)
-    {
-        store32(src, address);
-    }
-
-    void storeRegWord(RegisterID src, BaseIndex address)
-    {
-        store32(src, address);
-    }
-
-    void storeRegWord(RegisterID src, void* address)
-    {
-        store32(src, address);
-    }
-
-    void storeRegWord(TrustedImm32 imm, Address address)
-    {
-        store32(imm, address);
-    }
-#else
-#  error "Unknown register size"
-#endif
-
-#if USE(JSVALUE64)
     bool shouldBlindDouble(double value)
     {
         // Don't trust NaN or +/-Infinity
@@ -1820,7 +1781,7 @@ public:
         if (shouldBlind(imm) && haveScratchRegisterForBlinding()) {
             RegisterID scratchRegister = scratchRegisterForBlinding();
             loadRotationBlindedConstant(rotationBlindConstant(imm), scratchRegister);
-            and64(scratchRegister, dest);
+            and64(scratchRegister, src, dest);
         } else
             and64(imm.asTrustedImm64(), src, dest);
     }
@@ -1840,7 +1801,7 @@ public:
         if (shouldBlind(imm) && haveScratchRegisterForBlinding()) {
             RegisterID scratchRegister = scratchRegisterForBlinding();
             loadRotationBlindedConstant(rotationBlindConstant(imm), scratchRegister);
-            xor64(scratchRegister, dest);
+            xor64(scratchRegister, src, dest);
         } else
             xor64(imm.asTrustedImm64(), src, dest);
     }
@@ -1860,7 +1821,7 @@ public:
         if (shouldBlind(imm) && haveScratchRegisterForBlinding()) {
             RegisterID scratchRegister = scratchRegisterForBlinding();
             loadRotationBlindedConstant(rotationBlindConstant(imm), scratchRegister);
-            or64(scratchRegister, dest);
+            or64(scratchRegister, src, dest);
         } else
             or64(imm.asTrustedImm64(), src, dest);
     }
@@ -1930,8 +1891,6 @@ public:
 
         compare64(cond, left, right.asTrustedImm64(), dest);
     }
-
-#endif // USE(JSVALUE64)
 
 #if CPU(X86_64)
     void move32ToFloat(Imm32 imm, FPRegisterID dest)
@@ -2076,6 +2035,10 @@ public:
         uint32_t key = keyForConstant(baseValue) & maskTable[baseValue & 3];
         if (key > baseValue)
             key = key - baseValue;
+        // addPtr / subPtr apply both halves sign-extended, so their int32 sum must not overflow.
+        int64_t value1 = static_cast<int64_t>(static_cast<int32_t>(baseValue)) - static_cast<int32_t>(key);
+        if (value1 != static_cast<int32_t>(value1))
+            key ^= 0x80000000;
         return BlindedImm32(baseValue - key, key);
     }
     
@@ -2483,7 +2446,7 @@ public:
     }
 
     // Returned branch should be taken on ASSERT pass.
-    void jitAssert(const WTF::ScopedLambda<Jump(void)>&);
+    void jitAssert(NOESCAPE const WTF::ScopedLambda<Jump(void)>&);
 
     // This function emits code to preserve the CPUState (e.g. registers),
     // call a user supplied probe function, and restore the CPUState before

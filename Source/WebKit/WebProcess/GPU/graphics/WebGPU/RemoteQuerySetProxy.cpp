@@ -26,20 +26,20 @@
 #include "config.h"
 #include "RemoteQuerySetProxy.h"
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
 #include "RemoteQuerySetMessages.h"
-#include "WebGPUConvertToBackingContext.h"
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebKit::WebGPU {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RemoteQuerySetProxy);
 
-RemoteQuerySetProxy::RemoteQuerySetProxy(RemoteDeviceProxy& parent, ConvertToBackingContext& convertToBackingContext, WebGPUIdentifier identifier)
+RemoteQuerySetProxy::RemoteQuerySetProxy(RemoteDeviceProxy& parent, WebGPUQuerySetIdentifier identifier, uint32_t count, std::optional<::WebGPU::QueryType> type)
     : m_backing(identifier)
-    , m_convertToBackingContext(convertToBackingContext)
     , m_parent(parent)
+    , m_count(count)
+    , m_type(type)
 {
 }
 
@@ -55,12 +55,18 @@ void RemoteQuerySetProxy::destroy()
     UNUSED_VARIABLE(sendResult);
 }
 
-void RemoteQuerySetProxy::setLabelInternal(const String& label)
+void RemoteQuerySetProxy::setLabel(String&& label)
 {
-    auto sendResult = send(Messages::RemoteQuerySet::SetLabel(label));
+    auto sendResult = send(Messages::RemoteQuerySet::SetLabel(WTF::move(label)));
     UNUSED_VARIABLE(sendResult);
+}
+
+bool RemoteQuerySetProxy::isValid() const
+{
+    // The Web Process cannot know. RemoteGPU::isValid() answers it for tests.
+    RELEASE_ASSERT_NOT_REACHED();
 }
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

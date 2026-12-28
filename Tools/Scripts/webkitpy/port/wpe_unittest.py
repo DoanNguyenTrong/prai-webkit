@@ -31,7 +31,7 @@ import os
 import sys
 import unittest
 
-from webkitpy.common.system.executive_mock import MockExecutive
+from webkitpy.common.system.executive_mock import MockExecutive, MockExecutive2
 from webkitpy.common.system.filesystem_mock import MockFileSystem
 from webkitpy.port.wpe import WPEPort
 from webkitpy.port import Driver, port_testcase
@@ -43,11 +43,6 @@ import logging
 class WPEPortTest(port_testcase.PortTestCase):
     port_name = 'wpe'
     port_maker = WPEPort
-
-    def _mock_port_cog_is_built(self, port):
-        port._filesystem = MockFileSystem({
-            '/mock-build/Tools/cog-prefix/src/cog-build/launcher/cog': '',
-        })
 
     def test_default_baseline_search_path(self):
         port = self.make_port()
@@ -72,6 +67,49 @@ class WPEPortTest(port_testcase.PortTestCase):
                           '/mock-checkout/LayoutTests/platform/glib/TestExpectations',
                           '/mock-checkout/LayoutTests/platform/wpe/TestExpectations',
                           '/mock-checkout/LayoutTests/platform/wpe-legacy-api/TestExpectations'])
+
+    def test_gpu_baseline_search_path(self):
+        port = self.make_port(options=MockOptions(configuration='Release', gl_rendering_backend='gpu'))
+        self.assertEqual(port.default_baseline_search_path(),
+                         ['/mock-checkout/LayoutTests/platform/wpe-gpu',
+                          '/mock-checkout/LayoutTests/platform/wpe',
+                          '/mock-checkout/LayoutTests/platform/glib',
+                          '/mock-checkout/LayoutTests/platform/wk2'])
+
+    def test_port_gpu_specific_expectations_files(self):
+        port = self.make_port(options=MockOptions(configuration='Release', gl_rendering_backend='gpu'))
+        self.assertEqual(port.expectations_files(),
+                         ['/mock-checkout/LayoutTests/TestExpectations',
+                          '/mock-checkout/LayoutTests/platform/wk2/TestExpectations',
+                          '/mock-checkout/LayoutTests/platform/glib/TestExpectations',
+                          '/mock-checkout/LayoutTests/platform/wpe/TestExpectations',
+                          '/mock-checkout/LayoutTests/platform/wpe-gpu/TestExpectations'])
+
+    def test_skia_gpu_baseline_search_path(self):
+        port = self.make_port(options=MockOptions(configuration='Release', gl_rendering_backend='gpu', skia_rendering_backend='gpu'))
+        self.assertEqual(port.default_baseline_search_path(),
+                         ['/mock-checkout/LayoutTests/platform/wpe-skia-gpu',
+                          '/mock-checkout/LayoutTests/platform/wpe-gpu',
+                          '/mock-checkout/LayoutTests/platform/wpe',
+                          '/mock-checkout/LayoutTests/platform/glib',
+                          '/mock-checkout/LayoutTests/platform/wk2'])
+
+    def test_skia_gpu_with_software_gl_baseline_search_path(self):
+        port = self.make_port(options=MockOptions(configuration='Release', skia_rendering_backend='gpu'))
+        self.assertEqual(port.default_baseline_search_path(),
+                         ['/mock-checkout/LayoutTests/platform/wpe',
+                          '/mock-checkout/LayoutTests/platform/glib',
+                          '/mock-checkout/LayoutTests/platform/wk2'])
+
+    def test_port_skia_gpu_specific_expectations_files(self):
+        port = self.make_port(options=MockOptions(configuration='Release', gl_rendering_backend='gpu', skia_rendering_backend='gpu'))
+        self.assertEqual(port.expectations_files(),
+                         ['/mock-checkout/LayoutTests/TestExpectations',
+                          '/mock-checkout/LayoutTests/platform/wk2/TestExpectations',
+                          '/mock-checkout/LayoutTests/platform/glib/TestExpectations',
+                          '/mock-checkout/LayoutTests/platform/wpe/TestExpectations',
+                          '/mock-checkout/LayoutTests/platform/wpe-gpu/TestExpectations',
+                          '/mock-checkout/LayoutTests/platform/wpe-skia-gpu/TestExpectations'])
 
     def test_crashes_passing_on_retry_are_flaky(self):
         port = self.make_port()
@@ -125,89 +163,12 @@ class WPEPortTest(port_testcase.PortTestCase):
         self.assertEqual(configuration['version'], '2.51')
         self.assertNotIn('version_name', configuration)
 
-    def test_browser_name_default_wihout_cog_built(self):
-        port = self.make_port()
-        self.assertEqual(port.browser_name(), "minibrowser")
-
-    def test_browser_name_default_with_cog_built(self):
-        port = self.make_port()
-        self._mock_port_cog_is_built(port)
-        with patch('os.environ', {}):
-            self.assertEqual(port.browser_name(), "minibrowser")
-
-    def test_browser_name_override_minibrowser_with_cog_built(self):
-        with patch('os.environ', {'WPE_BROWSER': 'MiniBrowser'}):
-            port = self.make_port()
-            self._mock_port_cog_is_built(port)
-            self.assertEqual(port.browser_name(), "minibrowser")
-
-    def test_browser_name_override_cog_without_cog_built(self):
-        with patch('os.environ', {'WPE_BROWSER': 'Cog'}):
-            port = self.make_port()
-            self.assertEqual(port.browser_name(), "cog")
-
-    def test_browser_name_override_unknown_without_cog_built(self):
-        with patch('os.environ', {'WPE_BROWSER': 'Mosaic'}):
-            port = self.make_port()
-            self.assertEqual(port.browser_name(), "minibrowser")
-
-    def test_browser_name_override_unknown_with_cog_built(self):
-        with patch('os.environ', {'WPE_BROWSER': 'Mosaic'}):
-            port = self.make_port()
-            self._mock_port_cog_is_built(port)
-            self.assertEqual(port.browser_name(), "minibrowser")
-
-    def test_browser_cog_parameters_platform_default(self):
-        with patch('os.environ', {'WPE_BROWSER': 'cog'}):
-            port = self.make_port()
-            port._executive = MockExecutive(should_log=True)
-            self._mock_port_cog_is_built(port)
-            self.assertEqual(port.browser_name(), "cog")
-            with OutputCapture(level=logging.DEBUG) as captured:
-                url = 'https://url.com'
-                port.run_minibrowser([url])
-                mock_command = captured.root.log.getvalue()
-                self.assertTrue(url in mock_command)
-                self.assertTrue('--platform=gtk4' in mock_command)
-
-    def test_browser_cog_parameters_platform_override_via_cmdline(self):
-        with patch('os.environ', {'WPE_BROWSER': 'cog'}):
-            port = self.make_port()
-            port._executive = MockExecutive(should_log=True)
-            self._mock_port_cog_is_built(port)
-            self.assertEqual(port.browser_name(), "cog")
-            with OutputCapture(level=logging.DEBUG) as captured:
-                url = 'https://url.com'
-                port.run_minibrowser(['-P', 'drm', url])
-                mock_command = captured.root.log.getvalue()
-                self.assertTrue(url in mock_command)
-                self.assertFalse('--platform' in mock_command)
-                self.assertTrue('-P' in mock_command)
-                self.assertTrue('drm' in mock_command)
-
-    def test_browser_cog_parameters_platform_override_via_environ(self):
-        with patch('os.environ', {'WPE_BROWSER': 'cog', 'COG_PLATFORM_NAME': 'drm'}):
-            port = self.make_port()
-            port._executive = MockExecutive(should_log=True)
-            self._mock_port_cog_is_built(port)
-            self.assertEqual(port.browser_name(), "cog")
-            with OutputCapture(level=logging.DEBUG) as captured:
-                url = 'https://url.com'
-                port.run_minibrowser([url])
-                mock_command = captured.root.log.getvalue()
-                self.assertTrue(url in mock_command)
-                self.assertFalse('--platform' in mock_command)
-                self.assertFalse('-P' in mock_command)
-
     def test_get_browser_path(self):
         port = self.make_port()
-        self._mock_port_cog_is_built(port)
         # do not rename or remove port.get_browser_path() without also
         # updating webkitpy/browserperfdash/plans/browser_binary_size.py
         mb_path = port.get_browser_path('MiniBrowser')
         self.assertTrue(mb_path.endswith('/MiniBrowser'))
-        cog_path = port.get_browser_path('cog')
-        self.assertTrue(cog_path.endswith('/cog'))
 
     def test_setup_environ_for_test_wpe_prefix(self):
         environment_user = {'WPE_PLATFORM':  'drm',
@@ -229,3 +190,30 @@ class WPEPortTest(port_testcase.PortTestCase):
                     self.assertEqual(environment_user[var], environment_driver_test[var])
                 else:
                     self.assertNotIn(var, environment_driver_test)
+
+    def test_driver_creates_gstreamer_registry_before_starting(self):
+        with patch('os.environ', {}), patch('sys.platform', 'linux'):
+            port = self.make_port()
+            commands = []
+
+            def create_registry(args):
+                commands.append(args)
+                port._filesystem.maybe_make_directory(port._filesystem.join(str(driver._driver_tempdir), 'appcache', 'gstreamer-1.0'))
+                return 0
+
+            port._executive = MockExecutive2(run_command_fn=create_registry)
+            driver = Driver(port, None, pixel_tests=False)
+            environment = driver._setup_environ_for_test()
+            self.assertEqual(commands, [['gst-inspect-1.0', '--version']])
+            self.assertTrue(environment['XDG_CACHE_HOME'].startswith(str(driver._driver_tempdir)))
+
+            # The registry is already in the cache directory of this driver.
+            driver._setup_environ_for_test()
+            self.assertEqual(len(commands), 1)
+
+    def test_driver_does_not_create_gstreamer_registry_with_gst_registry(self):
+        with patch('os.environ', {'GST_REGISTRY': '/user/registry.bin'}), patch('sys.platform', 'linux'):
+            port = self.make_port()
+            port._executive = MockExecutive2(run_command_fn=lambda args: self.fail('gst-inspect-1.0 should not run'))
+            environment = Driver(port, None, pixel_tests=False)._setup_environ_for_test()
+            self.assertEqual(environment['GST_REGISTRY'], '/user/registry.bin')

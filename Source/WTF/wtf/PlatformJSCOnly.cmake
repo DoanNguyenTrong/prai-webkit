@@ -91,19 +91,22 @@ elseif (APPLE)
             -DMACH_EXC_SERVER_TASKIDTOKEN_STATE -isysroot ${CMAKE_OSX_SYSROOT}
             MachExceptions.defs
         VERBATIM)
+    if (NOT USE_GLIB)
+        list(APPEND WTF_SOURCES
+            cocoa/TimeZoneCocoa.cpp
+        )
+    endif ()
     list(APPEND WTF_SOURCES
         cocoa/MemoryFootprintCocoa.cpp
-        cocoa/TimeZoneCocoa.cpp
 
         generic/MemoryPressureHandlerGeneric.cpp
 
         ${WTF_DERIVED_SOURCES_DIR}/mach_excServer.c
         ${WTF_DERIVED_SOURCES_DIR}/mach_excUser.c
     )
+
+    set_source_files_properties(darwin/OSLogPrintStream.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 elseif (CMAKE_SYSTEM_NAME MATCHES "Linux")
-    list(APPEND WTF_PUBLIC_HEADERS
-        linux/HighPriorityThreads.h
-    )
     list(APPEND WTF_SOURCES
         linux/CurrentProcessMemoryStatus.cpp
         linux/HighPriorityThreads.cpp
@@ -127,6 +130,7 @@ endif ()
 if (LOWERCASE_EVENT_LOOP_TYPE STREQUAL "glib")
     list(APPEND WTF_PUBLIC_HEADERS
         glib/FilePathWatcher.h
+        glib/GMallocString.h
         glib/GRefPtr.h
         glib/GSpanExtras.h
         glib/GTypedefs.h
@@ -138,6 +142,7 @@ if (LOWERCASE_EVENT_LOOP_TYPE STREQUAL "glib")
     )
     if (ENABLE_REMOTE_INSPECTOR)
         list(APPEND WTF_PUBLIC_HEADERS
+            glib/GLibExtras.h
             glib/GSocketMonitor.h
             glib/GUniquePtr.h
             glib/SocketConnection.h
@@ -150,6 +155,7 @@ if (LOWERCASE_EVENT_LOOP_TYPE STREQUAL "glib")
     endif ()
     if (ENABLE_JSC_GLIB_API)
         list(APPEND WTF_PUBLIC_HEADERS
+            glib/GLibExtras.h
             glib/GUniquePtr.h
             glib/GWeakPtr.h
             glib/WTFGType.h

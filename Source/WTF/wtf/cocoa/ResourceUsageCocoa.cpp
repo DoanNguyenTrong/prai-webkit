@@ -47,19 +47,19 @@ void logFootprintComparison(const std::array<TagInfo, 256>& before, const std::a
     const size_t pageSize = vmPageSize();
 
     WTFLogAlways("Per-tag breakdown of memory reclaimed by pressure handler:");
-    WTFLogAlways("  ## %16s %10s %10s %10s", "VM Tag", "Before", "After", "Diff");
+    SAFE_WTFLOGALWAYS("  ## %16s %10s %10s %10s", "VM Tag"_s, "Before"_s, "After"_s, "Diff"_s);
     for (unsigned i = 0; i < 256; ++i) {
         ssize_t dirtyBefore = before[i].dirty * pageSize;
         ssize_t dirtyAfter = after[i].dirty * pageSize;
         ssize_t dirtyDiff = dirtyAfter - dirtyBefore;
         if (!dirtyBefore && !dirtyAfter)
             continue;
-        String tagName = displayNameForVMTag(i);
+        RefPtr<StringImpl> tagName = displayNameForVMTag(i);
         if (!tagName)
-            tagName = makeString("Tag "_s, i);
-        WTFLogAlways("  %02X %16s %10ld %10ld %10ld",
+            tagName = makeString("Tag "_s, i).releaseImpl();
+        SAFE_WTFLOGALWAYS("  %02X %16s %10ld %10ld %10ld",
             i,
-            tagName.ascii().data(),
+            tagName,
             dirtyBefore,
             dirtyAfter,
             dirtyDiff

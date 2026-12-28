@@ -39,10 +39,11 @@
 #include "B3ProcedureInlines.h"
 #include "B3ValueInlines.h"
 #include "RegisterSet.h"
+#include <wtf/Borrow.h>
 #include <wtf/HashMap.h>
 #include <wtf/ListDump.h>
 
-namespace JSC { namespace B3 { namespace Air {
+namespace JSC::B3::Air {
 
 namespace {
 
@@ -68,7 +69,7 @@ void lowerAfterRegAlloc(Code& code)
 
     padInterference(code);
 
-    UncheckedKeyHashMap<Inst*, RegisterSet> usedRegisters;
+    HashMap<Inst*, RegisterSet> usedRegisters;
     
     RegLiveness liveness(code);
     for (BasicBlock* block : code) {
@@ -168,8 +169,6 @@ void lowerAfterRegAlloc(Code& code)
             }
 
             case ColdCCall: {
-                if constexpr (is32Bit())
-                    UNREACHABLE_FOR_PLATFORM(); // Needs porting when used
                 CCallValue* value = inst.origin->as<CCallValue>();
                 Kind oldKind = inst.kind;
 
@@ -227,7 +226,7 @@ void lowerAfterRegAlloc(Code& code)
                     });
 
                 if (AirLowerAfterRegAllocInternal::verbose)
-                    dataLog("Pre-call pairs for ", inst, ": ", listDump(pairs), "\n");
+                    dataLog("Pre-call pairs for ", inst, ": ", listDump(borrow(pairs)), "\n");
                 
                 insertionSet.insertInsts(
                     instIndex, emitShuffle(code, pairs, gpScratch, fpScratch, inst.origin));
@@ -283,7 +282,7 @@ void lowerAfterRegAlloc(Code& code)
         dataLog("Code after lowerAfterRegAlloc:\n", code);
 }
 
-} } } // namespace JSC::B3::Air
+} // namespace JSC::B3::Air
 
 #endif // ENABLE(B3_JIT)
 

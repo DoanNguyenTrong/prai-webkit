@@ -30,18 +30,12 @@
 
 #include "MachineStackMarker.h"
 #include <wtf/NeverDestroyed.h>
-#include <wtf/ThreadMessage.h>
 
-namespace JSC { namespace Wasm {
-
+namespace JSC::Wasm {
 
 inline MachineThreads& wasmThreads()
 {
-    static LazyNeverDestroyed<MachineThreads> threads;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        threads.construct();
-    });
+    static NeverDestroyed<MachineThreads> threads;
 
     return threads;
 }
@@ -51,19 +45,24 @@ void startTrackingCurrentThread()
     wasmThreads().addCurrentThread();
 }
 
-void resetInstructionCacheOnAllThreads()
+// FIXME: Use Linux's membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE) here.
+void barrierInstructionCacheOnAllThreads()
 {
+#if CPU(X86_64)
+    return;
+#else
     Locker locker { wasmThreads().getLock() };
-    ThreadSuspendLocker threadSuspendLocker;
-    for (auto& thread : wasmThreads().threads(locker)) {
-        sendMessage(threadSuspendLocker, thread.get(), [] (const PlatformRegisters&) {
-            // It's likely that the signal handler will already reset the instruction cache but we might as well be sure.
+    Thread& currentThread = Thread::currentSingleton();
+    for (Ref thread : wasmThreads().threads(locker)) {
+        if (thread.ptr() == &currentThread) {
             WTF::crossModifyingCodeFence();
-        });
+            continue;
+        }
+        thread->barrierInstructionCache();
     }
+#endif
 }
 
-    
-} } // namespace JSC::Wasm
+} // namespace JSC::Wasm
 
 #endif // ENABLE(WEBASSEMBLY)

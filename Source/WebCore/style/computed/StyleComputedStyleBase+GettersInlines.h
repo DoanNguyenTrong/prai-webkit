@@ -81,8 +81,7 @@
 #include <WebCore/StyleWebKitLocale.h>
 #include <WebCore/ViewTimeline.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 // MARK: - ComputedStyleBase::NonInheritedFlags
 
@@ -99,19 +98,9 @@ inline bool ComputedStyleBase::NonInheritedFlags::hasAnyPublicPseudoStyles() con
 
 // MARK: - Non-property getters
 
-inline bool ComputedStyleBase::usesViewportUnits() const
+inline const Color& ComputedStyleBase::colorForHighlight() const
 {
-    return m_nonInheritedFlags.usesViewportUnits;
-}
-
-inline bool ComputedStyleBase::isContainerDependent() const
-{
-    return m_nonInheritedFlags.isContainerDependent;
-}
-
-inline bool ComputedStyleBase::useTreeCountingFunctions() const
-{
-    return m_nonInheritedFlags.useTreeCountingFunctions;
+    return m_inheritedRareData->colorForHighlight;
 }
 
 inline InsideLink ComputedStyleBase::insideLink() const
@@ -124,24 +113,9 @@ inline bool ComputedStyleBase::isLink() const
     return m_nonInheritedFlags.isLink;
 }
 
-inline bool ComputedStyleBase::firstChildState() const
+inline bool ComputedStyleBase::hasAuthorHighlightColors() const
 {
-    return m_nonInheritedFlags.firstChildState;
-}
-
-inline bool ComputedStyleBase::lastChildState() const
-{
-    return m_nonInheritedFlags.lastChildState;
-}
-
-inline bool ComputedStyleBase::hasExplicitlyInheritedProperties() const
-{
-    return m_nonInheritedFlags.hasExplicitlyInheritedProperties;
-}
-
-inline bool ComputedStyleBase::disallowsFastPathInheritance() const
-{
-    return m_nonInheritedFlags.disallowsFastPathInheritance;
+    return m_nonInheritedFlags.hasAuthorHighlightColors;
 }
 
 inline bool ComputedStyleBase::effectiveInert() const
@@ -159,6 +133,18 @@ inline bool ComputedStyleBase::effectiveWrapInsideAvoid() const
     return m_inheritedRareData->effectiveWrapInsideAvoid;
 }
 
+#if ENABLE(SPATIAL_PORTAL)
+inline bool ComputedStyleBase::isInSpatialPortalScope() const
+{
+    return m_inheritedRareData->isInSpatialPortalScope;
+}
+
+inline bool ComputedStyleBase::hasSpatialPortalAncestor() const
+{
+    return m_inheritedRareData->hasSpatialPortalAncestor;
+}
+#endif
+
 inline bool ComputedStyleBase::insideDefaultButton() const
 {
     return m_inheritedRareData->insideDefaultButton;
@@ -169,25 +155,54 @@ inline bool ComputedStyleBase::insideSubmitButton() const
     return m_inheritedRareData->insideSubmitButton;
 }
 
+inline bool ComputedStyleBase::inBaseAppearanceSubtree() const
+{
+    return m_inheritedRareData->inBaseAppearanceSubtree;
+}
+
 inline bool ComputedStyleBase::isInSubtreeWithBlendMode() const
 {
     return m_inheritedRareData->isInSubtreeWithBlendMode;
 }
 
-inline bool ComputedStyleBase::isForceHidden() const
+#if ENABLE(ADAPTIVE_DARK_MODE)
+inline bool ComputedStyleBase::isAffectedBySmartImageResizer() const
 {
-    return m_inheritedRareData->isForceHidden;
+    return m_inheritedRareData->isAffectedBySmartImageResizer;
 }
 
-inline bool ComputedStyleBase::hasDisplayAffectedByAnimations() const
+inline AppleColorFilterOverride ComputedStyleBase::appleColorFilterOverride() const
 {
-    return m_nonInheritedData->miscData->hasDisplayAffectedByAnimations;
+    return static_cast<AppleColorFilterOverride>(m_inheritedRareData->appleColorFilterOverride);
+}
+#endif
+
+inline bool ComputedStyleBase::isForceHidden() const
+{
+    return isForceHiddenByPositionVisibility() || isHiddenByVisibilityAdjustment();
+}
+
+inline bool ComputedStyleBase::isForceHiddenByPositionVisibility() const
+{
+    return m_inheritedRareData->isForceHiddenByPositionVisibility;
+}
+
+inline bool ComputedStyleBase::isHiddenByVisibilityAdjustment() const
+{
+    return m_inheritedRareData->isHiddenByVisibilityAdjustment;
 }
 
 inline bool ComputedStyleBase::transformStyleForcedToFlat() const
 {
     return static_cast<bool>(m_nonInheritedData->rareData->transformStyleForcedToFlat);
 }
+
+#if ENABLE(SPATIAL_SCENE_SELECTION)
+inline bool ComputedStyleBase::prefersSpatialSceneLayer() const
+{
+    return static_cast<bool>(m_nonInheritedData->rareData->prefersSpatialSceneLayer);
+}
+#endif
 
 inline bool ComputedStyleBase::usesAnchorFunctions() const
 {
@@ -219,11 +234,6 @@ inline OptionSet<EventListenerRegionType> ComputedStyleBase::eventListenerRegion
     return m_inheritedRareData->eventListenerRegionTypes;
 }
 
-inline bool ComputedStyleBase::hasAttrContent() const
-{
-    return m_nonInheritedData->miscData->hasAttrContent;
-}
-
 inline std::optional<size_t> ComputedStyleBase::usedPositionOptionIndex() const
 {
     return m_nonInheritedData->rareData->usedPositionOptionIndex;
@@ -242,6 +252,11 @@ inline StyleAppearance ComputedStyleBase::usedAppearance() const
 inline ContentVisibility ComputedStyleBase::usedContentVisibility() const
 {
     return static_cast<ContentVisibility>(m_inheritedRareData->usedContentVisibility);
+}
+
+inline UserSelect ComputedStyleBase::usedUserSelectIgnoringEffectivelyInert() const
+{
+    return static_cast<UserSelect>(m_inheritedRareData->usedUserSelect);
 }
 
 inline TouchAction ComputedStyleBase::usedTouchAction() const
@@ -268,6 +283,11 @@ inline std::optional<PseudoElementType> ComputedStyleBase::pseudoElementType() c
     return m_nonInheritedFlags.pseudoElementType ? std::make_optional(static_cast<PseudoElementType>(m_nonInheritedFlags.pseudoElementType - 1)) : std::nullopt;
 }
 
+inline bool ComputedStyleBase::isListMarkerStyle() const
+{
+    return pseudoElementType() == PseudoElementType::Marker;
+}
+
 inline std::optional<PseudoElementType> pseudoElementType(const ComputedStyleBase& style)
 {
     return style.pseudoElementType();
@@ -278,9 +298,19 @@ inline const AtomString& ComputedStyleBase::pseudoElementNameArgument() const
     return m_nonInheritedData->rareData->pseudoElementNameArgument;
 }
 
+inline EnumSet<PseudoElementType> ComputedStyleBase::highlightPseudoElementTypes() const
+{
+    return EnumSet<PseudoElementType>::fromRaw(m_nonInheritedFlags.pseudoBits) & allHighlightPseudoElementTypes;
+}
+
 inline bool ComputedStyleBase::hasPseudoStyle(PseudoElementType pseudo) const
 {
     return m_nonInheritedFlags.hasPseudoStyle(pseudo);
+}
+
+inline PseudoElementBoxGeneration ComputedStyleBase::pseudoElementBoxGeneration() const
+{
+    return static_cast<PseudoElementBoxGeneration>(m_nonInheritedFlags.pseudoElementBoxGeneration);
 }
 
 inline bool ComputedStyleBase::hasAnyPublicPseudoStyles() const
@@ -302,24 +332,26 @@ inline const CustomPropertyData& ComputedStyleBase::nonInheritedCustomProperties
 
 // MARK: - Zoom
 
-inline bool ComputedStyleBase::evaluationTimeZoomEnabled() const
-{
-    return m_inheritedRareData->evaluationTimeZoomEnabled;
-}
-
 inline bool ComputedStyleBase::useSVGZoomRulesForLength() const
 {
-    return m_nonInheritedData->rareData->useSVGZoomRulesForLength;
+    return m_nonInheritedFlags.useSVGZoomRulesForLength;
+}
+
+inline bool ComputedStyleBase::hasZeroEffectiveBorderWidths() const
+{
+    ASSERT(m_nonInheritedFlags.hasZeroEffectiveBorderWidths == computeHasZeroEffectiveBorderWidths());
+    return m_nonInheritedFlags.hasZeroEffectiveBorderWidths;
+}
+
+inline bool ComputedStyleBase::hasZeroPadding() const
+{
+    ASSERT(m_nonInheritedFlags.hasZeroPadding == computeHasZeroPadding());
+    return m_nonInheritedFlags.hasZeroPadding;
 }
 
 inline float ComputedStyleBase::usedZoom() const
 {
     return m_inheritedRareData->usedZoom;
-}
-
-inline float ComputedStyleBase::deviceScaleFactor() const
-{
-    return m_inheritedRareData->deviceScaleFactor;
 }
 
 inline ZoomFactor ComputedStyleBase::usedZoomForLength() const
@@ -331,10 +363,7 @@ inline ZoomFactor ComputedStyleBase::usedZoomForLength() const
     if (useSVGZoomRulesForLength())
         return unzoomed;
 
-    if (evaluationTimeZoomEnabled())
-        return ZoomFactor(usedZoom());
-
-    return unzoomed;
+    return ZoomFactor(usedZoom());
 }
 
 // MARK: - Fonts
@@ -344,9 +373,9 @@ inline const FontCascade& ComputedStyleBase::fontCascade() const
     return m_inheritedData->fontData->fontCascade;
 }
 
-inline WebkitLocale ComputedStyleBase::computedLocale() const
+inline WebkitLocale ComputedStyleBase::usedLocale() const
 {
-    return fontDescription().computedLocale();
+    return fontDescription().usedLocale();
 }
 
 inline float ComputedStyleBase::usedLetterSpacing() const
@@ -481,6 +510,27 @@ inline const BorderValue& ComputedStyleBase::columnRule() const
     return m_nonInheritedData->miscData->multiCol->columnRule;
 }
 
+inline bool ComputedStyleBase::hasLegacyLineClamp() const
+{
+    return static_cast<OverflowContinue>(m_nonInheritedData->rareData->overflowContinue) == OverflowContinue::WebkitLegacy && !m_nonInheritedData->rareData->maxLines.isAuto();
+}
+
+// MARK: - Used colors
+
+inline WebCore::Color ComputedStyleBase::usedColor() const
+{
+    if (m_inheritedRareData->overrideColor) [[unlikely]]
+        return *m_inheritedRareData->overrideColor;
+    return m_inheritedData->color;
+}
+
+inline WebCore::Color ComputedStyleBase::usedVisitedLinkColor() const
+{
+    if (m_inheritedRareData->overrideVisitedLinkColor) [[unlikely]]
+        return *m_inheritedRareData->overrideVisitedLinkColor;
+    return m_inheritedData->visitedLinkColor;
+}
+
 // MARK: - Properties/descriptors that are not yet generated
 
 inline CursorType ComputedStyleBase::cursorType() const
@@ -495,5 +545,4 @@ inline const PageSize& ComputedStyleBase::pageSize() const
     return m_nonInheritedData->rareData->pageSize;
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

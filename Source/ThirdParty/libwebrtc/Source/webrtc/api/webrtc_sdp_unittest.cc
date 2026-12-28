@@ -8,10 +8,11 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include "api/webrtc_sdp.h"
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -51,20 +52,19 @@
 #include "test/gmock.h"
 #include "test/gtest.h"
 
-#ifdef WEBRTC_ANDROID
-#include "pc/test/android_test_initializer.h"
-#endif
-#include "api/webrtc_sdp.h"
-
 namespace webrtc {
 
 namespace {
 
 using ::testing::ElementsAre;
 using ::testing::Field;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::IsNull;
+using ::testing::Not;
 using ::testing::NotNull;
 using ::testing::Property;
+using ::testing::SizeIs;
 
 constexpr uint32_t kDefaultSctpPort = 5000;
 constexpr uint16_t kUnusualSctpPort = 9556;
@@ -83,7 +83,7 @@ constexpr char kFingerprint[] =
     "a=fingerprint:sha-1 "
     "4A:AD:B9:B1:3F:82:18:3B:54:02:12:DF:3E:5D:49:6B:19:E5:7C:AB\r\n";
 constexpr char kExtmapAllowMixed[] = "a=extmap-allow-mixed\r\n";
-constexpr int kExtmapId = 1;
+constexpr RtpHeaderExtensionId kExtmapId(1);
 constexpr char kExtmapUri[] = "http://example.com/082005/ext.htm#ttime";
 constexpr char kExtmap[] =
     "a=extmap:1 http://example.com/082005/ext.htm#ttime\r\n";
@@ -974,9 +974,6 @@ std::unique_ptr<IceCandidate> NewCandidate(absl::string_view sdp,
 class WebRtcSdpTest : public ::testing::Test {
  public:
   WebRtcSdpTest() {
-#ifdef WEBRTC_ANDROID
-    InitializeAndroidObjects();
-#endif
     // AudioContentDescription
     audio_desc_ = CreateAudioContentDescription();
     StreamParams audio_stream;
@@ -1943,7 +1940,6 @@ class WebRtcSdpTest : public ::testing::Test {
     std::string sdp_video =
         "m=video 3457 RTP/SAVPF 101\r\n"
         "a=rtpmap:101 VP8/90000\r\n"
-        "a=rtcp-fb:101 goog-lntf\r\n"
         "a=rtcp-fb:101 nack\r\n"
         "a=rtcp-fb:101 nack pli\r\n"
         "a=rtcp-fb:101 goog-remb\r\n";
@@ -1979,8 +1975,6 @@ class WebRtcSdpTest : public ::testing::Test {
     Codec vp8 = vcd->codecs()[0];
     EXPECT_EQ(vp8.name, "VP8");
     EXPECT_EQ(101, vp8.id);
-    EXPECT_TRUE(vp8.HasFeedbackParam(
-        FeedbackParam(kRtcpFbParamLntf, kParamValueEmpty)));
     EXPECT_TRUE(vp8.HasFeedbackParam(
         FeedbackParam(kRtcpFbParamNack, kParamValueEmpty)));
     EXPECT_TRUE(vp8.HasFeedbackParam(
@@ -2087,6 +2081,39 @@ TEST_F(WebRtcSdpTest, SerializeSessionDescriptionEmpty) {
 TEST_F(WebRtcSdpTest, SerializeSessionDescriptionWithoutCandidates) {
   // Session description with desc but without candidates.
   EXPECT_EQ(SdpSerialize(MakeDescriptionWithoutCandidates()), kSdpString);
+}
+
+// Tests that each m= section is serialized with its own transport info even
+// when the transport infos are not stored in the same order as the contents.
+TEST_F(WebRtcSdpTest, SerializeSessionDescriptionWithTransportInfosOutOfOrder) {
+  TransportInfo audio_transport_info =
+      *desc_.GetTransportInfoByName(kAudioContentName);
+  ASSERT_TRUE(desc_.RemoveTransportInfoByName(kAudioContentName));
+  desc_.AddTransportInfo(audio_transport_info);
+  ASSERT_EQ(desc_.transport_infos()[0].content_name, kVideoContentName);
+  TestMismatch(std::string(kSdpFullString),
+               SdpSerialize(NewSessionDescriptionWithCandidates()));
+}
+
+// Tests that the a=rtcp line uses the address of an IPv6 RTCP candidate.
+TEST_F(WebRtcSdpTest, SerializeRtcpLineWithIpv6Candidate) {
+  std::unique_ptr<SessionDescriptionInterface> jdesc =
+      NewSessionDescriptionNoCandidates();
+  ASSERT_THAT(jdesc, NotNull());
+  Candidate candidate(ICE_CANDIDATE_COMPONENT_RTCP, "udp",
+                      SocketAddress("::1", 1235), kCandidatePriority, "", "",
+                      IceCandidateType::kHost, kCandidateGeneration,
+                      kCandidateFoundation1);
+  IceCandidate ice_candidate(kAudioContentName, 0, candidate);
+  ASSERT_TRUE(jdesc->AddCandidate(&ice_candidate));
+  EXPECT_THAT(SdpSerialize(jdesc), HasSubstr("a=rtcp:1235 IN IP6 ::1\r\n"));
+}
+
+// Tests that an m= section without codecs is serialized with a fmt of 0.
+TEST_F(WebRtcSdpTest, SerializeMediaSectionWithoutCodecs) {
+  audio_desc_->set_codecs({});
+  EXPECT_THAT(SdpSerialize(MakeDescriptionWithoutCandidates()),
+              HasSubstr("m=audio 9 RTP/SAVPF 0\r\n"));
 }
 
 TEST_F(WebRtcSdpTest, SerializeSessionDescriptionWithBundles) {
@@ -2365,6 +2392,21 @@ TEST_F(WebRtcSdpTest, DeserializeSessionDescription) {
   // Deserialize & Verify
   EXPECT_TRUE(
       CompareSessionDescription(jdesc_, SdpDeserialize(kSdpFullString)));
+}
+
+// Tests that duplicate a=candidate lines within one m= section only add one
+// candidate to the candidate collection of that m= section.
+TEST_F(WebRtcSdpTest, DeserializeSessionDescriptionWithDuplicateCandidate) {
+  std::string sdp = kSdpFullString;
+  const std::string candidate_line =
+      "a=candidate:a0+B/1 1 udp 2130706432 192.168.1.5 1234 typ host "
+      "generation 2\r\n";
+  InjectAfter(candidate_line, candidate_line, &sdp);
+  std::unique_ptr<SessionDescriptionInterface> jdesc = SdpDeserialize(sdp);
+  ASSERT_THAT(jdesc, NotNull());
+  ASSERT_THAT(jdesc->candidates(0), NotNull());
+  EXPECT_EQ(jdesc->candidates(0)->count(), jdesc_->candidates(0)->count());
+  EXPECT_TRUE(CompareSessionDescription(jdesc_, jdesc));
 }
 
 TEST_F(WebRtcSdpTest, DeserializeSessionDescriptionWithoutMline) {
@@ -3221,6 +3263,10 @@ TEST_F(WebRtcSdpTest, DeserializeSdpWithInvalidAttributeValue) {
   // ssrc
   ExpectParseFailure("a=ssrc:1", "a=ssrc:badvalue");
   ExpectParseFailure("a=ssrc-group:FEC 2 3", "a=ssrc-group:FEC badvalue 3");
+  ExpectParseFailure(
+      "a=ssrc-group:FEC 2 3",
+      "a=ssrc-group:FEC 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 "
+      "22 23 24 25 26 27 28 29 30 31 32 33 34 35");
   // rtpmap
   ExpectParseFailure("a=rtpmap:111 ", "a=rtpmap:badvalue ");
   ExpectParseFailure("opus/48000/2", "opus/badvalue/2");
@@ -3254,6 +3300,49 @@ TEST_F(WebRtcSdpTest, DeserializeSdpWithInvalidAttributeValue) {
   ExpectParseFailureWithNewLines("a=mid:video_content_name\r\n",
                                  "a=extmap:badvalue http://example.com\r\n",
                                  "a=extmap:badvalue http://example.com");
+}
+
+TEST_F(WebRtcSdpTest, DeserializeSdpWithInvalidExtmapUri) {
+  // Test raw control characters
+  ExpectParseFailureWithNewLines("a=mid:video_content_name\r\n",
+                                 "a=extmap:1 http://example.com/\x01\r\n",
+                                 "a=extmap:1 http://example.com/\x01");
+
+  // Test percent-encoded control characters
+  ExpectParseFailureWithNewLines("a=mid:video_content_name\r\n",
+                                 "a=extmap:1 http://example.com/%0a\r\n",
+                                 "a=extmap:1 http://example.com/%0a");
+  ExpectParseFailureWithNewLines("a=mid:video_content_name\r\n",
+                                 "a=extmap:1 http://example.com/%0d\r\n",
+                                 "a=extmap:1 http://example.com/%0d");
+  ExpectParseFailureWithNewLines("a=mid:video_content_name\r\n",
+                                 "a=extmap:1 http://example.com/%1f\r\n",
+                                 "a=extmap:1 http://example.com/%1f");
+  ExpectParseFailureWithNewLines("a=mid:video_content_name\r\n",
+                                 "a=extmap:1 http://example.com/%7f\r\n",
+                                 "a=extmap:1 http://example.com/%7f");
+
+  // Test invalid percent encoding
+  ExpectParseFailureWithNewLines("a=mid:video_content_name\r\n",
+                                 "a=extmap:1 http://example.com/%\r\n",
+                                 "a=extmap:1 http://example.com/%");
+  ExpectParseFailureWithNewLines("a=mid:video_content_name\r\n",
+                                 "a=extmap:1 http://example.com/%7\r\n",
+                                 "a=extmap:1 http://example.com/%7");
+  ExpectParseFailureWithNewLines("a=mid:video_content_name\r\n",
+                                 "a=extmap:1 http://example.com/%7g\r\n",
+                                 "a=extmap:1 http://example.com/%7g");
+
+  // Test valid percent-encoded characters (should succeed)
+  std::string sdp_with_valid_percent =
+      "v=0\r\n"
+      "o=- 18446744069414584320 18446462598732840960 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "m=video 9 RTP/SAVPF 100\r\n"
+      "a=mid:video_content_name\r\n"
+      "a=extmap:1 http://example.com/foo%20bar\r\n";
+  EXPECT_THAT(SdpDeserialize(sdp_with_valid_percent), NotNull());
 }
 
 TEST_F(WebRtcSdpTest, DeserializeSdpWithReorderedPltypes) {
@@ -3318,6 +3407,59 @@ TEST_F(WebRtcSdpTest, DeserializeSerializeRtcpWithCcfb) {
   TestDeserializeRtcpFb(jdesc_output, /* use_wildcard= */ true,
                         /* use_ccfb= */ true);
   TestSerialize(jdesc_output);
+}
+
+TEST_F(WebRtcSdpTest, DeserializeSerializeRtcpXrRcvrRtt) {
+  const char kSdpWithRcvrRtt[] =
+      "v=0\r\n"
+      "o=- 18446744069414584320 18446462598732840960 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "m=audio 9 RTP/SAVPF 111\r\n"
+      "a=rtpmap:111 opus/48000/2\r\n"
+      "a=rtcp-xr:rcvr-rtt=all\r\n";
+
+  // Deserialize: rcvr-rtt sets the single receive-non-sender-RTT flag.
+  std::unique_ptr<SessionDescriptionInterface> jdesc =
+      SdpDeserialize(kSdpWithRcvrRtt);
+  ASSERT_THAT(jdesc, NotNull());
+  const AudioContentDescription* acd =
+      GetFirstAudioContentDescription(jdesc->description());
+  ASSERT_THAT(acd, NotNull());
+  EXPECT_TRUE(acd->receive_non_sender_rtt());
+
+  // Serialize: the flag emits the standard rtcp-xr form only. The legacy
+  // rtcp-fb rrtr is never generated from it.
+  std::string reserialized = SdpSerialize(*jdesc);
+  EXPECT_THAT(reserialized, HasSubstr("a=rtcp-xr:rcvr-rtt=all"));
+  EXPECT_THAT(reserialized, Not(HasSubstr("rrtr")));
+}
+
+// The legacy non-standard a=rtcp-fb:<pt> rrtr stays a codec feedback param,
+// separate from the rcvr-rtt flag, and round-trips unchanged.
+TEST_F(WebRtcSdpTest, DeserializeSerializeLegacyRtcpFbRrtr) {
+  const char kSdpWithFbRrtr[] =
+      "v=0\r\n"
+      "o=- 18446744069414584320 18446462598732840960 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "m=audio 9 RTP/SAVPF 111\r\n"
+      "a=rtpmap:111 opus/48000/2\r\n"
+      "a=rtcp-fb:111 rrtr\r\n";
+  std::unique_ptr<SessionDescriptionInterface> jdesc =
+      SdpDeserialize(kSdpWithFbRrtr);
+  ASSERT_THAT(jdesc, NotNull());
+  const AudioContentDescription* acd =
+      GetFirstAudioContentDescription(jdesc->description());
+  ASSERT_THAT(acd, NotNull());
+  EXPECT_FALSE(acd->receive_non_sender_rtt());
+  ASSERT_THAT(acd->codecs(), SizeIs(1));
+  EXPECT_TRUE(acd->codecs()[0].HasFeedbackParam(
+      FeedbackParam(kRtcpFbParamRrtr, kParamValueEmpty)));
+
+  std::string reserialized = SdpSerialize(*jdesc);
+  EXPECT_THAT(reserialized, HasSubstr("a=rtcp-fb:111 rrtr"));
+  EXPECT_THAT(reserialized, Not(HasSubstr("a=rtcp-xr")));
 }
 
 TEST_F(WebRtcSdpTest, DeserializeVideoFmtp) {
@@ -3928,29 +4070,6 @@ TEST_F(WebRtcSdpTest, DeserializingNegativeBandwidthLimitFails) {
   ExpectParseFailure(std::string(kSdpWithNegativeBandwidth), "b=AS:-1000");
 }
 
-// An exception to the above rule: a value of -1 for b=AS should just be
-// ignored, resulting in "kAutoBandwidth" in the deserialized object.
-// Applications historically may be using "b=AS:-1" to mean "no bandwidth
-// limit", but this is now what ommitting the attribute entirely will do, so
-// ignoring it will have the intended effect.
-TEST_F(WebRtcSdpTest, BandwidthLimitOfNegativeOneIgnored) {
-  static const char kSdpWithBandwidthOfNegativeOne[] =
-      "v=0\r\n"
-      "o=- 18446744069414584320 18446462598732840960 IN IP4 127.0.0.1\r\n"
-      "s=-\r\n"
-      "t=0 0\r\n"
-      "m=video 3457 RTP/SAVPF 120\r\n"
-      "b=AS:-1\r\n";
-
-  std::unique_ptr<SessionDescriptionInterface> jdesc_output =
-      SdpDeserialize(kSdpWithBandwidthOfNegativeOne);
-  ASSERT_THAT(jdesc_output, NotNull());
-  const VideoContentDescription* vcd =
-      GetFirstVideoContentDescription(jdesc_output->description());
-  ASSERT_THAT(vcd, NotNull());
-  EXPECT_EQ(kAutoBandwidth, vcd->bandwidth());
-}
-
 TEST_F(WebRtcSdpTest, SdpBandwidthMetrics) {
   metrics::Reset();
   auto get_sdp = [](absl::string_view value) {
@@ -3964,10 +4083,11 @@ TEST_F(WebRtcSdpTest, SdpBandwidthMetrics) {
     return sb.Release();
   };
 
-  // kSdpBandwidthNegativeOne
+  // This used to be kSdpBandwidthNegativeOne, but special
+  // treatment is removed.
   SdpDeserialize(get_sdp("-1"));
   EXPECT_METRIC_EQ(1, metrics::NumEvents("WebRTC.PeerConnection.SdpBandwidth",
-                                         kSdpBandwidthNegativeOne));
+                                         kSdpBandwidthNegative));
 
   // kSdpBandwidthZero
   SdpDeserialize(get_sdp("0"));
@@ -3986,7 +4106,7 @@ TEST_F(WebRtcSdpTest, SdpBandwidthMetrics) {
 
   // kSdpBandwidthNegative
   SdpDeserialize(get_sdp("-1000"));
-  EXPECT_METRIC_EQ(1, metrics::NumEvents("WebRTC.PeerConnection.SdpBandwidth",
+  EXPECT_METRIC_EQ(2, metrics::NumEvents("WebRTC.PeerConnection.SdpBandwidth",
                                          kSdpBandwidthNegative));
 
   // kSdpBandwidthParseFailure
@@ -4265,6 +4385,85 @@ TEST_F(WebRtcSdpTest, DeserializeMsidAttributeWithoutAppDataDuplicate) {
   EXPECT_EQ(stream.stream_ids()[0], "stream_id");
   // Track id is randomly generated.
   EXPECT_NE(stream.id, "");
+}
+
+// Tests that with a=msid signaling all SSRCs of an m= section end up in a
+// single StreamParams, and that a track id is generated when a=msid has no
+// appdata.
+TEST_F(WebRtcSdpTest, DeserializeMsidAttributeWithoutAppDataWithSsrcs) {
+  std::string sdp =
+      "v=0\r\n"
+      "o=- 18446744069414584320 18446462598732840960 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "m=video 9 RTP/SAVPF 96\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=rtpmap:96 VP8/90000\r\n"
+      "a=msid:stream_id\r\n"
+      "a=ssrc-group:FID 1 2\r\n"
+      "a=ssrc:1 cname:stream_cname\r\n"
+      "a=ssrc:2 cname:stream_cname\r\n";
+
+  std::unique_ptr<SessionDescriptionInterface> jdesc_output =
+      SdpDeserialize(sdp);
+  ASSERT_THAT(jdesc_output, NotNull());
+  const StreamParamsVec& streams =
+      jdesc_output->description()->contents()[0].media_description()->streams();
+  ASSERT_THAT(streams, SizeIs(1));
+  EXPECT_THAT(streams[0].ssrcs, ElementsAre(1u, 2u));
+  EXPECT_EQ(streams[0].cname, "stream_cname");
+  EXPECT_THAT(streams[0].stream_ids(), ElementsAre("stream_id"));
+  // Track id is randomly generated.
+  EXPECT_NE(streams[0].id, "");
+}
+
+// Tests that an a=ssrc msid line without appdata does not clear a track id
+// signaled by an earlier a=ssrc msid line for the same SSRC.
+TEST_F(WebRtcSdpTest, DeserializeSsrcMsidWithoutAppDataKeepsTrackId) {
+  std::string sdp =
+      "v=0\r\n"
+      "o=- 18446744069414584320 18446462598732840960 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "m=audio 9 RTP/SAVPF 111\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=rtpmap:111 opus/48000/2\r\n"
+      "a=ssrc:1 cname:stream_cname\r\n"
+      "a=ssrc:1 msid:stream_id track_id\r\n"
+      "a=ssrc:1 msid:stream_id2\r\n";
+
+  std::unique_ptr<SessionDescriptionInterface> jdesc_output =
+      SdpDeserialize(sdp);
+  ASSERT_THAT(jdesc_output, NotNull());
+  const StreamParamsVec& streams =
+      jdesc_output->description()->contents()[0].media_description()->streams();
+  ASSERT_THAT(streams, SizeIs(1));
+  EXPECT_EQ(streams[0].id, "track_id");
+  EXPECT_THAT(streams[0].stream_ids(), ElementsAre("stream_id2"));
+}
+
+// Tests that attribute names are matched exactly and not by prefix.
+TEST_F(WebRtcSdpTest, DeserializeIgnoresAttributesWithKnownPrefix) {
+  std::string sdp =
+      "v=0\r\n"
+      "o=- 18446744069414584320 18446462598732840960 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "m=audio 9 RTP/SAVPF 111\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=rtcp-mux-only\r\n"
+      "a=extmapx:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\n"
+      "a=ssrcx:1 cname:stream_cname\r\n"
+      "a=rtpmap:111 opus/48000/2\r\n";
+
+  std::unique_ptr<SessionDescriptionInterface> jdesc_output =
+      SdpDeserialize(sdp);
+  ASSERT_THAT(jdesc_output, NotNull());
+  const MediaContentDescription* media_desc =
+      jdesc_output->description()->contents()[0].media_description();
+  EXPECT_FALSE(media_desc->rtcp_mux());
+  EXPECT_THAT(media_desc->rtp_header_extensions(), IsEmpty());
+  EXPECT_THAT(media_desc->streams(), IsEmpty());
 }
 
 TEST_F(WebRtcSdpTest, DeserializeMsidAttributeWithoutAppDataMixed) {
@@ -5188,6 +5387,8 @@ TEST_F(WebRtcSdpTest, SctpProtocolWithNonApplication) {
   ASSERT_NE(desc, nullptr);
   std::string serialized;
   EXPECT_TRUE(desc->ToString(&serialized));
+  // Unsupported media sections are rejected and serialized with a fmt of 0.
+  EXPECT_THAT(serialized, HasSubstr("m=unsupported 0 UDP/DTLS/SCTP 0\r\n"));
 }
 
 TEST_F(WebRtcSdpTest, RejectsInvalidCharactersInBundleGroup) {
@@ -5267,6 +5468,69 @@ TEST_F(WebRtcSdpTest, SframeAttributeRoundTrip) {
                   ->contents()[1]
                   .media_description()
                   ->sframe_enabled());
+}
+
+TEST_F(WebRtcSdpTest, DeserializeSdpWithZeroExtmapId) {
+  std::string sdp = kSdpString;
+  std::string invalid_extmap =
+      "a=extmap:0 http://example.com/082005/ext.htm#ttime\r\n";
+  InjectAfter("a=mid:audio_content_name\r\n", invalid_extmap, &sdp);
+  SdpParseError error;
+  std::unique_ptr<SessionDescriptionInterface> output =
+      SdpDeserialize(sdp, &error);
+
+  ASSERT_THAT(output, IsNull());
+  EXPECT_EQ(error.line, "a=extmap:0 http://example.com/082005/ext.htm#ttime");
+}
+
+TEST_F(WebRtcSdpTest, DeserializeSdpWithTooLargeExtmapId) {
+  std::string sdp = kSdpString;
+  std::string invalid_extmap =
+      "a=extmap:256 http://example.com/082005/ext.htm#ttime\r\n";
+  InjectAfter("a=mid:audio_content_name\r\n", invalid_extmap, &sdp);
+  SdpParseError error;
+  std::unique_ptr<SessionDescriptionInterface> output =
+      SdpDeserialize(sdp, &error);
+
+  ASSERT_THAT(output, IsNull());
+  EXPECT_EQ(error.line, "a=extmap:256 http://example.com/082005/ext.htm#ttime");
+}
+
+TEST_F(WebRtcSdpTest, RejectsNegativeAudioMaxptime) {
+  std::string sdp =
+      "v=0\r\n"
+      "o=- 2722475918447876005 2 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=rtcp:9 IN IP4 0.0.0.0\r\n"
+      "a=mid:0\r\n"
+      "a=rtpmap:111 opus/48000/2\r\n"
+      "a=maxptime:-1\r\n";
+  SdpParseError error;
+  EXPECT_THAT(CreateSessionDescription(SdpType::kOffer, sdp, &error), IsNull());
+  EXPECT_THAT(error.description,
+              HasSubstr("maxptime (-1) cannot be less than minptime (0)"));
+}
+
+TEST_F(WebRtcSdpTest, RejectsAudioMaxptimeLessThanMinptime) {
+  std::string sdp =
+      "v=0\r\n"
+      "o=- 2722475918447876005 2 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=rtcp:9 IN IP4 0.0.0.0\r\n"
+      "a=mid:0\r\n"
+      "a=rtpmap:111 opus/48000/2\r\n"
+      "a=fmtp:111 minptime=20\r\n"
+      "a=maxptime:10\r\n";
+  SdpParseError error;
+  EXPECT_THAT(CreateSessionDescription(SdpType::kOffer, sdp, &error), IsNull());
+  EXPECT_THAT(error.description,
+              HasSubstr("maxptime (10) cannot be less than minptime (20)"));
 }
 
 }  // namespace

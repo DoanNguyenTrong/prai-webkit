@@ -264,8 +264,14 @@ WI.SourceCodeTextEditor = class SourceCodeTextEditor extends WI.TextEditor
                 queryRegex.lastIndex = 0;
 
                 // Search the line and mark the ranges.
-                var lineMatch = null;
+                let lineMatch;
                 while (queryRegex.lastIndex + query.length <= line.length && (lineMatch = queryRegex.exec(line))) {
+                    // An empty match doesn't advance `lastIndex`, so skip it to avoid looping forever.
+                    if (!lineMatch[0].length) {
+                        ++queryRegex.lastIndex;
+                        continue;
+                    }
+
                     var resultTextRange = new WI.TextRange(matchLineNumber, lineMatch.index, matchLineNumber, queryRegex.lastIndex);
                     searchResults.push(resultTextRange);
                 }
@@ -290,8 +296,10 @@ WI.SourceCodeTextEditor = class SourceCodeTextEditor extends WI.TextEditor
         let caseSensitive = WI.SearchUtilities.defaultSettings.caseSensitive.value;
         let isRegex = WI.SearchUtilities.defaultSettings.regularExpression.value;
 
+        // Worker resources have no page to search, so they keep the CodeMirror search. Frames of other processes are
+        // only reachable through the resource search target.
         if (this._sourceCode instanceof WI.Resource && target.hasCommand("Page.searchInResource")) {
-            target.PageAgent.searchInResource(this._sourceCode.parentFrame.id, this._sourceCode.url, query, caseSensitive, isRegex, searchResultCallback.bind(this));
+            WI.networkManager.resourceSearchTarget.PageAgent.searchInResource(this._sourceCode.parentFrame.id, this._sourceCode.url, query, caseSensitive, isRegex, searchResultCallback.bind(this));
             return true;
         }
 
@@ -558,10 +566,8 @@ WI.SourceCodeTextEditor = class SourceCodeTextEditor extends WI.TextEditor
         if (this._contentPopulated)
             return;
 
-        if (this._sourceCode instanceof WI.Resource)
+        if (this._sourceCode instanceof WI.Resource || this._sourceCode instanceof WI.Script)
             this.mimeType = this._sourceCode.syntheticMIMEType;
-        else if (this._sourceCode instanceof WI.Script)
-            this.mimeType = "text/javascript";
         else if (this._sourceCode instanceof WI.CSSStyleSheet)
             this.mimeType = "text/css";
 
@@ -1155,12 +1161,17 @@ WI.SourceCodeTextEditor = class SourceCodeTextEditor extends WI.TextEditor
 
         lineNumberIssues.push(issue);
 
-        if (issue.level === WI.IssueMessage.Level.Error)
+        switch (issue.level) {
+        case WI.IssueMessage.Level.Error:
             this.addStyleClassToLine(lineNumber, WI.SourceCodeTextEditor.LineErrorStyleClassName);
-        else if (issue.level === WI.IssueMessage.Level.Warning)
+            break;
+        case WI.IssueMessage.Level.Warning:
             this.addStyleClassToLine(lineNumber, WI.SourceCodeTextEditor.LineWarningStyleClassName);
-        else
-            console.error("Unknown issue level");
+            break;
+        default:
+            console.assert(false, issue);
+            break;
+        }
 
         var widget = this._issueWidgetForLine(lineNumber);
         if (widget) {
@@ -1295,10 +1306,15 @@ WI.SourceCodeTextEditor = class SourceCodeTextEditor extends WI.TextEditor
         if (this._sourceCode instanceof WI.Resource) {
             if (this._sourceCode.localResourceOverride)
                 return false;
+            // FIXME: Support breakpoints and stepping in WebAssembly.
+            if (this._sourceCode.mimeTypeComponents.type === "application/wasm")
+                return false;
             return this._sourceCode.type === WI.Resource.Type.Document || this._sourceCode.type === WI.Resource.Type.Script;
         }
-        if (this._sourceCode instanceof WI.Script)
-            return !(this._sourceCode instanceof WI.LocalScript);
+        if (this._sourceCode instanceof WI.Script) {
+            // FIXME: Support breakpoints and stepping in WebAssembly.
+            return !(this._sourceCode instanceof WI.LocalScript) && this._sourceCode.sourceType !== WI.Script.SourceType.WebAssembly;
+        }
         return false;
     }
 
@@ -1329,7 +1345,8 @@ WI.SourceCodeTextEditor = class SourceCodeTextEditor extends WI.TextEditor
 
         let addBreakpoint = () => {
             let data = this.textEditorBreakpointAdded(this, lineNumber, columnNumber);
-            this.setBreakpointInfoForLineAndColumn(data.lineNumber, data.columnNumber, data.breakpointInfo);
+            if (data)
+                this.setBreakpointInfoForLineAndColumn(data.lineNumber, data.columnNumber, data.breakpointInfo);
         };
 
         let contextMenu = WI.ContextMenu.createFromEvent(event);
@@ -1339,18 +1356,19 @@ WI.SourceCodeTextEditor = class SourceCodeTextEditor extends WI.TextEditor
             let editorLineInfo = {lineNumber, columnNumber};
             let unformattedLineInfo = this._unformattedLineInfoForEditorLineInfo(editorLineInfo);
             let sourceCodeLocation = this._sourceCode.createSourceCodeLocation(unformattedLineInfo.lineNumber, unformattedLineInfo.columnNumber);
+            if (sourceCodeLocation) {
+                let script;
+                if (sourceCodeLocation.sourceCode instanceof WI.Script)
+                    script = sourceCodeLocation.sourceCode;
+                else if (sourceCodeLocation.sourceCode instanceof WI.Resource)
+                    script = sourceCodeLocation.sourceCode.scriptForLocation(sourceCodeLocation);
 
-            let script;
-            if (sourceCodeLocation.sourceCode instanceof WI.Script)
-                script = sourceCodeLocation.sourceCode;
-            else if (sourceCodeLocation.sourceCode instanceof WI.Resource)
-                script = sourceCodeLocation.sourceCode.scriptForLocation(sourceCodeLocation);
-
-            if (script) {
-                contextMenu.appendItem(WI.UIString("Continue to Here"), () => {
-                    WI.debuggerManager.continueToLocation(script, sourceCodeLocation.lineNumber, sourceCodeLocation.columnNumber);
-                });
-                contextMenu.appendSeparator();
+                if (script) {
+                    contextMenu.appendItem(WI.UIString("Continue to Here"), () => {
+                        WI.debuggerManager.continueToLocation(script, sourceCodeLocation.lineNumber, sourceCodeLocation.columnNumber);
+                    });
+                    contextMenu.appendSeparator();
+                }
             }
         }
 
@@ -1405,6 +1423,8 @@ WI.SourceCodeTextEditor = class SourceCodeTextEditor extends WI.TextEditor
         var editorLineInfo = {lineNumber, columnNumber};
         var unformattedLineInfo = this._unformattedLineInfoForEditorLineInfo(editorLineInfo);
         var sourceCodeLocation = this._sourceCode.createSourceCodeLocation(unformattedLineInfo.lineNumber, unformattedLineInfo.columnNumber);
+        if (!sourceCodeLocation)
+            return null;
         var breakpoint = new WI.JavaScriptBreakpoint(sourceCodeLocation);
 
         var lineInfo = this._editorLineInfoForSourceCodeLocation(breakpoint.sourceCodeLocation);
@@ -1827,6 +1847,8 @@ WI.SourceCodeTextEditor = class SourceCodeTextEditor extends WI.TextEditor
         };
 
         var sourceCodeLocation = this._sourceCodeLocationForEditorPosition(this.tokenTrackingController.candidate.hoveredTokenRange.start);
+        if (!sourceCodeLocation)
+            return;
         if (this.sourceCode instanceof WI.SourceMapResource)
             WI.showOriginalOrFormattedSourceCodeLocation(sourceCodeLocation, options);
         else
@@ -1992,7 +2014,7 @@ WI.SourceCodeTextEditor = class SourceCodeTextEditor extends WI.TextEditor
         function didGetDetails(error, response)
         {
             if (error) {
-                console.error(error);
+                WI.reportInternalError(error);
                 this._dismissPopover();
                 return;
             }
@@ -2081,7 +2103,7 @@ WI.SourceCodeTextEditor = class SourceCodeTextEditor extends WI.TextEditor
 
         // FIXME: If this is a variable, it would be nice to put the variable name in the PropertyPath.
         var objectTree = new WI.ObjectTreeView(data);
-        objectTree.showOnlyProperties();
+        objectTree.hideThis();
         objectTree.expand();
 
         var bodyElement = content.appendChild(document.createElement("div"));

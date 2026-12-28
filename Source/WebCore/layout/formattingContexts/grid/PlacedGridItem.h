@@ -27,30 +27,17 @@
 
 #include "GridAreaLines.h"
 #include "LayoutElementBox.h"
-#include "StyleMargin.h"
-#include "StyleMaximumSize.h"
-#include "StyleMinimumSize.h"
-#include "StylePreferredSize.h"
+#include "LogicalGridItem.h"
 #include "StyleSelfAlignmentData.h"
 #include <wtf/HashTraits.h>
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
 class UnplacedGridItem;
 
-struct ComputedSizes {
-    Style::PreferredSize preferredSize;
-    Style::MinimumSize minimumSize;
-    Style::MaximumSize maximumSize;
-
-    Style::MarginEdge marginStart;
-    Style::MarginEdge marginEnd;
-};
-
 class PlacedGridItem {
 public:
-    PlacedGridItem(const ElementBox& gridItem, const GridAreaLines&, const BoxGeometry& gridItemGeometry,  const Style::ComputedStyle& gridContainerWritingMode);
+    PlacedGridItem(const LogicalGridItem&, const GridAreaLines&);
 
     const ComputedSizes& inlineAxisSizes() const LIFETIME_BOUND { return m_inlineAxisSizes; }
     const ComputedSizes& blockAxisSizes() const LIFETIME_BOUND { return m_blockAxisSizes; }
@@ -60,14 +47,13 @@ public:
     size_t rowStartLine() const { return m_gridAreaLines.rowStartLine; }
     size_t rowEndLine() const { return m_gridAreaLines.rowEndLine; }
 
-    const ElementBox& layoutBox() const { return m_layoutBox; }
+    const ElementBox& layoutBox() const LIFETIME_BOUND { return m_layoutBox; }
     const StyleSelfAlignmentData& inlineAxisAlignment() const LIFETIME_BOUND { return m_inlineAxisAlignment; }
     const StyleSelfAlignmentData& blockAxisAlignment() const LIFETIME_BOUND { return m_blockAxisAlignment; }
 
-    LayoutUnit usedInlineBorderAndPadding() const { return m_usedInlineBorderAndPadding; }
-    LayoutUnit usedBlockBorderAndPadding() const { return m_usedBlockBorderAndPadding; }
-
     const WritingMode& writingMode() const LIFETIME_BOUND { return m_writingMode; }
+
+    BoxSizing boxSizing() const { return m_boxSizing; }
 
     bool isReplacedElement() const { return m_layoutBox->isReplacedBox(); }
 
@@ -76,25 +62,21 @@ public:
     const Style::ZoomFactor& usedZoom() const LIFETIME_BOUND { return m_usedZoom; }
 
 private:
-    PlacedGridItem(const ElementBox& gridItem, const GridAreaLines&, const BoxGeometry& gridItemGeometry,  const Style::ComputedStyle& gridContainerWritingMode, const Style::ComputedStyle& gridItemWritingMode);
-
     const CheckedRef<const ElementBox> m_layoutBox;
 
     const ComputedSizes m_inlineAxisSizes;
     const ComputedSizes m_blockAxisSizes;
-
-    const LayoutUnit m_usedInlineBorderAndPadding;
-    const LayoutUnit m_usedBlockBorderAndPadding;
 
     const StyleSelfAlignmentData m_inlineAxisAlignment;
     const StyleSelfAlignmentData m_blockAxisAlignment;
 
     const WritingMode m_writingMode;
 
+    const BoxSizing m_boxSizing;
+
     const Style::ZoomFactor m_usedZoom { 1.0f };
 
     const GridAreaLines m_gridAreaLines;
 };
 
-} // namespace Layout
-} // namespace WebCore
+} // namespace WebCore::Layout

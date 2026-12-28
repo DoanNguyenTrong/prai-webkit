@@ -31,6 +31,11 @@
 #include <WebCore/IntRect.h>
 #include <wtf/MachSendRightAnnotated.h>
 
+#if USE(EXTENSIONKIT_LAYER_HOSTING)
+#import <BrowserEngineKit/BELayerHierarchy.h>
+#import <BrowserEngineKit/BELayerHierarchyHostingTransactionCoordinator.h>
+#endif
+
 namespace WebKit {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(LayerHostingContextManager);
@@ -63,7 +68,7 @@ std::optional<WebCore::HostingContext> LayerHostingContextManager::createHosting
     bool hadLayer = false;
     if (layer && !m_inlineLayerHostingContext) {
         LayerHostingContextOptions contextOptions;
-#if USE(EXTENSIONKIT)
+#if USE(EXTENSIONKIT_LAYER_HOSTING)
         contextOptions.useHostable = true;
 #endif
 #if PLATFORM(IOS_FAMILY)
@@ -84,8 +89,12 @@ std::optional<WebCore::HostingContext> LayerHostingContextManager::createHosting
         hadLayer = true;
     }
 
-    if (m_inlineLayerHostingContext)
+    if (m_inlineLayerHostingContext) {
+        bool rootLayerChanged = m_inlineLayerHostingContext->rootLayer() != layer.get();
         m_inlineLayerHostingContext->setRootLayer(layer.get());
+        if (rootLayerChanged)
+            setVideoLayerSizeIfPossible();
+    }
 
     if (!hadLayer)
         return std::nullopt;
@@ -100,12 +109,12 @@ void LayerHostingContextManager::setVideoLayerSize(const WebCore::FloatSize& siz
 
 void LayerHostingContextManager::setVideoLayerSizeFenced(const WebCore::FloatSize& size, WTF::MachSendRightAnnotated&& sendRightAnnotated, NOESCAPE CompletionHandler<void()>&& postCommitAction)
 {
-#if USE(EXTENSIONKIT)
+#if USE(EXTENSIONKIT_LAYER_HOSTING)
     RetainPtr<BELayerHierarchyHostingTransactionCoordinator> hostingUpdateCoordinator;
 #endif
 
     if (m_inlineLayerHostingContext) {
-#if USE(EXTENSIONKIT)
+#if USE(EXTENSIONKIT_LAYER_HOSTING)
 #if ENABLE(MACH_PORT_LAYER_HOSTING)
         auto sendRightAnnotatedCopy = sendRightAnnotated;
         hostingUpdateCoordinator = LayerHostingContext::createHostingUpdateCoordinator(WTF::move(sendRightAnnotatedCopy));
@@ -115,7 +124,7 @@ void LayerHostingContextManager::setVideoLayerSizeFenced(const WebCore::FloatSiz
         [hostingUpdateCoordinator addLayerHierarchy:m_inlineLayerHostingContext->hostable().get()];
 #else
         m_inlineLayerHostingContext->setFencePort(sendRightAnnotated.sendRight.sendRight());
-#endif // USE(EXTENSIONKIT)
+#endif // USE(EXTENSIONKIT_LAYER_HOSTING)
     }
 
     m_videoLayerSize = size;
@@ -123,9 +132,21 @@ void LayerHostingContextManager::setVideoLayerSizeFenced(const WebCore::FloatSiz
 
     postCommitAction();
 
-#if USE(EXTENSIONKIT)
+#if USE(EXTENSIONKIT_LAYER_HOSTING)
     [hostingUpdateCoordinator commit];
 #endif
+}
+
+std::optional<WebCore::FloatRect> LayerHostingContextManager::rootLayerBoundsForTesting() const
+{
+    if (!m_inlineLayerHostingContext)
+        return std::nullopt;
+
+    RetainPtr rootLayer = m_inlineLayerHostingContext->rootLayer();
+    if (!rootLayer || ![rootLayer sublayers].count)
+        return std::nullopt;
+
+    return WebCore::FloatRect { [rootLayer bounds] };
 }
 
 void LayerHostingContextManager::setVideoLayerSizeIfPossible()

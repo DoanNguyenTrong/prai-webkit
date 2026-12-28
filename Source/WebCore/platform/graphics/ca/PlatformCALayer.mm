@@ -28,14 +28,14 @@
 
 #if USE(CA)
 
-#include "FontSelector.h"
+#include "DebugText.h"
+#include "Font.h"
+#include "FontDescription.h"
 #include "GraphicsContextCG.h"
 #include "IOSurface.h"
-#include "LayerPool.h"
 #include "PlatformCALayerClient.h"
 #include "PlatformCALayerDelegatedContents.h"
 #include "PlatformScreen.h"
-#include "TextRun.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreText/CoreText.h>
 #include <QuartzCore/CABase.h>
@@ -83,17 +83,11 @@ void PlatformCALayer::drawRepaintIndicator(GraphicsContext& graphicsContext, Pla
     constexpr auto rgba16FBackgroundColor = SRGBA<uint8_t> { 255, 215, 0 };
 #endif
 
-    TextRun textRun(String::number(repaintCount));
+    FontDescription fontDescription;
+    fontDescription.setUsedSize(fontSize);
+    DebugText text { DebugText::font(fontDescription, "Helvetica"_s), String::number(repaintCount) };
 
-    FontCascadeDescription fontDescription;
-    fontDescription.setOneFamily("Helvetica"_s);
-    fontDescription.setSpecifiedSize(fontSize);
-    fontDescription.setComputedSize(fontSize);
-
-    FontCascade cascade(WTF::move(fontDescription));
-    cascade.update(nullptr);
-
-    float textWidth = cascade.width(textRun);
+    float textWidth = text.width();
 
     auto backgroundColor = customBackgroundColor.isValid() ? customBackgroundColor : defaultBackgroundColor;
 
@@ -131,7 +125,7 @@ void PlatformCALayer::drawRepaintIndicator(GraphicsContext& graphicsContext, Pla
 
     graphicsContext.setFillColor(platformCALayer->acceleratesDrawing() ? acceleratedContextLabelColor : unacceleratedContextLabelColor);
 
-    graphicsContext.drawText(cascade, textRun, FloatPoint(indicatorBox.x() + horizontalMargin, indicatorBox.y() + fontSize));
+    text.draw(graphicsContext, FloatPoint(indicatorBox.x() + horizontalMargin, indicatorBox.y() + fontSize));
     graphicsContext.endTransparencyLayer();
 }
 
@@ -165,18 +159,14 @@ void PlatformCALayer::drawTextAtPoint(CGContextRef context, CGFloat x, CGFloat y
     auto string = adoptCF(CFStringCreateWithBytesNoCopy(kCFAllocatorDefault, byteCast<UInt8>(text.data()), text.size(), kCFStringEncodingUTF8, false, kCFAllocatorNull));
     auto attributedString = adoptCF(CFAttributedStringCreate(kCFAllocatorDefault, string.get(), attributes.get()));
     auto line = adoptCF(CTLineCreateWithAttributedString(attributedString.get()));
+    CGContextSetTextMatrix(context, CGAffineTransformIdentity);
     CGContextSetTextPosition(context, x, y);
     CTLineDraw(line.get(), context);
 }
 
-Ref<PlatformCALayer> PlatformCALayer::createCompatibleLayerOrTakeFromPool(PlatformCALayer::LayerType layerType, PlatformCALayerClient* client, IntSize size)
+Ref<PlatformCALayer> PlatformCALayer::createCompatibleLayerWithSize(PlatformCALayer::LayerType layerType, PlatformCALayerClient* client, IntSize size) const
 {
-    if (auto layerFromPool = layerPool() ? layerPool()->takeLayerWithSize(size) : nullptr) {
-        layerFromPool->setOwner(client);
-        return layerFromPool.releaseNonNull();
-    }
-
-    auto layer = createCompatibleLayer(layerType, client);
+    Ref layer = createCompatibleLayer(layerType, client);
     layer->setBounds(FloatRect(FloatPoint(), size));
     return layer;
 }
@@ -201,19 +191,6 @@ ContentsFormat PlatformCALayer::contentsFormatForLayer(PlatformCALayerClient* cl
     UNUSED_PARAM(contentsFormats);
     ASSERT(contentsFormats.contains(ContentsFormat::RGBA8));
     return ContentsFormat::RGBA8;
-}
-
-void PlatformCALayer::moveToLayerPool()
-{
-    ASSERT(!superlayer());
-    if (CheckedPtr pool = layerPool())
-        pool->addLayer(*this);
-}
-
-LayerPool* PlatformCALayer::layerPool()
-{
-    static NeverDestroyed<UniqueRef<LayerPool>> sharedPool = makeUniqueRef<LayerPool>();
-    return sharedPool->ptr();
 }
 
 void PlatformCALayer::clearContents()
@@ -243,12 +220,7 @@ void PlatformCALayer::setDelegatedContents(const PlatformCALayerDelegatedContent
 
 void PlatformCALayer::setDelegatedContents(const PlatformCALayerInProcessDelegatedContents& contents)
 {
-    setDelegatedContents({ contents.surface.createSendRight(), contents.finishedFence, std::nullopt });
-}
-
-bool PlatformCALayer::needsPlatformContext() const
-{
-    return m_owner && m_owner->platformCALayerNeedsPlatformContext(this);
+    setDelegatedContents({ contents.surface.createSendRight(), contents.finishedFence });
 }
 
 #if ENABLE(THREADED_ANIMATIONS)
@@ -257,6 +229,10 @@ void PlatformCALayer::clearAcceleratedEffectsAndBaseValues()
 }
 
 void PlatformCALayer::setAcceleratedEffectsAndBaseValues(const AcceleratedEffects&, const AcceleratedEffectValues&)
+{
+}
+
+void PlatformCALayer::setAnimationExtent(std::optional<FloatRect>)
 {
 }
 #endif
@@ -274,6 +250,12 @@ void PlatformCALayer::setTonemappingEnabled(bool)
 bool PlatformCALayer::tonemappingEnabled() const
 {
     return false;
+}
+#endif
+
+#if ENABLE(SPATIAL_PORTAL) && ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+void PlatformCALayer::setPortalInteractionLayers(const Vector<PortalInteractionLayer>&, PortalInteractionLayersHost)
+{
 }
 #endif
 
@@ -328,6 +310,9 @@ TextStream& operator<<(TextStream& ts, PlatformCALayer::LayerType layerType)
         break;
     case PlatformCALayer::LayerType::LayerTypeScrollContainerLayer:
         ts << "scroll-container-layer"_s;
+        break;
+    case PlatformCALayer::LayerType::LayerTypePortalLayer:
+        ts << "portal-layer"_s;
         break;
     case PlatformCALayer::LayerType::LayerTypeCustom:
         ts << "custom-layer"_s;

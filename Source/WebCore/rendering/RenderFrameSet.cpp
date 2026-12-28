@@ -29,6 +29,7 @@
 #include "Document.h"
 #include "EventHandler.h"
 #include "EventNames.h"
+#include "FrameSetPainter.h"
 #include "GraphicsContext.h"
 #include "HTMLFrameSetElement.h"
 #include "HitTestRequest.h"
@@ -50,13 +51,9 @@
 
 namespace WebCore {
 
-static constexpr auto borderStartEdgeColor = SRGBA<uint8_t> { 170, 170, 170 };
-static constexpr auto borderEndEdgeColor = Color::black;
-static constexpr auto borderFillColor = SRGBA<uint8_t> { 208, 208, 208 };
-
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderFrameSet);
 
-RenderFrameSet::RenderFrameSet(HTMLFrameSetElement& frameSet, Style::ComputedStyle&& style)
+RenderFrameSet::RenderFrameSet(HTMLFrameSetElement& frameSet, UniqueRef<Style::ComputedStyle>&& style)
     : RenderBox(Type::FrameSet, frameSet, WTF::move(style))
 {
     ASSERT(isRenderFrameSet());
@@ -65,84 +62,9 @@ RenderFrameSet::RenderFrameSet(HTMLFrameSetElement& frameSet, Style::ComputedSty
 
 RenderFrameSet::~RenderFrameSet() = default;
 
-HTMLFrameSetElement& NODELETE RenderFrameSet::frameSetElement() const
+NODELETE HTMLFrameSetElement& RenderFrameSet::frameSetElement() const
 {
     return downcast<HTMLFrameSetElement>(nodeForNonAnonymous());
-}
-
-void RenderFrameSet::paintColumnBorder(const PaintInfo& paintInfo, const IntRect& borderRect)
-{
-    if (!paintInfo.rect.intersects(borderRect))
-        return;
-        
-    // FIXME: We should do something clever when borders from distinct framesets meet at a join.
-    
-    // Fill first.
-    GraphicsContext& context = paintInfo.context();
-    context.fillRect(borderRect, frameSetElement().hasBorderColor() ? style().visitedDependentBorderLeftColorApplyingColorFilter() : borderFillColor);
-    
-    // Now stroke the edges but only if we have enough room to paint both edges with a little
-    // bit of the fill color showing through.
-    if (borderRect.width() >= 3) {
-        context.fillRect(IntRect(borderRect.location(), IntSize(1, borderBoxHeight())), borderStartEdgeColor);
-        context.fillRect(IntRect(IntPoint(borderRect.maxX() - 1, borderRect.y()), IntSize(1, borderBoxHeight())), borderEndEdgeColor);
-    }
-}
-
-void RenderFrameSet::paintRowBorder(const PaintInfo& paintInfo, const IntRect& borderRect)
-{
-    if (!paintInfo.rect.intersects(borderRect))
-        return;
-
-    // FIXME: We should do something clever when borders from distinct framesets meet at a join.
-    
-    // Fill first.
-    GraphicsContext& context = paintInfo.context();
-    context.fillRect(borderRect, frameSetElement().hasBorderColor() ? style().visitedDependentBorderLeftColorApplyingColorFilter() : borderFillColor);
-
-    // Now stroke the edges but only if we have enough room to paint both edges with a little
-    // bit of the fill color showing through.
-    if (borderRect.height() >= 3) {
-        context.fillRect(IntRect(borderRect.location(), IntSize(borderBoxWidth(), 1)), borderStartEdgeColor);
-        context.fillRect(IntRect(IntPoint(borderRect.x(), borderRect.maxY() - 1), IntSize(borderBoxWidth(), 1)), borderEndEdgeColor);
-    }
-}
-
-void RenderFrameSet::paint(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
-{
-    if (paintInfo.phase != PaintPhase::Foreground)
-        return;
-    
-    RenderObject* child = firstChild();
-    if (!child)
-        return;
-
-    LayoutPoint adjustedPaintOffset = paintOffset + location();
-
-    size_t rows = m_rows.m_sizes.size();
-    size_t cols = m_cols.m_sizes.size();
-    LayoutUnit borderThickness = frameSetElement().border();
-    
-    LayoutUnit yPos;
-    for (size_t r = 0; r < rows; r++) {
-        LayoutUnit xPos;
-        for (size_t c = 0; c < cols; c++) {
-            downcast<RenderElement>(*child).paint(paintInfo, adjustedPaintOffset);
-            xPos += m_cols.m_sizes[c];
-            if (borderThickness && m_cols.m_allowBorder[c + 1]) {
-                paintColumnBorder(paintInfo, snappedIntRect(LayoutRect(adjustedPaintOffset.x() + xPos, adjustedPaintOffset.y() + yPos, borderThickness, borderBoxHeight())));
-                xPos += borderThickness;
-            }
-            child = child->nextSibling();
-            if (!child)
-                return;
-        }
-        yPos += m_rows.m_sizes[r];
-        if (borderThickness && m_rows.m_allowBorder[r + 1]) {
-            paintRowBorder(paintInfo, snappedIntRect(LayoutRect(adjustedPaintOffset.x(), adjustedPaintOffset.y() + yPos, borderBoxWidth(), borderThickness)));
-            yPos += borderThickness;
-        }
-    }
 }
 
 void RenderFrameSet::GridAxis::resize(int size)
@@ -359,22 +281,22 @@ void RenderFrameSet::notifyFrameEdgeInfoChanged()
 
 void RenderFrameSet::fillFromEdgeInfo(const FrameEdgeInfo& edgeInfo, int r, int c)
 {
-    if (edgeInfo.allowBorder(FrameEdge::Left))
+    if (edgeInfo.allowBorder.left())
         m_cols.m_allowBorder[c] = true;
-    if (edgeInfo.allowBorder(FrameEdge::Right))
+    if (edgeInfo.allowBorder.right())
         m_cols.m_allowBorder[c + 1] = true;
-    if (edgeInfo.preventResize(FrameEdge::Left))
+    if (edgeInfo.preventResize.left())
         m_cols.m_preventResize[c] = true;
-    if (edgeInfo.preventResize(FrameEdge::Right))
+    if (edgeInfo.preventResize.right())
         m_cols.m_preventResize[c + 1] = true;
 
-    if (edgeInfo.allowBorder(FrameEdge::Top))
+    if (edgeInfo.allowBorder.top())
         m_rows.m_allowBorder[r] = true;
-    if (edgeInfo.allowBorder(FrameEdge::Bottom))
+    if (edgeInfo.allowBorder.bottom())
         m_rows.m_allowBorder[r + 1] = true;
-    if (edgeInfo.preventResize(FrameEdge::Top))
+    if (edgeInfo.preventResize.top())
         m_rows.m_preventResize[r] = true;
-    if (edgeInfo.preventResize(FrameEdge::Bottom))
+    if (edgeInfo.preventResize.bottom())
         m_rows.m_preventResize[r + 1] = true;
 }
 
@@ -385,7 +307,7 @@ void RenderFrameSet::computeEdgeInfo()
     m_cols.m_preventResize.fill(frameSetElement().noResize());
     m_cols.m_allowBorder.fill(false);
     
-    RenderObject* child = firstChild();
+    CheckedPtr child = firstChild();
     if (!child)
         return;
 
@@ -394,7 +316,7 @@ void RenderFrameSet::computeEdgeInfo()
     for (size_t r = 0; r < rows; ++r) {
         for (size_t c = 0; c < cols; ++c) {
             FrameEdgeInfo edgeInfo;
-            if (auto* frameSet = dynamicDowncast<RenderFrameSet>(*child))
+            if (CheckedPtr frameSet = dynamicDowncast<RenderFrameSet>(*child))
                 edgeInfo = frameSet->edgeInfo();
             else
                 edgeInfo = downcast<RenderFrame>(*child).edgeInfo();
@@ -410,17 +332,17 @@ FrameEdgeInfo RenderFrameSet::edgeInfo() const
 {
     FrameEdgeInfo result(frameSetElement().noResize(), true);
     
-    int rows = frameSetElement().totalRows();
-    int cols = frameSetElement().totalCols();
+    size_t rows = m_rows.m_sizes.size();
+    size_t cols = m_cols.m_sizes.size();
     if (rows && cols) {
-        result.setPreventResize(FrameEdge::Left, m_cols.m_preventResize[0]);
-        result.setAllowBorder(FrameEdge::Left, m_cols.m_allowBorder[0]);
-        result.setPreventResize(FrameEdge::Right, m_cols.m_preventResize[cols]);
-        result.setAllowBorder(FrameEdge::Right, m_cols.m_allowBorder[cols]);
-        result.setPreventResize(FrameEdge::Top, m_rows.m_preventResize[0]);
-        result.setAllowBorder(FrameEdge::Top, m_rows.m_allowBorder[0]);
-        result.setPreventResize(FrameEdge::Bottom, m_rows.m_preventResize[rows]);
-        result.setAllowBorder(FrameEdge::Bottom, m_rows.m_allowBorder[rows]);
+        result.preventResize.setLeft(m_cols.m_preventResize[0]);
+        result.allowBorder.setLeft(m_cols.m_allowBorder[0]);
+        result.preventResize.setRight(m_cols.m_preventResize[cols]);
+        result.allowBorder.setRight(m_cols.m_allowBorder[cols]);
+        result.preventResize.setTop(m_rows.m_preventResize[0]);
+        result.allowBorder.setTop(m_rows.m_allowBorder[0]);
+        result.preventResize.setBottom(m_rows.m_preventResize[rows]);
+        result.allowBorder.setBottom(m_rows.m_allowBorder[rows]);
     }
     
     return result;
@@ -435,13 +357,14 @@ void RenderFrameSet::layout()
     LayoutRect oldBounds;
     CheckedPtr<const RenderLayerModelObject> repaintContainer;
     if (doFullRepaint) {
-        repaintContainer = containerForRepaint().renderer;
+        repaintContainer = containerForContentRepaint().renderer;
         oldBounds = clippedOverflowRectForRepaint(repaintContainer.get());
     }
 
-    if (!parent()->isRenderFrameSet() && !protect(document())->printing()) {
-        setBorderBoxWidth(view().viewWidth());
-        setBorderBoxHeight(view().viewHeight());
+    if (!parent()->isRenderFrameSet() && !documentState().printing) {
+        CheckedRef view = this->view();
+        setBorderBoxWidth(view->viewWidth());
+        setBorderBoxHeight(view->viewHeight());
     }
 
     unsigned cols = frameSetElement().totalCols();
@@ -479,7 +402,7 @@ static void resetFrameRendererAndDescendants(RenderBox* frameSetChild, RenderFra
     if (!frameSetChild)
         return;
 
-    for (auto* descendant = frameSetChild; descendant; descendant = downcast<RenderBox>(RenderObjectTraversal::next(*descendant, &parentFrameSet))) {
+    for (CheckedPtr descendant = frameSetChild; descendant; descendant = downcast<RenderBox>(RenderObjectTraversal::next(*descendant, &parentFrameSet))) {
         descendant->setBorderBoxWidth(0);
         descendant->setBorderBoxHeight(0);
         descendant->clearNeedsLayout();
@@ -488,7 +411,7 @@ static void resetFrameRendererAndDescendants(RenderBox* frameSetChild, RenderFra
 
 void RenderFrameSet::positionFrames()
 {
-    RenderBox* child = firstChildBox();
+    CheckedPtr child = firstChildBox();
     if (!child)
         return;
 
@@ -509,7 +432,7 @@ void RenderFrameSet::positionFrames()
             child->setBorderBoxHeight(height);
 #if PLATFORM(IOS_FAMILY)
             // FIXME: Is this iOS-specific?
-            child->setNeedsLayout(MarkingBehavior::MarkOnlyThis);
+            child->setNeedsLayout(MarkingBehavior::OnlyThis);
 #else
             child->setNeedsLayout();
 #endif
@@ -585,7 +508,8 @@ bool RenderFrameSet::userResize(MouseEvent& event)
 void RenderFrameSet::setIsResizing(bool isResizing)
 {
     m_isResizing = isResizing;
-    frame().eventHandler().setResizingFrameSet(isResizing ? &frameSetElement() : nullptr);
+    RefPtr frameSetElement = isResizing ? &this->frameSetElement() : nullptr;
+    protect(frame().eventHandler())->setResizingFrameSet(frameSetElement);
 }
 
 bool RenderFrameSet::canResizeRow(const IntPoint& p) const
@@ -649,11 +573,11 @@ CursorDirective RenderFrameSet::getCursor(const LayoutPoint& point, Cursor& curs
     IntPoint roundedPoint = roundedIntPoint(point);
     if (canResizeRow(roundedPoint)) {
         cursor = rowResizeCursor();
-        return CursorDirective::SetCursor;
+        return CursorDirective::Set;
     }
     if (canResizeColumn(roundedPoint)) {
         cursor = columnResizeCursor();
-        return CursorDirective::SetCursor;
+        return CursorDirective::Set;
     }
     return RenderBox::getCursor(point, cursor);
 }

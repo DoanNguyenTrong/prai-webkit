@@ -1,0 +1,4 @@
+Link
+
+PASS Hyperlink auditing (<a ping>) should have a resource timing entry
+

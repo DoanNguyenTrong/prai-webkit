@@ -30,6 +30,7 @@
 #include "SubresourceLoader.h"
 
 #include "CachedRawResource.h"
+#include "CachedScript.h"
 #include "CrossOriginAccessControl.h"
 #include "DiagnosticLoggingClient.h"
 #include "DiagnosticLoggingKeys.h"
@@ -46,7 +47,6 @@
 #include "HTTPParsers.h"
 #include "HTTPStatusCodes.h"
 #include "InspectorNetworkAgent.h"
-#include "LinkLoader.h"
 #include "LoaderStrategy.h"
 #include "LocalFrame.h"
 #include "LocalFrameLoaderClient.h"
@@ -59,12 +59,14 @@
 #include "ResourceTiming.h"
 #include "SecurityOrigin.h"
 #include "Settings.h"
+#include "SubresourceIntegrity.h"
 #include <wtf/CompletionHandler.h>
 #include <wtf/Ref.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/SystemTracing.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/MakeString.h>
+#include <wtf/text/TextStream.h>
 #include "LocalFrameInlines.h"
 
 #if PLATFORM(IOS_FAMILY)
@@ -132,7 +134,7 @@ SubresourceLoader::SubresourceLoader(LocalFrame& frame, CachedResource& resource
     m_resourceType = ContentExtensions::toResourceType(resource.type(), resource.resourceRequest().requester(), frame.isMainFrame());
 #endif
 
-    m_site = CachedResourceLoader::computeFetchMetadataSite(resource.resourceRequest(), resource.type(), options.mode, frame, frame.isMainFrame() && m_documentLoader && m_documentLoader->isRequestFromClientOrUserInput(), m_documentLoader.get());
+    m_site = CachedResourceLoader::computeFetchMetadataSite(resource.resourceRequest(), resource.type(), options.mode, frame, frame.isMainFrame() && m_documentLoader && m_documentLoader->isRequestFromClientOrUserInput(), protect(m_documentLoader).get());
     ASSERT(!resource.resourceRequest().hasHTTPHeaderField(HTTPHeaderName::SecFetchSite) || resource.resourceRequest().httpHeaderField(HTTPHeaderName::SecFetchSite) == convertEnumerationToString(m_site) || m_site == FetchMetadataSite::None);
 }
 
@@ -258,7 +260,7 @@ void SubresourceLoader::willSendRequestInternal(ResourceRequest&& newRequest, co
         RefPtr resource = m_resource;
         if (options().redirect != FetchOptions::Redirect::Follow) {
             if (options().redirect == FetchOptions::Redirect::Error) {
-                ResourceError error { errorDomainWebKitInternal, 0, request().url(), makeString("Not allowed to follow a redirection while loading "_s, request().url().string()), ResourceError::Type::AccessControl };
+                ResourceError error { errorDomainWebKitInternal, 0, request().url(), makeString("Not allowed to follow a redirection while loading "_s, protect(request().url().string())), ResourceError::Type::AccessControl };
 
                 if (RefPtr frame = m_frame; frame && frame->document())
                     protect(frame->document())->addConsoleMessage(MessageSource::Security, MessageLevel::Error, error.localizedDescription());
@@ -285,7 +287,7 @@ void SubresourceLoader::willSendRequestInternal(ResourceRequest&& newRequest, co
             return completionHandler(WTF::move(newRequest));
         }
 
-        if (m_redirectCount++ >= options().maxRedirectCount) {
+        if (m_redirectCount++ >= options().remainingRedirectCount) {
             SUBRESOURCELOADER_RELEASE_LOG(SubResourceLoaderWillSendRequestInternalResourceLoadCancelledTooManyRedirects);
             cancel(ResourceError(String(), 0, request().url(), "Too many redirections"_s, ResourceError::Type::General));
             return completionHandler(WTF::move(newRequest));
@@ -307,7 +309,7 @@ void SubresourceLoader::willSendRequestInternal(ResourceRequest&& newRequest, co
             newRequest.makeUnconditional();
             MemoryCache::singleton().revalidationFailed(*resource);
             if (frame && frame->page())
-                protect(frame->page())->diagnosticLoggingClient().logDiagnosticMessageWithResult(DiagnosticLoggingKeys::cachedResourceRevalidationKey(), emptyString(), DiagnosticLoggingResultFail, ShouldSample::Yes);
+                protect(protect(frame->page())->diagnosticLoggingClient())->logDiagnosticMessageWithResult(DiagnosticLoggingKeys::cachedResourceRevalidationKey(), emptyString(), DiagnosticLoggingResultFail, ShouldSample::Yes);
         }
 
         RefPtr documentLoader = this->documentLoader();
@@ -332,7 +334,7 @@ void SubresourceLoader::willSendRequestInternal(ResourceRequest&& newRequest, co
 
         auto accessControlCheckResult = checkRedirectionCrossOriginAccessControl(request(), redirectResponse, newRequest);
         if (!accessControlCheckResult) {
-            auto errorMessage = makeString("Cross-origin redirection to "_s, newRequest.url().string(), " denied by Cross-Origin Resource Sharing policy: "_s, accessControlCheckResult.error());
+            auto errorMessage = makeString("Cross-origin redirection to "_s, protect(newRequest.url().string()), " denied by Cross-Origin Resource Sharing policy: "_s, accessControlCheckResult.error());
             if (RefPtr frame = m_frame; frame && frame->document())
                 protect(frame->document())->addConsoleMessage(MessageSource::Security, MessageLevel::Error, errorMessage);
             SUBRESOURCELOADER_RELEASE_LOG(SubResourceLoaderWillSendRequestInternalResourceLoadCancelledAfterRedirectDeniedByCorsPolicy);
@@ -385,6 +387,26 @@ void SubresourceLoader::didReceivePreviewResponse(ResourceResponse&& response)
 }
 
 #endif
+
+static void requireScriptTrackingPrivacyProtectionsForCNAMEChainIfNeeded(CachedResource& resource, const ResourceResponse& response, LocalFrame& frame)
+{
+    if (response.resolvedCNAMEChain().isEmpty() || resource.type() != CachedResource::Type::Script)
+        return;
+
+    Ref script = downcast<CachedScript>(resource);
+    if (script->requiresPrivacyProtections())
+        return;
+
+    RefPtr page = frame.page();
+    if (!page || !page->requiresScriptTrackingPrivacyProtections(response.resolvedCNAMEChain()))
+        return;
+
+    script->setRequiresPrivacyProtections();
+    if (RefPtr resourceToRevalidate = resource.resourceToRevalidate()) {
+        if (RefPtr scriptToRevalidate = dynamicDowncast<CachedScript>(*resourceToRevalidate))
+            scriptToRevalidate->setRequiresPrivacyProtections();
+    }
+}
 
 static bool isLocationURLFailure(const ResourceResponse& response)
 {
@@ -449,15 +471,24 @@ void SubresourceLoader::didReceiveResponse(ResourceResponse&& response, Completi
     }
 
     RefPtr frame = m_frame;
+    if (resource && frame)
+        requireScriptTrackingPrivacyProtectionsForCNAMEChainIfNeeded(*resource, response, *frame);
+
     if (resource && resource->resourceToRevalidate()) {
         if (response.httpStatusCode() == httpStatus304NotModified) {
             // Existing resource is ok, just use it updating the expiration time.
+            RefPtr revalidatedResource = resource->resourceToRevalidate();
             ResourceResponse revalidationResponse = response;
             revalidationResponse.setSource(ResourceResponse::Source::MemoryCacheAfterValidation);
+            // A 304 response omits (or cannot change) the cached representation's Content-Type,
+            // and platform networking layers may sniff a bodyless 304 as text/plain. Carry the
+            // revalidated resource's MIME type so clients such as Web Inspector see the true type.
+            if (String revalidatedMIMEType = revalidatedResource->response().mimeType(); !revalidatedMIMEType.isEmpty())
+                revalidationResponse.setMimeType(WTF::move(revalidatedMIMEType));
             resource->setResponse(ResourceResponse { revalidationResponse });
             MemoryCache::singleton().revalidationSucceeded(*resource, resource->response());
             if (frame && frame->page())
-                protect(frame->page())->diagnosticLoggingClient().logDiagnosticMessageWithResult(DiagnosticLoggingKeys::cachedResourceRevalidationKey(), emptyString(), DiagnosticLoggingResultPass, ShouldSample::Yes);
+                protect(protect(frame->page())->diagnosticLoggingClient())->logDiagnosticMessageWithResult(DiagnosticLoggingKeys::cachedResourceRevalidationKey(), emptyString(), DiagnosticLoggingResultPass, ShouldSample::Yes);
             if (!reachedTerminalState())
                 ResourceLoader::didReceiveResponse(WTF::move(revalidationResponse), [completionHandlerCaller = WTF::move(completionHandlerCaller)] { });
             return;
@@ -465,7 +496,7 @@ void SubresourceLoader::didReceiveResponse(ResourceResponse&& response, Completi
         // Did not get 304 response, continue as a regular resource load.
         MemoryCache::singleton().revalidationFailed(*resource);
         if (frame && frame->page())
-            protect(frame->page())->diagnosticLoggingClient().logDiagnosticMessageWithResult(DiagnosticLoggingKeys::cachedResourceRevalidationKey(), emptyString(), DiagnosticLoggingResultFail, ShouldSample::Yes);
+            protect(protect(frame->page())->diagnosticLoggingClient())->logDiagnosticMessageWithResult(DiagnosticLoggingKeys::cachedResourceRevalidationKey(), emptyString(), DiagnosticLoggingResultFail, ShouldSample::Yes);
     }
 
     auto accessControlCheckResult = checkResponseCrossOriginAccessControl(response);
@@ -518,9 +549,6 @@ void SubresourceLoader::didReceiveResponse(ResourceResponse&& response, Completi
         return;
 
     bool isResponseMultipart = response.isMultipart();
-    if (options().mode != FetchOptions::Mode::Navigate && frame && frame->document())
-        LinkLoader::loadLinksFromHeader(response.httpHeaderField(HTTPHeaderName::Link), response.url(), *protect(frame->document()), LinkLoader::MediaAttributeCheck::SkipMediaAttributeCheck);
-
     // https://wicg.github.io/nav-speculation/prefetch.html#clear-prefetch-cache
     if (frame && frame->settings().clearSiteDataHTTPHeaderEnabled()) {
         auto clearSiteDataValues = parseClearSiteDataHeader(response);
@@ -538,6 +566,13 @@ void SubresourceLoader::didReceiveResponse(ResourceResponse&& response, Completi
         // FIXME: Main resources have a different set of rules for multipart than images do.
         // Hopefully we can merge those 2 paths.
         if (isResponseMultipart && resource && resource->type() != CachedResource::Type::MainResource) {
+            // Each part is handed over as it arrives, before the body has been fully read and checked.
+            if (!options().integrity.isEmpty()) {
+                SUBRESOURCELOADER_RELEASE_LOG(SubResourceLoaderDidReceiveResponseCancelingLoadBecauseOfMultipartWithIntegrity);
+                cancel(ResourceError { errorDomainWebKitInternal, 0, request().url(), makeString("Cannot load "_s, request().url().stringCenterEllipsizedToLength(), ". Integrity metadata cannot be checked for a multipart response."_s), ResourceError::Type::AccessControl });
+                return;
+            }
+
             m_loadingMultipartContent = true;
 
             // We don't count multiParts in a CachedResourceLoader's request count
@@ -593,6 +628,10 @@ void SubresourceLoader::didReceiveBuffer(const FragmentedSharedBuffer& buffer, l
 
     ResourceLoader::didReceiveBuffer(buffer, encodedDataLength, dataPayloadType);
 
+    // With integrity metadata, the body is handed over once it has been fully read and checked, in didFinishLoading().
+    if (!options().integrity.isEmpty())
+        return;
+
     if (!m_loadingMultipartContent) {
         if (RefPtr resourceData = this->resourceData())
             resource->updateBuffer(*resourceData);
@@ -628,6 +667,7 @@ static void logResourceLoaded(LocalFrame* frame, CachedResource::Type type)
     case CachedResource::Type::CSSStyleSheet:
         resourceType = DiagnosticLoggingKeys::styleSheetKey();
         break;
+    case CachedResource::Type::Text:
     case CachedResource::Type::JSON:
     case CachedResource::Type::Script:
         resourceType = DiagnosticLoggingKeys::scriptKey();
@@ -656,6 +696,7 @@ static void logResourceLoaded(LocalFrame* frame, CachedResource::Type type)
         break;
 #endif
     case CachedResource::Type::LinkPrefetch:
+    case CachedResource::Type::MainResourcePrefetch:
 #if ENABLE(VIDEO)
     case CachedResource::Type::TextTrackResource:
 #endif
@@ -663,10 +704,10 @@ static void logResourceLoaded(LocalFrame* frame, CachedResource::Type type)
         break;
     }
     
-    protect(frame->page())->diagnosticLoggingClient().logDiagnosticMessage(DiagnosticLoggingKeys::resourceLoadedKey(), resourceType, ShouldSample::Yes);
+    protect(protect(frame->page())->diagnosticLoggingClient())->logDiagnosticMessage(DiagnosticLoggingKeys::resourceLoadedKey(), resourceType, ShouldSample::Yes);
 }
 
-Expected<void, String> SubresourceLoader::checkResponseCrossOriginAccessControl(const ResourceResponse& response)
+std::expected<void, String> SubresourceLoader::checkResponseCrossOriginAccessControl(const ResourceResponse& response)
 {
     if (!m_resource->isCrossOrigin() || options().mode != FetchOptions::Mode::Cors)
         return { };
@@ -689,7 +730,7 @@ Expected<void, String> SubresourceLoader::checkResponseCrossOriginAccessControl(
     return passesAccessControlCheck(response, options().credentials == FetchOptions::Credentials::Include ? StoredCredentialsPolicy::Use : StoredCredentialsPolicy::DoNotUse, *protect(m_origin), &CrossOriginAccessControlCheckDisabler::singleton());
 }
 
-Expected<void, String> SubresourceLoader::checkRedirectionCrossOriginAccessControl(const ResourceRequest& previousRequest, const ResourceResponse& redirectResponse, ResourceRequest& newRequest)
+std::expected<void, String> SubresourceLoader::checkRedirectionCrossOriginAccessControl(const ResourceRequest& previousRequest, const ResourceResponse& redirectResponse, ResourceRequest& newRequest)
 {
     bool crossOriginFlag = m_resource->isCrossOrigin();
     bool isNextRequestCrossOrigin = m_origin && !protect(m_origin)->canRequest(newRequest.url(), OriginAccessPatternsForWebProcess::singleton());
@@ -704,7 +745,7 @@ Expected<void, String> SubresourceLoader::checkRedirectionCrossOriginAccessContr
     if (options().mode == FetchOptions::Mode::Cors) {
         if (newCrossOriginFlag) {
             auto locationString = redirectResponse.httpHeaderField(HTTPHeaderName::Location);
-            String errorMessage = validateCrossOriginRedirectionURL(URL(redirectResponse.url(), locationString));
+            String errorMessage = validateCrossOriginRedirectionURL(URL(redirectResponse.url(), locationString.impl()));
             if (!errorMessage.isNull())
                 return makeUnexpected(WTF::move(errorMessage));
         }
@@ -734,12 +775,23 @@ Expected<void, String> SubresourceLoader::checkRedirectionCrossOriginAccessContr
     // Implementing https://fetch.spec.whatwg.org/#concept-http-redirect-fetch step 14.
     updateReferrerPolicy(redirectResponse.httpHeaderField(HTTPHeaderName::ReferrerPolicy));
 
+    // Implementing https://fetch.spec.whatwg.org/#concept-http-redirect-fetch step 22, which runs main fetch again. That updates
+    // the request's response tainting, and https://fetch.spec.whatwg.org/#http-network-or-cache-fetch step 8.3 then recomputes
+    // includeCredentials. Like the initial request, this only ever restricts the stored credentials policy.
+    if (options().storedCredentialsPolicy == StoredCredentialsPolicy::Use) {
+        auto responseTainting = !newCrossOriginFlag ? ResourceResponse::Tainting::Basic : options().mode == FetchOptions::Mode::Cors ? ResourceResponse::Tainting::Cors : ResourceResponse::Tainting::Opaque;
+        if (storedCredentialsPolicyForCredentialsMode(options().credentials, responseTainting) == StoredCredentialsPolicy::DoNotUse) {
+            setStoredCredentialsPolicy(StoredCredentialsPolicy::DoNotUse);
+            newRequest.setAllowCookies(false);
+        }
+    }
+
     if (options().mode == FetchOptions::Mode::Cors && redirectingToNewOrigin) {
         cleanHTTPRequestHeadersForAccessControl(newRequest, options().httpHeadersToKeep);
         updateRequestForAccessControl(newRequest, *protect(m_origin), options().storedCredentialsPolicy);
     }
 
-    updateRequestReferrer(newRequest, referrerPolicy(), URL { previousRequest.httpReferrer() }, OriginAccessPatternsForWebProcess::singleton());
+    updateRequestReferrer(newRequest, referrerPolicy(), URL { previousRequest.httpReferrer().releaseImpl() }, OriginAccessPatternsForWebProcess::singleton());
 
     FrameLoader::addHTTPOriginIfNeeded(newRequest, m_origin ? protect(m_origin)->toString() : String());
 
@@ -774,9 +826,19 @@ void SubresourceLoader::didFinishLoading(const NetworkLoadMetrics& networkLoadMe
         return;
 
     ASSERT(!resource->resourceToRevalidate());
+
+    if (!options().integrity.isEmpty()) {
+        ASSERT(options().dataBufferingPolicy == DataBufferingPolicy::BufferData);
+        if (auto error = checkResponseBodyIntegrity(resource->response(), resource->responseTainting(), options().destination, protect(resourceData()).get(), options().integrity)) {
+            SUBRESOURCELOADER_RELEASE_LOG(SubResourceLoaderDidFinishLoadingFailedIntegrityCheck);
+            didFail(*error);
+            return;
+        }
+    }
+
     // FIXME (129394): We should cancel the load when a decode error occurs instead of continuing the load to completion.
     ASSERT(!resource->errorOccurred() || resource->status() == CachedResource::DecodeError || !resource->isLoading());
-    LOG(ResourceLoading, "Received '%s'.", resource->url().string().latin1().data());
+    LOG_WITH_STREAM(ResourceLoading, stream << "Received '"_s << resource->url().string() << "'."_s);
     logResourceLoaded(protect(frame()).get(), resource->type());
 
     m_loadTiming.markEndTime();
@@ -816,6 +878,14 @@ void SubresourceLoader::didFinishLoading(const NetworkLoadMetrics& networkLoadMe
     releaseResources();
 }
 
+#if USE(QUICK_LOOK)
+void SubresourceLoader::didFinishQuickLookLoading(URL&& temporaryQuickLookFileURL)
+{
+    if (m_previewLoader)
+        m_previewLoader->didFinishQuickLookLoading(WTF::move(temporaryQuickLookFileURL));
+}
+#endif
+
 void SubresourceLoader::didFail(const ResourceError& error)
 {
     SUBRESOURCELOADER_RELEASE_LOG(SubResourceLoaderDidFail, static_cast<int>(error.type()), error.errorCode());
@@ -830,7 +900,7 @@ void SubresourceLoader::didFail(const ResourceError& error)
 
     ASSERT(!reachedTerminalState());
     RefPtr resource = m_resource;
-    LOG(ResourceLoading, "Failed to load '%s'.\n", resource->url().string().latin1().data());
+    LOG_WITH_STREAM(ResourceLoading, stream << "Failed to load '"_s << resource->url().string() << "'."_s);
 
     RefPtr frame = m_frame;
     if (frame && frame->document() && error.isAccessControl() && error.domain() != InspectorNetworkAgent::errorDomain() && resource->type() != CachedResource::Type::Ping)
@@ -873,7 +943,7 @@ void SubresourceLoader::willCancel(const ResourceError& error)
 
     Ref protectedThis { *this };
     RefPtr resource = m_resource;
-    LOG(ResourceLoading, "Cancelled load of '%s'.\n", resource->url().string().latin1().data());
+    LOG_WITH_STREAM(ResourceLoading, stream << "Cancelled load of '"_s << resource->url().string() << "'."_s);
 
 #if PLATFORM(IOS_FAMILY)
     m_state = m_state == Uninitialized ? CancelledWhileInitializing : Finishing;
@@ -968,10 +1038,10 @@ void SubresourceLoader::reportResourceTiming(const NetworkLoadMetrics& networkLo
 
     if (resource->type() == CachedResource::Type::MainResource
         && document->frame()
-        && document->frame()->loader().shouldReportResourceTimingToParentFrame()) {
+        && documentLoader->shouldReportResourceTimingToParentFrame()) {
         if (RefPtr remoteParent = dynamicDowncast<RemoteFrame>(document->frame()->tree().parent())) {
             resourceTiming.overrideInitiatorType(document->frame()->ownerElement() ? document->frame()->ownerElement()->localName() : "iframe"_s);
-            remoteParent->addResourceTimingFromChild(WTF::move(resourceTiming));
+            remoteParent->addResourceTimingFromChild(document->frame()->frameID(), WTF::move(resourceTiming));
             return;
         }
     }

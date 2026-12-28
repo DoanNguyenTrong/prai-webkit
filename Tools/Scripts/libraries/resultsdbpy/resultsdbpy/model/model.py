@@ -31,8 +31,10 @@ from resultsdbpy.model.commit_context import CommitContext
 from resultsdbpy.model.configuration_context import ConfigurationContext
 from resultsdbpy.model.upload_context import UploadContext
 from resultsdbpy.model.suite_context import SuiteContext
+from resultsdbpy.model.sub_suite_context import SubSuiteContext
 from resultsdbpy.model.test_context import TestContext
 from resultsdbpy.model.failure_context import FailureContext
+from resultsdbpy.model.ews_context import EWSContext
 
 
 class Model(object):
@@ -76,6 +78,11 @@ class Model(object):
             commit_context=self.commit_context,
             ttl_seconds=self.default_ttl_seconds,
         )
+        self.sub_suite_context = SubSuiteContext(
+            configuration_context=self.configuration_context,
+            commit_context=self.commit_context,
+            ttl_seconds=self.default_ttl_seconds,
+        )
         self.test_context = TestContext(
             configuration_context=self.configuration_context,
             commit_context=self.commit_context,
@@ -92,7 +99,7 @@ class Model(object):
             ttl_seconds=self.default_ttl_seconds,
         )
 
-        for context in [self.ci_context, self.failure_context, self.suite_context, self.test_context, self.commit_context]:
+        for context in [self.ci_context, self.failure_context, self.suite_context, self.sub_suite_context, self.test_context, self.commit_context]:
             self.upload_context.register_upload_callback(context.name, context.register)
 
         self.archive_context = ArchiveContext(
@@ -100,6 +107,12 @@ class Model(object):
             commit_context=self.commit_context,
             ttl_seconds=self.archive_ttl_seconds,
             s3_credentials=s3_credentials,
+        )
+
+        self.ews_context = EWSContext(
+            configuration_context=self.configuration_context,
+            commit_context=self.commit_context,
+            ttl_seconds=self.default_ttl_seconds,
         )
 
     def healthy(self, writable=True):

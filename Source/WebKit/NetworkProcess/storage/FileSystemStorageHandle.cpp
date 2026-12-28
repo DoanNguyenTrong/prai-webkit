@@ -32,6 +32,7 @@
 #include <WebCore/ClientOrigin.h>
 #include <WebCore/FileSystemWriteCloseReason.h>
 #include <WebCore/FileSystemWriteCommandType.h>
+#include <wtf/Borrow.h>
 #include <wtf/FileSystem.h>
 #include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -49,10 +50,10 @@ RefPtr<FileSystemStorageHandle> FileSystemStorageHandle::create(FileSystemStorag
     bool canAccess = false;
     switch (type) {
     case FileSystemStorageHandle::Type::Directory:
-        canAccess = FileSystem::makeAllDirectories(path);
+        canAccess = FileSystem::makeAllDirectories(path.impl());
         break;
     case FileSystemStorageHandle::Type::File:
-        if (auto handle = FileSystem::openFile(path, FileSystem::FileOpenMode::ReadWrite); handle)
+        if (auto handle = FileSystem::openFile(path.impl(), FileSystem::FileOpenMode::ReadWrite); handle)
             canAccess = true;
         break;
     case FileSystemStorageHandle::Type::Any:
@@ -117,10 +118,10 @@ static bool isValidFileName(const String& directory, const String& name)
     if (name.isEmpty() || (name == "."_s) || (name == ".."_s) || name.contains('/') || name.contains(FileSystem::pathSeparator))
         return false;
 
-    return FileSystem::pathFileName(FileSystem::pathByAppendingComponent(directory, name)) == name;
+    return equal(FileSystem::pathFileName(FileSystem::pathByAppendingComponent(directory, name)), name.impl());
 }
 
-Expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSystemHandleIdentifier>, FileSystemStorageError> FileSystemStorageHandle::requestCreateHandle(IPC::Connection::UniqueID connection, Type type, String&& name, bool createIfNecessary)
+std::expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSystemHandleIdentifier>, FileSystemStorageError> FileSystemStorageHandle::requestCreateHandle(IPC::Connection::UniqueID connection, Type type, String&& name, bool createIfNecessary)
 {
     if (m_type != FileSystemStorageHandle::Type::Directory)
         return makeUnexpected(FileSystemStorageError::TypeMismatch);
@@ -136,12 +137,12 @@ Expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSyste
     return manager->createHandle(connection, type, WTF::move(path), WTF::move(name), createIfNecessary);
 }
 
-Expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSystemHandleIdentifier>, FileSystemStorageError> FileSystemStorageHandle::getFileHandle(IPC::Connection::UniqueID connection, String&& name, bool createIfNecessary)
+std::expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSystemHandleIdentifier>, FileSystemStorageError> FileSystemStorageHandle::getFileHandle(IPC::Connection::UniqueID connection, String&& name, bool createIfNecessary)
 {
     return requestCreateHandle(connection, FileSystemStorageHandle::Type::File, WTF::move(name), createIfNecessary);
 }
 
-Expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSystemHandleIdentifier>, FileSystemStorageError> FileSystemStorageHandle::getDirectoryHandle(IPC::Connection::UniqueID connection, String&& name, bool createIfNecessary)
+std::expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSystemHandleIdentifier>, FileSystemStorageError> FileSystemStorageHandle::getDirectoryHandle(IPC::Connection::UniqueID connection, String&& name, bool createIfNecessary)
 {
     return requestCreateHandle(connection, FileSystemStorageHandle::Type::Directory, WTF::move(name), createIfNecessary);
 }
@@ -162,7 +163,7 @@ std::optional<FileSystemStorageError> FileSystemStorageHandle::removeEntry(const
     if (!manager)
         return FileSystemStorageError::Unknown;
 
-    if (manager->hasActiveLock(path))
+    if (manager->hasActiveLock(path.get()))
         return FileSystemStorageError::NoModificationAllowed;
 
     auto type = FileSystem::fileType(path);
@@ -191,7 +192,7 @@ std::optional<FileSystemStorageError> FileSystemStorageHandle::removeEntry(const
     return result;
 }
 
-Expected<std::optional<Vector<String>>, FileSystemStorageError> FileSystemStorageHandle::resolve(WebCore::FileSystemHandleIdentifier identifier)
+std::expected<std::optional<Vector<String>>, FileSystemStorageError> FileSystemStorageHandle::resolve(WebCore::FileSystemHandleIdentifier identifier)
 {
     RefPtr manager = m_manager.get();
     if (!manager)
@@ -211,7 +212,7 @@ Expected<std::optional<Vector<String>>, FileSystemStorageError> FileSystemStorag
     return { restPath.split(FileSystem::pathSeparator) };
 }
 
-Expected<FileSystemSyncAccessHandleInfo, FileSystemStorageError> FileSystemStorageHandle::createSyncAccessHandle()
+std::expected<FileSystemSyncAccessHandleInfo, FileSystemStorageError> FileSystemStorageHandle::createSyncAccessHandle()
 {
     RefPtr manager = m_manager.get();
     if (!manager)
@@ -221,7 +222,13 @@ Expected<FileSystemSyncAccessHandleInfo, FileSystemStorageError> FileSystemStora
     if (!acquired)
         return makeUnexpected(FileSystemStorageError::InvalidState);
 
-    auto handle = FileSystem::openFile(m_path, FileSystem::FileOpenMode::ReadWrite);
+    bool isLockReleaseNeeded = true;
+    auto lockReleaser = makeScopeExit([&] {
+        if (isLockReleaseNeeded)
+            manager->releaseLockForFile(m_path);
+    });
+
+    auto handle = FileSystem::openFile(m_path.impl(), FileSystem::FileOpenMode::ReadWrite);
     if (!handle)
         return makeUnexpected(FileSystemStorageError::Unknown);
 
@@ -229,9 +236,11 @@ Expected<FileSystemSyncAccessHandleInfo, FileSystemStorageError> FileSystemStora
     if (!ipcHandle)
         return makeUnexpected(FileSystemStorageError::BackendNotSupported);
 
+    isLockReleaseNeeded = false;
+
     ASSERT(!m_activeSyncAccessHandle);
     m_activeSyncAccessHandle = SyncAccessHandleInfo { WebCore::FileSystemSyncAccessHandleIdentifier::generate() };
-    uint64_t initialCapacity = valueOrDefault(FileSystem::fileSize(m_path));
+    uint64_t initialCapacity = valueOrDefault(FileSystem::fileSize(m_path.impl()));
     return FileSystemSyncAccessHandleInfo { m_activeSyncAccessHandle->identifier, WTF::move(*ipcHandle), initialCapacity };
 }
 
@@ -250,22 +259,28 @@ std::optional<FileSystemStorageError> FileSystemStorageHandle::closeSyncAccessHa
     return std::nullopt;
 }
 
-Expected<WebCore::FileSystemWritableFileStreamIdentifier, FileSystemStorageError> FileSystemStorageHandle::createWritable(bool keepExistingData)
+std::expected<WebCore::FileSystemWritableFileStreamIdentifier, FileSystemStorageError> FileSystemStorageHandle::createWritable(bool keepExistingData)
 {
     RefPtr manager = m_manager.get();
     if (!manager)
         return makeUnexpected(FileSystemStorageError::Unknown);
 
-    if (!FileSystem::fileExists(m_path))
+    if (!FileSystem::fileExists(m_path.impl()))
         return makeUnexpected(FileSystemStorageError::FileNotFound);
 
     bool acquired = manager->acquireLockForFile(m_path, FileSystemStorageManager::LockType::Shared);
     if (!acquired)
         return makeUnexpected(FileSystemStorageError::InvalidState);
 
+    bool isLockReleaseNeeded = true;
+    auto lockReleaser = makeScopeExit([&] {
+        if (isLockReleaseNeeded)
+            manager->releaseLockForFile(m_path);
+    });
+
     auto path = FileSystem::createTemporaryFile("FileSystemWritableStream"_s);
     if (keepExistingData)
-        FileSystem::copyFile(path, m_path);
+        FileSystem::copyFile(path, m_path.impl());
 
     auto streamIdentifier = WebCore::FileSystemWritableFileStreamIdentifier::generate();
     ASSERT(!m_activeWritableFiles.contains(streamIdentifier));
@@ -274,17 +289,17 @@ Expected<WebCore::FileSystemWritableFileStreamIdentifier, FileSystemStorageError
     if (!activeWritableFile)
         return makeUnexpected(FileSystemStorageError::Unknown);
 
+    isLockReleaseNeeded = false;
     m_activeWritableFiles.add(streamIdentifier, FileHandleWithPath { WTF::move(activeWritableFile), WTF::move(path) });
     return streamIdentifier;
 }
 
 std::optional<FileSystemStorageError> FileSystemStorageHandle::closeWritable(WebCore::FileSystemWritableFileStreamIdentifier streamIdentifier, WebCore::FileSystemWriteCloseReason reason)
 {
-    auto iterator = m_activeWritableFiles.find(streamIdentifier);
-    if (iterator == m_activeWritableFiles.end())
+    auto activeWritableFile = m_activeWritableFiles.takeOptional(streamIdentifier);
+    if (!activeWritableFile)
         return FileSystemStorageError::InvalidState;
 
-    auto activeWritableFile = m_activeWritableFiles.take(iterator);
     RefPtr manager = m_manager.get();
     if (!manager)
         return FileSystemStorageError::Unknown;
@@ -292,13 +307,13 @@ std::optional<FileSystemStorageError> FileSystemStorageHandle::closeWritable(Web
     manager->releaseLockForFile(m_path);
 
     if (reason == WebCore::FileSystemWriteCloseReason::Aborted) {
-        activeWritableFile.handle = { };
-        FileSystem::deleteFile(activeWritableFile.path);
+        activeWritableFile->handle = { };
+        FileSystem::deleteFile(activeWritableFile->path.impl());
         return std::nullopt;
     }
 
-    ASSERT(!activeWritableFile.path.isEmpty());
-    if (!FileSystem::copyFile(m_path, activeWritableFile.path))
+    ASSERT(!activeWritableFile->path.isEmpty());
+    if (!FileSystem::copyFile(m_path.impl(), activeWritableFile->path.impl()))
         return FileSystemStorageError::Unknown;
 
     return std::nullopt;
@@ -306,8 +321,9 @@ std::optional<FileSystemStorageError> FileSystemStorageHandle::closeWritable(Web
 
 std::optional<FileSystemStorageError> FileSystemStorageHandle::executeCommandForWritableInternal(WebCore::FileSystemWritableFileStreamIdentifier streamIdentifier, WebCore::FileSystemWriteCommandType type, std::optional<uint64_t> position, std::optional<uint64_t> size, std::span<const uint8_t> dataBytes, bool hasDataError)
 {
-    auto iterator = m_activeWritableFiles.find(streamIdentifier);
-    if (iterator == m_activeWritableFiles.end())
+    Borrow activeWritableFiles { m_activeWritableFiles };
+    auto iterator = activeWritableFiles->find(streamIdentifier);
+    if (iterator == activeWritableFiles->end())
         return FileSystemStorageError::InvalidState;
 
     auto& activeWritableFile = iterator->value;
@@ -365,25 +381,32 @@ std::optional<size_t> FileSystemStorageHandle::computeCommandSpace(WebCore::File
     if (type != WebCore::FileSystemWriteCommandType::Write && type != WebCore::FileSystemWriteCommandType::Truncate)
         return 0;
 
-    auto iterator = m_activeWritableFiles.find(streamIdentifier);
-    if (iterator == m_activeWritableFiles.end())
+    Borrow activeWritableFiles { m_activeWritableFiles };
+    auto iterator = activeWritableFiles->find(streamIdentifier);
+    if (iterator == activeWritableFiles->end())
         return { };
 
     auto& activeWritableFile = iterator->value;
 
-    auto fileSize = FileSystem::fileSize(m_path);
+    auto fileSize = FileSystem::fileSize(m_path.impl());
     if (!fileSize)
         return { };
 
     if (type == WebCore::FileSystemWriteCommandType::Truncate)
         return *size > *fileSize ? *size - *fileSize : 0;
 
-    uint64_t finalSize;
-    auto currentOffset = activeWritableFile.handle.seek(position.value_or(0), FileSystem::FileSeekOrigin::Current);
-    if (!currentOffset)
-        return { };
+    uint64_t writeStart;
+    if (position)
+        writeStart = *position;
+    else {
+        auto currentOffset = activeWritableFile.handle.seek(0, FileSystem::FileSeekOrigin::Current);
+        if (!currentOffset)
+            return { };
+        writeStart = *currentOffset;
+    }
 
-    if (!WTF::safeAdd(*currentOffset, dataBytes.size(), finalSize))
+    uint64_t finalSize;
+    if (!WTF::safeAdd(writeStart, dataBytes.size(), finalSize))
         return { };
 
     return finalSize > *fileSize ? finalSize - *fileSize : 0;
@@ -412,7 +435,7 @@ void FileSystemStorageHandle::executeCommandForWritable(WebCore::FileSystemWrita
             return;
         }
 
-        auto error = protectedThis->executeCommandForWritableInternal(streamIdentifier, type, position, size, dataBytes.span(), false);
+        auto error = protectedThis->executeCommandForWritableInternal(streamIdentifier, type, position, size, borrow(dataBytes)->span(), false);
         if (error)
             protectedThis->closeWritable(streamIdentifier, WebCore::FileSystemWriteCloseReason::Aborted);
 
@@ -425,15 +448,17 @@ Vector<WebCore::FileSystemWritableFileStreamIdentifier> FileSystemStorageHandle:
     return copyToVector(m_activeWritableFiles.keys());
 }
 
-Expected<Vector<String>, FileSystemStorageError> FileSystemStorageHandle::getHandleNames()
+std::expected<Vector<String>, FileSystemStorageError> FileSystemStorageHandle::getHandleNames()
 {
     if (m_type != Type::Directory)
         return makeUnexpected(FileSystemStorageError::TypeMismatch);
 
-    return FileSystem::listDirectory(m_path);
+    return WTF::map(FileSystem::listDirectory(m_path.impl()), [](auto&& name) -> String {
+        return WTF::move(name);
+    });
 }
 
-Expected<WebCore::FileSystemHandleInfo, FileSystemStorageError> FileSystemStorageHandle::getHandle(IPC::Connection::UniqueID connection, String&& name)
+std::expected<WebCore::FileSystemHandleInfo, FileSystemStorageError> FileSystemStorageHandle::getHandle(IPC::Connection::UniqueID connection, String&& name)
 {
     bool createIfNecessary = false;
     auto result = requestCreateHandle(connection, FileSystemStorageHandle::Type::Any, WTF::move(name), createIfNecessary);
@@ -472,10 +497,10 @@ std::optional<FileSystemStorageError> FileSystemStorageHandle::move(WebCore::Fil
         return FileSystemStorageError::InvalidName;
 
     auto destinationPath = FileSystem::pathByAppendingComponent(path, newName);
-    if (!FileSystem::moveFile(m_path, destinationPath))
+    if (!FileSystem::moveFile(m_path.impl(), destinationPath))
         return FileSystemStorageError::Unknown;
 
-    m_path = destinationPath;
+    m_path = destinationPath.get();
     m_name = newName;
 
     return std::nullopt;
@@ -499,7 +524,7 @@ uint64_t FileSystemStorageHandle::allocatedUnusedCapacity()
     if (!m_activeSyncAccessHandle)
         return 0;
 
-    auto actualSize = valueOrDefault(FileSystem::fileSize(m_path));
+    auto actualSize = valueOrDefault(FileSystem::fileSize(m_path.impl()));
     return actualSize > m_activeSyncAccessHandle->capacity ? 0 : m_activeSyncAccessHandle->capacity - actualSize;
 }
 

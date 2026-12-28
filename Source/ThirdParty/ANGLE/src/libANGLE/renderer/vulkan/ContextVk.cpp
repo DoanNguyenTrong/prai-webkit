@@ -43,6 +43,7 @@
 #include "libANGLE/renderer/vulkan/VertexArrayVk.h"
 #include "libANGLE/renderer/vulkan/vk_renderer.h"
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -188,6 +189,35 @@ void ApplySampleCoverage(const gl::State &glState, uint32_t coverageSampleCount,
     }
 
     *maskOut &= coverageMask;
+}
+
+uint32_t DeriveSampleMask(const gl::State &glState, uint32_t rasterizationSamples)
+{
+    static_assert(sizeof(uint32_t) == sizeof(GLbitfield), "Vulkan assumes 32-bit sample masks");
+    ASSERT(glState.getMaxSampleMaskWords() == 1);
+
+    uint32_t mask = std::numeric_limits<uint16_t>::max();
+
+    // The following assumes that supported sample counts for multisampled
+    // rendering does not include 1. This is true in the Vulkan backend,
+    // where 1x multisampling is disallowed.
+    if (rasterizationSamples > 1)
+    {
+        if (glState.isSampleMaskEnabled())
+        {
+            mask = glState.getSampleMaskWord(0) & angle::BitMask<uint32_t>(rasterizationSamples);
+        }
+
+        // If sample coverage is enabled, emulate it by generating and applying a mask on top of the
+        // sample mask.
+        if (glState.isSampleCoverageEnabled())
+        {
+            ApplySampleCoverage(glState, GetCoverageSampleCount(glState, rasterizationSamples),
+                                &mask);
+        }
+    }
+
+    return mask;
 }
 
 SurfaceRotation DetermineSurfaceRotation(const gl::Framebuffer *framebuffer,
@@ -473,14 +503,23 @@ vk::ImageAccess GetImageWriteAccessAndSubresource(const gl::ImageUnit &imageUnit
                                                   gl::OwnerLayer *layerStartOut,
                                                   uint32_t *layerCountOut)
 {
-    *levelOut = imageUnit.texture->getState().toOwnerLevel(gl::LevelIndex(imageUnit.level));
+    const gl::TextureState &textureState = imageUnit.texture->getState();
+    *levelOut = textureState.toOwnerLevel(gl::LevelIndex(imageUnit.level));
 
-    *layerStartOut = gl::OwnerLayer(0);
-    *layerCountOut = image.getLayerCount();
-    if (!imageUnit.layered)
+    if (!IsLayeredTextureType(textureState.getType()))
     {
-        *layerStartOut = *layerStartOut + imageUnit.layer;
+        *layerStartOut = textureState.toOwnerLayer(gl::LayerIndex(0));
         *layerCountOut = 1;
+    }
+    else if (imageUnit.layered != GL_TRUE)
+    {
+        *layerStartOut = textureState.toOwnerLayer(gl::LayerIndex(imageUnit.layer));
+        *layerCountOut = 1;
+    }
+    else
+    {
+        *layerStartOut = textureState.toOwnerLayer(gl::LayerIndex(0));
+        *layerCountOut = image.getLevelLayerCountOrDepth(image.toVkLevel(*levelOut));
     }
 
     gl::ShaderType firstShader = shaderStages.first();
@@ -527,7 +566,7 @@ void OnImageBufferWrite(vk::Context *context,
 {
     vk::BufferHelper &buffer = bufferVk->getBuffer();
     VkAccessFlags accessFlags = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    commandBufferHelper->bufferWrite(context, accessFlags, stages, &buffer);
+    commandBufferHelper->bufferWrite(context, accessFlags, stages, &buffer, kNoMemoryBarrierBits);
     bufferVk->onDataChanged();
 }
 
@@ -637,6 +676,46 @@ VkDependencyFlags GetLocalDependencyFlags(ContextVk *contextVk)
         dependencyFlags |= VK_DEPENDENCY_VIEW_LOCAL_BIT;
     }
     return dependencyFlags;
+}
+
+void LogPipelineLatencyStatistics(ContextVk *contextVk,
+                                  std::vector<float> *data,
+                                  const char *annotation)
+{
+    ASSERT(data);
+    std::stringstream statsString;
+    if (data->size() == 0)
+    {
+        statsString << "Pipeline latency statistics for context 0x" << contextVk << " "
+                    << annotation << ": (count: 0)";
+        INFO() << statsString.str();
+        return;
+    }
+
+    std::nth_element(data->begin(), data->begin() + data->size() / 2, data->end(), std::greater{});
+    auto [min, max] = std::minmax_element(data->begin(), data->end());
+    double average  = 0;
+    for (float datum : *data)
+    {
+        average += datum;
+    }
+    const double count = static_cast<double>(data->size());
+    average /= count;
+
+    double stddev = 0;
+    for (float datum : *data)
+    {
+        double deviation = average - static_cast<double>(datum);
+        stddev += (deviation * deviation) / count;
+    }
+    stddev = sqrt(stddev);
+
+    statsString << "Pipeline latency statistics for context 0x" << contextVk << " " << annotation
+                << ": (count: " << data->size() << " min : " << *min << "ms, " << "max: " << *max
+                << "ms, " << "avg: " << average << "ms, "
+                << "median: " << data->at(data->size() / 2) << "ms, " << "stddev: " << stddev
+                << "ms)";
+    INFO() << statsString.str();
 }
 
 bool BlendModeSupportsDither(const ContextVk *contextVk, size_t colorIndex)
@@ -812,7 +891,7 @@ ANGLE_INLINE void ContextVk::onRenderPassFinished(RenderPassClosureReason reason
         mRenderPassCommandBuffer = nullptr;
 
         // Restart at subpass 0.
-        mGraphicsPipelineDesc->resetSubpass(&mGraphicsPipelineTransition);
+        mGraphicsPipelineDesc->resetSubpass();
     }
 
     mGraphicsDirtyBits.set(DIRTY_BIT_RENDER_PASS);
@@ -827,9 +906,9 @@ ContextVk::ContextVk(const gl::State &state, gl::ErrorSet *errorSet, vk::Rendere
       mRenderPassCommandBuffer(nullptr),
       mCurrentPipelineLayout(nullptr),
       mCurrentGraphicsPipeline(nullptr),
-      mCurrentGraphicsPipelineShaders(nullptr),
       mCurrentComputePipeline(nullptr),
       mCurrentDrawMode(gl::PrimitiveMode::Unused1),
+      mCurrentRasterizationSamples(0),
       mCurrentWindowSurface(nullptr),
       mCurrentRotationDrawFramebuffer(SurfaceRotation::Identity),
       mCurrentRotationReadFramebuffer(SurfaceRotation::Identity),
@@ -967,6 +1046,50 @@ ContextVk::ContextVk(const gl::State &state, gl::ErrorSet *errorSet, vk::Rendere
     {
         mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_LOGIC_OP);
     }
+    if (mRenderer->getFeatures().supportsPatchControlPointsDynamicState.enabled)
+    {
+        mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_PATCH_CONTROL_POINTS);
+    }
+    if (mRenderer->getFeatures().supportsAlphaToCoverageEnableDynamicState.enabled)
+    {
+        mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_ALPHA_TO_COVERAGE_ENABLE);
+    }
+    if (mRenderer->getFeatures().supportsAlphaToOneEnableDynamicState.enabled)
+    {
+        mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_ALPHA_TO_ONE_ENABLE);
+    }
+    if (mRenderer->getFeatures().supportsColorBlendEnableDynamicState.enabled)
+    {
+        mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_COLOR_BLEND_ENABLE);
+    }
+    if (mRenderer->getFeatures().supportsColorBlendEquationDynamicState.enabled)
+    {
+        mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_COLOR_BLEND_EQUATION);
+    }
+    if (mRenderer->getFeatures().supportsColorWriteMaskDynamicState.enabled)
+    {
+        mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_COLOR_WRITE_MASK);
+    }
+    if (mRenderer->getFeatures().supportsDepthClampEnableDynamicState.enabled)
+    {
+        mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_DEPTH_CLAMP_ENABLE);
+    }
+    if (mRenderer->getFeatures().supportsDepthClipNegativeOneToOneDynamicState.enabled)
+    {
+        mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE);
+    }
+    if (mRenderer->getFeatures().supportsLogicOpEnableDynamicState.enabled)
+    {
+        mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_LOGIC_OP_ENABLE);
+    }
+    if (mRenderer->getFeatures().supportsPolygonModeDynamicState.enabled)
+    {
+        mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_POLYGON_MODE);
+    }
+    if (mRenderer->getFeatures().supportsSampleMaskDynamicState.enabled)
+    {
+        mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_SAMPLE_MASK);
+    }
     if (getFeatures().supportsFragmentShadingRate.enabled)
     {
         mDynamicStateDirtyBits.set(DIRTY_BIT_DYNAMIC_FRAGMENT_SHADING_RATE);
@@ -1066,8 +1189,30 @@ ContextVk::ContextVk(const gl::State &state, gl::ErrorSet *errorSet, vk::Rendere
         &ContextVk::handleDirtyGraphicsDynamicDepthBiasEnable;
     mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_LOGIC_OP] =
         &ContextVk::handleDirtyGraphicsDynamicLogicOp;
+    mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_PATCH_CONTROL_POINTS] =
+        &ContextVk::handleDirtyGraphicsDynamicPatchControlPoints;
     mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_PRIMITIVE_RESTART_ENABLE] =
         &ContextVk::handleDirtyGraphicsDynamicPrimitiveRestartEnable;
+    mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_ALPHA_TO_COVERAGE_ENABLE] =
+        &ContextVk::handleDirtyGraphicsDynamicAlphaToCoverageEnable;
+    mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_ALPHA_TO_ONE_ENABLE] =
+        &ContextVk::handleDirtyGraphicsDynamicAlphaToOneEnable;
+    mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_COLOR_BLEND_ENABLE] =
+        &ContextVk::handleDirtyGraphicsDynamicColorBlendEnable;
+    mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_COLOR_BLEND_EQUATION] =
+        &ContextVk::handleDirtyGraphicsDynamicColorBlendEquation;
+    mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_COLOR_WRITE_MASK] =
+        &ContextVk::handleDirtyGraphicsDynamicColorWriteMask;
+    mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_DEPTH_CLAMP_ENABLE] =
+        &ContextVk::handleDirtyGraphicsDynamicDepthClampEnable;
+    mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE] =
+        &ContextVk::handleDirtyGraphicsDynamicDepthClipNegativeOneToOne;
+    mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_LOGIC_OP_ENABLE] =
+        &ContextVk::handleDirtyGraphicsDynamicLogicOpEnable;
+    mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_POLYGON_MODE] =
+        &ContextVk::handleDirtyGraphicsDynamicPolygonMode;
+    mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_SAMPLE_MASK] =
+        &ContextVk::handleDirtyGraphicsDynamicSampleMask;
     mGraphicsDirtyBitHandlers[DIRTY_BIT_DYNAMIC_FRAGMENT_SHADING_RATE] =
         &ContextVk::handleDirtyGraphicsDynamicFragmentShadingRate;
 
@@ -1194,6 +1339,37 @@ ContextVk::ContextVk(const gl::State &state, gl::ErrorSet *errorSet, vk::Rendere
     {
         mPipelineDirtyBitsMask.reset(gl::state::DIRTY_BIT_POLYGON_OFFSET_FILL_ENABLED);
     }
+    // Dynamic state in VK_EXT_extended_dynamic_state3 (most of which is in "extended" front-end
+    // state, hence cannot be excluded here):
+    if (mRenderer->getFeatures().supportsAlphaToCoverageEnableDynamicState.enabled)
+    {
+        mPipelineDirtyBitsMask.reset(gl::state::DIRTY_BIT_SAMPLE_ALPHA_TO_COVERAGE_ENABLED);
+    }
+    if (mRenderer->getFeatures().supportsAlphaToOneEnableDynamicState.enabled)
+    {
+        mPipelineDirtyBitsMask.reset(gl::state::DIRTY_BIT_SAMPLE_ALPHA_TO_ONE);
+    }
+    if (mRenderer->getFeatures().supportsColorBlendEnableDynamicState.enabled)
+    {
+        mPipelineDirtyBitsMask.reset(gl::state::DIRTY_BIT_BLEND_ENABLED);
+    }
+    if (mRenderer->getFeatures().supportsColorBlendEquationDynamicState.enabled)
+    {
+        mPipelineDirtyBitsMask.reset(gl::state::DIRTY_BIT_BLEND_FUNCS);
+        mPipelineDirtyBitsMask.reset(gl::state::DIRTY_BIT_BLEND_EQUATIONS);
+    }
+    if (mRenderer->getFeatures().supportsColorWriteMaskDynamicState.enabled)
+    {
+        mPipelineDirtyBitsMask.reset(gl::state::DIRTY_BIT_COLOR_MASK);
+    }
+    if (mRenderer->getFeatures().supportsSampleMaskDynamicState.enabled)
+    {
+        mPipelineDirtyBitsMask.reset(gl::state::DIRTY_BIT_SAMPLE_COVERAGE_ENABLED);
+        mPipelineDirtyBitsMask.reset(gl::state::DIRTY_BIT_SAMPLE_COVERAGE);
+        mPipelineDirtyBitsMask.reset(gl::state::DIRTY_BIT_SAMPLE_MASK_ENABLED);
+        mPipelineDirtyBitsMask.reset(gl::state::DIRTY_BIT_SAMPLE_MASK);
+    }
+    // Dynamic state in VK_EXT_vertex_input_dynamic_state
     if (getFeatures().supportsVertexInputDynamicState.enabled)
     {
         mPipelineDirtyBitsMask.reset(gl::state::DIRTY_BIT_VERTEX_ARRAY_BINDING);
@@ -1241,7 +1417,22 @@ ContextVk::ContextVk(const gl::State &state, gl::ErrorSet *errorSet, vk::Rendere
         getFeatures().forceSizePointerForBoundVertexBuffers.enabled || hasRobustAccess();
 }
 
-ContextVk::~ContextVk() {}
+ContextVk::~ContextVk()
+{
+    angle::VulkanPerfCounters &perfCounters = getPerfCounters();
+    if (vk::kEnablePipelineCreationDurationLog && (!perfCounters.pipelineLatencyDataHits.empty() ||
+                                                   !perfCounters.pipelineLatencyDataMisses.empty()))
+    {
+        LogPipelineLatencyStatistics(this, &perfCounters.pipelineLatencyDataHits, "(Cache hits)");
+        LogPipelineLatencyStatistics(this, &perfCounters.pipelineLatencyDataMisses,
+                                     "(Cache misses)");
+    }
+
+    if (vk::kEnablePerfCountersDump)
+    {
+        vk::LogVulkanPerformanceCounters(this, mPerfCounters);
+    }
+}
 
 void ContextVk::onDestroy(const gl::Context *context)
 {
@@ -1262,7 +1453,7 @@ void ContextVk::onDestroy(const gl::Context *context)
     mIncompleteTextures.onDestroy(context);
 
     // Flush and complete current outstanding work before destruction.
-    const angle::Result finishResult = finishImpl(QueueSubmitReason::ContextDestruction);
+    const angle::Result finishResult = finishInternal(QueueSubmitReason::ContextDestruction);
 
     // The finish call could also generate device loss.
     if (mRenderer->isDeviceLost() || finishResult != angle::Result::Continue)
@@ -1303,8 +1494,6 @@ void ContextVk::onDestroy(const gl::Context *context)
 
     mRenderer->recycleOutsideRenderPassCommandBufferHelper(&mOutsideRenderPassCommands);
     mRenderer->recycleRenderPassCommandBufferHelper(&mRenderPassCommands);
-
-    mInterfacePipelinesCache.destroy(device);
 
     mUtils.destroy(this);
 
@@ -1613,24 +1802,79 @@ angle::Result ContextVk::flush(const gl::Context *context)
 
 angle::Result ContextVk::finish(const gl::Context *context)
 {
+    ANGLE_TRACE_EVENT0("gpu.angle", "ContextVk::finish");
+    return finishImpl(context, FinishWaitInUnlockedTailCall::Yes);
+}
+
+angle::Result ContextVk::finishImmutable(const gl::Context *context)
+{
+    return finishImpl(context, FinishWaitInUnlockedTailCall::No);
+}
+
+angle::Result ContextVk::finishImpl(const gl::Context *context,
+                                    FinishWaitInUnlockedTailCall waitOption)
+{
     const bool singleBufferedFlush = isSingleBufferedWindowCurrent() && hasSomethingToFlush();
 
     if (mRenderer->getFeatures().swapbuffersOnFlushOrFinishWithSingleBuffer.enabled &&
         singleBufferedFlush)
     {
         ANGLE_TRY(mCurrentWindowSurface->onSharedPresentContextFlush(this));
-        // While call above performs implicit flush, don't skip |finishImpl| below, since we still
-        // need to wait for submitted commands.
+        // While call above performs implicit flush, don't skip flushing/waiting below, since we
+        // still need to wait for submitted commands.
     }
 
-    ANGLE_TRY(finishImpl(QueueSubmitReason::GLFinish));
+    ANGLE_TRY(flushAndSubmitCommands(nullptr, nullptr, QueueSubmitReason::GLFinish));
+    // We only know the items in mCurrentGarbage list is finished use by GPU after the
+    // renderer->finishResourceUse(mSubmittedResourceUse). That call is executed later in
+    // unlocked tail call, at this point it is not safe to loop through mCurrentGarbage and
+    // call destroy() on each item. Move them to the Renderer's garbage list, a thread safe
+    // garbage list that will be destroyed in unlocked tail call after
+    // renderer->finishResourceUse(mSubmittedResourceUse).
+    if (!mCurrentGarbage.empty())
+    {
+        size_t capacity = mCurrentGarbage.capacity();
+        mRenderer->collectGarbage(mSubmittedResourceUse, std::move(mCurrentGarbage));
+        mCurrentGarbage.reserve(capacity);
+    }
+
+    syncObjectPerfCounters(mRenderer->getCommandQueuePerfCounters());
 
     if (!mCurrentWindowSurface || singleBufferedFlush)
     {
         ANGLE_TRY(onFrameBoundary(context));
     }
 
-    return angle::Result::Continue;
+    // Job that waits for all the submitted commands to finish execution on GPU and clean
+    // up any resources that are marked to be destroyed.
+    // This job is done with share context lock released if waitOption passed to this function is
+    // FinishWaitInUnlockedTailCall::Yes
+    auto waitAndCleanup = [this, renderer = mRenderer,
+                           use = mSubmittedResourceUse](void *resultOut) {
+        ANGLE_TRACE_EVENT0("gpu.angle", "ContextVk::finish wait and cleanup");
+        angle::Result result = renderer->finishResourceUse(this, use);
+        if (result == angle::Result::Continue)
+        {
+            renderer->cleanupGarbage(nullptr);
+        }
+        if (resultOut != nullptr)
+        {
+            *static_cast<angle::Result *>(resultOut) = result;
+        }
+    };
+
+    if (waitOption == FinishWaitInUnlockedTailCall::Yes)
+    {
+        egl::Display::GetCurrentThreadUnlockedTailCall()->add(waitAndCleanup);
+        return angle::Result::Continue;
+    }
+    else
+    {
+        ASSERT(waitOption == FinishWaitInUnlockedTailCall::No);
+        angle::Result result = angle::Result::Continue;
+        waitAndCleanup(&result);
+        return result;
+    }
 }
 
 angle::Result ContextVk::onFrameBoundary(const gl::Context *contextGL)
@@ -1696,8 +1940,8 @@ angle::Result ContextVk::setupDraw(const gl::Context *context,
         {
             for (size_t attribIndex : strideDirtyAttribMask)
             {
-                mGraphicsPipelineDesc->updateVertexInputWithStride(
-                    this, &mGraphicsPipelineTransition, static_cast<uint32_t>(attribIndex),
+                mGraphicsPipelineDesc->setVertexInputWithStride(
+                    static_cast<uint32_t>(attribIndex),
                     vertexArrayVk->getCurrentArrayBufferStride(attribIndex));
             }
             invalidateCurrentGraphicsPipeline();
@@ -2076,7 +2320,7 @@ bool ContextVk::renderPassUsesStorageResources() const
         const gl::OffsetBindingPointer<gl::Buffer> &bufferBinding =
             mState.getIndexedShaderStorageBuffer(binding);
 
-        if (bufferBinding.get() == nullptr)
+        if (bufferBinding.get() == nullptr || !vk::GetImpl(bufferBinding.get())->isBufferValid())
         {
             continue;
         }
@@ -2097,7 +2341,7 @@ bool ContextVk::renderPassUsesStorageResources() const
         const gl::OffsetBindingPointer<gl::Buffer> &bufferBinding =
             mState.getIndexedAtomicCounterBuffer(binding);
 
-        if (bufferBinding.get() == nullptr)
+        if (bufferBinding.get() == nullptr || !vk::GetImpl(bufferBinding.get())->isBufferValid())
         {
             continue;
         }
@@ -2256,11 +2500,6 @@ angle::Result ContextVk::createGraphicsPipeline()
     // Wait for any warm up task if necessary
     executableVk->waitForGraphicsPostLinkTasks(this, *mGraphicsPipelineDesc);
 
-    vk::PipelineCacheAccess pipelineCache;
-    ANGLE_TRY(mRenderer->getPipelineCache(this, &pipelineCache));
-
-    vk::PipelineHelper *oldGraphicsPipeline = mCurrentGraphicsPipeline;
-
     // Attempt to use an existing pipeline.
     const vk::GraphicsPipelineDesc *descPtr = nullptr;
     ANGLE_TRY(executableVk->getGraphicsPipeline(this, vk::GraphicsPipelineSubset::Complete,
@@ -2278,6 +2517,10 @@ angle::Result ContextVk::createGraphicsPipeline()
     {
         // Not found in cache
         ASSERT(descPtr == nullptr);
+
+        vk::PipelineCacheAccess pipelineCache;
+        ANGLE_TRY(mRenderer->getPipelineCache(this, &pipelineCache));
+
         if (!getFeatures().supportsGraphicsPipelineLibrary.enabled)
         {
             ANGLE_TRY(executableVk->createGraphicsPipeline(
@@ -2286,64 +2529,25 @@ angle::Result ContextVk::createGraphicsPipeline()
         }
         else
         {
-            const vk::GraphicsPipelineTransitionBits kShadersTransitionBitsMask =
-                vk::GetGraphicsPipelineTransitionBitsMask(vk::GraphicsPipelineSubset::Shaders);
-
-            // Recreate the Shaders subset if necessary
-            const vk::GraphicsPipelineTransitionBits shadersTransitionBits =
-                mGraphicsPipelineLibraryTransition & kShadersTransitionBitsMask;
-            if (mCurrentGraphicsPipelineShaders == nullptr || shadersTransitionBits.any())
+            // Retrieve or create the Shaders subset
+            const vk::GraphicsPipelineDesc *shadersDescPtr = nullptr;
+            vk::PipelineHelper *shadersPipeline            = nullptr;
+            ANGLE_TRY(executableVk->getGraphicsPipeline(this, vk::GraphicsPipelineSubset::Shaders,
+                                                        *mGraphicsPipelineDesc, &shadersDescPtr,
+                                                        &shadersPipeline));
+            if (shadersDescPtr == nullptr)
             {
-                bool shouldRecreatePipeline = true;
-                if (mCurrentGraphicsPipelineShaders != nullptr)
-                {
-                    ASSERT(mCurrentGraphicsPipelineShaders->valid());
-                    shouldRecreatePipeline = !mCurrentGraphicsPipelineShaders->findTransition(
-                        shadersTransitionBits, *mGraphicsPipelineDesc,
-                        &mCurrentGraphicsPipelineShaders);
-                }
-
-                if (shouldRecreatePipeline)
-                {
-                    vk::PipelineHelper *oldGraphicsPipelineShaders =
-                        mCurrentGraphicsPipelineShaders;
-
-                    const vk::GraphicsPipelineDesc *shadersDescPtr = nullptr;
-                    ANGLE_TRY(executableVk->getGraphicsPipeline(
-                        this, vk::GraphicsPipelineSubset::Shaders, *mGraphicsPipelineDesc,
-                        &shadersDescPtr, &mCurrentGraphicsPipelineShaders));
-                    if (shadersDescPtr == nullptr)
-                    {
-                        ANGLE_TRY(executableVk->createGraphicsPipeline(
-                            this, vk::GraphicsPipelineSubset::Shaders, &pipelineCache,
-                            PipelineSource::Draw, *mGraphicsPipelineDesc, &shadersDescPtr,
-                            &mCurrentGraphicsPipelineShaders));
-                    }
-                    if (oldGraphicsPipelineShaders)
-                    {
-                        oldGraphicsPipelineShaders->addTransition(
-                            shadersTransitionBits, shadersDescPtr, mCurrentGraphicsPipelineShaders);
-                    }
-                }
+                ANGLE_TRY(executableVk->createGraphicsPipeline(
+                    this, vk::GraphicsPipelineSubset::Shaders, &pipelineCache, PipelineSource::Draw,
+                    *mGraphicsPipelineDesc, &shadersDescPtr, &shadersPipeline));
             }
 
             // Link the shaders subset into a complete pipeline that includes vertex input and
             // fragment output subsets.
             ANGLE_TRY(executableVk->createLinkedGraphicsPipeline(
-                this, &pipelineCache, *mGraphicsPipelineDesc, mCurrentGraphicsPipelineShaders,
-                &descPtr, &mCurrentGraphicsPipeline));
-
-            // Reset the transition bits for pipeline libraries, they are only made to be up-to-date
-            // here.
-            mGraphicsPipelineLibraryTransition.reset();
+                this, &pipelineCache, *mGraphicsPipelineDesc, shadersPipeline, &descPtr,
+                &mCurrentGraphicsPipeline));
         }
-    }
-
-    // Maintain the transition cache
-    if (oldGraphicsPipeline)
-    {
-        oldGraphicsPipeline->addTransition(mGraphicsPipelineTransition, descPtr,
-                                           mCurrentGraphicsPipeline);
     }
 
     return angle::Result::Continue;
@@ -2356,30 +2560,7 @@ angle::Result ContextVk::handleDirtyGraphicsPipelineDesc(DirtyBits::Iterator *di
                                             ? mCurrentGraphicsPipeline->getPipeline().getHandle()
                                             : VK_NULL_HANDLE;
 
-    // Accumulate transition bits for the sake of pipeline libraries.  If a cache is hit in this
-    // path, |mGraphicsPipelineTransition| is reset while the partial pipelines are left stale.  A
-    // future partial library recreation would need to know the bits that have changed since.
-    mGraphicsPipelineLibraryTransition |= mGraphicsPipelineTransition;
-
-    // Recreate the pipeline if necessary.
-    bool shouldRecreatePipeline =
-        mCurrentGraphicsPipeline == nullptr || mGraphicsPipelineTransition.any();
-
-    // If one can be found in the transition cache, recover it.
-    if (mCurrentGraphicsPipeline != nullptr && mGraphicsPipelineTransition.any())
-    {
-        ASSERT(mCurrentGraphicsPipeline->valid());
-        shouldRecreatePipeline = !mCurrentGraphicsPipeline->findTransition(
-            mGraphicsPipelineTransition, *mGraphicsPipelineDesc, &mCurrentGraphicsPipeline);
-    }
-
-    // Otherwise either retrieve the pipeline from the cache, or create a new one.
-    if (shouldRecreatePipeline)
-    {
-        ANGLE_TRY(createGraphicsPipeline());
-    }
-
-    mGraphicsPipelineTransition.reset();
+    ANGLE_TRY(createGraphicsPipeline());
 
     // Update the queue serial for the pipeline object.
     ASSERT(mCurrentGraphicsPipeline && mCurrentGraphicsPipeline->valid());
@@ -2593,13 +2774,10 @@ angle::Result ContextVk::handleDirtyGraphicsColorAccess(DirtyBits::Iterator *dir
     vk::PackedAttachmentIndex colorIndexVk(0);
     for (size_t colorIndexGL : framebufferState.getColorAttachmentsMask())
     {
-        if (framebufferState.getEnabledDrawBuffers().test(colorIndexGL))
-        {
-            vk::ResourceAccess colorAccess = GetColorAccess(
-                mState, framebufferState, drawFramebufferVk->getEmulatedAlphaAttachmentMask(),
-                executable, colorIndexGL);
-            mRenderPassCommands->onColorAccess(colorIndexVk, colorAccess);
-        }
+        vk::ResourceAccess colorAccess = GetColorAccess(
+            mState, framebufferState, drawFramebufferVk->getEmulatedAlphaAttachmentMask(),
+            executable, colorIndexGL);
+        mRenderPassCommands->onColorAccess(colorIndexVk, colorAccess);
         ++colorIndexVk;
     }
 
@@ -2658,7 +2836,7 @@ angle::Result ContextVk::handleDirtyComputePipelineDesc(DirtyBits::Iterator *dir
 
         executableVk->waitForComputePostLinkTasks(this);
         ANGLE_TRY(executableVk->getOrCreateComputePipeline(
-            this, &pipelineCache, PipelineSource::Draw, pipelineRobustness(),
+            this, &pipelineCache, PipelineSource::Dispatch, pipelineRobustness(),
             pipelineProtectedAccess(), &mCurrentComputePipeline));
     }
 
@@ -3482,11 +3660,261 @@ angle::Result ContextVk::handleDirtyGraphicsDynamicLogicOp(DirtyBits::Iterator *
     return angle::Result::Continue;
 }
 
+angle::Result ContextVk::handleDirtyGraphicsDynamicPatchControlPoints(
+    DirtyBits::Iterator *dirtyBitsIterator,
+    DirtyBits dirtyBitMask)
+{
+    mRenderPassCommandBuffer->setPatchControlPoints(mState.getPatchVertices());
+    return angle::Result::Continue;
+}
+
 angle::Result ContextVk::handleDirtyGraphicsDynamicPrimitiveRestartEnable(
     DirtyBits::Iterator *dirtyBitsIterator,
     DirtyBits dirtyBitMask)
 {
     mRenderPassCommandBuffer->setPrimitiveRestartEnable(mState.isPrimitiveRestartEnabled());
+    return angle::Result::Continue;
+}
+
+angle::Result ContextVk::handleDirtyGraphicsDynamicAlphaToCoverageEnable(
+    DirtyBits::Iterator *dirtyBitsIterator,
+    DirtyBits dirtyBitMask)
+{
+    const uint32_t rasterizationSamples = getDrawFramebuffer()->getSamples();
+    mRenderPassCommandBuffer->setAlphaToCoverageEnable(mState.isSampleAlphaToCoverageEnabled() &&
+                                                       rasterizationSamples > 1);
+    return angle::Result::Continue;
+}
+
+angle::Result ContextVk::handleDirtyGraphicsDynamicAlphaToOneEnable(
+    DirtyBits::Iterator *dirtyBitsIterator,
+    DirtyBits dirtyBitMask)
+{
+    mRenderPassCommandBuffer->setAlphaToOneEnable(mState.isMultisamplingEnabled() &&
+                                                  mState.isSampleAlphaToOneEnabled());
+    return angle::Result::Continue;
+}
+
+angle::Result ContextVk::handleDirtyGraphicsDynamicColorBlendEnable(
+    DirtyBits::Iterator *dirtyBitsIterator,
+    DirtyBits dirtyBitMask)
+{
+    FramebufferVk *framebufferVk = vk::GetImpl(mState.getDrawFramebuffer());
+
+    // Set blend enable for every attachment in the framebuffer.
+    const gl::DrawBufferMask dirtyColorAttachments =
+        mDirtyColorBlendEnables & framebufferVk->getState().getColorAttachmentsMask();
+
+    const gl::DrawBufferMask enabledDrawBuffers = framebufferVk->getState().getEnabledDrawBuffers();
+
+    // Filter out blend for disabled attachments.  If advanced blend is enabled, Vulkan forbids
+    // blend from being specified on the other attachments (same as GL, but GL ignores blend on
+    // disabled attachments).
+    const gl::DrawBufferMask enabledBlend =
+        mState.getBlendStateExt().getEnabledMask() & enabledDrawBuffers;
+    const gl::DrawBufferMask advancedBlendMask =
+        mState.getBlendStateExt().getUsesAdvancedBlendEquationMask();
+
+    for (size_t colorIndexGL : dirtyColorAttachments)
+    {
+        // To avoid triggering valid usage error, blending must be disabled for formats that do not
+        // have VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT feature bit set.  From OpenGL ES
+        // clients, this means disabling blending for integer formats.
+        const bool isInt =
+            angle::Format::Get(framebufferVk->getRenderPassDesc()[colorIndexGL]).isInt();
+
+        // The blend fixed-function is enabled with normal blend as well as advanced blend when the
+        // Vulkan extension is present.  When emulating advanced blend in the shader, the blend
+        // fixed-function must be disabled.
+        const bool isEmulatedAdvancedBlend =
+            advancedBlendMask[colorIndexGL] && getFeatures().emulateAdvancedBlendEquations.enabled;
+
+        const VkBool32 colorBlendEnable =
+            enabledBlend[colorIndexGL] && !isInt && !isEmulatedAdvancedBlend;
+        mRenderPassCommandBuffer->setColorBlendEnable(static_cast<uint32_t>(colorIndexGL), 1,
+                                                      &colorBlendEnable);
+    }
+
+    mDirtyColorBlendEnables &= ~dirtyColorAttachments;
+    return angle::Result::Continue;
+}
+
+angle::Result ContextVk::handleDirtyGraphicsDynamicColorBlendEquation(
+    DirtyBits::Iterator *dirtyBitsIterator,
+    DirtyBits dirtyBitMask)
+{
+    FramebufferVk *framebufferVk           = vk::GetImpl(mState.getDrawFramebuffer());
+    const gl::BlendStateExt &blendStateExt = mState.getBlendStateExt();
+
+    // Set blend equation for every attachment in the framebuffer.
+    //
+    // If needed, this can be optimized to enabled attachments and only those for which blend is
+    // enabled; in that case, attachment changes and blend-enable changes should dirty
+    // DIRTY_BIT_DYNAMIC_COLOR_BLEND_EQUATION so that the corresponding blend equations can be set.
+    const gl::DrawBufferMask dirtyColorAttachments =
+        mDirtyColorBlendEquations & framebufferVk->getState().getColorAttachmentsMask();
+
+    // Attachments with advanced blend are configured via a different API.
+    const bool supportsAdvancedBlendThroughEXT =
+        getFeatures().supportsBlendOperationAdvanced.enabled;
+    const gl::DrawBufferMask advancedBlendMask =
+        supportsAdvancedBlendThroughEXT ? blendStateExt.getUsesAdvancedBlendEquationMask()
+                                        : gl::DrawBufferMask();
+
+    const gl::DrawBufferMask enabledBlend = mState.getBlendStateExt().getEnabledMask() &
+                                            framebufferVk->getState().getEnabledDrawBuffers();
+
+    for (size_t colorIndexGL : dirtyColorAttachments)
+    {
+        // Advanced blend can only be used with attachment 0 in GLES.  If the application has
+        // configured advanced blend on any other attachment, that is allowed if blending is
+        // disabled for that attachment.  Guard against that by never using advanced blend for
+        // non-zero attachments.
+        const VkBlendOp colorBlendOp =
+            gl_vk::GetBlendOp(blendStateExt.getEquationColorIndexed(colorIndexGL));
+        const bool isAdvancedBlend = colorBlendOp > VK_BLEND_OP_MAX;
+        if (advancedBlendMask[colorIndexGL] && colorIndexGL == 0)
+        {
+            ASSERT(isAdvancedBlend);
+
+            VkColorBlendAdvancedEXT advancedBlend = {};
+            advancedBlend.advancedBlendOp         = colorBlendOp;
+            advancedBlend.srcPremultiplied        = VK_TRUE;
+            advancedBlend.dstPremultiplied        = VK_TRUE;
+            advancedBlend.blendOverlap            = VK_BLEND_OVERLAP_UNCORRELATED_EXT;
+            advancedBlend.clampResults            = VK_FALSE;
+
+            mRenderPassCommandBuffer->setColorBlendAdvanced(static_cast<uint32_t>(colorIndexGL), 1,
+                                                            &advancedBlend);
+        }
+        else if (isAdvancedBlend &&
+                 (!supportsAdvancedBlendThroughEXT || !enabledBlend[colorIndexGL]))
+        {
+            // When emulated, advanced blend is communicated via uniforms and implemented in the
+            // shader.  Blend itself is disabled, so it doesn't matter what gets set here.
+            //
+            // When using the extension, blend must be disabled (or else the draw call would have
+            // failed) for a non-zero color index with advanced blend.  In that case too, it doesn't
+            // matter what gets set here.  There is no need to dirty blend equations when blend
+            // enable changes for the sake of this code (which checks enabledBlend), because simply
+            // enabling blend for this attachment would make the draw call fail validation; a blend
+            // equation change is needed which results in this function getting called
+            // automatically.
+            VkColorBlendEquationEXT blendEquation = {};
+            mRenderPassCommandBuffer->setColorBlendEquation(static_cast<uint32_t>(colorIndexGL), 1,
+                                                            &blendEquation);
+        }
+        else
+        {
+            VkColorBlendEquationEXT blendEquation = {};
+            blendEquation.srcColorBlendFactor =
+                gl_vk::GetBlendFactor(blendStateExt.getSrcColorIndexed(colorIndexGL));
+            blendEquation.dstColorBlendFactor =
+                gl_vk::GetBlendFactor(blendStateExt.getDstColorIndexed(colorIndexGL));
+            blendEquation.colorBlendOp = isAdvancedBlend ? VK_BLEND_OP_ADD : colorBlendOp;
+            blendEquation.srcAlphaBlendFactor =
+                gl_vk::GetBlendFactor(blendStateExt.getSrcAlphaIndexed(colorIndexGL));
+            blendEquation.dstAlphaBlendFactor =
+                gl_vk::GetBlendFactor(blendStateExt.getDstAlphaIndexed(colorIndexGL));
+            blendEquation.alphaBlendOp =
+                isAdvancedBlend
+                    ? VK_BLEND_OP_ADD
+                    : gl_vk::GetBlendOp(blendStateExt.getEquationAlphaIndexed(colorIndexGL));
+
+            mRenderPassCommandBuffer->setColorBlendEquation(static_cast<uint32_t>(colorIndexGL), 1,
+                                                            &blendEquation);
+        }
+    }
+
+    mDirtyColorBlendEquations &= ~dirtyColorAttachments;
+    return angle::Result::Continue;
+}
+
+angle::Result ContextVk::handleDirtyGraphicsDynamicColorWriteMask(
+    DirtyBits::Iterator *dirtyBitsIterator,
+    DirtyBits dirtyBitMask)
+{
+    FramebufferVk *framebufferVk = vk::GetImpl(mState.getDrawFramebuffer());
+
+    // Set the write mask for every attachment in the framebuffer.
+    const gl::DrawBufferMask dirtyColorAttachments =
+        mDirtyColorWriteMasks & framebufferVk->getState().getColorAttachmentsMask();
+
+    // If format is RGB but emulated with RGBA, the alpha channel is pre-cleared and must be left
+    // untouched during draw.
+    const gl::DrawBufferMask emulatedAlphaAttachmentMask =
+        framebufferVk->getEmulatedAlphaAttachmentMask();
+
+    // Set the mask to 0 if:
+    //
+    // * The draw buffer is disabled, so it must remain untouched
+    // * The draw buffer is present in the framebuffer, but it is never written to in the shader.
+    //   GL_ANGLE_robust_fragment_shader_output defines the behavior in this case
+    const gl::DrawBufferMask enabledDrawBuffers =
+        framebufferVk->getState().getEnabledDrawBuffers() & ~mMissingOutputsMask;
+
+    for (size_t colorIndexGL : dirtyColorAttachments)
+    {
+        const VkColorComponentFlags colorMask =
+            gl::BlendStateExt::ColorMaskStorage::GetValueIndexed(colorIndexGL, mClearColorMasks);
+        VkColorComponentFlags colorWriteMask = 0;
+        if (enabledDrawBuffers[colorIndexGL])
+        {
+            colorWriteMask = emulatedAlphaAttachmentMask[colorIndexGL]
+                                 ? (colorMask & ~VK_COLOR_COMPONENT_A_BIT)
+                                 : colorMask;
+        }
+
+        mRenderPassCommandBuffer->setColorWriteMask(static_cast<uint32_t>(colorIndexGL), 1,
+                                                    &colorWriteMask);
+    }
+
+    mDirtyColorWriteMasks &= ~dirtyColorAttachments;
+    return angle::Result::Continue;
+}
+
+angle::Result ContextVk::handleDirtyGraphicsDynamicDepthClampEnable(
+    DirtyBits::Iterator *dirtyBitsIterator,
+    DirtyBits dirtyBitMask)
+{
+    mRenderPassCommandBuffer->setDepthClampEnable(mState.isDepthClampEnabled());
+    return angle::Result::Continue;
+}
+
+angle::Result ContextVk::handleDirtyGraphicsDynamicDepthClipNegativeOneToOne(
+    DirtyBits::Iterator *dirtyBitsIterator,
+    DirtyBits dirtyBitMask)
+{
+    mRenderPassCommandBuffer->setDepthClipNegativeOneToOne(!mState.isClipDepthModeZeroToOne());
+    return angle::Result::Continue;
+}
+
+angle::Result ContextVk::handleDirtyGraphicsDynamicLogicOpEnable(
+    DirtyBits::Iterator *dirtyBitsIterator,
+    DirtyBits dirtyBitMask)
+{
+    mRenderPassCommandBuffer->setLogicOpEnable(mState.isLogicOpEnabled());
+    return angle::Result::Continue;
+}
+
+angle::Result ContextVk::handleDirtyGraphicsDynamicPolygonMode(
+    DirtyBits::Iterator *dirtyBitsIterator,
+    DirtyBits dirtyBitMask)
+{
+    mRenderPassCommandBuffer->setPolygonMode(gl_vk::GetPolygonMode(mState.getPolygonMode()));
+    return angle::Result::Continue;
+}
+
+angle::Result ContextVk::handleDirtyGraphicsDynamicSampleMask(
+    DirtyBits::Iterator *dirtyBitsIterator,
+    DirtyBits dirtyBitMask)
+{
+    const uint32_t rasterizationSamples = getDrawFramebuffer()->getSamples();
+    const uint32_t mask                 = DeriveSampleMask(mState, rasterizationSamples);
+    ASSERT(rasterizationSamples <= VK_SAMPLE_COUNT_16_BIT);
+    // See comment in SecondaryCommandBuffer::setSampleMask, using a sample count that's higher than
+    // rasterization samples is ok per the Vulkan spec.
+    mRenderPassCommandBuffer->setSampleMask(VK_SAMPLE_COUNT_16_BIT, &mask);
     return angle::Result::Continue;
 }
 
@@ -4391,11 +4819,9 @@ angle::Result ContextVk::optimizeRenderPassForPresent(
     if (depthStencilRenderTarget != nullptr)
     {
         // Change depth/stencil attachment storeOp to DONT_CARE
-        const gl::DepthStencilState &dsState = mState.getDepthStencilState();
         mRenderPassCommands->invalidateRenderPassDepthAttachment(
-            dsState, mRenderPassCommands->getRenderArea());
+            mRenderPassCommands->getRenderArea());
         mRenderPassCommands->invalidateRenderPassStencilAttachment(
-            dsState, mState.getDrawFramebuffer()->getStencilBitCount(),
             mRenderPassCommands->getRenderArea());
     }
 
@@ -4440,8 +4866,8 @@ angle::Result ContextVk::optimizeRenderPassForPresent(
 
         if (ancillaryBehavior == SurfaceAncillaryColorBehavior::InvalidateOnPresent)
         {
-            commandBufferHelper.invalidateRenderPassColorAttachment(
-                mState, 0, vk::PackedAttachmentIndex(0), fullExtent);
+            commandBufferHelper.invalidateRenderPassColorAttachment(vk::PackedAttachmentIndex(0),
+                                                                    fullExtent);
         }
 
         *imageResolved = true;
@@ -4710,20 +5136,43 @@ SurfaceRotation ContextVk::getSurfaceRotationImpl(const gl::Framebuffer *framebu
     return surfaceRotation;
 }
 
+void ContextVk::updateDrawStateOnFramebufferChange()
+{
+    updateColorMasks();
+    updateMissingAttachments();
+    updateBlendEnabled();
+    updateBlendFuncsAndEquationsOnFramebufferChange();
+    if (getFeatures().emulateDithering.enabled)
+    {
+        // Dither is only a per-draw state when emulated.
+        updateDither();
+    }
+}
+
 void ContextVk::updateColorMasks()
 {
     const gl::BlendStateExt &blendStateExt = mState.getBlendStateExt();
 
     mClearColorMasks = blendStateExt.getColorMaskBits();
 
-    FramebufferVk *framebufferVk = vk::GetImpl(mState.getDrawFramebuffer());
-    mGraphicsPipelineDesc->updateColorWriteMasks(&mGraphicsPipelineTransition, mClearColorMasks,
-                                                 framebufferVk->getEmulatedAlphaAttachmentMask(),
-                                                 framebufferVk->getState().getEnabledDrawBuffers());
+    if (mRenderer->getFeatures().supportsColorWriteMaskDynamicState.enabled)
+    {
+        mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_COLOR_WRITE_MASK);
+        // Assume all attachments are dirty for simplicity, we don't currently track what the
+        // previous mask was to compare against.
+        mDirtyColorWriteMasks.set();
+    }
+    else
+    {
+        FramebufferVk *framebufferVk = vk::GetImpl(mState.getDrawFramebuffer());
+        mGraphicsPipelineDesc->setColorWriteMasks(
+            mClearColorMasks, framebufferVk->getEmulatedAlphaAttachmentMask(),
+            framebufferVk->getState().getEnabledDrawBuffers());
 
-    // This function may be called outside of ContextVk::syncState, and so invalidates the graphics
-    // pipeline.
-    invalidateCurrentGraphicsPipeline();
+        // This function may be called outside of ContextVk::syncState, and so invalidates the
+        // graphics pipeline.
+        invalidateCurrentGraphicsPipeline();
+    }
 
     onColorAccessChange();
 }
@@ -4741,8 +5190,18 @@ void ContextVk::updateMissingAttachments()
     const gl::DrawBufferMask shaderOutMask      = executable->getActiveOutputVariablesMask();
     const gl::DrawBufferMask missingOutputsMask = ~shaderOutMask & framebufferMask;
 
-    mGraphicsPipelineDesc->updateMissingOutputsMask(&mGraphicsPipelineTransition,
-                                                    missingOutputsMask);
+    // Missing output affects the color write mask
+    if (mRenderer->getFeatures().supportsColorWriteMaskDynamicState.enabled &&
+        missingOutputsMask != mMissingOutputsMask)
+    {
+        mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_COLOR_WRITE_MASK);
+        // Only the bits in missingOutputsMask^mMissingOutputsMask (those that have changed) need to
+        // be set, but set all for simplicity.
+        mDirtyColorWriteMasks.set();
+    }
+    mMissingOutputsMask = missingOutputsMask;
+
+    mGraphicsPipelineDesc->setMissingOutputsMask(mMissingOutputsMask);
 
     // Handle missing depth/stencil attachment input.  If gl_LastFragDepth/StencilARM is used by the
     // shader but there is no depth/stencil attachment, the shader is changed not to read from the
@@ -4756,70 +5215,83 @@ void ContextVk::updateMissingAttachments()
 void ContextVk::updateBlendEnabled()
 {
     const gl::DrawBufferMask framebufferMask = mState.getDrawFramebuffer()->getDrawBufferMask();
-    const gl::DrawBufferMask enabledBlend    = mState.getBlendStateExt().getEnabledMask();
 
-    // Filter out blend for disabled attachments.  If advanced blend is enabled, Vulkan
-    // forbids blend from being specified on the other attachments (same as GL, but GL
-    // ignores blend on disabled attachments).
-    mGraphicsPipelineDesc->updateBlendEnabled(&mGraphicsPipelineTransition,
-                                              enabledBlend & framebufferMask);
+    if (mRenderer->getFeatures().supportsColorBlendEnableDynamicState.enabled)
+    {
+        mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_COLOR_BLEND_ENABLE);
+        // Assume all attachments are dirty for simplicity, we don't currently track what the
+        // previous enable flag was to compare against.
+        mDirtyColorBlendEnables.set();
+    }
+    else
+    {
+        const gl::DrawBufferMask enabledBlend = mState.getBlendStateExt().getEnabledMask();
+
+        // Filter out blend for disabled attachments.  If advanced blend is enabled, Vulkan
+        // forbids blend from being specified on the other attachments (same as GL, but GL
+        // ignores blend on disabled attachments).
+        mGraphicsPipelineDesc->setBlendEnabled(enabledBlend & framebufferMask);
+    }
 }
 
-void ContextVk::updateBlendFuncsAndEquations()
+void ContextVk::updateBlendFuncsAndEquationsOnFramebufferChange()
 {
-    const gl::BlendStateExt &blendStateExt = mState.getBlendStateExt();
+    const gl::DrawBufferMask previousAttachmentsMask = mCachedDrawFramebufferColorAttachmentMask;
+    const gl::DrawBufferMask newAttachmentsMask =
+        getDrawFramebuffer()->getState().getColorAttachmentsMask();
+    mCachedDrawFramebufferColorAttachmentMask = newAttachmentsMask;
 
-    FramebufferVk *framebufferVk              = vk::GetImpl(mState.getDrawFramebuffer());
-    mCachedDrawFramebufferColorAttachmentMask = framebufferVk->getState().getEnabledDrawBuffers();
+    if (mRenderer->getFeatures().supportsColorBlendEquationDynamicState.enabled)
+    {
+        // There is no need to set mDirtyColorBlendEquations, any equation that has been previously
+        // set still applies.  If there is a new attachment that previously didn't exist, then the
+        // blend equation dirty bit needs to be set so the blend equations for the new attachments
+        // are set in the command buffer.
+        const gl::DrawBufferMask dirtyNewAttachments =
+            newAttachmentsMask & ~previousAttachmentsMask & mDirtyColorBlendEquations;
+        if (dirtyNewAttachments.any())
+        {
+            mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_COLOR_BLEND_EQUATION);
+        }
+    }
+    else
+    {
+        mGraphicsPipelineDesc->resetBlendFuncsAndEquations(
+            mState.getBlendStateExt(), previousAttachmentsMask, newAttachmentsMask);
 
-    mGraphicsPipelineDesc->updateBlendFuncs(&mGraphicsPipelineTransition, blendStateExt,
-                                            mCachedDrawFramebufferColorAttachmentMask);
-
-    mGraphicsPipelineDesc->updateBlendEquations(&mGraphicsPipelineTransition, blendStateExt,
-                                                mCachedDrawFramebufferColorAttachmentMask);
-
-    // This function may be called outside of ContextVk::syncState, and so invalidates the graphics
-    // pipeline.
-    invalidateCurrentGraphicsPipeline();
+        // This function may be called outside of ContextVk::syncState, and so invalidates the
+        // graphics pipeline.
+        invalidateCurrentGraphicsPipeline();
+    }
 }
 
 void ContextVk::updateSampleMaskWithRasterizationSamples(const uint32_t rasterizationSamples)
 {
-    static_assert(sizeof(uint32_t) == sizeof(GLbitfield), "Vulkan assumes 32-bit sample masks");
-    ASSERT(mState.getMaxSampleMaskWords() == 1);
-
-    uint32_t mask = std::numeric_limits<uint16_t>::max();
-
-    // The following assumes that supported sample counts for multisampled
-    // rendering does not include 1. This is true in the Vulkan backend,
-    // where 1x multisampling is disallowed.
-    if (rasterizationSamples > 1)
+    if (mRenderer->getFeatures().supportsSampleMaskDynamicState.enabled)
     {
-        if (mState.isSampleMaskEnabled())
-        {
-            mask = mState.getSampleMaskWord(0) & angle::BitMask<uint32_t>(rasterizationSamples);
-        }
-
-        // If sample coverage is enabled, emulate it by generating and applying a mask on top of the
-        // sample mask.
-        if (mState.isSampleCoverageEnabled())
-        {
-            ApplySampleCoverage(mState, GetCoverageSampleCount(mState, rasterizationSamples),
-                                &mask);
-        }
+        mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_SAMPLE_MASK);
     }
-
-    mGraphicsPipelineDesc->updateSampleMask(&mGraphicsPipelineTransition, 0, mask);
+    else
+    {
+        const uint32_t mask = DeriveSampleMask(mState, rasterizationSamples);
+        mGraphicsPipelineDesc->setSampleMask(0, mask);
+    }
 }
 
 void ContextVk::updateAlphaToCoverageWithRasterizationSamples(const uint32_t rasterizationSamples)
 {
-    // The following assumes that supported sample counts for multisampled
-    // rendering does not include 1. This is true in the Vulkan backend,
-    // where 1x multisampling is disallowed.
-    mGraphicsPipelineDesc->updateAlphaToCoverageEnable(
-        &mGraphicsPipelineTransition,
-        mState.isSampleAlphaToCoverageEnabled() && rasterizationSamples > 1);
+    if (mRenderer->getFeatures().supportsAlphaToCoverageEnableDynamicState.enabled)
+    {
+        mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_ALPHA_TO_COVERAGE_ENABLE);
+    }
+    else
+    {
+        // The following assumes that supported sample counts for multisampled
+        // rendering does not include 1. This is true in the Vulkan backend,
+        // where 1x multisampling is disallowed.
+        mGraphicsPipelineDesc->setAlphaToCoverageEnable(mState.isSampleAlphaToCoverageEnabled() &&
+                                                        rasterizationSamples > 1);
+    }
 }
 
 void ContextVk::updateFrameBufferFetchSamples(const uint32_t prevSamples, const uint32_t curSamples)
@@ -4910,8 +5382,8 @@ void ContextVk::updateFrontFace()
     }
     else
     {
-        mGraphicsPipelineDesc->updateFrontFace(
-            &mGraphicsPipelineTransition, mState.getRasterizerState(), isYFlipEnabledForDrawFBO());
+        mGraphicsPipelineDesc->setFrontFace(mState.getRasterizerState(),
+                                            isYFlipEnabledForDrawFBO());
     }
 }
 
@@ -4928,13 +5400,22 @@ ANGLE_INLINE void ContextVk::updateTopology(gl::PrimitiveMode mode)
     //
     // Note: VK_EXT_extended_dynamic_state3's dynamicPrimitiveTopologyUnrestricted property
     // indicates that the dynamically set primitive topology doesn't need to match even the topology
-    // class used to create the pipeline.  That property seems to only be set on Nvidia.
+    // class used to create the pipeline.  That property is rarely set however.
     if (getFeatures().usePrimitiveTopologyDynamicState.enabled)
     {
         // Update the exact mode dynamically
         mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_PRIMITIVE_TOPOLOGY);
 
-        // Only update the pipeline desc if the primitive class has changed
+        // Nothing to do if dynamicPrimitiveTopologyUnrestricted is set.
+        if (getFeatures().supportsExtendedDynamicState3.enabled &&
+            getRenderer()
+                ->getPhysicalDeviceExtendedDynamicState3Properties()
+                .dynamicPrimitiveTopologyUnrestricted)
+        {
+            return;
+        }
+
+        // Only update the pipeline desc if the primitive class has changed.
         pipelineTopology = kPrimitiveTopologyClass[mode];
         const bool isTopologyClassChanged =
             pipelineTopology != kPrimitiveTopologyClass[currentMode];
@@ -4945,7 +5426,7 @@ ANGLE_INLINE void ContextVk::updateTopology(gl::PrimitiveMode mode)
     }
 
     invalidateCurrentGraphicsPipeline();
-    mGraphicsPipelineDesc->updateTopology(&mGraphicsPipelineTransition, pipelineTopology);
+    mGraphicsPipelineDesc->setTopology(pipelineTopology);
 }
 
 void ContextVk::updateDepthRange(float nearPlane, float farPlane)
@@ -5012,8 +5493,10 @@ void ContextVk::updateDepthTestEnabled(const gl::State &glState)
     }
     else
     {
-        mGraphicsPipelineDesc->updateDepthTestEnabled(&mGraphicsPipelineTransition,
-                                                      depthStencilState, drawFramebuffer);
+        // Only enable the depth test if the draw framebuffer has a depth buffer.  It's possible
+        // that we're emulating a stencil-only buffer with a depth-stencil buffer
+        mGraphicsPipelineDesc->setDepthTestEnabled(depthStencilState.depthTest &&
+                                                   drawFramebuffer->hasDepth());
     }
 }
 
@@ -5028,8 +5511,10 @@ void ContextVk::updateDepthWriteEnabled(const gl::State &glState)
     }
     else
     {
-        mGraphicsPipelineDesc->updateDepthWriteEnabled(&mGraphicsPipelineTransition,
-                                                       depthStencilState, drawFramebuffer);
+        // Don't write to depth buffers that should not exist
+        mGraphicsPipelineDesc->setDepthWriteEnabled(drawFramebuffer->hasDepth() &&
+                                                    depthStencilState.depthTest &&
+                                                    depthStencilState.depthMask);
     }
 }
 
@@ -5041,8 +5526,8 @@ void ContextVk::updateDepthFunc(const gl::State &glState)
     }
     else
     {
-        mGraphicsPipelineDesc->updateDepthFunc(&mGraphicsPipelineTransition,
-                                               glState.getDepthStencilState());
+        mGraphicsPipelineDesc->setDepthFunc(
+            gl_vk::GetCompareOp(glState.getDepthStencilState().depthFunc));
     }
 }
 
@@ -5057,8 +5542,10 @@ void ContextVk::updateStencilTestEnabled(const gl::State &glState)
     }
     else
     {
-        mGraphicsPipelineDesc->updateStencilTestEnabled(&mGraphicsPipelineTransition,
-                                                        depthStencilState, drawFramebuffer);
+        // Only enable the stencil test if the draw framebuffer has a stencil buffer.  It's
+        // possible that we're emulating a depth-only buffer with a depth-stencil buffer
+        mGraphicsPipelineDesc->setStencilTestEnabled(depthStencilState.stencilTest &&
+                                                     drawFramebuffer->hasStencil());
     }
 }
 
@@ -5083,21 +5570,26 @@ void ContextVk::updateSampleShadingWithRasterizationSamples(const uint32_t raste
         }
     }
 
-    mGraphicsPipelineDesc->updateSampleShading(&mGraphicsPipelineTransition, sampleShadingEnable,
-                                               minSampleShading);
+    mGraphicsPipelineDesc->setSampleShading(sampleShadingEnable, minSampleShading);
 }
 
 // If the target is switched between a single-sampled and multisample, the dependency related to the
 // rasterization sample should be updated.
 void ContextVk::updateRasterizationSamples(const uint32_t rasterizationSamples)
 {
-    uint32_t prevSampleCount = mGraphicsPipelineDesc->getRasterizationSamples();
+    uint32_t prevSampleCount = mCurrentRasterizationSamples;
     updateFrameBufferFetchSamples(prevSampleCount, rasterizationSamples);
-    mGraphicsPipelineDesc->updateRasterizationSamples(&mGraphicsPipelineTransition,
-                                                      rasterizationSamples);
     updateSampleShadingWithRasterizationSamples(rasterizationSamples);
     updateSampleMaskWithRasterizationSamples(rasterizationSamples);
     updateAlphaToCoverageWithRasterizationSamples(rasterizationSamples);
+
+    // If rasterization samples is using dynamic state, it's automatically set once at the beginning
+    // of the render pass.
+    if (!mRenderer->getFeatures().supportsRasterizationSamplesDynamicState.enabled)
+    {
+        mGraphicsPipelineDesc->setRasterizationSamples(rasterizationSamples);
+    }
+    mCurrentRasterizationSamples = rasterizationSamples;
 }
 
 void ContextVk::updateRasterizerDiscardEnabled(bool isPrimitivesGeneratedQueryActive)
@@ -5123,9 +5615,8 @@ void ContextVk::updateRasterizerDiscardEnabled(bool isPrimitivesGeneratedQueryAc
     {
         const bool isRasterizerDiscardEnabled = mState.isRasterizerDiscardEnabled();
 
-        mGraphicsPipelineDesc->updateRasterizerDiscardEnabled(
-            &mGraphicsPipelineTransition,
-            isRasterizerDiscardEnabled && !isEmulatingRasterizerDiscard);
+        mGraphicsPipelineDesc->setRasterizerDiscardEnabled(isRasterizerDiscardEnabled &&
+                                                           !isEmulatingRasterizerDiscard);
 
         invalidateCurrentGraphicsPipeline();
     }
@@ -5136,6 +5627,39 @@ void ContextVk::updateRasterizerDiscardEnabled(bool isPrimitivesGeneratedQueryAc
         // rasterizer discard is enabled.
         mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_SCISSOR);
     }
+}
+
+void ContextVk::updateBlendFuncs()
+{
+    if (mRenderer->getFeatures().supportsColorBlendEquationDynamicState.enabled)
+    {
+        mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_COLOR_BLEND_EQUATION);
+        // Assume all attachments are dirty for simplicity, we don't currently track what the
+        // previous blend functions and equations were to compare against.
+        mDirtyColorBlendEquations.set();
+    }
+    else
+    {
+        mGraphicsPipelineDesc->setBlendFuncs(
+            mState.getBlendStateExt(), getDrawFramebuffer()->getState().getColorAttachmentsMask());
+    }
+}
+
+void ContextVk::updateBlendEquations(const gl::ProgramExecutable *executable)
+{
+    if (mRenderer->getFeatures().supportsColorBlendEquationDynamicState.enabled)
+    {
+        mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_COLOR_BLEND_EQUATION);
+        // Assume all attachments are dirty for simplicity, we don't currently track what the
+        // previous blend functions and equations were to compare against.
+        mDirtyColorBlendEquations.set();
+    }
+    else
+    {
+        mGraphicsPipelineDesc->setBlendEquations(
+            mState.getBlendStateExt(), getDrawFramebuffer()->getState().getColorAttachmentsMask());
+    }
+    updateAdvancedBlendEquations(executable);
 }
 
 void ContextVk::updateAdvancedBlendEquations(const gl::ProgramExecutable *executable)
@@ -5163,6 +5687,14 @@ void ContextVk::updateAdvancedBlendEquations(const gl::ProgramExecutable *execut
         }
         mGraphicsDriverUniforms.updateAdvancedBlendEquation(advancedBlendEquation);
         mGraphicsDirtyBits.set(DIRTY_BIT_DRIVER_UNIFORMS);
+
+        // Advanced blend emulation affects whether blending is enabled.
+        if (getFeatures().supportsColorBlendEnableDynamicState.enabled)
+        {
+            mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_COLOR_BLEND_ENABLE);
+            // Set all for simplicity.
+            mDirtyColorBlendEnables.set();
+        }
     }
 }
 
@@ -5182,12 +5714,7 @@ void ContextVk::updateDither()
         // update GraphicsPipelineDesc renderpass legacy dithering bit
         if (isDitherEnabled() != mGraphicsPipelineDesc->isLegacyDitherEnabled())
         {
-            const vk::FramebufferFetchMode framebufferFetchMode =
-                vk::GetProgramFramebufferFetchMode(mState.getProgramExecutable());
-            mGraphicsPipelineDesc->updateRenderPassDesc(&mGraphicsPipelineTransition, getFeatures(),
-                                                        framebufferVk->getRenderPassDesc(),
-                                                        framebufferFetchMode);
-            invalidateCurrentGraphicsPipeline();
+            onDrawFramebufferRenderPassDescChange(framebufferVk, nullptr);
         }
     }
 
@@ -5214,8 +5741,7 @@ void ContextVk::updateDither()
     uint16_t ditherControl = 0;
     if (mState.isDitherEnabled())
     {
-        const gl::DrawBufferMask attachmentMask =
-            framebufferVk->getState().getColorAttachmentsMask();
+        const gl::DrawBufferMask attachmentMask = framebufferVk->getState().getEnabledDrawBuffers();
 
         for (size_t colorIndex : attachmentMask)
         {
@@ -5258,8 +5784,7 @@ void ContextVk::updateDither()
 
     if (ditherControl != mGraphicsPipelineDesc->getEmulatedDitherControl())
     {
-        mGraphicsPipelineDesc->updateEmulatedDitherControl(&mGraphicsPipelineTransition,
-                                                           ditherControl);
+        mGraphicsPipelineDesc->setEmulatedDitherControl(ditherControl);
         invalidateCurrentGraphicsPipeline();
     }
 }
@@ -5278,8 +5803,8 @@ void ContextVk::updateStencilWriteWorkaround()
     const bool programHasDiscard        = mState.getProgramExecutable()->hasDiscard();
     const bool isAlphaToCoverageEnabled = mState.isSampleAlphaToCoverageEnabled();
 
-    mGraphicsPipelineDesc->updateNonZeroStencilWriteMaskWorkaround(
-        &mGraphicsPipelineTransition, programHasDiscard || isAlphaToCoverageEnabled);
+    mGraphicsPipelineDesc->setNonZeroStencilWriteMaskWorkaround(programHasDiscard ||
+                                                                isAlphaToCoverageEnabled);
 }
 
 angle::Result ContextVk::invalidateProgramExecutableHelper(const gl::Context *context)
@@ -5309,6 +5834,30 @@ angle::Result ContextVk::invalidateProgramExecutableHelper(const gl::Context *co
         mIndexedDirtyBitsMask.set(DIRTY_BIT_VERTEX_BUFFERS, useVertexBuffer);
         resetCurrentGraphicsPipeline();
 
+        // Only the gl_ClipDistance output of the last pre-rasterization stage is clipped against.
+        // The values written by the earlier stages are only observable by the following stages
+        // (through gl_in). Let the shaders know which stage is the last one, so that only that
+        // stage zeroes out the disabled clip distances.
+        sh::vk::LastPreRasterizationStage lastPreRasterizationStage =
+            sh::vk::LastPreRasterizationStage::Vertex;
+        switch (gl::GetLastPreFragmentStage(executable->getLinkedShaderStages()))
+        {
+            case gl::ShaderType::Geometry:
+                lastPreRasterizationStage = sh::vk::LastPreRasterizationStage::Geometry;
+                break;
+            case gl::ShaderType::TessEvaluation:
+                lastPreRasterizationStage =
+                    sh::vk::LastPreRasterizationStage::TessellationEvaluation;
+                break;
+            default:
+                break;
+        }
+        if (mGraphicsDriverUniforms.updateLastPreRasterizationStage(
+                static_cast<uint32_t>(lastPreRasterizationStage)))
+        {
+            mGraphicsDirtyBits.set(DIRTY_BIT_DRIVER_UNIFORMS);
+        }
+
         const vk::FramebufferFetchMode framebufferFetchMode =
             vk::GetProgramFramebufferFetchMode(executable);
         const bool hasColorFramebufferFetch =
@@ -5316,11 +5865,7 @@ angle::Result ContextVk::invalidateProgramExecutableHelper(const gl::Context *co
         if (getFeatures().preferDynamicRendering.enabled)
         {
             // Update the framebuffer fetch mode on the pipeline desc directly.  This is an inherent
-            // property of the executable. Even if the bit is placed in RenderPassDesc because of
-            // the non-dynamic-rendering path, updating it without affecting the transition bits is
-            // valid because there cannot be a transition link between pipelines of different
-            // programs.  This is attested by the fact that |resetCurrentGraphicsPipeline| above
-            // sets |mCurrentGraphicsPipeline| to nullptr.
+            // property of the executable.
             mGraphicsPipelineDesc->setRenderPassFramebufferFetchMode(framebufferFetchMode);
 
             if (hasColorFramebufferFetch)
@@ -5374,9 +5919,8 @@ angle::Result ContextVk::invalidateProgramExecutableHelper(const gl::Context *co
 
         updateStencilWriteWorkaround();
 
-        mGraphicsPipelineDesc->updateVertexShaderComponentTypes(
-            &mGraphicsPipelineTransition, executable->getNonBuiltinAttribLocationsMask(),
-            executable->getAttributesTypeMask());
+        mGraphicsPipelineDesc->setVertexShaderComponentTypes(
+            executable->getNonBuiltinAttribLocationsMask(), executable->getAttributesTypeMask());
 
         updateMissingAttachments();
     }
@@ -5433,15 +5977,10 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_BLEND_CONSTANTS);
                 break;
             case gl::state::DIRTY_BIT_BLEND_FUNCS:
-                mGraphicsPipelineDesc->updateBlendFuncs(
-                    &mGraphicsPipelineTransition, glState.getBlendStateExt(),
-                    drawFramebufferVk->getState().getColorAttachmentsMask());
+                updateBlendFuncs();
                 break;
             case gl::state::DIRTY_BIT_BLEND_EQUATIONS:
-                mGraphicsPipelineDesc->updateBlendEquations(
-                    &mGraphicsPipelineTransition, glState.getBlendStateExt(),
-                    drawFramebufferVk->getState().getColorAttachmentsMask());
-                updateAdvancedBlendEquations(programExecutable);
+                updateBlendEquations(programExecutable);
                 break;
             case gl::state::DIRTY_BIT_COLOR_MASK:
                 updateColorMasks();
@@ -5449,21 +5988,10 @@ angle::Result ContextVk::syncState(const gl::Context *context,
             case gl::state::DIRTY_BIT_SAMPLE_ALPHA_TO_COVERAGE_ENABLED:
                 updateAlphaToCoverageWithRasterizationSamples(drawFramebufferVk->getSamples());
                 updateStencilWriteWorkaround();
-
-                static_assert(gl::state::DIRTY_BIT_PROGRAM_EXECUTABLE >
-                                  gl::state::DIRTY_BIT_SAMPLE_ALPHA_TO_COVERAGE_ENABLED,
-                              "Dirty bit order");
-                iter.setLaterBit(gl::state::DIRTY_BIT_PROGRAM_EXECUTABLE);
                 break;
             case gl::state::DIRTY_BIT_SAMPLE_COVERAGE_ENABLED:
-                updateSampleMaskWithRasterizationSamples(drawFramebufferVk->getSamples());
-                break;
             case gl::state::DIRTY_BIT_SAMPLE_COVERAGE:
-                updateSampleMaskWithRasterizationSamples(drawFramebufferVk->getSamples());
-                break;
             case gl::state::DIRTY_BIT_SAMPLE_MASK_ENABLED:
-                updateSampleMaskWithRasterizationSamples(drawFramebufferVk->getSamples());
-                break;
             case gl::state::DIRTY_BIT_SAMPLE_MASK:
                 updateSampleMaskWithRasterizationSamples(drawFramebufferVk->getSamples());
                 break;
@@ -5490,8 +6018,8 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 }
                 else
                 {
-                    mGraphicsPipelineDesc->updateStencilFrontFuncs(&mGraphicsPipelineTransition,
-                                                                   glState.getDepthStencilState());
+                    mGraphicsPipelineDesc->setStencilFrontFuncs(
+                        gl_vk::GetCompareOp(glState.getDepthStencilState().stencilFunc));
                 }
                 mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_STENCIL_COMPARE_MASK);
                 mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_STENCIL_REFERENCE);
@@ -5504,8 +6032,8 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 }
                 else
                 {
-                    mGraphicsPipelineDesc->updateStencilBackFuncs(&mGraphicsPipelineTransition,
-                                                                  glState.getDepthStencilState());
+                    mGraphicsPipelineDesc->setStencilBackFuncs(
+                        gl_vk::GetCompareOp(glState.getDepthStencilState().stencilBackFunc));
                 }
                 mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_STENCIL_COMPARE_MASK);
                 mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_STENCIL_REFERENCE);
@@ -5518,8 +6046,11 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 }
                 else
                 {
-                    mGraphicsPipelineDesc->updateStencilFrontOps(&mGraphicsPipelineTransition,
-                                                                 glState.getDepthStencilState());
+                    const gl::DepthStencilState &depthStencilState = glState.getDepthStencilState();
+                    mGraphicsPipelineDesc->setStencilFrontOps(
+                        gl_vk::GetStencilOp(depthStencilState.stencilFail),
+                        gl_vk::GetStencilOp(depthStencilState.stencilPassDepthPass),
+                        gl_vk::GetStencilOp(depthStencilState.stencilPassDepthFail));
                 }
                 onDepthStencilAccessChange();
                 break;
@@ -5530,8 +6061,11 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 }
                 else
                 {
-                    mGraphicsPipelineDesc->updateStencilBackOps(&mGraphicsPipelineTransition,
-                                                                glState.getDepthStencilState());
+                    const gl::DepthStencilState &depthStencilState = glState.getDepthStencilState();
+                    mGraphicsPipelineDesc->setStencilBackOps(
+                        gl_vk::GetStencilOp(depthStencilState.stencilBackFail),
+                        gl_vk::GetStencilOp(depthStencilState.stencilBackPassDepthPass),
+                        gl_vk::GetStencilOp(depthStencilState.stencilBackPassDepthFail));
                 }
                 onDepthStencilAccessChange();
                 break;
@@ -5548,8 +6082,7 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 }
                 else
                 {
-                    mGraphicsPipelineDesc->updateCullMode(&mGraphicsPipelineTransition,
-                                                          glState.getRasterizerState());
+                    mGraphicsPipelineDesc->setCullMode(glState.getRasterizerState());
                 }
                 break;
             case gl::state::DIRTY_BIT_FRONT_FACE:
@@ -5562,8 +6095,8 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 }
                 else
                 {
-                    mGraphicsPipelineDesc->updatePolygonOffsetEnabled(
-                        &mGraphicsPipelineTransition, glState.isPolygonOffsetEnabled());
+                    mGraphicsPipelineDesc->setPolygonOffsetEnabled(
+                        glState.isPolygonOffsetEnabled());
                 }
                 break;
             case gl::state::DIRTY_BIT_POLYGON_OFFSET:
@@ -5584,8 +6117,8 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 }
                 else
                 {
-                    mGraphicsPipelineDesc->updatePrimitiveRestartEnabled(
-                        &mGraphicsPipelineTransition, glState.isPrimitiveRestartEnabled());
+                    mGraphicsPipelineDesc->setPrimitiveRestartEnabled(
+                        glState.isPrimitiveRestartEnabled());
                 }
                 // Additionally set the index buffer dirty if conversion from uint8 might have been
                 // necessary.  Otherwise if primitive restart is enabled and the index buffer is
@@ -5644,6 +6177,10 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 if (hasActiveRenderPass() && hasStartedRenderPassWithQueueSerial(
                                                  drawFramebufferVk->getLastRenderPassQueueSerial()))
                 {
+                    // If enabled draw buffers have changed and the framebuffer is synced while it
+                    // wasn't bound as the draw FBO, we need to update draw state that is derived
+                    // from it when reviving the render pass.
+                    updateDrawStateOnFramebufferChange();
                     break;
                 }
 
@@ -5687,9 +6224,12 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 updateSurfaceRotationDrawFramebuffer(glState, context->getCurrentDrawSurface());
                 updateViewport(drawFramebufferVk, glState.getViewport(), glState.getNearPlane(),
                                glState.getFarPlane());
-                updateColorMasks();
-                updateMissingAttachments();
-                updateBlendEnabled();
+                updateDrawStateOnFramebufferChange();
+                if (getFeatures().supportsLegacyDithering.enabled)
+                {
+                    // When using VK_EXT_legacy_dithering, dither is a per render-pass state.
+                    updateDither();
+                }
                 updateRasterizationSamples(drawFramebufferVk->getSamples());
                 updateRasterizerDiscardEnabled(
                     mState.isQueryActive(gl::QueryType::PrimitivesGenerated));
@@ -5697,16 +6237,6 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 updateFrontFace();
                 updateScissor(glState);
                 updateDepthStencil(glState);
-                updateDither();
-
-                // Clear the blend funcs/equations for color attachment indices that no longer
-                // exist.
-                gl::DrawBufferMask newColorAttachmentMask =
-                    drawFramebufferVk->getState().getColorAttachmentsMask();
-                mGraphicsPipelineDesc->resetBlendFuncsAndEquations(
-                    &mGraphicsPipelineTransition, glState.getBlendStateExt(),
-                    mCachedDrawFramebufferColorAttachmentMask, newColorAttachmentMask);
-                mCachedDrawFramebufferColorAttachmentMask = newColorAttachmentMask;
 
                 if (!getFeatures().preferDynamicRendering.enabled)
                 {
@@ -5743,10 +6273,20 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 break;
             case gl::state::DIRTY_BIT_VERTEX_ARRAY_BINDING:
             {
-                gl::AttributesMask staleDefaultAttribsMask =
-                    vertexArrayVk->getCurrentDefaultAttribsMask() &
-                    ~programExecutable->getAttributesMask();
-                vertexArrayVk->syncDirtyDisabledAttribs(this, staleDefaultAttribsMask);
+                // The default attribute buffers cached in the newly bound vertex array are
+                // suballocated from mStreamedVertexBuffers, which may have been reallocated (and
+                // the old BufferHelpers freed) while this vertex array was not bound.  Reset all of
+                // them to the empty buffer; the active ones are reallocated by
+                // handleDirtyGraphicsDefaultAttribs() before they are used.
+                //
+                // Note that the active ones cannot be left stale in anticipation of that update:
+                // the state may be synced without a draw (e.g. a multi-draw where every draw is a
+                // no-op), and the program may change before the next draw.  In that case,
+                // handleDirtyGraphicsDefaultAttribs() skips attributes that are not used by the new
+                // program, while the vertex buffers handler still binds (and tracks) every
+                // attribute up to the program's max active attribute location.
+                vertexArrayVk->syncDirtyDisabledAttribs(
+                    this, vertexArrayVk->getCurrentDefaultAttribsMask());
                 invalidateDefaultAttributes(context->getActiveDefaultAttribsMask());
                 ANGLE_TRY(onVertexArrayChange(vertexArrayVk->getCurrentEnabledAttribsMask()));
                 ANGLE_TRY(onIndexBufferChange(vertexArrayVk->getCurrentElementArrayBuffer()));
@@ -5893,9 +6433,15 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 // This is part of EXT_multisample_compatibility, and requires the alphaToOne Vulkan
                 // feature.
                 // http://anglebug.com/42266123
-                mGraphicsPipelineDesc->updateAlphaToOneEnable(
-                    &mGraphicsPipelineTransition,
-                    glState.isMultisamplingEnabled() && glState.isSampleAlphaToOneEnabled());
+                if (mRenderer->getFeatures().supportsAlphaToOneEnableDynamicState.enabled)
+                {
+                    mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_ALPHA_TO_ONE_ENABLE);
+                }
+                else
+                {
+                    mGraphicsPipelineDesc->setAlphaToOneEnable(glState.isMultisamplingEnabled() &&
+                                                               glState.isSampleAlphaToOneEnabled());
+                }
                 break;
             case gl::state::DIRTY_BIT_SAMPLE_SHADING:
                 updateSampleShadingWithRasterizationSamples(drawFramebufferVk->getSamples());
@@ -5918,12 +6464,20 @@ angle::Result ContextVk::syncState(const gl::Context *context,
 
                 // If VK_EXT_depth_clip_control is not enabled, there's nothing needed
                 // for depth correction for EXT_clip_control.
-                // glState will be used to toggle control path of depth correction code
-                // in SPIR-V transform options.
+                // glState will be used to control depth correction code in SPIR-V via driver
+                // uniforms.
                 if (getFeatures().supportsDepthClipControl.enabled)
                 {
-                    mGraphicsPipelineDesc->updateDepthClipControl(
-                        &mGraphicsPipelineTransition, !glState.isClipDepthModeZeroToOne());
+                    if (mRenderer->getFeatures()
+                            .supportsDepthClipNegativeOneToOneDynamicState.enabled)
+                    {
+                        mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE);
+                    }
+                    else
+                    {
+                        mGraphicsPipelineDesc->setDepthClipControl(
+                            !glState.isClipDepthModeZeroToOne());
+                    }
                 }
                 else
                 {
@@ -5947,16 +6501,28 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                             mGraphicsDirtyBits.set(DIRTY_BIT_DRIVER_UNIFORMS);
                             break;
                         case gl::state::EXTENDED_DIRTY_BIT_DEPTH_CLAMP_ENABLED:
-                            // TODO(https://anglebug.com/42266182): Use EDS3
-                            mGraphicsPipelineDesc->updateDepthClampEnabled(
-                                &mGraphicsPipelineTransition, glState.isDepthClampEnabled());
+                            if (mRenderer->getFeatures()
+                                    .supportsDepthClampEnableDynamicState.enabled)
+                            {
+                                mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_DEPTH_CLAMP_ENABLE);
+                            }
+                            else
+                            {
+                                mGraphicsPipelineDesc->setDepthClampEnabled(
+                                    glState.isDepthClampEnabled());
+                            }
                             break;
                         case gl::state::EXTENDED_DIRTY_BIT_MIPMAP_GENERATION_HINT:
                             break;
                         case gl::state::EXTENDED_DIRTY_BIT_POLYGON_MODE:
-                            // TODO(https://anglebug.com/42266182): Use EDS3
-                            mGraphicsPipelineDesc->updatePolygonMode(&mGraphicsPipelineTransition,
-                                                                     glState.getPolygonMode());
+                            if (mRenderer->getFeatures().supportsPolygonModeDynamicState.enabled)
+                            {
+                                mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_POLYGON_MODE);
+                            }
+                            else
+                            {
+                                mGraphicsPipelineDesc->setPolygonMode(glState.getPolygonMode());
+                            }
                             // When polygon mode is changed, depth bias might need to be toggled.
                             static_assert(
                                 gl::state::EXTENDED_DIRTY_BIT_POLYGON_OFFSET_LINE_ENABLED >
@@ -5973,15 +6539,22 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                             }
                             else
                             {
-                                mGraphicsPipelineDesc->updatePolygonOffsetEnabled(
-                                    &mGraphicsPipelineTransition, glState.isPolygonOffsetEnabled());
+                                mGraphicsPipelineDesc->setPolygonOffsetEnabled(
+                                    glState.isPolygonOffsetEnabled());
                             }
                             break;
                         case gl::state::EXTENDED_DIRTY_BIT_SHADER_DERIVATIVE_HINT:
                             break;
                         case gl::state::EXTENDED_DIRTY_BIT_LOGIC_OP_ENABLED:
-                            mGraphicsPipelineDesc->updateLogicOpEnabled(
-                                &mGraphicsPipelineTransition, glState.isLogicOpEnabled());
+                            if (mRenderer->getFeatures().supportsLogicOpEnableDynamicState.enabled)
+                            {
+                                mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_LOGIC_OP_ENABLE);
+                            }
+                            else
+                            {
+                                mGraphicsPipelineDesc->setLogicOpEnabled(
+                                    glState.isLogicOpEnabled());
+                            }
                             break;
                         case gl::state::EXTENDED_DIRTY_BIT_LOGIC_OP:
                             if (mRenderer->getFeatures().supportsLogicOpDynamicState.enabled)
@@ -5990,8 +6563,7 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                             }
                             else
                             {
-                                mGraphicsPipelineDesc->updateLogicOp(
-                                    &mGraphicsPipelineTransition,
+                                mGraphicsPipelineDesc->setLogicOp(
                                     gl_vk::GetLogicOp(gl::ToGLenum(glState.getLogicOp())));
                             }
                             break;
@@ -6016,8 +6588,14 @@ angle::Result ContextVk::syncState(const gl::Context *context,
                 break;
             }
             case gl::state::DIRTY_BIT_PATCH_VERTICES:
-                mGraphicsPipelineDesc->updatePatchVertices(&mGraphicsPipelineTransition,
-                                                           glState.getPatchVertices());
+                if (mRenderer->getFeatures().supportsPatchControlPointsDynamicState.enabled)
+                {
+                    mGraphicsDirtyBits.set(DIRTY_BIT_DYNAMIC_PATCH_CONTROL_POINTS);
+                }
+                else
+                {
+                    mGraphicsPipelineDesc->setPatchVertices(glState.getPatchVertices());
+                }
                 break;
             default:
                 UNREACHABLE();
@@ -6434,7 +7012,7 @@ angle::Result ContextVk::onFramebufferChange(FramebufferVk *framebufferVk, gl::C
 {
     // This is called from FramebufferVk::syncState.  Skip these updates if the framebuffer being
     // synced is the read framebuffer (which is not equal the draw framebuffer).
-    if (framebufferVk != vk::GetImpl(mState.getDrawFramebuffer()))
+    if (framebufferVk != getDrawFramebuffer())
     {
         return angle::Result::Continue;
     }
@@ -6445,8 +7023,7 @@ angle::Result ContextVk::onFramebufferChange(FramebufferVk *framebufferVk, gl::C
     onRenderPassFinished(RenderPassClosureReason::FramebufferChange);
 
     // Ensure that the pipeline description is updated.
-    if (mGraphicsPipelineDesc->getRasterizationSamples() !=
-        static_cast<uint32_t>(framebufferVk->getSamples()))
+    if (mCurrentRasterizationSamples != static_cast<uint32_t>(framebufferVk->getSamples()))
     {
         updateRasterizationSamples(framebufferVk->getSamples());
     }
@@ -6487,11 +7064,15 @@ void ContextVk::onDrawFramebufferRenderPassDescChange(FramebufferVk *framebuffer
     ASSERT(getFeatures().supportsFragmentShadingRate.enabled ||
            !framebufferVk->isFoveationEnabled());
 
-    const vk::FramebufferFetchMode framebufferFetchMode =
-        vk::GetProgramFramebufferFetchMode(mState.getProgramExecutable());
-    mGraphicsPipelineDesc->updateRenderPassDesc(&mGraphicsPipelineTransition, getFeatures(),
-                                                framebufferVk->getRenderPassDesc(),
-                                                framebufferFetchMode);
+    mGraphicsPipelineDesc->setRenderPassDesc(framebufferVk->getRenderPassDesc());
+
+    // Framebuffer fetch mode is an inherent property of the executable.  With dynamic rendering, it
+    // is not tracked in the framebuffer's render pass desc, and is overridden at this point.
+    if (getFeatures().preferDynamicRendering.enabled)
+    {
+        mGraphicsPipelineDesc->setRenderPassFramebufferFetchMode(
+            vk::GetProgramFramebufferFetchMode(mState.getProgramExecutable()));
+    }
 
     if (renderPassDescChangedOut)
     {
@@ -6660,6 +7241,9 @@ void ContextVk::invalidateComputeDescriptorSet(DescriptorSetIndex usedDescriptor
 void ContextVk::invalidateAllDynamicState()
 {
     mGraphicsDirtyBits |= mDynamicStateDirtyBits;
+    mDirtyColorWriteMasks.set();
+    mDirtyColorBlendEnables.set();
+    mDirtyColorBlendEquations.set();
 }
 
 angle::Result ContextVk::dispatchCompute(const gl::Context *context,
@@ -7017,7 +7601,7 @@ void ContextVk::handleError(VkResult errorCode,
     }
     collector.releaseCommandBuffers();
 
-    mGraphicsDirtyBits |= mNewRenderPassDirtyBits;
+    markNewRenderPassDirtyBits();
     mComputeDirtyBits |= mNewComputeCommandBufferDirtyBits;
 
     mOutsideRenderPassSerialFactory.reset();
@@ -7096,7 +7680,7 @@ angle::Result ContextVk::initBufferAllocation(vk::BufferHelper *bufferHelper,
     // the garbage.
     if (result != VK_SUCCESS)
     {
-        ANGLE_TRY(finishImpl(QueueSubmitReason::OutOfMemory));
+        ANGLE_TRY(finishInternal(QueueSubmitReason::OutOfMemory));
         INFO() << "Context flushed due to out-of-memory error.";
         result = bufferHelper->initSuballocation(this, memoryTypeIndex, allocationSize, alignment,
                                                  bufferUsageType, pool);
@@ -7182,7 +7766,7 @@ angle::Result ContextVk::initImageAllocation(vk::ImageHelper *imageHelper,
     // the garbage.
     if (result != VK_SUCCESS)
     {
-        ANGLE_TRY(finishImpl(QueueSubmitReason::OutOfMemory));
+        ANGLE_TRY(finishInternal(QueueSubmitReason::OutOfMemory));
         INFO() << "Context flushed due to out-of-memory error.";
         result = imageHelper->initMemory(this, flags, oomExcludedFlags, &memoryRequirements,
                                          allocationType, &outputFlags, &outputSize);
@@ -7193,8 +7777,8 @@ angle::Result ContextVk::initImageAllocation(vk::ImageHelper *imageHelper,
     if (result != VK_SUCCESS)
     {
         uint32_t pendingMemoryTypeIndex;
-        bool allocateDedicatedMemory =
-            mRenderer->getImageMemorySuballocator().needsDedicatedMemory(memoryRequirements.size);
+        bool allocateDedicatedMemory = mRenderer->getImageMemorySuballocator().needsDedicatedMemory(
+            mRenderer, memoryRequirements.size);
 
         if (vma::FindMemoryTypeIndexForImageInfo(
                 mRenderer->getAllocator().getHandle(), &imageHelper->getVkImageCreateInfo(), flags,
@@ -7465,12 +8049,9 @@ angle::Result ContextVk::updateActiveImages(CommandBufferHelperT *commandBufferH
 
     // If there are memoryBarrier call being made that requires we insert barriers for images we
     // must do so.
-    bool memoryBarrierRequired = false;
-    if ((mDeferredMemoryBarriers & kWriteAfterAccessImageMemoryBarriers) != 0)
-    {
-        memoryBarrierRequired = true;
-        mDeferredMemoryBarriers &= ~kWriteAfterAccessImageMemoryBarriers;
-    }
+    const GLbitfield memoryBarrierBits =
+        mDeferredMemoryBarriers & kWriteAfterAccessImageMemoryBarriers;
+    mDeferredMemoryBarriers &= ~kWriteAfterAccessImageMemoryBarriers;
 
     FillWithNullptr(&mActiveImages);
 
@@ -7517,30 +8098,41 @@ angle::Result ContextVk::updateActiveImages(CommandBufferHelperT *commandBufferH
 
         vk::ImageHelper *image = &textureVk->getImage();
 
-        if (alreadyProcessed.find(image) != alreadyProcessed.end())
-        {
-            continue;
-        }
-        alreadyProcessed.insert(image);
-
         gl::OwnerLevel level;
         gl::OwnerLayer layerStart;
         uint32_t layerCount               = 0;
         const vk::ImageAccess imageAccess = GetImageWriteAccessAndSubresource(
             imageUnit, *image, shaderStages, &level, &layerStart, &layerCount);
 
-        if (imageAccess == image->getCurrentImageAccess() && !memoryBarrierRequired)
+        const bool barrierAlreadyIssued = alreadyProcessed.find(image) != alreadyProcessed.end();
+        const bool noBarrierNecessary =
+            imageAccess == image->getCurrentImageAccess() && memoryBarrierBits == 0;
+
+        alreadyProcessed.insert(image);
+
+        if (barrierAlreadyIssued || noBarrierNecessary)
         {
+            // The contents of this subresource of the image are now considered defined, regardless
+            // of whether barrier is needed.
+            image->onWrite(image->toVkLevel(level), 1, layerStart, layerCount,
+                           image->getAspectFlags());
+
+            if (barrierAlreadyIssued)
+            {
+                continue;
+            }
+
+            ASSERT(noBarrierNecessary);
             // GL spec does not require implementation to do WAW barriers for shader image access.
             // If there is no layout change, we skip the barrier here unless there is prior
             // memoryBarrier call.
             commandBufferHelper->retainImageWithEvent(this, image);
+            continue;
         }
-        else
-        {
-            commandBufferHelper->imageWrite(this, level, layerStart, layerCount,
-                                            image->getAspectFlags(), imageAccess, image);
-        }
+
+        commandBufferHelper->imageWrite(this, level, layerStart, layerCount,
+                                        image->getAspectFlags(), imageAccess, image,
+                                        memoryBarrierBits);
     }
 
     return angle::Result::Continue;
@@ -7683,9 +8275,9 @@ angle::Result ContextVk::flushAndSubmitCommandsImpl(const vk::Semaphore *signalS
     return angle::Result::Continue;
 }
 
-angle::Result ContextVk::finishImpl(QueueSubmitReason queueSubmitReason)
+angle::Result ContextVk::finishInternal(QueueSubmitReason queueSubmitReason)
 {
-    ANGLE_TRACE_EVENT0("gpu.angle", "ContextVk::finishImpl");
+    ANGLE_TRACE_EVENT0("gpu.angle", "ContextVk::finishInternal");
 
     ANGLE_TRY(flushAndSubmitCommands(nullptr, nullptr, queueSubmitReason));
 
@@ -7880,6 +8472,58 @@ angle::Result ContextVk::beginNewRenderPass(
         ASSERT(mCurrentGraphicsPipeline->valid());
         mCurrentGraphicsPipeline->retainInRenderPass(mRenderPassCommands);
     }
+
+    // Set all dynamic state that is constant throughout the render pass:
+    //
+    // - Bresenham lines
+    // - Provoking vertex mode
+    // - Rasterization samples
+    // - Rasterization stream
+    // - Tessellation domain origin
+    if (mRenderer->getFeatures().supportsLineRasterizationModeDynamicState.enabled)
+    {
+        // VUID-vkCmdDraw-None-10608:
+        //
+        // > If ... the current lineRasterizationMode is VK_LINE_RASTERIZATION_MODE_BRESENHAM ...,
+        // > then the current alphaToCoverageEnable, alphaToOneEnable and sampleShadingEnable states
+        // > must all be VK_FALSE
+        //
+        // So we cannot use bresenham lines under those conditions.  Additionally, bresenham lines
+        // should not be used when multisampling (http://anglebug.com/42262723):
+        //
+        // > When Bresenham lines are being rasterized, sample locations may all be treated as being
+        // > at the pixel center
+        //
+        // ANGLE already disables alpha to coverage and alpha to one when the render pass is
+        // single-sampled, and sample shading doesn't apply in that case either.  So all that really
+        // needs to be done here is to disable Bresenham lines if multisampling.
+        (*commandBufferOut)
+            ->setLineRasterizationMode(renderPassDesc.samples() > 1
+                                           ? VK_LINE_RASTERIZATION_MODE_DEFAULT
+                                           : VK_LINE_RASTERIZATION_MODE_BRESENHAM);
+        if (mRenderer->supportsStippledLines())
+        {
+            (*commandBufferOut)->setLineStippleEnable(VK_FALSE);
+        }
+    }
+    if (mRenderer->useProvokingVertexModeDynamicState())
+    {
+        (*commandBufferOut)->setProvokingVertexMode(VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+    }
+    if (mRenderer->getFeatures().supportsRasterizationSamplesDynamicState.enabled)
+    {
+        (*commandBufferOut)
+            ->setRasterizationSamples(static_cast<VkSampleCountFlagBits>(renderPassDesc.samples()));
+    }
+    if (mRenderer->useRasterizationStreamDynamicState())
+    {
+        (*commandBufferOut)->setRasterizationStream(0);
+    }
+    if (mRenderer->useTessellationDomainOriginDynamicState())
+    {
+        (*commandBufferOut)->setTessellationDomainOrigin(VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);
+    }
+
     return angle::Result::Continue;
 }
 
@@ -7937,7 +8581,7 @@ angle::Result ContextVk::startNextSubpass()
     ASSERT(hasActiveRenderPass());
 
     // The graphics pipelines are bound to a subpass, so update the subpass as well.
-    mGraphicsPipelineDesc->nextSubpass(&mGraphicsPipelineTransition);
+    mGraphicsPipelineDesc->nextSubpass();
 
     return mRenderPassCommands->nextSubpass(this, &mRenderPassCommandBuffer);
 }
@@ -7953,6 +8597,14 @@ uint32_t ContextVk::getCurrentViewCount() const
     return drawFBO->getRenderPassDesc().viewCount();
 }
 
+void ContextVk::markNewRenderPassDirtyBits()
+{
+    mGraphicsDirtyBits |= mNewRenderPassDirtyBits;
+    mDirtyColorWriteMasks.set();
+    mDirtyColorBlendEnables.set();
+    mDirtyColorBlendEquations.set();
+}
+
 angle::Result ContextVk::flushCommandsAndEndRenderPassWithoutSubmit(RenderPassClosureReason reason)
 {
     // Ensure we flush the RenderPass *after* the prior commands.
@@ -7966,7 +8618,7 @@ angle::Result ContextVk::flushCommandsAndEndRenderPassWithoutSubmit(RenderPassCl
     }
 
     // Set dirty bits if render pass was open (and thus will be closed).
-    mGraphicsDirtyBits |= mNewRenderPassDirtyBits;
+    markNewRenderPassDirtyBits();
 
     mCurrentTransformFeedbackQueueSerial = QueueSerial();
 
@@ -8115,7 +8767,7 @@ angle::Result ContextVk::flushDirtyGraphicsRenderPass(DirtyBits::Iterator *dirty
     // Additionally, make sure any dirty bits not included in the mask are left for future
     // processing.  Note that |dirtyBitMask| is removed from |mNewGraphicsCommandBufferDirtyBits|
     // after dirty bits are iterated, so there's no need to mask them out.
-    mGraphicsDirtyBits |= mNewRenderPassDirtyBits;
+    markNewRenderPassDirtyBits();
     // Because dirtyBitMask always contains DIRTY_BIT_DRIVER_UNIFORMS, we don't need to explicitly
     // add DIRTY_BIT_DRIVER_UNIFORMS to mGraphicsDirtyBits here.
     ASSERT(dirtyBitMask.test(DIRTY_BIT_DRIVER_UNIFORMS));
@@ -8281,7 +8933,22 @@ angle::Result ContextVk::flushAndSubmitOutsideRenderPassCommands(QueueSubmitReas
     }
     ASSERT(QueueSerialsHaveDifferentIndexOrSmaller(mLastSubmittedQueueSerial,
                                                    mLastFlushedQueueSerial));
-    return submitCommands(nullptr, nullptr, reason);
+
+    vk::ImageHelper *imageWithTileMemory = mImageWithTileMemory;
+
+    ANGLE_TRY(submitCommands(nullptr, nullptr, reason));
+
+    // Continue to use the image whose allocation is in the tile memory.  The submission of the
+    // outside render pass commands has no bearing on the render pass's use of this image.  Tile
+    // memory binding is per command buffer, so rebind it for the still open render pass.
+    if (imageWithTileMemory != nullptr && mRenderPassCommands->started() &&
+        mRenderPassCommands->usesImage(*imageWithTileMemory))
+    {
+        ASSERT(!imageWithTileMemory->isVkImageContentDefined());
+        addImageWithTileMemory(imageWithTileMemory);
+    }
+
+    return angle::Result::Continue;
 }
 
 angle::Result ContextVk::flushOutsideRenderPassCommands()
@@ -9136,18 +9803,30 @@ angle::Result ContextVk::onVertexArrayChange(const gl::AttributesMask dirtyAttri
             GLuint divisor = vertexArray.getCurrentArrayBufferDivisor(attribIndex);
             ASSERT(divisor <= mRenderer->getMaxVertexAttribDivisor());
 
-            mGraphicsPipelineDesc->updateVertexInput(
-                this, &mGraphicsPipelineTransition, static_cast<uint32_t>(attribIndex),
-                staticStride, divisor, vertexArray.getCurrentArrayBufferFormatID(attribIndex),
+            mGraphicsPipelineDesc->setVertexInput(
+                this, static_cast<uint32_t>(attribIndex), staticStride, divisor,
+                vertexArray.getCurrentArrayBufferFormatID(attribIndex),
                 vertexArray.getCurrentArrayBufferRelativeOffset(attribIndex));
         }
     }
 
     if (ANGLE_UNLIKELY(mCurrentTransformFeedbackQueueSerial.valid()))
     {
+        // Only enabled non-streamed attributes need to be checked, as only they source their data
+        // from GL buffer objects, which may have been written by transform feedback.  Default
+        // attributes and streamed attributes (client memory or emulated divisor) use internal
+        // buffers suballocated from mStreamedVertexBuffers, which are written by the host.  (The
+        // GL buffer of an emulated divisor attribute is read on the CPU when streamed, which
+        // already waits for any pending GPU write.)  Additionally, mStreamedVertexBuffers may have
+        // been reallocated (and the old BufferHelpers freed) since the streamed attributes were
+        // last streamed, e.g. while the vertex array was not bound, so their buffers must not be
+        // accessed until they are streamed again by setupDraw().
+        const gl::AttributesMask enabledNonStreamingAttribDirtyBits =
+            dirtyAttribBits & vertexArray.getCurrentEnabledAttribsMask() &
+            ~vertexArray.getStreamingVertexAttribsMask();
         const gl::AttribArray<vk::BufferHelper *> &buffers = vertexArray.getCurrentArrayBuffers();
         bool breakRenderPass                               = false;
-        for (size_t attribIndex : dirtyAttribBits)
+        for (size_t attribIndex : enabledNonStreamingAttribDirtyBits)
         {
             ASSERT(buffers[attribIndex] != nullptr);
             if (buffers[attribIndex]->writtenByCommandBuffer(mCurrentTransformFeedbackQueueSerial))

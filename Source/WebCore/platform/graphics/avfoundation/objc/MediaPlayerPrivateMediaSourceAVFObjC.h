@@ -51,7 +51,6 @@ OBJC_PROTOCOL(WebSampleBufferVideoRendering);
 typedef struct OpaqueCMTimebase* CMTimebaseRef;
 typedef struct CF_BRIDGED_TYPE(id) __CVBuffer *CVPixelBufferRef;
 typedef struct __CVBuffer *CVOpenGLTextureRef;
-typedef struct OpaqueFigVideoTarget *FigVideoTargetRef;
 
 namespace WebCore {
 
@@ -101,7 +100,7 @@ public:
     void setReadyState(MediaPlayer::ReadyState);
     void setNetworkState(MediaPlayer::NetworkState);
 
-    void NODELETE setLoadingProgresssed(bool);
+    NODELETE void setLoadingProgresssed(bool);
     void setHasAvailableVideoFrame(bool);
     bool hasAvailableVideoFrame() const override;
     void durationChanged();
@@ -110,6 +109,7 @@ public:
     void notifyEndOfMediaIfNeeded();
     void setNaturalSize(const FloatSize&);
     void characteristicsFromMediaSourceChanged() final;
+    void seekableRangesFromMediaSourceChanged() final;
 
     MediaTime currentTime() const override;
     MediaTime currentOrPendingSeekTime() const final { return currentTime(); }
@@ -127,7 +127,7 @@ public:
 
 #if ENABLE(LEGACY_ENCRYPTED_MEDIA)
     void setCDMSession(LegacyCDMSession*) override;
-    RefPtr<CDMSessionAVContentKeySession> cdmSession() const;
+    NODELETE RefPtr<CDMSessionAVContentKeySession> cdmSession() const;
     void keyAdded() final;
 #endif
 
@@ -147,12 +147,14 @@ public:
     void initializationDataEncountered(const String&, RefPtr<ArrayBuffer>&&);
 #endif
 
-    const Vector<ContentType>& mediaContentTypesRequiringHardwareSupport() const;
+    const Vector<MIMEType>& mediaContentTypesRequiringHardwareSupport() const;
 
     void needsVideoLayerChanged();
 
-#if ENABLE(LINEAR_MEDIA_PLAYER)
+#if ENABLE(VIDEO_TARGET)
     void setVideoTarget(const PlatformVideoTarget&) final;
+#endif
+#if ENABLE(LINEAR_MEDIA_PLAYER)
     void maybeUpdateDisplayLayer();
 #endif
 
@@ -172,7 +174,7 @@ public:
     const Logger& mediaPlayerLogger() { return logger(); }
 #endif
 
-    bool NODELETE supportsLimitedMatroska() const;
+    NODELETE bool supportsLimitedMatroska() const;
 
 private:
     // MediaPlayerPrivateInterface
@@ -184,7 +186,7 @@ private:
     void cancelLoad() override;
 
     void prepareToPlay() override;
-    PlatformLayer* platformLayer() const override;
+    PlatformLayer* platformLayer() override;
 
     bool supportsPictureInPicture() const override { return true; }
     bool supportsFullscreen() const override { return true; }
@@ -210,13 +212,14 @@ private:
     void setPageIsVisible(bool) final;
     void setViewportVisibility(ViewportVisibility) final;
     void updateRendererVisibility();
+    NODELETE bool shouldTeardownOnVisibilityChange() const;
 
     MediaTime duration() const override;
     MediaTime startTime() const override;
     MediaTime initialTime() const override;
 
     Ref<MediaTimePromise> seekToTarget(const SeekTarget&) final;
-    bool seeking() const;
+    NODELETE bool seeking() const;
     void setRateDouble(double) override;
     double rate() const override;
     double effectiveRate() const override;
@@ -237,7 +240,7 @@ private:
     void paintCurrentFrameInContext(GraphicsContext&, const FloatRect&) override;
     RefPtr<VideoFrame> videoFrameForCurrentTime() final;
     Ref<BitmapImagePromise> bitmapImageForCurrentTime() final;
-    DestinationColorSpace colorSpace() final;
+    ColorSpace colorSpace() final;
 
     bool supportsAcceleratedRendering() const override;
     // called when the rendering system flips the into or out of accelerated rendering mode.
@@ -246,7 +249,7 @@ private:
 
     void setPresentationSize(const IntSize&) final;
 
-    Ref<AudioVideoRenderer> NODELETE audioVideoRenderer() const;
+    NODELETE Ref<AudioVideoRenderer> audioVideoRenderer() const;
 
 
     // NOTE: Because the only way for MSE to recieve data is through an ArrayBuffer provided by
@@ -374,6 +377,7 @@ private:
     MediaTime m_lastSeekTime WTF_GUARDED_BY_CAPABILITY(mainThread);
     FloatSize m_naturalSize; WTF_GUARDED_BY_CAPABILITY(mainThread)
     double m_rate WTF_GUARDED_BY_CAPABILITY(mainThread) { 1 };
+    bool m_isPlaying WTF_GUARDED_BY_CAPABILITY(mainThread) { false };
     mutable bool m_loadingProgressed WTF_GUARDED_BY_CAPABILITY(mainThread) { false };
     bool m_hasAvailableVideoFrame WTF_GUARDED_BY_CAPABILITY(mainThread) { false };
     bool m_allRenderersHaveAvailableSamples WTF_GUARDED_BY_CAPABILITY(mainThread) { false };

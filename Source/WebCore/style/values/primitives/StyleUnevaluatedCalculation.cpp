@@ -29,8 +29,7 @@
 #include "StyleZoomPrimitives.h"
 #include <wtf/text/TextStream.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 UnevaluatedCalculationBase::UnevaluatedCalculationBase(Calculation::Value& value)
     : m_calc { value }
@@ -69,9 +68,12 @@ double UnevaluatedCalculationBase::evaluateBase(CSS::Range range, double percent
     return protect(m_calc)->evaluate(range, percentageBasis, zoom);
 }
 
-double UnevaluatedCalculationBase::evaluateBase(CSS::Range range, double percentageBasis, const ZoomNeeded& token) const
+double UnevaluatedCalculationBase::evaluateBase(CSS::Range range, double percentageBasis) const
 {
-    return protect(m_calc)->evaluate(range, percentageBasis, token);
+    // This overload will only be called by a typed `UnevaluatedCalculation` that has a
+    // non-length/length-percentage category. For these types, `Calculation` dimension
+    // values are independent of zoom, so passing in `ZoomFactor::none()` is appropriate.
+    return protect(m_calc)->evaluate(range, percentageBasis, ZoomFactor::none());
 }
 
 bool UnevaluatedCalculationBase::equal(const UnevaluatedCalculationBase& other) const
@@ -84,5 +86,4 @@ WTF::TextStream& operator<<(WTF::TextStream& ts, const UnevaluatedCalculationBas
     return ts << protect(value.calculation()).get();
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

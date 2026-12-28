@@ -20,14 +20,14 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 [AdditionalEncoder=StreamConnectionEncoder] struct WebKit::WebGPU::TextureDescriptor : WebKit::WebGPU::ObjectDescriptorBase {
     WebKit::WebGPU::Extent3D size;
-    WebCore::WebGPU::IntegerCoordinate mipLevelCount;
-    WebCore::WebGPU::Size32 sampleCount;
-    WebCore::WebGPU::TextureDimension dimension;
-    WebCore::WebGPU::TextureFormat format;
-    WebCore::WebGPU::TextureUsageFlags usage;
-    Vector<WebCore::WebGPU::TextureFormat> viewFormats;
+    uint32_t mipLevelCount;
+    uint32_t sampleCount;
+    ::WebGPU::TextureDimension dimension;
+    ::WebGPU::TextureFormat format;
+    OptionSet<::WebGPU::TextureUsage> usage;
+    Vector<::WebGPU::TextureFormat> viewFormats;
 };
 #endif

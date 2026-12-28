@@ -25,6 +25,7 @@
 #include "ArchiveResource.h"
 #include "BitmapImage.h"
 #include "CachedImage.h"
+#include "CachedResourceLoader.h"
 #include "CachedResourceRequest.h"
 #include "Chrome.h"
 #include "ChromeClient.h"
@@ -38,7 +39,6 @@
 #include "DocumentView.h"
 #include "ElementInlines.h"
 #include "Event.h"
-#include "EventLoop.h"
 #include "EventNames.h"
 #include "EventSender.h"
 #include "FrameDestructionObserverInlines.h"
@@ -48,9 +48,11 @@
 #include "HTMLObjectElement.h"
 #include "HTMLPlugInElement.h"
 #include "HTMLSrcsetParser.h"
+#include "ImageRequestState.h"
 #include "InspectorInstrumentation.h"
 #include "JSDOMPromiseDeferred.h"
-#include "LazyLoadImageObserver.h"
+#include "LazyLoadElementObserver.h"
+#include "LazyLoading.h"
 #include "LegacyRenderSVGImage.h"
 #include "LocalFrame.h"
 #include "Logging.h"
@@ -58,16 +60,15 @@
 #include "Page.h"
 #include "RenderImage.h"
 #include "RenderSVGImage.h"
-#include "Settings.h"
+#include "SVGElementTypeHelpers.h"
+#include "SVGImageElement.h"
+#include "StyleCachedImage.h"
 #include <JavaScriptCore/HeapCellInlines.h>
+#include <wtf/Borrow.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Scope.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/TextStream.h>
-
-#if ENABLE(VIDEO)
-#include "RenderVideo.h"
-#endif
 
 #if ENABLE(SPATIAL_IMAGE_CONTROLS)
 #include "SpatialImageControls.h"
@@ -116,13 +117,13 @@ static TextStream& operator<<(TextStream& ts, ImageLoading loading)
 }
 #endif // !LOG_DISABLED
 
-static ImageEventSender& loadEventSender()
+static ImageEventSender& loadEventSenderSingleton()
 {
     static NeverDestroyed<ImageEventSender> sender;
     return sender;
 }
 
-static inline bool NODELETE pageIsBeingDismissed(Document& document)
+NODELETE static inline bool pageIsBeingDismissed(Document& document)
 {
     auto* frame = document.frame();
     return frame && frame->loader().pageDismissalEventBeingDispatched() != FrameLoader::PageDismissalType::None;
@@ -132,7 +133,7 @@ static inline bool NODELETE pageIsBeingDismissed(Document& document)
 static bool canReuseFromListOfAvailableImages(const CachedResourceRequest& request, Document& document)
 {
     RefPtr resource = MemoryCache::singleton().resourceForRequest(request.resourceRequest(), document.page()->sessionID());
-    if (!resource || resource->stillNeedsLoad() || resource->isPreloaded())
+    if (!resource || resource->isLoading() || resource->stillNeedsLoad() || resource->isPreloaded())
         return false;
 
     if (resource->options().mode == FetchOptions::Mode::Cors && !protect(document.securityOrigin())->isSameOriginAs(*protect(resource->origin())))
@@ -161,9 +162,9 @@ ImageLoader::~ImageLoader()
     if (RefPtr image = m_image)
         image->removeClient(*this);
 
-    ASSERT(m_hasPendingLoadEvent || m_hasPendingErrorEvent || !loadEventSender().hasPendingEvents(*this));
+    ASSERT(m_hasPendingLoadEvent || m_hasPendingErrorEvent || !loadEventSenderSingleton().hasPendingEvents(*this));
     if (m_hasPendingLoadEvent || m_hasPendingErrorEvent)
-        loadEventSender().cancelEvent(*this);
+        loadEventSenderSingleton().cancelEvent(*this);
 }
 
 void ImageLoader::ref() const
@@ -193,15 +194,18 @@ void ImageLoader::clearImageWithoutConsideringPendingLoadEvent()
     if (RefPtr oldImage = std::exchange(m_image, nullptr)) {
         m_hasPendingBeforeLoadEvent = false;
         if (m_hasPendingLoadEvent || m_hasPendingErrorEvent) {
-            loadEventSender().cancelEvent(*this);
+            loadEventSenderSingleton().cancelEvent(*this);
             m_hasPendingLoadEvent = m_hasPendingErrorEvent = false;
         }
         m_imageComplete = true;
         oldImage->removeClient(*this);
+        if (RefPtr imageElement = dynamicDowncast<HTMLImageElement>(element()))
+            imageElement->clearImageAnimationTimeline();
     }
 
-    if (CheckedPtr imageResource = renderImageResource())
-        imageResource->resetAnimation();
+    withImageRenderer([](auto& renderer) {
+        renderer.resetImageAnimation();
+    });
 }
 
 void ImageLoader::updateFromElement(RelevantMutation relevantMutation)
@@ -212,7 +216,7 @@ void ImageLoader::updateFromElement(RelevantMutation relevantMutation)
     // down the raw HTML parsing case by loading images we don't intend to display.
     Ref element = this->element();
     Ref document = element->document();
-    if (!document->hasLivingRenderTree())
+    if (!document->canEverRender())
         return;
 
     auto attr = element->imageSourceURL();
@@ -231,11 +235,18 @@ void ImageLoader::updateFromElement(RelevantMutation relevantMutation)
         return;
     }
 
-    // Fire an error event if the URL contains only whitespace.
+    // Fire an error event if the URL contains only whitespace. However, if this is a lazily-loaded
+    // image that is not yet connected, defer the error until the element is inserted into a document
+    // (which re-runs this algorithm), matching the deferral of a lazily-loaded network request.
     if (StringView(attr).containsOnly<isASCIIWhitespace<char16_t>>()) {
         m_failedLoadURL = attr;
-        m_hasPendingErrorEvent = true;
-        loadEventSender().dispatchEventSoon(*this, eventNames().errorEvent);
+        if (LazyLoading::isLazyLoadable(element) && !element->isConnected()) {
+            loadEventSenderSingleton().cancelEvent(*this, eventNames().errorEvent);
+            m_hasPendingErrorEvent = false;
+        } else {
+            m_hasPendingErrorEvent = true;
+            loadEventSenderSingleton().dispatchEventSoon(*this, eventNames().errorEvent);
+        }
         didUpdateCachedImage(relevantMutation, WTF::move(newImage));
         return;
     }
@@ -251,10 +262,11 @@ void ImageLoader::updateFromElement(RelevantMutation relevantMutation)
     RefPtr imageElement = dynamicDowncast<HTMLImageElement>(element);
     if (imageElement) {
         options.referrerPolicy = imageElement->referrerPolicy();
-        options.fetchPriority = imageElement->fetchPriority();
+        options.priority = imageElement->fetchPriority();
         if (imageElement->usesSrcsetOrPicture())
             options.initiator = Initiator::Imageset;
-    }
+    } else if (RefPtr svgImageElement = dynamicDowncast<SVGImageElement>(element))
+        options.referrerPolicy = svgImageElement->referrerPolicy();
 
     auto crossOriginAttribute = element->attributeWithoutSynchronization(HTMLNames::crossoriginAttr);
 
@@ -276,9 +288,15 @@ void ImageLoader::updateFromElement(RelevantMutation relevantMutation)
         } else
             imageURL = document->encodingParseURL(attr);
         m_pendingURL = attr;
+
+        // If only the fragment changed, the CachedImage can stay the same. Don't reuse m_styleImage for it, since it has the old URL.
+        if (m_styleImage && protect(m_styleImage)->url().resolved != imageURL)
+            m_styleImage = nullptr;
     }
     ResourceRequest resourceRequest(WTF::move(imageURL));
     resourceRequest.setInspectorInitiatorNodeIdentifier(InspectorInstrumentation::identifierForNode(element));
+    resourceRequest.setShouldBlockThirdPartyStorage(document->shouldBlockThirdPartyStorage());
+    resourceRequest.setFirstPartyForCookies(document->firstPartyForCookies());
 
     auto request = createPotentialAccessControlRequest(WTF::move(resourceRequest), WTF::move(options), document, crossOriginAttribute);
     request.setInitiator(element);
@@ -298,11 +316,9 @@ void ImageLoader::updateFromElement(RelevantMutation relevantMutation)
 #if !LOG_DISABLED
         auto oldState = m_lazyImageLoadState;
 #endif
-        if (m_lazyImageLoadState == LazyImageLoadState::None && imageElement) {
-            if (imageElement->isLazyLoadable() && document->settings().lazyImageLoadingEnabled() && !canReuseFromListOfAvailableImages(request, document)) {
-                m_lazyImageLoadState = LazyImageLoadState::Deferred;
-                request.setIgnoreForRequestCount(true);
-            }
+        if (m_lazyImageLoadState == LazyImageLoadState::None && LazyLoading::isLazyLoadable(element) && !canReuseFromListOfAvailableImages(request, document)) {
+            m_lazyImageLoadState = LazyImageLoadState::Deferred;
+            request.setIgnoreForRequestCount(true);
         }
         auto imageLoading = (m_lazyImageLoadState == LazyImageLoadState::Deferred) ? ImageLoading::DeferredUntilVisible : ImageLoading::Immediate;
         newImage = protect(document->cachedResourceLoader())->requestImage(WTF::move(request), imageLoading).value_or(nullptr);
@@ -337,7 +353,7 @@ void ImageLoader::updateFromElement(RelevantMutation relevantMutation)
     if (!newImage && !pageIsBeingDismissed(document)) {
         m_failedLoadURL = attr;
         m_hasPendingErrorEvent = true;
-        loadEventSender().dispatchEventSoon(*this, eventNames().errorEvent);
+        loadEventSenderSingleton().dispatchEventSoon(*this, eventNames().errorEvent);
     } else
         clearFailedLoadURL();
 
@@ -350,6 +366,12 @@ void ImageLoader::didUpdateCachedImage(RelevantMutation relevantMutation, RefPtr
 
     Ref document = element().document();
 
+    RefPtr imageElement = dynamicDowncast<HTMLImageElement>(element());
+    auto pixelDensity = imageElement ? imageElement->currentPixelDensity() : 1;
+    bool pixelDensityChanged = std::exchange(m_pixelDensity, pixelDensity) != pixelDensity;
+    if (pixelDensityChanged)
+        m_styleImage = nullptr;
+
     RefPtr oldImage = m_image;
     if (newImage != oldImage || relevantMutation == RelevantMutation::Yes) {
         LOG_WITH_STREAM(LazyLoading, stream << " switching from old image " << oldImage.get() << " to image " << newImage.get() << " " << (newImage ? newImage->url() : URL()));
@@ -359,7 +381,7 @@ void ImageLoader::didUpdateCachedImage(RelevantMutation relevantMutation, RefPtr
 
         m_hasPendingBeforeLoadEvent = false;
         if (m_hasPendingLoadEvent) {
-            loadEventSender().cancelEvent(*this, eventNames().loadEvent);
+            loadEventSenderSingleton().cancelEvent(*this, eventNames().loadEvent);
             m_hasPendingLoadEvent = false;
         }
 
@@ -368,11 +390,15 @@ void ImageLoader::didUpdateCachedImage(RelevantMutation relevantMutation, RefPtr
         // this load and we should not cancel the event.
         // FIXME: If both previous load and this one got blocked with an error, we can receive one error event instead of two.
         if (m_hasPendingErrorEvent && newImage) {
-            loadEventSender().cancelEvent(*this, eventNames().errorEvent);
+            loadEventSenderSingleton().cancelEvent(*this, eventNames().errorEvent);
             m_hasPendingErrorEvent = false;
         }
 
         m_image = newImage;
+        if (newImage != oldImage) {
+            if (imageElement)
+                imageElement->clearImageAnimationTimeline();
+        }
         m_hasPendingBeforeLoadEvent = !document->isImageDocument() && newImage;
         m_hasPendingLoadEvent = newImage;
         m_imageComplete = !newImage;
@@ -384,7 +410,7 @@ void ImageLoader::didUpdateCachedImage(RelevantMutation relevantMutation, RefPtr
                 updateRenderer();
 
             if (m_lazyImageLoadState == LazyImageLoadState::Deferred)
-                LazyLoadImageObserver::observe(protect(element()));
+                LazyLoadElementObserver::observe(protect(element()));
 
             // If newImage is cached, addClient() will result in the load event
             // being queued to fire.
@@ -396,10 +422,12 @@ void ImageLoader::didUpdateCachedImage(RelevantMutation relevantMutation, RefPtr
             oldImage->removeClient(*this);
             updateRenderer();
         }
-    }
+    } else
+        updateRenderer();
 
-    if (CheckedPtr imageResource = renderImageResource())
-        imageResource->resetAnimation();
+    withImageRenderer([](auto& renderer) {
+        renderer.resetImageAnimation();
+    });
 
     // Only consider updating the protection ref-count of the Element immediately before returning
     // from this function as doing so might result in the destruction of this ImageLoader.
@@ -429,7 +457,7 @@ static inline void resolvePromises(Vector<Ref<DeferredPromise>>& promises)
 {
     ASSERT(!promises.isEmpty());
     auto promisesToBeResolved = std::exchange(promises, { });
-    for (auto& promise : promisesToBeResolved)
+    for (auto& promise : borrow(promisesToBeResolved))
         promise->resolve();
 }
 
@@ -437,7 +465,7 @@ static inline void rejectPromises(Vector<Ref<DeferredPromise>>& promises, ASCIIL
 {
     ASSERT(!promises.isEmpty());
     auto promisesToBeRejected = std::exchange(promises, { });
-    for (auto& promise : promisesToBeRejected)
+    for (auto& promise : borrow(promisesToBeRejected))
         promise->reject(Exception { ExceptionCode::EncodingError, message });
 }
 
@@ -458,10 +486,13 @@ void ImageLoader::notifyFinished(CachedResource& resource, const NetworkLoadMetr
     ASSERT(m_failedLoadURL.isEmpty());
     ASSERT_UNUSED(resource, &resource == m_image.get());
 
+    if (isAwaitingLazyLoad())
+        return;
+
     m_pendingURL = { };
 
     if (isDeferred()) {
-        LazyLoadImageObserver::unobserve(protect(element()), protect(document()));
+        LazyLoadElementObserver::unobserveIfLazyLoadOnly(protect(element()), protect(document()));
         m_lazyImageLoadState = LazyImageLoadState::FullImage;
         LOG_WITH_STREAM(LazyLoading, stream << "ImageLoader " << this << " notifyFinished() for element " << element() << " setting lazy load state to " << m_lazyImageLoadState);
     }
@@ -479,14 +510,14 @@ void ImageLoader::notifyFinished(CachedResource& resource, const NetworkLoadMetr
         clearImageWithoutConsideringPendingLoadEvent();
 
         m_hasPendingErrorEvent = true;
-        loadEventSender().dispatchEventSoon(*this, eventNames().errorEvent);
+        loadEventSenderSingleton().dispatchEventSoon(*this, eventNames().errorEvent);
 
-        auto message = makeString("Cannot load image "_s, imageURL.string(), " due to access control checks."_s);
+        auto message = makeString("Cannot load image "_s, protect(imageURL.string()), " due to access control checks."_s);
         protect(document())->addConsoleMessage(MessageSource::Security, MessageLevel::Error, message);
 
         if (hasPendingDecodePromises())
             rejectDecodePromises("Access control error."_s);
-        
+
         ASSERT(!m_hasPendingLoadEvent);
 
         // Only consider updating the protection ref-count of the Element immediately before returning
@@ -515,7 +546,7 @@ void ImageLoader::notifyFinished(CachedResource& resource, const NetworkLoadMetr
         setImageCompleteAndMaybeUpdateRenderer();
 
         decode();
-        loadEventSender().dispatchEventSoon(*this, eventNames().loadEvent);
+        loadEventSenderSingleton().dispatchEventSoon(*this, eventNames().loadEvent);
 
 #if ENABLE(QUICKLOOK_FULLSCREEN)
         if (RefPtr page = element().document().page())
@@ -529,44 +560,62 @@ void ImageLoader::notifyFinished(CachedResource& resource, const NetworkLoadMetr
     });
 }
 
-RenderImageResource* ImageLoader::renderImageResource()
+RefPtr<Style::Image> ImageLoader::styleImage()
 {
-    auto* renderer = element().renderer();
-    if (!renderer)
+    RefPtr image = m_image;
+    if (!image) {
+        m_styleImage = nullptr;
         return nullptr;
+    }
+    if (!m_styleImage || m_styleImage->cachedImage() != image) {
+        auto authoredURL = protect(element().document())->encodingParseURL(protect(element())->imageSourceURL());
+        m_styleImage = Style::CachedImage::create(*image, WTF::move(authoredURL), { Style::SVGReferencingMode::AnimatedImageDocument }, m_pixelDensity);
+    }
+    return m_styleImage;
+}
 
-    // We don't return style generated image because it doesn't belong to the ImageLoader.
-    // See <https://bugs.webkit.org/show_bug.cgi?id=42840>
-    if (auto* renderImage = dynamicDowncast<RenderImage>(*renderer); renderImage && !renderImage->isGeneratedContent())
-        return &renderImage->imageResource();
+template<typename Function> void ImageLoader::withImageRenderer(NOESCAPE Function&& function)
+{
+    CheckedPtr renderer = element().renderer();
+    if (!renderer)
+        return;
 
-    if (auto* svgImage = dynamicDowncast<LegacyRenderSVGImage>(*renderer))
-        return &svgImage->imageResource();
+    if (CheckedPtr renderImage = dynamicDowncast<RenderImage>(*renderer)) {
+        // We don't pass a style generated image because it doesn't belong to the ImageLoader.
+        // See <https://bugs.webkit.org/show_bug.cgi?id=42840>
+        if (!renderImage->isGeneratedContent())
+            function(*renderImage);
+    } else if (CheckedPtr svgImage = dynamicDowncast<LegacyRenderSVGImage>(*renderer))
+        function(*svgImage);
+    else if (CheckedPtr svgImage = dynamicDowncast<RenderSVGImage>(*renderer))
+        function(*svgImage);
+}
 
-    if (auto* svgImage = dynamicDowncast<RenderSVGImage>(*renderer))
-        return &svgImage->imageResource();
+ImageRequestState ImageLoader::currentRequestState() const
+{
+    RefPtr image = m_image;
+    if (!image)
+        return ImageRequestState::Unavailable;
 
-#if ENABLE(VIDEO)
-    if (auto* renderVideo = dynamicDowncast<RenderVideo>(*renderer))
-        return &renderVideo->imageResource();
-#endif
+    if (image->errorOccurred())
+        return ImageRequestState::Broken;
 
-    return nullptr;
+    if (!image->hasImage())
+        return ImageRequestState::Unavailable;
+
+    return m_imageComplete ? ImageRequestState::CompletelyAvailable : ImageRequestState::PartiallyAvailable;
 }
 
 void ImageLoader::updateRenderer()
 {
-    CheckedPtr imageResource = renderImageResource();
-
-    if (!imageResource)
-        return;
-
-    // Only update the renderer if it doesn't have an image or if what we have
-    // is a complete image. This prevents flickering in the case where a dynamic
-    // change is happening between two images.
-    RefPtr cachedImage = imageResource->cachedImage();
-    if (m_image != cachedImage && (m_imageComplete || !cachedImage))
-        imageResource->setCachedImage(protect(m_image));
+    withImageRenderer([&](auto& renderer) {
+        // Only update the renderer if it doesn't have an image or if what we have
+        // is a complete image. This prevents flickering in the case where a dynamic
+        // change is happening between two images.
+        RefPtr shownImage = renderer.styleImage();
+        if (RefPtr image = styleImage(); image != shownImage && (m_imageComplete || !shownImage))
+            renderer.setImage(WTF::move(image));
+    });
 }
 
 void ImageLoader::setImageCompleteAndMaybeUpdateRenderer()
@@ -595,14 +644,14 @@ void ImageLoader::updatedHasPendingEvent()
     } else {
         ASSERT(!m_derefElementTimer.isActive());
         m_derefElementTimer.startOneShot(0_s);
-    }   
+    }
 }
 
 void ImageLoader::decode(Ref<DeferredPromise>&& promise)
 {
     m_decodingPromises.append(WTF::move(promise));
 
-    if (!element().document().window()) {
+    if (!protect(element().document())->isFullyActive()) {
         rejectDecodePromises("Inactive document."_s);
         return;
     }
@@ -615,7 +664,7 @@ void ImageLoader::decode(Ref<DeferredPromise>&& promise)
 
     if (m_imageComplete) {
         Ref document = element().document();
-        document->eventLoop().queueMicrotask(document->vm(), [weakThis = WeakPtr { *this }]() mutable {
+        document->queueMicrotask([weakThis = WeakPtr { *this }] mutable {
             RefPtr protectedThis = weakThis;
             if (!protectedThis || !protectedThis->m_imageComplete)
                 return;
@@ -628,8 +677,8 @@ void ImageLoader::decode()
 {
     if (!hasPendingDecodePromises())
         return;
-    
-    if (!element().document().window()) {
+
+    if (!protect(element().document())->isFullyActive()) {
         rejectDecodePromises("Inactive document."_s);
         return;
     }
@@ -672,7 +721,7 @@ bool ImageLoader::hasPendingActivity() const
 
 void ImageLoader::dispatchPendingEvent(ImageEventSender* eventSender, const AtomString& eventType)
 {
-    ASSERT_UNUSED(eventSender, eventSender == &loadEventSender());
+    ASSERT_UNUSED(eventSender, eventSender == &loadEventSenderSingleton());
     if (eventType == eventNames().loadEvent)
         dispatchPendingLoadEvent();
     if (eventType == eventNames().errorEvent)
@@ -685,7 +734,8 @@ void ImageLoader::dispatchPendingBeforeLoadEvent()
         return;
     if (!m_image)
         return;
-    if (!element().document().hasLivingRenderTree())
+    Ref document = element().document();
+    if (!document->canEverRender())
         return;
     m_hasPendingBeforeLoadEvent = false;
     if (!element().isConnected())
@@ -701,7 +751,8 @@ void ImageLoader::dispatchPendingLoadEvent()
         return;
     m_hasPendingLoadEvent = false;
     Ref protectedElement = element();
-    if (protectedElement->document().hasLivingRenderTree())
+    Ref document = protectedElement->document();
+    if (document->canEverRender())
         dispatchLoadEvent();
 
     // Only consider updating the protection ref-count of the Element immediately before returning
@@ -714,9 +765,10 @@ void ImageLoader::dispatchPendingErrorEvent()
     if (!m_hasPendingErrorEvent)
         return;
     m_hasPendingErrorEvent = false;
-    loadEventSender().cancelEvent(*this, eventNames().errorEvent);
+    loadEventSenderSingleton().cancelEvent(*this, eventNames().errorEvent);
     Ref protectedElement = element();
-    if (protectedElement->document().hasLivingRenderTree())
+    Ref document = protectedElement->document();
+    if (document->canEverRender())
         protectedElement->dispatchEvent(Event::create(eventNames().errorEvent, Event::CanBubble::No, Event::IsCancelable::No));
 
     // Only consider updating the protection ref-count of the Element immediately before returning
@@ -726,7 +778,7 @@ void ImageLoader::dispatchPendingErrorEvent()
 
 void ImageLoader::dispatchPendingLoadEvents(Page* page)
 {
-    loadEventSender().dispatchPendingEvents(page);
+    loadEventSenderSingleton().dispatchPendingEvents(page);
 }
 
 void ImageLoader::elementDidMoveToNewDocument(Document& oldDocument)
@@ -747,10 +799,13 @@ void ImageLoader::loadDeferredImage()
 {
     LOG_WITH_STREAM(LazyLoading, stream << "ImageLoader " << this << " loadDeferredImage - state is " << m_lazyImageLoadState);
 
-    if (m_lazyImageLoadState != LazyImageLoadState::Deferred)
+    if (!isAwaitingLazyLoad())
         return;
     m_lazyImageLoadState = LazyImageLoadState::LoadImmediately;
     updateFromElement(RelevantMutation::No);
+
+    if (RefPtr image = m_image; image && m_lazyImageLoadState == LazyImageLoadState::LoadImmediately && !image->isLoading() && !image->stillNeedsLoad() && !m_imageComplete)
+        notifyFinished(*image, NetworkLoadMetrics::emptyMetrics());
 }
 
 void ImageLoader::resetLazyImageLoading(Document& document)
@@ -758,8 +813,13 @@ void ImageLoader::resetLazyImageLoading(Document& document)
     LOG_WITH_STREAM(LazyLoading, stream << "ImageLoader " << this << " resetLazyImageLoading - state is " << m_lazyImageLoadState);
 
     if (isDeferred())
-        LazyLoadImageObserver::unobserve(protect(element()), document);
+        LazyLoadElementObserver::unobserveIfLazyLoadOnly(protect(element()), document);
     m_lazyImageLoadState = LazyImageLoadState::None;
+}
+
+void ImageLoader::scheduleRenderingUpdateForImage(CachedImage& cachedImage)
+{
+    protect(protect(element().document())->cachedResourceLoader())->scheduleRenderingUpdateForImage(cachedImage);
 }
 
 VisibleInViewportState ImageLoader::imageVisibleInViewport(const Document& document) const
@@ -782,7 +842,7 @@ bool ImageLoader::shouldIgnoreCandidateWhenLoadingFromArchive(const ImageCandida
     if (!loader || !loader->hasArchiveResourceCollection())
         return false;
 
-    auto candidateURL = URL { protect(element())->resolveURLStringIfNeeded(candidate.string.toString()) };
+    auto candidateURL = URL { protect(element())->resolveURLStringIfNeeded(candidate.string.toString()).releaseImpl() };
     if (loader->archiveResourceForURL(candidateURL))
         return false;
 

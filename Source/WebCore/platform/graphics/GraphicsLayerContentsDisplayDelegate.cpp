@@ -28,6 +28,14 @@
 
 #if USE(CA)
 #include "GraphicsLayerCA.h"
+#include "IOSurface.h"
+#include "PlatformCALayerDelegatedContents.h"
+#elif USE(COORDINATED_GRAPHICS)
+#if USE(TEXTURE_MAPPER)
+#include "CoordinatedPlatformLayerBufferTextureMapper.h"
+#else
+#include "CoordinatedPlatformLayerBuffer.h"
+#endif
 #endif
 
 namespace WebCore {
@@ -43,9 +51,30 @@ GraphicsLayerCompositingCoordinatesOrientation GraphicsLayerContentsDisplayDeleg
 {
     return GraphicsLayerCA::defaultContentsOrientation;
 }
+
+std::optional<PlatformCALayerDelegatedContents> GraphicsLayerContentsDisplayDelegate::delegatedContents() const
+{
+    return std::nullopt;
+}
 #endif
 
-#if USE(COORDINATED_GRAPHICS) && USE(SKIA)
+#if USE(COORDINATED_GRAPHICS)
+void GraphicsLayerContentsDisplayDelegate::setTargetLayer(CoordinatedPlatformLayer&)
+{
+}
+
+void GraphicsLayerContentsDisplayDelegate::clearTargetLayer(CoordinatedPlatformLayer&)
+{
+}
+
+#if !USE(TEXTURE_MAPPER)
+RefPtr<CoordinatedPlatformLayerBuffer> GraphicsLayerContentsDisplayDelegate::takeDisplayBuffer()
+{
+    return nullptr;
+}
+#endif
+
+#if USE(SKIA)
 void GraphicsLayerContentsDisplayDelegate::setThreadSafeGrContext(const sk_sp<GrContextThreadSafeProxy>& threadSafeGrContext)
 {
     m_threadSafeGrContext = threadSafeGrContext;
@@ -55,6 +84,7 @@ const sk_sp<GrContextThreadSafeProxy>& GraphicsLayerContentsDisplayDelegate::thr
 {
     return m_threadSafeGrContext;
 }
+#endif
 #endif
 
 } // namespace WebCore

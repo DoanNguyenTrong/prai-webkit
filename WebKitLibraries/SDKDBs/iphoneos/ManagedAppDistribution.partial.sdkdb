@@ -2,7 +2,10 @@
 {
  "PublicSDKContentRoot": [
   {
-   "target": "arm64e-apple-ios26.5"
+   "target": "arm64e-apple-ios27.2"
+  },
+  {
+   "target": "arm64e.x1-apple-ios27.2"
   },
   {
    "globals": [
@@ -61,10 +64,13 @@
     {"access": "public", "introduced": "17.2", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V14screenshotURLs7fittingSay10Foundation3URLVGSo6CGSizeV_tF"},
     {"access": "public", "introduced": "17.2", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V16developerWebsite10Foundation3URLVSgvg"},
     {"access": "public", "introduced": "17.2", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V16developerWebsite10Foundation3URLVSgvpMV"},
-    {"access": "public", "introduced": "17.2", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V16licenseAgreement10Foundation3URLVSgvg"},
-    {"access": "public", "introduced": "17.2", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V16licenseAgreement10Foundation3URLVSgvpMV"},
+    {"access": "public", "introduced": "17.4", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V16licenseAgreement10Foundation3URLVSgvg"},
+    {"access": "public", "introduced": "17.4", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V16licenseAgreement10Foundation3URLVSgvpMV"},
     {"access": "public", "introduced": "17.2", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V16metadataLanguage10Foundation6LocaleV0E0VSgvg"},
     {"access": "public", "introduced": "17.2", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V16metadataLanguage10Foundation6LocaleV0E0VSgvpMV"},
+    {"access": "public", "introduced": "27", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V20licenseAgreementText10Foundation16AttributedStringVSgvg"},
+    {"access": "public", "introduced": "27", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V20licenseAgreementText10Foundation16AttributedStringVSgvgTu"},
+    {"access": "public", "introduced": "27", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V20licenseAgreementText10Foundation16AttributedStringVSgvpMV"},
     {"access": "public", "introduced": "17.4", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V2eeoiySbAC_ACtFZ"},
     {"access": "public", "introduced": "17.2", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V2idSSvg"},
     {"access": "public", "introduced": "17.2", "linkage": "exported", "name": "_$s22ManagedAppDistribution0aB0V2idSSvpMV"},
@@ -197,7 +203,7 @@
     {"access": "public", "introduced": "17.2", "linkage": "exported", "name": "_$s22ManagedAppDistribution8PlatformVSQAAMc"},
     {"access": "public", "introduced": "17.2", "linkage": "exported", "name": "_$s22ManagedAppDistribution8PlatformVs23CustomStringConvertibleAAMc"}
    ],
-   "target": "arm64e-apple-ios26.5"
+   "target": "arm64e-apple-ios27.2"
   },
   {
    "globals": [
@@ -272,6 +278,8 @@
     {"access": "public", "introduced": "17.4", "linkage": "exported", "name": "_$s14MarketplaceKit0aB5ErrorOs0C0AAMc"},
     {"access": "public", "introduced": "17.4", "linkage": "exported", "name": "_$s14MarketplaceKit0aB5ErrorOs23CustomStringConvertibleAAMc"},
     {"access": "public", "introduced": "17.4", "linkage": "exported", "name": "_$s14MarketplaceKit0aB9URISchemeSSvg"},
+    {"access": "public", "introduced": "27.2", "linkage": "exported", "name": "_$s14MarketplaceKit10AppLibraryC013requestInlineC12Installation_12subjectTokenyAC0G7RequestV_SSSgtYaKF"},
+    {"access": "public", "introduced": "27.2", "linkage": "exported", "name": "_$s14MarketplaceKit10AppLibraryC013requestInlineC12Installation_12subjectTokenyAC0G7RequestV_SSSgtYaKFTu"},
     {"access": "public", "linkage": "exported", "name": "_$s14MarketplaceKit10AppLibraryC07requestC12Installation3for7account24installVerificationTokeny10Foundation3URLV_S2StYaKF"},
     {"access": "public", "linkage": "exported", "name": "_$s14MarketplaceKit10AppLibraryC07requestC12Installation3for7account24installVerificationTokeny10Foundation3URLV_S2StYaKFTu"},
     {"access": "public", "introduced": "18", "linkage": "exported", "name": "_$s14MarketplaceKit10AppLibraryC07requestC12InstallationyyAC0F7RequestVYaKF"},
@@ -494,7 +502,7 @@
     {"access": "public", "introduced": "26", "linkage": "exported", "name": "_$s14MarketplaceKit20TransactionReportingOMn"},
     {"access": "public", "introduced": "26", "linkage": "exported", "name": "_$s14MarketplaceKit20TransactionReportingON"}
    ],
-   "target": "arm64e-apple-ios26.5"
+   "target": "arm64e-apple-ios27.2"
   }
  ],
  "version": "1.0"

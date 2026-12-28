@@ -205,7 +205,10 @@ class InstallHooks(Command):
             sorted(security_levels.items(), key=lambda x: (x[1], x[0]))
         )
 
-        trailers_to_strip = ['Identifier'] + ([identifier_template.split(':', 1)[0]] if identifier_template else [])
+        trailers_to_strip = ['Identifier'] + (
+            [identifier_template.name] + list(identifier_template.aliases)
+            if identifier_template else []
+        )
         source_remotes = repository.source_remotes() or ['origin']
         perl = 'perl'
         perl = shutil.which('perl')
@@ -248,7 +251,7 @@ class InstallHooks(Command):
                 contents = Template(f.read()).render(
                     location=os.path.relpath(source_path, repository.root_path),
                     perl=repr(perl),
-                    python=os.path.basename(sys.executable),
+                    python='python3',
                     prefer_radar=bool(radar.Tracker.radarclient()),
                     default_pre_push_mode=repr(str(getattr(args, 'mode', cls.MODES[0]))),
                     security_levels=pprint.pformat(security_levels, indent=1, width=1, sort_dicts=False),

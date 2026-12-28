@@ -32,8 +32,11 @@
 
 #include "ActiveDOMObject.h"
 #include "AudioNode.h"
+#include "ExceptionDetails.h"
+#include <optional>
 #include <wtf/Lock.h>
 #include <wtf/RobinHoodHashMap.h>
+#include <wtf/ThreadAssertions.h>
 
 namespace JSC {
 class JSGlobalObject;
@@ -66,18 +69,19 @@ public:
     void ref() const final { AudioNode::ref(); }
     void deref() const final { AudioNode::deref(); }
 
-    AudioParamMap& parameters() { return m_parameters.get(); }
-    MessagePort& port() { return m_port.get(); }
+    AudioParamMap& parameters() LIFETIME_BOUND { return m_parameters.get(); }
+    MessagePort& port() LIFETIME_BOUND { return m_port.get(); }
 
     void setProcessor(RefPtr<AudioWorkletProcessor>&&);
+    RefPtr<AudioWorkletProcessor> takeProcessorForThreadShutdown();
     void initializeAudioParameters(const Vector<AudioParamDescriptor>&, const std::optional<Vector<KeyValuePair<String, double>>>& paramValues);
 
 private:
     AudioWorkletNode(BaseAudioContext&, const String& name, AudioWorkletNodeOptions&&, Ref<MessagePort>&&);
 
     enum class ProcessorError { ConstructorError, ProcessError };
-    void fireProcessorErrorOnMainThread(ProcessorError);
-    void didFinishProcessingOnRenderingThread(bool threwException);
+    void fireProcessorErrorOnMainThread(ProcessorError, std::optional<ExceptionDetails>&& = std::nullopt);
+    void didFinishProcessingOnRenderingThread(std::optional<ExceptionDetails>&&) WTF_REQUIRES_LOCK(m_processLock);
 
     // AudioNode.
     void process(size_t framesToProcess) final;
@@ -94,17 +98,27 @@ private:
     const Ref<AudioParamMap> m_parameters;
     const Ref<MessagePort> m_port;
     Lock m_processLock;
-    RefPtr<AudioWorkletProcessor> m_processor; // Should only be used on the rendering thread.
+
+    // Bound to the rendering (worklet) thread the first time a processor is installed; guards the
+    // members below that must only be touched while rendering. Reset to anyThreadLike in the
+    // destructor since the node is destroyed on the main thread.
+    NO_UNIQUE_ADDRESS ThreadLikeAssertion m_renderingThread { noneThreadLike };
+
+    RefPtr<AudioWorkletProcessor> m_processor WTF_GUARDED_BY_LOCK(m_processLock); // Should only be used on the rendering thread.
     MemoryCompactLookupOnlyRobinHoodHashMap<String, std::unique_ptr<AudioFloatArray>> m_paramValuesMap;
-    RefPtr<WTF::Thread> m_workletThread;
+    RefPtr<WTF::Thread> m_workletThread WTF_GUARDED_BY_LOCK(m_processLock);
 
     // Keeps the reference of AudioBus objects from AudioNodeInput and AudioNodeOutput in order
     // to pass them to AudioWorkletProcessor.
-    Vector<RefPtr<AudioBus>> m_inputs;
-    Vector<Ref<AudioBus>> m_outputs;
+    Vector<RefPtr<AudioBus>> m_inputs WTF_GUARDED_BY_CAPABILITY(m_renderingThread);
+    Vector<Ref<AudioBus>> m_outputs WTF_GUARDED_BY_CAPABILITY(m_renderingThread);
 
     double m_tailTime { std::numeric_limits<double>::infinity() };
     bool m_wasOutputChannelCountGiven { false };
+
+    // The processor's process() method acts as an active source as long as it returns true. Once
+    // it returns false, the processor's lifetime is governed by its active inputs.
+    bool m_isActiveSource WTF_GUARDED_BY_CAPABILITY(m_renderingThread) { true };
 };
 
 } // namespace WebCore

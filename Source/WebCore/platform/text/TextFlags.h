@@ -35,8 +35,6 @@ class TextStream;
 
 namespace WebCore {
 
-class FontFeatureValues;
-
 enum class TextRenderingMode : uint8_t {
     Auto,
     OptimizeSpeed,
@@ -64,6 +62,8 @@ enum class NonCJKGlyphOrientation : bool {
     Mixed,
     Upright
 };
+
+enum class DirectionalOverride : bool { No, Yes };
 
 struct ExpansionBehavior {
     enum class Behavior : uint8_t {
@@ -181,7 +181,7 @@ struct FontVariantAlternatesValues {
     String annotation;
     bool historicalForms = false;
 
-    friend void NODELETE add(Hasher&, const FontVariantAlternatesValues&);
+    friend void add(Hasher&, const FontVariantAlternatesValues&);
 
     bool operator==(const FontVariantAlternatesValues&) const = default;
 
@@ -190,6 +190,8 @@ private:
 
     bool m_isEmpty { false };
 };
+
+NODELETE void add(Hasher&, const FontVariantAlternatesValues&);
 
 } // namespace WebCore
 
@@ -225,13 +227,13 @@ public:
         return !m_values;
     }
 
-    const Values& values() const
+    const Values& values() const LIFETIME_BOUND
     {
         ASSERT(!isNormal());
         return *m_values;
     }
 
-    Values& valuesRef()
+    Values& valuesRef() LIFETIME_BOUND
     {
         if (isNormal())
             setValues();
@@ -255,6 +257,8 @@ private:
     Markable<Values> m_values;
     FontVariantAlternates() = default;
 };
+
+NODELETE void add(Hasher&, const FontVariantAlternates&);
 
 WTF::TextStream& operator<<(WTF::TextStream&, const FontVariantAlternates&);
 
@@ -392,8 +396,11 @@ enum class FontStyleAxis : uint8_t {
 
 enum class AllowUserInstalledFonts : bool { No, Yes };
 
-using FeaturesMap = HashMap<FontTag, int, FourCharacterTagHash, FourCharacterTagHashTraits>;
-FeaturesMap computeFeatureSettingsFromVariants(const FontVariantSettings&, RefPtr<FontFeatureValues>);
+enum class ResolvedOpticalSizing : uint8_t {
+    None,
+    JustVariation,
+    Everything,
+};
 
 enum class ResolvedEmojiPolicy : uint8_t {
     NoPreference,

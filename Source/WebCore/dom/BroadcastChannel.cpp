@@ -51,65 +51,58 @@ namespace WebCore {
 WTF_MAKE_TZONE_ALLOCATED_IMPL(BroadcastChannel);
 
 static Lock allBroadcastChannelsLock;
-static HashMap<BroadcastChannelIdentifier, ThreadSafeWeakPtr<BroadcastChannel>>& NODELETE allBroadcastChannels() WTF_REQUIRES_LOCK(allBroadcastChannelsLock)
+NODELETE static HashMap<BroadcastChannelIdentifier, ThreadSafeWeakPtr<BroadcastChannel>>& allBroadcastChannels() WTF_REQUIRES_LOCK(allBroadcastChannelsLock)
 {
     static NeverDestroyed<HashMap<BroadcastChannelIdentifier, ThreadSafeWeakPtr<BroadcastChannel>>> map;
     return map;
 }
 
-static HashMap<BroadcastChannelIdentifier, ScriptExecutionContextIdentifier>& NODELETE channelToContextIdentifier()
+NODELETE static HashMap<BroadcastChannelIdentifier, ScriptExecutionContextIdentifier>& channelToContextIdentifier()
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     static NeverDestroyed<HashMap<BroadcastChannelIdentifier, ScriptExecutionContextIdentifier>> map;
     return map;
 }
 
 static PartitionedSecurityOrigin partitionedSecurityOriginFromContext(ScriptExecutionContext& context)
 {
-    return { context.topOrigin(), protect(context.securityOrigin()).releaseNonNull() };
+    return { context.storageTopOrigin(), protect(context.securityOrigin()).releaseNonNull() };
 }
 
 class BroadcastChannel::MainThreadBridge : public ThreadSafeRefCounted<MainThreadBridge, WTF::DestructionThread::Main>, public Identified<BroadcastChannelIdentifier> {
 public:
-    static Ref<MainThreadBridge> create(BroadcastChannel& channel, const String& name)
+    NODELETE static Ref<MainThreadBridge> create(BroadcastChannel& channel, const String& name)
     {
         return adoptRef(*new MainThreadBridge(channel, name));
     }
 
-    void registerChannel();
-    void unregisterChannel();
-    void postMessage(Ref<SerializedScriptValue>&&);
-    void detach() { m_broadcastChannel = nullptr; }
+    void registerChannel(BroadcastChannel&);
+    void unregisterChannel(BroadcastChannel&);
+    void postMessage(BroadcastChannel&, Ref<SerializedScriptValue>&&);
 
-    String name() const { return m_name.isolatedCopy(); }
+    String name() const { return m_name; }
 
 private:
     MainThreadBridge(BroadcastChannel&, const String& name);
 
-    void ensureOnMainThread(Function<void(Page*)>&&);
+    void ensureOnMainThread(BroadcastChannel&, Function<void(Page*)>&&);
 
-    WeakPtr<BroadcastChannel, WeakPtrImplWithEventTargetData> m_broadcastChannel;
-    const String m_name; // Main thread only.
-    PartitionedSecurityOrigin m_origin; // Main thread only.
+    const String m_name;
+    PartitionedSecurityOrigin m_origin WTF_GUARDED_BY_CAPABILITY(mainThread);
 };
 
 BroadcastChannel::MainThreadBridge::MainThreadBridge(BroadcastChannel& channel, const String& name)
-    : m_broadcastChannel(channel)
-    , m_name(name.isolatedCopy())
+    : m_name(name)
     , m_origin(partitionedSecurityOriginFromContext(*protect(channel.scriptExecutionContext())).isolatedCopy())
 {
 }
 
-void BroadcastChannel::MainThreadBridge::ensureOnMainThread(Function<void(Page*)>&& task)
+void BroadcastChannel::MainThreadBridge::ensureOnMainThread(BroadcastChannel& channel, Function<void(Page*)>&& task)
 {
-    ASSERT(m_broadcastChannel);
-    if (!m_broadcastChannel)
-        return;
-
-    RefPtr context = m_broadcastChannel->scriptExecutionContext();
+    RefPtr context = channel.scriptExecutionContext();
     if (!context)
         return;
-    ASSERT(context->isContextThread());
+    RELEASE_ASSERT(context->isContextThread());
 
     if (RefPtr document = dynamicDowncast<Document>(*context)) {
         task(protect(document->page()).get());
@@ -125,27 +118,30 @@ void BroadcastChannel::MainThreadBridge::ensureOnMainThread(Function<void(Page*)
     });
 }
 
-void BroadcastChannel::MainThreadBridge::registerChannel()
+void BroadcastChannel::MainThreadBridge::registerChannel(BroadcastChannel& channel)
 {
-    ensureOnMainThread([this, protectedThis = Ref { *this }, contextIdentifier = protect(m_broadcastChannel->scriptExecutionContext())->identifier()](auto* page) mutable {
+    ensureOnMainThread(channel, [this, protectedThis = Ref { *this }, contextIdentifier = protect(channel.scriptExecutionContext())->identifier()](auto* page) mutable {
+        assertIsMainThread();
         if (page)
             protect(page->broadcastChannelRegistry())->registerChannel(m_origin, m_name, identifier());
         channelToContextIdentifier().add(identifier(), contextIdentifier);
     });
 }
 
-void BroadcastChannel::MainThreadBridge::unregisterChannel()
+void BroadcastChannel::MainThreadBridge::unregisterChannel(BroadcastChannel& channel)
 {
-    ensureOnMainThread([this, protectedThis = Ref { *this }](auto* page) {
+    ensureOnMainThread(channel, [this, protectedThis = Ref { *this }](auto* page) {
+        assertIsMainThread();
         if (page)
             protect(page->broadcastChannelRegistry())->unregisterChannel(m_origin, m_name, identifier());
         channelToContextIdentifier().remove(identifier());
     });
 }
 
-void BroadcastChannel::MainThreadBridge::postMessage(Ref<SerializedScriptValue>&& message)
+void BroadcastChannel::MainThreadBridge::postMessage(BroadcastChannel& channel, Ref<SerializedScriptValue>&& message)
 {
-    ensureOnMainThread([this, protectedThis = Ref { *this }, message = WTF::move(message)](auto* page) mutable {
+    ensureOnMainThread(channel, [this, protectedThis = Ref { *this }, message = WTF::move(message)](auto* page) mutable {
+        assertIsMainThread();
         if (!page)
             return;
 
@@ -165,13 +161,12 @@ BroadcastChannel::BroadcastChannel(ScriptExecutionContext& context, const String
         Locker locker { allBroadcastChannelsLock };
         allBroadcastChannels().add(mainThreadBridge->identifier(), *this);
     }
-    mainThreadBridge->registerChannel();
+    mainThreadBridge->registerChannel(*this);
 }
 
 BroadcastChannel::~BroadcastChannel()
 {
     close();
-    m_mainThreadBridge->detach();
     {
         Locker locker { allBroadcastChannelsLock };
         allBroadcastChannels().remove(m_mainThreadBridge->identifier());
@@ -202,7 +197,7 @@ ExceptionOr<void> BroadcastChannel::postMessage(JSC::JSGlobalObject& globalObjec
         return messageData.releaseException();
     ASSERT(ports.isEmpty());
 
-    m_mainThreadBridge->postMessage(messageData.releaseReturnValue());
+    m_mainThreadBridge->postMessage(*this, messageData.releaseReturnValue());
     return { };
 }
 
@@ -212,15 +207,15 @@ void BroadcastChannel::close()
         return;
 
     m_isClosed = true;
-    m_mainThreadBridge->unregisterChannel();
+    m_mainThreadBridge->unregisterChannel(*this);
 }
 
 void BroadcastChannel::dispatchMessageTo(BroadcastChannelIdentifier channelIdentifier, Ref<SerializedScriptValue>&& message, CompletionHandler<void()>&& completionHandler)
 {
-    ASSERT(isMainThread());
-    auto completionHandlerCallingScope = makeScopeExit([completionHandler = WTF::move(completionHandler)]() mutable {
+    ASSERT_WITH_SECURITY_IMPLICATION(isMainThread());
+    CompletionHandlerCallingScope completionHandlerCallingScope { CompletionHandler<void()> { [completionHandler = WTF::move(completionHandler)]() mutable {
         callOnMainThread(WTF::move(completionHandler));
-    });
+    }, CompletionHandlerCallThread::AnyThread } };
 
     auto contextIdentifier = channelToContextIdentifier().get(channelIdentifier);
     if (!contextIdentifier)
@@ -233,11 +228,11 @@ void BroadcastChannel::dispatchMessageTo(BroadcastChannelIdentifier channelIdent
             channel = allBroadcastChannels().get(channelIdentifier).get();
         }
         if (channel)
-            channel->dispatchMessage(WTF::move(message));
+            channel->dispatchMessage(WTF::move(message), WTF::move(completionHandlerCallingScope));
     });
 }
 
-void BroadcastChannel::dispatchMessage(Ref<SerializedScriptValue>&& message)
+void BroadcastChannel::dispatchMessage(Ref<SerializedScriptValue>&& message, CompletionHandlerCallingScope&& messageDispatched)
 {
     if (!isEligibleForMessaging())
         return;
@@ -245,11 +240,11 @@ void BroadcastChannel::dispatchMessage(Ref<SerializedScriptValue>&& message)
     if (m_isClosed)
         return;
 
-    queueTaskKeepingObjectAlive(*this, TaskSource::PostedMessageQueue, [message = WTF::move(message)](auto& channel) mutable {
+    queueTaskKeepingObjectAlive(*this, TaskSource::PostedMessageQueue, [message = WTF::move(message), messageDispatched = WTF::move(messageDispatched)](auto& channel) mutable {
         if (channel.m_isClosed || !channel.scriptExecutionContext())
             return;
 
-        auto* globalObject = channel.scriptExecutionContext()->globalObject();
+        auto* globalObject = protect(channel.scriptExecutionContext())->globalObject();
         if (!globalObject)
             return;
 
@@ -273,7 +268,7 @@ ScriptExecutionContext* BroadcastChannel::scriptExecutionContext() const
 
 void BroadcastChannel::eventListenersDidChange()
 {
-    m_hasRelevantEventListener = hasEventListeners(eventNames().messageEvent);
+    m_hasRelevantEventListener = hasEventListeners(eventNames().messageEvent) || hasEventListeners(eventNames().messageerrorEvent);
 }
 
 bool BroadcastChannel::virtualHasPendingActivity() const

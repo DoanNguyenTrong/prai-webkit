@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019-2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2019-2026 Apple Inc. All rights reserved.
  * Copyright (C) 2025 Samuel Weinig <sam@webkit.org>
  *
  * Redistribution and use in source and binary forms, with or without
@@ -34,16 +34,17 @@
 #include "SelectorChecker.h"
 #include "StyleComputedStyle.h"
 #include "StyleForVisitedLink.h"
+#include "StyleLocalPropertyRegistry.h"
+#include "StyleRelations.h"
 #include "StyleSubstitutionContext.h"
 #include "TextFlags.h"
 #include "TreeResolutionState.h"
 #include <wtf/BitSet.h>
+#include <wtf/CheckedRef.h>
 
 namespace WebCore {
 
 class FontCascadeDescription;
-class FontSelectionValue;
-class StyleResolver;
 struct CSSRegisteredCustomProperty;
 
 namespace CSSCalc {
@@ -52,11 +53,10 @@ struct RandomCachingKey;
 
 namespace Style {
 
+class BuilderStatePropertyScope;
 class BuilderState;
 class Builder;
-class CustomPropertyRegistry;
 class Image;
-class LocalPropertyRegistry;
 class Scope;
 struct Color;
 struct FontFamilies;
@@ -78,8 +78,6 @@ struct Zoom;
 
 enum class PositionTryFallbackTactic : uint8_t;
 
-void maybeUpdateFontForLetterSpacingOrWordSpacing(BuilderState&, CSSValue&);
-
 enum class ApplyValueType : uint8_t { Value, Initial, Inherit };
 
 struct BuilderPositionTryFallback {
@@ -94,8 +92,11 @@ struct RegisteredSubstitutionAttribute {
 
 struct BuilderContext {
     const Ref<const Document> document;
-    const Style::ComputedStyle* parentStyle { };
-    const Style::ComputedStyle* rootElementStyle { };
+    CheckedPtr<const Style::ComputedStyle> parentStyle { };
+    // For highlight pseudo-elements: the corresponding highlight pseudo-element style of the
+    // originating element's parent, if any. https://drafts.csswg.org/css-pseudo-4/#highlight-cascade
+    CheckedPtr<const Style::ComputedStyle> parentHighlightStyle { };
+    CheckedPtr<const Style::ComputedStyle> rootElementStyle { };
     RefPtr<const Element> element { };
     CheckedPtr<TreeResolutionState> treeResolutionState { };
     std::optional<BuilderPositionTryFallback> positionTryFallback { };
@@ -117,24 +118,33 @@ public:
         return makeUniqueRefWithoutRefCountedCheck<BuilderState>(style, WTF::move(builderContext));
     }
 
-    ComputedStyle& style() { return m_style; }
-    const ComputedStyle& style() const { return m_style; }
+    ComputedStyle& style() LIFETIME_BOUND { return m_style; }
+    const ComputedStyle& style() const LIFETIME_BOUND { return m_style; }
 
-    Style::ComputedStyle& renderStyle() LIFETIME_BOUND { return m_style; }
-    const Style::ComputedStyle& renderStyle() const LIFETIME_BOUND { return m_style; }
+    // Dereference get() rather than the CheckedPtr to avoid the RELEASE_ASSERT in CheckedPtr::operator*.
+    // Callers expect a parent style; use parentStyleIfExists() if there may be none.
+    const ComputedStyle& parentStyle() const LIFETIME_BOUND { return *m_context.parentStyle.get(); }
+    const ComputedStyle* parentStyleIfExists() const LIFETIME_BOUND { return m_context.parentStyle.get(); }
 
-    const ComputedStyle& parentStyle() const { return *m_context.parentStyle; }
-    const Style::ComputedStyle& parentRenderStyle() const LIFETIME_BOUND { return *m_context.parentStyle; }
+    // The highlight pseudo-element style this one inherits from. Null for the highlight
+    // pseudo-element of the root element, and for anything that isn't a highlight pseudo-element.
+    // https://drafts.csswg.org/css-pseudo-4/#highlight-cascade
+    const ComputedStyle* parentHighlightStyle() const LIFETIME_BOUND { return m_context.parentHighlightStyle.get(); }
+
+    // True for any highlight pseudo-element style, including one with nothing to inherit from.
+    inline bool isBuildingHighlightStyle() const;
 
     Builder* callingContextBuilder() const { return m_context.callingContextBuilder; }
 
-    const ComputedStyle* rootElementStyle() const { return m_context.rootElementStyle; }
-    const Style::ComputedStyle* rootElementRenderStyle() const LIFETIME_BOUND { return m_context.rootElementStyle; }
+    const Style::ComputedStyle* rootElementStyle() const LIFETIME_BOUND { return m_context.rootElementStyle.get(); }
 
     const Document& document() const { return m_context.document; }
     const Element* element() const { return m_context.element.get(); }
 
     const CSSRegisteredCustomProperty* registeredProperty(const AtomString&) const;
+
+    // The registrations of the custom function being evaluated, if any. These shadow the document's.
+    const LocalPropertyRegistry* localPropertyRegistry() const { return m_context.localPropertyRegistry; }
 
     inline void setZoom(Zoom);
     inline void setUsedZoom(float);
@@ -144,16 +154,18 @@ public:
     bool fontDirty() const { return m_fontDirty; }
     void setFontDirty() { m_fontDirty = true; }
 
+    void updateFont();
+
     inline const FontCascadeDescription& fontDescription() LIFETIME_BOUND;
     inline const FontCascadeDescription& parentFontDescription() LIFETIME_BOUND;
 
     bool applyPropertyToRegularStyle() const { return m_linkMatch != SelectorChecker::MatchVisited; }
     bool applyPropertyToVisitedLinkStyle() const { return m_linkMatch != SelectorChecker::MatchLink; }
 
-    float NODELETE zoomWithTextZoomFactor();
+    NODELETE float zoomWithTextZoomFactor();
 
-    bool NODELETE useSVGZoomRules() const;
-    bool NODELETE useSVGZoomRulesForLength() const;
+    NODELETE bool useSVGZoomRules() const;
+    NODELETE bool useSVGZoomRulesForLength() const;
 
     // Defaults to Element when called outside property cascade application (e.g. attr() resolution
     // during container-query evaluation), where there is no current property in flight.
@@ -172,32 +184,51 @@ public:
     void setIsBuildingKeyframeStyle() { m_isBuildingKeyframeStyle = true; }
     bool hasRevertRuleOrLayerInKeyframeStyle() const { return m_hasRevertRuleOrLayerInKeyframeStyle; }
 
+    void setIsResolvingContainerQueries() { m_isResolvingContainerQueries = true; }
+    bool isResolvingContainerQueries() const { return m_isResolvingContainerQueries; }
+
     bool isAuthorOrigin() const
     {
-        return m_currentProperty && m_currentProperty->origin == PropertyCascade::Origin::Author;
+        return m_currentProperty && (m_currentProperty->origin == PropertyCascade::Origin::Author || m_currentProperty->origin == PropertyCascade::Origin::Quirk);
     }
 
-    CSSPropertyID NODELETE cssPropertyID() const;
+    NODELETE CSSPropertyID cssPropertyID() const;
+    AtomString customPropertyName() const;
 
-    bool NODELETE isCurrentPropertyInvalidAtComputedValueTime() const;
-    void NODELETE setCurrentPropertyInvalidAtComputedValueTime();
+    NODELETE bool isCurrentPropertyInvalidAtComputedValueTime() const;
+    NODELETE void setCurrentPropertyInvalidAtComputedValueTime();
 
-    void NODELETE setUsesViewportUnits();
-    void NODELETE setIsContainerDependent();
+    void setUsesViewportUnits() { m_elementResolutionFlags.add(ElementResolutionFlag::UsesViewportUnits); }
+    bool usesViewportUnits() const { return m_elementResolutionFlags.contains(ElementResolutionFlag::UsesViewportUnits); }
+
+    void setHasExplicitlyInheritedProperties() { m_elementResolutionFlags.add(ElementResolutionFlag::HasExplicitlyInheritedProperties); }
+    bool hasExplicitlyInheritedProperties() const { return m_elementResolutionFlags.contains(ElementResolutionFlag::HasExplicitlyInheritedProperties); }
+
+    void setDisallowsFastPathInheritance() { m_elementResolutionFlags.add(ElementResolutionFlag::DisallowsFastPathInheritance); }
+    OptionSet<ElementResolutionFlag> elementResolutionFlags() const { return m_elementResolutionFlags; }
+
+    void setDependsOnContainer() { m_dependsOnContainer = true; }
+    bool dependsOnContainer() const { return m_dependsOnContainer; }
+    void setUsesAttrFunction() { m_usesAttrFunction = true; }
+    bool usesAttrFunction() const { return m_usesAttrFunction; }
 
     double lookupCSSRandomBaseValue(const CSSCalc::RandomCachingKey&, std::optional<CSS::Keyword::ElementScoped>) const;
 
     // Accessors for sibling information used by the sibling-count() and sibling-index() CSS functions.
-    unsigned NODELETE siblingCount();
-    unsigned NODELETE siblingIndex();
+    NODELETE unsigned siblingCount();
+    NODELETE unsigned siblingIndex();
+    bool usesTreeCountingFunctions() const { return m_usesTreeCountingFunctions; }
 
     AnchorPositionedStates* anchorPositionedStates() LIFETIME_BOUND { return m_context.treeResolutionState ? &m_context.treeResolutionState->anchorPositionedStates : nullptr; }
     const std::optional<BuilderPositionTryFallback>& positionTryFallback() const LIFETIME_BOUND { return m_context.positionTryFallback; }
 
+    WebCore::Color bodyTextColor() const { return m_context.treeResolutionState ? m_context.treeResolutionState->bodyTextColor : WebCore::Color::black; }
+    WebCore::Color bodyTextRenderingColor() const { return m_context.treeResolutionState ? m_context.treeResolutionState->bodyTextRenderingColor : WebCore::Color::black; }
+
     // FIXME: Copying a FontCascadeDescription is really inefficient. Migrate all callers to
     // setFontDescriptionXXX() variants below, then remove these functions.
     inline void setFontDescription(FontCascadeDescription&&);
-    void setFontSize(FontCascadeDescription&, float size);
+    NODELETE void setFontSize(FontCascadeDescription&, float size);
 
     void setFontDescriptionKeywordSizeFromIdentifier(CSSValueID);
     void setFontDescriptionIsAbsoluteSize(bool);
@@ -213,7 +244,7 @@ public:
     void setFontDescriptionFontSynthesisWeight(FontSynthesisLonghandValue);
     void setFontDescriptionKerning(Kerning);
     void setFontDescriptionOpticalSizing(FontOpticalSizing);
-    void setFontDescriptionSpecifiedLocale(WebkitLocale&&);
+    void setFontDescriptionLocale(WebkitLocale&&);
     void setFontDescriptionTextAutospace(TextAutospace);
     void setFontDescriptionTextRenderingMode(TextRenderingMode);
     void setFontDescriptionTextSpacingTrim(TextSpacingTrim);
@@ -241,31 +272,33 @@ public:
     void setFontDescriptionVariantNumericOrdinal(FontVariantNumericOrdinal);
     void setFontDescriptionVariantNumericSlashedZero(FontVariantNumericSlashedZero);
 
-    void disableNativeAppearanceIfNeeded(CSSPropertyID, PropertyCascade::Origin);
+    void didApplyAuthorProperty(CSSPropertyID);
 
 private:
-    // See the comment in maybeUpdateFontForLetterSpacingOrWordSpacing() about why this needs to be a friend.
-    friend void maybeUpdateFontForLetterSpacingOrWordSpacing(BuilderState&, CSSValue&);
+    friend class BuilderStatePropertyScope;
     friend class Builder;
     friend class SubstitutionResolver;
 
     BuilderState(ComputedStyle&, BuilderContext&&);
 
-    void NODELETE adjustStyleForInterCharacterRuby();
+    NODELETE void adjustStyleForInterCharacterRuby();
+    NODELETE void setUsesTreeCountingFunctions();
 
-    void updateFont();
-#if ENABLE(TEXT_AUTOSIZING)
     void updateFontForTextSizeAdjust();
-#endif
     void updateFontForZoomChange();
-    void updateFontForGenericFamilyChange();
     void updateFontForOrientationChange();
     void updateFontForSizeChange();
 
-    Style::ComputedStyle& m_style;
+    static void setCurrentProperty(const PropertyCascade::Property*& currentProperty, CSSToLengthConversionData& cssToLengthConversionData, const PropertyCascade::Property* property)
+    {
+        currentProperty = property;
+        cssToLengthConversionData.m_property = property ? property->id : CSSPropertyID::Invalid;
+    }
+
+    const CheckedRef<Style::ComputedStyle> m_style;
     BuilderContext m_context;
 
-    const CSSToLengthConversionData m_cssToLengthConversionData;
+    CSSToLengthConversionData m_cssToLengthConversionData;
 
     HashSet<AtomString> m_appliedCustomProperties;
     GuardedSubstitutionContexts m_guardedSubstitutionContexts;
@@ -273,15 +306,43 @@ private:
     WTF::BitSet<cssPropertyIDEnumValueCount> m_invalidAtComputedValueTimeProperties;
 
     const PropertyCascade::Property* m_currentProperty { nullptr };
-    SelectorChecker::LinkMatchMask m_linkMatch { };
     const PropertyCascade* m_currentRollbackCascade { nullptr };
-
-    bool m_fontDirty { false };
     Vector<RegisteredSubstitutionAttribute> m_registeredSubstitutionAttributes;
 
+    SelectorChecker::LinkMatchMask m_linkMatch { };
+    bool m_fontDirty { false };
     bool m_isBuildingKeyframeStyle { false };
     bool m_hasRevertRuleOrLayerInKeyframeStyle { false };
+    OptionSet<ElementResolutionFlag> m_elementResolutionFlags;
+    bool m_usesTreeCountingFunctions { false };
+    bool m_dependsOnContainer { false };
+    bool m_usesAttrFunction { false };
+    bool m_isResolvingContainerQueries { false };
+};
+
+class BuilderStatePropertyScope {
+public:
+    BuilderStatePropertyScope(BuilderState& state, const PropertyCascade::Property* newProperty)
+        : m_currentProperty { state.m_currentProperty }
+        , m_cssToLengthConversionData { state.m_cssToLengthConversionData }
+        , m_propertyToRestore { state.m_currentProperty }
+    {
+        BuilderState::setCurrentProperty(m_currentProperty, m_cssToLengthConversionData, newProperty);
+    }
+
+    ~BuilderStatePropertyScope()
+    {
+        BuilderState::setCurrentProperty(m_currentProperty, m_cssToLengthConversionData, m_propertyToRestore);
+    }
+
+private:
+    const PropertyCascade::Property*& m_currentProperty;
+    CSSToLengthConversionData& m_cssToLengthConversionData;
+    const PropertyCascade::Property* m_propertyToRestore;
 };
 
 } // namespace Style
 } // namespace WebCore
+
+// Makes Builder a complete type wherever BuilderContext::callingContextBuilder is visible.
+#include "StyleBuilder.h"

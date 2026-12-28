@@ -30,6 +30,7 @@
 #include <WebCore/ContentSecurityPolicyResponseHeaders.h>
 #include <WebCore/CrossOriginEmbedderPolicy.h>
 #include <WebCore/FetchOptions.h>
+#include <WebCore/IPAddressSpace.h>
 #include <WebCore/ServiceWorkerJobData.h>
 #include <wtf/CheckedPtr.h>
 #include <wtf/CompletionHandler.h>
@@ -86,9 +87,10 @@ private:
     String m_referrerPolicy;
     WebCore::ContentSecurityPolicyResponseHeaders m_contentSecurityPolicy;
     WebCore::CrossOriginEmbedderPolicy m_crossOriginEmbedderPolicy;
+    WebCore::IPAddressSpace m_ipAddressSpace { WebCore::IPAddressSpace::Public };
 
-    std::unique_ptr<NetworkCache::Entry> m_cacheEntry;
-    RefPtr<WebCore::TextResourceDecoder> m_decoder;
+    const std::unique_ptr<NetworkCache::Entry> m_cacheEntry;
+    const RefPtr<WebCore::TextResourceDecoder> m_decoder;
     StringBuilder m_script;
     WebCore::CertificateInfo m_certificateInfo;
 };

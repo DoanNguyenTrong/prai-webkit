@@ -11,7 +11,7 @@ canvas.addEventListener("webglcontextcreationerror", () => {
     contextFromListener = canvas.getContext("webgl");
 });
 
-const gl = canvas.getContext("webgl", { failContextCreationForTesting: "FailPlatformContextCreation" });
+const gl = canvas.getContext("webgl", { failContextCreationForTesting: "IPCBufferOOM" });
 
 if (window.GCController)
     GCController.collect();

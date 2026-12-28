@@ -27,7 +27,6 @@
 #include "FontPlatformData.h"
 
 #include "FontCache.h"
-#include "FontCascadeInlines.h"
 #include "FontCustomPlatformData.h"
 #include "FontRenderOptions.h"
 #include "FontVariationsSkia.h"
@@ -47,8 +46,8 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 
 namespace WebCore {
 
-FontPlatformData::FontPlatformData(sk_sp<SkTypeface>&& typeface, float size, bool syntheticBold, bool syntheticOblique, FontOrientation orientation, FontWidthVariant widthVariant, TextRenderingMode textRenderingMode, Vector<hb_feature_t>&& features, const FontCustomPlatformData* customPlatformData)
-    : FontPlatformData(WTF::move(typeface), FontMetadata { size, orientation, widthVariant, textRenderingMode, syntheticBold, syntheticOblique }, WTF::move(features), customPlatformData)
+FontPlatformData::FontPlatformData(sk_sp<SkTypeface>&& typeface, float size, bool syntheticBold, bool syntheticOblique, FontOrientation orientation, FontWidthVariant widthVariant, Vector<hb_feature_t>&& features, const FontMetricsOverrides& metricsOverrides, const FontCustomPlatformData* customPlatformData)
+    : FontPlatformData(WTF::move(typeface), FontMetadata { size, orientation, widthVariant, syntheticBold, syntheticOblique, metricsOverrides }, WTF::move(features), customPlatformData)
 {
 }
 
@@ -77,6 +76,12 @@ FontPlatformData::~FontPlatformData()
         // Clear sk_sp<SkTypeface> objects from cache if refcount is 1.
         m_customPlatformData->clearUnusedVariationTypefacesCacheEntries();
     }
+}
+
+void FontPlatformData::releaseNoncriticalMemory() const
+{
+    if (m_customPlatformData)
+        m_customPlatformData->clearVariationTypefacesCache();
 }
 
 bool FontPlatformData::skiaTypefaceHasAnySupportedColorTable(const SkTypeface& typeface)
@@ -136,12 +141,14 @@ void FontPlatformData::platformDataInit()
     m_font.setSkewX(m_metadata.isSyntheticOblique ? -SK_Scalar1 / 4 : 0);
 
     bool useSubpixelPositioning = FontRenderOptions::singleton().useSubpixelPositioning();
+    // Rounding the widths to whole pixels would make the glyphs of a tiny font empty.
+    bool isTiny = m_font.getSize() < tinyFontSize;
 
     m_font.setEdging(FontRenderOptions::singleton().antialias());
-    if (m_font.getEdging() == SkFont::Edging::kAlias) {
+    if (m_font.getEdging() == SkFont::Edging::kAlias && !isTiny) {
         // Force full hinting when antialiasing is disabled like Cairo does.
         m_font.setHinting(SkFontHinting::kFull);
-    } else if (useSubpixelPositioning) {
+    } else if (useSubpixelPositioning || isTiny) {
         // Disable hinting when subpixel positioning is enabled.
         m_font.setHinting(SkFontHinting::kNone);
     } else
@@ -149,7 +156,7 @@ void FontPlatformData::platformDataInit()
 
     // Force subpixel positioning when not running tests and full hinting was not requested.
     bool forceSubpixel = !FontRenderOptions::singleton().isHintingDisabledForTesting() && m_font.getHinting() != SkFontHinting::kFull;
-    m_font.setSubpixel(forceSubpixel || useSubpixelPositioning);
+    m_font.setSubpixel(forceSubpixel || useSubpixelPositioning || isTiny);
 
     m_font.setLinearMetrics(m_font.getHinting() == SkFontHinting::kNone && m_font.isSubpixel());
 
@@ -193,7 +200,7 @@ bool FontPlatformData::isFixedPitch() const
 unsigned FontPlatformData::hash() const
 {
     // FIXME: do we need to consider m_features for the hash?
-    return computeHash(m_font.getTypeface()->uniqueID(), m_isHashTableDeletedValue, m_metadata.widthVariant, m_metadata.textRenderingMode, m_metadata.orientation, m_metadata.isSyntheticBold, m_metadata.isSyntheticOblique);
+    return computeHash(m_font.getTypeface()->uniqueID(), m_isHashTableDeletedValue, m_metadata.widthVariant, m_metadata.orientation, m_metadata.isSyntheticBold, m_metadata.isSyntheticOblique, m_metadata.metricsOverrides);
 }
 
 bool FontPlatformData::platformIsEqual(const FontPlatformData& other) const
@@ -239,24 +246,41 @@ RefPtr<SharedBuffer> FontPlatformData::openTypeTable(uint32_t table) const
     return SharedBuffer::create(WTF::move(data));
 }
 
-FontPlatformData FontPlatformData::create(const Attributes& data, const FontCustomPlatformData* custom)
+FontPlatformData FontPlatformData::create(const Attributes& data, FontCustomPlatformData* custom)
 {
     Vector<hb_feature_t> features = data.m_features;
     if (custom) {
-        sk_sp<SkTypeface> typeface = custom->m_typeface;
+        sk_sp<SkTypeface> typeface = data.m_variations.isEmpty() ? custom->m_typeface : custom->retrieveOrAddCachedTypeface(data.m_variations);
         return { WTF::move(typeface), data.m_metadata, WTF::move(features), custom };
     }
-    sk_sp<SkTypeface> typeface = FontCache::forCurrentThread().fontManager().matchFamilyStyle(data.m_familyName.c_str(), data.m_style);
+    sk_sp<SkTypeface> typeface = FontCache::forCurrentThread().matchFamilyStyle(AtomString::fromUTF8(data.m_familyName.c_str()), data.m_style);
     return { WTF::move(typeface), data.m_metadata, WTF::move(features) };
+}
+
+bool FontPlatformData::hasBoldTrait() const
+{
+    return skFont().getTypeface()->fontStyle().weight() >= SkFontStyle::kBold_Weight;
+}
+
+bool FontPlatformData::hasItalicTrait() const
+{
+    return skFont().getTypeface()->fontStyle().slant() != SkFontStyle::kUpright_Slant;
 }
 
 FontPlatformData::Attributes FontPlatformData::attributes() const
 {
+    auto& typeface = *skFont().getTypeface();
     SkString familyName;
-    skFont().getTypeface()->getFamilyName(&familyName);
-    SkFontStyle style = skFont().getTypeface()->fontStyle();
+    typeface.getFamilyName(&familyName);
+    SkFontStyle style = typeface.fontStyle();
     Vector<hb_feature_t> features = m_features;
-    return { m_metadata, familyName, style, WTF::move(features) };
+    Vector<SkFontArguments::VariationPosition::Coordinate> variations;
+    if (int axisCount = m_customPlatformData ? typeface.getVariationDesignPosition({ }) : 0; axisCount > 0) {
+        Vector<SkFontArguments::VariationPosition::Coordinate> axisValues(axisCount);
+        if (typeface.getVariationDesignPosition(axisValues.mutableSpan()) > 0)
+            variations = WTF::move(axisValues);
+    }
+    return { m_metadata, familyName, style, WTF::move(features), WTF::move(variations) };
 }
 
 hb_font_t* FontPlatformData::hbFont() const
@@ -289,7 +313,7 @@ Vector<FontPlatformData::FontVariationAxis> FontPlatformData::variationAxes(Shou
 
     return WTF::map(defaultFontVariationValues(*typeface), [](auto&& entry) {
         auto& [tag, values] = entry;
-        return FontPlatformData::FontVariationAxis { values.axisName, String(tag), values.defaultValue, values.minimumValue, values.maximumValue };
+        return FontPlatformData::FontVariationAxis { values.axisName, String::fromLatin1(tag), values.defaultValue, values.minimumValue, values.maximumValue };
     });
 }
 

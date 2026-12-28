@@ -41,9 +41,10 @@
 #include <wtf/HexNumber.h>
 #include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
+#include <wtf/text/AtomStringHash.h>
 #include <wtf/text/MakeString.h>
 
-namespace JSC { namespace Wasm {
+namespace JSC::Wasm {
 
 auto SectionParser::parseType() -> PartialResult
 {
@@ -70,29 +71,29 @@ auto SectionParser::parseType() -> PartialResult
         // When GC is enabled, recursive references can show up in any of these cases.
         SetForScope<RecursionGroupInformation> recursionGroupInfo(m_typeSection.recursionGroupInformation, RecursionGroupInformation { true, m_info->typeCount(), m_info->typeCount() + 1 });
 
-        switch (static_cast<TypeKind>(typeKind)) {
-        case TypeKind::Func: {
+        switch (static_cast<DefinedTypeKind>(typeKind)) {
+        case DefinedTypeKind::Func: {
             WASM_FAIL_IF_HELPER_FAILS(parseFunctionType(i, signature));
             break;
         }
-        case TypeKind::Struct: {
+        case DefinedTypeKind::Struct: {
             WASM_FAIL_IF_HELPER_FAILS(parseStructType(i, signature));
             break;
         }
-        case TypeKind::Array: {
+        case DefinedTypeKind::Array: {
             WASM_FAIL_IF_HELPER_FAILS(parseArrayType(i, signature));
             break;
         }
-        case TypeKind::Rec: {
+        case DefinedTypeKind::Rec: {
             WASM_FAIL_IF_HELPER_FAILS(parseRecursionGroup(i));
             ++recursionGroupCount;
             WASM_PARSER_FAIL_IF(recursionGroupCount > maxNumberOfRecursionGroups, "number of recursion groups exceeded the limit of "_s, maxNumberOfRecursionGroups);
             continue; // RecursionGroup parsing is done inside parseRecursionGroup.
         }
-        case TypeKind::Sub:
-        case TypeKind::Subfinal: {
+        case DefinedTypeKind::Sub:
+        case DefinedTypeKind::Subfinal: {
             Vector<TypeIndex> noRecursionGroup;
-            WASM_FAIL_IF_HELPER_FAILS(parseSubtype(i, signature, noRecursionGroup, static_cast<TypeKind>(typeKind) == TypeKind::Subfinal));
+            WASM_FAIL_IF_HELPER_FAILS(parseSubtype(i, signature, noRecursionGroup, static_cast<DefinedTypeKind>(typeKind) == DefinedTypeKind::Subfinal));
             break;
         }
         default:
@@ -157,8 +158,8 @@ auto SectionParser::parseImport() -> PartialResult
     for (uint32_t importNumber = 0; importNumber < importCount; ++importNumber) {
         uint32_t moduleLen;
         uint32_t fieldLen;
-        Name moduleString;
-        Name fieldString;
+        String moduleString;
+        String fieldString;
         ExternalKind kind;
         unsigned kindIndex { 0 };
 
@@ -225,7 +226,7 @@ auto SectionParser::parseImport() -> PartialResult
         }
         }
 
-        m_info->imports.append({ WTF::move(moduleString), WTF::move(fieldString), kind, kindIndex });
+        m_info->imports.append({ AtomString { WTF::move(moduleString) }, AtomString { WTF::move(fieldString) }, kind, kindIndex });
     }
 
     m_info->firstInternalGlobal = m_info->globals.size();
@@ -254,13 +255,13 @@ auto SectionParser::parseFunction() -> PartialResult
         size_t start = 0;
         size_t end = 0;
         m_info->internalFunctionTypeSignatureIndices.append(index);
-        m_info->functions.append({ start, end, Vector<uint8_t>() });
+        m_info->functions.append({ start, end, { }, { } });
     }
 
     return { };
 }
 
-static bool NODELETE limitsFlagIsValid(uint8_t flags)
+NODELETE static bool limitsFlagIsValid(uint8_t flags)
 {
     constexpr uint8_t invalidFlagsMask = ~0x07;
     const uint8_t hasInvalidFlags = flags & invalidFlagsMask;
@@ -344,7 +345,6 @@ auto SectionParser::parseTableHelper(bool isImport) -> PartialResult
     ASSERT(!isShared);
     if (!limits) [[unlikely]]
         return makeUnexpected(WTF::move(limits.error()));
-    WASM_PARSER_FAIL_IF(initial > maxTableEntries, "Table's initial page count of "_s, initial, " is too big, maximum "_s, maxTableEntries);
 
     ASSERT(!maximum || *maximum >= initial);
 
@@ -354,7 +354,7 @@ auto SectionParser::parseTableHelper(bool isImport) -> PartialResult
         bool isExtendedConstantExpression;
         v128_t unusedVector { };
         WASM_FAIL_IF_HELPER_FAILS(parseInitExpr(initOpcode, isExtendedConstantExpression, initialBitsOrImportNumber, unusedVector, type, typeForInitOpcode));
-        WASM_PARSER_FAIL_IF(!isSubtype(typeForInitOpcode, type), "Table init_expr opcode of type "_s, typeForInitOpcode.kind, " doesn't match table's type "_s, type.kind);
+        WASM_PARSER_FAIL_IF(!isSubtype(typeForInitOpcode, type), "Table init_expr opcode of type "_s, typeForInitOpcode.kind(), " doesn't match table's type "_s, type.kind());
 
         if (isExtendedConstantExpression)
             tableInitType = TableInformation::FromExtendedExpression;
@@ -409,17 +409,14 @@ auto SectionParser::parseMemoryHelper(bool isImport) -> PartialResult
         if (!limits) [[unlikely]]
             return makeUnexpected(WTF::move(limits.error()));
         ASSERT(!maximum || *maximum >= initial);
-        WASM_PARSER_FAIL_IF(!PageCount::isValid(initial), "Memory's initial page count of "_s, initial, " is invalid"_s);
 
-        // FIXME(wasm-memory64): for now IPInt checks m_cachedIsMemory64 (flag if memory 0 is 64-bit)
-        // no matter which memory is being accessed
-        if (isMemory64)
-            WASM_PARSER_FAIL_IF(m_info->memoryCount(), "if using memory64 then multiple memories are illegal for now");
+        const uint64_t maxDeclarablePageCount = maxDeclarablePages(AddressType { isMemory64 });
+        WASM_PARSER_FAIL_IF(initial > maxDeclarablePageCount, "Memory's initial page count of "_s, initial, " is invalid"_s);
 
         initialPageCount = PageCount(initial);
 
         if (maximum) {
-            WASM_PARSER_FAIL_IF(!PageCount::isValid(*maximum), "Memory's maximum page count of "_s, *maximum, " is invalid"_s);
+            WASM_PARSER_FAIL_IF(*maximum > maxDeclarablePageCount, "Memory's maximum page count of "_s, *maximum, " is invalid"_s);
             maximumPageCount = PageCount(*maximum);
         }
     }
@@ -485,7 +482,7 @@ auto SectionParser::parseGlobal() -> PartialResult
             global.initializationType = GlobalInformation::FromRefFunc;
         else
             global.initializationType = GlobalInformation::FromExpression;
-        WASM_PARSER_FAIL_IF(!isSubtype(typeForInitOpcode, global.type), "Global init_expr opcode of type "_s, typeForInitOpcode.kind, " doesn't match global's type "_s, global.type.kind);
+        WASM_PARSER_FAIL_IF(!isSubtype(typeForInitOpcode, global.type), "Global init_expr opcode of type "_s, typeForInitOpcode.kind(), " doesn't match global's type "_s, global.type.kind());
 
         if (initOpcode == RefFunc) {
             ASSERT(global.initializationType != GlobalInformation::FromVector);
@@ -506,24 +503,24 @@ auto SectionParser::parseExport() -> PartialResult
     RELEASE_ASSERT(!m_info->exports.capacity());
     WASM_ALLOCATOR_FAIL_IF(!m_info->exports.tryReserveInitialCapacity(exportCount), "can't allocate enough memory for "_s, exportCount, " exports"_s);
 
-    UncheckedKeyHashSet<String> exportNames;
+    HashSet<AtomString> exportNames;
     for (uint32_t exportNumber = 0; exportNumber < exportCount; ++exportNumber) {
         uint32_t fieldLen;
-        Name fieldString;
+        String fieldString;
         ExternalKind kind;
         unsigned kindIndex;
 
         WASM_PARSER_FAIL_IF(!parseVarUInt32(fieldLen), "can't get "_s, exportNumber, "th Export's field name length"_s);
         WASM_ALLOCATOR_FAIL_IF(!consumeUTF8String(fieldString, fieldLen), "can't get "_s, exportNumber, "th Export's field name of length "_s, fieldLen);
-        String fieldName = WTF::makeString(fieldString);
-        WASM_PARSER_FAIL_IF(exportNames.contains(fieldName), "duplicate export: '"_s, fieldString, "'"_s);
+        AtomString fieldName { WTF::move(fieldString) };
+        WASM_PARSER_FAIL_IF(exportNames.contains(fieldName), "duplicate export: '"_s, fieldName, "'"_s);
         exportNames.add(fieldName);
 
-        WASM_PARSER_FAIL_IF(!parseExternalKind(kind), "can't get "_s, exportNumber, "th Export's kind, named '"_s, fieldString, "'"_s);
-        WASM_PARSER_FAIL_IF(!parseVarUInt32(kindIndex), "can't get "_s, exportNumber, "th Export's kind index, named '"_s, fieldString, "'"_s);
+        WASM_PARSER_FAIL_IF(!parseExternalKind(kind), "can't get "_s, exportNumber, "th Export's kind, named '"_s, fieldName, "'"_s);
+        WASM_PARSER_FAIL_IF(!parseVarUInt32(kindIndex), "can't get "_s, exportNumber, "th Export's kind index, named '"_s, fieldName, "'"_s);
         switch (kind) {
         case ExternalKind::Function: {
-            WASM_PARSER_FAIL_IF(kindIndex >= m_info->functionIndexSpaceSize(), exportNumber, "th Export has invalid function number "_s, kindIndex, " it exceeds the function index space "_s, m_info->functionIndexSpaceSize(), ", named '"_s, fieldString, "'"_s);
+            WASM_PARSER_FAIL_IF(kindIndex >= m_info->functionIndexSpaceSize(), exportNumber, "th Export has invalid function number "_s, kindIndex, " it exceeds the function index space "_s, m_info->functionIndexSpaceSize(), ", named '"_s, fieldName, "'"_s);
             m_info->addDeclaredFunction(FunctionSpaceIndex(kindIndex));
             break;
         }
@@ -536,7 +533,7 @@ auto SectionParser::parseExport() -> PartialResult
             break;
         }
         case ExternalKind::Global: {
-            WASM_PARSER_FAIL_IF(kindIndex >= m_info->globals.size(), exportNumber, "th Export has invalid global number "_s, kindIndex, " it exceeds the globals count "_s, m_info->globals.size(), ", named '"_s, fieldString, "'"_s);
+            WASM_PARSER_FAIL_IF(kindIndex >= m_info->globals.size(), exportNumber, "th Export has invalid global number "_s, kindIndex, " it exceeds the globals count "_s, m_info->globals.size(), ", named '"_s, fieldName, "'"_s);
             // Only mutable globals need floating bindings.
             GlobalInformation& global = m_info->globals[kindIndex];
             if (global.mutability == Mutability::Mutable)
@@ -544,13 +541,13 @@ auto SectionParser::parseExport() -> PartialResult
             break;
         }
         case ExternalKind::Exception: {
-            WASM_PARSER_FAIL_IF(kindIndex >= m_info->exceptionIndexSpaceSize(), exportNumber, "th Export has invalid exception number "_s, kindIndex, " it exceeds the exception index space "_s, m_info->exceptionIndexSpaceSize(), ", named '"_s, fieldString, "'"_s);
+            WASM_PARSER_FAIL_IF(kindIndex >= m_info->exceptionIndexSpaceSize(), exportNumber, "th Export has invalid exception number "_s, kindIndex, " it exceeds the exception index space "_s, m_info->exceptionIndexSpaceSize(), ", named '"_s, fieldName, "'"_s);
             m_info->addDeclaredException(kindIndex);
             break;
         }
         }
 
-        m_info->exports.append({ WTF::move(fieldString), kind, kindIndex });
+        m_info->exports.append({ WTF::move(fieldName), kind, kindIndex });
     }
 
     return { };
@@ -829,7 +826,7 @@ auto SectionParser::parseInitExpr(uint8_t& opcode, bool& isExtendedConstantExpre
             TypeIndex typeIndex = m_info->rtt(ModuleInformation::typeSignatureIndexFromHeapType(heapType)).asTypeIndex();
             typeOfNull = Type { TypeKind::RefNull, typeIndex };
         } else
-            typeOfNull = Type { TypeKind::RefNull, static_cast<TypeIndex>(heapType) };
+            typeOfNull = Type { TypeKind::RefNull, typeIndexFromTypeKind(static_cast<TypeKind>(heapType)) };
         resultType = typeOfNull;
         bitsOrImportNumber = JSValue::encode(jsNull());
         break;
@@ -868,10 +865,13 @@ auto SectionParser::parseInitExpr(uint8_t& opcode, bool& isExtendedConstantExpre
     // If an End doesn't appear, we have to assume it's an extended constant expression
     // and use the full Wasm expression parser to validate.
     size_t initExprOffset;
+    uint32_t maxStackHeight = 0;
     const size_t offsetOfExprInSource = initialOffset + m_offsetInSource;
-    WASM_FAIL_IF_HELPER_FAILS(parseExtendedConstExpr(source().subspan(initialOffset), offsetOfExprInSource, initExprOffset, m_info, expectedType));
+    WASM_FAIL_IF_HELPER_FAILS(parseExtendedConstExpr(source().subspan(initialOffset), offsetOfExprInSource, initExprOffset, maxStackHeight, m_info, expectedType));
     m_offset += (initExprOffset - (m_offset - initialOffset));
-    WASM_PARSER_FAIL_IF(!m_info->constantExpressions.tryConstructAndAppend(std::make_pair(source().subspan(initialOffset, initExprOffset), offsetOfExprInSource)), "could not allocate memory for init expr"_s);
+    auto exprBytes = BorrowedOrOwnedBytes::tryCreate(source().subspan(initialOffset, initExprOffset), m_payloadLifetime);
+    WASM_ALLOCATOR_FAIL_IF(!exprBytes, "could not allocate memory for init expr"_s);
+    WASM_PARSER_FAIL_IF(!m_info->constantExpressions.tryConstructAndAppend(ModuleInformation::ConstantExpression { WTF::move(*exprBytes), offsetOfExprInSource, maxStackHeight }), "could not allocate memory for init expr"_s);
     bitsOrImportNumber = m_info->constantExpressions.size() - 1;
     isExtendedConstantExpression = true;
     resultType = expectedType;
@@ -1042,22 +1042,22 @@ auto SectionParser::parseRecursionGroup(uint32_t position) -> PartialResult
         int8_t typeKind;
         WASM_PARSER_FAIL_IF(!parseInt7(typeKind), "can't get recursion group's "_s, i, "th Type's type"_s);
         ParsedDef signature;
-        switch (static_cast<TypeKind>(typeKind)) {
-        case TypeKind::Func: {
+        switch (static_cast<DefinedTypeKind>(typeKind)) {
+        case DefinedTypeKind::Func: {
             WASM_FAIL_IF_HELPER_FAILS(parseFunctionType(i, signature));
             break;
         }
-        case TypeKind::Struct: {
+        case DefinedTypeKind::Struct: {
             WASM_FAIL_IF_HELPER_FAILS(parseStructType(i, signature));
             break;
         }
-        case TypeKind::Array: {
+        case DefinedTypeKind::Array: {
             WASM_FAIL_IF_HELPER_FAILS(parseArrayType(i, signature));
             break;
         }
-        case TypeKind::Sub:
-        case TypeKind::Subfinal: {
-            WASM_FAIL_IF_HELPER_FAILS(parseSubtype(i, signature, types, static_cast<TypeKind>(typeKind) == TypeKind::Subfinal));
+        case DefinedTypeKind::Sub:
+        case DefinedTypeKind::Subfinal: {
+            WASM_FAIL_IF_HELPER_FAILS(parseSubtype(i, signature, types, static_cast<DefinedTypeKind>(typeKind) == DefinedTypeKind::Subfinal));
             break;
         }
         default:
@@ -1089,8 +1089,7 @@ auto SectionParser::parseRecursionGroup(uint32_t position) -> PartialResult
     ASSERT(m_typeSection.recursionGroupInformation.inRecursionGroup);
     for (uint32_t i = 0; i < typeCount; ++i)
         projections.append(m_typeSection.createProjection(recursionGroup, i));
-    Vector<Ref<const RTT>> candidateRTTs;
-    candidateRTTs.reserveInitialCapacity(typeCount);
+    Vector<Ref<const RTT>> candidateRTTs(ReserveCapacityTag { }, typeCount);
     for (uint32_t i = 0; i < typeCount; ++i) {
         m_typeSection.registerCanonicalRTT(*projections[i]);
         candidateRTTs.append(Ref { *projections[i]->rtt() });
@@ -1106,6 +1105,7 @@ auto SectionParser::parseRecursionGroup(uint32_t position) -> PartialResult
         TypeIndex memberIdx = recursionGroup->type(i);
         if (memberIdx & subtypeTagBit) {
             const Subtype* subtype = untagSubtype(memberIdx);
+            WASM_PARSER_FAIL_IF(canonicalRTTs[i]->displaySizeExcludingThis() > maxSubtypeDepth, "subtype depth for recursion group's "_s, i, "th signature exceeded the limits of "_s, maxSubtypeDepth);
             WASM_FAIL_IF_HELPER_FAILS(checkSubtypeValidity(*subtype, canonicalRTTs[i].get()));
         }
     }
@@ -1212,16 +1212,16 @@ auto SectionParser::parseSubtype(uint32_t position, ParsedDef& subtype, Vector<T
     int8_t typeKind;
     WASM_PARSER_FAIL_IF(!parseInt7(typeKind), "can't get subtype's underlying Type's type"_s);
     ParsedDef underlyingType;
-    switch (static_cast<TypeKind>(typeKind)) {
-    case TypeKind::Func: {
+    switch (static_cast<DefinedTypeKind>(typeKind)) {
+    case DefinedTypeKind::Func: {
         WASM_FAIL_IF_HELPER_FAILS(parseFunctionType(position, underlyingType));
         break;
     }
-    case TypeKind::Struct: {
+    case DefinedTypeKind::Struct: {
         WASM_FAIL_IF_HELPER_FAILS(parseStructType(position, underlyingType));
         break;
     }
-    case TypeKind::Array: {
+    case DefinedTypeKind::Array: {
         WASM_FAIL_IF_HELPER_FAILS(parseArrayType(position, underlyingType));
         break;
     }
@@ -1269,11 +1269,11 @@ auto SectionParser::parseElementKind(uint8_t& resultElementKind) -> PartialResul
 
 auto SectionParser::parseIndexCountForElementSection(uint32_t& resultIndexCount, const unsigned elementNum) -> PartialResult
 {
-    static_assert(maxTableInitializationEntries < std::numeric_limits<uint32_t>::max());
+    static_assert(maxTableEntries < std::numeric_limits<uint32_t>::max());
 
     uint32_t indexCount;
     WASM_PARSER_FAIL_IF(!parseVarUInt32(indexCount), "can't get "_s, elementNum, "th index count for Element section"_s);
-    WASM_PARSER_FAIL_IF(indexCount > maxTableInitializationEntries, "Element section's "_s, elementNum, "th index count of "_s, indexCount, " is too big, maximum "_s, maxTableInitializationEntries);
+    WASM_PARSER_FAIL_IF(indexCount > maxTableEntries, "Element section's "_s, elementNum, "th index count of "_s, indexCount, " is too big, maximum "_s, maxTableEntries);
     resultIndexCount = indexCount;
 
     return { };
@@ -1290,7 +1290,7 @@ auto SectionParser::parseElementSegmentVectorOfExpressions(Type elementType, Vec
         bool isExtendedConstantExpression;
         v128_t unusedVector { };
         WASM_FAIL_IF_HELPER_FAILS(parseInitExpr(initOpcode, isExtendedConstantExpression, initialBitsOrIndex, unusedVector, elementType, typeForInitOpcode));
-        WASM_PARSER_FAIL_IF(!isSubtype(typeForInitOpcode, elementType), "Element section's "_s, elementNum, "th element's init_expr opcode of type "_s, typeForInitOpcode.kind, " doesn't match element's type "_s, elementType.kind);
+        WASM_PARSER_FAIL_IF(!isSubtype(typeForInitOpcode, elementType), "Element section's "_s, elementNum, "th element's init_expr opcode of type "_s, typeForInitOpcode.kind(), " doesn't match element's type "_s, elementType.kind());
 
         if (isExtendedConstantExpression)
             initType = Element::InitializationType::FromExtendedExpression;
@@ -1374,12 +1374,10 @@ auto SectionParser::parseData() -> PartialResult
             WASM_PARSER_FAIL_IF(!parseVarUInt32(dataByteLength), "can't get "_s, segmentNumber, "th Data segment's data byte length"_s);
             WASM_PARSER_FAIL_IF(dataByteLength > maxModuleSize, segmentNumber, "th Data segment's data byte length is too big "_s, dataByteLength, " maximum "_s, maxModuleSize);
 
-            auto segment = Segment::tryCreate(*initExpr, dataByteLength, Segment::Kind::Active);
-            WASM_PARSER_FAIL_IF(!segment, "can't allocate enough memory for "_s, segmentNumber, "th Data segment of size "_s, dataByteLength);
-
             WASM_PARSER_FAIL_IF(source().size() < dataByteLength || (source().size() - dataByteLength) < m_offset, "can't get data bytes from "_s, segmentNumber, "th Data segment"_s);
 
-            memcpySpan(segment->span(), source().subspan(m_offset, dataByteLength));
+            auto segment = Segment::tryCreate(*initExpr, source().subspan(m_offset, dataByteLength), m_payloadLifetime, Segment::Kind::Active);
+            WASM_PARSER_FAIL_IF(!segment, "can't allocate enough memory for "_s, segmentNumber, "th Data segment of size "_s, dataByteLength);
             m_offset += dataByteLength;
             m_info->data.append(WTF::move(segment));
             continue;
@@ -1391,12 +1389,10 @@ auto SectionParser::parseData() -> PartialResult
             WASM_PARSER_FAIL_IF(!parseVarUInt32(dataByteLength), "can't get "_s, segmentNumber, "th Data segment's data byte length"_s);
             WASM_PARSER_FAIL_IF(dataByteLength > maxModuleSize, segmentNumber, "th Data segment's data byte length is too big "_s, dataByteLength, " maximum "_s, maxModuleSize);
 
-            auto segment = Segment::tryCreate(std::nullopt, dataByteLength, Segment::Kind::Passive);
-            WASM_PARSER_FAIL_IF(!segment, "can't allocate enough memory for "_s, segmentNumber, "th Data segment of size "_s, dataByteLength);
-
             WASM_PARSER_FAIL_IF(source().size() < dataByteLength || (source().size() - dataByteLength) < m_offset, "can't get data bytes from "_s, segmentNumber, "th Data segment"_s);
 
-            memcpySpan(segment->span(), source().subspan(m_offset, dataByteLength));
+            auto segment = Segment::tryCreate(std::nullopt, source().subspan(m_offset, dataByteLength), m_payloadLifetime, Segment::Kind::Passive);
+            WASM_PARSER_FAIL_IF(!segment, "can't allocate enough memory for "_s, segmentNumber, "th Data segment of size "_s, dataByteLength);
             m_offset += dataByteLength;
             m_info->data.append(WTF::move(segment));
             continue;
@@ -1418,12 +1414,10 @@ auto SectionParser::parseData() -> PartialResult
             WASM_PARSER_FAIL_IF(!parseVarUInt32(dataByteLength), "can't get "_s, segmentNumber, "th Data segment's data byte length"_s);
             WASM_PARSER_FAIL_IF(dataByteLength > maxModuleSize, segmentNumber, "th Data segment's data byte length is too big "_s, dataByteLength, " maximum "_s, maxModuleSize);
 
-            auto segment = Segment::tryCreate(*initExpr, dataByteLength, Segment::Kind::Active, memoryIndex);
-            WASM_PARSER_FAIL_IF(!segment, "can't allocate enough memory for "_s, segmentNumber, "th Data segment of size "_s, dataByteLength);
-
             WASM_PARSER_FAIL_IF(source().size() < dataByteLength || (source().size() - dataByteLength) < m_offset, "can't get data bytes from "_s, segmentNumber, "th Data segment"_s);
 
-            memcpySpan(segment->span(), source().subspan(m_offset, dataByteLength));
+            auto segment = Segment::tryCreate(*initExpr, source().subspan(m_offset, dataByteLength), m_payloadLifetime, Segment::Kind::Active, memoryIndex);
+            WASM_PARSER_FAIL_IF(!segment, "can't allocate enough memory for "_s, segmentNumber, "th Data segment of size "_s, dataByteLength);
             m_offset += dataByteLength;
             m_info->data.append(WTF::move(segment));
             continue;
@@ -1449,7 +1443,7 @@ auto SectionParser::parseException() -> PartialResult
 {
     uint32_t exceptionCount;
     WASM_PARSER_FAIL_IF(!parseVarUInt32(exceptionCount), "can't get Exception section's count"_s);
-    WASM_PARSER_FAIL_IF(exceptionCount > maxExceptions, "Export section's count is too big "_s, exceptionCount, " maximum "_s, maxExceptions);
+    WASM_PARSER_FAIL_IF(exceptionCount > maxExceptions, "Exception section's count is too big "_s, exceptionCount, " maximum "_s, maxExceptions);
     RELEASE_ASSERT(!m_info->internalExceptionTypeSignatureIndices.capacity());
     WASM_ALLOCATOR_FAIL_IF(!m_info->internalExceptionTypeSignatureIndices.tryReserveInitialCapacity(exceptionCount), "can't allocate enough memory for "_s, exceptionCount, " exceptions"_s);
 
@@ -1480,23 +1474,22 @@ auto SectionParser::parseCustom() -> PartialResult
     WASM_ALLOCATOR_FAIL_IF(!consumeUTF8String(section.name, nameLen), "nameLen get "_s, customSectionNumber, "th custom section's name of length "_s, nameLen);
 
     uint32_t payloadBytes = source().size() - m_offset;
-    WASM_ALLOCATOR_FAIL_IF(!section.payload.tryReserveInitialCapacity(payloadBytes), "can't allocate enough memory for "_s, customSectionNumber, "th custom section's "_s, payloadBytes, " bytes"_s);
-
-    section.payload.grow(payloadBytes);
-    memcpySpan(section.payload.mutableSpan(), source().subspan(m_offset, payloadBytes));
+    auto payload = BorrowedOrOwnedBytes::tryCreate(source().subspan(m_offset, payloadBytes), m_payloadLifetime);
+    WASM_ALLOCATOR_FAIL_IF(!payload, "can't allocate enough memory for "_s, customSectionNumber, "th custom section's "_s, payloadBytes, " bytes"_s);
+    section.payload = WTF::move(*payload);
     m_offset += payloadBytes;
 
-    if (WTF::Unicode::equal("name"_span8, section.name.span())) {
+    if (section.name == "name"_s) {
         NameSectionParser nameSectionParser(section.payload, m_info);
         auto nameSection = nameSectionParser.parse();
         if (nameSection)
             m_info->setNameSection(WTF::move(*nameSection));
         else
             dataLogLnIf(Options::dumpWasmWarnings(), "Could not parse name section: ", nameSection.error());
-    } else if (WTF::Unicode::equal("metadata.code.branch_hint"_span8, section.name.span())) {
+    } else if (section.name == "metadata.code.branch_hint"_s) {
         BranchHintsSectionParser branchHintsSectionParser(section.payload, m_info);
         std::ignore = branchHintsSectionParser.parse();
-    } else if (WTF::Unicode::equal("sourceMappingURL"_span8, section.name.span())) {
+    } else if (section.name == "sourceMappingURL"_s) {
         SourceMappingURLSectionParser sourceMappingURLSectionParser(section.payload, m_info);
         std::ignore = sourceMappingURLSectionParser.parse();
     }
@@ -1506,6 +1499,6 @@ auto SectionParser::parseCustom() -> PartialResult
     return { };
 }
 
-} } // namespace JSC::Wasm
+} // namespace JSC::Wasm
 
 #endif // ENABLE(WEBASSEMBLY)

@@ -38,8 +38,7 @@
 #include "StyleInvalidImage.h"
 #include <wtf/text/TextStream.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 // MARK: - Conversion
 
@@ -50,7 +49,7 @@ auto ToCSS<ImageWrapper>::operator()(const ImageWrapper& value, const Style::Com
 
 auto ToStyle<CSS::ImageWrapper>::operator()(const CSS::ImageWrapper& value, const BuilderState& state) -> ImageWrapper
 {
-    if (RefPtr styleImage = state.createStyleImage(value.value))
+    if (RefPtr styleImage = state.createStyleImage(protect(value.value)))
         return ImageWrapper { styleImage.releaseNonNull() };
     return ImageWrapper { InvalidImage::create() };
 }
@@ -74,7 +73,7 @@ void Serialize<ImageWrapper>::operator()(StringBuilder& builder, const CSS::Seri
 
 // MARK: - Blending
 
-static ImageWrapper crossfadeBlend(Ref<CachedImage>&& fromImage, Ref<CachedImage>&& toImage, const BlendingContext& context)
+static ImageWrapper crossfadeBlend(Ref<Image>&& fromImage, Ref<Image>&& toImage, const BlendingContext& context)
 {
     // If progress is at one of the extremes, we want getComputedStyle to show the image,
     // not a completed cross-fade, so we hand back one of the existing images.
@@ -85,10 +84,13 @@ static ImageWrapper crossfadeBlend(Ref<CachedImage>&& fromImage, Ref<CachedImage
         return ImageWrapper { WTF::move(toImage) };
     if (!fromImage->cachedImage() || !toImage->cachedImage())
         return ImageWrapper { WTF::move(toImage) };
-    return ImageWrapper { CrossfadeImage::create(WTF::move(fromImage), WTF::move(toImage), context.progress, false) };
+    CommaSeparatedVector<CrossfadeComponent> components;
+    components.value.append({ .image = { WTF::move(fromImage) }, .percentage = CrossfadeComponent::Percentage { 100 * (1 - context.progress) } });
+    components.value.append({ .image = { WTF::move(toImage) }, .percentage = CrossfadeComponent::Percentage { 100 * context.progress } });
+    return ImageWrapper { CrossfadeImage::create(CrossfadeFunction { .parameters = { .components = WTF::move(components) } }) };
 }
 
-static ImageWrapper filterBlend(RefPtr<Image> inputImage, const Filter& from, const Filter& to, const Style::ComputedStyle& fromStyle, const Style::ComputedStyle& toStyle, const BlendingContext& context)
+static ImageWrapper filterBlend(Ref<Image>&& inputImage, const Filter& from, const Filter& to, const Style::ComputedStyle& fromStyle, const Style::ComputedStyle& toStyle, const BlendingContext& context)
 {
     return ImageWrapper { FilterImage::create(WTF::move(inputImage), blend(from, to, fromStyle, toStyle, context)) };
 }
@@ -108,9 +110,9 @@ auto Blending<ImageWrapper>::blend(const ImageWrapper& a, const ImageWrapper& b,
 
     if (!aSelectedUnchecked || !bSelectedUnchecked) {
         if (aSelectedUnchecked)
-            return ImageWrapper { aSelectedUnchecked.releaseNonNull() };
+            return a;
         if (bSelectedUnchecked)
-            return ImageWrapper { bSelectedUnchecked.releaseNonNull() };
+            return b;
         return context.progress > 0.5 ? b : a;
     }
 
@@ -118,32 +120,30 @@ auto Blending<ImageWrapper>::blend(const ImageWrapper& a, const ImageWrapper& b,
     Ref bSelected = bSelectedUnchecked.releaseNonNull();
 
     // Interpolation between two generated images. Cross fade for all other cases.
-    if (auto [aFilter, bFilter] = std::tuple { dynamicDowncast<FilterImage>(aSelected), dynamicDowncast<FilterImage>(bSelected) }; aFilter && bFilter) {
+    if (auto [aFilter, bFilter] = std::tuple { RefPtr { dynamicDowncast<FilterImage>(aSelected) }, RefPtr { dynamicDowncast<FilterImage>(bSelected) } }; aFilter && bFilter) {
         // Interpolation of generated images is only possible if the input images are equal.
         // Otherwise fall back to cross fade animation.
         if (aFilter->equalInputImages(*bFilter) && is<CachedImage>(aFilter->inputImage()))
             return filterBlend(aFilter->inputImage(), aFilter->filter(), bFilter->filter(), aStyle, bStyle, context);
-    } else if (auto [aCrossfade, bCrossfade] = std::tuple { dynamicDowncast<CrossfadeImage>(aSelected), dynamicDowncast<CrossfadeImage>(bSelected) }; aCrossfade && bCrossfade) {
+    } else if (auto [aCrossfade, bCrossfade] = std::tuple { RefPtr { dynamicDowncast<CrossfadeImage>(aSelected) }, RefPtr { dynamicDowncast<CrossfadeImage>(bSelected) } }; aCrossfade && bCrossfade) {
         if (aCrossfade->equalInputImages(*bCrossfade)) {
             if (RefPtr crossfadeBlend = bCrossfade->blend(*aCrossfade, context))
                 return ImageWrapper { crossfadeBlend.releaseNonNull() };
         }
-    } else if (auto [aFilter, bCachedImage] = std::tuple { dynamicDowncast<FilterImage>(aSelected), dynamicDowncast<CachedImage>(bSelected) }; aFilter && bCachedImage) {
+    } else if (auto [aFilter, bCachedImage] = std::tuple { RefPtr { dynamicDowncast<FilterImage>(aSelected) }, RefPtr { dynamicDowncast<CachedImage>(bSelected) } }; aFilter && bCachedImage) {
         RefPtr aFilterInputImage = dynamicDowncast<CachedImage>(aFilter->inputImage());
 
         if (aFilterInputImage && bCachedImage->equals(*aFilterInputImage))
-            return filterBlend(WTF::move(aFilterInputImage), aFilter->filter(), Filter { CSS::Keyword::None { } }, aStyle, bStyle, context);
-    } else if (auto [aCachedImage, bFilter] = std::tuple { dynamicDowncast<CachedImage>(aSelected), dynamicDowncast<FilterImage>(bSelected) }; aCachedImage && bFilter) {
+            return filterBlend(aFilterInputImage.releaseNonNull(), aFilter->filter(), Filter { CSS::Keyword::None { } }, aStyle, bStyle, context);
+    } else if (auto [aCachedImage, bFilter] = std::tuple { RefPtr { dynamicDowncast<CachedImage>(aSelected) }, RefPtr { dynamicDowncast<FilterImage>(bSelected) } }; aCachedImage && bFilter) {
         RefPtr bFilterInputImage = dynamicDowncast<CachedImage>(bFilter->inputImage());
 
         if (bFilterInputImage && aCachedImage->equals(*bFilterInputImage))
-            return filterBlend(WTF::move(bFilterInputImage), Filter { CSS::Keyword::None { } }, bFilter->filter(), aStyle, bStyle, context);
+            return filterBlend(bFilterInputImage.releaseNonNull(), Filter { CSS::Keyword::None { } }, bFilter->filter(), aStyle, bStyle, context);
     }
 
-    RefPtr aCachedImage = dynamicDowncast<CachedImage>(aSelected);
-    RefPtr bCachedImage = dynamicDowncast<CachedImage>(bSelected);
-    if (aCachedImage && bCachedImage)
-        return crossfadeBlend(aCachedImage.releaseNonNull(), bCachedImage.releaseNonNull(), context);
+    if (is<CachedImage>(aSelected) && is<CachedImage>(bSelected))
+        return crossfadeBlend(WTF::move(aImage), WTF::move(bImage), context);
 
     // FIXME: Add support for interpolation between two *gradient() functions.
     // https://bugs.webkit.org/show_bug.cgi?id=119956
@@ -151,7 +151,7 @@ auto Blending<ImageWrapper>::blend(const ImageWrapper& a, const ImageWrapper& b,
     // FIXME: Add support cross fade between cached and generated images.
     // https://bugs.webkit.org/show_bug.cgi?id=78293
 
-    return ImageWrapper { WTF::move(bSelected) };
+    return b;
 }
 
 // MARK: - Logging
@@ -166,5 +166,4 @@ WTF::TextStream& operator<<(WTF::TextStream& ts, const ImageWrapper& value)
     return ts;
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

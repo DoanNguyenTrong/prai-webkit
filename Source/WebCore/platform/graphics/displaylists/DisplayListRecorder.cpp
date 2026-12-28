@@ -40,14 +40,42 @@
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/TextStream.h>
 
+#if USE(SKIA)
+#include "GraphicsContextSkia.h"
+#endif
+
 namespace WebCore {
 namespace DisplayList {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(Recorder);
 
-Recorder::Recorder(IsDeferred isDeferred, const GraphicsContextState& state, const FloatRect& initialClip, const AffineTransform& initialCTM, const DestinationColorSpace& colorSpace, DrawGlyphsMode drawGlyphsMode)
+Recorder::DrawGlyphsMode Recorder::drawGlyphsModeForGlyphDisplayList(const GraphicsContext& context)
+{
+#if USE(SKIA)
+    return is<GraphicsContextSkia>(context) ? DrawGlyphsMode::TextBlob : DrawGlyphsMode::Normal;
+#else
+    UNUSED_PARAM(context);
+    return DrawGlyphsMode::Deconstruct;
+#endif
+}
+
+bool Recorder::canRecordGlyphDisplayList(GlyphDisplayListText text)
+{
+#if USE(CORE_TEXT)
+    // CoreText won't call the drawImage delegate for glyphs that are invisible, even if they have an associated shadow applied to its graphic context. This would result in a glyph display list without the invisible glyph which is drawn as image and we would not draw its associated shadow. Therefore, we won't use a display list for runs that are invisible and have an associated shadow.
+    return text.isVisible || !text.hasShadow;
+#else
+    UNUSED_PARAM(text);
+    return true;
+#endif
+}
+
+Recorder::Recorder(IsDeferred isDeferred, const GraphicsContextState& state, const FloatRect& initialClip, const AffineTransform& initialCTM, const ColorSpace& colorSpace, DrawGlyphsMode drawGlyphsMode)
     : GraphicsContext(isDeferred, state)
+    , m_committedState(state)
+    , m_initialState(state)
     , m_colorSpace(colorSpace)
+    , m_initialCTM(initialCTM)
     , m_initialClip(initialCTM.mapRect(initialClip))
     , m_drawGlyphsMode(drawGlyphsMode)
 #if USE(CORE_TEXT)
@@ -55,12 +83,16 @@ Recorder::Recorder(IsDeferred isDeferred, const GraphicsContextState& state, con
 #endif
 {
     ASSERT(!state.changes());
-    m_stateStack.append({ state, initialCTM, initialCTM.mapRect(initialClip) });
+    // The state may be a clone of another context's state, which does not have the CTM of this one.
+    m_state.setCTM(initialCTM);
+    // The state may be a clone of another context's state, which does not have the clip bounds of this one.
+    m_state.setDeviceClipBounds(m_initialClip);
+    m_state.setCommittedChanges({ });
 }
 
 Recorder::~Recorder()
 {
-    ASSERT(m_stateStack.size() == 1); // If this fires, it indicates mismatched save/restore.
+    ASSERT(!stackSize()); // If this fires, it indicates mismatched save/restore.
 }
 
 void Recorder::appendDisplayList(const DisplayList& displayList)
@@ -68,30 +100,18 @@ void Recorder::appendDisplayList(const DisplayList& displayList)
     GraphicsContext::drawDisplayList(displayList, Ref { ControlFactory::singleton() });
 }
 
-const GraphicsContextState& Recorder::state() const
+#if !USE(CG) && !USE(SKIA)
+void Recorder::didUpdateState(GraphicsContextState&)
 {
-    return currentState().state;
 }
-
-void Recorder::didUpdateState(GraphicsContextState& state)
-{
-    currentState().state.mergeLastChanges(state, currentState().lastDrawingState);
-    state.didApplyChanges();
-}
-
-void Recorder::didUpdateSingleState(GraphicsContextState& state, GraphicsContextState::ChangeIndex changeIndex)
-{
-    ASSERT(state.changes() - changeIndex.toChange() == GraphicsContextState::ChangeFlags { });
-    currentState().state.mergeSingleChange(state, changeIndex, currentState().lastDrawingState);
-    state.didApplyChanges();
-}
+#endif
 
 bool Recorder::decomposeDrawGlyphsIfNeeded(const Font& font, std::span<const GlyphBufferGlyph> glyphs, std::span<const GlyphBufferAdvance> advances, const FloatPoint& localAnchor, FontSmoothingMode smoothingMode)
 {
 #if USE(CORE_TEXT)
     if (m_drawGlyphsMode == DrawGlyphsMode::Deconstruct) {
         if (!m_drawGlyphsRecorder)
-            m_drawGlyphsRecorder = makeUnique<DrawGlyphsRecorder>(*this, m_initialScale, DrawGlyphsRecorder::DeriveFontFromContext::No);
+            lazyInitialize(m_drawGlyphsRecorder, makeUnique<DrawGlyphsRecorder>(*this, m_initialScale, DrawGlyphsRecorder::DeriveFontFromContext::No));
         m_drawGlyphsRecorder->drawGlyphs(font, glyphs, advances, localAnchor, smoothingMode);
         return true;
     }
@@ -105,7 +125,7 @@ bool Recorder::decomposeDrawGlyphsIfNeeded(const Font& font, std::span<const Gly
     return false;
 }
 
-void Recorder::drawConsumingImageBuffer(RefPtr<ImageBuffer> imageBuffer, const FloatRect& destRect, const FloatRect& srcRect, ImagePaintingOptions options)
+void Recorder::drawConsumingImageBuffer(RefPtr<ImageBuffer> imageBuffer, const FloatRect& destRect, const FloatRect& srcRect, RasterDrawingOptions options)
 {
     // ImageBuffer draws are recorded as ImageBuffer draws, not as NativeImage draws. So for consistency,
     // record this too. This should be removed once NativeImages are the only image types drawn from.
@@ -119,27 +139,44 @@ void Recorder::updateStateForSave(GraphicsContextState::Purpose purpose)
     ASSERT(purpose == GraphicsContextState::Purpose::SaveRestore);
     appendStateChangeItemIfNecessary();
     GraphicsContext::save(purpose);
-    m_stateStack.append(m_stateStack.last());
+    m_state.setCommittedChanges({ });
 }
 
 bool Recorder::updateStateForRestore(GraphicsContextState::Purpose purpose)
 {
-    if (m_stateStack.size() <= 1)
+    if (!canRestore(purpose))
         return false;
 
     ASSERT(purpose == GraphicsContextState::Purpose::SaveRestore);
     appendStateChangeItemIfNecessary();
+    auto committedChanges = m_state.committedChanges();
     GraphicsContext::restore(purpose);
-
-    m_stateStack.removeLast();
+    m_committedState.copyPropertiesFrom(m_state, committedChanges);
+    ASSERT(m_state.propertiesEqualIgnoring(m_committedState, m_state.indeterminateProperties()));
     return true;
+}
+
+GraphicsContextState::ChangeFlags Recorder::computeStateChanges()
+{
+    m_state.filterLastChangesForMatching(m_committedState);
+    return m_state.changes();
+}
+
+void Recorder::commitStateChanges(GraphicsContextState::ChangeFlags changes)
+{
+    m_committedState.copyPropertiesFrom(m_state, changes);
+    m_state.addCommittedChanges(changes);
+    // These properties have now been written out, so their value in the target is known until the
+    // enclosing save() is restored.
+    m_state.markDeterminate(changes);
+    m_state.didApplyChanges();
 }
 
 bool Recorder::updateStateForTranslate(float x, float y)
 {
     if (!x && !y)
         return false;
-    currentState().translate(x, y);
+    m_state.ctm().translate(x, y);
     return true;
 }
 
@@ -147,7 +184,7 @@ bool Recorder::updateStateForRotate(float angleInRadians)
 {
     if (WTF::areEssentiallyEqual(0.f, fmodf(angleInRadians, std::numbers::pi_v<float> * 2.f)))
         return false;
-    currentState().rotate(angleInRadians);
+    m_state.ctm().rotate(rad2deg(static_cast<double>(angleInRadians)));
     return true;
 }
 
@@ -155,7 +192,7 @@ bool Recorder::updateStateForScale(const FloatSize& size)
 {
     if (areEssentiallyEqual(size, FloatSize { 1.f, 1.f }))
         return false;
-    currentState().scale(size);
+    m_state.ctm().scale(size);
     return true;
 }
 
@@ -164,18 +201,35 @@ bool Recorder::updateStateForConcatCTM(const AffineTransform& transform)
     if (transform.isIdentity())
         return false;
 
-    currentState().concatCTM(transform);
+    m_state.ctm() *= transform;
     return true;
 }
 
 void Recorder::updateStateForSetCTM(const AffineTransform& transform)
 {
-    currentState().setCTM(transform);
+    m_state.setCTM(transform);
+}
+
+void Recorder::updateStateForSaveTransform()
+{
+    // restoreTransform() restores only the CTM. It keeps the clip bounds and the committed changes, so the
+    // changes committed after saveTransform() are synchronized by the restore() of the enclosing save().
+    GraphicsContext::saveTransform();
+}
+
+bool Recorder::updateStateForRestoreTransform()
+{
+    if (!canRestore(GraphicsContextState::Purpose::Transform))
+        return false;
+    // Restoring the state restores the CTM. Do not call GraphicsContext::restoreTransform(), which calls the
+    // virtual setCTM() that would record the CTM as an absolute value.
+    GraphicsContext::restore(GraphicsContextState::Purpose::Transform);
+    return true;
 }
 
 AffineTransform Recorder::getCTM(GraphicsContext::IncludeDeviceScale) const
 {
-    return currentState().ctm;
+    return ctm();
 }
 
 void Recorder::updateStateForBeginTransparencyLayer(float opacity)
@@ -183,7 +237,7 @@ void Recorder::updateStateForBeginTransparencyLayer(float opacity)
     GraphicsContext::beginTransparencyLayer(opacity);
     appendStateChangeItemIfNecessary();
     GraphicsContext::save(GraphicsContextState::Purpose::TransparencyLayer);
-    m_stateStack.append(m_stateStack.last().cloneForTransparencyLayer());
+    pushStateForTransparencyLayer();
 }
 
 void Recorder::updateStateForBeginTransparencyLayer(CompositeOperator compositeOperator, BlendMode blendMode)
@@ -191,23 +245,35 @@ void Recorder::updateStateForBeginTransparencyLayer(CompositeOperator compositeO
     GraphicsContext::beginTransparencyLayer(compositeOperator, blendMode);
     appendStateChangeItemIfNecessary();
     GraphicsContext::save(GraphicsContextState::Purpose::TransparencyLayer);
-    m_stateStack.append(m_stateStack.last().cloneForTransparencyLayer());
+    pushStateForTransparencyLayer();
+}
+
+void Recorder::pushStateForTransparencyLayer()
+{
+    // Beginning a transparency layer resets part of the state in the underlying context, the same
+    // properties GraphicsContextState::repurpose() has just reset in m_state, so resynchronise
+    // m_committedState with m_state wholesale rather than assuming the two resets agree. Mark the whole
+    // state as pushed by this level so that ending the layer rolls all of it back.
+    m_committedState.copyPropertiesFrom(m_state, GraphicsContextState::ChangeFlags::all());
+    m_state.setCommittedChanges(GraphicsContextState::ChangeFlags::all());
 }
 
 bool Recorder::updateStateForEndTransparencyLayer()
 {
-    if (stateStack().size() <= 1)
+    if (!canRestore(GraphicsContextState::Purpose::TransparencyLayer))
         return false;
     GraphicsContext::endTransparencyLayer();
     appendStateChangeItemIfNecessary();
-    m_stateStack.removeLast();
+    auto committedChanges = m_state.committedChanges();
     GraphicsContext::restore(GraphicsContextState::Purpose::TransparencyLayer);
+    m_committedState.copyPropertiesFrom(m_state, committedChanges);
+    ASSERT(m_state.propertiesEqualIgnoring(m_committedState, m_state.indeterminateProperties()));
     return true;
 }
 
 void Recorder::updateStateForResetClip()
 {
-    currentState().clipBounds = initialClip();
+    m_state.setDeviceClipBounds(initialClip());
 }
 
 FloatRect Recorder::initialClip() const
@@ -221,13 +287,13 @@ FloatRect Recorder::initialClip() const
 void Recorder::updateStateForClip(const FloatRect& rect)
 {
     appendStateChangeItemIfNecessary(); // Conservative: we do not know if the clip application might use state such as antialiasing.
-    currentState().clipBounds.intersect(currentState().ctm.mapRect(rect));
+    m_state.intersectDeviceClipBounds(ctm().mapRect(rect));
 }
 
 void Recorder::updateStateForClipRoundedRect(const FloatRoundedRect& rect)
 {
     appendStateChangeItemIfNecessary(); // Conservative: we do not know if the clip application might use state such as antialiasing.
-    currentState().clipBounds.intersect(currentState().ctm.mapRect(rect.rect()));
+    m_state.intersectDeviceClipBounds(ctm().mapRect(rect.rect()));
 }
 
 void Recorder::updateStateForClipOut(const FloatRect&)
@@ -251,67 +317,55 @@ void Recorder::updateStateForClipOut(const Path&)
 void Recorder::updateStateForClipPath(const Path& path)
 {
     appendStateChangeItemIfNecessary(); // Conservative: we do not know if the clip application might use state such as antialiasing.
-    currentState().clipBounds.intersect(currentState().ctm.mapRect(path.fastBoundingRect()));
+    m_state.intersectDeviceClipBounds(ctm().mapRect(path.fastBoundingRect()));
 }
 
-void Recorder::updateStateForClipToImageBuffer(const FloatRect& rect)
+void Recorder::updateStateForClipTransformedPath(const AffineTransform& pathTransform, const Path& path)
 {
     appendStateChangeItemIfNecessary(); // Conservative: we do not know if the clip application might use state such as antialiasing.
-    currentState().clipBounds.intersect(currentState().ctm.mapRect(rect));
+    m_state.intersectDeviceClipBounds((ctm() * pathTransform).mapRect(path.fastBoundingRect()));
+}
+
+void Recorder::updateStateForClipToImage(const FloatRect& rect)
+{
+    appendStateChangeItemIfNecessary(); // Conservative: we do not know if the clip application might use state such as antialiasing.
+    m_state.intersectDeviceClipBounds(ctm().mapRect(rect));
 }
 
 IntRect Recorder::clipBounds() const
 {
-    if (auto inverse = currentState().ctm.inverse())
-        return enclosingIntRect(inverse->mapRect(currentState().clipBounds));
+    if (auto inverse = ctm().inverse())
+        return enclosingIntRect(inverse->mapRect(m_state.deviceClipBounds()));
 
     // If the CTM is not invertible, return the original rect.
     // This matches CGRectApplyInverseAffineTransform behavior.
-    return enclosingIntRect(currentState().clipBounds);
+    return enclosingIntRect(m_state.deviceClipBounds());
 }
 
 void Recorder::updateStateForApplyDeviceScaleFactor(float deviceScaleFactor)
 {
     // We modify the state directly here instead of calling GraphicsContext::scale()
     // because the recorded item will scale() when replayed.
-    currentState().scale({ deviceScaleFactor, deviceScaleFactor });
+    m_state.ctm().scale({ deviceScaleFactor, deviceScaleFactor });
 
     // FIXME: this changes the baseCTM, which will invalidate all of our cached extents.
     // Assert that it's only called early on?
 }
 
+void Recorder::updateStateForBeginPage()
+{
+    ASSERT(!stackSize());
+    ASSERT(!m_state.changes());
+    m_state = m_initialState;
+    m_state.setCTM(m_initialCTM);
+    m_state.setDeviceClipBounds(m_initialClip);
+    m_state.setCommittedChanges({ });
+    m_committedState = m_initialState;
+}
+
 const AffineTransform& Recorder::ctm() const
 {
-    return currentState().ctm;
-}
-
-void Recorder::ContextState::translate(float x, float y)
-{
-    ctm.translate(x, y);
-}
-
-void Recorder::ContextState::rotate(float angleInRadians)
-{
-    double angleInDegrees = rad2deg(static_cast<double>(angleInRadians));
-    ctm.rotate(angleInDegrees);
-
-    AffineTransform rotation;
-    rotation.rotate(angleInDegrees);
-}
-
-void Recorder::ContextState::scale(const FloatSize& size)
-{
-    ctm.scale(size);
-}
-
-void Recorder::ContextState::setCTM(const AffineTransform& matrix)
-{
-    ctm = matrix;
-}
-
-void Recorder::ContextState::concatCTM(const AffineTransform& matrix)
-{
-    ctm *= matrix;
+    return m_state.ctm();
 }
 
 } // namespace DisplayList

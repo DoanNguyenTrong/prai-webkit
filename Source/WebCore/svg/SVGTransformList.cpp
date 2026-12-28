@@ -33,6 +33,7 @@
 #include "SVGParserUtilities.h"
 #include "SVGTransform.h"
 #include "SVGTransformListInlines.h"
+#include <wtf/Borrow.h>
 #include <wtf/text/StringBuilder.h>
 #include <wtf/text/StringParsingBuffer.h>
 #include <wtf/text/StringView.h>
@@ -60,7 +61,7 @@ template<typename CharacterType> static constexpr std::array<CharacterType, 9> t
 template<typename CharacterType> static constexpr std::array<CharacterType, 6> rotateDesc  { 'r', 'o', 't', 'a', 't', 'e' };
 template<typename CharacterType> static constexpr std::array<CharacterType, 6> matrixDesc  { 'm', 'a', 't', 'r', 'i', 'x' };
 
-template<typename CharacterType> static std::optional<SVGTransformValue::SVGTransformType> parseTransformTypeGeneric(StringParsingBuffer<CharacterType>& buffer)
+template<typename CharacterType> NODELETE static std::optional<SVGTransformValue::SVGTransformType> parseTransformTypeGeneric(StringParsingBuffer<CharacterType>& buffer)
 {
     if (buffer.atEnd())
         return std::nullopt;
@@ -128,19 +129,63 @@ std::optional<AffineTransform> SVGTransformList::concatenate() const
 {
     if (m_items.isEmpty())
         return std::nullopt;
-    AffineTransform result;
-    for (auto& transform : m_items)
+    auto items = m_items.span();
+    AffineTransform result = items.front()->matrix().value();
+    for (auto& transform : items.subspan(1))
         result *= transform->matrix().value();
     return result;
 }
 
-template<typename CharacterType> bool SVGTransformList::parseGeneric(StringParsingBuffer<CharacterType>& buffer, ListReplacement listReplacement)
+void SVGTransformList::setTransformValue(SVGTransformValue& transform, const ParsedTransform& parsedTransform)
+{
+    auto& values = parsedTransform.values;
+
+    switch (parsedTransform.type) {
+    case SVGTransformValue::SVG_TRANSFORM_UNKNOWN:
+        ASSERT_NOT_REACHED();
+        return;
+
+    case SVGTransformValue::SVG_TRANSFORM_SKEWX:
+        transform.setSkewX(values[0]);
+        return;
+
+    case SVGTransformValue::SVG_TRANSFORM_SKEWY:
+        transform.setSkewY(values[0]);
+        return;
+
+    case SVGTransformValue::SVG_TRANSFORM_SCALE:
+        // Spec: if only one param given, assume uniform scaling.
+        if (parsedTransform.valueCount == 1)
+            transform.setScale(values[0], values[0]);
+        else
+            transform.setScale(values[0], values[1]);
+        return;
+
+    case SVGTransformValue::SVG_TRANSFORM_TRANSLATE:
+        // Spec: if only one param given, assume 2nd param to be 0.
+        if (parsedTransform.valueCount == 1)
+            transform.setTranslate(values[0], 0);
+        else
+            transform.setTranslate(values[0], values[1]);
+        return;
+
+    case SVGTransformValue::SVG_TRANSFORM_ROTATE:
+        if (parsedTransform.valueCount == 1)
+            transform.setRotate(values[0], 0, 0);
+        else
+            transform.setRotate(values[0], values[1], values[2]);
+        return;
+
+    case SVGTransformValue::SVG_TRANSFORM_MATRIX:
+        transform.setMatrix(AffineTransform(values[0], values[1], values[2], values[3], values[4], values[5]));
+        return;
+    }
+}
+
+template<typename CharacterType> bool SVGTransformList::parseGeneric(StringParsingBuffer<CharacterType>& buffer, ParsedTransforms& transforms)
 {
     bool delimParsed = false;
     skipOptionalSVGSpaces(buffer);
-
-    size_t itemIndex = 0;
-    auto currentListReplacement = listReplacement;
 
     while (buffer.hasCharactersRemaining()) {
         delimParsed = false;
@@ -149,22 +194,11 @@ template<typename CharacterType> bool SVGTransformList::parseGeneric(StringParsi
         if (!parsedTransformType)
             return false;
 
-        if (currentListReplacement == ListReplacement::Replace && itemIndex < m_items.size() && parsedTransformType == m_items[itemIndex]->type()) {
-            if (!parseAndReplaceTransform(*parsedTransformType, buffer, m_items[itemIndex]))
-                return false;
-        } else {
-            // Switch to `Append` mode and remove the existing SVGTransforms starting from `itemIndex`.
-            if (currentListReplacement == ListReplacement::Replace) {
-                currentListReplacement = ListReplacement::Append;
-                resize(itemIndex);
-            }
+        auto parsedTransform = parseTransform(*parsedTransformType, buffer);
+        if (!parsedTransform)
+            return false;
 
-            RefPtr parsedTransform = parseTransform(*parsedTransformType, buffer);
-            if (!parsedTransform)
-                return false;
-
-            append(parsedTransform.releaseNonNull());
-        }
+        transforms.append(*parsedTransform);
 
         skipOptionalSVGSpaces(buffer);
 
@@ -172,37 +206,51 @@ template<typename CharacterType> bool SVGTransformList::parseGeneric(StringParsi
             delimParsed = true;
 
         skipOptionalSVGSpaces(buffer);
-
-        ++itemIndex;
-    }
-
-    if (itemIndex < m_items.size()) {
-        ASSERT(currentListReplacement == ListReplacement::Replace);
-        resize(itemIndex);
     }
 
     return !delimParsed;
 }
 
+void SVGTransformList::append(const ParsedTransforms& transforms)
+{
+    for (auto& parsedTransform : transforms) {
+        SVGTransformValue transform;
+        setTransformValue(transform, parsedTransform);
+        append(SVGTransform::create(WTF::move(transform)));
+    }
+}
+
 bool SVGTransformList::parse(StringView value)
 {
+    ParsedTransforms transforms;
+
     bool parsingSucceeded = readCharactersForParsing(value, [&](auto buffer) {
-        return parseGeneric(buffer, ListReplacement::Replace);
+        return parseGeneric(buffer, transforms);
     });
-
-    if (!parsingSucceeded)
+    if (!parsingSucceeded) {
         clearItems();
-    return parsingSucceeded;
+        return false;
+    }
+
+    // Spec: the steps for synchronizing a list interface object. The existing
+    // SVGTransforms, and their SVGMatrix, are reused whatever their transform
+    // function, so a value that changes only its numbers creates no new object.
+    resize(transforms.size());
+    Borrow items = m_items;
+    Borrow parsedTransforms = transforms;
+    for (size_t index = 0; index < parsedTransforms->size(); ++index)
+        setTransformValue(protect(items[index])->value(), parsedTransforms[index]);
+    return true;
 }
 
-bool SVGTransformList::parse(StringParsingBuffer<Latin1Character>& buffer)
+void SVGTransformList::parsePrefix(StringParsingBuffer<Latin1Character>& buffer, ParsedTransforms& transforms)
 {
-    return parseGeneric(buffer, ListReplacement::Append);
+    parseGeneric(buffer, transforms);
 }
 
-bool SVGTransformList::parse(StringParsingBuffer<char16_t>& buffer)
+void SVGTransformList::parsePrefix(StringParsingBuffer<char16_t>& buffer, ParsedTransforms& transforms)
 {
-    return parseGeneric(buffer, ListReplacement::Append);
+    parseGeneric(buffer, transforms);
 }
 
 String SVGTransformList::valueAsString() const

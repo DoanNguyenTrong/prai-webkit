@@ -86,6 +86,13 @@ typedef NS_ENUM(NSInteger, _WKTextExtractionWordLimitPolicy) {
     _WKTextExtractionWordLimitPolicyDiscretionary,
 } WK_API_AVAILABLE(macos(27.0), ios(27.0), visionos(27.0));
 
+#define WK_TEXT_EXTRACTION_HAS_TEXT_RECOGNITION_POLICY 1
+
+typedef NS_ENUM(NSInteger, _WKTextExtractionTextRecognitionPolicy) {
+    _WKTextExtractionTextRecognitionPolicyAllText,
+    _WKTextExtractionTextRecognitionPolicyTextWithUncertainVisibility,
+} WK_API_AVAILABLE(macos(WK_MAC_TBA), ios(WK_IOS_TBA), visionos(WK_XROS_TBA));
+
 WK_CLASS_AVAILABLE(macos(26.4), ios(26.4), visionos(26.4))
 @interface _WKTextExtractionConfiguration : NSObject
 
@@ -180,6 +187,19 @@ WK_CLASS_AVAILABLE(macos(26.4), ios(26.4), visionos(26.4))
 @property (nonatomic) BOOL includeOffscreenPasswordFields;
 
 /*!
+ Include content from same-origin subframes in the extraction of their parent frame.
+ When `NO`, the content of each subframe is left out unless that frame is listed in `additionalFrames`.
+ The default value is `YES`.
+ */
+@property (nonatomic) BOOL includeSameOriginSubframes;
+
+/*!
+ Include content that is entirely clipped out by an ancestor, such as overflowing content inside an `overflow: hidden` container.
+ The default value is `YES`.
+ */
+@property (nonatomic) BOOL includeClippedContent;
+
+/*!
  Max number of words to include per paragraph; remaining text is truncated with an ellipsis (…).
  The default value is `NSUIntegerMax`.
  */
@@ -233,6 +253,13 @@ WK_CLASS_AVAILABLE(macos(26.4), ios(26.4), visionos(26.4))
  Defaults to `_WKTextExtractionFilterAll`.
  */
 @property (nonatomic) _WKTextExtractionFilterOptions filterOptions;
+
+/*!
+ Which text `_WKTextExtractionFilterTextRecognition` validates with text recognition. Has no effect unless
+ `filterOptions` includes `_WKTextExtractionFilterTextRecognition`.
+ Defaults to `_WKTextExtractionTextRecognitionPolicyAllText`.
+ */
+@property (nonatomic) _WKTextExtractionTextRecognitionPolicy textRecognitionPolicy WK_API_AVAILABLE(macos(WK_MAC_TBA), ios(WK_IOS_TBA), visionos(WK_XROS_TBA));
 
 /*!
  Automatically shorten extracted URLs by removing or replacing parts of each URL.
@@ -307,6 +334,14 @@ WK_CLASS_AVAILABLE(macos(26.4), ios(26.4), visionos(26.4))
 - (void)requestContainerJSHandleForSearchTexts:(NSArray<NSString *> *)searchTexts nodeIdentifier:(nullable NSString *)nodeIdentifier completionHandler:(void (^)(_WKJSHandle * _Nullable))completionHandler;
 - (void)requestContainerHandleForSearchTexts:(NSArray<NSString *> *)searchTexts nodeIdentifier:(nullable NSString *)nodeIdentifier completionHandler:(void (^)(WKJSHandle * _Nullable))completionHandler WK_API_AVAILABLE(macos(27.0), ios(27.0), visionos(27.0));
 
+/*!
+ Asynchronously map a node identifier string to the frame whose content the node belongs to.
+ @param nodeIdentifier  The unique ID of an `iframe` (or other frame owner element), in which case
+                        the frame hosted by that element is returned; otherwise, the frame
+                        containing the node corresponding to this ID is returned.
+ */
+- (void)requestFrameInfoForNodeIdentifier:(NSString *)nodeIdentifier completionHandler:(void (^)(WKFrameInfo * _Nullable))completionHandler WK_API_AVAILABLE(macos(27.3), ios(27.3), visionos(27.3));
+
 @end
 
 typedef NS_ENUM(NSInteger, _WKTextExtractionAction) {
@@ -338,13 +373,21 @@ NS_REQUIRES_PROPERTY_DEFINITIONS
  A direct handle to the target element.
  When set, this takes precedence over `nodeIdentifier`.
  */
-@property (nonatomic, copy, nullable) WKJSHandle *elementHandle WK_API_AVAILABLE(macos(WK_MAC_TBA), ios(WK_IOS_TBA), visionos(WK_XROS_TBA));
+@property (nonatomic, copy, nullable) WKJSHandle *elementHandle WK_API_AVAILABLE(macos(27.3), ios(27.3), visionos(27.3));
 
 @property (nonatomic, copy, nullable) NSString *nodeIdentifier;
 @property (nonatomic, copy, nullable) NSString *text;
 @property (nonatomic) BOOL replaceAll;
 @property (nonatomic) BOOL scrollToVisible;
 @property (nonatomic) CGSize scrollDelta;
+
+/*!
+ How long to keep the mouse button down before releasing it, for `_WKTextExtractionActionClick`.
+ Zero, the default, is an ordinary click. Anything greater presses and holds, and must not exceed 60 seconds.
+ Ignored by every other action.
+ */
+@property (nonatomic) NSTimeInterval duration WK_API_AVAILABLE(macos(WK_MAC_TBA), ios(WK_IOS_TBA), visionos(WK_XROS_TBA));
+
 @property (nonatomic, readonly, strong, nullable) _WKTextExtractionResult *extractionContext;
 
 // Must be within the visible bounds of the web view.

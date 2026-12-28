@@ -86,23 +86,23 @@ public:
 
     virtual bool isCanvas() const { return false; }
 
-    const AtomString& kind() const;
-    const String& id() const { return m_private->id(); }
-    const String& NODELETE label() const;
+    const AtomString& kind() const LIFETIME_BOUND;
+    const String& id() const LIFETIME_BOUND { return m_private->id(); }
+    NODELETE const String& label() const LIFETIME_BOUND;
 
-    const AtomString& contentHint() const;
+    const AtomString& contentHint() const LIFETIME_BOUND;
     void setContentHint(const String&);
         
-    bool NODELETE enabled() const;
+    NODELETE bool enabled() const;
     void setEnabled(bool);
 
-    bool NODELETE muted() const;
-    bool NODELETE mutedForBindings() const;
+    NODELETE bool muted() const;
+    NODELETE bool mutedForBindings() const;
 
     enum class State { Live, Ended };
     State readyState() const { return m_readyState; }
 
-    bool NODELETE ended() const;
+    NODELETE bool ended() const;
 
     virtual RefPtr<MediaStreamTrack> clone();
 
@@ -154,8 +154,8 @@ public:
 
     RealtimeMediaSource& source() const { return m_private->source(); }
     RealtimeMediaSource& sourceForProcessor() const { return m_private->sourceForProcessor(); }
-    MediaStreamTrackPrivate& privateTrack() { return m_private.get(); }
-    const MediaStreamTrackPrivate& privateTrack() const { return m_private.get(); }
+    MediaStreamTrackPrivate& privateTrack() LIFETIME_BOUND { return m_private.get(); }
+    const MediaStreamTrackPrivate& privateTrack() const LIFETIME_BOUND { return m_private.get(); }
 
 #if ENABLE(WEB_AUDIO)
     RefPtr<WebAudioSourceProvider> createAudioSourceProvider();
@@ -190,7 +190,7 @@ public:
     void setMediaStreamId(const String& id) { m_mediaStreamId = id; }
     const String& mediaStreamId() const LIFETIME_BOUND { return m_mediaStreamId; }
 
-    ScriptExecutionContext* NODELETE scriptExecutionContext() const final;
+    NODELETE ScriptExecutionContext* scriptExecutionContext() const final;
 
     class Keeper : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<Keeper> {
     public:
@@ -237,14 +237,15 @@ private:
     void trackConfigurationChanged(MediaStreamTrackPrivate&) final;
 
     // AudioCaptureSource
-    bool NODELETE isCapturingAudio() const final;
-    bool NODELETE wantsToCaptureAudio() const final;
+    bool needsActiveAudioSession() const final;
+    bool wantsToCaptureAudio() const final;
+    bool isListeningToVoiceActivity() const;
 
     RefPtr<MediaSessionManagerInterface> mediaSessionManager() const;
 
 #if !RELEASE_LOG_DISABLED
     ASCIILiteral logClassName() const final { return "MediaStreamTrack"_s; }
-    WTFLogChannel& NODELETE logChannel() const final;
+    NODELETE WTFLogChannel& logChannel() const final;
 #endif
 
     Vector<Observer*> m_observers;

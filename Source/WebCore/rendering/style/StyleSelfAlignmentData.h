@@ -53,7 +53,6 @@ public:
     }
 
     void setPosition(ItemPosition position) { m_position = std::to_underlying(position); }
-    void setPositionType(ItemPositionType positionType) { m_positionType = std::to_underlying(positionType); }
     void setOverflow(OverflowAlignment overflow) { m_overflow = std::to_underlying(overflow); }
 
     ItemPosition position() const { return static_cast<ItemPosition>(m_position); }
@@ -82,9 +81,12 @@ public:
         return position() == ItemPosition::Stretch;
     }
 
+    // Must resolve Auto before calling. Resolves positional and baseline values to Start, Center or End of the container. Normal, stretch and legacy are returned as-is.
+    NODELETE static ItemPosition resolvePositionalAlignment(ItemPosition, LogicalBoxAxis containerAxis, WritingMode containerWritingMode, WritingMode selfWritingMode);
+
     // Must resolve Auto before calling. Normal treated as Start.
     // Returns position adjustment from container's start edge.
-    static LayoutUnit NODELETE adjustmentFromStartEdge(LayoutUnit extraSpace, ItemPosition alignmentPosition, LogicalBoxAxis containerAxis, WritingMode containerWritingMode, WritingMode selfWritingMode);
+    NODELETE static LayoutUnit adjustmentFromStartEdge(LayoutUnit extraSpace, ItemPosition alignmentPosition, LogicalBoxAxis containerAxis, WritingMode containerWritingMode, WritingMode selfWritingMode);
 
     friend bool operator==(const StyleSelfAlignmentData&, const StyleSelfAlignmentData&) = default;
 

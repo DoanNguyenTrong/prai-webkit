@@ -504,6 +504,13 @@ typedef struct HIGH_LEVEL_SPEED_FEATURES {
    *  1: Fast detection
    */
   int screen_detection_mode2_fast_detection;
+
+  /*!
+   *  Decide whether to enable weighted chroma distortion.
+   *  0: Disable
+   *  1: Enable
+   */
+  int weighted_chroma_distortion;
 } HIGH_LEVEL_SPEED_FEATURES;
 
 /*!
@@ -537,12 +544,11 @@ typedef struct FIRST_PASS_SPEED_FEATURES {
 /*!\cond */
 typedef struct TPL_SPEED_FEATURES {
   // GOP length adaptive decision.
-  // If set to 0, tpl model decides whether a shorter gf interval is better.
-  // If set to 1, tpl stats of ARFs from base layer, (base+1) layer and
+  // If set to 0, tpl stats of ARFs from base layer, (base+1) layer and
   // (base+2) layer decide whether a shorter gf interval is better.
-  // If set to 2, tpl stats of ARFs from base layer, (base+1) layer and GF boost
+  // If set to 1, tpl stats of ARFs from base layer, (base+1) layer and GF boost
   // decide whether a shorter gf interval is better.
-  // If set to 3, gop length adaptive decision is disabled.
+  // If set to 2, gop length adaptive decision is disabled.
   int gop_length_decision_method;
   // Prune the intra modes search by tpl.
   // If set to 0, we will search all intra modes from DC_PRED to PAETH_PRED.
@@ -616,7 +622,8 @@ typedef struct GLOBAL_MOTION_SPEED_FEATURES {
   int num_refinement_steps;
 
   // Error advantage threshold level used to determine whether global motion
-  // compensation should be enabled
+  // compensation should be enabled. It Can take values 0 - 2 increasing
+  // aggressiveness of skipping GM in order.
   int gm_erroradv_tr_level;
 } GLOBAL_MOTION_SPEED_FEATURES;
 
@@ -1046,18 +1053,20 @@ typedef struct INTER_MODE_SPEED_FEATURES {
   //   current frame in both past and future direction.
   int prune_comp_ref_frames;
 
-  // Skip the current ref_mv in NEW_MV mode based on mv, rate cost, etc.
-  // This speed feature equaling 0 means no skipping.
-  // If the speed feature equals 1 or 2, skip the current ref_mv in NEW_MV mode
-  // if we have already encountered ref_mv in the drl such that:
-  //  1. The other drl has the same mv during the SIMPLE_TRANSLATION search
-  //     process as the current mv.
-  //  2. The rate needed to encode the current mv is larger than that for the
-  //     other ref_mv.
-  // The speed feature equaling 1 means using subpel mv in the comparison.
-  // The speed feature equaling 2 means using fullpel mv in the comparison.
-  // If the speed feature >= 3, skip the current ref_mv in NEW_MV mode based on
-  // known full_mv bestsme and drl cost.
+  // Skip the evaluation of the current ref_mv in NEW_MV mode based on motion
+  // vectors, rate cost, modeled RD cost, and search error:
+  // 0: Disabled.
+  // 1: After subpel search, skip if subpel MV is identical to an earlier DRL
+  //    candidate and rate cost is worse/equal.
+  // 2, 3: In addition to 1, prune based on modeled RD cost when rate is worse
+  // (level 2: relaxed threshold for ref_mv_idx < 2 and resolution < 720p, level
+  // 3: strict threshold). 4: In addition to post-subpel pruning, skip before
+  // subpel search if the
+  //    full-pel search MV is identical to an earlier DRL candidate and full-pel
+  //    rate cost is worse/equal.
+  // 5, 6: In addition to 4, skip before subpel search if full-pel search error
+  //    and drl_cost are worse (level 5: relaxed threshold with 25% margin,
+  //    level 6: strict threshold).
   int skip_newmv_in_drl;
 
   // This speed feature checks duplicate ref MVs among NEARESTMV, NEARMV,
@@ -1240,12 +1249,17 @@ typedef struct INTER_MODE_SPEED_FEATURES {
   // Percentage of scaling used to increase the rd cost of warp mode so that
   // encoder decisions are biased against local warp, favoring low complexity
   // modes.
-  int bias_warp_mode_rd_scale_pct;
+  float bias_warp_mode_rd_scale_pct;
 
   // Percentage of scaling used to increase the rd cost of obmc motion mode so
   // that encoder decisions are biased against local obmc, favoring low
   // complexity modes.
   float bias_obmc_mode_rd_scale_pct;
+
+  // Percentage of scaling used to increase the rd cost of GLOBALMV and
+  // GLOBAL_GLOBALMV modes of type ROTZOOM so that encoder decisions are biased
+  // against these modes, favoring low complexity modes.
+  float bias_gm_mode_rd_scale_pct;
 
   // Avoid further evaluation of compound modes using top estimate RD Costs of
   // compound average.
@@ -1255,6 +1269,14 @@ typedef struct INTER_MODE_SPEED_FEATURES {
 
   // Skip interinter wedge search based on MSE between the two predictors.
   int skip_interinter_wedge_search_based_on_mse;
+
+  // Enable/disable model RD based fast compound wedge mask search.
+  int enable_comp_wedge_search_using_model_rd;
+
+  // Avoid further evaluation of interintra modes using top estimate RD Costs of
+  // smooth interintra. Values are 0 (not used),1 - 2 with progressively
+  // increasing aggressiveness, i.e., decreasing number of top candidates.
+  int skip_interintra_using_top_smooth_rd_lvl;
 } INTER_MODE_SPEED_FEATURES;
 
 typedef struct INTERP_FILTER_SPEED_FEATURES {
@@ -1841,6 +1863,16 @@ typedef struct REAL_TIME_SPEED_FEATURES {
 
   // Force selective cdf update.
   int selective_cdf_update;
+  // Use IntraBC for realtime mode.
+  int rt_use_intrabc;
+  // Prune IntraBC for nonrd pickmode.
+  int rt_prune_intrabc_nonrd;
+  // Fallback search mode for IntraBC on hash misses in nonrd pickmode.
+  // 0: Full pixel search (Diamond/Hex search)
+  // 1: Block Vector Predictor (BVP) only
+  // 2: BVP + 12-point integer offset probe
+  // 3: Skip fallback search entirely (Hash-only)
+  int rt_intrabc_miss_mode;
 
   // Force only single reference (LAST) for prediction.
   int force_only_last_ref;

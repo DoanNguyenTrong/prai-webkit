@@ -25,30 +25,14 @@
 
 #pragma once
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
-#include "WebGPUBufferBindingLayout.h"
-#include "WebGPUExternalTextureBindingLayout.h"
-#include "WebGPUSamplerBindingLayout.h"
-#include "WebGPUStorageTextureBindingLayout.h"
-#include "WebGPUTextureBindingLayout.h"
-#include <WebCore/WebGPUIntegralTypes.h>
-#include <WebCore/WebGPUShaderStage.h>
-#include <optional>
+#include <WebCore/WebGPUCppAPI.h>
 
 namespace WebKit::WebGPU {
 
-struct BindGroupLayoutEntry {
-    WebCore::WebGPU::Index32 binding { 0 };
-    WebCore::WebGPU::ShaderStageFlags visibility;
-
-    std::optional<BufferBindingLayout> buffer;
-    std::optional<SamplerBindingLayout> sampler;
-    std::optional<TextureBindingLayout> texture;
-    std::optional<StorageTextureBindingLayout> storageTexture;
-    std::optional<ExternalTextureBindingLayout> externalTexture;
-};
+using BindGroupLayoutEntry = ::WebGPU::BindGroupLayoutEntry;
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

@@ -25,53 +25,8 @@
 
 #include "config.h"
 #include "ServiceWorkerContextData.h"
-#include <wtf/CrossThreadCopier.h>
 
 namespace WebCore {
-
-ServiceWorkerContextData ServiceWorkerContextData::isolatedCopy() const &
-{
-    return {
-        jobDataIdentifier,
-        registration.isolatedCopy(),
-        serviceWorkerIdentifier,
-        script.isolatedCopy(),
-        certificateInfo.isolatedCopy(),
-        contentSecurityPolicy.isolatedCopy(),
-        crossOriginEmbedderPolicy.isolatedCopy(),
-        referrerPolicy.isolatedCopy(),
-        scriptURL.isolatedCopy(),
-        workerType,
-        loadedFromDisk,
-        lastNavigationWasAppInitiated,
-        crossThreadCopy(scriptResourceMap),
-        serviceWorkerPageIdentifier,
-        crossThreadCopy(navigationPreloadState),
-        crossThreadCopy(routes)
-    };
-}
-
-ServiceWorkerContextData ServiceWorkerContextData::isolatedCopy() &&
-{
-    return {
-        jobDataIdentifier,
-        WTF::move(registration).isolatedCopy(),
-        serviceWorkerIdentifier,
-        WTF::move(script).isolatedCopy(),
-        WTF::move(certificateInfo).isolatedCopy(),
-        WTF::move(contentSecurityPolicy).isolatedCopy(),
-        WTF::move(crossOriginEmbedderPolicy).isolatedCopy(),
-        WTF::move(referrerPolicy).isolatedCopy(),
-        WTF::move(scriptURL).isolatedCopy(),
-        workerType,
-        loadedFromDisk,
-        lastNavigationWasAppInitiated,
-        crossThreadCopy(WTF::move(scriptResourceMap)),
-        serviceWorkerPageIdentifier,
-        crossThreadCopy(WTF::move(navigationPreloadState)),
-        crossThreadCopy(WTF::move(routes))
-    };
-}
 
 ServiceWorkerContextData ServiceWorkerContextData::copy() const
 {
@@ -83,6 +38,7 @@ ServiceWorkerContextData ServiceWorkerContextData::copy() const
         certificateInfo,
         contentSecurityPolicy,
         crossOriginEmbedderPolicy,
+        ipAddressSpace,
         referrerPolicy,
         scriptURL,
         workerType,
@@ -91,7 +47,8 @@ ServiceWorkerContextData ServiceWorkerContextData::copy() const
         scriptResourceMap,
         serviceWorkerPageIdentifier,
         navigationPreloadState,
-        map(routes, [](auto& route) { return route.copy(); })
+        map(routes, [](auto& route) { return route.copy(); }),
+        globalPrivacyControlEnabled
     };
 }
 

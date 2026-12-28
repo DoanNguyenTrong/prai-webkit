@@ -32,9 +32,10 @@
 namespace WebCore {
 
 template<typename T, typename... Parameters, typename... Arguments>
-void IDBActiveDOMObject::performCallbackOnOriginThread(Ref<T>&& object, void (T::*method)(Parameters...), Arguments&&... arguments)
+void IDBActiveDOMObject::performCallbackOnOriginThread(Ref<T>&& objectMoveIn, void (T::*method)(Parameters...), Arguments&&... arguments)
 {
-    ASSERT(&originThread() == &object->originThread());
+    Ref object = WTF::move(objectMoveIn);
+    RELEASE_ASSERT(&originThread() == &object->originThread());
 
     if (canCurrentThreadAccessThreadLocalData(object->originThread())) {
         (object.get().*method)(std::forward<Arguments>(arguments)...);

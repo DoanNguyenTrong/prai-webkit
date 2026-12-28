@@ -53,7 +53,7 @@ bool FETileSoftwareApplier::apply(const Filter& filter, std::span<const Ref<Filt
     auto maxResultRect = result.maxEffectRect(filter);
     maxResultRect.scale(filter.filterScale());
 
-    auto tileImage = ImageBuffer::create(tileRect.size(), filter.renderingMode(), RenderingPurpose::Unspecified, 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8);
+    auto tileImage = ImageBuffer::create(tileRect.size(), filter.renderingMode(), RenderingPurpose::Unspecified, 1, ColorSpace::SRGB(), PixelFormat::BGRA8);
     if (!tileImage)
         return false;
 
@@ -61,10 +61,14 @@ bool FETileSoftwareApplier::apply(const Filter& filter, std::span<const Ref<Filt
     tileImageContext.translate(-tileRect.location());
     tileImageContext.drawImageBuffer(*inputImage, inputImageRect.location());
 
+    RefPtr tileNativeImage = ImageBuffer::sinkIntoNativeImage(WTF::move(tileImage));
+    if (!tileNativeImage)
+        return false;
+
     AffineTransform patternTransform;
     patternTransform.translate(tileRect.location() - maxResultRect.location());
 
-    auto pattern = Pattern::create({ tileImage.releaseNonNull() }, { true, true, patternTransform });
+    auto pattern = Pattern::create(tileNativeImage.releaseNonNull(), { true, true, patternTransform });
 
     auto& resultContext = resultImage->context();
     resultContext.setFillPattern(WTF::move(pattern));

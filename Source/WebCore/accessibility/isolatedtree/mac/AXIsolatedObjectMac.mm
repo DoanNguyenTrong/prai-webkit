@@ -61,6 +61,7 @@ void appendPlatformProperties(AXPropertyVector& properties, OptionSet<AXProperty
 
     setProperty(AXProperty::HasApplePDFAnnotationAttribute, object->hasApplePDFAnnotationAttribute());
     setProperty(AXProperty::SpeakAs, object->speakAs());
+    setProperty(AXProperty::SelectedOptionCheckmark, object->selectedOptionCheckmark());
     if (object->isStaticText()) {
         auto style = object->stylesForAttributedString();
         // Font and TextColor are handled in initializeBasePlatformProperties, since ignored objects could be "containers" where those styles are set.
@@ -76,7 +77,7 @@ void appendPlatformProperties(AXPropertyVector& properties, OptionSet<AXProperty
     }
 
     if (object->shouldCacheStringValue())
-        setProperty(AXProperty::StringValue, object->stringValue().isolatedCopy());
+        setProperty(AXProperty::StringValue, object->stringValue());
 
     setProperty(AXProperty::RemoteFramePlatformElement, object->remoteFramePlatformElement());
     setProperty(AXProperty::RemoteFrameProcessIdentifier, object->remoteFramePID());
@@ -206,7 +207,7 @@ std::optional<NSRange> AXIsolatedObject::visibleCharacterRange() const
         auto markerRange = textMarkerRange();
         if (!markerRange)
             return { };
-        return NSMakeRange(0, markerRange.toString().length());
+        return NSMakeRange(0, markerRange.length());
     }
 
     RefPtr current = const_cast<AXIsolatedObject*>(this);
@@ -236,9 +237,8 @@ std::optional<NSRange> AXIsolatedObject::visibleCharacterRange() const
     NSRange finalRange = NSMakeRange(0, 0);
 
     while (currentRuns) {
-        auto iterator = mostRecentlyPaintedText.find(current->objectID());
-        if (iterator != mostRecentlyPaintedText.end()) {
-            const LineRange& range = iterator->value;
+        if (auto paintedRange = mostRecentlyPaintedText.getOptional(current->objectID())) {
+            const LineRange& range = *paintedRange;
 
             if (!markerPriorToPaintedText) {
                 // This specifically only counts rendered characters (and collapsed whitespace), excluding "emitted"
@@ -249,7 +249,7 @@ std::optional<NSRange> AXIsolatedObject::visibleCharacterRange() const
 
                 // Points to the last text position of the text belonging to this object that *was not* painted.
                 markerPriorToPaintedText = AXTextMarker { *current, renderedCharactersPriorToStartLine };
-                finalRange.location = AXTextMarkerRange { WTF::move(thisFirstMarker), *markerPriorToPaintedText }.toString().length();
+                finalRange.location = AXTextMarkerRange { WTF::move(thisFirstMarker), *markerPriorToPaintedText }.length();
             }
             unsigned visibleCharactersUpToEndLine = currentRuns->runLengthSumTo(range.endLineIndex);
             lastVisibleMarker = AXTextMarker { *current, visibleCharactersUpToEndLine };
@@ -264,7 +264,7 @@ std::optional<NSRange> AXIsolatedObject::visibleCharacterRange() const
     }
 
     AXTextMarkerRange visibleTextRange = AXTextMarkerRange { WTF::move(*markerPriorToPaintedText), WTF::move(*lastVisibleMarker) };
-    finalRange.length = visibleTextRange.toString().length();
+    finalRange.length = visibleTextRange.length();
     return finalRange;
 }
 
@@ -327,6 +327,13 @@ AXTextMarkerRange AXIsolatedObject::textMarkerRange() const
     AXTextMarkerRange range { thisMarker, thisMarker };
     auto startMarker = thisMarker.toTextRunMarker(stopAtID);
     auto endMarker = startMarker.findLastBefore(stopAtID);
+    // A native text control renders one more trailing newline than its value contains, so end before
+    // it to keep this range's text and length equal to the value.
+    if (RefPtr endObject = endMarker.isolatedObject()) {
+        auto collapsedOffset = Accessibility::offsetOfCollapsedTrailingNewline(*endObject, endObject->textRuns());
+        if (collapsedOffset && endMarker.offset() > *collapsedOffset)
+            endMarker = AXTextMarker { *endObject, *collapsedOffset };
+    }
     if (endMarker.isValid() && endMarker.isInTextRun()) {
         // One or more of our descendants have text, so let's form a range from the first and last text positions.
         range = { WTF::move(startMarker), WTF::move(endMarker) };
@@ -342,18 +349,20 @@ AXTextMarkerRange AXIsolatedObject::textMarkerRangeForNSRange(const NSRange& ran
     if (range.location == NSNotFound)
         return { };
 
-    if (auto text = textContent()) {
+    // This fast path treats `range` as offsets into textContent(), so it includes the newlines
+    // emitted at block boundaries. A marker's offset indexes its object's text runs instead,
+    // which don't. Thus only take the fast path when the object actually holds all of the text,
+    // leaving anything spanning a block boundary to the walk below.
+    const auto* runs = textRuns();
+    if (auto text = runs ? textContent() : std::nullopt; text && runs->totalLength() == text->length()) {
         unsigned start = range.location;
         unsigned end = range.location + range.length;
         if (start < text->length() && end <= text->length())
             return { tree().treeID(), objectID(), start, end };
     }
 
-    if (std::optional markerRange = Accessibility::markerRangeFrom(range, *this)) {
-        if (range.length > markerRange->toString().length())
-            return { };
+    if (std::optional markerRange = Accessibility::markerRangeFrom(range, *this))
         return WTF::move(*markerRange);
-    }
     return { };
 }
 
@@ -368,7 +377,19 @@ unsigned AXIsolatedObject::textLength() const
     AX_ASSERT(isTextControl());
     AX_ASSERT(!isMainThread());
 
-    return textMarkerRange().toString().length();
+    // The marker range spans the control's rendered inner text, one character longer than the value
+    // when the value ends in a line break, so leave that newline out to match the main thread's count.
+    auto range = textMarkerRange();
+    unsigned length = range.length();
+    auto lastMarker = range.end().toTextRunMarker();
+    if (RefPtr lastObject = lastMarker.isolatedObject()) {
+        auto collapsedOffset = Accessibility::offsetOfCollapsedTrailingNewline(*lastObject, lastObject->textRuns());
+        if (collapsedOffset && lastMarker.offset() > *collapsedOffset) {
+            AX_ASSERT(length);
+            return length ? length - 1 : 0;
+        }
+    }
+    return length;
 }
 
 RetainPtr<id> AXIsolatedObject::remoteFramePlatformElement() const
@@ -465,9 +486,9 @@ String AXIsolatedObject::computedRoleString() const
 {
     AX_ASSERT(_AXGetClientForCurrentRequestUntrusted() != kAXClientTypeVoiceOver);
 
-    return Accessibility::retrieveValueFromMainThreadWithTimeoutAndDefault([context = mainThreadContext()] () -> String {
+    return Accessibility::retrieveValueFromMainThreadWithTimeoutAndDefault([context = mainThreadContext()] -> String {
         if (RefPtr object = context.axObjectOnMainThread())
-            return object->computedRoleString().isolatedCopy();
+            return object->computedRoleString();
         return { };
     }, Accessibility::GeneralPropertyTimeout, const_cast<AXIsolatedObject*>(this)->rolePlatformString());
 }

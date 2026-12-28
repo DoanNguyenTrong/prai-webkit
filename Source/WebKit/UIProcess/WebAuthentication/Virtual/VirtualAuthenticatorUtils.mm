@@ -32,6 +32,7 @@
 #include <WebCore/WebAuthenticationConstants.h>
 #include <WebCore/WebAuthenticationUtils.h>
 #include <pal/crypto/CryptoDigest.h>
+#include <wtf/Borrow.h>
 #include <wtf/cocoa/TypeCastsCocoa.h>
 #include <wtf/cocoa/VectorCocoa.h>
 
@@ -50,11 +51,14 @@ uint8_t flagsForConfig(const VirtualAuthenticatorConfiguration& config)
 
 RetainPtr<SecKeyRef> createPrivateKey()
 {
+    // FIXME: rdar://195715455 Stop using the deprecated kSecAttrKeySizeInBits.
+ALLOW_DEPRECATED_DECLARATIONS_BEGIN
     NSDictionary* options = @{
         (id)kSecAttrKeyType: (id)kSecAttrKeyTypeECSECPrimeRandom,
         (id)kSecAttrKeyClass: (id)kSecAttrKeyClassPrivate,
         (id)kSecAttrKeySizeInBits: @256,
     };
+ALLOW_DEPRECATED_DECLARATIONS_END
     RetainPtr<SecKeyRef> key;
     RetainPtr<CFErrorRef> error;
     {
@@ -92,9 +96,9 @@ std::pair<Vector<uint8_t>, Vector<uint8_t>> credentialIdAndCosePubKeyForPrivateK
     {
         // COSE Encoding
         Vector<uint8_t> x(ES256FieldElementLength);
-        [nsPublicKeyData getBytes:x.mutableSpan().data() range:NSMakeRange(1, ES256FieldElementLength)];
+        [nsPublicKeyData getBytes:borrow(x)->mutableSpan().data() range:NSMakeRange(1, ES256FieldElementLength)];
         Vector<uint8_t> y(ES256FieldElementLength);
-        [nsPublicKeyData getBytes:y.mutableSpan().data() range:NSMakeRange(1 + ES256FieldElementLength, ES256FieldElementLength)];
+        [nsPublicKeyData getBytes:borrow(y)->mutableSpan().data() range:NSMakeRange(1 + ES256FieldElementLength, ES256FieldElementLength)];
         cosePublicKey = encodeES256PublicKeyAsCBOR(WTF::move(x), WTF::move(y));
     }
     return std::pair { credentialId, cosePublicKey };
@@ -114,11 +118,14 @@ String base64PrivateKey(RetainPtr<SecKeyRef> privateKey)
 
 RetainPtr<SecKeyRef> privateKeyFromBase64(const String& base64PrivateKey)
 {
+    // FIXME: rdar://195715455 Stop using the deprecated kSecAttrKeySizeInBits.
+ALLOW_DEPRECATED_DECLARATIONS_BEGIN
     NSDictionary* options = @{
         (id)kSecAttrKeyType: (id)kSecAttrKeyTypeECSECPrimeRandom,
         (id)kSecAttrKeyClass: (id)kSecAttrKeyClassPrivate,
         (id)kSecAttrKeySizeInBits: @256,
     };
+ALLOW_DEPRECATED_DECLARATIONS_END
     RetainPtr<NSData> privateKey = adoptNS([[NSData alloc] initWithBase64EncodedString:base64PrivateKey.createNSString().get() options:0]);
     RetainPtr<SecKeyRef> key;
     RetainPtr<CFErrorRef> error;
@@ -135,8 +142,8 @@ RetainPtr<SecKeyRef> privateKeyFromBase64(const String& base64PrivateKey)
 
 Vector<uint8_t> signatureForPrivateKey(RetainPtr<SecKeyRef> privateKey, const Vector<uint8_t>& authData, const Vector<uint8_t>& clientDataHash)
 {
-    RetainPtr dataToSign = adoptNS([[NSMutableData alloc] initWithBytes:authData.span().data() length:authData.size()]);
-    [dataToSign appendBytes:clientDataHash.span().data() length:clientDataHash.size()];
+    RetainPtr dataToSign = adoptNS([[NSMutableData alloc] initWithBytes:borrow(authData)->span().data() length:authData.size()]);
+    [dataToSign appendBytes:borrow(clientDataHash)->span().data() length:clientDataHash.size()];
     RetainPtr<CFDataRef> signature;
     {
         CFErrorRef rawError = nullptr;

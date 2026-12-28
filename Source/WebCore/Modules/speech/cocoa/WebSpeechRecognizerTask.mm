@@ -40,6 +40,9 @@ static constexpr size_t maximumRecognitionDuration = 60 * 60;
 
 NS_ASSUME_NONNULL_BEGIN
 
+// FIXME: rdar://194882546 ('SFSpeechRecognitionResult' is deprecated, use SpeechAnalyzer)
+ALLOW_DEPRECATED_DECLARATIONS_BEGIN
+
 @interface WebSpeechRecognizerTaskImpl : NSObject<SFSpeechRecognitionTaskDelegate, SFSpeechRecognizerDelegate> {
 @private
     WTF::Markable<WebCore::SpeechRecognitionConnectionClientIdentifier> _identifier;
@@ -111,8 +114,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)callbackWithTranscriptions:(NSArray<SFTranscription *> *)transcriptions isFinal:(BOOL)isFinal
 {
-    Vector<WebCore::SpeechRecognitionAlternativeData> alternatives;
-    alternatives.reserveInitialCapacity(_maxAlternatives);
+    Vector<WebCore::SpeechRecognitionAlternativeData> alternatives(ReserveCapacityTag { }, _maxAlternatives);
     for (SFTranscription* transcription in transcriptions) {
         // FIXME: <rdar://73629573> get confidence of SFTranscription when possible.
         double maxConfidence = 0.0;
@@ -251,6 +253,8 @@ NS_ASSUME_NONNULL_BEGIN
 }
 
 @end
+
+ALLOW_DEPRECATED_DECLARATIONS_END
 
 @implementation WebSpeechRecognizerTask
 

@@ -31,6 +31,7 @@
 #include "Interpreter.h"
 #include "JSFunctionInlines.h"
 #include "ThrowScope.h"
+#include <wtf/TZoneMallocInlines.h>
 
 namespace JSC {
 
@@ -63,7 +64,6 @@ void MicrotaskCall::unlinkOrUpgradeImpl(VM&, CodeBlock* oldCodeBlock, CodeBlock*
         remove();
 
     if (newCodeBlock && m_codeBlock == oldCodeBlock) {
-        newCodeBlock->m_shouldAlwaysBeInlined = false;
         m_addressForCall = newCodeBlock->jitCode()->addressForCall();
         m_codeBlock = newCodeBlock;
         m_numParameters = newCodeBlock->numParameters();
@@ -73,16 +73,20 @@ void MicrotaskCall::unlinkOrUpgradeImpl(VM&, CodeBlock* oldCodeBlock, CodeBlock*
     m_addressForCall = nullptr;
 }
 
-void MicrotaskCall::visitWeak(VM& vm)
+void MicrotaskCall::clear()
 {
-    if ((m_functionExecutable && !vm.heap.isMarked(m_functionExecutable)) || (m_codeBlock && !vm.heap.isMarked(m_codeBlock))) {
-        if (isOnList())
-            remove();
-        m_addressForCall = nullptr;
-        m_codeBlock = nullptr;
-        m_functionExecutable = nullptr;
-        m_numParameters = 0;
-    }
+    if (isOnList())
+        remove();
+    m_addressForCall = nullptr;
+    m_codeBlock = nullptr;
+    m_functionExecutable = nullptr;
+    m_numParameters = 0;
+}
+
+void MicrotaskCall::reconcileWeakReferencesAtGCEnd(VM& vm)
+{
+    if ((m_functionExecutable && !vm.heap.isMarked(m_functionExecutable)) || (m_codeBlock && !vm.heap.isMarked(m_codeBlock)))
+        clear();
 }
 
 } // namespace JSC

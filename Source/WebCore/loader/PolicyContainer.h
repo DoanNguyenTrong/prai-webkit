@@ -28,6 +28,7 @@
 #include <WebCore/ContentSecurityPolicyResponseHeaders.h>
 #include <WebCore/CrossOriginEmbedderPolicy.h>
 #include <WebCore/CrossOriginOpenerPolicy.h>
+#include <WebCore/DocumentIsolationPolicy.h>
 #include <WebCore/IPAddressSpace.h>
 #include <WebCore/ReferrerPolicy.h>
 
@@ -39,15 +40,15 @@ struct PolicyContainer {
     ContentSecurityPolicyResponseHeaders contentSecurityPolicyResponseHeaders;
     CrossOriginEmbedderPolicy crossOriginEmbedderPolicy;
     CrossOriginOpenerPolicy crossOriginOpenerPolicy;
+    DocumentIsolationPolicy documentIsolationPolicy;
     ReferrerPolicy referrerPolicy = ReferrerPolicy::Default;
     IPAddressSpace ipAddressSpace = IPAddressSpace::Public;
 
     friend bool operator==(const PolicyContainer&, const PolicyContainer&) = default;
-
-    PolicyContainer isolatedCopy() const &;
-    PolicyContainer isolatedCopy() &&;
 };
 
 WEBCORE_EXPORT void addPolicyContainerHeaders(ResourceResponse&, const PolicyContainer&);
 
 } // namespace WebCore
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::PolicyContainer> = true;

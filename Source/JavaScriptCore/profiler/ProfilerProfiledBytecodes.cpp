@@ -30,7 +30,7 @@
 #include "ObjectConstructor.h"
 #include "ProfilerDumper.h"
 
-namespace JSC { namespace Profiler {
+namespace JSC::Profiler {
 
 ProfiledBytecodes::ProfiledBytecodes(Bytecodes* bytecodes, CodeBlock* profiledBlock)
     : BytecodeSequence(profiledBlock)
@@ -43,10 +43,9 @@ ProfiledBytecodes::~ProfiledBytecodes() = default;
 Ref<JSON::Value> ProfiledBytecodes::toJSON(Dumper& dumper) const
 {
     auto result = JSON::Object::create();
-    result->setDouble(dumper.keys().m_bytecodesID, m_bytecodes->id());
+    result->setDouble(dumper.keys().m_bytecodesID.get(), m_bytecodes->id());
     addSequenceProperties(dumper, result.get());
     return result;
 }
 
-} } // namespace JSC::Profiler
-
+} // namespace JSC::Profiler

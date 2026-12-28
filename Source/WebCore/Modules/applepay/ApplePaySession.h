@@ -51,6 +51,7 @@ class PaymentContact;
 class PaymentCoordinator;
 class PaymentMethod;
 struct ApplePayCouponCodeUpdate;
+struct ApplePayDelegateSessionUpdate;
 struct ApplePayLineItem;
 struct ApplePayPaymentRequest;
 struct ApplePayShippingMethod;
@@ -87,6 +88,10 @@ public:
     ExceptionOr<void> begin(Document&);
     ExceptionOr<void> abort();
     ExceptionOr<void> completeMerchantValidation(JSC::JSGlobalObject&, JSC::JSValue merchantSession);
+#if ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+    static ExceptionOr<Ref<ApplePaySession>> delegatedWebCheckout(Document&);
+    ExceptionOr<void> completeDelegateValidation(ApplePayDelegateSessionUpdate&&);
+#endif
     ExceptionOr<void> completeShippingMethodSelection(ApplePayShippingMethodUpdate&&);
     ExceptionOr<void> completeShippingContactSelection(ApplePayShippingContactUpdate&&);
     ExceptionOr<void> completePaymentMethodSelection(ApplePayPaymentMethodUpdate&&);
@@ -104,16 +109,25 @@ public:
     const ApplePaySessionPaymentRequest& paymentRequest() const LIFETIME_BOUND { return m_paymentRequest; }
 
 private:
-    ApplePaySession(Document&, unsigned version, ApplePaySessionPaymentRequest&&);
+#if ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+    enum class IsDelegatedWebCheckout : bool { No, Yes };
+    enum class DelegateValidationState : uint8_t { Idle, ValidatingDelegate, ValidationComplete };
+#endif
+
+    ApplePaySession(Document&, unsigned version, ApplePaySessionPaymentRequest&&
+#if ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+        , IsDelegatedWebCheckout = IsDelegatedWebCheckout::No
+#endif
+        );
 
     // ActiveDOMObject.
     void stop() override;
     void suspend(ReasonForSuspension) override;
-    bool NODELETE virtualHasPendingActivity() const final;
+    NODELETE bool virtualHasPendingActivity() const final;
 
     // EventTarget.
     enum EventTargetInterfaceType eventTargetInterface() const override { return EventTargetInterfaceType::ApplePaySession; }
-    ScriptExecutionContext* NODELETE scriptExecutionContext() const override;
+    NODELETE ScriptExecutionContext* scriptExecutionContext() const override;
     void refEventTarget() override { ref(); }
     void derefEventTarget() override { deref(); }
 
@@ -128,23 +142,30 @@ private:
     void didChangeCouponCode(String&& couponCode) override;
 #endif
     void didCancelPaymentSession(PaymentSessionError&&) override;
-
-    PaymentCoordinator& NODELETE paymentCoordinator() const;
-
-    bool NODELETE canBegin() const;
-    bool NODELETE canAbort() const;
-    bool NODELETE canCancel() const;
-    bool NODELETE canCompleteMerchantValidation() const;
-    bool NODELETE canCompleteShippingMethodSelection() const;
-    bool NODELETE canCompleteShippingContactSelection() const;
-    bool NODELETE canCompletePaymentMethodSelection() const;
-#if ENABLE(APPLE_PAY_COUPON_CODE)
-    bool NODELETE canCompleteCouponCodeChange() const;
+#if ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+    void validateDelegate() override;
+    void didCompleteDelegatedWebCheckoutPayment() override;
 #endif
-    bool NODELETE canCompletePayment() const;
-    bool NODELETE canSuspendWithoutCanceling() const;
 
-    bool NODELETE isFinalState() const;
+    NODELETE PaymentCoordinator& paymentCoordinator() const;
+
+    NODELETE bool canBegin() const;
+    NODELETE bool canAbort() const;
+    NODELETE bool canCancel() const;
+    NODELETE bool canCompleteMerchantValidation() const;
+#if ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+    NODELETE bool canCompleteDelegateValidation() const;
+#endif
+    NODELETE bool canCompleteShippingMethodSelection() const;
+    NODELETE bool canCompleteShippingContactSelection() const;
+    NODELETE bool canCompletePaymentMethodSelection() const;
+#if ENABLE(APPLE_PAY_COUPON_CODE)
+    NODELETE bool canCompleteCouponCodeChange() const;
+#endif
+    NODELETE bool canCompletePayment() const;
+    NODELETE bool canSuspendWithoutCanceling() const;
+
+    NODELETE bool isFinalState() const;
 
     enum class State {
         Idle,
@@ -172,6 +193,10 @@ private:
 
     const ApplePaySessionPaymentRequest m_paymentRequest;
     unsigned m_version;
+#if ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+    DelegateValidationState m_delegateValidationState { DelegateValidationState::Idle };
+    IsDelegatedWebCheckout m_isDelegatedWebCheckout;
+#endif
 };
 
 } // namespace WebCore

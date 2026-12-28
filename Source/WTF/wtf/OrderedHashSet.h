@@ -34,8 +34,37 @@
 
 namespace WTF {
 
+/**
+ * @brief OrderedHashSet is a hash set that iterates in insertion order.
+ *
+ * Values are stored in a dense array in insertion order, which is indexed by an
+ * open-addressed hash table of indices. Removing a value leaves a tombstone that is
+ * reclaimed when the table grows, compacts or shrinks. Re-adding a value that is
+ * already in the set does not change its position.
+ *
+ * This is the preferred replacement for HashSet when iteration order must be
+ * deterministic. Compared to ListHashSet, it is faster and more compact, but:
+ * - Values cannot be reordered or inserted at a given position.
+ * - Values do not have stable addresses; they move when the table is rehashed
+ *   or compacted.
+ * - Iterators are invalidated by add() and remove(). To remove values while
+ *   iterating, use removeIf().
+ *
+ * @note Use ListHashSet if you need reordering, positional insertion, stable value
+ * addresses, or removal while iterating.
+ *
+ * @code
+ * OrderedHashSet<String> set;
+ * set.add("b"_s);
+ * set.add("a"_s);
+ * set.add("b"_s); // Already present; stays first.
+ * for (auto& value : set) { } // Iterates "b", then "a".
+ * set.remove("a"_s);
+ * set.removeIf([](auto& value) { return value.startsWith('b'); });
+ * @endcode
+ */
 template<typename ValueArg, typename HashArg, typename TraitsArg, typename Malloc>
-class OrderedHashSet final {
+class WTF_OWNER_TYPE OrderedHashSet final {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(OrderedHashSet);
 private:
     using HashFunctions = HashArg;
@@ -49,7 +78,7 @@ private:
     using HashTableType = OrderedHashTable<ValueType, ValueType, IdentityExtractor, HashFunctions, ValueTraits, ValueTraits, Malloc>;
 
 public:
-    struct AddResult {
+    struct WTF_VIEW_TYPE AddResult {
         using IteratorType = OrderedHashTableConstIterator<HashTableType, ValueType>;
         IteratorType iterator;
         bool isNewEntry;
@@ -177,6 +206,7 @@ public:
 
     bool remove(iterator it)
     {
+        crashIfBorrowed();
         if (it == end())
             return false;
         m_impl.remove(it);
@@ -197,6 +227,7 @@ public:
 
     TakeType take(iterator it)
     {
+        crashIfBorrowed();
         if (it == end())
             return ValueTraits::take(ValueTraits::emptyValue());
         auto result = ValueTraits::take(WTF::move(const_cast<ValueType&>(*it)));
@@ -206,8 +237,8 @@ public:
 
     TakeType takeAny() { return take(begin()); }
 
-    const ValueType& first() const { ASSERT(!isEmpty()); return *begin(); }
-    const ValueType& last() const { ASSERT(!isEmpty()); return *rbegin(); }
+    const ValueType& first() const LIFETIME_BOUND { ASSERT(!isEmpty()); return *begin(); }
+    const ValueType& last() const LIFETIME_BOUND { ASSERT(!isEmpty()); return *rbegin(); }
 
     static bool isValidValue(const ValueType& value)
     {
@@ -224,6 +255,11 @@ public:
     }
 
 private:
+    // Private for now to hide from the SaferCPP checker until we've finished adoption.
+    template<typename> friend class Borrow;
+    bool setIsBorrowed(bool isBorrowed) const { return m_impl.setIsBorrowed(isBorrowed); }
+    void crashIfBorrowed() const { m_impl.crashIfBorrowed(); }
+
     HashTableType m_impl;
 };
 

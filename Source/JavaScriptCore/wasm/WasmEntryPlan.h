@@ -66,7 +66,7 @@ public:
         if (Options::enableWasmDebugger()) [[unlikely]] {
             // Skip if already populated by the streaming path (StreamingCompiler::addBytes).
             if (m_moduleInformation->debugInfo->source.isEmpty())
-                m_moduleInformation->debugInfo->takeSource(WTF::move(m_source));
+                m_moduleInformation->debugInfo->takeSource(Vector<uint8_t>(m_moduleInformation->retainedBinary()));
         }
 #endif
         return WTF::move(m_moduleInformation);
@@ -76,12 +76,6 @@ public:
     {
         RELEASE_ASSERT(!failed() && !hasWork());
         return WTF::move(m_wasmToWasmExitStubs);
-    }
-
-    Vector<Vector<UnlinkedWasmToWasmCall>> takeWasmToWasmCallsites()
-    {
-        RELEASE_ASSERT(!failed() && !hasWork());
-        return WTF::move(m_unlinkedWasmToWasmCalls);
     }
 
     Vector<MacroAssemblerCodeRef<WasmEntryPtrTag>> takeWasmToJSExitStubs()
@@ -105,12 +99,13 @@ public:
 
     virtual void completeInStreaming() = 0;
     virtual void didCompileFunctionInStreaming() = 0;
-    virtual void didFailInStreaming(String&&) = 0;
+    virtual void didFailInStreaming(RefPtr<StringImpl>&&) = 0;
 
 private:
     class ThreadCountHolder;
     friend class ThreadCountHolder;
     friend class StreamingPlan;
+    friend class StreamingCompiler;
 
 protected:
     // For some reason friendship doesn't extend to parent classes...
@@ -118,14 +113,18 @@ protected:
 
     bool parseAndValidateModule(std::span<const uint8_t>);
 
-    const char* NODELETE stateString(State);
+    NODELETE const char* stateString(State);
     void moveToState(State);
     bool isComplete() const override { return m_state == State::Completed; }
     void complete() WTF_REQUIRES_LOCK(m_lock) override;
 
     bool failIfMixedExceptionHandlingProposals() WTF_REQUIRES_LOCK(m_lock);
+    // Records a function validation error (lowest index wins) and stops assigning more work.
+    // Completion is deferred to ThreadCountHolder / completeInStreaming so concurrent
+    // workers can still report a lower-index failure.
+    void failFunctionCompilation(FunctionCodeIndex, RefPtr<StringImpl>&& errorMessage, CompilationError = CompilationError::Default) WTF_REQUIRES_LOCK(m_lock);
 
-    virtual bool prepareImpl() = 0;
+    virtual void prepareImpl() = 0;
     virtual void compileFunction(FunctionCodeIndex functionIndex) = 0;
     virtual void didCompleteCompilation() WTF_REQUIRES_LOCK(m_lock) = 0;
 
@@ -134,7 +133,7 @@ protected:
     {
         if (!vector.tryReserveCapacity(size)) [[unlikely]] {
             Locker locker { m_lock };
-            fail(WTF::makeString("Failed allocating enough space for "_s, size, what));
+            fail(WTF::makeString("Failed allocating enough space for "_s, size, what).releaseImpl());
             return false;
         }
         return true;
@@ -145,12 +144,9 @@ protected:
 
     void generateStubsIfNecessary() WTF_REQUIRES_LOCK(m_lock);
 
-    Vector<uint8_t> m_source;
     Vector<MacroAssemblerCodeRef<WasmEntryPtrTag>> m_wasmToWasmExitStubs;
     Vector<MacroAssemblerCodeRef<WasmEntryPtrTag>> m_wasmToJSExitStubs;
-    UncheckedKeyHashSet<uint32_t, DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> m_exportedFunctionIndices;
 
-    Vector<Vector<UnlinkedWasmToWasmCall>> m_unlinkedWasmToWasmCalls;
     StreamingParser m_streamingParser;
     State m_state;
 

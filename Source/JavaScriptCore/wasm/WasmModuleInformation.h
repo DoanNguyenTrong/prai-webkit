@@ -29,6 +29,7 @@
 
 #if ENABLE(WEBASSEMBLY)
 
+#include <JavaScriptCore/MemoryMode.h>
 #include <JavaScriptCore/WasmBranchHints.h>
 #include <JavaScriptCore/WasmFormat.h>
 #include <JavaScriptCore/WasmModuleDebugInfo.h>
@@ -43,10 +44,11 @@ class WebAssemblyCompileOptions;
 namespace Wasm {
 
 struct ModuleDebugInfo;
+struct FunctionDebugInfo;
 
 struct ModuleInformation final : public ThreadSafeRefCounted<ModuleInformation> {
 
-    using BranchHints = UncheckedKeyHashMap<uint32_t, BranchHintMap, IntHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>>;
+    using BranchHints = HashMap<uint32_t, BranchHintMap>;
 
     ModuleInformation();
     ModuleInformation(const ModuleInformation&) = delete;
@@ -108,6 +110,12 @@ struct ModuleInformation final : public ThreadSafeRefCounted<ModuleInformation> 
     FunctionCodeIndex toCodeIndex(FunctionSpaceIndex index) const { ASSERT(importFunctionCount() <= index && index < functionIndexSpaceSize()); return FunctionCodeIndex(index - importFunctionCount()); }
     FunctionSpaceIndex toSpaceIndex(FunctionCodeIndex index) const { ASSERT(index < internalFunctionCount()); return FunctionSpaceIndex(index + importFunctionCount()); }
 
+#if ENABLE(WEBASSEMBLY_DEBUGGER)
+    FunctionDebugInfo& ensureFunctionDebugInfo(FunctionCodeIndex) const;
+    bool isInstructionStart(uint32_t moduleOffset) const;
+    JS_EXPORT_PRIVATE RefPtr<StringImpl> declaredName() const;
+#endif
+
 
     uint32_t memoryCount() const { return memories.size(); }
     uint32_t tableCount() const { return tables.size(); }
@@ -119,6 +127,15 @@ struct ModuleInformation final : public ThreadSafeRefCounted<ModuleInformation> 
     const TableInformation& table(unsigned index) const { return tables[index]; }
     const GlobalInformation& global(unsigned index) const { return globals[index]; }
 
+    // Signaling relies on 32-bit addresses + PROT_NONE redzone. Memory64 and non-zero
+    // multi-memories must always use explicit bounds checks.
+    MemoryMode memoryModeForAccess(unsigned memoryIndex, MemoryMode memory0Mode) const
+    {
+        if (memoryIndex || memory(memoryIndex).isMemory64())
+            return MemoryMode::BoundsChecking;
+        return memory0Mode;
+    }
+
     bool isDeclaredFunction(FunctionSpaceIndex index) const { return m_declaredFunctions.contains(index); }
     void addDeclaredFunction(FunctionSpaceIndex index) { m_declaredFunctions.set(index); }
 
@@ -127,10 +144,14 @@ struct ModuleInformation final : public ThreadSafeRefCounted<ModuleInformation> 
 
     size_t functionWasmSizeImportSpace(FunctionSpaceIndex index) const { return functionWasmSize(toCodeIndex(index)); }
 
+    uint8_t functionFlags(FunctionCodeIndex index) const
+    {
+        return functions[index].flags.load();
+    }
+
     size_t functionWasmSize(FunctionCodeIndex index) const
     {
         ASSERT(index < internalFunctionCount());
-        ASSERT(functions[index].finishedValidating);
         return functions[index].end - functions[index].start;
     }
 
@@ -138,7 +159,7 @@ struct ModuleInformation final : public ThreadSafeRefCounted<ModuleInformation> 
     bool usesSIMD(FunctionCodeIndex index) const
     {
         ASSERT(index < internalFunctionCount());
-        ASSERT(functions[index].finishedValidating);
+        ASSERT(functionFlags(index) & FunctionData::finishedValidatingBit);
 
         // See also: B3Procedure::usesSIMD().
         if (!Options::useWasmSIMD())
@@ -147,16 +168,15 @@ struct ModuleInformation final : public ThreadSafeRefCounted<ModuleInformation> 
             return true;
         ASSERT(Options::useWasmIPInt());
 
-        return functions[index].usesSIMD;
+        return functionFlags(index) & FunctionData::usesSIMDBit;
     }
-    void markUsesSIMD(FunctionCodeIndex index) { ASSERT(index < internalFunctionCount()); ASSERT(!functions[index].finishedValidating); functions[index].usesSIMD = true; }
 
-    bool usesExceptions(FunctionCodeIndex index) const { ASSERT(index < internalFunctionCount()); ASSERT(functions[index].finishedValidating); return functions[index].usesExceptions; }
-    void markUsesExceptions(FunctionCodeIndex index) { ASSERT(index < internalFunctionCount()); ASSERT(!functions[index].finishedValidating); functions[index].usesExceptions = true; }
-    bool usesAtomics(FunctionCodeIndex index) const { ASSERT(index < internalFunctionCount()); ASSERT(functions[index].finishedValidating); return functions[index].usesAtomics; }
-    void markUsesAtomics(FunctionCodeIndex index) { ASSERT(index < internalFunctionCount()); ASSERT(!functions[index].finishedValidating); functions[index].usesAtomics = true; }
-
-    void doneSeeingFunction(FunctionCodeIndex index) { ASSERT(index < internalFunctionCount()); ASSERT(!functions[index].finishedValidating); functions[index].finishedValidating = true; }
+    void markFunctionSeen(FunctionCodeIndex index, bool usesSIMD) const
+    {
+        ASSERT(index < internalFunctionCount());
+        uint8_t bits = FunctionData::finishedValidatingBit | (usesSIMD ? FunctionData::usesSIMDBit : 0);
+        functions[index].flags.setBits(bits);
+    }
 
     bool hasGCObjectTypes() const { return m_hasGCObjectTypes; }
 
@@ -184,8 +204,8 @@ struct ModuleInformation final : public ThreadSafeRefCounted<ModuleInformation> 
     size_t totalFunctionSize() const { return m_totalFunctionSize; }
 
     void applyCompileOptions(const WebAssemblyCompileOptions&);
-    bool importedStringConstantsEquals(const String& expected) const { return m_importedStringConstants && m_importedStringConstants.value() == expected; }
-    bool builtinSetsInclude(const String& qualifiedName) const { return m_qualifiedBuiltinSetNames.contains(qualifiedName); }
+    bool importedStringConstantsEquals(StringImpl* moduleName) const { return m_importedStringConstants && equal(m_importedStringConstants->get(), moduleName); }
+    bool builtinSetsInclude(StringImpl* moduleName) const { return m_qualifiedBuiltinSetNames.containsIf([&](auto& name) { return equal(name.get(), moduleName); }); }
 
     // nameSection is read from compiler threads (lock-free via atomic pointer)
     // and written from the main thread when the custom "name" section is parsed.
@@ -202,8 +222,59 @@ struct ModuleInformation final : public ThreadSafeRefCounted<ModuleInformation> 
 
     Vector<MemoryInformation> memories;
     bool m_hasGCObjectTypes { false };
-    mutable Atomic<bool> m_usesLegacyExceptions { false };
-    mutable Atomic<bool> m_usesModernExceptions { false };
+    static constexpr uint8_t legacyExceptionsBit = 1 << 0;
+    static constexpr uint8_t modernExceptionsBit = 1 << 1;
+
+    void recordExceptionProposals(bool usesLegacy, bool usesModern) const
+    {
+        uint8_t bits = (usesLegacy ? legacyExceptionsBit : 0) | (usesModern ? modernExceptionsBit : 0);
+        if (bits)
+            m_exceptionProposals.exchangeOr<MemoryOrder::Relaxed>(bits);
+    }
+
+    bool hasMixedExceptionProposals() const
+    {
+        constexpr uint8_t bothBits = legacyExceptionsBit | modernExceptionsBit;
+        return (m_exceptionProposals.loadRelaxed() & bothBits) == bothBits;
+    }
+
+    // With lazy parsing we let the first type of exception handling win. Any functions using the other
+    // proposal will fail to validate.
+    bool claimExceptionProposal(bool usesLegacy, bool usesModern) const
+    {
+        if (usesLegacy == usesModern)
+            return !usesLegacy;
+        uint8_t desired = usesLegacy ? legacyExceptionsBit : modernExceptionsBit;
+        uint8_t current = m_exceptionProposals.loadRelaxed();
+        if (current == desired)
+            return true;
+        if (current)
+            return false;
+        uint8_t previous = m_exceptionProposals.compareExchangeStrong<MemoryOrder::Relaxed>(0, desired);
+        return !previous || previous == desired;
+    }
+
+    bool allowsSpeculativeExceptionProposal(bool usesLegacy, bool usesModern) const
+    {
+        if (usesLegacy == usesModern)
+            return !usesLegacy;
+        uint8_t desired = usesLegacy ? legacyExceptionsBit : modernExceptionsBit;
+        return m_exceptionProposals.loadRelaxed() == desired;
+    }
+
+    mutable Atomic<uint8_t> m_exceptionProposals { 0 };
+
+    std::span<const uint8_t> retainedBinary() const LIFETIME_BOUND { return m_retainedBinary.span(); }
+    bool hasRetainedBinary() const { return !m_retainedBinary.isEmpty(); }
+    bool isRetainedBinary(std::span<const uint8_t> bytes) const
+    {
+        return hasRetainedBinary() && m_retainedBinary.span().data() == bytes.data() && m_retainedBinary.size() == bytes.size();
+    }
+    void setRetainedBinary(Vector<uint8_t>&& binary)
+    {
+        ASSERT(m_retainedBinary.isEmpty());
+        m_retainedBinary = WTF::move(binary);
+    }
 
     Vector<FunctionData> functions;
 
@@ -218,12 +289,20 @@ struct ModuleInformation final : public ThreadSafeRefCounted<ModuleInformation> 
     Vector<CustomSection> customSections;
     BranchHints branchHints;
     std::optional<uint32_t> numberOfDataSegments;
-    using ConstantExpressionAndSourceOffset = std::pair<Vector<uint8_t>, size_t>;
-    Vector<ConstantExpressionAndSourceOffset> constantExpressions;
-    Name sourceMappingURL;
+    struct ConstantExpression {
+        BorrowedOrOwnedBytes bytes;
+        size_t sourceOffset { 0 };
+        uint32_t maxStackHeight { 0 };
+    };
+    Vector<ConstantExpression> constantExpressions;
+    String sourceURL;
+    uint64_t requestIdentifier { 0 };
+    String sourceMappingURL;
 #if ENABLE(WEBASSEMBLY_DEBUGGER)
     std::unique_ptr<Wasm::ModuleDebugInfo> debugInfo;
 #endif
+
+    Vector<uint8_t> m_retainedBinary;
 
     BitVector m_declaredFunctions;
     BitVector m_declaredExceptions;
@@ -237,8 +316,8 @@ private:
 
     Vector<Ref<const RTT>> m_rtts;
 
-    std::optional<String> m_importedStringConstants;
-    Vector<String> m_qualifiedBuiltinSetNames;
+    std::optional<RefPtr<StringImpl>> m_importedStringConstants;
+    Vector<RefPtr<StringImpl>> m_qualifiedBuiltinSetNames;
     Ref<NameSection> m_nameSection;
     RefPtr<NameSection> m_retiredNameSection;
     std::atomic<NameSection*> m_nameSectionPtr { nullptr };

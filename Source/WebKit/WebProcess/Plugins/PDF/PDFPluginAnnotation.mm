@@ -36,6 +36,7 @@
 #import <PDFKit/PDFKit.h>
 #import <WebCore/CSSPrimitiveValue.h>
 #import <WebCore/CSSPropertyNames.h>
+#import <WebCore/CommonAtomStrings.h>
 #import <WebCore/DocumentEventLoop.h>
 #import <WebCore/DocumentView.h>
 #import <WebCore/ElementInlines.h>
@@ -50,7 +51,7 @@
 #import <WebCore/HTMLTextAreaElement.h>
 #import <WebCore/Page.h>
 
-#import "PDFKitSoftLink.h"
+#import <pal/cocoa/PDFKitSoftLink.h>
 
 namespace WebKit {
 using namespace WebCore;
@@ -73,11 +74,11 @@ void PDFPluginAnnotation::attach(Element* parent)
 
     m_parent = parent;
     Ref element = createAnnotationElement();
-    m_element = element.copyRef();
+    lazyInitialize(m_element, element.copyRef());
 
     if (!element->hasClass())
         element->setAttributeWithoutSynchronization(classAttr, "annotation"_s);
-    element->setAttributeWithoutSynchronization(x_apple_pdf_annotationAttr, "true"_s);
+    element->setAttributeWithoutSynchronization(x_apple_pdf_annotationAttr, trueAtom());
     element->addEventListener(eventNames().changeEvent, *m_eventListener);
     element->addEventListener(eventNames().blurEvent, *m_eventListener);
 
@@ -102,7 +103,7 @@ PDFPluginAnnotation::~PDFPluginAnnotation()
 
     m_eventListener->setAnnotation(nullptr);
 
-    protect(protect(element->document())->eventLoop())->queueTask(TaskSource::InternalAsyncTask, [weakElement = WeakPtr<Node, WeakPtrImplWithEventTargetData> { element.get() }]() {
+    protect(element->document())->queueTask(TaskSource::InternalAsyncTask, [weakElement = WeakPtr<Node, WeakPtrImplWithEventTargetData> { element.get() }] {
         if (RefPtr element = weakElement.get())
             element->remove();
     });
@@ -113,10 +114,10 @@ void PDFPluginAnnotation::updateGeometry()
     auto annotationRect = m_plugin->pluginBoundsForAnnotation(m_annotation.get());
 
     Ref styledElement = downcast<StyledElement>(*element());
-    styledElement->setInlineStyleProperty(CSSPropertyWidth, annotationRect.size.width, CSSUnitType::CSS_PX);
-    styledElement->setInlineStyleProperty(CSSPropertyHeight, annotationRect.size.height, CSSUnitType::CSS_PX);
-    styledElement->setInlineStyleProperty(CSSPropertyLeft, annotationRect.origin.x, CSSUnitType::CSS_PX);
-    styledElement->setInlineStyleProperty(CSSPropertyTop, annotationRect.origin.y, CSSUnitType::CSS_PX);
+    styledElement->setInlineStyleProperty(CSSPropertyID::Width, annotationRect.size.width, CSSUnitType::Px);
+    styledElement->setInlineStyleProperty(CSSPropertyID::Height, annotationRect.size.height, CSSUnitType::Px);
+    styledElement->setInlineStyleProperty(CSSPropertyID::Left, annotationRect.origin.x, CSSUnitType::Px);
+    styledElement->setInlineStyleProperty(CSSPropertyID::Top, annotationRect.origin.y, CSSUnitType::Px);
 }
 
 bool PDFPluginAnnotation::handleEvent(Event& event)

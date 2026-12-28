@@ -53,6 +53,7 @@
 #include <wtf/URL.h>
 #include <wtf/UUID.h>
 #include <wtf/ZippedRange.h>
+#include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GMallocString.h>
 #include <wtf/glib/GSpanExtras.h>
 #include <wtf/glib/GThreadSafeWeakPtr.h>
@@ -95,20 +96,8 @@
 #include "WebKitWebSourceGStreamer.h"
 #endif
 
-#if USE(GSTREAMER_WEBRTC)
-#include "GStreamerRTPVideoRotationHeaderExtension.h"
-#include <gst/webrtc/webrtc-enumtypes.h>
-#endif
-
 #if USE(GSTREAMER_GL)
 #include <gst/gl/gl.h>
-#endif
-
-#if USE(GSTREAMER_FULL) && GST_CHECK_VERSION(1, 18, 0) && !GST_CHECK_VERSION(1, 20, 0)
-#define IS_GST_FULL_1_18 1
-#include <gst/gstinitstaticplugins.h>
-#else
-#define IS_GST_FULL_1_18 0
 #endif
 
 #if USE(GBM)
@@ -127,7 +116,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(WebCoreLogObserver);
 static GstClockTime s_webkitGstInitTime;
 static bool s_isGstDebugDotFilesSupportEnabled;
 
-[[nodiscard]] GstPad* webkitGstGhostPadFromStaticTemplate(GstStaticPadTemplate* staticPadTemplate, CStringView name, GstPad* target)
+[[nodiscard]] GstPad* webkitGstGhostPadFromStaticTemplate(GstStaticPadTemplate* staticPadTemplate, UTF8CStringView name, GstPad* target)
 {
     GstPad* pad;
     GRefPtr padTemplate = gst_static_pad_template_get(staticPadTemplate);
@@ -164,6 +153,11 @@ bool getVideoSizeAndFormatFromCaps(const GstCaps* caps, WebCore::IntSize& size, 
     if (!areEncryptedCaps(caps) && (!gst_structure_has_name(structure, "video/x-raw") || gst_structure_has_field(structure, "format"))) {
         if (!GST_VIDEO_INFO_WIDTH(&info) && !gst_video_info_from_caps(&info, caps))
             return false;
+
+        if (!GST_VIDEO_INFO_WIDTH(&info) || !GST_VIDEO_INFO_HEIGHT(&info)) {
+            GST_WARNING("Missing width or height in %" GST_PTR_FORMAT, caps);
+            return false;
+        }
 
         if (GST_VIDEO_INFO_FPS_N(&info))
             gst_util_fraction_to_double(GST_VIDEO_INFO_FPS_N(&info), GST_VIDEO_INFO_FPS_D(&info), &frameRate);
@@ -309,32 +303,35 @@ std::optional<WebCore::IntSize> getDisplaySize(WebCore::IntSize originalSize, in
     return computedSize;
 }
 
+static bool isProtocolAllowedByEnvironment(StringView protocol)
+{
+    auto additionalProtocols = StringView::fromLatin1(std::getenv("WEBKIT_GST_ALLOWED_URI_PROTOCOLS"));
+    for (auto additionalProtocol : additionalProtocols.split(',')) {
+        if (additionalProtocol.trim(deprecatedIsSpaceOrNewline).toString().convertToLowercaseWithoutLocale() == protocol)
+            return true;
+    }
+    return false;
+}
+
 bool isProtocolAllowed(const WTF::URL& url)
 {
-    HashSet<String> allowedProtocols = { "blob"_s, "data"_s, "file"_s, "http"_s, "https"_s };
+    static NeverDestroyed<HashSet<String>> allowedProtocols = std::initializer_list<String> {
+        "blob"_s, "data"_s, "file"_s, "http"_s, "https"_s,
 #if ENABLE(MEDIA_SOURCE)
-    allowedProtocols.add("mediasourceblob"_s);
+        "mediasourceblob"_s,
 #endif
 #if ENABLE(MEDIA_STREAM)
-    allowedProtocols.add("mediastream"_s);
+        "mediastream"_s,
 #endif
+    };
 
-    // Parse and add protocols from environment variable
-    auto additionalProtocols = String::fromLatin1(std::getenv("WEBKIT_GST_ALLOWED_URI_PROTOCOLS"));
-    if (!additionalProtocols.isEmpty()) {
-        for (auto protocols : additionalProtocols.split(',')) {
-            auto trimmedProtocol = protocols.trim(deprecatedIsSpaceOrNewline).convertToLowercaseWithoutLocale();
-            if (!trimmedProtocol.isEmpty())
-                allowedProtocols.add(trimmedProtocol);
-        }
-    }
-
-    auto protocol = url.protocol().toString().convertToLowercaseWithoutLocale();
-    bool isAllowed = !protocol.isEmpty() && (allowedProtocols.contains(protocol)
+    auto protocol = url.protocol();
+    bool isAllowed = !protocol.isEmpty() && (allowedProtocols->contains<StringViewHashTranslator>(protocol)
+        || isProtocolAllowedByEnvironment(protocol)
         || LegacySchemeRegistry::schemeIsHandledBySchemeHandler(protocol));
 
-    GST_DEBUG("URL: %s", url.string().utf8().data());
-    GST_DEBUG("Requested protocol: %s (allowed: %s)", protocol.utf8().data(), isAllowed ? "yes" : "no");
+    GST_DEBUG("URL: %s", url.string());
+    GST_DEBUG("Requested protocol: %s (allowed: %s)", protocol, isAllowed ? "yes" : "no");
 
     return isAllowed;
 }
@@ -357,7 +354,7 @@ std::optional<TrackID> getStreamIdFromPad(const GRefPtr<GstPad>& pad)
 
 std::optional<TrackID> getStreamIdFromStream(const GRefPtr<GstStream>& stream)
 {
-    auto streamIdAsString = CStringView::unsafeFromUTF8(gst_stream_get_stream_id(stream.get()));
+    auto streamIdAsString = UTF8CStringView::unsafeFromUTF8(gst_stream_get_stream_id(stream.get()));
     if (!streamIdAsString) {
         GST_DEBUG_OBJECT(stream.get(), "Failed to get stream-id from stream");
         return std::nullopt;
@@ -386,7 +383,7 @@ std::optional<TrackID> parseStreamId(const String& stringId)
     return parseIntegerAllowingTrailingJunk<TrackID>(stringId.substring(position + 1));
 }
 
-CStringView capsMediaType(const GstCaps* caps)
+UTF8CStringView capsMediaType(const GstCaps* caps)
 {
     ASSERT(caps);
     GstStructure* structure = gst_caps_get_structure(caps, 0);
@@ -479,9 +476,9 @@ bool ensureGStreamerInitialized()
         int argc = parameters.size() + 1;
         char** argv = g_new0(char*, argc + 1);
         auto argvSpan = unsafeMakeSpan(argv, argc);
-        argvSpan[0] = g_strdup(FileSystem::currentExecutableName().data());
+        argvSpan[0] = gStrdup(FileSystem::currentExecutableName());
         for (auto [arg, parameter] : zippedRange(argvSpan.subspan(1), parameters))
-            arg = g_strdup(parameter.utf8().data());
+            arg = gStrdup(makeUTF8CString(parameter));
 
         GUniqueOutPtr<GError> error;
         isGStreamerInitialized = gst_init_check(&argc, &argv, &error.outPtr());
@@ -496,7 +493,7 @@ bool ensureGStreamerInitialized()
         s_isGstDebugDotFilesSupportEnabled = false;
 #endif
         if (isFastMallocEnabled()) {
-            auto disableFastMalloc = CStringView::unsafeFromUTF8(getenv("WEBKIT_GST_DISABLE_FAST_MALLOC"));
+            auto disableFastMalloc = UTF8CStringView::unsafeFromUTF8(getenv("WEBKIT_GST_DISABLE_FAST_MALLOC"));
             if (!disableFastMalloc || disableFastMalloc == "0"_s)
                 gst_allocator_set_default(GST_ALLOCATOR(g_object_new(gst_allocator_fast_malloc_get_type(), nullptr)));
         }
@@ -528,10 +525,6 @@ void registerWebKitGStreamerElements()
     bool registryWasUpdated = false;
     std::call_once(onceFlag, [&registryWasUpdated] {
 
-#if IS_GST_FULL_1_18
-        gst_init_static_plugins();
-#endif
-
         // Rank guidelines are as following:
         // - Use GST_RANK_PRIMARY for elements meant to be auto-plugged and for which we know
         //   there's no other alternative outside of WebKit.
@@ -553,10 +546,6 @@ void registerWebKitGStreamerElements()
 #endif
         registerInternalVideoEncoder();
 
-#if USE(GSTREAMER_WEBRTC)
-        gst_element_register(nullptr, "webkitrtpvideorotationheaderextension", GST_RANK_MARGINAL, WEBKIT_TYPE_GST_RTP_VIDEO_ROTATION_HEADER_EXTENSION);
-#endif
-
 #if ENABLE(MEDIA_SOURCE)
         gst_element_register(nullptr, "webkitmediasrc", GST_RANK_PRIMARY, WEBKIT_TYPE_MEDIA_SRC);
 #endif
@@ -575,19 +564,27 @@ void registerWebKitGStreamerElements()
         // We don't want autoaudiosink to autoplug our sink.
         gst_element_register(0, "webkitaudiosink", GST_RANK_NONE, WEBKIT_TYPE_AUDIO_SINK);
 
-        // Prevent decodebin(3) from auto-plugging hlsdemux if it was disabled. UAs should be able
+        // Prevent decodebin2 from auto-plugging hlsdemux if it was disabled. UAs should be able
         // to fallback to MSE when this happens.
-        auto hlsSupport = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_HLS_SUPPORT"));
+        auto hlsSupport = UTF8CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_HLS_SUPPORT"));
         if (!hlsSupport || hlsSupport == "0"_s) {
             if (GRefPtr factory = adoptGRef(gst_element_factory_find("hlsdemux")))
                 gst_plugin_feature_set_rank(GST_PLUGIN_FEATURE_CAST(factory.get()), GST_RANK_NONE);
         }
 
-        // Prevent decodebin(3) from auto-plugging dashdemux if it was disabled. UAs should be able
+        // Prevent decodebin2 from auto-plugging dashdemux if it was disabled. UAs should be able
         // to fallback to MSE when this happens.
-        auto dashSupport = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_DASH_SUPPORT"));
+        auto dashSupport = UTF8CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_DASH_SUPPORT"));
         if (!dashSupport || dashSupport == "0"_s) {
             if (GRefPtr factory = adoptGRef(gst_element_factory_find("dashdemux")))
+                gst_plugin_feature_set_rank(GST_PLUGIN_FEATURE_CAST(factory.get()), GST_RANK_NONE);
+        }
+
+        // Prevent decodebin2 from auto-plugging mssdemux if it was disabled. UAs should be able
+        // to fallback to MSE when this happens.
+        auto mssSupport = UTF8CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_MSS_SUPPORT"));
+        if (!mssSupport || mssSupport == "0"_s) {
+            if (GRefPtr factory = adoptGRef(gst_element_factory_find("mssdemux")))
                 gst_plugin_feature_set_rank(GST_PLUGIN_FEATURE_CAST(factory.get()), GST_RANK_NONE);
         }
 
@@ -609,7 +606,7 @@ void registerWebKitGStreamerElements()
         // The VAAPI plugin is not much maintained anymore and prone to rendering issues. In the
         // mid-term we will leverage the new stateless VA decoders. Disable the legacy plugin,
         // unless the WEBKIT_GST_ENABLE_LEGACY_VAAPI environment variable is set to 1.
-        auto enableLegacyVAAPIPlugin = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_LEGACY_VAAPI"));
+        auto enableLegacyVAAPIPlugin = UTF8CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_ENABLE_LEGACY_VAAPI"));
         if (enableLegacyVAAPIPlugin.isEmpty() || enableLegacyVAAPIPlugin == "0"_s) {
             auto* registry = gst_registry_get();
             if (GRefPtr vaapiPlugin = adoptGRef(gst_registry_find_plugin(registry, "vaapi")))
@@ -665,7 +662,7 @@ void registerActivePipeline(const GRefPtr<GstElement>& pipeline, const String& p
         key = name.span();
     }
     Locker locker { s_activePipelinesMapLock };
-    activePipelinesMap().add(key, GRefPtr<GstElement>(pipeline));
+    activePipelinesMap().add(WTF::move(key), GRefPtr<GstElement>(pipeline));
 }
 
 void unregisterPipeline(const GRefPtr<GstElement>& pipeline)
@@ -696,7 +693,7 @@ void WebCoreLogObserver::didLogMessage(const WTFLogChannel& channel, WTFLogLevel
     const char* file = location ? location->file : __FILE__;
     const char* function = location ? location->function : __FUNCTION__;
     int line = location ? location->line : __LINE__;
-    gst_debug_log(debugCategory(), gstDebugLevel, file, function, line, nullptr, "%s", logString.utf8().data());
+    SAFE_GST_DEBUG_LOG(debugCategory(), gstDebugLevel, file, function, line, nullptr, "%s", logString);
 #else
     UNUSED_PARAM(channel);
     UNUSED_PARAM(level);
@@ -809,13 +806,11 @@ MediaTime fromGstClockTime(GstClockTime time)
 
 RefPtr<GstMappedOwnedBuffer> GstMappedOwnedBuffer::create(GRefPtr<GstBuffer>&& buffer)
 {
-    auto* mappedBuffer = new GstMappedOwnedBuffer(WTF::move(buffer));
-    if (!mappedBuffer->isValid()) {
-        delete mappedBuffer;
+    Ref mappedBuffer = adoptRef(*new GstMappedOwnedBuffer(WTF::move(buffer)));
+    if (!mappedBuffer->isValid())
         return nullptr;
-    }
 
-    return adoptRef(mappedBuffer);
+    return mappedBuffer;
 }
 
 RefPtr<GstMappedOwnedBuffer> GstMappedOwnedBuffer::create(const GRefPtr<GstBuffer>& buffer)
@@ -948,11 +943,59 @@ size_t GstMappedFrame::planeHeight(uint32_t planeIndex) const
 }
 
 #if USE(GSTREAMER_GL)
-GLuint GstMappedFrame::textureID(int planeIndex) const
+GstGLMemory* GstMappedFrame::glMemory(uint32_t planeIndex) const
 {
     RELEASE_ASSERT(isValid());
     RELEASE_ASSERT(m_frame.map->flags & GST_MAP_GL);
-    return *reinterpret_cast<GLuint*>(m_frame.data[planeIndex]);
+    RELEASE_ASSERT(planeIndex < GST_VIDEO_INFO_N_PLANES(&m_frame.info));
+    return GST_GL_MEMORY_CAST(m_frame.map[planeIndex].memory);
+}
+
+unsigned GstMappedFrame::textureID(uint32_t planeIndex) const
+{
+    return gst_gl_memory_get_texture_id(glMemory(planeIndex));
+}
+
+IntSize GstMappedFrame::textureSize(uint32_t planeIndex) const
+{
+    auto* memory = glMemory(planeIndex);
+    return { gst_gl_memory_get_texture_width(memory), gst_gl_memory_get_texture_height(memory) };
+}
+
+unsigned GstMappedFrame::textureFormat(uint32_t planeIndex) const
+{
+    auto format = gst_gl_memory_get_texture_format(glMemory(planeIndex));
+    switch (format) {
+    case GST_GL_RED:
+        if (GST_VIDEO_INFO_COMP_DEPTH(&m_frame.info, planeIndex) == 8)
+            return GST_GL_R8;
+        return GST_GL_R16;
+    case GST_GL_RG:
+        if (GST_VIDEO_INFO_COMP_DEPTH(&m_frame.info, planeIndex) == 8)
+            return GST_GL_RG8;
+        return GST_GL_RG16;
+    case GST_GL_RGB:
+        if (GST_VIDEO_INFO_COMP_DEPTH(&m_frame.info, planeIndex) == 8)
+            return GST_GL_RGB8;
+        return GST_GL_RGB16;
+    case GST_GL_RGBA:
+        if (GST_VIDEO_INFO_COMP_DEPTH(&m_frame.info, planeIndex) == 8)
+            return GST_GL_RGBA8;
+        return GST_GL_RGBA16;
+    default:
+        break;
+    }
+    return format;
+}
+
+void GstMappedFrame::waitForCPUSyncIfNeeded() const
+{
+    RELEASE_ASSERT(isValid());
+    if (!m_needsCPUSync)
+        return;
+
+    if (auto* meta = gst_buffer_get_gl_sync_meta(m_frame.buffer))
+        gst_gl_sync_meta_wait_cpu(meta, reinterpret_cast<GstGLBaseMemory*>(gst_buffer_peek_memory(m_frame.buffer, 0))->context);
 }
 #endif
 
@@ -1181,17 +1224,17 @@ GstElement* /* (transfer floating) */ createAutoAudioSink(const String& role)
         auto* role = reinterpret_cast<StringImpl*>(userData);
         auto* objectClass = G_OBJECT_GET_CLASS(object);
         if (role && g_object_class_find_property(objectClass, "stream-properties")) {
-            GUniquePtr<GstStructure> properties(gst_structure_new("stream-properties", "media.role", G_TYPE_STRING, role->utf8().data(), nullptr));
+            GUniquePtr<GstStructure> properties(gstStructureNew("stream-properties", "media.role", G_TYPE_STRING, makeUTF8CString(*role)));
             g_object_set(object, "stream-properties", properties.get(), nullptr);
 IGNORE_WARNINGS_BEGIN("cast-align")
-            GST_DEBUG("Set media.role as %s on %" GST_PTR_FORMAT, role->utf8().data(), GST_ELEMENT_CAST(object));
+            GST_DEBUG("Set media.role as %s on %" GST_PTR_FORMAT, *role, GST_ELEMENT_CAST(object));
 IGNORE_WARNINGS_END
         }
         if (g_object_class_find_property(objectClass, "client-name")) {
             auto& clientName = getApplicationName();
-            g_object_set(object, "client-name", clientName.ascii().data(), nullptr);
+            g_object_set(object, "client-name", makeUTF8CString(clientName).legacyCStringPointer(), nullptr);
         }
-    }), role.isolatedCopy().releaseImpl().leakRef(), static_cast<GClosureNotify>([](gpointer userData, GClosure*) {
+    }), String { role }.releaseImpl().leakRef(), static_cast<GClosureNotify>([](gpointer userData, GClosure*) {
         if (auto* roleImpl = reinterpret_cast<StringImpl*>(userData))
             roleImpl->deref();
     }), static_cast<GConnectFlags>(0));
@@ -1216,7 +1259,68 @@ GstElement* /* (transfer floating) */ createPlatformAudioSink(const String& role
     return audioSink;
 }
 
-bool webkitGstSetElementStateSynchronously(GstElement* pipeline, GstState targetState, Function<bool(GstMessage*)>&& messageHandler)
+#if ENABLE(MEDIA_STREAM)
+std::pair<String, GRefPtr<GstDevice>> gstResolveAudioOutputDevice(const String& deviceId)
+{
+    auto resolvedId = deviceId;
+    if (resolvedId == "default"_s) {
+        const auto& devices = GStreamerAudioCaptureDeviceManager::singleton().speakerDevices();
+        if (!devices.isEmpty()) [[likely]] {
+            const auto idx = devices.findIf([](const CaptureDevice& device) {
+                return device.isDefault();
+            });
+            resolvedId = idx == notFound ? devices.first().persistentId() : devices[idx].persistentId();
+        }
+    }
+    GRefPtr<GstDevice> device;
+    if (auto captureDevice = GStreamerAudioCaptureDeviceManager::singleton().gstreamerDeviceWithUID(resolvedId))
+        device = captureDevice->device();
+    return { resolvedId, device };
+}
+
+bool gstApplyAudioSinkDevice(GstElement* audioSink, const GRefPtr<GstDevice>& device, const String& deviceId)
+{
+    bool changed = false;
+
+    // Handle mixer-based audio sink: switch the mixer pipeline.
+    if (WEBKIT_IS_AUDIO_SINK(audioSink))
+        return webkitAudioSinkSetDevice(audioSink, deviceId, device);
+
+    if (GST_IS_BIN(audioSink)) {
+        for (auto* element : GstIteratorAdaptor<GstElement>(gst_bin_iterate_sinks(GST_BIN_CAST(audioSink)))) {
+            if (gstApplyAudioSinkDevice(element, device, deviceId))
+                changed = true;
+        }
+        return changed;
+    }
+
+    if (gstElementFactoryEquals(audioSink, "fakeaudiosink"_s) || gstElementFactoryEquals(audioSink, "fakesink"_s)) {
+#if ENABLE(DEVELOPER_MODE)
+        // Testing bots have fakeaudiosink upranked to run layout tests, so in that case consider the change done.
+        GST_DEBUG_OBJECT(audioSink, "Found fake sink, considering the change done for testing.");
+        return true;
+#else
+        GST_WARNING_OBJECT(audioSink, "Skipped unexpected fake sink, your audio configuration may have issues.");
+        return changed;
+#endif
+    }
+
+    GRefPtr<GstDevice> resolvedDevice = device;
+    if (!resolvedDevice) {
+        resolvedDevice = gstResolveAudioOutputDevice("default"_s).second;
+        if (!resolvedDevice) {
+            GST_WARNING_OBJECT(audioSink, "No default audio output device found, your audio configuration may have issues.");
+            return changed;
+        }
+    }
+
+    changed = !!gst_device_reconfigure_element(resolvedDevice.get(), audioSink);
+    GST_DEBUG_OBJECT(audioSink, "%s element '%s' with device %s<%p>.", changed ? "Reconfigured" : "Skipped", GST_ELEMENT_NAME(audioSink), GST_OBJECT_NAME(resolvedDevice.get()), resolvedDevice.get());
+    return changed;
+}
+#endif
+
+bool webkitGstSetElementStateSynchronously(GstElement* pipeline, GstState targetState, NOESCAPE const Function<bool(GstMessage*)>& messageHandler)
 {
     GST_DEBUG_OBJECT(pipeline, "Setting state to %s", gst_state_get_name(targetState));
 
@@ -1264,20 +1368,20 @@ bool webkitGstSetElementStateSynchronously(GstElement* pipeline, GstState target
 
 GstBuffer* /* (transfer full) */ gstBufferNewWrappedFast(void* data, size_t length)
 {
-    return gst_buffer_new_wrapped_full(static_cast<GstMemoryFlags>(0), data, length, 0, length, data, fastFree);
+    return gst_buffer_new_wrapped_full(static_cast<GstMemoryFlags>(0), data, length, 0, length, data, fastFreeCallback);
 }
 
-GstElement* /* (transfer floating) */ makeGStreamerElement(CStringView factoryName, const String& name)
+GstElement* /* (transfer floating) */ makeGStreamerElement(UTF8CStringView factoryName, const String& name)
 {
     static Lock lock;
     static Vector<String> cache WTF_GUARDED_BY_LOCK(lock);
-    auto* element = gst_element_factory_make(factoryName.utf8(), name.isEmpty() ? nullptr : name.ascii().data());
+    auto* element = gst_element_factory_make(factoryName.utf8(), name.isEmpty() ? nullptr : makeUTF8CString(name).legacyCStringPointer());
     Locker locker { lock };
     if (!element) {
         String factoryNameString(factoryName.span());
         if (!cache.contains(factoryNameString)) {
             cache.append(WTF::move(factoryNameString));
-            WTFLogAlways("GStreamer element %s not found. Please install it", factoryName.utf8());
+            SAFE_WTFLOGALWAYS("GStreamer element %s not found. Please install it", factoryName);
             ASSERT_NOT_REACHED_WITH_MESSAGE("GStreamer element %s not found. Please install it", factoryName.utf8());
         }
     }
@@ -1285,96 +1389,8 @@ GstElement* /* (transfer floating) */ makeGStreamerElement(CStringView factoryNa
     return element;
 }
 
-#if USE(GSTREAMER_WEBRTC)
-static ASCIILiteral webrtcStatsTypeName(int value)
-{
-    switch (value) {
-    case GST_WEBRTC_STATS_CODEC:
-        return "codec"_s;
-    case GST_WEBRTC_STATS_INBOUND_RTP:
-        return "inbound-rtp"_s;
-    case GST_WEBRTC_STATS_OUTBOUND_RTP:
-        return "outbound-rtp"_s;
-    case GST_WEBRTC_STATS_REMOTE_INBOUND_RTP:
-        return "remote-inbound-rtp"_s;
-    case GST_WEBRTC_STATS_REMOTE_OUTBOUND_RTP:
-        return "remote-outbound-rtp"_s;
-    case GST_WEBRTC_STATS_CSRC:
-        return "csrc"_s;
-    case GST_WEBRTC_STATS_PEER_CONNECTION:
-        return "peer-connection"_s;
-    case GST_WEBRTC_STATS_TRANSPORT:
-        return "transport"_s;
-    case GST_WEBRTC_STATS_STREAM:
-        return "stream"_s;
-    case GST_WEBRTC_STATS_DATA_CHANNEL:
-        return "data-channel"_s;
-    case GST_WEBRTC_STATS_LOCAL_CANDIDATE:
-        return "local-candidate"_s;
-    case GST_WEBRTC_STATS_REMOTE_CANDIDATE:
-        return "remote-candidate"_s;
-    case GST_WEBRTC_STATS_CANDIDATE_PAIR:
-        return "candidate-pair"_s;
-    case GST_WEBRTC_STATS_CERTIFICATE:
-        return "certificate"_s;
-    }
-    ASSERT_NOT_REACHED();
-    return nullptr;
-}
-
-static ASCIILiteral webrtcDtlsTransportStateName(int value)
-{
-    switch (value) {
-    case GST_WEBRTC_DTLS_TRANSPORT_STATE_NEW:
-        return "new"_s;
-    case GST_WEBRTC_DTLS_TRANSPORT_STATE_CLOSED:
-        return "closed"_s;
-    case GST_WEBRTC_DTLS_TRANSPORT_STATE_FAILED:
-        return "failed"_s;
-    case GST_WEBRTC_DTLS_TRANSPORT_STATE_CONNECTING:
-        return "connecting"_s;
-    case GST_WEBRTC_DTLS_TRANSPORT_STATE_CONNECTED:
-        return "connected"_s;
-    }
-    ASSERT_NOT_REACHED();
-    return nullptr;
-}
-
-#if GST_CHECK_VERSION(1, 28, 0)
-static ASCIILiteral webrtcIceTcpCandidateTypeName(int value)
-{
-    switch (value) {
-    case GST_WEBRTC_ICE_TCP_CANDIDATE_TYPE_NONE:
-        return "none"_s;
-    case GST_WEBRTC_ICE_TCP_CANDIDATE_TYPE_ACTIVE:
-        return "active"_s;
-    case GST_WEBRTC_ICE_TCP_CANDIDATE_TYPE_PASSIVE:
-        return "passive"_s;
-    case GST_WEBRTC_ICE_TCP_CANDIDATE_TYPE_SO:
-        return "so"_s;
-    }
-    ASSERT_NOT_REACHED();
-    return nullptr;
-}
-
-static ASCIILiteral webrtcDtlsRoleName(int value)
-{
-    switch (value) {
-    case GST_WEBRTC_DTLS_ROLE_CLIENT:
-        return "client"_s;
-    case GST_WEBRTC_DTLS_ROLE_SERVER:
-        return "server"_s;
-    case GST_WEBRTC_DTLS_ROLE_UNKNOWN:
-        return "unknown"_s;
-    }
-    ASSERT_NOT_REACHED();
-    return nullptr;
-}
-#endif // GST_CHECK_VERSION
-#endif // USE(GSTREAMER_WEBRTC)
-
 template<typename T>
-std::optional<T> gstStructureGet(const GstStructure* structure, CStringView key)
+std::optional<T> gstStructureGet(const GstStructure* structure, UTF8CStringView key)
 {
     if (!structure) {
         ASSERT_NOT_REACHED_WITH_MESSAGE("tried to access a field of a null GstStructure");
@@ -1408,14 +1424,14 @@ std::optional<T> gstStructureGet(const GstStructure* structure, CStringView key)
     return std::nullopt;
 }
 
-template std::optional<int> gstStructureGet(const GstStructure*, CStringView key);
-template std::optional<int64_t> gstStructureGet(const GstStructure*, CStringView key);
-template std::optional<unsigned> gstStructureGet(const GstStructure*, CStringView key);
-template std::optional<uint64_t> gstStructureGet(const GstStructure*, CStringView key);
-template std::optional<double> gstStructureGet(const GstStructure*, CStringView key);
-template std::optional<bool> gstStructureGet(const GstStructure*, CStringView key);
+template std::optional<int> gstStructureGet(const GstStructure*, UTF8CStringView key);
+template std::optional<int64_t> gstStructureGet(const GstStructure*, UTF8CStringView key);
+template std::optional<unsigned> gstStructureGet(const GstStructure*, UTF8CStringView key);
+template std::optional<uint64_t> gstStructureGet(const GstStructure*, UTF8CStringView key);
+template std::optional<double> gstStructureGet(const GstStructure*, UTF8CStringView key);
+template std::optional<bool> gstStructureGet(const GstStructure*, UTF8CStringView key);
 
-CStringView gstStructureGetString(const GstStructure* structure, CStringView key)
+UTF8CStringView gstStructureGetString(const GstStructure* structure, UTF8CStringView key)
 {
     if (!structure) {
         ASSERT_NOT_REACHED_WITH_MESSAGE("tried to access a field of a null GstStructure");
@@ -1425,21 +1441,21 @@ CStringView gstStructureGetString(const GstStructure* structure, CStringView key
     const GValue* value = gst_structure_get_value(structure, key.utf8());
     if (!value || !G_VALUE_HOLDS_STRING(value))
         return { };
-    return CStringView::unsafeFromUTF8(g_value_get_string(value));
+    return UTF8CStringView::unsafeFromUTF8(g_value_get_string(value));
 }
 
-CStringView gstStructureGetName(const GstStructure* structure)
+UTF8CStringView gstStructureGetName(const GstStructure* structure)
 {
     if (!structure) {
         ASSERT_NOT_REACHED_WITH_MESSAGE("tried to access a field of a null GstStructure");
         return { };
     }
 
-    return CStringView::unsafeFromUTF8(gst_structure_get_name(structure));
+    return UTF8CStringView::unsafeFromUTF8(gst_structure_get_name(structure));
 }
 
 template<typename T>
-Vector<T> gstStructureGetArray(const GstStructure* structure, CStringView key)
+Vector<T> gstStructureGetArray(const GstStructure* structure, UTF8CStringView key)
 {
     static_assert(std::is_same_v<T, int> || std::is_same_v<T, int64_t> || std::is_same_v<T, unsigned>
         || std::is_same_v<T, uint64_t> || std::is_same_v<T, double> || std::is_same_v<T, const GstStructure*>);
@@ -1468,10 +1484,10 @@ Vector<T> gstStructureGetArray(const GstStructure* structure, CStringView key)
     return result;
 }
 
-template Vector<const GstStructure*> gstStructureGetArray(const GstStructure*, CStringView key);
+template Vector<const GstStructure*> gstStructureGetArray(const GstStructure*, UTF8CStringView key);
 
 template<typename T>
-Vector<T> gstStructureGetList(const GstStructure* structure, CStringView key)
+Vector<T> gstStructureGetList(const GstStructure* structure, UTF8CStringView key)
 {
     static_assert(std::is_same_v<T, int> || std::is_same_v<T, int64_t> || std::is_same_v<T, unsigned>
         || std::is_same_v<T, uint64_t> || std::is_same_v<T, double> || std::is_same_v<T, const GstStructure*>);
@@ -1508,12 +1524,12 @@ Vector<T> gstStructureGetList(const GstStructure* structure, CStringView key)
     return result;
 }
 
-template Vector<int> gstStructureGetList(const GstStructure*, CStringView key);
-template Vector<int64_t> gstStructureGetList(const GstStructure*, CStringView key);
-template Vector<unsigned> gstStructureGetList(const GstStructure*, CStringView key);
-template Vector<uint64_t> gstStructureGetList(const GstStructure*, CStringView key);
-template Vector<double> gstStructureGetList(const GstStructure*, CStringView key);
-template Vector<const GstStructure*> gstStructureGetList(const GstStructure*, CStringView key);
+template Vector<int> gstStructureGetList(const GstStructure*, UTF8CStringView key);
+template Vector<int64_t> gstStructureGetList(const GstStructure*, UTF8CStringView key);
+template Vector<unsigned> gstStructureGetList(const GstStructure*, UTF8CStringView key);
+template Vector<uint64_t> gstStructureGetList(const GstStructure*, UTF8CStringView key);
+template Vector<double> gstStructureGetList(const GstStructure*, UTF8CStringView key);
+template Vector<const GstStructure*> gstStructureGetList(const GstStructure*, UTF8CStringView key);
 
 static RefPtr<JSON::Value> gstStructureToJSON(const GstStructure*);
 
@@ -1563,7 +1579,7 @@ static std::optional<RefPtr<JSON::Value>> gstStructureValueToJSON(const GValue* 
         auto resultValue = jsonObject->asObject();
         if (!resultValue)
             return nullptr;
-        auto bigIntValue = JSON::Value::create(makeString(g_value_get_uint64(value)));
+        auto bigIntValue = JSON::Value::create(makeString(g_value_get_uint64(value)).releaseImpl());
         resultValue->setValue("$biguint"_s, bigIntValue->asValue().releaseNonNull());
         return resultValue;
     }
@@ -1573,38 +1589,13 @@ static std::optional<RefPtr<JSON::Value>> gstStructureValueToJSON(const GValue* 
         auto resultValue = jsonObject->asObject();
         if (!resultValue)
             return nullptr;
-        auto bigIntValue = JSON::Value::create(makeString(g_value_get_int64(value)));
+        auto bigIntValue = JSON::Value::create(makeString(g_value_get_int64(value)).releaseImpl());
         resultValue->setValue("$bigint"_s, bigIntValue->asValue().releaseNonNull());
         return resultValue;
     }
 
     if (valueType == G_TYPE_STRING)
-        return JSON::Value::create(String(byteCast<char8_t>(unsafeSpan(g_value_get_string(value)))))->asValue();
-
-#if USE(GSTREAMER_WEBRTC)
-    if (valueType == GST_TYPE_WEBRTC_STATS_TYPE) {
-        auto name = webrtcStatsTypeName(g_value_get_enum(value));
-        if (!name.isEmpty()) [[likely]]
-            return JSON::Value::create(makeString(name))->asValue();
-    }
-    if (valueType == GST_TYPE_WEBRTC_DTLS_TRANSPORT_STATE) {
-        auto name = webrtcDtlsTransportStateName(g_value_get_enum(value));
-        if (!name.isEmpty()) [[likely]]
-            return JSON::Value::create(makeString(name))->asValue();
-    }
-#if GST_CHECK_VERSION(1, 28, 0)
-    if (valueType == GST_TYPE_WEBRTC_ICE_TCP_CANDIDATE_TYPE) {
-        auto name = webrtcIceTcpCandidateTypeName(g_value_get_enum(value));
-        if (!name.isEmpty()) [[likely]]
-            return JSON::Value::create(makeString(name))->asValue();
-    }
-    if (valueType == GST_TYPE_WEBRTC_DTLS_ROLE) {
-        auto name = webrtcDtlsRoleName(g_value_get_enum(value));
-        if (!name.isEmpty()) [[likely]]
-            return JSON::Value::create(makeString(name))->asValue();
-    }
-#endif // GST_CHECK_VERSION
-#endif // USE(GSTREAMER_WEBRTC)
+        return JSON::Value::create(String(byteCast<char8_t>(unsafeSpan(g_value_get_string(value)))).releaseImpl())->asValue();
 
     GST_WARNING("Unhandled GValue type: %s", G_VALUE_TYPE_NAME(value));
     return { };
@@ -1619,7 +1610,7 @@ static RefPtr<JSON::Value> gstStructureToJSON(const GstStructure* structure)
 
     gstStructureForeach(structure, [&](auto id, auto value) -> bool {
         if (auto jsonValue = gstStructureValueToJSON(value))
-            resultValue->setValue(gstIdToString(id), jsonValue->releaseNonNull());
+            resultValue->setValue(gstIdToString(id).releaseImpl(), jsonValue->releaseNonNull());
         return TRUE;
     });
     return resultValue;
@@ -1968,7 +1959,7 @@ void configureMediaStreamAudioDecoder(GstElement* element)
         g_object_set(element, "max-errors", -1, nullptr);
 }
 
-String configureMediaStreamVideoDecoder(GstElement* element)
+void configureMediaStreamVideoDecoder(GstElement* element)
 {
     if (gstObjectHasProperty(element, "automatic-request-sync-points"_s))
         g_object_set(element, "automatic-request-sync-points", TRUE, nullptr);
@@ -1981,22 +1972,6 @@ String configureMediaStreamVideoDecoder(GstElement* element)
 
     if (gstObjectHasProperty(element, "max-errors"_s))
         g_object_set(element, "max-errors", -1, nullptr);
-
-    auto factoryName = CStringView::unsafeFromUTF8(GST_OBJECT_NAME(gst_element_get_factory(element)));
-    StringBuilder builder;
-    builder.append("GStreamer "_s, factoryName.span());
-    if (factoryName == "vp9dec"_s || factoryName == "vp8dec"_s)
-        builder.append(" (fallback from: libvpx)"_s);
-    return builder.toString();
-}
-
-void configureVideoRTPDepayloader(GstElement* element)
-{
-    if (gstObjectHasProperty(element, "request-keyframe"_s))
-        g_object_set(element, "request-keyframe", TRUE, nullptr);
-
-    if (gstObjectHasProperty(element, "wait-for-keyframe"_s))
-        g_object_set(element, "wait-for-keyframe", TRUE, nullptr);
 }
 
 bool gstObjectHasProperty(GstObject* gstObject, ASCIILiteral name)
@@ -2020,7 +1995,7 @@ bool gstElementMatchesFactoryAndHasProperty(GstElement* element, ASCIILiteral fa
     if (!factory)
         return gstObjectHasProperty(element, propertyName);
 
-    auto nameView = CStringView::unsafeFromUTF8(GST_OBJECT_NAME(factory));
+    auto nameView = UTF8CStringView::unsafeFromUTF8(GST_OBJECT_NAME(factory));
     if (fnmatch(factoryNamePattern.characters(), nameView.utf8(), 0))
         return false;
 
@@ -2062,6 +2037,18 @@ GRefPtr<GstBuffer> wrapSpanData(const std::span<const uint8_t>& span)
     return buffer;
 }
 
+GRefPtr<GstBuffer> wrapSharedBuffer(Ref<SharedBuffer>&& data)
+{
+    if (data->isEmpty())
+        return nullptr;
+
+    gpointer bufferData = const_cast<uint8_t*>(data->span().data());
+    auto bufferLength = data->size();
+    return adoptGRef(gst_buffer_new_wrapped_full(GST_MEMORY_FLAG_READONLY, bufferData, bufferLength, 0, bufferLength, &data.leakRef(), [](gpointer data) {
+        static_cast<SharedBuffer*>(data)->deref();
+    }));
+}
+
 std::optional<unsigned> gstGetAutoplugSelectResult(ASCIILiteral nick)
 {
     static auto enumClass = static_cast<GEnumClass*>(g_type_class_ref(g_type_from_name("GstAutoplugSelectResult")));
@@ -2072,18 +2059,18 @@ std::optional<unsigned> gstGetAutoplugSelectResult(ASCIILiteral nick)
     return enumValue->value;
 }
 
-bool gstStructureForeach(const GstStructure* structure, Function<bool(GstId, const GValue*)>&& callback)
+bool gstStructureForeach(const GstStructure* structure, NOESCAPE const Function<bool(GstId, const GValue*)>& callback)
 {
 #if GST_CHECK_VERSION(1, 26, 0)
     return gst_structure_foreach_id_str(structure, [](GstId id, const GValue* value, gpointer userData) -> gboolean {
-        auto& callback = *reinterpret_cast<Function<bool(GstId, const GValue*)>*>(userData);
+        auto& callback = *reinterpret_cast<const Function<bool(GstId, const GValue*)>*>(userData);
         return callback(id, value);
-    }, &callback);
+    }, const_cast<Function<bool(GstId, const GValue*)>*>(&callback));
 #else
     return gst_structure_foreach(structure, [](GQuark quark, const GValue* value, gpointer userData) -> gboolean {
-        auto& callback = *reinterpret_cast<Function<bool(GQuark, const GValue*)>*>(userData);
+        auto& callback = *reinterpret_cast<const Function<bool(GQuark, const GValue*)>*>(userData);
         return callback(quark, value);
-    }, &callback);
+    }, const_cast<Function<bool(GstId, const GValue*)>*>(&callback));
 #endif
 }
 
@@ -2096,18 +2083,18 @@ void gstStructureIdSetValue(GstStructure* structure, GstId id, const GValue* val
 #endif
 }
 
-bool gstStructureMapInPlace(GstStructure* structure, Function<bool(GstId, GValue*)>&& callback)
+bool gstStructureMapInPlace(GstStructure* structure, NOESCAPE const Function<bool(GstId, GValue*)>& callback)
 {
 #if GST_CHECK_VERSION(1, 26, 0)
     return gst_structure_map_in_place_id_str(structure, [](GstId id, GValue* value, gpointer userData) -> gboolean {
-        auto& callback = *reinterpret_cast<Function<bool(GstId, GValue*)>*>(userData);
+        auto& callback = *reinterpret_cast<const Function<bool(GstId, GValue*)>*>(userData);
         return callback(id, value);
-    }, &callback);
+    }, const_cast<Function<bool(GstId, GValue*)>*>(&callback));
 #else
     return gst_structure_map_in_place(structure, [](GQuark quark, GValue* value, gpointer userData) -> gboolean {
-        auto& callback = *reinterpret_cast<Function<bool(GQuark, GValue*)>*>(userData);
+        auto& callback = *reinterpret_cast<const Function<bool(GQuark, GValue*)>*>(userData);
         return callback(quark, value);
-    }, &callback);
+    }, const_cast<Function<bool(GstId, GValue*)>*>(&callback));
 #endif
 }
 
@@ -2120,18 +2107,18 @@ String gstIdToString(GstId id)
 #endif
 }
 
-void gstStructureFilterAndMapInPlace(GstStructure* structure, Function<bool(GstId, GValue*)>&& callback)
+void gstStructureFilterAndMapInPlace(GstStructure* structure, NOESCAPE const Function<bool(GstId, GValue*)>& callback)
 {
 #if GST_CHECK_VERSION(1, 26, 0)
     gst_structure_filter_and_map_in_place_id_str(structure, [](GstId id, GValue* value, gpointer userData) -> gboolean {
-        auto& callback = *reinterpret_cast<Function<bool(GstId, GValue*)>*>(userData);
+        auto& callback = *reinterpret_cast<const Function<bool(GstId, GValue*)>*>(userData);
         return callback(id, value);
-    }, &callback);
+    }, const_cast<Function<bool(GstId, GValue*)>*>(&callback));
 #else
     gst_structure_filter_and_map_in_place(structure, [](GQuark quark, GValue* value, gpointer userData) -> gboolean {
-        auto& callback = *reinterpret_cast<Function<bool(GQuark, GValue*)>*>(userData);
+        auto& callback = *reinterpret_cast<const Function<bool(GQuark, GValue*)>*>(userData);
         return callback(quark, value);
-    }, &callback);
+    }, const_cast<Function<bool(GstId, GValue*)>*>(&callback));
 #endif
 }
 
@@ -2179,14 +2166,14 @@ GRefPtr<GstCaps> buildDMABufCaps()
 #if GST_CHECK_VERSION(1, 24, 0)
     gst_caps_set_simple(caps.get(), "format", G_TYPE_STRING, "DMA_DRM", nullptr);
 
-    auto formats = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_DMABUF_FORMATS"));
+    auto formats = UTF8CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_DMABUF_FORMATS"));
     if (!formats.isEmpty()) {
         GValue drmSupportedFormats = G_VALUE_INIT;
         g_value_init(&drmSupportedFormats, GST_TYPE_LIST);
         for (auto token : String(formats.span()).split(',')) {
             GValue value = G_VALUE_INIT;
             g_value_init(&value, G_TYPE_STRING);
-            g_value_set_string(&value, token.utf8().data());
+            gValueSetString(&value, makeUTF8CString(token));
             gst_value_list_append_and_take_value(&drmSupportedFormats, &value);
         }
         gst_caps_set_value(caps.get(), "drm-format", &drmSupportedFormats);
@@ -2242,7 +2229,7 @@ static std::optional<GRefPtr<GstContext>> requestGLContext(ASCIILiteral contextT
     if (!gstGLDisplay || !gstGLContext)
         return std::nullopt;
 
-    if (contextType == ASCIILiteral::fromLiteralUnsafe(GST_GL_DISPLAY_CONTEXT_TYPE)) {
+    if (contextType == ASCIILiteral { GST_GL_DISPLAY_CONTEXT_TYPE }) {
         GRefPtr<GstContext> displayContext = adoptGRef(gst_context_new(GST_GL_DISPLAY_CONTEXT_TYPE, FALSE));
         gst_context_set_gl_display(displayContext.get(), gstGLDisplay);
         return displayContext;
@@ -2312,7 +2299,7 @@ GRefPtr<GstElement> createVideoConvertScaleElement(const String& name)
     // Enable multi-threading in the converter.
     g_object_set(videoConvert, "n-threads", 0U, nullptr);
 
-    GRefPtr bin = gst_bin_new(name.utf8().data());
+    GRefPtr bin = gst_bin_new(makeUTF8CString(name).legacyCStringPointer());
     gst_bin_add_many(GST_BIN_CAST(bin.get()), videoScale, videoConvert, nullptr);
     gst_element_link(videoScale, videoConvert);
 
@@ -2332,13 +2319,19 @@ void dumpBinToDotFile(GstBin* bin, const String& filename, GstDebugGraphDetails 
         return;
 
     auto sanitizedFilename = makeStringByReplacingAll(filename, '/', '-');
-    GST_DEBUG_BIN_TO_DOT_FILE_WITH_TS(bin, details, sanitizedFilename.utf8().data());
+    GST_DEBUG_BIN_TO_DOT_FILE_WITH_TS(bin, details, makeUTF8CString(sanitizedFilename).legacyCStringPointer());
 }
 
 void dumpBinToDotFile(const GRefPtr<GstElement>& element, const String& filename, GstDebugGraphDetails details)
 {
     ASSERT(GST_IS_BIN(element.get()));
     dumpBinToDotFile(GST_BIN_CAST(element.get()), filename, details);
+}
+
+bool enableMSEAdditionalPipelineDumps()
+{
+    static bool result = UTF8CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_MSE_VERBOSE_PIPELINE_DUMPS")) == "1"_s;
+    return result;
 }
 
 GstDebugLevel gstDebugLevelFromWTFLogLevel(WTFLogLevel level)
@@ -2360,22 +2353,6 @@ GstDebugLevel gstDebugLevelFromWTFLogLevel(WTFLogLevel level)
 #undef GST_CAT_DEFAULT
 
 } // namespace WebCore
-
-#undef IS_GST_FULL_1_18
-
-#if !GST_CHECK_VERSION(1, 20, 0)
-GstBuffer* gst_buffer_new_memdup(gconstpointer data, gsize size)
-{
-    gpointer copiedData = nullptr;
-
-    if (data && size) {
-        copiedData = g_malloc(size);
-        memcpy(copiedData, data, size);
-    }
-
-    return gst_buffer_new_wrapped_full(static_cast<GstMemoryFlags>(0), copiedData, size, 0, size, copiedData, g_free);
-}
-#endif
 
 #if !GST_CHECK_VERSION(1, 28, 0)
 void gst_pad_probe_info_set_buffer(GstPadProbeInfo* info, GstBuffer* buffer)

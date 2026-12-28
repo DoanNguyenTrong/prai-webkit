@@ -42,7 +42,7 @@ if (!window.IPC) {
         throw 0;
     }
 
-    const [, , parsed] = ArgumentParser.parseArguments(new DataView(captured.buffer), 0x10, messageDefinition.arguments);
+    const [, , parsed] = ArgumentParser.parseArguments(new DataView(captured.buffer), 0x18, messageDefinition.arguments);
     const template = clone(parsed.data);
     const processIdentifier = (template.originatingFrameInfoData.documentID.optionalValue || template.originatingFrameInfoData.documentID).processIdentifier;
 
@@ -51,15 +51,15 @@ if (!window.IPC) {
             getRequestDataToSerialize: {
                 variantType: "WebCore::ResourceRequest::RequestData",
                 variant: {
-                    m_url: { string: url },
-                    m_firstPartyForCookies: { string: url },
+                    m_url: { stringCopy: url },
+                    m_firstPartyForCookies: { stringCopy: url },
                     m_timeoutInterval: 60,
                     m_httpMethod: "GET",
                     m_httpHeaderFields: { commonHeaders: [], uncommonHeaders: [] },
                     m_responseContentDispositionEncodingFallbackArray: [],
                     m_cachePolicy: 0,
                     m_sameSiteDisposition: 0,
-                    m_priority: 1,
+                    m_internalPriority: 1,
                     m_requester: 0,
                     m_allowCookies: true,
                     m_isTopSite: true,
@@ -70,9 +70,10 @@ if (!window.IPC) {
                     m_isPrivateTokenUsageByThirdPartyAllowed: false,
                     m_wasSchemeOptimisticallyUpgraded: false,
                     m_targetAddressSpace: 0,
+                    m_latchedThirdPartyCookieBlockingDecision: 0,
                 },
             },
-            cachePartition: "",
+            shouldBlockThirdPartyStorage: false,
             hiddenFromInspector: false,
         };
     }
@@ -82,7 +83,7 @@ if (!window.IPC) {
     template.originatingFrameInfoData.request = makeRequest("data:text/html,sub");
     template.request = makeRequest("data:text/html,sub");
     template.requestBody = { data: { }, sandboxExtensionHandles: [] };
-    template.originalRequest = makeRequest("data:text/html,sub");
+    template.originalRequest = { optionalValue: makeRequest("data:text/html,sub") };
     template.navigationID = { };
     template.navigationType = 0; // LinkClicked
     template.webHitTestResultData = { };

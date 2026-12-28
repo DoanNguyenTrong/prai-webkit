@@ -102,12 +102,20 @@ std::optional<Style::Filter> CanvasRenderingContext2D::setFilterStringWithoutUpd
 
     document->updateStyleIfNeeded();
 
-    CheckedPtr style = canvas->computedStyle();
-    if (!style)
+    auto parserContext = CSSParserContext(strictToCSSParserMode(!usesCSSCompatibilityParseMode()));
+
+    if (CheckedPtr style = canvas->computedStyle())
+        return CSSPropertyParserHelpers::parseFilterValueListOrNoneRaw(filterString, parserContext, document, const_cast<Style::ComputedStyle&>(*style));
+
+    // A detached canvas has no style to inherit from, so resolve against the initial style.
+    auto initialStyle = Style::ComputedStyle::clone(document->initialStyle());
+    auto filter = CSSPropertyParserHelpers::parseFilterValueListOrNoneRaw(filterString, parserContext, document, initialStyle.get());
+
+    // Reference filters need an element to be resolved from.
+    if (filter && filter->hasReferenceFilter())
         return std::nullopt;
 
-    auto parserContext = CSSParserContext(strictToCSSParserMode(!usesCSSCompatibilityParseMode()));
-    return CSSPropertyParserHelpers::parseFilterValueListOrNoneRaw(filterString, parserContext, document, const_cast<Style::ComputedStyle&>(*style));
+    return filter;
 }
 
 RefPtr<Filter> CanvasRenderingContext2D::createFilter(const FloatRect& bounds) const
@@ -115,31 +123,37 @@ RefPtr<Filter> CanvasRenderingContext2D::createFilter(const FloatRect& bounds) c
     if (bounds.isEmpty())
         return nullptr;
 
-    auto* context = effectiveDrawingContext();
+    auto* context = effectiveDrawingContextNoSync();
     if (!context)
-        return nullptr;
-
-    CheckedPtr renderer = canvas().renderer();
-    if (!renderer)
         return nullptr;
 
     RefPtr page = canvas().document().page();
     if (!page)
         return nullptr;
 
+    CheckedPtr renderer = canvas().renderer();
+    if (!renderer && state().filter.hasReferenceFilter())
+        return nullptr;
+
     auto outsets = calculateFilterOutsets(bounds);
     auto filterRegion = bounds + toFloatBoxExtent(outsets);
 
-    auto preferredFilterRenderingModes = page->preferredFilterRenderingModes(*context);
-    auto filter = CSSFilterRenderer::create(*renderer, state().filter, {
-            .referenceBox = bounds,
-            .filterRegion = filterRegion,
-            .scale = { 1, 1 },
-        }, preferredFilterRenderingModes, { }, *context);
-    if (!filter)
-        return nullptr;
+    auto preferredFilterRenderingModes = page->preferredFilterRenderingModes(*context, state().filter.hasReferenceFilter() ? IsRenderingSVGFilter::Yes : IsRenderingSVGFilter::No);
+    FilterGeometry geometry {
+        .referenceBox = bounds,
+        .filterRegion = filterRegion,
+        .userSpaceOffset = { },
+        .scale = { 1, 1 },
+    };
 
-    return filter;
+    // A canvas without a renderer (e.g. a detached canvas) uses the initial style.
+    if (!renderer) {
+        Ref document = canvas().document();
+        CheckedRef initialStyle = document->initialStyle();
+        return CSSFilterRenderer::create(initialStyle, state().filter, geometry, preferredFilterRenderingModes, { }, *context);
+    }
+
+    return CSSFilterRenderer::create(*renderer, state().filter, geometry, preferredFilterRenderingModes, { }, *context);
 }
 
 IntOutsets CanvasRenderingContext2D::calculateFilterOutsets(const FloatRect& bounds) const
@@ -148,8 +162,11 @@ IntOutsets CanvasRenderingContext2D::calculateFilterOutsets(const FloatRect& bou
         return { };
 
     CheckedPtr renderer = canvas().renderer();
-    if (!renderer)
-        return { };
+    if (!renderer) {
+        Ref document = canvas().document();
+        CheckedRef initialStyle = document->initialStyle();
+        return CSSFilterRenderer::calculateOutsets(initialStyle, state().filter, bounds);
+    }
 
     return CSSFilterRenderer::calculateOutsets(*renderer, state().filter, bounds);
 }
@@ -166,16 +183,21 @@ void CanvasRenderingContext2D::drawFocusIfNeeded(Path2D& path, Element& element)
 
 void CanvasRenderingContext2D::drawFocusIfNeededInternal(const Path& path, Element& element)
 {
-    auto* context = effectiveDrawingContext();
     Ref canvas = this->canvas();
-    if (!element.focused() || !hasInvertibleTransform() || path.isEmpty() || !element.isDescendantOf(canvas.get()) || !context)
+    if (!element.focused() || !hasInvertibleTransform() || path.isEmpty() || !element.isDescendantOf(canvas.get()))
+        return;
+    auto* context = effectiveDrawingContext();
+    if (!context)
         return;
     CheckedPtr canvasStyle = canvas->computedStyle();
     auto zoomFactor = canvasStyle ? canvasStyle->usedZoom() : 1.f;
-    context->drawFocusRing(path, 1, RenderTheme::singleton().focusRingColor(protect(element.document())->styleColorOptions(canvasStyle)), zoomFactor);
-    didDrawEntireCanvas();
+    willUpdateEntireContents();
+    Ref document = element.document();
+    // FIXME: <rdar://190977456> If AXCustomColorMode is forcing a dark appearance due to dark active custom colors,
+    // this focus ring will still be light.
+    context->drawFocusRing(path, 1, RenderTheme::singleton().focusRingColor(document->styleColorOptions(canvasStyle, StyleColorOptionsPurpose::ComputedStyle)), zoomFactor);
 
-    if (CheckedPtr cache = element.document().existingAXObjectCache()) {
+    if (CheckedPtr cache = document->existingAXObjectCache()) {
         auto pathBounds = path.boundingRect();
         auto canvasBounds = state().transform.mapRect(pathBounds);
 
@@ -221,11 +243,32 @@ void CanvasRenderingContext2D::setFontWithoutUpdatingStyle(const String& newFont
     if (newFont.isEmpty())
         return;
 
-    if (newFont == state().unparsedFont && protect(state().font)->realized())
-        return;
-
     Ref canvas = this->canvas();
     Ref document = canvas->document();
+
+    // Relative values in the font shorthand ('%', 'em', 'larger', ...) are resolved against the
+    // canvas element's computed style at the time the font is set, so setting the same string again
+    // has to re-resolve if that style changed in the meantime.
+    FontCascadeDescription fontDescription;
+    if (CheckedPtr computedStyle = canvas->computedStyle())
+        fontDescription = FontCascadeDescription { computedStyle->fontDescription() };
+    else {
+        static NeverDestroyed<AtomString> family = DefaultFontFamily;
+        fontDescription.setOneFamily(family.get());
+        fontDescription.setComputedSize(DefaultFontSize);
+        fontDescription.setUsedSize(DefaultFontSize);
+    }
+
+    // Root font relative values ('rem', 'rex', ...) additionally depend on the root element's font.
+    // When there is no root font, they resolve against `fontDescription` and are covered by it.
+    // See https://github.com/whatwg/html/issues/10893 for the open question of how non-absolute
+    // <length> values should behave here.
+    auto* rootFontCascade = Style::rootFontCascadeForRootFontUnits(document.get());
+
+    if (newFont == state().unparsedFont && protect(state().font)->realized()
+        && fontDescription == state().fontResolutionBase
+        && (!rootFontCascade || rootFontCascade->fontDescription() == state().rootFontResolutionBase))
+        return;
 
     // According to http://lists.w3.org/Archives/Public/public-html/2009Jul/0947.html,
     // the "inherit" and "initial" values must be ignored. CSSPropertyParserHelpers::parseUnresolvedFont() ignores these.
@@ -233,25 +276,20 @@ void CanvasRenderingContext2D::setFontWithoutUpdatingStyle(const String& newFont
     if (!unresolvedFont)
         return;
 
-    FontCascadeDescription fontDescription;
-    if (CheckedPtr computedStyle = canvas->computedStyle())
-        fontDescription = FontCascadeDescription { computedStyle->fontDescription() };
-    else {
-        static NeverDestroyed<AtomString> family = DefaultFontFamily;
-        fontDescription.setOneFamily(family.get());
-        fontDescription.setSpecifiedSize(DefaultFontSize);
-        fontDescription.setComputedSize(DefaultFontSize);
-    }
-
     // Map the <canvas> font into the text style. If the font uses keywords like larger/smaller, these will work
     // relative to the canvas.
-    auto fontCascade = Style::resolveForUnresolvedFont(*unresolvedFont, WTF::move(fontDescription), document.get());
+    FontCascadeDescription resolutionDescription { fontDescription };
+    carryOverKerningAndTextRendering(resolutionDescription);
+    resolutionDescription.setComputedLocale(effectiveLanguage());
+    auto fontCascade = Style::resolveForUnresolvedFont(*unresolvedFont, WTF::move(resolutionDescription), document.get());
     if (!fontCascade)
         return;
 
     String newFontSafeCopy(newFont); // Create a string copy since newFont can be deleted inside realizeSaves.
     realizeSaves();
     modifiableState().unparsedFont = newFontSafeCopy;
+    modifiableState().fontResolutionBase = WTF::move(fontDescription);
+    modifiableState().rootFontResolutionBase = rootFontCascade ? rootFontCascade->fontDescription() : FontCascadeDescription { };
 
     protect(modifiableState().font)->initialize(protect(document->fontSelector()), *fontCascade);
     ASSERT(protect(state().font)->realized());
@@ -264,7 +302,7 @@ void CanvasRenderingContext2D::setFontWithoutUpdatingStyle(const String& newFont
     setWordSpacing(std::exchange(modifiableState().wordSpacing, wordSpacing));
 }
 
-inline TextDirection CanvasRenderingContext2D::toTextDirection(Direction direction, const Style::ComputedStyle** computedStyle) const
+inline TextDirection CanvasRenderingContext2D::toTextDirection(Direction direction, CheckedPtr<const Style::ComputedStyle>* computedStyle) const
 {
     CheckedPtr style = computedStyle || direction == Direction::Inherit ? protect(canvas())->existingComputedStyle() : nullptr;
     if (computedStyle)
@@ -281,11 +319,9 @@ inline TextDirection CanvasRenderingContext2D::toTextDirection(Direction directi
     return TextDirection::LTR;
 }
 
-CanvasDirection CanvasRenderingContext2D::direction() const
+AtomString CanvasRenderingContext2D::inheritedLanguage() const
 {
-    if (state().direction == Direction::Inherit)
-        protect(canvas().document())->updateStyleIfNeeded();
-    return toTextDirection(state().direction) == TextDirection::RTL ? CanvasDirection::Rtl : CanvasDirection::Ltr;
+    return protect(canvas())->effectiveLang();
 }
 
 void CanvasRenderingContext2D::fillText(const String& text, double x, double y, std::optional<double> maxWidth)
@@ -312,10 +348,10 @@ Ref<TextMetrics> CanvasRenderingContext2D::measureText(const String& text)
     }
 
     String normalizedText = normalizeSpaces(text);
-    const Style::ComputedStyle* computedStyle;
+    CheckedPtr<const Style::ComputedStyle> computedStyle;
     auto direction = toTextDirection(state().direction, &computedStyle);
     bool override = computedStyle && isOverride(computedStyle->unicodeBidi());
-    TextRun textRun(normalizedText, 0, 0, ExpansionBehavior::allowRightOnly(), direction, override, true);
+    TextRun textRun { normalizedText, { .direction = direction, .directionalOverride = override } };
     return measureTextInternal(textRun);
 }
 
@@ -329,6 +365,13 @@ auto CanvasRenderingContext2D::fontProxy() -> const FontProxy*
 
     if (!protect(state().font)->realized())
         setFontWithoutUpdatingStyle(state().unparsedFont);
+    else if (state().lang == "inherit"_s && protect(state().font)->fontDescription().computedLocale() != inheritedLanguage()) {
+        realizeSaves();
+        protect(modifiableState().font)->update([language = effectiveLanguage()](FontCascadeDescription& description) {
+            description.setComputedLocale(language);
+        });
+    }
+
     return state().font.ptr();
 }
 
@@ -346,10 +389,10 @@ void CanvasRenderingContext2D::drawTextInternal(const String& text, double x, do
         return;
 
     String normalizedText = normalizeSpaces(text);
-    const Style::ComputedStyle* computedStyle;
+    CheckedPtr<const Style::ComputedStyle> computedStyle;
     auto direction = toTextDirection(state().direction, &computedStyle);
     bool override = computedStyle && isOverride(computedStyle->unicodeBidi());
-    TextRun textRun(normalizedText, 0, 0, ExpansionBehavior::allowRightOnly(), direction, override, true);
+    TextRun textRun { normalizedText, { .direction = direction, .directionalOverride = override } };
     drawTextUnchecked(textRun, x, y, fill, maxWidth);
 }
 

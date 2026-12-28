@@ -22,13 +22,22 @@
 // THE POSSIBILITY OF SUCH DAMAGE.
 
 import Foundation
+
 import struct Swift.String
 
 @MainActor
 final class GoogleTestsController: TestRunner {
     static let shared = GoogleTestsController()
 
+    @MainActor
     func run(with configuration: Configuration) async throws -> (status: Bool, didRunAnyTest: Bool) {
+        // Matching the filter against every GoogleTest test would only find that none of them is selected, so just
+        // set up the process the way running them would.
+        if configuration.selectsOnlySwiftTests {
+            TestWebKitAPIInitializeTestsController()
+            return (true, false)
+        }
+
         let arguments = Self.parseArguments(configuration: configuration)
         return unsafe withUnsafeMutableCStyleArguments(arguments) { argc, argv in
             var didRunAnyTest = false
@@ -72,6 +81,10 @@ extension GoogleTestsController {
             result.append("--gtest_repeat=\(repetitions)")
         }
 
+        // Forward gtest-native flags used by the "threadsafe" death-test protocol
+        // which re-executes this binary with extra flags.
+        result += configuration.googleTestPassthroughArguments
+
         return result
     }
 }
@@ -92,9 +105,17 @@ private func withUnsafeMutableCStyleArguments<R>(
     }
 
     var mutablePointers = unsafe pointers
+    #if compiler(>=6.4)
+    return try mutablePointers.withUnsafeMutableBufferPointer { buffer in
+        // Guaranteed to be non-nil because of the precondition at the beginning.
+        // swift-format-ignore: NeverForceUnwrap
+        unsafe try body(Int32(buffer.count - 1), buffer.baseAddress!)
+    }
+    #else
     return try unsafe mutablePointers.withUnsafeMutableBufferPointer { buffer in
         // Guaranteed to be non-nil because of the precondition at the beginning.
         // swift-format-ignore: NeverForceUnwrap
         unsafe try body(Int32(buffer.count - 1), buffer.baseAddress!)
     }
+    #endif
 }

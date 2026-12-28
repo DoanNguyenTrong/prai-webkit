@@ -26,11 +26,12 @@
 [
     Conditional=WK_WEB_EXTENSIONS,
     ReturnsPromiseWhenCallbackIsOmitted,
+    UseCPPAPI
 ] interface WebExtensionAPIStorage {
 
-    readonly attribute WebExtensionAPIStorageArea local;
+    [Dynamic] readonly attribute WebExtensionAPIStorageArea local;
     [Dynamic] readonly attribute WebExtensionAPIStorageArea session;
-    readonly attribute WebExtensionAPIStorageArea sync;
+    [Dynamic] readonly attribute WebExtensionAPIStorageArea sync;
 
     readonly attribute WebExtensionAPIEvent onChanged;
 };

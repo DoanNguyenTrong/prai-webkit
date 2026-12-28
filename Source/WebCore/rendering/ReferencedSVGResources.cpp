@@ -28,18 +28,21 @@
 #include "ReferencedSVGResources.h"
 
 #include "ContainerNodeInlines.h"
+#include "Document.h"
 #include "DocumentView.h"
 #include "LegacyRenderSVGResourceClipper.h"
 #include "LegacyRenderSVGResourceContainerInlines.h"
 #include "PathOperation.h"
+#include "RenderElementInlines.h"
 #include "RenderLayer.h"
 #include "RenderLayerModelObject.h"
 #include "RenderObjectInlines.h"
 #include "RenderSVGPath.h"
 #include "RenderSVGResourceGradient.h"
-#include "RenderSVGResourcePaintServer.h"
 #include "RenderSVGResourcePattern.h"
 #include "SVGClipPathElement.h"
+#include "SVGDocument.h"
+#include "SVGDocumentExtensions.h"
 #include "SVGElementTypeHelpers.h"
 #include "SVGFilterElement.h"
 #include "SVGMarkerElement.h"
@@ -64,7 +67,7 @@ public:
 
     void resourceChanged(SVGElement&) final;
 
-    const RenderElement& NODELETE renderer() const final { return m_clientRenderer.get(); }
+    NODELETE const RenderElement& renderer() const final { return m_clientRenderer.get(); }
 
 private:
     const CheckedRef<RenderElement> m_clientRenderer;
@@ -77,14 +80,17 @@ void CSSSVGResourceElementClient::resourceChanged(SVGElement& element)
     if (m_clientRenderer->renderTreeBeingDestroyed())
         return;
 
+    // Resolving pending clients may notify this renderer, so it must have a parent.
+    ASSERT(m_clientRenderer->parent());
+
     if (is<SVGFilterElement>(element)) {
-        if (auto* layerModelObject = dynamicDowncast<RenderLayerModelObject>(m_clientRenderer.get())) {
+        if (auto* layerModelObject = dynamicDowncast<RenderLayerModelObject>(m_clientRenderer)) {
             if (CheckedPtr layer = layerModelObject->layer())
                 layer->clearFilters();
         }
     }
 
-    if (!m_clientRenderer->document().settings().layerBasedSVGEngineEnabled()) {
+    if (!m_clientRenderer->pageSettings().layerBasedSVGEngineEnabled) {
         m_clientRenderer->repaint();
         return;
     }
@@ -95,30 +101,49 @@ void CSSSVGResourceElementClient::resourceChanged(SVGElement& element)
     // it before the needsLayout() return below, because layout never touches the cache. Other
     // resource types are not paint servers, so they leave it alone.
     if (resourceIsPaintServer) {
-        if (CheckedPtr layerModelObject = dynamicDowncast<RenderLayerModelObject>(m_clientRenderer.get()))
+        if (CheckedPtr layerModelObject = dynamicDowncast<RenderLayerModelObject>(m_clientRenderer))
             layerModelObject->invalidateSVGPaintServerCache();
     }
 
     if (m_clientRenderer->needsLayout())
         return;
 
-    RefPtr frameView = m_clientRenderer->document().view();
+    m_clientRenderer->repaintClientsOfEnclosingSVGResourceContainer();
+
+    CheckedPtr clientLayerModelObject = dynamicDowncast<RenderLayerModelObject>(m_clientRenderer);
+
+    // A non-layer SVG client applies clip-path/mask at paint time, so the area the resource used to cover
+    // lives only in its cached visual overflow rect (kept current at the end of the client's own layout).
+    // Capture the old repaint rects before that cache is dropped below, so the affected region is
+    // repainted along with the new one. Layered clients keep their old bounds in the layer's stored
+    // repaint rect and go through the position update instead.
+    bool isNonLayerSVGClient = clientLayerModelObject && clientLayerModelObject->isSVGLayerAwareRenderer() && !clientLayerModelObject->hasLayer();
+
+    // A resource that is being destroyed still applies until its renderer is gone. Repaint the area it
+    // covered now, and leave the area without it to the next layout.
+    if (isNonLayerSVGClient && element.renderer() && !element.renderer()->parent()) {
+        clientLayerModelObject->repaint();
+        clientLayerModelObject->invalidateCachedVisualOverflowRect();
+        m_clientRenderer->setNeedsLayout();
+        return;
+    }
+
+    std::optional<RenderObject::RepaintRects> oldRepaintRects;
+    SingleThreadWeakPtr<const RenderLayerModelObject> repaintContainer;
+    if (isNonLayerSVGClient) {
+        repaintContainer = clientLayerModelObject->containerForRepaint().renderer.get();
+        CheckedPtr checkedRepaintContainer = repaintContainer;
+        oldRepaintRects = clientLayerModelObject->rectsForRepaintingAfterLayout(checkedRepaintContainer.get(), RepaintOutlineBounds::Yes);
+    }
 
     // Invalidate cached visual overflow rect since resource bounds may have changed.
-    if (CheckedPtr layerModelObject = dynamicDowncast<RenderLayerModelObject>(m_clientRenderer.get())) {
-        // A marker or clip-path change can resize the client, but a layer-less client gets no post-layout
-        // position update, so repaint the old bounds now while the cached visual overflow still holds
-        // them, letting a shrunk client erase the area it used to cover. Paint servers (gradient,
-        // pattern) leave bounds unchanged, so they skip this.
-        if (!resourceIsPaintServer && !layerModelObject->hasLayer() && !(frameView && frameView->layoutContext().isInLayout()))
-            m_clientRenderer->repaint();
-
-        layerModelObject->invalidateCachedVisualOverflowRect();
+    if (clientLayerModelObject) {
+        clientLayerModelObject->invalidateCachedVisualOverflowRect();
         // Ensure the post-layout recursiveUpdateLayerPositions() processes this client layer
         // and generates repaint rects, even if the client's own geometry didn't change.
-        if (layerModelObject->hasLayer()) {
-            CheckedPtr layer = layerModelObject->layer();
+        if (CheckedPtr layer = clientLayerModelObject->layer()) {
             layer->setSelfAndDescendantsNeedPositionUpdate();
+            layer->setRepaintStatus(RepaintStatus::NeedsFullRepaint);
         }
     }
 
@@ -126,14 +151,21 @@ void CSSSVGResourceElementClient::resourceChanged(SVGElement& element)
     // once during layout, or if the shape itself changes. Here we manually update the marker positions without
     // requiring a relayout. Instead we can simply repaint the path - via the updateLayerPosition() logic, properly
     // repainting the old repaint boundaries and the new ones (after the marker change).
-    if (auto* pathClientRenderer = dynamicDowncast<RenderSVGPath>(m_clientRenderer.get()); pathClientRenderer && is<SVGMarkerElement>(element))
+    if (auto* pathClientRenderer = dynamicDowncast<RenderSVGPath>(m_clientRenderer); pathClientRenderer && is<SVGMarkerElement>(element))
         pathClientRenderer->updateMarkerPositions();
 
     // During layout, clients with layers are handled by the post-layout
     // recursiveUpdateLayerPositions() phase. Clients without layers need a direct repaint.
-    if (frameView && frameView->layoutContext().isInLayout()) {
-        if (auto* layerModelObject = dynamicDowncast<RenderLayerModelObject>(m_clientRenderer.get()); layerModelObject && layerModelObject->hasLayer())
+    if (m_clientRenderer->document().view()->layoutContext().isInLayout()) {
+        if (clientLayerModelObject && clientLayerModelObject->hasLayer())
             return;
+    }
+
+    if (oldRepaintRects) {
+        CheckedPtr checkedRepaintContainer = repaintContainer;
+        auto newRepaintRects = clientLayerModelObject->rectsForRepaintingAfterLayout(checkedRepaintContainer.get(), RepaintOutlineBounds::Yes);
+        clientLayerModelObject->repaintAfterLayoutIfNeeded(WTF::move(repaintContainer), RequiresFullRepaint::Yes, *oldRepaintRects, newRepaintRects);
+        return;
     }
 
     m_clientRenderer->repaintOldAndNewPositionsForSVGRenderer();
@@ -168,25 +200,6 @@ void ReferencedSVGResources::removeClientForTarget(const AtomString& targetID)
         targetElement->removeReferencingCSSClient(protect(*entry.client));
 }
 
-RenderSVGResourcePaintServer* ReferencedSVGResources::cachedFillPaintServer() const
-{
-    return m_cachedFillPaintServer.get();
-}
-
-RenderSVGResourcePaintServer* ReferencedSVGResources::cachedStrokePaintServer() const
-{
-    return m_cachedStrokePaintServer.get();
-}
-
-void ReferencedSVGResources::setCachedPaintServer(SVGPaintType paintType, RenderSVGResourcePaintServer& paintServer)
-{
-    ASSERT(paintType == SVGPaintType::Fill || paintType == SVGPaintType::Stroke);
-    if (paintType == SVGPaintType::Fill)
-        m_cachedFillPaintServer = paintServer;
-    else
-        m_cachedStrokePaintServer = paintServer;
-}
-
 ReferencedSVGResources::SVGElementIdentifierAndTagPairs ReferencedSVGResources::referencedSVGResourceIDs(const Style::ComputedStyle& style, const Document& document)
 {
     SVGElementIdentifierAndTagPairs referencedResources;
@@ -208,9 +221,6 @@ ReferencedSVGResources::SVGElementIdentifierAndTagPairs ReferencedSVGResources::
         );
     }
 
-    if (!document.settings().layerBasedSVGEngineEnabled())
-        return referencedResources;
-
     if (style.hasPositionedMask()) {
         // FIXME: We should support all the values in the CSS mask property, but for now just use the first mask-image if it's a reference.
         if (RefPtr maskImage = style.maskLayers().usedFirst().image().tryStyleImage()) {
@@ -219,6 +229,9 @@ ReferencedSVGResources::SVGElementIdentifierAndTagPairs ReferencedSVGResources::
                 referencedResources.append({ resourceID, { SVGNames::maskTag } });
         }
     }
+
+    if (!document.settings().layerBasedSVGEngineEnabled())
+        return referencedResources;
 
     if (style.hasMarkers()) {
         if (auto markerStartResource = style.markerStart(); !markerStartResource.isNone()) {
@@ -263,8 +276,14 @@ void ReferencedSVGResources::updateReferencedResources(TreeScope& treeScope, con
 
     for (auto& [targetID, tagNames] : referencedResources) {
         RefPtr element = elementForResourceIDs(treeScope, targetID, tagNames);
-        if (!element)
+        if (!element) {
+            // The resource may be parsed or inserted later. Mark the reference as pending, so this renderer becomes its client.
+            if (m_renderer->pageSettings().layerBasedSVGEngineEnabled) {
+                if (RefPtr clientElement = dynamicDowncast<SVGElement>(m_renderer->element()))
+                    treeScope.addPendingSVGResource(targetID, *clientElement);
+            }
             continue;
+        }
 
         addClientForTarget(*element, targetID);
         oldKeys.remove(targetID);
@@ -312,12 +331,31 @@ RefPtr<SVGClipPathElement> ReferencedSVGResources::referencedClipPathElement(Tre
     if (clipPath.fragment().isEmpty())
         return nullptr;
 
+    Ref document = treeScope.documentScope();
+    CheckedRef extensions = document->svgExtensions();
+    if (auto externalDocument = extensions->externalResourceDocument(clipPath.url())) {
+        RefPtr resolvedDocument = *externalDocument;
+        if (!resolvedDocument)
+            return nullptr;
+        return downcast<SVGClipPathElement>(elementForResourceID(*resolvedDocument, clipPath.fragment(), SVGNames::clipPathTag));
+    }
+
     return downcast<SVGClipPathElement>(elementForResourceID(treeScope, clipPath.fragment(), SVGNames::clipPathTag));
 }
 
 RefPtr<SVGMarkerElement> ReferencedSVGResources::referencedMarkerElement(TreeScope& treeScope, const Style::URL& markerResource)
 {
-    auto resourceID = SVGURIReference::fragmentIdentifierFromIRIString(markerResource, protect(treeScope.documentScope()));
+    Ref document = treeScope.documentScope();
+    CheckedRef extensions = document->svgExtensions();
+    if (auto externalDocument = extensions->externalResourceDocument(markerResource)) {
+        RefPtr resolvedDocument = *externalDocument;
+        auto resourceID = markerResource.resolved.fragmentIdentifier().toAtomString();
+        if (resourceID.isEmpty() || !resolvedDocument)
+            return nullptr;
+        return downcast<SVGMarkerElement>(elementForResourceID(*resolvedDocument, resourceID, SVGNames::markerTag));
+    }
+
+    auto resourceID = SVGURIReference::fragmentIdentifierFromIRIString(markerResource, protect(document));
     if (resourceID.isEmpty())
         return nullptr;
 
@@ -340,7 +378,17 @@ RefPtr<SVGMaskElement> ReferencedSVGResources::referencedMaskElement(TreeScope& 
 
 RefPtr<SVGElement> ReferencedSVGResources::referencedPaintServerElement(TreeScope& treeScope, const Style::URL& uri)
 {
-    auto resourceID = SVGURIReference::fragmentIdentifierFromIRIString(uri, protect(treeScope.documentScope()));
+    Ref document = treeScope.documentScope();
+    CheckedRef extensions = document->svgExtensions();
+    if (auto externalDocument = extensions->externalResourceDocument(uri)) {
+        RefPtr resolvedDocument = *externalDocument;
+        auto resourceID = uri.resolved.fragmentIdentifier().toAtomString();
+        if (resourceID.isEmpty() || !resolvedDocument)
+            return nullptr;
+        return elementForResourceIDs(*resolvedDocument, resourceID, { SVGNames::linearGradientTag, SVGNames::radialGradientTag, SVGNames::patternTag });
+    }
+
+    auto resourceID = SVGURIReference::fragmentIdentifierFromIRIString(uri, protect(document));
     if (resourceID.isEmpty())
         return nullptr;
 
@@ -352,6 +400,15 @@ RefPtr<SVGFilterElement> ReferencedSVGResources::referencedFilterElement(TreeSco
     if (filterReference.cachedFragment.isEmpty())
         return nullptr;
 
+    Ref document = treeScope.documentScope();
+    CheckedRef extensions = document->svgExtensions();
+    if (auto externalDocument = extensions->externalResourceDocument(filterReference.url)) {
+        RefPtr resolvedDocument = *externalDocument;
+        if (!resolvedDocument)
+            return nullptr;
+        return downcast<SVGFilterElement>(elementForResourceID(*resolvedDocument, filterReference.cachedFragment, SVGNames::filterTag));
+    }
+
     return downcast<SVGFilterElement>(elementForResourceID(treeScope, filterReference.cachedFragment, SVGNames::filterTag));
 }
 
@@ -359,6 +416,16 @@ LegacyRenderSVGResourceClipper* ReferencedSVGResources::referencedClipperRendere
 {
     if (clipPath.fragment().isEmpty())
         return nullptr;
+
+    Ref document = treeScope.documentScope();
+    CheckedRef extensions = document->svgExtensions();
+    if (auto externalDocument = extensions->externalResourceDocument(clipPath.url())) {
+        RefPtr resolvedDocument = *externalDocument;
+        if (!resolvedDocument)
+            return nullptr;
+        return getRenderSVGResourceById<LegacyRenderSVGResourceClipper>(*resolvedDocument, clipPath.fragment());
+    }
+
     // For some reason, SVG stores a cache of id -> renderer, rather than just using getElementById() and renderer().
     return getRenderSVGResourceById<LegacyRenderSVGResourceClipper>(treeScope, clipPath.fragment());
 }

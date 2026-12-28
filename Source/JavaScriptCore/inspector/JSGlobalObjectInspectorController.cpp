@@ -44,6 +44,7 @@
 #include "JSGlobalObjectDebugger.h"
 #include "JSGlobalObjectDebuggerAgent.h"
 #include "JSGlobalObjectRuntimeAgent.h"
+#include "ScriptArguments.h"
 #include "ScriptCallStack.h"
 #include "ScriptCallStackFactory.h"
 #include "TopExceptionScope.h"
@@ -77,7 +78,7 @@ JSGlobalObjectInspectorController::JSGlobalObjectInspectorController(JSGlobalObj
     m_consoleAgent = consoleAgent.ptr();
     m_agents.append(WTF::move(consoleAgent));
 
-    m_consoleClient = makeUnique<JSGlobalObjectConsoleClient>(m_consoleAgent);
+    lazyInitialize(m_consoleClient, makeUnique<JSGlobalObjectConsoleClient>(m_consoleAgent));
 
     m_executionStopwatch->start();
 }
@@ -170,9 +171,9 @@ void JSGlobalObjectInspectorController::appendAPIBacktrace(ScriptCallStack& call
     for (int i = 0; i < size; ++i) {
         auto demangled = StackTraceSymbolResolver::demangle(stack[i]);
         if (demangled)
-            callStack.append(ScriptCallFrame(String::fromLatin1(demangled->demangledName() ? demangled->demangledName() : demangled->mangledName()), "[native code]"_s, noSourceID, { }));
+            callStack.append(ScriptCallFrame(String::fromLatin1(demangled->demangledName() ? demangled->demangledName() : demangled->mangledName()).releaseImpl(), "[native code]"_si, noSourceID, { }));
         else
-            callStack.append(ScriptCallFrame("?"_s, "[native code]"_s, noSourceID, { }));
+            callStack.append(ScriptCallFrame("?"_si, "[native code]"_si, noSourceID, { }));
     }
 }
 
@@ -197,12 +198,20 @@ void JSGlobalObjectInspectorController::reportAPIException(JSGlobalObject* globa
     if (JSGlobalObjectConsoleClient::logToSystemConsole()) {
         if (callStack->size()) {
             const ScriptCallFrame& callFrame = callStack->at(0);
-            ConsoleClient::printConsoleMessage(MessageSource::JS, MessageType::Log, MessageLevel::Error, errorMessage, callFrame.sourceURL(), callFrame.lineNumber(), callFrame.columnNumber());
+            ConsoleClient::printConsoleMessage(MessageSource::JS, MessageType::Log, MessageLevel::Error, errorMessage.impl(), protect(callFrame.sourceURL()), callFrame.lineNumber(), callFrame.columnNumber());
         } else
-            ConsoleClient::printConsoleMessage(MessageSource::JS, MessageType::Log, MessageLevel::Error, errorMessage, String(), 0, 0);
+            ConsoleClient::printConsoleMessage(MessageSource::JS, MessageType::Log, MessageLevel::Error, errorMessage.impl(), nullptr, 0, 0);
     }
 
-    m_consoleAgent->addMessageToConsole(makeUnique<ConsoleMessage>(MessageSource::JS, MessageType::Log, MessageLevel::Error, errorMessage, WTF::move(callStack)));
+    // Globals that opt in, such as web extension pages, report through their own console client instead of this agent.
+    if (CheckedPtr client = globalObject->consoleClient(); globalObject->reportsAPIExceptionsToConsoleClient() && client && client != consoleClient()) {
+        Vector<Strong<Unknown>> arguments;
+        arguments.append(Strong<Unknown> { vm, jsString(vm, StringView { errorMessage }) });
+        client->messageWithTypeAndLevel(MessageType::Log, MessageLevel::Error, globalObject, ScriptArguments::create(globalObject, WTF::move(arguments)));
+        return;
+    }
+
+    protect(m_consoleAgent)->addMessageToConsole(makeUnique<ConsoleMessage>(MessageSource::JS, MessageType::Log, MessageLevel::Error, errorMessage.releaseImpl(), WTF::move(callStack)));
 }
 
 CheckedPtr<ConsoleClient> JSGlobalObjectInspectorController::consoleClient() const
@@ -237,9 +246,9 @@ void JSGlobalObjectInspectorController::frontendInitialized()
 {
     if (m_pauseAfterInitialization) {
         m_pauseAfterInitialization = false;
-
-        std::ignore = ensureDebuggerAgent().enable();
-        std::ignore = ensureDebuggerAgent().pause();
+        CheckedRef debuggerAgent = ensureDebuggerAgent();
+        std::ignore = debuggerAgent->enable();
+        std::ignore = debuggerAgent->pause();
     }
 
 #if ENABLE(REMOTE_INSPECTOR)
@@ -291,7 +300,7 @@ InspectorDebuggerAgent& JSGlobalObjectInspectorController::ensureDebuggerAgent()
         auto context = jsAgentContext();
         auto debuggerAgent = makeUniqueRef<JSGlobalObjectDebuggerAgent>(context, m_consoleAgent);
         m_debuggerAgent = debuggerAgent.ptr();
-        m_consoleClient->setDebuggerAgent(m_debuggerAgent);
+        m_consoleClient->setDebuggerAgent(debuggerAgent.ptr());
         m_agents.append(WTF::move(debuggerAgent));
     }
     return *m_debuggerAgent;
@@ -332,11 +341,11 @@ void JSGlobalObjectInspectorController::createLazyAgents()
     ensureDebuggerAgent();
 
     auto scriptProfilerAgent = makeUniqueRef<InspectorScriptProfilerAgent>(context);
-    m_consoleClient->setPersistentScriptProfilerAgent(scriptProfilerAgent.ptr());
+    m_consoleClient->setPersistentScriptProfilerAgent(protect(scriptProfilerAgent).ptr());
     m_agents.append(WTF::move(scriptProfilerAgent));
 
     auto heapAgent = makeUniqueRef<InspectorHeapAgent>(context);
-    m_consoleClient->setPersistentHeapAgent(heapAgent.ptr());
+    m_consoleClient->setPersistentHeapAgent(protect(heapAgent).ptr());
     m_agents.append(WTF::move(heapAgent));
 
     m_agents.append(makeUniqueRef<JSGlobalObjectAuditAgent>(context));

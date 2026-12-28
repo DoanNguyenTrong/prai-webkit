@@ -25,9 +25,21 @@
 
 #include "config.h"
 #include "GPUSupportedFeatures.h"
+
+#if ENABLE(WEBGPU)
+
+#include "GPUFeatureName.h"
 #include "IDLTypes.h"
+#include "JSGPUFeatureName.h"
 
 namespace WebCore {
+
+Ref<GPUSupportedFeatures> GPUSupportedFeatures::create(const Vector<::WebGPU::FeatureName>& features)
+{
+    return create(WebGPUSupportedFeatures::create(features.map([](auto feature) -> String {
+        return convertEnumerationToString(convertFromBacking(feature));
+    })));
+}
 
 void GPUSupportedFeatures::initializeSetLike(DOMSetAdapter& set) const
 {
@@ -36,3 +48,5 @@ void GPUSupportedFeatures::initializeSetLike(DOMSetAdapter& set) const
 }
 
 }
+
+#endif // ENABLE(WEBGPU)

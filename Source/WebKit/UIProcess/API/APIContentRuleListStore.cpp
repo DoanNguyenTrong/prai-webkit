@@ -26,6 +26,8 @@
 #include "config.h"
 #include "APIContentRuleListStore.h"
 
+#include <wtf/text/TextStream.h>
+
 #if ENABLE(CONTENT_EXTENSIONS)
 
 #include "APIContentRuleList.h"
@@ -33,7 +35,6 @@
 #include "NetworkCacheData.h"
 #include "NetworkCacheFileSystem.h"
 #include "WebCompiledContentRuleList.h"
-#include <WebCore/CommonAtomStrings.h>
 #include <WebCore/ContentExtensionCompiler.h>
 #include <WebCore/ContentExtensionError.h>
 #include <WebCore/ContentExtensionParser.h>
@@ -87,8 +88,8 @@ static void releaseWorkQueueForPath(const WTF::String& path)
 
 static WTF::String resolvedStorePath(const WTF::String& storePath)
 {
-    makeAllDirectories(storePath);
-    return realPath(storePath);
+    makeAllDirectories(storePath.impl());
+    return realPath(storePath.impl());
 }
 
 ContentRuleListStore& ContentRuleListStore::defaultStoreSingleton()
@@ -123,14 +124,14 @@ static constexpr auto constructedPathPrefix { "ContentRuleList-"_s };
 static WTF::String constructedPath(const WTF::String& base, const WTF::String& identifier)
 {
     RELEASE_ASSERT(!base.isEmpty());
-    return pathByAppendingComponent(base, makeString(constructedPathPrefix, encodeForFileName(identifier)));
+    return pathByAppendingComponent(base, makeString(constructedPathPrefix, encodeForFileName(identifier.impl())));
 }
 
 // The size and offset of the densely packed bytes in the file, not sizeof and offsetof, which would
 // represent the size and offset of the structure in memory, possibly with compiler-added padding.
 constexpr size_t currentVersionFileHeaderSize = 2 * sizeof(uint32_t) + 7 * sizeof(uint64_t);
 
-static constexpr size_t NODELETE headerSize(uint32_t version)
+NODELETE static constexpr size_t headerSize(uint32_t version)
 {
     if (version < 12)
         return 2 * sizeof(uint32_t) + 5 * sizeof(uint64_t);
@@ -148,7 +149,7 @@ struct ContentRuleListMetaData {
     uint64_t unused64bits1 { 0 };
     uint64_t unused64bits2 { 0 }; // Additional space on disk reserved so we can add something without incrementing the version number.
 
-    size_t NODELETE fileSize() const
+    NODELETE size_t fileSize() const
     {
         return headerSize(version)
             + sourceSize
@@ -273,7 +274,7 @@ static bool validateContentRuleListActionsMatchingEverything(const WTF::String& 
     auto universalActions = copyToVector(interpreter.actionsMatchingEverything());
     for (uint64_t universalActionLocation : universalActions) {
         if (universalActionLocation >= metaData.actionsSize) {
-            LOG(ContentRuleLists, "Universal action has location outside range of serialized actions. The compiled extension may be corrupted: %s", path.utf8().data());
+            LOG_WITH_STREAM(ContentRuleLists, stream << "Universal action has location outside range of serialized actions. The compiled extension may be corrupted: "_s << path);
             return false;
         }
     }
@@ -282,7 +283,7 @@ static bool validateContentRuleListActionsMatchingEverything(const WTF::String& 
 
 static std::optional<MappedData> openAndMapContentRuleList(const WTF::String& path)
 {
-    if (!FileSystem::makeSafeToUseMemoryMapForPath(path))
+    if (!FileSystem::makeSafeToUseMemoryMapForPath(path.impl()))
         return std::nullopt;
     auto fileData = mapFile(path);
     if (fileData.isNull())
@@ -308,7 +309,7 @@ static bool writeDataToFile(const WebKit::NetworkCache::Data& fileData, FileHand
     return success;
 }
 
-static Expected<MappedData, std::error_code> compiledToFile(WTF::String&& json, Vector<WebCore::ContentExtensions::ContentExtensionRule>&& parsedRules, const WTF::String& finalFilePath)
+static std::expected<MappedData, std::error_code> compiledToFile(WTF::String&& json, Vector<WebCore::ContentExtensions::ContentExtensionRule>&& parsedRules, const WTF::String& finalFilePath)
 {
     using namespace WebCore::ContentExtensions;
 
@@ -351,7 +352,7 @@ static Expected<MappedData, std::error_code> compiledToFile(WTF::String&& json, 
             ASSERT(!m_topURLFiltersBytecodeWritten);
             ASSERT(!m_frameURLFiltersBytecodeWritten);
             m_actionsWritten += actions.size();
-            writeToFile(WebKit::NetworkCache::Data(actions.span()));
+            writeToFile(WebKit::NetworkCache::Data(WTF::move(actions)));
         }
 
         void writeURLFiltersBytecode(Vector<DFABytecode>&& bytecode) final
@@ -359,20 +360,20 @@ static Expected<MappedData, std::error_code> compiledToFile(WTF::String&& json, 
             ASSERT(!m_topURLFiltersBytecodeWritten);
             ASSERT(!m_frameURLFiltersBytecodeWritten);
             m_urlFiltersBytecodeWritten += bytecode.size();
-            writeToFile(WebKit::NetworkCache::Data(bytecode.span()));
+            writeToFile(WebKit::NetworkCache::Data(WTF::move(bytecode)));
         }
 
         void writeTopURLFiltersBytecode(Vector<DFABytecode>&& bytecode) final
         {
             ASSERT(!m_frameURLFiltersBytecodeWritten);
             m_topURLFiltersBytecodeWritten += bytecode.size();
-            writeToFile(WebKit::NetworkCache::Data(bytecode.span()));
+            writeToFile(WebKit::NetworkCache::Data(WTF::move(bytecode)));
         }
 
         void writeFrameURLFiltersBytecode(Vector<DFABytecode>&& bytecode) final
         {
             m_frameURLFiltersBytecodeWritten += bytecode.size();
-            writeToFile(WebKit::NetworkCache::Data(bytecode.span()));
+            writeToFile(WebKit::NetworkCache::Data(WTF::move(bytecode)));
         }
 
         void finalize() final
@@ -397,7 +398,7 @@ static Expected<MappedData, std::error_code> compiledToFile(WTF::String&& json, 
             m_fileHandle = { };
         }
 
-        bool NODELETE hadErrorWhileWritingToFile() { return m_hadFileError; }
+        NODELETE bool hadErrorWhileWritingToFile() { return m_hadFileError; }
 
     private:
         void writeToFile(bool value)
@@ -424,7 +425,7 @@ static Expected<MappedData, std::error_code> compiledToFile(WTF::String&& json, 
         bool m_hadFileError { false };
     };
 
-    auto [temporaryFilePath, temporaryFileHandle] = openTemporaryFile("ContentRuleList"_s, { }, parentPath(finalFilePath));
+    auto [temporaryFilePath, temporaryFileHandle] = openTemporaryFile("ContentRuleList"_s, { }, parentPath(finalFilePath.impl()));
     if (!temporaryFileHandle) {
         RELEASE_LOG_ERROR(ContentRuleLists, "Content Rule List compiling failed: Opening temporary file failed.");
         return makeUnexpected(ContentRuleListStore::Error::CompileFailed);
@@ -454,14 +455,14 @@ static Expected<MappedData, std::error_code> compiledToFile(WTF::String&& json, 
 
     // Try and delete any files at the destination instead of overwriting them
     // in case there is already a file there and it is mmapped.
-    deleteFile(finalFilePath);
+    deleteFile(finalFilePath.impl());
 
-    if (!moveFile(temporaryFilePath, finalFilePath)) {
+    if (!moveFile(temporaryFilePath, finalFilePath.impl())) {
         RELEASE_LOG_ERROR(ContentRuleLists, "Content Rule List compiling failed: Moving file failed.");
         return makeUnexpected(ContentRuleListStore::Error::CompileFailed);
     }
 
-    if (!FileSystem::makeSafeToUseMemoryMapForPath(finalFilePath)) {
+    if (!FileSystem::makeSafeToUseMemoryMapForPath(finalFilePath.impl())) {
         RELEASE_LOG_ERROR(ContentRuleLists, "Content Rule List compiling failed: makeSafeToUseMemoryMapForPath failed.");
         return makeUnexpected(ContentRuleListStore::Error::CompileFailed);
     }
@@ -558,14 +559,14 @@ static WTF::String getContentRuleListSourceFromMappedFile(const MappedData& mapp
 void ContentRuleListStore::lookupContentRuleList(WTF::String&& identifier, CompletionHandler<void(RefPtr<API::ContentRuleList>, std::error_code)> completionHandler)
 {
     auto filePath = constructedPath(m_storePath, identifier);
-    lookupContentRuleListFile(WTF::move(filePath), WTF::move(identifier), WTF::move(completionHandler));
+    lookupContentRuleListFile(WTF::move(filePath), WTF::move(identifier), WebCore::ContentExtensions::CSSSelectorsAllowed::Yes, WTF::move(completionHandler));
 }
 
-void ContentRuleListStore::lookupContentRuleListFile(WTF::String&& filePath, WTF::String&& identifier, CompletionHandler<void(RefPtr<API::ContentRuleList>, std::error_code)> completionHandler)
+void ContentRuleListStore::lookupContentRuleListFile(WTF::String&& filePath, WTF::String&& identifier, WebCore::ContentExtensions::CSSSelectorsAllowed cssSelectorsAllowed, CompletionHandler<void(RefPtr<API::ContentRuleList>, std::error_code)> completionHandler)
 {
     ASSERT(RunLoop::isMain());
 
-    m_workQueue->dispatch([protectedThis = Ref { *this }, filePath = WTF::move(filePath).isolatedCopy(), identifier = WTF::move(identifier).isolatedCopy(), completionHandler = WTF::move(completionHandler)]() mutable {
+    m_workQueue->dispatch([protectedThis = Ref { *this }, filePath = WTF::move(filePath), identifier = WTF::move(identifier), cssSelectorsAllowed, completionHandler = WTF::move(completionHandler)] mutable {
         auto contentRuleList = openAndMapContentRuleList(filePath);
         if (!contentRuleList) {
             RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler)] () mutable {
@@ -580,8 +581,8 @@ void ContentRuleListStore::lookupContentRuleListFile(WTF::String&& filePath, WTF
 
         if (versionMismatch || fileSizeMismatch || !actionsMatchingEverythingValid) {
             if (auto sourceFromOldVersion = getContentRuleListSourceFromMappedFile(*contentRuleList); actionsMatchingEverythingValid && !sourceFromOldVersion.isEmpty()) {
-                RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), sourceFromOldVersion = WTF::move(sourceFromOldVersion).isolatedCopy(), identifier = WTF::move(identifier).isolatedCopy(), completionHandler = WTF::move(completionHandler)] () mutable {
-                    protectedThis->compileContentRuleList(WTF::move(identifier), WTF::move(sourceFromOldVersion), WTF::move(completionHandler));
+                RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), filePath = WTF::move(filePath), sourceFromOldVersion = WTF::move(sourceFromOldVersion), identifier = WTF::move(identifier), cssSelectorsAllowed, completionHandler = WTF::move(completionHandler)] mutable {
+                    protectedThis->compileContentRuleListFile(WTF::move(filePath), WTF::move(identifier), WTF::move(sourceFromOldVersion), cssSelectorsAllowed, WTF::move(completionHandler));
                 });
                 return;
             }
@@ -592,21 +593,21 @@ void ContentRuleListStore::lookupContentRuleListFile(WTF::String&& filePath, WTF
             return;
         }
 
-        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), identifier = WTF::move(identifier).isolatedCopy(), contentRuleList = WTF::move(*contentRuleList), completionHandler = WTF::move(completionHandler)] () mutable {
+        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), identifier = WTF::move(identifier), contentRuleList = WTF::move(*contentRuleList), completionHandler = WTF::move(completionHandler)] mutable {
             completionHandler(createExtension(WTF::move(identifier), WTF::move(contentRuleList)), { });
         });
     });
 }
 
-void ContentRuleListStore::getAvailableContentRuleListIdentifiers(CompletionHandler<void(WTF::Vector<WTF::String>)> completionHandler)
+void ContentRuleListStore::getAvailableContentRuleListIdentifiers(CompletionHandler<void(WTF::Vector<WTF::String>&&)> completionHandler)
 {
     ASSERT(RunLoop::isMain());
 
-    m_workQueue->dispatch([protectedThis = Ref { *this }, storePath = m_storePath.isolatedCopy(), completionHandler = WTF::move(completionHandler)]() mutable {
+    m_workQueue->dispatch([protectedThis = Ref { *this }, storePath = m_storePath, completionHandler = WTF::move(completionHandler)] mutable {
         Vector<WTF::String> identifiers;
-        for (auto& fileName : listDirectory(storePath)) {
-            if (fileName.startsWith(constructedPathPrefix))
-                identifiers.append(decodeFromFilename(fileName.substring(constructedPathPrefix.length())));
+        for (auto& fileName : listDirectory(storePath.impl())) {
+            if (startsWith(fileName, constructedPathPrefix))
+                identifiers.append(decodeFromFilename(substring(fileName, constructedPathPrefix.length()).get()));
         }
 
         RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler), identifiers = WTF::move(identifiers)]() mutable {
@@ -625,21 +626,20 @@ void ContentRuleListStore::compileContentRuleListFile(WTF::String&& filePath, WT
 {
     ASSERT(RunLoop::isMain());
 
-    WebCore::initializeCommonAtomStrings();
     WebCore::QualifiedName::init();
 
-    Expected<Vector<WebCore::ContentExtensions::ContentExtensionRule>, std::error_code> parsedRules;
+    std::expected<Vector<WebCore::ContentExtensions::ContentExtensionRule>, std::error_code> parsedRules;
     if (cssSelectorsAllowed == WebCore::ContentExtensions::CSSSelectorsAllowed::Yes) {
         parsedRules = WebCore::ContentExtensions::parseRuleList(json, cssSelectorsAllowed);
         if (!parsedRules.has_value())
             return completionHandler(nullptr, parsedRules.error());
     }
 
-    m_workQueue->dispatch([protectedThis = Ref { *this }, filePath = WTF::move(filePath).isolatedCopy(), identifier = WTF::move(identifier).isolatedCopy(), json = WTF::move(json).isolatedCopy(), parsedRules = crossThreadCopy(WTF::move(parsedRules).value()), storePath = m_storePath.isolatedCopy(), completionHandler = WTF::move(completionHandler), cssSelectorsAllowed] () mutable {
+    m_workQueue->dispatch([protectedThis = Ref { *this }, filePath = WTF::move(filePath), identifier = WTF::move(identifier), json = WTF::move(json), parsedRules = WTF::move(parsedRules).value(), storePath = m_storePath, completionHandler = WTF::move(completionHandler), cssSelectorsAllowed] mutable {
         if (cssSelectorsAllowed == WebCore::ContentExtensions::CSSSelectorsAllowed::No) {
             auto parsedRulesOnBackgroundQueue = WebCore::ContentExtensions::parseRuleList(json, cssSelectorsAllowed);
             if (!parsedRulesOnBackgroundQueue.has_value()) {
-                RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), error = WTF::move(parsedRulesOnBackgroundQueue.error()), completionHandler = WTF::move(completionHandler)] () mutable {
+                RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), error = parsedRulesOnBackgroundQueue.error(), completionHandler = WTF::move(completionHandler)] mutable {
                     completionHandler(nullptr, error);
                 });
                 return;
@@ -674,14 +674,14 @@ void ContentRuleListStore::removeContentRuleListFile(WTF::String&& filePath, Com
 {
     ASSERT(RunLoop::isMain());
 
-    m_workQueue->dispatch([protectedThis = Ref { *this }, filePath = WTF::move(filePath).isolatedCopy(), completionHandler = WTF::move(completionHandler)]() mutable {
+    m_workQueue->dispatch([protectedThis = Ref { *this }, filePath = WTF::move(filePath), completionHandler = WTF::move(completionHandler)] mutable {
         auto complete = [protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler)](std::error_code error) mutable {
             RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler), error = WTF::move(error)] () mutable {
                 completionHandler(error);
             });
         };
 
-        if (!deleteFile(filePath))
+        if (!deleteFile(filePath.impl()))
             return complete(Error::RemoveFailed);
         complete({ });
     });
@@ -689,13 +689,13 @@ void ContentRuleListStore::removeContentRuleListFile(WTF::String&& filePath, Com
 
 void ContentRuleListStore::synchronousRemoveAllContentRuleLists()
 {
-    for (const auto& fileName : listDirectory(m_storePath))
+    for (const auto& fileName : listDirectory(m_storePath.impl()))
         deleteFile(FileSystem::pathByAppendingComponent(m_storePath, fileName));
 }
 
 void ContentRuleListStore::invalidateContentRuleListVersion(const WTF::String& identifier)
 {
-    auto fileHandle = openFile(constructedPath(m_storePath, identifier), FileOpenMode::ReadWrite);
+    auto fileHandle = openFile(constructedPath(m_storePath, identifier).impl(), FileOpenMode::ReadWrite);
     if (!fileHandle)
         return;
 
@@ -716,7 +716,7 @@ void ContentRuleListStore::invalidateContentRuleListVersion(const WTF::String& i
 
 void ContentRuleListStore::corruptContentRuleListHeader(const WTF::String& identifier, bool usingCurrentVersion)
 {
-    auto fileHandle = openFile(constructedPath(m_storePath, identifier), FileOpenMode::ReadWrite);
+    auto fileHandle = openFile(constructedPath(m_storePath, identifier).impl(), FileOpenMode::ReadWrite);
     if (!fileHandle)
         return;
 
@@ -733,7 +733,7 @@ void ContentRuleListStore::corruptContentRuleListHeader(const WTF::String& ident
 void ContentRuleListStore::corruptContentRuleListActionsMatchingEverything(const WTF::String& identifier)
 {
     auto path = constructedPath(m_storePath, identifier);
-    if (!FileSystem::makeSafeToUseMemoryMapForPath(path))
+    if (!FileSystem::makeSafeToUseMemoryMapForPath(path.impl()))
         return;
     auto fileData = mapFile(path);
     if (fileData.isNull())
@@ -742,7 +742,7 @@ void ContentRuleListStore::corruptContentRuleListActionsMatchingEverything(const
     if (!metaData)
         return;
 
-    auto fileHandle = openFile(constructedPath(m_storePath, identifier), FileOpenMode::ReadWrite);
+    auto fileHandle = openFile(constructedPath(m_storePath, identifier).impl(), FileOpenMode::ReadWrite);
     if (!fileHandle)
         return;
 
@@ -762,7 +762,7 @@ void ContentRuleListStore::corruptContentRuleListActionsMatchingEverything(const
 
 void ContentRuleListStore::invalidateContentRuleListHeader(const WTF::String& identifier)
 {
-    auto fileHandle = openFile(constructedPath(m_storePath, identifier), FileOpenMode::ReadWrite);
+    auto fileHandle = openFile(constructedPath(m_storePath, identifier).impl(), FileOpenMode::ReadWrite);
     if (!fileHandle)
         return;
 
@@ -773,14 +773,14 @@ void ContentRuleListStore::invalidateContentRuleListHeader(const WTF::String& id
     ASSERT_UNUSED(bytesWritten, bytesWritten == sizeof(invalidHeader));
 }
 
-void ContentRuleListStore::getContentRuleListSource(WTF::String&& identifier, CompletionHandler<void(WTF::String)> completionHandler)
+void ContentRuleListStore::getContentRuleListSource(WTF::String&& identifier, CompletionHandler<void(WTF::String&&)> completionHandler)
 {
     ASSERT(RunLoop::isMain());
 
-    m_workQueue->dispatch([protectedThis = Ref { *this }, filePath = constructedPath(m_storePath, identifier).isolatedCopy(), completionHandler = WTF::move(completionHandler)]() mutable {
+    m_workQueue->dispatch([protectedThis = Ref { *this }, filePath = constructedPath(m_storePath, identifier), completionHandler = WTF::move(completionHandler)] mutable {
         auto complete = [protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler)](WTF::String&& source) mutable {
-            RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler), source = WTF::move(source).isolatedCopy()] () mutable {
-                completionHandler(source);
+            RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler), source = WTF::move(source)] mutable {
+                completionHandler(WTF::move(source));
             });
         };
 

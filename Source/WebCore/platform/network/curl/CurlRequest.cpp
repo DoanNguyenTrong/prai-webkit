@@ -91,8 +91,8 @@ void CurlRequest::setUserPass(const String& user, const String& password)
 {
     ASSERT(isMainThread());
 
-    m_user = user.isolatedCopy();
-    m_password = password.isolatedCopy();
+    m_user = user;
+    m_password = password;
 }
 
 void CurlRequest::resume()
@@ -187,7 +187,7 @@ void CurlRequest::runOnWorkerThreadIfRequired(Function<void()>&& task)
 CURL* CurlRequest::setupTransfer()
 {
     auto httpHeaderFields = m_request.httpHeaderFields();
-    appendAcceptLanguageHeader(httpHeaderFields);
+    appendAcceptLanguageHeaderIfNeeded(httpHeaderFields);
 
     m_curlHandle = makeUnique<CurlHandle>();
 
@@ -196,6 +196,8 @@ CURL* CurlRequest::setupTransfer()
     m_curlHandle->appendRequestHeaders(httpHeaderFields);
 
     const auto& method = m_request.httpMethod();
+    if (!isValidHTTPToken(method))
+        return nullptr;
     if (method == "GET"_s)
         m_curlHandle->enableHttpGetRequest();
     else if (method == "POST"_s)
@@ -322,7 +324,7 @@ size_t CurlRequest::didReceiveHeader(String&& header)
         m_response.expectedContentLength = *length;
 
     if (auto proxyURL = m_curlHandle->getProxyUrl())
-        m_response.proxyUrl = URL { *proxyURL };
+        m_response.proxyUrl = URL { proxyURL->impl() };
 
     if (auto auth = m_curlHandle->getHttpAuthAvail())
         m_response.availableHttpAuth = *auth;
@@ -521,7 +523,7 @@ int CurlRequest::didReceiveDebugInfo(curl_infotype type, std::span<const char> d
         return 0;
 
     if (type == CURLINFO_HEADER_OUT) {
-        String requestHeader(data);
+        String requestHeader = String::fromLatin1(data);
         auto headerFields = requestHeader.split("\r\n"_s);
         // Remove the request line
         if (headerFields.size())
@@ -542,10 +544,13 @@ int CurlRequest::didReceiveDebugInfo(curl_infotype type, std::span<const char> d
     return 0;
 }
 
-void CurlRequest::appendAcceptLanguageHeader(HTTPHeaderMap& header)
+void CurlRequest::appendAcceptLanguageHeaderIfNeeded(HTTPHeaderMap& header)
 {
+    if (header.contains(HTTPHeaderName::AcceptLanguage))
+        return;
+
     for (const auto& language : userPreferredLanguages())
-        header.add(HTTPHeaderName::AcceptLanguage, language);
+        header.add(HTTPHeaderName::AcceptLanguage, language.get());
 }
 
 void CurlRequest::setupPUT()
@@ -588,7 +593,7 @@ void CurlRequest::invokeDidReceiveResponseForFile(const URL& url)
     auto mimeType = MIMETypeRegistry::mimeTypeForPath(url.path().toString());
 
     // DidReceiveResponse must not be called immediately
-    runOnWorkerThreadIfRequired([this, protectedThis = Ref { *this }, url = crossThreadCopy(url), mimeType = crossThreadCopy(WTF::move(mimeType))]() mutable {
+    runOnWorkerThreadIfRequired([this, protectedThis = Ref { *this }, url = URL { url }, mimeType = WTF::move(mimeType)] mutable {
         CurlResponse response;
         response.url = WTF::move(url);
         response.statusCode = 200;
@@ -672,7 +677,7 @@ size_t CurlRequest::willSendDataCallback(char* ptr, size_t blockSize, size_t num
 
 size_t CurlRequest::didReceiveHeaderCallback(char* ptr, size_t blockSize, size_t numberOfBlocks, void* userData)
 {
-    return static_cast<CurlRequest*>(userData)->didReceiveHeader(String({ ptr, blockSize * numberOfBlocks }));
+    return static_cast<CurlRequest*>(userData)->didReceiveHeader(String::fromLatin1(unsafeMakeSpan(ptr, blockSize * numberOfBlocks)));
 }
 
 size_t CurlRequest::didReceiveDataCallback(char* ptr, size_t blockSize, size_t numberOfBlocks, void* userData)

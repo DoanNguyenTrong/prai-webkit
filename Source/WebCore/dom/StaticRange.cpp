@@ -51,7 +51,7 @@ Ref<StaticRange> StaticRange::create(const SimpleRange& range)
     return create(SimpleRange { range });
 }
 
-static bool NODELETE isDocumentTypeOrAttr(Node& node)
+NODELETE static bool isDocumentTypeOrAttr(Node& node)
 {
     switch (node.nodeType()) {
     case NodeType::Attribute:
@@ -71,8 +71,10 @@ ExceptionOr<Ref<StaticRange>> StaticRange::create(Init&& init)
 
 void StaticRange::visitNodesInGCThread(JSC::AbstractSlotVisitor& visitor) const
 {
-    addWebCoreOpaqueRoot(visitor, start.container.get());
-    addWebCoreOpaqueRoot(visitor, end.container.get());
+    // Why required: this runs on a GC thread, so it can't take a ref, because the object's refcounting isn't thread-safe.
+    // Why safe: a StaticRange's boundary points never change after it's created, so the Refs can't be destroyed or reassigned.
+    SUPPRESS_UNCOUNTED_ARG SUPPRESS_UNCHECKED_ARG addWebCoreOpaqueRoot(visitor, start.container.get());
+    SUPPRESS_UNCOUNTED_ARG SUPPRESS_UNCHECKED_ARG addWebCoreOpaqueRoot(visitor, end.container.get());
 }
 
 bool StaticRange::computeValidity() const

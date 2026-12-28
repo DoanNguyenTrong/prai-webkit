@@ -27,8 +27,8 @@
 
 #include <JavaScriptCore/WeakGCSet.h>
 #include <WebCore/DOMTimer.h>
-#include <WebCore/EventLoop.h>
 #include <WebCore/ScriptExecutionContext.h>
+#include <WebCore/TaskSource.h>
 #include <wtf/CheckedRef.h>
 #include <wtf/CrossThreadTask.h>
 #include <wtf/NativePromise.h>
@@ -59,8 +59,9 @@ inline void ScriptExecutionContext::postCrossThreadTask(Arguments&&... arguments
 }
 
 template<typename Promise, typename TaskType>
-void ScriptExecutionContext::enqueueTaskWhenSettled(Ref<Promise>&& promise, TaskSource taskSource, TaskType&& task)
+void ScriptExecutionContext::enqueueTaskWhenSettled(Ref<Promise>&& promiseMoveIn, TaskSource taskSource, TaskType&& task)
 {
+    const Ref promise = WTF::move(promiseMoveIn);
     auto request = NativePromiseRequest::create();
     WeakPtr weakRequest { request.get() };
     auto command = promise->whenSettled(protect(nativePromiseDispatcher()), [weakThis = WeakPtr { *this }, taskSource, task = WTF::move(task), request = WTF::move(request)] (auto&& result) mutable {
@@ -68,13 +69,13 @@ void ScriptExecutionContext::enqueueTaskWhenSettled(Ref<Promise>&& promise, Task
         RefPtr protectedThis = weakThis.get();
         if (!protectedThis)
             return;
-        protectedThis->eventLoop().queueTask(taskSource, [task = WTF::move(task), result = WTF::move(result)] () mutable {
+        protectedThis->queueTask(taskSource, [task = WTF::move(task), result = WTF::move(result)] mutable {
             task(WTF::move(result));
         });
     });
-    if (weakRequest) {
-        m_nativePromiseRequests.add(*weakRequest);
-        command->track(*weakRequest);
+    if (RefPtr request = weakRequest) {
+        m_nativePromiseRequests.add(*request);
+        command->track(*request);
     }
 }
 
@@ -92,21 +93,19 @@ inline ScriptExecutionContext::AddConsoleMessageTask::AddConsoleMessageTask(std:
 }
 
 inline ScriptExecutionContext::AddConsoleMessageTask::AddConsoleMessageTask(MessageSource source, MessageLevel level, const String& message)
-    : Task([source, level, message = message.isolatedCopy()](ScriptExecutionContext& context) {
+    : Task([source, level, message](ScriptExecutionContext& context) {
         context.addConsoleMessage(source, level, message);
     })
 {
 }
 
 template<typename Functor>
-void ScriptExecutionContext::forEachMicrotaskGlobalObject(const Functor& functor)
+void ScriptExecutionContext::forEachMicrotaskGlobalObject(NOESCAPE const Functor& functor)
 {
     if (!m_microtaskGlobalObjects)
         return;
-    for (auto& weak : *m_microtaskGlobalObjects) {
-        if (SUPPRESS_FORWARD_DECL_ARG auto* globalObject = weak.get())
-            functor(*globalObject);
-    }
+    for (SUPPRESS_FORWARD_DECL_ARG auto* globalObject : *m_microtaskGlobalObjects)
+        functor(*globalObject);
 }
 
 } // namespace WebCore

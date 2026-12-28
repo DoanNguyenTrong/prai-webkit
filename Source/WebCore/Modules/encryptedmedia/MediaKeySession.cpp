@@ -28,6 +28,7 @@
 
 #include "config.h"
 #include "MediaKeySession.h"
+#include <wtf/Borrow.h>
 
 #if ENABLE(ENCRYPTED_MEDIA)
 
@@ -150,8 +151,9 @@ Ref<MediaKeyStatusMap> MediaKeySession::keyStatuses() const
     return m_keyStatuses.copyRef();
 }
 
-void MediaKeySession::generateRequest(const AtomString& initDataType, const BufferSource& initData, Ref<DeferredPromise>&& promise)
+void MediaKeySession::generateRequest(const AtomString& initDataType, const BufferSource& initData, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     // https://w3c.github.io/encrypted-media/#dom-mediakeysession-generaterequest
     // W3C Editor's Draft 09 November 2016
 
@@ -289,8 +291,9 @@ void MediaKeySession::generateRequest(const AtomString& initDataType, const Buff
     // 11. Return promise.
 }
 
-void MediaKeySession::load(const String& sessionId, Ref<DeferredPromise>&& promise)
+void MediaKeySession::load(const String& sessionId, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     // https://w3c.github.io/encrypted-media/#dom-mediakeysession-load
     // W3C Editor's Draft 09 November 2016
 
@@ -336,7 +339,7 @@ void MediaKeySession::load(const String& sessionId, Ref<DeferredPromise>&& promi
             origin = protect(document->securityOrigin())->toString();
 
         // 8.3. If there is a MediaKeySession object that is not closed in this object's Document whose sessionId attribute is sanitized session ID, reject promise with a QuotaExceededError.
-        if (session.m_keys && session.m_keys->hasOpenSessionWithIdForOrigin(sanitizedSessionId.value(), WTF::move(origin))) {
+        if (RefPtr keys = session.m_keys; keys && keys->hasOpenSessionWithIdForOrigin(sanitizedSessionId.value(), WTF::move(origin))) {
             ERROR_LOG_WITH_THIS(&session, identifier, "Rejected: Another open MediaKeySession with the same session ID already exists for this security origin");
             promise->reject(ExceptionCode::QuotaExceededError);
             return;
@@ -396,7 +399,7 @@ void MediaKeySession::load(const String& sessionId, Ref<DeferredPromise>&& promi
                 // compared before were empty at the moment of comparison because they were in the middle of a
                 // session loading that completed asynchronously. Their ids should have settled now, so let's
                 // check again.
-                if (session.m_keys && session.m_keys->hasOpenSessionWithIdForOrigin(sanitizedSessionId, origin)) {
+                if (RefPtr keys = session.m_keys; keys && keys->hasOpenSessionWithIdForOrigin(sanitizedSessionId, origin)) {
                     ERROR_LOG_WITH_THIS(&session, identifier, "Rejected (later): Another open MediaKeySession with the same session ID already exists for this security origin");
                     promise->reject(ExceptionCode::QuotaExceededError);
                     return;
@@ -436,8 +439,9 @@ void MediaKeySession::load(const String& sessionId, Ref<DeferredPromise>&& promi
     // 9. Return promise.
 }
 
-void MediaKeySession::update(const BufferSource& response, Ref<DeferredPromise>&& promise)
+void MediaKeySession::update(const BufferSource& response, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     // https://w3c.github.io/encrypted-media/#dom-mediakeysession-update
     // W3C Editor's Draft 09 November 2016
 
@@ -571,8 +575,9 @@ void MediaKeySession::update(const BufferSource& response, Ref<DeferredPromise>&
     // 7. Return promise.
 }
 
-void MediaKeySession::close(Ref<DeferredPromise>&& promise)
+void MediaKeySession::close(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     // https://w3c.github.io/encrypted-media/#dom-mediakeysession-close
     // W3C Editor's Draft 09 November 2016
 
@@ -580,7 +585,7 @@ void MediaKeySession::close(Ref<DeferredPromise>&& promise)
 
     // 1. Let session be the associated MediaKeySession object.
     // 2. If session is closed, return a resolved promise.
-    ALWAYS_LOG(identifier, "EME - closing session ", m_sessionId.utf8().data());
+    ALWAYS_LOG(identifier, "EME - closing session ", m_sessionId);
 
     if (m_closed) {
         ALWAYS_LOG(identifier, "Resolved: already closed");
@@ -620,8 +625,9 @@ void MediaKeySession::close(Ref<DeferredPromise>&& promise)
     // 6. Return promise.
 }
 
-void MediaKeySession::remove(Ref<DeferredPromise>&& promise)
+void MediaKeySession::remove(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     // https://w3c.github.io/encrypted-media/#dom-mediakeysession-remove
     // W3C Editor's Draft 09 November 2016
 
@@ -749,7 +755,7 @@ void MediaKeySession::updateKeyStatuses(CDMInstanceSession::KeyStatusVector&& in
     };
 
 #if !RELEASE_LOG_DISABLED
-    using StatusMap = HashMap<MediaKeyStatus, CDMKeyIDs, IntHash<MediaKeyStatus>, WTF::StrongEnumHashTraits<MediaKeyStatus>>;
+    using StatusMap = HashMap<MediaKeyStatus, CDMKeyIDs, IntHash<MediaKeyStatus>>;
     StatusMap statusMap;
 #endif
 
@@ -768,7 +774,7 @@ void MediaKeySession::updateKeyStatuses(CDMInstanceSession::KeyStatusVector&& in
     StringBuilder statusString;
     if (statusMap.size() > 1)
         statusString.append('\n');
-    statusString.append(interleave(statusMap, buildStatus, '\n'));
+    statusString.append(interleave(borrow(statusMap).get(), buildStatus, '\n'));
     ALWAYS_LOG(LOGIDENTIFIER, "statuses: {", statusString.toString(), "}");
 #endif
 
@@ -784,7 +790,7 @@ void MediaKeySession::updateKeyStatuses(CDMInstanceSession::KeyStatusVector&& in
 
 void MediaKeySession::sendMessage(CDMMessageType messageType, Ref<SharedBuffer>&& message)
 {
-    enqueueMessage(messageType, message);
+    enqueueMessage(messageType, Ref { WTF::move(message) });
 }
 
 void MediaKeySession::sessionIdChanged(const String& sessionId)
@@ -804,9 +810,15 @@ PlatformDisplayID MediaKeySession::displayID()
     return 0;
 }
 
-void MediaKeySession::updateExpiration(double)
+void MediaKeySession::updateExpiration(double newExpiration)
 {
-    notImplemented();
+    // https://w3c.github.io/encrypted-media/#update-expiration
+    // 1. Let the session be the associated MediaKeySession object.
+    // 2. Let expiration time be NaN.
+    // 3. If the license(s) and/or key(s) associated with the session expire at a specific time,
+    //    let expiration time be the expiration time in milliseconds since 01 January 1970 UTC.
+    // 4. Set the session's expiration attribute to expiration time.
+    m_expiration = newExpiration;
 }
 
 void MediaKeySession::sessionClosed()

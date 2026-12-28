@@ -52,7 +52,7 @@ public:
 
     URLSearchParams& searchParams();
 
-    const String& toJSON() const LIFETIME_BOUND { return m_url.string(); }
+    StringImpl* toJSON() const LIFETIME_BOUND { return m_url.string(); }
 
     static String createObjectURL(ScriptExecutionContext&, Blob&);
     static void revokeObjectURL(ScriptExecutionContext&, const String&);
@@ -67,7 +67,7 @@ private:
     void setFullURL(const URL& fullURL) final { setHref(fullURL.string()); }
 
     URL m_url;
-    RefPtr<URLSearchParams> m_searchParams;
+    const RefPtr<URLSearchParams> m_searchParams;
 };
 
 } // namespace WebCore

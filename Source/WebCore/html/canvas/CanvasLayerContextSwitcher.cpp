@@ -59,7 +59,12 @@ CanvasLayerContextSwitcher::CanvasLayerContextSwitcher(CanvasRenderingContext2DB
 
 CanvasLayerContextSwitcher::~CanvasLayerContextSwitcher()
 {
-    m_targetSwitcher->endDrawSourceImage(*m_effectiveDrawingContext, DestinationColorSpace::SRGB());
+    m_targetSwitcher->endDrawSourceImage(*m_effectiveDrawingContext, ColorSpace::SRGB());
+}
+
+const Filter* CanvasLayerContextSwitcher::filter() const
+{
+    return m_targetSwitcher ? m_targetSwitcher->filter() : nullptr;
 }
 
 GraphicsContext* CanvasLayerContextSwitcher::drawingContext() const

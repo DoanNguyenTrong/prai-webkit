@@ -33,6 +33,7 @@
 #include "MessageNames.h"
 #include "OverrideLanguages.h"
 #include "StreamClientConnection.h"
+#include "UIProcessInitialization.h"
 #include "UIProcessLogInitialization.h"
 #include "WebPageProxy.h"
 #include "WebPageProxyIdentifier.h"
@@ -40,15 +41,15 @@
 #include <algorithm>
 #include <array>
 #include <ranges>
+#include <wtf/Borrow.h>
 #include <wtf/RunLoop.h>
 #include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/text/MakeString.h>
 
 #if PLATFORM(COCOA)
-#include "CoreIPCSecureCoding.h"
 #include "SandboxUtilities.h"
 #include <sys/sysctl.h>
-#include <wtf/cf/TypeCastsCF.h>
 #include <wtf/spi/darwin/SandboxSPI.h>
 #endif
 
@@ -60,7 +61,7 @@
 #include <WebCore/ThermalMitigationNotifier.h>
 #endif
 
-#if ENABLE(EXTENSION_CAPABILITIES)
+#if ENABLE(EXTENSION_MEDIA_CAPABILITIES)
 #include "ExtensionCapabilityGrant.h"
 #endif
 
@@ -90,13 +91,13 @@ private:
     RefPtr<ProcessThrottler::Activity> m_activity;
 };
 
-static HashMap<IPC::Connection::UniqueID, WeakPtr<AuxiliaryProcessProxy>>& NODELETE connectionToProcessMap()
+NODELETE static HashMap<IPC::Connection::UniqueID, WeakPtr<AuxiliaryProcessProxy>>& connectionToProcessMap()
 {
     static MainRunLoopNeverDestroyed<HashMap<IPC::Connection::UniqueID, WeakPtr<AuxiliaryProcessProxy>>> map;
     return map.get();
 }
 
-static Seconds NODELETE adjustedTimeoutForThermalState(Seconds timeout)
+NODELETE static Seconds adjustedTimeoutForThermalState(Seconds timeout)
 {
 #if PLATFORM(VISION)
     return WebCore::ThermalMitigationNotifier::isThermalMitigationEnabled() ? (timeout * 20) : timeout;
@@ -130,7 +131,7 @@ AuxiliaryProcessProxy::~AuxiliaryProcessProxy()
 
     replyToPendingMessages();
 
-#if ENABLE(EXTENSION_CAPABILITIES)
+#if ENABLE(EXTENSION_MEDIA_CAPABILITIES)
     ASSERT(m_extensionCapabilityGrants.isEmpty());
 #endif
     if (m_connection) {
@@ -149,10 +150,11 @@ void AuxiliaryProcessProxy::populateOverrideLanguagesLaunchOptions(ProcessLaunch
     }
     if (!overrideLanguages.isEmpty()) {
         StringBuilder languageString;
-        for (size_t i = 0; i < overrideLanguages.size(); ++i) {
+        Borrow borrowedLanguages = overrideLanguages;
+        for (size_t i = 0; i < borrowedLanguages->size(); ++i) {
             if (i)
                 languageString.append(',');
-            languageString.append(overrideLanguages[i]);
+            languageString.append(borrowedLanguages[i]);
         }
         LOG_WITH_STREAM(Language, stream << "Setting WebProcess's launch OverrideLanguages to " << languageString);
         launchOptions.extraInitializationData.add<HashTranslatorASCIILiteral>("OverrideLanguages"_s, languageString.toString());
@@ -208,29 +210,38 @@ void AuxiliaryProcessProxy::getLaunchOptions(ProcessLauncher::LaunchOptions& lau
 void AuxiliaryProcessProxy::connect()
 {
     ASSERT(!m_processLauncher);
+    // Before the first launch, so every privileged child process gets the UIProcess's security flags.
+    UIProcess::initialize();
     m_processStart = MonotonicTime::now();
     ProcessLauncher::LaunchOptions launchOptions { m_processIdentifier };
     getLaunchOptions(launchOptions);
     m_processLauncher = ProcessLauncher::create(this, WTF::move(launchOptions));
 }
 
-void AuxiliaryProcessProxy::terminate()
+void AuxiliaryProcessProxy::terminate(std::optional<IPC::MessageName> invalidMessageName)
 {
     RELEASE_LOG(Process, "AuxiliaryProcessProxy::terminate: PID=%d", processID());
+
+    if (auto pid = processID())
+        m_terminatedProcessID = pid;
 
     if (state() != State::Terminated)
         platformStartConnectionTerminationWatchdog();
 
 #if PLATFORM(COCOA) && !USE(EXTENSIONKIT_PROCESS_TERMINATION)
     if (RefPtr connection = m_connection) {
-        if (connection->kill())
+        if (connection->kill(invalidMessageName))
             return;
     }
 #endif
 
     // FIXME: We should really merge process launching into IPC connection creation and get rid of the process launcher.
-    if (RefPtr processLauncher = m_processLauncher)
-        processLauncher->terminateProcess();
+    if (RefPtr processLauncher = m_processLauncher) {
+        String terminationReason;
+        if (invalidMessageName)
+            terminationReason = makeString("Received invalid IPC message: "_s, IPC::description(*invalidMessageName));
+        processLauncher->terminateProcess(terminationReason);
+    }
 }
 
 String AuxiliaryProcessProxy::stateString() const
@@ -374,7 +385,7 @@ bool AuxiliaryProcessProxy::sendMessageAfterResuming(Vector<uint8_t>&& coalescin
     if (!canSendMessage())
         return false;
 
-    LOG(ProcessSuspension, "%p - AuxiliaryProcessProxy::sendMessageAfterResuming: deferring sending message %s to destination %" PRIu64 " in pid %i because it is suspended", this, description(encoder->messageName()).characters(), encoder->destinationID(), processID());
+    LOG(ProcessSuspension, "%p - AuxiliaryProcessProxy::sendMessageAfterResuming: deferring sending message %s to destination %" PRIu64 " in pid %i because it is suspended", this, description(encoder->messageName()), encoder->destinationID(), processID());
 
     m_messagesToSendOnResume.set(WTF::move(coalescingKey), std::make_pair(m_messagesToSendOnResumeIndex++, encoder.moveToUniquePtr()));
     return true;
@@ -413,39 +424,32 @@ bool AuxiliaryProcessProxy::dispatchSyncMessage(IPC::Connection& connection, IPC
 void AuxiliaryProcessProxy::didFinishLaunching(ProcessLauncher* launcher, IPC::Connection::Identifier&& connectionIdentifier)
 {
     ASSERT(!m_connection);
-    ASSERT(isMainRunLoop());
+    RELEASE_ASSERT(isMainRunLoop());
 
     auto launchTime = MonotonicTime::now() - m_processStart;
     if (launchTime > 1_s)
-        RELEASE_LOG_FAULT(Process, "%s process (%p) took %f seconds to launch", processName().characters(), this, launchTime.value());
+        RELEASE_LOG_FAULT(Process, "%s process (%p) took %f seconds to launch", processName(), this, launchTime.value());
     
     if (!connectionIdentifier)
         return;
 
 #if PLATFORM(MAC) && USE(RUNNINGBOARD)
-    enum class LifetimeActivityState { None, Background, Foreground };
-    static LifetimeActivityState lifetimeActivityState = []() {
-        if (auto value = dynamic_cf_cast<CFStringRef>(adoptCF(CFPreferencesCopyAppValue(CFSTR("LifetimeActivityState"), kCFPreferencesCurrentApplication)))) {
-            if (CFEqual(value, CFSTR("None")))
-                return LifetimeActivityState::None;
-            if (CFEqual(value, CFSTR("BG")))
-                return LifetimeActivityState::Background;
-            if (CFEqual(value, CFSTR("FG")))
-                return LifetimeActivityState::Foreground;
-        }
-        return LifetimeActivityState::Background;
-    }();
-
-    if (lifetimeActivityState == LifetimeActivityState::Foreground)
-        m_lifetimeActivity = protect(throttler())->foregroundActivity("FG Lifetime Activity"_s);
-    else if (lifetimeActivityState == LifetimeActivityState::Background)
+    // WebContent uses a background activity so that prewarmed processes can use the idle jetsam band.
+    //
+    // Other processes use a foreground activity on purpose. We've tried making this a background
+    // activity (so that GPUProcess and NetworkProcess can run at background pri when no views are
+    // visible), but this led ResponsivenessTimer to kill those processes in scenarios like dark wake
+    // when no views were visible and the system was severely throttled.
+    if (type() == Type::WebContent)
         m_lifetimeActivity = protect(throttler())->backgroundActivity("BG Lifetime Activity"_s);
+    else
+        m_lifetimeActivity = protect(throttler())->foregroundActivity("FG Lifetime Activity"_s);
 #endif
 
     RefPtr connection = IPC::Connection::createServerConnection(WTF::move(connectionIdentifier), Thread::QOS::UserInteractive);
     m_connection = connection.copyRef();
-    auto addResult = connectionToProcessMap().add(m_connection->uniqueID(), *this);
-    ASSERT_UNUSED(addResult, addResult.isNewEntry);
+    bool isNewEntry = connectionToProcessMap().add(m_connection->uniqueID(), *this).isNewEntry;
+    ASSERT_UNUSED(isNewEntry, isNewEntry);
 
     connectionWillOpen(*connection);
     connection->open(*this);
@@ -461,7 +465,7 @@ void AuxiliaryProcessProxy::didFinishLaunching(ProcessLauncher* launcher, IPC::C
 #if USE(RUNNINGBOARD)
     protect(throttler())->didConnectToProcess(*this);
 #if PLATFORM(MAC)
-    m_boostedJetsamAssertion = ProcessAssertion::create(*this, "Jetsam Boost"_s, ProcessAssertionType::BoostedJetsam);
+    updateJetsamBoostAssertion();
 #endif
 #if USE(EXTENSIONKIT)
     ASSERT(launcher);
@@ -493,7 +497,7 @@ void AuxiliaryProcessProxy::wakeUpTemporarilyForIPC()
 
 void AuxiliaryProcessProxy::replyToPendingMessages()
 {
-    ASSERT(isMainRunLoop());
+    RELEASE_ASSERT(isMainRunLoop());
     for (auto&& message : std::exchange(m_pendingMessages, { })) {
         WTF::switchOn(message.asyncReplyHandler,
             [](std::monostate&) { },
@@ -508,6 +512,9 @@ void AuxiliaryProcessProxy::shutDownProcess()
 {
     auto scopeExit = WTF::makeScopeExit([protectedThis = Ref { *this }] {
         protect(protectedThis->throttler())->didDisconnectFromProcess();
+#if USE(RUNNINGBOARD) && PLATFORM(MAC)
+        protectedThis->m_boostedJetsamAssertion = nullptr;
+#endif
     });
 
     switch (state()) {
@@ -556,13 +563,22 @@ void AuxiliaryProcessProxy::setProcessSuppressionEnabled(bool processSuppression
 #endif
 }
 
+void AuxiliaryProcessProxy::setSimulatedMemoryPressureForTesting(bool isUnderMemoryPressure)
+{
+    send(Messages::AuxiliaryProcess::SetSimulatedMemoryPressureForTesting(isUnderMemoryPressure), 0);
+}
+
 void AuxiliaryProcessProxy::connectionWillOpen(IPC::Connection&)
 {
 }
 
 void AuxiliaryProcessProxy::logInvalidMessage(IPC::Connection& connection, IPC::MessageName messageName)
 {
-    RELEASE_LOG_FAULT_WITH_PAYLOAD(IPC, "Received an invalid message %s from WebContent process with PID %d", description(messageName), processID());
+    RELEASE_LOG_FAULT_WITH_PAYLOAD(IPC, "Received an invalid message %s from %s process with PID %d", description(messageName), processName(), processID());
+#if ASAN_ENABLED
+    // Also log to stderr so test harnesses can attribute the resulting termination.
+    WTFLogAlways("Killing %s for invalid message %s with PID %d", processName().characters(), IPC::description(messageName).characters(), processID());
+#endif
 }
 
 bool AuxiliaryProcessProxy::platformIsBeingDebugged() const
@@ -617,7 +633,7 @@ bool AuxiliaryProcessProxy::mayBecomeUnresponsive()
 
 void AuxiliaryProcessProxy::didBecomeUnresponsive()
 {
-    RELEASE_LOG_ERROR(Process, "AuxiliaryProcessProxy::didBecomeUnresponsive: %" PUBLIC_LOG_STRING " process with PID %d became unresponsive", processName().characters(), processID());
+    RELEASE_LOG_ERROR(Process, "AuxiliaryProcessProxy::didBecomeUnresponsive: %" PUBLIC_LOG_STRING " process with PID %d became unresponsive", processName(), processID());
 }
 
 void AuxiliaryProcessProxy::checkForResponsiveness(CompletionHandler<void()>&& responsivenessHandler, UseLazyStop useLazyStop)
@@ -645,16 +661,11 @@ AuxiliaryProcessCreationParameters AuxiliaryProcessProxy::auxiliaryProcessParame
     parameters.webKitLoggingChannels = UIProcess::webKitLogLevelString();
 #endif
 
-#if PLATFORM(COCOA)
-    auto* exemptClassNames = SecureCoding::classNamesExemptFromSecureCodingCrash();
-    if (exemptClassNames)
-        parameters.classNamesExemptFromSecureCodingCrash = WTF::makeUnique<HashSet<String>>(*exemptClassNames);
-#endif
-
 #if ENABLE(CORE_IPC_SIGNPOSTS)
     parameters.shouldEnableIPCSignposts = IPC::Connection::signpostsEnabled();
     parameters.shouldEnableStreamingIPCSignposts = IPC::StreamClientConnection::signpostsEnabled();
 #endif
+    parameters.shouldEnableIPCSendOnCallingThread = IPC::Connection::sendOnCallingThreadEnabled();
 
     return parameters;
 }
@@ -700,6 +711,28 @@ bool AuxiliaryProcessProxy::runningBoardThrottlingEnabled()
 {
     return !m_lifetimeActivity;
 }
+
+void AuxiliaryProcessProxy::setJetsamBoostEnabled(bool enabled)
+{
+    if (m_isJetsamBoostEnabled == enabled)
+        return;
+    m_isJetsamBoostEnabled = enabled;
+
+    updateJetsamBoostAssertion();
+    protect(throttler())->setShouldBackgroundActivitiesUseIdleJetsamBand(!enabled);
+}
+
+void AuxiliaryProcessProxy::updateJetsamBoostAssertion()
+{
+    bool shouldHoldAssertion = m_isJetsamBoostEnabled && processID();
+    if (shouldHoldAssertion == !!m_boostedJetsamAssertion)
+        return;
+
+    if (shouldHoldAssertion)
+        m_boostedJetsamAssertion = ProcessAssertion::create(*this, "Jetsam Boost"_s, ProcessAssertionType::BoostedJetsam);
+    else
+        m_boostedJetsamAssertion = nullptr;
+}
 #endif
 
 void AuxiliaryProcessProxy::didChangeThrottleState(ProcessThrottleState state)
@@ -711,18 +744,17 @@ void AuxiliaryProcessProxy::didChangeThrottleState(ProcessThrottleState state)
 
     if (!isNowSuspended && !m_messagesToSendOnResume.isEmpty()) {
         using PairType = std::pair<unsigned, std::unique_ptr<IPC::Encoder>>;
-        Vector<PairType> indexMessagePairs;
-        indexMessagePairs.reserveInitialCapacity(m_messagesToSendOnResume.size());
+        Vector<PairType> indexMessagePairs(ReserveCapacityTag { }, m_messagesToSendOnResume.size());
 
-        for (auto& indexMessagePair : m_messagesToSendOnResume.values())
+        for (auto& indexMessagePair : borrow(m_messagesToSendOnResume).values())
             indexMessagePairs.append(WTF::move(indexMessagePair));
 
         // Send messages in the order that they were enqueued after coalescing.
         std::ranges::sort(indexMessagePairs, { }, &PairType::first);
 
-        for (auto& indexMessagePair : indexMessagePairs) {
+        for (auto& indexMessagePair : borrow(indexMessagePairs)) {
             auto& encoder = indexMessagePair.second;
-            LOG(ProcessSuspension, "%p - AuxiliaryProcessProxy::didChangeThrottleState: sending deferred message %s to destination %" PRIu64 " in pid %i because it resumed", this, description(encoder->messageName()).characters(), encoder->destinationID(), processID());
+            LOG(ProcessSuspension, "%p - AuxiliaryProcessProxy::didChangeThrottleState: sending deferred message %s to destination %" PRIu64 " in pid %i because it resumed", this, description(encoder->messageName()), encoder->destinationID(), processID());
             sendMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(encoder)), { });
         }
 

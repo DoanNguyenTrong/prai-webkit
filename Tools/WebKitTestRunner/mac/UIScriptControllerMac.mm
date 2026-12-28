@@ -42,6 +42,7 @@
 #import <JavaScriptCore/JSValue.h>
 #import <JavaScriptCore/JavaScriptCore.h>
 #import <JavaScriptCore/OpaqueJSString.h>
+#import <WebCore/FloatRect.h>
 #import <WebKit/WKWebViewPrivate.h>
 #import <WebKit/WKWebViewPrivateForTesting.h>
 #import <mach/mach_time.h>
@@ -51,13 +52,6 @@
 #import <wtf/Deque.h>
 #import <wtf/WorkQueue.h>
 #import <wtf/cocoa/TypeCastsCocoa.h>
-
-@interface WKWebView (Internal_RubberBandingBehavior)
-
-@property (nonatomic, setter=_setAlwaysBounceVertical:) BOOL _alwaysBounceVertical;
-@property (nonatomic, setter=_setAlwaysBounceHorizontal:) BOOL _alwaysBounceHorizontal;
-
-@end
 
 namespace WTR {
 
@@ -122,6 +116,24 @@ bool UIScriptControllerMac::isShowingDateTimePicker() const
             return true;
     }
     return false;
+}
+
+JSObjectRef UIScriptControllerMac::dateTimePickerRect() const
+{
+    for (NSWindow *childWindow in webView().window.childWindows) {
+        if ([childWindow isKindOfClass:NSClassFromString(@"WKDateTimePickerWindow")]) {
+            auto dateTimePickerFrame = [webView() convertRect:[webView().window convertRectFromScreen:[childWindow frame]] fromView:nil];
+            WebCore::FloatRect rect {
+                static_cast<float>(dateTimePickerFrame.origin.x),
+                static_cast<float>(dateTimePickerFrame.origin.y),
+                static_cast<float>(dateTimePickerFrame.size.width),
+                static_cast<float>(dateTimePickerFrame.size.height)
+            };
+            return m_context->objectFromRect(rect);
+        }
+    }
+
+    return nullptr;
 }
 
 double UIScriptControllerMac::dateTimePickerValue() const
@@ -258,6 +270,43 @@ void UIScriptControllerMac::chooseMenuAction(JSStringRef jsAction, JSValueRef ca
     });
 }
 
+static RetainPtr<NSPopUpButtonCell> popUpButtonCellForMenu(NSMenu *menu)
+{
+    if (RetainPtr cell = dynamic_objc_cast<NSPopUpButtonCell>(menu.delegate))
+        return cell;
+    for (NSMenuItem *item in menu.itemArray) {
+        if (RetainPtr cell = dynamic_objc_cast<NSPopUpButtonCell>(item.target))
+            return cell;
+    }
+    return nullptr;
+}
+
+void UIScriptControllerMac::dismissFormAccessoryView()
+{
+    RetainPtr menu = [webView() _activeMenu];
+    if (popUpButtonCellForMenu(menu.get()))
+        [menu cancelTracking];
+}
+
+void UIScriptControllerMac::selectFormAccessoryPickerRow(long rowIndex)
+{
+    RetainPtr menu = [webView() _activeMenu];
+    RetainPtr cell = popUpButtonCellForMenu(menu.get());
+    if (!cell)
+        return;
+
+    [cell selectItemAtIndex:rowIndex];
+    [menu cancelTracking];
+}
+
+bool UIScriptControllerMac::selectFormAccessoryHasCheckedItemAtRow(long rowIndex) const
+{
+    RetainPtr menu = [webView() _activeMenu];
+    if (!popUpButtonCellForMenu(menu.get()) || rowIndex < 0 || rowIndex >= [menu numberOfItems])
+        return false;
+    return [menu itemAtIndex:rowIndex].state == NSControlStateValueOn;
+}
+
 void UIScriptControllerMac::beginBackSwipe(JSValueRef callback)
 {
     RefPtr context = m_context.get();
@@ -370,7 +419,7 @@ void UIScriptControllerMac::copyText(JSStringRef text)
 {
     NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
     [pasteboard declareTypes:@[NSPasteboardTypeString] owner:nil];
-    [pasteboard setString:text->string().createNSString().get() forType:NSPasteboardTypeString];
+    [pasteboard setString:createNSString(text->string()).get() forType:NSPasteboardTypeString];
 }
 
 static NSString *const TopLevelEventInfoKey = @"events";
@@ -409,8 +458,8 @@ void UIScriptControllerMac::sendEventStream(JSStringRef eventsJSON, JSValueRef c
 
     unsigned callbackID = m_context->prepareForAsyncTask(callback, CallbackTypeNonPersistent);
 
-    auto jsonString = eventsJSON->string();
-    auto eventInfo = dynamic_objc_cast<NSDictionary>([NSJSONSerialization JSONObjectWithData:[jsonString.createNSString() dataUsingEncoding:NSUTF8StringEncoding] options:NSJSONReadingMutableContainers | NSJSONReadingMutableLeaves error:nil]);
+    RefPtr jsonString = eventsJSON->string();
+    auto eventInfo = dynamic_objc_cast<NSDictionary>([NSJSONSerialization JSONObjectWithData:[createNSString(jsonString) dataUsingEncoding:NSUTF8StringEncoding] options:NSJSONReadingMutableContainers | NSJSONReadingMutableLeaves error:nil]);
     if (!eventInfo || ![eventInfo isKindOfClass:[NSDictionary class]]) {
         WTFLogAlways("JSON is not convertible to a dictionary");
         return;
@@ -486,9 +535,9 @@ void UIScriptControllerMac::sendEventStream(JSStringRef eventsJSON, JSValueRef c
     });
 }
 
-JSRetainPtr<JSStringRef> UIScriptControllerMac::scrollbarStateForScrollingNodeID(unsigned long long scrollingNodeID, unsigned long long processID, bool isVertical) const
+RefPtr<OpaqueJSString> UIScriptControllerMac::scrollbarStateForScrollingNodeID(unsigned long long scrollingNodeID, unsigned long long processID, bool isVertical) const
 {
-    return adopt(JSStringCreateWithCFString((CFStringRef) [webView() _scrollbarStateForScrollingNodeID:scrollingNodeID processID:processID isVertical:isVertical]));
+    return adoptRef(JSStringCreateWithCFString((CFStringRef) [webView() _scrollbarStateForScrollingNodeID:scrollingNodeID processID:processID isVertical:isVertical]));
 }
 
 void UIScriptControllerMac::setAppAccentColor(unsigned short red, unsigned short green, unsigned short blue)
@@ -507,7 +556,7 @@ void UIScriptControllerMac::setInlinePrediction(JSStringRef jsText, unsigned sta
     if (!webView()._allowsInlinePredictions)
         return;
 
-    auto fullText = jsText->string();
+    String fullText = jsText->string();
     RetainPtr markedText = adoptNS([[NSMutableAttributedString alloc] initWithString:fullText.left(startIndex).createNSString().get()]);
     [markedText appendAttributedString:adoptNS([[NSAttributedString alloc] initWithString:fullText.substring(startIndex).createNSString().get() attributes:@{
         NSForegroundColorAttributeName : NSColor.grayColor,

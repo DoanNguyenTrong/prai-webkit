@@ -44,6 +44,7 @@ public:
     void dump(PrintStream&) const final;
 
     void* tryAllocateMemory(size_t) final;
+    void* tryAllocateZeroedMemory(size_t) final;
     void freeMemory(void*) final;
     void* tryReallocateMemory(void*, size_t) final;
 
@@ -52,6 +53,15 @@ private:
     WTF::DebugHeap m_heap;
 #endif
 };
+
+// Hands libpas's prefault thread the options that govern it, so it runs once Options are final.
+void configurePrefaultSupply();
+
+// The supply of pre-warmed MarkedBlocks is a process-wide singleton with no other observer, so $vm
+// reaches its state through these rather than through any VM.
+bool warmUpMarkedBlocksAreEnabledForTesting();
+unsigned warmUpMarkedBlockCountForTesting();
+void setWarmUpMarkedBlockAllocationShouldFailForTesting(bool);
 
 } // namespace JSC
 

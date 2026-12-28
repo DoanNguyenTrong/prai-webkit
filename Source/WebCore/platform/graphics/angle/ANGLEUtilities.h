@@ -96,18 +96,6 @@ private:
     bool m_bindingChanged { false };
 };
 
-class ScopedReadBuffer {
-    WTF_MAKE_NONCOPYABLE(ScopedReadBuffer);
-
-public:
-    ScopedReadBuffer(GCGLenum mode, bool condition = true);
-    ~ScopedReadBuffer();
-
-private:
-    GCGLenum m_mode { 0 };
-    bool m_changed { false };
-};
-
 class ScopedPixelStorageMode {
     WTF_MAKE_NONCOPYABLE(ScopedPixelStorageMode);
 
@@ -155,6 +143,22 @@ public:
     }
 private:
     GCGLuint m_object { 0 };
+};
+
+// Binds a scratch framebuffer with `texture` attached as COLOR_ATTACHMENT0 and makes it the read
+// framebuffer, so that a read is unaffected by application visible default framebuffer state such
+// as READ_BUFFER.
+class ScopedScratchReadFramebufferBinding {
+    WTF_MAKE_NONCOPYABLE(ScopedScratchReadFramebufferBinding);
+
+public:
+    ScopedScratchReadFramebufferBinding(bool isForWebGL2, GCGLuint restoreValue, GCGLuint texture);
+
+private:
+    // The member declaration order is significant: members are destroyed in reverse declaration
+    // order, so the read framebuffer binding is restored before the scratch framebuffer is deleted.
+    ScopedFramebuffer m_framebuffer;
+    ScopedRestoreReadFramebufferBinding m_binding;
 };
 
 class ScopedGLCapability {

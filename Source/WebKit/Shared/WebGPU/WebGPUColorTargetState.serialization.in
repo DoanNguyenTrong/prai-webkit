@@ -20,9 +20,14 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#if ENABLE(GPU_PROCESS)
-[AdditionalEncoder=StreamConnectionEncoder] struct WebKit::WebGPU::ColorTargetState {
-    WebCore::WebGPU::TextureFormat format
-    std::optional<WebKit::WebGPU::BlendState> blend
-    WebCore::WebGPU::ColorWriteFlags writeMask
-}
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
+header: <WebGPU/WebGPUCpp.h>
+[AdditionalEncoder=StreamConnectionEncoder, CustomHeader] struct ::WebGPU::ColorTargetState {
+    ::WebGPU::TextureFormat format;
+    std::optional<::WebGPU::BlendState> blend;
+    OptionSet<::WebGPU::ColorWrite> writeMask;
+};
+
+header: "WebGPUColorTargetState.h"
+using WebKit::WebGPU::ColorTargetState = ::WebGPU::ColorTargetState;
+#endif

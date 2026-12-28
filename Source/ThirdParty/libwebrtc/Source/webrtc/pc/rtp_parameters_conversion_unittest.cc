@@ -10,16 +10,15 @@
 
 #include "pc/rtp_parameters_conversion.h"
 
-#include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "api/media_types.h"
 #include "api/rtp_header_extension_id.h"
 #include "api/rtp_parameters.h"
 #include "media/base/codec.h"
 #include "media/base/media_constants.h"
-#include "pc/session_description.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
 
@@ -31,9 +30,6 @@ TEST(RtpParametersConversionTest, ToRtcpFeedback) {
   std::optional<RtcpFeedback> result = ToRtcpFeedback({"ccm", "fir"});
   EXPECT_EQ(RtcpFeedback(RtcpFeedbackType::CCM, RtcpFeedbackMessageType::FIR),
             *result);
-
-  result = ToRtcpFeedback(FeedbackParam("goog-lntf"));
-  EXPECT_EQ(RtcpFeedback(RtcpFeedbackType::LNTF), *result);
 
   result = ToRtcpFeedback(FeedbackParam("nack"));
   EXPECT_EQ(RtcpFeedback(RtcpFeedbackType::NACK,
@@ -57,10 +53,6 @@ TEST(RtpParametersConversionTest, ToRtcpFeedbackErrors) {
   EXPECT_FALSE(result);
 
   result = ToRtcpFeedback(FeedbackParam("ccm"));
-  EXPECT_FALSE(result);
-
-  // LNTF with message type (should be left empty).
-  result = ToRtcpFeedback({"goog-lntf", "pli"});
   EXPECT_FALSE(result);
 
   // NACK with missing or invalid message type.
@@ -104,7 +96,6 @@ TEST(RtpParametersConversionTest, ToVideoRtpCodecCapability) {
   cricket_codec.params["foo"] = "bar";
   cricket_codec.params["ANOTHER"] = "param";
   cricket_codec.feedback_params.Add(FeedbackParam("transport-cc"));
-  cricket_codec.feedback_params.Add(FeedbackParam("goog-lntf"));
   cricket_codec.feedback_params.Add({"nack", "pli"});
   RtpCodecCapability codec = ToRtpCodecCapability(cricket_codec);
 
@@ -115,12 +106,11 @@ TEST(RtpParametersConversionTest, ToVideoRtpCodecCapability) {
   ASSERT_EQ(2u, codec.parameters.size());
   EXPECT_EQ("bar", codec.parameters["foo"]);
   EXPECT_EQ("param", codec.parameters["ANOTHER"]);
-  EXPECT_EQ(3u, codec.rtcp_feedback.size());
+  EXPECT_EQ(2u, codec.rtcp_feedback.size());
   EXPECT_EQ(RtcpFeedback(RtcpFeedbackType::TRANSPORT_CC),
             codec.rtcp_feedback[0]);
-  EXPECT_EQ(RtcpFeedback(RtcpFeedbackType::LNTF), codec.rtcp_feedback[1]);
   EXPECT_EQ(RtcpFeedback(RtcpFeedbackType::NACK, RtcpFeedbackMessageType::PLI),
-            codec.rtcp_feedback[2]);
+            codec.rtcp_feedback[1]);
 }
 
 // An unknown feedback param should just be ignored.
@@ -149,11 +139,12 @@ TEST(RtpParametersConversionTest, ToRtpCapabilities) {
   Codec red2 = CreateVideoCodec(127, "red");
   Codec ulpfec = CreateVideoCodec(103, "ulpfec");
   Codec flexfec = CreateVideoCodec(102, "flexfec-03");
-  Codec rtx = CreateVideoRtxCodec(014, 101);
+  Codec rtx = CreateVideoRtxCodec(104, 101);
   Codec rtx2 = CreateVideoRtxCodec(105, 109);
 
-  RtpCapabilities capabilities =
-      ToRtpCapabilities({vp8, ulpfec, rtx, rtx2}, {{"uri", 1}, {"uri2", 3}});
+  RtpCapabilities capabilities = ToRtpCapabilities(
+      {{vp8, ulpfec, rtx, rtx2}},
+      {{{"uri", RtpHeaderExtensionId(1)}, {"uri2", RtpHeaderExtensionId(3)}}});
   ASSERT_EQ(3u, capabilities.codecs.size());
   EXPECT_EQ("VP8", capabilities.codecs[0].name);
   EXPECT_EQ("ulpfec", capabilities.codecs[1].name);
@@ -168,14 +159,13 @@ TEST(RtpParametersConversionTest, ToRtpCapabilities) {
             capabilities.header_extensions[1].preferred_id);
   EXPECT_EQ(0u, capabilities.fec.size());
 
-  capabilities =
-      ToRtpCapabilities({vp8, red, red2, ulpfec, rtx}, RtpHeaderExtensions());
+  capabilities = ToRtpCapabilities({{vp8, red, red2, ulpfec, rtx}}, {});
   EXPECT_EQ(4u, capabilities.codecs.size());
   EXPECT_THAT(
       capabilities.fec,
       UnorderedElementsAre(FecMechanism::RED, FecMechanism::RED_AND_ULPFEC));
 
-  capabilities = ToRtpCapabilities({vp8, red, flexfec}, RtpHeaderExtensions());
+  capabilities = ToRtpCapabilities({{vp8, red, flexfec}}, {});
   EXPECT_EQ(3u, capabilities.codecs.size());
   EXPECT_THAT(capabilities.fec,
               UnorderedElementsAre(FecMechanism::RED, FecMechanism::FLEXFEC));

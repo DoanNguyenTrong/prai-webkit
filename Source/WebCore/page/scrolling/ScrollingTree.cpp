@@ -43,6 +43,8 @@
 #include "ScrollingTreeOverflowScrollingNode.h"
 #include "ScrollingTreePositionedNode.h"
 #include "ScrollingTreeScrollingNode.h"
+#include <wtf/Borrow.h>
+#include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/TextStream.h>
@@ -90,8 +92,7 @@ bool ScrollingTree::isUserScrollInProgressAtEventLocation(const PlatformWheelEve
     if (m_treeState.nodesWithActiveUserScrolls.isEmpty())
         return false;
 
-    FloatPoint position = wheelEvent.position();
-    position.move(rootNode->viewToContentsOffset(m_treeState.mainFrameScrollPosition));
+    auto position = rootNode->viewToContentsPoint(wheelEvent.position(), m_treeState.mainFrameScrollPosition);
     if (auto node = scrollingNodeForPoint(position))
         return m_treeState.nodesWithActiveUserScrolls.contains(node->scrollingNodeID());
 
@@ -104,8 +105,7 @@ OptionSet<WheelEventProcessingSteps> ScrollingTree::computeWheelProcessingSteps(
     if (!rootNode)
         return { WheelEventProcessingSteps::AsyncScrolling };
 
-    FloatPoint position = wheelEvent.position();
-    position.move(rootNode->viewToContentsOffset(m_treeState.mainFrameScrollPosition));
+    auto position = rootNode->viewToContentsPoint(wheelEvent.position(), m_treeState.mainFrameScrollPosition);
 
     if (!m_treeState.eventTrackingRegions.isEmpty()) {
         IntPoint roundedPosition = roundedIntPoint(position);
@@ -169,6 +169,13 @@ WheelEventHandlingResult ScrollingTree::handleWheelEvent(const PlatformWheelEven
 
     m_latchingController.receivedWheelEvent(wheelEvent, processingSteps, m_allowLatching);
 
+    // Scroll updates sent to the main thread carry only a position, so mark wheel scrolls as
+    // delta scrolls here.
+    m_isApplyingDeltaScroll = true;
+    auto clearApplyingDeltaScroll = WTF::makeScopeExit([&] {
+        m_isApplyingDeltaScroll = false;
+    });
+
     auto result = [&] {
         RefPtr rootNode = m_rootNode;
         if (!rootNode)
@@ -195,21 +202,32 @@ WheelEventHandlingResult ScrollingTree::handleWheelEvent(const PlatformWheelEven
                 if (result.wasHandled) {
                     m_latchingController.nodeDidHandleEvent(latchedNodeAndSteps->scrollingNodeID, processingSteps, wheelEvent, m_allowLatching);
                     m_gestureState.nodeDidHandleEvent(latchedNodeAndSteps->scrollingNodeID, wheelEvent);
+                } else if (latchedNodeAndSteps->latchedToUnscrollableRoot == LatchedToUnscrollableRoot::Yes) {
+                    // Nothing scrolls, but the wheel event test monitor still needs to see that the gesture is being processed.
+                    auto deferrer = ScrollingTreeWheelEventTestMonitorCompletionDeferrer { *this, node->scrollingNodeID(), WheelEventTestMonitor::DeferReason::None };
                 }
                 return result;
             }
         }
 
-        FloatPoint position = wheelEvent.position();
+        FloatPoint position;
         {
             Locker locker { m_treeStateLock };
-            position.move(rootNode->viewToContentsOffset(m_treeState.mainFrameScrollPosition));
+            position = rootNode->viewToContentsPoint(wheelEvent.position(), m_treeState.mainFrameScrollPosition);
         }
         auto node = scrollingNodeForPoint(position);
 
         LOG_WITH_STREAM(Scrolling, stream << "ScrollingTree::handleWheelEvent found node " << (node ? node->scrollingNodeID() : std::optional<ScrollingNodeID> { }) << " for point " << position);
 
-        return handleWheelEventWithNode(wheelEvent, processingSteps, node.get());
+        auto result = handleWheelEventWithNode(wheelEvent, processingSteps, node.get());
+#if PLATFORM(MAC)
+        auto canLatchToUnscrollableRoot = [&] {
+            return wheelEvent.isGestureStart() && !wheelEvent.delta().isZero() && !result.needsMainThreadProcessing() && node == rootNode;
+        };
+        if (!result.wasHandled && isUnscrollableRoot(*rootNode) && canLatchToUnscrollableRoot())
+            m_latchingController.latchToUnscrollableRoot(rootNode->scrollingNodeID(), processingSteps, m_allowLatching);
+#endif
+        return result;
     }();
 
     static constexpr OptionSet<WheelEventProcessingSteps> mainThreadSteps = { WheelEventProcessingSteps::NonBlockingDOMEventDispatch, WheelEventProcessingSteps::BlockingDOMEventDispatch };
@@ -259,6 +277,55 @@ WheelEventHandlingResult ScrollingTree::handleWheelEventWithNode(const PlatformW
     return WheelEventHandlingResult::unhandled();
 }
 
+bool ScrollingTree::isUnscrollableRoot(const ScrollingTreeScrollingNode& rootNode)
+{
+    if (rootNode.allowsHorizontalScrolling() || rootNode.allowsVerticalScrolling())
+        return false;
+
+    return !rootNode.horizontalOverscrollBehaviorPreventsPropagation() && !rootNode.verticalOverscrollBehaviorPreventsPropagation();
+}
+
+#if PLATFORM(MAC)
+void ScrollingTree::stopSpringAnimationsForWheelEvent(const PlatformWheelEvent& wheelEvent)
+{
+    // Spring animations last long enough that the user may want to take over before they finish, by touching the trackpad
+    // or by scrolling. A nested scroller may handle the event, so stop the springs of all the scrollers that enclose it too.
+    if (!wheelEvent.isGestureStart() && !wheelEvent.isNonGestureEvent())
+        return;
+
+    // Avoid hit testing when nothing is animating.
+    if (!hasNodeWithActiveScrollAnimations())
+        return;
+
+    Locker locker { m_treeLock };
+
+    RefPtr rootNode = m_rootNode;
+    if (!rootNode)
+        return;
+
+    FloatPoint position;
+    {
+        Locker locker { m_treeStateLock };
+        position = rootNode->viewToContentsPoint(wheelEvent.position(), m_treeState.mainFrameScrollPosition);
+    }
+
+    RefPtr node = scrollingNodeForPoint(position);
+    while (node) {
+        if (RefPtr scrollingNode = dynamicDowncast<ScrollingTreeScrollingNode>(*node))
+            scrollingNode->stopSpringAnimation();
+
+        if (RefPtr scrollProxyNode = dynamicDowncast<ScrollingTreeOverflowScrollProxyNode>(*node)) {
+            if (RefPtr relatedNode = nodeForID(scrollProxyNode->overflowScrollingNodeID())) {
+                node = WTF::move(relatedNode);
+                continue;
+            }
+        }
+
+        node = node->parent();
+    }
+}
+#endif
+
 RefPtr<ScrollingTreeNode> ScrollingTree::scrollingNodeForPoint(FloatPoint)
 {
     ASSERT(asyncFrameOrOverflowScrollingEnabled());
@@ -296,7 +363,7 @@ void ScrollingTree::traverseScrollingTreeRecursive(ScrollingTreeNode& node, NOES
 
     visitorFunction(node.scrollingNodeID(), node.nodeType(), scrollPosition, layoutViewportOrigin, scrolledSinceLastCommit);
 
-    for (auto& child : node.children())
+    for (Ref child : node.children())
         traverseScrollingTreeRecursive(child.get(), visitorFunction);
 }
 
@@ -307,12 +374,31 @@ void ScrollingTree::scrollingTreeNodeDidScroll(ScrollingTreeScrollingNode& node,
         setMainFrameScrollPosition(node.currentScrollPosition());
 }
 
-void ScrollingTree::mainFrameViewportChangedViaDelegatedScrolling(const FloatPoint& scrollPosition, const FloatRect& layoutViewport, double)
+void ScrollingTree::mainFrameViewportChangedViaDelegatedScrolling(const FloatPoint& scrollPosition, const FloatRect& layoutViewport, double scale, DeferViewportConstrainedLayerRepositioning deferViewportConstrainedLayerRepositioning)
 {
-    LOG_WITH_STREAM(Scrolling, stream << "ScrollingTree::mainFrameViewportChangedViaDelegatedScrolling - layoutViewport " << layoutViewport);
-    
-    if (RefPtr rootNode = m_rootNode)
+    LOG_WITH_STREAM(Scrolling, stream << "ScrollingTree::mainFrameViewportChangedViaDelegatedScrolling - layoutViewport " << layoutViewport << " scale " << scale);
+
+    // repositionScrollingLayers() requires the tree lock, and the scrolling thread may be reading the tree.
+    Locker locker { m_treeLock };
+
+    bool wasDeferring = std::exchange(m_deferMainFrameViewportConstrainedLayerRepositioning, deferViewportConstrainedLayerRepositioning == DeferViewportConstrainedLayerRepositioning::Yes);
+
+    if (RefPtr rootNode = m_rootNode) {
+        // Whenever we hold m_treeLock we expect to be holding the m_rootNode->scrollingTree()->treeLock() as well,
+        // but the inverse is not necessarily true
+        assertIsHeld(rootNode->scrollingTree()->treeLock());
+
+        // wasScrolledByDelegatedScrolling() bails out when the position is unchanged, but the scrolled contents
+        // layer's position, the inset clip, and the content root's offset all depend on this, so a scale change on
+        // its own still needs a reposition.
+        bool scaleChanged = rootNode->delegatedPageScaleFactor() != static_cast<float>(scale);
+        rootNode->setDelegatedPageScaleFactor(scale);
         rootNode->wasScrolledByDelegatedScrolling(scrollPosition, layoutViewport);
+        if (scaleChanged)
+            rootNode->repositionLayersForDelegatedScaleChange();
+        if (wasDeferring && !m_deferMainFrameViewportConstrainedLayerRepositioning)
+            notifyRelatedNodesAfterScrollPositionChange(*rootNode);
+    }
 }
 
 void ScrollingTree::setOverlayScrollbarsEnabled(bool enabled)
@@ -328,19 +414,95 @@ void ScrollingTree::removeNode(ScrollingNodeID nodeID, ScrollingTreeFrameHosting
     if (auto node = m_nodeMap.take(nodeID)) {
         {
             Locker locker { m_frameIDMapLock };
-            auto nodeList = m_nodeMapPerFrame.find(node->frameIdentifier());
-            if (nodeList != m_nodeMapPerFrame.end())
+            Borrow nodeMapPerFrame { m_nodeMapPerFrame };
+            auto nodeList = nodeMapPerFrame->find(node->frameIdentifier());
+            if (nodeList != nodeMapPerFrame->end())
                 nodeList->value.remove(nodeID);
         }
+        removeFromActiveNodes(*node);
         if (hostingNode)
             hostingNode->removeHostedChild(*node);
         node->willBeDestroyed();
     }
 }
 
-void ScrollingTree::removeFrameHostingNode(LayerHostingContextIdentifier hostingIdentifier)
+void ScrollingTree::removeFromActiveNodes(ScrollingTreeNode& node)
 {
-    m_hostedSubtrees.remove(hostingIdentifier);
+    // The active node sets hold refs, so a node removed from m_nodeMap would otherwise stay in
+    // them and remain unresolvable via nodeForID() for the rest of the tree's lifetime.
+    if (RefPtr positionedNode = dynamicDowncast<ScrollingTreePositionedNode>(node))
+        m_activePositionedNodes.remove(*positionedNode);
+    else if (RefPtr scrollProxyNode = dynamicDowncast<ScrollingTreeOverflowScrollProxyNode>(node)) {
+        m_activeOverflowScrollProxyNodes.remove(*scrollProxyNode);
+        // A re-committed proxy node appends its ID to its overflow node's related nodes again, so remove the
+        // ID now to avoid a duplicate.
+        if (auto overflowNodeID = scrollProxyNode->overflowScrollingNodeID()) {
+            auto it = m_overflowRelatedNodesMap.find(*overflowNodeID);
+            if (it != m_overflowRelatedNodesMap.end()) {
+                it->value.removeAll(scrollProxyNode->scrollingNodeID());
+                if (it->value.isEmpty())
+                    m_overflowRelatedNodesMap.remove(it);
+            }
+        }
+    }
+
+    // Active nodes can also reference the node going away, and those references resolve
+    // by ID, so drop the referrers rather than leave them pointing at nothing.
+    if (!node.isOverflowScrollingNode())
+        return;
+
+    auto removedNodeID = node.scrollingNodeID();
+    m_overflowRelatedNodesMap.remove(removedNodeID);
+
+    m_activeOverflowScrollProxyNodes.removeIf([removedNodeID](auto& scrollProxyNode) {
+        return scrollProxyNode->overflowScrollingNodeID() == removedNodeID;
+    });
+
+    m_activePositionedNodes.removeIf([removedNodeID](auto& positionedNode) {
+        return positionedNode->relatedOverflowScrollingNodes().contains(removedNodeID);
+    });
+}
+
+void ScrollingTree::removeFrameHostingNode(const ScrollingTreeFrameHostingNode& node)
+{
+    auto hostingIdentifier = node.layerHostingContextIdentifier();
+    if (!hostingIdentifier)
+        return;
+
+    // A replacement hosting node for the same frame may have registered already.
+    auto it = m_hostedSubtrees.find(*hostingIdentifier);
+    if (it != m_hostedSubtrees.end() && it->value.ptr() == &node)
+        m_hostedSubtrees.remove(it);
+}
+
+void ScrollingTree::removeHostedSubtreesFromProcess(ProcessIdentifier processIdentifier)
+{
+    // Scrolling tree nodes reference the layers of the process that sent them. When that process's layers
+    // are removed, any hosted subtree containing its nodes goes stale, so remove those nodes. Removing a
+    // subtree also requests a full scrolling tree commit for its frame, so the process re-sends the subtree
+    // along with its new layers.
+    Locker locker { m_treeLock };
+    for (Ref frameHostingNode : copyToVector(m_hostedSubtrees.values())) {
+        if (frameHostingNode->hostsNodesFromProcess(processIdentifier))
+            frameHostingNode->removeHostedChildren();
+    }
+
+    // Subtrees waiting for their hosting node have had their layers connected already, so they go stale too.
+    HashSet<FrameIdentifier> unpairedFramesNeedingFullCommit;
+    m_hostedSubtreesNeedingPairing.removeIf([&](auto& entry) {
+        entry.value.removeAllMatching([&](auto& stateTree) {
+            bool hasNodesFromProcess = std::ranges::any_of(stateTree->nodeMap().keys(), [&](auto nodeID) {
+                return nodeID.processIdentifier() == processIdentifier;
+            });
+            if (hasNodesFromProcess)
+                unpairedFramesNeedingFullCommit.add(stateTree->rootFrameIdentifier());
+            return hasNodesFromProcess;
+        });
+        return entry.value.isEmpty();
+    });
+
+    for (auto frameID : unpairedFramesNeedingFullCommit)
+        hostedSubtreeNeedsFullCommit(frameID);
 }
 
 bool ScrollingTree::commitTreeStateInternal(std::unique_ptr<ScrollingStateTree>&& scrollingStateTree, std::optional<LayerHostingContextIdentifier> hostingContextIdentifier)
@@ -451,10 +613,10 @@ bool ScrollingTree::commitTreeStateInternal(std::unique_ptr<ScrollingStateTree>&
 
     // Recursively commit subtrees that can now be attatched
     auto subtrees = WTF::move(commitState.pendingSubtreesNeedingCommit);
-    for (auto& pair : subtrees) {
+    for (auto& pair : borrow(subtrees)) {
         auto hostingID = pair.first;
         LOG_WITH_STREAM(Scrolling, stream << "ScrollingTree::commitTreeState - committing unparented subtrees for hosting context ID: " << hostingID);
-        for (auto& subtree : pair.second)
+        for (auto& subtree : borrow(pair.second))
             succeeded &= commitTreeStateInternal(WTF::move(subtree), hostingID);
     }
 
@@ -471,6 +633,18 @@ bool ScrollingTree::commitTreeState(std::unique_ptr<ScrollingStateTree>&& scroll
     return commitTreeStateInternal(WTF::move(scrollingStateTree), hostingContextIdentifier);
 }
 
+RefPtr<ScrollingTreeFrameScrollingNode> ScrollingTree::hostedRootNodeForFrame(FrameIdentifier frameID) const
+{
+    for (auto& frameHostingNode : borrow(m_hostedSubtrees).values()) {
+        for (auto& child : frameHostingNode->children()) {
+            RefPtr hostedRootNode { dynamicDowncast<ScrollingTreeFrameScrollingNode>(child) };
+            if (hostedRootNode && hostedRootNode->frameIdentifier() == frameID)
+                return hostedRootNode;
+        }
+    }
+    return nullptr;
+}
+
 bool ScrollingTree::updateTreeFromStateNodeRecursive(const ScrollingStateNode* stateNode, CommitTreeState& state)
 {
     if (!stateNode) {
@@ -484,11 +658,8 @@ bool ScrollingTree::updateTreeFromStateNodeRecursive(const ScrollingStateNode* s
     if (!parentNodeID && state.frameHostingNode && is<ScrollingStateFrameScrollingNode>(stateNode))
         parentNodeID = state.frameHostingNode->scrollingNodeID();
 
-    auto it = m_nodeMap.find(nodeID);
-
-    RefPtr<ScrollingTreeNode> node;
-    if (it != m_nodeMap.end()) {
-        node = it->value.ptr();
+    RefPtr node = m_nodeMap.get(nodeID);
+    if (node) {
         state.unvisitedNodes.remove(nodeID);
     } else {
         node = createScrollingTreeNode(stateNode->nodeType(), nodeID);
@@ -510,22 +681,22 @@ bool ScrollingTree::updateTreeFromStateNodeRecursive(const ScrollingStateNode* s
     }
 
     if (parentNodeID) {
-        auto parentIt = m_nodeMap.find(*parentNodeID);
-        ASSERT_WITH_SECURITY_IMPLICATION(parentIt != m_nodeMap.end());
-        if (parentIt != m_nodeMap.end()) {
-            RefPtr parent = parentIt->value.get();
+        RefPtr parentNode = m_nodeMap.get(*parentNodeID);
+        ASSERT_WITH_SECURITY_IMPLICATION(parentNode);
+        if (parentNode) {
+            Ref parent = parentNode.releaseNonNull();
 
             RefPtr oldParent = node->parent();
             if (oldParent)
                 oldParent->removeChild(*node);
 
-            if (oldParent != parent)
+            if (oldParent != parent.ptr())
                 node->setParent(parent.copyRef());
 
             parent->appendChild(*node);
         } else {
-            // FIXME: Use WeakPtr in m_nodeMap.
-            m_nodeMap.remove(nodeID);
+            removeNode(nodeID, protect(state.frameHostingNode).get());
+            return true;
         }
     }
 
@@ -542,7 +713,7 @@ bool ScrollingTree::updateTreeFromStateNodeRecursive(const ScrollingStateNode* s
         node->removeAllChildren();
 
         // Now update the children if we have any.
-        for (auto& child : stateNode->children()) {
+        for (Ref child : stateNode->children()) {
             ASSERT(child->parent().get() == stateNode);
             if (!updateTreeFromStateNodeRecursive(child.ptr(), state))
                 return false;
@@ -574,7 +745,13 @@ bool ScrollingTree::updateTreeFromStateNodeRecursive(const ScrollingStateNode* s
 
 void ScrollingTree::removeAllNodes()
 {
+    m_deferMainFrameViewportConstrainedLayerRepositioning = false;
     auto nodes = std::exchange(m_nodeMap, { });
+
+    // Every node is going away, so no entry in the active sets can still be resolved via nodeForID().
+    m_activePositionedNodes.clear();
+    m_activeOverflowScrollProxyNodes.clear();
+
     for (auto iter : nodes)
         Ref { iter.value }->willBeDestroyed();
 
@@ -597,16 +774,35 @@ void ScrollingTree::applyLayerPositions()
 
 void ScrollingTree::applyLayerPositionsInternal()
 {
-    ASSERT(m_treeLock.isLocked());
+    RELEASE_ASSERT(m_treeLock.isLocked());
     if (RefPtr rootNode = m_rootNode)
         applyLayerPositionsRecursive(*rootNode);
 }
 
+bool ScrollingTree::shouldDeferLayerPositionForNode(const ScrollingTreeNode& node) const
+{
+    if (!m_deferMainFrameViewportConstrainedLayerRepositioning)
+        return false;
+
+    bool isSticky = node.isStickyNode();
+    if (!node.isFixedNode() && !isSticky)
+        return false;
+
+    for (RefPtr ancestor = node.parent(); ancestor; ancestor = ancestor->parent()) {
+        if (isSticky && (ancestor->isOverflowScrollingNode() || ancestor->isOverflowScrollProxyNode()))
+            return false;
+        if (ancestor->isFrameScrollingNode())
+            return ancestor == m_rootNode;
+    }
+    return false;
+}
+
 void ScrollingTree::applyLayerPositionsRecursive(ScrollingTreeNode& node)
 {
-    node.applyLayerPositions();
+    if (!shouldDeferLayerPositionForNode(node))
+        node.applyLayerPositions();
 
-    for (auto& child : node.children())
+    for (Ref child : node.children())
         applyLayerPositionsRecursive(child.get());
 }
 
@@ -621,12 +817,12 @@ ScrollingTreeNode* ScrollingTree::nodeForID(std::optional<ScrollingNodeID> nodeI
 void ScrollingTree::notifyRelatedNodesAfterScrollPositionChange(ScrollingTreeScrollingNode& changedNode)
 {
     Vector<ScrollingNodeID> additionalUpdateRoots;
-    
+
     if (is<ScrollingTreeOverflowScrollingNode>(changedNode))
         additionalUpdateRoots = overflowRelatedNodes().get(changedNode.scrollingNodeID());
 
     notifyRelatedNodesRecursive(changedNode);
-    
+
     for (auto positionedNodeID : additionalUpdateRoots) {
         if (RefPtr positionedNode = nodeForID(positionedNodeID))
             notifyRelatedNodesRecursive(*positionedNode);
@@ -635,9 +831,10 @@ void ScrollingTree::notifyRelatedNodesAfterScrollPositionChange(ScrollingTreeScr
 
 void ScrollingTree::notifyRelatedNodesRecursive(ScrollingTreeNode& node)
 {
-    node.applyLayerPositions();
+    if (!shouldDeferLayerPositionForNode(node))
+        node.applyLayerPositions();
 
-    for (auto& child : node.children()) {
+    for (Ref child : node.children()) {
         // Never need to cross frame boundaries, since scroll layer adjustments are isolated to each document.
         if (is<ScrollingTreeFrameScrollingNode>(child))
             continue;
@@ -649,6 +846,11 @@ void ScrollingTree::notifyRelatedNodesRecursive(ScrollingTreeNode& node)
 std::optional<ScrollingNodeID> ScrollingTree::latchedNodeID() const
 {
     return m_latchingController.latchedNodeID();
+}
+
+bool ScrollingTree::isLatchedToUnscrollableRoot() const
+{
+    return m_latchingController.isLatchedToUnscrollableRoot();
 }
 
 void ScrollingTree::clearLatchedNode()
@@ -725,6 +927,20 @@ float ScrollingTree::mainFrameScaleFactor() const
     return m_rootNode ? m_rootNode->frameScaleFactor() : 1;
 }
 
+void ScrollingTree::setMainFrameDelegatedPageScaleFactor(float scale)
+{
+    Locker locker { m_treeLock };
+    RefPtr rootNode = m_rootNode;
+    if (!rootNode || rootNode->delegatedPageScaleFactor() == scale)
+        return;
+
+    // As in mainFrameViewportChangedViaDelegatedScrolling().
+    assertIsHeld(rootNode->scrollingTree()->treeLock());
+
+    rootNode->setDelegatedPageScaleFactor(scale);
+    rootNode->repositionLayersForDelegatedScaleChange();
+}
+
 FloatSize ScrollingTree::totalContentsSize() const
 {
     Locker locker { m_treeLock };
@@ -735,6 +951,13 @@ FloatRect ScrollingTree::layoutViewport() const
 {
     Locker locker { m_treeLock };
     return m_rootNode ? m_rootNode->layoutViewport() : FloatRect();
+}
+
+FloatSize ScrollingTree::mainFrameSizeForVisibleContent() const
+{
+    Locker locker { m_treeLock };
+    RefPtr rootNode = m_rootNode;
+    return rootNode ? rootNode->sizeForVisibleContent() : FloatSize();
 }
 
 void ScrollingTree::viewWillStartLiveResize()
@@ -793,10 +1016,10 @@ WebCore::RectEdges<bool> ScrollingTree::pinnedStateIncludingAncestorsAtPoint(Flo
     if (!rootNode)
         return false;
 
-    FloatPoint position = viewPoint;
+    FloatPoint position;
     {
         Locker locker { m_treeStateLock };
-        position.move(rootNode->viewToContentsOffset(m_treeState.mainFrameScrollPosition));
+        position = rootNode->viewToContentsPoint(viewPoint, m_treeState.mainFrameScrollPosition);
     }
 
     HitTestLocker hitTestLocker { *this };
@@ -976,7 +1199,7 @@ RubberBandingBehavior ScrollingTree::clientAllowsMainFrameRubberBandingOnSide(Bo
 void ScrollingTree::addPendingScrollUpdateInternal(ScrollUpdate&& update)
 {
     Locker locker { m_pendingScrollUpdatesLock };
-    for (auto& existingUpdate : m_pendingScrollUpdates) {
+    for (auto& existingUpdate : borrow(m_pendingScrollUpdates)) {
         if (existingUpdate.canMerge(update)) {
             existingUpdate.merge(WTF::move(update));
             return;
@@ -1145,12 +1368,11 @@ String ScrollingTree::scrollingTreeAsText(OptionSet<ScrollingStateTreeAsTextBeha
                 ts << "overflow related nodes"_s;
                 {
                     TextStream::IndentScope indentScope(ts);
-                    for (auto& it : m_overflowRelatedNodesMap)
+                    for (auto& it : borrow(m_overflowRelatedNodesMap))
                         ts << '\n' << indent << it.key << " -> "_s << it.value;
                 }
             }
 
-#if ENABLE(SCROLLING_THREAD)
             if (!m_activeOverflowScrollProxyNodes.isEmpty()) {
                 TextStream::GroupScope scope(ts);
                 ts << "overflow scroll proxy nodes"_s;
@@ -1170,7 +1392,6 @@ String ScrollingTree::scrollingTreeAsText(OptionSet<ScrollingStateTreeAsTextBeha
                         ts << '\n' << indent << node->scrollingNodeID();
                 }
             }
-#endif // ENABLE(SCROLLING_THREAD)
         }
     }
     return ts.release();
@@ -1184,7 +1405,7 @@ float ScrollingTree::rubberbandHyperbolicCoefficientForTesting()
 
 bool ScrollingTree::hasFixedOrSticky() const
 {
-    return !m_fixedOrStickyNodes.isEmptyIgnoringNullReferences();
+    return !m_fixedOrStickyNodes.computeIsEmpty();
 }
 
 void ScrollingTree::fixedOrStickyNodeAdded(ScrollingTreeNode& node)

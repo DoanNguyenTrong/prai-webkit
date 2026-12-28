@@ -39,13 +39,6 @@ void testPinRegisters()
         RegisterSet csrs;
         csrs.merge(RegisterSet::calleeSaveRegisters());
         csrs.exclude(RegisterSet::stackRegisters());
-#if CPU(ARM)
-        // FIXME We should allow this to be used. See the note
-        // in https://commits.webkit.org/257808@main for more
-        // info about why masm is using scratch registers on
-        // ARM-only.
-        csrs.remove(MacroAssembler::addressTempRegister);
-#endif // CPU(ARM)
         if (pin) {
             csrs.forEach(
                 [&] (Reg reg) {
@@ -173,9 +166,9 @@ void testX86LeaAddAdd()
     if (proc.optLevel() > 1) {
         checkDisassembly(
             *code,
-            [&] (const char* disassembly) -> bool {
-                return strstr(disassembly, "lea 0x64(%rdi,%rsi,1), %rax")
-                    || strstr(disassembly, "lea 0x64(%rsi,%rdi,1), %rax");
+            [&] (UTF8CStringView disassembly) -> bool {
+                return contains(disassembly.span(), "lea 0x64(%rdi,%rsi,1), %rax"_s)
+                    || contains(disassembly.span(), "lea 0x64(%rsi,%rdi,1), %rax"_s);
             },
             "Expected to find something like lea 0x64(%rdi,%rsi,1), %rax but didn't!"_s);
     }
@@ -224,11 +217,11 @@ void testX86LeaAddShlLeftScale1()
     if (proc.optLevel() > 1) {
         checkDisassembly(
             *code,
-            [&] (const char* disassembly) -> bool {
-                return strstr(disassembly, "lea (%rdi,%rsi,1), %rax")
-                    || strstr(disassembly, "lea (%rsi,%rdi,1), %rax");
+            [&] (UTF8CStringView disassembly) -> bool {
+                return contains(disassembly.span(), "lea (%rdi,%rsi,1), %rax"_s)
+                    || contains(disassembly.span(), "lea (%rsi,%rdi,1), %rax"_s);
             },
-            "Expected to find something like lea (%rdi,%rsi,1), %rax but didn't!");
+            "Expected to find something like lea (%rdi,%rsi,1), %rax but didn't!"_s);
     }
 }
 
@@ -968,7 +961,6 @@ void testLoadBaseIndexShift2()
 
 void testLoadBaseIndexShift32()
 {
-#if CPU(ADDRESS64)
     Procedure proc;
     BasicBlock* root = proc.addBlock();
     auto arguments = cCallArgumentValues<intptr_t, intptr_t>(proc, root);
@@ -988,15 +980,12 @@ void testLoadBaseIndexShift32()
     char* ptr = std::bit_cast<char*>(&value);
     for (unsigned i = 0; i < 10; ++i)
         CHECK_EQ(invoke<int32_t>(*code, ptr - (static_cast<intptr_t>(1) << static_cast<intptr_t>(32)) * i, i), 12341234);
-#endif
 }
 
 void testOptimizeMaterialization()
 {
     Procedure proc;
     if (proc.optLevel() < 2)
-        return;
-    if constexpr (is32Bit())
         return;
 
     BasicBlock* root = proc.addBlock();
@@ -1021,7 +1010,7 @@ void testOptimizeMaterialization()
 }
 
 template<typename Func>
-void generateLoop(Procedure& proc, const Func& func)
+void generateLoop(Procedure& proc, NOESCAPE const Func& func)
 {
     BasicBlock* root = proc.addBlock();
     BasicBlock* loop = proc.addBlock();
@@ -1050,7 +1039,7 @@ void generateLoop(Procedure& proc, const Func& func)
     end->appendNew<Value>(proc, Return, Origin());
 }
 
-static std::array<int, 100> NODELETE makeArrayForLoops()
+NODELETE static std::array<int, 100> makeArrayForLoops()
 {
     std::array<int, 100> result;
     for (unsigned i = 0; i < result.size(); ++i)
@@ -1059,7 +1048,7 @@ static std::array<int, 100> NODELETE makeArrayForLoops()
 }
 
 template<typename Func>
-void generateLoopNotBackwardsDominant(Procedure& proc, std::array<int, 100>& array, const Func& func)
+void generateLoopNotBackwardsDominant(Procedure& proc, std::array<int, 100>& array, NOESCAPE const Func& func)
 {
     BasicBlock* root = proc.addBlock();
     BasicBlock* loopHeader = proc.addBlock();
@@ -1089,7 +1078,7 @@ void generateLoopNotBackwardsDominant(Procedure& proc, std::array<int, 100>& arr
                 loopHeader->appendNew<ConstPtrValue>(proc, Origin(), &array),
                 loopHeader->appendNew<Value>(
                     proc, Mul, Origin(),
-                    is32Bit() ? index : loopHeader->appendNew<Value>(proc, ZExt32, Origin(), index),
+                    loopHeader->appendNew<Value>(proc, ZExt32, Origin(), index),
                     loopHeader->appendNew<ConstPtrValue>(proc, Origin(), sizeof(int))))));
     loopHeader->setSuccessors(loopCall, loopFooter);
 
@@ -1530,6 +1519,151 @@ void testLICMControlDependentSideExits()
     CHECK_EQ(callCount, 100u);
 }
 
+// The side exit is taken on only some iterations, so it sits in a block of its own rather than in the
+// block holding the control-dependent value. Finding it requires walking back to the loop header over
+// the value's predecessors.
+void testLICMControlDependentSideExitInPredecessor()
+{
+    Procedure proc;
+    if (proc.optLevel() < 2)
+        return;
+
+    auto array = makeArrayForLoops();
+
+    BasicBlock* root = proc.addBlock();
+    BasicBlock* header = proc.addBlock();
+    BasicBlock* exiting = proc.addBlock();
+    BasicBlock* footer = proc.addBlock();
+    BasicBlock* end = proc.addBlock();
+
+    auto arguments = cCallArgumentValues<unsigned*>(proc, root);
+    Value* callCountArgument = arguments[0];
+    UpsilonValue* initialIndex = root->appendNew<UpsilonValue>(
+        proc, Origin(), root->appendNew<Const32Value>(proc, Origin(), 0));
+    root->appendNew<Value>(proc, Jump, Origin());
+    root->setSuccessors(header);
+
+    // if (array[index])
+    Value* index = header->appendNew<Value>(proc, Phi, Int32, Origin());
+    initialIndex->setPhi(index);
+    header->appendNew<Value>(
+        proc, Branch, Origin(),
+        header->appendNew<MemoryValue>(
+            proc, Load, Int32, Origin(),
+            header->appendNew<Value>(
+                proc, Add, Origin(),
+                header->appendNew<ConstPtrValue>(proc, Origin(), &array),
+                header->appendNew<Value>(
+                    proc, Mul, Origin(),
+                    header->appendNew<Value>(proc, ZExt32, Origin(), index),
+                    header->appendNew<ConstPtrValue>(proc, Origin(), sizeof(int))))));
+    header->setSuccessors(exiting, footer);
+
+    Effects effects = Effects::none();
+    effects.exitsSideways = true;
+    effects.reads = HeapRange::top();
+    exiting->appendNew<CCallValue>(
+        proc, Void, Origin(), effects,
+        exiting->appendNew<ConstPtrValue>(proc, Origin(), tagCFunction<OperationPtrTag>(noOpFunction)));
+    exiting->appendNew<Value>(proc, Jump, Origin());
+    exiting->setSuccessors(footer);
+
+    effects = Effects::none();
+    effects.controlDependent = true;
+    Value* one = footer->appendNew<CCallValue>(
+        proc, Int32, Origin(), effects,
+        footer->appendNew<ConstPtrValue>(proc, Origin(), tagCFunction<OperationPtrTag>(oneFunction)),
+        callCountArgument);
+
+    Value* nextIndex = footer->appendNew<Value>(proc, Add, Origin(), index, one);
+    UpsilonValue* loopIndex = footer->appendNew<UpsilonValue>(proc, Origin(), nextIndex);
+    loopIndex->setPhi(index);
+    footer->appendNew<Value>(
+        proc, Branch, Origin(),
+        footer->appendNew<Value>(
+            proc, LessThan, Origin(), nextIndex,
+            footer->appendNew<Const32Value>(proc, Origin(), 100)));
+    footer->setSuccessors(header, end);
+
+    end->appendNew<Value>(proc, Return, Origin());
+
+    unsigned callCount = 0;
+    compileAndRun<void>(proc, &callCount);
+    CHECK_EQ(callCount, 100u);
+}
+
+// The side exit runs in the first iteration and the control-dependent value's block is first entered
+// in the second, so the exit precedes the value while sitting in no block between the loop header and
+// it. Rejecting this relies on backwards dominance counting a back edge as a way for the procedure to
+// end, which makes the value's block not backwards-dominate the pre-header.
+void testLICMControlDependentSideExitInEarlierIteration()
+{
+    Procedure proc;
+    if (proc.optLevel() < 2)
+        return;
+
+    BasicBlock* root = proc.addBlock();
+    BasicBlock* header = proc.addBlock();
+    BasicBlock* exiting = proc.addBlock();
+    BasicBlock* body = proc.addBlock();
+    BasicBlock* end = proc.addBlock();
+
+    auto arguments = cCallArgumentValues<unsigned*>(proc, root);
+    Value* callCountArgument = arguments[0];
+    UpsilonValue* initialIndex = root->appendNew<UpsilonValue>(
+        proc, Origin(), root->appendNew<Const32Value>(proc, Origin(), 0));
+    root->appendNew<Value>(proc, Jump, Origin());
+    root->setSuccessors(header);
+
+    // if (!index), so only the first iteration takes the exiting block.
+    Value* index = header->appendNew<Value>(proc, Phi, Int32, Origin());
+    initialIndex->setPhi(index);
+    header->appendNew<Value>(
+        proc, Branch, Origin(),
+        header->appendNew<Value>(
+            proc, Equal, Origin(), index,
+            header->appendNew<Const32Value>(proc, Origin(), 0)));
+    header->setSuccessors(exiting, body);
+
+    Effects effects = Effects::none();
+    effects.exitsSideways = true;
+    effects.reads = HeapRange::top();
+    exiting->appendNew<CCallValue>(
+        proc, Void, Origin(), effects,
+        exiting->appendNew<ConstPtrValue>(proc, Origin(), tagCFunction<OperationPtrTag>(noOpFunction)));
+    UpsilonValue* indexAfterExiting = exiting->appendNew<UpsilonValue>(
+        proc, Origin(),
+        exiting->appendNew<Value>(
+            proc, Add, Origin(), index,
+            exiting->appendNew<Const32Value>(proc, Origin(), 1)));
+    indexAfterExiting->setPhi(index);
+    exiting->appendNew<Value>(proc, Jump, Origin());
+    exiting->setSuccessors(header);
+
+    effects = Effects::none();
+    effects.controlDependent = true;
+    Value* one = body->appendNew<CCallValue>(
+        proc, Int32, Origin(), effects,
+        body->appendNew<ConstPtrValue>(proc, Origin(), tagCFunction<OperationPtrTag>(oneFunction)),
+        callCountArgument);
+
+    Value* nextIndex = body->appendNew<Value>(proc, Add, Origin(), index, one);
+    UpsilonValue* loopIndex = body->appendNew<UpsilonValue>(proc, Origin(), nextIndex);
+    loopIndex->setPhi(index);
+    body->appendNew<Value>(
+        proc, Branch, Origin(),
+        body->appendNew<Value>(
+            proc, LessThan, Origin(), nextIndex,
+            body->appendNew<Const32Value>(proc, Origin(), 100)));
+    body->setSuccessors(header, end);
+
+    end->appendNew<Value>(proc, Return, Origin());
+
+    unsigned callCount = 0;
+    compileAndRun<void>(proc, &callCount);
+    CHECK_EQ(callCount, 99u);
+}
+
 void testLICMReadsPinnedWritesPinned()
 {
     Procedure proc;
@@ -1636,8 +1770,7 @@ void testDepend32()
     Value* ptr = arguments[0];
     Value* first = root->appendNew<MemoryValue>(proc, Load, Int32, Origin(), ptr, 0);
     Value* depend = root->appendNew<Value>(proc, Depend, Origin(), first);
-    if constexpr (!is32Bit())
-        depend = root->appendNew<Value>(proc, ZExt32, Origin(), depend);
+    depend = root->appendNew<Value>(proc, ZExt32, Origin(), depend);
     Value* second = root->appendNew<MemoryValue>(
         proc, Load, Int32, Origin(),
         root->appendNew<Value>(
@@ -1653,7 +1786,7 @@ void testDepend32()
     values[1] = 0xbeef;
 
     auto code = compileProc(proc);
-    if (isARM64() || isARM_THUMB2())
+    if (isARM64())
         checkUsesInstruction(*code, "eor");
     else if (isX86()) {
         checkDoesNotUseInstruction(*code, "mfence");
@@ -1715,7 +1848,8 @@ void testWasmBoundsCheck(unsigned offset)
     auto arguments = cCallArgumentValues<int32_t>(proc, root);
     root->appendNew<WasmBoundsCheckValue>(proc, Origin(), pinned, arguments[0], offset);
     Value* result = root->appendNew<Const32Value>(proc, Origin(), 0x42);
-    root->appendNewControlValue(proc, Return, Origin(), result);
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin(), result);
 
     auto code = compileProc(proc);
     uint32_t bound = 2 + offset;
@@ -1748,28 +1882,29 @@ void testWasmAddress()
     Value* loopCountValue = arguments[0];
     Value* valueToStore = arguments[1];
     UpsilonValue* beginUpsilon = root->appendNew<UpsilonValue>(proc, Origin(), root->appendNew<Const32Value>(proc, Origin(), 0));
-    root->appendNewControlValue(proc, Jump, Origin(), header);
+    root->setSuccessors(header);
+    root->appendNew<Value>(proc, Jump, Origin());
 
     // Header
     Value* indexPhi = header->appendNew<Value>(proc, Phi, Int32, Origin());
-    header->appendNewControlValue(proc, Branch, Origin(),
-        header->appendNew<Value>(proc, Below, Origin(), indexPhi, loopCountValue),
-        body, continuation);
+    header->setSuccessors(body, continuation);
+    header->appendNew<Value>(proc, Branch, Origin(), header->appendNew<Value>(proc, Below, Origin(), indexPhi, loopCountValue));
 
     // Body
     Value* pointer = body->appendNew<Value>(proc, Mul, Origin(), indexPhi,
         body->appendNew<Const32Value>(proc, Origin(), sizeof(unsigned)));
-    if (!is32Bit())
-        pointer = body->appendNew<Value>(proc, ZExt32, Origin(), pointer);
+    pointer = body->appendNew<Value>(proc, ZExt32, Origin(), pointer);
     body->appendNew<MemoryValue>(proc, Store, Origin(), valueToStore,
         body->appendNew<WasmAddressValue>(proc, Origin(), pointer, pinnedGPR), 0);
     UpsilonValue* incUpsilon = body->appendNew<UpsilonValue>(proc, Origin(),
         body->appendNew<Value>(proc, Add, Origin(), indexPhi,
             body->appendNew<Const32Value>(proc, Origin(), 1)));
-    body->appendNewControlValue(proc, Jump, Origin(), header);
+    body->setSuccessors(header);
+    body->appendNew<Value>(proc, Jump, Origin());
 
     // Continuation
-    continuation->appendNewControlValue(proc, Return, Origin());
+    continuation->clearSuccessors();
+    continuation->appendNew<Value>(proc, Return, Origin());
 
     beginUpsilon->setPhi(indexPhi);
     incUpsilon->setPhi(indexPhi);
@@ -1779,6 +1914,161 @@ void testWasmAddress()
     invoke<void>(*code, loopCount, numToStore, values.span().data());
     for (unsigned value : values)
         CHECK_EQ(numToStore, value);
+}
+
+void testWasmAddressWithConstantIndex()
+{
+    constexpr size_t bufferSize = (16 << 20) + 8192;
+    Vector<uint8_t> buffer(bufferSize);
+    GPRReg pinnedGPR = GPRInfo::argumentGPR1;
+    struct Access {
+        B3::Opcode loadOpcode;
+        B3::Opcode storeOpcode;
+        Type type;
+        unsigned size;
+    };
+    const Access accesses[] = {
+        { Load8Z, Store8, Int32, 1 },
+        { Load16Z, Store16, Int32, 2 },
+        { Load, Store, Int32, 4 },
+        { Load, Store, Int64, 8 },
+    };
+    const uint64_t constants[] = { 0, 4, 0x464, 0xffc, 0x3ffc, 0x7ff8, 0x1000, 0x1004, 0x1fff, 0x15cae0, 0x15cae4, 0x15cfff, 0xfffff8, 0x1000000, 0x1234567 };
+    const int32_t offsets[] = { 0, 4, 255, 4088 };
+    for (const auto& access : accesses) {
+        for (uint64_t constant : constants) {
+            for (int32_t offset : offsets) {
+                uint64_t effective = constant + offset;
+                if (effective + access.size > bufferSize)
+                    continue;
+                Procedure proc;
+                proc.pinRegister(pinnedGPR);
+                BasicBlock* root = proc.addBlock();
+                auto arguments = cCallArgumentValues<int64_t, void*>(proc, root);
+                Value* value = arguments[0];
+                if (access.type == Int32)
+                    value = root->appendNew<Value>(proc, Trunc, Origin(), value);
+                auto address = [&] {
+                    return root->appendNew<WasmAddressValue>(proc, Origin(), root->appendNew<Const64Value>(proc, Origin(), constant), pinnedGPR);
+                };
+                root->appendNew<MemoryValue>(proc, access.storeOpcode, Origin(), value, address(), offset);
+                Value* loaded = root->appendNew<MemoryValue>(proc, access.loadOpcode, access.type, Origin(), address(), offset);
+                if (access.type == Int32)
+                    loaded = root->appendNew<Value>(proc, ZExt32, Origin(), loaded);
+                root->appendNew<Value>(proc, Return, Origin(), loaded);
+                auto code = compileProc(proc);
+
+                std::ranges::fill(buffer, 0);
+                uint64_t pattern = 0x8877665544332211ULL;
+                uint64_t mask = access.size == 8 ? ~0ULL : (1ULL << (access.size * 8)) - 1;
+                CHECK_EQ(static_cast<uint64_t>(invoke<int64_t>(*code, static_cast<int64_t>(pattern), buffer.mutableSpan().data())), pattern & mask);
+                for (unsigned i = 0; i < access.size; ++i)
+                    CHECK_EQ(buffer[effective + i], static_cast<uint8_t>(pattern >> (i * 8)));
+                CHECK_EQ(buffer[effective + access.size], 0);
+                if (effective)
+                    CHECK_EQ(buffer[effective - 1], 0);
+            }
+        }
+    }
+}
+
+void testWasmAddressZeroExtendScaledIndex()
+{
+    if (Options::defaultB3OptLevel() < 2)
+        return;
+
+    Procedure proc;
+    GPRReg pinnedGPR = GPRInfo::argumentGPR2;
+    proc.pinRegister(pinnedGPR);
+
+    BasicBlock* root = proc.addBlock();
+    auto arguments = cCallArgumentValues<int32_t, int32_t, unsigned*>(proc, root);
+    Value* index32 = arguments[0];
+    Value* pointer = root->appendNew<Value>(
+        proc, Shl, Origin(),
+        root->appendNew<Value>(proc, ZExt32, Origin(), index32),
+        root->appendNew<Const32Value>(proc, Origin(), 2));
+    root->appendNew<Value>(
+        proc, Return, Origin(),
+        root->appendNew<MemoryValue>(
+            proc, Load, Int32, Origin(),
+            root->appendNew<WasmAddressValue>(proc, Origin(), pointer, pinnedGPR), 0));
+
+    auto code = compileProc(proc);
+    if (isARM64())
+        checkUsesInstruction(*code, ".*ldr.*uxtw #0x2.*", true);
+
+    int32_t values[] = { 11, 22, 33, 44, 55 };
+    for (int32_t i = 0; i < 5; ++i)
+        CHECK_EQ(invoke<int32_t>(*code, i, 0, values), values[i]);
+
+    int32_t num = 99;
+    uint32_t wideIndex = 0x40000000;
+    intptr_t addr = std::bit_cast<intptr_t>(&num);
+    intptr_t base = addr - (static_cast<intptr_t>(wideIndex) << 2);
+    CHECK_EQ(invoke<int32_t>(*code, static_cast<int32_t>(wideIndex), 0, std::bit_cast<unsigned*>(base)), num);
+}
+
+void testWasmAddressZeroExtend32BitShiftWraps()
+{
+    Procedure proc;
+    GPRReg pinnedGPR = GPRInfo::argumentGPR2;
+    proc.pinRegister(pinnedGPR);
+
+    BasicBlock* root = proc.addBlock();
+    auto arguments = cCallArgumentValues<int32_t, int32_t, unsigned*>(proc, root);
+    Value* index32 = arguments[0];
+    Value* pointer = root->appendNew<Value>(
+        proc, ZExt32, Origin(),
+        root->appendNew<Value>(
+            proc, Shl, Origin(), index32,
+            root->appendNew<Const32Value>(proc, Origin(), 2)));
+    root->appendNew<Value>(
+        proc, Return, Origin(),
+        root->appendNew<MemoryValue>(
+            proc, Load, Int32, Origin(),
+            root->appendNew<WasmAddressValue>(proc, Origin(), pointer, pinnedGPR), 0));
+
+    auto code = compileProc(proc);
+    int32_t values[] = { 11, 22, 33, 44, 55 };
+    CHECK_EQ(invoke<int32_t>(*code, 0, 0, values), 11);
+    CHECK_EQ(invoke<int32_t>(*code, 1, 0, values), 22);
+    CHECK_EQ(invoke<int32_t>(*code, static_cast<int32_t>(0x40000000), 0, values), 11);
+}
+
+void testWasmAddressScaledIndexWithLockedShlChild()
+{
+    Procedure proc;
+    GPRReg pinnedGPR = GPRInfo::argumentGPR2;
+    proc.pinRegister(pinnedGPR);
+
+    BasicBlock* root = proc.addBlock();
+    BasicBlock* loadBlock = proc.addBlock();
+    BasicBlock* bailBlock = proc.addBlock();
+
+    auto arguments = cCallArgumentValues<uint64_t, uint64_t, int32_t*>(proc, root);
+    Value* masked = root->appendNew<Value>(
+        proc, BitAnd, Origin(), arguments[0],
+        root->appendNew<Const64Value>(proc, Origin(), 7));
+    Value* pointer = root->appendNew<Value>(
+        proc, Shl, Origin(), masked,
+        root->appendNew<Const32Value>(proc, Origin(), 2));
+    root->setSuccessors(FrequentedBlock(loadBlock), FrequentedBlock(bailBlock));
+    root->appendNew<Value>(proc, Branch, Origin(), arguments[1]);
+
+    loadBlock->clearSuccessors();
+    loadBlock->appendNew<Value>(proc, Return, Origin(), loadBlock->appendNew<MemoryValue>(
+            proc, Load, Int32, Origin(),
+            loadBlock->appendNew<WasmAddressValue>(proc, Origin(), pointer, pinnedGPR), 0));
+
+    bailBlock->clearSuccessors();
+    bailBlock->appendNew<Value>(proc, Return, Origin(), bailBlock->appendNew<Const32Value>(proc, Origin(), -1));
+
+    auto code = compileProc(proc);
+    int32_t values[] = { 11, 22, 33, 44, 55, 66, 77, 88 };
+    for (uint64_t i = 0; i < 8; ++i)
+        CHECK_EQ(invoke<int32_t>(*code, 0x100 + i, 1, values), values[i]);
+    CHECK_EQ(invoke<int32_t>(*code, 0x100, 0, values), -1);
 }
 
 void testWasmAddressWithOffset()
@@ -1799,10 +2089,10 @@ void testWasmAddressWithOffset()
     Value* offset = arguments[0];
     Value* valueToStore = arguments[1];
     Value* pointer = offset;
-    if (!is32Bit())
-        pointer = root->appendNew<Value>(proc, ZExt32, Origin(), offset);
+    pointer = root->appendNew<Value>(proc, ZExt32, Origin(), offset);
     root->appendNew<MemoryValue>(proc, Store8, Origin(), valueToStore, root->appendNew<WasmAddressValue>(proc, Origin(), pointer, pinnedGPR), 1);
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     invoke<void>(*code, 1, numToStore, values.span().data());
@@ -1811,7 +2101,7 @@ void testWasmAddressWithOffset()
     CHECK_EQ(42U, values[2]);
 }
 
-void NODELETE testFastTLSLoad()
+NODELETE void testFastTLSLoad()
 {
 #if ENABLE(FAST_TLS_JIT)
     _pthread_setspecific_direct(WTF_TESTING_KEY, std::bit_cast<void*>(static_cast<uintptr_t>(0xbeef)));
@@ -1833,7 +2123,7 @@ void NODELETE testFastTLSLoad()
 #endif
 }
 
-void NODELETE testFastTLSStore()
+NODELETE void testFastTLSStore()
 {
 #if ENABLE(FAST_TLS_JIT)
     Procedure proc;
@@ -1850,19 +2140,20 @@ void NODELETE testFastTLSStore()
             jit.storeToTLSPtr(scratch, fastTLSOffsetForKey(WTF_TESTING_KEY));
         });
 
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     compileAndRun<void>(proc);
     CHECK_EQ(std::bit_cast<uintptr_t>(_pthread_getspecific_direct(WTF_TESTING_KEY)), static_cast<uintptr_t>(0xdead));
 #endif
 }
 
-static NEVER_INLINE bool NODELETE doubleEq(double a, double b) { return a == b; }
-static NEVER_INLINE bool NODELETE doubleNeq(double a, double b) { return a != b; }
-static NEVER_INLINE bool NODELETE doubleGt(double a, double b) { return a > b; }
-static NEVER_INLINE bool NODELETE doubleGte(double a, double b) { return a >= b; }
-static NEVER_INLINE bool NODELETE doubleLt(double a, double b) { return a < b; }
-static NEVER_INLINE bool NODELETE doubleLte(double a, double b) { return a <= b; }
+NODELETE static NEVER_INLINE bool doubleEq(double a, double b) { return a == b; }
+NODELETE static NEVER_INLINE bool doubleNeq(double a, double b) { return a != b; }
+NODELETE static NEVER_INLINE bool doubleGt(double a, double b) { return a > b; }
+NODELETE static NEVER_INLINE bool doubleGte(double a, double b) { return a >= b; }
+NODELETE static NEVER_INLINE bool doubleLt(double a, double b) { return a < b; }
+NODELETE static NEVER_INLINE bool doubleLte(double a, double b) { return a <= b; }
 
 void testDoubleLiteralComparison(double a, double b)
 {
@@ -1887,9 +2178,8 @@ void testDoubleLiteralComparison(double a, double b)
         Value* valueC = root->appendNew<ConstDoubleValue>(proc, Origin(), 0.0);
         Value* valueAsFloat = root->appendNew<Value>(proc, DoubleToFloat, Origin(), valueC);
 
-        root->appendNewControlValue(
-            proc, Return, Origin(),
-                root->appendNew<Value>(proc, BitAnd, Origin(),
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin(), root->appendNew<Value>(proc, BitAnd, Origin(),
                     root->appendNew<Value>(proc, std::get<0>(test), Origin(), valueA, valueB),
                     root->appendNew<Value>(proc, Equal, Origin(), valueAsFloat, valueAsFloat)));
 
@@ -1909,8 +2199,8 @@ void testFloatEqualOrUnorderedFolding()
             Value* constA = root->appendNew<ConstFloatValue>(proc, Origin(), a);
             Value* constB = root->appendNew<ConstFloatValue>(proc, Origin(), b);
 
-            root->appendNewControlValue(proc, Return, Origin(),
-                root->appendNew<Value>(
+            root->clearSuccessors();
+            root->appendNew<Value>(proc, Return, Origin(), root->appendNew<Value>(
                     proc, EqualOrUnordered, Origin(),
                     constA,
                     constB));
@@ -1940,8 +2230,8 @@ void testFloatEqualOrUnorderedFoldingNaN()
         if (i % 2)
             std::swap(a, b);
         ++i;
-        root->appendNewControlValue(proc, Return, Origin(),
-            root->appendNew<Value>(proc, EqualOrUnordered, Origin(), a, b));
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin(), root->appendNew<Value>(proc, EqualOrUnordered, Origin(), a, b));
         CHECK(!!compileAndRun<int32_t>(proc, static_cast<double>(1.0)));
     }
 }
@@ -1955,8 +2245,8 @@ void testFloatEqualOrUnorderedDontFold()
         auto arguments = cCallArgumentValues<double>(proc, root);
         Value* constA = root->appendNew<ConstFloatValue>(proc, Origin(), a);
         Value* b = root->appendNew<Value>(proc, DoubleToFloat, Origin(), arguments[0]);
-        root->appendNewControlValue(proc, Return, Origin(),
-            root->appendNew<Value>(
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin(), root->appendNew<Value>(
                 proc, EqualOrUnordered, Origin(), constA, b));
 
         auto code = compileProc(proc);
@@ -2027,14 +2317,15 @@ void testShuffleDoesntTrashCalleeSaves()
         ptr,
         root->appendNew<ConstPtrValue>(proc, Origin(), 0));
 
-    root->appendNewControlValue(
-        proc, Branch, Origin(),
-        condition,
-        FrequentedBlock(likely, FrequencyClass::Normal), FrequentedBlock(unlikely, FrequencyClass::Rare));
+    root->setSuccessors(
+        FrequentedBlock(likely, FrequencyClass::Normal),
+        FrequentedBlock(unlikely, FrequencyClass::Rare));
+    root->appendNew<Value>(proc, Branch, Origin(), condition);
 
     // Never executes.
     Value* const42 = likely->appendNew<Const32Value>(proc, Origin(), 42);
-    likely->appendNewControlValue(proc, Return, Origin(), const42);
+    likely->clearSuccessors();
+    likely->appendNew<Value>(proc, Return, Origin(), const42);
 
     // Always executes.
     Value* constNumber = unlikely->appendNew<Const32Value>(proc, Origin(), 0x1);
@@ -2056,8 +2347,8 @@ void testShuffleDoesntTrashCalleeSaves()
     voidPatch->appendSomeRegister(arg6);
     voidPatch->setGenerator([=] (CCallHelpers&, const StackmapGenerationParams&) { });
 
-    unlikely->appendNewControlValue(proc, Return, Origin(),
-        unlikely->appendNew<MemoryValue>(proc, Load, Int32, Origin(), ptr));
+    unlikely->clearSuccessors();
+    unlikely->appendNew<Value>(proc, Return, Origin(), unlikely->appendNew<MemoryValue>(proc, Load, Int32, Origin(), ptr));
 
     int32_t* inputPtr = static_cast<int32_t*>(fastMalloc(sizeof(int32_t)));
     *inputPtr = 48;
@@ -2128,7 +2419,8 @@ void testReportUsedRegistersLateUseFollowedByEarlyDefDoesNotMarkUseAsDead()
         });
     }
 
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     compileAndRun<void>(proc);
 }
@@ -2145,13 +2437,13 @@ void testInfiniteLoopDoesntCauseBadHoisting()
     auto arguments = cCallArgumentValues<intptr_t>(proc, root);
 
     Value* arg = arguments[0];
-    root->appendNewControlValue(proc, Jump, Origin(), header);
+    root->setSuccessors(header);
+    root->appendNew<Value>(proc, Jump, Origin());
 
-    header->appendNewControlValue(
-        proc, Branch, Origin(),
-        header->appendNew<Value>(proc, Equal, Origin(),
+    header->setSuccessors(header, loadBlock);
+    header->appendNew<Value>(proc, Branch, Origin(), header->appendNew<Value>(proc, Equal, Origin(),
             arg,
-            header->appendNew<ConstPtrValue>(proc, Origin(), 10)), header, loadBlock);
+            header->appendNew<ConstPtrValue>(proc, Origin(), 10)));
 
     PatchpointValue* patchpoint = loadBlock->appendNew<PatchpointValue>(proc, Void, Origin());
     patchpoint->effects = Effects::none();
@@ -2165,13 +2457,13 @@ void testInfiniteLoopDoesntCauseBadHoisting()
 
     Value* badLoad = loadBlock->appendNew<MemoryValue>(proc, Load, Int64, Origin(), arg, 0);
 
-    loadBlock->appendNewControlValue(
-        proc, Branch, Origin(),
-        loadBlock->appendNew<Value>(proc, Equal, Origin(),
+    loadBlock->setSuccessors(header, postLoadBlock);
+    loadBlock->appendNew<Value>(proc, Branch, Origin(), loadBlock->appendNew<Value>(proc, Equal, Origin(),
             badLoad,
-            loadBlock->appendNew<Const64Value>(proc, Origin(), 45)), header, postLoadBlock);
+            loadBlock->appendNew<Const64Value>(proc, Origin(), 45)));
 
-    postLoadBlock->appendNewControlValue(proc, Return, Origin(), badLoad);
+    postLoadBlock->clearSuccessors();
+    postLoadBlock->appendNew<Value>(proc, Return, Origin(), badLoad);
 
     // The patchpoint early ret() works because we don't have callee saves.
     auto code = compileProc(proc);
@@ -2213,19 +2505,18 @@ void testBackwardsDominatorsWithMultipleBackEdges()
     auto arguments = cCallArgumentValues<intptr_t>(proc, root);
     Value* arg = arguments[0];
 
-    root->appendNewControlValue(proc, Jump, Origin(), header);
-    header->appendNewControlValue(
-        proc, Branch, Origin(),
-        header->appendNew<Value>(proc, Equal, Origin(), arg,
-            header->appendNew<ConstPtrValue>(proc, Origin(), 10)),
-        success, failure);
-    success->appendNewControlValue(
-        proc, Branch, Origin(),
-        success->appendNew<Value>(proc, Equal, Origin(), arg,
-            success->appendNew<ConstPtrValue>(proc, Origin(), 20)),
-        header, exit);
-    failure->appendNewControlValue(proc, Jump, Origin(), header);
-    exit->appendNewControlValue(proc, Return, Origin());
+    root->setSuccessors(header);
+    root->appendNew<Value>(proc, Jump, Origin());
+    header->setSuccessors(success, failure);
+    header->appendNew<Value>(proc, Branch, Origin(), header->appendNew<Value>(proc, Equal, Origin(), arg,
+        header->appendNew<ConstPtrValue>(proc, Origin(), 10)));
+    success->setSuccessors(header, exit);
+    success->appendNew<Value>(proc, Branch, Origin(), success->appendNew<Value>(proc, Equal, Origin(), arg,
+        success->appendNew<ConstPtrValue>(proc, Origin(), 20)));
+    failure->setSuccessors(header);
+    failure->appendNew<Value>(proc, Jump, Origin());
+    exit->clearSuccessors();
+    exit->appendNew<Value>(proc, Return, Origin());
 
     proc.resetReachability();
 
@@ -2275,10 +2566,8 @@ static void testSimpleTuplePairUnused(unsigned first, int64_t second)
     patchpoint->setGenerator([&] (CCallHelpers& jit, const StackmapGenerationParams& params) {
         AllowMacroScratchRegisterUsage allowScratch(jit);
         jit.move(CCallHelpers::TrustedImm32(first), params[0].gpr());
-#if !CPU(ARM_THUMB2) // FIXME
         jit.move(CCallHelpers::TrustedImm64(second), params[1].gpr());
         jit.move64ToDouble(CCallHelpers::Imm64(std::bit_cast<uint64_t>(0.0)), params[2].fpr());
-#endif
     });
     Value* i32 = root->appendNew<Value>(proc, ZExt32, Origin(),
         root->appendNew<ExtractValue>(proc, Origin(), Int32, patchpoint, 0));
@@ -2299,9 +2588,7 @@ static void testSimpleTuplePairStack(unsigned first, int64_t second)
     patchpoint->setGenerator([&] (CCallHelpers& jit, const StackmapGenerationParams& params) {
         AllowMacroScratchRegisterUsage allowScratch(jit);
         jit.move(CCallHelpers::TrustedImm32(first), params[0].gpr());
-#if !CPU(ARM_THUMB2) // FIXME
         jit.store64(CCallHelpers::TrustedImm64(second), CCallHelpers::Address(CCallHelpers::framePointerRegister, params[1].offsetFromFP()));
-#endif
     });
     Value* i32 = root->appendNew<Value>(proc, ZExt32, Origin(),
         root->appendNew<ExtractValue>(proc, Origin(), Int32, patchpoint, 0));
@@ -2379,12 +2666,11 @@ static void tailDupedTuplePair(unsigned first, double second)
     patchpoint->setGenerator([&] (CCallHelpers& jit, const StackmapGenerationParams& params) {
         AllowMacroScratchRegisterUsage allowScratch(jit);
         jit.move(CCallHelpers::TrustedImm32(first), params[0].gpr());
-#if !CPU(ARM_THUMB2) // FIXME
         jit.store64(CCallHelpers::TrustedImm64(std::bit_cast<uint64_t>(second)), CCallHelpers::Address(CCallHelpers::framePointerRegister, params[1].offsetFromFP()));
-#endif
     });
     root->appendNew<VariableValue>(proc, Set, Origin(), var, patchpoint);
-    root->appendNewControlValue(proc, Branch, Origin(), test, FrequentedBlock(truthy), FrequentedBlock(falsey));
+    root->setSuccessors(FrequentedBlock(truthy), FrequentedBlock(falsey));
+    root->appendNew<Value>(proc, Branch, Origin(), test);
 
     auto addDup = [&] (BasicBlock* block) {
         Value* tuple = block->appendNew<VariableValue>(proc, B3::Get, Origin(), var);
@@ -2428,7 +2714,8 @@ static void tuplePairVariableLoop(unsigned first, uint64_t second)
             jit.move(params[3].gpr(), params[1].gpr());
         });
         root->appendNew<VariableValue>(proc, Set, Origin(), var, patchpoint);
-        root->appendNewControlValue(proc, Jump, Origin(), body);
+        root->setSuccessors(body);
+        root->appendNew<Value>(proc, Jump, Origin());
     }
 
     {
@@ -2444,17 +2731,16 @@ static void tuplePairVariableLoop(unsigned first, uint64_t second)
             AllowMacroScratchRegisterUsage allowScratch(jit);
             CHECK(params[3].gpr() != params[0].gpr());
             CHECK(params[2].gpr() != params[0].gpr());
-#if !CPU(ARM_THUMB2) // FIXME
             jit.add64(CCallHelpers::TrustedImm32(1), params[3].gpr(), params[0].gpr());
             jit.store64(params[0].gpr(), CCallHelpers::Address(CCallHelpers::framePointerRegister, params[1].offsetFromFP()));
-#endif
 
             jit.move(params[2].gpr(), params[0].gpr());
             jit.urshift32(CCallHelpers::TrustedImm32(1), params[0].gpr());
         });
         body->appendNew<VariableValue>(proc, Set, Origin(), var, patchpoint);
         Value* condition = body->appendNew<ExtractValue>(proc, Origin(), Int32, patchpoint, 0);
-        body->appendNewControlValue(proc, Branch, Origin(), condition, FrequentedBlock(body), FrequentedBlock(exit));
+        body->setSuccessors(FrequentedBlock(body), FrequentedBlock(exit));
+        body->appendNew<Value>(proc, Branch, Origin(), condition);
     }
 
     {
@@ -2499,7 +2785,8 @@ static void tupleNestedLoop(intptr_t first, double second)
         });
         root->appendNew<VariableValue>(proc, Set, Origin(), varOuter, patchpoint);
         root->appendNew<VariableValue>(proc, Set, Origin(), tookInner, root->appendIntConstant(proc, Origin(), Int32, 0));
-        root->appendNewControlValue(proc, Jump, Origin(), outerLoop);
+        root->setSuccessors(outerLoop);
+        root->appendNew<Value>(proc, Jump, Origin());
     }
 
     {
@@ -2522,7 +2809,8 @@ static void tupleNestedLoop(intptr_t first, double second)
         outerLoop->appendNew<VariableValue>(proc, Set, Origin(), varOuter, patchpoint);
         outerLoop->appendNew<VariableValue>(proc, Set, Origin(), varInner, patchpoint);
         Value* condition = outerLoop->appendNew<ExtractValue>(proc, Origin(), Int32, patchpoint, 2);
-        outerLoop->appendNewControlValue(proc, Branch, Origin(), condition, FrequentedBlock(outerContinuation), FrequentedBlock(innerLoop));
+        outerLoop->setSuccessors(FrequentedBlock(outerContinuation), FrequentedBlock(innerLoop));
+        outerLoop->appendNew<Value>(proc, Branch, Origin(), condition);
     }
 
     {
@@ -2544,7 +2832,8 @@ static void tupleNestedLoop(intptr_t first, double second)
         innerLoop->appendNew<VariableValue>(proc, Set, Origin(), varInner, patchpoint);
         Value* condition = innerLoop->appendNew<ExtractValue>(proc, Origin(), Int32, patchpoint, 2);
         innerLoop->appendNew<VariableValue>(proc, Set, Origin(), tookInner, innerLoop->appendIntConstant(proc, Origin(), Int32, 1));
-        innerLoop->appendNewControlValue(proc, Branch, Origin(), condition, FrequentedBlock(innerLoop), FrequentedBlock(outerLoop));
+        innerLoop->setSuccessors(FrequentedBlock(innerLoop), FrequentedBlock(outerLoop));
+        innerLoop->appendNew<Value>(proc, Branch, Origin(), condition);
     }
 
     {
@@ -2552,7 +2841,8 @@ static void tupleNestedLoop(intptr_t first, double second)
         Value* first = outerContinuation->appendNew<ExtractValue>(proc, Origin(), Int32, tuple, 0);
         Value* second = outerContinuation->appendNew<ExtractValue>(proc, Origin(), Double, tuple, 1);
         Value* result = outerContinuation->appendNew<Value>(proc, Add, Origin(), second, outerContinuation->appendNew<Value>(proc, IToD, Origin(), first));
-        outerContinuation->appendNewControlValue(proc, Return, Origin(), result);
+        outerContinuation->clearSuccessors();
+        outerContinuation->appendNew<Value>(proc, Return, Origin(), result);
     }
 
     proc.resetReachability();
@@ -2602,7 +2892,8 @@ static void testFMaxMin()
         Value* a = arguments[0];
         Value* b = arguments[1];
         Value* result = root->appendNew<Value>(proc, max ? FMax : FMin, Origin(), a, b);
-        root->appendNewControlValue(proc, Return, Origin(), result);
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin(), result);
         auto code = compileProc(proc);
         return invoke<FloatType>(*code, arg1, arg2);
     };
@@ -2620,7 +2911,8 @@ static void testFMaxMin()
             b = root->appendNew<ConstDoubleValue>(proc, Origin(), arg2);
         }
         Value* result = root->appendNew<Value>(proc, max ? FMax : FMin, Origin(), a, b);
-        root->appendNewControlValue(proc, Return, Origin(), result);
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin(), result);
         auto code = compileProc(proc);
         return invoke<FloatType>(*code, arg1, arg2);
     };
@@ -2702,7 +2994,8 @@ void testVectorOrConstants(v128_t lhs, v128_t rhs)
         Value* rhsConstant = root->appendNew<Const128Value>(proc, Origin(), rhs);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorOr, B3::V128, SIMDLane::v128, SIMDSignMode::None, lhsConstant, rhsConstant);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         compileAndRun<void>(proc, &vector);
         CHECK(bitEquals(vector, vectorOr(lhs, rhs)));
@@ -2719,7 +3012,8 @@ void testVectorOrConstants(v128_t lhs, v128_t rhs)
         Value* first = root->appendNew<SIMDValue>(proc, Origin(), VectorOr, B3::V128, SIMDLane::v128, SIMDSignMode::None, input, lhsConstant);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorOr, B3::V128, SIMDLane::v128, SIMDSignMode::None, first, rhsConstant);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
         auto code = compileProc(proc);
 
         for (auto& operand : v128Operands()) {
@@ -2741,7 +3035,8 @@ void testVectorOrSelf()
     Value* input = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address);
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorOr, B3::V128, SIMDLane::v128, SIMDSignMode::None, input, input);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -2767,7 +3062,8 @@ void testVectorXorOrAllOnesToVectorAndXor()
     Value* result1 = root->appendNew<SIMDValue>(proc, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, input1, constant);
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorOr, B3::V128, SIMDLane::v128, SIMDSignMode::None, result0, result1);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -2796,7 +3092,8 @@ void testVectorXorAndAllOnesToVectorOrXor()
     Value* result1 = root->appendNew<SIMDValue>(proc, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, input1, constant);
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAnd, B3::V128, SIMDLane::v128, SIMDSignMode::None, result0, result1);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -2824,7 +3121,8 @@ void testVectorXorOrAllOnesConstantToVectorAndXor(v128_t constant)
     Value* result0 = root->appendNew<SIMDValue>(proc, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, input, allOnes);
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorOr, B3::V128, SIMDLane::v128, SIMDSignMode::None, result0, constant0);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -2849,7 +3147,8 @@ void testVectorXorAndAllOnesConstantToVectorOrXor(v128_t constant)
     Value* result0 = root->appendNew<SIMDValue>(proc, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, input, allOnes);
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAnd, B3::V128, SIMDLane::v128, SIMDSignMode::None, result0, constant0);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -2873,7 +3172,8 @@ void testVectorAndConstants(v128_t lhs, v128_t rhs)
         Value* rhsConstant = root->appendNew<Const128Value>(proc, Origin(), rhs);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAnd, B3::V128, SIMDLane::v128, SIMDSignMode::None, lhsConstant, rhsConstant);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         compileAndRun<void>(proc, &vector);
         CHECK(bitEquals(vector, vectorAnd(lhs, rhs)));
@@ -2890,7 +3190,8 @@ void testVectorAndConstants(v128_t lhs, v128_t rhs)
         Value* first = root->appendNew<SIMDValue>(proc, Origin(), VectorAnd, B3::V128, SIMDLane::v128, SIMDSignMode::None, input, lhsConstant);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAnd, B3::V128, SIMDLane::v128, SIMDSignMode::None, first, rhsConstant);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
         auto code = compileProc(proc);
 
         for (auto& operand : v128Operands()) {
@@ -2912,7 +3213,8 @@ void testVectorAndSelf()
     Value* input = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address);
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAnd, B3::V128, SIMDLane::v128, SIMDSignMode::None, input, input);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -2936,7 +3238,8 @@ void testVectorXorConstants(v128_t lhs, v128_t rhs)
         Value* rhsConstant = root->appendNew<Const128Value>(proc, Origin(), rhs);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, lhsConstant, rhsConstant);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         compileAndRun<void>(proc, &vector);
         CHECK(bitEquals(vector, vectorXor(lhs, rhs)));
@@ -2953,7 +3256,8 @@ void testVectorXorConstants(v128_t lhs, v128_t rhs)
         Value* first = root->appendNew<SIMDValue>(proc, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, input, lhsConstant);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, first, rhsConstant);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
         auto code = compileProc(proc);
 
         for (auto& operand : v128Operands()) {
@@ -2975,7 +3279,8 @@ void testVectorXorSelf()
     Value* input = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address);
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, input, input);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -3001,7 +3306,8 @@ void testVectorAndConstantConstant(v128_t lhs, v128_t rhs)
         Value* first = root->appendNew<SIMDValue>(proc, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, input, firstConstant);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAnd, B3::V128, SIMDLane::v128, SIMDSignMode::None, first, secondConstant);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
         auto code = compileProc(proc);
 
         for (auto& operand : v128Operands()) {
@@ -3022,7 +3328,8 @@ void testVectorAndConstantConstant(v128_t lhs, v128_t rhs)
         Value* first = root->appendNew<SIMDValue>(proc, Origin(), VectorOr, B3::V128, SIMDLane::v128, SIMDSignMode::None, input, firstConstant);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAnd, B3::V128, SIMDLane::v128, SIMDSignMode::None, first, secondConstant);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
         auto code = compileProc(proc);
 
         for (auto& operand : v128Operands()) {
@@ -3050,7 +3357,8 @@ void testVectorFmulByElementFloat()
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorMul, B3::V128, SIMDLane::f32x4, SIMDSignMode::None, input1, dup);
 
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address2);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
 
@@ -3114,7 +3422,8 @@ void testVectorFmulByElementDouble()
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorMul, B3::V128, SIMDLane::f64x2, SIMDSignMode::None, input1, dup);
 
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address2);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
 
@@ -3161,7 +3470,8 @@ void testVectorExtractLane0Float()
 
     Value* address0 = arguments[0];
     Value* input0 = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address0);
-    root->appendNewControlValue(proc, Return, Origin(), root->appendNew<SIMDValue>(proc, Origin(), VectorExtractLane, B3::Float, SIMDLane::f32x4, SIMDSignMode::None, static_cast<uint8_t>(0), input0));
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin(), root->appendNew<SIMDValue>(proc, Origin(), VectorExtractLane, B3::Float, SIMDLane::f32x4, SIMDSignMode::None, static_cast<uint8_t>(0), input0));
 
     auto code = compileProc(proc);
 
@@ -3193,7 +3503,8 @@ void testVectorExtractLane0Double()
 
     Value* address0 = arguments[0];
     Value* input0 = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address0);
-    root->appendNewControlValue(proc, Return, Origin(), root->appendNew<SIMDValue>(proc, Origin(), VectorExtractLane, B3::Double, SIMDLane::f64x2, SIMDSignMode::None, static_cast<uint8_t>(0), input0));
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin(), root->appendNew<SIMDValue>(proc, Origin(), VectorExtractLane, B3::Double, SIMDLane::f64x2, SIMDSignMode::None, static_cast<uint8_t>(0), input0));
 
     auto code = compileProc(proc);
 
@@ -3249,7 +3560,8 @@ void testVectorMulHigh()
         Value* input1 = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorMulHigh, B3::V128, lane, signMode, input0, input1);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         for (auto& operand0 : v128Operands()) {
@@ -3304,7 +3616,8 @@ void testVectorMulLow()
         Value* input1 = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorMulLow, B3::V128, lane, signMode, input0, input1);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         for (auto& operand0 : v128Operands()) {
@@ -3338,7 +3651,8 @@ void testVectorRelaxedMinMax()
         Value* input1 = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), opcode, B3::V128, lane, SIMDSignMode::None, input0, input1);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         for (auto& operand0 : v128Operands()) {
@@ -3398,7 +3712,8 @@ void testVectorRelaxedQ15Mulr()
     Value* input1 = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorRelaxedQ15Mulr, B3::V128, SIMDLane::i16x8, SIMDSignMode::Signed, input0, input1);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     for (auto& operand0 : v128Operands()) {
@@ -3439,7 +3754,8 @@ void testVectorRelaxedDotI8x16I7x16()
     Value* input1 = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorRelaxedDotI8x16I7x16, B3::V128, SIMDLane::i16x8, SIMDSignMode::Signed, input0, input1);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     for (auto& operand0 : v128Operands()) {
@@ -3491,7 +3807,8 @@ void testVectorRelaxedDotI8x16I7x16Add()
     Value* input2 = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(2 * sizeof(v128_t)));
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorRelaxedDotI8x16I7x16Add, B3::V128, SIMDLane::i32x4, SIMDSignMode::Signed, input0, input1, input2);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address);
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     for (auto& operand0 : v128Operands()) {
@@ -3571,6 +3888,202 @@ void testInt52RoundTripBinary()
     }
 }
 
+void testInt52RoundTripTree()
+{
+    auto toInt52 = [](Procedure& proc, BasicBlock* root, Value* value) {
+        return root->appendNew<Value>(proc, Shl, Origin(), root->appendNew<Value>(proc, SExt32, Origin(), value), root->appendNew<Const32Value>(proc, Origin(), 12));
+    };
+
+    auto assertNoInt52RoundTripOps = [](Value* rootValue) {
+        Vector<Value*, 16> worklist;
+        worklist.append(rootValue);
+        while (!worklist.isEmpty()) {
+            Value* current = worklist.takeLast();
+            CHECK(current->opcode() != SShr);
+            CHECK(current->opcode() != Shl);
+            CHECK(current->opcode() != SExt32);
+            if (current->opcode() == Trunc)
+                CHECK_EQ(current->child(0)->opcode(), ArgumentReg);
+            for (Value* child : current->children())
+                worklist.append(child);
+        }
+    };
+
+    constexpr int64_t constant1 = 0xfd7046c5000LL;
+    const int64_t alignedConstants[] = {
+        -0x13579bdf000LL,
+        -4096LL,
+        std::numeric_limits<int64_t>::min(),
+        static_cast<int64_t>(0x123456789abcd000ULL),
+    };
+    for (int64_t constant2 : alignedConstants) {
+        auto buildDepth4 = [&](Procedure& proc) {
+            BasicBlock* root = proc.addBlock();
+            auto arguments = cCallArgumentValues<int32_t, int32_t>(proc, root);
+            Value* int52A = toInt52(proc, root, arguments[0]);
+            Value* int52B = toInt52(proc, root, arguments[1]);
+            Value* int52Constant1 = root->appendNew<Const64Value>(proc, Origin(), constant1);
+            Value* int52Constant2 = root->appendNew<Const64Value>(proc, Origin(), constant2);
+            Value* d1 = root->appendNew<Value>(proc, Sub, Origin(), int52Constant1, int52A);
+            Value* d2 = root->appendNew<Value>(proc, Add, Origin(), d1, int52B);
+            Value* d3 = root->appendNew<Value>(proc, Sub, Origin(), int52Constant2, d2);
+            Value* d4 = root->appendNew<Value>(proc, Add, Origin(), d3, int52A);
+            Value* result = root->appendNew<Value>(proc, Trunc, Origin(), root->appendNew<Value>(proc, SShr, Origin(), d4, root->appendNew<Const32Value>(proc, Origin(), 12)));
+            root->appendNew<Value>(proc, Return, Origin(), result);
+        };
+
+        Procedure irProc;
+        buildDepth4(irProc);
+        irProc.resetReachability();
+        reduceStrength(irProc);
+        validate(irProc);
+        CHECK_EQ(irProc[0]->last()->opcode(), Return);
+        CHECK(irProc[0]->last()->child(0)->type() == Int32);
+        assertNoInt52RoundTripOps(irProc[0]->last()->child(0));
+
+        Procedure proc;
+        buildDepth4(proc);
+        auto code = compileProc(proc);
+        for (auto lhs : int32Operands()) {
+            for (auto rhs : int32Operands()) {
+                uint64_t a = static_cast<uint64_t>(static_cast<int64_t>(lhs.value)) << 12;
+                uint64_t b = static_cast<uint64_t>(static_cast<int64_t>(rhs.value)) << 12;
+                uint64_t c1 = static_cast<uint64_t>(constant1);
+                uint64_t c2 = static_cast<uint64_t>(constant2);
+                int64_t expected = static_cast<int64_t>((c2 - ((c1 - a) + b)) + a) >> 12;
+                CHECK_EQ(invoke<int32_t>(*code, lhs.value, rhs.value), static_cast<int32_t>(expected));
+            }
+        }
+    }
+
+    {
+        auto buildDag = [&](Procedure& proc) {
+            BasicBlock* root = proc.addBlock();
+            auto arguments = cCallArgumentValues<int32_t, int32_t, int32_t>(proc, root);
+            Value* int52A = toInt52(proc, root, arguments[0]);
+            Value* int52B = toInt52(proc, root, arguments[1]);
+            Value* int52C = toInt52(proc, root, arguments[2]);
+            Value* int52Constant = root->appendNew<Const64Value>(proc, Origin(), constant1);
+            Value* shared = root->appendNew<Value>(proc, Add, Origin(), int52A, int52B);
+            Value* left = root->appendNew<Value>(proc, Sub, Origin(), int52Constant, shared);
+            Value* right = root->appendNew<Value>(proc, Sub, Origin(), int52C, shared);
+            Value* top = root->appendNew<Value>(proc, Add, Origin(), left, right);
+            Value* result = root->appendNew<Value>(proc, Trunc, Origin(), root->appendNew<Value>(proc, SShr, Origin(), top, root->appendNew<Const32Value>(proc, Origin(), 12)));
+            root->appendNew<Value>(proc, Return, Origin(), result);
+        };
+
+        Procedure irProc;
+        buildDag(irProc);
+        irProc.resetReachability();
+        reduceStrength(irProc);
+        validate(irProc);
+        Value* reduced = irProc[0]->last()->child(0);
+        CHECK(reduced->type() == Int32);
+        assertNoInt52RoundTripOps(reduced);
+        CHECK_EQ(reduced->opcode(), Add);
+        CHECK_EQ(reduced->child(0)->opcode(), Sub);
+        CHECK_EQ(reduced->child(1)->opcode(), Sub);
+        CHECK_EQ(reduced->child(0)->child(1), reduced->child(1)->child(1));
+
+        Procedure proc;
+        buildDag(proc);
+        auto code = compileProc(proc);
+        for (auto aOp : int32Operands()) {
+            for (auto bOp : int32Operands()) {
+                for (auto cOp : int32Operands()) {
+                    uint64_t a = static_cast<uint64_t>(static_cast<int64_t>(aOp.value)) << 12;
+                    uint64_t b = static_cast<uint64_t>(static_cast<int64_t>(bOp.value)) << 12;
+                    uint64_t c = static_cast<uint64_t>(static_cast<int64_t>(cOp.value)) << 12;
+                    uint64_t c1 = static_cast<uint64_t>(constant1);
+                    uint64_t shared = a + b;
+                    int64_t expected = static_cast<int64_t>((c1 - shared) + (c - shared)) >> 12;
+                    CHECK_EQ(invoke<int32_t>(*code, aOp.value, bOp.value, cOp.value), static_cast<int32_t>(expected));
+                }
+            }
+        }
+    }
+
+    {
+        constexpr int64_t unalignedConstant = constant1 | 0x800;
+        auto buildUnaligned = [&](Procedure& proc) {
+            BasicBlock* root = proc.addBlock();
+            auto arguments = cCallArgumentValues<int32_t, int32_t>(proc, root);
+            Value* int52A = toInt52(proc, root, arguments[0]);
+            Value* int52B = toInt52(proc, root, arguments[1]);
+            Value* badConst = root->appendNew<Const64Value>(proc, Origin(), unalignedConstant);
+            Value* d1 = root->appendNew<Value>(proc, Sub, Origin(), badConst, int52A);
+            Value* d2 = root->appendNew<Value>(proc, Add, Origin(), d1, int52B);
+            Value* result = root->appendNew<Value>(proc, Trunc, Origin(), root->appendNew<Value>(proc, SShr, Origin(), d2, root->appendNew<Const32Value>(proc, Origin(), 12)));
+            root->appendNew<Value>(proc, Return, Origin(), result);
+        };
+
+        Procedure irProc;
+        buildUnaligned(irProc);
+        irProc.resetReachability();
+        reduceStrength(irProc);
+        validate(irProc);
+        CHECK_EQ(irProc[0]->last()->child(0)->opcode(), Trunc);
+        CHECK_EQ(irProc[0]->last()->child(0)->child(0)->opcode(), SShr);
+
+        Procedure proc;
+        buildUnaligned(proc);
+        auto code = compileProc(proc);
+        for (auto lhs : int32Operands()) {
+            for (auto rhs : int32Operands()) {
+                uint64_t a = static_cast<uint64_t>(static_cast<int64_t>(lhs.value)) << 12;
+                uint64_t b = static_cast<uint64_t>(static_cast<int64_t>(rhs.value)) << 12;
+                int64_t expected = static_cast<int64_t>((static_cast<uint64_t>(unalignedConstant) - a) + b) >> 12;
+                CHECK_EQ(invoke<int32_t>(*code, lhs.value, rhs.value), static_cast<int32_t>(expected));
+            }
+        }
+    }
+
+    {
+        constexpr int64_t constant2 = -0x13579bdf000LL;
+        auto buildDepth5 = [&](Procedure& proc) {
+            BasicBlock* root = proc.addBlock();
+            auto arguments = cCallArgumentValues<int32_t, int32_t, int32_t>(proc, root);
+            Value* int52A = toInt52(proc, root, arguments[0]);
+            Value* int52B = toInt52(proc, root, arguments[1]);
+            Value* int52C = toInt52(proc, root, arguments[2]);
+            Value* int52Constant1 = root->appendNew<Const64Value>(proc, Origin(), constant1);
+            Value* int52Constant2 = root->appendNew<Const64Value>(proc, Origin(), constant2);
+            Value* d1 = root->appendNew<Value>(proc, Sub, Origin(), int52Constant1, int52A);
+            Value* d2 = root->appendNew<Value>(proc, Add, Origin(), d1, int52B);
+            Value* d3 = root->appendNew<Value>(proc, Sub, Origin(), int52Constant2, d2);
+            Value* d4 = root->appendNew<Value>(proc, Add, Origin(), d3, int52C);
+            Value* d5 = root->appendNew<Value>(proc, Sub, Origin(), int52Constant1, d4);
+            Value* result = root->appendNew<Value>(proc, Trunc, Origin(), root->appendNew<Value>(proc, SShr, Origin(), d5, root->appendNew<Const32Value>(proc, Origin(), 12)));
+            root->appendNew<Value>(proc, Return, Origin(), result);
+        };
+
+        Procedure irProc;
+        buildDepth5(irProc);
+        irProc.resetReachability();
+        reduceStrength(irProc);
+        validate(irProc);
+        CHECK_EQ(irProc[0]->last()->child(0)->opcode(), Trunc);
+        CHECK_EQ(irProc[0]->last()->child(0)->child(0)->opcode(), SShr);
+
+        Procedure proc;
+        buildDepth5(proc);
+        auto code = compileProc(proc);
+        for (auto aOp : int32Operands()) {
+            for (auto bOp : int32Operands()) {
+                for (auto cOp : int32Operands()) {
+                    uint64_t a = static_cast<uint64_t>(static_cast<int64_t>(aOp.value)) << 12;
+                    uint64_t b = static_cast<uint64_t>(static_cast<int64_t>(bOp.value)) << 12;
+                    uint64_t c = static_cast<uint64_t>(static_cast<int64_t>(cOp.value)) << 12;
+                    uint64_t c1 = static_cast<uint64_t>(constant1);
+                    uint64_t c2 = static_cast<uint64_t>(constant2);
+                    int64_t expected = static_cast<int64_t>(c1 - ((c2 - ((c1 - a) + b)) + c)) >> 12;
+                    CHECK_EQ(invoke<int32_t>(*code, aOp.value, bOp.value, cOp.value), static_cast<int32_t>(expected));
+                }
+            }
+        }
+    }
+}
+
 // Test that Trunc(SShr(Add(@a, unaligned-constant), $12)) produces the correct
 // result when the constant is not 12-bit aligned. This pattern arises from
 // WebAssembly's i32.wrap_i64(i64.shr_s(i64.add(@a, C), 12)) with arbitrary
@@ -3601,6 +4114,24 @@ void testTruncSShrAddUnalignedConstant()
     // Large values
     CHECK_EQ(invoke<int32_t>(*code, static_cast<int64_t>(100000)), static_cast<int32_t>((100000LL + constant) >> 12));
     CHECK_EQ(invoke<int32_t>(*code, static_cast<int64_t>(-2048)), static_cast<int32_t>((-2048LL + constant) >> 12));
+}
+
+void testTruncSShrShlSExt32(int32_t amount)
+{
+    Procedure proc;
+    BasicBlock* root = proc.addBlock();
+    auto arguments = cCallArgumentValues<int32_t>(proc, root);
+    Value* extended = root->appendNew<Value>(proc, SExt32, Origin(), arguments[0]);
+    Value* shl = root->appendNew<Value>(proc, Shl, Origin(), extended, root->appendNew<Const32Value>(proc, Origin(), amount));
+    Value* sshr = root->appendNew<Value>(proc, SShr, Origin(), shl, root->appendNew<Const32Value>(proc, Origin(), amount));
+    root->appendNew<Value>(proc, Return, Origin(), root->appendNew<Value>(proc, Trunc, Origin(), sshr));
+    auto code = compileProc(proc);
+
+    unsigned maskedAmount = amount & 63;
+    for (auto operand : int32Operands()) {
+        int64_t shifted = static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(operand.value)) << maskedAmount);
+        CHECK_EQ(invoke<int32_t>(*code, operand.value), static_cast<int32_t>(shifted >> maskedAmount));
+    }
 }
 
 // Test XOR-and-rotate-right pattern matching for XAR instruction (SHA3).
@@ -3642,7 +4173,8 @@ void testVectorXorRotateRight64()
         Value* orResult = root->appendNew<SIMDValue>(proc, Origin(), VectorOr, B3::V128, SIMDLane::v128, SIMDSignMode::None, shlResult, shrResult);
 
         root->appendNew<MemoryValue>(proc, Store, Origin(), orResult, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
 
@@ -3666,7 +4198,77 @@ void testVectorXorRotateRight64()
     }
 }
 
-// Test dot(v, splat(1)) → extadd_pairwise strength reduction.
+// VectorOr of two shifts of VectorXor(a, b) whose amounts sum to 64 only before or only after masking to
+// the lane width, or that pair a left shift with a signed right shift. Only some of these are rotates.
+void testVectorXorRotateRight64ShiftKindAndAmount()
+{
+    struct Shift {
+        B3::Opcode opcode;
+        SIMDSignMode signMode;
+        int32_t amount;
+    };
+
+    auto apply = [](Shift shift, uint64_t value) -> uint64_t {
+        unsigned amount = shift.amount & 63;
+        if (shift.opcode == VectorShl)
+            return value << amount;
+        if (shift.signMode == SIMDSignMode::Signed)
+            return static_cast<uint64_t>(static_cast<int64_t>(value) >> amount);
+        return value >> amount;
+    };
+
+    struct TestCase {
+        Shift left;
+        Shift right;
+    };
+    const TestCase testCases[] = {
+        { { VectorShl, SIMDSignMode::Unsigned, 8 }, { VectorShr, SIMDSignMode::Signed, 56 } },
+        { { VectorShr, SIMDSignMode::Signed, 56 }, { VectorShl, SIMDSignMode::Unsigned, 8 } },
+        { { VectorShl, SIMDSignMode::Unsigned, 200 }, { VectorShl, SIMDSignMode::Unsigned, 8 } },
+        { { VectorShl, SIMDSignMode::Unsigned, 72 }, { VectorShr, SIMDSignMode::Unsigned, 56 } },
+        { { VectorShl, SIMDSignMode::Unsigned, 8 }, { VectorShr, SIMDSignMode::Unsigned, 120 } },
+    };
+
+    for (const auto& testCase : testCases) {
+        Procedure proc;
+        BasicBlock* root = proc.addBlock();
+        auto arguments = cCallArgumentValues<void*>(proc, root);
+        Value* address = arguments[0];
+
+        Value* a = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address);
+        Value* b = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
+        Value* xorResult = root->appendNew<SIMDValue>(proc, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, a, b);
+
+        auto emitShift = [&](Shift shift) {
+            Value* amount = root->appendNew<Const32Value>(proc, Origin(), shift.amount);
+            return root->appendNew<SIMDValue>(proc, Origin(), shift.opcode, B3::V128, SIMDLane::i64x2, shift.signMode, xorResult, amount);
+        };
+        Value* left = emitShift(testCase.left);
+        Value* right = emitShift(testCase.right);
+        Value* orResult = root->appendNew<SIMDValue>(proc, Origin(), VectorOr, B3::V128, SIMDLane::v128, SIMDSignMode::None, left, right);
+
+        root->appendNew<MemoryValue>(proc, Store, Origin(), orResult, address, static_cast<int32_t>(2 * sizeof(v128_t)));
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
+
+        auto code = compileProc(proc);
+
+        alignas(16) v128_t vectors[3];
+        vectors[0].u64x2[0] = 0x0123456789ABCDEFULL;
+        vectors[0].u64x2[1] = 0x7EDCBA9876543210ULL;
+        vectors[1].u64x2[0] = 0x8000000000000001ULL;
+        vectors[1].u64x2[1] = 0x8000000000000001ULL;
+
+        invoke<void>(*code, vectors);
+
+        for (unsigned lane = 0; lane < 2; ++lane) {
+            uint64_t x = vectors[0].u64x2[lane] ^ vectors[1].u64x2[lane];
+            CHECK_EQ(vectors[2].u64x2[lane], apply(testCase.left, x) | apply(testCase.right, x));
+        }
+    }
+}
+
+// Test dot(v, splat(1)) -> extadd_pairwise strength reduction.
 // i32x4.dot_i16x8_s(v, {1,1,...}) = i32x4.extadd_pairwise_i16x8_s(v)
 void testVectorDotProductSplatOne()
 {
@@ -3686,7 +4288,8 @@ void testVectorDotProductSplatOne()
     // dot_i16x8_s(input, splat(1)) should become extadd_pairwise
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorDotProduct, B3::V128, SIMDLane::i32x4, SIMDSignMode::Signed, input, ones);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -3714,7 +4317,8 @@ void testVectorDotProductSplatOne()
         Value* onesVal = root2->appendNew<Const128Value>(proc2, Origin(), splatOne);
         Value* res = root2->appendNew<SIMDValue>(proc2, Origin(), VectorDotProduct, B3::V128, SIMDLane::i32x4, SIMDSignMode::Signed, onesVal, inp);
         root2->appendNew<MemoryValue>(proc2, Store, Origin(), res, addr, static_cast<int32_t>(sizeof(v128_t)));
-        root2->appendNewControlValue(proc2, Return, Origin());
+        root2->clearSuccessors();
+        root2->appendNew<Value>(proc2, Return, Origin());
 
         auto code2 = compileProc(proc2);
         invoke<void>(*code2, vectors);
@@ -3725,7 +4329,311 @@ void testVectorDotProductSplatOne()
     }
 }
 
-// Test EOR3 (3-way XOR) pattern matching: VectorXor(VectorXor(a, b), c) → EOR3(a, b, c)
+void testVectorReplaceLaneOfZeroWithLoad()
+{
+    auto test = [&](SIMDLane lane, B3::Type loadType) {
+        alignas(16) v128_t vectors[2];
+        Procedure proc;
+        BasicBlock* root = proc.addBlock();
+        auto arguments = cCallArgumentValues<void*>(proc, root);
+        Value* address = arguments[0];
+        Value* scalar = root->appendNew<MemoryValue>(proc, Load, loadType, Origin(), address);
+        Value* zero = root->appendNew<Const128Value>(proc, Origin(), vectorAllZeros());
+        Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorReplaceLane, B3::V128, lane, SIMDSignMode::None, static_cast<uint8_t>(0), zero, scalar);
+        root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(sizeof(v128_t)));
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
+
+        auto code = compileProc(proc);
+        for (auto& operand : v128Operands()) {
+            vectors[0] = operand.value;
+            vectors[1] = v128_t { std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max() };
+            invoke<void>(*code, vectors);
+            v128_t expected { };
+            if (lane == SIMDLane::f32x4)
+                expected.u32x4[0] = operand.value.u32x4[0];
+            else
+                expected.u64x2[0] = operand.value.u64x2[0];
+            CHECK(bitEquals(vectors[1], expected));
+        }
+    };
+
+    test(SIMDLane::f32x4, B3::Float);
+    test(SIMDLane::f64x2, B3::Double);
+}
+
+static v128_t dotProductI16x8(v128_t a, v128_t b)
+{
+    v128_t result { };
+    for (unsigned i = 0; i < 4; ++i) {
+        int32_t low = static_cast<int32_t>(static_cast<int16_t>(a.u16x8[2 * i])) * static_cast<int16_t>(b.u16x8[2 * i]);
+        int32_t high = static_cast<int32_t>(static_cast<int16_t>(a.u16x8[2 * i + 1])) * static_cast<int16_t>(b.u16x8[2 * i + 1]);
+        result.u32x4[i] = static_cast<uint32_t>(low) + static_cast<uint32_t>(high);
+    }
+    return result;
+}
+
+static v128_t extendedMultiplyI16x8(v128_t a, v128_t b, B3::Opcode half, SIMDSignMode signMode)
+{
+    v128_t result { };
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned lane = half == VectorMulHigh ? i + 4 : i;
+        if (signMode == SIMDSignMode::Signed)
+            result.u32x4[i] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(a.u16x8[lane])) * static_cast<int16_t>(b.u16x8[lane]));
+        else
+            result.u32x4[i] = static_cast<uint32_t>(a.u16x8[lane]) * static_cast<uint32_t>(b.u16x8[lane]);
+    }
+    return result;
+}
+
+static v128_t addI32x4(v128_t a, v128_t b)
+{
+    v128_t result { };
+    for (unsigned i = 0; i < 4; ++i)
+        result.u32x4[i] = a.u32x4[i] + b.u32x4[i];
+    return result;
+}
+
+static v128_t splatI16x8(uint16_t value)
+{
+    v128_t result { };
+    for (unsigned i = 0; i < 8; ++i)
+        result.u16x8[i] = value;
+    return result;
+}
+
+void testVectorDotProductSum()
+{
+    constexpr unsigned numberOfInputs = 10;
+    using Inputs = std::array<v128_t, numberOfInputs>;
+
+    struct ExpectedCounts {
+        unsigned smull;
+        unsigned smull2;
+        unsigned smlal;
+        unsigned smlal2;
+        unsigned addp;
+    };
+
+    // Each builder appends to `block`, and may move it to a new block before returning the result.
+    auto test = [&](auto buildTree, auto computeExpected, ExpectedCounts counts) {
+        alignas(16) v128_t vectors[numberOfInputs + 1];
+        Procedure proc;
+        // Without this, Air spills V128 tmps to 8-byte slots.
+        proc.setUsesSIMD();
+        BasicBlock* block = proc.addBlock();
+        auto arguments = cCallArgumentValues<void*>(proc, block);
+        Value* address = arguments[0];
+        std::array<Value*, numberOfInputs> inputs;
+        for (unsigned i = 0; i < numberOfInputs; ++i)
+            inputs[i] = block->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(i * sizeof(v128_t)));
+        auto dot = [&](unsigned a, unsigned b) -> Value* {
+            return block->appendNew<SIMDValue>(proc, Origin(), VectorDotProduct, B3::V128, SIMDLane::i32x4, SIMDSignMode::Signed, inputs[a], inputs[b]);
+        };
+        auto add = [&](Value* a, Value* b) -> Value* {
+            return block->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, SIMDLane::i32x4, SIMDSignMode::None, a, b);
+        };
+        auto multiply = [&](B3::Opcode half, SIMDSignMode signMode, unsigned a, unsigned b) -> Value* {
+            return block->appendNew<SIMDValue>(proc, Origin(), half, B3::V128, SIMDLane::i32x4, signMode, inputs[a], inputs[b]);
+        };
+        Value* result = buildTree(proc, block, address, inputs, dot, add, multiply);
+        block->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(numberOfInputs * sizeof(v128_t)));
+        block->appendNew<Value>(proc, Return, Origin());
+
+        auto code = compileProc(proc);
+        if (isARM64()) {
+            checkInstructionCount(*code, "smull", counts.smull);
+            checkInstructionCount(*code, "smull2", counts.smull2);
+            checkInstructionCount(*code, "smlal", counts.smlal);
+            checkInstructionCount(*code, "smlal2", counts.smlal2);
+            checkInstructionCount(*code, "addp", counts.addp);
+        }
+
+        auto run = [&](const Inputs& values) {
+            for (unsigned i = 0; i < numberOfInputs; ++i)
+                vectors[i] = values[i];
+            vectors[numberOfInputs] = v128_t { };
+            invoke<void>(*code, vectors);
+            CHECK(bitEquals(vectors[numberOfInputs], computeExpected(values)));
+        };
+
+        auto operands = v128Operands();
+        for (unsigned seed = 0; seed < operands.size(); ++seed) {
+            Inputs values;
+            for (unsigned i = 0; i < numberOfInputs; ++i)
+                values[i] = operands[(seed + i * 3) % operands.size()].value;
+            run(values);
+        }
+
+        // Each product of INT16_MIN with itself is 2^30, so lane sums wrap around in i32.
+        Inputs minimums;
+        minimums.fill(splatI16x8(0x8000));
+        run(minimums);
+        Inputs mixed;
+        for (unsigned i = 0; i < numberOfInputs; ++i)
+            mixed[i] = splatI16x8(i % 2 ? 0x7fff : 0x8000);
+        run(mixed);
+    };
+
+    // A dot product is SMULL + SMULL2 + ADDP on its own. Fused, the first one is SMULL + SMULL2, each
+    // further one is SMLAL + SMLAL2, and the sum is paired once with ADDP.
+
+    // ((((acc + dot) + dot) + dot) + dot), the shape of an unrolled quantized matmul loop.
+    test([](Procedure&, BasicBlock*&, Value*, auto& in, auto dot, auto add, auto) {
+        return add(add(add(add(in[0], dot(1, 2)), dot(3, 4)), dot(5, 6)), dot(7, 8));
+    }, [](const Inputs& v) {
+        v128_t sum = v[0];
+        sum = addI32x4(sum, dotProductI16x8(v[1], v[2]));
+        sum = addI32x4(sum, dotProductI16x8(v[3], v[4]));
+        sum = addI32x4(sum, dotProductI16x8(v[5], v[6]));
+        return addI32x4(sum, dotProductI16x8(v[7], v[8]));
+    }, { 1, 1, 3, 3, 1 });
+
+    // Dot products alone, with no other addend.
+    test([](Procedure&, BasicBlock*&, Value*, auto&, auto dot, auto add, auto) {
+        return add(dot(1, 2), dot(3, 4));
+    }, [](const Inputs& v) {
+        return addI32x4(dotProductI16x8(v[1], v[2]), dotProductI16x8(v[3], v[4]));
+    }, { 1, 1, 1, 1, 1 });
+
+    // Several non-dot-product addends spread through the tree.
+    test([](Procedure&, BasicBlock*&, Value*, auto& in, auto dot, auto add, auto) {
+        return add(add(in[0], dot(1, 2)), add(dot(3, 4), add(in[9], dot(5, 5))));
+    }, [](const Inputs& v) {
+        v128_t sum = addI32x4(v[0], dotProductI16x8(v[1], v[2]));
+        sum = addI32x4(sum, dotProductI16x8(v[3], v[4]));
+        sum = addI32x4(sum, v[9]);
+        return addI32x4(sum, dotProductI16x8(v[5], v[5]));
+    }, { 1, 1, 2, 2, 1 });
+
+    // A subtree with no dot products is left as it is.
+    test([](Procedure&, BasicBlock*&, Value*, auto& in, auto dot, auto add, auto) {
+        return add(add(dot(1, 2), dot(3, 4)), add(add(in[0], in[5]), add(in[6], in[9])));
+    }, [](const Inputs& v) {
+        v128_t sum = addI32x4(dotProductI16x8(v[1], v[2]), dotProductI16x8(v[3], v[4]));
+        return addI32x4(sum, addI32x4(addI32x4(v[0], v[5]), addI32x4(v[6], v[9])));
+    }, { 1, 1, 1, 1, 1 });
+
+    // A dot product with more than one use cannot be folded into the sum.
+    test([](Procedure&, BasicBlock*&, Value*, auto& in, auto dot, auto add, auto) {
+        Value* shared = dot(1, 2);
+        return add(add(add(add(in[0], shared), dot(3, 4)), dot(5, 6)), shared);
+    }, [](const Inputs& v) {
+        v128_t shared = dotProductI16x8(v[1], v[2]);
+        v128_t sum = addI32x4(addI32x4(v[0], shared), dotProductI16x8(v[3], v[4]));
+        sum = addI32x4(sum, dotProductI16x8(v[5], v[6]));
+        return addI32x4(sum, shared);
+    }, { 2, 2, 1, 1, 2 });
+
+    // An intermediate sum with another use stays materialized, and fuses its own dot products.
+    test([](Procedure&, BasicBlock*&, Value*, auto&, auto dot, auto add, auto) {
+        Value* partial = add(dot(1, 2), dot(3, 4));
+        return add(add(add(partial, dot(5, 6)), dot(7, 8)), partial);
+    }, [](const Inputs& v) {
+        v128_t partial = addI32x4(dotProductI16x8(v[1], v[2]), dotProductI16x8(v[3], v[4]));
+        v128_t sum = addI32x4(addI32x4(partial, dotProductI16x8(v[5], v[6])), dotProductI16x8(v[7], v[8]));
+        return addI32x4(sum, partial);
+    }, { 2, 2, 2, 2, 2 });
+
+    // Widening multiplies next to the dot products are accumulated onto the paired sum.
+    test([](Procedure&, BasicBlock*&, Value*, auto& in, auto dot, auto add, auto multiply) {
+        Value* dots = add(add(in[0], dot(1, 2)), dot(3, 4));
+        Value* multiplies = add(multiply(VectorMulLow, SIMDSignMode::Signed, 5, 6), multiply(VectorMulHigh, SIMDSignMode::Signed, 5, 6));
+        return add(dots, add(multiplies, multiply(VectorMulHigh, SIMDSignMode::Unsigned, 7, 9)));
+    }, [](const Inputs& v) {
+        v128_t sum = addI32x4(addI32x4(v[0], dotProductI16x8(v[1], v[2])), dotProductI16x8(v[3], v[4]));
+        sum = addI32x4(sum, extendedMultiplyI16x8(v[5], v[6], VectorMulLow, SIMDSignMode::Signed));
+        sum = addI32x4(sum, extendedMultiplyI16x8(v[5], v[6], VectorMulHigh, SIMDSignMode::Signed));
+        return addI32x4(sum, extendedMultiplyI16x8(v[7], v[9], VectorMulHigh, SIMDSignMode::Unsigned));
+    }, { 1, 1, 2, 2, 1 });
+
+    // With no other addend, the widening multiplies accumulate into the result itself.
+    test([](Procedure&, BasicBlock*&, Value*, auto&, auto dot, auto add, auto multiply) {
+        return add(add(dot(1, 2), dot(3, 4)), multiply(VectorMulLow, SIMDSignMode::Signed, 5, 6));
+    }, [](const Inputs& v) {
+        v128_t sum = addI32x4(dotProductI16x8(v[1], v[2]), dotProductI16x8(v[3], v[4]));
+        return addI32x4(sum, extendedMultiplyI16x8(v[5], v[6], VectorMulLow, SIMDSignMode::Signed));
+    }, { 1, 1, 2, 1, 1 });
+
+    // At most six dot products are fused, and the rest are computed on their own.
+    static constexpr std::array<std::pair<unsigned, unsigned>, 10> distinctPairs { {
+        { 1, 2 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 1 }, { 2, 3 }, { 4, 5 }, { 6, 7 }, { 8, 9 }, { 1, 3 },
+    } };
+    test([](Procedure&, BasicBlock*&, Value*, auto& in, auto dot, auto add, auto) {
+        Value* sum = in[0];
+        for (auto [a, b] : distinctPairs)
+            sum = add(sum, dot(a, b));
+        return sum;
+    }, [](const Inputs& v) {
+        v128_t sum = v[0];
+        for (auto [a, b] : distinctPairs)
+            sum = addI32x4(sum, dotProductI16x8(v[a], v[b]));
+        return sum;
+    }, { 5, 5, 5, 5, 5 });
+
+    // A dot product computed in a dominating block already has a register and stays out of the fusion.
+    test([](Procedure& proc, BasicBlock*& block, Value* address, auto& in, auto dot, auto add, auto) {
+        Value* early = dot(1, 2);
+        BasicBlock* next = proc.addBlock();
+        BasicBlock* unreached = proc.addBlock();
+        unreached->appendNew<Value>(proc, Return, Origin());
+        block->appendNew<Value>(proc, Branch, Origin(), address);
+        block->setSuccessors(FrequentedBlock(next), FrequentedBlock(unreached));
+        block = next;
+        return add(add(add(in[0], early), dot(3, 4)), dot(5, 6));
+    }, [](const Inputs& v) {
+        v128_t sum = addI32x4(v[0], dotProductI16x8(v[1], v[2]));
+        sum = addI32x4(sum, dotProductI16x8(v[3], v[4]));
+        return addI32x4(sum, dotProductI16x8(v[5], v[6]));
+    }, { 2, 2, 1, 1, 2 });
+
+    // A loop-carried accumulator. The dot products read the loop counter so they cannot be hoisted out.
+    static constexpr unsigned iterations = 2;
+    test([](Procedure& proc, BasicBlock*& block, Value* address, auto& in, auto, auto add, auto) {
+        BasicBlock* loop = proc.addBlock();
+        BasicBlock* exit = proc.addBlock();
+        UpsilonValue* initialAccumulator = block->appendNew<UpsilonValue>(proc, Origin(), in[0]);
+        UpsilonValue* initialCounter = block->appendNew<UpsilonValue>(proc, Origin(), block->appendNew<Const32Value>(proc, Origin(), 0));
+        block->appendNew<Value>(proc, Jump, Origin());
+        block->setSuccessors(FrequentedBlock(loop));
+
+        block = loop;
+        Value* accumulator = loop->appendNew<Value>(proc, Phi, B3::V128, Origin());
+        Value* counter = loop->appendNew<Value>(proc, Phi, Int32, Origin());
+        initialAccumulator->setPhi(accumulator);
+        initialCounter->setPhi(counter);
+        Value* base = loop->appendNew<Value>(proc, B3::Add, Origin(), address,
+            loop->appendNew<Value>(proc, Mul, Origin(),
+                loop->appendNew<Value>(proc, ZExt32, Origin(), counter),
+                loop->appendNew<Const64Value>(proc, Origin(), sizeof(v128_t))));
+        auto dot = [&](unsigned a, unsigned b) -> Value* {
+            Value* left = loop->appendNew<MemoryValue>(proc, Load, V128, Origin(), base, static_cast<int32_t>(a * sizeof(v128_t)));
+            Value* right = loop->appendNew<MemoryValue>(proc, Load, V128, Origin(), base, static_cast<int32_t>(b * sizeof(v128_t)));
+            return loop->appendNew<SIMDValue>(proc, Origin(), VectorDotProduct, B3::V128, SIMDLane::i32x4, SIMDSignMode::Signed, left, right);
+        };
+        Value* sum = add(add(add(add(accumulator, dot(1, 2)), dot(3, 4)), dot(5, 6)), dot(7, 8));
+        Value* nextCounter = loop->appendNew<Value>(proc, B3::Add, Origin(), counter, loop->appendNew<Const32Value>(proc, Origin(), 1));
+        loop->appendNew<UpsilonValue>(proc, Origin(), sum, accumulator);
+        loop->appendNew<UpsilonValue>(proc, Origin(), nextCounter, counter);
+        loop->appendNew<Value>(proc, Branch, Origin(),
+            loop->appendNew<Value>(proc, LessThan, Origin(), nextCounter, loop->appendNew<Const32Value>(proc, Origin(), iterations)));
+        loop->setSuccessors(FrequentedBlock(loop), FrequentedBlock(exit));
+
+        block = exit;
+        return sum;
+    }, [](const Inputs& v) {
+        v128_t sum = v[0];
+        for (unsigned i = 0; i < iterations; ++i) {
+            sum = addI32x4(sum, dotProductI16x8(v[i + 1], v[i + 2]));
+            sum = addI32x4(sum, dotProductI16x8(v[i + 3], v[i + 4]));
+            sum = addI32x4(sum, dotProductI16x8(v[i + 5], v[i + 6]));
+            sum = addI32x4(sum, dotProductI16x8(v[i + 7], v[i + 8]));
+        }
+        return sum;
+    }, { 1, 1, 3, 3, 1 });
+}
+
+// Test EOR3 (3-way XOR) pattern matching: VectorXor(VectorXor(a, b), c) -> EOR3(a, b, c)
 void testVectorXor3()
 {
     if constexpr (!isARM64())
@@ -3746,7 +4654,8 @@ void testVectorXor3()
     Value* xorAB = root->appendNew<SIMDValue>(proc, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, a, b);
     Value* xorABC = root->appendNew<SIMDValue>(proc, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, xorAB, c);
     root->appendNew<MemoryValue>(proc, Store, Origin(), xorABC, address, static_cast<int32_t>(3 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -3773,7 +4682,8 @@ void testVectorXor3()
         Value* xorAB2 = root2->appendNew<SIMDValue>(proc2, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, va, vb);
         Value* result = root2->appendNew<SIMDValue>(proc2, Origin(), VectorXor, B3::V128, SIMDLane::v128, SIMDSignMode::None, vc, xorAB2);
         root2->appendNew<MemoryValue>(proc2, Store, Origin(), result, addr, static_cast<int32_t>(3 * sizeof(v128_t)));
-        root2->appendNewControlValue(proc2, Return, Origin());
+        root2->clearSuccessors();
+        root2->appendNew<Value>(proc2, Return, Origin());
 
         auto code2 = compileProc(proc2);
         invoke<void>(*code2, vectors);
@@ -3795,7 +4705,8 @@ void testVectorUnzipEven()
     Value* b = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorUnzipEven, B3::V128, SIMDLane::i32x4, SIMDSignMode::None, a, b);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     vectors[0].u32x4[0] = 0x11; vectors[0].u32x4[1] = 0x22; vectors[0].u32x4[2] = 0x33; vectors[0].u32x4[3] = 0x44;
@@ -3820,7 +4731,8 @@ void testVectorUnzipOdd()
     Value* b = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorUnzipOdd, B3::V128, SIMDLane::i32x4, SIMDSignMode::None, a, b);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     vectors[0].u32x4[0] = 0x11; vectors[0].u32x4[1] = 0x22; vectors[0].u32x4[2] = 0x33; vectors[0].u32x4[3] = 0x44;
@@ -3845,7 +4757,8 @@ void testVectorZipLower()
     Value* b = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorZipLower, B3::V128, SIMDLane::i32x4, SIMDSignMode::None, a, b);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     vectors[0].u32x4[0] = 0x11; vectors[0].u32x4[1] = 0x22; vectors[0].u32x4[2] = 0x33; vectors[0].u32x4[3] = 0x44;
@@ -3870,7 +4783,8 @@ void testVectorZipHigher()
     Value* b = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorZipHigher, B3::V128, SIMDLane::i32x4, SIMDSignMode::None, a, b);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     vectors[0].u32x4[0] = 0x11; vectors[0].u32x4[1] = 0x22; vectors[0].u32x4[2] = 0x33; vectors[0].u32x4[3] = 0x44;
@@ -3895,7 +4809,8 @@ void testVectorTransposeEven()
     Value* b = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorTransposeEven, B3::V128, SIMDLane::i32x4, SIMDSignMode::None, a, b);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     vectors[0].u32x4[0] = 0x11; vectors[0].u32x4[1] = 0x22; vectors[0].u32x4[2] = 0x33; vectors[0].u32x4[3] = 0x44;
@@ -3919,7 +4834,8 @@ void testVectorTransposeOdd()
     Value* b = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorTransposeOdd, B3::V128, SIMDLane::i32x4, SIMDSignMode::None, a, b);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     vectors[0].u32x4[0] = 0x11; vectors[0].u32x4[1] = 0x22; vectors[0].u32x4[2] = 0x33; vectors[0].u32x4[3] = 0x44;
@@ -3943,7 +4859,8 @@ void testVectorReverse()
     Value* input = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address);
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorReverse, B3::V128, SIMDLane::i32x4, SIMDSignMode::None, static_cast<uint8_t>(8), input);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     vectors[0].u32x4[0] = 0xAA; vectors[0].u32x4[1] = 0xBB; vectors[0].u32x4[2] = 0xCC; vectors[0].u32x4[3] = 0xDD;
@@ -3969,7 +4886,8 @@ void testVectorShlByOne()
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorShl, B3::V128, SIMDLane::i64x2, SIMDSignMode::Unsigned, input, shiftAmount);
 
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -4002,7 +4920,8 @@ static void testVectorShlImmediateForLane(SIMDLane lane, unsigned shift, T input
     Value* shiftAmount = root->appendNew<Const32Value>(proc, Origin(), shift);
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorShl, B3::V128, lane, SIMDSignMode::Unsigned, input, shiftAmount);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -4167,7 +5086,8 @@ void testVectorMulAddLowSimple()
         Value* mul = root->appendNew<SIMDValue>(proc, Origin(), VectorMulLow, B3::V128, lane, signMode, x, y);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, lane, SIMDSignMode::None, acc, mul);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(3 * sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         for (auto& accOp : v128Operands()) {
@@ -4214,7 +5134,8 @@ void testVectorMulAddLowDoubled()
         Value* doubled = root->appendNew<SIMDValue>(proc, Origin(), VectorShl, B3::V128, lane, SIMDSignMode::None, mul, one);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, lane, SIMDSignMode::None, acc, doubled);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(3 * sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         for (auto& accOp : v128Operands()) {
@@ -4264,7 +5185,8 @@ void testVectorMulAddLowTwoMuls()
         Value* sumOfMuls = root->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, lane, SIMDSignMode::None, mul1, mul2);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, lane, SIMDSignMode::None, acc, sumOfMuls);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(5 * sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         auto operands = v128Operands();
@@ -4330,7 +5252,8 @@ void testVectorMulAddLowBlaMka()
     Value* xPlusY = root->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, SIMDLane::i64x2, SIMDSignMode::None, x, y);
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, SIMDLane::i64x2, SIMDSignMode::None, xPlusY, doubled);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     auto blamka = [](uint64_t xv, uint64_t yv) {
@@ -4376,7 +5299,8 @@ void testVectorMulAddHighSimple()
         Value* mul = root->appendNew<SIMDValue>(proc, Origin(), VectorMulHigh, B3::V128, lane, signMode, x, y);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, lane, SIMDSignMode::None, acc, mul);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(3 * sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         for (auto& accOp : v128Operands()) {
@@ -4423,7 +5347,8 @@ void testVectorMulAddHighDoubled()
         Value* doubled = root->appendNew<SIMDValue>(proc, Origin(), VectorShl, B3::V128, lane, SIMDSignMode::None, mul, one);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, lane, SIMDSignMode::None, acc, doubled);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(3 * sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         for (auto& accOp : v128Operands()) {
@@ -4472,7 +5397,8 @@ void testVectorMulAddHighTwoMuls()
         Value* sumOfMuls = root->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, lane, SIMDSignMode::None, mul1, mul2);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, lane, SIMDSignMode::None, acc, sumOfMuls);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(5 * sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         auto operands = v128Operands();
@@ -4527,7 +5453,8 @@ void testVectorMulAddMixedLowHigh()
             : root->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, lane, SIMDSignMode::None, mulLow, mulHigh);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorAdd, B3::V128, lane, SIMDSignMode::None, acc, sumOfMuls);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(3 * sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         for (auto& accOp : v128Operands()) {
@@ -4572,7 +5499,8 @@ static void testVectorShrImmediateForLane(SIMDLane lane, SIMDSignMode signMode, 
     Value* shiftAmount = root->appendNew<Const32Value>(proc, Origin(), shift);
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorShr, B3::V128, lane, signMode, input, shiftAmount);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -4636,6 +5564,58 @@ void testVectorShrImmediate()
     testVectorShrImmediateForLane<uint64_t, int64_t>(SIMDLane::i64x2, SIMDSignMode::Signed, 32, 0xFFFFFFFF00000000ull);
     testVectorShrImmediateForLane<uint64_t, int64_t>(SIMDLane::i64x2, SIMDSignMode::Signed, 63, 0x8000000000000000ull);
 }
+
+// Verifies the B3ReduceStrength peephole that rewrites VectorZip{Lower,Higher}(x, zeroConstant)
+// into an unsigned VectorExtend{Low,High}(x): zip-with-zero interleaves each narrow lane with a
+// zero lane, which is exactly a zero-extension (uxtl / uxtl2). NarrowT/WideT are the source and
+// destination lane element types.
+template<typename NarrowT, typename WideT>
+static void testVectorZipZeroExtendForLane(SIMDLane narrowLane, bool high)
+{
+    if constexpr (!isARM64())
+        return;
+
+    alignas(16) v128_t vectors[2];
+    Procedure proc;
+    BasicBlock* root = proc.addBlock();
+    auto arguments = cCallArgumentValues<void*>(proc, root);
+    Value* address = arguments[0];
+    Value* input = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address);
+    Value* zero = root->appendNew<Const128Value>(proc, Origin(), vectorAllZeros());
+    B3::Opcode zipOp = high ? VectorZipHigher : VectorZipLower;
+    Value* result = root->appendNew<SIMDValue>(proc, Origin(), zipOp, B3::V128, narrowLane, SIMDSignMode::None, input, zero);
+    root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(sizeof(v128_t)));
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
+
+    auto code = compileProc(proc);
+
+    constexpr unsigned narrowLanes = sizeof(v128_t) / sizeof(NarrowT);
+    constexpr unsigned wideLanes = sizeof(v128_t) / sizeof(WideT);
+    for (unsigned i = 0; i < narrowLanes; ++i)
+        reinterpret_cast<NarrowT*>(&vectors[0])[i] = static_cast<NarrowT>(0x80 + i * 0x11);
+    invoke<void>(*code, vectors);
+
+    // Lower zips the low half of the input; higher zips the high half.
+    unsigned base = high ? wideLanes : 0;
+    for (unsigned i = 0; i < wideLanes; ++i) {
+        WideT expected = static_cast<WideT>(reinterpret_cast<NarrowT*>(&vectors[0])[base + i]);
+        CHECK(reinterpret_cast<WideT*>(&vectors[1])[i] == expected);
+    }
+}
+
+void testVectorZipWithZeroIsZeroExtend()
+{
+    if constexpr (!isARM64())
+        return;
+
+    for (bool high : { false, true }) {
+        testVectorZipZeroExtendForLane<uint8_t, uint16_t>(SIMDLane::i8x16, high);
+        testVectorZipZeroExtendForLane<uint16_t, uint32_t>(SIMDLane::i16x8, high);
+        testVectorZipZeroExtendForLane<uint32_t, uint64_t>(SIMDLane::i32x4, high);
+    }
+}
+
 // Helper: build a 3-child (binary) VectorSwizzle with the given byte pattern, verify result.
 static void testBinarySwizzlePattern(const char*, const uint8_t pattern[16], v128_t inputA, v128_t inputB, v128_t expected)
 {
@@ -4653,7 +5633,8 @@ static void testBinarySwizzlePattern(const char*, const uint8_t pattern[16], v12
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorSwizzle, B3::V128, SIMDLane::i8x16, SIMDSignMode::None, a, b, patternConst);
 
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -4680,7 +5661,8 @@ static void testUnarySwizzlePattern(const char*, const uint8_t pattern[16], v128
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorSwizzle, B3::V128, SIMDLane::i8x16, SIMDSignMode::None, inputVal, patternConst);
 
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -4711,7 +5693,8 @@ void testVectorSwizzleToUnzipEven()
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorSwizzle, B3::V128, SIMDLane::i8x16, SIMDSignMode::None, input, patternConst);
 
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -4744,7 +5727,8 @@ void testVectorSwizzleBinaryToUnzipOdd()
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorSwizzle, B3::V128, SIMDLane::i8x16, SIMDSignMode::None, a, b, patternConst);
 
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
 
@@ -4772,7 +5756,8 @@ void testVectorExtractPair()
         Value* b = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorExtractPair, B3::V128, SIMDLane::i8x16, SIMDSignMode::None, static_cast<uint8_t>(4), a, b);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         for (unsigned i = 0; i < 16; ++i) vectors[0].u8x16[i] = i;
@@ -4796,7 +5781,8 @@ void testVectorExtractPair()
         Value* b = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address, static_cast<int32_t>(sizeof(v128_t)));
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorExtractPair, B3::V128, SIMDLane::i8x16, SIMDSignMode::None, static_cast<uint8_t>(8), a, b);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         for (unsigned i = 0; i < 16; ++i) vectors[0].u8x16[i] = i;
@@ -5246,7 +6232,8 @@ void testVectorCanonicalSameInputFolding()
         Value* v = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address);
         Value* result = root->appendNew<SIMDValue>(proc, Origin(), op, B3::V128, lane, SIMDSignMode::None, v, v);
         root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
         vectors[0].u64x2[0] = lo;
@@ -5367,7 +6354,8 @@ void testVectorSwizzleComposition()
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorSwizzle, B3::V128, SIMDLane::i8x16, SIMDSignMode::None, b, innerResult, outerPatConst);
 
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     for (unsigned i = 0; i < 16; ++i) vectors[0].u8x16[i] = i;       // a
@@ -5412,7 +6400,8 @@ void testVectorSwizzleUnaryComposition()
     Value* outer = root->appendNew<SIMDValue>(proc, Origin(), VectorSwizzle, B3::V128, SIMDLane::i8x16, SIMDSignMode::None, inner, rotate4Const2);
 
     root->appendNew<MemoryValue>(proc, Store, Origin(), outer, address, static_cast<int32_t>(sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     for (unsigned i = 0; i < 16; ++i) vectors[0].u8x16[i] = i;
@@ -5466,7 +6455,8 @@ void testVectorSwizzleCompositionMultiUse()
 
     root->appendNew<MemoryValue>(proc, Store, Origin(), outer1, address, static_cast<int32_t>(2 * sizeof(v128_t)));
     root->appendNew<MemoryValue>(proc, Store, Origin(), outer2, address, static_cast<int32_t>(3 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     for (unsigned i = 0; i < 16; ++i) vectors[0].u8x16[i] = i;        // src
@@ -5543,7 +6533,8 @@ void testVectorSwizzleCompositionRightImmOuter()
     Value* outer = root->appendNew<SIMDValue>(proc, Origin(), VectorSwizzle, B3::V128, SIMDLane::i8x16, SIMDSignMode::None, inner, outerPatConst);
 
     root->appendNew<MemoryValue>(proc, Store, Origin(), outer, address, static_cast<int32_t>(sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     for (unsigned i = 0; i < 16; ++i)
@@ -5593,7 +6584,8 @@ static void runBinarySwizzleAndCheck(v128_t pattern, v128_t aIn, v128_t bIn)
     Value* patternConst = root->appendNew<Const128Value>(proc, Origin(), pattern);
     Value* result = root->appendNew<SIMDValue>(proc, Origin(), VectorSwizzle, B3::V128, SIMDLane::i8x16, SIMDSignMode::None, a, b, patternConst);
     root->appendNew<MemoryValue>(proc, Store, Origin(), result, address, static_cast<int32_t>(2 * sizeof(v128_t)));
-    root->appendNewControlValue(proc, Return, Origin());
+    root->clearSuccessors();
+    root->appendNew<Value>(proc, Return, Origin());
 
     auto code = compileProc(proc);
     vectors[0] = aIn;
@@ -5614,7 +6606,7 @@ static void runBinarySwizzleAndCheck(v128_t pattern, v128_t aIn, v128_t bIn)
 }
 
 // Pattern reads only from `a` (no OOB). isOnlyOneSideMask must return
-// {child=0, normalized=pattern} and the binary VectorSwizzle must collapse
+// {Left, normalized=pattern} and the binary VectorSwizzle must collapse
 // to a unary VectorSwizzle on `a`. On x64 the lowering is PSHUFB(a, pattern).
 void testVectorSwizzleBinaryOnlyOneSideSide0()
 {
@@ -5652,7 +6644,7 @@ void testVectorSwizzleBinaryOnlyOneSideSide1()
     runBinarySwizzleAndCheck(pattern, a, b);
 }
 
-// Pattern reads from `a` for some bytes and is OOB (≥ 32) for others. Must
+// Pattern reads from `a` for some bytes and is OOB (>= 32) for others. Must
 // collapse to a unary VectorSwizzle on `a` whose pattern has 0xFF in the OOB
 // positions, producing zero bytes there.
 void testVectorSwizzleBinaryOnlyOneSideSide0WithOOB()
@@ -5661,7 +6653,7 @@ void testVectorSwizzleBinaryOnlyOneSideSide0WithOOB()
     for (unsigned i = 0; i < 8; ++i)
         pattern.u8x16[i] = static_cast<uint8_t>(2 * i); // {0, 2, 4, 6, 8, 10, 12, 14} from `a`
     for (unsigned i = 8; i < 16; ++i)
-        pattern.u8x16[i] = 0xFF; // OOB (≥ 32)
+        pattern.u8x16[i] = 0xFF; // OOB (>= 32)
     v128_t a, b;
     for (unsigned i = 0; i < 16; ++i) a.u8x16[i] = static_cast<uint8_t>(0x10 + i);
     for (unsigned i = 0; i < 16; ++i) b.u8x16[i] = static_cast<uint8_t>(0x80 + i);
@@ -5682,7 +6674,7 @@ void testVectorSwizzleBinaryOnlyOneSideSide1WithOOB()
     runBinarySwizzleAndCheck(pattern, a, b);
 }
 
-// All bytes are OOB (≥ 32). isOnlyOneSideMask returns {child=2, all-ones}
+// All bytes are OOB (>= 32). isOnlyOneSideMask returns {AllOutOfBounds, all-ones}
 // and the swizzle must collapse to a constant all-zero vector.
 void testVectorSwizzleBinaryOnlyOneSideAllOOB()
 {
@@ -5733,10 +6725,10 @@ void testVectorSwizzleBinaryOnlyOneSideSide1Scattered()
     runBinarySwizzleAndCheck(pattern, a, b);
 }
 
-// Test VectorShr(VectorZip{Lower,Higher}(x, x), 8) → VectorExtend{Low,High}(x, i16x8, Signed)
+// Test VectorShr(VectorZip{Lower,Higher}(x, x), 8) -> VectorExtend{Low,High}(x, i16x8, Signed)
 void testVectorShrZipToExtend()
 {
-    // Test ExtendLow: VectorShr(VectorZipLower(x, x), 8) → VectorExtendLow(x, i16x8, Signed)
+    // Test ExtendLow: VectorShr(VectorZipLower(x, x), 8) -> VectorExtendLow(x, i16x8, Signed)
     {
         alignas(16) v128_t vectors[2];
         Procedure proc;
@@ -5753,19 +6745,20 @@ void testVectorShrZipToExtend()
         Value* shifted = root->appendNew<SIMDValue>(proc, Origin(), VectorShr, B3::V128, SIMDLane::i16x8, SIMDSignMode::Signed, zipped, shiftAmount);
 
         root->appendNew<MemoryValue>(proc, Store, Origin(), shifted, address, static_cast<int32_t>(sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
 
         // Input i8x16: {-5, 127, -128, 0, 1, -1, 42, -42, 99, 100, 101, 102, 103, 104, 105, 106}
-        vectors[0].u8x16[0] = static_cast<uint8_t>(-5);   // 0xFB → sign-extend to 0xFFFB = -5
-        vectors[0].u8x16[1] = 127;                          // 0x7F → 0x007F = 127
-        vectors[0].u8x16[2] = static_cast<uint8_t>(-128); // 0x80 → 0xFF80 = -128
-        vectors[0].u8x16[3] = 0;                            // 0x00 → 0x0000 = 0
-        vectors[0].u8x16[4] = 1;                            // 0x01 → 0x0001 = 1
-        vectors[0].u8x16[5] = static_cast<uint8_t>(-1);   // 0xFF → 0xFFFF = -1
-        vectors[0].u8x16[6] = 42;                           // 0x2A → 0x002A = 42
-        vectors[0].u8x16[7] = static_cast<uint8_t>(-42);  // 0xD6 → 0xFFD6 = -42
+        vectors[0].u8x16[0] = static_cast<uint8_t>(-5);   // 0xFB -> sign-extend to 0xFFFB = -5
+        vectors[0].u8x16[1] = 127;                          // 0x7F -> 0x007F = 127
+        vectors[0].u8x16[2] = static_cast<uint8_t>(-128); // 0x80 -> 0xFF80 = -128
+        vectors[0].u8x16[3] = 0;                            // 0x00 -> 0x0000 = 0
+        vectors[0].u8x16[4] = 1;                            // 0x01 -> 0x0001 = 1
+        vectors[0].u8x16[5] = static_cast<uint8_t>(-1);   // 0xFF -> 0xFFFF = -1
+        vectors[0].u8x16[6] = 42;                           // 0x2A -> 0x002A = 42
+        vectors[0].u8x16[7] = static_cast<uint8_t>(-42);  // 0xD6 -> 0xFFD6 = -42
         // Upper 8 bytes (not used by ExtendLow, but fill them)
         for (unsigned i = 8; i < 16; ++i)
             vectors[0].u8x16[i] = 99 + (i - 8);
@@ -5783,7 +6776,7 @@ void testVectorShrZipToExtend()
         CHECK(vectors[1].u16x8[7] == static_cast<uint16_t>(-42));
     }
 
-    // Test ExtendHigh: VectorShr(VectorZipHigher(x, x), 8) → VectorExtendHigh(x, i16x8, Signed)
+    // Test ExtendHigh: VectorShr(VectorZipHigher(x, x), 8) -> VectorExtendHigh(x, i16x8, Signed)
     {
         alignas(16) v128_t vectors[2];
         Procedure proc;
@@ -5800,21 +6793,22 @@ void testVectorShrZipToExtend()
         Value* shifted = root->appendNew<SIMDValue>(proc, Origin(), VectorShr, B3::V128, SIMDLane::i16x8, SIMDSignMode::Signed, zipped, shiftAmount);
 
         root->appendNew<MemoryValue>(proc, Store, Origin(), shifted, address, static_cast<int32_t>(sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
 
         // Input: lower 8 bytes don't matter for ExtendHigh, upper 8 bytes are tested
         for (unsigned i = 0; i < 8; ++i)
             vectors[0].u8x16[i] = 0;
-        vectors[0].u8x16[8] = static_cast<uint8_t>(-10);   // 0xF6 → -10
-        vectors[0].u8x16[9] = 50;                            // 0x32 → 50
-        vectors[0].u8x16[10] = static_cast<uint8_t>(-128); // 0x80 → -128
-        vectors[0].u8x16[11] = 127;                          // 0x7F → 127
-        vectors[0].u8x16[12] = 0;                            // 0x00 → 0
-        vectors[0].u8x16[13] = static_cast<uint8_t>(-1);   // 0xFF → -1
-        vectors[0].u8x16[14] = 1;                            // 0x01 → 1
-        vectors[0].u8x16[15] = static_cast<uint8_t>(-100); // 0x9C → -100
+        vectors[0].u8x16[8] = static_cast<uint8_t>(-10);   // 0xF6 -> -10
+        vectors[0].u8x16[9] = 50;                            // 0x32 -> 50
+        vectors[0].u8x16[10] = static_cast<uint8_t>(-128); // 0x80 -> -128
+        vectors[0].u8x16[11] = 127;                          // 0x7F -> 127
+        vectors[0].u8x16[12] = 0;                            // 0x00 -> 0
+        vectors[0].u8x16[13] = static_cast<uint8_t>(-1);   // 0xFF -> -1
+        vectors[0].u8x16[14] = 1;                            // 0x01 -> 1
+        vectors[0].u8x16[15] = static_cast<uint8_t>(-100); // 0x9C -> -100
 
         invoke<void>(*code, vectors);
 
@@ -5850,7 +6844,8 @@ void testVectorShrZipToExtendI32()
         Value* shifted = root->appendNew<SIMDValue>(proc, Origin(), VectorShr, B3::V128, SIMDLane::i32x4, SIMDSignMode::Signed, zipped, shiftAmount);
 
         root->appendNew<MemoryValue>(proc, Store, Origin(), shifted, address, static_cast<int32_t>(sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
 
@@ -5891,7 +6886,8 @@ void testVectorShrZipToExtendI32()
         Value* shifted = root->appendNew<SIMDValue>(proc, Origin(), VectorShr, B3::V128, SIMDLane::i32x4, SIMDSignMode::Signed, zipped, shiftAmount);
 
         root->appendNew<MemoryValue>(proc, Store, Origin(), shifted, address, static_cast<int32_t>(sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
 
@@ -5933,7 +6929,8 @@ void testVectorShrZipToExtendI64()
         Value* shifted = root->appendNew<SIMDValue>(proc, Origin(), VectorShr, B3::V128, SIMDLane::i64x2, SIMDSignMode::Signed, zipped, shiftAmount);
 
         root->appendNew<MemoryValue>(proc, Store, Origin(), shifted, address, static_cast<int32_t>(sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
 
@@ -5968,7 +6965,8 @@ void testVectorShrZipToExtendI64()
         Value* shifted = root->appendNew<SIMDValue>(proc, Origin(), VectorShr, B3::V128, SIMDLane::i64x2, SIMDSignMode::Signed, zipped, shiftAmount);
 
         root->appendNew<MemoryValue>(proc, Store, Origin(), shifted, address, static_cast<int32_t>(sizeof(v128_t)));
-        root->appendNewControlValue(proc, Return, Origin());
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin());
 
         auto code = compileProc(proc);
 
@@ -5983,6 +6981,74 @@ void testVectorShrZipToExtendI64()
         // Result: sign-extended upper 2 i32 values to i64x2
         CHECK(vectors[1].u64x2[0] == static_cast<uint64_t>(static_cast<int64_t>(-2147483648LL)));
         CHECK(vectors[1].u64x2[1] == static_cast<uint64_t>(static_cast<int64_t>(-1)));
+    }
+}
+
+// VectorShr(VectorZip{Lower,Higher}(x, x), shift) is a sign extension only when the zip lane is
+// exactly half the width of the shift lane.
+void testVectorShrZipWithMismatchedLane()
+{
+    auto runOne = [](B3::Opcode zipOp, SIMDLane zipLane, SIMDLane shrLane, int32_t shiftAmount) {
+        alignas(16) v128_t vectors[2];
+        Procedure proc;
+        BasicBlock* root = proc.addBlock();
+        auto arguments = cCallArgumentValues<void*>(proc, root);
+        Value* address = arguments[0];
+        Value* input = root->appendNew<MemoryValue>(proc, Load, V128, Origin(), address);
+        Value* zipped = root->appendNew<SIMDValue>(proc, Origin(), zipOp, B3::V128, zipLane, SIMDSignMode::None, input, input);
+        Value* shifted = root->appendNew<SIMDValue>(proc, Origin(), VectorShr, B3::V128, shrLane, SIMDSignMode::Signed, zipped, root->appendNew<Const32Value>(proc, Origin(), shiftAmount));
+        root->appendNew<MemoryValue>(proc, Store, Origin(), shifted, address, static_cast<int32_t>(sizeof(v128_t)));
+        root->appendNew<Value>(proc, Return, Origin());
+
+        auto code = compileProc(proc);
+
+        for (unsigned i = 0; i < 16; ++i)
+            vectors[0].u8x16[i] = static_cast<uint8_t>(i * 0x37 + 0x91);
+        v128_t source = vectors[0];
+
+        unsigned zipBytes = elementByteSize(zipLane);
+        unsigned halfCount = 16 / zipBytes / 2;
+        unsigned base = zipOp == VectorZipLower ? 0 : halfCount;
+        v128_t zippedExpected;
+        for (unsigned i = 0; i < halfCount; ++i) {
+            for (unsigned j = 0; j < 2; ++j)
+                memcpySpan(std::span { zippedExpected.u8x16 }.subspan((2 * i + j) * zipBytes, zipBytes), std::span { source.u8x16 }.subspan((base + i) * zipBytes, zipBytes));
+        }
+
+        invoke<void>(*code, vectors);
+
+        unsigned shrBytes = elementByteSize(shrLane);
+        for (unsigned lane = 0; lane < 16 / shrBytes; ++lane) {
+            int64_t element = 0;
+            for (unsigned byte = shrBytes; byte--;)
+                element = (element << 8) | zippedExpected.u8x16[lane * shrBytes + byte];
+            unsigned unusedBits = 64 - shrBytes * 8;
+            int64_t expected = (static_cast<int64_t>(static_cast<uint64_t>(element) << unusedBits) >> unusedBits) >> shiftAmount;
+            uint64_t actual = 0;
+            for (unsigned byte = shrBytes; byte--;)
+                actual = (actual << 8) | vectors[1].u8x16[lane * shrBytes + byte];
+            uint64_t mask = shrBytes == 8 ? std::numeric_limits<uint64_t>::max() : (1ULL << (shrBytes * 8)) - 1;
+            CHECK_EQ(actual, static_cast<uint64_t>(expected) & mask);
+        }
+    };
+
+    struct ShrCase {
+        SIMDLane shrLane;
+        int32_t shiftAmount;
+        SIMDLane matchingZipLane;
+    };
+    constexpr ShrCase shrCases[] = {
+        { SIMDLane::i16x8, 8, SIMDLane::i8x16 },
+        { SIMDLane::i32x4, 16, SIMDLane::i16x8 },
+        { SIMDLane::i64x2, 32, SIMDLane::i32x4 },
+    };
+    for (auto shrCase : shrCases) {
+        for (SIMDLane zipLane : { SIMDLane::i8x16, SIMDLane::i16x8, SIMDLane::i32x4 }) {
+            if (zipLane == shrCase.matchingZipLane)
+                continue;
+            for (B3::Opcode zipOp : { VectorZipLower, VectorZipHigher })
+                runOne(zipOp, zipLane, shrCase.shrLane, shrCase.shiftAmount);
+        }
     }
 }
 

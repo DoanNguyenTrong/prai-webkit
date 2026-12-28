@@ -60,7 +60,7 @@ WI.SelectionController = class SelectionController extends WI.Object
 
             let getLevel = (item) => {
                 let level = 0;
-                while (item = item.parent)
+                while ((item = item.parent))
                     level++;
                 return level;
             };
@@ -141,7 +141,7 @@ WI.SelectionController = class SelectionController extends WI.Object
     selectItem(item, extendSelection = false)
     {
         console.assert(item, "Invalid item for selection.");
-        console.assert(!extendSelection || this._allowsMultipleSelection, "Cannot extend selection with multiple selection disabled.");
+        console.assert(!extendSelection || this._allowsMultipleSelection, extendSelection);
 
         if (!this._allowsMultipleSelection)
             extendSelection = false;
@@ -388,7 +388,9 @@ WI.SelectionController = class SelectionController extends WI.Object
         let operation = extendSelection ? WI.SelectionController.Operation.Extend : WI.SelectionController.Operation.Direct;
 
         if (!this._selectedItems.size) {
-            this.selectItem(goingUp ? this._lastSelectableItem(operation) : this._firstSelectableItem(operation));
+            let item = goingUp ? this._lastSelectableItem(operation) : this._firstSelectableItem(operation);
+            if (item)
+                this.selectItem(item);
             return;
         }
 

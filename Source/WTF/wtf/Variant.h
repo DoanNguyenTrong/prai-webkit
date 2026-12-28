@@ -406,6 +406,7 @@ namespace mpark {
 #include <type_traits>
 #include <utility>
 #include <wtf/Assertions.h>
+#include <wtf/SwiftBridging.h>
 
 #define MPARK_RETURN(...) \
   noexcept(noexcept(__VA_ARGS__)) -> decltype(__VA_ARGS__) { return __VA_ARGS__; }
@@ -447,20 +448,10 @@ namespace mpark {
       using remove_cvref_t =
           typename std::remove_cv<remove_reference_t<T>>::type;
 
-      template <typename T>
-      inline constexpr T &&forward(remove_reference_t<T> &t) noexcept {
-        return static_cast<T &&>(t);
-      }
+      using std::forward;
 
       template <typename T>
-      inline constexpr T &&forward(remove_reference_t<T> &&t) noexcept {
-        static_assert(!std::is_lvalue_reference<T>::value,
-                      "can not forward an rvalue as an lvalue");
-        return static_cast<T &&>(t);
-      }
-
-      template <typename T>
-      inline constexpr remove_reference_t<T> &&move(T &&t) noexcept {
+      inline constexpr remove_reference_t<T> &&move(T &&t LIFETIME_BOUND) noexcept {
         return static_cast<remove_reference_t<T> &&>(t);
       }
 
@@ -1521,8 +1512,8 @@ namespace mpark {
       }
 
 // GCC 14 through 16 emit a bogus -Wuninitialized for index_ when these
-// accessors are inlined into HashTable bucket teardown (e.g.
-// HashMap<GenericHashKey<...>, ...>::remove()), even though index_ is set by
+// accessors are inlined into HashTable bucket teardown (e.g. HashMap::remove()
+// on a Variant-holding entry), even though index_ is set by
 // every base constructor. Clang and GCC <= 13 are unaffected.
 IGNORE_GCC_WARNINGS_BEGIN("uninitialized")
       inline constexpr bool valueless_by_exception() const noexcept {
@@ -1566,7 +1557,6 @@ IGNORE_GCC_WARNINGS_END
 
       template <typename Rhs>
       inline static void generic_construct(base &lhs, Rhs &&rhs) {
-        lhs.destroy();
         if (!rhs.valueless_by_exception()) {
           visitation::alt::visit_alt_at(rhs.index_,
               [&lhs](auto &&rhs_alt) {
@@ -1638,9 +1628,9 @@ IGNORE_GCC_WARNINGS_END
         alignas(align_) unsigned char storage_[size_];
       };
 
-      friend inline constexpr base &as_base(base &b) { return b; }
-      friend inline constexpr const base &as_base(const base &b) { return b; }
-      friend inline constexpr base &&as_base(base &&b) { return lib::move(b); }
+      friend inline constexpr base &as_base(base &b LIFETIME_BOUND) { return b; }
+      friend inline constexpr const base &as_base(const base &b LIFETIME_BOUND) { return b; }
+      friend inline constexpr base &&as_base(base &&b LIFETIME_BOUND) { return lib::move(b); }
       friend inline constexpr const base &&as_base(const base &&b) { return lib::move(b); }
 
       data_t data_;
@@ -1731,6 +1721,7 @@ IGNORE_GCC_WARNINGS_END
           if (lhs->move_nothrow() && !rhs->move_nothrow())
             std::swap(lhs, rhs);
           impl_smf tmp(lib::move(*rhs));
+          rhs->destroy();
 #ifdef MPARK_EXCEPTIONS
           try {
             this->generic_construct(*rhs, lib::move(*lhs));
@@ -1742,6 +1733,7 @@ IGNORE_GCC_WARNINGS_END
 #else
           this->generic_construct(*rhs, lib::move(*lhs));
 #endif
+          lhs->destroy();
           this->generic_construct(*lhs, lib::move(tmp));
         }
       }
@@ -1820,7 +1812,7 @@ IGNORE_GCC_WARNINGS_END
     using overload = typename overload_impl<Arg, Ts...>::type;
 
     template <typename Arg, typename... Ts>
-    using best_match = lib::invoke_result_t<overload<Arg, Ts...>, Arg>;
+    using best_match = std::invoke_result_t<overload<Arg, Ts...>, Arg>;
 
     template <typename T>
     struct is_in_place_index : std::false_type {};
@@ -2025,7 +2017,7 @@ IGNORE_GCC_WARNINGS_END
 
     friend struct detail::access::variant;
     friend struct detail::visitation::variant;
-  };
+  } SWIFT_SELF_CONTAINED_IF(Ts) SWIFT_COPYABLE_IF(Ts);
 
   template <std::size_t I, typename... Ts>
   [[nodiscard]] inline constexpr bool holds_alternative(const variant<Ts...> &v) noexcept {
@@ -2477,7 +2469,7 @@ template<typename... Types> struct VariantSize<Variant<Types...>> : std::integra
 template<typename T> struct VariantSize<const T> : VariantSize<T> { };
 template<typename T> constexpr size_t VariantSizeV = VariantSize<T>::value;
 
-template<typename Visitor, typename... Variants> constexpr auto visit(Visitor&& v, Variants&&... values)
+template<typename Visitor, typename... Variants> constexpr auto visit(NOESCAPE Visitor&& v, Variants&&... values)
     -> decltype(mpark::visit<Visitor, Variants...>(std::forward<Visitor>(v), std::forward<Variants>(values)...))
 {
     return mpark::visit<Visitor, Variants...>(std::forward<Visitor>(v), std::forward<Variants>(values)...);

@@ -22,6 +22,7 @@
 #include <tuple>
 #include <type_traits>
 
+#include "absl/base/config.h"
 #include "absl/meta/type_traits.h"
 #include "absl/types/optional.h"
 
@@ -88,6 +89,9 @@ struct KeyArg {
 template <>
 struct KeyArg<false> {
   // Not transparent. Always use `key_type`.
+  // TODO(ezb): use AddConstRefIfExpensiveToCopy for non-transparent key
+  // arguments. Also experiment with using it more widely within non-user-facing
+  // functions in raw_hash_set.
   template <typename K, typename key_type>
   using type = key_type;
 };
@@ -194,8 +198,6 @@ class node_handle<Policy, PolicyTraits, Alloc,
 
   constexpr node_handle() {}
 
-  // When C++17 is available, we can use std::launder to provide mutable
-  // access to the key. Otherwise, we provide const access.
   auto key() const
       -> decltype(PolicyTraits::mutable_key(std::declval<slot_type*>())) {
     return PolicyTraits::mutable_key(this->slot());

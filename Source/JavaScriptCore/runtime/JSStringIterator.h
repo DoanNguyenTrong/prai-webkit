@@ -63,8 +63,8 @@ public:
         } };
     }
 
-    const WriteBarrier<Unknown>& internalField(Field field) const { return Base::internalField(static_cast<uint32_t>(field)); }
-    WriteBarrier<Unknown>& internalField(Field field) { return Base::internalField(static_cast<uint32_t>(field)); }
+    const WriteBarrier<Unknown>& internalField(Field field) const LIFETIME_BOUND { return Base::internalField(static_cast<uint32_t>(field)); }
+    WriteBarrier<Unknown>& internalField(Field field) LIFETIME_BOUND { return Base::internalField(static_cast<uint32_t>(field)); }
 
     inline static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
 
@@ -79,6 +79,7 @@ public:
 
     JSValue iteratedString() const { return internalField(Field::IteratedString).get(); }
     JSValue index() const { return internalField(Field::Index).get(); }
+    void setIndex(int32_t index) { internalField(Field::Index).setWithoutWriteBarrier(jsNumber(index)); }
     JSStringIterator* clone(JSGlobalObject*);
 
     static inline std::pair<JSString*, int32_t> advance(JSGlobalObject*, VM&, JSString*, int32_t position);

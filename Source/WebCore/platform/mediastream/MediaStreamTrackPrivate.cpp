@@ -27,6 +27,7 @@
 
 #include "config.h"
 #include "MediaStreamTrackPrivate.h"
+#include <wtf/Borrow.h>
 
 #if ENABLE(MEDIA_STREAM)
 
@@ -187,14 +188,14 @@ private:
 
     void sourceSettingsChanged() final
     {
-        sendToMediaStreamTrackPrivate([settings = crossThreadCopy(m_source->settings()), capabilities = crossThreadCopy(m_source->capabilities()), settingsCapabilitiesUpdateCount = m_source->settingsCapabilitiesUpdateCount()] (auto& privateTrack) mutable {
+        sendToMediaStreamTrackPrivate([settings = m_source->settings(), capabilities = m_source->capabilities(), settingsCapabilitiesUpdateCount = m_source->settingsCapabilitiesUpdateCount()](auto& privateTrack) mutable {
             privateTrack.sourceSettingsChanged(WTF::move(settings), WTF::move(capabilities), settingsCapabilitiesUpdateCount);
         });
     }
 
     void sourceConfigurationChanged() final
     {
-        sendToMediaStreamTrackPrivate([name = crossThreadCopy(m_source->name()), settings = crossThreadCopy(m_source->settings()), capabilities = crossThreadCopy(m_source->capabilities()), settingsCapabilitiesUpdateCount = m_source->settingsCapabilitiesUpdateCount()] (auto& privateTrack) mutable {
+        sendToMediaStreamTrackPrivate([name = m_source->name(), settings = m_source->settings(), capabilities = m_source->capabilities(), settingsCapabilitiesUpdateCount = m_source->settingsCapabilitiesUpdateCount()](auto& privateTrack) mutable {
             privateTrack.sourceConfigurationChanged(WTF::move(name), WTF::move(settings), WTF::move(capabilities), settingsCapabilitiesUpdateCount);
         });
     }
@@ -227,7 +228,7 @@ MediaStreamTrackPrivateSourceObserver::MediaStreamTrackPrivateSourceObserver(Ref
     : m_source(WTF::move(source))
     , m_postTask(WTF::move(postTask))
 {
-    ASSERT(m_postTask || isMainThread());
+    RELEASE_ASSERT(m_postTask || isMainThread());
     if (!m_postTask)
         m_postTask = [](Function<void()>&& function) { function(); };
 }
@@ -273,18 +274,19 @@ void MediaStreamTrackPrivateSourceObserver::setMuted(bool muted)
 void MediaStreamTrackPrivateSourceObserver::close()
 {
     auto callbacks = std::exchange(m_applyConstraintsCallbacks, { });
-    for (auto& callback : callbacks.values())
+    for (auto& callback : borrow(callbacks).values())
         callback(RealtimeMediaSource::ApplyConstraintsError { MediaConstraintType::Unknown, "applyConstraint cancelled"_s }, { }, { });
 }
 
 void MediaStreamTrackPrivateSourceObserver::applyConstraints(const MediaConstraints& constraints, ApplyConstraintsHandler&& completionHandler)
 {
     m_applyConstraintsCallbacks.add(++m_applyConstraintsCallbacksIdentifier, WTF::move(completionHandler));
-    ensureOnMainThread([this, protectedThis = Ref { *this }, constraints = crossThreadCopy(constraints), identifier = m_applyConstraintsCallbacksIdentifier] () mutable {
+    ensureOnMainThread([this, protectedThis = Ref { *this }, constraints, identifier = m_applyConstraintsCallbacksIdentifier] mutable {
         m_sourceProxy->applyConstraints(constraints, [weakObserver = WeakPtr { *m_sourceProxy }, protectedThis = WTF::move(protectedThis), identifier] (auto&& result) mutable {
-            if (!weakObserver)
+            CheckedPtr observer = weakObserver;
+            if (!observer)
                 return;
-            weakObserver->postTask([protectedThis = WTF::move(protectedThis), result = crossThreadCopy(WTF::move(result)), settings = crossThreadCopy(weakObserver->settings()), capabilities = crossThreadCopy(weakObserver->capabilities()), identifier] () mutable {
+            observer->postTask([protectedThis = WTF::move(protectedThis), result = WTF::move(result), settings = observer->settings(), capabilities = observer->capabilities(), identifier] mutable {
                 if (auto callback = protectedThis->m_applyConstraintsCallbacks.take(identifier))
                     callback(WTF::move(result), WTF::move(settings), WTF::move(capabilities));
             });
@@ -320,7 +322,7 @@ MediaStreamTrackPrivate::MediaStreamTrackPrivate(Ref<const Logger>&& trackLogger
 #if !RELEASE_LOG_DISABLED
     , m_logIdentifier(uniqueLogIdentifier())
 #endif
-#if ASSERT_ENABLED
+#if ASSERT_ENABLED || ENABLE(SECURITY_ASSERTIONS)
     , m_creationThreadId(isMainThread() ? 0 : Thread::currentSingleton().uid())
 #endif
 {
@@ -343,7 +345,7 @@ MediaStreamTrackPrivate::MediaStreamTrackPrivate(Ref<const Logger>&& logger, Uni
 #if !RELEASE_LOG_DISABLED
     , m_logIdentifier(uniqueLogIdentifier())
 #endif
-#if ASSERT_ENABLED
+#if ASSERT_ENABLED || ENABLE(SECURITY_ASSERTIONS)
     , m_creationThreadId(isMainThread() ? 0 : Thread::currentSingleton().uid())
 #endif
 {
@@ -363,7 +365,7 @@ MediaStreamTrackPrivate::~MediaStreamTrackPrivate()
     m_sourceObserver->close();
 }
 
-#if ASSERT_ENABLED
+#if ASSERT_ENABLED || ENABLE(SECURITY_ASSERTIONS)
 bool MediaStreamTrackPrivate::isOnCreationThread()
 {
     return m_creationThreadId ? m_creationThreadId == Thread::currentSingleton().uid() : isMainThread();
@@ -381,7 +383,7 @@ void MediaStreamTrackPrivate::updateLabelIfRemoteTrack()
 
 void MediaStreamTrackPrivate::forEachObserver(NOESCAPE const Function<void(MediaStreamTrackPrivateObserver&)>& apply)
 {
-    ASSERT(isOnCreationThread());
+    ASSERT_WITH_SECURITY_IMPLICATION(isOnCreationThread());
     ASSERT(!m_observers.hasNullReferences());
     Ref protectedThis { *this };
     m_observers.forEach(apply);
@@ -389,13 +391,13 @@ void MediaStreamTrackPrivate::forEachObserver(NOESCAPE const Function<void(Media
 
 void MediaStreamTrackPrivate::addObserver(MediaStreamTrackPrivateObserver& observer)
 {
-    ASSERT(isOnCreationThread());
+    ASSERT_WITH_SECURITY_IMPLICATION(isOnCreationThread());
     m_observers.add(observer);
 }
 
 void MediaStreamTrackPrivate::removeObserver(MediaStreamTrackPrivateObserver& observer)
 {
-    ASSERT(isOnCreationThread());
+    ASSERT_WITH_SECURITY_IMPLICATION(isOnCreationThread());
     m_observers.remove(observer);
 }
 
@@ -412,13 +414,6 @@ void MediaStreamTrackPrivate::startProducingData()
 void MediaStreamTrackPrivate::stopProducingData()
 {
     m_sourceObserver->stop();
-}
-
-void MediaStreamTrackPrivate::dataFlowStarted()
-{
-    forEachObserver([this](auto& observer) {
-        observer.dataFlowStarted(*this);
-    });
 }
 
 void MediaStreamTrackPrivate::setIsInBackground(bool value)
@@ -605,7 +600,7 @@ void MediaStreamTrackPrivate::sourceMutedChanged(bool interrupted, bool muted)
 
 void MediaStreamTrackPrivate::sourceSettingsChanged(RealtimeMediaSourceSettings&& settings, RealtimeMediaSourceCapabilities&& capabilities, size_t settingsCapabilitiesUpdateCount)
 {
-    ASSERT(isOnCreationThread());
+    ASSERT_WITH_SECURITY_IMPLICATION(isOnCreationThread());
     ALWAYS_LOG(LOGIDENTIFIER);
 
     m_data.settings = WTF::move(settings);
@@ -618,7 +613,7 @@ void MediaStreamTrackPrivate::sourceSettingsChanged(RealtimeMediaSourceSettings&
 
 void MediaStreamTrackPrivate::sourceConfigurationChanged(String&& label, RealtimeMediaSourceSettings&& settings, RealtimeMediaSourceCapabilities&& capabilities, size_t settingsCapabilitiesUpdateCount)
 {
-    ASSERT(isOnCreationThread());
+    ASSERT_WITH_SECURITY_IMPLICATION(isOnCreationThread());
     ALWAYS_LOG(LOGIDENTIFIER);
 
     m_data.label = WTF::move(label);
@@ -663,7 +658,7 @@ void MediaStreamTrackPrivate::updateReadyState()
 
 UniqueRef<MediaStreamTrackDataHolder> MediaStreamTrackPrivate::toDataHolder(ShouldClone shouldClone)
 {
-    return makeUniqueRef<MediaStreamTrackDataHolder>(m_data.isolatedCopy(shouldClone), shouldClone == ShouldClone::Yes ? m_sourceObserver->source().clone() : Ref { m_sourceObserver->source() });
+    return makeUniqueRef<MediaStreamTrackDataHolder>(m_data.clone(shouldClone), shouldClone == ShouldClone::Yes ? m_sourceObserver->source().clone() : Ref { m_sourceObserver->source() });
 }
 
 #if !RELEASE_LOG_DISABLED

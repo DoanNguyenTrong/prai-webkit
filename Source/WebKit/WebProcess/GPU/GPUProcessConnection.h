@@ -35,8 +35,8 @@
 #include "RemoteGraphicsContextGLIdentifier.h"
 #include "RemoteRenderingBackendIdentifier.h"
 #include "StreamServerConnection.h"
-#include "WebGPUIdentifier.h"
 #include <WebCore/AudioSession.h>
+#include <WebCore/MediaSessionIdentifier.h>
 #include <WebCore/PlatformMediaSession.h>
 #include <WebCore/SharedMemory.h>
 #include <wtf/AbstractThreadSafeRefCountedAndCanMakeWeakPtr.h>
@@ -46,8 +46,14 @@
 #include <wtf/ThreadSafeWeakHashSet.h>
 #include <wtf/text/WTFString.h>
 
+#if ENABLE(WEBGPU)
+#include "WebGPUIdentifier.h"
+#endif
+
 namespace WebCore {
 class CAAudioStreamDescription;
+class FloatSize;
+class SharedBuffer;
 struct GraphicsContextGLAttributes;
 struct PageIdentifierType;
 using PageIdentifier = ObjectIdentifier<PageIdentifierType>;
@@ -58,9 +64,11 @@ class Semaphore;
 }
 
 namespace WebKit {
+class DisplayListData;
 class RemoteAudioSourceProviderManager;
 class RemoteMediaPlayerManager;
 class RemoteSharedResourceCacheProxy;
+class SampleBufferDisplayLayer;
 class SampleBufferDisplayLayerManager;
 class WebPage;
 struct GPUProcessConnectionInfo;
@@ -82,7 +90,7 @@ public:
     void ref() const final { ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr::ref(); }
     void deref() const final { ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr::deref(); }
 
-    IPC::Connection& connection() { return m_connection.get(); }
+    IPC::Connection& connection() LIFETIME_BOUND { return m_connection.get(); }
     IPC::MessageReceiverMap& messageReceiverMap() LIFETIME_BOUND { return m_messageReceiverMap; }
 
     void didBecomeUnresponsive();
@@ -91,16 +99,17 @@ public:
 #endif
     Ref<RemoteSharedResourceCacheProxy> sharedResourceCache();
 #if PLATFORM(COCOA) && ENABLE(MEDIA_STREAM)
-    SampleBufferDisplayLayerManager& sampleBufferDisplayLayerManager() LIFETIME_BOUND;
+    void addSampleBufferDisplayLayer(SampleBufferDisplayLayer&);
+    void removeSampleBufferDisplayLayer(SampleBufferDisplayLayer&);
     void resetAudioMediaStreamTrackRendererInternalUnit(AudioMediaStreamTrackRendererInternalUnitIdentifier);
 #endif
 #if ENABLE(VIDEO)
-    RemoteVideoFrameObjectHeapProxy& videoFrameObjectHeapProxy();
+    RemoteVideoFrameObjectHeapProxy& videoFrameObjectHeapProxy() LIFETIME_BOUND;
     RemoteMediaPlayerManager& mediaPlayerManager();
 #endif
 
 #if PLATFORM(COCOA) && ENABLE(WEB_AUDIO)
-    RemoteAudioSourceProviderManager& audioSourceProviderManager();
+    RemoteAudioSourceProviderManager& audioSourceProviderManager() LIFETIME_BOUND;
 #endif
 
     void updateMediaConfiguration(bool forceUpdate);
@@ -110,8 +119,8 @@ public:
     void destroyVisibilityPropagationContextForPage(WebPage&);
 #endif
 
-#if ENABLE(EXTENSION_CAPABILITIES)
-    void setMediaPlaybackEnvironment(WebCore::PageIdentifier, const String&);
+#if ENABLE(EXTENSION_MEDIA_CAPABILITIES)
+    void setMediaPlaybackEnvironment(WebCore::PageIdentifier, const String& environment, const String& environmentURL);
     void setDisplayCaptureEnvironment(WebCore::PageIdentifier, const String&);
 #endif
 
@@ -123,8 +132,10 @@ public:
     void createGraphicsContextGL(RemoteGraphicsContextGLIdentifier, const WebCore::GraphicsContextGLAttributes&, RemoteRenderingBackendIdentifier, IPC::StreamServerConnection::Handle&&);
     void releaseGraphicsContextGL(RemoteGraphicsContextGLIdentifier);
 #endif
-    void createGPU(WebGPUIdentifier, RemoteRenderingBackendIdentifier, IPC::StreamServerConnection::Handle&&);
-    void releaseGPU(WebGPUIdentifier);
+#if ENABLE(WEBGPU)
+    void createGPU(RemoteGPUIdentifier, RemoteRenderingBackendIdentifier, IPC::StreamServerConnection::Handle&&);
+    void releaseGPU(RemoteGPUIdentifier);
+#endif
 
     class Client : public AbstractThreadSafeRefCountedAndCanMakeWeakPtr {
     public:
@@ -136,6 +147,7 @@ public:
 
     static constexpr Seconds defaultTimeout = 3_s;
     bool waitForDidInitialize();
+    void close();
 
 private:
     GPUProcessConnection(Ref<IPC::Connection>&&);
@@ -151,7 +163,7 @@ private:
     bool dispatchSyncMessage(IPC::Connection&, IPC::Decoder&, UniqueRef<IPC::Encoder>&);
 
     // Messages.
-    void didReceiveRemoteCommand(WebCore::PlatformMediaSession::RemoteControlCommandType, const WebCore::PlatformMediaSession::RemoteCommandArgument&);
+    void didReceiveRemoteCommand(WebCore::PlatformMediaSession::RemoteControlCommandType, const WebCore::PlatformMediaSession::RemoteCommandArgument&, std::optional<WebCore::MediaSessionIdentifier> targetSession);
     void didInitialize(std::optional<GPUProcessConnectionInfo>&&);
 
 #if ENABLE(ROUTING_ARBITRATION)
@@ -159,12 +171,20 @@ private:
     void endRoutingArbitration();
 #endif
 
+#if PLATFORM(COCOA)
+    void drawDisplayListToPDF(DisplayListData&&, const WebCore::FloatSize&, CompletionHandler<void(RefPtr<WebCore::SharedBuffer>&&)>&&);
+#endif
+
+#if PLATFORM(COCOA) && ENABLE(MEDIA_STREAM)
+    SampleBufferDisplayLayerManager& sampleBufferDisplayLayerManager() LIFETIME_BOUND;
+#endif
+
     // The connection from the web process to the GPU process.
     const Ref<IPC::Connection> m_connection;
     IPC::MessageReceiverMap m_messageReceiverMap;
     GPUProcessConnectionIdentifier m_identifier { GPUProcessConnectionIdentifier::generate() };
     bool m_hasInitialized { false };
-    RefPtr<RemoteSharedResourceCacheProxy> m_sharedResourceCache;
+    const RefPtr<RemoteSharedResourceCacheProxy> m_sharedResourceCache;
 #if HAVE(AUDIT_TOKEN)
     std::optional<audit_token_t> m_auditToken;
 #endif
@@ -172,10 +192,10 @@ private:
     const std::unique_ptr<SampleBufferDisplayLayerManager> m_sampleBufferDisplayLayerManager;
 #endif
 #if ENABLE(VIDEO)
-    RefPtr<RemoteVideoFrameObjectHeapProxy> m_videoFrameObjectHeapProxy;
+    const RefPtr<RemoteVideoFrameObjectHeapProxy> m_videoFrameObjectHeapProxy;
 #endif
 #if PLATFORM(COCOA) && ENABLE(WEB_AUDIO)
-    RefPtr<RemoteAudioSourceProviderManager> m_audioSourceProviderManager;
+    const RefPtr<RemoteAudioSourceProviderManager> m_audioSourceProviderManager;
 #endif
 
 #if PLATFORM(COCOA)

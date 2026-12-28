@@ -26,6 +26,8 @@
 #include "config.h"
 #include "GPUUncapturedErrorEvent.h"
 
+#if ENABLE(WEBGPU)
+
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
@@ -38,11 +40,11 @@ GPUUncapturedErrorEvent::GPUUncapturedErrorEvent(const AtomString& type, GPUUnca
 {
 }
 
-GPUError GPUUncapturedErrorEvent::error() const
+GPUError& GPUUncapturedErrorEvent::error() const
 {
     return m_uncapturedErrorEventInit.error;
 }
 
 }
 
-
+#endif // ENABLE(WEBGPU)

@@ -389,7 +389,7 @@ RtpTransmissionManager::GetAudioTransceiver() const {
   // This method only works with Plan B SDP, where there is a single
   // audio/video transceiver.
   RTC_DCHECK(!IsUnifiedPlan());
-  for (auto transceiver : transceivers_.List()) {
+  for (const auto& transceiver : transceivers_.List()) {
     if (transceiver->media_type() == MediaType::AUDIO) {
       return transceiver;
     }
@@ -404,7 +404,7 @@ RtpTransmissionManager::GetVideoTransceiver() const {
   // This method only works with Plan B SDP, where there is a single
   // audio/video transceiver.
   RTC_DCHECK(!IsUnifiedPlan());
-  for (auto transceiver : transceivers_.List()) {
+  for (const auto& transceiver : transceivers_.List()) {
     if (transceiver->media_type() == MediaType::VIDEO) {
       return transceiver;
     }
@@ -481,16 +481,16 @@ PLAN_B_ONLY void RtpTransmissionManager::CreateAudioReceiverPlanB(
   // TODO(https://crbug.com/webrtc/9480): When we remove remote_streams(), use
   // the constructor taking stream IDs instead.
   auto audio_receiver = make_ref_counted<AudioRtpReceiver>(
-      worker_thread(), remote_sender_info.sender_id, streams, false,
-      voice_media_receive_channel());
+      network_thread(), remote_sender_info.sender_id, streams, false,
+      voice_media_receive_channel(), &env_.clock());
   auto task = (remote_sender_info.sender_id == kDefaultAudioSenderId)
                   ? audio_receiver->GetSetupForUnsignaledMediaChannel()
                   : audio_receiver->GetSetupForMediaChannel(
                         remote_sender_info.first_ssrc);
-  worker_thread()->BlockingCall([&]() mutable { std::move(task)(); });
+  network_thread()->BlockingCall([&]() mutable { std::move(task)(); });
 
   auto receiver = RtpReceiverProxyWithInternal<RtpReceiverInternal>::Create(
-      signaling_thread(), worker_thread(), std::move(audio_receiver));
+      signaling_thread(), network_thread(), std::move(audio_receiver));
   GetAudioTransceiver()->internal()->AddReceiverPlanB(receiver);
   RunWithObserver(
       [&](auto observer) { observer->OnAddTrack(receiver, streams); });
@@ -507,18 +507,19 @@ PLAN_B_ONLY void RtpTransmissionManager::CreateVideoReceiverPlanB(
   // TODO(https://crbug.com/webrtc/9480): When we remove remote_streams(), use
   // the constructor taking stream IDs instead.
   auto video_receiver = make_ref_counted<VideoRtpReceiver>(
-      worker_thread(), remote_sender_info.sender_id, streams,
-      /*enable_sframe_at_owner=*/nullptr);
+      network_thread(), remote_sender_info.sender_id, streams,
+      /*enable_sframe_at_owner=*/nullptr,
+      /*media_channel=*/nullptr, &env_.clock());
 
   auto task = video_receiver->GetSetupForMediaChannel(
       remote_sender_info.sender_id == kDefaultVideoSenderId
           ? std::nullopt
           : std::optional<uint32_t>(remote_sender_info.first_ssrc),
       video_media_receive_channel());
-  worker_thread()->BlockingCall([&]() mutable { std::move(task)(); });
+  network_thread()->BlockingCall([&]() mutable { std::move(task)(); });
 
   auto receiver = RtpReceiverProxyWithInternal<RtpReceiverInternal>::Create(
-      signaling_thread(), worker_thread(), std::move(video_receiver));
+      signaling_thread(), network_thread(), std::move(video_receiver));
   GetVideoTransceiver()->internal()->AddReceiverPlanB(receiver);
   RunWithObserver(
       [&](auto observer) { observer->OnAddTrack(receiver, streams); });
@@ -670,7 +671,7 @@ RtpTransmissionManager::FindSenderForTrack(
   RTC_DCHECK_RUN_ON(signaling_thread());
   for (const auto& transceiver : transceivers_.List()) {
     RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
-    for (auto sender : transceiver->internal()->senders()) {
+    for (const auto& sender : transceiver->internal()->senders()) {
       if (sender->track() == track) {
         return sender;
       }
@@ -689,7 +690,7 @@ RtpTransmissionManager::FindSenderById(absl::string_view sender_id) const {
     // and one can use sender() not senders().
     // Since this function is used both in Plan B and Unified, this is
     // left as-is for now.
-    for (auto sender : transceiver->internal()->senders()) {
+    for (const auto& sender : transceiver->internal()->senders()) {
       if (sender->id() == sender_id) {
         return sender;
       }
@@ -703,7 +704,7 @@ PLAN_B_ONLY scoped_refptr<RtpReceiverProxyWithInternal<RtpReceiverInternal>>
 RtpTransmissionManager::FindReceiverById(absl::string_view receiver_id) const {
   RTC_DCHECK_RUN_ON(signaling_thread());
   for (const auto& transceiver : transceivers_.List()) {
-    for (auto receiver : transceiver->internal()->receivers()) {
+    for (const auto& receiver : transceiver->internal()->receivers()) {
       if (receiver->id() == receiver_id) {
         return receiver;
       }

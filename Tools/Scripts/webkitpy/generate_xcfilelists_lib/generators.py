@@ -166,8 +166,9 @@ class BaseGenerator(object):
 
         # TODO: sublaunch_args will contain the path to the script to
         # sublaunch. There might be a problem if there's a space in that path.
-        util.subprocess_run(xcode_parameters,
-            env={"WK_SUBLAUNCH_SCRIPT_PARAMETERS": " ".join(sublaunch_args)})
+        env = os.environ.copy()
+        env["WK_SUBLAUNCH_SCRIPT_PARAMETERS"] = " ".join(sublaunch_args)
+        util.subprocess_run(xcode_parameters, env=env)
 
     # Generate the .xcfilelist content. Save the results internally as sets of
     # new lines to be added to the .xcfilelist files. These new lines can be
@@ -294,8 +295,8 @@ class BaseGenerator(object):
             output_lines = [self._get_derived_sources_dir() + "/" + line for line in output_lines]
             output_lines = self._unexpand(output_lines, "BUILT_PRODUCTS_DIR")
 
-            self.added_lines_input_derived = self._find_added_lines(input_lines, self._get_input_derived_xcfilelist_project_path())
-            self.added_lines_output_derived = self._find_added_lines(output_lines, self._get_output_derived_xcfilelist_project_path())
+            self.added_lines_input_derived = self._find_added_lines(input_lines, self._get_input_derived_xcfilelist_project_path()) - self._get_derived_xcfilelist_additions_lines("INPUT")
+            self.added_lines_output_derived = self._find_added_lines(output_lines, self._get_output_derived_xcfilelist_project_path()) - self._get_derived_xcfilelist_additions_lines("OUTPUT")
 
     @util.LogEntryExit
     def _merge_derived(self):
@@ -434,6 +435,13 @@ class BaseGenerator(object):
             return new_line if changed else line
 
         return set(_do_unexpand(line) for line in lines)
+
+    # The "Generate Derived Sources" phase also reads these lists, so their lines aren't missing.
+
+    @util.LogEntryExit
+    def _get_derived_xcfilelist_additions_lines(self, direction):
+        path = self._getenv("WK_{}_DERIVEDSOURCES_{}_XCFILELIST_ADDITIONS".format(self.project_tag.upper(), direction))
+        return self._get_file_lines(os.path.join(self._get_project_dir(), path)) if path else set()
 
     # Given a source file with new .xcfilelist content and a dest file that
     # contains the original/previous .xcfilelist content (that is, likely the

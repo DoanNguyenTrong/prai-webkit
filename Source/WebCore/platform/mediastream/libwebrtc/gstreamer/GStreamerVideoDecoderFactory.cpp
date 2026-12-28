@@ -73,7 +73,7 @@ public:
     bool Configure(const webrtc::VideoDecoder::Settings& codecSettings) override
     {
         static Atomic<uint64_t> uniqueId = 0;
-        m_id = makeString("webkit-webrtc-video-dec-"_s, uniqueId.exchangeAdd(1)).ascii();
+        m_id = makeASCIICString(makeString("webkit-webrtc-video-dec-"_s, uniqueId.exchangeAdd(1)));
         updateCapsFromImageSize({ codecSettings.max_render_resolution().Width(), codecSettings.max_render_resolution().Height() });
         return true;
     }
@@ -141,7 +141,7 @@ private:
 
     int32_t Release() final { return WEBRTC_VIDEO_CODEC_OK; }
 
-    CString m_id;
+    ASCIICString m_id;
     bool m_needsKeyframe { true };
     IntSize m_size;
     webrtc::DecodedImageCallback* m_imageReadyCb { nullptr };
@@ -188,7 +188,7 @@ public:
             return std::unique_ptr<webrtc::VideoDecoder>(new webrtc::LibvpxVp8Decoder(environment));
         }
 
-        auto factoryName = CStringView::unsafeFromUTF8(GST_OBJECT_NAME(GST_OBJECT(factory.get())));
+        auto factoryName = UTF8CStringView::unsafeFromUTF8(GST_OBJECT_NAME(GST_OBJECT(factory.get())));
         if (equal(factoryName.span(), "vp8dec"_s) || equal(factoryName.span(), "vp8alphadecodebin"_s)) {
             GST_INFO("Our best GStreamer VP8 decoder is vp8dec, better use the one from LibWebRTC");
             return std::unique_ptr<webrtc::VideoDecoder>(new webrtc::LibvpxVp8Decoder(environment));
@@ -248,7 +248,7 @@ std::unique_ptr<webrtc::VideoDecoder> GStreamerVideoDecoderFactory::Create(const
     if (WTF::equalLettersIgnoringASCIICase(formatName, "vp9"_s))
         return VP9Decoder::Create();
 
-    GST_ERROR("Could not create decoder for %s", formatName.ascii().data());
+    GST_ERROR("Could not create decoder for %s", formatName);
     return nullptr;
 }
 

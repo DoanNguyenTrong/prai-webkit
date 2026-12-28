@@ -41,12 +41,13 @@ CSSSegmentedFontFace::CSSSegmentedFontFace() = default;
 
 CSSSegmentedFontFace::~CSSSegmentedFontFace()
 {
-    for (auto& face : m_fontFaces)
+    for (Ref face : m_fontFaces)
         face->removeClient(*this);
 }
 
-void CSSSegmentedFontFace::appendFontFace(Ref<CSSFontFace>&& fontFace)
+void CSSSegmentedFontFace::appendFontFace(Ref<CSSFontFace>&& fontFaceMoveIn)
 {
+    Ref fontFace = WTF::move(fontFaceMoveIn);
     m_cache.clear();
     fontFace->addClient(*this);
     m_fontFaces.append(WTF::move(fontFace));
@@ -59,34 +60,37 @@ void CSSSegmentedFontFace::fontLoaded(CSSFontFace&)
 
 class CSSFontAccessor final : public FontAccessor {
 public:
-    static Ref<CSSFontAccessor> create(CSSFontFace& fontFace, const FontDescription& fontDescription, const FontPaletteValues& fontPaletteValues, RefPtr<FontFeatureValues> fontFeatureValues, bool syntheticBold, bool syntheticItalic)
+    static Ref<CSSFontAccessor> create(CSSFontFace& fontFace, const FontDescription& fontDescription, const FontPaletteValues& fontPaletteValues, const FontFeatureSettings& alternatesFeatures)
     {
-        return adoptRef(*new CSSFontAccessor(fontFace, fontDescription, fontPaletteValues, fontFeatureValues, syntheticBold, syntheticItalic));
+        return adoptRef(*new CSSFontAccessor(fontFace, fontDescription, fontPaletteValues, alternatesFeatures));
     }
 
     const Font* font(ExternalResourceDownloadPolicy policy) const final
     {
         if (!m_result || (policy == ExternalResourceDownloadPolicy::Allow
             && (m_fontFace->status() == CSSFontFace::Status::Pending || m_fontFace->status() == CSSFontFace::Status::Loading || m_fontFace->status() == CSSFontFace::Status::TimedOut))) {
-            const auto result = protect(m_fontFace)->font(m_fontDescription, m_syntheticBold, m_syntheticItalic, policy, m_fontPaletteValues, m_fontFeatureValues);
+            const auto result = protect(m_fontFace)->font(m_fontDescription, policy, m_fontPaletteValues, m_alternatesFeatures);
             if (!m_result)
                 m_result = result;
         }
         return m_result.value().get();
     }
 
+    const Font* fontIfRealized() const final
+    {
+        return m_result ? m_result->get() : nullptr;
+    }
+
 private:
-    CSSFontAccessor(CSSFontFace& fontFace, const FontDescription& fontDescription, const FontPaletteValues& fontPaletteValues, RefPtr<FontFeatureValues> fontFeatureValues, bool syntheticBold, bool syntheticItalic)
+    CSSFontAccessor(CSSFontFace& fontFace, const FontDescription& fontDescription, const FontPaletteValues& fontPaletteValues, const FontFeatureSettings& alternatesFeatures)
         : m_fontFace(fontFace)
         , m_fontDescription(fontDescription)
-        , m_fontFeatureValues(fontFeatureValues)
         , m_fontPaletteValues(fontPaletteValues)
-        , m_syntheticBold(syntheticBold)
-        , m_syntheticItalic(syntheticItalic)
+        , m_alternatesFeatures(alternatesFeatures)
     {
     }
 
-    bool NODELETE isLoading() const final
+    NODELETE bool isLoading() const final
     {
         return m_result && m_result.value() && m_result.value()->isInterstitial();
     }
@@ -94,10 +98,8 @@ private:
     mutable std::optional<RefPtr<Font>> m_result; // Caches nullptr too
     mutable Ref<CSSFontFace> m_fontFace;
     FontDescription m_fontDescription;
-    RefPtr<FontFeatureValues> m_fontFeatureValues;
     FontPaletteValues m_fontPaletteValues;
-    bool m_syntheticBold;
-    bool m_syntheticItalic;
+    FontFeatureSettings m_alternatesFeatures;
 };
 
 static void appendFont(FontRanges& ranges, Ref<FontAccessor>&& fontAccessor, const Vector<CSSFontFace::UnicodeRange>& unicodeRanges)
@@ -111,39 +113,33 @@ static void appendFont(FontRanges& ranges, Ref<FontAccessor>&& fontAccessor, con
         ranges.appendRange({ range.from, range.to, fontAccessor.copyRef() });
 }
 
-FontRanges CSSSegmentedFontFace::fontRanges(const FontDescription& fontDescription, const FontPaletteValues& fontPaletteValues, RefPtr<FontFeatureValues> fontFeatureValues)
+UniqueRef<FontRanges> CSSSegmentedFontFace::fontRanges(const FontDescription& fontDescription, const FontPaletteValues& fontPaletteValues, const FontFeatureSettings& alternatesFeatures)
 {
-    auto key = std::make_tuple(FontDescriptionKey(fontDescription), fontPaletteValues);
+    auto key = std::make_tuple(FontDescriptionKey(fontDescription), fontPaletteValues, alternatesFeatures);
 
     if (auto entry = m_cache.find(key); entry != m_cache.end())
-        return entry->value;
+        return makeUniqueRef<FontRanges>(entry->value.get());
 
     // Build the result in a local. The loop below calls out to CSSFontFace::font(), which for a local()
     // source completes the load synchronously, notifies clients and can therefore resolve a FontFace
     // `loaded` promise, running author script that re-enters this function. A reference into m_cache's
     // bucket array would dangle the moment such a reentrant insertion rehashed the table.
-    FontRanges ranges;
-    auto desiredRequest = fontDescription.fontSelectionRequest();
+    UniqueRef ranges = makeUniqueRef<FontRanges>();
 
-    for (auto& face : m_fontFaces) {
+    for (Ref face : m_fontFaces) {
         if (face->computeFailureState())
             continue;
 
-        auto selectionCapabilities = face->fontSelectionCapabilities();
-
-        bool syntheticBold = fontDescription.hasAutoFontSynthesisWeight() && !isFontWeightBold(selectionCapabilities.weight.maximum) && isFontWeightBold(desiredRequest.weight);
-        bool syntheticItalic = fontDescription.allowsItalicOrObliqueFontSynthesisStyle() && !isItalic(selectionCapabilities.slope.maximum) && isItalic(desiredRequest.slope);
-
         // Metrics used for layout come from FontRanges::fontForFirstRange(), which assumes that the first font is non-null.
-        auto fontAccessor = CSSFontAccessor::create(face, fontDescription, fontPaletteValues, fontFeatureValues, syntheticBold, syntheticItalic);
-        if (ranges.isNull() && !fontAccessor->font(ExternalResourceDownloadPolicy::Forbid))
+        auto fontAccessor = CSSFontAccessor::create(face, fontDescription, fontPaletteValues, alternatesFeatures);
+        if (ranges->isNull() && !fontAccessor->font(ExternalResourceDownloadPolicy::Forbid))
             continue;
         
         appendFont(ranges, WTF::move(fontAccessor), face->ranges());
     }
     
-    ranges.shrinkToFit();
-    m_cache.add(WTF::move(key), ranges);
+    ranges->shrinkToFit();
+    m_cache.add(WTF::move(key), makeUniqueRef<FontRanges>(ranges.get()));
     return ranges;
 }
 

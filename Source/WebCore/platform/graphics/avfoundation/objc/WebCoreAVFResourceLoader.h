@@ -27,6 +27,7 @@
 
 #if ENABLE(VIDEO) && USE(AVFOUNDATION)
 
+#include <wtf/CancellableTask.h>
 #include <wtf/Forward.h>
 #include <wtf/MonotonicTime.h>
 #include <wtf/Noncopyable.h>
@@ -40,7 +41,6 @@ OBJC_CLASS AVAssetResourceLoadingRequest;
 
 namespace WebCore {
 
-class CachedResourceMediaLoader;
 class DataURLResourceMediaLoader;
 class FragmentedSharedBuffer;
 class MediaPlayerPrivateAVFoundationObjC;
@@ -54,7 +54,7 @@ class WebCoreAVFResourceLoader : public ThreadSafeRefCountedAndCanMakeThreadSafe
     WTF_MAKE_TZONE_ALLOCATED(WebCoreAVFResourceLoader);
     WTF_MAKE_NONCOPYABLE(WebCoreAVFResourceLoader);
 public:
-    static Ref<WebCoreAVFResourceLoader> create(MediaPlayerPrivateAVFoundationObjC* parent, AVAssetResourceLoadingRequest*, Ref<PlatformMediaResourceLoader>&&, GuaranteedSerialFunctionDispatcher&);
+    NODELETE static Ref<WebCoreAVFResourceLoader> create(MediaPlayerPrivateAVFoundationObjC* parent, AVAssetResourceLoadingRequest*, Ref<PlatformMediaResourceLoader>&&, GuaranteedSerialFunctionDispatcher&);
     virtual ~WebCoreAVFResourceLoader();
 
     void startLoading();
@@ -68,7 +68,6 @@ public:
 private:
     WebCoreAVFResourceLoader(MediaPlayerPrivateAVFoundationObjC* parent, AVAssetResourceLoadingRequest*, Ref<PlatformMediaResourceLoader>&&, GuaranteedSerialFunctionDispatcher&);
 
-    friend class CachedResourceMediaLoader;
     friend class DataURLResourceMediaLoader;
     friend class PlatformResourceMediaLoader;
 
@@ -80,10 +79,14 @@ private:
     void loadFailed(const ResourceError&);
     void loadFinished();
 
+    void startLoadingTimer();
+    NODELETE void stopLoadingTimer();
+    void loadTimedOut();
+
 #if !RELEASE_LOG_DISABLED
-    const Logger& logger() const { return m_logger.get(); }
+    const Logger& logger() const LIFETIME_BOUND { return m_logger.get(); }
     ASCIILiteral logClassName() const { return "WebCoreAVFResourceLoader"_s; }
-    WTFLogChannel& NODELETE logChannel() const;
+    NODELETE WTFLogChannel& logChannel() const;
 #endif
 
     ThreadSafeWeakPtr<MediaPlayerPrivateAVFoundationObjC> m_parent;
@@ -91,7 +94,6 @@ private:
     RefPtr<DataURLResourceMediaLoader> m_dataURLMediaLoader;
     RefPtr<PlatformResourceMediaLoader> m_resourceMediaLoader;
     const Ref<PlatformMediaResourceLoader> m_platformMediaLoader;
-    bool m_isBlob { false };
     size_t m_responseOffset { 0 };
     int64_t m_requestedLength { 0 };
     int64_t m_requestedOffset { 0 };
@@ -99,6 +101,8 @@ private:
 
     const Ref<GuaranteedSerialFunctionDispatcher> m_targetDispatcher;
     std::optional<MonotonicTime> m_loadStartTime;
+
+    std::optional<TaskCancellationGroup> m_loadingTimerCancellationGroup;
 
 #if !RELEASE_LOG_DISABLED
     const Ref<const Logger> m_logger;

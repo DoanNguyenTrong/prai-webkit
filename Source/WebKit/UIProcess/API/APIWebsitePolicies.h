@@ -48,22 +48,16 @@ public:
     ~WebsitePolicies();
 
     Ref<WebsitePolicies> copy() const;
+    static Ref<WebsitePolicies> createByUpdatingPolicies(const WebsitePolicies* existingPolicies, const WebsitePolicies& updatedPolicies);
 
     WebKit::WebsitePoliciesData dataForProcess(WebKit::WebProcessProxy&) const;
+    WebKit::WebsitePoliciesData dataForRemotePage() const;
 
     const WebCore::ContentExtensionEnablement& contentExtensionEnablement() const LIFETIME_BOUND { return m_data.contentExtensionEnablement; }
-    const HashMap<WTF::String, Vector<WTF::String>>& activeContentRuleListActionPatterns() const LIFETIME_BOUND { return m_data.activeContentRuleListActionPatterns; }
-
-    const Vector<WebCore::CustomHeaderFields>& customHeaderFields() const LIFETIME_BOUND { return m_data.customHeaderFields; }
-    const WTF::String& customUserAgent() const LIFETIME_BOUND { return m_data.customUserAgent; }
-    const WTF::String& customUserAgentAsSiteSpecificQuirks() const LIFETIME_BOUND { return m_data.customUserAgentAsSiteSpecificQuirks; }
-    const WTF::String& customNavigatorPlatform() const LIFETIME_BOUND { return m_data.customNavigatorPlatform; }
-
-    const Vector<Vector<HashSet<WTF::String>>>& visibilityAdjustmentSelectors() const LIFETIME_BOUND { return m_data.visibilityAdjustmentSelectors; }
-    const WTF::String& overrideReferrerForAllRequests() const LIFETIME_BOUND { return m_data.overrideReferrerForAllRequests; }
     void setContentExtensionEnablement(WebCore::ContentExtensionEnablement&&);
 
     void setActiveContentRuleListActionPatterns(HashMap<WTF::String, Vector<WTF::String>>&&);
+    const HashMap<WTF::String, Vector<WTF::String>>& activeContentRuleListActionPatterns() const LIFETIME_BOUND { return m_data.activeContentRuleListActionPatterns; }
     
     OptionSet<WebKit::WebsiteAutoplayQuirk> allowedAutoplayQuirks() const { return m_data.allowedAutoplayQuirks; }
     void setAllowedAutoplayQuirks(OptionSet<WebKit::WebsiteAutoplayQuirk> quirks) { m_data.allowedAutoplayQuirks = quirks; }
@@ -75,22 +69,27 @@ public:
     std::optional<WebCore::DeviceOrientationOrMotionPermissionState> deviceOrientationAndMotionAccessState() const { return m_data.deviceOrientationAndMotionAccessState; }
     void setDeviceOrientationAndMotionAccessState(WebCore::DeviceOrientationOrMotionPermissionState state) { m_data.deviceOrientationAndMotionAccessState = state; }
 #endif
+
+    const Vector<WebCore::CustomHeaderFields>& customHeaderFields() const LIFETIME_BOUND { return m_data.customHeaderFields; }
     void setCustomHeaderFields(Vector<WebCore::CustomHeaderFields>&&);
 
     WebKit::WebsitePopUpPolicy popUpPolicy() const { return m_data.popUpPolicy; }
     void setPopUpPolicy(WebKit::WebsitePopUpPolicy policy) { m_data.popUpPolicy = policy; }
 
-    WebKit::WebsiteDataStore* websiteDataStore() const { return m_websiteDataStore.get(); }
+    WebKit::WebsiteDataStore* websiteDataStore() const LIFETIME_BOUND { return m_websiteDataStore.get(); }
     void setWebsiteDataStore(RefPtr<WebKit::WebsiteDataStore>&&);
     
-    WebKit::WebUserContentControllerProxy* userContentController() const { return m_userContentController.get(); }
+    WebKit::WebUserContentControllerProxy* userContentController() const LIFETIME_BOUND { return m_userContentController.get(); }
     void setUserContentController(RefPtr<WebKit::WebUserContentControllerProxy>&&);
 
     void setCustomUserAgent(WTF::String&&);
+    const WTF::String& customUserAgent() const LIFETIME_BOUND { return m_data.customUserAgent; }
 
     void setCustomUserAgentAsSiteSpecificQuirks(WTF::String&&);
+    const WTF::String& customUserAgentAsSiteSpecificQuirks() const LIFETIME_BOUND { return m_data.customUserAgentAsSiteSpecificQuirks; }
 
     void setCustomNavigatorPlatform(WTF::String&&);
+    const WTF::String& customNavigatorPlatform() const LIFETIME_BOUND { return m_data.customNavigatorPlatform; }
 
     WebKit::WebContentMode preferredContentMode() const { return m_data.preferredContentMode; }
     void setPreferredContentMode(WebKit::WebContentMode mode) { m_data.preferredContentMode = mode; }
@@ -149,6 +148,8 @@ public:
     void setHTTPSByDefault(WebCore::HTTPSByDefaultMode mode) { m_data.httpsByDefaultMode = mode; }
     bool isUpgradeWithUserMediatedFallbackEnabled() { return advancedPrivacyProtections().contains(WebCore::AdvancedPrivacyProtections::HTTPSOnly) || httpsByDefaultMode() == WebCore::HTTPSByDefaultMode::UpgradeWithUserMediatedFallback; }
     bool isUpgradeWithAutomaticFallbackEnabled() { return advancedPrivacyProtections().contains(WebCore::AdvancedPrivacyProtections::HTTPSFirst) || httpsByDefaultMode() == WebCore::HTTPSByDefaultMode::UpgradeWithAutomaticFallback; }
+
+    const Vector<Vector<HashSet<WTF::String>>>& visibilityAdjustmentSelectors() const LIFETIME_BOUND { return m_data.visibilityAdjustmentSelectors; }
     void setVisibilityAdjustmentSelectors(Vector<Vector<HashSet<WTF::String>>>&&);
 
     WebKit::WebsitePushAndNotificationsEnabledPolicy pushAndNotificationsEnabledPolicy() const { return m_data.pushAndNotificationsEnabledPolicy; }
@@ -158,19 +159,33 @@ public:
     void setOverrideTouchEventDOMAttributesEnabled(bool value) { m_data.overrideTouchEventDOMAttributesEnabled = value; }
 #endif
 
+#if ENABLE(IOS_TOUCH_EVENTS)
+    void setOverrideShouldReportZeroMaxTouchPoints(bool value) { m_data.overrideShouldReportZeroMaxTouchPoints = value; }
+#endif
+
+    void setOverrideShouldReportViewportSizeAsScreenSize(bool value) { m_data.overrideShouldReportViewportSizeAsScreenSize = value; }
+
+    void setOverrideShouldReportDesktopClassPointingDevice(bool value) { m_data.overrideShouldReportDesktopClassPointingDevice = value; }
+
     WebKit::WebsiteInlineMediaPlaybackPolicy inlineMediaPlaybackPolicy() const { return m_data.inlineMediaPlaybackPolicy; }
     void setInlineMediaPlaybackPolicy(WebKit::WebsiteInlineMediaPlaybackPolicy policy) { m_data.inlineMediaPlaybackPolicy = policy; }
 
-    bool allowSharedProcess() const { return m_data.allowSharedProcess; }
-    void setAllowSharedProcess(bool allowSharedProcess) { m_data.allowSharedProcess = allowSharedProcess; }
+    bool prefersIsolatedProcess() const { return m_data.prefersIsolatedProcess; }
+    void setPrefersIsolatedProcess(bool prefersIsolatedProcess) { m_data.prefersIsolatedProcess = prefersIsolatedProcess; }
 
-    const WebCore::ResourceRequest& NODELETE alternateRequest() const LIFETIME_BOUND;
+    NODELETE const WebCore::ResourceRequest& alternateRequest() const LIFETIME_BOUND;
     void setAlternateRequest(WebCore::ResourceRequest&&);
 
     bool allowsJSHandleCreationInPageWorld() const { return m_data.allowsJSHandleCreationInPageWorld; }
     void setAllowsJSHandleCreationInPageWorld(bool allows) { m_data.allowsJSHandleCreationInPageWorld = allows; }
 
     void setOverrideReferrerForAllRequests(WTF::String&&);
+    const WTF::String& overrideReferrerForAllRequests() const LIFETIME_BOUND { return m_data.overrideReferrerForAllRequests; }
+
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    void setForceDisableAXCustomColorMode(bool value) { m_data.forceDisableAXCustomColorMode = value; }
+    bool forceDisableAXCustomColorMode() const { return m_data.forceDisableAXCustomColorMode; }
+#endif
 
 private:
     WebKit::WebsitePoliciesData copyData() const;

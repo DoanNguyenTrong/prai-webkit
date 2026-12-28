@@ -56,10 +56,10 @@ Ref<MathMLOperatorElement> MathMLOperatorElement::create(const QualifiedName& ta
     return adoptRef(*new MathMLOperatorElement(tagName, document));
 }
 
-MathMLOperatorElement::OperatorChar MathMLOperatorElement::parseOperatorChar(const String& string)
+MathMLOperatorElement::OperatorChar MathMLOperatorElement::parseOperatorChar(StringView string)
 {
     OperatorChar operatorChar;
-    String trimmed = string.trim(isASCIIWhitespaceWithoutFF<UChar>);
+    auto trimmed = string.trim(isASCIIWhitespaceWithoutFF<char16_t>);
     if (trimmed.isEmpty())
         return operatorChar;
 
@@ -83,16 +83,16 @@ MathMLOperatorElement::OperatorChar MathMLOperatorElement::parseOperatorChar(con
 
     if (length == 2) {
         // A surrogate pair encoding a single code point (e.g. U+1EEF0, U+1EEF1).
-        if (auto codePoint = StringView(trimmed).convertToSingleCodePoint()) {
+        if (auto codePoint = trimmed.convertToSingleCodePoint()) {
             setOperatorChar(codePoint.value());
             return operatorChar;
         }
         // Base character followed by U+0338 COMBINING LONG SOLIDUS OVERLAY
         // or U+20D2 COMBINING LONG VERTICAL LINE OVERLAY. The base character
         // is used for dictionary lookup and must not be substituted.
-        constexpr UChar combiningLongSolidusOverlay = 0x0338;
-        constexpr UChar combiningLongVerticalLineOverlay = 0x20D2;
-        UChar second = trimmed[1];
+        constexpr char16_t combiningLongSolidusOverlay = 0x0338;
+        constexpr char16_t combiningLongVerticalLineOverlay = 0x20D2;
+        char16_t second = trimmed[1];
         if (second == combiningLongSolidusOverlay || second == combiningLongVerticalLineOverlay) {
             setOperatorChar(trimmed[0]);
             return operatorChar;
@@ -109,8 +109,15 @@ MathMLOperatorElement::OperatorChar MathMLOperatorElement::parseOperatorChar(con
 
 const MathMLOperatorElement::OperatorChar& MathMLOperatorElement::operatorChar()
 {
-    if (!m_operatorChar)
-        m_operatorChar = parseOperatorChar(textContent());
+    if (!m_operatorChar) {
+        // Per the MathML Core spec, the operator dictionary is only consulted
+        // when "the core operator contains only text content".
+        // https://w3c.github.io/mathml-core/#algorithm-for-determining-the-properties-of-an-embellished-operator
+        if (firstElementChild())
+            m_operatorChar.emplace();
+        else
+            m_operatorChar = parseOperatorChar(textContent());
+    }
     return m_operatorChar.value();
 }
 
@@ -155,7 +162,7 @@ const Property& MathMLOperatorElement::dictionaryProperty()
     return m_dictionaryProperty.value();
 }
 
-static const QualifiedName& NODELETE propertyFlagToAttributeName(MathMLOperatorDictionary::Flag flag)
+NODELETE static const QualifiedName& propertyFlagToAttributeName(MathMLOperatorDictionary::Flag flag)
 {
     switch (flag) {
     case Accent:
@@ -265,10 +272,7 @@ void MathMLOperatorElement::setOperatorFormDirty()
     // that spacing changes from a sibling-triggered form switch take effect at layout.
     m_dictionaryProperty = std::nullopt;
     m_properties.dirtyFlags = MathMLOperatorDictionary::allFlags;
-    if (CheckedPtr renderOperator = dynamicDowncast<RenderMathMLOperator>(renderer())) {
-        renderOperator->updateFromElement();
-        renderOperator->setNeedsLayoutAndInvalidateContentLogicalWidths();
-    }
+    invalidateRendererState();
 }
 
 void MathMLOperatorElement::attributeChanged(const QualifiedName& name, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason attributeModificationReason)
@@ -326,17 +330,13 @@ void MathMLOperatorElement::attributeChanged(const QualifiedName& name, const At
         break;
     }
 
-    if (affectsLayout) {
-        if (CheckedPtr renderOperator = dynamicDowncast<RenderMathMLOperator>(renderer())) {
-            renderOperator->updateFromElement();
-            renderOperator->setNeedsLayoutAndInvalidateContentLogicalWidths();
-        }
-    }
+    if (affectsLayout)
+        invalidateRendererState();
 
     MathMLTokenElement::attributeChanged(name, oldValue, newValue, attributeModificationReason);
 }
 
-RenderPtr<RenderElement> MathMLOperatorElement::createElementRenderer(Style::ComputedStyle&& style, const RenderTreePosition&)
+RenderPtr<RenderElement> MathMLOperatorElement::createElementRenderer(UniqueRef<Style::ComputedStyle>&& style, const RenderTreePosition&)
 {
     return createRenderer<RenderMathMLOperator>(RenderObject::Type::MathMLOperator, *this, WTF::move(style));
 }

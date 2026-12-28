@@ -27,6 +27,7 @@
 #include "ObjectPropertyConditionSet.h"
 
 #include "JSCInlines.h"
+#include <wtf/Borrow.h>
 #include <wtf/ListDump.h>
 
 namespace JSC {
@@ -286,7 +287,7 @@ ObjectPropertyCondition generateCondition(
 }
 
 template<typename Functor>
-ObjectPropertyConditionSet generateConditions(JSGlobalObject* globalObject, Structure* structure, JSObject* prototype, UniquedStringImpl* uid, const Functor& functor)
+ObjectPropertyConditionSet generateConditions(JSGlobalObject* globalObject, Structure* structure, JSObject* prototype, UniquedStringImpl* uid, NOESCAPE const Functor& functor)
 {
     Vector<ObjectPropertyCondition, 8> conditions;
     
@@ -351,7 +352,7 @@ ObjectPropertyConditionSet generateConditions(JSGlobalObject* globalObject, Stru
     }
 
     if (ObjectPropertyConditionSetInternal::verbose)
-        dataLog("Returning conditions: ", listDump(conditions), "\n");
+        dataLog("Returning conditions: ", listDump(borrow(conditions)), "\n");
     return ObjectPropertyConditionSet::create(WTF::move(conditions));
 }
 
@@ -479,7 +480,16 @@ ObjectPropertyConditionSet generateConditionsForInstanceOf(
             if (ObjectPropertyConditionSetInternal::verbose)
                 dataLog("Encountered object: ", RawPointer(object), "\n");
             if (object == prototype) {
-                RELEASE_ASSERT(shouldHit);
+                // The prototype chain can be mutated by user code (e.g. a Proxy
+                // getPrototypeOf trap or a getter) that runs while defaultHasInstance
+                // computes the instanceof result. When that happens, the chain we walk
+                // here may no longer match the result we observed, so we can reach the
+                // prototype even though the operation reported a miss (shouldHit is
+                // false). In that case there is no consistent IC to build, so bail out
+                // and let the caller fall back to the megamorphic case instead of
+                // caching a stale condition set.
+                if (!shouldHit) [[unlikely]]
+                    return false;
                 didHit = true;
                 return true;
             }
@@ -494,7 +504,8 @@ ObjectPropertyConditionSet generateConditionsForInstanceOf(
     if (result.isValid()) {
         if (ObjectPropertyConditionSetInternal::verbose)
             dataLog("didHit = ", didHit, ", shouldHit = ", shouldHit, "\n");
-        RELEASE_ASSERT(didHit == shouldHit);
+        if (didHit != shouldHit) [[unlikely]]
+            return ObjectPropertyConditionSet::invalid();
     }
     return result;
 }
@@ -579,7 +590,7 @@ static std::optional<PrototypeChainCachingStatus> prepareChainForCaching(JSGloba
                 return std::nullopt;
 
             ASSERT(structure->isObject());
-            if (structure->hasBeenFlattenedBefore()) {
+            if (!structure->canFlattenForCaching()) {
                 if (structure->isUncacheableDictionary())
                     return std::nullopt;
                 if (!structure->propertyAccessesAreCacheable())

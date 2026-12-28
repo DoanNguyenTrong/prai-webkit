@@ -59,7 +59,7 @@ WI.DataGrid = class DataGrid extends WI.View
 
         this._cachedScrollTop = NaN;
         this._cachedScrollableOffsetHeight = NaN;
-        this._previousRevealedRowCount = NaN;
+        this._revealedRows = null;
         this._topDataTableMarginHeight = NaN;
         this._bottomDataTableMarginHeight = NaN;
 
@@ -766,7 +766,7 @@ WI.DataGrid = class DataGrid extends WI.View
 
         this.orderedColumns.splice(insertionIndex, 0, columnIdentifier);
 
-        for (var [identifier, existingColumn] of this.columns) {
+        for (let existingColumn of this.columns.values()) {
             var ordinal = existingColumn["ordinal"];
             if (ordinal >= insertionIndex) // Also adjust the "old" column at insertion index.
                 existingColumn["ordinal"] = ordinal + 1;
@@ -862,7 +862,7 @@ WI.DataGrid = class DataGrid extends WI.View
         this.orderedColumns.splice(this.orderedColumns.indexOf(columnIdentifier), 1);
 
         var removedOrdinal = removedColumn["ordinal"];
-        for (var [identifier, column] of this.columns) {
+        for (let column of this.columns.values()) {
             var ordinal = column["ordinal"];
             if (ordinal > removedOrdinal)
                 column["ordinal"] = ordinal - 1;
@@ -969,7 +969,7 @@ WI.DataGrid = class DataGrid extends WI.View
     setColumnVisible(columnIdentifier, visible)
     {
         let column = this.columns.get(columnIdentifier);
-        console.assert(column, "Missing column info for identifier: " + columnIdentifier);
+        console.assert(column, columnIdentifier);
         console.assert(typeof visible === "boolean", "New visible state should be explicit boolean", typeof visible);
 
         if (!column || ("hidden" in column && visible === !column.hidden))
@@ -1064,7 +1064,7 @@ WI.DataGrid = class DataGrid extends WI.View
         // Calculate leading offsets and widths.
         for (let columnIdentifier of this.orderedColumns) {
             let column = this.columns.get(columnIdentifier);
-            console.assert(column, "Missing column data for header cell with columnIdentifier " + columnIdentifier);
+            console.assert(column, columnIdentifier);
             if (!column)
                 continue;
 
@@ -1090,7 +1090,7 @@ WI.DataGrid = class DataGrid extends WI.View
 
     _noteRowsChanged()
     {
-        this._previousRevealedRowCount = NaN;
+        this._revealedRows = null;
 
         this.needsLayout();
     }
@@ -1162,23 +1162,20 @@ WI.DataGrid = class DataGrid extends WI.View
             let belowTopThreshold = !currentTopMargin || this._cachedScrollTop > currentTopMargin + updateOffsetThreshold;
             let aboveBottomThreshold = !currentBottomMargin || this._cachedScrollTop + this._cachedScrollableOffsetHeight < currentTableBottom - updateOffsetThreshold;
 
-            if (belowTopThreshold && aboveBottomThreshold && !heightChanged && !isNaN(this._previousRevealedRowCount))
+            if (belowTopThreshold && aboveBottomThreshold && !heightChanged && this._revealedRows)
                 return;
         }
 
-        let revealedRows = this._rows.filter((row) => row.revealed && !row.hidden);
-
-        this._previousRevealedRowCount = revealedRows.length;
+        this._revealedRows ||= this._rows.filter((row) => row.revealed && !row.hidden);
 
         if (focusedDataGridNode) {
-            let focusedIndex = revealedRows.indexOf(focusedDataGridNode);
-            let firstVisibleRowIndex = this._cachedScrollTop / rowHeight;
-            if (focusedIndex < firstVisibleRowIndex || focusedIndex > firstVisibleRowIndex + visibleRowCount)
-                this._scrollContainerElement.scrollTop = this._cachedScrollTop = (focusedIndex * rowHeight) - (this._cachedScrollableOffsetHeight / 2) + (rowHeight / 2);
+            let focusedRowTop = this._revealedRows.indexOf(focusedDataGridNode) * rowHeight;
+            if (focusedRowTop < this._cachedScrollTop || focusedRowTop + rowHeight > this._cachedScrollTop + this._cachedScrollableOffsetHeight)
+                this._scrollContainerElement.scrollTop = this._cachedScrollTop = focusedRowTop - (this._cachedScrollableOffsetHeight / 2) + (rowHeight / 2);
         }
 
         let topHiddenRowCount = Math.max(0, Math.floor((this._cachedScrollTop - overflowPadding) / rowHeight));
-        let bottomHiddenRowCount = Math.max(0, this._previousRevealedRowCount - topHiddenRowCount - visibleRowCount);
+        let bottomHiddenRowCount = Math.max(0, this._revealedRows.length - topHiddenRowCount - visibleRowCount);
 
         let marginTop = topHiddenRowCount * rowHeight;
         let marginBottom = bottomHiddenRowCount * rowHeight;
@@ -1200,7 +1197,7 @@ WI.DataGrid = class DataGrid extends WI.View
 
         let dataTableBodyElementFragment = document.createDocumentFragment();
         for (let i = topHiddenRowCount; i < topHiddenRowCount + visibleRowCount; ++i) {
-            let rowDataGridNode = revealedRows[i];
+            let rowDataGridNode = this._revealedRows[i];
             if (!rowDataGridNode)
                 continue;
             dataTableBodyElementFragment.appendChild(rowDataGridNode.element);
@@ -1379,6 +1376,8 @@ WI.DataGrid = class DataGrid extends WI.View
             return reverseFactor * comparator(aNode, bNode);
         }
 
+        if (this._sortNodesRequestId)
+            window.cancelAnimationFrame(this._sortNodesRequestId);
         this._sortNodesRequestId = undefined;
         this._sortNodesComparator = null;
 
@@ -1680,7 +1679,7 @@ WI.DataGrid = class DataGrid extends WI.View
 
         let columnIdentifier = headerCellElement.columnIdentifier;
         let column = this.columns.get(columnIdentifier);
-        console.assert(column, "Missing column info for identifier: " + columnIdentifier);
+        console.assert(column, columnIdentifier);
         if (!column)
             return;
 
@@ -1940,8 +1939,6 @@ WI.DataGrid = class DataGrid extends WI.View
             child.didResizeColumn(rightColumnIdentifier);
             child = child.traverseNextNode(skipHidden, this, dontPopulate);
         }
-
-        event.preventDefault();
     }
 
     resizerDragEnded(resizer)
@@ -2110,7 +2107,7 @@ WI.DataGrid = class DataGrid extends WI.View
 
         const skipUnrevealed = true;
         const dontPopulate = true;
-        while (dataGridNode = dataGridNode.traversePreviousNode(skipUnrevealed, dontPopulate)) {
+        while ((dataGridNode = dataGridNode.traversePreviousNode(skipUnrevealed, dontPopulate))) {
             if (dataGridNode.selectable && (!dataGridNode.isPlaceholderNode || operation === WI.SelectionController.Operation.Direct))
                 return this.selectionItemForDataGridNode(dataGridNode);
         }
@@ -2128,7 +2125,7 @@ WI.DataGrid = class DataGrid extends WI.View
         const skipUnrevealed = true;
         const stayWithin = null;
         const dontPopulate = true;
-        while (dataGridNode = dataGridNode.traverseNextNode(skipUnrevealed, stayWithin, dontPopulate)) {
+        while ((dataGridNode = dataGridNode.traverseNextNode(skipUnrevealed, stayWithin, dontPopulate))) {
             if (dataGridNode.selectable && (!dataGridNode.isPlaceholderNode || operation === WI.SelectionController.Operation.Direct))
                 return this.selectionItemForDataGridNode(dataGridNode);
         }

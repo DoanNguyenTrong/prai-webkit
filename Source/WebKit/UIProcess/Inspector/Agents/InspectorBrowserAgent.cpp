@@ -32,6 +32,7 @@
 #include "WebPageProxy.h"
 #include "WebsiteDataStore.h"
 #include <JavaScriptCore/InspectorProtocolObjects.h>
+#include <wtf/Borrow.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
 #include <wtf/RefPtr.h>
@@ -47,7 +48,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(InspectorBrowserAgent);
 InspectorBrowserAgent::InspectorBrowserAgent(WebPageAgentContext& context)
     : InspectorAgentBase("Browser"_s, context)
     , m_frontendDispatcher(makeUniqueRef<Inspector::BrowserFrontendDispatcher>(context.frontendRouter.get()))
-    , m_backendDispatcher(Inspector::BrowserBackendDispatcher::create(context.backendDispatcher.get(), this))
+    , m_backendDispatcher(Inspector::BrowserBackendDispatcher::create(protect(context.backendDispatcher), this))
     , m_inspectedPage(context.inspectedPage)
 {
 }
@@ -93,7 +94,7 @@ void InspectorBrowserAgent::extensionsEnabled(HashMap<String, String>&& extensio
     ASSERT(enabled());
 
     auto extensionsPayload = JSON::ArrayOf<Inspector::Protocol::Browser::Extension>::create();
-    for (auto& [id, name] : extensionIDToName) {
+    for (auto& [id, name] : borrow(extensionIDToName)) {
         auto extensionPayload = Inspector::Protocol::Browser::Extension::create()
             .setExtensionId(id)
             .setName(name)
@@ -109,7 +110,7 @@ void InspectorBrowserAgent::extensionsDisabled(HashSet<String>&& extensionIDs)
 
     auto extensionIdsPayload = JSON::ArrayOf<String>::create();
     for (auto& extensionId : extensionIDs)
-        extensionIdsPayload->addItem(extensionId);
+        extensionIdsPayload->addItem(extensionId.impl());
     m_frontendDispatcher->extensionsDisabled(WTF::move(extensionIdsPayload));
 }
 

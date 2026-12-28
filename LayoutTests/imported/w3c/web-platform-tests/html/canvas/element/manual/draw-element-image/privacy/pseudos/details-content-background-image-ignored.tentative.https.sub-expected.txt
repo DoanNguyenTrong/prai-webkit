@@ -1,0 +1,5 @@
+Details
+A
+
+PASS drawElementImage does not paint corss-origin background in ::details-content
+

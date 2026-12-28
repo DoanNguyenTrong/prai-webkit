@@ -75,14 +75,36 @@ void ScrollingTreeFrameHostingNode::setLayerHostingContextIdentifier(std::option
 void ScrollingTreeFrameHostingNode::removeHostedChildren()
 {
     auto hostedChildren = std::exchange(m_hostedChildren, { });
-    for (auto& children : hostedChildren)
-        scrollingTree()->removeNode(children->scrollingNodeID());
+    if (hostedChildren.isEmpty())
+        return;
+
+    // The hosting node stays in the tree, so detach the removed subtree's root from it. Otherwise the next
+    // commit of the hosted frame appends its new root after the dead one. ScrollingTreeNode::removeAllChildren()
+    // can't be used here because it requires being in a commit.
+    for (auto& child : std::exchange(m_children, { }))
+        child->setParent(nullptr);
+
+    // Every node of the hosted subtree is registered as a hosted child, and they all come from the
+    // same commit, so any of them identifies the frame whose state tree we are discarding.
+    auto hostedFrameID = (*hostedChildren.begin())->frameIdentifier();
+
+    RefPtr scrollingTree = this->scrollingTree();
+    for (auto& child : hostedChildren)
+        scrollingTree->removeNode(child->scrollingNodeID());
+
+    scrollingTree->hostedSubtreeNeedsFullCommit(hostedFrameID);
+}
+
+bool ScrollingTreeFrameHostingNode::hostsNodesFromProcess(ProcessIdentifier processIdentifier) const
+{
+    return std::ranges::any_of(m_hostedChildren, [&](auto& child) {
+        return child->scrollingNodeID().processIdentifier() == processIdentifier;
+    });
 }
 
 void ScrollingTreeFrameHostingNode::willBeDestroyed()
 {
-    if (m_hostingContext)
-        scrollingTree()->removeFrameHostingNode(*m_hostingContext);
+    scrollingTree()->removeFrameHostingNode(*this);
     removeHostedChildren();
 }
 

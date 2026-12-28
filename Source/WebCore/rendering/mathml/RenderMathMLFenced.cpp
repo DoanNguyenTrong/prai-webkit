@@ -34,7 +34,6 @@
 #include "MathMLRowElement.h"
 #include "RenderBoxInlines.h"
 #include "RenderBoxModelObjectInlines.h"
-#include "RenderInline.h"
 #include "RenderMathMLFencedOperator.h"
 #include "RenderText.h"
 #include "RenderTreeBuilder.h"
@@ -50,7 +49,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderMathMLFenced);
 static constexpr auto gOpeningBraceChar = "("_s;
 static constexpr auto gClosingBraceChar = ")"_s;
 
-RenderMathMLFenced::RenderMathMLFenced(MathMLRowElement& element, Style::ComputedStyle&& style)
+RenderMathMLFenced::RenderMathMLFenced(MathMLRowElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderMathMLRow(Type::MathMLFenced, element, WTF::move(style))
 {
     ASSERT(isRenderMathMLFenced());
@@ -58,7 +57,7 @@ RenderMathMLFenced::RenderMathMLFenced(MathMLRowElement& element, Style::Compute
 
 RenderMathMLFenced::~RenderMathMLFenced() = default;
 
-void RenderMathMLFenced::updateFromElement()
+void RenderMathMLFenced::updateFenceCharacters()
 {
     const Ref fenced = element();
 
@@ -77,7 +76,7 @@ void RenderMathMLFenced::updateFromElement()
             if (!deprecatedIsSpaceOrNewline(separators[i]))
                 characters.append(separators[i]);
         }
-        m_separators = !characters.length() ? 0 : characters.toString().impl();
+        m_separators = !characters.length() ? nullptr : characters.releaseStringImpl();
     } else {
         // The separator defaults to a single comma.
         m_separators = StringImpl::create(","_s);
@@ -87,7 +86,7 @@ void RenderMathMLFenced::updateFromElement()
         // FIXME: The mfenced element fails to update dynamically when its open, close and separators attributes are changed (https://bugs.webkit.org/show_bug.cgi?id=57696).
         if (CheckedPtr fencedOperator = dynamicDowncast<RenderMathMLFencedOperator>(*firstChild()))
             fencedOperator->updateOperatorContent(m_open);
-        m_closeFenceRenderer->updateOperatorContent(m_close);
+        protect(m_closeFenceRenderer)->updateOperatorContent(m_close);
     }
 }
 

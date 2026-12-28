@@ -29,6 +29,7 @@
 #include "config.h"
 #include "Archive.h"
 
+#include <wtf/Borrow.h>
 #include <wtf/RunLoop.h>
 #include <wtf/Scope.h>
 
@@ -46,14 +47,14 @@ void Archive::clearAllSubframeArchives()
 void Archive::clearAllSubframeArchives(HashSet<Ref<Archive>>& clearedArchives)
 {
     ASSERT(clearedArchives.contains(*this));
-    for (auto& archive : m_subframeArchives) {
+    for (Ref archive : borrow(m_subframeArchives)) {
         if (clearedArchives.add(archive).isNewEntry)
             archive->clearAllSubframeArchives(clearedArchives);
     }
     m_subframeArchives.clear();
 }
 
-Expected<Vector<String>, ArchiveError> Archive::saveResourcesToDisk(const String& directory)
+std::expected<Vector<String>, ArchiveError> Archive::saveResourcesToDisk(const String& directory)
 {
     ASSERT(!RunLoop::isMain());
 
@@ -66,7 +67,7 @@ Expected<Vector<String>, ArchiveError> Archive::saveResourcesToDisk(const String
     auto cleanup = makeScopeExit([&] {
         if (hasError) {
             for (auto filePath : filePaths)
-                FileSystem::deleteFile(filePath);
+                FileSystem::deleteFile(filePath.impl());
         }
     });
 

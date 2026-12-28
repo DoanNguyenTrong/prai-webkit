@@ -25,6 +25,8 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUCanvasAlphaMode.h"
 #include "GPUCanvasToneMapping.h"
 #include "GPUDevice.h"
@@ -37,7 +39,7 @@
 namespace WebCore {
 
 struct GPUCanvasConfiguration {
-    WebGPU::CanvasConfiguration convertToBacking(bool reportValidationErrors) const
+    WebGPUCanvasConfiguration convertToBacking(bool reportValidationErrors) const
     {
         return {
             device->backing(),
@@ -63,3 +65,5 @@ struct GPUCanvasConfiguration {
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

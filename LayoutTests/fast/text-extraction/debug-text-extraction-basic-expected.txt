@@ -1,23 +1,24 @@
 root
-    role=banner
+    banner
         label='Main Page Title' 'Welcome to Test Page' […]
     navigation label='Main navigation'
-        list
-            link uid=… url=mailto:wenson_hsieh@apple.com 'Section 1' […]
-            link uid=… url=https://example.com/ 'Section 2' […]
-    role=main
+        link uid=… url=mailto:wenson_hsieh@apple.com 'Section 1' […]
+        link uid=… url=https://example.com/ 'Section 2' […]
+    main
         section label='Interactive Elements'
             button uid=… describedby='This button does nothing' label='Test button' 'Click Me' […]
             'This button does nothing' […]
             input uid=… […] placeholder='Enter text here'
-            uid=… role=button 'Clickable Div' […]
+            button uid=… 'Clickable Div' […]
             uid=… clickable 'Clickable Div 2' […]
+            button uid=… disabled 'Wrapped Button Label' […]
+            'This is inside a container that is only disabled.' […]
             image uid=… […] clickable
         section label='ARIA Labeling Examples'
             'Name Field' […]
             'Description' […]
             input uid=… […] labelledby='Name Field' placeholder='Your name'
-            role=region labelledby=Description 'This region is labeled by another element.' […]
+            region labelledby=Description 'This region is labeled by another element.' […]
             input uid=… […] labelledby='Name Field' placeholder='Full name'
             'User Profile' […]
             labelledby='User Profile'
@@ -30,14 +31,18 @@ root
                 'This is some article content with highlighted text.' […]
             label='Related information'
                 'Related Links' […]
-                list
-                    link uid=… url=https://webkit.org/ 'Example Link' […]
-                        canvas uid=… […]
-                    link uid=… url=https://apple.com/ 'Test Link' […]
-            role=region
-                role=status 'Ready' […]
+                link uid=… url=https://webkit.org/ 'Example Link' […]
+                    canvas uid=… […]
+                link uid=… url=https://apple.com/ 'Test Link' […]
+            region
+                status 'Ready' […]
                 button uid=… 'Update Status' […]
                     canvas uid=… […]
+                button uid=… 'Password: ********' […]
+                    canvas uid=… […]
+                button uid=… 'Email:' […]
+                    canvas uid=… […]
+                    'jane@example.com' […]
             label='Figure 1'
                 canvas uid=… […]
             textarea uid=… 'This is a text box' […]
@@ -57,9 +62,8 @@ root
             button uid=… class=user-menu-btn 'MN' […]
             button uid=… 'Sign In' […]
             button uid=… label=Profile 'YZ' […]
-            uid=… role=button class=account-btn
-                image uid=… […]
+            button uid=… class=account-btn
             input uid=… […] placeholder=Username
     'Footer content with' […]
-    role=img label='copyright symbol' '©' […]
+    image label='copyright symbol' '©' […]
     '2024' […]

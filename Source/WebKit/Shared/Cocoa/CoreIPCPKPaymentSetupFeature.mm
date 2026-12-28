@@ -31,6 +31,7 @@
 #import "ArgumentCodersCocoa.h"
 #import "Logging.h"
 #import "WKKeyedCoder.h"
+#import <wtf/Borrow.h>
 #import <wtf/cocoa/TypeCastsCocoa.h>
 #import <pal/cocoa/PassKitSoftLink.h>
 
@@ -49,8 +50,7 @@ CoreIPCPKPaymentSetupFeature::CoreIPCPKPaymentSetupFeature(PKPaymentSetupFeature
     CoreIPCPKPaymentSetupFeatureData data;
 
     if (RetainPtr identifiersSet = dynamic_objc_cast<NSSet>([dictionary.get() objectForKey:@"identifiers"])) {
-        Vector<RetainPtr<NSString>> identifiersVector;
-        identifiersVector.reserveInitialCapacity([identifiersSet.get() count]);
+        Vector<RetainPtr<NSString>> identifiersVector(ReserveCapacityTag { }, [identifiersSet.get() count]);
         for (NSString *identifier in identifiersSet.get()) {
             if ([identifier isKindOfClass:NSString.class])
                 identifiersVector.append(identifier);
@@ -134,7 +134,7 @@ RetainPtr<id> CoreIPCPKPaymentSetupFeature::toID() const
 
     if (m_data->identifiers) {
         RetainPtr identifiersSet = adoptNS([[NSMutableSet alloc] initWithCapacity:m_data->identifiers->size()]);
-        for (auto& identifier : *m_data->identifiers)
+        for (auto& identifier : borrow(*m_data->identifiers))
             [identifiersSet addObject:identifier.get()];
         [dictionary setObject:identifiersSet.get() forKey:@"identifiers"];
     }

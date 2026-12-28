@@ -32,8 +32,7 @@
 #include "DeprecatedCSSOMPrimitiveValue.h"
 #include "Document.h"
 
-namespace WebCore {
-namespace CSS {
+namespace WebCore::CSS {
 
 // MARK: - Serialization
 
@@ -41,7 +40,7 @@ void Serialize<URL>::operator()(StringBuilder& builder, const SerializationConte
 {
     // https://drafts.csswg.org/cssom/#serialize-a-url
 
-    builder.append(nameLiteralForSerialization(CSSValueUrl), '(');
+    builder.append(nameLiteralForSerialization(CSSValueID::Url), '(');
 
     if (!value.resolved.isNull()) {
         if (auto replacementURLString = context.replacementURLStrings.get(value.resolved.string()); !replacementURLString.isEmpty())
@@ -65,6 +64,10 @@ void Serialize<URL>::operator()(StringBuilder& builder, const SerializationConte
         builder.append(' ');
         serializationForCSS(builder, context, *value.modifiers.referrerPolicy);
     }
+    if (!value.modifiers.linkParameters.isEmpty()) {
+        builder.append(' ');
+        serializationForCSS(builder, context, value.modifiers.linkParameters);
+    }
 
     builder.append(')');
 }
@@ -86,10 +89,10 @@ Ref<DeprecatedCSSOMValue> DeprecatedCSSOMValueCreation<URL>::operator()(CSSValue
 static URL completeURL(const WTF::String& string, const WTF::URL& baseURL)
 {
     if (string.isEmpty() || string.startsWith('#'))
-        return URL { .specified = string, .resolved = WTF::URL { string }, .modifiers = { } };
+        return URL { .specified = string, .resolved = WTF::URL { string.impl() }, .modifiers = { } };
     if (baseURL.isNull() || baseURL.isAboutBlank())
         return URL { .specified = string, .resolved = WTF::URL { }, .modifiers = { } };
-    return URL { .specified = string, .resolved = WTF::URL { baseURL, string }, .modifiers = { } };
+    return URL { .specified = string, .resolved = WTF::URL { baseURL, string.impl() }, .modifiers = { } };
 }
 
 std::optional<URL> completeURL(const WTF::String& string, const CSSParserContext& context)
@@ -101,7 +104,7 @@ std::optional<URL> completeURL(const WTF::String& string, const CSSParserContext
     if (context.mode == WebVTTMode && !result.resolved.protocolIsData())
         return { };
 
-    result.modifiers.loadedFromOpaqueSource = context.loadedFromOpaqueSource;
+    result.provenance = context.provenance();
 
     return result;
 }
@@ -116,7 +119,7 @@ std::optional<URL> completeURL(const WTF::String& string, const Document& docume
 URL resolve(URL&& url)
 {
     if (url.resolved.isNull())
-        url.resolved = WTF::URL { url.specified };
+        url.resolved = WTF::URL { url.specified.impl() };
     return url;
 }
 
@@ -127,5 +130,4 @@ bool mayDependOnBaseURL(const URL& url)
         && !url.resolved.protocolIsData();
 }
 
-} // namespace CSS
-} // namespace WebCore
+} // namespace WebCore::CSS

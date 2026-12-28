@@ -70,23 +70,21 @@ public:
     void updateBeforeLayout();
     void adjustScrollPositionForAnchoring();
 
-    void NODELETE willDispatchScrollEvent();
-    void NODELETE didDispatchScrollEvent();
+    NODELETE void willDispatchScrollEvent();
+    NODELETE void didDispatchScrollEvent();
 
-    void NODELETE notifyChildHadSuppressingStyleChange(RenderElement&);
-
-    bool hasAnchorElement() const { return !!m_anchorObject; }
+    NODELETE void notifyChildHadSuppressingStyleChange(RenderElement&);
 
     // These nest.
-    void NODELETE startSuppressingScrollAnchoring();
-    void NODELETE stopSuppressingScrollAnchoring();
+    NODELETE void startSuppressingScrollAnchoring();
+    NODELETE void stopSuppressingScrollAnchoring();
 
 private:
 
     class DisablementHeuristic {
     public:
         bool disabledByHeuristic(IntSize adjustment);
-        void reset();
+        NODELETE void reset();
 
     private:
         Markable<ApproximateTime> m_nextEnablementTime;
@@ -101,7 +99,7 @@ private:
         return status == AnchorSearchStatus::Constrain || status == AnchorSearchStatus::Choose;
     }
 
-    LocalFrameView& frameView() const;
+    NODELETE LocalFrameView& frameView() const;
 
     bool findPriorityCandidate(Document&);
 
@@ -111,7 +109,7 @@ private:
     AnchorSearchStatus findAnchorInOutOfFlowObjects(RenderObject&);
     AnchorSearchStatus findAnchorRecursive(RenderObject*);
 
-    RenderBox* NODELETE scrollableAreaBox() const;
+    NODELETE RenderBox* scrollableAreaBox() const;
 
     struct Rects {
         FloatRect boundsRelativeToScrolledContent;
@@ -125,10 +123,10 @@ private:
 
     void invalidate();
     void chooseAnchorElement(Document&, RenderBox& scrollerBox);
-    bool NODELETE anchoringSuppressedByStyleChange() const;
+    NODELETE bool anchoringSuppressedByStyleChange() const;
     void updateScrollableAreaRegistration();
 
-    CheckedRef<ScrollableArea> m_owningScrollableArea;
+    const CheckedRef<ScrollableArea> m_owningScrollableArea;
     SingleThreadWeakPtr<RenderObject> m_anchorObject;
     FloatPoint m_lastAnchorOffset;
 

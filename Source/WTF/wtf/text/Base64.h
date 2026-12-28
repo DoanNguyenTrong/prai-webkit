@@ -53,27 +53,27 @@ struct Base64Specification {
 // Rather than being perfectly precise, this is a bit conservative.
 static constexpr unsigned maximumBase64EncoderInputBufferSize = std::numeric_limits<unsigned>::max() / 77 * 76 / 4 * 3 - 2;
 
-WTF_EXPORT_PRIVATE unsigned calculateBase64EncodedSize(size_t inputLength, OptionSet<Base64EncodeOption>);
+NODELETE WTF_EXPORT_PRIVATE unsigned calculateBase64EncodedSize(size_t inputLength, OptionSet<Base64EncodeOption>);
 
 template<typename CharacterType> bool isBase64OrBase64URLCharacter(CharacterType);
 
-WTF_EXPORT_PRIVATE void NODELETE base64Encode(std::span<const std::byte>, std::span<char16_t>, OptionSet<Base64EncodeOption> = { });
+NODELETE WTF_EXPORT_PRIVATE void base64Encode(std::span<const std::byte>, std::span<char16_t>, OptionSet<Base64EncodeOption> = { });
 WTF_EXPORT_PRIVATE void base64Encode(std::span<const std::byte>, std::span<Latin1Character>, OptionSet<Base64EncodeOption> = { });
 
 WTF_EXPORT_PRIVATE Vector<uint8_t> base64EncodeToVector(std::span<const std::byte>, OptionSet<Base64EncodeOption> = { });
 Vector<uint8_t> base64EncodeToVector(std::span<const uint8_t>, OptionSet<Base64EncodeOption> = { });
 
-WTF_EXPORT_PRIVATE String base64EncodeToString(std::span<const std::byte>, OptionSet<Base64EncodeOption> = { });
-String base64EncodeToString(std::span<const uint8_t>, OptionSet<Base64EncodeOption> = { });
+WTF_EXPORT_PRIVATE RefPtr<StringImpl> base64EncodeToString(std::span<const std::byte>, OptionSet<Base64EncodeOption> = { });
+RefPtr<StringImpl> base64EncodeToString(std::span<const uint8_t>, OptionSet<Base64EncodeOption> = { });
 
-WTF_EXPORT_PRIVATE String base64EncodeToStringReturnNullIfOverflow(std::span<const std::byte>, OptionSet<Base64EncodeOption> = { });
-String base64EncodeToStringReturnNullIfOverflow(const CString&, OptionSet<Base64EncodeOption> = { });
+WTF_EXPORT_PRIVATE RefPtr<StringImpl> base64EncodeToStringReturnNullIfOverflow(std::span<const std::byte>, OptionSet<Base64EncodeOption> = { });
+RefPtr<StringImpl> base64EncodeToStringReturnNullIfOverflow(StringView latin1, OptionSet<Base64EncodeOption> = { });
 
 WTF_EXPORT_PRIVATE std::optional<Vector<uint8_t>> base64Decode(std::span<const std::byte>, OptionSet<Base64DecodeOption> = { });
 WTF_EXPORT_PRIVATE std::optional<Vector<uint8_t>> base64Decode(StringView, OptionSet<Base64DecodeOption> = { });
 std::optional<Vector<uint8_t>> base64Decode(std::span<const uint8_t>, OptionSet<Base64DecodeOption> = { });
 
-WTF_EXPORT_PRIVATE String base64DecodeToString(StringView, OptionSet<Base64DecodeOption> = { });
+WTF_EXPORT_PRIVATE RefPtr<StringImpl> base64DecodeToString(StringView, OptionSet<Base64DecodeOption> = { });
 
 // All the same functions modified for base64url, as defined in RFC 4648.
 // This format uses '-' and '_' instead of '+' and '/' respectively.
@@ -81,8 +81,8 @@ WTF_EXPORT_PRIVATE String base64DecodeToString(StringView, OptionSet<Base64Decod
 Vector<uint8_t> base64URLEncodeToVector(std::span<const std::byte>);
 Vector<uint8_t> base64URLEncodeToVector(std::span<const uint8_t>);
 
-String base64URLEncodeToString(std::span<const std::byte>);
-String base64URLEncodeToString(std::span<const uint8_t>);
+RefPtr<StringImpl> base64URLEncodeToString(std::span<const std::byte>);
+RefPtr<StringImpl> base64URLEncodeToString(std::span<const uint8_t>);
 
 std::optional<Vector<uint8_t>> base64URLDecode(StringView);
 inline std::optional<Vector<uint8_t>> base64URLDecode(ASCIILiteral literal) { return base64URLDecode(StringView { literal }); }
@@ -102,19 +102,21 @@ inline Vector<uint8_t> base64EncodeToVector(std::span<const uint8_t> input, Opti
     return base64EncodeToVector(std::as_bytes(input), options);
 }
 
-inline String base64EncodeToString(std::span<const uint8_t> input, OptionSet<Base64EncodeOption> options)
+inline RefPtr<StringImpl> base64EncodeToString(std::span<const uint8_t> input, OptionSet<Base64EncodeOption> options)
 {
     return base64EncodeToString(std::as_bytes(input), options);
 }
 
-inline String base64EncodeToStringReturnNullIfOverflow(std::span<const uint8_t> input, OptionSet<Base64EncodeOption> options)
+inline RefPtr<StringImpl> base64EncodeToStringReturnNullIfOverflow(std::span<const uint8_t> input, OptionSet<Base64EncodeOption> options)
 {
     return base64EncodeToStringReturnNullIfOverflow(std::as_bytes(input), options);
 }
 
-inline String base64EncodeToStringReturnNullIfOverflow(const CString& input, OptionSet<Base64EncodeOption> options)
+inline RefPtr<StringImpl> base64EncodeToStringReturnNullIfOverflow(StringView latin1, OptionSet<Base64EncodeOption> options)
 {
-    return base64EncodeToStringReturnNullIfOverflow(std::as_bytes(input.span()), options);
+    if (latin1.is8Bit())
+        return base64EncodeToStringReturnNullIfOverflow(std::as_bytes(latin1.span8()), options);
+    return base64EncodeToStringReturnNullIfOverflow(std::as_bytes(makeLatin1CString(latin1).span()), options);
 }
 
 inline std::optional<Vector<uint8_t>> base64Decode(std::span<const uint8_t> input, OptionSet<Base64DecodeOption> options)
@@ -132,12 +134,12 @@ inline Vector<uint8_t> base64URLEncodeToVector(std::span<const uint8_t> input)
     return base64EncodeToVector(input, { Base64EncodeOption::URL, Base64EncodeOption::OmitPadding });
 }
 
-inline String base64URLEncodeToString(std::span<const std::byte> input)
+inline RefPtr<StringImpl> base64URLEncodeToString(std::span<const std::byte> input)
 {
     return base64EncodeToString(input, { Base64EncodeOption::URL, Base64EncodeOption::OmitPadding });
 }
 
-inline String base64URLEncodeToString(std::span<const uint8_t> input)
+inline RefPtr<StringImpl> base64URLEncodeToString(std::span<const uint8_t> input)
 {
     return base64EncodeToString(input, { Base64EncodeOption::URL, Base64EncodeOption::OmitPadding });
 }
@@ -206,7 +208,9 @@ private:
 enum class Alphabet : uint8_t { Base64, Base64URL };
 enum class LastChunkHandling : uint8_t { Loose, Strict, StopBeforePartial };
 enum class FromBase64ShouldThrowError: bool { No, Yes };
-WTF_EXPORT_PRIVATE std::tuple<FromBase64ShouldThrowError, size_t, size_t> fromBase64(StringView, std::span<uint8_t>, Alphabet, LastChunkHandling);
+enum class OutputSizeIsMaxLength : bool { No, Yes };
+
+WTF_EXPORT_PRIVATE std::tuple<FromBase64ShouldThrowError, size_t, size_t> fromBase64(StringView, std::span<uint8_t>, Alphabet, LastChunkHandling, OutputSizeIsMaxLength);
 WTF_EXPORT_PRIVATE size_t maxLengthFromBase64(StringView);
 
 } // namespace WTF
@@ -224,3 +228,4 @@ using WTF::base64URLEncoded;
 using WTF::isBase64OrBase64URLCharacter;
 using WTF::fromBase64;
 using WTF::maxLengthFromBase64;
+using WTF::OutputSizeIsMaxLength;

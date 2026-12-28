@@ -30,7 +30,6 @@
 
 #pragma once
 
-#include "BytecodeGeneratorBase.h"
 #include "BytecodeStructs.h"
 #include "CodeBlock.h"
 #include "Instruction.h"
@@ -102,9 +101,9 @@ namespace JSC {
         enum VariableKind { NormalVariable, SpecialVariable };
 
         Variable() = default;
-        
-        Variable(const Identifier& ident)
-            : m_ident(ident)
+
+        Variable(UniquedStringImpl* uid)
+            : m_ident(uid)
             , m_local(nullptr)
             , m_attributes(0)
             , m_kind(NormalVariable) // This is somewhat meaningless here for this kind of Variable.
@@ -113,8 +112,8 @@ namespace JSC {
         {
         }
 
-        Variable(const Identifier& ident, VarOffset offset, RegisterID* local, unsigned attributes, VariableKind kind, int symbolTableConstantIndex, bool isLexicallyScoped)
-            : m_ident(ident)
+        Variable(UniquedStringImpl* uid, VarOffset offset, RegisterID* local, unsigned attributes, VariableKind kind, int symbolTableConstantIndex, bool isLexicallyScoped)
+            : m_ident(uid)
             , m_offset(offset)
             , m_local(local)
             , m_attributes(attributes)
@@ -129,9 +128,9 @@ namespace JSC {
         // direct arguments object.
         bool isResolved() const { return !!m_offset; }
         int symbolTableConstantIndex() const { ASSERT(isResolved() && !isSpecial()); return m_symbolTableConstantIndex; }
-        
-        const Identifier& ident() const { return m_ident; }
-        
+
+        UniquedStringImpl* ident() const { return m_ident; }
+
         VarOffset offset() const { return m_offset; }
         bool isLocal() const { return m_offset.isStack(); }
         RegisterID* local() const { return m_local; }
@@ -146,7 +145,7 @@ namespace JSC {
         friend bool operator==(const Variable&, const Variable&) = default;
 
     private:
-        Identifier m_ident;
+        RefPtr<UniquedStringImpl> m_ident;
         VarOffset m_offset { };
         RegisterID* m_local { nullptr };
         unsigned m_attributes { 0 };
@@ -214,10 +213,12 @@ namespace JSC {
 
         size_t numberOfJumps() const { return m_jumps.size(); }
         FinallyJump& jumps(size_t i) { return m_jumps[i]; }
+        unsigned localScopeCountBeforeTry() const { return m_localScopeCountBeforeTry; }
 
     private:
         FinallyContext* m_outerContext { nullptr };
         Label* m_finallyLabel { nullptr };
+        unsigned m_localScopeCountBeforeTry { 0 };
         Checked<uint32_t, WTF::CrashOnOverflow> m_numberOfBreaksOrContinues;
         bool m_handlesReturns { false };
         Vector<FinallyJump> m_jumps;
@@ -261,9 +262,9 @@ namespace JSC {
 
         RegisterID* local() const { return m_localRegister.get(); }
         RegisterID* propertyName() const { return m_propertyName.get(); }
-        RegisterID* propertyOffset() const { return m_propertyOffset.get(); }
-        RegisterID* enumerator() const { return m_enumerator.get(); }
-        RegisterID* mode() const { return m_mode.get(); }
+        RegisterID* propertyOffset() const LIFETIME_BOUND { return m_propertyOffset.get(); }
+        RegisterID* enumerator() const LIFETIME_BOUND { return m_enumerator.get(); }
+        RegisterID* mode() const LIFETIME_BOUND { return m_mode.get(); }
         const std::optional<Variable>& baseVariable() const LIFETIME_BOUND { return m_baseVariable; }
 
         void addGetInst(unsigned instIndex, int propertyRegIndex)
@@ -301,11 +302,11 @@ namespace JSC {
         void finalize(BytecodeGenerator&, UnlinkedCodeBlockGenerator*, unsigned bodyBytecodeEndOffset);
 
     private:
-        RefPtr<RegisterID> m_localRegister;
-        RefPtr<RegisterID> m_propertyName;
-        RefPtr<RegisterID> m_propertyOffset;
-        RefPtr<RegisterID> m_enumerator;
-        RefPtr<RegisterID> m_mode;
+        const RefPtr<RegisterID> m_localRegister;
+        const RefPtr<RegisterID> m_propertyName;
+        const RefPtr<RegisterID> m_propertyOffset;
+        const RefPtr<RegisterID> m_enumerator;
+        const RefPtr<RegisterID> m_mode;
         std::optional<Variable> m_baseVariable;
         bool m_isValid { true };
         unsigned m_bodyBytecodeStartOffset;
@@ -318,6 +319,8 @@ namespace JSC {
     struct TryData {
         Ref<Label> target;
         HandlerType handlerType;
+        unsigned localScopeCountBeforeTry { 0 };
+        bool scopeRegisterMayBeClobbered { false };
     };
 
     struct TryContext {
@@ -344,21 +347,13 @@ namespace JSC {
         bool hasAwaitUsing { false };
     };
 
-    struct JSGeneratorTraits {
-        using OpcodeTraits = JSOpcodeTraits;
-        using OpcodeID = ::JSC::OpcodeID;
-        using OpNop = ::JSC::OpNop;
-        using CodeBlock = std::unique_ptr<UnlinkedCodeBlockGenerator>;
-        using InstructionType = JSInstruction;
-        static constexpr OpcodeID opcodeForDisablingOptimizations = op_debug;
-    };
-
-    class BytecodeGenerator : public BytecodeGeneratorBase<JSGeneratorTraits> {
+    class BytecodeGenerator {
         WTF_MAKE_TZONE_ALLOCATED(BytecodeGenerator);
         WTF_MAKE_NONCOPYABLE(BytecodeGenerator);
 
         friend class FinallyContext;
         friend class ForInContext;
+        friend class Label;
         friend class StrictModeScope;
 
         template <typename OldOpType, typename NewOpType, typename TupleType>
@@ -376,9 +371,9 @@ namespace JSC {
         
         VM& vm() const { return m_vm; }
         ParserArena& parserArena() const LIFETIME_BOUND { return m_scopeNode->parserArena(); }
-        const CommonIdentifiers& propertyNames() const { return *m_vm.propertyNames; }
 
         bool isConstructor() const { return m_codeBlock->isConstructor(); }
+        bool allowsTailCallOptimization() const { return m_allowTailCallOptimization; }
         DerivedContextType derivedContextType() const { return m_derivedContextType; }
         bool usesArrowFunction() const { return m_scopeNode->usesArrowFunction(); }
         bool needsToUpdateArrowFunctionContext() const { return m_needsToUpdateArrowFunctionContext; }
@@ -413,15 +408,15 @@ namespace JSC {
             return result;
         }
 
-        bool isArgumentNumber(const Identifier&, int);
+        bool isArgumentNumber(UniquedStringImpl*, int);
 
-        Variable variable(const Identifier&, ThisResolutionType = ThisResolutionType::Local);
-        
+        Variable variable(UniquedStringImpl*, ThisResolutionType = ThisResolutionType::Local);
+
         enum ExistingVariableMode { VerifyExisting, IgnoreExisting };
-        void createVariable(const Identifier&, VarKind, SymbolTable*, ExistingVariableMode = VerifyExisting); // Creates the variable, or asserts that the already-created variable is sufficiently compatible.
+        void createVariable(UniquedStringImpl*, VarKind, SymbolTable*, ExistingVariableMode = VerifyExisting); // Creates the variable, or asserts that the already-created variable is sufficiently compatible.
         
         // Returns the register storing "this"
-        RegisterID* thisRegister() { return &m_thisRegister; }
+        RegisterID* thisRegister() LIFETIME_BOUND { return &m_thisRegister; }
         RegisterID* argumentsRegister() { return m_argumentsRegister; }
         RegisterID* newTarget()
         {
@@ -435,6 +430,19 @@ namespace JSC {
 
         RegisterID* promiseRegister() { return m_promiseRegister; }
 
+        Ref<Label> newLabel();
+        Ref<Label> newEmittedLabel();
+        RegisterID* newRegister();
+        RegisterID* addVar();
+
+        // Returns the next available temporary register. Registers returned by
+        // newTemporary require a modified form of reference counting: any
+        // register with a refcount of 0 is considered "available", meaning that
+        // the next instruction may overwrite it.
+        RegisterID* newTemporary();
+        template<typename Functor>
+        void newTemporaries(size_t count, NOESCAPE const Functor&);
+
         // The same as newTemporary(), but this function returns "suggestion" if
         // "suggestion" is a temporary. This function is helpful in situations
         // where you've put "suggestion" in a RefPtr, but you'd like to allow
@@ -443,7 +451,7 @@ namespace JSC {
 
         // Functions for handling of dst register
 
-        RegisterID* ignoredResult() { return &m_ignoredResultRegister; }
+        RegisterID* ignoredResult() LIFETIME_BOUND { return &m_ignoredResultRegister; }
 
         // This will be allocated in the temporary region of registers, but it will
         // not be marked as a temporary. This will ensure that finalDestination() does
@@ -483,7 +491,13 @@ namespace JSC {
             return dst == ignoredResult() ? nullptr : (dst && dst != src) ? emitMove(dst, src) : src;
         }
 
-        Ref<LabelScope> newLabelScope(LabelScope::Type, const Identifier* = nullptr);
+        Ref<LabelScope> newLabelScope(LabelScope::Type, UniquedStringImpl* = nullptr);
+
+        void emitLabel(Label&);
+        void recordOpcode(OpcodeID);
+
+        template<OpcodeSize size, typename... Ops>
+        void writeOpcode(OpcodeID, Ops...);
 
         void emitNode(RegisterID* dst, StatementNode* n)
         {
@@ -532,33 +546,33 @@ namespace JSC {
             emitNodeInTailPosition(nullptr, n);
         }
 
-        RegisterID* emitNode(RegisterID* dst, ExpressionNode* n)
+        RefPtr<RegisterID> emitNode(RegisterID* dst, ExpressionNode* n)
         {
             SetForScope tailPositionPoisoner(m_allowTailCallOptimization, false);
             SetForScope callIgnoreResultPositionPoisoner(m_allowCallIgnoreResultOptimization, false);
             return emitNodeInTailPosition(dst, n);
         }
 
-        RegisterID* emitNodeInTailPositionFromReturnNode(RegisterID* dst, ExpressionNode* n)
+        RefPtr<RegisterID> emitNodeInTailPositionFromReturnNode(RegisterID* dst, ExpressionNode* n)
         {
             SetForScope callIgnoreResultPositionPoisoner(m_allowCallIgnoreResultOptimization, false);
             return emitNodeInTailPosition(dst, n);
         }
 
-        RegisterID* emitNodeInTailPositionFromExprStatementNode(RegisterID* dst, ExpressionNode* n)
+        RefPtr<RegisterID> emitNodeInTailPositionFromExprStatementNode(RegisterID* dst, ExpressionNode* n)
         {
             SetForScope tailPositionPoisoner(m_allowTailCallOptimization, false);
             return emitNodeInTailPosition(dst, n);
         }
 
-        RegisterID* emitNodeInIgnoreResultPosition(ExpressionNode* n)
+        RefPtr<RegisterID> emitNodeInIgnoreResultPosition(ExpressionNode* n)
         {
             SetForScope tailPositionPoisoner(m_allowTailCallOptimization, false);
             SetForScope callIgnoreResultPositionPoisoner(m_allowCallIgnoreResultOptimization, m_defaultAllowCallIgnoreResultOptimization); // Revert it to default value.
             return emitNodeInTailPosition(ignoredResult(), n);
         }
 
-        RegisterID* emitNodeInTailPosition(RegisterID* dst, ExpressionNode* n)
+        RefPtr<RegisterID> emitNodeInTailPosition(RegisterID* dst, ExpressionNode* n)
         {
             // Node::emitCode assumes that dst, if provided, is either a local or a referenced temporary.
             ASSERT(!dst || dst == ignoredResult() || !dst->isTemporary() || dst->refCount());
@@ -569,12 +583,12 @@ namespace JSC {
             return n->emitBytecode(*this, dst);
         }
 
-        RegisterID* emitNode(ExpressionNode* n)
+        RefPtr<RegisterID> emitNode(ExpressionNode* n)
         {
             return emitNode(nullptr, n);
         }
 
-        RegisterID* emitNodeInTailPosition(ExpressionNode* n)
+        RefPtr<RegisterID> emitNodeInTailPosition(ExpressionNode* n)
         {
             return emitNodeInTailPosition(nullptr, n);
         }
@@ -589,7 +603,7 @@ namespace JSC {
             return n->emitBytecode(*this, constructor, prototype, &instanceElementDefinitions, &staticElementDefinitions);
         }
 
-        RegisterID* emitNodeForProperty(RegisterID* dst, ExpressionNode* node)
+        RefPtr<RegisterID> emitNodeForProperty(RegisterID* dst, ExpressionNode* node)
         {
             if (node->isString()) {
                 if (std::optional<uint32_t> index = parseIndex(static_cast<StringNode*>(node)->value()))
@@ -598,7 +612,7 @@ namespace JSC {
             return emitNode(dst, node);
         }
 
-        RegisterID* emitNodeForProperty(ExpressionNode* n)
+        RefPtr<RegisterID> emitNodeForProperty(ExpressionNode* n)
         {
             return emitNodeForProperty(nullptr, n);
         }
@@ -627,29 +641,13 @@ namespace JSC {
                 return;
 
             unsigned sourceOffset = m_scopeNode->source().startOffset();
-            unsigned firstLine = m_scopeNode->source().firstLine().oneBasedInt();
 
             unsigned divotOffset = divot.offset - sourceOffset;
             unsigned startOffset = divot.offset - divotStart.offset;
             unsigned endOffset = divotEnd.offset - divot.offset;
 
-            unsigned line = divot.line;
-            ASSERT(line >= firstLine);
-            line -= firstLine;
-
-            unsigned lineStart = divot.lineStartOffset;
-            if (lineStart > sourceOffset)
-                lineStart -= sourceOffset;
-            else
-                lineStart = 0;
-
-            if (divotOffset < lineStart)
-                return;
-
-            unsigned column = divotOffset - lineStart;
-
             unsigned instructionOffset = instructions().size();
-            m_codeBlock->addExpressionInfo(instructionOffset, divotOffset, startOffset, endOffset, { line, column });
+            m_codeBlock->addExpressionInfo(instructionOffset, divotOffset, startOffset, endOffset);
         }
 
 
@@ -658,9 +656,17 @@ namespace JSC {
             return (m_codeType != FunctionCode || rightHasAssignments) && !rightIsPure;
         }
 
+        ALWAYS_INLINE bool leftHandSideNeedsCopy(ExpressionNode* leftHandSide, bool rightHasAssignments, bool rightIsPure)
+        {
+            // Reading |this| checks that it is bound, and super() throws instead of rebinding it, so it cannot change afterwards.
+            if (leftHandSide->isThisNode())
+                return false;
+            return leftHandSideNeedsCopy(rightHasAssignments, rightIsPure);
+        }
+
         ALWAYS_INLINE RefPtr<RegisterID> emitNodeForLeftHandSide(ExpressionNode* n, bool rightHasAssignments, bool rightIsPure)
         {
-            if (leftHandSideNeedsCopy(rightHasAssignments, rightIsPure)) {
+            if (leftHandSideNeedsCopy(n, rightHasAssignments, rightIsPure)) {
                 RefPtr<RegisterID> dst = newTemporary();
                 emitNode(dst.get(), n);
                 return dst;
@@ -671,7 +677,7 @@ namespace JSC {
 
         ALWAYS_INLINE RefPtr<RegisterID> emitNodeForLeftHandSideForProperty(ExpressionNode* n, bool rightHasAssignments, bool rightIsPure)
         {
-            if (leftHandSideNeedsCopy(rightHasAssignments, rightIsPure)) {
+            if (leftHandSideNeedsCopy(n, rightHasAssignments, rightIsPure)) {
                 RefPtr<RegisterID> dst = newTemporary();
                 emitNodeForProperty(dst.get(), n);
                 return dst;
@@ -682,7 +688,7 @@ namespace JSC {
 
         void hoistSloppyModeFunctionIfNecessary(FunctionMetadataNode*);
 
-        ForInContext* NODELETE findForInContext(RegisterID* property);
+        NODELETE ForInContext* findForInContext(RegisterID* property);
 
     private:
         void emitTypeProfilerExpressionInfo(const JSTextPosition& startDivot, const JSTextPosition& endDivot);
@@ -703,20 +709,20 @@ namespace JSC {
 
         void emitProfileControlFlow(int);
         
-        RegisterID* emitLoadArrowFunctionLexicalEnvironment(const Identifier&);
-        RegisterID* ensureThis();
+        RegisterID* emitLoadArrowFunctionLexicalEnvironment(UniquedStringImpl*);
+        RegisterID* ensureThis() LIFETIME_BOUND;
         void emitLoadThisFromArrowFunctionLexicalEnvironment();
         RegisterID* emitLoadNewTargetFromArrowFunctionLexicalEnvironment();
 
         unsigned addConstantIndex();
         RegisterID* emitLoad(RegisterID* dst, bool);
-        RegisterID* emitLoad(RegisterID* dst, const Identifier&);
+        RegisterID* emitLoad(RegisterID* dst, UniquedStringImpl*);
         RegisterID* emitLoad(RegisterID* dst, JSValue, SourceCodeRepresentation = SourceCodeRepresentation::Other);
         RegisterID* emitLoad(RegisterID* dst, IdentifierSet&& excludedList);
 
         template<typename UnaryOp>
             requires (UnaryOp::opcodeID != op_negate)
-        RegisterID* emitUnaryOp(RegisterID* dst, RegisterID* src)
+        RegisterID* emitUnaryOp(RegisterID* dst LIFETIME_BOUND, RegisterID* src)
         {
             if constexpr (UnaryOp::opcodeID == op_unsigned)
                 UnaryOp::emit(this, dst, src, m_codeBlock->addUnaryArithProfile());
@@ -725,10 +731,10 @@ namespace JSC {
             return dst;
         }
 
-        RegisterID* emitUnaryOp(OpcodeID, RegisterID* dst, RegisterID* src, ResultType);
+        RegisterID* emitUnaryOp(OpcodeID, RegisterID* dst LIFETIME_BOUND, RegisterID* src, ResultType);
 
         template<typename BinaryOp>
-        RegisterID* emitBinaryOp(RegisterID* dst, RegisterID* src1, RegisterID* src2, OperandTypes types = { })
+        RegisterID* emitBinaryOp(RegisterID* dst LIFETIME_BOUND, RegisterID* src1, RegisterID* src2, OperandTypes types = { })
         {
             UNUSED_PARAM(types);
             if constexpr (BinaryOp::opcodeID == op_add || BinaryOp::opcodeID == op_mul || BinaryOp::opcodeID == op_sub || BinaryOp::opcodeID == op_div || BinaryOp::opcodeID == op_bitand || BinaryOp::opcodeID == op_bitor || BinaryOp::opcodeID == op_bitxor)
@@ -740,10 +746,10 @@ namespace JSC {
             return dst;
         }
 
-        RegisterID* emitBinaryOp(OpcodeID, RegisterID* dst, RegisterID* src1, RegisterID* src2, OperandTypes);
+        RegisterID* emitBinaryOp(OpcodeID, RegisterID* dst LIFETIME_BOUND, RegisterID* src1, RegisterID* src2, OperandTypes);
 
         template<typename EqOp>
-        RegisterID* emitEqualityOp(RegisterID* dst, RegisterID* src1, RegisterID* src2)
+        RegisterID* emitEqualityOp(RegisterID* dst LIFETIME_BOUND, RegisterID* src1, RegisterID* src2)
         {
             static_assert(EqOp::opcodeID == op_eq || EqOp::opcodeID == op_stricteq);
             if (!emitEqualityOpImpl(dst, src1, src2))
@@ -755,8 +761,9 @@ namespace JSC {
 
         RegisterID* emitCreateThis(RegisterID* dst);
         RegisterID* emitCreatePromise(RegisterID* dst, RegisterID* newTarget);
-        RegisterID* emitCreateGenerator(RegisterID* dst, RegisterID* newTarget);
-        RegisterID* emitCreateAsyncGenerator(RegisterID* dst, RegisterID* newTarget);
+        // Returns the number of frame slots the body needs in its generator object.
+        unsigned emitNewGeneratorBodyFunction(RegisterID* dst, FuncExprNode* body);
+        void emitCreateGeneratorObject(unsigned numberOfFrameSlots);
         RegisterID* emitInstanceFieldInitializationIfNeeded(RegisterID* dst, RegisterID* constructor, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd);
         void emitTDZCheck(RegisterID* target);
         bool needsTDZCheck(const Variable&);
@@ -764,9 +771,8 @@ namespace JSC {
         void liftTDZCheckIfPossible(const Variable&);
         RegisterID* emitNewObject(RegisterID* dst);
         RegisterID* emitNewPromise(RegisterID* dst);
-        RegisterID* emitNewGenerator(RegisterID* dst);
-        RegisterID* emitNewAsyncFunctionGenerator(RegisterID* dst);
         RegisterID* emitNewArray(RegisterID* dst, ElementNode*, unsigned length, IndexingType recommendedIndexingType); // stops at first elision
+        RegisterID* emitNewArrayByReversingArguments(RegisterID* dst, CallArguments&);
         RegisterID* emitNewArrayBuffer(RegisterID* dst, JSCellButterfly*, IndexingType recommendedIndexingType);
         // FIXME: new_array_with_spread should use an array allocation profile and take a recommendedIndexingType
         RegisterID* emitNewArrayWithSpread(RegisterID* dst, ElementNode*);
@@ -775,7 +781,7 @@ namespace JSC {
 
         RegisterID* emitNewFunction(RegisterID* dst, FunctionMetadataNode*);
         RegisterID* emitNewFunctionExpression(RegisterID* dst, FuncExprNode*);
-        RegisterID* emitNewDefaultConstructor(RegisterID* dst, ConstructorKind, const Identifier& name, const Identifier& ecmaName, const SourceCode& classSource, NeedsClassFieldInitializer, PrivateBrandRequirement);
+        RegisterID* emitNewDefaultConstructor(RegisterID* dst, ConstructorKind, UniquedStringImpl* name, UniquedStringImpl* ecmaName, const SourceCode& classSource, NeedsClassFieldInitializer, PrivateBrandRequirement);
         RegisterID* emitNewClassFieldInitializerFunction(RegisterID* dst, Vector<UnlinkedFunctionExecutable::ClassElementDefinition>&&, bool isDerived);
         RegisterID* emitNewArrowFunctionExpression(RegisterID*, ArrowFuncExprNode*);
         RegisterID* emitNewMethodDefinition(RegisterID* dst, MethodDefinitionNode*);
@@ -783,37 +789,39 @@ namespace JSC {
 
         bool shouldSetFunctionName(ExpressionNode*);
         void emitSetFunctionName(RegisterID* value, RegisterID* name);
-        void emitSetFunctionName(RegisterID* value, const Identifier&);
+        void emitSetFunctionName(RegisterID* value, UniquedStringImpl*);
 
         void emitAsyncIteratorOpen(RegisterID* iterator, RegisterID* next, RegisterID* symbolIterator, CallArguments& iterable, const ThrowableExpressionData* node);
-        RegisterID* emitAsyncIteratorNext(RegisterID* dst, RegisterID* next, RegisterID* iterator, const ThrowableExpressionData* node);
+        void emitGetGenericAsyncIterator(RegisterID* iterator, RegisterID* next, RegisterID* subject, const ThrowableExpressionData* node);
+        RegisterID* emitAsyncIteratorNext(RegisterID* dst, RegisterID* next, RegisterID* iterator, RegisterID* value, const ThrowableExpressionData* node);
 
         RegisterID* moveLinkTimeConstant(RegisterID* dst, LinkTimeConstant);
         RegisterID* moveEmptyValue(RegisterID* dst);
 
-        RegisterID* emitToNumber(RegisterID* dst, RegisterID* src);
+        RegisterID* emitToNumber(RegisterID* dst LIFETIME_BOUND, RegisterID* src);
         RegisterID* emitToNumeric(RegisterID* dst, RegisterID* src);
-        RegisterID* emitToString(RegisterID* dst, RegisterID* src);
-        RegisterID* emitToObject(RegisterID* dst, RegisterID* src, const Identifier& message);
-        RegisterID* emitToThis(RegisterID* srcDst);
+        RegisterID* emitToString(RegisterID* dst LIFETIME_BOUND, RegisterID* src);
+        RegisterID* emitToObject(RegisterID* dst LIFETIME_BOUND, RegisterID* src, UniquedStringImpl* message);
+        RegisterID* emitToThis(RegisterID* srcDst LIFETIME_BOUND) { return emitToThis(srcDst, ecmaMode()); }
+        RegisterID* emitToThis(RegisterID* srcDst LIFETIME_BOUND, ECMAMode);
         RegisterID* emitInc(RegisterID* srcDst);
         RegisterID* emitDec(RegisterID* srcDst);
 
         RegisterID* emitInstanceof(RegisterID* dst, RegisterID* value, RegisterID* constructor, RegisterID* hasInstanceOrPrototype);
         RegisterID* emitTypeOf(RegisterID* dst, RegisterID* src);
         RegisterID* emitInByVal(RegisterID* dst, RegisterID* property, RegisterID* base);
-        RegisterID* emitInById(RegisterID* dst, RegisterID* base, const Identifier& property);
+        RegisterID* emitInById(RegisterID* dst, RegisterID* base, UniquedStringImpl* property);
 
         RegisterID* emitGetLength(RegisterID* dst, RegisterID* base);
-        RegisterID* emitGetById(RegisterID* dst, RegisterID* base, const Identifier& property);
-        RegisterID* emitGetById(RegisterID* dst, RegisterID* base, RegisterID* thisVal, const Identifier& property);
-        RegisterID* emitDirectGetById(RegisterID* dst, RegisterID* base, const Identifier& property);
-        RegisterID* emitPutById(RegisterID* base, const Identifier& property, RegisterID* value);
-        RegisterID* emitPutById(RegisterID* base, RegisterID* thisValue, const Identifier& property, RegisterID* value);
-        RegisterID* emitDirectPutById(RegisterID* base, const Identifier& property, RegisterID* value);
-        RegisterID* emitDeleteById(RegisterID* dst, RegisterID* base, const Identifier&);
-        RegisterID* emitGetByVal(RegisterID* dst, RegisterID* base, RegisterID* property);
-        RegisterID* emitGetByVal(RegisterID* dst, RegisterID* base, RegisterID* thisValue, RegisterID* property);
+        RegisterID* emitGetById(RegisterID* dst, RegisterID* base, UniquedStringImpl* property);
+        RegisterID* emitGetById(RegisterID* dst, RegisterID* base, RegisterID* thisVal, UniquedStringImpl* property);
+        RegisterID* emitDirectGetById(RegisterID* dst, RegisterID* base, UniquedStringImpl* property);
+        RegisterID* emitPutById(RegisterID* base, UniquedStringImpl* property, RegisterID* value);
+        RegisterID* emitPutById(RegisterID* base, RegisterID* thisValue, UniquedStringImpl* property, RegisterID* value);
+        RegisterID* emitDirectPutById(RegisterID* base, UniquedStringImpl* property, RegisterID* value LIFETIME_BOUND);
+        RegisterID* emitDeleteById(RegisterID* dst, RegisterID* base, UniquedStringImpl*);
+        RegisterID* emitGetByVal(RegisterID* dst LIFETIME_BOUND, RegisterID* base, RegisterID* property);
+        RegisterID* emitGetByVal(RegisterID* dst LIFETIME_BOUND, RegisterID* base, RegisterID* thisValue, RegisterID* property);
         RegisterID* emitGetPrototypeOf(RegisterID* dst, RegisterID* value);
 
         template<InvalidPrototypeMode mode>
@@ -833,50 +841,51 @@ namespace JSC {
         RegisterID* emitPutByVal(RegisterID* base, RegisterID* thisValue, RegisterID* property, RegisterID* value);
         RegisterID* emitPutByValWithECMAMode(RegisterID* base, RegisterID* thisValue, RegisterID* property, RegisterID* value, ECMAMode);
         RegisterID* emitEnumeratorPutByVal(ForInContext&, RegisterID* base, RegisterID* property, RegisterID* value);
-        RegisterID* emitDirectPutByVal(RegisterID* base, RegisterID* property, RegisterID* value);
+        RegisterID* emitDirectPutByVal(RegisterID* base, RegisterID* property, RegisterID* value LIFETIME_BOUND);
         RegisterID* emitDeleteByVal(RegisterID* dst, RegisterID* base, RegisterID* property);
 
         RegisterID* emitGetInternalField(RegisterID* dst, RegisterID* base, unsigned index);
-        RegisterID* emitPutInternalField(RegisterID* base, unsigned index, RegisterID* value);
+        RegisterID* emitPutInternalField(RegisterID* base, unsigned index, RegisterID* value LIFETIME_BOUND);
         RegisterID* emitDefinePrivateField(RegisterID* base, RegisterID* property, RegisterID* value);
         RegisterID* emitPrivateFieldPut(RegisterID* base, RegisterID* property, RegisterID* value);
-        RegisterID* emitGetPrivateName(RegisterID* dst, RegisterID* base, RegisterID* property);
+        RegisterID* emitGetPrivateName(RegisterID* dst LIFETIME_BOUND, RegisterID* base, RegisterID* property);
         RegisterID* emitHasPrivateName(RegisterID* dst, RegisterID* base, RegisterID* property);
-        RegisterID* emitHasStructureWithFlags(RegisterID* dst, RegisterID* src, unsigned flags);
+        RegisterID* emitHasStructureWithFlags(RegisterID* dst LIFETIME_BOUND, RegisterID* src, unsigned flags);
 
         void emitCreatePrivateBrand(const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd);
         void emitInstallPrivateBrand(RegisterID* target);
         void emitInstallPrivateClassBrand(RegisterID* target);
 
-        RegisterID* emitGetPrivateBrand(RegisterID* dst, RegisterID* scope, bool isStatic);
+        RegisterID* emitGetPrivateBrand(RegisterID* dst LIFETIME_BOUND, RegisterID* scope, bool isStatic);
         RegisterID* emitHasPrivateBrand(RegisterID* dst, RegisterID* base, RegisterID* brand, bool isStatic);
         void emitCheckPrivateBrand(RegisterID* base, RegisterID* brand, bool isStatic);
 
         void emitSuperSamplerBegin();
         void emitSuperSamplerEnd();
 
-        RegisterID* emitIdWithProfile(RegisterID* src, SpeculatedType profile);
+        RegisterID* emitIdWithProfile(RegisterID* src LIFETIME_BOUND, SpeculatedType profile);
         void emitUnreachable();
 
-        void emitPutGetterById(RegisterID* base, const Identifier& property, unsigned propertyDescriptorOptions, RegisterID* getter);
-        void emitPutSetterById(RegisterID* base, const Identifier& property, unsigned propertyDescriptorOptions, RegisterID* setter);
-        void emitPutGetterSetter(RegisterID* base, const Identifier& property, unsigned attributes, RegisterID* getter, RegisterID* setter);
+        void emitPutGetterById(RegisterID* base, UniquedStringImpl* property, unsigned propertyDescriptorOptions, RegisterID* getter);
+        void emitPutSetterById(RegisterID* base, UniquedStringImpl* property, unsigned propertyDescriptorOptions, RegisterID* setter);
+        void emitPutGetterSetter(RegisterID* base, UniquedStringImpl* property, unsigned attributes, RegisterID* getter, RegisterID* setter);
         void emitPutGetterByVal(RegisterID* base, RegisterID* property, unsigned propertyDescriptorOptions, RegisterID* getter);
         void emitPutSetterByVal(RegisterID* base, RegisterID* property, unsigned propertyDescriptorOptions, RegisterID* setter);
 
         RegisterID* emitGetArgument(RegisterID* dst, int32_t index);
 
-        // Initialize object with generator fields (@generatorThis, @generatorNext, @generatorState, @generatorFrame)
         void emitPutGeneratorFields(RegisterID* nextFunction);
         
         void emitPutAsyncGeneratorFields(RegisterID* nextFunction);
 
-        ExpectedFunction NODELETE expectedFunctionForIdentifier(const Identifier&);
-        RegisterID* emitCall(RegisterID* dst, RegisterID* func, ExpectedFunction, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
-        RegisterID* emitCallInTailPosition(RegisterID* dst, RegisterID* func, ExpectedFunction, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
+        NODELETE ExpectedFunction expectedFunctionForIdentifier(UniquedStringImpl*);
+        RegisterID* emitCall(RegisterID* dst LIFETIME_BOUND, RegisterID* func, ExpectedFunction, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
+        RegisterID* emitCallInTailPosition(RegisterID* dst LIFETIME_BOUND, RegisterID* func, ExpectedFunction, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
         RegisterID* emitCallDirectEval(RegisterID* dst, RegisterID* func, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
-        RegisterID* emitCallVarargs(RegisterID* dst, RegisterID* func, RegisterID* thisRegister, RegisterID* arguments, RegisterID* firstFreeRegister, int32_t firstVarArgOffset, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
+        RegisterID* emitCallVarargs(RegisterID* dst LIFETIME_BOUND, RegisterID* func, RegisterID* thisRegister, RegisterID* arguments, RegisterID* firstFreeRegister, int32_t firstVarArgOffset, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
+        RegisterID* emitCallVarargsWithSpread(RegisterID* dst LIFETIME_BOUND, RegisterID* func, RegisterID* thisRegister, ElementNode* elements, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
         RegisterID* emitCallVarargsInTailPosition(RegisterID* dst, RegisterID* func, RegisterID* thisRegister, RegisterID* arguments, RegisterID* firstFreeRegister, int32_t firstVarArgOffset, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
+        RegisterID* emitConstructVarargs(RegisterID* dst, RegisterID* func, RegisterID* thisRegister, RegisterID* arguments, RegisterID* firstFreeRegister, int32_t firstVarArgOffset, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
 
         void emitCallIgnoreResult(RegisterID* dst, RegisterID* func, ExpectedFunction, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
 
@@ -888,37 +897,39 @@ namespace JSC {
         void emitCallDefineProperty(RegisterID* newObj, RegisterID* propertyNameRegister,
             RegisterID* valueRegister, RegisterID* getterRegister, RegisterID* setterRegister, unsigned options, const JSTextPosition&);
 
-        void emitTryWithFinallyThatDoesNotShadowException(const ScopedLambda<void(BytecodeGenerator&)>& emitTry, const ScopedLambda<void(BytecodeGenerator&)>& emitFinally);
-        void emitTryWithFinallyThatDoesNotShadowException(FinallyContext&, const ScopedLambda<void(BytecodeGenerator&)>& emitTry, const ScopedLambda<void(BytecodeGenerator&)>& emitFinally);
+        void emitTryWithFinallyThatDoesNotShadowException(NOESCAPE const ScopedLambda<void(BytecodeGenerator&)>& emitTry, NOESCAPE const ScopedLambda<void(BytecodeGenerator&)>& emitFinally);
+        void emitTryWithFinallyThatDoesNotShadowException(FinallyContext&, NOESCAPE const ScopedLambda<void(BytecodeGenerator&)>& emitTry, NOESCAPE const ScopedLambda<void(BytecodeGenerator&)>& emitFinally);
 
         // Explicit Resource Management: using declarations
         UsingScope& currentUsingScope() { ASSERT(!m_usingScopeStack.isEmpty()); return m_usingScopeStack.last(); }
         void emitPrepareDisposable(RegisterID* value, const JSTextPosition& divot, bool isAsync = false);
-        void emitUsingBodyScope(unsigned usingCount, bool hasAwaitUsing, const ScopedLambda<void(BytecodeGenerator&)>& emitBody);
-        void emitBodyWithUsingIfNeeded(unsigned usingCount, bool hasAwaitUsing, const ScopedLambda<void(BytecodeGenerator&)>& emitBody);
+        void emitUsingBodyScope(unsigned usingCount, bool hasAwaitUsing, NOESCAPE const ScopedLambda<void(BytecodeGenerator&)>& emitBody);
+        void emitBodyWithUsingIfNeeded(unsigned usingCount, bool hasAwaitUsing, NOESCAPE const ScopedLambda<void(BytecodeGenerator&)>& emitBody);
 
-        void emitEnumeration(ThrowableExpressionData* enumerationNode, ExpressionNode* subjectNode, const ScopedLambda<void(BytecodeGenerator&, RegisterID*)>& callBack, ForOfNode* = nullptr, RegisterID* forLoopSymbolTable = nullptr);
+        void emitEnumeration(ThrowableExpressionData* enumerationNode, ExpressionNode* subjectNode, NOESCAPE const ScopedLambda<void(BytecodeGenerator&, RegisterID*)>& callBack, ForOfNode* = nullptr, RegisterID* forLoopSymbolTable = nullptr);
 
         RegisterID* emitGetTemplateObject(RegisterID* dst, TaggedTemplateNode*);
-        RegisterID* emitGetGlobalPrivate(RegisterID* dst, const Identifier& property);
+        RegisterID* emitGetGlobalPrivate(RegisterID* dst, UniquedStringImpl* property);
 
         RegisterID* emitReturn(RegisterID* src);
 
         RegisterID* emitConstruct(RegisterID* dst, RegisterID* func, RegisterID* lazyThis, ExpectedFunction, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd);
-        RegisterID* emitSuperConstruct(RegisterID* dst, RegisterID* func, RegisterID* lazyThis, ExpectedFunction, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, bool isDefaultDerivedConstructorCall);
+        RegisterID* emitSuperConstruct(RegisterID* dst LIFETIME_BOUND, RegisterID* func, RegisterID* lazyThis, ExpectedFunction, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, bool isDefaultDerivedConstructorCall);
         RegisterID* emitStrcat(RegisterID* dst, RegisterID* src, int count);
         void emitToPrimitive(RegisterID* dst, RegisterID* src);
-        RegisterID* emitToPropertyKey(RegisterID* dst, RegisterID* src);
+        RegisterID* emitToPropertyKey(RegisterID* dst LIFETIME_BOUND, RegisterID* src);
         RegisterID* emitToPropertyKeyOrNumber(RegisterID* dst, RegisterID* src);
 
-        ResolveType NODELETE resolveType();
+        NODELETE ResolveType resolveType();
+        bool mayBeInsideWithScope() const;
         RegisterID* emitResolveConstantLocal(RegisterID* dst, const Variable&);
         RegisterID* emitResolveScope(RegisterID* dst, const Variable&);
         RegisterID* emitGetFromScope(RegisterID* dst, RegisterID* scope, const Variable&, ResolveMode);
-        RegisterID* emitPutToScope(RegisterID* scope, const Variable&, RegisterID* value, ResolveMode, InitializationMode);
-        RegisterID* emitPutToScopeDynamic(RegisterID* scope, const Identifier&, RegisterID* value, ResolveMode, InitializationMode);
+        RegisterID* emitLoadPrivateName(const Variable&);
+        RegisterID* emitPutToScope(RegisterID* scope, const Variable&, RegisterID* value LIFETIME_BOUND, ResolveMode, InitializationMode);
+        RegisterID* emitPutToScopeDynamic(RegisterID* scope, UniquedStringImpl*, RegisterID* value, ResolveMode, InitializationMode);
 
-        RegisterID* emitResolveScopeForHoistingFuncDeclInEval(RegisterID* dst, const Identifier&);
+        RegisterID* emitResolveScopeForHoistingFuncDeclInEval(RegisterID* dst, UniquedStringImpl*);
 
         RegisterID* initializeVariable(const Variable&, RegisterID* value);
 
@@ -926,8 +937,11 @@ namespace JSC {
         void emitJump(Label& target);
         void emitJumpIfTrue(RegisterID* cond, Label& target);
         void emitJumpIfFalse(RegisterID* cond, Label& target);
+        void emitJumpIfTrue(RefPtr<RegisterID>&& cond, Label& target);
+        void emitJumpIfFalse(RefPtr<RegisterID>&& cond, Label& target);
         void emitJumpIfNotFunctionCall(RegisterID* cond, Label& target);
         void emitJumpIfNotFunctionApply(RegisterID* cond, Label& target);
+        void emitJumpIfNotReflectConstruct(RegisterID* cond, Label& target);
         void emitJumpIfNotEvalFunction(RegisterID* cond, Label& target);
         void emitJumpIfEmptyPropertyNameEnumerator(RegisterID* cond, Label& target);
         void emitJumpIfSentinelString(RegisterID* cond, Label& target);
@@ -956,33 +970,32 @@ namespace JSC {
         RegisterID* emitIsRegExpObject(RegisterID* dst, RegisterID* src) { return emitIsCellWithType(dst, src, RegExpObjectType); }
         RegisterID* emitIsMap(RegisterID* dst, RegisterID* src) { return emitIsCellWithType(dst, src, JSMapType); }
         RegisterID* emitIsSet(RegisterID* dst, RegisterID* src) { return emitIsCellWithType(dst, src, JSSetType); }
-        RegisterID* emitIsShadowRealm(RegisterID* dst, RegisterID* src) { return emitIsCellWithType(dst, src, ShadowRealmType); }
         RegisterID* emitIsArrayIterator(RegisterID* dst, RegisterID* src) { return emitIsCellWithType(dst, src, JSArrayIteratorType); }
         RegisterID* emitIsWrapForValidIterator(RegisterID* dst, RegisterID* src) { return emitIsCellWithType(dst, src, JSWrapForValidIteratorType); }
         RegisterID* emitIsRegExpStringIterator(RegisterID* dst, RegisterID* src) { return emitIsCellWithType(dst, src, JSRegExpStringIteratorType); }
-        RegisterID* emitIsObject(RegisterID* dst, RegisterID* src);
-        RegisterID* emitIsCallable(RegisterID* dst, RegisterID* src);
-        RegisterID* emitIsConstructor(RegisterID* dst, RegisterID* src);
+        RegisterID* emitIsObject(RegisterID* dst LIFETIME_BOUND, RegisterID* src);
+        RegisterID* emitIsCallable(RegisterID* dst LIFETIME_BOUND, RegisterID* src);
+        RegisterID* emitIsConstructor(RegisterID* dst LIFETIME_BOUND, RegisterID* src);
         RegisterID* emitIsNumber(RegisterID* dst, RegisterID* src);
-        RegisterID* emitIsNull(RegisterID* dst, RegisterID* src) { return emitEqualityOp<OpStricteq>(dst, src, emitLoad(nullptr, jsNull())); }
-        RegisterID* emitIsUndefined(RegisterID* dst, RegisterID* src) { return emitEqualityOp<OpStricteq>(dst, src, emitLoad(nullptr, jsUndefined())); }
-        RegisterID* emitIsUndefinedOrNull(RegisterID* dst, RegisterID* src);
-        RegisterID* emitIsEmpty(RegisterID* dst, RegisterID* src);
+        RegisterID* emitIsNull(RegisterID* dst LIFETIME_BOUND, RegisterID* src) { return emitEqualityOp<OpStricteq>(dst, src, emitLoad(nullptr, jsNull())); }
+        RegisterID* emitIsUndefined(RegisterID* dst LIFETIME_BOUND, RegisterID* src) { return emitEqualityOp<OpStricteq>(dst, src, emitLoad(nullptr, jsUndefined())); }
+        RegisterID* emitIsUndefinedOrNull(RegisterID* dst LIFETIME_BOUND, RegisterID* src);
+        RegisterID* emitIsEmpty(RegisterID* dst LIFETIME_BOUND, RegisterID* src);
         RegisterID* emitIsDerivedArray(RegisterID* dst, RegisterID* src) { return emitIsCellWithType(dst, src, DerivedArrayType); }
         RegisterID* emitIsDisposableStack(RegisterID* dst, RegisterID* src) { return emitIsCellWithType(dst, src, DisposableStackType); }
         RegisterID* emitIsAsyncDisposableStack(RegisterID* dst, RegisterID* src) { return emitIsCellWithType(dst, src, AsyncDisposableStackType); }
         void emitRequireObjectCoercible(RegisterID* value, ASCIILiteral error);
-        void emitRequireObjectCoercibleForDestructuring(RegisterID* value, const Identifier* propertyName);
+        void emitRequireObjectCoercibleForDestructuring(RegisterID* value, UniquedStringImpl* propertyName);
 
-        void emitIteratorOpen(RegisterID* iterator, RegisterID* nextOrIndex, RegisterID* symbolIterator, CallArguments& iterable, const ThrowableExpressionData*);
+        void emitIteratorOpen(RegisterID* iterator, RegisterID* nextOrIndex, RegisterID* symbolIterator, CallArguments& iterable, const ThrowableExpressionData*, bool isImmediatelyStepped);
         void emitIteratorNext(RegisterID* done, RegisterID* value, RegisterID* iterable, RegisterID* nextOrIndex, CallArguments& iterator, const ThrowableExpressionData*);
 
         RegisterID* emitGetGenericIterator(RegisterID*, ThrowableExpressionData*);
-        RegisterID* emitGetAsyncIterator(RegisterID*, ThrowableExpressionData*);
 
         RegisterID* emitIteratorGenericNext(RegisterID* dst, RegisterID* nextMethod, RegisterID* iterator, const ThrowableExpressionData* node, JSC::EmitAwait = JSC::EmitAwait::No);
         RegisterID* emitIteratorGenericNextWithValue(RegisterID* dst, RegisterID* nextMethod, RegisterID* iterator, RegisterID* value, const ThrowableExpressionData* node);
         void emitIteratorGenericClose(RegisterID* iterator, const ThrowableExpressionData* node, EmitAwait = EmitAwait::No);
+        void emitIteratorClose(RegisterID* iterator, RegisterID* nextOrIndex, RegisterID* iterable, const ThrowableExpressionData* node);
 
         RegisterID* emitRestParameter(RegisterID* result, unsigned numParametersToSkip);
 
@@ -993,8 +1006,8 @@ namespace JSC {
         // End a try block. 'end' must have been emitted.
         void popTry(TryData*, Label& end);
 
-        void emitOutOfLineCatchHandler(RegisterID* thrownValueRegister, RegisterID* completionTypeRegister, TryData*);
-        void emitOutOfLineFinallyHandler(RegisterID* exceptionRegister, RegisterID* completionTypeRegister, TryData*);
+        void emitCatchHandlerEntry(Label& catchLabel, RegisterID* thrownValueRegister, RegisterID* completionTypeRegister, TryData*);
+        void emitFinallyHandlerEntry(FinallyContext&, TryData*, RegisterID* thrownValueRegister = nullptr);
 
         void pushClassHeadLexicalScope(VariableEnvironment&);
         void popClassHeadLexicalScope(VariableEnvironment&);
@@ -1002,8 +1015,13 @@ namespace JSC {
         std::optional<Variable> tryResolveVariable(ExpressionNode*);
 
     private:
+        // Evaluates elements into a fresh descending range of registers, spreading where marked, and
+        // returns the index of the bit vector that says which elements were spread.
+        unsigned emitSpreadElements(ElementNode*, Vector<RefPtr<RegisterID>, 16>& argv);
+
         static constexpr int CurrentLexicalScopeIndex = -2;
         static constexpr int OutermostLexicalScopeIndex = -1;
+        static constexpr unsigned maxPrivateNameRegisters = 16;
 
         int currentLexicalScopeIndex() const
         {
@@ -1015,10 +1033,20 @@ namespace JSC {
             return size - 1;
         }
 
+        void emitOutOfLineCatchHandler(RegisterID* thrownValueRegister, RegisterID* completionTypeRegister, TryData*);
+        void emitOutOfLineFinallyHandler(RegisterID* exceptionRegister, RegisterID* completionTypeRegister, TryData*);
         void emitOutOfLineExceptionHandler(RegisterID* exceptionRegister, RegisterID* thrownValueRegister, RegisterID* completionTypeRegister, TryData*);
+        void emitExceptionHandlerEntry(Label& handlerLabel, RegisterID* exceptionRegister, RegisterID* thrownValueRegister, RegisterID* completionTypeRegister, TryData*);
+        ALWAYS_INLINE bool shouldVerifyScopeRegisterDepth() const { return ASSERT_ENABLED || Options::validateBytecode(); }
+        ALWAYS_INLINE void recordExpectedScopeDepth(unsigned expectedDepth)
+        {
+            if (shouldVerifyScopeRegisterDepth()) [[unlikely]]
+                m_expectedScopeDepths.append({ m_lastInstruction.offset(), expectedDepth });
+        }
+        void verifyScopeRegisterDepth();
 
         template<typename ConstructOp>
-        RegisterID* emitConstructImpl(RegisterID* dst, RegisterID* func, RegisterID* lazyThis, ExpectedFunction, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, bool isDefaultDerivedConstructorCall);
+        RegisterID* emitConstructImpl(RegisterID* dst LIFETIME_BOUND, RegisterID* func, RegisterID* lazyThis, ExpectedFunction, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, bool isDefaultDerivedConstructorCall);
 
     public:
         enum class ScopeType : uint8_t { CatchScope, CatchScopeWithSimpleParameter, LetConstScope, FunctionNameScope, ClassScope };
@@ -1026,17 +1054,19 @@ namespace JSC {
         void restoreScopeRegister();
         void restoreScopeRegister(int lexicalScopeIndex);
 
-        int NODELETE labelScopeDepthToLexicalScopeIndex(int labelScopeDepth);
+        NODELETE int labelScopeDepthToLexicalScopeIndex(int labelScopeDepth);
 
         void emitThrow(RegisterID*);
         RegisterID* emitArgumentCount(RegisterID*);
 
         void emitThrowStaticError(ErrorTypeWithExtension, RegisterID*);
-        void emitThrowStaticError(ErrorTypeWithExtension, const Identifier& message);
+        void emitThrowStaticError(ErrorTypeWithExtension, UniquedStringImpl* message);
+        void emitThrowStaticError(ErrorTypeWithExtension, const String& message);
         void emitThrowReferenceError(ASCIILiteral message);
         void emitThrowTypeError(ASCIILiteral message);
-        void emitThrowTypeError(const Identifier& message);
-        void emitThrowRangeError(const Identifier& message);
+        void emitThrowTypeError(UniquedStringImpl* message);
+        void emitThrowTypeError(const String& message);
+        void emitThrowRangeError(UniquedStringImpl* message);
         void emitThrowOutOfMemoryError();
 
         void emitPushCatchScope(VariableEnvironment&, ScopeType);
@@ -1078,8 +1108,8 @@ namespace JSC {
         void pushForInScope(RegisterID* local, RegisterID* propertyName, RegisterID* propertyOffset, RegisterID* enumerator, RegisterID* mode, std::optional<Variable> base);
         void popForInScope(RegisterID* local);
 
-        LabelScope* NODELETE breakTarget(const Identifier&);
-        LabelScope* NODELETE continueTarget(const Identifier&);
+        NODELETE LabelScope* breakTarget(UniquedStringImpl*);
+        NODELETE LabelScope* continueTarget(UniquedStringImpl*);
 
         void beginSwitch(RegisterID*, SwitchInfo::SwitchType);
         void endSwitch(const Vector<Ref<Label>, 8>&, ExpressionNode**, Label& defaultLabel, int32_t min, int32_t range);
@@ -1094,7 +1124,7 @@ namespace JSC {
         RegisterID* generatorStateRegister() { return &m_parameters[static_cast<int32_t>(JSGenerator::Argument::State)]; }
         RegisterID* generatorValueRegister() { return &m_parameters[static_cast<int32_t>(JSGenerator::Argument::Value)]; }
         RegisterID* generatorResumeModeRegister() { return &m_parameters[static_cast<int32_t>(JSGenerator::Argument::ResumeMode)]; }
-        RegisterID* generatorFrameRegister() { return &m_parameters[static_cast<int32_t>(JSGenerator::Argument::Frame)]; }
+
 
         CodeType codeType() const { return m_codeType; }
 
@@ -1130,15 +1160,17 @@ namespace JSC {
         bool instantiateLexicalVariables(const VariableEnvironment&, ScopeType, SymbolTable*, ScopeRegisterType, LookUpVarKindFunctor);
         void emitPrefillStackTDZVariables(const VariableEnvironment&, SymbolTable*);
         RegisterID* emitGetParentScope(RegisterID* dst, RegisterID* scope);
-        void emitPushFunctionNameScope(const Identifier& property, RegisterID* value, bool isCaptured);
+        void emitPushFunctionNameScope(UniquedStringImpl* property, RegisterID* value, bool isCaptured);
         void emitNewFunctionExpressionCommon(RegisterID*, FunctionMetadataNode*);
         
-        bool NODELETE isNewTargetUsedInInnerArrowFunction();
-        bool NODELETE isArgumentsUsedInInnerArrowFunction();
+        NODELETE bool isNewTargetUsedInInnerArrowFunction();
+        NODELETE bool isArgumentsUsedInInnerArrowFunction();
 
         void emitToThis() { emitToThis(&m_thisRegister); }
 
         RegisterID* emitMove(RegisterID* dst, RegisterID* src);
+
+        void growNumCalleeLocals();
 
     public:
         void disablePeepholeOptimization() { m_lastOpcodeID = op_debug; }
@@ -1146,27 +1178,30 @@ namespace JSC {
         bool canDoPeepholeOptimization() const { return m_lastOpcodeID != op_debug; }
 
     public:
-        bool NODELETE isSuperUsedInInnerArrowFunction();
-        bool NODELETE isSuperCallUsedInInnerArrowFunction();
-        bool NODELETE isThisUsedInInnerArrowFunction();
+        NODELETE bool isSuperUsedInInnerArrowFunction();
+        NODELETE bool isSuperCallUsedInInnerArrowFunction();
+        NODELETE bool isThisUsedInInnerArrowFunction();
         void pushLexicalScope(VariableEnvironmentNode*, ScopeType, TDZCheckOptimization, NestedScopeType = NestedScopeType::IsNotNested, RegisterID** constantSymbolTableResult = nullptr, bool shouldInitializeBlockScopedFunctions = true);
         void pushClassLexicalScope(VariableEnvironmentNode*);
         void popLexicalScope(VariableEnvironmentNode*);
         void prepareLexicalScopeForNextForLoopIteration(VariableEnvironmentNode*, RegisterID* loopSymbolTable);
-        int NODELETE labelScopeDepth() const;
+        NODELETE int labelScopeDepth() const;
 
     private:
-        ParserError generate(unsigned&);
-        Variable NODELETE variableForLocalEntry(const Identifier&, const SymbolTableEntry&, int symbolTableConstantIndex, bool isLexicallyScoped);
+        void allocateCalleeSaveSpace();
+        void reclaimFreeRegisters();
 
-        RegisterID* kill(RegisterID* dst)
+        ParserError generate(unsigned&);
+        NODELETE Variable variableForLocalEntry(UniquedStringImpl*, const SymbolTableEntry::Fast&, int symbolTableConstantIndex, bool isLexicallyScoped);
+
+        RegisterID* kill(RegisterID* dst LIFETIME_BOUND)
         {
             m_staticPropertyAnalyzer.kill(dst);
             return dst;
         }
 
         void retrieveLastUnaryOp(int& dstIndex, int& srcIndex);
-        ALWAYS_INLINE void NODELETE rewind();
+        NODELETE ALWAYS_INLINE void rewind();
 
         void allocateScope();
 
@@ -1175,21 +1210,21 @@ namespace JSC {
 
         using BigIntMapEntry = std::tuple<UniquedStringImpl*, uint8_t, bool>;
 
-        using NumberMap = UncheckedKeyHashMap<double, JSValue>;
-        using IdentifierStringMap = UncheckedKeyHashMap<UniquedStringImpl*, JSString*, IdentifierRepHash>;
-        using IdentifierBigIntMap = UncheckedKeyHashMap<BigIntMapEntry, JSValue>;
-        using TemplateObjectDescriptorSet = UncheckedKeyHashSet<Ref<TemplateObjectDescriptor>>;
-        using TemplateDescriptorMap = UncheckedKeyHashMap<uint64_t, JSTemplateObjectDescriptor*, WTF::IntHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>>;
+        using NumberMap = HashMap<double, JSValue>;
+        using IdentifierStringMap = HashMap<UniquedStringImpl*, JSString*, IdentifierRepHash>;
+        using IdentifierBigIntMap = HashMap<BigIntMapEntry, JSValue>;
+        using TemplateObjectDescriptorSet = HashSet<Ref<TemplateObjectDescriptor>>;
+        using TemplateDescriptorMap = HashMap<uint64_t, JSTemplateObjectDescriptor*>;
 
         // Helper for emitCall() and emitConstruct(). This works because the set of
         // expected functions have identical behavior for both call and construct
         // (i.e. "Object()" is identical to "new Object()").
         ExpectedFunction emitExpectedFunctionSnippet(RegisterID* dst, RegisterID* func, ExpectedFunction, CallArguments&, Label& done);
 
-        LexicallyScopedFeatures NODELETE computeFeaturesForCallDirectEval();
+        NODELETE LexicallyScopedFeatures computeFeaturesForCallDirectEval();
         
         template<typename CallOp>
-        RegisterID* emitCall(RegisterID* dst, RegisterID* func, ExpectedFunction, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
+        RegisterID* emitCall(RegisterID* dst LIFETIME_BOUND, RegisterID* func, ExpectedFunction, CallArguments&, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
 
         RegisterID* emitCallIterator(RegisterID* iterator, RegisterID* argument, ThrowableExpressionData*);
 
@@ -1209,8 +1244,8 @@ namespace JSC {
             return m_parameters[reg.toArgument()];
         }
 
-        bool NODELETE hasConstant(const Identifier&) const;
-        unsigned addConstant(const Identifier&);
+        NODELETE bool hasConstant(UniquedStringImpl*) const;
+        unsigned addConstant(UniquedStringImpl*);
         RegisterID* addConstantValue(JSValue, SourceCodeRepresentation = SourceCodeRepresentation::Other);
         RegisterID* addConstantEmptyValue();
 
@@ -1233,7 +1268,7 @@ namespace JSC {
             }
 
             auto optionalVariablesUnderTDZ = getVariablesUnderTDZ();
-            std::optional<Vector<Identifier>> generatorOrAsyncWrapperFunctionParameterNames;
+            Vector<Identifier> generatorOrAsyncWrapperFunctionParameterNames;
             std::optional<PrivateNameEnvironment> parentPrivateNameEnvironment = getAvailablePrivateAccessNames();
 
             // FIXME: These flags, ParserModes and propagation to XXXCodeBlocks should be reorganized.
@@ -1253,31 +1288,31 @@ namespace JSC {
         Vector<Identifier> getParameterNames() const;
         std::optional<PrivateNameEnvironment> getAvailablePrivateAccessNames();
 
-        RegisterID* emitConstructVarargs(RegisterID* dst, RegisterID* func, RegisterID* thisRegister, RegisterID* arguments, RegisterID* firstFreeRegister, int32_t firstVarArgOffset, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
         RegisterID* emitSuperConstructVarargs(RegisterID* dst, RegisterID* func, RegisterID* thisRegister, RegisterID* arguments, RegisterID* firstFreeRegister, int32_t firstVarArgOffset, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
 
         template<typename CallOp>
-        RegisterID* emitCallVarargs(RegisterID* dst, RegisterID* func, RegisterID* thisRegister, RegisterID* arguments, RegisterID* firstFreeRegister, int32_t firstVarArgOffset, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
+        RegisterID* emitCallVarargs(RegisterID* dst LIFETIME_BOUND, RegisterID* func, RegisterID* thisRegister, RegisterID* arguments, RegisterID* firstFreeRegister, int32_t firstVarArgOffset, const JSTextPosition& divot, const JSTextPosition& divotStart, const JSTextPosition& divotEnd, DebuggableCall);
         
         void emitLogShadowChickenPrologueIfNecessary();
         void emitLogShadowChickenTailIfNecessary();
 
         void initializeParameters(FunctionParameters&);
         void initializeVarLexicalEnvironment(int symbolTableConstantIndex, SymbolTable* functionSymbolTable, bool hasCapturedVariables);
-        void initializeDefaultParameterValuesAndSetupFunctionScopeStack(FunctionParameters&, bool isSimpleParameterList, FunctionNode*, SymbolTable*, int symbolTableConstantIndex, const ScopedLambda<bool (UniquedStringImpl*)>& captures, bool shouldCreateArgumentsVariableInParameterScope);
+        void initializeDefaultParameterValuesAndSetupFunctionScopeStack(FunctionParameters&, bool isSimpleParameterList, FunctionNode*, SymbolTable*, int symbolTableConstantIndex, NOESCAPE const ScopedLambda<bool(UniquedStringImpl*)>& captures, bool shouldCreateArgumentsVariableInParameterScope);
         void initializeArrowFunctionContextScopeIfNeeded(SymbolTable* functionSymbolTable = nullptr, bool canReuseLexicalEnvironment = false);
-        bool NODELETE needsDerivedConstructorInArrowFunctionLexicalEnvironment();
+        NODELETE bool needsDerivedConstructorInArrowFunctionLexicalEnvironment();
 
         enum class TDZNecessityLevel {
             NotNeeded,
             Optimize,
             DoNotOptimize
         };
-        typedef UncheckedKeyHashMap<RefPtr<UniquedStringImpl>, TDZNecessityLevel, IdentifierRepHash> TDZMap;
+        typedef HashMap<RefPtr<UniquedStringImpl>, TDZNecessityLevel, IdentifierRepHash> TDZMap;
 
     public:
-        JSString* addStringConstant(const Identifier&);
-        JSValue addBigIntConstant(const Identifier&, uint8_t radix, bool sign);
+        JSString* addStringConstant(UniquedStringImpl*);
+        JSString* stringForArrayBufferElement(UniquedStringImpl*);
+        JSValue addBigIntConstant(UniquedStringImpl*, uint8_t radix, bool sign);
         RegisterID* addTemplateObjectConstant(Ref<TemplateObjectDescriptor>&&, int);
 
         const JSInstructionStreamWriter& instructions() const LIFETIME_BOUND { return m_writer; }
@@ -1296,7 +1331,7 @@ namespace JSC {
         void restoreTDZStack(const PreservedTDZStack&);
 
         template<typename Func>
-        void withWriter(JSInstructionStreamWriter& writer, const Func& fn)
+        void withWriter(JSInstructionStreamWriter& writer, NOESCAPE const Func& fn)
         {
             auto prevLastOpcodeID = m_lastOpcodeID;
             auto prevLastInstruction = m_lastInstruction;
@@ -1309,10 +1344,11 @@ namespace JSC {
             m_lastInstruction = prevLastInstruction;
         }
 
-        PrivateNameEntry NODELETE getPrivateTraits(const Identifier&);
+        NODELETE PrivateNameEntry getPrivateTraits(UniquedStringImpl*);
 
         void pushPrivateAccessNames(const PrivateNameEnvironment*);
         void popPrivateAccessNames();
+        void invalidateLoadedPrivateNames() { m_loadedPrivateNames.shrink(0); }
 
         bool needsArguments() const { return m_needsArguments; };
         bool shouldGetArgumentsDotLengthFast(ExpressionNode* node) const
@@ -1320,13 +1356,25 @@ namespace JSC {
             return isFunctionNode()
                 && !needsArguments()
                 && !hasShadowsArgumentsCodeFeature()
-                && node->isArgumentsLengthAccess(vm())
+                && node->isArgumentsLengthAccess()
                 && !isArrowFunctionParseMode(parseMode())
                 && !isGeneratorOrAsyncFunctionBodyParseMode(parseMode());
         }
 
         unsigned localScopeCount() const { return m_localScopeCount; }
     private:
+        JSInstructionStreamWriter m_writer;
+        const std::unique_ptr<UnlinkedCodeBlockGenerator> m_codeBlock;
+
+        bool m_outOfMemoryDuringConstruction { false };
+        OpcodeID m_lastOpcodeID { op_debug };
+        JSInstructionStream::MutableRef m_lastInstruction { m_writer.ref() };
+
+        SegmentedVector<Label, 32, 32> m_labels;
+        SegmentedVector<RegisterID, 32, 32> m_calleeLocals;
+        // The callee local count recorded in m_codeBlock: m_calleeLocals' largest size so far, rounded up to the stack alignment.
+        size_t m_numCalleeLocals { 0 };
+
         OptionSet<CodeGenerationMode> m_codeGenerationMode;
 
         struct LexicalScopeStackEntry {
@@ -1341,6 +1389,8 @@ namespace JSC {
         const FixedVector<Identifier>* m_generatorOrAsyncWrapperFunctionParameterNames { nullptr };
         Vector<TDZStackEntry> m_TDZStack;
         Vector<PrivateNameEnvironment> m_privateNamesStack;
+        Vector<RefPtr<RegisterID>> m_privateNameRegisters;
+        Vector<UniquedStringImpl*, maxPrivateNameRegisters> m_loadedPrivateNames;
         std::optional<size_t> m_varScopeLexicalScopeStackIndex;
         void pushTDZVariables(const VariableEnvironment&, TDZCheckOptimization, TDZRequirement);
 
@@ -1348,7 +1398,7 @@ namespace JSC {
 
         // Some of these objects keep pointers to one another. They are arranged
         // to ensure a sane destruction order that avoids references to freed memory.
-        UncheckedKeyHashSet<RefPtr<UniquedStringImpl>, IdentifierRepHash> m_functions;
+        HashSet<RefPtr<UniquedStringImpl>, IdentifierRepHash> m_functions;
         RegisterID m_ignoredResultRegister;
         RegisterID m_thisRegister;
         RegisterID m_calleeRegister;
@@ -1360,27 +1410,27 @@ namespace JSC {
         RegisterID* m_emptyValueRegister { nullptr };
         RegisterID* m_newTargetRegister { nullptr };
         RegisterID* m_isDerivedConstuctor { nullptr };
-        UncheckedKeyHashMap<LinkTimeConstant, RegisterID*, WTF::IntHash<LinkTimeConstant>, WTF::StrongEnumHashTraits<LinkTimeConstant>> m_linkTimeConstantRegisters;
+        HashMap<LinkTimeConstant, RegisterID*, WTF::IntHash<LinkTimeConstant>> m_linkTimeConstantRegisters;
         RegisterID* m_arrowFunctionContextLexicalEnvironmentRegister { nullptr };
         RegisterID* m_promiseRegister { nullptr };
 
         FinallyContext* m_currentFinallyContext { nullptr };
 
-        SegmentedVector<RegisterID, 32> m_parameters;
-        SegmentedVector<LabelScope, 32> m_labelScopes;
-        SegmentedVector<RegisterID, 32> m_constantPoolRegisters;
+        SegmentedVector<RegisterID, 32, 8> m_parameters;
+        SegmentedVector<LabelScope, 32, 8> m_labelScopes;
+        SegmentedVector<RegisterID, 32, 16> m_constantPoolRegisters;
         unsigned m_finallyDepth { 0 };
         unsigned m_localScopeDepth { 0 };
         unsigned m_localScopeCount { 0 };
         const CodeType m_codeType;
 
-        unsigned NODELETE localScopeDepth() const;
+        NODELETE unsigned localScopeDepth() const;
         void pushLocalControlFlowScope();
         void popLocalControlFlowScope();
 
         // FIXME: Restore overflow checking with UnsafeVectorOverflow once SegmentVector supports it.
         // https://bugs.webkit.org/show_bug.cgi?id=165980
-        SegmentedVector<ControlFlowScope, 16> m_controlFlowScopeStack;
+        SegmentedVector<ControlFlowScope, 16, 8> m_controlFlowScopeStack;
         Vector<SwitchInfo> m_switchContextStack;
         Vector<Ref<ForInContext>> m_forInContextStack;
         Vector<TryContext> m_tryContextStack;
@@ -1389,7 +1439,6 @@ namespace JSC {
         bool m_needsGeneratorification { false };
 
         Strong<SymbolTable> m_generatorFrameSymbolTable;
-        int m_generatorFrameSymbolTableIndex { 0 };
 
         enum FunctionVariableType : uint8_t { NormalFunctionVariable, TopLevelFunctionVariable };
         Vector<std::pair<FunctionMetadataNode*, FunctionVariableType>> m_functionsToInitialize;
@@ -1403,20 +1452,30 @@ namespace JSC {
         std::optional<AsyncFuncParametersTryCatchInfo> m_asyncFuncParametersTryCatchInfo;
 
         template<typename EmitBytecodeFunctor>
-        void asyncFuncParametersTryCatchWrap(const EmitBytecodeFunctor&);
+        void asyncFuncParametersTryCatchWrap(NOESCAPE const EmitBytecodeFunctor&);
 
         Vector<TryRange> m_tryRanges;
         SegmentedVector<TryData, 8> m_tryData;
+        Vector<std::pair<unsigned, unsigned>> m_expectedScopeDepths;
 
         Vector<Ref<Label>> m_optionalChainTargetStack;
 
         int m_nextConstantOffset { 0 };
         
         // Constant pool
-        IdentifierMap m_identifierMap;
+        BorrowedIdentifierMap m_identifierMap;
 
-        typedef UncheckedKeyHashMap<EncodedJSValueWithRepresentation, unsigned, EncodedJSValueWithRepresentationHash, EncodedJSValueWithRepresentationHashTraits> JSValueMap;
+        typedef HashMap<EncodedJSValueWithRepresentation, unsigned, EncodedJSValueWithRepresentationHash, EncodedJSValueWithRepresentationHashTraits> JSValueMap;
         JSValueMap m_jsValueMap;
+
+        // Nearly every function loads these constants, so they get fixed slots instead of going through
+        // m_jsValueMap. A slot holds the constant pool index plus one, or zero if the constant is not added yet.
+        static constexpr int32_t minCommonInt32Constant = -1;
+        static constexpr int32_t maxCommonInt32Constant = 8;
+        static constexpr unsigned numberOfCommonInt32Constants = maxCommonInt32Constant - minCommonInt32Constant + 1;
+        static constexpr unsigned numberOfCommonConstants = 4 + 2 * numberOfCommonInt32Constants;
+        static std::optional<unsigned> commonConstantSlot(JSValue, SourceCodeRepresentation);
+        std::array<unsigned, numberOfCommonConstants> m_commonConstantIndexPlusOne { };
         IdentifierStringMap m_stringMap;
         IdentifierBigIntMap m_bigIntMap;
         TemplateObjectDescriptorSet m_templateObjectDescriptorSet;
@@ -1429,6 +1488,7 @@ namespace JSC {
         bool m_defaultAllowCallIgnoreResultOptimization { false };
         bool m_usesExceptions { false };
         bool m_expressionTooDeep { false };
+        ParserError m_generatorBodyError;
         bool m_isBuiltinFunction { false };
         bool m_isBuiltinDefaultClassConstructor { false };
         bool m_usesSloppyEval { false };

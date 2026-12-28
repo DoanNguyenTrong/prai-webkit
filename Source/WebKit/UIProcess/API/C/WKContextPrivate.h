@@ -79,10 +79,6 @@ WK_EXPORT void WKContextSetHTTPPipeliningEnabled(WKContextRef context, bool enab
 
 WK_EXPORT void WKContextWarmInitialProcess(WKContextRef context);
 
-// FIXME: This function is temporary and useful during the development of the NetworkProcess feature.
-// At some point it should be removed.
-WK_EXPORT void WKContextSetUsesNetworkProcess(WKContextRef, bool);
-
 WK_EXPORT void WKContextTerminateGPUProcess(WKContextRef);
 WK_EXPORT void WKContextTerminateServiceWorkers(WKContextRef);
 
@@ -100,7 +96,10 @@ WK_EXPORT void WKContextClearSupportedPlugins(WKContextRef context);
 
 WK_EXPORT void WKContextClearCurrentModifierStateForTesting(WKContextRef context);
 
-WK_EXPORT void WKContextSetAllowAXAuthenticationForTesting(WKContextRef context, bool allow);
+// Puts the UIProcess-wide accessibility mode back to off. Web processes turn accessibility off between
+// tests without telling the UIProcess (see AXObjectCache::disableAccessibilityForTesting), so without
+// this the UIProcess would keep handing a stale on-mode to processes created by later tests.
+WK_EXPORT void WKContextResetAccessibilityModeForTesting(WKContextRef context);
 
 WK_EXPORT void WKContextSetUseSeparateServiceWorkerProcess(WKContextRef context, bool forceServiceWorkerProcess);
 

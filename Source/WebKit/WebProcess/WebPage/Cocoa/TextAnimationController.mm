@@ -47,6 +47,7 @@
 #include <WebCore/TextIterator.h>
 #include <WebCore/VisibleUnits.h>
 #include <WebCore/WritingToolsTypes.h>
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebKit {
@@ -66,26 +67,20 @@ TextAnimationController::TextAnimationController(WebPage& webPage)
 {
 }
 
-WebCore::Document* TextAnimationController::document() const
+RefPtr<WebCore::Document> TextAnimationController::document() const
 {
     if (!m_webPage) {
         ASSERT_NOT_REACHED();
         return nullptr;
     }
 
-    auto* corePage = m_webPage->corePage();
+    RefPtr corePage = m_webPage->corePage();
     if (!corePage) {
         ASSERT_NOT_REACHED();
         return nullptr;
     }
 
-    auto* frame = corePage->focusController().focusedOrMainFrame();
-    if (!frame) {
-        ASSERT_NOT_REACHED();
-        return nullptr;
-    }
-
-    return frame->document();
+    return corePage->documentForActiveWritingToolsSession();
 }
 
 std::optional<WebCore::SimpleRange> TextAnimationController::unreplacedRangeForActiveWritingToolsSession() const
@@ -128,7 +123,7 @@ std::optional<WebCore::SimpleRange> TextAnimationController::contextRangeForText
     if (m_initialAnimationID == animationUUID)
         return unreplacedRangeForActiveWritingToolsSession();
 
-    for (auto animationRange : m_textAnimationRanges) {
+    for (auto animationRange : borrow(m_textAnimationRanges)) {
         if (animationRange.animationUUID == animationUUID) {
             if (auto fullSessionRange = contextRangeForActiveWritingToolsSession())
                 return WebCore::resolveCharacterRange(*fullSessionRange, animationRange.range, defaultTextAnimationControllerTextIteratorBehaviors);
@@ -177,7 +172,7 @@ void TextAnimationController::removeInitialTextAnimationForActiveWritingToolsSes
         protect(m_webPage.get())->removeTextAnimationForAnimationID(*initialAnimationID);
 }
 
-static WebCore::CharacterRange NODELETE remainingCharacterRange(WebCore::CharacterRange totalRange, WebCore::CharacterRange previousRange)
+NODELETE static WebCore::CharacterRange remainingCharacterRange(WebCore::CharacterRange totalRange, WebCore::CharacterRange previousRange)
 {
     if (totalRange.length < previousRange.length)
         return totalRange;
@@ -244,18 +239,21 @@ void TextAnimationController::addSourceTextAnimationForActiveWritingToolsSession
     }
 
     // On iOS this will search for the completion handler to pass the text indicator to so that the animation can continue.
-    protect(m_webPage.get())->addTextAnimationForAnimationID(sourceAnimationUUID, { WebCore::TextAnimationType::Source, runMode, WTF::UUID(WTF::UUID::emptyValue), sourceAnimationUUID, destinationAnimationUUID }, textIndicator, WTF::move(completionHandler));
+    protect(m_webPage.get())->addTextAnimationForAnimationID(sourceAnimationUUID, { WebCore::TextAnimationType::Source, runMode, { }, sourceAnimationUUID, destinationAnimationUUID }, textIndicator, WTF::move(completionHandler));
     m_activeAnimation = sourceAnimationUUID;
     m_textAnimationRanges.append({ sourceAnimationUUID, replaceCharacterRange });
 }
 
-void TextAnimationController::addDestinationTextAnimationForActiveWritingToolsSession(const WTF::UUID& sourceAnimationUUID, const WTF::UUID& destinationAnimationUUID, const std::optional<WebCore::CharacterRange>& characterRangeAfterReplace, const String& string)
+void TextAnimationController::addDestinationTextAnimationForActiveWritingToolsSession(Markable<WTF::UUID> sourceAnimationUUIDValue, Markable<WTF::UUID> destinationAnimationUUIDValue, const std::optional<WebCore::CharacterRange>& characterRangeAfterReplace, const String& string)
 {
     RefPtr webPage = m_webPage.get();
-    if (!characterRangeAfterReplace) {
+    if (!characterRangeAfterReplace || !sourceAnimationUUIDValue || !destinationAnimationUUIDValue) {
         webPage->didEndPartialIntelligenceTextAnimation();
         return;
     }
+
+    auto sourceAnimationUUID = *sourceAnimationUUIDValue;
+    auto destinationAnimationUUID = *destinationAnimationUUIDValue;
 
     auto sessionRange = contextRangeForActiveWritingToolsSession();
     if (!sessionRange) {
@@ -281,13 +279,14 @@ void TextAnimationController::addDestinationTextAnimationForActiveWritingToolsSe
     auto endPosition = makeContainerOffsetPosition(sessionRange->start);
     auto endBoundaryPoint = makeBoundaryPoint(endOfEditableContent(endPosition));
 
-    WTF::UUID unanimatedRangeUUID { WTF::UUID::emptyValue };
+    Markable<WTF::UUID> unanimatedRangeUUID;
     if (endBoundaryPoint) {
         auto unanimatedRange = makeSimpleRangeHelper(replacedRangeAfterReplace.end, *endBoundaryPoint);
 
         if (unanimatedRange) {
-            unanimatedRangeUUID = WTF::UUID::createVersion4();
-            m_unanimatedRangeData = { unanimatedRangeUUID, *unanimatedRange };
+            auto animationUUID = WTF::UUID::createVersion4();
+            unanimatedRangeUUID = animationUUID;
+            m_unanimatedRangeData = { animationUUID, *unanimatedRange };
         }
     }
 
@@ -301,10 +300,8 @@ void TextAnimationController::addDestinationTextAnimationForActiveWritingToolsSe
         if (runMode == WebCore::TextAnimationRunMode::DoNotRun)
             return;
 
-        if (!weakWebPage)
-            return;
-
-        weakWebPage->addInitialTextAnimationForActiveWritingToolsSession();
+        if (RefPtr webPage = weakWebPage)
+            webPage->addInitialTextAnimationForActiveWritingToolsSession();
     });
 
     if (m_activeAnimation == sourceAnimationUUID) {
@@ -328,7 +325,8 @@ void TextAnimationController::updateUnderlyingTextVisibilityForTextAnimationID(c
 {
     RefPtr document = this->document();
     if (!document) {
-        ASSERT_NOT_REACHED();
+        // This can arrive after IntelligenceTextAnimationsDidComplete has cleared the session and its markers(the Final effect shows the unanimated range last).
+        // With no sessionm there's no document and nothing left to do.
         completionHandler();
         return;
     }
@@ -352,7 +350,6 @@ void TextAnimationController::updateUnderlyingTextVisibilityForTextAnimationID(c
 void TextAnimationController::saveSnapshotOfTextPlaceholderForAnimation(const WebCore::SimpleRange& placeholderRange)
 {
     constexpr OptionSet textIndicatorOptions {
-        WebCore::TextIndicatorOption::IncludeSnapshotOfAllVisibleContentWithoutSelection,
         WebCore::TextIndicatorOption::ExpandClipBeyondVisibleRect,
         WebCore::TextIndicatorOption::SkipReplacedContent,
         WebCore::TextIndicatorOption::RespectTextColor
@@ -380,7 +377,6 @@ RefPtr<WebCore::TextIndicator> TextAnimationController::createTextIndicatorForRa
 
     std::optional<WebCore::TextIndicatorData> textIndicatorData;
     constexpr OptionSet textIndicatorOptions {
-        WebCore::TextIndicatorOption::IncludeSnapshotOfAllVisibleContentWithoutSelection,
         WebCore::TextIndicatorOption::ExpandClipBeyondVisibleRect,
         WebCore::TextIndicatorOption::SkipReplacedContent,
         WebCore::TextIndicatorOption::RespectTextColor,
@@ -409,19 +405,6 @@ void TextAnimationController::clearAnimationsForActiveWritingToolsSession()
     m_alreadyReplacedRange = std::nullopt;
     m_unanimatedRangeData = std::nullopt;
     m_activeAnimation = std::nullopt;
-}
-
-// FIXME: This shouldn't be called anymore, make sure that that is true, and remove.
-void TextAnimationController::createTextIndicatorForTextAnimationID(const WTF::UUID& uuid, CompletionHandler<void(RefPtr<WebCore::TextIndicator>&&)>&& completionHandler)
-{
-    auto sessionRange = contextRangeForTextAnimationID(uuid);
-
-    if (!sessionRange) {
-        completionHandler(nullptr);
-        return;
-    }
-
-    completionHandler(createTextIndicatorForRange(*sessionRange));
 }
 
 } // namespace WebKit

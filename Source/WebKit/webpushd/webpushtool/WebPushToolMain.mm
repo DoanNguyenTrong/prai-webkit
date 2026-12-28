@@ -26,7 +26,9 @@
 #import "config.h"
 #import "WebPushToolMain.h"
 
+#import "MessageNames.h"
 #import "PushMessageForTesting.h"
+#import "WKMain.h"
 #import "WebPushToolConnection.h"
 #import <optional>
 #import <wtf/MainThread.h>
@@ -67,6 +69,8 @@ static void printUsageAndTerminate(NSString *message)
     SAFE_FPRINTF(stderr, "    Sets connection config to use bundle identifier <bundleIdentifier>.\n");
     SAFE_FPRINTF(stderr, "  --pushPartition <partition>\n");
     SAFE_FPRINTF(stderr, "    Sets connection config to use push partition <partition>.\n");
+    SAFE_FPRINTF(stderr, "  --builtInNotifications\n");
+    SAFE_FPRINTF(stderr, "    With host, runs webpushd treating every app as using built-in notifications.\n");
     SAFE_FPRINTF(stderr, "\n");
     SAFE_FPRINTF(stderr, "verb is one of:\n");
 #if HAVE(OS_LAUNCHD_JOB)
@@ -110,7 +114,7 @@ static std::unique_ptr<PushMessageForTesting> pushMessageFromArguments(NSEnumera
     return makeUniqueWithoutFastMallocCheck<PushMessageForTesting>(WTF::move(pushMessage));
 }
 
-static bool registerDaemonWithLaunchD(WebPushTool::PreferTestService preferTestService)
+static bool registerDaemonWithLaunchD(WebPushTool::PreferTestService preferTestService, bool builtInNotifications)
 {
     // For now webpushtool only knows how to host webpushd when they're in the same directory
     // e.g. the build directory of a WebKit contributor.
@@ -125,29 +129,25 @@ static bool registerDaemonWithLaunchD(WebPushTool::PreferTestService preferTestS
 
     const char* serviceName = (preferTestService == WebPushTool::PreferTestService::Yes) ? "org.webkit.webpushtestdaemon.service" : "com.apple.webkit.webpushd.service";
 
-    // FIXME: This is a false positive. <rdar://164843889>
-    SUPPRESS_RETAINPTR_CTOR_ADOPT auto plist = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
+    OSObjectPtr plist = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
     xpc_dictionary_set_string(plist.get(), "_ManagedBy", "webpushtool");
     xpc_dictionary_set_string(plist.get(), "Label", "org.webkit.webpushtestdaemon");
     xpc_dictionary_set_bool(plist.get(), "LaunchOnlyOnce", true);
     xpc_dictionary_set_bool(plist.get(), "RootedSimulatorPath", true);
 
     {
-        // FIXME: This is a false positive. <rdar://164843889>
-        SUPPRESS_RETAINPTR_CTOR_ADOPT auto environmentVariables = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
+        OSObjectPtr environmentVariables = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
         xpc_dictionary_set_string(environmentVariables.get(), "DYLD_FRAMEWORK_PATH", currentExecutableDirectoryURL.get().fileSystemRepresentation);
         xpc_dictionary_set_string(environmentVariables.get(), "DYLD_LIBRARY_PATH", currentExecutableDirectoryURL.get().fileSystemRepresentation);
         xpc_dictionary_set_value(plist.get(), "EnvironmentVariables", environmentVariables.get());
     }
     {
-        // FIXME: This is a false positive. <rdar://164843889>
-        SUPPRESS_RETAINPTR_CTOR_ADOPT auto machServices = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
+        OSObjectPtr machServices = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
         xpc_dictionary_set_bool(machServices.get(), serviceName, true);
         xpc_dictionary_set_value(plist.get(), "MachServices", machServices.get());
     }
     {
-        // FIXME: This is a false positive. <rdar://164843889>
-        SUPPRESS_RETAINPTR_CTOR_ADOPT auto programArguments = adoptOSObject(xpc_array_create(nullptr, 0));
+        OSObjectPtr programArguments = adoptOSObject(xpc_array_create(nullptr, 0));
 #if PLATFORM(MAC)
         xpc_array_set_string(programArguments.get(), XPC_ARRAY_APPEND, daemonExecutablePathURL.get().fileSystemRepresentation);
 #else
@@ -155,10 +155,15 @@ static bool registerDaemonWithLaunchD(WebPushTool::PreferTestService preferTestS
 #endif
         xpc_array_set_string(programArguments.get(), XPC_ARRAY_APPEND, "--machServiceName");
         xpc_array_set_string(programArguments.get(), XPC_ARRAY_APPEND, serviceName);
+        if (builtInNotifications)
+            xpc_array_set_string(programArguments.get(), XPC_ARRAY_APPEND, "--builtInNotifications");
+#if PLATFORM(MAC)
+        xpc_array_set_string(programArguments.get(), XPC_ARRAY_APPEND, "--enableWebCenterClickRelay");
+#endif
         xpc_dictionary_set_value(plist.get(), "ProgramArguments", programArguments.get());
     }
 
-    auto job = adoptNS([[OSLaunchdJob alloc] initWithPlist:plist.get()]);
+    RetainPtr job = adoptNS([[OSLaunchdJob alloc] initWithPlist:plist.get()]);
     NSError *error = nil;
     [job submit:&error];
 
@@ -191,11 +196,11 @@ public:
         pushMessage.targetAppCodeSigningIdentifier = connection.bundleIdentifier();
         pushMessage.pushPartitionString = connection.pushPartition();
 
-        connection.sendPushMessage(WTF::move(pushMessage), [this, bundleIdentifier = connection.bundleIdentifier(), webClipIdentifier = connection.pushPartition()](String error) mutable {
+        connection.sendPushMessage(WTF::move(pushMessage), [this, bundleIdentifier = connection.bundleIdentifier(), webClipIdentifier = connection.pushPartition()](String&& error) mutable {
             if (error.isEmpty())
-                SAFE_PRINTF("Successfully injected push message %s for [bundleID = %s, webClipIdentifier = %s, scope = %s]\n", m_pushMessage.payload.utf8(), bundleIdentifier.utf8(), webClipIdentifier.utf8(), m_pushMessage.registrationURL.string().utf8());
+                SAFE_PRINTF("Successfully injected push message %s for [bundleID = %s, webClipIdentifier = %s, scope = %s]\n", m_pushMessage.payload, bundleIdentifier, webClipIdentifier, m_pushMessage.registrationURL);
             else
-                SAFE_PRINTF("Injected push message with error: %s\n", error.utf8());
+                SAFE_PRINTF("Injected push message with error: %s\n", error);
             done();
         });
     }
@@ -243,12 +248,15 @@ private:
 int WebPushToolMain(int, char **)
 {
     WTF::initializeMainThread();
+    // It decodes the daemon's replies as IPC messages.
+    IPC::setMessageTable(IPC::completeMessageTable());
 
     auto preferTestService = WebPushTool::PreferTestService::Yes;
     bool host = false;
     std::unique_ptr<WebPushToolVerb> verb;
     RetainPtr<NSString> bundleIdentifier = @"com.apple.WebKit.TestWebKitAPI";
     RetainPtr<NSString> pushPartition;
+    bool builtInNotifications = false;
 
     @autoreleasepool {
         RetainPtr<NSArray> arguments = [[NSProcessInfo processInfo] arguments];
@@ -266,6 +274,8 @@ int WebPushToolMain(int, char **)
                 bundleIdentifier = [enumerator nextObject];
             else if ([argument isEqualToString:@"--pushPartition"])
                 pushPartition = [enumerator nextObject];
+            else if ([argument isEqualToString:@"--builtInNotifications"])
+                builtInNotifications = true;
             else if ([argument isEqualToString:@"host"])
                 host = true;
             else if ([argument isEqualToString:@"streamDebugMessages"])
@@ -289,7 +299,7 @@ int WebPushToolMain(int, char **)
     }
 
     if (host) {
-        if (!registerDaemonWithLaunchD(preferTestService)) {
+        if (!registerDaemonWithLaunchD(preferTestService, builtInNotifications)) {
             NSLog(@"Failed to register webpushd with launchd");
             exit(1);
         }
@@ -321,3 +331,12 @@ int WebPushToolMain(int, char **)
 }
 
 #endif // #if HAVE(OS_LAUNCHD_JOB) && (PLATFORM(MAC) || PLATFORM(IOS))
+
+int WKWebPushToolMain(int argc, char** argv)
+{
+#if ENABLE(WEB_PUSH_NOTIFICATIONS)
+    return WebKit::WebPushToolMain(argc, argv);
+#else
+    return -1;
+#endif
+}

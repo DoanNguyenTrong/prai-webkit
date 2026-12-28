@@ -26,6 +26,7 @@
 #include "IntegrityInlines.h"
 #include "JSArray.h"
 #include "JSCJSValue.h"
+#include "JSCellButterfly.h"
 #include "JSGlobalObject.h"
 #include "JSRegExpStringIterator.h"
 #include "JSStringInlines.h"
@@ -36,7 +37,7 @@
 #include "RegExpObject.h"
 #include "RegExpObjectInlines.h"
 #include "RegExpPrototypeInlines.h"
-#include "StringRecursionChecker.h"
+#include "StringSplitCacheInlines.h"
 #include "YarrFlags.h"
 #include <wtf/text/StringBuilder.h>
 #include <wtf/text/StringCommon.h>
@@ -76,30 +77,30 @@ void RegExpPrototype::finishCreation(VM& vm, JSGlobalObject* globalObject)
 {
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->compile, regExpProtoFuncCompile, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->exec, regExpProtoFuncExec, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, RegExpExecIntrinsic);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->toString, regExpProtoFuncToString, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
-    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(vm.propertyNames->global, regExpProtoGetterGlobal, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpGlobalIntrinsic);
-    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(vm.propertyNames->dotAll, regExpProtoGetterDotAll, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpDotAllIntrinsic);
-    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(vm.propertyNames->hasIndices, regExpProtoGetterHasIndices, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpHasIndicesIntrinsic);
-    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(vm.propertyNames->ignoreCase, regExpProtoGetterIgnoreCase, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpIgnoreCaseIntrinsic);
-    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(vm.propertyNames->multiline, regExpProtoGetterMultiline, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpMultilineIntrinsic);
-    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(vm.propertyNames->sticky, regExpProtoGetterSticky, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpStickyIntrinsic);
-    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(vm.propertyNames->unicode, regExpProtoGetterUnicode, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpUnicodeIntrinsic);
-    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(vm.propertyNames->unicodeSets, regExpProtoGetterUnicodeSets, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpUnicodeSetsIntrinsic);
-    JSC_NATIVE_GETTER_WITHOUT_TRANSITION(vm.propertyNames->source, regExpProtoGetterSource, PropertyAttribute::DontEnum | PropertyAttribute::Accessor);
-    JSC_NATIVE_GETTER_WITHOUT_TRANSITION(vm.propertyNames->flags, regExpProtoGetterFlags, PropertyAttribute::DontEnum | PropertyAttribute::Accessor);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::compileAtom(), regExpProtoFuncCompile, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public);
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(Identifiers::execAtom(), regExpProtoFuncExec, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, RegExpExecIntrinsic);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::toStringAtom(), regExpProtoFuncToString, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
+    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(Identifiers::globalAtom(), regExpProtoGetterGlobal, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpGlobalIntrinsic);
+    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(Identifiers::dotAllAtom(), regExpProtoGetterDotAll, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpDotAllIntrinsic);
+    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(Identifiers::hasIndicesAtom(), regExpProtoGetterHasIndices, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpHasIndicesIntrinsic);
+    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(Identifiers::ignoreCaseAtom(), regExpProtoGetterIgnoreCase, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpIgnoreCaseIntrinsic);
+    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(Identifiers::multilineAtom(), regExpProtoGetterMultiline, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpMultilineIntrinsic);
+    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(Identifiers::stickyAtom(), regExpProtoGetterSticky, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpStickyIntrinsic);
+    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(Identifiers::unicodeAtom(), regExpProtoGetterUnicode, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpUnicodeIntrinsic);
+    JSC_NATIVE_INTRINSIC_GETTER_WITHOUT_TRANSITION(Identifiers::unicodeSetsAtom(), regExpProtoGetterUnicodeSets, PropertyAttribute::DontEnum | PropertyAttribute::Accessor, RegExpUnicodeSetsIntrinsic);
+    JSC_NATIVE_GETTER_WITHOUT_TRANSITION(Identifiers::sourceAtom(), regExpProtoGetterSource, PropertyAttribute::DontEnum | PropertyAttribute::Accessor);
+    JSC_NATIVE_GETTER_WITHOUT_TRANSITION(Identifiers::flagsAtom(), regExpProtoGetterFlags, PropertyAttribute::DontEnum | PropertyAttribute::Accessor);
     JSFunction* matchFunction = JSFunction::create(vm, globalObject, 1, "[Symbol.match]"_s, regExpProtoFuncMatch, ImplementationVisibility::Public, RegExpMatchIntrinsic);
-    putDirectWithoutTransition(vm, vm.propertyNames->matchSymbol, matchFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::matchSymbol(), matchFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
     JSFunction* matchAllFunction = JSFunction::create(vm, globalObject, 1, "[Symbol.matchAll]"_s, regExpProtoFuncMatchAll, ImplementationVisibility::Public);
-    putDirectWithoutTransition(vm, vm.propertyNames->matchAllSymbol, matchAllFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::matchAllSymbol(), matchAllFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
     JSFunction* replaceFunction = JSFunction::create(vm, globalObject, 2, "[Symbol.replace]"_s, regExpProtoFuncReplace, ImplementationVisibility::Public);
-    putDirectWithoutTransition(vm, vm.propertyNames->replaceSymbol, replaceFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::replaceSymbol(), replaceFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
     JSFunction* searchFunction = JSFunction::create(vm, globalObject, 1, "[Symbol.search]"_s, regExpProtoFuncSearch, ImplementationVisibility::Public, RegExpSearchIntrinsic);
-    putDirectWithoutTransition(vm, vm.propertyNames->searchSymbol, searchFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::searchSymbol(), searchFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
     JSFunction* splitFunction = JSFunction::create(vm, globalObject, 2, "[Symbol.split]"_s, regExpProtoFuncSplit, ImplementationVisibility::Public, RegExpSplitIntrinsic);
-    putDirectWithoutTransition(vm, vm.propertyNames->splitSymbol, splitFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->test, regExpProtoFuncTest, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, RegExpTestIntrinsic);
+    putDirectWithoutTransition(vm, Identifiers::splitSymbol(), splitFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(Identifiers::testAtom(), regExpProtoFuncTest, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, RegExpTestIntrinsic);
 }
 
 // ------------------------------ Functions ---------------------------
@@ -112,7 +113,7 @@ JSValue regExpExec(JSGlobalObject* globalObject, JSValue thisValue, JSString* st
     ASSERT(thisValue.isObject());
 
     JSObject* thisObject = asObject(thisValue);
-    JSValue regExpExec = thisObject->get(globalObject, vm.propertyNames->exec);
+    JSValue regExpExec = thisObject->get(globalObject, Identifiers::execAtom());
     RETURN_IF_EXCEPTION(scope, { });
     JSFunction* regExpBuiltinExec = globalObject->regExpProtoExecFunction();
 
@@ -126,10 +127,10 @@ JSValue regExpExec(JSGlobalObject* globalObject, JSValue thisValue, JSString* st
             match = cachedCall.callWithArguments(globalObject, thisValue, str);
             RETURN_IF_EXCEPTION(scope, { });
         } else {
-            MarkedArgumentBuffer args;
-            args.append(str);
-            ASSERT(!args.hasOverflowed());
-            match = call(globalObject, regExpExec, callData, thisValue, args);
+            auto args = WTF::toArray<EncodedJSValue>({
+                JSValue::encode(str),
+            });
+            match = call(globalObject, regExpExec, callData, thisValue, ArgList { args.data(), args.size() });
             RETURN_IF_EXCEPTION(scope, { });
         }
         if (!match.isNull() && !match.isObject()) {
@@ -138,10 +139,10 @@ JSValue regExpExec(JSGlobalObject* globalObject, JSValue thisValue, JSString* st
         }
     } else {
         auto callData = JSC::getCallDataInline(regExpBuiltinExec);
-        MarkedArgumentBuffer args;
-        args.append(str);
-        ASSERT(!args.hasOverflowed());
-        match = call(globalObject, regExpBuiltinExec, callData, thisValue, args);
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(str),
+        });
+        match = call(globalObject, regExpBuiltinExec, callData, thisValue, ArgList { args.data(), args.size() });
         RETURN_IF_EXCEPTION(scope, { });
     }
 
@@ -161,13 +162,13 @@ JSC_DEFINE_HOST_FUNCTION(regExpProtoFuncTest, (JSGlobalObject* globalObject, Cal
     JSString* str = callFrame->argument(0).toString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    if (regExpExecWatchpointIsValid(vm, thisObject)) [[likely]] {
+    if (regExpExecWatchpointIsValid(vm, globalObject, thisObject)) [[likely]] {
         auto* regExp = dynamicDowncast<RegExpObject>(thisValue);
         if (!regExp) [[unlikely]]
             return throwVMTypeError(globalObject, scope, "Builtin RegExp exec can only be called on a RegExp object"_s);
         auto strValue = str->value(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
-        if (!strValue->isNull() && regExp->getLastIndex().isNumber()) [[likely]]
+        if (strValue->get() && regExp->getLastIndex().isNumber()) [[likely]]
             RELEASE_AND_RETURN(scope, JSValue::encode(jsBoolean(regExp->test(globalObject, str))));
     }
 
@@ -207,21 +208,21 @@ static JSValue regExpMatchSlow(JSGlobalObject* globalObject, JSObject* thisObjec
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     // 4. Let flags be ? ToString(? Get(regexp, "flags")).
-    JSValue flagsValue = thisObject->get(globalObject, vm.propertyNames->flags);
+    JSValue flagsValue = thisObject->get(globalObject, Identifiers::flagsAtom());
     RETURN_IF_EXCEPTION(scope, { });
-    String flags = flagsValue.toWTFString(globalObject);
+    RefPtr<StringImpl> flags = flagsValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
     // 5. If flags does not contain "g", return ? RegExpExec(regexp, string).
-    if (!flags.contains('g'))
+    if (!contains(flags, 'g'))
         RELEASE_AND_RETURN(scope, regExpExec(globalObject, thisObject, string));
 
     // 6. If flags contains "u" or flags contains "v", let fullUnicode be true; else let fullUnicode be false.
-    bool fullUnicode = flags.contains('u') || flags.contains('v');
+    bool fullUnicode = contains(flags, 'u') || contains(flags, 'v');
 
     // 7. Perform ? Set(regexp, "lastIndex", +0𝔽, true).
     PutPropertySlot lastIndexSlot(thisObject, true);
-    thisObject->methodTable()->put(thisObject, globalObject, vm.propertyNames->lastIndex, jsNumber(0), lastIndexSlot);
+    thisObject->methodTable()->put(thisObject, globalObject, Identifiers::lastIndexAtom(), jsNumber(0), lastIndexSlot);
     RETURN_IF_EXCEPTION(scope, { });
 
     // 8. Let array be ! ArrayCreate(0).
@@ -263,7 +264,7 @@ static JSValue regExpMatchSlow(JSGlobalObject* globalObject, JSObject* thisObjec
         // 10.e. If matchString is the empty String, then
         if (!matchString->length()) {
             // 10.e.i. Let thisIndex be ℝ(? ToLength(? Get(regexp, "lastIndex"))).
-            JSValue lastIndexValue = thisObject->get(globalObject, vm.propertyNames->lastIndex);
+            JSValue lastIndexValue = thisObject->get(globalObject, Identifiers::lastIndexAtom());
             RETURN_IF_EXCEPTION(scope, { });
             uint64_t thisIndex = lastIndexValue.toLength(globalObject);
             RETURN_IF_EXCEPTION(scope, { });
@@ -273,7 +274,7 @@ static JSValue regExpMatchSlow(JSGlobalObject* globalObject, JSObject* thisObjec
 
             // 10.e.iii. Perform ? Set(regexp, "lastIndex", 𝔽(nextIndex), true).
             PutPropertySlot slot(thisObject, true);
-            thisObject->methodTable()->put(thisObject, globalObject, vm.propertyNames->lastIndex, jsNumber(nextIndex), slot);
+            thisObject->methodTable()->put(thisObject, globalObject, Identifiers::lastIndexAtom(), jsNumber(nextIndex), slot);
             RETURN_IF_EXCEPTION(scope, { });
         }
 
@@ -301,7 +302,7 @@ JSC_DEFINE_HOST_FUNCTION(regExpProtoFuncMatch, (JSGlobalObject* globalObject, Ca
 
     // Fast path: receiver is a primordial RegExpObject with no observable side effects.
     auto* regExpObject = dynamicDowncast<RegExpObject>(thisObject);
-    if (regExpObject && regExpObject->isSymbolMatchFastAndNonObservable()) [[likely]]
+    if (regExpObject && regExpObject->isSymbolMatchFastAndNonObservable(globalObject)) [[likely]]
         RELEASE_AND_RETURN(scope, JSValue::encode(regExpMatchFast(globalObject, regExpObject, string)));
 
     RELEASE_AND_RETURN(scope, JSValue::encode(regExpMatchSlow(globalObject, thisObject, string)));
@@ -332,7 +333,7 @@ JSC_DEFINE_HOST_FUNCTION(regExpProtoFuncCompile, (JSGlobalObject* globalObject, 
             return throwVMTypeError(globalObject, scope, "Cannot supply flags when constructing one RegExp from another."_s);
         regExp = regExpObject->regExp();
     } else {
-        String pattern = arg0.isUndefined() ? emptyString() : arg0.toWTFString(globalObject);
+        RefPtr<StringImpl> pattern = arg0.isUndefined() ? RefPtr { StringImpl::empty() } : arg0.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
         auto flags = arg1.isUndefined() ? std::make_optional(OptionSet<Yarr::Flags> { }) : Yarr::parseFlags(arg1.toWTFString(globalObject));
@@ -362,7 +363,7 @@ static inline Yarr::FlagsString flagsString(JSGlobalObject* globalObject, JSObje
     OptionSet<Yarr::Flags> flags;
 
 #define JSC_RETRIEVE_REGEXP_FLAG(key, name, lowerCaseName, index) \
-    JSValue lowerCaseName##Value = regexp->get(globalObject, vm.propertyNames->lowerCaseName); \
+    JSValue lowerCaseName##Value = regexp->get(globalObject, Identifiers::lowerCaseName##Atom()); \
     RETURN_IF_EXCEPTION(scope, { }); \
     if (lowerCaseName##Value.toBoolean(globalObject)) \
         flags.add(Yarr::Flags::name);
@@ -390,7 +391,7 @@ static ALWAYS_INLINE bool regExpFlagsWatchpointIsValid(VM& vm, RegExpObject* reg
         return true;
 
 #define JSC_CHECK_REGEXP_FLAG_PROPERTY(key, name, lowerCaseName, index) \
-    if (regExpObject->getDirectOffset(vm, vm.propertyNames->lowerCaseName) != invalidOffset) \
+    if (regExpObject->getDirectOffset(vm, Identifiers::lowerCaseName##Atom()) != invalidOffset) \
         return false;
     JSC_REGEXP_FLAGS(JSC_CHECK_REGEXP_FLAG_PROPERTY)
 #undef JSC_CHECK_REGEXP_FLAG_PROPERTY
@@ -412,19 +413,14 @@ JSC_DEFINE_HOST_FUNCTION(regExpProtoFuncToString, (JSGlobalObject* globalObject,
     JSObject* thisObject = asObject(thisValue);
     Integrity::auditStructureID(thisObject->structureID());
 
-    StringRecursionChecker checker(globalObject, thisObject);
-    EXCEPTION_ASSERT(!scope.exception() || checker.earlyReturnValue());
-    if (JSValue earlyReturnValue = checker.earlyReturnValue())
-        return JSValue::encode(earlyReturnValue);
-
-    JSValue sourceValue = thisObject->get(globalObject, vm.propertyNames->source);
+    JSValue sourceValue = thisObject->get(globalObject, Identifiers::sourceAtom());
     RETURN_IF_EXCEPTION(scope, { });
-    String source = sourceValue.toWTFString(globalObject);
+    RefPtr<StringImpl> source = sourceValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    JSValue flagsValue = thisObject->get(globalObject, vm.propertyNames->flags);
+    JSValue flagsValue = thisObject->get(globalObject, Identifiers::flagsAtom());
     RETURN_IF_EXCEPTION(scope, { });
-    String flags = flagsValue.toWTFString(globalObject);
+    RefPtr<StringImpl> flags = flagsValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
     RELEASE_AND_RETURN(scope, JSValue::encode(jsMakeNontrivialString(globalObject, '/', source, '/', flags)));
@@ -570,12 +566,12 @@ JSC_DEFINE_HOST_FUNCTION(regExpProtoGetterFlags, (JSGlobalObject* globalObject, 
         return throwVMTypeError(globalObject, scope, "The RegExp.prototype.flags getter can only be called on an object"_s);
 
     if (auto* regExpObject = dynamicDowncast<RegExpObject>(thisValue); regExpObject && regExpFlagsWatchpointIsValid(vm, regExpObject)) [[likely]]
-        return JSValue::encode(jsString(vm, String::fromLatin1(Yarr::flagsString(regExpObject->regExp()->flags()).data())));
+        return JSValue::encode(jsString(vm, String { Yarr::flagsString(regExpObject->regExp()->flags()).span() }.releaseImpl()));
 
     auto flags = flagsString(globalObject, asObject(thisValue));
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
-    return JSValue::encode(jsString(vm, String::fromLatin1(flags.data())));
+    return JSValue::encode(jsString(vm, String { flags.span() }.releaseImpl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(regExpProtoGetterSource, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -591,7 +587,7 @@ JSC_DEFINE_HOST_FUNCTION(regExpProtoGetterSource, (JSGlobalObject* globalObject,
         return throwVMTypeError(globalObject, scope, "The RegExp.prototype.source getter can only be called on a RegExp object"_s);
     }
 
-    return JSValue::encode(jsString(vm, regexp->regExp()->escapedPattern()));
+    return JSValue::encode(jsString(vm, regexp->regExp()->escapedPattern().get()));
 }
 
 JSValue regExpSearchFast(JSGlobalObject* globalObject, RegExpObject* regExpObject, JSString* string)
@@ -611,7 +607,7 @@ JSValue regExpSearchGeneric(JSGlobalObject* globalObject, JSObject* thisObject, 
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    if (regExpExecWatchpointIsValid(vm, thisObject)) [[likely]] {
+    if (regExpExecWatchpointIsValid(vm, globalObject, thisObject)) [[likely]] {
         auto* regExp = dynamicDowncast<RegExpObject>(thisObject);
         if (!regExp) [[unlikely]] {
             throwTypeError(globalObject, scope, "Builtin RegExp exec can only be called on a RegExp object"_s);
@@ -621,34 +617,34 @@ JSValue regExpSearchGeneric(JSGlobalObject* globalObject, JSObject* thisObject, 
             RELEASE_AND_RETURN(scope, regExpSearchFast(globalObject, regExp, str));
     }
 
-    auto previousLastIndex = thisObject->get(globalObject, vm.propertyNames->lastIndex);
+    auto previousLastIndex = thisObject->get(globalObject, Identifiers::lastIndexAtom());
     RETURN_IF_EXCEPTION(scope, { });
 
     bool isPreviousLastIndexZero = sameValue(globalObject, previousLastIndex, jsNumber(0));
     RETURN_IF_EXCEPTION(scope, { });
     if (!isPreviousLastIndexZero) {
         PutPropertySlot slot(thisObject, true);
-        thisObject->methodTable()->put(thisObject, globalObject, vm.propertyNames->lastIndex, jsNumber(0), slot);
+        thisObject->methodTable()->put(thisObject, globalObject, Identifiers::lastIndexAtom(), jsNumber(0), slot);
         RETURN_IF_EXCEPTION(scope, { });
     }
 
     JSValue match = regExpExec(globalObject, thisObject, str);
     RETURN_IF_EXCEPTION(scope, { });
 
-    auto currentLastIndex = thisObject->get(globalObject, vm.propertyNames->lastIndex);
+    auto currentLastIndex = thisObject->get(globalObject, Identifiers::lastIndexAtom());
     RETURN_IF_EXCEPTION(scope, { });
     bool isCurrentAndPreviousLastIndexSame = sameValue(globalObject, currentLastIndex, previousLastIndex);
     RETURN_IF_EXCEPTION(scope, { });
     if (!isCurrentAndPreviousLastIndexSame) {
         PutPropertySlot slot(thisObject, true);
-        thisObject->methodTable()->put(thisObject, globalObject, vm.propertyNames->lastIndex, previousLastIndex, slot);
+        thisObject->methodTable()->put(thisObject, globalObject, Identifiers::lastIndexAtom(), previousLastIndex, slot);
         RETURN_IF_EXCEPTION(scope, { });
     }
 
     if (match.isNull())
         return jsNumber(-1);
 
-    RELEASE_AND_RETURN(scope, match.get(globalObject, vm.propertyNames->index));
+    RELEASE_AND_RETURN(scope, match.get(globalObject, Identifiers::indexAtom()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(regExpProtoFuncSearch, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -673,29 +669,30 @@ enum SplitControl {
 };
 
 template<typename ControlFunc, typename PushFunc>
-void genericSplit(
+MatchResult genericSplit(
     JSGlobalObject* globalObject, RegExp* regexp, JSString* inputString, StringView input, unsigned inputSize, unsigned& position,
     unsigned& matchPosition, bool regExpIsSticky, bool regExpIsUnicode,
-    const ControlFunc& control, const PushFunc& push)
+    NOESCAPE const ControlFunc& control, NOESCAPE const PushFunc& push)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    MatchResult lastMatchResult;
 
     while (matchPosition < inputSize) {
         {
             auto result = control();
-            RETURN_IF_EXCEPTION(scope, void());
+            RETURN_IF_EXCEPTION(scope, { });
             if (result == AbortSplit)
-                return;
+                return lastMatchResult;
         }
-        
+
         int* ovector;
-        
+
         // a. Perform ? Set(splitter, "lastIndex", q, true).
         // b. Let z be ? RegExpExec(splitter, S).
         MatchResult result = globalObject->regExpGlobalData().performMatch(globalObject, regexp, inputString, input, matchPosition, &ovector);
         int mpos = result.start;
-        RETURN_IF_EXCEPTION(scope, void());
+        RETURN_IF_EXCEPTION(scope, { });
 
         // c. If z is null, let q be AdvanceStringIndex(S, q, unicodeMatching).
         if (mpos < 0) {
@@ -704,6 +701,7 @@ void genericSplit(
             matchPosition = advanceStringIndex(input, inputSize, matchPosition, regExpIsUnicode);
             continue;
         }
+        lastMatchResult = result;
         if (static_cast<unsigned>(mpos) >= inputSize) {
             // The spec redoes the RegExpExec starting at the next character of the input.
             // But in our case, mpos < 0 means that the native regexp already searched all permutations
@@ -733,9 +731,9 @@ void genericSplit(
         // 2. Perform ! CreateDataProperty(A, ! ToString(lengthA), T).
         {
             auto result = push(true, position, matchPosition - position);
-            RETURN_IF_EXCEPTION(scope, void());
+            RETURN_IF_EXCEPTION(scope, { });
             if (result == AbortSplit)
-                return;
+                return lastMatchResult;
         }
         
         // 5. Let p be e.
@@ -751,14 +749,119 @@ void genericSplit(
             int sub = ovector[i * 2];
             int subEnd = ovector[i * 2 + 1];
             auto result = push(sub >= 0 && subEnd >= sub, sub, subEnd - sub);
-            RETURN_IF_EXCEPTION(scope, void());
+            RETURN_IF_EXCEPTION(scope, { });
             if (result == AbortSplit)
-                return;
+                return lastMatchResult;
         }
         
         // 10. Let q be p.
         matchPosition = position;
     }
+
+    return lastMatchResult;
+}
+
+// A finished split is recorded in vm.stringSplitIndice as two entries per element, a start offset
+// in the input and a length. Keeping the result in this form until the very end means an element
+// that gets interned in vm.atomStringToJSStringMap never pays for a substring JSString on the way
+// there.
+// An element contributed by a capture group that did not participate is undefined rather than a
+// substring of the input, and is recorded with notFound as its start.
+static constexpr unsigned undefinedSplitSpanStart = static_cast<unsigned>(WTF::notFound);
+static_assert(JSString::MaxLength < undefinedSplitSpanStart, "notFound must not be a representable offset, or a real element would decode as undefined");
+
+static ALWAYS_INLINE void recordSplitSpan(Vector<unsigned>& spans, unsigned start, unsigned length)
+{
+    spans.append(start);
+    spans.append(length);
+}
+
+static ALWAYS_INLINE unsigned splitSpanCount(const Vector<unsigned>& spans)
+{
+    ASSERT(!(spans.size() % 2));
+    return spans.size() / 2;
+}
+
+static JSArray* createArrayFromSplitSpans(JSGlobalObject* globalObject, VM& vm, JSString* inputString, const Vector<unsigned>& spans)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    unsigned resultLength = splitSpanCount(spans);
+    JSArray* result = constructEmptyArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), resultLength);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+
+    for (unsigned i = 0; i < resultLength; ++i) {
+        unsigned start = spans[i * 2];
+        unsigned length = spans[i * 2 + 1];
+        result->putDirectIndex(globalObject, i, start == undefinedSplitSpanStart ? jsUndefined() : jsSubstringOfResolved(vm, inputString, start, length));
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
+    return result;
+}
+
+static NEVER_INLINE JSArray* tryAddToRegExpSplitCache(JSGlobalObject* globalObject, VM& vm, JSString* inputString, StringView input, RegExp* regexp, const Vector<unsigned>& spans, MatchResult lastMatch)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    unsigned resultLength = splitSpanCount(spans);
+    if (!resultLength || resultLength >= MIN_SPARSE_ARRAY_INDEX)
+        return nullptr;
+
+    auto subject = inputString->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (!subject->get() || !subject.data->isAtom())
+        return nullptr;
+
+    constexpr unsigned atomStringsArrayLimit = 100;
+    bool makeAtomStringsArray = resultLength < atomStringsArrayLimit;
+    Structure* cellButterflyStructure = makeAtomStringsArray ? vm.cellButterflyOnlyAtomStringsStructure.get() : vm.cellButterflyStructure(CopyOnWriteArrayWithContiguous);
+    auto* newButterfly = JSCellButterfly::tryCreate(vm, cellButterflyStructure, resultLength);
+    if (!newButterfly)
+        return nullptr;
+
+    bool encounteredNonAtoms = false;
+    for (unsigned i = 0; i < resultLength; ++i) {
+        unsigned start = spans[i * 2];
+        unsigned length = spans[i * 2 + 1];
+        if (start == undefinedSplitSpanStart) {
+            encounteredNonAtoms = true;
+            newButterfly->setIndex(vm, i, jsUndefined());
+            continue;
+        }
+        JSString* string = nullptr;
+        const bool isPotentiallyIdentifier = length && isASCIIIdentifierStart(input.codeUnitAt(start));
+        if (makeAtomStringsArray && isPotentiallyIdentifier) {
+            if (length == input.length()) {
+                ASSERT(!start);
+                if (!inputString->isDefinitelyAtom()) [[unlikely]]
+                    inputString->markAsAtom();
+                string = vm.atomStringToJSStringMap.ensureValue(subject->get(), [&] {
+                    return inputString;
+                });
+            } else {
+                auto subView = input.substring(start, length);
+                auto identifier = subView.is8Bit() ? Identifier::fromString(vm, subView.span8()) : Identifier::fromString(vm, subView.span16());
+
+                DeferGC defer(vm);
+                string = vm.atomStringToJSStringMap.ensureValue(identifier.impl(), [&] {
+                    return jsString(vm, identifier.string().impl());
+                });
+            }
+        } else {
+            string = jsSubstringOfResolved(vm, inputString, start, length);
+            encounteredNonAtoms = true;
+        }
+        newButterfly->setIndex(vm, i, string);
+    }
+
+    if (makeAtomStringsArray && encounteredNonAtoms) {
+        Structure* replacementStructure = vm.cellButterflyStructure(CopyOnWriteArrayWithContiguous);
+        newButterfly->setStructure(vm, replacementStructure);
+    }
+
+    vm.ensureStringSplitCache().setForRegExp(subject->get(), regexp, newButterfly, lastMatch);
+    Structure* arrayStructure = globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous);
+    return JSArray::createWithButterfly(vm, nullptr, arrayStructure, newButterfly->toButterfly());
 }
 
 // Fast path used by RegExp.prototype[Symbol.split] and String.prototype.split when the
@@ -772,6 +875,27 @@ JSCell* regExpSplitFast(JSGlobalObject* globalObject, RegExpObject* regexpObject
 
     RegExp* regexp = regexpObject->regExp();
 
+    bool cacheable = limit == 0xFFFFFFFFu && !globalObject->isHavingABadTime();
+    if (cacheable) {
+        StringImpl* impl = inputString->tryGetValueImpl();
+        cacheable = impl && impl->isAtom();
+    }
+    if (cacheable) {
+        auto subject = inputString->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, { });
+        MatchResult cachedLastMatch;
+        auto* cache = vm.stringSplitCache();
+        if (auto* immutableButterfly = cache ? cache->getForRegExp(subject->get(), regexp, cachedLastMatch) : nullptr) {
+            // The skipped match loop would have updated the legacy RegExp statics
+            // (RegExp.$1, lastMatch, leftContext, ...) via performMatch. Replay its final
+            // match so those observable properties match the uncached path.
+            if (cachedLastMatch)
+                globalObject->regExpGlobalData().recordMatch(vm, globalObject, regexp, inputString, cachedLastMatch, false);
+            Structure* arrayStructure = globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous);
+            return JSArray::createWithButterfly(vm, nullptr, arrayStructure, immutableButterfly->toButterfly());
+        }
+    }
+
     auto input = inputString->view(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
     ASSERT(!input->isNull());
@@ -783,7 +907,6 @@ JSCell* regExpSplitFast(JSGlobalObject* globalObject, RegExpObject* regexpObject
     // 11. Let array be ! ArrayCreate(0).
     // 12. Let lengthA be 0.
     // 13. If limit is undefined, let lim be 2**32 - 1; else let lim be ℝ(? ToUint32(limit)).
-    unsigned resultLength = 0;
     unsigned inputSize = input->length();
     unsigned position = 0;
 
@@ -811,8 +934,9 @@ JSCell* regExpSplitFast(JSGlobalObject* globalObject, RegExpObject* regexpObject
         return result;
     }
 
-    // Fast path for newline splitting pattern: \r\n?|\n
-    if (regexp->specificPattern() == Yarr::SpecificPattern::Newlines) {
+    // Fast path for newline splitting patterns: \r\n?|\n and \r?\n
+    auto specificPattern = regexp->specificPattern();
+    if (specificPattern == Yarr::SpecificPattern::Newlines || (specificPattern == Yarr::SpecificPattern::OptionalCRThenLF && !cacheable)) {
         JSArray* result = JSArray::tryCreate(vm, globalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous), 1);
         if (!result) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
@@ -822,9 +946,9 @@ JSCell* regExpSplitFast(JSGlobalObject* globalObject, RegExpObject* regexpObject
         unsigned resultLength = 0;
         MatchResult lastMatchResult = MatchResult::failed();
 
-        auto processSplit = [&](auto span) {
+        auto processSplit = [&](auto span, auto findSeparator) {
             while (position < inputSize && resultLength < limit) {
-                auto newlinePos = WTF::findNextNewline(span, position);
+                auto newlinePos = findSeparator(span, position);
                 if (newlinePos.position == WTF::notFound)
                     break;
 
@@ -842,10 +966,27 @@ JSCell* regExpSplitFast(JSGlobalObject* globalObject, RegExpObject* regexpObject
             return ContinueSplit;
         };
 
-        if (input->is8Bit())
-            processSplit(input->span8());
-        else
-            processSplit(input->span16());
+        auto split = [&](auto findSeparator) {
+            if (input->is8Bit())
+                processSplit(input->span8(), findSeparator);
+            else
+                processSplit(input->span16(), findSeparator);
+        };
+
+        if (specificPattern == Yarr::SpecificPattern::Newlines) {
+            split([](auto span, size_t position) {
+                return WTF::findNextNewline(span, position);
+            });
+        } else {
+            split([](auto span, size_t position) -> WTF::NewlinePosition {
+                size_t lineFeed = WTF::find(span, Latin1Character { '\n' }, position);
+                if (lineFeed == WTF::notFound)
+                    return { };
+                if (lineFeed > position && span[lineFeed - 1] == '\r')
+                    return { lineFeed - 1, 2 };
+                return { lineFeed, 1 };
+            });
+        }
         RETURN_IF_EXCEPTION(scope, { });
 
         if (lastMatchResult)
@@ -869,40 +1010,49 @@ JSCell* regExpSplitFast(JSGlobalObject* globalObject, RegExpObject* regexpObject
     bool regExpIsUnicode = regexp->eitherUnicode();
 
     unsigned maxSizeForDirectPath = 100000;
-    JSArray* result = JSArray::tryCreate(vm, globalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous), 1);
-    if (!result) [[unlikely]] {
-        throwOutOfMemoryError(globalObject, scope);
-        return { };
-    }
 
-    genericSplit(
+    auto& spans = vm.stringSplitIndice;
+    spans.shrink(0);
+    MatchResult lastMatchResult = genericSplit(
         globalObject, regexp, inputString, input, inputSize, position, matchPosition, regExpIsSticky, regExpIsUnicode,
         [&] () -> SplitControl {
-            if (resultLength >= maxSizeForDirectPath)
+            if (splitSpanCount(spans) >= maxSizeForDirectPath)
                 return AbortSplit;
             return ContinueSplit;
         },
         [&] (bool isDefined, unsigned start, unsigned length) -> SplitControl {
-            result->putDirectIndex(globalObject, resultLength++, isDefined ? jsSubstringOfResolved(vm, inputString, start, length) : jsUndefined());
-            RETURN_IF_EXCEPTION(scope, AbortSplit);
-            if (resultLength >= limit)
+            recordSplitSpan(spans, isDefined ? start : undefinedSplitSpanStart, length);
+            if (splitSpanCount(spans) >= limit)
                 return AbortSplit;
             return ContinueSplit;
         });
     RETURN_IF_EXCEPTION(scope, { });
 
-    if (resultLength >= limit)
-        return result;
+    if (splitSpanCount(spans) >= limit)
+        RELEASE_AND_RETURN(scope, createArrayFromSplitSpans(globalObject, vm, inputString, spans));
 
-    if (resultLength < maxSizeForDirectPath) {
+    if (splitSpanCount(spans) < maxSizeForDirectPath) {
         // 20. Let substring be the substring of string from lastMatchEnd to size.
         // 21. Perform ! CreateDataPropertyOrThrow(array, ! ToString(𝔽(lengthA)), substring).
-        scope.release();
-        result->putDirectIndex(globalObject, resultLength, jsSubstringOfResolved(vm, inputString, position, inputSize - position));
+        recordSplitSpan(spans, position, inputSize - position);
+
+        if (cacheable) {
+            JSArray* cached = tryAddToRegExpSplitCache(globalObject, vm, inputString, input, regexp, spans, lastMatchResult);
+            RETURN_IF_EXCEPTION(scope, { });
+            if (cached)
+                return cached;
+        }
 
         // 22. Return array.
-        return result;
+        RELEASE_AND_RETURN(scope, createArrayFromSplitSpans(globalObject, vm, inputString, spans));
     }
+
+    // Absurdly large results are not cached, and recording every element up front would cost more
+    // scratch space than the dry run below needs to bound the total size. Materialize what the split
+    // produced so far and finish it directly into the array.
+    JSArray* result = createArrayFromSplitSpans(globalObject, vm, inputString, spans);
+    RETURN_IF_EXCEPTION(scope, { });
+    unsigned resultLength = splitSpanCount(spans);
 
     // Now do a dry run to see how big things get. Give up if they get absurd.
     unsigned savedPosition = position;
@@ -931,7 +1081,7 @@ JSCell* regExpSplitFast(JSGlobalObject* globalObject, RegExpObject* regexpObject
     // OK, we know that if we finish the split, we won't have to OOM.
     position = savedPosition;
     matchPosition = savedMatchPosition;
-    
+
     genericSplit(
         globalObject, regexp, inputString, input, inputSize, position, matchPosition, regExpIsSticky, regExpIsUnicode,
         [&] () -> SplitControl {
@@ -978,7 +1128,7 @@ JSC_DEFINE_HOST_FUNCTION(regExpProtoFuncSplit, (JSGlobalObject* globalObject, Ca
     JSValue limitValue = callFrame->argument(1);
 
     auto* regExpObject = dynamicDowncast<RegExpObject>(thisObject);
-    if (regExpObject && regExpObject->isSymbolSplitFastAndNonObservable() && (limitValue.isUndefined() || limitValue.isNumber())) [[likely]] {
+    if (regExpObject && regExpObject->isSymbolSplitFastAndNonObservable(globalObject) && (limitValue.isUndefined() || limitValue.isNumber())) [[likely]] {
         unsigned limit = 0xFFFFFFFFu;
         if (!limitValue.isUndefined()) {
             limit = limitValue.toUInt32(globalObject);
@@ -1004,7 +1154,7 @@ JSValue regExpSplitSlow(JSGlobalObject* globalObject, JSObject* thisObject, JSSt
     // 4. Let speciesCtor be ? SpeciesConstructor(regexp, %RegExp%).
     JSObject* speciesConstructor;
     {
-        JSValue constructorValue = thisObject->get(globalObject, vm.propertyNames->constructor);
+        JSValue constructorValue = thisObject->get(globalObject, Identifiers::constructorAtom());
         RETURN_IF_EXCEPTION(scope, { });
         if (constructorValue.isUndefined())
             speciesConstructor = globalObject->regExpConstructor();
@@ -1013,7 +1163,7 @@ JSValue regExpSplitSlow(JSGlobalObject* globalObject, JSObject* thisObject, JSSt
                 throwTypeError(globalObject, scope, "|this|.constructor is not an Object or undefined"_s);
                 return { };
             }
-            JSValue speciesValue = asObject(constructorValue)->get(globalObject, vm.propertyNames->speciesSymbol);
+            JSValue speciesValue = asObject(constructorValue)->get(globalObject, Identifiers::speciesSymbol());
             RETURN_IF_EXCEPTION(scope, { });
             if (speciesValue.isUndefinedOrNull())
                 speciesConstructor = globalObject->regExpConstructor();
@@ -1028,35 +1178,35 @@ JSValue regExpSplitSlow(JSGlobalObject* globalObject, JSObject* thisObject, JSSt
     }
 
     // 5. Let flags be ? ToString(? Get(regexp, "flags")).
-    JSValue flagsValue = thisObject->get(globalObject, vm.propertyNames->flags);
+    JSValue flagsValue = thisObject->get(globalObject, Identifiers::flagsAtom());
     RETURN_IF_EXCEPTION(scope, { });
-    String flags = flagsValue.toWTFString(globalObject);
+    RefPtr<StringImpl> flags = flagsValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
     // 6. If flags contains "u" or flags contains "v", let unicodeMatching be true.
     // 7. Else, let unicodeMatching be false.
-    bool unicodeMatching = flags.contains('u') || flags.contains('v');
+    bool unicodeMatching = contains(flags, 'u') || contains(flags, 'v');
 
     // 8. If flags contains "y", let newFlags be flags.
     // 9. Else, let newFlags be the string-concatenation of flags and "y".
-    String newFlags = flags.contains('y') ? flags : tryMakeString(flags, 'y');
-    if (newFlags.isNull()) [[unlikely]] {
+    RefPtr<StringImpl> newFlags = contains(flags, 'y') ? flags : tryMakeString(flags, 'y').releaseImpl();
+    if (!newFlags) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return { };
     }
 
     // 10. Let splitter be ? Construct(speciesCtor, « regexp, newFlags »).
-    MarkedArgumentBuffer constructorArgs;
-    constructorArgs.append(thisValue);
-    constructorArgs.append(jsString(vm, newFlags));
-    ASSERT(!constructorArgs.hasOverflowed());
+    auto constructorArgs = WTF::toArray<EncodedJSValue>({
+        JSValue::encode(thisValue),
+        JSValue::encode(jsString(vm, newFlags.get())),
+    });
     auto constructData = JSC::getConstructDataInline(speciesConstructor);
-    JSObject* splitter = construct(globalObject, speciesConstructor, constructData, constructorArgs);
+    JSObject* splitter = construct(globalObject, speciesConstructor, constructData, ArgList { constructorArgs.data(), constructorArgs.size() });
     RETURN_IF_EXCEPTION(scope, { });
 
     // After Construct, re-check whether the splitter is a primordial RegExpObject with non-observable
     // side effects so RegExp subclasses (whose species is %RegExp%) still take the fast path.
-    if (auto* splitterRegExp = dynamicDowncast<RegExpObject>(splitter); splitterRegExp && splitterRegExp->isSymbolSplitFastAndNonObservable() && (limitValue.isUndefined() || limitValue.isNumber())) {
+    if (auto* splitterRegExp = dynamicDowncast<RegExpObject>(splitter); splitterRegExp && splitterRegExp->isSymbolSplitFastAndNonObservable(globalObject) && (limitValue.isUndefined() || limitValue.isNumber())) {
         unsigned limit = 0xFFFFFFFFu;
         if (!limitValue.isUndefined()) {
             limit = limitValue.toUInt32(globalObject);
@@ -1112,7 +1262,7 @@ JSValue regExpSplitSlow(JSGlobalObject* globalObject, JSObject* thisObject, JSSt
     while (searchIndex < size) {
         // 19.a. Perform ? Set(splitter, "lastIndex", 𝔽(searchIndex), true).
         PutPropertySlot lastIndexSlot(splitter, true);
-        splitter->methodTable()->put(splitter, globalObject, vm.propertyNames->lastIndex, jsNumber(searchIndex), lastIndexSlot);
+        splitter->methodTable()->put(splitter, globalObject, Identifiers::lastIndexAtom(), jsNumber(searchIndex), lastIndexSlot);
         RETURN_IF_EXCEPTION(scope, { });
 
         // 19.b. Let matchResult be ? RegExpExec(splitter, string).
@@ -1127,7 +1277,7 @@ JSValue regExpSplitSlow(JSGlobalObject* globalObject, JSObject* thisObject, JSSt
         }
         // 19.d. Else,
         // 19.d.i. Let matchEnd be ℝ(? ToLength(? Get(splitter, "lastIndex"))).
-        JSValue lastIndexValue = splitter->get(globalObject, vm.propertyNames->lastIndex);
+        JSValue lastIndexValue = splitter->get(globalObject, Identifiers::lastIndexAtom());
         RETURN_IF_EXCEPTION(scope, { });
         uint64_t matchEnd = lastIndexValue.toLength(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
@@ -1162,7 +1312,7 @@ JSValue regExpSplitSlow(JSGlobalObject* globalObject, JSObject* thisObject, JSSt
 
         // 19.d.iv.6. Let numberOfCaptures be ? LengthOfArrayLike(matchResult).
         JSObject* matchObject = asObject(matchResult);
-        JSValue lengthValue = matchObject->get(globalObject, vm.propertyNames->length);
+        JSValue lengthValue = matchObject->get(globalObject, Identifiers::lengthAtom());
         RETURN_IF_EXCEPTION(scope, { });
 
         uint64_t numberOfCaptures = lengthValue.toLength(globalObject);
@@ -1207,24 +1357,24 @@ JSValue regExpSplitSlow(JSGlobalObject* globalObject, JSObject* thisObject, JSSt
 }
 
 // https://tc39.es/ecma262/#sec-getsubstitution
-static inline String getSubstitution(JSGlobalObject* globalObject, const String& matched, const String& str, unsigned position, const Vector<String, 16>& captures, JSObject* namedCaptures, const String& replacement)
+static inline RefPtr<StringImpl> getSubstitution(JSGlobalObject* globalObject, StringImpl* matched, StringImpl* str, unsigned position, const Vector<RefPtr<StringImpl>, 16>& captures, JSObject* namedCaptures, StringImpl* replacement)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    size_t start = replacement.find('$');
+    size_t start = find(replacement, '$');
     if (start == notFound)
         return replacement;
 
-    size_t matchLength = matched.length();
-    size_t stringLength = str.length();
+    size_t matchLength = length(matched);
+    size_t stringLength = length(str);
     size_t tailPos = position + matchLength;
     size_t nCaptures = captures.size();
-    size_t replacementLength = replacement.length();
+    size_t replacementLength = length(replacement);
     StringBuilder result(OverflowPolicy::RecordOverflow); // overflow should gracefully throw an exception, not crash
     size_t lastStart = 0;
 
-    for (; start != notFound; lastStart = start, start = replacement.find('$', lastStart)) {
+    for (; start != notFound; lastStart = start, start = find(replacement, '$', lastStart)) {
         if (start > lastStart)
             result.append(StringView(replacement).substring(lastStart, start - lastStart));
 
@@ -1235,7 +1385,7 @@ static inline String getSubstitution(JSGlobalObject* globalObject, const String&
             break;
         }
 
-        char16_t ch = replacement[start];
+        char16_t ch = codeUnitAt(replacement, start);
         switch (ch) {
         case '$':
             result.append('$');
@@ -1258,14 +1408,14 @@ static inline String getSubstitution(JSGlobalObject* globalObject, const String&
         case '<': {
             if (namedCaptures) {
                 unsigned groupNameStartIndex = start + 1;
-                size_t groupNameEndIndex = replacement.find('>', groupNameStartIndex);
+                size_t groupNameEndIndex = find(replacement, '>', groupNameStartIndex);
                 if (groupNameEndIndex != notFound) {
-                    String groupName = replacement.substring(groupNameStartIndex, groupNameEndIndex - groupNameStartIndex);
-                    JSValue capture = namedCaptures->get(globalObject, Identifier::fromString(vm, groupName));
-                    RETURN_IF_EXCEPTION(scope, String());
+                    RefPtr<StringImpl> groupName = substring(replacement, groupNameStartIndex, groupNameEndIndex - groupNameStartIndex);
+                    JSValue capture = namedCaptures->get(globalObject, Identifier::fromString(vm, String { groupName.get() }));
+                    RETURN_IF_EXCEPTION(scope, nullptr);
                     if (!capture.isUndefined()) {
-                        String captureString = capture.toWTFString(globalObject);
-                        RETURN_IF_EXCEPTION(scope, String());
+                        RefPtr<StringImpl> captureString = capture.toWTFString(globalObject);
+                        RETURN_IF_EXCEPTION(scope, nullptr);
                         result.append(captureString);
                     }
                     start = groupNameEndIndex + 1;
@@ -1288,7 +1438,7 @@ static inline String getSubstitution(JSGlobalObject* globalObject, const String&
                 }
 
                 if (start < replacementLength) {
-                    char16_t nextCh = replacement[start];
+                    char16_t nextCh = codeUnitAt(replacement, start);
                     if (isASCIIDigit(nextCh)) {
                         unsigned nn = 10 * n + nextCh - '0';
                         if (nn <= nCaptures) {
@@ -1303,8 +1453,8 @@ static inline String getSubstitution(JSGlobalObject* globalObject, const String&
                     break;
                 }
 
-                const String& capture = captures[n - 1];
-                if (!capture.isNull())
+                const RefPtr<StringImpl>& capture = captures[n - 1];
+                if (capture)
                     result.append(capture);
             } else
                 result.append('$');
@@ -1320,7 +1470,7 @@ static inline String getSubstitution(JSGlobalObject* globalObject, const String&
         return { };
     }
 
-    return result.toString();
+    return result.releaseStringImpl();
 }
 
 JSValue regExpReplaceGeneric(JSGlobalObject* globalObject, JSObject* thisObject, JSString* string, JSValue replaceValue)
@@ -1328,10 +1478,10 @@ JSValue regExpReplaceGeneric(JSGlobalObject* globalObject, JSObject* thisObject,
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    String str = string->value(globalObject);
+    RefPtr<StringImpl> str = string->value(globalObject)->get();
     RETURN_IF_EXCEPTION(scope, { });
 
-    unsigned stringLength = str.length();
+    unsigned stringLength = length(str);
 
     // 4. Let lengthS be the number of code unit elements in S.
     // 5. Let functionalReplace be IsCallable(replaceValue).
@@ -1340,29 +1490,29 @@ JSValue regExpReplaceGeneric(JSGlobalObject* globalObject, JSObject* thisObject,
 
     // 6. If functionalReplace is false, then
     //    a. Set replaceValue to ? ToString(replaceValue).
-    String replacementString;
+    RefPtr<StringImpl> replacementString;
     if (!functionalReplace) {
         replacementString = replaceValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
     }
 
     // 7. Let flags be ? ToString(? Get(rx, "flags")).
-    JSValue flagsValue = thisObject->get(globalObject, vm.propertyNames->flags);
+    JSValue flagsValue = thisObject->get(globalObject, Identifiers::flagsAtom());
     RETURN_IF_EXCEPTION(scope, { });
-    String flags = flagsValue.toWTFString(globalObject);
+    RefPtr<StringImpl> flags = flagsValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
     // 8. If flags contains "g", let global be true. Else, let global be false.
-    bool global = flags.contains('g');
+    bool global = contains(flags, 'g');
 
     // 9. If global is true, then
     //    a. If flags contains "u" or "v", let fullUnicode be true. Else, let fullUnicode be false.
     //    b. Perform ? Set(rx, "lastIndex", +0F, true).
     bool fullUnicode = false;
     if (global) {
-        fullUnicode = flags.contains('u') || flags.contains('v');
+        fullUnicode = contains(flags, 'u') || contains(flags, 'v');
         PutPropertySlot slot(thisObject, true);
-        thisObject->methodTable()->put(thisObject, globalObject, vm.propertyNames->lastIndex, jsNumber(0), slot);
+        thisObject->methodTable()->put(thisObject, globalObject, Identifiers::lastIndexAtom(), jsNumber(0), slot);
         RETURN_IF_EXCEPTION(scope, { });
     }
 
@@ -1399,7 +1549,7 @@ JSValue regExpReplaceGeneric(JSGlobalObject* globalObject, JSObject* thisObject,
         JSObject* resultObject = asObject(result);
         JSValue matchValue = resultObject->get(globalObject, static_cast<unsigned>(0));
         RETURN_IF_EXCEPTION(scope, { });
-        String matchStr = matchValue.toWTFString(globalObject);
+        RefPtr<StringImpl> matchStr = matchValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
 
         //         2. If matchStr is the empty String, then
@@ -1407,14 +1557,14 @@ JSValue regExpReplaceGeneric(JSGlobalObject* globalObject, JSObject* thisObject,
         //            b. If flags contains "u" or flags contains "v", let fullUnicode be true; otherwise let fullUnicode be false.
         //            c. Let nextIndex be AdvanceStringIndex(S, thisIndex, fullUnicode).
         //            d. Perform ? Set(rx, "lastIndex", F(nextIndex), true).
-        if (matchStr.isEmpty()) {
-            JSValue lastIndexValue = thisObject->get(globalObject, vm.propertyNames->lastIndex);
+        if (isEmpty(matchStr)) {
+            JSValue lastIndexValue = thisObject->get(globalObject, Identifiers::lastIndexAtom());
             RETURN_IF_EXCEPTION(scope, { });
             uint64_t thisIndex = lastIndexValue.toLength(globalObject);
             RETURN_IF_EXCEPTION(scope, { });
             uint64_t nextIndex = advanceStringIndex(str, stringLength, thisIndex, fullUnicode);
             PutPropertySlot slot(thisObject, true);
-            thisObject->methodTable()->put(thisObject, globalObject, vm.propertyNames->lastIndex, jsNumber(nextIndex), slot);
+            thisObject->methodTable()->put(thisObject, globalObject, Identifiers::lastIndexAtom(), jsNumber(nextIndex), slot);
             RETURN_IF_EXCEPTION(scope, { });
         }
     }
@@ -1430,7 +1580,7 @@ JSValue regExpReplaceGeneric(JSGlobalObject* globalObject, JSObject* thisObject,
         JSObject* result = asObject(results.at(i));
 
         // a. Let resultLength be ? LengthOfArrayLike(result).
-        JSValue lengthValue = result->get(globalObject, vm.propertyNames->length);
+        JSValue lengthValue = result->get(globalObject, Identifiers::lengthAtom());
         RETURN_IF_EXCEPTION(scope, { });
         uint64_t resultLength = lengthValue.toLength(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
@@ -1441,13 +1591,13 @@ JSValue regExpReplaceGeneric(JSGlobalObject* globalObject, JSObject* thisObject,
         // c. Let matched be ? ToString(? Get(result, "0")).
         JSValue matchedValue = result->get(globalObject, static_cast<unsigned>(0));
         RETURN_IF_EXCEPTION(scope, { });
-        String matched = matchedValue.toWTFString(globalObject);
+        RefPtr<StringImpl> matched = matchedValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
-        unsigned matchLength = matched.length();
+        unsigned matchLength = length(matched);
 
         // d. Let matchLength be the number of code units in matched.
         // e. Let position be ? ToIntegerOrInfinity(? Get(result, "index")).
-        JSValue positionValue = result->get(globalObject, vm.propertyNames->index);
+        JSValue positionValue = result->get(globalObject, Identifiers::indexAtom());
         RETURN_IF_EXCEPTION(scope, { });
         double positionDouble = positionValue.toIntegerOrInfinity(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
@@ -1456,7 +1606,7 @@ JSValue regExpReplaceGeneric(JSGlobalObject* globalObject, JSObject* thisObject,
         unsigned position = static_cast<unsigned>(std::clamp<double>(positionDouble, 0, stringLength));
 
         // g. Let captures be a new empty List.
-        Vector<String, 16> captures;
+        Vector<RefPtr<StringImpl>, 16> captures;
         if (!captures.tryReserveCapacity(nCaptures)) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
             return { };
@@ -1472,28 +1622,28 @@ JSValue regExpReplaceGeneric(JSGlobalObject* globalObject, JSObject* thisObject,
             // ii. If capN is not undefined, then
             //     1. Set capN to ? ToString(capN).
             if (!capN.isUndefined()) {
-                String capString = capN.toWTFString(globalObject);
+                RefPtr<StringImpl> capString = capN.toWTFString(globalObject);
                 RETURN_IF_EXCEPTION(scope, { });
                 captures.constructAndAppend(WTF::move(capString));
             } else
-                captures.constructAndAppend(String());
+                captures.constructAndAppend(nullptr);
         }
 
         // j. Let namedCaptures be ? Get(result, "groups").
-        JSValue namedCapturesValue = result->get(globalObject, vm.propertyNames->groups);
+        JSValue namedCapturesValue = result->get(globalObject, Identifiers::groupsAtom());
         RETURN_IF_EXCEPTION(scope, { });
 
-        String replacement;
+        RefPtr<StringImpl> replacement;
 
         // j. If functionalReplace is true, then
         if (functionalReplace) {
             // i. Let replacerArgs be the list-concatenation of « matched », captures, and « F(position), S ».
             MarkedArgumentBuffer replacerArgs;
-            replacerArgs.append(jsString(vm, matched));
+            replacerArgs.append(jsString(vm, matched.get()));
             for (unsigned n = 0; n < captures.size(); ++n) {
-                const String& capture = captures[n];
-                if (!capture.isNull())
-                    replacerArgs.append(jsString(vm, capture));
+                const RefPtr<StringImpl>& capture = captures[n];
+                if (capture)
+                    replacerArgs.append(jsString(vm, capture.get()));
                 else
                     replacerArgs.append(jsUndefined());
             }
@@ -1553,7 +1703,7 @@ JSValue regExpReplaceGeneric(JSGlobalObject* globalObject, JSObject* thisObject,
             throwOutOfMemoryError(globalObject, scope);
             return { };
         }
-        return jsString(vm, accumulatedResult.toString());
+        return jsString(vm, accumulatedResult.releaseStringImpl());
     }
 
     // 17. Return the string-concatenation of accumulatedResult and the substring of S from nextSourcePosition.
@@ -1562,7 +1712,7 @@ JSValue regExpReplaceGeneric(JSGlobalObject* globalObject, JSObject* thisObject,
         throwOutOfMemoryError(globalObject, scope);
         return { };
     }
-    return jsString(vm, accumulatedResult.toString());
+    return jsString(vm, accumulatedResult.releaseStringImpl());
 }
 
 // 22.2.6.11 RegExp.prototype [ %Symbol.replace% ] ( string, replaceValue )
@@ -1599,14 +1749,14 @@ JSC_DEFINE_HOST_FUNCTION(regExpProtoFuncMatchAll, (JSGlobalObject* globalObject,
     RETURN_IF_EXCEPTION(scope, { });
 
     auto* regExpObject = dynamicDowncast<RegExpObject>(thisObject);
-    if (regExpObject && regExpObject->isSymbolMatchAllFastAndNonObservable()) [[likely]] {
+    if (regExpObject && regExpObject->isSymbolMatchAllFastAndNonObservable(globalObject)) [[likely]] {
         RegExp* regExp = regExpObject->regExp();
 
         bool global = regExp->global();
         bool fullUnicode = regExp->eitherUnicode();
 
-        double lastIndexDouble = regExpObject->getLastIndex().asNumber();
-        size_t lastIndex = lastIndexDouble > 0 ? static_cast<size_t>(std::min(lastIndexDouble, maxSafeInteger())) : 0;
+        uint64_t lastIndex = regExpObject->getLastIndex().toLength(globalObject);
+        RETURN_IF_EXCEPTION(scope, { });
 
         Structure* structure = globalObject->regExpStructure();
         RegExpObject* matcher = RegExpObject::create(vm, structure, regExp);
@@ -1621,7 +1771,7 @@ JSC_DEFINE_HOST_FUNCTION(regExpProtoFuncMatchAll, (JSGlobalObject* globalObject,
         return JSValue::encode(iterator);
     }
 
-    JSValue constructorValue = thisObject->get(globalObject, vm.propertyNames->constructor);
+    JSValue constructorValue = thisObject->get(globalObject, Identifiers::constructorAtom());
     RETURN_IF_EXCEPTION(scope, { });
 
     JSObject* constructor;
@@ -1631,7 +1781,7 @@ JSC_DEFINE_HOST_FUNCTION(regExpProtoFuncMatchAll, (JSGlobalObject* globalObject,
         if (!constructorValue.isObject()) [[unlikely]]
             return throwVMTypeError(globalObject, scope, "|this|.constructor is not an Object or undefined"_s);
 
-        JSValue speciesValue = asObject(constructorValue)->get(globalObject, vm.propertyNames->speciesSymbol);
+        JSValue speciesValue = asObject(constructorValue)->get(globalObject, Identifiers::speciesSymbol());
         RETURN_IF_EXCEPTION(scope, { });
 
         if (speciesValue.isUndefinedOrNull())
@@ -1643,31 +1793,31 @@ JSC_DEFINE_HOST_FUNCTION(regExpProtoFuncMatchAll, (JSGlobalObject* globalObject,
         }
     }
 
-    JSValue flagsValue = thisObject->get(globalObject, vm.propertyNames->flags);
+    JSValue flagsValue = thisObject->get(globalObject, Identifiers::flagsAtom());
     RETURN_IF_EXCEPTION(scope, { });
-    String flags = flagsValue.toWTFString(globalObject);
+    RefPtr<StringImpl> flags = flagsValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    MarkedArgumentBuffer constructorArgs;
-    constructorArgs.append(thisValue);
-    constructorArgs.append(jsString(vm, flags));
-    ASSERT(!constructorArgs.hasOverflowed());
+    auto constructorArgs = WTF::toArray<EncodedJSValue>({
+        JSValue::encode(thisValue),
+        JSValue::encode(jsString(vm, flags.get())),
+    });
 
     auto constructData = JSC::getConstructDataInline(constructor);
-    JSObject* matcher = construct(globalObject, constructor, constructData, constructorArgs);
+    JSObject* matcher = construct(globalObject, constructor, constructData, ArgList { constructorArgs.data(), constructorArgs.size() });
     RETURN_IF_EXCEPTION(scope, { });
 
-    JSValue lastIndexValue = thisObject->get(globalObject, vm.propertyNames->lastIndex);
+    JSValue lastIndexValue = thisObject->get(globalObject, Identifiers::lastIndexAtom());
     RETURN_IF_EXCEPTION(scope, { });
     uint64_t lastIndex = lastIndexValue.toLength(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
     PutPropertySlot slot(matcher, true);
-    matcher->methodTable()->put(matcher, globalObject, vm.propertyNames->lastIndex, jsNumber(lastIndex), slot);
+    matcher->methodTable()->put(matcher, globalObject, Identifiers::lastIndexAtom(), jsNumber(lastIndex), slot);
     RETURN_IF_EXCEPTION(scope, { });
 
-    bool global = flags.contains('g');
-    bool fullUnicode = flags.contains('u') || flags.contains('v');
+    bool global = contains(flags, 'g');
+    bool fullUnicode = contains(flags, 'u') || contains(flags, 'v');
     auto* regExpStringIterator = JSRegExpStringIterator::createWithInitialValues(vm, globalObject->regExpStringIteratorStructure());
 
     regExpStringIterator->setRegExp(vm, matcher);

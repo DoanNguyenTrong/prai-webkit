@@ -31,6 +31,7 @@
 #include "Logging.h"
 #include "NetworkRTCMonitor.h"
 #include "NetworkRTCProvider.h"
+#include <wtf/Borrow.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/WorkQueue.h>
 
@@ -55,7 +56,7 @@ void NetworkRTCSharedMonitor::addListener(NetworkRTCMonitor& monitor)
     if (m_didReceiveResults)
         monitor.onNetworksChanged(m_networkList, m_ipv4, m_ipv6);
 
-    bool shouldStart = m_observers.isEmptyIgnoringNullReferences();
+    bool shouldStart = m_observers.computeIsEmpty();
     m_observers.add(monitor);
 
     RELEASE_LOG(WebRTC, "NetworkRTCSharedMonitor::addListener shouldStart=%d didReceiveResults=%d listener=%p", shouldStart, m_didReceiveResults, &monitor);
@@ -78,7 +79,7 @@ void NetworkRTCSharedMonitor::removeListener(NetworkRTCMonitor& monitor)
 {
     m_observers.remove(monitor);
 
-    bool shouldStop = m_observers.isEmptyIgnoringNullReferences();
+    bool shouldStop = m_observers.computeIsEmpty();
 
     RELEASE_LOG(WebRTC, "NetworkRTCSharedMonitor::removeListener shouldStop=%d listener=%p", shouldStop, &monitor);
 
@@ -96,9 +97,8 @@ void NetworkRTCSharedMonitor::removeListener(NetworkRTCMonitor& monitor)
 webrtc::AdapterType NetworkRTCSharedMonitor::adapterTypeFromInterfaceName(const char* interfaceName) const
 {
 #if PLATFORM(COCOA)
-    auto iterator = m_adapterTypes.find(String::fromUTF8(interfaceName));
-    if (iterator != m_adapterTypes.end())
-        return iterator->value;
+    if (auto adapterType = m_adapterTypes.getOptional(String::fromUTF8(interfaceName)))
+        return *adapterType;
 #endif
     return webrtc::GetAdapterTypeFromName(interfaceName);
 }
@@ -108,18 +108,17 @@ void NetworkRTCSharedMonitor::updateNetworks()
     auto aggregator = IPAddressCallbackAggregator::create([] (auto&& ipv4, auto&& ipv6, auto&& networkList) mutable {
         NetworkRTCSharedMonitor::singleton().onGatheredNetworks(WTF::move(ipv4), WTF::move(ipv6), WTF::move(networkList));
     });
-    Ref protectedQueue = m_queue;
-    protectedQueue->dispatch([aggregator] {
+    m_queue->dispatch([aggregator] {
         bool useIPv4 = true;
         if (auto address = NetworkRTCMonitor::getDefaultIPAddress(useIPv4))
             aggregator->setIPv4(WTF::move(*address));
     });
-    protectedQueue->dispatch([aggregator] {
+    m_queue->dispatch([aggregator] {
         bool useIPv4 = false;
         if (auto address = NetworkRTCMonitor::getDefaultIPAddress(useIPv4))
             aggregator->setIPv6(WTF::move(*address));
     });
-    protectedQueue->dispatch([aggregator] {
+    m_queue->dispatch([aggregator] {
         aggregator->setNetworkMap(NetworkRTCMonitor::gatherNetworkMap());
     });
 }
@@ -136,14 +135,15 @@ void NetworkRTCSharedMonitor::onGatheredNetworks(RTCNetwork::IPAddress&& ipv4, R
             network.id = ++m_networkLastIndex;
     } else {
         bool didChange = networkMap.size() != networkMap.size();
-        for (auto& keyValue : networkMap) {
-            auto iterator = m_networkMap.find(keyValue.key);
-            bool isFound = iterator != m_networkMap.end();
+        for (auto& keyValue : borrow(networkMap)) {
+            Borrow currentNetworkMap { m_networkMap };
+            auto iterator = currentNetworkMap->find(keyValue.key);
+            bool isFound = iterator != currentNetworkMap->end();
             keyValue.value.id = isFound ? iterator->value.id : ++m_networkLastIndex;
             didChange |= !isFound || NetworkRTCMonitor::hasNetworkChanged(keyValue.value, iterator->value);
         }
         if (!didChange) {
-            for (auto& keyValue : m_networkMap) {
+            for (auto& keyValue : borrow(m_networkMap)) {
                 if (!networkMap.contains(keyValue.key)) {
                     didChange = true;
                     break;

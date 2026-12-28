@@ -44,10 +44,9 @@
 #include <ranges>
 #include <wtf/SetForScope.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
-static bool NODELETE shouldDirtyAllStyle(const Vector<Ref<StyleRuleBase>>& rules)
+NODELETE static bool shouldDirtyAllStyle(const Vector<Ref<StyleRuleBase>>& rules)
 {
     for (auto& rule : rules) {
         if (auto* styleRuleMedia = dynamicDowncast<StyleRuleMedia>(rule.get())) {
@@ -67,7 +66,7 @@ static bool NODELETE shouldDirtyAllStyle(const Vector<Ref<StyleRuleBase>>& rules
     return false;
 }
 
-static bool NODELETE shouldDirtyAllStyle(const StyleSheetContents& sheet)
+NODELETE static bool shouldDirtyAllStyle(const StyleSheetContents& sheet)
 {
     for (auto& import : sheet.importRules()) {
         if (!import->styleSheet())
@@ -80,7 +79,7 @@ static bool NODELETE shouldDirtyAllStyle(const StyleSheetContents& sheet)
     return false;
 }
 
-static bool NODELETE shouldDirtyAllStyle(const Vector<Ref<StyleSheetContents>>& sheets)
+NODELETE static bool shouldDirtyAllStyle(const Vector<Ref<StyleSheetContents>>& sheets)
 {
     for (auto& sheet : sheets) {
         if (shouldDirtyAllStyle(sheet))
@@ -99,7 +98,7 @@ Invalidator::Invalidator(const Vector<Ref<StyleSheetContents>>& sheets, const MQ
 
     RuleSetBuilder ruleSetBuilder(*m_ownedRuleSet, mediaQueryEvaluator, nullptr, RuleSetBuilder::ShrinkToFit::Disable);
 
-    for (auto& sheet : sheets)
+    for (Ref sheet : sheets)
         ruleSetBuilder.addRulesFromSheet(sheet);
 
     m_ruleInformation = collectRuleInformation();
@@ -120,8 +119,8 @@ Invalidator::RuleInformation Invalidator::collectRuleInformation()
     for (auto& ruleSet : m_ruleSets) {
         if (!ruleSet.ruleSet->slottedPseudoElementRules().isEmpty())
             information.hasSlottedPseudoElementRules = true;
-        if (!ruleSet.ruleSet->hostPseudoClassRules().isEmpty())
-            information.hasHostPseudoClassRules = true;
+        if (ruleSet.ruleSet->hasRulesMatchingShadowHost())
+            information.hasRulesMatchingShadowHost = true;
         if (ruleSet.ruleSet->hasHostPseudoClassRulesMatchingInShadowTree())
             information.hasHostPseudoClassRulesMatchingInShadowTree = true;
         if (ruleSet.ruleSet->hasUserAgentPartRules())
@@ -136,7 +135,7 @@ Invalidator::RuleInformation Invalidator::collectRuleInformation()
     return information;
 }
 
-static void invalidateAssignedElements(HTMLSlotElement& slot)
+void Invalidator::invalidateAssignedElements(HTMLSlotElement& slot)
 {
     auto* assignedNodes = slot.assignedNodes();
     if (!assignedNodes)
@@ -173,7 +172,7 @@ Invalidator::CheckDescendants Invalidator::invalidateIfNeeded(Element& element, 
     switch (element.styleValidity()) {
     case Validity::Valid:
     case Validity::AnimationInvalid:
-    case Validity::InlineStyleInvalid: {
+    case Validity::InlineOrPresentationalHintStyleInvalid: {
         for (auto& ruleSet : m_ruleSets) {
             ElementRuleCollector ruleCollector(element, *ruleSet.ruleSet, selectorMatchingState, SelectorChecker::Mode::StyleInvalidation);
 
@@ -262,7 +261,7 @@ void Invalidator::invalidateStyle(ShadowRoot& shadowRoot)
 {
     ASSERT(!m_dirtiesAllStyle);
 
-    if (m_ruleInformation.hasHostPseudoClassRules && shadowRoot.host())
+    if (m_ruleInformation.hasRulesMatchingShadowHost && shadowRoot.host())
         protect(shadowRoot.host())->invalidateStyle();
 
     for (Ref child : childrenOfType<Element>(shadowRoot)) {
@@ -453,7 +452,7 @@ void Invalidator::invalidateStyleWithMatchElement(Element& element, MatchElement
         }();
         if (someRuleSetIsScopeBreaking) {
             SelectorMatchingState selectorMatchingState;
-            invalidateStyleForDescendants(*element.document().documentElement(), &selectorMatchingState);
+            invalidateStyleForDescendants(protect(*element.document().documentElement()), &selectorMatchingState);
             return;
         }
 
@@ -633,6 +632,16 @@ void Invalidator::addToMatchElementRuleSets(Invalidator::MatchElementRuleSets& m
     }).iterator->value.append({ invalidationRuleSet.ruleSet.copyRef(), IsNegation::No, invalidationRuleSet.scopeSelector });
 }
 
+void Invalidator::addToMatchElementRuleSets(Invalidator::MatchElementRuleSets& beforeChange, Invalidator::MatchElementRuleSets& afterChange, const InvalidationRuleSet& invalidationRuleSet, MatchChange matchChange)
+{
+    bool invalidatesBoth = matchChange == MatchChange::StartsOrStops || needsInvalidationBeforeAndAfterChange(invalidationRuleSet.matchElement.relation);
+    bool stopsMatching = (matchChange == MatchChange::Stops) != (invalidationRuleSet.isNegation == IsNegation::Yes);
+    if (invalidatesBoth || stopsMatching)
+        addToMatchElementRuleSets(beforeChange, invalidationRuleSet);
+    if (invalidatesBoth || !stopsMatching)
+        addToMatchElementRuleSets(afterChange, invalidationRuleSet);
+}
+
 void Invalidator::addToMatchElementRuleSetsRespectingNegation(Invalidator::MatchElementRuleSets& matchElementRuleSets, const InvalidationRuleSet& invalidationRuleSet)
 {
     matchElementRuleSets.ensure(invalidationRuleSet.matchElement, [] {
@@ -646,7 +655,7 @@ void Invalidator::invalidateWithMatchElementRuleSets(Element& element, const Mat
 
     for (auto& matchElementAndRuleSet : matchElementRuleSets) {
         Invalidator invalidator(matchElementAndRuleSet.value);
-        invalidator.invalidateStyleWithMatchElement(element, matchElementAndRuleSet.key.key());
+        invalidator.invalidateStyleWithMatchElement(element, matchElementAndRuleSet.key);
         element.document().incrementStyleInvalidationTraversalCountForTesting(invalidator.m_elementTraversalCount);
     }
 }
@@ -665,17 +674,19 @@ void Invalidator::invalidateAllStyle(Scope& scope)
 
 void Invalidator::invalidateHostAndSlottedStyleIfNeeded(ShadowRoot& shadowRoot)
 {
-    Ref host = *shadowRoot.host();
+    RefPtr host = shadowRoot.host();
+    if (!host)
+        return;
+
     RefPtr resolver = shadowRoot.styleScope().resolverIfExists();
 
-    if (!resolver || resolver->ruleSets().hasMatchingUserOrAuthorStyle([] (auto& style) { return !style.hostPseudoClassRules().isEmpty(); }))
+    if (!resolver || resolver->ruleSets().hasMatchingUserOrAuthorStyle([](auto& style) { return style.hasRulesMatchingShadowHost(); }))
         host->invalidateStyle();
 
     if (!resolver || resolver->ruleSets().hasMatchingUserOrAuthorStyle([] (auto& style) { return !style.slottedPseudoElementRules().isEmpty(); })) {
-        for (Ref shadowChild : childrenOfType<Element>(host.get()))
+        for (Ref shadowChild : childrenOfType<Element>(*host))
             shadowChild->invalidateStyle();
     }
 }
 
-}
 }

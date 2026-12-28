@@ -41,6 +41,7 @@
 #import "WebExtensionContextMessages.h"
 #import "WebExtensionUtilities.h"
 #import "WebProcess.h"
+#import <WebCore/UserGestureIndicator.h>
 #import <wtf/cocoa/VectorCocoa.h>
 
 namespace WebKit {
@@ -50,7 +51,7 @@ void WebExtensionAPIPermissions::getAll(Ref<WebExtensionCallbackHandler>&& callb
 {
     // Documentation: https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/getAll
 
-    WebProcess::singleton().sendWithAsyncReply(Messages::WebExtensionContext::PermissionsGetAll(), [protectedThis = Ref { *this }, callback = WTF::move(callback)](Vector<String> permissions, Vector<String> origins) {
+    WebProcess::singleton().sendWithAsyncReply(Messages::WebExtensionContext::PermissionsGetAll(), [protectedThis = Ref { *this }, callback = WTF::move(callback)](Vector<String>&& permissions, Vector<String>&& origins) {
         auto globalContext = callback->globalContext();
 
         auto permissionsValue = fromArray(globalContext, WTF::move(permissions));
@@ -82,8 +83,9 @@ void WebExtensionAPIPermissions::contains(NSDictionary *details, Ref<WebExtensio
     }, extensionContext().identifier());
 }
 
-void WebExtensionAPIPermissions::request(NSDictionary *details, Ref<WebExtensionCallbackHandler>&& callback, NSString **outExceptionString)
+void WebExtensionAPIPermissions::request(NSDictionary *details, Ref<WebExtensionCallbackHandler>&& callbackMoveIn, NSString **outExceptionString)
 {
+    Ref callback = WTF::move(callbackMoveIn);
     // Documentation: https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/request
 
     static NSString * const apiName = @"permissions.request()";
@@ -119,8 +121,9 @@ void WebExtensionAPIPermissions::request(NSDictionary *details, Ref<WebExtension
     }, extensionContext().identifier());
 }
 
-void WebExtensionAPIPermissions::remove(NSDictionary *details, Ref<WebExtensionCallbackHandler>&& callback, NSString **outExceptionString)
+void WebExtensionAPIPermissions::remove(NSDictionary *details, Ref<WebExtensionCallbackHandler>&& callbackMoveIn, NSString **outExceptionString)
 {
+    Ref callback = WTF::move(callbackMoveIn);
     // Documentation: https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/remove
 
     static NSString * const apiName = @"permissions.remove()";
@@ -169,7 +172,12 @@ bool WebExtensionAPIPermissions::parseDetailsDictionary(NSDictionary *details, H
 
 bool WebExtensionAPIPermissions::verifyRequestedPermissions(HashSet<String>& permissions, HashSet<Ref<WebExtensionMatchPattern>>& matchPatterns, NSString *callingAPIName, NSString **outExceptionString)
 {
-    auto extension = WebExtension::create(extensionContext().manifest());
+    Ref extensionContext = this->extensionContext();
+    RefPtr manifest = extensionContext->manifest();
+    if (!manifest)
+        return false;
+
+    Ref extension = WebExtension::create(*manifest);
     HashSet<String> allowedPermissions = extension->requestedPermissions();
     WebExtension::MatchPatternSet allowedHostPermissions = extension->allRequestedMatchPatterns();
 
@@ -179,7 +187,7 @@ bool WebExtensionAPIPermissions::verifyRequestedPermissions(HashSet<String>& per
             return false;
         }
 
-        for (auto& requestedPattern : matchPatterns) {
+        for (Ref requestedPattern : matchPatterns) {
             for (auto& allowedPattern : allowedHostPermissions) {
                 if (allowedPattern->matchesPattern(requestedPattern, { WebExtensionMatchPattern::Options::IgnorePaths })) {
                     *outExceptionString = toErrorString(nullString(), originsKey, @"required permissions cannot be removed").createNSString().autorelease();
@@ -201,7 +209,7 @@ bool WebExtensionAPIPermissions::verifyRequestedPermissions(HashSet<String>& per
         return false;
     }
 
-    for (auto& requestedPattern : matchPatterns) {
+    for (Ref requestedPattern : matchPatterns) {
         bool matchFound = false;
         for (auto& allowedPattern : allowedHostPermissions) {
             if (allowedPattern->matchesPattern(requestedPattern, { WebExtensionMatchPattern::Options::IgnorePaths })) {
@@ -244,22 +252,22 @@ bool WebExtensionAPIPermissions::validatePermissionsDetails(HashSet<String>& per
     return true;
 }
 
-WebExtensionAPIEvent& WebExtensionAPIPermissions::onAdded()
+WebExtensionAPIEvent& WebExtensionAPIPermissions::onAdded() LIFETIME_BOUND
 {
     // Documentation: https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/onAdded
 
     if (!m_onAdded)
-        m_onAdded = WebExtensionAPIEvent::create(*this, WebExtensionEventListenerType::PermissionsOnAdded);
+        lazyInitialize(m_onAdded, WebExtensionAPIEvent::create(*this, WebExtensionEventListenerType::PermissionsOnAdded));
 
     return *m_onAdded;
 }
 
-WebExtensionAPIEvent& WebExtensionAPIPermissions::onRemoved()
+WebExtensionAPIEvent& WebExtensionAPIPermissions::onRemoved() LIFETIME_BOUND
 {
     // Documentation: https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/onRemoved
 
     if (!m_onRemoved)
-        m_onRemoved = WebExtensionAPIEvent::create(*this, WebExtensionEventListenerType::PermissionsOnRemoved);
+        lazyInitialize(m_onRemoved, WebExtensionAPIEvent::create(*this, WebExtensionEventListenerType::PermissionsOnRemoved));
 
     return *m_onRemoved;
 }
@@ -271,17 +279,17 @@ void WebExtensionContextProxy::dispatchPermissionsEvent(WebExtensionEventListene
     auto *details = @{ permissionsKey: permissionDetails, originsKey: originDetails };
 
     enumerateNamespaceObjects([&](auto& namespaceObject) {
-        auto& permissionsObject = namespaceObject.permissions();
+        Ref permissionsObject = namespaceObject.permissions();
 
         switch (type) {
         case WebExtensionEventListenerType::PermissionsOnAdded:
             // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/permissions/onAdded
-            permissionsObject.onAdded().invokeListenersWithArgument(details);
+            protect(permissionsObject->onAdded())->invokeListenersWithArgument(details);
             break;
 
         case WebExtensionEventListenerType::PermissionsOnRemoved:
             // Documentation: https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/permissions/onRemoved
-            permissionsObject.onRemoved().invokeListenersWithArgument(details);
+            protect(permissionsObject->onRemoved())->invokeListenersWithArgument(details);
             break;
 
         default:

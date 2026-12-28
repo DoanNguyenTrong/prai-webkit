@@ -37,24 +37,27 @@ class SVGFitToViewBox {
     WTF_MAKE_TZONE_ALLOCATED(SVGFitToViewBox);
     WTF_MAKE_NONCOPYABLE(SVGFitToViewBox);
 public:
-    static AffineTransform viewBoxToViewTransform(const FloatRect& viewBoxRect, const SVGPreserveAspectRatioValue&, float viewWidth, float viewHeight);
+    NODELETE static AffineTransform viewBoxToViewTransform(const FloatRect& viewBoxRect, const SVGPreserveAspectRatioValue&, float viewWidth, float viewHeight);
 
-    using PropertyRegistry = SVGPropertyOwnerRegistry<SVGFitToViewBox>;
+    using PropertyRegistry = SVGPropertyOwnerRegistryBase<SVGFitToViewBox>;
 
     const FloatRect& viewBox() const LIFETIME_BOUND { return m_viewBox->currentValue(); }
     const SVGPreserveAspectRatioValue& preserveAspectRatio() const LIFETIME_BOUND { return m_preserveAspectRatio->currentValue(); }
 
-    SVGAnimatedRect& viewBoxAnimated() { return m_viewBox; }
-    SVGAnimatedPreserveAspectRatio& preserveAspectRatioAnimated() { return m_preserveAspectRatio; }
+    SVGAnimatedRect& viewBoxAnimated() LIFETIME_BOUND { return m_viewBox; }
+    SVGAnimatedPreserveAspectRatio& preserveAspectRatioAnimated() LIFETIME_BOUND { return m_preserveAspectRatio; }
 
-    void NODELETE setViewBox(const FloatRect&);
-    void NODELETE resetViewBox();
+    void setViewBox(const FloatRect&);
+    void resetViewBox();
 
     void setPreserveAspectRatio(const SVGPreserveAspectRatioValue& preserveAspectRatio) { m_preserveAspectRatio->setBaseValInternal(preserveAspectRatio); }
     void resetPreserveAspectRatio() { m_preserveAspectRatio->setBaseValInternal({ }); }
 
     String viewBoxString() const { return SVGPropertyTraits<FloatRect>::toString(viewBox()); }
     String preserveAspectRatioString() const { return preserveAspectRatio().valueAsString(); }
+
+    static std::optional<FloatRect> parseViewBoxPrefix(StringParsingBuffer<Latin1Character>&);
+    static std::optional<FloatRect> parseViewBoxPrefix(StringParsingBuffer<char16_t>&);
 
     bool hasValidViewBox() const { return m_isViewBoxValid && viewBox().width() >= 0 && viewBox().height() >= 0; }
     bool hasEmptyViewBox() const { return hasValidViewBox() && viewBox().isEmpty(); }
@@ -64,14 +67,11 @@ protected:
 
     static bool isKnownAttribute(const QualifiedName& attributeName) { return PropertyRegistry::isKnownAttribute(attributeName); }
 
-    void NODELETE reset();
+    void reset();
     bool parseAttribute(const QualifiedName&, const AtomString&);
-    std::optional<FloatRect> parseViewBox(StringView);
-    std::optional<FloatRect> parseViewBox(StringParsingBuffer<Latin1Character>&, bool validate = true);
-    std::optional<FloatRect> parseViewBox(StringParsingBuffer<char16_t>&, bool validate = true);
 
 private:
-    template<typename CharacterType> std::optional<FloatRect> parseViewBoxGeneric(StringParsingBuffer<CharacterType>&, bool validate = true);
+    std::optional<FloatRect> parseViewBoxAttribute(StringView);
 
     const Ref<SVGAnimatedRect> m_viewBox;
     const Ref<SVGAnimatedPreserveAspectRatio> m_preserveAspectRatio;

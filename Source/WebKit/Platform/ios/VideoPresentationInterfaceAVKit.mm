@@ -50,7 +50,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @implementation WKExperienceControllerDelegate {
-    WeakPtr<WebKit::VideoPresentationInterfaceAVKit> _parent;
+    ThreadSafeWeakPtr<WebKit::VideoPresentationInterfaceAVKit> _parent;
 }
 
 - (instancetype)initWithParent:(WebKit::VideoPresentationInterfaceAVKit&)parent
@@ -101,12 +101,12 @@ namespace WebKit {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(VideoPresentationInterfaceAVKit);
 
-Ref<VideoPresentationInterfaceAVKit> VideoPresentationInterfaceAVKit::create(WebCore::PlaybackSessionInterfaceIOS& playbackSessionInterface)
+Ref<VideoPresentationInterfaceAVKit> VideoPresentationInterfaceAVKit::create(WebCore::PlaybackSessionInterfaceCocoa& playbackSessionInterface)
 {
     return adoptRef(*new VideoPresentationInterfaceAVKit(playbackSessionInterface));
 }
 
-VideoPresentationInterfaceAVKit::VideoPresentationInterfaceAVKit(WebCore::PlaybackSessionInterfaceIOS& playbackSessionInterface)
+VideoPresentationInterfaceAVKit::VideoPresentationInterfaceAVKit(WebCore::PlaybackSessionInterfaceCocoa& playbackSessionInterface)
     : VideoPresentationInterfaceIOS { playbackSessionInterface }
     , m_experienceControllerDelegate { adoptNS([[WKExperienceControllerDelegate alloc] initWithParent:*this]) }
 {
@@ -126,7 +126,7 @@ void VideoPresentationInterfaceAVKit::didToggleCaptionStylePreviewID(const Strin
         model->requestShowCaptionDisplaySettingsPreview(captionStylePreviewID);
 }
 
-WebAVPlayerLayer *VideoPresentationInterfaceAVKit::fullscreenPlayerLayer()
+WebAVPlayerLayer *VideoPresentationInterfaceAVKit::fullscreenPlayerLayer() const
 {
     return checked_objc_cast<WebAVPlayerLayer>([m_fullscreenPlayerLayerView playerLayer]);
 }

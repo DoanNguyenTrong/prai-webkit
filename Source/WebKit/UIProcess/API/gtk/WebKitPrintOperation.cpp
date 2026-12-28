@@ -36,6 +36,7 @@
 #include <glib/gi18n-lib.h>
 #include <unistd.h>
 #include <wtf/SafeStrerror.h>
+#include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/glib/GWeakPtr.h>
@@ -359,8 +360,8 @@ static void webkitPrintOperationFailed(WebKitPrintOperation* printOperation, GUn
 
 static void webkitPrintOperationFailed(WebKitPrintOperation* printOperation, WebCore::ResourceError&& error)
 {
-    webkitPrintOperationFailed(printOperation, GUniquePtr<GError> { g_error_new_literal(g_quark_from_string(error.domain().utf8().data()),
-        toWebKitError(error.errorCode()), error.localizedDescription().utf8().data()) });
+    webkitPrintOperationFailed(printOperation, GUniquePtr<GError> { g_error_new_literal(gQuarkFromString(makeUTF8CString(error.domain())),
+        toWebKitError(error.errorCode()), makeUTF8CString(error.localizedDescription()).legacyCStringPointer()) });
     webkitPrintOperationFinished(printOperation);
 }
 
@@ -537,7 +538,7 @@ static void webkitPrintOperationSendPagesToPrintPortal(WebKitPrintOperation* pri
 
             auto fd = UnixFileDescriptor { open(filename.get(), O_RDWR | O_CLOEXEC), UnixFileDescriptor::Adopt };
             if (!fd) {
-                webkitPrintOperationFailed(printOperation.get(), GUniquePtr<GError> { g_error_new(WEBKIT_PRINT_ERROR, WEBKIT_PRINT_ERROR_GENERAL, _("Error opening %s: %s"), filename.get(), safeStrerror(errno).data()) });
+                webkitPrintOperationFailed(printOperation.get(), GUniquePtr<GError> { SAFE_G_ERROR_NEW(WEBKIT_PRINT_ERROR, WEBKIT_PRINT_ERROR_GENERAL, _("Error opening %s: %s"), filename.get(), safeStrerror(errno)) });
                 return;
             }
 
@@ -584,7 +585,7 @@ static void webkitPrintOperationPreparePrint(WebKitPrintOperation* printOperatio
     RELEASE_ASSERT(!priv->signalId);
 
     priv->signalId = g_dbus_connection_signal_subscribe(connection, "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request",
-        "Response", requestPath.ascii().data(), nullptr, G_DBUS_SIGNAL_FLAGS_NO_MATCH_RULE,
+        "Response", makeUTF8CString(requestPath).legacyCStringPointer(), nullptr, G_DBUS_SIGNAL_FLAGS_NO_MATCH_RULE,
         [](GDBusConnection* connection, const char*, const char*, const char*, const char*, GVariant* parameters, gpointer userData) {
             GRefPtr<WebKitPrintOperation> printOperation(static_cast<WebKitPrintOperation*>(userData));
             auto* priv = printOperation->priv;
@@ -616,7 +617,7 @@ static void webkitPrintOperationPreparePrint(WebKitPrintOperation* printOperatio
 
     GVariantBuilder options;
     g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
-    g_variant_builder_add(&options, "{sv}", "handle_token", g_variant_new_string(token.ascii().data()));
+    g_variant_builder_add(&options, "{sv}", "handle_token", gVariantNewString(makeUTF8CString(token)));
 
     GRefPtr<GVariant> portalVersion = adoptGRef(g_dbus_proxy_get_cached_property(priv->portalProxy.get(), "version"));
     if (portalVersion && g_variant_get_uint32(portalVersion.get()) >= 3)

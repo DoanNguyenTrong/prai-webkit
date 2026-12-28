@@ -36,6 +36,7 @@
 #include "RenderElementStyleInlines.h"
 #include "RenderElementInlines.h"
 #include "RenderLayer.h"
+#include "RenderObjectInlines.h"
 #include "RenderTheme.h"
 #include "RenderView.h"
 #include "ShadowRoot.h"
@@ -55,7 +56,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderSlider);
 
 const int RenderSlider::defaultTrackLength = 129;
 
-RenderSlider::RenderSlider(HTMLInputElement& element, Style::ComputedStyle&& style)
+RenderSlider::RenderSlider(HTMLInputElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderFlexibleBox(Type::Slider, element, WTF::move(style))
 {
     // We assume RenderSlider works only with <input type=range>.
@@ -65,7 +66,7 @@ RenderSlider::RenderSlider(HTMLInputElement& element, Style::ComputedStyle&& sty
 
 RenderSlider::~RenderSlider() = default;
 
-HTMLInputElement& NODELETE RenderSlider::element() const
+NODELETE HTMLInputElement& RenderSlider::element() const
 {
     return downcast<HTMLInputElement>(nodeForNonAnonymous());
 }
@@ -88,38 +89,55 @@ std::pair<LayoutUnit, LayoutUnit> RenderSlider::computeIntrinsicLogicalWidths() 
     return { minLogicalWidth, maxLogicalWidth };
 }
 
-void RenderSlider::computeIntrinsicLogicalWidthContributions()
+std::pair<LayoutUnit, LayoutUnit> RenderSlider::computeIntrinsicLogicalWidthContributions()
 {
-    m_minContentLogicalWidthContribution = 0_lu;
-    m_maxContentLogicalWidthContribution = 0_lu;
-
     if (auto fixedLogicalWidth = style().logicalWidth().tryFixed()) {
-        m_maxContentLogicalWidthContribution = adjustContentBoxLogicalWidthForBoxSizing(*fixedLogicalWidth);
-        m_minContentLogicalWidthContribution = m_maxContentLogicalWidthContribution;
-    } else
-        std::tie(m_minContentLogicalWidthContribution, m_maxContentLogicalWidthContribution) = computeIntrinsicLogicalWidths();
-
-    constrainIntrinsicLogicalWidthsByMinMax(m_minContentLogicalWidthContribution, m_maxContentLogicalWidthContribution);
-
-    clearContentLogicalWidthsInvalidation();
+        auto logicalWidth = adjustContentBoxLogicalWidthForBoxSizing(style().logicalWidth(), LayoutUnit { fixedLogicalWidth->resolveZoom(style().usedZoomForLength()) }, 0_lu);
+        return { logicalWidth, logicalWidth };
+    }
+    return computeIntrinsicLogicalWidths();
 }
 
-bool RenderSlider::inDragMode() const
+void RenderSlider::setValues(Values&& values)
 {
-    return protect(protect(element())->sliderThumbElement())->active();
+    if (m_values == values)
+        return;
+    bool dataListChanged = m_values.hasDataList != values.hasDataList || m_values.dataListValues != values.dataListValues;
+    m_values = WTF::move(values);
+
+    if (!parent())
+        return;
+    if (CheckedPtr thumbRenderer = this->thumbRenderer())
+        thumbRenderer->setNeedsLayout();
+    if (CheckedPtr trackRenderer = this->trackRenderer(); trackRenderer && dataListChanged)
+        trackRenderer->setNeedsLayout();
 }
 
 double RenderSlider::valueRatio() const
 {
-    Ref element = this->element();
-
-    auto min = element->minimum();
-    auto max = element->maximum();
-    auto value = element->valueAsNumber();
-
-    if (max <= min)
+    if (m_values.maximum <= m_values.minimum)
         return 0;
-    return (value - min) / (max - min);
+    return (m_values.value - m_values.minimum) / (m_values.maximum - m_values.minimum);
+}
+
+RenderBox* RenderSlider::thumbRenderer() const
+{
+    return m_thumbRenderer.get();
+}
+
+RenderBox* RenderSlider::trackRenderer() const
+{
+    return m_trackRenderer.get();
+}
+
+void RenderSlider::setThumbRenderer(RenderBox& renderer)
+{
+    m_thumbRenderer = renderer;
+}
+
+void RenderSlider::setTrackRenderer(RenderBox& renderer)
+{
+    m_trackRenderer = renderer;
 }
 
 } // namespace WebCore

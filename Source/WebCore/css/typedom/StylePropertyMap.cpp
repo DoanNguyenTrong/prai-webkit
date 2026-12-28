@@ -54,11 +54,13 @@ static RefPtr<CSSValue> cssValueFromStyleValues(CSSPropertyID propertyID, Vector
     };
 
     if (values.size() == 1)
-        return toCSSValue(values[0]);
+        return toCSSValue(protect(values[0]));
     CSSValueListBuilder list;
-    for (auto&& value : WTF::move(values)) {
-        if (auto cssValue = toCSSValue(value))
-            list.append(cssValue.releaseNonNull());
+    for (Ref value : WTF::move(values)) {
+        auto cssValue = toCSSValue(value);
+        if (!cssValue)
+            return nullptr;
+        list.append(cssValue.releaseNonNull());
     }
     auto separator = CSSProperty::listValuedPropertySeparator(propertyID);
     return CSSValueList::create(separator, WTF::move(list));
@@ -69,7 +71,7 @@ static const AtomString& propertySerializationForCheckAssociatedProperties(CSSPr
     return nameString(propertyID);
 }
 
-static const AtomString& propertySerializationForCheckAssociatedProperties(const AtomString& customPropertyID)
+NODELETE static const AtomString& propertySerializationForCheckAssociatedProperties(const AtomString& customPropertyID)
 {
     return customPropertyID;
 }
@@ -115,7 +117,7 @@ ExceptionOr<void> StylePropertyMap::set(Document& document, const AtomString& pr
     }
 
     auto propertyID = cssPropertyID(property);
-    if (propertyID == CSSPropertyInvalid || !isExposed(propertyID, document.settings()))
+    if (propertyID == CSSPropertyID::Invalid || !isExposed(propertyID, document.settings()))
         return Exception { ExceptionCode::TypeError, makeString("Invalid property "_s, property) };
 
     if (!CSSProperty::isListValuedProperty(propertyID) && values.size() > 1)
@@ -182,7 +184,7 @@ ExceptionOr<void> StylePropertyMap::append(Document& document, const AtomString&
         return Exception { ExceptionCode::TypeError, "Cannot append to custom properties"_s };
 
     auto propertyID = cssPropertyID(property);
-    if (propertyID == CSSPropertyInvalid || !isExposed(propertyID, document.settings()))
+    if (propertyID == CSSPropertyID::Invalid || !isExposed(propertyID, document.settings()))
         return Exception { ExceptionCode::TypeError, makeString("Invalid property "_s, property) };
 
     if (!CSSProperty::isListValuedProperty(propertyID))
@@ -210,7 +212,7 @@ ExceptionOr<void> StylePropertyMap::append(Document& document, const AtomString&
         auto cssValue = styleValue->toCSSValueWithProperty(propertyID);
 
         if (!cssValue)
-            continue;
+            return Exception { ExceptionCode::TypeError, "Invalid values"_s };
         if (is<CSSSubstitutionValue>(*cssValue))
             return Exception { ExceptionCode::TypeError, "Values cannot contain a CSSVariableReferenceValue"_s };
 

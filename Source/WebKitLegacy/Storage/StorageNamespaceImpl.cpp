@@ -31,6 +31,7 @@
 #include <WebCore/SecurityOrigin.h>
 #include <WebCore/StorageMap.h>
 #include <WebCore/StorageType.h>
+#include <wtf/Borrow.h>
 #include <wtf/CheckedPtr.h>
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
@@ -40,7 +41,7 @@ using namespace WebCore;
 
 namespace WebKit {
 
-static HashMap<String, WeakRef<StorageNamespaceImpl>>& NODELETE localStorageNamespaceMap()
+NODELETE static HashMap<String, WeakRef<StorageNamespaceImpl>>& localStorageNamespaceMap()
 {
     static NeverDestroyed<HashMap<String, WeakRef<StorageNamespaceImpl>>> localStorageNamespaceMap;
 
@@ -66,14 +67,14 @@ Ref<StorageNamespaceImpl> StorageNamespaceImpl::getOrCreateLocalStorageNamespace
 
 StorageNamespaceImpl::StorageNamespaceImpl(StorageType storageType, const String& path, unsigned quota, PAL::SessionID sessionID)
     : m_storageType(storageType)
-    , m_path(path.isolatedCopy())
+    , m_path(path)
     , m_syncManager(nullptr)
     , m_quota(quota)
     , m_isShutdown(false)
     , m_sessionID(sessionID)
 {
     if (isLocalStorage(m_storageType) && !m_path.isEmpty())
-        m_syncManager = StorageSyncManager::create(m_path);
+        lazyInitialize(m_syncManager, StorageSyncManager::create(m_path));
 }
 
 StorageNamespaceImpl::~StorageNamespaceImpl()
@@ -96,8 +97,8 @@ Ref<StorageNamespace> StorageNamespaceImpl::copy(Page&)
     ASSERT(m_storageType == StorageType::Session);
 
     auto newNamespace = adoptRef(*new StorageNamespaceImpl(m_storageType, m_path, m_quota, m_sessionID));
-    for (auto& iter : m_storageAreaMap)
-        newNamespace->m_storageAreaMap.set(iter.key, iter.value->copy());
+    for (auto& iter : borrow(m_storageAreaMap))
+        newNamespace->m_storageAreaMap.set(iter.key, protect(iter.value)->copy());
 
     return WTF::move(newNamespace);
 }
@@ -125,9 +126,8 @@ void StorageNamespaceImpl::close()
         return;
     }
 
-    StorageAreaMap::iterator end = m_storageAreaMap.end();
-    for (StorageAreaMap::iterator it = m_storageAreaMap.begin(); it != end; ++it)
-        it->value->close();
+    for (auto& storageArea : borrow(m_storageAreaMap).values())
+        protect(storageArea)->close();
 
     if (m_syncManager)
         m_syncManager->close();
@@ -148,25 +148,22 @@ void StorageNamespaceImpl::clearAllOriginsForDeletion()
 {
     ASSERT(isMainThread());
 
-    StorageAreaMap::iterator end = m_storageAreaMap.end();
-    for (StorageAreaMap::iterator it = m_storageAreaMap.begin(); it != end; ++it)
-        it->value->clearForOriginDeletion();
+    for (auto& storageArea : borrow(m_storageAreaMap).values())
+        protect(storageArea)->clearForOriginDeletion();
 }
     
 void StorageNamespaceImpl::sync()
 {
     ASSERT(isMainThread());
-    StorageAreaMap::iterator end = m_storageAreaMap.end();
-    for (StorageAreaMap::iterator it = m_storageAreaMap.begin(); it != end; ++it)
-        it->value->sync();
+    for (auto& storageArea : borrow(m_storageAreaMap).values())
+        protect(storageArea)->sync();
 }
 
 void StorageNamespaceImpl::closeIdleLocalStorageDatabases()
 {
     ASSERT(isMainThread());
-    StorageAreaMap::iterator end = m_storageAreaMap.end();
-    for (StorageAreaMap::iterator it = m_storageAreaMap.begin(); it != end; ++it)
-        it->value->closeDatabaseIfIdle();
+    for (auto& storageArea : borrow(m_storageAreaMap).values())
+        protect(storageArea)->closeDatabaseIfIdle();
 }
 
 void StorageNamespaceImpl::setSessionIDForTesting(PAL::SessionID sessionID)

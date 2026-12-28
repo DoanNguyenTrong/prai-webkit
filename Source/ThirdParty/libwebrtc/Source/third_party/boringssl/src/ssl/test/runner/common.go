@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"boringssl.googlesource.com/boringssl.git/ssl/test/runner/hpke"
+	"golang.org/x/crypto/cryptobyte"
 )
 
 const (
@@ -262,7 +263,6 @@ const (
 	CurveP521           CurveID = 25
 	CurveX25519         CurveID = 29
 	CurveX25519MLKEM768 CurveID = 0x11ec
-	CurveX25519Kyber768 CurveID = 0x6399
 	CurveMLKEM1024      CurveID = 0x0202
 )
 
@@ -362,7 +362,7 @@ var supportedSignatureAlgorithms = []signatureAlgorithm{
 // SRTP protection profiles (See RFC 5764, section 4.1.2)
 const (
 	SRTP_AES128_CM_HMAC_SHA1_80 uint16 = 0x0001
-	SRTP_AES128_CM_HMAC_SHA1_32        = 0x0002
+	SRTP_AES128_CM_HMAC_SHA1_32 uint16 = 0x0002
 )
 
 // PskKeyExchangeMode values (see RFC 8446, section 4.2.9)
@@ -672,15 +672,14 @@ type Config struct {
 	// (resumption) support.
 	SessionTicketsDisabled bool
 
-	// SessionTicketKey is used by TLS servers to provide session
-	// resumption. See RFC 5077. If zero, it will be filled with
-	// random data before the first server handshake.
+	// SessionTicketKey, if not nil, is used by TLS servers to provide
+	// session resumption. See RFC 5077.
 	//
 	// If multiple servers are terminating connections for the same host
 	// they should all have the same SessionTicketKey. If the
 	// SessionTicketKey leaks, previously recorded and future TLS
 	// connections using that key are compromised.
-	SessionTicketKey [32]byte
+	SessionTicketKey *[32]byte
 
 	// ClientSessionCache is a cache of ClientSessionState entries
 	// for TLS session resumption.
@@ -789,8 +788,6 @@ type Config struct {
 	// Bugs specifies optional misbehaviour to be used for testing other
 	// implementations.
 	Bugs ProtocolBugs
-
-	serverInitOnce sync.Once // guards calling (*Config).serverInit
 }
 
 type BadValue int
@@ -1276,7 +1273,7 @@ type ProtocolBugs struct {
 	EmptyTicketSessionID bool
 
 	// NewSessionIDLength, if non-zero is the length of the session ID to use
-	// when issung new sessions.
+	// when issuing new sessions.
 	NewSessionIDLength int
 
 	// SendClientHelloSessionID, if not nil, is the session ID sent in the
@@ -1509,6 +1506,10 @@ type ProtocolBugs struct {
 	// IgnorePeerSignatureAlgorithmPreferences, if true, causes the peer's
 	// signature algorithm preferences to be ignored.
 	IgnorePeerSignatureAlgorithmPreferences bool
+
+	// ExpectPeerSignatureAlgorithmPreferences, if not nil, asserts that the
+	// peer's signature algorithm preferences were the specified list.
+	ExpectPeerSignatureAlgorithmPreferences []signatureAlgorithm
 
 	// IgnorePeerCurvePreferences, if true, causes the peer's curve
 	// preferences to be ignored.
@@ -2042,7 +2043,7 @@ type ProtocolBugs struct {
 	// extension to indicate a match.
 	SendNonEmptyTrustAnchorMatch bool
 
-	// AlwaysSendAvailableTrustAnchors, if true, causese the server to always
+	// AlwaysSendAvailableTrustAnchors, if true, causes the server to always
 	// send available trust anchors in EncryptedExtensions, even if unsolicited.
 	AlwaysSendAvailableTrustAnchors bool
 
@@ -2306,23 +2307,6 @@ type ProtocolBugs struct {
 	ExpectedServerPadding bool
 }
 
-func (c *Config) serverInit() {
-	if c.SessionTicketsDisabled {
-		return
-	}
-
-	// If the key has already been set then we have nothing to do.
-	for _, b := range c.SessionTicketKey {
-		if b != 0 {
-			return
-		}
-	}
-
-	if _, err := io.ReadFull(c.rand(), c.SessionTicketKey[:]); err != nil {
-		c.SessionTicketsDisabled = true
-	}
-}
-
 func (c *Config) rand() io.Reader {
 	r := c.Rand
 	if r == nil {
@@ -2363,7 +2347,7 @@ func (c *Config) maxVersion() uint16 {
 	return ret
 }
 
-var defaultCurvePreferences = []CurveID{CurveX25519MLKEM768, CurveX25519Kyber768, CurveMLKEM1024, CurveX25519, CurveP256, CurveP384, CurveP521}
+var defaultCurvePreferences = []CurveID{CurveX25519MLKEM768, CurveMLKEM1024, CurveX25519, CurveP256, CurveP384, CurveP521}
 
 func (c *Config) curvePreferences() []CurveID {
 	if c == nil || len(c.CurvePreferences) == 0 {
@@ -2431,6 +2415,49 @@ func (c *Config) verifySignatureAlgorithms() []signatureAlgorithm {
 		return c.VerifySignatureAlgorithms
 	}
 	return supportedSignatureAlgorithms
+}
+
+const (
+	certPropTrustAnchorID          uint16 = 0
+	certPropTrustAnchorGroups      uint16 = 1
+	certPropTrustAnchorNegotiation uint16 = 2
+)
+
+type CertificatePropertyList struct {
+	TrustAnchorID          []byte
+	TrustAnchorGroups      [][]byte
+	TrustAnchorNegotiation bool
+}
+
+func (c *CertificatePropertyList) Empty() bool {
+	return c.TrustAnchorID == nil && c.TrustAnchorGroups == nil
+}
+
+func (c *CertificatePropertyList) Marshal() []byte {
+	bb := cryptobyte.NewBuilder(nil)
+	bb.AddUint16LengthPrefixed(func(props *cryptobyte.Builder) {
+		if c.TrustAnchorID != nil {
+			props.AddUint16(certPropTrustAnchorID)
+			// The ID is encoded directly in the property data, with
+			// no additional length prefix.
+			addUint16LengthPrefixedBytes(props, c.TrustAnchorID)
+		}
+		if c.TrustAnchorGroups != nil {
+			props.AddUint16(certPropTrustAnchorGroups)
+			props.AddUint16LengthPrefixed(func(prop *cryptobyte.Builder) {
+				prop.AddUint16LengthPrefixed(func(ranges *cryptobyte.Builder) {
+					for _, p := range c.TrustAnchorGroups {
+						addUint8LengthPrefixedBytes(ranges, p)
+					}
+				})
+			})
+		}
+		if c.TrustAnchorNegotiation {
+			props.AddUint16(certPropTrustAnchorNegotiation)
+			props.AddUint16(0) // Zero-length property
+		}
+	})
+	return bb.BytesOrPanic()
 }
 
 type CredentialType int
@@ -2522,14 +2549,22 @@ type Credential struct {
 	// AppendToImportedPSKIdentity is a byte string that is appended to the
 	// imported PSK identity.
 	AppendToImportedPSKIdentity []byte
-	// TrustAnchorID, if not empty, is the trust anchor ID for the issuer
-	// of the certificate chain.
-	TrustAnchorID []byte
+	// Properties is the certificate properties (draft-ietf-tls-trust-anchor-ids)
+	// associated with this credential.
+	Properties CertificatePropertyList
+	// SessionIDContext is the session ID context to configure on the credential.
+	SessionIDContext []byte
 }
 
 func (c *Credential) WithSignatureAlgorithms(sigAlgs ...signatureAlgorithm) *Credential {
 	ret := *c
 	ret.SignatureAlgorithms = sigAlgs
+	return &ret
+}
+
+func (c *Credential) WithSessionIDContext(sidCtx []byte) *Credential {
+	ret := *c
+	ret.SessionIDContext = sidCtx
 	return &ret
 }
 
@@ -2560,8 +2595,14 @@ func (c *Credential) signatureAlgorithms() []signatureAlgorithm {
 
 func (c *Credential) WithTrustAnchorID(id []byte) *Credential {
 	ret := *c
-	ret.TrustAnchorID = id
+	ret.Properties.TrustAnchorID = id
 	ret.MustMatchIssuer = true
+	return &ret
+}
+
+func (c *Credential) WithProperties(props CertificatePropertyList) *Credential {
+	ret := *c
+	ret.Properties = props
 	return &ret
 }
 
@@ -2741,8 +2782,12 @@ var (
 	downgradeJDK11 = []byte{0xed, 0xbf, 0xb4, 0xa8, 0xc2, 0x47, 0x10, 0xff}
 )
 
-func containsGREASE(values []uint16) bool {
-	return slices.ContainsFunc(values, isGREASEValue)
+type GREASEable interface{ ~uint16 }
+
+func containsGREASE[T GREASEable](values []T) bool {
+	return slices.ContainsFunc(values, func(val T) bool {
+		return isGREASEValue(uint16(val))
+	})
 }
 
 func isAllZero(v []byte) bool {
@@ -2753,6 +2798,3 @@ func isAllZero(v []byte) bool {
 	}
 	return true
 }
-
-// https://github.com/golang/go/issues/45624
-func ptrTo[T any](t T) *T { return &t }

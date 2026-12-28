@@ -45,8 +45,9 @@ class SrtpSession {
   SrtpSession(const SrtpSession&) = delete;
   SrtpSession& operator=(const SrtpSession&) = delete;
 
-  // Enable or disable cryptex. May update existing session.
-  bool UseCryptex(bool enabled, bool require, bool sending_session);
+  // Enables use of cryptex, may update existing session. Calling this on a
+  // receiving session enables receiving cryptex unconditionally.
+  bool UseCryptex(bool negotiated, bool required, bool sending_session);
 
   // Configures the session for sending data using the specified
   // crypto suite and key. Receiving must be done by a separate session.
@@ -124,6 +125,7 @@ class SrtpSession {
   bool inited_ RTC_GUARDED_BY(thread_checker_) = false;
   int last_send_seq_num_ RTC_GUARDED_BY(thread_checker_) = -1;
   int decryption_failure_count_ RTC_GUARDED_BY(thread_checker_) = 0;
+  int rtcp_decryption_failure_count_ RTC_GUARDED_BY(thread_checker_) = 0;
 
   // Supported since libsrtp v2.8.0.
   bool use_cryptex_ RTC_GUARDED_BY(thread_checker_) = false;
@@ -133,6 +135,5 @@ class SrtpSession {
 };
 
 }  //  namespace webrtc
-
 
 #endif  // PC_SRTP_SESSION_H_

@@ -28,11 +28,16 @@
 #include "BackForwardItemIdentifier.h"
 #include "EventTarget.h"
 #include "EventTargetInterfaces.h"
+#include "FrameIdentifier.h"
 #include "JSDOMPromiseDeferredForward.h"
 #include "LocalDOMWindowProperty.h"
 #include "NavigateEvent.h"
+#include "NavigateEventDispatchResult.h"
 #include "NavigationHistoryEntry.h"
+#include "NavigationNavigateOptions.h"
 #include "NavigationNavigationType.h"
+#include "NavigationOptions.h"
+#include "NavigationReloadOptions.h"
 #include "NavigationTransition.h"
 #include <JavaScriptCore/JSCJSValue.h>
 #include <wtf/MonotonicTime.h>
@@ -53,7 +58,7 @@ class NavigationDestination;
 class NavigationAPIMethodTracker : public RefCounted<NavigationAPIMethodTracker> {
     WTF_MAKE_TZONE_ALLOCATED(NavigationAPIMethodTracker);
 public:
-    static Ref<NavigationAPIMethodTracker> create(JSC::JSGlobalObject&, Ref<DeferredPromise>&& committed, Ref<DeferredPromise>&& finished, JSC::JSValue&& info, RefPtr<SerializedScriptValue>&& serializedState);
+    NODELETE static Ref<NavigationAPIMethodTracker> create(JSC::JSGlobalObject&, Ref<DeferredPromise>&& committed, Ref<DeferredPromise>&& finished, JSC::JSValue&& info, RefPtr<SerializedScriptValue>&& serializedState);
     ~NavigationAPIMethodTracker();
 
     bool operator==(const NavigationAPIMethodTracker& other) const
@@ -62,14 +67,15 @@ public:
         return m_identifier == other.m_identifier;
     }
 
-    const String& key() const { return m_key; }
+    const String& key() const LIFETIME_BOUND { return m_key; }
     void setKey(const String& key) { m_key = key; }
-    JSValueInWrappedObject& info() { return m_info; }
-    SerializedScriptValue* serializedState() const { return m_serializedState.get(); }
-    DeferredPromise& committedPromise() { return m_committedPromise; }
-    const DeferredPromise& committedPromise() const { return m_committedPromise; }
-    DeferredPromise& finishedPromise() { return m_finishedPromise; }
-    const DeferredPromise& finishedPromise() const { return m_finishedPromise; }
+    JSValueInWrappedObject& info() LIFETIME_BOUND { return m_info; }
+    SerializedScriptValue* serializedState() const LIFETIME_BOUND { return m_serializedState.get(); }
+    void setSerializedState(RefPtr<SerializedScriptValue>&& serializedState) { m_serializedState = WTF::move(serializedState); }
+    DeferredPromise& committedPromise() LIFETIME_BOUND { return m_committedPromise; }
+    const DeferredPromise& committedPromise() const LIFETIME_BOUND { return m_committedPromise; }
+    DeferredPromise& finishedPromise() LIFETIME_BOUND { return m_finishedPromise; }
+    const DeferredPromise& finishedPromise() const LIFETIME_BOUND { return m_finishedPromise; }
 
     bool hasCommitted() const { return !!m_committedToEntry; }
     bool isSettled() const { return m_state == State::Settled; }
@@ -101,8 +107,8 @@ private:
     JSValueInWrappedObject m_info;
     RefPtr<SerializedScriptValue> m_serializedState;
     RefPtr<NavigationHistoryEntry> m_committedToEntry;
-    Ref<DeferredPromise> m_committedPromise;
-    Ref<DeferredPromise> m_finishedPromise;
+    const Ref<DeferredPromise> m_committedPromise;
+    const Ref<DeferredPromise> m_finishedPromise;
     Identifier m_identifier;
 };
 
@@ -112,6 +118,7 @@ enum class ShouldCopyStateObjectFromCurrentEntry : bool { No, Yes };
 // For intercepted traversals, timing depends on handler presence (see spec).
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#notify-about-the-committed-to-entry
 enum class ShouldNotifyCommitted : bool { No, Yes };
+enum class URLRewritingRestriction : uint8_t { SchemeUsernamePasswordHostOrPort, Path, PathOrQuery };
 
 class Navigation final : public RefCounted<Navigation>, public EventTarget, public LocalDOMWindowProperty {
     WTF_MAKE_TZONE_ALLOCATED(Navigation);
@@ -123,22 +130,7 @@ public:
     using RefCounted::ref;
     using RefCounted::deref;
 
-    using HistoryBehavior = NavigationHistoryBehavior;
-
     struct UpdateCurrentEntryOptions {
-        JSC::JSValue state;
-    };
-
-    struct Options {
-        JSC::JSValue info;
-    };
-
-    struct NavigateOptions : Options {
-        JSC::JSValue state;
-        HistoryBehavior history;
-    };
-
-    struct ReloadOptions : Options {
         JSC::JSValue state;
     };
 
@@ -149,38 +141,48 @@ public:
 
     const Vector<Ref<NavigationHistoryEntry>>& entries() const LIFETIME_BOUND;
     NavigationHistoryEntry* currentEntry() const;
-    NavigationTransition* transition() { return m_transition.get(); };
-    NavigationActivation* activation() { return m_activation.get(); };
+    NavigationTransition* transition() LIFETIME_BOUND { return m_transition.get(); };
+    NavigationActivation* activation() LIFETIME_BOUND { return m_activation.get(); };
 
     bool canGoBack() const;
     bool canGoForward() const;
 
     void initializeForNewWindow(std::optional<NavigationNavigationType>, LocalDOMWindow* previousWindow);
 
-    Result navigate(JSC::JSGlobalObject&, const String& url, NavigateOptions&&, Ref<DeferredPromise>&&, Ref<DeferredPromise>&&);
+    Result navigate(JSC::JSGlobalObject&, const String& url, NavigationNavigateOptions&&, Ref<DeferredPromise>&&, Ref<DeferredPromise>&&);
 
-    Result reload(JSC::JSGlobalObject&, ReloadOptions&&, Ref<DeferredPromise>&&, Ref<DeferredPromise>&&);
+    Result reload(JSC::JSGlobalObject&, NavigationReloadOptions&&, Ref<DeferredPromise>&&, Ref<DeferredPromise>&&);
 
-    Result traverseTo(JSC::JSGlobalObject&, const String& key, Options&&, Ref<DeferredPromise>&&, Ref<DeferredPromise>&&);
-    Result back(JSC::JSGlobalObject&, Options&&, Ref<DeferredPromise>&&, Ref<DeferredPromise>&&);
-    Result forward(JSC::JSGlobalObject&, Options&&, Ref<DeferredPromise>&&, Ref<DeferredPromise>&&);
+    Result traverseTo(JSC::JSGlobalObject&, const String& key, NavigationOptions&&, Ref<DeferredPromise>&&, Ref<DeferredPromise>&&);
+    Result back(JSC::JSGlobalObject&, NavigationOptions&&, Ref<DeferredPromise>&&, Ref<DeferredPromise>&&);
+    Result forward(JSC::JSGlobalObject&, NavigationOptions&&, Ref<DeferredPromise>&&, Ref<DeferredPromise>&&);
 
     ExceptionOr<void> updateCurrentEntry(UpdateCurrentEntryOptions&&);
 
-    enum class DispatchResult : uint8_t { Completed, Aborted, Intercepted };
-    DispatchResult dispatchTraversalNavigateEvent(HistoryItem&);
-    bool dispatchPushReplaceReloadNavigateEvent(const URL&, NavigationNavigationType, bool isSameDocument, FormState*, SerializedScriptValue* classicHistoryAPIState = nullptr, Element* sourceElement = nullptr);
+    NavigateEventDispatchResult dispatchTraversalNavigateEvent(HistoryItem&);
+    NavigateEventDispatchResult dispatchPushReplaceReloadNavigateEvent(const URL&, NavigationNavigationType, bool isSameDocument, FormState*, SerializedScriptValue* classicHistoryAPIState = nullptr, Element* sourceElement = nullptr);
     bool dispatchDownloadNavigateEvent(const URL&, const String& downloadFilename, Element* sourceElement = nullptr);
 
     void updateForNavigation(Ref<HistoryItem>&&, NavigationNavigationType, ShouldCopyStateObjectFromCurrentEntry = ShouldCopyStateObjectFromCurrentEntry::No, ShouldNotifyCommitted = ShouldNotifyCommitted::Yes);
     void updateForReactivation(Vector<Ref<HistoryItem>>&& newHistoryItems, HistoryItem& reactivatedItem, HistoryItem* previousItem);
 
+    void recursivelyDisposeOfForwardEntriesInParents(BackForwardItemIdentifier, FrameIdentifier navigatedFrameID);
+
     RefPtr<NavigationActivation> createForPageswapEvent(HistoryItem* newItem, DocumentLoader*, bool fromBackForwardCache);
 
+    void informAboutChildNavigableDestruction();
+
     void abortOngoingNavigationIfNeeded();
+    void abortOngoingNavigationIfStartedBy(NavigateEventIdentifier);
+    void discardOngoingNavigationForBackForwardCache();
 
     NavigationHistoryEntry* findEntryByKey(const String&) const;
     bool suppressNormalScrollRestoration() const { return m_suppressNormalScrollRestorationDuringOngoingNavigation; }
+
+    static std::optional<URLRewritingRestriction> urlRewritingRestriction(const Document&, const URL&);
+    static bool documentCanHaveURLRewritten(const Document& document, const URL& targetURL) { return !urlRewritingRestriction(document, targetURL); }
+
+    ExceptionOr<RefPtr<SerializedScriptValue>> serializeState(JSC::JSValue state);
 
     void setFocusChanged(FocusDidChange changed) { m_focusChangedDuringOngoingNavigation = changed; }
 
@@ -188,7 +190,9 @@ public:
     ScriptExecutionContext* scriptExecutionContext() const final;
 
     void rejectFinishedPromise(NavigationAPIMethodTracker*);
+
     NavigationAPIMethodTracker* upcomingTraverseMethodTracker(const String& key) const;
+    NavigationAPIMethodTracker* ongoingAPIMethodTracker() const { return m_methodTrackers.ongoing(); }
 
     void visitAdditionalChildrenInGCThread(JSC::AbstractSlotVisitor&);
 
@@ -251,7 +255,7 @@ public:
     // Testing support
     RateLimiter& rateLimiterForTesting() LIFETIME_BOUND { return m_rateLimiter; }
 
-    NavigateEvent* ongoingNavigateEvent() { return m_ongoingNavigateEvent.get(); } // This may get called on a GC thread.
+    NavigateEvent* ongoingNavigateEvent() LIFETIME_BOUND { return m_ongoingNavigateEvent.get(); } // This may get called on a GC thread.
     bool hasInterceptedOngoingNavigateEvent() const { return m_ongoingNavigateEvent && m_ongoingNavigateEvent->wasIntercepted(); }
 
     void updateNavigationEntry(Ref<HistoryItem>&&, ShouldCopyStateObjectFromCurrentEntry);
@@ -267,11 +271,12 @@ private:
     void derefEventTarget() final { deref(); }
 
     bool hasEntriesAndEventsDisabled() const;
-    Result performTraversal(JSC::JSGlobalObject&, const String& key, Navigation::Options, Ref<DeferredPromise>&& committed, Ref<DeferredPromise>&& finished);
-    ExceptionOr<RefPtr<SerializedScriptValue>> serializeState(JSC::JSValue state);
-    DispatchResult innerDispatchNavigateEvent(NavigationNavigationType, Ref<NavigationDestination>&&, const String& downloadRequestFilename, FormState* = nullptr, SerializedScriptValue* classicHistoryAPIState = nullptr, Element* sourceElement = nullptr);
+    Result performTraversal(JSC::JSGlobalObject&, const String& key, NavigationOptions, Ref<DeferredPromise>&& committed, Ref<DeferredPromise>&& finished);
+    NavigateEventDispatchResult innerDispatchNavigateEvent(NavigationNavigationType, Ref<NavigationDestination>&&, const String& downloadRequestFilename, FormState* = nullptr, SerializedScriptValue* classicHistoryAPIState = nullptr, Element* sourceElement = nullptr);
     void setupInterceptionState(NavigateEvent&, NavigationNavigationType, NavigationDestination&, Document&, SerializedScriptValue* classicHistoryAPIState);
-    std::optional<DispatchResult> handleSameDocumentNavigation(NavigateEvent&, NavigationNavigationType, NavigationAPIMethodTracker*, AbortController&, Document&);
+    bool createTransitionForInterception(NavigateEvent&, NavigationNavigationType, Document&);
+    std::optional<NavigateEventDispatchResult> handleSameDocumentNavigation(NavigateEvent&, NavigationNavigationType, NavigationAPIMethodTracker*, AbortController&, Document&);
+    void runNavigatePrecommitHandlers(NavigateEvent&, NavigationAPIMethodTracker*, AbortController&, Document&, RefPtr<SerializedScriptValue>&& classicHistoryAPIState);
 
     void setActivation(HistoryItem* previousItem, std::optional<NavigationNavigationType>);
 
@@ -286,8 +291,10 @@ private:
     size_t entryIndexOfKey(const String&) const;
     bool hasEntryWithKey(const String&) const;
 
-    void disposeOfForwardEntriesInParents(BackForwardItemIdentifier);
-    void recursivelyDisposeOfForwardEntriesInParents(BackForwardItemIdentifier, LocalFrame* navigatedFrame);
+    void disposeOfForwardEntriesInParents(BackForwardItemIdentifier, FrameIdentifier navigatedFrameID);
+
+    void clearDeferredTraversalIfNeeded();
+    void resumeDeferredTraversalIfNeeded();
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigation-api-method-tracker
     class MethodTrackerRegistry {
@@ -295,7 +302,8 @@ private:
         void setUpcomingNonTraverse(Ref<NavigationAPIMethodTracker>&&) WTF_EXCLUDES_LOCK(m_lock);
         void addUpcomingTraverse(const String& key, Ref<NavigationAPIMethodTracker>&&) WTF_EXCLUDES_LOCK(m_lock);
         NavigationAPIMethodTracker* upcomingTraverse(const String& key) const WTF_EXCLUDES_LOCK(m_lock);
-        NavigationAPIMethodTracker* ongoing() const WTF_EXCLUDES_LOCK(m_lock);
+        Vector<Ref<NavigationAPIMethodTracker>> upcomingTraverseTrackers() const WTF_EXCLUDES_LOCK(m_lock);
+        NODELETE NavigationAPIMethodTracker* ongoing() const WTF_EXCLUDES_LOCK(m_lock);
 
         RefPtr<NavigationAPIMethodTracker> takeUpcomingNonTraverseIfEquals(NavigationAPIMethodTracker&) WTF_EXCLUDES_LOCK(m_lock);
 
@@ -306,7 +314,7 @@ private:
         // https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigation-api-method-tracker-clean-up
         void unregister(NavigationAPIMethodTracker&) WTF_EXCLUDES_LOCK(m_lock);
 
-        bool isEmpty() const WTF_EXCLUDES_LOCK(m_lock);
+        NODELETE bool isEmpty() const WTF_EXCLUDES_LOCK(m_lock);
         void visitInGCThread(JSC::AbstractSlotVisitor&) const WTF_EXCLUDES_LOCK(m_lock);
 
     private:
@@ -326,6 +334,7 @@ private:
     bool m_suppressNormalScrollRestorationDuringOngoingNavigation { false };
     MethodTrackerRegistry m_methodTrackers;
     WeakHashSet<AbortHandler> m_abortHandlers;
+    bool m_isAbortingSupersededNavigation { false };
     RateLimiter m_rateLimiter;
 };
 

@@ -29,8 +29,7 @@
 
 #include <wtf/text/TextStream.h>
 
-namespace WebCore {
-namespace CSSCalc {
+namespace WebCore::CSSCalc {
 
 TextStream& operator<<(TextStream& ts, Operator op)
 {
@@ -66,10 +65,8 @@ TextStream& operator<<(TextStream& ts, Operator op)
     case Operator::ProgressNoClamp: ts << "progress(no-clamp)"_s; break;
     case Operator::Random: ts << "random"_s; break;
     case Operator::CalcMix: ts << "calc-mix"_s; break;
-    case Operator::Blend: ts << "blend"_s; break;
     }
     return ts;
 }
 
-} // namespace CSSCalc
-} // namespace WebCore
+} // namespace WebCore::CSSCalc

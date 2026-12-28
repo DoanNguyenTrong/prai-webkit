@@ -28,8 +28,7 @@
 
 #include "FontCache.h"
 #include "FontFamilySpecificationCoreTextCache.h"
-#include "FontSelector.h"
-#include "StyleFontSizeFunctions.h"
+#include "FontRanges.h"
 #include "UnrealizedCoreTextFont.h"
 #include <pal/spi/cf/CoreTextSPI.h>
 #include <wtf/HashFunctions.h>
@@ -39,16 +38,16 @@
 
 namespace WebCore {
 
-FontFamilySpecificationCoreText::FontFamilySpecificationCoreText(CTFontDescriptorRef fontDescriptor)
-    : m_fontDescriptor(fontDescriptor)
+FontFamilySpecificationCoreText::FontFamilySpecificationCoreText(RetainPtr<CTFontDescriptorRef>&& fontDescriptor)
+    : m_fontDescriptor(WTF::move(fontDescriptor))
 {
 }
 
 FontFamilySpecificationCoreText::~FontFamilySpecificationCoreText() = default;
 
-FontRanges FontFamilySpecificationCoreText::fontRanges(const FontDescription& fontDescription) const
+UniqueRef<FontRanges> FontFamilySpecificationCoreText::fontRanges(const FontDescription& fontDescription) const
 {
-    auto size = fontDescription.computedSize();
+    auto size = fontDescription.usedSize();
     auto& originalPlatformData = FontFamilySpecificationCoreTextCache::forCurrentThread().ensure(FontFamilySpecificationKey(m_fontDescriptor.get(), fontDescription), [&]() {
         // FIXME: Stop creating this unnecessary CTFont once rdar://problem/105508842 is fixed.
         UnrealizedCoreTextFont unrealizedFont = { adoptCF(CTFontCreateWithFontDescriptor(m_fontDescriptor.get(), size, nullptr)) };
@@ -58,12 +57,12 @@ FontRanges FontFamilySpecificationCoreText::fontRanges(const FontDescription& fo
 
         auto [syntheticBold, syntheticOblique] = computeNecessarySynthesis(font.get(), fontDescription, { }, ShouldComputePhysicalTraits::Yes).boldObliquePair();
 
-        auto platformData = makeUnique<FontPlatformData>(font.get(), size, false, syntheticOblique, fontDescription.orientation(), fontDescription.widthVariant(), fontDescription.textRenderingMode());
-        platformData->updateSizeWithFontSizeAdjust(fontDescription.fontSizeAdjust(), fontDescription.computedSize());
+        auto platformData = makeUnique<FontPlatformData>(font.get(), size, false, syntheticOblique, fontDescription.orientation(), fontDescription.widthVariant());
+        platformData->updateSizeWithFontSizeAdjust(fontDescription.fontSizeAdjust(), fontDescription.usedSize());
         return platformData;
     });
 
-    return FontRanges(protect(FontCache::forCurrentThread())->fontForPlatformData(originalPlatformData));
+    return makeUniqueRef<FontRanges>(protect(FontCache::forCurrentThread())->fontForPlatformData(originalPlatformData));
 }
 
 }

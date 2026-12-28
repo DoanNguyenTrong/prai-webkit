@@ -25,11 +25,15 @@
 
 #pragma once
 
+#include <WebCore/FloatSize.h>
+#include <WebCore/IntSize.h>
 #include <WebCore/TextExtractionTypes.h>
-#include <wtf/Expected.h>
+#include <WebCore/ViewCoordinateSpaceRect.h>
 
 namespace WebCore {
 
+class ContainerNode;
+class Document;
 class Element;
 class FloatRect;
 class LocalFrame;
@@ -41,9 +45,11 @@ namespace TextExtraction {
 
 WEBCORE_EXPORT Result extractItem(Request&&, LocalFrame&);
 
-WEBCORE_EXPORT Vector<std::pair<String, FloatRect>> extractAllTextAndRects(Page&);
+WEBCORE_EXPORT String shortenedURLString(const URL&);
 
-WEBCORE_EXPORT void handleInteraction(Interaction&&, LocalFrame&, CompletionHandler<void(bool, String&&, FloatRect)>&&);
+WEBCORE_EXPORT Vector<std::pair<String, MainFrameViewFloatRect>> extractAllTextAndRects(Page&);
+
+WEBCORE_EXPORT void handleInteraction(Interaction&&, LocalFrame&, CompletionHandler<void(bool, String&&, Vector<String>&&, FloatRect)>&&);
 
 enum class Tense : bool { Present, Past };
 WEBCORE_EXPORT InteractionDescription interactionDescription(const Interaction&, LocalFrame&, Tense = Tense::Present);
@@ -52,6 +58,7 @@ WEBCORE_EXPORT std::optional<SimpleRange> rangeForExtractedText(const LocalFrame
 WEBCORE_EXPORT RefPtr<Element> elementForExtractedText(const LocalFrame&, ExtractedText&&);
 WEBCORE_EXPORT RefPtr<Element> containerElementForExtractedText(const LocalFrame&, ExtractedText&&);
 WEBCORE_EXPORT RefPtr<Element> containerElementForSearchTexts(const LocalFrame&, Vector<String>&&, std::optional<NodeIdentifier>&&);
+WEBCORE_EXPORT std::optional<FrameIdentifier> contentFrameIdentifierForNode(NodeIdentifier);
 
 WEBCORE_EXPORT Vector<FilterRule> extractRules(Vector<FilterRuleData>&&);
 
@@ -59,9 +66,14 @@ struct RenderedText {
     String textWithReplacedContent;
     String textWithoutReplacedContent;
     bool hasLargeReplacedDescendant { false };
+    FloatSize elementSizeInDocument;
 };
 
 RenderedText extractRenderedText(Element&);
+RenderedText extractRenderedTextPerFrame(Document&);
+
+Vector<IntSize> extractLargestReplacedContentSizes(ContainerNode&);
+bool isLargeReplacedContent(IntSize, FloatSize elementSizeInDocument);
 
 } // namespace TextExtraction
 } // namespace WebCore

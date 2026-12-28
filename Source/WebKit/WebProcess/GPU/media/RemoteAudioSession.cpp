@@ -34,6 +34,8 @@
 #include "RemoteAudioSessionProxyMessages.h"
 #include "WebProcess.h"
 #include <WebCore/PlatformMediaSessionManager.h>
+#include <wtf/Borrow.h>
+#include <wtf/RunLoop.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebKit {
@@ -69,7 +71,7 @@ void RemoteAudioSession::gpuProcessConnectionDidClose(GPUProcessConnection& conn
     connection.messageReceiverMap().removeMessageReceiver(Messages::RemoteAudioSession::messageReceiverName());
 }
 
-IPC::Connection& RemoteAudioSession::ensureConnection()
+Ref<IPC::Connection> RemoteAudioSession::ensureConnection()
 {
     RefPtr gpuProcessConnection = m_gpuProcessConnection.get();
     if (!gpuProcessConnection) {
@@ -78,7 +80,7 @@ IPC::Connection& RemoteAudioSession::ensureConnection()
         gpuProcessConnection->addClient(*this);
         gpuProcessConnection->messageReceiverMap().addMessageReceiver(Messages::RemoteAudioSession::messageReceiverName(), *this);
 
-        auto sendResult = protect(ensureConnection())->sendSync(Messages::GPUConnectionToWebProcess::EnsureAudioSession(), { });
+        auto sendResult = ensureConnection()->sendSync(Messages::GPUConnectionToWebProcess::EnsureAudioSession(), { });
         std::tie(m_configuration) = sendResult.takeReplyOr(RemoteAudioSessionConfiguration { });
     }
     return gpuProcessConnection->connection();
@@ -109,7 +111,7 @@ void RemoteAudioSession::setCategory(CategoryType type, Mode mode, RouteSharingP
     m_routeSharingPolicy = policy;
     m_isPlayingToBluetoothOverrideChanged = false;
 
-    protect(ensureConnection())->send(Messages::RemoteAudioSessionProxy::SetCategory(type, mode, policy), { });
+    ensureConnection()->send(Messages::RemoteAudioSessionProxy::SetCategory(type, mode, policy), { });
 #else
     UNUSED_PARAM(type);
     UNUSED_PARAM(policy);
@@ -119,17 +121,80 @@ void RemoteAudioSession::setCategory(CategoryType type, Mode mode, RouteSharingP
 void RemoteAudioSession::setPreferredBufferSize(size_t size)
 {
     configuration().preferredBufferSize = size;
-    protect(ensureConnection())->send(Messages::RemoteAudioSessionProxy::SetPreferredBufferSize(size), { });
+    ensureConnection()->send(Messages::RemoteAudioSessionProxy::SetPreferredBufferSize(size), { });
 }
 
-bool RemoteAudioSession::tryToSetActiveInternal(bool active)
+Ref<AudioSession::SetActivePromise> RemoteAudioSession::tryToSetActiveInternal(bool active)
 {
     if (active && m_isInterruptedForTesting)
-        return false;
+        return SetActivePromise::createAndReject();
 
-    auto sendResult = protect(ensureConnection())->sendSync(Messages::RemoteAudioSessionProxy::TryToSetActive(active), { });
-    auto [succeeded] = sendResult.takeReplyOr(false);
-    return succeeded;
+    SetActivePromise::Producer producer;
+    Ref<SetActivePromise> promise = producer.promise();
+
+    // Coalesce same-state requests against the tail of the chain; different-state
+    // requests append a new entry. We keep at most one IPC in flight at a time so
+    // ordering is preserved even when the underlying activation becomes truly
+    // non-blocking.
+    if (!m_pendingActivationChain.isEmpty() && m_pendingActivationChain.last().active == active) {
+        m_pendingActivationChain.last().waiters.append(WTF::move(producer));
+        return promise;
+    }
+
+    PendingActivation entry { active, { } };
+    entry.waiters.append(WTF::move(producer));
+    m_pendingActivationChain.append(WTF::move(entry));
+
+    // Optimistically reflect the requested state so JS observers (e.g.
+    // internals.audioSessionActive()) see the new value without waiting for the
+    // IPC round-trip. The base class whenSettled callback sets m_active again
+    // before calling activeStateChanged(), so activeStateChanged() always sees
+    // the correct state regardless of later optimistic updates from enqueued
+    // deactivations. Reverted to !active on IPC failure in sendNextActivationIPC.
+    setActive(active);
+
+    sendNextActivationIPC();
+    return promise;
+}
+
+void RemoteAudioSession::sendNextActivationIPC()
+{
+    if (m_activationIPCInFlight || m_pendingActivationChain.isEmpty())
+        return;
+
+    bool active = m_pendingActivationChain.first().active;
+    m_activationIPCInFlight = true;
+
+    auto processResult = [this, protectedThis = Ref { *this }, active](bool succeeded) mutable {
+        ASSERT(!m_pendingActivationChain.isEmpty() && m_pendingActivationChain.first().active == active);
+        auto pending = m_pendingActivationChain.takeFirst();
+        m_activationIPCInFlight = false;
+
+        if (!succeeded)
+            setActive(!active); // revert optimistic update
+        sendNextActivationIPC();
+
+        for (auto& waiter : borrow(pending.waiters)) {
+            if (succeeded)
+                waiter.resolve();
+            else
+                waiter.reject();
+        }
+    };
+
+    bool useAsyncIPC = WebProcess::singleton().sharedPreferencesForWebProcessValue().asyncAudioSessionActivationEnabled;
+    if (useAsyncIPC) {
+        ensureConnection()->sendWithPromisedReply(
+            Messages::RemoteAudioSessionProxy::TryToSetActive(active)
+        )->whenSettled(RunLoop::mainSingleton(),
+            [processResult = WTF::move(processResult)](auto&& result) mutable {
+                processResult(result.has_value() && *result);
+            });
+    } else {
+        auto sendResult = ensureConnection()->sendSync(Messages::RemoteAudioSessionProxy::TryToSetActiveSync(active), { });
+        auto [succeeded] = sendResult.takeReplyOr(false);
+        processResult(succeeded);
+    }
 }
 
 void RemoteAudioSession::addConfigurationChangeObserver(AudioSessionConfigurationChangeObserver& observer)
@@ -145,7 +210,7 @@ void RemoteAudioSession::removeConfigurationChangeObserver(AudioSessionConfigura
 void RemoteAudioSession::setIsPlayingToBluetoothOverride(std::optional<bool> value)
 {
     m_isPlayingToBluetoothOverrideChanged = true;
-    protect(ensureConnection())->send(Messages::RemoteAudioSessionProxy::SetIsPlayingToBluetoothOverride(value), { });
+    ensureConnection()->send(Messages::RemoteAudioSessionProxy::SetIsPlayingToBluetoothOverride(value), { });
 }
 
 AudioSession::CategoryType RemoteAudioSession::category() const
@@ -164,8 +229,17 @@ void RemoteAudioSession::configurationChanged(RemoteAudioSessionConfiguration&& 
     bool bufferSizeChanged = !m_configuration || configuration.bufferSize != (*m_configuration).bufferSize;
     bool sampleRateChanged = !m_configuration || configuration.sampleRate != (*m_configuration).sampleRate;
     bool routingContextUIDChanged = !m_configuration || configuration.routingContextUID != (*m_configuration).routingContextUID;
+    bool activeChanged = configuration.isActive != isActive();
 
     m_configuration = WTF::move(configuration);
+
+    // The GPU process is the source of truth for whether the audio session is active. Mirror it here so
+    // AudioSession::isActive() and its observers see an active-state change the GPU process decided on its
+    // own, such as this process losing the session to another one.
+    if (activeChanged) {
+        setActive(m_configuration->isActive);
+        activeStateChanged();
+    }
 
     m_configurationChangeObservers.forEach([&](auto& observer) {
         if (mutedStateChanged)
@@ -184,10 +258,7 @@ void RemoteAudioSession::configurationChanged(RemoteAudioSessionConfiguration&& 
     if (!mutedStateChanged && !bufferSizeChanged && !sampleRateChanged && !routingContextUIDChanged)
         return;
 
-    RefPtr protectedProcess = m_webProcess.get();
-    if (!protectedProcess)
-        return;
-
+    Ref protectedProcess = m_webProcess;
     if (!protectedProcess->sharedPreferencesForWebProcessValue().remoteMediaSessionManagerEnabled)
         return;
 
@@ -210,18 +281,38 @@ void RemoteAudioSession::endInterruptionRemote(MayResume mayResume)
 
 void RemoteAudioSession::beginAudioSessionInterruption()
 {
-    protect(ensureConnection())->send(Messages::RemoteAudioSessionProxy::BeginInterruptionRemote(), { });
+    ensureConnection()->send(Messages::RemoteAudioSessionProxy::BeginInterruptionRemote(), { });
 }
 
 void RemoteAudioSession::endAudioSessionInterruption(MayResume mayResume)
 {
-    protect(ensureConnection())->send(Messages::RemoteAudioSessionProxy::EndInterruptionRemote(mayResume), { });
+    ensureConnection()->send(Messages::RemoteAudioSessionProxy::EndInterruptionRemote(mayResume), { });
+}
+
+Ref<AudioSession::CategoryPromise> RemoteAudioSession::systemCategoryForTesting()
+{
+    return ensureConnection()->sendWithPromisedReply(Messages::RemoteAudioSessionProxy::SystemCategoryForTesting())->whenSettled(RunLoop::mainSingleton(),
+        [](auto&& result) -> Ref<CategoryPromise> {
+            if (!result)
+                return CategoryPromise::createAndReject();
+            return CategoryPromise::createAndResolve(*result);
+        });
+}
+
+Ref<AudioSession::ActivationCountPromise> RemoteAudioSession::systemActivationCountForTesting()
+{
+    return ensureConnection()->sendWithPromisedReply(Messages::RemoteAudioSessionProxy::SystemActivationCountForTesting())->whenSettled(RunLoop::mainSingleton(),
+        [](auto&& result) {
+            if (!result)
+                return ActivationCountPromise::createAndReject();
+            return ActivationCountPromise::createAndResolve(*result);
+        });
 }
 
 void RemoteAudioSession::beginInterruptionForTesting()
 {
     m_isInterruptedForTesting = true;
-    protect(ensureConnection())->send(Messages::RemoteAudioSessionProxy::TriggerBeginInterruptionForTesting(), { });
+    ensureConnection()->send(Messages::RemoteAudioSessionProxy::TriggerBeginInterruptionForTesting(), { });
 }
 
 void RemoteAudioSession::endInterruptionForTesting()
@@ -230,19 +321,19 @@ void RemoteAudioSession::endInterruptionForTesting()
         return;
 
     m_isInterruptedForTesting = false;
-    protect(ensureConnection())->send(Messages::RemoteAudioSessionProxy::TriggerEndInterruptionForTesting(), { });
+    ensureConnection()->send(Messages::RemoteAudioSessionProxy::TriggerEndInterruptionForTesting(), { });
 }
 
 void RemoteAudioSession::setSceneIdentifier(const String& sceneIdentifier)
 {
     configuration().sceneIdentifier = sceneIdentifier;
-    protect(ensureConnection())->send(Messages::RemoteAudioSessionProxy::SetSceneIdentifier(sceneIdentifier), { });
+    ensureConnection()->send(Messages::RemoteAudioSessionProxy::SetSceneIdentifier(sceneIdentifier), { });
 }
 
 void RemoteAudioSession::setSoundStageSize(AudioSession::SoundStageSize size)
 {
     configuration().soundStageSize = size;
-    protect(ensureConnection())->send(Messages::RemoteAudioSessionProxy::SetSoundStageSize(size), { });
+    ensureConnection()->send(Messages::RemoteAudioSessionProxy::SetSoundStageSize(size), { });
 }
 
 }

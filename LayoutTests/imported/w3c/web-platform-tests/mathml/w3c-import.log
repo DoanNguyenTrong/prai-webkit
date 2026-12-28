@@ -10,10 +10,9 @@ Do NOT modify or remove this file.
 ------------------------------------------------------------------------
 Properties requiring vendor prefixes:
 None
-Property values requiring vendor prefixes:
-None
 ------------------------------------------------------------------------
 List of files:
 /LayoutTests/imported/w3c/web-platform-tests/mathml/META.yml
 /LayoutTests/imported/w3c/web-platform-tests/mathml/README.md
 /LayoutTests/imported/w3c/web-platform-tests/mathml/WEB_FEATURES.yml
+/LayoutTests/imported/w3c/web-platform-tests/mathml/idlharness.window.js

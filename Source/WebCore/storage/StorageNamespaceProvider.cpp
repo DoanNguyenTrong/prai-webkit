@@ -32,6 +32,7 @@
 #include "SecurityOriginData.h"
 #include "StorageArea.h"
 #include "StorageNamespace.h"
+#include <wtf/Borrow.h>
 
 namespace WebCore {
 
@@ -50,7 +51,7 @@ Ref<StorageArea> StorageNamespaceProvider::localStorageArea(Document& document)
 
     RefPtr<StorageNamespace> storageNamespace;
     if (document.canAccessResource(ScriptExecutionContext::ResourceType::LocalStorage) == ScriptExecutionContext::HasResourceAccess::DefaultForThirdParty)
-        storageNamespace = transientLocalStorageNamespace(protect(document.topOrigin()).get(), document.page()->sessionID());
+        storageNamespace = transientLocalStorageNamespace(protect(document.storageTopOrigin()).get(), document.page()->sessionID());
     else
         storageNamespace = localStorageNamespace(document.page()->sessionID());
 
@@ -63,7 +64,7 @@ Ref<StorageArea> StorageNamespaceProvider::sessionStorageArea(Document& document
     // so the Document had better still actually have a Page.
     ASSERT(document.page());
 
-    return sessionStorageNamespace(protect(document.topOrigin()).get(), *protect(document.page()))->storageArea(protect(document.securityOrigin()).get());
+    return sessionStorageNamespace(protect(document.storageTopOrigin()).get(), *protect(document.page()))->storageArea(protect(document.securityOrigin()).get());
 }
 
 StorageNamespace& StorageNamespaceProvider::localStorageNamespace(PAL::SessionID sessionID)
@@ -90,7 +91,7 @@ void StorageNamespaceProvider::setSessionIDForTesting(PAL::SessionID newSessionI
     if (m_localStorageNamespace && newSessionID != m_localStorageNamespace->sessionID())
         m_localStorageNamespace->setSessionIDForTesting(newSessionID);
     
-    for (auto& transientLocalStorageNamespace : m_transientLocalStorageNamespaces.values()) {
+    for (Ref transientLocalStorageNamespace : borrow(m_transientLocalStorageNamespaces).values()) {
         if (newSessionID != transientLocalStorageNamespace->sessionID())
             m_localStorageNamespace->setSessionIDForTesting(newSessionID);
     }

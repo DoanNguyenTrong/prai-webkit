@@ -42,11 +42,13 @@
 #include "NavigationActionData.h"
 #include "NetworkConnectionToWebProcessMessages.h"
 #include "NetworkProcessConnection.h"
+#include "PageScaleFactor.h"
 #include "PluginView.h"
 #include "SessionState.h"
 #include "SessionStateConversion.h"
 #include "UserData.h"
 #include "WKBundleAPICast.h"
+#include "WebAutomationSessionMessages.h"
 #include "WebAutomationSessionProxy.h"
 #include "WebBackForwardListProxy.h"
 #include "WebChromeClient.h"
@@ -56,7 +58,7 @@
 #include "WebFrameNetworkingContext.h"
 #include "WebFrameProxyMessages.h"
 #include "WebFullScreenManager.h"
-#include "WebHitTestResultData.h"
+#include "WebHitTestResultDataWebProcess.h"
 #include "WebInspectorBackend.h"
 #include "WebLoaderStrategy.h"
 #include "WebNavigationDataStore.h"
@@ -65,19 +67,23 @@
 #include "WebPageProxyMessages.h"
 #include "WebProcess.h"
 #include "WebProcessPoolMessages.h"
+#include "WebResourceLoader.h"
 #include "WebsitePoliciesData.h"
+#include "WebsitePoliciesDataWebProcess.h"
 #include <JavaScriptCore/APICast.h>
 #include <JavaScriptCore/JSObject.h>
 #include <WebCore/BackForwardCache.h>
 #include <WebCore/CachedFrame.h>
 #include <WebCore/CertificateInfo.h>
 #include <WebCore/Chrome.h>
+#include <WebCore/ContentSecurityPolicy.h>
 #include <WebCore/DOMWrapperWorld.h>
 #include <WebCore/DocumentLoader.h>
 #include <WebCore/DocumentPage.h>
 #include <WebCore/DocumentQuirks.h>
 #include <WebCore/DocumentView.h>
 #include <WebCore/EventHandler.h>
+#include <WebCore/FormData.h>
 #include <WebCore/FormState.h>
 #include <WebCore/FrameDestructionObserverInlines.h>
 #include <WebCore/FrameLoadRequest.h>
@@ -93,30 +99,40 @@
 #include <WebCore/MediaDocument.h>
 #include <WebCore/MouseEvent.h>
 #include <WebCore/NavigationAction.h>
+#include <WebCore/NetworkLoadMetrics.h>
 #include <WebCore/NodeDocument.h>
 #include <WebCore/NotImplemented.h>
 #include <WebCore/PluginData.h>
 #include <WebCore/PluginDocument.h>
 #include <WebCore/PolicyChecker.h>
-#include <WebCore/ProcessSwapDisposition.h>
+#include <WebCore/PolicyContainer.h>
 #include <WebCore/ProgressTracker.h>
+#include <WebCore/RegistrableDomain.h>
 #include <WebCore/ResourceError.h>
+#include <WebCore/ResourceLoader.h>
 #include <WebCore/ResourceRequest.h>
 #include <WebCore/ResourceTiming.h>
 #include <WebCore/ScriptController.h>
+#include <WebCore/SecurityOrigin.h>
 #include <WebCore/SecurityOriginData.h>
 #include <WebCore/Settings.h>
 #include <WebCore/SubresourceLoader.h>
 #include <WebCore/UIEventWithKeyState.h>
 #include <WebCore/Widget.h>
 #include <WebCore/WindowFeatures.h>
+#include <wtf/Borrow.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/ProcessID.h>
 #include <wtf/ProcessPrivilege.h>
 #include <wtf/RuntimeApplicationChecks.h>
+#include <wtf/text/TextStream.h>
 
 #if ENABLE(FULLSCREEN_API)
 #include <WebCore/DocumentFullscreen.h>
+#endif
+
+#if ENABLE(VIDEO_PRESENTATION_MODE)
+#include "PlaybackSessionManager.h"
 #endif
 
 #if ENABLE(WK_WEB_EXTENSIONS) && PLATFORM(COCOA)
@@ -210,7 +226,7 @@ void WebLocalFrameLoaderClient::detachedFromParent2()
         return;
 
     if (RefPtr backend = webPage->inspector(WebPage::LazyCreationPolicy::UseExistingOnly))
-        backend->removeInstrumentationForFrame(m_frame->frameID());
+        backend->removeInstrumentationForFrame(protect(m_localFrame));
 
     removeStorageAccess();
 
@@ -229,6 +245,23 @@ void WebLocalFrameLoaderClient::documentLoaderDetached(WebCore::NavigationIdenti
 {
     if (RefPtr page = m_frame->page(); page && loadWillContinueInAnotherProcess == LoadWillContinueInAnotherProcess::No)
         page->send(Messages::WebPageProxy::DidDestroyNavigation(navigationID));
+}
+
+void WebLocalFrameLoaderClient::documentCommitted(ScriptExecutionContextIdentifier resultingClientIdentifier, ScriptExecutionContextIdentifier documentIdentifier)
+{
+    if (RefPtr networkProcessConnection = WebProcess::singleton().existingNetworkProcessConnection())
+        protect(networkProcessConnection->connection())->send(Messages::NetworkConnectionToWebProcess::DocumentCommitted { resultingClientIdentifier.object(), documentIdentifier.object() }, 0);
+}
+
+void WebLocalFrameLoaderClient::documentDestroyed(ScriptExecutionContextIdentifier identifier)
+{
+    if (RefPtr networkProcessConnection = WebProcess::singleton().existingNetworkProcessConnection())
+        protect(networkProcessConnection->connection())->send(Messages::NetworkConnectionToWebProcess::DocumentDestroyed { identifier.object() }, 0);
+}
+
+void WebLocalFrameLoaderClient::networkClientSettingsForTesting(ScriptExecutionContextIdentifier documentIdentifier, CompletionHandler<void(std::optional<SecurityOriginData>&&, PolicyContainer&&)>&& completionHandler)
+{
+    protect(WebProcess::singleton().ensureNetworkProcessConnection().connection())->sendWithAsyncReply(Messages::NetworkConnectionToWebProcess::ClientSettingsForTesting { documentIdentifier.object() }, WTF::move(completionHandler), 0);
 }
 
 void WebLocalFrameLoaderClient::assignIdentifierToInitialRequest(ResourceLoaderIdentifier identifier, DocumentLoader* loader, const ResourceRequest& request)
@@ -251,7 +284,16 @@ void WebLocalFrameLoaderClient::assignIdentifierToInitialRequest(ResourceLoaderI
     webPage->addResourceRequest(identifier, request, loader, frameLoader ? protect(frameLoader->frame()).ptr() : nullptr);
 }
 
-void WebLocalFrameLoaderClient::dispatchWillSendRequest(DocumentLoader*, ResourceLoaderIdentifier identifier, ResourceRequest& request, const ResourceResponse& redirectResponse)
+#if ENABLE(WEBDRIVER_BIDI)
+// WebDriver BiDi network events report the loads of pages controlled by automation while a session is subscribed to them.
+static bool shouldReportLoadsToAutomation(WebPage& webPage)
+{
+    RefPtr automationSessionProxy = WebProcess::singleton().automationSessionProxy();
+    return automationSessionProxy && automationSessionProxy->networkEventsEnabled() && webPage.isControlledByAutomation();
+}
+#endif
+
+void WebLocalFrameLoaderClient::dispatchWillSendRequest(DocumentLoader*, ResourceLoaderIdentifier identifier, ResourceRequest& request, const ResourceResponse& redirectResponse, const std::optional<NetworkRequestDetails>& networkRequestDetails)
 {
     RefPtr webPage = m_frame->page();
     if (!webPage)
@@ -268,6 +310,16 @@ void WebLocalFrameLoaderClient::dispatchWillSendRequest(DocumentLoader*, Resourc
 
 #if PLATFORM(GTK) || PLATFORM(WPE)
         webPage->send(Messages::WebPageProxy::DidSendRequestForResource(identifier, m_frame->frameID(), request, redirectResponse));
+#endif
+
+#if ENABLE(WEBDRIVER_BIDI)
+        // Requests that are only reported, without being loaded, have no details, and aren't network requests.
+        if (networkRequestDetails && shouldReportLoadsToAutomation(*webPage)) {
+            std::optional<uint64_t> bodySize;
+            if (RefPtr body = request.httpBody())
+                bodySize = body->lengthInBytes();
+            protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebAutomationSession::NetworkRequestWillBeSent(m_frame->frameID(), identifier, request, redirectResponse, bodySize, networkRequestDetails->destination, networkRequestDetails->initiatorType, WallTime::now()), 0);
+        }
 #endif
     }
 }
@@ -306,6 +358,11 @@ void WebLocalFrameLoaderClient::dispatchDidReceiveResponse(DocumentLoader*, Reso
 #if PLATFORM(GTK) || PLATFORM(WPE)
     webPage->send(Messages::WebPageProxy::DidReceiveResponseForResource(identifier, m_frame->frameID(), response));
 #endif
+
+#if ENABLE(WEBDRIVER_BIDI)
+    if (shouldReportLoadsToAutomation(*webPage))
+        protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebAutomationSession::NetworkResponseReceived(identifier, response, WallTime::now()), 0);
+#endif
 }
 
 void WebLocalFrameLoaderClient::dispatchDidReceiveContentLength(DocumentLoader*, ResourceLoaderIdentifier identifier, int dataLength)
@@ -339,6 +396,20 @@ void WebLocalFrameLoaderClient::dispatchDidFinishLoading(DocumentLoader* loader,
     webPage->send(Messages::WebPageProxy::DidFinishLoadForResource(identifier, m_frame->frameID(), { }));
 #endif
 
+#if ENABLE(WEBDRIVER_BIDI)
+    if (shouldReportLoadsToAutomation(*webPage)) {
+        // FIXME: Loads without a WebResourceLoader, such as those of data: URLs and memory cache hits, have no metrics.
+        NetworkLoadMetrics metrics;
+        if (RefPtr webResourceLoader = WebProcess::singleton().webLoaderStrategy().webResourceLoaderForIdentifier(identifier)) {
+            if (RefPtr coreLoader = webResourceLoader->resourceLoader()) {
+                if (auto* responseMetrics = coreLoader->response().deprecatedNetworkLoadMetricsOrNull())
+                    metrics = *responseMetrics;
+            }
+        }
+        protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebAutomationSession::NetworkLoadFinished(identifier, metrics, WallTime::now()), 0);
+    }
+#endif
+
     webPage->removeResourceRequest(identifier, loader && loader->frameLoader() ? protect(protect(loader->frameLoader())->frame()).ptr() : nullptr);
 }
 
@@ -354,6 +425,11 @@ void WebLocalFrameLoaderClient::dispatchDidFailLoading(DocumentLoader* loader, R
     webPage->send(Messages::WebPageProxy::DidFinishLoadForResource(identifier, m_frame->frameID(), error));
 #endif
 
+#if ENABLE(WEBDRIVER_BIDI)
+    if (shouldReportLoadsToAutomation(*webPage))
+        protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebAutomationSession::NetworkLoadFailed(identifier, error, WallTime::now()), 0);
+#endif
+
     webPage->removeResourceRequest(identifier, loader && loader->frameLoader() ? protect(protect(loader->frameLoader())->frame()).ptr() : nullptr);
 }
 
@@ -363,7 +439,7 @@ bool WebLocalFrameLoaderClient::dispatchDidLoadResourceFromMemoryCache(DocumentL
     return false;
 }
 
-void WebLocalFrameLoaderClient::dispatchDidDispatchOnloadEvents()
+void WebLocalFrameLoaderClient::dispatchDidDispatchOnloadEvents(DocumentWasOpenedByScript documentWasOpenedByScript)
 {
     RefPtr webPage = m_frame->page();
     if (!webPage)
@@ -371,6 +447,14 @@ void WebLocalFrameLoaderClient::dispatchDidDispatchOnloadEvents()
 
     // Notify the bundle client.
     webPage->injectedBundleLoaderClient().didHandleOnloadEventsForFrame(*webPage, m_frame);
+
+#if ENABLE(WEBDRIVER_BIDI)
+    // While the committed load is in progress, DidFinishLoadForFrame follows the load event and reports it.
+    if (documentWasOpenedByScript == DocumentWasOpenedByScript::Yes && m_localFrame->loader().state() != WebCore::FrameState::CommittedPage && webPage->isControlledByAutomation())
+        webPage->send(Messages::WebPageProxy::DidDispatchLoadEventAfterExplicitOpenForFrame(m_frame->frameID()));
+#else
+    UNUSED_PARAM(documentWasOpenedByScript);
+#endif
 }
 
 void WebLocalFrameLoaderClient::dispatchDidReceiveServerRedirectForProvisionalLoad()
@@ -387,7 +471,7 @@ void WebLocalFrameLoaderClient::dispatchDidReceiveServerRedirectForProvisionalLo
 
     RefPtr<API::Object> userData;
 
-    LOG(Loading, "WebProcess %i - dispatchDidReceiveServerRedirectForProvisionalLoad to request url %s", getCurrentProcessID(), documentLoader->request().url().string().utf8().data());
+    LOG_WITH_STREAM(Loading, stream << "WebProcess "_s << getCurrentProcessID() << " - dispatchDidReceiveServerRedirectForProvisionalLoad to request url "_s << documentLoader->request().url().string());
 
     // Notify the bundle client.
     webPage->injectedBundleLoaderClient().didReceiveServerRedirectForProvisionalLoadForFrame(*webPage, m_frame, userData);
@@ -464,11 +548,26 @@ void WebLocalFrameLoaderClient::dispatchDidChangeMainDocument()
     webPage->send(Messages::WebPageProxy::DidChangeMainDocument(m_frame->frameID(), navigationID));
 }
 
+// ProcessSpeaksForDomain rejects cross-site origins inherited from a RemoteFrame parent.
+static HashSet<SecurityOriginData> filterCSPOriginsToDocumentDomain(const HashSet<SecurityOriginData>& origins, const URL& documentURL)
+{
+    if (origins.isEmpty())
+        return { };
+
+    RegistrableDomain documentDomain { documentURL };
+    HashSet<SecurityOriginData> filteredOrigins;
+    for (auto& origin : origins) {
+        if (RegistrableDomain { origin } == documentDomain)
+            filteredOrigins.add(origin);
+    }
+    return filteredOrigins;
+}
+
 void WebLocalFrameLoaderClient::dispatchDidChangeCSPOriginsThatUpgradeInsecureNavigations(const HashSet<WebCore::SecurityOriginData>& cspOriginsThatUpgradeInsecureNavigations)
 {
     if (!siteIsolationEnabled())
         return;
-    m_frame->send(Messages::WebFrameProxy::DidChangeCSPOriginsThatUpgradeInsecureNavigations(cspOriginsThatUpgradeInsecureNavigations));
+    m_frame->send(Messages::WebFrameProxy::DidChangeCSPOriginsThatUpgradeInsecureNavigations(filterCSPOriginsToDocumentDomain(cspOriginsThatUpgradeInsecureNavigations, protect(m_localFrame->document())->url())));
 }
 
 void WebLocalFrameLoaderClient::dispatchWillChangeDocument(const URL& currentURL, const URL& newURL)
@@ -484,7 +583,7 @@ void WebLocalFrameLoaderClient::dispatchWillChangeDocument(const URL& currentURL
         removeStorageAccess();
 }
 
-void WebLocalFrameLoaderClient::didSameDocumentNavigationForFrameViaJS(SameDocumentNavigationType navigationType)
+void WebLocalFrameLoaderClient::didSameDocumentNavigationForFrameViaJS(SameDocumentNavigationType navigationType, WebCore::IsNavigationToCurrentFragment isNavigationToCurrentFragment)
 {
     RefPtr webPage = m_frame->page();
     if (!webPage)
@@ -516,10 +615,13 @@ void WebLocalFrameLoaderClient::didSameDocumentNavigationForFrameViaJS(SameDocum
         false, /* isInitialFrameSrcLoad */
         false, /* isContentRuleListRedirect */
         { }, /* openedMainFrameName */
+        { }, /* openedByScriptDomain */
         std::nullopt, /* targetBackForwardItemIdentifier */
         std::nullopt, /* sourceBackForwardItemIdentifier */
         WebCore::LockHistory::No,
         WebCore::LockBackForwardList::No,
+        WebCore::NavigationHistoryBehavior::Auto,
+        WebCore::ReplaceIfNotCompletelyLoaded::No,
         { }, /* clientRedirectSourceForHistory */
         localFrame->effectiveSandboxFlags(),
         localFrame->effectiveReferrerPolicy(),
@@ -529,6 +631,7 @@ void WebLocalFrameLoaderClient::didSameDocumentNavigationForFrameViaJS(SameDocum
         { }, /* originatorAdvancedPrivacyProtections */
 #if PLATFORM(MAC) || HAVE(UIKIT_WITH_MOUSE_SUPPORT)
         std::nullopt, /* webHitTestResultData */
+        std::nullopt, /* hitTestJSHandleInfo */
 #endif
         m_frame->info(),
         std::nullopt, /* originatingPageID */
@@ -538,26 +641,27 @@ void WebLocalFrameLoaderClient::didSameDocumentNavigationForFrameViaJS(SameDocum
         { }, /* request */
         { }, /* invalidURLString */
         std::nullopt, /* requester */
+        { }, /* pendingNavigateEventID */
     };
 
     // Notify the UIProcess.
-    webPage->send(Messages::WebPageProxy::DidSameDocumentNavigationForFrameViaJS(navigationType, protect(localFrame->document())->url(), navigationActionData, UserData(WebProcess::singleton().transformObjectsToHandles(userData.get()).get())));
+    webPage->send(Messages::WebPageProxy::DidSameDocumentNavigationForFrameViaJS(navigationType, isNavigationToCurrentFragment, protect(localFrame->document())->url(), navigationActionData, UserData(WebProcess::singleton().transformObjectsToHandles(userData.get()).get())));
 
 }
 
 void WebLocalFrameLoaderClient::dispatchDidPushStateWithinPage()
 {
-    didSameDocumentNavigationForFrameViaJS(SameDocumentNavigationType::SessionStatePush);
+    didSameDocumentNavigationForFrameViaJS(SameDocumentNavigationType::SessionStatePush, WebCore::IsNavigationToCurrentFragment::No);
 }
 
 void WebLocalFrameLoaderClient::dispatchDidReplaceStateWithinPage()
 {
-    didSameDocumentNavigationForFrameViaJS(SameDocumentNavigationType::SessionStateReplace);
+    didSameDocumentNavigationForFrameViaJS(SameDocumentNavigationType::SessionStateReplace, WebCore::IsNavigationToCurrentFragment::No);
 }
 
-void WebLocalFrameLoaderClient::dispatchDidPopStateWithinPage()
+void WebLocalFrameLoaderClient::dispatchDidPopStateWithinPage(WebCore::IsNavigationToCurrentFragment isNavigationToCurrentFragment)
 {
-    didSameDocumentNavigationForFrameViaJS(SameDocumentNavigationType::SessionStatePop);
+    didSameDocumentNavigationForFrameViaJS(SameDocumentNavigationType::SessionStatePop, isNavigationToCurrentFragment);
 }
 
 void WebLocalFrameLoaderClient::dispatchWillClose()
@@ -593,8 +697,8 @@ void WebLocalFrameLoaderClient::dispatchDidStartProvisionalLoad()
     }
 #endif
 
-    webPage->findController().hideFindUI();
-    webPage->sandboxExtensionTracker().didStartProvisionalLoad(m_frame.ptr());
+    webPage->findController().hideFindUI(FindController::HideFindUIReason::FrameLoad);
+    webPage->sandboxExtensionTracker().didStartProvisionalLoad(protect(m_localFrame));
 
     RefPtr<API::Object> userData;
 
@@ -602,7 +706,7 @@ void WebLocalFrameLoaderClient::dispatchDidStartProvisionalLoad()
     webPage->injectedBundleLoaderClient().didStartProvisionalLoadForFrame(*webPage, m_frame, userData);
     RefPtr provisionalLoader = m_localFrame->loader().provisionalDocumentLoader();
 
-    if (!provisionalLoader || provisionalLoader->isContinuingLoadAfterProvisionalLoadStarted())
+    if (!provisionalLoader || provisionalLoader->isContinuingLoadAfterProvisionalLoadStarted() || provisionalLoader->isCacheOnlyLoadRetry())
         return;
     
     auto& url = provisionalLoader->url();
@@ -639,7 +743,7 @@ void WebLocalFrameLoaderClient::dispatchDidReceiveTitle(const StringWithDirectio
     webPage->send(Messages::WebPageProxy::DidReceiveTitleForFrame(m_frame->frameID(), truncatedTitle.string, UserData(WebProcess::singleton().transformObjectsToHandles(userData.get()).get())));
 }
 
-void WebLocalFrameLoaderClient::dispatchDidCommitLoad(std::optional<HasInsecureContent> hasInsecureContent, std::optional<UsedLegacyTLS> usedLegacyTLSFromPageCache, std::optional<WasPrivateRelayed> wasPrivateRelayedFromPageCache)
+void WebLocalFrameLoaderClient::dispatchDidCommitLoad(const std::optional<BackForwardCacheCommitData>& backForwardCacheData)
 {
     Ref frame = m_frame.get();
     RefPtr webPage = frame->page();
@@ -659,17 +763,17 @@ void WebLocalFrameLoaderClient::dispatchDidCommitLoad(std::optional<HasInsecureC
     webPage->sandboxExtensionTracker().didCommitProvisionalLoad(m_frame.ptr());
 
     bool usedLegacyTLS = documentLoader->response().usedLegacyTLS();
-    if (!usedLegacyTLS && usedLegacyTLSFromPageCache)
-        usedLegacyTLS = usedLegacyTLSFromPageCache == UsedLegacyTLS::Yes;
+    if (!usedLegacyTLS && backForwardCacheData)
+        usedLegacyTLS = backForwardCacheData->usedLegacyTLS == UsedLegacyTLS::Yes;
 
     bool wasPrivateRelayed = documentLoader->response().wasPrivateRelayed();
-    if (!wasPrivateRelayed && wasPrivateRelayedFromPageCache)
-        wasPrivateRelayed = wasPrivateRelayedFromPageCache == WasPrivateRelayed::Yes;
+    if (!wasPrivateRelayed && backForwardCacheData)
+        wasPrivateRelayed = backForwardCacheData->wasPrivateRelayed == WasPrivateRelayed::Yes;
 
     auto certificateInfo = valueOrCompute(documentLoader->response().certificateInfo(), [] {
         return CertificateInfo();
     });
-    hasInsecureContent = hasInsecureContent ? *hasInsecureContent : (certificateInfo.containsNonRootSHA1SignedCertificate() ? HasInsecureContent::Yes : HasInsecureContent::No);
+    auto hasInsecureContent = backForwardCacheData ? backForwardCacheData->hasInsecureContent : (certificateInfo.containsNonRootSHA1SignedCertificate() ? HasInsecureContent::Yes : HasInsecureContent::No);
 
 #if ENABLE(WK_WEB_EXTENSIONS) && PLATFORM(COCOA)
     // Notify the extensions controller.
@@ -678,10 +782,17 @@ void WebLocalFrameLoaderClient::dispatchDidCommitLoad(std::optional<HasInsecureC
 #endif
 
     RefPtr<Frame> coreLocalFrame = m_localFrame.ptr();
-    auto& cspOriginsThatUpgradeInsecureNavigations = protect(protect(m_localFrame->document())->contentSecurityPolicy())->insecureNavigationRequestsToUpgrade();
+    RefPtr document = m_localFrame->document();
+    CheckedPtr contentSecurityPolicy = document->contentSecurityPolicy();
+    auto& liveCSPOriginsThatUpgradeInsecureNavigations = contentSecurityPolicy->insecureNavigationRequestsToUpgrade();
+    const auto& cspOriginsThatUpgradeInsecureNavigations = backForwardCacheData ? backForwardCacheData->cspOriginsThatUpgradeInsecureNavigations : liveCSPOriginsThatUpgradeInsecureNavigations;
+    auto& documentURL = backForwardCacheData ? documentLoader->request().url() : document->url();
+    auto reportedCSPOrigins = siteIsolationEnabled() ? filterCSPOriginsToDocumentDomain(cspOriginsThatUpgradeInsecureNavigations, documentURL) : cspOriginsThatUpgradeInsecureNavigations;
+    auto documentSecurityPolicy = backForwardCacheData ? backForwardCacheData->documentSecurityPolicy : *coreLocalFrame->frameDocumentSecurityPolicy();
+    bool containsPluginDocument = backForwardCacheData ? backForwardCacheData->isPluginDocument : m_localFrame->document()->isPluginDocument();
 
     RefPtr<FrameState> redirectReplaceFrameState;
-    if (RefPtr page = m_localFrame->page(); page && page->settings().useUIProcessForBackForwardItemLoading() && m_localFrame->loader().shouldReplaceHistoryItemInChildFrame()) {
+    if (RefPtr page = m_localFrame->page(); page && page->settings().useUIProcessForBackForwardItemLoading() && protect(m_localFrame->loader())->shouldReplaceHistoryItemInChildFrame()) {
         if (RefPtr currentItem = m_localFrame->loader().history().currentItem()) {
             redirectReplaceFrameState = toFrameState(*currentItem);
             redirectReplaceFrameState->children.clear();
@@ -689,7 +800,15 @@ void WebLocalFrameLoaderClient::dispatchDidCommitLoad(std::optional<HasInsecureC
     }
 
     // Notify the UIProcess.
-    webPage->send(Messages::WebPageProxy::DidCommitLoadForFrame(frame->frameID(), frame->info(), documentLoader->request(), documentLoader->navigationID(), documentLoader->response().mimeType(), m_frameHasCustomContentProvider, m_localFrame->loader().loadType(), !certificateInfo.isEmpty(), usedLegacyTLS, wasPrivateRelayed, documentLoader->response().proxyName(), documentLoader->response().source(), m_localFrame->document()->isPluginDocument(), *hasInsecureContent, documentLoader->mouseEventPolicy(), *coreLocalFrame->frameDocumentSecurityPolicy(), cspOriginsThatUpgradeInsecureNavigations, UserData(WebProcess::singleton().transformObjectsToHandles(userData.get()).get()), m_localFrame->loader().loadingFromCachedPage() ? RestoredFromBackForwardCache::Yes : RestoredFromBackForwardCache::No, WTF::move(redirectReplaceFrameState)));
+    auto frameInfo = frame->info();
+    // The UI process only uses this to adopt the opaque origin identifier generated here, and for web archive main frame loads.
+    auto reportedOrigin = backForwardCacheData ? backForwardCacheData->documentOrigin : SecurityOriginData::fromFrame(protect(m_localFrame));
+    if (backForwardCacheData) {
+        // A page enters the back/forward cache whole, so the restored document is the main frame's.
+        ASSERT(frame->isMainFrame());
+        frameInfo.documentID = backForwardCacheData->documentID;
+    }
+    webPage->send(Messages::WebPageProxy::DidCommitLoadForFrame(frame->frameID(), WTF::move(frameInfo), WTF::move(reportedOrigin), documentLoader->request(), documentLoader->navigationID(), documentLoader->response().mimeType(), m_frameHasCustomContentProvider, m_localFrame->loader().loadType(), !certificateInfo.isEmpty(), usedLegacyTLS, wasPrivateRelayed, documentLoader->response().proxyName(), documentLoader->response().source(), containsPluginDocument, hasInsecureContent, documentLoader->mouseEventPolicy(), WTF::move(documentSecurityPolicy), reportedCSPOrigins, UserData(WebProcess::singleton().transformObjectsToHandles(userData.get()).get()), m_localFrame->loader().loadingFromCachedPage() ? RestoredFromBackForwardCache::Yes : RestoredFromBackForwardCache::No, WTF::move(redirectReplaceFrameState)));
     webPage->didCommitLoad(m_frame.ptr());
 }
 
@@ -733,7 +852,8 @@ void WebLocalFrameLoaderClient::dispatchDidFailProvisionalLoad(const ResourceErr
     // the entire LocalFrameLoaderClient function was complete.
     std::optional<WebCore::NavigationIdentifier> navigationID;
     ResourceRequest request;
-    if (RefPtr documentLoader = m_localFrame->loader().provisionalDocumentLoader()) {
+    Ref frameLoader = m_localFrame->loader();
+    if (RefPtr documentLoader = frameLoader->provisionalDocumentLoader() ?: frameLoader->policyDocumentLoader()) {
         navigationID = documentLoader->navigationID();
         request = documentLoader->request();
     }
@@ -772,6 +892,13 @@ void WebLocalFrameLoaderClient::dispatchDidFinishDocumentLoad()
     RefPtr webPage = m_frame->page();
     if (!webPage)
         return;
+
+#if ASSERT_ENABLED
+    if (RefPtr document = m_localFrame->document()) {
+        auto& url = document->url();
+        ASSERT_WITH_MESSAGE(document->agentClusterIdentifier() || protect(document->securityOrigin())->isOpaque() || !url.protocolIsInHTTPFamilyOrBlob(), "The UI process did not assign an agent cluster to %s", url);
+    }
+#endif
 
     RefPtr<API::Object> userData;
 
@@ -894,7 +1021,7 @@ void WebLocalFrameLoaderClient::dispatchDidReachLayoutMilestone(OptionSet<WebCor
     addIfSet(WebCore::LayoutMilestone::DidRenderSignificantAmountOfText, "DidRenderSignificantAmountOfText"_s);
     addIfSet(WebCore::LayoutMilestone::DidFirstMeaningfulPaint, "DidFirstMeaningfulPaint"_s);
 
-    WebLocalFrameLoaderClient_RELEASE_LOG_FORWARDABLE(Layout, WebLocalFrameLoaderClientDispatchDidReachLayoutMilestone, builder.toString().utf8().data());
+    WebLocalFrameLoaderClient_RELEASE_LOG_FORWARDABLE(Layout, WebLocalFrameLoaderClientDispatchDidReachLayoutMilestone, makeUTF8CString(builder.toString()));
 #endif
 
     // Send this after DidFirstLayout-specific calls since some clients expect to get those messages first.
@@ -928,7 +1055,7 @@ void WebLocalFrameLoaderClient::dispatchDidLayout()
 
     webPage->recomputeShortCircuitHorizontalWheelEventsState();
 
-#if PLATFORM(IOS_FAMILY)
+#if PLATFORM(COCOA)
     webPage->updateSelectionAppearance();
 #endif
 
@@ -983,7 +1110,15 @@ void WebLocalFrameLoaderClient::dispatchDecidePolicyForResponse(const ResourceRe
         return;
     }
 
-    if ((!m_frame->isMainFrame() || m_frame->isSafeBrowsingCheckOngoing() == SafeBrowsingCheckOngoing::No) && webPage->shouldSkipDecidePolicyForResponse(response)) {
+    RefPtr policyDocumentLoader = m_localFrame->loader().provisionalDocumentLoader();
+
+    // Without an assignment from the UI process, only this decision assigns the document's agent cluster. It also
+    // assigns one to a sandboxed document, whose origin isn't its URL's.
+    // FIXME: Once the UI process assigns agent clusters to opaque origins, they will need this decision too.
+    CheckedPtr contentSecurityPolicy = policyDocumentLoader ? policyDocumentLoader->contentSecurityPolicy() : nullptr;
+    bool isOriginSandboxed = m_localFrame->sandboxFlagsFromSandboxAttributeNotCSP().contains(SandboxFlag::Origin) || (contentSecurityPolicy && contentSecurityPolicy->sandboxFlags().contains(SandboxFlag::Origin));
+    bool needsAgentClusterAssignment = isOriginSandboxed || (!(policyDocumentLoader && policyDocumentLoader->agentClusterAssignment().identifier) && !SecurityOrigin::create(response.url())->isOpaque());
+    if (!needsAgentClusterAssignment && (!m_frame->isMainFrame() || m_frame->isSafeBrowsingCheckOngoing() == SafeBrowsingCheckOngoing::No) && webPage->shouldSkipDecidePolicyForResponse(response)) {
         WebLocalFrameLoaderClient_RELEASE_LOG(Network, "dispatchDecidePolicyForResponse: continuing because injected bundle says so");
         function(PolicyAction::Use);
         return;
@@ -991,16 +1126,12 @@ void WebLocalFrameLoaderClient::dispatchDecidePolicyForResponse(const ResourceRe
 
     bool canShowResponse = webPage->canShowResponse(response);
 
-    RefPtr policyDocumentLoader = m_localFrame->loader().provisionalDocumentLoader();
     auto navigationID = policyDocumentLoader ? policyDocumentLoader->navigationID() : std::nullopt;
 
     Ref frame = m_frame;
-    uint64_t listenerID = frame->setUpPolicyListener(WTF::move(function), WebFrame::ForNavigationAction::No);
+    auto listenerID = frame->setUpPolicyListener(WTF::move(function), WebFrame::ForNavigationAction::No, WebFrame::PolicyCheckKind::Navigation);
 
-    bool isShowingInitialAboutBlank = m_localFrame->loader().stateMachine().isDisplayingInitialEmptyDocument();
-    auto activeDocumentCOOPValue = m_localFrame->document() ? protect(m_localFrame->document())->crossOriginOpenerPolicy().value : CrossOriginOpenerPolicyValue::SameOrigin;
-
-    webPage->sendWithAsyncReply(Messages::WebPageProxy::DecidePolicyForResponse(frame->info(), navigationID, response, request, canShowResponse, downloadAttribute, isShowingInitialAboutBlank, activeDocumentCOOPValue), [frame, listenerID] (PolicyDecision&& policyDecision) {
+    webPage->sendWithAsyncReply(Messages::WebPageProxy::DecidePolicyForResponse(frame->info(), navigationID, response, request, canShowResponse, downloadAttribute), [frame, listenerID](PolicyDecision&& policyDecision) {
         frame->didReceivePolicyDecision(listenerID, WTF::move(policyDecision));
     });
 }
@@ -1013,10 +1144,18 @@ void WebLocalFrameLoaderClient::dispatchDecidePolicyForNewWindowAction(const Nav
         return;
     }
 
-    uint64_t listenerID = m_frame->setUpPolicyListener(WTF::move(function), WebFrame::ForNavigationAction::No);
-
     Ref localFrame = m_localFrame.get();
+
+    // The check is only this frame's to answer while the document that asked for the window is still in it.
+    Markable<WebCore::ScriptExecutionContextIdentifier> initiatingDocument;
+    if (auto* document = localFrame->document())
+        initiatingDocument = document->identifier();
+    auto listenerID = m_frame->setUpPolicyListener(WTF::move(function), WebFrame::ForNavigationAction::No, WebFrame::PolicyCheckKind::NewWindow, initiatingDocument);
+
     auto& mouseEventData = navigationAction.mouseEventData();
+#if PLATFORM(MAC) || HAVE(UIKIT_WITH_MOUSE_SUPPORT)
+    auto hitTestJSHandleInfo = jsHandleInfoForHitTestResult(hitTestResult);
+#endif
     NavigationActionData navigationActionData {
         navigationAction.type(),
         modifiersForNavigationAction(navigationAction),
@@ -1027,7 +1166,7 @@ void WebLocalFrameLoaderClient::dispatchDecidePolicyForNewWindowAction(const Nav
         webPage->canHandleRequest(request),
         navigationAction.shouldOpenExternalURLsPolicy(),
         navigationAction.downloadAttribute(),
-        mouseEventData ? mouseEventData->locationInRootViewCoordinates : FloatPoint(),
+        mouseEventData ? mouseEventData->locationInMainFrameViewCoordinates : FloatPoint(),
         { }, /* redirectResponse */
         false, /* isRequestFromClientOrUserInput */
         false, /* hasOpenedFrames */
@@ -1037,10 +1176,13 @@ void WebLocalFrameLoaderClient::dispatchDecidePolicyForNewWindowAction(const Nav
         navigationAction.isInitialFrameSrcLoad(),
         navigationAction.isContentRuleListRedirect(),
         { }, /* openedMainFrameName */
+        { }, /* openedByScriptDomain */
         std::nullopt, /* targetBackForwardItemIdentifier */
         std::nullopt, /* sourceBackForwardItemIdentifier */
         WebCore::LockHistory::No,
         WebCore::LockBackForwardList::No,
+        WebCore::NavigationHistoryBehavior::Auto,
+        WebCore::ReplaceIfNotCompletelyLoaded::No,
         { }, /* clientRedirectSourceForHistory */
         localFrame->effectiveSandboxFlags(),
         localFrame->effectiveReferrerPolicy(),
@@ -1049,7 +1191,8 @@ void WebLocalFrameLoaderClient::dispatchDecidePolicyForNewWindowAction(const Nav
         { }, /* advancedPrivacyProtections */
         { }, /* originatorAdvancedPrivacyProtections */
 #if PLATFORM(MAC) || HAVE(UIKIT_WITH_MOUSE_SUPPORT)
-        hitTestResult ? std::optional(WebKit::WebHitTestResultData(WTF::move(*hitTestResult), false)) : std::nullopt,
+        hitTestResult ? std::optional(WebKit::makeWebHitTestResultData(WTF::move(*hitTestResult), false)) : std::nullopt,
+        WTF::move(hitTestJSHandleInfo),
 #endif
         m_frame->info(),
         std::nullopt, /* originatingPageID */
@@ -1059,6 +1202,7 @@ void WebLocalFrameLoaderClient::dispatchDecidePolicyForNewWindowAction(const Nav
         request,
         request.url().isValid() ? String() : request.url().string(), /* invalidURLString */
         std::nullopt, /* requester */
+        { }, /* pendingNavigateEventID */
     };
 
     webPage->sendWithAsyncReply(Messages::WebPageProxy::DecidePolicyForNewWindowAction(navigationActionData, frameName), [frame = m_frame, listenerID] (PolicyDecision&& policyDecision) {
@@ -1068,11 +1212,11 @@ void WebLocalFrameLoaderClient::dispatchDecidePolicyForNewWindowAction(const Nav
 
 void WebLocalFrameLoaderClient::applyWebsitePolicies(WebsitePoliciesData&& websitePolicies)
 {
-    RefPtr documentLoader = m_localFrame->loader().loaderForWebsitePolicies();
+    RefPtr documentLoader = protect(m_localFrame->loader())->loaderForWebsitePolicies();
     if (!documentLoader)
         return;
 
-    WebsitePoliciesData::applyToDocumentLoader(WTF::move(websitePolicies), *documentLoader);
+    applyWebsitePoliciesToDocumentLoader(WTF::move(websitePolicies), *documentLoader);
 }
 
 WebCore::AllowsContentJavaScript WebLocalFrameLoaderClient::allowsContentJavaScriptFromMostRecentNavigation() const
@@ -1115,24 +1259,34 @@ void WebLocalFrameLoaderClient::setPrinting(bool printing, FloatSize pageSize, F
     WebFrameLoaderClient::setPrinting(printing, pageSize, originalPageSize, maximumShrinkRatio, adjustViewSize);
 }
 
-void WebLocalFrameLoaderClient::broadcastAllFrameTreeSyncDataToOtherProcesses(FrameTreeSyncData& data)
+void WebLocalFrameLoaderClient::broadcastFrameTreeSyncDataToOtherProcesses(FrameTreeSyncSerializationData&& data)
 {
-    WebFrameLoaderClient::broadcastAllFrameTreeSyncDataToOtherProcesses(data);
+    WebFrameLoaderClient::broadcastFrameTreeSyncDataToOtherProcesses(WTF::move(data));
 }
 
-void WebLocalFrameLoaderClient::broadcastFrameTreeSyncDataToOtherProcesses(const FrameTreeSyncSerializationData& data)
+void WebLocalFrameLoaderClient::didNotifyUserActivation(MonotonicTime activationTime, std::optional<WebCore::UserGestureTokenIdentifier> forcedActivationToken)
 {
-    WebFrameLoaderClient::broadcastFrameTreeSyncDataToOtherProcesses(data);
-}
-
-void WebLocalFrameLoaderClient::didNotifyUserActivation(MonotonicTime activationTime)
-{
-    WebFrameLoaderClient::didNotifyUserActivation(activationTime);
+    WebFrameLoaderClient::didNotifyUserActivation(activationTime, forcedActivationToken);
 }
 
 void WebLocalFrameLoaderClient::didConsumeUserActivation()
 {
     WebFrameLoaderClient::didConsumeUserActivation();
+}
+
+void WebLocalFrameLoaderClient::didConsumeHistoryActionUserActivation()
+{
+    WebFrameLoaderClient::didConsumeHistoryActionUserActivation();
+}
+
+void WebLocalFrameLoaderClient::didRevokeForcedUserActivation(WebCore::UserGestureTokenIdentifier forcedActivationToken)
+{
+    WebFrameLoaderClient::didRevokeForcedUserActivation(forcedActivationToken);
+}
+
+void WebLocalFrameLoaderClient::didHandleFirstUserGesture(MonotonicTime gestureTime)
+{
+    WebFrameLoaderClient::didHandleFirstUserGesture(gestureTime);
 }
 
 void WebLocalFrameLoaderClient::cancelPolicyCheck()
@@ -1209,7 +1363,7 @@ void WebLocalFrameLoaderClient::dispatchBackForwardItemLoading(const URL& url, c
         return;
     }
 
-    auto frameLoadRequest = loader->createFrameLoadRequest(URL { url });
+    auto frameLoadRequest = loader->createFrameLoadRequest(URL { url }, referer);
     frameLoadRequest.setTargetBackForwardItemIdentifier(item->itemID());
     childClient->dispatchDecidePolicyForBackForwardNavigationAction(WTF::move(frameLoadRequest), referer, loader->loadType());
 }
@@ -1217,7 +1371,7 @@ void WebLocalFrameLoaderClient::dispatchBackForwardItemLoading(const URL& url, c
 void WebLocalFrameLoaderClient::dispatchDecidePolicyForBackForwardNavigationAction(WebCore::FrameLoadRequest&& frameLoadRequest, const String& referer, WebCore::FrameLoadType loadType)
 {
     Ref localFrame = m_localFrame.get();
-    localFrame->loader().setPendingAsyncBackForwardNavigation();
+    localFrame->loader().setWaitingForDelegatedBackForwardLoad();
 
     NavigationAction navigationAction { frameLoadRequest, NavigationType::BackForward, nullptr };
 
@@ -1247,30 +1401,20 @@ void WebLocalFrameLoaderClient::dispatchDecidePolicyForBackForwardNavigationActi
                 return;
 
             if (action == PolicyAction::Ignore) {
-                // The async back/forward navigation won't proceed; clear the wait state
-                // so the parent can run checkCompleted() without being blocked by this child.
-                localFrame->loader().clearAsyncBackForwardNavigationState();
+                localFrame->loader().clearWaitingForDelegatedBackForwardLoad();
                 return;
             }
 
             RefPtr historyItem = localFrame->loader().requestedHistoryItem();
             if (!historyItem) {
-                // Fallback: FrameState not found, use normal load path
                 RELEASE_LOG(Loading, "dispatchDecidePolicyForBackForwardNavigationAction: FrameState not found, using fallback normal load path");
-                localFrame->loader().cancelPendingAsyncBackForwardNavigation();
+                // Deliberately keep the wait state set: the fallback load clears it in didBeginDocument().
                 if (RefPtr parent = dynamicDowncast<LocalFrame>(localFrame->tree().parent()))
                     parent->loader().continueLoadURLIntoChildFrame(URL { url }, referer, *localFrame);
                 return;
             }
 
-            if (localFrame->loader().asyncBackForwardNavigationWasCancelled()) {
-                localFrame->loader().clearAsyncBackForwardNavigationState();
-                return;
-            }
-
-            // Keep the async-wait state set across the load: the freshly created child still
-            // reports isComplete() until its document begins, so clearing it here would let the
-            // parent fire its load event early. didBeginDocument() clears it once loading starts.
+            // Deliberately keep the wait state set across the load: didBeginDocument() clears it.
             localFrame->loader().loadRequestedHistoryItem(loadType, PolicyAlreadyDecided::Yes);
         }
     );
@@ -1486,13 +1630,15 @@ void WebLocalFrameLoaderClient::dispatchGoToBackForwardItemAtIndex(int steps)
     webPage->send(Messages::WebPageProxy::GoToBackForwardItemAtIndex(steps));
 }
 
-void WebLocalFrameLoaderClient::dispatchEnqueueHistoryTraversalDelta(int delta)
+void WebLocalFrameLoaderClient::dispatchEnqueueHistoryTraversalToItem(BackForwardFrameItemIdentifier frameItemID, CompletionHandler<void(bool)>&& completionHandler)
 {
     RefPtr webPage = m_frame->page();
-    if (!webPage)
+    if (!webPage) {
+        completionHandler(false);
         return;
+    }
 
-    webPage->send(Messages::WebPageProxy::EnqueueHistoryTraversalDelta(delta));
+    webPage->sendWithAsyncReply(Messages::WebPageProxy::EnqueueHistoryTraversalToItem(frameItemID), WTF::move(completionHandler));
 }
 
 bool WebLocalFrameLoaderClient::shouldFallBack(const ResourceError& error) const
@@ -1544,16 +1690,15 @@ void WebLocalFrameLoaderClient::loadStorageAccessQuirksIfNeeded()
         return;
 
     RefPtr document = m_localFrame->document();
-    URL documentURLWithoutFragmentOrQueries { document->url().viewWithoutQueryOrFragmentIdentifier().toStringWithoutCopying() };
+    URL documentURLWithoutFragmentOrQueries { document->url().viewWithoutQueryOrFragmentIdentifier().toStringWithoutCopying().releaseImpl() };
     if (!WebProcess::singleton().haveStorageAccessQuirksForDomain(RegistrableDomain { documentURLWithoutFragmentOrQueries }))
         return;
 
-    WebProcess::singleton().ensureNetworkProcessConnection().connection().sendWithAsyncReply(Messages::NetworkConnectionToWebProcess::StorageAccessQuirkForTopFrameDomain(documentURLWithoutFragmentOrQueries), [weakDocument = WeakPtr { *document }](Vector<RegistrableDomain>&& domains) {
+    protect(WebProcess::singleton().ensureNetworkProcessConnection().connection())->sendWithAsyncReply(Messages::NetworkConnectionToWebProcess::StorageAccessQuirkForTopFrameDomain(documentURLWithoutFragmentOrQueries), [weakDocument = WeakPtr { *document }](Vector<RegistrableDomain>&& domains) {
         if (!domains.size())
             return;
-        if (!weakDocument)
-            return;
-        weakDocument->quirks().setSubFrameDomainsForStorageAccessQuirk(WTF::move(domains));
+        if (RefPtr document = weakDocument)
+            document->quirks().setSubFrameDomainsForStorageAccessQuirk(WTF::move(domains));
     });
 }
 
@@ -1596,9 +1741,16 @@ void WebLocalFrameLoaderClient::restoreViewState()
     double scaleFactor = m_localFrame->loader().history().currentItem()->pageScaleFactor();
 
     // A scale factor of 0 means the history item has the default scale factor, thus we do not need to update it.
+    // Session state supplied by the client can also hold values the UI process would reject.
     RefPtr page = m_frame->page();
-    if (page && scaleFactor)
-        page->send(Messages::WebPageProxy::DidSetPageScaleFactor(scaleFactor));
+    if (page && isValidScaleFactor(scaleFactor)) {
+        RefPtr corePage = page->corePage();
+        RefPtr view = m_localFrame->view();
+        if (m_frame->isMainFrame() && corePage && corePage->delegatesScaling() && view && !view->wasScrolledByUser() && scaleFactor != page->pageScaleFactor())
+            page->scalePage(scaleFactor, view->scrollPosition());
+        else
+            page->send(Messages::WebPageProxy::DidSetPageScaleFactor(scaleFactor));
+    }
 
     // FIXME: This should not be necessary. WebCore should be correctly invalidating
     // the view on restores from the back/forward cache.
@@ -1640,7 +1792,8 @@ Ref<DocumentLoader> WebLocalFrameLoaderClient::createDocumentLoader(ResourceRequ
 
 void WebLocalFrameLoaderClient::updateCachedDocumentLoader(WebCore::DocumentLoader& loader)
 {
-    m_frame->page()->updateCachedDocumentLoader(loader, m_localFrame);
+    if (RefPtr page = m_frame->page())
+        page->updateCachedDocumentLoader(loader, protect(m_localFrame));
 }
 
 void WebLocalFrameLoaderClient::setTitle(const StringWithDirection& title, const URL& url)
@@ -1680,6 +1833,14 @@ String WebLocalFrameLoaderClient::overrideContentSecurityPolicy() const
 
 void WebLocalFrameLoaderClient::savePlatformDataToCachedFrame(CachedFrame*)
 {
+#if ENABLE(WK_WEB_EXTENSIONS) && PLATFORM(COCOA)
+    RefPtr webPage = m_frame->page();
+    if (!webPage)
+        return;
+
+    if (RefPtr extensionControllerProxy = webPage->webExtensionControllerProxy())
+        extensionControllerProxy->willCacheFrame(*webPage, m_frame);
+#endif
 }
 
 void WebLocalFrameLoaderClient::transitionToCommittedFromCachedFrame(CachedFrame*)
@@ -1720,7 +1881,8 @@ void WebLocalFrameLoaderClient::transitionToCommittedForNewPage(InitializingIfra
     bool horizontalLock = shouldHideScrollbars || webPage->alwaysShowsHorizontalScroller();
     bool verticalLock = shouldHideScrollbars || webPage->alwaysShowsVerticalScroller();
 
-    auto size = m_frame->isRootFrame() && !isMainFrame && oldView ? oldView->size() : webPage->size();
+    // m_frame->coreFrame() is still the RemoteFrame being replaced until commitProvisionalFrame(), so ask the frame being committed.
+    auto size = localFrame->isRootFrame() && !isMainFrame && oldView ? oldView->size() : webPage->size();
     localFrame->createView(size, webPage->backgroundColor(), webPage->fixedLayoutSize(), shouldUseFixedLayout,
         horizontalScrollbarMode, horizontalLock, verticalScrollbarMode, verticalLock);
 
@@ -1757,11 +1919,19 @@ void WebLocalFrameLoaderClient::transitionToCommittedForNewPage(InitializingIfra
     view->setProhibitsScrolling(shouldDisableScrolling);
 #if PLATFORM(COCOA)
     RefPtr drawingArea = webPage->drawingArea();
-    view->setViewExposedRect(drawingArea->viewExposedRect());
+    view->setViewExposedRect(drawingArea->viewExposedRect().transform(inViewSpace<FloatRect>));
     if (isMainFrame)
         view->setDelegatedScrollingMode(drawingArea->delegatedScrollingMode());
 
-    webPage->corePage()->setDelegatesScaling(drawingArea->usesDelegatedPageScaling());
+    RefPtr corePage = webPage->corePage();
+    corePage->setDelegatesScaling(drawingArea->usesDelegatedPageScaling());
+
+#if PLATFORM(MAC)
+    // Give the tiled backing a zoomed-out grid to fall back on. With a zero zoomedOutPageScaleFactor it drops the
+    // old grid as soon as the scale changes, and a frame can present with no tiles.
+    if (isMainFrame && drawingArea->usesDelegatedPageScaling())
+        corePage->setZoomedOutPageScaleFactor(webPage->minimumPageScaleFactorForUIProcessScale());
+#endif
 #endif
 
     if (webPage->scrollPinningBehavior() != ScrollPinningBehavior::DoNotPin)
@@ -1774,6 +1944,18 @@ void WebLocalFrameLoaderClient::transitionToCommittedForNewPage(InitializingIfra
 void WebLocalFrameLoaderClient::didRestoreFromBackForwardCache()
 {
     m_frameCameFromBackForwardCache = true;
+
+    RefPtr webPage = m_frame->page();
+    if (!webPage)
+        return;
+
+    // Schedule a full editor state update in case the secure input state needs to be updated.
+    webPage->scheduleFullEditorStateUpdate();
+
+#if ENABLE(VIDEO_PRESENTATION_MODE)
+    if (m_frame->isRootFrame())
+        protect(webPage->playbackSessionManager())->didRestoreFromBackForwardCache();
+#endif
 }
 
 void WebLocalFrameLoaderClient::didCacheBackForwardItem(BackForwardItemIdentifier itemID, BackForwardFrameItemIdentifier frameItemID)
@@ -1789,7 +1971,7 @@ void WebLocalFrameLoaderClient::didCacheBackForwardItem(BackForwardItemIdentifie
         // UIProcess rejected the cache: roll back the WebProcess-side entry
         // we just inserted. Skip the eviction notification because the
         // UIProcess never registered an entry to remove.
-        RELEASE_LOG_ERROR(ProcessSwapping, "didCacheBackForwardItem: UIProcess rejected itemID %" PUBLIC_LOG_STRING ", evicting frameItemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data(), frameItemID.toString().utf8().data());
+        RELEASE_LOG_ERROR(ProcessSwapping, "didCacheBackForwardItem: UIProcess rejected itemID %" PUBLIC_LOG_STRING ", evicting frameItemID %" PUBLIC_LOG_STRING, itemID.toString(), frameItemID.toString());
         BackForwardCache::singleton().remove(frameItemID, BackForwardCache::ShouldNotifyClient::No);
     });
 }
@@ -1830,6 +2012,11 @@ RefPtr<LocalFrame> WebLocalFrameLoaderClient::createFrame(const AtomString& name
     RefPtr coreSubframe = subframe->coreLocalFrame();
     if (!coreSubframe)
         return nullptr;
+
+#if ENABLE(WEBDRIVER_BIDI)
+    if (RefPtr automationSession = WebProcess::singleton().automationSessionProxy(); automationSession && coreSubframe->loader().stateMachine().isDisplayingInitialEmptyDocument())
+        automationSession->runPreloadScriptsForFrame(subframe);
+#endif
 
     // The creation of the frame may have run arbitrary JavaScript that removed it from the page already.
     if (!coreSubframe->page())
@@ -1958,6 +2145,12 @@ void WebLocalFrameLoaderClient::dispatchGlobalObjectAvailable(DOMWrapperWorld& w
 #endif
 
     webPage->injectedBundleLoaderClient().globalObjectIsAvailableForFrame(*webPage, m_frame, world);
+
+#if ENABLE(WEBDRIVER_BIDI)
+    // This callback also runs when the new document has no JavaScript window proxy yet.
+    if (RefPtr automationSession = WebProcess::singleton().automationSessionProxy(); automationSession && world.isNormal())
+        automationSession->runPreloadScriptsForFrame(m_frame);
+#endif
 }
 
 void WebLocalFrameLoaderClient::dispatchServiceWorkerGlobalObjectAvailable(DOMWrapperWorld& world)
@@ -2038,7 +2231,7 @@ bool WebLocalFrameLoaderClient::shouldForceUniversalAccessFromLocalURL(const URL
 Ref<FrameNetworkingContext> WebLocalFrameLoaderClient::createNetworkingContext()
 {
     ASSERT(!hasProcessPrivilege(ProcessPrivilege::CanAccessRawCookies));
-    return WebFrameNetworkingContext::create(m_frame.ptr());
+    return WebFrameNetworkingContext::create(protect(m_localFrame).ptr());
 }
 
 #if ENABLE(CONTENT_FILTERING)
@@ -2046,7 +2239,7 @@ Ref<FrameNetworkingContext> WebLocalFrameLoaderClient::createNetworkingContext()
 void WebLocalFrameLoaderClient::contentFilterDidBlockLoad(WebCore::ContentFilterUnblockHandler&& unblockHandler)
 {
     if (!unblockHandler.needsUIProcess()) {
-        m_localFrame->loader().policyChecker().setContentFilterUnblockHandler(WTF::move(unblockHandler));
+        protect(m_localFrame->loader().policyChecker())->setContentFilterUnblockHandler(WTF::move(unblockHandler));
         return;
     }
 
@@ -2061,7 +2254,7 @@ void WebLocalFrameLoaderClient::prefetchDNS(const String& hostname)
     WebProcess::singleton().prefetchDNS(hostname);
 }
 
-void WebLocalFrameLoaderClient::sendH2Ping(const URL& url, CompletionHandler<void(Expected<Seconds, ResourceError>&&)>&& completionHandler)
+void WebLocalFrameLoaderClient::sendH2Ping(const URL& url, CompletionHandler<void(std::expected<Seconds, ResourceError>&&)>&& completionHandler)
 {
     RefPtr webPage = m_frame->page();
     if (!webPage)
@@ -2071,7 +2264,7 @@ void WebLocalFrameLoaderClient::sendH2Ping(const URL& url, CompletionHandler<voi
 #if ENABLE(APP_BOUND_DOMAINS)
     isNavigatingToAppBoundDomain = m_frame->isTopFrameNavigatingToAppBoundDomain();
 #endif
-    WebProcess::singleton().ensureNetworkProcessConnection().connection().sendWithAsyncReply(Messages::NetworkConnectionToWebProcess::SendH2Ping(url, webPage->webPageProxyIdentifier(), webPage->identifier(), m_frame->frameID(), isNavigatingToAppBoundDomain, m_frame->advancedPrivacyProtections()), WTF::move(completionHandler));
+    protect(WebProcess::singleton().ensureNetworkProcessConnection().connection())->sendWithAsyncReply(Messages::NetworkConnectionToWebProcess::SendH2Ping(url, webPage->webPageProxyIdentifier(), webPage->identifier(), m_frame->frameID(), isNavigatingToAppBoundDomain, m_frame->advancedPrivacyProtections()), WTF::move(completionHandler));
 }
 
 void WebLocalFrameLoaderClient::didRestoreScrollPosition()
@@ -2089,11 +2282,10 @@ void WebLocalFrameLoaderClient::getLoadDecisionForIcons(const Vector<std::pair<W
     if (!webPage)
         return;
 
-    HashMap<CallbackID, WebCore::LinkIcon> callbackIdIconMap;
-    for (auto& icon : icons)
-        callbackIdIconMap.add(CallbackID::fromInteger(icon.second), icon.first);
-
-    webPage->send(Messages::WebPageProxy::GetLoadDecisionForIcons(WTF::move(callbackIdIconMap)));
+    // Keep LinkIconCollector's order, most appropriate first.
+    webPage->send(Messages::WebPageProxy::GetLoadDecisionForIcons(WTF::map(icons, [](auto& icon) -> std::pair<CallbackID, WebCore::LinkIcon> {
+        return { CallbackID::fromInteger(icon.second), icon.first };
+    })));
 }
 
 void WebLocalFrameLoaderClient::didFinishServiceWorkerPageRegistration(bool success)
@@ -2147,6 +2339,12 @@ void WebLocalFrameLoaderClient::dispatchLoadEventToOwnerElementInAnotherProcess(
         page->send(Messages::WebPageProxy::DispatchLoadEventToFrameOwnerElement(m_frame->frameID()));
 }
 
+void WebLocalFrameLoaderClient::renderFallbackContentInOwnerElementInAnotherProcess()
+{
+    if (RefPtr page = m_frame->page())
+        page->send(Messages::WebPageProxy::RenderFallbackContentInFrameOwnerElement(m_frame->frameID()));
+}
+
 void WebLocalFrameLoaderClient::frameNameChanged(const String& frameName)
 {
     if (!siteIsolationEnabled())
@@ -2175,6 +2373,11 @@ RefPtr<WebCore::Frame> WebLocalFrameLoaderClient::provisionalParentFrame() const
     return nullptr;
 }
 
+bool WebLocalFrameLoaderClient::isProvisionalFrame() const
+{
+    return webFrame().provisionalFrame() == m_localFrame.ptr();
+}
+
 #if ENABLE(CONTENT_EXTENSIONS)
 
 void WebLocalFrameLoaderClient::didExceedNetworkUsageThreshold()
@@ -2191,7 +2394,7 @@ void WebLocalFrameLoaderClient::didExceedNetworkUsageThreshold()
     if (url.isEmpty())
         return;
 
-    WebLocalFrameLoaderClient_RELEASE_LOG(ResourceMonitoring, "didExceedNetworkUsageThreshold host=%" SENSITIVE_LOG_STRING, url.host().utf8().data());
+    WebLocalFrameLoaderClient_RELEASE_LOG(ResourceMonitoring, "didExceedNetworkUsageThreshold host=%" SENSITIVE_LOG_STRING, url.host());
 
     auto action = [weakFrame = WeakPtr { m_frame->coreLocalFrame() }](bool wasGranted) {
         RefPtr frame = weakFrame.get();
@@ -2203,7 +2406,13 @@ void WebLocalFrameLoaderClient::didExceedNetworkUsageThreshold()
             frame->reportResourceMonitoringWarning();
     };
 
-    WebProcess::singleton().ensureNetworkProcessConnection().connection().sendWithAsyncReply(Messages::NetworkConnectionToWebProcess::ShouldOffloadIFrameForHost(url.host().toStringWithoutCopying()), WTF::move(action), 0);
+    protect(WebProcess::singleton().ensureNetworkProcessConnection().connection())->sendWithAsyncReply(Messages::NetworkConnectionToWebProcess::ShouldOffloadIFrameForHost(url.host().toStringWithoutCopying()), WTF::move(action), 0);
+}
+
+void WebLocalFrameLoaderClient::addNetworkUsageToParentFrameResourceMonitor(size_t bytes)
+{
+    if (RefPtr webPage = m_frame->page())
+        webPage->send(Messages::WebPageProxy::AddNetworkUsageToParentFrameResourceMonitor(m_frame->frameID(), bytes));
 }
 
 #endif
@@ -2219,8 +2428,8 @@ void WebLocalFrameLoaderClient::applyMonitorUnloadToOwnerFrame(WebCore::IFrameUn
 void WebLocalFrameLoaderClient::removeStorageAccess()
 {
     if (m_frameSpecificStorageAccessIdentifier) {
-        WebProcess::singleton().ensureNetworkProcessConnection().connection().send(Messages::NetworkConnectionToWebProcess::RemoveStorageAccessForFrame(
-            m_frameSpecificStorageAccessIdentifier->frameID, m_frameSpecificStorageAccessIdentifier->pageID), 0);
+        protect(WebProcess::singleton().ensureNetworkProcessConnection().connection())->send(Messages::NetworkConnectionToWebProcess::RemoveStorageAccessForFrame(
+            m_frameSpecificStorageAccessIdentifier->frameID, m_frameSpecificStorageAccessIdentifier->webPageProxyID), 0);
         m_frameSpecificStorageAccessIdentifier = std::nullopt;
     }
 }

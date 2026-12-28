@@ -38,6 +38,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 #include <wtf/CheckedArithmetic.h>
 #include <wtf/SharedTask.h>
 #include <wtf/StdLibExtras.h>
+#include <wtf/SwiftBridging.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/ThreadSafeRefCounted.h>
 #include <wtf/WeakPtr.h>
@@ -50,6 +51,12 @@ class ArrayBufferView;
 class JSArrayBuffer;
 
 using ArrayBufferDestructorFunction = RefPtr<SharedTask<void(void*)>>;
+
+#if defined(__swift__)
+// FIXME: rdar://190236443 Swift only generates a Span overload of ArrayBuffer::createFromSpan()
+// if its return type is spelled without template arguments. Remove this alias once that's fixed.
+using RefArrayBuffer = Ref<ArrayBuffer>;
+#endif
 
 class SharedArrayBufferContents final : public ThreadSafeRefCounted<SharedArrayBufferContents> {
 public:
@@ -81,8 +88,14 @@ public:
 
     Mode mode() const { return m_mode; }
 
-    Expected<int64_t, GrowFailReason> grow(VM&, size_t newByteLength, bool requirePageMultiple);
-    Expected<int64_t, GrowFailReason> grow(const AbstractLocker&, VM&, size_t newByteLength, bool requirePageMultiple);
+    std::expected<int64_t, GrowFailReason> grow(VM&, size_t newByteLength, bool requirePageMultiple);
+
+    // One attempt, which cannot collect because it takes no VM. Reports what the caller owes the heap
+    // once it has released the memory handle's lock: asking for a collection of either kind can run
+    // finalizers on the calling thread, so neither may be asked for while that lock is held. On
+    // SyncTryToReclaimMemory the caller must recompute the whole attempt, since the size it was working
+    // from can move while unlocked.
+    std::expected<int64_t, GrowFailReason> tryGrow(const AbstractLocker&, size_t newByteLength, bool requirePageMultiple, BufferMemoryResult::Kind&);
 
     void updateSize(size_t sizeInBytes, std::memory_order order = std::memory_order_seq_cst)
     {
@@ -103,6 +116,7 @@ private:
         , m_hasMaxByteLength(!!maxByteLength)
         , m_mode(mode)
     {
+        RELEASE_ASSERT(m_maxByteLength <= MAX_ARRAY_BUFFER_SIZE);
 #if ASSERT_ENABLED
         if (m_hasMaxByteLength)
             ASSERT(m_memoryHandle);
@@ -144,13 +158,16 @@ public:
 
     ~ArrayBufferContents()
     {
-        if (RefPtr destructor = m_destructor) {
+        if (m_usesPrimitiveGigacageDestructor) {
+            ASSERT(!m_destructor);
+            Gigacage::free(Gigacage::Primitive, m_data.getUnsafe());
+        } else if (RefPtr destructor = m_destructor) {
             // FIXME: We shouldn't use getUnsafe here: https://bugs.webkit.org/show_bug.cgi?id=197698
             destructor->run(m_data.getUnsafe());
         }
     }
     
-    explicit operator bool() { return !!m_data; }
+    explicit operator bool() const { return !!m_data; }
     
     void* data() const LIFETIME_BOUND { return m_data.getMayBeNull(); }
     void* dataWithoutPACValidation() const LIFETIME_BOUND { return m_data.getUnsafe(); }
@@ -189,6 +206,7 @@ public:
         swap(m_sizeInBytes, other.m_sizeInBytes);
         swap(m_maxByteLength, other.m_maxByteLength);
         swap(m_hasMaxByteLength, other.m_hasMaxByteLength);
+        swap(m_usesPrimitiveGigacageDestructor, other.m_usesPrimitiveGigacageDestructor);
     }
 
     ArrayBufferContents detach()
@@ -198,9 +216,12 @@ public:
         return contents;
     }
 
-    JS_EXPORT_PRIVATE void shareWith(ArrayBufferContents&);
+    JS_EXPORT_PRIVATE void shareWith(ArrayBufferContents&) const;
 
 private:
+    enum class PrimitiveGigacageTag : uint8_t { Tag };
+    ArrayBufferContents(void* data, size_t sizeInBytes, PrimitiveGigacageTag);
+
     void reset()
     {
         m_data = nullptr;
@@ -210,6 +231,7 @@ private:
         m_sizeInBytes = 0;
         m_maxByteLength = 0;
         m_hasMaxByteLength = false;
+        m_usesPrimitiveGigacageDestructor = false;
     }
 
     friend class ArrayBuffer;
@@ -232,13 +254,36 @@ private:
     size_t m_sizeInBytes { 0 };
     size_t m_maxByteLength { 0 };
     bool m_hasMaxByteLength { false };
+    // Freed with Gigacage::free(Gigacage::Primitive) directly, so freeing does not touch the shared
+    // primitiveGigacageDestructor() refcount. Implies !m_destructor and !m_shared.
+    bool m_usesPrimitiveGigacageDestructor { false };
 };
 
 class ArrayBuffer final : public GCIncomingRefCounted<ArrayBuffer> {
 public:
+#if defined(__swift__) && !ENABLE(SWIFT_BASE_CLASS_ANNOTATIONS)
+    // FIXME: rdar://165684636 means we have to define these at this level of the
+    // type hierarchy.
+    void ref() const
+    {
+        GCIncomingRefCounted<ArrayBuffer>::ref();
+    }
+
+    void deref() const
+    {
+        GCIncomingRefCounted<ArrayBuffer>::deref();
+    }
+#endif
+
     JS_EXPORT_PRIVATE static Ref<ArrayBuffer> create(size_t numElements, unsigned elementByteSize);
     JS_EXPORT_PRIVATE static Ref<ArrayBuffer> create(ArrayBuffer&);
     JS_EXPORT_PRIVATE static Ref<ArrayBuffer> create(std::span<const uint8_t> = { });
+#if defined(__swift__)
+    // FIXME: Swift only generates a Span overload for a NOESCAPE std::span parameter, but PlayStation's compiler
+    // rejects NOESCAPE on a parameter that isn't a pointer, so this wrapper adds it for Swift alone. Once every
+    // compiler accepts it, mark create(std::span<const uint8_t>) NOESCAPE and remove this wrapper.
+    static RefArrayBuffer createFromSpan(NOESCAPE std::span<const uint8_t> span) { return create(span); }
+#endif
     JS_EXPORT_PRIVATE static Ref<ArrayBuffer> create(ArrayBufferContents&&);
     JS_EXPORT_PRIVATE static Ref<ArrayBuffer> createAdopted(std::span<const uint8_t>);
     JS_EXPORT_PRIVATE static Ref<ArrayBuffer> createFromBytes(std::span<const uint8_t> data, ArrayBufferDestructorFunction&&);
@@ -283,7 +328,7 @@ public:
     // WebAssembly.Memory, or is a SharedArrayBuffer.
     inline void pinAndLock();
 
-    void NODELETE makeWasmMemory();
+    NODELETE void makeWasmMemory();
     inline bool isWasmMemory();
     // When a resizable buffer is associated with a non-shared Wasm memory, this function is called by the memory's growthSuccessCallback.
     void refreshAfterWasmMemoryGrow();
@@ -298,13 +343,23 @@ public:
     static constexpr ptrdiff_t offsetOfSizeInBytes() { return OBJECT_OFFSETOF(ArrayBuffer, m_contents) + OBJECT_OFFSETOF(ArrayBufferContents, m_sizeInBytes); }
     static constexpr ptrdiff_t offsetOfData() { return OBJECT_OFFSETOF(ArrayBuffer, m_contents) + OBJECT_OFFSETOF(ArrayBufferContents, m_data); }
     static constexpr ptrdiff_t offsetOfShared() { return OBJECT_OFFSETOF(ArrayBuffer, m_contents) + OBJECT_OFFSETOF(ArrayBufferContents, m_shared); }
+    static constexpr ptrdiff_t offsetOfWrapper() { return OBJECT_OFFSETOF(ArrayBuffer, m_wrapper); }
 
     JS_EXPORT_PRIVATE ~ArrayBuffer();
 
     JS_EXPORT_PRIVATE static Ref<SharedTask<void(void*)>> primitiveGigacageDestructor();
 
-    Expected<int64_t, GrowFailReason> grow(VM&, size_t newByteLength);
-    Expected<int64_t, GrowFailReason> resize(VM&, size_t newByteLength);
+    bool canBeDeletedOnAnotherThread() const
+    {
+        if (m_detachingWatchpointSet.inflatedSetConcurrently())
+            return false;
+        if (m_contents.m_shared || m_contents.m_memoryHandle)
+            return false;
+        return !m_contents.m_destructor;
+    }
+
+    std::expected<int64_t, GrowFailReason> grow(VM&, size_t newByteLength);
+    std::expected<int64_t, GrowFailReason> resize(VM&, size_t newByteLength);
 
     std::span<uint8_t> mutableSpan() LIFETIME_BOUND { return { static_cast<uint8_t*>(data()), byteLength() }; }
     std::span<const uint8_t> span() const LIFETIME_BOUND { return { static_cast<const uint8_t*>(data()), byteLength() }; }
@@ -315,8 +370,8 @@ private:
     static Ref<ArrayBuffer> createInternal(ArrayBufferContents&&, const void*, size_t);
     static RefPtr<ArrayBuffer> tryCreate(size_t numElements, unsigned elementByteSize, std::optional<size_t> maxByteLength, ArrayBufferContents::InitializationPolicy);
     ArrayBuffer(ArrayBufferContents&&);
-    inline size_t NODELETE clampIndex(double index) const;
-    static inline size_t NODELETE clampValue(double x, size_t left, size_t right);
+    NODELETE inline size_t clampIndex(double index) const;
+    NODELETE static inline size_t clampValue(double x, size_t left, size_t right);
 
     void notifyDetaching(VM&);
 
@@ -328,7 +383,7 @@ private:
     static constexpr unsigned s_lockedFlag = INT32_MIN;
     Checked<unsigned> m_pinCount { 0 };
     bool m_isWasmMemory { false };
-};
+} DERIVED_CLASS_SWIFT_SHARED_REFERENCE(.ref, .deref);
 
 void* ArrayBuffer::data() LIFETIME_BOUND
 {

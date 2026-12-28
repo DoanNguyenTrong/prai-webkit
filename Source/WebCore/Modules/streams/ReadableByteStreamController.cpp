@@ -49,6 +49,7 @@
 #include <JavaScriptCore/JSCJSValue.h>
 #include <JavaScriptCore/JSGenericTypedArrayViewInlines.h>
 #include <JavaScriptCore/TypedArrayType.h>
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
@@ -372,7 +373,7 @@ ExceptionOr<void> ReadableByteStreamController::enqueue(JSDOMGlobalObject& globa
 
         invalidateByobRequest();
 
-        auto firstTransferredBufferOrException = transferArrayBuffer(vm, firstPendingPullInto.buffer.get());
+        auto firstTransferredBufferOrException = transferArrayBuffer(vm, protect(firstPendingPullInto.buffer).get());
         if (firstTransferredBufferOrException.hasException())
             return firstTransferredBufferOrException.releaseException();
         firstPendingPullInto.buffer = firstTransferredBufferOrException.releaseReturnValue();
@@ -400,7 +401,7 @@ ExceptionOr<void> ReadableByteStreamController::enqueue(JSDOMGlobalObject& globa
     } else if (RefPtr byobReader = stream->byobReader()) {
         enqueueChunkToQueue(transferredBufferOrException.releaseReturnValue(), byteOffset, byteLength);
         auto filledPullIntos = processPullIntoDescriptorsUsingQueue();
-        for (auto& pullInto : filledPullIntos)
+        for (auto& pullInto : borrow(filledPullIntos))
             commitPullIntoDescriptor(globalObject, pullInto);
     } else {
         ASSERT(!stream->isLocked());
@@ -462,7 +463,7 @@ void ReadableByteStreamController::enqueueDetachedPullIntoToQueue(JSDOMGlobalObj
     ASSERT(pullInto.readerType == ReaderType::None);
 
     if (pullInto.bytesFilled > 0)
-        enqueueClonedChunkToQueue(globalObject, pullInto.buffer.get(), pullInto.byteOffset, pullInto.bytesFilled);
+        enqueueClonedChunkToQueue(globalObject, protect(pullInto.buffer).get(), pullInto.byteOffset, pullInto.bytesFilled);
     shiftPendingPullInto();
 }
 
@@ -581,7 +582,7 @@ bool ReadableByteStreamController::fillPullIntoDescriptorFromQueue(PullIntoDescr
         auto& headOfQueue = m_queue.first();
         size_t bytesToCopy = std::min(totalBytesToCopyRemaining, headOfQueue.byteLength);
         size_t destStart = pullInto.byteOffset + pullInto.bytesFilled;
-        copyDataBlockBytes(pullInto.buffer.get(), destStart, headOfQueue.buffer.get(), headOfQueue.byteOffset, bytesToCopy);
+        copyDataBlockBytes(protect(pullInto.buffer).get(), destStart, protect(headOfQueue.buffer).get(), headOfQueue.byteOffset, bytesToCopy);
         if (headOfQueue.byteLength == bytesToCopy)
             m_queue.takeFirst();
         else {
@@ -631,7 +632,7 @@ RefPtr<JSC::ArrayBufferView> ReadableByteStreamController::convertPullIntoDescri
     ASSERT(bytesFilled <= pullInto.byteLength);
     ASSERT(!(bytesFilled % elementSize));
 
-    auto buffer = transferArrayBuffer(vm, pullInto.buffer);
+    auto buffer = transferArrayBuffer(vm, protect(pullInto.buffer));
     if (buffer.hasException())
         return nullptr;
 
@@ -687,8 +688,9 @@ void ReadableByteStreamController::clearAlgorithms()
 }
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-pull-into
-void ReadableByteStreamController::pullInto(JSDOMGlobalObject& globalObject, JSC::ArrayBufferView& view, uint64_t min, Ref<ReadableStreamReadIntoRequest>&& readIntoRequest)
+void ReadableByteStreamController::pullInto(JSDOMGlobalObject& globalObject, JSC::ArrayBufferView& view, uint64_t min, Ref<ReadableStreamReadIntoRequest>&& readIntoRequestMoveIn)
 {
+    Ref readIntoRequest = WTF::move(readIntoRequestMoveIn);
     Ref stream = m_stream.get();
     size_t elementSize = 1;
     auto viewType = view.getType();
@@ -797,8 +799,9 @@ void ReadableByteStreamController::runReleaseSteps()
 }
 
 // https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamcontrollerfillreadrequestfromqueue
-void ReadableByteStreamController::fillReadRequestFromQueue(JSDOMGlobalObject& globalObject, Ref<ReadableStreamReadRequest>&& readRequest)
+void ReadableByteStreamController::fillReadRequestFromQueue(JSDOMGlobalObject& globalObject, Ref<ReadableStreamReadRequest>&& readRequestMoveIn)
 {
+    const Ref readRequest = WTF::move(readRequestMoveIn);
     ASSERT(m_queueTotalSize);
     auto entry = m_queue.takeFirst();
     m_queueTotalSize -= entry.byteLength;
@@ -839,7 +842,7 @@ ExceptionOr<void> ReadableByteStreamController::respond(JSDOMGlobalObject& globa
     }
 
     Ref vm = globalObject.vm();
-    auto transferredBufferOrException = transferArrayBuffer(vm.get(), firstDescriptor.buffer.get());
+    auto transferredBufferOrException = transferArrayBuffer(vm.get(), protect(firstDescriptor.buffer).get());
     if (transferredBufferOrException.hasException())
         return transferredBufferOrException.releaseException();
 
@@ -934,7 +937,7 @@ void ReadableByteStreamController::respondInReadableState(JSDOMGlobalObject& glo
     if (pullIntoDescriptor.readerType == ReaderType::None) {
         enqueueDetachedPullIntoToQueue(globalObject, pullIntoDescriptor);
         auto filledPullIntos = processPullIntoDescriptorsUsingQueue();
-        for (auto& pullInto : filledPullIntos)
+        for (auto& pullInto : borrow(filledPullIntos))
             commitPullIntoDescriptor(globalObject, pullInto);
         return;
     }
@@ -952,7 +955,7 @@ void ReadableByteStreamController::respondInReadableState(JSDOMGlobalObject& glo
     pullInto.bytesFilled -= remainderSize;
     commitPullIntoDescriptor(globalObject, pullInto);
     auto filledPullIntos = processPullIntoDescriptorsUsingQueue();
-    for (auto& pullInto : filledPullIntos)
+    for (auto& pullInto : borrow(filledPullIntos))
         commitPullIntoDescriptor(globalObject, pullInto);
 }
 

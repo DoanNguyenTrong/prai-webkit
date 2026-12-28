@@ -11,6 +11,26 @@
 namespace WebCore {
 namespace Style {
 
+constexpr Style::TestEnumeration ComputedStyleProperties::initialTestCodegenGroupVariantFirst()
+{
+    return Style::TestEnumeration::Foo;
+}
+
+constexpr Style::TestEnumeration ComputedStyleProperties::initialTestCodegenGroupVariantSecond()
+{
+    return Style::TestEnumeration::Foo;
+}
+
+constexpr Style::TestEnumeration ComputedStyleProperties::initialTestCodegenSubgroupVariantFirst()
+{
+    return Style::TestEnumeration::Foo;
+}
+
+constexpr Style::TestEnumeration ComputedStyleProperties::initialTestCodegenSubgroupVariantSecond()
+{
+    return Style::TestEnumeration::Foo;
+}
+
 inline Style::Color ComputedStyleProperties::initialTestColor()
 {
     return CSS::Keyword::CurrentColor { };
@@ -24,6 +44,21 @@ inline Style::Color ComputedStyleProperties::initialTestColorAllowsTypesAbsolute
 inline Style::Color ComputedStyleProperties::initialTestColorPropertyWithVisitedLinkSupport()
 {
     return CSS::Keyword::CurrentColor { };
+}
+
+constexpr Style::TestEnumeration ComputedStyleProperties::initialTestFontProperty()
+{
+    return Style::TestEnumeration::Foo;
+}
+
+constexpr Style::TestEnumeration ComputedStyleProperties::initialTestFontPropertyGetterNodeleteFalse()
+{
+    return Style::TestEnumeration::Foo;
+}
+
+constexpr Style::TestEnumeration ComputedStyleProperties::initialTestRenderStyleGetterNodeleteFalse()
+{
+    return Style::TestEnumeration::Foo;
 }
 
 inline Style::Number<> ComputedStyleProperties::initialTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin()
@@ -55,6 +90,12 @@ constexpr Style::TestRaw ComputedStyleProperties::initialTestRenderStyleStorageO
 }
 
 inline Style::Number<> ComputedStyleProperties::initialTestRenderStyleStorageOneLevelReference()
+{
+    using namespace CSS::Literals;
+    return 0_css_number;
+}
+
+inline Style::Number<> ComputedStyleProperties::initialTestRenderStyleStorageOneLevelSettingsFlag()
 {
     using namespace CSS::Literals;
     return 0_css_number;

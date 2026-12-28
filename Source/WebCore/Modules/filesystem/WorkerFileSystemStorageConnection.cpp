@@ -34,6 +34,7 @@
 #include "WorkerLoaderProxy.h"
 #include "WorkerThread.h"
 #include <JavaScriptCore/VMManager.h>
+#include <wtf/Borrow.h>
 #include <wtf/Scope.h>
 
 namespace WebCore {
@@ -58,7 +59,7 @@ WorkerFileSystemStorageConnection::~WorkerFileSystemStorageConnection()
 void WorkerFileSystemStorageConnection::connectionClosed()
 {
     for (auto handle : m_syncAccessHandles.values())
-        handle->invalidate();
+        protect(handle)->invalidate();
 
     scopeClosed();
 }
@@ -66,31 +67,31 @@ void WorkerFileSystemStorageConnection::connectionClosed()
 void WorkerFileSystemStorageConnection::scopeClosed()
 {
     auto sameEntryCallbacks = std::exchange(m_sameEntryCallbacks, { });
-    for (auto& callback : sameEntryCallbacks.values())
+    for (auto& callback : borrow(sameEntryCallbacks).values())
         callback(Exception { ExceptionCode::InvalidStateError });
 
     auto getHandleCallbacks = std::exchange(m_getHandleCallbacks, { });
-    for (auto& callback : getHandleCallbacks.values())
+    for (auto& callback : borrow(getHandleCallbacks).values())
         callback(Exception { ExceptionCode::InvalidStateError });
 
     auto removeEntryCallbacks = std::exchange(m_voidCallbacks, { });
-    for (auto& callback : removeEntryCallbacks.values())
+    for (auto& callback : borrow(removeEntryCallbacks).values())
         callback(Exception { ExceptionCode::InvalidStateError });
 
     auto resolveCallbacks = std::exchange(m_resolveCallbacks, { });
-    for (auto& callback : resolveCallbacks.values())
+    for (auto& callback : borrow(resolveCallbacks).values())
         callback(Exception { ExceptionCode::InvalidStateError });
 
     auto stringCallbacks = std::exchange(m_stringCallbacks, { });
-    for (auto& callback : stringCallbacks.values())
+    for (auto& callback : borrow(stringCallbacks).values())
         callback(Exception { ExceptionCode::InvalidStateError });
 
     auto resolveGlobalIdentifierCallbacks = std::exchange(m_resolveGlobalIdentifierCallbacks, { });
-    for (auto& callback : resolveGlobalIdentifierCallbacks.values())
+    for (auto& callback : borrow(resolveGlobalIdentifierCallbacks).values())
         callback(Exception { ExceptionCode::InvalidStateError });
 
     auto streamCallbacks = std::exchange(m_streamCallbacks, { });
-    for (auto& callback : streamCallbacks.values())
+    for (auto& callback : borrow(streamCallbacks).values())
         callback(Exception { ExceptionCode::InvalidStateError });
 
     m_scope = nullptr;
@@ -115,8 +116,8 @@ void WorkerFileSystemStorageConnection::isSameEntry(FileSystemHandleIdentifier i
 
     callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, otherIdentifier]() mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](ExceptionOr<bool>&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
-                if (auto connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
+                if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->didIsSameEntry(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
         };
@@ -140,10 +141,10 @@ void WorkerFileSystemStorageConnection::getFileHandle(FileSystemHandleIdentifier
     auto callbackIdentifier = CallbackIdentifier::generate();
     m_getHandleCallbacks.add(callbackIdentifier, WTF::move(callback));
 
-    callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, name = name.isolatedCopy(), createIfNecessary]() mutable {
+    callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, name, createIfNecessary] mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
-                if (auto connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
+                if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->didGetHandle(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
         };
@@ -161,10 +162,10 @@ void WorkerFileSystemStorageConnection::getDirectoryHandle(FileSystemHandleIdent
     auto callbackIdentifier = CallbackIdentifier::generate();
     m_getHandleCallbacks.add(callbackIdentifier, WTF::move(callback));
 
-    callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, name = name.isolatedCopy(), createIfNecessary]() mutable {
+    callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, name, createIfNecessary] mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
-                if (auto connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
+                if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->didGetHandle(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
         };
@@ -188,10 +189,10 @@ void WorkerFileSystemStorageConnection::removeEntry(FileSystemHandleIdentifier i
     auto callbackIdentifier = CallbackIdentifier::generate();
     m_voidCallbacks.add(callbackIdentifier, WTF::move(callback));
 
-    callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, name = name.isolatedCopy(), deleteRecursively]() mutable {
+    callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, name, deleteRecursively] mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
-                if (auto connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
+                if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->completeVoidCallback(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
         };
@@ -211,8 +212,8 @@ void WorkerFileSystemStorageConnection::resolve(FileSystemHandleIdentifier ident
 
     callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, otherIdentifier]() mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
-                if (auto connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
+                if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->didResolve(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
         };
@@ -238,8 +239,8 @@ void WorkerFileSystemStorageConnection::getFile(FileSystemHandleIdentifier ident
 
     callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier]() mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
-                if (auto connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
+                if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->completeStringCallback(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
         };
@@ -283,8 +284,8 @@ void WorkerFileSystemStorageConnection::createSyncAccessHandle(FileSystemHandleI
 
     callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier]() mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
-                if (auto connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
+                if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->didCreateSyncAccessHandle(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
         };
@@ -352,7 +353,7 @@ void WorkerFileSystemStorageConnection::createWritable(ScriptExecutionContextIde
 
     callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, contextIdentifier, identifier, keepExistingData]() mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
                 if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection()) {
                     if (auto callback = connection->m_streamCallbacks.take(callbackIdentifier))
                         callback(WTF::move(result));
@@ -375,7 +376,7 @@ void WorkerFileSystemStorageConnection::closeWritable(FileSystemHandleIdentifier
 
     callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, streamIdentifier, reason]() mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
                 if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->completeVoidCallback(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
@@ -398,13 +399,13 @@ void WorkerFileSystemStorageConnection::executeCommandForWritable(FileSystemHand
     bytes.append(dataBytes);
     callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, streamIdentifier, type, position, size, bytes = WTF::move(bytes), hasDataError]() mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
                 if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->completeVoidCallback(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
         };
 
-        mainThreadConnection->executeCommandForWritable(identifier, streamIdentifier, type, position, size, bytes.span(), hasDataError, WTF::move(mainThreadCallback));
+        mainThreadConnection->executeCommandForWritable(identifier, streamIdentifier, type, position, size, borrow(bytes)->span(), hasDataError, WTF::move(mainThreadCallback));
     });
 }
 
@@ -419,8 +420,8 @@ void WorkerFileSystemStorageConnection::getHandleNames(FileSystemHandleIdentifie
 
     callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier]() mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
-                if (auto connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
+                if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->didGetHandleNames(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
         };
@@ -444,10 +445,10 @@ void WorkerFileSystemStorageConnection::getHandle(FileSystemHandleIdentifier ide
     auto callbackIdentifier = CallbackIdentifier::generate();
     m_getHandleCallbacks.add(callbackIdentifier, WTF::move(callback));
 
-    callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, name = name.isolatedCopy()]() mutable {
+    callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, name] mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
-                if (auto connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
+                if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->didGetHandle(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
         };
@@ -465,10 +466,10 @@ void WorkerFileSystemStorageConnection::move(FileSystemHandleIdentifier identifi
     auto callbackIdentifier = CallbackIdentifier::generate();
     m_voidCallbacks.add(callbackIdentifier, WTF::move(callback));
 
-    callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, destinationIdentifier, name = crossThreadCopy(newName)]() mutable {
+    callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, identifier, destinationIdentifier, name = newName] mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))] (auto& scope) mutable {
-                if (auto connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
+                if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->completeVoidCallback(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
         };
@@ -510,14 +511,14 @@ void WorkerFileSystemStorageConnection::requestNewCapacityForSyncAccessHandle(Fi
 
 void WorkerFileSystemStorageConnection::addGlobalIdentifierReference(ClientOrigin&& origin, FileSystemHandleGlobalIdentifier globalIdentifier)
 {
-    callOnMainThread([mainThreadConnection = m_mainThreadConnection, origin = crossThreadCopy(WTF::move(origin)), globalIdentifier] mutable {
+    callOnMainThread([mainThreadConnection = m_mainThreadConnection, origin = WTF::move(origin), globalIdentifier] mutable {
         mainThreadConnection->addGlobalIdentifierReference(WTF::move(origin), globalIdentifier);
     });
 }
 
 void WorkerFileSystemStorageConnection::removeGlobalIdentifierReferences(ClientOrigin&& origin, Vector<FileSystemHandleGlobalIdentifier>&& globalIdentifiers)
 {
-    callOnMainThread([mainThreadConnection = m_mainThreadConnection, origin = crossThreadCopy(WTF::move(origin)), globalIdentifiers = WTF::move(globalIdentifiers)] mutable {
+    callOnMainThread([mainThreadConnection = m_mainThreadConnection, origin = WTF::move(origin), globalIdentifiers = WTF::move(globalIdentifiers)] mutable {
         mainThreadConnection->removeGlobalIdentifierReferences(WTF::move(origin), WTF::move(globalIdentifiers));
     });
 }
@@ -531,10 +532,10 @@ void WorkerFileSystemStorageConnection::resolveGlobalIdentifier(ClientOrigin&& o
     auto callbackIdentifier = CallbackIdentifier::generate();
     m_resolveGlobalIdentifierCallbacks.add(callbackIdentifier, WTF::move(callback));
 
-    callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, origin = crossThreadCopy(WTF::move(origin)), globalIdentifier] mutable {
+    callOnMainThread([callbackIdentifier, workerThread = Ref { scope->thread() }, mainThreadConnection = m_mainThreadConnection, origin = WTF::move(origin), globalIdentifier] mutable {
         auto mainThreadCallback = [callbackIdentifier, workerThread = WTF::move(workerThread)](auto&& result) mutable {
-            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = crossThreadCopy(WTF::move(result))](auto& scope) mutable {
-                if (auto connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
+            workerThread->runLoop().postTaskForMode([callbackIdentifier, result = WTF::move(result)](auto& scope) mutable {
+                if (RefPtr connection = downcast<WorkerGlobalScope>(scope).fileSystemStorageConnection())
                     connection->didResolveGlobalIdentifier(callbackIdentifier, WTF::move(result));
             }, WorkerRunLoop::defaultMode());
         };

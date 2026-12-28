@@ -93,7 +93,7 @@
 #include "FTLState.h"
 #endif
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 namespace {
 
@@ -108,7 +108,7 @@ void dumpAndVerifyGraph(Graph& graph, const char* text, bool forceDump = false)
         validate(graph, modeForFinalValidate);
 }
 
-Profiler::CompilationKind NODELETE profilerCompilationKindForMode(JITCompilationMode mode)
+NODELETE Profiler::CompilationKind profilerCompilationKindForMode(JITCompilationMode mode)
 {
     switch (mode) {
     case JITCompilationMode::InvalidCompilation:
@@ -155,11 +155,11 @@ size_t Plan::codeSize() const
     return m_finalizer->codeSize();
 }
 
-void Plan::finalizeInGC()
+void Plan::reconcileWeakReferencesAtGCEnd()
 {
     ASSERT(m_vm);
     if (m_recordedStatuses)
-        m_recordedStatuses->finalizeWithoutDeleting(*m_vm);
+        m_recordedStatuses->reconcileWeakReferencesWithoutDeleting(*m_vm);
 }
 
 void Plan::notifyReady()
@@ -377,21 +377,40 @@ Plan::CompilationPath Plan::compileInThreadImpl()
         RUN_PHASE(performSSALowering);
         
         // Ideally, these would be run to fixpoint with the object allocation sinking phase.
-        if (Options::usePutStackSinking())
-            RUN_PHASE(performPutStackSinking);
-        RUN_PHASE(performArgumentsElimination);
-        if (Options::usePutStackSinking())
-            RUN_PHASE(performPutStackSinking);
+        bool ranPutStackSinking = false;
+        if (hasArgumentsEliminationCandidates(dfg)) {
+            if (Options::usePutStackSinking()) {
+                RUN_PHASE(performPutStackSinking);
+                ranPutStackSinking = true;
+            }
+            changed = false;
+            RUN_PHASE(performArgumentsElimination);
+            // Only run if performArgumentsElimination did something.
+            if (changed) {
+                if (Options::usePutStackSinking())
+                    RUN_PHASE(performPutStackSinking);
+            }
+        }
         
         RUN_PHASE(performConstantHoisting);
         RUN_PHASE(performGlobalCSE);
         RUN_PHASE(performGraphPackingAndLivenessAnalysis);
         RUN_PHASE(performCFA);
+        changed = false;
         RUN_PHASE(performConstantFolding);
         RUN_PHASE(performCFGSimplification);
+        bool foldedBeforeStrengthReduction = changed;
         RUN_PHASE(performCleanUp); // Reduce the graph size a lot.
         changed = false;
         RUN_PHASE(performStrengthReduction);
+        if (Options::usePutStackSinking() && (!ranPutStackSinking || foldedBeforeStrengthReduction || changed)) {
+            bool changedBeforeSinking = changed;
+            bool introducedValueNodes = false;
+            RUN_PHASE([&](Graph& graph) {
+                return performPutStackSinking(graph, &introducedValueNodes);
+            });
+            changed = changedBeforeSinking || introducedValueNodes;
+        }
         if (Options::useObjectAllocationSinking()) {
             RUN_PHASE(performCriticalEdgeBreaking);
             RUN_PHASE(performObjectAllocationSinking);
@@ -524,7 +543,8 @@ Plan::CompilationPath Plan::compileInThreadImpl()
 
 void Plan::finalizeInThread(Ref<JSC::JITCode> jitCode)
 {
-    m_watchpoints.countWatchpoints(m_codeBlock, m_identifiers, jitCode->dfgCommon());
+    m_identifiers.finalize(jitCode->dfgCommon());
+    m_watchpoints.countWatchpoints(m_codeBlock, jitCode->dfgCommon());
     m_weakReferences.finalize();
     jitCode->shrinkToFit();
     if (m_recordedStatuses)
@@ -548,14 +568,13 @@ bool Plan::isStillValidCodeBlock()
 
 bool Plan::reallyAdd(CommonData* commonData)
 {
-    if (!m_watchpoints.areStillValidOnMainThread(*m_vm, m_identifiers))
+    if (!m_watchpoints.areStillValidOnMainThread(*m_vm, m_codeBlock))
         return false;
 
     ASSERT(m_vm->heap.isDeferred());
-    m_identifiers.reallyAdd(*m_vm, commonData);
     m_weakReferences.reallyAdd(*m_vm, commonData);
     m_transitions.reallyAdd(*m_vm, commonData);
-    if (!m_watchpoints.reallyAdd(m_codeBlock, m_identifiers, commonData))
+    if (!m_watchpoints.reallyAdd(m_codeBlock, commonData))
         return false;
 
     commonData->recordedStatuses = WTF::move(m_recordedStatuses);
@@ -573,6 +592,7 @@ CompilationResult Plan::finalize()
     // GC is deferred when this function is called.
     ASSERT(m_vm->heap.isDeferred());
 
+    ReoptimizationMode reoptimizationMode = CountReoptimization;
     CompilationResult result = [&] {
         if (m_finalizer->isFailed()) {
             CODEBLOCK_LOG_EVENT(m_codeBlock, "dfgFinalize", ("failed"));
@@ -592,6 +612,8 @@ CompilationResult Plan::finalize()
 
         if (!reallyAdd(m_codeBlock->jitCode()->dfgCommon())) {
             CODEBLOCK_LOG_EVENT(m_codeBlock, "dfgFinalize", ("invalidated"));
+            if (m_watchpoints.hasInvalidatedSingleton())
+                reoptimizationMode = DontCountReoptimization;
             return CompilationResult::CompilationInvalidated;
         }
 
@@ -634,7 +656,7 @@ CompilationResult Plan::finalize()
     // We will establish new references from the code block to things. So, we need a barrier.
     m_vm->writeBarrier(m_codeBlock);
 
-    m_callback->compilationDidComplete(m_codeBlock, m_profiledDFGCodeBlock, result);
+    m_callback->compilationDidComplete(m_codeBlock, m_profiledDFGCodeBlock, result, reoptimizationMode);
 
     return result;
 }
@@ -739,12 +761,15 @@ void Plan::cleanMustHandleValuesIfNecessary()
 
 std::unique_ptr<JITData> Plan::tryFinalizeJITData(const DFG::JITCode& jitCode)
 {
-    auto osrExitThunk = m_vm->getCTIStub(osrExitGenerationThunkGenerator).retagged<OSRExitPtrTag>();
-    auto exits = JITData::ExitVector::createWithSizeAndConstructorArguments(jitCode.m_osrExit.size(), osrExitThunk);
-    return JITData::tryCreate(*m_vm, m_codeBlock, jitCode, WTF::move(exits));
+    JITData::ExitJumpTable exitJumpTable;
+    if (isUnlinked()) {
+        auto osrExitThunk = m_vm->getCTIStub(osrExitGenerationThunkGenerator).retagged<OSRExitPtrTag>();
+        exitJumpTable = JITData::ExitJumpTable::createWithSizeAndConstructorArguments(jitCode.m_osrExits.size(), osrExitThunk.code());
+    }
+    return JITData::tryCreate(*m_vm, m_codeBlock, jitCode, WTF::move(exitJumpTable));
 }
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 #endif // ENABLE(DFG_JIT)
 

@@ -36,13 +36,13 @@
 #import "JSContextRefInternal.h"
 #import "JSGlobalObject.h"
 #import "JSModuleLoader.h"
-#import "JSRetainPtr.h"
 #import "JSScriptInternal.h"
 #import "JSValueInternal.h"
 #import "JSVirtualMachineInternal.h"
 #import "JSWrapperMap.h"
 #import "JavaScriptCore.h"
 #import "ObjcRuntimeExtras.h"
+#import "OpaqueJSString.h"
 #import "StrongInlines.h"
 #import "TopExceptionScope.h"
 #import <wtf/RetainPtr.h>
@@ -112,8 +112,8 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 - (JSValue *)evaluateScript:(NSString *)script withSourceURL:(NSURL *)sourceURL
 {
     JSValueRef exceptionValue = nullptr;
-    auto scriptJS = OpaqueJSString::tryCreate(script);
-    auto sourceURLJS = OpaqueJSString::tryCreate([sourceURL absoluteString]);
+    auto scriptJS = OpaqueJSString::tryCreate(StringImpl::create(script));
+    auto sourceURLJS = OpaqueJSString::tryCreate(StringImpl::create([sourceURL absoluteString]));
     JSValueRef result = JSEvaluateScript(m_context, scriptJS.get(), nullptr, sourceURLJS.get(), 0, &exceptionValue);
 
     if (exceptionValue)
@@ -165,7 +165,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
     }
 
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    JSC::JSArray* result = globalObject->moduleLoader()->dependencyKeysIfEvaluated(globalObject, String([[script sourceURL] absoluteString]));
+    JSC::JSArray* result = globalObject->moduleLoader()->dependencyKeysIfEvaluated(globalObject, StringImpl::create([[script sourceURL] absoluteString]).get());
     if (scope.exception()) {
         JSValueRef exceptionValue = toRef(globalObject, scope.exception()->value());
         scope.clearException();
@@ -259,18 +259,16 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 - (NSString *)name
 {
-    // FIXME: This looks like a static analysis false positive (rdar://145661220).
-    SUPPRESS_UNCOUNTED_ARG auto name = adopt(JSGlobalContextCopyName(m_context));
+    RefPtr name = adoptRef(JSGlobalContextCopyName(m_context));
     if (!name)
         return nil;
 
-    // FIXME: This looks like a static analysis false positive (rdar://145661220).
-    SUPPRESS_UNCOUNTED_ARG return adoptCF(JSStringCopyCFString(kCFAllocatorDefault, name.get())).bridgingAutorelease();
+    return adoptCF(JSStringCopyCFString(kCFAllocatorDefault, name.get())).bridgingAutorelease();
 }
 
 - (void)setName:(NSString *)name
 {
-    JSGlobalContextSetName(m_context, OpaqueJSString::tryCreate(name).get());
+    JSGlobalContextSetName(m_context, OpaqueJSString::tryCreate(StringImpl::create(name)).get());
 }
 
 - (BOOL)isInspectable

@@ -34,6 +34,7 @@
 
 #include "ExceptionOr.h"
 #include "Node.h"
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
@@ -49,14 +50,17 @@ private:
     bool isUndoableStateMark() const final { return true; }
 };
 
-ExceptionOr<void> InspectorHistory::perform(std::unique_ptr<Action> action)
+ExceptionOr<void> InspectorHistory::perform(std::unique_ptr<Action> action, NOESCAPE const Function<void()>& didPerform)
 {
     auto performResult = action->perform();
     if (performResult.hasException())
         return performResult.releaseException();
 
-    if (!action->mergeId().isEmpty() && m_afterLastActionIndex > 0 && action->mergeId() == m_history[m_afterLastActionIndex - 1]->mergeId())
-        m_history[m_afterLastActionIndex - 1]->merge(WTF::move(action));
+    if (didPerform)
+        didPerform();
+
+    if (!action->mergeId().isEmpty() && m_afterLastActionIndex > 0 && action->mergeId() == borrow(m_history)[m_afterLastActionIndex - 1]->mergeId())
+        borrow(m_history)[m_afterLastActionIndex - 1]->merge(WTF::move(action));
     else {
         m_history.resize(m_afterLastActionIndex);
         m_history.append(WTF::move(action));
@@ -72,39 +76,56 @@ void InspectorHistory::markUndoableState()
 
 ExceptionOr<void> InspectorHistory::undo()
 {
-    while (m_afterLastActionIndex > 0 && m_history[m_afterLastActionIndex - 1]->isUndoableStateMark())
-        --m_afterLastActionIndex;
+    std::optional<Exception> exception;
+    {
+        Borrow history { m_history };
+        while (m_afterLastActionIndex > 0 && history[m_afterLastActionIndex - 1]->isUndoableStateMark())
+            --m_afterLastActionIndex;
 
-    while (m_afterLastActionIndex > 0) {
-        Action* action = m_history[m_afterLastActionIndex - 1].get();
-        auto undoResult = action->undo();
-        if (undoResult.hasException()) {
-            reset();
-            return undoResult.releaseException();
+        while (m_afterLastActionIndex > 0) {
+            auto& action = *history[m_afterLastActionIndex - 1];
+            auto undoResult = action.undo();
+            if (undoResult.hasException()) {
+                exception = undoResult.releaseException();
+                break;
+            }
+            --m_afterLastActionIndex;
+            if (action.isUndoableStateMark())
+                break;
         }
-        --m_afterLastActionIndex;
-        if (action->isUndoableStateMark())
-            break;
     }
 
+    if (exception) {
+        reset();
+        return WTF::move(*exception);
+    }
     return { };
 }
 
 ExceptionOr<void> InspectorHistory::redo()
 {
-    while (m_afterLastActionIndex < m_history.size() && m_history[m_afterLastActionIndex]->isUndoableStateMark())
-        ++m_afterLastActionIndex;
+    std::optional<Exception> exception;
+    {
+        Borrow history { m_history };
+        while (m_afterLastActionIndex < history->size() && history[m_afterLastActionIndex]->isUndoableStateMark())
+            ++m_afterLastActionIndex;
 
-    while (m_afterLastActionIndex < m_history.size()) {
-        Action* action = m_history[m_afterLastActionIndex].get();
-        auto redoResult = action->redo();
-        if (redoResult.hasException()) {
-            reset();
-            return redoResult.releaseException();
+        while (m_afterLastActionIndex < history->size()) {
+            auto& action = *history[m_afterLastActionIndex];
+            auto redoResult = action.redo();
+            if (redoResult.hasException()) {
+                exception = redoResult.releaseException();
+                break;
+            }
+            ++m_afterLastActionIndex;
+            if (action.isUndoableStateMark())
+                break;
         }
-        ++m_afterLastActionIndex;
-        if (action->isUndoableStateMark())
-            break;
+    }
+
+    if (exception) {
+        reset();
+        return WTF::move(*exception);
     }
     return { };
 }

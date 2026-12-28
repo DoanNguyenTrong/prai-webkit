@@ -29,7 +29,6 @@
 
 #if ENABLE(WEB_RTC)
 
-#include "EventLoop.h"
 #include "FrameRateMonitor.h"
 #include "JSDOMConvertInterface.h"
 #include "JSDOMConvertNumbers.h"
@@ -42,6 +41,7 @@
 #include "ReadableStreamSource.h"
 #include "ScriptExecutionContextInlines.h"
 #include "Settings.h"
+#include "TaskSource.h"
 #include "WritableStreamSink.h"
 #include <wtf/TZoneMallocInlines.h>
 
@@ -95,8 +95,9 @@ std::optional<Exception> RTCEncodedStreamProducer::initialize(JSDOMGlobalObject&
     return { };
 }
 
-void RTCEncodedStreamProducer::start(Ref<RTCRtpTransformBackend>&& transformBackend, bool isVideo, RTCRtpScriptTransformer* transformer)
+void RTCEncodedStreamProducer::start(Ref<RTCRtpTransformBackend>&& transformBackendMoveIn, bool isVideo, RTCRtpScriptTransformer* transformer)
 {
+    Ref transformBackend = WTF::move(transformBackendMoveIn);
     transformBackend->setTransformableFrameCallback([weakThis = WeakPtr { *this }, contextIdentifer = m_contextIdentifier](Ref<RTCRtpTransformableFrame>&& frame) mutable {
         ScriptExecutionContext::postTaskTo(contextIdentifer, [weakThis, frame = WTF::move(frame)](auto&) mutable {
             if (RefPtr protectedThis = weakThis.get())
@@ -109,8 +110,9 @@ void RTCEncodedStreamProducer::start(Ref<RTCRtpTransformBackend>&& transformBack
     m_transformer = transformer;
 }
 
-void RTCEncodedStreamProducer::enqueueFrame(Ref<RTCRtpTransformableFrame>&& frame)
+void RTCEncodedStreamProducer::enqueueFrame(Ref<RTCRtpTransformableFrame>&& frameMoveIn)
 {
+    Ref frame = WTF::move(frameMoveIn);
     RefPtr context = m_context.get();
     if (!context)
         return;
@@ -131,9 +133,9 @@ void RTCEncodedStreamProducer::enqueueFrame(Ref<RTCRtpTransformableFrame>&& fram
 #if !RELEASE_LOG_DISABLED
     if (m_enableAdditionalLogging && m_isVideo) {
         if (!m_readableFrameRateMonitor) {
-            m_readableFrameRateMonitor = makeUnique<FrameRateMonitor>([identifier = m_identifier](auto info) {
+            lazyInitialize(m_readableFrameRateMonitor, makeUnique<FrameRateMonitor>([identifier = m_identifier](auto info) {
                 RELEASE_LOG(WebRTC, "RTCEncodedStreamProducer readable %" PRIu64 ", frame at %f, previous frame was at %f, observed frame rate is %f, delay since last frame is %f ms, frame count is %lu", identifier.toUInt64(), info.frameTime.secondsSinceEpoch().value(), info.lastFrameTime.secondsSinceEpoch().value(), info.observedFrameRate, ((info.frameTime - info.lastFrameTime) * 1000).value(), info.frameCount);
-            });
+            }));
         }
         m_readableFrameRateMonitor->update();
     }
@@ -193,7 +195,7 @@ void RTCEncodedStreamProducer::generateKeyFrame(ScriptExecutionContext& context,
         return;
 
     if (!backend->requestKeyFrame(rid)) {
-        protect(context.eventLoop())->queueTask(TaskSource::Networking, [promise = WTF::move(promise)]() mutable {
+        context.queueTask(TaskSource::Networking, [promise = WTF::move(promise)] mutable {
             promise->reject(Exception { ExceptionCode::NotFoundError, "rid was not found or is empty"_s });
         });
         return;

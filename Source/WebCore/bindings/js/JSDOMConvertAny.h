@@ -51,15 +51,15 @@ template<> struct JSConverter<IDLAny> {
 
     static JSC::JSValue convert(const JSC::JSValue& value)
     {
-        return value;
+        return jsUndefinedIfEmpty(value);
     }
 
     static JSC::JSValue convert(const JSC::Strong<JSC::Unknown>& value)
     {
-        return value.get();
+        return jsUndefinedIfEmpty(value.get());
     }
 
-    static JSC::JSValue convert(const JSValueInWrappedObject&);
+    NODELETE static JSC::JSValue convert(const JSValueInWrappedObject&);
 };
 
 template<> struct VariadicConverter<IDLAny> {

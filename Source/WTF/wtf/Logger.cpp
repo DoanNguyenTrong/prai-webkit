@@ -35,16 +35,16 @@ namespace WTF {
 Lock loggerObserverLock;
 Lock messageHandlerLoggerObserverLock;
 
-String Logger::LogSiteIdentifier::toString() const
+RefPtr<StringImpl> Logger::LogSiteIdentifier::toString() const
 {
     if (className)
-        return makeString(className, "::"_s, unsafeSpan(methodName), '(', hex(objectIdentifier), ") "_s);
-    return makeString(unsafeSpan(methodName), '(', hex(objectIdentifier), ") "_s);
+        return makeString(className, "::"_s, unsafeSpan(methodName), '(', hex(objectIdentifier), ") "_s).releaseImpl();
+    return makeString(unsafeSpan(methodName), '(', hex(objectIdentifier), ") "_s).releaseImpl();
 }
 
-String LogArgument<const void*>::toString(const void* argument)
+RefPtr<StringImpl> LogArgument<const void*>::toString(const void* argument)
 {
-    return makeString('(', hex(reinterpret_cast<uintptr_t>(argument)), ')');
+    return makeString('(', hex(reinterpret_cast<uintptr_t>(argument)), ')').releaseImpl();
 }
 
 Vector<std::reference_wrapper<Logger::Observer>>& Logger::observers()
@@ -80,11 +80,9 @@ const Logger& emptyLogger()
 }
 
 #if USE(OS_LOG)
-void Logger::osLog(WTFLogChannel& channel, const CString& message)
+void Logger::osLog(WTFLogChannel& channel, const UTF8CString& message)
 {
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-    SUPPRESS_UNRETAINED_LOCAL os_log(channel.osLogChannel, "%{public}s", message.data());
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+    SUPPRESS_UNRETAINED_LOCAL SAFE_OS_LOG(channel.osLogChannel, "%{public}s", message);
 }
 #endif // USE(OS_LOG)
 

@@ -32,17 +32,17 @@
 #import "_WKFrameTreeNodeInternal.h"
 #import "_WKTargetedElementInfoInternal.h"
 #import <WebCore/ShareableBitmap.h>
-#import <WebCore/WebCoreObjCExtras.h>
 #import <wtf/BlockPtr.h>
+#import <wtf/Borrow.h>
 #import <wtf/cocoa/VectorCocoa.h>
 
 
 @implementation _WKTargetedElementInfo
 
+WK_OBJECT_DEALLOC_ON_MAIN_THREAD(_WKTargetedElementInfo);
+
 - (void)dealloc
 {
-    if (WebCoreObjCScheduleDeallocateOnMainRunLoop(_WKTargetedElementInfo.class, self))
-        return;
     SUPPRESS_UNRETAINED_ARG _info->API::TargetedElementInfo::~TargetedElementInfo();
     [super dealloc];
 }
@@ -55,15 +55,18 @@
 - (_WKTargetedElementPosition)positionType
 {
     switch (_info->positionType()) {
-    case WebCore::PositionType::Static:
+    case WebCore::Style::PositionType::Static:
         return _WKTargetedElementPositionStatic;
-    case WebCore::PositionType::Relative:
+    case WebCore::Style::PositionType::Relative:
         return _WKTargetedElementPositionRelative;
-    case WebCore::PositionType::Absolute:
+    case WebCore::Style::PositionType::Absolute:
+#if ENABLE(SPATIAL_PORTAL)
+    case WebCore::Style::PositionType::SpatialAbsolute:
+#endif
         return _WKTargetedElementPositionAbsolute;
-    case WebCore::PositionType::Sticky:
+    case WebCore::Style::PositionType::Sticky:
         return _WKTargetedElementPositionSticky;
-    case WebCore::PositionType::Fixed:
+    case WebCore::Style::PositionType::Fixed:
         return _WKTargetedElementPositionFixed;
     }
 }
@@ -99,7 +102,7 @@
     RetainPtr result = adoptNS([[NSMutableArray alloc] initWithCapacity:_info->selectors().size()]);
     for (auto& selectors : _info->selectors()) {
         RetainPtr nsSelectors = adoptNS([[NSMutableArray alloc] initWithCapacity:selectors.size()]);
-        for (auto& selector : selectors)
+        for (auto& selector : borrow(selectors))
             [nsSelectors addObject:selector.createNSString().get()];
         [result addObject:nsSelectors.get()];
     }
@@ -138,11 +141,6 @@
 
 - (void)getChildFrames:(void(^)(NSArray<_WKFrameTreeNode *> *))completion
 {
-    return protect(*_info)->childFrames([completion = makeBlockPtr(completion)](auto&& nodes) {
-        completion(createNSArray(WTF::move(nodes), [](API::FrameTreeNode& node) {
-            return wrapper(node);
-        }).autorelease());
-    });
 }
 
 - (BOOL)isSameElement:(_WKTargetedElementInfo *)other

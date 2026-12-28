@@ -30,9 +30,10 @@
 #include "AccessCase.h"
 #include "InlineCacheHandler.h"
 #include "JITStubRoutine.h"
+#include "JITThunks.h"
 #include "JSFunctionInlines.h"
 #include "MacroAssembler.h"
-#include "PropertyInlineCacheClearingWatchpoint.h"
+#include "PropertyInlineCache.h"
 #include "ScratchRegisterAllocator.h"
 #include <wtf/Vector.h>
 
@@ -134,7 +135,7 @@ public:
     DECLARE_VISIT_AGGREGATE;
 
     // If this returns false then we are requesting a reset of the owning PropertyInlineCache.
-    bool visitWeak(VM&);
+    bool isStillLive(VM&);
 
     // This returns true if it has marked everything it will ever marked. This can be used as an
     // optimization to then avoid calling this method again during the fixpoint.
@@ -150,27 +151,39 @@ private:
     ListType m_list;
 };
 
-ALWAYS_INLINE bool canUseMegamorphicGetByIdExcludingIndex(VM& vm, UniquedStringImpl* uid)
+ALWAYS_INLINE bool canUseMegamorphicGetByIdExcludingIndex(UniquedStringImpl* uid)
 {
-    return uid != vm.propertyNames->length && uid != vm.propertyNames->name && uid != vm.propertyNames->prototype && uid != vm.propertyNames->underscoreProto;
+    return uid != Identifiers::lengthAtom() && uid != Identifiers::nameAtom() && uid != Identifiers::prototypeAtom() && uid != Identifiers::underscoreProtoAtom();
 }
 
-inline bool canUseMegamorphicGetById(VM& vm, UniquedStringImpl* uid)
+inline bool canUseMegamorphicGetById(UniquedStringImpl* uid)
 {
-    return !parseIndex(*uid) && canUseMegamorphicGetByIdExcludingIndex(vm, uid);
+    return !parseIndex(*uid) && canUseMegamorphicGetByIdExcludingIndex(uid);
 }
 
-inline bool canUseMegamorphicInById(VM& vm, UniquedStringImpl* uid)
+inline bool canUseMegamorphicInById(UniquedStringImpl* uid)
 {
-    return canUseMegamorphicGetById(vm, uid);
+    return canUseMegamorphicGetById(uid);
 }
 
-inline bool canUseMegamorphicPutById(VM& vm, UniquedStringImpl* uid)
+inline bool canUseMegamorphicPutById(UniquedStringImpl* uid)
 {
-    return !parseIndex(*uid) && uid != vm.propertyNames->underscoreProto;
+    return !parseIndex(*uid) && uid != Identifiers::underscoreProtoAtom();
 }
 
-bool NODELETE canBeViaGlobalProxy(AccessCase::AccessType);
+NODELETE inline bool canUseMegamorphicPutFastPath(Structure* structure)
+{
+    while (true) {
+        if (structure->typeInfo().overridesGetPrototype() || structure->typeInfo().overridesPut() || structure->hasPolyProto())
+            return false;
+        JSValue prototype = structure->storedPrototype();
+        if (prototype.isNull())
+            return true;
+        structure = asObject(prototype)->structure();
+    }
+}
+
+NODELETE bool canBeViaGlobalProxy(AccessCase::AccessType);
 
 inline AccessGenerationResult::AccessGenerationResult(Kind kind, Ref<InlineCacheHandler>&& handler)
     : m_kind(kind)
@@ -181,14 +194,11 @@ inline AccessGenerationResult::AccessGenerationResult(Kind kind, Ref<InlineCache
 
 class InlineCacheCompiler {
 public:
-    InlineCacheCompiler([[maybe_unused]] JITType jitType, VM& vm, JSGlobalObject* globalObject, ECMAMode ecmaMode, PropertyInlineCache& propertyCache)
+    InlineCacheCompiler([[maybe_unused]] JITType, VM& vm, JSGlobalObject* globalObject, ECMAMode ecmaMode, PropertyInlineCache& propertyCache)
         : m_vm(vm)
         , m_globalObject(globalObject)
         , m_propertyCache(propertyCache)
         , m_ecmaMode(ecmaMode)
-#if ASSERT_ENABLED
-        , m_jitType(jitType)
-#endif
     {
     }
 
@@ -216,15 +226,17 @@ public:
 
     void restoreLiveRegistersFromStackForCallWithThrownException(const SpillState&);
     void restoreLiveRegistersFromStackForCall(const SpillState&, const RegisterSet& dontRestore = { });
+    void emitRestoreStackPointerAfterJSCall(GPRReg scratchGPR, const SpillState&);
+    void emitSlowPathCallForRepatchingIC();
 
     const ScalarRegisterSet& liveRegistersForCall();
 
-    DisposableCallSiteIndex NODELETE callSiteIndexForExceptionHandling();
+    NODELETE DisposableCallSiteIndex callSiteIndexForExceptionHandling();
 
     const HandlerInfo& originalExceptionHandler();
 
     bool needsToRestoreRegistersIfException() const { return m_needsToRestoreRegistersIfException; }
-    CallSiteIndex NODELETE originalCallSiteIndex() const;
+    NODELETE CallSiteIndex originalCallSiteIndex() const;
 
     void emitExplicitExceptionHandler();
 
@@ -253,12 +265,12 @@ public:
 
     ScratchRegisterAllocator makeDefaultScratchAllocator(GPRReg extraToLock = InvalidGPRReg);
 
-    // Fall through on success. Two kinds of failures are supported: fall-through, which means that we
-    // should try a different case; and failure, which means that this was the right case but it needs
+    // Return from the stub on success. Two kinds of failures are supported: fall-through, which means that
+    // we should try a different case; and failure, which means that this was the right case but it needs
     // help from the slow path.
     void generateWithGuard(unsigned index, AccessCase&, MacroAssembler::JumpList& fallThrough);
 
-    // Fall through on success, add a jump to the failure list on failure.
+    // Return from the stub on success, add a jump to the failure list on failure.
     void generateWithoutGuard(unsigned index, AccessCase&);
 
     static bool canEmitIntrinsicGetter(PropertyInlineCache&, JSFunction*, Structure*);
@@ -271,18 +283,20 @@ public:
     static MacroAssemblerCodeRef<JITThunkPtrTag> generateSlowPathCode(VM&, AccessType);
     static Ref<InlineCacheHandler> generateSlowPathHandler(VM&, AccessType);
 
-    static void NODELETE emitDataICPrologue(CCallHelpers&);
-    static void NODELETE emitDataICEpilogue(CCallHelpers&);
-    static void emitDataICPrepareForCall(CCallHelpers&);
-    static void emitDataICRestoreAfterCall(CCallHelpers&);
+    NODELETE static void emitICStubPrologue(CCallHelpers&);
+    NODELETE static void emitICStubEpilogue(CCallHelpers&);
+    static void emitICStubPrepareForCall(CCallHelpers&);
+    static void emitICStubRestoreAfterCall(CCallHelpers&);
     static CCallHelpers::Jump emitDataICCheckStructure(CCallHelpers&, GPRReg baseGPR, GPRReg scratchGPR);
-    static CCallHelpers::JumpList emitDataICCheckUid(CCallHelpers&, bool isSymbol, JSValueRegs, GPRReg scratchGPR);
+    static CCallHelpers::JumpList emitDataICCheckUid(CCallHelpers&, bool isSymbol, GPRReg, GPRReg scratchGPR);
     static void emitDataICJumpNextHandler(CCallHelpers&);
 
-    bool NODELETE useHandlerIC() const;
+    NODELETE bool useHandlerIC() const;
 
 private:
     CallSiteIndex callSiteIndexForExceptionHandlingOrOriginal();
+    void emitStoreCallSiteIndexForJSCall();
+    void emitStoreCallSiteIndexForCCall();
     const ScalarRegisterSet& liveRegistersToPreserveAtExceptionHandlingCallSite();
 
     AccessGenerationResult compileOneAccessCaseHandler(const Vector<AccessCase*, 16>&, CodeBlock*, AccessCase&, Vector<WatchpointSet*, 8>&&);
@@ -302,12 +316,8 @@ private:
     JSGlobalObject* const m_globalObject;
     PropertyInlineCache& m_propertyCache;
     const ECMAMode m_ecmaMode { ECMAMode::sloppy() };
-#if ASSERT_ENABLED
-    JITType m_jitType;
-#endif
     CCallHelpers* m_jit { nullptr };
     ScratchRegisterAllocator* m_allocator { nullptr };
-    MacroAssembler::JumpList m_success;
     MacroAssembler::JumpList m_failAndRepatch;
     MacroAssembler::JumpList m_failAndIgnore;
     ScratchRegisterAllocator::PreservedState m_preservedReusedRegisterState;
@@ -325,118 +335,88 @@ private:
     Vector<std::unique_ptr<OptimizingCallLinkInfo>, 16> m_callLinkInfos;
 };
 
-MacroAssemblerCodeRef<JITThunkPtrTag> getByIdLoadOwnPropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByIdLoadPrototypePropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByIdMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByIdCustomAccessorHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByIdCustomValueHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByIdGetterHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByIdMegamorphicGetterHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByIdProxyObjectLoadHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByIdModuleNamespaceLoadHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByIdReplaceHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByIdTransitionNonAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByIdTransitionNewlyAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByIdTransitionReallocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByIdTransitionReallocatingOutOfLineHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByIdCustomAccessorHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByIdCustomValueHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByIdStrictSetterHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByIdSloppySetterHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> inByIdHitHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> inByIdMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> deleteByIdDeleteHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> deleteByIdDeleteNonConfigurableHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> deleteByIdDeleteMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> instanceOfHitHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> instanceOfMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithStringLoadOwnPropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithStringLoadPrototypePropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithStringMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithStringCustomAccessorHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithStringCustomValueHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithStringGetterHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithSymbolLoadOwnPropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithSymbolLoadPrototypePropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithSymbolMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithSymbolCustomAccessorHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithSymbolCustomValueHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithSymbolGetterHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithUndefinedKeyLoadOwnPropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithUndefinedKeyLoadPrototypePropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithUndefinedKeyMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithNullKeyLoadOwnPropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithNullKeyLoadPrototypePropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithNullKeyMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithTrueKeyLoadOwnPropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithTrueKeyLoadPrototypePropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithTrueKeyMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithFalseKeyLoadOwnPropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithFalseKeyLoadPrototypePropertyHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithFalseKeyMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithStringReplaceHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithStringTransitionNonAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithStringTransitionNewlyAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithStringTransitionReallocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithStringTransitionReallocatingOutOfLineHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithStringCustomAccessorHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithStringCustomValueHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithStringStrictSetterHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithStringSloppySetterHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithSymbolReplaceHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithSymbolTransitionNonAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithSymbolTransitionNewlyAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithSymbolTransitionReallocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithSymbolTransitionReallocatingOutOfLineHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithSymbolCustomAccessorHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithSymbolCustomValueHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithSymbolStrictSetterHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithSymbolSloppySetterHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithUndefinedKeyReplaceHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithUndefinedKeyTransitionNonAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithUndefinedKeyTransitionNewlyAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithUndefinedKeyTransitionReallocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithUndefinedKeyTransitionReallocatingOutOfLineHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithNullKeyReplaceHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithNullKeyTransitionNonAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithNullKeyTransitionNewlyAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithNullKeyTransitionReallocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithNullKeyTransitionReallocatingOutOfLineHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithTrueKeyReplaceHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithTrueKeyTransitionNonAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithTrueKeyTransitionNewlyAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithTrueKeyTransitionReallocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithTrueKeyTransitionReallocatingOutOfLineHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithFalseKeyReplaceHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithFalseKeyTransitionNonAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithFalseKeyTransitionNewlyAllocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithFalseKeyTransitionReallocatingHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithFalseKeyTransitionReallocatingOutOfLineHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> inByValWithStringHitHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> inByValWithStringMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> inByValWithSymbolHitHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> inByValWithSymbolMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithStringDeleteHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithStringDeleteNonConfigurableHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithStringDeleteMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithSymbolDeleteHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithSymbolDeleteNonConfigurableHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithSymbolDeleteMissHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> checkPrivateBrandHandler(VM&);
-MacroAssemblerCodeRef<JITThunkPtrTag> setPrivateBrandHandler(VM&);
+MacroAssemblerCodeRef<JITThunkPtrTag> getByIdLoadOwnPropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByIdLoadPrototypePropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByIdMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByIdGetterHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByIdProxyObjectLoadHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByIdModuleNamespaceLoadHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByIdReplaceHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByIdStrictSetterHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByIdSloppySetterHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> inByIdHitHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> inByIdMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> deleteByIdDeleteHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> deleteByIdDeleteNonConfigurableHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> deleteByIdDeleteMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> instanceOfHitHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> instanceOfMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithStringLoadOwnPropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithStringLoadPrototypePropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithStringMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithStringGetterHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithSymbolLoadOwnPropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithSymbolLoadPrototypePropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithSymbolMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithSymbolGetterHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithUndefinedKeyLoadOwnPropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithUndefinedKeyLoadPrototypePropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithUndefinedKeyMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithNullKeyLoadOwnPropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithNullKeyLoadPrototypePropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithNullKeyMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithTrueKeyLoadOwnPropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithTrueKeyLoadPrototypePropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithTrueKeyMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithFalseKeyLoadOwnPropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithFalseKeyLoadPrototypePropertyHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValWithFalseKeyMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithStringReplaceHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithStringStrictSetterHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithStringSloppySetterHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithSymbolReplaceHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithSymbolStrictSetterHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithSymbolSloppySetterHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithUndefinedKeyReplaceHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithNullKeyReplaceHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithTrueKeyReplaceHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> putByValWithFalseKeyReplaceHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> inByValWithStringHitHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> inByValWithStringMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> inByValWithSymbolHitHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> inByValWithSymbolMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithStringDeleteHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithStringDeleteNonConfigurableHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithStringDeleteMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithSymbolDeleteHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithSymbolDeleteNonConfigurableHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithSymbolDeleteMissHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> checkPrivateBrandHandler();
+MacroAssemblerCodeRef<JITThunkPtrTag> setPrivateBrandHandler();
 
-bool NODELETE doesJSCalls(AccessCase::AccessType);
+#define JSC_DECLARE_VM_INDEPENDENT_LAZY_HANDLER(name, func) MacroAssemblerCodeRef<JITThunkPtrTag> func();
+JSC_FOR_EACH_VM_INDEPENDENT_LAZY_COMMON_THUNK(JSC_DECLARE_VM_INDEPENDENT_LAZY_HANDLER)
+#undef JSC_DECLARE_VM_INDEPENDENT_LAZY_HANDLER
+
+#define JSC_DECLARE_VM_DEPENDENT_LAZY_HANDLER(name, func) MacroAssemblerCodeRef<JITThunkPtrTag> func(VM&);
+JSC_FOR_EACH_VM_DEPENDENT_LAZY_COMMON_THUNK(JSC_DECLARE_VM_DEPENDENT_LAZY_HANDLER)
+#undef JSC_DECLARE_VM_DEPENDENT_LAZY_HANDLER
+
+NODELETE bool doesJSCalls(AccessCase::AccessType);
 
 #if CPU(X86_64)
-static constexpr size_t prologueSizeInBytesDataIC = 1;
+static constexpr size_t prologueSizeInBytesICStub = 1;
+// The call pushes the return address and the prologue pushes the frame pointer.
+static constexpr size_t stackSizeInBytesAfterICStubPrologue = 2 * sizeof(void*);
 #elif CPU(ARM64E)
-static constexpr size_t prologueSizeInBytesDataIC = 4;
+static constexpr size_t prologueSizeInBytesICStub = 4;
+static constexpr size_t stackSizeInBytesAfterICStubPrologue = 0;
 #elif CPU(ARM64)
-static constexpr size_t prologueSizeInBytesDataIC = 0;
-#elif CPU(ARM_THUMB2)
-static constexpr size_t prologueSizeInBytesDataIC = 0;
+static constexpr size_t prologueSizeInBytesICStub = 0;
+static constexpr size_t stackSizeInBytesAfterICStubPrologue = 0;
 #elif CPU(RISCV64)
-static constexpr size_t prologueSizeInBytesDataIC = 0;
+static constexpr size_t prologueSizeInBytesICStub = 0;
+static constexpr size_t stackSizeInBytesAfterICStubPrologue = 0;
 #else
 #error "unsupported architecture"
 #endif

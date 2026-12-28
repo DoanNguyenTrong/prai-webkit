@@ -3,7 +3,7 @@
  *           (C) 1999 Antti Koivisto (koivisto@kde.org)
  *           (C) 2001 Dirk Mueller (mueller@kde.org)
  *           (C) 2006 Alexey Proskuryakov (ap@webkit.org)
- * Copyright (C) 2004, 2005, 2006, 2007, 2008, 2011 Apple Inc. All rights reserved.
+ * Copyright (C) 2004-2026 Apple Inc. All rights reserved.
  * Copyright (C) 2008 Torch Mobile Inc. All rights reserved. (http://www.torchmobile.com/)
  * Copyright (C) 2010 Nokia Corporation and/or its subsidiary(-ies)
  * Copyright (C) 2012 Intel Corporation. All rights reserved.
@@ -29,6 +29,7 @@
 #include "ViewportArguments.h"
 
 #include "Document.h"
+#include "DocumentQuirks.h"
 #include "FrameDestructionObserverInlines.h"
 #include "IntSize.h"
 #include "LocalFrame.h"
@@ -46,7 +47,7 @@ typedef Function<void(ViewportErrorCode, StringView, StringView)> InternalViewpo
 const float ViewportArguments::deprecatedTargetDPI = 160;
 #endif
 
-static inline float clampLengthValue(float value)
+NODELETE static inline float clampLengthValue(float value)
 {
     ASSERT(value != ViewportArguments::ValueDeviceWidth);
     ASSERT(value != ViewportArguments::ValueDeviceHeight);
@@ -57,7 +58,7 @@ static inline float clampLengthValue(float value)
     return value;
 }
 
-static inline float clampScaleValue(float value)
+NODELETE static inline float clampScaleValue(float value)
 {
     ASSERT(value != ViewportArguments::ValueDeviceWidth);
     ASSERT(value != ViewportArguments::ValueDeviceHeight);
@@ -165,12 +166,12 @@ ViewportAttributes ViewportArguments::resolve(const FloatSize& initialViewportSi
     result.orientation = orientation;
     result.shrinkToFit = shrinkToFit;
     result.viewportFit = viewportFit;
-    result.interactiveWidget = interactiveWidget;
+    result.interactiveWidgetValue = interactiveWidgetValue;
 
     return result;
 }
 
-static FloatSize NODELETE convertToUserSpace(const FloatSize& deviceSize, float devicePixelRatio)
+NODELETE static FloatSize convertToUserSpace(const FloatSize& deviceSize, float devicePixelRatio)
 {
     FloatSize result = deviceSize;
     if (devicePixelRatio != 1)
@@ -178,7 +179,7 @@ static FloatSize NODELETE convertToUserSpace(const FloatSize& deviceSize, float 
     return result;
 }
 
-ViewportAttributes computeViewportAttributes(ViewportArguments args, int desktopWidth, int deviceWidth, int deviceHeight, float devicePixelRatio, IntSize visibleViewport)
+ViewportAttributes computeViewportAttributes(const ViewportArguments& args, int desktopWidth, int deviceWidth, int deviceHeight, float devicePixelRatio, IntSize visibleViewport)
 {
     FloatSize initialViewportSize = convertToUserSpace(visibleViewport, devicePixelRatio);
     FloatSize deviceSize = convertToUserSpace(FloatSize(deviceWidth, deviceHeight), devicePixelRatio);
@@ -298,7 +299,7 @@ static bool findBooleanValue(StringView key, StringView value, NOESCAPE const In
     return std::abs(numericPrefix(key, value, errorHandler)) >= 1;
 }
 
-static ViewportFit parseViewportFitValue(StringView key, StringView value, NOESCAPE const InternalViewportErrorHandler& errorHandler)
+static std::optional<ViewportFit> parseViewportFitValue(StringView key, StringView value, NOESCAPE const InternalViewportErrorHandler& errorHandler)
 {
     if (equalLettersIgnoringASCIICase(value, "auto"_s))
         return ViewportFit::Auto;
@@ -309,21 +310,29 @@ static ViewportFit parseViewportFitValue(StringView key, StringView value, NOESC
 
     errorHandler(ViewportErrorCode::UnrecognizedViewportArgumentValue, value, key);
 
-    return ViewportFit::Auto;
+    return std::nullopt;
 }
 
-static InteractiveWidget parseInteractiveWidgetValue(StringView key, StringView value, NOESCAPE const InternalViewportErrorHandler& errorHandler)
+static void setEdgeViewportFit(std::optional<ViewportFit>& edgeViewportFit, StringView key, StringView value, NOESCAPE const InternalViewportErrorHandler& errorHandler)
+{
+    // Ignore an invalid value, as the error message says, rather than treating it as auto, which
+    // would stop this edge from following viewport-fit.
+    if (auto viewportFit = parseViewportFitValue(key, value, errorHandler))
+        edgeViewportFit = *viewportFit;
+}
+
+static InteractiveWidgetValue parseInteractiveWidgetValue(StringView key, StringView value, NOESCAPE const InternalViewportErrorHandler& errorHandler)
 {
     if (equalLettersIgnoringASCIICase(value, "resizes-visual"_s))
-        return InteractiveWidget::ResizesVisual;
+        return InteractiveWidgetValue::ResizesVisual;
     if (equalLettersIgnoringASCIICase(value, "resizes-content"_s))
-        return InteractiveWidget::ResizesContent;
+        return InteractiveWidgetValue::ResizesContent;
     if (equalLettersIgnoringASCIICase(value, "overlays-content"_s))
-        return InteractiveWidget::OverlaysContent;
+        return InteractiveWidgetValue::OverlaysContent;
 
     errorHandler(ViewportErrorCode::UnrecognizedViewportArgumentValue, value, key);
 
-    return InteractiveWidget::ResizesVisual;
+    return InteractiveWidgetValue::ResizesVisual;
 }
 
 static ASCIILiteral viewportErrorMessageTemplate(ViewportErrorCode errorCode)
@@ -342,7 +351,7 @@ static ASCIILiteral viewportErrorMessageTemplate(ViewportErrorCode errorCode)
     return "Unknown viewport error."_s;
 }
 
-static MessageLevel NODELETE viewportErrorMessageLevel(ViewportErrorCode errorCode)
+NODELETE static MessageLevel viewportErrorMessageLevel(ViewportErrorCode errorCode)
 {
     switch (errorCode) {
     case ViewportErrorCode::TruncatedViewportArgumentValue:
@@ -382,7 +391,7 @@ static void reportViewportWarning(Document& document, ViewportErrorCode errorCod
     document.addConsoleMessage(MessageSource::Rendering, viewportErrorMessageLevel(errorCode), message);
 }
 
-void setViewportFeature(ViewportArguments& arguments, StringView key, StringView value, bool metaViewportInteractiveWidgetEnabled, NOESCAPE const ViewportErrorHandler& errorHandler)
+void setViewportFeature(ViewportArguments& arguments, StringView key, StringView value, bool metaViewportInteractiveWidgetEnabled, bool perEdgeViewportFitEnabled, NOESCAPE const ViewportErrorHandler& errorHandler)
 {
     InternalViewportErrorHandler internalErrorHandler = [&errorHandler] (ViewportErrorCode errorCode, StringView replacement1, StringView replacement2) {
         errorHandler(errorCode, viewportErrorMessage(errorCode, replacement1, replacement2));
@@ -408,17 +417,31 @@ void setViewportFeature(ViewportArguments& arguments, StringView key, StringView
 #endif
     else if (equalLettersIgnoringASCIICase(key, "shrink-to-fit"_s))
         arguments.shrinkToFit = findBooleanValue(key, value, internalErrorHandler);
-    else if (equalLettersIgnoringASCIICase(key, "viewport-fit"_s))
-        arguments.viewportFit = parseViewportFitValue(key, value, internalErrorHandler);
+    else if (equalLettersIgnoringASCIICase(key, "viewport-fit"_s)) {
+        arguments.viewportFit = parseViewportFitValue(key, value, internalErrorHandler).value_or(ViewportFit::Auto);
+        // Keys apply in order, and viewport-fit sets every edge, so it overrides the value of any edge before it.
+        arguments.viewportFitTop = std::nullopt;
+        arguments.viewportFitLeft = std::nullopt;
+        arguments.viewportFitBottom = std::nullopt;
+        arguments.viewportFitRight = std::nullopt;
+    } else if (perEdgeViewportFitEnabled && equalLettersIgnoringASCIICase(key, "viewport-fit-top"_s))
+        setEdgeViewportFit(arguments.viewportFitTop, key, value, internalErrorHandler);
+    else if (perEdgeViewportFitEnabled && equalLettersIgnoringASCIICase(key, "viewport-fit-left"_s))
+        setEdgeViewportFit(arguments.viewportFitLeft, key, value, internalErrorHandler);
+    else if (perEdgeViewportFitEnabled && equalLettersIgnoringASCIICase(key, "viewport-fit-bottom"_s))
+        setEdgeViewportFit(arguments.viewportFitBottom, key, value, internalErrorHandler);
+    else if (perEdgeViewportFitEnabled && equalLettersIgnoringASCIICase(key, "viewport-fit-right"_s))
+        setEdgeViewportFit(arguments.viewportFitRight, key, value, internalErrorHandler);
     else if (metaViewportInteractiveWidgetEnabled && equalLettersIgnoringASCIICase(key, "interactive-widget"_s))
-        arguments.interactiveWidget = parseInteractiveWidgetValue(key, value, internalErrorHandler);
+        arguments.interactiveWidgetValue = parseInteractiveWidgetValue(key, value, internalErrorHandler);
     else
         internalErrorHandler(ViewportErrorCode::UnrecognizedViewportArgumentKey, key, { });
 }
 
 void setViewportFeature(ViewportArguments& arguments, Document& document, StringView key, StringView value)
 {
-    setViewportFeature(arguments, key, value, document.settings().metaViewportInteractiveWidgetEnabled(), [&](ViewportErrorCode errorCode, const String& message) {
+    bool interactiveWidgetEnabled = document.settings().metaViewportInteractiveWidgetEnabled() && !document.quirks().shouldIgnoreViewportInteractiveWidget();
+    setViewportFeature(arguments, key, value, interactiveWidgetEnabled, document.settings().perEdgeViewportFitEnabled(), [&](ViewportErrorCode errorCode, const String& message) {
         reportViewportWarning(document, errorCode, message);
     });
 }
@@ -431,6 +454,25 @@ TextStream& operator<<(TextStream& ts, const ViewportArguments& viewportArgument
     ts << '\n' << indent << "(zoom "_s << viewportArguments.zoom << ", minZoom "_s << viewportArguments.minZoom << ", maxZoom "_s << viewportArguments.maxZoom << ')';
 
     return ts;
+}
+
+TextStream& operator<<(TextStream& ts, ViewportFitEdge edge)
+{
+    switch (edge) {
+    case ViewportFitEdge::Contain:
+        return ts << "contain"_s;
+    case ViewportFitEdge::ImplicitCover:
+        return ts << "implicit cover"_s;
+    case ViewportFitEdge::ExplicitCover:
+        return ts << "explicit cover"_s;
+    }
+    ASSERT_NOT_REACHED();
+    return ts;
+}
+
+TextStream& operator<<(TextStream& ts, const ViewportFitEdges& edges)
+{
+    return ts << "top "_s << edges.top << ", left "_s << edges.left << ", bottom "_s << edges.bottom << ", right "_s << edges.right;
 }
 
 } // namespace WebCore

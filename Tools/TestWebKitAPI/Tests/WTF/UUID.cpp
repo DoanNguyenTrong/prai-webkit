@@ -25,6 +25,8 @@
 
 #include "config.h"
 
+#include "Helpers/Test.h"
+
 #include <wtf/UUID.h>
 #include <wtf/text/MakeString.h>
 
@@ -33,7 +35,7 @@ TEST(WTF, BootSessionUUIDIdentity)
     EXPECT_EQ(bootSessionUUIDString(), bootSessionUUIDString());
 }
 
-static String parseAndStringifyUUID(const String& value)
+static RefPtr<StringImpl> parseAndStringifyUUID(StringImpl* value)
 {
     auto uuid = WTF::UUID::parseVersion4(value);
     if (!uuid)
@@ -64,26 +66,26 @@ TEST(WTF, TestUUIDVersion4Parsing)
     for (size_t cptr = 0; cptr < 10; ++cptr) {
         auto createdUUID = WTF::UUID::createVersion4();
         auto createdString = createdUUID.toString();
-        EXPECT_EQ(createdString.length(), 36u);
-        EXPECT_EQ(createdString[14], '4');
-        EXPECT_TRUE(createdString[19] == '8' || createdString[19] == '9' || createdString[19] == 'a' || createdString[19] == 'b');
+        EXPECT_EQ(length(createdString), 36u);
+        EXPECT_EQ(codeUnitAt(createdString, 14), '4');
+        EXPECT_TRUE(codeUnitAt(createdString, 19) == '8' || codeUnitAt(createdString, 19) == '9' || codeUnitAt(createdString, 19) == 'a' || codeUnitAt(createdString, 19) == 'b');
 
-        auto uuid = WTF::UUID::parseVersion4(createdString);
+        auto uuid = WTF::UUID::parseVersion4(createdString.get());
         EXPECT_TRUE(!!uuid);
         EXPECT_EQ(*uuid, createdUUID);
     }
 
-    String testNormal = "12345678-9abc-4de0-89ab-0123456789ab"_s;
+    RefPtr<StringImpl> testNormal = "12345678-9abc-4de0-89ab-0123456789ab"_si;
     EXPECT_EQ(parseAndStringifyUUID(testNormal), testNormal);
 
-    String test8000 = "12345678-9abc-4de0-8000-0123456789ab"_s;
+    RefPtr<StringImpl> test8000 = "12345678-9abc-4de0-8000-0123456789ab"_si;
     EXPECT_EQ(parseAndStringifyUUID(test8000), test8000);
 
-    String testBfff = "12345678-9abc-4de0-Bfff-0123456789ab"_s;
-    EXPECT_EQ(parseAndStringifyUUID(testBfff), testBfff.convertToASCIILowercase());
+    RefPtr<StringImpl> testBfff = "12345678-9abc-4de0-Bfff-0123456789ab"_si;
+    EXPECT_EQ(parseAndStringifyUUID(testBfff), convertToASCIILowercase(testBfff));
 
-    String testAd12 = "6ef944c1-5cb8-48aa-Ad12-C5f823f005c3"_s;
-    EXPECT_EQ(parseAndStringifyUUID(testAd12), testAd12.convertToASCIILowercase());
+    RefPtr<StringImpl> testAd12 = "6ef944c1-5cb8-48aa-Ad12-C5f823f005c3"_si;
+    EXPECT_EQ(parseAndStringifyUUID(testAd12), convertToASCIILowercase(testAd12));
 }
 
 // parseInteger() silently accepts a single leading '+', so UUID::parse() must
@@ -106,11 +108,62 @@ TEST(WTF, UUIDParseRejectsLeadingPlusInEachSegment)
 
 TEST(WTF, TestUUIDVersion4MakeString)
 {
-    String testNormal = "12345678-9abc-4de0-89ab-0123456789ab"_s;
-    auto uuid = WTF::UUID::parseVersion4(testNormal);
+    RefPtr<StringImpl> testNormal = "12345678-9abc-4de0-89ab-0123456789ab"_si;
+    auto uuid = WTF::UUID::parseVersion4(testNormal.get());
     EXPECT_TRUE(!!uuid);
     EXPECT_EQ(makeString(uuid.value()), testNormal);
     EXPECT_EQ(makeString("keyframe-"_s, uuid.value()), makeString("keyframe-"_s, testNormal));
 
     EXPECT_EQ(WTF::StringTypeAdapter<WTF::UUID>(uuid.value()).length(), 36U);
+}
+
+// tryCreate() is the only way to build a UUID out of raw bytes, so it has to reject
+// everything the reserved empty and deleted values would otherwise let through.
+TEST(WTF, UUIDTryCreateFromSpan)
+{
+    constexpr auto valid = WTF::toArray<uint8_t>({ 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0x4d, 0xe0, 0x89, 0xab, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab });
+    constexpr auto empty = WTF::toArray<uint8_t>({ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    constexpr auto seventeenBytes = WTF::toArray<uint8_t>({ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+
+    EXPECT_FALSE(!!WTF::UUID::tryCreate({ }));
+    EXPECT_FALSE(!!WTF::UUID::tryCreate(std::span { valid }.first(15)));
+    EXPECT_FALSE(!!WTF::UUID::tryCreate(seventeenBytes));
+    EXPECT_FALSE(!!WTF::UUID::tryCreate(empty));
+
+    // The deleted value is 1 as a UInt128, whose byte pattern depends on endianness.
+    UInt128 deletedValue = 1;
+    EXPECT_FALSE(!!WTF::UUID::tryCreate(asByteSpan(deletedValue)));
+
+    auto uuid = WTF::UUID::tryCreate(valid);
+    EXPECT_TRUE(!!uuid);
+    EXPECT_TRUE(equalSpans(uuid->span(), std::span { valid }));
+}
+
+// The generated IPC decoder builds a UUID out of the two halves it decoded, so that overload
+// has to reject the reserved values just like the span one does.
+TEST(WTF, UUIDTryCreateFromHighAndLow)
+{
+    EXPECT_FALSE(!!WTF::UUID::tryCreate(0, 0));
+    EXPECT_FALSE(!!WTF::UUID::tryCreate(0, 1));
+
+    EXPECT_TRUE(!!WTF::UUID::tryCreate(0, 2));
+    EXPECT_TRUE(!!WTF::UUID::tryCreate(1, 0));
+    EXPECT_TRUE(!!WTF::UUID::tryCreate(1, 1));
+
+    auto uuid = WTF::UUID::tryCreate(0x123456789abc4de0ULL, 0x89ab0123456789abULL);
+    EXPECT_TRUE(!!uuid);
+    EXPECT_EQ(uuid->high(), 0x123456789abc4de0ULL);
+    EXPECT_EQ(uuid->low(), 0x89ab0123456789abULL);
+    EXPECT_EQ(makeString(*uuid), "12345678-9abc-4de0-89ab-0123456789ab"_s);
+}
+
+// UUIDCanonicalForm renders bits a UUID cannot hold, and has to agree with a UUID on bits it can.
+TEST(WTF, UUIDCanonicalForm)
+{
+    EXPECT_EQ(makeString(WTF::UUIDCanonicalForm { }), "00000000-0000-0000-0000-000000000000"_s);
+    EXPECT_EQ(makeString(WTF::UUIDCanonicalForm { 0, 1 }), "00000000-0000-0000-0000-000000000001"_s);
+
+    auto uuid = WTF::UUID::tryCreate(0x123456789abc4de0ULL, 0x89ab0123456789abULL);
+    EXPECT_TRUE(!!uuid);
+    EXPECT_EQ(makeString(WTF::UUIDCanonicalForm { uuid->high(), uuid->low() }), makeString(*uuid));
 }

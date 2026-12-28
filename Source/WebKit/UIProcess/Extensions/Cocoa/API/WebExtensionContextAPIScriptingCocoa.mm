@@ -51,34 +51,35 @@
 #import "_WKFrameTreeNode.h"
 #import <WebCore/UserStyleSheet.h>
 #import <wtf/BlockPtr.h>
+#import <wtf/Borrow.h>
 #import <wtf/cocoa/VectorCocoa.h>
 
 namespace WebKit {
 
 using namespace WebExtensionDynamicScripts;
 
-static NSString * const idKey = @"id";
-static NSString * const matchesKey = @"matches";
-static NSString * const excludeMatchesKey = @"excludeMatches";
-static NSString * const persistAcrossSessionsKey = @"persistAcrossSessions";
-static NSString * const jsKey = @"js";
-static NSString * const cssKey = @"css";
-static NSString * const cssOriginKey = @"cssOrigin";
-static NSString * const allFramesKey = @"allFrames";
-static NSString * const runAtKey = @"runAt";
-static NSString * const userValue = @"user";
-static NSString * const authorValue = @"author";
+static constexpr auto idKey = "id"_s;
+static constexpr auto matchesKey = "matches"_s;
+static constexpr auto excludeMatchesKey = "excludeMatches"_s;
+static constexpr auto persistAcrossSessionsKey = "persistAcrossSessions"_s;
+static constexpr auto jsKey = "js"_s;
+static constexpr auto cssKey = "css"_s;
+static constexpr auto cssOriginKey = "cssOrigin"_s;
+static constexpr auto allFramesKey = "allFrames"_s;
+static constexpr auto runAtKey = "runAt"_s;
+static constexpr auto userValue = "user"_s;
+static constexpr auto authorValue = "author"_s;
 
-static NSString * const worldKey = @"world";
-static NSString * const mainWorld = @"main";
-static NSString * const isolatedWorld = @"isolated";
+static constexpr auto worldKey = "world"_s;
+static constexpr auto mainWorld = "main"_s;
+static constexpr auto isolatedWorld = "isolated"_s;
 
 static Ref<JSON::Array> toJSONSerialization(const Vector<String>& items)
 {
     Ref result = JSON::Array::create();
 
-    for (const auto& item : items)
-        result->pushString(item);
+    for (const auto& item : borrow(items))
+        result->pushString(item.impl());
 
     return result;
 }
@@ -87,13 +88,13 @@ static Vector<Ref<JSON::Object>> toJSONSerialization(const Vector<WebExtensionRe
 {
     Vector<Ref<JSON::Object>> result;
 
-    for (const auto& parameters : scripts) {
+    for (const auto& parameters : borrow(scripts)) {
         Ref object = JSON::Object::create();
 
         ASSERT(parameters.matchPatterns);
         ASSERT(parameters.persistent);
 
-        object->setString(idKey, parameters.identifier);
+        object->setString(idKey, parameters.identifier.impl());
         object->setArray(matchesKey, toJSONSerialization(parameters.matchPatterns.value()));
         object->setBoolean(persistAcrossSessionsKey, parameters.persistent.value());
 
@@ -110,7 +111,7 @@ static Vector<Ref<JSON::Object>> toJSONSerialization(const Vector<WebExtensionRe
             object->setBoolean(allFramesKey, parameters.allFrames.value());
 
         if (parameters.injectionTime)
-            object->setString(runAtKey, toWebAPI(parameters.injectionTime.value()));
+            object->setString(runAtKey, toWebAPI(parameters.injectionTime.value()).impl());
 
         if (parameters.styleLevel)
             object->setString(cssOriginKey, parameters.styleLevel.value() == WebCore::UserStyleLevel::User ? userValue : authorValue);
@@ -129,7 +130,7 @@ bool WebExtensionContext::isScriptingMessageAllowed(IPC::Decoder& message)
     return isLoadedAndPrivilegedMessage(message) && hasPermission(WebExtensionPermission::scripting());
 }
 
-void WebExtensionContext::scriptingExecuteScript(const WebExtensionScriptInjectionParameters& parameters, bool userGesture, CompletionHandler<void(Expected<InjectionResults, WebExtensionError>&&)>&& completionHandler)
+void WebExtensionContext::scriptingExecuteScript(const WebExtensionScriptInjectionParameters& parameters, bool userGesture, CompletionHandler<void(std::expected<InjectionResults, WebExtensionError>&&)>&& completionHandler)
 {
     static NSString * const apiName= @"scripting.executeScript()";
 
@@ -160,7 +161,7 @@ void WebExtensionContext::scriptingExecuteScript(const WebExtensionScriptInjecti
     });
 }
 
-void WebExtensionContext::scriptingInsertCSS(const WebExtensionScriptInjectionParameters& parameters, CompletionHandler<void(Expected<void, WebExtensionError>&&)>&& completionHandler)
+void WebExtensionContext::scriptingInsertCSS(const WebExtensionScriptInjectionParameters& parameters, CompletionHandler<void(std::expected<void, WebExtensionError>&&)>&& completionHandler)
 {
     static NSString * const apiName= @"scripting.insertCSS()";
 
@@ -186,13 +187,13 @@ void WebExtensionContext::scriptingInsertCSS(const WebExtensionScriptInjectionPa
         auto injectedFrames = parameters.frameIdentifiers ? WebCore::UserContentInjectedFrames::InjectInTopFrameOnly : WebCore::UserContentInjectedFrames::InjectInAllFrames;
 
         auto styleSheetPairs = getSourcePairsForParameters(parameters, *this);
-        injectStyleSheets(styleSheetPairs, webView, Ref { *m_contentScriptWorld }, parameters.styleLevel, injectedFrames, *this);
+        injectStyleSheets(styleSheetPairs, webView, Ref { *m_contentScriptWorld }, parameters.styleLevel, injectedFrames, *tab, *this);
 
         completionHandler({ });
     });
 }
 
-void WebExtensionContext::scriptingRemoveCSS(const WebExtensionScriptInjectionParameters& parameters, CompletionHandler<void(Expected<void, WebExtensionError>&&)>&& completionHandler)
+void WebExtensionContext::scriptingRemoveCSS(const WebExtensionScriptInjectionParameters& parameters, CompletionHandler<void(std::expected<void, WebExtensionError>&&)>&& completionHandler)
 {
     if (m_dynamicallyInjectedUserStyleSheets.isEmpty()) {
         completionHandler({ });
@@ -225,7 +226,7 @@ void WebExtensionContext::scriptingRemoveCSS(const WebExtensionScriptInjectionPa
     completionHandler({ });
 }
 
-void WebExtensionContext::scriptingRegisterContentScripts(const Vector<WebExtensionRegisteredScriptParameters>& scripts, CompletionHandler<void(Expected<void, WebExtensionError>&&)>&& completionHandler)
+void WebExtensionContext::scriptingRegisterContentScripts(const Vector<WebExtensionRegisteredScriptParameters>& scripts, CompletionHandler<void(std::expected<void, WebExtensionError>&&)>&& completionHandler)
 {
     static NSString * const apiName= @"scripting.registerContentScripts()";
 
@@ -244,25 +245,26 @@ void WebExtensionContext::scriptingRegisterContentScripts(const Vector<WebExtens
         }
 
         InjectedContentVector injectedContents;
-        for (auto& parameters : scripts) {
+        for (auto& parameters : borrow(scripts)) {
             auto injectedContent = injectedContentsMap.get(parameters.identifier);
             m_registeredScriptsMap.set(parameters.identifier, WebExtensionRegisteredScript::create(*this, parameters, injectedContent));
             injectedContents.append(WTF::move(injectedContent));
         }
 
         addInjectedContent(injectedContents);
+        addTemporaryInjectedContent(injectedContents);
 
         completionHandler({ });
     });
 }
 
-void WebExtensionContext::scriptingUpdateRegisteredScripts(const Vector<WebExtensionRegisteredScriptParameters>& scripts, CompletionHandler<void(Expected<void, WebExtensionError>&&)>&& completionHandler)
+void WebExtensionContext::scriptingUpdateRegisteredScripts(const Vector<WebExtensionRegisteredScriptParameters>& scripts, CompletionHandler<void(std::expected<void, WebExtensionError>&&)>&& completionHandler)
 {
     static NSString * const apiName= @"scripting.updateContentScripts()";
 
     Vector<WebExtensionRegisteredScriptParameters> updatedParameters;
 
-    for (auto parameters : scripts) {
+    for (auto parameters : borrow(scripts)) {
         auto scriptID = parameters.identifier;
         RefPtr registeredScript = m_registeredScriptsMap.get(scriptID);
         if (!registeredScript) {
@@ -289,7 +291,7 @@ void WebExtensionContext::scriptingUpdateRegisteredScripts(const Vector<WebExten
         }
 
         InjectedContentVector injectedContents;
-        for (auto& parameters : scripts) {
+        for (auto& parameters : borrow(scripts)) {
             auto scriptID = parameters.identifier;
             RefPtr registeredScript = m_registeredScriptsMap.get(scriptID);
             ASSERT(registeredScript);
@@ -299,6 +301,7 @@ void WebExtensionContext::scriptingUpdateRegisteredScripts(const Vector<WebExten
 
             registeredScript->updateParameters(parameters);
             registeredScript->removeUserScriptsAndStyleSheets(scriptID);
+            removeTemporaryInjectedContent(scriptID);
 
             auto injectedContent = injectedContentsMap.get(scriptID);
             registeredScript->updateInjectedContent(injectedContent);
@@ -306,21 +309,22 @@ void WebExtensionContext::scriptingUpdateRegisteredScripts(const Vector<WebExten
         }
 
         addInjectedContent(injectedContents);
+        addTemporaryInjectedContent(injectedContents);
 
         completionHandler({ });
     });
 }
 
-void WebExtensionContext::scriptingGetRegisteredScripts(const Vector<String>& scriptIDs, CompletionHandler<void(Expected<Vector<WebExtensionRegisteredScriptParameters>, WebExtensionError>&&)>&& completionHandler)
+void WebExtensionContext::scriptingGetRegisteredScripts(const Vector<String>& scriptIDs, CompletionHandler<void(std::expected<Vector<WebExtensionRegisteredScriptParameters>, WebExtensionError>&&)>&& completionHandler)
 {
     Vector<WebExtensionRegisteredScriptParameters> scripts;
 
     if (scriptIDs.isEmpty()) {
         // Return all registered scripts if no filter is specififed.
-        for (auto& entry : m_registeredScriptsMap)
-            scripts.append(entry.value.get().parameters());
+        for (auto& entry : borrow(m_registeredScriptsMap))
+            scripts.append(protect(entry.value.get())->parameters());
     } else {
-        for (auto& scriptID : scriptIDs) {
+        for (auto& scriptID : borrow(scriptIDs)) {
             RefPtr registeredScript = m_registeredScriptsMap.get(scriptID);
             if (!registeredScript)
                 continue;
@@ -332,14 +336,14 @@ void WebExtensionContext::scriptingGetRegisteredScripts(const Vector<String>& sc
     completionHandler(WTF::move(scripts));
 }
 
-void WebExtensionContext::scriptingUnregisterContentScripts(const Vector<String>& scriptIDs, CompletionHandler<void(Expected<void, WebExtensionError>&&)>&& completionHandler)
+void WebExtensionContext::scriptingUnregisterContentScripts(const Vector<String>& scriptIDs, CompletionHandler<void(std::expected<void, WebExtensionError>&&)>&& completionHandler)
 {
-    static NSString * const apiName = @"scripting.unregisterContentScripts()";
+    static constexpr auto apiName = "scripting.unregisterContentScripts()"_s;
 
     // Remove all registered scripts if no filter is specififed.
     auto ids = scriptIDs.isEmpty() ? copyToVector(m_registeredScriptsMap.keys()) : scriptIDs;
 
-    for (auto& scriptID : ids) {
+    for (auto& scriptID : borrow(ids)) {
         if (!m_registeredScriptsMap.contains(scriptID)) {
             completionHandler(toWebExtensionError(apiName, nullString(), makeString("no script with ID '"_s, scriptID, "'"_s)));
             return;
@@ -352,9 +356,11 @@ void WebExtensionContext::scriptingUnregisterContentScripts(const Vector<String>
             return;
         }
 
-        for (auto& scriptID : ids) {
+        for (auto& scriptID : borrow(ids)) {
             if (RefPtr registeredScript = m_registeredScriptsMap.take(scriptID))
                 registeredScript->removeUserScriptsAndStyleSheets(scriptID);
+
+            removeTemporaryInjectedContent(scriptID);
         }
 
         completionHandler({ });
@@ -387,7 +393,7 @@ void WebExtensionContext::loadRegisteredContentScripts()
         }
 
         InjectedContentVector injectedContents;
-        for (auto& parameters : parametersVector) {
+        for (auto& parameters : borrow(parametersVector)) {
             auto injectedContent = injectedContentsMap.get(parameters.identifier);
             m_registeredScriptsMap.set(parameters.identifier, WebExtensionRegisteredScript::create(*this, parameters, injectedContent));
             injectedContents.append(WTF::move(injectedContent));
@@ -403,7 +409,7 @@ void WebExtensionContext::clearRegisteredContentScripts()
 
     registeredContentScriptsStore()->deleteDatabase([](const String& errorMessage) {
         if (!errorMessage.isEmpty())
-            RELEASE_LOG_ERROR(Extensions, "Failed to delete registered content scripts database. Error: %s", errorMessage.utf8().data());
+            RELEASE_LOG_ERROR(Extensions, "Failed to delete registered content scripts database. Error: %s", errorMessage);
     });
 }
 
@@ -411,7 +417,7 @@ bool WebExtensionContext::createInjectedContentForScripts(const Vector<WebExtens
 {
     Vector<String> idsToAdd;
 
-    for (auto& parameters : scripts) {
+    for (auto& parameters : borrow(scripts)) {
         auto scriptID = parameters.identifier;
 
         if (firstTimeRegistration == FirstTimeRegistration::Yes && (m_registeredScriptsMap.contains(scriptID) || idsToAdd.contains(scriptID))) {

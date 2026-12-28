@@ -25,15 +25,14 @@
 
 #pragma once
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
-#include "WebGPUObjectDescriptorBase.h"
-#include <optional>
+#include <WebCore/WebGPUCppAPI.h>
 
 namespace WebKit::WebGPU {
 
-struct RenderBundleDescriptor : public ObjectDescriptorBase { };
+using RenderBundleDescriptor = ::WebGPU::RenderBundleDescriptor;
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

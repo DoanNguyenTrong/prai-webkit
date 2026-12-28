@@ -167,8 +167,6 @@ public:
     bool isClassContext() const { return m_isClassContext; }
     bool hasTailCalls() const { return m_hasTailCalls; }
     void setHasTailCalls() { m_hasTailCalls = true; }
-    bool allowDirectEvalCache() const { return !(m_features & NoEvalCacheFeature); }
-    bool usesImportMeta() const { return m_features & ImportMetaFeature; }
     bool isBuiltinDefaultClassConstructor() const { return m_isBuiltinDefaultClassConstructor; }
 
     bool hasExpressionInfo() { return !m_expressionInfo->isEmpty(); }
@@ -220,13 +218,8 @@ public:
     unsigned numberOfConstantIdentifierSets() const { return m_rareData ? m_rareData->m_constantIdentifierSets.size() : 0; }
     const FixedVector<IdentifierSet>& constantIdentifierSets() { ASSERT(m_rareData); return m_rareData->m_constantIdentifierSets; }
 
-    // Jumps
-    size_t numberOfJumpTargets() const { return m_jumpTargets.size(); }
-    unsigned jumpTarget(int index) const { return m_jumpTargets[index]; }
-    unsigned lastJumpTarget() const { return m_jumpTargets.last(); }
-
-    UnlinkedHandlerInfo* NODELETE handlerForBytecodeIndex(BytecodeIndex, RequiredHandler = RequiredHandler::AnyHandler);
-    UnlinkedHandlerInfo* NODELETE handlerForIndex(unsigned, RequiredHandler = RequiredHandler::AnyHandler);
+    NODELETE UnlinkedHandlerInfo* handlerForBytecodeIndex(BytecodeIndex, RequiredHandler = RequiredHandler::AnyHandler);
+    NODELETE UnlinkedHandlerInfo* handlerForIndex(unsigned, RequiredHandler = RequiredHandler::AnyHandler);
 
     bool isBuiltinFunction() const { return m_isBuiltinFunction; }
 
@@ -234,7 +227,7 @@ public:
     SuperBinding superBinding() const { return static_cast<SuperBinding>(m_superBinding); }
     JSParserScriptMode scriptMode() const { return static_cast<JSParserScriptMode>(m_scriptMode); }
 
-    const JSInstructionStream& NODELETE instructions() const;
+    NODELETE const JSInstructionStream& instructions() const;
     const JSInstruction* instructionAt(BytecodeIndex index) const { return instructions().at(index).ptr(); }
     unsigned bytecodeOffset(const JSInstruction* instruction)
     {
@@ -275,31 +268,8 @@ public:
     bool hasRareData() const { return m_rareData.get(); }
 
     ExpressionInfo::Entry expressionInfoForBytecodeIndex(BytecodeIndex);
-    LineColumn lineColumnForBytecodeIndex(BytecodeIndex);
 
     bool typeProfilerExpressionInfoForBytecodeOffset(unsigned bytecodeOffset, unsigned& startDivot, unsigned& endDivot);
-
-    void recordParse(CodeFeatures features, LexicallyScopedFeatures lexicallyScopedFeatures, bool hasCapturedVariables, unsigned lineCount, unsigned endColumn)
-    {
-        m_features = features;
-        m_lexicallyScopedFeatures = lexicallyScopedFeatures;
-        m_hasCapturedVariables = hasCapturedVariables;
-        m_lineCount = lineCount;
-        // For the UnlinkedCodeBlock, startColumn is always 0.
-        m_endColumn = endColumn;
-    }
-
-    StringImpl* sourceURLDirective() const { return m_sourceURLDirective.get(); }
-    StringImpl* sourceMappingURLDirective() const { return m_sourceMappingURLDirective.get(); }
-    void setSourceURLDirective(const String& sourceURL) { m_sourceURLDirective = sourceURL.impl(); }
-    void setSourceMappingURLDirective(const String& sourceMappingURL) { m_sourceMappingURLDirective = sourceMappingURL.impl(); }
-
-    CodeFeatures codeFeatures() const { return m_features; }
-    LexicallyScopedFeatures lexicallyScopedFeatures() const { return m_lexicallyScopedFeatures; }
-    bool hasCapturedVariables() const { return m_hasCapturedVariables; }
-    unsigned lineCount() const { return m_lineCount; }
-    ALWAYS_INLINE unsigned startColumn() const { return 0; }
-    unsigned endColumn() const { return m_endColumn; }
 
     const FixedVector<JSInstructionStream::Offset>& opProfileControlFlowBytecodeOffsets() const
     {
@@ -340,7 +310,7 @@ public:
         return PrivateBrandRequirement::None;
     }
 
-    void NODELETE dump(PrintStream&) const;
+    NODELETE void dump(PrintStream&) const;
 
     BytecodeLivenessAnalysis& livenessAnalysis(CodeBlock* codeBlock)
     {
@@ -364,7 +334,7 @@ public:
     DFG::ExitProfile& exitProfile() LIFETIME_BOUND { return m_exitProfile; }
 #endif
 
-    UnlinkedMetadataTable& metadata() { return m_metadata.get(); }
+    UnlinkedMetadataTable& metadata() LIFETIME_BOUND { return m_metadata.get(); }
 
     size_t metadataSizeInBytes()
     {
@@ -386,7 +356,7 @@ public:
     bool hasIdentifier(UniquedStringImpl*);
 #endif
 
-    int32_t NODELETE thresholdForJIT(int32_t threshold);
+    NODELETE int32_t thresholdForJIT(int32_t threshold);
 
 protected:
     UnlinkedCodeBlock(VM&, Structure*, CodeType, const ExecutableInfo&, OptionSet<CodeGenerationMode>);
@@ -401,8 +371,6 @@ protected:
 private:
     friend class BytecodeRewriter;
     friend class UnlinkedCodeBlockGenerator;
-    template<typename Traits>
-    friend class BytecodeGeneratorBase;
 
     template<typename CodeBlockType>
     friend class CachedCodeBlock;
@@ -422,7 +390,6 @@ private:
     unsigned m_numCalleeLocals : 31;
     unsigned m_isConstructor : 1;
     unsigned m_numParameters : 31;
-    unsigned m_hasCapturedVariables : 1;
 
     unsigned m_isBuiltinFunction : 1;
     unsigned m_isBuiltinDefaultClassConstructor : 1;
@@ -438,7 +405,6 @@ private:
     unsigned m_age : 3;
     static_assert(((1U << 3) - 1) >= maxAge);
     bool m_hasCheckpoints : 1;
-    LexicallyScopedFeatures m_lexicallyScopedFeatures : bitWidthOfLexicallyScopedFeatures { 0 };
     TriState m_quickDFGTierUp : 2 { TriState::Indeterminate };
     bool m_quickFTLTierUp : 1 { false };
 
@@ -448,17 +414,10 @@ public:
     RefPtr<BaselineJITCode> m_unlinkedBaselineCode;
 #endif
 private:
-    CodeFeatures m_features { 0 };
     SourceParseMode m_parseMode;
     OptionSet<CodeGenerationMode> m_codeGenerationMode;
+    BaselineExecutionCounter m_llintExecuteCounter;
 
-    unsigned m_lineCount { 0 };
-    unsigned m_endColumn { UINT_MAX };
-
-    PackedRefPtr<StringImpl> m_sourceURLDirective;
-    PackedRefPtr<StringImpl> m_sourceMappingURLDirective;
-
-    FixedVector<JSInstructionStream::Offset> m_jumpTargets;
     const Ref<UnlinkedMetadataTable> m_metadata;
     std::unique_ptr<JSInstructionStream> m_instructions;
     std::unique_ptr<BytecodeLivenessAnalysis> m_liveness;
@@ -479,7 +438,7 @@ public:
     struct RareData {
         WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(RareData, UnlinkedCodeBlock_RareData);
 
-        size_t NODELETE sizeInBytes(const AbstractLocker&) const;
+        NODELETE size_t sizeInBytes(const AbstractLocker&) const;
 
         FixedVector<UnlinkedHandlerInfo> m_exceptionHandlers;
 
@@ -491,7 +450,7 @@ public:
             unsigned m_startDivot;
             unsigned m_endDivot;
         };
-        UncheckedKeyHashMap<unsigned, TypeProfilerExpressionRange> m_typeProfilerInfoMap;
+        HashMap<unsigned, TypeProfilerExpressionRange> m_typeProfilerInfoMap;
         FixedVector<JSInstructionStream::Offset> m_opProfileControlFlowBytecodeOffsets;
         FixedVector<BitVector> m_bitVectors;
         FixedVector<IdentifierSet> m_constantIdentifierSets;
@@ -500,7 +459,11 @@ public:
         unsigned m_privateBrandRequirement : 1;
     };
 
-    int outOfLineJumpOffset(JSInstructionStream::Offset);
+    ALWAYS_INLINE int outOfLineJumpOffset(JSInstructionStream::Offset bytecodeOffset)
+    {
+        ASSERT(m_outOfLineJumpTargets.contains(bytecodeOffset));
+        return m_outOfLineJumpTargets.get(bytecodeOffset);
+    }
     int outOfLineJumpOffset(const JSInstructionStream::Ref& instruction)
     {
         return outOfLineJumpOffset(instruction.offset());
@@ -517,12 +480,11 @@ public:
     BaselineExecutionCounter& llintExecuteCounter() LIFETIME_BOUND { return m_llintExecuteCounter; }
 
 private:
-    using OutOfLineJumpTargets = UncheckedKeyHashMap<JSInstructionStream::Offset, int>;
+    using OutOfLineJumpTargets = HashMap<JSInstructionStream::Offset, int>;
 
     OutOfLineJumpTargets m_outOfLineJumpTargets;
     std::unique_ptr<RareData> m_rareData;
     std::unique_ptr<ExpressionInfo> m_expressionInfo;
-    BaselineExecutionCounter m_llintExecuteCounter;
     FixedVector<UnlinkedValueProfile> m_valueProfiles;
     FixedVector<UnlinkedArrayProfile> m_arrayProfiles;
     FixedVector<BinaryArithProfile> m_binaryArithProfiles;
@@ -530,7 +492,7 @@ private:
 
 #if ASSERT_ENABLED
     Lock m_cachedIdentifierUidsLock;
-    UncheckedKeyHashSet<UniquedStringImpl*> m_cachedIdentifierUids;
+    HashSet<UniquedStringImpl*> m_cachedIdentifierUids;
 #endif
 
 protected:

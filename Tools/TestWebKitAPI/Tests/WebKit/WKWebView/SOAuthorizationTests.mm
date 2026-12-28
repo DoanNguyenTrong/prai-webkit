@@ -29,6 +29,7 @@
 
 #import "ClassMethodSwizzler.h"
 #import "Helpers/cocoa/HTTPServer.h"
+#import "Helpers/cocoa/SiteIsolationTestUtilities.h"
 #import "InstanceMethodSwizzler.h"
 #import "Helpers/PlatformUtilities.h"
 #import "Helpers/Test.h"
@@ -38,14 +39,22 @@
 #import <WebKit/WKNavigationDelegatePrivate.h>
 #import <WebKit/WKNavigationPrivate.h>
 #import <WebKit/WKPreferencesPrivate.h>
+#import <WebKit/WKProcessPoolPrivate.h>
 #import <WebKit/WKWebViewPrivate.h>
 #import <WebKit/_WKFeature.h>
+#import <WebKit/_WKInspector.h>
+#import <WebKit/_WKInspectorDelegate.h>
+#import <WebKit/_WKInspectorPrivateForTesting.h>
+#import <pal/cocoa/SPIConstants.h>
 #import <pal/spi/cocoa/AuthKitSPI.h>
 #import <wtf/BlockPtr.h>
+#import <wtf/NeverDestroyed.h>
 #import <wtf/RetainPtr.h>
 #import <wtf/StdLibExtras.h>
 #import <wtf/StringPrintStream.h>
 #import <wtf/URL.h>
+#import <wtf/WeakObjCPtr.h>
+#import <wtf/cocoa/SpanCocoa.h>
 #import <wtf/darwin/DispatchExtras.h>
 #import <wtf/text/MakeString.h>
 #import <wtf/text/WTFString.h>
@@ -121,6 +130,18 @@ static constexpr auto parentTemplate =
 "</script>"
 "</html>";
 
+static constexpr auto wasmModuleParentTemplate =
+"<html>"
+"<iframe src='%s'></iframe>"
+"<script>"
+"window.addEventListener('message', (event) => {"
+"    window.webkit.messageHandlers.testHandler.postMessage(event.data);"
+"    if (event.data == 'Hello.')"
+"        event.source.postMessage(new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])), '*');"
+"});"
+"</script>"
+"</html>";
+
 static constexpr auto iframeTemplate =
 "<html>"
 "<script>"
@@ -136,8 +157,10 @@ static constexpr auto samlResponse =
 "</script>"
 "</html>";
 
+#if PLATFORM(MAC)
 constexpr Seconds actionAbsenceTimeout = 300_ms;
 constexpr Seconds actionDoneTimeout = 1000_ms;
+#endif
 
 static RetainPtr<WKNavigationAction> delegateNavigationAction;
 
@@ -378,7 +401,10 @@ static void overrideSetDelegate(id self, SEL, id<SOAuthorizationDelegate> delega
 static void overrideBeginAuthorizationWithURL(id, SEL, NSURL *url, NSDictionary *headers, NSData *body)
 {
     EXPECT_TRUE(headers != nil);
-    EXPECT_TRUE((body == nil) ^ haveHttpBody);
+    // AppSSO declares the body nonnull, so a request without one sends an empty body.
+    EXPECT_TRUE(body != nil);
+    if (!haveHttpBody)
+        EXPECT_EQ(body.length, 0u);
     if (haveHttpBody)
         httpBody = body;
     EXPECT_FALSE(authorizationPerformed);
@@ -463,7 +489,7 @@ WTF_ATTRIBUTE_PRINTF_MATCHES(1, "%s")
 static String generateHTML(const char* templateHTML, const String& substitute)
 {
     StringPrintStream stream;
-    stream.printf(templateHTML, substitute.utf8().data());
+    SAFE_PRINTSTREAM_PRINTF(stream, templateHTML, makeUTF8CString(substitute));
     return stream.toString();
 }
 
@@ -471,7 +497,7 @@ WTF_ATTRIBUTE_PRINTF_MATCHES(1, "%s %s %s")
 static String generateOpenerHTML(const char* templateHTML, const String& substitute, const String& optionalSubstitute1 = emptyString(), const String& optionalSubstitute2 = emptyString())
 {
     StringPrintStream stream;
-    stream.printf(templateHTML, substitute.utf8().data(), optionalSubstitute1.utf8().data(), optionalSubstitute2.utf8().data());
+    SAFE_PRINTSTREAM_PRINTF(stream, templateHTML, makeUTF8CString(substitute), makeUTF8CString(optionalSubstitute1), makeUTF8CString(optionalSubstitute2));
     return stream.toString();
 }
 
@@ -482,9 +508,9 @@ ALLOW_NONLITERAL_FORMAT_END
 static void checkAuthorizationOptions(bool userActionInitiated, String initiatorOrigin, int initiatingAction, String path = { })
 {
     EXPECT_TRUE(gAuthorization);
-    EXPECT_EQ(((NSNumber *)[gAuthorization authorizationOptions][SOAuthorizationOptionUserActionInitiated]).boolValue, userActionInitiated);
-    EXPECT_WK_STREQ([gAuthorization authorizationOptions][SOAuthorizationOptionInitiatorOrigin], initiatorOrigin);
-    EXPECT_EQ(((NSNumber *)[gAuthorization authorizationOptions][SOAuthorizationOptionInitiatingAction]).intValue, initiatingAction);
+    EXPECT_EQ(((NSNumber *)[gAuthorization authorizationOptions][PAL::SOAuthorizationOptionUserActionInitiated]).boolValue, userActionInitiated);
+    EXPECT_WK_STREQ([gAuthorization authorizationOptions][PAL::SOAuthorizationOptionInitiatorOrigin], initiatorOrigin);
+    EXPECT_EQ(((NSNumber *)[gAuthorization authorizationOptions][PAL::SOAuthorizationOptionInitiatingAction]).intValue, initiatingAction);
     if (!path.isNull())
         EXPECT_WK_STREQ([gAuthorization authorizationOptions][kSOAuthorizationOptionInitiatingPath], path);
 }
@@ -500,7 +526,51 @@ static void checkAuthorizationOptions(bool userActionInitiated, String initiator
 #define SWIZZLE_AKAUTH() \
     ClassMethodSwizzler swizzler6([AKAuthorizationController class], @selector(isURLFromAppleOwnedDomain:), reinterpret_cast<IMP>(overrideIsURLFromAppleOwnedDomain)); \
 
+#if PLATFORM(MAC)
+@interface SOAuthorizationTestInspectorDelegate : NSObject <_WKInspectorDelegate>
+@property (nonatomic, readonly) BOOL frontendLoaded;
+@end
+
+@implementation SOAuthorizationTestInspectorDelegate
+
+- (void)inspectorFrontendLoaded:(_WKInspector *)inspector
+{
+    _frontendLoaded = YES;
+}
+
+@end
+#endif
+
 namespace TestWebKitAPI {
+
+static constexpr auto SimpleHtml =
+"<html>"
+"<body>"
+"  Simple HTML file."
+"<div id='test'></div>"
+"<script>"
+"function submitForm(formAsText)"
+"{"
+"    test.innerHTML = formAsText;"
+"    document.forms[0].submit();"
+"}"
+"</script>"
+"</body>"
+"</html>"_s;
+
+static HTTPServer& redirectTestServer()
+{
+    static NeverDestroyed<HTTPServer> server(HTTPServer::ResponseMap {
+        { "/simple.html"_s, HTTPResponse { SimpleHtml } },
+        { "/simple2.html"_s, HTTPResponse { SimpleHtml } },
+    }, HTTPServer::Protocol::Http);
+    return server;
+}
+
+static NSURL *redirectTestServerURL(StringView path)
+{
+    return [redirectTestServer().request(path) URL];
+}
 
 TEST(SOAuthorizationRedirect, NoInterceptions)
 {
@@ -697,7 +767,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceed1)
 #elif PLATFORM(VISION)
     EXPECT_FALSE(gAuthorization.enableEmbeddedAuthorizationViewController);
 #endif
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -707,21 +777,6 @@ TEST(SOAuthorizationRedirect, InterceptionSucceed1)
 #endif
     EXPECT_WK_STREQ(redirectURL.get().absoluteString, finalURL);
 }
-
-static constexpr auto SimpleHtml =
-"<html>"
-"<body>"
-"  Simple HTML file."
-"<div id='test'></div>"
-"<script>"
-"function submitForm(formAsText)"
-"{"
-"    test.innerHTML = formAsText;"
-"    document.forms[0].submit();"
-"}"
-"</script>"
-"</body>"
-"</html>"_s;
 
 // { Default delegate method, With App Links }
 TEST(SOAuthorizationRedirect, InterceptionSucceed2)
@@ -734,12 +789,12 @@ TEST(SOAuthorizationRedirect, InterceptionSucceed2)
     [webView setNavigationDelegate:delegate.get()];
 
     // Force App Links with a request.URL that has a different host than the current one (empty host) and ShouldOpenExternalURLsPolicy::ShouldAllow.
-    URL testURL { "https://www.example.com"_str };
+    URL testURL { "https://www.example.com"_s };
 #if PLATFORM(MAC)
     [webView _loadRequest:[NSURLRequest requestWithURL:testURL.createNSURL().get()] shouldOpenExternalURLs:YES];
 #elif PLATFORM(IOS) || PLATFORM(VISION)
     // Here we force RedirectSOAuthorizationSession to go to the with user gestures route.
-    [webView evaluateJavaScript:adoptNS([[NSString alloc] initWithFormat:@"location = '%@'", testURL.string().createNSString().get()]).get() completionHandler:nil];
+    [webView evaluateJavaScript:adoptNS([[NSString alloc] initWithFormat:@"location = '%@'", createNSString(testURL.string()).get()]).get() completionHandler:nil];
 #endif
     Util::run(&authorizationPerformed);
 #if PLATFORM(MAC)
@@ -749,7 +804,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceed2)
 #endif
     EXPECT_FALSE(policyForAppSSOPerformed); // The delegate isn't registered, so this won't be set.
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -767,12 +822,12 @@ TEST(SOAuthorizationRedirect, InterceptionSucceed3)
     configureSOAuthorizationWebView(webView.get(), delegate.get(), OpenExternalSchemesPolicy::Allow);
 
     // Force App Links with a request.URL that has a different host than the current one (empty host) and ShouldOpenExternalURLsPolicy::ShouldAllow.
-    URL testURL { "https://www.example.com"_str };
+    URL testURL { "https://www.example.com"_s };
 #if PLATFORM(MAC)
     [webView _loadRequest:[NSURLRequest requestWithURL:testURL.createNSURL().get()] shouldOpenExternalURLs:YES];
 #elif PLATFORM(IOS) || PLATFORM(VISION)
     // Here we force RedirectSOAuthorizationSession to go to the with user gestures route.
-    [webView evaluateJavaScript:adoptNS([[NSString alloc] initWithFormat:@"location = '%@'", testURL.string().createNSString().get()]).get() completionHandler:nil];
+    [webView evaluateJavaScript:adoptNS([[NSString alloc] initWithFormat:@"location = '%@'", createNSString(testURL.string()).get()]).get() completionHandler:nil];
 #endif
     Util::run(&authorizationPerformed);
     EXPECT_TRUE(gAuthorization.enableEmbeddedAuthorizationViewController);
@@ -783,7 +838,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceed3)
 #endif
     EXPECT_TRUE(policyForAppSSOPerformed);
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -809,7 +864,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceed4)
     checkAuthorizationOptions(false, emptyString(), 0);
     EXPECT_TRUE(policyForAppSSOPerformed);
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -818,6 +873,33 @@ TEST(SOAuthorizationRedirect, InterceptionSucceed4)
     Util::run(&navigationCompleted);
 #endif
     EXPECT_WK_STREQ(redirectURL.get().absoluteString, finalURL);
+}
+
+TEST(SOAuthorizationRedirect, InterceptionFallBackWith302NonHTTPLocation)
+{
+    RetainPtr<NSURL> testURL = [NSBundle.test_resourcesBundle URLForResource:@"simple" withExtension:@"html"];
+    RetainPtr<NSString> fileLocation = [[NSURL fileURLWithPath:@"/private/etc/" isDirectory:YES] absoluteString];
+
+    for (NSString *location in @[ fileLocation.get(), @"data:text/html,FAIL", @"javascript:void(0)", @"about:blank", @"/simple2.html" ]) {
+        resetState();
+        SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
+
+        RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
+        RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
+        configureSOAuthorizationWebView(webView.get(), delegate.get(), OpenExternalSchemesPolicy::Allow);
+
+        delegateNavigationAction = nullptr;
+        [webView loadRequest:[NSURLRequest requestWithURL:testURL.get()]];
+        Util::run(&authorizationPerformed);
+        EXPECT_TRUE(policyForAppSSOPerformed);
+
+        RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : location }]);
+        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
+
+        EXPECT_TRUE(Util::runFor(&navigationCompleted, 2_s));
+        EXPECT_WK_STREQ(testURL.get().absoluteString, finalURL);
+        EXPECT_WK_STREQ(testURL.get().absoluteString, delegateNavigationAction.get().request.URL.absoluteString);
+    }
 }
 
 TEST(SOAuthorizationRedirect, InterceptionSucceedWithOtherHttpStatusCode)
@@ -836,7 +918,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWithOtherHttpStatusCode)
     checkAuthorizationOptions(false, emptyString(), 0);
     EXPECT_TRUE(policyForAppSSOPerformed);
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:400 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -951,9 +1033,9 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWith302AfterRedirection)
         { "/simple2.html"_s, { SimpleHtml } },
     }, TestWebKitAPI::HTTPServer::Protocol::Http);
 
-    HashMap<String, String> redirectHeaders;
+    Vector<WTF::KeyValuePair<String, String>> redirectHeaders;
     auto simpleURL = server.request("/simple.html"_s).URL;
-    redirectHeaders.add("location"_s, simpleURL.absoluteString);
+    redirectHeaders.append({ "location"_s, simpleURL.absoluteString });
 
     TestWebKitAPI::HTTPResponse redirectResponse(302, WTF::move(redirectHeaders));
 
@@ -1154,7 +1236,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWithCookie)
     resetState();
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
-    RetainPtr<NSURL> testURL = [NSBundle.test_resourcesBundle URLForResource:@"simple" withExtension:@"html"];
+    RetainPtr<NSURL> testURL = redirectTestServerURL("/simple.html"_s);
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
     RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
@@ -1165,7 +1247,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWithCookie)
     checkAuthorizationOptions(false, emptyString(), 0);
     EXPECT_TRUE(policyForAppSSOPerformed);
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Set-Cookie" : @"sessionid=38afes7a8;", @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -1188,7 +1270,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWithCookies)
     resetState();
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
-    RetainPtr<NSURL> testURL = [NSBundle.test_resourcesBundle URLForResource:@"simple" withExtension:@"html"];
+    RetainPtr<NSURL> testURL = redirectTestServerURL("/simple.html"_s);
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
     RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
@@ -1199,7 +1281,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWithCookies)
     checkAuthorizationOptions(false, emptyString(), 0);
     EXPECT_TRUE(policyForAppSSOPerformed);
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Set-Cookie" : @"sessionid=38afes7a8, qwerty=219ffwef9w0f, id=a3fWa;", @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -1227,12 +1309,12 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWithRedirectionAndCookie)
     RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
     configureSOAuthorizationWebView(webView.get(), delegate.get(), OpenExternalSchemesPolicy::Allow);
 
-    URL testURL { "https://www.example.com"_str };
+    URL testURL { "https://www.example.com"_s };
 #if PLATFORM(MAC)
     [webView loadRequest:[NSURLRequest requestWithURL:testURL.createNSURL().get()]];
 #elif PLATFORM(IOS) || PLATFORM(VISION)
     // Here we force RedirectSOAuthorizationSession to go to the with user gestures route.
-    [webView evaluateJavaScript:adoptNS([[NSString alloc] initWithFormat:@"location = '%@'", testURL.string().createNSString().get()]).get() completionHandler:nil];
+    [webView evaluateJavaScript:adoptNS([[NSString alloc] initWithFormat:@"location = '%@'", createNSString(testURL.string()).get()]).get() completionHandler:nil];
 #endif
     Util::run(&authorizationPerformed);
 #if PLATFORM(MAC)
@@ -1242,7 +1324,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWithRedirectionAndCookie)
 #endif
     EXPECT_TRUE(policyForAppSSOPerformed);
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Set-Cookie" : @"sessionid=38afes7a8;", @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -1272,8 +1354,8 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWithDifferentOrigin)
     checkAuthorizationOptions(false, emptyString(), 0);
     EXPECT_TRUE(policyForAppSSOPerformed);
 
-    URL redirectURL { "https://www.example.com"_str };
-    RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:redirectURL.createNSURL().get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : redirectURL.string().createNSString().get() }]);
+    URL redirectURL { "https://www.example.com"_s };
+    RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:redirectURL.createNSURL().get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : createNSString(redirectURL.string()).get() }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
     EXPECT_WK_STREQ(testURL.get().absoluteString, finalURL);
@@ -1302,7 +1384,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWithWaitingSession)
     Util::run(&authorizationPerformed);
     checkAuthorizationOptions(false, emptyString(), 0);
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -1360,7 +1442,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWithActiveSessionDidMoveWindow)
     // Should be a no op.
     [webView addToTestWindow];
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -1387,11 +1469,11 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedTwice)
         policyForAppSSOPerformed = false;
         [webView loadRequest:[NSURLRequest requestWithURL:testURL.get()]];
         Util::run(&authorizationPerformed);
-        checkAuthorizationOptions(false, i ? "file://"_s : ""_s, 0);
+        checkAuthorizationOptions(false, i ? redirectTestServer().origin() : ""_s, 0);
         EXPECT_TRUE(policyForAppSSOPerformed);
 
         navigationCompleted = false;
-        RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+        RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
         RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
         [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
         Util::run(&navigationCompleted);
@@ -1427,6 +1509,51 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedSuppressActiveSession)
     Util::run(&authorizationPerformed);
     checkAuthorizationOptions(false, emptyString(), 0);
     EXPECT_TRUE(policyForAppSSOPerformed);
+
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
+    RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
+    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
+    Util::run(&navigationCompleted);
+#if PLATFORM(IOS) || PLATFORM(VISION)
+    navigationCompleted = false;
+    Util::run(&navigationCompleted);
+#endif
+    EXPECT_WK_STREQ(redirectURL.get().absoluteString, finalURL);
+}
+
+TEST(SOAuthorizationRedirect, InterceptionSucceedSuppressActiveSessionWithLateCancel)
+{
+    resetState();
+    SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
+
+    RetainPtr<NSURL> testURL = [NSBundle.test_resourcesBundle URLForResource:@"simple" withExtension:@"html"];
+
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
+    RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
+    configureSOAuthorizationWebView(webView.get(), delegate.get(), OpenExternalSchemesPolicy::Allow);
+
+    [webView loadRequest:[NSURLRequest requestWithURL:testURL.get()]];
+    Util::run(&authorizationPerformed);
+    checkAuthorizationOptions(false, emptyString(), 0);
+    EXPECT_TRUE(policyForAppSSOPerformed);
+
+    // Keep the first authorization alive so that it can deliver a callback after its session is gone.
+    RetainPtr<SOAuthorization> firstAuthorization = gAuthorization;
+
+    // Suppress the last active session.
+    authorizationPerformed = false;
+    policyForAppSSOPerformed = false;
+    [webView loadRequest:[NSURLRequest requestWithURL:testURL.get()]];
+    Util::run(&authorizationCancelled);
+    Util::run(&authorizationPerformed);
+    checkAuthorizationOptions(false, emptyString(), 0);
+    EXPECT_TRUE(policyForAppSSOPerformed);
+    EXPECT_NE(firstAuthorization.get(), gAuthorization);
+
+    // AppSSO delivers the cancellation of the suppressed authorization asynchronously, after the new session has started.
+    // It should not abort the new session.
+    [gDelegate authorizationDidCancel:firstAuthorization.get()];
+    ASSERT_FALSE(appSSONavigationFailed);
 
     RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
@@ -1469,7 +1596,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedSuppressWaitingSession)
     Util::run(&authorizationPerformed);
     checkAuthorizationOptions(false, emptyString(), 0);
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -1517,7 +1644,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedSAMLWithPSON)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
     RetainPtr<NSURL> baseURL = [NSBundle.test_resourcesBundle URLForResource:@"simple3" withExtension:@"html"];
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
     RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
@@ -1554,7 +1681,7 @@ TEST(SOAuthorizationRedirect, AuthorizationOptions)
     RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
     configureSOAuthorizationWebView(webView.get(), delegate.get());
 
-    [webView loadHTMLString:@"" baseURL:URL { "http://www.webkit.org"_str }.createNSURL().get()];
+    [webView loadHTMLString:@"" baseURL:URL { "http://www.webkit.org"_s }.createNSURL().get()];
     Util::run(&navigationCompleted);
 
     [delegate setShouldOpenExternalSchemes:true];
@@ -1573,7 +1700,7 @@ TEST(SOAuthorizationRedirect, AuthorizationOptionsWithPath)
     RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
     configureSOAuthorizationWebView(webView.get(), delegate.get());
 
-    [webView loadHTMLString:@"" baseURL:URL { "http://www.webkit.org/some/path"_str }.createNSURL().get()];
+    [webView loadHTMLString:@"" baseURL:URL { "http://www.webkit.org/some/path"_s }.createNSURL().get()];
     Util::run(&navigationCompleted);
 
     [delegate setShouldOpenExternalSchemes:true];
@@ -1608,7 +1735,7 @@ static unsigned gExpectedAuthorizationCount = 0;
 
 static void overrideBeginAuthorizationWithURLAndRecordInitiatorOrigin(id, SEL, NSURL *, NSDictionary *, NSData *)
 {
-    gObservedInitiatorOrigins.append([gAuthorization authorizationOptions][SOAuthorizationOptionInitiatorOrigin]);
+    gObservedInitiatorOrigins.append([gAuthorization authorizationOptions][PAL::SOAuthorizationOptionInitiatorOrigin]);
     if (gObservedInitiatorOrigins.size() >= gExpectedAuthorizationCount)
         authorizationPerformed = true;
     dispatch_async(mainDispatchQueueSingleton(), ^{
@@ -1725,7 +1852,7 @@ TEST(SOAuthorizationRedirect, InterceptionCompleteTwice)
     EXPECT_TRUE(policyForAppSSOPerformed);
 
     // Test passes if no crashes.
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
@@ -1766,7 +1893,7 @@ TEST(SOAuthorizationRedirect, SOAuthorizationLoadPolicyAllowAsync)
     checkAuthorizationOptions(false, ""_s, 0);
     EXPECT_TRUE(policyForAppSSOPerformed);
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -1824,7 +1951,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWithUI)
     }];
     Util::run(&uiShowed);
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -1925,7 +2052,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedSuppressActiveSessionWithUI)
     Util::run(&authorizationPerformed);
     EXPECT_FALSE(uiShowed);
 
-    RetainPtr<NSURL> redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr<NSURL> redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -2381,7 +2508,7 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedCloseByItself)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
     RetainPtr<NSURL> baseURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateOpenerHTML(openerTemplate, testURL.string());
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 400, 400)]);
@@ -2401,7 +2528,7 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedCloseByItself)
     EXPECT_TRUE(policyForAppSSOPerformed);
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-    auto responseHtmlCString = generateHTML(newWindowResponseTemplate, "window.close();"_s).utf8();
+    auto responseHtmlCString = makeUTF8CString(generateHTML(newWindowResponseTemplate, "window.close();"_s));
     // The secret WKWebView needs to be destroyed right the way.
     @autoreleasepool {
         [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:responseHtmlCString.data() length:responseHtmlCString.length()]).get()];
@@ -2415,7 +2542,7 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedCloseByParent)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
     RetainPtr<NSURL> baseURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateOpenerHTML(openerTemplate, testURL.string(), emptyString(), "event.source.close();"_s); // The parent closes the pop up.
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -2439,10 +2566,10 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedCloseByParent)
     EXPECT_TRUE(policyForAppSSOPerformed);
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-    auto resonseHtmlCString = generateHTML(newWindowResponseTemplate, emptyString()).utf8();
+    auto resonseHtmlCString = makeUTF8CString(generateHTML(newWindowResponseTemplate, emptyString()));
     // The secret WKWebView needs to be destroyed right the way.
     @autoreleasepool {
-        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:resonseHtmlCString.data() length:resonseHtmlCString.length()]).get()];
+        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(resonseHtmlCString.span())).get()];
     }
     Util::run(&allMessagesReceived);
 }
@@ -2453,7 +2580,7 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedCloseByWebKit)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
     RetainPtr<NSURL> baseURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateOpenerHTML(openerTemplate, testURL.string());
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -2477,12 +2604,113 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedCloseByWebKit)
     EXPECT_TRUE(policyForAppSSOPerformed);
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-    auto resonseHtmlCString = generateHTML(newWindowResponseTemplate, emptyString()).utf8();
+    auto resonseHtmlCString = makeUTF8CString(generateHTML(newWindowResponseTemplate, emptyString()));
     // The secret WKWebView needs to be destroyed right the way.
     @autoreleasepool {
-        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:resonseHtmlCString.data() length:resonseHtmlCString.length()]).get()];
+        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(resonseHtmlCString.span())).get()];
     }
     Util::run(&allMessagesReceived);
+}
+
+static RetainPtr<WKWebViewConfiguration> nonPersistentConfiguration(WeakObjCPtr<WKWebsiteDataStore>& dataStore)
+{
+    RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    [configuration setWebsiteDataStore:[WKWebsiteDataStore nonPersistentDataStore]];
+    dataStore = [configuration websiteDataStore];
+    return configuration;
+}
+
+static bool waitUntilDataStoreIsReleased(WeakObjCPtr<WKWebsiteDataStore>& dataStore)
+{
+    RetainPtr<WKProcessPool> processPool = adoptNS([[WKWebViewConfiguration alloc] init]).get().processPool;
+    [processPool _clearWebProcessCache];
+    [processPool _terminateAllWebContentProcesses];
+    for (unsigned i = 0; i < 200 && dataStore.get(); ++i)
+        Util::runFor(50_ms);
+    return !dataStore.get();
+}
+
+TEST(SOAuthorizationPopUp, InterceptionSucceedReleasesDataStore)
+{
+    resetState();
+    SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
+
+    WeakObjCPtr<WKWebsiteDataStore> dataStore;
+    @autoreleasepool {
+        RetainPtr<NSURL> baseURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+        URL testURL { "http://www.example.com"_s };
+        auto testHtml = generateOpenerHTML(openerTemplate, testURL.string());
+
+        RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 400, 400) configuration:nonPersistentConfiguration(dataStore).get()]);
+        RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
+        configureSOAuthorizationWebView(webView.get(), delegate.get());
+
+        [webView loadHTMLString:testHtml.createNSString().get() baseURL:baseURL.get()];
+        Util::run(&navigationCompleted);
+
+#if PLATFORM(MAC)
+        [webView sendClicksAtPoint:NSMakePoint(200, 200) numberOfClicks:1];
+#elif PLATFORM(IOS) || PLATFORM(VISION)
+        [webView evaluateJavaScript: @"clickMe()" completionHandler:nil];
+#endif
+        Util::run(&authorizationPerformed);
+
+        RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
+        auto responseHtmlCString = makeUTF8CString(generateHTML(newWindowResponseTemplate, "window.close();"_s));
+        @autoreleasepool {
+            [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:responseHtmlCString.data() length:responseHtmlCString.length()]).get()];
+        }
+        [webView waitForMessagesUnordered:@[@"Hello.", @"WindowClosed."]];
+
+        [webView _close];
+        [webView removeFromTestWindow];
+    }
+    resetState();
+
+    EXPECT_TRUE(waitUntilDataStoreIsReleased(dataStore));
+}
+
+TEST(SOAuthorizationPopUp, InterceptionCancelReleasesDataStore)
+{
+    resetState();
+    SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
+
+    WeakObjCPtr<WKWebsiteDataStore> dataStore;
+    @autoreleasepool {
+        RetainPtr<NSURL> baseURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+        RetainPtr<NSURL> testURL = [NSBundle.test_resourcesBundle URLForResource:@"simple" withExtension:@"html"];
+        auto testHtml = generateOpenerHTML(openerTemplate, testURL.get().absoluteString);
+
+        RetainPtr configuration = nonPersistentConfiguration(dataStore);
+        RetainPtr messageHandler = adoptNS([[TestSOAuthorizationScriptMessageHandler alloc] initWithExpectation:@[@"WindowClosed."]]);
+        [[configuration userContentController] addScriptMessageHandler:messageHandler.get() name:@"testHandler"];
+
+        RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 400, 400) configuration:configuration.get()]);
+        RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
+        configureSOAuthorizationWebView(webView.get(), delegate.get());
+
+        [webView loadHTMLString:testHtml.createNSString().get() baseURL:baseURL.get()];
+        Util::run(&navigationCompleted);
+
+#if PLATFORM(MAC)
+        [webView sendClicksAtPoint:NSMakePoint(200, 200) numberOfClicks:1];
+#elif PLATFORM(IOS) || PLATFORM(VISION)
+        [webView evaluateJavaScript: @"clickMe()" completionHandler:nil];
+#endif
+        Util::run(&authorizationPerformed);
+
+        @autoreleasepool {
+            [gDelegate authorizationDidCancel:gAuthorization];
+        }
+        Util::run(&allMessagesReceived);
+
+        [[configuration userContentController] removeScriptMessageHandlerForName:@"testHandler"];
+        [webView _close];
+        [webView removeFromTestWindow];
+    }
+    resetState();
+
+    EXPECT_TRUE(waitUntilDataStoreIsReleased(dataStore));
 }
 
 TEST(SOAuthorizationPopUp, InterceptionSucceedWithOtherHttpStatusCode)
@@ -2516,8 +2744,8 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedWithOtherHttpStatusCode)
     authorizationPerformed = false;
     policyForAppSSOPerformed = false;
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:400 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-    auto resonseHtmlCString = generateHTML(newWindowResponseTemplate, emptyString()).utf8();
-    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:resonseHtmlCString.data() length:resonseHtmlCString.length()]).get()];
+    auto resonseHtmlCString = makeUTF8CString(generateHTML(newWindowResponseTemplate, emptyString()));
+    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(resonseHtmlCString.span())).get()];
     Util::run(&newWindowCreated);
     Util::run(&navigationCompleted);
     EXPECT_WK_STREQ(testURL.get().absoluteString, finalURL);
@@ -2532,7 +2760,7 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedWithCookie)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
     RetainPtr<NSURL> baseURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateOpenerHTML(openerTemplate, testURL.string());
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -2556,10 +2784,10 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedWithCookie)
     EXPECT_TRUE(policyForAppSSOPerformed);
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Set-Cookie" : @"sessionid=38afes7a8;" }]);
-    auto resonseHtmlCString = generateHTML(newWindowResponseTemplate, emptyString()).utf8();
+    auto resonseHtmlCString = makeUTF8CString(generateHTML(newWindowResponseTemplate, emptyString()));
     // The secret WKWebView needs to be destroyed right the way.
     @autoreleasepool {
-        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:resonseHtmlCString.data() length:resonseHtmlCString.length()]).get()];
+        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(resonseHtmlCString.span())).get()];
     }
     Util::run(&allMessagesReceived);
 }
@@ -2570,7 +2798,7 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedTwice)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
     RetainPtr<NSURL> baseURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateOpenerHTML(openerTemplate, testURL.string());
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -2599,10 +2827,10 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedTwice)
         [messageHandler resetExpectations:@[@"Hello.", @"WindowClosed."]];
 
         RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-        auto resonseHtmlCString = generateHTML(newWindowResponseTemplate, emptyString()).utf8();
+        auto resonseHtmlCString = makeUTF8CString(generateHTML(newWindowResponseTemplate, emptyString()));
         // The secret WKWebView needs to be destroyed right the way.
         @autoreleasepool {
-            [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:resonseHtmlCString.data() length:resonseHtmlCString.length()]).get()];
+            [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(resonseHtmlCString.span())).get()];
         }
         Util::run(&allMessagesReceived);
     }
@@ -2614,7 +2842,7 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedSuppressActiveSession)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
     RetainPtr<NSURL> baseURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateOpenerHTML(openerTemplate, testURL.string());
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 400, 400)]);
@@ -2666,10 +2894,10 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedSuppressActiveSession)
     Util::run(&navigationCompleted);
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-    auto resonseHtmlCString = generateHTML(newWindowResponseTemplate, emptyString()).utf8();
+    auto resonseHtmlCString = makeUTF8CString(generateHTML(newWindowResponseTemplate, emptyString()));
     // The secret WKWebView needs to be destroyed right the way.
     @autoreleasepool {
-        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:resonseHtmlCString.data() length:resonseHtmlCString.length()]).get()];
+        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(resonseHtmlCString.span())).get()];
     }
     Util::run(&allMessagesReceived);
 }
@@ -2680,7 +2908,7 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedNewWindowNavigation)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
     RetainPtr<NSURL> baseURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateOpenerHTML(openerTemplate, testURL.string(), makeString("newWindow.location = '"_s, unsafeSpan(baseURL.get().absoluteString.UTF8String), "';"_s)); // Starts a new navigation on the new window.
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -2704,10 +2932,10 @@ TEST(SOAuthorizationPopUp, InterceptionSucceedNewWindowNavigation)
     EXPECT_TRUE(policyForAppSSOPerformed);
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-    auto resonseHtmlCString = generateHTML(newWindowResponseTemplate, emptyString()).utf8();
+    auto resonseHtmlCString = makeUTF8CString(generateHTML(newWindowResponseTemplate, emptyString()));
     // The secret WKWebView needs to be destroyed right the way.
     @autoreleasepool {
-        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:resonseHtmlCString.data() length:resonseHtmlCString.length()]).get()];
+        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(resonseHtmlCString.span())).get()];
     }
     Util::run(&allMessagesReceived);
 }
@@ -2717,14 +2945,14 @@ TEST(SOAuthorizationPopUp, AuthorizationOptions)
     resetState();
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateOpenerHTML(openerTemplate, testURL.string());
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 400, 400)]);
     RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
     configureSOAuthorizationWebView(webView.get(), delegate.get());
 
-    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://www.webkit.org"_str }.createNSURL().get()];
+    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://www.webkit.org"_s }.createNSURL().get()];
     Util::run(&navigationCompleted);
 
 #if PLATFORM(MAC)
@@ -2742,7 +2970,7 @@ TEST(SOAuthorizationPopUp, SOAuthorizationLoadPolicyIgnore)
     resetState();
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateOpenerHTML(openerTemplate, testURL.string());
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
@@ -2750,7 +2978,7 @@ TEST(SOAuthorizationPopUp, SOAuthorizationLoadPolicyIgnore)
     configureSOAuthorizationWebView(webView.get(), delegate.get());
     [delegate setAllowSOAuthorizationLoad:false];
 
-    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://www.webkit.org"_str }.createNSURL().get()];
+    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://www.webkit.org"_s }.createNSURL().get()];
     Util::run(&navigationCompleted);
 
 #if PLATFORM(MAC)
@@ -2775,7 +3003,7 @@ TEST(SOAuthorizationPopUp, SOAuthorizationLoadPolicyAllowAsync)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
     RetainPtr<NSURL> baseURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateOpenerHTML(openerTemplate, testURL.string());
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -2800,7 +3028,7 @@ TEST(SOAuthorizationPopUp, SOAuthorizationLoadPolicyAllowAsync)
     EXPECT_TRUE(policyForAppSSOPerformed);
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-    auto resonseHtmlCString = generateHTML(newWindowResponseTemplate, "window.close();"_s).utf8(); // The pop up closes itself.
+    auto resonseHtmlCString = makeUTF8CString(generateHTML(newWindowResponseTemplate, "window.close();"_s)); // The pop up closes itself.
     // The secret WKWebView needs to be destroyed right the way.
     @autoreleasepool {
         [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:resonseHtmlCString.data() length:resonseHtmlCString.length()]).get()];
@@ -2814,7 +3042,7 @@ TEST(SOAuthorizationPopUp, SOAuthorizationLoadPolicyIgnoreAsync)
     resetState();
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateOpenerHTML(openerTemplate, testURL.string());
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
@@ -2823,7 +3051,7 @@ TEST(SOAuthorizationPopUp, SOAuthorizationLoadPolicyIgnoreAsync)
     [delegate setAllowSOAuthorizationLoad:false];
     [delegate setIsAsyncExecution:true];
 
-    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://www.webkit.org"_str }.createNSURL().get()];
+    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://www.webkit.org"_s }.createNSURL().get()];
     Util::run(&navigationCompleted);
 
 #if PLATFORM(MAC)
@@ -2861,13 +3089,13 @@ TEST(SOAuthorizationSubFrame, NoInterceptionsNonAppleFirstPartyMainFrame)
     resetState();
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
-    auto testHtml = generateHTML(parentTemplate, URL { "http://www.example.com"_str }.string());
+    auto testHtml = generateHTML(parentTemplate, URL { "http://www.example.com"_s }.string());
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
     RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
     configureSOAuthorizationWebView(webView.get(), delegate.get());
 
-    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://www.webkit.org"_str }.createNSURL().get()];
+    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://www.webkit.org"_s }.createNSURL().get()];
     // Try to wait until the iframe load is finished.
     Util::runFor(0.5_s);
     // Make sure we don't intercept the iframe.
@@ -2971,7 +3199,7 @@ TEST(SOAuthorizationSubFrame, InterceptionSuccess)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
     SWIZZLE_AKAUTH();
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateHTML(parentTemplate, testURL.string());
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -2991,10 +3219,65 @@ TEST(SOAuthorizationSubFrame, InterceptionSuccess)
     [messageHandler extendExpectations:@[@"http://www.example.com", @"Hello."]];
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-    auto iframeHtmlCString = generateHTML(iframeTemplate, emptyString()).utf8();
-    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:iframeHtmlCString.data() length:iframeHtmlCString.length()]).get()];
+    auto iframeHtmlCString = makeUTF8CString(generateHTML(iframeTemplate, emptyString()));
+    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(iframeHtmlCString.span())).get()];
     Util::run(&allMessagesReceived);
 }
+
+#if PLATFORM(MAC)
+// AppSSO loads its documents into a cross-site iframe in the iframe's current process, which does not speak for their origin
+// (rdar://194122957). Web Inspector reporting that origin must not fail a message check.
+TEST(SOAuthorizationSubFrame, InterceptionSuccessSiteIsolationWebInspector)
+{
+    resetState();
+    SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
+    SWIZZLE_AKAUTH();
+
+    URL testURL { "http://www.example.com"_s };
+    auto testHtml = generateHTML(parentTemplate, testURL.string());
+
+    RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    enableSiteIsolation(configuration.get());
+    configuration.get().preferences._developerExtrasEnabled = YES;
+    RetainPtr messageHandler = adoptNS([[TestSOAuthorizationScriptMessageHandler alloc] initWithExpectation:@[@"http://www.example.com", @"SOAuthorizationDidStart"]]);
+    [[configuration userContentController] addScriptMessageHandler:messageHandler.get() name:@"testHandler"];
+
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500) configuration:configuration.get()]);
+    RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
+    configureSOAuthorizationWebView(webView.get(), delegate.get());
+
+    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://apple.com"_s }.createNSURL().get()];
+    Util::run(&allMessagesReceived);
+    auto mainFrameProcessIdentifier = [webView _webProcessIdentifier];
+
+    RetainPtr inspectorDelegate = adoptNS([SOAuthorizationTestInspectorDelegate new]);
+    [webView _inspector].delegate = inspectorDelegate.get();
+    [[webView _inspector] show];
+    EXPECT_TRUE(Util::waitFor([&] {
+        return [inspectorDelegate frontendLoaded];
+    }));
+    // The frontend has enabled the Page domain once it has the main frame.
+    RetainPtr inspectorWebView = [[webView _inspector] inspectorWebView];
+    EXPECT_TRUE(Util::waitFor([&] {
+        return [[inspectorWebView objectByEvaluatingJavaScript:@"typeof WI !== 'undefined' && !!WI.networkManager && !!WI.networkManager.mainFrame"] boolValue];
+    }));
+
+    [messageHandler extendExpectations:@[@"http://www.example.com", @"Hello."]];
+
+    // A URL the frontend can only learn from the FrameNavigated event for this commit.
+    URL completedURL { "http://www.example.com/completed"_s };
+    RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:completedURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
+    auto iframeHtmlCString = makeUTF8CString(generateHTML(iframeTemplate, emptyString()));
+    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(iframeHtmlCString.span())).get()];
+    EXPECT_TRUE(Util::runFor(&allMessagesReceived, 10_s));
+
+    EXPECT_EQ([webView _webProcessIdentifier], mainFrameProcessIdentifier);
+    EXPECT_TRUE(Util::waitFor([&] {
+        return [[inspectorWebView objectByEvaluatingJavaScript:@"WI.networkManager.frames.some((frame) => frame.mainResource?.url === 'http://www.example.com/completed')"] boolValue];
+    }));
+    [[webView _inspector] close];
+}
+#endif
 
 TEST(SOAuthorizationSubFrame, InterceptionSuccessBackForwardList)
 {
@@ -3002,7 +3285,7 @@ TEST(SOAuthorizationSubFrame, InterceptionSuccessBackForwardList)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
     SWIZZLE_AKAUTH();
 
-    URL exampleURL { "http://www.example.com"_str };
+    URL exampleURL { "http://www.example.com"_s };
     auto parentHtml = generateHTML(parentTemplate, exampleURL.string());
     TestWebKitAPI::HTTPServer server({
         { "/"_s, { parentHtml } }
@@ -3026,8 +3309,8 @@ TEST(SOAuthorizationSubFrame, InterceptionSuccessBackForwardList)
     [messageHandler extendExpectations:@[@"http://www.example.com", @"Hello."]];
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:exampleURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-    auto iframeHtmlCString = generateHTML(iframeTemplate, emptyString()).utf8();
-    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:iframeHtmlCString.data() length:iframeHtmlCString.length()]).get()];
+    auto iframeHtmlCString = makeUTF8CString(generateHTML(iframeTemplate, emptyString()));
+    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(iframeHtmlCString.span())).get()];
     Util::run(&allMessagesReceived);
 
     EXPECT_FALSE([webView canGoBack]);
@@ -3061,8 +3344,8 @@ TEST(SOAuthorizationSubFrame, InterceptionSucceedWithOtherHttpStatusCode)
 
     // Will fallback to web path.
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:400 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-    auto iframeHtmlCString = generateHTML(iframeTemplate, emptyString()).utf8();
-    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:iframeHtmlCString.data() length:iframeHtmlCString.length()]).get()];
+    auto iframeHtmlCString = makeUTF8CString(generateHTML(iframeTemplate, emptyString()));
+    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(iframeHtmlCString.span())).get()];
     Util::run(&allMessagesReceived);
     // Make sure we don't load the request of the iframe to the main frame.
     EXPECT_WK_STREQ("", finalURL);
@@ -3075,7 +3358,7 @@ TEST(SOAuthorizationSubFrame, InterceptionSucceedWithCookie)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
     SWIZZLE_AKAUTH();
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateHTML(parentTemplate, testURL.string());
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -3094,7 +3377,7 @@ TEST(SOAuthorizationSubFrame, InterceptionSucceedWithCookie)
     [messageHandler extendExpectations:@[@"http://www.example.com", @"Hello.", @"http://www.example.com", @"Cookies: sessionid=38afes7a8"]];
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Set-Cookie" : @"sessionid=38afes7a8;" }]);
-    auto iframeHtmlCString = generateHTML(iframeTemplate, "parent.postMessage('Cookies: ' + document.cookie, '*');"_s).utf8();
+    auto iframeHtmlCString = makeUTF8CString(generateHTML(iframeTemplate, "parent.postMessage('Cookies: ' + document.cookie, '*');"_s));
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:iframeHtmlCString.data() length:iframeHtmlCString.length()]).get()];
     Util::run(&allMessagesReceived);
 }
@@ -3105,7 +3388,7 @@ TEST(SOAuthorizationSubFrame, InterceptionSucceedWithCookieButCSPDeny)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
     SWIZZLE_AKAUTH();
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateHTML(parentTemplate, testURL.string());
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -3125,7 +3408,7 @@ TEST(SOAuthorizationSubFrame, InterceptionSucceedWithCookieButCSPDeny)
     [messageHandler extendExpectations:@[@"http://www.example.com", @"SOAuthorizationDidCancel"]];
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Set-Cookie" : @"sessionid=38afes7a8;", @"Content-Security-Policy" : @"frame-ancestors 'none';" }]);
-    auto iframeHtmlCString = generateHTML(iframeTemplate, "parent.postMessage('Cookies: ' + document.cookie, '*');"_s).utf8();
+    auto iframeHtmlCString = makeUTF8CString(generateHTML(iframeTemplate, "parent.postMessage('Cookies: ' + document.cookie, '*');"_s));
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:iframeHtmlCString.data() length:iframeHtmlCString.length()]).get()];
     Util::run(&allMessagesReceived);
 }
@@ -3136,7 +3419,7 @@ TEST(SOAuthorizationSubFrame, InterceptionSucceedWithCookieButXFrameDeny)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
     SWIZZLE_AKAUTH();
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateHTML(parentTemplate, testURL.string());
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -3156,7 +3439,7 @@ TEST(SOAuthorizationSubFrame, InterceptionSucceedWithCookieButXFrameDeny)
     [messageHandler extendExpectations:@[@"http://www.example.com", @"SOAuthorizationDidCancel"]];
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Set-Cookie" : @"sessionid=38afes7a8;", @"X-Frame-Options" : @"DENY" }]);
-    auto iframeHtmlCString = generateHTML(iframeTemplate, "parent.postMessage('Cookies: ' + document.cookie, '*');"_s).utf8();
+    auto iframeHtmlCString = makeUTF8CString(generateHTML(iframeTemplate, "parent.postMessage('Cookies: ' + document.cookie, '*');"_s));
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:iframeHtmlCString.data() length:iframeHtmlCString.length()]).get()];
     Util::run(&allMessagesReceived);
 }
@@ -3167,7 +3450,7 @@ TEST(SOAuthorizationSubFrame, InterceptionSuccessTwice)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
     SWIZZLE_AKAUTH();
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateHTML(parentTemplate, testURL.string());
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -3194,10 +3477,40 @@ TEST(SOAuthorizationSubFrame, InterceptionSuccessTwice)
         [messageHandler extendExpectations:@[@"http://www.example.com", @"Hello."]];
 
         RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-        auto iframeHtmlCString = generateHTML(iframeTemplate, emptyString()).utf8();
-        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:iframeHtmlCString.data() length:iframeHtmlCString.length()]).get()];
+        auto iframeHtmlCString = makeUTF8CString(generateHTML(iframeTemplate, emptyString()));
+        [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(iframeHtmlCString.span())).get()];
         Util::run(&allMessagesReceived);
     }
+}
+
+// A WebAssembly.Module can only be posted within an agent cluster.
+TEST(SOAuthorizationSubFrame, InterceptionSuccessAgentCluster)
+{
+    resetState();
+    SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
+    SWIZZLE_AKAUTH();
+
+    URL testURL { "http://www.example.com"_s };
+    auto testHtml = generateHTML(wasmModuleParentTemplate, testURL.string());
+
+    RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    RetainPtr messageHandler = adoptNS([[TestSOAuthorizationScriptMessageHandler alloc] initWithExpectation:@[@"SOAuthorizationDidStart"]]);
+    [[configuration userContentController] addScriptMessageHandler:messageHandler.get() name:@"testHandler"];
+
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500) configuration:configuration.get()]);
+    RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
+    configureSOAuthorizationWebView(webView.get(), delegate.get());
+
+    // Same site as the iframe.
+    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://example.com"_s }.createNSURL().get()];
+    Util::run(&allMessagesReceived);
+
+    [messageHandler extendExpectations:@[@"Hello.", @"Received a WebAssembly.Module."]];
+
+    RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
+    auto iframeHtmlCString = makeUTF8CString(generateHTML(iframeTemplate, "onmessage = (event) => parent.postMessage(event.data instanceof WebAssembly.Module ? 'Received a WebAssembly.Module.' : 'Received something else.', '*'); onmessageerror = () => parent.postMessage('Could not receive a WebAssembly.Module.', '*');"_s));
+    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(iframeHtmlCString.span())).get()];
+    Util::run(&allMessagesReceived);
 }
 
 TEST(SOAuthorizationSubFrame, AuthorizationOptions)
@@ -3206,7 +3519,7 @@ TEST(SOAuthorizationSubFrame, AuthorizationOptions)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
     SWIZZLE_AKAUTH();
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateHTML(parentTemplate, testURL.string());
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -3217,7 +3530,7 @@ TEST(SOAuthorizationSubFrame, AuthorizationOptions)
     RetainPtr delegate = adoptNS([[TestSOAuthorizationDelegate alloc] init]);
     configureSOAuthorizationWebView(webView.get(), delegate.get());
 
-    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://www.apple.com"_str }.createNSURL().get()];
+    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://www.apple.com"_s }.createNSURL().get()];
     Util::run(&allMessagesReceived);
 
     checkAuthorizationOptions(false, "http://www.apple.com"_s, 2);
@@ -3228,7 +3541,7 @@ TEST(SOAuthorizationSubFrame, SOAuthorizationLoadPolicyIgnore)
     resetState();
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateHTML(parentTemplate, testURL.string());
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
@@ -3236,7 +3549,7 @@ TEST(SOAuthorizationSubFrame, SOAuthorizationLoadPolicyIgnore)
     configureSOAuthorizationWebView(webView.get(), delegate.get());
     [delegate setAllowSOAuthorizationLoad:false];
 
-    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://www.apple.com"_str }.createNSURL().get()];
+    [webView loadHTMLString:testHtml.createNSString().get() baseURL:URL { "http://www.apple.com"_s }.createNSURL().get()];
     // Try to wait until the iframe load is finished.
     Util::runFor(0.5_s);
     // Make sure we don't intercept the iframe.
@@ -3254,7 +3567,7 @@ TEST(SOAuthorizationSubFrame, SOAuthorizationLoadPolicyAllowAsync)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
     SWIZZLE_AKAUTH();
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateHTML(parentTemplate, testURL.string());
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -3275,8 +3588,8 @@ TEST(SOAuthorizationSubFrame, SOAuthorizationLoadPolicyAllowAsync)
     [messageHandler extendExpectations:@[@"http://www.example.com", @"Hello."]];
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-    auto iframeHtmlCString = generateHTML(iframeTemplate, emptyString()).utf8();
-    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:iframeHtmlCString.data() length:iframeHtmlCString.length()]).get()];
+    auto iframeHtmlCString = makeUTF8CString(generateHTML(iframeTemplate, emptyString()));
+    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(iframeHtmlCString.span())).get()];
     Util::run(&allMessagesReceived);
 }
 
@@ -3285,7 +3598,7 @@ TEST(SOAuthorizationSubFrame, SOAuthorizationLoadPolicyIgnoreAsync)
     resetState();
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateHTML(parentTemplate, testURL.string());
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
@@ -3382,7 +3695,7 @@ TEST(SOAuthorizationSubFrame, InterceptionSuccessMessageOrder)
     SWIZZLE_SOAUTH(PAL::getSOAuthorizationClassSingleton());
     SWIZZLE_AKAUTH();
 
-    URL testURL { "http://www.example.com"_str };
+    URL testURL { "http://www.example.com"_s };
     auto testHtml = generateHTML(parentTemplate, testURL.string());
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -3398,8 +3711,8 @@ TEST(SOAuthorizationSubFrame, InterceptionSuccessMessageOrder)
     EXPECT_TRUE(policyForAppSSOPerformed);
 
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.createNSURL().get() statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil]);
-    auto iframeHtmlCString = generateHTML(iframeTemplate, emptyString()).utf8();
-    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] initWithBytes:iframeHtmlCString.data() length:iframeHtmlCString.length()]).get()];
+    auto iframeHtmlCString = makeUTF8CString(generateHTML(iframeTemplate, emptyString()));
+    [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:toNSData(byteCast<uint8_t>(iframeHtmlCString.span())).get()];
     Util::run(&allMessagesReceived);
 }
 
@@ -3450,7 +3763,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedAsyncPolicyWindowAttachedBefore
     Util::run(&authorizationPerformed);
     checkAuthorizationOptions(false, emptyString(), 0);
 
-    RetainPtr redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -3491,7 +3804,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedAsyncPolicyEntersWaiting)
     Util::run(&authorizationPerformed);
     checkAuthorizationOptions(false, emptyString(), 0);
 
-    RetainPtr redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -3533,7 +3846,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedEntersWaitingWithDeferredViewIn
     Util::run(&authorizationPerformed);
     checkAuthorizationOptions(false, emptyString(), 0);
 
-    RetainPtr redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);
@@ -3567,7 +3880,7 @@ TEST(SOAuthorizationRedirect, InterceptionSucceedWindowAttachedDuringHints)
     checkAuthorizationOptions(false, emptyString(), 0);
     EXPECT_TRUE(policyForAppSSOPerformed);
 
-    RetainPtr redirectURL = [NSBundle.test_resourcesBundle URLForResource:@"simple2" withExtension:@"html"];
+    RetainPtr redirectURL = redirectTestServerURL("/simple2.html"_s);
     RetainPtr response = adoptNS([[NSHTTPURLResponse alloc] initWithURL:testURL.get() statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{ @"Location" : [redirectURL absoluteString] }]);
     [gDelegate authorization:gAuthorization didCompleteWithHTTPResponse:response.get() httpBody:adoptNS([[NSData alloc] init]).get()];
     Util::run(&navigationCompleted);

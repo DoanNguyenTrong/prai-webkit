@@ -46,7 +46,9 @@
 #include <unicode/ucal.h>
 #include <unicode/udatpg.h>
 #include <unicode/uenum.h>
+#include <wtf/Borrow.h>
 #include <wtf/Range.h>
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
 #include <wtf/unicode/CharacterNames.h>
@@ -90,10 +92,10 @@ namespace IntlDateTimeFormatInternal {
 static constexpr bool verbose = false;
 }
 
-static std::unique_ptr<UDateFormat, UDateFormatDeleter> openDateFormat(const CString& dataLocale, const String& timeZone, std::span<const char16_t> pattern, UErrorCode& status)
+static std::unique_ptr<UDateFormat, UDateFormatDeleter> openDateFormat(const ASCIICString& dataLocale, StringImpl* timeZone, std::span<const char16_t> pattern, UErrorCode& status)
 {
     auto timeZoneView = StringView(timeZone).upconvertedCharacters();
-    auto* dateFormat = udat_open(UDAT_PATTERN, UDAT_PATTERN, dataLocale.data(), timeZoneView.get(), timeZone.length(), pattern.data(), pattern.size(), &status);
+    auto* dateFormat = udat_open(UDAT_PATTERN, UDAT_PATTERN, dataLocale.data(), timeZoneView.get(), length(timeZone), pattern.data(), pattern.size(), &status);
     if (U_FAILURE(status))
         return nullptr;
 
@@ -157,53 +159,53 @@ IntlDateTimeFormat::DateTimeStyle IntlDateTimeFormat::dateStyle() const { return
 IntlDateTimeFormat::DateTimeStyle IntlDateTimeFormat::timeStyle() const { return m_impl->m_timeStyle; }
 IntlDateTimeFormat::TimeZoneName IntlDateTimeFormat::timeZoneName() const { return m_impl->m_timeZoneName; }
 
-const String& IntlDateTimeFormat::ensureCalendar() const
+StringImpl* IntlDateTimeFormat::ensureCalendar() const
 {
-    if (m_impl->m_calendar.isNull())
-        m_impl->m_calendar = defaultCalendarForLocale(m_impl->m_dataLocale);
-    return m_impl->m_calendar;
+    if (!m_impl->m_calendar)
+        m_impl->m_calendar = defaultCalendarForLocale(protect(m_impl->m_dataLocale));
+    return m_impl->m_calendar.get();
 }
 
-const String& IntlDateTimeFormat::ensureNumberingSystem() const
+StringImpl* IntlDateTimeFormat::ensureNumberingSystem() const
 {
-    if (m_impl->m_numberingSystem.isNull())
-        m_impl->m_numberingSystem = defaultNumberingSystemForLocale(m_impl->m_dataLocale);
-    return m_impl->m_numberingSystem;
+    if (!m_impl->m_numberingSystem)
+        m_impl->m_numberingSystem = defaultNumberingSystemForLocale(protect(m_impl->m_dataLocale));
+    return m_impl->m_numberingSystem.get();
 }
 
-bool IntlDateTimeFormat::calendarMatchesICU(StringView temporalId, const String& icuCalId)
+bool IntlDateTimeFormat::calendarMatchesICU(StringView temporalId, StringImpl* icuCalId)
 {
     if (temporalId == icuCalId)
         return true;
     // Normalize both IDs to their BCP47 canonical form and compare.
     // mapICUCalendarKeywordToBCP47 maps ICU -> BCP47: "gregorian"->"gregory", "ethiopic-amete-alem"->"ethioaa".
     // "islamicc" is a legacy alias for "islamic-civil" not covered by the mapping tables.
-    auto normalize = [](const String& id) -> String {
+    auto normalize = [](StringImpl* id) -> RefPtr<StringImpl> {
         if (auto bcp47 = mapICUCalendarKeywordToBCP47(id))
-            return *bcp47;
-        if (id == "islamicc"_s)
-            return "islamic-civil"_s;
+            return bcp47;
+        if (equal(id, "islamicc"_s))
+            return "islamic-civil"_si;
         return id;
     };
-    return normalize(temporalId.toString()) == normalize(icuCalId);
+    return equal(normalize(temporalId.toString().impl()), normalize(icuCalId));
 }
 
-Vector<String> IntlDateTimeFormat::localeData(const String& locale, RelevantExtensionKey key)
+Vector<RefPtr<StringImpl>> IntlDateTimeFormat::localeData(StringImpl* locale, RelevantExtensionKey key)
 {
-    Vector<String> keyLocaleData;
+    Vector<RefPtr<StringImpl>> keyLocaleData;
     switch (key) {
     case RelevantExtensionKey::Ca: {
         UErrorCode status = U_ZERO_ERROR;
-        auto calendars = std::unique_ptr<UEnumeration, ICUDeleter<uenum_close>>(ucal_getKeywordValuesForLocale("calendar", locale.utf8().data(), false, &status));
+        auto calendars = std::unique_ptr<UEnumeration, ICUDeleter<uenum_close>>(ucal_getKeywordValuesForLocale("calendar", makeASCIICString(locale).data(), false, &status));
         ASSERT(U_SUCCESS(status));
 
         int32_t nameLength;
         while (const char* availableName = uenum_next(calendars.get(), &nameLength, &status)) {
             ASSERT(U_SUCCESS(status));
-            String calendar = String(unsafeMakeSpan(availableName, static_cast<size_t>(nameLength)));
+            RefPtr<StringImpl> calendar = StringImpl::fromLatin1(unsafeMakeSpan(availableName, static_cast<size_t>(nameLength)));
             // Adding "islamicc" candidate for backward compatibility.
-            if (calendar == "islamic-civil"_s)
-                keyLocaleData.append("islamicc"_s);
+            if (equal(calendar, "islamic-civil"_s))
+                keyLocaleData.append("islamicc"_si);
 
             if (auto mapped = mapICUCalendarKeywordToBCP47(calendar)) {
                 // Specially allowing non BCP-47 compliant cases here, e.g. "gregorian"
@@ -211,7 +213,7 @@ Vector<String> IntlDateTimeFormat::localeData(const String& locale, RelevantExte
                 // When "gregorian" is specified, we convert it to "gregory" to make it aligned to BCP-47. Thus we accept non BCP-47 compliant
                 // calendar IDs only when we can convert it to corresponding BCP-47 compliant ID: when mapICUCalendarKeywordToBCP47 returns a mapped value.
                 keyLocaleData.append(WTF::move(calendar));
-                keyLocaleData.append(WTF::move(mapped.value()));
+                keyLocaleData.append(WTF::move(mapped));
             } else {
                 // Skip if the obtained calendar code is not meeting Unicode Locale Identifier's `type` definition
                 // as whole ECMAScript's i18n is relying on Unicode Local Identifiers.
@@ -223,11 +225,11 @@ Vector<String> IntlDateTimeFormat::localeData(const String& locale, RelevantExte
     }
     case RelevantExtensionKey::Hc:
         // Null default so we know to use 'j' in pattern.
-        keyLocaleData.append(String());
-        keyLocaleData.append("h11"_s);
-        keyLocaleData.append("h12"_s);
-        keyLocaleData.append("h23"_s);
-        keyLocaleData.append("h24"_s);
+        keyLocaleData.append(nullptr);
+        keyLocaleData.append("h11"_si);
+        keyLocaleData.append("h12"_si);
+        keyLocaleData.append("h23"_si);
+        keyLocaleData.append("h24"_si);
         break;
     case RelevantExtensionKey::Nu:
         keyLocaleData = numberingSystemsForLocale(locale);
@@ -239,7 +241,7 @@ Vector<String> IntlDateTimeFormat::localeData(const String& locale, RelevantExte
 }
 
 template<typename Container>
-static inline unsigned NODELETE skipLiteralText(const Container& container, unsigned start, unsigned length)
+NODELETE static inline unsigned skipLiteralText(const Container& container, unsigned start, unsigned length)
 {
     // Skip literal text. We do not recognize '' single quote specially.
     // `'ICU''s change'` is `ICU's change` literal text, but even if we split this text into two literal texts,
@@ -340,7 +342,6 @@ void IntlDateTimeFormat::setFormatsFromPattern(IntlDateTimeFormatImpl& impl, Str
             else if (count == 2)
                 impl.m_day = Day::TwoDigit;
             break;
-        case 'a':
         case 'b':
         case 'B':
             if (count <= 3)
@@ -406,15 +407,15 @@ void IntlDateTimeFormat::setFormatsFromPattern(IntlDateTimeFormatImpl& impl, Str
     }
 }
 
-IntlDateTimeFormat::HourCycle IntlDateTimeFormat::parseHourCycle(const String& hourCycle)
+IntlDateTimeFormat::HourCycle IntlDateTimeFormat::parseHourCycle(StringImpl* hourCycle)
 {
-    if (hourCycle == "h11"_s)
+    if (equal(hourCycle, "h11"_s))
         return HourCycle::H11;
-    if (hourCycle == "h12"_s)
+    if (equal(hourCycle, "h12"_s))
         return HourCycle::H12;
-    if (hourCycle == "h23"_s)
+    if (equal(hourCycle, "h23"_s))
         return HourCycle::H23;
-    if (hourCycle == "h24"_s)
+    if (equal(hourCycle, "h24"_s))
         return HourCycle::H24;
     return HourCycle::None;
 }
@@ -545,7 +546,7 @@ inline void IntlDateTimeFormat::replaceHourCycleInPattern(Vector<char16_t, 32>& 
     }
 }
 
-String IntlDateTimeFormat::buildSkeleton(Weekday weekday, Era era, Year year, Month month, Day day, TriState hour12, HourCycle hourCycle, Hour hour, DayPeriod dayPeriod, Minute minute, Second second, unsigned fractionalSecondDigits, TimeZoneName timeZoneName)
+RefPtr<StringImpl> IntlDateTimeFormat::buildSkeleton(Weekday weekday, Era era, Year year, Month month, Day day, TriState hour12, HourCycle hourCycle, Hour hour, DayPeriod dayPeriod, Minute minute, Second second, unsigned fractionalSecondDigits, TimeZoneName timeZoneName)
 {
     StringBuilder skeletonBuilder;
 
@@ -730,7 +731,7 @@ String IntlDateTimeFormat::buildSkeleton(Weekday weekday, Era era, Year year, Mo
         break;
     }
 
-    return skeletonBuilder.toString();
+    return skeletonBuilder.releaseStringImpl();
 }
 
 // https://tc39.es/proposal-temporal/#sec-initializedatetimeformat
@@ -744,7 +745,7 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
     if (canCache) {
         IntlDateTimeFormatImplKey key { .locales = std::nullopt, .required = required, .defaults = defaults };
         if (locales.isString()) {
-            key.locales = asString(locales)->value(globalObject);
+            key.locales = asString(locales)->value(globalObject)->get();
             RETURN_IF_EXCEPTION(scope, void());
         }
         if (auto cachedImpl = vm.intlCache().findCachedDateTimeFormatImpl(key)) {
@@ -755,7 +756,7 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
         cacheKey = WTF::move(key);
     }
 
-    Vector<String> requestedLocales = canonicalizeLocaleList(globalObject, locales);
+    Vector<RefPtr<StringImpl>> requestedLocales = canonicalizeLocaleList(globalObject, locales);
     RETURN_IF_EXCEPTION(scope, void());
 
     JSObject* options = intlCoerceOptionsToObject(globalObject, originalOptions);
@@ -765,22 +766,22 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
 
     ResolveLocaleOptions localeOptions;
 
-    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, vm.propertyNames->localeMatcher, { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
+    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, Identifiers::localeMatcherAtom(), { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
     RETURN_IF_EXCEPTION(scope, void());
 
-    String calendar = intlStringOption(globalObject, options, vm.propertyNames->calendar, { }, { }, { });
+    RefPtr<StringImpl> calendar = intlStringOption(globalObject, options, Identifiers::calendarAtom(), { }, { }, { });
     RETURN_IF_EXCEPTION(scope, void());
-    if (!calendar.isNull()) {
+    if (calendar) {
         if (!isUnicodeLocaleIdentifierType(calendar)) [[unlikely]] {
             throwRangeError(globalObject, scope, "calendar is not a well-formed calendar value"_s);
             return;
         }
-        localeOptions[static_cast<unsigned>(RelevantExtensionKey::Ca)] = calendar.convertToASCIILowercase();
+        localeOptions[static_cast<unsigned>(RelevantExtensionKey::Ca)] = convertToASCIILowercase(calendar);
     }
 
-    String numberingSystem = intlStringOption(globalObject, options, vm.propertyNames->numberingSystem, { }, { }, { });
+    RefPtr<StringImpl> numberingSystem = intlStringOption(globalObject, options, Identifiers::numberingSystemAtom(), { }, { }, { });
     RETURN_IF_EXCEPTION(scope, void());
-    if (!numberingSystem.isNull()) {
+    if (numberingSystem) {
         if (!isUnicodeLocaleIdentifierType(numberingSystem)) [[unlikely]] {
             throwRangeError(globalObject, scope, "numberingSystem is not a well-formed numbering system value"_s);
             return;
@@ -788,44 +789,46 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
         localeOptions[static_cast<unsigned>(RelevantExtensionKey::Nu)] = numberingSystem;
     }
 
-    TriState hour12 = intlBooleanOption(globalObject, options, vm.propertyNames->hour12);
+    TriState hour12 = intlBooleanOption(globalObject, options, Identifiers::hour12Atom());
     RETURN_IF_EXCEPTION(scope, void());
 
-    HourCycle hourCycle = intlOption<HourCycle>(globalObject, options, vm.propertyNames->hourCycle, { { "h11"_s, HourCycle::H11 }, { "h12"_s, HourCycle::H12 }, { "h23"_s, HourCycle::H23 }, { "h24"_s, HourCycle::H24 } }, "hourCycle must be \"h11\", \"h12\", \"h23\", or \"h24\""_s, HourCycle::None);
+    HourCycle hourCycle = intlOption<HourCycle>(globalObject, options, Identifiers::hourCycleAtom(), { { "h11"_s, HourCycle::H11 }, { "h12"_s, HourCycle::H12 }, { "h23"_s, HourCycle::H23 }, { "h24"_s, HourCycle::H24 } }, "hourCycle must be \"h11\", \"h12\", \"h23\", or \"h24\""_s, HourCycle::None);
     RETURN_IF_EXCEPTION(scope, void());
     if (hour12 == TriState::Indeterminate) {
         if (hourCycle != HourCycle::None)
-            localeOptions[static_cast<unsigned>(RelevantExtensionKey::Hc)] = String(hourCycleString(hourCycle));
+            localeOptions[static_cast<unsigned>(RelevantExtensionKey::Hc)] = StringImpl::create(hourCycleString(hourCycle));
     } else {
         // If there is hour12, hourCycle is ignored.
-        // We are setting null String explicitly here (localeOptions' entries are std::optional<String>). This leads us to use HourCycle::None later.
-        localeOptions[static_cast<unsigned>(RelevantExtensionKey::Hc)] = String();
+        // Explicitly set nullptr (localeOptions' entries are std::optional<RefPtr<StringImpl>>) so HourCycle::None is used later.
+        localeOptions[static_cast<unsigned>(RelevantExtensionKey::Hc)] = nullptr;
     }
 
     const auto& availableLocales = intlDateTimeFormatAvailableLocales();
     auto resolved = resolveLocale(globalObject, availableLocales, requestedLocales, localeMatcher, localeOptions, { RelevantExtensionKey::Ca, RelevantExtensionKey::Hc, RelevantExtensionKey::Nu }, localeData);
 
     impl->m_locale = resolved.locale;
-    if (impl->m_locale.isEmpty()) [[unlikely]] {
+    if (isEmpty(impl->m_locale)) [[unlikely]] {
         throwTypeError(globalObject, scope, "failed to initialize DateTimeFormat due to invalid locale"_s);
         return;
     }
 
     {
-        String calendar = resolved.extensions[static_cast<unsigned>(RelevantExtensionKey::Ca)];
-        if (!calendar.isNull()) {
+        RefPtr<StringImpl> calendar = resolved.extensions[static_cast<unsigned>(RelevantExtensionKey::Ca)];
+        if (calendar) {
             if (auto mapped = mapICUCalendarKeywordToBCP47(calendar))
-                calendar = WTF::move(mapped.value());
+                calendar = WTF::move(mapped);
             // Handling "islamicc" candidate for backward compatibility.
-            if (calendar == "islamicc"_s)
-                calendar = "islamic-civil"_s;
-            if (Options::useIntlEraMonthcode()) {
-                // https://tc39.es/proposal-intl-era-monthcode/#sec-createdatetimeformat step 9
-                if (calendar == "islamic"_s)
-                    calendar = "islamic-tbla"_s;
-                if (!intlAvailableCalendarIndex().contains(calendar))
-                    calendar = defaultCalendarForLocale(resolved.dataLocale);
-            }
+            if (equal(calendar, "islamicc"_s))
+                calendar = "islamic-civil"_si;
+            // https://tc39.es/proposal-intl-era-monthcode/#sec-createdatetimeformat step 9
+            if (equal(calendar, "islamic"_s))
+                calendar = "islamic-tbla"_si;
+            // Not a numbered CreateDateTimeFormat step; the spec's [[ca]] slot still permits
+            // calendars outside AvailableCalendars() here. Per TG2's resolution closing
+            // AvailableCalendars() and ignoring unsupported "ca" values like "islamic-rgsa"
+            // (https://github.com/tc39/ecma402/blob/main/meetings/notes-2026-01-08.md#intl-era-month-code-99), fall back instead.
+            if (!intlAvailableCalendarIndex().contains(calendar))
+                calendar = defaultCalendarForLocale(resolved.dataLocale);
         }
         impl->m_calendar = WTF::move(calendar);
     }
@@ -836,19 +839,19 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
 
     StringBuilder localeBuilder;
     localeBuilder.append(impl->m_dataLocale);
-    if (!impl->m_calendar.isNull() || !impl->m_numberingSystem.isNull()) {
+    if (impl->m_calendar || impl->m_numberingSystem) {
         localeBuilder.append("-u"_s);
-        if (!impl->m_calendar.isNull())
+        if (impl->m_calendar)
             localeBuilder.append("-ca-"_s, impl->m_calendar);
-        if (!impl->m_numberingSystem.isNull())
+        if (impl->m_numberingSystem)
             localeBuilder.append("-nu-"_s, impl->m_numberingSystem);
     }
-    impl->m_dataLocaleWithExtensions = localeBuilder.toString().utf8();
-    const CString& dataLocaleWithExtensions = impl->m_dataLocaleWithExtensions;
+    impl->m_dataLocaleWithExtensions = makeASCIICString(localeBuilder.toString());
+    const ASCIICString& dataLocaleWithExtensions = impl->m_dataLocaleWithExtensions;
 
     JSValue tzValue = jsUndefined();
     if (options) {
-        tzValue = options->get(globalObject, vm.propertyNames->timeZone);
+        tzValue = options->get(globalObject, Identifiers::timeZoneAtom());
         RETURN_IF_EXCEPTION(scope, void());
     }
     if (!toLocaleStringTimeZone.isNull()) {
@@ -861,9 +864,9 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
         tzValue = jsString(vm, toLocaleStringTimeZone);
     }
     TimeZone tz;
-    String tzForResolvedOptions;
+    RefPtr<StringImpl> tzForResolvedOptions;
     if (!tzValue.isUndefined()) {
-        String originalTz = tzValue.toWTFString(globalObject);
+        RefPtr<StringImpl> originalTz = tzValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, void());
         if (auto minutesValue = ISO8601::parseUTCOffsetInMinutes(originalTz)) {
             int64_t nanoseconds = minutesValue.value() * 60LL * 1000 * 1000 * 1000;
@@ -873,10 +876,10 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
             tz = TimeZone::fromID(resolved->id);
             tzForResolvedOptions = resolved->identifier;
         } else {
-            String message = tryMakeString("invalid time zone: "_s, originalTz);
+            RefPtr<StringImpl> message = tryMakeString("invalid time zone: "_s, originalTz).releaseImpl();
             if (!message)
-                message = "invalid time zone"_s;
-            throwRangeError(globalObject, scope, message);
+                message = "invalid time zone"_si;
+            throwRangeError(globalObject, scope, message.get());
             return;
         }
     } else {
@@ -886,48 +889,48 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
     impl->m_timeZone = tz;
     impl->m_timeZoneForResolvedOptions = WTF::move(tzForResolvedOptions);
 
-    Weekday weekday = intlOption<Weekday>(globalObject, options, vm.propertyNames->weekday, { { "narrow"_s, Weekday::Narrow }, { "short"_s, Weekday::Short }, { "long"_s, Weekday::Long } }, "weekday must be \"narrow\", \"short\", or \"long\""_s, Weekday::None);
+    Weekday weekday = intlOption<Weekday>(globalObject, options, Identifiers::weekdayAtom(), { { "narrow"_s, Weekday::Narrow }, { "short"_s, Weekday::Short }, { "long"_s, Weekday::Long } }, "weekday must be \"narrow\", \"short\", or \"long\""_s, Weekday::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Era era = intlOption<Era>(globalObject, options, vm.propertyNames->era, { { "narrow"_s, Era::Narrow }, { "short"_s, Era::Short }, { "long"_s, Era::Long } }, "era must be \"narrow\", \"short\", or \"long\""_s, Era::None);
+    Era era = intlOption<Era>(globalObject, options, Identifiers::eraAtom(), { { "narrow"_s, Era::Narrow }, { "short"_s, Era::Short }, { "long"_s, Era::Long } }, "era must be \"narrow\", \"short\", or \"long\""_s, Era::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Year year = intlOption<Year>(globalObject, options, vm.propertyNames->year, { { "2-digit"_s, Year::TwoDigit }, { "numeric"_s, Year::Numeric } }, "year must be \"2-digit\" or \"numeric\""_s, Year::None);
+    Year year = intlOption<Year>(globalObject, options, Identifiers::yearAtom(), { { "2-digit"_s, Year::TwoDigit }, { "numeric"_s, Year::Numeric } }, "year must be \"2-digit\" or \"numeric\""_s, Year::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Month month = intlOption<Month>(globalObject, options, vm.propertyNames->month, { { "2-digit"_s, Month::TwoDigit }, { "numeric"_s, Month::Numeric }, { "narrow"_s, Month::Narrow }, { "short"_s, Month::Short }, { "long"_s, Month::Long } }, "month must be \"2-digit\", \"numeric\", \"narrow\", \"short\", or \"long\""_s, Month::None);
+    Month month = intlOption<Month>(globalObject, options, Identifiers::monthAtom(), { { "2-digit"_s, Month::TwoDigit }, { "numeric"_s, Month::Numeric }, { "narrow"_s, Month::Narrow }, { "short"_s, Month::Short }, { "long"_s, Month::Long } }, "month must be \"2-digit\", \"numeric\", \"narrow\", \"short\", or \"long\""_s, Month::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Day day = intlOption<Day>(globalObject, options, vm.propertyNames->day, { { "2-digit"_s, Day::TwoDigit }, { "numeric"_s, Day::Numeric } }, "day must be \"2-digit\" or \"numeric\""_s, Day::None);
+    Day day = intlOption<Day>(globalObject, options, Identifiers::dayAtom(), { { "2-digit"_s, Day::TwoDigit }, { "numeric"_s, Day::Numeric } }, "day must be \"2-digit\" or \"numeric\""_s, Day::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    DayPeriod dayPeriod = intlOption<DayPeriod>(globalObject, options, vm.propertyNames->dayPeriod, { { "narrow"_s, DayPeriod::Narrow }, { "short"_s, DayPeriod::Short }, { "long"_s, DayPeriod::Long } }, "dayPeriod must be \"narrow\", \"short\", or \"long\""_s, DayPeriod::None);
+    DayPeriod dayPeriod = intlOption<DayPeriod>(globalObject, options, Identifiers::dayPeriodAtom(), { { "narrow"_s, DayPeriod::Narrow }, { "short"_s, DayPeriod::Short }, { "long"_s, DayPeriod::Long } }, "dayPeriod must be \"narrow\", \"short\", or \"long\""_s, DayPeriod::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Hour hour = intlOption<Hour>(globalObject, options, vm.propertyNames->hour, { { "2-digit"_s, Hour::TwoDigit }, { "numeric"_s, Hour::Numeric } }, "hour must be \"2-digit\" or \"numeric\""_s, Hour::None);
+    Hour hour = intlOption<Hour>(globalObject, options, Identifiers::hourAtom(), { { "2-digit"_s, Hour::TwoDigit }, { "numeric"_s, Hour::Numeric } }, "hour must be \"2-digit\" or \"numeric\""_s, Hour::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Minute minute = intlOption<Minute>(globalObject, options, vm.propertyNames->minute, { { "2-digit"_s, Minute::TwoDigit }, { "numeric"_s, Minute::Numeric } }, "minute must be \"2-digit\" or \"numeric\""_s, Minute::None);
+    Minute minute = intlOption<Minute>(globalObject, options, Identifiers::minuteAtom(), { { "2-digit"_s, Minute::TwoDigit }, { "numeric"_s, Minute::Numeric } }, "minute must be \"2-digit\" or \"numeric\""_s, Minute::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Second second = intlOption<Second>(globalObject, options, vm.propertyNames->second, { { "2-digit"_s, Second::TwoDigit }, { "numeric"_s, Second::Numeric } }, "second must be \"2-digit\" or \"numeric\""_s, Second::None);
+    Second second = intlOption<Second>(globalObject, options, Identifiers::secondAtom(), { { "2-digit"_s, Second::TwoDigit }, { "numeric"_s, Second::Numeric } }, "second must be \"2-digit\" or \"numeric\""_s, Second::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    unsigned fractionalSecondDigits = intlNumberOption(globalObject, options, vm.propertyNames->fractionalSecondDigits, 1, 3, 0);
+    unsigned fractionalSecondDigits = intlNumberOption(globalObject, options, Identifiers::fractionalSecondDigitsAtom(), 1, 3, 0);
     RETURN_IF_EXCEPTION(scope, void());
 
-    TimeZoneName timeZoneName = intlOption<TimeZoneName>(globalObject, options, vm.propertyNames->timeZoneName, { { "short"_s, TimeZoneName::Short }, { "long"_s, TimeZoneName::Long }, { "shortOffset"_s, TimeZoneName::ShortOffset }, { "longOffset"_s, TimeZoneName::LongOffset }, { "shortGeneric"_s, TimeZoneName::ShortGeneric}, { "longGeneric"_s, TimeZoneName::LongGeneric } }, "timeZoneName must be \"short\", \"long\", \"shortOffset\", \"longOffset\", \"shortGeneric\", or \"longGeneric\""_s, TimeZoneName::None);
+    TimeZoneName timeZoneName = intlOption<TimeZoneName>(globalObject, options, Identifiers::timeZoneNameAtom(), { { "short"_s, TimeZoneName::Short }, { "long"_s, TimeZoneName::Long }, { "shortOffset"_s, TimeZoneName::ShortOffset }, { "longOffset"_s, TimeZoneName::LongOffset }, { "shortGeneric"_s, TimeZoneName::ShortGeneric}, { "longGeneric"_s, TimeZoneName::LongGeneric } }, "timeZoneName must be \"short\", \"long\", \"shortOffset\", \"longOffset\", \"shortGeneric\", or \"longGeneric\""_s, TimeZoneName::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    intlStringOption(globalObject, options, vm.propertyNames->formatMatcher, { "basic"_s, "best fit"_s }, "formatMatcher must be either \"basic\" or \"best fit\""_s, "best fit"_s);
+    intlStringOption(globalObject, options, Identifiers::formatMatcherAtom(), { "basic"_s, "best fit"_s }, "formatMatcher must be either \"basic\" or \"best fit\""_s, "best fit"_s);
     RETURN_IF_EXCEPTION(scope, void());
 
     impl->m_anyPresent = (weekday != Weekday::None || year != Year::None || month != Month::None || day != Day::None || dayPeriod != DayPeriod::None || hour != Hour::None || minute != Minute::None || second != Second::None || fractionalSecondDigits);
 
-    impl->m_dateStyle = intlOption<DateTimeStyle>(globalObject, options, vm.propertyNames->dateStyle, { { "full"_s, DateTimeStyle::Full }, { "long"_s, DateTimeStyle::Long }, { "medium"_s, DateTimeStyle::Medium }, { "short"_s, DateTimeStyle::Short } }, "dateStyle must be \"full\", \"long\", \"medium\", or \"short\""_s, DateTimeStyle::None);
+    impl->m_dateStyle = intlOption<DateTimeStyle>(globalObject, options, Identifiers::dateStyleAtom(), { { "full"_s, DateTimeStyle::Full }, { "long"_s, DateTimeStyle::Long }, { "medium"_s, DateTimeStyle::Medium }, { "short"_s, DateTimeStyle::Short } }, "dateStyle must be \"full\", \"long\", \"medium\", or \"short\""_s, DateTimeStyle::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    impl->m_timeStyle = intlOption<DateTimeStyle>(globalObject, options, vm.propertyNames->timeStyle, { { "full"_s, DateTimeStyle::Full }, { "long"_s, DateTimeStyle::Long }, { "medium"_s, DateTimeStyle::Medium }, { "short"_s, DateTimeStyle::Short } }, "timeStyle must be \"full\", \"long\", \"medium\", or \"short\""_s, DateTimeStyle::None);
+    impl->m_timeStyle = intlOption<DateTimeStyle>(globalObject, options, Identifiers::timeStyleAtom(), { { "full"_s, DateTimeStyle::Full }, { "long"_s, DateTimeStyle::Long }, { "medium"_s, DateTimeStyle::Medium }, { "short"_s, DateTimeStyle::Short } }, "timeStyle must be \"full\", \"long\", \"medium\", or \"short\""_s, DateTimeStyle::None);
     RETURN_IF_EXCEPTION(scope, void());
 
     Vector<char16_t, 32> patternBuffer;
@@ -972,7 +975,7 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
         // First, we create UDateFormat via dateStyle and timeStyle. And then convert it to pattern string.
         // After updating this pattern string with hourCycle, we create a final UDateFormat with the updated pattern string.
         UErrorCode status = U_ZERO_ERROR;
-        String timeZoneForICU = impl->m_timeZone.toICUString();
+        RefPtr<StringImpl> timeZoneForICU = impl->m_timeZone.toICUString();
         StringView timeZoneView(timeZoneForICU);
         auto dateFormatFromStyle = std::unique_ptr<UDateFormat, UDateFormatDeleter>(udat_open(parseUDateFormatStyle(impl->m_timeStyle), parseUDateFormatStyle(impl->m_dateStyle), dataLocaleWithExtensions.data(), timeZoneView.upconvertedCharacters(), timeZoneView.length(), nullptr, -1, &status));
         if (U_FAILURE(status)) [[unlikely]] {
@@ -1044,7 +1047,7 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
 
         // Save the user's skeleton before defaults are injected; computeGetDateTimeFormat
         // uses this to know exactly which fields the user explicitly set.
-        String userSkeletonStr = buildSkeleton(weekday, era, year, month, day, hour12, hourCycle, hour, dayPeriod, minute, second, fractionalSecondDigits, timeZoneName);
+        RefPtr<StringImpl> userSkeletonStr = buildSkeleton(weekday, era, year, month, day, hour12, hourCycle, hour, dayPeriod, minute, second, fractionalSecondDigits, timeZoneName);
         impl->m_userSkeleton = Vector<char16_t, 32>(StringView(userSkeletonStr).upconvertedCharacters().span());
 
         if (needDefaults && (defaults == Defaults::Date || defaults == Defaults::All || defaults == Defaults::ZonedDateTime)) {
@@ -1066,7 +1069,7 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
         if (needDefaults && defaults == Defaults::ZonedDateTime && timeZoneName == TimeZoneName::None)
             timeZoneName = TimeZoneName::Short;
 
-        String skeleton = buildSkeleton(weekday, era, year, month, day, hour12, hourCycle, hour, dayPeriod, minute, second, fractionalSecondDigits, timeZoneName);
+        RefPtr<StringImpl> skeleton = buildSkeleton(weekday, era, year, month, day, hour12, hourCycle, hour, dayPeriod, minute, second, fractionalSecondDigits, timeZoneName);
         UErrorCode status = U_ZERO_ERROR;
         patternBuffer = vm.intlCache().getBestDateTimePattern(dataLocaleWithExtensions, StringView(skeleton).upconvertedCharacters(), status);
         if (U_FAILURE(status)) [[unlikely]] {
@@ -1085,7 +1088,7 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
     dataLogLnIf(IntlDateTimeFormatInternal::verbose, "locale:(", impl->m_locale, "),dataLocale:(", dataLocaleWithExtensions, "),pattern:(", pattern, ")");
 
     UErrorCode status = U_ZERO_ERROR;
-    String timeZoneForICU = impl->m_timeZone.toICUString();
+    RefPtr<StringImpl> timeZoneForICU = impl->m_timeZone.toICUString();
     impl->m_dateFormat = openDateFormat(dataLocaleWithExtensions, timeZoneForICU, patternBuffer.span(), status);
     if (U_FAILURE(status)) [[unlikely]] {
         throwTypeError(globalObject, scope, "failed to initialize DateTimeFormat"_s);
@@ -1312,61 +1315,61 @@ JSObject* IntlDateTimeFormat::resolvedOptions(JSGlobalObject* globalObject) cons
 {
     VM& vm = globalObject->vm();
 
-    if (m_impl->m_calendar.isNull())
-        m_impl->m_calendar = defaultCalendarForLocale(m_impl->m_dataLocale);
-    if (m_impl->m_numberingSystem.isNull())
-        m_impl->m_numberingSystem = defaultNumberingSystemForLocale(m_impl->m_dataLocale);
+    if (!m_impl->m_calendar)
+        m_impl->m_calendar = defaultCalendarForLocale(protect(m_impl->m_dataLocale));
+    if (!m_impl->m_numberingSystem)
+        m_impl->m_numberingSystem = defaultNumberingSystemForLocale(protect(m_impl->m_dataLocale));
 
     JSObject* options = constructEmptyObject(globalObject);
-    options->putDirect(vm, vm.propertyNames->locale, jsNontrivialString(vm, m_impl->m_locale));
-    options->putDirect(vm, vm.propertyNames->calendar, jsNontrivialString(vm, m_impl->m_calendar));
-    options->putDirect(vm, vm.propertyNames->numberingSystem, jsNontrivialString(vm, m_impl->m_numberingSystem));
-    options->putDirect(vm, vm.propertyNames->timeZone, jsNontrivialString(vm, m_impl->m_timeZoneForResolvedOptions));
+    options->putDirect(vm, Identifiers::localeAtom(), jsNontrivialString(vm, protect(m_impl->m_locale)));
+    options->putDirect(vm, Identifiers::calendarAtom(), jsNontrivialString(vm, protect(m_impl->m_calendar)));
+    options->putDirect(vm, Identifiers::numberingSystemAtom(), jsNontrivialString(vm, protect(m_impl->m_numberingSystem)));
+    options->putDirect(vm, Identifiers::timeZoneAtom(), jsNontrivialString(vm, protect(m_impl->m_timeZoneForResolvedOptions)));
 
     if (m_impl->m_hourCycle != HourCycle::None) {
-        options->putDirect(vm, vm.propertyNames->hourCycle, jsNontrivialString(vm, hourCycleString(m_impl->m_hourCycle)));
-        options->putDirect(vm, vm.propertyNames->hour12, jsBoolean(m_impl->m_hourCycle == HourCycle::H11 || m_impl->m_hourCycle == HourCycle::H12));
+        options->putDirect(vm, Identifiers::hourCycleAtom(), jsNontrivialString(vm, hourCycleString(m_impl->m_hourCycle)));
+        options->putDirect(vm, Identifiers::hour12Atom(), jsBoolean(m_impl->m_hourCycle == HourCycle::H11 || m_impl->m_hourCycle == HourCycle::H12));
     }
 
     if (m_impl->m_dateStyle == DateTimeStyle::None && m_impl->m_timeStyle == DateTimeStyle::None) {
         if (m_impl->m_weekday != Weekday::None)
-            options->putDirect(vm, vm.propertyNames->weekday, jsNontrivialString(vm, weekdayString(m_impl->m_weekday)));
+            options->putDirect(vm, Identifiers::weekdayAtom(), jsNontrivialString(vm, weekdayString(m_impl->m_weekday)));
 
         if (m_impl->m_era != Era::None)
-            options->putDirect(vm, vm.propertyNames->era, jsNontrivialString(vm, eraString(m_impl->m_era)));
+            options->putDirect(vm, Identifiers::eraAtom(), jsNontrivialString(vm, eraString(m_impl->m_era)));
 
         if (m_impl->m_year != Year::None)
-            options->putDirect(vm, vm.propertyNames->year, jsNontrivialString(vm, yearString(m_impl->m_year)));
+            options->putDirect(vm, Identifiers::yearAtom(), jsNontrivialString(vm, yearString(m_impl->m_year)));
 
         if (m_impl->m_month != Month::None)
-            options->putDirect(vm, vm.propertyNames->month, jsNontrivialString(vm, monthString(m_impl->m_month)));
+            options->putDirect(vm, Identifiers::monthAtom(), jsNontrivialString(vm, monthString(m_impl->m_month)));
 
         if (m_impl->m_day != Day::None)
-            options->putDirect(vm, vm.propertyNames->day, jsNontrivialString(vm, dayString(m_impl->m_day)));
+            options->putDirect(vm, Identifiers::dayAtom(), jsNontrivialString(vm, dayString(m_impl->m_day)));
 
         if (m_impl->m_dayPeriod != DayPeriod::None)
-            options->putDirect(vm, vm.propertyNames->dayPeriod, jsNontrivialString(vm, dayPeriodString(m_impl->m_dayPeriod)));
+            options->putDirect(vm, Identifiers::dayPeriodAtom(), jsNontrivialString(vm, dayPeriodString(m_impl->m_dayPeriod)));
 
         if (m_impl->m_hour != Hour::None)
-            options->putDirect(vm, vm.propertyNames->hour, jsNontrivialString(vm, hourString(m_impl->m_hour)));
+            options->putDirect(vm, Identifiers::hourAtom(), jsNontrivialString(vm, hourString(m_impl->m_hour)));
 
         if (m_impl->m_minute != Minute::None)
-            options->putDirect(vm, vm.propertyNames->minute, jsNontrivialString(vm, minuteString(m_impl->m_minute)));
+            options->putDirect(vm, Identifiers::minuteAtom(), jsNontrivialString(vm, minuteString(m_impl->m_minute)));
 
         if (m_impl->m_second != Second::None)
-            options->putDirect(vm, vm.propertyNames->second, jsNontrivialString(vm, secondString(m_impl->m_second)));
+            options->putDirect(vm, Identifiers::secondAtom(), jsNontrivialString(vm, secondString(m_impl->m_second)));
 
         if (m_impl->m_fractionalSecondDigits)
-            options->putDirect(vm, vm.propertyNames->fractionalSecondDigits, jsNumber(m_impl->m_fractionalSecondDigits));
+            options->putDirect(vm, Identifiers::fractionalSecondDigitsAtom(), jsNumber(m_impl->m_fractionalSecondDigits));
 
         if (m_impl->m_timeZoneName != TimeZoneName::None)
-            options->putDirect(vm, vm.propertyNames->timeZoneName, jsNontrivialString(vm, timeZoneNameString(m_impl->m_timeZoneName)));
+            options->putDirect(vm, Identifiers::timeZoneNameAtom(), jsNontrivialString(vm, timeZoneNameString(m_impl->m_timeZoneName)));
     } else {
         if (m_impl->m_dateStyle != DateTimeStyle::None)
-            options->putDirect(vm, vm.propertyNames->dateStyle, jsNontrivialString(vm, formatStyleString(m_impl->m_dateStyle)));
+            options->putDirect(vm, Identifiers::dateStyleAtom(), jsNontrivialString(vm, formatStyleString(m_impl->m_dateStyle)));
 
         if (m_impl->m_timeStyle != DateTimeStyle::None)
-            options->putDirect(vm, vm.propertyNames->timeStyle, jsNontrivialString(vm, formatStyleString(m_impl->m_timeStyle)));
+            options->putDirect(vm, Identifiers::timeStyleAtom(), jsNontrivialString(vm, formatStyleString(m_impl->m_timeStyle)));
     }
 
     return options;
@@ -1382,7 +1385,7 @@ JSObject* IntlDateTimeFormat::resolvedOptions(JSGlobalObject* globalObject) cons
 // [3]: https://hg.mozilla.org/mozilla-central/rev/40e2c54d5618
 // [4]: https://chromium.googlesource.com/v8/v8/+/bab790f9165f65a44845b4383c8df7c6c32cf4b3
 template<typename Container>
-static void NODELETE replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(Container& vector)
+NODELETE static void replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(Container& vector)
 {
     // The key of this replacement is that we are not changing size of string.
     // This allows us not to adjust offsets reported from formatToParts / formatRangeToParts
@@ -1390,6 +1393,153 @@ static void NODELETE replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(Contain
         if (character == narrowNoBreakSpace || character == thinSpace)
             character = space;
     }
+}
+
+// ICU4C-WORKAROUND: rdar://182953351 - Islamic calendars never expose a second era
+// (architecturally locked to one); Coptic has a second era but never selects it.
+// Substitute CLDR's "Before Hijra"/"Anno Martyrum" text ourselves.
+// needsYearFlip: islamic's raw year has no year-zero skip, unlike Gregorian's native "Before
+// Christ" or Temporal's own eraYear for this era (both use `1 - year`). Coptic's year is already correct.
+// FIXME: doesn't cover formatRange()/formatRangeToParts(); wait for ICU
+// to fix era selection natively rather than extending this further.
+struct EraOverride {
+    ASCIILiteral text;
+    bool needsYearFlip { false };
+};
+
+struct CalendarFields {
+    int32_t year;
+    int32_t extendedYear;
+};
+
+// The format's calendar is already in the formatter's time zone. Islamic UCAL_YEAR is 0 or
+// negative before 1 AH. Coptic UCAL_YEAR stays positive in the BCE era, so the extended year
+// is the proleptic year that is <= 0 before 1 AM.
+static std::optional<CalendarFields> calendarFields(UDateFormat* format, double value)
+{
+    UErrorCode status = U_ZERO_ERROR;
+    auto calendar = std::unique_ptr<UCalendar, ICUDeleter<ucal_close>>(ucal_clone(udat_getCalendar(format), &status));
+    if (U_FAILURE(status)) [[unlikely]]
+        return std::nullopt;
+    ucal_setMillis(calendar.get(), value, &status);
+    int32_t year = ucal_get(calendar.get(), UCAL_YEAR, &status);
+    int32_t extendedYear = ucal_get(calendar.get(), UCAL_EXTENDED_YEAR, &status);
+    if (U_FAILURE(status)) [[unlikely]]
+        return std::nullopt;
+    return CalendarFields { year, extendedYear };
+}
+
+static std::optional<EraOverride> proposalEraOverrideString(StringView calendar, UDateFormat* format, double value)
+{
+    bool islamic = calendar == "islamic-civil"_s || calendar == "islamic-umalqura"_s || calendar == "islamic-tbla"_s;
+    bool coptic = calendar == "coptic"_s;
+    if (!islamic && !coptic)
+        return std::nullopt;
+
+    auto fields = calendarFields(format, value);
+    if (!fields) [[unlikely]]
+        return std::nullopt;
+    if (islamic) {
+        if (fields->year > 0)
+            return std::nullopt;
+        return EraOverride { "Before Hijra"_s, true };
+    }
+    if (fields->extendedYear > 0)
+        return std::nullopt;
+    return EraOverride { "Anno Martyrum"_s };
+}
+
+// ICU4C-WORKAROUND: rdar://182953351 - the flipped "Before Hijra" year (1 - year, matching
+// Temporal's eraYear and ICU's native "Before Christ"), read from a clone of the format's own
+// calendar rather than parsed from ICU's rendered text -- under year:"2-digit" that text is
+// already lossily truncated, so flipping it instead of the real value would be wrong.
+static RefPtr<StringImpl> flippedEraOverrideYear(UDateFormat* format, double value, bool yearIsTwoDigit)
+{
+    auto fields = calendarFields(format, value);
+    if (!fields) [[unlikely]]
+        return nullptr;
+    int32_t flipped = 1 - fields->year;
+    if (!yearIsTwoDigit)
+        return String::number(flipped).releaseImpl();
+    int32_t twoDigit = ((flipped % 100) + 100) % 100;
+    auto digits = String::number(twoDigit);
+    if (digits.length() < 2)
+        return makeString('0', digits).releaseImpl();
+    return digits.releaseImpl();
+}
+
+// ICU4C-WORKAROUND: rdar://182953351 - see proposalEraOverrideString. Shared by both format() overloads.
+static JSValue formatWithEraOverride(JSGlobalObject* globalObject, UDateFormat* format, double value, const EraOverride& eraOverride, bool yearIsTwoDigit)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    UErrorCode fieldsStatus = U_ZERO_ERROR;
+    auto fields = std::unique_ptr<UFieldPositionIterator, UFieldPositionIteratorDeleter>(ufieldpositer_open(&fieldsStatus));
+    if (U_FAILURE(fieldsStatus)) [[unlikely]]
+        return throwTypeError(globalObject, scope, "failed to open field position iterator"_s);
+    Vector<char16_t, 32> result;
+    fieldsStatus = callBufferProducingFunction(udat_formatForFields, format, value, result, fields.get());
+    if (U_FAILURE(fieldsStatus)) [[unlikely]]
+        return throwTypeError(globalObject, scope, "failed to format date value"_s);
+    replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(result);
+
+    // Find the era field, and (only if needed) the year field, so both splice in one pass.
+    int32_t eraBegin = -1, eraEnd = -1;
+    int32_t yearBegin = -1, yearEnd = -1;
+    int32_t beginIndex = 0, endIndex = 0;
+    while (true) {
+        auto fieldType = ufieldpositer_next(fields.get(), &beginIndex, &endIndex);
+        if (fieldType < 0)
+            break;
+        if (fieldType == UDAT_ERA_FIELD) {
+            eraBegin = beginIndex;
+            eraEnd = endIndex;
+        } else if (eraOverride.needsYearFlip && fieldType == UDAT_YEAR_FIELD) {
+            yearBegin = beginIndex;
+            yearEnd = endIndex;
+        }
+    }
+
+    StringView resultView(result.span());
+    if (eraBegin < 0) {
+        // ICU can already leave a trailing space where the empty era slot would go;
+        // only add our own separator if one isn't already there.
+        StringBuilder builder;
+        builder.append(resultView);
+        if (resultView.isEmpty() || !WTF::isUnicodeWhitespace(resultView[resultView.length() - 1]))
+            builder.append(' ');
+        builder.append(String(eraOverride.text));
+        return jsString(vm, builder.toString().impl());
+    }
+
+    // Replace the era field, and the year field too when needsYearFlip (see struct above).
+    RefPtr<StringImpl> yearReplacement;
+    if (yearBegin >= 0)
+        yearReplacement = flippedEraOverrideYear(format, value, yearIsTwoDigit);
+
+    struct ReplacedSpan {
+        int32_t begin;
+        int32_t end;
+        RefPtr<StringImpl> replacement;
+    };
+    ReplacedSpan spans[2] = { { eraBegin, eraEnd, StringImpl::create(eraOverride.text) }, { -1, -1, { } } };
+    if (yearReplacement)
+        spans[1] = { yearBegin, yearEnd, yearReplacement };
+    if (spans[1].begin >= 0 && spans[1].begin < spans[0].begin)
+        std::swap(spans[0], spans[1]);
+
+    StringBuilder builder;
+    int32_t cursor = 0;
+    for (auto& span : spans) {
+        if (span.begin < 0)
+            continue;
+        builder.append(resultView.substring(cursor, span.begin - cursor));
+        builder.append(span.replacement);
+        cursor = span.end;
+    }
+    builder.append(resultView.substring(cursor, resultView.length() - cursor));
+    return jsString(vm, builder.toString().impl());
 }
 
 // https://tc39.es/proposal-temporal/#sec-formatdatetime
@@ -1403,13 +1553,18 @@ JSValue IntlDateTimeFormat::format(JSGlobalObject* globalObject, double value) c
     if (!std::isfinite(value))
         return throwRangeError(globalObject, scope, "date value is not finite in DateTimeFormat format()"_s);
 
+    // ICU4C-WORKAROUND: rdar://182953351 - see proposalEraOverrideString; only when era requested.
+    auto eraOverride = m_impl->m_era != Era::None ? proposalEraOverrideString(m_impl->m_calendar, m_impl->m_dateFormat.get(), value) : std::nullopt;
+    if (eraOverride)
+        RELEASE_AND_RETURN(scope, formatWithEraOverride(globalObject, m_impl->m_dateFormat.get(), value, *eraOverride, m_impl->m_year == Year::TwoDigit));
+
     Vector<char16_t, 32> result;
     auto status = callBufferProducingFunction(udat_format, m_impl->m_dateFormat.get(), value, result, nullptr);
-    if (U_FAILURE(status))
+    if (U_FAILURE(status)) [[unlikely]]
         return throwTypeError(globalObject, scope, "failed to format date value"_s);
     replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(result);
 
-    return jsString(vm, String(WTF::move(result)));
+    return jsString(vm, String(WTF::move(result)).releaseImpl());
 }
 
 static ASCIILiteral partTypeString(UDateFormatField field)
@@ -1475,7 +1630,7 @@ static ASCIILiteral partTypeString(UDateFormatField field)
     return "unknown"_s;
 }
 
-static JSValue buildFormattedDateTimeParts(JSGlobalObject* globalObject, UDateFormat* format, double value, JSString* sourceType)
+static JSValue buildFormattedDateTimeParts(JSGlobalObject* globalObject, UDateFormat* format, double value, JSString* sourceType, std::optional<EraOverride> eraOverride = std::nullopt, bool yearIsTwoDigit = false)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1505,6 +1660,7 @@ static JSValue buildFormattedDateTimeParts(JSGlobalObject* globalObject, UDateFo
     int32_t previousEndIndex = 0;
     int32_t beginIndex = 0;
     int32_t endIndex = 0;
+    bool sawEra = false;
     while (previousEndIndex < resultLength) {
         auto fieldType = ufieldpositer_next(fields.get(), &beginIndex, &endIndex);
         if (fieldType < 0)
@@ -1522,10 +1678,43 @@ static JSValue buildFormattedDateTimeParts(JSGlobalObject* globalObject, UDateFo
 
         if (fieldType >= 0) {
             auto type = jsNontrivialString(vm, partTypeString(UDateFormatField(fieldType)));
-            auto value = jsString(vm, resultStringView.substring(beginIndex, endIndex - beginIndex));
+            JSString* valueStr;
+            {
+                // ICU4C-WORKAROUND: rdar://182953351 - replace era field text with override for islamic-* pre-Hijra / coptic pre-AM.
+                if (eraOverride && fieldType == UDAT_ERA_FIELD) {
+                    valueStr = jsNontrivialString(vm, String(eraOverride->text).impl());
+                    sawEra = true;
+                } else if (eraOverride && eraOverride->needsYearFlip && fieldType == UDAT_YEAR_FIELD) {
+                    // ICU4C-WORKAROUND: rdar://182953351 - flip the year the same way formatWithEraOverride does.
+                    auto flipped = flippedEraOverrideYear(format, value, yearIsTwoDigit);
+                    valueStr = flipped ? jsString(vm, WTF::move(flipped)) : jsString(vm, resultStringView.substring(beginIndex, endIndex - beginIndex));
+                } else
+                    valueStr = jsString(vm, resultStringView.substring(beginIndex, endIndex - beginIndex));
+            }
             JSObject* part = sourceType
-                ? createIntlPartObjectWithSource(globalObject, type, value, sourceType)
-                : createIntlPartObject(globalObject, type, value);
+                ? createIntlPartObjectWithSource(globalObject, type, valueStr, sourceType)
+                : createIntlPartObject(globalObject, type, valueStr);
+            parts->putDirectIndex(globalObject, parts->length(), part);
+            RETURN_IF_EXCEPTION(scope, { });
+        }
+    }
+
+    {
+        // ICU4C-WORKAROUND: rdar://182953351 - append era override as a distinct part when ICU emitted no era field (coptic pre-AM).
+        if (eraOverride && !sawEra) {
+            if (resultStringView.isEmpty() || !WTF::isUnicodeWhitespace(resultStringView[resultLength - 1])) {
+                auto separator = jsSingleCharacterString(vm, static_cast<char16_t>(' '));
+                JSObject* separatorPart = sourceType
+                    ? createIntlPartObjectWithSource(globalObject, literalString, separator, sourceType)
+                    : createIntlPartObject(globalObject, literalString, separator);
+                parts->putDirectIndex(globalObject, parts->length(), separatorPart);
+                RETURN_IF_EXCEPTION(scope, { });
+            }
+            auto type = jsNontrivialString(vm, "era"_s);
+            auto valueStr = jsNontrivialString(vm, String(eraOverride->text).impl());
+            JSObject* part = sourceType
+                ? createIntlPartObjectWithSource(globalObject, type, valueStr, sourceType)
+                : createIntlPartObject(globalObject, type, valueStr);
             parts->putDirectIndex(globalObject, parts->length(), part);
             RETURN_IF_EXCEPTION(scope, { });
         }
@@ -1562,25 +1751,25 @@ UDateIntervalFormat* IntlDateTimeFormat::createDateIntervalFormatIfNecessary(JSG
         }
     }
 
-    dataLogLnIf(IntlDateTimeFormatInternal::verbose, "interval format pattern:(", String(pattern), "),skeleton:(", String(skeleton), ")");
+    dataLogLnIf(IntlDateTimeFormatInternal::verbose, "interval format pattern:(", StringView(borrow(pattern)->span()), "),skeleton:(", StringView(borrow(skeleton)->span()), ")");
 
     // While the pattern is including right HourCycle patterns, UDateIntervalFormat does not follow.
     // We need to enforce HourCycle by setting "hc" extension if it is specified.
     StringBuilder localeBuilder;
     localeBuilder.append(m_impl->m_dataLocale);
-    if (!m_impl->m_calendar.isNull() || !m_impl->m_numberingSystem.isNull() || m_impl->m_hourCycle != HourCycle::None) {
+    if (m_impl->m_calendar || m_impl->m_numberingSystem || m_impl->m_hourCycle != HourCycle::None) {
         localeBuilder.append("-u"_s);
-        if (!m_impl->m_calendar.isNull())
+        if (m_impl->m_calendar)
             localeBuilder.append("-ca-"_s, m_impl->m_calendar);
-        if (!m_impl->m_numberingSystem.isNull())
+        if (m_impl->m_numberingSystem)
             localeBuilder.append("-nu-"_s, m_impl->m_numberingSystem);
         if (m_impl->m_hourCycle != HourCycle::None)
             localeBuilder.append("-hc-"_s, hourCycleString(m_impl->m_hourCycle));
     }
-    CString dataLocaleWithExtensions = localeBuilder.toString().utf8();
+    auto dataLocaleWithExtensions = makeASCIICString(localeBuilder.toString());
 
     UErrorCode status = U_ZERO_ERROR;
-    String timeZoneForICU = m_impl->m_timeZone.toICUString();
+    RefPtr<StringImpl> timeZoneForICU = m_impl->m_timeZone.toICUString();
     StringView timeZoneView(timeZoneForICU);
     m_dateIntervalFormat = std::unique_ptr<UDateIntervalFormat, UDateIntervalFormatDeleter>(udtitvfmt_open(dataLocaleWithExtensions.data(), skeleton.span().data(), skeleton.size(), timeZoneView.upconvertedCharacters(), timeZoneView.length(), &status));
     if (U_FAILURE(status)) [[unlikely]] {
@@ -2402,12 +2591,17 @@ JSValue IntlDateTimeFormat::format(JSGlobalObject* globalObject, JSValue x) cons
     if (!tempFormat) [[unlikely]]
         return throwTypeError(globalObject, scope, "DateTimeFormat has no fields applicable to this Temporal type"_s);
 
+    // ICU4C-WORKAROUND: rdar://182953351 - see proposalEraOverrideString; only when era requested.
+    auto eraOverride = m_impl->m_era != Era::None ? proposalEraOverrideString(m_impl->m_calendar, tempFormat, record.value) : std::nullopt;
+    if (eraOverride)
+        RELEASE_AND_RETURN(scope, formatWithEraOverride(globalObject, tempFormat, record.value, *eraOverride, m_impl->m_year == Year::TwoDigit));
+
     Vector<char16_t, 32> result;
     auto fmtStatus = callBufferProducingFunction(udat_format, tempFormat, record.value, result, nullptr);
-    if (U_FAILURE(fmtStatus))
+    if (U_FAILURE(fmtStatus)) [[unlikely]]
         return throwTypeError(globalObject, scope, "failed to format date value"_s);
     replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(result);
-    return jsString(vm, String(WTF::move(result)));
+    return jsString(vm, String(WTF::move(result)).releaseImpl());
 }
 
 // https://tc39.es/proposal-temporal/#sec-formatdatetimetoparts
@@ -2431,7 +2625,9 @@ JSValue IntlDateTimeFormat::formatToParts(JSGlobalObject* globalObject, JSValue 
             return throwTypeError(globalObject, scope, "DateTimeFormat has no fields applicable to this Temporal type"_s);
     }
 
-    RELEASE_AND_RETURN(scope, buildFormattedDateTimeParts(globalObject, fmt, record.value, nullptr));
+    // ICU4C-WORKAROUND: rdar://182953351 - see proposalEraOverrideString; only when era requested.
+    auto eraOverride = m_impl->m_era != Era::None ? proposalEraOverrideString(m_impl->m_calendar, fmt, record.value) : std::nullopt;
+    RELEASE_AND_RETURN(scope, buildFormattedDateTimeParts(globalObject, fmt, record.value, nullptr, eraOverride, m_impl->m_year == Year::TwoDigit));
 }
 
 std::unique_ptr<UDateIntervalFormat, UDateIntervalFormatDeleter>
@@ -2448,14 +2644,14 @@ IntlDateTimeFormat::createTemporalIntervalFormat(UDateFormat* tempFormat, Tempor
         return nullptr;
 
     bool plain = isPlain(kind);
-    String tzForInterval = plain ? "GMT"_s : m_impl->m_timeZone.toICUString();
+    RefPtr<StringImpl> tzForInterval = plain ? "GMT"_si : m_impl->m_timeZone.toICUString();
     StringView tzView(tzForInterval);
 
     StringBuilder localeBuilder;
     localeBuilder.append(m_impl->m_dataLocale, "-u-ca-"_s, ensureCalendar(), "-nu-"_s, ensureNumberingSystem());
     if (m_impl->m_hourCycle != HourCycle::None)
         localeBuilder.append("-hc-"_s, hourCycleString(m_impl->m_hourCycle));
-    CString localeWithExt = localeBuilder.toString().utf8();
+    auto localeWithExt = makeASCIICString(localeBuilder.toString());
 
     return std::unique_ptr<UDateIntervalFormat, UDateIntervalFormatDeleter>(
         udtitvfmt_open(localeWithExt.data(), tempSkeleton.span().data(), tempSkeleton.size(),
@@ -2493,7 +2689,7 @@ JSValue IntlDateTimeFormat::formatRange(JSGlobalObject* globalObject, JSValue xV
         }
         Vector<char16_t, 32> buffer(std::span<const char16_t> { formattedStringPointer, static_cast<size_t>(formattedStringLength) });
         replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(buffer);
-        return jsString(vm, String(WTF::move(buffer)));
+        return jsString(vm, String(WTF::move(buffer)).releaseImpl());
     }
 
     UErrorCode status = U_ZERO_ERROR;
@@ -2510,12 +2706,12 @@ JSValue IntlDateTimeFormat::formatRange(JSGlobalObject* globalObject, JSValue xV
         if (U_FAILURE(singleStatus)) [[unlikely]]
             return throwTypeError(globalObject, scope, "failed to format date value"_s);
         replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(singleResult);
-        return jsString(vm, String(WTF::move(singleResult)));
+        return jsString(vm, String(WTF::move(singleResult)).releaseImpl());
     }
 
     Vector<char16_t, 32> resultChars(std::span(chars, length));
     replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(resultChars);
-    return jsString(vm, String(WTF::move(resultChars)));
+    return jsString(vm, String(WTF::move(resultChars)).releaseImpl());
 }
 
 } // namespace JSC

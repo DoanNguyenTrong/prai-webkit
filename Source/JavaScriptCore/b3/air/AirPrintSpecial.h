@@ -64,7 +64,7 @@ inline void appendAirArgs(Vector<B3::Air::Arg>& args, T&& t, Arguments&&... othe
     appendAirArgs(args, std::forward<Arguments>(others)...);
 }
 
-[[noreturn]] void NODELETE printAirArg(PrintStream&, Context&);
+NODELETE [[noreturn]] void printAirArg(PrintStream&, Context&);
 
 // Printer<Arg&> is only a place-holder which PrintSpecial::generate() will later
 // replace with a Printer for a register, constant, etc. as appropriate. 
@@ -84,21 +84,16 @@ struct Printer<Reg> : public PrintRecord {
 
 } // namespace Printer
 
-namespace B3 { namespace Air {
+namespace B3::Air {
 
 class PrintSpecial final : public Special {
     WTF_MAKE_SEQUESTERED_ARENA_ALLOCATED(PrintSpecial);
 public:
     PrintSpecial(Printer::PrintRecordList*);
     ~PrintSpecial() final;
-    
-    // You cannot use this register to pass arguments. It just so happens that this register is not
-    // used for arguments in the C calling convention. By the way, this is the only thing that causes
-    // this special to be specific to C calls.
-    static constexpr GPRReg scratchRegister = GPRInfo::nonArgGPR0;
-    
+
 private:
-    void forEachArg(Inst&, const ScopedLambda<Inst::EachArgCallback>&) final;
+    void forEachArg(Inst&, NOESCAPE const ScopedLambda<Inst::EachArgCallback>&) final;
     bool isValid(Inst&) final;
     bool admitsStack(Inst&, unsigned argIndex) final;
     bool admitsExtendedOffsetAddr(Inst&, unsigned) final;
@@ -106,24 +101,16 @@ private:
     MacroAssembler::Jump generate(Inst&, CCallHelpers&, GenerationContext&) final;
     RegisterSet extraEarlyClobberedRegs(Inst&) final;
     RegisterSet extraClobberedRegs(Inst&) final;
-    
+
     void dumpImpl(PrintStream&) const final;
     void deepDumpImpl(PrintStream&) const final;
-    
-    static constexpr unsigned specialArgOffset = 0;
+
     static constexpr unsigned numSpecialArgs = 1;
-    static constexpr unsigned calleeArgOffset = numSpecialArgs;
-    static constexpr unsigned numCalleeArgs = 1;
-    static constexpr unsigned returnGPArgOffset = numSpecialArgs + numCalleeArgs;
-    static constexpr unsigned numReturnGPArgs = 2;
-    static constexpr unsigned returnFPArgOffset = numSpecialArgs + numCalleeArgs + numReturnGPArgs;
-    static constexpr unsigned numReturnFPArgs = 1;
-    static constexpr unsigned argArgOffset =
-    numSpecialArgs + numCalleeArgs + numReturnGPArgs + numReturnFPArgs;
-    
+
     Printer::PrintRecordList* m_printRecordList;
 };
 
-} } } // namespace JSC::B3::Air
+} // namespace B3::Air
+} // namespace JSC
 
 #endif // ENABLE(B3_JIT)

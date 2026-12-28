@@ -42,19 +42,20 @@ ServiceWorkerWindowClient::ServiceWorkerWindowClient(ServiceWorkerGlobalScope& c
 {
 }
 
-void ServiceWorkerWindowClient::focus(ScriptExecutionContext& context, Ref<DeferredPromise>&& promise)
+void ServiceWorkerWindowClient::focus(ScriptExecutionContext& context, Ref<DeferredPromise>&& promiseMoveIn)
 {
-    auto& serviceWorkerContext = downcast<ServiceWorkerGlobalScope>(context);
+    Ref promise = WTF::move(promiseMoveIn);
+    Ref serviceWorkerContext = downcast<ServiceWorkerGlobalScope>(context);
 
-    if (context.settingsValues().serviceWorkersUserGestureEnabled && !serviceWorkerContext.isProcessingUserGesture()) {
+    if (context.settingsValues().serviceWorkersUserGestureEnabled && !serviceWorkerContext->isProcessingUserGesture()) {
         promise->reject(Exception { ExceptionCode::InvalidAccessError, "WindowClient focus requires a user gesture"_s });
         return;
     }
 
-    auto promiseIdentifier = serviceWorkerContext.clients().addPendingPromise(WTF::move(promise));
-    callOnMainThread([clientIdentifier = identifier(), promiseIdentifier, serviceWorkerIdentifier = serviceWorkerContext.thread()->identifier()]() mutable {
+    auto promiseIdentifier = serviceWorkerContext->clients().addPendingPromise(WTF::move(promise));
+    callOnMainThread([clientIdentifier = identifier(), promiseIdentifier, serviceWorkerIdentifier = serviceWorkerContext->thread()->identifier()]() mutable {
         protect(SWContextManager::singleton().connection())->focus(clientIdentifier, [promiseIdentifier, serviceWorkerIdentifier](auto result) mutable {
-            SWContextManager::singleton().postTaskToServiceWorker(serviceWorkerIdentifier, [promiseIdentifier, result = crossThreadCopy(WTF::move(result))](auto& serviceWorkerContext) mutable {
+            SWContextManager::singleton().postTaskToServiceWorker(serviceWorkerIdentifier, [promiseIdentifier, result = WTF::move(result)](auto& serviceWorkerContext) mutable {
                 auto promise = serviceWorkerContext.clients().takePendingPromise(promiseIdentifier);
                 if (!promise)
                     return;
@@ -71,8 +72,9 @@ void ServiceWorkerWindowClient::focus(ScriptExecutionContext& context, Ref<Defer
     });
 }
 
-void ServiceWorkerWindowClient::navigate(ScriptExecutionContext& context, const String& urlString, Ref<DeferredPromise>&& promise)
+void ServiceWorkerWindowClient::navigate(ScriptExecutionContext& context, const String& urlString, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     auto url = context.encodingParseURL(urlString);
 
     if (!url.isValid()) {
@@ -81,16 +83,16 @@ void ServiceWorkerWindowClient::navigate(ScriptExecutionContext& context, const 
     }
 
     if (url.protocolIsAbout()) {
-        promise->reject(Exception { ExceptionCode::TypeError, makeString("ServiceWorkerClients.navigate() cannot be called with URL "_s, url.string()) });
+        promise->reject(Exception { ExceptionCode::TypeError, makeString("ServiceWorkerClients.navigate() cannot be called with URL "_s, protect(url.string())) });
         return;
     }
 
     // We implement step 4 (checking of client's active service worker) in network process as we cannot do it synchronously.
-    auto& serviceWorkerContext = downcast<ServiceWorkerGlobalScope>(context);
-    auto promiseIdentifier = serviceWorkerContext.clients().addPendingPromise(WTF::move(promise));
-    callOnMainThread([clientIdentifier = identifier(), promiseIdentifier, serviceWorkerIdentifier = serviceWorkerContext.thread()->identifier(), url = WTF::move(url).isolatedCopy()]() mutable {
+    Ref serviceWorkerContext = downcast<ServiceWorkerGlobalScope>(context);
+    auto promiseIdentifier = serviceWorkerContext->clients().addPendingPromise(WTF::move(promise));
+    callOnMainThread([clientIdentifier = identifier(), promiseIdentifier, serviceWorkerIdentifier = serviceWorkerContext->thread()->identifier(), url = WTF::move(url)] mutable {
         protect(SWContextManager::singleton().connection())->navigate(clientIdentifier, serviceWorkerIdentifier, url, [promiseIdentifier, serviceWorkerIdentifier](auto result) mutable {
-            SWContextManager::singleton().postTaskToServiceWorker(serviceWorkerIdentifier, [promiseIdentifier, result = crossThreadCopy(WTF::move(result))](auto& serviceWorkerContext) mutable {
+            SWContextManager::singleton().postTaskToServiceWorker(serviceWorkerIdentifier, [promiseIdentifier, result = WTF::move(result)](auto& serviceWorkerContext) mutable {
                 auto promise = serviceWorkerContext.clients().takePendingPromise(promiseIdentifier);
                 if (!promise)
                     return;
@@ -104,11 +106,7 @@ void ServiceWorkerWindowClient::navigate(ScriptExecutionContext& context, const 
                     promise->resolveWithJSValue(JSC::jsNull());
                     return;
                 }
-#if ASSERT_ENABLED
-                auto originData = SecurityOriginData::fromURL(clientData->url);
-                ClientOrigin clientOrigin { originData, originData };
-#endif
-                ASSERT(serviceWorkerContext.clientOrigin() == clientOrigin);
+                ASSERT(serviceWorkerContext.clientOrigin().clientOrigin == SecurityOriginData::fromURL(clientData->url));
                 promise->template resolve<IDLInterface<ServiceWorkerWindowClient>>(ServiceWorkerWindowClient::create(serviceWorkerContext, WTF::move(*clientData)));
             });
         });

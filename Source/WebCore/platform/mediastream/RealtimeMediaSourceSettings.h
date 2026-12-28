@@ -80,7 +80,7 @@ public:
 
     static constexpr OptionSet<Flag> allFlags() { return { Width, Height, FrameRate, FacingMode, Volume, SampleRate, SampleSize, EchoCancellation, DeviceId, GroupId, Label, DisplaySurface, LogicalSurface, WhiteBalanceMode, Zoom, Torch, BackgroundBlur, PowerEfficient }; }
 
-    WEBCORE_EXPORT OptionSet<RealtimeMediaSourceSettings::Flag> NODELETE difference(const RealtimeMediaSourceSettings&) const;
+    NODELETE WEBCORE_EXPORT OptionSet<RealtimeMediaSourceSettings::Flag> difference(const RealtimeMediaSourceSettings&) const;
 
     RealtimeMediaSourceSettings() = default;
     RealtimeMediaSourceSettings(uint32_t width, uint32_t height, float frameRate, VideoFacingMode facingMode, double volume, uint32_t sampleRate, uint32_t sampleSize, bool echoCancellation, String&& deviceId, String&& groupId, String&& label, DisplaySurfaceType displaySurface, bool logicalSurface, MeteringMode whiteBalanceMode, double zoom, bool torch, bool backgroundBlur, bool powerEfficient, RealtimeMediaSourceSupportedConstraints&& supportedConstraints)
@@ -184,8 +184,6 @@ public:
 
     static String convertFlagsToString(const OptionSet<RealtimeMediaSourceSettings::Flag>);
 
-    RealtimeMediaSourceSettings isolatedCopy() const;
-
 private:
     uint32_t m_width { 0 };
     uint32_t m_height { 0 };
@@ -216,6 +214,8 @@ String convertEnumerationToString(VideoFacingMode);
 
 } // namespace WebCore
 
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::RealtimeMediaSourceSettings> = true;
+
 namespace WTF {
 
 template<typename Type>
@@ -223,17 +223,17 @@ struct LogArgument;
 
 template <>
 struct LogArgument<WebCore::VideoFacingMode> {
-    static String toString(const WebCore::VideoFacingMode mode)
+    static RefPtr<StringImpl> toString(const WebCore::VideoFacingMode mode)
     {
-        return convertEnumerationToString(mode);
+        return convertEnumerationToString(mode).releaseImpl();
     }
 };
 
 template <>
 struct LogArgument<OptionSet<WebCore::RealtimeMediaSourceSettings::Flag>> {
-    static String toString(const OptionSet<WebCore::RealtimeMediaSourceSettings::Flag> flags)
+    static RefPtr<StringImpl> toString(const OptionSet<WebCore::RealtimeMediaSourceSettings::Flag> flags)
     {
-        return WebCore::RealtimeMediaSourceSettings::convertFlagsToString(flags);
+        return WebCore::RealtimeMediaSourceSettings::convertFlagsToString(flags).releaseImpl();
     }
 };
 

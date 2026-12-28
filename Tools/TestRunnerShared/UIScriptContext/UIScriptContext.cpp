@@ -28,6 +28,7 @@
 
 #include "JSBasics.h"
 #include "UIScriptController.h"
+#include <JavaScriptCore/JSStringRefCPP.h>
 #include <WebCore/FloatRect.h>
 
 using namespace WTR;
@@ -54,12 +55,12 @@ void UIScriptContext::runUIScript(const String& script, unsigned scriptCallbackI
 {
     m_currentScriptCallbackID = scriptCallbackID;
 
-    auto stringRef = adopt(JSStringCreateWithUTF8CString(script.utf8().data()));
+    RefPtr stringRef = ::createJSString(script.impl());
 
     JSValueRef exception = nullptr;
     JSValueRef result = JSEvaluateScript(m_context.get(), stringRef.get(), 0, 0, 1, &exception);
-    
-    if (!hasOutstandingAsyncTasks()) {
+
+    if (!currentParentCallbackHasOutstandingTasksOrCallbacks()) {
         requestUIScriptCompletion(createJSString(m_context.get(), result).get());
         tryToCompleteUIScriptForCurrentParentCallback();
     }
@@ -90,8 +91,6 @@ unsigned UIScriptContext::prepareForAsyncTask(JSValueRef callback, CallbackType 
 
 void UIScriptContext::asyncTaskComplete(unsigned callbackID, std::initializer_list<JSValueRef> arguments)
 {
-    if (!decltype(m_callbacks)::isValidKey(callbackID))
-        return;
     Task task = m_callbacks.take(callbackID);
     if (!task.callback)
         return;
@@ -160,7 +159,7 @@ void UIScriptContext::requestUIScriptCompletion(JSStringRef result)
         return;
 
     // This request for the UI script to complete is not fulfilled until the last non-persistent task for the parent callback is finished.
-    m_uiScriptResultsPendingCompletion.add(m_currentScriptCallbackID, result ? JSStringRetain(result) : nullptr);
+    m_uiScriptResultsPendingCompletion.add(m_currentScriptCallbackID, RefPtr { result });
 }
 
 void UIScriptContext::tryToCompleteUIScriptForCurrentParentCallback()
@@ -168,10 +167,8 @@ void UIScriptContext::tryToCompleteUIScriptForCurrentParentCallback()
     if (!currentParentCallbackIsPendingCompletion() || currentParentCallbackHasOutstandingAsyncTasks())
         return;
 
-    JSStringRef result = m_uiScriptResultsPendingCompletion.take(m_currentScriptCallbackID);
-    String scriptResult({ reinterpret_cast<const char16_t*>(JSStringGetCharactersPtr(result)), JSStringGetLength(result) });
-    if (result)
-        JSStringRelease(result);
+    RefPtr result = m_uiScriptResultsPendingCompletion.take(m_currentScriptCallbackID);
+    String scriptResult({ reinterpret_cast<const char16_t*>(JSStringGetCharactersPtr(result.get())), JSStringGetLength(result.get()) });
 
     m_delegate.uiScriptDidComplete(scriptResult, m_currentScriptCallbackID);
     
@@ -193,6 +190,16 @@ JSObjectRef UIScriptContext::objectFromRect(const WebCore::FloatRect& rect) cons
     setProperty(m_context.get(), object, "height", rect.height());
     
     return object;
+}
+
+bool UIScriptContext::currentParentCallbackHasOutstandingTasksOrCallbacks() const
+{
+    for (auto& task : m_callbacks.values()) {
+        if (task.parentScriptCallbackID == m_currentScriptCallbackID)
+            return true;
+    }
+
+    return false;
 }
 
 bool UIScriptContext::currentParentCallbackHasOutstandingAsyncTasks() const

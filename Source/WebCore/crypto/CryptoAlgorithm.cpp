@@ -28,6 +28,7 @@
 
 #include "ExceptionOr.h"
 #include "ScriptExecutionContext.h"
+#include <wtf/Borrow.h>
 
 namespace WebCore {
 
@@ -97,7 +98,7 @@ static void dispatchAlgorithmOperation(WorkQueue& workQueue, ScriptExecutionCont
     workQueue.dispatch(
         [operation = std::forward<OperationType>(operation), callback = std::forward<ResultCallbackType>(callback), exceptionCallback = WTF::move(exceptionCallback), contextIdentifier = context.identifier()]() mutable {
             auto result = operation();
-            ScriptExecutionContext::postTaskTo(contextIdentifier, [result = crossThreadCopy(WTF::move(result)), callback = WTF::move(callback), exceptionCallback = WTF::move(exceptionCallback)](auto&) mutable {
+            ScriptExecutionContext::postTaskTo(contextIdentifier, [result = WTF::move(result), callback = WTF::move(callback), exceptionCallback = WTF::move(exceptionCallback)](auto&) mutable {
                 if (result.hasException()) {
                     exceptionCallback(result.releaseException().code());
                     return;
@@ -125,7 +126,7 @@ void CryptoAlgorithm::dispatchDigest(WorkQueue& workQueue, ScriptExecutionContex
             exceptionCallback(ExceptionCode::OperationError);
             return;
         }
-        digest->addBytes(message.span());
+        digest->addBytes(borrow(message)->span());
         auto result = digest->computeHash();
 
         ScriptExecutionContext::postTaskTo(contextIdentifier, [callback = WTF::move(callback), result = WTF::move(result), exceptionCallback = WTF::move(exceptionCallback)](auto&) mutable {

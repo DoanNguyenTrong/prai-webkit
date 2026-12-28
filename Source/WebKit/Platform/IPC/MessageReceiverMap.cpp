@@ -29,6 +29,7 @@
 #include "Decoder.h"
 #include "Logging.h"
 #include "MessageReceiver.h"
+#include <wtf/Borrow.h>
 #include <wtf/EnumTraits.h>
 
 namespace IPC {
@@ -57,46 +58,50 @@ void MessageReceiverMap::addMessageReceiver(ReceiverName messageReceiverName, ui
 
 void MessageReceiverMap::removeMessageReceiver(ReceiverName messageReceiverName)
 {
-    auto it = m_globalMessageReceivers.find(messageReceiverName);
-    if (it == m_globalMessageReceivers.end()) {
+    auto receiver = m_globalMessageReceivers.takeOptional(messageReceiverName);
+    if (!receiver) {
         ASSERT_NOT_REACHED();
         return;
     }
 
-    if (it->value)
-        it->value->willBeRemovedFromMessageReceiverMap();
-    m_globalMessageReceivers.remove(it);
+    if (*receiver)
+        (*receiver)->willBeRemovedFromMessageReceiverMap();
 }
 
 void MessageReceiverMap::removeMessageReceiver(ReceiverName messageReceiverName, uint64_t destinationID)
 {
-    auto it = m_messageReceivers.find(std::make_pair(messageReceiverName, destinationID));
-    if (it == m_messageReceivers.end()) {
+    auto receiver = m_messageReceivers.takeOptional(std::make_pair(messageReceiverName, destinationID));
+    if (!receiver) {
         ASSERT_NOT_REACHED();
         return;
     }
 
-    if (it->value)
-        it->value->willBeRemovedFromMessageReceiverMap();
-    m_messageReceivers.remove(it);
+    if (*receiver)
+        (*receiver)->willBeRemovedFromMessageReceiverMap();
 }
 
 void MessageReceiverMap::removeMessageReceiver(MessageReceiver& messageReceiver)
 {
-    Vector<ReceiverName> globalReceiversToRemove;
-    for (auto& [name, receiver] : m_globalMessageReceivers) {
-        if (receiver == &messageReceiver)
-            globalReceiversToRemove.append(name);
-    }
+    const auto globalReceiversToRemove = [&] {
+        Vector<ReceiverName> globalReceiversToRemove;
+        for (auto& [name, receiver] : borrow(m_globalMessageReceivers)) {
+            if (receiver == &messageReceiver)
+                globalReceiversToRemove.append(name);
+        }
+        return globalReceiversToRemove;
+    }();
 
     for (auto& globalReceiverToRemove : globalReceiversToRemove)
         removeMessageReceiver(globalReceiverToRemove);
 
-    Vector<std::pair<ReceiverName, uint64_t>> receiversToRemove;
-    for (auto& [nameAndDestinationID, receiver] : m_messageReceivers) {
-        if (receiver == &messageReceiver)
-            receiversToRemove.append(std::make_pair(nameAndDestinationID.first, nameAndDestinationID.second));
-    }
+    const auto receiversToRemove = [&] {
+        Vector<std::pair<ReceiverName, uint64_t>> receiversToRemove;
+        for (auto& [nameAndDestinationID, receiver] : borrow(m_messageReceivers)) {
+            if (receiver == &messageReceiver)
+                receiversToRemove.append(std::make_pair(nameAndDestinationID.first, nameAndDestinationID.second));
+        }
+        return receiversToRemove;
+    }();
 
     for (auto& [name, destinationID] : receiversToRemove)
         removeMessageReceiver(name, destinationID);
@@ -104,21 +109,21 @@ void MessageReceiverMap::removeMessageReceiver(MessageReceiver& messageReceiver)
 
 void MessageReceiverMap::invalidate()
 {
-    for (auto& [name, messageReceiver] : m_globalMessageReceivers) {
+    for (auto& [name, messageReceiver] : borrow(m_globalMessageReceivers)) {
         if (messageReceiver)
             messageReceiver->willBeRemovedFromMessageReceiverMap();
         else {
-            RELEASE_LOG_FAULT(IPC, "MessageReceiverMap::invalidate(): %s failed to remove itself from the map before its destruction", WTF::String(WTF::enumName(name)).utf8().data());
+            RELEASE_LOG_FAULT(IPC, "MessageReceiverMap::invalidate(): %s failed to remove itself from the map before its destruction", WTF::enumName(name));
             ASSERT_NOT_REACHED();
         }
     }
     m_globalMessageReceivers.clear();
 
-    for (auto& [nameAndDestinationID, messageReceiver] : m_messageReceivers) {
+    for (auto& [nameAndDestinationID, messageReceiver] : borrow(m_messageReceivers)) {
         if (messageReceiver)
             messageReceiver->willBeRemovedFromMessageReceiverMap();
         else {
-            RELEASE_LOG_FAULT(IPC, "MessageReceiverMap::invalidate(): %s (destinationID=%" PRIu64 ") failed to remove itself from the map before its destruction", WTF::String(WTF::enumName(nameAndDestinationID.first)).utf8().data(), nameAndDestinationID.second);
+            RELEASE_LOG_FAULT(IPC, "MessageReceiverMap::invalidate(): %s (destinationID=%" PRIu64 ") failed to remove itself from the map before its destruction", WTF::enumName(nameAndDestinationID.first), nameAndDestinationID.second);
             ASSERT_NOT_REACHED();
         }
     }

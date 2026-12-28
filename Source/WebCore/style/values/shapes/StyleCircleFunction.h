@@ -37,7 +37,7 @@ namespace Style {
 
 struct Circle {
     using Extent = CSS::Circle::Extent;
-    using Length = Style::LengthPercentage<CSS::NonnegativeUnzoomed>;
+    using Length = Style::LengthPercentage<CSS::Nonnegative>;
     using RadialSize = Variant<Length, Extent>;
 
     RadialSize radius;
@@ -45,9 +45,9 @@ struct Circle {
 
     bool operator==(const Circle&) const = default;
 };
-using CircleFunction = FunctionNotation<CSSValueCircle, Circle>;
+using CircleFunction = FunctionNotation<CSSValueID::Circle, Circle>;
 
-template<size_t I> const auto& get(const Circle& value)
+template<size_t I> const auto& get(const Circle& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.radius;
@@ -59,7 +59,9 @@ DEFINE_TYPE_MAPPING(CSS::Circle, Circle)
 
 FloatPoint resolvePosition(const Circle& value, FloatSize boxSize, ZoomFactor);
 float resolveRadius(const Circle& value, FloatSize boxSize, FloatPoint center, ZoomFactor);
-WebCore::Path pathForCenterCoordinate(const Circle&, const FloatRect&, FloatPoint, ZoomFactor);
+FloatRect boundingRectForCenterCoordinate(const Circle&, const FloatRect&, FloatPoint center, ZoomFactor);
+FloatRect boundingRect(const Circle&, const FloatRect&, ZoomFactor);
+WebCore::Path pathForCenterCoordinate(const Circle&, const FloatRect&, FloatPoint center, ZoomFactor);
 
 template<> struct PathComputation<Circle> { WebCore::Path operator()(const Circle&, const FloatRect&, ZoomFactor); };
 

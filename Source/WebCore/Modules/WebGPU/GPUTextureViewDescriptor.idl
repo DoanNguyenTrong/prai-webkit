@@ -30,6 +30,7 @@ typedef [EnforceRange] unsigned long GPUIntegerCoordinate;
 typedef [EnforceRange] unsigned long GPUTextureUsageFlags;
 
 [
+    Conditional=WEBGPU,
     EnabledBySetting=WebGPUEnabled,
     JSGenerateToJSObject,
     JSGenerateToNativeObject,
@@ -42,4 +43,5 @@ typedef [EnforceRange] unsigned long GPUTextureUsageFlags;
     GPUIntegerCoordinate mipLevelCount;
     GPUIntegerCoordinate baseArrayLayer = 0;
     GPUIntegerCoordinate arrayLayerCount;
+    DOMString swizzle = "rgba";
 };

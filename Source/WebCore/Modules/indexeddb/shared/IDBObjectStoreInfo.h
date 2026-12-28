@@ -45,15 +45,12 @@ public:
 
     void rename(const String& newName) { m_name = newName; }
 
-    WEBCORE_EXPORT IDBObjectStoreInfo isolatedCopy() const &;
-    WEBCORE_EXPORT IDBObjectStoreInfo isolatedCopy() &&;
-
     IDBIndexInfo createNewIndex(IDBIndexIdentifier, const String& name, IDBKeyPath&&, bool unique, bool multiEntry);
     void addExistingIndex(const IDBIndexInfo&);
-    bool NODELETE hasIndex(const String& name) const;
-    bool hasIndex(IDBIndexIdentifier) const;
-    IDBIndexInfo* NODELETE infoForExistingIndex(const String& name);
-    IDBIndexInfo* infoForExistingIndex(IDBIndexIdentifier);
+    NODELETE bool hasIndex(const String& name) const;
+    NODELETE bool hasIndex(IDBIndexIdentifier) const;
+    NODELETE IDBIndexInfo* infoForExistingIndex(const String& name);
+    NODELETE IDBIndexInfo* infoForExistingIndex(IDBIndexIdentifier);
 
     Vector<String> indexNames() const;
     const HashMap<IDBIndexIdentifier, IDBIndexInfo>& indexMap() const LIFETIME_BOUND { return m_indexMap; }
@@ -87,5 +84,7 @@ template<> struct HashTraits<WebCore::IDBObjectStoreInfo> : GenericHashTraits<We
     }
     static bool isEmptyValue(const WebCore::IDBObjectStoreInfo& value) { return value.identifier().isHashTableEmptyValue(); }
 };
+
+template<> inline constexpr bool isCrossThreadShareable<WebCore::IDBObjectStoreInfo> = true;
 
 } // namespace WTF

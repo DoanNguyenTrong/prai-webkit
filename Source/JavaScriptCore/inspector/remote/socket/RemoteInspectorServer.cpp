@@ -36,11 +36,7 @@ namespace Inspector {
 
 RemoteInspectorServer& RemoteInspectorServer::singleton()
 {
-    static LazyNeverDestroyed<RemoteInspectorServer> shared;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        shared.construct();
-    });
+    static NeverDestroyed<RemoteInspectorServer> shared;
     return shared;
 }
 
@@ -50,7 +46,7 @@ RemoteInspectorServer::~RemoteInspectorServer()
     endpoint.invalidateListener(*this);
 }
 
-bool RemoteInspectorServer::start(const char* address, uint16_t port)
+bool RemoteInspectorServer::start(UTF8CStringView address, uint16_t port)
 {
     if (isRunning())
         return false;

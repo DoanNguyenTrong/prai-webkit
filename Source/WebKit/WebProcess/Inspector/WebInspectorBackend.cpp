@@ -26,7 +26,9 @@
 #include "config.h"
 #include "WebInspectorBackend.h"
 
+#include "EmulationManager.h"
 #include "FrameNetworkAgentProxy.h"
+#include "NetworkInterceptionSink.h"
 #include "PageAgentProxy.h"
 #include "WebFrame.h"
 #include "WebInspectorBackendMessages.h"
@@ -41,26 +43,37 @@
 #include <WebCore/Chrome.h>
 #include <WebCore/Document.h>
 #include <WebCore/DocumentLoader.h>
+#include <WebCore/DocumentPage.h>
 #include <WebCore/DocumentView.h>
+#include <WebCore/FrameDestructionObserverInlines.h>
 #include <WebCore/FrameInspectorController.h>
 #include <WebCore/FrameLoadRequest.h>
 #include <WebCore/FrameLoader.h>
+#include <WebCore/FrameSnapshotting.h>
+#include <WebCore/GraphicsContext.h>
+#include <WebCore/ImageBuffer.h>
+#include <WebCore/ImageBufferParameters.h>
+#include <WebCore/ImageUtilities.h>
 #include <WebCore/InspectorFrontendClient.h>
 #include <WebCore/InspectorIdentifierRegistry.h>
 #include <WebCore/InspectorPageAgent.h>
 #include <WebCore/InspectorResourceUtilities.h>
+#include <WebCore/InstrumentingAgents.h>
 #include <WebCore/LocalFrame.h>
 #include <WebCore/LocalFrameInlines.h>
 #include <WebCore/LocalFrameView.h>
 #include <WebCore/NavigationAction.h>
+#include <WebCore/NodeDocument.h>
 #include <WebCore/NotImplemented.h>
 #include <WebCore/Page.h>
 #include <WebCore/PageInspectorController.h>
+#include <WebCore/RenderObject.h>
 #include <WebCore/ScriptController.h>
 #include <WebCore/Settings.h>
 #include <WebCore/WebInjectedScriptManager.h>
 #include <WebCore/WindowFeatures.h>
 #include <wtf/Borrow.h>
+#include <wtf/CallbackAggregator.h>
 #include <wtf/HashSet.h>
 #include <wtf/URL.h>
 #include <wtf/text/StringHash.h>
@@ -79,13 +92,15 @@ Ref<WebInspectorBackend> WebInspectorBackend::create(WebPage& page)
 
 WebInspectorBackend::WebInspectorBackend(WebPage& page)
     : m_page(page)
+    , m_emulationManager(Inspector::EmulationManager::create(*this))
     , m_resourceDataStore(makeUniqueRef<BackendResourceDataStore>(BackendResourceDataStore::Settings { }))
 {
 }
 
 WebInspectorBackend::~WebInspectorBackend()
 {
-    disableNetworkInstrumentation();
+    tearDownInstrumentation();
+    ASSERT(!m_hasRemoteInstrumentationConnection);
 
     if (RefPtr frontendConnection = m_frontendConnection)
         frontendConnection->invalidate();
@@ -159,7 +174,7 @@ void WebInspectorBackend::show(CompletionHandler<void(bool success)>&& completio
         return;
     }
 
-    m_page->corePage()->inspectorController().show();
+    protect(m_page->corePage()->inspectorController())->show();
     completionHandler(true);
 }
 
@@ -175,12 +190,29 @@ void WebInspectorBackend::close()
     closeFrontendConnection();
 }
 
+void WebInspectorBackend::disconnectFromPage()
+{
+    // WebPage::close() can run in a nested run loop while WebPage::dispatchMessage() still holds a ref to this backend.
+    tearDownInstrumentation();
+    close();
+}
+
+void WebInspectorBackend::tearDownInstrumentation()
+{
+    disableNetworkInstrumentation();
+
+    // Don't call disablePageInstrumentation(): its applyLocally() would run media query listeners in the closing page.
+    m_framePageAgentProxies.clear();
+    m_pageInstrumentationEnabled = false;
+    updateRemoteInstrumentation();
+}
+
 void WebInspectorBackend::evaluateScriptForTest(const String& script)
 {
     if (!m_page->corePage())
         return;
 
-    m_page->corePage()->inspectorController().evaluateForTestInFrontend(script);
+    protect(m_page->corePage()->inspectorController())->evaluateForTestInFrontend(script);
 }
 
 void WebInspectorBackend::showConsole()
@@ -212,7 +244,7 @@ void WebInspectorBackend::showMainResourceForFrame(WebCore::FrameIdentifier fram
     if (!m_page->corePage())
         return;
 
-    String inspectorFrameIdentifier = CheckedRef { m_page->corePage()->inspectorController().ensurePageAgent() }->frameId(protect(frame->coreLocalFrame()).get());
+    String inspectorFrameIdentifier = protect(protect(m_page->corePage()->inspectorController())->ensurePageAgent())->frameId(protect(frame->coreLocalFrame()).get());
 
     whenFrontendConnectionEstablished([inspectorFrameIdentifier](auto& frontendConnection) {
         frontendConnection.send(Messages::WebInspectorUI::ShowMainResourceForFrame(inspectorFrameIdentifier), 0);
@@ -261,12 +293,34 @@ void WebInspectorBackend::stopElementSelection()
 
 void WebInspectorBackend::elementSelectionChanged(bool active)
 {
+    m_isElementSelectionActive = active;
     protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebInspectorBackendProxy::ElementSelectionChanged(active), m_page->identifier());
 }
 
 void WebInspectorBackend::timelineRecordingChanged(bool active)
 {
     protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebInspectorBackendProxy::TimelineRecordingChanged(active), m_page->identifier());
+}
+
+void WebInspectorBackend::takeTimelineScreenshot(const WebCore::IntRect& rect, double timestamp, CompletionHandler<void()>&& completionHandler)
+{
+    // The UI process takes the screenshot of every process's frames and sends the record to the frontend itself.
+    protect(WebProcess::singleton().parentProcessConnection())->sendWithAsyncReply(Messages::WebInspectorBackendProxy::TakeTimelineScreenshot(rect, timestamp), WTF::move(completionHandler), m_page->identifier());
+}
+
+void WebInspectorBackend::showPaintRectsChanged(bool show)
+{
+    // Forward the main-frame process's paint-rects toggle to the UIProcess, which fans it out to the
+    // cross-origin subframe processes via ProxyingPageAgent (the frontend's Page domain only reaches
+    // this main-frame process).
+    protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebInspectorBackendProxy::ShowPaintRectsChanged(show), m_page->identifier());
+}
+
+void WebInspectorBackend::pageTargetEmulatedMediaChanged(const String& media)
+{
+    // Relay a page-target Page.setEmulatedMedia, which this main-frame process already applied, to the UIProcess, whose
+    // ProxyingPageAgent sends it to the cross-origin subframe processes (a page-target command only reaches this one).
+    protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebInspectorBackendProxy::PageTargetEmulatedMediaChanged(media), m_page->identifier());
 }
 
 void WebInspectorBackend::setDeveloperPreferenceOverride(InspectorBackendClient::DeveloperPreference developerPreference, std::optional<bool> overrideValue)
@@ -276,9 +330,9 @@ void WebInspectorBackend::setDeveloperPreferenceOverride(InspectorBackendClient:
 
 #if ENABLE(INSPECTOR_NETWORK_THROTTLING)
 
-void WebInspectorBackend::setEmulatedConditions(std::optional<int64_t>&& bytesPerSecondLimit)
+void WebInspectorBackend::setEmulatedConditions(std::optional<uint64_t> bandwidthBytesPerSecond, Seconds latency)
 {
-    protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebInspectorBackendProxy::SetEmulatedConditions(WTF::move(bytesPerSecondLimit)), m_page->identifier());
+    protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebInspectorBackendProxy::SetEmulatedConditions(bandwidthBytesPerSecond, latency), m_page->identifier());
 }
 
 #endif // ENABLE(INSPECTOR_NETWORK_THROTTLING)
@@ -322,6 +376,23 @@ void WebInspectorBackend::updateDockingAvailability()
     protect(WebProcess::singleton().parentProcessConnection())->send(Messages::WebInspectorBackendProxy::AttachAvailabilityChanged(canAttachWindow), m_page->identifier());
 }
 
+static void forEachLocalOrProvisionalFrame(Page& page, NOESCAPE const Function<void(LocalFrame&)>& function)
+{
+    Vector<Ref<LocalFrame>> frames;
+    for (RefPtr frame = &page.mainFrame(); frame; frame = frame->tree().traverseNext()) {
+        RefPtr localFrame = dynamicDowncast<LocalFrame>(*frame);
+        if (!localFrame) {
+            if (RefPtr webFrame = WebFrame::fromCoreFrame(*frame))
+                localFrame = webFrame->provisionalFrame();
+        }
+        if (localFrame)
+            frames.append(localFrame.releaseNonNull());
+    }
+
+    for (auto& frame : borrow(frames))
+        function(frame);
+}
+
 void WebInspectorBackend::ensureInstrumentationForFrame(LocalFrame& frame)
 {
     ensureNetworkInstrumentationForFrame(frame);
@@ -360,9 +431,27 @@ void WebInspectorBackend::ensureNetworkInstrumentationForFrame(LocalFrame& frame
     };
 
     CheckedRef resourceDataStore = m_resourceDataStore.get();
-    auto proxy = makeUnique<FrameNetworkAgentProxy>(webContext, *page, resourceDataStore.get(), m_extraRequestHeaders);
-    proxy->enable();
+    auto proxy = makeUnique<FrameNetworkAgentProxy>(webContext, *page, frameID, resourceDataStore.get(), m_extraRequestHeaders);
+    std::ignore = proxy->enable();
     m_frameNetworkAgentProxies.add(frameID, WTF::move(proxy));
+}
+
+void WebInspectorBackend::updateRemoteInstrumentation()
+{
+    bool shouldConnect = m_networkInstrumentationEnabled || m_pageInstrumentationEnabled;
+    if (m_hasRemoteInstrumentationConnection == shouldConnect)
+        return;
+
+    RefPtr page = m_page;
+    RefPtr corePage = page ? page->corePage() : nullptr;
+    if (!corePage)
+        return;
+
+    m_hasRemoteInstrumentationConnection = shouldConnect;
+    if (shouldConnect)
+        corePage->inspectorController().connectRemoteInstrumentation();
+    else
+        corePage->inspectorController().disconnectRemoteInstrumentation();
 }
 
 void WebInspectorBackend::enableNetworkInstrumentation()
@@ -377,10 +466,15 @@ void WebInspectorBackend::enableNetworkInstrumentation()
     if (!m_networkInstrumentationEnabled) {
         m_networkInstrumentationEnabled = true;
         corePage->settings().setDeveloperExtrasEnabled(true);
-        corePage->inspectorController().connectRemoteInstrumentation();
+        updateRemoteInstrumentation();
+
+        // Use the page's content size limit, and buffer certificates only when the page opts in, matching PageNetworkAgent.
+        CheckedRef resourceDataStore = m_resourceDataStore;
+        resourceDataStore->setMaximumResourcesContentSize(corePage->settings().inspectorMaximumResourcesContentSize() * MB);
+        resourceDataStore->setSupportsShowingCertificate(corePage->settings().inspectorSupportsShowingCertificate());
     }
 
-    corePage->forEachLocalFrame([&](LocalFrame& frame) {
+    forEachLocalOrProvisionalFrame(*corePage, [&](LocalFrame& frame) {
         ensureNetworkInstrumentationForFrame(frame);
     });
 }
@@ -392,46 +486,131 @@ void WebInspectorBackend::disableNetworkInstrumentation()
 
     m_frameNetworkAgentProxies.clear();
     m_networkInstrumentationEnabled = false;
+    CheckedRef { m_resourceDataStore }->clear();
 
     // Reset latched Network overrides so nothing persists past inspection. The caching flag lives
     // on the Page and would otherwise stay disabled with no inspector attached. Mirrors
     // InspectorNetworkAgent::disable().
     m_extraRequestHeaders.clear();
     m_resourceCachingDisabled = false;
+    CheckedRef { m_resourceDataStore }->setClearResourceDataOnNavigate(true);
 
     if (!m_page)
         return;
 
-    if (RefPtr corePage = m_page->corePage()) {
+    if (RefPtr corePage = m_page->corePage())
         corePage->setResourceCachingDisabledByWebInspector(false);
-        corePage->inspectorController().disconnectRemoteInstrumentation();
+
+    updateRemoteInstrumentation();
+
+    // Loads that Web Inspector paused go on unchanged once nobody can resolve them.
+    if (RefPtr page = m_page)
+        page->networkInterceptionSink().continueInspectorPauses();
+}
+
+void WebInspectorBackend::removeInstrumentationForFrame(LocalFrame& frame)
+{
+    auto frameID = frame.frameID();
+    m_frameNetworkAgentProxies.remove(frameID);
+    m_framePageAgentProxies.remove(frameID);
+
+    // Tear down the frame's paint-rect overlay (if it owned one). The overlay is held by the page
+    // overlay controller, so it wouldn't be released just by the proxy above going away.
+    if (RefPtr corePage = m_page ? m_page->corePage() : nullptr) {
+        if (auto* client = corePage->inspectorController().inspectorBackendClient())
+            client->willDestroyFrameOverlays(frame);
     }
 }
 
-void WebInspectorBackend::removeInstrumentationForFrame(FrameIdentifier frameID)
+void WebInspectorBackend::removeInstrumentationForDestroyedFrame(LocalFrame& frame)
 {
-    m_frameNetworkAgentProxies.remove(frameID);
-    m_framePageAgentProxies.remove(frameID);
+    // A proxy unregisters from the frame's InstrumentingAgents when destroyed, so it must go while they are alive.
+    // A FrameIdentifier names the logical frame, not this LocalFrame, so only remove a proxy registered on this frame's agents.
+    Ref agents = frame.inspectorController().instrumentingAgents();
+    auto frameID = frame.frameID();
+
+    if (auto it = m_frameNetworkAgentProxies.find(frameID); it != m_frameNetworkAgentProxies.end() && agents->enabledNetworkProxy() == it->value.get())
+        m_frameNetworkAgentProxies.remove(it);
+
+    if (auto it = m_framePageAgentProxies.find(frameID); it != m_framePageAgentProxies.end() && agents->enabledPageProxy() == it->value.get())
+        m_framePageAgentProxies.remove(it);
 }
 
-void WebInspectorBackend::getResponseBody(ResourceLoaderIdentifier resourceID, CompletionHandler<void(String content, bool base64Encoded, String errorString)>&& completionHandler)
+void WebInspectorBackend::getResponseBody(ResourceLoaderIdentifier resourceID, CompletionHandler<void(std::expected<std::pair<String, bool>, String>&&)>&& completionHandler)
 {
     CheckedRef resourceDataStore = m_resourceDataStore.get();
     auto result = resourceDataStore->getResponseBody(resourceID);
-    if (result.has_value()) {
-        auto& [content, base64Encoded] = result.value();
-        completionHandler(content, base64Encoded, String());
-    } else
-        completionHandler(String(), false, result.error());
+    // ProxyingNetworkAgent reads an empty error as the AsyncReplyError connection-loss sentinel, so
+    // every genuine failure here must carry a non-empty message.
+    // FIXME: <https://webkit.org/b/320234> The sibling proxying replies (Page.getResourceContent,
+    // Page.searchInResource) still use a bare error-string reply and should adopt this same
+    // Expected-based discriminator.
+    ASSERT(result.has_value() || !result.error().isEmpty());
+    completionHandler(WTF::move(result));
+}
+
+void WebInspectorBackend::getSerializedCertificate(ResourceLoaderIdentifier resourceID, CompletionHandler<void(std::expected<String, String>&&)>&& completionHandler)
+{
+    CheckedRef resourceDataStore = m_resourceDataStore.get();
+    auto result = resourceDataStore->getSerializedCertificate(resourceID);
+    // See getResponseBody: a genuine failure must carry a non-empty message (empty is connection loss).
+    ASSERT(result.has_value() || !result.error().isEmpty());
+    completionHandler(WTF::move(result));
+}
+
+void WebInspectorBackend::resolveWebSocket(uint64_t channelID, const String& objectGroup, CompletionHandler<void(std::expected<String, String>&&)>&& completionHandler)
+{
+    RefPtr page = m_page;
+    RefPtr corePage = page ? page->corePage() : nullptr;
+    if (!corePage) {
+        completionHandler(makeUnexpected("Inspected page is gone"_s));
+        return;
+    }
+
+    auto result = Inspector::ResourceUtilities::resolveWebSocketInFrame(*corePage, channelID, objectGroup);
+    if (!result) {
+        ASSERT(!result.error().isEmpty());
+        completionHandler(makeUnexpected(result.error()));
+        return;
+    }
+
+    Ref remoteObject = WTF::move(result.value());
+    completionHandler(remoteObject->toJSONString());
+}
+
+void WebInspectorBackend::loadResource(WebCore::FrameIdentifier frameID, const String& url, CompletionHandler<void(std::expected<std::tuple<String, String, int>, String>&&)>&& completionHandler)
+{
+    // Site Isolation load leg for Network.loadResource: ProxyingNetworkAgent already routed this to
+    // the frame's hosting process, so resolve the frame locally and run the load in its document
+    // context. Failures carry a non-empty error string (empty is reserved for the connection-loss
+    // AsyncReplyError; see WebInspectorBackend.messages.in).
+    RefPtr webFrame = WebProcess::singleton().webFrame(frameID);
+    if (!webFrame) {
+        completionHandler(makeUnexpected("Frame not found in this process"_s));
+        return;
+    }
+
+    RefPtr localFrame = webFrame->coreLocalFrame();
+    if (!localFrame) {
+        completionHandler(makeUnexpected("Frame is not local to this process"_s));
+        return;
+    }
+
+    RefPtr document = localFrame->document();
+    if (!document) {
+        completionHandler(makeUnexpected("No document for frame"_s));
+        return;
+    }
+
+    Inspector::ResourceUtilities::loadResource(*document, url, WTF::move(completionHandler));
 }
 
 // Convert the JSON protocol matches from ContentSearchUtilities::searchInTextByLines into the plain
 // typed-IPC mirror, so the UIProcess rebuilds the protocol objects on its side (as with FrameResource).
 static Vector<Inspector::SearchMatch> convertSearchMatches(JSON::ArrayOf<Inspector::Protocol::GenericTypes::SearchMatch>& matches)
 {
-    Vector<Inspector::SearchMatch> result;
     auto length = matches.length();
-    result.reserveInitialCapacity(length);
+    Vector<Inspector::SearchMatch> result(ReserveCapacityTag { }, length);
     for (size_t i = 0; i < length; ++i) {
         RefPtr object = matches.get(i)->asObject();
         if (!object)
@@ -445,7 +624,7 @@ static Vector<Inspector::SearchMatch> convertSearchMatches(JSON::ArrayOf<Inspect
     return result;
 }
 
-void WebInspectorBackend::searchInRequest(WebCore::ResourceLoaderIdentifier resourceID, const String& query, bool caseSensitive, bool isRegex, CompletionHandler<void(Vector<Inspector::SearchMatch>&&, String errorString)>&& completionHandler)
+void WebInspectorBackend::searchInRequest(WebCore::ResourceLoaderIdentifier resourceID, const String& query, bool caseSensitive, bool isRegex, CompletionHandler<void(Vector<Inspector::SearchMatch>&&, String&& errorString)>&& completionHandler)
 {
     // Mirrors InspectorNetworkAgent::searchInRequest, reading from this process's
     // BackendResourceDataStore (the Site Isolation analog of NetworkResourcesData).
@@ -466,11 +645,11 @@ void WebInspectorBackend::searchInRequest(WebCore::ResourceLoaderIdentifier reso
         return;
     }
 
-    auto matches = Inspector::ContentSearchUtilities::searchInTextByLines(resourceData->content(), query, caseSensitive, isRegex);
+    auto matches = Inspector::ContentSearchUtilities::searchInTextByLines(resourceData->content().impl(), query.impl(), caseSensitive, isRegex);
     completionHandler(convertSearchMatches(matches.get()), String());
 }
 
-void WebInspectorBackend::searchInFrameResource(WebCore::FrameIdentifier frameID, const String& url, const String& query, bool caseSensitive, bool isRegex, CompletionHandler<void(Vector<Inspector::SearchMatch>&&, String errorString)>&& completionHandler)
+void WebInspectorBackend::searchInFrameResource(WebCore::FrameIdentifier frameID, const String& url, const String& query, bool caseSensitive, bool isRegex, CompletionHandler<void(Vector<Inspector::SearchMatch>&&, String&& errorString)>&& completionHandler)
 {
     // Mirrors the frame+URL half of InspectorPageAgent::searchInResource: find the resource by URL
     // (main resource vs. cached resource) in this process's copy of the frame, then search its text.
@@ -491,7 +670,7 @@ void WebInspectorBackend::searchInFrameResource(WebCore::FrameIdentifier frameID
         return;
     }
 
-    URL parsedURL({ }, url);
+    URL parsedURL({ }, url.impl());
 
     String content;
     bool success = false;
@@ -512,12 +691,13 @@ void WebInspectorBackend::searchInFrameResource(WebCore::FrameIdentifier frameID
         return;
     }
 
-    auto matches = Inspector::ContentSearchUtilities::searchInTextByLines(content, query, caseSensitive, isRegex);
+    auto matches = Inspector::ContentSearchUtilities::searchInTextByLines(content.impl(), query.impl(), caseSensitive, isRegex);
     completionHandler(convertSearchMatches(matches.get()), String());
 }
 
-void WebInspectorBackend::searchInFramesAndRequests(Vector<WebCore::FrameIdentifier>&& frameIDs, const String& query, bool caseSensitive, bool isRegex, CompletionHandler<void(Vector<Inspector::SearchResult>&&)>&& completionHandler)
+void WebInspectorBackend::searchInFramesAndRequests(Vector<WebCore::FrameIdentifier>&& frameIDsMoveIn, const String& query, bool caseSensitive, bool isRegex, CompletionHandler<void(Vector<Inspector::SearchResult>&&)>&& completionHandler)
 {
+    const auto frameIDs = WTF::move(frameIDsMoveIn);
     // Combines both halves of InspectorPageAgent::searchInResources for the frames this process
     // hosts: match each frame's cached subresources, and also this process's BackendResourceDataStore
     // (XHR/Fetch bodies). Consolidating them here collapses the legacy Page->Network cross-agent call.
@@ -532,7 +712,7 @@ void WebInspectorBackend::searchInFramesAndRequests(Vector<WebCore::FrameIdentif
 
     auto searchType = isRegex ? Inspector::ContentSearchUtilities::SearchType::Regex : Inspector::ContentSearchUtilities::SearchType::ContainsString;
     auto searchCaseSensitive = caseSensitive ? Inspector::ContentSearchUtilities::SearchCaseSensitive::Yes : Inspector::ContentSearchUtilities::SearchCaseSensitive::No;
-    auto regex = Inspector::ContentSearchUtilities::createRegularExpressionForString(query, searchType, searchCaseSensitive);
+    auto regex = Inspector::ContentSearchUtilities::createRegularExpressionForString(query.impl(), searchType, searchCaseSensitive);
 
     for (auto frameID : frameIDs) {
         RefPtr webFrame = WebProcess::singleton().webFrame(frameID);
@@ -546,9 +726,9 @@ void WebInspectorBackend::searchInFramesAndRequests(Vector<WebCore::FrameIdentif
             auto textContent = Inspector::ResourceUtilities::textContentForCachedResource(*cachedResource);
             if (!textContent)
                 continue;
-            auto urlString = cachedResource->url().string();
+            String urlString = cachedResource->url().string();
             cachedResourceURLs.add(urlString);
-            int matchesCount = Inspector::ContentSearchUtilities::countRegularExpressionMatches(regex, *textContent);
+            int matchesCount = Inspector::ContentSearchUtilities::countRegularExpressionMatches(regex, textContent->impl());
             if (!matchesCount)
                 continue;
             Inspector::SearchResult result;
@@ -561,13 +741,13 @@ void WebInspectorBackend::searchInFramesAndRequests(Vector<WebCore::FrameIdentif
 
     CheckedRef resourceDataStore = m_resourceDataStore.get();
     resourceDataStore->forEach([&](const BackendResourceDataStore::ResourceData& entry) {
-        if (!entry.hasContent() || entry.base64Encoded())
+        if (!entry.hasContent() || entry.base64Encoded() || entry.url().isNull())
             return;
         // Skip entries already emitted by the cached-resource walk to avoid double-counting
         // (e.g. a stylesheet is both a CachedResource and a buffered data-store entry).
         if (cachedResourceURLs.contains(entry.url()))
             return;
-        int matchesCount = Inspector::ContentSearchUtilities::countRegularExpressionMatches(regex, entry.content());
+        int matchesCount = Inspector::ContentSearchUtilities::countRegularExpressionMatches(regex, entry.content().impl());
         if (!matchesCount)
             return;
         Inspector::SearchResult result;
@@ -599,6 +779,11 @@ void WebInspectorBackend::setResourceCachingDisabled(bool disabled)
         corePage->setResourceCachingDisabledByWebInspector(disabled);
 }
 
+void WebInspectorBackend::setClearResourceDataOnNavigate(bool clearResourceDataOnNavigate)
+{
+    CheckedRef { m_resourceDataStore }->setClearResourceDataOnNavigate(clearResourceDataOnNavigate);
+}
+
 void WebInspectorBackend::ensurePageInstrumentationForFrame(LocalFrame& frame)
 {
     if (!m_pageInstrumentationEnabled)
@@ -614,6 +799,12 @@ void WebInspectorBackend::ensurePageInstrumentationForFrame(LocalFrame& frame)
 
     RefPtr corePage = page->corePage();
     if (!corePage)
+        return;
+
+    // A frame detached from its page has already had removeInstrumentationForFrame(); a proxy installed
+    // now would outlive its frame's InstrumentingAgents. Only check the page: a provisional frame is
+    // instrumented before it is parented.
+    if (frame.page() != corePage.get())
         return;
 
     // Register the PageAgentProxy on the frame's OWN InstrumentingAgents (mirroring
@@ -639,8 +830,26 @@ void WebInspectorBackend::ensurePageInstrumentationForFrame(LocalFrame& frame)
     };
 
     auto proxy = makeUnique<PageAgentProxy>(webContext, *page);
-    proxy->enable();
+    std::ignore = proxy->enable();
+
+    // Seed the just-created proxy with the current toggle and script: a frame can commit after
+    // they were fanned out, and would otherwise default to off.
+    proxy->setShowPaintRects(m_showPaintRects);
+    proxy->setBootstrapScript(m_bootstrapScript);
+
     m_framePageAgentProxies.add(frameID, WTF::move(proxy));
+}
+
+void WebInspectorBackend::suspendForDebugger(WebCore::DebuggerPauseSessionIdentifier sessionID)
+{
+    if (RefPtr corePage = m_page ? m_page->corePage() : nullptr)
+        corePage->inspectorController().suspendForDebuggerSession(sessionID);
+}
+
+void WebInspectorBackend::resumeFromDebugger(WebCore::DebuggerPauseSessionIdentifier sessionID)
+{
+    if (RefPtr corePage = m_page ? m_page->corePage() : nullptr)
+        corePage->inspectorController().resumeFromDebuggerSession(sessionID);
 }
 
 void WebInspectorBackend::enablePageInstrumentation()
@@ -655,9 +864,20 @@ void WebInspectorBackend::enablePageInstrumentation()
 
     RefPtr corePage = m_page->corePage();
     corePage->settings().setDeveloperExtrasEnabled(true);
+    updateRemoteInstrumentation();
 
-    corePage->forEachLocalFrame([&](LocalFrame& frame) {
+    // Install every proxy before applying anything: applyLocally() can run page script synchronously
+    // (media query change listeners), and that script can detach a frame later in the snapshot.
+    forEachLocalOrProvisionalFrame(*corePage, [&](LocalFrame& frame) {
         ensurePageInstrumentationForFrame(frame);
+    });
+
+    // Already-committed frames resolved their style before their proxy existed, so apply any override
+    // this process already holds. Frames created later resolve style under the proxy from the start.
+    Ref emulationManager = m_emulationManager;
+    corePage->forEachLocalFrame([&](LocalFrame& frame) {
+        if (Inspector::EmulationManager::isFrameInPage(frame, *corePage))
+            emulationManager->applyLocally(frame);
     });
 }
 
@@ -673,20 +893,84 @@ void WebInspectorBackend::disablePageInstrumentation()
     // DisablePageInstrumentation IPC, not process teardown).
     m_framePageAgentProxies.clear();
     m_pageInstrumentationEnabled = false;
+    updateRemoteInstrumentation();
+
+    // Reset so a later re-enable seeds fresh proxies as off; the UIProcess ProxyingPageAgent also
+    // resets on disable().
+    m_showPaintRects = false;
+    m_bootstrapScript = { };
+
+    if (RefPtr corePage = m_page ? m_page->corePage() : nullptr) {
+        for (auto& settingName : std::exchange(m_overriddenSettings, { })) {
+            if (auto setting = Inspector::Protocol::Helpers::parseEnumValueFromString<Inspector::Protocol::Page::Setting>(settingName))
+                InspectorPageAgent::applySettingOverride(*corePage, *setting, std::nullopt);
+        }
+    }
+
+    Ref emulationManager = m_emulationManager;
+    emulationManager->setEmulatedMedia(emptyString());
+    emulationManager->applyLocally();
 }
 
-
-void WebInspectorBackend::getFrameResourceData(Vector<WebCore::FrameIdentifier>&& frameIDs, CompletionHandler<void(Vector<std::pair<WebCore::FrameIdentifier, Inspector::FrameResourceData>>&&)>&& completionHandler)
+void WebInspectorBackend::setShowPaintRects(bool show)
 {
+    // Remember it for frames that commit later (ensurePageInstrumentationForFrame), then drive every
+    // per-frame proxy this process hosts; each draws its frame's paint rects locally.
+    m_showPaintRects = show;
+    for (auto& proxy : m_framePageAgentProxies.values())
+        proxy->setShowPaintRects(show);
+}
+
+void WebInspectorBackend::setSettingOverride(const String& settingName, std::optional<bool> value)
+{
+    RefPtr corePage = m_page ? m_page->corePage() : nullptr;
+    if (!corePage)
+        return;
+
+    auto setting = Inspector::Protocol::Helpers::parseEnumValueFromString<Inspector::Protocol::Page::Setting>(settingName);
+    if (!setting || !InspectorPageAgent::applySettingOverride(*corePage, *setting, value))
+        return;
+
+    if (value)
+        m_overriddenSettings.add(settingName);
+    else
+        m_overriddenSettings.remove(settingName);
+}
+
+void WebInspectorBackend::setBootstrapScript(const String& source)
+{
+    m_bootstrapScript = source;
+    for (auto& proxy : borrow(m_framePageAgentProxies).values())
+        proxy->setBootstrapScript(source);
+}
+
+void WebInspectorBackend::setEmulationOverrides(Inspector::EmulationOverrides&& overrides)
+{
+    // Apply each materialized emulation override forwarded from the UIProcess. Only emulatedMedia
+    // exists today; an absent value clears the override. The per-frame PageAgentProxies read the
+    // applied override back through the EmulationManager in applyEmulatedMedia, so there is nothing
+    // to push to them here. Bail out when nothing changed (e.g. the catch-up send at registration of
+    // a value the creation parameters already carried): every change to the EmulationManager is
+    // already followed by a style update.
+    Ref emulationManager = m_emulationManager;
+    if (emulationManager->overrides().emulatedMedia == overrides.emulatedMedia)
+        return;
+
+    emulationManager->setEmulatedMedia(overrides.emulatedMedia.value_or(emptyString()));
+    emulationManager->applyLocally();
+}
+
+void WebInspectorBackend::getFrameResourceData(Vector<WebCore::FrameIdentifier>&& frameIDsMoveIn, CompletionHandler<void(Vector<std::pair<WebCore::FrameIdentifier, Inspector::FrameResourceData>>&&)>&& completionHandler)
+{
+    const auto frameIDs = WTF::move(frameIDsMoveIn);
     // Return, for each requested frame that is local to this WebContent process, its committed
-    // document's loaderId (as a ScriptExecutionContextIdentifier) and cached subresources. The
-    // UIProcess ProxyingPageAgent walks the authoritative cross-process frame tree, groups frame
-    // IDs by hosting process, and asks each process only for the frames it hosts; it then builds
-    // the Page.getResourceTree protocol objects from this typed data under Site Isolation. Frames
-    // not local to this process are silently skipped (another process answers for them).
-    // See webkit.org/b/308896.
-    Vector<std::pair<WebCore::FrameIdentifier, Inspector::FrameResourceData>> resourcesByFrame;
-    resourcesByFrame.reserveInitialCapacity(frameIDs.size());
+    // document's protocol loaderId string (computed here via IdentifierRegistry so it matches the
+    // live Network/Page events) and cached subresources. The UIProcess ProxyingPageAgent walks the
+    // authoritative cross-process frame tree, groups frame IDs by hosting process, and asks each
+    // process only for the frames it hosts; it then builds the Page.getResourceTree protocol objects
+    // from this typed data under Site Isolation. Frames not local to this process are silently
+    // skipped (another process answers for them). See webkit.org/b/308896.
+    Vector<std::pair<WebCore::FrameIdentifier, Inspector::FrameResourceData>> resourcesByFrame(ReserveCapacityTag { }, frameIDs.size());
 
     for (auto frameID : frameIDs) {
         RefPtr webFrame = WebProcess::singleton().webFrame(frameID);
@@ -697,8 +981,11 @@ void WebInspectorBackend::getFrameResourceData(Vector<WebCore::FrameIdentifier>&
             continue;
 
         Inspector::FrameResourceData frameData;
-        if (RefPtr document = localFrame->document())
-            frameData.loaderId = document->identifier();
+        if (RefPtr framePage = localFrame->page()) {
+            Ref registry = framePage->inspectorController().identifierRegistry();
+            RefPtr documentLoader = localFrame->loader().documentLoader();
+            frameData.loaderId = registry->loaderId(documentLoader.get());
+        }
         frameData.resources = Inspector::ResourceUtilities::buildResourceDataForFrame(*localFrame);
         resourcesByFrame.append({ frameID, WTF::move(frameData) });
     }
@@ -706,7 +993,25 @@ void WebInspectorBackend::getFrameResourceData(Vector<WebCore::FrameIdentifier>&
     completionHandler(WTF::move(resourcesByFrame));
 }
 
-void WebInspectorBackend::getFrameResourceContent(WebCore::FrameIdentifier frameID, String url, CompletionHandler<void(String content, bool base64Encoded, String errorString)>&& completionHandler)
+void WebInspectorBackend::getFrameCookies(Vector<WebCore::FrameIdentifier>&& frameIDsMoveIn, CompletionHandler<void(Vector<WebCore::Cookie>&&)>&& completionHandler)
+{
+    const auto frameIDs = WTF::move(frameIDsMoveIn);
+    // Return the cookies each requested frame local to this WebContent process would send to its document's URL and to its
+    // cached same-site subresources' URLs, the lookup Page.getCookies does without Site Isolation. Cross-site subresource
+    // URLs are skipped because the NetworkProcess refuses them for this process; the Storage tab never listed their
+    // cookies, since it only has a section per frame host. The UIProcess InspectorStorageAgent asks each process only for
+    // the frames it hosts and merges the results.
+    ListHashSet<WebCore::Cookie> cookies;
+    for (auto frameID : frameIDs) {
+        RefPtr webFrame = WebProcess::singleton().webFrame(frameID);
+        if (RefPtr localFrame = webFrame ? webFrame->coreLocalFrame() : nullptr)
+            Inspector::ResourceUtilities::collectRawCookiesForFrame(*localFrame, cookies, Inspector::ResourceUtilities::SubresourceSites::FrameSiteOnly);
+    }
+
+    completionHandler(copyToVector(cookies));
+}
+
+void WebInspectorBackend::getFrameResourceContent(WebCore::FrameIdentifier frameID, const String& url, CompletionHandler<void(String&& content, bool base64Encoded, String&& errorString)>&& completionHandler)
 {
     // Return the content of a resource hosted by this WebContent process, for the UIProcess
     // ProxyingPageAgent to serve Page.getResourceContent cross-process under Site Isolation.
@@ -739,7 +1044,7 @@ void WebInspectorBackend::getFrameResourceContent(WebCore::FrameIdentifier frame
     // primitives, the same way searchInFrameResource() does above. Runs on the main thread (same
     // dispatch as getFrameResourceData) because it touches Document / CachedResourceLoader /
     // DocumentLoader.
-    URL parsedURL({ }, url);
+    URL parsedURL({ }, url.impl());
     URL loaderURL = loader->url();
 
     String content;
@@ -759,7 +1064,130 @@ void WebInspectorBackend::getFrameResourceContent(WebCore::FrameIdentifier frame
 
     // Matches InspectorPageAgent::getResourceContent: on a lookup miss, report success with
     // empty content rather than an error -- the frontend already tolerates empty content here.
-    completionHandler(content, base64Encoded, String());
+    completionHandler(WTF::move(content), base64Encoded, String());
+}
+
+struct NodeForSnapshot {
+    Ref<LocalFrame> rootFrame;
+    Ref<Node> node;
+};
+
+// Finds the node that the DOM agent of the frame target for frameID, or of the page target, gave this id.
+// The root is that target's frame. The node is in it, or in a frame below it in this process.
+static std::expected<NodeForSnapshot, String> nodeForSnapshot(WebPage* page, std::optional<FrameIdentifier> frameID, int nodeId)
+{
+    RefPtr corePage = page ? page->corePage() : nullptr;
+    if (!corePage)
+        return makeUnexpected("Missing page"_s);
+
+    RefPtr<LocalFrame> rootFrame;
+    RefPtr<Node> node;
+    if (frameID) {
+        RefPtr webFrame = WebProcess::singleton().webFrame(*frameID);
+        rootFrame = webFrame ? webFrame->coreLocalFrame() : nullptr;
+        if (!rootFrame || rootFrame->page() != corePage)
+            return makeUnexpected("Frame is not local to this process"_s);
+        node = rootFrame->inspectorController().nodeForId(nodeId);
+    } else {
+        rootFrame = page->localMainFrame();
+        if (!rootFrame)
+            return makeUnexpected("Main frame isn't local"_s);
+        node = corePage->inspectorController().nodeForId(nodeId);
+    }
+
+    if (!node)
+        return makeUnexpected("Missing node for given nodeId"_s);
+    return NodeForSnapshot { rootFrame.releaseNonNull(), node.releaseNonNull() };
+}
+
+void WebInspectorBackend::snapshotNode(std::optional<FrameIdentifier> frameID, int nodeId, CompletionHandler<void(std::expected<String, String>&&)>&& completionHandler)
+{
+    RefPtr page = m_page;
+    auto result = nodeForSnapshot(page.get(), frameID, nodeId);
+    if (!result) {
+        completionHandler(makeUnexpected(result.error()));
+        return;
+    }
+
+    // Paint the node's own frame, which may be below the root.
+    Ref node = result->node;
+    RefPtr frame = node->document().frame();
+    RefPtr snapshot = frame ? WebCore::snapshotNode(*frame, node, { { }, PixelFormat::BGRA8, ColorSpace::SRGB() }) : nullptr;
+    if (!snapshot) {
+        completionHandler(makeUnexpected("Could not capture snapshot"_s));
+        return;
+    }
+    completionHandler(encodeDataURL(WTF::move(snapshot), "image/png"_s));
+}
+
+// Paints like WebCore::snapshotNode(), but records into the remote snapshot, so frames of other processes
+// inside the node are drawn too. Modeled on WebPage::takeRemoteSnapshotForTargetedElement().
+void WebInspectorBackend::snapshotNodeToRemoteSnapshot(std::optional<FrameIdentifier> frameID, int nodeId, RemoteSnapshotIdentifier snapshotIdentifier, CompletionHandler<void(std::expected<void, String>&&)>&& completionHandler)
+{
+#if ENABLE(GPU_PROCESS)
+    RefPtr page = m_page;
+
+    auto fail = [&](const String& errorString) {
+        // The UI process waits for the snapshot in the GPU process, which has to hear that the root failed.
+        WebProcess::singleton().failSnapshot(snapshotIdentifier);
+        completionHandler(makeUnexpected(errorString));
+    };
+
+    auto result = nodeForSnapshot(page.get(), frameID, nodeId);
+    if (!result) {
+        fail(result.error());
+        return;
+    }
+
+    Ref corePage = *page->corePage();
+    ASSERT(corePage->settings().remoteSnapshottingEnabled());
+
+    Ref rootFrame = result->rootFrame;
+    Ref node = result->node;
+    RefPtr frame = node->document().frame();
+    RefPtr frameView = frame ? frame->view() : nullptr;
+    if (!frameView) {
+        fail("Could not capture snapshot"_s);
+        return;
+    }
+    frameView->updateLayoutAndStyleIfNeededRecursive();
+
+    // Painting updates layout again, which can destroy the renderer, so do not hold it past this block.
+    IntRect paintingRect;
+    if (CheckedPtr renderer = node->renderer()) {
+        LayoutRect elementRect;
+        paintingRect = snappedIntRect(renderer->subtreePaintRootRect(elementRect, RenderObject::RespectTransforms::Yes));
+    }
+    if (paintingRect.isEmpty()) {
+        fail("Could not capture snapshot"_s);
+        return;
+    }
+
+    float scaleFactor = corePage->deviceScaleFactor() * (corePage->delegatesScaling() ? corePage->pageScaleFactor() : 1);
+    auto bitmapSize = calculateImageBufferBackendSize(paintingRect.size(), scaleFactor);
+
+    Ref callback = MainRunLoopSuccessCallbackAggregator::create(WebPage::failRemoteSnapshotIfRootFails(snapshotIdentifier, [completionHandler = WTF::move(completionHandler)](bool success) mutable {
+        if (!success) {
+            completionHandler(makeUnexpected("Could not capture snapshot"_s));
+            return;
+        }
+        completionHandler({ });
+    }));
+
+    auto savedBackgroundColor = frameView->baseBackgroundColor();
+    frameView->setBaseBackgroundColor(Color::transparentBlack);
+    page->recordRemoteSnapshot(snapshotIdentifier, rootFrame->frameID(), WebPage::RemoteSnapshotRole::Root, RenderingMode::DisplayList, IntRect { { }, bitmapSize }, { 1, 1 }, bitmapSize, WTF::move(callback), [&](GraphicsContext& context) {
+        context.applyDeviceScaleFactor(scaleFactor);
+        context.translate(-paintingRect.location());
+        frameView->paintContentsForSnapshot(context, paintingRect, node.ptr(), LocalFrameView::IncludeSelection, LocalFrameView::DocumentCoordinates);
+    });
+    frameView->setBaseBackgroundColor(savedBackgroundColor);
+#else
+    UNUSED_PARAM(frameID);
+    UNUSED_PARAM(nodeId);
+    UNUSED_PARAM(snapshotIdentifier);
+    completionHandler(makeUnexpected("Remote snapshots are not supported"_s));
+#endif
 }
 
 } // namespace WebKit

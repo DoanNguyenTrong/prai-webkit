@@ -35,9 +35,9 @@ namespace WebKit {
 #if ENABLE(DEVELOPER_MODE)
 static String getExecutablePath()
 {
-    CString executablePath = FileSystem::currentExecutablePath();
+    auto executablePath = FileSystem::currentExecutablePath();
     if (!executablePath.isNull())
-        return FileSystem::parentPath(FileSystem::stringFromFileSystemRepresentation(executablePath.data()));
+        return FileSystem::parentPath(FileSystem::stringFromFileSystemRepresentation(executablePath));
     return { };
 }
 #endif
@@ -48,14 +48,14 @@ static String findWebKitProcess(const ASCIILiteral processName)
     static const char* execDirectory = g_getenv("WEBKIT_EXEC_PATH");
     if (execDirectory) {
         String processPath = FileSystem::pathByAppendingComponent(FileSystem::stringFromFileSystemRepresentation(execDirectory), processName);
-        if (FileSystem::fileExists(processPath))
+        if (FileSystem::fileExists(processPath.impl()))
             return processPath;
     }
 
     static String executablePath = getExecutablePath();
     if (!executablePath.isNull()) {
         String processPath = FileSystem::pathByAppendingComponent(executablePath, processName);
-        if (FileSystem::fileExists(processPath))
+        if (FileSystem::fileExists(processPath.impl()))
             return processPath;
     }
 #endif

@@ -29,6 +29,7 @@
 #if USE(FOUNDATION)
 #include <wtf/AutodrainedPool.h>
 #endif
+#include <wtf/Borrow.h>
 
 namespace IPC {
 
@@ -41,21 +42,53 @@ StreamConnectionWorkQueue::~StreamConnectionWorkQueue()
 {
     // `StreamConnectionWorkQueue::stopAndWaitForCompletion()` should be called if anything has been dispatched or listened to.
     ASSERT(!m_processingThread);
+    ASSERT(!m_executorCount);
 }
 
 void StreamConnectionWorkQueue::dispatch(WTF::Function<void()>&& function)
 {
     {
         Locker locker { m_lock };
-        // Currently stream IPC::Connection::Client::didClose is delivered after
-        // scheduling the work queue stop. This is ignored, as the client function
-        // is not used at the moment. Later on, the closure signal should be set synchronously,
-        // not dispatched as a function.
-        if (m_shouldQuit)
+        // Work dispatched while the work queue is stopping still runs. Work dispatched after it
+        // has stopped is dropped.
+        if (m_isStopped)
             return;
         m_functions.append(WTF::move(function));
-        if (!m_shouldQuit && !m_processingThread) {
+        if (!m_processingThread) {
             startProcessingThread();
+            return;
+        }
+    }
+    wakeUp();
+}
+
+void StreamConnectionWorkQueue::attachExecutor()
+{
+    Locker locker { m_lock };
+    ++m_executorCount;
+}
+
+void StreamConnectionWorkQueue::detachExecutor()
+{
+    {
+        Locker locker { m_lock };
+        ASSERT(m_executorCount);
+        --m_executorCount;
+    }
+    // The thread may be waiting for the last executor to detach.
+    wakeUp();
+}
+
+void StreamConnectionWorkQueue::dispatchExecutorJob(WTF::Function<void()>&& job)
+{
+    {
+        Locker locker { m_lock };
+        m_functions.append(WTF::move(job));
+        if (!m_processingThread) {
+            if (m_isStopped)
+                startExecutorThread();
+            else
+                startProcessingThread();
             return;
         }
     }
@@ -93,19 +126,40 @@ void StreamConnectionWorkQueue::stopAndWaitForCompletion(NOESCAPE WTF::Function<
     RefPtr<Thread> processingThread;
     {
         Locker locker { m_lock };
-        m_cleanupFunction = WTF::move(cleanupFunction);
+        if (m_shouldQuit) {
+            // An earlier stop's cleanup function is the one that runs. Wait for it, as that stop does.
+            if (m_stopHandoff == StopHandoff::Pending) {
+                // A stop from the work queue's own thread would wait for itself.
+                RELEASE_ASSERT(!m_processingThread || Thread::currentSingleton().uid() != m_processingThread->uid());
+                while (m_stopHandoff == StopHandoff::Pending)
+                    m_stopCondition.wait(m_lock);
+            }
+            return;
+        }
         processingThread = m_processingThread;
         m_shouldQuit = true;
+        if (processingThread)
+            m_cleanupFunction = WTF::move(cleanupFunction);
+        else {
+            // Without a thread the cleanup function never runs, so it stays with the caller, and no stop has to wait.
+            m_isStopped = true;
+            m_stopHandoff = StopHandoff::Join;
+        }
     }
     if (!processingThread)
         return;
-    ASSERT(Thread::currentSingleton().uid() != processingThread->uid());
+    // A stop from the work queue's own thread would wait for itself.
+    RELEASE_ASSERT(Thread::currentSingleton().uid() != processingThread->uid());
     wakeUp();
-    processingThread->waitForCompletion();
     {
         Locker locker { m_lock };
-        m_processingThread = nullptr;
+        while (m_stopHandoff == StopHandoff::Pending)
+            m_stopCondition.wait(m_lock);
+        // A thread that stays to serve executors detaches itself.
+        if (m_stopHandoff == StopHandoff::ServingExecutors)
+            return;
     }
+    processingThread->waitForCompletion();
 }
 
 void StreamConnectionWorkQueue::wakeUp()
@@ -119,21 +173,78 @@ void StreamConnectionWorkQueue::startProcessingThread()
         for (;;) {
             processStreams();
             if (m_shouldQuit) {
-                processStreams();
+                // Run the work dispatched while stopping, including the work that the work dispatches,
+                // until there is none left. The cleanup function is the last work to run, executor jobs aside.
                 WTF::Function<void()> cleanup = nullptr;
-                {
+                for (;;) {
+                    processStreams();
                     Locker locker { m_lock };
-                    cleanup = WTF::move(m_cleanupFunction);
-
+                    if (m_functions.isEmpty()) {
+                        m_isStopped = true;
+                        cleanup = WTF::move(m_cleanupFunction);
+                        break;
+                    }
                 }
                 if (cleanup)
                     cleanup();
+                // The stop may return as soon as it learns the outcome below, so what the cleanup function captured goes first.
+                cleanup = nullptr;
+                RefPtr<StreamConnectionWorkQueue> protectedThis;
+                {
+                    Locker locker { m_lock };
+                    if (m_executorCount || !m_functions.isEmpty()) {
+                        protectedThis = this;
+                        m_stopHandoff = StopHandoff::ServingExecutors;
+                    } else {
+                        m_stopHandoff = StopHandoff::Join;
+                        m_processingThread = nullptr;
+                    }
+                    m_stopCondition.notifyAll();
+                }
+                if (protectedThis) {
+                    // No one joins this thread from here on.
+                    Thread::currentSingleton().detach();
+                    serveExecutors();
+                }
                 return;
             }
             m_wakeUpSemaphore.wait();
         }
     };
     m_processingThread = Thread::create(m_name, WTF::move(task), ThreadType::Graphics, Thread::QOS::UserInteractive);
+}
+
+void StreamConnectionWorkQueue::startExecutorThread()
+{
+    Ref thread = Thread::create(m_name, [protectedThis = Ref { *this }] {
+        protectedThis->serveExecutors();
+    }, ThreadType::Graphics, Thread::QOS::UserInteractive);
+    thread->detach();
+    m_processingThread = WTF::move(thread);
+}
+
+void StreamConnectionWorkQueue::serveExecutors()
+{
+    for (;;) {
+#if USE(FOUNDATION)
+        AutodrainedPool perIterationPool;
+#endif
+        Deque<WTF::Function<void()>> jobs;
+        {
+            Locker locker { m_lock };
+            if (m_functions.isEmpty() && !m_executorCount) {
+                m_processingThread = nullptr;
+                return;
+            }
+            jobs.swap(m_functions);
+        }
+        if (jobs.isEmpty()) {
+            m_wakeUpSemaphore.wait();
+            continue;
+        }
+        for (auto& job : jobs)
+            WTF::move(job)();
+    }
 }
 
 void StreamConnectionWorkQueue::processStreams()
@@ -155,7 +266,7 @@ void StreamConnectionWorkQueue::processStreams()
             WTF::move(function)();
 
         hasMoreToProcess = false;
-        for (auto& connection : connections)
+        for (auto& connection : borrow(connections))
             hasMoreToProcess |= connection->dispatchStreamMessages(defaultMessageLimit) == StreamServerConnection::HasMoreMessages;
     } while (hasMoreToProcess);
 }

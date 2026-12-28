@@ -125,7 +125,7 @@ WK_ADD_API_MAPPING(WKWebArchiveResourceRef, API::WebArchiveResource)
 #endif
 
 template<typename T, typename APIType = typename ImplTypeInfo<T>::APIType>
-auto toAPI(T* t) -> APIType
+auto toAPI(T* t) -> APIType CLANG_POINTER_CONVERSION
 {
     return reinterpret_cast<APIType>(API::Object::wrap(t));
 }
@@ -137,7 +137,7 @@ auto toAPILeakingRef(RefPtr<T>&& t) -> APIType
 }
 
 template<typename T, typename APIType = typename ImplTypeInfo<T>::APIType>
-auto toAPI(T& t) -> APIType
+auto toAPI(T& t) -> APIType CLANG_POINTER_CONVERSION
 {
     SUPPRESS_UNCOUNTED_ARG return reinterpret_cast<APIType>(API::Object::wrap(&t));
 }
@@ -173,12 +173,12 @@ public:
     operator APIType() { return toAPI(m_impl.get()); }
 
 private:
-    RefPtr<ImplType> m_impl;
+    const RefPtr<ImplType> m_impl;
 };
 
 /* Special cases. */
 
-inline ProxyingRefPtr<API::String> toAPI(StringImpl* string)
+inline ProxyingRefPtr<API::String> toAPI(const String& string)
 {
     return ProxyingRefPtr<API::String>(API::String::create(string));
 }
@@ -188,11 +188,11 @@ inline WKStringRef toCopiedAPI(const String& string)
     return toAPILeakingRef(API::String::create(string));
 }
 
-inline ProxyingRefPtr<API::URL> toURLRef(StringImpl* string)
+inline ProxyingRefPtr<API::URL> toURLRef(const String& string)
 {
     if (!string)
         return ProxyingRefPtr<API::URL>(nullptr);
-    return ProxyingRefPtr<API::URL>(API::URL::create(String(string)));
+    return ProxyingRefPtr<API::URL>(API::URL::create(string));
 }
 
 inline WKURLRef toCopiedURLAPI(const String& string)
@@ -375,14 +375,14 @@ inline WKEventMouseButton toAPI(WebMouseEventButton mouseButton)
     return wkMouseButton;
 }
 
-inline WKEventMouseButton toAPI(WebCore::MouseButton mouseButton)
+inline WKEventMouseButton toAPI(std::expected<WebCore::MouseButton, WebCore::MouseButtonState> mouseButton)
 {
     WKEventMouseButton wkMouseButton = kWKEventMouseButtonNoButton;
 
-    switch (mouseButton) {
-    case WebCore::MouseButton::None:
-        wkMouseButton = kWKEventMouseButtonNoButton;
-        break;
+    if (!mouseButton)
+        return wkMouseButton;
+
+    switch (*mouseButton) {
     case WebCore::MouseButton::Left:
         wkMouseButton = kWKEventMouseButtonLeftButton;
         break;

@@ -86,7 +86,7 @@ inline void CustomElementReactionQueueItem::invoke(Element& element, JSCustomEle
     case Type::Adopted: {
         ASSERT(m_payload.has_value() && std::holds_alternative<AdoptedPayload>(m_payload.value()));
         auto& payload = std::get<AdoptedPayload>(m_payload.value());
-        elementInterface.invokeAdoptedCallback(element, payload.oldDocument, payload.newDocument);
+        elementInterface.invokeAdoptedCallback(element, protect(payload.oldDocument), protect(payload.newDocument));
         break;
     }
     case Type::AttributeChanged: {
@@ -97,7 +97,7 @@ inline void CustomElementReactionQueueItem::invoke(Element& element, JSCustomEle
     }
     case Type::FormAssociated:
         ASSERT(m_payload.has_value() && std::holds_alternative<FormAssociatedPayload>(m_payload.value()));
-        elementInterface.invokeFormAssociatedCallback(element, std::get<FormAssociatedPayload>(m_payload.value()).form.get());
+        elementInterface.invokeFormAssociatedCallback(element, protect(std::get<FormAssociatedPayload>(m_payload.value()).form).get());
         break;
     case Type::FormReset:
         ASSERT(!m_payload.has_value());
@@ -148,19 +148,20 @@ void CustomElementReactionQueue::enqueueElementUpgrade(Element& element, bool al
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-try-upgrade
-void CustomElementReactionQueue::tryToUpgradeElement(Element& element)
+bool CustomElementReactionQueue::tryToUpgradeElement(Element& element)
 {
     ASSERT(CustomElementReactionDisallowedScope::isReactionAllowed());
     ASSERT(element.isCustomElementUpgradeCandidate());
     RefPtr registry = CustomElementRegistry::registryForElement(element);
     if (!registry)
-        return;
+        return false;
 
     RefPtr elementInterface = registry->findInterface(element);
     if (!elementInterface)
-        return;
+        return false;
 
     element.enqueueToUpgrade(*elementInterface);
+    return true;
 }
 
 void CustomElementReactionQueue::enqueueConnectedCallbackIfNeeded(Element& element)
@@ -399,7 +400,7 @@ Vector<Ref<Element>, 4> CustomElementQueue::takeElements()
 
 void CustomElementReactionQueue::enqueueElementsOnAppropriateElementQueue(const Vector<Ref<Element>>& elements)
 {
-    for (auto& element : elements)
+    for (Ref element : elements)
         enqueueElementOnAppropriateElementQueue(element);
 }
 

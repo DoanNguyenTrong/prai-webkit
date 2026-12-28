@@ -25,13 +25,15 @@
 
 #import "JSValueInternal.h"
 #import <JavaScriptCore/JavaScriptCore.h>
-#import <objc/objc-runtime.h>
+#import <objc/runtime.h>
 
 #if JSC_OBJC_API_ENABLED
 
 @interface JSWrapperMap : NSObject
 
 - (instancetype)initWithGlobalContextRef:(JSGlobalContextRef)context;
+
+- (void)invalidate;
 
 - (JSValue *)jsWrapperForObject:(id)object inContext:(JSContext *)context;
 

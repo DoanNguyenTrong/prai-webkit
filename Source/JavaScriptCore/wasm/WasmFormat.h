@@ -1,5 +1,6 @@
 /*
- * Copyright (C) 2015-2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2015-2026 Apple Inc. All rights reserved.
+ * Copyright (C) 2022 the V8 project authors. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -41,7 +42,6 @@
 #include <JavaScriptCore/RegisterAtOffsetList.h>
 #include <JavaScriptCore/WasmAddressType.h>
 #include <JavaScriptCore/WasmMemoryInformation.h>
-#include <JavaScriptCore/WasmName.h>
 #include <JavaScriptCore/WasmNameSection.h>
 #include <JavaScriptCore/WasmOps.h>
 #include <JavaScriptCore/WasmTypeDefinition.h>
@@ -88,66 +88,42 @@ public:
 
     unsigned argumentCount() const
     {
-        return WTF::switchOn(m_storage,
-            [](const RTT* signature) -> unsigned {
-                return signature->argumentCount();
-            },
-            [](Type) -> unsigned {
-                return 0;
-            }
-        );
+        if (const RTT* const* signature = std::get_if<const RTT*>(&m_storage))
+            return (*signature)->argumentCount();
+        return 0;
     }
 
     unsigned returnCount() const
     {
-        return WTF::switchOn(m_storage,
-            [](const RTT* signature) -> unsigned {
-                return signature->returnCount();
-            },
-            [](Type type) -> unsigned {
-                return type.isVoid() ? 0 : 1;
-            }
-        );
+        if (const RTT* const* signature = std::get_if<const RTT*>(&m_storage))
+            return (*signature)->returnCount();
+        return std::get<Type>(m_storage).isVoid() ? 0 : 1;
     }
 
     Type argumentType(unsigned index) const
     {
-        return WTF::switchOn(m_storage,
-            [&](const RTT* signature) -> Type {
-                ASSERT(index < signature->argumentCount());
-                return signature->argumentType(index);
-            },
-            [](Type) -> Type {
-                RELEASE_ASSERT_NOT_REACHED();
-                return Types::Void;
-            }
-        );
+        const RTT* const* signature = std::get_if<const RTT*>(&m_storage);
+        RELEASE_ASSERT(signature);
+        ASSERT(index < (*signature)->argumentCount());
+        return (*signature)->argumentType(index);
     }
 
     Type returnType(unsigned index) const
     {
-        return WTF::switchOn(m_storage,
-            [&](const RTT* signature) -> Type {
-                ASSERT(index < signature->returnCount());
-                return signature->returnType(index);
-            },
-            [](Type type) -> Type {
-                ASSERT(!type.isVoid());
-                return type;
-            }
-        );
+        if (const RTT* const* signature = std::get_if<const RTT*>(&m_storage)) {
+            ASSERT(index < (*signature)->returnCount());
+            return (*signature)->returnType(index);
+        }
+        Type type = std::get<Type>(m_storage);
+        ASSERT(!type.isVoid());
+        return type;
     }
 
     bool hasReturnedV128() const
     {
-        return WTF::switchOn(m_storage,
-            [](const RTT* signature) -> bool {
-                return signature->hasReturnedV128();
-            },
-            [](Type type) -> bool {
-                return type.isV128();
-            }
-        );
+        if (const RTT* const* signature = std::get_if<const RTT*>(&m_storage))
+            return (*signature)->hasReturnedV128();
+        return std::get<Type>(m_storage).isV128();
     }
 
     bool holdsRTT() const { return std::holds_alternative<const RTT*>(m_storage); }
@@ -174,7 +150,7 @@ constexpr int32_t minI31ref = -1073741824;
 
 inline bool isValueType(Type type)
 {
-    switch (type.kind) {
+    switch (type.kind()) {
     case TypeKind::I32:
     case TypeKind::I64:
     case TypeKind::F32:
@@ -186,7 +162,7 @@ inline bool isValueType(Type type)
         return false;
     case TypeKind::Ref:
     case TypeKind::RefNull:
-        return type.index != invalidTypeIndex;
+        return type.index() != invalidTypeIndex;
     case TypeKind::V128:
         return Options::useWasmSIMD();
     default:
@@ -226,50 +202,50 @@ inline bool isRefType(StorageType type)
 
 inline bool isExternref(Type type)
 {
-    return isRefType(type) && type.index == static_cast<TypeIndex>(TypeKind::Externref);
+    return isRefType(type) && type.index() == typeIndexFromTypeKind(TypeKind::Externref);
 }
 
 inline bool isFuncref(Type type)
 {
-    return isRefType(type) && type.index == static_cast<TypeIndex>(TypeKind::Funcref);
+    return isRefType(type) && type.index() == typeIndexFromTypeKind(TypeKind::Funcref);
 }
 
 inline bool isEqref(Type type)
 {
-    return isRefType(type) && type.index == static_cast<TypeIndex>(TypeKind::Eqref);
+    return isRefType(type) && type.index() == typeIndexFromTypeKind(TypeKind::Eqref);
 }
 
 inline bool isAnyref(Type type)
 {
-    return isRefType(type) && type.index == static_cast<TypeIndex>(TypeKind::Anyref);
+    return isRefType(type) && type.index() == typeIndexFromTypeKind(TypeKind::Anyref);
 }
 
 inline bool isNoexnref(Type type)
 {
-    return isRefType(type) && type.index == static_cast<TypeIndex>(TypeKind::Noexnref);
+    return isRefType(type) && type.index() == typeIndexFromTypeKind(TypeKind::Noexnref);
 }
 
 inline bool isNoneref(Type type)
 {
-    return isRefType(type) && type.index == static_cast<TypeIndex>(TypeKind::Noneref);
+    return isRefType(type) && type.index() == typeIndexFromTypeKind(TypeKind::Noneref);
 }
 
 inline bool isNofuncref(Type type)
 {
-    return isRefType(type) && type.index == static_cast<TypeIndex>(TypeKind::Nofuncref);
+    return isRefType(type) && type.index() == typeIndexFromTypeKind(TypeKind::Nofuncref);
 }
 
 inline bool isNoexternref(Type type)
 {
-    return isRefType(type) && type.index == static_cast<TypeIndex>(TypeKind::Noexternref);
+    return isRefType(type) && type.index() == typeIndexFromTypeKind(TypeKind::Noexternref);
 }
 
 inline bool isInternalref(Type type)
 {
     if (!isRefType(type))
         return false;
-    if (typeIndexIsType(type.index)) {
-        switch (static_cast<TypeKind>(type.index)) {
+    if (isAbstractTypeIndex(type.index())) {
+        switch (typeIndexAsTypeKind(type.index())) {
         case TypeKind::I31ref:
         case TypeKind::Arrayref:
         case TypeKind::Structref:
@@ -281,32 +257,63 @@ inline bool isInternalref(Type type)
             return false;
         }
     }
-    return TypeInformation::getCanonicalRTT(type.index)->kind() != RTTKind::Function;
+    return TypeInformation::canonicalRTT(type.index()).kind() != RTTKind::Function;
 }
 
 inline bool isI31ref(Type type)
 {
-    return isRefType(type) && type.index == static_cast<TypeIndex>(TypeKind::I31ref);
+    return isRefType(type) && type.index() == typeIndexFromTypeKind(TypeKind::I31ref);
 }
 
 inline bool isArrayref(Type type)
 {
-    return isRefType(type) && type.index == static_cast<TypeIndex>(TypeKind::Arrayref);
+    return isRefType(type) && type.index() == typeIndexFromTypeKind(TypeKind::Arrayref);
 }
 
 inline bool isStructref(Type type)
 {
-    return isRefType(type) && type.index == static_cast<TypeIndex>(TypeKind::Structref);
+    return isRefType(type) && type.index() == typeIndexFromTypeKind(TypeKind::Structref);
 }
 
 inline bool isExnref(Type type)
 {
-    return isRefType(type) && type.index == static_cast<TypeIndex>(TypeKind::Exnref);
+    return isRefType(type) && type.index() == typeIndexFromTypeKind(TypeKind::Exnref);
 }
 
+// Placing a field in WasmGC Struct, but tracking a gap happening due to alignment requirement.
+// We keep one gap slot so far if exists, and attempt to reuse this gap when it is possible.
+inline unsigned placeStructField(size_t fieldSize, unsigned& currentOffset, unsigned& gapPosition, unsigned& gapSize)
+{
+    if (fieldSize <= gapSize) {
+        unsigned alignedGap = WTF::roundUpToMultipleOf(fieldSize, gapPosition);
+        unsigned gapBefore = alignedGap - gapPosition;
+        unsigned alignedGapSize = gapSize - gapBefore;
+        if (fieldSize <= alignedGapSize) {
+            unsigned gapAfter = alignedGapSize - fieldSize;
+            if (gapBefore > gapAfter)
+                gapSize = gapBefore;
+            else {
+                gapPosition = alignedGap + fieldSize;
+                gapSize = gapAfter;
+            }
+            return alignedGap;
+        }
+    }
+
+    unsigned oldOffset = currentOffset;
+    currentOffset = WTF::roundUpToMultipleOf(fieldSize, currentOffset);
+    unsigned gap = currentOffset - oldOffset;
+    if (gap > gapSize) {
+        gapSize = gap;
+        gapPosition = oldOffset;
+    }
+    unsigned offset = currentOffset;
+    currentOffset += fieldSize;
+    return offset;
+}
 inline JSString* typeToJSAPIString(VM& vm, Type type)
 {
-    switch (type.kind) {
+    switch (type.kind()) {
     case TypeKind::I32:
         return jsNontrivialString(vm, "i32"_s);
     case TypeKind::I64:
@@ -331,44 +338,44 @@ inline JSString* typeToJSAPIString(VM& vm, Type type)
 
 inline Type nonNullFuncrefType()
 {
-    return Wasm::Type { Wasm::TypeKind::Ref, static_cast<Wasm::TypeIndex>(Wasm::TypeKind::Funcref) };
+    return Wasm::Type { Wasm::TypeKind::Ref, typeIndexFromTypeKind(Wasm::TypeKind::Funcref) };
 }
 
 inline Type funcrefType()
 {
-    return Wasm::Type { Wasm::TypeKind::RefNull, static_cast<Wasm::TypeIndex>(Wasm::TypeKind::Funcref) };
+    return Wasm::Type { Wasm::TypeKind::RefNull, typeIndexFromTypeKind(Wasm::TypeKind::Funcref) };
 }
 
 inline Type externrefType(bool isNullable = true)
 {
-    return Wasm::Type { isNullable ? Wasm::TypeKind::RefNull : Wasm::TypeKind::Ref, static_cast<Wasm::TypeIndex>(Wasm::TypeKind::Externref) };
+    return Wasm::Type { isNullable ? Wasm::TypeKind::RefNull : Wasm::TypeKind::Ref, typeIndexFromTypeKind(Wasm::TypeKind::Externref) };
 }
 
 inline Type eqrefType()
 {
-    return Wasm::Type { Wasm::TypeKind::RefNull, static_cast<Wasm::TypeIndex>(Wasm::TypeKind::Eqref) };
+    return Wasm::Type { Wasm::TypeKind::RefNull, typeIndexFromTypeKind(Wasm::TypeKind::Eqref) };
 }
 
 inline Type anyrefType(bool isNullable = true)
 {
-    return Wasm::Type { isNullable ? Wasm::TypeKind::RefNull : Wasm::TypeKind::Ref, static_cast<Wasm::TypeIndex>(Wasm::TypeKind::Anyref) };
+    return Wasm::Type { isNullable ? Wasm::TypeKind::RefNull : Wasm::TypeKind::Ref, typeIndexFromTypeKind(Wasm::TypeKind::Anyref) };
 }
 
 inline Type arrayrefType(bool isNullable = true)
 {
     // Returns a non-null ref type, since this is used for the return types of array operations
     // that are guaranteed to return a non-null array reference
-    return Wasm::Type { isNullable ? Wasm::TypeKind::RefNull : Wasm::TypeKind::Ref, static_cast<Wasm::TypeIndex>(Wasm::TypeKind::Arrayref) };
+    return Wasm::Type { isNullable ? Wasm::TypeKind::RefNull : Wasm::TypeKind::Ref, typeIndexFromTypeKind(Wasm::TypeKind::Arrayref) };
 }
 
 inline Type exnrefType()
 {
-    return Wasm::Type { Wasm::TypeKind::RefNull, static_cast<Wasm::TypeIndex>(Wasm::TypeKind::Exnref) };
+    return Wasm::Type { Wasm::TypeKind::RefNull, typeIndexFromTypeKind(Wasm::TypeKind::Exnref) };
 }
 
 inline bool isRefWithTypeIndex(Type type)
 {
-    return isRefType(type) && !typeIndexIsType(type.index);
+    return isRefType(type) && !isAbstractTypeIndex(type.index());
 }
 
 inline bool isTypeIndexHeapType(int32_t heapType)
@@ -381,9 +388,7 @@ inline bool isSubtypeIndex(TypeIndex sub, TypeIndex parent)
     if (sub == parent)
         return true;
 
-    auto subRTT = TypeInformation::getCanonicalRTT(sub);
-    auto parentRTT = TypeInformation::getCanonicalRTT(parent);
-    return subRTT->isStrictSubRTT(parentRTT.get());
+    return TypeInformation::canonicalRTT(sub).isStrictSubRTT(TypeInformation::canonicalRTT(parent));
 }
 
 bool isSubtype(Type, Type);
@@ -396,21 +401,21 @@ inline bool isSubtypeSlow(Type sub, Type parent)
 
     if (isRefWithTypeIndex(sub)) {
         if (isRefWithTypeIndex(parent))
-            return isSubtypeIndex(sub.index, parent.index);
+            return isSubtypeIndex(sub.index(), parent.index());
 
-        Ref<const RTT> subRTT = TypeInformation::getCanonicalRTT(sub.index);
+        const RTT& subRTT = TypeInformation::canonicalRTT(sub.index());
 
         if ((isAnyref(parent) || isEqref(parent)))
-            return subRTT->kind() != RTTKind::Function;
+            return subRTT.kind() != RTTKind::Function;
 
         if (isArrayref(parent))
-            return subRTT->kind() == RTTKind::Array;
+            return subRTT.kind() == RTTKind::Array;
 
         if (isStructref(parent))
-            return subRTT->kind() == RTTKind::Struct;
+            return subRTT.kind() == RTTKind::Struct;
 
         if (isFuncref(parent))
-            return subRTT->kind() == RTTKind::Function;
+            return subRTT.kind() == RTTKind::Function;
     }
 
     if ((isI31ref(sub) || isStructref(sub) || isArrayref(sub)) && (isAnyref(parent) || isEqref(parent)))
@@ -432,7 +437,7 @@ inline bool isSubtypeSlow(Type sub, Type parent)
         return true;
 
     if (sub.isRef() && parent.isRefNull())
-        return sub.index == parent.index;
+        return sub.index() == parent.index();
 
     return false;
 }
@@ -598,20 +603,18 @@ inline ASCIILiteral makeString(ExternalKind kind)
 
 struct Import {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(Import);
-    const Name module;
-    const Name field;
+    const AtomString module;
+    const AtomString field;
     ExternalKind kind;
     unsigned kindIndex; // Index in the vector of the corresponding kind.
 };
 
 struct Export {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(Export);
-    const Name field;
+    const AtomString field;
     ExternalKind kind;
     unsigned kindIndex; // Index in the vector of the corresponding kind.
 };
-
-String makeString(const Name& characters);
 
 struct GlobalInformation {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(GlobalInformation);
@@ -640,15 +643,75 @@ struct GlobalInformation {
     } initialBits;
 };
 
+enum class SectionPayloadLifetime : uint8_t {
+    RetainedInModule,
+    Temporary,
+};
+
+class BorrowedOrOwnedBytes {
+public:
+    BorrowedOrOwnedBytes() = default;
+    explicit BorrowedOrOwnedBytes(std::span<const uint8_t> borrowed)
+        : m_storage(borrowed)
+    { }
+    explicit BorrowedOrOwnedBytes(Vector<uint8_t>&& owned)
+        : m_storage(WTF::move(owned))
+    { }
+
+    static std::optional<BorrowedOrOwnedBytes> tryCreate(std::span<const uint8_t> bytes, SectionPayloadLifetime lifetime)
+    {
+        if (lifetime == SectionPayloadLifetime::RetainedInModule)
+            return BorrowedOrOwnedBytes(bytes);
+        Vector<uint8_t> owned;
+        if (!owned.tryAppend(bytes))
+            return std::nullopt;
+        return BorrowedOrOwnedBytes(WTF::move(owned));
+    }
+
+    std::span<const uint8_t> span() const LIFETIME_BOUND
+    {
+        if (auto* borrowed = std::get_if<std::span<const uint8_t>>(&m_storage))
+            return *borrowed;
+        return std::get<Vector<uint8_t>>(m_storage).span();
+    }
+    const uint8_t* data() const LIFETIME_BOUND { return span().data(); }
+    size_t size() const { return span().size(); }
+    const uint8_t& operator[](size_t index) const LIFETIME_BOUND { return span()[index]; }
+    operator std::span<const uint8_t>() const LIFETIME_BOUND { return span(); }
+
+private:
+    Variant<std::span<const uint8_t>, Vector<uint8_t>> m_storage { std::span<const uint8_t> { } };
+};
+
 struct FunctionData {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(FunctionData);
+
+    static constexpr uint8_t usesSIMDBit = 1 << 0;
+    static constexpr uint8_t finishedValidatingBit = 1 << 1;
+
+    class AtomicFlags {
+    public:
+        AtomicFlags() = default;
+        AtomicFlags(AtomicFlags&& other)
+            : m_value(other.m_value.loadRelaxed())
+        { }
+        AtomicFlags& operator=(AtomicFlags&& other)
+        {
+            m_value.storeRelaxed(other.m_value.loadRelaxed());
+            return *this;
+        }
+
+        uint8_t load() const { return m_value.load<MemoryOrder::Acquire>(); }
+        void setBits(uint8_t bits) const { m_value.exchangeOr<MemoryOrder::Release>(bits); }
+
+    private:
+        mutable Atomic<uint8_t> m_value { 0 };
+    };
+
     size_t start;
     size_t end;
-    Vector<uint8_t> data;
-    bool usesSIMD : 1 { false };
-    bool usesExceptions : 1 { false };
-    bool usesAtomics : 1 { false };
-    bool finishedValidating : 1 { false };
+    BorrowedOrOwnedBytes data;
+    AtomicFlags flags;
 };
 
 class I32InitExpr {
@@ -697,33 +760,28 @@ private:
 
 using I64InitExpr = I32InitExpr;
 
-class Segment final : public TrailingArray<Segment, uint8_t> {
+class Segment final {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(Segment);
     WTF_MAKE_NONCOPYABLE(Segment);
     WTF_MAKE_NONMOVABLE(Segment);
-    using Base = TrailingArray<Segment, uint8_t>;
-    friend Base;
 public:
     enum class Kind : uint8_t {
         Active,
         Passive,
     };
 
-    uint8_t& byte(uint32_t pos)
-    {
-        return Base::at(pos);
-    }
-    uint32_t sizeInBytes() const { return Base::size(); }
+    std::span<const uint8_t> span() const LIFETIME_BOUND { return m_data.span(); }
+    const uint8_t& byte(uint32_t pos) const LIFETIME_BOUND { return m_data[pos]; }
+    uint32_t sizeInBytes() const { return safeCast<uint32_t>(m_data.size()); }
 
-    Segment(size_t sizeInBytes, Kind passedKind, std::optional<I32InitExpr>&& passedOffsetIfActive, uint32_t memoryIndex = 0)
-        : Base(sizeInBytes)
+    Segment(BorrowedOrOwnedBytes&& data, Kind passedKind, std::optional<I32InitExpr>&& passedOffsetIfActive, uint32_t memoryIndex)
+        : m_data(WTF::move(data))
         , m_kind(passedKind)
         , m_offsetIfActive(WTF::move(passedOffsetIfActive))
         , m_memoryIndex(memoryIndex)
-    {
-    }
+    { }
 
-    static std::unique_ptr<Segment> tryCreate(std::optional<I32InitExpr>, uint32_t, Kind, uint32_t memoryIndex = 0);
+    static std::unique_ptr<Segment> tryCreate(std::optional<I32InitExpr>, std::span<const uint8_t> data, SectionPayloadLifetime, Kind, uint32_t memoryIndex = 0);
 
     bool isActive() const { return m_kind == Kind::Active; }
     bool isPassive() const { return m_kind == Kind::Passive; }
@@ -732,6 +790,7 @@ public:
     uint32_t memoryIndex() const { return m_memoryIndex; }
 
 private:
+    BorrowedOrOwnedBytes m_data;
     const Kind m_kind;
     const std::optional<I32InitExpr> m_offsetIfActive;
     const uint32_t m_memoryIndex;
@@ -794,7 +853,7 @@ public:
         ASSERT(!*this);
     }
 
-    TableInformation(uint32_t initial, std::optional<uint32_t> maximum, bool isImport, TableElementType type, Type wasmType, InitializationType initType, uint64_t initialBitsOrImportNumber, bool isTable64)
+    TableInformation(uint64_t initial, std::optional<uint64_t> maximum, bool isImport, TableElementType type, Type wasmType, InitializationType initType, uint64_t initialBitsOrImportNumber, bool isTable64)
         : m_wasmType(wasmType)
         , m_maximum(maximum)
         , m_initialBitsOrImportNumber(initialBitsOrImportNumber)
@@ -810,8 +869,10 @@ public:
 
     explicit operator bool() const { return m_isValid; }
     bool isImport() const { return m_isImport; }
-    uint32_t initial() const { return m_initial; }
-    std::optional<uint32_t> maximum() const { return m_maximum; }
+    // The size the module declared, which may be larger than any table this implementation can
+    // create. It is checked when the table is created, not when the declaration is parsed.
+    uint64_t initial() const { return m_initial; }
+    std::optional<uint64_t> maximum() const { return m_maximum; }
     TableElementType type() const { return m_type; }
     Type wasmType() const { return m_wasmType; }
     InitializationType initType() const { return m_initType; }
@@ -820,9 +881,9 @@ public:
 
 private:
     Type m_wasmType;
-    std::optional<uint32_t> m_maximum;
+    std::optional<uint64_t> m_maximum;
     uint64_t m_initialBitsOrImportNumber;
-    uint32_t m_initial;
+    uint64_t m_initial;
     TableElementType m_type;
     Wasm::AddressType m_addressType;
     InitializationType m_initType { Default };
@@ -832,8 +893,8 @@ private:
     
 struct CustomSection {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(CustomSection);
-    Name name;
-    Vector<uint8_t> payload;
+    String name;
+    BorrowedOrOwnedBytes payload;
 };
 
 enum class NameType : uint8_t {
@@ -841,7 +902,7 @@ enum class NameType : uint8_t {
     Function = 1,
     Local = 2,
 };
-    
+
 template<typename Int>
 inline bool isValidNameType(Int val)
 {
@@ -924,7 +985,7 @@ struct Entrypoint {
 
 class OSREntryValue;
 using StackMap = FixedVector<OSREntryValue>;
-using StackMaps = UncheckedKeyHashMap<CallSiteIndex, StackMap>;
+using StackMaps = HashMap<CallSiteIndex, StackMap>;
 
 struct InternalFunction {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(InternalFunction);
@@ -943,20 +1004,15 @@ struct InternalFunction {
 
 struct alignas(8) WasmCallableFunction {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(WasmCallableFunction);
-    using LoadLocation = CodePtr<WasmEntryPtrTag>*;
     static constexpr ptrdiff_t offsetOfBoxedCallee() { return OBJECT_OFFSETOF(WasmCallableFunction, boxedCallee); }
     static constexpr ptrdiff_t offsetOfTargetInstance() { return OBJECT_OFFSETOF(WasmCallableFunction, targetInstance); }
-    static constexpr ptrdiff_t offsetOfEntrypointLoadLocation() { return OBJECT_OFFSETOF(WasmCallableFunction, entrypointLoadLocation); }
-
-    // LoadLocation's dereference.
-    static constexpr ptrdiff_t offsetOfValueOfLoadLocation() { return 0; }
+    static constexpr ptrdiff_t offsetOfEntrypoint() { return OBJECT_OFFSETOF(WasmCallableFunction, entrypoint); }
 
     bool isJS() const;
 
     CalleeBits boxedCallee { };
-    // Target instance and entrypoint are only set for wasm->wasm calls, and are otherwise nullptr. The js-specific logic occurs through import function.
     WriteBarrier<JSWebAssemblyInstance> targetInstance { };
-    LoadLocation entrypointLoadLocation { };
+    CodePtr<WasmEntryPtrTag> entrypoint { };
 };
 
 // WebAssembly direct calls and call_indirect use indices into "function index space". This space starts
@@ -973,7 +1029,6 @@ using FunctionIndexSpace = Vector<WasmToWasmImportableFunction>;
 
 struct WasmOrJSImportableFunction : public WasmToWasmImportableFunction {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(WasmOrJSImportableFunction);
-    using LoadLocation = CodePtr<WasmEntryPtrTag>*;
 
     CodePtr<WasmEntryPtrTag> importFunctionStub;
     WriteBarrier<JSObject> importFunction { };

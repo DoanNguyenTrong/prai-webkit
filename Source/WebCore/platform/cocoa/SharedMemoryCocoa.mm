@@ -33,8 +33,12 @@
 #import <mach/mach_init.h>
 #import <mach/mach_port.h>
 #import <mach/vm_map.h>
+#import <mach/vm_purgable.h>
+#import <mach/vm_region.h>
 #import <wtf/MachSendRight.h>
 #import <wtf/RefPtr.h>
+#import <wtf/RuntimeApplicationChecks.h>
+#import <wtf/Scope.h>
 #import <wtf/cocoa/SpanCocoa.h>
 #import <wtf/spi/cocoa/MachVMSPI.h>
 
@@ -42,10 +46,14 @@
 #import <mach/memory_entry.h>
 #endif
 
+#if HAVE(SAFE_MEMORY_TRANSFER) && !defined(VM_REGION_FLAG_EXCL_WRITE_ACCESS)
+#error "HAVE(SAFE_MEMORY_TRANSFER) requires an SDK defining VM_REGION_FLAG_EXCL_WRITE_ACCESS"
+#endif
+
 namespace WebCore {
 
 #if HAVE(MACH_MEMORY_ENTRY)
-static int NODELETE toVMMemoryLedger(MemoryLedger memoryLedger)
+NODELETE static int toVMMemoryLedger(MemoryLedger memoryLedger)
 {
     switch (memoryLedger) {
     case MemoryLedger::None:
@@ -93,12 +101,12 @@ void SharedMemoryHandle::setOwnershipOfMemory(const ProcessIdentity& processIden
 #endif
 }
 
-static inline void* NODELETE toPointer(mach_vm_address_t address)
+NODELETE static inline void* toPointer(mach_vm_address_t address)
 {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(address));
 }
 
-static inline mach_vm_address_t NODELETE toVMAddress(void* pointer)
+NODELETE static inline mach_vm_address_t toVMAddress(void* pointer)
 {
     return static_cast<mach_vm_address_t>(reinterpret_cast<uintptr_t>(pointer));
 }
@@ -122,7 +130,7 @@ RefPtr<SharedMemory> SharedMemory::allocate(size_t size)
     return WTF::move(sharedMemory);
 }
 
-static inline vm_prot_t NODELETE machProtection(SharedMemory::Protection protection)
+NODELETE static inline vm_prot_t machProtection(SharedMemory::Protection protection)
 {
     switch (protection) {
     case SharedMemory::Protection::ReadOnly:
@@ -166,6 +174,56 @@ RefPtr<SharedMemory> SharedMemory::wrapMap(std::span<const uint8_t> data, Protec
     sharedMemory->m_protection = protection;
 
     return sharedMemory;
+}
+
+RefPtr<SharedMemory> SharedMemory::wrapMapWithZeroedEdges(std::span<const uint8_t> data)
+{
+    ASSERT(!data.empty());
+
+    auto start = reinterpret_cast<uintptr_t>(data.data());
+    auto end = start + data.size();
+    auto pageStart = roundDownToMultipleOf(vm_page_size, start);
+    auto pageEnd = roundUpToMultipleOf(vm_page_size, end);
+    auto interiorStart = roundUpToMultipleOf(vm_page_size, start);
+    auto interiorEnd = roundDownToMultipleOf(vm_page_size, end);
+    if (interiorStart >= interiorEnd)
+        return nullptr;
+
+    if (start == interiorStart && end == interiorEnd)
+        return wrapMap(data, Protection::ReadOnly);
+
+    auto compositeSize = pageEnd - pageStart;
+    mach_vm_address_t composite = 0;
+    kern_return_t kr = mach_vm_allocate(mach_task_self(), &composite, compositeSize, VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE);
+    if (kr != KERN_SUCCESS) {
+        RELEASE_LOG_ERROR(VirtualMemory, "SharedMemory::wrapMapWithZeroedEdges: Failed to allocate (%zu bytes). %" PUBLIC_LOG_STRING " (%x)", compositeSize, mach_error_string(kr), kr);
+        return nullptr;
+    }
+    auto deallocateComposite = makeScopeExit([&] {
+        mach_vm_deallocate(mach_task_self(), composite, compositeSize);
+    });
+
+    auto compositeInterior = composite + (interiorStart - pageStart);
+    vm_prot_t currentProtection = VM_PROT_NONE;
+    vm_prot_t maxProtection = VM_PROT_NONE;
+    kr = mach_vm_remap(mach_task_self(), &compositeInterior, interiorEnd - interiorStart, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), interiorStart, true, &currentProtection, &maxProtection, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) {
+        RELEASE_LOG_ERROR(VirtualMemory, "SharedMemory::wrapMapWithZeroedEdges: Failed to remap (%zu bytes). %" PUBLIC_LOG_STRING " (%x)", interiorEnd - interiorStart, mach_error_string(kr), kr);
+        return nullptr;
+    }
+
+    auto compositeSpan = unsafeMakeSpan(static_cast<uint8_t*>(toPointer(composite)), compositeSize);
+    auto headSize = interiorStart - start;
+    auto tailSize = end - interiorEnd;
+    memcpySpan(compositeSpan.subspan(start - pageStart, headSize), data.first(headSize));
+    memcpySpan(compositeSpan.subspan(interiorEnd - pageStart, tailSize), data.last(tailSize));
+
+    if (mach_vm_protect(mach_task_self(), composite, compositeSize, true, VM_PROT_READ) != KERN_SUCCESS) {
+        RELEASE_LOG_ERROR(VirtualMemory, "SharedMemory::wrapMapWithZeroedEdges: Failed to protect.");
+        return nullptr;
+    }
+
+    return wrapMap(compositeSpan.subspan(start - pageStart, data.size()), Protection::ReadOnly);
 }
 
 RefPtr<SharedMemory> SharedMemory::map(Handle&& handle, Protection protection, CopyOnWrite copyOnWrite)
@@ -246,7 +304,7 @@ auto SharedMemory::createHandle(Protection protection) -> std::optional<Handle>
 
 WTF::MachSendRight SharedMemory::createSendRight(Protection protection) const
 {
-    ASSERT(m_protection == protection || m_protection == Protection::ReadWrite && protection == Protection::ReadOnly);
+    RELEASE_ASSERT(m_protection == protection || m_protection == Protection::ReadWrite && protection == Protection::ReadOnly);
     ASSERT(!!m_data ^ !!m_sendRight);
 
     if (m_sendRight && m_protection == protection)
@@ -259,6 +317,46 @@ WTF::MachSendRight SharedMemory::createSendRight(Protection protection) const
 RetainPtr<NSData> SharedMemory::toNSData() const
 {
     return WTF::toNSData(span());
+}
+
+bool SharedMemory::isExclusive() const
+{
+#if HAVE(SAFE_MEMORY_TRANSFER)
+    // Only memory mapped by mapTransfer() can be exclusive.
+    if (!m_isTransferred || !m_data || !m_size)
+        return false;
+
+    // The content process only receives transferred memory from trusted processes.
+    if (isInWebProcess())
+        return true;
+
+    // Memory from SharedMemory::allocate() always maps as a single region; anything else reads as not exclusive.
+    mach_vm_address_t start = toVMAddress(m_data);
+    mach_vm_address_t regionStart = start;
+    mach_vm_size_t regionSize = 0;
+    uint32_t depth = 0;
+    vm_region_submap_short_info_data_64_t info { };
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+    if (mach_vm_region_recurse(mach_task_self(), &regionStart, &regionSize, &depth, reinterpret_cast<vm_region_recurse_info_t>(&info), &count) != KERN_SUCCESS)
+        return false;
+    if (regionStart > start || regionStart + regionSize < start + m_size)
+        return false;
+    if (info.is_submap || !(info.flags & VM_REGION_FLAG_EXCL_WRITE_ACCESS))
+        return false;
+
+    // The flag ignores purgeable state, and volatile memory can be emptied under us.
+    // KERN_INVALID_ARGUMENT means the memory isn't purgeable.
+    int state = 0;
+    kern_return_t kr = mach_vm_purgable_control(mach_task_self(), start, VM_PURGABLE_GET_STATE, &state);
+    if (kr == KERN_INVALID_ARGUMENT)
+        return true;
+    if (kr != KERN_SUCCESS)
+        return false;
+    state &= VM_PURGABLE_STATE_MASK;
+    return state == VM_PURGABLE_NONVOLATILE || state == VM_PURGABLE_DENY;
+#else
+    return false;
+#endif
 }
 
 } // namespace WebCore

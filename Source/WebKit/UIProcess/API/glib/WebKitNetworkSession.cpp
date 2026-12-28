@@ -23,7 +23,7 @@
 #include "WebKitNetworkSession.h"
 
 #include "APIDownloadClient.h"
-#include "FrameInfoData.h"
+#include "APIFrameInfo.h"
 #include "ITPThirdPartyData.h"
 #include "NetworkProcessMessages.h"
 #include "WebKitCookieManagerPrivate.h"
@@ -89,8 +89,8 @@ struct _WebKitNetworkSessionPrivate {
     GRefPtr<WebKitCookieManager> cookieManager;
     WebKitTLSErrorsPolicy tlsErrorsPolicy;
 
-    CString dataDirectory;
-    CString cacheDirectory;
+    UTF8CString dataDirectory;
+    UTF8CString cacheDirectory;
 
     HashSet<String> dnsPrefetchedHosts;
     PAL::HysteresisActivity dnsPrefetchHystereris;
@@ -117,10 +117,10 @@ static void webkitNetworkSessionSetProperty(GObject* object, guint propID, const
 
     switch (propID) {
     case PROP_DATA_DIRECTORY:
-        session->priv->dataDirectory = g_value_get_string(value);
+        session->priv->dataDirectory = UTF8CString::unsafeFromUTF8(g_value_get_string(value));
         break;
     case PROP_CACHE_DIRECTORY:
-        session->priv->cacheDirectory = g_value_get_string(value);
+        session->priv->cacheDirectory = UTF8CString::unsafeFromUTF8(g_value_get_string(value));
         break;
     case PROP_IS_EPHEMERAL:
         if (g_value_get_boolean(value))
@@ -138,8 +138,8 @@ static void webkitNetworkSessionConstructed(GObject* object)
     WebKitNetworkSessionPrivate* priv = WEBKIT_NETWORK_SESSION(object)->priv;
     if (!priv->websiteDataManager) {
         priv->websiteDataManager = adoptGRef(webkitWebsiteDataManagerCreate(
-            !priv->dataDirectory.isNull() ? WTF::move(priv->dataDirectory) : WebsiteDataStore::defaultBaseDataDirectory().utf8(),
-            !priv->cacheDirectory.isNull() ? WTF::move(priv->cacheDirectory) : WebsiteDataStore::defaultBaseCacheDirectory().utf8())
+            !priv->dataDirectory.isNull() ? WTF::move(priv->dataDirectory) : makeUTF8CString(WebsiteDataStore::defaultBaseDataDirectory()),
+            !priv->cacheDirectory.isNull() ? WTF::move(priv->cacheDirectory) : makeUTF8CString(WebsiteDataStore::defaultBaseCacheDirectory()))
         );
     }
 

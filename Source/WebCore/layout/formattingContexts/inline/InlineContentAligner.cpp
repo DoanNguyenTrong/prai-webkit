@@ -26,12 +26,18 @@
 #include "config.h"
 #include "InlineContentAligner.h"
 
+#include "FormattingContextBoxIterator.h"
 #include "InlineFormattingContext.h"
+#include "InlineLine.h"
 #include "LayoutBoxInlines.h"
+#include "LayoutState.h"
+#include "PlacedFloats.h"
+#include "RenderElementInlines.h"
+#include "TextExpansion.h"
 #include "TextUtil.h"
+#include "UsedStyle.h"
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
 static inline void shiftDisplayBox(InlineDisplay::Box& displayBox, InlineLayoutUnit offset, InlineFormattingContext& inlineFormattingContext)
 {
@@ -43,7 +49,7 @@ static inline void shiftDisplayBox(InlineDisplay::Box& displayBox, InlineLayoutU
     else
         writingMode.isHorizontal() ? displayBox.moveHorizontally(offset) : displayBox.moveVertically(offset);
     if (!displayBox.isTextOrSoftLineBreak() && !displayBox.isRootInlineBox())
-        inlineFormattingContext.geometryForBox(displayBox.layoutBox()).moveHorizontally(LayoutUnit { offset });
+        inlineFormattingContext.geometryForBox(protect(displayBox.layoutBox())).moveHorizontally(LayoutUnit { offset });
 }
 
 static inline InlineLayoutUnit alignmentOffset(auto& layoutBox, auto& alignmentOffsetList)
@@ -86,7 +92,7 @@ static InlineBoxIndexAndExpansion expandInlineBoxToEncloseContent(size_t inlineB
     auto expand = [&] {
         auto writingMode = inlineFormattingContext.root().writingMode();
         writingMode.isHorizontal() ? inlineBoxDisplayBox.expandHorizontally(totalExpansion) : inlineBoxDisplayBox.expandVertically(totalExpansion);
-        auto& boxGeometry = inlineFormattingContext.geometryForBox(inlineBoxDisplayBox.layoutBox());
+        auto& boxGeometry = inlineFormattingContext.geometryForBox(protect(inlineBoxDisplayBox.layoutBox()));
         if (writingMode.isLineOverLeft()) {
             inlineBoxDisplayBox.setTop(inlineBoxDisplayBox.top() - totalExpansion);
             boxGeometry.setLeft(BoxGeometry::borderBoxLeft(boxGeometry) - LayoutUnit { totalExpansion });
@@ -202,7 +208,9 @@ static void computedExpansions(std::span<Line::Run> runs, size_t hangingTrailing
                     // Trailing hanging whitespace sequence is ignored when computing the expansion opportunities.
                     length -= hangingTrailingWhitespaceLength;
                 }
-                std::tie(expansionOpportunitiesInRun, runIsAfterExpansion) = FontCascade::expansionOpportunityCount(StringView(downcast<InlineTextBox>(run.layoutBox()).content()).substring(textContent.start, length), run.inlineDirection(), expansionBehavior);
+                auto opportunities = TextExpansion::opportunities(StringView(downcast<InlineTextBox>(run.layoutBox()).content()).substring(textContent.start, length), run.inlineDirection(), expansionBehavior);
+                expansionOpportunitiesInRun = opportunities.count;
+                runIsAfterExpansion = opportunities.forbidsExpansionAfterRun;
             }
         } else if (run.isAtomicInlineBox())
             runIsAfterExpansion = false;
@@ -227,7 +235,7 @@ static void computedExpansions(std::span<Line::Run> runs, size_t hangingTrailing
     }
 }
 
-InlineLayoutUnit InlineContentAligner::applyExpansionOnRange(std::span<Line::Run> runs, const ExpansionInfo& expansion, InlineLayoutUnit spaceToDistribute)
+InlineLayoutUnit InlineContentAligner::applyExpansionOnRange(std::span<LineRun> runs, const ExpansionInfo& expansion, InlineLayoutUnit spaceToDistribute)
 {
     ASSERT(spaceToDistribute > 0);
     ASSERT(expansion.opportunityCount);
@@ -248,7 +256,7 @@ InlineLayoutUnit InlineContentAligner::applyExpansionOnRange(std::span<Line::Run
     return accumulatedExpansion;
 }
 
-InlineLayoutUnit InlineContentAligner::applyTextAlignJustify(Line::RunList& runs, InlineLayoutUnit spaceToDistribute, size_t hangingTrailingWhitespaceLength)
+InlineLayoutUnit InlineContentAligner::applyTextAlignJustify(LineRunList& runs, InlineLayoutUnit spaceToDistribute, size_t hangingTrailingWhitespaceLength)
 {
     if (runs.isEmpty()) {
         ASSERT_NOT_REACHED();
@@ -266,7 +274,7 @@ InlineLayoutUnit InlineContentAligner::applyTextAlignJustify(Line::RunList& runs
     return applyExpansionOnRange(runs.mutableSpan(), expansion, spaceToDistribute);
 }
 
-InlineLayoutUnit InlineContentAligner::applyRubyAlign(RubyAlign rubyAlign, std::span<Line::Run> runs, InlineLayoutUnit spaceToDistribute)
+InlineLayoutUnit InlineContentAligner::applyRubyAlign(RubyAlign rubyAlign, std::span<LineRun> runs, InlineLayoutUnit spaceToDistribute)
 {
     if (runs.empty()) {
         ASSERT_NOT_REACHED();
@@ -343,6 +351,46 @@ void InlineContentAligner::adjustAnnotationContentWithAlignmentOffset(std::span<
         shiftDisplayBox(displayBox, alignmentOffset, inlineFormattingContext);
 }
 
-}
+std::optional<LayoutUnit> InlineContentAligner::alignContentOffset(const ElementBox& rootBox, LayoutUnit contentBoxLogicalHeight, LayoutUnit contentLogicalHeight)
+{
+    // https://drafts.csswg.org/css-align-3/#distribution-block
+    CheckedRef rootStyle = rootBox.style();
+    auto alignment = rootBox.usedStyle().alignContent();
+    // "normal otherwise behaves as start."
+    if (alignment.isNormal() || alignment.isStartward())
+        return { };
+
+    auto offset = contentBoxLogicalHeight - contentLogicalHeight;
+    if (offset <= 0) {
+        // "If no <overflow-position> is specified, and the block container is not a block-axis scroll container, then alignment is safe."
+        auto isScrollContainer = rootStyle->overflowY() == Overflow::Scroll || rootStyle->overflowY() == Overflow::Hidden || rootStyle->overflowY() == Overflow::Auto;
+        auto isSafe = (alignment.overflow() == OverflowAlignment::Default && !isScrollContainer) || alignment.overflow() == OverflowAlignment::Safe || alignment.position() == ContentPosition::Normal;
+        // "If the size of the alignment subject overflows the alignment container, the alignment subject is instead aligned as if the alignment mode were flow-start."
+        if (isSafe)
+            return LayoutUnit { };
+    }
+    if (alignment.isCentered())
+        offset = offset / 2;
+    return offset;
 }
 
+void InlineContentAligner::moveContentInBlockDirection(const ElementBox& rootBox, LayoutUnit offset, InlineDisplay::Content& displayContent, PlacedFloats& placedFloats, LayoutState& layoutState)
+{
+    for (size_t lineIndex = 0; lineIndex < displayContent.lines.size(); ++lineIndex)
+        displayContent.moveLineInBlockDirection(lineIndex, offset);
+    auto isHorizontalWritingMode = rootBox.writingMode().isHorizontal();
+    for (auto& displayBox : displayContent.boxes) {
+        if (isHorizontalWritingMode)
+            displayBox.moveVertically(offset);
+        else
+            displayBox.moveHorizontally(offset);
+    }
+    for (size_t index = 0; index < placedFloats.list().size(); ++index)
+        placedFloats.moveOnBlockAxis(index, offset);
+    for (CheckedRef layoutBox : formattingContextBoxes(rootBox)) {
+        if (layoutBox->isOutOfFlowPositioned() || layoutBox->isInlineBox() || layoutBox->isAtomicInlineBox() || layoutBox->isLineBreakBox() || layoutBox->isFloatingPositioned())
+            layoutState.ensureGeometryForBox(layoutBox).moveVertically(offset);
+    }
+}
+
+}

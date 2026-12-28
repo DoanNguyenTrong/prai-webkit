@@ -34,7 +34,6 @@
 #include <tuple>
 #include <type_traits>
 #include <wtf/Assertions.h>
-#include <wtf/Expected.h>
 #include <wtf/Forward.h>
 #include <wtf/HashIterators.h>
 #include <wtf/HashSet.h>
@@ -43,6 +42,7 @@
 #include <wtf/RefPtr.h>
 #include <wtf/ThreadSafeRefCounted.h>
 #include <wtf/TypeTraits.h>
+#include <wtf/URL.h>
 #include <wtf/Variant.h>
 #include <wtf/text/WTFString.h>
 
@@ -178,17 +178,83 @@ template<typename T> struct CrossThreadCopierBase<false, true, Ref<T>> {
     }
 };
 
-// Default specialization for AtomString of CrossThreadCopyable classes.
-template<> struct CrossThreadCopierBase<false, false, AtomString> {
+// Strings can be shared across threads as is: StringImpl's refcounting, its lazily set hash and flags, and its destruction
+// are all thread-safe, including for atoms, since all threads share the atom string table.
+template<> struct CrossThreadCopierBase<false, false, String> {
     using Type = String;
-    static constexpr bool IsNeeded = true;
+    static constexpr bool IsNeeded = false;
+    static Type copy(const String& source)
+    {
+        return source;
+    }
+    static Type copy(String&& source)
+    {
+        return WTF::move(source);
+    }
+};
+
+template<> struct CrossThreadCopierBase<false, false, AtomString> {
+    using Type = AtomString;
+    static constexpr bool IsNeeded = false;
     static Type copy(const AtomString& source)
     {
-        return source.string().isolatedCopy();
+        return source;
     }
     static Type copy(AtomString&& source)
     {
-        return source.releaseString().isolatedCopy();
+        return WTF::move(source);
+    }
+};
+
+template<> struct CrossThreadCopierBase<false, false, URL> {
+    using Type = URL;
+    static constexpr bool IsNeeded = false;
+    static Type copy(const URL& source)
+    {
+        return source;
+    }
+    static Type copy(URL&& source)
+    {
+        return WTF::move(source);
+    }
+};
+
+template<typename T> requires std::same_as<T, StringImpl> || std::same_as<T, AtomStringImpl>
+struct CrossThreadCopierBase<false, false, RefPtr<T>> {
+    using Type = RefPtr<T>;
+    static constexpr bool IsNeeded = false;
+    static Type copy(const Type& source)
+    {
+        return source;
+    }
+    static Type copy(Type&& source)
+    {
+        return WTF::move(source);
+    }
+};
+
+template<typename T> requires std::same_as<T, StringImpl> || std::same_as<T, AtomStringImpl>
+struct CrossThreadCopierBase<false, false, Ref<T>> {
+    using Type = Ref<T>;
+    static constexpr bool IsNeeded = false;
+    static Type copy(const Type& source)
+    {
+        return source;
+    }
+    static Type copy(Type&& source)
+    {
+        return WTF::move(source);
+    }
+};
+
+// Raw string pointers become owning pointers, like raw pointers to ThreadSafeRefCounted objects.
+template<typename T> requires std::same_as<T, StringImpl> || std::same_as<T, AtomStringImpl>
+struct CrossThreadCopierBase<false, false, T*> {
+    using Type = RefPtr<T>;
+    static constexpr bool IsNeeded = false;
+    static Type copy(T* source)
+    {
+        return source;
     }
 };
 
@@ -201,12 +267,55 @@ template<> struct CrossThreadCopierBase<false, false, WTF::ASCIILiteral> {
     }
 };
 
-template<typename T, typename U, typename V> struct CrossThreadCopierBase<false, false, ObjectIdentifierGeneric<T, U, V>> {
-    using Type = ObjectIdentifierGeneric<T, U, V>;
+// CString's buffer is thread-safe ref-counted and copy-on-write, so it can be shared across threads as is.
+template<typename CharacterType> struct CrossThreadCopierBase<false, false, CString<CharacterType>> {
+    using Type = CString<CharacterType>;
     static constexpr bool IsNeeded = false;
     static Type copy(const Type& source)
     {
         return source;
+    }
+    static Type copy(Type&& source)
+    {
+        return WTF::move(source);
+    }
+};
+
+template<typename T, typename U> struct CrossThreadCopierBase<false, false, ObjectIdentifierGeneric<T, U>> {
+    using Type = ObjectIdentifierGeneric<T, U>;
+    static constexpr bool IsNeeded = false;
+    static Type copy(const Type& source)
+    {
+        return source;
+    }
+};
+
+class ApproximateTime;
+class ContinuousApproximateTime;
+class ContinuousTime;
+class UnbarrieredMonotonicTime;
+
+template<> inline constexpr bool isCrossThreadShareable<Seconds> = true;
+template<> inline constexpr bool isCrossThreadShareable<MediaTime> = true;
+template<> inline constexpr bool isCrossThreadShareable<WallTime> = true;
+template<> inline constexpr bool isCrossThreadShareable<MonotonicTime> = true;
+template<> inline constexpr bool isCrossThreadShareable<ApproximateTime> = true;
+template<> inline constexpr bool isCrossThreadShareable<ContinuousApproximateTime> = true;
+template<> inline constexpr bool isCrossThreadShareable<ContinuousTime> = true;
+template<> inline constexpr bool isCrossThreadShareable<ReducedResolutionSeconds> = true;
+template<> inline constexpr bool isCrossThreadShareable<UnbarrieredMonotonicTime> = true;
+
+template<typename T> requires isCrossThreadShareable<T>
+struct CrossThreadCopierBase<false, false, T> {
+    using Type = T;
+    static constexpr bool IsNeeded = false;
+    static Type copy(const Type& source)
+    {
+        return source;
+    }
+    static Type copy(Type&& source)
+    {
+        return WTF::move(source);
     }
 };
 
@@ -220,45 +329,51 @@ template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t min
     static constexpr bool IsNeeded = CrossThreadCopier<T>::IsNeeded;
     static Type copy(const Type& source)
     {
-        return WTF::map<inlineCapacity, OverflowHandler, minCapacity>(source, [](auto& object) {
-            return CrossThreadCopier<T>::copy(object);
-        });
+        if constexpr (!IsNeeded)
+            return source;
+        else {
+            return WTF::map<inlineCapacity, OverflowHandler, minCapacity>(source, [](auto& object) {
+                return CrossThreadCopier<T>::copy(object);
+            });
+        }
     }
     static Type copy(Type&& source)
     {
-        for (auto& item : std::forward<Type>(source))
-            item = CrossThreadCopier<T>::copy(WTF::move(item));
+        if constexpr (IsNeeded) {
+            for (auto& item : source)
+                item = CrossThreadCopier<T>::copy(WTF::move(item));
+        }
         return WTF::move(source);
     }
 };
 
 // Default specialization for HashSets of CrossThreadCopyable classes
-template<typename T, typename HashFunctions, typename Traits, typename TableTraits, ShouldValidateKey shouldValidateKey> struct CrossThreadCopierBase<false, false, HashSet<T, HashFunctions, Traits, TableTraits, shouldValidateKey>> {
-    using Type = HashSet<T, HashFunctions, Traits, TableTraits, shouldValidateKey>;
+template<typename T, typename HashFunctions, typename Traits, typename TableTraits> struct CrossThreadCopierBase<false, false, HashSet<T, HashFunctions, Traits, TableTraits>> {
+    using Type = HashSet<T, HashFunctions, Traits, TableTraits>;
     static constexpr bool IsNeeded = CrossThreadCopier<T>::IsNeeded;
     static Type copy(const Type& source)
     {
-        Type destination;
-        for (auto& object : source)
-            destination.add(CrossThreadCopier<T>::copy(object));
-        return destination;
+        if constexpr (!IsNeeded)
+            return source;
+        else {
+            Type destination;
+            for (auto& object : source)
+                destination.add(CrossThreadCopier<T>::copy(object));
+            return destination;
+        }
     }
     static Type copy(Type&& source)
     {
-        Type destination;
-        destination.reserveInitialCapacity(source.size());
-        while (!source.isEmpty())
-            destination.add(CrossThreadCopier<T>::copy(source.takeAny()));
-        return destination;
+        if constexpr (!IsNeeded)
+            return WTF::move(source);
+        else {
+            Type destination;
+            destination.reserveInitialCapacity(source.size());
+            while (!source.isEmpty())
+                destination.add(CrossThreadCopier<T>::copy(source.takeAny()));
+            return destination;
+        }
     }
-};
-
-template<typename T, typename U, typename V>
-struct CrossThreadCopierBase<false, false, HashSet<ObjectIdentifierGeneric<T, U, V>>> {
-    using Type = HashSet<ObjectIdentifierGeneric<T, U, V>>;
-    static constexpr bool IsNeeded = false;
-    static Type copy(const Type& identifiers) { return identifiers; }
-    static Type copy(Type&& identifiers) { return WTF::move(identifiers); }
 };
 
 // Default specialization for ListHashSets of CrossThreadCopyable classes.
@@ -290,22 +405,28 @@ template<typename T, typename HashFunctions> struct CrossThreadCopierBase<false,
 };
 
 // Default specialization for HashMaps of CrossThreadCopyable classes
-template<typename KeyArg, typename MappedArg, typename HashArg, typename KeyTraitsArg, typename MappedTraitsArg, typename TableTraitsArg, ShouldValidateKey shouldValidateKey>
-struct CrossThreadCopierBase<false, false, HashMap<KeyArg, MappedArg, HashArg, KeyTraitsArg, MappedTraitsArg, TableTraitsArg, shouldValidateKey>> {
-    using Type = HashMap<KeyArg, MappedArg, HashArg, KeyTraitsArg, MappedTraitsArg, TableTraitsArg, shouldValidateKey>;
+template<typename KeyArg, typename MappedArg, typename HashArg, typename KeyTraitsArg, typename MappedTraitsArg, typename TableTraitsArg>
+struct CrossThreadCopierBase<false, false, HashMap<KeyArg, MappedArg, HashArg, KeyTraitsArg, MappedTraitsArg, TableTraitsArg>> {
+    using Type = HashMap<KeyArg, MappedArg, HashArg, KeyTraitsArg, MappedTraitsArg, TableTraitsArg>;
     static constexpr bool IsNeeded = CrossThreadCopier<KeyArg>::IsNeeded || CrossThreadCopier<MappedArg>::IsNeeded;
     static Type copy(const Type& source)
     {
-        Type destination;
-        for (auto& [key, value] : source)
-            destination.add(CrossThreadCopier<KeyArg>::copy(key), CrossThreadCopier<MappedArg>::copy(value));
-        return destination;
+        if constexpr (!IsNeeded)
+            return source;
+        else {
+            Type destination;
+            for (auto& [key, value] : source)
+                destination.add(CrossThreadCopier<KeyArg>::copy(key), CrossThreadCopier<MappedArg>::copy(value));
+            return destination;
+        }
     }
     static Type copy(Type&& source)
     {
-        for (auto iterator = source.begin(), end = source.end(); iterator != end; ++iterator) {
-            iterator->key = CrossThreadCopier<KeyArg>::copy(WTF::move(iterator->key));
-            iterator->value = CrossThreadCopier<MappedArg>::copy(WTF::move(iterator->value));
+        if constexpr (IsNeeded) {
+            for (auto iterator = source.begin(), end = source.end(); iterator != end; ++iterator) {
+                iterator->key = CrossThreadCopier<KeyArg>::copy(WTF::move(iterator->key));
+                iterator->value = CrossThreadCopier<MappedArg>::copy(WTF::move(iterator->value));
+            }
         }
         return WTF::move(source);
     }
@@ -318,6 +439,15 @@ template<typename F, typename S> struct CrossThreadCopierBase<false, false, std:
     template<typename U> static Type copy(U&& source)
     {
         return std::make_pair(CrossThreadCopier<F>::copy(std::get<0>(std::forward<U>(source))), CrossThreadCopier<S>::copy(std::get<1>(std::forward<U>(source))));
+    }
+};
+
+template<typename K, typename V> struct CrossThreadCopierBase<false, false, KeyValuePair<K, V>> {
+    using Type = KeyValuePair<K, V>;
+    static constexpr bool IsNeeded = CrossThreadCopier<K>::IsNeeded || CrossThreadCopier<V>::IsNeeded;
+    template<typename U> static Type copy(U&& source)
+    {
+        return { CrossThreadCopier<K>::copy(std::forward<U>(source).key), CrossThreadCopier<V>::copy(std::forward<U>(source).value) };
     }
 };
 
@@ -374,8 +504,8 @@ struct CrossThreadCopierBase<false, false, void> {
     using Type = void;
 };
 
-template<typename T, typename U> struct CrossThreadCopierBase<false, false, Expected<T, U> > {
-    using Type = Expected<T, U>;
+template<typename T, typename U> struct CrossThreadCopierBase<false, false, std::expected<T, U> > {
+    using Type = std::expected<T, U>;
     static constexpr bool IsNeeded = CrossThreadCopier<std::remove_cvref_t<T>>::IsNeeded || CrossThreadCopier<std::remove_cvref_t<U>>::IsNeeded;
     static Type copy(const Type& source)
     {
@@ -407,20 +537,32 @@ template<typename... Types> struct CrossThreadCopierBase<false, false, std::tupl
     static Type copy(const Type& source)
     {
         return std::apply([]<typename ...Ts>(Ts const&... ts) {
-            return std::make_tuple((CrossThreadCopier<std::remove_cvref_t<Ts>>::copy(ts), ...));
+            return std::make_tuple(CrossThreadCopier<std::remove_cvref_t<Ts>>::copy(ts)...);
         }, source);
     }
     static Type copy(Type&& source)
     {
         return std::apply([]<typename ...Ts>(Ts&&... ts) {
-            return std::make_tuple((CrossThreadCopier<std::remove_cvref_t<Ts>>::copy(WTF::move(ts)), ...));
+            return std::make_tuple(CrossThreadCopier<std::remove_cvref_t<Ts>>::copy(WTF::move(ts))...);
         }, WTF::move(source));
     }
 };
 
-template<typename T> auto crossThreadCopy(T&& source)
+// For generic code, whose values may or may not need to be copied to be sent to another thread.
+template<typename T> auto crossThreadCopyIfNeeded(T&& source)
 {
     return CrossThreadCopier<std::remove_cvref_t<T>>::copy(std::forward<T>(source));
+}
+
+// crossThreadCopy() must make a copy or change the type, for instance turning a raw string pointer into an
+// owning one. Values of types that can be sent to another thread as is should be copied or moved instead.
+template<typename T> concept NeedsCrossThreadCopy = CrossThreadCopier<std::remove_cvref_t<T>>::IsNeeded
+    || !std::is_same_v<typename CrossThreadCopier<std::remove_cvref_t<T>>::Type, std::remove_cvref_t<T>>;
+
+template<typename T> requires NeedsCrossThreadCopy<T>
+auto crossThreadCopy(T&& source)
+{
+    return crossThreadCopyIfNeeded(std::forward<T>(source));
 }
 
 } // namespace WTF
@@ -429,3 +571,4 @@ using WTF::CrossThreadCopierBaseHelper;
 using WTF::CrossThreadCopierBase;
 using WTF::CrossThreadCopier;
 using WTF::crossThreadCopy;
+using WTF::crossThreadCopyIfNeeded;

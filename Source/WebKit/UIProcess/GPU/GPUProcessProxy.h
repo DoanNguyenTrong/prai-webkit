@@ -29,9 +29,13 @@
 
 #include "AuxiliaryProcessProxy.h"
 #include "GPUProcessMediaCodecCapabilities.h"
+#include "ImageBufferBackendHandle.h"
 #include "ProcessLauncher.h"
 #include "ProcessThrottler.h"
+#include <WebCore/ColorSpace.h>
 #include "RemoteSnapshotIdentifier.h"
+#include "TabCaptureWindowConsumerIdentifier.h"
+#include "TabCaptureWindowIdentifier.h"
 #include "WebPageProxyIdentifier.h"
 #include <WebCore/FrameIdentifier.h>
 #include <WebCore/IntDegrees.h>
@@ -40,6 +44,9 @@
 #include <WebCore/ShareableBitmap.h>
 #include <memory>
 #include <pal/SessionID.h>
+#include <wtf/NativePromise.h>
+#include <wtf/OptionSet.h>
+#include <wtf/RefCounter.h>
 #include <wtf/TZoneMalloc.h>
 
 #if HAVE(VISIBILITY_PROPAGATION_VIEW)
@@ -54,6 +61,7 @@ namespace WebCore {
 class CaptureDevice;
 class SecurityOriginData;
 
+struct HostingContext;
 struct MockMediaDevice;
 struct ScreenProperties;
 
@@ -69,16 +77,27 @@ void enableMetalShaderValidationInNextGPUProcessForTesting();
 #endif
 
 enum class ProcessTerminationReason : uint8_t;
+enum class RotationMonitoringReason : uint8_t;
 
 class SandboxExtensionHandle;
 class WebPageProxy;
+class WebProcessPool;
 class WebProcessProxy;
 class WebsiteDataStore;
 
 struct CoreIPCAuditToken;
 struct GPUProcessConnectionParameters;
 struct GPUProcessCreationParameters;
+namespace SecurityFlags { struct Storage; }
 struct SharedPreferencesForWebProcess;
+
+#if ENABLE(MEDIA_STREAM)
+enum class CaptureSandboxAccess : uint8_t {
+    Audio = 1 << 0,
+    Video = 1 << 1,
+    Display = 1 << 2,
+};
+#endif
 
 class GPUProcessProxy final : public AuxiliaryProcessProxy {
     WTF_MAKE_TZONE_ALLOCATED(GPUProcessProxy);
@@ -88,12 +107,16 @@ class GPUProcessProxy final : public AuxiliaryProcessProxy {
 public:
     static void keepProcessAliveTemporarily();
     static Ref<GPUProcessProxy> getOrCreate();
-    static GPUProcessProxy* NODELETE singletonIfCreated();
+    NODELETE static GPUProcessProxy* singletonIfCreated();
     ~GPUProcessProxy();
 
     void createGPUProcessConnection(WebProcessProxy&, IPC::Connection::Handle&&, GPUProcessConnectionParameters&&);
+#if ENABLE(MODEL_PROCESS)
+    void createGPUConnectionToModelProcess(WebCore::ProcessIdentifier, IPC::Connection::Handle&&);
+#endif
 
     void sharedPreferencesForWebProcessDidChange(WebProcessProxy&, SharedPreferencesForWebProcess&&, CompletionHandler<void()>&&);
+    void securityFlagsDidChange(const SecurityFlags::Storage&);
 
     void updateProcessAssertion();
 
@@ -102,9 +125,15 @@ public:
     void enableMicrophoneMuteStatusAPI();
     void setOrientationForMediaCapture(WebCore::IntDegrees);
     void rotationAngleForCaptureDeviceChanged(const String&, WebCore::VideoFrameRotation);
-    void startMonitoringCaptureDeviceRotation(WebCore::PageIdentifier, const String&);
-    void stopMonitoringCaptureDeviceRotation(WebCore::PageIdentifier, const String&);
-    void updateCaptureAccess(bool allowAudioCapture, bool allowVideoCapture, bool allowDisplayCapture, WebCore::ProcessIdentifier, WebPageProxyIdentifier, CompletionHandler<void()>&&);
+#if PLATFORM(COCOA)
+    void startCapturePreview(std::optional<WebCore::CaptureDevice>&&, std::optional<WebCore::CaptureDevice>&&, WebCore::PageIdentifier, WebCore::IntSize previewSize, WebCore::IntDegrees orientation, const WebCore::SecurityOriginData&, CompletionHandler<void(WebCore::HostingContext)>&&);
+    void stopCapturePreview(WebCore::PageIdentifier, CompletionHandler<void()>&&);
+    void setCapturePreviewAudioLevelHandler(WebCore::PageIdentifier pageIdentifier, Function<void(float)>&& handler) { m_capturePreviewAudioLevelHandlers.set(pageIdentifier, WTF::move(handler)); }
+    void capturePreviewAudioLevelChanged(WebCore::PageIdentifier, float);
+#endif
+    void startMonitoringCaptureDeviceRotation(WebCore::PageIdentifier, const String&, RotationMonitoringReason);
+    void stopMonitoringCaptureDeviceRotation(WebCore::PageIdentifier, const String&, RotationMonitoringReason);
+    void updateCaptureAccess(bool allowAudioCapture, bool allowVideoCapture, bool allowDisplayCapture, bool willUseEchoCancellation, WebCore::ProcessIdentifier, WebPageProxyIdentifier, CompletionHandler<void()>&&);
     void updateCaptureOrigin(const WebCore::SecurityOriginData&, WebCore::ProcessIdentifier);
     void addMockMediaDevice(const WebCore::MockMediaDevice&);
     void clearMockMediaDevices();
@@ -113,13 +142,14 @@ public:
     void resetMockMediaDevices();
     void setMockCaptureDevicesInterrupted(bool isCameraInterrupted, bool isMicrophoneInterrupted);
     void triggerMockCaptureConfigurationChange(bool forCamera, bool forMicrophone, bool forDisplay);
-    void updateSandboxAccess(bool allowAudioCapture, bool allowVideoCapture, bool allowDisplayCapture);
+    void updateSandboxAccess(OptionSet<CaptureSandboxAccess>);
     void setShouldListenToVoiceActivity(const WebPageProxy&, bool);
     void setPageUsingMicrophone(WebPageProxyIdentifier identifier) { m_lastPageUsingMicrophone = identifier; }
 #endif
 
 #if HAVE(SCREEN_CAPTURE_KIT)
     void promptForGetDisplayMedia(WebCore::DisplayCapturePromptType, CompletionHandler<void(std::optional<WebCore::CaptureDevice>)>&&);
+    void selectWindowForCapture(uint32_t windowID, TabCaptureWindowIdentifier, TabCaptureWindowConsumerIdentifier, CompletionHandler<void(std::optional<WebCore::CaptureDevice>)>&&);
     void cancelGetDisplayMediaPrompt();
 #endif
 
@@ -138,12 +168,21 @@ public:
 #endif
 
     void updatePreferences(WebProcessProxy&);
-    void updateScreenPropertiesIfNeeded();
+    void updateScreenPropertiesIfNeeded(WebProcessPool&);
+
+#if ENABLE(VIDEO) || ENABLE(WEB_AUDIO)
+    void withdrawNowPlayingCandidatesForPage(WebPageProxy&);
+#endif
 
     void childConnectionDidBecomeUnresponsive();
 
     void terminateForTesting();
     void webProcessConnectionCountForTesting(CompletionHandler<void(uint64_t)>&&);
+    void runDisplayListDataTestsForTesting(Vector<Ref<WebCore::SharedBuffer>>&& webFonts, CompletionHandler<void(std::optional<Vector<String>>&&)>&&);
+
+    enum ShutdownPreventingScopeType { };
+    using ShutdownPreventingScopeCounter = RefCounter<ShutdownPreventingScopeType>;
+    ShutdownPreventingScopeCounter::Token shutdownPreventingScope() { return m_shutdownPreventingScopeCounter.count(); }
 
 #if PLATFORM(COCOA)
     static void setEnableMetalDebugDeviceInNewGPUProcessesForTesting(bool enable) { s_enableMetalDebugDeviceInNewGPUProcessesForTesting = enable; }
@@ -177,10 +216,25 @@ public:
 #if PLATFORM(COCOA)
     void postWillTakeSnapshotNotification(CompletionHandler<void()>&&);
 
-    void sinkCompletedSnapshotToPDF(RemoteSnapshotIdentifier, const WebCore::FloatSize&, WebCore::FrameIdentifier root, CompletionHandler<void(RefPtr<WebCore::SharedBuffer>&&)>&&);
+    // Draws the snapshot at the size its root was recorded at, once it is complete. May be sent as soon
+    // as the root has been asked for.
+    std::optional<IPC::Connection::AsyncReplyID> sinkCompletedSnapshotToPDF(RemoteSnapshotIdentifier, WebCore::FrameIdentifier root, std::optional<WebCore::ProcessIdentifier> printProcessIdentifier, CompletionHandler<void(RefPtr<WebCore::SharedBuffer>&&)>&&);
+    void printProcessDrawingCountsForTesting(CompletionHandler<void(uint64_t drawnInPrintProcess, uint64_t drawnAfterPrintProcessFailed)>&&);
 #endif
-    void sinkCompletedSnapshotToBitmap(RemoteSnapshotIdentifier, const WebCore::FloatSize&, WebCore::FrameIdentifier root, CompletionHandler<void(std::optional<WebCore::ShareableBitmap::Handle>&&)>&&);
+    std::optional<IPC::Connection::AsyncReplyID> sinkCompletedSnapshotToBitmap(RemoteSnapshotIdentifier, WebCore::FrameIdentifier root, CompletionHandler<void(std::optional<WebCore::ShareableBitmap::Handle>&&)>&&);
+#if HAVE(IOSURFACE)
+    void sinkCompletedSnapshotToIOSurface(RemoteSnapshotIdentifier, float scale, const WebCore::ColorSpace&, WebCore::FrameIdentifier root, CompletionHandler<void(std::optional<ImageBufferBackendHandle>&&)>&&);
+#endif
     void releaseSnapshot(RemoteSnapshotIdentifier);
+    void abandonSnapshotFrame(RemoteSnapshotIdentifier, WebCore::FrameIdentifier);
+    void snapshotFrameWillBeDrawnByProcess(RemoteSnapshotIdentifier, WebCore::FrameIdentifier, WebCore::ProcessIdentifier);
+    void abandonSnapshotFramesOwnedBy(WebCore::ProcessIdentifier);
+    // For the reply of the process asked to record a snapshot's root. Only failure matters: nothing more
+    // is coming for the snapshot then. Sent after the sink, so that the sink is not left waiting.
+    CompletionHandler<void(bool)> releaseSnapshotIfRootFails(RemoteSnapshotIdentifier);
+    // Blocks until a snapshot already sent to be drawn has been drawn, or has failed. Messages that ask
+    // frames hosted in other processes to record into it are dispatched meanwhile. False on timeout.
+    bool waitForSnapshot(RemoteSnapshotIdentifier, Seconds timeout);
 
 private:
     explicit GPUProcessProxy();
@@ -213,14 +267,28 @@ private:
     // ResponsivenessTimer::Client
     void didBecomeUnresponsive() final;
 
-    void terminateWebProcess(WebCore::ProcessIdentifier);
+    void terminateWebProcess(WebCore::ProcessIdentifier, IPC::MessageName);
+#if ENABLE(MODEL_PROCESS)
+    void terminateModelProcess(IPC::MessageName);
+#endif
     void processIsReadyToExit();
+    void shutdownPreventingScopeCountDidChange(RefCounterEvent);
+    void terminateIdleProcess();
 
 #if HAVE(VISIBILITY_PROPAGATION_VIEW)
     void didCreateContextForVisibilityPropagation(WebPageProxyIdentifier, WebCore::PageIdentifier, LayerHostingContextID);
 #endif
 
     void setMediaCodecCapabilities(GPUProcessMediaCodecCapabilities&& mediaCodecCapabilities) { s_gpuProcessMediaCodecCapabilities = WTF::move(mediaCodecCapabilities); }
+
+#if ENABLE(VIDEO) || ENABLE(WEB_AUDIO)
+    void nowPlayingOwnerDidChange(std::optional<WebCore::QualifiedPageIdentifier>);
+#endif
+
+#if HAVE(SCREEN_CAPTURE_KIT)
+    void tabCaptureMutedStateDidChange(TabCaptureWindowIdentifier, TabCaptureWindowConsumerIdentifier, bool isMuted);
+    void tabCaptureDidEnd(TabCaptureWindowIdentifier, TabCaptureWindowConsumerIdentifier);
+#endif
 
 #if ENABLE(MEDIA_STREAM)
     void voiceActivityDetected();
@@ -238,6 +306,8 @@ private:
 #endif
 
     RefPtr<ProcessThrottler::Activity> m_activityFromWebProcesses;
+    ShutdownPreventingScopeCounter m_shutdownPreventingScopeCounter;
+    bool m_needsIdleExitCheck { false };
 #if ENABLE(MEDIA_STREAM)
     bool m_useMockCaptureDevices { false };
     WebCore::IntDegrees m_orientation { 0 };
@@ -248,6 +318,18 @@ private:
 #endif
 #if PLATFORM(COCOA)
     bool m_hasSentTCCDSandboxExtension { false };
+
+#if ENABLE(MEDIA_STREAM)
+    HashMap<WebCore::PageIdentifier, Function<void(float)>> m_capturePreviewAudioLevelHandlers;
+
+    struct CapturePreviewSandboxAccess {
+        WebCore::PageIdentifier page;
+        bool camera { false };
+        bool microphone { false };
+        bool tccd { false };
+    };
+    std::optional<CapturePreviewSandboxAccess> m_capturePreviewSandboxAccess;
+#endif
     bool m_hasSentCameraSandboxExtension { false };
     bool m_hasSentMicrophoneSandboxExtension { false };
     bool m_hasSentDisplayCaptureSandboxExtension { false };
@@ -263,6 +345,14 @@ private:
 #endif
 
     HashSet<PAL::SessionID> m_sessionIDs;
+
+#if ENABLE(VIDEO) || ENABLE(WEB_AUDIO)
+    std::optional<WebCore::QualifiedPageIdentifier> m_nowPlayingOwnerPage;
+#endif
+
+#if HAVE(SCREEN_CAPTURE_KIT)
+    HashMap<TabCaptureWindowConsumerIdentifier, TabCaptureWindowIdentifier> m_tabCaptures;
+#endif
 };
 
 } // namespace WebKit

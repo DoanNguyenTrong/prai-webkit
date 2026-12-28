@@ -65,7 +65,7 @@ public:
     }
     WEBCORE_EXPORT ~VideoPresentationModelVideoElement();
     WEBCORE_EXPORT void setVideoElement(HTMLVideoElement*);
-    HTMLVideoElement* videoElement() const { return m_videoElement.get(); }
+    HTMLVideoElement* videoElement() const LIFETIME_BOUND { return m_videoElement.get(); }
     WEBCORE_EXPORT RetainPtr<PlatformLayer> createVideoFullscreenLayer();
     WEBCORE_EXPORT void setVideoFullscreenLayer(PlatformLayer*, Function<void()>&& completionHandler = [] { });
     WEBCORE_EXPORT void willExitFullscreen() final;
@@ -81,10 +81,11 @@ public:
     FloatSize videoDimensions() const final { return m_videoDimensions; }
     bool hasVideo() const final { return m_hasVideo; }
     bool isChildOfElementFullscreen() const final { return m_isChildOfElementFullscreen; }
+    bool hasObjectViewBox() const final { return m_hasObjectViewBox; }
 
     WEBCORE_EXPORT void setVideoSizeFenced(const FloatSize&, WTF::MachSendRightAnnotated&&);
 
-    WEBCORE_EXPORT void requestRouteSharingPolicyAndContextUID(CompletionHandler<void(RouteSharingPolicy, String)>&&) final;
+    WEBCORE_EXPORT void requestRouteSharingPolicyAndContextUID(CompletionHandler<void(RouteSharingPolicy, String&&)>&&) final;
     WEBCORE_EXPORT void setRequiresTextTrackRepresentation(bool) final;
     WEBCORE_EXPORT void setTextTrackRepresentationBounds(const IntRect&) final;
 
@@ -93,7 +94,7 @@ public:
     WEBCORE_EXPORT uint64_t logIdentifier() const final;
     WEBCORE_EXPORT uint64_t nextChildIdentifier() const final;
     ASCIILiteral logClassName() const { return "VideoPresentationModelVideoElement"_s; }
-    WTFLogChannel& NODELETE logChannel() const;
+    NODELETE WTFLogChannel& logChannel() const;
 #endif
 
 protected:
@@ -138,6 +139,7 @@ private:
     // HTMLMediaElementClient
     void audioSessionCategoryChanged(AudioSessionCategory, AudioSessionMode, RouteSharingPolicy) final;
     void routingContextUIDChanged(const String&) final;
+    void hasObjectViewBoxChanged(bool) final;
 
     const Ref<VideoListener> m_videoListener;
     RefPtr<HTMLVideoElement> m_videoElement;
@@ -147,6 +149,7 @@ private:
     bool m_hasVideo { false };
     bool m_documentIsVisible { true };
     bool m_isChildOfElementFullscreen { false };
+    bool m_hasObjectViewBox { false };
     FloatSize m_videoDimensions;
     FloatRect m_videoFrame;
     std::optional<MediaPlayerIdentifier> m_playerIdentifier;

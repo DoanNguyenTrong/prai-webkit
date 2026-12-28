@@ -35,9 +35,12 @@
 #import "WKVideoView.h"
 #import "WebPageProxy.h"
 #import "WebPreferences.h"
+#import "WebProcessProxy.h"
 #import <UIKit/UIScrollView.h>
+#import <WebCore/PlatformCALayerCocoa.h>
 #import <pal/spi/cocoa/QuartzCoreSPI.h>
 #import <wtf/MachSendRightAnnotated.h>
+#import <wtf/cocoa/TypeCastsCocoa.h>
 
 #if ENABLE(MODEL_PROCESS)
 #import "PortalPresentationManagerProxy.h"
@@ -57,7 +60,7 @@
 namespace WebKit {
 using namespace WebCore;
 
-RefPtr<RemoteLayerTreeNode> RemoteLayerTreeHost::makeNode(const RemoteLayerTreeTransaction::LayerCreationProperties& properties)
+RefPtr<RemoteLayerTreeNode> RemoteLayerTreeHost::makeNode(const IPC::Connection& connection, const RemoteLayerTreeTransaction::LayerCreationProperties& properties)
 {
     auto makeWithView = [&] (RetainPtr<UIView>&& view) {
         return RemoteLayerTreeNode::create(*properties.layerID, properties.hostIdentifier(), WTF::move(view));
@@ -99,21 +102,22 @@ RefPtr<RemoteLayerTreeNode> RemoteLayerTreeHost::makeNode(const RemoteLayerTreeT
 
     case PlatformCALayer::LayerType::LayerTypeCustom:
     case PlatformCALayer::LayerType::LayerTypeAVPlayerLayer: {
-        if (m_isDebugLayerTreeHost)
+        if (m_role == Role::DebugIndicator)
             return makeWithView(adoptNS([[WKCompositingView alloc] init]));
 
 #if HAVE(AVKIT)
         if (properties.videoElementData) {
             if (RefPtr page = protect(m_drawingArea)->page()) {
                 if (RefPtr videoManager = page->videoPresentationManager()) {
-                    m_videoLayers.add(*properties.layerID, properties.videoElementData->playerIdentifier);
+                    auto playerIdentifier = PlaybackSessionContextIdentifier { properties.videoElementData->playerIdentifier, WebProcessProxy::fromConnection(connection)->coreProcessIdentifier() };
+                    m_videoLayers.add(*properties.layerID, playerIdentifier);
                 WebCore::HostingContext hostingContext;
                 hostingContext.contextID = properties.hostingContextID();
 #if ENABLE(MACH_PORT_LAYER_HOSTING)
                 if (auto sendRightAnnotated = properties.sendRightAnnotated())
                     hostingContext.sendRightAnnotated = WTF::move(*sendRightAnnotated);
 #endif
-                return makeWithView(videoManager->createViewWithID(properties.videoElementData->playerIdentifier, WTF::move(hostingContext), properties.videoElementData->initialSize, properties.videoElementData->naturalSize, properties.hostingDeviceScaleFactor()));
+                return makeWithView(videoManager->createViewWithID(playerIdentifier, WTF::move(hostingContext), properties.videoElementData->initialSize, properties.videoElementData->naturalSize, properties.hostingDeviceScaleFactor()));
                 }
             }
         }
@@ -139,8 +143,14 @@ RefPtr<RemoteLayerTreeNode> RemoteLayerTreeHost::makeNode(const RemoteLayerTreeT
     case PlatformCALayer::LayerType::LayerTypeShapeLayer:
         return makeWithView(adoptNS([[WKShapeView alloc] init]));
 
+    case PlatformCALayer::LayerType::LayerTypePortalLayer: {
+        RetainPtr view = adoptNS([[WKPortalView alloc] init]);
+        PlatformCALayerCocoa::configurePortalLayer(checked_objc_cast<CAPortalLayer>([view layer]));
+        return makeWithView(WTF::move(view));
+    }
+
     case PlatformCALayer::LayerType::LayerTypeScrollContainerLayer:
-        if (!m_isDebugLayerTreeHost)
+        if (m_role != Role::DebugIndicator)
             return makeWithView(adoptNS([[WKChildScrollView alloc] init]));
         // The debug indicator parents views under layers, which can cause crashes with UIScrollView.
         return makeWithView(adoptNS([[UIView alloc] init]));

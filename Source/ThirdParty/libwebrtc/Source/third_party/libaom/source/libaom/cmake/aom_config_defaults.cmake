@@ -14,6 +14,13 @@ include("${AOM_ROOT}/cmake/util.cmake")
 # config variables are added to the CMake variable cache via the macros provided
 # in util.cmake.
 
+# Only run if this is the main project.
+if(CMAKE_PROJECT_NAME STREQUAL "AOM")
+  # BUILD_SHARED_LIBS is a standard CMake variable, but we declare it here to
+  # make it prominent in the GUI.
+  option(BUILD_SHARED_LIBS "Build shared libraries (DLLs)." OFF)
+endif()
+
 #
 # The variables in this section of the file are detected at configuration time,
 # but can be overridden via the use of CONFIG_* and ENABLE_* values also defined
@@ -27,6 +34,7 @@ set_aom_detect_var(AOM_ARCH_PPC 0 "Enables PPC architecture.")
 set_aom_detect_var(AOM_ARCH_X86 0 "Enables X86 architecture.")
 set_aom_detect_var(AOM_ARCH_X86_64 0 "Enables X86_64 architecture.")
 set_aom_detect_var(AOM_ARCH_RISCV 0 "Enables RISC-V architecture.")
+set_aom_detect_var(AOM_ARCH_WASM 0 "Enables WebAssembly architecture.")
 
 # Arm/AArch64 feature flags.
 set_aom_detect_var(HAVE_NEON 0 "Enables Neon intrinsics optimizations.")
@@ -52,9 +60,13 @@ set_aom_detect_var(HAVE_SSE4_2 0 "Enables SSE 4.2 optimizations.")
 set_aom_detect_var(HAVE_AVX 0 "Enables AVX optimizations.")
 set_aom_detect_var(HAVE_AVX2 0 "Enables AVX2 optimizations.")
 set_aom_detect_var(HAVE_AVX512 0 "Enables AVX512 optimizations.")
+set_aom_detect_var(HAVE_X86_ASM 0 "Enables x86 assembly optimizations.")
 
 # RISC-V64 feature flags.
 set_aom_detect_var(HAVE_RVV 0 "Enables RVV optimizations.")
+
+# WebAssembly feature flags.
+set_aom_detect_var(HAVE_SIMD128 0 "Enables WebAssembly SIMD128 optimizations.")
 
 # Flags describing the build environment.
 set_aom_detect_var(HAVE_FEXCEPT 0
@@ -89,6 +101,7 @@ set_aom_config_var(CONFIG_AV1_TEMPORAL_DENOISING 0
                    "Build with temporal denoising support.")
 set_aom_config_var(CONFIG_MULTITHREAD 1 "Multithread support.")
 set_aom_config_var(CONFIG_OS_SUPPORT 0 "Internal flag.")
+mark_as_advanced(CONFIG_OS_SUPPORT)
 set_aom_config_var(CONFIG_PIC 0 "Build with PIC enabled.")
 set_aom_config_var(CONFIG_QUANT_MATRIX 1
                    "Build with quantization matrices for AV1 encoder."
@@ -96,7 +109,8 @@ set_aom_config_var(CONFIG_QUANT_MATRIX 1
 set_aom_config_var(CONFIG_REALTIME_ONLY 0
                    "Build for RTC-only. See aomcx.h for all disabled features.")
 set_aom_config_var(CONFIG_RUNTIME_CPU_DETECT 1 "Runtime CPU detection support.")
-set_aom_config_var(CONFIG_SHARED 0 "Build shared libs.")
+set_aom_config_var(CONFIG_SHARED 0 "Internal flag.")
+mark_as_advanced(CONFIG_SHARED)
 set_aom_config_var(CONFIG_WEBM_IO 1 "Enables WebM support.")
 
 # Debugging flags.
@@ -187,6 +201,8 @@ set_aom_config_var(CONFIG_HIGHWAY 0 "Use Highway for SIMD.")
 #
 # Variables in this section control optional features of the build system.
 #
+set_aom_option_var(ENABLE_APPS
+                   "Enables build of main applications (aomenc/aomdec)." ON)
 set_aom_option_var(ENABLE_CCACHE "Enable ccache support." OFF)
 set_aom_option_var(ENABLE_DECODE_PERF_TESTS "Enables decoder performance tests"
                    OFF)
@@ -200,6 +216,8 @@ set_aom_option_var(ENABLE_GOMA "Enable goma support." OFF)
 set_aom_option_var(
   ENABLE_IDE_TEST_HOSTING
   "Enables running tests within IDEs like Visual Studio and Xcode." OFF)
+set_aom_option_var(ENABLE_X86_ASM
+                   "Enables x86 assembly optimizations on x86 targets." ON)
 set_aom_option_var(ENABLE_NASM "Use nasm instead of yasm for x86 assembly." OFF)
 set_aom_option_var(ENABLE_TESTDATA "Enables unit test data download targets."
                    ON)
@@ -252,3 +270,10 @@ set_aom_option_var(ENABLE_AVX512
 
 # RVV intrinsics flags.
 set_aom_option_var(ENABLE_RVV "Enables RVV optimizations on RISC-V targets." ON)
+
+# WebAssembly SIMD128 intrinsics flags.
+set_aom_option_var(ENABLE_SIMD128
+                   "Enables SIMD128 optimizations on wasm32 targets." ON)
+set_aom_option_var(
+  ENABLE_WASM_X86_INTRINSICS
+  "Builds the x86 SSE intrinsics kernels for wasm32 (requires SIMD128)." OFF)

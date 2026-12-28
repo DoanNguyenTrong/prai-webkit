@@ -32,8 +32,7 @@
 #include "StyleBuilderState.h"
 #include <wtf/text/TextStream.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 // Possible states/transitions:
 //
@@ -53,18 +52,31 @@ namespace Style {
 //      CSS:    [.specified = "foo/bar.png", .resolved = null-url]
 //      Style:  [.resolved = "foo/bar.png"]
 
+AtomString URL::fragment() const
+{
+    if (resolved.hasFragmentIdentifier())
+        return resolved.fragmentIdentifier().toAtomString();
+
+    // A bare "#id" same-document reference is stored unresolved (an invalid URL), so WTF::URL can't
+    // report its fragment; read it directly from the string.
+    WTF::String string = resolved.string();
+    return string.startsWith('#') ? StringView(string).substring(1).toAtomString() : nullAtom();
+}
+
 auto toStyleWithScriptExecutionContext(const CSS::URL& url, const ScriptExecutionContext& context) -> URL
 {
     if (url.resolved.isNull()) {
         return {
             .resolved = context.encodingParseURL(url.specified),
             .modifiers = url.modifiers,
+            .provenance = url.provenance,
         };
     }
 
     return {
         .resolved = url.resolved,
         .modifiers = url.modifiers,
+        .provenance = url.provenance,
     };
 }
 
@@ -74,6 +86,7 @@ auto ToCSS<URL>::operator()(const URL& url, const Style::ComputedStyle&) -> CSS:
         .specified = url.resolved.string(),
         .resolved = url.resolved,
         .modifiers = url.modifiers,
+        .provenance = url.provenance,
     };
 }
 
@@ -96,7 +109,7 @@ auto CSSValueConversion<URL>::operator()(BuilderState& state, const CSSValue& va
 {
     if (RefPtr url = requiredDowncast<CSSURLValue>(state, value))
         return toStyle(url->url(), state);
-    return { .resolved = WTF::URL { emptyString() }, .modifiers = { } };
+    return { .resolved = WTF::URL { emptyString().impl() }, .modifiers = { } };
 }
 
 Ref<DeprecatedCSSOMValue> DeprecatedCSSOMValueCreation<URL>::operator()(CSSValuePool& pool, const Style::ComputedStyle& style, CSSStyleDeclaration& owner, const URL& value)
@@ -136,11 +149,19 @@ TextStream& operator<<(TextStream& ts, const URL& value)
         });
         ts << ")"_s;
     }
+    for (auto& parameter : value.modifiers.linkParameters) {
+        ts << " param("_s;
+        parameter->spec.switchOn(
+            [&](CSS::Keyword::Color) { ts << "color"_s; },
+            [&](CSS::Keyword::AccentColor) { ts << "accent-color"_s; },
+            [&](const CSS::ParamSpec::Custom& custom) { ts << custom.name.value; }
+        );
+        ts << ", "_s << parameter->value << ")"_s;
+    }
 
     ts << ")";
 
     return ts;
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

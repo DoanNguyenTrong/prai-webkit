@@ -30,13 +30,9 @@ enum class WebCore::UserInterfaceLayoutDirection : bool;
     OptionSet<WebCore::ActivityState> activityState;
 
     WebKit::WebPreferencesStore store;
-#if ENABLE(TILED_CA_DRAWING_AREA)
-    WebKit::DrawingAreaType drawingAreaType;
-#endif
     WebKit::DrawingAreaIdentifier drawingAreaIdentifier;
     WebKit::WebPageProxyIdentifier webPageProxyIdentifier;
     WebKit::WebPageGroupData pageGroupData;
-    std::optional<WebCore::BrowsingContextGroupIdentifier> browsingContextGroupIdentifier;
 
     bool isEditable;
 
@@ -58,6 +54,7 @@ enum class WebCore::UserInterfaceLayoutDirection : bool;
     bool alwaysShowsVerticalScroller;
 
     bool suppressScrollbarAnimations;
+    std::optional<WebCore::ScrollbarStyle> scrollbarStyleOverride;
 
     WebCore::PaginationMode paginationMode;
     bool paginationBehavesLikeColumns;
@@ -65,6 +62,7 @@ enum class WebCore::UserInterfaceLayoutDirection : bool;
     double gapBetweenPages;
 
     String userAgent;
+    bool hasCustomUserAgent;
 
     WebKit::VisitedLinkTableIdentifier visitedLinkTableID;
     bool canRunBeforeUnloadConfirmPanel;
@@ -90,11 +88,15 @@ enum class WebCore::UserInterfaceLayoutDirection : bool;
     bool openedByDOM;
     bool mayStartMediaWhenInWindow;
     bool mediaPlaybackIsSuspended;
+    bool areActiveDOMObjectsAndAnimationsSuspended;
+    bool shouldSuppressHDR;
+    bool isTakingSnapshotsForApplicationSuspension;
 
     WebCore::IntSize minimumSizeForAutoLayout;
     WebCore::IntSize sizeToContentAutoSizeMaximumSize;
     bool autoSizingShouldExpandToViewHeight;
     std::optional<WebCore::FloatSize> viewportSizeForCSSViewportUnits;
+    WebCore::ViewportSegments viewportSegments;
 
     WebCore::ScrollPinningBehavior scrollPinningBehavior;
 
@@ -107,16 +109,23 @@ enum class WebCore::UserInterfaceLayoutDirection : bool;
     Vector<String> mimeTypesWithCustomContentProviders;
 
     bool controlledByAutomation;
+#if ENABLE(WEBDRIVER_BIDI)
+    WebKit::BidiPreloadScripts bidiPreloadScripts;
+#endif
+    Inspector::NetworkInterception networkInterception;
+    bool resourceCachingDisabledByAutomation;
     bool isProcessSwap;
 
     bool useDarkAppearance;
     bool useElevatedUserInterfaceLevel;
     bool allowPostingLegacySynchronousMessages;
     bool backgroundTextExtractionEnabled;
+    WebKit::ContentInversion contentInversion;
 
 #if PLATFORM(MAC)
-    std::optional<WebCore::DestinationColorSpace> colorSpace;
+    std::optional<WebCore::ColorSpace> colorSpace;
     bool useFormSemanticContext;
+    bool wantsSelectionGeometryUpdates;
     int headerBannerHeight;
     int footerBannerHeight;
     std::optional<WebKit::ViewWindowCoordinates> viewWindowCoordinates;
@@ -136,19 +145,21 @@ enum class WebCore::UserInterfaceLayoutDirection : bool;
     WebCore::FloatSize overrideAvailableScreenSize;
     float textAutosizingWidth;
     WebCore::IntDegrees deviceOrientation;
+    WebCore::FloatBoxExtent unobscuredSafeAreaInsets;
     WebKit::HardwareKeyboardState hardwareKeyboardState;
     bool canShowWhileLocked;
     bool isCapturingScreen;
     WebCore::Color insertionPointColor;
+    String contentSizeCategory;
+#endif
+#if PLATFORM(IOS_FAMILY) && ENABLE(UNIFIED_PDF)
+    WebKit::PDFPluginDisplayMode initialPDFDisplayMode;
 #endif
 #if PLATFORM(COCOA)
     bool smartInsertDeleteEnabled;
     Vector<String> additionalSupportedImageTypes;
     Vector<WebKit::SandboxExtensionHandle> gpuIOKitExtensionHandles;
     Vector<WebKit::SandboxExtensionHandle> gpuMachExtensionHandles;
-#endif
-#if ENABLE(TILED_CA_DRAWING_AREA)
-    WebKit::SandboxExtensionHandle renderServerMachExtensionHandle;
 #endif
 #if HAVE(STATIC_FONT_REGISTRY) && !ENABLE(REMOVE_XPC_AND_MACH_SANDBOX_EXTENSIONS_IN_WEBCONTENT)
     Vector<WebKit::SandboxExtensionHandle> fontMachExtensionHandles;
@@ -187,9 +198,6 @@ enum class WebCore::UserInterfaceLayoutDirection : bool;
 
     bool needsScrollGeometryUpdates;
 
-    bool iceCandidateFilteringEnabled;
-    bool enumeratingAllNetworkInterfacesEnabled;
-
     WebKit::UserContentControllerParameters userContentControllerParameters;
 
 #if ENABLE(WK_WEB_EXTENSIONS)
@@ -211,19 +219,11 @@ enum class WebCore::UserInterfaceLayoutDirection : bool;
     String processDisplayName;
 
     bool shouldCaptureAudioInUIProcess;
-    bool shouldCaptureAudioInGPUProcess;
     bool shouldCaptureVideoInUIProcess;
-    bool shouldCaptureVideoInGPUProcess;
     bool shouldCaptureDisplayInUIProcess;
-    bool shouldCaptureDisplayInGPUProcess;
-    bool shouldRenderCanvasInGPUProcess;
+#if !PLATFORM(COCOA)
     bool shouldRenderDOMInGPUProcess;
-    bool shouldPlayMediaInGPUProcess;
-#if ENABLE(WEBGL)
-    bool shouldRenderWebGLInGPUProcess;
 #endif
-    bool shouldEnableVP8Decoder;
-    bool shouldEnableVP9Decoder;
 #if ENABLE(APP_BOUND_DOMAINS)
     bool limitsNavigationsToAppBoundDomains;
 #endif
@@ -260,6 +260,7 @@ enum class WebCore::UserInterfaceLayoutDirection : bool;
     std::optional<WebKit::ProvisionalFrameCreationParameters> provisionalFrameCreationParameters;
     WebCore::FrameIdentifier mainFrameIdentifier;
     String openedMainFrameName;
+    WebCore::RegistrableDomain openedByScriptDomain;
     std::optional<WebCore::FrameIdentifier> mainFrameOpenerIdentifier;
     URL mainFrameOpenerURL;
     WebCore::SandboxFlags initialSandboxFlags;
@@ -269,6 +270,7 @@ enum class WebCore::UserInterfaceLayoutDirection : bool;
 #if ENABLE(ADVANCED_PRIVACY_PROTECTIONS)
     Vector<WebCore::LinkDecorationFilteringData> linkDecorationFilteringData;
     Vector<WebCore::LinkDecorationFilteringData> allowedQueryParametersForAdvancedPrivacyProtections;
+    Vector<WebCore::DocumentURLMutationData> documentURLMutationData;
 #endif
 
 #if HAVE(MACH_BOOTSTRAP_EXTENSION)
@@ -298,23 +300,33 @@ enum class WebCore::UserInterfaceLayoutDirection : bool;
 #endif
 
     bool shouldSendConsoleLogsToUIProcessForTesting;
+    bool shouldDispatchFakeMouseMoveEvents;
 
 #if ENABLE(IMAGE_ANALYSIS)
     std::optional<WebCore::ImageTranslationLanguageIdentifiers> imageTranslationLanguageIdentifiers;
 #endif
+
+    String displayedTranslationLocaleIdentifier;
 
     std::optional<WebKit::TextManipulationParameters> textManipulationParameters;
 
     bool isPopup;
 
     WebCore::AccessibilityMode accessibilityMode;
-    bool shouldForceSiteIsolationAlwaysOnForTesting;
+    std::optional<bool> defaultSiteIsolationEnabledOverrideForTesting;
     bool shouldEnableNetworkInstrumentation;
     bool shouldEnablePageInstrumentation;
+#if ENABLE(ACCESSIBILITY_ANIMATION_CONTROL)
+    std::optional<bool> imageAnimationEnabledOverride;
+#endif
+    Inspector::EmulationOverrides emulationOverrides;
 }
 
 [Nested] struct WebKit::RemotePageParameters {
     URL initialMainDocumentURL;
     WebKit::FrameTreeCreationParameters frameTreeParameters;
     std::optional<WebKit::WebsitePoliciesData> websitePoliciesData;
+    Ref<WebCore::DocumentSyncData> topDocumentSyncData;
+    double pageScaleFactor;
+    bool textSearchOperationIsActive;
 }

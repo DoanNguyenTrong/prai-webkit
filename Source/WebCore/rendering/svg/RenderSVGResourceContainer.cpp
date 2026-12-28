@@ -27,6 +27,7 @@
 #include "RenderObjectInlines.h"
 #include "RenderSVGModelObjectInlines.h"
 #include "RenderSVGRoot.h"
+#include "SVGElement.h"
 #include "SVGElementTypeHelpers.h"
 #include "SVGResourceElementClient.h"
 #include "SVGVisitedElementTracking.h"
@@ -38,18 +39,19 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderSVGResourceContainer);
 
-RenderSVGResourceContainer::RenderSVGResourceContainer(Type type, SVGElement& element, Style::ComputedStyle&& style)
+RenderSVGResourceContainer::RenderSVGResourceContainer(Type type, SVGElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderSVGHiddenContainer(type, element, WTF::move(style), SVGModelObjectFlag::IsResourceContainer)
     , m_id(element.getIdAttribute())
 {
     ASSERT(isRenderSVGResourceContainer());
+    ASSERT(SVGElement::isResourceContainerTagName(element.tagQName()));
 }
 
 RenderSVGResourceContainer::~RenderSVGResourceContainer() = default;
 
 void RenderSVGResourceContainer::layout()
 {
-    clearCacheBeforeLayout();
+    invalidateCache();
     RenderSVGHiddenContainer::layout();
     repaintAllClients();
 }
@@ -57,12 +59,14 @@ void RenderSVGResourceContainer::layout()
 void RenderSVGResourceContainer::willBeDestroyed()
 {
     m_registered = false;
+    if (!renderTreeBeingDestroyed())
+        repaintAllClients();
     RenderSVGHiddenContainer::willBeDestroyed();
 }
 
-void RenderSVGResourceContainer::styleDidChange(Style::Difference diff, const Style::ComputedStyle* oldStyle)
+void RenderSVGResourceContainer::insertedIntoTree()
 {
-    RenderSVGHiddenContainer::styleDidChange(diff, oldStyle);
+    RenderSVGHiddenContainer::insertedIntoTree();
 
     if (!m_registered) {
         m_registered = true;
@@ -86,13 +90,13 @@ static inline void notifyResourceChanged(SVGElement& element)
 {
     static NeverDestroyed<SVGVisitedElementTracking::VisitedSet> s_visitedSet;
 
-    SVGVisitedElementTracking recursionTracking(s_visitedSet);
+    SVGVisitedElementTracking recursionTracking(s_visitedSet, SVGVisitedElementTracking::ForgetVisitedElement::WhenOutermostScopeEnds);
     if (recursionTracking.isVisiting(element))
         return;
 
     SVGVisitedElementTracking::Scope recursionScope(recursionTracking, element);
 
-    for (auto& cssClient : element.referencingCSSClients()) {
+    for (CheckedPtr cssClient : element.referencingCSSClients()) {
         if (!cssClient)
             continue;
         cssClient->resourceChanged(element);

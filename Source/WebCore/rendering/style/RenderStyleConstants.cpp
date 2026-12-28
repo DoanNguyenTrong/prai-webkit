@@ -28,6 +28,7 @@
 
 #include "StyleKeyword+Mappings.h"
 #include <wtf/text/TextStream.h>
+#include <wtf/unicode/CharacterNames.h>
 
 namespace WebCore {
 
@@ -53,6 +54,17 @@ CSSBoxType transformBoxToCSSBoxType(TransformBox transformBox)
         ASSERT_NOT_REACHED();
         return CSSBoxType::BorderBox;
     }
+}
+
+String fallbackText(SynthesizedGlyph glyph)
+{
+    switch (glyph) {
+    case SynthesizedGlyph::PickerUp:
+        return String::fromCodePoint(upArrowhead);
+    case SynthesizedGlyph::PickerDown:
+        return String::fromCodePoint(downArrowhead);
+    }
+    RELEASE_ASSERT_NOT_REACHED();
 }
 
 TextStream& operator<<(TextStream& ts, AnimationDirection direction)
@@ -85,6 +97,18 @@ TextStream& operator<<(TextStream& ts, AnimationPlayState playState)
     }
     return ts;
 }
+
+#if ENABLE(ADAPTIVE_DARK_MODE)
+TextStream& operator<<(TextStream& ts, AppleColorFilterOverride colorFilterOverride)
+{
+    switch (colorFilterOverride) {
+    case AppleColorFilterOverride::None: ts << "none"_s; break;
+    case AppleColorFilterOverride::Preserve: ts << "preserve"_s; break;
+    case AppleColorFilterOverride::Force: ts << "force"_s; break;
+    }
+    return ts;
+}
+#endif
 
 TextStream& operator<<(TextStream& ts, AspectRatioType aspectRatioType)
 {
@@ -152,6 +176,15 @@ TextStream& operator<<(TextStream& ts, BorderCollapse collapse)
     switch (collapse) {
     case BorderCollapse::Separate: ts << "separate"_s; break;
     case BorderCollapse::Collapse: ts << "collapse"_s; break;
+    }
+    return ts;
+}
+
+TextStream& operator<<(TextStream& ts, BorderRadiusPercentageBasis basis)
+{
+    switch (basis) {
+    case BorderRadiusPercentageBasis::Normal: ts << "normal"_s; break;
+    case BorderRadiusPercentageBasis::BlockSize: ts << "block-size"_s; break;
     }
     return ts;
 }
@@ -275,6 +308,7 @@ TextStream& operator<<(TextStream& ts, CSSBoxType boxType)
     case CSSBoxType::BoxMissing: ts << "missing"_s; break;
     case CSSBoxType::MarginBox: ts << "margin-box"_s; break;
     case CSSBoxType::BorderBox: ts << "border-box"_s; break;
+    case CSSBoxType::HalfBorderBox: ts << "half-border-box"_s; break;
     case CSSBoxType::PaddingBox: ts << "padding-box"_s; break;
     case CSSBoxType::ContentBox: ts << "content-box"_s; break;
     case CSSBoxType::FillBox: ts << "fill-box"_s; break;
@@ -533,6 +567,24 @@ TextStream& operator<<(TextStream& ts, FieldSizing sizing)
     return ts;
 }
 
+TextStream& operator<<(TextStream& ts, DisplayVisibility visibility)
+{
+    switch (visibility) {
+    case DisplayVisibility::Normal: ts << "normal"_s; break;
+    case DisplayVisibility::None: ts << "none"_s; break;
+    }
+    return ts;
+}
+
+TextStream& operator<<(TextStream& ts, ViewTransitionScope scope)
+{
+    switch (scope) {
+    case ViewTransitionScope::None: ts << "none"_s; break;
+    case ViewTransitionScope::All: ts << "all"_s; break;
+    }
+    return ts;
+}
+
 TextStream& operator<<(TextStream& ts, BaselineSource source)
 {
     switch (source) {
@@ -561,6 +613,7 @@ TextStream& operator<<(TextStream& ts, FillBox fill)
     case FillBox::ContentBox: ts << "content-box"_s; break;
     case FillBox::BorderArea: ts << "border-area"_s; break;
     case FillBox::Text: ts << "text"_s; break;
+    case FillBox::BorderAreaText: ts << "border-area text"_s; break;
     case FillBox::NoClip: ts << "no-clip"_s; break;
     }
     return ts;
@@ -596,16 +649,6 @@ TextStream& operator<<(TextStream& ts, FlexDirection flexDirection)
     case FlexDirection::RowReverse: ts << "row-reverse"_s; break;
     case FlexDirection::Column: ts << "column"_s; break;
     case FlexDirection::ColumnReverse: ts << "column-reverse"_s; break;
-    }
-    return ts;
-}
-
-TextStream& operator<<(TextStream& ts, FlexWrap flexWrap)
-{
-    switch (flexWrap) {
-    case FlexWrap::NoWrap: ts << "no-wrap"_s; break;
-    case FlexWrap::Wrap: ts << "wrap"_s; break;
-    case FlexWrap::Reverse: ts << "reverse"_s; break;
     }
     return ts;
 }
@@ -660,6 +703,15 @@ TextStream& operator<<(TextStream& ts, InsideLink inside)
     case InsideLink::NotInside: ts << "not-inside"_s; break;
     case InsideLink::InsideUnvisited: ts << "inside-unvisited"_s; break;
     case InsideLink::InsideVisited: ts << "inside-visited"_s; break;
+    }
+    return ts;
+}
+
+TextStream& operator<<(TextStream& ts, InterpolateSize interpolateSize)
+{
+    switch (interpolateSize) {
+    case InterpolateSize::NumericOnly: ts << "numeric-only"_s; break;
+    case InterpolateSize::AllowKeywords: ts << "allow-keywords"_s; break;
     }
     return ts;
 }
@@ -881,18 +933,6 @@ TextStream& operator<<(TextStream& ts, PointerEvents pointerEvents)
     return ts;
 }
 
-TextStream& operator<<(TextStream& ts, PositionType position)
-{
-    switch (position) {
-    case PositionType::Static: ts << "static"_s; break;
-    case PositionType::Relative: ts << "relative"_s; break;
-    case PositionType::Absolute: ts << "absolute"_s; break;
-    case PositionType::Sticky: ts << "sticky"_s; break;
-    case PositionType::Fixed: ts << "fixed"_s; break;
-    }
-    return ts;
-}
-
 TextStream& operator<<(TextStream& ts, PrintColorAdjust colorAdjust)
 {
     switch (colorAdjust) {
@@ -945,6 +985,15 @@ TextStream& operator<<(TextStream& ts, QuoteType quoteType)
     case QuoteType::CloseQuote: ts << "close"_s; break;
     case QuoteType::NoOpenQuote: ts << "no-open"_s; break;
     case QuoteType::NoCloseQuote: ts << "no-close"_s; break;
+    }
+    return ts;
+}
+
+TextStream& operator<<(TextStream& ts, SynthesizedGlyph glyph)
+{
+    switch (glyph) {
+    case SynthesizedGlyph::PickerUp: ts << "picker-up"_s; break;
+    case SynthesizedGlyph::PickerDown: ts << "picker-down"_s; break;
     }
     return ts;
 }
@@ -1060,6 +1109,24 @@ TextStream& operator<<(TextStream& ts, SpatialType spatial)
     return ts;
 }
 
+TextStream& operator<<(TextStream& ts, PortalActionType portalAction)
+{
+    switch (portalAction) {
+    case PortalActionType::None: ts << "None"_s; break;
+    case PortalActionType::Orbit: ts << "Orbit"_s; break;
+    }
+    return ts;
+}
+
+TextStream& operator<<(TextStream& ts, PositionContextType positionContext)
+{
+    switch (positionContext) {
+    case PositionContextType::Container: ts << "Container"_s; break;
+    case PositionContextType::Anchor: ts << "Anchor"_s; break;
+    }
+    return ts;
+}
+
 TextStream& operator<<(TextStream& ts, TextCombine textCombine)
 {
     switch (textCombine) {
@@ -1135,15 +1202,6 @@ TextStream& operator<<(TextStream& ts, TextJustify justify)
     case TextJustify::None: ts << "none"_s; break;
     }
 
-    return ts;
-}
-
-TextStream& operator<<(TextStream& ts, TextOverflow overflow)
-{
-    switch (overflow) {
-    case TextOverflow::Clip: ts << "clip"_s; break;
-    case TextOverflow::Ellipsis: ts << "ellipsis"_s; break;
-    }
     return ts;
 }
 
@@ -1286,6 +1344,7 @@ TextStream& operator<<(TextStream& ts, UserModify userModify)
 TextStream& operator<<(TextStream& ts, UserSelect userSelect)
 {
     switch (userSelect) {
+    case UserSelect::Auto: ts << "auto"_s; break;
     case UserSelect::None: ts << "none"_s; break;
     case UserSelect::Text: ts << "text"_s; break;
     case UserSelect::All: ts << "all"_s; break;
@@ -1301,6 +1360,15 @@ TextStream& operator<<(TextStream& ts, Visibility visibility)
     case Visibility::Collapse: ts << "collapse"_s; break;
     }
     
+    return ts;
+}
+
+TextStream& operator<<(TextStream& ts, UsedVisibility visibility)
+{
+    switch (visibility) {
+    case UsedVisibility::Visible: ts << "visible"_s; break;
+    case UsedVisibility::Hidden: ts << "hidden"_s; break;
+    }
     return ts;
 }
 
@@ -1372,11 +1440,17 @@ TextStream& operator<<(TextStream& ts, ContainIntrinsicSizeType containIntrinsic
 TextStream& operator<<(TextStream& ts, OverflowContinue overflowContinue)
 {
     switch (overflowContinue) {
-    case OverflowContinue::Auto:
-        ts << "auto"_s;
+    case OverflowContinue::Normal:
+        ts << "normal"_s;
         break;
     case OverflowContinue::Discard:
         ts << "discard"_s;
+        break;
+    case OverflowContinue::Collapse:
+        ts << "collapse"_s;
+        break;
+    case OverflowContinue::WebkitLegacy:
+        ts << "-webkit-legacy"_s;
         break;
     }
     return ts;
@@ -1396,6 +1470,9 @@ TextStream& operator<<(TextStream& ts, AlignmentBaseline value)
     case AlignmentBaseline::Alphabetic: ts << "alphabetic"_s; break;
     case AlignmentBaseline::Hanging: ts << "hanging"_s; break;
     case AlignmentBaseline::Mathematical: ts << "mathematical"_s; break;
+    case AlignmentBaseline::TextTop: ts << "text-top"_s; break;
+    case AlignmentBaseline::TextBottom: ts << "text-bottom"_s; break;
+    case AlignmentBaseline::WebkitBaselineMiddle: ts << "-webkit-baseline-middle"_s; break;
     }
     return ts;
 }
@@ -1424,9 +1501,6 @@ TextStream& operator<<(TextStream& ts, DominantBaseline value)
 {
     switch (value) {
     case DominantBaseline::Auto: ts << "auto"_s; break;
-    case DominantBaseline::UseScript: ts << "use-script"_s; break;
-    case DominantBaseline::NoChange: ts << "no-change"_s; break;
-    case DominantBaseline::ResetSize: ts << "reset-size"_s; break;
     case DominantBaseline::Ideographic: ts << "ideographic"_s; break;
     case DominantBaseline::Alphabetic: ts << "alphabetic"_s; break;
     case DominantBaseline::Hanging: ts << "hanging"_s; break;
@@ -1435,6 +1509,8 @@ TextStream& operator<<(TextStream& ts, DominantBaseline value)
     case DominantBaseline::Middle: ts << "middle"_s; break;
     case DominantBaseline::TextAfterEdge: ts << "text-after-edge"_s; break;
     case DominantBaseline::TextBeforeEdge: ts << "text-before-edge"_s; break;
+    case DominantBaseline::TextTop: ts << "text-top"_s; break;
+    case DominantBaseline::TextBottom: ts << "text-bottom"_s; break;
     }
     return ts;
 }

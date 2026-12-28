@@ -52,6 +52,7 @@
 #include "B3WasmStructSetValue.h"
 #include <array>
 #include <optional>
+#include <wtf/Borrow.h>
 #include <wtf/CommaPrinter.h>
 #include <wtf/ListDump.h>
 #include <wtf/StackTrace.h>
@@ -61,7 +62,7 @@
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-namespace JSC { namespace B3 {
+namespace JSC::B3 {
 
 WTF_MAKE_SEQUESTERED_ARENA_ALLOCATED_IMPL(Value);
 
@@ -70,7 +71,7 @@ namespace B3ValueInternal {
 constexpr bool alwaysDumpConstructionSite = false;
 }
 
-String Value::generateCompilerConstructionSite()
+RefPtr<StringImpl> Value::generateCompilerConstructionSite()
 {
     StringPrintStream s;
     static constexpr int framesToShow = 15;
@@ -88,32 +89,32 @@ String Value::generateCompilerConstructionSite()
     stackTrace.forEach([&] (unsigned, void*, const char* cName) {
         if (printed > 10)
             return;
-        auto name = String::fromUTF8(cName);
-        if (name.contains("JSC::Wasm::OMGIRGenerator::emit"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::add"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::create"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::end"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::set"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::get"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::insert"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::constant("_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::fixup"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::load"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::store"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::atomic"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::trunc"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::sanitize"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::restore"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::connect"_s)
-            || name.contains("JSC::Wasm::OMGIRGenerator::prepare"_s)) {
-            if (name.contains(">::add"_s)
-                || name.contains(">::translate"_s)
-                || name.contains(">::inlineEnsure"_s)
-                || name.contains(">::KeyValuePairTraits"_s))
+        auto name = StringImpl::fromUTF8(cName);
+        if (contains(name, "JSC::Wasm::OMGIRGenerator::emit"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::add"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::create"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::end"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::set"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::get"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::insert"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::constant("_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::fixup"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::load"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::store"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::atomic"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::trunc"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::sanitize"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::restore"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::connect"_s)
+            || contains(name, "JSC::Wasm::OMGIRGenerator::prepare"_s)) {
+            if (contains(name, ">::add"_s)
+                || contains(name, ">::translate"_s)
+                || contains(name, ">::inlineEnsure"_s)
+                || contains(name, ">::KeyValuePairTraits"_s))
                 return;
             if (printed)
                 s.print("|");
-            s.print(name.left(name.find('(')));
+            s.print(left(name, find(name, '(')));
             ++printed;
         }
     });
@@ -272,7 +273,7 @@ void Value::dumpChildren(CommaPrinter& comma, PrintStream& out) const
 void Value::deepDump(const Procedure* proc, PrintStream& out) const
 {
     if (proc && m_type.isTuple())
-        out.print(listDump(proc->tupleForType(m_type)));
+        out.print(listDump(borrow(proc->tupleForType(m_type))));
     else
         out.print(m_type);
     out.print(" "_s, dumpPrefix, m_index, " = "_s, m_kind);
@@ -284,7 +285,7 @@ void Value::deepDump(const Procedure* proc, PrintStream& out) const
     dumpMeta(comma, out);
 
     {
-        CString string = toCString(effects());
+        auto string = toUTF8CString(effects());
         if (string.length())
             out.print(comma, string);
     }
@@ -294,7 +295,7 @@ void Value::deepDump(const Procedure* proc, PrintStream& out) const
 
 #if ASSERT_ENABLED
     if constexpr (B3ValueInternal::alwaysDumpConstructionSite) {
-        if (!m_compilerConstructionSite.isEmpty())
+        if (!isEmpty(m_compilerConstructionSite))
             out.print(comma, compilerConstructionSite());
     }
 #endif
@@ -675,8 +676,12 @@ constexpr Effects constantEffectsForOpcode(Opcode opcode)
     case Store8:
     case Store16:
     case Store:
-    case MemoryCopy:
-    case MemoryFill:
+    case MemoryMove:
+    case MemoryFill8:
+    case MemoryFill16:
+    case MemoryFill32:
+    case MemoryFill64:
+    case MemoryFill128:
     case AtomicWeakCAS:
     case AtomicStrongCAS:
     case AtomicXchgAdd:
@@ -691,8 +696,10 @@ constexpr Effects constantEffectsForOpcode(Opcode opcode)
     case WasmBoundsCheck:
     case WasmStructGet:
     case WasmStructSet:
+    case WasmStructNew:
     case WasmArrayGet:
     case WasmArraySet:
+    case WasmArrayNew:
     case WasmArrayLength:
         return Effects::invalid();
     case Div:
@@ -709,16 +716,6 @@ constexpr Effects constantEffectsForOpcode(Opcode opcode)
     case CheckMul:
     case Check:
         result = Effects::forCheck();
-        break;
-    case WasmStructNew:
-        result.reads = HeapRange::top();
-        result.writes = HeapRange::top();
-        result.exitsSideways = true;
-        break;
-    case WasmArrayNew:
-        result.reads = HeapRange::top();
-        result.writes = HeapRange::top();
-        result.exitsSideways = true;
         break;
     case WasmRefCast:
         result.reads = HeapRange::top();
@@ -807,14 +804,18 @@ Effects Value::effectsSlow() const
         result.controlDependent = memory->controlDependent();
         break;
     }
-    case MemoryCopy: {
+    case MemoryMove: {
         const auto* memory = as<BulkMemoryValue>();
         result.reads = memory->readRange();
         result.writes = memory->writeRange();
         result.controlDependent = true;
         break;
     }
-    case MemoryFill: {
+    case MemoryFill8:
+    case MemoryFill16:
+    case MemoryFill32:
+    case MemoryFill64:
+    case MemoryFill128: {
         const auto* memory = as<BulkMemoryValue>();
         result.writes = memory->writeRange();
         result.controlDependent = true;
@@ -891,6 +892,19 @@ Effects Value::effectsSlow() const
         result.controlDependent = true;
         result.readsMutability = Mutability::Immutable;
         break;
+    case WasmStructNew:
+    case WasmArrayNew:
+        // Allocation can trap and can trigger GC, so it reads everything and exits sideways. It
+        // only stores into the object it just produced, which nothing loaded earlier can alias, so
+        // it need not clobber cached field loads. What it must clobber is the collector state a
+        // triggered GC updates: the barrier threshold and the mutator-fence flag. Every allocation
+        // site is followed by a mutator fence that branches on that flag and full-clobbers when
+        // set, so keeping the flag's load from being hoisted above the allocation is what makes
+        // the narrow write range sound for everything else, including cached cell states.
+        result.reads = HeapRange::top();
+        result.writes = opcode() == WasmStructNew ? as<WasmStructNewValue>()->range() : as<WasmArrayNewValue>()->range();
+        result.exitsSideways = true;
+        break;
     default:
         RELEASE_ASSERT_NOT_REACHED();
     }
@@ -926,7 +940,6 @@ ValueKey Value::key() const
     case ZExt32:
     case Clz:
     case Trunc:
-    case TruncHigh:
     case IToD:
     case IToF:
     case FloatToDouble:
@@ -971,7 +984,6 @@ ValueKey Value::key() const
     case CheckAdd:
     case CheckSub:
     case CheckMul:
-    case Stitch:
         return ValueKey(kind(), type(), child(0), child(1));
     case Select:
         return ValueKey(kind(), type(), child(0), child(1), child(2));
@@ -1129,8 +1141,12 @@ ValueKey Value::key() const
     case WasmArrayGet:
     case WasmArraySet:
     case WasmArrayNew:
-    case MemoryCopy:
-    case MemoryFill:
+    case MemoryMove:
+    case MemoryFill8:
+    case MemoryFill16:
+    case MemoryFill32:
+    case MemoryFill64:
+    case MemoryFill128:
     case Fence:
     case CCall:
     case Patchpoint:
@@ -1240,7 +1256,6 @@ Type Value::typeFor(Kind kind, Value* firstChild, Value* secondChild)
     case AboveEqual:
     case BelowEqual:
     case EqualOrUnordered:
-    case TruncHigh:
         return Int32;
     case Trunc:
         return firstChild->type() == Int64 ? Int32 : Float;
@@ -1248,7 +1263,6 @@ Type Value::typeFor(Kind kind, Value* firstChild, Value* secondChild)
     case SExt16To64:
     case SExt32:
     case ZExt32:
-    case Stitch:
         return Int64;
     case FloatToDouble:
     case IToD:
@@ -1294,7 +1308,7 @@ void Value::badKind(Kind kind, unsigned numArgs)
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-} } // namespace JSC::B3
+} // namespace JSC::B3
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 

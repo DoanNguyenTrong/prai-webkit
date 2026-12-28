@@ -41,10 +41,10 @@ public:
     static Ref<RemoteFrameView> create(RemoteFrame& frame) { return adoptRef(*new RemoteFrameView(frame)); }
 
     Type viewType() const final { return Type::Remote; }
-    void writeRenderTreeAsText(TextStream&, OptionSet<RenderAsTextFlag>) override;
-    RemoteFrame& frame() const final { return m_frame; }
+    RemoteFrame& frame() const LIFETIME_BOUND final { return m_frame; }
 
-    WEBCORE_EXPORT LayoutRect NODELETE layoutViewportRect() const final;
+    NODELETE WEBCORE_EXPORT LayoutRect layoutViewportRect() const final;
+    WEBCORE_EXPORT IntSize contentsSize() const final;
     std::optional<LayoutRect> visibleRectOfChild(const Frame&) const final;
 
     // Set the frame rectangle, like setFrameRect, without synching the new rect to other Local/RemoteFrameViews.
@@ -61,24 +61,25 @@ private:
     WEBCORE_EXPORT RemoteFrameView(RemoteFrame&);
 
     bool isRemoteFrameView() const final { return true; }
-    bool NODELETE isScrollableOrRubberbandable() final;
-    bool NODELETE hasScrollableOrRubberbandableAncestor() final;
-    bool NODELETE shouldPlaceVerticalScrollbarOnLeft() const final;
-    void NODELETE invalidateScrollbarRect(Scrollbar&, const IntRect&) final;
+    NODELETE bool isScrollableOrRubberbandable() final;
+    NODELETE bool hasScrollableOrRubberbandableAncestor() final;
+    NODELETE bool shouldPlaceVerticalScrollbarOnLeft() const final;
+    NODELETE void invalidateScrollbarRect(Scrollbar&, const IntRect&) final;
     IntRect windowClipRect() const final;
     void paintContents(GraphicsContext&, const IntRect& damageRect, SecurityOriginPaintPolicy, RegionContext*) final;
-    void NODELETE addedOrRemovedScrollbar() final;
-    void NODELETE delegatedScrollingModeDidChange() final;
-    void NODELETE updateScrollCorner() final;
-    bool NODELETE scrollContentsFastPath(const IntSize& scrollDelta, const IntRect& rectToScroll, const IntRect& clipRect) final;
-    bool NODELETE isVerticalDocument() const final;
-    bool NODELETE isFlippedDocument() const final;
-    bool NODELETE shouldDeferScrollUpdateAfterContentSizeChange() final;
-    void NODELETE scrollOffsetChangedViaPlatformWidgetImpl(const ScrollOffset&, const ScrollOffset&) final;
-    void NODELETE unobscuredContentSizeChanged() final;
-    void NODELETE didFinishProhibitingScrollingWhenChangingContentSize() final;
-    void NODELETE updateLayerPositionsAfterScrolling() final;
-    void NODELETE updateCompositingLayersAfterScrolling() final;
+    NODELETE void addedOrRemovedScrollbar() final;
+    NODELETE void delegatedScrollingModeDidChange() final;
+    NODELETE void updateScrollCorner() final;
+    NODELETE bool scrollContentsFastPath(const IntSize& scrollDelta, const IntRect& rectToScroll, const IntRect& clipRect) final;
+    NODELETE void scrollContentsSlowPath(const IntRect& updateRect) final;
+    NODELETE bool isVerticalDocument() const final;
+    NODELETE bool isFlippedDocument() const final;
+    NODELETE bool shouldDeferScrollUpdateAfterContentSizeChange() final;
+    NODELETE void scrollOffsetChangedViaPlatformWidgetImpl(const ScrollOffset&, const ScrollOffset&) final;
+    NODELETE void unobscuredContentSizeChanged() final;
+    NODELETE void didFinishProhibitingScrollingWhenChangingContentSize() final;
+    NODELETE void updateLayerPositionsAfterScrolling() final;
+    NODELETE void updateCompositingLayersAfterScrolling() final;
 
     void setFrameRect(const IntRect&) final;
 

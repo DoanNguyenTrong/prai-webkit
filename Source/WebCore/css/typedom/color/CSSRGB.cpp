@@ -134,7 +134,7 @@ ExceptionOr<RectifiedCSSColorRGBComp> CSSRGB::rectifyCSSColorRGBComp(CSSColorRGB
 {
     return switchOn(WTF::move(component),
         [](double value) -> ExceptionOr<RectifiedCSSColorRGBComp> {
-            return { Ref<CSSNumericValue> { CSSUnitValue::create(value * 100, CSSUnitType::CSS_PERCENTAGE) } };
+            return { Ref<CSSNumericValue> { CSSUnitValue::create(value * 100, CSSUnitType::Percentage) } };
         },
         [](Ref<CSSNumericValue>&& numericValue) -> ExceptionOr<RectifiedCSSColorRGBComp> {
             if (numericValue->type().matchesNumber() || numericValue->type().matches<CSSNumericBaseType::Percent>())
@@ -144,7 +144,8 @@ ExceptionOr<RectifiedCSSColorRGBComp> CSSRGB::rectifyCSSColorRGBComp(CSSColorRGB
         [](String&& string) -> ExceptionOr<RectifiedCSSColorRGBComp> {
             return { CSSOMKeywordValue::rectifyKeywordish(WTF::move(string)) };
         },
-        [](Ref<CSSOMKeywordValue>&& keywordValue) -> ExceptionOr<RectifiedCSSColorRGBComp> {
+        [](Ref<CSSOMKeywordValue>&& keywordValueMoveIn) -> ExceptionOr<RectifiedCSSColorRGBComp> {
+            Ref keywordValue = WTF::move(keywordValueMoveIn);
             if (equalIgnoringASCIICase(keywordValue->value(), "none"_s))
                 return { WTF::move(keywordValue) };
             return Exception { ExceptionCode::SyntaxError, "Invalid CSSColorRGBComp"_s };

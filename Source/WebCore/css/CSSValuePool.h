@@ -45,7 +45,7 @@ class StaticCSSValuePool {
     friend class LazyNeverDestroyed<StaticCSSValuePool>;
 
 public:
-    static void init();
+    WEBCORE_EXPORT static void init();
 
 private:
     StaticCSSValuePool();
@@ -72,7 +72,7 @@ class CSSValuePool {
     WTF_MAKE_NONCOPYABLE(CSSValuePool);
 public:
     CSSValuePool();
-    static CSSValuePool& NODELETE singleton();
+    NODELETE static CSSValuePool& singleton();
     void drain();
 
     Ref<CSSColorValue> createColorValue(const WebCore::Color&);
@@ -92,8 +92,8 @@ inline CSSKeywordValue& CSSKeywordValue::implicitInitialValue()
 
 inline Ref<CSSKeywordValue> CSSKeywordValue::create(CSSValueID value)
 {
-    RELEASE_ASSERT(value < numCSSValueKeywords);
-    return *staticCSSValuePool->m_identifierValues[value];
+    RELEASE_ASSERT(std::to_underlying(value) < numCSSValueKeywords);
+    return *staticCSSValuePool->m_identifierValues[std::to_underlying(value)];
 }
 
 inline Ref<CSSKeywordValue> CSSKeywordValue::create(CSS::Keyword ident)

@@ -27,13 +27,21 @@
 
 #if PLATFORM(COCOA)
 
+#include <CoreVideo/CVPixelBuffer.h>
 #include <WebCore/PlatformImage.h>
 
-typedef struct CF_BRIDGED_TYPE(id) __CVBuffer* CVPixelBufferRef;
+typedef struct CF_BRIDGED_TYPE(id) __CVBuffer CVPixelBuffer;
+typedef CVPixelBuffer* CVPixelBufferRef;
 
 namespace WebCore {
 
 class ShareableCVPixelBuffer;
+
+// Defined out of line so the calls go through the CoreVideo soft link.
+void lockBaseAddress(CVPixelBufferRef);
+void unlockBaseAddress(CVPixelBufferRef);
+
+using CVPixelBufferBaseAddressLocker = ExternalLocker<CVPixelBuffer, lockBaseAddress, unlockBaseAddress>;
 
 RetainPtr<CVPixelBufferRef> createScratchCVPixelBuffer(unsigned width, unsigned height, OSType pixelFormat, CFDictionaryRef = nullptr, CGColorSpaceRef = nullptr, float headroom = 1.0);
 
@@ -44,6 +52,8 @@ RetainPtr<CVPixelBufferRef> createScratchMetalCompatibleCVPixelBuffer(CVPixelBuf
 RetainPtr<CVPixelBufferRef> createScratchMetalCompatibleCVPixelBuffer(const ShareableCVPixelBuffer&, CGColorSpaceRef = nullptr);
 
 RetainPtr<CVPixelBufferRef> createMetalCompatibleCVPixelBufferFromImage(PlatformImagePtr);
+
+RetainPtr<CVPixelBufferRef> createCVPixelBufferFromImage(PlatformImagePtr);
 
 #if ENABLE(DUMP_GAIN_MAP_IMAGES)
 void CVPixelBufferDumpToFile(CVPixelBufferRef, const String& name);

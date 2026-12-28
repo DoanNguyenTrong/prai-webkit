@@ -63,6 +63,7 @@
 #include <JavaScriptCore/ArrayBuffer.h>
 #include <JavaScriptCore/ArrayBufferView.h>
 #include <JavaScriptCore/ScriptCallStack.h>
+#include <wtf/Borrow.h>
 #include <wtf/HashSet.h>
 #include <wtf/HexNumber.h>
 #include <wtf/NeverDestroyed.h>
@@ -72,6 +73,7 @@
 #include <wtf/text/CString.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
+#include <wtf/text/TextStream.h>
 
 #if USE(WEB_THREAD)
 #include "WebCoreThreadRun.h"
@@ -85,7 +87,7 @@ Lock WebSocket::s_allActiveWebSocketsLock;
 
 const size_t maxReasonSizeInBytes = 123;
 
-static inline bool NODELETE isValidProtocolCharacter(char16_t character)
+NODELETE static inline bool isValidProtocolCharacter(char16_t character)
 {
     // Hybi-10 says "(Subprotocol string must consist of) characters in the range U+0021 to U+007E not including
     // separator characters as defined in [RFC2616]."
@@ -98,7 +100,7 @@ static inline bool NODELETE isValidProtocolCharacter(char16_t character)
         && character != '{' && character != '}';
 }
 
-static bool NODELETE isValidProtocolString(StringView protocol)
+NODELETE static bool isValidProtocolString(StringView protocol)
 {
     if (protocol.isEmpty())
         return false;
@@ -129,17 +131,29 @@ static String joinStrings(const Vector<String>& strings, ASCIILiteral separator)
     for (size_t i = 0; i < strings.size(); ++i) {
         if (i)
             builder.append(separator);
-        builder.append(strings[i]);
+        builder.append(borrow(strings)[i]);
     }
     return builder.toString();
 }
 
-static unsigned NODELETE saturateAdd(unsigned a, unsigned b)
+// bufferedAmount is only ever added to while the socket is closing or closed, so it accumulates without
+// anything draining it. No single payload comes close to overflowing, but repeated sends do, and the
+// attribute has no value to report past its own range, so it stops there.
+NODELETE static uint64_t saturateAdd(uint64_t a, uint64_t b)
 {
-    if (std::numeric_limits<unsigned>::max() - a < b)
-        return std::numeric_limits<unsigned>::max();
+    if (std::numeric_limits<uint64_t>::max() - a < b)
+        return std::numeric_limits<uint64_t>::max();
     return a + b;
 }
+
+// Every channel implementation stages a binary payload into a Vector or a SharedBuffer before it
+// reaches the network, so a payload longer than one of those can hold can never be framed at all.
+NODELETE static bool isFramablePayloadSize(size_t payloadSize)
+{
+    return WTF::isValidCapacityForVector<uint8_t>(payloadSize);
+}
+
+static constexpr ASCIILiteral payloadTooLargeMessage = "Failed to send WebSocket frame: payload is too large"_s;
 
 ASCIILiteral WebSocket::subprotocolSeparator()
 {
@@ -227,8 +241,8 @@ void WebSocket::failAsynchronously()
 
 ExceptionOr<void> WebSocket::connect(const String& url, const Vector<String>& protocols)
 {
-    LOG(Network, "WebSocket %p connect() url='%s'", this, url.utf8().data());
-    m_url = URL { url };
+    LOG_WITH_STREAM(Network, stream << "WebSocket "_s << this << " connect() url='"_s << url << "'"_s);
+    m_url = URL { url.impl() };
 
     Ref context = *scriptExecutionContext();
 
@@ -267,7 +281,7 @@ ExceptionOr<void> WebSocket::connect(const String& url, const Vector<String>& pr
             message = makeString("WebSocket port "_s, m_url.port().value(), " blocked"_s);
         else
             message = "WebSocket without port blocked"_s;
-        context->addConsoleMessage(MessageSource::JS, MessageLevel::Error, message);
+        context->addConsoleMessage(MessageSource::Security, MessageLevel::Error, message);
         failAsynchronously();
         return { };
     }
@@ -291,7 +305,7 @@ ExceptionOr<void> WebSocket::connect(const String& url, const Vector<String>& pr
     //
     // Here, we throw SyntaxError if the given protocols do not meet the latter criteria. This behavior does not
     // comply with WebSocket API specification, but it seems to be the only reasonable way to handle this conflict.
-    for (auto& protocol : protocols) {
+    for (auto& protocol : borrow(protocols)) {
         if (!isValidProtocolString(protocol)) {
             context->addConsoleMessage(MessageSource::JS, MessageLevel::Error, makeString("Wrong protocol for WebSocket '"_s, encodeProtocolString(protocol), '\''));
             m_state = CLOSED;
@@ -299,7 +313,7 @@ ExceptionOr<void> WebSocket::connect(const String& url, const Vector<String>& pr
         }
     }
     HashSet<String> visited;
-    for (auto& protocol : protocols) {
+    for (auto& protocol : borrow(protocols)) {
         if (!visited.add(protocol).isNewEntry) {
             context->addConsoleMessage(MessageSource::JS, MessageLevel::Error, makeString("WebSocket protocols contain duplicates: '"_s, encodeProtocolString(protocol), '\''));
             m_state = CLOSED;
@@ -316,7 +330,7 @@ ExceptionOr<void> WebSocket::connect(const String& url, const Vector<String>& pr
     // Every ScriptExecutionContext should have a SocketProvider.
     RELEASE_ASSERT(m_channel);
 
-    RunLoop::mainSingleton().dispatch([targetURL = m_url.isolatedCopy(), mainFrameURL = context->url().isolatedCopy()]() {
+    RunLoop::mainSingleton().dispatch([targetURL = m_url, mainFrameURL = context->url()] {
         ResourceLoadObserver::singleton().logWebSocketLoading(targetURL, mainFrameURL);
     });
 
@@ -339,13 +353,13 @@ ExceptionOr<void> WebSocket::connect(const String& url, const Vector<String>& pr
         return { };
     }
 
-    auto reportRegistrableDomain = [domain = RegistrableDomain(m_url).isolatedCopy()](auto& context) mutable {
+    auto reportRegistrableDomain = [domain = RegistrableDomain(m_url)](auto& context) mutable {
         if (RefPtr frame = downcast<Document>(context).frame())
             frame->loader().client().didLoadFromRegistrableDomain(WTF::move(domain));
     };
     if (is<Document>(context))
         reportRegistrableDomain(context.get());
-    else if (CheckedPtr workerLoaderProxy = downcast<WorkerGlobalScope>(context)->thread()->workerLoaderProxy())
+    else if (CheckedPtr workerLoaderProxy = downcast<WorkerGlobalScope>(context).thread()->workerLoaderProxy())
         workerLoaderProxy->postTaskToLoader(WTF::move(reportRegistrableDomain));
 
     if (!m_origin)
@@ -357,10 +371,10 @@ ExceptionOr<void> WebSocket::connect(const String& url, const Vector<String>& pr
 
 ExceptionOr<void> WebSocket::send(const String& message)
 {
-    LOG(Network, "WebSocket %p send() Sending String '%s'", this, message.utf8().data());
+    LOG_WITH_STREAM(Network, stream << "WebSocket "_s << this << " send() Sending String '"_s << message << "'"_s);
     if (m_state == CONNECTING)
         return Exception { ExceptionCode::InvalidStateError };
-    auto utf8 = message.utf8(StrictConversionReplacingUnpairedSurrogatesWithFFFD);
+    auto utf8 = makeUTF8CString(message);
     // No exception is raised if the connection was once established but has subsequently been closed.
     if (m_state == CLOSING || m_state == CLOSED) {
         size_t payloadSize = utf8.length();
@@ -380,9 +394,13 @@ ExceptionOr<void> WebSocket::send(ArrayBuffer& binaryData)
     if (m_state == CONNECTING)
         return Exception { ExceptionCode::InvalidStateError };
     if (m_state == CLOSING || m_state == CLOSED) {
-        unsigned payloadSize = binaryData.byteLength();
+        size_t payloadSize = binaryData.byteLength();
         m_bufferedAmountAfterClose = saturateAdd(m_bufferedAmountAfterClose, payloadSize);
         m_bufferedAmountAfterClose = saturateAdd(m_bufferedAmountAfterClose, getFramingOverhead(payloadSize));
+        return { };
+    }
+    if (!isFramablePayloadSize(binaryData.byteLength())) {
+        channel()->fail(payloadTooLargeMessage);
         return { };
     }
     m_bufferedAmount = saturateAdd(m_bufferedAmount, binaryData.byteLength());
@@ -397,9 +415,13 @@ ExceptionOr<void> WebSocket::send(ArrayBufferView& arrayBufferView)
     if (m_state == CONNECTING)
         return Exception { ExceptionCode::InvalidStateError };
     if (m_state == CLOSING || m_state == CLOSED) {
-        unsigned payloadSize = arrayBufferView.byteLength();
+        size_t payloadSize = arrayBufferView.byteLength();
         m_bufferedAmountAfterClose = saturateAdd(m_bufferedAmountAfterClose, payloadSize);
         m_bufferedAmountAfterClose = saturateAdd(m_bufferedAmountAfterClose, getFramingOverhead(payloadSize));
+        return { };
+    }
+    if (!isFramablePayloadSize(arrayBufferView.byteLength())) {
+        channel()->fail(payloadTooLargeMessage);
         return { };
     }
     m_bufferedAmount = saturateAdd(m_bufferedAmount, arrayBufferView.byteLength());
@@ -409,11 +431,11 @@ ExceptionOr<void> WebSocket::send(ArrayBufferView& arrayBufferView)
 
 ExceptionOr<void> WebSocket::send(Blob& binaryData)
 {
-    LOG(Network, "WebSocket %p send() Sending Blob '%s'", this, binaryData.url().stringCenterEllipsizedToLength().utf8().data());
+    LOG_WITH_STREAM(Network, stream << "WebSocket "_s << this << " send() Sending Blob '"_s << binaryData.url().stringCenterEllipsizedToLength() << "'"_s);
     if (m_state == CONNECTING)
         return Exception { ExceptionCode::InvalidStateError };
     if (m_state == CLOSING || m_state == CLOSED) {
-        unsigned payloadSize = static_cast<unsigned>(binaryData.size());
+        size_t payloadSize = binaryData.size();
         m_bufferedAmountAfterClose = saturateAdd(m_bufferedAmountAfterClose, payloadSize);
         m_bufferedAmountAfterClose = saturateAdd(m_bufferedAmountAfterClose, getFramingOverhead(payloadSize));
         return { };
@@ -429,11 +451,10 @@ ExceptionOr<void> WebSocket::close(std::optional<unsigned short> optionalCode, c
     if (code == ThreadableWebSocketChannel::CloseEventCodeNotSpecified)
         LOG(Network, "WebSocket %p close() without code and reason", this);
     else {
-        LOG(Network, "WebSocket %p close() code=%d reason='%s'", this, code, reason.utf8().data());
+        LOG_WITH_STREAM(Network, stream << "WebSocket "_s << this << " close() code="_s << code << " reason='"_s << reason << "'"_s);
         if (!(code == ThreadableWebSocketChannel::CloseEventCodeNormalClosure || (ThreadableWebSocketChannel::CloseEventCodeMinimumUserDefined <= code && code <= ThreadableWebSocketChannel::CloseEventCodeMaximumUserDefined)))
             return Exception { ExceptionCode::InvalidAccessError };
-        CString utf8 = reason.utf8(StrictConversionReplacingUnpairedSurrogatesWithFFFD);
-        if (utf8.length() > maxReasonSizeInBytes) {
+        if (utf8Length(reason) > maxReasonSizeInBytes) {
             protect(scriptExecutionContext())->addConsoleMessage(MessageSource::JS, MessageLevel::Error, "WebSocket close message is too long."_s);
             return Exception { ExceptionCode::SyntaxError };
         }
@@ -468,7 +489,7 @@ WebSocket::State WebSocket::readyState() const
     return m_state;
 }
 
-unsigned WebSocket::bufferedAmount() const
+uint64_t WebSocket::bufferedAmount() const
 {
     return saturateAdd(m_bufferedAmount, m_bufferedAmountAfterClose);
 }
@@ -549,22 +570,24 @@ void WebSocket::didConnect()
         }
         ASSERT(socket.scriptExecutionContext());
         socket.m_state = OPEN;
-        socket.m_subprotocol = socket.m_channel->subprotocol();
-        socket.m_extensions = socket.m_channel->extensions();
+        RefPtr channel = socket.m_channel;
+        socket.m_subprotocol = channel->subprotocol();
+        socket.m_extensions = channel->extensions();
         socket.dispatchEvent(Event::create(eventNames().openEvent, Event::CanBubble::No, Event::IsCancelable::No));
     });
 }
 
 void WebSocket::didReceiveMessage(String&& message)
 {
-    LOG(Network, "WebSocket %p didReceiveMessage() Text message '%s'", this, message.utf8().data());
+    LOG_WITH_STREAM(Network, stream << "WebSocket "_s << this << " didReceiveMessage() Text message '"_s << message << "'"_s);
     queueTaskKeepingObjectAlive(*this, TaskSource::WebSocket, [message = WTF::move(message)](auto& socket) mutable {
         if (socket.m_state != OPEN)
             return;
 
         if (InspectorInstrumentation::hasFrontends()) [[unlikely]] {
-            if (auto* inspector = socket.m_channel->channelInspector()) {
-                auto utf8Message = message.utf8();
+            RefPtr channel = socket.m_channel;
+            if (auto* inspector = channel->channelInspector()) {
+                auto utf8Message = makeUTF8CString(message);
                 inspector->didReceiveWebSocketFrame(WebSocketChannelInspector::createFrame(byteCast<uint8_t>(utf8Message.span()), WebSocketFrame::OpCode::OpCodeText));
             }
         }
@@ -581,7 +604,8 @@ void WebSocket::didReceiveBinaryData(Vector<uint8_t>&& binaryData)
             return;
 
         if (InspectorInstrumentation::hasFrontends()) [[unlikely]] {
-            if (auto* inspector = socket.m_channel->channelInspector())
+            RefPtr channel = socket.m_channel;
+            if (auto* inspector = channel->channelInspector())
                 inspector->didReceiveWebSocketFrame(WebSocketChannelInspector::createFrame(binaryData.span(), WebSocketFrame::OpCode::OpCodeBinary));
         }
 
@@ -591,7 +615,7 @@ void WebSocket::didReceiveBinaryData(Vector<uint8_t>&& binaryData)
             socket.dispatchEvent(MessageEvent::create(Blob::create(protect(socket.scriptExecutionContext()).get(), WTF::move(binaryData), emptyString()), socket.m_origin.copyRef()));
             break;
         case BinaryType::Arraybuffer:
-            socket.dispatchEvent(MessageEvent::create(ArrayBuffer::create(binaryData), socket.m_origin.copyRef()));
+            socket.dispatchEvent(MessageEvent::create(ArrayBuffer::create(borrow(binaryData)->span()), socket.m_origin.copyRef()));
             break;
         }
     });
@@ -607,7 +631,8 @@ void WebSocket::didReceiveMessageError(String&& reason)
         ASSERT(socket.scriptExecutionContext());
 
         if (InspectorInstrumentation::hasFrontends()) [[unlikely]] {
-            if (auto* inspector = socket.m_channel->channelInspector())
+            RefPtr channel = socket.m_channel;
+            if (auto* inspector = channel->channelInspector())
                 inspector->didReceiveWebSocketFrameError(reason);
         }
 
@@ -616,9 +641,9 @@ void WebSocket::didReceiveMessageError(String&& reason)
     });
 }
 
-void WebSocket::didUpdateBufferedAmount(unsigned bufferedAmount)
+void WebSocket::didUpdateBufferedAmount(uint64_t bufferedAmount)
 {
-    LOG(Network, "WebSocket %p didUpdateBufferedAmount() New bufferedAmount is %u", this, bufferedAmount);
+    LOG(Network, "WebSocket %p didUpdateBufferedAmount() New bufferedAmount is %" PRIu64, this, bufferedAmount);
     if (m_state == CLOSED)
         return;
     m_bufferedAmount = bufferedAmount;
@@ -634,7 +659,7 @@ void WebSocket::didStartClosingHandshake()
     });
 }
 
-void WebSocket::didClose(unsigned unhandledBufferedAmount, ClosingHandshakeCompletionStatus closingHandshakeCompletion, unsigned short code, const String& reason)
+void WebSocket::didClose(uint64_t unhandledBufferedAmount, ClosingHandshakeCompletionStatus closingHandshakeCompletion, unsigned short code, const String& reason)
 {
     LOG(Network, "WebSocket %p didClose()", this);
     queueTaskKeepingObjectAlive(*this, TaskSource::WebSocket, [unhandledBufferedAmount, closingHandshakeCompletion, code, reason](auto& socket) {
@@ -642,7 +667,8 @@ void WebSocket::didClose(unsigned unhandledBufferedAmount, ClosingHandshakeCompl
             return;
 
         if (InspectorInstrumentation::hasFrontends()) [[unlikely]] {
-            if (auto* inspector = socket.m_channel->channelInspector()) {
+            RefPtr channel = socket.m_channel;
+            if (auto* inspector = channel->channelInspector()) {
                 WebSocketFrame closingFrame(WebSocketFrame::OpCodeClose, true, false, false);
                 inspector->didReceiveWebSocketFrame(closingFrame);
                 inspector->didCloseWebSocket();
@@ -656,8 +682,8 @@ void WebSocket::didClose(unsigned unhandledBufferedAmount, ClosingHandshakeCompl
 
         socket.dispatchEvent(CloseEvent::create(wasClean, code, reason));
 
-        if (socket.m_channel) {
-            socket.m_channel->disconnect();
+        if (RefPtr channel = socket.m_channel) {
+            channel->disconnect();
             socket.m_channel = nullptr;
         }
         socket.m_pendingActivity = nullptr;

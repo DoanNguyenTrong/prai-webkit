@@ -88,34 +88,36 @@ public:
     WebUserContentControllerProxy();
     ~WebUserContentControllerProxy();
 
-    static WebUserContentControllerProxy* NODELETE get(UserContentControllerIdentifier);
+    NODELETE static WebUserContentControllerProxy* get(UserContentControllerIdentifier);
 
     UserContentControllerParameters parametersForProcess(WebProcessProxy&) const;
 
     IPC::TransferString cachedTransferString(const String&) const;
     void resetTransferStringCache();
 
-    API::Array& userScripts() { return m_userScripts.get(); }
+    API::Array& userScripts() LIFETIME_BOUND { return m_userScripts.get(); }
     void addUserScript(API::UserScript&, InjectUserScriptImmediately);
     void removeUserScript(API::UserScript&);
+    void removeUserScripts(const Vector<Ref<API::UserScript>>&);
     void removeAllUserScripts(API::ContentWorld&);
 #if ENABLE(WK_WEB_EXTENSIONS)
     void removeAllUserScripts(RemoveWebExtensions = RemoveWebExtensions::No);
 #else
     void removeAllUserScripts();
 #endif
-    WebCoreUserScriptData dataFromUserScript(const WebCore::UserScript&) const;
+    WebCoreUserScriptData dataFromUserScript(const API::UserScript&, WebProcessProxy&) const;
 
-    API::Array& userStyleSheets() { return m_userStyleSheets.get(); }
+    API::Array& userStyleSheets() LIFETIME_BOUND { return m_userStyleSheets.get(); }
     void addUserStyleSheet(API::UserStyleSheet&);
     void removeUserStyleSheet(API::UserStyleSheet&);
+    void removeUserStyleSheets(const Vector<Ref<API::UserStyleSheet>>&);
     void removeAllUserStyleSheets(API::ContentWorld&);
 #if ENABLE(WK_WEB_EXTENSIONS)
     void removeAllUserStyleSheets(RemoveWebExtensions = RemoveWebExtensions::No);
 #else
     void removeAllUserStyleSheets();
 #endif
-    WebCoreUserStyleSheetData dataFromUserStyleSheet(const WebCore::UserStyleSheet&) const;
+    WebCoreUserStyleSheetData dataFromUserStyleSheet(const API::UserStyleSheet&, WebProcessProxy&) const;
 
     void addJSBuffer(Ref<WebCore::SharedMemory>&&, API::ContentWorld&, const String&);
     void removeJSBuffer(API::ContentWorld&, const String&);
@@ -144,7 +146,7 @@ public:
 
     bool operator==(const WebUserContentControllerProxy& other) const { return (this == &other); }
 
-    void didPostMessage(WebPageProxy&, FrameInfoData&&, ScriptMessageHandlerIdentifier, JavaScriptEvaluationResult&&, CompletionHandler<void(Expected<JavaScriptEvaluationResult, String>&&)>&&) const;
+    void didPostMessage(WebPageProxy&, FrameInfoData&&, ScriptMessageHandlerIdentifier, JavaScriptEvaluationResult&&, CompletionHandler<void(std::expected<JavaScriptEvaluationResult, String>&&)>&&) const;
 
 private:
     mutable WeakHashSet<WebProcessProxy> m_processes;

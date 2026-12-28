@@ -26,7 +26,6 @@
 #pragma once
 
 #include "MessageReceiver.h"
-#include "WebGeolocationPosition.h"
 #include "WebProcessSupplement.h"
 #include <WebCore/RegistrableDomain.h>
 #include <wtf/CheckedRef.h>
@@ -76,8 +75,8 @@ private:
         WeakHashSet<WebPage> pageSet;
         WeakHashSet<WebPage> highAccuracyPageSet;
     };
-    bool NODELETE isUpdating(const PageSets&) const;
-    bool NODELETE isHighAccuracyEnabled(const PageSets&) const;
+    NODELETE bool isUpdating(const PageSets&) const;
+    NODELETE bool isHighAccuracyEnabled(const PageSets&) const;
 
     const CheckedRef<WebProcess> m_process;
     HashMap<WebCore::RegistrableDomain, PageSets> m_pageSets;

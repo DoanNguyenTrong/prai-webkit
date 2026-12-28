@@ -25,12 +25,15 @@
 
 import Foundation
 
+@available(anyAppleOSAndDownlevels 26.0, *)
+@_spi_available(watchOSAndOpenSource 27.3, *)
+@_spi_available(tvOSAndOpenSource 27.3, *)
 extension WebPage {
     /// A configuration type that specifies the preferences and behaviors of a webpage.
     @MainActor
     @available(anyAppleOSAndDownlevels 26.0, *)
-    @available(watchOS, unavailable)
-    @available(tvOS, unavailable)
+    @_spi_available(watchOSAndOpenSource 27.3, *)
+    @_spi_available(tvOSAndOpenSource 27.3, *)
     public struct Configuration {
         /// Creates a new configuration value.
         public init() {
@@ -100,7 +103,7 @@ extension WebPage {
 
         private var backingAllowsImmersiveEnvironments = false
 
-        /// Indicates whether website immersive environments are allowed.
+        /// A Boolean value that indicates whether website immersive environments are allowed.
         ///
         /// Set this property to `true` to enable support for website immersive environments.
         /// If `false`, requests to present immersive environments are ignored.
@@ -135,7 +138,6 @@ extension WebPage {
             set { backingShowsSystemScreenTimeBlockingView = newValue }
         }
 
-        #if os(iOS)
         /// The types of data detectors to apply to the webpage's content.
         ///
         /// Data detectors add interactivity to web content by creating links for specially formatted text.
@@ -143,8 +145,18 @@ extension WebPage {
         /// become a link to the Apple website.
         ///
         /// The default value of this property is an empty OptionSet.
-        public var dataDetectorTypes: WKDataDetectorTypes = []
+        @available(WK_MAC_TBA, *)
+        public var dataDetectorTypes: WKDataDetectorTypes {
+            get { WKDataDetectorTypes(rawValue: backingDataDetectorTypes) }
+            set { backingDataDetectorTypes = newValue.rawValue }
+        }
 
+        // FIXME: `WKDataDetectorTypes` is only available on macOS starting with a release that might be
+        // newer than the deployment target, and a stored property can't be marked `@available`.
+        // We can switch this to `WKDataDetectorTypes` once we no longer deploy to those earlier releases.
+        private var backingDataDetectorTypes: UInt = 0
+
+        #if WTF_PLATFORM_IOS_FAMILY
         /// Determines whether a webpage allows scaling of the webpage.
         ///
         /// When set to `true`, this property overrides the user-scalable HTML property in a webpage, and lets
@@ -157,18 +169,69 @@ extension WebPage {
         public var mediaPlaybackBehavior: MediaPlaybackBehavior = .automatic
         #endif
 
-        #if os(macOS)
+        #if WTF_PLATFORM_MAC
         /// The directionality of user interface elements.
         ///
         /// The default value of this property is `.content`.
         public var userInterfaceDirectionPolicy: WKUserInterfaceDirectionPolicy = .content
         #endif
 
+        private(set) var didEnableSiteIsolation = false
+
+        /// Enables site isolation for webpages created with this configuration.
+        ///
+        /// When site isolation is enabled, frames from different sites are loaded in web content processes
+        /// separate from the main frame.
+        /// Once enabled, site isolation cannot be disabled for this configuration.
+        @available(TBA, *)
+        @_spi_available(watchOSAndOpenSourceTBA, *)
+        @_spi_available(tvOSAndOpenSourceTBA, *)
+        public mutating func enableSiteIsolation() {
+            didEnableSiteIsolation = true
+        }
+
+        /// A Boolean value indicating whether site isolation is enabled for webpages created with this configuration.
+        ///
+        /// If the value is `false`, use ``enableSiteIsolation()`` to enable site isolation.
+        @available(TBA, *)
+        @_spi_available(watchOSAndOpenSourceTBA, *)
+        @_spi_available(tvOSAndOpenSourceTBA, *)
+        public var isSiteIsolationEnabled: Bool {
+            didEnableSiteIsolation || WKWebViewConfiguration().isSiteIsolationEnabled
+        }
+
+        private var backingAttachmentElementEnabled = false
+
+        /// Determines if the non-standard `<attachment>` element may be used in web content.
+        @_spi(Experimental)
+        @available(watchOS, unavailable)
+        @available(tvOS, unavailable)
+        public var attachmentElementEnabled: Bool {
+            get { backingAttachmentElementEnabled }
+            set { backingAttachmentElementEnabled = newValue }
+        }
+
+        private var backingImageControlsEnabled = false
+
+        /// Indicates if the service controls UI appears in web content over images.
+        @_spi(Experimental)
+        @available(iOS, unavailable)
+        @available(visionOS, unavailable)
+        @available(watchOS, unavailable)
+        @available(tvOS, unavailable)
+        public var imageControlsEnabled: Bool {
+            get { backingImageControlsEnabled }
+            set { backingImageControlsEnabled = newValue }
+        }
+
         /// The process pool to use for the page, used for testing.
+        #if hasAttribute(diagnose)
+        @diagnose(DeprecatedDeclaration, as: ignored, reason: "Intentionally exposes processPool SPI for testing")
+        #endif
         @_spi(Testing)
         public var processPool: WKProcessPool? = nil
 
-        #if os(macOS)
+        #if WTF_PLATFORM_MAC
         /// If `false`, the editor state is always forced to update.
         @_spi(Testing)
         public var requiresUserActionForEditingControlsManager: Bool = false
@@ -177,14 +240,21 @@ extension WebPage {
         /// Indicates whether the page is controlled by automation, used for testing.
         @_spi(Testing)
         public var isControlledByAutomation: Bool = false
+
+        /// Indicates whether background text extraction is enabled, used for testing.
+        @_spi(Testing)
+        public var backgroundTextExtractionEnabled: Bool = false
     }
 }
 
+@available(anyAppleOSAndDownlevels 26.0, *)
+@_spi_available(watchOSAndOpenSource 27.3, *)
+@_spi_available(tvOSAndOpenSource 27.3, *)
 extension WebPage {
     /// A type that describes the authorization permissions policy for the device's sensors a web resource may access.
     @available(anyAppleOSAndDownlevels 26.0, *)
-    @available(watchOS, unavailable)
-    @available(tvOS, unavailable)
+    @_spi_available(watchOSAndOpenSource 27.3, *)
+    @_spi_available(tvOSAndOpenSource 27.3, *)
     public struct DeviceSensorAuthorization {
         /// The kind of sensor permission a web resource may request to access.
         public enum Permission: Hashable, Sendable {
@@ -195,13 +265,14 @@ extension WebPage {
             case mediaCapture(WKMediaCaptureType)
         }
 
-        let decisionHandler: (Permission, WebPage.FrameInfo, WKSecurityOrigin) async -> WKPermissionDecision
+        let decisionHandler: @concurrent (Permission, WebPage.FrameInfo, WKSecurityOrigin) async -> WKPermissionDecision
 
         /// Creates a new `DeviceSensorAuthorization` using the specified policy.
         ///
         /// - Parameter decisionHandler: A closure which decides the permission decision for an authorization request,
         /// which may be based on the kind of permission, the webpage frame information, or the security origin.
-        public init(decisionHandler: @escaping (Permission, WebPage.FrameInfo, WKSecurityOrigin) async -> WKPermissionDecision) {
+        public init(decisionHandler: @escaping @concurrent (Permission, WebPage.FrameInfo, WKSecurityOrigin) async -> WKPermissionDecision)
+        {
             self.decisionHandler = decisionHandler
         }
 
@@ -212,11 +283,14 @@ extension WebPage {
     }
 }
 
+@available(anyAppleOSAndDownlevels 26.0, *)
+@_spi_available(watchOSAndOpenSource 27.3, *)
+@_spi_available(tvOSAndOpenSource 27.3, *)
 extension WebPage.Configuration {
     /// The behavior used when playing HTML video within a page.
     @available(anyAppleOSAndDownlevels 26.0, *)
-    @available(watchOS, unavailable)
-    @available(tvOS, unavailable)
+    @_spi_available(watchOSAndOpenSource 27.3, *)
+    @_spi_available(tvOSAndOpenSource 27.3, *)
     @available(macOS, unavailable)
     public enum MediaPlaybackBehavior: Sendable {
         /// Use the default system value, which is `alwaysFullscreen` for iPhone and `allowsInlinePlayback` for iPad.

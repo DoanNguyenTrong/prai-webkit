@@ -46,12 +46,13 @@ template<typename> class ExceptionOr;
 
 class WebTransportDatagramDuplexStream : public RefCounted<WebTransportDatagramDuplexStream> {
 public:
-    static Ref<WebTransportDatagramDuplexStream> create(Ref<ReadableStream>&&);
+    NODELETE static Ref<WebTransportDatagramDuplexStream> create(Ref<ReadableStream>&&);
     ~WebTransportDatagramDuplexStream();
 
-    ReadableStream& readable() { return m_readable; }
+    ReadableStream& readable() LIFETIME_BOUND { return m_readable; }
     ExceptionOr<Ref<WebTransportDatagramsWritable>> createWritable(ScriptExecutionContext&, WebTransportSendOptions&&);
-    unsigned maxDatagramSize() const { return std::numeric_limits<uint16_t>::max(); }
+    unsigned maxDatagramSize() const { return m_maxDatagramSize; }
+    void setMaxDatagramSize(uint32_t maxDatagramSize) { m_maxDatagramSize = maxDatagramSize; }
     std::optional<double> incomingMaxAge() const { return m_incomingMaxAge; }
     std::optional<double> outgoingMaxAge() const { return m_outgoingMaxAge; }
     uint32_t incomingMaxBufferedDatagrams() const { return m_incomingMaxBufferedDatagrams; }
@@ -61,7 +62,7 @@ public:
     void setIncomingMaxBufferedDatagrams(uint32_t);
     void setOutgoingMaxBufferedDatagrams(uint32_t);
 
-    void attachTo(WebTransport&);
+    NODELETE void attachTo(WebTransport&);
 
 private:
     WebTransportDatagramDuplexStream(Ref<ReadableStream>&&);
@@ -69,8 +70,9 @@ private:
     RefPtr<WebTransportSession> session();
 
     const Ref<ReadableStream> m_readable;
-    uint32_t m_incomingMaxBufferedDatagrams { std::numeric_limits<uint32_t>::max() };
-    uint32_t m_outgoingMaxBufferedDatagrams { std::numeric_limits<uint32_t>::max() };
+    uint32_t m_maxDatagramSize { 1024 };
+    uint32_t m_incomingMaxBufferedDatagrams { 1 };
+    uint32_t m_outgoingMaxBufferedDatagrams { 1 };
     std::optional<double> m_incomingMaxAge;
     std::optional<double> m_outgoingMaxAge;
     ThreadSafeWeakPtr<WebTransport> m_transport;

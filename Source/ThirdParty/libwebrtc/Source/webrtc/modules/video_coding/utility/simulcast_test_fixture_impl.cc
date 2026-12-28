@@ -18,7 +18,6 @@
 #include <optional>
 #include <vector>
 
-#include "api/environment/environment_factory.h"
 #include "api/scoped_refptr.h"
 #include "api/test/mock_video_decoder.h"
 #include "api/test/mock_video_encoder.h"
@@ -41,6 +40,7 @@
 #include "modules/video_coding/include/video_coding_defines.h"
 #include "modules/video_coding/utility/simulcast_rate_allocator.h"
 #include "rtc_base/checks.h"
+#include "test/create_test_environment.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
 
@@ -69,8 +69,7 @@ const int kScaleResolutionDownBy[kNumberOfSimulcastStreams] = {4, 2, 1};
 const int kDefaultTemporalLayerProfile[3] = {3, 3, 3};
 const int kNoTemporalLayerProfile[3] = {0, 0, 0};
 
-const VideoEncoder::Capabilities kCapabilities(false);
-const VideoEncoder::Settings kSettings(kCapabilities, 1, 1200);
+constexpr VideoEncoder::Settings kSettings(1, 1200);
 
 template <typename T>
 void SetExpectedValues3(T value0, T value1, T value2, T* expected_values) {
@@ -292,7 +291,7 @@ SimulcastTestFixtureImpl::SimulcastTestFixtureImpl(
     std::unique_ptr<VideoEncoderFactory> encoder_factory,
     std::unique_ptr<VideoDecoderFactory> decoder_factory,
     SdpVideoFormat video_format)
-    : env_(CreateEnvironment()),
+    : env_(CreateTestEnvironment()),
       codec_type_(PayloadStringToCodecType(video_format.name)) {
   encoder_ = encoder_factory->Create(env_, video_format);
   decoder_ = decoder_factory->Create(env_, video_format);

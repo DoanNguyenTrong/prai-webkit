@@ -28,7 +28,7 @@
 #include "IDLTypes.h"
 #include <JavaScriptCore/JSString.h>
 
-namespace WebCore { namespace DOMJIT {
+namespace WebCore::DOMJIT {
 
 template<typename IDLType>
 struct DirectConverter;
@@ -37,7 +37,7 @@ template<>
 struct DirectConverter<IDLDOMString> {
     static String directConvert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSString* string)
     {
-        return string->value(&lexicalGlobalObject);
+        return String { string->value(&lexicalGlobalObject)->get() };
     }
 };
 
@@ -57,4 +57,4 @@ struct DirectConverter<IDLRequiresExistingAtomStringAdaptor<IDLDOMString>> {
     }
 };
 
-} }
+}

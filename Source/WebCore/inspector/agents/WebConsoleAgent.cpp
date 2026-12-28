@@ -40,6 +40,7 @@
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/ScriptArguments.h>
 #include <WebCore/HTTPStatusCodes.h>
+#include <wtf/Borrow.h>
 #include <wtf/CheckedRef.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
@@ -67,7 +68,7 @@ WebConsoleAgent::WebConsoleAgent(WebAgentContext& context)
 void WebConsoleAgent::frameWindowDiscarded(LocalDOMWindow& window)
 {
     if (RefPtr document = window.document()) {
-        for (auto& message : m_consoleMessages) {
+        for (auto& message : borrow(m_consoleMessages)) {
             if (executionContext(message->globalObject()) == document.get())
                 message->clear();
         }
@@ -75,15 +76,17 @@ void WebConsoleAgent::frameWindowDiscarded(LocalDOMWindow& window)
     downcast<WebInjectedScriptManager>(m_injectedScriptManager).discardInjectedScriptsFor(window);
 }
 
-void WebConsoleAgent::didReceiveResponse(ResourceLoaderIdentifier requestIdentifier, const ResourceResponse& response)
+void WebConsoleAgent::didReceiveResponse(const String& networkRequestId, const ResourceResponse& response)
 {
     if (response.httpStatusCode() >= httpStatus400BadRequest) {
-        auto message = makeString("Failed to load resource: the server responded with a status of "_s, response.httpStatusCode(), " ("_s, ScriptArguments::truncateStringForConsoleMessage(response.httpStatusText()), ')');
-        addMessageToConsole(makeUnique<ConsoleMessage>(MessageSource::Network, MessageType::Log, MessageLevel::Error, message, response.url().string(), 0, 0, nullptr, requestIdentifier.toUInt64()));
+        auto message = makeString("Failed to load resource: the server responded with a status of "_s, response.httpStatusCode(), " ("_s, ScriptArguments::truncateStringForConsoleMessage(response.httpStatusText().impl()), ')');
+        auto consoleMessage = makeUnique<ConsoleMessage>(MessageSource::Network, MessageType::Log, MessageLevel::Error, message.releaseImpl(), response.url().string(), 0, 0);
+        consoleMessage->setNetworkRequestId(networkRequestId.impl());
+        addMessageToConsole(WTF::move(consoleMessage));
     }
 }
 
-void WebConsoleAgent::didFailLoading(ResourceLoaderIdentifier requestIdentifier, const ResourceError& error)
+void WebConsoleAgent::didFailLoading(const String& networkRequestId, const ResourceError& error)
 {
     if (error.domain() == InspectorNetworkAgent::errorDomain())
         return;
@@ -99,7 +102,9 @@ void WebConsoleAgent::didFailLoading(ResourceLoaderIdentifier requestIdentifier,
     else
         level = MessageLevel::Info;
 
-    addMessageToConsole(makeUnique<ConsoleMessage>(MessageSource::Network, MessageType::Log, level, WTF::move(message), error.failingURL().string(), 0, 0, nullptr, requestIdentifier.toUInt64()));
+    auto consoleMessage = makeUnique<ConsoleMessage>(MessageSource::Network, MessageType::Log, level, message.releaseImpl(), error.failingURL().string(), 0, 0);
+    consoleMessage->setNetworkRequestId(networkRequestId.impl());
+    addMessageToConsole(WTF::move(consoleMessage));
 }
 
 } // namespace WebCore

@@ -33,11 +33,10 @@
 #include "HTTPParsers.h"
 #include "ScriptExecutionContext.h"
 #include <JavaScriptCore/ConsoleTypes.h>
+#include <wtf/Borrow.h>
 #include <wtf/text/MakeString.h>
 
-namespace WebCore {
-
-namespace DOMCacheEngine {
+namespace WebCore::DOMCacheEngine {
 
 Exception convertToException(Error error)
 {
@@ -65,7 +64,7 @@ Exception convertToExceptionAndLog(ScriptExecutionContext* context, Error error)
 {
     auto exception = convertToException(error);
     if (context)
-        context->addConsoleMessage(MessageSource::JS, MessageLevel::Error, makeString("Cache API operation failed: "_s, exception.message()));
+        context->addConsoleMessage(MessageSource::Storage, MessageLevel::Error, makeString("Cache API operation failed: "_s, exception.message()));
     return exception;
 }
 
@@ -73,13 +72,13 @@ static inline bool matchURLs(const ResourceRequest& request, const URL& cachedUR
 {
     ASSERT(options.ignoreMethod || request.httpMethod() == "GET"_s);
 
+    if (!options.ignoreSearch)
+        return equalIgnoringFragmentIdentifier(request.url(), cachedURL);
+
     URL requestURL = request.url();
     URL cachedRequestURL = cachedURL;
-
-    if (options.ignoreSearch) {
-        requestURL.setQuery({ });
-        cachedRequestURL.setQuery({ });
-    }
+    requestURL.setQuery({ });
+    cachedRequestURL.setQuery({ });
     return equalIgnoringFragmentIdentifier(requestURL, cachedRequestURL);
 }
 
@@ -121,7 +120,7 @@ bool queryCacheMatch(const ResourceRequest& request, const URL& url, bool hasVar
     if (hasVaryStar)
         return false;
 
-    for (const auto& pair : varyHeaders) {
+    for (const auto& pair : borrow(varyHeaders)) {
         if (pair.value != request.httpHeaderField(pair.key))
             return false;
     }
@@ -162,8 +161,8 @@ CrossThreadRecord toCrossThreadRecord(Record&& record)
         record.updateResponseCounter,
         record.requestHeadersGuard,
         WTF::move(record.request).isolatedCopy(),
-        WTF::move(record.options).isolatedCopy(),
-        WTF::move(record.referrer).isolatedCopy(),
+        WTF::move(record.options),
+        WTF::move(record.referrer),
         record.responseHeadersGuard,
         record.response.crossThreadData(),
         isolatedResponseBody(record.responseBody),
@@ -194,8 +193,8 @@ CrossThreadRecord CrossThreadRecord::isolatedCopy() &&
         updateResponseCounter,
         requestHeadersGuard,
         WTF::move(request).isolatedCopy(),
-        WTF::move(options).isolatedCopy(),
-        WTF::move(referrer).isolatedCopy(),
+        WTF::move(options),
+        WTF::move(referrer),
         responseHeadersGuard,
         WTF::move(response).isolatedCopy(),
         isolatedResponseBody(responseBody),
@@ -203,7 +202,4 @@ CrossThreadRecord CrossThreadRecord::isolatedCopy() &&
     };
 }
 
-} // namespace DOMCacheEngine
-
-} // namespace WebCore
-
+} // namespace WebCore::DOMCacheEngine

@@ -40,24 +40,19 @@
 
 #if ENABLE(WEBASSEMBLY)
 
-namespace JSC { namespace Wasm {
+namespace JSC::Wasm {
 
-StreamingCompiler::StreamingCompiler(VM& vm, CompilerMode compilerMode, JSGlobalObject* globalObject, JSPromise* promise, JSObject* importObject, std::optional<WebAssemblyCompileOptions>&& compileOptions, const SourceCode& source, String wasmSourceURL)
+StreamingCompiler::StreamingCompiler(VM& vm, CompilerMode compilerMode, JSGlobalObject* globalObject, JSPromise* promise, JSObject* importObject, std::optional<WebAssemblyCompileOptions>&& compileOptions, const SourceCode& source, RefPtr<StringImpl>&& wasmSourceURL, uint64_t requestIdentifier)
     : m_vm(vm)
     , m_compilerMode(compilerMode)
+    , m_validationMode(WebAssemblyCompileOptions::validationMode(compileOptions))
     , m_compileOptions(WTF::move(compileOptions))
     , m_info(Wasm::ModuleInformation::create())
     , m_parser(m_info.get(), *this)
     , m_source(source)
 {
-#if ENABLE(WEBASSEMBLY_DEBUGGER)
-    if (Options::enableWasmDebugger()) [[unlikely]] {
-        if (!wasmSourceURL.isEmpty())
-            m_info->debugInfo->sourceURL = WTF::move(wasmSourceURL);
-    }
-#else
-    UNUSED_PARAM(wasmSourceURL);
-#endif
+    m_info->sourceURL = WTF::move(wasmSourceURL);
+    m_info->requestIdentifier = requestIdentifier;
     Vector<JSCell*> dependencies;
     dependencies.append(globalObject);
     if (importObject)
@@ -74,44 +69,49 @@ StreamingCompiler::StreamingCompiler(VM& vm, CompilerMode compilerMode, JSGlobal
 
 StreamingCompiler::~StreamingCompiler()
 {
-    m_vm.deferredWorkTimer->scheduleWorkSoonIfActive(m_ticket, [](DeferredWorkTimer::Ticket&) { });
+    protect(m_vm.deferredWorkTimer)->scheduleWorkSoonIfActive(m_ticket, [](DeferredWorkTimer::Ticket&) { });
     m_ticket = nullptr;
 }
 
-Ref<StreamingCompiler> StreamingCompiler::create(VM& vm, CompilerMode compilerMode, JSGlobalObject* globalObject, JSPromise* promise, JSObject* importObject, std::optional<WebAssemblyCompileOptions>&& compileOptions, const SourceCode& source, String wasmSourceURL)
+Ref<StreamingCompiler> StreamingCompiler::create(VM& vm, CompilerMode compilerMode, JSGlobalObject* globalObject, JSPromise* promise, JSObject* importObject, std::optional<WebAssemblyCompileOptions>&& compileOptions, const SourceCode& source, RefPtr<StringImpl>&& wasmSourceURL, uint64_t requestIdentifier)
 {
-    return adoptRef(*new StreamingCompiler(vm, compilerMode, globalObject, promise, importObject, WTF::move(compileOptions), source, WTF::move(wasmSourceURL)));
+    return adoptRef(*new StreamingCompiler(vm, compilerMode, globalObject, promise, importObject, WTF::move(compileOptions), source, WTF::move(wasmSourceURL), requestIdentifier));
 }
 
 bool StreamingCompiler::didReceiveFunctionData(FunctionCodeIndex functionIndex, const Wasm::FunctionData&)
 {
     if (!m_plan) {
-        m_plan = adoptRef(*new IPIntPlan(m_vm, m_info.copyRef(), m_compilerMode, Plan::dontFinalize()));
+        m_plan = adoptRef(*new IPIntPlan(m_vm, m_info.copyRef(), m_compilerMode, m_validationMode, Plan::dontFinalize()));
 
-        // Plan already failed in preparation. We do not start threaded compilation.
-        // Keep Plan failed, and "finalize" will reject promise with that failure.
         if (!m_plan->failed()) {
             m_remainingCompilationRequests = m_info->functions.size();
-            m_threadedCompilationStarted = true;
+            m_compilationStarted = true;
         }
     }
 
-    if (m_threadedCompilationStarted) {
-        Ref<Plan> plan = adoptRef(*new StreamingPlan(m_vm, m_info.copyRef(), *m_plan, functionIndex, createSharedTask<Plan::CallbackType>([compiler = Ref { *this }](Plan& plan) {
-            compiler->didCompileFunction(static_cast<StreamingPlan&>(plan));
-        })));
-        ensureWorklist().enqueue(WTF::move(plan));
+    if (!m_compilationStarted)
+        return true;
+
+    if (m_plan->prefersSynchronousExecution()) {
+        m_plan->compileFunction(functionIndex);
+        Locker locker { m_lock };
+        didCompileFunction();
+        return true;
     }
 
+    Ref<Plan> plan = adoptRef(*new StreamingPlan(m_vm, m_info.copyRef(), *m_plan, functionIndex, createSharedTask<Plan::CallbackType>([compiler = Ref { *this }](Plan& plan) {
+        Locker locker { compiler->m_lock };
+        if (plan.failed())
+            compiler->m_plan->didFailInStreaming(plan.errorMessage());
+        compiler->didCompileFunction();
+    })));
+    ensureWorklist().enqueue(WTF::move(plan));
     return true;
 }
 
-void StreamingCompiler::didCompileFunction(StreamingPlan& plan)
+void StreamingCompiler::didCompileFunction()
 {
-    Locker locker { m_lock };
-    ASSERT(m_threadedCompilationStarted);
-    if (plan.failed())
-        m_plan->didFailInStreaming(plan.errorMessage());
+    ASSERT(m_compilationStarted);
     m_remainingCompilationRequests--;
     if (!m_remainingCompilationRequests)
         m_plan->didCompileFunctionInStreaming();
@@ -124,7 +124,7 @@ void StreamingCompiler::didFinishParsing()
         // Reaching here means that this WebAssembly module has no functions.
         ASSERT(!m_info->functions.size());
         ASSERT(!m_remainingCompilationRequests);
-        m_plan = adoptRef(*new IPIntPlan(m_vm, m_info.copyRef(), m_compilerMode, Plan::dontFinalize()));
+        m_plan = adoptRef(*new IPIntPlan(m_vm, m_info.copyRef(), m_compilerMode, m_validationMode, Plan::dontFinalize()));
         // If plan is already failed in preparation, we will reject promise with plan's failure soon in finalize.
     }
 }
@@ -146,14 +146,14 @@ void StreamingCompiler::didComplete()
     auto makeValidationResult = [](EntryPlan& plan) -> Module::ValidationResult {
         ASSERT(!plan.hasWork());
         if (plan.failed())
-            return std::unexpected<String>(plan.errorMessage());
+            return std::unexpected<RefPtr<StringImpl>>(plan.errorMessage());
         return JSC::Wasm::Module::ValidationResult(Module::create(static_cast<IPIntPlan&>(plan)));
     };
 
     auto result = makeValidationResult(*m_plan);
     switch (m_compilerMode) {
     case CompilerMode::Validation: {
-        m_vm.deferredWorkTimer->scheduleWorkSoonIfActive(m_ticket, [result = WTF::move(result), compileOptions = WTF::move(m_compileOptions)](DeferredWorkTimer::Ticket& ticket) mutable {
+        protect(m_vm.deferredWorkTimer)->scheduleWorkSoonIfActive(m_ticket, [result = WTF::move(result), compileOptions = WTF::move(m_compileOptions)](DeferredWorkTimer::Ticket& ticket) mutable {
             JSPromise* promise = uncheckedDowncast<JSPromise>(ticket.target());
             JSGlobalObject* globalObject = uncheckedDowncast<JSGlobalObject>(ticket.dependencies()[0]);
             VM& vm = globalObject->vm();
@@ -186,7 +186,7 @@ void StreamingCompiler::didComplete()
 
     case CompilerMode::FullCompile: {
         RefPtr<SourceProvider> provider = m_source.provider();
-        m_vm.deferredWorkTimer->scheduleWorkSoonIfActive(m_ticket, [result = WTF::move(result), provider = WTF::move(provider), compileOptions = WTF::move(m_compileOptions)](DeferredWorkTimer::Ticket& ticket) mutable {
+        protect(m_vm.deferredWorkTimer)->scheduleWorkSoonIfActive(m_ticket, [result = WTF::move(result), provider = WTF::move(provider), compileOptions = WTF::move(m_compileOptions)](DeferredWorkTimer::Ticket& ticket) mutable {
             JSPromise* promise = uncheckedDowncast<JSPromise>(ticket.target());
             auto& dependencies = ticket.dependencies();
             JSGlobalObject* globalObject = uncheckedDowncast<JSGlobalObject>(dependencies[0]);
@@ -256,7 +256,7 @@ void StreamingCompiler::fail(JSGlobalObject*, JSValue error)
     // make sure it is reachable from the stack before we remove it from the
     // pending work list.
     WTF::compilerFence();
-    m_vm.deferredWorkTimer->cancelPendingWork(*ticket);
+    protect(m_vm.deferredWorkTimer)->cancelPendingWork(*ticket);
     promise->reject(m_vm, error);
 }
 
@@ -272,7 +272,7 @@ void StreamingCompiler::cancel()
     auto ticket = takeTicketIfActive();
     if (!ticket)
         return;
-    m_vm.deferredWorkTimer->cancelPendingWork(*ticket);
+    protect(m_vm.deferredWorkTimer)->cancelPendingWork(*ticket);
 }
 
 RefPtr<DeferredWorkTimer::Ticket> StreamingCompiler::takeTicketIfActive()
@@ -292,7 +292,6 @@ JSGlobalObject* StreamingCompiler::globalObjectIfActive()
     return uncheckedDowncast<JSGlobalObject>(ticket->dependencies()[0]);
 }
 
-
-} } // namespace JSC::Wasm
+} // namespace JSC::Wasm
 
 #endif // ENABLE(WEBASSEMBLY)

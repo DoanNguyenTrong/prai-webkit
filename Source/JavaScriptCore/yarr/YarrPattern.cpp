@@ -35,13 +35,14 @@
 #include <limits>
 #include <wtf/BitSet.h>
 #include <wtf/DataLog.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/StackCheck.h>
 #include <wtf/TriState.h>
 #include <wtf/Vector.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-namespace JSC { namespace Yarr {
+namespace JSC::Yarr {
 
 #include "RegExpJitTables.h"
 
@@ -53,8 +54,6 @@ public:
         , m_mayContainStrings(false)
         , m_invertedStrings(false)
         , m_compileMode(compileMode)
-        , m_characterWidths(CharacterClassWidths::Unknown)
-        , m_canonicalMode(compileMode == CompileMode::Legacy ? CanonicalMode::UCS2 : CanonicalMode::Unicode)
     {
     }
     
@@ -69,10 +68,9 @@ public:
         m_anyCharacter = false;
         m_mayContainStrings = false;
         m_invertedStrings = false;
-        m_characterWidths = CharacterClassWidths::Unknown;
     }
 
-    void NODELETE combiningSetOp(CharacterClassSetOp setOp)
+    NODELETE void combiningSetOp(CharacterClassSetOp setOp)
     {
         ASSERT(m_setOp == CharacterClassSetOp::Default || m_setOp == setOp);
         m_setOp = setOp;
@@ -154,6 +152,16 @@ public:
             m_invertedStrings = true;
         }
 
+        if (!isUnionSetOp()) {
+            // FIXME: Flipping the pending op (intersect with complement == subtract, and vice versa)
+            // would avoid materializing the complement, but m_strings still needs the original op.
+            CharacterClass inverted;
+            addSortedInverted(0, 0xff, other->m_matches8, other->m_ranges8, inverted.m_matches8, inverted.m_ranges8);
+            addSortedInverted(0x100, UCHAR_MAX_VALUE, other->m_matches32, other->m_ranges32, inverted.m_matches32, inverted.m_ranges32);
+            append(&inverted);
+            return;
+        }
+
         addSortedInverted(0, 0xff, other->m_matches8, other->m_ranges8, m_matches8, m_ranges8);
         addSortedInverted(0x100, UCHAR_MAX_VALUE, other->m_matches32, other->m_ranges32, m_matches32, m_ranges32);
     }
@@ -168,18 +176,29 @@ public:
             return;
         }
 
-        if (m_canonicalMode == CanonicalMode::UCS2 && isASCII(ch)) {
-            // Handle ASCII cases.
-            if (isASCIIAlpha(ch)) {
-                addSorted(m_matches8, toASCIIUpper(ch));
-                addSorted(m_matches8, toASCIILower(ch));
-            } else
-                addSorted(m_matches8, ch);
+        if (m_compileMode == CompileMode::Legacy) {
+            if (isASCII(ch)) {
+                // Handle ASCII cases.
+                if (isASCIIAlpha(ch)) {
+                    addSorted(m_matches8, toASCIIUpper(ch));
+                    addSorted(m_matches8, toASCIILower(ch));
+                } else
+                    addSorted(m_matches8, ch);
+                return;
+            }
+
+            ASSERT(U_IS_BMP(ch));
+            char16_t ucs2Ch = static_cast<char16_t>(ch);
+            const CanonicalizationRange* info = ucs2CanonicalRangeInfoFor(ucs2Ch);
+            if (info->type == CanonicalizeUnique)
+                addSorted(ucs2Ch);
+            else
+                putUCS2IgnoreCase(ucs2Ch, info);
             return;
         }
 
         // Add multiple matches, if necessary.
-        const CanonicalizationRange* info = canonicalRangeInfoFor(ch, m_canonicalMode);
+        const CanonicalizationRange* info = unicodeCanonicalRangeInfoFor(ch);
         if (info->type == CanonicalizeUnique)
             addSorted(ch);
         else
@@ -188,6 +207,8 @@ public:
 
     void putCharNonUnion(char32_t ch)
     {
+        ASSERT(m_compileMode == CompileMode::UnicodeSets);
+
         Vector<char32_t> matches8;
         Vector<char32_t> matches32;
         Vector<CharacterRange> emptyRanges;
@@ -212,24 +233,13 @@ public:
             return;
         }
 
-        if (m_canonicalMode == CanonicalMode::UCS2 && isASCII(ch)) {
-            // Handle ASCII cases.
-            if (isASCIIAlpha(ch)) {
-                addChar(toASCIIUpper(ch));
-                addChar(toASCIILower(ch));
-            } else
-                addChar(ch);
-            performOp();
-            return;
-        }
-
         // Add multiple matches, if necessary.
-        const CanonicalizationRange* info = canonicalRangeInfoFor(ch, m_canonicalMode);
+        const CanonicalizationRange* info = unicodeCanonicalRangeInfoFor(ch);
         if (info->type == CanonicalizeUnique)
             addChar(ch);
         else {
             if (info->type == CanonicalizeSet) {
-                for (auto* set = canonicalCharacterSetInfo(info->value, m_canonicalMode); (ch = *set); ++set)
+                for (auto* set = unicodeCanonicalCharacterSetInfo(info->value); (ch = *set); ++set)
                     addChar(ch);
             } else {
                 char32_t canonicalChar = getCanonicalPair(info, ch);
@@ -241,95 +251,111 @@ public:
         performOp();
     }
 
-    void putUnicodeIgnoreCase(char32_t ch, const CanonicalizationRange* info)
+    void putUCS2IgnoreCase(char16_t ch, const CanonicalizationRange* info)
     {
+        ASSERT(m_compileMode == CompileMode::Legacy);
         ASSERT(ch >= info->begin && ch <= info->end);
         ASSERT(info->type != CanonicalizeUnique);
         if (info->type == CanonicalizeSet) {
-            for (auto* set = canonicalCharacterSetInfo(info->value, m_canonicalMode); (ch = *set); ++set)
-                addSorted(ch);
+            for (auto* set = ucs2CanonicalCharacterSetInfo(info->value); *set; ++set)
+                addSorted(*set);
         } else {
             addSorted(ch);
             addSorted(getCanonicalPair(info, ch));
         }
     }
 
-    void putRange(char32_t lo, char32_t hi)
+    void putUnicodeIgnoreCase(char32_t ch, const CanonicalizationRange* info)
     {
+        ASSERT(m_compileMode != CompileMode::Legacy);
+        ASSERT(ch >= info->begin && ch <= info->end);
+        ASSERT(info->type != CanonicalizeUnique);
+        if (info->type == CanonicalizeSet) {
+            for (auto* set = unicodeCanonicalCharacterSetInfo(info->value); *set; ++set)
+                addSorted(*set);
+        } else {
+            addSorted(ch);
+            addSorted(getCanonicalPair(info, ch));
+        }
+    }
+
+    void putUCS2Range(char16_t lo, char16_t hi)
+    {
+        ASSERT(m_compileMode == CompileMode::Legacy);
+        ASSERT(lo <= hi);
+
         // The ASCII case-folding fast path is only valid in UCS2 canonical mode. In Unicode
         // canonical mode, U+212A and U+017F canonicalize into ASCII 'k' and 's', so ASCII
         // ranges must go through the canonicalization table below.
-        if (!m_isCaseInsensitive || m_canonicalMode == CanonicalMode::UCS2) {
-            // This is ASCII-case-folding fast path. So intentionally using isASCII (not isLatin1).
-            if (isASCII(lo)) {
-                char asciiLo = lo;
-                char asciiHi = std::min<char32_t>(hi, 0x7f);
-                addSortedRange(lo, asciiHi);
+        // This is ASCII-case-folding fast path. So intentionally using isASCII (not isLatin1).
+        if (isASCII(lo)) {
+            char asciiLo = lo;
+            char asciiHi = std::min<char16_t>(hi, 0x7f);
+            addSortedRange(lo, asciiHi);
 
-                if (m_isCaseInsensitive) {
-                    if ((asciiLo <= 'Z') && (asciiHi >= 'A'))
-                        addSortedRange(std::max(asciiLo, 'A')+('a'-'A'), std::min(asciiHi, 'Z')+('a'-'A'));
-                    if ((asciiLo <= 'z') && (asciiHi >= 'a'))
-                        addSortedRange(std::max(asciiLo, 'a')+('A'-'a'), std::min(asciiHi, 'z')+('A'-'a'));
-                }
+            if (m_isCaseInsensitive) {
+                if ((asciiLo <= 'Z') && (asciiHi >= 'A'))
+                    addSortedRange(std::max(asciiLo, 'A') + ('a' - 'A'), std::min(asciiHi, 'Z') + ('a' - 'A'));
+                if ((asciiLo <= 'z') && (asciiHi >= 'a'))
+                    addSortedRange(std::max(asciiLo, 'a') + ('A' - 'a'), std::min(asciiHi, 'z') + ('A' - 'a'));
             }
-            if (isASCII(hi))
-                return;
-
-            lo = std::max<char32_t>(lo, 0x80);
         }
+        if (isASCII(hi))
+            return;
+
+        lo = std::max<char16_t>(lo, 0x80);
         addSortedRange(lo, hi);
 
         if (!m_isCaseInsensitive)
             return;
 
-        const CanonicalizationRange* info = canonicalRangeInfoFor(lo, m_canonicalMode);
-        while (true) {
-            // Handle the range [lo .. end]
-            char32_t end = std::min<char32_t>(info->end, hi);
+        addCanonicalizedRange(lo, hi, ucs2CanonicalRangeInfoFor(lo), ucs2CharacterSetInfo);
+    }
 
-            switch (info->type) {
-            case CanonicalizeUnique:
-                // Nothing to do - no canonical equivalents.
-                break;
-            case CanonicalizeSet: {
-                char16_t ch;
-                for (auto* set = canonicalCharacterSetInfo(info->value, m_canonicalMode); (ch = *set); ++set)
-                    addSorted(ch);
-                break;
-            }
-            case CanonicalizeRangeLo:
-                addSortedRange(lo + info->value, end + info->value);
-                break;
-            case CanonicalizeRangeHi:
-                addSortedRange(lo - info->value, end - info->value);
-                break;
-            case CanonicalizeAlternatingAligned:
-                // Use addSortedRange since there is likely an abutting range to combine with.
-                if (lo & 1)
-                    addSortedRange(lo - 1, lo - 1);
-                if (!(end & 1))
-                    addSortedRange(end + 1, end + 1);
-                break;
-            case CanonicalizeAlternatingUnaligned:
-                // Use addSortedRange since there is likely an abutting range to combine with.
-                if (!(lo & 1))
-                    addSortedRange(lo - 1, lo - 1);
-                if (end & 1)
-                    addSortedRange(end + 1, end + 1);
-                break;
-            }
+    void putUnicodeRange(char32_t lo, char32_t hi)
+    {
+        ASSERT(m_compileMode != CompileMode::Legacy);
+        ASSERT(lo <= hi);
+        ASSERT(hi <= UCHAR_MAX_VALUE);
 
-            if (hi == end)
-                return;
+        addSortedRange(lo, hi);
 
-            ++info;
-            lo = info->begin;
+        if (!m_isCaseInsensitive)
+            return;
+
+        addCanonicalizedRange(lo, hi, unicodeCanonicalRangeInfoFor(lo), unicodeCharacterSetInfo);
+    }
+
+    void putRange(char32_t lo, char32_t hi)
+    {
+        if (m_compileMode == CompileMode::Legacy) {
+            ASSERT(lo <= hi && U_IS_BMP(hi));
+            putUCS2Range(static_cast<char16_t>(lo), static_cast<char16_t>(hi));
+            return;
         }
+        putUnicodeRange(lo, hi);
+    }
+
+    void putUnicodeIgnoreCase(const CharacterClass* other)
+    {
+        ASSERT(m_isCaseInsensitive && m_compileMode != CompileMode::Legacy && isUnionSetOp());
+        for (auto& string : other->m_strings)
+            m_strings.append(string);
+        for (char32_t ch : other->m_matches8)
+            putChar(ch);
+        for (auto& range : other->m_ranges8)
+            putUnicodeRange(range.begin, range.end);
+        for (char32_t ch : other->m_matches32)
+            putChar(ch);
+        for (auto& range : other->m_ranges32)
+            putUnicodeRange(range.begin, range.end);
+        m_mayContainStrings |= other->hasStrings();
     }
 
     void atomClassStringDisjunction(Vector<Vector<char32_t>>& disjunctionStrings)
     {
+        ASSERT(m_compileMode == CompileMode::UnicodeSets);
+
         Vector<Vector<char32_t>> utf32Strings;
         Vector<char32_t> matches8;
         Vector<char32_t> matches32;
@@ -353,12 +379,12 @@ public:
                 }
 
                 // Add multiple matches, if necessary.
-                const CanonicalizationRange* info = canonicalRangeInfoFor(ch, m_canonicalMode);
+                const CanonicalizationRange* info = unicodeCanonicalRangeInfoFor(ch);
                 if (info->type == CanonicalizeUnique)
                     addCh(ch);
                 else {
                     if (info->type == CanonicalizeSet) {
-                        for (auto* set = canonicalCharacterSetInfo(info->value, m_canonicalMode); (ch = *set); ++set)
+                        for (auto* set = unicodeCanonicalCharacterSetInfo(info->value); (ch = *set); ++set)
                             addCh(ch);
                     } else {
                         addCh(ch);
@@ -431,12 +457,12 @@ public:
         nonLatin1OpSorted(rhsSortedMatches32, rhsRanges32);
     }
 
-    bool NODELETE hasInvertedStrings()
+    NODELETE bool hasInvertedStrings()
     {
         return m_invertedStrings;
     }
 
-    static ALWAYS_INLINE int NODELETE compareUTF32Strings(const Vector<char32_t>& a, const Vector<char32_t>& b)
+    NODELETE static ALWAYS_INLINE int compareUTF32Strings(const Vector<char32_t>& a, const Vector<char32_t>& b)
     {
         // Longer strings before shorter.
         if (a.size() > b.size())
@@ -476,17 +502,16 @@ public:
         characterClass->m_matches32.swap(m_matches32);
         characterClass->m_ranges32.swap(m_ranges32);
         characterClass->m_anyCharacter = anyCharacter();
-        characterClass->m_characterWidths = characterWidths();
+        characterClass->m_characterWidths = characterWidths(*characterClass);
 
         buildLatin1TableIfBeneficial(*characterClass);
 
         m_anyCharacter = false;
-        m_characterWidths = CharacterClassWidths::Unknown;
 
         return characterClass;
     }
 
-    void NODELETE setIsCaseInsensitive(bool ignoreCase)
+    NODELETE void setIsCaseInsensitive(bool ignoreCase)
     {
         m_isCaseInsensitive = ignoreCase;
     }
@@ -530,6 +555,52 @@ public:
     }
 
 private:
+    // Should not be used directly - only via putUCS2Range() or putUnicodeRange().
+    void addCanonicalizedRange(char32_t lo, char32_t hi, const CanonicalizationRange* info, const char32_t* const* characterSetInfo)
+    {
+        while (true) {
+            // Handle the range [lo .. end]
+            char32_t end = std::min<char32_t>(info->end, hi);
+
+            switch (info->type) {
+            case CanonicalizeUnique:
+                // Nothing to do - no canonical equivalents.
+                break;
+            case CanonicalizeSet: {
+                for (auto* set = characterSetInfo[info->value]; *set; ++set)
+                    addSorted(*set);
+                break;
+            }
+            case CanonicalizeRangeLo:
+                addSortedRange(lo + info->value, end + info->value);
+                break;
+            case CanonicalizeRangeHi:
+                addSortedRange(lo - info->value, end - info->value);
+                break;
+            case CanonicalizeAlternatingAligned:
+                // Use addSortedRange since there is likely an abutting range to combine with.
+                if (lo & 1)
+                    addSortedRange(lo - 1, lo - 1);
+                if (!(end & 1))
+                    addSortedRange(end + 1, end + 1);
+                break;
+            case CanonicalizeAlternatingUnaligned:
+                // Use addSortedRange since there is likely an abutting range to combine with.
+                if (!(lo & 1))
+                    addSortedRange(lo - 1, lo - 1);
+                if (end & 1)
+                    addSortedRange(end + 1, end + 1);
+                break;
+            }
+
+            if (hi == end)
+                return;
+
+            ++info;
+            lo = info->begin;
+        }
+    }
+
     void addSorted(char32_t ch)
     {
         addSorted(isLatin1(ch) ? m_matches8 : m_matches32, ch);
@@ -539,8 +610,6 @@ private:
     {
         unsigned pos = 0;
         unsigned range = matches.size();
-
-        m_characterWidths |= (U_IS_BMP(ch) ? CharacterClassWidths::HasBMPChars : CharacterClassWidths::HasNonBMPChars);
 
         // binary chop, find position to insert char.
         while (range) {
@@ -587,41 +656,35 @@ private:
 
     void addSortedRange(Vector<CharacterRange>& ranges, char32_t lo, char32_t hi)
     {
-        size_t end = ranges.size();
-
-        if (U_IS_BMP(lo))
-            m_characterWidths |= CharacterClassWidths::HasBMPChars;
-        if (!U_IS_BMP(hi))
-            m_characterWidths |= CharacterClassWidths::HasNonBMPChars;
-
-        // Simple linear scan - I doubt there are that many ranges anyway...
-        // feel free to fix this with something faster (eg binary chop).
-        for (size_t i = 0; i < end; ++i) {
-            // does the new range fall before the current position in the array
-            if (hi < ranges[i].begin) {
-                // Concatenate appending ranges.
-                if (hi == (ranges[i].begin - 1)) {
-                    ranges[i].begin = lo;
-                    return;
-                }
-                ranges.insert(i, CharacterRange(lo, hi));
-                return;
-            }
-            // Okay, since we didn't hit the last case, the end of the new range is definitely at or after the begining
-            // If the new range start at or before the end of the last range, then the overlap (if it starts one after the
-            // end of the last range they concatenate, which is just as good.
-            if (lo <= (ranges[i].end + 1)) {
-                // found an intersect! we'll replace this entry in the array.
-                ranges[i].begin = std::min(ranges[i].begin, lo);
-                ranges[i].end = std::max(ranges[i].end, hi);
-
-                mergeRangesFrom(ranges, i);
-                return;
-            }
+        auto iter = std::lower_bound(ranges.begin(), ranges.end(), lo,
+            [](const CharacterRange& range, char32_t value) {
+                return static_cast<uint64_t>(range.end) + 1 < value;
+            });
+        if (iter == ranges.end()) {
+            // CharacterRange comes after all existing ranges.
+            ranges.append(CharacterRange(lo, hi));
+            return;
         }
 
-        // CharacterRange comes after all existing ranges.
-        ranges.append(CharacterRange(lo, hi));
+        ASSERT(lo <= (iter->end + 1));
+
+        // does the new range fall before the current position in the array
+        if (hi < iter->begin) {
+            // Concatenate appending ranges.
+            if (hi == (iter->begin - 1)) {
+                iter->begin = lo;
+                return;
+            }
+            ranges.insert(iter - ranges.begin(), CharacterRange(lo, hi));
+            return;
+        }
+
+        // If the new range start at or before the end of the last range, then the overlap (if it starts one after the
+        // end of the last range they concatenate, which is just as good.
+        // found an intersect! we'll replace this entry in the array.
+        iter->begin = std::min(iter->begin, lo);
+        iter->end = std::max(iter->end, hi);
+        mergeRangesFrom(ranges, iter - ranges.begin());
     }
 
 
@@ -891,6 +954,26 @@ private:
         size_t rhsMatchIndex = 0;
         size_t rhsRangeIndex = 0;
 
+        auto lhsHasMore = [&] {
+            return lhsMatchIndex < m_matches32.size() || lhsRangeIndex < m_ranges32.size();
+        };
+        auto rhsHasMore = [&] {
+            return rhsMatchIndex < rhsMatches32.size() || rhsRangeIndex < rhsRanges32.size();
+        };
+        auto canProduceMore = [&] {
+            switch (m_setOp) {
+            case CharacterClassSetOp::Default:
+            case CharacterClassSetOp::Union:
+                return lhsHasMore() || rhsHasMore();
+            case CharacterClassSetOp::Intersection:
+                return lhsHasMore() && rhsHasMore();
+            case CharacterClassSetOp::Subtraction:
+                return lhsHasMore();
+            }
+            RELEASE_ASSERT_NOT_REACHED();
+            return false;
+        };
+
         if (!m_matches32.isEmpty())
             chunkLo = std::min(chunkLo, m_matches32[0]);
 
@@ -903,16 +986,7 @@ private:
         if (!rhsRanges32.isEmpty())
             chunkLo = std::min(chunkLo, rhsRanges32[0].begin);
 
-        // If both the LHS and RHS are empty, bail out.
-        if (chunkLo == INT_MAX)
-            return;
-
-        while (lhsMatchIndex < m_matches32.size() || lhsRangeIndex < m_ranges32.size() || rhsMatchIndex < rhsMatches32.size() || rhsRangeIndex < rhsRanges32.size()) {
-            if (rhsMatchIndex >= rhsMatches32.size() && rhsRangeIndex > rhsRanges32.size() && m_setOp == CharacterClassSetOp::Intersection) {
-                // RHS is exhausted, we can short cut from here. Can't intersect anything more so bail out.
-                break;
-            }
-
+        while (canProduceMore()) {
             chunkHi = chunkLo + chunkSize - 1;
 
             for (; lhsMatchIndex < m_matches32.size(); ++lhsMatchIndex) {
@@ -1066,8 +1140,12 @@ private:
                     }
                 }
 
-                while (matchesIndex < matches.size() && matches[matchesIndex] < ranges[rangesIndex].end + 1)
-                    matchesIndex++;
+                size_t endIndex = matchesIndex;
+                while (endIndex < matches.size() && matches[endIndex] < ranges[rangesIndex].end + 1)
+                    endIndex++;
+
+                if (matchesIndex != endIndex)
+                    matches.removeAt(matchesIndex, endIndex - matchesIndex);
 
                 if (matchesIndex < matches.size()) {
                     if (matches[matchesIndex] > ranges[rangesIndex].end + 1) {
@@ -1105,22 +1183,32 @@ private:
             m_anyCharacter = true;
     }
 
-    bool hasNonBMPCharacters()
+    static CharacterClassWidths characterWidths(const CharacterClass& characterClass)
     {
-        return m_characterWidths & CharacterClassWidths::HasNonBMPChars;
+        CharacterClassWidths widths = CharacterClassWidths::Unknown;
+        if (!characterClass.m_matches8.isEmpty() || !characterClass.m_ranges8.isEmpty())
+            widths |= CharacterClassWidths::HasBMPChars;
+        if (!characterClass.m_matches32.isEmpty()) {
+            if (U_IS_BMP(characterClass.m_matches32.first()))
+                widths |= CharacterClassWidths::HasBMPChars;
+            if (!U_IS_BMP(characterClass.m_matches32.last()))
+                widths |= CharacterClassWidths::HasNonBMPChars;
+        }
+        if (!characterClass.m_ranges32.isEmpty()) {
+            if (U_IS_BMP(characterClass.m_ranges32.first().begin))
+                widths |= CharacterClassWidths::HasBMPChars;
+            if (!U_IS_BMP(characterClass.m_ranges32.last().end))
+                widths |= CharacterClassWidths::HasNonBMPChars;
+        }
+        return widths;
     }
 
-    CharacterClassWidths NODELETE characterWidths()
-    {
-        return m_characterWidths;
-    }
-
-    bool NODELETE anyCharacter()
+    NODELETE bool anyCharacter()
     {
         return m_anyCharacter;
     }
 
-    bool NODELETE isUnionSetOp() { return m_setOp == CharacterClassSetOp::Default || m_setOp == CharacterClassSetOp::Union; }
+    NODELETE bool isUnionSetOp() { return m_setOp == CharacterClassSetOp::Default || m_setOp == CharacterClassSetOp::Union; }
 
     bool m_isCaseInsensitive : 1;
     bool m_anyCharacter : 1;
@@ -1129,9 +1217,6 @@ private:
 
     CharacterClassSetOp m_setOp { CharacterClassSetOp::Default };
     CompileMode m_compileMode;
-    CharacterClassWidths m_characterWidths;
-    
-    CanonicalMode m_canonicalMode;
 
     Vector<Vector<char32_t>> m_strings;
     Vector<char32_t> m_matches8;
@@ -1140,17 +1225,65 @@ private:
     Vector<CharacterRange> m_ranges32;
 };
 
+static std::unique_ptr<CharacterClass> invertedCharacterClass(const CharacterClass* characterClass, CompileMode compileMode)
+{
+    CharacterClassConstructor constructor(false, compileMode);
+    constructor.appendInverted(characterClass);
+    return constructor.charClass();
+}
+
+template<std::unique_ptr<CharacterClass> (*create)()>
+const CharacterClass* YarrPattern::sharedCharacterClass()
+{
+    static NeverDestroyed<std::unique_ptr<CharacterClass>> characterClass(create());
+    return characterClass->get();
+}
+
+const CharacterClass* YarrPattern::anyCharacterClass() { return sharedCharacterClass<anycharCreate>(); }
+const CharacterClass* YarrPattern::newlineCharacterClass() { return sharedCharacterClass<newlineCreate>(); }
+const CharacterClass* YarrPattern::digitsCharacterClass() { return sharedCharacterClass<digitsCreate>(); }
+const CharacterClass* YarrPattern::spacesCharacterClass() { return sharedCharacterClass<spacesCreate>(); }
+const CharacterClass* YarrPattern::wordcharCharacterClass() { return sharedCharacterClass<wordcharCreate>(); }
+const CharacterClass* YarrPattern::wordUnicodeIgnoreCaseCharCharacterClass() { return sharedCharacterClass<wordUnicodeIgnoreCaseCharCreate>(); }
+const CharacterClass* YarrPattern::nondigitsCharacterClass() { return sharedCharacterClass<nondigitsCreate>(); }
+const CharacterClass* YarrPattern::nonspacesCharacterClass() { return sharedCharacterClass<nonspacesCreate>(); }
+const CharacterClass* YarrPattern::nonwordcharCharacterClass() { return sharedCharacterClass<nonwordcharCreate>(); }
+const CharacterClass* YarrPattern::nonwordUnicodeIgnoreCaseCharCharacterClass() { return sharedCharacterClass<nonwordUnicodeIgnoreCaseCharCreate>(); }
+
+const CharacterClass* YarrPattern::unicodeCharacterClassFor(BuiltInCharacterClassID unicodeClassID, bool ignoreCase, bool invert)
+{
+    ASSERT(unicodeClassID >= BuiltInCharacterClassID::BaseUnicodePropertyID);
+
+    ignoreCase = ignoreCase && eitherUnicode();
+    invert = invert && ignoreCase && !unicodeSets();
+    unsigned key = static_cast<unsigned>(unicodeClassID) << 2 | static_cast<unsigned>(ignoreCase) << 1 | static_cast<unsigned>(invert);
+    return unicodePropertiesCached.ensure(key, [&] {
+        std::unique_ptr<CharacterClass> characterClass = createUnicodeCharacterClassFor(unicodeClassID);
+        if (ignoreCase) {
+            if (invert)
+                characterClass = invertedCharacterClass(characterClass.get(), compileMode());
+            CharacterClassConstructor constructor(true, compileMode());
+            constructor.putUnicodeIgnoreCase(characterClass.get());
+            characterClass = constructor.charClass();
+            if (invert)
+                characterClass = invertedCharacterClass(characterClass.get(), compileMode());
+        }
+        m_userCharacterClasses.append(WTF::move(characterClass));
+        return m_userCharacterClasses.last().get();
+    }).iterator->value;
+}
+
 class YarrPatternConstructor {
     class UnresolvedForwardReference {
     public:
         UnresolvedForwardReference(PatternAlternative* alternative, unsigned termIndex)
             : m_alternative(alternative)
             , m_termIndex(termIndex)
-            , m_namedGroup(String())
+            , m_namedGroup(nullptr)
         {
         }
 
-        UnresolvedForwardReference(PatternAlternative* alternative, unsigned termIndex, const String namedGroup)
+        UnresolvedForwardReference(PatternAlternative* alternative, unsigned termIndex, StringImpl* namedGroup)
             : m_alternative(alternative)
             , m_termIndex(termIndex)
             , m_namedGroup(namedGroup)
@@ -1162,12 +1295,12 @@ class YarrPatternConstructor {
             return &m_alternative->m_terms[m_termIndex];
         }
 
-        bool NODELETE hasNamedGroup()
+        NODELETE bool hasNamedGroup()
         {
-            return !m_namedGroup.isNull();
+            return !!m_namedGroup;
         }
 
-        const String NODELETE namedGroup()
+        NODELETE const RefPtr<StringImpl> namedGroup()
         {
             return m_namedGroup;
         }
@@ -1175,7 +1308,7 @@ class YarrPatternConstructor {
     private:
         PatternAlternative* m_alternative;
         unsigned m_termIndex;
-        const String m_namedGroup;
+        const RefPtr<StringImpl> m_namedGroup;
     };
 
 public:
@@ -1216,7 +1349,7 @@ public:
         m_flags = m_initialFlags;
     }
 
-    void addCaptureGroupForName(const String groupName, unsigned subpatternId)
+    void addCaptureGroupForName(StringImpl* groupName, unsigned subpatternId)
     {
         ASSERT(subpatternId);
 
@@ -1226,7 +1359,7 @@ public:
         auto& thisGroupNameSubpatternIds = addResult.iterator->value;
         if (addResult.isNewEntry) {
             while (m_pattern.m_captureGroupNames.size() < subpatternId)
-                m_pattern.m_captureGroupNames.append(String());
+                m_pattern.m_captureGroupNames.append(nullptr);
             m_pattern.m_captureGroupNames.append(groupName);
 
             thisGroupNameSubpatternIds.append(subpatternId);
@@ -1249,12 +1382,7 @@ public:
                 if (namedGroupIndicesIter == m_pattern.m_namedGroupToParenIndices.end())
                     continue;
 
-                unsigned namedGroupSubpatternId = namedGroupIndicesIter->value.last();
-                if (namedGroupSubpatternId == term->backReferenceSubpatternId) {
-                    term->backReferenceSubpatternId = 0;
-                    continue;
-                }
-                term->backReferenceSubpatternId = namedGroupSubpatternId;
+                term->backReferenceSubpatternId = namedGroupIndicesIter->value.last();
                 term->convertToNamedBackreference();
                 m_pattern.m_containsBackreferences = true;
             } else if (term->backReferenceSubpatternId && term->backReferenceSubpatternId <= m_pattern.m_numSubpatterns) {
@@ -1282,6 +1410,21 @@ public:
     {
         m_alternative->m_terms.append(PatternTerm::EOL(m_flags));
     }
+    void assertionBOI()
+    {
+        if (!m_alternative->m_terms.size() && !parenthesisInvert() && parenthesisMatchDirection() == Forward) {
+            m_alternative->m_startsWithBOL = true;
+            m_alternative->m_containsBOL = true;
+            m_pattern.m_containsBOL = true;
+        }
+        auto boiTerm = PatternTerm::BOI(m_flags);
+        boiTerm.setMatchDirection(parenthesisMatchDirection());
+        m_alternative->m_terms.append(boiTerm);
+    }
+    void assertionEOI(bool withOptionalLineTerminator)
+    {
+        m_alternative->m_terms.append(PatternTerm::EOI(withOptionalLineTerminator, m_flags));
+    }
     void assertionWordBoundary(bool invert)
     {
         m_alternative->m_terms.append(PatternTerm::WordBoundary(invert, m_flags));
@@ -1296,13 +1439,24 @@ public:
             return;
         }
 
-        const CanonicalizationRange* info = canonicalRangeInfoFor(ch, m_pattern.eitherUnicode() ? CanonicalMode::Unicode : CanonicalMode::UCS2);
-        if (info->type == CanonicalizeUnique) {
-            m_alternative->m_terms.append(PatternTerm(ch, m_flags, parenthesisMatchDirection()));
-            return;
+        if (m_pattern.eitherUnicode()) {
+            const CanonicalizationRange* info = unicodeCanonicalRangeInfoFor(ch);
+            if (info->type == CanonicalizeUnique) {
+                m_alternative->m_terms.append(PatternTerm(ch, m_flags, parenthesisMatchDirection()));
+                return;
+            }
+            m_currentCharacterClassConstructor->putUnicodeIgnoreCase(ch, info);
+        } else {
+            ASSERT(U_IS_BMP(ch));
+            char16_t ucs2Ch = static_cast<char16_t>(ch);
+            const CanonicalizationRange* info = ucs2CanonicalRangeInfoFor(ucs2Ch);
+            if (info->type == CanonicalizeUnique) {
+                m_alternative->m_terms.append(PatternTerm(ch, m_flags, parenthesisMatchDirection()));
+                return;
+            }
+            m_currentCharacterClassConstructor->putUCS2IgnoreCase(ucs2Ch, info);
         }
 
-        m_currentCharacterClassConstructor->putUnicodeIgnoreCase(ch, info);
         auto newCharacterClass = m_currentCharacterClassConstructor->charClass();
         m_alternative->m_terms.append(PatternTerm(newCharacterClass.get(), false, m_flags, parenthesisMatchDirection()));
         m_pattern.m_userCharacterClasses.append(WTF::move(newCharacterClass));
@@ -1331,43 +1485,40 @@ public:
                 m_alternative->m_terms.append(PatternTerm(m_pattern.newlineCharacterClass(), true, m_flags, parenthesisMatchDirection()));
             break;
         default: {
-            if (characterClassMayContainStrings(classID)) {
-                auto characterClass = m_pattern.unicodeCharacterClassFor(classID);
-                if (characterClass->hasStrings()) {
-                    atomParenthesesSubpatternBegin(false);
-                    unsigned alternativeCount = 0;
-                    for (unsigned i = 0; i < characterClass->m_strings.size(); ++i) {
-                        if (alternativeCount)
-                            disjunction(CreateDisjunctionPurpose::ForNextAlternative);
+            const CharacterClass* characterClass = m_pattern.unicodeCharacterClassFor(classID, ignoreCase(), invert);
+            if (characterClass->hasStrings()) {
+                atomParenthesesSubpatternBegin(false);
+                unsigned alternativeCount = 0;
+                for (unsigned i = 0; i < characterClass->m_strings.size(); ++i) {
+                    if (alternativeCount)
+                        disjunction(CreateDisjunctionPurpose::ForNextAlternative);
 
-                        auto string = characterClass->m_strings[i];
+                    auto string = characterClass->m_strings[i];
 
-                        for (auto ch : string)
-                            atomPatternCharacter(ch, /* hyphenIsRange */ false);
+                    for (auto ch : string)
+                        atomPatternCharacter(ch, /* hyphenIsRange */ false);
 
-                        ++alternativeCount;
-                    }
-
-                    if (characterClass->hasSingleCharacters()) {
-                        if (alternativeCount)
-                            disjunction(CreateDisjunctionPurpose::ForNextAlternative);
-
-                        m_alternative->m_terms.append(PatternTerm(characterClass, invert, m_flags, parenthesisMatchDirection()));
-                    }
-
-                    atomParenthesesEnd();
-                    break;
+                    ++alternativeCount;
                 }
-                // Fall through for the case where the characterClass REALLY doesn't have strings.
+
+                if (characterClass->hasSingleCharacters()) {
+                    if (alternativeCount)
+                        disjunction(CreateDisjunctionPurpose::ForNextAlternative);
+
+                    m_alternative->m_terms.append(PatternTerm(characterClass, invert, m_flags, parenthesisMatchDirection()));
+                }
+
+                atomParenthesesEnd();
+                break;
             }
 
-            m_alternative->m_terms.append(PatternTerm(m_pattern.unicodeCharacterClassFor(classID), invert, m_flags, parenthesisMatchDirection()));
+            m_alternative->m_terms.append(PatternTerm(characterClass, invert, m_flags, parenthesisMatchDirection()));
             break;
         }
         }
     }
 
-    void NODELETE atomCharacterClassBegin(bool invert = false)
+    NODELETE void atomCharacterClassBegin(bool invert = false)
     {
         m_invertCharacterClass = invert;
 
@@ -1405,11 +1556,13 @@ public:
                 m_currentCharacterClassConstructor->append(invert ? m_pattern.nonwordcharCharacterClass() : m_pattern.wordcharCharacterClass());
             break;
         
-        default:
+        default: {
+            const CharacterClass* characterClass = m_pattern.unicodeCharacterClassFor(classID, ignoreCase(), invert);
             if (!invert)
-                m_currentCharacterClassConstructor->append(m_pattern.unicodeCharacterClassFor(classID));
+                m_currentCharacterClassConstructor->append(characterClass);
             else
-                m_currentCharacterClassConstructor->appendInverted(m_pattern.unicodeCharacterClassFor(classID));
+                m_currentCharacterClassConstructor->appendInverted(characterClass);
+        }
         }
     }
 
@@ -1418,7 +1571,7 @@ public:
         m_currentCharacterClassConstructor->atomClassStringDisjunction(utf32Strings);
     }
 
-    void NODELETE atomCharacterClassSetOp(CharacterClassSetOp setOp)
+    NODELETE void atomCharacterClassSetOp(CharacterClassSetOp setOp)
     {
         m_currentCharacterClassConstructor->combiningSetOp(setOp);
     }
@@ -1500,7 +1653,7 @@ public:
         m_pattern.m_userCharacterClasses.append(WTF::move(newCharacterClass));
     }
 
-    void atomParenthesesSubpatternBegin(bool capture, std::optional<String> optGroupName = std::nullopt)
+    void atomParenthesesSubpatternBegin(bool capture, std::optional<RefPtr<StringImpl>> optGroupName = std::nullopt)
     {
         unsigned subpatternId = m_pattern.m_numSubpatterns + 1;
         if (capture) {
@@ -1592,6 +1745,26 @@ public:
 
         if (shouldTryConvertingForwardReferencesToBackreferences && parenthesisMatchDirection() == Forward)
             tryConvertingForwardReferencesToBackreferences();
+
+        if (lastTerm.matchDirection() == Backward && parenthesisMatchDirection() == Forward)
+            putTermsInMatchOrder(lastTerm.parentheses.disjunction);
+    }
+
+    void putTermsInMatchOrder(PatternDisjunction* disjunction)
+    {
+        if (!isSafeToRecurse()) [[unlikely]] {
+            m_error = ErrorCode::TooManyDisjunctions;
+            return;
+        }
+
+        for (auto& alternative : disjunction->m_alternatives) {
+            ASSERT(alternative->matchDirection() == Backward);
+            alternative->m_terms.reverse();
+            for (auto& term : alternative->m_terms) {
+                if ((term.type == PatternTerm::Type::ParenthesesSubpattern || term.type == PatternTerm::Type::ParentheticalAssertion) && term.matchDirection() == Backward)
+                    putTermsInMatchOrder(term.parentheses.disjunction);
+            }
+        }
     }
 
     void atomBackReference(unsigned subpatternId)
@@ -1628,7 +1801,7 @@ public:
         m_pattern.m_containsBackreferences = true;
     }
 
-    void atomNamedBackReference(const String& subpatternName)
+    void atomNamedBackReference(StringImpl* subpatternName)
     {
         ASSERT(m_pattern.m_namedGroupToParenIndices.find(subpatternName) != m_pattern.m_namedGroupToParenIndices.end());
         auto parenIndices = m_pattern.m_namedGroupToParenIndices.get(subpatternName);
@@ -1667,14 +1840,10 @@ public:
         m_alternative->m_terms.append(PatternTerm::NamedForwardReference(m_flags));
         PatternTerm& term = m_alternative->lastTerm();
         term.m_matchDirection = parenthesisMatchDirection();
-        // We record the current subpatternId, which we use when we try to convert to a back reference.
-        // To convert this forward reference to a back reference, the patternId for the named groups must be greater than the
-        // subpatternId we save here. We'll change it then.
-        term.backReferenceSubpatternId = m_pattern.m_numSubpatterns;
         m_forwardReferencesInLookbehind.append(UnresolvedForwardReference(m_alternative, m_alternative->lastTermIndex(), subpatternName));
     }
 
-    void atomNamedForwardReference(const String& subpatternName)
+    void atomNamedForwardReference(StringImpl* subpatternName)
     {
         m_alternative->m_terms.append(PatternTerm::NamedForwardReference(m_flags));
 
@@ -1740,8 +1909,7 @@ public:
     // std::nullopt when one of those has to be matched, i.e. this alternative cannot match at all.
     std::optional<Vector<PatternTerm>> copyTerms(PatternAlternative* alternative, bool filterStartsWithBOL)
     {
-        Vector<PatternTerm> copiedTerms;
-        copiedTerms.reserveInitialCapacity(alternative->m_terms.size());
+        Vector<PatternTerm> copiedTerms(ReserveCapacityTag { }, alternative->m_terms.size());
         for (auto& term : alternative->m_terms) {
             if (auto copied = copyTerm(term, filterStartsWithBOL)) {
                 copiedTerms.append(WTF::move(*copied));
@@ -1827,8 +1995,7 @@ public:
             // FixedCount{min} + Greedy/NonGreedy{0,max-min}. The split would deep-copy
             // the disjunction subtree, which can hit OffsetTooLarge / pattern-size limits
             // for very large bounds (e.g. (?:x){2147483648,...}). Backward parens
-            // (lookbehinds) still use the expansion path; the JIT's right-to-left
-            // backtracking machinery hasn't been generalized for single-term VariableMin.
+            // (lookbehinds) still use the expansion path.
             term.quantify(min, max, greedy ? QuantifierType::Greedy : QuantifierType::NonGreedy);
         } else {
             if (term.matchDirection() == Forward) {
@@ -1866,12 +2033,12 @@ public:
         m_alternative = m_alternative->m_parent->addNewAlternative(m_pattern.m_numSubpatterns, parenthesisMatchDirection());
     }
 
-    inline bool NODELETE abortedDueToError() const
+    NODELETE inline bool abortedDueToError() const
     {
         return hasError(m_error);
     }
 
-    inline ErrorCode NODELETE abortErrorCode() const
+    NODELETE inline ErrorCode abortErrorCode() const
     {
         return m_error;
     }
@@ -1891,6 +2058,8 @@ public:
             switch (term.type) {
             case PatternTerm::Type::AssertionBOL:
             case PatternTerm::Type::AssertionEOL:
+            case PatternTerm::Type::AssertionBOI:
+            case PatternTerm::Type::AssertionEOI:
             case PatternTerm::Type::AssertionWordBoundary:
                 term.inputPosition = currentInputPosition;
                 break;
@@ -1984,13 +2153,19 @@ public:
                     error = setupDisjunctionOffsets(term.parentheses.disjunction, currentCallFrameSize, currentInputPosition, currentCallFrameSize);
                     if (hasError(error))
                         return error;
+                    // The JIT saves this group's interior frame slots [base+4, m_callFrameSize) into a
+                    // ParenContext using indices relative to base+4, so the saved-frame area only needs to
+                    // hold the max size across all repeating groups.
+                    unsigned innerFrameBase = term.frameLocation + YarrStackSpaceForBackTrackInfoParentheses;
+                    ASSERT(term.parentheses.disjunction->m_callFrameSize >= innerFrameBase);
+                    m_pattern.m_maxParenContextFrameSize = std::max(m_pattern.m_maxParenContextFrameSize, term.parentheses.disjunction->m_callFrameSize - innerFrameBase);
                 }
                 // Fixed count of 1 could be accepted, if they have a fixed size *AND* if all alternatives are of the same length.
                 alternative->m_hasFixedSize = false;
                 break;
 
             case PatternTerm::Type::ParentheticalAssertion: {
-                unsigned disjunctionInitialInputPosition = (term.matchDirection() == Forward) ? currentInputPosition.value() : 0;
+                unsigned disjunctionInitialInputPosition = (term.matchDirection() == Forward && alternative->matchDirection() == Forward) ? currentInputPosition.value() : 0;
                 term.inputPosition = currentInputPosition;
                 term.frameLocation = currentCallFrameSize;
                 currentCallFrameSize += YarrStackSpaceForBackTrackInfoParentheticalAssertion;
@@ -2097,124 +2272,149 @@ public:
             && !m_pattern.m_numDuplicateNamedCaptureGroups
             && !m_pattern.m_containsLookbehinds;
 
-        if (m_pattern.m_numSubpatterns && !ignoreCaptures)
-            return;
+        auto& alternatives = m_pattern.m_body->m_alternatives;
+        bool hasObservableCaptures = m_pattern.m_numSubpatterns && !ignoreCaptures;
+        if (!hasObservableCaptures) {
+            alternatives.last()->m_isLastAlternative = true;
 
-        Vector<std::unique_ptr<PatternAlternative>>& alternatives = m_pattern.m_body->m_alternatives;
-        alternatives.last()->m_isLastAlternative = true;
+            if (alternatives.size() == 1 && alternatives[0]->m_startsWithBOL) {
+                Vector<PatternTerm>& terms = alternatives[0]->m_terms;
 
-        if (alternatives.size() == 1 && alternatives[0]->m_startsWithBOL) {
-            Vector<PatternTerm>& terms = alternatives[0]->m_terms;
+                bool isStringList = false;
 
-            bool isStringList = false;
+                if (terms.size() >= 2
+                    && terms[0].type == PatternTerm::Type::AssertionBOL
+                    && terms[1].type == PatternTerm::Type::ParenthesesSubpattern
+                    && terms[1].quantityType == QuantifierType::FixedCount
+                    && terms[1].quantityMaxCount == 1
+                    && !terms[1].parentheses.isCopy
+                    && (terms.size() == 2
+                        || (terms.size() == 3 && terms[2].type == PatternTerm::Type::AssertionEOL && !m_pattern.multiline()))) {
+                    // We start assuming this is a string list and then prove the negative.
+                    isStringList = true;
 
-            if (terms.size() >= 2
-                && terms[0].type == PatternTerm::Type::AssertionBOL
-                && terms[1].type == PatternTerm::Type::ParenthesesSubpattern
-                && terms[1].quantityType == QuantifierType::FixedCount
-                && terms[1].quantityMaxCount == 1
-                && !terms[1].parentheses.isCopy
-                && (terms.size() == 2
-                    || (terms.size() == 3 && terms[2].type == PatternTerm::Type::AssertionEOL && !m_pattern.multiline()))) {
-                // We start assuming this is a string list and then prove the negative.
-                isStringList = true;
+                    PatternTerm& term = terms[1];
 
-                PatternTerm& term = terms[1];
+                    PatternDisjunction* nestedDisjunction = term.parentheses.disjunction;
+                    constexpr unsigned emptyAlternativeNotFound = std::numeric_limits<unsigned>::max();
+                    unsigned firstEmptyAlternative = emptyAlternativeNotFound;
 
-                PatternDisjunction* nestedDisjunction = term.parentheses.disjunction;
-                constexpr unsigned emptyAlternativeNotFound = std::numeric_limits<unsigned>::max();
-                unsigned firstEmptyAlternative = emptyAlternativeNotFound;
+                    auto isPureCharacterSequence = [](const Vector<PatternTerm>& innerTerms) {
+                        for (auto& innerTerm : innerTerms) {
+                            if (innerTerm.type != PatternTerm::Type::PatternCharacter
+                                || innerTerm.quantityType != QuantifierType::FixedCount
+                                || innerTerm.quantityMaxCount != 1)
+                                return false;
+                        }
+                        return true;
+                    };
 
-                auto isPureCharacterSequence = [](const Vector<PatternTerm>& innerTerms) {
-                    for (auto& innerTerm : innerTerms) {
-                        if (innerTerm.type != PatternTerm::Type::PatternCharacter
-                            || innerTerm.quantityType != QuantifierType::FixedCount
-                            || innerTerm.quantityMaxCount != 1)
-                            return false;
+                    // When ignoring captures, an alternative that is exactly one once-quantified group
+                    // wrapping a pure fixed string (e.g. "(t0)") is equivalent to that string for
+                    // matching purposes. Returns the wrapped disjunction so the caller can flatten the
+                    // alternative to the group's character terms; nullptr if the shape does not match.
+                    auto unwrapSingleGroup = [&](const Vector<PatternTerm>& innerTerms) -> PatternDisjunction* {
+                        if (innerTerms.size() != 1)
+                            return nullptr;
+
+                        const PatternTerm& only = innerTerms[0];
+                        if (only.type != PatternTerm::Type::ParenthesesSubpattern
+                            || only.quantityType != QuantifierType::FixedCount
+                            || only.quantityMinCount != 1
+                            || only.quantityMaxCount != 1
+                            || only.parentheses.isCopy)
+                            return nullptr;
+
+                        PatternDisjunction* inner = only.parentheses.disjunction;
+                        if (inner->m_alternatives.size() != 1)
+                            return nullptr;
+
+                        // Leave an empty capture group (e.g. "()") to the generic path: flattening it to
+                        // an empty sequence would hide it from the empty-alternative bookkeeping below,
+                        // which scans the pre-flattened terms.
+                        if (inner->m_alternatives[0]->m_terms.isEmpty())
+                            return nullptr;
+
+                        if (!isPureCharacterSequence(inner->m_alternatives[0]->m_terms))
+                            return nullptr;
+
+                        return inner;
+                    };
+
+                    // Pass 1: confirm every alternative is a fixed string (possibly after seeing through a
+                    // single wrapping group). Do not mutate the tree yet, so a late non-string alternative
+                    // never leaves a half-rewritten tree.
+                    for (unsigned alt = 0; isStringList && alt < nestedDisjunction->m_alternatives.size(); ++alt) {
+                        const auto& innerTerms = nestedDisjunction->m_alternatives[alt]->m_terms;
+
+                        if (innerTerms.isEmpty() && firstEmptyAlternative == emptyAlternativeNotFound)
+                            firstEmptyAlternative = alt;
+
+                        if (isPureCharacterSequence(innerTerms))
+                            continue;
+                        if (ignoreCaptures && unwrapSingleGroup(innerTerms))
+                            continue;
+                        isStringList = false;
                     }
-                    return true;
-                };
 
-                // When ignoring captures, an alternative that is exactly one once-quantified group
-                // wrapping a pure fixed string (e.g. "(t0)") is equivalent to that string for
-                // matching purposes. Returns the wrapped disjunction so the caller can flatten the
-                // alternative to the group's character terms; nullptr if the shape does not match.
-                auto unwrapSingleGroup = [&](const Vector<PatternTerm>& innerTerms) -> PatternDisjunction* {
-                    if (innerTerms.size() != 1)
-                        return nullptr;
+                    // Pass 2: now that the whole list is confirmed, flatten any wrapped-group alternatives
+                    // by replacing the group term with a copy of its character terms.
+                    if (isStringList && ignoreCaptures) {
+                        for (auto& alternative : nestedDisjunction->m_alternatives) {
+                            if (PatternDisjunction* inner = unwrapSingleGroup(alternative->m_terms))
+                                alternative->m_terms = inner->m_alternatives[0]->m_terms;
+                        }
+                    }
 
-                    const PatternTerm& only = innerTerms[0];
-                    if (only.type != PatternTerm::Type::ParenthesesSubpattern
-                        || only.quantityType != QuantifierType::FixedCount
-                        || only.quantityMinCount != 1
-                        || only.quantityMaxCount != 1
-                        || only.parentheses.isCopy)
-                        return nullptr;
+                    bool isEOLStringList = terms.size() == 3 && terms[2].type == PatternTerm::Type::AssertionEOL;
+                    term.parentheses.isStringList = isStringList;
+                    term.parentheses.isEOLStringList = isEOLStringList;
 
-                    PatternDisjunction* inner = only.parentheses.disjunction;
-                    if (inner->m_alternatives.size() != 1)
-                        return nullptr;
-
-                    // Leave an empty capture group (e.g. "()") to the generic path: flattening it to
-                    // an empty sequence would hide it from the empty-alternative bookkeeping below,
-                    // which scans the pre-flattened terms.
-                    if (inner->m_alternatives[0]->m_terms.isEmpty())
-                        return nullptr;
-
-                    if (!isPureCharacterSequence(inner->m_alternatives[0]->m_terms))
-                        return nullptr;
-
-                    return inner;
-                };
-
-                // Pass 1: confirm every alternative is a fixed string (possibly after seeing through a
-                // single wrapping group). Do not mutate the tree yet, so a late non-string alternative
-                // never leaves a half-rewritten tree.
-                for (unsigned alt = 0; isStringList && alt < nestedDisjunction->m_alternatives.size(); ++alt) {
-                    const auto& innerTerms = nestedDisjunction->m_alternatives[alt]->m_terms;
-
-                    if (innerTerms.isEmpty() && firstEmptyAlternative == emptyAlternativeNotFound)
-                        firstEmptyAlternative = alt;
-
-                    if (isPureCharacterSequence(innerTerms))
-                        continue;
-                    if (ignoreCaptures && unwrapSingleGroup(innerTerms))
-                        continue;
-                    isStringList = false;
-                }
-
-                // Pass 2: now that the whole list is confirmed, flatten any wrapped-group alternatives
-                // by replacing the group term with a copy of its character terms.
-                if (isStringList && ignoreCaptures) {
-                    for (auto& alternative : nestedDisjunction->m_alternatives) {
-                        if (PatternDisjunction* inner = unwrapSingleGroup(alternative->m_terms))
-                            alternative->m_terms = inner->m_alternatives[0]->m_terms;
+                    // In a non-EOL string list the first empty alternative always matches and ends the match, so later
+                    // alternatives are unreachable. Drop them so the empty alternative is last and the JIT can fall through to success.
+                    if (isStringList && !isEOLStringList && firstEmptyAlternative != emptyAlternativeNotFound && firstEmptyAlternative + 1 < nestedDisjunction->m_alternatives.size()) {
+                        nestedDisjunction->m_alternatives.shrink(firstEmptyAlternative + 1);
+                        nestedDisjunction->m_alternatives.last()->m_isLastAlternative = true;
                     }
                 }
 
-                bool isEOLStringList = terms.size() == 3 && terms[2].type == PatternTerm::Type::AssertionEOL;
-                term.parentheses.isStringList = isStringList;
-                term.parentheses.isEOLStringList = isEOLStringList;
-
-                // In a non-EOL string list the first empty alternative always matches and ends the match, so later
-                // alternatives are unreachable. Drop them so the empty alternative is last and the JIT can fall through to success.
-                if (isStringList && !isEOLStringList && firstEmptyAlternative != emptyAlternativeNotFound && firstEmptyAlternative + 1 < nestedDisjunction->m_alternatives.size()) {
-                    nestedDisjunction->m_alternatives.shrink(firstEmptyAlternative + 1);
-                    nestedDisjunction->m_alternatives.last()->m_isLastAlternative = true;
-                }
+                if (isStringList)
+                    return;
             }
-
-            if (isStringList)
-                return;
         }
 
         for (auto& alternative : alternatives) {
             auto& terms = alternative->m_terms;
             if (terms.size()) {
+                // Greedy * or + non-capturing parens in the tail position does not need inter-iteration backtracking state.
+                // 1. For * case (term.quantityMinCount == 0)
+                //
+                // Pattern like /(?:AA|A)*/ can never fail, because * succeeds even with zero iterations.
+                // And because it is in the tail position, all backtracking are coming from the
+                // greedy matching attempt of (?:AA|A). This means that we will never restore the
+                // previous iteration's state to explore a different matching. When we failed in the current
+                // iteration, we can just say "the matching is complete" because we are at the terminal position.
+                //
+                // 2. For + case (term.quantityMinCount == 1)
+                //
+                // Pattern like /(?:AA|A)+/ will need to match at least once. If we failed in this 1st iteration,
+                // since this is the initial iteration, we have no context to restore, and we can simply fail.
+                // If we matched once and in the second iteration, if we failed to match, then we also do not need
+                // to restore to the 1st iteration since we already succeeded the 1st iteration (and + suffices),
+                // and since it is a terminal position, we can just say "the matching is complete"
+                //
+                // As a result, term.quantityMinCount <= 1 cases never require per-iteration ParenContext when
+                // we have these greedy patterns at the terminal position. Thus we mark them `isTerminal` to
+                // skip ParenContext generation as an optimization.
+                //
+                // On the other hand, term.quantityMinCount >= 2 cannot work in this way. Let's have a RegExp matching
+                // `/(?:AA|A){2,}/.exec("AA")`. The right answer is "AA" since "A" and "A" matches with 2 iterations.
+                // But this is achieved by restoring the 1st iteration and taking a different alternative "A" instead of "AA".
+                // Thus, inter-iteration backtracking state is necessary for this case.
                 PatternTerm& term = terms.last();
                 if (term.type == PatternTerm::Type::ParenthesesSubpattern
                     && term.quantityType == QuantifierType::Greedy
-                    && term.quantityMinCount == 0
+                    && term.quantityMinCount <= 1
                     && term.quantityMaxCount == quantifyInfinite
                     && !term.capture()
                     && !term.containsAnyCaptures())
@@ -2362,6 +2562,7 @@ public:
                 bool termStartsWithBOL = false;
                 switch (term.type) {
                 case PatternTerm::Type::AssertionBOL:
+                case PatternTerm::Type::AssertionBOI:
                     termStartsWithBOL = term.matchDirection() == Forward;
                     break;
                 case PatternTerm::Type::ParenthesesSubpattern:
@@ -2406,6 +2607,8 @@ public:
         PatternDisjunction* disjunction = m_pattern.m_body;
         
         // We'll start by being safe, since `m` mode could change with modifiers
+        // FIXME: A \A anchored alternative could be made once-through even in a multiline pattern,
+        // but m_startsWithBOL does not distinguish \A from a multiline ^.
         if (m_pattern.m_containsModifiers || !m_pattern.m_containsBOL || m_pattern.multiline())
             return;
         
@@ -2463,7 +2666,13 @@ public:
         if (alternatives.size() != 1)
             return;
 
-        CharacterClass* dotCharacterClass = dotAll() ? m_pattern.anyCharacterClass() : m_pattern.newlineCharacterClass();
+        // A sticky pattern must begin its match exactly at lastIndex, but the enclosure reports the
+        // position of the wrapped expression rather than of the leading `.*` it absorbs, so
+        // /^.*a.*$/y would fail on "xa" instead of matching the whole string at 0.
+        if (m_pattern.sticky())
+            return;
+
+        const CharacterClass* dotCharacterClass = dotAll() ? m_pattern.anyCharacterClass() : m_pattern.newlineCharacterClass();
         PatternAlternative* alternative = alternatives[0].get();
         Vector<PatternTerm>& terms = alternative->m_terms;
         if (terms.size() >= 3) {
@@ -2476,7 +2685,15 @@ public:
                 startsWithBOL = true;
                 ++termIndex;
             }
-            
+
+            // In dotAll mode, .* can match line terminators. In multiline mode, ^ matches the
+            // beginning of every line (instead of in non-multiline mode, it only matches the start
+            // of input). So a ^.* in the combined dotAll and multiline is not checkable by
+            // adjusting the beginning and the end of the match, because the match might begin at a
+            // line after the wrapped expression. In this case ^.* is not optimized.
+            if (startsWithBOL && dotAll() && multiline())
+                return;
+
             PatternTerm& firstNonAnchorTerm = terms[termIndex];
             if (firstNonAnchorTerm.type != PatternTerm::Type::CharacterClass
                 || firstNonAnchorTerm.characterClass != dotCharacterClass
@@ -2527,7 +2744,7 @@ public:
 
         // Finish padding out m_captureGroupNames vector.
         while (m_pattern.m_captureGroupNames.size() <= m_pattern.m_numSubpatterns)
-            m_pattern.m_captureGroupNames.append(String());
+            m_pattern.m_captureGroupNames.append(nullptr);
 
         for (auto& namedGroupIndicies : m_pattern.m_namedGroupToParenIndices.values()) {
             if (namedGroupIndicies.size() == 2) {
@@ -2551,6 +2768,24 @@ public:
                 }
             }
         }
+    }
+
+    void computeEndAnchoredFixedSize()
+    {
+        if (m_pattern.sticky() || m_pattern.m_containsModifiers || m_pattern.m_containsBOL || m_pattern.m_containsUnsignedLengthPattern || !m_pattern.m_body->m_hasFixedSize || m_pattern.m_saveInitialStartValue)
+            return;
+
+        unsigned maximumSize = 0;
+        for (auto& alternative : m_pattern.m_body->m_alternatives) {
+            if (!alternative->m_hasFixedSize || alternative->m_terms.isEmpty())
+                return;
+            // Non-multiline $ and \z anchor the alternative at the end of input; \Z does not, since it can match before a trailing line terminator.
+            const PatternTerm& lastTerm = alternative->m_terms.last();
+            if (!(lastTerm.type == PatternTerm::Type::AssertionEOL && !lastTerm.multiline()) && !(lastTerm.type == PatternTerm::Type::AssertionEOI && !lastTerm.m_withOptionalLineTerminator))
+                return;
+            maximumSize = std::max(maximumSize, alternative->m_minimumSize);
+        }
+        m_pattern.m_endAnchoredFixedSize = maximumSize;
     }
 
     void extractSpecificPattern()
@@ -2607,8 +2842,8 @@ public:
                     return false;
                 builder.append(static_cast<char16_t>(term.patternCharacter));
             }
-            String atom = builder.toString();
-            if (atom.length() > 0) {
+            RefPtr<StringImpl> atom = builder.releaseStringImpl();
+            if (length(atom) > 0) {
                 m_pattern.m_atom = WTF::move(atom);
                 m_pattern.m_specificPattern = SpecificPattern::Atom;
                 return true;
@@ -2616,123 +2851,70 @@ public:
             return false;
         };
 
-        auto tryExtractSpaces = [&]() -> bool {
-            PatternDisjunction* disjunction = m_pattern.m_body;
-            auto& alternatives = disjunction->m_alternatives;
-            if (alternatives.size() != 1)
-                return false;
+        auto spacesPatternOf = [&](PatternAlternative* alternative) -> SpecificPattern {
+            auto& terms = alternative->m_terms;
+            if (terms.isEmpty())
+                return SpecificPattern::None;
 
-            auto* alternative = alternatives[0].get();
-            if (alternative->m_terms.isEmpty())
-                return false;
+            auto isSpaces = [&](const PatternTerm& term, unsigned inputPosition, QuantifierType quantityType, unsigned minCount, unsigned maxCount) {
+                return !term.invert()
+                    && term.type == PatternTerm::Type::CharacterClass
+                    && term.characterClass == m_pattern.spacesCharacterClass()
+                    && term.inputPosition == inputPosition
+                    && term.quantityType == quantityType
+                    && term.quantityMinCount == minCount
+                    && term.quantityMaxCount == maxCount;
+            };
 
-            if (m_pattern.m_containsBOL) {
-                auto& termFirst = alternative->m_terms.first();
-                if (termFirst.invert() || termFirst.type != PatternTerm::Type::AssertionBOL)
-                    return false;
-
-                if (alternative->m_terms.size() == 2) {
-                    // ^\s*
-                    auto& term1 = alternative->m_terms[1];
-                    if (term1.invert() || term1.type != PatternTerm::Type::CharacterClass || term1.characterClass != m_pattern.spacesCharacterClass())
-                        return false;
-                    if (term1.inputPosition)
-                        return false;
-                    if (term1.quantityType != QuantifierType::Greedy)
-                        return false;
-                    if (term1.quantityMinCount)
-                        return false;
-                    if (term1.quantityMaxCount != quantifyInfinite)
-                        return false;
-
-                    m_pattern.m_specificPattern = SpecificPattern::LeadingSpacesStar;
-                    return true;
-                }
-
-                if (alternative->m_terms.size() == 3) {
-                    // ^\s+
-                    auto& term1 = alternative->m_terms[1];
-                    if (term1.invert() || term1.type != PatternTerm::Type::CharacterClass || term1.characterClass != m_pattern.spacesCharacterClass())
-                        return false;
-                    if (term1.inputPosition)
-                        return false;
-                    if (term1.quantityType != QuantifierType::FixedCount)
-                        return false;
-                    if (term1.quantityMinCount != 1)
-                        return false;
-                    if (term1.quantityMaxCount != 1)
-                        return false;
-
-                    auto& term2 = alternative->m_terms[2];
-                    if (term2.invert() || term2.type != PatternTerm::Type::CharacterClass || term2.characterClass != m_pattern.spacesCharacterClass())
-                        return false;
-                    if (term2.inputPosition != 1)
-                        return false;
-                    if (term2.quantityType != QuantifierType::Greedy)
-                        return false;
-                    if (term2.quantityMinCount)
-                        return false;
-                    if (term2.quantityMaxCount != quantifyInfinite)
-                        return false;
-
-                    m_pattern.m_specificPattern = SpecificPattern::LeadingSpacesPlus;
-                    return true;
-                }
-                return false;
+            auto& termFirst = terms.first();
+            if (!termFirst.invert() && termFirst.type == PatternTerm::Type::AssertionBOL) {
+                // ^\s*
+                if (terms.size() == 2 && isSpaces(terms[1], 0, QuantifierType::Greedy, 0, quantifyInfinite))
+                    return SpecificPattern::LeadingSpacesStar;
+                // ^\s+
+                if (terms.size() == 3 && isSpaces(terms[1], 0, QuantifierType::FixedCount, 1, 1) && isSpaces(terms[2], 1, QuantifierType::Greedy, 0, quantifyInfinite))
+                    return SpecificPattern::LeadingSpacesPlus;
+                return SpecificPattern::None;
             }
 
-            auto& termLast = alternative->m_terms.last();
+            auto& termLast = terms.last();
             if (termLast.invert() || termLast.type != PatternTerm::Type::AssertionEOL)
+                return SpecificPattern::None;
+            // \s*$
+            if (terms.size() == 2 && isSpaces(terms[0], 0, QuantifierType::Greedy, 0, quantifyInfinite))
+                return SpecificPattern::TrailingSpacesStar;
+            // \s+$
+            if (terms.size() == 3 && isSpaces(terms[0], 0, QuantifierType::FixedCount, 1, 1) && isSpaces(terms[1], 1, QuantifierType::Greedy, 0, quantifyInfinite))
+                return SpecificPattern::TrailingSpacesPlus;
+            return SpecificPattern::None;
+        };
+
+        auto tryExtractSpaces = [&] -> bool {
+            auto& alternatives = m_pattern.m_body->m_alternatives;
+            if (alternatives.size() == 1) {
+                auto specificPattern = spacesPatternOf(alternatives[0].get());
+                if (specificPattern == SpecificPattern::None)
+                    return false;
+                m_pattern.m_specificPattern = specificPattern;
+                return true;
+            }
+
+            // optimizeBOL() appends a copy of every alternative that does not start with ^, so ^\s*|\s*$
+            // arrives here as the three alternatives ^\s*, \s*$, and \s*$.
+            if (alternatives.size() != 3)
                 return false;
-
-            if (alternative->m_terms.size() == 2) {
-                // \s*$
-                auto& term0 = alternative->m_terms[0];
-                if (term0.invert() || term0.type != PatternTerm::Type::CharacterClass || term0.characterClass != m_pattern.spacesCharacterClass())
-                    return false;
-                if (term0.inputPosition)
-                    return false;
-                if (term0.quantityType != QuantifierType::Greedy)
-                    return false;
-                if (term0.quantityMinCount)
-                    return false;
-                if (term0.quantityMaxCount != quantifyInfinite)
-                    return false;
-
-                m_pattern.m_specificPattern = SpecificPattern::TrailingSpacesStar;
+            auto leading = spacesPatternOf(alternatives[0].get());
+            auto trailing = spacesPatternOf(alternatives[1].get());
+            if (spacesPatternOf(alternatives[2].get()) != trailing)
+                return false;
+            if (leading == SpecificPattern::LeadingSpacesStar && trailing == SpecificPattern::TrailingSpacesStar) {
+                m_pattern.m_specificPattern = SpecificPattern::LeadingOrTrailingSpacesStar;
                 return true;
             }
-
-            if (alternative->m_terms.size() == 3) {
-                // \s+$
-                auto& term0 = alternative->m_terms[0];
-                if (term0.invert() || term0.type != PatternTerm::Type::CharacterClass || term0.characterClass != m_pattern.spacesCharacterClass())
-                    return false;
-                if (term0.inputPosition)
-                    return false;
-                if (term0.quantityType != QuantifierType::FixedCount)
-                    return false;
-                if (term0.quantityMinCount != 1)
-                    return false;
-                if (term0.quantityMaxCount != 1)
-                    return false;
-
-                auto& term1 = alternative->m_terms[1];
-                if (term1.invert() || term1.type != PatternTerm::Type::CharacterClass || term1.characterClass != m_pattern.spacesCharacterClass())
-                    return false;
-                if (term1.inputPosition != 1)
-                    return false;
-                if (term1.quantityType != QuantifierType::Greedy)
-                    return false;
-                if (term1.quantityMinCount)
-                    return false;
-                if (term1.quantityMaxCount != quantifyInfinite)
-                    return false;
-
-                m_pattern.m_specificPattern = SpecificPattern::TrailingSpacesPlus;
+            if (leading == SpecificPattern::LeadingSpacesPlus && trailing == SpecificPattern::TrailingSpacesPlus) {
+                m_pattern.m_specificPattern = SpecificPattern::LeadingOrTrailingSpacesPlus;
                 return true;
             }
-
             return false;
         };
 
@@ -2804,6 +2986,42 @@ public:
             return false;
         };
 
+        auto tryExtractOptionalCRThenLF = [&] -> bool {
+            // Detect patterns: \r?\n
+            // These patterns match LF (\n) and CRLF (\r\n)
+
+            auto& alternatives = m_pattern.m_body->m_alternatives;
+            if (alternatives.size() != 1)
+                return false;
+
+            auto* alternative = alternatives[0].get();
+            if (alternative->m_terms.size() != 2)
+                return false;
+
+            auto& term0 = alternative->m_terms[0];
+            if (term0.type != PatternTerm::Type::PatternCharacter)
+                return false;
+            if (term0.patternCharacter != '\r')
+                return false;
+            if (term0.quantityType != QuantifierType::Greedy)
+                return false;
+            if (term0.quantityMinCount || term0.quantityMaxCount != 1)
+                return false;
+
+            auto& term1 = alternative->m_terms[1];
+            if (term1.type != PatternTerm::Type::PatternCharacter)
+                return false;
+            if (term1.patternCharacter != '\n')
+                return false;
+            if (term1.quantityType != QuantifierType::FixedCount)
+                return false;
+            if (term1.quantityMinCount != 1 || term1.quantityMaxCount != 1)
+                return false;
+
+            m_pattern.m_specificPattern = SpecificPattern::OptionalCRThenLF;
+            return true;
+        };
+
         if (tryExtractAtom())
             return;
 
@@ -2815,9 +3033,12 @@ public:
 
         if (tryExtractNewlines())
             return;
+
+        if (tryExtractOptionalCRThenLF())
+            return;
     }
 
-    ErrorCode NODELETE error() { return m_error; }
+    NODELETE ErrorCode error() { return m_error; }
 
 private:
     class ParenthesisContext {
@@ -2832,7 +3053,7 @@ private:
             {
             }
 
-            void NODELETE restore(bool& isModifier, bool& invert, MatchDirection& matchDirection, OptionSet<Flags>& flags)
+            NODELETE void restore(bool& isModifier, bool& invert, MatchDirection& matchDirection, OptionSet<Flags>& flags)
             {
                 isModifier = m_isModifier;
                 invert = m_invert;
@@ -2863,7 +3084,7 @@ private:
             m_isModifier = false;
         }
 
-        void NODELETE pop()
+        NODELETE void pop()
         {
             ASSERT(m_stackDepth > 0);
 
@@ -2878,17 +3099,17 @@ private:
             }
         }
 
-        void NODELETE setModifier(bool isMod)
+        NODELETE void setModifier(bool isMod)
         {
             m_isModifier = isMod;
         }
 
-        bool NODELETE isModifier() const
+        NODELETE bool isModifier() const
         {
             return m_isModifier;
         }
 
-        void NODELETE setInvert(bool invert)
+        NODELETE void setInvert(bool invert)
         {
             m_invert = invert;
         }
@@ -2908,12 +3129,12 @@ private:
             return m_matchDirection;
         }
 
-        void NODELETE setFlags(OptionSet<Flags> flags)
+        NODELETE void setFlags(OptionSet<Flags> flags)
         {
             m_flags = flags;
         }
 
-        OptionSet<Flags> NODELETE flags() const
+        NODELETE OptionSet<Flags> flags() const
         {
             return m_flags;
         }
@@ -2943,27 +3164,27 @@ private:
         m_parenthesisContext.push();
     }
 
-    void NODELETE popParenthesisContext()
+    NODELETE void popParenthesisContext()
     {
         m_parenthesisContext.pop();
     }
 
-    void NODELETE setParenthesisInvert(bool invert)
+    NODELETE void setParenthesisInvert(bool invert)
     {
         m_parenthesisContext.setInvert(invert);
     }
 
-    bool NODELETE parenthesisInvert() const
+    NODELETE bool parenthesisInvert() const
     {
         return m_parenthesisContext.invert();
     }
 
-    void NODELETE setParenthesisMatchDirection(MatchDirection matchDirection)
+    NODELETE void setParenthesisMatchDirection(MatchDirection matchDirection)
     {
         m_parenthesisContext.setMatchDirection(matchDirection);
     }
 
-    MatchDirection NODELETE parenthesisMatchDirection() const
+    NODELETE MatchDirection parenthesisMatchDirection() const
     {
         return m_parenthesisContext.matchDirection();
     }
@@ -3006,7 +3227,7 @@ ErrorCode YarrPattern::compile(StringView patternString)
     YarrPatternConstructor constructor(*this, m_flags);
 
     {
-        ErrorCode error = parse(constructor, patternString, compileMode());
+        ErrorCode error = parse(constructor, patternString, compileMode(), quantifyInfinite, true, Options::useRegExpBufferBoundaries());
         if (hasError(constructor.error()))
             return constructor.error();
 
@@ -3029,6 +3250,7 @@ ErrorCode YarrPattern::compile(StringView patternString)
             return error;
     }
 
+    constructor.computeEndAnchoredFixedSize();
     constructor.setupNamedCaptures();
 
     constructor.extractSpecificPattern();
@@ -3070,7 +3292,7 @@ void dumpChar32(PrintStream& out, char32_t c)
         out.printf("0x%04x", c);
 }
 
-void dumpCharacterClass(PrintStream& out, YarrPattern* pattern, CharacterClass* characterClass)
+void dumpCharacterClass(PrintStream& out, YarrPattern* pattern, const CharacterClass* characterClass)
 {
     if (pattern) {
         if (characterClass == pattern->anyCharacterClass()) {
@@ -3233,6 +3455,12 @@ void PatternTerm::dump(PrintStream& out, YarrPattern* thisPattern, unsigned nest
         break;
     case Type::AssertionEOL:
         out.println("EOL");
+        break;
+    case Type::AssertionBOI:
+        out.println("BOI");
+        break;
+    case Type::AssertionEOI:
+        out.println("EOI ", m_withOptionalLineTerminator ? "(\\Z)" : "(\\z)");
         break;
     case Type::AssertionWordBoundary:
         out.println("word boundary");
@@ -3412,6 +3640,8 @@ void YarrPattern::dumpPattern(PrintStream& out, StringView patternString)
     out.print(":\n");
     if (m_specificPattern != SpecificPattern::None)
         out.print("    specific pattern: ", m_specificPattern, "\n");
+    if (hasEndAnchoredFixedSize())
+        out.print("    end anchored fixed size: ", m_endAnchoredFixedSize, "\n");
     if (m_body->m_callFrameSize)
         out.print("    callframe size: ", m_body->m_callFrameSize, "\n");
     m_body->dump(out, this);
@@ -3425,6 +3655,21 @@ std::unique_ptr<CharacterClass> anycharCreate()
     characterClass->m_characterWidths = CharacterClassWidths::HasBothBMPAndNonBMP;
     characterClass->m_anyCharacter = true;
     return characterClass;
+}
+
+bool CharacterClass::hasOnlyNonSurrogateBMPCharacters() const
+{
+    if (hasStrings() || !hasOnlyBMPCharacters())
+        return false;
+    for (auto character : m_matches32) {
+        if (U_IS_SURROGATE(character))
+            return false;
+    }
+    for (auto& range : m_ranges32) {
+        if (range.end >= 0xd800 && range.begin <= 0xdfff)
+            return false;
+    }
+    return true;
 }
 
 std::optional<char16_t> CharacterClass::hasSharedLeadSurrogate() const
@@ -3464,6 +3709,245 @@ std::optional<char16_t> CharacterClass::hasSharedLeadSurrogate() const
     return commonLeadSurrogate;
 }
 
-} } // namespace JSC::Yarr
+CharacterClassBitTable::CharacterClassBitTable(const CharacterClass& characterClass)
+{
+    constexpr unsigned bitsPerWord = 1 << wordShift;
+    static_assert(!(maxLimit % bitsPerWord));
+    static_assert((maxLimit >> wordShift) <= std::numeric_limits<uint16_t>::max());
+
+    Vector<uint64_t> bits(FillWith { }, maxLimit >> wordShift, 0);
+    auto addRange = [&](char32_t begin, char32_t end) {
+        if (begin >= maxLimit)
+            return;
+        end = std::min<char32_t>(end, maxLimit - 1);
+        unsigned firstWord = begin >> wordShift;
+        unsigned lastWord = end >> wordShift;
+        for (unsigned word = firstWord; word <= lastWord; ++word) {
+            uint64_t mask = ~0ULL;
+            if (word == firstWord)
+                mask &= ~0ULL << (begin % bitsPerWord);
+            if (word == lastWord)
+                mask &= ~0ULL >> (bitsPerWord - 1 - end % bitsPerWord);
+            bits[word] |= mask;
+        }
+    };
+    for (auto character : characterClass.m_matches8)
+        addRange(character, character);
+    for (auto range : characterClass.m_ranges8)
+        addRange(range.begin, range.end);
+    for (auto character : characterClass.m_matches32)
+        addRange(character, character);
+    for (auto range : characterClass.m_ranges32)
+        addRange(range.begin, range.end);
+    while (!bits.isEmpty() && !bits.last())
+        bits.removeLast();
+
+    Vector<uint64_t> uniqueWords(ReserveCapacityTag { }, bits.size());
+    for (size_t i = 0; i < bits.size(); ++i) {
+        if (!i || bits[i] != bits[i - 1])
+            uniqueWords.append(bits[i]);
+    }
+    std::ranges::sort(uniqueWords);
+    removeRepeatedElements(uniqueWords);
+
+    uint16_t wordIndex = 0;
+    m_wordIndices = FixedVector<uint16_t>::createWithSizeFromGenerator(bits.size(), [&](size_t i) {
+        if (!i || bits[i] != bits[i - 1])
+            wordIndex = std::ranges::lower_bound(uniqueWords, bits[i]) - uniqueWords.begin();
+        return wordIndex;
+    });
+    m_words = FixedVector<uint64_t>(WTF::move(uniqueWords));
+}
+
+class FirstCharacterBitmapBuilder {
+public:
+    explicit FirstCharacterBitmapBuilder(WTF::BitSet<256>& bitmap)
+        : m_bitmap(bitmap)
+    {
+    }
+
+    bool build(PatternDisjunction* body)
+    {
+        addDisjunction(body, 0);
+        return !m_gaveUp;
+    }
+
+private:
+    void setBit(char32_t c)
+    {
+        if (c <= 0xff)
+            m_bitmap.set(c);
+    }
+
+    // Collects X's Latin-1 members into `target`. Every entry is clamped to 0..0xff: BitSet::set()
+    // is unchecked, so an out-of-range member would be a wild write.
+    bool collectLatin1Members(const CharacterClass* cc, WTF::BitSet<256>& target)
+    {
+        if (cc->m_anyCharacter || !cc->m_strings.isEmpty()) {
+            m_gaveUp = true;
+            return false;
+        }
+        for (char32_t c : cc->m_matches8) {
+            ASSERT(isLatin1(c));
+            if (c <= 0xff)
+                target.set(c);
+        }
+        for (auto& range : cc->m_ranges8) {
+            ASSERT(isLatin1(range.begin));
+            char32_t end = std::min<char32_t>(range.end, 0xff);
+            for (char32_t c = range.begin; c <= end; ++c)
+                target.set(c);
+        }
+        return true;
+    }
+
+    void addCharacterClass(const CharacterClass* cc)
+    {
+        collectLatin1Members(cc, m_bitmap);
+    }
+
+    void addInvertedCharacterClass(const CharacterClass* cc)
+    {
+        // For an 8-bit subject, [^X] matches byte c iff c is not in X. matches8/ranges8 fully
+        // describe X's Latin-1 membership even when an m_table is also present, so the complement
+        // over 0..0xff is a sound filter.
+        WTF::BitSet<256> positive;
+        if (!collectLatin1Members(cc, positive))
+            return;
+        positive.invert();
+        m_bitmap.merge(positive);
+    }
+
+    // Sets `consumes` when the term definitely consumes >= 1 character, so it fully determines the
+    // first character and scanning can stop.
+    void addTerm(const PatternTerm& term, bool& consumes, unsigned depth)
+    {
+        using Type = PatternTerm::Type;
+        consumes = false;
+        if (m_gaveUp)
+            return;
+        if (term.m_matchDirection == Backward) {
+            m_gaveUp = true;
+            return;
+        }
+
+        switch (term.type) {
+        case Type::AssertionBOL:
+        case Type::AssertionEOL:
+        case Type::AssertionBOI:
+        case Type::AssertionEOI:
+        case Type::AssertionWordBoundary:
+        case Type::ParentheticalAssertion:
+            return;
+        case Type::PatternCharacter:
+            // A case-insensitive literal is always ASCII-alpha here (non-ASCII case-folding characters become character classes).
+            if (term.ignoreCase() && isASCIIAlpha(term.patternCharacter)) {
+                setBit(toASCIIUpper(term.patternCharacter));
+                setBit(toASCIILower(term.patternCharacter));
+            } else
+                setBit(term.patternCharacter);
+            consumes = term.quantityMinCount > 0;
+            return;
+        case Type::CharacterClass:
+            // Classes are already case-folded at construction.
+            if (term.invert())
+                addInvertedCharacterClass(term.characterClass);
+            else
+                addCharacterClass(term.characterClass);
+            consumes = term.quantityMinCount > 0;
+            return;
+        case Type::ParenthesesSubpattern: {
+            if (depth > 8) {
+                m_gaveUp = true;
+                return;
+            }
+            addDisjunction(term.parentheses.disjunction, depth + 1);
+            consumes = term.quantityMinCount > 0 && term.parentheses.disjunction->m_minimumSize >= 1;
+            return;
+        }
+        default:
+            m_gaveUp = true;
+            return;
+        }
+    }
+
+    // Returns true when the alternative definitely consumes >= 1 character. A false return with
+    // m_gaveUp unset means the alternative can complete without consuming anything (matches empty).
+    bool addAlternative(PatternAlternative* alternative, unsigned depth)
+    {
+        bool consumes = false;
+        for (auto& term : alternative->m_terms) {
+            if (consumes) {
+                // The first character is already pinned down, so no later term can add to the
+                // bitmap - with one exception. A DotStarEnclosure is the residue left behind by
+                // optimizeDotStarWrappedExpressions(), which DELETED a leading `^` and `.*` from
+                // this alternative. The surviving first term is therefore not where the match
+                // begins, so the bitmap we just built is a lie.
+                if (term.type == PatternTerm::Type::DotStarEnclosure) {
+                    m_gaveUp = true;
+                    return false;
+                }
+                continue;
+            }
+            addTerm(term, consumes, depth);
+            if (m_gaveUp)
+                return false;
+        }
+        return consumes;
+    }
+
+    void addDisjunction(PatternDisjunction* disjunction, unsigned depth)
+    {
+        for (auto& alternative : disjunction->m_alternatives) {
+            bool consumes = addAlternative(alternative.get(), depth);
+            if (m_gaveUp)
+                return;
+            // A top-level alternative that can complete without consuming any character means the
+            // pattern can match empty at position 0, so no first-character filter is sound. Nested
+            // paren disjunctions are allowed to match empty; the enclosing paren term's own
+            // `consumes` flag decides whether it contributes a guaranteed character.
+            if (!depth && !consumes) {
+                m_gaveUp = true;
+                return;
+            }
+        }
+    }
+
+    WTF::BitSet<256>& m_bitmap;
+    bool m_gaveUp { false };
+};
+
+// Computes the Latin-1 first-character fast-fail bitmap for a pattern. The bitmap content is the
+// same in every mode; only the precondition on where it may be applied differs, and that is
+// selected from the flags here.
+std::optional<WTF::BitSet<256>> computeFirstCharacterBitmap(StringView patternString, OptionSet<Flags> flags)
+{
+    ErrorCode errorCode = ErrorCode::NoError;
+    YarrPattern pattern(patternString, flags, errorCode);
+    if (hasError(errorCode) || !pattern.m_body)
+        return std::nullopt;
+    if (!pattern.sticky()) {
+        if (pattern.global() || pattern.m_containsModifiers)
+            return std::nullopt;
+        // Check the leading term rather than PatternAlternative::m_startsWithBOL: the parser sets
+        // that flag optimistically and recomputeStartsWithBOL() corrects it, but here an over-eager
+        // flag is a wrong answer rather than a lost optimization. \A anchors at the start of input
+        // regardless of the multiline flag, whereas a multiline ^ can also match after a line terminator.
+        for (auto& alternative : pattern.m_body->m_alternatives) {
+            if (alternative->m_terms.isEmpty())
+                return std::nullopt;
+            const PatternTerm& firstTerm = alternative->m_terms[0];
+            if ((firstTerm.type != PatternTerm::Type::AssertionBOI && (firstTerm.type != PatternTerm::Type::AssertionBOL || firstTerm.multiline())) || firstTerm.m_matchDirection != Forward)
+                return std::nullopt;
+        }
+    }
+    WTF::BitSet<256> bitmap;
+    FirstCharacterBitmapBuilder builder(bitmap);
+    if (!builder.build(pattern.m_body))
+        return std::nullopt;
+    return bitmap;
+}
+
+} // namespace JSC::Yarr
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END

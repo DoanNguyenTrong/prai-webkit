@@ -41,6 +41,8 @@
 #include "JSDOMFormData.h"
 #include "JSDOMPromise.h"
 #include "JSDOMPromiseDeferred.h"
+#include "Logging.h"
+#include "MIMEType.h"
 #include "ResourceError.h"
 #include "ResourceResponse.h"
 #include "Settings.h"
@@ -108,8 +110,9 @@ bool FetchBodyOwner::isDisturbedOrLocked() const
     return false;
 }
 
-void FetchBodyOwner::arrayBuffer(Ref<DeferredPromise>&& promise)
+void FetchBodyOwner::arrayBuffer(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (auto exception = loadingException()) {
         promise->reject(*exception);
         return;
@@ -127,8 +130,9 @@ void FetchBodyOwner::arrayBuffer(Ref<DeferredPromise>&& promise)
     m_body->arrayBuffer(*this, WTF::move(promise));
 }
 
-void FetchBodyOwner::blob(Ref<DeferredPromise>&& promise)
+void FetchBodyOwner::blob(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (auto exception = loadingException()) {
         promise->reject(*exception);
         return;
@@ -136,7 +140,7 @@ void FetchBodyOwner::blob(Ref<DeferredPromise>&& promise)
 
     if (isBodyNullOrOpaque()) {
         promise->resolveCallbackValueWithNewlyCreated<IDLInterface<Blob>>([this](auto& context) {
-            return Blob::create(&context, Vector<uint8_t> { }, Blob::normalizedContentType(extractMIMETypeFromMediaType(contentType())));
+            return FetchBodyConsumer::blobFromData(&context, { }, mimeType());
         });
         return;
     }
@@ -148,8 +152,9 @@ void FetchBodyOwner::blob(Ref<DeferredPromise>&& promise)
     m_body->blob(*this, WTF::move(promise));
 }
 
-void FetchBodyOwner::bytes(Ref<DeferredPromise>&& promise)
+void FetchBodyOwner::bytes(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (auto exception = loadingException()) {
         promise->reject(*exception);
         return;
@@ -167,12 +172,26 @@ void FetchBodyOwner::bytes(Ref<DeferredPromise>&& promise)
     m_body->bytes(*this, WTF::move(promise));
 }
 
-void FetchBodyOwner::cloneBody(JSDOMGlobalObject& globalObject, FetchBodyOwner& owner)
+std::optional<Exception> FetchBodyOwner::cloneBody(JSDOMGlobalObject& globalObject, FetchBodyOwner& owner)
 {
     m_loadingError = owner.m_loadingError;
     if (owner.isBodyNull())
-        return;
+        return { };
+
+    if (owner.m_body->isPendingStreamFormData()) {
+        // We cannot clone a PendingStream directly, we create a ReadableStream from it to ensure cloning works as expected.
+        auto streamOrException = owner.readableStream(globalObject);
+        if (streamOrException.hasException()) {
+            RELEASE_LOG_ERROR(ServiceWorker, "Unable to clone pending stream body");
+            return streamOrException.releaseException();
+        }
+        ASSERT(owner.m_body->readableStream());
+        if (owner.m_body->readableStream())
+            owner.m_body->setAsReadableStream();
+    }
+
     m_body = owner.m_body->clone(globalObject);
+    return { };
 }
 
 ExceptionOr<void> FetchBodyOwner::extractBody(FetchBody::Init&& value)
@@ -191,8 +210,9 @@ ExceptionOr<void> FetchBodyOwner::extractBody(FetchBody::Init&& value)
     return { };
 }
 
-void FetchBodyOwner::consumeOnceLoadingFinished(FetchBodyConsumer::Type type, Ref<DeferredPromise>&& promise)
+void FetchBodyOwner::consumeOnceLoadingFinished(FetchBodyConsumer::Type type, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (isDisturbedOrLocked()) {
         promise->reject(Exception { ExceptionCode::TypeError, "Body is disturbed or locked"_s });
         return;
@@ -201,8 +221,9 @@ void FetchBodyOwner::consumeOnceLoadingFinished(FetchBodyConsumer::Type type, Re
     m_body->consumeOnceLoadingFinished(type, WTF::move(promise));
 }
 
-void FetchBodyOwner::formData(Ref<DeferredPromise>&& promise)
+void FetchBodyOwner::formData(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (auto exception = loadingException()) {
         promise->reject(*exception);
         return;
@@ -216,7 +237,7 @@ void FetchBodyOwner::formData(Ref<DeferredPromise>&& promise)
     if (isBodyNullOrOpaque()) {
         if (isBodyNull()) {
             // If the content-type is 'application/x-www-form-urlencoded', a body is not required and we should package an empty byte sequence as per the specification.
-            if (auto formData = FetchBodyConsumer::packageFormData(protect(promise->scriptExecutionContext()).get(), contentType(), { })) {
+            if (auto formData = FetchBodyConsumer::packageFormData(protect(promise->scriptExecutionContext()).get(), mimeType(), { })) {
                 promise->resolve<IDLInterface<DOMFormData>>(*formData);
                 return;
             }
@@ -230,8 +251,9 @@ void FetchBodyOwner::formData(Ref<DeferredPromise>&& promise)
     m_body->formData(*this, WTF::move(promise));
 }
 
-void FetchBodyOwner::json(Ref<DeferredPromise>&& promise)
+void FetchBodyOwner::json(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (auto exception = loadingException()) {
         promise->reject(*exception);
         return;
@@ -249,8 +271,9 @@ void FetchBodyOwner::json(Ref<DeferredPromise>&& promise)
     m_body->json(*this, WTF::move(promise));
 }
 
-void FetchBodyOwner::text(Ref<DeferredPromise>&& promise)
+void FetchBodyOwner::text(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (auto exception = loadingException()) {
         promise->reject(*exception);
         return;
@@ -305,7 +328,7 @@ void FetchBodyOwner::blobLoadingSucceeded()
     if (RefPtr readableStreamSource = std::exchange(m_readableStreamSource, nullptr))
         readableStreamSource->close();
 
-    m_body->loadingSucceeded(contentType());
+    m_body->loadingSucceeded(mimeType());
     if (!m_blobLoader)
         return;
 
@@ -343,7 +366,7 @@ FetchBodyOwner::BlobLoader::BlobLoader(FetchBodyOwner& owner)
 
 FetchBodyOwner::BlobLoader::~BlobLoader() = default;
 
-void FetchBodyOwner::BlobLoader::didReceiveResponse(const ResourceResponse& response)
+void FetchBodyOwner::BlobLoader::didReceiveResponse(std::optional<ResourceLoaderIdentifier>, const ResourceResponse& response)
 {
     if (response.httpStatusCode() != httpStatus200OK)
         didFail({ });
@@ -399,34 +422,21 @@ ExceptionOr<void> FetchBodyOwner::createReadableStream(JSC::JSGlobalObject& stat
     }
 
     RefPtr context = scriptExecutionContext();
-    if (context && context->settingsValues().readableByteStreamFetchSourceEnabled) {
-        Ref readableStreamSource = FetchBodySource::createByteSource(*this);
-        Ref readableStream = ReadableStream::createReadableByteStream(globalObject, [readableStreamSource](auto& globalObject, auto& controller) {
-            return readableStreamSource->pull(globalObject, controller);
-        }, [readableStreamSource](auto& globalObject, auto& controller, auto&& value) {
-            return readableStreamSource->cancel(globalObject, controller, WTF::move(value));
-        }, {
-            .highwaterMark = 1,
-            .startSynchronously = ReadableStream::StartSynchronously::Yes,
-            .isSourceReachableFromOpaqueRoot = ReadableStream::IsSourceReachableFromOpaqueRoot::Yes
-        });
+    Ref readableStreamSource = FetchBodySource::create(*this);
+    Ref readableStream = ReadableStream::createReadableByteStream(globalObject, [readableStreamSource](auto& globalObject, auto& controller) {
+        return readableStreamSource->pull(globalObject, controller);
+    }, [readableStreamSource](auto& globalObject, auto& controller, auto&& value) {
+        return readableStreamSource->cancel(globalObject, controller, WTF::move(value));
+    }, {
+        .highwaterMark = 1,
+        .startSynchronously = ReadableStream::StartSynchronously::Yes,
+        .isSourceReachableFromOpaqueRoot = ReadableStream::IsSourceReachableFromOpaqueRoot::Yes
+    });
 
-        m_readableStreamSource = readableStreamSource.ptr();
-        readableStreamSource->setByteController(*readableStream->controller());
-        m_body->setReadableStream(WTF::move(readableStream));
+    m_readableStreamSource = readableStreamSource.ptr();
+    readableStreamSource->setByteController(*readableStream->controller());
+    m_body->setReadableStream(WTF::move(readableStream));
 
-        return { };
-    }
-
-    auto [fetchBodySource, readableStreamSource] = FetchBodySource::createNonByteSource(*this);
-    m_readableStreamSource = WTF::move(fetchBodySource);
-
-    auto streamOrException = ReadableStream::create(downcast<JSDOMGlobalObject>(state), readableStreamSource);
-    if (streamOrException.hasException()) [[unlikely]] {
-        m_readableStreamSource = nullptr;
-        return streamOrException.releaseException();
-    }
-    m_body->setReadableStream(streamOrException.releaseReturnValue());
     return { };
 }
 
@@ -467,6 +477,12 @@ std::optional<Exception> FetchBodyOwner::loadingException() const
     });
 }
 
+// https://fetch.spec.whatwg.org/#concept-body-mime-type
+std::optional<MIMEType> FetchBodyOwner::mimeType() const
+{
+    return extractMIMEType(m_headers->internalHeaders());
+}
+
 bool FetchBodyOwner::virtualHasPendingActivity() const
 {
     return !!m_blobLoader || (m_body && m_body->hasConsumerPendingActivity());
@@ -497,6 +513,16 @@ void FetchBodyOwner::setLoadingError(ResourceError&& error)
         return;
 
     m_loadingError = WTF::move(error);
+}
+
+bool FetchBodyOwner::hasClonedReadableStream() const
+{
+    if (isBodyNull())
+        return false;
+
+    RefPtr readableStreamSource = m_readableStreamSource;
+    RefPtr readableStream = body().readableStream();
+    return readableStreamSource && readableStream && readableStream->controller() != readableStreamSource->controller();
 }
 
 } // namespace WebCore

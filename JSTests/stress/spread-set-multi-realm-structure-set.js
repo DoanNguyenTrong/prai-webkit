@@ -7,8 +7,7 @@
 // path rather than quietly falling back to the slow path.
 //
 // Unlike the other cross-realm spread tests, this one is not a bug reproduction - it fails only if
-// the fix over-restricts - so it is not gated on $secAccel3Removed. With the fix removed the fold
-// falls back to the slow path and the assertions below still have to hold.
+// the fix over-restricts. With the fix removed the fold falls back to the slow path and the assertions below still have to hold.
 
 function shouldBe(actual, expected) {
     if (actual !== expected)

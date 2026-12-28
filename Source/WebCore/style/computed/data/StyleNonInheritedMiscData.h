@@ -43,13 +43,13 @@
 #include <WebCore/StyleOpacity.h>
 #include <WebCore/StyleOrder.h>
 #include <WebCore/StyleResize.h>
+#include <WebCore/StyleTextOverflow.h>
 #include <WebCore/StyleTransitions.h>
 #include <wtf/DataRef.h>
 #include <wtf/Ref.h>
 #include <wtf/RefCounted.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 class DeprecatedFlexibleBoxData;
 class FilterData;
@@ -72,7 +72,7 @@ public:
     void dumpDifferences(TextStream&, const NonInheritedMiscData&) const;
 #endif
 
-    bool NODELETE hasFilters() const;
+    NODELETE bool hasFilters() const;
 
     // This is here to pack in with m_refCount.
     Opacity opacity;
@@ -101,18 +101,19 @@ public:
     ObjectPosition objectPosition;
     ObjectViewBox objectViewBox;
     Order order;
+    TextOverflow textOverflow;
 
-    PREFERRED_TYPE(bool) unsigned hasAttrContent : 1 { false };
-    PREFERRED_TYPE(bool) unsigned hasDisplayAffectedByAnimations : 1 { false };
 #if ENABLE(DARK_MODE_CSS)
     PREFERRED_TYPE(bool) unsigned hasExplicitlySetColorScheme : 1 { false };
 #endif
     PREFERRED_TYPE(bool) unsigned hasExplicitlySetDirection : 1 { false };
+    PREFERRED_TYPE(bool) unsigned hasExplicitlySetUserSelect : 1 { false };
+    PREFERRED_TYPE(bool) unsigned hasExplicitlySetWebkitUserSelect : 1 { false };
     PREFERRED_TYPE(bool) unsigned hasExplicitlySetWritingMode : 1 { false };
     PREFERRED_TYPE(TableLayoutType) unsigned tableLayout : 1;
     PREFERRED_TYPE(StyleAppearance) unsigned appearance : appearanceBitWidth;
     PREFERRED_TYPE(StyleAppearance) unsigned usedAppearance : appearanceBitWidth;
-    PREFERRED_TYPE(bool) unsigned textOverflow : 1; // Whether or not lines that spill out should be truncated with "..."
+    PREFERRED_TYPE(UserSelect) unsigned userSelect : 2;
     PREFERRED_TYPE(UserDrag) unsigned userDrag : 2;
     PREFERRED_TYPE(ObjectFit) unsigned objectFit : 3;
     PREFERRED_TYPE(Resize) unsigned resize : 3;
@@ -122,5 +123,4 @@ private:
     NonInheritedMiscData(const NonInheritedMiscData&);
 };
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

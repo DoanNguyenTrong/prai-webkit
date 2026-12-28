@@ -47,14 +47,14 @@ public:
 
     DocumentFragment& fragmentForInsertion() const;
     DocumentFragment& content() const;
-    DocumentFragment* NODELETE contentIfAvailable() const;
+    NODELETE DocumentFragment* contentIfAvailable() const LIFETIME_BOUND;
 
     const AtomString& shadowRootMode() const;
     const AtomString& shadowRootSlotAssignment() const;
 
-    void setDeclarativeShadowRoot(ShadowRoot&);
+    NODELETE void setDeclarativeShadowRoot(ShadowRoot&);
 
-    void adoptDeserializedContent(Ref<TemplateContentDocumentFragment>&&);
+    NODELETE void adoptDeserializedContent(Ref<TemplateContentDocumentFragment>&&);
 
 private:
     HTMLTemplateElement(const QualifiedName&, Document&);
@@ -62,6 +62,8 @@ private:
     Ref<Node> cloneNodeInternal(Document&, CloningOperation, CustomElementRegistry*) const final;
     SerializedNode serializeNode(CloningOperation) const final;
     void didMoveToNewDocument(Document& oldDocument, Document& newDocument) final;
+
+    void finishParsingChildren() final;
 
     const RefPtr<TemplateContentDocumentFragment> m_content;
     WeakPtr<ShadowRoot, WeakPtrImplWithEventTargetData> m_declarativeShadowRoot;

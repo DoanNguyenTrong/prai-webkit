@@ -310,7 +310,7 @@ WI.ColorPicker = class ColorPicker extends WI.Object
 
         let format = this._color.format;
         let gamut = this._color.gamut;
-        let components = null;
+        let components;
         if (format === WI.Color.Format.HSL || format === WI.Color.Format.HSLA) {
             components = this._colorSquare.tintedColor.hsl.concat(opacity);
             if (opacity !== 1)
@@ -414,7 +414,7 @@ WI.ColorPicker = class ColorPicker extends WI.Object
             break;
 
         default:
-            console.error(`Unknown color format: ${this._color.format}`);
+            console.assert(false, this._color);
             return;
         }
 
@@ -448,7 +448,8 @@ WI.ColorPicker = class ColorPicker extends WI.Object
             break;
 
         default:
-            console.error(`Unknown color format: ${this._color.format}`);
+            console.assert(false, this._color);
+            break;
         }
 
         if (this._color.alpha !== 1 || this._needsAlphaColorInput())

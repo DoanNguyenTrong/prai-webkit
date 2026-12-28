@@ -29,7 +29,6 @@
 #if ENABLE(B3_JIT)
 
 #include "AirAllocateRegistersAndStackAndGenerateCode.h"
-#include "AirAllocateRegistersByGraphColoring.h"
 #include "AirAllocateRegistersByGreedy.h"
 #include "AirAllocateStackByGraphColoring.h"
 #include "AirCode.h"
@@ -54,7 +53,7 @@
 #include "DisallowMacroScratchRegisterUsage.h"
 #include <wtf/IndexMap.h>
 
-namespace JSC { namespace B3 { namespace Air {
+namespace JSC::B3::Air {
 
 void prepareForGeneration(Code& code)
 {
@@ -111,10 +110,7 @@ void prepareForGeneration(Code& code)
 
     // Register allocation for all the Tmps that do not have a corresponding machine
     // register. After this phase, every Tmp has a reg.
-    if (Options::airUseGreedyRegAlloc())
-        allocateRegistersByGreedy(code);
-    else
-        allocateRegistersByGraphColoring(code);
+    allocateRegistersByGreedy(code);
 
     if (Options::logAirRegisterPressure()) {
         dataLog("Register pressure after register allocation:\n");
@@ -139,16 +135,16 @@ void prepareForGeneration(Code& code)
     // phase.
     simplifyCFG(code);
 
-    // This is needed to satisfy a requirement of B3::StackmapValue. This also removes dead
-    // code. We can avoid running this when certain optimizations are disabled.
+    // Not worth a whole-graph liveness scan just for the dead assignments it also kills, so this runs
+    // only for the used-register set that B3::StackmapValue reports to a patchpoint's generator.
     bool cfgMayHaveChanged = false;
-    if (code.optLevel() >= 2 || code.needsUsedRegisters())
+    if (code.needsUsedRegisters())
         cfgMayHaveChanged |= reportUsedRegisters(code);
 
     // Attempt to remove false dependencies between instructions created by partial register changes.
     // This must be executed as late as possible as it depends on the instructions order and register
-    // use. We _must_ run this after reportUsedRegisters(), since that kills variable assignments
-    // that seem dead. Luckily, this phase does not change register liveness, so that's OK.
+    // use, and it must follow reportUsedRegisters() when that runs, since that kills variable
+    // assignments that seem dead. Luckily, this phase does not change register liveness, so that's OK.
     fixPartialRegisterStalls(code);
 
     // Actually create entrypoints.
@@ -184,9 +180,7 @@ static void generateWithAlreadyAllocatedRegisters(Code& code, CCallHelpers& jit)
 {
     CompilerTimingScope timingScope("Air"_s, "generateWithAlreadyAllocatedRegisters"_s);
 
-#if !CPU(ARM)
     DisallowMacroScratchRegisterUsage disallowScratch(jit);
-#endif
 
     // And now, we generate code.
     GenerationContext context;
@@ -194,7 +188,7 @@ static void generateWithAlreadyAllocatedRegisters(Code& code, CCallHelpers& jit)
     context.blockLabels.resize(code.size());
     for (BasicBlock* block : code)
         context.blockLabels[block] = Box<CCallHelpers::Label>::create();
-    IndexMap<BasicBlock*, CCallHelpers::JumpList> blockJumps(code.size());
+    context.blockJumps.resize(code.size());
 
     auto link = [&] (CCallHelpers::Jump jump, BasicBlock* target) {
         if (context.blockLabels[target]->isSet()) {
@@ -202,12 +196,13 @@ static void generateWithAlreadyAllocatedRegisters(Code& code, CCallHelpers& jit)
             return;
         }
 
-        blockJumps[target].append(jump);
+        context.blockJumps[target].append(jump);
     };
 
     PCToOriginMap& pcToOriginMap = code.proc().pcToOriginMap();
+    bool shouldPreserveB3Origins = code.shouldPreserveB3Origins();
     auto addItem = [&] (Inst& inst) {
-        if (!code.shouldPreserveB3Origins())
+        if (!shouldPreserveB3Origins)
             return;
         if (inst.origin)
             pcToOriginMap.appendItem(jit.labelIgnoringWatchpoints(), inst.origin->origin());
@@ -217,87 +212,91 @@ static void generateWithAlreadyAllocatedRegisters(Code& code, CCallHelpers& jit)
 
     Disassembler* disassembler = code.disassembler();
 
-    for (BasicBlock* block : code) {
-        context.currentBlock = block;
-        context.indexInBlock = UINT_MAX;
-        blockJumps[block].link(&jit);
-        CCallHelpers::Label label = jit.label();
-        *context.blockLabels[block] = label;
-
-        if (disassembler)
-            disassembler->startBlock(block, jit); 
-
-        if (std::optional<unsigned> entrypointIndex = code.entrypointIndex(block)) {
-            ASSERT(code.isEntrypoint(block));
-
-            if (disassembler)
-                disassembler->startEntrypoint(jit); 
-
-            code.prologueGeneratorForEntrypoint(*entrypointIndex)->run(jit, code);
+#if HAVE(MUST_TAIL_CALL)
+    if (!disassembler && Options::useAirTailCallCodeGenerator())
+        generateCode(code, jit, context);
+    else
+#endif
+    {
+        for (BasicBlock* block : code) {
+            context.currentBlock = block;
+            context.nextBlock = code.findNextBlock(block);
+            context.indexInBlock = UINT_MAX;
+            context.blockJumps[block].link(&jit);
+            CCallHelpers::Label label = jit.label();
+            *context.blockLabels[block] = label;
 
             if (disassembler)
-                disassembler->endEntrypoint(jit); 
-        } else
-            ASSERT(!code.isEntrypoint(block));
-        
-        ASSERT(block->size() >= 1);
-        for (unsigned i = 0; i < block->size() - 1; ++i) {
-            context.indexInBlock = i;
-            Inst& inst = block->at(i);
-            addItem(inst);
-            auto start = jit.labelIgnoringWatchpoints();
-            CCallHelpers::Jump jump = inst.generate(jit, context);
-            ASSERT_UNUSED(jump, !jump.isSet());
-            auto end = jit.labelIgnoringWatchpoints();
-            if (disassembler)
-                disassembler->addInst(&inst, start, end);
-        }
+                disassembler->startBlock(block, jit);
 
-        context.indexInBlock = block->size() - 1;
-        
-        if (block->last().kind.opcode == Jump
-            && block->successorBlock(0) == code.findNextBlock(block))
-            continue;
+            if (std::optional<unsigned> entrypointIndex = code.entrypointIndex(block)) {
+                ASSERT(code.isEntrypoint(block));
 
-        if (isReturn(block->last().kind.opcode)) {
-            // We currently don't represent the full prologue/epilogue in Air, so we need to
-            // have this override.
+                if (disassembler)
+                    disassembler->startEntrypoint(jit);
+                code.prologueGeneratorForEntrypoint(*entrypointIndex)->run(jit, code, context);
+                if (disassembler)
+                    disassembler->endEntrypoint(jit);
+            } else
+                ASSERT(!code.isEntrypoint(block));
+
+            ASSERT(block->size() >= 1);
+            for (unsigned i = 0; i < block->size() - 1; ++i) {
+                context.indexInBlock = i;
+                Inst& inst = block->at(i);
+                addItem(inst);
+                auto start = disassembler ? jit.labelIgnoringWatchpoints() : CCallHelpers::Label();
+                CCallHelpers::Jump jump = inst.generate(jit, context);
+                ASSERT_UNUSED(jump, !jump.isSet());
+                if (disassembler)
+                    disassembler->addInst(&inst, start, jit.labelIgnoringWatchpoints());
+            }
+
+            context.indexInBlock = block->size() - 1;
+
+            if (block->last().kind.opcode == Jump
+                && block->successorBlock(0) == context.nextBlock)
+                continue;
+
+            if (isReturn(block->last().kind.opcode)) {
+                // We currently don't represent the full prologue/epilogue in Air, so we need to
+                // have this override.
+                addItem(block->last());
+                auto start = disassembler ? jit.labelIgnoringWatchpoints() : CCallHelpers::Label();
+                code.emitEpilogue(jit);
+                if (disassembler)
+                    disassembler->addInst(&block->last(), start, jit.labelIgnoringWatchpoints());
+                continue;
+            }
+
             addItem(block->last());
-            auto start = jit.labelIgnoringWatchpoints();
-            code.emitEpilogue(jit);
-            auto end = jit.labelIgnoringWatchpoints();
+            auto start = disassembler ? jit.labelIgnoringWatchpoints() : CCallHelpers::Label();
+            CCallHelpers::Jump jump = block->last().generate(jit, context);
             if (disassembler)
-                disassembler->addInst(&block->last(), start, end);
-            continue;
-        }
+                disassembler->addInst(&block->last(), start, jit.labelIgnoringWatchpoints());
 
-        addItem(block->last());
-        auto start = jit.labelIgnoringWatchpoints();
-        CCallHelpers::Jump jump = block->last().generate(jit, context);
-        auto end = jit.labelIgnoringWatchpoints();
-        if (disassembler)
-            disassembler->addInst(&block->last(), start, end);
-
-        // The jump won't be set for patchpoints. It won't be set for Oops because then it won't have
-        // any successors.
-        if (jump.isSet()) {
-            switch (block->numSuccessors()) {
-            case 1:
-                link(jump, block->successorBlock(0));
-                break;
-            case 2:
-                link(jump, block->successorBlock(0));
-                if (block->successorBlock(1) != code.findNextBlock(block))
-                    link(jit.jump(), block->successorBlock(1));
-                break;
-            default:
-                RELEASE_ASSERT_NOT_REACHED();
-                break;
+            // The jump won't be set for patchpoints. It won't be set for Oops because then it won't have
+            // any successors.
+            if (jump.isSet()) {
+                switch (block->numSuccessors()) {
+                case 1:
+                    link(jump, block->successorBlock(0));
+                    break;
+                case 2:
+                    link(jump, block->successorBlock(0));
+                    if (block->successorBlock(1) != context.nextBlock)
+                        link(jit.jump(), block->successorBlock(1));
+                    break;
+                default:
+                    RELEASE_ASSERT_NOT_REACHED();
+                    break;
+                }
             }
         }
     }
-    
+
     context.currentBlock = nullptr;
+    context.nextBlock = nullptr;
     context.indexInBlock = UINT_MAX;
     
     Vector<CCallHelpers::Label> entrypointLabels(code.numEntrypoints());
@@ -329,6 +328,6 @@ void generate(Code& code, CCallHelpers& jit)
         code.m_generateAndAllocateRegisters->generate(jit);
 }
 
-} } } // namespace JSC::B3::Air
+} // namespace JSC::B3::Air
 
 #endif // ENABLE(B3_JIT)

@@ -25,17 +25,34 @@
 
 #include "config.h"
 
+#include "IPCEvent.h"
 #include "StreamClientConnectionBuffer.h"
 #include "StreamServerConnectionBuffer.h"
 #include "Helpers/Test.h"
 
 namespace TestWebKitAPI {
 
+// The client waits on an Event for ring buffer backpressure, and the matching Signal normally
+// travels to the server in StreamServerConnectionHandle. These tests exercise the buffer on its
+// own, so they hold on to the Signal to keep the Event's sender alive.
+struct ClientBuffer {
+    std::optional<IPC::Signal> signal;
+    std::optional<IPC::StreamClientConnectionBuffer> buffer;
+};
+
+static ClientBuffer createClientBuffer(unsigned dataSizeLog2)
+{
+    auto pair = IPC::createEventSignalPair();
+    if (!pair)
+        return { };
+    return { WTF::move(pair->signal), IPC::StreamClientConnectionBuffer::create(dataSizeLog2, WTF::move(pair->event)) };
+}
+
 TEST(StreamConnectionBufferTests, CreateWorks)
 {
-    auto buffer = IPC::StreamClientConnectionBuffer::create(8);
-    ASSERT_TRUE(buffer.has_value());
-    auto& b = *buffer;
+    auto client = createClientBuffer(8);
+    ASSERT_TRUE(client.buffer.has_value());
+    auto& b = *client.buffer;
     EXPECT_NE(b.span().data(), nullptr);
     EXPECT_EQ(b.dataSize(), 256u);
     {
@@ -43,9 +60,9 @@ TEST(StreamConnectionBufferTests, CreateWorks)
         ASSERT_TRUE(server.has_value());
         EXPECT_EQ(b.dataSize(), server->dataSize());
     }
-    auto buffer2 = IPC::StreamClientConnectionBuffer::create(24);
-    ASSERT_TRUE(buffer2.has_value());
-    auto& b2 = *buffer2;
+    auto client2 = createClientBuffer(24);
+    ASSERT_TRUE(client2.buffer.has_value());
+    auto& b2 = *client2.buffer;
     EXPECT_NE(b2.span().data(), nullptr);
     EXPECT_EQ(b2.dataSize(), 16777216u);
     {
@@ -64,18 +81,18 @@ public:
 
     void SetUp() override
     {
-        m_client = IPC::StreamClientConnectionBuffer::create(bufferSizeLog2());
-        ASSERT(m_client);
-        m_maybeServer = IPC::StreamServerConnectionBuffer::map(m_client->createHandle());
+        m_client = createClientBuffer(bufferSizeLog2());
+        ASSERT(m_client.buffer);
+        m_maybeServer = IPC::StreamServerConnectionBuffer::map(m_client.buffer->createHandle());
     }
 
-    IPC::StreamClientConnectionBuffer& client() { return *m_client; }
+    IPC::StreamClientConnectionBuffer& client() { return *m_client.buffer; }
     IPC::StreamServerConnectionBuffer& server() { return *m_maybeServer; }
     bool isValid() const { return m_maybeServer.has_value(); }
 
 protected:
     static constexpr size_t minimumSize = IPC::StreamConnectionEncoder::minimumMessageSize;
-    std::optional<IPC::StreamClientConnectionBuffer> m_client;
+    ClientBuffer m_client;
     std::optional<IPC::StreamServerConnectionBuffer> m_maybeServer;
 };
 
@@ -128,6 +145,111 @@ TEST_P(StreamConnectionBufferTest, ClientWritesFullVisibleInServer)
     auto serverSpan = server().tryAcquire();
     ASSERT_EQ(expectedServerSize, serverSpan->size());
     expectFilled(*serverSpan);
+}
+
+TEST_P(StreamConnectionBufferTest, ServerDoesNotReadPastReleaseAll)
+{
+    ASSERT_TRUE(isValid());
+    {
+        auto span = client().tryAcquire(0_s);
+        ASSERT_TRUE(span.has_value());
+        fill(span->first(3 * minimumSize));
+        client().release(3 * minimumSize);
+    }
+    {
+        auto span = server().tryAcquire();
+        ASSERT_TRUE(span.has_value());
+        EXPECT_EQ(span->size(), 3 * minimumSize);
+        server().release(minimumSize);
+        server().releaseAll();
+    }
+    EXPECT_FALSE(server().tryAcquire().has_value());
+
+    auto replySpan = client().tryAcquireAll(0_s);
+    ASSERT_TRUE(replySpan.has_value());
+    {
+        auto span = client().tryAcquire(0_s);
+        ASSERT_TRUE(span.has_value());
+        EXPECT_EQ(span->size(), client().dataSize() - 1);
+        fill(span->first(minimumSize));
+        EXPECT_EQ(client().release(minimumSize), IPC::StreamClientConnectionBuffer::WakeUpServer::Yes);
+    }
+    auto span = server().tryAcquire();
+    ASSERT_TRUE(span.has_value());
+    EXPECT_EQ(span->size(), minimumSize);
+    expectFilled(*span);
+}
+
+TEST_P(StreamConnectionBufferTest, ClientSeesSpaceFreedAfterItsKnownSpaceRunsOut)
+{
+    ASSERT_TRUE(isValid());
+    size_t half = client().dataSize() / 2;
+    {
+        auto span = client().tryAcquire(0_s);
+        ASSERT_TRUE(span.has_value());
+        fill(span->first(half));
+        client().release(half);
+    }
+    {
+        auto span = client().acquireNoWait();
+        ASSERT_TRUE(span.has_value());
+        EXPECT_EQ(span->size(), half - 1);
+        client().release(span->size());
+    }
+    EXPECT_FALSE(client().acquireNoWait().has_value());
+    {
+        auto span = server().tryAcquire();
+        ASSERT_TRUE(span.has_value());
+        EXPECT_EQ(span->size(), client().dataSize() - 1);
+        expectFilled(span->first(half));
+        server().release(half);
+    }
+    auto span = client().acquireNoWait();
+    ASSERT_TRUE(span.has_value());
+    EXPECT_EQ(span->size(), half - 1);
+}
+
+TEST_P(StreamConnectionBufferTest, ClientAcquireLargerNoWaitRereadsServerOffset)
+{
+    ASSERT_TRUE(isValid());
+    size_t quarter = client().dataSize() / 4;
+    {
+        auto span = client().tryAcquire(0_s);
+        ASSERT_TRUE(span.has_value());
+        EXPECT_EQ(span->size(), client().dataSize() - 1);
+        fill(*span);
+        client().release(span->size());
+    }
+    {
+        auto span = server().tryAcquire();
+        ASSERT_TRUE(span.has_value());
+        EXPECT_EQ(span->size(), client().dataSize() - 1);
+        expectFilled(*span);
+        server().release(2 * quarter);
+    }
+    // The client wraps to offset 0 and reads the server offset, 2 * quarter.
+    {
+        auto span = client().acquireNoWait();
+        ASSERT_TRUE(span.has_value());
+        EXPECT_EQ(span->size(), 2 * quarter - 1);
+    }
+    // The server frees another quarter. The client does not read the server offset again while its known span holds a message.
+    server().release(quarter);
+    {
+        auto span = client().acquireNoWait();
+        ASSERT_TRUE(span.has_value());
+        EXPECT_EQ(span->size(), 2 * quarter - 1);
+    }
+    // A message larger than the known span: reading the server offset again shows the space the server freed.
+    {
+        auto span = client().acquireLargerNoWait(2 * quarter - 1);
+        ASSERT_TRUE(span.has_value());
+        EXPECT_EQ(span->size(), 3 * quarter - 1);
+    }
+    EXPECT_FALSE(client().acquireLargerNoWait(3 * quarter - 1).has_value());
+    auto span = client().acquireNoWait();
+    ASSERT_TRUE(span.has_value());
+    EXPECT_EQ(span->size(), 3 * quarter - 1);
 }
 
 INSTANTIATE_TEST_SUITE_P(StreamConnectionBufferSizedTests,

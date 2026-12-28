@@ -27,9 +27,80 @@
 
 #include "ArrayProfile.h"
 #include "BytecodeStructs.h"
+#include "JSAsyncFunctionGenerator.h"
+#include "JSAsyncGenerator.h"
+#include "JSGenerator.h"
+#include "JSInternalFieldObjectImpl.h"
+#include "JSLexicalEnvironment.h"
+#include "ScopeOffset.h"
 #include "ValueProfile.h"
+#include <wtf/BitVector.h>
 
 namespace JSC {
+
+// A generator body saves its locals into trailing slots of its generator object, where slot is an
+// internal field index. A module with top-level await saves them into its module environment,
+// where slot is a ScopeOffset.
+inline ptrdiff_t offsetOfGeneratorFrameSlot(CodeType codeType, unsigned slot)
+{
+    if (codeType == ModuleCode)
+        return JSLexicalEnvironment::offsetOfVariable(ScopeOffset(slot));
+    return JSInternalFieldObjectImpl<>::offsetOfInternalField(slot);
+}
+
+template<typename Functor>
+inline decltype(auto) visitGeneratorFrame(JSCell* frame, const Functor& functor)
+{
+    switch (frame->type()) {
+    case JSGeneratorType:
+        return functor(uncheckedDowncast<JSGenerator>(frame));
+    case JSAsyncGeneratorType:
+        return functor(uncheckedDowncast<JSAsyncGenerator>(frame));
+    case JSAsyncFunctionGeneratorType:
+        return functor(uncheckedDowncast<JSAsyncFunctionGenerator>(frame));
+    default:
+        RELEASE_ASSERT_NOT_REACHED();
+    }
+}
+
+inline WriteBarrierBase<Unknown>& generatorFrameSlot(CodeType codeType, JSCell* frame, unsigned slot)
+{
+    if (codeType == ModuleCode)
+        return uncheckedDowncast<JSLexicalEnvironment>(frame)->variableAt(ScopeOffset(slot));
+    return visitGeneratorFrame(frame, [&]<typename Generator>(Generator* generator) -> WriteBarrierBase<Unknown>& {
+        return generator->frameSlots()[slot - Generator::firstFrameSlotIndex];
+    });
+}
+
+// The body's bytecode can be regenerated after the wrapper allocated the generator.
+inline void validateGeneratorFrameSlots(CodeType codeType, JSCell* frame, unsigned firstSlot, unsigned numberOfSlots)
+{
+    if (codeType == ModuleCode)
+        return;
+    visitGeneratorFrame(frame, [&]<typename Generator>(Generator* generator) {
+        RELEASE_ASSERT(firstSlot == Generator::firstFrameSlotIndex);
+        RELEASE_ASSERT(numberOfSlots <= generator->numberOfFrameSlots());
+    });
+}
+
+// Keep in sync with LowLevelInterpreter64.asm.
+// FIXME: Pass the rank to the functor so callers stop tracking m_valueProfile themselves.
+template<typename Block, typename Bytecode, typename Functor>
+void forEachLiveGeneratorLocal(Block* codeBlock, const Bytecode& bytecode, const Functor& functor)
+{
+    unsigned slot = bytecode.m_firstSlot;
+    codeBlock->bitVector(bytecode.m_liveLocals).forEachSetBit([&](size_t index) {
+        functor(virtualRegisterForLocal(index), slot++);
+    });
+}
+
+template<typename Block, typename Functor>
+void forEachClearedGeneratorSlot(Block* codeBlock, const OpSaveGeneratorLocals& bytecode, const Functor& functor)
+{
+    unsigned liveLocals = codeBlock->bitVector(bytecode.m_liveLocals).bitCount();
+    for (unsigned slot = liveLocals; slot < bytecode.m_numberOfSlots; ++slot)
+        functor(bytecode.m_firstSlot + slot);
+}
 
 template <typename Bytecode>
 unsigned valueProfileOffsetFor(const Bytecode& bytecode, unsigned checkpointIndex)
@@ -137,7 +208,8 @@ unsigned argumentCountIncludingThisFor(const Bytecode& bytecode, unsigned checkp
         ASSERT(checkpointIndex == OpIteratorNext::computeNext);
         return 1;
     } else if constexpr (Bytecode::opcodeID == op_async_iterator_next) {
-        return 1;
+        // yield* forwards a resume value to next() (m_hasValue); for-await calls next() with just `this`.
+        return bytecode.m_hasValue ? 2 : 1;
     } else
         return bytecode.m_argc;
 }
@@ -166,6 +238,14 @@ CallLinkInfo& callLinkInfoFor(BytecodeMetadata& metadata, unsigned checkpointInd
 {
     UNUSED_PARAM(checkpointIndex);
     return metadata.m_callLinkInfo;
+}
+
+// op_async_iterator_next has no stored VirtualRegister for its optional resume value: like op_call's
+// argc/argv model, it's call argument index 1, addressed via m_stackOffset. Only valid when m_hasValue.
+inline VirtualRegister resumeValueOperandFor(const OpAsyncIteratorNext& bytecode)
+{
+    ASSERT(bytecode.m_hasValue);
+    return virtualRegisterForArgumentIncludingThis(1, -static_cast<int>(bytecode.m_stackOffset));
 }
 
 } // namespace JSC

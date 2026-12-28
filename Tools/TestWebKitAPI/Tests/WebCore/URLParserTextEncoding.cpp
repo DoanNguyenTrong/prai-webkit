@@ -70,8 +70,10 @@ struct ExpectedParts {
 template<typename T, typename U>
 bool eq(T&& s1, U&& s2)
 {
-    EXPECT_STREQ(s1.utf8().data(), s2.utf8().data());
-    return s1.utf8() == s2.utf8();
+    // Compared as UTF-8 bytes, matching the returned condition, so that a null String
+    // matches an empty one.
+    EXPECT_EQ(makeUTF8CString(s1), makeUTF8CString(s2));
+    return makeUTF8CString(s1) == makeUTF8CString(s2);
 }
 
 static String insertTabAtLocation(StringView string, size_t location)
@@ -92,10 +94,10 @@ const TestTabs testTabsValueForSurrogatePairs = TestTabs::No;
 
 static void checkURL(const String& urlString, const PAL::TextEncoding* encoding, const ExpectedParts& parts, TestTabs testTabs = TestTabs::Yes)
 {
-    auto url = URL({ }, urlString, encoding);
+    auto url = URL({ }, urlString.impl(), encoding);
     EXPECT_TRUE(eq(parts.protocol, url.protocol()));
-    EXPECT_TRUE(eq(parts.user, url.user()));
-    EXPECT_TRUE(eq(parts.password, url.password()));
+    EXPECT_TRUE(eq(parts.user, url.decodedUsername()));
+    EXPECT_TRUE(eq(parts.password, url.decodedPassword()));
     EXPECT_TRUE(eq(parts.host, url.host()));
     EXPECT_EQ(parts.port, url.port().value_or(0));
     EXPECT_TRUE(eq(parts.path, url.path()));
@@ -116,10 +118,10 @@ static void checkURL(const String& urlString, const PAL::TextEncoding* encoding,
 
 static void checkURL(const String& urlString, const String& baseURLString, const PAL::TextEncoding* encoding, const ExpectedParts& parts, TestTabs testTabs = TestTabs::Yes)
 {
-    auto url = URL(URL({ }, baseURLString), urlString, encoding);
+    auto url = URL(URL({ }, baseURLString.impl()), urlString.impl(), encoding);
     EXPECT_TRUE(eq(parts.protocol, url.protocol()));
-    EXPECT_TRUE(eq(parts.user, url.user()));
-    EXPECT_TRUE(eq(parts.password, url.password()));
+    EXPECT_TRUE(eq(parts.user, url.decodedUsername()));
+    EXPECT_TRUE(eq(parts.password, url.decodedPassword()));
     EXPECT_TRUE(eq(parts.host, url.host()));
     EXPECT_EQ(parts.port, url.port().value_or(0));
     EXPECT_TRUE(eq(parts.path, url.path()));

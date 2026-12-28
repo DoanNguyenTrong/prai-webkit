@@ -76,9 +76,7 @@ protected:
     void setCurrentMediaSession(std::optional<WebCore::MediaSessionIdentifier>);
 
 #if USE(AUDIO_SESSION)
-    void setAudioSessionCategory(WebCore::AudioSessionCategory, WebCore::AudioSessionMode, WebCore::RouteSharingPolicy);
     void setAudioSessionPreferredBufferSize(uint64_t);
-    void tryToSetAudioSessionActive(bool);
 #endif
 
     void didReceiveMessage(IPC::Connection&, IPC::Decoder&);
@@ -90,16 +88,18 @@ protected:
     std::optional<SharedPreferencesForWebProcess> sharedPreferencesForWebProcess() const;
 
 private:
-    RemoteMediaSessionState& currentSessionState(const WebCore::PlatformMediaSessionInterface&);
+    RemoteMediaSessionState& currentSessionState(const WebCore::PlatformMediaSessionInterface&) LIFETIME_BOUND;
     RemoteMediaSessionState fullSessionState(const WebCore::PlatformMediaSessionInterface&);
     void updateCachedSessionState(const WebCore::PlatformMediaSessionInterface&, RemoteMediaSessionState&);
 
     void addSession(WebCore::PlatformMediaSessionInterface&) final;
     void removeSession(WebCore::PlatformMediaSessionInterface&) final;
     void setCurrentSession(WebCore::PlatformMediaSessionInterface&) final;
-    void sessionWillBeginPlayback(WebCore::PlatformMediaSessionInterface&, CompletionHandler<void(bool)>&&) final;
+    void sessionDidCompleteAdmission(WebCore::PlatformMediaSessionInterface&) final;
+    void sessionCanProduceAudioChangedWhilePlaying(WebCore::PlatformMediaSessionInterface&) final;
     void updateSessionState() final;
     void sessionStateChanged(WebCore::PlatformMediaSessionInterface&) final;
+    void clientCharacteristicsChanged(WebCore::PlatformMediaSessionInterface&, bool positionChanged) final;
 
     void addRestriction(WebCore::PlatformMediaSessionMediaType, WebCore::MediaSessionRestrictions) final;
     void removeRestriction(WebCore::PlatformMediaSessionMediaType, WebCore::MediaSessionRestrictions) final;
@@ -121,6 +121,7 @@ private:
     WeakPtr<WebPage> m_webPage;
     WebCore::PageIdentifier m_webPageID;
     HashMap<WebCore::MediaSessionIdentifier, UniqueRef<RemoteMediaSessionState>> m_cachedSessionState;
+    HashMap<WebCore::MediaSessionIdentifier, WebCore::PlatformMediaSessionMediaType> m_mediaTypeNotifiedToUIProcess;
 };
 
 #if !RELEASE_LOG_DISABLED

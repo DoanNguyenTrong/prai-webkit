@@ -31,6 +31,7 @@
 #include "ContentExtensionRule.h"
 #include "DFA.h"
 #include "DFANode.h"
+#include <wtf/Borrow.h>
 #include <wtf/StdLibExtras.h>
 
 namespace WebCore::ContentExtensions {
@@ -68,14 +69,14 @@ static void appendZeroes(Vector<DFABytecode>& bytecode, DFABytecodeJumpSize jump
 }
 
 template <typename IntType>
-void NODELETE setBits(Vector<DFABytecode>& bytecode, uint32_t index, IntType value)
+NODELETE void setBits(Vector<DFABytecode>& bytecode, uint32_t index, IntType value)
 {
     RELEASE_ASSERT(index + sizeof(IntType) <= bytecode.size());
     ASSERT_WITH_MESSAGE(!*reinterpret_cast<IntType*>(&bytecode[index]), "Right now we should only be using setBits to overwrite values that were zero as a placeholder.");
     *reinterpret_cast<IntType*>(&bytecode[index]) = value;
 }
 
-static DFABytecodeFlagsSize NODELETE bytecodeFlagsSize(ResourceFlags flags)
+NODELETE static DFABytecodeFlagsSize bytecodeFlagsSize(ResourceFlags flags)
 {
     if (flags <= std::numeric_limits<uint8_t>::max())
         return DFABytecodeFlagsSize::UInt8;
@@ -86,7 +87,7 @@ static DFABytecodeFlagsSize NODELETE bytecodeFlagsSize(ResourceFlags flags)
     return DFABytecodeFlagsSize::UInt32;
 }
 
-static DFABytecodeActionSize NODELETE bytecodeActionSize(uint32_t actionWithoutFlags)
+NODELETE static DFABytecodeActionSize bytecodeActionSize(uint32_t actionWithoutFlags)
 {
     if (actionWithoutFlags <= std::numeric_limits<uint8_t>::max())
         return DFABytecodeActionSize::UInt8;
@@ -97,7 +98,7 @@ static DFABytecodeActionSize NODELETE bytecodeActionSize(uint32_t actionWithoutF
     return DFABytecodeActionSize::UInt32;
 }
 
-static size_t NODELETE toSizeT(DFABytecodeFlagsSize size)
+NODELETE static size_t toSizeT(DFABytecodeFlagsSize size)
 {
     switch (size) {
     case DFABytecodeFlagsSize::UInt8:
@@ -112,7 +113,7 @@ static size_t NODELETE toSizeT(DFABytecodeFlagsSize size)
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-static size_t NODELETE toSizeT(DFABytecodeActionSize size)
+NODELETE static size_t toSizeT(DFABytecodeActionSize size)
 {
     switch (size) {
     case DFABytecodeActionSize::UInt8:
@@ -127,7 +128,7 @@ static size_t NODELETE toSizeT(DFABytecodeActionSize size)
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-static size_t NODELETE appendActionBytecodeSize(uint64_t action)
+NODELETE static size_t appendActionBytecodeSize(uint64_t action)
 {
     auto flags = static_cast<ResourceFlags>((action & ActionFlagMask) >> 32);
     return sizeof(DFABytecodeInstruction)
@@ -185,7 +186,7 @@ int32_t DFABytecodeCompiler::longestPossibleJump(uint32_t instructionLocation, u
     return m_nodeStartOffsets[destinationNodeIndex] - instructionLocation;
 }
 
-static DFABytecodeJumpSize NODELETE smallestPossibleJumpSize(int32_t longestPossibleJump)
+NODELETE static DFABytecodeJumpSize smallestPossibleJumpSize(int32_t longestPossibleJump)
 {
     if (longestPossibleJump <= std::numeric_limits<int8_t>::max() && longestPossibleJump >= std::numeric_limits<int8_t>::min())
         return DFABytecodeJumpSize::Int8;
@@ -246,7 +247,8 @@ void DFABytecodeCompiler::compileNode(uint32_t index, bool root)
 {
     unsigned startSize = m_bytecode.size();
     
-    const DFANode& node = m_dfa.nodes[index];
+    Borrow nodes { m_dfa.nodes };
+    const auto& node = nodes[index];
     if (node.isKilled()) {
         ASSERT(m_nodeStartOffsets[index] == std::numeric_limits<uint32_t>::max());
         return;
@@ -271,7 +273,8 @@ void DFABytecodeCompiler::compileNode(uint32_t index, bool root)
     
 unsigned DFABytecodeCompiler::compiledNodeMaxBytecodeSize(uint32_t index)
 {
-    const DFANode& node = m_dfa.nodes[index];
+    Borrow nodes { m_dfa.nodes };
+    const auto& node = nodes[index];
     if (node.isKilled())
         return 0;
     unsigned size = 0;
@@ -383,30 +386,24 @@ auto DFABytecodeCompiler::transitions(const DFANode& node) -> Transitions
     Vector<JumpTable>& jumpTables = transitions.jumpTables;
     unsigned rangePosition = 0;
     unsigned baseRangePosition = std::numeric_limits<unsigned>::max();
-    Range* baseRange = nullptr;
     while (rangePosition < ranges.size()) {
-        auto& range = ranges[rangePosition];
-        if (baseRange) {
+        auto range = ranges[rangePosition];
+        if (baseRangePosition != std::numeric_limits<unsigned>::max()) {
             if (range.min != range.max
-                || baseRange->caseSensitive != range.caseSensitive
+                || ranges[baseRangePosition].caseSensitive != range.caseSensitive
                 || ranges[rangePosition - 1].max + 1 != range.min) {
                 if (rangePosition - baseRangePosition > 1) {
                     jumpTables.append(extractJumpTable(ranges, baseRangePosition, rangePosition - 1));
                     rangePosition = baseRangePosition;
                 }
                 baseRangePosition = std::numeric_limits<unsigned>::max();
-                baseRange = nullptr;
             }
-        } else {
-            if (range.min == range.max) {
-                baseRangePosition = rangePosition;
-                baseRange = &range;
-            }
-        }
+        } else if (range.min == range.max)
+            baseRangePosition = rangePosition;
         ++rangePosition;
     }
 
-    if (baseRange && ranges.size() - baseRangePosition > 1)
+    if (baseRangePosition != std::numeric_limits<unsigned>::max() && ranges.size() - baseRangePosition > 1)
         jumpTables.append(extractJumpTable(ranges, baseRangePosition, ranges.size() - 1));
 
     return transitions;
@@ -486,13 +483,14 @@ unsigned DFABytecodeCompiler::nodeTransitionsMaxBytecodeSize(const DFANode& node
 
 void DFABytecodeCompiler::compileNodeTransitions(uint32_t nodeIndex)
 {
-    const DFANode& node = m_dfa.nodes[nodeIndex];
+    Borrow nodes { m_dfa.nodes };
+    const auto& node = nodes[nodeIndex];
     unsigned startSize = m_bytecode.size();
 
     Transitions nodeTransitions = transitions(node);
-    for (const auto& jumpTable : nodeTransitions.jumpTables)
+    for (const auto& jumpTable : borrow(nodeTransitions.jumpTables))
         compileJumpTable(nodeIndex, jumpTable);
-    for (const auto& range : nodeTransitions.ranges)
+    for (const auto& range : borrow(nodeTransitions.ranges))
         compileCheckForRange(nodeIndex, range);
     if (nodeTransitions.useFallbackTransition)
         emitJump(nodeIndex, nodeTransitions.fallbackTransitionTarget);
@@ -516,7 +514,7 @@ void DFABytecodeCompiler::compile()
     ASSERT(m_maxNodeStartOffsets.isEmpty());
     m_maxNodeStartOffsets.resize(m_dfa.nodes.size());
     unsigned rootActionsSize = 0;
-    for (uint64_t action : m_dfa.nodes[m_dfa.root].actions(m_dfa))
+    for (uint64_t action : borrow(m_dfa.nodes)[m_dfa.root].actions(m_dfa))
         rootActionsSize += appendActionBytecodeSize(action);
     m_maxNodeStartOffsets[m_dfa.root] = sizeof(DFAHeader) + rootActionsSize;
     unsigned nextIndex = sizeof(DFAHeader) + compiledNodeMaxBytecodeSize(m_dfa.root);

@@ -28,7 +28,6 @@
 
 #import "_WKWebsiteDataSizeInternal.h"
 #import <WebCore/SecurityOriginData.h>
-#import <WebCore/WebCoreObjCExtras.h>
 #import <wtf/cocoa/VectorCocoa.h>
 
 NSString * const WKWebsiteDataTypeFetchCache = @"WKWebsiteDataTypeFetchCache";
@@ -59,16 +58,16 @@ NSString * const _WKWebsiteDataTypePrivateClickMeasurements = @"_WKWebsiteDataTy
 NSString * const _WKWebsiteDataTypeAlternativeServices = @"_WKWebsiteDataTypeAlternativeServices";
 NSString * const _WKWebsiteDataTypeFileSystem = WKWebsiteDataTypeFileSystem;
 NSString* const _WKWebsiteDataTypeEnhancedSecurityRecord = @"_WKWebsiteDataTypeEnhancedSecurityRecord";
+NSString* const _WKWebsiteDataTypeIsolatedSiteRecord = @"_WKWebsiteDataTypeIsolatedSiteRecord";
 
 @implementation WKWebsiteDataRecord
 
 WK_OBJECT_DISABLE_DISABLE_KVC_IVAR_ACCESS;
 
+WK_OBJECT_DEALLOC_ON_MAIN_THREAD(WKWebsiteDataRecord);
+
 - (void)dealloc
 {
-    if (WebCoreObjCScheduleDeallocateOnMainRunLoop(WKWebsiteDataRecord.class, self))
-        return;
-
     SUPPRESS_UNRETAINED_ARG _websiteDataRecord->API::WebsiteDataRecord::~WebsiteDataRecord();
 
     [super dealloc];
@@ -120,6 +119,8 @@ static NSString *dataTypesToString(NSSet *dataTypes)
 #endif
     if ([dataTypes containsObject:_WKWebsiteDataTypeEnhancedSecurityRecord])
         [array addObject:@"Enhanced Security Record"];
+    if ([dataTypes containsObject:_WKWebsiteDataTypeIsolatedSiteRecord])
+        [array addObject:@"Isolated Site Record"];
 
     return [array componentsJoinedByString:@", "];
 }

@@ -26,7 +26,9 @@
 #pragma once
 
 #include "ArgumentCoders.h"
+#include "WebKitSharedExportMacros.h"
 #include <WebCore/MediaPlayerClientIdentifier.h>
+#include <limits>
 #include <wtf/HashTraits.h>
 #include <wtf/text/WTFString.h>
 
@@ -51,7 +53,7 @@ struct WebFoundTextRange {
         uint64_t endOffset { 0 };
 
         bool operator==(const PDFData& other) const = default;
-        unsigned NODELETE hash() const;
+        NODELETE WEBKIT_SHARED_EXPORT unsigned hash() const;
         static constexpr bool safeToCompareToHashTableEmptyOrDeletedValue = true;
     };
 
@@ -61,16 +63,16 @@ struct WebFoundTextRange {
         uint64_t seekTimeMilliseconds { 0 };
 
         bool operator==(const CueData& other) const = default;
-        unsigned NODELETE hash() const;
+        NODELETE unsigned hash() const;
     };
 
     Variant<DOMData, PDFData, CueData> data { DOMData { } };
     Vector<uint64_t> pathToFrame;
     uint64_t order { 0 };
 
-    unsigned hash() const;
+    WEBKIT_SHARED_EXPORT unsigned hash() const;
 
-    bool operator==(const WebFoundTextRange& other) const;
+    WEBKIT_SHARED_EXPORT bool operator==(const WebFoundTextRange& other) const;
 };
 
 TextStream& operator<<(TextStream&, const WebFoundTextRange&);
@@ -114,10 +116,16 @@ public:
 };
 
 template<> struct HashTraits<WebKit::WebFoundTextRange> : GenericHashTraits<WebKit::WebFoundTextRange> {
-    static WebKit::WebFoundTextRange emptyValue() { return { }; }
+    static WebKit::WebFoundTextRange emptyValue()
+    {
+        return {
+            WebKit::WebFoundTextRange::DOMData { std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max() },
+            Vector<uint64_t> { },
+            0
+        };
+    }
 
     static void constructDeletedValue(WebKit::WebFoundTextRange& slot) { slot.pathToFrame = Vector<uint64_t> { HashTableDeletedValue }; }
     static bool isDeletedValue(const WebKit::WebFoundTextRange& range) { return range.pathToFrame.isHashTableDeletedValue(); }
 };
-
 }

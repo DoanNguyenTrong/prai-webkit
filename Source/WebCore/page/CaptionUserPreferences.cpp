@@ -105,9 +105,9 @@ CaptionUserPreferences::CaptionDisplayMode CaptionUserPreferences::captionDispla
 void CaptionUserPreferences::setCaptionDisplayMode(CaptionUserPreferences::CaptionDisplayMode mode)
 {
     m_displayMode = mode;
-    if (testingMode() && mode != CaptionDisplayMode::AlwaysOn) {
-        setUserPrefersCaptions(false);
-        setUserPrefersSubtitles(false);
+    if (testingMode()) {
+        setUserPrefersCaptions(mode == CaptionDisplayMode::AlwaysOn);
+        setUserPrefersSubtitles(mode == CaptionDisplayMode::AlwaysOn);
     }
     notify();
 }
@@ -184,7 +184,10 @@ void CaptionUserPreferences::captionPreferencesChanged()
 
 Vector<String> CaptionUserPreferences::preferredLanguages() const
 {
-    Vector<String> languages = userPreferredLanguages(ShouldMinimizeLanguages::No);
+    const auto userLanguages = userPreferredLanguages(ShouldMinimizeLanguages::No);
+    auto languages = WTF::map(userLanguages, [](const RefPtr<StringImpl>& language) -> String {
+        return language.get();
+    });
     if (testingMode() && !m_userPreferredLanguage.isEmpty())
         languages.insert(0, m_userPreferredLanguage);
 
@@ -377,7 +380,7 @@ int CaptionUserPreferences::textTrackSelectionScore(TextTrack& track, CaptionDis
         bool exactMatch;
         if (trackHasOnlyForcedSubtitles) {
             languageList.append(audioTrackLanguage);
-            size_t offset = indexOfBestMatchingLanguageInList(textTrackLanguage, languageList, exactMatch);
+            size_t offset = indexOfBestMatchingLanguageInList(textTrackLanguage.impl(), { audioTrackLanguage.impl() }, exactMatch);
 
             // Only consider a forced-only track if it IS in the same language as the primary audio track.
             if (offset)
@@ -386,17 +389,17 @@ int CaptionUserPreferences::textTrackSelectionScore(TextTrack& track, CaptionDis
             languageList.append(defaultLanguage(ShouldMinimizeLanguages::No));
 
             // Only enable a text track if the current audio track is NOT in the user's preferred language ...
-            size_t offset = indexOfBestMatchingLanguageInList(audioTrackLanguage, languageList, exactMatch);
+            size_t offset = indexOfBestMatchingLanguageInList(audioTrackLanguage.impl(), { languageList[0].impl() }, exactMatch);
             if (!offset)
                 return 0;
 
             // and the text track matches the user's preferred language.
-            offset = indexOfBestMatchingLanguageInList(textTrackLanguage, languageList, exactMatch);
+            offset = indexOfBestMatchingLanguageInList(textTrackLanguage.impl(), { languageList[0].impl() }, exactMatch);
             if (offset)
                 return 0;
         }
 
-        userPreferredCaptionLanguages = languageList;
+        userPreferredCaptionLanguages = WTF::move(languageList);
     }
 
     int trackScore = 0;
@@ -430,7 +433,9 @@ int CaptionUserPreferences::textTrackLanguageSelectionScore(TextTrack& track, co
         return 0;
 
     bool exactMatch;
-    size_t languageMatchIndex = indexOfBestMatchingLanguageInList(track.validBCP47Language(), preferredLanguages, exactMatch);
+    size_t languageMatchIndex = indexOfBestMatchingLanguageInList(track.validBCP47Language().impl(), WTF::map(preferredLanguages, [](auto& language) -> RefPtr<StringImpl> {
+        return language.impl();
+    }), exactMatch);
     if (languageMatchIndex >= preferredLanguages.size())
         return 0;
 
@@ -438,6 +443,21 @@ int CaptionUserPreferences::textTrackLanguageSelectionScore(TextTrack& track, co
     // greater than the maximum value returned by textTrackSelectionScore.
     int bonus = exactMatch ? 1 : 0;
     return (preferredLanguages.size() + bonus - languageMatchIndex) * 10;
+}
+
+RefPtr<TextTrack> CaptionUserPreferences::bestTextTrackToEnable(const TextTrackList& trackList) const
+{
+    RefPtr<TextTrack> best;
+    int bestScore = 0;
+    for (unsigned i = 0, length = trackList.length(); i < length; ++i) {
+        Ref track = *trackList.item(i);
+        int score = textTrackSelectionScore(track, CaptionDisplayMode::AlwaysOn);
+        if (score > bestScore) {
+            bestScore = score;
+            best = track.ptr();
+        }
+    }
+    return best;
 }
 
 void CaptionUserPreferences::setCaptionsStyleSheetOverride(const String& override)

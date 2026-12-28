@@ -28,27 +28,24 @@
 #include "StyleComputedStyle+GettersInlines.h"
 #include "WebAnimationTypes.h"
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 class ChangedAnimatablePropertiesCustom final {
 public:
     static void conservativelyCollectChangedAnimatablePropertiesForCursor(const ComputedStyle::InheritedFlags&, const ComputedStyle::InheritedFlags&, CSSPropertiesBitSet&);
     static void conservativelyCollectChangedAnimatablePropertiesForZIndex(const BoxData&, const BoxData&, CSSPropertiesBitSet&);
-    static void conservativelyCollectChangedAnimatablePropertiesForCaretColor(const InheritedRareData&, const InheritedRareData&, CSSPropertiesBitSet&);
 };
 
 inline void ChangedAnimatablePropertiesCustom::conservativelyCollectChangedAnimatablePropertiesForCursor(const ComputedStyle::InheritedFlags& a, const ComputedStyle::InheritedFlags& b, CSSPropertiesBitSet& changingProperties)
 {
     if (a.cursorType != b.cursorType)
-        changingProperties.m_properties.set(CSSPropertyCursor);
+        changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::Cursor));
 }
 
 inline void ChangedAnimatablePropertiesCustom::conservativelyCollectChangedAnimatablePropertiesForZIndex(const BoxData& a, const BoxData& b, CSSPropertiesBitSet& changingProperties)
 {
     if (a.specifiedZIndex() != b.specifiedZIndex())
-        changingProperties.m_properties.set(CSSPropertyZIndex);
+        changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::ZIndex));
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

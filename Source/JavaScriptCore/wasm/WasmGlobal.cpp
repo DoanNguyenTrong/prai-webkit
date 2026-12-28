@@ -31,12 +31,11 @@
 #include "JSCJSValueInlines.h"
 #include "JSWebAssemblyGlobal.h"
 #include "JSWebAssemblyHelpers.h"
-#include "JSWebAssemblyRuntimeError.h"
 #include "WasmTypeDefinitionInlines.h"
 #include <wtf/StdLibExtras.h>
 #include <wtf/TZoneMallocInlines.h>
 
-namespace JSC { namespace Wasm {
+namespace JSC::Wasm {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(Global);
 
@@ -45,17 +44,17 @@ JSValue Global::get(JSGlobalObject* globalObject) const
     VM& vm = globalObject->vm();
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
-    switch (m_type.kind) {
+    switch (m_type.kind()) {
     case TypeKind::I32:
         return jsNumber(std::bit_cast<int32_t>(static_cast<uint32_t>(m_value.m_primitive)));
     case TypeKind::I64:
-        RELEASE_AND_RETURN(throwScope, JSBigInt::makeHeapBigIntOrBigInt32(globalObject, static_cast<int64_t>(m_value.m_primitive)));
+        RELEASE_AND_RETURN(throwScope, JSBigInt::createFrom(globalObject, static_cast<int64_t>(m_value.m_primitive)));
     case TypeKind::F32:
         return jsNumber(purifyNaN(static_cast<double>(std::bit_cast<float>(static_cast<uint32_t>(m_value.m_primitive)))));
     case TypeKind::F64:
         return jsNumber(purifyNaN(std::bit_cast<double>(m_value.m_primitive)));
     case TypeKind::V128:
-        throwException(globalObject, throwScope, createJSWebAssemblyRuntimeError(globalObject, vm, "Cannot get value of v128 global"_s));
+        throwTypeError(globalObject, throwScope, "Cannot get value of v128 global"_s);
         return { };
     case TypeKind::Exnref:
     case TypeKind::Externref:
@@ -63,7 +62,7 @@ JSValue Global::get(JSGlobalObject* globalObject) const
     case TypeKind::Ref:
     case TypeKind::RefNull: {
         if (isExnref(m_type)) [[unlikely]] {
-            throwException(globalObject, throwScope, createJSWebAssemblyRuntimeError(globalObject, vm, "Cannot get value of exnref global"_s));
+            throwTypeError(globalObject, throwScope, "Cannot get value of exnref global"_s);
             return { };
         }
         return m_value.m_externref.get();
@@ -78,7 +77,7 @@ void Global::set(JSGlobalObject* globalObject, JSValue argument)
     VM& vm = globalObject->vm();
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     ASSERT(m_mutability != Wasm::Immutable);
-    switch (m_type.kind) {
+    switch (m_type.kind()) {
     case TypeKind::I32: {
         int32_t value = argument.toInt32(globalObject);
         RETURN_IF_EXCEPTION(throwScope, void());
@@ -118,7 +117,7 @@ void Global::set(JSGlobalObject* globalObject, JSValue argument)
                 return;
             }
             m_value.m_externref.set(m_owner->vm(), m_owner, argument);
-        } else if (isFuncref(m_type) || (isRefWithTypeIndex(m_type) && TypeInformation::tryGetRTT(m_type.index) && TypeInformation::tryGetRTT(m_type.index)->kind() == RTTKind::Function)) {
+        } else if (isFuncref(m_type) || (isRefWithTypeIndex(m_type) && TypeInformation::tryGetRTT(m_type.index()) && TypeInformation::tryGetRTT(m_type.index())->kind() == RTTKind::Function)) {
             RELEASE_ASSERT(m_owner);
             WebAssemblyFunction* wasmFunction = nullptr;
             WebAssemblyWrapperFunction* wasmWrapperFunction = nullptr;
@@ -128,7 +127,7 @@ void Global::set(JSGlobalObject* globalObject, JSValue argument)
             }
 
             if (isRefWithTypeIndex(m_type) && !argument.isNull()) {
-                Wasm::TypeIndex paramIndex = m_type.index;
+                Wasm::TypeIndex paramIndex = m_type.index();
                 Wasm::TypeIndex argIndex = (wasmFunction ? wasmFunction->rtt() : wasmWrapperFunction->rtt())->asTypeIndex();
                 if (paramIndex != argIndex) {
                     throwTypeError(globalObject, throwScope, "Argument value did not match the reference type"_s);
@@ -141,7 +140,7 @@ void Global::set(JSGlobalObject* globalObject, JSValue argument)
             return;
         } else {
             JSValue internref = Wasm::internalizeExternref(argument);
-            if (!Wasm::TypeInformation::isReferenceValueAssignable(internref, m_type.isNullable(), m_type.index)) {
+            if (!Wasm::TypeInformation::isReferenceValueAssignable(internref, m_type.isNullable(), m_type.index())) {
                 // FIXME: provide a better error message here
                 // https://bugs.webkit.org/show_bug.cgi?id=247746
                 throwTypeError(globalObject, throwScope, "Argument value did not match the reference type"_s);
@@ -167,6 +166,6 @@ void Global::visitAggregateImpl(Visitor& visitor)
 
 DEFINE_VISIT_AGGREGATE(Global);
 
-} } // namespace JSC::Global
+} // namespace JSC::Wasm
 
 #endif // ENABLE(WEBASSEMBLY)

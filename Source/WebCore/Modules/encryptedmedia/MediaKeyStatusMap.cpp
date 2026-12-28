@@ -36,6 +36,7 @@
 #include "SharedBuffer.h"
 #include <JavaScriptCore/JSCJSValueInlines.h>
 #include <ranges>
+#include <wtf/Borrow.h>
 #include <wtf/StdLibExtras.h>
 
 namespace WebCore {
@@ -72,7 +73,9 @@ bool MediaKeyStatusMap::has(const BufferSource& keyId)
         return false;
 
     auto& statuses = m_session->statuses();
-    return std::ranges::any_of(statuses, [&keyId] (auto& it) { return keyIdsMatch(it.first, keyId); });
+    return std::ranges::any_of(statuses, [&keyId](auto& it) {
+        return keyIdsMatch(protect(it.first), keyId);
+    });
 }
 
 JSC::JSValue MediaKeyStatusMap::get(JSC::JSGlobalObject& state, const BufferSource& keyId)
@@ -81,7 +84,9 @@ JSC::JSValue MediaKeyStatusMap::get(JSC::JSGlobalObject& state, const BufferSour
         return JSC::jsUndefined();
 
     auto& statuses = m_session->statuses();
-    auto it = std::ranges::find_if(statuses, [&keyId] (auto& it) { return keyIdsMatch(it.first, keyId); });
+    auto it = std::ranges::find_if(statuses, [&keyId](auto& it) {
+        return keyIdsMatch(protect(it.first), keyId);
+    });
 
     if (it == statuses.end())
         return JSC::jsUndefined();
@@ -93,7 +98,7 @@ MediaKeyStatusMap::Iterator::Iterator(MediaKeyStatusMap& map)
 {
 }
 
-std::optional<KeyValuePair<BufferSource::VariantType, MediaKeyStatus>> MediaKeyStatusMap::Iterator::next()
+std::optional<KeyValuePair<BufferSource, MediaKeyStatus>> MediaKeyStatusMap::Iterator::next()
 {
     if (!m_map->m_session)
         return std::nullopt;
@@ -102,9 +107,9 @@ std::optional<KeyValuePair<BufferSource::VariantType, MediaKeyStatus>> MediaKeyS
     if (m_index >= statuses.size())
         return std::nullopt;
 
-    auto& pair = statuses[m_index++];
+    auto pair = borrow(statuses)[m_index++];
     Ref buffer = ArrayBuffer::create(Ref { pair.first }->makeContiguous()->span());
-    return KeyValuePair<BufferSource::VariantType, MediaKeyStatus> { WTF::move(buffer), pair.second };
+    return KeyValuePair<BufferSource, MediaKeyStatus> { WTF::move(buffer), pair.second };
 }
 
 } // namespace WebCore

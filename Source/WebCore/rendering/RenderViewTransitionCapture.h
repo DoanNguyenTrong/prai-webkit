@@ -26,6 +26,7 @@
 #pragma once
 
 #include "ImageBuffer.h"
+#include "NativeImage.h"
 #include "RenderReplaced.h"
 
 namespace WebCore {
@@ -34,16 +35,15 @@ class RenderViewTransitionCapture final : public RenderReplaced {
     WTF_MAKE_TZONE_ALLOCATED(RenderViewTransitionCapture);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(RenderViewTransitionCapture);
 public:
-    RenderViewTransitionCapture(Type, Document&, Style::ComputedStyle&&, bool isRootElement);
+    RenderViewTransitionCapture(Type, Document&, UniqueRef<Style::ComputedStyle>&&, bool isRootElement);
     virtual ~RenderViewTransitionCapture();
 
     void setImage(RefPtr<ImageBuffer>);
+    void setDisplayOnlyImage(RefPtr<NativeImage>&&);
     bool setCapturedSize(const LayoutSize&, const LayoutRect& overflowRect, const LayoutPoint& layerToLayoutOffset);
 
-    void paintReplaced(PaintInfo&, const LayoutPoint& paintOffset) override;
-    void intrinsicSizeChanged() override;
-
-    void styleDidChange(Style::Difference, const Style::ComputedStyle*) override;
+    void paintReplaced(PaintInfo&, const LayoutPoint& paintOffset) const override;
+    void naturalSizeChanged() override;
 
     void layout() override;
 
@@ -55,18 +55,22 @@ public:
     LayoutRect captureLocalOverflowRect() const { return m_localOverflowRect; }
 
     // Inset of the scaled capture from the visualOverflowRect()
-    LayoutPoint NODELETE captureContentInset() const;
+    LayoutPoint captureContentInset() const;
 
-    bool canUseExistingLayers() const;
+    NODELETE bool canUseExistingLayers() const;
 
-    bool NODELETE paintsContent() const final;
+    NODELETE bool paintsContent() const final;
 
     bool isRootElementCapture() const { return m_isRootElementCapture; }
 
-    RefPtr<ImageBuffer> image();
+    NODELETE RefPtr<ImageBuffer> image();
+    RefPtr<NativeImage> displayOnlyImage() const;
 
 private:
     ASCIILiteral renderName() const override { return "RenderViewTransitionCapture"_s; }
+
+    NaturalDimensions zoomedNaturalDimensions() const final;
+
     String debugDescription() const override;
 
     void updateFromStyle() override;
@@ -74,6 +78,7 @@ private:
     Node* nodeForHitTest() const override;
 
     RefPtr<ImageBuffer> m_oldImage;
+    RefPtr<NativeImage> m_oldDisplayOnlyImage;
     // The overflow rect that the captured image represents, in RenderLayer coordinates
     // of the captured renderer (see layerToLayoutOffset in ViewTransition.cpp).
     // The intrisic size subset of the image is stored as the intrinsic size of the RenderReplaced.
@@ -84,7 +89,7 @@ private:
     // The overflow rect of the snapshot (replaced content), scaled and positioned
     // so that the intrinsic size of the image fits the replaced content rect.
     LayoutRect m_localOverflowRect;
-    LayoutSize m_imageIntrinsicSize;
+    LayoutSize m_imageNaturalSize;
     // Scale factor between the intrinsic size and the replaced content rect size.
     FloatSize m_scale;
     bool m_isRootElementCapture;

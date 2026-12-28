@@ -79,11 +79,11 @@ GStreamerQuirksManager::GStreamerQuirksManager(bool isForTesting, bool loadQuirk
     if (!loadQuirksFromEnvironment)
         return;
 
-    auto quirksString = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_QUIRKS"));
+    auto quirksString = UTF8CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_QUIRKS"));
     GST_DEBUG("Attempting to parse requested quirks: %s", GST_STR_NULL(quirksString.utf8()));
     if (quirksString) {
         if (WTF::equalLettersIgnoringASCIICase(quirksString.span(), "help"_s)) {
-            gst_printerrln("Supported quirks for WEBKIT_GST_QUIRKS are: amlogic, broadcom, bcmnexus, openmax, qualcomm, realtek, rialto, westeros");
+            SAFE_GST_PRINTERRLN("Supported quirks for WEBKIT_GST_QUIRKS are: amlogic, broadcom, bcmnexus, openmax, qualcomm, realtek, rialto, westeros");
             return;
         }
 
@@ -106,7 +106,7 @@ GStreamerQuirksManager::GStreamerQuirksManager(bool isForTesting, bool loadQuirk
             else if (WTF::equalLettersIgnoringASCIICase(identifier, "westeros"_s))
                 quirk = WTF::makeUnique<GStreamerQuirkWesteros>();
             else {
-                GST_WARNING("Unknown quirk requested: %s. Skipping", identifier.ascii().data());
+                GST_WARNING("Unknown quirk requested: %s. Skipping", identifier);
                 continue;
             }
 
@@ -139,13 +139,13 @@ GStreamerQuirksManager::GStreamerQuirksManager(bool isForTesting, bool loadQuirk
 
     GST_DEBUG("%zu quirks enabled", m_quirks.size());
 
-    auto identifierString = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_HOLE_PUNCH_QUIRK"));
+    auto identifierString = UTF8CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_HOLE_PUNCH_QUIRK"));
     GST_DEBUG("Attempting to parse requested hole-punch quirk: %s", GST_STR_NULL(identifierString.utf8()));
     if (!identifierString)
         return;
 
     if (WTF::equalLettersIgnoringASCIICase(identifierString.span(), "help"_s)) {
-        gst_printerrln("Supported quirks for WEBKIT_GST_HOLE_PUNCH_QUIRK are: fake, bcmnexus, rialto, westeros");
+        SAFE_GST_PRINTERRLN("Supported quirks for WEBKIT_GST_HOLE_PUNCH_QUIRK are: fake, bcmnexus, rialto, westeros");
         return;
     }
 
@@ -180,7 +180,7 @@ GstElement* GStreamerQuirksManager::createAudioSink()
     return nullptr;
 }
 
-GstElement* GStreamerQuirksManager::createWebAudioSink()
+GstElement* GStreamerQuirksManager::createWebAudioSink(const String& deviceId, const GRefPtr<GstDevice>& device)
 {
     for (const auto& quirk : m_quirks) {
         auto* sink = quirk->createWebAudioSink();
@@ -192,7 +192,7 @@ GstElement* GStreamerQuirksManager::createWebAudioSink()
     }
 
     GST_DEBUG("Quirks didn't specify a WebAudioSink, falling back to default sink");
-    return createPlatformAudioSink("webaudio"_s);
+    return createPlatformAudioSink("webaudio"_s, deviceId, device);
 }
 
 GstElement* GStreamerQuirksManager::createHolePunchVideoSink(bool isLegacyPlaybin, const MediaPlayer* player)
@@ -245,7 +245,7 @@ std::optional<bool> GStreamerQuirksManager::isHardwareAccelerated(GstElementFact
         return *result;
     }
 
-    auto klassStr = CStringView::unsafeFromUTF8(gst_element_factory_get_klass(factory));
+    auto klassStr = UTF8CStringView::unsafeFromUTF8(gst_element_factory_get_klass(factory));
     return contains(klassStr.span(), "Hardware"_s);
 }
 

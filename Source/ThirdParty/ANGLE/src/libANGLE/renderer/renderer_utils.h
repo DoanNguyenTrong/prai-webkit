@@ -92,35 +92,6 @@ using MipGenerationFunction = void (*)(size_t sourceWidth,
 
 typedef void (*PixelReadFunction)(const uint8_t *source, uint8_t *dest);
 typedef void (*PixelWriteFunction)(const uint8_t *source, uint8_t *dest);
-typedef void (*FastCopyFunction)(const uint8_t *source,
-                                 int srcXAxisPitch,
-                                 int srcYAxisPitch,
-                                 uint8_t *dest,
-                                 int destXAxisPitch,
-                                 int destYAxisPitch,
-                                 int width,
-                                 int height);
-
-class FastCopyFunctionMap
-{
-  public:
-    struct Entry
-    {
-        angle::FormatID formatID;
-        FastCopyFunction func;
-    };
-
-    constexpr FastCopyFunctionMap() : FastCopyFunctionMap(nullptr, 0) {}
-
-    constexpr FastCopyFunctionMap(const Entry *data, size_t size) : mSize(size), mData(data) {}
-
-    bool has(angle::FormatID formatID) const;
-    FastCopyFunction get(angle::FormatID formatID) const;
-
-  private:
-    size_t mSize;
-    const Entry *mData;
-};
 
 struct PackPixelsParams
 {
@@ -243,20 +214,7 @@ class IncompleteTextureSet final : angle::NonCopyable
     TextureMapWithSamplerFormat mIncompleteTextures;
 };
 
-// Helpers to set a matrix uniform value based on GLSL or HLSL semantics.
-// The return value indicate if the data was updated or not.
-template <int cols, int rows>
-struct SetFloatUniformMatrixGLSL
-{
-    static void Run(unsigned int arrayElementOffset,
-                    unsigned int elementCount,
-                    GLsizei countIn,
-                    GLboolean transpose,
-                    const GLfloat *value,
-                    uint8_t *targetData,
-                    bool isFloat16);
-};
-
+// Helper to set a matrix uniform value based on HLSL semantics.
 template <int cols, int rows>
 struct SetFloatUniformMatrixHLSL
 {
@@ -265,8 +223,7 @@ struct SetFloatUniformMatrixHLSL
                     GLsizei countIn,
                     GLboolean transpose,
                     const GLfloat *value,
-                    uint8_t *targetData,
-                    bool isFloat16);
+                    uint8_t *targetData);
 };
 
 // Helper method to de-tranpose a matrix uniform for an API query.
@@ -474,6 +431,117 @@ void StreamEmulatedLineLoopIndices(gl::DrawElementsType glIndexType,
                                    const uint8_t *srcPtr,
                                    uint8_t *outPtr,
                                    bool shouldConvertUint8);
+
+// Triangle fans are emulated with triangle lists: the fan v0, v1, ..., vn becomes the triangles
+// (v2, v0, v1), (v3, v0, v2), ..., (vn, v0, vn-1). Each triangle keeps the winding of the fan's
+// triangle (v0, vk-1, vk), and starts with vk, which is the provoking vertex of the triangle in GL,
+// as the flat shading of the APIs that emulate triangle fans uses the first vertex.
+//
+// The count can be larger than 32-bit indices can index, so it is 64-bit.
+inline uint64_t GetTriangleFanIndexCount(GLsizei indexCount)
+{
+    return indexCount > 2 ? 3 * static_cast<uint64_t>(indexCount - 2) : 0;
+}
+
+// Writes the triangle list indices for a triangle fan to outPtr, GetTriangleFanIndexCount()
+// indices. Returns the number of indices written.
+template <typename In, typename Out>
+size_t CopyTriangleFanIndices(GLsizei indexCount, const uint8_t *srcPtr, uint8_t *outPtr)
+{
+    const In *inIndices = reinterpret_cast<const In *>(srcPtr);
+    Out *outIndices     = reinterpret_cast<Out *>(outPtr);
+    for (GLsizei curIndex = 2; curIndex < indexCount; curIndex++)
+    {
+        ANGLE_UNSAFE_TODO(*(outIndices++) = static_cast<Out>(inIndices[curIndex]));
+        ANGLE_UNSAFE_TODO(*(outIndices++) = static_cast<Out>(inIndices[0]));
+        ANGLE_UNSAFE_TODO(*(outIndices++) = static_cast<Out>(inIndices[curIndex - 1]));
+    }
+    return static_cast<size_t>(outIndices - reinterpret_cast<Out *>(outPtr));
+}
+
+// With primitive restart, each primitive restart index starts a new fan. The triangle list has no
+// primitive restart indices.
+template <typename In>
+uint64_t TriangleFanRestartIndexCountHelper(GLsizei indexCount, const uint8_t *srcPtr)
+{
+    constexpr In restartIndex = gl::GetPrimitiveRestartIndexFromType<In>();
+    const In *inIndices       = reinterpret_cast<const In *>(srcPtr);
+    uint64_t numIndices       = 0;
+    GLsizei fanVertexCount    = 0;
+    for (GLsizei curIndex = 0; curIndex < indexCount; curIndex++)
+    {
+        if (ANGLE_UNSAFE_TODO(inIndices[curIndex]) == restartIndex)
+        {
+            fanVertexCount = 0;
+        }
+        else if (++fanVertexCount > 2)
+        {
+            numIndices += 3;
+        }
+    }
+    return numIndices;
+}
+
+inline uint64_t GetTriangleFanWithRestartIndexCount(gl::DrawElementsType glIndexType,
+                                                    GLsizei indexCount,
+                                                    const uint8_t *srcPtr)
+{
+    switch (glIndexType)
+    {
+        case gl::DrawElementsType::UnsignedByte:
+            return TriangleFanRestartIndexCountHelper<uint8_t>(indexCount, srcPtr);
+        case gl::DrawElementsType::UnsignedShort:
+            return TriangleFanRestartIndexCountHelper<uint16_t>(indexCount, srcPtr);
+        case gl::DrawElementsType::UnsignedInt:
+            return TriangleFanRestartIndexCountHelper<uint32_t>(indexCount, srcPtr);
+        default:
+            UNREACHABLE();
+            return 0;
+    }
+}
+
+// Writes the triangle list indices for a triangle fan with primitive restart to outPtr,
+// GetTriangleFanWithRestartIndexCount() indices, in the order of CopyTriangleFanIndices(). Returns
+// the number of indices written.
+template <typename In, typename Out>
+size_t CopyTriangleFanIndicesWithRestart(GLsizei indexCount, const uint8_t *srcPtr, uint8_t *outPtr)
+{
+    constexpr In restartIndex = gl::GetPrimitiveRestartIndexFromType<In>();
+    const In *inIndices       = reinterpret_cast<const In *>(srcPtr);
+    Out *outIndices           = reinterpret_cast<Out *>(outPtr);
+    GLsizei fanStartIndex     = 0;
+    GLsizei fanVertexCount    = 0;
+    for (GLsizei curIndex = 0; curIndex < indexCount; curIndex++)
+    {
+        In vertex = ANGLE_UNSAFE_TODO(inIndices[curIndex]);
+        if (vertex == restartIndex)
+        {
+            fanVertexCount = 0;
+            continue;
+        }
+        if (fanVertexCount == 0)
+        {
+            fanStartIndex = curIndex;
+        }
+        if (++fanVertexCount > 2)
+        {
+            ANGLE_UNSAFE_TODO(*(outIndices++) = static_cast<Out>(vertex));
+            ANGLE_UNSAFE_TODO(*(outIndices++) = static_cast<Out>(inIndices[fanStartIndex]));
+            ANGLE_UNSAFE_TODO(*(outIndices++) = static_cast<Out>(inIndices[curIndex - 1]));
+        }
+    }
+    return static_cast<size_t>(outIndices - reinterpret_cast<Out *>(outPtr));
+}
+
+// Writes the triangle list indices for a triangle fan of indexCount indices of glIndexType to
+// outPtr, with CopyTriangleFanIndicesWithRestart() if primitiveRestartEnabled, and with
+// CopyTriangleFanIndices() otherwise. 8-bit indices are converted to 16-bit indices. Returns the
+// number of indices written.
+size_t StreamEmulatedTriangleFanIndices(gl::DrawElementsType glIndexType,
+                                        GLsizei indexCount,
+                                        const uint8_t *srcPtr,
+                                        uint8_t *outPtr,
+                                        bool primitiveRestartEnabled);
 
 void GetSamplePosition(GLsizei sampleCount, size_t index, GLfloat *xy);
 

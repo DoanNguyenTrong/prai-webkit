@@ -44,10 +44,6 @@ using PtrTag = WTF::PtrTag;
     v(JITCompilationPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::None) \
     v(ExecutableMemoryPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::None) \
     v(LinkBufferPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::None) \
-    v(Yarr8BitPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::None) \
-    v(Yarr16BitPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::None) \
-    v(YarrMatchOnly8BitPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::None) \
-    v(YarrMatchOnly16BitPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::None) \
     /* Callee:Native Caller:Native */ \
     v(BytecodePtrTag, PtrTagCalleeType::Native, PtrTagCallerType::Native) \
     v(CustomAccessorPtrTag, PtrTagCalleeType::Native, PtrTagCallerType::Native) \
@@ -79,6 +75,10 @@ using PtrTag = WTF::PtrTag;
     v(OSREntryPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::JIT) \
     v(OSRExitPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::JIT) \
     v(WasmEntryPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::JIT) \
+    v(Yarr8BitPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::JIT) \
+    v(Yarr16BitPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::JIT) \
+    v(YarrMatchOnly8BitPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::JIT) \
+    v(YarrMatchOnly16BitPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::JIT) \
     v(YarrBacktrackPtrTag, PtrTagCalleeType::JIT, PtrTagCallerType::JIT) \
 
 #define JSC_DECLARE_PTRTAG(name, type, target) WTF_DECLARE_PTRTAG(name)
@@ -133,11 +133,22 @@ ALWAYS_INLINE static PtrType tagJSCCodePtrImpl(PtrType ptr)
         static_assert(tag == OperationPtrTag);
         JITOperationList::assertIsJITOperation(ptr);
 #if ENABLE(JIT_CAGE)
+#if ENABLE(JIT_OPERATION_VALIDATION)
         if (Options::useJITCage())
             return std::bit_cast<PtrType>(JITOperationList::singleton().map(ptr));
     } else {
         if (Options::useJITCage())
             return std::bit_cast<PtrType>(jitCagePtr(std::bit_cast<void*>(ptr), tag));
+#else // !ENABLE(JIT_OPERATION_VALIDATION)
+        if (Options::useJITCage()) {
+#if ENABLE(JIT_CAGE_RELAXATION)
+            constexpr uintptr_t diversifier = 0;
+#else
+            constexpr uintptr_t diversifier = tag;
+#endif
+            return std::bit_cast<PtrType>(ptrauth_sign_unauthenticated(std::bit_cast<void*>(ptr), ptrauth_key_process_independent_code, diversifier));
+        }
+#endif // ENABLE(JIT_OPERATION_VALIDATION)
 #endif // ENABLE(JIT_CAGE)
     }
     return WTF::tagNativeCodePtrImpl<tag>(ptr);

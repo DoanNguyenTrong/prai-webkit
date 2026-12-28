@@ -42,7 +42,7 @@
 namespace WebCore {
 
 #if PLATFORM(MAC)
-static NSBitmapImageFileType NODELETE bitmapPNGFileType()
+NODELETE static NSBitmapImageFileType bitmapPNGFileType()
 {
     return NSBitmapImageFileTypePNG;
 }
@@ -294,7 +294,7 @@ const PasteboardCustomData& Pasteboard::readCustomData()
     return *m_customDataCache; 
 }
 
-void Pasteboard::writeCustomData(const Vector<PasteboardCustomData>& data)
+void Pasteboard::writeCustomData(const Vector<PasteboardCustomData>& data, PasteboardWriteType)
 {
     m_changeCount = platformStrategies()->pasteboardStrategy()->writeCustomData(data, name(), context());
 }

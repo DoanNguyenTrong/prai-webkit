@@ -33,7 +33,6 @@
 #include <JavaScriptCore/InjectedScript.h>
 #include <JavaScriptCore/InspectorEnvironment.h>
 #include <wtf/CheckedRef.h>
-#include <wtf/Expected.h>
 #include <wtf/Forward.h>
 #include <wtf/HashMap.h>
 #include <wtf/NakedPtr.h>
@@ -59,15 +58,17 @@ public:
     JS_EXPORT_PRIVATE virtual void connect();
     JS_EXPORT_PRIVATE virtual void disconnect();
     JS_EXPORT_PRIVATE virtual void discardInjectedScripts();
+    JS_EXPORT_PRIVATE virtual std::optional<Protocol::Runtime::ExecutionContextId> discardInjectedScriptFor(JSC::JSGlobalObject&);
 
-    InjectedScriptHost& NODELETE injectedScriptHost();
+    NODELETE JS_EXPORT_PRIVATE InjectedScriptHost& injectedScriptHost() LIFETIME_BOUND;
     InspectorEnvironment& inspectorEnvironment() const { return *m_environment; }
 
     JS_EXPORT_PRIVATE InjectedScript injectedScriptFor(JSC::JSGlobalObject*);
     JS_EXPORT_PRIVATE InjectedScript injectedScriptForId(int);
     JS_EXPORT_PRIVATE int injectedScriptIdFor(JSC::JSGlobalObject*);
-    JS_EXPORT_PRIVATE InjectedScript injectedScriptForObjectId(const String& objectId);
-    void releaseObjectGroup(const String& objectGroup);
+    JS_EXPORT_PRIVATE InjectedScript injectedScriptForObjectId(StringImpl* objectId);
+    void releaseObjectGroup(StringImpl* objectGroup);
+    void releaseObjectGroup(ASCIILiteral objectGroup) { releaseObjectGroup(StringImpl::createOrNull(objectGroup).get()); }
     void clearEventValue();
     void clearExceptionValue();
 
@@ -76,11 +77,11 @@ public:
 protected:
     virtual void didCreateInjectedScript(const InjectedScript&);
 
-    UncheckedKeyHashMap<int, InjectedScript> m_idToInjectedScript;
-    UncheckedKeyHashMap<JSC::JSGlobalObject*, int> m_scriptStateToId;
+    HashMap<int, InjectedScript> m_idToInjectedScript;
+    HashMap<JSC::JSGlobalObject*, int> m_scriptStateToId;
 
 private:
-    Expected<JSC::JSObject*, NakedPtr<JSC::Exception>> createInjectedScript(JSC::JSGlobalObject*, int id);
+    std::expected<JSC::JSObject*, NakedPtr<JSC::Exception>> createInjectedScript(JSC::JSGlobalObject*, int id);
 
     WeakPtr<InspectorEnvironment> m_environment;
     const Ref<InjectedScriptHost> m_injectedScriptHost;

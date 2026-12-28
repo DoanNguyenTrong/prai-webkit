@@ -38,11 +38,6 @@
 namespace WebKit {
 using namespace WebCore;
 
-constexpr Seconds defaultRemoteSharedResourceCacheTimeout = 15_s;
-
-// Per GPU process limit of accelerated image buffers. These consume limited global OS resources.
-constexpr size_t globalAcceleratedImageBufferLimit = 10000;
-
 // Per GPU process limit of image buffers for canvas. These consume limited process-wide resources.
 constexpr size_t globalImageBufferForCanvasLimit = 200000;
 
@@ -86,14 +81,24 @@ RefPtr<ImageBuffer> RemoteSharedResourceCache::takeSerializedImageBuffer(RemoteS
     return imageBuffer;
 }
 
-bool RemoteSharedResourceCache::addNativeImage(RenderingResourceIdentifier identifier, Ref<NativeImage> image)
+bool RemoteSharedResourceCache::addNativeImage(RemoteNativeImageReference reference, Ref<NativeImage> image)
 {
-    return m_nativeImages.add({ identifier, 0 }, WTF::move(image));
+    return m_nativeImages.add(reference, WTF::move(image));
 }
 
-RefPtr<NativeImage> RemoteSharedResourceCache::takeNativeImage(RenderingResourceIdentifier identifier)
+RefPtr<NativeImage> RemoteSharedResourceCache::readNativeImage(RemoteNativeImageReadReference&& read, Seconds timeout)
 {
-    return m_nativeImages.take({ { identifier, 0 }, 0 }, defaultRemoteSharedResourceCacheTimeout);
+    return m_nativeImages.read(WTF::move(read), timeout);
+}
+
+std::optional<RefPtr<NativeImage>> RemoteSharedResourceCache::readNativeImage(IPC::StreamServerConnection& connection, RemoteNativeImageReadReference&& read)
+{
+    return m_nativeImages.read(connection, WTF::move(read));
+}
+
+void RemoteSharedResourceCache::releaseNativeImage(RemoteNativeImageWriteReference&& write)
+{
+    m_nativeImages.remove(WTF::move(write));
 }
 
 void RemoteSharedResourceCache::releaseSerializedImageBuffer(RemoteSerializedImageBufferIdentifier identifier)
@@ -133,7 +138,7 @@ void RemoteSharedResourceCache::didReleaseImageBuffer(RenderingPurpose purpose, 
         --globalAcceleratedImageBufferCount;
 }
 
-bool RemoteSharedResourceCache::reachedAcceleratedImageBufferLimit(RenderingPurpose purpose) const
+bool RemoteSharedResourceCache::reachedAcceleratedImageBufferLimit(RenderingPurpose purpose, size_t globalAcceleratedImageBufferLimit) const
 {
     return (purpose == RenderingPurpose::Canvas && m_acceleratedImageBufferForCanvasCount >= acceleratedImageBufferForCanvasLimit) || globalAcceleratedImageBufferCount >= globalAcceleratedImageBufferLimit;
 }
@@ -143,7 +148,7 @@ bool RemoteSharedResourceCache::reachedImageBufferForCanvasLimit() const
     return m_imageBufferForCanvasCount >= imageBufferForCanvasLimit || globalImageBufferForCanvasCount >= globalImageBufferForCanvasLimit;
 }
 
-ImageBufferResourceLimits RemoteSharedResourceCache::getResourceLimitsForTesting() const
+ImageBufferResourceLimits RemoteSharedResourceCache::getResourceLimitsForTesting(size_t globalAcceleratedImageBufferLimit) const
 {
     return {
         .acceleratedImageBufferForCanvasCount = m_acceleratedImageBufferForCanvasCount,

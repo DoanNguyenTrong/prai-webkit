@@ -18,11 +18,12 @@ async_test(t => {
     const path = document.getElementById("path");
 
     window.addEventListener('load', t.step_func(() => {
+        // Pause before seeking so the timeline can't advance past 2s.
+        svg.pauseAnimations();
         svg.setCurrentTime(2);
 
         requestAnimationFrame(t.step_func_done(() => {
-          assert_animated_path_equals(path,
-                               "M 40 40 L 60 40 L 60 60 L 40 60 z");
+          assert_animated_path_equals(path, "");
         }));
     }));
   });

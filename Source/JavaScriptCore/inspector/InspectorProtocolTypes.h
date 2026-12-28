@@ -27,19 +27,16 @@
 #pragma once
 
 #include <wtf/Assertions.h>
-#include <wtf/Expected.h>
 #include <wtf/JSONValues.h>
 #include <wtf/Vector.h>
 #include <wtf/text/WTFString.h>
 
-namespace Inspector {
-
-namespace Protocol {
+namespace Inspector::Protocol {
 
 using ErrorString = String;
 
 template <typename T>
-using ErrorStringOr = Expected<T, ErrorString>;
+using ErrorStringOr = std::expected<T, ErrorString>;
 
 template<typename> struct BindingTraits;
 
@@ -52,8 +49,9 @@ template<JSON::Value::Type type> struct PrimitiveBindingTraits {
 };
 
 template<typename T> struct BindingTraits<JSON::ArrayOf<T>> {
-    static Ref<JSON::ArrayOf<T>> runtimeCast(Ref<JSON::Value>&& value)
+    static Ref<JSON::ArrayOf<T>> runtimeCast(Ref<JSON::Value>&& valueMoveIn)
     {
+        const Ref value = WTF::move(valueMoveIn);
         auto array = value->asArray();
         BindingTraits<JSON::ArrayOf<T>>::assertValueHasExpectedType(array.get());
         static_assert(sizeof(JSON::ArrayOf<T>) == sizeof(JSON::Array), "type cast problem");
@@ -93,6 +91,4 @@ template<typename T> Ref<JSON::ArrayOf<JSON::Value>> buildArray(const Vector<T>&
     return array;
 }
 
-}
-
-} // namespace Inspector
+} // namespace Inspector::Protocol

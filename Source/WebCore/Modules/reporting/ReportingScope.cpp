@@ -37,6 +37,7 @@
 #include "ScriptExecutionContext.h"
 #include "SecurityOrigin.h"
 #include "TestReportBody.h"
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/StringParsingBuffer.h>
 
@@ -58,9 +59,9 @@ ReportingScope::~ReportingScope() = default;
 
 void ReportingScope::registerReportingObserver(ReportingObserver& observer)
 {
-    if (m_reportingObservers.containsIf([&observer](const auto& item) { return item.ptr() == &observer; }))
+    if (containsObserver(observer))
         return;
-    
+
     m_reportingObservers.append(observer);
 }
 
@@ -93,12 +94,10 @@ void ReportingScope::notifyReportObservers(Ref<Report>&& report)
 {
     // https://www.w3.org/TR/reporting-1/#notify-observers
     // Step 4.2: Notify reporting observers on scope with report
-    size_t reportingObservers = m_reportingObservers.size();
-    UNUSED_VARIABLE(reportingObservers);
 
     // Step 4.2.1
     auto possibleReportObservers = copyToVector(m_reportingObservers);
-    for (auto& observer : possibleReportObservers)
+    for (auto& observer : borrow(possibleReportObservers))
         observer->appendQueuedReportIfCorrectType(report);
 
     auto currentReportType = protect(report->body())->reportBodyType();
@@ -138,14 +137,14 @@ MemoryCompactRobinHoodHashMap<String, String> ReportingScope::parseReportingEndp
     if (!parsedHeader)
         return reportingEndpoints;
 
-    for (auto& [name, valueAndParameters] : *parsedHeader) {
+    for (auto& [name, valueAndParameters] : borrow(*parsedHeader)) {
         auto* bareItem = std::get_if<RFC8941::BareItem>(&valueAndParameters.first);
         if (!bareItem)
             continue;
         auto* endpointURLString = std::get_if<String>(bareItem);
         if (!endpointURLString)
             continue;
-        URL endpointURL(baseURL, *endpointURLString);
+        URL endpointURL(baseURL, endpointURLString->impl());
         if (!endpointURL.isValid())
             continue;
         if (!shouldTreatAsPotentiallyTrustworthy(endpointURL))
@@ -176,7 +175,7 @@ void ReportingScope::generateTestReport(String&& message, String&& group)
     // https://w3c.github.io/reporting/#generate-test-report-command, step 7.1.10.
     if (document) {
         auto reportFormData = Report::createReportFormDataForViolation(testReportBody->type(), testReportURL, document->httpUserAgent(), group, [&](auto& body) {
-            body.setString("body_message"_s, testReportBody->message());
+            body.setString("body_message"_s, testReportBody->message().impl());
         });
 
         if (group.isNull())

@@ -29,23 +29,17 @@
 
 namespace WebCore {
 
-class FloatingObject;
-class FloatingObjects;
-class LegacyInlineBox;
-class LegacyLineLayout;
-class LegacyRootInlineBox;
-class LineBreaker;
 class RenderMultiColumnFlow;
-enum FloatingObjectType : uint8_t;
-struct FloatingObjectHashFunctions;
-
-using FloatingObjectSet = ListHashSet<std::unique_ptr<FloatingObject>, FloatingObjectHashFunctions>;
+enum class UsedClear : uint8_t;
+enum class UsedFloat : uint8_t;
 
 namespace Layout {
 class InlineContentCache;
+class PlacedFloats;
 }
 
 namespace LayoutIntegration {
+class BlockLayout;
 class LineLayout;
 }
 
@@ -53,11 +47,13 @@ namespace InlineIterator {
 class LineBoxIterator;
 }
 
-#if ENABLE(TEXT_AUTOSIZING)
+namespace Style {
+enum class MarginTrimSide : uint8_t;
+}
+
 enum LineCount {
     NOT_SET = 0, NO_LINE = 1, ONE_LINE = 2, MULTI_LINE = 3
 };
-#endif
 
 class MarginValues {
 public:
@@ -92,23 +88,23 @@ struct RenderBlockFlowRareData {
     WTF_MAKE_NONCOPYABLE(RenderBlockFlowRareData);
 public:
     RenderBlockFlowRareData(const RenderBlockFlow&);
-    ~RenderBlockFlowRareData();
+    NODELETE ~RenderBlockFlowRareData();
 
     static LayoutUnit positiveMarginBeforeDefault(const RenderBlock& block)
     {
-        return std::max<LayoutUnit>(block.marginBefore(), 0);
+        return std::max<LayoutUnit>(block.marginBefore(block.writingMode()), 0);
     }
     static LayoutUnit negativeMarginBeforeDefault(const RenderBlock& block)
     {
-        return std::max<LayoutUnit>(-block.marginBefore(), 0);
+        return std::max<LayoutUnit>(-block.marginBefore(block.writingMode()), 0);
     }
     static LayoutUnit positiveMarginAfterDefault(const RenderBlock& block)
     {
-        return std::max<LayoutUnit>(block.marginAfter(), 0);
+        return std::max<LayoutUnit>(block.marginAfter(block.writingMode()), 0);
     }
     static LayoutUnit negativeMarginAfterDefault(const RenderBlock& block)
     {
-        return std::max<LayoutUnit>(-block.marginAfter(), 0);
+        return std::max<LayoutUnit>(-block.marginAfter(block.writingMode()), 0);
     }
 
     MarginValues m_margins;
@@ -117,29 +113,33 @@ public:
 
     SingleThreadWeakPtr<RenderMultiColumnFlow> m_multiColumnFlow;
 
-    bool m_didBreakAtLineToAvoidWidow : 1;
+    std::optional<LayoutUnit> m_percentageBasisForDescendants;
+
+    bool m_hasPercentageBasisForDescendants : 1;
 };
 
 class RenderBlockFlow : public RenderBlock {
     WTF_MAKE_TZONE_ALLOCATED(RenderBlockFlow);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(RenderBlockFlow);
 public:
-    RenderBlockFlow(Type, Element&, Style::ComputedStyle&&, OptionSet<BlockFlowFlag> = { });
-    RenderBlockFlow(Type, Document&, Style::ComputedStyle&&, OptionSet<BlockFlowFlag> = { });
+    RenderBlockFlow(Type, Element&, UniqueRef<Style::ComputedStyle>&&, OptionSet<BlockFlowFlag> = { });
+    RenderBlockFlow(Type, Document&, UniqueRef<Style::ComputedStyle>&&, OptionSet<BlockFlowFlag> = { });
     virtual ~RenderBlockFlow();
         
     void layoutBlock(RelayoutChildren, LayoutUnit pageLogicalHeight = 0_lu) override;
+
+    NODELETE bool establishesLineClampContainer() const;
 
 protected:
     void willBeDestroyed() override;
 
     void layoutBlockWithNoChildren();
 
-    // This method is called at the start of layout to wipe away all of the floats in our floating objects list. It also
+    // This method is called at the start of layout to wipe away all of the floats in our float list. It also
     // repopulates the list with any floats that intrude from previous siblings or parents. Floats that were added by
     // descendants are gone when this call completes and will get added back later on after the children have gotten
     // a relayout.
-    void rebuildFloatingObjectSetFromIntrudingFloats();
+    void rebuildPlacedFloatsFromIntrudingFloats();
 
     // RenderBlockFlow always contains either lines or paragraphs. When the children are all blocks (e.g. paragraphs), we call layoutBlockChildren.
     // When the children are all inline (e.g., lines), we call layoutInlineChildren.
@@ -157,19 +157,17 @@ protected:
     LayoutUnit collapsedMarginBefore() const final { return maxPositiveMarginBefore() - maxNegativeMarginBefore(); }
     LayoutUnit collapsedMarginAfter() const final { return maxPositiveMarginAfter() - maxNegativeMarginAfter(); }
 
-    void dirtyLineFromChangedChild() final;
-
-    void paintColumnRules(PaintInfo&, const LayoutPoint&) override;
 
 public:
     MarginValues marginValuesForChild(RenderBox& child) const;
+    inline bool shouldTrimChildMargin(Style::MarginTrimSide, const RenderBox&) const;
     void dirtyForLayoutFromPercentageHeightDescendant(RenderBox&);
 
     class MarginInfo {
     public:
         enum class IgnoreScrollbarForAfterMargin : bool { No, Yes };
         MarginInfo(const RenderBlockFlow&, IgnoreScrollbarForAfterMargin = IgnoreScrollbarForAfterMargin::Yes);
-        MarginInfo(bool canCollapseWithChildren, bool canCollapseMarginBeforeWithChildren, bool canCollapseMarginAfterWithChildren, bool quirkContainer, bool atBeforeSideOfBlock, bool atAfterSideOfBlock,  bool hasMarginBeforeQuirk, bool hasMarginAfterQuirk, bool determinedMarginBeforeQuirk, LayoutUnit positiveMargin, LayoutUnit negativeMargin);
+        NODELETE MarginInfo(bool canCollapseWithChildren, bool canCollapseMarginBeforeWithChildren, bool canCollapseMarginAfterWithChildren, bool quirkContainer, bool atBeforeSideOfBlock, bool atAfterSideOfBlock,  bool hasMarginBeforeQuirk, bool hasMarginAfterQuirk, bool determinedMarginBeforeQuirk, LayoutUnit positiveMargin, LayoutUnit negativeMargin);
         MarginInfo() = default;
 
         void setAtBeforeSideOfBlock(bool atBeforeSideOfBlock) { m_atBeforeSideOfBlock = atBeforeSideOfBlock; }
@@ -239,7 +237,6 @@ public:
         LayoutUnit m_negativeMargin;
     };
 
-    bool shouldTrimChildMargin(Style::MarginTrimSide, const RenderBox&) const;
     void performBlockStepSizing(RenderBox& child, LayoutUnit blockStepSizeForChild) const;
 
     void layoutBlockChild(RenderBox& child, MarginInfo&, LayoutUnit& previousFloatLogicalBottom, LayoutUnit& maxFloatLogicalBottom);
@@ -249,13 +246,14 @@ public:
         MarginInfo marginInfo;
     };
     BlockPositionAndMargin layoutBlockChildFromInlineLayout(RenderBox& child, LayoutUnit blockLogicalTop, MarginInfo); // Called from IFC when laying out block in inline.
+    std::optional<LayoutUnit> selfCollapsingMarginBeforeWithClear(RenderObject* candidate);
 
     void adjustOutOfFlowBlock(RenderBox& child, const MarginInfo&);
-    void adjustFloatingBlock(const MarginInfo&);
+    void adjustFloatingBlock(const MarginInfo&, RenderBox& floatBox, LayoutUnit marginBoxLogicalWidth);
 
-    void trimBlockEndChildrenMargins();
+    void adjustBlockEndChildrenForMarginTrim();
 
-    void setStaticInlinePositionForChild(RenderBox& child, LayoutUnit inlinePosition);
+    NODELETE void setStaticInlinePositionForChild(RenderBox& child, LayoutUnit inlinePosition);
 
     LayoutUnit staticInlinePositionForOriginalDisplayInline(LayoutUnit logicalTop);
 
@@ -271,86 +269,67 @@ public:
     bool childrenPreventSelfCollapsing() const final;
 
     bool shouldBreakAtLineToAvoidWidow() const { return hasRareBlockFlowData() && rareBlockFlowData()->m_lineBreakToAvoidWidow >= 0; }
-    void NODELETE clearShouldBreakAtLineToAvoidWidow() const;
+    NODELETE void clearShouldBreakAtLineToAvoidWidow() const;
     int lineBreakToAvoidWidow() const { return hasRareBlockFlowData() ? rareBlockFlowData()->m_lineBreakToAvoidWidow : -1; }
     void setBreakAtLineToAvoidWidow(int);
-    void NODELETE clearDidBreakAtLineToAvoidWidow();
-    void NODELETE setDidBreakAtLineToAvoidWidow();
-    bool didBreakAtLineToAvoidWidow() const { return hasRareBlockFlowData() && rareBlockFlowData()->m_didBreakAtLineToAvoidWidow; }
 
     RenderMultiColumnFlow* multiColumnFlow() const { return hasRareBlockFlowData() ? multiColumnFlowSlowCase() : nullptr; }
-    RenderMultiColumnFlow* NODELETE multiColumnFlowSlowCase() const;
+    NODELETE RenderMultiColumnFlow* multiColumnFlowSlowCase() const;
     void setMultiColumnFlow(RenderMultiColumnFlow&);
-    void NODELETE clearMultiColumnFlow();
+    NODELETE void clearMultiColumnFlow();
     bool willCreateColumns() const;
     virtual bool requiresFragmentedFlow() const;
 
     bool containsFloats() const override;
-    bool NODELETE containsFloat(const RenderBox&) const;
+    bool containsFloat(const RenderBox&) const;
     bool subtreeContainsFloats() const;
     bool subtreeContainsFloat(const RenderBox&) const;
 
     Position positionForPoint(const LayoutPoint&, HitTestSource) override;
     PositionWithAffinity positionForPoint(const LayoutPoint&, HitTestSource, const RenderFragmentContainer*) override;
 
-    LayoutUnit lowestFloatLogicalBottom() const; // Defaults to FloatingObject::FloatLeftRight
-    LayoutUnit lowestFloatLogicalBottom(FloatingObjectType) const;
+    LayoutUnit lowestFloatLogicalBottom() const; // Defaults to UsedClear::Both
+    LayoutUnit lowestFloatLogicalBottom(UsedClear) const;
 
-    void removeFloatingObjects();
     void markAllDescendantsWithFloatsForLayout(RenderBox* floatToRemove = nullptr, bool inLayout = true);
     void markSiblingsWithFloatsForLayout(RenderBox* floatToRemove = nullptr);
+    bool hasOverhangingFloat(const RenderBox&);
+    inline bool hasOverhangingFloats() const;
 
-    inline const FloatingObjectSet* floatingObjectSet() const LIFETIME_BOUND; // Defined in RenderBlockFlowInlines.h
-
-    FloatingObject& insertFloatingBox(RenderBox&);
-
-    inline LayoutUnit logicalTopForFloat(const FloatingObject&) const; // Defined in RenderBlockFlowInlines.h
-    inline LayoutUnit logicalBottomForFloat(const FloatingObject&) const; // Defined in RenderBlockFlowInlines.h
-    inline LayoutUnit logicalLeftForFloat(const FloatingObject&) const; // Defined in RenderBlockFlowInlines.h
-    inline LayoutUnit logicalRightForFloat(const FloatingObject&) const; // Defined in RenderBlockFlowInlines.h
-    inline LayoutUnit logicalWidthForFloat(const FloatingObject&) const; // Defined in RenderBlockFlowInlines.h
-    inline LayoutUnit logicalHeightForFloat(const FloatingObject&) const; // Defined in RenderBlockFlowInlines.h
-
-    inline void setLogicalTopForFloat(FloatingObject&, LayoutUnit logicalTop); // Defined in RenderBlockFlowInlines.h
-    inline void setLogicalLeftForFloat(FloatingObject&, LayoutUnit logicalLeft); // Defined in RenderBlockFlowInlines.h
-    inline void setLogicalHeightForFloat(FloatingObject&, LayoutUnit logicalHeight); // Defined in RenderBlockFlowInlines.h
-    inline void setLogicalWidthForFloat(FloatingObject&, LayoutUnit logicalWidth); // Defined in RenderBlockFlowInlines.h
-    inline void setLogicalMarginsForFloat(FloatingObject&, LayoutUnit logicalLeftMargin, LayoutUnit logicalBeforeMargin); // Defined in RenderBlockFlowInlines.h
-
-    LayoutPoint NODELETE flipFloatForWritingModeForChild(const FloatingObject&, const LayoutPoint&) const;
-
-    inline LegacyRootInlineBox* legacyRootBox() const; // Defined in RenderBlockFlowInlines.h
+    Layout::PlacedFloats& placedFloats();
 
     void setChildrenInline(bool) final;
 
-    bool hasContentfulInlineOrBlockLine() const;
-    bool hasContentfulInlineLine() const;
-    bool hasBlocksInInlineLayout() const;
+    NODELETE bool hasContentfulInlineOrBlockLine() const;
+    NODELETE bool hasContentfulInlineLine() const;
+    NODELETE bool hasBlocksInInlineLayout() const;
 
     enum InvalidationReason : uint8_t {
         InternalMove,       // (anon) block is moved or collapsed
         InsertionOrRemoval, // child renderer gets constructed/goes away
         ContentChange       // existing renderer gets changed (text content only atm)
     };
+    // Drops the line layout and issues the repaints and layout that the change needs.
     void invalidateLineLayout(InvalidationReason);
-    void NODELETE computeAndSetLineLayoutPath();
+    // Drops the line layout without repaints or layout. The line layout reads its content through the render tree, so it must
+    // go before its root is destroyed and before child list changes that it isn't notified of.
+    void destroyLineLayout();
+    NODELETE void computeAndSetLineLayoutPath();
 
-    enum LineLayoutPath { UndeterminedPath = 0, InlinePath, SvgTextPath };
+    enum LineLayoutPath { UndeterminedPath = 0, InlinePath };
     LineLayoutPath lineLayoutPath() const { return static_cast<LineLayoutPath>(renderBlockFlowLineLayoutPath()); }
     void setLineLayoutPath(LineLayoutPath path) { setRenderBlockFlowLineLayoutPath(path); }
 
-    int lineCount() const;
+    NODELETE int lineCount() const;
 
     bool containsNonZeroBidiLevel() const;
 
-    inline const LegacyLineLayout* svgTextLayout() const; // Defined in RenderBlockFlowInlines.h
-    inline LegacyLineLayout* svgTextLayout(); // Defined in RenderBlockFlowInlines.h
-    inline const LayoutIntegration::LineLayout* inlineLayout() const; // Defined in RenderBlockFlowInlines.h
-    inline LayoutIntegration::LineLayout* inlineLayout(); // Defined in RenderBlockFlowInlines.h
+    const LayoutIntegration::LineLayout* inlineLayout() const { return m_lineLayout.get(); }
+    LayoutIntegration::LineLayout* inlineLayout() { return m_lineLayout.get(); }
 
 #if ENABLE(TREE_DEBUGGING)
-    void outputFloatingObjects(WTF::TextStream&, int depth) const;
-    void outputLineTreeAndMark(WTF::TextStream&, const LegacyInlineBox* markedBox, int depth) const;
+    void outputPlacedFloats(WTF::TextStream&, int depth) const;
+    void outputLineTree(WTF::TextStream&, int depth) const;
 #endif
 
     // Returns the logicalOffset at the top of the next page. If the offset passed in is already at the top of the current page,
@@ -363,8 +342,8 @@ public:
     LayoutUnit pageLogicalTopForOffset(LayoutUnit offset) const;
     LayoutUnit pageLogicalHeightForOffset(LayoutUnit offset) const;
     LayoutUnit pageRemainingLogicalHeightForOffset(LayoutUnit offset, PageBoundaryRule = IncludePageBoundary) const;
-    LayoutUnit NODELETE logicalHeightForChildForFragmentation(const RenderBox& child) const;
-    bool hasNextPage(LayoutUnit logicalOffset, PageBoundaryRule = ExcludePageBoundary) const;
+    NODELETE LayoutUnit logicalHeightForChildForFragmentation(const RenderBox& child) const;
+    bool hasNextPage(LayoutUnit logicalOffset) const;
 
     void updateColumnProgressionFromStyle(const Style::ComputedStyle&);
     void updateStylesForColumnChildren(const Style::ComputedStyle* oldStyle);
@@ -389,17 +368,15 @@ public:
 
     std::optional<LayoutUnit> lowestInitialLetterLogicalBottom() const;
 
-    void paintBlockLevelContentInInline(PaintInfo&, const LayoutPoint& paintOffset);
 
     std::optional<LayoutUnit> firstLineBaseline() const override;
     std::optional<LayoutUnit> lastLineBaseline() const override;
 
 protected:
-    bool isChildEligibleForMarginTrim(Style::MarginTrimSide, const RenderBox&) const final;
-
     bool shouldResetLogicalHeightBeforeLayout() const override { return true; }
 
     std::pair<LayoutUnit, LayoutUnit> computeIntrinsicLogicalWidths() const override;
+    std::pair<LayoutUnit, LayoutUnit> computeIntrinsicLogicalWidthContributions() override;
     
     bool pushToNextPageWithMinimumLogicalHeight(LayoutUnit& adjustment, LayoutUnit logicalOffset, LayoutUnit minimumLogicalHeight) const;
 
@@ -426,15 +403,10 @@ protected:
     void setMaxMarginBeforeValues(LayoutUnit pos, LayoutUnit neg);
     void setMaxMarginAfterValues(LayoutUnit pos, LayoutUnit neg);
 
-    void styleWillChange(Style::Difference, const Style::ComputedStyle& newStyle) override;
-    void styleDidChange(Style::Difference, const Style::ComputedStyle* oldStyle) override;
-
-    void createFloatingObjects();
-
-    void NODELETE setComputedColumnCountAndWidth(int, LayoutUnit);
+    NODELETE void setComputedColumnCountAndWidth(int, LayoutUnit);
 
     LayoutUnit computedColumnWidth() const;
-    unsigned NODELETE computedColumnCount() const;
+    NODELETE unsigned computedColumnCount() const;
     
     LayoutOptionalOutsets allowedLayoutOverflow() const override;
 
@@ -444,59 +416,68 @@ protected:
     // the flow thread child.
     void layoutExcludedChildren(RelayoutChildren) override;
 
+    LayoutIntegration::LineLayout& ensureInlineLayout();
+
 private:
+    friend class LayoutIntegration::BlockLayout;
+
+    NODELETE bool isChildEligibleForMarginTrim(Style::MarginTrimSide, const RenderBox&) const;
+
     bool recomputeLogicalWidthAndColumnWidth();
     LayoutUnit columnGap() const;
     
-    RenderBlockFlow* previousSiblingWithOverhangingFloats(bool& parentHasFloats) const;
+    CheckedPtr<RenderBlockFlow> previousSiblingWithOverhangingFloats(bool& parentHasFloats) const;
 
     void checkForPaginationLogicalHeightChange(RelayoutChildren&, LayoutUnit& pageLogicalHeight, bool& pageLogicalHeightChanged);
 
-    void paintInlineChildren(PaintInfo&, const LayoutPoint&) override;
-    void paintFloats(PaintInfo&, const LayoutPoint&, bool preservePhase = false) override;
 
-    void repaintOverhangingFloats(bool paintAllDescendants) final;
-    void clipOutFloatingBoxes(RenderBlock&, const PaintInfo*, const LayoutPoint&, const LayoutSize&) override;
+    void clipOutFloatingBoxes(const RenderBlock&, const PaintInfo*, const LayoutPoint&, const LayoutSize&) const override;
 
-    void insertFloatingBoxAndMarkForLayout(RenderBox&);
+    void insertFloatingBoxAndMarkForLayout(RenderBox&, const MarginInfo&);
     void removeFloatingBox(RenderBox&);
-    void computeLogicalLocationForFloat(FloatingObject&, LayoutUnit& logicalTopOffset);
+    void clearPlacedFloats();
+    bool hasLeftFloats() const;
+    bool hasRightFloats() const;
+    struct FloatLogicalLocation {
+        LayoutUnit marginBoxLogicalLeft;
+        LayoutUnit marginOnLogicalLeft;
+        LayoutUnit marginBefore;
+    };
+    FloatLogicalLocation computeLogicalLocationForFloat(RenderBox& floatBox, LayoutUnit marginBoxLogicalWidth, LayoutUnit& logicalTopOffset);
 
-    // Called from lineWidth, to position the floats added in the last line.
-    // Returns true if and only if it has positioned any floats.
-    bool positionNewFloats();
-    void clearFloats(UsedClear);
+    void positionNewFloat(RenderBox& floatBox, LayoutUnit marginBoxLogicalWidth);
 
     LayoutUnit logicalRightFloatOffsetForLine(LayoutUnit logicalTop, LayoutUnit fixedOffset, LayoutUnit logicalHeight) const override;
     LayoutUnit logicalLeftFloatOffsetForLine(LayoutUnit logicalTop, LayoutUnit fixedOffset, LayoutUnit logicalHeight) const override;
+    // The logical right edge of the left floats and the logical left edge of the right floats.
+    std::pair<std::optional<LayoutUnit>, std::optional<LayoutUnit>> floatEdgesFromFloatingContext(LayoutUnit logicalTop, LayoutUnit logicalHeight) const;
 
-    LayoutUnit logicalRightOffsetForPositioningFloat(LayoutUnit logicalTop, LayoutUnit fixedOffset, LayoutUnit* heightRemaining) const;
-    LayoutUnit logicalLeftOffsetForPositioningFloat(LayoutUnit logicalTop, LayoutUnit fixedOffset, LayoutUnit* heightRemaining) const;
+    // Where the floats on one side leave room for a new float at a position.
+    struct OffsetForPositioningFloat {
+        LayoutUnit offset;
+        // How far down the float that sets the offset reaches, if a float does.
+        std::optional<LayoutUnit> heightRemaining;
+    };
+    OffsetForPositioningFloat offsetForPositioningFloat(UsedFloat, LayoutUnit logicalTop, LayoutUnit fixedOffset) const;
+    OffsetForPositioningFloat logicalRightOffsetForPositioningFloat(LayoutUnit logicalTop, LayoutUnit fixedOffset) const;
+    OffsetForPositioningFloat logicalLeftOffsetForPositioningFloat(LayoutUnit logicalTop, LayoutUnit fixedOffset) const;
     
-    LayoutUnit nextFloatLogicalBottomBelow(LayoutUnit) const;
     LayoutUnit nextFloatLogicalBottomBelowForBlock(LayoutUnit) const;
     
-    LayoutUnit addOverhangingFloats(RenderBlockFlow& child, bool makeChildPaintOtherFloats);
-    bool NODELETE hasOverhangingFloat(RenderBox&);
+    LayoutUnit addOverhangingFloats(RenderBlockFlow& child);
     void addIntrudingFloats(RenderBlockFlow* prev, RenderBlockFlow* container, LayoutUnit xoffset, LayoutUnit yoffset);
-    inline bool hasOverhangingFloats() const;
     LayoutUnit computedClearDeltaForChild(RenderBox& child, LayoutUnit yPos);
 
     void determineLogicalLeftPositionForChild(RenderBox& child, ApplyLayoutDeltaMode = DoNotApplyLayoutDelta);
     
-    bool hitTestFloats(const HitTestRequest&, HitTestResult&, const HitTestLocation& locationInContainer, const LayoutPoint& accumulatedOffset) override;
-    bool hitTestInlineChildren(const HitTestRequest&, HitTestResult&, const HitTestLocation& locationInContainer, const LayoutPoint& accumulatedOffset, HitTestAction) override;
 
     void addOverflowFromInlineChildren();
 
-    GapRects inlineSelectionGaps(RenderBlock& rootBlock, const LayoutPoint& rootBlockPhysicalPosition, const LayoutSize& offsetFromRootBlock,
-        LayoutUnit& lastLogicalTop, LayoutUnit& lastLogicalLeft, LayoutUnit& lastLogicalRight, const LogicalSelectionOffsetCaches&, const PaintInfo*) override;
+    GapRects inlineSelectionGaps(const RenderBlock& rootBlock, const LayoutPoint& rootBlockPhysicalPosition, const LayoutSize& offsetFromRootBlock,
+        LayoutUnit& lastLogicalTop, LayoutUnit& lastLogicalLeft, LayoutUnit& lastLogicalRight, const LogicalSelectionOffsetCaches&, const PaintInfo*) const override;
     
     PositionWithAffinity positionForPointWithInlineChildren(const LayoutPoint& pointInLogicalContents, HitTestSource) override;
 
-    inline bool hasSvgTextLayout() const; // Defined in RenderBlockFlowInlines.h
-
-    inline bool hasInlineLayout() const; // Defined in RenderBlockFlowInlines.h
     void layoutInlineContent(RelayoutChildren, LayoutUnit previousHeight, LayoutUnit& repaintLogicalTop, LayoutUnit& repaintLogicalBottom);
     struct InlineContentStatus {
         bool hasSimpleOutOfFlowContentOnly { false };
@@ -507,27 +488,23 @@ private:
     bool layoutSimpleBlockContentInInline(MarginInfo&);
     void updateRepaintTopAndBottomAfterLayout(RelayoutChildren, std::optional<LayoutRect> partialRepaintRect, std::pair<float, float> oldContentTopAndBottomIncludingInkOverflow, LayoutUnit& repaintLogicalTop, LayoutUnit& repaintLogicalBottom);
     std::optional<LayoutUnit> updateLineClampStateAndLogicalHeightAfterLayout();
-    bool tryComputeIntrinsicLogicalWidthsUsingInlinePath(LayoutUnit& minLogicalWidth, LayoutUnit& maxLogicalWidth);
     void setStaticPositionsForSimpleOutOfFlowContent();
 
     void adjustIntrinsicLogicalWidthsForColumns(LayoutUnit& minLogicalWidth, LayoutUnit& maxLogicalWidth) const;
     std::pair<LayoutUnit, LayoutUnit> computeInlineIntrinsicLogicalWidths() const;
     void adjustInitialLetterPosition(RenderBox& childBox, LayoutUnit& logicalTopOffset, LayoutUnit& marginBeforeOffset);
 
-    void setTextBoxTrimForSubtree(const RenderBlockFlow* inlineFormattingContextRootForTextBoxTrimEnd = nullptr);
-    void adjustTextBoxTrimAfterLayout();
     std::pair<float, float> inlineContentTopAndBottomIncludingInkOverflow() const;
 
     void dirtyForLayoutFromPercentageHeightDescendants();
+    void dirtyForLayoutFromPercentageHeightDescendantsIfBasisChanged();
 
-#if ENABLE(TEXT_AUTOSIZING)
     int m_widthForTextAutosizing;
     unsigned m_lineCountForTextAutosizing : 2;
-#endif
+
     // FIXME: This is temporary until after we remove the forced "line layout codepath" invalidation.
     std::optional<std::pair<LayoutUnit, LayoutUnit>> m_previousInlineLayoutContentTopAndBottomIncludingInkOverflow;
 
-    std::optional<LayoutUnit> selfCollapsingMarginBeforeWithClear(RenderObject* candidate);
 
 public:
     struct LinePaginationAdjustment {
@@ -545,28 +522,22 @@ public:
     Layout::InlineContentCache& ensureInlineContentCache();
     void resetInlineContentCache();
 
-#if ENABLE(TEXT_AUTOSIZING)
-    void adjustComputedFontSizes(float size, float visibleWidth);
-    void resetComputedFontSize()
+    void adjustFontSizes(float size, float visibleWidth);
+    void resetFontSize()
     {
         m_widthForTextAutosizing = -1;
         m_lineCountForTextAutosizing = NOT_SET;
     }
-#endif
 
 protected:
-    std::unique_ptr<FloatingObjects> m_floatingObjects;
-    std::unique_ptr<RenderBlockFlowRareData> m_rareBlockFlowData;
+    const std::unique_ptr<RenderBlockFlowRareData> m_rareBlockFlowData;
 
 private:
+    std::unique_ptr<Layout::PlacedFloats> m_placedFloats;
     // m_inlineContentCache must be declared before m_lineLayout.
     // m_lineLayout's destructor runs first which requires the cache to still exist.
     std::unique_ptr<Layout::InlineContentCache> m_inlineContentCache;
-    Variant<
-        std::monostate,
-        std::unique_ptr<LayoutIntegration::LineLayout>,
-        std::unique_ptr<LegacyLineLayout>
-    > m_lineLayout;
+    std::unique_ptr<LayoutIntegration::LineLayout> m_lineLayout;
 };
 
 } // namespace WebCore

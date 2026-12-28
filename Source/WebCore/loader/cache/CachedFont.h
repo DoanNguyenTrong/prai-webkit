@@ -39,7 +39,6 @@ class CachedResourceLoader;
 class FontCreationContext;
 class FontDescription;
 class FontPlatformData;
-struct FontSelectionSpecifiedCapabilities;
 class SVGDocument;
 class SVGFontElement;
 struct FontCustomPlatformData;
@@ -76,7 +75,7 @@ private:
     String calculateItemInCollection() const;
 
     void checkNotify(const NetworkLoadMetrics&, LoadWillContinueInAnotherProcess = LoadWillContinueInAnotherProcess::No) override;
-    bool NODELETE mayTryReplaceEncodedData() const override;
+    NODELETE bool mayTryReplaceEncodedData() const override;
 
     void load(CachedResourceLoader&) override;
     NO_RETURN_DUE_TO_ASSERT void setBodyDataFrom(const CachedResource&) final { ASSERT_NOT_REACHED(); }

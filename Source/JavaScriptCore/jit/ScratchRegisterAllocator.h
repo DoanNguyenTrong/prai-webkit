@@ -31,6 +31,7 @@
 
 #include <JavaScriptCore/FPRInfo.h>
 #include <JavaScriptCore/RegisterSet.h>
+#include <optional>
 
 namespace JSC {
 
@@ -45,15 +46,18 @@ public:
     ScratchRegisterAllocator(const RegisterSet& usedRegisters);
     ~ScratchRegisterAllocator();
 
-    void NODELETE lock(GPRReg);
+    NODELETE void lock(GPRReg);
     void lock(FPRReg);
-    void lock(JSValueRegs);
     
     template<typename BankInfo>
-    typename BankInfo::RegisterType NODELETE allocateScratch();
+    NODELETE typename BankInfo::RegisterType allocateScratch();
+    template<typename BankInfo>
+    NODELETE std::optional<typename BankInfo::RegisterType> tryAllocateScratch();
     
-    GPRReg NODELETE allocateScratchGPR();
-    FPRReg NODELETE allocateScratchFPR();
+    NODELETE GPRReg allocateScratchGPR();
+    NODELETE FPRReg allocateScratchFPR();
+    NODELETE GPRReg tryAllocateScratchGPR();
+    NODELETE FPRReg tryAllocateScratchFPR();
     
     bool didReuseRegisters() const
     {

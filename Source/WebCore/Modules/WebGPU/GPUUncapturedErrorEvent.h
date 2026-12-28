@@ -25,10 +25,11 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "Event.h"
 #include "GPUError.h"
 #include "GPUUncapturedErrorEventInit.h"
-#include "WebGPUUncapturedErrorEvent.h"
 #include <wtf/Ref.h>
 #include <wtf/RefCounted.h>
 #include <wtf/text/WTFString.h>
@@ -45,7 +46,7 @@ public:
         return adoptRef(*new GPUUncapturedErrorEvent(type, WTF::move(gpuUncapturedErrorEventInitDict)));
     }
 
-    GPUError error() const;
+    NODELETE GPUError& error() const;
 
 private:
     GPUUncapturedErrorEvent(const AtomString&, GPUUncapturedErrorEventInit&&);
@@ -55,3 +56,5 @@ private:
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

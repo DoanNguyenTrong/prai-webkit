@@ -30,15 +30,15 @@
 #include "StyleBuilderChecking.h"
 #include "StyleGridTrackSizingDirection.h"
 #include <algorithm>
+#include <wtf/Borrow.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 static GridNamedLinesMap initializeImplicitNamedGridLines(const GridNamedAreaMap& namedGridAreas, GridTrackSizingDirection direction)
 {
     GridNamedLinesMap namedGridLines;
 
-    for (auto& area : namedGridAreas.map) {
+    for (auto& area : borrow(namedGridAreas.map)) {
         auto areaSpan = direction == GridTrackSizingDirection::Rows ? area.value.rows : area.value.columns;
         {
             auto& startVector = namedGridLines.map.add(CustomIdent { makeAtomString(area.key, "-start"_s) }, Vector<unsigned>()).iterator->value;
@@ -59,8 +59,8 @@ static GridNamedLinesMap initializeImplicitNamedGridLines(const GridNamedAreaMap
 
 GridTemplateAreas::GridTemplateAreas(GridNamedAreaMap&& map)
     : map { WTF::move(map) }
-    , implicitNamedGridColumnLines { initializeImplicitNamedGridLines(map, GridTrackSizingDirection::Columns) }
-    , implicitNamedGridRowLines { initializeImplicitNamedGridLines(map, GridTrackSizingDirection::Rows) }
+    , implicitNamedGridColumnLines { initializeImplicitNamedGridLines(this->map, GridTrackSizingDirection::Columns) }
+    , implicitNamedGridRowLines { initializeImplicitNamedGridLines(this->map, GridTrackSizingDirection::Rows) }
 {
 }
 
@@ -75,7 +75,7 @@ GridTemplateAreas::GridTemplateAreas(const GridNamedAreaMap& map)
 
 auto CSSValueConversion<GridTemplateAreas>::operator()(BuilderState& state, const CSSValue& value) -> GridTemplateAreas
 {
-    if (isValueID(value, CSSValueNone))
+    if (isValueID(value, CSSValueID::None))
         return CSS::Keyword::None { };
 
     RefPtr gridTemplateAreasValue = requiredDowncast<CSSGridTemplateAreasValue>(state, value);
@@ -111,5 +111,4 @@ void Serialize<GridTemplateAreas>::operator()(StringBuilder& builder, const CSS:
     );
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

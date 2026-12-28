@@ -48,9 +48,10 @@ public:
     }
     static JSC::GCClient::IsoSubspace* subspaceForImpl(JSC::VM& vm);
     static void analyzeHeap(JSCell*, JSC::HeapAnalyzer&);
-    TestDOMJIT& wrapped() const
+    TestDOMJIT& wrapped() const LIFETIME_BOUND
     {
-        return static_cast<TestDOMJIT&>(Base::wrapped());
+        // JSTestDOMJIT wrappers always wrap TestDOMJIT objects.
+        SUPPRESS_MEMORY_UNSAFE_CAST return static_cast<TestDOMJIT&>(Base::wrapped());
     }
 
 protected:

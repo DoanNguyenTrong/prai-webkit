@@ -25,8 +25,12 @@
 
 import Foundation
 import WebKit_Private
+import WebKit_Private.WKPreferencesPrivate
 
 extension WKWebViewConfiguration {
+    #if hasAttribute(diagnose)
+    @diagnose(DeprecatedDeclaration, as: ignored, reason: "Intentionally forwards processPool SPI for testing")
+    #endif
     convenience init(_ wrapped: WebPage.Configuration) {
         self.init()
 
@@ -44,12 +48,13 @@ extension WKWebViewConfiguration {
         self.supportsAdaptiveImageGlyph = wrapped.supportsAdaptiveImageGlyph
         self._loadsSubresources = wrapped.loadsSubresources
 
-        #if !os(visionOS)
+        #if !WTF_PLATFORM_VISION
         self.showsSystemScreenTimeBlockingView = wrapped.showsSystemScreenTimeBlockingView
         #endif
 
-        #if os(iOS)
         self.dataDetectorTypes = wrapped.dataDetectorTypes
+
+        #if WTF_PLATFORM_IOS_FAMILY
         self.ignoresViewportScaleLimits = wrapped.ignoresViewportScaleLimits
 
         if wrapped.mediaPlaybackBehavior != .automatic {
@@ -57,7 +62,7 @@ extension WKWebViewConfiguration {
         }
         #endif
 
-        #if os(macOS)
+        #if WTF_PLATFORM_MAC
         self.userInterfaceDirectionPolicy = wrapped.userInterfaceDirectionPolicy
         #endif
 
@@ -74,11 +79,25 @@ extension WKWebViewConfiguration {
             self.processPool = processPool
         }
 
-        #if os(macOS)
+        #if WTF_PLATFORM_MAC
         self._requiresUserActionForEditingControlsManager = wrapped.requiresUserActionForEditingControlsManager
         #endif
 
         self._isControlledByAutomation = wrapped.isControlledByAutomation
+
+        #if !WTF_PLATFORM_WATCHOS && !WTF_PLATFORM_APPLETV
+        self._attachmentElementEnabled = wrapped.attachmentElementEnabled
+        #endif
+
+        #if WTF_PLATFORM_MAC
+        self._imageControlsEnabled = wrapped.imageControlsEnabled
+        #endif
+
+        self._backgroundTextExtractionEnabled = wrapped.backgroundTextExtractionEnabled
+
+        if wrapped.didEnableSiteIsolation {
+            self.enableSiteIsolation()
+        }
     }
 }
 

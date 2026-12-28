@@ -25,24 +25,23 @@
 
 #pragma once
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
 #include "WebGPUIdentifier.h"
 #include "WebGPUOrigin3D.h"
-#include <WebCore/WebGPUIntegralTypes.h>
-#include <WebCore/WebGPUTextureAspect.h>
+#include <WebCore/WebGPUCppAPI.h>
 #include <optional>
 #include <wtf/Ref.h>
 
 namespace WebKit::WebGPU {
 
 struct ImageCopyTexture {
-    WebGPUIdentifier texture;
-    WebCore::WebGPU::IntegerCoordinate mipLevel { 0 };
+    WebGPUTextureIdentifier texture;
+    uint32_t mipLevel { 0 };
     std::optional<Origin3D> origin;
-    WebCore::WebGPU::TextureAspect aspect { WebCore::WebGPU::TextureAspect::All };
+    ::WebGPU::TextureAspect aspect { ::WebGPU::TextureAspect::All };
 };
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

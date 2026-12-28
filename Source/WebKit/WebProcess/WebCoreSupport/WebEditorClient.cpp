@@ -29,13 +29,13 @@
 #include "APIInjectedBundleEditorClient.h"
 #include "APIInjectedBundleFormClient.h"
 #include "EditorState.h"
+#include "LoginDetectionMethod.h"
 #include "MessageSenderInlines.h"
 #include "SharedBufferReference.h"
 #include "UndoOrRedo.h"
 #include "WKBundlePageEditorClient.h"
 #include "WebFrame.h"
 #include "WebPage.h"
-#include "WebPageProxy.h"
 #include "WebPageProxyMessages.h"
 #include "WebProcess.h"
 #include "WebUndoStep.h"
@@ -65,6 +65,10 @@
 #include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/StringView.h>
+
+#if PLATFORM(COCOA)
+#include <WebCore/AttributedString.h>
+#endif
 
 namespace WebKit {
 using namespace WebCore;
@@ -382,14 +386,18 @@ bool WebEditorClient::canRedo() const
     return result;
 }
 
-static void applyPendingUndoRedo(WebPage& page, uint32_t undoVersion, const Vector<std::pair<WebKit::WebUndoStepID, WebKit::UndoOrRedo>>& pendingUndoRedo)
+static void applyUndoRedo(WebPage& page, uint64_t firstSequence, const Vector<std::pair<WebKit::WebUndoStepID, WebKit::UndoOrRedo>>& undoRedo)
 {
-    for (auto undoRedo : pendingUndoRedo) {
-        if (undoRedo.second == UndoOrRedo::Undo)
-            page.unapplyEditCommand(undoVersion, undoRedo.first, [] { });
+    // The entries are a contiguous run in send order starting at firstSequence, so each one's sequence
+    // number follows from its position.
+    for (size_t i = 0; i < undoRedo.size(); ++i) {
+        auto [stepID, action] = undoRedo[i];
+        auto sequence = firstSequence + i;
+        if (action == UndoOrRedo::Undo)
+            page.unapplyEditCommand(sequence, stepID, [] { });
         else {
-            ASSERT(undoRedo.second == UndoOrRedo::Redo);
-            page.reapplyEditCommand(undoVersion, undoRedo.first, [] { });
+            ASSERT(action == UndoOrRedo::Redo);
+            page.reapplyEditCommand(sequence, stepID, [] { });
         }
     }
 }
@@ -399,7 +407,7 @@ void WebEditorClient::undo()
     if (RefPtr page = m_page.get()) {
         auto result = page->sendSync(Messages::WebPageProxy::ExecuteUndoRedo(UndoOrRedo::Undo));
         if (result.succeeded())
-            applyPendingUndoRedo(*page, std::get<0>(result.reply()), std::get<1>(result.reply()));
+            applyUndoRedo(*page, std::get<0>(result.reply()), std::get<1>(result.reply()));
     }
 }
 
@@ -408,7 +416,7 @@ void WebEditorClient::redo()
     if (RefPtr page = m_page.get()) {
         auto result = page->sendSync(Messages::WebPageProxy::ExecuteUndoRedo(UndoOrRedo::Redo));
         if (result.succeeded())
-            applyPendingUndoRedo(*page, std::get<0>(result.reply()), std::get<1>(result.reply()));
+            applyUndoRedo(*page, std::get<0>(result.reply()), std::get<1>(result.reply()));
     }
 }
 
@@ -475,8 +483,15 @@ void WebEditorClient::textDidChangeInTextField(Element& element)
     if (RefPtr page = m_page.get())
         page->injectedBundleFormClient().textDidChangeInTextField(page.get(), *inputElement, webFrame.get(), initiatedByUserTyping);
 
-    if (initiatedByUserTyping)
+    if (initiatedByUserTyping) {
         inputElement->dispatchUserTextInputEvent();
+        if (inputElement->hasEverBeenPasswordField()) [[unlikely]] {
+            if (RefPtr page = m_page; page && !inputElement->value()->isEmpty()) {
+                if (RefPtr frame = inputElement->document().frame())
+                    page->didDetectPossibleLogin(*frame, LoginDetectionMethod::Password);
+            }
+        }
+    }
 }
 
 void WebEditorClient::textDidChangeInTextArea(Element& element)
@@ -495,7 +510,21 @@ void WebEditorClient::textDidChangeInTextArea(Element& element)
         textAreaElement->dispatchUserTextInputEvent();
 }
 
-#if !PLATFORM(IOS_FAMILY)
+#if PLATFORM(COCOA)
+
+void WebEditorClient::overflowScrollPositionChanged()
+{
+    if (RefPtr page = m_page)
+        page->didScrollSelection();
+}
+
+void WebEditorClient::subFrameScrollPositionChanged()
+{
+    if (RefPtr page = m_page)
+        page->didScrollSelection();
+}
+
+#else
 
 void WebEditorClient::overflowScrollPositionChanged()
 {
@@ -546,7 +575,7 @@ static bool getActionTypeForKeyEvent(KeyboardEvent* event, WKInputFieldActionTyp
     return true;
 }
 
-static API::InjectedBundle::FormClient::InputFieldAction NODELETE toInputFieldAction(WKInputFieldActionType action)
+NODELETE static API::InjectedBundle::FormClient::InputFieldAction toInputFieldAction(WKInputFieldActionType action)
 {
     switch (action) {
     case WKInputFieldActionTypeMoveUp:

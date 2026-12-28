@@ -51,6 +51,7 @@
 #include <wtf/StdLibExtras.h>
 #include <wtf/UUID.h>
 #include <wtf/text/AtomStringImpl.h>
+#include <wtf/text/SymbolRegistry.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
@@ -83,8 +84,8 @@ public:
         friend class Encoder;
 
     public:
-        uint8_t* NODELETE buffer() const { return m_buffer; }
-        ptrdiff_t NODELETE offset() const { return m_offset; }
+        NODELETE uint8_t* buffer() const { return m_buffer; }
+        NODELETE ptrdiff_t offset() const { return m_offset; }
 
     private:
         Allocation(uint8_t* buffer, ptrdiff_t offset)
@@ -226,14 +227,14 @@ private:
         }
 
         // FIXME: Port call sites for span() / mutableSpan() and remove.
-        const uint8_t* NODELETE buffer() const { return m_buffer.span().data(); }
-        uint8_t* NODELETE buffer() { return m_buffer.mutableSpan().data(); }
+        NODELETE const uint8_t* buffer() const { return m_buffer.span().data(); }
+        NODELETE uint8_t* buffer() { return m_buffer.mutableSpan().data(); }
         size_t size() const { return static_cast<size_t>(m_offset); }
 
         std::span<uint8_t> mutableSpan() LIFETIME_BOUND { return m_buffer.mutableSpan().first(size()); }
         std::span<const uint8_t> span() const LIFETIME_BOUND { return m_buffer.span().first(size()); }
 
-        bool NODELETE getOffset(const void* address, ptrdiff_t& result) const
+        NODELETE bool getOffset(const void* address, ptrdiff_t& result) const
         {
             auto* addr = static_cast<const uint8_t*>(address);
             auto* bufferStart = buffer();
@@ -244,7 +245,7 @@ private:
             return false;
         }
 
-        void NODELETE alignEnd()
+        NODELETE void alignEnd()
         {
             ptrdiff_t size = roundUpToMultipleOf(alignof(std::max_align_t), m_offset);
             if (size == m_offset)
@@ -280,7 +281,7 @@ private:
     ptrdiff_t m_baseOffset;
     Page* m_currentPage;
     Vector<Page> m_pages;
-    UncheckedKeyHashMap<const void*, ptrdiff_t> m_ptrToOffsetMap;
+    HashMap<const void*, ptrdiff_t> m_ptrToOffsetMap;
     LeafExecutableMap m_leafExecutables;
 };
 
@@ -349,7 +350,7 @@ void Decoder::setHandleForTDZEnvironment(CompactTDZEnvironment* environment, con
 
 void Decoder::addLeafExecutable(const UnlinkedFunctionExecutable* executable, ptrdiff_t offset)
 {
-    m_cachedBytecode->leafExecutables().add(executable, offset);
+    m_cachedBytecode->leafExecutables().set(executable, offset);
 }
 
 template<typename Functor>
@@ -379,15 +380,6 @@ static void decode(Decoder& decoder, const T& src, SourceType<T>& dst, Args... a
         dst = src;
     else
         src.decode(decoder, dst, args...);
-}
-
-template<typename T>
-static T decode(Decoder& decoder, T src)
-{
-    if constexpr (std::is_same_v<T, SourceType<T>>)
-        return src;
-    else
-        return src.decode(decoder);
 }
 
 template<typename Source>
@@ -422,20 +414,20 @@ public:
     {
     }
 
-    bool NODELETE isEmpty() const
+    NODELETE bool isEmpty() const
     {
         return m_offset == s_invalidOffset;
     }
 
 protected:
-    const uint8_t* NODELETE buffer() const
+    NODELETE const uint8_t* buffer() const
     {
         ASSERT(!isEmpty());
         return std::bit_cast<const uint8_t*>(this) + m_offset;
     }
 
     template<typename T>
-    const T* NODELETE buffer() const
+    NODELETE const T* buffer() const
     {
         ASSERT(!(std::bit_cast<uintptr_t>(buffer()) % alignof(T)));
         return std::bit_cast<const T*>(buffer());
@@ -450,11 +442,6 @@ protected:
     }
 
     template<typename T>
-#if CPU(ARM64) && CPU(ADDRESS32)
-    // FIXME: Remove this once it's no longer needed and LLVM doesn't miscompile us:
-    // <rdar://problem/49792205>
-    __attribute__((optnone))
-#endif
     T* allocate(Encoder& encoder, unsigned size = 1)
     {
         uint8_t* result = allocate(encoder, sizeof(T) * size);
@@ -539,10 +526,10 @@ public:
         return decode(decoder, unusedIsNewAllocation, std::forward<Args>(args)...);
     }
 
-    const T* NODELETE operator->() const { return get(); }
+    NODELETE const T* operator->() const { return get(); }
 
 private:
-    const T* NODELETE get() const
+    NODELETE const T* get() const
     {
         RELEASE_ASSERT(!this->isEmpty());
         return this->template buffer<T>();
@@ -597,7 +584,7 @@ class CachedWriteBarrier : public CachedObject<WriteBarrier<Source>> {
     friend struct CachedWriteBarrierOffsets;
 
 public:
-    bool NODELETE isEmpty() const { return m_ptr.isEmpty(); }
+    NODELETE bool isEmpty() const { return m_ptr.isEmpty(); }
 
     void encode(Encoder& encoder, const WriteBarrier<Source> src)
     {
@@ -634,6 +621,18 @@ public:
             ::JSC::encode(encoder, buffer[i], vector[i]);
     }
 
+    template<typename Range>
+    void encodeRange(Encoder& encoder, unsigned size, const Range& range)
+    {
+        m_size = size;
+        if (!m_size)
+            return;
+        T* buffer = this->template allocate<T>(encoder, m_size);
+        unsigned i = 0;
+        for (const auto& element : range)
+            buffer[i++].encode(encoder, element);
+    }
+
     template<typename... Args, typename VectorContainer>
     void decode(Decoder& decoder, VectorContainer& vector, Args... args) const
     {
@@ -658,6 +657,13 @@ public:
         ::JSC::encode(encoder, m_second, pair.second);
     }
 
+    template<typename Key, typename Value>
+    void encode(Encoder& encoder, const WTF::KeyValuePair<Key, Value>& pair)
+    {
+        ::JSC::encode(encoder, m_first, pair.key);
+        ::JSC::encode(encoder, m_second, pair.value);
+    }
+
     void decode(Decoder& decoder, std::pair<SourceType<First>, SourceType<Second>>& pair) const
     {
         ::JSC::decode(decoder, m_first, pair.first);
@@ -671,27 +677,21 @@ private:
 
 template<typename Key, typename Value, typename HashArg = DefaultHash<SourceType<Key>>, typename KeyTraitsArg = HashTraits<SourceType<Key>>, typename MappedTraitsArg = HashTraits<SourceType<Value>>, typename TableTraits = WTF::HashTableTraits>
 class CachedHashMap : public VariableLengthObject<HashMap<SourceType<Key>, SourceType<Value>, HashArg, KeyTraitsArg, MappedTraitsArg, TableTraits>> {
-    template<typename K, typename V, WTF::ShouldValidateKey shouldValidateKey>
-    using Map = HashMap<K, V, HashArg, KeyTraitsArg, MappedTraitsArg, TableTraits, shouldValidateKey>;
+    template<typename K, typename V>
+    using Map = HashMap<K, V, HashArg, KeyTraitsArg, MappedTraitsArg, TableTraits>;
 
 public:
-    template<WTF::ShouldValidateKey shouldValidateKey>
-    void encode(Encoder& encoder, const Map<SourceType<Key>, SourceType<Value>, shouldValidateKey>& map)
+    void encode(Encoder& encoder, const Map<SourceType<Key>, SourceType<Value>>& map)
     {
-        SourceType<decltype(m_entries)> entriesVector(map.size());
-        unsigned i = 0;
-        for (const auto& it : map)
-            entriesVector[i++] = { it.key, it.value };
-        m_entries.encode(encoder, entriesVector);
+        m_entries.encodeRange(encoder, map.size(), map);
     }
 
-    template<WTF::ShouldValidateKey shouldValidateKey>
-    void decode(Decoder& decoder, Map<SourceType<Key>, SourceType<Value>, shouldValidateKey>& map) const
+    void decode(Decoder& decoder, Map<SourceType<Key>, SourceType<Value>>& map) const
     {
         SourceType<decltype(m_entries)> decodedEntries;
         m_entries.decode(decoder, decodedEntries);
-        for (const auto& pair : decodedEntries)
-            map.set(pair.first, pair.second);
+        for (auto& pair : decodedEntries)
+            map.set(WTF::move(pair.first), WTF::move(pair.second));
     }
 
 private:
@@ -785,16 +785,15 @@ public:
             if (m_isRegistered) {
                 String str(buffer);
                 if (m_isPrivate)
-                    symbol = static_cast<SymbolImpl*>(&protect(vm.privateSymbolRegistry())->symbolForKey(str).leakRef());
+                    symbol = static_cast<SymbolImpl*>(&SymbolRegistry::privateSymbolForKey(*str.impl()).leakRef());
                 else
-                    symbol = static_cast<SymbolImpl*>(&protect(vm.symbolRegistry())->symbolForKey(str).leakRef());
+                    symbol = static_cast<SymbolImpl*>(&SymbolRegistry::symbolForKey(*str.impl()).leakRef());
             } else if (m_isWellKnownSymbol)
-                symbol = vm.propertyNames->builtinNames().lookUpWellKnownSymbol(buffer);
+                symbol = BuiltinNames::singleton().lookUpWellKnownSymbol(buffer);
             else
-                symbol = vm.propertyNames->builtinNames().lookUpPrivateName(buffer);
+                symbol = vm.lookUpPrivateName(buffer);
             RELEASE_ASSERT(symbol);
-            String str = symbol;
-            StringImpl* impl = str.releaseImpl().unsafeGet();
+            StringImpl* impl = symbol;
             ASSERT(impl->isSymbol());
             if (m_isWellKnownSymbol)
                 ASSERT(!static_cast<SymbolImpl*>(impl)->isPrivate());
@@ -812,8 +811,8 @@ public:
         return m_is8Bit ? create(span8()) : create(span16());
     }
 
-    std::span<const Latin1Character> NODELETE span8() const LIFETIME_BOUND { return { this->template buffer<Latin1Character>(), m_length }; }
-    std::span<const char16_t> NODELETE span16() const LIFETIME_BOUND { return { this->template buffer<char16_t>(), m_length }; }
+    NODELETE std::span<const Latin1Character> span8() const LIFETIME_BOUND { return { this->template buffer<Latin1Character>(), m_length }; }
+    NODELETE std::span<const char16_t> span16() const LIFETIME_BOUND { return { this->template buffer<char16_t>(), m_length }; }
 
 private:
     bool m_is8Bit : 1;
@@ -989,9 +988,9 @@ private:
 };
 
 template<typename T, typename HashArg = DefaultHash<T>>
-class CachedHashSet : public CachedObject<UncheckedKeyHashSet<SourceType<T>, HashArg>> {
+class CachedHashSet : public CachedObject<HashSet<SourceType<T>, HashArg>> {
 public:
-    void encode(Encoder& encoder, const UncheckedKeyHashSet<SourceType<T>, HashArg>& set)
+    void encode(Encoder& encoder, const HashSet<SourceType<T>, HashArg>& set)
     {
         SourceType<decltype(m_entries)> entriesVector(set.size());
         unsigned i = 0;
@@ -1000,7 +999,7 @@ public:
         m_entries.encode(encoder, entriesVector);
     }
 
-    void decode(Decoder& decoder, UncheckedKeyHashSet<SourceType<T>, HashArg>& set) const
+    void decode(Decoder& decoder, HashSet<SourceType<T>, HashArg>& set) const
     {
         SourceType<decltype(m_entries)> entriesVector;
         m_entries.decode(decoder, entriesVector);
@@ -1078,7 +1077,7 @@ private:
     CachedArray<unsigned> m_storage;
 };
 
-typedef CachedHashMap<CachedRefPtr<CachedUniquedStringImpl, UniquedStringImpl, WTF::PackedPtrTraits<UniquedStringImpl>>, PrivateNameEntry, IdentifierRepHash, HashTraits<RefPtr<UniquedStringImpl>>, PrivateNameEntryHashTraits> CachedPrivateNameEnvironment;
+typedef CachedHashMap<CachedRefPtr<CachedUniquedStringImpl, UniquedStringImpl, WTF::PackedPtrTraits<UniquedStringImpl>>, PrivateNameEntry, IdentifierRepHash, HashTraits<PackedRefPtr<UniquedStringImpl>>, PrivateNameEntryHashTraits> CachedPrivateNameEnvironment;
 
 class CachedVariableEnvironmentRareData : public CachedObject<VariableEnvironment::RareData> {
 public:
@@ -1120,7 +1119,7 @@ public:
 private:
     bool m_isEverythingCaptured;
     bool m_hasAwaitUsingDeclaration;
-    CachedInlineMap<CachedRefPtr<CachedUniquedStringImpl, UniquedStringImpl, WTF::PackedPtrTraits<UniquedStringImpl>>, VariableEnvironmentEntry, VariableEnvironment::inlineMapCapacity, IdentifierRepHash, HashTraits<RefPtr<UniquedStringImpl>>, VariableEnvironmentEntryHashTraits> m_map;
+    CachedInlineMap<CachedRefPtr<CachedUniquedStringImpl, UniquedStringImpl, WTF::PackedPtrTraits<UniquedStringImpl>>, VariableEnvironmentEntry, VariableEnvironment::inlineMapCapacity, IdentifierRepHash, HashTraits<PackedRefPtr<UniquedStringImpl>>, VariableEnvironmentEntryHashTraits> m_map;
     CachedPtr<CachedVariableEnvironmentRareData> m_rareData;
 };
 
@@ -1181,7 +1180,7 @@ public:
         if (!isNewAllocation)
             return decoder.handleForTDZEnvironment(environment);
         bool isNewEntry;
-        CompactTDZEnvironmentMap::Handle handle = decoder.vm().m_compactVariableMap->get(environment, isNewEntry);
+        CompactTDZEnvironmentMap::Handle handle = protect(decoder.vm().m_compactVariableMap)->get(environment, isNewEntry);
         if (!isNewEntry) {
             decoder.addFinalizer([=] {
                 delete environment;
@@ -1336,14 +1335,16 @@ class CachedRegExp : public CachedObject<RegExp> {
 public:
     void encode(Encoder& encoder, const RegExp& regExp)
     {
-        m_patternString.encode(encoder, regExp.m_patternString);
+        m_patternString.encode(encoder, String { regExp.m_patternString.get() });
         m_flags = regExp.m_flags;
     }
 
     RegExp* decode(Decoder& decoder) const
     {
         String pattern { m_patternString.decode(decoder) };
-        return RegExp::create(decoder.vm(), pattern, m_flags);
+        RegExp* regExp = RegExp::create(decoder.vm(), pattern.impl(), m_flags);
+        regExp->setIsComingFromLiteral();
+        return regExp;
     }
 
 private:
@@ -1432,7 +1433,7 @@ public:
             m_type = EncodedType::String;
             // TODO: This seems wrong? What if this fails.
             auto str = string->tryGetValue();
-            this->allocate<CachedUniquedStringImpl>(encoder)->encode(encoder, *str.data.impl());
+            this->allocate<CachedUniquedStringImpl>(encoder)->encode(encoder, *str->get());
             return;
         }
 
@@ -1583,7 +1584,7 @@ public:
 
     SourceOrigin decode(Decoder& decoder) const
     {
-        return SourceOrigin { URL({ }, m_string.decode(decoder)) };
+        return SourceOrigin { URL({ }, m_string.decode(decoder).impl()) };
     }
 
 private:
@@ -1619,14 +1620,14 @@ public:
         m_sourceURLDirective.encode(encoder, sourceProvider.sourceURLDirective());
         m_sourceMappingURLDirective.encode(encoder, sourceProvider.sourceMappingURLDirective());
         m_startPosition.encode(encoder, sourceProvider.startPosition());
-        m_sourceTaintedOrigin = sourceProvider.sourceTaintedOrigin();
+        m_sourceTaintedOrigin = sourceProvider.sourceTaintedOrigin(SourceTaintKind::ScriptTrackingPrivacy);
     }
 
     void decode(Decoder& decoder, SourceProvider& sourceProvider) const
     {
         sourceProvider.setSourceURLDirective(m_sourceURLDirective.decode(decoder));
         sourceProvider.setSourceMappingURLDirective(m_sourceMappingURLDirective.decode(decoder));
-        sourceProvider.setSourceTaintedOrigin(m_sourceTaintedOrigin);
+        sourceProvider.setSourceTaintedOrigin(SourceTaintKind::ScriptTrackingPrivacy, m_sourceTaintedOrigin);
     }
 
 protected:
@@ -1767,20 +1768,12 @@ public:
     void encode(Encoder& encoder, const SourceCode& sourceCode)
     {
         Base::encode(encoder, sourceCode);
-        m_firstLine = sourceCode.firstLine().zeroBasedInt();
-        m_startColumn = sourceCode.startColumn().zeroBasedInt();
     }
 
     void decode(Decoder& decoder, SourceCode& sourceCode) const
     {
         Base::decode(decoder, sourceCode);
-        sourceCode.m_firstLine = OrdinalNumber::fromZeroBasedInt(m_firstLine);
-        sourceCode.m_startColumn = OrdinalNumber::fromZeroBasedInt(m_startColumn);
     }
-
-private:
-    int m_firstLine;
-    int m_startColumn;
 };
 
 class CachedSourceCodeWithoutProvider : public CachedObject<SourceCode> {
@@ -1790,8 +1783,6 @@ public:
         m_hasProvider = !!sourceCode.provider();
         m_startOffset = sourceCode.startOffset();
         m_endOffset = sourceCode.endOffset();
-        m_firstLine = sourceCode.firstLine().zeroBasedInt();
-        m_startColumn = sourceCode.startColumn().zeroBasedInt();
     }
 
     void decode(Decoder& decoder, SourceCode& sourceCode) const
@@ -1800,16 +1791,12 @@ public:
             sourceCode.m_provider = decoder.provider();
         sourceCode.m_startOffset = m_startOffset;
         sourceCode.m_endOffset = m_endOffset;
-        sourceCode.m_firstLine = OrdinalNumber::fromZeroBasedInt(m_firstLine);
-        sourceCode.m_startColumn = OrdinalNumber::fromZeroBasedInt(m_startColumn);
     }
 
 private:
     bool m_hasProvider;
     int m_startOffset;
     int m_endOffset;
-    int m_firstLine;
-    int m_startColumn;
 };
 
 class CachedTDZEnvironmentLink : public CachedObject<TDZEnvironmentLink> {
@@ -1836,20 +1823,16 @@ class CachedJSTextPosition : public CachedObject<JSTextPosition> {
 public:
     void encode(Encoder&, const JSTextPosition& position)
     {
-        m_line = position.line;
         m_offset = position.offset;
-        m_lineStartOffset = position.lineStartOffset;
     }
 
     JSTextPosition decode(Decoder&) const
     {
-        return JSTextPosition { m_line, m_offset, m_lineStartOffset };
+        return JSTextPosition { m_offset };
     }
 
 private:
-    int m_line;
     int m_offset;
-    int m_lineStartOffset;
 };
 
 class CachedClassElementDefinition : public CachedObject<UnlinkedFunctionExecutable::ClassElementDefinition> {
@@ -1882,7 +1865,6 @@ public:
     void encode(Encoder& encoder, const UnlinkedFunctionExecutable::RareData& rareData)
     {
         m_classSource.encode(encoder, rareData.m_classSource);
-        m_parentScopeTDZVariables.encode(encoder, rareData.m_parentScopeTDZVariables);
         m_generatorOrAsyncWrapperFunctionParameterNames.encode(encoder, rareData.m_generatorOrAsyncWrapperFunctionParameterNames);
         m_classElementDefinitions.encode(encoder, rareData.m_classElementDefinitions);
         m_parentPrivateNameEnvironment.encode(encoder, rareData.m_parentPrivateNameEnvironment);
@@ -1892,7 +1874,6 @@ public:
     {
         UnlinkedFunctionExecutable::RareData* rareData = new UnlinkedFunctionExecutable::RareData { };
         m_classSource.decode(decoder, rareData->m_classSource);
-        m_parentScopeTDZVariables.decode(decoder, rareData->m_parentScopeTDZVariables);
         m_generatorOrAsyncWrapperFunctionParameterNames.decode(decoder, rareData->m_generatorOrAsyncWrapperFunctionParameterNames);
         m_classElementDefinitions.decode(decoder, rareData->m_classElementDefinitions);
         m_parentPrivateNameEnvironment.decode(decoder, rareData->m_parentPrivateNameEnvironment);
@@ -1901,7 +1882,6 @@ public:
 
 private:
     CachedSourceCodeWithoutProvider m_classSource;
-    CachedRefPtr<CachedTDZEnvironmentLink> m_parentScopeTDZVariables;
     CachedVector<CachedIdentifier> m_generatorOrAsyncWrapperFunctionParameterNames;
     CachedVector<CachedClassElementDefinition> m_classElementDefinitions;
     CachedPrivateNameEnvironment m_parentPrivateNameEnvironment;
@@ -1914,55 +1894,49 @@ public:
     void encode(Encoder&, const UnlinkedFunctionExecutable&);
     UnlinkedFunctionExecutable* decode(Decoder&) const;
 
-    unsigned NODELETE firstLineOffset() const { return m_firstLineOffset; }
-    unsigned NODELETE lineCount() const { return m_lineCount; }
-    unsigned NODELETE unlinkedFunctionStart() const { return m_unlinkedFunctionStart; }
-    unsigned NODELETE unlinkedBodyStartColumn() const { return m_unlinkedBodyStartColumn; }
-    unsigned NODELETE unlinkedBodyEndColumn() const { return m_unlinkedBodyEndColumn; }
-    unsigned NODELETE startOffset() const { return m_startOffset; }
-    unsigned NODELETE sourceLength() const { return m_sourceLength; }
-    unsigned NODELETE parametersStartOffset() const { return m_parametersStartOffset; }
-    unsigned NODELETE unlinkedFunctionEnd() const { return m_unlinkedFunctionEnd; }
-    unsigned NODELETE parameterCount() const { return m_parameterCount; }
+    NODELETE unsigned unlinkedFunctionStart() const { return m_unlinkedFunctionStart; }
+    NODELETE unsigned startOffset() const { return m_startOffset; }
+    NODELETE unsigned sourceLength() const { return m_sourceLength; }
+    NODELETE unsigned parametersStartOffset() const { return m_parametersStartOffset; }
+    NODELETE unsigned unlinkedFunctionEnd() const { return m_unlinkedFunctionEnd; }
+    NODELETE unsigned parameterCount() const { return m_parameterCount; }
 
-    CodeFeatures NODELETE features() const { return m_mutableMetadata.m_features; }
-    LexicallyScopedFeatures NODELETE lexicallyScopedFeatures() const { return m_mutableMetadata.m_lexicallyScopedFeatures; }
-    SourceParseMode NODELETE sourceParseMode() const { return m_sourceParseMode; }
+    NODELETE CodeFeatures features() const { return m_mutableMetadata.m_features; }
+    NODELETE LexicallyScopedFeatures lexicallyScopedFeatures() const { return m_mutableMetadata.m_lexicallyScopedFeatures; }
+    NODELETE SourceParseMode sourceParseMode() const { return m_sourceParseMode; }
 
-    unsigned NODELETE hasCapturedVariables() const { return m_mutableMetadata.m_hasCapturedVariables; }
-    ImplementationVisibility NODELETE implementationVisibility() const { return static_cast<ImplementationVisibility>(m_implementationVisibility); }
-    unsigned NODELETE isBuiltinFunction() const { return m_isBuiltinFunction; }
-    unsigned NODELETE isBuiltinDefaultClassConstructor() const { return m_isBuiltinDefaultClassConstructor; }
-    unsigned NODELETE constructAbility() const { return m_constructAbility; }
-    unsigned NODELETE constructorKind() const { return m_constructorKind; }
-    unsigned NODELETE functionMode() const { return m_functionMode; }
-    unsigned NODELETE scriptMode() const { return m_scriptMode; }
-    unsigned NODELETE superBinding() const { return m_superBinding; }
-    unsigned NODELETE derivedContextType() const { return m_derivedContextType; }
-    unsigned NODELETE evalContextType() const { return m_evalContextType; }
-    unsigned NODELETE inlineAttribute() const { return m_inlineAttribute; }
-    unsigned NODELETE needsClassFieldInitializer() const { return m_needsClassFieldInitializer; }
-    unsigned NODELETE privateBrandRequirement() const { return m_privateBrandRequirement; }
+    NODELETE unsigned hasCapturedVariables() const { return m_mutableMetadata.m_hasCapturedVariables; }
+    NODELETE ImplementationVisibility implementationVisibility() const { return static_cast<ImplementationVisibility>(m_implementationVisibility); }
+    NODELETE unsigned isBuiltinFunction() const { return m_isBuiltinFunction; }
+    NODELETE unsigned isBuiltinDefaultClassConstructor() const { return m_isBuiltinDefaultClassConstructor; }
+    NODELETE unsigned constructAbility() const { return m_constructAbility; }
+    NODELETE unsigned constructorKind() const { return m_constructorKind; }
+    NODELETE unsigned functionMode() const { return m_functionMode; }
+    NODELETE unsigned scriptMode() const { return m_scriptMode; }
+    NODELETE unsigned superBinding() const { return m_superBinding; }
+    NODELETE unsigned derivedContextType() const { return m_derivedContextType; }
+    NODELETE unsigned evalContextType() const { return m_evalContextType; }
+    NODELETE unsigned inlineAttribute() const { return m_inlineAttribute; }
+    NODELETE unsigned needsClassFieldInitializer() const { return m_needsClassFieldInitializer; }
+    NODELETE unsigned privateBrandRequirement() const { return m_privateBrandRequirement; }
+    NODELETE unsigned hasName() const { return m_hasName; }
+    NODELETE unsigned isInferredName() const { return m_isInferredName; }
 
-    Identifier name(Decoder& decoder) const { return m_name.decode(decoder); }
-    Identifier ecmaName(Decoder& decoder) const { return m_ecmaName.decode(decoder); }
+    Identifier ecmaOrInferredName(Decoder& decoder) const { return m_ecmaOrInferredName.decode(decoder); }
+    RefPtr<TDZEnvironmentLink> parentScopeTDZVariables(Decoder& decoder) const { return m_parentScopeTDZVariables.decode(decoder); }
 
     UnlinkedFunctionExecutable::RareData* rareData(Decoder& decoder) const { return m_rareData.decode(decoder); }
 
-    const CachedWriteBarrier<CachedFunctionCodeBlock, UnlinkedFunctionCodeBlock>& NODELETE unlinkedCodeBlockForCall() const { return m_unlinkedCodeBlockForCall; }
-    const CachedWriteBarrier<CachedFunctionCodeBlock, UnlinkedFunctionCodeBlock>& NODELETE unlinkedCodeBlockForConstruct() const { return m_unlinkedCodeBlockForConstruct; }
+    NODELETE const CachedWriteBarrier<CachedFunctionCodeBlock, UnlinkedFunctionCodeBlock>& unlinkedCodeBlockForCall() const LIFETIME_BOUND { return m_unlinkedCodeBlockForCall; }
+    NODELETE const CachedWriteBarrier<CachedFunctionCodeBlock, UnlinkedFunctionCodeBlock>& unlinkedCodeBlockForConstruct() const LIFETIME_BOUND { return m_unlinkedCodeBlockForConstruct; }
 
 private:
     CachedFunctionExecutableMetadata m_mutableMetadata;
 
-    unsigned m_firstLineOffset : 31;
-    unsigned m_lineCount : 31;
     unsigned m_isBuiltinFunction : 1;
     unsigned m_unlinkedFunctionStart : 31;
     unsigned m_isBuiltinDefaultClassConstructor : 1;
-    unsigned m_unlinkedBodyStartColumn : 31;
     unsigned m_constructAbility: 1;
-    unsigned m_unlinkedBodyEndColumn : 31;
     unsigned m_startOffset : 31;
     unsigned m_scriptMode: 1; // JSParserScriptMode
     unsigned m_sourceLength : 31;
@@ -1979,11 +1953,13 @@ private:
     unsigned m_inlineAttribute : 1;
     unsigned m_needsClassFieldInitializer : 1;
     unsigned m_implementationVisibility : bitWidthOfImplementationVisibility;
+    unsigned m_hasName : 1;
+    unsigned m_isInferredName : 1;
 
     CachedPtr<CachedFunctionExecutableRareData> m_rareData;
 
-    CachedIdentifier m_name;
-    CachedIdentifier m_ecmaName;
+    CachedIdentifier m_ecmaOrInferredName;
+    CachedRefPtr<CachedTDZEnvironmentLink> m_parentScopeTDZVariables;
 
     CachedWriteBarrier<CachedFunctionCodeBlock, UnlinkedFunctionCodeBlock> m_unlinkedCodeBlockForCall;
     CachedWriteBarrier<CachedFunctionCodeBlock, UnlinkedFunctionCodeBlock> m_unlinkedCodeBlockForConstruct;
@@ -2012,46 +1988,38 @@ public:
 
     JSInstructionStream* instructions(Decoder& decoder) const { return m_instructions.decode(decoder); }
 
-    VirtualRegister NODELETE thisRegister() const { return m_thisRegister; }
-    VirtualRegister NODELETE scopeRegister() const { return m_scopeRegister; }
-
-    RefPtr<StringImpl> sourceURLDirective(Decoder& decoder) const { return m_sourceURLDirective.decode(decoder); }
-    RefPtr<StringImpl> sourceMappingURLDirective(Decoder& decoder) const { return m_sourceMappingURLDirective.decode(decoder); }
+    NODELETE VirtualRegister thisRegister() const { return m_thisRegister; }
+    NODELETE VirtualRegister scopeRegister() const { return m_scopeRegister; }
 
     Ref<UnlinkedMetadataTable> metadata(Decoder& decoder) const { return m_metadata.decode(decoder); }
 
-    unsigned NODELETE isConstructor() const { return m_isConstructor; }
-    unsigned NODELETE isBuiltinDefaultClassConstructor() const { return m_isBuiltinDefaultClassConstructor; }
-    unsigned NODELETE hasCapturedVariables() const { return m_hasCapturedVariables; }
-    unsigned NODELETE isBuiltinFunction() const { return m_isBuiltinFunction; }
-    unsigned NODELETE superBinding() const { return m_superBinding; }
-    unsigned NODELETE scriptMode() const { return m_scriptMode; }
-    unsigned NODELETE isArrowFunctionContext() const { return m_isArrowFunctionContext; }
-    unsigned NODELETE isClassContext() const { return m_isClassContext; }
-    unsigned NODELETE constructorKind() const { return m_constructorKind; }
-    unsigned NODELETE derivedContextType() const { return m_derivedContextType; }
-    unsigned NODELETE evalContextType() const { return m_evalContextType; }
-    unsigned NODELETE hasTailCalls() const { return m_hasTailCalls; }
-    unsigned NODELETE hasCheckpoints() const { return m_hasCheckpoints; }
-    unsigned NODELETE lineCount() const { return m_lineCount; }
-    unsigned NODELETE endColumn() const { return m_endColumn; }
+    NODELETE unsigned isConstructor() const { return m_isConstructor; }
+    NODELETE unsigned isBuiltinDefaultClassConstructor() const { return m_isBuiltinDefaultClassConstructor; }
+    NODELETE unsigned isBuiltinFunction() const { return m_isBuiltinFunction; }
+    NODELETE unsigned superBinding() const { return m_superBinding; }
+    NODELETE unsigned scriptMode() const { return m_scriptMode; }
+    NODELETE unsigned isArrowFunctionContext() const { return m_isArrowFunctionContext; }
+    NODELETE unsigned isClassContext() const { return m_isClassContext; }
+    NODELETE unsigned constructorKind() const { return m_constructorKind; }
+    NODELETE unsigned derivedContextType() const { return m_derivedContextType; }
+    NODELETE unsigned evalContextType() const { return m_evalContextType; }
+    NODELETE unsigned hasTailCalls() const { return m_hasTailCalls; }
+    NODELETE unsigned hasCheckpoints() const { return m_hasCheckpoints; }
 
-    int NODELETE numVars() const { return m_numVars; }
-    int NODELETE numCalleeLocals() const { return m_numCalleeLocals; }
-    int NODELETE numParameters() const { return m_numParameters; }
+    NODELETE int numVars() const { return m_numVars; }
+    NODELETE int numCalleeLocals() const { return m_numCalleeLocals; }
+    NODELETE int numParameters() const { return m_numParameters; }
 
-    CodeFeatures NODELETE features() const { return m_features; }
-    LexicallyScopedFeatures NODELETE lexicallyScopedFeatures() const { return m_lexicallyScopedFeatures; }
-    SourceParseMode NODELETE parseMode() const { return m_parseMode; }
-    OptionSet<CodeGenerationMode> NODELETE codeGenerationMode() const { return m_codeGenerationMode; }
-    unsigned NODELETE codeType() const { return m_codeType; }
+    NODELETE SourceParseMode parseMode() const { return m_parseMode; }
+    NODELETE OptionSet<CodeGenerationMode> codeGenerationMode() const { return m_codeGenerationMode; }
+    NODELETE unsigned codeType() const { return m_codeType; }
 
     UnlinkedCodeBlock::RareData* rareData(Decoder& decoder) const { return m_rareData.decode(decoder); }
 
-    unsigned NODELETE numValueProfiles() const { return m_numValueProfiles; }
-    unsigned NODELETE numArrayProfiles() const { return m_numArrayProfiles; }
-    unsigned NODELETE numBinaryArithProfiles() const { return m_numBinaryArithProfiles; }
-    unsigned NODELETE numUnaryArithProfiles() const { return m_numUnaryArithProfiles; }
+    NODELETE unsigned numValueProfiles() const { return m_numValueProfiles; }
+    NODELETE unsigned numArrayProfiles() const { return m_numArrayProfiles; }
+    NODELETE unsigned numBinaryArithProfiles() const { return m_numBinaryArithProfiles; }
+    NODELETE unsigned numUnaryArithProfiles() const { return m_numUnaryArithProfiles; }
 
 private:
     VirtualRegister m_thisRegister;
@@ -2059,7 +2027,6 @@ private:
 
     unsigned m_isConstructor : 1;
     unsigned m_isBuiltinDefaultClassConstructor : 1;
-    unsigned m_hasCapturedVariables : 1;
     unsigned m_isBuiltinFunction : 1;
     unsigned m_superBinding : 1;
     unsigned m_scriptMode: 1;
@@ -2072,13 +2039,8 @@ private:
     unsigned m_codeType : 2;
     unsigned m_hasCheckpoints : 1;
 
-    CodeFeatures m_features : bitWidthOfCodeFeatures;
-    LexicallyScopedFeatures m_lexicallyScopedFeatures : bitWidthOfLexicallyScopedFeatures;
     SourceParseMode m_parseMode;
     OptionSet<CodeGenerationMode> m_codeGenerationMode;
-
-    unsigned m_lineCount;
-    unsigned m_endColumn;
 
     int m_numVars;
     int m_numCalleeLocals;
@@ -2093,11 +2055,7 @@ private:
 
     CachedPtr<CachedCodeBlockRareData> m_rareData;
 
-    CachedRefPtr<CachedStringImpl> m_sourceURLDirective;
-    CachedRefPtr<CachedStringImpl> m_sourceMappingURLDirective;
-
     CachedPtr<CachedInstructionStream> m_instructions;
-    CachedVector<JSInstructionStream::Offset> m_jumpTargets;
     CachedVector<CachedJSValue> m_constantRegisters;
     CachedVector<SourceCodeRepresentation> m_constantsSourceCodeRepresentation;
     CachedPtr<CachedExpressionInfo> m_expressionInfo;
@@ -2108,8 +2066,41 @@ private:
     CachedVector<CachedWriteBarrier<CachedFunctionExecutable>> m_functionExprs;
 };
 
-class CachedProgramCodeBlock : public CachedCodeBlock<UnlinkedProgramCodeBlock> {
-    using Base = CachedCodeBlock<UnlinkedProgramCodeBlock>;
+template<typename CodeBlockType>
+class CachedGlobalCodeBlock : public CachedCodeBlock<CodeBlockType> {
+    using Base = CachedCodeBlock<CodeBlockType>;
+
+public:
+    void encode(Encoder& encoder, const UnlinkedGlobalCodeBlock& codeBlock)
+    {
+        Base::encode(encoder, codeBlock);
+        m_features = codeBlock.m_features;
+        m_lexicallyScopedFeatures = codeBlock.m_lexicallyScopedFeatures;
+        m_hasCapturedVariables = codeBlock.m_hasCapturedVariables;
+        m_sourceURLDirective.encode(encoder, codeBlock.m_sourceURLDirective.get());
+        m_sourceMappingURLDirective.encode(encoder, codeBlock.m_sourceMappingURLDirective.get());
+    }
+
+    void decode(Decoder& decoder, UnlinkedGlobalCodeBlock& codeBlock) const
+    {
+        Base::decode(decoder, codeBlock);
+        codeBlock.m_features = m_features;
+        codeBlock.m_lexicallyScopedFeatures = m_lexicallyScopedFeatures;
+        codeBlock.m_hasCapturedVariables = m_hasCapturedVariables;
+        codeBlock.m_sourceURLDirective = m_sourceURLDirective.decode(decoder);
+        codeBlock.m_sourceMappingURLDirective = m_sourceMappingURLDirective.decode(decoder);
+    }
+
+private:
+    CodeFeatures m_features;
+    LexicallyScopedFeatures m_lexicallyScopedFeatures;
+    bool m_hasCapturedVariables;
+    CachedRefPtr<CachedStringImpl> m_sourceURLDirective;
+    CachedRefPtr<CachedStringImpl> m_sourceMappingURLDirective;
+};
+
+class CachedProgramCodeBlock : public CachedGlobalCodeBlock<UnlinkedProgramCodeBlock> {
+    using Base = CachedGlobalCodeBlock<UnlinkedProgramCodeBlock>;
 
 public:
     void encode(Encoder& encoder, const UnlinkedProgramCodeBlock& codeBlock)
@@ -2134,13 +2125,14 @@ private:
     CachedVariableEnvironment m_lexicalDeclarations;
 };
 
-class CachedModuleCodeBlock : public CachedCodeBlock<UnlinkedModuleProgramCodeBlock> {
-    using Base = CachedCodeBlock<UnlinkedModuleProgramCodeBlock>;
+class CachedModuleCodeBlock : public CachedGlobalCodeBlock<UnlinkedModuleProgramCodeBlock> {
+    using Base = CachedGlobalCodeBlock<UnlinkedModuleProgramCodeBlock>;
 
 public:
     void encode(Encoder& encoder, const UnlinkedModuleProgramCodeBlock& codeBlock)
     {
         Base::encode(encoder, codeBlock);
+        m_varDeclarations.encode(encoder, codeBlock.m_varDeclarations);
         m_moduleEnvironmentSymbolTableConstantRegisterOffset = codeBlock.m_moduleEnvironmentSymbolTableConstantRegisterOffset;
     }
 
@@ -2149,16 +2141,18 @@ public:
         UnlinkedModuleProgramCodeBlock* codeBlock = new (NotNull, allocateCell<UnlinkedModuleProgramCodeBlock>(decoder.vm())) UnlinkedModuleProgramCodeBlock(decoder, *this);
         codeBlock->finishCreation(decoder.vm());
         Base::decode(decoder, *codeBlock);
+        m_varDeclarations.decode(decoder, codeBlock->m_varDeclarations);
         codeBlock->m_moduleEnvironmentSymbolTableConstantRegisterOffset = m_moduleEnvironmentSymbolTableConstantRegisterOffset;
         return codeBlock;
     }
 
 private:
+    CachedVariableEnvironment m_varDeclarations;
     int m_moduleEnvironmentSymbolTableConstantRegisterOffset;
 };
 
-class CachedEvalCodeBlock : public CachedCodeBlock<UnlinkedEvalCodeBlock> {
-    using Base = CachedCodeBlock<UnlinkedEvalCodeBlock>;
+class CachedEvalCodeBlock : public CachedGlobalCodeBlock<UnlinkedEvalCodeBlock> {
+    using Base = CachedGlobalCodeBlock<UnlinkedEvalCodeBlock>;
 
 public:
     void encode(Encoder& encoder, const UnlinkedEvalCodeBlock& codeBlock)
@@ -2215,7 +2209,7 @@ enum class CachedCodeBlockTag {
     CachedEvalCodeBlockTag,
 };
 
-static CachedCodeBlockTag NODELETE tagFromSourceCodeType(SourceCodeType type)
+NODELETE static CachedCodeBlockTag tagFromSourceCodeType(SourceCodeType type)
 {
     switch (type) {
     case SourceCodeType::ProgramType:
@@ -2262,7 +2256,6 @@ ALWAYS_INLINE UnlinkedCodeBlock::UnlinkedCodeBlock(Decoder& decoder, Structure* 
     , m_numCalleeLocals(cachedCodeBlock.numCalleeLocals())
     , m_isConstructor(cachedCodeBlock.isConstructor())
     , m_numParameters(cachedCodeBlock.numParameters())
-    , m_hasCapturedVariables(cachedCodeBlock.hasCapturedVariables())
 
     , m_isBuiltinFunction(cachedCodeBlock.isBuiltinFunction())
     , m_isBuiltinDefaultClassConstructor(cachedCodeBlock.isBuiltinDefaultClassConstructor())
@@ -2279,16 +2272,8 @@ ALWAYS_INLINE UnlinkedCodeBlock::UnlinkedCodeBlock(Decoder& decoder, Structure* 
     , m_age(0)
     , m_hasCheckpoints(cachedCodeBlock.hasCheckpoints())
 
-    , m_lexicallyScopedFeatures(cachedCodeBlock.lexicallyScopedFeatures())
-    , m_features(cachedCodeBlock.features())
     , m_parseMode(cachedCodeBlock.parseMode())
     , m_codeGenerationMode(cachedCodeBlock.codeGenerationMode())
-
-    , m_lineCount(cachedCodeBlock.lineCount())
-    , m_endColumn(cachedCodeBlock.endColumn())
-
-    , m_sourceURLDirective(cachedCodeBlock.sourceURLDirective(decoder))
-    , m_sourceMappingURLDirective(cachedCodeBlock.sourceMappingURLDirective(decoder))
 
     , m_metadata(cachedCodeBlock.metadata(decoder))
     , m_instructions(cachedCodeBlock.instructions(decoder))
@@ -2308,7 +2293,6 @@ ALWAYS_INLINE void CachedCodeBlock<CodeBlockType>::decode(Decoder& decoder, Unli
     m_constantsSourceCodeRepresentation.decode(decoder, codeBlock.m_constantsSourceCodeRepresentation);
     codeBlock.m_expressionInfo = m_expressionInfo->decode(decoder);
     m_outOfLineJumpTargets.decode(decoder, codeBlock.m_outOfLineJumpTargets);
-    m_jumpTargets.decode(decoder, codeBlock.m_jumpTargets);
     m_identifiers.decode(decoder, codeBlock.m_identifiers);
     m_functionDecls.decode(decoder, codeBlock.m_functionDecls, &codeBlock);
     m_functionExprs.decode(decoder, codeBlock.m_functionExprs, &codeBlock);
@@ -2335,11 +2319,7 @@ ALWAYS_INLINE void CachedFunctionExecutable::encode(Encoder& encoder, const Unli
     m_mutableMetadata.m_lexicallyScopedFeatures = executable.m_lexicallyScopedFeatures;
     m_mutableMetadata.m_hasCapturedVariables = executable.m_hasCapturedVariables;
 
-    m_firstLineOffset = executable.m_firstLineOffset;
-    m_lineCount = executable.m_lineCount;
     m_unlinkedFunctionStart = executable.m_unlinkedFunctionStart;
-    m_unlinkedBodyStartColumn = executable.m_unlinkedBodyStartColumn;
-    m_unlinkedBodyEndColumn = executable.m_unlinkedBodyEndColumn;
     m_startOffset = executable.m_startOffset;
     m_sourceLength = executable.m_sourceLength;
     m_parametersStartOffset = executable.m_parametersStartOffset;
@@ -2361,11 +2341,13 @@ ALWAYS_INLINE void CachedFunctionExecutable::encode(Encoder& encoder, const Unli
     m_needsClassFieldInitializer = executable.m_needsClassFieldInitializer;
     m_implementationVisibility = executable.m_implementationVisibility;
     m_privateBrandRequirement = executable.m_privateBrandRequirement;
+    m_hasName = executable.m_hasName;
+    m_isInferredName = executable.m_isInferredName;
 
     m_rareData.encode(encoder, executable.m_rareData.get());
 
-    m_name.encode(encoder, executable.name());
-    m_ecmaName.encode(encoder, executable.ecmaName());
+    m_ecmaOrInferredName.encode(encoder, executable.ecmaOrInferredName());
+    m_parentScopeTDZVariables.encode(encoder, executable.m_parentScopeTDZVariables);
 
     m_unlinkedCodeBlockForCall.encode(encoder, executable.m_unlinkedCodeBlockForCall);
     m_unlinkedCodeBlockForConstruct.encode(encoder, executable.m_unlinkedCodeBlockForConstruct);
@@ -2383,15 +2365,8 @@ ALWAYS_INLINE UnlinkedFunctionExecutable* CachedFunctionExecutable::decode(Decod
 
 ALWAYS_INLINE UnlinkedFunctionExecutable::UnlinkedFunctionExecutable(Decoder& decoder, const CachedFunctionExecutable& cachedExecutable)
     : Base(decoder.vm(), decoder.vm().unlinkedFunctionExecutableStructure.get())
-    , m_firstLineOffset(cachedExecutable.firstLineOffset())
-    , m_isGeneratedFromCache(true)
-    , m_lineCount(cachedExecutable.lineCount())
     , m_hasCapturedVariables(cachedExecutable.hasCapturedVariables())
     , m_unlinkedFunctionStart(cachedExecutable.unlinkedFunctionStart())
-    , m_isBuiltinFunction(cachedExecutable.isBuiltinFunction())
-    , m_unlinkedBodyStartColumn(cachedExecutable.unlinkedBodyStartColumn())
-    , m_isBuiltinDefaultClassConstructor(cachedExecutable.isBuiltinDefaultClassConstructor())
-    , m_unlinkedBodyEndColumn(cachedExecutable.unlinkedBodyEndColumn())
     , m_constructAbility(cachedExecutable.constructAbility())
     , m_startOffset(cachedExecutable.startOffset())
     , m_scriptMode(cachedExecutable.scriptMode())
@@ -2403,6 +2378,9 @@ ALWAYS_INLINE UnlinkedFunctionExecutable::UnlinkedFunctionExecutable(Decoder& de
     , m_needsClassFieldInitializer(cachedExecutable.needsClassFieldInitializer())
     , m_parameterCount(cachedExecutable.parameterCount())
     , m_singletonHasBeenInvalidated(false)
+    , m_isGeneratedFromCache(true)
+    , m_isBuiltinFunction(cachedExecutable.isBuiltinFunction())
+    , m_isBuiltinDefaultClassConstructor(cachedExecutable.isBuiltinDefaultClassConstructor())
     , m_privateBrandRequirement(cachedExecutable.privateBrandRequirement())
     , m_features(cachedExecutable.features())
     , m_constructorKind(cachedExecutable.constructorKind())
@@ -2413,11 +2391,13 @@ ALWAYS_INLINE UnlinkedFunctionExecutable::UnlinkedFunctionExecutable(Decoder& de
     , m_derivedContextType(cachedExecutable.derivedContextType())
     , m_inlineAttribute(cachedExecutable.inlineAttribute())
     , m_evalContextType(cachedExecutable.evalContextType())
+    , m_hasName(cachedExecutable.hasName())
+    , m_isInferredName(cachedExecutable.isInferredName())
     , m_unlinkedCodeBlockForCall()
     , m_unlinkedCodeBlockForConstruct()
 
-    , m_name(cachedExecutable.name(decoder))
-    , m_ecmaName(cachedExecutable.ecmaName(decoder))
+    , m_ecmaOrInferredName(cachedExecutable.ecmaOrInferredName(decoder))
+    , m_parentScopeTDZVariables(cachedExecutable.parentScopeTDZVariables(decoder))
 
     , m_rareData(cachedExecutable.rareData(decoder))
 {
@@ -2456,7 +2436,6 @@ ALWAYS_INLINE void CachedCodeBlock<CodeBlockType>::encode(Encoder& encoder, cons
     m_thisRegister = codeBlock.m_thisRegister;
     m_scopeRegister = codeBlock.m_scopeRegister;
     m_isConstructor = codeBlock.m_isConstructor;
-    m_hasCapturedVariables = codeBlock.m_hasCapturedVariables;
     m_isBuiltinFunction = codeBlock.m_isBuiltinFunction;
     m_isBuiltinDefaultClassConstructor = codeBlock.m_isBuiltinDefaultClassConstructor;
     m_superBinding = codeBlock.m_superBinding;
@@ -2467,13 +2446,9 @@ ALWAYS_INLINE void CachedCodeBlock<CodeBlockType>::encode(Encoder& encoder, cons
     m_constructorKind = codeBlock.m_constructorKind;
     m_derivedContextType = codeBlock.m_derivedContextType;
     m_evalContextType = codeBlock.m_evalContextType;
-    m_lineCount = codeBlock.m_lineCount;
-    m_endColumn = codeBlock.m_endColumn;
     m_numVars = codeBlock.m_numVars;
     m_numCalleeLocals = codeBlock.m_numCalleeLocals;
     m_numParameters = codeBlock.m_numParameters;
-    m_features = codeBlock.m_features;
-    m_lexicallyScopedFeatures = codeBlock.m_lexicallyScopedFeatures;
     m_parseMode = codeBlock.m_parseMode;
     m_codeGenerationMode = codeBlock.m_codeGenerationMode;
     m_codeType = codeBlock.m_codeType;
@@ -2486,14 +2461,10 @@ ALWAYS_INLINE void CachedCodeBlock<CodeBlockType>::encode(Encoder& encoder, cons
     m_metadata.encode(encoder, codeBlock.m_metadata.get());
     m_rareData.encode(encoder, codeBlock.m_rareData.get());
 
-    m_sourceURLDirective.encode(encoder, codeBlock.m_sourceURLDirective.get());
-    m_sourceMappingURLDirective.encode(encoder, codeBlock.m_sourceMappingURLDirective.get());
-
     m_instructions.encode(encoder, codeBlock.m_instructions.get());
     m_constantRegisters.encode(encoder, codeBlock.m_constantRegisters);
     m_constantsSourceCodeRepresentation.encode(encoder, codeBlock.m_constantsSourceCodeRepresentation);
     m_expressionInfo.encode(encoder, codeBlock.m_expressionInfo.get());
-    m_jumpTargets.encode(encoder, codeBlock.m_jumpTargets);
     m_outOfLineJumpTargets.encode(encoder, codeBlock.m_outOfLineJumpTargets);
 
     m_identifiers.encode(encoder, codeBlock.m_identifiers);
@@ -2542,13 +2513,13 @@ protected:
         m_bootSessionUUID.encode(encoder, bootSessionUUIDString());
     }
 
-    CachedCodeBlockTag NODELETE tag() const { return m_tag; }
+    NODELETE CachedCodeBlockTag tag() const { return m_tag; }
 
     bool isUpToDate(Decoder& decoder) const
     {
         if (m_cacheVersion != computeJSCBytecodeCacheVersion())
             return false;
-        if (m_bootSessionUUID.decode(decoder) != bootSessionUUIDString())
+        if (!equal(m_bootSessionUUID.decode(decoder).impl(), bootSessionUUIDString().get()))
             return false;
         return true;
     }

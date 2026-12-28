@@ -22,6 +22,7 @@
 
 #include "absl/functional/any_invocable.h"
 #include "absl/strings/match.h"
+#include "absl/strings/string_view.h"
 #include "api/audio/audio_device.h"
 #include "api/audio_options.h"
 #include "api/call/audio_sink.h"
@@ -29,10 +30,11 @@
 #include "api/environment/environment.h"
 #include "api/field_trials_view.h"
 #include "api/make_ref_counted.h"
+#include "api/rtp_packet_infos.h"
 #include "api/rtp_parameters.h"
 #include "api/scoped_refptr.h"
 #include "api/task_queue/task_queue_base.h"
-#include "api/transport/rtp/rtp_source.h"
+#include "api/units/timestamp.h"
 #include "api/video/recordable_encoded_frame.h"
 #include "api/video/video_bitrate_allocator_factory.h"
 #include "api/video/video_sink_interface.h"
@@ -107,7 +109,6 @@ int FakeVoiceMediaReceiveChannel::max_bps() const {
 }
 bool FakeVoiceMediaReceiveChannel::SetReceiverParameters(
     const AudioReceiverParameters& params) {
-  set_recv_rtcp_parameters(params.rtcp);
   return (SetRecvCodecs(params.codecs) &&
           SetRecvRtpHeaderExtensions(params.extensions));
 }
@@ -195,10 +196,6 @@ void FakeVoiceMediaReceiveChannel::SetDefaultRawAudioSink(
     std::unique_ptr<AudioSinkInterface> sink) {
   sink_ = std::move(sink);
 }
-std::vector<RtpSource> FakeVoiceMediaReceiveChannel::GetSources(
-    uint32_t /* ssrc */) const {
-  return std::vector<RtpSource>();
-}
 bool FakeVoiceMediaReceiveChannel::SetRecvCodecs(
     const std::vector<Codec>& codecs) {
   if (fail_set_recv_codecs()) {
@@ -275,14 +272,19 @@ const AudioOptions& FakeVoiceMediaSendChannel::options() const {
 int FakeVoiceMediaSendChannel::max_bps() const {
   return max_bps_;
 }
+const std::string& FakeVoiceMediaSendChannel::mid() const {
+  return mid_;
+}
 bool FakeVoiceMediaSendChannel::SetSenderParameters(
     const AudioSenderParameter& params) {
-  set_send_rtcp_parameters(params.rtcp);
   SetExtmapAllowMixed(params.extmap_allow_mixed);
   return (SetSendCodecs(params.codecs) &&
           SetSendRtpHeaderExtensions(params.extensions) &&
           SetMaxSendBandwidth(params.max_bandwidth_bps) &&
           SetOptions(params.options));
+}
+void FakeVoiceMediaSendChannel::SetMid(absl::string_view mid) {
+  mid_ = std::string(mid);
 }
 bool FakeVoiceMediaSendChannel::SetSend(bool send) {
   return set_sending(send);
@@ -396,9 +398,6 @@ FakeVideoMediaSendChannel::~FakeVideoMediaSendChannel() = default;
 const std::vector<Codec>& FakeVideoMediaSendChannel::send_codecs() const {
   return send_codecs_;
 }
-const std::vector<Codec>& FakeVideoMediaSendChannel::codecs() const {
-  return send_codecs();
-}
 const VideoOptions& FakeVideoMediaSendChannel::options() const {
   return options_;
 }
@@ -407,7 +406,6 @@ int FakeVideoMediaSendChannel::max_bps() const {
 }
 bool FakeVideoMediaSendChannel::SetSenderParameters(
     const VideoSenderParameters& params) {
-  set_send_rtcp_parameters(params.rtcp);
   SetExtmapAllowMixed(params.extmap_allow_mixed);
   return (SetSendCodecs(params.codecs) &&
           SetSendRtpHeaderExtensions(params.extensions) &&
@@ -476,13 +474,10 @@ void FakeVideoMediaSendChannel::GenerateSendKeyFrame(
     const std::vector<std::string>& /* rids */) {}
 
 FakeVideoMediaReceiveChannel::FakeVideoMediaReceiveChannel(
-    const VideoOptions& options,
     TaskQueueBase* network_thread)
     : RtpReceiveChannelHelper<VideoMediaReceiveChannelInterface>(
           network_thread),
-      max_bps_(-1) {
-  SetOptions(options);
-}
+      max_bps_(-1) {}
 FakeVideoMediaReceiveChannel::~FakeVideoMediaReceiveChannel() = default;
 const std::vector<Codec>& FakeVideoMediaReceiveChannel::recv_codecs() const {
   return recv_codecs_;
@@ -490,9 +485,7 @@ const std::vector<Codec>& FakeVideoMediaReceiveChannel::recv_codecs() const {
 bool FakeVideoMediaReceiveChannel::rendering() const {
   return playout();
 }
-const VideoOptions& FakeVideoMediaReceiveChannel::options() const {
-  return options_;
-}
+
 const std::map<uint32_t, VideoSinkInterface<VideoFrame>*>&
 FakeVideoMediaReceiveChannel::sinks() const {
   return sinks_;
@@ -502,7 +495,6 @@ int FakeVideoMediaReceiveChannel::max_bps() const {
 }
 bool FakeVideoMediaReceiveChannel::SetReceiverParameters(
     const VideoReceiverParameters& params) {
-  set_recv_rtcp_parameters(params.rtcp);
   return (SetRecvCodecs(params.codecs) &&
           SetRecvRtpHeaderExtensions(params.extensions));
 }
@@ -540,10 +532,6 @@ bool FakeVideoMediaReceiveChannel::RemoveRecvStream(uint32_t ssrc) {
   output_delays_.erase(ssrc);
   return true;
 }
-std::vector<RtpSource> FakeVideoMediaReceiveChannel::GetSources(
-    uint32_t /* ssrc */) const {
-  return {};
-}
 bool FakeVideoMediaReceiveChannel::SetBaseMinimumPlayoutDelayMs(uint32_t ssrc,
                                                                 int delay_ms) {
   if (output_delays_.find(ssrc) == output_delays_.end()) {
@@ -568,10 +556,6 @@ bool FakeVideoMediaReceiveChannel::SetRecvCodecs(
     return false;
   }
   recv_codecs_ = codecs;
-  return true;
-}
-bool FakeVideoMediaReceiveChannel::SetOptions(const VideoOptions& options) {
-  options_ = options;
   return true;
 }
 
@@ -637,7 +621,10 @@ FakeVoiceEngine::CreateReceiveChannel(
     Call* call,
     const MediaConfig& /* config */,
     const AudioOptions& options,
-    const CryptoOptions& /* crypto_options */) {
+    const CryptoOptions& /* crypto_options */,
+    absl::AnyInvocable<void(uint32_t ssrc)> /*on_first_packet*/,
+    absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
+                           const> /* on_frame_delivered_callback */) {
   std::unique_ptr<FakeVoiceMediaReceiveChannel> ch =
       std::make_unique<FakeVoiceMediaReceiveChannel>(options,
                                                      call->network_thread());
@@ -716,11 +703,12 @@ FakeVideoEngine::CreateReceiveChannel(
     const Environment& /* env */,
     Call* call,
     const MediaConfig& /* config */,
-    const VideoOptions& options,
-    const CryptoOptions& /* crypto_options */) {
+    const CryptoOptions& /* crypto_options */,
+    absl::AnyInvocable<void(uint32_t ssrc)> /*on_first_packet*/,
+    absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
+                           const> /* on_frame_delivered_callback */) {
   std::unique_ptr<FakeVideoMediaReceiveChannel> ch =
-      std::make_unique<FakeVideoMediaReceiveChannel>(options,
-                                                     call->network_thread());
+      std::make_unique<FakeVideoMediaReceiveChannel>(call->network_thread());
   return ch;
 }
 std::vector<Codec> FakeVideoEngine::LegacySendCodecs(bool use_rtx) const {
@@ -781,8 +769,12 @@ void FakeVideoEngine::SetRtpHeaderExtensions(
 }
 
 FakeMediaEngine::FakeMediaEngine()
-    : CompositeMediaEngine(std::make_unique<FakeVoiceEngine>(),
-                           std::make_unique<FakeVideoEngine>()),
+    : FakeMediaEngine(std::make_unique<FakeVoiceEngine>(),
+                      std::make_unique<FakeVideoEngine>()) {}
+
+FakeMediaEngine::FakeMediaEngine(std::unique_ptr<FakeVoiceEngine> voice_engine,
+                                 std::unique_ptr<FakeVideoEngine> video_engine)
+    : CompositeMediaEngine(std::move(voice_engine), std::move(video_engine)),
       voice_(static_cast<FakeVoiceEngine*>(&voice())),
       video_(static_cast<FakeVideoEngine*>(&video())) {}
 FakeMediaEngine::~FakeMediaEngine() {}

@@ -25,11 +25,11 @@
 #include "config.h"
 #include <wtf/text/StringImpl.h>
 
-#include <atomic>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/SIMDUTF.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/ZippedRange.h>
+#include <wtf/dtoa.h>
 #include <wtf/text/AtomString.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/ExternalStringImpl.h>
@@ -61,53 +61,59 @@ static_assert(sizeof(StringImpl) == STRING_IMPL_SIZE(2 * sizeof(int) + 2 * sizeo
 #if STRING_STATS
 StringStats StringImpl::m_stringStats;
 
-std::atomic<unsigned> StringStats::s_stringRemovesTillPrintStats(s_printStringStatsFrequency);
+Atomic<unsigned> StringStats::s_stringRemovesTillPrintStats(s_printStringStatsFrequency);
 
 void StringStats::removeString(StringImpl& string)
 {
     unsigned length = string.length();
     bool isSubString = string.isSubString();
 
-    --m_totalNumberStrings;
+    m_totalNumberStrings.exchangeSub<MemoryOrder::Relaxed>(1);
 
     if (string.is8Bit()) {
-        --m_number8BitStrings;
+        m_number8BitStrings.exchangeSub<MemoryOrder::Relaxed>(1);
         if (!isSubString)
-            m_total8BitData -= length;
+            m_total8BitData.exchangeSub<MemoryOrder::Relaxed>(length);
     } else {
-        --m_number16BitStrings;
+        m_number16BitStrings.exchangeSub<MemoryOrder::Relaxed>(1);
         if (!isSubString)
-            m_total16BitData -= length;
+            m_total16BitData.exchangeSub<MemoryOrder::Relaxed>(length);
     }
 
-    if (!--s_stringRemovesTillPrintStats) {
-        s_stringRemovesTillPrintStats = s_printStringStatsFrequency;
+    if (s_stringRemovesTillPrintStats.exchangeSub<MemoryOrder::Relaxed>(1) == 1) {
+        s_stringRemovesTillPrintStats.storeRelaxed(s_printStringStatsFrequency);
         printStats();
     }
 }
 
 void StringStats::printStats()
 {
-    dataLogF("String stats for process id %d:\n", getCurrentProcessID());
+    SAFE_DATALOGF("String stats for process id %d:\n", getCurrentProcessID());
 
-    unsigned long long totalNumberCharacters = m_total8BitData + m_total16BitData;
-    double percent8Bit = m_totalNumberStrings ? ((double)m_number8BitStrings * 100) / (double)m_totalNumberStrings : 0.0;
-    double average8bitLength = m_number8BitStrings ? (double)m_total8BitData / (double)m_number8BitStrings : 0.0;
-    dataLogF("%8u (%5.2f%%) 8 bit        %12llu chars  %12llu bytes  avg length %6.1f\n", m_number8BitStrings.load(), percent8Bit, m_total8BitData.load(), m_total8BitData.load(), average8bitLength);
+    unsigned long long total8BitData = m_total8BitData.loadRelaxed();
+    unsigned long long total16BitData = m_total16BitData.loadRelaxed();
+    unsigned totalNumberStrings = m_totalNumberStrings.loadRelaxed();
+    unsigned number8BitStrings = m_number8BitStrings.loadRelaxed();
+    unsigned number16BitStrings = m_number16BitStrings.loadRelaxed();
 
-    double percent16Bit = m_totalNumberStrings ? ((double)m_number16BitStrings * 100) / (double)m_totalNumberStrings : 0.0;
-    double average16bitLength = m_number16BitStrings ? (double)m_total16BitData / (double)m_number16BitStrings : 0.0;
-    dataLogF("%8u (%5.2f%%) 16 bit       %12llu chars  %12llu bytes  avg length %6.1f\n", m_number16BitStrings.load(), percent16Bit, m_total16BitData.load(), m_total16BitData * 2, average16bitLength);
+    unsigned long long totalNumberCharacters = total8BitData + total16BitData;
+    double percent8Bit = totalNumberStrings ? ((double)number8BitStrings * 100) / (double)totalNumberStrings : 0.0;
+    double average8bitLength = number8BitStrings ? (double)total8BitData / (double)number8BitStrings : 0.0;
+    SAFE_DATALOGF("%8u (%5.2f%%) 8 bit        %12llu chars  %12llu bytes  avg length %6.1f\n", number8BitStrings, percent8Bit, total8BitData, total8BitData, average8bitLength);
 
-    double averageLength = m_totalNumberStrings ? (double)totalNumberCharacters / (double)m_totalNumberStrings : 0.0;
-    unsigned long long totalDataBytes = m_total8BitData + m_total16BitData * 2;
-    dataLogF("%8u Total                 %12llu chars  %12llu bytes  avg length %6.1f\n", m_totalNumberStrings.load(), totalNumberCharacters, totalDataBytes, averageLength);
-    unsigned long long totalSavedBytes = m_total8BitData;
+    double percent16Bit = totalNumberStrings ? ((double)number16BitStrings * 100) / (double)totalNumberStrings : 0.0;
+    double average16bitLength = number16BitStrings ? (double)total16BitData / (double)number16BitStrings : 0.0;
+    SAFE_DATALOGF("%8u (%5.2f%%) 16 bit       %12llu chars  %12llu bytes  avg length %6.1f\n", number16BitStrings, percent16Bit, total16BitData, total16BitData * 2, average16bitLength);
+
+    double averageLength = totalNumberStrings ? (double)totalNumberCharacters / (double)totalNumberStrings : 0.0;
+    unsigned long long totalDataBytes = total8BitData + total16BitData * 2;
+    SAFE_DATALOGF("%8u Total                 %12llu chars  %12llu bytes  avg length %6.1f\n", totalNumberStrings, totalNumberCharacters, totalDataBytes, averageLength);
+    unsigned long long totalSavedBytes = total8BitData;
     double percentSavings = totalSavedBytes ? ((double)totalSavedBytes * 100) / (double)(totalDataBytes + totalSavedBytes) : 0.0;
-    dataLogF("         Total savings %12llu bytes (%5.2f%%)\n", totalSavedBytes, percentSavings);
+    SAFE_DATALOGF("         Total savings %12llu bytes (%5.2f%%)\n", totalSavedBytes, percentSavings);
 
-    dataLogF("%8u StringImpl::ref calls\n", m_refCalls.load());
-    dataLogF("%8u StringImpl::deref calls\n", m_derefCalls.load());
+    SAFE_DATALOGF("%8u StringImpl::ref calls\n", m_refCalls.loadRelaxed());
+    SAFE_DATALOGF("%8u StringImpl::deref calls\n", m_derefCalls.loadRelaxed());
 }
 #endif
 
@@ -117,23 +123,27 @@ StringImpl::StaticStringImpl StringImpl::s_emptyAtomString("", StringImpl::Strin
 
 StringImpl::~StringImpl()
 {
-    ASSERT(!isStatic());
+    // Pairs with the release decrement in deref(). Technically this isn't needed
+    // (provided BufferExternal's free doesn't know anything about the string) but
+    // it appeases TSAN and it's free so do it anyway.
+    auto currentState = state<MemoryOrder::Acquire>();
+    ASSERT_WITH_SECURITY_IMPLICATION(!currentState.isStatic());
 
     StringView::invalidate(*this);
 
     STRING_STATS_REMOVE_STRING(*this);
 
-    if (isAtom()) {
-        ASSERT(!isSymbol());
+    if (currentState.isAtom()) {
+        ASSERT(!currentState.isSymbol());
         if (length())
-            AtomStringImpl::remove(static_cast<AtomStringImpl*>(this));
-    } else if (isSymbol()) {
-        auto& symbol = static_cast<SymbolImpl&>(*this);
-        if (CheckedPtr symbolRegistry = symbol.symbolRegistry())
-            SUPPRESS_UNCOUNTED_ARG symbolRegistry->remove(*symbol.asRegisteredSymbolImpl());
+            AtomStringImpl::remove(uncheckedDowncast<AtomStringImpl>(this));
+    } else if (currentState.isSymbol()) {
+        auto& symbol = uncheckedDowncast<SymbolImpl>(*this);
+        if (symbol.isRegistered())
+            SymbolRegistry::remove(uncheckedDowncast<RegisteredSymbolImpl>(*this));
     }
 
-    switch (bufferOwnership()) {
+    switch (currentState.bufferOwnership()) {
     case BufferInternal:
         break;
     case BufferOwned:
@@ -142,7 +152,7 @@ StringImpl::~StringImpl()
         StringImplMalloc::free(const_cast<Latin1Character*>(m_data8));
         break;
     case BufferExternal: {
-        auto* external = static_cast<ExternalStringImpl*>(this);
+        auto* external = uncheckedDowncast<ExternalStringImpl>(this);
         external->freeExternalBuffer(const_cast<Latin1Character*>(m_data8), sizeInBytes());
         external->m_free.~ExternalStringImplFreeFunction();
         break;
@@ -192,10 +202,15 @@ Ref<StringImpl> StringImpl::createUninitialized(size_t length, std::span<char16_
     return createUninitializedInternal(length, data);
 }
 
-template<typename CharacterType> inline Expected<Ref<StringImpl>, UTF8ConversionError> StringImpl::reallocateInternal(Ref<StringImpl>&& originalString, unsigned length, CharacterType*& data)
+template<typename CharacterType> inline std::expected<Ref<StringImpl>, UTF8ConversionError> StringImpl::reallocateInternal(Ref<StringImpl>&& originalStringMoveIn, unsigned length, CharacterType*& data)
 {
-    ASSERT(originalString->hasOneRef());
-    ASSERT(originalString->bufferOwnership() == BufferInternal);
+    Ref originalString = WTF::move(originalStringMoveIn);
+    auto originalState = originalString->state<MemoryOrder::Acquire>();
+    RELEASE_ASSERT(originalState.hasOneRef());
+    // Even with a single reference, an atom is not exclusively owned: any thread can get a new reference to it through
+    // the atom string table, so it must not be reallocated in place.
+    RELEASE_ASSERT(!originalState.isAtom());
+    RELEASE_ASSERT(originalState.bufferOwnership() == BufferInternal);
 
     if (!length) {
         data = nullptr;
@@ -232,15 +247,15 @@ Ref<StringImpl> StringImpl::reallocate(Ref<StringImpl>&& originalString, unsigne
     return WTF::move(expectedStringImpl.value());
 }
 
-Expected<Ref<StringImpl>, UTF8ConversionError> StringImpl::tryReallocate(Ref<StringImpl>&& originalString, unsigned length, Latin1Character*& data)
+std::expected<Ref<StringImpl>, UTF8ConversionError> StringImpl::tryReallocate(Ref<StringImpl>&& originalString, unsigned length, Latin1Character*& data)
 {
-    ASSERT(originalString->is8Bit());
+    ASSERT_WITH_SECURITY_IMPLICATION(originalString->is8Bit());
     return reallocateInternal(WTF::move(originalString), length, data);
 }
 
-Expected<Ref<StringImpl>, UTF8ConversionError> StringImpl::tryReallocate(Ref<StringImpl>&& originalString, unsigned length, char16_t*& data)
+std::expected<Ref<StringImpl>, UTF8ConversionError> StringImpl::tryReallocate(Ref<StringImpl>&& originalString, unsigned length, char16_t*& data)
 {
-    ASSERT(!originalString->is8Bit());
+    ASSERT_WITH_SECURITY_IMPLICATION(!originalString->is8Bit());
     return reallocateInternal(WTF::move(originalString), length, data);
 }
 
@@ -264,17 +279,29 @@ Ref<StringImpl> StringImpl::create(std::span<const Latin1Character> characters)
     return createInternal(characters);
 }
 
-RefPtr<StringImpl> StringImpl::create(std::span<const char8_t> codeUnits)
+// convert_utf8_to_utf16_with_errors() stops at the first invalid sequence. Then convert everything again, one code
+// point at a time, so that the length always comes from the conversion that wrote the buffer (see the TOCTOU issue
+// described below). simdutf's convert_utf8_to_utf16_with_replacement() has that issue, and is slower when there are
+// invalid sequences.
+static size_t convertToUTF16ReplacingInvalidSequences(std::span<const char8_t> codeUnits, std::span<char16_t> buffer)
 {
-    RELEASE_ASSERT(isValidLength<char8_t>(codeUnits.size()));
+    auto result = simdutf::convert_utf8_to_utf16_with_errors(codeUnits, buffer);
+    if (result.error == simdutf::error_code::SUCCESS)
+        return result.count;
+    return Unicode::convertReplacingInvalidSequences(codeUnits, buffer).buffer.size();
+}
+
+template<ConversionMode mode> static RefPtr<StringImpl> createFromUTF8(std::span<const char8_t> codeUnits)
+{
+    RELEASE_ASSERT(StringImpl::isValidLength<char8_t>(codeUnits.size()));
 
     if (!codeUnits.data())
         return nullptr;
     if (codeUnits.empty())
-        return empty();
+        return StringImpl::empty();
 
     if (charactersAreAllASCII(codeUnits))
-        return create(byteCast<Latin1Character>(codeUnits));
+        return StringImpl::create(byteCast<Latin1Character>(codeUnits));
 
     auto inputLength = codeUnits.size();
 
@@ -283,11 +310,86 @@ RefPtr<StringImpl> StringImpl::create(std::span<const char8_t> codeUnits)
     // because of TOCTOU issue. For now, we use pre-allocated Vector (with maximally possible length)
     // and use convert_utf8_to_utf16 instead.
     Vector<char16_t, 1024> buffer(inputLength);
-    size_t written = simdutf::convert_utf8_to_utf16(codeUnits, buffer.mutableSpan());
-    if (!written)
-        return nullptr;
+    size_t written;
+    if constexpr (mode == ConversionMode::Strict) {
+        written = simdutf::convert_utf8_to_utf16(codeUnits, buffer.mutableSpan());
+        if (!written)
+            return nullptr;
+    } else
+        written = convertToUTF16ReplacingInvalidSequences(codeUnits, buffer.mutableSpan());
     RELEASE_ASSERT_WITH_SECURITY_IMPLICATION(written <= inputLength);
-    return create(buffer.span().first(written));
+    return StringImpl::create(buffer.span().first(written));
+}
+
+RefPtr<StringImpl> StringImpl::create(std::span<const char8_t> codeUnits)
+{
+    return createFromUTF8<ConversionMode::Strict>(codeUnits);
+}
+
+RefPtr<StringImpl> StringImpl::createReplacingInvalidSequences(std::span<const char8_t> codeUnits)
+{
+    return createFromUTF8<ConversionMode::Lenient>(codeUnits);
+}
+
+StringImpl* StringImpl::createForSwift(std::span<const char8_t> codeUnits)
+{
+    RefPtr impl = create(codeUnits);
+    RELEASE_ASSERT(impl);
+    return impl.leakRef();
+}
+
+RefPtr<StringImpl> StringImpl::fromUTF8ReplacingInvalidSequences(std::span<const char8_t> string)
+{
+    return createReplacingInvalidSequences(string);
+}
+
+RefPtr<StringImpl> StringImpl::fromUTF8WithLatin1Fallback(std::span<const char8_t> string)
+{
+    if (RefPtr utf8 = create(string))
+        return utf8;
+    // Do this assertion before chopping the size_t down to unsigned.
+    RELEASE_ASSERT(string.size() <= MaxLength);
+    auto latin1 = byteCast<Latin1Character>(string);
+    if (!latin1.data())
+        return nullptr;
+    return create(latin1);
+}
+
+RefPtr<StringImpl> StringImpl::fromCodePoint(char32_t codePoint)
+{
+    std::array<char16_t, 2> buffer;
+    uint8_t length = 0;
+    UBool error = false;
+    U16_APPEND(buffer, length, 2, codePoint, error);
+    if (error)
+        return nullptr;
+    return create(std::span { buffer }.first(length));
+}
+
+RefPtr<StringImpl> StringImpl::make8Bit(std::span<const char16_t> source)
+{
+    std::span<Latin1Character> destination;
+    auto result = createUninitialized(source.size(), destination);
+    copyCharacters(destination, source);
+    return result;
+}
+
+RefPtr<StringImpl> StringImpl::numberToStringFixedPrecision(float number, unsigned precision, TrailingZerosPolicy trailingZerosTruncatingPolicy)
+{
+    NumberToStringBuffer buffer;
+    return create(numberToFixedPrecisionString(number, precision, buffer, trailingZerosTruncatingPolicy == TrailingZerosPolicy::Truncate));
+}
+
+RefPtr<StringImpl> StringImpl::numberToStringFixedPrecision(double number, unsigned precision, TrailingZerosPolicy trailingZerosTruncatingPolicy)
+{
+    NumberToStringBuffer buffer;
+    return create(numberToFixedPrecisionString(number, precision, buffer, trailingZerosTruncatingPolicy == TrailingZerosPolicy::Truncate));
+}
+
+RefPtr<StringImpl> StringImpl::numberToStringFixedWidth(double number, unsigned decimalPlaces)
+{
+    NumberToStringBuffer buffer;
+    return create(numberToFixedWidthString(number, decimalPlaces, buffer));
 }
 
 Ref<StringImpl> StringImpl::createStaticStringImpl(std::span<const Latin1Character> characters)
@@ -295,8 +397,7 @@ Ref<StringImpl> StringImpl::createStaticStringImpl(std::span<const Latin1Charact
     if (characters.empty())
         return *empty();
     Ref<StringImpl> result = createInternal(characters);
-    result->hash();
-    result->m_refCount |= s_refCountFlagIsStaticString;
+    result->makeStatic();
     return result;
 }
 
@@ -305,8 +406,7 @@ Ref<StringImpl> StringImpl::createStaticStringImpl(std::span<const char16_t> cha
     if (characters.empty())
         return *empty();
     Ref<StringImpl> result = create8BitIfPossible(characters);
-    result->hash();
-    result->m_refCount |= s_refCountFlagIsStaticString;
+    result->makeStatic();
     return result;
 }
 
@@ -352,7 +452,7 @@ Ref<StringImpl> StringImpl::substring(unsigned start, unsigned length)
     return create(span16().subspan(start, length));
 }
 
-char32_t NODELETE StringImpl::codePointAt(unsigned i)
+NODELETE char32_t StringImpl::codePointAt(unsigned i)
 {
     if (is8Bit())
         return span8()[i];
@@ -382,11 +482,26 @@ Ref<StringImpl> StringImpl::convertToLowercaseWithoutLocale()
         return *this;
     }
 
+    return convertToLowercaseWithoutLocaleStartingAtFailingIndex16Bit(0);
+}
+
+Ref<StringImpl> StringImpl::convertToLowercaseWithoutLocaleStartingAtFailingIndex16Bit(unsigned failingIndex)
+{
+    ASSERT(!is8Bit());
+    auto span = span16();
+#if ASSERT_ENABLED
+    for (unsigned i = 0; i < failingIndex; ++i) {
+        ASSERT(isASCII(span[i]));
+        ASSERT(!isASCIIUpper(span[i]));
+    }
+#endif
+
+    // Characters before the failing index are already known to be ASCII with no uppercase among
+    // them, so only the rest can decide which of the paths below applies.
     bool noUpper = true;
     unsigned ored = 0;
 
-    auto span = span16();
-    for (unsigned i = 0; i < span.size(); ++i) {
+    for (unsigned i = failingIndex; i < span.size(); ++i) {
         char16_t character = span[i];
         if (isASCIIUpper(character)) [[unlikely]]
             noUpper = false;
@@ -399,7 +514,8 @@ Ref<StringImpl> StringImpl::convertToLowercaseWithoutLocale()
     if (!(ored & ~0x7F)) {
         std::span<char16_t> data16;
         auto newImpl = createUninitializedInternalNonEmpty(m_length, data16);
-        for (unsigned i = 0; i < span.size(); ++i)
+        copyCharacters(data16, span.first(failingIndex));
+        for (unsigned i = failingIndex; i < span.size(); ++i)
             data16[i] = toASCIILower(span[i]);
         return newImpl;
     }
@@ -430,11 +546,13 @@ Ref<StringImpl> StringImpl::convertToLowercaseWithoutLocaleStartingAtFailingInde
     auto newImpl = createUninitializedInternalNonEmpty(m_length, data8);
 
     auto span = span8();
+    copyCharacters(data8, span.first(failingIndex));
+#if ASSERT_ENABLED
     for (unsigned i = 0; i < failingIndex; ++i) {
         ASSERT(isASCII(span[i]));
         ASSERT(!isASCIIUpper(span[i]));
-        data8[i] = span[i];
     }
+#endif
 
     for (unsigned i = failingIndex; i < span.size(); ++i) {
         Latin1Character character = span[i];
@@ -479,11 +597,13 @@ Ref<StringImpl> StringImpl::convertToUppercaseWithoutLocaleStartingAtFailingInde
     auto newImpl = createUninitialized(m_length, destination);
 
     auto span = span8();
+    copyCharacters(destination, span.first(failingIndex));
+#if ASSERT_ENABLED
     for (unsigned i = 0; i < failingIndex; ++i) {
         ASSERT(isASCII(span[i]));
         ASSERT(!isASCIILower(span[i]));
-        destination[i] = span[i];
     }
+#endif
 
     // Do a faster loop for the case where all the characters are ASCII.
     unsigned ored = 0;
@@ -540,14 +660,36 @@ Ref<StringImpl> StringImpl::convertToUppercaseWithoutLocaleStartingAtFailingInde
 Ref<StringImpl> StringImpl::convertToUppercaseWithoutLocaleUpconvert()
 {
     auto upconvertedCharacters = StringView(*this).upconvertedCharacters();
-    auto source16 = upconvertedCharacters.span();
+    return convertToUppercaseWithoutLocale16Bit(upconvertedCharacters.span(), 0);
+}
+
+Ref<StringImpl> StringImpl::convertToUppercaseWithoutLocaleStartingAtFailingIndex16Bit(unsigned failingIndex)
+{
+    ASSERT(!is8Bit());
+    auto span = span16();
+#if ASSERT_ENABLED
+    for (unsigned i = 0; i < failingIndex; ++i) {
+        ASSERT(isASCII(span[i]));
+        ASSERT(!isASCIILower(span[i]));
+    }
+#endif
+    return convertToUppercaseWithoutLocale16Bit(span, failingIndex);
+}
+
+Ref<StringImpl> StringImpl::convertToUppercaseWithoutLocale16Bit(std::span<const char16_t> source16, unsigned failingIndex)
+{
+    ASSERT(source16.size() == m_length);
 
     std::span<char16_t> data16;
     auto newImpl = createUninitialized(source16.size(), data16);
 
+    // Characters before the failing index are already known to be ASCII that upper-casing leaves
+    // alone, so they can be copied across without being tested or converted.
+    copyCharacters(data16, source16.first(failingIndex));
+
     // Do a faster loop for the case where all the characters are ASCII.
     unsigned ored = 0;
-    for (unsigned i = 0; i < m_length; ++i) {
+    for (unsigned i = failingIndex; i < source16.size(); ++i) {
         char16_t character = source16[i];
         ored |= character;
         data16[i] = toASCIIUpper(character);
@@ -568,7 +710,7 @@ Ref<StringImpl> StringImpl::convertToUppercaseWithoutLocaleUpconvert()
     return newImpl;
 }
 
-static inline bool NODELETE needsTurkishCasingRules(const AtomString& locale)
+NODELETE static inline bool needsTurkishCasingRules(const AtomString& locale)
 {
     // Either "tr" or "az" locale, with ASCII case insensitive comparison and allowing for an ignored subtag.
     char16_t first = locale[0];
@@ -578,14 +720,14 @@ static inline bool NODELETE needsTurkishCasingRules(const AtomString& locale)
         && (locale.length() == 2 || locale[2] == '-');
 }
 
-static inline bool NODELETE needsGreekUppercasingRules(const AtomString& locale)
+NODELETE static inline bool needsGreekUppercasingRules(const AtomString& locale)
 {
     // The "el" locale, with ASCII case insensitive comparison and allowing for an ignored subtag.
     return isASCIIAlphaCaselessEqual(locale[0], 'e') && isASCIIAlphaCaselessEqual(locale[1], 'l')
         && (locale.length() == 2 || locale[2] == '-');
 }
 
-static inline bool NODELETE needsLithuanianCasingRules(const AtomString& locale)
+NODELETE static inline bool needsLithuanianCasingRules(const AtomString& locale)
 {
     // The "lt" locale, with ASCII case insensitive comparison and allowing for an ignored subtag.
     return isASCIIAlphaCaselessEqual(locale[0], 'l') && isASCIIAlphaCaselessEqual(locale[1], 't')
@@ -826,6 +968,26 @@ Ref<StringImpl> StringImpl::trim(CodeUnitMatchFunction predicate)
 
 template<typename CharacterType, class CodeUnitPredicate> inline Ref<StringImpl> StringImpl::simplifyMatchedCharactersToSpace(CodeUnitPredicate predicate)
 {
+    // Return *this without allocating unless simplification is actually needed.
+    {
+        auto characters = span<CharacterType>();
+        bool previousWasMatch = true; // Seeded true so a leading matched character counts as a run.
+        bool needsSimplification = false;
+        for (auto character : characters) {
+            if (predicate(character)) {
+                if (character != ' ' || previousWasMatch) {
+                    needsSimplification = true;
+                    break;
+                }
+                previousWasMatch = true;
+            } else
+                previousWasMatch = false;
+        }
+        // A trailing matched character (previousWasMatch still set) also needs simplification.
+        if (!needsSimplification && (!previousWasMatch || characters.empty()))
+            return *this;
+    }
+
     StringBuffer<CharacterType> data(m_length);
 
     auto from = span<CharacterType>();
@@ -1038,7 +1200,7 @@ SUPPRESS_NODELETE size_t StringImpl::reverseFind(StringView matchString, size_t 
 ALWAYS_INLINE static bool equalInner(const StringImpl& string, unsigned start, std::span<const char> matchString)
 {
     ASSERT(matchString.size() <= string.length());
-    ASSERT(start + matchString.size() <= string.length());
+    ASSERT_WITH_SECURITY_IMPLICATION(start + matchString.size() <= string.length());
 
     if (string.is8Bit())
         return equal(string.span8().subspan(start).data(), byteCast<Latin1Character>(matchString));
@@ -1074,7 +1236,7 @@ bool StringImpl::startsWithIgnoringASCIICase(StringView prefix) const
     return prefix && ::WTF::startsWithIgnoringASCIICase(*this, prefix);
 }
 
-bool NODELETE StringImpl::startsWith(char16_t character) const
+NODELETE bool StringImpl::startsWith(char16_t character) const
 {
     return m_length && (*this)[0] == character;
 }
@@ -1099,7 +1261,7 @@ bool StringImpl::endsWithIgnoringASCIICase(StringView suffix) const
     return suffix && ::WTF::endsWithIgnoringASCIICase(*this, suffix);
 }
 
-bool NODELETE StringImpl::endsWith(char16_t character) const
+NODELETE bool StringImpl::endsWith(char16_t character) const
 {
     return m_length && (*this)[m_length - 1] == character;
 }
@@ -1119,31 +1281,18 @@ Ref<StringImpl> StringImpl::replace(char16_t target, char16_t replacement)
     if (target == replacement)
         return *this;
 
-    if (is8Bit()) {
-        if (!isLatin1(target)) {
-            // Looking for a 16-bit character in an 8-bit string, so we're done.
+    auto replaceAll = [&](auto characters) -> Ref<StringImpl> {
+        // find() is SIMD-accelerated, and its Latin1 overload returns notFound for a
+        // non-Latin1 target, so an 8-bit string with a 16-bit target is handled here too.
+        size_t i = WTF::find(characters, target);
+        if (i == notFound)
             return *this;
-        }
-        auto span8 = this->span8();
-        unsigned i;
-        for (i = 0; i < span8.size(); ++i) {
-            if (static_cast<char16_t>(span8[i]) == target)
-                break;
-        }
-        if (i == span8.size())
-            return *this;
-        return createByReplacingInCharacters(span8, target, replacement, i);
-    }
+        return createByReplacingInCharacters(characters, target, replacement, i);
+    };
 
-    auto span16 = this->span16();
-    unsigned i;
-    for (i = 0; i < span16.size(); ++i) {
-        if (span16[i] == target)
-            break;
-    }
-    if (i == span16.size())
-        return *this;
-    return createByReplacingInCharacters(span16, target, replacement, i);
+    if (is8Bit())
+        return replaceAll(span8());
+    return replaceAll(span16());
 }
 
 Ref<StringImpl> StringImpl::replace(size_t position, size_t lengthToReplace, StringView string)
@@ -1457,7 +1606,7 @@ bool equal(const StringImpl* a, const StringImpl* b)
     return equalCommon(a, b);
 }
 
-template<typename CharacterType> inline bool NODELETE equalInternal(const StringImpl* a, std::span<const CharacterType> b)
+template<typename CharacterType> NODELETE inline bool equalInternal(const StringImpl* a, std::span<const CharacterType> b)
 {
     if (!a)
         return !b.data();
@@ -1506,7 +1655,7 @@ bool equalIgnoringASCIICase(const StringImpl* a, const StringImpl* b)
     return a == b || (a && b && equalIgnoringASCIICase(*a, *b));
 }
 
-bool NODELETE equalIgnoringASCIICaseNonNull(const StringImpl* a, const StringImpl* b)
+NODELETE bool equalIgnoringASCIICaseNonNull(const StringImpl* a, const StringImpl* b)
 {
     ASSERT(a);
     ASSERT(b);
@@ -1540,7 +1689,7 @@ Ref<StringImpl> StringImpl::adopt(StringBuffer<char16_t>&& buffer)
     return adoptRef(*new StringImpl(buffer.release()));
 }
 
-size_t NODELETE StringImpl::sizeInBytes() const
+NODELETE size_t StringImpl::sizeInBytes() const
 {
     // FIXME: support substrings
     size_t size = length();
@@ -1549,91 +1698,11 @@ size_t NODELETE StringImpl::sizeInBytes() const
     return size + sizeof(*this);
 }
 
-Expected<CString, UTF8ConversionError> StringImpl::utf8ForCharacters(std::span<const Latin1Character> source)
-{
-    return tryGetUTF8ForCharacters([] (std::span<const char8_t> converted) {
-        return CString { converted };
-    }, source);
-}
-
-Expected<CString, UTF8ConversionError> StringImpl::utf8ForCharacters(std::span<const char16_t> characters, ConversionMode mode)
-{
-    return tryGetUTF8ForCharacters([] (std::span<const char8_t> converted) {
-        return CString { converted };
-    }, characters, mode);
-}
-
-Expected<size_t, UTF8ConversionError> StringImpl::utf8ForCharactersIntoBuffer(std::span<const char16_t> span, ConversionMode mode, Vector<char8_t, 1024>& bufferVector)
-{
-    ASSERT(bufferVector.size() == span.size() * 3);
-
-#if CPU(BIG_ENDIAN)
-    auto conversionResult = simdutf::convert_utf16be_to_utf8_with_errors(span, bufferVector.mutableSpan());
-#else
-    auto conversionResult = simdutf::convert_utf16le_to_utf8_with_errors(span, bufferVector.mutableSpan());
-#endif
-
-    if (conversionResult.error == simdutf::error_code::SUCCESS)
-        return conversionResult.count;
-
-    ConversionResult<char8_t> result;
-    switch (mode) {
-    case StrictConversion:
-        result = Unicode::convert(span, bufferVector.mutableSpan());
-        break;
-    // FIXME: Lenient is exactly the same as "replacing unpaired surrogates with FFFD"; we don't need both.
-    case StrictConversionReplacingUnpairedSurrogatesWithFFFD:
-    case LenientConversion:
-        result = Unicode::convertReplacingInvalidSequences(span, bufferVector.mutableSpan());
-        break;
-    }
-    if (result.code == ConversionResultCode::SourceInvalid)
-        return makeUnexpected(UTF8ConversionError::Invalid);
-    return result.buffer.size();
-}
-
-size_t StringImpl::utf8LengthFromUTF16(std::span<const char16_t> characters)
-{
-#if CPU(BIG_ENDIAN)
-    return simdutf::utf8_length_from_utf16be(characters);
-#else
-    return simdutf::utf8_length_from_utf16le(characters);
-#endif
-}
-
-size_t StringImpl::tryConvertUTF16ToUTF8(std::span<const char16_t> source, std::span<char8_t> destination)
-{
-#if CPU(BIG_ENDIAN)
-    auto result = simdutf::convert_utf16be_to_utf8_with_errors(source, destination);
-#else
-    auto result = simdutf::convert_utf16le_to_utf8_with_errors(source, destination);
-#endif
-    if (result.error == simdutf::error_code::SUCCESS)
-        return result.count;
-    return notFound;
-}
-
-Expected<CString, UTF8ConversionError> StringImpl::tryGetUTF8(ConversionMode mode) const
-{
-    if (is8Bit())
-        return utf8ForCharacters(span8());
-    return utf8ForCharacters(span16(), mode);
-}
-
-CString StringImpl::utf8(ConversionMode mode) const
-{
-    auto expectedString = tryGetUTF8(mode);
-    RELEASE_ASSERT(expectedString);
-    return expectedString.value();
-}
-
 NEVER_INLINE unsigned StringImpl::hashSlowCase() const
 {
-    if (is8Bit())
-        setHash(StringHasher::computeHashAndMaskTop8Bits(span8()));
-    else
-        setHash(StringHasher::computeHashAndMaskTop8Bits(span16()));
-    return existingHash();
+    unsigned hash = is8Bit() ? StringHasher::computeHashAndMaskTop8Bits(span8()) : StringHasher::computeHashAndMaskTop8Bits(span16());
+    setHash(hash);
+    return hash;
 }
 
 unsigned StringImpl::concurrentHash() const

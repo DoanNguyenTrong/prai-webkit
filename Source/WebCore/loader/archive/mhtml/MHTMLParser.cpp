@@ -53,7 +53,7 @@ static bool skipLinesUntilBoundaryFound(SharedBufferChunkReader& lineReader, con
 }
 
 MHTMLParser::MHTMLParser(FragmentedSharedBuffer* data)
-    : m_lineReader(data, "\r\n")
+    : m_lineReader(data, "\r\n"_s)
 {
 }
 
@@ -149,14 +149,14 @@ RefPtr<ArchiveResource> MHTMLParser::parseNextPart(const MIMEHeader& mimeHeader,
             LOG_ERROR("Binary contents requires end of part");
             return nullptr;
         }
-        m_lineReader.setSeparator(endOfPartBoundary.utf8().data());
+        m_lineReader.setSeparator(makeUTF8CString(endOfPartBoundary));
         Vector<uint8_t> part;
         if (!m_lineReader.nextChunk(part)) {
             LOG_ERROR("Binary contents requires end of part");
             return nullptr;
         }
         content.append(WTF::move(part));
-        m_lineReader.setSeparator("\r\n");
+        m_lineReader.setSeparator("\r\n"_s);
         Vector<uint8_t> nextChars;
         if (m_lineReader.peek(nextChars, 2) != 2) {
             LOG_ERROR("Invalid seperator.");
@@ -180,8 +180,7 @@ RefPtr<ArchiveResource> MHTMLParser::parseNextPart(const MIMEHeader& mimeHeader,
                 endOfPartReached = true;
                 break;
             }
-            // Note that we use line.utf8() and not line.ascii() as ascii turns special characters (such as tab, line-feed...) into '?'.
-            content.append(line.utf8().span());
+            content.append(makeUTF8CString(line).span());
             if (mimeHeader.contentTransferEncoding() == MIMEHeader::QuotedPrintable) {
                 // The line reader removes the \r\n, but we need them for the content in this case as the QuotedPrintable decoder expects CR-LF terminated lines.
                 content.append("\r\n"_span);
@@ -220,7 +219,7 @@ RefPtr<ArchiveResource> MHTMLParser::parseNextPart(const MIMEHeader& mimeHeader,
     // FIXME: the URL in the MIME header could be relative, we should resolve it if it is.
     // The specs mentions 5 ways to resolve a URL: http://tools.ietf.org/html/rfc2557#section-5
     // IE and Firefox (UNMht) seem to generate only absolute URLs.
-    URL location { mimeHeader.contentLocation() };
+    URL location { mimeHeader.contentLocation().releaseImpl() };
     return ArchiveResource::create(WTF::move(contentBuffer), location, mimeHeader.contentType(), mimeHeader.charset(), String());
 }
 

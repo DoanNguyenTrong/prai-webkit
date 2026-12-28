@@ -18,7 +18,6 @@
 #endif
 
 #include "../unit_test/unit_test.h"
-#include "libyuv/basic_types.h"
 #include "libyuv/cpu_id.h"
 #include "libyuv/version.h"
 
@@ -164,6 +163,15 @@ TEST_F(LibYUVBaseTest, TestCpuHas) {
   }
 #endif  // defined(__loongarch__)
 
+#if defined(__wasm__)
+  int has_wasm = TestCpuFlag(kCpuHasWASM);
+  if (has_wasm) {
+    int has_wasm_simd = TestCpuFlag(kCpuHasWASMSIMD);
+    printf("Has WASM 0x%x\n", has_wasm);
+    printf("Has WASM SIMD 0x%x\n", has_wasm_simd);
+  }
+#endif  // defined(__wasm__)
+
 #if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || \
     defined(_M_X64)
   int has_x86 = TestCpuFlag(kCpuHasX86);
@@ -189,6 +197,7 @@ TEST_F(LibYUVBaseTest, TestCpuHas) {
     int has_avxvnni = TestCpuFlag(kCpuHasAVXVNNI);
     int has_avxvnniint8 = TestCpuFlag(kCpuHasAVXVNNIINT8);
     int has_amxint8 = TestCpuFlag(kCpuHasAMXINT8);
+    int has_avx512bmm = TestCpuFlag(kCpuHasAVX512BMM);
     printf("Has X86 0x%x\n", has_x86);
     printf("Has SSE2 0x%x\n", has_sse2);
     printf("Has SSSE3 0x%x\n", has_ssse3);
@@ -211,6 +220,7 @@ TEST_F(LibYUVBaseTest, TestCpuHas) {
     printf("HAS AVXVNNI 0x%x\n", has_avxvnni);
     printf("Has AVXVNNIINT8 0x%x\n", has_avxvnniint8);
     printf("Has AMXINT8 0x%x\n", has_amxint8);
+    printf("Has AVX512BMM 0x%x\n", has_avx512bmm);
   }
 #endif  // defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) ||
         // defined(_M_X64)
@@ -286,6 +296,12 @@ TEST_F(LibYUVBaseTest, TestCompilerMacros) {
 #endif
 #ifdef __loongarch__
   printf("__loongarch__ %d\n", __loongarch__);
+#endif
+#ifdef __wasm__
+  printf("__wasm__ %d\n", __wasm__);
+#endif
+#ifdef __wasm_simd128__
+  printf("__wasm_simd128__ %d\n", __wasm_simd128__);
 #endif
 #ifdef _WIN32
   printf("_WIN32 %d\n", _WIN32);
@@ -365,7 +381,9 @@ TEST_F(LibYUVBaseTest, TestLinuxAArch64) {
   expected |= kCpuHasSME;
   ASSERT_EQ(expected, AArch64CpuCaps(0x3fffffffU, 0x82f3ffU));
 
-  // TODO: Check for SME2 feature detection from Apple M4
+  // Check for SME2 feature detection.
+  expected |= kCpuHasSME2;
+  ASSERT_EQ(expected, AArch64CpuCaps(0x3fffffffU, 0x200082f3ffULL));
 }
 #endif
 

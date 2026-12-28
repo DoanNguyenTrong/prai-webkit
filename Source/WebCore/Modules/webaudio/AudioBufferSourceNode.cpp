@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2010 Google Inc. All rights reserved.
- * Copyright (C) 2020 Apple Inc. All rights reserved.
+ * Copyright (C) 2020-2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -39,6 +39,7 @@
 #include "ScriptExecutionContext.h"
 #include <JavaScriptCore/JSGenericTypedArrayViewInlines.h>
 #include <algorithm>
+#include <cmath>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
@@ -52,7 +53,34 @@ constexpr double DefaultGrainDuration = 0.020; // 20ms
 // to minimize linear interpolation aliasing.
 const double MaxRate = 1024;
 
-static float NODELETE computeSampleUsingLinearInterpolation(std::span<const float> source, unsigned readIndex, unsigned readIndex2, float interpolationFactor)
+// Converts a time to a sample frame, keeping any genuine sub-sample position but snapping values
+// that are only off by floating-point round-off (sampleRate * (k / sampleRate) != k for integer k).
+NODELETE SUPPRESS_NODELETE static double timeToFractionalSampleFrame(double time, double sampleRate)
+{
+    constexpr double oversampleFactor = 1024;
+    return std::round(time * sampleRate * oversampleFactor) / oversampleFactor;
+}
+
+// duration is seconds of buffer content. pitch is signed buffer samples per output frame.
+// The budget is spent at abs(pitch). A spent budget stops playback even at pitch 0.
+// A zero pitch with budget remaining does not spend it.
+static size_t framesBeforeSourceBudget(double elapsed, double budget, double pitch, size_t maxFrames)
+{
+    if (!(elapsed < budget))
+        return 0;
+    double rate = std::abs(pitch);
+    if (!(rate > 0))
+        return maxFrames;
+
+    double ratio = (budget - elapsed) / rate;
+    if (!(ratio > 0))
+        return 0;
+    if (ratio >= static_cast<double>(maxFrames))
+        return maxFrames;
+    return static_cast<size_t>(std::ceil(ratio));
+}
+
+NODELETE static float computeSampleUsingLinearInterpolation(std::span<const float> source, unsigned readIndex, unsigned readIndex2, float interpolationFactor)
 {
     if (readIndex == readIndex2 && readIndex >= 1) {
         // We're at the end of the buffer, so just linearly extrapolate from the last two samples.
@@ -100,23 +128,28 @@ AudioBufferSourceNode::~AudioBufferSourceNode()
 void AudioBufferSourceNode::process(size_t framesToProcess)
 {
     CheckedPtr firstOutput = output(0);
-    auto& outputBus = firstOutput->bus();
+    Ref outputBus = firstOutput->bus();
 
     if (!isInitialized()) {
-        outputBus.zero();
+        outputBus->zero();
         return;
     }
 
     // The audio thread can't block on this lock, so we use tryLock() instead.
     if (!m_processLock.tryLock()) {
         // Too bad - tryLock() failed. We must be in the middle of changing buffers and were already outputting silence anyway.
-        outputBus.zero();
+        outputBus->zero();
         return;
     }
     Locker locker { AdoptLock, m_processLock };
 
     if (!m_buffer) {
-        outputBus.zero();
+        outputBus->zero();
+        // The playback algorithm sets stop to the current time when buffer is null,
+        // so a source started without a buffer ends instead of staying silent until
+        // the context does.
+        if (m_playbackState != UNSCHEDULED_STATE && !hasFinished())
+            finish();
         return;
     }
 
@@ -124,7 +157,7 @@ void AudioBufferSourceNode::process(size_t framesToProcess)
     // before the output bus is updated to the new number of channels because of use of tryLocks() in the context's updating system.
     // In this case, if the buffer has just been changed and we're not quite ready yet, then just output silence.
     if (numberOfChannels() != m_buffer->numberOfChannels()) {
-        outputBus.zero();
+        outputBus->zero();
         return;
     }
 
@@ -134,20 +167,41 @@ void AudioBufferSourceNode::process(size_t framesToProcess)
     updateSchedulingInfo(framesToProcess, outputBus, quantumFrameOffset, bufferFramesToProcess, startFrameOffset);
 
     if (!bufferFramesToProcess) {
-        outputBus.zero();
+        outputBus->zero();
         return;
     }
 
-    for (unsigned i = 0; i < outputBus.numberOfChannels(); ++i)
-        m_destinationChannels[i] = outputBus.channel(i)->mutableSpan();
+    for (unsigned i = 0; i < outputBus->numberOfChannels(); ++i)
+        m_destinationChannels[i] = outputBus->channel(i)->mutableSpan();
 
-    // Render by reading directly from the buffer.
-    if (!renderFromBuffer(outputBus, quantumFrameOffset, bufferFramesToProcess, startFrameOffset)) {
-        outputBus.zero();
-        return;
+    size_t framesToRender = bufferFramesToProcess;
+    bool grainStopsPlayback = false;
+    double pitch = 0;
+    if (m_wasGrainDurationGiven) {
+        pitch = totalPitchRate();
+        double budget = m_grainDuration * m_buffer->sampleRate();
+        framesToRender = framesBeforeSourceBudget(m_sourceFramesElapsed, budget, pitch, bufferFramesToProcess);
+        grainStopsPlayback = framesToRender < bufferFramesToProcess;
     }
 
-    outputBus.clearSilentFlag();
+    if (framesToRender) {
+        if (!renderFromBuffer(outputBus, quantumFrameOffset, framesToRender, startFrameOffset)) {
+            outputBus->zero();
+            return;
+        }
+        m_sourceFramesElapsed += static_cast<double>(framesToRender) * std::abs(pitch);
+        outputBus->clearSilentFlag();
+    }
+
+    if (!grainStopsPlayback)
+        return;
+
+    size_t zeroStart = quantumFrameOffset + framesToRender;
+    size_t framesToZero = bufferFramesToProcess - framesToRender;
+    for (unsigned i = 0; i < outputBus->numberOfChannels(); ++i)
+        zeroSpan(outputBus->channel(i)->mutableSpan().subspan(zeroStart, framesToZero));
+    if (!hasFinished())
+        finish();
 }
 
 // Returns true if we're finished.
@@ -176,7 +230,8 @@ bool AudioBufferSourceNode::renderFromBuffer(AudioBus& bus, unsigned destination
 
     // Basic sanity checking
     ASSERT(m_buffer);
-    if (!m_buffer)
+    RefPtr buffer = m_buffer;
+    if (!buffer)
         return false;
 
     unsigned numberOfChannels = this->numberOfChannels();
@@ -209,8 +264,8 @@ bool AudioBufferSourceNode::renderFromBuffer(AudioBus& bus, unsigned destination
     // Offset the pointers to the correct offset frame.
     unsigned writeIndex = destinationFrameOffset;
 
-    size_t bufferLength = m_buffer->length();
-    double bufferSampleRate = m_buffer->sampleRate();
+    size_t bufferLength = buffer->length();
+    double bufferSampleRate = buffer->sampleRate();
     double pitchRate = totalPitchRate();
     bool reverse = pitchRate < 0;
 
@@ -219,40 +274,50 @@ bool AudioBufferSourceNode::renderFromBuffer(AudioBus& bus, unsigned destination
 
     // Avoid converting from time to sample-frames twice by computing
     // the grain end time first before computing the sample frame.
-    unsigned maxFrame;
-    if (m_isGrain)
-        maxFrame = AudioUtilities::timeToSampleFrame(m_grainOffset + m_grainDuration, bufferSampleRate);
-    else
-        maxFrame = bufferLength;
+    // When looping, the loop points bound the playhead. The grain duration must
+    // not clamp maxFrame here; otherwise a loopStart past the grain end collapses
+    // the loop range. Clamp to the buffer length before narrowing: a huge duration
+    // does not fit in an unsigned frame index.
+    size_t maxFrame = bufferLength;
+    if (m_isGrain && !m_isLooping)
+        maxFrame = std::min(AudioUtilities::timeToSampleFrame(m_grainOffset + m_grainDuration, bufferSampleRate), bufferLength);
 
-    // Do some sanity checking.
-    if (maxFrame > bufferLength)
-        maxFrame = bufferLength;
-
-    // If the .loop attribute is true, then values of m_loopStart == 0 && m_loopEnd == 0 implies
-    // that we should use the entire buffer as the loop, otherwise use the loop values in m_loopStart and m_loopEnd.
+    // Defaults to the entire buffer, which is also the fallback when the loop points below do not
+    // describe a usable range.
     double virtualMaxFrame = maxFrame;
     double virtualMinFrame = 0;
     double virtualDeltaFrames = maxFrame;
 
-    if (m_isLooping && (m_loopStart || m_loopEnd) && m_loopStart >= 0 && m_loopEnd > 0 && m_loopStart < m_loopEnd) {
-        // Convert from seconds to sample-frames.
-        double loopMinFrame = m_loopStart * m_buffer->sampleRate();
-        double loopMaxFrame = m_loopEnd * m_buffer->sampleRate();
+    // Compute the effective loop points by clamping both endpoints into the buffer, then falling
+    // back to looping the entire buffer unless what is left is a range of positive length. Clamping
+    // before validating keeps an out-of-range endpoint from producing an inverted range.
+    // https://webaudio.github.io/web-audio-api/#playback-AudioBufferSourceNode
+    if (m_isLooping) {
+        double bufferDuration = buffer->duration();
+        double loopStart = std::clamp(m_loopStart, 0.0, bufferDuration);
+        double loopEnd = m_loopEnd <= 0 ? 0 : std::min(m_loopEnd, bufferDuration);
 
-        virtualMaxFrame = std::min(loopMaxFrame, virtualMaxFrame);
-        virtualMinFrame = std::max(loopMinFrame, virtualMinFrame);
-        virtualDeltaFrames = virtualMaxFrame - virtualMinFrame;
+        if (loopStart < loopEnd) {
+            virtualMinFrame = loopStart * bufferSampleRate;
+            virtualMaxFrame = std::min(loopEnd * bufferSampleRate, virtualMaxFrame);
+            virtualDeltaFrames = virtualMaxFrame - virtualMinFrame;
+        }
     }
 
-    if (m_virtualReadIndex >= virtualMaxFrame) {
-        // Early exit to avoid going past the end of the source buffer.
-        if (!m_isLooping)
-            return false;
+    if (!reverse) {
+        if (m_virtualReadIndex >= virtualMaxFrame) {
+            // Early exit to avoid going past the end of the source buffer.
+            if (!m_isLooping)
+                return false;
 
-        // Wrap back to the beginning of the loop.
-        m_virtualReadIndex = (m_loopStart < 0) ? 0 : (m_loopStart * m_buffer->sampleRate());
-        m_virtualReadIndex = std::min(m_virtualReadIndex, static_cast<double>(bufferLength) - 1);
+            // Wrap back to the beginning of the loop.
+            m_virtualReadIndex = virtualMinFrame;
+        }
+    } else if (m_isLooping && m_virtualReadIndex < virtualMinFrame) {
+        // https://webaudio.github.io/web-audio-api/#playback-AudioBufferSourceNode
+        // For a negative playback rate, only an offset before the loop start is clamped, to the
+        // loop start. An offset past the loop end is left alone so playback descends into the loop.
+        m_virtualReadIndex = virtualMinFrame;
     }
 
     // Sanity check that our playback rate isn't larger than the loop size.
@@ -262,10 +327,28 @@ bool AudioBufferSourceNode::renderFromBuffer(AudioBus& bus, unsigned destination
     // Get local copy.
     double virtualReadIndex = m_virtualReadIndex;
 
+    int framesToProcess = numberOfFrames;
+
     // Adjust the read index by the startFrameOffset (compensated by the pitch rate) because
     // we always start output on a frame boundary with interpolation if necessary.
-    if (startFrameOffset < 0 && pitchRate)
-        virtualReadIndex += std::abs(startFrameOffset * pitchRate);
+    if (startFrameOffset < 0 && pitchRate) {
+        double skippedFrames = std::abs(startFrameOffset * pitchRate);
+        virtualReadIndex += reverse ? -skippedFrames : skippedFrames;
+    }
+
+    // With a negative playback rate the playhead can start at or past the end of the buffer, since
+    // offset is only clamped to [0, duration]. Those frames are outside the buffer and so are
+    // silent; playback picks up once the playhead descends into the buffer.
+    // https://webaudio.github.io/web-audio-api/#playback-AudioBufferSourceNode
+    if (reverse) {
+        while (framesToProcess > 0 && virtualReadIndex >= bufferLength) {
+            for (unsigned i = 0; i < numberOfChannels; ++i)
+                m_destinationChannels[i][writeIndex] = 0;
+            ++writeIndex;
+            --framesToProcess;
+            virtualReadIndex += pitchRate;
+        }
+    }
 
     bool needsInterpolation = virtualReadIndex != floor(virtualReadIndex)
         || virtualDeltaFrames != floor(virtualDeltaFrames)
@@ -273,7 +356,6 @@ bool AudioBufferSourceNode::renderFromBuffer(AudioBus& bus, unsigned destination
         || virtualMinFrame != floor(virtualMinFrame);
 
     // Render loop - reading from the source buffer to the destination using linear interpolation.
-    int framesToProcess = numberOfFrames;
 
     // Optimize for the very common case of playing back with pitchRate == 1.
     // We can avoid the linear interpolation.
@@ -304,9 +386,7 @@ bool AudioBufferSourceNode::renderFromBuffer(AudioBus& bus, unsigned destination
     } else if (pitchRate == -1 && !needsInterpolation) {
         int readIndex = static_cast<int>(virtualReadIndex);
         int deltaFrames = static_cast<int>(virtualDeltaFrames);
-        int maxFrame = static_cast<int>(virtualMaxFrame);
-        if (readIndex > maxFrame)
-            readIndex = maxFrame;
+        readIndex = std::min(readIndex, static_cast<int>(bufferLength) - 1);
 
         int minFrame = static_cast<int>(virtualMinFrame) - 1;
         while (framesToProcess > 0) {
@@ -352,10 +432,10 @@ bool AudioBufferSourceNode::renderFromBuffer(AudioBus& bus, unsigned destination
         virtualReadIndex = readIndex;
     } else if (reverse) {
         unsigned maxFrame = static_cast<unsigned>(virtualMaxFrame);
-        unsigned minFrame = static_cast<unsigned>(floorf(virtualMinFrame));
+        unsigned minFrame = static_cast<unsigned>(std::floor(virtualMinFrame));
 
         while (framesToProcess--) {
-            unsigned readIndex = static_cast<unsigned>(floorf(virtualReadIndex));
+            unsigned readIndex = static_cast<unsigned>(std::floor(virtualReadIndex));
             float interpolationFactor = virtualReadIndex - readIndex;
 
             unsigned readIndex2 = readIndex + 1;
@@ -439,13 +519,14 @@ void AudioBufferSourceNode::acquireBufferContent()
     ASSERT(isMainThread());
 
     // FIXME: We should implement https://www.w3.org/TR/webaudio/#acquire-the-content.
-    if (m_buffer)
-        m_buffer->markBuffersAsNonDetachable();
+    if (RefPtr buffer = m_buffer)
+        buffer->markBuffersAsNonDetachable();
 }
 
-ExceptionOr<void> AudioBufferSourceNode::setBufferForBindings(RefPtr<AudioBuffer>&& buffer)
+ExceptionOr<void> AudioBufferSourceNode::setBufferForBindings(RefPtr<AudioBuffer>&& bufferMoveIn)
 {
-    ASSERT(isMainThread());
+    RefPtr buffer = WTF::move(bufferMoveIn);
+    assertIsMainThread();
     DEBUG_LOG(LOGIDENTIFIER);
 
     // This synchronizes with process(), it is important to acquire the processLock before the
@@ -458,7 +539,7 @@ ExceptionOr<void> AudioBufferSourceNode::setBufferForBindings(RefPtr<AudioBuffer
 
     if (buffer && m_wasBufferSet)
         return Exception { ExceptionCode::InvalidStateError, "The buffer was already set"_s };
-    
+
     if (buffer) {
         m_wasBufferSet = true;
 
@@ -466,17 +547,20 @@ ExceptionOr<void> AudioBufferSourceNode::setBufferForBindings(RefPtr<AudioBuffer
         unsigned numberOfChannels = buffer->numberOfChannels();
         ASSERT(numberOfChannels <= AudioContext::maxNumberOfChannels);
 
-        protect(output(0))->setNumberOfChannels(numberOfChannels);
-
         m_sourceChannels = FixedVector<std::span<const float>>(numberOfChannels);
         m_destinationChannels = FixedVector<std::span<float>>(numberOfChannels);
 
-        for (unsigned i = 0; i < numberOfChannels; ++i) 
+        for (unsigned i = 0; i < numberOfChannels; ++i)
             m_sourceChannels[i] = buffer->channelData(i)->typedSpan();
+    } else {
+        m_sourceChannels = { };
+        m_destinationChannels = { };
     }
 
     m_virtualReadIndex = 0;
     m_buffer = WTF::move(buffer);
+
+    updateOutputChannelCount();
 
     // In case the buffer gets set after playback has started, we need to clamp the grain parameters now.
     if (m_isGrain)
@@ -485,6 +569,25 @@ ExceptionOr<void> AudioBufferSourceNode::setBufferForBindings(RefPtr<AudioBuffer
     acquireBufferContent();
 
     return { };
+}
+
+// https://webaudio.github.io/web-audio-api/#AudioNode-actively-processing
+// https://webaudio.github.io/web-audio-api/#AudioBufferSourceNode
+void AudioBufferSourceNode::updateOutputChannelCount()
+{
+    ASSERT(isMainThread());
+    RELEASE_ASSERT(m_processLock.isHeld());
+    RELEASE_ASSERT(protect(context())->isGraphOwner());
+
+    unsigned numberOfChannels = 1;
+    if (m_buffer && isPlayingOrScheduled())
+        numberOfChannels = m_buffer->numberOfChannels();
+
+    ASSERT(numberOfChannels <= AudioContext::maxNumberOfChannels);
+    if (numberOfChannels == output(0)->numberOfChannels())
+        return;
+
+    protect(output(0))->setNumberOfChannels(numberOfChannels);
 }
 
 unsigned AudioBufferSourceNode::numberOfChannels()
@@ -535,24 +638,33 @@ ExceptionOr<void> AudioBufferSourceNode::startPlaying(double when, double grainO
     if (grainDuration && (!std::isfinite(*grainDuration) || (*grainDuration < 0)))
         return Exception { ExceptionCode::RangeError, "duration value should be positive"_s };
 
-    context().sourceNodeWillBeginPlayback(*this);
+    Ref context = this->context();
+    context->sourceNodeWillBeginPlayback(*this);
 
-    // This synchronizes with process().
+    // This synchronizes with process(), it is important to acquire the processLock before the
+    // graphLock to avoid a deadlock given that this is the order process() acquires the locks in.
     Locker locker { m_processLock };
+
+    // Changing the number of output channels below re-configures the graph.
+    Locker contextLocker { context->graphLock() };
 
     m_isGrain = true;
     m_grainOffset = grainOffset;
     m_grainDuration = grainDuration.value_or(0);
     m_wasGrainDurationGiven = !!grainDuration;
+    m_sourceFramesElapsed = 0;
 
     // If 0 is passed in for |when| or if the value is less than currentTime, then the sound will start playing immediately.
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-start-when-offset-duration-when
-    m_startTime = std::max(when, context().currentTime());
+    m_startTime = std::max(when, context->currentTime());
 
     adjustGrainParameters();
 
     acquireBufferContent();
     m_playbackState = SCHEDULED_STATE;
+
+    // The node is now playing, so the output takes the buffer's channel count.
+    updateOutputChannelCount();
 
     return { };
 }
@@ -561,35 +673,25 @@ void AudioBufferSourceNode::adjustGrainParameters()
 {
     ASSERT(m_processLock.isHeld());
 
-    if (!m_buffer)
+    RefPtr buffer = m_buffer;
+    if (!buffer)
         return;
 
     // Do sanity checking of grain parameters versus buffer size.
-    double bufferDuration = m_buffer->duration();
+    double bufferDuration = buffer->duration();
 
     m_grainOffset = std::min(bufferDuration, m_grainOffset);
 
     if (!m_wasGrainDurationGiven)
         m_grainDuration = bufferDuration - m_grainOffset;
-
-    if (m_wasGrainDurationGiven && m_isLooping) {
-        // We're looping a grain with a grain duration specified. Schedule the loop
-        // to stop after grainDuration seconds after starting, possibly running the
-        // loop multiple times if grainDuration is larger than the buffer duration.
-        // The net effect is as if the user called stop(when + grainDuration).
-        m_grainDuration = clampTo(m_grainDuration, 0.0, std::numeric_limits<double>::infinity());
-        m_endTime = m_startTime + m_grainDuration;
-    } else
-        m_grainDuration = clampTo(m_grainDuration, 0.0,  bufferDuration - m_grainOffset);
-
-    // We call timeToSampleFrame here since at playbackRate == 1 we don't want to go through linear interpolation
-    // at a sub-sample position since it will degrade the quality.
-    // When aligned to the sample-frame the playback will be identical to the PCM data stored in the buffer.
-    // Since playbackRate == 1 is very common, it's worth considering quality.
-    if (playbackRate().value() < 0)
-        m_virtualReadIndex = AudioUtilities::timeToSampleFrame(m_grainOffset + m_grainDuration, m_buffer->sampleRate()) - 1;
     else
-        m_virtualReadIndex = AudioUtilities::timeToSampleFrame(m_grainOffset, m_buffer->sampleRate());
+        m_grainDuration = std::max(0.0, m_grainDuration);
+
+    // The playhead starts at offset, whatever the sign of the playback rate.
+    // https://webaudio.github.io/web-audio-api/#playback-AudioBufferSourceNode
+    // A whole-frame offset stays whole so that playback at |rate| == 1 is a straight copy of the
+    // PCM data rather than a quality-degrading interpolation at a sub-sample position.
+    m_virtualReadIndex = timeToFractionalSampleFrame(m_grainOffset, buffer->sampleRate());
 }
 
 double AudioBufferSourceNode::totalPitchRate()
@@ -618,28 +720,22 @@ double AudioBufferSourceNode::totalPitchRate()
 bool AudioBufferSourceNode::propagatesSilence() const
 {
     ASSERT(context().isAudioThread());
-    if (!isPlayingOrScheduled() || hasFinished())
-        return true;
-
-    if (!m_processLock.tryLock()) {
-        // We weren't able to get the lock so we assume we have a buffer.
-        return false;
-    }
-    Locker locker { AdoptLock, m_processLock };
-    return !m_buffer;
+    // A playing source with a null buffer must still be processed so it can finish.
+    return !isPlayingOrScheduled() || hasFinished();
 }
 
 float AudioBufferSourceNode::noiseInjectionMultiplier() const
 {
     Locker locker { m_processLock };
 
-    if (!m_buffer)
+    RefPtr buffer = m_buffer;
+    if (!buffer)
         return 0;
 
-    auto multiplier = m_buffer->noiseInjectionMultiplier();
+    auto multiplier = buffer->noiseInjectionMultiplier();
     if (m_isLooping && m_loopStart < m_loopEnd) {
         static constexpr auto noiseMultiplierPerLoop = 0.005;
-        auto loopCount = m_buffer->duration() / (m_loopEnd - m_loopStart);
+        auto loopCount = buffer->duration() / (m_loopEnd - m_loopStart);
         multiplier *= std::max(1.0, noiseMultiplierPerLoop * loopCount);
     }
     return multiplier;

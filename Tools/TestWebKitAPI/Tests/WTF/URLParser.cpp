@@ -69,8 +69,8 @@ struct ExpectedParts {
 
 bool eq(StringView s1, StringView s2)
 {
-    EXPECT_STREQ(s1.utf8().data(), s2.utf8().data());
-    return s1.utf8() == s2.utf8();
+    EXPECT_EQ(s1, s2);
+    return makeUTF8CString(s1) == makeUTF8CString(s2);
 }
 
 static String insertTabAtLocation(StringView string, size_t location)
@@ -91,11 +91,11 @@ const TestTabs testTabsValueForSurrogatePairs = TestTabs::No;
 
 static void checkURL(StringView urlString, const ExpectedParts& parts, TestTabs testTabs = TestTabs::Yes)
 {
-    URL url { urlString.toString() };
+    URL url { urlString.toString().releaseImpl() };
     
     EXPECT_TRUE(eq(parts.protocol, url.protocol()));
-    EXPECT_TRUE(eq(parts.user, url.user()));
-    EXPECT_TRUE(eq(parts.password, url.password()));
+    EXPECT_TRUE(eq(parts.user, url.decodedUsername()));
+    EXPECT_TRUE(eq(parts.password, url.decodedPassword()));
     EXPECT_TRUE(eq(parts.host, url.host()));
     EXPECT_EQ(parts.port, url.port().value_or(0));
     EXPECT_TRUE(eq(parts.path, url.path()));
@@ -119,11 +119,11 @@ static void checkURL(StringView urlString, const ExpectedParts& parts, TestTabs 
 static void checkRelativeURL(StringView urlString, StringView baseURL, const ExpectedParts& parts, TestTabs testTabs = TestTabs::Yes)
 {
     auto baseURLString = baseURL.toString();
-    auto url = URL(URL(baseURLString), urlString.toString());
+    auto url = URL(URL(baseURLString.impl()), urlString.toString().releaseImpl());
     
     EXPECT_TRUE(eq(parts.protocol, url.protocol()));
-    EXPECT_TRUE(eq(parts.user, url.user()));
-    EXPECT_TRUE(eq(parts.password, url.password()));
+    EXPECT_TRUE(eq(parts.user, url.decodedUsername()));
+    EXPECT_TRUE(eq(parts.password, url.decodedPassword()));
     EXPECT_TRUE(eq(parts.host, url.host()));
     EXPECT_EQ(parts.port, url.port().value_or(0));
     EXPECT_TRUE(eq(parts.path, url.path()));
@@ -147,11 +147,11 @@ static void checkRelativeURL(StringView urlString, StringView baseURL, const Exp
 
 static void checkURLDifferences(StringView urlString, const ExpectedParts& parts, TestTabs testTabs = TestTabs::Yes)
 {
-    URL url { urlString.toString() };
+    URL url { urlString.toString().releaseImpl() };
     
     EXPECT_TRUE(eq(parts.protocol, url.protocol()));
-    EXPECT_TRUE(eq(parts.user, url.user()));
-    EXPECT_TRUE(eq(parts.password, url.password()));
+    EXPECT_TRUE(eq(parts.user, url.decodedUsername()));
+    EXPECT_TRUE(eq(parts.password, url.decodedPassword()));
     EXPECT_TRUE(eq(parts.host, url.host()));
     EXPECT_EQ(parts.port, url.port().value_or(0));
     EXPECT_TRUE(eq(parts.path, url.path()));
@@ -174,11 +174,11 @@ static void checkURLDifferences(StringView urlString, const ExpectedParts& parts
 
 static void checkRelativeURLDifferences(StringView urlString, StringView baseURLString, const ExpectedParts& parts, TestTabs testTabs = TestTabs::Yes)
 {
-    auto url = URL(URL(baseURLString.toString()), urlString.toString());
+    auto url = URL(URL(baseURLString.toString().releaseImpl()), urlString.toString().releaseImpl());
     
     EXPECT_TRUE(eq(parts.protocol, url.protocol()));
-    EXPECT_TRUE(eq(parts.user, url.user()));
-    EXPECT_TRUE(eq(parts.password, url.password()));
+    EXPECT_TRUE(eq(parts.user, url.decodedUsername()));
+    EXPECT_TRUE(eq(parts.password, url.decodedPassword()));
     EXPECT_TRUE(eq(parts.host, url.host()));
     EXPECT_EQ(parts.port, url.port().value_or(0));
     EXPECT_TRUE(eq(parts.path, url.path()));
@@ -483,12 +483,12 @@ TEST_F(WTF_URLParser, Basic)
 
 static void testUserPassword(StringView value, StringView decoded, StringView encoded)
 {
-    URL userURL { makeString("http://"_s, value, "@example.com/"_s) };
-    URL passURL { makeString("http://user:"_s, value, "@example.com/"_s) };
-    EXPECT_EQ(encoded, userURL.encodedUser());
-    EXPECT_EQ(encoded, passURL.encodedPassword());
-    EXPECT_EQ(decoded, userURL.user());
-    EXPECT_EQ(decoded, passURL.password());
+    URL userURL { makeString("http://"_s, value, "@example.com/"_s).releaseImpl() };
+    URL passURL { makeString("http://user:"_s, value, "@example.com/"_s).releaseImpl() };
+    EXPECT_EQ(encoded, userURL.username());
+    EXPECT_EQ(encoded, passURL.password());
+    EXPECT_EQ(decoded, userURL.decodedUsername());
+    EXPECT_EQ(decoded, passURL.decodedPassword());
 }
 
 static void testUserPassword(StringView value, StringView encoded)
@@ -1139,6 +1139,44 @@ TEST_F(WTF_URLParser, FilePathStartBackslash)
     // Backslash after empty host in file URL should be treated like forward slash in FilePathStart,
     // triggering Windows drive letter detection. The pipe in C| must be normalized to a colon.
     checkURL("file://\\C|\\path"_s, { "file"_s, ""_s, ""_s, ""_s, 0, "/C:/path"_s, ""_s, ""_s, "file:///C:/path"_s }, TestTabs::No);
+}
+
+TEST_F(WTF_URLParser, Utf16BulkAppend)
+{
+    // Covers appending a run of 16-bit code units to the ASCII buffer in bulk, which needs a
+    // 16-bit input string (forced here by a non-Latin-1 code point, since a Latin-1-only string
+    // stays 8-bit), a syntax violation before the run, and a run of at least one SIMD stride.
+    // The tab sweep in checkURL additionally supplies a violation at every offset.
+    checkURL(utf16String(u"http://host/aaaaaaaaaaaaaaaa^bbbbbbbbbbbbbbbb?cccccccccccccccc#ddddddddddddddddП"),
+        { "http"_s, ""_s, ""_s, "host"_s, 0, "/aaaaaaaaaaaaaaaa%5Ebbbbbbbbbbbbbbbb"_s, "cccccccccccccccc"_s, "dddddddddddddddd%D0%9F"_s,
+            "http://host/aaaaaaaaaaaaaaaa%5Ebbbbbbbbbbbbbbbb?cccccccccccccccc#dddddddddddddddd%D0%9F"_s });
+    checkURL(utf16String(u"about:Пaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb"),
+        { "about"_s, ""_s, ""_s, ""_s, 0, "%D0%9Faaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb"_s, ""_s, ""_s,
+            "about:%D0%9Faaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb"_s });
+}
+
+TEST_F(WTF_URLParser, DotSegmentsInLongPaths)
+{
+    // A ".." segment reports a syntax violation and pops the buffer, so everything after it is
+    // parsed while building the output buffer. These cases make the surrounding segments long
+    // enough for the vectorized scan to consume them in bulk on both sides of the dot segments,
+    // and the tab sweep in checkURL moves the violation through every offset.
+    checkURL("http://host/aaaaaaaaaaaaaaaa/../bbbbbbbbbbbbbbbb/./cccccccccccccccc"_s,
+        { "http"_s, ""_s, ""_s, "host"_s, 0, "/bbbbbbbbbbbbbbbb/cccccccccccccccc"_s, ""_s, ""_s,
+            "http://host/bbbbbbbbbbbbbbbb/cccccccccccccccc"_s });
+    checkURL("http://host/aaaaaaaaaaaaaaaa/%2e%2e/bbbbbbbbbbbbbbbb"_s,
+        { "http"_s, ""_s, ""_s, "host"_s, 0, "/bbbbbbbbbbbbbbbb"_s, ""_s, ""_s,
+            "http://host/bbbbbbbbbbbbbbbb"_s });
+    checkURL(utf16String(u"http://host/aaaaaaaaaaaaaaaa/../bbbbbbbbbbbbbbbb/./ccccccccccccccccП"),
+        { "http"_s, ""_s, ""_s, "host"_s, 0, "/bbbbbbbbbbbbbbbb/cccccccccccccccc%D0%9F"_s, ""_s, ""_s,
+            "http://host/bbbbbbbbbbbbbbbb/cccccccccccccccc%D0%9F"_s });
+    // Resolving against a base copies the base into the buffer first, so here the pop walks back
+    // over copied bytes rather than bulk-appended ones.
+    checkRelativeURL("../cccccccccccccccc"_s, "http://host/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb"_s,
+        { "http"_s, ""_s, ""_s, "host"_s, 0, "/cccccccccccccccc"_s, ""_s, ""_s, "http://host/cccccccccccccccc"_s });
+    checkRelativeURL("./cccccccccccccccc"_s, "http://host/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb"_s,
+        { "http"_s, ""_s, ""_s, "host"_s, 0, "/aaaaaaaaaaaaaaaa/cccccccccccccccc"_s, ""_s, ""_s,
+            "http://host/aaaaaaaaaaaaaaaa/cccccccccccccccc"_s });
 }
 
 } // namespace TestWebKitAPI

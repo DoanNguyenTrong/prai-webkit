@@ -47,8 +47,13 @@ class Factory(factory.BuildFactory):
         if self.shouldInstallDependencies:
             if platform.startswith("gtk"):
                 self.addStep(InstallGtkDependencies())
-            if platform.startswith("wpe"):
+            if platform.startswith("wpe-android"):
+                self.addStep(InstallAndroidDependencies())
+            elif platform.startswith("wpe"):
                 self.addStep(InstallWpeDependencies())
+            if '--cmake' in (additionalArguments or []):
+                self.addStep(InstallCMake())
+                self.addStep(InstallNinja())
 
 
 class BuildFactory(Factory):
@@ -107,7 +112,6 @@ class TestFactory(Factory):
             self.addStep(ArchiveTestResults())
             self.addStep(UploadTestResults())
             self.addStep(ExtractTestResults())
-            self.addStep(SetPermissions())
 
         if platform.startswith(('win', 'mac', 'ios-simulator', 'gtk', 'wpe')) and self.LayoutTestClass != RunWorldLeaksTests:
             self.addStep(RunAPITests())
@@ -242,7 +246,6 @@ class TestLayoutFactory(Factory):
         self.addStep(ArchiveTestResults())
         self.addStep(UploadTestResults())
         self.addStep(ExtractTestResults())
-        self.addStep(SetPermissions())
 
 
 class TestWebDriverFactory(Factory):
@@ -272,7 +275,6 @@ class TestLayoutAndAPIOnlyFactory(Factory):
         self.addStep(ArchiveTestResults())
         self.addStep(UploadTestResults())
         self.addStep(ExtractTestResults())
-        self.addStep(SetPermissions())
         self.addStep(RunAPITests())
 
 
@@ -316,9 +318,6 @@ class SaferCPPStaticAnalyzerFactory(Factory):
         Factory.__init__(self, platform, configuration, architectures, False, additionalArguments, device_model, **kwargs)
         self.addStep(InstallCMake())
         self.addStep(InstallNinja())
-        self.addStep(GetLLVMVersion())
-        self.addStep(PrintClangVersion())
-        self.addStep(CheckOutLLVMProject())
         self.addStep(GetSwiftTagName())
         self.addStep(PrintSwiftVersion())
         self.addStep(CheckOutSwiftProject())

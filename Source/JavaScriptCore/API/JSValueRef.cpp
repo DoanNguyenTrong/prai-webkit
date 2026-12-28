@@ -403,7 +403,7 @@ JSValueRef JSBigIntCreateWithDouble(JSContextRef ctx, double value, JSValueRef* 
         return nullptr;
     }
 
-    JSValue result = JSBigInt::makeHeapBigIntOrBigInt32(globalObject, value);
+    JSValue result = JSBigInt::createFrom(globalObject, value);
     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)
         return nullptr;
 
@@ -422,7 +422,7 @@ JSValueRef JSBigIntCreateWithUInt64(JSContextRef ctx, uint64_t integer, JSValueR
     JSLockHolder locker(vm);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
-    JSValue result = JSBigInt::makeHeapBigIntOrBigInt32(globalObject, integer);
+    JSValue result = JSBigInt::createFrom(globalObject, integer);
     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)
         return nullptr;
 
@@ -441,7 +441,7 @@ JSValueRef JSBigIntCreateWithInt64(JSContextRef ctx, int64_t integer, JSValueRef
     JSLockHolder locker(vm);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
-    JSValue result = JSBigInt::makeHeapBigIntOrBigInt32(globalObject, integer);
+    JSValue result = JSBigInt::createFrom(globalObject, integer);
     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)
         return nullptr;
 
@@ -666,7 +666,6 @@ JSRelationCondition JSValueCompare(JSContextRef ctx, JSValueRef left, JSValueRef
 
     ASSERT(!isLessThan || !isGreaterThan);
 
-    // This means either the left or right has a NaN result of toPrimitiveNumeric.
     if (!isLessThan && !isGreaterThan)
         return kJSRelationConditionUndefined;
 
@@ -685,7 +684,7 @@ JSValueRef JSValueMakeString(JSContextRef ctx, JSStringRef string)
     VM& vm = globalObject->vm();
     JSLockHolder locker(vm);
 
-    return toRef(globalObject, jsString(vm, string ? string->string() : String()));
+    return toRef(globalObject, jsString(vm, (string ? string->string() : String()).impl()));
 }
 
 JSValueRef JSValueMakeFromJSONString(JSContextRef ctx, JSStringRef string)
@@ -696,12 +695,12 @@ JSValueRef JSValueMakeFromJSONString(JSContextRef ctx, JSStringRef string)
     }
     JSGlobalObject* globalObject = toJS(ctx);
     JSLockHolder locker(globalObject);
-    String str = string->string();
-    if (str.is8Bit()) {
-        LiteralParser<Latin1Character, JSONReviverMode::Disabled> parser(globalObject, str.span8(), StrictJSON);
+    RefPtr<StringImpl> str = string->string();
+    if (is8Bit(str)) {
+        LiteralParser<Latin1Character, JSONReviverMode::Disabled> parser(globalObject, span8(str), StrictJSON);
         return toRef(globalObject, parser.tryLiteralParse());
     }
-    LiteralParser<char16_t, JSONReviverMode::Disabled> parser(globalObject, str.span16(), StrictJSON);
+    LiteralParser<char16_t, JSONReviverMode::Disabled> parser(globalObject, span16(str), StrictJSON);
     return toRef(globalObject, parser.tryLiteralParse());
 }
 
@@ -717,7 +716,7 @@ JSStringRef JSValueCreateJSONString(JSContextRef ctx, JSValueRef apiValue, unsig
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
     JSValue value = toJS(globalObject, apiValue);
-    String result = JSONStringify(globalObject, value, indent);
+    RefPtr<StringImpl> result = JSONStringify(globalObject, value, indent).releaseImpl();
     if (exception)
         *exception = nullptr;
     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)

@@ -46,19 +46,21 @@ public:
         AV1
 #endif
     };
-    static void create(Type, const Config&, CreateCallback&&, OutputCallback&&);
+    static Ref<VideoDecoder> create(Type, const Config&, OutputCallback&&);
 
     ~LibWebRTCVPXVideoDecoder();
 
 private:
     LibWebRTCVPXVideoDecoder(Type, const Config&, OutputCallback&&);
 
-    Ref<DecodePromise> decode(EncodedFrame&&) final;
+    Ref<DecodePromise> decode(VideoEncodedData&&) final;
     Ref<GenericPromise> flush() final;
     void reset() final;
-    void NODELETE close() final;
+    NODELETE void close() final;
+    void setColorSpaceOverride(const std::optional<PlatformVideoColorSpace>&) final;
 
     const Ref<LibWebRTCVPXInternalVideoDecoder> m_internalDecoder;
+    const Ref<WorkQueue> m_queue;
 };
 
 }

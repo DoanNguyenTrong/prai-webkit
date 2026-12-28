@@ -26,6 +26,7 @@
 #include "config.h"
 #include "PathsBlockedForSandboxExtensions.h"
 
+#include <wtf/Borrow.h>
 #include <wtf/FileSystem.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Vector.h>
@@ -46,34 +47,34 @@ static Vector<String>& subPathsBlockedForSandboxExtension()
 
 void addPathsBlockedForSandboxExtension(Vector<String>&& paths)
 {
-    for (auto& path : paths) {
-        String normalizedPath = FileSystem::realPath(path);
-        path = FileSystem::lexicallyNormal(normalizedPath);
+    for (auto& path : borrow(paths)) {
+        String normalizedPath = FileSystem::realPath(path.impl());
+        path = FileSystem::lexicallyNormal(normalizedPath.impl());
     }
     pathsBlockedForSandboxExtension().appendVector(WTF::move(paths));
 }
 
 void addSubPathsBlockedForSandboxExtension(Vector<String>&& paths)
 {
-    for (auto& path : paths) {
-        String normalizedPath = FileSystem::realPath(path);
-        path = FileSystem::lexicallyNormal(normalizedPath);
+    for (auto& path : borrow(paths)) {
+        String normalizedPath = FileSystem::realPath(path.impl());
+        path = FileSystem::lexicallyNormal(normalizedPath.impl());
     }
     subPathsBlockedForSandboxExtension().appendVector(WTF::move(paths));
 }
 
 bool pathIsBlockedForSandboxExtensions(const String& path)
 {
-    String normalizedPath = FileSystem::realPath(path);
-    normalizedPath = FileSystem::lexicallyNormal(normalizedPath);
+    String normalizedPath = FileSystem::realPath(path.impl());
+    normalizedPath = FileSystem::lexicallyNormal(normalizedPath.impl());
 
     for (auto& pathBlocked : pathsBlockedForSandboxExtension()) {
         if (pathBlocked == normalizedPath)
             return true;
     }
 
-    for (auto& pathBlocked : subPathsBlockedForSandboxExtension()) {
-        if (FileSystem::isAncestor(pathBlocked, normalizedPath))
+    for (auto& pathBlocked : borrow(subPathsBlockedForSandboxExtension())) {
+        if (FileSystem::isAncestor(pathBlocked.impl(), normalizedPath.impl()))
             return true;
     }
 

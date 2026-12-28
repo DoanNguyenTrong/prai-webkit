@@ -57,14 +57,14 @@ public:
 #if ASSERT_ENABLED
     bool isStarted() const { return m_isStarted; }
 #endif
-    NetworkRTCProvider& NODELETE rtcProvider();
+    NODELETE NetworkRTCProvider& rtcProvider();
 
     void onNetworksChanged(const Vector<RTCNetwork>&, const RTCNetwork::IPAddress&, const RTCNetwork::IPAddress&);
 
     const RTCNetwork::IPAddress& ipv4() const LIFETIME_BOUND;
     const RTCNetwork::IPAddress& ipv6()  const LIFETIME_BOUND;
 
-    void NODELETE ref();
+    NODELETE void ref();
     void deref();
 
     std::optional<SharedPreferencesForWebProcess> sharedPreferencesForWebProcess(IPC::Connection&) const;
@@ -97,7 +97,7 @@ public:
 
     void setIPv4(RTCNetwork::IPAddress&& ipv4) { m_ipv4 = WTF::move(ipv4); }
     void setIPv6(RTCNetwork::IPAddress&& ipv6) { m_ipv6 = WTF::move(ipv6); }
-    void setNetworkMap(HashMap<String, RTCNetwork>&& networkMap) { m_networkMap = crossThreadCopy(WTF::move(networkMap)); }
+    void setNetworkMap(HashMap<String, RTCNetwork>&& networkMap) { m_networkMap = WTF::move(networkMap); }
 
 private:
     explicit IPAddressCallbackAggregator(Callback&& callback)

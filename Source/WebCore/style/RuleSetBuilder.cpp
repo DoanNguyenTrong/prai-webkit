@@ -31,6 +31,7 @@
 
 #include "CSSCounterStyleRegistry.h"
 #include "CSSCounterStyleRule.h"
+#include "CSSEnvironmentMapRule.h"
 #include "CSSFontSelector.h"
 #include "CSSKeyframesRule.h"
 #include "CSSPositionTryRule.h"
@@ -46,13 +47,13 @@
 #include "StyleResolver.h"
 #include "StyleRuleFunction.h"
 #include "StyleRuleImport.h"
+#include "StyleRuleTypeSwitch.h"
 #include "StyleSheetContents.h"
 #include <ranges>
 #include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/SetForScope.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 RuleSetBuilder::RuleSetBuilder(RuleSet& ruleSet, const MQ::MediaQueryEvaluator& evaluator, Resolver* resolver, ShrinkToFit shrinkToFit)
     : m_ruleSet(&ruleSet)
@@ -79,12 +80,12 @@ RuleSetBuilder::~RuleSetBuilder()
     addMutatingRulesToResolver();
 
     if (m_shrinkToFit == ShrinkToFit::Enable)
-        protect(m_ruleSet)->shrinkToFit();
+        m_ruleSet->shrinkToFit();
 
     m_ruleSet->m_isBuilding = false;
 }
 
-void RuleSetBuilder::addRulesFromSheet(const StyleSheetContents& sheet, const MQ::MediaQueryList& sheetQuery)
+void RuleSetBuilder::addRulesFromSheet(const StyleSheetContents& sheet, const Box<const MQ::MediaQueryList>& sheetQuery)
 {
     auto canUseDynamicMediaQueryEvaluation = [&] {
         if (!m_resolver)
@@ -169,14 +170,14 @@ void RuleSetBuilder::addChildRule(Ref<StyleRuleBase> rule)
 
     case StyleRuleType::Page:
         if (m_ruleSet)
-            protect(m_ruleSet)->addPageRule(uncheckedDowncast<StyleRulePage>(rule));
+            m_ruleSet->addPageRule(uncheckedDowncast<StyleRulePage>(rule));
         return;
 
     case StyleRuleType::Media: {
         auto mediaRule = uncheckedDowncast<StyleRuleMedia>(WTF::move(rule));
-        if (m_mediaQueryCollector.pushAndEvaluate(mediaRule->mediaQueries()))
+        if (m_mediaQueryCollector.pushAndEvaluate(mediaRule->sharedMediaQueries()))
             addChildRules(mediaRule->childRules());
-        m_mediaQueryCollector.pop(mediaRule->mediaQueries());
+        m_mediaQueryCollector.pop(mediaRule->sharedMediaQueries());
         return;
     }
 
@@ -225,6 +226,7 @@ void RuleSetBuilder::addChildRule(Ref<StyleRuleBase> rule)
     case StyleRuleType::Property:
     case StyleRuleType::ViewTransition:
     case StyleRuleType::PositionTry:
+    case StyleRuleType::EnvironmentMap:
         disallowDynamicMediaQueryEvaluationIfNeeded();
         if (m_resolver)
             m_collectedResolverMutatingRules.append({ rule, m_currentCascadeLayerIdentifier });
@@ -275,17 +277,14 @@ void RuleSetBuilder::addChildRule(Ref<StyleRuleBase> rule)
 
 void RuleSetBuilder::addRulesFromSheetContents(const StyleSheetContents& sheet)
 {
-    for (auto& rule : sheet.layerRulesBeforeImportRules())
+    for (Ref rule : sheet.layerRulesBeforeImportRules())
         registerLayers(rule->nameList());
 
     for (auto& rule : sheet.importRules()) {
         if (!rule->styleSheet())
             continue;
 
-        if (!rule->supportsMatches())
-            continue;
-
-        if (m_mediaQueryCollector.pushAndEvaluate(rule->mediaQueries())) {
+        if (m_mediaQueryCollector.pushAndEvaluate(rule->sharedMediaQueries())) {
             auto& cascadeLayerName = rule->cascadeLayerName();
             if (cascadeLayerName) {
                 disallowDynamicMediaQueryEvaluationIfNeeded();
@@ -297,7 +296,7 @@ void RuleSetBuilder::addRulesFromSheetContents(const StyleSheetContents& sheet)
             if (cascadeLayerName)
                 popCascadeLayer(*cascadeLayerName);
         }
-        m_mediaQueryCollector.pop(rule->mediaQueries());
+        m_mediaQueryCollector.pop(rule->sharedMediaQueries());
     }
 
     addChildRules(sheet.childRules());
@@ -325,7 +324,7 @@ void RuleSetBuilder::addStyleRuleWithSelectorList(const CSSSelectorList& selecto
     for (auto& selector : selectorList) {
         RuleData ruleData(rule, selectorList.indexOfSelector(selector), selectorListIndex++, m_ruleSet->ruleCount(), m_isStartingStyle);
         m_mediaQueryCollector.addRuleIfNeeded(ruleData);
-        protect(m_ruleSet)->addRule(WTF::move(ruleData), m_currentCascadeLayerIdentifier, m_currentContainerQueryIdentifier, m_currentScopeIdentifier, &m_featureCollectionContext);
+        m_ruleSet->addRule(WTF::move(ruleData), m_currentCascadeLayerIdentifier, m_currentContainerQueryIdentifier, m_currentScopeIdentifier, &m_featureCollectionContext);
     }
 }
 
@@ -521,68 +520,69 @@ void RuleSetBuilder::addMutatingRulesToResolver()
         if (collectedRule.layerIdentifier)
             m_ruleSet->m_resolverMutatingRulesInLayers.append(collectedRule);
 
-        auto& rule = collectedRule.rule;
-        if (RefPtr styleRuleFontFace = dynamicDowncast<StyleRuleFontFace>(rule.get())) {
-            protect(document->fontSelector())->addFontFaceRule(*styleRuleFontFace, false);
-            resolver->invalidateMatchedDeclarationsCache();
-            continue;
-        }
-        if (RefPtr styleRuleFontPaletteValues = dynamicDowncast<StyleRuleFontPaletteValues>(rule.get())) {
-            protect(document->fontSelector())->addFontPaletteValuesRule(*styleRuleFontPaletteValues);
-            resolver->invalidateMatchedDeclarationsCache();
-            continue;
-        }
-        if (RefPtr styleRuleFontFeatureValues = dynamicDowncast<StyleRuleFontFeatureValues>(rule.get())) {
-            protect(document->fontSelector())->addFontFeatureValuesRule(*styleRuleFontFeatureValues);
-            resolver->invalidateMatchedDeclarationsCache();
-            continue;
-        }
-        if (RefPtr styleRuleKeyframes = dynamicDowncast<StyleRuleKeyframes>(rule.get())) {
-            resolver->addKeyframeStyle(*styleRuleKeyframes);
-            continue;
-        }
-        if (RefPtr styleRuleCounterStyle = dynamicDowncast<StyleRuleCounterStyle>(rule.get())) {
-            if (resolver->scopeType() == Resolver::ScopeType::ShadowTree)
-                continue;
-            auto& registry = document->styleScope().counterStyleRegistry();
-            registry.addCounterStyle(styleRuleCounterStyle->descriptors());
-            continue;
-        }
-        if (RefPtr styleRuleProperty = dynamicDowncast<StyleRuleProperty>(rule.get())) {
-            // "A @property is invalid if it occurs in a stylesheet inside of a shadow tree, and must be ignored."
-            // https://drafts.css-houdini.org/css-properties-values-api/#at-property-rule
-            if (resolver->scopeType() == Resolver::ScopeType::ShadowTree)
-                continue;
-            auto& registry = document->styleScope().customPropertyRegistry();
-            registry.registerFromStylesheet(styleRuleProperty->descriptor());
-            continue;
-        }
-        if (auto* styleRuleViewTransition = dynamicDowncast<StyleRuleViewTransition>(rule.get()))
-            m_ruleSet->setViewTransitionRule(*styleRuleViewTransition);
+        switchOnType(collectedRule.rule.get(),
+            [&](StyleRuleFontFace& styleRuleFontFace) {
+                protect(document->fontSelector())->addFontFaceRule(styleRuleFontFace, false);
+                resolver->invalidateMatchedDeclarationsCache();
+            },
+            [&](StyleRuleFontPaletteValues& styleRuleFontPaletteValues) {
+                protect(document->fontSelector())->addFontPaletteValuesRule(styleRuleFontPaletteValues);
+                resolver->invalidateMatchedDeclarationsCache();
+            },
+            [&](StyleRuleFontFeatureValues& styleRuleFontFeatureValues) {
+                protect(document->fontSelector())->addFontFeatureValuesRule(styleRuleFontFeatureValues);
+                resolver->invalidateMatchedDeclarationsCache();
+            },
+            [&](StyleRuleKeyframes& styleRuleKeyframes) {
+                resolver->addKeyframeStyle(styleRuleKeyframes);
+            },
+            [&](StyleRuleCounterStyle& styleRuleCounterStyle) {
+                if (resolver->scopeType() == Resolver::ScopeType::ShadowTree)
+                    return;
+                auto& registry = document->styleScope().counterStyleRegistry();
+                registry.addCounterStyle(styleRuleCounterStyle.descriptors());
+            },
+            [&](StyleRuleProperty& styleRuleProperty) {
+                // "A @property is invalid if it occurs in a stylesheet inside of a shadow tree, and must be ignored."
+                // https://drafts.css-houdini.org/css-properties-values-api/#at-property-rule
+                if (resolver->scopeType() == Resolver::ScopeType::ShadowTree)
+                    return;
+                auto& registry = document->styleScope().customPropertyRegistry();
+                registry.registerFromStylesheet(styleRuleProperty.descriptor());
+            },
+            [&](StyleRuleViewTransition& styleRuleViewTransition) {
+                m_ruleSet->setViewTransitionRule(styleRuleViewTransition);
+            },
+            [&](StyleRulePositionTry& positionTryRule) {
+                // "If multiple @position-try rules are declared with the same name, the last one in document order wins."
+                // https://drafts.csswg.org/css-anchor-position-1/#fallback-rule
+                m_ruleSet->m_positionTryRules.set(positionTryRule.name(), positionTryRule);
+            },
+#if ENABLE(SPATIAL_PORTAL)
+            [&](StyleRuleEnvironmentMap& environmentMapRule) {
+                if (environmentMapRule.isUsable())
+                    m_ruleSet->m_environmentMapRules.set(environmentMapRule.name(), environmentMapRule);
+            },
+#endif
+            [&](StyleRuleFunction& functionRule) {
+                auto declarationsList = m_functionDeclarationsMap.get(functionRule);
 
-        if (RefPtr positionTryRule = dynamicDowncast<StyleRulePositionTry>(rule.get())) {
-            // "If multiple @position-try rules are declared with the same name, the last one in document order wins."
-            // https://drafts.csswg.org/css-anchor-position-1/#fallback-rule
-            m_ruleSet->m_positionTryRules.set(positionTryRule->name(), *positionTryRule);
-        }
+                // Keep each block's wrapping @container chain rather than merging it away. @container in a
+                // function body depends on the calling element, so it is evaluated when the function is called.
+                auto declarationBlocks = WTF::map<1>(declarationsList, [&](auto& block) {
+                    return CustomFunction::DeclarationsBlock {
+                        block.declarations->properties(),
+                        m_ruleSet->containerQueryChainFor(block.containerQueryIdentifier)
+                    };
+                });
 
-        if (RefPtr functionRule = dynamicDowncast<StyleRuleFunction>(rule.get())) {
-            auto declarationsList = m_functionDeclarationsMap.get(*functionRule);
-
-            // Keep each block's wrapping @container chain rather than merging it away. @container in a
-            // function body depends on the calling element, so it is evaluated when the function is called.
-            auto declarationBlocks = WTF::map<1>(declarationsList, [&](auto& block) {
-                return CustomFunction::DeclarationsBlock {
-                    block.declarations->properties(),
-                    m_ruleSet->containerQueryChainFor(block.containerQueryIdentifier)
-                };
-            });
-
-            CheckedRef registry = resolver->ensureCustomFunctionRegistry();
-            registry->registerFunction(*functionRule, WTF::move(declarationBlocks));
-            // The cache keys on matched properties, not on the function registry. Mirrors @property.
-            resolver->invalidateMatchedDeclarationsCache();
-        }
+                CheckedRef registry = resolver->ensureCustomFunctionRegistry();
+                registry->registerFunction(functionRule, WTF::move(declarationBlocks));
+                // The cache keys on matched properties, not on the function registry. Mirrors @property.
+                resolver->invalidateMatchedDeclarationsCache();
+            },
+            [](StyleRuleBase&) { }
+        );
     }
 }
 
@@ -596,18 +596,18 @@ void RuleSetBuilder::updateDynamicMediaQueries()
         m_ruleSet->m_dynamicMediaQueryRules.appendVector(WTF::move(m_mediaQueryCollector.dynamicMediaQueryRules));
 
         // Set the initial values.
-        protect(m_ruleSet)->evaluateDynamicMediaQueryRules(m_mediaQueryCollector.evaluator, firstNewIndex);
+        m_ruleSet->evaluateDynamicMediaQueryRules(m_mediaQueryCollector.evaluator, firstNewIndex);
     }
 }
 
 RuleSetBuilder::MediaQueryCollector::~MediaQueryCollector() = default;
 
-bool RuleSetBuilder::MediaQueryCollector::pushAndEvaluate(const MQ::MediaQueryList& mediaQueries)
+bool RuleSetBuilder::MediaQueryCollector::pushAndEvaluate(const Box<const MQ::MediaQueryList>& mediaQueries)
 {
-    if (mediaQueries.isEmpty())
+    if (!mediaQueries)
         return true;
 
-    auto dynamicDependencies = evaluator.collectDynamicDependencies(mediaQueries);
+    auto dynamicDependencies = evaluator.collectDynamicDependencies(*mediaQueries);
 
     allDynamicDependencies.add(dynamicDependencies);
 
@@ -617,12 +617,12 @@ bool RuleSetBuilder::MediaQueryCollector::pushAndEvaluate(const MQ::MediaQueryLi
             return true;
     }
 
-    return evaluator.evaluate(mediaQueries);
+    return evaluator.evaluate(*mediaQueries);
 }
 
-void RuleSetBuilder::MediaQueryCollector::pop(const MQ::MediaQueryList& mediaQueries)
+void RuleSetBuilder::MediaQueryCollector::pop(const Box<const MQ::MediaQueryList>& mediaQueries)
 {
-    if (dynamicContextStack.isEmpty() || &dynamicContextStack.last().queries != &mediaQueries)
+    if (dynamicContextStack.isEmpty() || dynamicContextStack.last().queries.get() != mediaQueries.get())
         return;
 
     if (!dynamicContextStack.last().affectedRulePositions.isEmpty() || !collectDynamic) {
@@ -653,5 +653,4 @@ void RuleSetBuilder::MediaQueryCollector::addRuleIfNeeded(const RuleData& ruleDa
     context.affectedRules.add(ruleData.styleRule());
 }
 
-}
 }

@@ -44,7 +44,7 @@ struct WebTransportStreamIdentifierType;
 struct WebTransportSendStreamStats;
 struct WebTransportReceiveStreamStats;
 
-using WebTransportStreamIdentifier = ObjectIdentifier<WebTransportStreamIdentifierType>;
+using WebTransportStreamIdentifier = AtomicObjectIdentifier<WebTransportStreamIdentifierType>;
 using WebTransportStreamErrorCode = uint64_t;
 }
 
@@ -71,19 +71,22 @@ public:
     void cancelReceive(std::optional<WebCore::WebTransportStreamErrorCode>);
     void cancelSend(std::optional<WebCore::WebTransportStreamErrorCode>);
     void cancel(std::optional<WebCore::WebTransportStreamErrorCode>);
-    WebCore::WebTransportSendStreamStats NODELETE getSendStreamStats();
-    WebCore::WebTransportReceiveStreamStats NODELETE getReceiveStreamStats();
+    NODELETE WebCore::WebTransportSendStreamStats getSendStreamStats();
+    NODELETE WebCore::WebTransportReceiveStreamStats getReceiveStreamStats();
     uint64_t bytesSent() const { return m_bytesSent; }
     uint64_t bytesReceived() const { return m_bytesReceived; }
 
 private:
-#if PLATFORM(COCOA)
+#if PLATFORM(COCOA) && HAVE(WEBTRANSPORT)
     NetworkTransportStream(NetworkTransportSession&, nw_connection_t);
     void initializeReadyConnection();
 #else
     NetworkTransportStream();
 #endif
     void receiveLoop();
+    void handleConnectionFailure();
+
+    enum class ReceiveState : uint8_t { Idle, Pending, PendingAfterConnectionFailure };
 
     const WebCore::WebTransportStreamIdentifier m_identifier;
     WeakPtr<NetworkTransportSession> m_session;
@@ -92,6 +95,7 @@ private:
 #endif
     NetworkTransportStreamType m_streamType;
     NetworkTransportStreamState m_streamState;
+    ReceiveState m_receiveState { ReceiveState::Idle };
     uint64_t m_bytesSent { 0 };
     uint64_t m_bytesReceived { 0 };
 };

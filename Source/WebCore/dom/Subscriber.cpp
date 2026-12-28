@@ -51,7 +51,6 @@ Subscriber::Subscriber(ScriptExecutionContext& context, Ref<InternalObserver>&& 
     , m_options(options)
 {
     m_observer->setSubscriber(*this);
-    relaxAdoptionRequirement();
     followSignal(m_signal);
     if (RefPtr signal = options.signal)
         followSignal(*signal);
@@ -124,12 +123,14 @@ void Subscriber::close(JSC::JSValue reason)
 
     m_signal->signalAbort(reason);
 
+    Vector<Ref<VoidCallback>> teardowns;
     {
         Locker locker { m_teardownsLock };
-        for (Ref teardown : m_teardowns | std::views::reverse) {
-            if (!isInactiveDocument())
-                teardown->invoke();
-        }
+        teardowns = std::exchange(m_teardowns, { });
+    }
+    for (Ref teardown : teardowns | std::views::reverse) {
+        if (!isInactiveDocument())
+            teardown->invoke();
     }
 
     stop();

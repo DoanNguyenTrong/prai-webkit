@@ -31,9 +31,11 @@
 #include <WebCore/ContextMenuContext.h>
 #include <WebCore/ContextMenuItem.h>
 #include <WebCore/HitTestRequest.h>
+#include <wtf/CheckedRef.h>
 #include <wtf/OptionSet.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/UniqueRef.h>
+#include <wtf/WeakPtr.h>
 #include <wtf/WeakRef.h>
 
 namespace WebCore {
@@ -43,14 +45,17 @@ class ContextMenuProvider;
 class Event;
 class HitTestResult;
 class Page;
+class Range;
+struct TextCheckingGuesses;
 
-class ContextMenuController {
+class ContextMenuController final : public CanMakeWeakPtr<ContextMenuController>, public CanMakeCheckedPtr<ContextMenuController> {
     WTF_MAKE_TZONE_ALLOCATED(ContextMenuController);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(ContextMenuController);
 public:
     ContextMenuController(Page&, UniqueRef<ContextMenuClient>&&);
     ~ContextMenuController();
 
-    Page& NODELETE page();
+    NODELETE Page& page();
     ContextMenuClient& client() LIFETIME_BOUND { return m_client.get(); }
 
     ContextMenu* contextMenu() const LIFETIME_BOUND { return m_contextMenu.get(); }
@@ -101,6 +106,8 @@ private:
 
     bool shouldEnableCopyLinkWithHighlight() const;
 
+    TextCheckingGuesses guessesForSpellingAndGrammarItems(LocalFrame&);
+
 #if ENABLE(PDFJS)
     void performPDFJSAction(LocalFrame&, const String& action);
 #endif
@@ -110,6 +117,14 @@ private:
     std::unique_ptr<ContextMenu> m_contextMenu;
     RefPtr<ContextMenuProvider> m_menuProvider;
     ContextMenuContext m_context;
+
+    struct SpellingAndGrammarTarget {
+        Ref<Range> range;
+        String text;
+    };
+    // The unselected word that spelling and grammar items act on.
+    std::optional<SpellingAndGrammarTarget> m_spellingAndGrammarTarget;
+
     bool m_isHandlingContextMenuEvent { false };
 };
 

@@ -26,6 +26,7 @@
 #pragma once
 
 #include "ImageBuffer.h"
+#include "LegacyRenderSVGResourceFilter.h"
 #include "PaintInfo.h"
 #include <wtf/WeakPtr.h>
 
@@ -33,9 +34,9 @@ namespace WebCore {
 
 class AffineTransform;
 class FloatRect;
+class NativeImage;
 class RenderElement;
 class RenderObject;
-class LegacyRenderSVGResourceFilter;
 
 class SVGRenderingContext {
 public:
@@ -49,7 +50,7 @@ public:
     {
     }
 
-    SVGRenderingContext(SVGRenderingContext&&);
+    NODELETE SVGRenderingContext(SVGRenderingContext&&);
     SVGRenderingContext(const SVGRenderingContext&) = delete;
 
     SVGRenderingContext(RenderElement& object, PaintInfo& paintinfo, NeedsGraphicsContextSave needsGraphicsContextSave = DontSaveGraphicsContext)
@@ -67,15 +68,10 @@ public:
     bool pathClippingIsEntirelyWithinRendererContents() const { return m_pathClippingIsEntirelyWithinRendererContents; }
 
     static void renderSubtreeToContext(GraphicsContext&, RenderElement&, const AffineTransform&);
-    static void clipToImageBuffer(GraphicsContext&, const FloatRect& targetRect, const FloatSize& scale, RefPtr<ImageBuffer>&, bool safeToClear);
+    static void clipToNativeImage(GraphicsContext&, const IntRect& scaledRect, const FloatSize& scale, RefPtr<NativeImage>&, bool safeToClear);
 
     static float calculateScreenFontSizeScalingFactor(const RenderObject&);
     static AffineTransform calculateTransformationToOutermostCoordinateSystem(const RenderObject&);
-
-    static IntRect calculateImageBufferRect(const FloatRect& targetRect, const AffineTransform& absoluteTransform)
-    {
-        return enclosingIntRect(absoluteTransform.mapRect(targetRect));
-    }
 
     // Support for the buffered-rendering hint.
     bool bufferForeground(RefPtr<ImageBuffer>&);
@@ -95,7 +91,7 @@ private:
     // List of those flags which require actions during the destructor.
     static constexpr int ActionsNeeded = RestoreGraphicsContext | EndOpacityLayer | EndFilterLayer;
 
-    RenderElement* m_renderer { nullptr };
+    CheckedPtr<RenderElement> m_renderer;
     PaintInfo* m_paintInfo { nullptr };
     GraphicsContext* m_savedContext  { nullptr };
     // Weak because the filter's renderer lives in a different document (e.g. an external SVG filter

@@ -20,11 +20,11 @@
 
 #pragma once
 
+#include <JavaScriptCore/Debugger.h>
 #include <WebCore/ActivityState.h>
 #include <WebCore/AnimationFrameRate.h>
 #include <WebCore/BackForwardFrameItemIdentifier.h>
 #include <WebCore/BoxExtents.h>
-#include <WebCore/BrowsingContextGroupIdentifier.h>
 #include <WebCore/Color.h>
 #include <WebCore/DocumentEnums.h>
 #include <WebCore/FindOptions.h>
@@ -34,20 +34,24 @@
 #include <WebCore/IntRectHash.h>
 #include <WebCore/LoadSchedulingMode.h>
 #include <WebCore/MediaSessionGroupIdentifier.h>
+#include <WebCore/NetworkInterception.h>
+#include <WebCore/NetworkLoadPolicy.h>
 #include <WebCore/PageIdentifier.h>
 #include <WebCore/Pagination.h>
 #include <WebCore/PlaybackTargetClientContextIdentifier.h>
-#include <WebCore/ProcessSwapDisposition.h>
 #include <WebCore/RegistrableDomain.h>
 #include <WebCore/ScriptExecutionContextIdentifier.h>
 #include <WebCore/ScriptTrackingPrivacyCategory.h>
 #include <WebCore/ScrollTypes.h>
+#include <WebCore/SecurityOriginData.h>
 #include <WebCore/SimpleRange.h>
 #include <WebCore/Supplementable.h>
 #include <WebCore/Timer.h>
 #include <WebCore/UserInterfaceLayoutDirection.h>
+#include <WebCore/ViewportSegments.h>
 #include <pal/SessionID.h>
 #include <wtf/CheckedPtr.h>
+#include <wtf/CompletionHandler.h>
 #include <wtf/Function.h>
 #include <wtf/HashSet.h>
 #include <wtf/Noncopyable.h>
@@ -71,6 +75,13 @@
 
 #if ENABLE(THREADED_ANIMATIONS)
 #include <WebCore/AcceleratedTimelinesUpdater.h>
+#endif
+
+#if __has_include(<WebKitAdditions/PageAdditionsIncludes.h>)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnon-modular-include-in-module"
+#include <WebKitAdditions/PageAdditionsIncludes.h>
+#pragma clang diagnostic pop
 #endif
 
 namespace JSC {
@@ -108,6 +119,7 @@ class BadgeClient;
 class BroadcastChannelRegistry;
 class CacheStorageProvider;
 class CaptionDisplaySettingsClient;
+class CanvasRenderingContext;
 class Chrome;
 class CompositeEditCommand;
 class ContextMenuController;
@@ -139,12 +151,14 @@ class HistoryItem;
 class HistoryItemClient;
 class OpportunisticTaskScheduler;
 class ImageAnalysisQueue;
+class ImageAnimationTimeline;
 class ImageOverlayController;
 class InspectorBackendClient;
 class IntSize;
 class KeyboardScrollingAnimator;
 class LayoutRect;
 class LocalFrame;
+class LocalFrameView;
 class LoginStatus;
 class LowPowerModeNotifier;
 class MediaCanStartListener;
@@ -161,6 +175,7 @@ class PaymentCoordinator;
 class PerformanceLogging;
 class PerformanceLoggingClient;
 class PerformanceMonitor;
+class PhoneNumberPossessionCoordinator;
 class PluginData;
 class PluginInfoProvider;
 class PointerCaptureController;
@@ -177,6 +192,7 @@ class ScrollLatchingController;
 class ScrollingCoordinator;
 class ServicesOverlayController;
 class ServiceWorkerGlobalScope;
+class ServiceWorkerThread;
 class Settings;
 class SocketProvider;
 class SpeechRecognitionProvider;
@@ -234,10 +250,13 @@ struct ClientOrigin;
 struct CueMatch;
 struct DocumentSyncSerializationData;
 struct FixedContainerEdges;
+struct FrameGeometrySyncData;
+struct FrameViewportInfo;
 struct ResolvedCaptionDisplaySettingsOptions;
 struct SystemPreviewInfo;
 struct TextRecognitionResult;
 struct ViewportArguments;
+struct ViewportScaleLimits;
 struct WindowFeatures;
 
 using PlatformDisplayID = uint32_t;
@@ -254,6 +273,7 @@ enum class DocumentClass : uint16_t;
 enum class EventTrackingRegionsEventType : uint8_t;
 enum class FindOption : uint16_t;
 enum class FilterRenderingMode : uint8_t;
+enum class IPAddressSpace : uint8_t;
 enum class LayoutMilestone : uint16_t;
 enum class LoginStatusAuthenticationType : uint8_t;
 enum class PlatformMediaSessionPlaybackControlsPurpose : uint8_t;
@@ -264,19 +284,23 @@ enum class MediaProducerMutedState : uint8_t;
 enum class RouteSharingPolicy : uint8_t;
 enum class ShouldRelaxThirdPartyCookieBlocking : bool;
 enum class ShouldTreatAsContinuingLoad : uint8_t;
+enum class UseDarkAppearance : bool;
+enum class UseElevatedUserInterfaceLevel : bool;
 enum class VisibilityState : bool;
 
 #if ENABLE(DOM_AUDIO_SESSION)
 enum class DOMAudioSessionType : uint8_t;
+enum class DOMAudioSessionState : uint8_t;
 #endif
 
 using MediaProducerMediaStateFlags = OptionSet<MediaProducerMediaState>;
 using MediaProducerMutedStateFlags = OptionSet<MediaProducerMutedState>;
 
 enum class EventThrottlingBehavior : bool { Responsive, Unresponsive };
-enum class MainFrameMainResource : bool { No, Yes };
 
 enum class PageIsEditable : bool { No, Yes };
+
+enum class IsRenderingSVGFilter : bool { No, Yes };
 
 enum class CompositingPolicy : bool {
     Normal,
@@ -314,6 +338,7 @@ enum class RenderingUpdateStep : uint32_t {
     PrepareCanvasesForDisplayOrFlush    = 1 << 21,
     CaretAnimation                      = 1 << 22,
     FocusFixup                          = 1 << 23,
+    SyncLocalFrameInfoToRemote          = 1 << 24,
     UpdateValidationMessagePositions    = 1 << 25,
 #if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
     AccessibilityRegionUpdate           = 1 << 26,
@@ -324,6 +349,7 @@ enum class RenderingUpdateStep : uint32_t {
 #if ENABLE(MODEL_ELEMENT_IMMERSIVE)
     Immersive                           = 1 << 30,
 #endif
+    CanvasPaintEvent                    = 1u << 31,
 
 };
 
@@ -362,6 +388,8 @@ constexpr OptionSet<RenderingUpdateStep> updateRenderingSteps = {
     RenderingUpdateStep::UpdateContentRelevancy,
     RenderingUpdateStep::PerformPendingViewTransitions,
     RenderingUpdateStep::AdjustVisibility,
+    RenderingUpdateStep::SyncLocalFrameInfoToRemote,
+    RenderingUpdateStep::CanvasPaintEvent,
 };
 
 constexpr auto perRootFrameRenderingUpdateSteps = OptionSet<RenderingUpdateStep> {
@@ -375,6 +403,13 @@ constexpr auto allRenderingUpdateSteps = updateRenderingSteps | perRootFrameRend
 
 using WeakElementEdges = RectEdges<WeakPtr<Element, WeakPtrImplWithEventTargetData>>;
 
+// indexInFrame is relative to the frame's own matches: going forward, the index of the first match
+// after the selection; going backwards, the index of the last match before it (-1 if none).
+struct FindSelectionInFrame {
+    FrameIdentifier frame;
+    int32_t indexInFrame;
+};
+
 class Page : public RefCountedAndCanMakeWeakPtr<Page>, public Supplementable<Page> {
     WTF_MAKE_TZONE_ALLOCATED_EXPORT(Page, WEBCORE_EXPORT);
     WTF_MAKE_NONCOPYABLE(Page);
@@ -386,16 +421,15 @@ public:
 
     static void updateControlTintsForAllPages();
     WEBCORE_EXPORT static void updateStyleForAllPagesAfterGlobalChangeInEnvironment();
+    WEBCORE_EXPORT static void invalidateAllFontCaches();
     WEBCORE_EXPORT static void clearPreviousItemFromAllPages(BackForwardFrameItemIdentifier);
 
-    WEBCORE_EXPORT void setupForRemoteWorker(const URL& scriptURL, const SecurityOriginData& topOrigin, const String& referrerPolicy, OptionSet<AdvancedPrivacyProtections>);
+    WEBCORE_EXPORT void setupForRemoteWorker(const URL& scriptURL, const SecurityOriginData& topOrigin, const String& referrerPolicy, IPAddressSpace, OptionSet<AdvancedPrivacyProtections>, std::optional<bool> globalPrivacyControlEnabled);
 
     WEBCORE_EXPORT void updateStyleAfterChangeInEnvironment();
 
     // Utility pages (e.g. SVG image pages) don't have an identifier currently.
     std::optional<PageIdentifier> identifier() const { return m_identifier; }
-
-    std::optional<BrowsingContextGroupIdentifier> browsingContextGroupIdentifier() const { return m_browsingContextGroupIdentifier; }
 
     void willEnterBackForwardCache();
 
@@ -403,8 +437,9 @@ public:
     WEBCORE_EXPORT void destroyRenderTrees();
 
     WEBCORE_EXPORT void setNeedsRecalcStyleInAllFrames();
+    void updateRenderViewStateInAllFrames();
 
-    WEBCORE_EXPORT OptionSet<DisabledAdaptations> disabledAdaptations() const;
+    NODELETE WEBCORE_EXPORT OptionSet<DisabledAdaptations> disabledAdaptations() const;
     WEBCORE_EXPORT ViewportArguments viewportArguments() const;
 
     WEBCORE_EXPORT void reloadExecutionContextsForOrigin(const ClientOrigin&, std::optional<FrameIdentifier> triggeringFrame) const;
@@ -416,37 +451,51 @@ public:
     WEBCORE_EXPORT PluginData& pluginData();
     void clearPluginData();
 
-    OpportunisticTaskScheduler& opportunisticTaskScheduler() const { return m_opportunisticTaskScheduler.get(); }
+    OpportunisticTaskScheduler& opportunisticTaskScheduler() const LIFETIME_BOUND { return m_opportunisticTaskScheduler.get(); }
 
     WEBCORE_EXPORT void setCanStartMedia(bool);
     bool canStartMedia() const { return m_canStartMedia; }
 
-    EditorClient& editorClient() { return m_editorClient.get(); }
+    EditorClient& editorClient() LIFETIME_BOUND { return m_editorClient.get(); }
 
-    WEBCORE_EXPORT LocalFrame* NODELETE localMainFrame() const;
+    NODELETE WEBCORE_EXPORT LocalFrame* localMainFrame() const;
     WEBCORE_EXPORT bool hasAnyLocalFrame() const;
-    WEBCORE_EXPORT Document* localTopDocument() const;
+    NODELETE WEBCORE_EXPORT Document* localTopDocument() const;
 
-    Frame& mainFrame() const { return m_mainFrame.get(); }
+    // localMainFrame() normally; under Site Isolation the main frame can be remote in this process,
+    // so falls back to the local root frame. Document overlays and their geometry are relative to it.
+    NODELETE WEBCORE_EXPORT LocalFrame* localMainOrRootFrame() const;
+
+    Frame& mainFrame() const LIFETIME_BOUND { return m_mainFrame.get(); }
     WEBCORE_EXPORT void setMainFrame(Ref<Frame>&&);
-    WEBCORE_EXPORT const URL& NODELETE mainFrameURL() const LIFETIME_BOUND;
+    NODELETE WEBCORE_EXPORT const URL& mainFrameURL() const LIFETIME_BOUND;
+
+    WEBCORE_EXPORT void didObserveFirstPartyUserGesture();
     SecurityOrigin& mainFrameOrigin() const;
     WEBCORE_EXPORT RefPtr<Frame> findFrameByPath(const Vector<uint64_t>& path) const;
 
     WEBCORE_EXPORT void setMainFrameURLAndOrigin(const URL&, RefPtr<SecurityOrigin>&&);
+    void topDocumentURLDidChange();
 #if ENABLE(DOM_AUDIO_SESSION)
     void setAudioSessionType(DOMAudioSessionType);
-    DOMAudioSessionType NODELETE audioSessionType() const;
+    NODELETE DOMAudioSessionType audioSessionType() const;
+    void setAudioSessionState(DOMAudioSessionState);
+    NODELETE DOMAudioSessionState audioSessionState() const;
 #endif
     void setUserDidInteractWithPage(bool);
-    bool NODELETE userDidInteractWithPage() const;
-    void NODELETE setUserDidInteractWithPageExcludingForcedUserGestures(bool didInteract) { m_userHasInteractedSinceLastPageLoadExcludingForcedUserGestures = didInteract; }
+    NODELETE bool userDidInteractWithPage() const;
+    void setTopDocumentHasHadUserInteraction(bool);
+    NODELETE bool topDocumentHasHadUserInteraction() const;
+    NODELETE void setUserDidInteractWithPageExcludingForcedUserGestures(bool didInteract) { m_userHasInteractedSinceLastPageLoadExcludingForcedUserGestures = didInteract; }
     void setAutofocusProcessed();
-    bool NODELETE autofocusProcessed() const;
-    bool NODELETE topDocumentHasDocumentClass(DocumentClass) const;
+    NODELETE bool autofocusProcessed() const;
+    NODELETE bool topDocumentHasDocumentClass(DocumentClass) const;
 
-    bool NODELETE hasInjectedUserScript();
+    NODELETE bool hasInjectedUserScript();
     WEBCORE_EXPORT void setHasInjectedUserScript();
+
+    void setTopDocumentLastNavigationWasAppInitiated(bool);
+    NODELETE WEBCORE_EXPORT bool topDocumentLastNavigationWasAppInitiated() const;
 
     WEBCORE_EXPORT void updateTopDocumentSyncData(const DocumentSyncSerializationData&);
     WEBCORE_EXPORT void updateTopDocumentSyncData(Ref<DocumentSyncData>&&);
@@ -454,33 +503,39 @@ public:
     WEBCORE_EXPORT void setMainFrameURLFragment(String&&);
     String mainFrameURLFragment() const { return m_mainFrameURLFragment; }
 
-    bool NODELETE openedByDOM() const;
-    WEBCORE_EXPORT void NODELETE setOpenedByDOM();
+    NODELETE bool openedByDOM() const;
+    NODELETE WEBCORE_EXPORT void setOpenedByDOM();
 
     bool openedByDOMWithOpener() const { return m_openedByDOMWithOpener; }
     void setOpenedByDOMWithOpener(bool value) { m_openedByDOMWithOpener = value; }
 
+    // https://wicg.github.io/document-picture-in-picture/#is-document-picture-in-picture
+#if ENABLE(DOCUMENT_PIP)
+    bool isDocumentPictureInPicture() const { return m_isDocumentPictureInPicture; }
+    void setIsDocumentPictureInPicture(bool value) { m_isDocumentPictureInPicture = value; }
+#endif
+
     const RegistrableDomain& openedByScriptDomain() const LIFETIME_BOUND { return m_openedByScriptDomain; }
     void setOpenedByScriptDomain(RegistrableDomain&& domain) { m_openedByScriptDomain = WTF::move(domain); }
 
-    WEBCORE_EXPORT void goToItem(LocalFrame& rootFrame, HistoryItem&, FrameLoadType, ShouldTreatAsContinuingLoad, ShouldRestoreFromBackForwardCache = ShouldRestoreFromBackForwardCache::Unspecified);
+    WEBCORE_EXPORT void goToItem(LocalFrame& rootFrame, HistoryItem&, FrameLoadType, ShouldTreatAsContinuingLoad, ShouldRestoreFromBackForwardCache = ShouldRestoreFromBackForwardCache::Unspecified, CompletionHandler<void()>&& = [] { });
     void goToItemForNavigationAPI(LocalFrame& rootFrame, HistoryItem&, FrameLoadType, LocalFrame& triggeringFrame, NavigationAPIMethodTracker*);
 
     WEBCORE_EXPORT void setGroupName(const String&);
-    WEBCORE_EXPORT const String& NODELETE groupName() const LIFETIME_BOUND;
+    NODELETE WEBCORE_EXPORT const String& groupName() const LIFETIME_BOUND;
 
     WEBCORE_EXPORT PageGroup& group();
 
-    BroadcastChannelRegistry& broadcastChannelRegistry() { return m_broadcastChannelRegistry; }
+    BroadcastChannelRegistry& broadcastChannelRegistry() LIFETIME_BOUND { return m_broadcastChannelRegistry; }
     WEBCORE_EXPORT void setBroadcastChannelRegistry(Ref<BroadcastChannelRegistry>&&); // Only used by WebKitLegacy.
 
     WEBCORE_EXPORT static void forEachPage(NOESCAPE const Function<void(Page&)>&);
-    WEBCORE_EXPORT static unsigned NODELETE nonUtilityPageCount();
+    NODELETE WEBCORE_EXPORT static unsigned nonUtilityPageCount();
     static Page* fromPageIdentifier(PageIdentifier);
 
-    unsigned NODELETE subframeCount() const;
+    NODELETE unsigned subframeCount() const;
 
-    void NODELETE setCurrentKeyboardScrollingAnimator(KeyboardScrollingAnimator*);
+    NODELETE void setCurrentKeyboardScrollingAnimator(KeyboardScrollingAnimator*);
     KeyboardScrollingAnimator* currentKeyboardScrollingAnimator() const; // Deinfed in PageInlines.h
 
     bool shouldApplyScreenFingerprintingProtections(Document&) const;
@@ -499,18 +554,18 @@ public:
     DragController& dragController() LIFETIME_BOUND { return m_dragController.get(); }
     const DragController& dragController() const LIFETIME_BOUND { return m_dragController.get(); }
 #endif
-    FocusController& focusController() const { return m_focusController; }
+    FocusController& focusController() const LIFETIME_BOUND { return m_focusController; }
 #if ENABLE(CONTEXT_MENUS)
     ContextMenuController& contextMenuController() LIFETIME_BOUND { return m_contextMenuController.get(); }
     const ContextMenuController& contextMenuController() const LIFETIME_BOUND { return m_contextMenuController.get(); }
 #endif
-    PageInspectorController& inspectorController() { return m_inspectorController.get(); }
+    PageInspectorController& inspectorController() LIFETIME_BOUND { return m_inspectorController.get(); }
     PointerCaptureController& pointerCaptureController() LIFETIME_BOUND { return m_pointerCaptureController.get(); }
 #if ENABLE(POINTER_LOCK)
     PointerLockController& pointerLockController() LIFETIME_BOUND { return m_pointerLockController.get(); }
 #endif
     WebRTCProvider& webRTCProvider() LIFETIME_BOUND { return m_webRTCProvider.get(); }
-    RTCController& rtcController() { return m_rtcController.get(); }
+    RTCController& rtcController() LIFETIME_BOUND { return m_rtcController.get(); }
     WEBCORE_EXPORT void disableICECandidateFiltering();
     WEBCORE_EXPORT void enableICECandidateFiltering();
     bool shouldEnableICECandidateFilteringByDefault() const { return m_shouldEnableICECandidateFilteringByDefault; }
@@ -534,23 +589,24 @@ public:
     WEBCORE_EXPORT Ref<DOMRectList> passiveTouchEventListenerRectsForTesting();
 
     WEBCORE_EXPORT void setConsoleMessageListenerForTesting(RefPtr<StringCallback>&&);
-    WEBCORE_EXPORT RefPtr<StringCallback> NODELETE consoleMessageListenerForTesting() const;
+    NODELETE WEBCORE_EXPORT RefPtr<StringCallback> consoleMessageListenerForTesting() const;
 
     WEBCORE_EXPORT void settingsDidChange();
 
-    Settings& settings() const { return *m_settings; }
+    Settings& settings() const LIFETIME_BOUND { return *m_settings; }
 
-    ProgressTracker& progress() { return m_progress.get(); }
-    const ProgressTracker& progress() const { return m_progress.get(); }
+    ProgressTracker& progress() LIFETIME_BOUND { return m_progress.get(); }
+    const ProgressTracker& progress() const LIFETIME_BOUND { return m_progress.get(); }
 
     WEBCORE_EXPORT void applyWindowFeatures(const WindowFeatures&);
 
     void progressEstimateChanged(LocalFrame&) const;
     void progressFinished(LocalFrame&) const;
-    BackForwardController& backForward() { return m_backForwardController.get(); }
-    ElementTargetingController& elementTargetingController() { return m_elementTargetingController.get(); }
+    BackForwardController& backForward() LIFETIME_BOUND { return m_backForwardController.get(); }
+    ElementTargetingController& elementTargetingController() LIFETIME_BOUND { return m_elementTargetingController.get(); }
 
     Seconds domTimerAlignmentInterval() const { return m_domTimerAlignmentInterval; }
+    Seconds domTimerAlignmentIntervalIncreaseLimit() const { return m_domTimerAlignmentIntervalIncreaseLimit; }
 
     void setTabKeyCyclesThroughElements(bool b) { m_tabKeyCyclesThroughElements = b; }
     bool tabKeyCyclesThroughElements() const { return m_tabKeyCyclesThroughElements; }
@@ -575,9 +631,6 @@ public:
     WEBCORE_EXPORT void unmarkAllTextMatches();
     WEBCORE_EXPORT void removeAllActiveTextMatches();
 
-    WEBCORE_EXPORT void dispatchBeforePrintEvent();
-    WEBCORE_EXPORT void dispatchAfterPrintEvent();
-
     // Find all the ranges for the matching text.
     // Upon return, indexForSelection will be one of the following:
     // 0 if there is no user selection
@@ -586,11 +639,13 @@ public:
     struct MatchingRanges {
         Vector<SimpleRange> ranges;
         std::optional<uint32_t> indexForSelection;
+        std::optional<FindSelectionInFrame> selectionInFrame;
     };
     WEBCORE_EXPORT MatchingRanges findTextMatches(const String&, FindOptions, unsigned maxCount, bool markMatches = true);
 
 #if ENABLE(VIDEO)
     WEBCORE_EXPORT Vector<CueMatch> findCueMatches(const String&, FindOptions);
+    WEBCORE_EXPORT void clearFindCaptionTracks();
 #endif
 
 #if PLATFORM(COCOA)
@@ -599,24 +654,26 @@ public:
     WEBCORE_EXPORT void removeSchedulePair(Ref<WTF::SchedulePair>&&);
     WTF::SchedulePairHashSet* scheduledRunLoopPairs() LIFETIME_BOUND { return m_scheduledRunLoopPairs.get(); }
 
-    std::unique_ptr<WTF::SchedulePairHashSet> m_scheduledRunLoopPairs;
+    const std::unique_ptr<WTF::SchedulePairHashSet> m_scheduledRunLoopPairs;
 #endif
 
-    WEBCORE_EXPORT const VisibleSelection& selection() const LIFETIME_BOUND;
+    NODELETE WEBCORE_EXPORT const VisibleSelection& selection() const LIFETIME_BOUND;
 
     WEBCORE_EXPORT void setDefersLoading(bool);
     bool defersLoading() const { return m_defersLoading; }
 
     WEBCORE_EXPORT void clearUndoRedoOperations();
 
-    WEBCORE_EXPORT bool NODELETE inLowQualityImageInterpolationMode() const;
-    WEBCORE_EXPORT void NODELETE setInLowQualityImageInterpolationMode(bool = true);
+    NODELETE WEBCORE_EXPORT bool inLowQualityImageInterpolationMode() const;
+    NODELETE WEBCORE_EXPORT void setInLowQualityImageInterpolationMode(bool = true);
 
     float mediaVolume() const { return m_mediaVolume; }
     WEBCORE_EXPORT void setMediaVolume(float);
 
     WEBCORE_EXPORT void setPageScaleFactor(float scale, const IntPoint& origin, bool inStableState = true);
     float pageScaleFactor() const { return m_pageScaleFactor; }
+    // Follows pageScaleFactor() only in stable state.
+    float pageScaleFactorViewsWereSizedFor() const { return m_pageScaleFactorViewsWereSizedFor; }
 
     UserInterfaceLayoutDirection userInterfaceLayoutDirection() const { return m_userInterfaceLayoutDirection; }
     WEBCORE_EXPORT void setUserInterfaceLayoutDirection(UserInterfaceLayoutDirection);
@@ -630,7 +687,7 @@ public:
     void willChangeLocationInCompletelyLoadedSubframe();
 
     bool delegatesScaling() const { return m_delegatesScaling; }
-    WEBCORE_EXPORT void NODELETE setDelegatesScaling(bool);
+    WEBCORE_EXPORT void setDelegatesScaling(bool);
 
     // The view scale factor is multiplied into the page scale factor by all
     // callers of setPageScaleFactor.
@@ -640,11 +697,17 @@ public:
     WEBCORE_EXPORT void setZoomedOutPageScaleFactor(float);
     float zoomedOutPageScaleFactor() const { return m_zoomedOutPageScaleFactor; }
 
-    float NODELETE deviceScaleFactor() const { return m_deviceScaleFactor; }
+    NODELETE float deviceScaleFactor() const { return m_deviceScaleFactor; }
     WEBCORE_EXPORT void setDeviceScaleFactor(float);
 
     float initialScaleIgnoringContentSize() const { return m_initialScaleIgnoringContentSize; }
-    WEBCORE_EXPORT void NODELETE setInitialScaleIgnoringContentSize(float);
+    WEBCORE_EXPORT void setInitialScaleIgnoringContentSize(float);
+    WEBCORE_EXPORT bool shouldRecomputeIdempotentTextAutosizing(float previousInitialScaleIgnoringContentSize) const;
+
+#if ENABLE(META_VIEWPORT)
+    NODELETE WEBCORE_EXPORT std::optional<ViewportScaleLimits> viewportScaleLimits() const;
+    WEBCORE_EXPORT void setViewportScaleLimits(const ViewportScaleLimits&);
+#endif
 
     WEBCORE_EXPORT void screenPropertiesDidChange(bool affectsStyle = true);
     void windowScreenDidChange(PlatformDisplayID, std::optional<FramesPerSecond> nominalFramesPerSecond);
@@ -660,13 +723,19 @@ public:
     };
     static constexpr OptionSet<PreferredRenderingUpdateOption> allPreferredRenderingUpdateOptions = { PreferredRenderingUpdateOption::IncludeThrottlingReasons, PreferredRenderingUpdateOption::IncludeAnimationsFrameRate };
     WEBCORE_EXPORT std::optional<FramesPerSecond> preferredRenderingUpdateFramesPerSecond(OptionSet<PreferredRenderingUpdateOption> = allPreferredRenderingUpdateOptions) const;
-    WEBCORE_EXPORT Seconds preferredRenderingUpdateInterval() const;
+    NODELETE WEBCORE_EXPORT Seconds preferredRenderingUpdateInterval() const;
+
+    void addGPUCanvasRequestingRenderingUpdatePacing(CanvasRenderingContext&);
+    void removeGPUCanvasRequestingRenderingUpdatePacing(CanvasRenderingContext&);
 
     const FloatBoxExtent& contentInsets() const LIFETIME_BOUND { return m_contentInsets; }
     void setContentInsets(const FloatBoxExtent& insets) { m_contentInsets = insets; }
 
     const FloatBoxExtent& unobscuredSafeAreaInsets() const LIFETIME_BOUND { return m_unobscuredSafeAreaInsets; }
     WEBCORE_EXPORT void setUnobscuredSafeAreaInsets(const FloatBoxExtent&);
+
+    const ViewportSegments& viewportSegments() const LIFETIME_BOUND { return m_viewportSegments; }
+    WEBCORE_EXPORT void setViewportSegments(const ViewportSegments&);
 
 #if PLATFORM(IOS_FAMILY)
     bool enclosedInScrollableAncestorView() const { return m_enclosedInScrollableAncestorView; }
@@ -688,17 +757,15 @@ public:
 
     WEBCORE_EXPORT bool useDarkAppearance() const;
     bool useElevatedUserInterfaceLevel() const { return m_useElevatedUserInterfaceLevel; }
-    WEBCORE_EXPORT void setUseColorAppearance(bool useDarkAppearance, bool useElevatedUserInterfaceLevel);
+    WEBCORE_EXPORT void setUseColorAppearance(UseDarkAppearance, UseElevatedUserInterfaceLevel);
     bool defaultUseDarkAppearance() const { return m_useDarkAppearance; }
     void setUseDarkAppearanceOverride(std::optional<bool>);
 
-#if ENABLE(TEXT_AUTOSIZING)
     float textAutosizingWidth() const { return m_textAutosizingWidth; }
     void setTextAutosizingWidth(float textAutosizingWidth) { m_textAutosizingWidth = textAutosizingWidth; }
     WEBCORE_EXPORT void recomputeTextAutoSizingInAllFrames();
-#endif
 
-    OptionSet<FilterRenderingMode> preferredFilterRenderingModes(const GraphicsContext&) const;
+    OptionSet<FilterRenderingMode> preferredFilterRenderingModes(const GraphicsContext&, IsRenderingSVGFilter) const;
 
     const FloatBoxExtent& fullscreenInsets() const LIFETIME_BOUND { return m_fullscreenInsets; }
     WEBCORE_EXPORT void setFullscreenInsets(const FloatBoxExtent&);
@@ -706,16 +773,20 @@ public:
     const Seconds fullscreenAutoHideDuration() const { return m_fullscreenAutoHideDuration; }
     WEBCORE_EXPORT void setFullscreenAutoHideDuration(Seconds);
 
-    Document* outermostFullscreenDocument() const;
+    RefPtr<Document> outermostFullscreenDocument() const;
 
     bool shouldSuppressScrollbarAnimations() const { return m_suppressScrollbarAnimations; }
     WEBCORE_EXPORT void setShouldSuppressScrollbarAnimations(bool suppressAnimations);
     void lockAllOverlayScrollbarsToHidden(bool lockOverlayScrollbars);
 
+    std::optional<ScrollbarStyle> scrollbarStyleOverride() const { return m_scrollbarStyleOverride; }
+    WEBCORE_EXPORT void setScrollbarStyleOverride(std::optional<ScrollbarStyle>);
+    ScrollbarStyle scrollbarStyle() const;
+
     WEBCORE_EXPORT void setVerticalScrollElasticity(ScrollElasticity);
     ScrollElasticity verticalScrollElasticity() const { return static_cast<ScrollElasticity>(m_verticalScrollElasticity); }
 
-    WEBCORE_EXPORT void setHorizontalScrollElasticity(ScrollElasticity);
+    NODELETE WEBCORE_EXPORT void setHorizontalScrollElasticity(ScrollElasticity);
     ScrollElasticity horizontalScrollElasticity() const { return static_cast<ScrollElasticity>(m_horizontalScrollElasticity); }
 
     WEBCORE_EXPORT void accessibilitySettingsDidChange();
@@ -735,7 +806,7 @@ public:
     WEBCORE_EXPORT unsigned pageCount() const;
     WEBCORE_EXPORT unsigned pageCountAssumingLayoutIsUpToDate() const;
 
-    WEBCORE_EXPORT DiagnosticLoggingClient& diagnosticLoggingClient() const;
+    NODELETE WEBCORE_EXPORT DiagnosticLoggingClient& diagnosticLoggingClient() const;
 
     WEBCORE_EXPORT void logMediaDiagnosticMessage(const RefPtr<FormData>&) const;
 
@@ -752,8 +823,14 @@ public:
 
 #if ENABLE(IMAGE_ANALYSIS)
     WEBCORE_EXPORT ImageAnalysisQueue& imageAnalysisQueue();
-    ImageAnalysisQueue* imageAnalysisQueueIfExists() { return m_imageAnalysisQueue.get(); }
+    ImageAnalysisQueue* imageAnalysisQueueIfExists() LIFETIME_BOUND { return m_imageAnalysisQueue.get(); }
 #endif
+
+    // Non-empty while the user agent is presenting this page as a machine translation (e.g. a
+    // built-in "Translate this page" feature).
+    const String& displayedTranslationLocaleIdentifier() const LIFETIME_BOUND { return m_displayedTranslationLocaleIdentifier; }
+    bool isPresentingMachineTranslation() const { return !m_displayedTranslationLocaleIdentifier.isEmpty(); }
+    WEBCORE_EXPORT void setDisplayedTranslationLocaleIdentifier(String&&);
 
 #if ENABLE(WHEEL_EVENT_LATCHING)
     ScrollLatchingController& scrollLatchingController() LIFETIME_BOUND;
@@ -761,7 +838,7 @@ public:
 #endif // ENABLE(WHEEL_EVENT_LATCHING)
 
 #if ENABLE(APPLE_PAY)
-    PaymentCoordinator& paymentCoordinator() const { return *m_paymentCoordinator; }
+    PaymentCoordinator& paymentCoordinator() const LIFETIME_BOUND { return *m_paymentCoordinator; }
     WEBCORE_EXPORT void setPaymentCoordinator(Ref<PaymentCoordinator>&&);
 #endif
 
@@ -777,7 +854,10 @@ public:
 
 #if ENABLE(WEB_AUTHN)
     AuthenticatorCoordinator& authenticatorCoordinator() LIFETIME_BOUND { return m_authenticatorCoordinator.get(); }
-    CredentialRequestCoordinator& credentialRequestCoordinator() { return m_credentialRequestCoordinator.get(); }
+    CredentialRequestCoordinator& credentialRequestCoordinator() LIFETIME_BOUND { return m_credentialRequestCoordinator.get(); }
+#if ENABLE(PHONE_NUMBER_POSSESSION)
+    PhoneNumberPossessionCoordinator& phoneNumberPossessionCoordinator() LIFETIME_BOUND { return m_phoneNumberPossessionCoordinator.get(); }
+#endif
 #endif
 
 #if ENABLE(APPLICATION_MANIFEST)
@@ -785,7 +865,7 @@ public:
 #endif
 
 #if ENABLE(MEDIA_SESSION_COORDINATOR)
-    MediaSessionCoordinatorPrivate* mediaSessionCoordinator() { return m_mediaSessionCoordinator.get(); }
+    MediaSessionCoordinatorPrivate* mediaSessionCoordinator() LIFETIME_BOUND { return m_mediaSessionCoordinator.get(); }
     WEBCORE_EXPORT void setMediaSessionCoordinator(Ref<MediaSessionCoordinatorPrivate>&&);
     WEBCORE_EXPORT void invalidateMediaSessionCoordinator();
 #endif
@@ -793,18 +873,19 @@ public:
     bool isServiceWorkerPage() const { return m_isServiceWorkerPage; }
     void markAsServiceWorkerPage() { m_isServiceWorkerPage = true; }
 
-    WEBCORE_EXPORT static Page* serviceWorkerPage(ScriptExecutionContextIdentifier);
+    NODELETE WEBCORE_EXPORT static Page* serviceWorkerPage(ScriptExecutionContextIdentifier);
 
     // Service worker pages have an associated ServiceWorkerGlobalScope on the main thread.
-    void setServiceWorkerGlobalScope(ServiceWorkerGlobalScope&);
+    NODELETE void setServiceWorkerGlobalScope(ServiceWorkerGlobalScope&);
     WEBCORE_EXPORT JSC::JSGlobalObject* serviceWorkerGlobalObject(DOMWrapperWorld&);
+    WEBCORE_EXPORT RefPtr<ServiceWorkerThread> serviceWorkerThread() const;
 
     // Notifications when the Page starts and stops being presented via a native window.
     WEBCORE_EXPORT void setActivityState(OptionSet<ActivityState>);
     OptionSet<ActivityState> activityState() const { return m_activityState; }
 
-    bool NODELETE isWindowActive() const;
-    WEBCORE_EXPORT bool NODELETE isVisibleAndActive() const;
+    NODELETE bool isWindowActive() const;
+    NODELETE WEBCORE_EXPORT bool isVisibleAndActive() const;
     WEBCORE_EXPORT void setIsVisible(bool);
     WEBCORE_EXPORT void setIsPrerender();
     bool isVisible() const { return m_activityState.contains(ActivityState::IsVisible); }
@@ -814,7 +895,7 @@ public:
     bool isInWindow() const { return m_activityState.contains(ActivityState::IsInWindow); }
 
     void setIsClosing();
-    bool NODELETE isClosing() const;
+    NODELETE bool isClosing() const;
 
     void setIsRestoringCachedPage(bool value) { m_isRestoringCachedPage = value; }
     bool isRestoringCachedPage() const { return m_isRestoringCachedPage; }
@@ -829,6 +910,7 @@ public:
     // Called when the rendering update steps are complete, but before painting.
     WEBCORE_EXPORT void finalizeRenderingUpdate(OptionSet<FinalizeRenderingUpdateFlags>);
     WEBCORE_EXPORT void finalizeRenderingUpdateForRootFrame(LocalFrame&, OptionSet<FinalizeRenderingUpdateFlags>);
+    WEBCORE_EXPORT void serviceCanvasPaintEvents();
 
     // Called before and after the "display" steps of the rendering update: painting, and when we push
     // layers to the platform compositor (including async painting).
@@ -846,23 +928,25 @@ public:
     // Trigger a rendering update in the current runloop. Only used for testing.
     void triggerRenderingUpdateForTesting();
 
-    WEBCORE_EXPORT void NODELETE startTrackingRenderingUpdates();
-    WEBCORE_EXPORT unsigned NODELETE renderingUpdateCount() const;
+    NODELETE WEBCORE_EXPORT void startTrackingRenderingUpdates();
+    NODELETE WEBCORE_EXPORT unsigned renderingUpdateCount() const;
 
     WEBCORE_EXPORT void suspendScriptedAnimations();
     WEBCORE_EXPORT void resumeScriptedAnimations();
     bool scriptedAnimationsSuspended() const { return m_scriptedAnimationsSuspended; }
 
-#if ENABLE(ACCESSIBILITY_ANIMATION_CONTROL)
+    bool systemImageAnimationEnabled() const { return m_systemImageAnimationEnabled; }
+    void setSystemImageAnimationEnabled(bool enabled) { m_systemImageAnimationEnabled = enabled; }
+
     void updatePlayStateForAllAnimations();
     WEBCORE_EXPORT void setImageAnimationEnabled(bool);
     void addIndividuallyPlayingAnimationElement(HTMLImageElement&);
     void removeIndividuallyPlayingAnimationElement(HTMLImageElement&);
-#endif
-    bool imageAnimationEnabled() const { return m_imageAnimationEnabled; }
+    NODELETE WEBCORE_EXPORT bool imageAnimationEnabled() const;
+    ImageAnimationTimeline& imageAnimationTimeline() const LIFETIME_BOUND { return m_imageAnimationTimeline; }
 
 #if ENABLE(ACCESSIBILITY_VIDEO_AUTOPLAY_CONTROL)
-    WEBCORE_EXPORT void NODELETE setVideoAutoplayPreviewsEnabled(bool);
+    NODELETE WEBCORE_EXPORT void setVideoAutoplayPreviewsEnabled(bool);
     bool videoAutoplayPreviewsEnabled() const { return m_videoAutoplayPreviewsEnabled; }
 #endif
 
@@ -890,8 +974,8 @@ public:
 
     void invalidateInjectedStyleSheetCacheInAllFrames();
 
-    bool NODELETE hasCustomHTMLTokenizerTimeDelay() const;
-    double NODELETE customHTMLTokenizerTimeDelay() const;
+    NODELETE bool hasCustomHTMLTokenizerTimeDelay() const;
+    NODELETE double customHTMLTokenizerTimeDelay() const;
 
     WEBCORE_EXPORT void setCORSDisablingPatterns(Vector<UserContentURLPattern>&&);
     const Vector<UserContentURLPattern>& corsDisablingPatterns() const LIFETIME_BOUND { return m_corsDisablingPatterns; }
@@ -913,14 +997,14 @@ public:
     WEBCORE_EXPORT void setEditable(bool);
     bool isEditable() const { return m_isEditable; }
 
-    WEBCORE_EXPORT VisibilityState NODELETE visibilityState() const;
+    NODELETE WEBCORE_EXPORT VisibilityState visibilityState() const;
     WEBCORE_EXPORT void resumeAnimatingImages();
 
     void didFinishLoadingImageForElement(HTMLImageElement&);
     void didFinishLoadingImageForSVGImage(SVGImageElement&);
 
-    WEBCORE_EXPORT void NODELETE addLayoutMilestones(OptionSet<LayoutMilestone>);
-    WEBCORE_EXPORT void NODELETE removeLayoutMilestones(OptionSet<LayoutMilestone>);
+    NODELETE WEBCORE_EXPORT void addLayoutMilestones(OptionSet<LayoutMilestone>);
+    NODELETE WEBCORE_EXPORT void removeLayoutMilestones(OptionSet<LayoutMilestone>);
     OptionSet<LayoutMilestone> requestedLayoutMilestones() const { return m_requestedLayoutMilestones; }
 
     WEBCORE_EXPORT void setHeaderHeight(int);
@@ -931,21 +1015,26 @@ public:
 
     WEBCORE_EXPORT Color themeColor() const;
     WEBCORE_EXPORT Color pageExtendedBackgroundColor() const;
-    WEBCORE_EXPORT Color NODELETE sampledPageTopColor() const;
+    WEBCORE_EXPORT Color sampledPageTopColor() const;
 
     WEBCORE_EXPORT void updateFixedContainerEdges(EnumSet<BoxSide>);
+    WEBCORE_EXPORT bool canSampleTopFixedContainerEdge() const;
     const FixedContainerEdges& fixedContainerEdges() const LIFETIME_BOUND { return m_fixedContainerEdgesAndElements.first; }
-    Element* NODELETE lastFixedContainer(BoxSide) const;
+    NODELETE Element* lastFixedContainer(BoxSide) const;
+
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    void invalidateColorsSampledFromPaintedContent();
+#endif
 
 #if HAVE(APP_ACCENT_COLORS) && PLATFORM(MAC)
-    WEBCORE_EXPORT void NODELETE setAppUsesCustomAccentColor(bool);
-    WEBCORE_EXPORT bool NODELETE appUsesCustomAccentColor() const;
+    NODELETE WEBCORE_EXPORT void setAppUsesCustomAccentColor(bool);
+    NODELETE WEBCORE_EXPORT bool appUsesCustomAccentColor() const;
 #endif
 
     Color underPageBackgroundColorOverride() const { return m_underPageBackgroundColorOverride; }
     WEBCORE_EXPORT void setUnderPageBackgroundColorOverride(Color&&);
 
-    bool NODELETE isCountingRelevantRepaintedObjects() const;
+    NODELETE bool isCountingRelevantRepaintedObjects() const;
     void setIsCountingRelevantRepaintedObjects(bool isCounting) { m_isCountingRelevantRepaintedObjects = isCounting; }
     void startCountingRelevantRepaintedObjects();
     void resetRelevantPaintedObjectCounter();
@@ -954,21 +1043,22 @@ public:
 
     WEBCORE_EXPORT void suspendActiveDOMObjectsAndAnimations();
     WEBCORE_EXPORT void resumeActiveDOMObjectsAndAnimations();
+    WEBCORE_EXPORT void completeFramesRestoredWithoutCommit();
 
 #ifndef NDEBUG
     void setIsPainting(bool painting) { m_isPainting = painting; }
     bool isPainting() const { return m_isPainting; }
 #endif
 
-    AlternativeTextClient* alternativeTextClient() const { return m_alternativeTextClient.get(); }
+    AlternativeTextClient* alternativeTextClient() const LIFETIME_BOUND { return m_alternativeTextClient.get(); }
 
     bool hasSeenPlugin(const String& serviceType) const;
-    WEBCORE_EXPORT bool NODELETE hasSeenAnyPlugin() const;
+    NODELETE WEBCORE_EXPORT bool hasSeenAnyPlugin() const;
     void sawPlugin(const String& serviceType);
     void resetSeenPlugins();
 
     bool hasSeenMediaEngine(const String& engineName) const;
-    bool NODELETE hasSeenAnyMediaEngine() const;
+    NODELETE bool hasSeenAnyMediaEngine() const;
     void sawMediaEngine(const String& engineName);
     void resetSeenMediaEngines();
 
@@ -978,39 +1068,39 @@ public:
     void captionPreferencesChanged();
 #endif
 
-    void NODELETE forbidPrompts();
-    void NODELETE allowPrompts();
-    bool NODELETE arePromptsAllowed();
+    NODELETE void forbidPrompts();
+    NODELETE void allowPrompts();
+    NODELETE bool arePromptsAllowed();
 
-    void NODELETE forbidSynchronousLoads();
-    void NODELETE allowSynchronousLoads();
-    bool NODELETE areSynchronousLoadsAllowed();
+    NODELETE void forbidSynchronousLoads();
+    NODELETE void allowSynchronousLoads();
+    NODELETE bool areSynchronousLoadsAllowed();
 
-    void mainFrameLoadStarted(const URL&, FrameLoadType);
+    void mainFrameLoadStarted(FrameLoadType);
 
     void setLastSpatialNavigationCandidateCount(unsigned count) { m_lastSpatialNavigationCandidatesCount = count; }
     unsigned lastSpatialNavigationCandidateCount() const { return m_lastSpatialNavigationCandidatesCount; }
 
-    DatabaseProvider& databaseProvider() { return m_databaseProvider; }
-    CacheStorageProvider& cacheStorageProvider() { return m_cacheStorageProvider; }
-    SocketProvider& socketProvider() { return m_socketProvider; }
-    CookieJar& cookieJar() { return m_cookieJar.get(); }
+    DatabaseProvider& databaseProvider() LIFETIME_BOUND { return m_databaseProvider; }
+    CacheStorageProvider& cacheStorageProvider() LIFETIME_BOUND { return m_cacheStorageProvider; }
+    SocketProvider& socketProvider() LIFETIME_BOUND { return m_socketProvider; }
+    CookieJar& cookieJar() LIFETIME_BOUND { return m_cookieJar.get(); }
 
-    StorageNamespaceProvider& storageNamespaceProvider() { return m_storageNamespaceProvider.get(); }
+    StorageNamespaceProvider& storageNamespaceProvider() LIFETIME_BOUND { return m_storageNamespaceProvider.get(); }
 
-    PluginInfoProvider& NODELETE pluginInfoProvider();
+    NODELETE PluginInfoProvider& pluginInfoProvider();
 
-    UserContentProvider& userContentProviderForFrame() { return m_userContentProvider; }
+    UserContentProvider& userContentProviderForFrame() LIFETIME_BOUND { return m_userContentProvider; }
     WEBCORE_EXPORT void setUserContentProviderForWebKitLegacy(Ref<UserContentProvider>&&);
 
-    ScreenOrientationManager* NODELETE screenOrientationManager() const;
+    NODELETE ScreenOrientationManager* screenOrientationManager() const;
 
-    VisitedLinkStore& NODELETE visitedLinkStore();
+    NODELETE VisitedLinkStore& visitedLinkStore();
     WEBCORE_EXPORT void setVisitedLinkStore(Ref<VisitedLinkStore>&&);
 
     std::optional<uint64_t> noiseInjectionHashSaltForDomain(const RegistrableDomain&);
 
-    WEBCORE_EXPORT PAL::SessionID NODELETE sessionID() const;
+    NODELETE WEBCORE_EXPORT PAL::SessionID sessionID() const;
     WEBCORE_EXPORT void setSessionID(PAL::SessionID);
     bool usesEphemeralSession() const { return m_sessionID.isEphemeral(); }
 
@@ -1023,6 +1113,12 @@ public:
 #if ENABLE(VIDEO)
     void mediaEngineChanged(HTMLMediaElement&);
 #endif
+
+    void noteMediaUserInteractionToCarryForwardAcrossNavigation(const SecurityOriginData&);
+    void clearMediaUserInteractionToCarryForwardAcrossNavigation();
+    void restampMediaUserInteractionToCarryForwardAcrossNavigation();
+    bool canCarryMediaUserInteractionForwardAcrossNavigation(const SecurityOriginData&) const;
+
     WEBCORE_EXPORT void setMuted(MediaProducerMutedStateFlags);
     bool shouldSuppressHDR() const { return m_shouldSuppressHDR; }
     WEBCORE_EXPORT void setShouldSuppressHDR(bool);
@@ -1038,7 +1134,7 @@ public:
     void decrementModelElementCount();
 #endif
 
-    std::optional<MediaSessionGroupIdentifier> NODELETE mediaSessionGroupIdentifier() const;
+    NODELETE std::optional<MediaSessionGroupIdentifier> mediaSessionGroupIdentifier() const;
     WEBCORE_EXPORT bool mediaPlaybackExists();
     WEBCORE_EXPORT bool mediaPlaybackIsPaused();
     WEBCORE_EXPORT void pauseAllMediaPlayback();
@@ -1058,11 +1154,12 @@ public:
 #if ENABLE(WIRELESS_PLAYBACK_TARGET)
     void addPlaybackTargetPickerClient(PlaybackTargetClientContextIdentifier);
     void removePlaybackTargetPickerClient(PlaybackTargetClientContextIdentifier);
-    void showPlaybackTargetPicker(PlaybackTargetClientContextIdentifier, const IntPoint&, bool, RouteSharingPolicy, const String&);
+    void showPlaybackTargetPicker(PlaybackTargetClientContextIdentifier, const IntPoint& positionInMainFrameView, bool, RouteSharingPolicy, const String&);
     void playbackTargetPickerClientStateDidChange(PlaybackTargetClientContextIdentifier, MediaProducerMediaStateFlags);
     WEBCORE_EXPORT void setMockMediaPlaybackTargetPickerEnabled(bool);
     WEBCORE_EXPORT void setMockMediaPlaybackTargetPickerState(const String&, MediaPlaybackTargetMockState);
     WEBCORE_EXPORT void mockMediaPlaybackTargetPickerDismissPopup();
+    WEBCORE_EXPORT void mockMediaPlaybackTargetPickerRect(CompletionHandler<void(FloatRect)>&&);
 
     WEBCORE_EXPORT void setPlaybackTarget(PlaybackTargetClientContextIdentifier, Ref<MediaPlaybackTarget>&&);
     WEBCORE_EXPORT void playbackTargetAvailabilityDidChange(PlaybackTargetClientContextIdentifier, bool);
@@ -1070,10 +1167,10 @@ public:
     WEBCORE_EXPORT void playbackTargetPickerWasDismissed(PlaybackTargetClientContextIdentifier);
 #endif
 
-    WEBCORE_EXPORT RefPtr<WheelEventTestMonitor> NODELETE wheelEventTestMonitor() const;
+    NODELETE WEBCORE_EXPORT RefPtr<WheelEventTestMonitor> wheelEventTestMonitor() const;
     WEBCORE_EXPORT void clearWheelEventTestMonitor();
     WEBCORE_EXPORT void startMonitoringWheelEvents(bool clearLatchingState);
-    WEBCORE_EXPORT bool NODELETE isMonitoringWheelEvents() const;
+    NODELETE WEBCORE_EXPORT bool isMonitoringWheelEvents() const;
 
 #if ENABLE(VIDEO)
     bool allowsMediaDocumentInlinePlayback() const { return m_allowsMediaDocumentInlinePlayback; }
@@ -1084,7 +1181,7 @@ public:
     void setAllowsPlaybackControlsForAutoplayingAudio(bool allowsPlaybackControlsForAutoplayingAudio) { m_allowsPlaybackControlsForAutoplayingAudio = allowsPlaybackControlsForAutoplayingAudio; }
 
     IDBClient::IDBConnectionToServer& idbConnection();
-    WEBCORE_EXPORT IDBClient::IDBConnectionToServer* NODELETE optionalIDBConnection();
+    NODELETE WEBCORE_EXPORT IDBClient::IDBConnectionToServer* optionalIDBConnection();
 
     void setShowAllPlugins(bool showAll) { m_showAllPlugins = showAll; }
     bool showAllPlugins() const;
@@ -1094,11 +1191,19 @@ public:
     bool isControlledByAutomation() const { return m_controlledByAutomation; }
     void setControlledByAutomation(bool controlled) { m_controlledByAutomation = controlled; }
 
-    String NODELETE captionUserPreferencesStyleSheet();
+    NODELETE String captionUserPreferencesStyleSheet();
     void setCaptionUserPreferencesStyleSheet(const String&);
 
-    bool isResourceCachingDisabledByWebInspector() const { return m_resourceCachingDisabledByWebInspector; }
+    // Web Inspector and WebDriver each have a flag, so that they don't undo each other's setting.
+    bool isResourceCachingDisabledByDeveloperTools() const { return m_resourceCachingDisabledByWebInspector || m_resourceCachingDisabledByAutomation; }
     void setResourceCachingDisabledByWebInspector(bool disabled) { m_resourceCachingDisabledByWebInspector = disabled; }
+    void setResourceCachingDisabledByAutomation(bool disabled) { m_resourceCachingDisabledByAutomation = disabled; }
+
+    // The network interception configuration active in this process for this page. Under Site
+    // Isolation the authoritative copy lives in the UI process, which pushes it down to every
+    // process hosting one of the page's frames.
+    const Inspector::NetworkInterception& networkInterception() const LIFETIME_BOUND { return m_networkInterception; }
+    void setNetworkInterception(Inspector::NetworkInterception&& interception) { m_networkInterception = WTF::move(interception); }
 
     std::optional<EventThrottlingBehavior> eventThrottlingBehaviorOverride() const { return m_eventThrottlingBehaviorOverride; }
     void setEventThrottlingBehaviorOverride(std::optional<EventThrottlingBehavior> throttling) { m_eventThrottlingBehaviorOverride = throttling; }
@@ -1107,15 +1212,16 @@ public:
     void setCompositingPolicyOverride(std::optional<CompositingPolicy> policy) { m_compositingPolicyOverride = policy; }
 
 #if ENABLE(SPEECH_SYNTHESIS)
-    SpeechSynthesisClient* speechSynthesisClient() const { return m_speechSynthesisClient.get(); }
+    SpeechSynthesisClient* speechSynthesisClient() const LIFETIME_BOUND { return m_speechSynthesisClient.get(); }
 #endif
 
     WEBCORE_EXPORT SpeechRecognitionConnection& speechRecognitionConnection();
 
-    bool NODELETE isOnlyNonUtilityPage() const;
+    NODELETE bool isOnlyNonUtilityPage() const;
     bool isUtilityPage() const { return m_isUtilityPage; }
 
     WEBCORE_EXPORT bool allowsLoadFromURL(const URL&, MainFrameMainResource) const;
+    const NetworkLoadPolicy& networkLoadPolicy() const LIFETIME_BOUND { return m_networkLoadPolicy; }
     WEBCORE_EXPORT bool hasLocalDataForURL(const URL&);
 
     ShouldRelaxThirdPartyCookieBlocking shouldRelaxThirdPartyCookieBlocking() const { return m_shouldRelaxThirdPartyCookieBlocking; }
@@ -1126,13 +1232,13 @@ public:
     bool canUpdateThrottlingReason(ThrottlingReason reason) const { return !m_throttlingReasonsOverridenForTesting.contains(reason); }
     WEBCORE_EXPORT void setLowPowerModeEnabledOverrideForTesting(std::optional<bool>);
     WEBCORE_EXPORT void setAggressiveThermalMitigationEnabledForTesting(std::optional<bool>);
-    WEBCORE_EXPORT void NODELETE setOutsideViewportThrottlingEnabledForTesting(bool);
+    NODELETE WEBCORE_EXPORT void setOutsideViewportThrottlingEnabledForTesting(bool);
 
     OptionSet<ThrottlingReason> throttlingReasons() const { return m_throttlingReasons; }
 
     WEBCORE_EXPORT void applicationWillResignActive();
-    WEBCORE_EXPORT void NODELETE applicationDidEnterBackground();
-    WEBCORE_EXPORT void NODELETE applicationWillEnterForeground();
+    WEBCORE_EXPORT void applicationDidEnterBackground();
+    WEBCORE_EXPORT void applicationWillEnterForeground();
     WEBCORE_EXPORT void applicationDidBecomeActive();
 
     PerformanceLogging& performanceLogging() const LIFETIME_BOUND { return m_performanceLogging; }
@@ -1152,8 +1258,10 @@ public:
     WEBCORE_EXPORT void setInteractionRegionsEnabled(bool);
 #endif
 
+    WEBCORE_EXPORT void devicePostureTypeChanged();
+
 #if ENABLE(DEVICE_ORIENTATION) && PLATFORM(IOS_FAMILY)
-    DeviceOrientationUpdateProvider* deviceOrientationUpdateProvider() const { return m_deviceOrientationUpdateProvider.get(); }
+    DeviceOrientationUpdateProvider* deviceOrientationUpdateProvider() const LIFETIME_BOUND { return m_deviceOrientationUpdateProvider.get(); }
 #endif
 
 #if ENABLE(DEVICE_ORIENTATION)
@@ -1161,13 +1269,17 @@ public:
     WEBCORE_EXPORT void clearDeviceOrientationAndMotionPermissions();
 #endif
 
+    MonotonicTime lastOrientationChangeTime() const { return m_lastOrientationChangeTime; }
+    WEBCORE_EXPORT void orientationDidChange();
+
     WEBCORE_EXPORT void forEachDocument(NOESCAPE const Function<void(Document&)>&) const;
     bool findMatchingLocalDocument(NOESCAPE const Function<bool(Document&)>&) const;
     void forEachRenderableDocument(NOESCAPE const Function<void(Document&)>&) const;
     void forEachMediaElement(NOESCAPE const Function<void(HTMLMediaElement&)>&);
-    static void forEachDocumentFromMainFrame(const Frame&, NOESCAPE const Function<void(Document&)>&);
     WEBCORE_EXPORT void forEachLocalFrame(NOESCAPE const Function<void(LocalFrame&)>&);
     void forEachWindowEventLoop(NOESCAPE const Function<void(WindowEventLoop&)>&);
+
+    void forEachRootFrameView(NOESCAPE const Function<void(LocalFrameView&)>&);
 
     bool shouldDisableCorsForRequestTo(const URL&) const;
     bool shouldAssumeSameSiteForRequestTo(const URL& url) const { return shouldDisableCorsForRequestTo(url); }
@@ -1187,14 +1299,14 @@ public:
 
     WEBCORE_EXPORT URL applyLinkDecorationFiltering(const URL&, LinkDecorationFilteringTrigger) const;
     String applyLinkDecorationFiltering(const String&, LinkDecorationFilteringTrigger) const;
-    URL allowedQueryParametersForAdvancedPrivacyProtections(const URL&) const;
+    URL adjustedLinkComponentsParametersForAdvancedPrivacyProtections(const URL&, const URL& navigationSourceURL) const;
 
     LoadSchedulingMode loadSchedulingMode() const { return m_loadSchedulingMode; }
     void setLoadSchedulingMode(LoadSchedulingMode);
 
 #if ENABLE(IMAGE_ANALYSIS)
     std::optional<TextRecognitionResult> cachedTextRecognitionResult(const HTMLElement&) const;
-    WEBCORE_EXPORT bool NODELETE hasCachedTextRecognitionResult(const HTMLElement&) const;
+    NODELETE WEBCORE_EXPORT bool hasCachedTextRecognitionResult(const HTMLElement&) const;
     void cacheTextRecognitionResult(const HTMLElement&, const IntRect& containerRect, const TextRecognitionResult&);
     void resetTextRecognitionResult(const HTMLElement&);
     void resetImageAnalysisQueue();
@@ -1205,7 +1317,7 @@ public:
 
     WEBCORE_EXPORT StorageConnection& storageConnection();
 
-    ModelPlayerProvider& NODELETE modelPlayerProvider();
+    NODELETE ModelPlayerProvider& modelPlayerProvider();
 
     void updateScreenSupportedContentsFormats();
 
@@ -1221,13 +1333,14 @@ public:
     WEBCORE_EXPORT void clearAccessibilityIsolatedTree();
 #endif
 #if USE(ATSPI)
-    AccessibilityRootAtspi* NODELETE accessibilityRootObject() const;
+    NODELETE AccessibilityRootAtspi* accessibilityRootObject() const;
     void setAccessibilityRootObject(AccessibilityRootAtspi*);
 #endif
 
     void timelineControllerMaximumAnimationFrameRateDidChange(AnimationTimelinesController&);
 
     ContentSecurityPolicyModeForExtension contentSecurityPolicyModeForExtension() const { return m_contentSecurityPolicyModeForExtension; }
+    bool isWebExtensionPage() const;
 
     WEBCORE_EXPORT void forceRepaintAllFrames();
 
@@ -1235,11 +1348,11 @@ public:
     WEBCORE_EXPORT void analyzeImagesForFindInPage(Function<void()>&& callback);
 #endif
 
-    BadgeClient& badgeClient() { return m_badgeClient.get(); }
-    HistoryItemClient& historyItemClient() { return m_historyItemClient.get(); }
+    BadgeClient& badgeClient() LIFETIME_BOUND { return m_badgeClient.get(); }
+    HistoryItemClient& historyItemClient() LIFETIME_BOUND { return m_historyItemClient.get(); }
 
-    void NODELETE willBeginScrolling();
-    void NODELETE didFinishScrolling();
+    NODELETE void willBeginScrolling();
+    NODELETE void didFinishScrolling();
 
     const HashSet<WeakRef<LocalFrame>>& rootFrames() const LIFETIME_BOUND { return m_rootFrames; }
     WEBCORE_EXPORT void addRootFrame(LocalFrame&);
@@ -1248,7 +1361,7 @@ public:
     void opportunisticallyRunIdleCallbacks(MonotonicTime deadline);
     WEBCORE_EXPORT void performOpportunisticallyScheduledTasks(MonotonicTime deadline);
     void deleteRemovedNodesAndDetachedRenderers();
-    String ensureMediaKeysStorageDirectoryForOrigin(const SecurityOriginData&);
+    String ensureMediaKeysStorageDirectoryForOrigin(const SecurityOriginData&, std::optional<FrameIdentifier>);
     WEBCORE_EXPORT void setMediaKeysStorageDirectory(const String&);
 
     bool isWaitingForLoadToFinish() const { return m_isWaitingForLoadToFinish; }
@@ -1256,12 +1369,17 @@ public:
 #if PLATFORM(IOS_FAMILY)
     WEBCORE_EXPORT void setSceneIdentifier(String&&);
 #endif
-    WEBCORE_EXPORT const String& NODELETE sceneIdentifier() const LIFETIME_BOUND;
+    NODELETE WEBCORE_EXPORT const String& sceneIdentifier() const LIFETIME_BOUND;
 
-    std::optional<std::pair<uint16_t, uint16_t>> NODELETE portsForUpgradingInsecureSchemeForTesting() const;
-    WEBCORE_EXPORT void NODELETE setPortsForUpgradingInsecureSchemeForTesting(uint16_t upgradeFromInsecurePort, uint16_t upgradeToSecurePort);
+    NODELETE std::optional<std::pair<uint16_t, uint16_t>> portsForUpgradingInsecureSchemeForTesting() const;
+    NODELETE WEBCORE_EXPORT void setPortsForUpgradingInsecureSchemeForTesting(uint16_t upgradeFromInsecurePort, uint16_t upgradeToSecurePort);
 
-#if PLATFORM(IOS_FAMILY) && ENABLE(WEBXR)
+    NODELETE const URL& quirksSubframeURLForTesting() const LIFETIME_BOUND { return m_quirksSubframeURLForTesting; }
+    WEBCORE_EXPORT void setQuirksSubframeURLForTesting(URL&&);
+    NODELETE const String& quirksTopDocumentHostForTesting() const LIFETIME_BOUND { return m_quirksTopDocumentHostForTesting; }
+    WEBCORE_EXPORT void setQuirksTopDocumentHostForTesting(String&&);
+
+#if ENABLE(WEBXR)
     WEBCORE_EXPORT bool hasActiveImmersiveSession() const;
 #endif
 
@@ -1310,15 +1428,12 @@ public:
     WEBCORE_EXPORT void setSelectionForActiveWritingToolsSession(const CharacterRange&);
 
     WEBCORE_EXPORT std::optional<SimpleRange> contextRangeForActiveWritingToolsSession() const;
+    WEBCORE_EXPORT RefPtr<Document> documentForActiveWritingToolsSession() const;
     WEBCORE_EXPORT void intelligenceTextAnimationsDidComplete();
 #endif
 #if ENABLE(WRITING_TOOLS_TEXT_EFFECTS)
-    TextEffectController& textEffectController() { return m_textEffectController.get(); }
+    TextEffectController& textEffectController() LIFETIME_BOUND { return m_textEffectController.get(); }
 #endif
-
-    bool hasActiveNowPlayingSession() const { return m_hasActiveNowPlayingSession; }
-    void hasActiveNowPlayingSessionChanged();
-    void updateActiveNowPlayingSessionNow();
 
 #if PLATFORM(IOS_FAMILY)
     bool canShowWhileLocked() const { return m_canShowWhileLocked; }
@@ -1328,19 +1443,19 @@ public:
     const LoginStatus* lastAuthentication() const LIFETIME_BOUND { return m_lastAuthentication.get(); }
 
 #if ENABLE(FULLSCREEN_API)
-    WEBCORE_EXPORT bool NODELETE isDocumentFullscreenEnabled() const;
+    NODELETE WEBCORE_EXPORT bool isDocumentFullscreenEnabled() const;
 #endif
 
     bool shouldDeferResizeEvents() const { return m_shouldDeferResizeEvents; }
-    WEBCORE_EXPORT void NODELETE startDeferringResizeEvents();
+    NODELETE WEBCORE_EXPORT void startDeferringResizeEvents();
     WEBCORE_EXPORT void flushDeferredResizeEvents();
 
     bool shouldDeferScrollEvents() const { return m_shouldDeferScrollEvents; }
-    WEBCORE_EXPORT void NODELETE startDeferringScrollEvents();
+    NODELETE WEBCORE_EXPORT void startDeferringScrollEvents();
     WEBCORE_EXPORT void flushDeferredScrollEvents();
 
     bool shouldDeferIntersectionObservations() const { return m_shouldDeferIntersectionObservations; }
-    WEBCORE_EXPORT void NODELETE startDeferringIntersectionObservations();
+    NODELETE WEBCORE_EXPORT void startDeferringIntersectionObservations();
     WEBCORE_EXPORT void flushDeferredIntersectionObservations();
 
     void recordResizeForIntersectionObserverQuirk() { m_lastResizeTimeForIOQuirk = MonotonicTime::now(); }
@@ -1349,31 +1464,32 @@ public:
     bool reportScriptTrackingPrivacy(const URL&, ScriptTrackingPrivacyCategory);
     bool shouldAllowScriptAccess(const URL&, const SecurityOrigin& topOrigin, ScriptTrackingPrivacyCategory) const;
     bool requiresScriptTrackingPrivacyProtections(const URL&) const;
+    bool requiresScriptTrackingPrivacyProtections(const Vector<String>& cnameChain) const;
     bool requiresConsistentPrivacyQuirkForDomain(const URL&) const;
 
-    WEBCORE_EXPORT bool NODELETE isAlwaysOnLoggingAllowed() const;
+    NODELETE WEBCORE_EXPORT bool isAlwaysOnLoggingAllowed() const;
 
     ProcessID presentingApplicationPID() const;
 
 #if HAVE(AUDIT_TOKEN)
-    const std::optional<audit_token_t>& NODELETE presentingApplicationAuditToken() const LIFETIME_BOUND;
-    WEBCORE_EXPORT void NODELETE setPresentingApplicationAuditToken(std::optional<audit_token_t>);
+    NODELETE const std::optional<audit_token_t>& presentingApplicationAuditToken() const LIFETIME_BOUND;
+    NODELETE WEBCORE_EXPORT void setPresentingApplicationAuditToken(std::optional<audit_token_t>);
 #endif
 
 #if PLATFORM(COCOA)
-    const String& NODELETE presentingApplicationBundleIdentifier() const LIFETIME_BOUND;
+    NODELETE const String& presentingApplicationBundleIdentifier() const LIFETIME_BOUND;
     WEBCORE_EXPORT void setPresentingApplicationBundleIdentifier(String&&);
 #endif
 
     WEBCORE_EXPORT RefPtr<HTMLMediaElement> bestMediaElementForRemoteControls(PlatformMediaSessionPlaybackControlsPurpose, Document*);
 
     WEBCORE_EXPORT RefPtr<MediaSessionManagerInterface> mediaSessionManager();
-    WEBCORE_EXPORT MediaSessionManagerInterface* NODELETE mediaSessionManagerIfExists() const;
+    NODELETE WEBCORE_EXPORT MediaSessionManagerInterface* mediaSessionManagerIfExists() const;
     WEBCORE_EXPORT static RefPtr<MediaSessionManagerInterface> mediaSessionManagerForPageIdentifier(PageIdentifier);
 
 #if ENABLE(MODEL_ELEMENT)
     bool shouldDisableModelLoadDelaysForTesting() const { return m_modelLoadDelaysDisabledForTesting; }
-    void disableModelLoadDelaysForTesting() { m_modelLoadDelaysDisabledForTesting = true; }
+    void setModelLoadDelaysDisabledForTesting(bool disabled) { m_modelLoadDelaysDisabledForTesting = disabled; }
 #endif
 
     bool requiresUserGestureForAudioPlayback() const;
@@ -1407,22 +1523,27 @@ public:
     AcceleratedTimelinesUpdater& ensureAcceleratedTimelinesUpdater() LIFETIME_BOUND;
 #endif
 
-    void syncLocalFrameInfoToRemote();
+    WEBCORE_EXPORT void enumerateLocalFrameGeometry(NOESCAPE const Function<void(LocalFrame&, FrameViewportInfo&&, FrameGeometrySyncData&&)>&);
+
+    void didSendFrameViewportInfoForTesting() { ++m_sentFrameViewportInfoCountForTesting; }
+    void didSendFrameGeometryForTesting() { ++m_sentFrameGeometryCountForTesting; }
+    unsigned sentFrameViewportInfoCountForTesting() const { return m_sentFrameViewportInfoCountForTesting; }
+    unsigned sentFrameGeometryCountForTesting() const { return m_sentFrameGeometryCountForTesting; }
+
+    RenderingUpdateScheduler& renderingUpdateScheduler() LIFETIME_BOUND;
 
 private:
     explicit Page(PageConfiguration&&);
 
     void updateValidationMessages();
 
-    struct Navigation {
-        RegistrableDomain domain;
-        FrameLoadType type;
-    };
-    void logNavigation(const Navigation&);
+    void logNavigation(FrameLoadType);
 
     static void firstTimeInitialization();
 
     void initGroup();
+
+    void applyTopDocumentInitialScaleIgnoringContentSize();
 
     void setIsInWindowInternal(bool);
     void setIsVisibleInternal(bool);
@@ -1453,12 +1574,11 @@ private:
 
     void doAfterUpdateRendering();
     void renderingUpdateCompleted();
-    void NODELETE computeUnfulfilledRenderingSteps(OptionSet<RenderingUpdateStep>);
+    NODELETE void computeUnfulfilledRenderingSteps(OptionSet<RenderingUpdateStep>);
     void scheduleRenderingUpdateInternal();
     void prioritizeVisibleResources();
 
-    RenderingUpdateScheduler& renderingUpdateScheduler() LIFETIME_BOUND;
-    RenderingUpdateScheduler* NODELETE existingRenderingUpdateScheduler() LIFETIME_BOUND;
+    NODELETE RenderingUpdateScheduler* existingRenderingUpdateScheduler() LIFETIME_BOUND;
 
     WheelEventTestMonitor& ensureWheelEventTestMonitor();
 
@@ -1478,7 +1598,7 @@ private:
     void computeSampledPageTopColorIfNecessary();
     void clearSampledPageTopColor();
 
-    bool NODELETE hasLocalMainFrame();
+    NODELETE bool hasLocalMainFrame();
 
     void updateControlTints();
 
@@ -1486,7 +1606,6 @@ private:
     const UniqueRef<Internals> m_internals;
 
     std::optional<PageIdentifier> m_identifier;
-    std::optional<BrowsingContextGroupIdentifier> m_browsingContextGroupIdentifier;
     const UniqueRef<Chrome> m_chrome;
     const UniqueRef<DragCaretController> m_dragCaretController;
 
@@ -1503,7 +1622,7 @@ private:
     const UniqueRef<PointerLockController> m_pointerLockController;
 #endif
     const UniqueRef<ElementTargetingController> m_elementTargetingController;
-    RefPtr<ScrollingCoordinator> m_scrollingCoordinator;
+    const RefPtr<ScrollingCoordinator> m_scrollingCoordinator;
 
     const RefPtr<Settings> m_settings;
     const UniqueRef<CryptoClient> m_cryptoClient;
@@ -1513,6 +1632,7 @@ private:
     const UniqueRef<BackForwardController> m_backForwardController;
     HashSet<WeakRef<LocalFrame>> m_rootFrames;
     const UniqueRef<EditorClient> m_editorClient;
+
     Ref<Frame> m_mainFrame;
     String m_mainFrameURLFragment;
 
@@ -1537,6 +1657,9 @@ private:
 
     bool m_openedByDOM { false };
     bool m_openedByDOMWithOpener { false };
+#if ENABLE(DOCUMENT_PIP)
+    bool m_isDocumentPictureInPicture { false };
+#endif
 
     bool m_tabKeyCyclesThroughElements { true };
     bool m_defersLoading { false };
@@ -1550,6 +1673,7 @@ private:
     bool m_shouldSuppressHDR { false };
 
     float m_pageScaleFactor { 1 };
+    float m_pageScaleFactorViewsWereSizedFor { 1 };
     float m_zoomedOutPageScaleFactor { 0 };
     float m_deviceScaleFactor { 1 };
     float m_viewScaleFactor { 1 };
@@ -1557,6 +1681,7 @@ private:
     FloatBoxExtent m_obscuredContentInsets;
     FloatBoxExtent m_contentInsets;
     FloatBoxExtent m_unobscuredSafeAreaInsets;
+    ViewportSegments m_viewportSegments;
     FloatBoxExtent m_fullscreenInsets;
     Seconds m_fullscreenAutoHideDuration { 0_s };
 
@@ -1570,12 +1695,12 @@ private:
     bool m_useDarkAppearance { false };
     std::optional<bool> m_useDarkAppearanceOverride;
 
-#if ENABLE(TEXT_AUTOSIZING)
     float m_textAutosizingWidth { 0 };
-#endif
+
     float m_initialScaleIgnoringContentSize { 1.0f };
-    
+
     bool m_suppressScrollbarAnimations { false };
+    std::optional<ScrollbarStyle> m_scrollbarStyleOverride;
 
 #if HAVE(NSREFRESHCONTROLLER)
     bool m_hasRefreshController { false };
@@ -1598,9 +1723,10 @@ private:
     JSC::Debugger* m_debugger { nullptr }; // FIXME: Use a smart pointer.
 
     bool m_canStartMedia { true };
-    bool m_imageAnimationEnabled { true };
+    bool m_systemImageAnimationEnabled { true };
+    Ref<ImageAnimationTimeline> m_imageAnimationTimeline;
     bool m_videoAutoplayPreviewsEnabled { true };
-    // Elements containing animations that are individually playing (potentially overriding the page-wide m_imageAnimationEnabled state).
+    // Elements containing animations that are individually playing (potentially overriding the page-wide imageAnimationEnabled() state).
     WeakHashSet<HTMLImageElement, WeakPtrImplWithEventTargetData> m_individuallyPlayingAnimationElements;
 #if ENABLE(ACCESSIBILITY_NON_BLINKING_CURSOR)
     bool m_prefersNonBlinkingCursor { false };
@@ -1621,14 +1747,14 @@ private:
     int m_headerHeight { 0 };
     int m_footerHeight { 0 };
 
-    std::unique_ptr<RenderingUpdateScheduler> m_renderingUpdateScheduler;
+    const std::unique_ptr<RenderingUpdateScheduler> m_renderingUpdateScheduler;
     SingleThreadWeakHashSet<const RenderObject> m_relevantUnpaintedRenderObjects;
 
     bool m_isCountingRelevantRepaintedObjects { false };
 #ifndef NDEBUG
     bool m_isPainting { false };
 #endif
-    std::unique_ptr<AlternativeTextClient> m_alternativeTextClient;
+    const std::unique_ptr<AlternativeTextClient> m_alternativeTextClient;
 
     bool m_scriptedAnimationsSuspended { false };
 
@@ -1664,6 +1790,9 @@ private:
     unsigned m_renderingUpdateCount { 0 };
     bool m_isTrackingRenderingUpdates { false };
 
+    unsigned m_sentFrameViewportInfoCountForTesting { 0 };
+    unsigned m_sentFrameGeometryCountForTesting { 0 };
+
     bool m_isRestoringCachedPage { false };
 
     MediaProducerMediaStateFlags m_mediaState;
@@ -1681,6 +1810,8 @@ private:
     bool m_showAllPlugins { false };
     bool m_controlledByAutomation { false };
     bool m_resourceCachingDisabledByWebInspector { false };
+    bool m_resourceCachingDisabledByAutomation { false };
+    Inspector::NetworkInterception m_networkInterception;
     bool m_isUtilityPage;
     bool m_shouldEnableICECandidateFilteringByDefault { true };
     bool m_mediaPlaybackIsSuspended { false };
@@ -1711,7 +1842,9 @@ private:
     OptionSet<ThrottlingReason> m_throttlingReasons;
     OptionSet<ThrottlingReason> m_throttlingReasonsOverridenForTesting;
 
-    std::optional<Navigation> m_navigationToLogWhenVisible;
+    WeakHashSet<CanvasRenderingContext> m_gpuCanvasesRequestingPacing;
+
+    std::optional<FrameLoadType> m_navigationToLogWhenVisible;
 
     const UniqueRef<PerformanceLogging> m_performanceLogging;
 #if ENABLE(WHEEL_EVENT_LATCHING)
@@ -1720,13 +1853,13 @@ private:
 #if PLATFORM(MAC) && (ENABLE(SERVICE_CONTROLS) || ENABLE(TELEPHONE_NUMBER_DETECTION))
     const UniqueRef<ServicesOverlayController> m_servicesOverlayController;
 #endif
-    std::unique_ptr<ImageOverlayController> m_imageOverlayController;
+    const std::unique_ptr<ImageOverlayController> m_imageOverlayController;
 
 #if ENABLE(IMAGE_ANALYSIS)
     RefPtr<ImageAnalysisQueue> m_imageAnalysisQueue;
 #endif
 
-    std::unique_ptr<WheelEventDeltaFilter> m_recentWheelEventDeltaFilter;
+    const std::unique_ptr<WheelEventDeltaFilter> m_recentWheelEventDeltaFilter;
     const UniqueRef<PageOverlayController> m_pageOverlayController;
 
 #if ENABLE(APPLE_PAY)
@@ -1740,6 +1873,9 @@ private:
 #if ENABLE(WEB_AUTHN)
     const UniqueRef<AuthenticatorCoordinator> m_authenticatorCoordinator;
     const Ref<CredentialRequestCoordinator> m_credentialRequestCoordinator;
+#if ENABLE(PHONE_NUMBER_POSSESSION)
+    const UniqueRef<PhoneNumberPossessionCoordinator> m_phoneNumberPossessionCoordinator;
+#endif
 #endif // ENABLE(WEB_AUTHN)
 
 #if ENABLE(APPLICATION_MANIFEST)
@@ -1749,11 +1885,11 @@ private:
     std::unique_ptr<ViewportArguments> m_overrideViewportArguments;
 
 #if ENABLE(DEVICE_ORIENTATION) && PLATFORM(IOS_FAMILY)
-    RefPtr<DeviceOrientationUpdateProvider> m_deviceOrientationUpdateProvider;
+    const RefPtr<DeviceOrientationUpdateProvider> m_deviceOrientationUpdateProvider;
 #endif
 
 #if ENABLE(DEVICE_ORIENTATION)
-    std::unique_ptr<DeviceOrientationAndMotionAccessController> m_deviceOrientationAndMotionAccessController;
+    const std::unique_ptr<DeviceOrientationAndMotionAccessController> m_deviceOrientationAndMotionAccessController;
 #endif
 
 #if ENABLE(MEDIA_SESSION_COORDINATOR)
@@ -1763,9 +1899,8 @@ private:
     Vector<UserContentURLPattern> m_corsDisablingPatterns;
     const HashSet<String> m_maskedURLSchemes;
     Vector<UserStyleSheet> m_userStyleSheetsPendingInjection;
-    const std::optional<MemoryCompactLookupOnlyRobinHoodHashSet<String>> m_allowedNetworkHosts;
+    const NetworkLoadPolicy m_networkLoadPolicy;
     bool m_isTakingSnapshotsForApplicationSuspension { false };
-    bool m_loadsSubresources { true };
     bool m_canUseCredentialStorage { true };
     ShouldRelaxThirdPartyCookieBlocking m_shouldRelaxThirdPartyCookieBlocking;
     LoadSchedulingMode m_loadSchedulingMode { LoadSchedulingMode::Direct };
@@ -1779,6 +1914,14 @@ private:
 
     Color m_underPageBackgroundColorOverride;
     std::optional<Color> m_sampledPageTopColor;
+
+#if __has_include(<WebKitAdditions/PageAdditions.h>)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnon-modular-include-in-module"
+#include <WebKitAdditions/PageAdditions.h>
+#pragma clang diagnostic pop
+#endif
+
     std::pair<UniqueRef<FixedContainerEdges>, WeakElementEdges> m_fixedContainerEdgesAndElements;
     bool m_userHasInteractedSinceLastPageLoad { false };
     bool m_userHasInteractedSinceLastPageLoadExcludingForcedUserGestures { false };
@@ -1788,6 +1931,9 @@ private:
 
     std::optional<std::pair<uint16_t, uint16_t>> m_portsForUpgradingInsecureSchemeForTesting;
 
+    URL m_quirksSubframeURLForTesting;
+    String m_quirksTopDocumentHostForTesting;
+
     RefPtr<StringCallback> m_consoleMessageListenerForTesting;
 
     const UniqueRef<StorageProvider> m_storageProvider;
@@ -1796,7 +1942,7 @@ private:
     WeakPtr<KeyboardScrollingAnimator> m_currentKeyboardScrollingAnimator;
 
 #if ENABLE(ATTACHMENT_ELEMENT)
-    std::unique_ptr<AttachmentElementClient> m_attachmentElementClient;
+    const std::unique_ptr<AttachmentElementClient> m_attachmentElementClient;
 #endif
 
     bool m_isWaitingForLoadToFinish { false };
@@ -1830,6 +1976,8 @@ private:
     String m_defaultSpatialTrackingLabel;
 #endif
 
+    String m_displayedTranslationLocaleIdentifier;
+
 #if ENABLE(GAMEPAD)
     MonotonicTime m_lastAccessNotificationTime;
 #if PLATFORM(VISION)
@@ -1853,15 +2001,17 @@ private:
 
     HashSet<std::pair<URL, ScriptTrackingPrivacyCategory>> m_scriptTrackingPrivacyReports;
 
-    bool m_hasActiveNowPlayingSession { false };
-    Timer m_activeNowPlayingSessionUpdateTimer;
-
     std::unique_ptr<LoginStatus> m_lastAuthentication;
 
     bool m_shouldDeferResizeEvents { false };
     bool m_shouldDeferScrollEvents { false };
     bool m_shouldDeferIntersectionObservations { false };
     MonotonicTime m_lastResizeTimeForIOQuirk;
+    MonotonicTime m_lastOrientationChangeTime;
+
+    MonotonicTime m_lastPlaybackTimeOfMediaUserInteractedWith;
+    MediaProducerMediaStateFlags m_playingMediaStateOfCarryForwardOrigin;
+    std::optional<SecurityOriginData> m_mediaUserInteractionOriginToCarryForward;
 
     Ref<DocumentSyncData> m_topDocumentSyncData;
 
@@ -1877,7 +2027,7 @@ private:
 
     using MediaSessionManagerFactory = Function<RefPtr<MediaSessionManagerInterface> (PageIdentifier)>;
     std::optional<MediaSessionManagerFactory> m_mediaSessionManagerFactory;
-    RefPtr<MediaSessionManagerInterface> m_mediaSessionManager;
+    const RefPtr<MediaSessionManagerInterface> m_mediaSessionManager;
 
 #if ENABLE(MODEL_ELEMENT)
     bool m_modelLoadDelaysDisabledForTesting { false };

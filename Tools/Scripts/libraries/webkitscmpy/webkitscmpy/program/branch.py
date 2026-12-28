@@ -25,6 +25,7 @@ import sys
 
 from .command import Command
 from .commit import Commit
+from .stack import Stack
 
 from webkitbugspy import Tracker, bugzilla, radar
 from webkitcorepy import arguments, run, string_utils, Terminal
@@ -36,14 +37,22 @@ class Branch(Command):
     help = 'Create a local development branch from the current checkout state'
 
     PR_PREFIX = 'eng'
+    MAX_BRANCH_NAME_LENGTH = 200
+    MINIMUM_TITLE_MATCH = 8
 
     @classmethod
-    def parser(cls, parser, loggers=None):
+    def parser(cls, parser, loggers=None, stacking=True):
         parser.add_argument(
             '-i', '--issue', '-b', '--bug', '-r',
             dest='issue', type=str,
             help='Number (or name) of the issue or bug to create branch for',
         )
+        if stacking:
+            parser.add_argument(
+                '--on', '--stacked-on',
+                dest='stacked_on', type=str, default=None,
+                help='Stack the branch on an existing development branch, pull-request or issue',
+            )
         parser.add_argument(
             '-d', '--delete-existing', '--no-delete-existing',
             dest='delete_existing', default=None,
@@ -91,6 +100,51 @@ class Branch(Command):
         return string_utils.encode(re.sub(r'\W+', '-', string_utils.decode(value)).strip('-'), target_type=str)
 
     @classmethod
+    def truncate_branch_name(cls, name, limit=None):
+        limit = limit or cls.MAX_BRANCH_NAME_LENGTH
+        if not name or len(name) <= limit:
+            return name
+        truncated = name[:limit]
+        if '-' in truncated:
+            truncated = truncated[:truncated.rindex('-')]
+        return truncated.rstrip('-')
+
+    @classmethod
+    def branch_matches_issue(cls, repository, branch, issue):
+        """Check if a development branch was created to track a specific issue.
+
+        Branch names may prefix the issue's title with additional context (such as the commits a
+        revert reverts) and may be truncated, so an exact match on the title is not required.
+        """
+        if not branch or not issue:
+            return False
+
+        associated = repository.config().get('branch.{}.bug'.format(branch))
+        if associated:
+            for url in Commit.bug_urls(issue):
+                if url and url in associated:
+                    return True
+
+        candidate = branch.split('/')[-1]
+        if candidate == str(issue.id) or candidate.endswith('-{}'.format(issue.id)):
+            return True
+
+        if not issue.title:
+            return False
+        title = cls.to_branch_name(issue.title)
+        if candidate == title or candidate.endswith('-{}'.format(title)):
+            return True
+
+        components = candidate.split('-')
+        for index in range(len(components)):
+            suffix = '-'.join(components[index:])
+            if len(suffix) < cls.MINIMUM_TITLE_MATCH:
+                break
+            if title.startswith(suffix):
+                return True
+        return False
+
+    @classmethod
     def cc_radar(cls, args, repository, issue, rdar=None):
         needs_radar = issue and not isinstance(issue.tracker, radar.Tracker) and getattr(args, 'update_issue', True)
         needs_radar = needs_radar and any([
@@ -125,10 +179,14 @@ class Branch(Command):
             args.issue = repository.config().get('branch.{}.bug'.format(repository.branch))
 
         if not args.issue:
-            if Tracker.instance() and getattr(args, 'update_issue', True):
-                prompt = '{}nter issue URL or title of new issue: '.format('{}, e'.format(why) if why else 'E')
+            prefix = f'{why}, e' if why else 'E'
+            target = 'title of new issue' if getattr(args, 'update_issue', True) else 'name of new branch'
+            if Tracker.instance() and not redact and not Tracker.instance().hide_title:
+                prompt = f'{prefix}nter issue URL, {Tracker.instance().NAME} ID, or {target}: '
+            elif Tracker.instance():
+                prompt = f'{prefix}nter issue URL or {target}: '
             else:
-                prompt = '{}nter name of new branch (or issue URL): '.format('{}, e'.format(why) if why else 'E')
+                prompt = f'{prefix}nter name of new branch: '
             args.issue = Terminal.input(prompt, alert_after=2 * Terminal.RING_INTERVAL)
 
         if string_utils.decode(args.issue).isnumeric() and Tracker.instance() and not redact and not Tracker.instance().hide_title:
@@ -199,10 +257,16 @@ class Branch(Command):
         return issue, 0
 
     @classmethod
-    def main(cls, args, repository, why=None, redact=False, target_remote='fork', **kwargs):
+    def main(cls, args, repository, why=None, redact=False, target_remote='fork', name_prefix=None, **kwargs):
         if not isinstance(repository, local.Git):
             sys.stderr.write("Can only 'branch' on a native Git repository\n")
             return 1
+
+        parent = None
+        if getattr(args, 'stacked_on', None):
+            parent = Stack.resolve(repository, args.stacked_on)
+            if not parent:
+                return 1
 
         issue, result = cls.ensure_issue(args, repository, why=why, redact=redact)
         if result:
@@ -212,20 +276,24 @@ class Branch(Command):
             # Support creating a branch from PR or revert when update_issue is False
             args.issue = cls.to_branch_name(args.issue)
 
-        args.issue = cls.normalize_branch_name(args.issue)
+        if name_prefix and not (repository or local.Scm).DEV_BRANCHES.match(args.issue):
+            prefixed = '{}-{}'.format(name_prefix, args.issue).strip('-')
+            args.issue = cls.truncate_branch_name(cls.normalize_branch_name(prefixed))
+        else:
+            args.issue = cls.normalize_branch_name(args.issue)
+
+        if parent == args.issue:
+            sys.stderr.write(f"'{args.issue}' cannot be stacked on itself\n")
+            return 1
 
         if run([repository.executable(), 'check-ref-format', args.issue], capture_output=True).returncode:
             sys.stderr.write("'{}' is an invalid branch name, cannot create it\n".format(args.issue))
             return 1
 
-        bug_urls = getattr(args, '_bug_urls', None) or ''
-        if isinstance(bug_urls, (list, tuple)):
-            bug_urls = '\n'.join(bug_urls)
-        title = getattr(args, '_title', None) or ''
         cls.write_branch_variables(
             repository, args.issue,
-            title=title,
-            bug=bug_urls,
+            title=getattr(args, '_title', None) or '',
+            bug=getattr(args, '_bug_urls', None) or [],
         )
 
         if args.issue in repository.branches_for(remote=target_remote):
@@ -235,6 +303,15 @@ class Branch(Command):
                     return 1
 
         if args.issue in repository.branches_for(remote=False):
+            if parent and not args.delete_existing:
+                if run([repository.executable(), 'checkout', args.issue], cwd=repository.root_path).returncode:
+                    sys.stderr.write(f"Failed to check out '{args.issue}'\n")
+                    return 1
+                repository._branch = args.issue  # Assign the cache because of repository.branch's caching
+                if Stack.stack_on(repository, args.issue, parent):
+                    return 1
+                print(f"Stacked the local development branch '{args.issue}' on '{parent}'")
+                return 0
             if args.delete_existing:
                 log.info("Locally deleting existing branch '{}'".format(args.issue))
                 if run([repository.executable(), 'branch', '-D', args.issue], cwd=repository.root_path).returncode:
@@ -243,6 +320,7 @@ class Branch(Command):
                 log.warning("Rebasing existing branch '{}' instead of creating a new one".format(args.issue))
                 if run([repository.executable(), 'rebase', 'HEAD', args.issue, '--autostash'], cwd=repository.root_path).returncode:
                     return 1
+                repository._branch = args.issue  # Assign the cache because of repository.branch's caching
                 print("Rebased the local development branch '{}'".format(args.issue))
                 return 0
             else:
@@ -250,9 +328,12 @@ class Branch(Command):
                 return 1
 
         log.info("Creating the local development branch '{}'...".format(args.issue))
-        if run([repository.executable(), 'checkout', '-b', args.issue], cwd=repository.root_path).returncode:
+        if run([repository.executable(), 'checkout', '-b', args.issue] + ([parent] if parent else []), cwd=repository.root_path).returncode:
             sys.stderr.write("Failed to create '{}'\n".format(args.issue))
             return 1
         repository._branch = args.issue  # Assign the cache because of repository.branch's caching
-        print("Created the local development branch '{}'".format(args.issue))
+        if parent and Stack.stack_on(repository, args.issue, parent):
+            return 1
+        stacked = f" stacked on '{parent}'" if parent else ''
+        print(f"Created the local development branch '{args.issue}'{stacked}")
         return 0

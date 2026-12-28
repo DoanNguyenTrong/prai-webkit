@@ -37,7 +37,6 @@
 #include <wtf/Lock.h>
 #include <wtf/Locker.h>
 #include <wtf/Vector.h>
-#include <wtf/text/CString.h>
 
 namespace JSC {
 
@@ -78,26 +77,25 @@ public:
 
     ResumeMode stopCode(Locker<Lock>&, StopTheWorldEvent) WTF_REQUIRES_LOCK(m_lock);
 
-    DebuggerTrapStatus handleDebuggerTrapIfNeeded(CallFrame*, JSWebAssemblyInstance*, IPIntCallee*, uint8_t* pc, uint8_t* mc, IPInt::IPIntStackEntry*, Wasm::ExceptionType);
+    // Returns the opcode to resume with, or Unreachable to propagate the trap.
+    OpType handleDebuggerTrapIfNeeded(CallFrame*, JSWebAssemblyInstance*, IPIntCallee*, uint8_t* pc, uint8_t* mc, IPInt::IPIntStackEntry*, Wasm::ExceptionType);
 
     JS_EXPORT_PRIVATE void resume();
     JS_EXPORT_PRIVATE void step();
     JS_EXPORT_PRIVATE void interrupt();
-    void notifyDebuggerOfNewModule(VM&);
+    void notifyDebuggerOfNewInstance(VM&);
     void handleThreadStopInfo(StringView packet);
     String callStackStringFor(uint64_t threadId);
     JS_EXPORT_PRIVATE void reset();
 
-    JS_EXPORT_PRIVATE void setBreakpointAtEntry(JSWebAssemblyInstance*, IPIntCallee*, Breakpoint::Type);
-    void setBreakpointAtPC(JSWebAssemblyInstance*, FunctionCodeIndex, Breakpoint::Type, const uint8_t* pc);
+    template<DebugStopReason reason>
+    void setOneTimeBreakpointAtEntry(IPIntCallee*, const ModuleInformation&);
     void setBreakpoint(StringView packet);
     void removeBreakpoint(StringView packet);
     JS_EXPORT_PRIVATE BreakpointManager* breakpointManager() { return m_breakpointManager.get(); };
 
     void setStepIntoBreakpointForCall(VM&, CalleeBits, JSWebAssemblyInstance*);
     void setStepIntoBreakpointForThrow(VM&);
-
-    bool hasBreakpoints() const;
 
     uint64_t debugServerThreadId() const
     {
@@ -122,7 +120,13 @@ public:
             m_debuggee = nullptr;
     }
 
-    JS_EXPORT_PRIVATE void switchTarget(uint64_t threadId);
+    JS_EXPORT_PRIVATE bool switchTarget(uint64_t threadId);
+
+    void setContinueDebuggeeOnly(bool only)
+    {
+        Locker locker { m_lock };
+        m_continueDebuggeeOnly = only;
+    }
 
     StopTheWorldStatus handleStopTheWorld(VM&, StopTheWorldEvent);
     void handlePostResume();
@@ -137,6 +141,8 @@ private:
 
     void resumeImpl(Locker<Lock>&) WTF_REQUIRES_LOCK(m_lock);
 
+    void requestStopAllAndWait(Locker<Lock>&) WTF_REQUIRES_LOCK(m_lock);
+
     bool stepAtBytecode(Locker<Lock>&, DebugState*) WTF_REQUIRES_LOCK(m_lock);
 
     void sendStopReply(AbstractLocker&);
@@ -147,6 +153,8 @@ private:
     void sendErrorReply(ProtocolError);
 
     void selectDebuggeeIfNeeded(VM& fallbackVM) WTF_REQUIRES_LOCK(m_lock);
+
+    bool requireModuleAddress(VirtualAddress);
 
     bool requiresStopConfirmation() const WTF_REQUIRES_LOCK(m_lock)
     {
@@ -169,6 +177,7 @@ private:
     Condition m_debuggeeContinue;
     DebuggerState m_debuggerState WTF_GUARDED_BY_LOCK(m_lock) { DebuggerState::Replied };
     bool m_awaitingResumeNotification WTF_GUARDED_BY_LOCK(m_lock) { false };
+    bool m_continueDebuggeeOnly WTF_GUARDED_BY_LOCK(m_lock) { false };
     VM* m_debuggee WTF_GUARDED_BY_LOCK(m_lock) { nullptr };
     std::optional<uint64_t> m_debugServerThreadId;
 };

@@ -26,21 +26,19 @@
 #include "config.h"
 #include "RemoteXRViewProxy.h"
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
 #include "RemoteGPUProxy.h"
 #include "RemoteXRViewMessages.h"
-#include "WebGPUConvertToBackingContext.h"
 #include <WebCore/ImageBuffer.h>
-#include <WebCore/WebGPUTextureFormat.h>
+#include <WebCore/WebGPUCppAPI.h>
 
 namespace WebKit::WebGPU {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RemoteXRViewProxy);
 
-RemoteXRViewProxy::RemoteXRViewProxy(RemoteDeviceProxy& parent, ConvertToBackingContext& convertToBackingContext, WebGPUIdentifier identifier)
+RemoteXRViewProxy::RemoteXRViewProxy(RemoteDeviceProxy& parent, WebGPUXRViewIdentifier identifier)
     : m_backing(identifier)
-    , m_convertToBackingContext(convertToBackingContext)
     , m_parent(parent)
 {
 }
@@ -51,6 +49,12 @@ RemoteXRViewProxy::~RemoteXRViewProxy()
     UNUSED_VARIABLE(sendResult);
 }
 
+bool RemoteXRViewProxy::isValid() const
+{
+    // The Web Process cannot know. RemoteGPU::isValid() answers it for tests.
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

@@ -30,6 +30,7 @@
 #include "ASTIdentifier.h"
 #include "WGSL.h"
 #include "WGSLShaderModule.h"
+#include <wtf/Borrow.h>
 #include <wtf/DataLog.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
@@ -82,7 +83,7 @@ struct ParameterRequirement {
 };
 
 struct ParameterInfo {
-    String name;
+    RefPtr<StringImpl> name;
     unsigned index;
     Node* value { nullptr };
     Node* ptrInputContents { nullptr };
@@ -100,8 +101,8 @@ using Behavior = AST::Behavior;
 using Behaviors = AST::Behaviors;
 
 struct LoopSwitchInfo {
-    HashMap<String, Node*> varInNodes;
-    HashMap<String, Node*> varExitNodes;
+    HashMap<RefPtr<StringImpl>, Node*> varInNodes;
+    HashMap<RefPtr<StringImpl>, Node*> varExitNodes;
 };
 
 struct FunctionInfo {
@@ -114,7 +115,7 @@ struct FunctionInfo {
     CallSiteRequirement callSiteTag;
     FunctionTag functionTag { FunctionTag::NoRestriction };
 
-    Node* NODELETE requiredToBeUniformForSeverity(SeverityControl severity)
+    NODELETE Node* requiredToBeUniformForSeverity(SeverityControl severity)
     {
         switch (severity) {
         case SeverityControl::Error:   return requiredToBeUniform[0];
@@ -128,8 +129,8 @@ struct FunctionInfo {
     Vector<ParameterInfo> parameters;
 
     Vector<std::unique_ptr<Node>> nodes;
-    Vector<HashMap<String, Node*>> scopes;
-    HashSet<String> localVarDecls;
+    Vector<HashMap<RefPtr<StringImpl>, Node*>> scopes;
+    HashSet<RefPtr<StringImpl>> localVarDecls;
 
     Node* createNode(const AST::Node* ast = nullptr)
     {
@@ -145,7 +146,7 @@ struct FunctionInfo {
         scopes.append({ });
     }
 
-    HashMap<String, Node*> popScopeCapture()
+    HashMap<RefPtr<StringImpl>, Node*> popScopeCapture()
     {
         ASSERT(scopes.size() > 1);
         auto top = WTF::move(scopes.last());
@@ -153,23 +154,46 @@ struct FunctionInfo {
         return top;
     }
 
-    Node* getVariable(const String& name)
+    static StringImpl* lookupKey(const RefPtr<StringImpl>& name) { return name.get(); }
+    static StringImpl* lookupKey(const AST::Identifier& name) { return name.id(); }
+
+    // Name is RefPtr<StringImpl> or AST::Identifier; looking up an identifier doesn't need a reference to its string.
+    template<typename Name> Node* getVariable(const Name& name)
     {
-        for (int i = scopes.size() - 1; i >= 0; --i) {
-            auto it = scopes[i].find(name);
-            if (it != scopes[i].end())
+        Borrow borrowedScopes { scopes };
+        for (int i = borrowedScopes->size() - 1; i >= 0; --i) {
+            auto it = borrowedScopes[i].find(lookupKey(name));
+            if (it != borrowedScopes[i].end())
                 return it->value;
         }
         return nullptr;
     }
 
-    void setVariable(const String& name, Node* node)
+    void setVariable(RefPtr<StringImpl>&& name, Node* node)
     {
         ASSERT(!scopes.isEmpty());
-        scopes.last().set(name, node);
+        borrow(scopes)->last().set(WTF::move(name), node);
     }
 
-    void NODELETE resetVisited()
+    void setVariable(const RefPtr<StringImpl>& name, Node* node)
+    {
+        ASSERT(!scopes.isEmpty());
+        borrow(scopes)->last().set(name, node);
+    }
+    void setVariable(const AST::Identifier& name, Node* node)
+    {
+        ASSERT(!scopes.isEmpty());
+        // Copy the name only when the scope doesn't bind it yet, like set() with a String key.
+        Borrow borrowedScopes { scopes };
+        auto it = borrowedScopes->last().find(name.id());
+        if (it != borrowedScopes->last().end()) {
+            it->value = node;
+            return;
+        }
+        borrowedScopes->last().add(RefPtr { name.id() }, node);
+    }
+
+    NODELETE void resetVisited()
     {
         for (auto& node : nodes)
             node->visitedFrom = nullptr;
@@ -185,7 +209,7 @@ static void traverse(Node* source, HashSet<Node*>* reachable = nullptr)
 
     while (!stack.isEmpty()) {
         auto* node = stack.takeLast();
-        for (auto* to : node->edges) {
+        for (auto* to : borrow(node->edges)) {
             if (!to->visitedFrom) {
                 to->visitedFrom = node;
                 if (reachable)
@@ -209,6 +233,7 @@ private:
     std::optional<Error> processFunction(AST::Function&);
     Node* processStatement(Node*, AST::Statement&);
     Node* processStatements(Node*, AST::Statement::List&);
+    Node* processStatements(Node*, AST::CompoundStatement&);
     std::pair<Node*, Node*> processExpression(Node*, AST::Expression&);
     std::pair<Node*, Node*> processAddressOf(Node*, AST::Expression&);
     std::pair<Node*, Node*> processCall(Node*, AST::CallExpression&);
@@ -216,25 +241,45 @@ private:
     struct LValue {
         Node* cf;
         Node* newVal;
-        String rootIdentifier;
+        RefPtr<StringImpl> rootIdentifier;
     };
     LValue processLValueExpression(Node*, AST::Expression&, bool isPartialReference = false);
 
-    static AST::IdentifierExpression* NODELETE rootIdentifier(AST::Expression&);
+    NODELETE static AST::IdentifierExpression* rootIdentifier(AST::Expression&);
     static bool isGlobalNonUniform(AST::Variable&);
 
-    SeverityControl NODELETE currentSeverity() const
+    NODELETE SeverityControl currentSeverity() const
     {
         return m_severityStack.last();
     }
 
-    SeverityControl NODELETE currentSubgroupSeverity() const
+    NODELETE SeverityControl currentSubgroupSeverity() const
     {
         return m_subgroupSeverityStack.last();
     }
 
+    auto pushDiagnosticScope(const AST::DiagnosticContainer& container)
+    {
+        bool pushedSeverity = false;
+        if (auto severity = container.severityFor(TriggeringRule::DerivativeUniformity)) {
+            m_severityStack.append(*severity);
+            pushedSeverity = true;
+        }
+        bool pushedSubgroupSeverity = false;
+        if (auto severity = container.severityFor(TriggeringRule::SubgroupUniformity)) {
+            m_subgroupSeverityStack.append(*severity);
+            pushedSubgroupSeverity = true;
+        }
+        return makeScopeExit([this, pushedSeverity, pushedSubgroupSeverity] {
+            if (pushedSeverity)
+                m_severityStack.removeLast();
+            if (pushedSubgroupSeverity)
+                m_subgroupSeverityStack.removeLast();
+        });
+    }
+
     ShaderModule& m_shaderModule;
-    HashMap<String, FunctionInfo> m_functions;
+    HashMap<RefPtr<StringImpl>, FunctionInfo> m_functions;
     FunctionInfo* m_currentFunction { nullptr };
     Vector<SeverityControl> m_severityStack;
     Vector<SeverityControl> m_subgroupSeverityStack;
@@ -249,7 +294,7 @@ private:
     bool m_supportsSubgroupUniformity { false };
 };
 
-AST::IdentifierExpression* UniformityGraph::rootIdentifier(AST::Expression& expr)
+SUPPRESS_NODELETE AST::IdentifierExpression* UniformityGraph::rootIdentifier(AST::Expression& expr)
 {
     if (auto* ident = dynamicDowncast<AST::IdentifierExpression>(expr))
         return ident;
@@ -263,6 +308,10 @@ AST::IdentifierExpression* UniformityGraph::rootIdentifier(AST::Expression& expr
         return rootIdentifier(unary->expression());
     if (auto* deref = dynamicDowncast<AST::PointerDereferenceExpression>(expr))
         return rootIdentifier(deref->target());
+    if (auto* call = dynamicDowncast<AST::CallExpression>(expr)) {
+        if (call->isBufferViewCall() && !call->arguments().isEmpty())
+            return rootIdentifier(call->arguments()[0]);
+    }
     return nullptr;
 }
 
@@ -278,14 +327,13 @@ bool UniformityGraph::isGlobalNonUniform(AST::Variable& globalVar)
                 return true;
             break;
         case AddressSpace::Handle:
-            if (auto* storeType = globalVar.storeType()) {
-                if (auto* texStorage = std::get_if<Types::TextureStorage>(storeType)) {
-                    if (texStorage->access != AccessMode::Read)
-                        return true;
-                }
-            }
+            // https://www.w3.org/TR/WGSL/#texture-resource
+            // A texture variable "holds an opaque handle [...] The handle itself is in the
+            // handle address space and is always read-only", so it is uniform even when the
+            // underlying texels are mutable (write-only and read-write storage textures).
             break;
         case AddressSpace::Function:
+        case AddressSpace::Immediate:
         case AddressSpace::Uniform:
             break;
         }
@@ -354,7 +402,7 @@ std::optional<Error> UniformityGraph::processFunction(AST::Function& function)
 
     dataLogLnIf(shouldLogUniformityAnalysis, "Processing function: "_s, function.name());
 
-    auto result = m_functions.add(function.name(), FunctionInfo { });
+    auto result = m_functions.add(function.name().id(), FunctionInfo { });
     auto& info = result.iterator->value;
     info.astNode = &function;
     m_currentFunction = &info;
@@ -371,9 +419,10 @@ std::optional<Error> UniformityGraph::processFunction(AST::Function& function)
     info.pushScope();
 
     info.parameters.resize(function.parameters().size());
+    Borrow parameters { info.parameters };
     for (unsigned i = 0; i < function.parameters().size(); ++i) {
         auto& param = function.parameters()[i];
-        auto& paramInfo = info.parameters[i];
+        auto& paramInfo = parameters[i];
         paramInfo.name = param.name();
         paramInfo.index = i;
 
@@ -385,6 +434,7 @@ std::optional<Error> UniformityGraph::processFunction(AST::Function& function)
                 switch (*builtin) {
                 case Builtin::NumWorkgroups:
                 case Builtin::WorkgroupId:
+                case Builtin::WorkgroupIndex:
                 case Builtin::NumSubgroups:
                     isNonUniform = false;
                     break;
@@ -419,7 +469,7 @@ std::optional<Error> UniformityGraph::processFunction(AST::Function& function)
             paramInfo.ptrInputContents->addEdge(info.cfStart);
             paramInfo.ptrOutputContents = info.createNode();
             info.setVariable(param.name(), paramInfo.ptrInputContents);
-            info.localVarDecls.add(param.name());
+            info.localVarDecls.add(param.name().id());
         } else
             info.setVariable(param.name(), paramInfo.value);
     }
@@ -435,25 +485,12 @@ std::optional<Error> UniformityGraph::processFunction(AST::Function& function)
         }
     }
 
-    bool pushedFunctionSeverity = false;
-    if (auto severity = function.severityFor(TriggeringRule::DerivativeUniformity)) {
-        m_severityStack.append(*severity);
-        pushedFunctionSeverity = true;
-    }
-    bool pushedFunctionSubgroupSeverity = false;
-    if (auto severity = function.severityFor(TriggeringRule::SubgroupUniformity)) {
-        m_subgroupSeverityStack.append(*severity);
-        pushedFunctionSubgroupSeverity = true;
+    {
+        auto functionScope = pushDiagnosticScope(function);
+        processStatements(info.cfStart, function.body());
     }
 
-    processStatements(info.cfStart, function.body().statements());
-
-    if (pushedFunctionSeverity)
-        m_severityStack.removeLast();
-    if (pushedFunctionSubgroupSeverity)
-        m_subgroupSeverityStack.removeLast();
-
-    for (auto& paramInfo : info.parameters) {
+    for (auto& paramInfo : borrow(info.parameters)) {
         if (paramInfo.ptrOutputContents) {
             auto* currentVal = info.getVariable(paramInfo.name);
             if (currentVal)
@@ -462,7 +499,7 @@ std::optional<Error> UniformityGraph::processFunction(AST::Function& function)
     }
 
     auto getParamTag = [&](HashSet<Node*>& reachable, unsigned index) -> ParameterTag {
-        auto& paramInfo = info.parameters[index];
+        auto& paramInfo = parameters[index];
         bool isPointer = paramInfo.ptrInputContents != nullptr;
         if (isPointer) {
             if (reachable.contains(paramInfo.ptrInputContents))
@@ -488,9 +525,9 @@ std::optional<Error> UniformityGraph::processFunction(AST::Function& function)
             traverse(sentinel, &reachable);
 
             if (reachable.contains(info.mayBeNonUniform)) {
-                String callName;
+                RefPtr<StringImpl> callName;
                 const AST::Node* callAst = nullptr;
-                for (auto* edge : sentinel->edges) {
+                for (auto* edge : borrow(sentinel->edges)) {
                     if (!edge->ast)
                         continue;
                     if (auto* callExpr = dynamicDowncast<AST::CallExpression>(*edge->ast)) {
@@ -501,15 +538,15 @@ std::optional<Error> UniformityGraph::processFunction(AST::Function& function)
                     }
                 }
                 RELEASE_ASSERT(callAst);
-                RELEASE_ASSERT(!callName.isEmpty());
+                RELEASE_ASSERT(!isEmpty(callName));
 
                 if (auto it = m_functions.find(callName); it != m_functions.end())
                     callName = it->value.astNode->originalName();
 
                 auto message = makeString("call to '"_s, callName, "' requires uniform control flow"_s);
                 if (severity == SeverityControl::Error)
-                    return Error { WTF::move(message), callAst->span() };
-                m_warnings.append(Warning { WTF::move(message), callAst->span() });
+                    return Error { message.releaseImpl(), callAst->span() };
+                m_warnings.append(Warning { message.releaseImpl(), callAst->span() });
             }
 
             if (reachable.contains(info.cfStart) && info.callSiteTag.tag == CallSiteTag::NoRestriction)
@@ -537,8 +574,8 @@ std::optional<Error> UniformityGraph::processFunction(AST::Function& function)
             info.parameters[i].tagRetval = getParamTag(reachable, i);
     }
 
-    for (unsigned i = 0; i < info.parameters.size(); ++i) {
-        auto& paramInfo = info.parameters[i];
+    for (unsigned i = 0; i < parameters->size(); ++i) {
+        auto& paramInfo = parameters[i];
         if (!paramInfo.ptrOutputContents)
             continue;
 
@@ -573,26 +610,17 @@ Node* UniformityGraph::processStatements(Node* cf, AST::Statement::List& stateme
     return cf;
 }
 
+Node* UniformityGraph::processStatements(Node* cf, AST::CompoundStatement& statement)
+{
+    auto diagnosticScope = pushDiagnosticScope(statement);
+    return processStatements(cf, statement.statements());
+}
+
 Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
 {
     auto& info = *m_currentFunction;
 
-    bool pushedSeverity = false;
-    if (auto severity = statement.severityFor(TriggeringRule::DerivativeUniformity)) {
-        m_severityStack.append(*severity);
-        pushedSeverity = true;
-    }
-    bool pushedSubgroupSeverity = false;
-    if (auto severity = statement.severityFor(TriggeringRule::SubgroupUniformity)) {
-        m_subgroupSeverityStack.append(*severity);
-        pushedSubgroupSeverity = true;
-    }
-    auto popSeverity = makeScopeExit([&] {
-        if (pushedSeverity)
-            m_severityStack.removeLast();
-        if (pushedSubgroupSeverity)
-            m_subgroupSeverityStack.removeLast();
-    });
+    auto statementDiagnosticScope = pushDiagnosticScope(statement);
 
     switch (statement.kind()) {
     case AST::NodeKind::CompoundStatement: {
@@ -618,7 +646,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
         auto [cfL, vL, rootIdent] = processLValueExpression(cf, assign.lhs());
         auto [cfR, vR] = processExpression(cfL, assign.rhs());
         vL->addEdge(vR);
-        if (!rootIdent.isEmpty())
+        if (!isEmpty(rootIdent))
             info.setVariable(rootIdent, vL);
         return cfR;
     }
@@ -632,7 +660,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
     case AST::NodeKind::CompoundAssignmentStatement: {
         auto& compAssign = uncheckedDowncast<AST::CompoundAssignmentStatement>(statement);
         auto [cfL, lhsValue, rootIdent] = processLValueExpression(cf, compAssign.leftExpression());
-        auto* lhsLoad = rootIdent.isEmpty() ? nullptr : info.getVariable(rootIdent);
+        auto* lhsLoad = isEmpty(rootIdent) ? nullptr : info.getVariable(rootIdent);
         auto [cfR, vR] = processExpression(cfL, compAssign.rightExpression());
 
         auto* result = info.createNode(&compAssign);
@@ -641,7 +669,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
             result->addEdge(lhsLoad);
 
         lhsValue->addEdge(result);
-        if (!rootIdent.isEmpty())
+        if (!isEmpty(rootIdent))
             info.setVariable(rootIdent, lhsValue);
         return cfR;
     }
@@ -649,7 +677,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
     case AST::NodeKind::DecrementIncrementStatement: {
         auto& incDec = uncheckedDowncast<AST::DecrementIncrementStatement>(statement);
         auto [cfL, lhsValue, rootIdent] = processLValueExpression(cf, incDec.expression());
-        auto* lhsLoad = rootIdent.isEmpty() ? nullptr : info.getVariable(rootIdent);
+        auto* lhsLoad = isEmpty(rootIdent) ? nullptr : info.getVariable(rootIdent);
 
         auto* result = info.createNode(&incDec);
         result->addEdge(cfL);
@@ -657,7 +685,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
             result->addEdge(lhsLoad);
 
         lhsValue->addEdge(result);
-        if (!rootIdent.isEmpty())
+        if (!isEmpty(rootIdent))
             info.setVariable(rootIdent, lhsValue);
         return cfL;
     }
@@ -676,7 +704,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
 
         info.setVariable(variable.name(), node);
         if (variable.flavor() == AST::VariableFlavor::Var)
-            info.localVarDecls.add(variable.name());
+            info.localVarDecls.add(variable.name().id());
 
         return cf;
     }
@@ -696,7 +724,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
         condNode->addEdge(cfCond);
 
         info.pushScope();
-        auto* cfTrue = processStatements(condNode, ifStmt.trueBody().statements());
+        auto* cfTrue = processStatements(condNode, ifStmt.trueBody());
         auto trueVars = info.popScopeCapture();
 
         // Remove variables from localVarDecls that were declared only in this scope
@@ -710,7 +738,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
 
         bool trueHasNext = ifStmt.trueBody().behaviors().contains(Behavior::Next);
 
-        HashMap<String, Node*> falseVars;
+        HashMap<RefPtr<StringImpl>, Node*> falseVars;
         Node* cfFalse = nullptr;
         bool falseHasNext = true;
         if (auto* falseBody = ifStmt.maybeFalseBody()) {
@@ -774,9 +802,11 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
         m_loopSwitchInfos.append(WTF::move(loopSwitchInfo));
         m_loopSwitchStack.append(loopSwitchInfoPtr);
 
+        auto switchBodyDiagnosticScope = pushDiagnosticScope(switchStmt.bodyDiagnostics());
+
         auto processCase = [&](AST::CompoundStatement& body) {
             info.pushScope();
-            auto* cfCase = processStatements(condNode, body.statements());
+            auto* cfCase = processStatements(condNode, body);
             if (cfEnd)
                 cfEnd->addEdge(cfCase);
 
@@ -863,7 +893,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
             }
         }
 
-        auto* cf1 = processStatements(cfStart, forStmt.body().statements());
+        auto* cf1 = processStatements(cfStart, forStmt.body());
 
         if (forStmt.maybeUpdate())
             cf1 = processStatement(cf1, *forStmt.maybeUpdate());
@@ -885,7 +915,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
 
         if (forStmt.maybeInitializer()) {
             if (auto* varStmt = dynamicDowncast<AST::VariableStatement>(*forStmt.maybeInitializer()))
-                info.localVarDecls.remove(varStmt->variable().name());
+                info.localVarDecls.remove(protect(varStmt->variable().name().id()));
         }
 
         auto behaviors = statement.behaviors();
@@ -932,7 +962,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
                 exitNode->addEdge(currentVal);
         }
 
-        auto* cf1 = processStatements(condEnd, whileStmt.body().statements());
+        auto* cf1 = processStatements(condEnd, whileStmt.body());
 
         cfx->addEdge(cf1);
         cfx->addEdge(cf);
@@ -975,11 +1005,13 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
         }
 
         info.pushScope();
+        auto loopBodyDiagnosticScope = pushDiagnosticScope(loopStmt.bodyDiagnostics());
         auto* cf1 = processStatements(cfx, loopStmt.body());
 
         if (auto& continuing = loopStmt.continuing()) {
             auto bodyBehaviors = loopStmt.bodyBehaviors();
             if (bodyBehaviors.contains(Behavior::Next) || bodyBehaviors.contains(Behavior::Continue)) {
+                auto continuingDiagnosticScope = pushDiagnosticScope(*continuing);
                 cf1 = processStatements(cf1, continuing->body);
 
                 if (continuing->breakIf) {
@@ -1041,7 +1073,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
 
     case AST::NodeKind::BreakStatement: {
         if (!m_loopSwitchStack.isEmpty()) {
-            auto* loopSwitchInfoPtr = m_loopSwitchStack.last();
+            auto* loopSwitchInfoPtr = copy(m_loopSwitchStack.last());
             for (auto& varName : info.localVarDecls) {
                 auto exitIt = loopSwitchInfoPtr->varExitNodes.find(varName);
                 Node* exitNode;
@@ -1061,7 +1093,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
 
     case AST::NodeKind::ContinueStatement: {
         for (int i = m_loopSwitchStack.size() - 1; i >= 0; --i) {
-            auto* loopSwitchInfoPtr = m_loopSwitchStack[i];
+            auto* loopSwitchInfoPtr = copy(m_loopSwitchStack[i]);
             if (!loopSwitchInfoPtr->varInNodes.isEmpty()) {
                 for (auto& entry : loopSwitchInfoPtr->varInNodes) {
                     auto* inNode = entry.value;
@@ -1083,7 +1115,7 @@ Node* UniformityGraph::processStatement(Node* cf, AST::Statement& statement)
             cf = cfR;
         }
 
-        for (auto& paramInfo : info.parameters) {
+        for (auto& paramInfo : borrow(info.parameters)) {
             if (paramInfo.ptrOutputContents) {
                 auto* currentVal = info.getVariable(paramInfo.name);
                 if (currentVal)
@@ -1122,7 +1154,7 @@ std::pair<Node*, Node*> UniformityGraph::processExpression(Node* cf, AST::Expres
 
     if (auto* identExpr = dynamicDowncast<AST::IdentifierExpression>(expression)) {
         auto* node = info.createNode(&expression);
-        auto* currentValue = info.getVariable(identExpr->identifier().id());
+        auto* currentValue = info.getVariable(identExpr->identifier());
         if (currentValue)
             node->addEdge(currentValue);
         return { cf, node };
@@ -1134,11 +1166,32 @@ std::pair<Node*, Node*> UniformityGraph::processExpression(Node* cf, AST::Expres
     if (auto* unaryExpr = dynamicDowncast<AST::UnaryExpression>(expression)) {
         if (unaryExpr->operation() == AST::UnaryOperation::AddressOf)
             return processAddressOf(cf, unaryExpr->expression());
-        return processExpression(cf, unaryExpr->expression());
+        auto [cf1, val] = processExpression(cf, unaryExpr->expression());
+        if (unaryExpr->operation() == AST::UnaryOperation::Dereference) {
+            if (auto* rootIdent = rootIdentifier(unaryExpr->expression())) {
+                if (auto* rootVal = info.getVariable(rootIdent->identifier())) {
+                    auto* derefNode = info.createNode(&expression);
+                    derefNode->addEdge(val);
+                    derefNode->addEdge(rootVal);
+                    return { cf1, derefNode };
+                }
+            }
+        }
+        return { cf1, val };
     }
 
-    if (auto* derefExpr = dynamicDowncast<AST::PointerDereferenceExpression>(expression))
-        return processExpression(cf, derefExpr->target());
+    if (auto* derefExpr = dynamicDowncast<AST::PointerDereferenceExpression>(expression)) {
+        auto [cf1, val] = processExpression(cf, derefExpr->target());
+        if (auto* rootIdent = rootIdentifier(derefExpr->target())) {
+            if (auto* rootVal = info.getVariable(rootIdent->identifier())) {
+                auto* derefNode = info.createNode(&expression);
+                derefNode->addEdge(val);
+                derefNode->addEdge(rootVal);
+                return { cf1, derefNode };
+            }
+        }
+        return { cf1, val };
+    }
 
     if (auto* binaryExpr = dynamicDowncast<AST::BinaryExpression>(expression)) {
         bool isShortCircuit = binaryExpr->operation() == AST::BinaryOperation::ShortCircuitAnd
@@ -1173,6 +1226,12 @@ std::pair<Node*, Node*> UniformityGraph::processExpression(Node* cf, AST::Expres
         auto* result = info.createNode(&expression);
         result->addEdge(v1);
         result->addEdge(v2);
+        if (indexExpr->base().inferredType() && std::holds_alternative<Types::Pointer>(*indexExpr->base().inferredType())) {
+            if (auto* rootIdent = rootIdentifier(indexExpr->base())) {
+                if (auto* rootVal = info.getVariable(rootIdent->identifier()))
+                    result->addEdge(rootVal);
+            }
+        }
         return { cf2, result };
     }
 
@@ -1181,7 +1240,18 @@ std::pair<Node*, Node*> UniformityGraph::processExpression(Node* cf, AST::Expres
             if (unaryBase->operation() == AST::UnaryOperation::AddressOf)
                 return processExpression(cf, unaryBase->expression());
         }
-        return processExpression(cf, fieldExpr->base());
+        auto [cf1, val] = processExpression(cf, fieldExpr->base());
+        if (fieldExpr->base().inferredType() && std::holds_alternative<Types::Pointer>(*fieldExpr->base().inferredType())) {
+            if (auto* rootIdent = rootIdentifier(fieldExpr->base())) {
+                if (auto* rootVal = info.getVariable(rootIdent->identifier())) {
+                    auto* result = info.createNode(&expression);
+                    result->addEdge(val);
+                    result->addEdge(rootVal);
+                    return { cf1, result };
+                }
+            }
+        }
+        return { cf1, val };
     }
 
     return { cf, cf };
@@ -1226,7 +1296,7 @@ UniformityGraph::LValue UniformityGraph::processLValueExpression(Node* cf, AST::
     auto& info = *m_currentFunction;
 
     if (auto* identExpr = dynamicDowncast<AST::IdentifierExpression>(expr)) {
-        auto& name = identExpr->identifier().id();
+        auto& name = identExpr->identifier();
         auto* value = info.createNode(&expr);
 
         if (isPartialReference) {
@@ -1235,7 +1305,7 @@ UniformityGraph::LValue UniformityGraph::processLValueExpression(Node* cf, AST::
                 value->addEdge(oldValue);
         }
 
-        return { cf, value, name };
+        return { cf, value, name.id() };
     }
 
     if (auto* indexExpr = dynamicDowncast<AST::IndexAccessExpression>(expr)) {
@@ -1245,8 +1315,31 @@ UniformityGraph::LValue UniformityGraph::processLValueExpression(Node* cf, AST::
         return { cf2, lhsValue, rootIdent };
     }
 
-    if (auto* fieldExpr = dynamicDowncast<AST::FieldAccessExpression>(expr))
+    if (auto* fieldExpr = dynamicDowncast<AST::FieldAccessExpression>(expr)) {
+        if (!isPartialReference) {
+            AST::Expression* root = &expr;
+            while (auto* fa = dynamicDowncast<AST::FieldAccessExpression>(*root)) {
+                auto* baseType = fa->base().inferredType();
+                if (auto* ref = std::get_if<Types::Reference>(baseType))
+                    baseType = ref->element;
+                else if (auto* ptr = std::get_if<Types::Pointer>(baseType))
+                    baseType = ptr->element;
+                if (!baseType || !std::holds_alternative<Types::Vector>(*baseType))
+                    break;
+                root = &fa->base();
+            }
+            if (root != &expr) {
+                auto* rootType = root->inferredType();
+                if (auto* ref = std::get_if<Types::Reference>(rootType))
+                    rootType = ref->element;
+                else if (auto* ptr = std::get_if<Types::Pointer>(rootType))
+                    rootType = ptr->element;
+                if (auto* vecType = std::get_if<Types::Vector>(rootType); vecType && length(fieldExpr->fieldName().id()) == vecType->size)
+                    return processLValueExpression(cf, *root, false);
+            }
+        }
         return processLValueExpression(cf, fieldExpr->base(), true);
+    }
 
     if (auto* identityExpr = dynamicDowncast<AST::IdentityExpression>(expr))
         return processLValueExpression(cf, identityExpr->expression(), isPartialReference);
@@ -1257,6 +1350,19 @@ UniformityGraph::LValue UniformityGraph::processLValueExpression(Node* cf, AST::
     if (auto* derefExpr = dynamicDowncast<AST::PointerDereferenceExpression>(expr))
         return processLValueExpression(cf, derefExpr->target(), isPartialReference);
 
+    if (auto* callExpr = dynamicDowncast<AST::CallExpression>(expr)) {
+        if (callExpr->isBufferViewCall() && callExpr->arguments().size() >= 2) {
+            auto [cf1, lhsValue, rootIdent] = processLValueExpression(cf, callExpr->arguments()[0], true);
+            Node* cfCur = cf1;
+            for (unsigned i = 1; i < callExpr->arguments().size(); ++i) {
+                auto [cfNext, argVal] = processExpression(cfCur, callExpr->arguments()[i]);
+                lhsValue->addEdge(argVal);
+                cfCur = cfNext;
+            }
+            return { cfCur, lhsValue, rootIdent };
+        }
+    }
+
     return { cf, info.createNode(), { } };
 }
 
@@ -1265,9 +1371,11 @@ std::pair<Node*, Node*> UniformityGraph::processCall(Node* cf, AST::CallExpressi
     auto& info = *m_currentFunction;
 
     auto* target = dynamicDowncast<AST::IdentifierExpression>(call.target());
-    String name;
+    RefPtr<StringImpl> name;
     if (target)
         name = target->identifier().id();
+    else if (auto* elaboratedTarget = dynamicDowncast<AST::ElaboratedTypeExpression>(call.target()))
+        name = elaboratedTarget->base().id();
 
     Node* cfLastArg = cf;
     Vector<Node*> args;
@@ -1288,7 +1396,7 @@ std::pair<Node*, Node*> UniformityGraph::processCall(Node* cf, AST::CallExpressi
             auto* argContents = info.createNode(&call);
             auto* rootIdent = rootIdentifier(arg);
             if (rootIdent) {
-                auto* rootVal = info.getVariable(rootIdent->identifier().id());
+                auto* rootVal = info.getVariable(rootIdent->identifier());
                 if (rootVal)
                     argContents->addEdge(rootVal);
             }
@@ -1313,7 +1421,7 @@ std::pair<Node*, Node*> UniformityGraph::processCall(Node* cf, AST::CallExpressi
     std::optional<unsigned> subgroupUniformArgIndex;
     bool resultIsUniformRegardlessOfArgs = false;
 
-    if (!name.isEmpty()) {
+    if (!isEmpty(name)) {
         auto it = m_functions.find(name);
         if (it != m_functions.end()) {
             funcInfo = &it->value;
@@ -1412,7 +1520,7 @@ std::pair<Node*, Node*> UniformityGraph::processCall(Node* cf, AST::CallExpressi
                 // Barriers are a workgroup concern; they impose no requirement at subgroup scope.
                 if (!m_analyzingSubgroupScope)
                     callSiteTag = CallSiteTag::RequiredToBeUniform;
-            } else if (name == "workgroupUniformLoad"_s) {
+            } else if (equal(name, "workgroupUniformLoad"_s)) {
                 if (!m_analyzingSubgroupScope)
                     callSiteTag = CallSiteTag::RequiredToBeUniform;
             } else if (derivativeFunctions.contains(name)) {
@@ -1433,7 +1541,7 @@ std::pair<Node*, Node*> UniformityGraph::processCall(Node* cf, AST::CallExpressi
                         callSiteTag = CallSiteTag::RequiredToBeUniform;
                     // subgroupShuffleUp/Down require a uniform `delta`, and subgroupShuffleXor
                     // a uniform `mask` (argument index 1).
-                    if (name == "subgroupShuffleUp"_s || name == "subgroupShuffleDown"_s || name == "subgroupShuffleXor"_s)
+                    if (equal(name, "subgroupShuffleUp"_s) || equal(name, "subgroupShuffleDown"_s) || equal(name, "subgroupShuffleXor"_s))
                         subgroupUniformArgIndex = 1;
                 }
                 // At subgroup scope, the reduction/broadcast ops produce a uniform result;
@@ -1444,7 +1552,7 @@ std::pair<Node*, Node*> UniformityGraph::processCall(Node* cf, AST::CallExpressi
                     functionTag = FunctionTag::ReturnValueMayBeNonUniform;
             } else if (atomicFunctions.contains(name))
                 functionTag = FunctionTag::ReturnValueMayBeNonUniform;
-            else if (name == "textureLoad"_s) {
+            else if (equal(name, "textureLoad"_s)) {
                 auto* argType = call.arguments()[0].inferredType();
                 if (auto* texStorage = std::get_if<Types::TextureStorage>(argType)) {
                     if (texStorage->access == AccessMode::ReadWrite)
@@ -1461,19 +1569,21 @@ std::pair<Node*, Node*> UniformityGraph::processCall(Node* cf, AST::CallExpressi
 
     result->addEdge(cfAfter);
 
+    HashSet<RefPtr<StringImpl>> updatedPointerRoots;
     for (unsigned i = 0; i < args.size(); ++i) {
         if (funcInfo) {
-            auto& paramInfo = funcInfo->parameters[i];
+            Borrow funcParameters { funcInfo->parameters };
+            auto& paramInfo = funcParameters[i];
 
             switch (paramInfo.tagDirect.tag) {
             case ParameterTag::ValueRequiredToBeUniform:
                 if (auto* node = info.requiredToBeUniformForSeverity(paramInfo.tagDirect.severity))
-                    node->addEdge(args[i]);
+                    node->addEdge(borrow(args)[i]);
                 break;
             case ParameterTag::ContentsRequiredToBeUniform:
                 if (ptrArgContents[i]) {
                     if (auto* node = info.requiredToBeUniformForSeverity(paramInfo.tagDirect.severity))
-                        node->addEdge(ptrArgContents[i]);
+                        node->addEdge(borrow(ptrArgContents)[i]);
                 }
                 break;
             case ParameterTag::NoRestriction:
@@ -1482,11 +1592,11 @@ std::pair<Node*, Node*> UniformityGraph::processCall(Node* cf, AST::CallExpressi
 
             switch (paramInfo.tagRetval) {
             case ParameterTag::ValueRequiredToBeUniform:
-                result->addEdge(args[i]);
+                result->addEdge(borrow(args)[i]);
                 break;
             case ParameterTag::ContentsRequiredToBeUniform:
                 if (ptrArgContents[i])
-                    result->addEdge(ptrArgContents[i]);
+                    result->addEdge(borrow(ptrArgContents)[i]);
                 break;
             case ParameterTag::NoRestriction:
                 break;
@@ -1501,19 +1611,29 @@ std::pair<Node*, Node*> UniformityGraph::processCall(Node* cf, AST::CallExpressi
                 else {
                     ptrResult->addEdge(callNode);
                     for (auto j : paramInfo.ptrOutputSourceParamValues)
-                        ptrResult->addEdge(args[j]);
+                        ptrResult->addEdge(borrow(args)[j]);
                     for (auto j : paramInfo.ptrOutputSourceParamContents) {
                         if (ptrArgContents[j])
-                            ptrResult->addEdge(ptrArgContents[j]);
+                            ptrResult->addEdge(borrow(ptrArgContents)[j]);
                     }
                 }
 
                 auto* rootIdent = rootIdentifier(arg);
-                if (rootIdent)
-                    info.setVariable(rootIdent->identifier().id(), ptrResult);
+                if (rootIdent) {
+                    const auto& rootName = rootIdent->identifier();
+                    if (!updatedPointerRoots.add(RefPtr { rootName.id() }).isNewEntry) {
+                        if (auto* priorResult = info.getVariable(rootName)) {
+                            auto* merged = info.createNode(&call);
+                            merged->addEdge(priorResult);
+                            merged->addEdge(ptrResult);
+                            ptrResult = merged;
+                        }
+                    }
+                    info.setVariable(rootName, ptrResult);
+                }
             }
         } else {
-            if (name == "workgroupUniformLoad"_s && !m_analyzingSubgroupScope) {
+            if (equal(name, "workgroupUniformLoad"_s) && !m_analyzingSubgroupScope) {
                 // workgroupUniformLoad requires the pointer VALUE to be
                 // uniform (same memory location across invocations), but
                 // NOT the contents. For pointer parameters, args[i] reaches
@@ -1521,11 +1641,11 @@ std::pair<Node*, Node*> UniformityGraph::processCall(Node* cf, AST::CallExpressi
                 // getParamTag to incorrectly tag as ContentsRequiredToBeUniform.
                 // Use paramInfo.value instead to get ValueRequiredToBeUniform.
                 // This is a workgroup concern, so it does not apply at subgroup scope.
-                auto* ptrValueNode = args[i];
+                auto* ptrValueNode = copy(args[i]);
                 auto* rootId = rootIdentifier(call.arguments()[i]);
                 if (rootId) {
                     for (auto& paramInfo : info.parameters) {
-                        if (paramInfo.name == rootId->identifier().id() && paramInfo.ptrInputContents) {
+                        if (equal(paramInfo.name, rootId->identifier().id()) && paramInfo.ptrInputContents) {
                             ptrValueNode = paramInfo.value;
                             break;
                         }
@@ -1533,16 +1653,27 @@ std::pair<Node*, Node*> UniformityGraph::processCall(Node* cf, AST::CallExpressi
                 }
                 if (auto* node = info.requiredToBeUniformForSeverity(callSiteSeverity))
                     node->addEdge(ptrValueNode);
+            } else if ((name == "bufferLength"_s || name == "arrayLength"_s || call.isBufferViewCall()) && !i) {
+                auto* ptrValueNode = copy(args[0]);
+                if (auto* rootId = rootIdentifier(call.arguments()[0])) {
+                    for (auto& paramInfo : info.parameters) {
+                        if (equal(paramInfo.name, rootId->identifier().id()) && paramInfo.ptrInputContents) {
+                            ptrValueNode = paramInfo.value;
+                            break;
+                        }
+                    }
+                }
+                result->addEdge(ptrValueNode);
             } else {
                 // A subgroup reduction/broadcast at subgroup scope yields a uniform
                 // result regardless of whether its inputs are uniform, so its result
                 // must not inherit argument non-uniformity.
                 if (!resultIsUniformRegardlessOfArgs)
-                    result->addEdge(args[i]);
+                    result->addEdge(borrow(args)[i]);
                 // subgroupShuffleUp/Down `delta` and subgroupShuffleXor `mask` must be uniform.
                 if (subgroupUniformArgIndex && *subgroupUniformArgIndex == i) {
                     if (auto* node = info.requiredToBeUniformForSeverity(callSiteSeverity))
-                        node->addEdge(args[i]);
+                        node->addEdge(borrow(args)[i]);
                 }
             }
         }

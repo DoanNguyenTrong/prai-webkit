@@ -27,12 +27,13 @@
 #include "TestSyncData.h"
 
 #include <wtf/EnumTraits.h>
+#include <wtf/text/TextStream.h>
 
 namespace WebCore {
 
 void TestSyncData::update(const TestSyncSerializationData& data)
 {
-    switch (data.type) {
+    switch (static_cast<TestSyncDataType>(data.value.index())) {
     case TestSyncDataType::MainFrameURLChange:
         mainFrameURLChange = std::get<std::to_underlying(TestSyncDataType::MainFrameURLChange)>(data.value);
         break;
@@ -41,6 +42,9 @@ void TestSyncData::update(const TestSyncSerializationData& data)
         break;
     case TestSyncDataType::UserDidInteractWithPage:
         userDidInteractWithPage = std::get<std::to_underlying(TestSyncDataType::UserDidInteractWithPage)>(data.value);
+        break;
+    case TestSyncDataType::DefaultsToTrue:
+        defaultsToTrue = std::get<std::to_underlying(TestSyncDataType::DefaultsToTrue)>(data.value);
         break;
     case TestSyncDataType::AnotherOne:
         anotherOne = std::get<std::to_underlying(TestSyncDataType::AnotherOne)>(data.value);
@@ -62,6 +66,7 @@ TestSyncData::TestSyncData(
       URL mainFrameURLChange
     , bool isAutofocusProcessed
     , bool userDidInteractWithPage
+    , bool defaultsToTrue
     , StringifyThis anotherOne
 #if ENABLE(DOM_AUDIO_SESSION)
     , WebCore::DOMAudioSessionType audioSessionType
@@ -71,12 +76,63 @@ TestSyncData::TestSyncData(
     : mainFrameURLChange(mainFrameURLChange)
     , isAutofocusProcessed(isAutofocusProcessed)
     , userDidInteractWithPage(userDidInteractWithPage)
+    , defaultsToTrue(defaultsToTrue)
     , anotherOne(anotherOne)
 #if ENABLE(DOM_AUDIO_SESSION)
     , audioSessionType(audioSessionType)
 #endif
     , multipleHeaders(multipleHeaders)
 {
+}
+
+WTF::TextStream& operator<<(WTF::TextStream& ts, const TestSyncData& data)
+{
+    WTF::TextStream::GroupScope scope(ts);
+    ts << "TestSyncData"_s;
+    ts.dumpProperty("mainFrameURLChange"_s, ValueOrEllipsis(data.mainFrameURLChange));
+    ts.dumpProperty("isAutofocusProcessed"_s, ValueOrEllipsis(data.isAutofocusProcessed));
+    ts.dumpProperty("userDidInteractWithPage"_s, ValueOrEllipsis(data.userDidInteractWithPage));
+    ts.dumpProperty("defaultsToTrue"_s, ValueOrEllipsis(data.defaultsToTrue));
+    ts.dumpProperty("anotherOne"_s, ValueOrEllipsis(data.anotherOne));
+#if ENABLE(DOM_AUDIO_SESSION)
+    ts.dumpProperty("audioSessionType"_s, ValueOrEllipsis(data.audioSessionType));
+#endif
+    ts.dumpProperty("multipleHeaders"_s, ValueOrEllipsis(data.multipleHeaders));
+    return ts;
+}
+
+WTF::TextStream& operator<<(WTF::TextStream& ts, const TestSyncSerializationData& data)
+{
+    WTF::TextStream::GroupScope scope(ts);
+    ts << "TestSyncSerializationData"_s;
+    switch (static_cast<TestSyncDataType>(data.value.index())) {
+    case TestSyncDataType::MainFrameURLChange:
+        ts.dumpProperty("mainFrameURLChange"_s, ValueOrEllipsis(std::get<std::to_underlying(TestSyncDataType::MainFrameURLChange)>(data.value)));
+        break;
+    case TestSyncDataType::IsAutofocusProcessed:
+        ts.dumpProperty("isAutofocusProcessed"_s, ValueOrEllipsis(std::get<std::to_underlying(TestSyncDataType::IsAutofocusProcessed)>(data.value)));
+        break;
+    case TestSyncDataType::UserDidInteractWithPage:
+        ts.dumpProperty("userDidInteractWithPage"_s, ValueOrEllipsis(std::get<std::to_underlying(TestSyncDataType::UserDidInteractWithPage)>(data.value)));
+        break;
+    case TestSyncDataType::DefaultsToTrue:
+        ts.dumpProperty("defaultsToTrue"_s, ValueOrEllipsis(std::get<std::to_underlying(TestSyncDataType::DefaultsToTrue)>(data.value)));
+        break;
+    case TestSyncDataType::AnotherOne:
+        ts.dumpProperty("anotherOne"_s, ValueOrEllipsis(std::get<std::to_underlying(TestSyncDataType::AnotherOne)>(data.value)));
+        break;
+#if ENABLE(DOM_AUDIO_SESSION)
+    case TestSyncDataType::AudioSessionType:
+        ts.dumpProperty("audioSessionType"_s, ValueOrEllipsis(std::get<std::to_underlying(TestSyncDataType::AudioSessionType)>(data.value)));
+        break;
+#endif
+    case TestSyncDataType::MultipleHeaders:
+        ts.dumpProperty("multipleHeaders"_s, ValueOrEllipsis(std::get<std::to_underlying(TestSyncDataType::MultipleHeaders)>(data.value)));
+        break;
+    default:
+        RELEASE_ASSERT_NOT_REACHED();
+    }
+    return ts;
 }
 
 } // namespace WebCore

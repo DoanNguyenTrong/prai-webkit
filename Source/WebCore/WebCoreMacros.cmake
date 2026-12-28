@@ -28,7 +28,7 @@ macro(MAKE_JS_FILE_ARRAYS _output_cpp _output_h _namespace _scripts _scripts_dep
 endmacro()
 
 
-option(SHOW_BINDINGS_GENERATION_PROGRESS "Show progress of generating bindings" OFF)
+option(SHOW_BINDINGS_GENERATION_PROGRESS "Show progress of generating bindings (not with Ninja, which buffers the output)" OFF)
 
 # Helper macro which wraps generate-bindings-all.pl script.
 #   target is a new target name to be added
@@ -59,7 +59,7 @@ option(SHOW_BINDINGS_GENERATION_PROGRESS "Show progress of generating bindings" 
 #       parallelism win.
 function(GENERATE_BINDINGS target)
     set(options)
-    set(oneValueArgs OUTPUT_SOURCE BASE_DIR FEATURES DESTINATION GENERATOR SUPPLEMENTAL_DEPFILE)
+    set(oneValueArgs OUTPUT_SOURCE BASE_DIR FEATURES DESTINATION GENERATOR SUPPLEMENTAL_DEPFILE INSPECTOR_NATIVE_FUNCTION_PARAMETERS_FILE)
     set(multiValueArgs INPUT_FILES SUPPLEMENTAL_IDL_FILES PP_INPUT_FILES INCLUDED_FILES PP_EXTRA_OUTPUT PP_EXTRA_ARGS EXTRA_OUTPUT)
     cmake_parse_arguments(arg "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
     set(binding_generator ${WEBCORE_DIR}/bindings/scripts/generate-bindings-all.pl)
@@ -106,19 +106,19 @@ function(GENERATE_BINDINGS target)
     foreach (f ${_abs_input_files} ${_abs_supplemental_files})
         set(content "${content}${f}\n")
     endforeach ()
-    file(WRITE ${idl_files_list} ${content})
+    file(CONFIGURE OUTPUT ${idl_files_list} CONTENT "@content@" @ONLY)
 
     set(pp_content)
     foreach (f ${_abs_pp_input_files})
         set(pp_content "${pp_content}${f}\n")
     endforeach ()
-    file(WRITE ${pp_idl_files_list} ${pp_content})
+    file(CONFIGURE OUTPUT ${pp_idl_files_list} CONTENT "@pp_content@" @ONLY)
 
     set(include_content)
     foreach (f ${_abs_input_files} ${_abs_supplemental_files} ${_abs_included_files})
         set(include_content "${include_content}${f}\n")
     endforeach ()
-    file(WRITE ${included_idl_files_list} ${include_content})
+    file(CONFIGURE OUTPUT ${included_idl_files_list} CONTENT "@include_content@" @ONLY)
 
     set(args
         --defines ${arg_FEATURES}
@@ -130,6 +130,9 @@ function(GENERATE_BINDINGS target)
         --idlAttributesFile ${idl_attributes_file}
         --ignoreStandaloneConstructorAttributes
     )
+    if (WEBKIT_PLATFORM_FEATURE_DEFINES_FILE)
+        list(APPEND args --defines-file ${WEBKIT_PLATFORM_FEATURE_DEFINES_FILE})
+    endif ()
     if (arg_SUPPLEMENTAL_DEPFILE)
         list(APPEND args --supplementalDependencyFile ${arg_SUPPLEMENTAL_DEPFILE})
     endif ()
@@ -153,6 +156,9 @@ function(GENERATE_BINDINGS target)
         # Settings can be removed also which requires regeneration.
         ${WTF_WEB_PREFERENCES}
     )
+    if (WEBKIT_PLATFORM_FEATURE_DEFINES_FILE)
+        list(APPEND common_generator_dependencies ${WEBKIT_PLATFORM_FEATURE_DEFINES_FILE})
+    endif ()
     if (EXISTS ${WEBCORE_DIR}/bindings/scripts/CodeGenerator${arg_GENERATOR}.pm)
         list(APPEND common_generator_dependencies ${WEBCORE_DIR}/bindings/scripts/CodeGenerator${arg_GENERATOR}.pm)
     endif ()
@@ -178,7 +184,7 @@ function(GENERATE_BINDINGS target)
     endforeach ()
 
     set(${arg_OUTPUT_SOURCE} ${${arg_OUTPUT_SOURCE}} ${gen_sources} PARENT_SCOPE)
-    if (SHOW_BINDINGS_GENERATION_PROGRESS)
+    if (SHOW_BINDINGS_GENERATION_PROGRESS AND NOT CMAKE_GENERATOR MATCHES "Ninja")
         list(APPEND args --showProgress)
     endif ()
 
@@ -198,11 +204,6 @@ function(GENERATE_BINDINGS target)
         list(APPEND _byproducts ${arg_SUPPLEMENTAL_DEPFILE})
     endif ()
 
-    set(_uses_terminal)
-    if (SHOW_BINDINGS_GENERATION_PROGRESS)
-        set(_uses_terminal USES_TERMINAL)
-    endif ()
-
     add_custom_command(
         OUTPUT ${_stamp_file}
         COMMAND ${PERL_EXECUTABLE} ${binding_generator} ${args}
@@ -217,9 +218,22 @@ function(GENERATE_BINDINGS target)
         WORKING_DIRECTORY ${arg_BASE_DIR}
         COMMENT "Generate bindings (${target})"
         VERBATIM
-        BYPRODUCTS ${_byproducts}
-        ${_uses_terminal})
+        BYPRODUCTS ${_byproducts})
     add_custom_target(${target} DEPENDS ${_stamp_file})
+
+    if (arg_INSPECTOR_NATIVE_FUNCTION_PARAMETERS_FILE)
+        add_custom_command(
+            OUTPUT ${arg_INSPECTOR_NATIVE_FUNCTION_PARAMETERS_FILE}
+            COMMAND ${PERL_EXECUTABLE} ${WEBCORE_DIR}/bindings/scripts/combine-inspector-native-function-parameters.pl --idlFilesList ${included_idl_files_list} --output ${arg_INSPECTOR_NATIVE_FUNCTION_PARAMETERS_FILE}
+            DEPENDS
+                ${_stamp_file}
+                ${WEBCORE_DIR}/bindings/scripts/combine-inspector-native-function-parameters.pl
+                ${included_idl_files_list}
+            WORKING_DIRECTORY ${arg_BASE_DIR}
+            COMMENT "Combine Web Inspector native function parameters (${target})"
+            VERBATIM)
+        add_custom_target(${target}-inspector-native-function-parameters DEPENDS ${arg_INSPECTOR_NATIVE_FUNCTION_PARAMETERS_FILE})
+    endif ()
 endfunction()
 
 

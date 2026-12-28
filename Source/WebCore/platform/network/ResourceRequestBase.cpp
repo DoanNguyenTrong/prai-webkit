@@ -35,6 +35,7 @@
 #include "ResourceResponse.h"
 #include "SecurityOrigin.h"
 #include "SecurityPolicy.h"
+#include <wtf/Borrow.h>
 #include <wtf/PointerComparison.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -52,7 +53,7 @@ double ResourceRequestBase::s_defaultTimeoutInterval = 0;
 
 inline const ResourceRequest& ResourceRequestBase::asResourceRequest() const
 {
-    return *static_cast<const ResourceRequest*>(this);
+    return downcast<ResourceRequest>(*this);
 }
 
 ResourceRequest ResourceRequestBase::isolatedCopy() const
@@ -64,14 +65,14 @@ ResourceRequest ResourceRequestBase::isolatedCopy() const
 
 void ResourceRequestBase::setAsIsolatedCopy(const ResourceRequest& other)
 {
-    setURL(other.url().isolatedCopy());
+    setURL(URL { other.url() });
     setCachePolicy(other.cachePolicy());
     setTimeoutInterval(other.timeoutInterval());
-    setFirstPartyForCookies(other.firstPartyForCookies().isolatedCopy());
-    setHTTPMethod(other.httpMethod().isolatedCopy());
-    setPriority(other.priority());
+    setFirstPartyForCookies(other.firstPartyForCookies());
+    setHTTPMethod(other.httpMethod());
+    setInternalPriority(other.internalPriority());
     setRequester(other.requester());
-    setInitiatorIdentifier(other.initiatorIdentifier().isolatedCopy());
+    setInitiatorIdentifier(other.initiatorIdentifier());
     setShouldBlockThirdPartyStorage(other.shouldBlockThirdPartyStorage());
 
     if (auto inspectorInitiatorNodeIdentifier = other.inspectorInitiatorNodeIdentifier())
@@ -82,17 +83,17 @@ void ResourceRequestBase::setAsIsolatedCopy(const ResourceRequest& other)
     setIsTopSite(other.isTopSite());
 
     updateResourceRequest();
-    m_requestData.m_httpHeaderFields = other.httpHeaderFields().isolatedCopy();
+    m_requestData.m_httpHeaderFields = other.httpHeaderFields();
 
     size_t encodingCount = other.m_requestData.m_responseContentDispositionEncodingFallbackArray.size();
     if (encodingCount > 0) {
-        String encoding1 = other.m_requestData.m_responseContentDispositionEncodingFallbackArray[0].isolatedCopy();
+        String encoding1 = other.m_requestData.m_responseContentDispositionEncodingFallbackArray[0];
         String encoding2;
         String encoding3;
         if (encodingCount > 1) {
-            encoding2 = other.m_requestData.m_responseContentDispositionEncodingFallbackArray[1].isolatedCopy();
+            encoding2 = copy(other.m_requestData.m_responseContentDispositionEncodingFallbackArray[1]);
             if (encodingCount > 2)
-                encoding3 = other.m_requestData.m_responseContentDispositionEncodingFallbackArray[2].isolatedCopy();
+                encoding3 = copy(other.m_requestData.m_responseContentDispositionEncodingFallbackArray[2]);
         }
         ASSERT(encodingCount <= 3);
         setResponseContentDispositionEncodingFallbackArray(encoding1, encoding2, encoding3);
@@ -105,6 +106,7 @@ void ResourceRequestBase::setAsIsolatedCopy(const ResourceRequest& other)
     setUseAdvancedPrivacyProtections(other.useAdvancedPrivacyProtections());
     setDidFilterLinkDecoration(other.didFilterLinkDecoration());
     setIsPrivateTokenUsageByThirdPartyAllowed(other.isPrivateTokenUsageByThirdPartyAllowed());
+    setLatchedThirdPartyCookieBlockingDecision(other.latchedThirdPartyCookieBlockingDecision());
 }
 
 bool ResourceRequestBase::isEmpty() const
@@ -131,6 +133,9 @@ const URL& ResourceRequestBase::url() const
 void ResourceRequestBase::setURL(URL&& url, bool didFilterLinkDecoration)
 {
     updateResourceRequest();
+
+    if (m_requestData.m_url == url && m_requestData.m_didFilterLinkDecoration == didFilterLinkDecoration)
+        return;
 
     m_requestData.m_url = WTF::move(url);
     m_requestData.m_didFilterLinkDecoration = didFilterLinkDecoration;
@@ -167,7 +172,7 @@ ResourceRequest ResourceRequestBase::redirectedRequest(const ResourceResponse& r
     auto location = redirectResponse.httpHeaderField(HTTPHeaderName::Location);
 
     // https://fetch.spec.whatwg.org/#concept-response-location-url
-    auto url = location.isEmpty() ? URL { } : URL { redirectResponse.url(), location };
+    auto url = location.isEmpty() ? URL { } : URL { redirectResponse.url(), location.impl() };
     if (shouldSetHash == ShouldSetHash::Yes && url.fragmentIdentifier().isEmpty() && !redirectResponse.url().fragmentIdentifier().isEmpty())
         url.setFragmentIdentifier(redirectResponse.url().fragmentIdentifier());
 
@@ -210,7 +215,8 @@ bool ResourceRequestBase::upgradeInsecureRequestIfNeeded(URL& url, ShouldUpgrade
         return false;
 
     // Do not automatically upgrade localhost or IP address connections unless the CSP policy requires it.
-    bool isHostLocalhostOrIPaddress = SecurityOrigin::isLocalhostAddress(url.host()) || URL::hostIsIPAddress(url.host());
+    auto host = url.host();
+    bool isHostLocalhostOrIPaddress = SecurityOrigin::isLocalhostAddress(host) || URL::hostIsIPAddress(host);
     if (isHostLocalhostOrIPaddress && shouldUpgradeLocalhostAndIPAddress == ShouldUpgradeLocalhostAndIPAddress::No)
         return false;
 
@@ -458,7 +464,7 @@ void ResourceRequestBase::setHTTPReferrer(const String& httpReferrer)
     constexpr size_t maxLength = 4096;
     if (httpReferrer.length() > maxLength) {
         RELEASE_LOG(Loading, "Truncating HTTP referer");
-        String origin = URL(SecurityOrigin::create(URL { httpReferrer })->toString()).string();
+        String origin = URL((SecurityOrigin::create(URL { httpReferrer.impl() })->toString()).releaseImpl()).string();
         if (origin.length() <= maxLength)
             setHTTPHeaderField(HTTPHeaderName::Referer, origin);
     } else
@@ -470,7 +476,7 @@ void ResourceRequestBase::setExistingHTTPReferrerToOriginString()
     if (!hasHTTPReferrer())
         return;
 
-    setHTTPHeaderField(HTTPHeaderName::Referer, SecurityPolicy::referrerToOriginString(URL { httpReferrer() }));
+    setHTTPHeaderField(HTTPHeaderName::Referer, SecurityPolicy::referrerToOriginString(URL { httpReferrer().releaseImpl() }));
 }
     
 void ResourceRequestBase::clearHTTPReferrer()
@@ -604,21 +610,21 @@ void ResourceRequestBase::setAllowCookies(bool allowCookies)
     m_platformRequestUpdated = false;
 }
 
-ResourceLoadPriority ResourceRequestBase::priority() const
+ResourceLoadPriority ResourceRequestBase::internalPriority() const
 {
     updateResourceRequest();
 
-    return m_requestData.m_priority;
+    return m_requestData.m_internalPriority;
 }
 
-void ResourceRequestBase::setPriority(ResourceLoadPriority priority)
+void ResourceRequestBase::setInternalPriority(ResourceLoadPriority priority)
 {
     updateResourceRequest();
 
-    if (m_requestData.m_priority == priority)
+    if (m_requestData.m_internalPriority == priority)
         return;
 
-    m_requestData.m_priority = priority;
+    m_requestData.m_internalPriority = priority;
 
     m_platformRequestUpdated = false;
 }
@@ -736,6 +742,11 @@ void ResourceRequestBase::setWasSchemeOptimisticallyUpgraded(bool wasSchemeOptim
     m_requestData.m_wasSchemeOptimisticallyUpgraded = wasSchemeOptimisticallyUpgraded;
 }
 
+void ResourceRequestBase::setLatchedThirdPartyCookieBlockingDecision(ThirdPartyCookieBlockingDecision decision)
+{
+    m_requestData.m_latchedThirdPartyCookieBlockingDecision = decision;
+}
+
 bool equalIgnoringHeaderFields(const ResourceRequestBase& a, const ResourceRequestBase& b)
 {
     if (a.url() != b.url())
@@ -762,7 +773,7 @@ bool equalIgnoringHeaderFields(const ResourceRequestBase& a, const ResourceReque
     if (a.allowCookies() != b.allowCookies())
         return false;
     
-    if (a.priority() != b.priority())
+    if (a.internalPriority() != b.internalPriority())
         return false;
 
     if (a.requester() != b.requester())

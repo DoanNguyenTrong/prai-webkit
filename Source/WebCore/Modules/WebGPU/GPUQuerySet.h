@@ -25,9 +25,12 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
+#include "EventTarget.h"
 #include "GPUQuerySetDescriptor.h"
 #include "GPUQueryType.h"
-#include "WebGPUQuerySet.h"
+#include <WebCore/WebGPUCppAPI.h>
 #include <wtf/Ref.h>
 #include <wtf/RefCountedAndCanMakeWeakPtr.h>
 #include <wtf/WeakPtr.h>
@@ -35,29 +38,39 @@
 
 namespace WebCore {
 
+class GPUDevice;
+
 class GPUQuerySet : public RefCountedAndCanMakeWeakPtr<GPUQuerySet> {
 public:
-    static Ref<GPUQuerySet> create(Ref<WebGPU::QuerySet>&& backing, const GPUQuerySetDescriptor& descriptor)
+    static Ref<GPUQuerySet> create(Ref<::WebGPU::QuerySet>&& backing, const GPUQuerySetDescriptor& descriptor, GPUDevice& device)
     {
-        return adoptRef(*new GPUQuerySet(WTF::move(backing), descriptor));
+        return adoptRef(*new GPUQuerySet(WTF::move(backing), descriptor, device));
     }
 
-    String NODELETE label() const;
+    NODELETE String label() const;
     void setLabel(String&&);
 
     void destroy();
 
-    WebGPU::QuerySet& backing() { return m_backing; }
-    const WebGPU::QuerySet& backing() const { return m_backing; }
+    ::WebGPU::QuerySet& backing() LIFETIME_BOUND { return m_backing; }
+    const ::WebGPU::QuerySet& backing() const LIFETIME_BOUND { return m_backing; }
 
-    GPUQueryType NODELETE type() const;
-    GPUSize32Out NODELETE count() const;
+    NODELETE GPUQueryType type() const;
+    NODELETE GPUSize32Out count() const;
+
+    NODELETE GPUDevice* device() const;
+
+    bool hasActiveInspectorCanvasCallTracer() const;
 
 private:
-    GPUQuerySet(Ref<WebGPU::QuerySet>&& backing, const GPUQuerySetDescriptor&);
+    GPUQuerySet(Ref<::WebGPU::QuerySet>&&, const GPUQuerySetDescriptor&, GPUDevice&);
 
-    const Ref<WebGPU::QuerySet> m_backing;
+    const Ref<::WebGPU::QuerySet> m_backing;
     const GPUQuerySetDescriptor m_descriptor;
+    String m_label;
+    WeakPtr<GPUDevice, WeakPtrImplWithEventTargetData> m_device;
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

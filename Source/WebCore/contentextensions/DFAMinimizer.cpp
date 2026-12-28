@@ -31,17 +31,17 @@
 #include "DFA.h"
 #include "DFANode.h"
 #include "MutableRangeList.h"
+#include <wtf/Borrow.h>
 #include <wtf/HashMap.h>
 #include <wtf/Hasher.h>
 #include <wtf/Vector.h>
 
-namespace WebCore {
-namespace ContentExtensions {
+namespace WebCore::ContentExtensions {
 
 namespace {
 
 template<typename VectorType, typename Iterable, typename Function>
-static inline void NODELETE iterateIntersections(const VectorType& singularTransitionsFirsts, const Iterable& iterableTransitionList, NOESCAPE const Function& intersectionHandler)
+NODELETE static inline void iterateIntersections(const VectorType& singularTransitionsFirsts, const Iterable& iterableTransitionList, NOESCAPE const Function& intersectionHandler)
 {
     ASSERT(!singularTransitionsFirsts.isEmpty());
     auto otherIterator = iterableTransitionList.begin();
@@ -102,7 +102,7 @@ public:
         m_sets.append(SetDescriptor { start, size, 0 });
     }
 
-    void NODELETE setElementUnchecked(unsigned elementIndex, unsigned positionInPartition, unsigned setIndex)
+    NODELETE void setElementUnchecked(unsigned elementIndex, unsigned positionInPartition, unsigned setIndex)
     {
         ASSERT(setIndex < m_sets.size());
         m_partitionedElements[positionInPartition] = elementIndex;
@@ -110,7 +110,7 @@ public:
         m_elementToSetMap[elementIndex] = setIndex;
     }
 
-    unsigned NODELETE startOffsetOfSet(unsigned setIndex) const
+    NODELETE unsigned startOffsetOfSet(unsigned setIndex) const
     {
         return m_sets[setIndex].start;
     }
@@ -119,7 +119,8 @@ public:
     {
         // Swap the node with the first unmarked node.
         unsigned setIndex = m_elementToSetMap[elementIndex];
-        SetDescriptor& setDescriptor = m_sets[setIndex];
+        Borrow sets { m_sets };
+        auto& setDescriptor = sets[setIndex];
 
         unsigned elementPositionInPartition = m_elementPositionInPartitionedNodes[elementIndex];
         ASSERT(elementPositionInPartition >= setDescriptor.start);
@@ -150,10 +151,10 @@ public:
     void refineGeneration(NOESCAPE const Function& function)
     {
         for (unsigned setIndex : m_setsMarkedInCurrentGeneration) {
-            SetDescriptor& setDescriptor = m_sets[setIndex];
+            auto setDescriptor = m_sets[setIndex];
             if (setDescriptor.markedCount == setDescriptor.size) {
                 // Everything is marked, there is nothing to refine.
-                setDescriptor.markedCount = 0;
+                m_sets[setIndex].markedCount = 0;
                 continue;
             }
 
@@ -167,6 +168,7 @@ public:
                 newSet = { setDescriptor.start + setDescriptor.markedCount, setDescriptor.size - setDescriptor.markedCount, 0 };
             setDescriptor.size -= newSet.size;
             setDescriptor.markedCount = 0;
+            borrow(m_sets)[setIndex] = setDescriptor;
 
             unsigned newSetIndex = m_sets.size();
             m_sets.append(newSet);
@@ -183,24 +185,25 @@ public:
     template<typename Function>
     void iterateSet(unsigned setIndex, NOESCAPE const Function& function)
     {
-        SetDescriptor& setDescriptor = m_sets[setIndex];
+        Borrow sets { m_sets };
+        auto& setDescriptor = sets[setIndex];
         for (unsigned i = setDescriptor.start; i < setDescriptor.end(); ++i)
             function(m_partitionedElements[i]);
     }
 
     // Index of the set containing the Node.
-    unsigned NODELETE setIndex(unsigned elementIndex) const
+    NODELETE unsigned setIndex(unsigned elementIndex) const
     {
         return m_elementToSetMap[elementIndex];
     }
 
     // NodeIndex of the first element in the set.
-    unsigned NODELETE firstElementInSet(unsigned setIndex) const
+    NODELETE unsigned firstElementInSet(unsigned setIndex) const
     {
         return m_partitionedElements[m_sets[setIndex].start];
     }
 
-    unsigned NODELETE size() const
+    NODELETE unsigned size() const
     {
         return m_sets.size();
     }
@@ -211,8 +214,8 @@ private:
         unsigned size;
         unsigned markedCount;
 
-        unsigned NODELETE indexAfterMarkedElements() const { return start + markedCount; }
-        unsigned NODELETE end() const { return start + size; }
+        NODELETE unsigned indexAfterMarkedElements() const { return start + markedCount; }
+        NODELETE unsigned end() const { return start + size; }
     };
 
     // List of sets.
@@ -241,7 +244,7 @@ public:
 
         SingularTransitionsMutableRangeList singularTransitions;
         CounterConverter counterConverter;
-        for (const DFANode& node : dfa.nodes) {
+        for (const DFANode& node : borrow(dfa.nodes)) {
             if (node.isKilled())
                 continue;
             auto transitions = node.transitions(dfa);
@@ -263,7 +266,7 @@ public:
             return transition.first;
         });
 
-        for (const DFANode& node : dfa.nodes) {
+        for (const DFANode& node : borrow(dfa.nodes)) {
             if (node.isKilled())
                 continue;
             auto transitions = node.transitions(dfa);
@@ -293,8 +296,9 @@ public:
 
         Vector<uint32_t> transitionPerRangeOffset(FillWith { }, m_transitionPartition.size(), 0);
 
-        for (unsigned i = 0; i < dfa.nodes.size(); ++i) {
-            const DFANode& node = dfa.nodes[i];
+        Borrow nodes { dfa.nodes };
+        for (unsigned i = 0; i < nodes->size(); ++i) {
+            const auto& node = nodes[i];
             if (node.isKilled())
                 continue;
 
@@ -352,7 +356,7 @@ public:
         }
     }
 
-    unsigned NODELETE nodeReplacement(unsigned nodeIndex)
+    NODELETE unsigned nodeReplacement(unsigned nodeIndex)
     {
         unsigned setIndex = m_nodePartition.setIndex(nodeIndex);
         return m_nodePartition.firstElementInSet(setIndex);
@@ -364,12 +368,12 @@ private:
     };
 
     struct CounterConverter {
-        uint32_t NODELETE convert(uint32_t)
+        NODELETE uint32_t convert(uint32_t)
         {
             return 1;
         }
 
-        void NODELETE extend(uint32_t& destination, uint32_t)
+        NODELETE void extend(uint32_t& destination, uint32_t)
         {
             ++destination;
         }
@@ -398,13 +402,11 @@ struct ActionKey {
         , actionsLength(actionsLength)
         , state(Valid)
     {
-        WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-        hash = SuperFastHash::computeHash(std::span { reinterpret_cast<const char16_t*>(&dfa->actions[actionsStart]), actionsLength * sizeof(uint64_t) / sizeof(char16_t) });
-        WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+        hash = SuperFastHash::computeHash(spanReinterpretCast<const char16_t>(dfa->actions.subspan(actionsStart, actionsLength)));
     }
 
-    bool NODELETE isEmptyValue() const { return state == Empty; }
-    bool NODELETE isDeletedValue() const { return state == Deleted; }
+    NODELETE bool isEmptyValue() const { return state == Empty; }
+    NODELETE bool isDeletedValue() const { return state == Deleted; }
 
     unsigned hash { 0 };
     
@@ -420,12 +422,12 @@ struct ActionKey {
 };
 
 struct ActionKeyHash {
-    static unsigned NODELETE hash(const ActionKey& actionKey)
+    NODELETE static unsigned hash(const ActionKey& actionKey)
     {
         return actionKey.hash;
     }
 
-    static bool NODELETE equal(const ActionKey& a, const ActionKey& b)
+    NODELETE static bool equal(const ActionKey& a, const ActionKey& b)
     {
         if (a.state != b.state
             || a.dfa != b.dfa
@@ -437,11 +439,6 @@ struct ActionKeyHash {
         }
         return true;
     }
-    static const bool safeToCompareToEmptyOrDeleted = false;
-};
-
-struct ActionKeyHashTraits : public WTF::CustomHashTraits<ActionKey> {
-    static const bool emptyValueIsZero = true;
 };
 
 } // anonymous namespace.
@@ -453,9 +450,10 @@ void DFAMinimizer::minimize(DFA& dfa)
     // Unlike traditional minimization final states can be differentiated by their action.
     // Instead of creating a single set for the final state, we partition by actions from
     // the start.
-    HashMap<ActionKey, Vector<unsigned>, ActionKeyHash, ActionKeyHashTraits> finalStates;
-    for (unsigned i = 0; i < dfa.nodes.size(); ++i) {
-        const DFANode& node = dfa.nodes[i];
+    HashMap<ActionKey, Vector<unsigned>, ActionKeyHash, WTF::CustomHashTraits<ActionKey>> finalStates;
+    Borrow nodes { dfa.nodes };
+    for (unsigned i = 0; i < nodes->size(); ++i) {
+        const auto& node = nodes[i];
         if (node.hasActions()) {
             // FIXME: Sort the actions in the dfa to make nodes that have the same actions in different order equal.
             auto addResult = finalStates.add(ActionKey(&dfa, node.actionsStart(), node.actionsLength()), Vector<unsigned>());
@@ -497,7 +495,6 @@ void DFAMinimizer::minimize(DFA& dfa)
     }
 }
 
-} // namespace ContentExtensions
-} // namespace WebCore
+} // namespace WebCore::ContentExtensions
 
 #endif // ENABLE(CONTENT_EXTENSIONS)

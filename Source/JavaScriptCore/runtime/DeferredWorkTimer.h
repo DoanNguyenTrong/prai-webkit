@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include <JavaScriptCore/GCConductor.h>
 #include <JavaScriptCore/JSRunLoopTimer.h>
 #include <JavaScriptCore/WeakInlines.h>
 
@@ -59,10 +60,10 @@ public:
         inline static Ref<Ticket> create(WorkType, JSObject* scriptExecutionOwner, Vector<JSCell*>&& dependencies);
 
         WorkType type() const { return m_type; }
-        inline VM& NODELETE vm();
+        NODELETE inline VM& vm();
         JSObject* target();
         JS_EXPORT_PRIVATE bool isTargetObject();
-        inline const FixedVector<JSCell*>& dependencies(bool mayBeCancelled = false);
+        inline const FixedVector<JSCell*>& dependencies(bool mayBeCancelled = false) LIFETIME_BOUND;
         inline JSObject* scriptExecutionOwner();
 
         inline void cancel();
@@ -86,11 +87,11 @@ public:
     // Tickets are strongly held by the timer and should be weakly held by the caller and global object.
     // This allows detached global objects, most commonly iframes / Workers, to cancel tickets without leaking memory.
     JS_EXPORT_PRIVATE WeakTicket addPendingWork(WorkType, VM&, JSObject* target, Vector<JSCell*>&& dependencies);
-    void cancelPendingWork(VM&);
+    void cancelPendingWork(VM&) WTF_REQUIRES_CAPABILITY(conductorWithWorldStoppedRole);
 
-    JS_EXPORT_PRIVATE bool NODELETE hasAnyPendingWork() const;
-    JS_EXPORT_PRIVATE bool NODELETE hasImminentlyScheduledWork() const;
-    bool NODELETE hasPendingWork(Ticket&);
+    NODELETE JS_EXPORT_PRIVATE bool hasAnyPendingWork() const;
+    NODELETE JS_EXPORT_PRIVATE bool hasImminentlyScheduledWork() const;
+    NODELETE bool hasPendingWork(Ticket&);
     bool hasDependencyInPendingWork(Ticket&, JSCell* dependency);
     bool cancelPendingWork(Ticket&);
     void cancelPendingWorkSafe(JSGlobalObject*);
@@ -129,7 +130,7 @@ private:
     // while holding WaiterListManager locks, which doWork() can need while holding m_taskLock.
     Lock m_ticketsToCancelLock;
     Deque<Ref<Ticket>> m_ticketsToCancel WTF_GUARDED_BY_LOCK(m_ticketsToCancelLock);
-    UncheckedKeyHashSet<Ref<Ticket>> m_pendingTickets;
+    HashSet<Ref<Ticket>> m_pendingTickets;
 };
 
 // target() reads m_dependencies, which cancelAndClear() can free concurrently.

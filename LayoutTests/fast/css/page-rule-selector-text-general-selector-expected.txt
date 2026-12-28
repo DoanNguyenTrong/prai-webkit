@@ -8,11 +8,11 @@ PASS rule.selectorText is ""
 PASS rule.selectorText is ""
 PASS rule.selectorText is ""
 PASS rule.selectorText is ""
-PASS rule.selectorText is ""
 PASS internals.pageProperty('margin-left', 0) is "20"
 PASS rule.selectorText is ":first"
 PASS rule.selectorText is "named"
 PASS rule.selectorText is "named:left"
+PASS rule.selectorText is "a, b"
 PASS rule.selectorText is ""
 PASS successfullyParsed is true
 

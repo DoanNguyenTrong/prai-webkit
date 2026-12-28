@@ -92,29 +92,25 @@ public:
     IDBResultData(IDBResultData&&) = default;
     IDBResultData& operator=(IDBResultData&&) = default;
 
-    enum IsolatedCopyTag { IsolatedCopy };
-    IDBResultData(const IDBResultData&, IsolatedCopyTag);
-    WEBCORE_EXPORT IDBResultData isolatedCopy() const;
-
     IDBResultType type() const { return m_type; }
     IDBResourceIdentifier requestIdentifier() const { return m_requestIdentifier; }
 
     const IDBError& error() const LIFETIME_BOUND { return m_error; }
     IDBDatabaseConnectionIdentifier databaseConnectionIdentifier() const { return *m_databaseConnectionIdentifier; }
 
-    const IDBDatabaseInfo& NODELETE databaseInfo() const;
-    const IDBTransactionInfo& NODELETE transactionInfo() const;
+    NODELETE const IDBDatabaseInfo& databaseInfo() const;
+    NODELETE const IDBTransactionInfo& transactionInfo() const;
 
     const IDBKeyData* resultKey() const LIFETIME_BOUND { return m_resultKey.get(); }
     uint64_t resultInteger() const { return m_resultInteger; }
 
-    WEBCORE_EXPORT const IDBGetResult& NODELETE getResult() const;
-    WEBCORE_EXPORT const IDBGetAllResult& NODELETE getAllResult() const;
+    NODELETE WEBCORE_EXPORT const IDBGetResult& getResult() const;
+    NODELETE WEBCORE_EXPORT const IDBGetAllResult& getAllResult() const;
 
     // NetworkProcess-internal: set by UniqueIDBDatabaseTransaction before delegate dispatch so
     // IDBStorageConnectionToClient can route per-origin work without a side map. Never encoded
     // for IPC; stays empty on the WebProcess side.
-    WEBCORE_EXPORT const ClientOrigin* clientOrigin() const LIFETIME_BOUND;
+    NODELETE WEBCORE_EXPORT const ClientOrigin* clientOrigin() const LIFETIME_BOUND;
     void setClientOrigin(ClientOrigin&&);
 
     WEBCORE_EXPORT IDBResultData();
@@ -124,8 +120,6 @@ private:
 
     IDBResultData(const IDBResourceIdentifier&);
     IDBResultData(IDBResultType, const IDBResourceIdentifier&);
-
-    static void isolatedCopy(const IDBResultData& source, IDBResultData& destination);
 
     IDBResultType m_type { IDBResultType::Error };
     IDBResourceIdentifier m_requestIdentifier;
@@ -142,4 +136,6 @@ private:
 };
 
 } // namespace WebCore
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::IDBResultData> = true;
 

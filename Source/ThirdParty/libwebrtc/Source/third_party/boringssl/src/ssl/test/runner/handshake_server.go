@@ -10,6 +10,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/subtle"
 	"crypto/x509"
@@ -22,7 +23,6 @@ import (
 
 	"boringssl.googlesource.com/boringssl.git/ssl/test/runner/hpke"
 	"boringssl.googlesource.com/boringssl.git/ssl/test/runner/spake2plus"
-	"filippo.io/mldsa"
 	"golang.org/x/crypto/cryptobyte"
 )
 
@@ -48,12 +48,6 @@ type serverHandshakeState struct {
 
 // serverHandshake performs a TLS handshake as a server.
 func (c *Conn) serverHandshake() error {
-	config := c.config
-
-	// If this is the first server handshake, we generate a random key to
-	// encrypt the tickets with.
-	config.serverInitOnce.Do(config.serverInit)
-
 	c.sendHandshakeSeq = 0
 	c.recvHandshakeSeq = 0
 
@@ -379,6 +373,10 @@ func (hs *serverHandshakeState) readClientHello() error {
 		return fmt.Errorf("tls: client included signature_algorithms before TLS 1.2")
 	}
 
+	if config.Bugs.ExpectGREASE && !containsGREASE(hs.clientHello.signatureAlgorithms) {
+		return fmt.Errorf("tls: no GREASE signature_algorithms value found")
+	}
+
 	// Check the client cipher list is consistent with the version.
 	if clientVersOK && clientVers.protocolVersion() < VersionTLS12 && slices.ContainsFunc(hs.clientHello.cipherSuites, isTLS12Cipher) {
 		return fmt.Errorf("tls: client offered TLS 1.2 cipher before TLS 1.2")
@@ -452,6 +450,12 @@ func (hs *serverHandshakeState) readClientHello() error {
 	if expected := c.config.Bugs.ExpectServerCertificateTypes; expected != nil {
 		if !slices.Equal(expected, hs.clientHello.serverCertificateTypes) {
 			return fmt.Errorf("tls: client offered server certificate types %v, but expected %v", hs.clientHello.serverCertificateTypes, expected)
+		}
+	}
+
+	if expected := c.config.Bugs.ExpectPeerSignatureAlgorithmPreferences; expected != nil {
+		if !slices.Equal(expected, hs.clientHello.signatureAlgorithms) {
+			return fmt.Errorf("tls: client offered signature algorithms %v, but expected %v", hs.clientHello.signatureAlgorithms, expected)
 		}
 	}
 
@@ -710,7 +714,7 @@ func (hs *serverHandshakeState) doTLS13Handshake() error {
 	helloRetryRequest := &helloRetryRequestMsg{
 		isDTLS:              c.isDTLS,
 		vers:                c.vers.wire,
-		sessionID:           hs.clientHello.sessionID,
+		sessionID:           sessionID,
 		cipherSuite:         cipherSuite,
 		compressionMethod:   config.Bugs.SendCompressionMethod,
 		duplicateExtensions: config.Bugs.DuplicateHelloRetryRequestExtensions,
@@ -1180,9 +1184,9 @@ func (hs *serverHandshakeState) doTLS13Handshake() error {
 		if config.Bugs.AlwaysMatchTrustAnchorID {
 			certMsg.matchedTrustAnchor = true
 		} else {
-			if hs.clientHello.trustAnchors != nil && useCert.TrustAnchorID != nil {
+			if hs.clientHello.trustAnchors != nil && useCert.Properties.TrustAnchorID != nil {
 				for _, id := range hs.clientHello.trustAnchors {
-					if bytes.Equal(useCert.TrustAnchorID, id) {
+					if bytes.Equal(useCert.Properties.TrustAnchorID, id) {
 						certMsg.matchedTrustAnchor = true
 					}
 				}
@@ -1816,7 +1820,7 @@ func (hs *serverHandshakeState) processClientExtensions(serverExtensions *server
 		if len(sendClientCertType) == 0 {
 			serverExtensions.clientCertificateType = nil
 		} else {
-			serverExtensions.clientCertificateType = ptrTo(sendClientCertType[0])
+			serverExtensions.clientCertificateType = new(sendClientCertType[0])
 			c.clientCertificateType = serverExtensions.clientCertificateType
 		}
 	}
@@ -1827,7 +1831,7 @@ func (hs *serverHandshakeState) processClientExtensions(serverExtensions *server
 		if len(sendServerCertType) == 0 {
 			serverExtensions.serverCertificateType = nil
 		} else {
-			serverExtensions.serverCertificateType = ptrTo(sendServerCertType[0])
+			serverExtensions.serverCertificateType = new(sendServerCertType[0])
 			c.serverCertificateType = serverExtensions.serverCertificateType
 		}
 	}
@@ -2364,7 +2368,7 @@ func (hs *serverHandshakeState) processCertsFromClient(certificates [][]byte) (c
 	certs := make([]*x509.Certificate, len(certificates))
 	var err error
 	for i, asn1Data := range certificates {
-		if certs[i], err = ParseX509Certificate(asn1Data); err != nil {
+		if certs[i], err = x509.ParseCertificate(asn1Data); err != nil {
 			c.sendAlert(alertBadCertificate)
 			return nil, errors.New("tls: failed to parse client certificate: " + err.Error())
 		}

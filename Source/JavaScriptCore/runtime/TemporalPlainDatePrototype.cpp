@@ -162,18 +162,17 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainDatePrototypeFuncToPlainMonthDay, (JSGloba
     if (!TemporalCore::calendarIsISO(temporalDate->calendarID())) {
         auto resolved = TemporalCore::plainMonthDayFromISODate(temporalDate->calendarID(), temporalDate->plainDate(), TemporalOverflow::Constrain);
         if (!resolved) [[unlikely]] {
-            throwRangeError(globalObject, scope, String(resolved.error().message));
+            throwRangeError(globalObject, scope, resolved.error().message.get());
             return { };
         }
-        auto* result = TemporalPlainMonthDay::tryCreateIfValid(globalObject, globalObject->plainMonthDayStructure(), WTF::move(resolved->isoDate));
+        auto* result = createTemporalMonthDay(globalObject, WTF::move(resolved->isoDate), resolved->calendarId);
         RETURN_IF_EXCEPTION(scope, { });
-        result->setCalendarID(resolved->calendarId);
         return JSValue::encode(result);
     }
 
     // ISO: encode month-day with reference year 1972 (leap year, so Feb 29 fits).
     ISO8601::PlainDate dateToUse(1972, temporalDate->plainDate().month(), temporalDate->plainDate().day());
-    auto* mdResult = TemporalPlainMonthDay::tryCreateIfValid(globalObject, globalObject->plainMonthDayStructure(), WTF::move(dateToUse));
+    auto* mdResult = createTemporalMonthDay(globalObject, WTF::move(dateToUse));
     RETURN_IF_EXCEPTION(scope, { });
     return JSValue::encode(mdResult);
 }
@@ -193,7 +192,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainDatePrototypeFuncToPlainYearMonth, (JSGlob
     if (!TemporalCore::calendarIsISO(temporalDate->calendarID())) {
         auto resolved = TemporalCore::plainYearMonthFromISODate(temporalDate->calendarID(), temporalDate->plainDate());
         if (!resolved) [[unlikely]] {
-            throwRangeError(globalObject, scope, String(resolved.error().message));
+            throwRangeError(globalObject, scope, resolved.error().message.get());
             return { };
         }
         auto* result = TemporalPlainYearMonth::create(vm, globalObject->plainYearMonthStructure(), ISO8601::PlainYearMonth(WTF::move(resolved->isoDate)));
@@ -203,7 +202,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainDatePrototypeFuncToPlainYearMonth, (JSGlob
 
     // ISO: encode year-month with day=1.
     ISO8601::PlainDate dateToUse(temporalDate->plainDate().year(), temporalDate->plainDate().month(), 1);
-    auto* ymResult = TemporalPlainYearMonth::tryCreateIfValid(globalObject, globalObject->plainYearMonthStructure(), WTF::move(dateToUse));
+    auto* ymResult = createTemporalYearMonth(globalObject, WTF::move(dateToUse));
     RETURN_IF_EXCEPTION(scope, { });
     return JSValue::encode(ymResult);
 }
@@ -226,7 +225,7 @@ static EncodedJSValue addDurationToPlainDate(JSGlobalObject* globalObject, Throw
     RETURN_IF_EXCEPTION(scope, { });
 
     // Step 8: Return ! CreateTemporalDate(result, calendar).
-    RELEASE_AND_RETURN(scope, JSValue::encode(TemporalPlainDate::tryCreateIfValid(globalObject, globalObject->plainDateStructure(), WTF::move(result), plainDate->calendarID())));
+    RELEASE_AND_RETURN(scope, JSValue::encode(createTemporalDate(globalObject, WTF::move(result), plainDate->calendarID())));
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal.plaindate.prototype.add
@@ -285,47 +284,31 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainDatePrototypeFuncWith, (JSGlobalObject* gl
 
     // Step 4: calendar = plainDate.[[Calendar]] — held on the receiver.
     CalendarID calendarId = plainDate->calendarID();
-    bool isNonISO = !TemporalCore::calendarIsISO(calendarId);
 
-    ISO8601::PlainDate result;
-    if (isNonISO) {
-        // Step 6: partialDate = ? PrepareCalendarFields(calendar, temporalDateLike, «year,month,monthCode,day», «», ~partial~).
-        // Calendar comes from the receiver — step 3 already rejected a `calendar` property.
-        auto partialFields = readCalendarFieldsFromObject(globalObject, like, calendarId);
-        RETURN_IF_EXCEPTION(scope, { });
-        // ~partial~ throws TypeError if none of the requested fields are present with a non-undefined value.
-        if (!partialFields.day && !partialFields.era && !partialFields.eraYear && !partialFields.month && !partialFields.monthCode && !partialFields.year) [[unlikely]]
-            return throwVMTypeError(globalObject, scope, "Object must contain at least one Temporal date property"_s);
+    // Step 6: partialDate = ? PrepareCalendarFields(calendar, temporalDateLike, «year,month,monthCode,day», «», ~partial~).
+    // Calendar comes from the receiver — step 3 already rejected a `calendar` property.
+    auto partialFields = readCalendarFieldsFromObject(globalObject, like, calendarId);
+    RETURN_IF_EXCEPTION(scope, { });
+    // ~partial~ throws TypeError if none of the requested fields are present with a non-undefined value.
+    if (!partialFields.day && !partialFields.era && !partialFields.eraYear && !partialFields.month && !partialFields.monthCode && !partialFields.year) [[unlikely]]
+        return throwVMTypeError(globalObject, scope, "Object must contain at least one Temporal date property"_s);
 
-        // Steps 8-9: resolvedOptions = ? GetOptionsObject(options); overflow = ? GetTemporalOverflowOption(resolvedOptions).
-        TemporalOverflow overflow = toTemporalOverflow(globalObject, callFrame->argument(1));
-        RETURN_IF_EXCEPTION(scope, { });
+    // Steps 8-9: resolvedOptions = ? GetOptionsObject(options); overflow = ? GetTemporalOverflowOption(resolvedOptions).
+    TemporalOverflow overflow = toTemporalOverflow(globalObject, callFrame->argument(1));
+    RETURN_IF_EXCEPTION(scope, { });
 
-        // Steps 5+7+10: ISODateToFields + CalendarMergeFields + CalendarDateFromFields — fused into plainDateWith.
-        auto resolved = TemporalCore::plainDateWith(calendarId, plainDate->plainDate(), partialFields, overflow);
-        if (!resolved) [[unlikely]] {
-            if (resolved.error().kind == TemporalErrorKind::TypeError)
-                throwTypeError(globalObject, scope, String(resolved.error().message));
-            else
-                throwRangeError(globalObject, scope, String(resolved.error().message));
-            return { };
-        }
-        result = resolved->isoDate;
-    } else {
-        // ISO path: use existing mergeDateFields helper — reads partial fields, merges with the receiver's own
-        // year/month/day, resolves overflow, and returns the merged tuple. (Fuses steps 5 ISODateToFields + 6 PrepareCalendarFields + 7 CalendarMergeFields + 8-9 overflow.)
-        auto [y, m, d, optionalMonthCode, overflow, any] = TemporalPlainDate::mergeDateFields(globalObject, like, callFrame->argument(1), plainDate->year(), plainDate->month(), plainDate->day());
-        RETURN_IF_EXCEPTION(scope, { });
-        if (any == TemporalAnyProperties::None) [[unlikely]]
-            return throwVMTypeError(globalObject, scope, "Object must contain at least one Temporal date property"_s);
-
-        // Step 10: isoDate = ? CalendarDateFromFields(calendar, fields, overflow).
-        result = isoDateFromFields(globalObject, TemporalDateFormat::Date, y, m, d, optionalMonthCode, overflow, calendarId);
-        RETURN_IF_EXCEPTION(scope, { });
+    // Steps 5+7+10: ISODateToFields + CalendarMergeFields + CalendarDateFromFields, in plainDateWith.
+    auto resolved = TemporalCore::plainDateWith(calendarId, plainDate->plainDate(), partialFields, overflow);
+    if (!resolved) [[unlikely]] {
+        if (resolved.error().kind == TemporalErrorKind::TypeError)
+            throwTypeError(globalObject, scope, resolved.error().message.get());
+        else
+            throwRangeError(globalObject, scope, resolved.error().message.get());
+        return { };
     }
 
     // Step 11: Return ! CreateTemporalDate(isoDate, calendar).
-    RELEASE_AND_RETURN(scope, JSValue::encode(TemporalPlainDate::tryCreateIfValid(globalObject, globalObject->plainDateStructure(), WTF::move(result), calendarId)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(createTemporalDate(globalObject, WTF::move(resolved->isoDate), calendarId)));
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal.plaindate.prototype.until
@@ -347,7 +330,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainDatePrototypeFuncUntil, (JSGlobalObject* g
     auto result = plainDate->until(globalObject, other, callFrame->argument(1));
     RETURN_IF_EXCEPTION(scope, { });
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(TemporalDuration::tryCreateIfValid(globalObject, WTF::move(result), globalObject->durationStructure())));
+    RELEASE_AND_RETURN(scope, JSValue::encode(createTemporalDuration(globalObject, WTF::move(result))));
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal.plaindate.prototype.since
@@ -368,7 +351,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainDatePrototypeFuncSince, (JSGlobalObject* g
     auto result = plainDate->since(globalObject, other, callFrame->argument(1));
     RETURN_IF_EXCEPTION(scope, { });
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(TemporalDuration::tryCreateIfValid(globalObject, WTF::move(result), globalObject->durationStructure())));
+    RELEASE_AND_RETURN(scope, JSValue::encode(createTemporalDuration(globalObject, WTF::move(result))));
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal.plaindate.prototype.equals
@@ -414,7 +397,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainDatePrototypeFuncToZonedDateTime, (JSGloba
         JSObject* itemObj = asObject(item);
 
         // Step 3.a: Let timeZoneLike be ? Get(item, "timeZone").
-        JSValue timeZoneLike = itemObj->get(globalObject, vm.propertyNames->timeZone);
+        JSValue timeZoneLike = itemObj->get(globalObject, Identifiers::timeZoneAtom());
         RETURN_IF_EXCEPTION(scope, { });
 
         // Step 3.b: If timeZoneLike is undefined:
@@ -428,7 +411,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainDatePrototypeFuncToZonedDateTime, (JSGloba
             tzOpt = toTemporalTimeZoneIdentifier(globalObject, timeZoneLike);
             RETURN_IF_EXCEPTION(scope, { });
             // Step 3.c.ii: temporalTime = ? Get(item, "plainTime").
-            temporalTime = itemObj->get(globalObject, Identifier::fromString(vm, "plainTime"_s));
+            temporalTime = itemObj->get(globalObject, Identifiers::plainTimeAtom());
             RETURN_IF_EXCEPTION(scope, { });
         }
     } else {
@@ -447,7 +430,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainDatePrototypeFuncToZonedDateTime, (JSGloba
         // Step 5.a: epochNs = ? GetStartOfDay(timeZone, plainDate.[[ISODate]]).
         auto sodResult = TemporalCore::getStartOfDay(tz, plainDate->plainDate());
         if (!sodResult) [[unlikely]] {
-            throwRangeError(globalObject, scope, sodResult.error().message);
+            throwRangeError(globalObject, scope, sodResult.error().message.get());
             return { };
         }
         epochNs = *sodResult;
@@ -498,7 +481,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainDatePrototypeFuncToPlainDateTime, (JSGloba
     }
 
     // Steps 5-6: CombineISODateAndTimeRecord + CreateTemporalDateTime.
-    auto* result = TemporalPlainDateTime::tryCreateIfValid(globalObject, globalObject->plainDateTimeStructure(), plainDate->plainDate(), WTF::move(plainTime), plainDate->calendarID());
+    auto* result = createTemporalDateTime(globalObject, plainDate->plainDate(), WTF::move(plainTime), plainDate->calendarID());
     RETURN_IF_EXCEPTION(scope, { });
     return JSValue::encode(result);
 }
@@ -522,25 +505,25 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainDatePrototypeFuncToString, (JSGlobalObject
         RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, plainDate->toString())));
 
     // Step 4: showCalendar = ? GetTemporalShowCalendarNameOption(resolvedOptions).
-    String calOpt = temporalShowCalendarName(globalObject, options);
+    RefPtr<StringImpl> calOpt = temporalShowCalendarName(globalObject, options);
     RETURN_IF_EXCEPTION(scope, { });
 
     // Step 5: Return TemporalDateToString(plainDate, showCalendar). Inlined:
     //   never    → bare ISO; always → [u-ca=<id>]; critical → [!u-ca=<id>]; auto → annotate iff non-ISO.
     auto base = ISO8601::temporalDateToString(plainDate->plainDate());
-    auto calId = plainDate->calendarIDAsString();
-    String result;
-    if (calOpt == "never"_s)
+    auto calId = TemporalCore::calendarIDToString(plainDate->calendarID());
+    RefPtr<StringImpl> result;
+    if (equal(calOpt, "never"_s))
         result = base;
-    else if (calOpt == "always"_s)
-        result = makeString(base, "[u-ca="_s, calId, ']');
-    else if (calOpt == "critical"_s)
-        result = makeString(base, "[!u-ca="_s, calId, ']');
+    else if (equal(calOpt, "always"_s))
+        result = makeString(base, "[u-ca="_s, calId, ']').releaseImpl();
+    else if (equal(calOpt, "critical"_s))
+        result = makeString(base, "[!u-ca="_s, calId, ']').releaseImpl();
     else if (plainDate->calendarID() != iso8601CalendarID())
-        result = makeString(base, "[u-ca="_s, calId, ']');
+        result = makeString(base, "[u-ca="_s, calId, ']').releaseImpl();
     else
         result = base;
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, result)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTF::move(result))));
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal.plaindate.prototype.tojson
@@ -624,7 +607,7 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterYear, (JSGlobalObject* 
     if (!TemporalCore::calendarIsISO(plainDate->calendarID())) {
         auto result = TemporalCore::calendarYear(plainDate->calendarID(), plainDate->plainDate());
         if (!result) [[unlikely]]
-            return throwVMRangeError(globalObject, scope, result.error().message);
+            return throwVMRangeError(globalObject, scope, result.error().message.get());
         return JSValue::encode(jsNumber(*result));
     }
     return JSValue::encode(jsNumber(plainDate->year()));
@@ -643,7 +626,7 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterMonth, (JSGlobalObject*
     if (!TemporalCore::calendarIsISO(plainDate->calendarID())) {
         auto result = TemporalCore::calendarMonth(plainDate->calendarID(), plainDate->plainDate());
         if (!result) [[unlikely]]
-            return throwVMRangeError(globalObject, scope, result.error().message);
+            return throwVMRangeError(globalObject, scope, result.error().message.get());
         return JSValue::encode(jsNumber(*result));
     }
     return JSValue::encode(jsNumber(plainDate->month()));
@@ -662,8 +645,8 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterMonthCode, (JSGlobalObj
     if (!TemporalCore::calendarIsISO(plainDate->calendarID())) {
         auto result = TemporalCore::calendarMonthCode(plainDate->calendarID(), plainDate->plainDate());
         if (!result) [[unlikely]]
-            return throwVMRangeError(globalObject, scope, result.error().message);
-        return JSValue::encode(jsNontrivialString(vm, *result));
+            return throwVMRangeError(globalObject, scope, result.error().message.get());
+        return JSValue::encode(jsNontrivialString(vm, WTF::move(*result)));
     }
     return JSValue::encode(jsNontrivialString(vm, plainDate->monthCode()));
 }
@@ -681,7 +664,7 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterDay, (JSGlobalObject* g
     if (!TemporalCore::calendarIsISO(plainDate->calendarID())) {
         auto result = TemporalCore::calendarDay(plainDate->calendarID(), plainDate->plainDate());
         if (!result) [[unlikely]]
-            return throwVMRangeError(globalObject, scope, result.error().message);
+            return throwVMRangeError(globalObject, scope, result.error().message.get());
         return JSValue::encode(jsNumber(*result));
     }
     return JSValue::encode(jsNumber(plainDate->day()));
@@ -697,7 +680,7 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterDayOfWeek, (JSGlobalObj
     if (!plainDate) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Temporal.PlainDate.prototype.dayOfWeek called on value that's not a PlainDate"_s);
 
-    return JSValue::encode(jsNumber(plainDate->dayOfWeek()));
+    return JSValue::encode(jsNumber(TemporalCore::calendarDayOfWeek(plainDate->calendarID(), plainDate->plainDate())));
 }
 
 // https://tc39.es/proposal-temporal/#sec-get-temporal.plaindate.prototype.dayofyear
@@ -710,13 +693,10 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterDayOfYear, (JSGlobalObj
     if (!plainDate) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Temporal.PlainDate.prototype.dayOfYear called on value that's not a PlainDate"_s);
 
-    if (!TemporalCore::calendarIsISO(plainDate->calendarID())) {
-        auto result = TemporalCore::calendarDayOfYear(plainDate->calendarID(), plainDate->plainDate());
-        if (!result) [[unlikely]]
-            return throwVMRangeError(globalObject, scope, result.error().message);
-        return JSValue::encode(jsNumber(*result));
-    }
-    return JSValue::encode(jsNumber(plainDate->dayOfYear()));
+    auto result = TemporalCore::calendarDayOfYear(plainDate->calendarID(), plainDate->plainDate());
+    if (!result) [[unlikely]]
+        return throwVMRangeError(globalObject, scope, result.error().message.get());
+    return JSValue::encode(jsNumber(*result));
 }
 
 // https://tc39.es/proposal-temporal/#sec-get-temporal.plaindate.prototype.weekofyear
@@ -729,9 +709,10 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterWeekOfYear, (JSGlobalOb
     if (!plainDate) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Temporal.PlainDate.prototype.weekOfYear called on value that's not a PlainDate"_s);
 
-    if (plainDate->calendarID() != iso8601CalendarID())
+    auto week = TemporalCore::calendarWeekOfYear(plainDate->calendarID(), plainDate->plainDate());
+    if (!week)
         return JSValue::encode(jsUndefined());
-    return JSValue::encode(jsNumber(plainDate->weekOfYear()));
+    return JSValue::encode(jsNumber(*week));
 }
 
 // https://tc39.es/proposal-temporal/#sec-get-temporal.plaindate.prototype.daysinweek
@@ -744,7 +725,7 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterDaysInWeek, (JSGlobalOb
     if (!plainDate) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Temporal.PlainDate.prototype.daysInWeek called on value that's not a PlainDate"_s);
 
-    return JSValue::encode(jsNumber(7)); // ISO8601 calendar always returns 7.
+    return JSValue::encode(jsNumber(ISO8601::daysPerWeek));
 }
 
 // https://tc39.es/proposal-temporal/#sec-get-temporal.plaindate.prototype.daysinmonth
@@ -760,7 +741,7 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterDaysInMonth, (JSGlobalO
     if (!TemporalCore::calendarIsISO(plainDate->calendarID())) {
         auto result = TemporalCore::calendarDaysInMonth(plainDate->calendarID(), plainDate->plainDate());
         if (!result) [[unlikely]]
-            return throwVMRangeError(globalObject, scope, result.error().message);
+            return throwVMRangeError(globalObject, scope, result.error().message.get());
         return JSValue::encode(jsNumber(*result));
     }
     return JSValue::encode(jsNumber(ISO8601::daysInMonth(plainDate->year(), plainDate->month())));
@@ -779,7 +760,7 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterDaysInYear, (JSGlobalOb
     if (!TemporalCore::calendarIsISO(plainDate->calendarID())) {
         auto result = TemporalCore::calendarDaysInYear(plainDate->calendarID(), plainDate->plainDate());
         if (!result) [[unlikely]]
-            return throwVMRangeError(globalObject, scope, result.error().message);
+            return throwVMRangeError(globalObject, scope, result.error().message.get());
         return JSValue::encode(jsNumber(*result));
     }
     return JSValue::encode(jsNumber(isLeapYear(plainDate->year()) ? 366 : 365));
@@ -798,7 +779,7 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterMonthsInYear, (JSGlobal
     if (!TemporalCore::calendarIsISO(plainDate->calendarID())) {
         auto result = TemporalCore::calendarMonthsInYear(plainDate->calendarID(), plainDate->plainDate());
         if (!result) [[unlikely]]
-            return throwVMRangeError(globalObject, scope, result.error().message);
+            return throwVMRangeError(globalObject, scope, result.error().message.get());
         return JSValue::encode(jsNumber(*result));
     }
     return JSValue::encode(jsNumber(12));
@@ -817,7 +798,7 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterInLeapYear, (JSGlobalOb
     if (!TemporalCore::calendarIsISO(plainDate->calendarID())) {
         auto result = TemporalCore::calendarInLeapYear(plainDate->calendarID(), plainDate->plainDate());
         if (!result) [[unlikely]]
-            return throwVMRangeError(globalObject, scope, result.error().message);
+            return throwVMRangeError(globalObject, scope, result.error().message.get());
         return JSValue::encode(jsBoolean(*result));
     }
     return JSValue::encode(jsBoolean(isLeapYear(plainDate->year())));
@@ -835,9 +816,11 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterEra, (JSGlobalObject* g
 
     // Step 3: Return CalendarISOToDate(calendar, isoDate).[[Era]].
     auto result = TemporalCore::calendarEra(plainDate->calendarID(), plainDate->plainDate());
-    if (!result || !*result)
+    if (!result) [[unlikely]]
+        return throwVMRangeError(globalObject, scope, result.error().message.get());
+    if (!*result)
         return JSValue::encode(jsUndefined());
-    return JSValue::encode(jsString(vm, **result));
+    return JSValue::encode(jsString(vm, WTF::move(*result)));
 }
 
 // https://tc39.es/proposal-temporal/#sec-get-temporal.plaindate.prototype.erayear
@@ -852,7 +835,9 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterEraYear, (JSGlobalObjec
 
     // Steps 3-5: Return CalendarISOToDate(calendar, isoDate).[[EraYear]], or undefined.
     auto result = TemporalCore::calendarEraYear(plainDate->calendarID(), plainDate->plainDate());
-    if (!result || !*result)
+    if (!result) [[unlikely]]
+        return throwVMRangeError(globalObject, scope, result.error().message.get());
+    if (!*result)
         return JSValue::encode(jsUndefined());
     return JSValue::encode(jsNumber(**result));
 }
@@ -867,9 +852,10 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainDatePrototypeGetterYearOfWeek, (JSGlobalOb
     if (!plainDate) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Temporal.PlainDate.prototype.yearOfWeek called on value that's not a PlainDate"_s);
 
-    if (plainDate->calendarID() != iso8601CalendarID())
+    auto yearOfWeek = TemporalCore::calendarYearOfWeek(plainDate->calendarID(), plainDate->plainDate());
+    if (!yearOfWeek)
         return JSValue::encode(jsUndefined());
-    return JSValue::encode(jsNumber(plainDate->yearOfWeek()));
+    return JSValue::encode(jsNumber(*yearOfWeek));
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal.plaindate.prototype.withcalendar

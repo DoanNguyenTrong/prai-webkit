@@ -45,13 +45,52 @@
 #include "WebCoreOpaqueRootInlines.h"
 #include <JavaScriptCore/JSLock.h>
 #include <JavaScriptCore/JSObjectInlines.h>
+#include <wtf/Borrow.h>
 #include <wtf/CrossThreadCopier.h>
+#include <wtf/HashMap.h>
+#include <wtf/Lock.h>
+#include <wtf/Locker.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/MakeString.h>
 
 namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(AudioWorkletGlobalScope);
+
+static Lock audioWorkletScopeLock;
+
+NODELETE static HashMap<ScriptExecutionContextIdentifier, unsigned>& audioWorkletScopeCounts() WTF_REQUIRES_LOCK(audioWorkletScopeLock)
+{
+    static NeverDestroyed<HashMap<ScriptExecutionContextIdentifier, unsigned>> counts;
+    ASSERT(audioWorkletScopeLock.isHeld());
+    return counts;
+}
+
+static void registerAudioWorkletScope(ScriptExecutionContextIdentifier documentIdentifier)
+{
+    Locker locker { audioWorkletScopeLock };
+    ++audioWorkletScopeCounts().add(documentIdentifier, 0).iterator->value;
+}
+
+static void unregisterAudioWorkletScope(ScriptExecutionContextIdentifier documentIdentifier)
+{
+    Locker locker { audioWorkletScopeLock };
+    auto iterator = audioWorkletScopeCounts().find(documentIdentifier);
+    ASSERT(iterator != audioWorkletScopeCounts().end());
+    if (iterator == audioWorkletScopeCounts().end())
+        return;
+    if (iterator->value == 1)
+        audioWorkletScopeCounts().remove(iterator);
+    else
+        --iterator->value;
+}
+
+bool AudioWorkletGlobalScope::hasScopeForDocument(ScriptExecutionContextIdentifier documentIdentifier)
+{
+    Locker locker { audioWorkletScopeLock };
+    return audioWorkletScopeCounts().contains(documentIdentifier);
+}
 
 RefPtr<AudioWorkletGlobalScope> AudioWorkletGlobalScope::tryCreate(AudioWorkletThread& thread, const WorkletParameters& parameters)
 {
@@ -66,17 +105,24 @@ RefPtr<AudioWorkletGlobalScope> AudioWorkletGlobalScope::tryCreate(AudioWorkletT
 
 AudioWorkletGlobalScope::AudioWorkletGlobalScope(AudioWorkletThread& thread, Ref<JSC::VM>&& vm, const WorkletParameters& parameters)
     : WorkletGlobalScope(thread, WTF::move(vm), parameters)
+    , m_currentFrame(parameters.currentFrame)
     , m_sampleRate(parameters.sampleRate)
+    , m_documentIdentifier(parameters.documentIdentifier)
+    , m_port(MessagePort::entangle(*this, TransferredMessagePort { parameters.globalScopePort }))
 {
     ASSERT(!isMainThread());
+    registerAudioWorkletScope(m_documentIdentifier);
 }
 
-AudioWorkletGlobalScope::~AudioWorkletGlobalScope() = default;
+AudioWorkletGlobalScope::~AudioWorkletGlobalScope()
+{
+    unregisterAudioWorkletScope(m_documentIdentifier);
+}
 
 // https://www.w3.org/TR/webaudio/#dom-audioworkletglobalscope-registerprocessor
 ExceptionOr<void> AudioWorkletGlobalScope::registerProcessor(String&& name, Ref<JSAudioWorkletProcessorConstructor>&& processorConstructor)
 {
-    ASSERT(!isMainThread());
+    ASSERT(isContextThread());
 
     if (name.isEmpty())
         return Exception { ExceptionCode::NotSupportedError, "Name cannot be the empty string"_s };
@@ -98,7 +144,7 @@ ExceptionOr<void> AudioWorkletGlobalScope::registerProcessor(String&& name, Ref<
     if (!prototype.isObject())
         return Exception { ExceptionCode::TypeError, "Class definition passed to registerProcessor() has invalid prototype"_s };
 
-    auto parameterDescriptorsValue = jsConstructor->get(globalObject, JSC::Identifier::fromString(vm, "parameterDescriptors"_s));
+    auto parameterDescriptorsValue = jsConstructor->get(globalObject, JSC::Identifiers::parameterDescriptorsAtom());
     RETURN_IF_EXCEPTION(scope, Exception { ExceptionCode::ExistingExceptionError });
 
     Vector<AudioParamDescriptor> parameterDescriptors;
@@ -110,29 +156,29 @@ ExceptionOr<void> AudioWorkletGlobalScope::registerProcessor(String&& name, Ref<
         parameterDescriptors = parameterDescriptorsConversionResult.releaseReturnValue();
 
         HashSet<String> paramNames;
-        for (auto& descriptor : parameterDescriptors) {
+        for (auto& descriptor : borrow(parameterDescriptors)) {
             auto addResult = paramNames.add(descriptor.name);
             if (!addResult.isNewEntry)
-                return Exception { ExceptionCode::NotSupportedError, makeString("parameterDescriptors contain duplicate AudioParam name: "_s, name) };
+                return Exception { ExceptionCode::NotSupportedError, makeString("parameterDescriptors contain duplicate AudioParam name: "_s, descriptor.name) };
             if (descriptor.defaultValue < descriptor.minValue)
-                return Exception { ExceptionCode::InvalidStateError, makeString("AudioParamDescriptor with name '"_s, name, "' has a defaultValue that is less than the minValue"_s) };
+                return Exception { ExceptionCode::InvalidStateError, makeString("AudioParamDescriptor with name '"_s, descriptor.name, "' has a defaultValue that is less than the minValue"_s) };
             if (descriptor.defaultValue > descriptor.maxValue)
-                return Exception { ExceptionCode::InvalidStateError, makeString("AudioParamDescriptor with name '"_s, name, "' has a defaultValue that is greater than the maxValue"_s) };
+                return Exception { ExceptionCode::InvalidStateError, makeString("AudioParamDescriptor with name '"_s, descriptor.name, "' has a defaultValue that is greater than the maxValue"_s) };
         }
     }
 
-    auto addResult = m_processorConstructorMap.add(name, WTF::move(processorConstructor));
+    bool isNewEntry = m_processorConstructorMap.add(name, WTF::move(processorConstructor)).isNewEntry;
 
     // We've already checked at the beginning of this function but then we ran some JS so we need to check again.
-    if (!addResult.isNewEntry)
+    if (!isNewEntry)
         return Exception { ExceptionCode::NotSupportedError, "A processor was already registered with this name"_s };
 
     RefPtr messagingProxy = thread()->messagingProxy();
     if (!messagingProxy)
         return Exception { ExceptionCode::InvalidStateError };
 
-    messagingProxy->postTaskToAudioWorklet([name = WTF::move(name).isolatedCopy(), parameterDescriptors = crossThreadCopy(WTF::move(parameterDescriptors))](AudioWorklet& worklet) mutable {
-        ASSERT(isMainThread());
+    messagingProxy->postTaskToAudioWorklet([name = WTF::move(name), parameterDescriptors = WTF::move(parameterDescriptors)](AudioWorklet& worklet) mutable {
+        RELEASE_ASSERT(isMainThread());
         if (RefPtr audioContext = worklet.audioContext())
             audioContext->addAudioParamDescriptors(name, WTF::move(parameterDescriptors));
     });
@@ -140,8 +186,9 @@ ExceptionOr<void> AudioWorkletGlobalScope::registerProcessor(String&& name, Ref<
     return { };
 }
 
-RefPtr<AudioWorkletProcessor> AudioWorkletGlobalScope::createProcessor(const String& name, TransferredMessagePort port, Ref<SerializedScriptValue>&& options)
+RefPtr<AudioWorkletProcessor> AudioWorkletGlobalScope::createProcessor(const String& name, TransferredMessagePort port, Ref<SerializedScriptValue>&& optionsMoveIn)
 {
+    const Ref options = WTF::move(optionsMoveIn);
     RefPtr constructor = m_processorConstructorMap.get(name);
     ASSERT(constructor);
     if (!constructor)

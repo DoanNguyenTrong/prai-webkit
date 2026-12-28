@@ -33,6 +33,7 @@ ResourceLoadPriority DefaultResourceLoadPriority::forResourceType(CachedResource
     case CachedResource::Type::MainResource:
         return ResourceLoadPriority::VeryHigh;
     case CachedResource::Type::CSSStyleSheet:
+    case CachedResource::Type::Text:
     case CachedResource::Type::JSON:
     case CachedResource::Type::Script:
         return ResourceLoadPriority::High;
@@ -54,6 +55,7 @@ ResourceLoadPriority DefaultResourceLoadPriority::forResourceType(CachedResource
     case CachedResource::Type::Ping:
         return ResourceLoadPriority::VeryLow;
     case CachedResource::Type::LinkPrefetch:
+    case CachedResource::Type::MainResourcePrefetch:
         return ResourceLoadPriority::VeryLow;
 #if ENABLE(VIDEO)
     case CachedResource::Type::TextTrackResource:

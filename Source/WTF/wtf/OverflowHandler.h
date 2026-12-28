@@ -39,50 +39,50 @@ public:
         ASSERT_NOT_REACHED();
     }
 
-    void clearOverflow() { }
+    constexpr void clearOverflow() { }
 
-    SUPPRESS_NODELETE static NO_RETURN_DUE_TO_CRASH void NODELETE crash()
+    NODELETE SUPPRESS_NODELETE static NO_RETURN_DUE_TO_CRASH void crash()
     {
         CRASH();
     }
 
 public:
-    constexpr bool hasOverflowed() const { return false; }
+    NODELETE SUPPRESS_NODELETE constexpr bool hasOverflowed() const { return false; }
 };
 
 class CrashOnOverflow {
 public:
     static constexpr OverflowPolicy policy = OverflowPolicy::CrashOnOverflow;
 
-    static NO_RETURN_DUE_TO_CRASH void overflowed()
+    NODELETE SUPPRESS_NODELETE static NO_RETURN_DUE_TO_CRASH void overflowed()
     {
         crash();
     }
 
-    void clearOverflow() { }
+    constexpr void clearOverflow() { }
 
-    SUPPRESS_NODELETE static NO_RETURN_DUE_TO_CRASH void NODELETE crash()
+    NODELETE SUPPRESS_NODELETE static NO_RETURN_DUE_TO_CRASH void crash()
     {
         CRASH();
     }
 
 public:
-    bool hasOverflowed() const { return false; }
+    NODELETE SUPPRESS_NODELETE constexpr bool hasOverflowed() const { return false; }
 };
 
 class RecordOverflow {
 protected:
-    RecordOverflow()
+    constexpr RecordOverflow()
         : m_overflowed(false)
     {
     }
 
-    void clearOverflow()
+    constexpr void clearOverflow()
     {
         m_overflowed = false;
     }
 
-    SUPPRESS_NODELETE static NO_RETURN_DUE_TO_CRASH void NODELETE crash()
+    NODELETE SUPPRESS_NODELETE static NO_RETURN_DUE_TO_CRASH void crash()
     {
         CRASH();
     }
@@ -90,8 +90,8 @@ protected:
 public:
     static constexpr OverflowPolicy policy = OverflowPolicy::RecordOverflow;
 
-    bool hasOverflowed() const { return m_overflowed; }
-    void overflowed() { m_overflowed = true; }
+    NODELETE SUPPRESS_NODELETE constexpr bool hasOverflowed() const { return m_overflowed; }
+    constexpr void overflowed() { m_overflowed = true; }
 
 private:
     unsigned char m_overflowed;

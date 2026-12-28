@@ -31,13 +31,18 @@ messages -> GPUProcess : AuxiliaryProcess {
     InitializeGPUProcess(struct WebKit::GPUProcessCreationParameters processCreationParameters) -> ()
 
     CreateGPUConnectionToWebProcess(WebCore::ProcessIdentifier processIdentifier, PAL::SessionID sessionID, IPC::ConnectionHandle connectionHandle, struct WebKit::GPUProcessConnectionParameters parameters) -> () AllowedWhenWaitingForSyncReply
+#if ENABLE(MODEL_PROCESS)
+    CreateGPUConnectionToModelProcess(WebCore::ProcessIdentifier webProcessIdentifier, IPC::ConnectionHandle connectionIdentifier) -> () AllowedWhenWaitingForSyncReply
+#endif
     SharedPreferencesForWebProcessDidChange(WebCore::ProcessIdentifier processIdentifier, struct WebKit::SharedPreferencesForWebProcess sharedPreferencesForWebProcess) -> ()
+    SecurityFlagsDidChange(struct WebKit::SecurityFlags::Storage securityFlags)
 
     UpdateGPUProcessPreferences(struct WebKit::GPUProcessPreferences preferences)
     UpdateSandboxAccess(Vector<WebKit::SandboxExtensionHandle> extensions);
 
     PrepareToSuspend(bool isSuspensionImminent, MonotonicTime estimatedSuspendTime) -> ()
     ProcessDidResume()
+    TryExitIfUnusedAndUnderMemoryPressure()
 
     AddSession(PAL::SessionID sessionID, struct WebKit::GPUProcessSessionParameters parameters)
     RemoveSession(PAL::SessionID sessionID)
@@ -47,7 +52,7 @@ messages -> GPUProcess : AuxiliaryProcess {
     SetOrientationForMediaCapture(WebCore::IntDegrees orientation);
     RotationAngleForCaptureDeviceChanged(String persistentId, enum:uint16_t WebCore::VideoFrameRotation rotation);
 
-    UpdateCaptureAccess(bool allowAudioCapture, bool allowVideoCapture, bool allowDisplayCapture, WebCore::ProcessIdentifier processID) -> ()
+    UpdateCaptureAccess(bool allowAudioCapture, bool allowVideoCapture, bool allowDisplayCapture, bool willUseEchoCancellation, WebCore::ProcessIdentifier processID) -> ()
     UpdateCaptureOrigin(WebCore::SecurityOriginData originData, WebCore::ProcessIdentifier processID)
     AddMockMediaDevice(struct WebCore::MockMediaDevice device)
     ClearMockMediaDevices()
@@ -58,20 +63,33 @@ messages -> GPUProcess : AuxiliaryProcess {
     TriggerMockCaptureConfigurationChange(bool forCamera, bool forMicrophone, bool forDisplay)
     SetShouldListenToVoiceActivity(bool shouldListen)
     EnableMicrophoneMuteStatusAPI()
+
+#if PLATFORM(COCOA)
+    StartCapturePreview(std::optional<WebCore::CaptureDevice> videoDevice, std::optional<WebCore::CaptureDevice> audioDevice, WebCore::PageIdentifier pageIdentifier, WebCore::IntSize previewSize, WebCore::IntDegrees orientation, Vector<WebKit::SandboxExtensionHandle> sandboxExtensions, String applicationBundleIdentifier, WebCore::SecurityOriginData origin) -> (struct WebCore::HostingContext hostingContext)
+    StopCapturePreview(WebCore::PageIdentifier pageIdentifier) -> ()
+#endif
 #endif
 #if PLATFORM(MAC)
     SetScreenProperties(struct WebCore::ScreenProperties screenProperties)
 #endif
 
 #if PLATFORM(COCOA)
-    SinkCompletedSnapshotToPDF(WebKit::RemoteSnapshotIdentifier identifier, WebCore::FloatSize size, WebCore::FrameIdentifier rootFrameIdentifier) -> (RefPtr<WebCore::SharedBuffer> result)
+    SinkCompletedSnapshotToPDF(WebKit::RemoteSnapshotIdentifier identifier, WebCore::FrameIdentifier rootFrameIdentifier, std::optional<WebCore::ProcessIdentifier> printProcessIdentifier) -> (RefPtr<WebCore::SharedBuffer> result) ReplyCanDispatchOutOfOrder
 #endif
-    SinkCompletedSnapshotToBitmap(WebKit::RemoteSnapshotIdentifier identifier, WebCore::FloatSize size, WebCore::FrameIdentifier rootFrameIdentifier) -> (std::optional<WebCore::ShareableBitmapHandle> image)
+    SinkCompletedSnapshotToBitmap(WebKit::RemoteSnapshotIdentifier identifier, WebCore::FrameIdentifier rootFrameIdentifier) -> (std::optional<WebCore::ShareableBitmapHandle> image) ReplyCanDispatchOutOfOrder
+#if HAVE(IOSURFACE)
+    SinkCompletedSnapshotToIOSurface(WebKit::RemoteSnapshotIdentifier identifier, float scale, WebCore::ColorSpace colorSpace, WebCore::FrameIdentifier rootFrameIdentifier) -> (std::optional<WebKit::ImageBufferBackendHandle> handle)
+#endif
     ReleaseSnapshot(WebKit::RemoteSnapshotIdentifier identifier)
+    AbandonSnapshotFrame(WebKit::RemoteSnapshotIdentifier identifier, WebCore::FrameIdentifier frameIdentifier)
+    SnapshotFrameWillBeDrawnByProcess(WebKit::RemoteSnapshotIdentifier identifier, WebCore::FrameIdentifier frameIdentifier, WebCore::ProcessIdentifier processIdentifier)
+    AbandonSnapshotFramesOwnedBy(WebCore::ProcessIdentifier processIdentifier)
+    WaitForSnapshot(WebKit::RemoteSnapshotIdentifier identifier) -> () Synchronous
 
 #if HAVE(SCREEN_CAPTURE_KIT)
     PromptForGetDisplayMedia(enum:uint8_t WebCore::DisplayCapturePromptType type) -> (std::optional<WebCore::CaptureDevice> device)
     CancelGetDisplayMediaPrompt()
+    SelectWindowForCapture(uint32_t windowID, WebKit::TabCaptureWindowIdentifier tabCaptureWindowIdentifier, WebKit::TabCaptureWindowConsumerIdentifier consumerIdentifier) -> (std::optional<WebCore::CaptureDevice> device)
 #endif
 
 #if PLATFORM(MAC)
@@ -89,6 +107,10 @@ messages -> GPUProcess : AuxiliaryProcess {
     UserPreferredLanguagesChanged(Vector<String> languages)
 
     WebProcessConnectionCountForTesting() -> (uint64_t count)
+    RunDisplayListDataTestsForTesting(Vector<Ref<WebCore::SharedBuffer>> webFonts) -> (std::optional<Vector<String>> failures)
+#if PLATFORM(COCOA)
+    PrintProcessDrawingCountsForTesting() -> (uint64_t drawnInPrintProcess, uint64_t drawnAfterPrintProcessFailed)
+#endif
 
 #if USE(EXTENSIONKIT)
     ResolveBookmarkDataForCacheDirectory(std::span<const uint8_t> bookmarkData)
@@ -113,6 +135,11 @@ messages -> GPUProcess : AuxiliaryProcess {
     PostWillTakeSnapshotNotification() -> ()
     RegisterFonts(Vector<WebKit::SandboxExtensionHandle> sandboxExtensions)
 #endif
+
+    SetNowPlayingFallbackSession(std::optional<WebCore::QualifiedMediaSessionIdentifier> session)
+    WithdrawNowPlayingCandidate(WebCore::QualifiedPageIdentifier page)
+
+    HandOverTransferredImageBuffers(Vector<WebCore::ImageBufferTransferIdentifier> transferIdentifiers, WebCore::ProcessIdentifier destinationProcess)
 }
 
 #endif // ENABLE(GPU_PROCESS)

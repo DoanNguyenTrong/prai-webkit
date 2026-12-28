@@ -25,6 +25,7 @@
 
 #include "config.h"
 #include "RemoteAudioDestinationManager.h"
+#include <wtf/Borrow.h>
 
 #if ENABLE(GPU_PROCESS) && ENABLE(WEB_AUDIO)
 
@@ -32,6 +33,7 @@
 #include "GPUProcess.h"
 #include "Logging.h"
 #include <WebCore/AudioUtilities.h>
+#include <wtf/FixedVector.h>
 #include <wtf/LoggerHelper.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/ThreadSafeRefCounted.h>
@@ -75,6 +77,7 @@ public:
         ALWAYS_LOG(LOGIDENTIFIER);
 #if PLATFORM(COCOA)
         m_audioOutputUnitAdaptor.configure(hardwareSampleRate, numberOfOutputChannels);
+        m_lastRenderedSamples = FixedVector<float>(FillWith { }, m_numOutputChannels, 0.f);
 #endif
     }
 
@@ -161,7 +164,7 @@ public:
 #endif
     }
 
-    bool NODELETE isPlaying() const { return m_isPlaying; }
+    NODELETE bool isPlaying() const { return m_isPlaying; }
 
     size_t audioUnitLatency() const
     {
@@ -174,7 +177,7 @@ public:
 
 private:
 #if PLATFORM(COCOA)
-    void NODELETE incrementTotalFrameCount(UInt32 numberOfFrames)
+    NODELETE void incrementTotalFrameCount(UInt32 numberOfFrames)
     {
         static_assert(std::atomic<UInt32>::is_always_lock_free, "Shared memory atomic usage assumes lock free primitives are used");
         if (m_frameCount)
@@ -191,13 +194,58 @@ private:
 
         if (m_ringBuffer->fetchIfHasEnoughData(ioData, numberOfFrames, m_startFrame)) {
             m_startFrame += numberOfFrames;
+            rememberLastRenderedSamples(ioData, numberOfFrames);
             status = noErr;
+        } else {
+            // Ring buffer underrun (common at stream start or under load). Rather than
+            // leaving stale samples in the output buffer, fade out from the last rendered
+            // samples down to silence to avoid an audible click, then output silence.
+            fadeOutToSilence(ioData, numberOfFrames);
         }
 
         incrementTotalFrameCount(numberOfFrames);
         m_renderSemaphore.signal();
 
         return status;
+    }
+
+    // The audio buffers are deinterleaved Float32, so there is one buffer per channel.
+    void rememberLastRenderedSamples(AudioBufferList* ioData, UInt32 numberOfFrames)
+    {
+        if (!numberOfFrames)
+            return;
+
+        auto buffers = span(*ioData);
+        for (size_t channel = 0; channel < m_lastRenderedSamples.size(); ++channel) {
+            if (channel >= buffers.size())
+                break;
+            auto samples = mutableSpan<float>(buffers[channel]);
+            auto frameCount = std::min<size_t>(numberOfFrames, samples.size());
+            m_lastRenderedSamples[channel] = frameCount ? samples[frameCount - 1] : 0.f;
+        }
+    }
+
+    void fadeOutToSilence(AudioBufferList* ioData, UInt32 numberOfFrames)
+    {
+        auto buffers = span(*ioData);
+        for (size_t channel = 0; channel < buffers.size(); ++channel) {
+            auto samples = mutableSpan<float>(buffers[channel]);
+            auto frameCount = std::min<size_t>(numberOfFrames, samples.size());
+            float startSample = channel < m_lastRenderedSamples.size() ? m_lastRenderedSamples[channel] : 0.f;
+            if (startSample && frameCount) {
+                // Linear ramp from the last rendered sample down to zero to declick.
+                float step = startSample / frameCount;
+                float value = startSample;
+                for (size_t frame = 0; frame < frameCount; ++frame) {
+                    value -= step;
+                    samples[frame] = value;
+                }
+                zeroSpan(samples.subspan(frameCount));
+            } else
+                zeroSpan(samples);
+        }
+        // We are now silent, so any subsequent consecutive underrun outputs pure silence.
+        m_lastRenderedSamples.fill(0.f);
     }
 #endif
 
@@ -206,11 +254,11 @@ private:
 
 #if !RELEASE_LOG_DISABLED
     ASCIILiteral logClassName() const { return "RemoteAudioDestination"_s; }
-    WTFLogChannel& NODELETE logChannel() const { return WebKit2LogMedia; }
-    uint64_t NODELETE logIdentifier() const { return m_logIdentifier; }
-    Logger& NODELETE logger() const { return m_logger; }
+    NODELETE WTFLogChannel& logChannel() const { return WebKit2LogMedia; }
+    NODELETE uint64_t logIdentifier() const { return m_logIdentifier; }
+    NODELETE Logger& logger() const { return m_logger; }
 
-    Ref<Logger> m_logger;
+    const Ref<Logger> m_logger;
     const uint64_t m_logIdentifier;
 #endif
 
@@ -220,6 +268,8 @@ private:
     const uint32_t m_numOutputChannels;
     std::unique_ptr<ConsumerSharedCARingBuffer> m_ringBuffer;
     uint64_t m_startFrame { 0 };
+    // Last rendered sample per channel, used to fade out to silence on a ring buffer underrun.
+    FixedVector<float> m_lastRenderedSamples;
 #endif
 
 #if PLATFORM(IOS_FAMILY)
@@ -299,10 +349,13 @@ void RemoteAudioDestinationManager::startAudioDestination(RemoteAudioDestination
 
     bool isPlaying = false;
     size_t latency = 0;
-    if (auto* item = m_audioDestinations.get(identifier)) {
-        item->start();
-        isPlaying = item->isPlaying();
-        latency = item->audioUnitLatency();
+    {
+        Borrow audioDestinations { m_audioDestinations };
+        if (auto* item = audioDestinations->get(identifier)) {
+            item->start();
+            isPlaying = item->isPlaying();
+            latency = item->audioUnitLatency();
+        }
     }
     completionHandler(isPlaying, latency);
 }
@@ -315,9 +368,12 @@ void RemoteAudioDestinationManager::stopAudioDestination(RemoteAudioDestinationI
     MESSAGE_CHECK_COMPLETION(!connection->isLockdownModeEnabled(), completionHandler(false));
 
     bool isPlaying = false;
-    if (auto* item = m_audioDestinations.get(identifier)) {
-        item->stop();
-        isPlaying = item->isPlaying();
+    {
+        Borrow audioDestinations { m_audioDestinations };
+        if (auto* item = audioDestinations->get(identifier)) {
+            item->stop();
+            isPlaying = item->isPlaying();
+        }
     }
     completionHandler(isPlaying);
 }
@@ -325,7 +381,8 @@ void RemoteAudioDestinationManager::stopAudioDestination(RemoteAudioDestinationI
 #if PLATFORM(COCOA)
 void RemoteAudioDestinationManager::audioSamplesStorageChanged(RemoteAudioDestinationIdentifier identifier, ConsumerSharedCARingBuffer::Handle&& handle)
 {
-    if (auto* item = m_audioDestinations.get(identifier))
+    Borrow audioDestinations { m_audioDestinations };
+    if (auto* item = audioDestinations->get(identifier))
         item->audioSamplesStorageChanged(WTF::move(handle));
 }
 #endif

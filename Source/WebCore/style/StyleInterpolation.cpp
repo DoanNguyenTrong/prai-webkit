@@ -46,9 +46,29 @@ namespace WebCore::Style::Interpolation {
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(StyleInterpolationWrapperBase);
 // MARK: - Standard property interpolation support
 
+static void interpolateHasExplicitlySetBorderRadius(CSSPropertyID property, Style::ComputedStyle& destination, const Style::ComputedStyle& from, const Style::ComputedStyle& to)
+{
+    switch (property) {
+    case CSSPropertyID::BorderBottomLeftRadius:
+        destination.setHasExplicitlySetBorderBottomLeftRadius(from.hasExplicitlySetBorderBottomLeftRadius() || to.hasExplicitlySetBorderBottomLeftRadius());
+        break;
+    case CSSPropertyID::BorderBottomRightRadius:
+        destination.setHasExplicitlySetBorderBottomRightRadius(from.hasExplicitlySetBorderBottomRightRadius() || to.hasExplicitlySetBorderBottomRightRadius());
+        break;
+    case CSSPropertyID::BorderTopLeftRadius:
+        destination.setHasExplicitlySetBorderTopLeftRadius(from.hasExplicitlySetBorderTopLeftRadius() || to.hasExplicitlySetBorderTopLeftRadius());
+        break;
+    case CSSPropertyID::BorderTopRightRadius:
+        destination.setHasExplicitlySetBorderTopRightRadius(from.hasExplicitlySetBorderTopRightRadius() || to.hasExplicitlySetBorderTopRightRadius());
+        break;
+    default:
+        break;
+    }
+}
+
 static void interpolateStandardProperty(CSSPropertyID property, Style::ComputedStyle& destination, const Style::ComputedStyle& from, const Style::ComputedStyle& to, double progress, CompositeOperation compositeOperation, IterationCompositeOperation iterationCompositeOperation, double currentIteration, const Client& client)
 {
-    ASSERT(property != CSSPropertyInvalid && property != CSSPropertyCustom);
+    ASSERT(property != CSSPropertyID::Invalid && property != CSSPropertyID::Custom);
 
     auto* wrapper = WrapperMap::singleton().wrapper(property);
     if (!wrapper)
@@ -59,6 +79,7 @@ static void interpolateStandardProperty(CSSPropertyID property, Style::ComputedS
     if (!CSSProperty::animationUsesNonNormalizedDiscreteInterpolation(property))
         context.normalizeProgress();
     wrapper->interpolate(destination, from, to, context);
+    interpolateHasExplicitlySetBorderRadius(property, destination, from, to);
 #if !LOG_DISABLED
     wrapper->log(from, to, destination, progress);
 #endif
@@ -142,8 +163,7 @@ static std::optional<CustomProperty::ValueList> interpolateSyntaxValueLists(cons
     if (from.values.size() != to.values.size())
         return std::nullopt;
 
-    Vector<CustomProperty::Value> interpolatedSyntaxValues;
-    interpolatedSyntaxValues.reserveInitialCapacity(from.values.size());
+    Vector<CustomProperty::Value> interpolatedSyntaxValues(ReserveCapacityTag { }, from.values.size());
     for (auto [fromValue, toValue] : zippedRange(from.values, to.values)) {
         auto interpolatedSyntaxValue = interpolateSyntaxValues(fromStyle, toStyle, fromValue, toValue, context);
         if (!interpolatedSyntaxValue)
@@ -176,7 +196,7 @@ static Ref<const CustomProperty> interpolatedCustomProperty(const Style::Compute
     return context.progress < 0.5 ? from : to;
 }
 
-static std::pair<const CustomProperty*, const CustomProperty*> customPropertyValuesForInterpolation(const AtomString& customProperty, const Style::ComputedStyle& fromStyle, const Style::ComputedStyle& toStyle)
+static std::pair<RefPtr<const CustomProperty>, RefPtr<const CustomProperty>> customPropertyValuesForInterpolation(const AtomString& customProperty, const Style::ComputedStyle& fromStyle, const Style::ComputedStyle& toStyle)
 {
     return { fromStyle.customPropertyValue(customProperty), toStyle.customPropertyValue(customProperty) };
 }
@@ -196,9 +216,9 @@ static void interpolateCustomProperty(const AtomString& customProperty, Style::C
 static bool syntaxValuesRequireInterpolationForAccumulativeIteration(const CustomProperty::Value& a, const CustomProperty::Value& b, bool isList)
 {
     return WTF::switchOn(a,
-        [b, isList](const LengthPercentage<CSS::AllUnzoomed>& aLengthPercentage) {
-            ASSERT(std::holds_alternative<LengthPercentage<CSS::AllUnzoomed>>(b));
-            return !isList && Style::requiresInterpolationForAccumulativeIteration(aLengthPercentage, std::get<LengthPercentage<CSS::AllUnzoomed>>(b));
+        [b, isList](const LengthPercentage<>& aLengthPercentage) {
+            ASSERT(std::holds_alternative<LengthPercentage<>>(b));
+            return !isList && Style::requiresInterpolationForAccumulativeIteration(aLengthPercentage, std::get<LengthPercentage<>>(b));
         },
         [](const RefPtr<TransformOperation>&) {
             return true;
@@ -269,7 +289,7 @@ bool canInterpolate(const AnimatableCSSProperty& property)
 {
     return WTF::switchOn(property,
         [](CSSPropertyID propertyId) {
-            return propertyId == CSSPropertyCustom || !!WrapperMap::singleton().wrapper(propertyId);
+            return propertyId == CSSPropertyID::Custom || !!WrapperMap::singleton().wrapper(propertyId);
         },
         [](const AtomString&) {
             // FIXME: This should only be true for properties that are registered custom properties.

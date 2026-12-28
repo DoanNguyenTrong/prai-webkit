@@ -51,15 +51,12 @@
 #include "RTCTrackEvent.h"
 #include "WebRTCProvider.h"
 #include <algorithm>
+#include <wtf/Borrow.h>
 #include <wtf/EnumTraits.h>
 #include <wtf/FilePrintStream.h>
 #include <wtf/UUID.h>
 #include <wtf/text/Base64.h>
 #include <wtf/text/StringBuilder.h>
-
-#if USE(GSTREAMER_WEBRTC)
-#include "GStreamerWebRTCUtils.h"
-#endif
 
 #if USE(LIBWEBRTC)
 #include "LibWebRTCCertificateGenerator.h"
@@ -68,7 +65,7 @@
 
 namespace WebCore {
 
-#if USE(LIBWEBRTC) || USE(GSTREAMER_WEBRTC)
+#if USE(LIBWEBRTC)
 
 std::optional<RTCRtpCapabilities> PeerConnectionBackend::receiverCapabilities(ScriptExecutionContext& context, const String& kind)
 {
@@ -106,7 +103,7 @@ std::optional<RTCRtpCapabilities> PeerConnectionBackend::senderCapabilities(Scri
     ASSERT_NOT_REACHED();
     return { };
 }
-#endif // USE(LIBWEBRTC) || USE(GSTREAMER_WEBRTC)
+#endif // USE(LIBWEBRTC)
 
 #if PLATFORM(WPE) || PLATFORM(GTK)
 class JSONFileHandler {
@@ -150,7 +147,7 @@ private:
         assertIsHeld(m_clientsLock);
         ASSERT(!m_logFile);
 
-        m_logFile = FilePrintStream::open(m_path.utf8().data(), overwrite ? "w" : "a");
+        m_logFile = FilePrintStream::open(makeUTF8CString(m_path), overwrite ? "w"_s : "a"_s);
 
         // Prefer unbuffered output, so that we get a full log upon crash or deadlock.
         setvbuf(m_logFile->file(), nullptr, _IONBF, 0);
@@ -224,7 +221,7 @@ void PeerConnectionBackend::handleLogMessage(const WTFLogChannel& channel, WTFLo
         return;
 
     // Parse "foo::bar(hexidentifier) "
-    auto& callSite = values[0].value;
+    StringView callSite { values[0].value };
     auto leftParenthesisIndex = callSite.reverseFind('(');
     if (leftParenthesisIndex == notFound)
         return;
@@ -243,8 +240,8 @@ void PeerConnectionBackend::handleLogMessage(const WTFLogChannel& channel, WTFLo
     String event;
 
     // Check if the third message is a multi-lines string, concatenating such message would look ugly in log events.
-    if (values.size() >= 3 && values[2].value.find("\r\n"_s) != notFound)
-        event = generateJSONLogEvent(MessageLogEvent { values[1].value, { byteCast<uint8_t>(values[2].value.span8()) } }, false);
+    if (values.size() >= 3 && find(values[2].value, "\r\n"_s) != notFound)
+        event = generateJSONLogEvent(MessageLogEvent { values[1].value.get(), { byteCast<uint8_t>(span8(values[2].value)) } }, false);
     else {
         StringBuilder builder;
         for (auto& value : values.subvector(1))
@@ -266,11 +263,11 @@ void PeerConnectionBackend::createOffer(RTCOfferOptions&& options, CreateCallbac
 
 void PeerConnectionBackend::createOfferSucceeded(String&& sdp)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
 
 #if !RELEASE_LOG_DISABLED
     logger().toObservers(LogWebRTC, WTFLogLevel::Always, { }, LOGIDENTIFIER, "SDP offer created:\n", sdp);
-    RELEASE_LOG_FORWARDABLE(WebRTC, PeerConnectionBackendCreateOfferSucceeded, logIdentifier(), sdp.utf8());
+    RELEASE_LOG_FORWARDABLE(WebRTC, PeerConnectionBackendCreateOfferSucceeded, logIdentifier(), makeUTF8CString(sdp));
 #endif
 
     ASSERT(m_offerAnswerCallback);
@@ -282,7 +279,7 @@ void PeerConnectionBackend::createOfferSucceeded(String&& sdp)
 
 void PeerConnectionBackend::createOfferFailed(Exception&& exception)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     ALWAYS_LOG(LOGIDENTIFIER, exception.message());
 
     ASSERT(m_offerAnswerCallback);
@@ -302,11 +299,11 @@ void PeerConnectionBackend::createAnswer(RTCAnswerOptions&& options, CreateCallb
 
 void PeerConnectionBackend::createAnswerSucceeded(String&& sdp)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
 
 #if !RELEASE_LOG_DISABLED
     logger().toObservers(LogWebRTC, WTFLogLevel::Always, { }, LOGIDENTIFIER, "SDP answer created:\n", sdp);
-    RELEASE_LOG_FORWARDABLE(WebRTC, PeerConnectionBackendCreateAnswerSucceeded, logIdentifier(), sdp.utf8());
+    RELEASE_LOG_FORWARDABLE(WebRTC, PeerConnectionBackendCreateAnswerSucceeded, logIdentifier(), makeUTF8CString(sdp));
 #endif
 
     ASSERT(m_offerAnswerCallback);
@@ -317,7 +314,7 @@ void PeerConnectionBackend::createAnswerSucceeded(String&& sdp)
 
 void PeerConnectionBackend::createAnswerFailed(Exception&& exception)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     ALWAYS_LOG(LOGIDENTIFIER, exception.message());
 
     ASSERT(m_offerAnswerCallback);
@@ -348,7 +345,7 @@ static void setAssociatedRemoteStreams(RTCRtpReceiver& receiver, const PeerConne
             removeList.append({ Ref { *currentStream }, Ref { receiver.track() } });
     }
 
-    for (auto& stream : state.receiverStreams) {
+    for (auto& stream : borrow(state.receiverStreams)) {
         if (std::ranges::none_of(receiver.associatedStreams(), [&stream](auto& currentStream) { return stream->id() == currentStream->id(); }))
             addList.append({ stream, Ref { receiver.track() } });
     }
@@ -356,7 +353,7 @@ static void setAssociatedRemoteStreams(RTCRtpReceiver& receiver, const PeerConne
     receiver.setAssociatedStreams(WTF::map(state.receiverStreams, [](auto& stream) { return WeakPtr { stream.get() }; }));
 }
 
-static bool NODELETE isDirectionReceiving(RTCRtpTransceiverDirection direction)
+NODELETE static bool isDirectionReceiving(RTCRtpTransceiverDirection direction)
 {
     return direction == RTCRtpTransceiverDirection::Sendrecv || direction == RTCRtpTransceiverDirection::Recvonly;
 }
@@ -382,7 +379,7 @@ static void processRemoteTracks(RTCRtpTransceiver& transceiver, PeerConnectionBa
 
 void PeerConnectionBackend::setLocalDescriptionSucceeded(std::optional<DescriptionStates>&& descriptionStates, std::optional<TransceiverStates>&& transceiverStates, std::unique_ptr<RTCSctpTransportBackend>&& sctpBackend, std::optional<double> maxMessageSize)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     ALWAYS_LOG(LOGIDENTIFIER, "Set local description succeeded");
     if (transceiverStates)
         DEBUG_LOG(LOGIDENTIFIER, "Transceiver states: ", *transceiverStates);
@@ -409,9 +406,9 @@ void PeerConnectionBackend::setLocalDescriptionSucceeded(std::optional<Descripti
             Vector<MediaStreamAndTrackItem> removeList;
             Vector<Ref<MediaStreamTrack>> muteTrackList;
             Vector<MediaStreamAndTrackItem> addListNoOp;
-            for (auto& transceiverState : *transceiverStates) {
+            for (auto& transceiverState : borrow(*transceiverStates)) {
                 RefPtr<RTCRtpTransceiver> transceiver;
-                for (auto& item : peerConnection.currentTransceivers()) {
+                for (Ref item : peerConnection.currentTransceivers()) {
                     if (item->mid() == transceiverState.mid) {
                         transceiver = item.ptr();
                         break;
@@ -425,7 +422,7 @@ void PeerConnectionBackend::setLocalDescriptionSucceeded(std::optional<Descripti
                 }
                 transceiver->setFiredDirection(transceiverState.firedDirection);
             }
-            for (auto& track : muteTrackList) {
+            for (auto& track : borrow(muteTrackList)) {
                 track->setShouldFireMuteEventImmediately(true);
                 protect(track->source())->setMuted(true);
                 track->setShouldFireMuteEventImmediately(false);
@@ -433,9 +430,9 @@ void PeerConnectionBackend::setLocalDescriptionSucceeded(std::optional<Descripti
                     return;
             }
 
-            for (auto& pair : removeList) {
+            for (auto& pair : borrow(removeList)) {
                 DEBUG_LOG(LOGIDENTIFIER, "Removing track "_s, pair.track->id(), " from MediaStream "_s, pair.stream->id());
-                pair.stream->privateStream().removeTrack(pair.track->privateTrack());
+                protect(pair.stream->privateStream())->removeTrack(protect(pair.track->privateTrack()));
                 if (peerConnection.isClosed())
                     return;
             }
@@ -447,7 +444,7 @@ void PeerConnectionBackend::setLocalDescriptionSucceeded(std::optional<Descripti
 
 void PeerConnectionBackend::setLocalDescriptionFailed(Exception&& exception)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     ALWAYS_LOG(LOGIDENTIFIER, "Set local description failed:", exception.message());
 
     ASSERT(m_setDescriptionCallback);
@@ -469,21 +466,19 @@ void PeerConnectionBackend::setRemoteDescription(const RTCSessionDescription& se
 
 void PeerConnectionBackend::setRemoteDescriptionSucceeded(std::optional<DescriptionStates>&& descriptionStates, std::optional<TransceiverStates>&& transceiverStates, std::unique_ptr<RTCSctpTransportBackend>&& sctpBackend, std::optional<double> maxMessageSize)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     ALWAYS_LOG(LOGIDENTIFIER, "Set remote description succeeded");
     if (transceiverStates)
         DEBUG_LOG(LOGIDENTIFIER, "Transceiver states: ", *transceiverStates);
     ASSERT(m_setDescriptionCallback);
 
-    ActiveDOMObject::queueTaskKeepingObjectAlive(protect(m_peerConnection).get(), TaskSource::Networking, [this, callback = WTF::move(m_setDescriptionCallback), descriptionStates = WTF::move(descriptionStates), transceiverStates = WTF::move(transceiverStates), sctpBackend = WTF::move(sctpBackend), maxMessageSize](auto& peerConnection) mutable {
-        UNUSED_PARAM(this);
-
+    ActiveDOMObject::queueTaskKeepingObjectAlive(protect(m_peerConnection).get(), TaskSource::Networking, [logIdentifier = LOGIDENTIFIER, callback = WTF::move(m_setDescriptionCallback), descriptionStates = WTF::move(descriptionStates), transceiverStates = WTF::move(transceiverStates), sctpBackend = WTF::move(sctpBackend), maxMessageSize](auto& peerConnection) mutable {
         if (peerConnection.isClosed())
             return;
 
         Vector<MediaStreamAndTrackItem> removeList;
         if (transceiverStates) {
-            for (auto& transceiver : peerConnection.currentTransceivers()) {
+            for (Ref transceiver : peerConnection.currentTransceivers()) {
                 if (std::ranges::none_of(*transceiverStates, [&transceiver](auto& state) { return state.mid == transceiver->mid(); })) {
                     for (auto& stream : transceiver->receiver().associatedStreams()) {
                         if (stream)
@@ -499,14 +494,14 @@ void PeerConnectionBackend::setRemoteDescriptionSucceeded(std::optional<Descript
         if (descriptionStates) {
             peerConnection.updateDescriptions(WTF::move(*descriptionStates));
             if (peerConnection.isClosed()) {
-                DEBUG_LOG(LOGIDENTIFIER, "PeerConnection closed after descriptions update");
+                DEBUG_LOG_WITH_THIS(&peerConnection, logIdentifier, "PeerConnection closed after descriptions update");
                 return;
             }
         }
 
         peerConnection.processIceTransportChanges();
         if (peerConnection.isClosed()) {
-            DEBUG_LOG(LOGIDENTIFIER, "PeerConnection closed after ICE transport changes");
+            DEBUG_LOG_WITH_THIS(&peerConnection, logIdentifier, "PeerConnection closed after ICE transport changes");
             return;
         }
 
@@ -515,9 +510,9 @@ void PeerConnectionBackend::setRemoteDescriptionSucceeded(std::optional<Descript
             Vector<Ref<MediaStreamTrack>> muteTrackList;
             Vector<MediaStreamAndTrackItem> addList;
             Vector<Ref<RTCTrackEvent>> trackEventList;
-            for (auto& transceiverState : *transceiverStates) {
+            for (auto& transceiverState : borrow(*transceiverStates)) {
                 RefPtr<RTCRtpTransceiver> transceiver;
-                for (auto& item : peerConnection.currentTransceivers()) {
+                for (Ref item : peerConnection.currentTransceivers()) {
                     if (item->mid() == transceiverState.mid) {
                         transceiver = item.ptr();
                         break;
@@ -527,42 +522,42 @@ void PeerConnectionBackend::setRemoteDescriptionSucceeded(std::optional<Descript
                     processRemoteTracks(*transceiver, WTF::move(transceiverState), addList, removeList, trackEventList, muteTrackList);
             }
 
-            DEBUG_LOG(LOGIDENTIFIER, "Processing ", muteTrackList.size(), " muted tracks");
-            for (auto& track : muteTrackList) {
+            DEBUG_LOG_WITH_THIS(&peerConnection, logIdentifier, "Processing ", muteTrackList.size(), " muted tracks");
+            for (auto& track : borrow(muteTrackList)) {
                 track->setShouldFireMuteEventImmediately(true);
                 protect(track->source())->setMuted(true);
                 track->setShouldFireMuteEventImmediately(false);
                 if (peerConnection.isClosed()) {
-                    DEBUG_LOG(LOGIDENTIFIER, "PeerConnection closed while processing muted tracks");
+                    DEBUG_LOG_WITH_THIS(&peerConnection, logIdentifier, "PeerConnection closed while processing muted tracks");
                     return;
                 }
             }
 
-            DEBUG_LOG(LOGIDENTIFIER, "Removing ", removeList.size(), " tracks");
-            for (auto& pair : removeList) {
-                pair.stream->privateStream().removeTrack(pair.track->privateTrack());
+            DEBUG_LOG_WITH_THIS(&peerConnection, logIdentifier, "Removing ", removeList.size(), " tracks");
+            for (auto& pair : borrow(removeList)) {
+                protect(pair.stream->privateStream())->removeTrack(protect(pair.track->privateTrack()));
                 if (peerConnection.isClosed()) {
-                    DEBUG_LOG(LOGIDENTIFIER, "PeerConnection closed while removing tracks");
+                    DEBUG_LOG_WITH_THIS(&peerConnection, logIdentifier, "PeerConnection closed while removing tracks");
                     return;
                 }
             }
 
-            DEBUG_LOG(LOGIDENTIFIER, "Adding ", addList.size(), " tracks");
-            for (auto& pair : addList) {
+            DEBUG_LOG_WITH_THIS(&peerConnection, logIdentifier, "Adding ", addList.size(), " tracks");
+            for (auto& pair : borrow(addList)) {
                 Ref { pair.stream }->addTrackFromPlatform(pair.track.copyRef());
                 if (peerConnection.isClosed()) {
-                    DEBUG_LOG(LOGIDENTIFIER, "PeerConnection closed while adding tracks");
+                    DEBUG_LOG_WITH_THIS(&peerConnection, logIdentifier, "PeerConnection closed while adding tracks");
                     return;
                 }
             }
 
-            DEBUG_LOG(LOGIDENTIFIER, "Dispatching ", trackEventList.size(), " track events");
-            for (auto& event : trackEventList) {
+            DEBUG_LOG_WITH_THIS(&peerConnection, logIdentifier, "Dispatching ", trackEventList.size(), " track events");
+            for (auto& event : borrow(trackEventList)) {
                 RefPtr track = event->track();
-                ALWAYS_LOG(LOGIDENTIFIER, "Dispatching track event for track ", track->id());
+                ALWAYS_LOG_WITH_THIS(&peerConnection, logIdentifier, "Dispatching track event for track ", track->id());
                 peerConnection.dispatchEvent(event);
                 if (peerConnection.isClosed()) {
-                    DEBUG_LOG(LOGIDENTIFIER, "PeerConnection closed while dispatching track events");
+                    DEBUG_LOG_WITH_THIS(&peerConnection, logIdentifier, "PeerConnection closed while dispatching track events");
                     return;
                 }
             }
@@ -574,7 +569,7 @@ void PeerConnectionBackend::setRemoteDescriptionSucceeded(std::optional<Descript
 
 void PeerConnectionBackend::setRemoteDescriptionFailed(Exception&& exception)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     ALWAYS_LOG(LOGIDENTIFIER, "Set remote description failed:", exception.message());
 
     ASSERT(m_setDescriptionCallback);
@@ -712,7 +707,7 @@ void PeerConnectionBackend::newDataChannel(UniqueRef<RTCDataChannelHandler>&& ch
 
 void PeerConnectionBackend::doneGatheringCandidates()
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     ALWAYS_LOG(LOGIDENTIFIER, "Finished ice candidate gathering");
     m_finishedGatheringCandidates = true;
 
@@ -762,12 +757,6 @@ void PeerConnectionBackend::generateCertificate(Document& document, const Certif
     LibWebRTCCertificateGenerator::generateCertificate(document.securityOrigin(), webRTCProvider, info, [promise = WTF::move(promise)](auto&& result) mutable {
         promise.settle(WTF::move(result));
     });
-#elif USE(GSTREAMER_WEBRTC)
-    auto certificate = ::WebCore::generateCertificate(document.securityOrigin(), info);
-    if (certificate.has_value())
-        promise.resolve(*certificate);
-    else
-        promise.reject(ExceptionCode::NotSupportedError);
 #else
     UNUSED_PARAM(document);
     UNUSED_PARAM(info);
@@ -790,15 +779,15 @@ WTFLogChannel& PeerConnectionBackend::logChannel() const
 static Ref<JSON::Object> toJSONObject(const PeerConnectionBackend::TransceiverState& transceiverState)
 {
     auto object = JSON::Object::create();
-    object->setString("mid"_s, transceiverState.mid);
+    object->setString("mid"_s, transceiverState.mid.impl());
 
     auto receiverStreams = JSON::Array::create();
     for (auto receiverStream : transceiverState.receiverStreams)
-        receiverStreams->pushString(receiverStream->id());
+        receiverStreams->pushString(receiverStream->id().impl());
     object->setArray("receiverStreams"_s, WTF::move(receiverStreams));
 
     if (auto firedDirection = transceiverState.firedDirection)
-        object->setString("firedDirection"_s, convertEnumerationToString(*firedDirection));
+        object->setString("firedDirection"_s, convertEnumerationToString(*firedDirection).releaseImpl());
 
     return object;
 }
@@ -878,14 +867,14 @@ void PeerConnectionBackend::emitJSONLogEvent(String&& event)
 
 namespace WTF {
 
-String LogArgument<WebCore::PeerConnectionBackend::TransceiverState>::toString(const WebCore::PeerConnectionBackend::TransceiverState& transceiverState)
+RefPtr<StringImpl> LogArgument<WebCore::PeerConnectionBackend::TransceiverState>::toString(const WebCore::PeerConnectionBackend::TransceiverState& transceiverState)
 {
-    return toJSONString(transceiverState);
+    return toJSONString(transceiverState).releaseImpl();
 }
 
-String LogArgument<WebCore::PeerConnectionBackend::TransceiverStates>::toString(const WebCore::PeerConnectionBackend::TransceiverStates& transceiverStates)
+RefPtr<StringImpl> LogArgument<WebCore::PeerConnectionBackend::TransceiverStates>::toString(const WebCore::PeerConnectionBackend::TransceiverStates& transceiverStates)
 {
-    return toJSONString(transceiverStates);
+    return toJSONString(transceiverStates).releaseImpl();
 }
 
 }

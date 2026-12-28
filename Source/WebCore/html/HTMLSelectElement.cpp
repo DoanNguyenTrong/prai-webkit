@@ -31,6 +31,7 @@
 #include "AXObjectCache.h"
 #include "Chrome.h"
 #include "ChromeClient.h"
+#include "ColorBlending.h"
 #include "CommonAtomStrings.h"
 #include "ContainerNodeInlines.h"
 #include "CSSFontSelector.h"
@@ -67,22 +68,30 @@
 #include "MouseEvent.h"
 #include "NodeName.h"
 #include "NodeRareData.h"
+#include "NodeTraversal.h"
 #include "PlatformRenderTheme.h"
 #include "PseudoClassChangeInvalidation.h"
+#include "RenderElementInlines.h"
 #include "RenderListBox.h"
 #include "RenderMenuList.h"
+#include "RenderText.h"
 #include "RenderTheme.h"
 #include "ScriptDisallowedScope.h"
+#include "ScriptElement.h"
 #include "ScrollIntoViewOptions.h"
 #include "SelectFallbackButtonElement.h"
 #include "SelectPopoverElement.h"
 #include "Settings.h"
 #include "ShadowRoot.h"
 #include "SlotAssignment.h"
+#include "StyleAppearance.h"
 #include "StyleComputedStyle+GettersInlines.h"
 #include "StyleDisplay.h"
+#include "Text.h"
 #include "UnicodeBidi.h"
+#include "UserAgentParts.h"
 #include <JavaScriptCore/ConsoleTypes.h>
+#include <wtf/SetForScope.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
@@ -101,11 +110,24 @@ using namespace HTMLNames;
 
 static const AtomString& buttonSlotName()
 {
-    static MainThreadNeverDestroyed<const AtomString> buttonSlot("buttonSlot"_s);
+    static NeverDestroyed<const AtomString> buttonSlot("buttonSlot"_s);
     return buttonSlot;
 }
 
-static bool NODELETE isFirstElementChildButton(const Node& child)
+static const AtomString& listBoxSlotName()
+{
+    static NeverDestroyed<const AtomString> listBoxSlot("listBoxSlot"_s);
+    return listBoxSlot;
+}
+
+// Only attributes decide this, so that slotting does not depend on style. Where the select is not
+// rendered as the box type this implies, it is rendered natively, which does not use the slots.
+NODELETE static bool usesListBoxSlot(const HTMLSelectElement& select)
+{
+    return select.document().settings().htmlEnhancedSelectMultipleAndListBoxEnabled() && !select.supportsPickerPseudoElement();
+}
+
+NODELETE static bool isFirstElementChildButton(const Node& child)
 {
     return is<HTMLButtonElement>(child) && !child.previousElementSibling();
 }
@@ -113,29 +135,75 @@ static bool NODELETE isFirstElementChildButton(const Node& child)
 class SelectSlotAssignment final : public NamedSlotAssignment {
 private:
     void hostChildElementDidChange(const Element&, ShadowRoot&) final;
-    const AtomString& NODELETE slotNameForHostChild(const Node&) const final;
+    // The assignment doesn't depend on the slot attribute.
+    void hostChildElementDidChangeSlotAttribute(Element&, const AtomString&, const AtomString&, ShadowRoot&) final { }
+    void didChangeSlotNamesOfShadowHostChildren(ShadowRoot&) final;
+    NODELETE const AtomString& slotNameForHostChild(const Node&) const final;
 };
+
+NODELETE SUPPRESS_NODELETE static const AtomString& optionSlotName(const Node* host)
+{
+    auto* select = dynamicDowncast<HTMLSelectElement>(host);
+    return select && usesListBoxSlot(*select) ? listBoxSlotName() : NamedSlotAssignment::defaultSlotName();
+}
 
 void SelectSlotAssignment::hostChildElementDidChange(const Element& childElement, ShadowRoot& shadowRoot)
 {
-    if (is<HTMLButtonElement>(childElement)) {
-        // Don't check whether this is the first button element
-        // since we don't know the answer when this function is called inside Element::removedFrom.
-        didChangeSlot(buttonSlotName(), shadowRoot);
-    } else
-        didChangeSlot(NamedSlotAssignment::defaultSlotName(), shadowRoot);
+    Ref host = *shadowRoot.host();
+    bool isInserted = childElement.parentNode() == host.ptr();
+
+    auto previousButton = firstAssignedNodeBeforeChange(buttonSlotName());
+
+    // Don't check whether this is the first button element
+    // since we don't know the answer when this function is called inside Element::removedFrom.
+    didChangeSlot(is<HTMLButtonElement>(childElement) ? buttonSlotName() : optionSlotName(host.ptr()), shadowRoot, RenderTreeUpdate::ByCaller);
+
+    if (isInserted)
+        didInsertSlottable(slotNameForHostChild(childElement), shadowRoot);
+    else {
+        didRemoveSlottable(buttonSlotName(), shadowRoot);
+        didRemoveSlottable(optionSlotName(host.ptr()), shadowRoot);
+    }
+
+    // A first element child button is assigned to the button slot. Rebuild the buttons the change moved between the slots.
+    // The changed element itself is rebuilt by the insertion or removal.
+    auto reassign = [&](RefPtr<Element> button, const AtomString& oldSlotName) {
+        if (button && button != &childElement && button->parentNode() == host.ptr())
+            didReassignSlottable(*button, oldSlotName, shadowRoot);
+    };
+    RefPtr firstElementChild = host->firstElementChild();
+    RefPtr button = firstElementChild && is<HTMLButtonElement>(*firstElementChild) ? firstElementChild : nullptr;
+    if (previousButton) {
+        if (previousButton->get() != button.get()) {
+            reassign(dynamicDowncast<Element>(previousButton->get()), buttonSlotName());
+            reassign(button, optionSlotName(host.ptr()));
+        }
+    } else {
+        // The previous button is not known so rebuild both candidates.
+        reassign(button, optionSlotName(host.ptr()));
+        if (firstElementChild == &childElement) {
+            if (RefPtr next = firstElementChild->nextElementSibling(); next && is<HTMLButtonElement>(*next))
+                reassign(WTF::move(next), buttonSlotName());
+        }
+    }
+}
+
+void SelectSlotAssignment::didChangeSlotNamesOfShadowHostChildren(ShadowRoot& shadowRoot)
+{
+    didChangeSlot(NamedSlotAssignment::defaultSlotName(), shadowRoot);
+    didChangeSlot(listBoxSlotName(), shadowRoot);
 }
 
 SUPPRESS_NODELETE const AtomString& SelectSlotAssignment::slotNameForHostChild(const Node& child) const
 {
-    return isFirstElementChildButton(child) ? buttonSlotName() : NamedSlotAssignment::defaultSlotName();
+    return isFirstElementChildButton(child) ? buttonSlotName() : optionSlotName(child.parentNode());
 }
 
 // https://html.spec.whatwg.org/#dom-htmloptionscollection-length
 static constexpr unsigned maxSelectItems = 100000;
 
 HTMLSelectElement::HTMLSelectElement(const QualifiedName& tagName, Document& document)
-    : HTMLFormControlElement(tagName, document)
+    : HTMLFormControlElement(tagName, document, TypeFlag::HasCustomStyleResolveCallbacks)
     , m_typeAhead(this)
     , m_size(0)
     , m_lastOnChangeIndex(-1)
@@ -148,6 +216,7 @@ HTMLSelectElement::HTMLSelectElement(const QualifiedName& tagName, Document& doc
     , m_shouldRecalcListItems(false)
 {
     ASSERT(hasTagName(selectTag));
+    setIsInSelectOrDataListSubtree();
 }
 
 Ref<HTMLSelectElement> HTMLSelectElement::create(const QualifiedName& tagName, Document& document)
@@ -173,7 +242,6 @@ void HTMLSelectElement::didDetachRenderers()
     m_popup = nullptr;
     setPopupIsVisible(false);
 #endif
-    HTMLFormControlElement::didDetachRenderers();
 }
 
 void HTMLSelectElement::didAddUserAgentShadowRoot(ShadowRoot& root)
@@ -186,9 +254,15 @@ void HTMLSelectElement::didAddUserAgentShadowRoot(ShadowRoot& root)
     ScriptDisallowedScope::EventAllowedScope buttonSlotScope { buttonSlot };
     buttonSlot->setAttributeWithoutSynchronization(inertAttr, emptyAtom());
     buttonSlot->setAttributeWithoutSynchronization(nameAttr, buttonSlotName());
-    buttonSlot->appendChild(SelectFallbackButtonElement::create(document));
+    buttonSlot->setUserAgentPart(UserAgentParts::internalSelectButtonSlot());
     root.appendChild(buttonSlot);
     m_buttonSlot = WTF::move(buttonSlot);
+
+    Ref fallbackButton = SelectFallbackButtonElement::create(document);
+    ScriptDisallowedScope::EventAllowedScope fallbackButtonScope { fallbackButton };
+    fallbackButton->setAttributeWithoutSynchronization(inertAttr, emptyAtom());
+    root.appendChild(fallbackButton);
+    m_fallbackButton = WTF::move(fallbackButton);
 
     if (!document->settings().htmlEnhancedSelectEnabled()) {
         root.appendChild(HTMLSlotElement::create(slotTag, document));
@@ -204,6 +278,17 @@ void HTMLSelectElement::didAddUserAgentShadowRoot(ShadowRoot& root)
 
     root.appendChild(popover);
     m_popover = WTF::move(popover);
+
+    if (!document->settings().htmlEnhancedSelectMultipleAndListBoxEnabled())
+        return;
+
+    Ref listBoxSlot = HTMLSlotElement::create(slotTag, document);
+    ScriptDisallowedScope::EventAllowedScope listBoxSlotScope { listBoxSlot };
+    listBoxSlot->setAttributeWithoutSynchronization(nameAttr, listBoxSlotName());
+    // Options in the picker inherit read-only from its user agent part. Match that here.
+    listBoxSlot->setInlineStyleProperty(CSSPropertyID::WebkitUserModify, CSSValueID::ReadOnly);
+    root.appendChild(listBoxSlot);
+    m_listBoxSlot = WTF::move(listBoxSlot);
 }
 
 HTMLSelectElement* HTMLSelectElement::findOwnerSelect(ContainerNode* startNode, ExcludeOptGroup excludeOptGroup)
@@ -217,43 +302,44 @@ HTMLSelectElement* HTMLSelectElement::findOwnerSelect(ContainerNode* startNode, 
             return nullptr;
         return findOwnerSelect(startNode->parentNode(), ExcludeOptGroup::Yes);
     }
-    if (isAnyOf<HTMLDataListElement, HTMLHRElement, HTMLOptionElement>(*startNode))
+    if (isAnyOf<HTMLDataListElement, HTMLHRElement, HTMLOptionElement, HTMLSelectedContentElement>(*startNode))
         return nullptr;
     return findOwnerSelect(startNode->parentNode(), excludeOptGroup);
 }
 
-static bool NODELETE hasBaseAppearance(const Style::ComputedStyle* style)
+NODELETE static bool hasBaseAppearance(const Style::ComputedStyle* style)
 {
     return style && style->usedAppearance() == StyleAppearance::Base;
 }
 
+void HTMLSelectElement::didAttachRenderers()
+{
+    // Switching base appearance rebuilds the renderers, and didRecalcStyle() would still see the old style.
+    closePickerIfNoLongerBaseAppearance();
+}
+
+void HTMLSelectElement::closePickerIfNoLongerBaseAppearance()
+{
+    if (pickerPopoverIsShowing() && supportsBaseAppearancePicker() && !usesBaseAppearancePicker())
+        queuePickerClose(PickerCloseReason::Appearance);
+}
+
 void HTMLSelectElement::didRecalcStyle(OptionSet<Style::Change> styleChange)
 {
-    // Even though the options didn't necessarily change, we will call setOptionsChangedOnRenderer for its side effect
-    // of recomputing the width of the element. We need to do that if the style change included a change in zoom level.
-    setOptionsChangedOnRenderer();
+    updatePopupIfVisible();
 
     // When the select's style changes, invalidate the fallback button's style since it depends on
-    // the host's usedAppearance() to compute the padding.
+    // the host's usedAppearance() to compute the padding and whether it is rendered at all.
     if (styleChange.contains(Style::Change::NonInherited)) {
-        if (RefPtr buttonSlot = m_buttonSlot.get()) {
-            if (RefPtr fallbackButton = dynamicDowncast<SelectFallbackButtonElement>(buttonSlot->firstChild()))
-                fallbackButton->invalidateStyle();
-        }
+        if (RefPtr fallbackButton = m_fallbackButton)
+            fallbackButton->invalidateStyle();
     }
-
-    bool newIsBaseAppearance = hasBaseAppearance(existingComputedStyle());
-    if (m_wasBaseAppearance && !newIsBaseAppearance && m_popupIsVisible)
-        queuePickerCloseForAppearanceChange();
-    m_wasBaseAppearance = newIsBaseAppearance;
-
-    HTMLFormControlElement::didRecalcStyle(styleChange);
 }
 
 const AtomString& HTMLSelectElement::formControlType() const
 {
-    static MainThreadNeverDestroyed<const AtomString> selectMultiple("select-multiple"_s);
-    static MainThreadNeverDestroyed<const AtomString> selectOne("select-one"_s);
+    static NeverDestroyed<const AtomString> selectMultiple("select-multiple"_s);
+    static NeverDestroyed<const AtomString> selectOne("select-one"_s);
     return m_multiple ? selectMultiple : selectOne;
 }
 
@@ -261,11 +347,9 @@ void HTMLSelectElement::optionSelectedByUser(int optionIndex, bool fireOnChangeN
 {
     // User interaction such as mousedown events can cause list box select elements to send change events.
     // This produces that same behavior for changes triggered by other code running on behalf of the user.
-    if (!usesMenuListDeprecated()) {
+    if (!isSingleSelectDropdownBox()) {
         updateSelectedState(optionToListIndex(optionIndex), allowMultipleSelection, false);
         updateValidity();
-        if (CheckedPtr renderer = this->renderer())
-            renderer->updateFromElement();
         if (fireOnChangeNow)
             listBoxOnChange();
         return;
@@ -275,37 +359,66 @@ void HTMLSelectElement::optionSelectedByUser(int optionIndex, bool fireOnChangeN
     // autofill when there is no actual change (see https://bugs.webkit.org/show_bug.cgi?id=35256 and <rdar://7467917>).
     // The selectOption function does not behave this way, possibly because other callers need a change event even
     // in cases where the selected option is not change.
-    if (optionIndex == selectedIndex())
+    if (optionIndex == selectedIndex()) {
+        if (RefPtr option = selectedOption())
+            option->setDirty(true);
         return;
+    }
 
-    OptionSet flags = { SelectOptionFlag::DeselectOtherOptions, SelectOptionFlag::UserDriven };
+    OptionSet flags = { SelectOptionFlag::DeselectOtherOptions, SelectOptionFlag::UserDriven, SelectOptionFlag::MakeOptionDirty };
     if (fireOnChangeNow)
         flags.add(SelectOptionFlag::DispatchChangeEvent);
     selectOption(optionIndex, flags);
 }
 
+// https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-pick
+void HTMLSelectElement::pickOrToggleOption(HTMLOptionElement& option)
+{
+    // Callers run script before getting here, which may have moved the option elsewhere.
+    if (option.ownerSelectElement() != this)
+        return;
+
+    if (isDisabledFormControl() || option.isDisabledFormControl())
+        return;
+
+    // That script may also have taken the renderer away, which updateListBoxSelection() needs.
+    if (!renderer() && !isSingleSelectDropdownBox())
+        return;
+
+    // Toggling rather than picking is not yet in the specification.
+    optionSelectedByUser(option.index(), true, m_multiple);
+
+    if (!m_multiple && usesBaseAppearancePicker())
+        hidePickerPopoverElement();
+}
+
 bool HTMLSelectElement::hasPlaceholderLabelOption() const
 {
-    // The select element has no placeholder label option if it has an attribute "multiple" specified or a display size of non-1.
+    // The select element has no placeholder label option if it has an attribute "multiple" specified or a preferred size of non-1.
     // 
     // The condition "size() > 1" is not compliant with the HTML5 spec as of Dec 3, 2010. "size() != 1" is correct.
     // Using "size() > 1" here because size() may be 0 in WebKit.
     // See the discussion at https://bugs.webkit.org/show_bug.cgi?id=43887
     //
     // "0 size()" happens when an attribute "size" is absent or an invalid size attribute is specified.
-    // In this case, the display size should be assumed as the default.
-    // The default display size is 1 for non-multiple select elements, and 4 for multiple select elements.
+    // In this case, the preferred size should be assumed as the default.
+    // The default preferred size is 1 for non-multiple select elements, and 4 for multiple select elements.
     //
-    // Finally, if size() == 0 and non-multiple, the display size can be assumed as 1.
+    // Finally, if size() == 0 and non-multiple, the preferred size can be assumed as 1.
     if (multiple() || size() > 1)
         return false;
 
-    int listIndex = optionToListIndex(0);
-    ASSERT(listIndex >= 0);
-    if (listIndex)
-        return false;
-    Ref option = downcast<HTMLOptionElement>(*listItems()[listIndex]);
-    return option->value().isEmpty();
+    for (auto& element : listItems()) {
+        RefPtr option = dynamicDowncast<HTMLOptionElement>(*element);
+        if (!option)
+            continue;
+        for (auto* ancestor = option->parentElement(); ancestor && ancestor != this; ancestor = ancestor->parentElement()) {
+            if (is<HTMLOptGroupElement>(*ancestor))
+                return false;
+        }
+        return option->value().isEmpty();
+    }
+    return false;
 }
 
 String HTMLSelectElement::validationMessage() const
@@ -330,27 +443,105 @@ bool HTMLSelectElement::valueMissing() const
     return firstSelectionIndex < 0 || (!firstSelectionIndex && hasPlaceholderLabelOption());
 }
 
+RefPtr<HTMLSelectElement> HTMLSelectElement::listBoxSelectForContent(const Element& element)
+{
+    RefPtr<const Element> content = &element;
+    if (!content->isInSelectOrDataListSubtree()) {
+        RefPtr shadowRoot = content->containingShadowRoot();
+        content = shadowRoot ? shadowRoot->host() : nullptr;
+        if (!content || !content->isInSelectOrDataListSubtree())
+            return nullptr;
+    }
+    for (RefPtr ancestor = content; ancestor; ancestor = ancestor->parentElement()) {
+        if (RefPtr select = dynamicDowncast<HTMLSelectElement>(*ancestor)) {
+            if (select->usesMenuList())
+                return nullptr;
+            return const_cast<HTMLSelectElement*>(select.get());
+        }
+        // The descendants of a <datalist> are never resolved since it is display:none.
+        if (is<HTMLDataListElement>(*ancestor))
+            return nullptr;
+    }
+    return nullptr;
+}
+
+void HTMLSelectElement::invalidateListBoxRendererState()
+{
+    // RenderTreeUpdater transfers the list items and the select state to a list box.
+    if (!usesMenuList())
+        invalidateRendererState();
+}
+
+bool HTMLSelectElement::isListBoxContentRequiringDescendantStyles(const Element& element)
+{
+    // A list box paints the options in a display:none group or other element. The shadow trees and the <select>
+    // itself are not included.
+    return element.isInSelectOrDataListSubtree() && !is<HTMLSelectElement>(element) && listBoxSelectForContent(element);
+}
+
 bool HTMLSelectElement::usesMenuList() const
 {
-#if !PLATFORM(IOS_FAMILY)
-    return !m_multiple && m_size <= 1;
-#else
+#if PLATFORM(IOS_FAMILY)
     return true;
+#elif PLATFORM(MAC)
+    if (m_multiple)
+        return m_size == 1 && document().settings().htmlEnhancedSelectMultipleDropdownBoxEnabled();
+    return m_size <= 1;
+#else
+    return !m_multiple && m_size <= 1;
 #endif
 }
 
-bool HTMLSelectElement::usesMenuListDeprecated() const
+bool HTMLSelectElement::isSingleSelectDropdownBox() const
 {
-#if !PLATFORM(IOS_FAMILY)
-    return !m_multiple && m_size <= 1;
-#else
-    return !m_multiple;
-#endif
+    return !m_multiple && isDropdownBox();
+}
+
+// https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-size
+unsigned HTMLSelectElement::preferredSize(unsigned size, bool multiple)
+{
+    if (size >= 1)
+        return size;
+    return multiple ? 4 : 1;
+}
+
+unsigned HTMLSelectElement::preferredSize() const
+{
+    return preferredSize(m_size, m_multiple);
+}
+
+auto HTMLSelectElement::boxType(const Style::ComputedStyle* style) const -> BoxType
+{
+    if (document().settings().htmlEnhancedSelectMultipleAndListBoxEnabled() && hasBaseAppearance(style ? style : existingComputedStyle()))
+        return preferredSize() == 1 ? BoxType::DropdownBox : BoxType::ListBox;
+    return usesMenuList() ? BoxType::DropdownBox : BoxType::ListBox;
+}
+
+bool HTMLSelectElement::isDropdownBox(const Style::ComputedStyle* style) const
+{
+    return boxType(style) == BoxType::DropdownBox;
+}
+
+bool HTMLSelectElement::isBaseListBox(const Style::ComputedStyle* style) const
+{
+    return document().settings().htmlEnhancedSelectMultipleAndListBoxEnabled()
+        && hasBaseAppearance(style ? style : existingComputedStyle())
+        && preferredSize() > 1;
+}
+
+bool HTMLSelectElement::supportsPickerPseudoElement() const
+{
+    return preferredSize() == 1;
+}
+
+bool HTMLSelectElement::supportsBaseAppearancePicker(unsigned size, bool multiple) const
+{
+    return preferredSize(size, multiple) == 1 && (!multiple || document().settings().htmlEnhancedSelectMultipleAndListBoxEnabled());
 }
 
 bool HTMLSelectElement::usesBaseAppearancePicker() const
 {
-    if (m_multiple || m_size > 1)
+    if (!supportsBaseAppearancePicker())
         return false;
 
     RefPtr popover = m_popover;
@@ -366,29 +557,182 @@ bool HTMLSelectElement::usesBaseAppearancePicker() const
     return pickerStyle && pickerStyle->usedAppearance() == StyleAppearance::Base;
 }
 
+// https://html.spec.whatwg.org/#select's-options-are-being-rendered-with-base-appearance
+bool HTMLSelectElement::optionsAreRenderedWithBaseAppearance() const
+{
+    return usesBaseAppearancePicker() || isBaseListBox();
+}
+
+Element* HTMLSelectElement::optionContainer() const
+{
+    if (isBaseListBox()) {
+        return const_cast<HTMLSelectElement*>(this);
+    }
+    return m_popover.get();
+}
+
 SelectPopoverElement* HTMLSelectElement::pickerPopoverElement() const
 {
     return m_popover;
 }
 
-void HTMLSelectElement::hidePickerPopoverElement()
-{
-    RefPtr popover = m_popover;
-    if (!popover)
-        return;
+static constexpr double pickerOpeningPressMovementThreshold = 5;
 
-    setPopupIsVisible(false);
-    popover->hidePopover();
+bool HTMLSelectElement::consumePickerOpeningPress(const MouseEvent& event)
+{
+    auto location = m_pickerOpeningMouseLocation;
+    m_pickerOpeningMouseLocation = { };
+    if (!location)
+        return false;
+    auto dx = event.absoluteLocation().x() - location->x();
+    auto dy = event.absoluteLocation().y() - location->y();
+    return dx * dx + dy * dy <= pickerOpeningPressMovementThreshold * pickerOpeningPressMovementThreshold;
 }
 
-void HTMLSelectElement::queuePickerCloseForAppearanceChange()
+Element* HTMLSelectElement::buttonElement() const
 {
-    protect(protect(document())->eventLoop())->queueTask(TaskSource::DOMManipulation, [weakThis = WeakPtr { *this }] {
+    auto* first = firstElementChild();
+    return is<HTMLButtonElement>(first) ? first : nullptr;
+}
+
+String HTMLSelectElement::buttonLabelText(StringView selectedContentText) const
+{
+    RefPtr button = buttonElement();
+    if (!button)
+        return { };
+
+    StringBuilder text;
+    for (RefPtr node = button->firstChild(); node;) {
+        if (!selectedContentText.isNull() && is<HTMLSelectedContentElement>(*node)) {
+            text.append(selectedContentText);
+            node = NodeTraversal::nextSkippingChildren(*node, button.get());
+            continue;
+        }
+        if (isScriptElement(*node)) {
+            node = NodeTraversal::nextSkippingChildren(*node, button.get());
+            continue;
+        }
+        if (RefPtr textNode = dynamicDowncast<Text>(*node))
+            text.append(textNode->data());
+        node = NodeTraversal::next(*node, button.get());
+    }
+    return text.toString().trim(isASCIIWhitespace).simplifyWhiteSpace(isASCIIWhitespace);
+}
+
+static size_t selectedOptionCount(const HTMLSelectElement& selectElement)
+{
+    size_t count = 0;
+    for (auto& item : selectElement.listItems()) {
+        if (RefPtr option = dynamicDowncast<HTMLOptionElement>(item.get()); option && option->selected())
+            ++count;
+    }
+    return count;
+}
+
+String HTMLSelectElement::buttonText(ForAccessibility forAccessibility, HTMLOptionElement* selectedOption, int optionIndex) const
+{
+    if (!buttonElement())
+        return selectedOptionsText(forAccessibility, selectedOption, optionIndex);
+
+    // Its selectedcontent elements hold a clone of every option, so the text without a button stands in for them.
+    if (shouldCloneOptionsToSelectedContent() && updatesSelectedContent())
+        return buttonLabelText(selectedOptionsText(forAccessibility, selectedOption, optionIndex));
+
+    return buttonLabelText({ });
+}
+
+String HTMLSelectElement::selectedOptionsText(ForAccessibility forAccessibility, HTMLOptionElement* selectedOption, int optionIndex) const
+{
+    if (m_multiple) {
+        size_t count = selectedOptionCount(*this);
+        if (count != 1)
+            return htmlSelectMultipleItems(count);
+    }
+
+    if (optionIndex < 0)
+        optionIndex = selectedIndex();
+
+    RefPtr option = selectedOption;
+    if (!option) {
+        auto& listItems = this->listItems();
+        int i = optionToListIndex(optionIndex);
+        if (i >= 0 && static_cast<unsigned>(i) < listItems.size())
+            option = dynamicDowncast<HTMLOptionElement>(*listItems[i]);
+    }
+
+    if (!option)
+        return emptyString();
+
+    if (forAccessibility == ForAccessibility::Yes) {
+        // FIXME: Perhaps reconcile with the text the button shows, which ignores aria-label and uses displayLabel().
+        auto ariaLabel = option->attributeTrimmedWithDefaultARIA(aria_labelAttr);
+        return ariaLabel.isEmpty() ? option->label() : ariaLabel;
+    }
+
+    return option->textIndentedToRespectGroupLabel().trim(deprecatedIsSpaceOrNewline);
+}
+
+void HTMLSelectElement::buttonElementChildrenChanged()
+{
+    setOptionsChangedOnRenderer();
+    invalidateStyle();
+    invalidateButtonText();
+    if (CheckedPtr cache = protect(document())->existingAXObjectCache())
+        cache->onSelectButtonContentChanged(*this);
+}
+
+void HTMLSelectElement::hidePickerPopoverElement()
+{
+    // On iOS a lost close from the UI process can leave the native popup state set.
+    setPopupIsVisible(false);
+    if (RefPtr popover = m_popover)
+        popover->hidePopover();
+}
+
+void HTMLSelectElement::updateOptionSlotIfNeeded(bool usedListBoxSlot)
+{
+    if (usedListBoxSlot == usesListBoxSlot(*this))
+        return;
+    if (RefPtr root = userAgentShadowRoot())
+        root->didChangeSlotNamesOfShadowHostChildren();
+}
+
+void HTMLSelectElement::setSizeAndMultiple(unsigned size, bool multiple)
+{
+    bool pickerIsShowing = pickerPopoverIsShowing();
+    bool supportsPicker = supportsBaseAppearancePicker();
+    bool willSupportPicker = supportsBaseAppearancePicker(size, multiple);
+    bool usedListBoxSlot = usesListBoxSlot(*this);
+    {
+        // An open picker only makes this match :open while the picker is supported.
+        std::optional<Style::PseudoClassChangeInvalidation> styleInvalidation;
+        if (pickerIsShowing && willSupportPicker != supportsPicker)
+            styleInvalidation.emplace(*this, CSSSelector::PseudoClass::Open, willSupportPicker);
+        m_size = size;
+        m_multiple = multiple;
+    }
+    // A menu list shows the number of selected options of a multiple select.
+    invalidateRendererState();
+    updateValidity();
+    if (pickerIsShowing && supportsPicker && !willSupportPicker)
+        queuePickerClose(PickerCloseReason::PickerSupport);
+    updateOptionSlotIfNeeded(usedListBoxSlot);
+}
+
+void HTMLSelectElement::queuePickerClose(PickerCloseReason reason)
+{
+    protect(document())->queueTask(TaskSource::DOMManipulation, [weakThis = WeakPtr { *this }, reason] {
         RefPtr select = weakThis.get();
         if (!select)
             return;
-        protect(select->document())->addConsoleMessage(MessageSource::Other, MessageLevel::Warning,
-            "The select element's appearance property changed while its picker was open. The picker has been closed."_s);
+        // The picker might have closed, or become usable again, since this was queued.
+        protect(select->document())->updateStyleIfNeeded();
+        if (!select->pickerPopoverIsShowing() || select->usesBaseAppearancePicker())
+            return;
+        auto message = reason == PickerCloseReason::Appearance
+            ? "The select element's appearance property changed while its picker was open. The picker has been closed."_s
+            : "The select element stopped being a dropdown box while its picker was open. The picker has been closed."_s;
+        protect(select->document())->addConsoleMessage(MessageSource::Rendering, MessageLevel::Warning, message);
         select->hidePickerPopoverElement();
     });
 }
@@ -405,51 +749,38 @@ static inline auto navigationKeyIdentifiersForWritingMode(WritingMode writingMod
     return { next, previous, writingMode };
 }
 
-auto HTMLSelectElement::pickerNavigationKeyIdentifiers() const -> NavigationKeyIdentifiers
+auto HTMLSelectElement::navigationKeyIdentifiers() const -> NavigationKeyIdentifiers
 {
-    RefPtr popover = m_popover;
-    CheckedPtr renderer = popover ? popover->renderer() : nullptr;
+    CheckedPtr renderer = this->renderer();
+    return navigationKeyIdentifiersForWritingMode(renderer ? renderer->writingMode() : WritingMode { });
+}
+
+auto HTMLSelectElement::optionNavigationKeyIdentifiers() const -> NavigationKeyIdentifiers
+{
+    RefPtr container = optionContainer();
+    CheckedPtr renderer = container ? container->renderer() : nullptr;
     auto writingMode = renderer ? renderer->writingMode() : WritingMode { };
     return navigationKeyIdentifiersForWritingMode(writingMode);
 }
 
 int HTMLSelectElement::computeNavigationIndex(const String& keyIdentifier, int currentListIndex, NavigationKeyIdentifiers navigationKeys) const
 {
-    // Primary axis (writing-mode aware block direction).
-    if (keyIdentifier == navigationKeys.next)
+    if (navigationKeys.isNext(keyIdentifier))
         return nextSelectableListIndex(currentListIndex);
-    if (keyIdentifier == navigationKeys.previous)
+    if (navigationKeys.isPrevious(keyIdentifier))
         return previousSelectableListIndex(currentListIndex);
-
-    // Secondary axis (the other pair of arrow keys, for convenience).
-    bool primaryIsVertical = (navigationKeys.next == "Down"_s || navigationKeys.next == "Up"_s);
-    if (primaryIsVertical) {
-        // Primary is Down/Up, secondary is Right/Left.
-        if (keyIdentifier == "Right"_s)
-            return nextSelectableListIndex(currentListIndex);
-        if (keyIdentifier == "Left"_s)
-            return previousSelectableListIndex(currentListIndex);
-    } else {
-        // Primary is Right/Left, secondary is Down/Up.
-        if (keyIdentifier == "Down"_s)
-            return nextSelectableListIndex(currentListIndex);
-        if (keyIdentifier == "Up"_s)
-            return previousSelectableListIndex(currentListIndex);
-    }
 
     if (keyIdentifier == "Home"_s)
         return firstSelectableListIndex();
     if (keyIdentifier == "End"_s)
         return lastSelectableListIndex();
-    if (keyIdentifier == "PageDown"_s) {
+    if (keyIdentifier == "PageDown"_s || keyIdentifier == "PageUp"_s) {
+        auto direction = keyIdentifier == "PageDown"_s ? SkipDirection::Forwards : SkipDirection::Backwards;
         if (usesBaseAppearancePicker())
-            return nextSelectableListIndexForPickerPageMove(currentListIndex, SkipDirection::Forwards, navigationKeys.writingMode);
-        return nextValidIndex(currentListIndex, SkipDirection::Forwards, 3);
-    }
-    if (keyIdentifier == "PageUp"_s) {
-        if (usesBaseAppearancePicker())
-            return nextSelectableListIndexForPickerPageMove(currentListIndex, SkipDirection::Backwards, navigationKeys.writingMode);
-        return nextValidIndex(currentListIndex, SkipDirection::Backwards, 3);
+            return nextSelectableListIndexForPickerPageMove(currentListIndex, direction, navigationKeys.writingMode);
+        // A base list box shows its preferred size in rows, less one to keep some context.
+        int skip = isBaseListBox() ? static_cast<int>(preferredSize()) - 1 : 3;
+        return nextValidIndex(currentListIndex, direction, skip);
     }
 
     return -1;
@@ -534,7 +865,7 @@ void HTMLSelectElement::setValue(const String& value)
     for (auto& item : listItems()) {
         if (RefPtr option = dynamicDowncast<HTMLOptionElement>(item.get())) {
             if (option->value() == value) {
-                setSelectedIndex(optionIndex);
+                selectOption(optionIndex, { SelectOptionFlag::DeselectOtherOptions, SelectOptionFlag::MakeOptionDirty });
                 return;
             }
             ++optionIndex;
@@ -563,15 +894,16 @@ void HTMLSelectElement::attributeChanged(const QualifiedName& name, const AtomSt
         unsigned size = limitToOnlyHTMLNonNegative(newValue);
 
         // Ensure that we've determined selectedness of the items at least once prior to changing the size.
-        if (oldSize != size)
+        RefPtr<HTMLOptionElement> oldSelectedOption;
+        if (oldSize != size) {
             updateListItemSelectedStates();
+            oldSelectedOption = selectedOptionForSelectedContent();
+        }
 
-        m_size = size;
-        updateValidity();
+        setSizeAndMultiple(size, m_multiple);
         if (m_size != oldSize) {
             invalidateStyleAndRenderersForSubtree();
-            setRecalcListItems();
-            updateValidity();
+            resetSelectedness(oldSelectedOption.get());
             invalidateButtonText();
         }
         break;
@@ -626,9 +958,23 @@ bool HTMLSelectElement::isMouseFocusable() const
     return HTMLFormControlElement::isMouseFocusable();
 }
 
-RenderPtr<RenderElement> HTMLSelectElement::createElementRenderer(Style::ComputedStyle&& style, const RenderTreePosition& position)
+bool HTMLSelectElement::canHaveBaseAppearance() const
 {
-    if (usesMenuList()) {
+    if (m_multiple && usesMenuList())
+        return document().settings().htmlEnhancedSelectMultipleAndListBoxEnabled();
+    return true;
+}
+
+bool HTMLSelectElement::supportsBaseAppearance(StyleAppearance appearance) const
+{
+    return (appearance == StyleAppearance::Base || appearance == StyleAppearance::BaseSelect) && canHaveBaseAppearance();
+}
+
+RenderPtr<RenderElement> HTMLSelectElement::createElementRenderer(UniqueRef<Style::ComputedStyle>&& style, const RenderTreePosition& position)
+{
+    if (isBaseListBox(&style))
+        return HTMLElement::createElementRenderer(WTF::move(style), position);
+    if (boxType(&style) == BoxType::DropdownBox) {
         if (hasBaseAppearance(&style))
             return HTMLElement::createElementRenderer(WTF::move(style), position);
         return createRenderer<RenderMenuList>(*this, WTF::move(style));
@@ -640,8 +986,12 @@ bool HTMLSelectElement::childShouldCreateRenderer(const Node& child) const
 {
     if (!HTMLFormControlElement::childShouldCreateRenderer(child))
         return false;
-    if (!usesMenuList())
+    if (isBaseListBox())
+        return &child != m_buttonSlot && &child != m_fallbackButton;
+    if (boxType() == BoxType::ListBox)
         return isAnyOf<HTMLOptionElement, HTMLOptGroupElement>(child) || validationMessageShadowTreeContains(child);
+    if (&child == m_listBoxSlot.get())
+        return false;
     if (child.isInShadowTree() && child.containingShadowRoot() == userAgentShadowRoot())
         return true;
     if (isFirstElementChildButton(child))
@@ -682,52 +1032,8 @@ void HTMLSelectElement::updateListItemSelectedStates(AllowStyleInvalidation allo
         recalcListItems(true, allowStyleInvalidation);
 }
 
-CompletionHandlerCallingScope HTMLSelectElement::optionToSelectFromChildChangeScope(const ContainerNode::ChildChange& change, HTMLOptGroupElement* parentOptGroup)
-{
-    if (multiple())
-        return { };
-
-    auto getLastSelectedOption = [](HTMLOptGroupElement& optGroup) -> HTMLOptionElement* {
-        for (auto* option = Traversal<HTMLOptionElement>::lastChild(optGroup); option; option = Traversal<HTMLOptionElement>::previousSibling(*option)) {
-            if (option->selectedWithoutUpdate())
-                return option;
-        }
-        return nullptr;
-    };
-
-    RefPtr<HTMLOptionElement> optionToSelect;
-    if (change.type == ChildChange::Type::ElementInserted || change.type == ChildChange::Type::ElementAndTextInserted) {
-        auto handleInsertedElement = [&](Element& insertedElement) {
-            if (auto* option = dynamicDowncast<HTMLOptionElement>(insertedElement)) {
-                if (option->selectedWithoutUpdate())
-                    optionToSelect = option;
-            } else if (auto* optGroup = dynamicDowncast<HTMLOptGroupElement>(insertedElement); !parentOptGroup && optGroup)
-                optionToSelect = getLastSelectedOption(*optGroup);
-        };
-        if (RefPtr element = change.siblingChanged)
-            handleInsertedElement(*element);
-        else if (change.insertedChildren) {
-            for (auto& child : *change.insertedChildren) {
-                if (RefPtr element = dynamicDowncast<Element>(child))
-                    handleInsertedElement(*element);
-            }
-        }
-
-    } else if (parentOptGroup && change.type == ContainerNode::ChildChange::Type::AllChildrenReplaced)
-        optionToSelect = getLastSelectedOption(*parentOptGroup);
-
-    return CompletionHandlerCallingScope { [optionToSelect = WTF::move(optionToSelect), isInsertion = change.isInsertion(), select = Ref { *this }] {
-        if (optionToSelect)
-            select->optionSelectionStateChanged(*optionToSelect, true);
-        else if (isInsertion)
-            select->scrollToSelection();
-    } };
-}
-
-// FIXME: we should really make this disappear when
-// document().settings().htmlEnhancedSelectParsingEnabled() is true, but
-// https://github.com/whatwg/html/issues/11825 needs to be resolved. It might not be possible
-// without a risky behavioral change.
+// FIXME: we should really make this disappear, but https://github.com/whatwg/html/issues/11825
+// needs to be resolved. It might not be possible without a risky behavioral change.
 void HTMLSelectElement::childrenChanged(const ChildChange& change)
 {
     ASSERT(change.affectsElements != ChildChange::AffectsElements::Unknown);
@@ -737,15 +1043,25 @@ void HTMLSelectElement::childrenChanged(const ChildChange& change)
         return;
     }
 
-    auto selectOptionIfNecessaryScope = optionToSelectFromChildChangeScope(change);
-
     setRecalcListItems();
-    updateValidity();
     m_lastOnChangeSelection.clear();
 
     HTMLFormControlElement::childrenChanged(change);
 
+    // Changes made while cloning skip descendantsChanged().
+    if (change.source == ChildChange::Source::Clone)
+        descendantsChanged();
+
     invalidateButtonText();
+
+    if (!multiple() && change.isInsertion())
+        scrollToSelection();
+}
+
+void HTMLSelectElement::descendantsChanged()
+{
+    selectAddedOption();
+    updateValidity();
 }
 
 // Select the given option as the default if no option is explicitly selected.
@@ -779,6 +1095,18 @@ void HTMLSelectElement::selectDefaultOptionIfNeeded(HTMLOptionElement& candidate
     }
 }
 
+void HTMLSelectElement::selectedOptionAdded(HTMLOptionElement& option)
+{
+    if (!m_multiple)
+        m_addedSelectedOption = option;
+}
+
+void HTMLSelectElement::selectAddedOption()
+{
+    if (RefPtr option = std::exchange(m_addedSelectedOption, nullptr); option && option->ownerSelectElement() == this)
+        selectOption(option->index(), SelectOptionFlag::SkipSelectedContentUpdate);
+}
+
 auto HTMLSelectElement::insertionSteps(InsertionType insertionType, ContainerNode& parentOfInsertedTree) -> NeedsPostConnectionSteps
 {
     auto result = HTMLFormControlElement::insertionSteps(insertionType, parentOfInsertedTree);
@@ -801,11 +1129,17 @@ void HTMLSelectElement::removingSteps(RemovalType removalType, ContainerNode& ol
         protect(document())->removeElementWithPendingUserAgentShadowTreeUpdate(*this);
 }
 
+void HTMLSelectElement::finishParsingChildren()
+{
+    HTMLFormControlElement::finishParsingChildren();
+
+    cloneOptionsIntoSelectedContent();
+}
+
 void HTMLSelectElement::optionElementChildrenChanged()
 {
     setOptionsChangedOnRenderer();
     invalidateStyleForSubtree();
-    updateValidity();
     invalidateButtonText();
 }
 
@@ -815,7 +1149,7 @@ void HTMLSelectElement::updateButtonText(HTMLOptionElement* selectedOption, int 
         m_buttonTextNeedsUpdate = false;
         protect(document())->removeElementWithPendingUserAgentShadowTreeUpdate(*this);
     }
-    protect(downcast<SelectFallbackButtonElement>(*m_buttonSlot->firstChild()))->updateText(selectedOption, optionIndex);
+    protect(*m_fallbackButton)->updateText(selectedOption, optionIndex);
 }
 
 void HTMLSelectElement::invalidateButtonText()
@@ -957,15 +1291,13 @@ int HTMLSelectElement::nextValidIndex(int listIndex, SkipDirection direction, in
     int lastGoodIndex = listIndex;
     int size = listItems.size();
     int step = direction == SkipDirection::Forwards ? 1 : -1;
-    bool isBaseSelectPicker = usesBaseAppearancePicker();
+    bool skipHiddenOptions = optionsAreRenderedWithBaseAppearance();
     for (listIndex += step; listIndex >= 0 && listIndex < size; listIndex += step) {
         --skip;
         RefPtr listItem = listItems[listIndex].get();
         if (!listItem->isDisabledFormControl() && is<HTMLOptionElement>(*listItem)) {
-            if (isBaseSelectPicker && !listItem->isFocusable()) {
-                // Skip hidden options.
+            if (skipHiddenOptions && !listItem->isFocusable())
                 continue;
-            }
             lastGoodIndex = listIndex;
             if (skip <= 0)
                 break;
@@ -1085,7 +1417,7 @@ void HTMLSelectElement::selectAll()
 
 void HTMLSelectElement::saveLastSelection()
 {
-    if (usesMenuListDeprecated()) {
+    if (isSingleSelectDropdownBox()) {
         m_lastOnChangeIndex = selectedIndex();
         return;
     }
@@ -1099,6 +1431,7 @@ void HTMLSelectElement::saveLastSelection()
 void HTMLSelectElement::setActiveSelectionAnchorIndex(int index)
 {
     m_activeSelectionAnchorIndex = index;
+    invalidateListBoxRendererState();
 
     // Cache the selection state so we can restore the old selection as the new
     // selection pivots around this anchor index.
@@ -1111,6 +1444,7 @@ void HTMLSelectElement::setActiveSelectionAnchorIndex(int index)
 void HTMLSelectElement::setActiveSelectionEndIndex(int index)
 {
     m_activeSelectionEndIndex = index;
+    invalidateListBoxRendererState();
 }
 
 void HTMLSelectElement::updateListBoxSelection(bool deselectOtherOptions)
@@ -1118,9 +1452,9 @@ void HTMLSelectElement::updateListBoxSelection(bool deselectOtherOptions)
     ASSERT(renderer());
 
 #if !PLATFORM(IOS_FAMILY)
-    ASSERT(renderer()->isRenderListBox() || m_multiple);
+    ASSERT(renderer()->isRenderListBox() || m_multiple || isBaseListBox());
 #else
-    ASSERT(renderer()->isRenderMenuList() || m_multiple);
+    ASSERT(renderer()->isRenderMenuList() || m_multiple || isBaseListBox());
 #endif
 
     ASSERT(!listItems().size() || m_activeSelectionAnchorIndex >= 0);
@@ -1134,22 +1468,42 @@ void HTMLSelectElement::updateListBoxSelection(bool deselectOtherOptions)
         if (!element || element->isDisabledFormControl())
             continue;
 
-        if (i >= start && i <= end)
+        if (i >= start && i <= end) {
             element->setSelectedState(m_activeSelectionState);
-        else if (deselectOtherOptions || i >= m_cachedStateForActiveSelection.size())
+            element->setDirty(true);
+        } else if (deselectOtherOptions || i >= m_cachedStateForActiveSelection.size())
             element->setSelectedState(false);
         else
             element->setSelectedState(m_cachedStateForActiveSelection[i]);
     }
 
     invalidateSelectedItems();
+    invalidateButtonText();
     scrollToSelection();
     updateValidity();
 }
 
+bool HTMLSelectElement::updateListBoxSelectionForDrag(int listIndex)
+{
+    if (m_lastOnChangeSelection.isEmpty())
+        return false;
+
+    // Only extend selection if there is something selected.
+    if (m_multiple && m_activeSelectionAnchorIndex < 0)
+        return false;
+
+    if (!m_multiple)
+        setActiveSelectionAnchorIndex(listIndex);
+    setActiveSelectionEndIndex(listIndex);
+    updateListBoxSelection(!m_multiple);
+    return true;
+}
+
 void HTMLSelectElement::listBoxOnChange()
 {
-    ASSERT(!usesMenuListDeprecated() || m_multiple);
+    ASSERT(!isSingleSelectDropdownBox());
+
+    updateSelectedContentIfEnabled();
 
     auto& items = listItems();
 
@@ -1178,9 +1532,51 @@ void HTMLSelectElement::listBoxOnChange()
     }
 }
 
+void HTMLSelectElement::handleListBoxMouseRelease()
+{
+    if (m_lastOnChangeSelection.isEmpty())
+        return;
+
+    listBoxOnChange();
+}
+
+void HTMLSelectElement::autoscrollListBox()
+{
+    CheckedPtr listBox = dynamicDowncast<RenderListBox>(renderer());
+    RefPtr frame = document().frame();
+    if (!listBox || !frame)
+        return;
+
+    auto mousePosition = flooredIntPoint(protect(frame->view())->windowToContents(frame->eventHandler().lastKnownMousePosition()));
+    int endIndex = listBox->scrollToward(mousePosition);
+    if (endIndex < 0 || isDisabledFormControl())
+        return;
+
+    SetForScope isAutoscrollingListBox { m_isAutoscrollingListBox, true };
+    updateListBoxSelectionForDrag(endIndex);
+}
+
+void HTMLSelectElement::panScrollListBox(const IntPoint& panStartMousePosition)
+{
+    CheckedPtr listBox = dynamicDowncast<RenderListBox>(renderer());
+    if (!listBox || listBox->panScrollToward(panStartMousePosition) < 0)
+        return;
+
+    SetForScope isAutoscrollingListBox { m_isAutoscrollingListBox, true };
+    updateListBoxSelection(!multiple());
+}
+
+void HTMLSelectElement::stopListBoxAutoscroll()
+{
+    if (isDisabledFormControl())
+        return;
+
+    handleListBoxMouseRelease();
+}
+
 void HTMLSelectElement::dispatchChangeEventForMenuList()
 {
-    ASSERT(usesMenuListDeprecated());
+    ASSERT(isSingleSelectDropdownBox());
 
     int selected = selectedIndex();
     if (m_lastOnChangeIndex != selected && m_isProcessingUserDrivenChange) {
@@ -1197,6 +1593,10 @@ void HTMLSelectElement::scrollToSelection()
     if (usesMenuList())
         return;
 
+    // Autoscrolling has already scrolled to the selection.
+    if (m_isAutoscrollingListBox)
+        return;
+
     if (CheckedPtr renderer = dynamicDowncast<RenderListBox>(this->renderer()))
         renderer->selectionChanged();
 #else
@@ -1207,13 +1607,13 @@ void HTMLSelectElement::scrollToSelection()
 
 void HTMLSelectElement::setOptionsChangedOnRenderer()
 {
-    if (auto* renderer = this->renderer()) {
-        if (auto* renderMenuList = dynamicDowncast<RenderMenuList>(*renderer))
-            renderMenuList->setOptionsChanged(true);
-        else if (auto* renderListBox = dynamicDowncast<RenderListBox>(*renderer))
-            renderListBox->setOptionsChanged(true);
-    }
+    // RenderTreeUpdater transfers the list items to a list box and their labels to a menu list.
+    invalidateRendererState();
+    updatePopupIfVisible();
+}
 
+void HTMLSelectElement::updatePopupIfVisible()
+{
 #if !PLATFORM(IOS_FAMILY)
     if (!m_popupIsVisible)
         return;
@@ -1247,8 +1647,10 @@ void HTMLSelectElement::invalidateSelectedItems()
 void HTMLSelectElement::setRecalcListItems()
 {
     m_shouldRecalcListItems = true;
-    // Manual selection anchor is reset when manipulating the select programmatically.
+    // Manual selection state is reset when manipulating the select programmatically.
     m_activeSelectionAnchorIndex = -1;
+    m_activeSelectionEndIndex = -1;
+    m_allowsNonContiguousSelection = false;
     setOptionsChangedOnRenderer();
     invalidateStyleForSubtree();
     if (!isConnected()) {
@@ -1258,6 +1660,12 @@ void HTMLSelectElement::setRecalcListItems()
     }
 
     Ref document = this->document();
+    // A RenderListBox paints the list items itself, so the render tree does not report changes to them.
+    if (CheckedPtr renderListBox = dynamicDowncast<RenderListBox>(this->renderer())) {
+        if (CheckedPtr cache = document->existingAXObjectCache())
+            cache->childrenChanged(*renderListBox);
+    }
+
     if (this == document->focusedElement()) {
         if (RefPtr page = document->page())
             page->chrome().client().focusedSelectElementDidChangeOptions(*this);
@@ -1266,17 +1674,14 @@ void HTMLSelectElement::setRecalcListItems()
 
 void HTMLSelectElement::recalcListItems(bool updateSelectedStates, AllowStyleInvalidation allowStyleInvalidation) const
 {
-    m_listItems.clear();
+    m_listItems.shrink(0);
 
     m_shouldRecalcListItems = false;
 
     RefPtr<HTMLOptionElement> foundSelected;
-    RefPtr<HTMLOptionElement> firstOption;
     auto handleOptionElement = [&](HTMLOptionElement& option) {
         m_listItems.append(&option);
         if (updateSelectedStates && !m_multiple) {
-            if (!firstOption)
-                firstOption = option;
             if (option.selected()) {
                 if (foundSelected)
                     foundSelected->setSelectedState(false, allowStyleInvalidation);
@@ -1288,58 +1693,42 @@ void HTMLSelectElement::recalcListItems(bool updateSelectedStates, AllowStyleInv
         }
     };
 
-    if (document().settings().htmlEnhancedSelectParsingEnabled()) {
-        for (auto it = descendantsOfType<HTMLElement>(*const_cast<HTMLSelectElement*>(this)).begin(); it;) {
-            Ref descendant = *it;
-            if (RefPtr option = dynamicDowncast<HTMLOptionElement>(descendant)) {
-                handleOptionElement(*option);
-                it.traverseNextSkippingChildren();
-                continue;
-            }
-            if (is<HTMLOptGroupElement>(descendant)) {
-                m_listItems.append(descendant.ptr());
-                for (auto optGroupIt = descendantsOfType<HTMLElement>(descendant).begin(); optGroupIt;) {
-                    Ref optGroupDescendant = *optGroupIt;
-                    if (RefPtr option = dynamicDowncast<HTMLOptionElement>(optGroupDescendant)) {
-                        handleOptionElement(*option);
-                        optGroupIt.traverseNextSkippingChildren();
-                        continue;
-                    }
-                    if (isAnyOf<HTMLOptGroupElement, HTMLDataListElement, HTMLSelectElement, HTMLHRElement>(optGroupDescendant)) {
-                        optGroupIt.traverseNextSkippingChildren();
-                        continue;
-                    }
-                    optGroupIt.traverseNext();
+    for (auto it = descendantsOfType<HTMLElement>(*const_cast<HTMLSelectElement*>(this)).begin(); it;) {
+        Ref descendant = *it;
+        if (RefPtr option = dynamicDowncast<HTMLOptionElement>(descendant)) {
+            handleOptionElement(*option);
+            it.traverseNextSkippingChildren();
+            continue;
+        }
+        if (is<HTMLOptGroupElement>(descendant)) {
+            m_listItems.append(descendant.ptr());
+            for (auto optGroupIt = descendantsOfType<HTMLElement>(descendant).begin(); optGroupIt;) {
+                Ref optGroupDescendant = *optGroupIt;
+                if (RefPtr option = dynamicDowncast<HTMLOptionElement>(optGroupDescendant)) {
+                    handleOptionElement(*option);
+                    optGroupIt.traverseNextSkippingChildren();
+                    continue;
                 }
-                it.traverseNextSkippingChildren();
-                continue;
+                if (isAnyOf<HTMLDataListElement, HTMLHRElement, HTMLOptGroupElement, HTMLSelectElement, HTMLSelectedContentElement>(optGroupDescendant)) {
+                    optGroupIt.traverseNextSkippingChildren();
+                    continue;
+                }
+                optGroupIt.traverseNext();
             }
-            if (is<HTMLHRElement>(descendant)) {
-                m_listItems.append(descendant.ptr());
-                it.traverseNextSkippingChildren();
-                continue;
-            }
-            if (isAnyOf<HTMLDataListElement, HTMLSelectElement>(descendant)) {
-                it.traverseNextSkippingChildren();
-                continue;
-            }
-            it.traverseNext();
+            it.traverseNextSkippingChildren();
+            continue;
         }
-    } else {
-        for (Ref child : childrenOfType<HTMLElement>(*const_cast<HTMLSelectElement*>(this))) {
-            if (is<HTMLOptGroupElement>(child)) {
-                m_listItems.append(child.ptr());
-                for (Ref option : childrenOfType<HTMLOptionElement>(child))
-                    handleOptionElement(option);
-            } else if (RefPtr option = dynamicDowncast<HTMLOptionElement>(child))
-                handleOptionElement(*option);
-            else if (is<HTMLHRElement>(child))
-                m_listItems.append(child.ptr());
+        if (is<HTMLHRElement>(descendant)) {
+            m_listItems.append(descendant.ptr());
+            it.traverseNextSkippingChildren();
+            continue;
         }
+        if (isAnyOf<HTMLDataListElement, HTMLSelectElement, HTMLSelectedContentElement>(descendant)) {
+            it.traverseNextSkippingChildren();
+            continue;
+        }
+        it.traverseNext();
     }
-
-    if (!foundSelected && m_size <= 1 && firstOption && !firstOption->selected())
-        firstOption->setSelectedState(true, allowStyleInvalidation);
 }
 
 int HTMLSelectElement::selectedIndex() const
@@ -1369,15 +1758,31 @@ void HTMLSelectElement::setSelectedIndex(int index)
     selectOption(index, SelectOptionFlag::DeselectOtherOptions);
 }
 
+void HTMLSelectElement::setSelectedIndexForBindings(int index)
+{
+    selectOption(index, { SelectOptionFlag::DeselectOtherOptions, SelectOptionFlag::MakeOptionDirty });
+}
+
 void HTMLSelectElement::optionSelectionStateChanged(HTMLOptionElement& option, bool optionIsSelected)
 {
     ASSERT(option.ownerSelectElement() == this);
-    if (optionIsSelected)
+    if (optionIsSelected) {
         selectOption(option.index());
-    else if (!usesMenuListDeprecated())
+        return;
+    }
+
+    if (!isSingleSelectDropdownBox()) {
         selectOption(-1);
-    else
-        selectOption(nextSelectableListIndex(-1));
+        return;
+    }
+
+    for (auto& item : listItems()) {
+        if (RefPtr candidate = dynamicDowncast<HTMLOptionElement>(item); candidate && !candidate->isDisabledFormControl()) {
+            selectOption(candidate->index());
+            return;
+        }
+    }
+    selectOption(-1);
 }
 
 void HTMLSelectElement::selectOption(int optionIndex, OptionSet<SelectOptionFlag> flags)
@@ -1401,6 +1806,8 @@ void HTMLSelectElement::selectOption(int optionIndex, OptionSet<SelectOptionFlag
         if (m_activeSelectionEndIndex < 0 || shouldDeselect)
             setActiveSelectionEndIndex(listIndex);
         option->setSelectedState(true);
+        if (flags.contains(SelectOptionFlag::MakeOptionDirty))
+            option->setDirty(true);
         selectedOption = option;
     }
 
@@ -1410,13 +1817,12 @@ void HTMLSelectElement::selectOption(int optionIndex, OptionSet<SelectOptionFlag
     // Update the button text element to display the new selection and ensure it picks up the new
     // selection's direction and unicode-bidi.
     updateButtonText(selectedOption.get(), optionIndex);
-    if (document().settings().htmlEnhancedSelectEnabled()
-        && !document().settings().mutationEventsEnabled())
-        updateSelectedContent(selectedOption.get());
+    if (!flags.contains(SelectOptionFlag::SkipSelectedContentUpdate))
+        updateSelectedContentIfEnabled(selectedOption.get());
 
     scrollToSelection();
 
-    if (usesMenuListDeprecated()) {
+    if (isSingleSelectDropdownBox()) {
         m_isProcessingUserDrivenChange = flags.contains(SelectOptionFlag::UserDriven);
         if (flags.contains(SelectOptionFlag::DispatchChangeEvent))
             dispatchChangeEventForMenuList();
@@ -1459,11 +1865,34 @@ int HTMLSelectElement::listToOptionIndex(int listIndex) const
     return optionIndex;
 }
 
+void HTMLSelectElement::disabledStateChanged()
+{
+    HTMLFormControlElement::disabledStateChanged();
+    invalidateListBoxRendererState();
+}
+
+void HTMLSelectElement::setFocus(bool shouldBeFocused, FocusVisibility visibility)
+{
+    HTMLFormControlElement::setFocus(shouldBeFocused, visibility);
+
+    // The focus ring of a list box without a selection is on the first enabled option, and keyboard navigation starts there.
+    if (shouldBeFocused && allowsNonContiguousSelection() && activeSelectionEndListIndex() < 0) {
+        auto firstEnabledIndex = listItems().findIf([](auto& item) {
+            RefPtr option = dynamicDowncast<HTMLOptionElement>(item);
+            return option && !option->isDisabledFormControl();
+        });
+        if (firstEnabledIndex != notFound)
+            setActiveSelectionEndIndex(firstEnabledIndex);
+    }
+    // A focused list box paints the selection in the active color.
+    invalidateListBoxRendererState();
+}
+
 void HTMLSelectElement::dispatchFocusEvent(RefPtr<Element>&& oldFocusedElement, const FocusOptions& options)
 {
     // Save the selection so it can be compared to the new selection when
     // dispatching change events during blur event dispatch.
-    if (usesMenuListDeprecated())
+    if (isSingleSelectDropdownBox())
         saveLastSelection();
     HTMLFormControlElement::dispatchFocusEvent(WTF::move(oldFocusedElement), options);
 }
@@ -1473,7 +1902,7 @@ void HTMLSelectElement::dispatchBlurEvent(RefPtr<Element>&& newFocusedElement)
     // We only need to fire change events here for menu lists, because we fire
     // change events for list boxes whenever the selection change is actually made.
     // This matches other browsers' behavior.
-    if (usesMenuListDeprecated())
+    if (isSingleSelectDropdownBox())
         dispatchChangeEventForMenuList();
     HTMLFormControlElement::dispatchBlurEvent(WTF::move(newFocusedElement));
 }
@@ -1491,9 +1920,8 @@ void HTMLSelectElement::deselectItemsWithoutValidation(HTMLElement* excludeEleme
 
 FormControlState HTMLSelectElement::saveFormControlState() const
 {
-    FormControlState state;
     auto& items = listItems();
-    state.reserveInitialCapacity(items.size());
+    FormControlState state(ReserveCapacityTag { }, items.size());
     for (auto& element : items) {
         RefPtr option = dynamicDowncast<HTMLOptionElement>(*element);
         if (!option || !option->selected())
@@ -1553,22 +1981,32 @@ void HTMLSelectElement::restoreFormControlState(const FormControlState& state)
     invalidateSelectedItems();
     setOptionsChangedOnRenderer();
     updateValidity();
+    invalidateButtonText();
+    updateSelectedContentIfEnabled();
 }
 
 void HTMLSelectElement::parseMultipleAttribute(const AtomString& value)
 {
-    bool oldUsesMenuList = usesMenuList();
+    auto oldBoxType = boxType();
     bool oldMultiple = m_multiple;
+    bool clonedOptions = shouldCloneOptionsToSelectedContent();
+    bool couldHaveBaseAppearance = canHaveBaseAppearance();
     int oldSelectedIndex = selectedIndex();
-    m_multiple = !value.isNull();
-    updateValidity();
-    if (oldUsesMenuList != usesMenuList())
+    setSizeAndMultiple(m_size, !value.isNull());
+    if (oldBoxType != boxType() || couldHaveBaseAppearance != canHaveBaseAppearance())
         invalidateStyleAndRenderersForSubtree();
     if (oldMultiple != m_multiple) {
         if (oldSelectedIndex >= 0)
             setSelectedIndex(oldSelectedIndex);
-        else
-            reset();
+        else {
+            setRecalcListItems();
+            updateValidity();
+            invalidateSelectedItems();
+            invalidateButtonText();
+            updateSelectedContentIfEnabled();
+        }
+        if (!clonedOptions && shouldCloneOptionsToSelectedContent())
+            cloneOptionsIntoSelectedContent();
     }
 }
 
@@ -1626,6 +2064,7 @@ void HTMLSelectElement::reset()
     invalidateStyleForSubtree();
     updateValidity();
     invalidateButtonText();
+    updateSelectedContentIfEnabled();
 }
 
 #if !PLATFORM(WIN)
@@ -1636,13 +2075,14 @@ bool HTMLSelectElement::platformHandleKeydownEvent(KeyboardEvent* event)
         return false;
 
     if (!document().settings().spatialNavigationEnabled()) {
-        if (event->keyIdentifier() == "Down"_s || event->keyIdentifier() == "Up"_s) {
+        auto navigationKeys = navigationKeyIdentifiers();
+        if (navigationKeys.isNext(event->keyIdentifier()) || navigationKeys.isPrevious(event->keyIdentifier())) {
             focus();
             protect(document())->updateStyleIfNeeded();
             // Calling focus() may cause us to lose our renderer. Return true so
             // that our caller doesn't process the event further, but don't set
             // the event as handled.
-            if (!renderer() || !usesMenuList())
+            if (!renderer() || !isDropdownBox())
                 return true;
 
             openPickerForUserInteraction();
@@ -1677,7 +2117,7 @@ static bool isClickInsidePopover(SelectPopoverElement* popover, Event& event)
 void HTMLSelectElement::menuListDefaultEventHandler(Event& event)
 {
     ASSERT(renderer());
-    ASSERT(usesMenuList());
+    ASSERT(isDropdownBox());
 
     if (!event.isTrusted())
         return;
@@ -1685,7 +2125,7 @@ void HTMLSelectElement::menuListDefaultEventHandler(Event& event)
     auto& eventNames = WebCore::eventNames();
 
     bool isBaseSelectPicker = usesBaseAppearancePicker();
-    bool popoverOpen = isBaseSelectPicker && m_popover && m_popover->isPopoverShowing();
+    bool popoverOpen = isBaseSelectPicker && pickerPopoverIsShowing();
 
     if (event.type() == eventNames.keydownEvent) {
         RefPtr keyboardEvent = dynamicDowncast<KeyboardEvent>(event);
@@ -1718,13 +2158,12 @@ void HTMLSelectElement::menuListDefaultEventHandler(Event& event)
                 return;
         }
 
-        // Menulist uses Down/Up for navigation; Right/Left are also accepted.
-        listIndex = computeNavigationIndex(keyIdentifier, listIndex, { "Down"_s, "Up"_s });
+        listIndex = computeNavigationIndex(keyIdentifier, listIndex, navigationKeyIdentifiers());
         if (listIndex < 0)
             return;
 
         if (static_cast<size_t>(listIndex) < listItems.size())
-            selectOption(listToOptionIndex(listIndex), { SelectOptionFlag::DeselectOtherOptions, SelectOptionFlag::DispatchChangeEvent, SelectOptionFlag::UserDriven });
+            selectOption(listToOptionIndex(listIndex), { SelectOptionFlag::DeselectOtherOptions, SelectOptionFlag::DispatchChangeEvent, SelectOptionFlag::UserDriven, SelectOptionFlag::MakeOptionDirty });
 
         keyboardEvent->setDefaultHandled();
         return;
@@ -1737,9 +2176,12 @@ void HTMLSelectElement::menuListDefaultEventHandler(Event& event)
         if (!keyboardEvent)
             return;
 
-        // When popover is open in base-select mode, let focused option handle key presses.
-        if (popoverOpen)
+        // When popover is open in base-select mode, let focused option handle key presses. Nothing
+        // is focused when every option is hidden or disabled, so type-ahead is handled here too.
+        if (popoverOpen) {
+            handleTypeAheadKeypress(*keyboardEvent);
             return;
+        }
 
         int keyCode = keyboardEvent->keyCode();
         bool handled = false;
@@ -1757,7 +2199,7 @@ void HTMLSelectElement::menuListDefaultEventHandler(Event& event)
                 protect(document())->updateStyleIfNeeded();
 
                 // Calling focus() may remove the renderer or change the renderer type.
-                if (!renderer() || !usesMenuList())
+                if (!renderer() || !isDropdownBox())
                     return;
 
                 openPickerForUserInteraction();
@@ -1770,7 +2212,7 @@ void HTMLSelectElement::menuListDefaultEventHandler(Event& event)
                 protect(document())->updateStyleIfNeeded();
 
                 // Calling focus() may remove the renderer or change the renderer type.
-                if (!renderer() || !usesMenuList())
+                if (!renderer() || !isDropdownBox())
                     return;
 
                 openPickerForUserInteraction();
@@ -1779,7 +2221,10 @@ void HTMLSelectElement::menuListDefaultEventHandler(Event& event)
             } else if (keyCode == '\r') {
                 if (RefPtr form = this->form())
                     form->submitImplicitly(*keyboardEvent, false);
-                dispatchChangeEventForMenuList();
+                if (isSingleSelectDropdownBox())
+                    dispatchChangeEventForMenuList();
+                else
+                    listBoxOnChange();
                 handled = true;
             }
         }
@@ -1793,14 +2238,15 @@ void HTMLSelectElement::menuListDefaultEventHandler(Event& event)
         focus();
         protect(document())->updateStyleIfNeeded();
 #if !PLATFORM(IOS_FAMILY)
-        if (!renderer() || !usesMenuList()) {
+        if (!renderer() || !isDropdownBox()) {
 #else
         if (!usesBaseAppearancePicker()) {
 #endif
             event.setDefaultHandled();
             return;
         }
-        if (m_popupIsVisible) {
+        if (isOpen()) {
+            m_pickerOpeningMouseLocation = { };
             if (!usesBaseAppearancePicker()) {
 #if !PLATFORM(IOS_FAMILY)
                 hidePopup();
@@ -1808,8 +2254,11 @@ void HTMLSelectElement::menuListDefaultEventHandler(Event& event)
                 hidePickerPopoverElement();
             } else if (!isClickInsidePopover(protect(m_popover), event))
                 hidePickerPopoverElement();
-        } else
+        } else {
+            if (usesBaseAppearancePicker())
+                m_pickerOpeningMouseLocation = mouseEvent->absoluteLocation();
             openPickerForUserInteraction(false);
+        }
 
         event.setDefaultHandled();
         return;
@@ -1861,7 +2310,7 @@ void HTMLSelectElement::updateSelectedState(int listIndex, bool multi, bool shif
     // If the anchor hasn't been set, and we're doing a single selection or a
     // shift selection, then initialize the anchor to the first selected index.
     if (m_activeSelectionAnchorIndex < 0 && !multiSelect)
-        setActiveSelectionAnchorIndex(selectedIndex());
+        setActiveSelectionAnchorIndex(optionToListIndex(selectedIndex()));
 
     // Set the selection state of the clicked option.
     if (RefPtr option = dynamicDowncast<HTMLOptionElement>(clickedElement); option && !option->isDisabledFormControl())
@@ -1924,20 +2373,8 @@ void HTMLSelectElement::listBoxDefaultEventHandler(Event& event)
         IntPoint localOffset = roundedIntPoint(renderListBox->absoluteToLocal(mouseEvent->absoluteLocation(), MapCoordinatesMode::UseTransforms));
         int listIndex = renderListBox->listIndexAtOffset(toIntSize(localOffset));
         if (listIndex >= 0) {
-            if (!isDisabledFormControl()) {
-                if (m_multiple) {
-                    // Only extend selection if there is something selected.
-                    if (m_activeSelectionAnchorIndex < 0)
-                        return;
-
-                    setActiveSelectionEndIndex(listIndex);
-                    updateListBoxSelection(false);
-                } else {
-                    setActiveSelectionAnchorIndex(listIndex);
-                    setActiveSelectionEndIndex(listIndex);
-                    updateListBoxSelection(true);
-                }
-            }
+            if (!isDisabledFormControl() && !updateListBoxSelectionForDrag(listIndex))
+                return;
             if (frame) {
                 frame->eventHandler().setCapturingMouseEventsElement(this);
                 m_isCapturingMouseEvents = true;
@@ -1951,21 +2388,17 @@ void HTMLSelectElement::listBoxDefaultEventHandler(Event& event)
             m_isCapturingMouseEvents = false;
         }
         // If this select is autoscrolling, stopAutoscroll() will call
-        // listBoxOnChange() when the autoscroll timer stops,
+        // handleListBoxMouseRelease() when the autoscroll timer stops,
         // so avoid calling it here.
         if (frame->eventHandler().autoscrollRenderer() == renderer())
             return;
-        if (m_lastOnChangeSelection.isEmpty())
-            return;
-        listBoxOnChange();
+        handleListBoxMouseRelease();
     } else if (event.type() == eventNames.keydownEvent) {
         RefPtr keyboardEvent = dynamicDowncast<KeyboardEvent>(event);
         if (!keyboardEvent)
             return;
 
-        CheckedPtr renderer = this->renderer();
-        auto writingMode = renderer ? renderer->writingMode() : WritingMode { };
-        auto navigationKeys = navigationKeyIdentifiersForWritingMode(writingMode);
+        auto navigationKeys = navigationKeyIdentifiers();
 
         const String& keyIdentifier = keyboardEvent->keyIdentifier();
 
@@ -1973,27 +2406,27 @@ void HTMLSelectElement::listBoxDefaultEventHandler(Event& event)
         int endIndex = 0;
         if (m_activeSelectionEndIndex < 0) {
             // Initialize the end index
-            if (keyIdentifier == navigationKeys.next || keyIdentifier == "PageDown"_s) {
+            if (navigationKeys.isNext(keyIdentifier) || keyIdentifier == "PageDown"_s) {
                 int startIndex = lastSelectedListIndex();
                 handled = true;
-                if (keyIdentifier == navigationKeys.next)
+                if (navigationKeys.isNext(keyIdentifier))
                     endIndex = nextSelectableListIndex(startIndex);
                 else
                     endIndex = nextSelectableListIndexPageAway(startIndex, SkipDirection::Forwards);
-            } else if (keyIdentifier == navigationKeys.previous || keyIdentifier == "PageUp"_s) {
+            } else if (navigationKeys.isPrevious(keyIdentifier) || keyIdentifier == "PageUp"_s) {
                 int startIndex = optionToListIndex(selectedIndex());
                 handled = true;
-                if (keyIdentifier == navigationKeys.previous)
+                if (navigationKeys.isPrevious(keyIdentifier))
                     endIndex = previousSelectableListIndex(startIndex);
                 else
                     endIndex = nextSelectableListIndexPageAway(startIndex, SkipDirection::Backwards);
             }
         } else {
             // Set the end index based on the current end index.
-            if (keyIdentifier == navigationKeys.next) {
+            if (navigationKeys.isNext(keyIdentifier)) {
                 endIndex = nextSelectableListIndex(m_activeSelectionEndIndex);
                 handled = true;
-            } else if (keyIdentifier == navigationKeys.previous) {
+            } else if (navigationKeys.isPrevious(keyIdentifier)) {
                 endIndex = previousSelectableListIndex(m_activeSelectionEndIndex);
                 handled = true;
             } else if (keyIdentifier == "PageDown"_s) {
@@ -2045,13 +2478,15 @@ void HTMLSelectElement::listBoxDefaultEventHandler(Event& event)
                 setActiveSelectionAnchorIndex(m_activeSelectionEndIndex);
             }
 
-            if (auto* renderListBox = dynamicDowncast<RenderListBox>(*renderer))
-                renderListBox->scrollToRevealElementAtListIndex(endIndex);
-            if (selectNewItem) {
+            if (selectNewItem)
                 updateListBoxSelection(deselectOthers);
+
+            // The list box gets the list items and the selection with the next render tree update.
+            protect(document())->updateLayoutIgnorePendingStylesheets();
+            if (CheckedPtr renderListBox = dynamicDowncast<RenderListBox>(this->renderer()))
+                renderListBox->scrollToRevealElementAtListIndex(endIndex);
+            if (selectNewItem)
                 listBoxOnChange();
-            } else
-                scrollToSelection();
 
             keyboardEvent->setDefaultHandled();
         }
@@ -2060,12 +2495,10 @@ void HTMLSelectElement::listBoxDefaultEventHandler(Event& event)
         if (!keyboardEvent)
             return;
 
-        int keyCode = keyboardEvent->keyCode();
-        if (keyCode == '\r') {
-            if (RefPtr form = this->form())
-                form->submitImplicitly(*keyboardEvent, false);
-            keyboardEvent->setDefaultHandled();
-        } else if (m_multiple && keyCode == ' ' && m_allowsNonContiguousSelection) {
+        if (handleImplicitSubmissionKeypress(*keyboardEvent))
+            return;
+
+        if (m_multiple && keyboardEvent->keyCode() == ' ' && m_allowsNonContiguousSelection) {
             // Use space to toggle selection change.
             m_activeSelectionState = !m_activeSelectionState;
             ASSERT(m_activeSelectionEndIndex >= 0);
@@ -2078,10 +2511,43 @@ void HTMLSelectElement::listBoxDefaultEventHandler(Event& event)
     }
 }
 
+void HTMLSelectElement::baseAppearanceListBoxDefaultEventHandler(Event& event)
+{
+    ASSERT(renderer());
+    ASSERT(isBaseListBox());
+
+    if (!event.isTrusted())
+        return;
+
+    auto& eventNames = WebCore::eventNames();
+
+    if (RefPtr mouseEvent = dynamicDowncast<MouseEvent>(event); mouseEvent && event.type() == eventNames.mousedownEvent && mouseEvent->button() == MouseButton::Left) {
+        focus();
+        event.setDefaultHandled();
+        return;
+    }
+
+    RefPtr keyboardEvent = dynamicDowncast<KeyboardEvent>(event);
+    if (!keyboardEvent)
+        return;
+
+    if (event.type() == eventNames.keydownEvent) {
+        handleNavigationKeydown(*keyboardEvent, optionToListIndex(selectedIndex()));
+        return;
+    }
+
+    if (event.type() != eventNames.keypressEvent)
+        return;
+
+    if (handleImplicitSubmissionKeypress(*keyboardEvent))
+        return;
+
+    handleTypeAheadKeypress(*keyboardEvent);
+}
+
 void HTMLSelectElement::defaultEventHandler(Event& event)
 {
-    CheckedPtr renderer = this->renderer();
-    if (!renderer)
+    if (!renderer())
         return;
 
     if (isDisabledFormControl()) {
@@ -2089,15 +2555,19 @@ void HTMLSelectElement::defaultEventHandler(Event& event)
         return;
     }
 
-    if (usesMenuList())
+    if (isBaseListBox())
+        baseAppearanceListBoxDefaultEventHandler(event);
+    else if (isDropdownBox())
         menuListDefaultEventHandler(event);
-    else 
+    else
         listBoxDefaultEventHandler(event);
 
     if (event.defaultHandled())
         return;
 
-    if (event.type() == eventNames().keypressEvent) {
+    // Type-ahead moves focus where the options are focusable, which the handlers above do. A
+    // dropdown box with its picker closed has none, so it still selects.
+    if (event.type() == eventNames().keypressEvent && !isBaseListBox() && !(usesBaseAppearancePicker() && pickerPopoverIsShowing())) {
         if (RefPtr keyboardEvent = dynamicDowncast<KeyboardEvent>(event)) {
             if (!keyboardEvent->ctrlKey() && !keyboardEvent->altKey() && !keyboardEvent->metaKey() && u_isprint(keyboardEvent->charCode())) {
                 typeAheadFind(*keyboardEvent);
@@ -2143,40 +2613,14 @@ void HTMLSelectElement::typeAheadFind(KeyboardEvent& event)
     int index = typeAheadMatchIndex(event);
     if (index < 0)
         return;
-    selectOption(listToOptionIndex(index), { SelectOptionFlag::DeselectOtherOptions, SelectOptionFlag::DispatchChangeEvent, SelectOptionFlag::UserDriven });
-    if (!usesMenuListDeprecated())
+    selectOption(listToOptionIndex(index), { SelectOptionFlag::DeselectOtherOptions, SelectOptionFlag::DispatchChangeEvent, SelectOptionFlag::UserDriven, SelectOptionFlag::MakeOptionDirty });
+    if (!isSingleSelectDropdownBox())
         listBoxOnChange();
 }
 
 int HTMLSelectElement::typeAheadMatchIndex(KeyboardEvent& event)
 {
     return m_typeAhead.handleEvent(&event, TypeAhead::MatchPrefix | TypeAhead::CycleFirstChar);
-}
-
-void HTMLSelectElement::accessKeySetSelectedIndex(int index)
-{    
-    // First bring into focus the list box.
-    if (!focused())
-        accessKeyAction(false);
-    
-    // If this index is already selected, unselect. otherwise update the selected index.
-    auto& items = listItems();
-    int listIndex = optionToListIndex(index);
-    if (listIndex >= 0) {
-        if (RefPtr option = dynamicDowncast<HTMLOptionElement>(*items[listIndex])) {
-            if (option->selected())
-                option->setSelectedState(false);
-            else
-                selectOption(index, { SelectOptionFlag::DispatchChangeEvent, SelectOptionFlag::UserDriven });
-        }
-    }
-
-    if (usesMenuListDeprecated())
-        dispatchChangeEventForMenuList();
-    else
-        listBoxOnChange();
-
-    scrollToSelection();
 }
 
 unsigned HTMLSelectElement::length() const
@@ -2201,11 +2645,10 @@ void HTMLSelectElement::showPopup()
 #else
 void HTMLSelectElement::showPopup()
 {
-    if (m_popupIsVisible)
+    if (isOpen())
         return;
 
-    CheckedPtr renderer = this->renderer();
-    if (!renderer || !usesMenuList())
+    if (!renderer() || !usesMenuList())
         return;
 
     RefPtr frame = document().frame();
@@ -2216,12 +2659,18 @@ void HTMLSelectElement::showPopup()
     if (!frameView)
         return;
 
-    if (!m_popup)
-        m_popup = document().page()->chrome().createPopupMenu(*this);
     setPopupIsVisible(true);
 
     // Ensure layout is up-to-date before computing the element location.
     protect(document())->updateLayout();
+
+    // A :open rule can rebuild the renderer, which also hides the popup.
+    CheckedPtr renderer = this->renderer();
+    if (!renderer || !usesMenuList())
+        return;
+    setPopupIsVisible(true);
+    if (!m_popup)
+        m_popup = document().page()->chrome().createPopupMenu(*this);
 
     // Compute the top left taking transforms into account, but use
     // the actual width of the element to size the popup.
@@ -2231,7 +2680,7 @@ void HTMLSelectElement::showPopup()
     IntRect absBounds = renderer->absoluteBoundingBoxRectIgnoringTransforms();
     absBounds.setLocation(roundedIntPoint(absTopLeft));
 
-    protect(m_popup)->show(absBounds, *frameView, optionToListIndex(selectedIndex())); // May run JS.
+    protect(m_popup)->show(absBounds, *frameView, m_multiple ? -1 : optionToListIndex(selectedIndex())); // May run JS.
 }
 
 void HTMLSelectElement::hidePopup()
@@ -2243,12 +2692,22 @@ void HTMLSelectElement::hidePopup()
 
 void HTMLSelectElement::setPopupIsVisible(bool visible)
 {
+    if (m_popupIsVisible == visible)
+        return;
+
     Style::PseudoClassChangeInvalidation styleInvalidation(*this, CSSSelector::PseudoClass::Open, visible);
     m_popupIsVisible = visible;
 }
 
+bool HTMLSelectElement::pickerPopoverIsShowing() const
+{
+    return m_popover && m_popover->isPopoverShowing();
+}
+
 bool HTMLSelectElement::isOpen() const
 {
+    if (pickerPopoverIsShowing())
+        return supportsBaseAppearancePicker();
     return m_popupIsVisible;
 }
 
@@ -2260,10 +2719,15 @@ void HTMLSelectElement::showPickerInternal()
 #endif
         return;
     }
-    if (RefPtr popover = m_popover) {
-        setPopupIsVisible(true);
+    if (RefPtr popover = m_popover)
         popover->showPopoverInternal(this);
-    }
+    if (!pickerPopoverIsShowing())
+        return;
+
+    // Script run by hiding other popovers, or a :open rule that now matches, can rule out the picker.
+    protect(document())->updateStyleIfNeeded();
+    if (!usesBaseAppearancePicker())
+        hidePickerPopoverElement();
 }
 
 void HTMLSelectElement::openPickerForUserInteraction(std::optional<bool> focusVisible)
@@ -2275,17 +2739,8 @@ void HTMLSelectElement::openPickerForUserInteraction(std::optional<bool> focusVi
     saveLastSelection();
     showPickerInternal(); // May run JS and cause the renderer to get destroyed.
 
-    if (!usesBaseAppearancePicker())
+    if (!pickerPopoverIsShowing())
         return;
-
-    protect(document())->updateStyleIfNeeded();
-
-    // If the appearance changed due to :open (e.g., a rule switching appearance away from
-    // base-select), close the picker.
-    if (!usesBaseAppearancePicker()) {
-        hidePickerPopoverElement();
-        return;
-    }
 
     int listIndex = optionToListIndex(selectedIndex());
     if (listIndex < 0)
@@ -2293,9 +2748,51 @@ void HTMLSelectElement::openPickerForUserInteraction(std::optional<bool> focusVi
     focusOptionAtIndex(listIndex, focusVisible);
 }
 
-void HTMLSelectElement::focusOptionAtIndex(int listIndex, std::optional<bool> focusVisible, PickerScrollMode scrollMode)
+bool HTMLSelectElement::handleNavigationKeydown(KeyboardEvent& event, int currentListIndex)
 {
-    if (!usesBaseAppearancePicker())
+    const String& keyIdentifier = event.keyIdentifier();
+    int listIndex = computeNavigationIndex(keyIdentifier, currentListIndex, optionNavigationKeyIdentifiers());
+    if (listIndex < 0)
+        return false;
+
+    auto scrollMode = OptionScrollMode::Nearest;
+    if (keyIdentifier == "PageDown"_s)
+        scrollMode = OptionScrollMode::AlignBottom;
+    else if (keyIdentifier == "PageUp"_s)
+        scrollMode = OptionScrollMode::AlignTop;
+
+    focusOptionAtIndex(listIndex, std::nullopt, scrollMode);
+    event.setDefaultHandled();
+    return true;
+}
+
+bool HTMLSelectElement::handleTypeAheadKeypress(KeyboardEvent& event)
+{
+    // Type-ahead moves focus rather than selecting, as it does once an option has focus.
+    if (event.ctrlKey() || event.altKey() || event.metaKey() || !u_isprint(event.charCode()))
+        return false;
+
+    int listIndex = typeAheadMatchIndex(event);
+    if (listIndex >= 0)
+        focusOptionAtIndex(listIndex);
+    event.setDefaultHandled();
+    return true;
+}
+
+bool HTMLSelectElement::handleImplicitSubmissionKeypress(KeyboardEvent& event)
+{
+    if (event.keyCode() != '\r')
+        return false;
+
+    if (RefPtr form = this->form())
+        form->submitImplicitly(event, false);
+    event.setDefaultHandled();
+    return true;
+}
+
+void HTMLSelectElement::focusOptionAtIndex(int listIndex, std::optional<bool> focusVisible, OptionScrollMode scrollMode)
+{
+    if (!optionsAreRenderedWithBaseAppearance())
         return;
 
     auto& items = listItems();
@@ -2312,13 +2809,13 @@ void HTMLSelectElement::focusOptionAtIndex(int listIndex, std::optional<bool> fo
     option->focus(focusOptions);
 
     switch (scrollMode) {
-    case PickerScrollMode::Nearest:
+    case OptionScrollMode::Nearest:
         option->scrollIntoViewIfNeeded();
         break;
-    case PickerScrollMode::AlignTop:
+    case OptionScrollMode::AlignTop:
         option->scrollIntoView(true);
         break;
-    case PickerScrollMode::AlignBottom:
+    case OptionScrollMode::AlignBottom:
         option->scrollIntoView(false);
         break;
     }
@@ -2343,53 +2840,150 @@ ExceptionOr<void> HTMLSelectElement::showPicker()
         return Exception { ExceptionCode::NotAllowedError, "Select showPicker() requires a user gesture."_s };
 
     protect(document())->updateStyleIfNeeded();
-    bool openedBaseAppearancePicker = usesBaseAppearancePicker();
     showPickerInternal(); // showPickerInternal() may run JS and cause the renderer to get destroyed.
-
-    // Resolve styles with :open now matching. If the appearance changed (e.g., due to a
-    // :open rule switching appearance away from base-select), close the picker immediately.
-    if (openedBaseAppearancePicker && m_popupIsVisible) {
-        protect(document())->updateStyleIfNeeded();
-        if (!usesBaseAppearancePicker())
-            hidePickerPopoverElement();
-    }
 
     return { };
 }
 
-void HTMLSelectElement::updateSelectedContent(HTMLOptionElement* selectedOption) const
+void HTMLSelectElement::updateSelectedContentIfEnabled(HTMLOptionElement* selectedOption)
 {
-    ASSERT(document().settings().htmlEnhancedSelectParsingEnabled());
+    RELEASE_ASSERT(ScriptDisallowedScope::InMainThread::isScriptAllowed());
+
+    auto& settings = document().settings();
+    if (settings.htmlEnhancedSelectEnabled() && !settings.mutationEventsEnabled())
+        updateSelectedContent(selectedOption);
+}
+
+void HTMLSelectElement::updateSelectedContent(HTMLOptionElement* selectedOption)
+{
+    RELEASE_ASSERT(ScriptDisallowedScope::InMainThread::isScriptAllowed());
     ASSERT(document().settings().htmlEnhancedSelectEnabled());
     ASSERT(!document().settings().mutationEventsEnabled());
 
-    if (m_multiple || !m_selectedContentDescendantCount)
+    // If we're cloning options to selected content, then updateSelectedContent only updates
+    // the selectedness of the clones, so a queued re-clone (if any) has to stay queued.
+    if (!shouldCloneOptionsToSelectedContent())
+        m_hasQueuedSelectedContentUpdate = false;
+    if (!m_selectedContentDescendantCount || !updatesSelectedContent())
         return;
 
-    RefPtr selectedOptionRef = selectedOption;
-    if (!selectedOptionRef) {
-        for (auto& element : listItems()) {
-            if (RefPtr option = dynamicDowncast<HTMLOptionElement>(*element)) {
-                if (option->selected()) {
-                    selectedOptionRef = option;
-                    break;
-                }
-            }
-        }
+    if (shouldCloneOptionsToSelectedContent()) {
+        for (Ref selectedContent : selectedContentElements())
+            selectedContent->updateClonedOptionSelectedStates();
+
+        return;
     }
 
-    Vector<Ref<HTMLSelectedContentElement>> selectedContentElements;
+    RefPtr selectedOptionRef = selectedOption;
+    if (!selectedOptionRef)
+        selectedOptionRef = firstSelectedOption();
+    m_selectedContentShowsOption = !!selectedOptionRef;
+
+    for (Ref selectedContent : selectedContentElements())
+        selectedContent->updateFromOption(selectedOptionRef.get());
+}
+
+bool HTMLSelectElement::updatesSelectedContent() const
+{
+    return !m_multiple || document().settings().htmlEnhancedSelectMultipleAndListBoxEnabled();
+}
+
+Vector<Ref<HTMLSelectedContentElement>> HTMLSelectElement::selectedContentElements() const
+{
+    Vector<Ref<HTMLSelectedContentElement>> result;
     for (Ref selectedContent : descendantsOfType<HTMLSelectedContentElement>(*const_cast<HTMLSelectElement*>(this))) {
         if (!selectedContent->isDisabled())
-            selectedContentElements.append(selectedContent);
+            result.append(selectedContent);
+    }
+    return result;
+}
+
+void HTMLSelectElement::cloneOptionsIntoSelectedContent()
+{
+    RELEASE_ASSERT(ScriptDisallowedScope::InMainThread::isScriptAllowed());
+
+    if (!shouldCloneOptionsToSelectedContent())
+        return;
+    m_hasQueuedSelectedContentUpdate = false;
+    // finishParsingChildren() clones them all once they're parsed.
+    if (!isFinishedParsingChildren() || !m_selectedContentDescendantCount || !updatesSelectedContent())
+        return;
+
+    for (Ref selectedContent : selectedContentElements())
+        cloneOptionsIntoSelectedContent(selectedContent);
+}
+
+void HTMLSelectElement::cloneOptionsIntoSelectedContent(HTMLSelectedContentElement& selectedContent)
+{
+    ASSERT(document().settings().htmlEnhancedSelectMultipleAndListBoxEnabled());
+
+    Vector<Ref<HTMLOptionElement>> options;
+    for (auto& item : listItems()) {
+        if (RefPtr option = dynamicDowncast<HTMLOptionElement>(item.get()))
+            options.append(option.releaseNonNull());
     }
 
-    for (Ref selectedContent : selectedContentElements) {
-        if (!selectedOptionRef)
-            selectedContent->removeChildren();
-        else
-            selectedOptionRef->cloneIntoSelectedContent(selectedContent);
+    selectedContent.updateFromOptions(options);
+}
+
+RefPtr<HTMLOptionElement> HTMLSelectElement::selectedOptionForSelectedContent() const
+{
+    if (m_multiple || !m_selectedContentDescendantCount)
+        return nullptr;
+    return firstSelectedOption();
+}
+
+// https://html.spec.whatwg.org/#reset-a-select's-selectedness
+void HTMLSelectElement::resetSelectedness(HTMLOptionElement* oldSelectedOption)
+{
+    setRecalcListItems();
+    updateValidity();
+    if (RefPtr selectedOption = selectedOptionForSelectedContent(); selectedOption != oldSelectedOption)
+        updateSelectedContentIfEnabled(selectedOption.get());
+}
+
+void HTMLSelectElement::queueSelectedContentUpdate(const HTMLOptionElement& option)
+{
+    if (!shouldCloneOptionsToSelectedContent() && !option.selectedWithoutUpdate() && (m_selectedContentShowsOption || m_size > 1))
+        return;
+
+    queueSelectedContentUpdate();
+}
+
+// https://html.spec.whatwg.org/#queue-an-update-of-a-select's-descendant-selectedcontent-elements
+void HTMLSelectElement::queueSelectedContentUpdate()
+{
+    if (shouldCloneOptionsToSelectedContent() && !isFinishedParsingChildren())
+        return;
+    if (m_hasQueuedSelectedContentUpdate || !m_selectedContentDescendantCount || !updatesSelectedContent())
+        return;
+
+    m_hasQueuedSelectedContentUpdate = true;
+    Ref document = this->document();
+    document->queueMicrotask([weakThis = WeakPtr<HTMLSelectElement, WeakPtrImplWithEventTargetData> { *this }] {
+        if (RefPtr select = weakThis)
+            select->performPendingSelectedContentUpdate();
+    });
+}
+
+// https://html.spec.whatwg.org/#perform-a-select's-pending-selectedcontent-update
+void HTMLSelectElement::performPendingSelectedContentUpdate()
+{
+    if (!m_hasQueuedSelectedContentUpdate)
+        return;
+    if (shouldCloneOptionsToSelectedContent())
+        cloneOptionsIntoSelectedContent();
+    else
+        updateSelectedContentIfEnabled();
+}
+
+RefPtr<HTMLOptionElement> HTMLSelectElement::firstSelectedOption() const
+{
+    for (auto& element : listItems()) {
+        if (RefPtr option = dynamicDowncast<HTMLOptionElement>(*element); option && option->selected())
+            return option;
     }
+    return nullptr;
 }
 
 void HTMLSelectElement::registerSelectedContentElement()
@@ -2400,7 +2994,8 @@ void HTMLSelectElement::registerSelectedContentElement()
 void HTMLSelectElement::unregisterSelectedContentElement()
 {
     ASSERT(m_selectedContentDescendantCount > 0);
-    --m_selectedContentDescendantCount;
+    if (!--m_selectedContentDescendantCount)
+        m_selectedContentShowsOption = false;
 }
 
 // PopupMenuClient methods
@@ -2412,7 +3007,7 @@ void HTMLSelectElement::valueChanged(unsigned listIndex, bool fireOnChange)
     if (!frame || &document() != frame->document())
         return;
 
-    optionSelectedByUser(listToOptionIndex(listIndex), fireOnChange);
+    optionSelectedByUser(listToOptionIndex(listIndex), fireOnChange, m_multiple);
 }
 
 String HTMLSelectElement::itemText(unsigned listIndex) const
@@ -2479,14 +3074,26 @@ PopupMenuStyle HTMLSelectElement::itemStyle(unsigned listIndex) const
         listIndex = 0;
     RefPtr element = listItems[listIndex].get();
 
-    Color itemBackgroundColor;
-    bool itemHasCustomBackgroundColor = false;
-    if (CheckedPtr menuList = dynamicDowncast<RenderMenuList>(renderer()))
-        menuList->getItemBackgroundColor(listIndex, itemBackgroundColor, itemHasCustomBackgroundColor);
-
     CheckedPtr style = element->computedStyleForEditability();
     if (!style)
         return menuStyle();
+
+    Color itemBackgroundColor;
+    bool itemHasCustomBackgroundColor = false;
+    if (CheckedPtr menuList = dynamicDowncast<RenderMenuList>(renderer())) {
+        auto backgroundColor = style->visitedDependentUsedBackgroundColorApplyingColorFilter();
+        itemHasCustomBackgroundColor = backgroundColor.isValid() && backgroundColor.isVisible();
+        itemBackgroundColor = [&] {
+            if (backgroundColor.isOpaque())
+                return backgroundColor;
+            // Otherwise, the item's background is overlayed on top of the menu background.
+            auto overlaidColor = blendSourceOver(protect(menuList->style())->visitedDependentUsedBackgroundColorApplyingColorFilter(), backgroundColor);
+            if (overlaidColor.isOpaque())
+                return overlaidColor;
+            // If the menu background is not opaque, then add an opaque white background behind.
+            return blendSourceOver(Color::white, overlaidColor);
+        }();
+    }
 
     return PopupMenuStyle(
         style->visitedDependentColorApplyingColorFilter(),
@@ -2528,10 +3135,10 @@ PopupMenuStyle HTMLSelectElement::menuStyle() const
     auto popupSize = RenderTheme::singleton().popupMenuSize(outerStyle, bounds);
     return PopupMenuStyle(
         outerStyle->visitedDependentColorApplyingColorFilter(),
-        outerStyle->visitedDependentBackgroundColorApplyingColorFilter(),
+        outerStyle->visitedDependentUsedBackgroundColorApplyingColorFilter(),
         outerStyle->fontCascade(),
         nullString(),
-        outerStyle->usedVisibility() == Visibility::Visible,
+        renderer->usedStyle().visibility() == UsedVisibility::Visible,
         outerStyle->display() == Style::DisplayType::None,
         outerStyle->hasUsedAppearance() && outerStyle->usedAppearance() == StyleAppearance::Menulist,
         outerStyle->writingMode().bidiDirection(),
@@ -2661,6 +3268,11 @@ void HTMLSelectElement::didUpdateActiveOption(int optionIndex)
 
     if (renderer())
         axCache->onSelectedOptionChanged(*this, optionIndex);
+}
+
+bool HTMLSelectElement::shouldCloneOptionsToSelectedContent() const
+{
+    return m_multiple || (document().settings().htmlEnhancedSelectMultipleAndListBoxEnabled() && document().settings().htmlEnhancedSelectAlwaysCloneOptionsIntoSelectedContent());
 }
 
 } // namespace WebCore

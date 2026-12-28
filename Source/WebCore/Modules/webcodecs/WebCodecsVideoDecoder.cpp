@@ -28,6 +28,7 @@
 
 #if ENABLE(WEB_CODECS)
 
+#include "AV1Utilities.h"
 #include "CSSStyleImageValue.h"
 #include "ContextDestructionObserverInlines.h"
 #include "DOMException.h"
@@ -42,13 +43,16 @@
 #include "SVGImageElement.h"
 #include "Settings.h"
 #include "ScriptExecutionContextInlines.h"
+#include "VP9Utilities.h"
 #include "WebCodecsControlMessage.h"
 #include "WebCodecsEncodedVideoChunk.h"
 #include "WebCodecsErrorCallback.h"
 #include "WebCodecsUtilities.h"
 #include "WebCodecsVideoFrame.h"
+#include "WebCodecsVideoFrameAlgorithms.h"
 #include "WebCodecsVideoFrameOutputCallback.h"
 #include <wtf/ASCIICType.h>
+#include <wtf/Borrow.h>
 #include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -72,15 +76,47 @@ WebCodecsVideoDecoder::WebCodecsVideoDecoder(ScriptExecutionContext& context, In
 
 WebCodecsVideoDecoder::~WebCodecsVideoDecoder() = default;
 
+static bool isSupportedVP9DecoderCodec(const String& codec, const SettingsValues& settings)
+{
+#if !ENABLE(WEB_RTC)
+    UNUSED_PARAM(settings);
+#endif
+    auto parameters = parseVPCodecParametersIgnoringColorFields(codec);
+    if (!parameters)
+        return false;
+
+    bool is420 = parameters->chromaSubsampling <= VPConfigurationChromaSubsampling::Subsampling_420_Colocated;
+    switch (parameters->profile) {
+    case 0:
+        return parameters->bitDepth == 8 && is420;
+#if ENABLE(WEB_RTC)
+    case 2:
+        return settings.webRTCVP9Profile2CodecEnabled && parameters->bitDepth == 10 && is420;
+#endif
+    default:
+        return false;
+    }
+}
+
+static bool isSupportedAV1DecoderCodec(const String& codec, const SettingsValues& settings)
+{
+    if (!settings.webCodecsAV1Enabled)
+        return false;
+    auto parameters = parseAV1CodecParameters(codec);
+    if (!parameters || !VideoDecoder::isAV1Supported(*parameters))
+        return false;
+    if (settings.extendedAV1SoftwareDecoderEnabled)
+        return true;
+    return parameters->profile == AV1ConfigurationProfile::Main;
+}
+
 static bool isSupportedDecoderCodec(const String& codec, const SettingsValues& settings)
 {
-    return codec.startsWith("vp8"_s) || codec.startsWith("vp09.00"_s) || codec.startsWith("avc1."_s)
-#if ENABLE(WEB_RTC)
-        || (codec.startsWith("vp09.02"_s) && settings.webRTCVP9Profile2CodecEnabled)
-#endif
+    return codec.startsWith("vp8"_s) || codec.startsWith("avc1."_s)
+        || (codec.startsWith("vp09."_s) && isSupportedVP9DecoderCodec(codec, settings))
         || (codec.startsWith("hev1."_s) && settings.webCodecsHEVCEnabled)
         || (codec.startsWith("hvc1."_s) && settings.webCodecsHEVCEnabled)
-        || (codec.startsWith("av01.0"_s) && settings.webCodecsAV1Enabled);
+        || (codec.startsWith("av01."_s) && isSupportedAV1DecoderCodec(codec, settings));
 }
 
 static bool isValidDecoderConfig(const WebCodecsVideoDecoderConfig& config)
@@ -111,7 +147,7 @@ static bool isValidDecoderConfig(const WebCodecsVideoDecoderConfig& config)
         return false;
 
     // 6. If description is [detached], return false.
-    if (config.description && WTF::visit([](auto& view) { return view->isDetached(); }, *config.description))
+    if (config.description && config.description->switchOn([](auto& buffer) { return buffer->isDetached(); }))
         return false;
 
     // 7. Return true.
@@ -122,7 +158,7 @@ static VideoDecoder::Config createVideoDecoderConfig(const WebCodecsVideoDecoder
 {
     Vector<uint8_t> description;
     if (config.description) {
-        auto data = WTF::switchOn(*config.description, [](auto& buffer) { return buffer->span(); });
+        auto data = config.description->span();
         if (!data.empty())
             description = data;
     }
@@ -132,7 +168,9 @@ static VideoDecoder::Config createVideoDecoderConfig(const WebCodecsVideoDecoder
         .width = config.codedWidth.value_or(0),
         .height = config.codedHeight.value_or(0),
         .colorSpace = config.colorSpace,
-        .decoding = config.hardwareAcceleration == HardwareAcceleration::PreferSoftware ? VideoDecoder::HardwareAcceleration::No : VideoDecoder::HardwareAcceleration::Yes
+        .decoding = config.hardwareAcceleration == HardwareAcceleration::PreferSoftware ? VideoDecoder::HardwareAcceleration::No : VideoDecoder::HardwareAcceleration::Yes,
+        .rotation = parseVideoFrameRotation(config.rotation),
+        .isMirrored = config.flip
     };
 }
 
@@ -147,8 +185,22 @@ ExceptionOr<void> WebCodecsVideoDecoder::configure(ScriptExecutionContext& conte
     setState(WebCodecsCodecState::Configured);
     m_isKeyChunkRequired = true;
 
+    queueControlMessageAndProcess({ *this, [this, protectedThis = Ref { *this }] mutable {
+        RefPtr internalDecoder = m_internalDecoder;
+        if (!internalDecoder)
+            return WebCodecsControlMessageOutcome::Processed;
+        blockControlMessageQueue();
+        protect(scriptExecutionContext())->enqueueTaskWhenSettled(internalDecoder->flush(), TaskSource::MediaElement, [weakThis = ThreadSafeWeakPtr { *this }](auto&&) {
+            if (RefPtr protectedThis = weakThis)
+                protectedThis->unblockControlMessageQueue();
+        });
+        return WebCodecsControlMessageOutcome::Processed;
+    } });
+
     bool isSupportedCodec = isSupportedDecoderCodec(config.codec, context.settingsValues());
-    queueControlMessageAndProcess({ *this, [this, codec = config.codec, config = createVideoDecoderConfig(config), isSupportedCodec]() mutable {
+    queueControlMessageAndProcess({ *this, [this, protectedThis = Ref { *this }, codec = config.codec, config = createVideoDecoderConfig(config), isSupportedCodec]() mutable {
+        auto rotation = config.rotation;
+        auto isMirrored = config.isMirrored;
         RefPtr context = scriptExecutionContext();
 
         auto identifier = context->identifier();
@@ -162,8 +214,8 @@ ExceptionOr<void> WebCodecsVideoDecoder::configure(ScriptExecutionContext& conte
             return WebCodecsControlMessageOutcome::Processed;
         }
 
-        Ref createDecoderPromise = VideoDecoder::create(codec, WTF::move(config), [identifier, weakThis = ThreadSafeWeakPtr { *this }, decoderCount = ++m_decoderCount] (auto&& result) {
-            postTaskToCodec<WebCodecsVideoDecoder>(identifier, weakThis, [result = WTF::move(result), decoderCount] (auto& decoder) mutable {
+        Ref createDecoderPromise = VideoDecoder::create(codec, WTF::move(config), [identifier, weakThis = ThreadSafeWeakPtr { *this }, decoderCount = ++m_decoderCount, rotation, isMirrored](auto&& result) {
+            postTaskToCodec<WebCodecsVideoDecoder>(identifier, weakThis, [result = WTF::move(result), decoderCount, rotation, isMirrored](auto& decoder) mutable {
                 if (decoder.state() != WebCodecsCodecState::Configured || decoder.m_decoderCount != decoderCount)
                     return;
 
@@ -173,16 +225,23 @@ ExceptionOr<void> WebCodecsVideoDecoder::configure(ScriptExecutionContext& conte
                 }
 
                 auto decodedResult = WTF::move(result).value();
+                Ref frame = WTF::move(decodedResult.frame);
+                // Decoders should create frames with the orientation of the configuration, we override for decoders that do not know about orientation.
+                frame = frame->updateOrientation(rotation, isMirrored, VideoFrame::ShouldClone::No);
+                auto presentationSize = frame->presentationSize();
+                Ref context = *decoder.scriptExecutionContext();
                 WebCodecsVideoFrame::BufferInit init {
-                    .format = convertVideoFramePixelFormat(decodedResult.frame->pixelFormat()),
-                    .codedWidth = static_cast<size_t>(decodedResult.frame->presentationSize().width()),
-                    .codedHeight = static_cast<size_t>(decodedResult.frame->presentationSize().height()),
+                    .format = WebCodecsVideoFrame::videoPixelFormatForContext(context, frame),
+                    .codedWidth = static_cast<size_t>(presentationSize.width()),
+                    .codedHeight = static_cast<size_t>(presentationSize.height()),
                     .timestamp = decodedResult.timestamp,
                     .duration = decodedResult.duration,
-                    .colorSpace = decodedResult.frame->colorSpace()
+                    .displayWidth = static_cast<size_t>(frame->rotatedSize().width()),
+                    .displayHeight = static_cast<size_t>(frame->rotatedSize().height()),
+                    .colorSpace = frame->colorSpace()
                 };
 
-                auto videoFrame = WebCodecsVideoFrame::create(*decoder.scriptExecutionContext(), WTF::move(decodedResult.frame), WTF::move(init));
+                auto videoFrame = WebCodecsVideoFrame::create(context, WTF::move(frame), WTF::move(init));
                 decoder.m_output->invoke(WTF::move(videoFrame));
             });
         });
@@ -206,8 +265,9 @@ ExceptionOr<void> WebCodecsVideoDecoder::configure(ScriptExecutionContext& conte
     return { };
 }
 
-ExceptionOr<void> WebCodecsVideoDecoder::decode(Ref<WebCodecsEncodedVideoChunk>&& chunk)
+ExceptionOr<void> WebCodecsVideoDecoder::decode(Ref<WebCodecsEncodedVideoChunk>&& chunkMoveIn)
 {
+    const Ref chunk = WTF::move(chunkMoveIn);
     if (state() != WebCodecsCodecState::Configured)
         return Exception { ExceptionCode::InvalidStateError, "VideoDecoder is not configured"_s };
 
@@ -217,10 +277,12 @@ ExceptionOr<void> WebCodecsVideoDecoder::decode(Ref<WebCodecsEncodedVideoChunk>&
         m_isKeyChunkRequired = false;
     }
 
-    queueCodecControlMessageAndProcess({ *this, [this, chunk = WTF::move(chunk)]() mutable {
+    queueCodecControlMessageAndProcess({ *this, [this, protectedThis = Ref { *this }, data = chunk->encodedData()] mutable {
         incrementCodecOperationCount();
         Ref internalDecoder = *m_internalDecoder;
-        protect(scriptExecutionContext())->enqueueTaskWhenSettled(internalDecoder->decode({ chunk->span(), chunk->type() == WebCodecsEncodedVideoChunkType::Key, chunk->timestamp(), chunk->duration() }), TaskSource::MediaElement, [weakThis = ThreadSafeWeakPtr { * this }, pendingActivity = makePendingActivity(*this)] (auto&& result) {
+        // An empty chunk is a decoding error, see https://github.com/w3c/webcodecs/issues/983.
+        auto decodePromise = data.data->isEmpty() ? VideoDecoder::DecodePromise::createAndReject("Empty chunk"_s) : internalDecoder->decode(WTF::move(data));
+        protect(scriptExecutionContext())->enqueueTaskWhenSettled(WTF::move(decodePromise), TaskSource::MediaElement, [weakThis = ThreadSafeWeakPtr { *this }, pendingActivity = makePendingActivity(*this)](auto&& result) {
             RefPtr protectedThis = weakThis.get();
             if (!protectedThis)
                 return;
@@ -243,7 +305,7 @@ ExceptionOr<void> WebCodecsVideoDecoder::flush(Ref<DeferredPromise>&& promise)
 
     m_isKeyChunkRequired = true;
     m_pendingFlushPromises.append(promise);
-    queueControlMessageAndProcess({ *this, [this, promise = WTF::move(promise)]() mutable {
+    queueControlMessageAndProcess({ *this, [this, protectedThis = Ref { *this }, promise = WTF::move(promise)]() mutable {
         Ref internalDecoder = *m_internalDecoder;
         protect(scriptExecutionContext())->enqueueTaskWhenSettled(internalDecoder->flush(), TaskSource::MediaElement, [weakThis = ThreadSafeWeakPtr { *this }, pendingActivity = makePendingActivity(*this), promise = WTF::move(promise)] (auto&&) {
             promise->resolve();
@@ -265,12 +327,17 @@ ExceptionOr<void> WebCodecsVideoDecoder::close()
     return closeDecoder(Exception { ExceptionCode::AbortError, "Close called"_s });
 }
 
-void WebCodecsVideoDecoder::isConfigSupported(ScriptExecutionContext& context, WebCodecsVideoDecoderConfig&& config, Ref<DeferredPromise>&& promise)
+void WebCodecsVideoDecoder::isConfigSupported(ScriptExecutionContext& context, WebCodecsVideoDecoderConfig&& config, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (!isValidDecoderConfig(config)) {
         promise->reject(Exception { ExceptionCode::TypeError, "Config is not valid"_s });
         return;
     }
+
+    // https://w3c.github.io/webcodecs/#clone-configuration
+    if (config.description)
+        config.description = BufferSource { config.description->span() };
 
     if (!isSupportedDecoderCodec(config.codec, context.settingsValues())) {
         promise->template resolve<IDLDictionary<WebCodecsVideoDecoderSupport>>(WebCodecsVideoDecoderSupport { false, WTF::move(config) });
@@ -302,12 +369,13 @@ ExceptionOr<void> WebCodecsVideoDecoder::resetDecoder(const Exception& exception
         return Exception { ExceptionCode::InvalidStateError, "VideoDecoder is closed"_s };
 
     setState(WebCodecsCodecState::Unconfigured);
+    ++m_decoderCount;
     if (RefPtr internalDecoder = std::exchange(m_internalDecoder, { }))
         internalDecoder->reset();
     clearControlMessageQueueAndMaybeScheduleDequeueEvent();
 
     auto promises = std::exchange(m_pendingFlushPromises, { });
-    for (auto& promise : promises)
+    for (auto& promise : borrow(promises))
         promise->reject(exception);
 
     return { };

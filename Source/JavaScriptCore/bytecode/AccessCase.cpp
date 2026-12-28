@@ -140,6 +140,9 @@ Ref<AccessCase> AccessCase::create(VM& vm, JSCell* owner, AccessType type, Cache
     case IndexedDoubleStore:
     case IndexedContiguousStore:
     case IndexedArrayStorageStore:
+    case IndexedInt32Delete:
+    case IndexedDoubleDelete:
+    case IndexedContiguousDelete:
     case IndexedTypedArrayInt8Store:
     case IndexedTypedArrayUint8Store:
     case IndexedTypedArrayUint8ClampedStore:
@@ -224,31 +227,18 @@ RefPtr<AccessCase> AccessCase::createTransition(
     // Skip optimizing the case where we need a realloc, if we don't have
     // enough registers to make it happen.
     if (oldStructure->outOfLineCapacity() != newStructure->outOfLineCapacity()) {
-        // In 64 bits jsc uses 1 register for value, and it uses 2 registers in 32 bits
-        size_t requiredRegisters = 1; // propertyCache.valueRegs()
-#if USE(JSVALUE32_64)
-        ++requiredRegisters;
-#endif
+        // 1 register for value.
+        size_t requiredRegisters = 1; // propertyCache.valueGPR()
 
-        // 1 register for the property in 64 bits
+        // 1 register for the property.
         ++requiredRegisters;
-#if USE(JSVALUE32_64)
-        // In 32 bits, jsc uses may use one extra register, if it is not a Cell
-        if (propertyCache.propertyRegs().tagGPR() != InvalidGPRReg)
-            ++requiredRegisters;
-#endif
 
-        // 1 register for the base in 64 bits
+        // 1 register for the base.
         ++requiredRegisters;
-#if USE(JSVALUE32_64)
-        // In 32 bits, jsc uses may use one extra register, if it is not a Cell
-        if (propertyCache.baseRegs().tagGPR() != InvalidGPRReg)
-            ++requiredRegisters;
-#endif
 
-        if (propertyCache.m_propertyCacheGPR != InvalidGPRReg)
+        if (propertyCache.propertyCacheGPR() != InvalidGPRReg)
             ++requiredRegisters;
-        if (propertyCache.m_arrayProfileGPR != InvalidGPRReg)
+        if (propertyCache.arrayProfileGPR() != InvalidGPRReg)
             ++requiredRegisters;
 
         // One extra register for scratchGPR
@@ -259,7 +249,7 @@ RefPtr<AccessCase> AccessCase::createTransition(
             return nullptr;
 
         // If we are (re)allocating inline, jsc needs two extra scratchGPRs
-        if (!oldStructure->couldHaveIndexingHeader() && GPRInfo::numberOfRegisters < (requiredRegisters + 2))
+        if (oldStructure->canAllocatePropertyStorageInJIT() && GPRInfo::numberOfRegisters < (requiredRegisters + 2))
             return nullptr;
     }
 
@@ -320,23 +310,23 @@ RefPtr<AccessCase> AccessCase::fromPropertyInlineCache(
     switch (propertyCache.cacheType()) {
     case CacheType::GetByIdSelf:
         RELEASE_ASSERT(hasConstantIdentifier(propertyCache.accessType));
-        return ProxyableAccessCase::create(vm, owner, Load, identifier, propertyCache.byIdSelfOffset, propertyCache.inlineAccessBaseStructure());
+        return ProxyableAccessCase::create(vm, owner, Load, identifier, propertyCache.byIdSelfOffset(), propertyCache.inlineAccessBaseStructure());
 
     case CacheType::PutByIdReplace:
         RELEASE_ASSERT(hasConstantIdentifier(propertyCache.accessType));
-        return AccessCase::createReplace(vm, owner, identifier, propertyCache.byIdSelfOffset, propertyCache.inlineAccessBaseStructure(), false);
+        return AccessCase::createReplace(vm, owner, identifier, propertyCache.byIdSelfOffset(), propertyCache.inlineAccessBaseStructure(), false);
 
     case CacheType::InByIdSelf:
         RELEASE_ASSERT(hasConstantIdentifier(propertyCache.accessType));
-        return AccessCase::create(vm, owner, InHit, identifier, propertyCache.byIdSelfOffset, propertyCache.inlineAccessBaseStructure());
+        return AccessCase::create(vm, owner, InHit, identifier, propertyCache.byIdSelfOffset(), propertyCache.inlineAccessBaseStructure());
 
     case CacheType::ArrayLength:
         RELEASE_ASSERT(hasConstantIdentifier(propertyCache.accessType));
-        return AccessCase::create(vm, owner, AccessCase::ArrayLength, CacheableIdentifier::createFromImmortalIdentifier(vm.propertyNames->length.impl()));
+        return AccessCase::create(vm, owner, AccessCase::ArrayLength, CacheableIdentifier::createFromImmortalIdentifier(Identifiers::lengthAtom().impl()));
 
     case CacheType::StringLength:
         RELEASE_ASSERT(hasConstantIdentifier(propertyCache.accessType));
-        return AccessCase::create(vm, owner, AccessCase::StringLength, CacheableIdentifier::createFromImmortalIdentifier(vm.propertyNames->length.impl()));
+        return AccessCase::create(vm, owner, AccessCase::StringLength, CacheableIdentifier::createFromImmortalIdentifier(Identifiers::lengthAtom().impl()));
 
     default:
         return nullptr;
@@ -431,6 +421,9 @@ bool AccessCase::guardedByStructureCheckSkippingConstantIdentifierCheck() const
     case IndexedDoubleStore:
     case IndexedContiguousStore:
     case IndexedArrayStorageStore:
+    case IndexedInt32Delete:
+    case IndexedDoubleDelete:
+    case IndexedContiguousDelete:
     case IndexedTypedArrayInt8Store:
     case IndexedTypedArrayUint8Store:
     case IndexedTypedArrayUint8ClampedStore:
@@ -617,6 +610,9 @@ bool AccessCase::requiresIdentifierNameMatch() const
     case IndexedDoubleStore:
     case IndexedContiguousStore:
     case IndexedArrayStorageStore:
+    case IndexedInt32Delete:
+    case IndexedDoubleDelete:
+    case IndexedContiguousDelete:
     case IndexedTypedArrayInt8Store:
     case IndexedTypedArrayUint8Store:
     case IndexedTypedArrayUint8ClampedStore:
@@ -765,6 +761,9 @@ bool AccessCase::requiresInt32PropertyCheck() const
     case IndexedDoubleStore:
     case IndexedContiguousStore:
     case IndexedArrayStorageStore:
+    case IndexedInt32Delete:
+    case IndexedDoubleDelete:
+    case IndexedContiguousDelete:
     case IndexedTypedArrayInt8Store:
     case IndexedTypedArrayUint8Store:
     case IndexedTypedArrayUint8ClampedStore:
@@ -819,7 +818,7 @@ bool AccessCase::requiresInt32PropertyCheck() const
 }
 
 template<typename Functor>
-void AccessCase::forEachDependentCell(VM&, const Functor& functor) const
+void AccessCase::forEachDependentCell(VM&, NOESCAPE const Functor& functor) const
 {
     m_conditionSet.forEachDependentCell(functor);
     if (m_structureID)
@@ -940,6 +939,9 @@ void AccessCase::forEachDependentCell(VM&, const Functor& functor) const
     case IndexedDoubleStore:
     case IndexedContiguousStore:
     case IndexedArrayStorageStore:
+    case IndexedInt32Delete:
+    case IndexedDoubleDelete:
+    case IndexedContiguousDelete:
     case IndexedTypedArrayInt8Store:
     case IndexedTypedArrayUint8Store:
     case IndexedTypedArrayUint8ClampedStore:
@@ -1004,7 +1006,7 @@ bool AccessCase::doesCalls(VM&) const
     case IndexedNullKeyTransition:
     case IndexedTrueKeyTransition:
     case IndexedFalseKeyTransition:
-        doesCalls = newStructure()->outOfLineCapacity() != structure()->outOfLineCapacity() && structure()->couldHaveIndexingHeader();
+        doesCalls = newStructure()->outOfLineCapacity() != structure()->outOfLineCapacity() && !structure()->canAllocatePropertyStorageInJIT();
         break;
     case Getter:
     case Setter:
@@ -1092,6 +1094,9 @@ bool AccessCase::doesCalls(VM&) const
     case IndexedDoubleStore:
     case IndexedContiguousStore:
     case IndexedArrayStorageStore:
+    case IndexedInt32Delete:
+    case IndexedDoubleDelete:
+    case IndexedContiguousDelete:
     case IndexedTypedArrayInt8Store:
     case IndexedTypedArrayUint8Store:
     case IndexedTypedArrayUint8ClampedStore:
@@ -1244,6 +1249,9 @@ bool AccessCase::canReplace(const AccessCase& other) const
     case IndexedDoubleStore:
     case IndexedContiguousStore:
     case IndexedArrayStorageStore:
+    case IndexedInt32Delete:
+    case IndexedDoubleDelete:
+    case IndexedContiguousDelete:
     case IndexedTypedArrayInt8Store:
     case IndexedTypedArrayUint8Store:
     case IndexedTypedArrayUint8ClampedStore:
@@ -1412,7 +1420,7 @@ void AccessCase::dump(PrintStream& out) const
     out.print("}"_s);
 }
 
-bool AccessCase::visitWeak(VM& vm) const
+bool AccessCase::isStillLive(VM& vm) const
 {
     bool isValid = true;
     forEachDependentCell(vm, [&](JSCell* cell) {
@@ -1469,7 +1477,7 @@ void AccessCase::visitAggregateImpl(Visitor& visitor) const
 DEFINE_VISIT_AGGREGATE_WITH_MODIFIER(AccessCase, const);
 
 template<typename Func>
-inline void AccessCase::runWithDowncast(const Func& func)
+inline void AccessCase::runWithDowncast(NOESCAPE const Func& func)
 {
     switch (m_type) {
     case LoadMegamorphic:
@@ -1525,6 +1533,9 @@ inline void AccessCase::runWithDowncast(const Func& func)
     case IndexedDoubleStore:
     case IndexedContiguousStore:
     case IndexedArrayStorageStore:
+    case IndexedInt32Delete:
+    case IndexedDoubleDelete:
+    case IndexedContiguousDelete:
     case IndexedTypedArrayInt8Store:
     case IndexedTypedArrayUint8Store:
     case IndexedTypedArrayUint8ClampedStore:
@@ -1729,6 +1740,9 @@ bool AccessCase::canBeShared(const AccessCase& lhs, const AccessCase& rhs)
     case IndexedDoubleStore:
     case IndexedContiguousStore:
     case IndexedArrayStorageStore:
+    case IndexedInt32Delete:
+    case IndexedDoubleDelete:
+    case IndexedContiguousDelete:
     case IndexedTypedArrayInt8Store:
     case IndexedTypedArrayUint8Store:
     case IndexedTypedArrayUint8ClampedStore:

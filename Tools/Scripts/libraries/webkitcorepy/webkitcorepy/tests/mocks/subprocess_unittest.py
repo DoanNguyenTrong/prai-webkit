@@ -20,10 +20,13 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import ntpath
+import os
 import subprocess
 import unittest
 
 from pathlib import Path
+from unittest.mock import patch
 from webkitcorepy import BytesIO, OutputCapture, mocks, run
 
 
@@ -131,6 +134,40 @@ class MockSubprocess(unittest.TestCase):
             self.assertEqual(run(['command']).returncode, 1)
             self.assertEqual(run(['command'], input='stdin').returncode, 0)
             self.assertEqual(run(['command'], stdin=BytesIO(b'stdin')).returncode, 0)
+
+    def test_unexpected_keyword_argument(self):
+        with self.assertRaises(TypeError) as context:
+            mocks.Subprocess.Route('ls', unexpected=True)
+        self.assertEqual(str(context.exception), '__init__() got an unexpected keyword argument unexpected')
+
+        route = mocks.Subprocess.Route('ls')
+        with self.assertRaises(TypeError) as context:
+            route.matches('ls', unexpected=True)
+        self.assertEqual(str(context.exception), 'matches() got an unexpected keyword argument unexpected')
+
+        with self.assertRaises(TypeError) as context:
+            mocks.Subprocess(route, unexpected=True)
+        self.assertEqual(str(context.exception), '__init__() got an unexpected keyword argument unexpected')
+
+    def test_basename_route_matching(self):
+        route_path = os.path.join(os.sep, 'usr', 'bin', 'example-tool')
+        with OutputCapture(), mocks.Subprocess(
+            mocks.Subprocess.Route(route_path, 'arg', completion=mocks.ProcessCompletion(returncode=0)),
+        ):
+            self.assertEqual(run([route_path, 'arg']).returncode, 0)
+            self.assertEqual(run(['example-tool', 'arg']).returncode, 0)
+
+    def test_windows_path_basename_and_invalid_regex_route(self):
+        with patch('os.path.basename', ntpath.basename), OutputCapture(), mocks.Subprocess(
+            mocks.Subprocess.Route(r'C:\usr\bin\svn', r'C:\Users\test', completion=mocks.ProcessCompletion(returncode=0)),
+            mocks.Subprocess.Route(r'C:\usr\bin\svn', '[unclosed', completion=mocks.ProcessCompletion(returncode=2)),
+            mocks.Subprocess.Route(r'C:\usr\bin\svn', 'info', completion=mocks.ProcessCompletion(returncode=3)),
+        ):
+            self.assertEqual(run(['svn', r'C:\Users\test']).returncode, 0)
+            self.assertEqual(run(['svn', '[unclosed']).returncode, 2)
+            self.assertEqual(run(['svn', 'info']).returncode, 3)
+            with self.assertRaises(AssertionError):
+                run(['svn', 'status'])
 
 
 class MockCheckOutput(unittest.TestCase):

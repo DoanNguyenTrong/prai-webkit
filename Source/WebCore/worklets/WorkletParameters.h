@@ -26,8 +26,12 @@
 #pragma once
 
 #include "AdvancedPrivacyProtections.h"
+#include "CanBeCrossOriginIsolated.h"
 #include "ContentSecurityPolicyResponseHeaders.h"
+#include "NetworkLoadPolicy.h"
+#include "ScriptExecutionContextIdentifier.h"
 #include "Settings.h"
+#include "TransferredMessagePort.h"
 #include <JavaScriptCore/RuntimeFlags.h>
 #include <pal/SessionID.h>
 #include <wtf/URL.h>
@@ -38,6 +42,7 @@ struct WorkletParameters {
     URL windowURL;
     JSC::RuntimeFlags jsRuntimeFlags;
     float sampleRate;
+    size_t currentFrame;
     String identifier;
     PAL::SessionID sessionID;
     SettingsValues settingsValues;
@@ -46,10 +51,13 @@ struct WorkletParameters {
     OptionSet<AdvancedPrivacyProtections> advancedPrivacyProtections;
     std::optional<uint64_t> noiseInjectionHashSalt;
     String agentClusterID;
+    CanBeCrossOriginIsolated canBeCrossOriginIsolated { CanBeCrossOriginIsolated::No };
     ContentSecurityPolicyResponseHeaders contentSecurityPolicyResponseHeaders;
-
-    WorkletParameters isolatedCopy() const & { return { windowURL.isolatedCopy(), jsRuntimeFlags, sampleRate, identifier.isolatedCopy(), sessionID, settingsValues.isolatedCopy(), referrerPolicy, isAudioContextRealTime, advancedPrivacyProtections, noiseInjectionHashSalt, agentClusterID.isolatedCopy(), contentSecurityPolicyResponseHeaders.isolatedCopy() }; }
-    WorkletParameters isolatedCopy() && { return { WTF::move(windowURL).isolatedCopy(), jsRuntimeFlags, sampleRate, WTF::move(identifier).isolatedCopy(), sessionID, WTF::move(settingsValues).isolatedCopy(), referrerPolicy, isAudioContextRealTime, advancedPrivacyProtections, WTF::move(noiseInjectionHashSalt), WTF::move(agentClusterID).isolatedCopy(), WTF::move(contentSecurityPolicyResponseHeaders).isolatedCopy() }; }
+    NetworkLoadPolicy networkLoadPolicy;
+    TransferredMessagePort globalScopePort;
+    ScriptExecutionContextIdentifier documentIdentifier;
 };
 
 } // namespace WebCore
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::WorkletParameters> = true;

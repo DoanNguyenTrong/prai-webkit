@@ -37,8 +37,8 @@ layer at (0,0) size 785x959
                 text run at (2,21) width 175: "second half of the test page."
           RenderTableRow {TR} at (0,51) size 767x52
             RenderTableCell {TD} at (5,65) size 194x24 [border: (2px solid #008000) (1px inset #000000)] [r=1 c=0 rs=1 cs=1]
-              RenderText {#text} at (2,18) size 53x17
-                text run at (2,4) width 53: "Cell one"
+              RenderText {#text} at (2,17) size 53x19
+                text run at (2,3) width 53: "Cell one"
             RenderTableCell {TD} at (203,51) size 560x52 [border: (2px solid #008000) (1px inset #000000)] [r=1 c=1 rs=1 cs=1]
               RenderBlock (anonymous) at (2,3) size 555x18
                 RenderText {#text} at (0,0) size 54x18
@@ -51,29 +51,41 @@ layer at (0,0) size 785x959
                         text run at (2,3) width 151: "Nested single-cell table!"
       RenderBlock {UL} at (0,382) size 769x117
         RenderListItem {LI} at (40,0) size 729x75 [border: (3px solid #000000) none]
+          RenderBlock (generated) at (-17,3) size 7x18
+            RenderText at (0,0) size 7x18
+              text run at (0,0) width 7: "\x{2022}"
           RenderBlock (anonymous) at (0,3) size 729x18
-            RenderListMarker at (-17,0) size 7x18: bullet
             RenderText {#text} at (0,0) size 118x18
               text run at (0,0) width 118: "This is a list item..."
           RenderBlock {UL} at (0,21) size 729x54
             RenderListItem {LI} at (40,0) size 689x18
-              RenderListMarker at (-17,0) size 7x18: white bullet
+              RenderBlock (generated) at (-17,0) size 7x18
+                RenderText at (0,0) size 7x18
+                  text run at (0,0) width 7: "\x{25E6}"
               RenderText {#text} at (0,0) size 73x18
                 text run at (0,0) width 73: "...and this..."
             RenderListItem {LI} at (40,18) size 689x18
-              RenderListMarker at (-17,0) size 7x18: white bullet
+              RenderBlock (generated) at (-17,0) size 7x18
+                RenderText at (0,0) size 7x18
+                  text run at (0,0) width 7: "\x{25E6}"
               RenderText {#text} at (0,0) size 115x18
                 text run at (0,0) width 115: "...is a second list..."
             RenderListItem {LI} at (40,36) size 689x18
-              RenderListMarker at (-17,0) size 7x18: white bullet
+              RenderBlock (generated) at (-17,0) size 7x18
+                RenderText at (0,0) size 7x18
+                  text run at (0,0) width 7: "\x{25E6}"
               RenderText {#text} at (0,0) size 176x18
                 text run at (0,0) width 176: "...nested within the list item."
         RenderListItem {LI} at (40,75) size 729x21 [border: (3px solid #000000) none]
-          RenderListMarker at (-17,3) size 7x18: bullet
+          RenderBlock (generated) at (-17,3) size 7x18
+            RenderText at (0,0) size 7x18
+              text run at (0,0) width 7: "\x{2022}"
           RenderText {#text} at (0,3) size 158x18
             text run at (0,3) width 158: "This is a second list item."
         RenderListItem {LI} at (40,96) size 729x21 [border: (3px solid #000000) none]
-          RenderListMarker at (-17,3) size 7x18: bullet
+          RenderBlock (generated) at (-17,3) size 7x18
+            RenderText at (0,0) size 7x18
+              text run at (0,0) width 7: "\x{2022}"
           RenderText {#text} at (0,3) size 480x18
             text run at (0,3) width 480: "Each list item in this list should have a medium-width black border at its top."
       RenderTable {TABLE} at (0,515) size 769x428 [border: (1px outset #000000)]
@@ -109,8 +121,8 @@ layer at (0,0) size 785x959
                         text run at (2,21) width 198: "the second half of the test page."
                   RenderTableRow {TR} at (0,51) size 745x52
                     RenderTableCell {TD} at (5,65) size 188x24 [border: (2px solid #008000) (1px inset #000000)] [r=1 c=0 rs=1 cs=1]
-                      RenderText {#text} at (2,18) size 53x17
-                        text run at (2,4) width 53: "Cell one"
+                      RenderText {#text} at (2,17) size 53x19
+                        text run at (2,3) width 53: "Cell one"
                     RenderTableCell {TD} at (197,51) size 544x52 [border: (2px solid #008000) (1px inset #000000)] [r=1 c=1 rs=1 cs=1]
                       RenderBlock (anonymous) at (2,3) size 539x18
                         RenderText {#text} at (0,0) size 54x18
@@ -123,29 +135,41 @@ layer at (0,0) size 785x959
                                 text run at (2,3) width 151: "Nested single-cell table!"
               RenderBlock {UL} at (4,262) size 747x117
                 RenderListItem {LI} at (40,0) size 707x75 [border: (3px solid #000000) none]
+                  RenderBlock (generated) at (-17,3) size 7x18
+                    RenderText at (0,0) size 7x18
+                      text run at (0,0) width 7: "\x{2022}"
                   RenderBlock (anonymous) at (0,3) size 707x18
-                    RenderListMarker at (-17,0) size 7x18: bullet
                     RenderText {#text} at (0,0) size 118x18
                       text run at (0,0) width 118: "This is a list item..."
                   RenderBlock {UL} at (0,21) size 707x54
                     RenderListItem {LI} at (40,0) size 667x18
-                      RenderListMarker at (-17,0) size 7x18: white bullet
+                      RenderBlock (generated) at (-17,0) size 7x18
+                        RenderText at (0,0) size 7x18
+                          text run at (0,0) width 7: "\x{25E6}"
                       RenderText {#text} at (0,0) size 73x18
                         text run at (0,0) width 73: "...and this..."
                     RenderListItem {LI} at (40,18) size 667x18
-                      RenderListMarker at (-17,0) size 7x18: white bullet
+                      RenderBlock (generated) at (-17,0) size 7x18
+                        RenderText at (0,0) size 7x18
+                          text run at (0,0) width 7: "\x{25E6}"
                       RenderText {#text} at (0,0) size 115x18
                         text run at (0,0) width 115: "...is a second list..."
                     RenderListItem {LI} at (40,36) size 667x18
-                      RenderListMarker at (-17,0) size 7x18: white bullet
+                      RenderBlock (generated) at (-17,0) size 7x18
+                        RenderText at (0,0) size 7x18
+                          text run at (0,0) width 7: "\x{25E6}"
                       RenderText {#text} at (0,0) size 176x18
                         text run at (0,0) width 176: "...nested within the list item."
                 RenderListItem {LI} at (40,75) size 707x21 [border: (3px solid #000000) none]
-                  RenderListMarker at (-17,3) size 7x18: bullet
+                  RenderBlock (generated) at (-17,3) size 7x18
+                    RenderText at (0,0) size 7x18
+                      text run at (0,0) width 7: "\x{2022}"
                   RenderText {#text} at (0,3) size 158x18
                     text run at (0,3) width 158: "This is a second list item."
                 RenderListItem {LI} at (40,96) size 707x21 [border: (3px solid #000000) none]
-                  RenderListMarker at (-17,3) size 7x18: bullet
+                  RenderBlock (generated) at (-17,3) size 7x18
+                    RenderText at (0,0) size 7x18
+                      text run at (0,0) width 7: "\x{2022}"
                   RenderText {#text} at (0,3) size 480x18
                     text run at (0,3) width 480: "Each list item in this list should have a medium-width black border at its top."
 layer at (8,115) size 769x2 clip at (0,0) size 0x0

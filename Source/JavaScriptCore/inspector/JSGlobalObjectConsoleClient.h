@@ -26,7 +26,10 @@
 #pragma once
 
 #include "ConsoleClient.h"
+#include "InspectorConsoleAgent.h"
+#include "InspectorDebuggerAgent.h"
 #include "InspectorHeapAgent.h"
+#include "InspectorScriptProfilerAgent.h"
 #include <wtf/CheckedPtr.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/Vector.h>
@@ -47,8 +50,8 @@ public:
     explicit JSGlobalObjectConsoleClient(InspectorConsoleAgent*);
     ~JSGlobalObjectConsoleClient() final { }
 
-    static bool NODELETE logToSystemConsole();
-    static void NODELETE setLogToSystemConsole(bool);
+    NODELETE static bool logToSystemConsole();
+    NODELETE static void setLogToSystemConsole(bool);
 
     void setDebuggerAgent(InspectorDebuggerAgent* agent) { m_debuggerAgent = agent; }
     void setPersistentScriptProfilerAgent(InspectorScriptProfilerAgent* agent) { m_scriptProfilerAgent = agent; }
@@ -56,30 +59,30 @@ public:
 
 private:
     void messageWithTypeAndLevel(MessageType, MessageLevel, JSC::JSGlobalObject*, Ref<ScriptArguments>&&) final;
-    void count(JSC::JSGlobalObject*, const String& label) final;
-    void countReset(JSC::JSGlobalObject*, const String& label) final;
-    void profile(JSC::JSGlobalObject*, const String& title) final;
-    void profileEnd(JSC::JSGlobalObject*, const String& title) final;
-    void takeHeapSnapshot(JSC::JSGlobalObject*, const String& title) final;
-    void time(JSC::JSGlobalObject*, const String& label) final;
-    void timeLog(JSC::JSGlobalObject*, const String& label, Ref<ScriptArguments>&&) final;
-    void timeEnd(JSC::JSGlobalObject*, const String& label) final;
+    void count(JSC::JSGlobalObject*, StringImpl* label) final;
+    void countReset(JSC::JSGlobalObject*, StringImpl* label) final;
+    void profile(JSC::JSGlobalObject*, StringImpl* title) final;
+    void profileEnd(JSC::JSGlobalObject*, StringImpl* title) final;
+    void takeHeapSnapshot(JSC::JSGlobalObject*, StringImpl* title) final;
+    void time(JSC::JSGlobalObject*, StringImpl* label) final;
+    void timeLog(JSC::JSGlobalObject*, StringImpl* label, Ref<ScriptArguments>&&) final;
+    void timeEnd(JSC::JSGlobalObject*, StringImpl* label) final;
     void timeStamp(JSC::JSGlobalObject*, Ref<ScriptArguments>&&) final;
     void record(JSC::JSGlobalObject*, Ref<ScriptArguments>&&) final;
     void recordEnd(JSC::JSGlobalObject*, Ref<ScriptArguments>&&) final;
     void screenshot(JSC::JSGlobalObject*, Ref<ScriptArguments>&&) final;
 
-    void warnUnimplemented(const String& method);
+    void warnUnimplemented(ASCIILiteral method);
     void internalAddMessage(MessageType, MessageLevel, JSC::JSGlobalObject*, Ref<ScriptArguments>&&);
 
     void startConsoleProfile();
     void stopConsoleProfile();
 
-    InspectorConsoleAgent* m_consoleAgent;
-    InspectorDebuggerAgent* m_debuggerAgent { nullptr };
+    const CheckedPtr<InspectorConsoleAgent> m_consoleAgent;
+    CheckedPtr<InspectorDebuggerAgent> m_debuggerAgent;
     CheckedPtr<InspectorHeapAgent> m_heapAgent;
-    InspectorScriptProfilerAgent* m_scriptProfilerAgent { nullptr };
-    Vector<String> m_profiles;
+    CheckedPtr<InspectorScriptProfilerAgent> m_scriptProfilerAgent;
+    Vector<RefPtr<StringImpl>> m_profiles;
     bool m_profileRestoreBreakpointActiveValue { false };
 };
 

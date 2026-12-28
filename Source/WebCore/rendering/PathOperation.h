@@ -89,7 +89,7 @@ protected:
 class ReferencePathOperation final : public PathOperation {
 public:
     static Ref<ReferencePathOperation> create(const Style::URL&, const AtomString& fragment, const RefPtr<SVGElement>);
-    WEBCORE_EXPORT static Ref<ReferencePathOperation> create(std::optional<Path>&&);
+    NODELETE WEBCORE_EXPORT static Ref<ReferencePathOperation> create(std::optional<Path>&&);
 
     Ref<PathOperation> clone() const final;
 
@@ -148,7 +148,7 @@ private:
 
 class BoxPathOperation final : public PathOperation {
 public:
-    WEBCORE_EXPORT static Ref<BoxPathOperation> create(CSSBoxType);
+    NODELETE WEBCORE_EXPORT static Ref<BoxPathOperation> create(CSSBoxType);
 
     Ref<PathOperation> clone() const final;
 
@@ -175,8 +175,8 @@ private:
 
 class RayPathOperation final : public PathOperation {
 public:
-    WEBCORE_EXPORT static Ref<RayPathOperation> create(Style::RayFunction&&, CSSBoxType = CSSBoxType::BoxMissing);
-    WEBCORE_EXPORT static Ref<RayPathOperation> create(const Style::RayFunction&, CSSBoxType = CSSBoxType::BoxMissing);
+    NODELETE WEBCORE_EXPORT static Ref<RayPathOperation> create(Style::RayFunction&&, CSSBoxType = CSSBoxType::BoxMissing);
+    NODELETE WEBCORE_EXPORT static Ref<RayPathOperation> create(const Style::RayFunction&, CSSBoxType = CSSBoxType::BoxMissing);
 
     Ref<PathOperation> clone() const final;
 
@@ -185,8 +185,6 @@ public:
     WEBCORE_EXPORT bool canBlend(const PathOperation&) const final;
     RefPtr<PathOperation> blend(const PathOperation*, const BlendingContext&) const final;
 
-    double lengthForPath() const;
-    double lengthForContainPath(const FloatRect& elementRect, double computedPathLength) const;
     std::optional<Path> getPath(const TransformOperationData&, Style::ZoomFactor) const final;
 
     bool operator==(const RayPathOperation&) const;

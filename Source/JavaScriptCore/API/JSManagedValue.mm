@@ -42,7 +42,7 @@
 
 class JSManagedValueHandleOwner final : public JSC::WeakHandleOwner {
 public:
-    void finalize(JSC::Handle<JSC::Unknown>, void* context) final;
+    FinalizeResult finalize(JSC::Handle<JSC::Unknown>, void* context) final;
     bool isReachableFromOpaqueRoots(JSC::Handle<JSC::Unknown>, void* context, JSC::AbstractSlotVisitor&, ASCIILiteral*) final;
 };
 
@@ -110,20 +110,22 @@ static JSManagedValueHandleOwner& managedValueHandleOwner()
 
 - (void)dealloc
 {
-    JSVirtualMachine *virtualMachine = [[[self value] context] virtualMachine];
-    if (virtualMachine) {
-        auto copy = adoptNS([m_owners copy]);
-        for (id owner in [copy keyEnumerator]) {
-            size_t count = reinterpret_cast<size_t>(NSMapGet(m_owners.get(), (__bridge void*)owner));
-            while (count--)
-                [virtualMachine removeManagedReference:self withOwner:owner];
+    if (RefPtr lock = m_lock) {
+        // Clearing a Weak<> requires heap access. Holding the lock across the whole body nests the acquisitions in
+        // -value and -removeManagedReference:withOwner:, so the lock is released, and microtasks drained, only once.
+        WTF::Locker<JSC::JSLock> locker(lock.get());
+        JSVirtualMachine *virtualMachine = [[[self value] context] virtualMachine];
+        if (virtualMachine) {
+            RetainPtr<NSMapTable> copy = adoptNS([m_owners copy]);
+            for (id owner in [copy keyEnumerator]) {
+                size_t count = reinterpret_cast<size_t>(NSMapGet(m_owners.get(), (__bridge void*)owner));
+                while (count--)
+                    [virtualMachine removeManagedReference:self withOwner:owner];
+            }
         }
-    }
-
-    if (m_lock) {
-        WTF::Locker<JSC::JSLock> locker(m_lock.get());
         [self disconnectValue];
-    }
+    } else
+        [self disconnectValue];
     [super dealloc];
 }
 
@@ -153,8 +155,9 @@ static JSManagedValueHandleOwner& managedValueHandleOwner()
     if (!m_lock)
         return nil;
 
-    WTF::Locker<JSC::JSLock> locker(m_lock.get());
-    RefPtr<JSC::VM> vm = m_lock->vm();
+    RefPtr lock = m_lock;
+    WTF::Locker<JSC::JSLock> locker(lock.get());
+    RefPtr<JSC::VM> vm = lock->vm();
     if (!vm)
         return nil;
 
@@ -194,10 +197,11 @@ bool JSManagedValueHandleOwner::isReachableFromOpaqueRoots(JSC::Handle<JSC::Unkn
     return visitor.containsOpaqueRoot((__bridge void*)managedValue);
 }
 
-void JSManagedValueHandleOwner::finalize(JSC::Handle<JSC::Unknown>, void* context)
+JSC::WeakHandleOwner::FinalizeResult JSManagedValueHandleOwner::finalize(JSC::Handle<JSC::Unknown>, void* context)
 {
     JSManagedValue *managedValue = (__bridge JSManagedValue *)context;
     [managedValue disconnectValue];
+    return FinalizeResult::KeepImpl;
 }
 
 #endif // JSC_OBJC_API_ENABLED

@@ -24,19 +24,20 @@
 #include "config.h"
 #include "RenderTreeBuilderList.h"
 
-#include "LegacyInlineIterator.h"
-#include "LineInlineHeaders.h"
 #include "RenderBlockFlow.h"
 #include "RenderChildIterator.h"
-#include "RenderListMarker.h"
+#include "RenderElementInlines.h"
+#include "RenderListItem.h"
+#include "RenderListMarkerImage.h"
 #include "RenderMenuList.h"
-#include "RenderMultiColumnFlow.h"
+#include "RenderObjectDocument.h"
 #include "RenderObjectStyle.h"
 #include "RenderTable.h"
 #include "RenderText.h"
 #include "RenderTreeUpdaterGeneratedContent.h"
 #include "Settings.h"
 #include "StyleComputedStyle+GettersInlines.h"
+#include "StyleComputedStyle+SettersInlines.h"
 #include "StyleComputedStyle.h"
 #include "StyleContent.h"
 #include <wtf/TZoneMallocInlines.h>
@@ -45,97 +46,10 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderTreeBuilder::List);
 
-struct LineBoxParentSearchResult {
-    CheckedPtr<RenderBlock> parent;
-    CheckedPtr<RenderBlock> fallbackParent;
-    // FIXME: handle all block level children, not just replaced elements that got blockified.
-    bool failedDueToBlockification { false };
-};
-
-static LineBoxParentSearchResult findParentOfEmptyOrFirstLineBox(RenderBlock& blockContainer, const RenderListMarker& marker)
-{
-    auto inQuirksMode = blockContainer.document().inQuirksMode();
-    RenderBlock* fallbackParent = { };
-    bool failedDueToBlockification = false;
-
-    for (auto& child : childrenOfType<RenderObject>(blockContainer)) {
-        if (&child == &marker)
-            continue;
-
-        if (child.isInline()) {
-            // Continue searching past empty inlines (e.g., <a id="anchor"></a>) — the remaining checks below
-            // assume block-level children, and an inline falling through would falsely trigger failedDueToBlockification.
-            if (is<RenderInline>(child) && isEmptyInline(downcast<RenderInline>(child))) {
-                fallbackParent = &blockContainer;
-                continue;
-            }
-            if (is<RenderText>(child) && downcast<RenderText>(child).containsOnlyCollapsibleWhitespace())
-                continue;
-            return { &blockContainer, { }, false };
-        }
-
-        if (child.isFloating() || child.isOutOfFlowPositioned() || is<RenderMenuList>(child))
-            continue;
-
-        if (auto* renderBox = dynamicDowncast<RenderBox>(child); renderBox && renderBox->isWritingModeRoot())
-            break;
-
-        if (is<RenderListItem>(blockContainer) && inQuirksMode && child.node() && isHTMLListElement(*child.node()))
-            break;
-
-        if (!is<RenderBlock>(child) || is<RenderTable>(child) || child.style().display() == Style::DisplayType::BlockRuby) {
-            failedDueToBlockification = true;
-            break;
-        }
-
-        auto& blockChild = downcast<RenderBlock>(child);
-        auto nestedResult = findParentOfEmptyOrFirstLineBox(blockChild, marker);
-        if (nestedResult.parent) {
-            // Finding a line box parent is mutually exclusive with blockification failure.
-            ASSERT(!nestedResult.failedDueToBlockification);
-            return { nestedResult.parent, { }, false };
-        }
-
-        // Propagate the blockification failure bit from nested searches so that we know whether the search failed due to blockification or because there was no inline content.
-        failedDueToBlockification |= nestedResult.failedDueToBlockification;
-
-        if (!fallbackParent) {
-            if (nestedResult.fallbackParent)
-                fallbackParent = nestedResult.fallbackParent;
-            else if (auto* firstInFlowChild = blockChild.firstInFlowChild(); !firstInFlowChild || firstInFlowChild == &marker)
-                fallbackParent = &blockChild;
-        }
-    }
-
-    return { { }, fallbackParent, failedDueToBlockification };
-}
-
-struct MarkerParentSearchResult {
-    CheckedPtr<RenderBlock> parent;
-    bool shouldCollapseAnonymousBlockParent { false };
-};
-
-static MarkerParentSearchResult parentCandidateForMarker(RenderListItem& listItemRenderer, const RenderListMarker& marker)
-{
-    if (marker.isInside()) {
-        if (auto* firstChild = dynamicDowncast<RenderBlock>(listItemRenderer.firstChild())) {
-            if (!firstChild->isAnonymous())
-                return { &listItemRenderer, false };
-            // We may have created this anonymous block for the marker itself. Let's keep it in there.
-            if (firstChild->firstChild() == &marker && !marker.nextSibling())
-                return { firstChild, false };
-        }
-        auto result = findParentOfEmptyOrFirstLineBox(listItemRenderer, marker);
-        return { result.parent, false };
-    }
-    auto result = findParentOfEmptyOrFirstLineBox(listItemRenderer, marker);
-    return { result.parent ? result.parent : result.fallbackParent, result.failedDueToBlockification };
-}
-
-static RenderObject* firstNonMarkerChild(RenderBlock& parent)
+NODELETE static RenderObject* firstNonMarkerChild(RenderBlock& parent)
 {
     RenderObject* child = parent.firstChild();
-    while (is<RenderListMarker>(child))
+    while (child && child->isOutsideListMarker())
         child = child->nextSibling();
     return child;
 }
@@ -145,119 +59,205 @@ RenderTreeBuilder::List::List(RenderTreeBuilder& builder)
 {
 }
 
+// An inside marker among the list item's own inline content is not a box of its own: it is an anonymous inline box
+// holding the marker's content renderers, so that they are inline content of the list item's formatting context and are
+// laid out, reordered and painted with the rest of the line.
+NODELETE static void adjustStyleForInlineMarker(Style::ComputedStyle& markerStyle)
+{
+    markerStyle.setDisplay(Style::DisplayType::InlineFlow);
+}
+
+// css-lists-3 §3.3 generates the marker contents "exactly as for ::before". An outside marker is an anonymous
+// inline-block holding them, which the list item keeps out of its in-flow layout and places against its first
+// formatted line.
+static void adjustStyleForOutsideMarker(Style::ComputedStyle& markerStyle)
+{
+    markerStyle.setDisplay(Style::DisplayType::InlineFlowRoot);
+    // The marker hangs outside the list item's content box, so the content box's size does not constrain it.
+    if (markerStyle.writingMode().isHorizontal())
+        markerStyle.setWidth(Style::PreferredSize { CSS::Keyword::MaxContent { } });
+    else
+        markerStyle.setHeight(Style::PreferredSize { CSS::Keyword::MaxContent { } });
+}
+
 void RenderTreeBuilder::List::updateItemMarker(RenderListItem& listItemRenderer)
 {
-    auto& style = listItemRenderer.style();
+    CheckedRef style = listItemRenderer.style();
+
+    auto destroyExistingMarker = [&] {
+        if (listItemRenderer.outsideMarker()) {
+            // destroy() deletes the renderer, so it cannot be protected.
+            SUPPRESS_UNCHECKED_ARG m_builder.destroy(*listItemRenderer.outsideMarker());
+        } else if (listItemRenderer.markerRenderer()) {
+            // destroyAndCleanUpAnonymousWrappers() deletes the renderer, so it cannot be protected.
+            SUPPRESS_UNCHECKED_ARG m_builder.destroyAndCleanUpAnonymousWrappers(*listItemRenderer.markerRenderer(), nullptr);
+        }
+    };
 
     if (listItemRenderer.element() && listItemRenderer.element()->hasTagName(HTMLNames::fieldsetTag)) {
-        if (auto* marker = listItemRenderer.markerRenderer())
-            m_builder.destroy(*marker);
+        destroyExistingMarker();
+        return;
+    }
+
+    RefPtr styleImage = style->listStyleImage().tryStyleImage();
+    auto hasListStyle = !style->listStyleType().isNone() || (styleImage && !styleImage->errorOccurred());
+
+    // Without a ::marker style, and always for a ::before or ::after list item, computeMarkerStyle() builds one with
+    // 'content: normal', which shows nothing without a list style.
+    if (!hasListStyle && (is<PseudoElement>(listItemRenderer.element()) || !style->pseudoElementStyle({ PseudoElementType::Marker }))) {
+        destroyExistingMarker();
         return;
     }
 
     auto newStyle = listItemRenderer.computeMarkerStyle();
-    auto markerContentEnabled = listItemRenderer.document().settings().cssMarkerContentEnabled();
-    auto markerHasContent = markerContentEnabled && newStyle.content().isData();
+    auto markerContentEnabled = listItemRenderer.pageSettings().cssMarkerContentEnabled;
+    auto markerUsesContentProperty = listMarkerUsesContentProperty(newStyle, listItemRenderer.pageSettings());
 
     // css-content-3: `content: none` on the ::marker suppresses the marker box entirely, regardless
     // of list-style-type/image. Otherwise (css-lists-3 §3.3) a non-normal `content` generates the
     // marker box even without a list-style-image/type; only suppress when there is nothing to show.
     // (Gated on the CSSMarkerContent feature; when disabled, `content` on ::marker is ignored.)
-    RefPtr styleImage = style.listStyleImage().tryStyleImage();
-    auto hasListStyle = !style.listStyleType().isNone() || (styleImage && !styleImage->errorOccurred());
-    if ((markerContentEnabled && newStyle.content().isNone()) || (!markerHasContent && !hasListStyle)) {
-        if (auto* marker = listItemRenderer.markerRenderer())
-            m_builder.destroy(*marker);
+    if ((markerContentEnabled && newStyle->content().isNone()) || (!markerUsesContentProperty && !hasListStyle)) {
+        destroyExistingMarker();
         return;
     }
 
-    if (auto* markerRenderer = listItemRenderer.markerRenderer()) {
-        auto contentChanged = markerRenderer->style().content() != newStyle.content();
-        // Tear down any existing generated content while the current style still permits children:
-        // setStyle below may flip canHaveChildren() to false (content: normal/none), and destroying
-        // the container afterwards would trip the detach assertion.
-        if (contentChanged) {
-            if (auto* existingContainer = markerRenderer->contentContainer())
-                m_builder.destroy(*existingContainer);
+    // A list-style-position change moves the marker between two structurally different placements: an outside marker is
+    // excluded and attaches directly to the list item, while an inside one is ordinary inline content that needs an
+    // anonymous block when the list item's other children are block level. Only attach() makes that call, and it is not
+    // consulted when the marker's parent happens to be unchanged, so rebuild rather than patch the placement in place.
+    auto shouldBuildInlineMarker = newStyle->listStylePosition() == ListStylePosition::Inside;
+
+    if (WeakPtr inlineMarker = listItemRenderer.markerRenderer(); inlineMarker && !listItemRenderer.outsideMarker()) {
+        auto contentChanged = inlineMarker->style().content() != newStyle->content() || inlineMarker->style().listStyleImage() != newStyle->listStyleImage();
+        if (shouldBuildInlineMarker && !contentChanged) {
+            CheckedRef inlineMarkerRenderer = *inlineMarker;
+            adjustStyleForInlineMarker(newStyle);
+            inlineMarkerRenderer->setStyle(WTF::move(newStyle));
+            RenderTreeUpdater::GeneratedContent::updateStyleForContentRenderers(inlineMarkerRenderer, protect(inlineMarkerRenderer->style()));
+            m_builder.addListItemNeedingMarkerUpdate(listItemRenderer);
+            return;
         }
+        // The renderer is destroyed by this call, so it cannot be protected.
+        SUPPRESS_UNCHECKED_ARG m_builder.destroyAndCleanUpAnonymousWrappers(*inlineMarker, nullptr);
+    }
+
+    if (CheckedPtr markerRenderer = listItemRenderer.outsideMarker(); markerRenderer && markerRenderer->style().listStylePosition() != newStyle->listStylePosition()) {
+        markerRenderer = nullptr;
+        // destroyAndCleanUpAnonymousWrappers() deletes the renderer, so it cannot be protected.
+        SUPPRESS_UNCHECKED_ARG m_builder.destroyAndCleanUpAnonymousWrappers(*listItemRenderer.outsideMarker(), nullptr);
+    }
+
+    if (CheckedPtr markerRenderer = listItemRenderer.outsideMarker()) {
+        auto contentChanged = markerRenderer->style().content() != newStyle->content() || markerRenderer->style().unicodeBidi() != newStyle->unicodeBidi()
+            || markerRenderer->style().listStyleType() != newStyle->listStyleType() || markerRenderer->style().listStyleImage() != newStyle->listStyleImage();
+        adjustStyleForOutsideMarker(newStyle);
         markerRenderer->setStyle(WTF::move(newStyle));
+        // list-style-type, the counter style it resolves to and the writing mode all decide the marker's text.
+        m_builder.addListItemNeedingMarkerUpdate(listItemRenderer);
+
         if (contentChanged) {
-            if (markerHasContent)
-                buildMarkerContentRenderers(*markerRenderer);
-        } else if (auto* container = markerRenderer->contentContainer()) {
-            // Content unchanged but other style changed: refresh the generated image/quote children
-            // (RenderText/RenderCounter are handled by propagateStyleToAnonymousChildren on setStyle).
-            RenderTreeUpdater::GeneratedContent::updateStyleForContentRenderers(*container, markerRenderer->style());
-        }
-        auto* currentParent = markerRenderer->parent();
-        if (!currentParent) {
-            ASSERT_NOT_REACHED();
-            return;
-        }
-
-        auto searchResult = parentCandidateForMarker(listItemRenderer, *markerRenderer);
-        if (!searchResult.parent) {
-            if (currentParent->isAnonymousBlock()) {
-                // For outside markers, if the search failed because a flex/grid container blockified a replaced
-                // child (e.g., <img>), we should collapse the anonymous block's height so it doesn't inflate the list item.
-                markerRenderer->setShouldCollapseAnonymousBlockParent(searchResult.shouldCollapseAnonymousBlockParent);
-                // If the marker is currently contained inside an anonymous box, we are the only item in that anonymous box
-                // since no line box parent was found. It's ok to just leave the marker where it is in this case.
-                return;
+            while (markerRenderer->firstChild()) {
+                // destroy() deletes the renderer, so it cannot be protected.
+                SUPPRESS_UNCHECKED_ARG m_builder.destroy(*markerRenderer->firstChild());
             }
-            searchResult.parent = &listItemRenderer;
-            if (auto* multiColumnFlow = listItemRenderer.multiColumnFlow())
-                searchResult.parent = multiColumnFlow;
+            buildMarkerContentRenderers(*markerRenderer);
+        } else {
+            // Content unchanged but other style changed: refresh the generated image/quote children.
+            RenderTreeUpdater::GeneratedContent::updateStyleForContentRenderers(*markerRenderer, protect(markerRenderer->style()));
         }
-
-        if (searchResult.parent == currentParent)
-            return;
-
-        m_builder.attach(*searchResult.parent, m_builder.detach(*currentParent, *markerRenderer, WillBeDestroyed::No, RenderTreeBuilder::CanCollapseAnonymousBlock::No), firstNonMarkerChild(*searchResult.parent));
-
-        // If current parent is an anonymous block that has lost all its children, destroy it.
-        if (currentParent->isAnonymousBlock() && !currentParent->firstChild()) {
-            // Clear the CheckedPtr first because m_builder.destroy may delete the block that searchResult.parent points to.
-            searchResult.parent = nullptr;
-            m_builder.destroy(*currentParent);
-        }
+        // The outside marker never leaves the list item it was attached to.
+        ASSERT(markerRenderer->parent() == &listItemRenderer);
         return;
     }
 
-    RenderPtr<RenderListMarker> newMarkerRenderer = WebCore::createRenderer<RenderListMarker>(listItemRenderer, WTF::move(newStyle));
-    newMarkerRenderer->initializeStyle();
-    listItemRenderer.setMarkerRenderer(*newMarkerRenderer);
-    auto searchResult = parentCandidateForMarker(listItemRenderer, *newMarkerRenderer);
-    auto shouldCollapseAnonymousBlockParent = !searchResult.parent && !newMarkerRenderer->isInside() && searchResult.shouldCollapseAnonymousBlockParent;
-    if (!searchResult.parent) {
-        searchResult.parent = &listItemRenderer;
-        if (auto* multiColumnFlow = listItemRenderer.multiColumnFlow())
-            searchResult.parent = multiColumnFlow;
+    if (shouldBuildInlineMarker) {
+        buildInlineMarker(listItemRenderer, WTF::move(newStyle));
+        return;
     }
-    m_builder.attach(*searchResult.parent, WTF::move(newMarkerRenderer), firstNonMarkerChild(*searchResult.parent));
-    // For outside markers, if the search failed because a flex/grid container blockified a replaced
-    // child (e.g., <img>), we should collapse the anonymous block's height so it doesn't inflate the list item.
-    listItemRenderer.markerRenderer()->setShouldCollapseAnonymousBlockParent(shouldCollapseAnonymousBlockParent);
 
-    if (markerHasContent)
-        buildMarkerContentRenderers(*listItemRenderer.markerRenderer());
+    adjustStyleForOutsideMarker(newStyle);
+    auto newMarkerRenderer = WebCore::createRenderer<RenderBlockFlow>(RenderObject::Type::BlockFlow, protect(listItemRenderer.document()), WTF::move(newStyle));
+    newMarkerRenderer->initializeStyle();
+    m_builder.addListItemNeedingMarkerUpdate(listItemRenderer);
+    listItemRenderer.setMarkerRenderer(*newMarkerRenderer);
+    // The outside marker is always the list item's first child and it takes no part in in-flow layout.
+    m_builder.attach(listItemRenderer, WTF::move(newMarkerRenderer), protect(firstNonMarkerChild(listItemRenderer)));
+
+    buildMarkerContentRenderers(*protect(listItemRenderer.outsideMarker()));
 }
 
-void RenderTreeBuilder::List::buildMarkerContentRenderers(RenderListMarker& marker)
+static RenderPtr<RenderText> createMarkerTextRenderer(Document& document)
 {
-    ASSERT(marker.style().content().isData());
-    ASSERT(!marker.contentContainer());
+    return WebCore::createRenderer<RenderText>(RenderObject::Type::Text, document, emptyString());
+}
 
-    // css-lists-3 §3.3 generates the marker contents "exactly as for ::before": an anonymous
-    // inline-block box holding the content list (strings, images, counters, quotes). The marker
-    // (RenderListMarker) lays this box out and paints it as a single atomic inline.
-    auto containerStyle = Style::ComputedStyle::createAnonymousStyleWithDisplay(marker.style(), Style::DisplayType::InlineFlowRoot);
-    auto newContainer = WebCore::createRenderer<RenderBlockFlow>(RenderObject::Type::BlockFlow, marker.document(), WTF::move(containerStyle));
-    newContainer->initializeStyle();
-    CheckedRef container = *newContainer;
-    m_builder.attach(marker, WTF::move(newContainer));
+static CheckedRef<RenderBlock> parentForInlineMarker(RenderListItem& listItemRenderer, const RenderBoxModelObject& marker)
+{
+    if (auto* firstChild = dynamicDowncast<RenderBlock>(firstNonMarkerChild(listItemRenderer)); firstChild && !firstChild->isAnonymous())
+        return listItemRenderer;
+    auto firstFormattedLineRoot = RenderListItem::firstFormattedLineRootFor(listItemRenderer, marker);
+    if (firstFormattedLineRoot.parent)
+        return *firstFormattedLineRoot.parent;
+    return listItemRenderer;
+}
 
-    RenderTreeUpdater::GeneratedContent::createContentRenderers(m_builder, container.get(), marker.style(), PseudoElementType::Marker);
+void RenderTreeBuilder::List::buildInlineMarker(RenderListItem& listItemRenderer, UniqueRef<Style::ComputedStyle>&& markerStyle)
+{
+    adjustStyleForInlineMarker(markerStyle);
+    Ref document = listItemRenderer.document();
+    auto newMarker = WebCore::createRenderer<RenderBoxModelObject>(RenderObject::Type::Inline, document, WTF::move(markerStyle));
+    newMarker->initializeStyle();
+    CheckedRef marker = *newMarker;
+    CheckedRef markerParent = parentForInlineMarker(listItemRenderer, marker.get());
+    m_builder.attach(markerParent.get(), WTF::move(newMarker), protect(firstNonMarkerChild(markerParent.get())));
+    listItemRenderer.setMarkerRenderer(marker.get());
+    // What the marker shows is only known once counter values resolve, so leave it to the builder to fill in when the
+    // tree is done changing, the same way the marker box's content is filled in.
+    m_builder.addListItemNeedingMarkerUpdate(listItemRenderer);
+
+    if (marker->style().content().isData()) {
+        RenderTreeUpdater::GeneratedContent::createContentRenderers(m_builder, marker.get(), protect(marker->style()), PseudoElementType::Marker);
+        return;
+    }
+
+    // css-lists-3 §3.3: a list-style-image draws in place of the counter style's text, as an image of its own.
+    if (RefPtr styleImage = marker->style().listStyleImage().tryStyleImage(); styleImage && !styleImage->errorOccurred()) {
+        auto imageStyle = Style::ComputedStyle::createStyleInheritingFromPseudoStyle(protect(marker->style()));
+        auto imageRenderer = WebCore::createRenderer<RenderListMarkerImage>(document, WTF::move(imageStyle), *styleImage);
+        imageRenderer->initializeStyle();
+        m_builder.attach(marker.get(), WTF::move(imageRenderer));
+        return;
+    }
+
+    m_builder.attach(marker.get(), createMarkerTextRenderer(document));
+}
+
+void RenderTreeBuilder::List::buildMarkerContentRenderers(RenderBlockFlow& marker)
+{
+    ASSERT(!marker.firstChild());
+
+    CheckedRef markerStyle = marker.style();
+    Ref document = marker.document();
+
+    if (!listMarkerUsesContentProperty(marker.style(), marker.pageSettings())) {
+        // css-lists-3 §3.3: a list-style-image draws in place of the counter style's text, as an image of its own.
+        if (RefPtr styleImage = markerStyle->listStyleImage().tryStyleImage(); styleImage && !styleImage->errorOccurred()) {
+            auto imageStyle = Style::ComputedStyle::createStyleInheritingFromPseudoStyle(markerStyle);
+            auto imageRenderer = WebCore::createRenderer<RenderListMarkerImage>(document, WTF::move(imageStyle), *styleImage);
+            imageRenderer->initializeStyle();
+            m_builder.attach(marker, WTF::move(imageRenderer));
+            return;
+        }
+
+        // list-style-type text that needs renderers of its own, so inline layout can bidi-resolve it.
+        // The text itself is only known once counter values resolve, so start empty and let
+        // RenderListItem::updateMarkerContent() fill it in.
+        m_builder.attach(marker, createMarkerTextRenderer(document));
+        return;
+    }
+
+    RenderTreeUpdater::GeneratedContent::createContentRenderers(m_builder, marker, markerStyle, PseudoElementType::Marker);
 }
 
 }

@@ -32,8 +32,7 @@
 #include "CSSUnevaluatedCalc.h"
 #include <wtf/RefPtr.h>
 
-namespace WebCore {
-namespace CSSPropertyParserHelpers {
+namespace WebCore::CSSPropertyParserHelpers {
 
 // MARK: Resolver for users that want to get a CSSPrimitiveValue result.
 
@@ -68,7 +67,7 @@ struct CSSPrimitiveValueResolverBase {
             [&](const CSS::Percentage<pR, T>& value) -> RefPtr<CSSPrimitiveValue> {
                 return WTF::switchOn(value,
                     [&](const CSS::Percentage<pR, T>::Raw& raw) -> RefPtr<CSSPrimitiveValue> {
-                        return CSSPrimitiveValue::create(raw.value / 100.0, CSSUnitType::CSS_NUMBER);
+                        return CSSPrimitiveValue::create(raw.value / 100.0, CSSUnitType::Number);
                     },
                     [&](const CSS::Percentage<pR, T>::Calc& calc) -> RefPtr<CSSPrimitiveValue> {
                         return resolve(calc, options);
@@ -85,5 +84,4 @@ struct CSSPrimitiveValueResolver : MetaResolver<RefPtr<CSSPrimitiveValue>, CSSPr
     using MetaResolver<RefPtr<CSSPrimitiveValue>, CSSPrimitiveValueResolverBase, Ts...>::consumeAndResolve;
 };
 
-} // namespace CSSPropertyParserHelpers
-} // namespace WebCore
+} // namespace WebCore::CSSPropertyParserHelpers

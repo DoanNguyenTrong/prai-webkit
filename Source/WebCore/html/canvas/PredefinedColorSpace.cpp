@@ -26,41 +26,136 @@
 #include "config.h"
 #include "PredefinedColorSpace.h"
 
-#include "DestinationColorSpace.h"
+#include "ColorSpace.h"
+#include "PixelFormat.h"
+#include "ScriptExecutionContext.h"
+#include "Settings.h"
 
 namespace WebCore {
 
-DestinationColorSpace toDestinationColorSpace(PredefinedColorSpace colorSpace)
+bool isPredefinedColorSpaceEnabled(PredefinedColorSpace colorSpace, const ScriptExecutionContext& context)
+{
+#if ENABLE(PREDEFINED_COLOR_SPACE_REC2100)
+    if (isRec2100ColorSpace(colorSpace))
+        return context.settingsValues().canvasColorSpaceRec2100Enabled;
+#else
+    UNUSED_PARAM(colorSpace);
+    UNUSED_PARAM(context);
+#endif
+    return true;
+}
+
+Exception unsupportedPredefinedColorSpaceException()
+{
+    return Exception { ExceptionCode::TypeError, "The provided value is not a valid color space."_s };
+}
+
+ColorSpace toColorSpace(PredefinedColorSpace colorSpace)
 {
     switch (colorSpace) {
     case PredefinedColorSpace::SRGB:
-        return DestinationColorSpace::SRGB();
+        return ColorSpace::SRGB();
     case PredefinedColorSpace::SRGBLinear:
-        return DestinationColorSpace::LinearSRGB();
+        return ColorSpace::LinearSRGB();
 #if ENABLE(PREDEFINED_COLOR_SPACE_DISPLAY_P3)
     case PredefinedColorSpace::DisplayP3:
-        return DestinationColorSpace::DisplayP3();
+        return ColorSpace::DisplayP3();
     case PredefinedColorSpace::DisplayP3Linear:
-        return DestinationColorSpace::LinearDisplayP3();
+        return ColorSpace::LinearDisplayP3();
+#endif
+#if ENABLE(PREDEFINED_COLOR_SPACE_REC2100)
+    case PredefinedColorSpace::Rec2100HLG:
+        return ColorSpace::Rec2100HLG();
+    case PredefinedColorSpace::Rec2100PQ:
+        return ColorSpace::Rec2100PQ();
+    case PredefinedColorSpace::Rec2100Linear:
+        return ColorSpace::LinearRec2020();
 #endif
     }
 
     ASSERT_NOT_REACHED();
-    return DestinationColorSpace::SRGB();
+    return ColorSpace::SRGB();
 }
 
-std::optional<PredefinedColorSpace> toPredefinedColorSpace(const DestinationColorSpace& colorSpace)
+ColorSpace toExtendedColorSpace(PredefinedColorSpace colorSpace)
 {
-    if (colorSpace == DestinationColorSpace::SRGB())
+    switch (colorSpace) {
+    case PredefinedColorSpace::SRGB:
+#if ENABLE(DESTINATION_COLOR_SPACE_EXTENDED_SRGB)
+        return ColorSpace::ExtendedSRGB();
+#else
+        return ColorSpace::SRGB();
+#endif
+    case PredefinedColorSpace::SRGBLinear:
+#if ENABLE(DESTINATION_COLOR_SPACE_EXTENDED_SRGB)
+        return ColorSpace::ExtendedLinearSRGB();
+#else
+        return ColorSpace::LinearSRGB();
+#endif
+#if ENABLE(PREDEFINED_COLOR_SPACE_DISPLAY_P3)
+    case PredefinedColorSpace::DisplayP3:
+        return ColorSpace::ExtendedDisplayP3();
+    case PredefinedColorSpace::DisplayP3Linear:
+        return ColorSpace::ExtendedLinearDisplayP3();
+#endif
+#if ENABLE(PREDEFINED_COLOR_SPACE_REC2100)
+    // The Rec.2100 color spaces already cover the HDR range.
+    case PredefinedColorSpace::Rec2100HLG:
+        return ColorSpace::Rec2100HLG();
+    case PredefinedColorSpace::Rec2100PQ:
+        return ColorSpace::Rec2100PQ();
+    case PredefinedColorSpace::Rec2100Linear:
+        return ColorSpace::ExtendedLinearRec2020();
+#endif
+    }
+
+    ASSERT_NOT_REACHED();
+#if ENABLE(DESTINATION_COLOR_SPACE_EXTENDED_SRGB)
+    return ColorSpace::ExtendedSRGB();
+#else
+    return ColorSpace::SRGB();
+#endif
+}
+
+ColorSpace toColorSpace(PredefinedColorSpace colorSpace, AllowExtendedColorSpace allowExtendedColorSpace)
+{
+    return (allowExtendedColorSpace == AllowExtendedColorSpace::No) ? toColorSpace(colorSpace) : toExtendedColorSpace(colorSpace);
+}
+
+std::optional<PredefinedColorSpace> toPredefinedColorSpace(const ColorSpace& colorSpace)
+{
+    if (colorSpace == ColorSpace::SRGB())
         return PredefinedColorSpace::SRGB;
-    if (colorSpace == DestinationColorSpace::LinearSRGB())
+    if (colorSpace == ColorSpace::LinearSRGB())
         return PredefinedColorSpace::SRGBLinear;
 #if ENABLE(PREDEFINED_COLOR_SPACE_DISPLAY_P3)
-    if (colorSpace == DestinationColorSpace::DisplayP3())
+    if (colorSpace == ColorSpace::DisplayP3())
         return PredefinedColorSpace::DisplayP3;
-    if (colorSpace == DestinationColorSpace::LinearDisplayP3())
+    if (colorSpace == ColorSpace::LinearDisplayP3())
         return PredefinedColorSpace::DisplayP3Linear;
 #endif
+#if ENABLE(PREDEFINED_COLOR_SPACE_REC2100)
+    if (colorSpace == ColorSpace::Rec2100HLG())
+        return PredefinedColorSpace::Rec2100HLG;
+    if (colorSpace == ColorSpace::Rec2100PQ())
+        return PredefinedColorSpace::Rec2100PQ;
+    if (colorSpace == ColorSpace::LinearRec2020() || colorSpace == ColorSpace::ExtendedLinearRec2020())
+        return PredefinedColorSpace::Rec2100Linear;
+#endif
+
+#if ENABLE(DESTINATION_COLOR_SPACE_EXTENDED_SRGB)
+    if (colorSpace == ColorSpace::ExtendedSRGB())
+        return PredefinedColorSpace::SRGB;
+    if (colorSpace == ColorSpace::ExtendedLinearSRGB())
+        return PredefinedColorSpace::SRGBLinear;
+#endif
+#if ENABLE(PREDEFINED_COLOR_SPACE_DISPLAY_P3)
+    if (colorSpace == ColorSpace::ExtendedDisplayP3())
+        return PredefinedColorSpace::DisplayP3;
+    if (colorSpace == ColorSpace::ExtendedLinearDisplayP3())
+        return PredefinedColorSpace::DisplayP3Linear;
+#endif
+
     return std::nullopt;
 }
 

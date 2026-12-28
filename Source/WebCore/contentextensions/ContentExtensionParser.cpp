@@ -35,14 +35,14 @@
 #include "ContentExtensionsBackend.h"
 #include "ContentExtensionsDebugging.h"
 #include "ProcessWarming.h"
-#include <wtf/Expected.h>
+#include <wtf/Borrow.h>
 #include <wtf/JSONValues.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/WTFString.h>
 
 namespace WebCore::ContentExtensions {
     
-static bool NODELETE containsOnlyASCIIWithNoUppercase(const String& domain)
+NODELETE static bool containsOnlyASCIIWithNoUppercase(const String& domain)
 {
     for (auto character : StringView { domain }.codeUnits()) {
         if (!isASCII(character) || isASCIIUpper(character))
@@ -51,28 +51,26 @@ static bool NODELETE containsOnlyASCIIWithNoUppercase(const String& domain)
     return true;
 }
     
-static Expected<Vector<String>, std::error_code> getStringList(const JSON::Array& array)
+static std::expected<Vector<String>, std::error_code> getStringList(const JSON::Array& array)
 {
-    Vector<String> strings;
-    strings.reserveInitialCapacity(array.length());
+    Vector<String> strings(ReserveCapacityTag { }, array.length());
     for (auto& value : array) {
         String string = value->asString();
         if (string.isEmpty())
             return makeUnexpected(ContentExtensionError::JSONInvalidConditionList);
-        strings.append(string);
+        strings.append(WTF::move(string));
     }
     return strings;
 }
 
-static Expected<Vector<String>, std::error_code> getDomainList(const JSON::Array& arrayObject)
+static std::expected<Vector<String>, std::error_code> getDomainList(const JSON::Array& arrayObject)
 {
     auto domains = getStringList(arrayObject);
     if (!domains)
         return domains;
     
-    Vector<String> regexes;
-    regexes.reserveInitialCapacity(domains->size());
-    for (auto& domain : *domains) {
+    Vector<String> regexes(ReserveCapacityTag { }, domains->size());
+    for (auto& domain : borrow(*domains)) {
         // Domains should be punycode encoded lower case.
         if (!containsOnlyASCIIWithNoUppercase(domain))
             return makeUnexpected(ContentExtensionError::JSONDomainNotLowerCaseASCII);
@@ -119,7 +117,7 @@ static std::error_code getTypeFlags(const JSON::Array& array, ResourceFlags& fla
     return { };
 }
     
-static Expected<Trigger, std::error_code> loadTrigger(const JSON::Object& ruleObject)
+static std::expected<Trigger, std::error_code> loadTrigger(const JSON::Object& ruleObject)
 {
     auto triggerObject = ruleObject.getObject("trigger"_s);
     if (!triggerObject)
@@ -174,7 +172,7 @@ static Expected<Trigger, std::error_code> loadTrigger(const JSON::Object& ruleOb
         trigger.flags |= static_cast<ResourceFlags>(requestMethod.value());
     }
 
-    auto checkCondition = [&] (ASCIILiteral key, Expected<Vector<String>, std::error_code> (*listReader)(const JSON::Array&), ActionCondition actionCondition) -> std::error_code {
+    auto checkCondition = [&] (ASCIILiteral key, std::expected<Vector<String>, std::error_code> (*listReader)(const JSON::Array&), ActionCondition actionCondition) -> std::error_code {
         if (auto value = triggerObject->getValue(key)) {
             if (trigger.flags & ActionConditionMask)
                 return ContentExtensionError::JSONMultipleConditions;
@@ -216,7 +214,7 @@ static Expected<Trigger, std::error_code> loadTrigger(const JSON::Object& ruleOb
 
 bool isValidCSSSelector(const String& selector)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     ProcessWarming::initializeNames();
 
     // This explicitly does not use the CSSParserContext created in contentExtensionCSSParserContext because
@@ -232,7 +230,7 @@ WebCore::CSSParserContext contentExtensionCSSParserContext()
     return context;
 }
 
-static std::optional<Expected<Action, std::error_code>> loadAction(const JSON::Object& ruleObject, const String& urlFilter, CSSSelectorsAllowed selectorsAllowed)
+static std::optional<std::expected<Action, std::error_code>> loadAction(const JSON::Object& ruleObject, const String& urlFilter, CSSSelectorsAllowed selectorsAllowed)
 {
     auto actionObject = ruleObject.getObject("action"_s);
     if (!actionObject)
@@ -285,7 +283,7 @@ static std::optional<Expected<Action, std::error_code>> loadAction(const JSON::O
     return makeUnexpected(ContentExtensionError::JSONInvalidActionType);
 }
 
-static std::optional<Expected<ContentExtensionRule, std::error_code>> loadRule(const JSON::Object& ruleObject, CSSSelectorsAllowed selectorsAllowed)
+static std::optional<std::expected<ContentExtensionRule, std::error_code>> loadRule(const JSON::Object& ruleObject, CSSSelectorsAllowed selectorsAllowed)
 {
     auto trigger = loadTrigger(ruleObject);
     if (!trigger.has_value())
@@ -300,7 +298,7 @@ static std::optional<Expected<ContentExtensionRule, std::error_code>> loadRule(c
     return { { { WTF::move(trigger.value()), WTF::move(action->value()) } } };
 }
 
-static std::optional<Expected<ContentExtensionRule, std::error_code>> loadRuleIdentifier(const JSON::Object& ruleObject)
+static std::optional<std::expected<ContentExtensionRule, std::error_code>> loadRuleIdentifier(const JSON::Object& ruleObject)
 {
     auto identifierValue = ruleObject.getValue("_identifier"_s);
     if (!identifierValue || !identifierValue->asValue())
@@ -316,10 +314,10 @@ static std::optional<Expected<ContentExtensionRule, std::error_code>> loadRuleId
     if (!trigger.has_value())
         return makeUnexpected(trigger.error());
 
-    return { { { WTF::move(trigger.value()), Action { ReportIdentifierAction { rulesetIdentifier, identifier.value() } } } } };
+    return { { { WTF::move(trigger.value()), Action { ReportIdentifierAction { WTF::move(rulesetIdentifier), identifier.value() } } } } };
 }
 
-static Expected<Vector<ContentExtensionRule>, std::error_code> loadEncodedRules(const String& ruleJSON, CSSSelectorsAllowed selectorsAllowed)
+static std::expected<Vector<ContentExtensionRule>, std::error_code> loadEncodedRules(const String& ruleJSON, CSSSelectorsAllowed selectorsAllowed)
 {
     auto decodedRules = JSON::Value::parseJSON(ruleJSON);
 
@@ -330,12 +328,11 @@ static Expected<Vector<ContentExtensionRule>, std::error_code> loadEncodedRules(
     if (!topLevelArray)
         return makeUnexpected(ContentExtensionError::JSONTopLevelStructureNotAnArray);
 
-    Vector<ContentExtensionRule> ruleList;
     constexpr size_t maxRuleCount = 150000;
     if (topLevelArray->length() > maxRuleCount)
         return makeUnexpected(ContentExtensionError::JSONTooManyRules);
-    ruleList.reserveInitialCapacity(topLevelArray->length());
-    for (auto& value : *topLevelArray) {
+    Vector<ContentExtensionRule> ruleList(ReserveCapacityTag { }, topLevelArray->length());
+    for (Ref value : *topLevelArray) {
         auto ruleObject = value->asObject();
         if (!ruleObject)
             return makeUnexpected(ContentExtensionError::JSONInvalidRule);
@@ -358,7 +355,7 @@ static Expected<Vector<ContentExtensionRule>, std::error_code> loadEncodedRules(
     return ruleList;
 }
 
-Expected<Vector<ContentExtensionRule>, std::error_code> parseRuleList(const String& ruleJSON, CSSSelectorsAllowed selectorsAllowed)
+std::expected<Vector<ContentExtensionRule>, std::error_code> parseRuleList(const String& ruleJSON, CSSSelectorsAllowed selectorsAllowed)
 {
 #if CONTENT_EXTENSIONS_PERFORMANCE_REPORTING
     MonotonicTime loadExtensionStartTime = MonotonicTime::now();

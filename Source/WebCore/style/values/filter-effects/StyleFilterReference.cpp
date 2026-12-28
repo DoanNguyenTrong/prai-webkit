@@ -26,23 +26,9 @@
 #include "StyleFilterReference.h"
 
 #include "CSSFilterReference.h"
-#include "CachedResourceLoader.h"
-#include "Document.h"
-#include "SVGURIReference.h"
 #include "StyleBuilderState.h"
 
-namespace WebCore {
-namespace Style {
-
-void FilterReference::loadExternalDocumentIfNeeded(CachedResourceLoader& cachedResourceLoader, const ResourceLoaderOptions& options)
-{
-    if (cachedSVGDocumentReference)
-        return;
-    if (!SVGURIReference::isExternalURIReference(url.resolved.string(), *protect(cachedResourceLoader.document())))
-        return;
-    lazyInitialize(cachedSVGDocumentReference, CachedSVGDocumentReference::create(url));
-    cachedSVGDocumentReference->load(protect(cachedResourceLoader), options);
-}
+namespace WebCore::Style {
 
 // MARK: - Conversion
 
@@ -54,18 +40,12 @@ auto ToCSS<FilterReference>::operator()(const FilterReference& value, const Styl
 auto ToStyle<CSS::FilterReference>::operator()(const CSS::FilterReference& value, const BuilderState& state) -> FilterReference
 {
     auto url = toStyle(value.url, state);
-
-    // FIXME: Unify all the fragment accessing/construction.
-    auto fragment = url.resolved.string().startsWith('#')
-        ? StringView(url.resolved.string()).substring(1).toAtomString()
-        : url.resolved.fragmentIdentifier().toAtomString();
+    auto fragment = url.fragment();
 
     return {
         .url = WTF::move(url),
-        .cachedFragment = WTF::move(fragment),
-        .cachedSVGDocumentReference = nullptr
+        .cachedFragment = WTF::move(fragment)
     };
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

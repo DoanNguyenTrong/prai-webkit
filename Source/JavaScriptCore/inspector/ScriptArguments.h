@@ -49,26 +49,26 @@ public:
     JS_EXPORT_PRIVATE static Ref<ScriptArguments> create(JSC::JSGlobalObject*, Vector<JSC::Strong<JSC::Unknown>>&& arguments);
     JS_EXPORT_PRIVATE ~ScriptArguments();
 
-    JS_EXPORT_PRIVATE JSC::JSValue NODELETE argumentAt(size_t) const;
+    NODELETE JS_EXPORT_PRIVATE JSC::JSValue argumentAt(size_t) const;
     size_t argumentCount() const { return m_arguments.size(); }
 
-    JS_EXPORT_PRIVATE JSC::JSGlobalObject* NODELETE globalObject() const;
+    NODELETE JS_EXPORT_PRIVATE JSC::JSGlobalObject* globalObject() const;
 
     JS_EXPORT_PRIVATE bool getFirstArgumentAsString(String& result) const;
     JS_EXPORT_PRIVATE Vector<String> getArgumentsAsStrings() const;
     bool isEqual(const ScriptArguments&) const;
 
-    static String truncateStringForConsoleMessage(const String& message)
+    static RefPtr<StringImpl> truncateStringForConsoleMessage(StringImpl* message)
     {
         constexpr size_t maxMessageLength = 10000;
-        if (message.length() <= maxMessageLength)
+        if (length(message) <= maxMessageLength)
             return message;
-        return makeString(StringView(message).left(maxMessageLength), "..."_s);
+        return makeString(StringView(message).left(maxMessageLength), "..."_s).releaseImpl();
     }
 
 private:
     ScriptArguments(JSC::JSGlobalObject*, Vector<JSC::Strong<JSC::Unknown>>&& arguments);
-    std::optional<String> getArgumentAtIndexAsString(size_t) const;
+    std::optional<RefPtr<StringImpl>> getArgumentAtIndexAsString(size_t) const;
 
     JSC::Strong<JSC::JSGlobalObject> m_globalObject;
     Vector<JSC::Strong<JSC::Unknown>> m_arguments;

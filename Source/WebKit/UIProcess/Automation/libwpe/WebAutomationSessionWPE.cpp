@@ -48,15 +48,6 @@
 
 namespace WebKit {
 
-#if ENABLE(WEBDRIVER) && (ENABLE(WEBDRIVER_MOUSE_INTERACTIONS) || ENABLE(WEBDRIVER_TOUCH_INTERACTIONS) || ENABLE(WEBDRIVER_WHEEL_INTERACTIONS))
-static WebCore::IntPoint deviceScaleLocationInView(WebPageProxy& page, const WebCore::IntPoint& locationInView)
-{
-    WebCore::IntPoint deviceScaleLocationInView(locationInView);
-    deviceScaleLocationInView.scale(page.deviceScaleFactor());
-    return deviceScaleLocationInView;
-}
-#endif
-
 #if ENABLE(WEBDRIVER_MOUSE_INTERACTIONS)
 
 // Called by platform-indendent code to convert the current platform-dependent raw modifiers into generic WebEventModifiers,
@@ -97,7 +88,7 @@ OptionSet<WebEventModifier> WebAutomationSession::platformWebModifiersFromRaw(We
 }
 
 #if ENABLE(WPE_PLATFORM)
-static unsigned libWPEStateModifierForWPEButton(unsigned button)
+static unsigned stateModifierForWPEPlatformButton(unsigned button)
 {
     uint32_t state = 0;
 
@@ -127,7 +118,7 @@ static unsigned libWPEStateModifierForWPEButton(unsigned button)
 static void doMouseEvent(WebPageProxy& page, const WebCore::IntPoint& location, unsigned button, bool isPressed, uint32_t modifiers)
 {
     auto* view = page.wpeView();
-    auto buttonModifiers =  libWPEStateModifierForWPEButton(button);
+    auto buttonModifiers = stateModifierForWPEPlatformButton(button);
     if (isPressed)
         modifiers |= buttonModifiers;
     else
@@ -161,20 +152,20 @@ static uint32_t modifiersToEventState(OptionSet<WebEventModifier> modifiers)
     return state;
 }
 
-static unsigned libWPEMouseButtonToWPEButton(MouseButton button)
+static unsigned mouseButtonToWPEPlatformButton(MouseButton button)
 {
     // FIXME: Add support for the forward and backward mouse buttons.
 
     switch (button) {
     case MouseButton::None:
     case MouseButton::Left:
-        return 1;
+        return WPE_BUTTON_PRIMARY;
     case MouseButton::Middle:
-        return 3;
+        return WPE_BUTTON_MIDDLE;
     case MouseButton::Right:
-        return 2;
+        return WPE_BUTTON_SECONDARY;
     default:
-        return 1;
+        return WPE_BUTTON_PRIMARY;
     }
 }
 #endif // ENABLE(WPE_PLATFORM)
@@ -183,41 +174,41 @@ void WebAutomationSession::platformSimulateMouseInteraction(WebPageProxy& page, 
 {
     UNUSED_PARAM(pointerType);
 
-    auto location = deviceScaleLocationInView(page, locationInView);
-
 #if USE(LIBWPE)
     if (page.viewBackend()) {
+        auto location = locationInView;
+        location.scale(page.deviceScaleFactor());
         platformSimulateMouseInteractionLibWPE(page, interaction, button, location, keyModifiers, pointerType, m_currentModifiers);
         return;
     }
 #endif
 
 #if ENABLE(WPE_PLATFORM)
-    unsigned wpeButton = libWPEMouseButtonToWPEButton(button);
-    auto modifier = libWPEStateModifierForWPEButton(wpeButton);
+    unsigned wpeButton = mouseButtonToWPEPlatformButton(button);
+    auto modifier = stateModifierForWPEPlatformButton(wpeButton);
     uint32_t state = modifiersToEventState(keyModifiers) | m_currentModifiers;
 
     switch (interaction) {
     case MouseInteraction::Move:
-        doMotionEvent(page, location, state);
+        doMotionEvent(page, locationInView, state);
         break;
     case MouseInteraction::Down:
         m_currentModifiers |= modifier;
-        doMouseEvent(page, location, wpeButton, true, state | modifier);
+        doMouseEvent(page, locationInView, wpeButton, true, state | modifier);
         break;
     case MouseInteraction::Up:
         m_currentModifiers &= ~modifier;
-        doMouseEvent(page, location, wpeButton, false, state & ~modifier);
+        doMouseEvent(page, locationInView, wpeButton, false, state & ~modifier);
         break;
     case MouseInteraction::SingleClick:
-        doMouseEvent(page, location, wpeButton, true, state | modifier);
-        doMouseEvent(page, location, wpeButton, false, state);
+        doMouseEvent(page, locationInView, wpeButton, true, state | modifier);
+        doMouseEvent(page, locationInView, wpeButton, false, state);
         break;
     case MouseInteraction::DoubleClick:
-        doMouseEvent(page, location, wpeButton, true, state | modifier);
-        doMouseEvent(page, location, wpeButton, false, state);
-        doMouseEvent(page, location, wpeButton, true, state | modifier);
-        doMouseEvent(page, location, wpeButton, false, state);
+        doMouseEvent(page, locationInView, wpeButton, true, state | modifier);
+        doMouseEvent(page, locationInView, wpeButton, false, state);
+        doMouseEvent(page, locationInView, wpeButton, true, state | modifier);
+        doMouseEvent(page, locationInView, wpeButton, false, state);
         break;
     }
 #endif // ENABLE(WPE_PLATFORM)
@@ -486,10 +477,10 @@ void WebAutomationSession::platformSimulateKeySequence(WebPageProxy& page, const
 #if ENABLE(WEBDRIVER_WHEEL_INTERACTIONS)
 void WebAutomationSession::platformSimulateWheelInteraction(WebPageProxy& page, const WebCore::IntPoint& locationInView, const WebCore::IntSize& delta)
 {
-    auto location = deviceScaleLocationInView(page, locationInView);
-
 #if USE(LIBWPE)
     if (page.viewBackend()) {
+        auto location = locationInView;
+        location.scale(page.deviceScaleFactor());
         platformSimulateWheelInteractionLibWPE(page, location, delta);
         return;
     }
@@ -497,7 +488,7 @@ void WebAutomationSession::platformSimulateWheelInteraction(WebPageProxy& page, 
 
 #if ENABLE(WPE_PLATFORM)
     auto* view = page.wpeView();
-    GRefPtr<WPEEvent> event = adoptGRef(wpe_event_scroll_new(view, WPE_INPUT_SOURCE_MOUSE, 0, static_cast<WPEModifiers>(0), delta.width(), delta.height(), false, false, location.x(), location.y()));
+    GRefPtr<WPEEvent> event = adoptGRef(wpe_event_scroll_new(view, WPE_INPUT_SOURCE_MOUSE, 0, static_cast<WPEModifiers>(0), delta.width(), delta.height(), false, false, locationInView.x(), locationInView.y()));
     wpe_view_event(view, event.get());
 #endif
 }
@@ -515,25 +506,23 @@ void WebAutomationSession::platformSimulateTouchInteraction(WebPageProxy&page, T
     }
 #endif
 
-    auto location = deviceScaleLocationInView(page, locationInView);
-
 #if ENABLE(WPE_PLATFORM)
     GRefPtr<WPEEvent> event;
 
     switch (interaction) {
     case TouchInteraction::TouchDown:
         event = adoptGRef(wpe_event_touch_new(WPE_EVENT_TOUCH_DOWN, page.wpeView(), WPE_INPUT_SOURCE_TOUCHSCREEN, 0,
-            static_cast<WPEModifiers>(m_currentModifiers), 0, location.x(), location.y()));
+            static_cast<WPEModifiers>(m_currentModifiers), 0, locationInView.x(), locationInView.y()));
         break;
     case TouchInteraction::LiftUp:
         event = adoptGRef(wpe_event_touch_new(WPE_EVENT_TOUCH_UP, page.wpeView(), WPE_INPUT_SOURCE_TOUCHSCREEN, 0,
-            static_cast<WPEModifiers>(m_currentModifiers), 0, location.x(), location.y()));
+            static_cast<WPEModifiers>(m_currentModifiers), 0, locationInView.x(), locationInView.y()));
         break;
     case TouchInteraction::MoveTo:
         // TODO: Spread over intermediate points based on the duration, like iOS's WKTouchEventGenerator::moveToPoints
         // See https://bugs.webkit.org/show_bug.cgi?id=275031
         event = adoptGRef(wpe_event_touch_new(WPE_EVENT_TOUCH_MOVE, page.wpeView(), WPE_INPUT_SOURCE_TOUCHSCREEN, 0,
-            static_cast<WPEModifiers>(m_currentModifiers), 0, location.x(), location.y()));
+            static_cast<WPEModifiers>(m_currentModifiers), 0, locationInView.x(), locationInView.y()));
         break;
     }
 

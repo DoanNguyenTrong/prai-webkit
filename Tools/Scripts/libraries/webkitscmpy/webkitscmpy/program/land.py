@@ -32,6 +32,7 @@ from .branch import Branch
 from .install_hooks import InstallHooks
 from .pull_request import PullRequest
 from .squash import Squash
+from .stack import Stack
 from argparse import Namespace
 from webkitbugspy import Tracker
 from webkitcorepy import arguments, run, string_utils, Terminal
@@ -44,7 +45,7 @@ class Land(Command):
            'current branch onto the target production branch and push.'
 
     OOPS_RE = re.compile(r'^[^-]+\(O+P+S!*\)')
-    REVIEWED_BY_RE = re.compile('Reviewed by (?P<approver>.+)')
+    REVIEWED_BY_RE = re.compile('^Reviewed by (?P<approver>.+)', re.MULTILINE)
     GIT_SVN_COMMITTED_RE = re.compile(r'Committed r(?P<revision>\d+)')
     REMOTE = 'origin'
     MIRROR_TIMEOUT = 60
@@ -144,6 +145,8 @@ class Land(Command):
             sys.stderr.write("Cannot run a command which invokes `git push` with an out-of-date pre-push hook\n")
             sys.stderr.write("Please re-run `git-webkit setup` to update all local hooks\n")
             return 1
+        if Stack.refuse_if_stacked(repository, repository.branch):
+            return 1
 
         modified_files = [] if args.will_add is False else repository.modified()
         if args.will_add:
@@ -229,7 +232,7 @@ class Land(Command):
                 if run(
                     command + ['{}...{}'.format(source_branch, branch_point.hash)],
                     cwd=repository.root_path,
-                    env={'FILTER_BRANCH_SQUELCH_WARNING': '1'},
+                    env={**os.environ, 'FILTER_BRANCH_SQUELCH_WARNING': '1'},
                     capture_output=True,
                 ).returncode:
                     sys.stderr.write('Failed to set reviewers\n')
@@ -344,7 +347,7 @@ class Land(Command):
                 run([repository.executable(), 'push', '-f', remote_target, source_branch], cwd=repository.root_path, env=push_env)
                 rmt.pull_requests.update(
                     pull_request=pull_request,
-                    title=PullRequest.title_for(commits),
+                    title=PullRequest.title_for(commits[::-1], PullRequest.title_style(repository, args)),
                     commits=commits,
                     base=branch_point.branch,
                     head=source_branch,
@@ -357,7 +360,7 @@ class Land(Command):
                 run([repository.executable(), 'push', '-f', remote_target, source_branch], cwd=repository.root_path, env=push_env)
                 rmt.pull_requests.update(
                     pull_request=pull_request,
-                    title=PullRequest.title_for(commits),
+                    title=PullRequest.title_for(commits, PullRequest.title_style(repository, args)),
                     commits=commits,
                     base=branch_point.branch,
                     head=source_branch,
@@ -370,7 +373,7 @@ class Land(Command):
             commit = repository.commit(branch=target, include_log=False)
 
         if identifier_template and commit.identifier:
-            land_message = 'Landed {} ({})!'.format(identifier_template.format(commit).split(': ')[-1], commit.hash[:Commit.HASH_LABEL_SIZE])
+            land_message = 'Landed {} ({})!'.format(identifier_template.value_template.format(commit), commit.hash[:Commit.HASH_LABEL_SIZE])
         else:
             land_message = 'Landed {}!'.format(commit.hash[:Commit.HASH_LABEL_SIZE])
         print(land_message)

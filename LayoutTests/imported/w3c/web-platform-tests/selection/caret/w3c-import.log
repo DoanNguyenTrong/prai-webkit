@@ -10,8 +10,6 @@ Do NOT modify or remove this file.
 ------------------------------------------------------------------------
 Properties requiring vendor prefixes:
 None
-Property values requiring vendor prefixes:
-None
 ------------------------------------------------------------------------
 List of files:
 /LayoutTests/imported/w3c/web-platform-tests/selection/caret/after-designMode-off-expected.html
@@ -28,3 +26,4 @@ List of files:
 /LayoutTests/imported/w3c/web-platform-tests/selection/caret/empty-elements.html
 /LayoutTests/imported/w3c/web-platform-tests/selection/caret/move-around-contenteditable-false.html
 /LayoutTests/imported/w3c/web-platform-tests/selection/caret/move-around-generated-content.html
+/LayoutTests/imported/w3c/web-platform-tests/selection/caret/move-through-overflow-scroll.html

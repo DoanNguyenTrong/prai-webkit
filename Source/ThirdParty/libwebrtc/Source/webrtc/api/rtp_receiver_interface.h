@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "api/crypto/frame_decryptor_interface.h"
 #include "api/dtls_transport_interface.h"
 #include "api/frame_transformer_interface.h"
@@ -28,7 +29,7 @@
 #include "api/rtc_error.h"
 #include "api/rtp_parameters.h"
 #include "api/scoped_refptr.h"
-#include "api/sframe/sframe_decrypter_interface.h"
+#include "api/sframe/sframe_decryptor_interface.h"
 #include "api/sframe/sframe_types.h"
 #include "api/transport/rtp/rtp_source.h"
 #include "rtc_base/checks.h"
@@ -49,6 +50,14 @@ class RtpReceiverObserverInterface {
   // TODO: crbug.com/40821064 - make virtual after Chromium roll.
   virtual void OnFirstPacketReceivedAfterReceptiveChange(MediaType media_type) {
   }
+
+  // Triggered on the signaling thread when the received SSRC or CSRC set
+  // changes. Frame delivery notifications are posted asynchronously from the
+  // media thread to the signaling thread, where observer callbacks are invoked
+  // after the receiver's source maps are updated.
+  // May also be called synchronously from SetObserver() if sources are already
+  // known.
+  virtual void OnSourceChanged(bool ssrc_changed, bool csrc_changed) {}
 
  protected:
   virtual ~RtpReceiverObserverInterface() {}
@@ -140,11 +149,13 @@ class RTC_EXPORT RtpReceiverInterface : public RefCountInterface,
 
   // Creates an internal Sframe decrypter and returns a handle for key
   // management.
-  // Default implementation of CreateSframeDecrypterOrError.
+  // Default implementation of CreateSframeDecryptorOrError.
   // TODO: issues.webrtc.org/479862368 - make pure virtual when all
   // implementations are updated
-  virtual RTCErrorOr<scoped_refptr<SframeDecrypterInterface>>
-  CreateSframeDecrypterOrError(SframeCipherSuite cipher_suite) {
+  virtual RTCErrorOr<scoped_refptr<SframeDecryptorInterface>>
+  CreateSframeDecryptorOrError(SframeCipherSuite cipher_suite,
+                               absl_nonnull SframeDecryptErrorCallback
+                                   error_callback) {
     RTC_DCHECK_NOTREACHED();
     return RTCError();
   }

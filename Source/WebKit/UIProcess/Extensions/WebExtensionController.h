@@ -72,6 +72,7 @@ class WebExtensionDataRecord;
 class WebPageProxy;
 class WebProcessPool;
 class WebsiteDataStore;
+struct WebExtensionContentRuleListBlockedLoadInfo;
 struct WebExtensionControllerParameters;
 struct WebExtensionFrameParameters;
 
@@ -88,7 +89,7 @@ class WebExtensionController : public API::ObjectImpl<API::Object::Type::WebExte
 
 public:
     static Ref<WebExtensionController> create(Ref<WebExtensionControllerConfiguration> configuration) { return adoptRef(*new WebExtensionController(configuration)); }
-    static RefPtr<WebExtensionController> NODELETE get(WebExtensionControllerIdentifier);
+    NODELETE static RefPtr<WebExtensionController> get(WebExtensionControllerIdentifier);
 
     void ref() const final { API::ObjectImpl<API::Object::Type::WebExtensionController>::ref(); }
     void deref() const final { API::ObjectImpl<API::Object::Type::WebExtensionController>::deref(); }
@@ -112,7 +113,7 @@ public:
     enum class ForPrivateBrowsing { No, Yes };
 
     WebExtensionControllerConfiguration& configuration() const LIFETIME_BOUND { return m_configuration.get(); }
-    WebExtensionControllerParameters parameters(const API::PageConfiguration&) const;
+    WebExtensionControllerParameters parameters(const API::PageConfiguration&, WebProcessProxy& destinationProcess) const;
 
     bool operator==(const WebExtensionController& other) const { return (this == &other); }
 
@@ -125,14 +126,13 @@ public:
     void getDataRecord(OptionSet<WebExtensionDataType>, WebExtensionContext&, CompletionHandler<void(RefPtr<WebExtensionDataRecord>)>&&);
     void removeData(OptionSet<WebExtensionDataType>, const Vector<Ref<WebExtensionDataRecord>>&, CompletionHandler<void()>&&);
 
-    void calculateStorageSize(RefPtr<WebExtensionStorageSQLiteStore>, WebExtensionDataType, CompletionHandler<void(Expected<size_t, WebExtensionError>&&)>&&);
-    void removeStorage(RefPtr<WebExtensionStorageSQLiteStore>, WebExtensionDataType, CompletionHandler<void(Expected<void, WebExtensionError>&&)>&&);
+    void calculateStorageSize(WebExtensionStorageSQLiteStore&, WebExtensionDataType, CompletionHandler<void(std::expected<size_t, WebExtensionError>&&)>&&);
+    void removeStorage(WebExtensionStorageSQLiteStore&, WebExtensionDataType, CompletionHandler<void(std::expected<void, WebExtensionError>&&)>&&);
 
-    bool hasLoadedContexts() const { return !m_extensionContexts.isEmpty(); }
     bool isFreshlyCreated() const { return m_freshlyCreated; }
 
-    Expected<bool, RefPtr<API::Error>> load(WebExtensionContext&);
-    Expected<bool, RefPtr<API::Error>> unload(WebExtensionContext&);
+    std::expected<bool, RefPtr<API::Error>> load(WebExtensionContext&);
+    std::expected<bool, RefPtr<API::Error>> unload(WebExtensionContext&);
 
     void unloadAll();
 
@@ -163,8 +163,8 @@ public:
 
     void cookiesDidChange(API::HTTPCookieStore&);
 
-    template<typename T, typename RawValue>
-    void sendToAllProcesses(const T& message, const ObjectIdentifierGenericBase<RawValue>& destinationID);
+    template<typename T>
+    void sendToAllProcesses(const T& message, const ObjectIdentifierGenericBase& destinationID);
 
     bool isFeatureEnabled(const String& featureName) const;
 
@@ -191,6 +191,10 @@ public:
     void resourceLoadDidReceiveResponse(WebPageProxyIdentifier, const ResourceLoadInfo&, const WebCore::ResourceResponse&);
     void resourceLoadDidCompleteWithError(WebPageProxyIdentifier, const ResourceLoadInfo&, const WebCore::ResourceResponse&, const WebCore::ResourceError&);
 
+#if ENABLE(CONTENT_EXTENSIONS)
+    void resourceLoadWasBlockedByContentRuleList(WebPageProxyIdentifier, const WebExtensionContentRuleListBlockedLoadInfo&);
+#endif
+
     bool isShowingActionPopup() { return m_showingActionPopup; };
     void setShowingActionPopup(bool isOpen) { m_showingActionPopup = isOpen; };
 
@@ -206,7 +210,6 @@ private:
     // IPC::MessageReceiver
     void didReceiveMessage(IPC::Connection&, IPC::Decoder&) override;
 
-    bool hasLoadedContexts(IPC::Decoder&) const { return hasLoadedContexts(); }
     bool inTestingMode(IPC::Decoder&) const { return inTestingMode(); }
 
     void initializePlatform();
@@ -234,13 +237,13 @@ private:
     void purgeOldMatchedRules();
 
     // Test APIs
-    void testResult(bool result, String message, String sourceURL, unsigned lineNumber);
-    void testEqual(bool result, String expected, String actual, String message, String sourceURL, unsigned lineNumber);
-    void testLogMessage(String message, String sourceURL, unsigned lineNumber);
-    void testSentMessage(String message, String argument, String sourceURL, unsigned lineNumber);
-    void testAdded(String testName, String sourceURL, unsigned lineNumber);
-    void testStarted(String testName, String sourceURL, unsigned lineNumber);
-    void testFinished(String testName, bool result, String message, String sourceURL, unsigned lineNumber);
+    void testResult(bool result, String&& message, const String& sourceURL, unsigned lineNumber);
+    void testEqual(bool result, const String& expected, const String& actual, String&& message, const String& sourceURL, unsigned lineNumber);
+    void testLogMessage(String&& message, const String& sourceURL, unsigned lineNumber);
+    void testSentMessage(const String& message, const String& argument, const String& sourceURL, unsigned lineNumber);
+    void testAdded(const String& testName, const String& sourceURL, unsigned lineNumber);
+    void testStarted(const String& testName, const String& sourceURL, unsigned lineNumber);
+    void testFinished(String&& testName, bool result, String&& message, const String& sourceURL, unsigned lineNumber);
 
     class HTTPCookieStoreObserver : public API::HTTPCookieStoreObserver {
         WTF_MAKE_TZONE_ALLOCATED_INLINE(HTTPCookieStoreObserver);
@@ -274,7 +277,7 @@ private:
     const Ref<WebExtensionControllerConfiguration> m_configuration;
 
 #if PLATFORM(COCOA)
-    RetainPtr<_WKWebExtensionControllerHelper> m_webExtensionControllerHelper;
+    const RetainPtr<_WKWebExtensionControllerHelper> m_webExtensionControllerHelper;
 #endif
     WebExtensionContextSet m_extensionContexts;
     WebExtensionContextBaseURLMap m_extensionContextBaseURLMap;
@@ -297,10 +300,14 @@ private:
 
     std::unique_ptr<RunLoop::Timer> m_purgeOldMatchedRulesTimer;
     RefPtr<HTTPCookieStoreObserver> m_cookieStoreObserver;
+
+#if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/WebExtensionControllerAdditions.h>)
+#include <WebKitAdditions/WebExtensionControllerAdditions.h>
+#endif
 };
 
-template<typename T, typename RawValue>
-void WebExtensionController::sendToAllProcesses(const T& message, const ObjectIdentifierGenericBase<RawValue>& destinationID)
+template<typename T>
+void WebExtensionController::sendToAllProcesses(const T& message, const ObjectIdentifierGenericBase& destinationID)
 {
     for (Ref process : allProcesses()) {
         if (process->canSendMessage())

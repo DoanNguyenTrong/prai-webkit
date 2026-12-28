@@ -3,7 +3,7 @@
  *           (C) 1999 Antti Koivisto (koivisto@kde.org)
  *           (C) 2001 Dirk Mueller (mueller@kde.org)
  *           (C) 2006 Alexey Proskuryakov (ap@webkit.org)
- * Copyright (C) 2004, 2005, 2006, 2007, 2008 Apple Inc. All rights reserved.
+ * Copyright (C) 2004-2026 Apple Inc. All rights reserved.
  * Copyright (C) 2008 Torch Mobile Inc. All rights reserved. (http://www.torchmobile.com/)
  * Copyright (C) 2010 Nokia Corporation and/or its subsidiary(-ies)
  * Copyright (C) 2012 Intel Corporation. All rights reserved.
@@ -28,6 +28,7 @@
 #pragma once
 
 #include <WebCore/FloatSize.h>
+#include <optional>
 #include <wtf/Forward.h>
 #include <wtf/Platform.h>
 
@@ -48,7 +49,25 @@ enum class ViewportFit : uint8_t {
     Cover
 };
 
-enum class InteractiveWidget : uint8_t {
+// How the page's content relates to the safe area at one edge of the viewport.
+enum class ViewportFitEdge : uint8_t {
+    Contain,
+    // viewport-fit=cover, without a value for this edge in particular.
+    ImplicitCover,
+    // A value for this edge in particular, such as viewport-fit-top=cover.
+    ExplicitCover,
+};
+
+struct ViewportFitEdges {
+    ViewportFitEdge top { ViewportFitEdge::Contain };
+    ViewportFitEdge left { ViewportFitEdge::Contain };
+    ViewportFitEdge bottom { ViewportFitEdge::Contain };
+    ViewportFitEdge right { ViewportFitEdge::Contain };
+
+    friend bool operator==(const ViewportFitEdges&, const ViewportFitEdges&) = default;
+};
+
+enum class InteractiveWidgetValue : uint8_t {
     ResizesVisual,
     ResizesContent,
     OverlaysContent
@@ -67,7 +86,7 @@ struct ViewportAttributes {
 
     ViewportFit viewportFit;
 
-    InteractiveWidget interactiveWidget;
+    InteractiveWidgetValue interactiveWidgetValue;
 };
 
 struct ViewportArguments {
@@ -80,7 +99,7 @@ struct ViewportArguments {
         ImageDocument,
 #endif
         ViewportMeta,
-    } type;
+    };
 
     static constexpr int ValueAuto = -1;
     static constexpr int ValueDeviceWidth = -2;
@@ -93,9 +112,8 @@ struct ViewportArguments {
     {
     }
 
-    ViewportArguments(Type type, float width, float height, float zoom, float minZoom, float maxZoom, float userZoom, float orientation, float shrinkToFit, ViewportFit viewportFit, bool widthWasExplicit, InteractiveWidget interactiveWidget)
-        : type(type)
-        , width(width)
+    ViewportArguments(float width, float height, float zoom, float minZoom, float maxZoom, float userZoom, float orientation, float shrinkToFit, Type type, ViewportFit viewportFit, bool widthWasExplicit, InteractiveWidgetValue interactiveWidgetValue, std::optional<ViewportFit> viewportFitTop, std::optional<ViewportFit> viewportFitLeft, std::optional<ViewportFit> viewportFitBottom, std::optional<ViewportFit> viewportFitRight)
+        : width(width)
         , height(height)
         , zoom(zoom)
         , minZoom(minZoom)
@@ -103,14 +121,19 @@ struct ViewportArguments {
         , userZoom(userZoom)
         , orientation(orientation)
         , shrinkToFit(shrinkToFit)
+        , type(type)
         , viewportFit(viewportFit)
         , widthWasExplicit(widthWasExplicit)
-        , interactiveWidget(interactiveWidget)
+        , interactiveWidgetValue(interactiveWidgetValue)
+        , viewportFitTop(viewportFitTop)
+        , viewportFitLeft(viewportFitLeft)
+        , viewportFitBottom(viewportFitBottom)
+        , viewportFitRight(viewportFitRight)
     {
     }
 
     // All arguments are in CSS units.
-    ViewportAttributes resolve(const FloatSize& initialViewportSize, const FloatSize& deviceSize, int defaultWidth) const;
+    NODELETE ViewportAttributes resolve(const FloatSize& initialViewportSize, const FloatSize& deviceSize, int defaultWidth) const;
 
     float width { ValueAuto };
     float height { ValueAuto };
@@ -120,9 +143,15 @@ struct ViewportArguments {
     float userZoom { ValueAuto };
     float orientation { ValueAuto };
     float shrinkToFit { ValueAuto };
+    Type type { Type::Implicit };
     ViewportFit viewportFit { ViewportFit::Auto };
     bool widthWasExplicit { false };
-    InteractiveWidget interactiveWidget { InteractiveWidget::ResizesVisual };
+    InteractiveWidgetValue interactiveWidgetValue { InteractiveWidgetValue::ResizesVisual };
+    // Unset when the page does not specify a value for that edge in particular.
+    std::optional<ViewportFit> viewportFitTop;
+    std::optional<ViewportFit> viewportFitLeft;
+    std::optional<ViewportFit> viewportFitBottom;
+    std::optional<ViewportFit> viewportFitRight;
 
     bool operator==(const ViewportArguments& other) const
     {
@@ -138,7 +167,11 @@ struct ViewportArguments {
             && shrinkToFit == other.shrinkToFit
             && viewportFit == other.viewportFit
             && widthWasExplicit == other.widthWasExplicit
-            && interactiveWidget == other.interactiveWidget;
+            && interactiveWidgetValue == other.interactiveWidgetValue
+            && viewportFitTop == other.viewportFitTop
+            && viewportFitLeft == other.viewportFitLeft
+            && viewportFitBottom == other.viewportFitBottom
+            && viewportFitRight == other.viewportFitRight;
     }
 
 #if PLATFORM(GTK)
@@ -148,16 +181,18 @@ struct ViewportArguments {
 #endif
 };
 
-WEBCORE_EXPORT ViewportAttributes computeViewportAttributes(ViewportArguments args, int desktopWidth, int deviceWidth, int deviceHeight, float devicePixelRatio, IntSize visibleViewport);
+NODELETE WEBCORE_EXPORT ViewportAttributes computeViewportAttributes(const ViewportArguments&, int desktopWidth, int deviceWidth, int deviceHeight, float devicePixelRatio, IntSize visibleViewport);
 
-WEBCORE_EXPORT void restrictMinimumScaleFactorToViewportSize(ViewportAttributes& result, IntSize visibleViewport, float devicePixelRatio);
-WEBCORE_EXPORT void NODELETE restrictScaleFactorToInitialScaleIfNotUserScalable(ViewportAttributes& result);
-WEBCORE_EXPORT float computeMinimumScaleFactorForContentContained(const ViewportAttributes& result, const IntSize& viewportSize, const IntSize& contentSize);
+NODELETE WEBCORE_EXPORT void restrictMinimumScaleFactorToViewportSize(ViewportAttributes& result, IntSize visibleViewport, float devicePixelRatio);
+NODELETE WEBCORE_EXPORT void restrictScaleFactorToInitialScaleIfNotUserScalable(ViewportAttributes& result);
+NODELETE WEBCORE_EXPORT float computeMinimumScaleFactorForContentContained(const ViewportAttributes& result, const IntSize& viewportSize, const IntSize& contentSize);
 
 typedef Function<void(ViewportErrorCode, const String&)> ViewportErrorHandler;
 void setViewportFeature(ViewportArguments&, Document&, StringView key, StringView value);
-WEBCORE_EXPORT void setViewportFeature(ViewportArguments&, StringView key, StringView value, bool metaViewportInteractiveWidgetEnabled, NOESCAPE const ViewportErrorHandler&);
+WEBCORE_EXPORT void setViewportFeature(ViewportArguments&, StringView key, StringView value, bool metaViewportInteractiveWidgetEnabled, bool perEdgeViewportFitEnabled, NOESCAPE const ViewportErrorHandler&);
 
 WEBCORE_EXPORT WTF::TextStream& operator<<(WTF::TextStream&, const ViewportArguments&);
+WEBCORE_EXPORT WTF::TextStream& operator<<(WTF::TextStream&, ViewportFitEdge);
+WEBCORE_EXPORT WTF::TextStream& operator<<(WTF::TextStream&, const ViewportFitEdges&);
 
 } // namespace WebCore

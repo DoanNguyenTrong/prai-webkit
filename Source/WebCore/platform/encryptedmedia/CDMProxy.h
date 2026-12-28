@@ -114,7 +114,7 @@ private:
 };
 
 using KeyStoreIDType = unsigned;
-KeyStoreIDType NODELETE keyStoreBaseNextID();
+NODELETE KeyStoreIDType keyStoreBaseNextID();
 
 template<typename T>
 class KeyStoreBase {
@@ -126,8 +126,9 @@ public:
     {
     }
 
-    bool add(Ref<T>&& key)
+    bool add(Ref<T>&& keyMoveIn)
     {
+        Ref key = WTF::move(keyMoveIn);
         auto findingResult = m_keys.find(key->id());
         if (findingResult != m_keys.end() && findingResult->value.ptr() == key.ptr())
             return false;
@@ -169,7 +170,7 @@ public:
     [[nodiscard]] KeyStatusVector convertToJSKeyStatusVector() const
     {
         KeyStoreBase::KeyStatusVector vector;
-        for (const auto& key : m_keys.values())
+        for (Ref key : m_keys.values())
             vector.append(std::pair { key->idAsSharedBuffer(), key->status() });
         return vector;
     }
@@ -200,8 +201,9 @@ public:
         return adoptRef(*new ReferenceAwareKeyHandle(other->status(), other->id(), other->value(), keyStoreID));
     }
 
-    void updateKeyFrom(Ref<ReferenceAwareKeyHandle>&& other)
+    void updateKeyFrom(Ref<ReferenceAwareKeyHandle>&& otherMoveIn)
     {
+        const Ref other = WTF::move(otherMoveIn);
         ASSERT(isMainThread());
         ASSERT(m_id == other->id());
         m_status = other->status();
@@ -249,7 +251,7 @@ public:
 
     void updateKeyStore(const KeyStore&);
     void unrefAllKeysFrom(const KeyStore&);
-    void setInstance(CDMInstanceProxy*);
+    NODELETE void setInstance(CDMInstanceProxy*);
     void abortWaitingForKey() const;
 
 protected:
@@ -261,7 +263,7 @@ protected:
     std::optional<KeyHandleValueVariant> getOrWaitForKeyValue(const KeyIDType&, WeakPtr<CDMProxyDecryptionClient>&&) const;
     void startedWaitingForKey() const;
     void stoppedWaitingForKey() const;
-    const CDMInstanceProxy* instance() const;
+    NODELETE const CDMInstanceProxy* instance() const;
 
 private:
     mutable Lock m_instanceLock;
@@ -301,7 +303,7 @@ class CDMInstanceProxy;
 class CDMInstanceSessionProxy : public CDMInstanceSession, public CanMakeWeakPtr<CDMInstanceSessionProxy, WeakPtrFactoryInitialization::Eager> {
 protected:
     CDMInstanceSessionProxy(CDMInstanceProxy&);
-    const WeakPtr<CDMInstanceProxy>& cdmInstanceProxy() const { return m_instance; }
+    const WeakPtr<CDMInstanceProxy>& cdmInstanceProxy() const LIFETIME_BOUND { return m_instance; }
 
 private:
     WeakPtr<CDMInstanceProxy> m_instance;
@@ -314,9 +316,9 @@ class CDMInstanceProxy : public CDMInstance, public CanMakeWeakPtr<CDMInstancePr
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(CDMInstanceProxy);
 public:
     explicit CDMInstanceProxy(const String& keySystem)
+        : m_cdmProxy(CDMProxyFactory::createCDMProxyForKeySystem(keySystem))
     {
         ASSERT(isMainThread());
-        m_cdmProxy = CDMProxyFactory::createCDMProxyForKeySystem(keySystem);
         if (m_cdmProxy)
             m_cdmProxy->setInstance(this);
     }
@@ -340,7 +342,7 @@ public:
     void stoppedWaitingForKey();
 
 private:
-    RefPtr<CDMProxy> m_cdmProxy;
+    const RefPtr<CDMProxy> m_cdmProxy;
     ThreadSafeWeakPtr<MediaPlayer> m_player;
 
     std::atomic<int> m_numDecryptorsWaitingForKey { 0 };

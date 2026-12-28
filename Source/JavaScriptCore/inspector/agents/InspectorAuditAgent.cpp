@@ -44,7 +44,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(InspectorAuditAgent);
 
 InspectorAuditAgent::InspectorAuditAgent(AgentContext& context)
     : InspectorAgentBase("Audit"_s)
-    , m_backendDispatcher(AuditBackendDispatcher::create(context.backendDispatcher, this))
+    , m_backendDispatcher(AuditBackendDispatcher::create(protect(context.backendDispatcher), this))
     , m_injectedScriptManager(context.injectedScriptManager)
     , m_debugger(CheckedRef { context.environment }->debugger())
 {
@@ -115,7 +115,7 @@ Protocol::ErrorStringOr<std::tuple<Ref<Protocol::Runtime::RemoteObject>, std::op
 
     muteConsole();
 
-    injectedScript.execute(errorString, functionString, WTF::move(options), result, wasThrown, savedResultIndex);
+    injectedScript.execute(errorString, functionString.impl(), WTF::move(options), result, wasThrown, savedResultIndex);
 
     unmuteConsole();
 
@@ -149,7 +149,7 @@ void InspectorAuditAgent::populateAuditObject(JSC::JSGlobalObject* globalObject,
     JSC::VM& vm = globalObject->vm();
     JSC::JSLockHolder lock(vm);
 
-    auditObject->putDirect(vm, JSC::Identifier::fromString(vm, "Version"_s), JSC::JSValue(Protocol::Audit::VERSION));
+    auditObject->putDirect(vm, JSC::Identifiers::VersionAtom(), JSC::JSValue(Protocol::Audit::VERSION));
 }
 
 } // namespace Inspector

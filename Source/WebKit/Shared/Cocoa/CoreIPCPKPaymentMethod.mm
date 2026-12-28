@@ -61,18 +61,17 @@ CoreIPCPKPaymentMethod::CoreIPCPKPaymentMethod(PKPaymentMethod *paymentMethod)
     if (RetainPtr network = dynamic_objc_cast<NSString>([dictionary.get() objectForKey:@"network"]))
         data.network = WTF::move(network);
 
-    if (id paymentPass = [dictionary.get() objectForKey:@"paymentPass"]) {
-        if ([paymentPass isKindOfClass:PAL::getPKSecureElementPassClassSingleton()])
-            data.paymentPass = paymentPass;
-    }
+    if (RetainPtr issuingRegionCode = dynamic_objc_cast<NSString>([dictionary objectForKey:@"issuingRegionCode"]))
+        data.issuingRegionCode = WTF::move(issuingRegionCode);
+
+    if (RetainPtr paymentPass = dynamic_objc_cast<PKSecureElementPass>([dictionary.get() objectForKey:@"paymentPass"]))
+        data.paymentPass = WTF::move(paymentPass);
 
     if (RetainPtr peerPaymentQuoteIdentifier = dynamic_objc_cast<NSString>([dictionary.get() objectForKey:@"peerPaymentQuoteIdentifier"]))
         data.peerPaymentQuoteIdentifier = WTF::move(peerPaymentQuoteIdentifier);
 
-    if (id billingAddress = [dictionary.get() objectForKey:@"billingAddress"]) {
-        if ([billingAddress isKindOfClass:PAL::getCNContactClassSingleton()])
-            data.billingAddress = billingAddress;
-    }
+    if (RetainPtr billingAddress = dynamic_objc_cast<CNContact>([dictionary.get() objectForKey:@"billingAddress"]))
+        data.billingAddress = WTF::move(billingAddress);
 
     if (RetainPtr installmentBindToken = dynamic_objc_cast<NSString>([dictionary.get() objectForKey:@"installmentBindToken"]))
         data.installmentBindToken = WTF::move(installmentBindToken);
@@ -93,7 +92,7 @@ RetainPtr<id> CoreIPCPKPaymentMethod::toID() const
     if (!m_data)
         return { };
 
-    RetainPtr dictionary = [NSMutableDictionary dictionaryWithCapacity:8];
+    RetainPtr dictionary = [NSMutableDictionary dictionaryWithCapacity:9];
 
     if (m_data->type)
         [dictionary setObject:[NSNumber numberWithUnsignedChar:static_cast<uint8_t>(*m_data->type)] forKey:@"type"];
@@ -101,6 +100,8 @@ RetainPtr<id> CoreIPCPKPaymentMethod::toID() const
         [dictionary setObject:m_data->displayName.get() forKey:@"displayName"];
     if (m_data->network)
         [dictionary setObject:m_data->network.get() forKey:@"network"];
+    if (m_data->issuingRegionCode)
+        [dictionary setObject:m_data->issuingRegionCode.get() forKey:@"issuingRegionCode"];
     if (m_data->paymentPass)
         [dictionary setObject:m_data->paymentPass.get() forKey:@"paymentPass"];
     if (m_data->peerPaymentQuoteIdentifier)

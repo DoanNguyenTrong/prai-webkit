@@ -37,7 +37,6 @@
 #include "DocumentView.h"
 #include "Element.h"
 #include "ElementInlines.h"
-#include "EventLoop.h"
 #include "EventNames.h"
 #include "FrameDestructionObserverInlines.h"
 #include "FrameInlines.h"
@@ -53,11 +52,13 @@
 #include "Page.h"
 #include "PseudoClassChangeInvalidation.h"
 #include "QualifiedName.h"
+#include "RemoteFrame.h"
 #include "RenderBlock.h"
 #include "RenderVideoInlines.h"
 #include "SVGElementTypeHelpers.h"
 #include "SVGSVGElement.h"
 #include "Settings.h"
+#include "TaskSource.h"
 #include "UserGestureIndicator.h"
 #include <ranges>
 #include <wtf/LoggerHelper.h>
@@ -87,13 +88,22 @@ DocumentFullscreen::DocumentFullscreen(Document& document)
 
 Element* DocumentFullscreen::fullscreenElement() const
 {
-    for (Ref element : document().topLayerElements() | std::views::reverse) {
+    for (auto& element : document().topLayerElements() | std::views::reverse) {
         if (element->hasFullscreenFlag())
-            return element.unsafePtr();
+            return element.ptr();
     }
 
     return nullptr;
 }
+
+#if ENABLE(DOCUMENT_PIP)
+// https://wicg.github.io/document-picture-in-picture/#fullscreening-the-pip-window
+static bool isInDocumentPictureInPictureWindow(const Document& document)
+{
+    RefPtr page = document.page();
+    return page && page->isDocumentPictureInPicture();
+}
+#endif
 
 // MARK: - fullscreenEnabled attribute.
 // https://fullscreen.spec.whatwg.org/#dom-document-fullscreenenabled
@@ -102,6 +112,10 @@ bool DocumentFullscreen::fullscreenEnabled(Document& document)
 {
     if (!document.isFullyActive())
         return false;
+#if ENABLE(DOCUMENT_PIP)
+    if (isInDocumentPictureInPictureWindow(document))
+        return false;
+#endif
     return protect(document.fullscreen())->enabledByPermissionsPolicy();
 }
 
@@ -125,7 +139,12 @@ static ASCIILiteral fullscreenElementReadyCheck(DocumentFullscreen::FullscreenCh
     if (element.isPopoverShowing())
         return "Cannot request fullscreen on an open popover."_s;
 
-    if (checkType == DocumentFullscreen::EnforceIFrameAllowFullscreenRequirement && !PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::Fullscreen, protect(element.document())))
+#if ENABLE(DOCUMENT_PIP)
+    if (isInDocumentPictureInPictureWindow(protect(element.document())))
+        return "Cannot request fullscreen in a Document Picture-in-Picture window."_s;
+#endif
+
+    if (checkType == DocumentFullscreen::FullscreenCheckType::EnforceIFrameAllowFullscreenRequirement && !PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::Fullscreen, protect(element.document())))
         return "Fullscreen API is disabled by permissions policy."_s;
 
     return { };
@@ -134,11 +153,12 @@ static ASCIILiteral fullscreenElementReadyCheck(DocumentFullscreen::FullscreenCh
 // MARK: - requestFullscreen() steps.
 // https://fullscreen.spec.whatwg.org/#dom-element-requestfullscreen
 
-void DocumentFullscreen::requestFullscreen(Ref<Element>&& element, FullscreenCheckType checkType, CompletionHandler<void(ExceptionOr<void>)>&& completionHandler, HTMLMediaElementEnums::VideoFullscreenMode mode)
+void DocumentFullscreen::requestFullscreen(Ref<Element>&& elementMoveIn, FullscreenCheckType checkType, CompletionHandler<void(ExceptionOr<void>)>&& completionHandler, HTMLMediaElementEnums::VideoFullscreenMode mode, FullscreenOptions::KeyboardLock keyboardLock)
 {
+    Ref element = WTF::move(elementMoveIn);
     auto identifier = LOGIDENTIFIER;
 
-    if (protect(document())->quirks().shouldEnterNativeFullscreenWhenCallingElementRequestFullscreenQuirk()) {
+    if (document().quirks().shouldEnterNativeFullscreenWhenCallingElementRequestFullscreenQuirk()) {
         // Translate the request to enter fullscreen into requesting native fullscreen
         // for the last inner video element with a non-zero area.
         auto maybeVideoList = element->querySelectorAll("video"_s);
@@ -159,8 +179,8 @@ void DocumentFullscreen::requestFullscreen(Ref<Element>&& element, FullscreenChe
             if (!renderer)
                 continue;
 
-            auto area = renderer->videoBox().area();
-            if (!area || area.hasOverflowed())
+            auto area = renderer->videoBox().area<RecordOverflow>();
+            if (area.hasOverflowed() || !area)
                 continue;
 
             video->webkitRequestFullscreen();
@@ -236,7 +256,14 @@ void DocumentFullscreen::requestFullscreen(Ref<Element>&& element, FullscreenChe
 
     m_pendingFullscreenElement = element.ptr();
 
-    protect(document())->eventLoop().queueTask(TaskSource::MediaElement, [weakThis = WeakPtr { *this }, element = WTF::move(element), scope = CompletionHandlerScope(WTF::move(completionHandler)), hasKeyboardAccess, checkType, handleError, identifier, mode]() mutable {
+    page->chrome().client().beginRequestFullscreen();
+    auto endRequestFullscreen = makeScopeExit([weakPage = WeakPtr { *page }] {
+        if (RefPtr page = weakPage)
+            page->chrome().client().endRequestFullscreen();
+    });
+
+    protect(document())->queueTask(TaskSource::MediaElement, [weakThis = WeakPtr { *this }, element = WTF::move(element), scope = CompletionHandlerScope(WTF::move(completionHandler)), endRequestFullscreenToMove = WTF::move(endRequestFullscreen), hasKeyboardAccess, keyboardLock, checkType, handleError, identifier, mode] mutable {
+        auto endRequestFullscreen = WTF::move(endRequestFullscreenToMove);
         auto completionHandler = scope.release();
         RefPtr protectedThis = weakThis.get();
         if (!protectedThis)
@@ -266,13 +293,19 @@ void DocumentFullscreen::requestFullscreen(Ref<Element>&& element, FullscreenChe
 
         // A descendant browsing context's document has a non-empty fullscreen element stack.
         bool descendantHasNonEmptyStack = false;
-        for (RefPtr descendant = protectedThis->frame() ? protectedThis->frame()->tree().traverseNext() : nullptr; descendant; descendant = descendant->tree().traverseNext()) {
-            auto* localFrame = dynamicDowncast<LocalFrame>(descendant.get());
-            if (!localFrame)
-                continue;
-            if (protect(protect(localFrame->document())->fullscreen())->fullscreenElement()) {
-                descendantHasNonEmptyStack = true;
-                break;
+        if (RefPtr frame = protectedThis->frame()) {
+            for (Ref descendant : descendantFrames(*frame)) {
+                if (RefPtr localFrame = dynamicDowncast<LocalFrame>(descendant)) {
+                    if (protect(protect(localFrame->document())->fullscreen())->fullscreenElement()) {
+                        descendantHasNonEmptyStack = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (RefPtr remoteFrame = dynamicDowncast<RemoteFrame>(descendant); remoteFrame && remoteFrame->hasFullscreenElement()) {
+                    descendantHasNonEmptyStack = true;
+                    break;
+                }
             }
         }
         if (descendantHasNonEmptyStack)
@@ -288,7 +321,14 @@ void DocumentFullscreen::requestFullscreen(Ref<Element>&& element, FullscreenChe
 
         INFO_LOG_WITH_THIS(protectedThis, identifier, "task - success");
 
-        page->chrome().client().enterFullScreenForElement(element, mode, WTF::move(completionHandler), [weakThis = WTF::move(weakThis)](bool success) {
+        // The mode travels with this request and is committed only once the session is accepted, so a rejected
+        // or superseded request cannot affect the live session's lock.
+        auto willEnterFullscreen = [weakThis, keyboardLock, completionHandler = WTF::move(completionHandler)](ExceptionOr<void> result) mutable {
+            if (RefPtr protectedThis = weakThis; protectedThis && !result.hasException())
+                protectedThis->m_keyboardLockMode = keyboardLock;
+            completionHandler(WTF::move(result));
+        };
+        page->chrome().client().enterFullScreenForElement(element, mode, WTF::move(willEnterFullscreen), [weakThis = WTF::move(weakThis)](bool success) {
             RefPtr protectedThis = weakThis.get();
             if (!protectedThis || !success)
                 return true;
@@ -351,7 +391,7 @@ ExceptionOr<void> DocumentFullscreen::willEnterFullscreen(Element& element, HTML
     m_fullscreenElement = element;
 
     Vector<Ref<Element>> ancestors { { element } };
-    for (RefPtr<Frame> frame = element.document().frame(); frame; frame = frame->tree().parent()) {
+    for (Ref frame : inclusiveAncestorFrames(element.document().frame())) {
         if (RefPtr ownerElement = frame->ownerElement())
             ancestors.append(ownerElement.releaseNonNull());
     }
@@ -374,7 +414,7 @@ void DocumentFullscreen::elementEnterFullscreen(Element& element)
 
     document->hidePopoversForTopLayerElement(element, FireEvents::No);
 
-    auto containingBlockBeforeStyleResolution = SingleThreadWeakPtr<RenderBlock> { };
+    auto containingBlockBeforeStyleResolution = SingleThreadWeakPtr<RenderBoxModelObject> { };
     if (CheckedPtr renderer = element.renderer())
         containingBlockBeforeStyleResolution = renderer->containingBlock();
 
@@ -388,7 +428,7 @@ void DocumentFullscreen::elementEnterFullscreen(Element& element)
 
     queueFullscreenChangeEventForDocument(document);
 
-    RenderElement::markRendererDirtyAfterTopLayerChange(protect(element.renderer()).get(), containingBlockBeforeStyleResolution.get());
+    RenderElement::markRendererDirtyAfterTopLayerChange(protect(element.renderer()).get(), protect(containingBlockBeforeStyleResolution));
 }
 
 bool DocumentFullscreen::didEnterFullscreen()
@@ -442,10 +482,7 @@ LocalFrame* DocumentFullscreen::frame() const
 static Vector<Ref<Document>> documentsToUnfullscreen(Frame& firstFrame)
 {
     Vector<Ref<Document>> documents;
-    for (RefPtr frame = firstFrame; frame; frame = frame->tree().parent()) {
-        RefPtr localFrame = dynamicDowncast<LocalFrame>(frame);
-        if (!localFrame)
-            continue;
+    for (Ref localFrame : inclusiveAncestorFrames<LocalFrame>(firstFrame)) {
         RefPtr document = localFrame->document();
         if (!document)
             continue;
@@ -472,8 +509,9 @@ static void clearFullscreenFlags(Element& element)
 // MARK: - Exit fullscreen.
 // https://fullscreen.spec.whatwg.org/#exit-fullscreen
 
-void DocumentFullscreen::exitFullscreen(Document& document, Ref<DeferredPromise>&& promise)
+void DocumentFullscreen::exitFullscreen(Document& document, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (!document.isFullyActive() || !protect(document.fullscreen())->fullscreenElement()) {
         promise->reject(Exception { ExceptionCode::TypeError, "Not in fullscreen"_s });
         return;
@@ -526,7 +564,7 @@ void DocumentFullscreen::exitFullscreen(CompletionHandler<void(ExceptionOr<void>
     }
 
     // Return promise, and run the remaining steps in parallel.
-    exitingDocument->eventLoop().queueTask(TaskSource::MediaElement, [scope = CompletionHandlerScope(WTF::move(completionHandler)), resetPendingExitFullscreenScope = WTF::move(resetPendingExitFullscreenScope), weakThis = WeakPtr { *this }, mode, identifier = LOGIDENTIFIER]() mutable {
+    exitingDocument->queueTask(TaskSource::MediaElement, [scope = CompletionHandlerScope(WTF::move(completionHandler)), resetPendingExitFullscreenScope = WTF::move(resetPendingExitFullscreenScope), weakThis = WeakPtr { *this }, mode, identifier = LOGIDENTIFIER] mutable {
         auto completionHandler = scope.release();
         RefPtr protectedThis = weakThis.get();
         if (!protectedThis)
@@ -583,7 +621,11 @@ void DocumentFullscreen::finishExitFullscreen(Frame& currentFrame, ExitMode mode
 
     // Let descendantDocs be an ordered set consisting of doc’s descendant browsing contexts' active documents whose fullscreen element is non-null, if any, in tree order.
     Vector<Ref<Document>> descendantDocuments;
-    for (RefPtr descendant = currentFrame.tree().traverseNext(); descendant; descendant = descendant->tree().traverseNext()) {
+    for (Ref descendant : descendantFrames(currentFrame)) {
+        if (RefPtr remoteFrame = dynamicDowncast<RemoteFrame>(descendant)) {
+            remoteFrame->setHasFullscreenElement(false);
+            continue;
+        }
         RefPtr localFrame = dynamicDowncast<LocalFrame>(descendant);
         if (!localFrame)
             continue;
@@ -654,6 +696,7 @@ void DocumentFullscreen::didExitFullscreen(CompletionHandler<void(ExceptionOr<vo
         exitedFullscreenElement->didStopBeingFullscreenElement();
 
     m_areKeysEnabledInFullscreen = false;
+    m_keyboardLockMode = FullscreenOptions::KeyboardLock::None;
     m_fullscreenElement = nullptr;
     m_pendingFullscreenElement = nullptr;
 
@@ -701,7 +744,7 @@ void DocumentFullscreen::fullyExitFullscreen()
             rawThis->m_pendingExitFullscreen = false;
     });
 
-    protect(document())->eventLoop().queueTask(TaskSource::MediaElement, [weakThis = WeakPtr { *this }, resetPendingExitFullscreenScope = WTF::move(resetPendingExitFullscreenScope), rootFrameDocument = WTF::move(rootFrameDocument), identifier = LOGIDENTIFIER] mutable {
+    protect(document())->queueTask(TaskSource::MediaElement, [weakThis = WeakPtr { *this }, resetPendingExitFullscreenScope = WTF::move(resetPendingExitFullscreenScope), rootFrameDocument = WTF::move(rootFrameDocument), identifier = LOGIDENTIFIER] mutable {
         RefPtr protectedThis = weakThis.get();
         if (!protectedThis)
             return;
@@ -724,7 +767,7 @@ void DocumentFullscreen::fullyExitFullscreen()
     });
 }
 
-static bool NODELETE hasJSEventListener(Node& node, const AtomString& eventType)
+NODELETE static bool hasJSEventListener(Node& node, const AtomString& eventType)
 {
     for (const auto& listener : node.eventListeners(eventType)) {
         if (listener->callback().type() == EventListener::JSEventListenerType)
@@ -814,6 +857,7 @@ void DocumentFullscreen::setAnimatingFullscreen(bool flag)
 
 void DocumentFullscreen::clear()
 {
+    m_keyboardLockMode = FullscreenOptions::KeyboardLock::None;
     m_pendingFullscreenElement = nullptr;
     m_fullscreenElement = nullptr;
 }

@@ -25,38 +25,77 @@
 
 #pragma once
 
+#include "GridSizeTypes.h"
 #include "GridTypeAliases.h"
 #include "LayoutUnit.h"
 #include <wtf/Function.h>
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
 class GridFormattingContext;
 class IntegrationUtils;
 class PlacedGridItem;
+struct AxisConstraint;
+struct GridItemBaselineMeasurement;
+struct UsedMargins;
 
 // When resolving intrinsic track sizes, the track sizing algorithm queries each
 // grid item for a few different sizes: its min-content contribution, its
 // max-content contribution, and its used minimum size. How each is computed
 // depends on the axis being sized, so GridItemSizingFunctions supplies them as
 // callbacks — built with inlineAxis() for columns and blockAxis() for rows.
+// All three are outer sizes.
 struct GridItemSizingFunctions {
-    GridItemSizingFunctions(Function<LayoutUnit(const PlacedGridItem&, LayoutUnit oppositeAxisConstraint)> minContentContributionFunction, Function<LayoutUnit(const PlacedGridItem&, LayoutUnit oppositeAxisConstraint)> maxContentContributionFunction,
-        Function<LayoutUnit(const PlacedGridItem&, const TrackSizingFunctionsList&, LayoutUnit borderAndPadding, LayoutUnit availableSpace, LayoutUnit oppositeAxisConstraint)> usedMinimumSizeFunction)
-            : minContentContribution(WTF::move(minContentContributionFunction))
-            , maxContentContribution(WTF::move(maxContentContributionFunction))
-            , usedMinimumSize(WTF::move(usedMinimumSizeFunction))
+    // The per-item data each callback needs, pulled off the TrackSizingItem by the
+    // converting constructors so the callbacks never see the full TrackSizingItem.
+    struct ContentContributionItem {
+        ContentContributionItem(const TrackSizingItem&);
+
+        const PlacedGridItem& gridItem;
+        const std::optional<LayoutUnit> oppositeAxisConstraint;
+        const size_t gridItemIndex;
+    };
+
+    struct UsedMinimumSizeItem {
+        UsedMinimumSizeItem(const TrackSizingItem&);
+
+        const PlacedGridItem& gridItem;
+        const LayoutUnit borderAndPadding;
+        const UsedMargins& usedMargins;
+        const std::optional<LayoutUnit> oppositeAxisConstraint;
+        const std::optional<LayoutUnit> oppositeAxisGridAreaMaximumSize;
+        const size_t gridItemIndex;
+    };
+
+    struct BaselinesItem {
+        BaselinesItem(const TrackSizingItem&);
+
+        const PlacedGridItem& gridItem;
+        const std::optional<LayoutUnit> oppositeAxisGridAreaSize;
+        const size_t gridItemIndex;
+    };
+
+    // Shared by the min-content and max-content contributions.
+    using ContentContributionFunction = Function<MarginBoxSize(const ContentContributionItem&)>;
+    using UsedMinimumSizeFunction = Function<MarginBoxSize(const UsedMinimumSizeItem&, const TrackSizingFunctionsList&, LayoutUnit gapSize, const AxisConstraint&)>;
+    using BaselinesFunction = Function<GridItemBaselineMeasurement(const BaselinesItem&)>;
+
+    GridItemSizingFunctions(ContentContributionFunction minContentContributionFunction, ContentContributionFunction maxContentContributionFunction, UsedMinimumSizeFunction usedMinimumSizeFunction,
+        BaselinesFunction baselinesFunction)
+        : minContentContribution(WTF::move(minContentContributionFunction))
+        , maxContentContribution(WTF::move(maxContentContributionFunction))
+        , usedMinimumSize(WTF::move(usedMinimumSizeFunction))
+        , baselines(WTF::move(baselinesFunction))
     {
     }
 
     static GridItemSizingFunctions inlineAxis(const IntegrationUtils&);
-    static GridItemSizingFunctions blockAxis(const GridFormattingContext&);
+    static GridItemSizingFunctions blockAxis(const GridFormattingContext&, GridItemMeasurements&);
 
-    Function<LayoutUnit(const PlacedGridItem&, LayoutUnit oppositeAxisConstraint)> minContentContribution;
-    Function<LayoutUnit(const PlacedGridItem&, LayoutUnit oppositeAxisConstraint)> maxContentContribution;
-    Function<LayoutUnit(const PlacedGridItem&, const TrackSizingFunctionsList&, LayoutUnit borderAndPadding, LayoutUnit availableSpace, LayoutUnit oppositeAxisConstraint)> usedMinimumSize;
+    ContentContributionFunction minContentContribution;
+    ContentContributionFunction maxContentContribution;
+    UsedMinimumSizeFunction usedMinimumSize;
+    BaselinesFunction baselines;
 };
 
-} // namespace Layout
-} // namespace WebCore
+} // namespace WebCore::Layout

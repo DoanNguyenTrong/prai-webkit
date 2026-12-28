@@ -29,14 +29,18 @@
 
 #include "AbortSignal.h"
 #include "Chrome.h"
+#include "CommonVM.h"
 #include "CredentialRequestCoordinatorClient.h"
 #include "DigitalCredential.h"
 #include "DigitalCredentialsRequestData.h"
 #include "DigitalCredentialsRequestDataBuilder.h"
 #include "DigitalCredentialsResponseData.h"
+#include "DigitalCredentialsSession.h"
+#include "Document.h"
 #include "DocumentSecurityOrigin.h"
 #include "ExceptionData.h"
 #include "ExceptionOr.h"
+#include "FrameDestructionObserverInlines.h"
 #include "JSDOMConvertAny.h"
 #include "JSDOMConvertInterface.h"
 #include "JSDOMConvertJSON.h"
@@ -47,6 +51,7 @@
 #include "LocalFrame.h"
 #include "Page.h"
 #include "SecurityOriginData.h"
+#include "TaskSource.h"
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/StrongInlines.h>
 #include <Logging.h>
@@ -64,28 +69,12 @@ Ref<CredentialRequestCoordinator> CredentialRequestCoordinator::create(Ref<Crede
 }
 
 CredentialRequestCoordinator::CredentialRequestCoordinator(Ref<CredentialRequestCoordinatorClient>&& client, Page& page)
-    : ActiveDOMObject(page.localTopDocument())
-    , m_client(WTF::move(client))
+    : m_client(WTF::move(client))
     , m_page(page)
 {
 }
 
-CredentialRequestCoordinator::InteractionStateGuard::InteractionStateGuard(CredentialRequestCoordinator& coordinator)
-    : m_coordinator(coordinator)
-{
-    ASSERT(coordinator.interactionState() == InteractionState::Requesting);
-}
-
-CredentialRequestCoordinator::InteractionStateGuard::~InteractionStateGuard()
-{
-    if (!m_active)
-        return;
-
-    ASSERT(m_coordinator->interactionState() == InteractionState::Requesting
-        || m_coordinator->interactionState() == InteractionState::Aborting);
-
-    m_coordinator->setInteractionState(InteractionState::Idle);
-}
+CredentialRequestCoordinator::~CredentialRequestCoordinator() = default;
 
 CredentialRequestCoordinator::InteractionState CredentialRequestCoordinator::interactionState() const
 {
@@ -115,26 +104,42 @@ void CredentialRequestCoordinator::setInteractionState(InteractionState newState
     m_interactionState = newState;
 }
 
-void CredentialRequestCoordinator::setCurrentPromise(CredentialPromise&& promise)
+void CredentialRequestCoordinator::sessionDidFinish(const DigitalCredentialsSession& session)
 {
-    ASSERT(m_interactionState == InteractionState::Requesting);
-    ASSERT(!m_currentPromise);
-    m_currentPromise = makeUnique<CredentialPromise>(WTF::move(promise));
+    if (m_activeSession.get() != &session)
+        return;
+
+    m_activeSession = nullptr;
+    setInteractionState(InteractionState::Idle);
 }
 
-CredentialPromise* CredentialRequestCoordinator::currentPromise()
+void CredentialRequestCoordinator::dismissChooser()
 {
-    return m_currentPromise.get();
+    m_client->dismissDigitalCredentialsChooser([](bool success) {
+        if (!success)
+            LOG(DigitalCredentials, "Failed to dismiss the credential chooser.");
+    });
 }
 
 void CredentialRequestCoordinator::prepareCredentialRequests(const Document& document, CredentialPromise&& promise, Vector<UnvalidatedDigitalCredentialRequest>&& unvalidatedRequests, RefPtr<AbortSignal> signal)
 {
-    if (m_interactionState != InteractionState::Idle)
-        return promise.reject(ExceptionCode::NotAllowedError, "A credential request is already in progress."_s);
+    RefPtr context = document.scriptExecutionContext();
+    if (!context)
+        return promise.reject(Exception { ExceptionCode::AbortError, "Document has no script execution context."_s });
 
-    ASSERT(!m_currentPromise);
+    if (m_interactionState != InteractionState::Idle) {
+        // The spec queues this on the *requesting* document's global, which is not the
+        // in-flight request's, so it cannot go through the active session.
+        context->queueTask(TaskSource::DOMManipulation, [promise = makeUnique<CredentialPromise>(WTF::move(promise))] mutable {
+            promise->reject(ExceptionCode::NotAllowedError, "A credential request is already in progress."_s);
+        });
+        return;
+    }
+
+    ASSERT(!m_activeSession);
     setInteractionState(InteractionState::Requesting);
-    setCurrentPromise(WTF::move(promise));
+    Ref session = DigitalCredentialsSession::create(*context, *this, WTF::move(promise));
+    m_activeSession = session.ptr();
 
     if (!m_page)
         return rejectTheCredentialRequestWith(Exception { ExceptionCode::AbortError, "Page was destroyed."_s });
@@ -149,36 +154,43 @@ void CredentialRequestCoordinator::prepareCredentialRequests(const Document& doc
 
     auto validatedCredentialRequests = validatedRequestsOrException.releaseReturnValue();
 
-    // FIXME: validatedCredentialRequests only reflects org-iso-mdoc validation, so this
-    // empty check is correct only while mdoc is the sole supported protocol; account for
-    // other protocols' surviving requests once one is added (webkit.org/b/317545).
-    if (validatedCredentialRequests.isEmpty())
+    bool hasOpenID4VPRequest = unvalidatedRequests.containsIf([](auto& request) {
+        return std::holds_alternative<OpenID4VPSignedRequest>(request)
+            || std::holds_alternative<OpenID4VPMultisignedRequest>(request)
+            || std::holds_alternative<OpenID4VPUnsignedRequest>(request);
+    });
+    bool hasValidatedRequest = validatedCredentialRequests.containsIf([](auto& request) {
+        return request.has_value();
+    });
+    if (!hasValidatedRequest && !hasOpenID4VPRequest)
         return rejectTheCredentialRequestWith(Exception { ExceptionCode::TypeError, "No valid credential requests remain after validation"_s });
 
     if (signal) {
-        ASSERT(!signal->aborted());
-        m_abortSignal = signal;
-        m_abortAlgorithmIdentifier = signal->addAlgorithm([weakThis = WeakPtr { *this }, signal = protect(signal)](JSC::JSValue reason) {
-            if (!weakThis)
+        if (signal->aborted())
+            return rejectTheCredentialRequestWith(signal->reason().getValue());
+
+        auto identifier = signal->addAlgorithm([weakThis = WeakPtr { *this }](JSC::JSValue reason) {
+            RefPtr protectedThis = weakThis;
+            if (!protectedThis)
                 return;
             LOG(DigitalCredentials, "Credential request was aborted by AbortSignal");
-            weakThis->abortTheCredentialRequest(ExceptionOr<JSC::JSValue> { WTF::move(reason) });
+            protectedThis->abortTheCredentialRequest(reason);
         });
+        session->setAbortAlgorithm(RefPtr { signal }, identifier);
     }
-
-    if (signal && signal->aborted())
-        return rejectTheCredentialRequestWith(Exception { ExceptionCode::AbortError, "Signal was already aborted."_s });
 
     initiateTheCredentialRequest(document, WTF::move(validatedCredentialRequests), WTF::move(unvalidatedRequests), signal);
 }
 
-void CredentialRequestCoordinator::initiateTheCredentialRequest(const Document& document, Vector<ValidatedDigitalCredentialRequest>&& validatedRequests, Vector<UnvalidatedDigitalCredentialRequest>&& unvalidatedRequests, RefPtr<AbortSignal> signal)
+void CredentialRequestCoordinator::initiateTheCredentialRequest(const Document& document, Vector<std::optional<ValidatedDigitalCredentialRequest>>&& validatedRequests, Vector<UnvalidatedDigitalCredentialRequest>&& unvalidatedRequests, RefPtr<AbortSignal> signal)
 {
-    auto requestDataAndRawRequests = DigitalCredentialsRequestDataBuilder::build(validatedRequests, document, WTF::move(unvalidatedRequests));
+    DigitalCredentialsSecurityOriginData origins {
+        .topOrigin = document.topOrigin().data(),
+        .documentOrigin = document.securityOrigin().data(),
+    };
+    auto requestDataAndRawRequests = DigitalCredentialsRequestDataBuilder::build(WTF::move(validatedRequests), origins, WTF::move(unvalidatedRequests));
     if (requestDataAndRawRequests.hasException())
         return rejectTheCredentialRequestWith(requestDataAndRawRequests.releaseException());
-
-    observeContext(protect(document.scriptExecutionContext()).get());
 
     auto [requestData, rawRequests] = requestDataAndRawRequests.releaseReturnValue();
 
@@ -190,77 +202,72 @@ void CredentialRequestCoordinator::initiateTheCredentialRequest(const Document& 
         requestingFrameID,
         WTF::move(rawRequests),
         requestData,
-        [weakThis = WeakPtr { *this }, signal](Expected<DigitalCredentialsResponseData, ExceptionData>&& responseOrException) {
+        [weakThis = WeakPtr { *this }, session = m_activeSession, signal](std::expected<DigitalCredentialsResponseData, ExceptionData>&& responseOrException) {
             if (RefPtr protectedThis = weakThis.get())
-                protectedThis->processCredentialChooserResponse(WTF::move(responseOrException), signal);
+                protectedThis->processCredentialChooserResponse(WTF::move(responseOrException), *session, signal);
         });
 }
 
-void CredentialRequestCoordinator::processCredentialChooserResponse(Expected<DigitalCredentialsResponseData, ExceptionData>&& responseOrException, RefPtr<AbortSignal> signal)
+void CredentialRequestCoordinator::processCredentialChooserResponse(std::expected<DigitalCredentialsResponseData, ExceptionData>&& responseOrException, DigitalCredentialsSession& session, RefPtr<AbortSignal> signal)
 {
-    if (signal && signal->aborted()) {
-        LOG(DigitalCredentials, "Credential chooser response received after AbortSignal aborted");
-        abortTheCredentialRequest(ExceptionOr<JSC::JSValue> { signal->reason().getValue() });
+    if (m_activeSession.get() != &session) {
+        LOG(DigitalCredentials, "Ignoring credential chooser response for a request that has already settled.");
         return;
     }
 
-    // A parked "wait" reply released during abort/teardown can arrive after the
-    // request already left Requesting; it is moot, so return before the guard.
+    if (signal && signal->aborted()) {
+        LOG(DigitalCredentials, "Credential chooser response received after AbortSignal aborted");
+        abortTheCredentialRequest(signal->reason().getValue());
+        return;
+    }
+
     if (m_interactionState != InteractionState::Requesting) {
         LOG(DigitalCredentials, "Ignoring credential chooser response received while not in the Requesting state.");
         return;
     }
 
-    InteractionStateGuard guard(*this);
-
-    if (!m_currentPromise) {
-        LOG(DigitalCredentials, "No current promise in coordinator.");
-        ASSERT_NOT_REACHED();
-        return;
-    }
-
-    guard.deactivate();
-
     if (!responseOrException)
-        return settleTheCredentialRequest(responseOrException.error().toException());
+        return rejectTheCredentialRequestWith(responseOrException.error().toException());
 
     auto& responseData = responseOrException.value();
 
     if (responseData.responseDataJSON.isEmpty())
-        return settleTheCredentialRequest(Exception { ExceptionCode::NotAllowedError, "The user cancelled the credential request."_s });
+        return rejectTheCredentialRequestWith(Exception { ExceptionCode::NotAllowedError, "The user cancelled the credential request."_s });
 
-    auto parsedObject = parseDigitalCredentialsResponseData(responseData.responseDataJSON);
+    protect(session)->queueSettlement([weakThis = WeakPtr { *this }, responseDataJSON = responseData.responseDataJSON, protocol = responseData.protocol](auto& promise) mutable {
+        RefPtr protectedThis = weakThis.get();
+        if (!protectedThis) {
+            promise.reject(Exception { ExceptionCode::AbortError, "Page was destroyed."_s });
+            return;
+        }
 
-    if (parsedObject.hasException())
-        return settleTheCredentialRequest(parsedObject.releaseException());
+        // The promise lives in the realm of the document that called get(), which may be a subframe.
+        auto* promiseObject = promise.promise().getObject();
+        if (!promiseObject) {
+            promise.reject(Exception { ExceptionCode::AbortError, "No JavaScript global object available."_s });
+            return;
+        }
 
-    if (!parsedObject.returnValue())
-        return settleTheCredentialRequest(Exception { ExceptionCode::TypeError, "No parsed object."_s });
-
-    auto returnValue = parsedObject.releaseReturnValue();
-    Ref credential = DigitalCredential::create({ returnValue->vm(), returnValue }, responseData.protocol);
-
-    settleTheCredentialRequest(credential.ptr());
+        JSC::JSLockHolder lock(promiseObject->vm());
+        auto parsedObject = protectedThis->parseDigitalCredentialsResponseData(*promiseObject->realm(), responseDataJSON);
+        if (parsedObject.hasException())
+            promise.reject(parsedObject.releaseException());
+        else if (!parsedObject.returnValue())
+            promise.reject(Exception { ExceptionCode::TypeError, "Parsed JSON data is not an object."_s });
+        else {
+            auto returnValue = parsedObject.releaseReturnValue();
+            Ref credential = DigitalCredential::create({ returnValue->vm(), returnValue }, protocol);
+            promise.resolve(credential.ptr());
+        }
+    });
 }
 
-ExceptionOr<JSC::JSObject*> CredentialRequestCoordinator::parseDigitalCredentialsResponseData(const String& responseDataJSON) const
+ExceptionOr<JSC::JSObject*> CredentialRequestCoordinator::parseDigitalCredentialsResponseData(JSC::JSGlobalObject& globalObject, const String& responseDataJSON) const
 {
-    RefPtr page = m_page.get();
-    if (!page)
-        return Exception { ExceptionCode::AbortError, "Page was destroyed."_s };
-
-    RefPtr document = page->localTopDocument();
-    if (!document)
-        return Exception { ExceptionCode::AbortError, "No Document."_s };
-
-    auto* globalObject = document->globalObject();
-    if (!globalObject)
-        return Exception { ExceptionCode::AbortError, "No JavaScript global object available."_s };
-
-    JSC::VM& vm = globalObject->vm();
+    JSC::VM& vm = globalObject.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSC::JSLockHolder lock(globalObject);
-    auto parsedJSON = JSC::JSONParse(globalObject, responseDataJSON);
+    JSC::JSLockHolder lock(&globalObject);
+    auto parsedJSON = JSC::JSONParse(&globalObject, responseDataJSON);
 
     if (!parsedJSON)
         return Exception { ExceptionCode::SyntaxError, "Failed to parse response JSON data."_s };
@@ -283,128 +290,43 @@ ExceptionOr<JSC::JSObject*> CredentialRequestCoordinator::parseDigitalCredential
 void CredentialRequestCoordinator::rejectTheCredentialRequestWith(Exception&& exception)
 {
     ASSERT(m_interactionState != InteractionState::Idle);
-    ASSERT(m_currentPromise);
-    clearAbortAlgorithm();
-    m_currentPromise->reject(WTF::move(exception));
-    m_currentPromise.reset();
-    setInteractionState(InteractionState::Idle);
-}
 
-void CredentialRequestCoordinator::settleTheCredentialRequest(ExceptionOr<RefPtr<BasicCredential>>&& result)
-{
-    clearAbortAlgorithm();
+    RefPtr session = m_activeSession;
+    if (!session)
+        return;
 
-    auto promise = WTF::move(m_currentPromise);
-    m_currentPromise.reset();
-
-    ASSERT(m_interactionState == InteractionState::Requesting || m_interactionState == InteractionState::Aborting);
-
-    m_client->dismissDigitalCredentialsChooser([weakThis = WeakPtr { *this }, promise = WTF::move(promise), result = WTF::move(result)](bool success) mutable {
-        if (!success)
-            LOG(DigitalCredentials, "Failed to dismiss the credential chooser.");
-
-        if (auto* rawThis = weakThis.get())
-            rawThis->setInteractionState(InteractionState::Idle);
-
-        if (!promise)
-            return;
-
-        if (result.hasException())
-            promise->reject(result.releaseException());
-        else
-            promise->resolve(result.releaseReturnValue().get());
+    session->queueSettlement([exception = WTF::move(exception)](auto& promise) mutable {
+        promise.reject(WTF::move(exception));
     });
 }
 
-void CredentialRequestCoordinator::clearAbortAlgorithm()
+void CredentialRequestCoordinator::abortTheCredentialRequest(JSC::JSValue reason)
 {
-    if (!m_abortAlgorithmIdentifier)
+    RefPtr session = m_activeSession;
+    if (!session || !session->hasPromise())
         return;
 
-    RefPtr signal = m_abortSignal;
-    if (signal)
-        signal->removeAlgorithm(*m_abortAlgorithmIdentifier);
-
-    m_abortAlgorithmIdentifier.reset();
-    m_abortSignal = nullptr;
-}
-
-void CredentialRequestCoordinator::abortTheCredentialRequest(ExceptionOr<JSC::JSValue>&& reason)
-{
-    clearAbortAlgorithm();
-    if (m_interactionState == InteractionState::Idle) {
-        ASSERT(!m_currentPromise);
+    if (m_interactionState != InteractionState::Requesting)
         return;
-    }
-
-    if (m_interactionState == InteractionState::Aborting) {
-        ASSERT(!m_currentPromise);
-        return;
-    }
-
-    if (m_interactionState != InteractionState::Requesting) {
-        LOG(DigitalCredentials, "Cannot abort the credential request when it is not presenting.");
-        return;
-    }
 
     setInteractionState(InteractionState::Aborting);
-
-    auto promise = WTF::move(m_currentPromise);
-    m_currentPromise.reset();
-
-    std::optional<Exception> abortException;
-    std::optional<JSC::Strong<JSC::Unknown>> protectedReason;
-
-    if (reason.hasException())
-        abortException = reason.releaseException();
-    else {
-        auto jsReason = reason.releaseReturnValue();
-        if (RefPtr page = m_page.get()) {
-            if (RefPtr document = page->localTopDocument()) {
-                if (auto* globalObject = document->globalObject()) {
-                    JSC::VM& vm = globalObject->vm();
-                    JSC::JSLockHolder lock(globalObject);
-                    protectedReason.emplace(vm, WTF::move(jsReason));
-                }
-            }
-        }
-    }
-
-    m_client->dismissDigitalCredentialsChooser(
-        [weakThis = WeakPtr { *this }, promise = WTF::move(promise), abortException = WTF::move(abortException), protectedReason = WTF::move(protectedReason)](bool success) mutable {
-            if (!success)
-                LOG(DigitalCredentials, "Failed to dismiss the credential chooser.");
-
-            if (auto* rawThis = weakThis.get())
-                rawThis->setInteractionState(InteractionState::Idle);
-
-            if (!promise)
-                return;
-
-            if (abortException)
-                return promise->reject(WTF::move(*abortException));
-
-            if (protectedReason)
-                return promise->rejectType<IDLAny>(protectedReason->get());
-
-            promise->reject(ExceptionCode::AbortError);
-        });
+    dismissChooser();
+    rejectTheCredentialRequestWith(reason);
 }
 
-void CredentialRequestCoordinator::contextDestroyed()
+void CredentialRequestCoordinator::rejectTheCredentialRequestWith(JSC::JSValue reason)
 {
-    LOG(DigitalCredentials, "The context we were observing got destroyed");
-    abortTheCredentialRequest(Exception { ExceptionCode::AbortError, "script execution context was destroyed."_s });
-};
+    ASSERT(m_interactionState != InteractionState::Idle);
 
-CredentialRequestCoordinator::~CredentialRequestCoordinator()
-{
-    clearAbortAlgorithm();
+    RefPtr session = m_activeSession;
+    if (!session)
+        return;
 
-    if (m_currentPromise) {
-        m_currentPromise->reject(ExceptionCode::AbortError);
-        m_currentPromise.reset();
-    }
+    Ref vm = commonVM();
+    JSC::JSLockHolder lock(vm);
+    session->queueSettlement([reason = JSC::Strong<JSC::Unknown> { vm, reason }](auto& promise) {
+        promise.template rejectType<IDLAny>(reason.get());
+    });
 }
 
 } // namespace WebCore

@@ -27,7 +27,6 @@
 #include "WebKit2Initialize.h"
 
 #include <JavaScriptCore/InitializeThreading.h>
-#include <WebCore/CommonAtomStrings.h>
 #include <WebCore/WebCoreJITOperations.h>
 #include <wtf/MainThread.h>
 #include <wtf/RefCounted.h>
@@ -41,7 +40,6 @@ void InitializeWebKit2()
 {
     JSC::initialize();
     WTF::initializeMainThread();
-    WebCore::initializeCommonAtomStrings();
 
     WTF::RefCountDebuggerBase::enableThreadingChecksGlobally();
 

@@ -31,6 +31,7 @@
 #import "Helpers/cocoa/TestCocoa.h"
 #import "Helpers/cocoa/TestNavigationDelegate.h"
 #import "Helpers/cocoa/TestUIDelegate.h"
+#import "Helpers/cocoa/TestWKWebView.h"
 #import "TestURLSchemeHandler.h"
 #import <WebKit/WKContentRuleList.h>
 #import <WebKit/WKContentRuleListStorePrivate.h>
@@ -44,13 +45,40 @@
 #import <wtf/RetainPtr.h>
 #import <wtf/StdLibExtras.h>
 #import <wtf/Vector.h>
+#import <wtf/darwin/DispatchExtras.h>
 #import <wtf/text/WTFString.h>
+
+static RetainPtr<NSURL>& testStoreURL()
+{
+    static RetainPtr<NSURL> url;
+    return url;
+}
+
+static RetainPtr<WKContentRuleListStore>& testStore()
+{
+    static RetainPtr<WKContentRuleListStore> store;
+    return store;
+}
+
+// Each test uses its own store, backed by a unique temporary directory, so that tests can safely run in parallel.
+static WKContentRuleListStore *testRuleListStore()
+{
+    return testStore().get();
+}
 
 class WKContentRuleListStoreTest : public testing::Test {
 public:
-    virtual void SetUp()
+    void SetUp() override
     {
-        [[WKContentRuleListStore defaultStore] _removeAllContentRuleLists];
+        testStoreURL() = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"ContentRuleListTest-%@", NSUUID.UUID.UUIDString]] isDirectory:YES];
+        testStore() = [WKContentRuleListStore storeWithURL:testStoreURL().get()];
+    }
+
+    void TearDown() override
+    {
+        testStore() = nil;
+        [NSFileManager.defaultManager removeItemAtURL:testStoreURL().get() error:nil];
+        testStoreURL() = nil;
     }
 };
 
@@ -59,7 +87,7 @@ static NSString *basicFilter = @"[{\"action\":{\"type\":\"block\"},\"trigger\":{
 TEST_F(WKContentRuleListStoreTest, Compile)
 {
     __block bool doneCompiling = false;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
     
         EXPECT_NOT_NULL(filter);
         EXPECT_NULL(error);
@@ -79,7 +107,7 @@ static void checkDomain(NSError *error)
 TEST_F(WKContentRuleListStoreTest, InvalidRuleList)
 {
     __block bool doneCompiling = false;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:invalidFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:invalidFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
     
         EXPECT_NULL(filter);
         EXPECT_NOT_NULL(error);
@@ -95,7 +123,7 @@ TEST_F(WKContentRuleListStoreTest, InvalidRuleList)
 TEST_F(WKContentRuleListStoreTest, Lookup)
 {
     __block bool doneCompiling = false;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
     
         EXPECT_NOT_NULL(filter);
         EXPECT_NULL(error);
@@ -105,7 +133,7 @@ TEST_F(WKContentRuleListStoreTest, Lookup)
     TestWebKitAPI::Util::run(&doneCompiling);
 
     __block bool doneLookingUp = false;
-    [[WKContentRuleListStore defaultStore] lookUpContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() lookUpContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(WKContentRuleList *filter, NSError *error) {
 
         EXPECT_STREQ(filter.identifier.UTF8String, "TestRuleList");
         EXPECT_NOT_NULL(filter);
@@ -122,11 +150,11 @@ TEST_F(WKContentRuleListStoreTest, EncodedIdentifier)
     // the filesystem changes it to U+0041 followed by U+0308
     NSString *identifier = @":;%25%+25И😍";
     __block bool done = false;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:identifier encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:identifier encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
 
         EXPECT_STREQ(filter.identifier.UTF8String, identifier.UTF8String);
 
-        [[WKContentRuleListStore defaultStore] getAvailableContentRuleListIdentifiers:^(NSArray<NSString *> *identifiers) {
+        [testRuleListStore() getAvailableContentRuleListIdentifiers:^(NSArray<NSString *> *identifiers) {
             EXPECT_EQ(identifiers.count, 1u);
             EXPECT_EQ(identifiers[0].length, identifier.length);
             EXPECT_STREQ(identifiers[0].UTF8String, identifier.UTF8String);
@@ -140,7 +168,7 @@ TEST_F(WKContentRuleListStoreTest, EncodedIdentifier)
 TEST_F(WKContentRuleListStoreTest, NonExistingIdentifierLookup)
 {
     __block bool doneLookingUp = false;
-    [[WKContentRuleListStore defaultStore] lookUpContentRuleListForIdentifier:@"DoesNotExist" completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() lookUpContentRuleListForIdentifier:@"DoesNotExist" completionHandler:^(WKContentRuleList *filter, NSError *error) {
     
         EXPECT_NULL(filter);
         EXPECT_NOT_NULL(error);
@@ -156,7 +184,7 @@ TEST_F(WKContentRuleListStoreTest, NonExistingIdentifierLookup)
 TEST_F(WKContentRuleListStoreTest, VersionMismatch)
 {
     __block bool doneCompiling = false;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
         EXPECT_NOT_NULL(filter);
         EXPECT_NULL(error);
 
@@ -165,10 +193,10 @@ TEST_F(WKContentRuleListStoreTest, VersionMismatch)
 
     TestWebKitAPI::Util::run(&doneCompiling);
 
-    [[WKContentRuleListStore defaultStore] _invalidateContentRuleListVersionForIdentifier:@"TestRuleList"];
+    [testRuleListStore() _invalidateContentRuleListVersionForIdentifier:@"TestRuleList"];
 
     __block bool doneLookingUp = false;
-    [[WKContentRuleListStore defaultStore] lookUpContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() lookUpContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(WKContentRuleList *filter, NSError *error) {
         EXPECT_NOT_NULL(filter);
         EXPECT_NULL(error);
 
@@ -178,7 +206,7 @@ TEST_F(WKContentRuleListStoreTest, VersionMismatch)
     TestWebKitAPI::Util::run(&doneLookingUp);
 
     __block bool doneGettingSource = false;
-    [[WKContentRuleListStore defaultStore] _getContentRuleListSourceForIdentifier:@"TestRuleList" completionHandler:^(NSString* source) {
+    [testRuleListStore() _getContentRuleListSourceForIdentifier:@"TestRuleList" completionHandler:^(NSString* source) {
         EXPECT_NOT_NULL(source);
         EXPECT_NS_EQUAL(source, basicFilter);
 
@@ -188,10 +216,86 @@ TEST_F(WKContentRuleListStoreTest, VersionMismatch)
     TestWebKitAPI::Util::run(&doneGettingSource);
 }
 
+static NSURL *storedRuleListFileURL(NSString *identifier)
+{
+    return [testStoreURL() URLByAppendingPathComponent:[@"ContentRuleList-" stringByAppendingString:identifier]];
+}
+
+static uint32_t fileVersionOfRuleList(NSURL *fileURL)
+{
+    RetainPtr data = [NSData dataWithContentsOfURL:fileURL];
+    uint32_t version = 0;
+    if (data.get().length >= sizeof(version))
+        [data getBytes:&version length:sizeof(version)];
+    return version;
+}
+
+static void compileTestRuleList(NSString *identifier, NSString *encodedContentRuleList)
+{
+    __block bool doneCompiling = false;
+    [testRuleListStore() compileContentRuleListForIdentifier:identifier encodedContentRuleList:encodedContentRuleList completionHandler:^(WKContentRuleList *ruleList, NSError *error) {
+        EXPECT_NOT_NULL(ruleList);
+        EXPECT_NULL(error);
+
+        doneCompiling = true;
+    }];
+
+    TestWebKitAPI::Util::run(&doneCompiling);
+}
+
+// Writes a rule list from an older file version outside the store's own naming scheme, like a web extension's declarativeNetRequest rules.
+static RetainPtr<NSURL> makeStaleRuleListFile(NSString *encodedContentRuleList, NSString *fileName)
+{
+    compileTestRuleList(@"StaleRuleList", encodedContentRuleList);
+    [testRuleListStore() _invalidateContentRuleListVersionForIdentifier:@"StaleRuleList"];
+
+    RetainPtr directoryURL = [testStoreURL() URLByAppendingPathComponent:@"ExternalRuleLists" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:directoryURL.get() withIntermediateDirectories:YES attributes:nil error:nil];
+
+    RetainPtr fileURL = [directoryURL URLByAppendingPathComponent:fileName];
+    NSError *copyError = nil;
+    [NSFileManager.defaultManager copyItemAtURL:storedRuleListFileURL(@"StaleRuleList") toURL:fileURL.get() error:&copyError];
+    EXPECT_NULL(copyError);
+
+    return fileURL;
+}
+
+static void checkVersionMismatchRecompilesFileAtLookupPath(NSString *encodedContentRuleList, BOOL cssSelectorsAllowed)
+{
+    compileTestRuleList(@"CurrentRuleList", encodedContentRuleList);
+    uint32_t currentVersion = fileVersionOfRuleList(storedRuleListFileURL(@"CurrentRuleList"));
+
+    RetainPtr staleFileURL = makeStaleRuleListFile(encodedContentRuleList, @"DeclarativeNetRequestContentRuleList.data");
+    EXPECT_NE(fileVersionOfRuleList(staleFileURL.get()), currentVersion);
+
+    __block bool doneLookingUp = false;
+    [testRuleListStore() _lookUpContentRuleListFileAtURL:staleFileURL.get() identifier:@"ExtensionRuleList" cssSelectorsAllowed:cssSelectorsAllowed completionHandler:^(WKContentRuleList *ruleList, NSError *error) {
+        EXPECT_NOT_NULL(ruleList);
+        EXPECT_NULL(error);
+
+        doneLookingUp = true;
+    }];
+
+    TestWebKitAPI::Util::run(&doneLookingUp);
+
+    EXPECT_EQ(fileVersionOfRuleList(staleFileURL.get()), currentVersion);
+    EXPECT_FALSE([NSFileManager.defaultManager fileExistsAtPath:storedRuleListFileURL(@"ExtensionRuleList").path]);
+}
+
+TEST_F(WKContentRuleListStoreTest, VersionMismatchRecompilesFileAtLookupPath)
+{
+    checkVersionMismatchRecompilesFileAtLookupPath(basicFilter, YES);
+}
+
+TEST_F(WKContentRuleListStoreTest, VersionMismatchRecompilesFileAtLookupPathWithoutCSSSelectors)
+{
+    checkVersionMismatchRecompilesFileAtLookupPath(basicFilter, NO);
+}
+
 TEST_F(WKContentRuleListStoreTest, CorruptHeaderEmpty)
 {
     __block bool doneCompiling = false;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
         EXPECT_NOT_NULL(filter);
         EXPECT_NULL(error);
 
@@ -200,10 +304,10 @@ TEST_F(WKContentRuleListStoreTest, CorruptHeaderEmpty)
 
     TestWebKitAPI::Util::run(&doneCompiling);
 
-    [[WKContentRuleListStore defaultStore] _corruptContentRuleListHeaderForIdentifier:@"TestRuleList" usingCurrentVersion:NO];
+    [testRuleListStore() _corruptContentRuleListHeaderForIdentifier:@"TestRuleList" usingCurrentVersion:NO];
 
     __block bool doneLookingUp = false;
-    [[WKContentRuleListStore defaultStore] lookUpContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() lookUpContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(WKContentRuleList *filter, NSError *error) {
         EXPECT_NULL(filter);
         EXPECT_NOT_NULL(error);
         checkDomain(error);
@@ -216,7 +320,7 @@ TEST_F(WKContentRuleListStoreTest, CorruptHeaderEmpty)
     TestWebKitAPI::Util::run(&doneLookingUp);
 
     __block bool doneGettingSource = false;
-    [[WKContentRuleListStore defaultStore] _getContentRuleListSourceForIdentifier:@"TestRuleList" completionHandler:^(NSString* source) {
+    [testRuleListStore() _getContentRuleListSourceForIdentifier:@"TestRuleList" completionHandler:^(NSString* source) {
         EXPECT_NULL(source);
 
         doneGettingSource = true;
@@ -228,7 +332,7 @@ TEST_F(WKContentRuleListStoreTest, CorruptHeaderEmpty)
 TEST_F(WKContentRuleListStoreTest, CorruptHeaderRandom)
 {
     __block bool doneCompiling = false;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error)
+    [testRuleListStore() compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error)
     {
         EXPECT_NOT_NULL(filter);
         EXPECT_NULL(error);
@@ -238,10 +342,10 @@ TEST_F(WKContentRuleListStoreTest, CorruptHeaderRandom)
 
     TestWebKitAPI::Util::run(&doneCompiling);
 
-    [[WKContentRuleListStore defaultStore] _corruptContentRuleListHeaderForIdentifier:@"TestRuleList" usingCurrentVersion:YES];
+    [testRuleListStore() _corruptContentRuleListHeaderForIdentifier:@"TestRuleList" usingCurrentVersion:YES];
 
     __block bool doneLookingUp = false;
-    [[WKContentRuleListStore defaultStore] lookUpContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(WKContentRuleList *filter, NSError *error)
+    [testRuleListStore() lookUpContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(WKContentRuleList *filter, NSError *error)
     {
         EXPECT_NULL(filter);
         EXPECT_NOT_NULL(error);
@@ -255,7 +359,7 @@ TEST_F(WKContentRuleListStoreTest, CorruptHeaderRandom)
     TestWebKitAPI::Util::run(&doneLookingUp);
 
     __block bool doneGettingSource = false;
-    [[WKContentRuleListStore defaultStore] _getContentRuleListSourceForIdentifier:@"TestRuleList" completionHandler:^(NSString* source) {
+    [testRuleListStore() _getContentRuleListSourceForIdentifier:@"TestRuleList" completionHandler:^(NSString* source) {
         EXPECT_NULL(source);
 
         doneGettingSource = true;
@@ -268,7 +372,7 @@ TEST_F(WKContentRuleListStoreTest, CorruptURLFilter)
 {
     NSString* contentBlocker = @"[{\"action\":{\"type\":\"css-display-none\",\"selector\":\".hidden\"},\"trigger\":{\"url-filter\":\".*\"}}]";
     __block bool doneCompiling = false;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"CorruptURLFilter" encodedContentRuleList:contentBlocker completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:@"CorruptURLFilter" encodedContentRuleList:contentBlocker completionHandler:^(WKContentRuleList *filter, NSError *error) {
 
         EXPECT_NOT_NULL(filter);
         EXPECT_NULL(error);
@@ -276,10 +380,10 @@ TEST_F(WKContentRuleListStoreTest, CorruptURLFilter)
         doneCompiling = true;
     }];
     TestWebKitAPI::Util::run(&doneCompiling);
-    [[WKContentRuleListStore defaultStore] _corruptContentRuleListActionsMatchingEverythingForIdentifier:@"CorruptURLFilter"];
+    [testRuleListStore() _corruptContentRuleListActionsMatchingEverythingForIdentifier:@"CorruptURLFilter"];
 
     __block bool doneLookingUp = false;
-    [[WKContentRuleListStore defaultStore] lookUpContentRuleListForIdentifier:@"CorruptURLFilter" completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() lookUpContentRuleListForIdentifier:@"CorruptURLFilter" completionHandler:^(WKContentRuleList *filter, NSError *error) {
         EXPECT_NULL(filter);
         EXPECT_NOT_NULL(error);
         checkDomain(error);
@@ -294,7 +398,7 @@ TEST_F(WKContentRuleListStoreTest, CorruptURLFilter)
 TEST_F(WKContentRuleListStoreTest, InvalidHeader)
 {
     __block bool doneCompiling = false;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
         EXPECT_NOT_NULL(filter);
         EXPECT_NULL(error);
 
@@ -303,10 +407,10 @@ TEST_F(WKContentRuleListStoreTest, InvalidHeader)
 
     TestWebKitAPI::Util::run(&doneCompiling);
 
-    [[WKContentRuleListStore defaultStore] _invalidateContentRuleListHeaderForIdentifier:@"TestRuleList"];
+    [testRuleListStore() _invalidateContentRuleListHeaderForIdentifier:@"TestRuleList"];
 
     __block bool doneLookingUp = false;
-    [[WKContentRuleListStore defaultStore] lookUpContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() lookUpContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(WKContentRuleList *filter, NSError *error) {
         EXPECT_NULL(filter);
         EXPECT_NOT_NULL(error);
         checkDomain(error);
@@ -319,7 +423,7 @@ TEST_F(WKContentRuleListStoreTest, InvalidHeader)
     TestWebKitAPI::Util::run(&doneLookingUp);
 
     __block bool doneGettingSource = false;
-    [[WKContentRuleListStore defaultStore] _getContentRuleListSourceForIdentifier:@"TestRuleList" completionHandler:^(NSString* source) {
+    [testRuleListStore() _getContentRuleListSourceForIdentifier:@"TestRuleList" completionHandler:^(NSString* source) {
         EXPECT_NULL(source);
 
         doneGettingSource = true;
@@ -331,7 +435,7 @@ TEST_F(WKContentRuleListStoreTest, InvalidHeader)
 TEST_F(WKContentRuleListStoreTest, Removal)
 {
     __block bool doneCompiling = false;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
     
         EXPECT_NOT_NULL(filter);
         EXPECT_NULL(error);
@@ -341,7 +445,7 @@ TEST_F(WKContentRuleListStoreTest, Removal)
     TestWebKitAPI::Util::run(&doneCompiling);
 
     __block bool doneRemoving = false;
-    [[WKContentRuleListStore defaultStore] removeContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(NSError *error) {
+    [testRuleListStore() removeContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(NSError *error) {
         EXPECT_NULL(error);
 
         doneRemoving = true;
@@ -367,18 +471,21 @@ TEST_F(WKContentRuleListStoreTest, CrossOriginCookieBlocking)
             while (true) {
                 auto request = co_await connection.awaitableReceiveHTTPRequest();
                 auto path = HTTPServer::parsePath(request);
+                std::optional<bool> pendingCookieResult;
                 auto response = [&] {
                     if (path == "/com"_s)
                         return HTTPResponse({ { "Set-Cookie"_s, "testCookie=42; Path=/; SameSite=None; Secure"_s } }, "<script>alert('hi')</script>"_s);
                     if (path == "/org"_s)
                         return HTTPResponse("<script>fetch('https://example.com/cookie-check', {credentials: 'include'})</script>"_s);
                     if (path == "/cookie-check"_s) {
-                        requestHadCookieResult = contains(request.span(), "Cookie: testCookie=42"_span);
+                        pendingCookieResult = contains(request.span(), "Cookie: testCookie=42"_span);
                         return HTTPResponse("hi"_s);
                     }
                     RELEASE_ASSERT_NOT_REACHED();
                 }();
                 co_await connection.awaitableSend(response.serialize());
+                if (pendingCookieResult)
+                    requestHadCookieResult = pendingCookieResult;
             }
         }, HTTPServer::Protocol::HttpsProxy);
 
@@ -403,7 +510,7 @@ TEST_F(WKContentRuleListStoreTest, CrossOriginCookieBlocking)
         if (blockCookies) {
             __block bool doneCompiling { false };
             NSString *json = @"[{\"action\":{\"type\":\"block-cookies\"},\"trigger\":{\"url-filter\":\"cookie-check\"}}]";
-            [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"TestBlockCookies" encodedContentRuleList:json completionHandler:^(WKContentRuleList *compiledRuleList, NSError *error) {
+            [testRuleListStore() compileContentRuleListForIdentifier:@"TestBlockCookies" encodedContentRuleList:json completionHandler:^(WKContentRuleList *compiledRuleList, NSError *error) {
                 EXPECT_FALSE(error);
                 [[viewConfiguration userContentController] addContentRuleList:compiledRuleList];
                 doneCompiling = true;
@@ -434,7 +541,7 @@ TEST_F(WKContentRuleListStoreTest, CrossOriginCookieBlocking)
 TEST_F(WKContentRuleListStoreTest, NonExistingIdentifierRemove)
 {
     __block bool doneRemoving = false;
-    [[WKContentRuleListStore defaultStore] removeContentRuleListForIdentifier:@"DoesNotExist" completionHandler:^(NSError *error) {
+    [testRuleListStore() removeContentRuleListForIdentifier:@"DoesNotExist" completionHandler:^(NSError *error) {
         EXPECT_NOT_NULL(error);
         checkDomain(error);
         EXPECT_EQ(error.code, WKErrorContentRuleListStoreRemoveFailed);
@@ -447,7 +554,7 @@ TEST_F(WKContentRuleListStoreTest, NonExistingIdentifierRemove)
 
 TEST_F(WKContentRuleListStoreTest, NonDefaultStore)
 {
-    NSURL *tempDir = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"ContentRuleListTest"] isDirectory:YES];
+    NSURL *tempDir = [testStoreURL() URLByAppendingPathComponent:@"NonDefaultStore" isDirectory:YES];
     WKContentRuleListStore *store = [WKContentRuleListStore storeWithURL:tempDir];
     NSString *identifier = @"TestRuleList";
     NSString *fileName = @"ContentRuleList-TestRuleList";
@@ -503,13 +610,13 @@ TEST_F(WKContentRuleListStoreTest, NonDefaultStore)
 TEST_F(WKContentRuleListStoreTest, MultipleRuleLists)
 {
     __block bool done = false;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"FirstRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:@"FirstRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
         EXPECT_NOT_NULL(filter);
         EXPECT_NULL(error);
-        [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"SecondRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+        [testRuleListStore() compileContentRuleListForIdentifier:@"SecondRuleList" encodedContentRuleList:basicFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
             EXPECT_NOT_NULL(filter);
             EXPECT_NULL(error);
-            [[WKContentRuleListStore defaultStore] getAvailableContentRuleListIdentifiers:^(NSArray<NSString *> *identifiers) {
+            [testRuleListStore() getAvailableContentRuleListIdentifiers:^(NSArray<NSString *> *identifiers) {
                 EXPECT_NOT_NULL(identifiers);
                 EXPECT_EQ(identifiers.count, 2u);
                 EXPECT_STREQ(identifiers[0].UTF8String, "FirstRuleList");
@@ -524,7 +631,7 @@ TEST_F(WKContentRuleListStoreTest, MultipleRuleLists)
 TEST_F(WKContentRuleListStoreTest, NonASCIISource)
 {
     static NSString *nonASCIIFilter = @"[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*webkit.org\"}, \"unused\":\"ðŸ’©\"}]";
-    NSURL *tempDir = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"ContentRuleListTest"] isDirectory:YES];
+    NSURL *tempDir = [testStoreURL() URLByAppendingPathComponent:@"NonASCIISource" isDirectory:YES];
     WKContentRuleListStore *store = [WKContentRuleListStore storeWithURL:tempDir];
     NSString *identifier = @"TestRuleList";
     NSString *fileName = @"ContentRuleList-TestRuleList";
@@ -548,7 +655,7 @@ TEST_F(WKContentRuleListStoreTest, NonASCIISource)
     TestWebKitAPI::Util::run(&done);
 }
 
-static size_t alertCount { 0 };
+static size_t contentExtensionAlertCount { 0 };
 static bool contentExtensionReceivedAlert { false };
 
 @interface ContentRuleListDelegate : NSObject <WKUIDelegate>
@@ -558,7 +665,7 @@ static bool contentExtensionReceivedAlert { false };
 
 - (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler
 {
-    switch (alertCount++) {
+    switch (contentExtensionAlertCount++) {
     case 0:
         // Default behavior.
         EXPECT_STREQ("content blockers enabled", message.UTF8String);
@@ -578,12 +685,12 @@ static bool contentExtensionReceivedAlert { false };
 
 TEST_F(WKContentRuleListStoreTest, AddRemove)
 {
-    [[WKContentRuleListStore defaultStore] _removeAllContentRuleLists];
+    [testRuleListStore() _removeAllContentRuleLists];
 
     __block bool doneCompiling = false;
     NSString* contentBlocker = @"[{\"action\":{\"type\":\"css-display-none\",\"selector\":\".hidden\"},\"trigger\":{\"url-filter\":\".*\"}}]";
     __block RetainPtr<WKContentRuleList> ruleList;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"TestAddRemove" encodedContentRuleList:contentBlocker completionHandler:^(WKContentRuleList *compiledRuleList, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:@"TestAddRemove" encodedContentRuleList:contentBlocker completionHandler:^(WKContentRuleList *compiledRuleList, NSError *error) {
         EXPECT_TRUE(error == nil);
         ruleList = compiledRuleList;
         doneCompiling = true;
@@ -600,7 +707,7 @@ TEST_F(WKContentRuleListStoreTest, AddRemove)
     [webView setUIDelegate:delegate.get()];
 
     NSURLRequest *request = [NSURLRequest requestWithURL:[NSBundle.test_resourcesBundle URLForResource:@"contentBlockerCheck" withExtension:@"html"]];
-    alertCount = 0;
+    contentExtensionAlertCount = 0;
     contentExtensionReceivedAlert = false;
     [webView loadRequest:request];
     TestWebKitAPI::Util::run(&contentExtensionReceivedAlert);
@@ -615,7 +722,7 @@ TEST_F(WKContentRuleListStoreTest, AddRemove)
 #if PLATFORM(IOS_FAMILY)
 TEST_F(WKContentRuleListStoreTest, UnsafeMMap)
 {
-    RetainPtr<NSString> tempDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"UnsafeMMapTest"];
+    RetainPtr<NSString> tempDir = [testStoreURL() URLByAppendingPathComponent:@"UnsafeMMapTest" isDirectory:YES].path;
     RetainPtr<WKContentRuleListStore> store = [WKContentRuleListStore storeWithURL:[NSURL fileURLWithPath:tempDir.get() isDirectory:YES]];
     static NSString *compiledIdentifier = @"CompiledRuleList";
     static NSString *copiedIdentifier = @"CopiedRuleList";
@@ -672,10 +779,10 @@ TEST_F(WKContentRuleListStoreTest, UnsafeMMap)
 static RetainPtr<WKContentRuleList> compileContentRuleList(const char* json, NSString *identifier = @"testidentifier")
 {
     if ([identifier isEqualToString:@"testidentifier"])
-        [[WKContentRuleListStore defaultStore] _removeAllContentRuleLists];
+        [testRuleListStore() _removeAllContentRuleLists];
 
     __block RetainPtr<WKContentRuleList> list;
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:identifier encodedContentRuleList:[NSString stringWithFormat:@"%s", json] completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:identifier encodedContentRuleList:[NSString stringWithFormat:@"%s", json] completionHandler:^(WKContentRuleList *filter, NSError *error) {
         EXPECT_NULL(error);
         list = filter;
     }];
@@ -762,11 +869,11 @@ TEST_F(WKContentRuleListStoreTest, ModifyHeaders)
     [[configuration userContentController] addContentRuleList:list.get()];
     [configuration setURLSchemeHandler:handler.get() forURLScheme:@"testscheme"];
     RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration.get()]);
-    auto delegate = navigationDelegateAllowingActiveActionsOnTestHost().unsafeGet();
-    webView.get().navigationDelegate = delegate;
+    RetainPtr delegate = navigationDelegateAllowingActiveActionsOnTestHost();
+    webView.get().navigationDelegate = delegate.get();
     __block bool receivedActionNotification { false };
     __block Vector<String> urls;
-    delegate.contentRuleListPerformedAction = ^(WKWebView *, NSString *identifier, _WKContentRuleListAction *action, NSURL *url) {
+    delegate.get().contentRuleListPerformedAction = ^(WKWebView *, NSString *identifier, _WKContentRuleListAction *action, NSURL *url) {
         urls.append(url.absoluteString);
         EXPECT_TRUE(action.modifiedHeaders);
         receivedActionNotification = true;
@@ -848,11 +955,11 @@ TEST_F(WKContentRuleListStoreTest, ModifyHeadersWithCompetingRulesWhereAppendWin
     [[configuration userContentController] addContentRuleList:list.get()];
     [configuration setURLSchemeHandler:handler.get() forURLScheme:@"testscheme"];
     RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration.get()]);
-    auto delegate = navigationDelegateAllowingActiveActionsOnTestHost().unsafeGet();
-    webView.get().navigationDelegate = delegate;
+    RetainPtr delegate = navigationDelegateAllowingActiveActionsOnTestHost();
+    webView.get().navigationDelegate = delegate.get();
     __block bool receivedActionNotification { false };
     __block Vector<String> urls;
-    delegate.contentRuleListPerformedAction = ^(WKWebView *, NSString *identifier, _WKContentRuleListAction *action, NSURL *url) {
+    delegate.get().contentRuleListPerformedAction = ^(WKWebView *, NSString *identifier, _WKContentRuleListAction *action, NSURL *url) {
         urls.append(url.absoluteString);
         EXPECT_TRUE(action.modifiedHeaders);
         receivedActionNotification = true;
@@ -937,11 +1044,11 @@ TEST_F(WKContentRuleListStoreTest, ModifyHeadersWithCompetingRulesWhereSetWins)
     [[configuration userContentController] addContentRuleList:list.get()];
     [configuration setURLSchemeHandler:handler.get() forURLScheme:@"testscheme"];
     RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration.get()]);
-    auto delegate = navigationDelegateAllowingActiveActionsOnTestHost().unsafeGet();
-    webView.get().navigationDelegate = delegate;
+    RetainPtr delegate = navigationDelegateAllowingActiveActionsOnTestHost();
+    webView.get().navigationDelegate = delegate.get();
     __block bool receivedActionNotification { false };
     __block Vector<String> urls;
-    delegate.contentRuleListPerformedAction = ^(WKWebView *, NSString *identifier, _WKContentRuleListAction *action, NSURL *url) {
+    delegate.get().contentRuleListPerformedAction = ^(WKWebView *, NSString *identifier, _WKContentRuleListAction *action, NSURL *url) {
         urls.append(url.absoluteString);
         EXPECT_TRUE(action.modifiedHeaders);
         receivedActionNotification = true;
@@ -1003,11 +1110,11 @@ TEST_F(WKContentRuleListStoreTest, ModifyHeadersWithCompetingRulesWhereRemoveWin
     [[configuration userContentController] addContentRuleList:list.get()];
     [configuration setURLSchemeHandler:handler.get() forURLScheme:@"testscheme"];
     RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration.get()]);
-    auto delegate = navigationDelegateAllowingActiveActionsOnTestHost().unsafeGet();
-    webView.get().navigationDelegate = delegate;
+    RetainPtr delegate = navigationDelegateAllowingActiveActionsOnTestHost();
+    webView.get().navigationDelegate = delegate.get();
     __block bool receivedActionNotification { false };
     __block Vector<String> urls;
-    delegate.contentRuleListPerformedAction = ^(WKWebView *, NSString *identifier, _WKContentRuleListAction *action, NSURL *url) {
+    delegate.get().contentRuleListPerformedAction = ^(WKWebView *, NSString *identifier, _WKContentRuleListAction *action, NSURL *url) {
         urls.append(url.absoluteString);
         EXPECT_TRUE(action.modifiedHeaders);
         receivedActionNotification = true;
@@ -1075,11 +1182,11 @@ TEST_F(WKContentRuleListStoreTest, ModifyHeadersWithMultipleRuleLists)
     [[configuration userContentController] addContentRuleList:secondList.get()];
     [configuration setURLSchemeHandler:handler.get() forURLScheme:@"testscheme"];
     RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration.get()]);
-    auto delegate = navigationDelegateAllowingActiveActionsOnTestHost().unsafeGet();
-    webView.get().navigationDelegate = delegate;
+    RetainPtr delegate = navigationDelegateAllowingActiveActionsOnTestHost();
+    webView.get().navigationDelegate = delegate.get();
     __block bool receivedActionNotification { false };
     __block Vector<String> urls;
-    delegate.contentRuleListPerformedAction = ^(WKWebView *, NSString *identifier, _WKContentRuleListAction *action, NSURL *url) {
+    delegate.get().contentRuleListPerformedAction = ^(WKWebView *, NSString *identifier, _WKContentRuleListAction *action, NSURL *url) {
         urls.append(url.absoluteString);
         EXPECT_TRUE(action.modifiedHeaders);
         receivedActionNotification = true;
@@ -1195,11 +1302,11 @@ TEST_F(WKContentRuleListStoreTest, Redirect)
     [configuration setURLSchemeHandler:handler.get() forURLScheme:@"testscheme"];
     [configuration setURLSchemeHandler:handler.get() forURLScheme:@"othertestscheme"];
     RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration.get()]);
-    auto delegate = navigationDelegateAllowingActiveActionsOnTestHost().unsafeGet();
-    webView.get().navigationDelegate = delegate;
+    RetainPtr delegate = navigationDelegateAllowingActiveActionsOnTestHost();
+    webView.get().navigationDelegate = delegate.get();
     __block bool receivedActionNotification { false };
     __block Vector<String> urlsFromCallback;
-    delegate.contentRuleListPerformedAction = ^(WKWebView *, NSString *identifier, _WKContentRuleListAction *action, NSURL *url) {
+    delegate.get().contentRuleListPerformedAction = ^(WKWebView *, NSString *identifier, _WKContentRuleListAction *action, NSURL *url) {
         urlsFromCallback.append(url.absoluteString);
         EXPECT_TRUE(action.redirected);
         receivedActionNotification = true;
@@ -1334,6 +1441,66 @@ TEST_F(WKContentRuleListStoreTest, MainResourceCrossOriginRedirectFromLoadedPage
     EXPECT_WK_STREQ([webView _test_waitForAlert], "original page loaded");
 }
 
+TEST_F(WKContentRuleListStoreTest, MainResourceCrossOriginRedirectWhenRestoringFromBackForwardCache)
+{
+    using namespace TestWebKitAPI;
+    HTTPServer server({
+        { "/first"_s, { "<script>addEventListener('pageshow', event => window.wasPersisted = event.persisted)</script>"_s } },
+        { "/second"_s, { "second"_s } },
+        { "/after_redirect"_s, { "after redirect"_s } }
+    }, HTTPServer::Protocol::HttpsProxy);
+
+    auto list = compileContentRuleList(R"JSON(
+        [ {
+            "action": { "type": "redirect", "redirect": { "regex-substitution": "https://apple.com/after_redirect" } },
+            "trigger": { "url-filter": "before_redirect" }
+        } ]
+    )JSON");
+
+    auto configuration = server.httpsProxyConfiguration();
+    [[configuration userContentController] addContentRuleList:list.get()];
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSZeroRect configuration:configuration]);
+
+    RetainPtr delegate = adoptNS([TestNavigationDelegate new]);
+    delegate.get().decidePolicyForNavigationActionWithPreferences = ^(WKNavigationAction *, WKWebpagePreferences *preferences, void (^decisionHandler)(WKNavigationActionPolicy, WKWebpagePreferences *)) {
+        preferences._activeContentRuleListActionPatterns = @{
+            @"testidentifier": [NSSet setWithObject:@"https://webkit.org/*"]
+        };
+        decisionHandler(WKNavigationActionPolicyAllow, preferences);
+    };
+    [delegate allowAnyTLSCertificate];
+    webView.get().navigationDelegate = delegate.get();
+
+    [webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://webkit.org/first"]]];
+    [delegate waitForDidFinishNavigation];
+
+    [webView objectByEvaluatingJavaScript:@"history.replaceState(null, '', '/before_redirect'); true"];
+    EXPECT_WK_STREQ("https://webkit.org/before_redirect", [webView URL].absoluteString);
+
+    [webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://webkit.org/second"]]];
+    [delegate waitForDidFinishNavigation];
+
+    __block bool didFinishNavigation = false;
+    __block bool didTerminateWebProcess = false;
+    __block bool done = false;
+    delegate.get().didFinishNavigation = ^(WKWebView *, WKNavigation *) {
+        didFinishNavigation = true;
+        done = true;
+    };
+    delegate.get().webContentProcessDidTerminate = ^(WKWebView *, _WKProcessTerminationReason) {
+        didTerminateWebProcess = true;
+        done = true;
+    };
+
+    [webView goBack];
+    Util::run(&done);
+
+    ASSERT_FALSE(didTerminateWebProcess);
+    EXPECT_TRUE(didFinishNavigation);
+    EXPECT_WK_STREQ("https://webkit.org/before_redirect", [webView URL].absoluteString);
+    EXPECT_TRUE([[webView objectByEvaluatingJavaScript:@"window.wasPersisted"] boolValue]);
+}
+
 TEST_F(WKContentRuleListStoreTest, NullPatternSet)
 {
     auto list = compileContentRuleList(R"JSON(
@@ -1441,7 +1608,7 @@ TEST_F(WKContentRuleListStoreTest, NonASCIIEscaped)
 {
     NSString *source = @"[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\"t,[{`\\\\\\\\\\\\20442=OvI6\",\"\":[\"\"]}}]";
     __block bool done { false };
-    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"test" encodedContentRuleList:source completionHandler:^(WKContentRuleList *filter, NSError *error) {
+    [testRuleListStore() compileContentRuleListForIdentifier:@"test" encodedContentRuleList:source completionHandler:^(WKContentRuleList *filter, NSError *error) {
         EXPECT_NULL(filter);
         EXPECT_NOT_NULL(error);
         done = true;
@@ -1476,7 +1643,7 @@ TEST_F(WKContentRuleListStoreTest, ConcurrentCompilationsSingleStore)
     static constexpr unsigned totalRequests = 30;
     __block unsigned finishedCount = 0;
     for (unsigned i = 0; i < totalRequests; ++i) {
-        [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"test" encodedContentRuleList:string.get() completionHandler:^(WKContentRuleList *filter, NSError *error) {
+        [testRuleListStore() compileContentRuleListForIdentifier:@"test" encodedContentRuleList:string.get() completionHandler:^(WKContentRuleList *filter, NSError *error) {
             EXPECT_NOT_NULL(filter);
             EXPECT_NULL(error);
             ++finishedCount;
@@ -1491,7 +1658,7 @@ TEST_F(WKContentRuleListStoreTest, ConcurrentCompilationsMultipleStores)
     static constexpr unsigned totalRequests = 30;
 
     Vector<RetainPtr<WKContentRuleListStore>> stores;
-    RetainPtr tempDir = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"ContentRuleListTest"] isDirectory:YES];
+    RetainPtr tempDir = [testStoreURL() URLByAppendingPathComponent:@"MultipleStores" isDirectory:YES];
     for (unsigned i = 0; i < totalRequests; ++i)
         stores.append([WKContentRuleListStore storeWithURL:tempDir.get()]);
 
@@ -1506,4 +1673,80 @@ TEST_F(WKContentRuleListStoreTest, ConcurrentCompilationsMultipleStores)
     }
     while (finishedCount < totalRequests)
         TestWebKitAPI::Util::spinRunLoop();
+}
+
+static NSString *cssDisplayNoneFilter = @"[{\"action\":{\"type\":\"css-display-none\",\"selector\":\".ad, #banner > div:not(.content)\"},\"trigger\":{\"url-filter\":\".*\"}}]";
+
+TEST_F(WKContentRuleListStoreTest, CompileFromBackgroundThread)
+{
+    RetainPtr store = testRuleListStore();
+    __block bool doneCompiling = false;
+    dispatch_async(globalDispatchQueueSingleton(QOS_CLASS_DEFAULT, 0), ^{
+        [store compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:cssDisplayNoneFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+            EXPECT_TRUE(isMainThread());
+            EXPECT_NOT_NULL(filter);
+            EXPECT_NULL(error);
+            doneCompiling = true;
+        }];
+    });
+    TestWebKitAPI::Util::run(&doneCompiling);
+}
+
+TEST_F(WKContentRuleListStoreTest, InvalidRuleListFromBackgroundThread)
+{
+    RetainPtr store = testRuleListStore();
+    __block bool doneCompiling = false;
+    dispatch_async(globalDispatchQueueSingleton(QOS_CLASS_DEFAULT, 0), ^{
+        [store compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:invalidFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+            EXPECT_TRUE(isMainThread());
+            EXPECT_NULL(filter);
+            EXPECT_EQ(error.code, WKErrorContentRuleListStoreCompileFailed);
+            doneCompiling = true;
+        }];
+    });
+    TestWebKitAPI::Util::run(&doneCompiling);
+}
+
+TEST_F(WKContentRuleListStoreTest, LookupAndRemoveFromBackgroundThread)
+{
+    __block bool doneCompiling = false;
+    [testRuleListStore() compileContentRuleListForIdentifier:@"TestRuleList" encodedContentRuleList:cssDisplayNoneFilter completionHandler:^(WKContentRuleList *filter, NSError *error) {
+        EXPECT_NOT_NULL(filter);
+        EXPECT_NULL(error);
+        doneCompiling = true;
+    }];
+    TestWebKitAPI::Util::run(&doneCompiling);
+
+    RetainPtr store = testRuleListStore();
+    __block bool doneLookingUp = false;
+    dispatch_async(globalDispatchQueueSingleton(QOS_CLASS_DEFAULT, 0), ^{
+        [store lookUpContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(WKContentRuleList *filter, NSError *error) {
+            EXPECT_TRUE(isMainThread());
+            EXPECT_NOT_NULL(filter);
+            EXPECT_NULL(error);
+            doneLookingUp = true;
+        }];
+    });
+    TestWebKitAPI::Util::run(&doneLookingUp);
+
+    __block bool doneGettingIdentifiers = false;
+    dispatch_async(globalDispatchQueueSingleton(QOS_CLASS_DEFAULT, 0), ^{
+        [store getAvailableContentRuleListIdentifiers:^(NSArray<NSString *> *identifiers) {
+            EXPECT_TRUE(isMainThread());
+            EXPECT_EQ(identifiers.count, 1u);
+            EXPECT_WK_STREQ(identifiers.firstObject, @"TestRuleList");
+            doneGettingIdentifiers = true;
+        }];
+    });
+    TestWebKitAPI::Util::run(&doneGettingIdentifiers);
+
+    __block bool doneRemoving = false;
+    dispatch_async(globalDispatchQueueSingleton(QOS_CLASS_DEFAULT, 0), ^{
+        [store removeContentRuleListForIdentifier:@"TestRuleList" completionHandler:^(NSError *error) {
+            EXPECT_TRUE(isMainThread());
+            EXPECT_NULL(error);
+            doneRemoving = true;
+        }];
+    });
+    TestWebKitAPI::Util::run(&doneRemoving);
 }

@@ -33,6 +33,10 @@
 #include <wtf/HashSet.h>
 #include <wtf/URL.h>
 
+namespace WTF {
+class TextStream;
+}
+
 namespace WebCore {
 
 struct TestSyncSerializationData;
@@ -46,21 +50,23 @@ public:
         return adoptRef(*new TestSyncData(std::forward<Args>(args)...));
     }
     static Ref<TestSyncData> create() { return adoptRef(*new TestSyncData); }
-    void update(const TestSyncSerializationData&);
+    WEBCORE_EXPORT void update(const TestSyncSerializationData&);
 
-    URL mainFrameURLChange = { };
-    bool isAutofocusProcessed = { };
-    bool userDidInteractWithPage = { };
-    StringifyThis anotherOne = { };
+    URL mainFrameURLChange { };
+    bool isAutofocusProcessed { };
+    bool userDidInteractWithPage { };
+    bool defaultsToTrue { true };
+    StringifyThis anotherOne { };
 #if ENABLE(DOM_AUDIO_SESSION)
-    WebCore::DOMAudioSessionType audioSessionType = { };
+    WebCore::DOMAudioSessionType audioSessionType { };
 #endif
-    HashSet<URL> multipleHeaders = { };
+    HashSet<URL> multipleHeaders { };
 
 private:
     TestSyncData() = default;
     WEBCORE_EXPORT TestSyncData(
         URL
+      , bool
       , bool
       , bool
       , StringifyThis
@@ -78,14 +84,16 @@ enum class TestSyncDataType : uint8_t {
     MainFrameURLChange = 1,
     IsAutofocusProcessed = 2,
     UserDidInteractWithPage = 3,
-    AnotherOne = 4,
-    MultipleHeaders = 5,
+    DefaultsToTrue = 4,
+    AnotherOne = 5,
+    MultipleHeaders = 6,
 };
 
 static const TestSyncDataType allTestSyncDataTypes[] = {
     TestSyncDataType::MainFrameURLChange
     , TestSyncDataType::IsAutofocusProcessed
     , TestSyncDataType::UserDidInteractWithPage
+    , TestSyncDataType::DefaultsToTrue
     , TestSyncDataType::AnotherOne
 #if ENABLE(DOM_AUDIO_SESSION)
     , TestSyncDataType::AudioSessionType
@@ -102,14 +110,17 @@ using TestSyncDataVariant = Variant<
     URL,
     bool,
     bool,
+    bool,
     StringifyThis,
     HashSet<URL>
 >;
 
 struct TestSyncSerializationData {
-    TestSyncDataType type;
     TestSyncDataVariant value;
 };
 
+
+WEBCORE_EXPORT WTF::TextStream& operator<<(WTF::TextStream&, const TestSyncData&);
+WEBCORE_EXPORT WTF::TextStream& operator<<(WTF::TextStream&, const TestSyncSerializationData&);
 
 } // namespace WebCore

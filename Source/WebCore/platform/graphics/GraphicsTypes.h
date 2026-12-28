@@ -28,6 +28,8 @@
 #include <WebCore/Color.h>
 #include <WebCore/FloatSize.h>
 #include <WebCore/WindRule.h>
+#include <algorithm>
+#include <numbers>
 #include <optional>
 #include <wtf/Forward.h>
 
@@ -102,7 +104,7 @@ enum class GradientSpreadMethod : uint8_t {
 };
 
 // InterpolationQuality::Default
-// For ImagePaintingOptions, it means:
+// For RasterDrawingOptions, it means:
 //  - Use context image interpolation quality.
 // For GraphicsContext CG it means:
 //  - If the CGImage has shouldInterpolate == true, use High
@@ -133,6 +135,18 @@ enum class LineJoin : uint8_t {
     Bevel
 };
 
+// Miter joins reach miterLimit and square caps sqrt(2) times half the line width.
+inline float strokeOutsetScale(LineCap lineCap, LineJoin lineJoin, float miterLimit)
+{
+    static constexpr float root2 = std::numbers::sqrt2_v<float>;
+    float scale = 1;
+    if (lineJoin == LineJoin::Miter)
+        scale = std::max(scale, miterLimit);
+    if (lineCap == LineCap::Square)
+        scale = std::max(scale, root2);
+    return scale;
+}
+
 enum HorizontalAlignment {
     AlignLeft,
     AlignRight,
@@ -154,7 +168,7 @@ enum class TextDrawingMode : uint8_t {
 };
 using TextDrawingModeFlags = OptionSet<TextDrawingMode>;
 
-enum TextBaseline {
+enum TextBaseline : uint8_t {
     AlphabeticTextBaseline,
     TopTextBaseline,
     MiddleTextBaseline,
@@ -163,7 +177,7 @@ enum TextBaseline {
     HangingTextBaseline
 };
 
-enum TextAlign {
+enum TextAlign : uint8_t {
     StartTextAlign,
     EndTextAlign,
     LeftTextAlign,
@@ -173,8 +187,8 @@ enum TextAlign {
 
 String compositeOperatorName(WebCore::CompositeOperator, WebCore::BlendMode);
 String blendModeName(WebCore::BlendMode);
-bool NODELETE parseBlendMode(const String&, WebCore::BlendMode&);
-bool NODELETE parseCompositeAndBlendOperator(const String&, WebCore::CompositeOperator&, WebCore::BlendMode&);
+NODELETE bool parseBlendMode(const String&, WebCore::BlendMode&);
+NODELETE bool parseCompositeAndBlendOperator(const String&, WebCore::CompositeOperator&, WebCore::BlendMode&);
 
 WEBCORE_EXPORT WTF::TextStream& operator<<(WTF::TextStream&, WebCore::BlendMode);
 WEBCORE_EXPORT WTF::TextStream& operator<<(WTF::TextStream&, WebCore::CompositeOperator);

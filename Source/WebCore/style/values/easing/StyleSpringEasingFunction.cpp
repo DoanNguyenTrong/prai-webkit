@@ -29,8 +29,7 @@
 #include "StylePrimitiveNumericTypes+Conversions.h"
 #include "TimingFunction.h"
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 CSS::SpringEasingFunction toCSSSpringEasingFunction(const SpringTimingFunction& function, const Style::ComputedStyle& style)
 {
@@ -56,7 +55,7 @@ Ref<TimingFunction> createTimingFunction(const BuilderState& state, const CSS::S
 
 Ref<TimingFunction> createTimingFunctionDeprecated(const CSS::SpringEasingFunction& function)
 {
-    if (!CSS::collectComputedStyleDependencies(function).canResolveDependenciesWithConversionData({ }))
+    if (!CSS::collectComputedStyleDependencies(function).isAbsolute())
         return SpringTimingFunction::create(1, 1, 0, 0);
 
     return SpringTimingFunction::create(
@@ -67,5 +66,4 @@ Ref<TimingFunction> createTimingFunctionDeprecated(const CSS::SpringEasingFuncti
     );
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

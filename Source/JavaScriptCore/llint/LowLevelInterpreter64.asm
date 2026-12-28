@@ -176,7 +176,6 @@ end
 
 macro doVMEntry(makeCall)
     functionPrologue()
-    pushCalleeSaves()
 
     const entry = a0
     const vm = a1
@@ -248,7 +247,7 @@ macro doVMEntry(makeCall)
         storeq t5, CodeBlock + (8 * 3)[sp]
     end
 
-    loadi PayloadOffset + ProtoCallFrame::argCountAndCodeOriginValue[protoCallFrame], t4
+    loadi LowWordOffset + ProtoCallFrame::argCountAndCodeOriginValue[protoCallFrame], t4
     subi 1, t4
     loadi ProtoCallFrame::paddedArgCount[protoCallFrame], t5
     subi 1, t5
@@ -308,7 +307,6 @@ macro doVMEntry(makeCall)
 
     subp cfr, CalleeRegisterSaveSize, sp
 
-    popCalleeSaves()
     functionEpilogue()
     ret
 end
@@ -333,7 +331,6 @@ _llint_throw_stack_overflow_error_from_vm_entry:
     move ValueUndefined, r0
 
     subp cfr, CalleeRegisterSaveSize, sp
-    popCalleeSaves()
     functionEpilogue()
     ret
 
@@ -367,11 +364,11 @@ macro makeHostFunctionCall(entry, protoCallFrame, temp1, temp2)
     loadp ProtoCallFrame::globalObject[protoCallFrame], a0
     move sp, a1
     if C_LOOP
-        storep lr, 8[sp]
+        storep lr, ReturnPC[sp]
         cloopCallNative temp1
     else
         # Clear the ReturnPC slot because it's not initialized or used by the host call path.
-        storep 0, 8[sp]
+        storep 0, ReturnPC[sp]
         call temp1, HostFunctionPtrTag
     end
 end
@@ -393,18 +390,15 @@ op(llint_handle_uncaught_exception, macro ()
     move ValueUndefined, r0
 
     subp cfr, CalleeRegisterSaveSize, sp
-    popCalleeSaves()
     functionEpilogue()
     ret
 end)
 
 op(llint_get_host_call_return_value, macro ()
     functionPrologue()
-    pushCalleeSaves()
     loadp Callee[cfr], t0
     convertJSCalleeToVM(t0)
     loadq VM::encodedHostCallReturnValue[t0], t0
-    popCalleeSaves()
     functionEpilogue()
     ret
 end)
@@ -413,7 +407,19 @@ macro prepareStateForCCall()
     addp PB, PC
 end
 
+macro restoreStateAfterCCallWithoutExceptionCheck()
+    move r0, PC
+    subp PB, PC
+end
+
 macro restoreStateAfterCCall()
+    # Slow paths report pending exceptions by returning LLInt::exceptionSignal
+    # (all ones) in r1. In such cases, r0 contains a sentinel bytecode pointer
+    # that lives in a different allocation from this CodeBlock's instruction
+    # buffer. Therefore, PB and PC have different MTE tags that don't cancel
+    # when subtracted and we need to check for exceptionSignal here to jump
+    # straight to the throw trampoline.
+    bpeq r1, -1, _llint_throw_from_slow_path_trampoline
     move r0, PC
     subp PB, PC
 end
@@ -530,10 +536,9 @@ macro cagePrimitive(basePtr, mask, ptr, scratch)
     end
 end
 
-macro cagedPrimitive(ptr, length, scratch, scratch2)
-    const source = ptr
+macro cagedPrimitive(ptr, scratch)
     if GIGACAGE_ENABLED
-        cagePrimitive(GigacageConfig + Gigacage::Config::basePtrs + GigacagePrimitiveBasePtrOffset, constexpr Gigacage::primitiveGigacageMask, source, scratch)
+        cagePrimitive(GigacageConfig + Gigacage::Config::basePtrs + GigacagePrimitiveBasePtrOffset, constexpr Gigacage::primitiveGigacageMask, ptr, scratch)
     end
 end
 
@@ -709,7 +714,7 @@ end
 
 # Expects that CodeBlock is in t1, which is what prologue() leaves behind.
 macro functionArityCheck(opcodeName, doneLabel)
-    loadi PayloadOffset + ArgumentCountIncludingThis[cfr], t0
+    loadi LowWordOffset + ArgumentCountIncludingThis[cfr], t0
     loadi CodeBlock::m_numParameters[t1], t2
     biaeq t0, t2, doneLabel
 
@@ -752,7 +757,7 @@ macro functionArityCheck(opcodeName, doneLabel)
 .noError:
     move r1, t1 # r1 contains slotsToAdd.
     btiz t1, .continue
-    loadi PayloadOffset + ArgumentCountIncludingThis[cfr], t2
+    loadi LowWordOffset + ArgumentCountIncludingThis[cfr], t2
     addi CallFrameHeaderSlots, t2
 
     // Check if there are some unaligned slots we can use
@@ -843,16 +848,31 @@ _llint_op_enter:
     addq 1, t2
     btqnz t2, .opEnterLoop
 .opEnterDone:
-    callSlowPath(_slow_path_enter)
+    loadp CodeBlock[cfr], t2
+    loadi CodeBlock::m_numberOfArgumentsToSkipAndCouldBeTainted[t2], t1
+    btis t1, .opEnterSlow
+    loadp CodeBlock::m_vm[t2], t0
+    loadb JSCell::m_cellState[t2], t1
+    loadi (constexpr (VM::offsetOfHeapBarrierThreshold()))[t0], t0
+    bibeq t1, t0, .opEnterSlow
+    loadis CodeBlock::m_scopeRegister[t2], t1
+    loadp Callee[cfr], t0
+    loadp JSCallee::m_scope[t0], t0
+    storeq t0, [cfr, t1, 8]
 
+.opEnterDispatch:
     checkTraps(macro()
         dispatchOp(narrow, op_enter)
     end)
 
+.opEnterSlow:
+    callSlowPath(_slow_path_enter)
+    jmp .opEnterDispatch
+
 
 llintOpWithProfile(op_get_argument, OpGetArgument, macro (size, get, dispatch, return)
     get(m_index, t2)
-    loadi PayloadOffset + ArgumentCountIncludingThis[cfr], t0
+    loadi LowWordOffset + ArgumentCountIncludingThis[cfr], t0
     bilteq t0, t2, .opGetArgumentOutOfBounds
     loadq ThisArgumentOffset[cfr, t2, 8], t0
     return(t0)
@@ -863,7 +883,7 @@ end)
 
 
 llintOpWithReturn(op_argument_count, OpArgumentCount, macro (size, get, dispatch, return)
-    loadi PayloadOffset + ArgumentCountIncludingThis[cfr], t0
+    loadi LowWordOffset + ArgumentCountIncludingThis[cfr], t0
     subi 1, t0
     orq TagNumber, t0
     return(t0)
@@ -881,11 +901,19 @@ llintOpWithMetadata(op_to_this, OpToThis, macro (size, get, dispatch, metadata, 
     get(m_srcDst, t0)
     loadq [cfr, t0, 8], t0
     btqnz t0, notCellMask, .opToThisSlow
-    bbneq JSCell::m_type[t0], FinalObjectType, .opToThisSlow
     loadi JSCell::m_structureID[t0], t1
     metadata(t2, t3)
-    loadi OpToThis::Metadata::m_cachedStructureID[t2], t2
-    bineq t1, t2, .opToThisSlow
+    loadi OpToThis::Metadata::m_cachedStructureID[t2], t3
+    bineq t1, t3, .opToThisPolymorphic
+    dispatch()
+
+.opToThisPolymorphic:
+    bineq OpToThis::Metadata::m_toThisStatus[t2], constexpr ToThisConflicted, .opToThisSlow
+    loadb JSCell::m_type[t0], t1
+    bib t1, ObjectType, .opToThisSlow
+    subi constexpr FirstScopeType, t1
+    bibeq t1, constexpr (LastScopeType - FirstScopeType), .opToThisSlow
+    valueProfile(size, OpToThis, m_valueProfile, t0, t1)
     dispatch()
 
 .opToThisSlow:
@@ -912,12 +940,55 @@ llintOpWithReturn(op_mov, OpMov, macro (size, get, dispatch, return)
 end)
 
 
+macro branchOnToBoolean(value, scratch, truthy, falsy, slow)
+    btqnz value, notCellMask, .notCell
+    bbbeq JSCell::m_type[value], constexpr LastValueCompareCellType, .stringOrHeapBigInt
+    btbnz JSCell::m_flags[value], MasqueradesAsUndefined, slow
+    jmp truthy
+
+.stringOrHeapBigInt:
+    bbneq JSCell::m_type[value], StringType, slow
+    loadp JSString::m_fiber[value], scratch
+    btpnz scratch, isRopeInPointer, truthy
+    btinz StringImpl::m_length[scratch], truthy
+    jmp falsy
+
+.notCell:
+    bqb value, numberTag, .notInt32
+    btinz value, truthy
+    jmp falsy
+
+.notInt32:
+    btqz value, numberTag, slow
+    addq numberTag, value, scratch
+    fq2d scratch, ft0
+    move 0, scratch
+    ci2ds scratch, ft1
+    # NaN is falsy.
+    bdequn ft0, ft1, falsy
+    jmp truthy
+end
+
+
 llintOpWithReturn(op_not, OpNot, macro (size, get, dispatch, return)
     get(m_operand, t0)
     loadConstantOrVariable(size, t0, t2)
     xorq ValueFalse, t2
-    btqnz t2, ~1, .opNotSlow
+    btqnz t2, ~1, .notBoolean
     xorq ValueTrue, t2
+    return(t2)
+
+.notBoolean:
+    xorq ValueFalse, t2
+    btqz t2, ~0xf, .falsy # undefined or null.
+    branchOnToBoolean(t2, t0, .truthy, .falsy, .opNotSlow)
+
+.truthy:
+    move ValueFalse, t2
+    return(t2)
+
+.falsy:
+    move ValueTrue, t2
     return(t2)
 
 .opNotSlow:
@@ -930,11 +1001,20 @@ macro equalityComparisonOp(opcodeName, opcodeStruct, integerComparison)
     llintOpWithReturn(op_%opcodeName%, opcodeStruct, macro (size, get, dispatch, return)
         get(m_rhs, t0)
         get(m_lhs, t2)
-        loadConstantOrVariableInt32(size, t0, t1, .slow)
-        loadConstantOrVariableInt32(size, t2, t0, .slow)
+        loadConstantOrVariable(size, t0, t1)
+        loadConstantOrVariable(size, t2, t0)
+        bqb t0, numberTag, .notBothInt32
+        bqb t1, numberTag, .notBothInt32
+    .compare:
         integerComparison(t0, t1, t0)
         orq ValueFalse, t0
         return(t0)
+
+    .notBothInt32:
+        andq ~1, t0, t2
+        bqneq t2, ValueFalse, .slow
+        andq ~1, t1, t2
+        bqeq t2, ValueFalse, .compare
 
     .slow:
         callSlowPath(_slow_path_%opcodeName%)
@@ -992,14 +1072,19 @@ macro strictEqOp(opcodeName, opcodeStruct, createBoolean)
         loadConstantOrVariable(size, t2, t0)
 
         # At a high level we do
-        # If (left is Double || right is Double)
+        # if (either is a double)
         #     goto slowPath;
-        # result = (left == right);
+        # result = (left and right have identical bits);
         # if (result)
         #     goto done;
-        # if (left is non-cell || right is non-cell)
-        #     done (result is already false)
-        # if (left is empty || right is empty || either is String/HeapBigInt)
+        # if (either is not a cell)
+        #     goto done; // result is false
+        # Only Strings and HeapBigInts can be equal without being the same cell.
+        # if (either is some other cell type)
+        #     goto done; // result is false
+        # if (both are non-rope Strings with atom StringImpls)
+        #     result = (left StringImpl == right StringImpl);
+        # else
         #     goto slowPath;
         # done:
         # return result;
@@ -1018,7 +1103,7 @@ macro strictEqOp(opcodeName, opcodeStruct, createBoolean)
         bqaeq t3, t5, .slow
 
         cqeq t0, t1, t5
-        btqnz t5, t5, .done #is there a better way of checking t5 != 0 ?
+        btqnz t5, t5, .done
 
         # Pointer-equal failed. Doubles were filtered above, so any non-cell here is
         # Int32 / Null / Undefined / true / false, and a non-cell on either side means
@@ -1028,7 +1113,17 @@ macro strictEqOp(opcodeName, opcodeStruct, createBoolean)
         # Both are cells. Only String / HeapBigInt have value-based equality, so if either
         # cell is something else the pointer compare result (false) is correct.
         bba JSCell::m_type[t0], constexpr LastValueCompareCellType, .done
-        bbbeq JSCell::m_type[t1], constexpr LastValueCompareCellType, .slow
+        bba JSCell::m_type[t1], constexpr LastValueCompareCellType, .done
+        # Two atom strings are equal only if they are the same StringImpl, even in different JSString cells.
+        bbneq JSCell::m_type[t0], StringType, .slow
+        bbneq JSCell::m_type[t1], StringType, .slow
+        loadp JSString::m_fiber[t0], t2
+        loadp JSString::m_fiber[t1], t3
+        btpnz t2, isRopeInPointer, .slow
+        btpnz t3, isRopeInPointer, .slow
+        btqz StringImpl::m_state[t2], HashFlagsIsAtom, .slow
+        btqz StringImpl::m_state[t3], HashFlagsIsAtom, .slow
+        cpeq t2, t3, t5
 
     .done:
         createBoolean(t5)
@@ -1057,15 +1152,21 @@ macro strictEqualityJumpOp(opcodeName, opcodeStruct, jumpIfEqual, jumpIfNotEqual
         loadConstantOrVariable(size, t3, t1)
 
         # At a high level we do
-        # If (left is Double || right is Double)
+        # if (either is a double)
         #     goto slowPath;
-        # if (left == right)
-        #     goto jumpTarget;
-        # if (left is non-cell || right is non-cell)
-        #     goto otherJumpTarget (result is already not equal)
-        # if (left is empty || right is empty || either is String/HeapBigInt)
-        #     goto slowPath;
-        # goto otherJumpTarget
+        # if (left and right have identical bits)
+        #     goto equal;
+        # if (either is not a cell)
+        #     goto notEqual;
+        # Only Strings and HeapBigInts can be equal without being the same cell.
+        # if (either is some other cell type)
+        #     goto notEqual;
+        # if (both are non-rope Strings with atom StringImpls) {
+        #     if (left StringImpl == right StringImpl)
+        #         goto equal;
+        #     goto notEqual;
+        # }
+        # goto slowPath;
 
         # This fragment implements (left is Double || right is Double), with a single branch instead of the 4 that would be naively required if we used branchIfInt32/branchIfNumber
         # The trick is that if a JSValue is an Int32, then adding 1<<49 to it will make it overflow, leaving all high bits at 0
@@ -1090,7 +1191,17 @@ macro strictEqualityJumpOp(opcodeName, opcodeStruct, jumpIfEqual, jumpIfNotEqual
         # Both are cells. Only String / HeapBigInt have value-based equality, so if either
         # cell is something else the pointer compare result (false) is correct.
         bba JSCell::m_type[t0], constexpr LastValueCompareCellType, .notEqual
-        bbbeq JSCell::m_type[t1], constexpr LastValueCompareCellType, .slow
+        bba JSCell::m_type[t1], constexpr LastValueCompareCellType, .notEqual
+        # Two atom strings are equal only if they are the same StringImpl, even in different JSString cells.
+        bbneq JSCell::m_type[t0], StringType, .slow
+        bbneq JSCell::m_type[t1], StringType, .slow
+        loadp JSString::m_fiber[t0], t2
+        loadp JSString::m_fiber[t1], t3
+        btpnz t2, isRopeInPointer, .slow
+        btpnz t3, isRopeInPointer, .slow
+        btqz StringImpl::m_state[t2], HashFlagsIsAtom, .slow
+        btqz StringImpl::m_state[t3], HashFlagsIsAtom, .slow
+        bpeq t2, t3, .equal
 
     .notEqual:
         jumpIfNotEqual(jump, m_targetLabel, dispatch)
@@ -1118,10 +1229,9 @@ macro preOp(opcodeName, opcodeStruct, integerOperation)
         get(m_srcDst, t0)
         loadq [cfr, t0, 8], t1
         # srcDst in t1
-        # FIXME: the next line jumps to the slow path for BigInt32. We could instead have a dedicated path in here for them.
         bqb t1, numberTag, .slow
         integerOperation(t1, .slow)
-        orq numberTag, t1
+        orq numberTagMask, t1
         storeq t1, [cfr, t0, 8]
         updateUnaryArithProfile(size, opcodeStruct, ArithProfileInt, t5, t3)
         dispatch()
@@ -1137,7 +1247,7 @@ llintOpWithReturn(op_to_number, OpToNumber, macro (size, get, dispatch, return)
     get(m_operand, t0)
     loadConstantOrVariable(size, t0, t2)
     bqaeq t2, numberTag, .opToNumberIsInt
-    btqz t2, numberTag, .opToNumberSlow
+    btqz t2, numberTagMask, .opToNumberSlow
     updateUnaryArithProfile(size, OpToNumber, ArithProfileNumber, t5, t3)
 .opToNumberIsInt:
     return(t2)
@@ -1150,7 +1260,7 @@ llintOpWithReturn(op_to_numeric, OpToNumeric, macro (size, get, dispatch, return
     get(m_operand, t0)
     loadConstantOrVariable(size, t0, t2)
     bqaeq t2, numberTag, .opToNumericIsInt
-    btqz t2, numberTag, .opToNumericSlow
+    btqz t2, numberTagMask, .opToNumericSlow
     updateUnaryArithProfile(size, OpToNumber, ArithProfileNumber, t5, t3)
 .opToNumericIsInt:
     return(t2)
@@ -1193,11 +1303,11 @@ llintOpWithMetadata(op_negate, OpNegate, macro (size, get, dispatch, metadata, r
     bqb t3, numberTag, .opNegateNotInt
     btiz t3, 0x7fffffff, .opNegateSlow
     negi t3
-    orq numberTag, t3
+    orq numberTagMask, t3
     updateUnaryArithProfile(size, OpNegate, ArithProfileInt, t1, t2)
     return(t3)
 .opNegateNotInt:
-    btqz t3, numberTag, .opNegateSlow
+    btqz t3, numberTagMask, .opNegateSlow
     xorq 0x8000000000000000, t3
     updateUnaryArithProfile(size, OpNegate, ArithProfileNumber, t1, t2)
     return(t3)
@@ -1224,9 +1334,9 @@ macro binaryOpCustomStore(opcodeName, opcodeStruct, integerOperationAndStore, do
 
     .op1NotInt:
         # First operand is definitely not an int, the second operand could be anything.
-        btqz t0, numberTag, .slow
+        btqz t0, numberTagMask, .slow
         bqaeq t1, numberTag, .op1NotIntOp2Int
-        btqz t1, numberTag, .slow
+        btqz t1, numberTagMask, .slow
         addq numberTag, t1
         fq2d t1, ft1
         updateBinaryArithProfile(size, opcodeStruct, ArithProfileNumberNumber, t5, t2)
@@ -1246,7 +1356,7 @@ macro binaryOpCustomStore(opcodeName, opcodeStruct, integerOperationAndStore, do
 
     .op2NotInt:
         # First operand is definitely an int, the second is definitely not.
-        btqz t1, numberTag, .slow
+        btqz t1, numberTagMask, .slow
         updateBinaryArithProfile(size, opcodeStruct, ArithProfileIntNumber, t5, t2)
         get(m_dst, t2)
         ci2ds t0, ft0
@@ -1279,7 +1389,7 @@ if X86_64
             cdqi
             idivi t3
             btinz t1, slow
-            orq numberTag, t0
+            orq numberTagMask, t0
             storeq t0, [cfr, index, 8]
         end,
         macro (lhs, rhs) divd rhs, lhs end)
@@ -1297,7 +1407,7 @@ binaryOpCustomStore(mul, OpMul,
         bilt rhs, 0, slow
         bilt lhs, 0, slow
     .done:
-        orq numberTag, t3
+        orq numberTagMask, t3
         storeq t3, [cfr, index, 8]
     end,
     macro (lhs, rhs) muld rhs, lhs end)
@@ -1307,7 +1417,7 @@ macro binaryOp(opcodeName, opcodeStruct, integerOperation, doubleOperation)
     binaryOpCustomStore(opcodeName, opcodeStruct,
         macro (lhs, rhs, slow, index)
             integerOperation(lhs, rhs, slow)
-            orq numberTag, lhs
+            orq numberTagMask, lhs
             storeq lhs, [cfr, index, 8]
         end,
         doubleOperation)
@@ -1339,13 +1449,13 @@ if X86_64
         bilt t0, 0, .needsNegZeroCheck
         cdqi
         idivi t3
-        orq numberTag, r1
+        orq numberTagMask, r1
         return(r1)
     .needsNegZeroCheck:
         cdqi
         idivi t3
         btiz r1, .slow
-        orq numberTag, r1
+        orq numberTagMask, r1
         return(r1)
 
     .slow:
@@ -1369,7 +1479,7 @@ llintOpWithReturn(op_pow, OpPow, macro (size, get, dispatch, return)
     ci2ds t0, ft0
     jmp .lhsReady
 .lhsNotInt:
-    btqz t0, numberTag, .slow
+    btqz t0, numberTagMask, .slow
     addq numberTag, t0
     fq2d t0, ft0
 .lhsReady:
@@ -1406,17 +1516,57 @@ llintOpWithReturn(op_unsigned, OpUnsigned, macro (size, get, dispatch, return)
 end)
 
 
-macro commonBitOp(opKind, opcodeName, opcodeStruct, operation)
+# The result of truncated2qs depends on the CPU for NaN and values outside the int64 range.
+macro branchIfTooLargeToTruncate(doubleBits, target)
+    const MantissaBits = 52
+    const ExponentMask = 0x7ff
+    const ExponentBias = 1023
+    urshiftq MantissaBits, doubleBits
+    andi ExponentMask, doubleBits
+    biaeq doubleBits, ExponentBias + 63, target
+end
+
+macro truncateToInt32(value, fpScratch, slow)
+    if C_LOOP
+        jmp slow
+    else
+        btqz value, numberTagMask, slow
+        addq numberTag, value
+        fq2d value, fpScratch
+        branchIfTooLargeToTruncate(value, slow)
+        truncated2qs fpScratch, value
+        zxi2q value, value
+    end
+end
+
+macro commonBitOp(opKind, opcodeName, opcodeStruct, updateProfile, operation)
     opKind(op_%opcodeName%, opcodeStruct, macro (size, get, dispatch, return)
         get(m_rhs, t0)
         get(m_lhs, t2)
-        loadConstantOrVariable(size, t0, t1)
+        loadConstantOrVariable(size, t0, t3)
         loadConstantOrVariable(size, t2, t0)
-        bqb t0, numberTag, .slow
-        bqb t1, numberTag, .slow
-        operation(t0, t1)
-        orq numberTag, t0
+        bqb t0, numberTag, .lhsNotInt
+        bqb t3, numberTag, .rhsNotInt
+    .operandsReady:
+        operation(t0, t3)
+        orq numberTagMask, t0
         return(t0)
+
+    .lhsNotInt:
+        truncateToInt32(t0, ft0, .slow)
+        bqb t3, numberTag, .bothNotInt
+        updateProfile(size, opcodeStruct, ArithProfileNumberInt, t5, t2)
+        jmp .operandsReady
+
+    .rhsNotInt:
+        truncateToInt32(t3, ft0, .slow)
+        updateProfile(size, opcodeStruct, ArithProfileIntNumber, t5, t2)
+        jmp .operandsReady
+
+    .bothNotInt:
+        truncateToInt32(t3, ft0, .slow)
+        updateProfile(size, opcodeStruct, ArithProfileNumberNumber, t5, t2)
+        jmp .operandsReady
 
     .slow:
         callSlowPath(_slow_path_%opcodeName%)
@@ -1425,7 +1575,10 @@ macro commonBitOp(opKind, opcodeName, opcodeStruct, operation)
 end
 
 macro bitOp(opcodeName, opcodeStruct, operation)
-    commonBitOp(llintOpWithReturn, opcodeName, opcodeStruct, operation)
+    commonBitOp(llintOpWithReturn, opcodeName, opcodeStruct, updateBinaryArithProfile, operation)
+end
+
+macro noArithProfile(size, opcodeStruct, type, scratch1, scratch2)
 end
 
 bitOp(lshift, OpLshift,
@@ -1434,7 +1587,7 @@ bitOp(lshift, OpLshift,
 bitOp(rshift, OpRshift,
     macro (lhs, rhs) rshifti rhs, lhs end)
 
-bitOp(urshift, OpUrshift,
+commonBitOp(llintOpWithReturn, urshift, OpUrshift, noArithProfile,
     macro (lhs, rhs) urshifti rhs, lhs end)
 
 bitOp(bitand, OpBitand,
@@ -1450,7 +1603,7 @@ llintOpWithReturn(op_bitnot, OpBitnot, macro (size, get, dispatch, return)
     get(m_operand, t0)
     loadConstantOrVariableInt32(size, t0, t3, .opBitNotSlow)
     noti t3
-    orq numberTag, t3
+    orq numberTagMask, t3
     return(t3)
 .opBitNotSlow:
     callSlowPath(_slow_path_bitnot)
@@ -1487,13 +1640,45 @@ llintOpWithReturn(op_typeof_is_undefined, OpTypeofIsUndefined, macro (size, get,
     return(t0)
 end)
 
+macro branchIfTypeofIsNotPlainObject(cell, notObject, function, slow)
+    bbb JSCell::m_type[cell], ObjectType, notObject
+    btbnz JSCell::m_flags[cell], MasqueradesAsUndefined, slow
+    btbz JSCell::m_flags[cell], constexpr OverridesGetCallData, .plainObject
+    bbb JSCell::m_type[cell], JSFunctionType, slow
+    bbbeq JSCell::m_type[cell], InternalFunctionType, function
+    jmp slow
+.plainObject:
+end
+
+llintOpWithReturn(op_typeof_is_object, OpTypeofIsObject, macro (size, get, dispatch, return)
+    get(m_operand, t1)
+    loadConstantOrVariable(size, t1, t0)
+    btqnz t0, notCellMask, .opTypeOfIsObjectIsImm
+    branchIfTypeofIsNotPlainObject(t0, .opTypeOfIsObjectFalse, .opTypeOfIsObjectFalse, .opTypeOfIsObjectSlowCase)
+    move ValueTrue, t0
+    return(t0)
+.opTypeOfIsObjectIsImm:
+    cqeq t0, ValueNull, t0
+    orq ValueFalse, t0
+    return(t0)
+.opTypeOfIsObjectFalse:
+    move ValueFalse, t0
+    return(t0)
+.opTypeOfIsObjectSlowCase:
+    callSlowPath(_slow_path_typeof_is_object)
+    dispatch()
+end)
+
 llintOpWithReturn(op_typeof_is_function, OpTypeofIsFunction, macro (size, get, dispatch, return)
     get(m_operand, t1)
     loadConstantOrVariable(size, t1, t0)
-    btqnz t0, notCellMask, .opTypeOfIsFunctionIsImm
-    bbaeq JSCell::m_type[t0], ObjectType, .opTypeOfIsFunctionSlowCase
-.opTypeOfIsFunctionIsImm:
+    btqnz t0, notCellMask, .opTypeOfIsFunctionFalse
+    branchIfTypeofIsNotPlainObject(t0, .opTypeOfIsFunctionFalse, .opTypeOfIsFunctionTrue, .opTypeOfIsFunctionSlowCase)
+.opTypeOfIsFunctionFalse:
     move ValueFalse, t0
+    return(t0)
+.opTypeOfIsFunctionTrue:
+    move ValueTrue, t0
     return(t0)
 .opTypeOfIsFunctionSlowCase:
     callSlowPath(_slow_path_typeof_is_function)
@@ -1513,31 +1698,10 @@ end)
 llintOpWithReturn(op_is_number, OpIsNumber, macro (size, get, dispatch, return)
     get(m_operand, t1)
     loadConstantOrVariable(size, t1, t0)
-    tqnz t0, numberTag, t1
+    tqnz t0, numberTagMask, t1
     orq ValueFalse, t1
     return(t1)
 end)
-
-if BIGINT32
-    llintOpWithReturn(op_is_big_int, OpIsBigInt, macro(size, get, dispatch, return)
-        get(m_operand, t1)
-        loadConstantOrVariable(size, t1, t0)
-        btqnz t0, notCellMask, .notCellCase
-        cbeq JSCell::m_type[t0], HeapBigIntType, t1
-        orq ValueFalse, t1
-        return(t1)
-    .notCellCase:
-        andq MaskBigInt32, t0
-        cqeq t0, TagBigInt32, t0
-        orq ValueFalse, t0
-        return(t0)
-    end)
-else
-# if BIGINT32 is not supported we generate op_is_cell_with_type instead of op_is_big_int
-    llintOp(op_is_big_int, OpIsBigInt, macro(unused, unused, unused)
-        notSupported()
-    end)
-end
 
 llintOpWithReturn(op_is_cell_with_type, OpIsCellWithType, macro (size, get, dispatch, return)
     getu(size, OpIsCellWithType, m_type, t0)
@@ -1663,7 +1827,7 @@ macro performGetByIDHelper(opcodeStruct, modeMetadataName, valueProfileName, slo
     loadCagedJSValue(JSObjectWithButterfly::m_butterfly[t3], t0, t1)
     loadi -sizeof IndexingHeader + IndexingHeader::u.lengths.publicLength[t0], t0
     bilt t0, 0, slowLabel
-    orq numberTag, t0
+    orq numberTagMask, t0
     valueProfile(size, opcodeStruct, valueProfileName, t0, t2)
     return(t0)
 
@@ -1698,7 +1862,21 @@ llintOpWithMetadata(op_get_length, OpGetLength, macro (size, get, dispatch, meta
     loadConstantOrVariableCell(size, t0, t3, .opGetLengthSlow)
     metadata(t2, t1)
     arrayProfile(OpGetLength::Metadata::m_arrayProfile, t3, t2, t5)
+    bbeq JSCell::m_type[t3], StringType, .opGetLengthString
     performGetByIDHelper(OpGetLength, m_modeMetadata, m_valueProfile, .opGetLengthSlow, size, return)
+
+.opGetLengthString:
+    loadp JSString::m_fiber[t3], t0
+    btpnz t0, isRopeInPointer, .opGetLengthRope
+    loadi StringImpl::m_length[t0], t0
+.opGetLengthStringReady:
+    orq numberTag, t0
+    valueProfile(size, OpGetLength, m_valueProfile, t0, t2)
+    return(t0)
+
+.opGetLengthRope:
+    loadi RopeLengthOffset[t3], t0
+    jmp .opGetLengthStringReady
 
 .opGetLengthSlow:
     callSlowPath(_llint_slow_path_get_length)
@@ -1817,7 +1995,7 @@ llintOpWithMetadata(op_get_by_val, OpGetByVal, macro (size, get, dispatch, metad
     end
 
     macro finishIntGetByVal(result, scratch)
-        orq numberTag, result
+        orq numberTagMask, result
         finishGetByVal(result, scratch)
     end
 
@@ -2006,7 +2184,7 @@ llintOpWithMetadata(op_check_private_brand, OpCheckPrivateBrand, macro (size, ge
     dispatch()
 end)
 
-macro putByValOp(opcodeName, opcodeStruct, osrExitPoint)
+macro putByValOp(opcodeName, opcodeStruct, osrExitPoint, typedArrayPutByVal)
     llintOpWithMetadata(op_%opcodeName%, opcodeStruct, macro (size, get, dispatch, metadata, return)
         macro contiguousPutByVal(storeCallback)
             biaeq t3, -sizeof IndexingHeader + IndexingHeader::u.lengths.publicLength[t0], .outOfBounds
@@ -2023,6 +2201,12 @@ macro putByValOp(opcodeName, opcodeStruct, osrExitPoint)
             addi 1, t3, t2
             storei t2, -sizeof IndexingHeader + IndexingHeader::u.lengths.publicLength[t0]
             jmp .storeResult
+        end
+
+        macro setLargeTypedArray(scratch)
+            loadi %opcodeStruct%::Metadata::m_arrayProfile.m_arrayProfileFlags[t5], scratch
+            ori constexpr ArrayProfileFlag::MayBeLargeTypedArray, scratch
+            storei scratch, %opcodeStruct%::Metadata::m_arrayProfile.m_arrayProfileFlags[t5]
         end
 
         get(m_base, t0)
@@ -2074,7 +2258,7 @@ macro putByValOp(opcodeName, opcodeStruct, osrExitPoint)
             end)
 
     .opPutByValNotContiguous:
-        bineq t2, ArrayStorageShape, .opPutByValSlow
+        bineq t2, ArrayStorageShape, .opPutByValNotArrayStorage
         biaeq t3, -sizeof IndexingHeader + IndexingHeader::u.lengths.vectorLength[t0], .opPutByValOutOfBounds
         btqz ArrayStorage::m_vector[t0, t3, 8], .opPutByValArrayStorageEmpty
     .opPutByValArrayStorageStoreResult:
@@ -2094,6 +2278,9 @@ macro putByValOp(opcodeName, opcodeStruct, osrExitPoint)
         storei t1, -sizeof IndexingHeader + IndexingHeader::u.lengths.publicLength[t0]
         jmp .opPutByValArrayStorageStoreResult
 
+    .opPutByValNotArrayStorage:
+        typedArrayPutByVal(size, get, dispatch, setLargeTypedArray, .opPutByValSlow)
+
     .opPutByValOutOfBounds:
         loadi %opcodeStruct%::Metadata::m_arrayProfile.m_arrayProfileFlags[t5], t2
         ori constexpr ArrayProfileFlag::OutOfBounds , t2
@@ -2107,31 +2294,84 @@ macro putByValOp(opcodeName, opcodeStruct, osrExitPoint)
     end)
 end
 
+# Stores a number into an in-bounds element of an integer, Float32 or Float64 typed array. Expects the
+# base cell in t1 and the sign-extended index in t3.
+macro putByValNumberTypedArray(size, get, dispatch, setLargeTypedArray, slowPath)
+    loadTypedArrayVector(t1, t3, NumberOfTypedArrayTypesExcludingBigIntArraysAndDataView, setLargeTypedArray, t0, slowPath)
+
+    get(m_value, t1)
+    loadConstantOrVariable(size, t1, t6)
+    bqb t6, numberTag, .notInt32
+
+    bia t2, Uint8ClampedArrayType - FirstTypedArrayType, .aboveUint8ClampedArray
+    bineq t2, Uint8ClampedArrayType - FirstTypedArrayType, .store8
+    bibeq t6, 255, .store8
+    bilt t6, 0, .clampToZero
+    move 255, t6
+    jmp .store8
+.clampToZero:
+    move 0, t6
+.store8:
+    storeb t6, [t0, t3]
+    dispatch()
+
+.aboveUint8ClampedArray:
+    bia t2, Uint16ArrayType - FirstTypedArrayType, .aboveUint16Array
+    storeh t6, [t0, t3, 2]
+    dispatch()
+
+.aboveUint16Array:
+    bia t2, Uint32ArrayType - FirstTypedArrayType, .int32ToDouble
+    storei t6, [t0, t3, 4]
+    dispatch()
+
+.int32ToDouble:
+    ci2ds t6, ft0
+    jmp .storeDouble
+
+.notInt32:
+    bibeq t2, Uint32ArrayType - FirstTypedArrayType, slowPath
+    # Anything other than a non-NaN double becomes NaN here.
+    addq numberTag, t6
+    fq2d t6, ft0
+    bdnequn ft0, ft0, slowPath
+.storeDouble:
+    bieq t2, Float32ArrayType - FirstTypedArrayType, .storeFloat32
+    bineq t2, Float64ArrayType - FirstTypedArrayType, slowPath
+    stored ft0, [t0, t3, 8]
+    dispatch()
+.storeFloat32:
+    cd2f ft0, ft0
+    storef ft0, [t0, t3, 4]
+    dispatch()
+end
+
 putByValOp(put_by_val, OpPutByVal, macro (size, dispatch)
 .osrReturnPoint:
     getterSetterOSRExitReturnPoint(op_put_by_val, size)
     dispatch()
-end)
+end, putByValNumberTypedArray)
 
+# Defining an indexed property of a typed array has different semantics, so leave it to the slow path.
 putByValOp(put_by_val_direct, OpPutByValDirect, macro (size, dispatch)
 .osrReturnPoint:
     getterSetterOSRExitReturnPoint(op_put_by_val_direct, size)
     dispatch()
+end, macro (size, get, dispatch, setLargeTypedArray, slowPath)
+    jmp slowPath
 end)
 
-macro llintJumpTrueOrFalseOp(opcodeName, opcodeStruct, miscConditionOp, truthyCellConditionOp)
+macro llintJumpTrueOrFalseOp(opcodeName, opcodeStruct, miscConditionOp, toBooleanOp)
     llintOpWithJump(op_%opcodeName%, opcodeStruct, macro (size, get, jump, dispatch)
         get(m_condition, t1)
         loadConstantOrVariable(size, t1, t0)
-        btqnz t0, ~0xf, .maybeCell
+        btqnz t0, ~0xf, .notMisc
         miscConditionOp(t0, .target)
+    .fallThrough:
         dispatch()
 
-    .maybeCell:
-        btqnz t0, notCellMask, .slow
-        bbbeq JSCell::m_type[t0], constexpr LastValueCompareCellType, .slow
-        btbnz JSCell::m_flags[t0], constexpr MasqueradesAsUndefined, .slow
-        truthyCellConditionOp(dispatch)
+    .notMisc:
+        toBooleanOp(t0, t1, .target, .fallThrough, .slow)
 
     .target:
         jump(m_targetLabel)
@@ -2148,8 +2388,7 @@ macro equalNullJumpOp(opcodeName, opcodeStruct, cellHandler, immediateHandler)
         get(m_value, t1)
         loadConstantOrVariable(size, t1, t0)
         btqnz t0, notCellMask, .immediate
-        loadStructureWithScratch(t0, t2, t1)
-        cellHandler(t2, JSCell::m_flags[t0], .target)
+        cellHandler(t0, t2, t1, .target)
         dispatch()
 
     .target:
@@ -2163,8 +2402,9 @@ macro equalNullJumpOp(opcodeName, opcodeStruct, cellHandler, immediateHandler)
 end
 
 equalNullJumpOp(jeq_null, OpJeqNull,
-    macro (structure, value, target) 
-        btbz value, MasqueradesAsUndefined, .notMasqueradesAsUndefined
+    macro (cell, structure, scratch, target)
+        btbz JSCell::m_flags[cell], MasqueradesAsUndefined, .notMasqueradesAsUndefined
+        loadStructureWithScratch(cell, structure, scratch)
         loadp CodeBlock[cfr], t0
         loadp CodeBlock::m_globalObject[t0], t0
         bpeq Structure::m_realm[structure], t0, target
@@ -2174,8 +2414,9 @@ equalNullJumpOp(jeq_null, OpJeqNull,
 
 
 equalNullJumpOp(jneq_null, OpJneqNull,
-    macro (structure, value, target) 
-        btbz value, MasqueradesAsUndefined, target
+    macro (cell, structure, scratch, target)
+        btbz JSCell::m_flags[cell], MasqueradesAsUndefined, target
+        loadStructureWithScratch(cell, structure, scratch)
         loadp CodeBlock[cfr], t0
         loadp CodeBlock::m_globalObject[t0], t0
         bpneq Structure::m_realm[structure], t0, target
@@ -2241,12 +2482,12 @@ macro compareJumpOp(opcodeName, opcodeStruct, integerCompare, doubleCompare)
         dispatch()
 
     .op1NotInt:
-        btqz t0, numberTag, .slow
+        btqz t0, numberTagMask, .slow
         bqb t1, numberTag, .op1NotIntOp2NotInt
         ci2ds t1, ft1
         jmp .op1NotIntReady
     .op1NotIntOp2NotInt:
-        btqz t1, numberTag, .slow
+        btqz t1, numberTagMask, .slow
         addq numberTag, t1
         fq2d t1, ft1
     .op1NotIntReady:
@@ -2257,7 +2498,7 @@ macro compareJumpOp(opcodeName, opcodeStruct, integerCompare, doubleCompare)
 
     .op2NotInt:
         ci2ds t0, ft0
-        btqz t1, numberTag, .slow
+        btqz t1, numberTagMask, .slow
         addq numberTag, t1
         fq2d t1, ft1
         doubleCompare(ft0, ft1, .jumpTarget)
@@ -2277,13 +2518,22 @@ macro equalityJumpOp(opcodeName, opcodeStruct, integerComparison)
     llintOpWithJump(op_%opcodeName%, opcodeStruct, macro (size, get, jump, dispatch)
         get(m_lhs, t2)
         get(m_rhs, t3)
-        loadConstantOrVariableInt32(size, t2, t0, .slow)
-        loadConstantOrVariableInt32(size, t3, t1, .slow)
+        loadConstantOrVariable(size, t2, t0)
+        loadConstantOrVariable(size, t3, t1)
+        bqb t0, numberTag, .notBothInt32
+        bqb t1, numberTag, .notBothInt32
+    .compare:
         integerComparison(t0, t1, .jumpTarget)
         dispatch()
 
     .jumpTarget:
         jump(m_targetLabel)
+
+    .notBothInt32:
+        andq ~1, t0, t2
+        bqneq t2, ValueFalse, .slow
+        andq ~1, t1, t2
+        bqeq t2, ValueFalse, .compare
 
     .slow:
         callSlowPath(_llint_slow_path_%opcodeName%)
@@ -2320,13 +2570,13 @@ macro compareOp(opcodeName, opcodeStruct, integerCompareAndSet, doubleCompareAnd
         return(t0)
 
     .op1NotInt:
-        btqz t0, numberTag, .slow
+        btqz t0, numberTagMask, .slow
         bqb t1, numberTag, .op1NotIntOp2NotInt
         ci2ds t1, ft1
         jmp .op1NotIntReady
 
     .op1NotIntOp2NotInt:
-        btqz t1, numberTag, .slow
+        btqz t1, numberTagMask, .slow
         addq numberTag, t1
         fq2d t1, ft1
 
@@ -2339,7 +2589,7 @@ macro compareOp(opcodeName, opcodeStruct, integerCompareAndSet, doubleCompareAnd
 
     .op2NotInt:
         ci2ds t0, ft0
-        btqz t1, numberTag, .slow
+        btqz t1, numberTagMask, .slow
         addq numberTag, t1
         fq2d t1, ft1
         doubleCompareAndSet(ft0, ft1, t0)
@@ -2392,7 +2642,7 @@ llintOpWithJump(op_switch_imm, OpSwitchImm, macro (size, get, jump, dispatch)
     dispatchIndirect(t1)
 
 .opSwitchImmNotInt:
-    btqnz t1, numberTag, .opSwitchImmSlow   # Go slow if it's a double.
+    btqnz t1, numberTagMask, .opSwitchImmSlow   # Go slow if it's a double.
 .opSwitchImmFallThrough:
     loadis UnlinkedSimpleJumpTable::m_defaultOffset[t2], t1
     dispatchIndirect(t1)
@@ -2425,7 +2675,7 @@ llintOpWithJump(op_switch_char, OpSwitchChar, macro (size, get, jump, dispatch)
     bieq t3, (constexpr INT32_MAX), .opSwitchSlow
 
     loadp StringImpl::m_data8[t0], t1
-    btinz StringImpl::m_hashAndFlags[t0], HashFlags8BitBuffer, .opSwitchChar8Bit
+    btqnz StringImpl::m_state[t0], HashFlags8BitBuffer, .opSwitchChar8Bit
     loadh [t1], t0
     jmp .opSwitchCharReady
 .opSwitchChar8Bit:
@@ -2444,7 +2694,7 @@ llintOpWithJump(op_switch_char, OpSwitchChar, macro (size, get, jump, dispatch)
     dispatchIndirect(t1)
 
 .opSwitchOnRope:
-    bineq JSRopeString::m_compactFibers + JSRopeString::CompactFibers::m_length[t1], 1, .opSwitchCharFallThrough
+    bineq RopeLengthOffset[t1], 1, .opSwitchCharFallThrough
 
 .opSwitchSlow:
     callSlowPath(_llint_slow_path_switch_char)
@@ -2475,7 +2725,7 @@ macro callHelper(opcodeName, opcodeStruct, dispatchAfterCall, valueProfileName, 
     negp t3
     addp cfr, t3
     getArgumentCountIncludingThis(t2)
-    storei t2, ArgumentCountIncludingThis + PayloadOffset[t3]
+    storei t2, ArgumentCountIncludingThis + LowWordOffset[t3]
 
     # Store location bits and |callee|, and configure sp.
     storePC()
@@ -2505,7 +2755,7 @@ macro callHelper(opcodeName, opcodeStruct, dispatchAfterCall, valueProfileName, 
     invokeCall(opcodeName, size, opcodeStruct, valueProfileName, dstVirtualRegister, dispatch, t5, t1, JSEntryPtrTag)
 
 .opCallSlow:
-    # 64bit:t0 32bit(t0,t1) is callee
+    # t0 is callee
     # t2 is CallLinkInfo*
     prepareCall(t2, t3, t4, t1, macro(address)
         storep 0, address
@@ -2545,17 +2795,7 @@ macro doCallVarargs(opcodeName, size, get, opcodeStruct, valueProfileName, dstVi
     callSlowPath(frameSlowPath)
     branchIfException(_llint_throw_from_slow_path_trampoline)
     # calleeFrame in r1
-    if JSVALUE64
-        move r1, sp
-    else
-        # The calleeFrame is not stack aligned, move down by CallerFrameAndPCSize to align
-        if ARMv7
-            subp r1, CallerFrameAndPCSize, t2
-            move t2, sp
-        else
-            subp r1, CallerFrameAndPCSize, sp
-        end
-    end
+    move r1, sp
     callCallSlowPath(
         slowPath,
         # Those parameters are r0 and r1
@@ -2589,7 +2829,7 @@ macro doCallVarargs(opcodeName, size, get, opcodeStruct, valueProfileName, dstVi
             invokeCall(opcodeName, size, opcodeStruct, valueProfileName, dstVirtualRegister, dispatch, t5, t1, JSEntryPtrTag)
 
         .opCallSlow:
-            # 64bit:t0 32bit(t0,t1) is callee
+            # t0 is callee
             # t2 is CallLinkInfo*
             prepareCall(t2, t3, t4, t1, macro(address)
                 storep 0, address
@@ -2645,7 +2885,7 @@ llintOpWithReturn(op_to_property_key_or_number, OpToPropertyKeyOrNumber, macro (
     get(m_src, t2)
     loadConstantOrVariable(size, t2, t0)
 
-    btqnz t0, numberTag, .done
+    btqnz t0, numberTagMask, .done
     btqnz t0, notCellMask, .opToPropertyKeyOrNumberSlow
     bbeq JSCell::m_type[t0], SymbolType, .done
     bbneq JSCell::m_type[t0], StringType, .opToPropertyKeyOrNumberSlow
@@ -2981,7 +3221,7 @@ llintOpWithMetadata(op_put_to_scope, OpPutToScope, macro (size, get, dispatch, m
         loadConstantOrVariable(size, t0, t1)
         loadp OpPutToScope::Metadata::m_watchpointSet[t5], t2
         btpz t2, .noVariableWatchpointSet
-        notifyWrite(t2, .pDynamic)
+        notifyWrite(t2, t0, .pDynamic)
     .noVariableWatchpointSet:
         loadp OpPutToScope::Metadata::m_operand[t5], t0
         storeq t1, [t0]
@@ -2999,7 +3239,7 @@ llintOpWithMetadata(op_put_to_scope, OpPutToScope, macro (size, get, dispatch, m
         loadConstantOrVariable(size, t1, t2)
         loadp OpPutToScope::Metadata::m_watchpointSet[t5], t3
         btpz t3, .noVariableWatchpointSet
-        notifyWrite(t3, .pDynamic)
+        notifyWrite(t3, t1, .pDynamic)
     .noVariableWatchpointSet:
         loadp OpPutToScope::Metadata::m_operand[t5], t1
         storeq t2, JSLexicalEnvironment_variables[t0, t1, 8]
@@ -3329,7 +3569,7 @@ end
 llintOpWithMetadata(op_iterator_open, OpIteratorOpen, macro (size, get, dispatch, metadata, return)
     macro updateArrayProfile(get, metadata)
         metadata(t5, t0)
-        get(m_iterable, t0)
+        loadVariable(get, m_iterable, t0)
         btqnz t0, notCellMask, .iteratorOpenArrayProfileDone
         loadi JSCell::m_structureID[t0], t3
         storei t3, OpIteratorOpen::Metadata::m_arrayProfile.m_lastSeenStructureID[t5]
@@ -3340,9 +3580,9 @@ end)
 
 llintOpWithMetadata(op_iterator_next, OpIteratorNext, macro (size, get, dispatch, metadata, return)
 
-    loadVariable(get, m_next, t0)
-    btqnz t0, notCellMask, .iteratorNextGeneric
-    bbneq JSCell::m_type[t0], constexpr SentinelType, .iteratorNextGeneric
+    loadVariable(get, m_next, t3)
+    btqnz t3, notCellMask, .iteratorNextForNonCell
+    bbneq JSCell::m_type[t3], constexpr SentinelType, .iteratorNextGeneric
     macro fastNarrow()
         callSlowPath(_iterator_next_try_fast_narrow)
     end
@@ -3356,6 +3596,98 @@ llintOpWithMetadata(op_iterator_next, OpIteratorNext, macro (size, get, dispatch
 
     # FIXME: We should do this with inline assembly since it's the "fast" case.
     bpeq r1, constexpr IterationMode::Generic, .iteratorNextGeneric
+    dispatch()
+
+.iteratorNextForNonCell:
+    loadVariable(get, m_iterator, t0)
+    loadp CodeBlock[cfr], t1
+    loadp CodeBlock::m_vm[t1], t1
+    bpneq t0, VM::m_fastArraySentinel[t1], .iteratorNextNotFastArray
+
+    bqb t3, numberTag, .iteratorNextFastArraySlow
+    loadVariable(get, m_iterable, t2)
+    btqnz t2, notCellMask, .iteratorNextFastArraySlow
+    loadb JSCell::m_indexingTypeAndMisc[t2], t0
+    andi IndexingTypeMask, t0
+    bieq t0, ArrayWithInt32, .iteratorNextFastArrayIsContiguous
+    bineq t0, ArrayWithContiguous, .iteratorNextFastArraySlow
+
+.iteratorNextFastArrayIsContiguous:
+    loadp JSObjectWithButterfly::m_butterfly[t2], t0
+    biaeq t3, -sizeof IndexingHeader + IndexingHeader::u.lengths.publicLength[t0], .iteratorNextFastArraySlow
+    zxi2q t3, t3
+    loadq [t0, t3, 8], t1
+    btqz t1, .iteratorNextFastArraySlow
+
+    metadata(t5, t0)
+    arrayProfile(OpIteratorNext::Metadata::m_iterableProfile, t2, t5, t0)
+    loadh OpIteratorNext::Metadata::m_iterationMetadata + IterationModeMetadata::seenModes[t5], t0
+    ori constexpr IterationMode::FastArray, t0
+    storeh t0, OpIteratorNext::Metadata::m_iterationMetadata + IterationModeMetadata::seenModes[t5]
+    storeVariable(get, m_value, t1, t0)
+    valueProfile(size, OpIteratorNext, m_valueValueProfile, t1, t0)
+    move ValueFalse, t1
+    storeVariable(get, m_done, t1, t0)
+    addi 1, t3
+    orq numberTagMask, t3
+    storeVariable(get, m_next, t3, t0)
+    dispatch()
+
+.iteratorNextFastArraySlow:
+    macro fastArrayNarrow()
+        callSlowPath(_iterator_next_fast_array_narrow)
+    end
+    macro fastArrayWide16()
+        callSlowPath(_iterator_next_fast_array_wide16)
+    end
+    macro fastArrayWide32()
+        callSlowPath(_iterator_next_fast_array_wide32)
+    end
+    size(fastArrayNarrow, fastArrayWide16, fastArrayWide32, macro (callOp) callOp() end)
+    dispatch()
+
+.iteratorNextNotFastArray:
+    bpneq t0, VM::m_fastStringSentinel[t1], .iteratorNextGeneric
+
+    loadVariable(get, m_iterable, t0)
+    loadp JSString::m_fiber[t0], t0
+    btpnz t0, isRopeInPointer, .iteratorNextFastStringSlow
+    biaeq t3, StringImpl::m_length[t0], .iteratorNextFastStringSlow
+    loadp StringImpl::m_data8[t0], t2
+    zxi2q t3, t3
+    btqz StringImpl::m_state[t0], HashFlags8BitBuffer, .iteratorNextFastStringIs16Bit
+    loadb [t2, t3], t0
+.iteratorNextFastStringHaveCharacter:
+    loadp VM::smallStrings + SmallStrings::m_singleCharacterStrings[t1, t0, 8], t1
+
+    metadata(t5, t0)
+    loadh OpIteratorNext::Metadata::m_iterationMetadata + IterationModeMetadata::seenModes[t5], t0
+    ori constexpr IterationMode::FastString, t0
+    storeh t0, OpIteratorNext::Metadata::m_iterationMetadata + IterationModeMetadata::seenModes[t5]
+    storeVariable(get, m_value, t1, t0)
+    valueProfile(size, OpIteratorNext, m_valueValueProfile, t1, t0)
+    move ValueFalse, t1
+    storeVariable(get, m_done, t1, t0)
+    addi 1, t3
+    orq numberTagMask, t3
+    storeVariable(get, m_next, t3, t0)
+    dispatch()
+
+.iteratorNextFastStringIs16Bit:
+    loadh [t2, t3, 2], t0
+    bibeq t0, constexpr maxSingleCharacterString, .iteratorNextFastStringHaveCharacter
+
+.iteratorNextFastStringSlow:
+    macro fastStringNarrow()
+        callSlowPath(_iterator_next_fast_string_narrow)
+    end
+    macro fastStringWide16()
+        callSlowPath(_iterator_next_fast_string_wide16)
+    end
+    macro fastStringWide32()
+        callSlowPath(_iterator_next_fast_string_wide32)
+    end
+    size(fastStringNarrow, fastStringWide16, fastStringWide32, macro (callOp) callOp() end)
     dispatch()
 
 .iteratorNextGeneric:
@@ -3428,6 +3760,38 @@ llintOpWithMetadata(op_iterator_next, OpIteratorNext, macro (size, get, dispatch
     dispatch()
 end)
 
+llintOpWithMetadata(op_iterator_close_check, OpIteratorCloseCheck, macro (size, get, dispatch, metadata, return)
+    loadVariable(get, m_iterator, t0)
+    loadp CodeBlock[cfr], t1
+    loadp CodeBlock::m_vm[t1], t2
+    bpneq t0, VM::m_fastArraySentinel[t2], .iteratorCloseCheckNotFastArray
+    metadata(t5, t3)
+    loadb OpIteratorCloseCheck::Metadata::m_seenModes[t5], t3
+    ori constexpr IterationMode::FastArray, t3
+    storeb t3, OpIteratorCloseCheck::Metadata::m_seenModes[t5]
+    loadp CodeBlock::m_globalObject[t1], t1
+    branchIfInlineWatchpointSetIsStillValid(JSGlobalObject::m_arrayIteratorProtocolWatchpointSet + InlineWatchpointSet::m_data[t1], t1, .iteratorCloseCheckNothingToClose)
+    jmp .iteratorCloseCheckNeedsIterator
+
+.iteratorCloseCheckNotFastArray:
+    bpneq t0, VM::m_fastStringSentinel[t2], .iteratorCloseCheckFallThrough
+    metadata(t5, t3)
+    loadb OpIteratorCloseCheck::Metadata::m_seenModes[t5], t3
+    ori constexpr IterationMode::FastString, t3
+    storeb t3, OpIteratorCloseCheck::Metadata::m_seenModes[t5]
+    loadp CodeBlock::m_globalObject[t1], t1
+    branchIfInlineWatchpointSetIsStillValid(JSGlobalObject::m_stringIteratorProtocolWatchpointSet + InlineWatchpointSet::m_data[t1], t1, .iteratorCloseCheckNothingToClose)
+
+.iteratorCloseCheckNeedsIterator:
+    callSlowPath(_slow_path_iterator_close_check)
+.iteratorCloseCheckFallThrough:
+    dispatch()
+
+.iteratorCloseCheckNothingToClose:
+    get(m_targetLabel, t0)
+    jumpImpl(dispatchIndirect, t0)
+end)
+
 llintOpWithMetadata(op_async_iterator_next, OpAsyncIteratorNext, macro (size, get, dispatch, metadata, return)
     loadVariable(get, m_next, t0)
     btqnz t0, notCellMask, .asyncIteratorNextGeneric
@@ -3446,7 +3810,7 @@ llintOpWithMetadata(op_async_iterator_next, OpAsyncIteratorNext, macro (size, ge
     end
 
     macro getArgumentIncludingThisCount(dst)
-        move 1, dst
+        getArgumentIncludingThisCountForAsyncIteratorNext(size, dst)
     end
 
     metadata(t5, t0)
@@ -3497,7 +3861,7 @@ llintOp(op_enumerator_next, OpEnumeratorNext, macro (size, get, dispatch)
     loadConstantOrVariableCell(size, t1, t0, .nextSlowPath)
 
     loadVariable(get, m_enumerator, t1)
-    loadi JSPropertyNameEnumerator::m_cachedStructureID[t1], t2
+    loadi JSPropertyNameEnumerator::m_cachedStructureIDForNames[t1], t2
     bineq t2, JSCell::m_structureID[t0], .nextSlowPath
 
     loadVariable(get, m_index, t2)
@@ -3534,7 +3898,7 @@ llintOpWithMetadata(op_enumerator_get_by_val, OpEnumeratorGetByVal, macro (size,
     loadConstantOrVariableCell(size, t1, t0, .getSlowPath)
 
     loadVariable(get, m_enumerator, t1)
-    loadi JSPropertyNameEnumerator::m_cachedStructureID[t1], t2
+    loadi JSPropertyNameEnumerator::m_cachedStructureIDForNamesAndOffsets[t1], t2
     bineq t2, JSCell::m_structureID[t0], .getSlowPath
 
     loadVariable(get, m_index, t2)
@@ -3582,7 +3946,7 @@ llintOpWithMetadata(op_enumerator_put_by_val, OpEnumeratorPutByVal, macro (size,
     loadConstantOrVariableCell(size, t1, t0, .putSlowPath)
 
     loadVariable(get, m_enumerator, t1)
-    loadi JSPropertyNameEnumerator::m_cachedStructureID[t1], t2
+    loadi JSPropertyNameEnumerator::m_cachedStructureIDForNamesAndOffsets[t1], t2
     bineq t2, JSCell::m_structureID[t0], .putSlowPath
 
     structureIDToStructureWithScratch(t2, t3)
@@ -3633,7 +3997,7 @@ macro hasPropertyImpl(opcodeStruct, size, get, dispatch, metadata, return, slowP
     loadConstantOrVariableCell(size, t1, t0, .callSlowPath)
 
     loadVariable(get, m_enumerator, t1)
-    loadi JSPropertyNameEnumerator::m_cachedStructureID[t1], t2
+    loadi JSPropertyNameEnumerator::m_cachedStructureIDForNames[t1], t2
     bineq t2, JSCell::m_structureID[t0], .callSlowPath
 
     move ValueTrue, t2
@@ -3688,6 +4052,101 @@ llintOp(op_put_internal_field, OpPutInternalField, macro (size, get, dispatch)
     dispatch()
 end)
 
+# Bit i + 1 of the result stands for local i.
+macro loadInlineLiveGeneratorLocals(size, opcodeStruct, bits, scratch, slow)
+    loadp CodeBlock[cfr], bits
+    loadp CodeBlock::m_unlinkedCode[bits], bits
+    loadp UnlinkedCodeBlock::m_rareData[bits], bits
+    loadp UnlinkedCodeBlock::RareData::m_bitVectors + BitVectorFixedVector::m_storage[bits], bits
+    getu(size, opcodeStruct, m_liveLocals, scratch)
+    loadq (constexpr (BitVectorFixedVector::Storage::offsetOfData())) + BitVector::m_bitsOrPointer[bits, scratch, 8], bits
+    bqgteq bits, 0, slow
+    lshiftq 1, bits
+end
+
+# The slow path handles modules, which save into their environment, and crashes if the generator has too few slots.
+macro loadGeneratorFrameSlots(size, get, opcodeStruct, frame, slots, slotsEnd, slow)
+    loadVariable(get, m_frame, frame)
+    bbeq JSCell::m_type[frame], constexpr ModuleEnvironmentType, slow
+    getu(size, opcodeStruct, m_firstSlot, slots)
+    leap JSInternalFieldObjectImpl_internalFields[frame, slots, SlotSize], slots
+    loadi (constexpr (JSGenerator::offsetOfNumberOfFrameSlots() - JSGenerator::offsetOfFrameSlot(0)))[slots], slotsEnd
+    leap [slots, slotsEnd, SlotSize], slotsEnd
+end
+
+macro advanceToLiveGeneratorLocal(bits, local, index)
+    tzcntq bits, index
+    urshiftq index, bits
+    negq index
+    leap [local, index, SlotSize], local
+end
+
+llintOp(op_save_generator_locals, OpSaveGeneratorLocals, macro (size, get, dispatch)
+    if ADDRESS64 and (ARM64 or ARM64E or X86_64)
+        loadInlineLiveGeneratorLocals(size, OpSaveGeneratorLocals, t0, t1, .opSaveGeneratorLocalsSlow)
+        loadGeneratorFrameSlots(size, get, OpSaveGeneratorLocals, t1, t2, t3, .opSaveGeneratorLocalsSlow)
+        getu(size, OpSaveGeneratorLocals, m_numberOfSlots, t7)
+        leap [t2, t7, SlotSize], t7
+        bpa t7, t3, .opSaveGeneratorLocalsSlow
+        btqz t0, .opSaveGeneratorLocalsCheckClear
+
+        move cfr, t5
+    .opSaveGeneratorLocalsNextRun:
+        advanceToLiveGeneratorLocal(t0, t5, t3)
+    .opSaveGeneratorLocalsLoop:
+        transferq [t5], [t2]
+        addp SlotSize, t2
+        subp SlotSize, t5
+        urshiftq 1, t0
+        btqnz t0, 1, .opSaveGeneratorLocalsLoop
+        btqnz t0, .opSaveGeneratorLocalsNextRun
+
+    .opSaveGeneratorLocalsCheckClear:
+        bpaeq t2, t7, .opSaveGeneratorLocalsBarrier
+    .opSaveGeneratorLocalsClear:
+        storeq ValueUndefined, [t2]
+        addp SlotSize, t2
+        bpb t2, t7, .opSaveGeneratorLocalsClear
+
+    .opSaveGeneratorLocalsBarrier:
+        writeBarrierOnCellWithReload(t1, macro() end)
+        dispatch()
+    end
+
+.opSaveGeneratorLocalsSlow:
+    callSlowPath(_llint_slow_path_save_generator_locals)
+    dispatch()
+end)
+
+llintOp(op_restore_generator_locals, OpRestoreGeneratorLocals, macro (size, get, dispatch)
+    if ADDRESS64 and (ARM64 or ARM64E or X86_64)
+        loadInlineLiveGeneratorLocals(size, OpRestoreGeneratorLocals, t0, t1, .opRestoreGeneratorLocalsSlow)
+        loadGeneratorFrameSlots(size, get, OpRestoreGeneratorLocals, t1, t2, t1, .opRestoreGeneratorLocalsSlow)
+        getu(size, OpRestoreGeneratorLocals, m_valueProfile, t7)
+        mulq constexpr (-sizeof(ValueProfile)), t7
+        addp metadataTable, t7
+
+        move cfr, t5
+    .opRestoreGeneratorLocalsNextRun:
+        advanceToLiveGeneratorLocal(t0, t5, t3)
+    .opRestoreGeneratorLocalsLoop:
+        bpaeq t2, t1, .opRestoreGeneratorLocalsSlow
+        loadq [t2], t6
+        storeq t6, [t5]
+        storeq t6, constexpr (-sizeof(UnlinkedMetadataTable::LinkingData)) + ValueProfile::m_buckets[t7]
+        addp SlotSize, t2
+        subp SlotSize, t5
+        subp constexpr (sizeof(ValueProfile)), t7
+        urshiftq 1, t0
+        btqnz t0, 1, .opRestoreGeneratorLocalsLoop
+        btqnz t0, .opRestoreGeneratorLocalsNextRun
+        dispatch()
+    end
+
+.opRestoreGeneratorLocalsSlow:
+    callSlowPath(_llint_slow_path_restore_generator_locals)
+    dispatch()
+end)
 
 llintOp(op_log_shadow_chicken_prologue, OpLogShadowChickenPrologue, macro (size, get, dispatch)
     acquireShadowChickenPacket(.opLogShadowChickenPrologueSlow)

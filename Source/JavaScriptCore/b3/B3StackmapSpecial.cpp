@@ -33,7 +33,7 @@
 #include "B3ValueInlines.h"
 #include <wtf/TZoneMallocInlines.h>
 
-namespace JSC { namespace B3 {
+namespace JSC::B3 {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(StackmapSpecial);
 
@@ -75,7 +75,7 @@ RegisterSet StackmapSpecial::extraEarlyClobberedRegs(Inst& inst)
 void StackmapSpecial::forEachArgImpl(
     unsigned numIgnoredB3Args, unsigned numIgnoredAirArgs,
     Inst& inst, RoleMode roleMode, std::optional<unsigned> firstRecoverableIndex,
-    const ScopedLambda<Inst::EachArgCallback>& callback, std::optional<Width> optionalDefArgWidth)
+    NOESCAPE const ScopedLambda<Inst::EachArgCallback>& callback, std::optional<Width> optionalDefArgWidth)
 {
     StackmapValue* value = inst.origin->as<StackmapValue>();
     ASSERT(value);
@@ -122,9 +122,6 @@ void StackmapSpecial::forEachArgImpl(
             case ValueRep::LateColdAny:
                 role = Arg::LateColdUse;
                 break;
-#if USE(JSVALUE32_64)
-            case ValueRep::RegisterPair:
-#endif
             case ValueRep::SomeEarlyRegister:
                 RELEASE_ASSERT_NOT_REACHED();
                 break;
@@ -273,9 +270,6 @@ bool StackmapSpecial::isArgValidForRep(Air::Code& code, const Air::Arg& arg, con
                 return true;
         }
         return false;
-#if USE(JSVALUE32_64)
-    case ValueRep::RegisterPair:
-#endif
     case ValueRep::Stack:
     case ValueRep::Constant:
         RELEASE_ASSERT_NOT_REACHED();
@@ -308,7 +302,7 @@ ValueRep StackmapSpecial::repForArg(Air::Code& code, const Arg& arg)
     }
 }
 
-} } // namespace JSC::B3
+} // namespace JSC::B3
 
 namespace WTF {
 

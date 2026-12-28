@@ -26,11 +26,11 @@
 // https://gpuweb.github.io/gpuweb/#gpuoutofmemoryerror
 
 [
+    Conditional=WEBGPU,
     EnabledBySetting=WebGPUEnabled,
     Exposed=(Window,Worker),
     SecureContext
 ]
-interface GPUOutOfMemoryError {
+interface GPUOutOfMemoryError : GPUError {
     constructor(DOMString message);
-    readonly attribute DOMString message;
 };

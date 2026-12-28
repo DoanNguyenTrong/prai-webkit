@@ -26,9 +26,11 @@
 // https://gpuweb.github.io/gpuweb/#gpuexternaltexture
 
 [
+    Conditional=WEBGPU,
     EnabledBySetting=WebGPUEnabled,
     Exposed=(Window,Worker),
-    SecureContext
+    SecureContext,
+    CallTracer=InspectorCanvasCallTracer,
 ]
 interface GPUExternalTexture {
 };

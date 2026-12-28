@@ -32,9 +32,11 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 #include "BytecodeStructs.h"
 #include "CallFrame.h"
+#include "ErrorInstance.h"
 #include "FrameTracers.h"
 #include "JITExceptions.h"
 #include "JSWebAssemblyArrayInlines.h"
+#include "JSWebAssemblyCompileError.h"
 #include "JSWebAssemblyException.h"
 #include "JSWebAssemblyInstance.h"
 #include "LLIntData.h"
@@ -48,6 +50,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 #include "WasmExceptionType.h"
 #include "WasmExecutionHandler.h"
 #include "WasmIPIntGenerator.h"
+#include "WasmMachineThreads.h"
 #include "WasmModuleInformation.h"
 #include "WasmOSREntryPlan.h"
 #include "WasmOperationsInlines.h"
@@ -58,7 +61,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 #include <limits>
 #include <wtf/LEBDecoder.h>
 
-namespace JSC { namespace IPInt {
+namespace JSC::IPInt {
 
 #define WASM_RETURN_TWO(first, second) do { \
         return encodeResult(first, second); \
@@ -106,7 +109,7 @@ IPIntStackEntry* FrameAccess::stackEnd()
 #define IPINT_HANDLE_STEP_INTO_CALL(callerVM, boxedCallee, calleeInstance) do { \
         if (Options::enableWasmDebugger()) [[unlikely]] { \
             Wasm::DebugServer& debugServer = Wasm::DebugServer::singleton(); \
-            if (debugServer.hasDebugger()) \
+            if (debugServer.isConnected()) \
                 debugServer.execution().setStepIntoBreakpointForCall((callerVM), (boxedCallee), (calleeInstance)); \
         } \
     } while (false)
@@ -116,7 +119,7 @@ IPIntStackEntry* FrameAccess::stackEnd()
 #define IPINT_HANDLE_STEP_INTO_THROW(throwVM) do { \
         if (Options::enableWasmDebugger()) [[unlikely]] { \
             Wasm::DebugServer& debugServer = Wasm::DebugServer::singleton(); \
-            if (debugServer.hasDebugger()) \
+            if (debugServer.isConnected()) \
                 debugServer.execution().setStepIntoBreakpointForThrow((throwVM)); \
         } \
     } while (false)
@@ -143,13 +146,8 @@ IPIntStackEntry* FrameAccess::stackEnd()
 
 #define IPINT_END() WASM_RETURN_TWO(0, 0);
 
-#if CPU(ADDRESS64)
 #define IPINT_RETURN(value) \
     WASM_RETURN_TWO(std::bit_cast<void*>(value), 0);
-#else
-#define IPINT_RETURN(value) \
-    WASM_RETURN_TWO(std::bit_cast<void*>(JSValue::decode(value).payload()), std::bit_cast<void*>(JSValue::decode(value).tag()));
-#endif
 
 #if ENABLE(WEBASSEMBLY_BBQJIT)
 
@@ -166,6 +164,7 @@ enum class OSRFor { Prologue, Epilogue, Loop };
 
 static inline RefPtr<Wasm::JITCallee> jitCompileAndSetHeuristics(Wasm::IPIntCallee& callee, JSWebAssemblyInstance* instance, OSRFor osrFor)
 {
+    RELEASE_ASSERT(!callee.isLazy());
     Wasm::IPIntTierUpCounter& tierUpCounter = callee.tierUpCounter();
     if (!tierUpCounter.checkIfOptimizationThresholdReached()) {
         dataLogLnIf(Options::verboseOSR(), "    JIT threshold should be lifted.");
@@ -177,6 +176,12 @@ static inline RefPtr<Wasm::JITCallee> jitCompileAndSetHeuristics(Wasm::IPIntCall
     ASSERT(instance->memory0Mode() == memoryMode);
     ASSERT(memoryMode == calleeGroup.mode());
 
+    if (!calleeGroup.canTierUp()) [[unlikely]] {
+        // Not deferIndefinitely(): the counter is shared with the group for the other memory mode, which may tier up.
+        tierUpCounter.optimizeAfterWarmUp();
+        return nullptr;
+    }
+
     Wasm::FunctionCodeIndex functionIndex = callee.functionIndex();
     const Wasm::ModuleInformation& moduleInformation = instance->module().moduleInformation();
     bool needsSIMDReplacement = !Options::useWasmIPIntSIMD() && moduleInformation.usesSIMD(functionIndex);
@@ -184,17 +189,21 @@ static inline RefPtr<Wasm::JITCallee> jitCompileAndSetHeuristics(Wasm::IPIntCall
     auto getReplacement = [&] () -> RefPtr<Wasm::JITCallee> {
         switch (osrFor) {
         case OSRFor::Prologue: {
-            if (!Options::useWasmIPInt() || needsSIMDReplacement) [[unlikely]]
-                return calleeGroup.tryGetReplacementConcurrently(functionIndex);
+            if (!Options::useWasmIPInt() || needsSIMDReplacement) [[unlikely]] {
+                // Deliberately not the lock-free lookup used for loops: needsSIMDReplacement means
+                // IPInt cannot interpret this function at all, so we must find the JIT callee that
+                // IPIntPlan forced to be compiled, whether it is BBQ or OMG. This path is disabled
+                // in the default configuration, so it is not worth optimizing for contention.
+                Locker locker { calleeGroup.m_lock };
+                return calleeGroup.replacement(locker, callee.index());
+            }
             return nullptr;
         }
         case OSRFor::Epilogue:
         case OSRFor::Loop: {
-            // If there's a retired but not-yet-collected BBQCallee, use it. For both Loop and
-            // Epilogue OSR, it can be the case that such retired BBQCallees still need to be
-            // patched in some callers. Not using it means a new BBQ compilation can be triggered,
-            // which can overwrite the retired BBQCallee, leaving updateCallsitesToCallUs() unable
-            // to patch those callers.
+            // Reuse a retired-but-still-alive BBQCallee rather than compiling a new one:
+            // overwriting it in the CalleeGroup slot would hide its direct calls from
+            // updateCallsitesToCallUs().
             return calleeGroup.tryGetBBQCalleeForLoopOSRConcurrently(instance->vm(), functionIndex);
         }
         }
@@ -213,14 +222,19 @@ static inline RefPtr<Wasm::JITCallee> jitCompileAndSetHeuristics(Wasm::IPIntCall
     {
         Locker locker { tierUpCounter.m_lock };
         switch (tierUpCounter.compilationStatus(memoryMode)) {
-        case Wasm::IPIntTierUpCounter::CompilationStatus::NotCompiled:
+        case Wasm::IPIntTierUpCounter::CompilationStatus::Idle:
+            // Check the BBQ slot under tierUpCounter.m_lock before starting a compile:
+            // getReplacement() above ran unlocked (and is skipped for Prologue OSR), so a
+            // BBQCallee may have been installed and retired since then.
+            if (calleeGroup.hasLiveBBQCalleeConcurrently(functionIndex)) {
+                tierUpCounter.optimizeAfterWarmUp();
+                break;
+            }
             compile = true;
             tierUpCounter.setCompilationStatus(memoryMode, Wasm::IPIntTierUpCounter::CompilationStatus::Compiling);
             break;
         case Wasm::IPIntTierUpCounter::CompilationStatus::Compiling:
             tierUpCounter.optimizeAfterWarmUp();
-            break;
-        case Wasm::IPIntTierUpCounter::CompilationStatus::Compiled:
             break;
         case Wasm::IPIntTierUpCounter::CompilationStatus::Failed:
             return nullptr;
@@ -257,6 +271,7 @@ WASM_IPINT_EXTERN_CPP_DECL(prologue_osr, CallFrame* callFrame)
 
     if (RefPtr replacement = jitCompileAndSetHeuristics(*callee, instance, OSRFor::Prologue)) {
         instance->ensureBaselineData(callee->functionIndex());
+        Wasm::synchronizeCurrentThreadWithCodePublication();
         WASM_RETURN_TWO(replacement->entrypoint().taggedPtr(), nullptr);
     }
     WASM_RETURN_TWO(nullptr, nullptr);
@@ -325,7 +340,7 @@ WASM_IPINT_EXTERN_CPP_DECL(loop_osr, CallFrame* callFrame, uint8_t* pc, IPIntSta
         WASM_RETURN_TWO(nullptr, nullptr);
     }
 
-    unsigned loopOSREntryBytecodeOffset = pc - callee->bytecode();
+    unsigned loopOSREntryBytecodeOffset = pc - callee->bytecodeStart();
     const auto& osrEntryData = tierUpCounter.osrEntryDataForLoop(loopOSREntryBytecodeOffset);
 
     if (!Options::useBBQJIT())
@@ -340,9 +355,10 @@ WASM_IPINT_EXTERN_CPP_DECL(loop_osr, CallFrame* callFrame, uint8_t* pc, IPIntSta
     // The BBQ frame may use more stack than the IPInt frame. If there's not enough stack space,
     // skip OSR and continue executing in IPInt.
     if (bbqCallee->stackCheckSize() != Wasm::stackCheckNotNeeded) {
-        auto stackAtOSREntry = reinterpret_cast<uintptr_t>(sp);
-        auto candidateNewStackPointer = reinterpret_cast<void*>(stackAtOSREntry - bbqCallee->stackCheckSize());
-        if (candidateNewStackPointer < instance->softStackLimit()) [[unlikely]]
+        const uintptr_t stackPointer = reinterpret_cast<uintptr_t>(sp);
+        const uintptr_t stackExtent = stackPointer - static_cast<uintptr_t>(bbqCallee->stackCheckSize());
+        const uintptr_t stackLimit = reinterpret_cast<uintptr_t>(instance->softStackLimit());
+        if (stackExtent >= stackPointer || stackExtent <= stackLimit) [[unlikely]]
             WASM_RETURN_TWO(nullptr, nullptr);
     }
 
@@ -354,6 +370,7 @@ WASM_IPINT_EXTERN_CPP_DECL(loop_osr, CallFrame* callFrame, uint8_t* pc, IPIntSta
     RELEASE_ASSERT(sharedLoopEntrypoint);
 
     instance->ensureBaselineData(callee->functionIndex());
+    Wasm::synchronizeCurrentThreadWithCodePublication();
     WASM_RETURN_TWO(buffer, sharedLoopEntrypoint->taggedPtr());
 }
 
@@ -521,11 +538,7 @@ WASM_IPINT_EXTERN_CPP_DECL(rethrow_exception, CallFrame* callFrame, unsigned try
     Wasm::IPIntCallee* callee = IPINT_CALLEE(callFrame);
     RELEASE_ASSERT(tryDepth <= callee->rethrowSlots());
     FrameAccess frame(callFrame, callee);
-#if CPU(ADDRESS64)
     JSWebAssemblyException* exception = std::bit_cast<JSWebAssemblyException*>(frame.rethrowSlot(tryDepth - 1)->i64);
-#else
-    JSWebAssemblyException* exception = std::bit_cast<JSWebAssemblyException*>(frame.rethrowSlot(tryDepth - 1)->i32);
-#endif
     RELEASE_ASSERT(exception);
     throwException(globalObject, throwScope, exception);
 
@@ -568,6 +581,8 @@ static ALWAYS_INLINE std::optional<uint32_t> checkedTableOperand(uint64_t value,
 
 WASM_IPINT_EXTERN_CPP_DECL(table_get, unsigned tableIndex, uint64_t index)
 {
+    // FuncRefTable::get materializes the funcref's JS wrapper on demand.
+    WasmSlowPathWithoutCallFrameTracer tracer(instance->vm());
     const auto& info = instance->module().moduleInformation();
     auto checkedIndex = checkedTableOperand(index, info.table(tableIndex).addressType().is64Bit());
     if (!checkedIndex)
@@ -635,7 +650,7 @@ WASM_IPINT_EXTERN_CPP_DECL(table_grow, IPIntStackEntry* sp, TableGrowMetadata* m
     if (!n)
         IPINT_RETURN(static_cast<intptr_t>(-1));
 
-    WASM_RETURN_TWO(std::bit_cast<void*>(Wasm::tableGrow(instance, metadata->tableIndex, fill, *n)), 0);
+    WASM_RETURN_TWO(reinterpret_cast<void*>(Wasm::tableGrow(instance, metadata->tableIndex, fill, *n)), 0);
 }
 
 WASM_IPINT_EXTERN_CPP_DECL(memory_grow, int64_t delta, uint8_t memoryIndex)
@@ -941,7 +956,7 @@ WASM_IPINT_EXTERN_CPP_DECL(array_fill, IPIntStackEntry* sp)
     EncodedJSValue arrayref = sp[3].ref;
     JSValue arrayValue = JSValue::decode(arrayref);
     if (arrayValue.isNull()) [[unlikely]]
-        IPINT_THROW(Wasm::ExceptionType::NullArrayFill);
+        IPINT_THROW(Wasm::ExceptionType::NullAccess);
 
     ASSERT(arrayValue.isObject());
     JSWebAssemblyArray* arrayObject = uncheckedDowncast<JSWebAssemblyArray>(arrayValue.getObject());
@@ -977,7 +992,7 @@ WASM_IPINT_EXTERN_CPP_DECL(array_copy, IPIntStackEntry* sp)
     uint32_t size = sp[0].i32;
 
     if (JSValue::decode(dst).isNull() || JSValue::decode(src).isNull()) [[unlikely]]
-        IPINT_THROW(Wasm::ExceptionType::NullArrayCopy);
+        IPINT_THROW(Wasm::ExceptionType::NullAccess);
 
     if (!Wasm::arrayCopy(instance, dst, dstOffset, src, srcOffset, size)) [[unlikely]]
         IPINT_THROW(Wasm::ExceptionType::OutOfBoundsArrayCopy);
@@ -1027,13 +1042,13 @@ WASM_IPINT_EXTERN_CPP_DECL(trace, CallFrame* callFrame, uint8_t* pc, uint8_t* mc
         IPINT_END();
 
     Wasm::IPIntCallee* callee = IPINT_CALLEE(callFrame);
-    dataLogF("<%p> %p%s / %p: executing +0x%x, %s, pc = %p, mc = %p\n",
+    SAFE_DATALOGF("<%p> %p%s / %p: executing +0x%x, %s, pc = %p, mc = %p\n",
         &Thread::currentSingleton(),
         instance,
-        makeString(callee->indexOrName()).ascii().data(),
+        makeString(callee->indexOrName()),
         callFrame,
-        static_cast<uint32_t>(pc - callee->bytecode()),
-        opcodeName(pc).characters(),
+        static_cast<uint32_t>(pc - callee->bytecodeStart()),
+        opcodeName(pc),
         pc, mc);
     IPINT_END();
 }
@@ -1059,6 +1074,8 @@ WASM_IPINT_EXTERN_CPP_DECL(array_init_data, uint32_t dataIndex, IPIntStackEntry*
 
 WASM_IPINT_EXTERN_CPP_DECL(array_init_elem, uint32_t elemIndex, IPIntStackEntry* sp)
 {
+    WasmSlowPathWithoutCallFrameTracer tracer(instance->vm());
+
     // sp[0] = size
     // sp[1] = src_offset
     // sp[2] = dst_offset
@@ -1084,8 +1101,8 @@ WASM_IPINT_EXTERN_CPP_DECL(any_convert_extern, EncodedJSValue value)
 
 WASM_IPINT_EXTERN_CPP_DECL(ref_test, int32_t heapType, bool allowNull, EncodedJSValue value)
 {
-    if (Wasm::typeIndexIsType(static_cast<Wasm::TypeIndex>(heapType))) {
-        bool result = Wasm::refCast(value, allowNull, static_cast<Wasm::TypeIndex>(heapType));
+    if (!Wasm::isTypeIndexHeapType(heapType)) {
+        bool result = Wasm::refCast(value, allowNull, Wasm::typeIndexFromTypeKind(static_cast<Wasm::TypeKind>(heapType)));
         IPINT_RETURN(static_cast<uint64_t>(result));
     }
 
@@ -1096,8 +1113,8 @@ WASM_IPINT_EXTERN_CPP_DECL(ref_test, int32_t heapType, bool allowNull, EncodedJS
 
 WASM_IPINT_EXTERN_CPP_DECL(ref_cast, int32_t heapType, bool allowNull, EncodedJSValue value)
 {
-    if (Wasm::typeIndexIsType(static_cast<Wasm::TypeIndex>(heapType))) {
-        if (!Wasm::refCast(value, allowNull, static_cast<Wasm::TypeIndex>(heapType))) [[unlikely]]
+    if (!Wasm::isTypeIndexHeapType(heapType)) {
+        if (!Wasm::refCast(value, allowNull, Wasm::typeIndexFromTypeKind(static_cast<Wasm::TypeKind>(heapType)))) [[unlikely]]
             IPINT_THROW(Wasm::ExceptionType::CastFailure);
         IPINT_RETURN(value);
     }
@@ -1115,7 +1132,7 @@ WASM_IPINT_EXTERN_CPP_DECL(prepare_function_body, CallFrame* callFrame)
 {
     Wasm::IPIntCallee* callee = IPINT_CALLEE(callFrame);
     instance->ensureBaselineData(callee->functionIndex()).incrementTotalCount();
-    WASM_RETURN_TWO(callee, nullptr);
+    WASM_RETURN_TWO(callee, callee->data());
 }
 
 enum class PrepareCallKind : uint8_t { Call, TailCall };
@@ -1126,6 +1143,34 @@ static ALWAYS_INLINE void ensureCallBytecodeForKind(const Wasm::RTT& rtt, Prepar
         rtt.ensureTailCallBytecode();
     else
         rtt.ensureCallBytecode();
+}
+
+WASM_IPINT_EXTERN_CPP_DECL(lazy_initialize, CallFrame* callFrame)
+{
+    Ref callee = *IPINT_CALLEE(callFrame);
+    if (!callee->isLazy())
+        WASM_RETURN_TWO(nullptr, callee->data());
+
+    VM& vm = instance->vm();
+    SlowPathFrameTracer tracer(vm, callFrame);
+    auto throwScope = DECLARE_THROW_SCOPE(vm);
+    JSGlobalObject* globalObject = instance->realm();
+
+    if (vm.softStackLimit() > callFrame) [[unlikely]] {
+        throwStackOverflowError(globalObject, throwScope);
+        WASM_RETURN_TWO(nullptr, nullptr);
+    }
+
+    auto parseResult = parseAndInitializeIPIntCallee(callee.get(), instance->moduleInformation(), Wasm::ExceptionProposalMode::LazyCall);
+    if (!parseResult) [[unlikely]] {
+        auto* error = uncheckedDowncast<ErrorInstance>(createJSWebAssemblyCompileError(globalObject, vm, parseResult.error().impl()));
+        error->setCatchableFromWasm(false);
+        throwException(globalObject, throwScope, error);
+        WASM_RETURN_TWO(nullptr, nullptr);
+    }
+
+    ASSERT(callee->data());
+    WASM_RETURN_TWO(nullptr, callee->data());
 }
 
 /**
@@ -1156,13 +1201,13 @@ static ALWAYS_INLINE UGPRPair prepareCallImpl(JSWebAssemblyInstance* instance, C
             codePtr = functionInfo->importFunctionStub;
             wasmInstanceReturn = reinterpret_cast<uintptr_t>(functionInfo);
         } else {
-            codePtr = *functionInfo->entrypointLoadLocation;
+            codePtr = functionInfo->entrypoint;
             targetInstance = functionInfo->targetInstance.get();
             wasmInstanceReturn = targetInstance;
         }
     } else {
         // Target is a wasm function within the same instance
-        codePtr = *instance->calleeGroup()->entrypointLoadLocationFromFunctionIndexSpace(functionIndex);
+        codePtr = instance->calleeGroup()->entrypointFromFunctionIndexSpace(functionIndex);
         auto nativeCallee = instance->calleeGroup()->wasmCalleeFromFunctionIndexSpace(functionIndex);
         calleeReturn = CalleeBits::encodeNativeCallee(nativeCallee.get());
         wasmInstanceReturn = instance;
@@ -1227,7 +1272,7 @@ static ALWAYS_INLINE UGPRPair prepareCallIndirectImpl(JSWebAssemblyInstance* ins
 
     IPINT_HANDLE_STEP_INTO_CALL(instance->vm(), function->boxedCallee, function->targetInstance.get());
 
-    auto callTarget = *function->entrypointLoadLocation;
+    auto callTarget = function->entrypoint;
     WASM_CALL_RETURN(function->targetInstance.get(), callTarget);
 }
 
@@ -1265,7 +1310,7 @@ static ALWAYS_INLINE UGPRPair prepareCallRefImpl(JSWebAssemblyInstance* instance
 
     IPINT_HANDLE_STEP_INTO_CALL(instance->vm(), function.boxedCallee, calleeInstance);
 
-    auto callTarget = *function.entrypointLoadLocation;
+    auto callTarget = function.entrypoint;
     WASM_CALL_RETURN(calleeInstance, callTarget);
 }
 
@@ -1404,6 +1449,7 @@ WASM_IPINT_EXTERN_CPP_DECL(memory_atomic_notify, IPIntStackEntry* args)
 
 WASM_IPINT_EXTERN_CPP_DECL(ref_func, unsigned index)
 {
+    WasmSlowPathWithoutCallFrameTracer tracer(instance->vm());
     IPINT_RETURN(Wasm::refFunc(instance, index));
 }
 
@@ -1420,6 +1466,13 @@ extern "C" UGPRPair SYSV_ABI slow_path_wasm_throw_exception(CallFrame* callFrame
     WasmOperationPrologueCallFrameTracer tracer(instance->vm(), callFrame, std::bit_cast<void*>(std::bit_cast<uintptr_t>(instance->faultPC()) + 1));
     instance->setFaultPC(Wasm::ExceptionType::Termination, nullptr);
     WASM_RETURN_TWO(Wasm::throwWasmToJSException(callFrame, exceptionType, instance), nullptr);
+}
+
+extern "C" UGPRPair SYSV_ABI slow_path_wasm_throw_exception_from_prologue(CallFrame* callFrame, JSWebAssemblyInstance* instance, Wasm::ExceptionType exceptionType)
+{
+    // No return PC: StackVisitor starts walking from a zombie frame's caller.
+    WasmOperationPrologueCallFrameTracer tracer(instance->vm(), callFrame, nullptr);
+    WASM_RETURN_TWO(Wasm::throwWasmToJSExceptionFromPrologue(callFrame, exceptionType, instance), nullptr);
 }
 
 // Similar logic to 'slow_path_wasm_throw_exception', but the exception is already sitting
@@ -1482,7 +1535,7 @@ static UNUSED_FUNCTION void displayWasmDebugState(JSWebAssemblyInstance* instanc
     dataLogLn("WASM Locals (", numLocals, " entries):");
     auto functionIndex = callee->functionIndex();
     const auto& moduleInfo = instance->module().moduleInformation();
-    const Vector<Wasm::Type>& localTypes = moduleInfo.debugInfo->ensureFunctionDebugInfo(functionIndex).locals;
+    const Vector<Wasm::Type>& localTypes = moduleInfo.ensureFunctionDebugInfo(functionIndex).locals;
     FrameAccess frame(callFrame, callee);
     for (uint32_t i = 0; i < numLocals; ++i)
         logWasmLocalValue(i, *frame.localSlot(i), localTypes[i]);
@@ -1506,14 +1559,12 @@ static UNUSED_FUNCTION void displayWasmDebugState(JSWebAssemblyInstance* instanc
 
 WASM_IPINT_EXTERN_CPP_DECL(handle_debugger_trap_if_needed, CallFrame* callFrame, Register* sp)
 {
-    // By default, the trap is a fatal Wasm trap and must propagate (shouldThrow = true).
-    // If the debugger is connected and determines this was solely a debugger trap (e.g. a
-    // breakpoint on unreachable), it sets shouldThrow = false and execution resumes.
-    bool shouldThrow = true;
+    // Unreachable propagates the trap; otherwise resumes with the displaced opcode.
+    Wasm::OpType resumeOpcode = Wasm::OpType::Unreachable;
 #if ENABLE(WEBASSEMBLY_DEBUGGER)
     if (Options::enableWasmDebugger()) [[unlikely]] {
         Wasm::DebugServer& debugServer = Wasm::DebugServer::singleton();
-        if (debugServer.hasDebugger()) {
+        if (debugServer.isConnected()) {
             uint8_t* pc = static_cast<uint8_t*>(sp[2].pointer());
             uint8_t* mc = static_cast<uint8_t*>(sp[3].pointer());
             auto* callee = static_cast<Wasm::IPIntCallee*>(sp[1].pointer());
@@ -1521,8 +1572,7 @@ WASM_IPINT_EXTERN_CPP_DECL(handle_debugger_trap_if_needed, CallFrame* callFrame,
             auto exceptionType = static_cast<Wasm::ExceptionType>(callFrame->argumentCountIncludingThis());
             if (Options::verboseWasmDebugger() && exceptionType == Wasm::ExceptionType::Unreachable)
                 displayWasmDebugState(instance, callee, callFrame, stack);
-            auto trapStatus = debugServer.execution().handleDebuggerTrapIfNeeded(callFrame, instance, callee, pc, mc, stack, exceptionType);
-            shouldThrow = trapStatus == Wasm::DebuggerTrapStatus::NotResolvedByDebugger;
+            resumeOpcode = debugServer.execution().handleDebuggerTrapIfNeeded(callFrame, instance, callee, pc, mc, stack, exceptionType);
         }
     }
 #else
@@ -1530,10 +1580,10 @@ WASM_IPINT_EXTERN_CPP_DECL(handle_debugger_trap_if_needed, CallFrame* callFrame,
     UNUSED_PARAM(callFrame);
     UNUSED_PARAM(sp);
 #endif
-    IPINT_RETURN(static_cast<EncodedJSValue>(static_cast<int32_t>(shouldThrow)));
+    IPINT_RETURN(static_cast<EncodedJSValue>(static_cast<uint32_t>(resumeOpcode)));
 }
 
-} } // namespace JSC::IPInt
+} // namespace JSC::IPInt
 
 #endif
 

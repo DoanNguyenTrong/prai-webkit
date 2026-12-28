@@ -30,6 +30,7 @@
 
 #include "AXObjectCache.h"
 #include "CSSStyleSheet.h"
+#include "ChildChangeInvalidation.h"
 #include "ChildListMutationScope.h"
 #include "ContainerNodeInlines.h"
 #include "CustomElementRegistry.h"
@@ -42,7 +43,6 @@
 #if ENABLE(PICTURE_IN_PICTURE_API)
 #include "NotImplemented.h"
 #endif
-#include "LocalDOMWindow.h"
 #include "RenderElement.h"
 #include "SerializedNode.h"
 #include "Settings.h"
@@ -60,7 +60,7 @@ namespace WebCore {
 WTF_MAKE_TZONE_ALLOCATED_IMPL(ShadowRoot);
 
 struct SameSizeAsShadowRoot : public DocumentFragment, public TreeScope {
-    uint8_t flagsAndModes[3];
+    uint8_t flagsAndModes[4];
     WeakPtr<Element, WeakPtrImplWithEventTargetData> host;
     void* styleSheetList;
     void* styleScope;
@@ -74,14 +74,14 @@ static_assert(sizeof(ShadowRoot) == sizeof(SameSizeAsShadowRoot), "shadowroot sh
 static_assert(sizeof(WeakPtr<Element, WeakPtrImplWithEventTargetData>) == sizeof(void*), "WeakPtr should be same size as raw pointer");
 #endif
 
-ShadowRoot::ShadowRoot(Document& document, ShadowRootMode mode, SlotAssignmentMode assignmentMode, ShadowRootDelegatesFocus delegatesFocus, Clonable clonable, ShadowRootSerializable serializable, ShadowRootAvailableToElementInternals availableToElementInternals, RefPtr<CustomElementRegistry>&& registry, ShadowRootScopedCustomElementRegistry scopedRegistry, const AtomString& referenceTarget)
+ShadowRoot::ShadowRoot(Document& document, ShadowRootMode mode, SlotAssignmentMode assignmentMode, ShadowRootDelegatesFocus delegatesFocus, Clonable clonable, ShadowRootSerializable serializable, ShadowRootAvailableToElementInternals availableToElementInternals, RefPtr<CustomElementRegistry>&& registry, ShadowRootKeepsCustomElementRegistryNull keepsRegistryNull, const AtomString& referenceTarget)
     : DocumentFragment(document, TypeFlag::IsShadowRootOrFormControlElement)
     , TreeScope(*this, document, WTF::move(registry))
     , m_delegatesFocus(delegatesFocus == ShadowRootDelegatesFocus::Yes)
     , m_isClonable(clonable == Clonable::Yes)
     , m_serializable(serializable == ShadowRootSerializable::Yes)
     , m_availableToElementInternals(availableToElementInternals == ShadowRootAvailableToElementInternals::Yes)
-    , m_hasScopedCustomElementRegistry(scopedRegistry == ShadowRootScopedCustomElementRegistry::Yes)
+    , m_keepsCustomElementRegistryNull(keepsRegistryNull == ShadowRootKeepsCustomElementRegistryNull::Yes)
     , m_mode(mode)
     , m_slotAssignmentMode(assignmentMode)
     , m_styleScope(makeUnique<Style::Scope>(*this))
@@ -90,6 +90,8 @@ ShadowRoot::ShadowRoot(Document& document, ShadowRootMode mode, SlotAssignmentMo
     setEventTargetFlag(EventTargetFlag::IsInShadowTree);
     if (m_mode == ShadowRootMode::UserAgent)
         setEventTargetFlag(EventTargetFlag::HasBeenInUserAgentShadowTree);
+    else if (!customElementRegistry())
+        setUsesNullCustomElementRegistry();
 }
 
 
@@ -108,7 +110,7 @@ ShadowRoot::ShadowRoot(Document& document, std::unique_ptr<SlotAssignment>&& slo
 ShadowRoot::~ShadowRoot()
 {
     if (isConnected())
-        document().didRemoveInDocumentShadowRoot(*this);
+        protect(document())->didRemoveInDocumentShadowRoot(*this);
 
     if (RefPtr styleSheetList = m_styleSheetList)
         styleSheetList->detach();
@@ -117,10 +119,9 @@ ShadowRoot::~ShadowRoot()
     // for this ShadowRoot instance because TreeScope destructor
     // clears Node::m_treeScope thus ContainerNode is no longer able
     // to access it Document reference after that.
-    // We can't ref document() here since it may have started destruction.
-    willBeDeletedFrom(document());
+    willBeDeletedFrom(protect(document()));
 
-    ASSERT(!m_hasBegunDeletingDetachedChildren);
+    RELEASE_ASSERT(!m_hasBegunDeletingDetachedChildren);
     m_hasBegunDeletingDetachedChildren = true;
 
     // We must remove all of our children first before the TreeScope destructor
@@ -132,18 +133,10 @@ ShadowRoot::~ShadowRoot()
 Node::NeedsPostConnectionSteps ShadowRoot::insertionSteps(InsertionType insertionType, ContainerNode& parentOfInsertedTree)
 {
     DocumentFragment::insertionSteps(insertionType, parentOfInsertedTree);
-    if (!m_hasScopedCustomElementRegistry && usesNullCustomElementRegistry() && !parentOfInsertedTree.usesNullCustomElementRegistry()) {
-        if (RefPtr registry = CustomElementRegistry::registryForElement(protect(*host()))) {
-            clearUsesNullCustomElementRegistry();
-            setCustomElementRegistry(WTF::move(registry));
-        }
-    }
     if (insertionType.connectedToDocument) {
         protect(document())->didInsertInDocumentShadowRoot(*this);
-        if (m_hasScopedCustomElementRegistry) {
-            if (RefPtr registry = customElementRegistry())
-                registry->didAssociateWithDocument(protect(document()));
-        }
+        if (RefPtr registry = customElementRegistry(); registry && registry->isScoped())
+            registry->didAssociateWithDocument(protect(document()));
     }
     if (!adoptedStyleSheets().empty() && document().frame())
         protect(styleScope())->didChangeActiveStyleSheetCandidates();
@@ -155,31 +148,6 @@ void ShadowRoot::removingSteps(RemovalType removalType, ContainerNode& oldParent
     DocumentFragment::removingSteps(removalType, oldParentOfRemovedTree);
     if (removalType.disconnectedFromDocument)
         protect(document())->didRemoveInDocumentShadowRoot(*this);
-}
-
-void ShadowRoot::childrenChanged(const ChildChange& childChange)
-{
-    DocumentFragment::childrenChanged(childChange);
-
-    if (!m_host || m_mode == ShadowRootMode::UserAgent)
-        return; // Don't support first-child, nth-of-type, etc... in UA shadow roots as an optimization.
-
-    // FIXME: Avoid always invalidating style just for first-child, etc... as done in Element::childrenChanged.
-    switch (childChange.type) {
-    case ChildChange::Type::ElementInserted:
-    case ChildChange::Type::ElementAndTextInserted:
-    case ChildChange::Type::ElementRemoved:
-        protect(m_host)->invalidateStyleForSubtree();
-        break;
-    case ChildChange::Type::TextInserted:
-    case ChildChange::Type::TextRemoved:
-    case ChildChange::Type::TextChanged:
-    case ChildChange::Type::AllChildrenRemoved:
-    case ChildChange::Type::NonContentsChildRemoved:
-    case ChildChange::Type::NonContentsChildInserted:
-    case ChildChange::Type::AllChildrenReplaced:
-        break;
-    }
 }
 
 void ShadowRoot::moveShadowRootToNewParentScope(TreeScope& newScope, Document& newDocument)
@@ -201,25 +169,18 @@ void ShadowRoot::moveShadowRootToNewDocument(Document& oldDocument, Document& ne
     m_styleScope = makeUnique<Style::Scope>(*this);
     RELEASE_ASSERT_WITH_SECURITY_IMPLICATION(&m_styleScope->document() == &newDocument);
 
-    if (customElementRegistry() && !customElementRegistry()->isScoped())
+    if (customElementRegistry() && !customElementRegistry()->isScoped()) {
         setCustomElementRegistry(newDocument.effectiveGlobalCustomElementRegistry());
+        if (!customElementRegistry())
+            setUsesNullCustomElementRegistry();
+    }
 }
 
 StyleSheetList& ShadowRoot::styleSheets()
 {
     if (!m_styleSheetList)
-        m_styleSheetList = StyleSheetList::create(*this);
+        lazyInitialize(m_styleSheetList, StyleSheetList::create(*this));
     return *m_styleSheetList;
-}
-
-CustomElementRegistry* ShadowRoot::registryForBindings() const
-{
-    if (usesNullCustomElementRegistry())
-        return nullptr;
-    SUPPRESS_UNCOUNTED_LOCAL auto* registry = customElementRegistry();
-    if (RefPtr window = document().window(); window && !registry)
-        registry = &window->ensureCustomElementRegistry();
-    return registry;
 }
 
 ExceptionOr<void> ShadowRoot::replaceChildrenWithMarkup(const String& markup, OptionSet<ParserContentPolicy> parserContentPolicy)
@@ -277,15 +238,19 @@ Ref<Node> ShadowRoot::cloneNodeInternal(Document& document, CloningOperation typ
     RELEASE_ASSERT(m_mode != ShadowRootMode::UserAgent);
     ASSERT(m_isClonable);
     switch (type) {
-    case CloningOperation::SelfWithTemplateContent:
+    case CloningOperation::SelfWithTemplateContent: {
+        RefPtr registry = customElementRegistry();
+        if (registry && !registry->isScoped())
+            registry = document.effectiveGlobalCustomElementRegistry();
         return create(document, m_mode, m_slotAssignmentMode,
             m_delegatesFocus ? ShadowRootDelegatesFocus::Yes : ShadowRootDelegatesFocus::No,
             Clonable::Yes,
             m_serializable ? ShadowRootSerializable::Yes : ShadowRootSerializable::No,
             m_availableToElementInternals ? ShadowRootAvailableToElementInternals::Yes : ShadowRootAvailableToElementInternals::No,
-            nullptr,
-            m_hasScopedCustomElementRegistry ? ShadowRootScopedCustomElementRegistry::Yes : ShadowRootScopedCustomElementRegistry::No);
-    case CloningOperation::SelfOnly:
+            WTF::move(registry),
+            m_keepsCustomElementRegistryNull ? ShadowRootKeepsCustomElementRegistryNull::Yes : ShadowRootKeepsCustomElementRegistryNull::No);
+    }
+    case CloningOperation::SelfWithShadowTree:
     case CloningOperation::Everything:
         break;
     }
@@ -298,16 +263,19 @@ SerializedNode ShadowRoot::serializeNode(CloningOperation type) const
     RELEASE_ASSERT(m_mode != ShadowRootMode::UserAgent);
     ASSERT(m_isClonable);
     switch (type) {
-    case CloningOperation::SelfWithTemplateContent:
-        return { SerializedNode::ShadowRoot { { serializeChildNodes() },
+    case CloningOperation::SelfWithTemplateContent: {
+        bool hasScopedRegistry = customElementRegistry() && customElementRegistry()->isScoped();
+        return { SerializedNode::ShadowRoot { { },
             m_mode == ShadowRootMode::Open,
             m_slotAssignmentMode,
             m_delegatesFocus ? ShadowRootDelegatesFocus::Yes : ShadowRootDelegatesFocus::No,
             m_serializable ? ShadowRootSerializable::Yes : ShadowRootSerializable::No,
             m_availableToElementInternals ? ShadowRootAvailableToElementInternals::Yes : ShadowRootAvailableToElementInternals::No,
-            m_hasScopedCustomElementRegistry ? ShadowRootScopedCustomElementRegistry::Yes : ShadowRootScopedCustomElementRegistry::No
+            usesNullCustomElementRegistry() || hasScopedRegistry,
+            m_keepsCustomElementRegistryNull || hasScopedRegistry ? ShadowRootKeepsCustomElementRegistryNull::Yes : ShadowRootKeepsCustomElementRegistryNull::No
         } };
-    case CloningOperation::SelfOnly:
+    }
+    case CloningOperation::SelfWithShadowTree:
     case CloningOperation::Everything:
         break;
     }
@@ -322,6 +290,13 @@ void ShadowRoot::removeAllEventListeners()
         node->removeAllEventListeners();
 }
 
+void ShadowRoot::finishParsingChildren()
+{
+    setIsParsingChildrenFinished();
+
+    Style::ChildChangeInvalidation::invalidateAfterFinishedParsingChildren(*this);
+}
+
 void ShadowRoot::renameSlotElement(HTMLSlotElement& slot, const AtomString& oldName, const AtomString& newName)
 {
     ASSERT(m_slotAssignment);
@@ -333,9 +308,9 @@ void ShadowRoot::addSlotElementByName(const AtomString& name, HTMLSlotElement& s
     ASSERT(&slot.rootNode() == this);
     if (!m_slotAssignment) {
         if (m_slotAssignmentMode == SlotAssignmentMode::Named)
-            m_slotAssignment = makeUnique<NamedSlotAssignment>();
+            lazyInitialize(m_slotAssignment, makeUnique<NamedSlotAssignment>());
         else
-            m_slotAssignment = makeUnique<ManualSlotAssignment>();
+            lazyInitialize(m_slotAssignment, makeUnique<ManualSlotAssignment>());
     }
 
     return m_slotAssignment->addSlotElementByName(name, slot, *this);
@@ -484,7 +459,7 @@ void ShadowRoot::setReferenceTarget(const AtomString& referenceTarget)
 
     m_referenceTarget = referenceTarget;
 
-    if (CheckedPtr cache = protect(document())->existingAXObjectCache())
+    if (CheckedPtr cache = document().existingAXObjectCache())
         cache->handleReferenceTargetChanged();
 }
 

@@ -10,7 +10,7 @@ rect: style.getPropertyValue(background-image) : none
 rect: style.getPropertyValue(background-origin) : padding-box
 rect: style.getPropertyValue(background-repeat) : repeat
 rect: style.getPropertyValue(background-size) : auto
-rect: style.getPropertyValue(baseline-shift) : baseline
+rect: style.getPropertyValue(baseline-shift) : 0px
 rect: style.getPropertyValue(border-bottom-color) : rgb(0, 0, 0)
 rect: style.getPropertyValue(border-bottom-left-radius) : 0px
 rect: style.getPropertyValue(border-bottom-right-radius) : 0px
@@ -103,6 +103,7 @@ rect: style.getPropertyValue(grid-template-rows) : none
 rect: style.getPropertyValue(hanging-punctuation) : none
 rect: style.getPropertyValue(height) : 100px
 rect: style.getPropertyValue(hyphenate-character) : auto
+rect: style.getPropertyValue(hyphenate-limit-lines) : no-limit
 rect: style.getPropertyValue(image-rendering) : auto
 rect: style.getPropertyValue(justify-content) : normal
 rect: style.getPropertyValue(justify-items) : normal
@@ -196,7 +197,6 @@ rect: style.getPropertyValue(transition-property) : all
 rect: style.getPropertyValue(transition-timing-function) : ease
 rect: style.getPropertyValue(unicode-bidi) : normal
 rect: style.getPropertyValue(vector-effect) : none
-rect: style.getPropertyValue(vertical-align) : baseline
 rect: style.getPropertyValue(visibility) : visible
 rect: style.getPropertyValue(widows) : 2
 rect: style.getPropertyValue(width) : 100px
@@ -222,10 +222,8 @@ rect: style.getPropertyValue(-webkit-column-axis) : auto
 rect: style.getPropertyValue(-webkit-font-smoothing) : auto
 rect: style.getPropertyValue(-webkit-hyphenate-limit-after) : auto
 rect: style.getPropertyValue(-webkit-hyphenate-limit-before) : auto
-rect: style.getPropertyValue(-webkit-hyphenate-limit-lines) : no-limit
 rect: style.getPropertyValue(-webkit-line-align) : none
 rect: style.getPropertyValue(-webkit-line-box-contain) : block inline replaced
-rect: style.getPropertyValue(-webkit-line-clamp) : none
 rect: style.getPropertyValue(-webkit-line-grid) : none
 rect: style.getPropertyValue(-webkit-line-snap) : none
 rect: style.getPropertyValue(-webkit-locale) : auto
@@ -250,7 +248,7 @@ g: style.getPropertyValue(background-image) : none
 g: style.getPropertyValue(background-origin) : padding-box
 g: style.getPropertyValue(background-repeat) : repeat
 g: style.getPropertyValue(background-size) : auto
-g: style.getPropertyValue(baseline-shift) : baseline
+g: style.getPropertyValue(baseline-shift) : 0px
 g: style.getPropertyValue(border-bottom-color) : rgb(0, 0, 0)
 g: style.getPropertyValue(border-bottom-left-radius) : 0px
 g: style.getPropertyValue(border-bottom-right-radius) : 0px
@@ -343,6 +341,7 @@ g: style.getPropertyValue(grid-template-rows) : none
 g: style.getPropertyValue(hanging-punctuation) : none
 g: style.getPropertyValue(height) : auto
 g: style.getPropertyValue(hyphenate-character) : auto
+g: style.getPropertyValue(hyphenate-limit-lines) : no-limit
 g: style.getPropertyValue(image-rendering) : auto
 g: style.getPropertyValue(justify-content) : normal
 g: style.getPropertyValue(justify-items) : normal
@@ -436,7 +435,6 @@ g: style.getPropertyValue(transition-property) : all
 g: style.getPropertyValue(transition-timing-function) : ease
 g: style.getPropertyValue(unicode-bidi) : normal
 g: style.getPropertyValue(vector-effect) : none
-g: style.getPropertyValue(vertical-align) : baseline
 g: style.getPropertyValue(visibility) : visible
 g: style.getPropertyValue(widows) : 2
 g: style.getPropertyValue(width) : auto
@@ -462,10 +460,8 @@ g: style.getPropertyValue(-webkit-column-axis) : auto
 g: style.getPropertyValue(-webkit-font-smoothing) : auto
 g: style.getPropertyValue(-webkit-hyphenate-limit-after) : auto
 g: style.getPropertyValue(-webkit-hyphenate-limit-before) : auto
-g: style.getPropertyValue(-webkit-hyphenate-limit-lines) : no-limit
 g: style.getPropertyValue(-webkit-line-align) : none
 g: style.getPropertyValue(-webkit-line-box-contain) : block inline replaced
-g: style.getPropertyValue(-webkit-line-clamp) : none
 g: style.getPropertyValue(-webkit-line-grid) : none
 g: style.getPropertyValue(-webkit-line-snap) : none
 g: style.getPropertyValue(-webkit-locale) : auto

@@ -34,13 +34,16 @@
 #include <WebCore/InlineTextItem.h>
 #include <optional>
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
 class InlineContentConstrainer {
 public:
     InlineContentConstrainer(InlineFormattingContext&, const InlineItemList&, HorizontalConstraints);
     std::optional<Vector<LayoutUnit>> computeParagraphLevelConstraints(TextWrapStyle);
+    // With line-clamp: the content fits on the clamped line without the block ellipsis.
+    bool contentFitsWithinMaximumLines() const { return m_contentFitsWithinMaximumLines; }
+
+    NODELETE static bool constrainsContent(const Style::ComputedStyle&);
 
 private:
     friend struct SlidingWidth;
@@ -52,29 +55,30 @@ private:
 
     struct EntryPretty {
         float accumulatedCost { std::numeric_limits<float>::infinity() };
+        InlineLayoutUnit lastLineWidth { 0 };
         size_t previousBreakIndex { 0 };
         size_t lineIndex { 0 };
-        InlineLayoutUnit lastLineWidth { 0 };
         InlineItemPosition lineEnd { };
         std::optional<PreviousLine> previousLine { };
     };
 
     void initialize();
     void updateCachedWidths();
-    void NODELETE checkCanConstrainInlineItems();
-    EntryPretty layoutSingleLineForPretty(InlineItemRange layoutRange, InlineLayoutUnit idealLineWidth, EntryPretty lastValidEntry, size_t previousBreakIndex);
+    NODELETE void checkCanConstrainInlineItems();
+    EntryPretty layoutSingleLineForPretty(InlineItemRange layoutRange, EntryPretty lastValidEntry, size_t previousBreakIndex);
 
-    std::optional<Vector<LayoutUnit>> balanceRangeWithLineRequirement(InlineItemRange, InlineLayoutUnit idealLineWidth, size_t numberOfLines, bool isFirstChunk);
-    std::optional<Vector<LayoutUnit>> balanceRangeWithNoLineRequirement(InlineItemRange, InlineLayoutUnit idealLineWidth, bool isFirstChunk);
-    std::optional<Vector<LayoutUnit>> prettifyRange(InlineItemRange, InlineLayoutUnit idealLineWidth, bool isFirstChunk);
+    // trailingWidth is the width that follows the content of the last line of the range on that line (i.e. the block ellipsis).
+    std::optional<Vector<LayoutUnit>> balanceRangeWithLineRequirement(InlineItemRange, InlineLayoutUnit idealLineWidth, size_t numberOfLines, bool isFirstChunk, InlineLayoutUnit trailingWidth);
+    std::optional<Vector<LayoutUnit>> balanceRangeWithNoLineRequirement(InlineItemRange, InlineLayoutUnit idealLineWidth, bool isFirstChunk, InlineLayoutUnit trailingWidth);
+    std::optional<Vector<LayoutUnit>> prettifyRange(InlineItemRange, bool isFirstChunk);
 
     InlineLayoutUnit inlineItemWidth(size_t inlineItemIndex, bool useFirstLineStyle) const;
     bool shouldTrimLeading(size_t inlineItemIndex, bool useFirstLineStyle, bool isFirstLineInChunk) const;
     bool shouldTrimTrailing(size_t inlineItemIndex, bool useFirstLineStyle) const;
     Vector<size_t> computeBreakOpportunities(InlineItemRange) const;
-    Vector<LayoutUnit> computeLineWidthsFromBreaks(InlineItemRange, const Vector<size_t>& breaks, bool isFirstChunk) const;
+    Vector<LayoutUnit> computeLineWidthsFromBreaks(InlineItemRange, std::span<const size_t> breaks, bool isFirstChunk) const;
     InlineLayoutUnit computeMaxTextIndent() const;
-    InlineLayoutUnit computedTextIndent(IsFirstFormattedLine, std::optional<InlineFormattingUtils::LineEndsWithLineBreak> previousLineEndsWithLineBreak) const;
+    InlineLayoutUnit computedTextIndent(IsFirstFormattedLine, std::optional<InlineFormattingUtils::PreviousLineEndsParagraph>) const;
 
     InlineFormattingContext& m_inlineFormattingContext;
     const InlineItemList& m_inlineItemList;
@@ -84,10 +88,14 @@ private:
     Vector<LayoutUnit> m_originalLineConstraints;
     LayoutUnit m_maximumLineWidthConstraint { 0 };
     Vector<bool> m_originalLineEndsWithForcedBreak;
+    Vector<bool> m_originalLineIsBlockContent;
     InlineLayoutUnit m_inlineItemWidthsMax { 0 };
     Vector<InlineLayoutUnit> m_inlineItemWidths;
     Vector<InlineLayoutUnit> m_firstLineStyleInlineItemWidths;
     size_t m_numberOfLinesInOriginalLayout { 0 };
+    // The width of the block ellipsis on the clamped line, which is the last line of the original layout when line-clamp applies.
+    InlineLayoutUnit m_clampedLineBlockEllipsisWidth { 0 };
+    bool m_contentFitsWithinMaximumLines { false };
     size_t m_numberOfInlineItems { 0 };
     bool m_cannotConstrainContent { false };
     bool m_hasSingleLineVisibleContent { false };
@@ -96,7 +104,7 @@ private:
 
 struct SlidingWidth {
     SlidingWidth(const InlineContentConstrainer&, const InlineItemList&, size_t start, size_t end, bool useFirstLineStyle, bool isFirstLineInChunk);
-    InlineLayoutUnit NODELETE width();
+    NODELETE InlineLayoutUnit width();
     void advanceStart();
     void advanceStartTo(size_t newStart);
     void advanceEnd();
@@ -117,5 +125,4 @@ private:
     std::optional<size_t> m_firstLeadingNonTrimmedItem;
 };
 
-}
 }

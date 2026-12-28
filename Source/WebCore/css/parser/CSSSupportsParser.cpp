@@ -30,8 +30,11 @@
 #include "config.h"
 #include "CSSSupportsParser.h"
 
+#include "CSSAtRuleID.h"
 #include "CSSParser.h"
 #include "CSSPropertyParserConsumer+Font.h"
+#include "CSSPropertyParserConsumer+Ident.h"
+#include "CSSPropertyParserConsumer+Primitives.h"
 #include "CSSPropertyParserState.h"
 #include "CSSSelectorParser.h"
 #include "CSSTokenizer.h"
@@ -57,7 +60,7 @@ CSSSupportsParser::SupportsResult CSSSupportsParser::supportsCondition(CSSParser
     return supportsParser.consumeSupportsFeatureOrGeneralEnclosed(range);
 }
 
-CSSSupportsParser::SupportsResult CSSSupportsParser::supportsCondition(const String& condition, const CSSParserContext& context, ParsingMode mode)
+CSSSupportsParser::SupportsResult CSSSupportsParser::supportsCondition(StringView condition, const CSSParserContext& context, ParsingMode mode)
 {
     CSSParser parser(context, condition);
     if (!parser.tokenizer())
@@ -142,16 +145,49 @@ CSSSupportsParser::SupportsResult CSSSupportsParser::consumeSupportsFunction(CSS
         return Invalid;
 
     switch (range.peek().functionId()) {
-    case CSSValueSelector:
+    case CSSValueID::Selector:
         return consumeSupportsSelectorFunction(range);
-    case CSSValueFontFormat:
+    case CSSValueID::FontFormat:
         return consumeSupportsFontFormatFunction(range);
-    case CSSValueFontTech:
+    case CSSValueID::FontTech:
         return consumeSupportsFontTechFunction(range);
+    case CSSValueID::AtRule:
+        return consumeSupportsAtRuleFunction(range);
+    case CSSValueID::NamedFeature:
+        return consumeSupportsNamedFeatureFunction(range);
     default: // Unknown functions should parse as unsupported.
         range.consumeComponentValue();
         return Unsupported;
     }
+}
+
+// The CSSWG resolved that margin-trim has no inline keywords, but some sites still feature-detect them.
+static bool isMarginTrimInlineKeyword(CSSParserTokenRange range)
+{
+    range.consumeWhitespace();
+    switch (range.consumeIncludingWhitespace().id()) {
+    case CSSValueID::Inline:
+    case CSSValueID::InlineStart:
+    case CSSValueID::InlineEnd:
+        return range.atEnd();
+    default:
+        return false;
+    }
+}
+
+static bool isMarginTrimInlineDeclaration(CSSParserTokenRange range)
+{
+    if (range.consumeIncludingWhitespace().parseAsCSSPropertyID() != CSSPropertyID::MarginTrim)
+        return false;
+    if (range.consume().type() != ColonToken)
+        return false;
+    return isMarginTrimInlineKeyword(range);
+}
+
+bool CSSSupportsParser::isMarginTrimInlineValue(StringView value)
+{
+    CSSTokenizer tokenizer(value);
+    return isMarginTrimInlineKeyword(tokenizer.tokenRange());
 }
 
 // <supports-feature> | <general-enclosed>
@@ -162,13 +198,19 @@ CSSSupportsParser::SupportsResult CSSSupportsParser::consumeSupportsFeatureOrGen
             return result;
     }
 
-    return range.peek().type() == IdentToken && m_parser.supportsDeclaration(range) ? Supported : Unsupported;
+    if (range.peek().type() != IdentToken)
+        return Unsupported;
+
+    if (m_parser.context().marginTrimInlineSupportsQuirkEnabled && isMarginTrimInlineDeclaration(range))
+        return Supported;
+
+    return m_parser.supportsDeclaration(range) ? Supported : Unsupported;
 }
 
 // <supports-selector-fn>
 CSSSupportsParser::SupportsResult CSSSupportsParser::consumeSupportsSelectorFunction(CSSParserTokenRange& range)
 {
-    ASSERT(range.peek().type() == FunctionToken && range.peek().functionId() == CSSValueSelector);
+    ASSERT(range.peek().type() == FunctionToken && range.peek().functionId() == CSSValueID::Selector);
 
     auto block = range.consumeBlock();
     block.consumeWhitespace();
@@ -179,7 +221,7 @@ CSSSupportsParser::SupportsResult CSSSupportsParser::consumeSupportsSelectorFunc
 // <supports-font-format-fn>
 CSSSupportsParser::SupportsResult CSSSupportsParser::consumeSupportsFontFormatFunction(CSSParserTokenRange& range)
 {
-    ASSERT(range.peek().type() == FunctionToken && range.peek().functionId() == CSSValueFontFormat);
+    ASSERT(range.peek().type() == FunctionToken && range.peek().functionId() == CSSValueID::FontFormat);
 
     auto state = CSS::PropertyParserState { .context = m_parser.context() };
     auto format = CSSPropertyParserHelpers::consumeFontFormat(range, state, true);
@@ -191,7 +233,7 @@ CSSSupportsParser::SupportsResult CSSSupportsParser::consumeSupportsFontFormatFu
 // <supports-font-tech-fn>
 CSSSupportsParser::SupportsResult CSSSupportsParser::consumeSupportsFontTechFunction(CSSParserTokenRange& range)
 {
-    ASSERT(range.peek().type() == FunctionToken && range.peek().functionId() == CSSValueFontTech);
+    ASSERT(range.peek().type() == FunctionToken && range.peek().functionId() == CSSValueID::FontTech);
 
     auto state = CSS::PropertyParserState { .context = m_parser.context() };
     auto technologies = CSSPropertyParserHelpers::consumeFontTech(range, state, true);
@@ -199,6 +241,94 @@ CSSSupportsParser::SupportsResult CSSSupportsParser::consumeSupportsFontTechFunc
         return Unsupported;
     ASSERT(technologies.size() == 1);
     return FontCustomPlatformData::supportsTechnology(technologies[0]) ? Supported : Unsupported;
+}
+
+// <supports-at-rule-fn> = at-rule( <at-keyword-token> )
+CSSSupportsParser::SupportsResult CSSSupportsParser::consumeSupportsAtRuleFunction(CSSParserTokenRange& range)
+{
+    ASSERT(range.peek().type() == FunctionToken && range.peek().functionId() == CSSValueID::AtRule);
+
+    auto function = CSSPropertyParserHelpers::consumeFunction(range);
+    auto atKeywordToken = function.consumeIncludingWhitespace();
+    if (atKeywordToken.type() != AtKeywordToken)
+        return Unsupported;
+    if (!function.atEnd())
+        return Unsupported;
+
+    // List all the at-rules here, so when adding a new at-rule, the compiler
+    // will remind to add them to this list.
+    // FIXME: should look into auto-generating this list using data from CSSProperties.json
+    switch (cssAtRuleID(atKeywordToken.value())) {
+    case CSSAtRuleWebkitKeyframes:
+    case CSSAtRuleAnnotation:
+    case CSSAtRuleCharacterVariant:
+    case CSSAtRuleContainer:
+    case CSSAtRuleCounterStyle:
+    case CSSAtRuleFontFace:
+    case CSSAtRuleFontFeatureValues:
+    case CSSAtRuleFontPaletteValues:
+    case CSSAtRuleImport:
+    case CSSAtRuleKeyframes:
+    case CSSAtRuleLayer:
+    case CSSAtRuleMedia:
+    case CSSAtRuleNamespace:
+    case CSSAtRuleOrnaments:
+    case CSSAtRulePage:
+    case CSSAtRulePositionTry:
+    case CSSAtRuleProperty:
+    case CSSAtRuleScope:
+    case CSSAtRuleStartingStyle:
+    case CSSAtRuleStyleset:
+    case CSSAtRuleStylistic:
+    case CSSAtRuleSupports:
+    case CSSAtRuleSwash:
+    case CSSAtRuleViewTransition:
+        return Supported;
+
+    case CSSAtRuleFunction:
+        return m_parser.context().propertySettings.cssFunctionAtRuleEnabled ? Supported : Unsupported;
+
+    case CSSAtRuleEnvironmentMap:
+#if ENABLE(SPATIAL_PORTAL)
+        return m_parser.context().propertySettings.spatialPortalEnabled ? Supported : Unsupported;
+#else
+        return Unsupported;
+#endif
+
+    case CSSAtRuleInvalid:
+    // Per spec, @charset is not an at-rule.
+    case CSSAtRuleCharset:
+        return Unsupported;
+    }
+
+    ASSERT_NOT_REACHED();
+    return Invalid;
+}
+
+// <supports-named-feature-fn> = named-feature( <ident> )
+CSSSupportsParser::SupportsResult CSSSupportsParser::consumeSupportsNamedFeatureFunction(CSSParserTokenRange& range)
+{
+    ASSERT(range.peek().type() == FunctionToken && range.peek().functionId() == CSSValueID::NamedFeature);
+
+    auto functionArgs = CSSPropertyParserHelpers::consumeFunction(range);
+    auto namedFeature = CSSPropertyParserHelpers::consumeIdentRaw(functionArgs);
+
+    if (!namedFeature)
+        return Unsupported;
+    if (!functionArgs.atEnd())
+        return Unsupported;
+
+    switch (*namedFeature) {
+    // FIXME (webkit.org/b/321970): remaining issue before transformed anchor is fully supported.
+    case CSSValueID::AnchorPositionFollowsTransforms:
+        return Unsupported;
+
+    case CSSValueID::SingleAxisScrollContainer:
+        return m_parser.context().cssSingleAxisScrollContainersEnabled ? Supported : Unsupported;
+
+    default:
+        return Unsupported;
+    }
 }
 
 // <supports-in-parens> = ( <supports-condition> ) | <supports-feature> | <general-enclosed>

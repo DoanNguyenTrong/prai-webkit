@@ -28,11 +28,8 @@
 #include <WebCore/EpochTimeStamp.h>
 #include <WebCore/PushSubscriptionIdentifier.h>
 #include <WebCore/SQLiteDatabase.h>
-#include <WebCore/SQLiteStatement.h>
-#include <WebCore/SQLiteStatementAutoResetScope.h>
 #include <span>
 #include <wtf/CompletionHandler.h>
-#include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
 #include <wtf/Markable.h>
 #include <wtf/RefCountedAndCanMakeWeakPtr.h>
@@ -56,35 +53,23 @@ struct PushRecord {
     Vector<uint8_t> clientPrivateKey;
     Vector<uint8_t> sharedAuthSecret;
     std::optional<EpochTimeStamp> expirationTime { };
-
-    WEBCORE_EXPORT PushRecord isolatedCopy() const &;
-    WEBCORE_EXPORT PushRecord isolatedCopy() &&;
 };
 
 struct RemovedPushRecord {
     PushSubscriptionIdentifier identifier;
     String topic;
     Vector<uint8_t> serverVAPIDPublicKey;
-
-    WEBCORE_EXPORT RemovedPushRecord isolatedCopy() const &;
-    WEBCORE_EXPORT RemovedPushRecord isolatedCopy() &&;
 };
 
 struct PushSubscriptionSetRecord {
     PushSubscriptionSetIdentifier identifier;
     String securityOrigin;
     bool enabled;
-
-    WEBCORE_EXPORT PushSubscriptionSetRecord isolatedCopy() const &;
-    WEBCORE_EXPORT PushSubscriptionSetRecord isolatedCopy() &&;
 };
 
 struct PushTopics {
     Vector<String> enabledTopics;
     Vector<String> ignoredTopics;
-
-    WEBCORE_EXPORT PushTopics isolatedCopy() const &;
-    WEBCORE_EXPORT PushTopics isolatedCopy() &&;
 };
 
 class PushDatabase : public RefCountedAndCanMakeWeakPtr<PushDatabase> {
@@ -118,16 +103,23 @@ public:
     WEBCORE_EXPORT void setPushesEnabledForOrigin(const PushSubscriptionSetIdentifier&, const String& securityOrigin, bool, CompletionHandler<void(bool recordsChanged)>&&);
 
 private:
-    PushDatabase(Ref<WorkQueue>&&, UniqueRef<WebCore::SQLiteDatabase>&&);
+    // Owns the SQLite connection and the prepared statement cache. Only touched on the work queue,
+    // and kept alive by every block dispatched there, so that PushDatabase itself never needs to be
+    // captured by those blocks. This lets ~PushDatabase run as soon as the last client reference is
+    // gone, which is what guarantees the database file is closed synchronously at that point.
+    class Storage;
 
-    WebCore::SQLiteStatementAutoResetScope cachedStatementOnQueue(ASCIILiteral query);
-    template<typename... Args> WebCore::SQLiteStatementAutoResetScope bindStatementOnQueue(ASCIILiteral query, Args&&...);
+    PushDatabase(Ref<WorkQueue>&&, UniqueRef<WebCore::SQLiteDatabase>&&);
 
     void dispatchOnWorkQueue(Function<void()>&&);
 
     const Ref<WorkQueue> m_queue;
-    UniqueRef<WebCore::SQLiteDatabase> m_db;
-    HashMap<ASCIILiteral, UniqueRef<WebCore::SQLiteStatement>> m_statements;
+    const Ref<Storage> m_storage;
 };
 
 } // namespace WebCore
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::PushRecord> = true;
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::RemovedPushRecord> = true;
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::PushSubscriptionSetRecord> = true;
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::PushTopics> = true;

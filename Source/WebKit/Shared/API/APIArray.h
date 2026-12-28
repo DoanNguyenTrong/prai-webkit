@@ -27,6 +27,7 @@
 #pragma once
 
 #include "APIObject.h"
+#include "WebKitSharedExportMacros.h"
 #include <ranges>
 #include <wtf/Forward.h>
 #include <wtf/SwiftBridging.h>
@@ -34,7 +35,7 @@
 
 namespace API {
 
-class Array final : public ObjectImpl<Object::Type::Array> {
+class WEBKIT_SHARED_EXPORT Array final : public ObjectImpl<Object::Type::Array> {
 public:
     static Ref<Array> create();
     static Ref<Array> createWithCapacity(size_t);
@@ -50,7 +51,7 @@ public:
         return dynamicDowncast<T>(m_elements[i].get());
     }
 
-    Object* at(size_t i) const { return m_elements[i].get(); }
+    Object* at(size_t i) const LIFETIME_BOUND { return m_elements[i].get(); }
     size_t size() const { return m_elements.size(); }
 
     const Vector<RefPtr<Object>>& elements() const LIFETIME_BOUND { return m_elements; }
@@ -65,7 +66,7 @@ public:
     }
 
     template<typename MatchFunction>
-    unsigned removeAllMatching(const MatchFunction& matchFunction)
+    unsigned removeAllMatching(NOESCAPE const MatchFunction& matchFunction)
     {
         return m_elements.removeAllMatching(matchFunction);
     }
@@ -88,12 +89,13 @@ private:
     }
 
     Vector<RefPtr<Object>> m_elements;
-} SWIFT_SHARED_REFERENCE(refArray, derefArray);
+} DERIVED_CLASS_SWIFT_SHARED_REFERENCE(refArray, derefArray);
 
 using RefAPIArray = Ref<Array>;
 
 } // namespace API
 
+#if !ENABLE(SWIFT_BASE_CLASS_ANNOTATIONS)
 inline void refArray(API::Array* WTF_NONNULL obj)
 {
     obj->ref();
@@ -103,5 +105,6 @@ inline void derefArray(API::Array* WTF_NONNULL obj)
 {
     obj->deref();
 }
+#endif
 
 SPECIALIZE_TYPE_TRAITS_API_OBJECT(Array);

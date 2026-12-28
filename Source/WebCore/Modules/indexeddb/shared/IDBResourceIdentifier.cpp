@@ -34,13 +34,13 @@
 
 namespace WebCore {
 
-static uint64_t NODELETE nextClientResourceNumber()
+NODELETE static uint64_t nextClientResourceNumber()
 {
     static std::atomic<uint64_t> currentNumber(1);
     return currentNumber += 2;
 }
 
-static uint64_t NODELETE nextServerResourceNumber()
+NODELETE static uint64_t nextServerResourceNumber()
 {
     static uint64_t currentNumber = 0;
     return currentNumber += 2;
@@ -70,11 +70,6 @@ IDBResourceIdentifier::IDBResourceIdentifier(const IDBServer::IDBConnectionToCli
     : m_idbConnectionIdentifier(connection.identifier())
     , m_resourceNumber(IDBResourceObjectIdentifier { nextServerResourceNumber() })
 {
-}
-
-IDBResourceIdentifier IDBResourceIdentifier::isolatedCopy() const
-{
-    return IDBResourceIdentifier(m_idbConnectionIdentifier, m_resourceNumber);
 }
 
 String IDBResourceIdentifier::loggingString() const

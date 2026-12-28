@@ -62,9 +62,9 @@ public:
     {
     }
 
-    PAL_EXPORT static SessionID NODELETE generateEphemeralSessionID();
-    PAL_EXPORT static SessionID NODELETE generatePersistentSessionID();
-    PAL_EXPORT static void NODELETE enableGenerationProtection();
+    NODELETE PAL_EXPORT static SessionID generateEphemeralSessionID();
+    NODELETE PAL_EXPORT static SessionID generatePersistentSessionID();
+    NODELETE PAL_EXPORT static void enableGenerationProtection();
 
     bool isValid() const { return isValidSessionIDValue(m_identifier); }
     bool isEphemeral() const { return m_identifier & EphemeralSessionMask && m_identifier != HashTableDeletedValueID; }
@@ -74,8 +74,6 @@ public:
     uint64_t toUInt64() const { return m_identifier; }
     friend bool operator==(SessionID, SessionID) = default;
     bool isAlwaysOnLoggingAllowed() const { return !isEphemeral(); }
-
-    SessionID isolatedCopy() const { return *this; }
 
     explicit operator bool() const { return m_identifier; }
 
@@ -102,5 +100,7 @@ template<> struct HashTraits<PAL::SessionID> : GenericHashTraits<PAL::SessionID>
 };
 
 template<> struct DefaultHash<PAL::SessionID> : SessionIDHash { };
+
+template<> inline constexpr bool isCrossThreadShareable<PAL::SessionID> = true;
 
 } // namespace WTF

@@ -1,3 +1,4 @@
+
 import { readX } from "./top-level-await-watchpoint-code-deletion-importer/reader.js";
 
 export let x = 1;

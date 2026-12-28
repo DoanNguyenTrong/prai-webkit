@@ -71,12 +71,12 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(VTTCue);
 WTF_MAKE_TZONE_ALLOCATED_IMPL(VTTCueBox);
 
 static constexpr std::array<CSSValueID, 3> displayWritingModeMap {
-    CSSValueHorizontalTb, CSSValueVerticalRl, CSSValueVerticalLr
+    CSSValueID::HorizontalTb, CSSValueID::VerticalRl, CSSValueID::VerticalLr
 };
 static_assert(std::size(displayWritingModeMap) == static_cast<size_t>(WebCore::VTTDirectionSetting::MaxValue) + 1, "displayWritingModeMap has wrong size");
 
 static constexpr std::array<CSSValueID, 5> displayAlignmentMap {
-    CSSValueStart, CSSValueCenter, CSSValueEnd, CSSValueLeft, CSSValueRight
+    CSSValueID::Start, CSSValueID::Center, CSSValueID::End, CSSValueID::Left, CSSValueID::Right
 };
 static_assert(std::size(displayAlignmentMap) == static_cast<size_t>(WebCore::VTTAlignSetting::MaxValue) + 1, "displayAlignmentMap has wrong size");
 
@@ -157,16 +157,16 @@ void VTTCueBox::applyCSSPropertiesWithRegion()
 
     // the 'left' property must be set to left
     WTF::visit(WTF::makeVisitor([this, protectedThis = Ref { *this }] (double left) {
-        setInlineStyleProperty(CSSPropertyLeft, left, CSSUnitType::CSS_PERCENTAGE);
+        setInlineStyleProperty(CSSPropertyID::Left, left, CSSUnitType::Percentage);
     }, [this, protectedThis = Ref { *this }] (auto) {
-        setInlineStyleProperty(CSSPropertyLeft, CSSValueAuto);
+        setInlineStyleProperty(CSSPropertyID::Left, CSSValueID::Auto);
     }), cue->left());
-    setInlineStyleProperty(CSSPropertyHeight, CSSValueAuto);
-    setInlineStyleProperty(CSSPropertyTextAlign, cue->getCSSAlignment());
+    setInlineStyleProperty(CSSPropertyID::Height, CSSValueID::Auto);
+    setInlineStyleProperty(CSSPropertyID::TextAlign, cue->getCSSAlignment());
 
     // Section 7.4 states that the text track display should be abolustely positioned,
     // unless if it is the child of a region, then it is to be relatively positioned.
-    setInlineStyleProperty(CSSPropertyPosition, CSSValueRelative);
+    setInlineStyleProperty(CSSPropertyID::Position, CSSValueID::Relative);
 }
 
 void VTTCueBox::applyCSSProperties()
@@ -203,20 +203,20 @@ void VTTCueBox::applyCSSProperties()
     // is not a true viewport, but it is a container, so they serve the same purpose.
 
     // the 'writing-mode' property must be set to writing-mode
-    setInlineStyleProperty(CSSPropertyWritingMode, cue->getCSSWritingMode());
+    setInlineStyleProperty(CSSPropertyID::WritingMode, cue->getCSSWritingMode());
 
     // the 'top' property must be set to top
     WTF::visit(WTF::makeVisitor([this, protectedThis = Ref { *this }] (double top) {
-        setInlineStyleProperty(CSSPropertyTop, top, CSSUnitType::CSS_CQH);
+        setInlineStyleProperty(CSSPropertyID::Top, top, CSSUnitType::Cqh);
     }, [this, protectedThis = Ref { *this }] (auto) {
-        setInlineStyleProperty(CSSPropertyTop, CSSValueAuto);
+        setInlineStyleProperty(CSSPropertyID::Top, CSSValueID::Auto);
     }), cue->top());
 
     // the 'left' property must be set to left
     WTF::visit(WTF::makeVisitor([this, protectedThis = Ref { *this }] (double left) {
-        setInlineStyleProperty(CSSPropertyLeft, left, CSSUnitType::CSS_CQW);
+        setInlineStyleProperty(CSSPropertyID::Left, left, CSSUnitType::Cqw);
     }, [this, protectedThis = Ref { *this }] (auto) {
-        setInlineStyleProperty(CSSPropertyLeft, CSSValueAuto);
+        setInlineStyleProperty(CSSPropertyID::Left, CSSValueID::Auto);
     }), cue->left());
 
     // NOTE: For 'width' and 'height', see step 8. in 7.2, Processing Cue Settings:
@@ -227,38 +227,38 @@ void VTTCueBox::applyCSSProperties()
 
     // the 'width' property must be set to width
     WTF::visit(WTF::makeVisitor([this, protectedThis = Ref { *this }] (double width) {
-        setInlineStyleProperty(CSSPropertyWidth, width, CSSUnitType::CSS_CQW);
+        setInlineStyleProperty(CSSPropertyID::Width, width, CSSUnitType::Cqw);
     }, [this, protectedThis = Ref { *this }] (auto) {
-        setInlineStyleProperty(CSSPropertyWidth, CSSValueAuto);
+        setInlineStyleProperty(CSSPropertyID::Width, CSSValueID::Auto);
     }), cue->width());
 
     // the 'height' property must be set to height
     WTF::visit(WTF::makeVisitor([this, protectedThis = Ref { *this }] (double height) {
-        setInlineStyleProperty(CSSPropertyHeight, height, CSSUnitType::CSS_CQH);
+        setInlineStyleProperty(CSSPropertyID::Height, height, CSSUnitType::Cqh);
     }, [this, protectedThis = Ref { *this }] (auto) {
-        setInlineStyleProperty(CSSPropertyHeight, CSSValueAuto);
+        setInlineStyleProperty(CSSPropertyID::Height, CSSValueID::Auto);
     }), cue->height());
 
     // The 'text-align' property on the (root) List of WebVTT Node Objects must
     // be set to the value in the second cell of the row of the table below
     // whose first cell is the value of the corresponding cue's WebVTT cue text
     // alignment:
-    setInlineStyleProperty(CSSPropertyTextAlign, cue->getCSSAlignment());
+    setInlineStyleProperty(CSSPropertyID::TextAlign, cue->getCSSAlignment());
 
     // Section 7.4 states that the text track display should be abolustely positioned,
     // unless if it is the child of a region, then it is to be relatively positioned.
-    setInlineStyleProperty(CSSPropertyPosition, CSSValueAbsolute);
+    setInlineStyleProperty(CSSPropertyID::Position, CSSValueID::Absolute);
 
     if (cue->preventLineWrapping()) {
-        setInlineStyleProperty(CSSPropertyWhiteSpaceCollapse, CSSValuePreserve);
-        setInlineStyleProperty(CSSPropertyTextWrapMode, CSSValueNowrap);
+        setInlineStyleProperty(CSSPropertyID::WhiteSpaceCollapse, CSSValueID::Preserve);
+        setInlineStyleProperty(CSSPropertyID::TextWrapMode, CSSValueID::Nowrap);
     }
 
     // Make sure shadow or stroke is not clipped.
     // NOTE: Set in text-tracks.css
 }
 
-RenderPtr<RenderElement> VTTCueBox::createElementRenderer(Style::ComputedStyle&& style, const RenderTreePosition&)
+RenderPtr<RenderElement> VTTCueBox::createElementRenderer(UniqueRef<Style::ComputedStyle>&& style, const RenderTreePosition&)
 {
     return createRenderer<RenderVTTCue>(*this, WTF::move(style));
 }
@@ -484,10 +484,11 @@ void VTTCue::setText(const String& text)
     didChange();
 }
 
-void VTTCue::createWebVTTNodeTree()
+RefPtr<DocumentFragment> VTTCue::getOrCreateWebVTTNodeTree()
 {
     if (!m_webVTTNodeTree && document())
         m_webVTTNodeTree = WebVTTParser::createDocumentFragmentFromCueText(*protect(document()), m_content);
+    return m_webVTTNodeTree;
 }
 
 static void copyWebVTTNodeToDOMTree(ContainerNode& webVTTNode, Node& parent)
@@ -497,7 +498,7 @@ static void copyWebVTTNodeToDOMTree(ContainerNode& webVTTNode, Node& parent)
         if (RefPtr element = dynamicDowncast<WebVTTElement>(*node))
             clonedNode = element->createEquivalentHTMLElement(protect(parent.document()).get());
         else
-            clonedNode = node->cloneNode(false);
+            clonedNode = node->cloneNode(CloneSubtree::No);
         parent.appendChild(*clonedNode);
         if (RefPtr containerNode = dynamicDowncast<ContainerNode>(*node))
             copyWebVTTNodeToDOMTree(*containerNode, *clonedNode);
@@ -506,8 +507,8 @@ static void copyWebVTTNodeToDOMTree(ContainerNode& webVTTNode, Node& parent)
 
 RefPtr<DocumentFragment> VTTCue::getCueAsHTML()
 {
-    createWebVTTNodeTree();
-    if (!m_webVTTNodeTree)
+    RefPtr webVTTNodeTree = getOrCreateWebVTTNodeTree();
+    if (!webVTTNodeTree)
         return nullptr;
 
     RefPtr document = this->document();
@@ -515,14 +516,22 @@ RefPtr<DocumentFragment> VTTCue::getCueAsHTML()
         return nullptr;
 
     auto clonedFragment = DocumentFragment::create(*document);
-    copyWebVTTNodeToDOMTree(*protect(m_webVTTNodeTree), clonedFragment);
+    copyWebVTTNodeToDOMTree(*webVTTNodeTree, clonedFragment);
     return clonedFragment;
+}
+
+String VTTCue::textWithoutMarkup()
+{
+    RefPtr webVTTNodeTree = getOrCreateWebVTTNodeTree();
+    if (!webVTTNodeTree)
+        return { };
+    return webVTTNodeTree->textContent();
 }
 
 RefPtr<DocumentFragment> VTTCue::createCueRenderingTree()
 {
-    createWebVTTNodeTree();
-    if (!m_webVTTNodeTree)
+    RefPtr webVTTNodeTree = getOrCreateWebVTTNodeTree();
+    if (!webVTTNodeTree)
         return nullptr;
 
     RefPtr document = this->document();
@@ -534,7 +543,7 @@ RefPtr<DocumentFragment> VTTCue::createCueRenderingTree()
     // The cloned fragment is never exposed to author scripts so it's safe to dispatch events here.
     ScriptDisallowedScope::EventAllowedScope allowedScope(clonedFragment);
 
-    protect(m_webVTTNodeTree)->cloneChildNodes(*document, nullptr, clonedFragment);
+    webVTTNodeTree->cloneChildNodes(*document, nullptr, clonedFragment);
     return clonedFragment;
 }
 
@@ -597,7 +606,7 @@ const String& VTTCue::regionId()
 
 int VTTCue::calculateComputedLinePosition() const
 {
-    // http://www.whatwg.org/specs/web-apps/current-work/multipage/the-video-element.html#text-track-cue-computed-line-position
+    // https://w3c.github.io/webvtt/#cue-computed-line
     // A WebVTT cue has a computed line whose value is that returned by the following
     // algorithm, which is defined in terms of the other aspects of the cue:
 
@@ -607,7 +616,7 @@ int VTTCue::calculateComputedLinePosition() const
     // (Although the WebVTT parser will not set the line to a number outside the
     // range 0..100 and also set the WebVTT cue snap-to-lines flag to false, this
     // can happen when using the DOM API’s snapToLines and line attributes.)
-    if (m_snapToLines && m_linePosition && (*m_linePosition < 0 && *m_linePosition > 100))
+    if (!m_snapToLines && m_linePosition && (*m_linePosition < 0 || *m_linePosition > 100))
         return 100;
 
     // 2. If the line is numeric, return the value of the WebVTT cue line and abort
@@ -654,8 +663,8 @@ static bool isCueParagraphSeparator(char16_t character)
 void VTTCue::determineTextDirection()
 {
     static NeverDestroyed<const String> rtTag(MAKE_STATIC_STRING_IMPL("rt"));
-    createWebVTTNodeTree();
-    if (!m_webVTTNodeTree)
+    RefPtr webVTTNodeTree = getOrCreateWebVTTNodeTree();
+    if (!webVTTNodeTree)
         return;
 
     // Apply the Unicode Bidirectional Algorithm's Paragraph Level steps to the
@@ -663,7 +672,7 @@ void VTTCue::determineTextDirection()
     // pre-order, depth-first traversal, excluding WebVTT Ruby Text Objects and
     // their descendants.
     StringBuilder paragraphBuilder;
-    for (RefPtr<Node> node = m_webVTTNodeTree->firstChild(); node; node = NodeTraversal::next(*node, m_webVTTNodeTree.get())) {
+    for (RefPtr<Node> node = webVTTNodeTree->firstChild(); node; node = NodeTraversal::next(*node, webVTTNodeTree.get())) {
         // FIXME: The code does not match the comment above. This does not actually exclude Ruby Text Object descendant.
         if (!node->isTextNode() || node->localName() == rtTag)
             continue;
@@ -682,11 +691,11 @@ void VTTCue::determineTextDirection()
 
         UCharDirection charDirection = u_charDirection(current);
         if (charDirection == U_LEFT_TO_RIGHT) {
-            m_displayDirection = CSSValueLtr;
+            m_displayDirection = CSSValueID::Ltr;
             return;
         }
         if (charDirection == U_RIGHT_TO_LEFT || charDirection == U_RIGHT_TO_LEFT_ARABIC) {
-            m_displayDirection = CSSValueRtl;
+            m_displayDirection = CSSValueID::Rtl;
             return;
         }
     }
@@ -694,7 +703,7 @@ void VTTCue::determineTextDirection()
 
 double VTTCue::calculateComputedTextPosition() const
 {
-    // http://dev.w3.org/html5/webvtt/#dfn-cue-computed-position
+    // https://www.w3.org/TR/webvtt1/#cue-computed-position
     
     // 1. If the position is numeric, then return the value of the position and
     // abort these steps. (Otherwise, the position is the special value auto.)
@@ -702,18 +711,18 @@ double VTTCue::calculateComputedTextPosition() const
         return *m_textPosition;
     
     switch (m_cueAlignment) {
-    case AlignSetting::Start:
     case AlignSetting::Left:
-        // 2. If the cue text alignment is start or left, return 0 and abort these
+        // 2. If the cue text alignment is left, return 0 and abort these
         // steps.
         return 0;
-    case AlignSetting::End:
     case AlignSetting::Right:
-        // 3. If the cue text alignment is end or right, return 100 and abort these
+        // 3. If the cue text alignment is right, return 100 and abort these
         // steps.
         return 100;
     case AlignSetting::Center:
-        // 4. If the cue text alignment is center, return 50 and abort these steps.
+    case AlignSetting::Start:
+    case AlignSetting::End:
+        // 4. Otherwise, return 50 and abort these steps.
         return 50;
     }
 
@@ -744,11 +753,11 @@ auto VTTCue::calculateComputedPositionAlignment() const -> PositionAlignSetting
     case AlignSetting::Start:
         // 4. If the WebVTT cue text alignment is start, return line-left if the base direction
         //    of the cue text is left-to-right, line-right otherwise.
-        return m_displayDirection == CSSValueLtr ? PositionAlignSetting::LineLeft : PositionAlignSetting::LineRight;
+        return m_displayDirection == CSSValueID::Ltr ? PositionAlignSetting::LineLeft : PositionAlignSetting::LineRight;
     case AlignSetting::End:
         // 5. If the WebVTT cue text alignment is end, return line-right if the base direction
         //    of the cue text is left-to-right, line-left otherwise.
-        return m_displayDirection == CSSValueLtr ? PositionAlignSetting::LineRight : PositionAlignSetting::LineLeft;
+        return m_displayDirection == CSSValueID::Ltr ? PositionAlignSetting::LineRight : PositionAlignSetting::LineLeft;
     case AlignSetting::Center:
         // 6. Otherwise, return center.
         return PositionAlignSetting::Center;
@@ -987,14 +996,6 @@ void VTTCue::obtainCSSBoxes()
         style->setTextContent(WTF::move(cssString));
         displayTree->appendChild(WTF::move(style));
     }
-
-    if (const auto& styleSheets = track()->styleSheets()) {
-        for (const auto& cssString : *styleSheets) {
-            auto style = HTMLStyleElement::create(HTMLNames::styleTag, document.get(), false);
-            style->setTextContent(String { cssString });
-            displayTree->appendChild(WTF::move(style));
-        }
-    }
 }
 
 void VTTCue::markFutureAndPastNodes(ContainerNode* root, const MediaTime& previousTimestamp, const MediaTime& movieTime)
@@ -1019,10 +1020,6 @@ void VTTCue::markFutureAndPastNodes(ContainerNode* root, const MediaTime& previo
         
         if (auto* childElement = dynamicDowncast<WebVTTElement>(*child))
             childElement->setIsPastNode(isPastNode);
-
-        // Make an element id match a cue id for style matching purposes.
-        if (auto* childElement = dynamicDowncast<Element>(*child); !id().isEmpty() && childElement)
-            childElement->setIdAttribute(id());
     }
 }
 
@@ -1103,14 +1100,14 @@ std::pair<double, double> VTTCue::getPositionCoordinates() const
     auto textPosition = calculateComputedTextPosition();
     auto computedLinePosition = m_computedLinePosition ? *m_computedLinePosition : calculateComputedLinePosition();
     
-    if (m_writingDirection == DirectionSetting::Horizontal && m_displayDirection == CSSValueLtr) {
+    if (m_writingDirection == DirectionSetting::Horizontal && m_displayDirection == CSSValueID::Ltr) {
         coordinates.first = textPosition;
         coordinates.second = computedLinePosition;
 
         return coordinates;
     }
 
-    if (m_writingDirection == DirectionSetting::Horizontal && m_displayDirection == CSSValueRtl) {
+    if (m_writingDirection == DirectionSetting::Horizontal && m_displayDirection == CSSValueID::Rtl) {
         coordinates.first = 100 - textPosition;
         coordinates.second = computedLinePosition;
 
@@ -1219,11 +1216,12 @@ void VTTCue::setCueSettings(const String& inputString)
                     if (!input.scan(','))
                         break;
 
-                    if (input.scan(startKeyword().span8()))
+                    auto alignmentRun = input.collectUntil<isTabOrSpace>();
+                    if (input.scanRun(alignmentRun, startKeyword()))
                         alignment = LineAlignSetting::Start;
-                    else if (input.scan(centerKeyword().span8()))
+                    else if (input.scanRun(alignmentRun, centerKeyword()))
                         alignment = LineAlignSetting::Center;
-                    else if (input.scan(endKeyword().span8()))
+                    else if (input.scanRun(alignmentRun, endKeyword()))
                         alignment = LineAlignSetting::End;
                     else {
                         ERROR_LOG(identifier, "Invalid line setting alignment");
@@ -1272,11 +1270,12 @@ void VTTCue::setCueSettings(const String& inputString)
                     return false;
 
                 // 2.2 One of the following strings: "line-left", "center", "line-right"
-                if (input.scan(lineLeftKeyword().span8()))
+                auto alignmentRun = input.collectUntil<isTabOrSpace>();
+                if (input.scanRun(alignmentRun, lineLeftKeyword()))
                     alignment = PositionAlignSetting::LineLeft;
-                else if (input.scan(centerKeyword().span8()))
+                else if (input.scanRun(alignmentRun, centerKeyword()))
                     alignment = PositionAlignSetting::Center;
-                else if (input.scan(lineRightKeyword().span8()))
+                else if (input.scanRun(alignmentRun, lineRightKeyword()))
                     alignment = PositionAlignSetting::LineRight;
                 else {
                     ALWAYS_LOG(identifier, "Invalid position setting alignment");
@@ -1387,23 +1386,23 @@ void VTTCue::toJSON(JSON::Object& object) const
 {
     TextTrackCue::toJSON(object);
 
-    object.setString("text"_s, text());
-    object.setString("vertical"_s, convertEnumerationToString(vertical()));
+    object.setString("text"_s, text().impl());
+    object.setString("vertical"_s, convertEnumerationToString(vertical()).releaseImpl());
     object.setBoolean("snapToLines"_s, snapToLines());
     if (m_linePosition)
         object.setDouble("line"_s, *m_linePosition);
     else
-        object.setString("line"_s, autoAtom());
+        object.setString("line"_s, autoAtom().impl());
     if (m_textPosition)
         object.setDouble("position"_s, *m_textPosition);
     else
-        object.setString("position"_s, autoAtom());
+        object.setString("position"_s, autoAtom().impl());
     object.setInteger("size"_s, m_cueSize);
-    object.setString("align"_s, convertEnumerationToString(align()));
+    object.setString("align"_s, convertEnumerationToString(align()).releaseImpl());
 }
 
 #if ENABLE(SPEECH_SYNTHESIS)
-static float NODELETE mapVideoRateToSpeechRate(float rate)
+NODELETE static float mapVideoRateToSpeechRate(float rate)
 {
     // WebSpeech says to go from .1 -> 10 (default 1)
     // Video rate is 0 -> 2 (default 1). [The spec has no maximum rate, but the default controls only go to 2x, so use that]

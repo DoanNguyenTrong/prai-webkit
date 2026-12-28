@@ -26,26 +26,60 @@
 #include "config.h"
 #include "GPUExternalTexture.h"
 
+#if ENABLE(WEBGPU)
+
+#include "GPUDevice.h"
+
 namespace WebCore {
+
+GPUExternalTexture::GPUExternalTexture(Ref<WebGPU::ExternalTexture>&& backing, String&& label, PredefinedColorSpace colorSpace, float linearHDRHeadroom, GPUDevice& device)
+    : m_backing(WTF::move(backing))
+    , m_label(WTF::move(label))
+    , m_colorSpace(colorSpace)
+    , m_linearHDRHeadroom(linearHDRHeadroom)
+    , m_device(device)
+{
+}
+
+bool GPUExternalTexture::hasActiveInspectorCanvasCallTracer() const
+{
+    RefPtr device = m_device;
+    return device && device->hasActiveInspectorCanvasCallTracer();
+}
+
+GPUDevice* GPUExternalTexture::device() const
+{
+    return m_device;
+}
 
 String GPUExternalTexture::label() const
 {
-    return m_backing->label();
+    return m_label;
 }
 
 void GPUExternalTexture::setLabel(String&& label)
 {
+    m_label = label;
     m_backing->setLabel(WTF::move(label));
 }
 
 void GPUExternalTexture::destroy()
 {
+    m_active = false;
+    if (m_destroyed)
+        return;
+    m_destroyed = true;
     m_backing->destroy();
 }
 
 void GPUExternalTexture::undestroy()
 {
+    if (!m_destroyed)
+        return;
+    m_destroyed = false;
     m_backing->undestroy();
 }
 
 }
+
+#endif // ENABLE(WEBGPU)

@@ -27,6 +27,7 @@
 #include "CacheStorageMemoryStore.h"
 
 #include <WebCore/DOMCacheEngine.h>
+#include <wtf/Borrow.h>
 
 namespace WebKit {
 
@@ -42,17 +43,19 @@ static CacheStorageRecord copyCacheStorageRecord(const CacheStorageRecord& recor
 
 void CacheStorageMemoryStore::readAllRecordInfos(ReadAllRecordInfosCallback&& callback)
 {
-    callback(WTF::map(m_records.values(), [](const auto& record) {
+    auto recordInfos = WTF::map(borrow(m_records).values(), [](const auto& record) {
         RELEASE_ASSERT(record);
         return record->info;
-    }));
+    });
+    callback(WTF::move(recordInfos));
 }
 
 void CacheStorageMemoryStore::readRecords(const Vector<CacheStorageRecordInformation>& recordInfos, ReadRecordsCallback&& callback)
 {
     auto result = WTF::map(recordInfos, [&](auto& recordInfo) -> std::optional<CacheStorageRecord> {
-        auto iterator = m_records.find(recordInfo.identifier());
-        if (iterator == m_records.end())
+        Borrow records { m_records };
+        auto iterator = records->find(recordInfo.identifier());
+        if (iterator == records->end())
             return std::nullopt;
         return copyCacheStorageRecord(*iterator->value);
     });
@@ -61,7 +64,7 @@ void CacheStorageMemoryStore::readRecords(const Vector<CacheStorageRecordInforma
 
 void CacheStorageMemoryStore::deleteRecords(const Vector<CacheStorageRecordInformation>& recordInfos, WriteRecordsCallback&& callback)
 {
-    for (auto& recordInfo : recordInfos)
+    for (auto& recordInfo : borrow(recordInfos))
         m_records.remove(recordInfo.identifier());
 
     callback(true);
@@ -69,7 +72,7 @@ void CacheStorageMemoryStore::deleteRecords(const Vector<CacheStorageRecordInfor
 
 void CacheStorageMemoryStore::writeRecords(Vector<CacheStorageRecord>&& records, WriteRecordsCallback&& callback)
 {
-    for (auto&& record : records)
+    for (auto&& record : borrow(records))
         m_records.set(record.info.identifier(), makeUnique<CacheStorageRecord>(WTF::move(record)));
 
     callback(true);

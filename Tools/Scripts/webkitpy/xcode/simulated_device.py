@@ -24,6 +24,7 @@ import atexit
 import json
 import logging
 import os
+import plistlib
 import re
 import time
 
@@ -35,6 +36,7 @@ from webkitpy.common.system.systemhost import SystemHost
 from webkitpy.port.config import apple_additions
 from webkitpy.port.device import Device
 from webkitpy.xcode.device_type import DeviceType
+from webkitpy.xcode.simulator_daemons import disabled_launchd_jobs, keyboard_preferences, quiet_logging_preferences
 
 try:
     from plistlib import load as readPlist
@@ -70,8 +72,8 @@ class SimulatedDeviceManager(object):
 
     SIMULATOR_BOOT_TIMEOUT = 600
 
-    # FIXME: Switch this back to 6GB (or maybe lower?) once webkit.org/b/217392 is resolved.
-    MEMORY_ESTIMATE_PER_SIMULATOR_INSTANCE = 8 * (1024 ** 3)  # 8GB a simulator.
+    MEMORY_ESTIMATE_PER_SIMULATOR_INSTANCE = 2 * (1024 ** 3)  # 2GB a simulator.
+    CPU_ESTIMATE_PER_SIMULATOR_INSTANCE = 1
     PROCESS_COUNT_ESTIMATE_PER_SIMULATOR_INSTANCE = 125
 
     # Testing on iMac Pros has indicated that more than 12 simulators, even if we seem to have enough resources for them,
@@ -80,9 +82,18 @@ class SimulatedDeviceManager(object):
 
     xcrun = '/usr/bin/xcrun'
     simulator_device_path = '~/Library/Developer/CoreSimulator/Devices'
-    simulator_bundle_id = 'com.apple.iphonesimulator'
+
+    # DeviceHub ignores -PasteboardAutomaticSync and reads pasteboardSyncEnabled, on by default, from a dictionary named by
+    # each device's UDID. Only a property list boolean counts.
+    SIMULATOR_UI_APPS = (
+        ('../Applications/DeviceHub.app', [], {'pasteboardSyncEnabled': False}, 'DeviceHub', False),  # Xcode 27 and later
+        ('Applications/Simulator.app', ['-PasteboardAutomaticSync', '0', '-EnableKeyboardSync', 'NO'], {}, 'Simulator', True),  # Xcode 26 and earlier
+    )
+    SIMULATOR_UI_EXIT_TIMEOUT = 10
+
+    launchd_state_path = '/private/var/tmp/com.apple.CoreSimulator.SimDevice.{}'
     _device_identifier_to_name = {}
-    _managing_simulator_app = False
+    _managed_simulator_ui_process = None
     _last_updated_state = 0
 
     @staticmethod
@@ -313,6 +324,8 @@ class SimulatedDeviceManager(object):
         for device in cls.available_devices(host):
             if device.platform_device.name == name and device.platform_device.device_type == device_type:
                 device.platform_device.managed_by_script = True
+                device.platform_device.write_quiet_logging_preferences()
+                device.platform_device.write_keyboard_preferences()
                 return device
         return None
 
@@ -373,11 +386,44 @@ class SimulatedDeviceManager(object):
             state = device.platform_device.is_usable(force_update=True)
 
     @staticmethod
+    def _configure_launchd_before_booting(device, host):
+        """Puts the device's launchd configuration in place before the simulator starts.
+
+        launchd_sim reads its configuration as it starts, so what is written here applies to the boot itself rather
+        than having to be applied to a running device afterwards. The directory is named after the UDID, which is
+        known before the device boots.
+
+        On a key this configuration sets, its value wins; other pre-existing keys the runtime shipped are preserved."""
+        configuration = getattr(device.platform_device, 'launchd_configuration', None)
+        if not configuration:
+            return
+
+        directory = SimulatedDeviceManager.launchd_state_path.format(device.udid)
+        for name, entries in configuration.items():
+            path = host.filesystem.join(directory, name)
+            contents = {}
+            if host.filesystem.exists(path):
+                try:
+                    contents = plistlib.loads(host.filesystem.read_binary_file(path))
+                except Exception as error:
+                    _log.warning(u'Could not read {}, replacing it: {}'.format(path, error))
+            contents.update(entries)
+            try:
+                host.filesystem.maybe_make_directory(directory)
+                host.filesystem.write_binary_file(path, plistlib.dumps(contents))
+                _log.debug(u'Wrote {} for {} before booting'.format(name, device.udid))
+            except Exception as error:
+                # Not fatal: the device still boots, just without this configuration.
+                _log.warning(u'Could not write {} for {} before booting: {}'.format(name, device.udid, error))
+
+    @staticmethod
     def _boot_device(device, host=None):
         host = host or SystemHost.get_default()
 
         # FIXME: remove this workaround after rdar://129789675 has been resolved.
         host.executive.run_command(['sh', '-c', "mkdir -m 700 -p " + "~/Library/Developer/CoreSimulator/Devices/" + device.udid + "/data/private/var/db"])
+
+        SimulatedDeviceManager._configure_launchd_before_booting(device, host)
 
         _log.debug(u"Booting device '{}'".format(device.udid))
         device.platform_device.booted_by_script = True
@@ -423,6 +469,73 @@ class SimulatedDeviceManager(object):
         return requests
 
     @classmethod
+    def _find_simulator_ui_app(cls, host):
+        """Locates the application belonging to the active Xcode which can display booted simulators.
+
+        Returns a (path, launch arguments, settings for each device, process name, whether to restart a running instance) tuple,
+        or None if the active Xcode ships no such application or the active developer directory cannot be determined."""
+        try:
+            developer_dir = host.executive.run_command(['xcode-select', '--print-path']).rstrip()
+        except (OSError, ScriptError) as error:
+            _log.warning(u'Could not determine the active developer directory, continuing without a simulator UI: {}'.format(error))
+            return None
+
+        for relative_path, arguments, device_settings, process_name, restart_if_running in cls.SIMULATOR_UI_APPS:
+            path = host.filesystem.normpath(host.filesystem.join(developer_dir, relative_path))
+            if host.filesystem.isdir(path):
+                return path, arguments, device_settings, process_name, restart_if_running
+
+        _log.warning(u'No simulator UI application found in {}, continuing without one'.format(developer_dir))
+        return None
+
+    @staticmethod
+    def _is_process_running(host, process_name):
+        return host.executive.run_command(['killall', '-0', process_name], return_exit_code=True) == 0
+
+    @classmethod
+    def _stop_simulator_ui_to_relaunch(cls, host):
+        found = cls._find_simulator_ui_app(host)
+        if not found:
+            return
+        _, _, _, process_name, restart_if_running = found
+        if not restart_if_running or not cls._is_process_running(host, process_name):
+            return
+
+        # Kill rather than quit, since quitting Simulator.app shuts down every booted device.
+        _log.debug(u'Stopping {} so it is relaunched with its launch arguments'.format(process_name))
+        host.executive.run_command(['killall', '-9', process_name], return_exit_code=True)
+        deadline = time.time() + cls.SIMULATOR_UI_EXIT_TIMEOUT
+        while cls._is_process_running(host, process_name) and time.time() < deadline:
+            time.sleep(0.1)
+
+    @classmethod
+    def _launch_simulator_ui(cls, host, udids):
+        found = cls._find_simulator_ui_app(host)
+        if not found:
+            return
+        path, arguments, device_settings, process_name, _ = found
+
+        if cls._is_process_running(host, process_name):
+            _log.debug(u'{} is already running'.format(process_name))
+            return
+
+        launch_arguments = list(arguments)
+        if device_settings:
+            serialized_settings = plistlib.dumps(device_settings).decode('utf-8')
+            for udid in udids:
+                launch_arguments += [f'-{udid}', serialized_settings]
+
+        command = ['open', '-g', '-a', path]
+        if launch_arguments:
+            command += ['--args'] + launch_arguments
+        if host.executive.run_command(command, return_exit_code=True):
+            _log.warning(u'Failed to launch {}, continuing without a simulator UI'.format(path))
+            return
+
+        _log.debug(u'Launched {}'.format(path))
+        SimulatedDeviceManager._managed_simulator_ui_process = process_name
+
+    @classmethod
     def initialize_devices(cls, requests, host=None, name_base='Managed', simulator_ui=True, timeout=SIMULATOR_BOOT_TIMEOUT, keep_alive=False, udids=None, **kwargs):
         host = host or SystemHost.get_default()
         if SimulatedDeviceManager.INITIALIZED_DEVICES is not None:
@@ -444,6 +557,10 @@ class SimulatedDeviceManager(object):
         udids = udids or []
         if type(udids) is str:
             udids = udids.split(',')
+
+        # A Simulator.app that is running while a device boots resets the device's keyboard, so stop it before booting.
+        if simulator_ui:
+            cls._stop_simulator_ui_to_relaunch(host)
 
         # Check for running simulators.
         deferred_booted_devices = []
@@ -485,8 +602,8 @@ class SimulatedDeviceManager(object):
 
             cls._boot_device(device, host)
 
-        if simulator_ui and host.executive.run_command(['killall', '-0', 'Simulator.app'], return_exit_code=True) != 0:
-            SimulatedDeviceManager._managing_simulator_app = not host.executive.run_command(['open', '-g', '-b', SimulatedDeviceManager.simulator_bundle_id, '--args', '-PasteboardAutomaticSync', '0'], return_exit_code=True)
+        if simulator_ui:
+            cls._launch_simulator_ui(host, [device.udid for device in SimulatedDeviceManager.INITIALIZED_DEVICES])
 
         deadline = time.time() + timeout
         for device in SimulatedDeviceManager.INITIALIZED_DEVICES:
@@ -510,7 +627,7 @@ class SimulatedDeviceManager(object):
             return 0
 
         max_supported_simulators_for_hardware = min(
-            host.executive.cpu_count() // 2,
+            host.executive.cpu_count() // SimulatedDeviceManager.CPU_ESTIMATE_PER_SIMULATOR_INSTANCE,
             host.platform.total_bytes_memory() // SimulatedDeviceManager.MEMORY_ESTIMATE_PER_SIMULATOR_INSTANCE,
             SimulatedDeviceManager.MAX_NUMBER_OF_SIMULATORS,
         )
@@ -528,14 +645,18 @@ class SimulatedDeviceManager(object):
     @staticmethod
     def tear_down(host=None, timeout=SIMULATOR_BOOT_TIMEOUT):
         host = host or SystemHost.get_default()
-        if SimulatedDeviceManager._managing_simulator_app:
-            host.executive.run_command(['killall', '-9', 'Simulator.app'], return_exit_code=True)
-            SimulatedDeviceManager._managing_simulator_app = False
+        if SimulatedDeviceManager._managed_simulator_ui_process:
+            host.executive.run_command(['killall', '-9', SimulatedDeviceManager._managed_simulator_ui_process], return_exit_code=True)
+            SimulatedDeviceManager._managed_simulator_ui_process = None
 
         if SimulatedDeviceManager.INITIALIZED_DEVICES is None:
             return
 
         deadline = time.time() + timeout
+        launchd_state_directories = [
+            SimulatedDeviceManager.launchd_state_path.format(device.udid)
+            for device in SimulatedDeviceManager.INITIALIZED_DEVICES if device
+        ]
         while SimulatedDeviceManager.INITIALIZED_DEVICES:
             device = SimulatedDeviceManager.INITIALIZED_DEVICES[0]
             if device is None:
@@ -544,6 +665,9 @@ class SimulatedDeviceManager(object):
             device.platform_device._tear_down(deadline - time.time())
 
         SimulatedDeviceManager.INITIALIZED_DEVICES = None
+
+        for directory in launchd_state_directories:
+            host.filesystem.rmtree(directory)
 
         # If we were managing the simulator, there are some cache files we need to remove
         for directory in host.filesystem.glob('/tmp/com.apple.CoreSimulator.SimDevice.*'):
@@ -589,16 +713,46 @@ class SimulatedDevice(object):
         self.filesystem = host.filesystem
         self.platform = host.platform
 
-        self.environment_extras = [
-            [SimulatedDeviceManager.xcrun, 'simctl', 'spawn', self.udid, 'launchctl', 'unload', '-w', f'{runtime_root}/System/Library/LaunchDaemons/com.apple.chronod.plist'],  # FIXME: rdar://129075664
-        ]
+        self.launchd_configuration = {
+            'disabled.plist': disabled_launchd_jobs(),
+        }
+
+        self.environment_extras = []
 
         if apple_additions():
             self.environment_extras.extend(apple_additions().environment_extras(udid))
+            additional = getattr(apple_additions(), 'launchd_configuration', lambda: {})() or {}
+            for plist_name, entries in additional.items():
+                self.launchd_configuration.setdefault(plist_name, {}).update(entries)
 
         # Determine tear down behavior
         self.booted_by_script = False
         self.managed_by_script = False
+
+    def write_quiet_logging_preferences(self):
+        """Writes the logging preferences `log config` would, so they apply from the device's first boot."""
+        directory = self.filesystem.join(self.filesystem.expanduser(SimulatedDeviceManager.simulator_device_path), self.udid, 'data', 'Library', 'Preferences', 'Logging', 'Subsystems')
+        try:
+            self.filesystem.maybe_make_directory(directory)
+            for name, preferences in quiet_logging_preferences().items():
+                self.filesystem.write_binary_file(self.filesystem.join(directory, name), plistlib.dumps(preferences))
+            _log.debug(u'Wrote the logging configuration for {}'.format(self.udid))
+        except OSError as error:
+            _log.warning(u'Could not write the logging configuration for {}: {}'.format(self.udid, error))
+
+    def write_keyboard_preferences(self):
+        """Makes WebKitTestRunner's keyboard the current one from the device's first boot, keeping the other keys `simctl create` wrote."""
+        directory = self.filesystem.join(self.filesystem.expanduser(SimulatedDeviceManager.simulator_device_path), self.udid, 'data', 'Library', 'Preferences')
+        try:
+            self.filesystem.maybe_make_directory(directory)
+            for name, preferences in keyboard_preferences().items():
+                path = self.filesystem.join(directory, name)
+                contents = plistlib.loads(self.filesystem.read_binary_file(path)) if self.filesystem.exists(path) else {}
+                contents.update(preferences)
+                self.filesystem.write_binary_file(path, plistlib.dumps(contents))
+            _log.debug(u'Wrote the keyboard preferences for {}'.format(self.udid))
+        except (OSError, plistlib.InvalidFileException) as error:
+            _log.warning(u'Could not write the keyboard preferences for {}: {}'.format(self.udid, error))
 
     def state(self, force_update=False):
         # Don't allow state to get stale
@@ -714,13 +868,11 @@ class SimulatedDevice(object):
 
     # FIXME: Increase timeout for <rdar://problem/31331576>
     def launch_app(self, bundle_id, args, env=None, timeout=300):
-        environment_to_use = {}
+        env = env or {}
         SIMCTL_ENV_PREFIX = 'SIMCTL_CHILD_'
-        for value in (env or {}):
-            if not value.startswith(SIMCTL_ENV_PREFIX):
-                environment_to_use[SIMCTL_ENV_PREFIX + value] = env[value]
-            else:
-                environment_to_use[value] = env[value]
+        environment_to_use = {SIMCTL_ENV_PREFIX + name: value for name, value in env.items() if not name.startswith(SIMCTL_ENV_PREFIX)}
+        # A variable passed with the prefix wins over the same variable without it.
+        environment_to_use.update({name: value for name, value in env.items() if name.startswith(SIMCTL_ENV_PREFIX)})
 
         # FIXME: This is a workaround for <rdar://problem/30172453>.
         def _log_debug_error(error):

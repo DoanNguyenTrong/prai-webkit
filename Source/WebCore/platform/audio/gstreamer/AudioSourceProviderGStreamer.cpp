@@ -105,7 +105,7 @@ void AudioSourceProviderGStreamer::initialize()
     initializeAudioSourceProviderDebugCategory();
 
     static Atomic<uint64_t> nProvider = 0;
-    m_providerId = makeString("webkit-audio-source-provider-"_s, nProvider.exchangeAdd(1)).ascii();
+    m_providerId = makeASCIICString(makeString("webkit-audio-source-provider-"_s, nProvider.exchangeAdd(1)));
 }
 
 #if ENABLE(MEDIA_STREAM)
@@ -123,11 +123,11 @@ AudioSourceProviderGStreamer::AudioSourceProviderGStreamer(MediaStreamTrackPriva
         pipelineNamePrefix = "incoming-"_s;
 
     auto pipelineName = makeString(pipelineNamePrefix, "WebAudioProvider_MediaStreamTrack_"_s, source.id());
-    m_pipeline = gst_element_factory_make("pipeline", pipelineName.utf8().data());
+    m_pipeline = gst_element_factory_make("pipeline", makeUTF8CString(pipelineName).legacyCStringPointer());
     registerActivePipeline(m_pipeline);
     ASP_DEBUG("MediaStream WebAudio provider created");
 
-    m_streamPrivate = MediaStreamPrivate::create(Logger::create(this), { source });
+    lazyInitialize(m_streamPrivate, MediaStreamPrivate::create(Logger::create(this), { source }));
 
     m_audioSinkBin = gst_parse_bin_from_description("tee name=audioTee", true, nullptr);
 
@@ -443,10 +443,8 @@ void AudioSourceProviderGStreamer::handleNewDeinterleavePad(GstPad* pad)
         [](GstAppSink* sink, gpointer userData) -> GstFlowReturn {
             return static_cast<AudioSourceProviderGStreamer*>(userData)->handleSample(sink);
         },
-#if GST_CHECK_VERSION(1, 20, 0)
         // new_event
         nullptr,
-#endif
 #if GST_CHECK_VERSION(1, 24, 0)
         // propose_allocation
         nullptr,

@@ -40,14 +40,16 @@
 #import "WebProcessProxy.h"
 #import "WebResourceLoadStatisticsStore.h"
 #import "WebsiteDataStoreParameters.h"
-#import <WebCore/NetworkStorageSession.h>
 #import <WebCore/RegistrableDomain.h>
 #import <WebCore/SearchPopupMenuCocoa.h>
 #import <WebCore/SecurityOriginData.h>
+#import <WebCore/ThirdPartyCookieBlockingMode.h>
+#import <WebCore/TrackingPreventionTypes.h>
 #import <pal/spi/cf/CFNetworkSPI.h>
 #import <pal/spi/cocoa/NetworkSPI.h>
 #import <wtf/FileSystem.h>
 #import <wtf/NeverDestroyed.h>
+#import <wtf/ObjCRuntimeExtras.h>
 #import <wtf/ProcessPrivilege.h>
 #import <wtf/URL.h>
 #import <wtf/UUID.h>
@@ -55,7 +57,6 @@
 #import <wtf/cocoa/RuntimeApplicationChecksCocoa.h>
 #import <wtf/text/MakeString.h>
 #import <wtf/text/cf/StringConcatenateCF.h>
-#import <NetworkProcess/cocoa/NetworkSoftLink.h>
 
 #if ENABLE(GPU_PROCESS)
 #import "GPUProcessProxy.h"
@@ -179,9 +180,9 @@ void WebsiteDataStore::platformSetNetworkParameters(WebsiteDataStoreParameters& 
     }
 
     if (RetainPtr manualPrevalentResource = [defaults stringForKey:@"ITPManualPrevalentResource"]) {
-        URL url { { }, manualPrevalentResource.get() };
+        URL url { { }, StringImpl::create(manualPrevalentResource.get()).get() };
         if (!url.isValid())
-            url = { { }, makeString("http://"_s, manualPrevalentResource.get()) };
+            url = { { }, makeString("http://"_s, manualPrevalentResource.get()).impl() };
         if (url.isValid())
             resourceLoadStatisticsManualPrevalentResource = WebCore::RegistrableDomain { url };
     }
@@ -204,9 +205,9 @@ void WebsiteDataStore::platformSetNetworkParameters(WebsiteDataStoreParameters& 
 #endif
     // FIXME: Remove these once Safari adopts _WKWebsiteDataStoreConfiguration.httpProxy and .httpsProxy.
     if (!httpProxy.isValid() && (isSafari || isMiniBrowser))
-        httpProxy = URL { [defaults stringForKey:WebKit2HTTPProxyDefaultsKey] };
+        httpProxy = URL { StringImpl::create([defaults stringForKey:WebKit2HTTPProxyDefaultsKey]) };
     if (!httpsProxy.isValid() && (isSafari || isMiniBrowser))
-        httpsProxy = URL { [defaults stringForKey:WebKit2HTTPSProxyDefaultsKey] };
+        httpsProxy = URL { StringImpl::create([defaults stringForKey:WebKit2HTTPSProxyDefaultsKey]) };
 
     auto& directories = resolvedDirectories();
 #if HAVE(ALTERNATIVE_SERVICE)
@@ -232,63 +233,32 @@ void WebsiteDataStore::platformSetNetworkParameters(WebsiteDataStoreParameters& 
     parameters.networkSessionParameters.resourceLoadStatisticsParameters.firstPartyWebsiteDataRemovalMode = firstPartyWebsiteDataRemovalMode;
     parameters.networkSessionParameters.resourceLoadStatisticsParameters.standaloneApplicationDomain = WebCore::RegistrableDomain { m_configuration->standaloneApplicationURL() };
     parameters.networkSessionParameters.resourceLoadStatisticsParameters.manualPrevalentResource = WTF::move(resourceLoadStatisticsManualPrevalentResource);
+    parameters.networkSessionParameters.resourceLoadStatisticsParameters.exemptAllowlistedCookiesFromITP = experimentalFeatureEnabled(WebPreferencesKey::exemptAllowlistedCookiesFromItpKey(), defaultExemptAllowlistedCookiesFromItp());
+    // Until the first page locks the value, use the user default.
+    parameters.networkSessionParameters.resourceLoadStatisticsParameters.scriptWrittenStorageRemovalEnabled = m_lockedScriptWrittenStorageRemovalEnabled.value_or(!experimentalFeatureEnabled(WebPreferencesKey::filterLinkDecorationByDefaultEnabledKey()));
 
     auto cookieFile = directories.cookieStorageFile;
 #if PLATFORM(MAC)
     if (cookieFile.isEmpty())
-        parameters.cookieStoragePath = FileSystem::parentPath(defaultCookieStorageFile(libraryRootDirectory()));
+        parameters.cookieStoragePath = FileSystem::parentPath(defaultCookieStorageFile(libraryRootDirectory()).impl());
     else
-        parameters.cookieStoragePath = FileSystem::parentPath(cookieFile);
+        parameters.cookieStoragePath = FileSystem::parentPath(cookieFile.impl());
 #else
     parameters.cookieStoragePath = resolvedCookieStorageDirectory();
 #endif
 
-    createHandleFromResolvedPathIfPossible(FileSystem::parentPath(cookieFile), parameters.cookieStoragePathExtensionHandle);
+    createHandleFromResolvedPathIfPossible(FileSystem::parentPath(cookieFile.impl()), parameters.cookieStoragePathExtensionHandle);
 
     if (m_uiProcessCookieStorageIdentifier.isEmpty()) {
-        auto utf8File = cookieFile.utf8();
-        auto url = adoptCF(CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, (const UInt8 *)utf8File.data(), (CFIndex)utf8File.length(), true));
+        auto utf8File = makeUTF8CString(cookieFile);
+        RetainPtr url = adoptCF(CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, byteCast<UInt8>(utf8File.span()).data(), static_cast<CFIndex>(utf8File.length()), true));
         RetainPtr cfCookieStorage = adoptCF(CFHTTPCookieStorageCreateFromFile(kCFAllocatorDefault, url.get(), nullptr));
         m_uiProcessCookieStorageIdentifier = identifyingDataFromCookieStorage(cfCookieStorage.get());
     }
 
     parameters.uiProcessCookieStorageIdentifier = m_uiProcessCookieStorageIdentifier;
     parameters.networkSessionParameters.enablePrivateClickMeasurementDebugMode = experimentalFeatureEnabled(WebPreferencesKey::privateClickMeasurementDebugModeEnabledKey());
-}
-
-std::optional<bool> WebsiteDataStore::useNetworkLoader()
-{
-#if !HAVE(NETWORK_LOADER)
-    return false;
-#else
-
-    [[maybe_unused]] const auto isSafari =
-#if PLATFORM(MAC)
-        WTF::MacApplication::isSafari();
-#elif PLATFORM(IOS_FAMILY)
-        WTF::IOSApplication::isMobileSafari() || WTF::IOSApplication::isSafariViewService();
-#else
-        false;
-#endif
-
-    if (auto isEnabled = optionalExperimentalFeatureEnabled(WebPreferencesKey::cFNetworkNetworkLoaderEnabledKey(), std::nullopt))
-        return isEnabled;
-    if (!linkedOnOrAfterSDKWithBehavior(SDKAlignedBehavior::UseCFNetworkNetworkLoader))
-        return std::nullopt;
-#if HAVE(NWSETTINGS_UNIFIED_HTTP) && defined(NW_SETTINGS_HAS_UNIFIED_HTTP)
-    if (isRunningTest(applicationBundleIdentifier()))
-        return true;
-    if (nw_settings_get_unified_http_enabled() && isSafari)
-        return true;
-#endif // HAVE(NWSETTINGS_UNIFIED_HTTP) && defined(NW_SETTINGS_HAS_UNIFIED_HTTP)
-
-#if HAVE(NWSETTINGS_UNIFIED_HTTP_WEBKIT)
-    if (canLoad_Network_nw_settings_get_unified_http_enabled_webkit())
-        return softLink_Network_nw_settings_get_unified_http_enabled_webkit();
-#endif
-    return std::nullopt;
-
-#endif // NETWORK_LOADER
+    parameters.networkSessionParameters.enablePrivateClickMeasurementPrivateRelayEnforcement = experimentalFeatureEnabled(WebPreferencesKey::privateClickMeasurementPrivateRelayEnforcementEnabledKey());
 }
 
 void WebsiteDataStore::platformInitialize()
@@ -324,11 +294,11 @@ void WebsiteDataStore::fetchAllDataStoreIdentifiers(CompletionHandler<void(Vecto
 {
     ASSERT(isMainRunLoop());
 
-    websiteDataStoreIOQueueSingleton().dispatch([completionHandler = WTF::move(completionHandler), directory = defaultWebsiteDataStoreRootDirectory().isolatedCopy()]() mutable {
-        auto identifiers = WTF::compactMap(FileSystem::listDirectory(directory), [](auto&& identifierString) {
+    websiteDataStoreIOQueueSingleton().dispatch([completionHandler = WTF::move(completionHandler), directory = defaultWebsiteDataStoreRootDirectory()] mutable {
+        auto identifiers = WTF::compactMap(FileSystem::listDirectory(directory.impl()), [](auto&& identifierString) {
             return WTF::UUID::parse(identifierString);
         });
-        RunLoop::mainSingleton().dispatch([completionHandler = WTF::move(completionHandler), identifiers = crossThreadCopy(WTF::move(identifiers))]() mutable {
+        RunLoop::mainSingleton().dispatch([completionHandler = WTF::move(completionHandler), identifiers = WTF::move(identifiers)] mutable {
             completionHandler(WTF::move(identifiers));
         });
     });
@@ -336,15 +306,15 @@ void WebsiteDataStore::fetchAllDataStoreIdentifiers(CompletionHandler<void(Vecto
 
 void WebsiteDataStore::removeDataStoreWithIdentifierImpl(const WTF::UUID& identifier, CompletionHandler<void(const String&)>&& completionHandler)
 {
-    websiteDataStoreIOQueueSingleton().dispatch([completionHandler = WTF::move(completionHandler), identifier, directory = defaultWebsiteDataStoreDirectory(identifier).isolatedCopy()]() mutable {
-        RetainPtr nsCredentialStorage = adoptNS([[NSURLCredentialStorage alloc] _initWithIdentifier:identifier.toString().createNSString().get() private:NO]);
+    websiteDataStoreIOQueueSingleton().dispatch([completionHandler = WTF::move(completionHandler), identifier, directory = defaultWebsiteDataStoreDirectory(identifier)] mutable {
+        RetainPtr nsCredentialStorage = adoptNS([[NSURLCredentialStorage alloc] _initWithIdentifier:createNSString(identifier.toString()).get() private:NO]);
         RetainPtr credentials = [nsCredentialStorage allCredentials];
         for (NSURLProtectionSpace *space in credentials.get()) {
             for (NSURLCredential *credential in [credentials.get()[space] allValues])
                 [nsCredentialStorage removeCredential:credential forProtectionSpace:space];
         }
 
-        bool deleted = FileSystem::deleteNonEmptyDirectory(directory);
+        bool deleted = FileSystem::deleteNonEmptyDirectory(directory.impl());
         RunLoop::mainSingleton().dispatch([completionHandler = WTF::move(completionHandler), deleted]() mutable {
             if (!deleted)
                 return completionHandler("Failed to delete files on disk"_s);
@@ -359,10 +329,10 @@ void WebsiteDataStore::removeDataStoreWithIdentifier(const WTF::UUID& identifier
     ASSERT(isMainRunLoop());
 
     auto completionHandler = [identifier, callback = WTF::move(callback)](const String& error) mutable {
-        RELEASE_LOG(Storage, "WebsiteDataStore::removeDataStoreWithIdentifier: Removal completed for identifier %" PUBLIC_LOG_STRING " (error '%" PUBLIC_LOG_STRING "')", identifier.toString().utf8().data(), error.isEmpty() ? "null"_s : error.utf8().data());
+        RELEASE_LOG(Storage, "WebsiteDataStore::removeDataStoreWithIdentifier: Removal completed for identifier %" PUBLIC_LOG_STRING " (error '%" PUBLIC_LOG_STRING "')", identifier.toString(), error.isEmpty() ? "null"_si : error);
         callback(error);
     };
-    RELEASE_LOG(Storage, "WebsiteDataStore::removeDataStoreWithIdentifier: Removal started for identifier %" PUBLIC_LOG_STRING, identifier.toString().utf8().data());
+    RELEASE_LOG(Storage, "WebsiteDataStore::removeDataStoreWithIdentifier: Removal started for identifier %" PUBLIC_LOG_STRING, identifier.toString());
     if (!identifier.isValid())
         return completionHandler("Identifier is invalid"_s);
 
@@ -387,7 +357,7 @@ void WebsiteDataStore::removeDataStoreWithIdentifier(const WTF::UUID& identifier
 
 String WebsiteDataStore::defaultWebsiteDataStoreDirectory(const WTF::UUID& identifier)
 {
-    return FileSystem::pathByAppendingComponent(defaultWebsiteDataStoreRootDirectory(), identifier.toString());
+    return FileSystem::pathByAppendingComponent(defaultWebsiteDataStoreRootDirectory(), identifier.toString().get());
 }
 
 String WebsiteDataStore::defaultCookieStorageFile(const String& baseDirectory)
@@ -480,6 +450,14 @@ String WebsiteDataStore::defaultIndexedDBDatabaseDirectory(const String& baseDir
         return FileSystem::pathByAppendingComponent(baseDirectory, "IndexedDB"_s);
 
     return websiteDataDirectoryFileSystemRepresentation("IndexedDB"_s);
+}
+
+String WebsiteDataStore::defaultIsolatedSitesDirectory(const String& baseDirectory)
+{
+    if (!baseDirectory.isEmpty())
+        return FileSystem::pathByAppendingComponent(baseDirectory, "IsolatedSites"_s);
+
+    return websiteDataDirectoryFileSystemRepresentation("IsolatedSites"_s, { }, ShouldCreateDirectory::No);
 }
 
 String WebsiteDataStore::defaultServiceWorkerRegistrationDirectory(const String& baseDirectory)
@@ -637,14 +615,14 @@ String WebsiteDataStore::websiteDataDirectoryFileSystemRepresentation(const Stri
 #if ENABLE(APP_BOUND_DOMAINS)
 static HashSet<WebCore::RegistrableDomain>& appBoundDomains()
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
     static NeverDestroyed<HashSet<WebCore::RegistrableDomain>> appBoundDomains;
     return appBoundDomains;
 }
 
 static HashSet<String>& appBoundSchemes()
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
     static NeverDestroyed<HashSet<String>> appBoundSchemes;
     return appBoundSchemes;
 }
@@ -683,7 +661,7 @@ void WebsiteDataStore::initializeAppBoundDomains(ForceReinitialization forceRein
                     }
                 }
 
-                URL url { data };
+                URL url { StringImpl::create(data) };
                 if (url.protocol().isEmpty())
                     url.setProtocol("https"_s);
                 if (!url.isValid())
@@ -797,9 +775,9 @@ void WebsiteDataStore::reinitializeAppBoundDomains()
 
 
 #if ENABLE(MANAGED_DOMAINS)
-static HashSet<WebCore::RegistrableDomain>& NODELETE managedDomains()
+NODELETE static HashSet<WebCore::RegistrableDomain>& managedDomains()
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
     static NeverDestroyed<HashSet<WebCore::RegistrableDomain>> managedDomains;
     return managedDomains;
 }
@@ -843,8 +821,8 @@ void WebsiteDataStore::initializeManagedDomains(ForceReinitialization forceReini
         isSafari = WTF::MacApplication::isSafari();
         RetainPtr path = [adoptNS([[NSString alloc] initWithFormat:@"/Library/Managed Preferences/%@/%@.plist", RetainPtr { NSUserName() }.get(), managedSitesIdentifierSingleton()]) stringByStandardizingPath];
         RetainPtr managedSitesPrefs = adoptNS([[NSDictionary alloc] initWithContentsOfFile:path.get()]);
-        crossSiteTrackingPreventionRelaxedDomains = [managedSitesPrefs objectForKey:crossSiteTrackingPreventionRelaxedDomainsKeySingleton()];
-        crossSiteTrackingPreventionRelaxedApps = [managedSitesPrefs objectForKey:crossSiteTrackingPreventionRelaxedAppsKeySingleton()];
+        crossSiteTrackingPreventionRelaxedDomains = dynamic_objc_cast<NSArray>([managedSitesPrefs objectForKey:crossSiteTrackingPreventionRelaxedDomainsKeySingleton()]);
+        crossSiteTrackingPreventionRelaxedApps = dynamic_objc_cast<NSArray>([managedSitesPrefs objectForKey:crossSiteTrackingPreventionRelaxedAppsKeySingleton()]);
 #elif !PLATFORM(MACCATALYST)
         isSafari = WTF::IOSApplication::isMobileSafari();
         if ([PAL::getMCProfileConnectionClassSingleton() instancesRespondToSelector:@selector(crossSiteTrackingPreventionRelaxedDomains)])
@@ -854,7 +832,7 @@ void WebsiteDataStore::initializeManagedDomains(ForceReinitialization forceReini
 
         auto relaxedAppsSelector = NSSelectorFromString(@"crossSiteTrackingPreventionRelaxedApps");
         if ([PAL::getMCProfileConnectionClassSingleton() instancesRespondToSelector:relaxedAppsSelector])
-            crossSiteTrackingPreventionRelaxedApps = [[PAL::getMCProfileConnectionClassSingleton() sharedConnection] performSelector:relaxedAppsSelector];
+            crossSiteTrackingPreventionRelaxedApps = dynamic_objc_cast<NSArray>(wtfObjCMsgSend<id>([PAL::getMCProfileConnectionClassSingleton() sharedConnection], relaxedAppsSelector));
         else
             crossSiteTrackingPreventionRelaxedApps = @[];
 #endif
@@ -876,7 +854,7 @@ void WebsiteDataStore::initializeManagedDomains(ForceReinitialization forceReini
                 if (managedDomains().size() >= maxManagedDomainCount)
                     break;
 
-                URL url { data };
+                URL url { StringImpl::create(data) };
                 if (url.protocol().isEmpty())
                     url.setProtocol("https"_s);
                 if (!url.isValid())
@@ -1033,16 +1011,16 @@ void WebsiteDataStore::setBackupExclusionPeriodForTesting(Seconds period, Comple
 
 void WebsiteDataStore::saveRecentSearches(const String& name, const Vector<WebCore::RecentSearch>& searchItems)
 {
-    m_queue->dispatch([name = name.isolatedCopy(), searchItems = crossThreadCopy(searchItems), directory = resolvedDirectories().searchFieldHistoryDirectory.isolatedCopy()] {
+    m_queue->dispatch([name, searchItems, directory = resolvedDirectories().searchFieldHistoryDirectory] {
         WebCore::saveRecentSearchesToFile(name, searchItems, directory);
     });
 }
 
 void WebsiteDataStore::loadRecentSearches(const String& name, CompletionHandler<void(Vector<WebCore::RecentSearch>&&)>&& completionHandler)
 {
-    m_queue->dispatch([name = name.isolatedCopy(), completionHandler = WTF::move(completionHandler), directory = resolvedDirectories().searchFieldHistoryDirectory.isolatedCopy()]() mutable {
+    m_queue->dispatch([name, completionHandler = WTF::move(completionHandler), directory = resolvedDirectories().searchFieldHistoryDirectory] mutable {
         auto result = WebCore::loadRecentSearchesFromFile(name, directory);
-        RunLoop::mainSingleton().dispatch([completionHandler = WTF::move(completionHandler), result = crossThreadCopy(result)]() mutable {
+        RunLoop::mainSingleton().dispatch([completionHandler = WTF::move(completionHandler), result] mutable {
             completionHandler(WTF::move(result));
         });
     });
@@ -1050,7 +1028,7 @@ void WebsiteDataStore::loadRecentSearches(const String& name, CompletionHandler<
 
 void WebsiteDataStore::removeRecentSearches(WallTime oldestTimeToRemove, CompletionHandler<void()>&& completionHandler)
 {
-    m_queue->dispatch([time = oldestTimeToRemove.isolatedCopy(), directory = resolvedDirectories().searchFieldHistoryDirectory.isolatedCopy(), completionHandler = WTF::move(completionHandler)]() mutable {
+    m_queue->dispatch([time = oldestTimeToRemove, directory = resolvedDirectories().searchFieldHistoryDirectory, completionHandler = WTF::move(completionHandler)] mutable {
         WebCore::removeRecentlyModifiedRecentSearchesFromFile(time, directory);
         RunLoop::mainSingleton().dispatch(WTF::move(completionHandler));
     });
@@ -1068,7 +1046,7 @@ HashSet<WebCore::RegistrableDomain> WebsiteDataStore::platformAdditionalDomainsW
         return { };
 
     HashSet<WebCore::RegistrableDomain> result { };
-    auto addHost = [&result](String host) {
+    auto addHost = [&result](const String& host) {
         WebCore::SecurityOriginData origin { "https"_s, host, std::nullopt };
         WebCore::RegistrableDomain domain { origin };
         if (!domain.isEmpty())
@@ -1089,7 +1067,7 @@ HashSet<WebCore::RegistrableDomain> WebsiteDataStore::platformAdditionalDomainsW
     return result;
 }
 
-EnhancedSecuritySitesHolder& WebsiteDataStore::enhancedSecuritySitesHolder()
+EnhancedSecuritySitesHolder& WebsiteDataStore::enhancedSecuritySitesHolder() LIFETIME_BOUND
 {
     ASSERT(isPersistent());
 

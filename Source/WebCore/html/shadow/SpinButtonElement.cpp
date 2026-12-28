@@ -108,10 +108,12 @@ void SpinButtonElement::defaultEventHandler(Event& event)
         if (box->borderBoxRect().contains(local)) {
             // The following functions of HTMLInputElement may run JavaScript
             // code which detaches this shadow node. We need to take a reference
-            // and check renderer() after such function calls.
+            // and check renderer() after such function calls. Release the
+            // CheckedPtr first so it isn't left dangling if the renderer dies.
+            box = nullptr;
             Ref<SpinButtonElement> protectedThis(*this);
-            if (m_spinButtonOwner)
-                m_spinButtonOwner->focusAndSelectSpinButtonOwner();
+            if (RefPtr spinButtonOwner = m_spinButtonOwner)
+                spinButtonOwner->focusAndSelectSpinButtonOwner();
             if (renderer()) {
                 if (m_upDownState != Indeterminate) {
                     // A JavaScript event handler called in doStepAction() below
@@ -121,6 +123,8 @@ void SpinButtonElement::defaultEventHandler(Event& event)
                     // chance to cancel the timer.
                     startRepeatingTimer();
                     doStepAction(m_upDownState == Up ? 1 : -1);
+                    if (!renderer())
+                        stopRepeatingTimer();
                 }
             }
             mouseEvent->setDefaultHandled();
@@ -137,24 +141,21 @@ void SpinButtonElement::defaultEventHandler(Event& event)
                         page->chrome().registerPopupOpeningObserver(*this);
                 }
             }
-            UpDownState oldUpDownState = m_upDownState;
             CheckedRef renderer = *this->renderer();
             switch (renderer->theme().innerSpinButtonLayout(renderer.get())) {
             case RenderTheme::InnerSpinButtonLayout::Vertical:
-                m_upDownState = local.y() < box->borderBoxHeight() / 2 ? Up : Down;
+                setUpDownState(local.y() < box->borderBoxHeight() / 2 ? Up : Down);
                 break;
             case RenderTheme::InnerSpinButtonLayout::HorizontalUpLeft:
-                m_upDownState = local.x() < box->borderBoxWidth() / 2 ? Up : Down;
+                setUpDownState(local.x() < box->borderBoxWidth() / 2 ? Up : Down);
                 break;
             case RenderTheme::InnerSpinButtonLayout::HorizontalUpRight:
-                m_upDownState = local.x() > box->borderBoxWidth() / 2 ? Up : Down;
+                setUpDownState(local.x() > box->borderBoxWidth() / 2 ? Up : Down);
                 break;
             }
-            if (m_upDownState != oldUpDownState)
-                renderer->repaint();
         } else {
             releaseCapture();
-            m_upDownState = Indeterminate;
+            setUpDownState(Indeterminate);
         }
     }
 
@@ -165,7 +166,15 @@ void SpinButtonElement::defaultEventHandler(Event& event)
 void SpinButtonElement::willOpenPopup()
 {
     releaseCapture();
-    m_upDownState = Indeterminate;
+    setUpDownState(Indeterminate);
+}
+
+void SpinButtonElement::setUpDownState(UpDownState state)
+{
+    if (m_upDownState == state)
+        return;
+    m_upDownState = state;
+    invalidateRendererState();
 }
 
 bool SpinButtonElement::willRespondToMouseMoveEvents() const
@@ -186,13 +195,14 @@ bool SpinButtonElement::willRespondToMouseClickEventsWithEditability(Editability
 
 void SpinButtonElement::doStepAction(int amount)
 {
-    if (!m_spinButtonOwner)
+    RefPtr spinButtonOwner = m_spinButtonOwner;
+    if (!spinButtonOwner)
         return;
 
     if (amount > 0)
-        m_spinButtonOwner->spinButtonStepUp();
+        spinButtonOwner->spinButtonStepUp();
     else if (amount < 0)
-        m_spinButtonOwner->spinButtonStepDown();
+        spinButtonOwner->spinButtonStepDown();
 }
 
 void SpinButtonElement::releaseCapture()
@@ -248,13 +258,14 @@ void SpinButtonElement::repeatingTimerFired()
 void SpinButtonElement::setHovered(bool flag, Style::InvalidationScope invalidationScope, HitTestRequest request)
 {
     if (!flag)
-        m_upDownState = Indeterminate;
+        setUpDownState(Indeterminate);
     HTMLDivElement::setHovered(flag, invalidationScope, request);
 }
 
 bool SpinButtonElement::shouldRespondToMouseEvents() const
 {
-    return !m_spinButtonOwner || m_spinButtonOwner->shouldSpinButtonRespondToMouseEvents();
+    RefPtr spinButtonOwner = m_spinButtonOwner;
+    return !spinButtonOwner || spinButtonOwner->shouldSpinButtonRespondToMouseEvents();
 }
 
 }

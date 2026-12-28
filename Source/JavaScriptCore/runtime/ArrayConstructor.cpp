@@ -29,15 +29,26 @@
 #include "BuiltinNames.h"
 #include "ClonedArguments.h"
 #include "ExecutableBaseInlines.h"
+#include "IndexingTypeInlines.h"
 #include "JSCInlines.h"
 #include "JSMapIterator.h"
 #include "JSSet.h"
 #include "JSSetInlines.h"
+#include "JSSetIterator.h"
 #include "MapIteratorPrototypeInlines.h"
 #include "ProxyObject.h"
+#include "SetIteratorPrototypeInlines.h"
 #include <wtf/text/MakeString.h>
 
 #include "VMInlines.h"
+
+namespace JSC {
+
+static JSC_DECLARE_HOST_FUNCTION(callArrayConstructor);
+static JSC_DECLARE_HOST_FUNCTION(constructWithArrayConstructor);
+static JSC_DECLARE_HOST_FUNCTION(arrayConstructorOf);
+
+} // namespace JSC
 
 #include "ArrayConstructor.lut.h"
 
@@ -50,12 +61,11 @@ const ClassInfo ArrayConstructor::s_info = { "Function"_s, &InternalFunction::s_
 /* Source for ArrayConstructor.lut.h
 @begin arrayConstructorTable
   from      JSBuiltin                   DontEnum|Function 1
+  fromAsync JSBuiltin                   DontEnum|Function 1
+  isArray   arrayConstructorIsArray     DontEnum|Function 1 ArrayIsArrayIntrinsic
+  of        arrayConstructorOf          DontEnum|Function 0 ArrayConstructorOfIntrinsic
 @end
 */
-
-static JSC_DECLARE_HOST_FUNCTION(callArrayConstructor);
-static JSC_DECLARE_HOST_FUNCTION(constructWithArrayConstructor);
-static JSC_DECLARE_HOST_FUNCTION(arrayConstructorOf);
 
 ArrayConstructor::ArrayConstructor(VM& vm, Structure* structure)
     : InternalFunction(vm, structure, callArrayConstructor, constructWithArrayConstructor)
@@ -64,14 +74,11 @@ ArrayConstructor::ArrayConstructor(VM& vm, Structure* structure)
 
 void ArrayConstructor::finishCreation(VM& vm, JSGlobalObject* globalObject, ArrayPrototype* arrayPrototype)
 {
-    Base::finishCreation(vm, 1, vm.propertyNames->Array.string(), PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, arrayPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    putDirectNonIndexAccessorWithoutTransition(vm, vm.propertyNames->speciesSymbol, globalObject->arraySpeciesGetterSetter(), PropertyAttribute::Accessor | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->of, arrayConstructorOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, ArrayConstructorOfIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->isArray, arrayConstructorIsArray, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, ArrayIsArrayIntrinsic);
+    Base::finishCreation(vm, 1, Identifiers::ArrayAtom().string(), PropertyAdditionMode::WithoutStructureTransition);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), arrayPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectNonIndexAccessorWithoutTransition(vm, Identifiers::speciesSymbol(), globalObject->arraySpeciesGetterSetter(), PropertyAttribute::Accessor | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
 
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().fromPrivateName(), arrayConstructorFromCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().fromAsyncPublicName(), arrayConstructorFromAsyncCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::fromPrivateName(), arrayConstructorFromCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
 }
 
 // ------------------------------ Functions ---------------------------
@@ -85,6 +92,15 @@ JSArray* constructArrayWithSizeQuirk(JSGlobalObject* globalObject, ArrayAllocati
     
     uint32_t n = length.toUInt32(globalObject);
     if (n != length.toNumber(globalObject)) {
+        if (newTarget && newTarget != globalObject->arrayConstructor()) {
+            JSObject* target = asObject(newTarget);
+            JSValue prototype = target->get(globalObject, Identifiers::prototypeAtom());
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            if (!prototype.isObject()) {
+                getFunctionRealm(globalObject, target);
+                RETURN_IF_EXCEPTION(scope, nullptr);
+            }
+        }
         throwException(globalObject, scope, createRangeError(globalObject, ArrayInvalidLengthError));
         return nullptr;
     }
@@ -139,7 +155,7 @@ static ALWAYS_INLINE bool isArraySlowInline(JSGlobalObject* globalObject, ProxyO
             // Object.prototype.toString of the function's own globalObject.
             if (function && function == function->realm()->objectProtoToStringFunctionConcurrently())
                 calleeName = "Object.prototype.toString"_s;
-            throwTypeError(globalObject, scope, makeString(calleeName, " cannot be called on a Proxy that has been revoked"_s));
+            throwTypeError(globalObject, scope, makeString(calleeName, " cannot be called on a Proxy that has been revoked"_s).impl());
             return false;
         }
         JSObject* argument = proxy->target();
@@ -225,9 +241,10 @@ JSC_DEFINE_HOST_FUNCTION(arrayConstructorOf, (JSGlobalObject* globalObject, Call
 
     JSObject* result = nullptr;
     if (thisValue.isConstructor()) {
-        MarkedArgumentBuffer args;
-        args.append(jsNumber(length));
-        result = construct(globalObject, thisValue, args, "Array.of did not get a valid constructor");
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(jsNumber(length)),
+        });
+        result = construct(globalObject, thisValue, ArgList { args.data(), args.size() }, "Array.of did not get a valid constructor");
         RETURN_IF_EXCEPTION(scope, { });
     } else {
         result = JSArray::tryCreate(vm, globalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithUndecided), length);
@@ -248,17 +265,17 @@ JSC_DEFINE_HOST_FUNCTION(arrayConstructorOf, (JSGlobalObject* globalObject, Call
     return JSValue::encode(result);
 }
 
-static ALWAYS_INLINE unsigned NODELETE getArgumentsLength(ScopedArguments* arguments)
+NODELETE static ALWAYS_INLINE unsigned getArgumentsLength(ScopedArguments* arguments)
 {
     return arguments->internalLength();
 }
 
-static ALWAYS_INLINE unsigned NODELETE getArgumentsLength(DirectArguments* arguments)
+NODELETE static ALWAYS_INLINE unsigned getArgumentsLength(DirectArguments* arguments)
 {
     return arguments->internalLength();
 }
 
-static ALWAYS_INLINE unsigned NODELETE getArgumentsLength(ClonedArguments* arguments)
+NODELETE static ALWAYS_INLINE unsigned getArgumentsLength(ClonedArguments* arguments)
 {
     ASSERT(arguments->isIteratorProtocolFastAndNonObservable());
     JSValue lengthValue = arguments->getDirect(clonedArgumentsLengthPropertyOffset);
@@ -267,7 +284,7 @@ static ALWAYS_INLINE unsigned NODELETE getArgumentsLength(ClonedArguments* argum
 }
 
 template<typename Arguments>
-static ALWAYS_INLINE void forEachArgumentsElement(JSGlobalObject* globalObject, Arguments* arguments, unsigned length, const Invocable<void(JSValue, unsigned)> auto& func)
+static ALWAYS_INLINE void forEachArgumentsElement(JSGlobalObject* globalObject, Arguments* arguments, unsigned length, NOESCAPE const Invocable<void(JSValue, unsigned)> auto& func)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     unsigned i;
@@ -453,10 +470,13 @@ static JSArray* tryCreateArrayFromSet(JSGlobalObject* globalObject, JSSet* set)
     return JSArray::createWithButterfly(vm, nullptr, resultStructure, resultButterfly);
 }
 
-static JSArray* tryCreateArrayFromMapIterator(JSGlobalObject* globalObject, JSMapIterator* mapIterator)
+JSArray* tryCreateArrayFromMapIterator(JSGlobalObject* globalObject, JSMapIterator* mapIterator)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+
+    if (globalObject->isHavingABadTime()) [[unlikely]]
+        return nullptr;
 
     JSMap* map = mapIterator->iteratedObject();
     if (!map) [[unlikely]]
@@ -470,8 +490,10 @@ static JSArray* tryCreateArrayFromMapIterator(JSGlobalObject* globalObject, JSMa
         RELEASE_AND_RETURN(scope, constructEmptyArray(globalObject, nullptr));
     if (!storageCell) {
         storageCell = map->storageOrSentinel(vm);
-        if (storageCell == vm.orderedHashTableSentinel())
+        if (storageCell == vm.orderedHashTableSentinel()) {
+            mapIterator->close(vm);
             RELEASE_AND_RETURN(scope, constructEmptyArray(globalObject, nullptr));
+        }
     }
 
     JSMap::Helper::Entry startEntry = mapIterator->entry();
@@ -500,16 +522,14 @@ static JSArray* tryCreateArrayFromMapIterator(JSGlobalObject* globalObject, JSMa
         storage = currentStorage;
     }
 
-    if (!length)
+    if (!length) {
+        mapIterator->close(vm);
         RELEASE_AND_RETURN(scope, constructEmptyArray(globalObject, nullptr));
+    }
 
     Structure* resultStructure = globalObject->arrayStructureForIndexingTypeDuringAllocation(indexingType);
     IndexingType resultIndexingType = resultStructure->indexingType();
-
-    if (hasAnyArrayStorage(resultIndexingType)) [[unlikely]]
-        return nullptr;
-
-    ASSERT(!globalObject->isHavingABadTime());
+    ASSERT(!hasAnyArrayStorage(resultIndexingType));
 
     auto vectorLength = Butterfly::optimalContiguousVectorLength(resultStructure, length);
     void* memory = vm.auxiliarySpace().allocate(
@@ -578,6 +598,118 @@ static JSArray* tryCreateArrayFromMapIterator(JSGlobalObject* globalObject, JSMa
     return JSArray::createWithButterfly(vm, nullptr, resultStructure, resultButterfly);
 }
 
+JSArray* tryCreateArrayFromSetIterator(JSGlobalObject* globalObject, JSSetIterator* setIterator)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    if (globalObject->isHavingABadTime()) [[unlikely]]
+        return nullptr;
+
+    JSSet* set = setIterator->iteratedObject();
+    if (!set) [[unlikely]]
+        return nullptr;
+
+    ASSERT(setIterator->kind() == IterationKind::Keys || setIterator->kind() == IterationKind::Values);
+
+    JSCell* storageCell = setIterator->tryGetStorage();
+    if (storageCell == vm.orderedHashTableSentinel())
+        RELEASE_AND_RETURN(scope, constructEmptyArray(globalObject, nullptr));
+    if (!storageCell) {
+        storageCell = set->storageOrSentinel(vm);
+        if (storageCell == vm.orderedHashTableSentinel()) {
+            setIterator->close(vm);
+            RELEASE_AND_RETURN(scope, constructEmptyArray(globalObject, nullptr));
+        }
+    }
+
+    JSSet::Helper::Entry startEntry = setIterator->entry();
+    auto* storage = uncheckedDowncast<JSSet::Storage>(storageCell);
+
+    IndexingType indexingType = IsArray;
+    JSSet::Helper::Entry entry = startEntry;
+    unsigned length = 0;
+
+    while (true) {
+        JSCell* nextCell = JSSet::Helper::nextAndUpdateIterationEntry(vm, *storage, entry);
+        if (nextCell == vm.orderedHashTableSentinel())
+            break;
+
+        auto* currentStorage = uncheckedDowncast<JSSet::Storage>(nextCell);
+        entry = JSSet::Helper::iterationEntry(*currentStorage) + 1;
+        JSValue entryValue = JSSet::Helper::getIterationEntryKey(*currentStorage);
+
+        indexingType = leastUpperBoundOfIndexingTypeAndValue(indexingType, entryValue);
+        ++length;
+        storage = currentStorage;
+    }
+
+    if (!length) {
+        setIterator->close(vm);
+        RELEASE_AND_RETURN(scope, constructEmptyArray(globalObject, nullptr));
+    }
+
+    Structure* resultStructure = globalObject->arrayStructureForIndexingTypeDuringAllocation(indexingType);
+    IndexingType resultIndexingType = resultStructure->indexingType();
+    ASSERT(!hasAnyArrayStorage(resultIndexingType));
+
+    auto vectorLength = Butterfly::optimalContiguousVectorLength(resultStructure, length);
+    void* memory = vm.auxiliarySpace().allocate(
+        vm,
+        Butterfly::totalSize(0, 0, true, vectorLength * sizeof(EncodedJSValue)),
+        nullptr, AllocationFailureMode::ReturnNull);
+    if (!memory) [[unlikely]]
+        return nullptr;
+    auto* resultButterfly = Butterfly::fromBase(memory, 0, 0);
+    resultButterfly->setVectorLength(vectorLength);
+    resultButterfly->setPublicLength(length);
+
+    storageCell = setIterator->tryGetStorage();
+    if (!storageCell)
+        storageCell = set->storageOrSentinel(vm);
+    storage = uncheckedDowncast<JSSet::Storage>(storageCell);
+    entry = startEntry;
+    size_t i = 0;
+
+    if (hasDouble(resultIndexingType)) {
+        while (true) {
+            JSCell* nextCell = JSSet::Helper::nextAndUpdateIterationEntry(vm, *storage, entry);
+            if (nextCell == vm.orderedHashTableSentinel())
+                break;
+
+            auto* currentStorage = uncheckedDowncast<JSSet::Storage>(nextCell);
+            entry = JSSet::Helper::iterationEntry(*currentStorage) + 1;
+            JSValue value = JSSet::Helper::getIterationEntryKey(*currentStorage);
+
+            ASSERT(value.isNumber());
+            resultButterfly->contiguousDouble().atUnsafe(i) = value.asNumber();
+            ++i;
+            storage = currentStorage;
+        }
+    } else if (hasInt32(resultIndexingType) || hasContiguous(resultIndexingType)) {
+        while (true) {
+            JSCell* nextCell = JSSet::Helper::nextAndUpdateIterationEntry(vm, *storage, entry);
+            if (nextCell == vm.orderedHashTableSentinel())
+                break;
+
+            auto* currentStorage = uncheckedDowncast<JSSet::Storage>(nextCell);
+            entry = JSSet::Helper::iterationEntry(*currentStorage) + 1;
+            JSValue value = JSSet::Helper::getIterationEntryKey(*currentStorage);
+
+            resultButterfly->contiguous().atUnsafe(i).setWithoutWriteBarrier(value);
+            ++i;
+            storage = currentStorage;
+        }
+    } else
+        RELEASE_ASSERT_NOT_REACHED();
+
+    Butterfly::clearRange(resultIndexingType, resultButterfly, length, vectorLength);
+
+    setIterator->close(vm);
+
+    return JSArray::createWithButterfly(vm, nullptr, resultStructure, resultButterfly);
+}
+
 JSC_DEFINE_HOST_FUNCTION(arrayConstructorPrivateFromFastWithoutMapFn, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
     VM& vm = globalObject->vm();
@@ -638,6 +770,13 @@ JSC_DEFINE_HOST_FUNCTION(arrayConstructorPrivateFromFastWithoutMapFn, (JSGlobalO
         auto* mapIterator = uncheckedDowncast<JSMapIterator>(items.asCell());
         if (mapIterator->kind() != IterationKind::Entries && mapIteratorProtocolIsFastAndNonObservable(vm, mapIterator)) [[likely]] {
             result = tryCreateArrayFromMapIterator(globalObject, mapIterator);
+            RETURN_IF_EXCEPTION(scope, { });
+        }
+    } else if (items && items.isCell() && items.asCell()->type() == JSSetIteratorType) {
+        // For `Array.from(set.keys())`, `Array.from(set.values())`
+        auto* setIterator = uncheckedDowncast<JSSetIterator>(items.asCell());
+        if (setIterator->kind() != IterationKind::Entries && setIteratorProtocolIsFastAndNonObservable(vm, setIterator)) [[likely]] {
+            result = tryCreateArrayFromSetIterator(globalObject, setIterator);
             RETURN_IF_EXCEPTION(scope, { });
         }
     }

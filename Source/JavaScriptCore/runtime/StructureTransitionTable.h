@@ -118,6 +118,18 @@ inline IndexingType newIndexingType(IndexingType oldType, TransitionKind transit
     }
 }
 
+inline IndexingType copyOnWriteIndexingModeForFrozenArray(IndexingType type)
+{
+    switch (type & IndexingShapeMask) {
+    case Int32Shape:
+    case DoubleShape:
+    case ContiguousShape:
+        return type | CopyOnWrite;
+    default:
+        return (type & ~IndexingShapeAndWritabilityMask) | CopyOnWrite | ContiguousShape;
+    }
+}
+
 inline bool preventsExtensions(TransitionKind transition)
 {
     switch (transition) {
@@ -279,7 +291,7 @@ public:
 
     Structure* trySingleTransition() const;
 
-    void finalizeUnconditionally(VM&, CollectionScope);
+    void reconcileWeakReferencesAtGCEnd(VM&, CollectionScope);
 
 private:
     friend class SingleSlotTransitionWeakOwner;

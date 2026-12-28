@@ -26,9 +26,10 @@
 #include "WebKitFileChooserRequestPrivate.h"
 #include "WebOpenPanelResultListenerProxy.h"
 #include <glib/gi18n-lib.h>
-#include <pal/text/TextEncoding.h>
 #include <wtf/FileSystem.h>
 #include <wtf/URL.h>
+#include <wtf/URLEscapeSequences.h>
+#include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GSpanExtras.h>
 #include <wtf/glib/WTFGType.h>
 #include <wtf/text/CString.h>
@@ -226,7 +227,7 @@ const gchar* const* webkit_file_chooser_request_get_mime_types(WebKitFileChooser
         String mimeTypeString = webMimeType->string();
         if (mimeTypeString.isEmpty())
             continue;
-        g_ptr_array_add(request->priv->mimeTypes.get(), g_strdup(mimeTypeString.utf8().data()));
+        g_ptr_array_add(request->priv->mimeTypes.get(), gStrdup(makeUTF8CString(mimeTypeString)));
     }
     g_ptr_array_add(request->priv->mimeTypes.get(), 0);
 
@@ -273,7 +274,7 @@ GtkFileFilter* webkit_file_chooser_request_get_mime_types_filter(WebKitFileChoos
         String mimeTypeString = webMimeType->string();
         if (mimeTypeString.isEmpty())
             continue;
-        gtk_file_filter_add_mime_type(request->priv->filter.get(), mimeTypeString.utf8().data());
+        gtk_file_filter_add_mime_type(request->priv->filter.get(), makeUTF8CString(mimeTypeString).legacyCStringPointer());
     }
 
     return request->priv->filter.get();
@@ -317,7 +318,7 @@ void webkit_file_chooser_request_select_files(WebKitFileChooserRequest* request,
     Vector<String> chosenFiles;
 
     for (const auto* filePath : span(files)) {
-        chosenFiles.append(PAL::decodeURLEscapeSequences(String::fromUTF8(filePath)));
+        chosenFiles.append(decodeURLEscapeSequences(String::fromUTF8(filePath)));
         g_ptr_array_add(selectedFiles.get(), g_strdup(filePath));
     }
 
@@ -367,8 +368,8 @@ const gchar* const* webkit_file_chooser_request_get_selected_files(WebKitFileCho
         RefPtr webFileName = downcast<API::String>(selectedFileNames->at(i));
         if (webFileName->stringView().isEmpty())
             continue;
-        CString filename = FileSystem::fileSystemRepresentation(webFileName->string());
-        g_ptr_array_add(request->priv->selectedFiles.get(), g_strdup(filename.data()));
+        auto filename = FileSystem::fileSystemRepresentation(webFileName->string().impl());
+        g_ptr_array_add(request->priv->selectedFiles.get(), gStrdup(filename));
     }
     g_ptr_array_add(request->priv->selectedFiles.get(), 0);
 

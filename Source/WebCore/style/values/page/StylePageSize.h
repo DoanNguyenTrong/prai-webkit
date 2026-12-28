@@ -26,20 +26,19 @@
 
 #include <WebCore/StylePrimitiveNumericTypes.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 // <'size'> (for @page) = <length [0,∞]>{1,2} | auto | [ <page-size> || [ portrait | landscape ] ]
 // https://drafts.csswg.org/css-page-3/#descdef-page-size
 struct PageSize {
-    using Lengths = MinimallySerializingSpaceSeparatedSize<Length<CSS::NonnegativeUnzoomed>>;
+    using Lengths = MinimallySerializingSpaceSeparatedSize<Length<CSS::Nonnegative>>;
 
     PageSize(Lengths&& lengths) : m_value { WTF::move(lengths) } { }
     PageSize(CSS::Keyword::Auto keyword) : m_value { keyword } { }
     PageSize(CSS::Keyword::Portrait keyword) : m_value { keyword } { }
     PageSize(CSS::Keyword::Landscape keyword) : m_value { keyword } { }
 
-    template<typename... F> decltype(auto) switchOn(F&&... f) const
+    template<typename... F> decltype(auto) switchOn(NOESCAPE F&&... f) const
     {
         return WTF::switchOn(m_value, std::forward<F>(f)...);
     }
@@ -54,7 +53,6 @@ private:
 
 template<> struct CSSValueConversion<PageSize> { auto operator()(BuilderState&, const CSSValue&) -> PageSize; };
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style
 
 DEFINE_VARIANT_LIKE_CONFORMANCE(WebCore::Style::PageSize)

@@ -39,13 +39,13 @@ public:
     auto begin() LIFETIME_BOUND { return std::to_address(tokenArray().begin()); }
     auto end() LIFETIME_BOUND { return std::to_address(tokenArray().end()); }
 
-    bool contains(const AtomString& string)
+    bool contains(const AtomString& string) const
     {
         auto tokens = tokenArray();
         return std::ranges::find(tokens, string) != tokens.end();
     }
 
-    bool NODELETE containsAll(SpaceSplitStringData&);
+    NODELETE bool containsAll(const SpaceSplitStringData&) const;
 
     unsigned size() const { return m_size; }
     static constexpr ptrdiff_t sizeMemoryOffset() { return OBJECT_OFFSETOF(SpaceSplitStringData, m_size); }
@@ -54,15 +54,15 @@ public:
 
     void ref()
     {
-        ASSERT(isMainThread());
-        ASSERT(m_refCount);
+        ASSERT_WITH_SECURITY_IMPLICATION(isMainThread());
+        ASSERT_WITH_SECURITY_IMPLICATION(m_refCount);
         ++m_refCount;
     }
 
     void deref()
     {
-        ASSERT(isMainThread());
-        ASSERT(m_refCount);
+        ASSERT_WITH_SECURITY_IMPLICATION(isMainThread());
+        ASSERT_WITH_SECURITY_IMPLICATION(m_refCount);
         unsigned tempRefCount = m_refCount - 1;
         if (!tempRefCount) {
             destroy(this);

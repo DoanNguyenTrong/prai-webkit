@@ -35,8 +35,9 @@
 
 #include "CommonAtomStrings.h"
 #include "HTTPHeaderField.h"
+#include "HTTPHeaderMap.h"
 #include "HTTPHeaderNames.h"
-#include "ParsedContentType.h"
+#include "MIMEType.h"
 #include "RFC7230.h"
 #include "ResourceResponse.h"
 #include "SecurityOrigin.h"
@@ -75,7 +76,7 @@ static inline bool skipWhiteSpace(const String& str, unsigned& pos)
 // Returns true if the function can match the whole token (case insensitive)
 // incrementing pos on match, otherwise leaving pos unchanged.
 // Note: Might return pos == str.length()
-static inline bool NODELETE skipToken(const String& str, unsigned& pos, ASCIILiteral token)
+NODELETE static inline bool skipToken(const String& str, unsigned& pos, ASCIILiteral token)
 {
     if (token.length() > str.length())
         return false;
@@ -99,7 +100,7 @@ static inline bool skipEquals(const String& str, unsigned &pos)
 
 // True if a value present, incrementing pos to next space or semicolon, if any.
 // Note: might return pos == str.length().
-static inline bool NODELETE skipValue(const String& str, unsigned& pos)
+NODELETE static inline bool skipValue(const String& str, unsigned& pos)
 {
     unsigned start = pos;
     unsigned len = str.length();
@@ -160,7 +161,7 @@ bool isValidAcceptHeaderValue(const String& value)
     return true;
 }
 
-static bool NODELETE containsCORSUnsafeRequestHeaderBytes(const String& value)
+NODELETE static bool containsCORSUnsafeRequestHeaderBytes(const String& value)
 {
     for (unsigned i = 0; i < value.length(); ++i) {
         char16_t c = value[i];
@@ -206,7 +207,7 @@ bool isValidHTTPToken(const String& value)
 #if USE(GLIB)
 // True if the character at the given position satisifies a predicate, incrementing "pos" by one.
 // Note: Might return pos == str.length()
-static inline bool skipCharacter(const String& value, unsigned& pos, Function<bool(const char16_t)>&& predicate)
+static inline bool skipCharacter(const String& value, unsigned& pos, NOESCAPE const Function<bool(const char16_t)>& predicate)
 {
     if (pos < value.length() && predicate(value[pos])) {
         ++pos;
@@ -321,10 +322,15 @@ static String trimInputSample(std::span<const CharType> input)
     return makeString(input.first(maxInputSampleSize), horizontalEllipsis);
 }
 
+static String trimInputSample(std::span<const uint8_t> input)
+{
+    return trimInputSample(byteCast<Latin1Character>(input));
+}
+
 std::optional<WallTime> parseHTTPDate(const String& value)
 {
     // FIXME: parseDate() requires Latin1, but we're passing it UTF-8.
-    double dateInMillisecondsSinceEpoch = parseDate(byteCast<Latin1Character>(value.utf8().span()));
+    double dateInMillisecondsSinceEpoch = parseDate(byteCast<Latin1Character>(makeUTF8CString(value).span()));
     if (!std::isfinite(dateInMillisecondsSinceEpoch))
         return std::nullopt;
     // This assumes system_clock epoch equals Unix epoch which is true for all implementations but unspecified.
@@ -396,7 +402,7 @@ String extractMIMETypeFromMediaType(const String& mediaType)
         typeEnd = position + 1;
     }
 
-    return mediaType.substring(typeStart, typeEnd - typeStart);
+    return mediaType.substring(typeStart, typeEnd - typeStart).convertToASCIILowercase();
 }
 
 StringView extractCharsetFromMediaType(StringView mediaType LIFETIME_BOUND)
@@ -443,6 +449,67 @@ StringView extractCharsetFromMediaType(StringView mediaType LIFETIME_BOUND)
         break;
     }
     return mediaType.substring(charsetPos, charsetLen);
+}
+
+// https://fetch.spec.whatwg.org/#collect-an-http-quoted-string without extract-value.
+static void skipHTTPQuotedString(StringView input, unsigned& position)
+{
+    ASSERT(input[position] == '"');
+    ++position;
+    while (position < input.length()) {
+        auto character = input[position++];
+        if (character == '"')
+            return;
+        if (character == '\\' && position < input.length())
+            ++position;
+    }
+}
+
+// https://fetch.spec.whatwg.org/#header-value-get-decode-and-split
+static Vector<StringView> getDecodeAndSplitHeaderValue(StringView input LIFETIME_BOUND)
+{
+    Vector<StringView> values;
+    unsigned length = input.length();
+    unsigned position = 0;
+    unsigned valueStart = 0;
+    while (true) {
+        while (position < length && input[position] != '"' && input[position] != ',')
+            ++position;
+        if (position < length && input[position] == '"') {
+            skipHTTPQuotedString(input, position);
+            if (position < length)
+                continue;
+        }
+        values.append(input.substring(valueStart, position - valueStart).trim(isTabOrSpace<char16_t>));
+        if (position >= length)
+            return values;
+        ASSERT(input[position] == ',');
+        valueStart = ++position;
+    }
+}
+
+// https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
+std::optional<MIMEType> extractMIMEType(const HTTPHeaderMap& headers)
+{
+    auto contentType = headers.get(HTTPHeaderName::ContentType);
+    if (contentType.isNull())
+        return std::nullopt;
+
+    String charset;
+    String essence;
+    std::optional<MIMEType> mimeType;
+    for (auto value : getDecodeAndSplitHeaderValue(contentType)) {
+        auto temporaryMIMEType = MIMEType::parse(value);
+        if (!temporaryMIMEType || temporaryMIMEType->essence() == "*/*"_s)
+            continue;
+        mimeType = WTF::move(temporaryMIMEType);
+        if (mimeType->essence() != essence) {
+            charset = mimeType->charset();
+            essence = mimeType->essence();
+        } else if (mimeType->charset().isNull() && !charset.isNull())
+            mimeType->setCharset(String { charset });
+    }
+    return mimeType;
 }
 
 XSSProtectionDisposition parseXSSProtectionHeader(const String& header, String& failureReason, unsigned& failurePosition, String& reportURL)
@@ -614,65 +681,60 @@ OptionSet<ClearSiteDataValue> parseClearSiteDataHeader(const ResourceResponse& r
 }
 
 // Implements <https://fetch.spec.whatwg.org/#simple-range-header-value>.
-// FIXME: this whole function could be more efficient by walking through the range value once.
 std::optional<HTTPRange> parseRange(StringView range, RangeAllowWhitespace allowWhitespace)
 {
-    // Only 0x20 and 0x09 matter as newlines are already gone by the time we parse a header value.
-    if (allowWhitespace == RangeAllowWhitespace::No && range.contains(isTabOrSpace<char16_t>))
+    static constexpr auto bytesPrefix = "bytes"_s;
+    if (!range.startsWith(bytesPrefix))
         return std::nullopt;
 
-    // The "bytes" unit identifier should be present.
-    static const unsigned bytesLength = 5;
-    if (!startsWithLettersIgnoringASCIICase(range, "bytes"_s))
-        return std::nullopt;
+    return readCharactersForParsing(range.substring(bytesPrefix.length()), [allowWhitespace](auto buffer) -> std::optional<HTTPRange> {
+        // Only 0x20 and 0x09 matter as newlines are already gone by the time we parse a header value.
+        auto skipOptionalWhitespace = [&] {
+            if (allowWhitespace == RangeAllowWhitespace::Yes)
+                WTF::skipWhile<isTabOrSpace>(buffer);
+        };
+        auto collectDigits = [&] {
+            auto digits = buffer.span();
+            WTF::skipWhile<isASCIIDigit>(buffer);
+            return digits.first(digits.size() - buffer.lengthRemaining());
+        };
 
-    auto byteRange = range.substring(bytesLength).trim(isASCIIWhitespaceWithoutFF<char16_t>);
-
-    if (!byteRange.startsWith('='))
-        return std::nullopt;
-
-    byteRange = byteRange.substring(1);
-
-    // The '-' character needs to be present.
-    size_t index = byteRange.find('-');
-    if (index == notFound)
-        return std::nullopt;
-
-    // If the '-' character is at the beginning, the suffix length, which specifies the last N bytes, is provided.
-    // Example:
-    //     -500
-    if (!index) {
-        auto value = parseInteger<uint64_t>(byteRange.substring(index + 1));
-        if (!value)
+        skipOptionalWhitespace();
+        if (!skipExactly(buffer, '='))
             return std::nullopt;
-        return HTTPRange { std::nullopt, *value };
-    }
-
-    // Otherwise, the first-byte-position and the last-byte-position are provied.
-    // Examples:
-    //     0-499
-    //     500-
-    auto firstBytePos = parseInteger<uint64_t>(byteRange.left(index));
-    if (!firstBytePos)
-        return std::nullopt;
-
-    auto lastBytePosStr = byteRange.substring(index + 1);
-    std::optional<uint64_t> lastBytePos;
-    if (!lastBytePosStr.isEmpty()) {
-        auto value = parseInteger<uint64_t>(lastBytePosStr);
-        if (!value)
+        skipOptionalWhitespace();
+        auto startDigits = collectDigits();
+        skipOptionalWhitespace();
+        if (!skipExactly(buffer, '-'))
             return std::nullopt;
-        lastBytePos = *value;
-    }
+        skipOptionalWhitespace();
+        auto endDigits = collectDigits();
+        if (!buffer.atEnd())
+            return std::nullopt;
+        if (startDigits.empty() && endDigits.empty())
+            return std::nullopt;
 
-    if (lastBytePos && *firstBytePos > *lastBytePos)
-        return std::nullopt;
+        std::optional<uint64_t> start;
+        if (!startDigits.empty()) {
+            start = parseInteger<uint64_t>(startDigits);
+            if (!start)
+                return std::nullopt;
+        }
+        std::optional<uint64_t> end;
+        if (!endDigits.empty()) {
+            end = parseInteger<uint64_t>(endDigits);
+            if (!end)
+                return std::nullopt;
+        }
+        if (start && end && *start > *end)
+            return std::nullopt;
 
-    return HTTPRange { *firstBytePos, lastBytePos };
+        return HTTPRange { start, end };
+    });
 }
 
 template<typename CharacterType>
-static inline bool NODELETE isValidHeaderNameCharacter(CharacterType character)
+NODELETE static inline bool isValidHeaderNameCharacter(CharacterType character)
 {
     // https://tools.ietf.org/html/rfc7230#section-3.2
     // A header name should only contain one or more of
@@ -751,7 +813,7 @@ size_t parseHTTPHeader(std::span<const uint8_t> data, String& failureReason, Str
     }
 
     nameSize = name.size();
-    nameStr = namePtr.first(nameSize);
+    nameStr = byteCast<Latin1Character>(namePtr.first(nameSize));
 
     WTF::skipWhile(p, ' ');
 
@@ -818,11 +880,13 @@ bool isForbiddenHeaderName(const String& name)
         case HTTPHeaderName::AcceptEncoding:
         case HTTPHeaderName::AccessControlRequestHeaders:
         case HTTPHeaderName::AccessControlRequestMethod:
+        case HTTPHeaderName::AvailableDictionary:
         case HTTPHeaderName::Connection:
         case HTTPHeaderName::ContentLength:
         case HTTPHeaderName::Cookie:
         case HTTPHeaderName::Cookie2:
         case HTTPHeaderName::Date:
+        case HTTPHeaderName::DictionaryID:
         case HTTPHeaderName::DNT:
         case HTTPHeaderName::Expect:
         case HTTPHeaderName::Host:
@@ -843,18 +907,23 @@ bool isForbiddenHeaderName(const String& name)
     return startsWithLettersIgnoringASCIICase(name, "sec-"_s) || startsWithLettersIgnoringASCIICase(name, "proxy-"_s);
 }
 
+static bool isForbiddenMethodOverrideHeader(const String& name, StringView value)
+{
+    if (!equalLettersIgnoringASCIICase(name, "x-http-method-override"_s) && !equalLettersIgnoringASCIICase(name, "x-http-method"_s) && !equalLettersIgnoringASCIICase(name, "x-method-override"_s))
+        return false;
+
+    for (auto methodValue : StringView(value).split(',')) {
+        auto method = methodValue.trim(isUnicodeCompatibleASCIIWhitespace<char16_t>);
+        if (isForbiddenMethod(method))
+            return true;
+    }
+
+    return false;
+}
+
 bool isForbiddenHeader(const String& name, StringView value)
 {
-    if (isForbiddenHeaderName(name))
-        return true;
-    if (equalLettersIgnoringASCIICase(name, "x-http-method-override"_s) || equalLettersIgnoringASCIICase(name, "x-http-method"_s) || equalLettersIgnoringASCIICase(name, "x-method-override"_s)) {
-        for (auto methodValue : StringView(value).split(',')) {
-            auto method = methodValue.trim(isUnicodeCompatibleASCIIWhitespace<char16_t>);
-            if (isForbiddenMethod(method))
-                return true;
-        }
-    }
-    return false;
+    return isForbiddenHeaderName(name) || isForbiddenMethodOverrideHeader(name, value);
 }
 
 // Implements <https://fetch.spec.whatwg.org/#no-cors-safelisted-request-header-name>.
@@ -951,11 +1020,11 @@ bool isCrossOriginSafeRequestHeader(HTTPHeaderName name, const String& value)
         // Preflight is required for MIME types that can not be sent via form submission.
         if (containsCORSUnsafeRequestHeaderBytes(value))
             return false;
-        auto parsedContentType = ParsedContentType::create(value);
-        if (!parsedContentType)
+        auto mimeType = MIMEType::parse(value);
+        if (!mimeType)
             return false;
-        String mimeType = parsedContentType->mimeType();
-        if (!(equalLettersIgnoringASCIICase(mimeType, "application/x-www-form-urlencoded"_s) || equalLettersIgnoringASCIICase(mimeType, "multipart/form-data"_s) || equalLettersIgnoringASCIICase(mimeType, "text/plain"_s)))
+        String essence = mimeType->essence();
+        if (!(essence == "application/x-www-form-urlencoded"_s || essence == "multipart/form-data"_s || essence == "text/plain"_s))
             return false;
         break;
     }
@@ -1014,6 +1083,88 @@ CrossOriginResourcePolicy parseCrossOriginResourcePolicyHeader(StringView header
         return CrossOriginResourcePolicy::CrossOrigin;
 
     return CrossOriginResourcePolicy::Invalid;
+}
+
+// Request headers that can be appended to, and the delimiter placed between values.
+std::optional<ASCIILiteral> requestHeaderAppendDelimiter(const String& header)
+{
+    static constexpr std::pair<ASCIILiteral, ASCIILiteral> appendableHeaders[] {
+        { "accept"_s, ", "_s },
+        { "accept-encoding"_s, ", "_s },
+        { "accept-language"_s, ", "_s },
+        { "access-control-request-headers"_s, ", "_s },
+        { "cache-control"_s, ", "_s },
+        { "connection"_s, ", "_s },
+        { "content-language"_s, ", "_s },
+        { "cookie"_s, "; "_s },
+        { "forwarded"_s, ", "_s },
+        { "if-match"_s, ", "_s },
+        { "if-none-match"_s, ", "_s },
+        { "keep-alive"_s, ", "_s },
+        { "range"_s, ", "_s },
+        { "te"_s, ", "_s },
+        { "trailer"_s, ""_s },
+        { "transfer-encoding"_s, ", "_s },
+        { "upgrade"_s, ", "_s },
+        { "user-agent"_s, " "_s },
+        { "via"_s, ", "_s },
+        { "want-digest"_s, ", "_s },
+        { "x-forwarded-for"_s, ", "_s }
+    };
+
+    for (auto& [name, delimiter] : appendableHeaders) {
+        if (equalIgnoringASCIICase(header, name))
+            return delimiter;
+    }
+
+    return std::nullopt;
+}
+
+bool isRequestHeaderUnsafeToModify(const String& header, StringView value)
+{
+    static constexpr ASCIILiteral unsafeHeaders[] {
+        "available-dictionary"_s,
+        "content-length"_s,
+        "cookie2"_s,
+        "host"_s,
+        "keep-alive"_s,
+        "set-cookie"_s,
+        "te"_s,
+        "trailer"_s,
+        "transfer-encoding"_s,
+        "upgrade"_s
+    };
+
+    if (startsWithLettersIgnoringASCIICase(header, "proxy-"_s))
+        return true;
+
+    for (auto name : unsafeHeaders) {
+        if (equalIgnoringASCIICase(header, name))
+            return true;
+    }
+
+    // Shared dictionary encodings and wildcards can't be negotiated by an extension.
+    if (equalLettersIgnoringASCIICase(header, "accept-encoding"_s)) {
+        for (auto encodingValue : value.split(',')) {
+            auto encoding = encodingValue.left(encodingValue.find(';')).trim(isUnicodeCompatibleASCIIWhitespace<char16_t>);
+            if (equalLettersIgnoringASCIICase(encoding, "dcb"_s) || equalLettersIgnoringASCIICase(encoding, "dcz"_s) || encoding == "*"_s)
+                return true;
+        }
+    }
+
+    // Only the connection options that the network stack itself uses are allowed.
+    if (equalLettersIgnoringASCIICase(header, "connection"_s)) {
+        for (auto tokenValue : value.split(',')) {
+            auto token = tokenValue.trim(isUnicodeCompatibleASCIIWhitespace<char16_t>);
+            if (token.isEmpty())
+                continue;
+
+            if (!equalLettersIgnoringASCIICase(token, "close"_s) && !equalLettersIgnoringASCIICase(token, "keep-alive"_s))
+                return true;
+        }
+    }
+
+    return isForbiddenMethodOverrideHeader(header, value);
 }
 
 }

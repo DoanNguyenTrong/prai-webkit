@@ -28,6 +28,7 @@
 #include "CSSParserContext.h"
 
 #include "CSSPropertyNames.h"
+#include "CSSURLProvenance.h"
 #include "CSSValuePool.h"
 #include "DocumentLoader.h"
 #include "DocumentQuirks.h"
@@ -45,7 +46,7 @@ const CSSParserContext& strictCSSParserContext()
     return strictContext;
 }
 
-static void NODELETE applyUASheetBehaviorsToContext(CSSParserContext& context)
+NODELETE static void applyUASheetBehaviorsToContext(CSSParserContext& context)
 {
     // FIXME: We should turn all of the features on from their WebCore Settings defaults.
     context.cssAppearanceBaseEnabled = true;
@@ -55,14 +56,16 @@ static void NODELETE applyUASheetBehaviorsToContext(CSSParserContext& context)
     context.propertySettings.cssInputSecurityEnabled = true;
     context.propertySettings.supportHDRDisplayEnabled = true;
     context.propertySettings.cssFieldSizingEnabled = true;
+    context.propertySettings.cssDisplayVisibilityEnabled = true;
     context.cssMathDepthEnabled = true;
     context.propertySettings.cssMathDepthEnabled = true;
 #if HAVE(CORE_MATERIAL)
     context.propertySettings.useSystemAppearance = true;
 #endif
-    context.propertySettings.cssAnchorPositioningEnabled = true;
     context.cssInternalAutoBaseParsingEnabled = true;
     context.htmlEnhancedSelectEnabled = true;
+    context.propertySettings.scopedViewTransitionsEnabled = true;
+    context.openPseudoClassEnabled = true;
 }
 
 CSSParserContext::CSSParserContext(CSSParserMode mode, const URL& baseURL)
@@ -80,15 +83,20 @@ CSSParserContext::CSSParserContext(const Document& document)
     *this = document.cssParserContext();
 }
 
-CSSParserContext::CSSParserContext(const Document& document, const URL& sheetBaseURL, ASCIILiteral charset)
+CSSParserContext::CSSParserContext(const Document& document, const URL& sheetBaseURL, ASCIILiteral charset, IsExternalStyleSheet isExternalStyleSheet, ReferrerPolicy referrerPolicy, LoadedFromOpaqueSource loadedFromOpaqueSource)
     : CSSParserContext(document.settings())
 {
     baseURL = sheetBaseURL.isNull() ? document.baseURL() : sheetBaseURL;
     this->charset = charset;
+    this->isExternalStyleSheet = isExternalStyleSheet == IsExternalStyleSheet::Yes;
+    this->referrerPolicy = referrerPolicy;
+    this->loadedFromOpaqueSource = loadedFromOpaqueSource;
     mode = document.inQuirksMode() ? HTMLQuirksMode : HTMLStandardMode;
     isHTMLDocument = document.isHTMLDocument();
     hasDocumentSecurityOrigin = sheetBaseURL.isNull() || protect(document.securityOrigin())->canRequest(baseURL, OriginAccessPatternsForWebProcess::singleton());
-    webkitMediaTextTrackDisplayQuirkEnabled = document.quirks().needsWebKitMediaTextTrackDisplayQuirk();
+    marginTrimInlineSupportsQuirkEnabled = document.quirks().needsMarginTrimInlineSupportsQuirk();
+    if (document.quirks().shouldDisableCSSSizeShorthandQuirk())
+        propertySettings.cssSizeShorthandEnabled = false;
 }
 
 CSSParserContext::CSSParserContext(const Settings& settings)
@@ -101,8 +109,9 @@ CSSParserContext::CSSParserContext(const Settings& settings)
 #endif
     , gridLanesEnabled { settings.gridLanesEnabled() }
     , cssAppearanceBaseEnabled { settings.cssAppearanceBaseEnabled() }
+    , cssClassPrefixSelectorEnabled { settings.cssClassPrefixSelectorEnabled() }
     , cssPaintingAPIEnabled { settings.cssPaintingAPIEnabled() }
-    , cssTextDecorationLineErrorValues { settings.cssTextDecorationLineErrorValues() }
+    , cssFlexWrapBalanceEnabled { settings.cssFlexWrapBalanceEnabled() }
     , cssWordBreakAutoPhraseEnabled { settings.cssWordBreakAutoPhraseEnabled() }
     , popoverAttributeEnabled { settings.popoverAttributeEnabled() }
     , cssTextWrapPrettyEnabled { settings.cssTextWrapPrettyEnabled() }
@@ -110,6 +119,7 @@ CSSParserContext::CSSParserContext(const Settings& settings)
     , imageControlsEnabled { settings.imageControlsEnabled() }
 #endif
     , colorLayersEnabled { settings.cssColorLayersEnabled() }
+    , cssRec2100ColorSpacesEnabled { settings.cssRec2100ColorSpacesEnabled() }
     , cssPickerPseudoElementEnabled { settings.cssPickerPseudoElementEnabled() }
     , targetTextPseudoElementEnabled { settings.targetTextPseudoElementEnabled() }
     , htmlEnhancedSelectEnabled { settings.htmlEnhancedSelectEnabled() }
@@ -117,8 +127,11 @@ CSSParserContext::CSSParserContext(const Settings& settings)
     , cssRandomItemFunctionEnabled { settings.cssRandomItemFunctionEnabled() }
     , cssRubyDisplayTypesEnabled { settings.cssRubyDisplayTypesInAuthorStylesEnabled() }
     , cssTreeCountingFunctionsEnabled { settings.cssTreeCountingFunctionsEnabled() }
-    , cssURLModifiersEnabled { settings.cssURLModifiersEnabled() }
+    , cssCalcSizeFunctionEnabled { settings.cssCalcSizeFunctionEnabled() }
+    , cssFitContentFunctionEnabled { settings.cssFitContentFunctionEnabled() }
+    , cssStretchFunctionEnabled { settings.cssStretchFunctionEnabled() }
     , cssURLIntegrityModifierEnabled { settings.cssURLIntegrityModifierEnabled() }
+    , cssLinkParametersEnabled { settings.cssLinkParametersEnabled() }
     , cssAxisRelativePositionKeywordsEnabled { settings.cssAxisRelativePositionKeywordsEnabled() }
     , cssDynamicRangeLimitMixEnabled { settings.cssDynamicRangeLimitMixEnabled() }
     , cssConstrainedDynamicRangeLimitEnabled { settings.cssConstrainedDynamicRangeLimitEnabled() }
@@ -127,13 +140,29 @@ CSSParserContext::CSSParserContext(const Settings& settings)
     , cssInternalAutoBaseParsingEnabled { settings.cssInternalAutoBaseParsingEnabled() }
     , cssMathDepthEnabled { settings.cssMathDepthEnabled() }
     , openPseudoClassEnabled { settings.openPseudoClassEnabled() }
-    , cssAttrSubstitutionFunctionEnabled { settings.cssAttrSubstitutionFunctionEnabled() }
     , cssScrollStateContainerQueriesEnabled { settings.cssScrollStateContainerQueriesEnabled() }
     , cssCalcMixEnabled { settings.cssCalcMixEnabled() }
     , cssIdentFunctionEnabled { settings.cssIdentFunctionEnabled() }
     , cssIfFunctionEnabled { settings.cssIfFunctionEnabled() }
+    , cssInheritFunctionEnabled { settings.cssInheritFunctionEnabled() }
+    , cssFontPaletteMixFunctionEnabled { settings.cssFontPaletteMixFunctionEnabled() }
+    , cssSymbolsFunctionEnabled { settings.cssSymbolsFunctionEnabled() }
+    , cssMeshGradientsEnabled { settings.cssMeshGradientsEnabled() }
+    , cssFreeformGradientsEnabled { settings.cssFreeformGradientsEnabled() }
+    , viewportSegmentsAPIEnabled { settings.viewportSegmentsAPIEnabled() }
+    , cssSingleAxisScrollContainersEnabled { settings.cssSingleAxisScrollContainersEnabled() }
     , propertySettings { CSSPropertySettings { settings } }
 {
+    StaticCSSValuePool::init();
+}
+
+CSS::URLProvenance CSSParserContext::provenance() const
+{
+    return {
+        .styleSheetURL = isExternalStyleSheet ? baseURL : URL { },
+        .styleSheetReferrerPolicy = referrerPolicy,
+        .isStyleSheetOriginClean = loadedFromOpaqueSource == LoadedFromOpaqueSource::No,
+    };
 }
 
 void add(Hasher& hasher, const CSSParserContext& context)
@@ -142,6 +171,7 @@ void add(Hasher& hasher, const CSSParserContext& context)
         context.isHTMLDocument,
         context.hasDocumentSecurityOrigin,
         static_cast<bool>(context.loadedFromOpaqueSource),
+        context.isExternalStyleSheet,
         context.useSystemAppearance,
         context.shouldIgnoreImportRules,
         context.counterStyleAtRuleImageSymbolsEnabled,
@@ -151,6 +181,7 @@ void add(Hasher& hasher, const CSSParserContext& context)
 #endif
         context.gridLanesEnabled,
         context.cssAppearanceBaseEnabled,
+        context.cssClassPrefixSelectorEnabled,
         context.cssPaintingAPIEnabled,
         context.cssWordBreakAutoPhraseEnabled,
         context.popoverAttributeEnabled,
@@ -159,6 +190,7 @@ void add(Hasher& hasher, const CSSParserContext& context)
         context.imageControlsEnabled,
 #endif
         context.colorLayersEnabled,
+        context.cssRec2100ColorSpacesEnabled,
         context.cssPickerPseudoElementEnabled,
         context.targetTextPseudoElementEnabled,
         context.htmlEnhancedSelectEnabled,
@@ -166,26 +198,35 @@ void add(Hasher& hasher, const CSSParserContext& context)
         context.cssRandomItemFunctionEnabled,
         context.cssRubyDisplayTypesEnabled,
         context.cssTreeCountingFunctionsEnabled,
-        context.cssURLModifiersEnabled,
+        context.cssCalcSizeFunctionEnabled,
+        context.cssFitContentFunctionEnabled,
+        context.cssStretchFunctionEnabled,
         context.cssURLIntegrityModifierEnabled,
+        context.cssLinkParametersEnabled,
         context.cssAxisRelativePositionKeywordsEnabled,
         context.cssDynamicRangeLimitMixEnabled,
         context.cssConstrainedDynamicRangeLimitEnabled,
-        context.cssTextDecorationLineErrorValues,
+        context.cssFlexWrapBalanceEnabled,
         context.cssTextTransformMathAutoEnabled,
         context.cssFontSynthesisStyleObliqueOnlyEnabled,
         context.cssInternalAutoBaseParsingEnabled,
-        context.webkitMediaTextTrackDisplayQuirkEnabled,
+        context.marginTrimInlineSupportsQuirkEnabled,
         context.cssMathDepthEnabled,
         context.openPseudoClassEnabled,
-        context.cssAttrSubstitutionFunctionEnabled,
         context.cssScrollStateContainerQueriesEnabled,
         context.cssCalcMixEnabled,
         context.cssIdentFunctionEnabled,
         context.cssIfFunctionEnabled,
-        context.legacyFontFaceAttributeMode
+        context.cssInheritFunctionEnabled,
+        context.cssFontPaletteMixFunctionEnabled,
+        context.cssSymbolsFunctionEnabled,
+        context.cssMeshGradientsEnabled,
+        context.cssFreeformGradientsEnabled,
+        context.legacyFontFaceAttributeMode,
+        context.viewportSegmentsAPIEnabled,
+        context.cssSingleAxisScrollContainersEnabled
     );
-    add(hasher, context.baseURL, context.charset, context.propertySettings, context.mode, context.enclosingRuleType, bits);
+    add(hasher, context.baseURL, context.charset, context.referrerPolicy, context.propertySettings, context.mode, context.enclosingRuleType, bits);
 }
 
 void CSSParserContext::setUASheetMode()

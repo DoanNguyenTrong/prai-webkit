@@ -35,6 +35,7 @@
 #include "RemoteGraphicsContextGLProxyMessages.h"
 #include "RemoteNativeImageProxy.h"
 #include "RemoteRenderingBackendProxy.h"
+#include "RemoteSharedResourceCacheProxy.h"
 #include "RemoteVideoFrameObjectHeapProxy.h"
 #include "WebPage.h"
 #include "WebProcess.h"
@@ -42,6 +43,7 @@
 #include <WebCore/GCGLSpan.h>
 #include <WebCore/ImageBuffer.h>
 #include <WebCore/PixelBufferConversion.h>
+#include <limits>
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/ParsingUtilities.h>
 
@@ -70,6 +72,13 @@ IPC::ArrayReferenceTuple<Types...> toArrayReferenceTuple(const GCGLSpanTuple<Spa
 {
     static_assert(sizeof...(Types) == sizeof...(SpanTupleTypes));
     return toArrayReferenceTuple<Types...>(spanTuple, std::index_sequence_for<Types...> { });
+}
+
+std::optional<size_t> estimatedMemoryCostFromIPC(std::optional<uint64_t> memoryCost)
+{
+    if (!memoryCost || *memoryCost > std::numeric_limits<size_t>::max())
+        return std::nullopt;
+    return static_cast<size_t>(*memoryCost);
 }
 
 }
@@ -110,16 +119,19 @@ RemoteGraphicsContextGLProxy::~RemoteGraphicsContextGLProxy()
     disconnectGpuProcessIfNeeded();
 }
 
-void RemoteGraphicsContextGLProxy::initializeIPC(Ref<IPC::StreamClientConnection>&& streamConnection, RemoteRenderingBackendIdentifier renderingBackend, IPC::StreamServerConnection::Handle&& serverHandle, SerialFunctionDispatcher& dispatcher)
+void RemoteGraphicsContextGLProxy::initializeIPC(Ref<IPC::StreamClientConnection>&& streamConnectionMoveIn, RemoteRenderingBackendIdentifier renderingBackend, IPC::StreamServerConnection::Handle&& serverHandle, SerialFunctionDispatcher& dispatcher)
 {
+    const Ref streamConnection = WTF::move(streamConnectionMoveIn);
     m_streamConnection = streamConnection.ptr();
     streamConnection->open(*this, dispatcher);
     callOnMainRunLoopAndWait([&]() {
         Ref gpuProcessConnection = WebProcess::singleton().ensureGPUProcessConnection();
         gpuProcessConnection->createGraphicsContextGL(m_identifier, contextAttributes(), renderingBackend, WTF::move(serverHandle));
-        m_gpuProcessConnection = gpuProcessConnection.get();
+        m_gpuProcessConnection = gpuProcessConnection;
+        lazyInitialize(m_sharedResourceCache, gpuProcessConnection->sharedResourceCache());
 #if ENABLE(VIDEO)
-        m_videoFrameObjectHeapProxy = gpuProcessConnection->videoFrameObjectHeapProxy();
+        lazyInitialize(m_videoFrameObjectHeapProxy, Ref { gpuProcessConnection->videoFrameObjectHeapProxy() });
+        lazyInitialize(m_gpuProcessIPCConnection, Ref { gpuProcessConnection->connection() });
 #endif
     });
 
@@ -158,12 +170,14 @@ void RemoteGraphicsContextGLProxy::initialize(const RemoteGraphicsContextGLIniti
     m_maxCubeMapTextureSize = initializationState.maxCubeMapTextureSize;
     m_maxRenderbufferSize = initializationState.maxRenderbufferSize;
     m_maxViewportDims = initializationState.maxViewportDims;
+    m_maxDrawingBufferSize = initializationState.maxDrawingBufferSize;
     m_maxSamples = initializationState.maxSamples;
     m_maxTransformFeedbackSeparateAttribs = initializationState.maxTransformFeedbackSeparateAttribs;
     m_maxUniformBufferBindings = initializationState.maxUniformBufferBindings;
     m_uniformBufferOffsetAlignment = initializationState.uniformBufferOffsetAlignment;
     m_max3DTextureSize = initializationState.max3DTextureSize;
     m_maxArrayTextureLayers = initializationState.maxArrayTextureLayers;
+    m_estimatedMemoryCost = estimatedMemoryCostFromIPC(initializationState.estimatedMemoryCost);
 }
 
 void RemoteGraphicsContextGLProxy::reshape(int width, int height)
@@ -180,12 +194,15 @@ void RemoteGraphicsContextGLProxy::reshape(int width, int height)
         markContextLost();
 }
 
-RefPtr<NativeImage> RemoteGraphicsContextGLProxy::copyNativeImageYFlipped(SurfaceBuffer buffer)
+RefPtr<NativeImage> RemoteGraphicsContextGLProxy::copyNativeImage(SurfaceBuffer buffer)
 {
     if (isContextLost()) [[unlikely]]
         return nullptr;
     RefPtr renderingBackend = m_renderingBackend.get();
     if (!renderingBackend) [[unlikely]]
+        return nullptr;
+    RefPtr sharedResourceCache = m_sharedResourceCache;
+    if (!sharedResourceCache) [[unlikely]]
         return nullptr;
     auto size = getInternalFramebufferSize();
     if (size.isEmpty()) [[unlikely]]
@@ -193,14 +210,16 @@ RefPtr<NativeImage> RemoteGraphicsContextGLProxy::copyNativeImageYFlipped(Surfac
     if (buffer == SurfaceBuffer::DisplayBuffer && !m_hasPreparedForDisplay) [[unlikely]]
         return nullptr;
     auto attributes = contextAttributes();
-    Ref nativeImage = renderingBackend->remoteResourceCacheProxy().createNativeImage(size, m_drawingBufferColorSpace.platformColorSpace(), attributes.alpha);
+    // The image contents will be published in the shared resource cache by the GPU process. Adopt it
+    // into this backend's cache right away, so that drawing it needs no further set up.
+    Ref nativeImage = RemoteNativeImageProxy::create(size, m_drawingBufferColorSpace.platformColorSpace(), attributes.alpha, sharedResourceCache.releaseNonNull());
     renderingBackend->cacheNativeImageFromSharedNativeImage(nativeImage);
-    auto sendResult = send(Messages::RemoteGraphicsContextGL::copyNativeImageYFlipped(buffer, nativeImage->renderingResourceIdentifier()));
+    auto sendResult = send(Messages::RemoteGraphicsContextGL::CopyNativeImage(buffer, nativeImage->reference()));
     if (sendResult != IPC::Error::NoError) [[unlikely]] {
         markContextLost();
         return nullptr;
     }
-    return nativeImage;
+    return RefPtr<NativeImage> { WTF::move(nativeImage) };
 }
 
 #if ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
@@ -209,7 +228,23 @@ RefPtr<WebCore::VideoFrame> RemoteGraphicsContextGLProxy::surfaceBufferToVideoFr
     ASSERT(isMainRunLoop());
     if (isContextLost())
         return nullptr;
-    auto sendResult = sendSync(Messages::RemoteGraphicsContextGL::SurfaceBufferToVideoFrame(buffer));
+#if USE(GSTREAMER)
+    // FIXME: Create the video frame in the GPU process when GStreamer ports run media there.
+    RefPtr nativeImage = copyNativeImage(buffer);
+    if (!nativeImage)
+        return nullptr;
+    auto size = nativeImage->size();
+    RefPtr imageBuffer = ImageBuffer::create(size, RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, ColorSpace::SRGB(), ImageBufferFormat { PixelFormat::BGRA8 });
+    if (!imageBuffer)
+        return nullptr;
+    imageBuffer->context().drawNativeImage(*nativeImage, FloatRect { { }, size }, { CompositeOperator::Copy });
+    RefPtr pixelBuffer = imageBuffer->getPixelBuffer({ AlphaPremultiplication::Unpremultiplied, PixelFormat::BGRA8, ColorSpace::SRGB() }, { { }, size });
+    if (!pixelBuffer)
+        return nullptr;
+    return VideoFrame::createFromPixelBuffer(pixelBuffer.releaseNonNull(), { });
+#else
+    auto reference = RemoteVideoFrameReference::generateForAdd();
+    auto sendResult = sendSync(Messages::RemoteGraphicsContextGL::SurfaceBufferToVideoFrame(buffer, reference));
     if (!sendResult.succeeded()) {
         markContextLost();
         return nullptr;
@@ -217,18 +252,23 @@ RefPtr<WebCore::VideoFrame> RemoteGraphicsContextGLProxy::surfaceBufferToVideoFr
     auto [result] = sendResult.takeReply();
     if (!result)
         return nullptr;
-    return RemoteVideoFrameProxy::create(WebProcess::singleton().ensureGPUProcessConnection().connection(), protect(protect(WebProcess::singleton().ensureGPUProcessConnection())->videoFrameObjectHeapProxy()), WTF::move(*result));
+    return RemoteVideoFrameProxy::create(*m_gpuProcessIPCConnection, *m_videoFrameObjectHeapProxy, reference, WTF::move(*result));
+#endif
 }
 #endif
 
 #if ENABLE(VIDEO)
-bool RemoteGraphicsContextGLProxy::copyTextureFromVideoFrame(WebCore::VideoFrame& videoFrame, PlatformGLObject texture, GCGLenum target, GCGLint level, GCGLenum internalFormat, GCGLenum format, GCGLenum type, bool premultiplyAlpha, bool flipY)
+bool RemoteGraphicsContextGLProxy::copyTextureFromVideoFrame(WebCore::VideoFrame& videoFrame, PlatformGLObject texture, GCGLenum target, GCGLint level, GCGLenum internalFormat, GCGLenum type, bool unpackFlipY, bool unpackPremultiplyAlpha)
 {
 #if PLATFORM(COCOA)
-    if (isContextLost())
+    recordVideoUploadForTesting(VideoUploadOutcome::NotTransferable, videoFrame.pixelFormat());
+    m_lastVideoUploadWasSentForTesting = false;
+    if (isContextLost()) {
+        m_lastVideoUploadForTesting.outcome = VideoUploadOutcome::ContextLost;
         return false;
+    }
 
-    auto sharedVideoFrame = m_sharedVideoFrameWriter.write(videoFrame, [this, protectedThis = protect(*this)](auto& semaphore) {
+    auto sharedVideoFrame = m_sharedVideoFrameWriter.write(videoFrame, *m_gpuProcessIPCConnection, [this, protectedThis = protect(*this)](auto& semaphore) {
         auto sendResult = send(Messages::RemoteGraphicsContextGL::SetSharedVideoFrameSemaphore { semaphore });
         if (sendResult != IPC::Error::NoError)
             markContextLost();
@@ -237,10 +277,15 @@ bool RemoteGraphicsContextGLProxy::copyTextureFromVideoFrame(WebCore::VideoFrame
         if (sendResult != IPC::Error::NoError)
             markContextLost();
     });
-    if (!sharedVideoFrame || isContextLost())
+    if (!sharedVideoFrame || isContextLost()) {
+        if (isContextLost())
+            m_lastVideoUploadForTesting.outcome = VideoUploadOutcome::ContextLost;
         return false;
+    }
 
-    auto sendResult = sendSync(Messages::RemoteGraphicsContextGL::CopyTextureFromVideoFrame(WTF::move(*sharedVideoFrame), texture, target, level, internalFormat, format, type, premultiplyAlpha, flipY));
+    m_lastVideoUploadWasSentForTesting = true;
+    ++m_videoUploadsSentForTesting;
+    auto sendResult = sendSync(Messages::RemoteGraphicsContextGL::CopyTextureFromVideoFrame(WTF::move(*sharedVideoFrame), texture, target, level, internalFormat, type, unpackFlipY, unpackPremultiplyAlpha));
     if (!sendResult.succeeded()) {
         markContextLost();
         return false;
@@ -249,11 +294,36 @@ bool RemoteGraphicsContextGLProxy::copyTextureFromVideoFrame(WebCore::VideoFrame
     auto [result] = sendResult.takeReply();
     return result;
 #else
+    recordVideoUploadForTesting(VideoUploadOutcome::Unsupported, 0);
     return false;
 #endif
 }
 
-RefPtr<Image> RemoteGraphicsContextGLProxy::videoFrameToImage(WebCore::VideoFrame& frame)
+std::optional<GraphicsContextGL::VideoUploadRecord> RemoteGraphicsContextGLProxy::lastVideoUploadForTesting()
+{
+#if PLATFORM(COCOA)
+    if (!m_lastVideoUploadWasSentForTesting)
+        return m_lastVideoUploadForTesting;
+    // The GPU process rejects the test-only messages, and the sender with them, unless AllowTestOnlyIPC is set.
+    if (isContextLost() || !WebProcess::singleton().sharedPreferencesForWebProcessValue().allowTestOnlyIPC)
+        return std::nullopt;
+    auto sendResult = sendSync(Messages::RemoteGraphicsContextGL::GetLastVideoUploadForTesting());
+    if (!sendResult.succeeded()) {
+        markContextLost();
+        return std::nullopt;
+    }
+    auto [record] = sendResult.takeReply();
+    // The stream is ordered, so the GPU process has handled every call sent so far.
+    if (record.sequence != m_videoUploadsSentForTesting)
+        return std::nullopt;
+    record.sequence = m_lastVideoUploadForTesting.sequence;
+    return record;
+#else
+    return GraphicsContextGL::lastVideoUploadForTesting();
+#endif
+}
+
+RefPtr<NativeImage> RemoteGraphicsContextGLProxy::videoFrameToNativeImage(WebCore::VideoFrame& frame)
 {
     if (isContextLost())
         return { };
@@ -261,11 +331,12 @@ RefPtr<Image> RemoteGraphicsContextGLProxy::videoFrameToImage(WebCore::VideoFram
 #if PLATFORM(COCOA)
     RefPtr<NativeImage> nativeImage;
     callOnMainRunLoopAndWait([&] {
-        nativeImage = protect(m_videoFrameObjectHeapProxy)->getNativeImage(frame);
+        // FIXME: WebGL uploads the native image as is, so the rotation has to be applied in GPU process. Apply the rotation when drawing instead.
+        nativeImage = m_videoFrameObjectHeapProxy->getNativeImage(frame, ShouldApplyRotation::Yes);
     });
-    return BitmapImage::create(WTF::move(nativeImage));
+    return nativeImage;
 #else
-    return GraphicsContextGL::videoFrameToImage(frame);
+    return GraphicsContextGL::videoFrameToNativeImage(frame);
 #endif
 }
 #endif
@@ -280,6 +351,13 @@ GCGLErrorCodeSet RemoteGraphicsContextGLProxy::getErrors()
         return returnValue;
     }
     return { };
+}
+
+std::optional<size_t> RemoteGraphicsContextGLProxy::estimatedMemoryCost()
+{
+    if (isContextLost())
+        return std::nullopt;
+    return m_estimatedMemoryCost;
 }
 
 void RemoteGraphicsContextGLProxy::simulateEventForTesting(SimulatedEventForTesting event)
@@ -529,7 +607,7 @@ void RemoteGraphicsContextGLProxy::framebufferDiscard(GCGLenum target, std::span
 }
 #endif
 
-void RemoteGraphicsContextGLProxy::setDrawingBufferColorSpace(const WebCore::DestinationColorSpace& colorSpace)
+void RemoteGraphicsContextGLProxy::setDrawingBufferColorSpace(const WebCore::ColorSpace& colorSpace)
 {
     if (isContextLost())
         return;
@@ -541,7 +619,7 @@ void RemoteGraphicsContextGLProxy::setDrawingBufferColorSpace(const WebCore::Des
     m_drawingBufferColorSpace = colorSpace;
 }
 
-void RemoteGraphicsContextGLProxy::wasCreated(IPC::Semaphore&& wakeUpSemaphore, IPC::Semaphore&& clientWaitSemaphore, std::optional<RemoteGraphicsContextGLInitializationState>&& initializationState)
+void RemoteGraphicsContextGLProxy::wasCreated(std::optional<RemoteGraphicsContextGLInitializationState>&& initializationState)
 {
     if (isContextLost())
         return;
@@ -550,7 +628,6 @@ void RemoteGraphicsContextGLProxy::wasCreated(IPC::Semaphore&& wakeUpSemaphore, 
         return;
     }
     ASSERT(!m_didInitialize);
-    protect(m_streamConnection)->setSemaphores(WTF::move(wakeUpSemaphore), WTF::move(clientWaitSemaphore));
     m_didInitialize = true;
     initialize(initializationState.value());
 }
@@ -562,12 +639,25 @@ void RemoteGraphicsContextGLProxy::wasLost()
     markContextLost();
 }
 
-void RemoteGraphicsContextGLProxy::addDebugMessage(GCGLenum type, GCGLenum id, GCGLenum severity, CString&& message)
+void RemoteGraphicsContextGLProxy::addDebugMessage(GCGLenum type, GCGLenum id, GCGLenum severity, std::span<const char8_t> message)
 {
     if (isContextLost())
         return;
     if (m_client)
-        m_client->addDebugMessage(type, id, severity, WTF::move(message));
+        m_client->addDebugMessage(type, id, severity, message);
+}
+
+void RemoteGraphicsContextGLProxy::memoryCostChanged(std::optional<uint64_t> memoryCost)
+{
+    if (isContextLost())
+        return;
+
+    auto estimatedMemoryCost = estimatedMemoryCostFromIPC(memoryCost);
+    if (estimatedMemoryCost == m_estimatedMemoryCost)
+        return;
+
+    m_estimatedMemoryCost = estimatedMemoryCost;
+    didChangeMemoryCost();
 }
 
 void RemoteGraphicsContextGLProxy::markContextLost()
@@ -585,7 +675,8 @@ bool RemoteGraphicsContextGLProxy::handleMessageToRemovedDestination(IPC::Connec
     //    time, it might be in the message delivery callback.
     // When adding new messages to RemoteGraphicsContextGLProxy, add them to this list.
     ASSERT(decoder.messageName() == Messages::RemoteGraphicsContextGLProxy::WasCreated::name()
-        || decoder.messageName() == Messages::RemoteGraphicsContextGLProxy::WasLost::name());
+        || decoder.messageName() == Messages::RemoteGraphicsContextGLProxy::WasLost::name()
+        || decoder.messageName() == Messages::RemoteGraphicsContextGLProxy::MemoryCostChanged::name());
     return true;
 }
 

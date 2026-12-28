@@ -33,11 +33,15 @@
 #include "GetterSetterAccessCase.h"
 #include "InlineCacheCompiler.h"
 #include "InstanceOfAccessCase.h"
+#include "IntrinsicGetterAccessCase.h"
 #include "JSModuleEnvironment.h"
 #include "JSModuleNamespaceObject.h"
 #include "ModuleNamespaceAccessCase.h"
 #include "PropertyInlineCache.h"
+#include "PropertyInlineCacheClearingWatchpoint.h"
 #include "SharedJITStubSet.h"
+#include "YarrFlags.h"
+#include <wtf/TZoneMallocInlines.h>
 
 namespace JSC {
 
@@ -57,10 +61,10 @@ InlineCacheHandler::InlineCacheHandler()
 }
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-InlineCacheHandler::InlineCacheHandler(bool makesJSCalls, Ref<InlineCacheHandler>&& previous, Ref<PolymorphicAccessJITStubRoutine>&& stubRoutine, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&& watchpoint, CacheType cacheType)
+InlineCacheHandler::InlineCacheHandler(bool makesJSCalls, Ref<InlineCacheHandler>&& previous, CodePtr<JITStubRoutinePtrTag> callTarget, RefPtr<PolymorphicAccessJITStubRoutine>&& stubRoutine, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&& watchpoint, CacheType cacheType)
     : m_next(WTF::move(previous))
-    , m_callTarget(stubRoutine->code().code().template retagged<JITStubRoutinePtrTag>())
-    , m_jumpTarget(CodePtr<NoPtrTag> { m_callTarget.retagged<NoPtrTag>().dataLocation<uint8_t*>() + prologueSizeInBytesDataIC }.template retagged<JITStubRoutinePtrTag>())
+    , m_callTarget(callTarget)
+    , m_jumpTarget(CodePtr<NoPtrTag> { m_callTarget.retagged<NoPtrTag>().dataLocation<uint8_t*>() + prologueSizeInBytesICStub }.template retagged<JITStubRoutinePtrTag>())
     , m_cacheType(cacheType)
     , m_makesJSCalls(makesJSCalls)
     , m_stubRoutine(WTF::move(stubRoutine))
@@ -70,8 +74,10 @@ InlineCacheHandler::InlineCacheHandler(bool makesJSCalls, Ref<InlineCacheHandler
 }
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
-InlineCacheHandlerWithJSCall::InlineCacheHandlerWithJSCall(Ref<InlineCacheHandler>&& previous, Ref<PolymorphicAccessJITStubRoutine>&& stubRoutine, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&& watchpoint, CacheType cacheType)
-    : InlineCacheHandler(true, WTF::move(previous), WTF::move(stubRoutine), WTF::move(watchpoint), cacheType)
+InlineCacheHandler::~InlineCacheHandler() = default;
+
+InlineCacheHandlerWithJSCall::InlineCacheHandlerWithJSCall(Ref<InlineCacheHandler>&& previous, CodePtr<JITStubRoutinePtrTag> callTarget, RefPtr<PolymorphicAccessJITStubRoutine>&& stubRoutine, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&& watchpoint, CacheType cacheType)
+    : InlineCacheHandler(true, WTF::move(previous), callTarget, WTF::move(stubRoutine), WTF::move(watchpoint), cacheType)
 {
 }
 
@@ -89,32 +95,34 @@ void InlineCacheHandler::operator delete(InlineCacheHandler* handler, std::destr
 Ref<InlineCacheHandler> InlineCacheHandler::create(Ref<InlineCacheHandler>&& previous, CodeBlock* codeBlock, PropertyInlineCache& propertyCache, Ref<PolymorphicAccessJITStubRoutine>&& stubRoutine, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&& watchpoint, unsigned callLinkInfoCount)
 {
     VM& vm = codeBlock->vm();
+    auto callTarget = stubRoutine->code().code();
     if (callLinkInfoCount) {
-        auto result = adoptRef(*new InlineCacheHandlerWithJSCall(WTF::move(previous), WTF::move(stubRoutine), WTF::move(watchpoint), CacheType::Unset));
+        Ref result = adoptRef(*new InlineCacheHandlerWithJSCall(WTF::move(previous), callTarget, WTF::move(stubRoutine), WTF::move(watchpoint), CacheType::Unset));
         result->m_callLinkInfo.initialize(vm, codeBlock, CallLinkInfo::CallType::Call, propertyCache.codeOrigin);
         result->m_uid = propertyCache.identifier().uid();
         return result;
     }
-    auto result = adoptRef(*new InlineCacheHandler(false, WTF::move(previous), WTF::move(stubRoutine), WTF::move(watchpoint), CacheType::Unset));
+    Ref result = adoptRef(*new InlineCacheHandler(false, WTF::move(previous), callTarget, WTF::move(stubRoutine), WTF::move(watchpoint), CacheType::Unset));
     result->m_uid = propertyCache.identifier().uid();
     return result;
 }
 
-Ref<InlineCacheHandler> InlineCacheHandler::createPreCompiled(Ref<InlineCacheHandler>&& previous, CodeBlock* codeBlock, PropertyInlineCache& propertyCache, Ref<PolymorphicAccessJITStubRoutine>&& stubRoutine, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&& watchpoint, AccessCase& accessCase, CacheType cacheType)
+Ref<InlineCacheHandler> InlineCacheHandler::createPreCompiled(Ref<InlineCacheHandler>&& previous, CodeBlock* codeBlock, PropertyInlineCache& propertyCache, CodePtr<JITStubRoutinePtrTag> callTarget, RefPtr<PolymorphicAccessJITStubRoutine>&& stubRoutine, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&& watchpoint, AccessCase& accessCase, CacheType cacheType)
 {
     bool makesJSCalls = JSC::doesJSCalls(accessCase.m_type);
     VM& vm = codeBlock->vm();
     Ref<InlineCacheHandler> result = [&]() -> Ref<InlineCacheHandler> {
         if (makesJSCalls) {
-            auto handler = adoptRef(*new InlineCacheHandlerWithJSCall(WTF::move(previous), WTF::move(stubRoutine), WTF::move(watchpoint), cacheType));
+            Ref handler = adoptRef(*new InlineCacheHandlerWithJSCall(WTF::move(previous), callTarget, WTF::move(stubRoutine), WTF::move(watchpoint), cacheType));
             handler->m_callLinkInfo.initialize(vm, codeBlock, CallLinkInfo::CallType::Call, propertyCache.codeOrigin);
             return handler;
         }
-        return adoptRef(*new InlineCacheHandler(false, WTF::move(previous), WTF::move(stubRoutine), WTF::move(watchpoint), cacheType));
+        return adoptRef(*new InlineCacheHandler(false, WTF::move(previous), callTarget, WTF::move(stubRoutine), WTF::move(watchpoint), cacheType));
     }();
 
     result->m_structureID = accessCase.structureID();
-    result->m_offset = accessCase.offset();
+    PropertyOffset offset = accessCase.offset();
+    result->m_encodedOffset = isValidOffset(offset) ? indexRelativeToBase(offset) : 0;
     result->m_uid = propertyCache.identifier().uid();
     if (!result->m_uid)
         result->m_uid = accessCase.uid();
@@ -127,12 +135,16 @@ Ref<InlineCacheHandler> InlineCacheHandler::createPreCompiled(Ref<InlineCacheHan
     case AccessCase::IndexedNullKeyLoad:
     case AccessCase::IndexedTrueKeyLoad:
     case AccessCase::IndexedFalseKeyLoad: {
+        if (accessCase.polyProtoAccessChain())
+            break;
         result->u.s1.m_holder = nullptr;
         if (auto* holder = accessCase.tryGetAlternateBase())
             result->u.s1.m_holder = holder;
         break;
     }
-    case AccessCase::ProxyObjectLoad: {
+    case AccessCase::ProxyObjectLoad:
+    case AccessCase::ProxyObjectIn:
+    case AccessCase::ProxyObjectStore: {
         result->u.s1.m_holder = accessCase.identifier().cell();
         break;
     }
@@ -176,6 +188,31 @@ Ref<InlineCacheHandler> InlineCacheHandler::createPreCompiled(Ref<InlineCacheHan
         result->u.s3.m_moduleVariableSlot = &derived.moduleEnvironment()->variableAt(derived.scopeOffset());
         break;
     }
+    case AccessCase::IntrinsicGetter: {
+        Ref derived = accessCase.as<IntrinsicGetterAccessCase>();
+        result->u.s4.m_holder = accessCase.tryGetAlternateBase();
+        result->u.s4.m_intrinsicFunction = derived->intrinsicFunction();
+        switch (derived->intrinsic()) {
+        case TypedArrayBufferIntrinsic:
+            result->u.s4.m_globalObject = accessCase.structure()->realm();
+            break;
+        case UnderscoreProtoIntrinsic:
+            result->u.s4.m_intrinsicValue = accessCase.structure()->hasPolyProto()
+                ? JSValue::encode(JSValue())
+                : JSValue::encode(accessCase.structure()->storedPrototype());
+            break;
+#define JSC_CASE_REGEXP_FLAG(key, name, lowerCaseName, index) \
+        case RegExp##name##Intrinsic: \
+            result->u.s4.m_intrinsicData = static_cast<uint16_t>(Yarr::Flags::name); \
+            break;
+            JSC_REGEXP_FLAGS(JSC_CASE_REGEXP_FLAG)
+#undef JSC_CASE_REGEXP_FLAG
+        default:
+            result->u.s4.m_intrinsicData = 0;
+            break;
+        }
+        break;
+    }
     case AccessCase::CheckPrivateBrand: {
         break;
     }
@@ -183,10 +220,24 @@ Ref<InlineCacheHandler> InlineCacheHandler::createPreCompiled(Ref<InlineCacheHan
         break;
     }
 
+    if (auto* polyProtoAccessChain = accessCase.polyProtoAccessChain()) {
+        ASSERT(accessCase.m_type == AccessCase::Load
+            || accessCase.m_type == AccessCase::GetGetter
+            || accessCase.m_type == AccessCase::Miss
+            || accessCase.m_type == AccessCase::Getter
+            || accessCase.m_type == AccessCase::Transition
+            || accessCase.m_type == AccessCase::Setter
+            || accessCase.m_type == AccessCase::InHit
+            || accessCase.m_type == AccessCase::InMiss);
+        auto chain = polyProtoAccessChain->chain().span();
+        result->u.s2.m_polyProtoAccessChainEnd = std::to_address(chain.end());
+        result->u.s2.m_polyProtoAccessChainLength = chain.size();
+    }
+
     return result;
 }
 
-Ref<InlineCacheHandler> InlineCacheHandler::createNonHandlerSlowPath(CodePtr<JITStubRoutinePtrTag> slowPath)
+Ref<InlineCacheHandler> InlineCacheHandler::createSlowPathForRepatchingIC(CodePtr<JITStubRoutinePtrTag> slowPath)
 {
     auto result = adoptRef(*new InlineCacheHandler);
     result->m_callTarget = slowPath;
@@ -200,7 +251,7 @@ Ref<InlineCacheHandler> InlineCacheHandler::createSlowPath(VM& vm, AccessType ac
     auto result = adoptRef(*new InlineCacheHandler);
     auto codeRef = InlineCacheCompiler::generateSlowPathCode(vm, accessType);
     result->m_callTarget = codeRef.code().template retagged<JITStubRoutinePtrTag>();
-    result->m_jumpTarget = CodePtr<NoPtrTag> { codeRef.retaggedCode<NoPtrTag>().dataLocation<uint8_t*>() + prologueSizeInBytesDataIC }.template retagged<JITStubRoutinePtrTag>();
+    result->m_jumpTarget = CodePtr<NoPtrTag> { codeRef.retaggedCode<NoPtrTag>().dataLocation<uint8_t*>() + prologueSizeInBytesICStub }.template retagged<JITStubRoutinePtrTag>();
     return result;
 }
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
@@ -243,19 +294,30 @@ void InlineCacheHandler::aboutToDie()
     m_watchpoint.reset();
 }
 
-bool InlineCacheHandler::visitWeak(VM& vm)
+bool InlineCacheHandler::reconcileWeakReferencesAtGCEnd(VM& vm)
 {
     bool isValid = true;
     if (auto* withJSCall = dynamicDowncast<InlineCacheHandlerWithJSCall>(*this))
-        withJSCall->m_callLinkInfo.visitWeak(vm);
+        withJSCall->m_callLinkInfo.reconcileWeakReferencesAtGCEnd(vm);
 
     if (m_accessCase)
-        isValid &= m_accessCase->visitWeak(vm);
+        isValid &= m_accessCase->isStillLive(vm);
 
     if (m_stubRoutine)
-        isValid &= m_stubRoutine->visitWeak(vm);
+        isValid &= m_stubRoutine->reconcileWeakReferencesAtGCEnd(vm);
 
     return isValid;
+}
+
+bool InlineCacheHandler::hasDeadWeakReferenceAtGCEnd(VM& vm) const
+{
+    if (auto* withJSCall = dynamicDowncast<InlineCacheHandlerWithJSCall>(*this)) {
+        if (withJSCall->m_callLinkInfo.hasDeadWeakReferenceAtGCEnd(vm))
+            return true;
+    }
+    if (m_accessCase && !m_accessCase->isStillLive(vm))
+        return true;
+    return m_stubRoutine && m_stubRoutine->hasDeadWeakReferenceAtGCEnd(vm);
 }
 
 void InlineCacheHandler::addOwner(CodeBlock* codeBlock)

@@ -33,28 +33,35 @@
 #include "DOMAudioSession.h"
 #include "DocumentPage.h"
 #include "DocumentQuirks.h"
+#include "Event.h"
+#include "EventNames.h"
 #include "JSDOMPromiseDeferred.h"
 #include "LocalDOMWindow.h"
 #include "Logging.h"
 #include "MediaSession.h"
 #include "Navigator.h"
-#include "NavigatorAudioSession.h"
 #include "NavigatorMediaSession.h"
 #include "NowPlayingInfo.h"
 #include "PageInlines.h"
 #include "Performance.h"
+#include "PermissionsPolicy.h"
 #include "PlatformMediaSessionManager.h"
 #include "Settings.h"
+#include <wtf/Borrow.h>
 #include <wtf/CryptographicallyRandomNumber.h>
+#include <wtf/MainThread.h>
 #include <wtf/MediaTime.h>
+#include <wtf/RunLoop.h>
 #include <wtf/TZoneMallocInlines.h>
 
 #if ENABLE(MEDIA_STREAM)
+#include "MediaDevices.h"
 #include "MediaStream.h"
 #include "MediaStreamAudioDestinationNode.h"
 #include "MediaStreamAudioSource.h"
 #include "MediaStreamAudioSourceNode.h"
 #include "MediaStreamAudioSourceOptions.h"
+#include "NavigatorMediaDevices.h"
 #endif
 
 #if ENABLE(VIDEO)
@@ -82,7 +89,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(AudioContext);
 static unsigned hardwareContextCount;
 #endif
 
-static std::optional<float>& NODELETE defaultSampleRateForTesting()
+NODELETE static std::optional<float>& defaultSampleRateForTesting()
 {
     static std::optional<float> sampleRate;
     return sampleRate;
@@ -92,8 +99,7 @@ static bool shouldDocumentAllowWebAudioToAutoPlay(const Document& document)
 {
     if (document.isCapturing())
         return true;
-    RefPtr mainDocument = document.mainFrameDocument();
-    if (document.quirks().shouldAutoplayWebAudioForArbitraryUserGesture() && mainDocument && mainDocument->hasHadUserInteraction())
+    if (document.quirks().shouldAutoplayWebAudioForArbitraryUserGesture() && document.mainFrameDocumentHasHadUserInteraction())
         return true;
     RefPtr window = document.window();
     return window && window->hasTransientActivation();
@@ -122,7 +128,11 @@ ExceptionOr<Ref<AudioContext>> AudioContext::create(Document& document, AudioCon
 
     if (contextOptions.sampleRate && !isSupportedSampleRate(*contextOptions.sampleRate))
         return Exception { ExceptionCode::NotSupportedError, "sampleRate is not in range"_s };
-    
+
+    // FIXME: When sampleRate is unspecified and sinkId identifies a specific output device, the
+    // context should use that device's sample rate (constructor step 10.3), which needs a
+    // per-device sample rate query in the platform AudioDestination.
+
     auto audioContext = adoptRef(*new AudioContext(document, contextOptions));
     audioContext->suspendIfNeeded();
     return audioContext;
@@ -139,14 +149,17 @@ AudioContext::AudioContext(Document& document, const AudioContextOptions& contex
     // Initialize the destination node's muted state to match the page's current muted state.
     pageMutedStateDidChange();
 
+    applyConstructorSinkId(contextOptions);
+
     document.addAudioProducer(*this);
 
     // Unlike OfflineAudioContext, AudioContext does not require calling resume() to start rendering.
     // Lazy initialization starts rendering so we schedule a task here to make sure lazy initialization
     // ends up happening, even if no audio node gets constructed.
-    postTask([this, pendingActivity = makePendingActivity(*this)] {
-        if (!isStopped())
-            lazyInitialize();
+    postTask([pendingActivity = makePendingActivity(*this)] {
+        Ref protectedThis = pendingActivity->object();
+        if (!protectedThis->isStopped())
+            protectedThis->lazyInitialize();
     });
 }
 
@@ -189,6 +202,8 @@ void AudioContext::uninitialize()
 
 void AudioContext::stop()
 {
+    rejectPendingSinkChangePromises();
+
     if (RefPtr document = this->document())
         document->removeAudioProducer(*this);
     BaseAudioContext::stop();
@@ -233,15 +248,12 @@ AudioTimestamp AudioContext::getOutputTimestamp()
 
 void AudioContext::close(DOMPromiseDeferred<void>&& promise)
 {
-    if (isStopped()) {
-        promise.reject(ExceptionCode::InvalidStateError);
+    if (isStopped() || isClosed()) {
+        promise.reject(Exception { ExceptionCode::InvalidStateError, "Context is closed"_s });
         return;
     }
 
-    if (state() == State::Closed) {
-        promise.resolve();
-        return;
-    }
+    rejectPendingSinkChangePromises();
 
     addReaction(State::Closed, WTF::move(promise));
 
@@ -250,74 +262,372 @@ void AudioContext::close(DOMPromiseDeferred<void>&& promise)
     protect(destination())->close([activity = makePendingActivity(*this)] {
         activity->object().setState(State::Closed);
         activity->object().uninitialize();
-        activity->object().m_mediaSession->setActive(false);
+        protect(activity->object().m_mediaSession)->setActive(false);
     });
 }
 
 void AudioContext::suspendRendering(DOMPromiseDeferred<void>&& promise)
 {
-    if (isStopped() || state() == State::Closed) {
+    assertIsMainThread();
+
+    if (isStopped() || isClosed()) {
         promise.reject(Exception { ExceptionCode::InvalidStateError, "Context is closed"_s });
         return;
     }
 
     m_wasSuspendedByScript = true;
 
-    if (!willPausePlayback()) {
-        addReaction(State::Suspended, WTF::move(promise));
-        return;
-    }
-
-    lazyInitialize();
-
-    protect(destination())->suspend([activity = makePendingActivity(*this), promise = WTF::move(promise)](std::optional<Exception>&& exception) mutable {
-        if (exception) {
-            promise.reject(WTF::move(*exception));
-            return;
+    auto doSuspend = [this, protectedThis = Ref { *this }, promise = WTF::move(promise)]() mutable {
+        if (isStopped() || isClosed()) {
+            promise.reject(Exception { ExceptionCode::InvalidStateError, "Context is closed"_s });
+            return GenericPromise::createAndResolve();
         }
-        activity->object().setState(State::Suspended);
-        promise.resolve();
+
+        if (!willPausePlayback()) {
+            addReaction(State::Suspended, WTF::move(promise));
+            return GenericPromise::createAndResolve();
+        }
+
+        lazyInitialize();
+
+        GenericPromise::Producer producer;
+        Ref result = producer.promise();
+        protect(destination())->suspend([activity = makePendingActivity(*this), promise = WTF::move(promise), producer = WTF::move(producer)](std::optional<Exception>&& exception) mutable {
+            activity->object().queueTaskKeepingObjectAlive(activity->object(), TaskSource::InternalAsyncTask, [promise = WTF::move(promise), producer = WTF::move(producer), exception = WTF::move(exception)](auto& context) mutable {
+                if (exception) {
+                    promise.reject(WTF::move(*exception));
+                    producer.resolve();
+                    return;
+                }
+                context.setState(State::Suspended);
+                promise.resolve();
+                producer.resolve();
+            });
+        });
+        return result;
+    };
+
+    m_currentRenderingOperation = protect(m_currentRenderingOperation)->whenSettled(RunLoop::mainSingleton(), [doSuspend = WTF::move(doSuspend)](auto) mutable {
+        return doSuspend();
     });
 }
 
 void AudioContext::resumeRendering(DOMPromiseDeferred<void>&& promise)
 {
-    if (isStopped() || state() == State::Closed) {
+    assertIsMainThread();
+
+    if (isStopped() || isClosed()) {
         promise.reject(Exception { ExceptionCode::InvalidStateError, "Context is closed"_s });
         return;
     }
 
     m_wasSuspendedByScript = false;
 
-    willBeginPlayback([weakThis = WeakPtr { *this }, promise = WTF::move(promise)](bool willBegin) mutable {
-        RefPtr protectedThis = weakThis.get();
-        if (!protectedThis)
-            return;
+    auto doResume = [this, protectedThis = Ref { *this }, promise = WTF::move(promise)]() mutable {
+        GenericPromise::Producer producer;
+        Ref result = producer.promise();
 
-        if (!willBegin) {
-            protectedThis->addReaction(State::Running, WTF::move(promise));
-            return;
-        }
-
-        protectedThis->lazyInitialize();
-
-        protect(protectedThis->destination())->resume([activity = protectedThis->makePendingActivity(*protectedThis), promise = WTF::move(promise)](std::optional<Exception>&& exception) mutable {
-            if (exception) {
-                promise.reject(WTF::move(*exception));
+        willBeginPlayback([weakThis = WeakPtr { *this }, promise = WTF::move(promise), producer = WTF::move(producer)](bool willBegin) mutable {
+            RefPtr protectedThis = weakThis.get();
+            if (!protectedThis) {
+                producer.resolve();
                 return;
             }
 
-            // Since we update the state asynchronously, we may have been interrupted after the
-            // call to resume() and before this lambda runs. In this case, we don't want to
-            // reset the state to running.
-            bool interrupted = activity->object().m_mediaSession->state() == PlatformMediaSession::State::Interrupted;
-            activity->object().setState(interrupted ? State::Interrupted : State::Running);
-            if (interrupted)
-                activity->object().addReaction(State::Running, WTF::move(promise));
-            else
-                promise.resolve();
+            if (!willBegin) {
+                protectedThis->addReaction(State::Running, WTF::move(promise));
+                producer.resolve();
+                return;
+            }
+
+            if (protectedThis->isStopped() || protectedThis->isClosed()) {
+                promise.reject(Exception { ExceptionCode::InvalidStateError, "Context is closed"_s });
+                producer.resolve();
+                return;
+            }
+
+            protectedThis->lazyInitialize();
+            Ref destination = protectedThis->destination();
+            if (!destination->isInitialized()) {
+                promise.reject(Exception { ExceptionCode::InvalidStateError, "AudioDestinationNode is not initialized"_s });
+                producer.resolve();
+                return;
+            }
+
+            destination->resume([activity = protectedThis->makePendingActivity(*protectedThis), promise = WTF::move(promise), producer = WTF::move(producer)](std::optional<Exception>&& exception) mutable {
+                activity->object().queueTaskKeepingObjectAlive(activity->object(), TaskSource::InternalAsyncTask, [promise = WTF::move(promise), producer = WTF::move(producer), exception = WTF::move(exception)](auto& context) mutable {
+                    if (exception) {
+                        promise.reject(WTF::move(*exception));
+                        producer.resolve();
+                        return;
+                    }
+
+                    context.commitConstructionSinkId();
+
+                    // Since we update the state asynchronously, we may have been interrupted after the
+                    // call to resume() and before this lambda runs. In this case, we don't want to
+                    // reset the state to running.
+                    bool interrupted = context.m_mediaSession->state() == PlatformMediaSession::State::Interrupted;
+                    context.setState(interrupted ? State::Interrupted : State::Running);
+                    if (interrupted)
+                        context.addReaction(State::Running, WTF::move(promise));
+                    else
+                        promise.resolve();
+                    producer.resolve();
+                });
+            });
+        });
+
+        return result;
+    };
+
+    m_currentRenderingOperation = protect(m_currentRenderingOperation)->whenSettled(RunLoop::mainSingleton(), [doResume = WTF::move(doResume)](auto) mutable {
+        return doResume();
+    });
+}
+
+static bool sinkIdsAreEqual(const Variant<String, Ref<AudioSinkInfo>>& current, const Variant<String, AudioSinkOptions>& requested)
+{
+    if (std::holds_alternative<String>(current) && std::holds_alternative<String>(requested))
+        return std::get<String>(current) == std::get<String>(requested);
+    if (std::holds_alternative<Ref<AudioSinkInfo>>(current) && std::holds_alternative<AudioSinkOptions>(requested))
+        return std::get<Ref<AudioSinkInfo>>(current)->type() == std::get<AudioSinkOptions>(requested).type;
+    return false;
+}
+
+static bool sinkIdsAreEqual(const Variant<String, Ref<AudioSinkInfo>>& current, const Variant<String, Ref<AudioSinkInfo>>& requested)
+{
+    if (std::holds_alternative<String>(current) && std::holds_alternative<String>(requested))
+        return std::get<String>(current) == std::get<String>(requested);
+    if (std::holds_alternative<Ref<AudioSinkInfo>>(current) && std::holds_alternative<Ref<AudioSinkInfo>>(requested))
+        return std::get<Ref<AudioSinkInfo>>(current)->type() == std::get<Ref<AudioSinkInfo>>(requested)->type();
+    return false;
+}
+
+static bool isAllowedToUseSpeakerSelection(const Document& document)
+{
+#if ENABLE(MEDIA_STREAM)
+    return MediaDevices::isFeaturePolicyAllowingSpeakerSelection(document);
+#else
+    return PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::SpeakerSelection, document, PermissionsPolicy::ShouldReportViolation::No);
+#endif
+}
+
+// https://webaudio.github.io/web-audio-api/#validating-sink-identifier
+ExceptionOr<AudioContext::ResolvedSinkId> AudioContext::validateSinkId(const Variant<String, AudioSinkOptions>& sinkId)
+{
+    RefPtr document = this->document();
+    if (!document || !isAllowedToUseSpeakerSelection(*document))
+        return Exception { ExceptionCode::NotAllowedError, "Speaker selection is not allowed by permissions policy"_s };
+
+    if (std::holds_alternative<AudioSinkOptions>(sinkId))
+        return ResolvedSinkId { AudioSinkInfo::create(std::get<AudioSinkOptions>(sinkId).type), String { }, true };
+
+    auto deviceId = std::get<String>(sinkId);
+    if (deviceId.isEmpty())
+        return ResolvedSinkId { emptyString(), String { }, false };
+
+#if ENABLE(MEDIA_STREAM)
+    RefPtr window = document->window();
+    RefPtr mediaDevices = window ? NavigatorMediaDevices::mediaDevices(protect(window->navigator())) : nullptr;
+    if (mediaDevices) {
+        auto persistentId = mediaDevices->deviceIdToPersistentId(deviceId);
+        if (!persistentId.isNull())
+            return ResolvedSinkId { deviceId, WTF::move(persistentId), false };
+    }
+#endif
+    // The spec rejects every validation failure with NotAllowedError, but the WPTs and other
+    // engines use NotFoundError for an unmatched device id.
+    return Exception { ExceptionCode::NotFoundError, "No audio output device matches the given identifier"_s };
+}
+
+void AudioContext::applySinkChange(SinkChangeIdentifier identifier, ResolvedSinkId&& resolved, ResumeAfterSinkChange resumeAfterSinkChange)
+{
+    auto persistentDeviceId = resolved.persistentDeviceId;
+    bool isSilent = resolved.isSilent;
+    protect(destination())->setSinkId(persistentDeviceId, isSilent, [activity = makePendingActivity(*this), identifier, resolved = WTF::move(resolved), resumeAfterSinkChange](bool success) mutable {
+        // The completion may arrive outside of any event loop task, e.g. as a GPU process IPC
+        // reply; settle the promise from a queued task so its reactions get normal microtask timing.
+        auto& context = activity->object();
+        context.queueTaskKeepingObjectAlive(context, TaskSource::MediaElement, [identifier, resolved = WTF::move(resolved), resumeAfterSinkChange, success](auto& context) mutable {
+            context.finishSinkChange(identifier, WTF::move(resolved), resumeAfterSinkChange, success);
         });
     });
+}
+
+void AudioContext::finishSinkChange(SinkChangeIdentifier identifier, ResolvedSinkId&& resolved, ResumeAfterSinkChange resumeAfterSinkChange, bool success)
+{
+    auto promise = m_pendingSinkChangePromises.take(identifier);
+    if (!promise) {
+        // close() or a document detach settled the promise; leave [[sink ID]] unchanged.
+        return;
+    }
+
+    if (!success) {
+        ERROR_LOG(LOGIDENTIFIER, "Failed to acquire the audio output device");
+        promise->reject(Exception { ExceptionCode::InvalidAccessError, "The audio output device could not be acquired"_s });
+        return;
+    }
+
+    ALWAYS_LOG(LOGIDENTIFIER);
+    m_sinkId = WTF::move(resolved.sinkId);
+    m_sinkIdAtConstruction = std::nullopt;
+    m_constructionSinkIdWasInvalid = false;
+
+    // The spec resolves the promise and fires sinkchange within a single task, which would run the
+    // event listeners before the promise reactions; the WPTs require the opposite order, which
+    // firing the event from a separate task provides.
+    promise->resolve();
+    queueTaskToDispatchEvent(*this, TaskSource::MediaElement, Event::create(eventNames().sinkchangeEvent, Event::CanBubble::No, Event::IsCancelable::No));
+
+    if (resumeAfterSinkChange == ResumeAfterSinkChange::No)
+        return;
+
+    // Yield to the event loop so the suspended + sinkchange events dispatch before resuming.
+    queueTaskKeepingObjectAlive(*this, TaskSource::MediaElement, [](auto& context) {
+        if (context.isStopped() || context.isClosed() || context.m_wasSuspendedByScript)
+            return;
+        Ref destination = context.destination();
+        if (!destination->isInitialized())
+            return;
+        destination->resume([activity = context.makePendingActivity(context)](std::optional<Exception>&& exception) {
+            auto& context = activity->object();
+            if (exception || context.isStopped() || context.isClosed() || context.m_wasSuspendedByScript)
+                return;
+            bool interrupted = context.m_mediaSession->state() == PlatformMediaSession::State::Interrupted;
+            context.setState(interrupted ? State::Interrupted : State::Running);
+        });
+    });
+}
+
+// https://webaudio.github.io/web-audio-api/#dom-audiocontext-setsinkid
+void AudioContext::setSinkId(Variant<String, AudioSinkOptions>&& sinkId, DOMPromiseDeferred<void>&& promise)
+{
+    ALWAYS_LOG(LOGIDENTIFIER);
+
+    RefPtr document = this->document();
+    if (!document || !document->isFullyActive()) {
+        promise.reject(Exception { ExceptionCode::InvalidStateError, "Document is not fully active"_s });
+        return;
+    }
+
+    if (isStopped() || isClosed()) {
+        promise.reject(Exception { ExceptionCode::InvalidStateError, "Context is closed"_s });
+        return;
+    }
+
+    if (sinkIdsAreEqual(m_sinkId, sinkId)) {
+        promise.resolve();
+        return;
+    }
+
+#if ENABLE(MEDIA_STREAM)
+    if (document->settings().speakerSelectionRequiresUserGesture() && !document->processingUserGestureForMedia()) {
+        promise.reject(Exception { ExceptionCode::NotAllowedError, "A user gesture is required"_s });
+        return;
+    }
+#endif
+
+    auto validation = validateSinkId(sinkId);
+    if (validation.hasException()) {
+        promise.reject(validation.releaseException());
+        return;
+    }
+
+    // The promise stays registered until settled so that a close() or document detach while the
+    // change is in flight rejects it with InvalidStateError. See https://crbug.com/1408376.
+    auto identifier = SinkChangeIdentifier::generate();
+    m_pendingSinkChangePromises.add(identifier, makeUnique<DOMPromiseDeferred<void>>(WTF::move(promise)));
+
+    queueTaskKeepingObjectAlive(*this, TaskSource::MediaElement, [identifier, resolved = validation.releaseReturnValue()](auto& context) mutable {
+        context.performSinkChange(identifier, WTF::move(resolved));
+    });
+}
+
+void AudioContext::performSinkChange(SinkChangeIdentifier identifier, ResolvedSinkId&& resolved)
+{
+    if (!m_pendingSinkChangePromises.contains(identifier))
+        return;
+
+    if (isStopped() || isClosed()) {
+        rejectSinkChangePromise(identifier, Exception { ExceptionCode::InvalidStateError, "Context is closed"_s });
+        return;
+    }
+
+    // A concurrent sink change may have made this request idempotent; resolve with no side effects.
+    if (sinkIdsAreEqual(m_sinkId, resolved.sinkId)) {
+        if (auto promise = m_pendingSinkChangePromises.take(identifier))
+            promise->resolve();
+        return;
+    }
+
+    if (state() != State::Running) {
+        applySinkChange(identifier, WTF::move(resolved), ResumeAfterSinkChange::No);
+        return;
+    }
+
+    // A running context suspends around the switch, with a statechange event for each transition.
+    protect(destination())->suspend([activity = makePendingActivity(*this), identifier, resolved = WTF::move(resolved)](std::optional<Exception>&& exception) mutable {
+        auto& context = activity->object();
+        if (!context.m_pendingSinkChangePromises.contains(identifier))
+            return;
+        if (exception) {
+            context.rejectSinkChangePromise(identifier, WTF::move(*exception));
+            return;
+        }
+        if (context.isStopped() || context.isClosed()) {
+            context.rejectSinkChangePromise(identifier, Exception { ExceptionCode::InvalidStateError, "Context is closed"_s });
+            return;
+        }
+        context.setState(State::Suspended);
+        context.applySinkChange(identifier, WTF::move(resolved), ResumeAfterSinkChange::Yes);
+    });
+}
+
+void AudioContext::rejectSinkChangePromise(SinkChangeIdentifier identifier, Exception&& exception)
+{
+    if (auto promise = m_pendingSinkChangePromises.take(identifier))
+        promise->reject(WTF::move(exception));
+}
+
+void AudioContext::rejectPendingSinkChangePromises()
+{
+    auto pending = std::exchange(m_pendingSinkChangePromises, { });
+    for (auto& promise : borrow(pending).values())
+        promise->reject(Exception { ExceptionCode::InvalidStateError, "Context is closed"_s });
+}
+
+// https://webaudio.github.io/web-audio-api/#dom-audiocontext-audiocontext (constructor step 10.1)
+void AudioContext::applyConstructorSinkId(const AudioContextOptions& options)
+{
+    if (!options.sinkId)
+        return;
+
+    RefPtr document = this->document();
+    if (!document || !document->settings().audioContextSetSinkIdEnabled())
+        return;
+
+    if (sinkIdsAreEqual(m_sinkId, *options.sinkId))
+        return;
+
+    auto validation = validateSinkId(*options.sinkId);
+    if (validation.hasException()) {
+        // An invalid sink id at construction does not throw; startRendering() fires error instead.
+        m_constructionSinkIdWasInvalid = true;
+        return;
+    }
+
+    // [[sink ID]] is only committed once processing starts, see commitConstructionSinkId(). The
+    // destination has not been created yet, so setSinkId() just stores the routing for it.
+    auto resolved = validation.releaseReturnValue();
+    protect(destination())->setSinkId(resolved.persistentDeviceId, resolved.isSilent, [](bool) { });
+    m_sinkIdAtConstruction = WTF::move(resolved);
+}
+
+void AudioContext::commitConstructionSinkId()
+{
+    if (auto resolved = std::exchange(m_sinkIdAtConstruction, std::nullopt))
+        m_sinkId = WTF::move(resolved->sinkId);
 }
 
 void AudioContext::sourceNodeWillBeginPlayback(AudioNode& audioNode)
@@ -346,10 +656,30 @@ void AudioContext::startRendering()
         if (!protectedThis || !willBegin)
             return;
 
+        if (protectedThis->isStopped() || protectedThis->m_wasSuspendedByScript || protectedThis->isClosed())
+            return;
+
+        // https://webaudio.github.io/web-audio-api/#dom-audiocontext-audiocontext "sending a control
+        // message to start processing": an invalid sinkId at construction fires error instead of
+        // starting, and [[sink ID]] stays "".
+        if (std::exchange(protectedThis->m_constructionSinkIdWasInvalid, false)) {
+            queueTaskToDispatchEvent(*protectedThis, TaskSource::MediaElement, Event::create(eventNames().errorEvent, Event::CanBubble::No, Event::IsCancelable::No));
+            return;
+        }
+
         protectedThis->lazyInitialize();
-        protect(protectedThis->destination())->startRendering([pendingActivity = protectedThis->makePendingActivity(*protectedThis), protectedThis = WTF::move(protectedThis)](std::optional<Exception>&& exception) {
-            if (!exception)
-                protectedThis->setState(State::Running);
+        Ref destination = protectedThis->destination();
+        if (!destination->isInitialized())
+            return;
+
+        destination->startRendering([pendingActivity = protectedThis->makePendingActivity(*protectedThis), protectedThis = WTF::move(protectedThis)](std::optional<Exception>&& exception) {
+            if (exception) {
+                if (std::exchange(protectedThis->m_sinkIdAtConstruction, std::nullopt))
+                    queueTaskToDispatchEvent(*protectedThis, TaskSource::MediaElement, Event::create(eventNames().errorEvent, Event::CanBubble::No, Event::IsCancelable::No));
+                return;
+            }
+            protectedThis->commitConstructionSinkId();
+            protectedThis->setState(State::Running);
         });
     });
 }
@@ -361,7 +691,7 @@ void AudioContext::lazyInitialize()
 
     BaseAudioContext::lazyInitialize();
     if (isInitialized()) {
-        if (state() != State::Running) {
+        if (!isRunning()) {
             // This starts the audio thread. The destination node's provideInput() method will now be called repeatedly to render audio.
             // Each time provideInput() is called, a portion of the audio stream is rendered. Let's call this time period a "render quantum".
             // NOTE: for now default AudioContext does not need an explicit startRendering() call from JavaScript.
@@ -410,7 +740,7 @@ bool AudioContext::isAudible() const
 
 void AudioContext::mayResumePlayback(bool shouldResume)
 {
-    if (state() == State::Closed || !isInitialized() || state() == State::Running)
+    if (isClosed() || !isInitialized() || isRunning())
         return;
 
     if (!shouldResume) {
@@ -426,9 +756,17 @@ void AudioContext::mayResumePlayback(bool shouldResume)
         if (!protectedThis || !willBegin)
             return;
 
-        protectedThis->lazyInitialize();
+        if (protectedThis->isClosed() || !protectedThis->isInitialized() || protectedThis->isRunning() || protectedThis->m_wasSuspendedByScript)
+            return;
 
-        protect(protectedThis->destination())->resume([pendingActivity = protectedThis->makePendingActivity(*protectedThis), protectedThis = WTF::move(protectedThis)](std::optional<Exception>&& exception) {
+        protectedThis->lazyInitialize();
+        Ref destination = protectedThis->destination();
+        if (!destination->isInitialized())
+            return;
+
+        destination->resume([pendingActivity = protectedThis->makePendingActivity(*protectedThis), protectedThis = WTF::move(protectedThis)](std::optional<Exception>&& exception) {
+            if (!exception)
+                protectedThis->commitConstructionSinkId();
             protectedThis->setState(exception ? State::Suspended : State::Running);
         });
     });
@@ -465,15 +803,15 @@ void AudioContext::willBeginPlayback(CompletionHandler<void(bool)>&& completionH
 
     m_mediaSession->setActive(true);
 
-    m_mediaSession->clientWillBeginPlayback([weakThis = WeakPtr { *this }, completionHandler = WTF::move(completionHandler), logSiteIdentifier = WTF::move(logSiteIdentifier)](bool willBegin) mutable {
+    m_mediaSession->clientWillBeginPlayback()->whenSettled(RunLoop::mainSingleton(), [weakThis = WeakPtr { *this }, completionHandler = WTF::move(completionHandler), logSiteIdentifier = WTF::move(logSiteIdentifier)](auto&& result) mutable {
         RefPtr protectedThis = weakThis.get();
         if (!protectedThis) {
             completionHandler(false);
             return;
         }
 
-        ALWAYS_LOG_WITH_THIS(protectedThis, logSiteIdentifier, "returning ", willBegin);
-        completionHandler(willBegin);
+        ALWAYS_LOG_WITH_THIS(protectedThis, logSiteIdentifier, "returning ", !!result);
+        completionHandler(!!result);
     });
 }
 
@@ -497,7 +835,7 @@ void AudioContext::resume()
 
 void AudioContext::suspendPlayback()
 {
-    if (state() == State::Closed || !isInitialized())
+    if (isClosed() || !isInitialized())
         return;
 
     lazyInitialize();
@@ -559,14 +897,8 @@ std::optional<MediaSessionGroupIdentifier> AudioContext::mediaSessionGroupIdenti
 static bool hasPlayBackAudioSession(Document* document)
 {
 #if ENABLE(DOM_AUDIO_SESSION)
-    RefPtr window = document ? document->window() : nullptr;
-
-    RefPtr navigator = window ? window->optionalNavigator() : nullptr;
-    if (!navigator)
-        return false;
-
-    Ref audioSession = NavigatorAudioSession::audioSession(*navigator);
-    return audioSession->type() == DOMAudioSessionType::Playback || audioSession->type() == DOMAudioSessionType::PlayAndRecord;
+    auto type = DOMAudioSession::typeForDocument(document);
+    return type == DOMAudioSessionType::Playback || type == DOMAudioSessionType::PlayAndRecord;
 #else
     UNUSED_PARAM(document);
     return false;
@@ -643,14 +975,14 @@ WeakPtr<PlatformMediaSessionInterface> AudioContext::selectBestMediaSession(cons
         return nullptr;
 
     WeakPtr<PlatformMediaSessionInterface> audibleSession;
-    for (auto& session : sessions) {
+    for (auto& session : borrow(sessions)) {
         if (!isNowPlayingEligible())
             continue;
 
         if (!audibleSession)
             audibleSession = session;
 
-        if (session->isPlaying())
+        if (protect(session)->isPlaying())
             return session;
     }
 

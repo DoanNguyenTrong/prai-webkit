@@ -26,23 +26,21 @@
 
 #include "CSSPrimitiveNumericTypes.h"
 
-namespace WebCore {
-namespace CSS {
+namespace WebCore::CSS {
 
 // blur() = blur( <length [0,∞]>? )
 // https://drafts.fxtf.org/filter-effects/#funcdef-filter-blur
 struct Blur {
-    using Parameter = Length<NonnegativeUnzoomed>;
+    using Parameter = Length<Nonnegative>;
 
     Markable<Parameter> value;
 
     bool operator==(const Blur&) const = default;
 };
-using BlurFunction = FunctionNotation<CSSValueBlur, Blur>;
+using BlurFunction = FunctionNotation<CSSValueID::Blur, Blur>;
 
 DEFINE_TYPE_WRAPPER_GET(Blur, value);
 
-} // namespace CSS
-} // namespace WebCore
+} // namespace WebCore::CSS
 
 DEFINE_TUPLE_LIKE_CONFORMANCE(WebCore::CSS::Blur, 1)

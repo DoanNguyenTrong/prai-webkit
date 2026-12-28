@@ -55,7 +55,7 @@ AudioTrackPrivateMediaStream::~AudioTrackPrivateMediaStream()
 }
 
 #if USE(LIBWEBRTC)
-static RefPtr<LibWebRTCAudioModule> NODELETE audioModuleFromSource(RealtimeMediaSource& source)
+NODELETE static RefPtr<LibWebRTCAudioModule> audioModuleFromSource(RealtimeMediaSource& source)
 {
     auto* audioSource = dynamicDowncast<RealtimeIncomingAudioSource>(source);
     return audioSource ? audioSource->audioModule() : nullptr;
@@ -65,9 +65,9 @@ static RefPtr<LibWebRTCAudioModule> NODELETE audioModuleFromSource(RealtimeMedia
 RefPtr<AudioMediaStreamTrackRenderer> AudioTrackPrivateMediaStream::createRenderer(AudioTrackPrivateMediaStream& stream)
 {
     return AudioMediaStreamTrackRenderer::create(AudioMediaStreamTrackRenderer::Init {
-        [stream = WeakPtr { stream }] {
-            if (stream)
-                stream->createNewRenderer();
+        [stream = ThreadSafeWeakPtr { stream }] {
+            if (RefPtr protectedStream = stream)
+                protectedStream->createNewRenderer();
         }
 #if USE(LIBWEBRTC)
         , audioModuleFromSource(stream.m_audioSource.get())

@@ -25,18 +25,22 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUObjectDescriptorBase.h"
-#include "WebGPUCommandBufferDescriptor.h"
+#include <WebCore/WebGPUCppAPI.h>
 
 namespace WebCore {
 
 struct GPUCommandBufferDescriptor : public GPUObjectDescriptorBase {
-    WebGPU::CommandBufferDescriptor convertToBacking() const
+    ::WebGPU::CommandBufferDescriptor convertToBacking() const
     {
         return {
-            { label },
+            .label = label,
         };
     }
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

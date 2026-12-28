@@ -35,13 +35,17 @@
 #include "TransformOperationData.h"
 #include "TransformationMatrix.h"
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 TransformResolver::TransformResolver(TransformationMatrix& transform, const ComputedStyle& style)
     : m_transform { transform }
     , m_style { style }
 {
+}
+
+bool TransformResolver::hasTransformRelatedProperty(const ComputedStyle& style)
+{
+    return style.hasTransformRelatedProperty();
 }
 
 bool TransformResolver::affectedByTransformOrigin(const ComputedStyle& style)
@@ -205,5 +209,4 @@ void TransformResolver::applyMotionPathTransform(const TransformOperationData& t
     );
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

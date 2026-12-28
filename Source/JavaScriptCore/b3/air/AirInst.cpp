@@ -31,7 +31,7 @@
 #include "AirInstInlines.h"
 #include <wtf/ListDump.h>
 
-namespace JSC { namespace B3 { namespace Air {
+namespace JSC::B3::Air {
 
 bool Inst::hasEarlyDef()
 {
@@ -57,10 +57,21 @@ bool Inst::hasLateUseOrDef()
     return result;
 }
 
-bool Inst::needsPadding(Inst* prevInst, Inst* nextInst)
+Inst::PaddingSummary Inst::paddingSummary()
 {
-    bool result = prevInst && nextInst && prevInst->hasLateUseOrDef() && nextInst->hasEarlyDef();
-    return result;
+    PaddingSummary summary;
+    if (kind.opcode == Patch) {
+        summary.hasEarlyDef = !extraEarlyClobberedRegs().isEmpty();
+        summary.hasLateUseOrDef = !extraClobberedRegs().isEmpty();
+        if (summary.hasEarlyDef && summary.hasLateUseOrDef)
+            return summary;
+    }
+    forEachArg(
+        [&] (Arg&, Arg::Role role, Bank, Width) {
+            summary.hasEarlyDef |= Arg::isEarlyDef(role);
+            summary.hasLateUseOrDef |= Arg::isLateUse(role) || Arg::isLateDef(role);
+        });
+    return summary;
 }
 
 bool Inst::hasArgEffects()
@@ -91,6 +102,6 @@ void Inst::dump(PrintStream& out) const
     out.print(kind, " ", listDump(args()));
 }
 
-} } } // namespace JSC::B3::Air
+} // namespace JSC::B3::Air
 
 #endif // ENABLE(B3_JIT)

@@ -40,33 +40,34 @@ public:
     virtual ~HTMLFrameOwnerElement();
 
     Frame* contentFrame() const { return m_contentFrame.get(); }
-    WEBCORE_EXPORT WindowProxy* NODELETE contentWindow() const;
-    WEBCORE_EXPORT Document* NODELETE contentDocument() const;
+    NODELETE WEBCORE_EXPORT WindowProxy* contentWindow() const;
+    NODELETE WEBCORE_EXPORT Document* contentDocument() const;
 
-    WEBCORE_EXPORT void NODELETE setContentFrame(Frame&);
-    void NODELETE clearContentFrame();
+    NODELETE WEBCORE_EXPORT void setContentFrame(Frame&);
+    NODELETE void clearContentFrame();
 
     void disconnectContentFrame();
 
     // Most subclasses use RenderWidget (either RenderEmbeddedObject or RenderIFrame)
     // except for HTMLObjectElement and HTMLEmbedElement which may return any
     // RenderElement when using fallback content.
-    RenderWidget* NODELETE renderWidget() const;
+    NODELETE RenderWidget* renderWidget() const;
 
-    Document* NODELETE getSVGDocument() const;
+    NODELETE Document* getSVGDocument() const;
 
     virtual ScrollbarMode scrollingMode() const { return ScrollbarMode::Auto; }
 
     SandboxFlags sandboxFlags() const { return m_sandboxFlags; }
 
-    WEBCORE_EXPORT void scheduleInvalidateStyleAndLayerComposition();
+    // The content frame changed in a way that affects the layer and compositing of the renderer.
+    WEBCORE_EXPORT void contentFrameCompositingChanged();
 
     virtual bool canLoadScriptURL(const URL&) const = 0;
 
     virtual ReferrerPolicy referrerPolicy() const { return ReferrerPolicy::EmptyString; }
 
     virtual bool shouldLoadFrameLazily() { return false; }
-    virtual bool isLazyLoadObserverActive() const { return false; }
+    virtual bool shouldDelayOwnerDocumentLoadEvent() const { return true; }
 
 protected:
     HTMLFrameOwnerElement(const QualifiedName& tagName, Document&, OptionSet<TypeFlag> = { });
@@ -87,21 +88,21 @@ public:
         : m_root(root)
     {
         if (m_root)
-            disabledSubtreeRoots().add(m_root.get());
+            disabledSubtreeRoots().add(*m_root);
     }
 
     ~SubframeLoadingDisabler()
     {
-        if (m_root)
-            disabledSubtreeRoots().remove(m_root.get());
+        if (RefPtr root = m_root)
+            disabledSubtreeRoots().remove(*root);
     }
 
     static bool canLoadFrame(HTMLFrameOwnerElement&);
 
 private:
-    static HashCountedSet<ContainerNode*>& disabledSubtreeRoots()
+    static HashCountedSet<Ref<ContainerNode>>& disabledSubtreeRoots()
     {
-        static NeverDestroyed<HashCountedSet<ContainerNode*>> nodes;
+        static NeverDestroyed<HashCountedSet<Ref<ContainerNode>>> nodes;
         return nodes;
     }
 

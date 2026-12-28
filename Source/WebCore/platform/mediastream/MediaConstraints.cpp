@@ -4,28 +4,23 @@
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
  * are met:
- *
  * 1. Redistributions of source code must retain the above copyright
  *    notice, this list of conditions and the following disclaimer.
  * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer
- *    in the documentation and/or other materials provided with the
- *    distribution.
- * 3. Neither the name of Google Inc. nor the names of its contributors
- *    may be used to endorse or promote products derived from this
- *    software without specific prior written permission.
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
  *
- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
- * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
- * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
- * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
- * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
- * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
- * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
- * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+ * THE POSSIBILITY OF SUCH DAMAGE.
  */
 
 #include "config.h"
@@ -119,9 +114,9 @@ void StringConstraint::merge(const StringConstraint& other)
     }
 }
 
-void MediaTrackConstraintSetMap::forEach(NOESCAPE Function<void(MediaConstraintType, const MediaConstraint&)>&& callback) const
+void MediaTrackConstraintSetMap::forEach(NOESCAPE const Function<void(MediaConstraintType, const MediaConstraint&)>& callback) const
 {
-    filter([callback = WTF::move(callback)] (auto type, auto& constraint) mutable {
+    filter([&callback](auto type, auto& constraint) {
         callback(type, constraint);
         return false;
     });
@@ -247,9 +242,6 @@ void MediaTrackConstraintSetMap::set(MediaConstraintType constraintType, std::op
     case MediaConstraintType::EchoCancellation:
         m_echoCancellation = WTF::move(constraint);
         break;
-    case MediaConstraintType::DisplaySurface:
-        m_displaySurface = WTF::move(constraint);
-        break;
     case MediaConstraintType::LogicalSurface:
         m_logicalSurface = WTF::move(constraint);
         break;
@@ -272,6 +264,7 @@ void MediaTrackConstraintSetMap::set(MediaConstraintType constraintType, std::op
     case MediaConstraintType::Volume:
     case MediaConstraintType::FacingMode:
     case MediaConstraintType::DeviceId:
+    case MediaConstraintType::DisplaySurface:
     case MediaConstraintType::GroupId:
     case MediaConstraintType::FocusDistance:
     case MediaConstraintType::Zoom:
@@ -293,6 +286,11 @@ void MediaTrackConstraintSetMap::set(MediaConstraintType constraintType, std::op
             constraint->removeEmptyStringConstraint();
         m_deviceId = WTF::move(constraint);
         break;
+    case MediaConstraintType::DisplaySurface:
+        if (constraint)
+            constraint->removeEmptyStringConstraint();
+        m_displaySurface = WTF::move(constraint);
+        break;
     case MediaConstraintType::GroupId:
         m_groupId = WTF::move(constraint);
         break;
@@ -308,7 +306,6 @@ void MediaTrackConstraintSetMap::set(MediaConstraintType constraintType, std::op
     case MediaConstraintType::FrameRate:
     case MediaConstraintType::Volume:
     case MediaConstraintType::EchoCancellation:
-    case MediaConstraintType::DisplaySurface:
     case MediaConstraintType::LogicalSurface:
     case MediaConstraintType::FocusDistance:
     case MediaConstraintType::Zoom:
@@ -450,6 +447,12 @@ void MediaTrackConstraintSetMap::merge(MediaConstraintType constraintType, const
         else
             m_deviceId->merge(constraint);
         break;
+    case MediaConstraintType::DisplaySurface:
+        if (!m_deviceId)
+            m_deviceId = constraint;
+        else
+            m_deviceId->merge(constraint);
+        break;
     case MediaConstraintType::GroupId:
         if (!m_groupId)
             m_groupId = constraint;
@@ -471,7 +474,6 @@ void MediaTrackConstraintSetMap::merge(MediaConstraintType constraintType, const
     case MediaConstraintType::Volume:
     case MediaConstraintType::Zoom:
     case MediaConstraintType::EchoCancellation:
-    case MediaConstraintType::DisplaySurface:
     case MediaConstraintType::LogicalSurface:
     case MediaConstraintType::Torch:
     case MediaConstraintType::FocusDistance:
@@ -491,12 +493,6 @@ void MediaTrackConstraintSetMap::merge(MediaConstraintType constraintType, const
             m_echoCancellation = constraint;
         else
             m_echoCancellation->merge(constraint);
-        break;
-    case MediaConstraintType::DisplaySurface:
-        if (!m_displaySurface)
-            m_displaySurface = constraint;
-        else
-            m_displaySurface->merge(constraint);
         break;
     case MediaConstraintType::LogicalSurface:
         if (!m_logicalSurface)
@@ -525,6 +521,7 @@ void MediaTrackConstraintSetMap::merge(MediaConstraintType constraintType, const
 
     case MediaConstraintType::FacingMode:
     case MediaConstraintType::DeviceId:
+    case MediaConstraintType::DisplaySurface:
     case MediaConstraintType::GroupId:
     case MediaConstraintType::WhiteBalanceMode:
     case MediaConstraintType::Width:
@@ -597,12 +594,12 @@ bool MediaTrackConstraintSetMap::isValid() const
             break;
         case MediaConstraintType::FacingMode:
         case MediaConstraintType::DeviceId:
+        case MediaConstraintType::DisplaySurface:
         case MediaConstraintType::GroupId:
         case MediaConstraintType::WhiteBalanceMode:
             isValid &= (constraint.dataType() == MediaConstraint::DataType::String);
             break;
         case MediaConstraintType::EchoCancellation:
-        case MediaConstraintType::DisplaySurface:
         case MediaConstraintType::LogicalSurface:
         case MediaConstraintType::Torch:
         case MediaConstraintType::BackgroundBlur:
@@ -663,6 +660,32 @@ void MediaConstraints::setDefaultAudioConstraints()
     }
 }
 
+bool MediaConstraints::willUseEchoCancellation() const
+{
+    // Echo cancellation is enabled by default, so we only expect it to be off if it is explicitly asked for.
+    auto requestedValue = [](const MediaTrackConstraintSetMap& constraintSet) -> std::optional<bool> {
+        auto& constraint = constraintSet.echoCancellation();
+        if (!constraint)
+            return { };
+
+        bool value;
+        if (constraint->getExact(value) || constraint->getIdeal(value))
+            return value;
+
+        return { };
+    };
+
+    if (auto value = requestedValue(mandatoryConstraints))
+        return *value;
+
+    for (auto& advancedConstraint : advancedConstraints) {
+        if (auto value = requestedValue(advancedConstraint))
+            return *value;
+    }
+
+    return true;
+}
+
 void MediaConstraints::setDefaultVideoConstraints()
 {
     // 640x480, 30fps camera
@@ -713,22 +736,7 @@ void IntConstraint::logAsInt(MediaConstraintType constraintType) const
     WTFLogAlways("IntConstraint %d, min %d, max %d, exact %d, ideal %d", static_cast<int>(constraintType), m_min ? *m_min : -1, m_max ? *m_max : -1, m_exact ? *m_exact : -1, m_ideal ? *m_ideal : -1);
 }
 
-StringConstraint StringConstraint::isolatedCopy() const
-{
-    return StringConstraint(MediaConstraint { DataType::String }, crossThreadCopy(m_exact), crossThreadCopy(m_ideal));
-}
-
-MediaTrackConstraintSetMap MediaTrackConstraintSetMap::isolatedCopy() const
-{
-    return { m_width, m_height, m_sampleRate, m_sampleSize, m_aspectRatio, m_frameRate, m_volume, m_echoCancellation, m_displaySurface, m_logicalSurface, crossThreadCopy(m_facingMode), crossThreadCopy(m_deviceId), crossThreadCopy(m_groupId), crossThreadCopy(m_whiteBalanceMode), m_zoom, m_torch, m_backgroundBlur, m_powerEfficient };
-}
-
-MediaConstraints MediaConstraints::isolatedCopy() const
-{
-    return { crossThreadCopy(mandatoryConstraints), crossThreadCopy(advancedConstraints), isValid };
-}
-
-static bool NODELETE isAllowedRequiredConstraintForDeviceSelection(MediaConstraints::DeviceType deviceType, MediaConstraintType type)
+NODELETE static bool isAllowedRequiredConstraintForDeviceSelection(MediaConstraints::DeviceType deviceType, MediaConstraintType type)
 {
     // https://w3c.github.io/mediacapture-main/#dfn-allowed-required-constraints-for-device-selection
     if (type <= MediaConstraintType::GroupId)
@@ -737,7 +745,7 @@ static bool NODELETE isAllowedRequiredConstraintForDeviceSelection(MediaConstrai
     if (deviceType == MediaConstraints::DeviceType::Microphone)
         return true;
 
-    return deviceType == MediaConstraints::DeviceType::Microphone || type == MediaConstraintType::DisplaySurface || type == MediaConstraintType::LogicalSurface;
+    return type == MediaConstraintType::DisplaySurface || type == MediaConstraintType::LogicalSurface;
 }
 
 bool MediaConstraints::hasDisallowedRequiredConstraintForDeviceSelection(DeviceType deviceType) const

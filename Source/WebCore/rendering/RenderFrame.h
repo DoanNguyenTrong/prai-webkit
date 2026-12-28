@@ -34,16 +34,18 @@ class RenderFrame final : public RenderFrameBase {
     WTF_MAKE_TZONE_ALLOCATED(RenderFrame);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(RenderFrame);
 public:
-    RenderFrame(HTMLFrameElement&, Style::ComputedStyle&&);
+    RenderFrame(HTMLFrameElement&, UniqueRef<Style::ComputedStyle>&&);
     virtual ~RenderFrame();
 
-    HTMLFrameElement& NODELETE frameElement() const;
+    NODELETE HTMLFrameElement& frameElement() const;
     FrameEdgeInfo edgeInfo() const;
 
-    void updateFromElement() final;
-
 private:
+    friend class RenderTreeUpdater;
+
     void frameOwnerElement() const = delete;
+
+    void edgeInfoChanged();
 
     ASCIILiteral renderName() const final { return "RenderFrame"_s; }
 };

@@ -67,7 +67,7 @@ public:
     static ModuleRegistryEntry* create(VM&, Structure*, Identifier key, ScriptFetchParameters::Type, RefPtr<ScriptFetcher>);
     static ModuleRegistryEntry* create(VM&, Identifier key, ScriptFetchParameters::Type, RefPtr<ScriptFetcher>);
 
-    const Identifier& key() const;
+    const Identifier& key() const LIFETIME_BOUND;
     ScriptFetchParameters::Type moduleType() const;
     AbstractModuleRecord* record() const;
     JSPromise* ensureFetchPromise(JSGlobalObject*);
@@ -85,7 +85,7 @@ public:
     void setStatus(Status);
 
     void provideFetch(JSGlobalObject*, SourceCode&&);
-    void provideFetch(JSGlobalObject*, JSSourceCode*);
+    void provideFetch(JSGlobalObject*, JSValue);
     void fetchComplete(JSGlobalObject*, AbstractModuleRecord*);
 
 private:

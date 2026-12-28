@@ -31,7 +31,6 @@
 #import "ExtensionCapability.h"
 #import "ExtensionKitSPI.h"
 #import <BrowserEngineKit/BrowserEngineKit.h>
-#import <wtf/CrossThreadCopier.h>
 
 namespace WebKit {
 
@@ -62,6 +61,17 @@ void ExtensionProcess::invalidate() const
     });
 }
 
+void ExtensionProcess::invalidate(const String& reason) const
+{
+    WTF::switchOn(m_process, [&] (auto& process) {
+        if (![process respondsToSelector:@selector(invalidateWithReason:)]) {
+            [process invalidate];
+            return;
+        }
+        [process invalidateWithReason:reason.createNSString().get()];
+    });
+}
+
 OSObjectPtr<xpc_connection_t> ExtensionProcess::makeLibXPCConnection() const
 {
     NSError *error = nil;
@@ -82,6 +92,7 @@ PlatformGrant ExtensionProcess::grantCapability(const PlatformCapability& capabi
     return grant;
 }
 
+#if HAVE(VISIBILITY_PROPAGATION_VIEW)
 RetainPtr<UIInteraction> ExtensionProcess::createVisibilityPropagationInteraction() const
 {
     RetainPtr<UIInteraction> interaction;
@@ -93,11 +104,7 @@ RetainPtr<UIInteraction> ExtensionProcess::createVisibilityPropagationInteractio
     });
     return interaction;
 }
-
-ExtensionProcess ExtensionProcess::isolatedCopy() &&
-{
-    return ExtensionProcess { crossThreadCopy(WTF::move(m_process)) };
-}
+#endif
 
 } // namespace WebKit
 

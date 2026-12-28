@@ -98,9 +98,9 @@ struct FeaturesMtl : FeatureSetBase
         &members,
     };
 
-    FeatureInfo allowSamplerCompareGradient = {
-        "allowSamplerCompareGradient",
-        FeatureCategory::MetalFeatures,
+    FeatureInfo emulateSamplerCompareGradient = {
+        "emulateSamplerCompareGradient",
+        FeatureCategory::MetalWorkarounds,
         &members,
     };
 
@@ -302,12 +302,6 @@ struct FeaturesMtl : FeatureSetBase
         &members,
     };
 
-    FeatureInfo generateShareableShaders = {
-        "generateShareableShaders",
-        FeatureCategory::MetalFeatures,
-        &members,
-    };
-
     FeatureInfo disableMetalOnNvidia = {
         "disableMetalOnNvidia",
         FeatureCategory::MetalFeatures,
@@ -344,18 +338,6 @@ struct FeaturesMtl : FeatureSetBase
         &members,
     };
 
-    FeatureInfo injectAsmStatementIntoLoopBodies = {
-        "injectAsmStatementIntoLoopBodies",
-        FeatureCategory::MetalFeatures,
-        &members,
-    };
-
-    FeatureInfo ensureLoopForwardProgress = {
-        "ensureLoopForwardProgress",
-        FeatureCategory::MetalFeatures,
-        &members,
-    };
-
     FeatureInfo allocateNonZeroTextures = {
         "allocateNonZeroTextures",
         FeatureCategory::MetalFeatures,
@@ -371,6 +353,24 @@ struct FeaturesMtl : FeatureSetBase
     FeatureInfo purgeableBufferPool = {
         "purgeableBufferPool",
         FeatureCategory::MetalFeatures,
+        &members,
+    };
+
+    FeatureInfo useTempCopyForDepthStencilBlit = {
+        "useTempCopyForDepthStencilBlit",
+        FeatureCategory::MetalWorkarounds,
+        &members,
+    };
+
+    FeatureInfo obscureIndirectIndices = {
+        "obscureIndirectIndices",
+        FeatureCategory::MetalWorkarounds,
+        &members,
+    };
+
+    FeatureInfo obscureIndirectIndicesWithExtractBits = {
+        "obscureIndirectIndicesWithExtractBits",
+        FeatureCategory::MetalWorkarounds,
         &members,
     };
 

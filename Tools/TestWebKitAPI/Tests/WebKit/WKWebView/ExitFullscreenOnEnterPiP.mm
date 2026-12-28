@@ -27,12 +27,15 @@
 
 #if !PLATFORM(IOS_FAMILY_SIMULATOR) && ENABLE(FULLSCREEN_API)
 
-#import "Helpers/DeprecatedGlobalValues.h"
 #import "Helpers/PlatformUtilities.h"
 #import "Helpers/Test.h"
+#import "Helpers/cocoa/HTTPServer.h"
+#import "Helpers/cocoa/SiteIsolationTestUtilities.h"
+#import "Helpers/cocoa/TestNavigationDelegate.h"
 #import "Helpers/cocoa/TestWKWebView.h"
 #import <WebKit/WKPreferencesPrivate.h>
 #import <WebKit/WKUIDelegatePrivate.h>
+#import <WebKit/WKWebViewPrivateForTesting.h>
 #import <WebKit/_WKFullscreenDelegate.h>
 #import <wtf/RetainPtr.h>
 #import <wtf/Seconds.h>
@@ -41,16 +44,21 @@ static bool pipDidEnterFullscreen;
 static bool pipDidExitFullscreen;
 
 @interface ExitFullscreenOnEnterPiPUIDelegate : NSObject <WKUIDelegate, _WKFullscreenDelegate>
+- (BOOL)waitForDidEnterPiP;
+- (BOOL)waitForDidExitPiP;
 @end
 
-@implementation ExitFullscreenOnEnterPiPUIDelegate
+@implementation ExitFullscreenOnEnterPiPUIDelegate {
+    bool _didEnterPiP;
+    bool _didExitPiP;
+}
 
 - (void)_webView:(WKWebView *)webView hasVideoInPictureInPictureDidChange:(BOOL)value
 {
     if (value)
-        didEnterPiP = true;
+        _didEnterPiP = true;
     else
-        didExitPiP = true;
+        _didExitPiP = true;
 }
 
 - (void)_webViewDidEnterFullscreen:(WKWebView *)webView
@@ -62,16 +70,25 @@ static bool pipDidExitFullscreen;
 {
     pipDidExitFullscreen = true;
 }
+
+- (BOOL)waitForDidEnterPiP
+{
+    bool result = TestWebKitAPI::Util::runFor(&_didEnterPiP, 10_s);
+    _didEnterPiP = false;
+    return result;
+}
+
+- (BOOL)waitForDidExitPiP
+{
+    bool result = TestWebKitAPI::Util::runFor(&_didExitPiP, 10_s);
+    _didExitPiP = false;
+    return result;
+}
 @end
 
 namespace TestWebKitAPI {
 
-// FIXME: Re-enable this test once webkit.org/b/248093 is resolved.
-#if !defined(NDEBUG)
-TEST(ExitFullscreenOnEnterPiP, DISABLED_VideoFullscreen)
-#else
 TEST(ExitFullscreenOnEnterPiP, VideoFullscreen)
-#endif
 {
     RetainPtr<WKWebViewConfiguration> configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
     [configuration preferences].elementFullscreenEnabled = YES;
@@ -88,21 +105,18 @@ TEST(ExitFullscreenOnEnterPiP, VideoFullscreen)
     TestWebKitAPI::Util::run(&pipDidEnterFullscreen);
     ASSERT_TRUE(pipDidEnterFullscreen);
 
-    didEnterPiP = false;
     pipDidExitFullscreen = false;
     [webView evaluateJavaScript:@"document.getElementById('enter-pip').click()" completionHandler: nil];
-    TestWebKitAPI::Util::run(&didEnterPiP);
+    ASSERT_TRUE([handler waitForDidEnterPiP]);
     TestWebKitAPI::Util::run(&pipDidExitFullscreen);
 
     sleep(1_s); // Wait for PIPAgent to launch, or it won't call -pipDidClose: callback.
 
     [webView evaluateJavaScript:@"document.getElementById('exit-pip').click()" completionHandler: nil];
-    TestWebKitAPI::Util::run(&didExitPiP);
+    ASSERT_TRUE([handler waitForDidExitPiP]);
 }
 
-// FIXME: Re-enable this test for Big Sur once webkit.org/b/245241 is resolved
-// FIXME: Re-enable this test once webkit.org/b/248093 is resolved.
-TEST(ExitFullscreenOnEnterPiP, DISABLED_ElementFullscreen)
+TEST(ExitFullscreenOnEnterPiP, ElementFullscreen)
 {
     [[NSUserDefaults standardUserDefaults] registerDefaults:@{
         @"WebCoreLogging": @"Fullscreen=debug",
@@ -134,17 +148,56 @@ TEST(ExitFullscreenOnEnterPiP, DISABLED_ElementFullscreen)
     [webView evaluateJavaScript:@"document.getElementById('play').click()" completionHandler:nil];
     ASSERT_TRUE(TestWebKitAPI::Util::runFor(&didBeginPlaying, 10_s));
 
-    didEnterPiP = false;
     pipDidExitFullscreen = false;
     [webView evaluateJavaScript:@"document.getElementById('enter-pip').click()" completionHandler: nil];
-    ASSERT_TRUE(TestWebKitAPI::Util::runFor(&didEnterPiP, 10_s));
+    ASSERT_TRUE([handler waitForDidEnterPiP]);
     ASSERT_TRUE(TestWebKitAPI::Util::runFor(&pipDidExitFullscreen, 10_s));
 
     sleep(1_s); // Wait for PIPAgent to launch, or it won't call -pipDidClose: callback.
 
     [webView evaluateJavaScript:@"document.getElementById('exit-pip').click()" completionHandler: nil];
-    ASSERT_TRUE(TestWebKitAPI::Util::runFor(&didExitPiP, 10_s));
+    ASSERT_TRUE([handler waitForDidExitPiP]);
 
+}
+
+TEST(ExitFullscreenOnEnterPiP, InitialRectInSiteIsolatedIframe)
+{
+    auto mainFrameHTML = "<body style='margin:0'><iframe src='https://webkit.org/subframe' style='position:absolute; left:50px; top:100px; width:300px; height:200px; border:0'></iframe></body>"_s;
+    auto subFrameHTML = "<body style='margin:0'><video src='/video-with-audio.mp4' playsinline style='display:block; width:200px; height:150px'></video></body>"_s;
+
+    RetainPtr<NSData> videoData = [NSData dataWithContentsOfFile:[NSBundle.test_resourcesBundle pathForResource:@"video-with-audio" ofType:@"mp4"] options:0 error:NULL];
+    HTTPServer server({
+        { "/mainframe"_s, { { { "Content-Type"_s, "text/html"_s } }, mainFrameHTML } },
+        { "/subframe"_s, { { { "Content-Type"_s, "text/html"_s } }, subFrameHTML } },
+        { "/video-with-audio.mp4"_s, { { { "Content-Type"_s, "video/mp4"_s } }, videoData.get() } },
+    }, HTTPServer::Protocol::HttpsProxy);
+
+    RetainPtr configuration = server.httpsProxyConfiguration();
+    [configuration preferences]._allowsPictureInPictureMediaPlayback = YES;
+    auto [webView, navigationDelegate] = siteIsolatedViewAndDelegate(configuration, CGRectMake(0, 0, 800, 600));
+    RetainPtr handler = adoptNS([[ExitFullscreenOnEnterPiPUIDelegate alloc] init]);
+    [webView setUIDelegate:handler.get()];
+
+    [webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://example.com/mainframe"]]];
+    [navigationDelegate waitForDidFinishNavigation];
+
+    RetainPtr childFrame = [webView firstChildFrame];
+    [webView objectByCallingAsyncFunction:@"let video = document.querySelector('video'); if (video.readyState < HTMLMediaElement.HAVE_METADATA) await new Promise(resolve => video.addEventListener('loadedmetadata', resolve, { once: true }));" withArguments:@{ } inFrame:childFrame.get() inContentWorld:WKContentWorld.pageWorld];
+
+    [webView objectByEvaluatingJavaScriptWithUserGesture:@"document.querySelector('video').webkitSetPresentationMode('picture-in-picture')" inFrame:childFrame.get()];
+    ASSERT_TRUE([handler waitForDidEnterPiP]);
+
+    // The rect sent to the UI process must be in main frame coordinates, not the iframe's.
+    CGRect initialRect = [webView _lastVideoPresentationSetupRectForTesting];
+    EXPECT_EQ(initialRect.origin.x, 50);
+    EXPECT_EQ(initialRect.origin.y, 100);
+    EXPECT_EQ(initialRect.size.width, 200);
+    EXPECT_EQ(initialRect.size.height, 150);
+
+    sleep(1_s); // Wait for PIPAgent to launch, or it won't call -pipDidClose: callback.
+
+    [webView objectByEvaluatingJavaScriptWithUserGesture:@"document.querySelector('video').webkitSetPresentationMode('inline')" inFrame:childFrame.get()];
+    ASSERT_TRUE([handler waitForDidExitPiP]);
 }
 
 } // namespace TestWebKitAPI

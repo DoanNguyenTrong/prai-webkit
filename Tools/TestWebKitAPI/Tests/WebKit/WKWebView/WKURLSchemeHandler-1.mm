@@ -1851,3 +1851,95 @@ TEST(URLSchemeHandler, Redirect302FromHTTPToHandledScheme)
 {
     runRedirectToHandledSchemeTest(302);
 }
+
+TEST(URLSchemeHandler, ModuleDescendantFetchDoesNotSendReferrer)
+{
+    __block RetainPtr<NSString> dependencyReferrer;
+    __block bool fetchedDependency = false;
+    RetainPtr handler = adoptNS([TestURLSchemeHandler new]);
+    [handler setStartURLSchemeTaskHandler:^(WKWebView *, id<WKURLSchemeTask> task) {
+        NSString *path = task.request.URL.path;
+        NSString *mimeType = @"text/javascript";
+        NSString *body = @"";
+        if ([path isEqualToString:@"/index.html"]) {
+            mimeType = @"text/html";
+            body = @"<meta name='referrer' content='no-referrer'><script type='module' src='/importer.js'></script>";
+        } else if ([path isEqualToString:@"/importer.js"])
+            body = @"import '/dependency.js';";
+        else {
+            EXPECT_WK_STREQ("/dependency.js", path);
+            dependencyReferrer = [task.request valueForHTTPHeaderField:@"Referer"];
+            fetchedDependency = true;
+        }
+
+        NSData *data = [body dataUsingEncoding:NSUTF8StringEncoding];
+        RetainPtr response = adoptNS([[NSURLResponse alloc] initWithURL:task.request.URL MIMEType:mimeType expectedContentLength:data.length textEncodingName:nil]);
+        [task didReceiveResponse:response.get()];
+        [task didReceiveData:data];
+        [task didFinish];
+    }];
+
+    RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
+    [configuration setURLSchemeHandler:handler.get() forURLScheme:@"module-referrer"];
+    RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600) configuration:configuration.get()]);
+    [webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"module-referrer://webkit.org/index.html"]]];
+    TestWebKitAPI::Util::run(&fetchedDependency);
+
+    // The descendant fetch of a module script sends the importing script's URL as its referrer, but only
+    // an HTTP(S) fetch gets a Referer header, and only those have the referrer policy applied to them.
+    EXPECT_NULL(dependencyReferrer.get());
+}
+
+TEST(URLSchemeHandler, SubresourcesFromSecurePageAreNotMixedContent)
+{
+    using namespace TestWebKitAPI;
+
+    HTTPServer server({
+        { "/"_s, { { { "Content-Type"_s, "text/html"_s } }, "<link rel='stylesheet' href='secure-subresource://host/style.css'>"
+            "<script src='secure-subresource://host/script.js'></script>"
+            "<body onload='alert(window.scriptLoaded + \" \" + getComputedStyle(document.body).color)'>"_s } }
+    }, HTTPServer::Protocol::HttpsProxy);
+
+    RetainPtr handler = adoptNS([TestURLSchemeHandler new]);
+    [handler setStartURLSchemeTaskHandler:^(WKWebView *, id<WKURLSchemeTask> task) {
+        bool isStylesheet = [task.request.URL.path isEqualToString:@"/style.css"];
+        NSData *data = [isStylesheet ? @"body { color: rgb(0, 128, 0); }" : @"window.scriptLoaded = true;" dataUsingEncoding:NSUTF8StringEncoding];
+        RetainPtr response = adoptNS([[NSURLResponse alloc] initWithURL:task.request.URL MIMEType:isStylesheet ? @"text/css" : @"text/javascript" expectedContentLength:data.length textEncodingName:nil]);
+        [task didReceiveResponse:response.get()];
+        [task didReceiveData:data];
+        [task didFinish];
+    }];
+
+    RetainPtr configuration = server.httpsProxyConfiguration();
+    [configuration setURLSchemeHandler:handler.get() forURLScheme:@"secure-subresource"];
+
+    RetainPtr navigationDelegate = adoptNS([TestNavigationDelegate new]);
+    [navigationDelegate allowAnyTLSCertificate];
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+    [webView setNavigationDelegate:navigationDelegate.get()];
+    [webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://example.com/"]]];
+
+    EXPECT_WK_STREQ("true rgb(0, 128, 0)", [webView _test_waitForAlert]);
+}
+
+TEST(URLSchemeHandler, URLRewritingShouldAllowPathAndQueryChanges)
+{
+    RetainPtr handler = adoptNS([TestURLSchemeHandler new]);
+    [handler setStartURLSchemeTaskHandler:^(WKWebView *, id<WKURLSchemeTask> task) {
+        NSData *data = [@"<body></body>" dataUsingEncoding:NSUTF8StringEncoding];
+        RetainPtr response = adoptNS([[NSURLResponse alloc] initWithURL:task.request.URL MIMEType:@"text/html" expectedContentLength:data.length textEncodingName:nil]);
+        [task didReceiveResponse:response.get()];
+        [task didReceiveData:data];
+        [task didFinish];
+    }];
+
+    RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
+    [configuration setURLSchemeHandler:handler.get() forURLScheme:@"app-scheme"];
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+    [webView synchronouslyLoadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"app-scheme://host/index.html"]]];
+
+    EXPECT_WK_STREQ("app-scheme://host/route?query", [webView stringByEvaluatingJavaScript:@"try { history.pushState(null, '', '/route?query'); location.href } catch (error) { error.name }"]);
+    EXPECT_WK_STREQ("true", [webView stringByEvaluatingJavaScript:@"navigation.addEventListener('navigate', event => window.canIntercept = event.canIntercept, { once: true });"
+        "history.pushState(null, '', '/other-route?other-query');"
+        "String(window.canIntercept)"]);
+}

@@ -36,6 +36,7 @@
 #include "Navigator.h"
 #include "PasteboardCustomData.h"
 #include "PasteboardItemInfo.h"
+#include "Settings.h"
 #include "SharedBuffer.h"
 
 namespace WebCore {
@@ -44,10 +45,10 @@ ClipboardItem::~ClipboardItem() = default;
 
 Ref<Blob> ClipboardItem::blobFromString(ScriptExecutionContext* context, const String& stringData, const String& type)
 {
-    return Blob::create(context, Vector(byteCast<uint8_t>(stringData.utf8().span())), Blob::normalizedContentType(type));
+    return Blob::create(context, utf8Bytes(stringData), Blob::normalizedContentType(type));
 }
 
-static ClipboardItem::PresentationStyle NODELETE clipboardItemPresentationStyle(const PasteboardItemInfo& info)
+NODELETE static ClipboardItem::PresentationStyle clipboardItemPresentationStyle(const PasteboardItemInfo& info)
 {
     switch (info.preferredPresentationStyle) {
     case PasteboardItemPresentationStyle::Unspecified:
@@ -101,13 +102,18 @@ void ClipboardItem::getType(const String& type, Ref<DeferredPromise>&& promise)
     m_dataSource->getType(type, WTF::move(promise));
 }
 
-bool ClipboardItem::supports(const String& type)
+bool ClipboardItem::supports(ScriptExecutionContext& context, const String& type)
 {
+    if (type == textPlainContentTypeAtom())
+        return true;
+
+    if (!context.settingsValues().asyncClipboardRichContentEnabled)
+        return false;
+
     // FIXME: Custom format starts with `"web "`("web" followed by U+0020 SPACE) prefix
     // and suffix (after stripping out `"web "`) passes the parsing a MIME type check.
     // https://webkit.org/b/280664
-    return type == textPlainContentTypeAtom()
-        || type == textHTMLContentTypeAtom()
+    return type == textHTMLContentTypeAtom()
         || type == "image/png"_s
         || type == "text/uri-list"_s
         || type == "image/svg+xml"_s;

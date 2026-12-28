@@ -51,7 +51,7 @@ XSLImportRule::~XSLImportRule()
         styleSheet()->setParentStyleSheet(nullptr);
 
     if (m_cachedSheet)
-        m_cachedSheet->removeClient(*this);
+        protect(m_cachedSheet)->removeClient(*this);
 }
 
 void XSLImportRule::setXSLStyleSheet(const String& href, const URL& baseURL, const String& sheet)
@@ -87,12 +87,12 @@ void XSLImportRule::loadSheet()
     RefPtr parentSheet = parentStyleSheet();
     if (!parentSheet->baseURL().isNull())
         // use parent styleheet's URL as the base URL
-        absHref = URL(parentSheet->baseURL(), m_strHref).string();
+        absHref = URL(parentSheet->baseURL(), m_strHref.impl()).string();
 
     // Check for a cycle in our import chain.  If we encounter a stylesheet
     // in our parent chain with the same URL, then just bail.
     for (RefPtr parentSheet = parentStyleSheet(); parentSheet; parentSheet = parentSheet->parentStyleSheet()) {
-        if (absHref == parentSheet->baseURL().string())
+        if (absHref.impl() == parentSheet->baseURL())
             return;
     }
 

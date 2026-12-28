@@ -32,17 +32,20 @@
 #include "MessageSenderInlines.h"
 #include "PaymentSetupConfigurationWebKit.h"
 #include "WebPage.h"
+#include "WebPageProxyMessages.h"
 #include "WebPaymentCoordinatorMessages.h"
 #include "WebPaymentCoordinatorProxyMessages.h"
 #include "WebProcess.h"
 #include <WebCore/ApplePayCouponCodeUpdate.h>
 #include <WebCore/ApplePayPaymentAuthorizationResult.h>
 #include <WebCore/ApplePayPaymentMethodUpdate.h>
+#include <WebCore/ApplePayReferenceRequest.h>
 #include <WebCore/ApplePayShippingContactUpdate.h>
 #include <WebCore/ApplePayShippingMethodUpdate.h>
 #include <WebCore/LocalFrame.h>
 #include <WebCore/Page.h>
 #include <WebCore/PaymentCoordinator.h>
+#include <wtf/MonotonicTime.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/URL.h>
 
@@ -86,17 +89,21 @@ std::optional<String> WebPaymentCoordinator::validatedPaymentNetwork(const Strin
 
 bool WebPaymentCoordinator::canMakePayments()
 {
+    // It is safe to cache this process-wide. The reply is derived solely from -[PKPaymentAuthorization(View)Controller canMakePayments], which reflects device-level payment capability.
+    static MonotonicTime timestampOfLastCanMakePaymentsRequest;
+    static std::optional<bool> lastCanMakePaymentsResult;
+
     auto now = MonotonicTime::now();
-    if (now - m_timestampOfLastCanMakePaymentsRequest > 1_min || !m_lastCanMakePaymentsResult) {
+    if (now - timestampOfLastCanMakePaymentsRequest > 1_min || !lastCanMakePaymentsResult) {
         auto sendResult = sendSync(Messages::WebPaymentCoordinatorProxy::CanMakePayments());
         if (!sendResult.succeeded())
             return false;
         auto [canMakePayments] = sendResult.takeReply();
 
-        m_timestampOfLastCanMakePaymentsRequest = now;
-        m_lastCanMakePaymentsResult = canMakePayments;
+        timestampOfLastCanMakePaymentsRequest = now;
+        lastCanMakePaymentsResult = canMakePayments;
     }
-    return *m_lastCanMakePaymentsResult;
+    return *lastCanMakePaymentsResult;
 }
 
 void WebPaymentCoordinator::canMakePaymentsWithActiveCard(const String& merchantIdentifier, const String& domainName, CompletionHandler<void(bool)>&& completionHandler)
@@ -151,7 +158,14 @@ void WebPaymentCoordinator::completeCouponCodeChange(std::optional<WebCore::Appl
 
 void WebPaymentCoordinator::completePaymentSession(WebCore::ApplePayPaymentAuthorizationResult&& result)
 {
+    bool didSucceed = result.isFinalState() && result.status == WebCore::ApplePayPaymentAuthorizationResult::Success;
+
     send(Messages::WebPaymentCoordinatorProxy::CompletePaymentSession(WTF::move(result)));
+
+    if (didSucceed) {
+        if (RefPtr webPage = m_webPage.get())
+            webPage->send(Messages::WebPageProxy::DidCompleteApplePayPayment());
+    }
 }
 
 void WebPaymentCoordinator::abortPaymentSession()
@@ -163,6 +177,26 @@ void WebPaymentCoordinator::cancelPaymentSession()
 {
     send(Messages::WebPaymentCoordinatorProxy::CancelPaymentSession());
 }
+
+#if ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+
+bool WebPaymentCoordinator::showDelegatedWebCheckoutUI(const URL& originatingURL, const Vector<URL>& linkIconURLs)
+{
+    RefPtr webPage = m_webPage;
+    if (!webPage)
+        return false;
+
+    auto sendResult = sendSync(Messages::WebPaymentCoordinatorProxy::ShowDelegatedWebCheckoutUI(webPage->identifier(), webPage->webPageProxyIdentifier(), originatingURL, linkIconURLs));
+    auto [result] = sendResult.takeReplyOr(false);
+    return result;
+}
+
+void WebPaymentCoordinator::completeDelegateValidation(const std::optional<String>& delegateSession)
+{
+    send(Messages::WebPaymentCoordinatorProxy::CompleteDelegateValidation(delegateSession));
+}
+
+#endif // ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
 
 IPC::Connection* WebPaymentCoordinator::messageSenderConnection() const
 {
@@ -185,7 +219,7 @@ WebCore::PaymentCoordinator& WebPaymentCoordinator::paymentCoordinator() const
 
 void WebPaymentCoordinator::validateMerchant(const String& validationURLString)
 {
-    protect(paymentCoordinator())->validateMerchant(URL { validationURLString });
+    protect(paymentCoordinator())->validateMerchant(URL { validationURLString.impl() });
 }
 
 void WebPaymentCoordinator::didAuthorizePayment(const WebCore::Payment& payment)
@@ -222,6 +256,20 @@ void WebPaymentCoordinator::didCancelPaymentSession(WebCore::PaymentSessionError
     protect(paymentCoordinator())->didCancelPaymentSession(WTF::move(sessionError));
 }
 
+#if ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+
+void WebPaymentCoordinator::validateDelegate()
+{
+    protect(paymentCoordinator())->validateDelegate();
+}
+
+void WebPaymentCoordinator::didCompleteDelegatedWebCheckoutPayment()
+{
+    protect(paymentCoordinator())->didCompleteDelegatedWebCheckoutPayment();
+}
+
+#endif // ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+
 void WebPaymentCoordinator::getSetupFeatures(const WebCore::ApplePaySetupConfiguration& configuration, const URL& url, CompletionHandler<void(Vector<Ref<WebCore::ApplePaySetupFeature>>&&)>&& completionHandler)
 {
     RefPtr webPage = m_webPage.get();
@@ -243,6 +291,15 @@ void WebPaymentCoordinator::endApplePaySetup()
     if (RefPtr webPage = m_webPage.get())
         webPage->send(Messages::WebPaymentCoordinatorProxy::EndApplePaySetup());
 }
+
+#if ENABLE(APPLE_PAY_REFERENCE_SESSION)
+
+void WebPaymentCoordinator::prepareReferenceSession(const WebCore::ApplePayReferenceRequest& request, bool shouldDiscloseCapability, CompletionHandler<void(std::optional<String>&&)>&& completionHandler)
+{
+    sendWithAsyncReply(Messages::WebPaymentCoordinatorProxy::PrepareReferenceSession(request, shouldDiscloseCapability), WTF::move(completionHandler));
+}
+
+#endif // ENABLE(APPLE_PAY_REFERENCE_SESSION)
 
 }
 

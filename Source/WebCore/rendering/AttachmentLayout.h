@@ -28,6 +28,7 @@
 #if ENABLE(ATTACHMENT_ELEMENT) && PLATFORM(COCOA)
 
 #include "FloatRect.h"
+#include "NativeImage.h"
 #include "RenderAttachment.h"
 #include <wtf/RetainPtr.h>
 
@@ -38,7 +39,6 @@ typedef const struct __CTLine * CTLineRef;
 
 namespace WebCore {
 
-class Image;
 
 #if PLATFORM(MAC)
 
@@ -77,6 +77,21 @@ constexpr CGFloat attachmentMargin = 3;
 
 #endif // PLATFORM(MAC)
 
+#if PLATFORM(IOS_FAMILY)
+
+constexpr CGSize attachmentSize = { 160, 119 };
+
+constexpr CGFloat attachmentBorderRadius = 16;
+constexpr auto attachmentBorderColor = SRGBA<uint8_t> { 204, 204, 204 };
+constexpr CGFloat attachmentBorderThickness = 1;
+
+constexpr auto attachmentProgressColor = SRGBA<uint8_t> { 222, 222, 222 };
+constexpr CGFloat attachmentProgressBorderThickness = 3;
+
+CGFloat attachmentDynamicTypeScaleFactor();
+
+#endif // PLATFORM(IOS_FAMILY)
+
 enum class AttachmentLayoutStyle : uint8_t { NonSelected, Selected };
 struct AttachmentLayout {
     explicit AttachmentLayout(const RenderAttachment&, AttachmentLayoutStyle style = AttachmentLayoutStyle::NonSelected);
@@ -90,8 +105,7 @@ struct AttachmentLayout {
     AttachmentLayoutStyle style;
     float progress { 0 };
     bool excludeTypographicLeading { false };
-    RefPtr<Image> icon;
-    RefPtr<Image> thumbnailIcon;
+    RefPtr<NativeImage> icon;
     Vector<CGPoint> origins;
     int baseline { 0 };
     bool hasProgress { false };

@@ -36,6 +36,7 @@
 #include <WebCore/ScriptExecutionContext.h>
 #include <WebCore/SecurityOrigin.h>
 #include <WebCore/Settings.h>
+#include <wtf/Borrow.h>
 
 #if ENABLE(NOTIFICATIONS)
 #include "WebNotificationManager.h"
@@ -69,7 +70,7 @@ NotificationPermissionRequestManager::~NotificationPermissionRequestManager()
 {
 #if ENABLE(NOTIFICATIONS)
     auto requestsPerOrigin = std::exchange(m_requestsPerOrigin, { });
-    for (auto& permissionHandlers : requestsPerOrigin.values())
+    for (auto& permissionHandlers : borrow(requestsPerOrigin).values())
         callPermissionHandlersWith(permissionHandlers, Permission::Denied);
 #endif
 }
@@ -97,7 +98,7 @@ void NotificationPermissionRequestManager::startRequest(const SecurityOriginData
 
 void NotificationPermissionRequestManager::callPermissionHandlersWith(PermissionHandlers& permissionHandlers, Permission permission)
 {
-    for (auto& permissionHandler : permissionHandlers)
+    for (auto& permissionHandler : borrow(permissionHandlers))
         permissionHandler(permission);
 }
 #endif

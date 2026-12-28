@@ -77,17 +77,30 @@
 #import "markup.h"
 #import <pal/spi/cocoa/NSAttributedStringSPI.h>
 #import <wtf/BlockObjCExceptions.h>
+#import <wtf/Borrow.h>
+#import <wtf/HashSet.h>
 #import <wtf/cocoa/NSURLExtras.h>
 #import <wtf/cocoa/SpanCocoa.h>
+#import <wtf/cocoa/TypeCastsCocoa.h>
 #import <wtf/text/MakeString.h>
 
+#if PLATFORM(IOS_FAMILY)
+#import "UIFoundationSoftLink.h"
+#endif
+
 namespace WebCore {
+
+Vector<BlockPresentationIntent> Editor::blockPresentationIntentsAtSelectionStart() const
+{
+    return blockPresentationIntentsAtPosition(document().selection().selection().start());
+}
 
 String Editor::selectionInHTMLFormat()
 {
     if (ImageOverlay::isInsideOverlay(document().selection().selection()))
         return { };
-    return serializePreservingVisualAppearance(document().selection().selection(), ResolveURLs::YesExcludingURLsForPrivacy, SerializeComposedTree::Yes, IgnoreUserSelectNone::Yes);
+    return serializePreservingVisualAppearance(document().selection().selection(), ResolveURLs::YesExcludingURLsForPrivacy, SerializeComposedTree::Yes, IgnoreUserSelectNone::Yes,
+        PreserveBaseElement::No, PreserveDirectionForInlineText::No, nullptr, FilterLinkDecoration::Yes);
 }
 
 #if ENABLE(ATTACHMENT_ELEMENT)
@@ -95,7 +108,7 @@ String Editor::selectionInHTMLFormat()
 void Editor::getPasteboardTypesAndDataForAttachment(Element& element, Vector<std::pair<String, RefPtr<SharedBuffer>>>& outTypesAndData)
 {
     auto elementRange = makeRangeSelectingNode(element);
-    client()->getClientPasteboardData(elementRange, outTypesAndData);
+    protect(client())->getClientPasteboardData(elementRange, outTypesAndData);
 
     outTypesAndData.append(std::make_pair(PasteboardCustomData::cocoaType(), PasteboardCustomData { protect(element.document())->originIdentifierForPasteboard(), { } }.createSharedBuffer()));
 
@@ -150,23 +163,62 @@ static RetainPtr<NSAttributedString> selectionInImageOverlayAsAttributedString(c
 #endif
 }
 
-static RetainPtr<NSAttributedString> selectionAsAttributedString(const Document& document, HashMap<FrameIdentifier, AttributedString>&& remoteFrameContent)
+static RetainPtr<NSAttributedString> selectionAsAttributedString(const Document& document)
 {
     auto selection = document.selection().selection();
     if (ImageOverlay::isInsideOverlay(selection))
         return selectionInImageOverlayAsAttributedString(selection);
     auto range = selection.firstRange();
-    return range ? attributedString(*range, IgnoreUserSelectNone::Yes, WTF::move(remoteFrameContent)).nsAttributedString() : adoptNS([NSAttributedString new]);
+    return range ? attributedString(*range, IgnoreUserSelectNone::Yes, MarkRemoteFrameContentPositions::Yes).nsAttributedString() : adoptNS([NSAttributedString new]);
+}
+
+static RetainPtr<NSAttributedString> attributedStringByFilteringLinkDecoration(RetainPtr<NSAttributedString>&& inputString, const Document& document)
+{
+    RetainPtr string = WTF::move(inputString);
+    RefPtr page = document.page();
+    if (!page || ![string length])
+        return string;
+
+    __block RetainPtr<NSMutableAttributedString> filteredString;
+    [string enumerateAttribute:NSLinkAttributeName inRange:NSMakeRange(0, [string length]) options:0 usingBlock:^(id value, NSRange range, BOOL *) {
+        URL url;
+        if (RetainPtr nsURL = dynamic_objc_cast<NSURL>(value))
+            url = URL { nsURL.get() };
+        else if (RetainPtr urlString = dynamic_objc_cast<NSString>(value))
+            url = URL { String { urlString.get() }.impl() };
+        if (!url.isValid())
+            return;
+
+        auto filteredURL = page->applyLinkDecorationFiltering(url, LinkDecorationFilteringTrigger::Copy);
+        if (filteredURL == url)
+            return;
+
+        RetainPtr filteredNSURL = filteredURL.createNSURL();
+        if (!filteredNSURL)
+            return;
+
+        if (!filteredString)
+            filteredString = adoptNS([string mutableCopy]);
+        [filteredString addAttribute:NSLinkAttributeName value:filteredNSURL.get() range:range];
+    }];
+
+    if (filteredString)
+        return filteredString;
+    return string;
 }
 
 template<typename PasteboardContent>
-void populateRichTextDataIfNeeded(PasteboardContent& content, const Document& document, HashMap<FrameIdentifier, AttributedString>&& remoteFrameContent = { })
+void populateRichTextDataIfNeeded(PasteboardContent& content, const Document& document, const HashMap<FrameIdentifier, AttributedString>& remoteFrameContent = { })
 {
     if (!document.settings().writeRichTextDataWhenCopyingOrDragging())
         return;
 
-    auto string = selectionAsAttributedString(document, WTF::move(remoteFrameContent));
-    content.dataInRTFDFormat = [string containsAttachments] ? Editor::dataInRTFDFormat(string.get()) : nullptr;
+    RetainPtr stringWithRemoteFrameMarkers = selectionAsAttributedString(document);
+    if (!stringWithRemoteFrameMarkers)
+        return;
+
+    auto string = attributedStringByFilteringLinkDecoration(attributedStringByReplacingRemoteFrameMarkers(WTF::move(stringWithRemoteFrameMarkers), remoteFrameContent), document);
+    content.dataInRTFDFormat = [string containsAttachmentsInRange:NSMakeRange(0, [string length])] ? Editor::dataInRTFDFormat(string.get()) : nullptr;
     content.dataInRTFFormat = Editor::dataInRTFFormat(string.get());
     content.dataInAttributedStringFormat = AttributedString::fromNSAttributedString(string.get());
 }
@@ -180,30 +232,23 @@ void Editor::writeSelectionToPasteboard(Pasteboard& pasteboard)
     if (!pasteboard.isStatic()) {
         if (!document->isTextDocument()) {
             content.dataInWebArchiveFormat = selectionInWebArchiveFormat();
-            LegacyWebArchive::ArchiveOptions options {
-                LegacyWebArchive::ShouldSaveScriptsFromMemoryCache::Yes,
-                LegacyWebArchive::ShouldArchiveSubframes::No
-            };
             HashMap<FrameIdentifier, AttributedString> remoteFrameContent;
-            if (document->settings().siteIsolationEnabled()) {
+            if (RefPtr page = document->page(); page && page->mainFrame().tree().containsRemoteFrame()) {
+                LegacyWebArchive::ArchiveOptions options {
+                    LegacyWebArchive::ShouldSaveScriptsFromMemoryCache::Yes,
+                    LegacyWebArchive::ShouldArchiveSubframes::No
+                };
                 content.webArchive = LegacyWebArchive::createFromSelection(protect(document->frame()), WTF::move(options));
-                if (content.webArchive) {
-                    Vector<FrameIdentifier> remoteFrameIdentifiers;
-                    RefPtr localFrame = document->frame();
-                    if (localFrame) {
-                        auto subframeIdentifiers = protect(content.webArchive)->subframeIdentifiers();
-                        for (RefPtr frame = localFrame->tree().traverseNext(localFrame.get()); frame; frame = frame->tree().traverseNext(localFrame.get())) {
-                            if (is<RemoteFrame>(*frame) && subframeIdentifiers.contains(frame->frameID()))
-                                remoteFrameIdentifiers.append(frame->frameID());
-                        }
-                    }
-                    if (localFrame && !remoteFrameIdentifiers.isEmpty())
-                        remoteFrameContent = client()->collectAttributedStringsForRemoteFrames(localFrame->frameID(), remoteFrameIdentifiers);
+                RefPtr localFrame = document->frame();
+                if (content.webArchive && localFrame) {
+                    auto selectedSubframeIdentifiers = protect(content.webArchive)->subframeIdentifiers();
+                    if (!selectedSubframeIdentifiers.isEmpty() && localFrame->tree().containsRemoteFrame())
+                        remoteFrameContent = protect(client())->collectAttributedStringsForRemoteFrames(localFrame->frameID(), selectedSubframeIdentifiers);
                 }
             }
-            populateRichTextDataIfNeeded(content, document, WTF::move(remoteFrameContent));
+            populateRichTextDataIfNeeded(content, document, remoteFrameContent);
         }
-        client()->getClientPasteboardData(selectedRange(), content.clientTypesAndData);
+        protect(client())->getClientPasteboardData(selectedRange(), content.clientTypesAndData);
     }
 
     if (!document->isTextDocument())
@@ -226,7 +271,7 @@ void Editor::writeSelection(PasteboardWriterData& pasteboardWriterData)
         populateRichTextDataIfNeeded(webContent, document);
         webContent.dataInHTMLFormat = selectionInHTMLFormat();
     }
-    client()->getClientPasteboardData(selectedRange(), webContent.clientTypesAndData);
+    protect(client())->getClientPasteboardData(selectedRange(), webContent.clientTypesAndData);
     webContent.dataInStringFormat = stringSelectionForPasteboardWithImageAltText();
 
     pasteboardWriterData.setWebContent(WTF::move(webContent));
@@ -287,8 +332,10 @@ RefPtr<SharedBuffer> Editor::dataInRTFDFormat(NSAttributedString *string)
     if (!length)
         return nullptr;
 
+    ASSERT(!containsRemoteFrameContentMarkers(string));
+
     BEGIN_BLOCK_OBJC_EXCEPTIONS
-    return SharedBuffer::create(retainPtr([string RTFDFromRange:NSMakeRange(0, length) documentAttributes:@{ }]).get());
+    return SharedBuffer::create(retainPtr([string dataFromRange:NSMakeRange(0, length) documentAttributes:@{ NSDocumentTypeDocumentAttribute: NSRTFDTextDocumentType } error:nil]).get());
     END_BLOCK_OBJC_EXCEPTIONS
 
     return nullptr;
@@ -300,8 +347,10 @@ RefPtr<SharedBuffer> Editor::dataInRTFFormat(NSAttributedString *string)
     if (!length)
         return nullptr;
 
+    ASSERT(!containsRemoteFrameContentMarkers(string));
+
     BEGIN_BLOCK_OBJC_EXCEPTIONS
-    return SharedBuffer::create(retainPtr([string RTFFromRange:NSMakeRange(0, length) documentAttributes:@{ }]).get());
+    return SharedBuffer::create(retainPtr([string dataFromRange:NSMakeRange(0, length) documentAttributes:@{ NSDocumentTypeDocumentAttribute: NSRTFTextDocumentType } error:nil]).get());
     END_BLOCK_OBJC_EXCEPTIONS
 
     return nullptr;
@@ -332,7 +381,7 @@ void Editor::takeFindStringFromSelection()
     platformStrategies()->pasteboardStrategy()->setTypes(types, NSPasteboardNameFind, context.get());
     platformStrategies()->pasteboardStrategy()->setStringForType(WTF::move(stringFromSelection), legacyStringPasteboardTypeSingleton(), NSPasteboardNameFind, context.get());
 #else
-    if (auto* client = this->client()) {
+    if (CheckedPtr client = this->client()) {
         // Since the find pasteboard doesn't exist on iOS, WebKit maintains its own notion of the latest find string,
         // which SPI clients may respect when presenting find-in-page UI.
         client->updateStringForFind(stringFromSelection);
@@ -414,7 +463,7 @@ void Editor::replaceNodeFromPasteboard(Node& node, const String& pasteboardName,
     // FIXME: How can this hard-coded pasteboard name be right, given that the passed-in pasteboard has a name?
     // FIXME: We can also remove `setInsertionPasteboard` altogether once Mail compose on macOS no longer uses WebKitLegacy,
     // since it's only implemented for WebKitLegacy on macOS, and the only known client is Mail compose.
-    client()->setInsertionPasteboard(NSPasteboardNameGeneral);
+    protect(client())->setInsertionPasteboard(NSPasteboardNameGeneral);
 #endif
 
     bool chosePlainText;
@@ -425,7 +474,7 @@ void Editor::replaceNodeFromPasteboard(Node& node, const String& pasteboardName,
     }
 
 #if PLATFORM(MAC)
-    client()->setInsertionPasteboard({ });
+    protect(client())->setInsertionPasteboard({ });
 #endif
 }
 

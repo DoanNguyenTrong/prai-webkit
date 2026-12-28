@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2004-2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2004-2026 Apple Inc. All rights reserved.
  * Copyright (C) 2007 Alp Toker <alp@atoker.com>
  * Copyright (C) 2010 Torch Mobile (Beijing) Co. Ltd. All rights reserved.
  *
@@ -30,6 +30,8 @@
 #include <JavaScriptCore/JSCJSValue.h>
 #include <WebCore/ActiveDOMObject.h>
 #include <WebCore/CanvasBase.h>
+#include <WebCore/CanvasContent.h>
+#include <WebCore/CanvasElementImage.h>
 #include <WebCore/Document.h>
 #include <WebCore/FloatRect.h>
 #include <WebCore/GraphicsTypes.h>
@@ -47,6 +49,7 @@ namespace WebCore {
 class BlobCallback;
 class CanvasRenderingContext;
 class CanvasRenderingContext2D;
+class DOMMatrix;
 class GPU;
 class GPUCanvasContext;
 class GraphicsContext;
@@ -55,6 +58,7 @@ class ImageBitmapRenderingContext;
 class ImageBuffer;
 class ImageData;
 class MediaStream;
+class NativeImage;
 class OffscreenCanvas;
 class VideoFrame;
 class WebGLRenderingContextBase;
@@ -62,6 +66,7 @@ class WebCoreOpaqueRoot;
 struct CanvasRenderingContext2DSettings;
 struct ImageBitmapRenderingContextSettings;
 struct UncachedString;
+struct UpdateElementGeometryOptions;
 
 class HTMLCanvasElement final : public HTMLElement, public ActiveDOMObject, public CanvasBase {
     WTF_MAKE_TZONE_ALLOCATED(HTMLCanvasElement);
@@ -73,18 +78,41 @@ public:
     static Ref<HTMLCanvasElement> create(const QualifiedName&, Document&);
     virtual ~HTMLCanvasElement();
 
-
     WEBCORE_EXPORT ExceptionOr<void> setWidth(unsigned);
     WEBCORE_EXPORT ExceptionOr<void> setHeight(unsigned);
 
-    CanvasRenderingContext* renderingContext() const final { return m_context.get(); }
-    ExceptionOr<std::optional<RenderingContext>> getContext(JSC::JSGlobalObject&, const String& contextId, FixedVector<JSC::Strong<JSC::Unknown>>&& arguments);
+    const AtomString& canvasContentForBindings() const;
+    CanvasContent canvasContent() const;
+    bool hasDrawableContent() const;
+
+    void requestPaint();
+    void dispatchPaintEvent();
+    void drawableElementDidChange(Element&);
+
+    std::optional<CanvasElementSnapshot> canvasDrawableSnapshot(Element&) const;
+    ExceptionOr<Ref<CanvasElementImage>> captureElementImage(Element&) const;
+
+    ExceptionOr<Ref<Element>> canvasDrawableElement(const CanvasElementImageSource&) const;
+    FloatSize paintOffset() const;
+    FloatSize paintScaleFactor() const;
+    ExceptionOr<void> updateElementCanvasTransform(Element&, const std::optional<TransformationMatrix>& canvasTransform);
+    ExceptionOr<void> updateElementGeometry(Ref<Element>&&, const std::optional<TransformationMatrix>& canvasTransform, bool preserveHitTestOrder);
+    ExceptionOr<void> clearElementGeometry(Ref<Element>&&);
+
+    ExceptionOr<void> updateElementGeometry(const CanvasElementImageSource&, const UpdateElementGeometryOptions&);
+    ExceptionOr<void> clearElementGeometry(const CanvasElementImageSource&);
+    ExceptionOr<Ref<DOMMatrix>> getElementTransform(const Element&);
+
+    WeakListHashSet<Element, WeakPtrImplWithEventTargetData>& hitTestableDrawableElements() { return m_hitTestableDrawableElements; }
+
+    NODELETE CanvasRenderingContext* renderingContext() const LIFETIME_BOUND final { return m_context.get(); }
+    ExceptionOr<std::optional<RenderingContext>> getContext(JSC::JSGlobalObject&, const String& contextId, JSC::JSValue options);
 
     RefPtr<CanvasRenderingContext> getContext(const String&);
 
     static bool is2dType(const String&);
-    CanvasRenderingContext2D* createContext2d(const String&, CanvasRenderingContext2DSettings&&);
-    CanvasRenderingContext2D* getContext2d(const String&, CanvasRenderingContext2DSettings&&);
+    RefPtr<CanvasRenderingContext2D> createContext2d(const String&, CanvasRenderingContext2DSettings&&);
+    RefPtr<CanvasRenderingContext2D> getContext2d(const String&, CanvasRenderingContext2DSettings&&);
 
 #if ENABLE(WEBGL)
     static bool isWebGLType(const String&);
@@ -97,9 +125,12 @@ public:
     ImageBitmapRenderingContext* createContextBitmapRenderer(const String&, ImageBitmapRenderingContextSettings&&);
     ImageBitmapRenderingContext* getContextBitmapRenderer(const String&, ImageBitmapRenderingContextSettings&&);
 
+#if ENABLE(WEBGPU)
     static bool isWebGPUType(const String&);
     GPUCanvasContext* createContextWebGPU(const String&, GPU*);
     GPUCanvasContext* getContextWebGPU(const String&, GPU*);
+#endif
+
 
     WEBCORE_EXPORT ExceptionOr<UncachedString> toDataURL(const String& mimeType, JSC::JSValue quality);
     WEBCORE_EXPORT ExceptionOr<UncachedString> toDataURL(const String& mimeType);
@@ -109,7 +140,7 @@ public:
 #endif
 
     // Used for rendering
-    void didDraw(const std::optional<FloatRect>&, ShouldApplyPostProcessingToDirtyRect) final;
+    void willUpdateContents(const std::optional<FloatRect>&, ShouldApplyPostProcessingToDirtyRect) final;
 
     void paint(GraphicsContext&, const LayoutRect&);
 
@@ -123,21 +154,21 @@ public:
 
     std::unique_ptr<CSSParserContext> createCSSParserContext() const final;
 
-    Image* copiedImage() const final;
-    void clearCopiedImage() const final;
+    NativeImage* copiedImage() const;
     RefPtr<ImageData> getImageData();
 
     SecurityOrigin* securityOrigin() const final;
 
     bool needsPreparationForDisplay();
     void prepareForDisplay();
+    bool usesContentsAsLayerContents() const;
     void dynamicRangeLimitDidChange(PlatformDynamicRangeLimit);
     WEBCORE_EXPORT std::optional<double> getContextEffectiveDynamicRangeLimitValue() const;
 
     void setIsSnapshotting(bool isSnapshotting) { m_isSnapshotting = isSnapshotting; }
     bool isSnapshotting() const { return m_isSnapshotting; }
 
-    bool NODELETE isControlledByOffscreen() const;
+    NODELETE bool isControlledByOffscreen() const;
 
     void queueTaskKeepingObjectAlive(TaskSource, Function<void(CanvasBase&)>&&) final;
     void dispatchEvent(Event&) final;
@@ -154,6 +185,9 @@ private:
     HTMLCanvasElement(const QualifiedName&, Document&);
 
     bool isHTMLCanvasElement() const final { return true; }
+#if ENABLE(OFFSCREEN_CANVAS)
+    void didChangeObservers() final;
+#endif
 
     // ActiveDOMObject.
     bool virtualHasPendingActivity() const final;
@@ -164,7 +198,7 @@ private:
     void attributeChanged(const QualifiedName&, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason) final;
     bool hasPresentationalHintsForAttribute(const QualifiedName&) const final;
     void collectPresentationalHintsForAttribute(const QualifiedName&, const AtomString&, MutableStyleProperties&) final;
-    RenderPtr<RenderElement> createElementRenderer(Style::ComputedStyle&&, const RenderTreePosition&) final;
+    RenderPtr<RenderElement> createElementRenderer(UniqueRef<Style::ComputedStyle>&&, const RenderTreePosition&) final;
     bool isReplaced(const Style::ComputedStyle* = nullptr) const final;
 
     bool canContainRangeEndPoint() const final;
@@ -172,13 +206,9 @@ private:
 
     void didUpdateSizeProperties();
 
-    bool usesContentsAsLayerContents() const;
-
     ScriptExecutionContext* canvasBaseScriptExecutionContext() const final { return HTMLElement::scriptExecutionContext(); }
 
     void didMoveToNewDocument(Document& oldDocument, Document& newDocument) final;
-
-    std::optional<FloatRect> computeDirtyRectangleIfNeeded(const std::optional<FloatRect>&) const;
 
     bool m_ignoreDidUpdateSizeProperties { false };
 #if ENABLE(WEBGL)
@@ -187,11 +217,13 @@ private:
     bool m_isSnapshotting { false };
 
     std::unique_ptr<CanvasRenderingContext> m_context;
+    WeakHashSet<Element, WeakPtrImplWithEventTargetData> m_changedDrawableElements;
+    WeakListHashSet<Element, WeakPtrImplWithEventTargetData> m_hitTestableDrawableElements;
     PlatformDynamicRangeLimit m_dynamicRangeLimit { PlatformDynamicRangeLimit::initialValue() };
-    mutable RefPtr<Image> m_copiedImage; // FIXME: This is temporary for platforms that have to copy the image buffer to render (and for CSSCanvasValue).
+    mutable RefPtr<NativeImage> m_copiedImage; // For CSSCanvasValue.
 };
 
-WebCoreOpaqueRoot root(HTMLCanvasElement*);
+NODELETE WebCoreOpaqueRoot root(HTMLCanvasElement*);
 
 } // namespace WebCore
 

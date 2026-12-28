@@ -36,6 +36,7 @@
 #include <WebCore/OriginAccessPatterns.h>
 #include <WebCore/ResourceError.h>
 #include <ranges>
+#include <wtf/Borrow.h>
 #include <wtf/CheckedArithmetic.h>
 #include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -45,11 +46,8 @@ namespace WebKit {
 String CacheStorageCache::computeKeyURL(const URL& url)
 {
     RELEASE_ASSERT(url.isValid());
-    RELEASE_ASSERT(!url.isEmpty());
-    URL keyURL { url };
-    keyURL.removeQueryAndFragmentIdentifier();
-    auto keyURLString = keyURL.string();
-    RELEASE_ASSERT(RecordsMap::isValidKey(keyURLString));
+    String keyURLString = left(url.string(), url.pathEnd());
+    RELEASE_ASSERT(!keyURLString.isNull());
     return keyURLString;
 }
 
@@ -88,7 +86,7 @@ CacheStorageCache::CacheStorageCache(CacheStorageManager& manager, const String&
 CacheStorageCache::~CacheStorageCache()
 {
     assertIsOnCorrectQueue();
-    for (auto& callback : m_pendingInitializationCallbacks)
+    for (auto& callback : borrow(m_pendingInitializationCallbacks))
         callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
 }
 
@@ -146,7 +144,7 @@ void CacheStorageCache::open(WebCore::DOMCacheEngine::CacheIdentifierCallback&& 
 
         std::ranges::sort(recordInfos, { }, &CacheStorageRecordInformation::insertionTime);
 
-        for (auto&& recordInfo : recordInfos) {
+        for (auto&& recordInfo : borrow(recordInfos)) {
             recordInfo.setIdentifier(nextRecordIdentifier());
             protectedThis->m_records.ensure(computeKeyURL(recordInfo.url()), [] {
                 return Vector<CacheStorageRecordInformation> { };
@@ -154,7 +152,7 @@ void CacheStorageCache::open(WebCore::DOMCacheEngine::CacheIdentifierCallback&& 
         }
 
         protectedThis->m_isInitialized = true;
-        for (auto& callback : protectedThis->m_pendingInitializationCallbacks)
+        for (auto& callback : borrow(protectedThis->m_pendingInitializationCallbacks))
             callback(WebCore::DOMCacheEngine::CacheIdentifierOperationResult { protectedThis->identifier(), false });
         protectedThis->m_pendingInitializationCallbacks.clear();
     });
@@ -169,7 +167,7 @@ static CacheStorageRecord toCacheStorageRecord(WebCore::DOMCacheEngine::CrossThr
     return CacheStorageRecord { WTF::move(recordInfo), record.requestHeadersGuard, WTF::move(record.request), record.options, WTF::move(record.referrer), record.responseHeadersGuard, WTF::move(record.response), record.responseBodySize, WTF::move(record.responseBody) };
 }
 
-void CacheStorageCache::retrieveRecords(WebCore::RetrieveRecordsOptions&& options, WebCore::DOMCacheEngine::CrossThreadRecordsCallback&& callback)
+void CacheStorageCache::retrieveRecords(WebCore::RetrieveRecordsOptions&& options, WebCore::DOMCacheEngine::RetrieveRecordsCallback&& callback)
 {
     auto targetRecordInfos = findRecords(options);
     retrieveRecords(targetRecordInfos, WTF::move(options), WTF::move(callback));
@@ -183,7 +181,7 @@ Vector<CacheStorageRecordInformation> CacheStorageCache::findRecords(const WebCo
     Vector<CacheStorageRecordInformation> targetRecordInfos;
     auto url = options.request.url();
     if (url.isNull()) {
-        for (auto& urlRecords : m_records.values()) {
+        for (auto& urlRecords : borrow(m_records).values()) {
             auto newTargetRecordInfos = WTF::map(urlRecords, [&](const auto& record) {
                 return record;
             });
@@ -193,12 +191,16 @@ Vector<CacheStorageRecordInformation> CacheStorageCache::findRecords(const WebCo
         if (!options.ignoreMethod && options.request.httpMethod() != "GET"_s)
             return { };
 
-        auto iterator = m_records.find(computeKeyURL(url));
-        if (iterator == m_records.end())
+        if (!url.isValid())
+            return { };
+
+        Borrow records { m_records };
+        auto iterator = records->find(computeKeyURL(url));
+        if (iterator == records->end())
             return { };
 
         WebCore::CacheQueryOptions queryOptions { options.ignoreSearch, options.ignoreMethod, options.ignoreVary };
-        for (auto& record : iterator->value) {
+        for (auto& record : borrow(iterator->value)) {
             if (WebCore::DOMCacheEngine::queryCacheMatch(options.request, record.url(), record.hasVaryStar(), record.varyHeaders(), queryOptions))
                 targetRecordInfos.append(record);
         }
@@ -207,16 +209,15 @@ Vector<CacheStorageRecordInformation> CacheStorageCache::findRecords(const WebCo
     return targetRecordInfos;
 }
 
-void CacheStorageCache::retrieveRecords(const Vector<CacheStorageRecordInformation>& targetRecordInfos, WebCore::RetrieveRecordsOptions&& options, WebCore::DOMCacheEngine::CrossThreadRecordsCallback&& callback)
+void CacheStorageCache::retrieveRecords(const Vector<CacheStorageRecordInformation>& targetRecordInfos, WebCore::RetrieveRecordsOptions&& options, WebCore::DOMCacheEngine::RetrieveRecordsCallback&& callback)
 {
     if (targetRecordInfos.isEmpty())
         return callback({ });
     
     m_store->readRecords(targetRecordInfos, [options = WTF::move(options), callback = WTF::move(callback)](auto&& cacheStorageRecords) mutable {
         using namespace WebCore::DOMCacheEngine;
-        Vector<CrossThreadRecord> result;
-        result.reserveInitialCapacity(cacheStorageRecords.size());
-        for (auto&& cacheStorageRecord : cacheStorageRecords) {
+        Vector<CrossThreadRecord> result(ReserveCapacityTag { }, cacheStorageRecords.size());
+        for (auto&& cacheStorageRecord : borrow(cacheStorageRecords)) {
             if (!cacheStorageRecord)
                 continue;
     
@@ -227,17 +228,34 @@ void CacheStorageCache::retrieveRecords(const Vector<CacheStorageRecordInformati
                 record.responseBodySize = cacheStorageRecord->responseBodySize;
             }
 
-            if (record.response.type == WebCore::ResourceResponse::Type::Opaque) {
-                if (WebCore::validateCrossOriginResourcePolicy(options.crossOriginEmbedderPolicy.value, options.sourceOrigin, record.request.url(), false, record.response.url, record.response.httpHeaderFields.get(WebCore::HTTPHeaderName::CrossOriginResourcePolicy), WebCore::ForNavigation::No, WebCore::EmptyOriginAccessPatterns::singleton()))
-                    return callback(makeUnexpected(Error::CORP));
-            }
-
             result.append(WTF::move(record));
         }
 
         std::ranges::sort(result, { }, &CrossThreadRecord::identifier);
 
-        callback(WTF::move(result));
+        // The cross-origin resource policy check of https://w3c.github.io/ServiceWorker/#cache-matchall. The caller reports.
+        Vector<WebCore::DOMCacheEngine::CORPViolation> corpViolations;
+        for (auto& record : borrow(result)) {
+            if (record.response.type != WebCore::ResourceResponse::Type::Opaque)
+                continue;
+
+            auto crossOriginResourcePolicy = record.response.httpHeaderFields.get(WebCore::HTTPHeaderName::CrossOriginResourcePolicy);
+            auto isBlocked = [&](WebCore::CrossOriginEmbedderPolicyValue embedderPolicyValue, WebCore::DocumentIsolationPolicyValue documentIsolationPolicyValue) {
+                return !!WebCore::validateCrossOriginResourcePolicy(embedderPolicyValue, documentIsolationPolicyValue, options.sourceOrigin, record.request.url(), false, record.response.url, crossOriginResourcePolicy, record.response.requestIncludesCredentials, record.response.ipAddressSpace, options.clientAddressSpace, WebCore::ForNavigation::No, WebCore::EmptyOriginAccessPatterns::singleton());
+            };
+            if (isBlocked(WebCore::CrossOriginEmbedderPolicyValue::UnsafeNone, WebCore::DocumentIsolationPolicyValue::None))
+                return callback({ makeUnexpected(Error::CORP), WTF::move(corpViolations) });
+
+            bool isBlockedByPolicy = !!WebCore::performCrossOriginResourcePolicyCheck(options.crossOriginEmbedderPolicy, options.documentIsolationPolicy, options.sourceOrigin, record.request.url(), false, record.response.url, crossOriginResourcePolicy, record.response.requestIncludesCredentials, record.response.ipAddressSpace, options.clientAddressSpace, WebCore::ForNavigation::No, WebCore::EmptyOriginAccessPatterns::singleton(), nullptr);
+            if (isBlockedByPolicy || isBlocked(options.crossOriginEmbedderPolicy.reportOnlyValue, options.documentIsolationPolicy.reportOnlyValue)) {
+                // FIXME: For a redirected response put() under another request, this should be the response's first URL, which the cache doesn't store.
+                corpViolations.append({ record.response.isRedirected ? record.request.url() : record.response.url, record.response.url, crossOriginResourcePolicy, record.response.requestIncludesCredentials, record.response.ipAddressSpace });
+            }
+            if (isBlockedByPolicy)
+                return callback({ makeUnexpected(Error::CORP), WTF::move(corpViolations) });
+        }
+
+        callback({ WTF::move(result), WTF::move(corpViolations) });
     });
 }
 
@@ -283,8 +301,9 @@ CacheStorageRecordInformation* CacheStorageCache::findExistingRecord(const WebCo
 {
     assertIsOnCorrectQueue();
 
-    auto iterator = m_records.find(computeKeyURL(request.url()));
-    if (iterator == m_records.end())
+    Borrow records { m_records };
+    auto iterator = records->find(computeKeyURL(request.url()));
+    if (iterator == records->end())
         return nullptr;
 
     WebCore::CacheQueryOptions options;
@@ -353,7 +372,7 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
     assertIsOnCorrectQueue();
 
     Vector<CacheStorageRecordInformation> targetRecordInfos;
-    for (auto& record : records) {
+    for (auto& record : borrow(records)) {
         if (auto* existingRecord = findExistingRecord(record.request)) {
             record.info.setIdentifier(existingRecord->identifier());
             targetRecordInfos.append(*existingRecord);
@@ -377,7 +396,7 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records, 
 
     Vector<uint64_t> targetIdentifiers;
     uint64_t sizeIncreased = 0, sizeDecreased = 0;
-    for (auto& record : records) {
+    for (auto& record : borrow(records)) {
         if (!record.info.identifier()) {
             record.info.setIdentifier(nextRecordIdentifier());
             sizeIncreased += record.info.size();
@@ -385,7 +404,8 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records, 
                 return Vector<CacheStorageRecordInformation> { };
             }).iterator->value.append(record.info);
         } else {
-            auto index = existingRecords.findIf([&](auto& existingRecord) {
+            Borrow borrowedExistingRecords = existingRecords;
+            auto index = borrowedExistingRecords->findIf([&](auto& existingRecord) {
                 return existingRecord && existingRecord->info.identifier() == record.info.identifier();
             });
             // Ensure record still exists.
@@ -394,7 +414,6 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records, 
                 continue;
             }
 
-            auto& existingRecord = existingRecords[index];
             // Ensure identifier still exists.
             auto* existingRecordInfo = findExistingRecord(record.request, record.info.identifier());
             if (!existingRecordInfo) {
@@ -404,15 +423,9 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records, 
 
             record.info.setKey(existingRecordInfo->key());
             record.info.setInsertionTime(existingRecordInfo->insertionTime());
-            record.info.setURL(existingRecordInfo->url());
-            record.requestHeadersGuard = existingRecord->requestHeadersGuard;
-            record.request = WTF::move(existingRecord->request);
-            record.options = WTF::move(existingRecord->options);
-            record.referrer = WTF::move(existingRecord->referrer);
-            record.info.updateVaryHeaders(record.request, record.responseData);
             sizeIncreased += record.info.size();
             sizeDecreased += existingRecordInfo->size();
-            existingRecordInfo->setSize(record.info.size());
+            *existingRecordInfo = record.info;
         }
 
         targetIdentifiers.append(record.info.identifier());
@@ -443,8 +456,8 @@ void CacheStorageCache::removeAllRecords()
 
     uint64_t sizeDecreased = 0;
     Vector<CacheStorageRecordInformation> targetRecordInfos;
-    for (auto& urlRecords : m_records.values()) {
-        for (auto& record : urlRecords) {
+    for (auto& urlRecords : borrow(m_records).values()) {
+        for (auto& record : borrow(urlRecords)) {
             targetRecordInfos.append(record);
             sizeDecreased += record.size();
         }

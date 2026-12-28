@@ -32,11 +32,12 @@
 #include "DFGGraph.h"
 #include "DFGPromotedHeapLocation.h"
 #include "DOMJITSignature.h"
+#include "JSBigInt.h"
 #include "JSCellButterfly.h"
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 const char Node::HashSetTemplateInstantiationString[] = "::JSC::DFG::Node*";
 
@@ -104,6 +105,11 @@ bool Node::hasVariableAccessData(Graph& graph)
     default:
         return false;
     }
+}
+
+bool Node::isHeapBigIntZeroConstant(Graph& graph)
+{
+    return isConstant() && constant()->value() == JSValue(graph.m_vm.heapBigIntConstantZero.get());
 }
 
 void Node::remove(Graph& graph)
@@ -226,9 +232,11 @@ void Node::convertToIdentityOn(Node* child)
         switch (input) {
         case NodeResultDouble:
             child1().setUseKind(DoubleRepUse);
+            setValueRepBoxesIntegralDoubleAsInt32(child->nodeOperationBoxesIntegralResultAsInt32());
             return;
         case NodeResultInt52:
             child1().setUseKind(Int52RepUse);
+            setValueRepBoxesIntegralDoubleAsInt32(false);
             return;
         default:
             RELEASE_ASSERT_NOT_REACHED();
@@ -242,10 +250,15 @@ void Node::convertToIdentityOn(Node* child)
 
 void Node::convertToLazyJSConstant(Graph& graph, LazyJSValue value)
 {
+    if (value.kind() == LazyJSValue::KnownValue) {
+        graph.convertToConstant(this, value.value());
+        return;
+    }
     m_op = LazyJSConstant;
     m_flags &= ~NodeMustGenerate;
     m_opInfo = graph.m_lazyJSValues.add(value);
     children.reset();
+    m_prediction = value.speculatedType();
 }
 
 void Node::convertToNewArrayBuffer(FrozenValue* immutableButterfly)
@@ -270,13 +283,14 @@ void Node::convertToNewArrayWithSize()
     m_opInfo2 = vectorLengthHint;
 }
 
-void Node::convertToNewArrayWithButterfly(Graph&, Node* butterfly)
+void Node::convertToNewArrayWithButterfly(Edge size, Node* butterfly)
 {
-    ASSERT(op() == NewArrayWithSize);
+    ASSERT(op() == NewArray || op() == NewArrayWithSize);
+    ASSERT(size.useKind() == Int32Use);
+    ASSERT(size->asInt32() < MIN_ARRAY_STORAGE_CONSTRUCTION_LENGTH);
     IndexingType indexingType = this->indexingType();
     setOpAndDefaultFlags(NewArrayWithButterfly);
-    ASSERT(child1()->asInt32() < MIN_ARRAY_STORAGE_CONSTRUCTION_LENGTH);
-    children.child2() = Edge(butterfly, KnownStorageUse);
+    children = AdjacencyList(AdjacencyList::Fixed, size, Edge(butterfly, KnownStorageUse));
     ASSERT_UNUSED(indexingType, indexingType == this->indexingType());
 }
 
@@ -459,7 +473,7 @@ void Node::convertToObjectDefinePropertyFromFields(Graph& graph, Edge target, Ed
 
 void Node::convertToPutByIdDirect(Graph& graph, Edge base, Edge value, CacheableIdentifier identifier, ECMAMode ecmaMode)
 {
-    ASSERT(op() == DefineDataProperty);
+    ASSERT(op() == DefineDataProperty || op() == PutByValDirect);
     for (unsigned i = 0; i < numChildren(); ++i)
         graph.varArgChild(this, i) = Edge();
 
@@ -486,9 +500,9 @@ void Node::convertToRegExpTestInline(FrozenValue* globalObject, FrozenValue* reg
 void Node::convertToGetByIdMaybeMegamorphic(Graph& graph, CacheableIdentifier identifier)
 {
     ASSERT(op() == GetByVal || op() == GetByValMegamorphic);
-    bool isMegamorphic = op() == GetByValMegamorphic && canUseMegamorphicGetById(graph.m_vm, identifier.uid());
+    bool isMegamorphic = op() == GetByValMegamorphic && canUseMegamorphicGetById(identifier.uid());
     Edge base = graph.varArgChild(this, 0);
-    ASSERT(base.useKind() == ObjectUse);
+    ASSERT(base.useKind() == ObjectUse || (op() == GetByValMegamorphic && base.useKind() == CellUse));
     for (unsigned i = 0; i < numChildren(); ++i) {
         Edge& edge = graph.varArgChild(this, i);
         edge = Edge();
@@ -504,7 +518,7 @@ void Node::convertToGetByIdMaybeMegamorphic(Graph& graph, CacheableIdentifier id
 void Node::convertToPutByIdMaybeMegamorphic(Graph& graph, CacheableIdentifier identifier)
 {
     ASSERT(op() == PutByVal || op() == PutByValMegamorphic);
-    bool isMegamorphic = op() == PutByValMegamorphic && canUseMegamorphicPutById(graph.m_vm, identifier.uid());
+    bool isMegamorphic = op() == PutByValMegamorphic && canUseMegamorphicPutById(identifier.uid());
     Edge base = graph.child(this, 0);
     Edge value = graph.child(this, 2);
     ASSERT(base.useKind() == CellUse);
@@ -523,7 +537,7 @@ void Node::convertToPutByIdMaybeMegamorphic(Graph& graph, CacheableIdentifier id
 void Node::convertToInByIdMaybeMegamorphic(Graph& graph, CacheableIdentifier identifier)
 {
     ASSERT(op() == InByVal || op() == InByValMegamorphic);
-    bool isMegamorphic = op() == InByValMegamorphic && canUseMegamorphicInById(graph.m_vm, identifier.uid());
+    bool isMegamorphic = op() == InByValMegamorphic && canUseMegamorphicInById(identifier.uid());
     Edge base = graph.child(this, 0);
     ASSERT(base.useKind() == CellUse);
     setOpAndDefaultFlags(isMegamorphic ? InByIdMegamorphic : InById);
@@ -532,13 +546,25 @@ void Node::convertToInByIdMaybeMegamorphic(Graph& graph, CacheableIdentifier ide
     m_opInfo = identifier;
 }
 
-String Node::tryGetString(Graph& graph)
+void Node::convertToDeleteById(CacheableIdentifier identifier)
+{
+    ASSERT(op() == DeleteByVal);
+    ECMAMode mode = ecmaMode();
+    Edge base = child1();
+    setOpAndDefaultFlags(DeleteById);
+    children.setChild1(base);
+    children.setChild2(Edge());
+    m_opInfo = identifier;
+    m_opInfo2 = mode.value();
+}
+
+RefPtr<StringImpl> Node::tryGetString(unsigned maxLength)
 {
     if (hasConstant())
-        return constant()->tryGetString(graph);
+        return constant()->tryGetString(maxLength);
     if (hasLazyJSValue())
-        return lazyJSValue().tryGetString(graph);
-    return String();
+        return lazyJSValue().tryGetString(maxLength);
+    return nullptr;
 }
 
 PromotedLocationDescriptor Node::promotedLocationDescriptor()
@@ -546,7 +572,7 @@ PromotedLocationDescriptor Node::promotedLocationDescriptor()
     return PromotedLocationDescriptor(static_cast<PromotedLocationKind>(m_opInfo.as<uint32_t>()), m_opInfo2.as<uint32_t>());
 }
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 namespace WTF {
 

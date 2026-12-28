@@ -51,6 +51,7 @@
 #include <JavaScriptCore/StrongInlines.h>
 #include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/text/TextStream.h>
 
 namespace WebCore {
 using namespace JSC;
@@ -104,7 +105,7 @@ IDBRequest::IDBRequest(ScriptExecutionContext& context, IDBClient::IDBConnection
 IDBRequest::IDBRequest(ScriptExecutionContext& context, IDBObjectStore& objectStore, IDBTransaction& transaction)
     : IDBActiveDOMObject(&context)
     , m_transaction(&transaction)
-    , m_resourceIdentifier(transaction.connectionProxy())
+    , m_resourceIdentifier(protect(transaction.connectionProxy()))
     , m_result(NullResultType::Undefined)
     , m_source(objectStore)
     , m_connectionProxy(transaction.database().connectionProxy())
@@ -114,7 +115,7 @@ IDBRequest::IDBRequest(ScriptExecutionContext& context, IDBObjectStore& objectSt
 IDBRequest::IDBRequest(ScriptExecutionContext& context, IDBCursor& cursor, IDBTransaction& transaction)
     : IDBActiveDOMObject(&context)
     , m_transaction(&transaction)
-    , m_resourceIdentifier(transaction.connectionProxy())
+    , m_resourceIdentifier(protect(transaction.connectionProxy()))
     , m_result(NullResultType::Undefined)
     , m_pendingCursor(&cursor)
     , m_connectionProxy(transaction.database().connectionProxy())
@@ -129,7 +130,7 @@ IDBRequest::IDBRequest(ScriptExecutionContext& context, IDBCursor& cursor, IDBTr
 IDBRequest::IDBRequest(ScriptExecutionContext& context, IDBIndex& index, IDBTransaction& transaction)
     : IDBActiveDOMObject(&context)
     , m_transaction(&transaction)
-    , m_resourceIdentifier(transaction.connectionProxy())
+    , m_resourceIdentifier(protect(transaction.connectionProxy()))
     , m_result(NullResultType::Undefined)
     , m_source(index)
     , m_connectionProxy(transaction.database().connectionProxy())
@@ -139,7 +140,7 @@ IDBRequest::IDBRequest(ScriptExecutionContext& context, IDBIndex& index, IDBTran
 IDBRequest::IDBRequest(ScriptExecutionContext& context, IDBObjectStore& objectStore, IndexedDB::ObjectStoreRecordType type, IDBTransaction& transaction)
     : IDBActiveDOMObject(&context)
     , m_transaction(&transaction)
-    , m_resourceIdentifier(transaction.connectionProxy())
+    , m_resourceIdentifier(protect(transaction.connectionProxy()))
     , m_result(NullResultType::Undefined)
     , m_source(objectStore)
     , m_connectionProxy(transaction.database().connectionProxy())
@@ -155,7 +156,7 @@ IDBRequest::IDBRequest(ScriptExecutionContext& context, IDBIndex& index, Indexed
 
 IDBRequest::~IDBRequest()
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
 
     WTF::switchOn(m_result,
         [](Ref<IDBCursor>& cursor) { cursor->clearRequest(); },
@@ -183,14 +184,14 @@ ExceptionOr<DOMException*> IDBRequest::error() const
 
 void IDBRequest::setSource(IDBCursor& cursor)
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
 
     m_source = Source { cursor };
 }
 
 void IDBRequest::setVersionChangeTransaction(IDBTransaction& transaction)
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
     ASSERT(!m_transaction);
     ASSERT(transaction.isVersionChange());
     ASSERT(!transaction.isFinishedOrFinishing());
@@ -272,7 +273,7 @@ bool IDBRequest::virtualHasPendingActivity() const
 
 void IDBRequest::stop()
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
 
     cancelForStop();
 
@@ -289,23 +290,30 @@ void IDBRequest::cancelForStop()
 
 void IDBRequest::enqueueEvent(Ref<Event>&& event)
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
     if (isContextStopped())
         return;
 
     queueTaskToDispatchEvent(*this, TaskSource::DatabaseAccess, WTF::move(event));
 }
 
+IDBTransaction* IDBRequest::eventParent(const Event& event) const
+{
+    if (!event.isTrusted() || &event == m_openDatabaseSuccessEvent || !m_transaction || m_transaction->didDispatchAbortOrCommit())
+        return nullptr;
+    return m_transaction.get();
+}
+
 void IDBRequest::dispatchEvent(Event& event)
 {
-    LOG(IndexedDB, "IDBRequest::dispatchEvent - %s (%p)", event.type().string().utf8().data(), this);
+    LOG_WITH_STREAM(IndexedDB, stream << "IDBRequest::dispatchEvent - "_s << event.type().string() << " ("_s << this << ")"_s);
 
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
     ASSERT(!isContextStopped());
 
     Ref protectedThis { *this };
     if (!event.isTrusted()) {
-        EventDispatcher::dispatchEvent(std::initializer_list<EventTarget*>({ this }), event);
+        EventDispatcher::dispatchEvent(*this, event);
         return;
     }
 
@@ -327,20 +335,13 @@ void IDBRequest::dispatchEvent(Event& event)
         }
     }
 
-    bool shouldDispatchOnTransaction = false;
-    if (&event == m_openDatabaseSuccessEvent)
-        m_openDatabaseSuccessEvent = nullptr;
-    else if (m_transaction && !m_transaction->didDispatchAbortOrCommit())
-        shouldDispatchOnTransaction = true;
-
     {
         TransactionActivator activator(transaction());
-        if (shouldDispatchOnTransaction)
-            EventDispatcher::dispatchEvent(std::initializer_list<EventTarget*>({ this, m_transaction.get(), &m_transaction->database() }), event);
-        else
-            EventDispatcher::dispatchEvent(std::initializer_list<EventTarget*>({ this }), event);
+        EventDispatcher::dispatchEvent(*this, event);
     }
 
+    if (&event == m_openDatabaseSuccessEvent)
+        m_openDatabaseSuccessEvent = nullptr;
     m_eventBeingDispatched = nullptr;
     RefPtr transaction = m_transaction;
     if (!transaction)
@@ -364,7 +365,7 @@ void IDBRequest::uncaughtExceptionInEventHandler()
 {
     LOG(IndexedDB, "IDBRequest::uncaughtExceptionInEventHandler");
 
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
 
     if (m_eventBeingDispatched) {
         m_hasUncaughtException = true;
@@ -376,7 +377,7 @@ void IDBRequest::uncaughtExceptionInEventHandler()
 
 void IDBRequest::setResult(const IDBKeyData& keyData)
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
 
     RefPtr context = scriptExecutionContext();
     if (!context)
@@ -390,7 +391,7 @@ void IDBRequest::setResult(const IDBKeyData& keyData)
 
 void IDBRequest::setResult(const Vector<IDBKeyData>& keyDatas)
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
 
     RefPtr context = scriptExecutionContext();
     if (!context)
@@ -404,7 +405,7 @@ void IDBRequest::setResult(const Vector<IDBKeyData>& keyDatas)
 
 void IDBRequest::setResult(const IDBGetAllResult& result)
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
 
     RefPtr context = scriptExecutionContext();
     if (!context)
@@ -418,7 +419,7 @@ void IDBRequest::setResult(const IDBGetAllResult& result)
 
 void IDBRequest::setResult(uint64_t number)
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
 
     RefPtr context = scriptExecutionContext();
     if (!context)
@@ -432,7 +433,7 @@ void IDBRequest::setResult(uint64_t number)
 
 void IDBRequest::setResultToStructuredClone(const IDBGetResult& result)
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
 
     LOG(IndexedDB, "IDBRequest::setResultToStructuredClone");
 
@@ -448,7 +449,7 @@ void IDBRequest::setResultToStructuredClone(const IDBGetResult& result)
 
 void IDBRequest::setResultToUndefined()
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
 
     RefPtr context = scriptExecutionContext();
     if (!context)
@@ -472,7 +473,7 @@ IDBCursor* IDBRequest::resultCursor()
 
 void IDBRequest::willIterateCursor(IDBCursor& cursor)
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
     ASSERT(isDone());
     ASSERT(scriptExecutionContext());
     ASSERT(m_transaction);
@@ -493,7 +494,7 @@ void IDBRequest::willIterateCursor(IDBCursor& cursor)
 
 void IDBRequest::didOpenOrIterateCursor(const IDBResultData& resultData)
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
     ASSERT(m_pendingCursor);
 
     RefPtr context = scriptExecutionContext();
@@ -521,7 +522,7 @@ void IDBRequest::didOpenOrIterateCursor(const IDBResultData& resultData)
 
 void IDBRequest::completeRequestAndDispatchEvent(const IDBResultData& resultData)
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
 
     m_readyState = ReadyState::Done;
 
@@ -536,7 +537,7 @@ void IDBRequest::onError()
 {
     LOG(IndexedDB, "IDBRequest::onError");
 
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
     ASSERT(!m_idbError.isNull());
 
     m_domError = m_idbError.toDOMException();
@@ -546,13 +547,13 @@ void IDBRequest::onError()
 void IDBRequest::onSuccess()
 {
     LOG(IndexedDB, "IDBRequest::onSuccess");
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
     enqueueEvent(Event::create(eventNames().successEvent, Event::CanBubble::No, Event::IsCancelable::No));
 }
 
 void IDBRequest::setResult(Ref<IDBDatabase>&& database)
 {
-    ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
+    RELEASE_ASSERT(canCurrentThreadAccessThreadLocalData(originThread()));
 
     RefPtr context = scriptExecutionContext();
     if (!context)
@@ -574,11 +575,23 @@ void IDBRequest::clearWrappers()
     JSLockHolder lock(vm);
     
     m_resultWrapper.clear();
-    
+
     WTF::switchOn(m_result,
         [](Ref<IDBCursor>& cursor) { cursor->clearWrappers(); },
         [](const auto&) { }
     );
+
+    // A cursor is also reachable as a request's source (cursor.update() / cursor.delete()) or pending
+    // cursor, and those requests can outlive the context, so drop their wrappers while the VM is alive too.
+    if (m_source) {
+        WTF::switchOn(*m_source,
+            [](Ref<IDBCursor>& cursor) { cursor->clearWrappers(); },
+            [](const auto&) { }
+        );
+    }
+
+    if (RefPtr pendingCursor = m_pendingCursor)
+        pendingCursor->clearWrappers();
 }
 
 bool IDBRequest::willAbortTransactionAfterDispatchingEvent() const

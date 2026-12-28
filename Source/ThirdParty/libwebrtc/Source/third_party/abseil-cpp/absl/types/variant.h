@@ -16,9 +16,9 @@
 // variant.h
 // -----------------------------------------------------------------------------
 //
-// Historical note: Abseil once provided an implementation of `std::variant`
+// Historical note: Abseil once provided an implementation of `absl::variant`
 // as a polyfill for `std::variant` prior to C++17. Now that C++17 is required,
-// `std::variant` is an alias for `std::variant`.
+// `absl::variant` is an alias for `std::variant`.
 
 #ifndef ABSL_TYPES_VARIANT_H_
 #define ABSL_TYPES_VARIANT_H_
@@ -38,7 +38,7 @@ using bad_variant_access ABSL_REFACTOR_INLINE
     = std::bad_variant_access;
 
 template <size_t I, typename... Args>
-constexpr auto get(Args&&... args)
+[[deprecated]] constexpr auto get(Args&&... args)
     -> decltype(std::get<I>(std::forward<Args>(args)...)) {
   return std::get<I>(std::forward<Args>(args)...);
 }

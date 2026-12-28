@@ -30,18 +30,16 @@
 #import "BlockSPI.h"
 #import "Connection.h"
 #import "RemoteObjectInvocation.h"
-#import "UIRemoteObjectRegistry.h"
+#import "RemoteObjectRegistry.h"
 #import "UserData.h"
 #import "WKRemoteObject.h"
 #import "WKRemoteObjectCoder.h"
 #import "WKSharedAPICast.h"
-#import "WebPage.h"
-#import "WebPageProxy.h"
-#import "WebRemoteObjectRegistry.h"
 #import "_WKRemoteObjectInterface.h"
 #import <objc/runtime.h>
 #import <wtf/MainThread.h>
 #import <wtf/ObjCRuntimeExtras.h>
+#import <wtf/cocoa/TypeCastsCocoa.h>
 
 extern "C" const char *_protocol_getMethodTypeEncoding(Protocol *p, SEL sel, BOOL isRequiredMethod, BOOL isInstanceMethod);
 extern "C" id __NSMakeSpecialForwardingCaptureBlock(const char *signature, void (^handler)(NSInvocation *inv)) NS_RETURNS_RETAINED; // FIXME(rdar://162217343): Despite the name, __NSMakeSpecialForwardingCaptureBlock returns +1
@@ -108,24 +106,10 @@ struct PendingReply {
     return remoteObject.autorelease();
 }
 
-- (id)_initWithWebPage:(std::reference_wrapper<WebKit::WebPage>)page
+- (void)_setRemoteObjectRegistry:(Ref<WebKit::RemoteObjectRegistry>&&)remoteObjectRegistry
 {
-    if (!(self = [super init]))
-        return nil;
-
-    _remoteObjectRegistry = WebKit::WebRemoteObjectRegistry::create(self, Ref { page.get() });
-
-    return self;
-}
-
-- (id)_initWithWebPageProxy:(std::reference_wrapper<WebKit::WebPageProxy>)page
-{
-    if (!(self = [super init]))
-        return nil;
-
-    _remoteObjectRegistry = WebKit::UIRemoteObjectRegistry::create(self, Ref { page.get() });
-
-    return self;
+    ASSERT(!_remoteObjectRegistry);
+    _remoteObjectRegistry = WTF::move(remoteObjectRegistry);
 }
 
 - (void)_invalidate
@@ -133,7 +117,7 @@ struct PendingReply {
     _remoteObjectRegistry = nullptr;
 }
 
-static uint64_t NODELETE generateReplyIdentifier()
+NODELETE static uint64_t generateReplyIdentifier()
 {
     static uint64_t identifier;
 
@@ -187,9 +171,9 @@ static uint64_t NODELETE generateReplyIdentifier()
     remoteObjectRegistry->sendInvocation(WebKit::RemoteObjectInvocation(interface.identifier, [encoder rootObjectDictionary], WTF::move(replyInfo)));
 }
 
-- (WebKit::RemoteObjectRegistry&)remoteObjectRegistry
+- (WebKit::RemoteObjectRegistry*)remoteObjectRegistry
 {
-    return *_remoteObjectRegistry;
+    return _remoteObjectRegistry.get();
 }
 
 static NSString *replyBlockSignature(Protocol *protocol, SEL selector, NSUInteger blockIndex)
@@ -229,7 +213,7 @@ static NSString *replyBlockSignature(Protocol *protocol, SEL selector, NSUIntege
 
     RetainPtr decoder = adoptNS([[WKRemoteObjectDecoder alloc] initWithInterface:interface.get() rootObjectDictionary:encodedInvocation.releaseNonNull() replyToSelector:nullptr]);
 
-    RetainPtr<NSInvocation> invocation = [decoder decodeObjectOfClass:[NSInvocation class] forKey:invocationKey];
+    RetainPtr invocation = dynamic_objc_cast<NSInvocation>([decoder decodeObjectOfClass:[NSInvocation class] forKey:invocationKey]);
 
     RetainPtr<NSMethodSignature> methodSignature = invocation.get().methodSignature;
     auto& replyInfo = remoteObjectInvocation.replyInfo();
@@ -248,7 +232,7 @@ static NSString *replyBlockSignature(Protocol *protocol, SEL selector, NSUIntege
             return;
         }
 
-        RetainPtr<NSString> wireBlockSignature = [NSMethodSignature signatureWithObjCTypes:replyInfo->blockSignature.utf8().data()]._typeString;
+        RetainPtr<NSString> wireBlockSignature = [NSMethodSignature signatureWithObjCTypes:makeUTF8CString(replyInfo->blockSignature).legacyCStringPointer()]._typeString;
         RetainPtr<NSString> expectedBlockSignature = replyBlockSignature(retainPtr([interface protocol]).get(), invocation.get().selector, i);
 
         if (!expectedBlockSignature) {
@@ -284,7 +268,7 @@ static NSString *replyBlockSignature(Protocol *protocol, SEL selector, NSUIntege
                 remoteObjectRegistry->sendUnusedReply(m_replyID);
             }
 
-            void NODELETE didCallReplyBlock() { m_didCallReplyBlock = true; }
+            NODELETE void didCallReplyBlock() { m_didCallReplyBlock = true; }
 
         private:
             ReplyBlockCallChecker(_WKRemoteObjectRegistry *registry, uint64_t replyID)
@@ -293,13 +277,13 @@ static NSString *replyBlockSignature(Protocol *protocol, SEL selector, NSUIntege
             {
             }
 
-            RetainPtr<_WKRemoteObjectRegistry> m_remoteObjectRegistry;
+            const RetainPtr<_WKRemoteObjectRegistry> m_remoteObjectRegistry;
             uint64_t m_replyID = 0;
             bool m_didCallReplyBlock = false;
         };
 
         RefPtr<ReplyBlockCallChecker> checker = ReplyBlockCallChecker::create(self, replyID);
-        auto replyBlock = adoptNS(__NSMakeSpecialForwardingCaptureBlock([wireBlockSignature UTF8String], [interface, remoteObjectRegistry, replyID, checker](NSInvocation *invocation) {
+        SUPPRESS_RETAINPTR_CTOR_ADOPT RetainPtr replyBlock = adoptNS(__NSMakeSpecialForwardingCaptureBlock([wireBlockSignature UTF8String], [interface, remoteObjectRegistry, replyID, checker](NSInvocation *invocation) {
             auto encoder = adoptNS([[WKRemoteObjectEncoder alloc] init]);
             [encoder encodeObject:invocation forKey:invocationKey];
 
@@ -332,18 +316,15 @@ static NSString *replyBlockSignature(Protocol *protocol, SEL selector, NSUIntege
     if (!encodedInvocation || encodedInvocation->type() != API::Object::Type::Dictionary)
         return;
 
-    auto it = _pendingReplies.find(replyID);
-    if (it == _pendingReplies.end())
+    auto pendingReply = _pendingReplies.takeOptional(replyID);
+    if (!pendingReply)
         return;
 
-    auto pendingReply = it->value;
-    _pendingReplies.remove(it);
-
-    auto decoder = adoptNS([[WKRemoteObjectDecoder alloc] initWithInterface:pendingReply.interface.get() rootObjectDictionary:Ref { *downcast<API::Dictionary>(encodedInvocation.get()) } replyToSelector:pendingReply.selector]);
+    RetainPtr decoder = adoptNS([[WKRemoteObjectDecoder alloc] initWithInterface:pendingReply->interface.get() rootObjectDictionary:Ref { *downcast<API::Dictionary>(encodedInvocation) } replyToSelector:pendingReply->selector]);
 
     RetainPtr replyInvocation = [decoder decodeObjectOfClass:[NSInvocation class] forKey:invocationKey];
 
-    [replyInvocation setTarget:pendingReply.block.get()];
+    [replyInvocation setTarget:pendingReply->block.get()];
     [replyInvocation invoke];
 }
 

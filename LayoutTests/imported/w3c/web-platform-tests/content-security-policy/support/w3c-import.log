@@ -10,8 +10,6 @@ Do NOT modify or remove this file.
 ------------------------------------------------------------------------
 Properties requiring vendor prefixes:
 None
-Property values requiring vendor prefixes:
-None
 ------------------------------------------------------------------------
 List of files:
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/alert-pass.js
@@ -26,16 +24,20 @@ List of files:
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/fail.png
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/file-prefetch-allowed.html
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/fonts.css
+/LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/img_no_cache.py
+/LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/img_revalidate_subframe.html
+/LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/img_revalidate_subframe.html.headers
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/import-scripts.js
+/LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/incremental-pdf.py
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/inject-image.js
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/inject-image.sub.js
+/LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/linearized.pdf
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/logTest.sub.js
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/manifest.json
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/nonce-should-be-blocked.js
+/LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/pass.js
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/pass.png
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/pass2.png
-/LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/pass3.png
-/LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/pass3.png.headers
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/ping.js
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/post-message.js
 /LayoutTests/imported/w3c/web-platform-tests/content-security-policy/support/postmessage-fail.html

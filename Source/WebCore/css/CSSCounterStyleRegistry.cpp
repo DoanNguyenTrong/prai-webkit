@@ -29,6 +29,7 @@
 #include "CSSPrimitiveValue.h"
 #include "CSSValuePair.h"
 #include "StyleListStyleType.h"
+#include <wtf/Borrow.h>
 #include <wtf/NeverDestroyed.h>
 
 namespace WebCore {
@@ -37,7 +38,7 @@ DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(CSSCounterStyleRegistry);
 
 void CSSCounterStyleRegistry::resolveUserAgentReferences()
 {
-    for (auto& [name, counter] : userAgentCounterStyles()) {
+    for (auto& [name, counter] : borrow(userAgentCounterStyles())) {
         // decimal counter has no fallback or extended references because it is the last resource for both cases.
         if (counter->name() == "decimal"_s)
             continue;
@@ -52,7 +53,7 @@ void CSSCounterStyleRegistry::resolveReferencesIfNeeded()
     if (!m_hasUnresolvedReferences)
         return;
 
-    for (auto& [name, counter] : m_authorCounterStyles) {
+    for (auto& [name, counter] : borrow(m_authorCounterStyles)) {
         if (counter->isFallbackUnresolved())
             resolveFallbackReference(counter, &m_authorCounterStyles);
         if (counter->isExtendsSystem() && counter->isExtendsUnresolved())
@@ -61,13 +62,13 @@ void CSSCounterStyleRegistry::resolveReferencesIfNeeded()
     m_hasUnresolvedReferences = false;
 }
 
-void CSSCounterStyleRegistry::resolveExtendsReference(CSSRegisteredCounterStyle& counterStyle, CounterStyleMap* map)
+void CSSCounterStyleRegistry::resolveExtendsReference(CSSRegisteredCounterStyle& counterStyle, NamedCounterStyleMap* map)
 {
     OrderedHashSet<CSSRegisteredCounterStyle*> countersInChain;
     resolveExtendsReference(counterStyle, countersInChain, map);
 }
 
-void CSSCounterStyleRegistry::resolveExtendsReference(CSSRegisteredCounterStyle& counter, OrderedHashSet<CSSRegisteredCounterStyle*>& countersInChain, CounterStyleMap* map)
+void CSSCounterStyleRegistry::resolveExtendsReference(CSSRegisteredCounterStyle& counter, OrderedHashSet<CSSRegisteredCounterStyle*>& countersInChain, NamedCounterStyleMap* map)
 {
     ASSERT(counter.isExtendsSystem() && counter.isExtendsUnresolved());
     if (!(counter.isExtendsSystem() && counter.isExtendsUnresolved()))
@@ -99,7 +100,7 @@ void CSSCounterStyleRegistry::resolveExtendsReference(CSSRegisteredCounterStyle&
         counter.extendAndResolve(extendedCounter);
 }
 
-void CSSCounterStyleRegistry::resolveFallbackReference(CSSRegisteredCounterStyle& counter, CounterStyleMap* map)
+void CSSCounterStyleRegistry::resolveFallbackReference(CSSRegisteredCounterStyle& counter, NamedCounterStyleMap* map)
 {
     counter.setFallbackReference(counterStyle(counter.fallbackName(), map));
 }
@@ -117,16 +118,15 @@ void CSSCounterStyleRegistry::addUserAgentCounterStyle(const CSSCounterStyleDesc
 
 Ref<CSSRegisteredCounterStyle> CSSCounterStyleRegistry::decimalCounter()
 {
-    auto& userAgentCounters = userAgentCounterStyles();
-    auto iterator = userAgentCounters.find("decimal"_s);
+    RefPtr decimal = userAgentCounterStyles().get("decimal"_s);
 
     // user agent counter style should always be populated with a counter named decimal if counter-style-at-rule is enabled
-    ASSERT(iterator != userAgentCounters.end());
-    return iterator->value.get();
+    ASSERT(decimal);
+    return decimal.releaseNonNull();
 }
 
 // A valid map means that the search begins at the author counter style map, otherwise we skip the search to the UA counter styles.
-Ref<CSSRegisteredCounterStyle> CSSCounterStyleRegistry::counterStyle(const AtomString& name, CounterStyleMap* map)
+Ref<CSSRegisteredCounterStyle> CSSCounterStyleRegistry::counterStyle(const AtomString& name, NamedCounterStyleMap* map)
 {
     if (name.isEmpty())
         return decimalCounter();
@@ -146,13 +146,32 @@ Ref<CSSRegisteredCounterStyle> CSSCounterStyleRegistry::counterStyle(const AtomS
 
 Ref<CSSRegisteredCounterStyle> CSSCounterStyleRegistry::resolvedCounterStyle(const Style::CounterStyle& style)
 {
-    resolveReferencesIfNeeded();
-    return counterStyle(style.identifier.value, &m_authorCounterStyles);
+    return style.switchOn(
+        [&](const Style::CustomIdent& name) -> Ref<CSSRegisteredCounterStyle> {
+            resolveReferencesIfNeeded();
+            return counterStyle(name.value, &m_authorCounterStyles);
+        },
+        [&](const Style::SymbolsFunction& symbolsFunction) -> Ref<CSSRegisteredCounterStyle> {
+            return resolvedCounterStyle(symbolsFunction);
+        }
+    );
 }
 
-CounterStyleMap& CSSCounterStyleRegistry::userAgentCounterStyles()
+Ref<CSSRegisteredCounterStyle> CSSCounterStyleRegistry::resolvedCounterStyle(const Style::SymbolsFunction& symbolsFunction)
 {
-    static NeverDestroyed<CounterStyleMap> counters;
+    for (auto& [cachedSymbolsFunction, cachedCounterStyle] : m_symbolsFunctionCounterStyles) {
+        if (cachedSymbolsFunction == symbolsFunction)
+            return cachedCounterStyle.copyRef();
+    }
+
+    Ref registeredCounterStyle = CSSRegisteredCounterStyle::create(symbolsFunction);
+    m_symbolsFunctionCounterStyles.append({ symbolsFunction, registeredCounterStyle.copyRef() });
+    return registeredCounterStyle;
+}
+
+NamedCounterStyleMap& CSSCounterStyleRegistry::userAgentCounterStyles()
+{
+    static NeverDestroyed<NamedCounterStyleMap> counters;
     return counters;
 }
 
@@ -164,9 +183,10 @@ bool CSSCounterStyleRegistry::operator==(const CSSCounterStyleRegistry& other) c
 
 void CSSCounterStyleRegistry::clearAuthorCounterStyles()
 {
-    if (m_authorCounterStyles.isEmpty())
+    if (m_authorCounterStyles.isEmpty() && m_symbolsFunctionCounterStyles.isEmpty())
         return;
     m_authorCounterStyles.clear();
+    m_symbolsFunctionCounterStyles.clear();
     invalidate();
 }
 

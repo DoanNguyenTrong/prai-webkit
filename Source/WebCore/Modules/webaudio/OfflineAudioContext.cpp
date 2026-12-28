@@ -53,7 +53,7 @@ OfflineAudioContext::OfflineAudioContext(Document& document, const OfflineAudioC
     , m_length(options.length)
 {
     if (!renderTarget())
-        document.addConsoleMessage(MessageSource::JS, MessageLevel::Warning, makeString("Failed to construct internal AudioBuffer with "_s, options.numberOfChannels, " channel(s), a sample rate of "_s, options.sampleRate, " and a length of "_s, options.length, '.'));
+        document.addConsoleMessage(MessageSource::Media, MessageLevel::Warning, makeString("Failed to construct internal AudioBuffer with "_s, options.numberOfChannels, " channel(s), a sample rate of "_s, options.sampleRate, " and a length of "_s, options.length, '.'));
     else if (noiseInjectionPolicies().contains(NoiseInjectionPolicy::Minimal))
         renderTarget()->increaseNoiseInjectionMultiplier();
 }
@@ -98,9 +98,16 @@ void OfflineAudioContext::increaseNoiseMultiplierIfNeeded()
     if (!target)
         return;
 
+    // The graph may contain feedback cycles (which are legal in Web Audio as long as a
+    // DelayNode breaks the loop), and non-tree topologies may reach the same node via
+    // multiple paths. Track visited nodes so we neither loop forever nor double-count a
+    // node's noise multiplier.
+    HashSet<CheckedPtr<AudioNode>> visited;
     Vector<AudioConnectionRef<AudioNode>, 1> remainingNodes;
-    for (auto& node : referencedSourceNodes())
-        remainingNodes.append(node.copyRef());
+    for (auto& node : referencedSourceNodes()) {
+        if (visited.add(node.ptr()).isNewEntry)
+            remainingNodes.append(node.copyRef());
+    }
 
     while (!remainingNodes.isEmpty()) {
         auto node = remainingNodes.takeLast();
@@ -111,7 +118,8 @@ void OfflineAudioContext::increaseNoiseMultiplierIfNeeded()
                 continue;
 
             output->forEachInputNode([&](auto& inputNode) {
-                remainingNodes.append(inputNode);
+                if (visited.add(&inputNode).isNewEntry)
+                    remainingNodes.append(inputNode);
             });
         }
     }
@@ -128,8 +136,9 @@ void OfflineAudioContext::uninitialize()
         promise->reject(Exception { ExceptionCode::InvalidStateError, "Context is going away"_s });
 }
 
-void OfflineAudioContext::startRendering(Ref<DeferredPromise>&& promise)
+void OfflineAudioContext::startRendering(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (isStopped()) {
         promise->reject(Exception { ExceptionCode::InvalidStateError, "Context is stopped"_s });
         return;
@@ -159,8 +168,9 @@ void OfflineAudioContext::startRendering(Ref<DeferredPromise>&& promise)
     });
 }
 
-void OfflineAudioContext::suspendRendering(double suspendTime, Ref<DeferredPromise>&& promise)
+void OfflineAudioContext::suspendRendering(double suspendTime, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    const Ref promise = WTF::move(promiseMoveIn);
     if (isStopped()) {
         promise->reject(Exception { ExceptionCode::InvalidStateError, "Context is stopped"_s });
         return;
@@ -185,15 +195,15 @@ void OfflineAudioContext::suspendRendering(double suspendTime, Ref<DeferredPromi
     }
 
     Locker locker { graphLock() };
-    auto addResult = m_suspendRequests.add(frame, promise);
-    if (!addResult.isNewEntry) {
+    if (!m_suspendRequests.add(frame, promise).isNewEntry) {
         promise->reject(Exception { ExceptionCode::InvalidStateError, "There is already a pending suspend request at this frame"_s });
         return;
     }
 }
 
-void OfflineAudioContext::resumeRendering(Ref<DeferredPromise>&& promise)
+void OfflineAudioContext::resumeRendering(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (!m_didStartRendering) {
         promise->reject(Exception { ExceptionCode::InvalidStateError, "Cannot resume an offline audio context that has not started"_s });
         return;

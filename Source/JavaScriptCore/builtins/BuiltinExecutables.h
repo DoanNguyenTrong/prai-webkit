@@ -35,6 +35,7 @@
 
 namespace JSC {
 
+class FunctionExecutable;
 class UnlinkedFunctionExecutable;
 class Identifier;
 class VM;
@@ -42,9 +43,26 @@ class VM;
 #define BUILTIN_NAME_ONLY(name, functionName, overriddenName, length) name,
 enum class BuiltinCodeIndex {
     JSC_FOREACH_BUILTIN_CODE(BUILTIN_NAME_ONLY)
-    NumberOfBuiltinCodes
 };
 #undef BUILTIN_NAME_ONLY
+
+#define COUNT_BUILTIN_CODE(name, functionName, overriddenName, length) + 1
+static constexpr unsigned numberOfBuiltinCodes = 0 JSC_FOREACH_BUILTIN_CODE(COUNT_BUILTIN_CODE);
+#undef COUNT_BUILTIN_CODE
+
+// Every field is a function of the source characters alone, which is what lets the builtins generator
+// compute these at build time.
+struct BuiltinSourceMetadata {
+    unsigned sourceLength { 0 };
+    unsigned parametersStart { 0 };
+    unsigned parameterCount { 0 };
+    int closeBraceOffsetFromEnd { 0 };
+    bool isAsyncFunction { false };
+    bool isInStrictContext { false };
+};
+
+// Emitted by the builtins generator, indexed by BuiltinCodeIndex.
+extern constinit const BuiltinSourceMetadata s_JSCBuiltinSourceMetadata[numberOfBuiltinCodes];
 
 class BuiltinExecutables {
     WTF_MAKE_TZONE_ALLOCATED(BuiltinExecutables);
@@ -59,21 +77,25 @@ SourceCode name##Source();
 #undef EXPOSE_BUILTIN_EXECUTABLES
 
     static SourceCode defaultConstructorSourceCode(ConstructorKind);
-    UnlinkedFunctionExecutable* createDefaultConstructor(ConstructorKind, const Identifier& name, NeedsClassFieldInitializer, PrivateBrandRequirement);
+    UnlinkedFunctionExecutable* createDefaultConstructor(ConstructorKind, UniquedStringImpl* name, NeedsClassFieldInitializer, PrivateBrandRequirement);
 
-    static UnlinkedFunctionExecutable* createExecutable(VM&, const SourceCode&, const Identifier&, ImplementationVisibility, ConstructorKind, ConstructAbility, InlineAttribute, NeedsClassFieldInitializer, PrivateBrandRequirement = PrivateBrandRequirement::None);
+    static UnlinkedFunctionExecutable* createExecutable(VM&, const SourceCode&, UniquedStringImpl* name, ImplementationVisibility, ConstructorKind, ConstructAbility, InlineAttribute, NeedsClassFieldInitializer, PrivateBrandRequirement = PrivateBrandRequirement::None);
+
+    bool isGeneratorNextBuiltin(const FunctionExecutable*) const;
 
     DECLARE_VISIT_AGGREGATE;
 
-    void NODELETE clear();
+    NODELETE void clear();
 
 private:
     VM& m_vm;
 
-    UnlinkedFunctionExecutable* createBuiltinExecutable(const SourceCode&, const Identifier&, ImplementationVisibility, ConstructorKind, ConstructAbility, InlineAttribute);
+    static UnlinkedFunctionExecutable* createExecutable(VM&, const SourceCode&, const BuiltinSourceMetadata&, UniquedStringImpl* name, ImplementationVisibility, ConstructorKind, ConstructAbility, InlineAttribute, NeedsClassFieldInitializer, PrivateBrandRequirement);
+
+    UnlinkedFunctionExecutable* createBuiltinExecutable(const SourceCode&, const BuiltinSourceMetadata&, const Identifier&, ImplementationVisibility, ConstructorKind, ConstructAbility, InlineAttribute);
 
     const Ref<StringSourceProvider> m_combinedSourceProvider;
-    UnlinkedFunctionExecutable* m_unlinkedExecutables[static_cast<unsigned>(BuiltinCodeIndex::NumberOfBuiltinCodes)] { };
+    UnlinkedFunctionExecutable* m_unlinkedExecutables[numberOfBuiltinCodes] { };
 };
 
 }

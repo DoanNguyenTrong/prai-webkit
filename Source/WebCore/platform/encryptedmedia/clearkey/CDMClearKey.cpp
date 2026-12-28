@@ -29,6 +29,8 @@
 #include "config.h"
 #include "CDMClearKey.h"
 
+#include <wtf/text/TextStream.h>
+
 #if ENABLE(ENCRYPTED_MEDIA)
 
 #include "CDMKeySystemConfiguration.h"
@@ -228,7 +230,7 @@ static CDMKeyID extractKeyidsFromCencInitData(const SharedBuffer& initData)
     }
 
     object->setArray("kids"_s, WTF::move(keyIdsArray));
-    return SharedBuffer::create(object->toJSONString().utf8().span());
+    return SharedBuffer::create(utf8Bytes(object->toJSONString()));
 }
 
 static CDMKeyID extractKeyIdFromWebMInitData(const SharedBuffer& initData)
@@ -249,7 +251,7 @@ static CDMKeyID extractKeyIdFromWebMInitData(const SharedBuffer& initData)
     keyIdsArray->pushString(base64URLEncodeToString(initData.span()));
 
     object->setArray("kids"_s, WTF::move(keyIdsArray));
-    return SharedBuffer::create(object->toJSONString().utf8().span());
+    return SharedBuffer::create(utf8Bytes(object->toJSONString()));
 }
 
 CDMFactoryClearKey& CDMFactoryClearKey::singleton()
@@ -286,7 +288,7 @@ Vector<String> CDMPrivateClearKey::supportedInitDataTypes() const
     };
 }
 
-static bool NODELETE containsPersistentLicenseType(const Vector<CDMSessionType>& types)
+NODELETE static bool containsPersistentLicenseType(const Vector<CDMSessionType>& types)
 {
     return std::ranges::find(types, CDMSessionType::PersistentLicense) != types.end();
 }
@@ -448,8 +450,9 @@ RefPtr<CDMInstanceSession> CDMInstanceClearKey::createSession()
     return adoptRef(new CDMInstanceSessionClearKey(*this));
 }
 
-void CDMInstanceSessionClearKey::requestLicense(LicenseType, KeyGroupingStrategy, const String& initDataType, Ref<SharedBuffer>&& initData, LicenseCallback&& callback)
+void CDMInstanceSessionClearKey::requestLicense(LicenseType, KeyGroupingStrategy, const String& initDataType, Ref<SharedBuffer>&& initDataMoveIn, LicenseCallback&& callback)
 {
+    Ref initData = WTF::move(initDataMoveIn);
     if (RefPtr parentInstance = this->parentInstance())
         m_sessionID = String::number(parentInstance->getNextSessionIdValue());
     else
@@ -467,8 +470,9 @@ void CDMInstanceSessionClearKey::requestLicense(LicenseType, KeyGroupingStrategy
         });
 }
 
-void CDMInstanceSessionClearKey::updateLicense(const String& sessionId, LicenseType, Ref<SharedBuffer>&& response, LicenseUpdateCallback&& callback)
+void CDMInstanceSessionClearKey::updateLicense(const String& sessionId, LicenseType, Ref<SharedBuffer>&& responseMoveIn, LicenseUpdateCallback&& callback)
 {
+    const Ref response = WTF::move(responseMoveIn);
 #if LOG_DISABLED
     // We only use the sesion ID for debug logging. The verbose preprocessor checks are because
     // the Mac port has -Werror -Wunused-parameter.
@@ -487,29 +491,29 @@ void CDMInstanceSessionClearKey::updateLicense(const String& sessionId, LicenseT
 
     RefPtr<JSON::Object> root = CDMUtilities::parseJSONObject(response);
     if (!root) {
-        LOG(EME, "EME - ClearKey - session %s update payload was not valid JSON", sessionId.utf8().data());
+        LOG_WITH_STREAM(EME, stream << "EME - ClearKey - session "_s << sessionId << " update payload was not valid JSON"_s);
         dispatchCallback(false, std::nullopt, SuccessValue::Failed);
         return;
     }
 
     RefPtr parentInstance = this->parentInstance();
     if (!parentInstance) {
-        LOG(EME, "EME - ClearKey - session %s is in an invalid state", sessionId.utf8().data());
+        LOG_WITH_STREAM(EME, stream << "EME - ClearKey - session "_s << sessionId << " is in an invalid state"_s);
         dispatchCallback(false, std::nullopt, SuccessValue::Failed);
         return;
     }
 
 
-    LOG(EME, "EME - ClearKey - updating license for session %s which currently contains %u keys", sessionId.utf8().data(), m_keyStore.numKeys());
+    LOG_WITH_STREAM(EME, stream << "EME - ClearKey - updating license for session "_s << sessionId << " which currently contains "_s << m_keyStore.numKeys() << " keys"_s);
 
     if (auto decodedKeys = parseLicenseFormat(*root)) {
         bool keysChanged = m_keyStore.addKeys(WTF::move(*decodedKeys));
 
-        LOG(EME, "EME - ClearKey - session %s has %u keys after update()", sessionId.utf8().data(), m_keyStore.numKeys());
+        LOG_WITH_STREAM(EME, stream << "EME - ClearKey - session "_s << sessionId << " has "_s << m_keyStore.numKeys() << " keys after update()"_s);
 
         std::optional<KeyStatusVector> changedKeys;
         if (keysChanged) {
-            LOG(EME, "EME - ClearKey - session %s has changed keys", sessionId.utf8().data());
+            LOG_WITH_STREAM(EME, stream << "EME - ClearKey - session "_s << sessionId << " has changed keys"_s);
             parentInstance->mergeKeysFrom(m_keyStore);
             changedKeys = m_keyStore.convertToJSKeyStatusVector();
         }
@@ -519,14 +523,14 @@ void CDMInstanceSessionClearKey::updateLicense(const String& sessionId, LicenseT
     }
 
     if (parseLicenseReleaseAcknowledgementFormat(*root)) {
-        LOG(EME, "EME - ClearKey - session %s release acknowledged, clearing all known keys", sessionId.utf8().data());
+        LOG_WITH_STREAM(EME, stream << "EME - ClearKey - session "_s << sessionId << " release acknowledged, clearing all known keys"_s);
         parentInstance->unrefAllKeysFrom(m_keyStore);
         m_keyStore.clear();
         dispatchCallback(true, std::nullopt, SuccessValue::Succeeded);
         return;
     }
 
-    LOG(EME, "EME - ClearKey - session %s update payload was an unrecognized format", sessionId.utf8().data());
+    LOG_WITH_STREAM(EME, stream << "EME - ClearKey - session "_s << sessionId << " update payload was an unrecognized format"_s);
     dispatchCallback(false, std::nullopt, SuccessValue::Failed);
 }
 
@@ -587,7 +591,7 @@ void CDMInstanceSessionClearKey::removeSessionData(const String& sessionId, Lice
 
         // Copy the JSON data into a SharedBuffer object.
         String messageString = rootObject->toJSONString();
-        message = SharedBuffer::create(messageString.utf8().span());
+        message = SharedBuffer::create(utf8Bytes(messageString));
     }
 
     m_keyStore.clear();

@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <meta name="color-scheme" content="light" />
+        <script src="../../../resources/ui-helper.js"></script>
+    </head>
+    <body>
+        <input type="number">
+    </body>
+    <script>
+        if (window.testRunner) {
+            window.testRunner.waitUntilDone();
+            window.testRunner.dontForceRepaint();
+        }
+
+        addEventListener("load", async () => {
+            if (!window.testRunner || !window.internals)
+                return;
+
+            await UIHelper.ensurePresentationUpdate();
+
+            testRunner.setWindowIsKey(false);
+            await UIHelper.waitForCondition(() => !internals.isPageActive());
+            await UIHelper.ensurePresentationUpdate();
+
+            testRunner.notifyDone();
+        });
+    </script>
+</html>

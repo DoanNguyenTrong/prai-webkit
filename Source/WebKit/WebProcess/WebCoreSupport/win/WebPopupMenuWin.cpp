@@ -30,6 +30,7 @@
 #include "WebPage.h"
 #include <WebCore/FontCascadeInlines.h>
 #include <WebCore/FontSelector.h>
+#include <WebCore/GlyphPainter.h>
 #include <WebCore/PlatformRenderTheme.h>
 #include <WebCore/PopupMenuClient.h>
 #include <WebCore/ScrollbarTheme.h>
@@ -78,7 +79,7 @@ void WebPopupMenu::setUpPlatformData(const WebCore::IntRect& pageCoordinates, Pl
     // FIXME: popupWidth should probably take into account monitor constraints as is done with WebPopupMenuProxyWin::calculatePositionAndSize.
     popupWidth += std::max(0, data.m_clientPaddingRight - data.m_clientInsetRight) + std::max(0, data.m_clientPaddingLeft - data.m_clientInsetLeft);
     data.m_popupWidth = popupWidth;
-    popupWidth += ScrollbarTheme::theme().scrollbarThickness(ScrollbarWidth::Thin);
+    popupWidth += ScrollbarTheme::theme().scrollbarThickness(ScrollbarTheme::theme().scrollbarStyle(), ScrollbarWidth::Thin);
     popupWidth = std::max(pageCoordinates.width() - m_popupClient->clientInsetLeft() - m_popupClient->clientInsetRight(), popupWidth);
 
     // The backing stores should be drawn at least as wide as the control on the page to match the width of the popup window we'll create.
@@ -125,7 +126,7 @@ void WebPopupMenu::setUpPlatformData(const WebCore::IntRect& pageCoordinates, Pl
 
         String itemText = m_popupClient->itemText(index);
 
-        TextRun textRun(itemText, 0, 0, ExpansionBehavior::allowRightOnly(), itemStyle.textDirection(), itemStyle.hasTextDirectionOverride());
+        TextRun textRun { itemText, { .direction = itemStyle.textDirection(), .directionalOverride = itemStyle.hasTextDirectionOverride() } };
 
         notSelectedBackingStoreContext->setFillColor(optionTextColor);
         selectedBackingStoreContext->setFillColor(activeOptionTextColor);
@@ -150,8 +151,8 @@ void WebPopupMenu::setUpPlatformData(const WebCore::IntRect& pageCoordinates, Pl
             float textY = itemRect.y() + itemFontCascade.metricsOfPrimaryFont().intAscent() + (itemRect.height() - itemFontCascade.metricsOfPrimaryFont().intHeight()) / 2;
 
             FloatPoint textPoint = { textX, textY };
-            notSelectedBackingStoreContext->drawBidiText(itemFontCascade, textRun, textPoint);
-            selectedBackingStoreContext->drawBidiText(itemFontCascade, textRun, textPoint);
+            GlyphPainter::drawBidiText(*notSelectedBackingStoreContext, itemFontCascade, textRun, textPoint);
+            GlyphPainter::drawBidiText(*selectedBackingStoreContext, itemFontCascade, textRun, textPoint);
         }
     }
 }

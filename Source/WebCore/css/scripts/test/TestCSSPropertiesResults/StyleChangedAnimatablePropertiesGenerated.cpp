@@ -3,6 +3,7 @@
 #include "config.h"
 #include "StyleChangedAnimatablePropertiesGenerated.h"
 
+#include "Settings.h"
 #include "StyleChangedAnimatablePropertiesCustom.h"
 
 namespace WebCore {
@@ -10,77 +11,95 @@ namespace Style {
 
 class ChangedAnimatablePropertiesFunctions final {
 public:
-    static void collect_coordinateValueList_aggregates(const auto&, const auto&, CSSPropertiesBitSet& changingProperties)
+    static void collect_coordinateValueList_aggregates(const auto&, const auto&, CSSPropertiesBitSet& changingProperties, const Settings& settings)
     {
-        changingProperties.m_properties.set(CSSPropertyBackgroundCoordinatedValueListPropertyTestDiscrete);
-        changingProperties.m_properties.set(CSSPropertyBackgroundCoordinatedValueListPropertyTestTwo);
+        changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::BackgroundCoordinatedValueListPropertyTestDiscrete));
+        if (settings.cssSettingsCoordinatedValueListEnabled())
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::BackgroundCoordinatedValueListPropertyTestSettingsFlag));
+        changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::BackgroundCoordinatedValueListPropertyTestTwo));
     }
 
-    static void collect_coordinateValueList(const auto& a, const auto& b, CSSPropertiesBitSet& changingProperties)
+    static void collect_coordinateValueList(const auto& a, const auto& b, CSSPropertiesBitSet& changingProperties, const Settings& settings)
     {
         if (a.aggregates != b.aggregates)
-            collect_coordinateValueList_aggregates(a.aggregates, b.aggregates, changingProperties);
+            collect_coordinateValueList_aggregates(a.aggregates, b.aggregates, changingProperties, settings);
     }
 
-    static void collect_level1_level2(const auto& a, const auto& b, CSSPropertiesBitSet& changingProperties)
+    static void collect_level1_level2(const auto& a, const auto& b, CSSPropertiesBitSet& changingProperties, const Settings&)
     {
         if (a.testRenderStyleHasExplicitlySetPolicyAllAuthorOrigin != b.testRenderStyleHasExplicitlySetPolicyAllAuthorOrigin)
-            changingProperties.m_properties.set(CSSPropertyTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin));
         if (a.testRenderStyleHasExplicitlySetPolicyAllBorderRadius != b.testRenderStyleHasExplicitlySetPolicyAllBorderRadius)
-            changingProperties.m_properties.set(CSSPropertyTestRenderStyleHasExplicitlySetPolicyAllBorderRadius);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleHasExplicitlySetPolicyAllBorderRadius));
         if (a.testRenderStyleHasExplicitlySetPolicyValueOnly != b.testRenderStyleHasExplicitlySetPolicyValueOnly)
-            changingProperties.m_properties.set(CSSPropertyTestRenderStyleHasExplicitlySetPolicyValueOnly);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleHasExplicitlySetPolicyValueOnly));
         if (a.testRenderStyleStorageTwoLevelEnum != b.testRenderStyleStorageTwoLevelEnum)
-            changingProperties.m_properties.set(CSSPropertyTestRenderStyleStorageTwoLevelEnum);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleStorageTwoLevelEnum));
         if (a.testRenderStyleStorageTwoLevelRaw != b.testRenderStyleStorageTwoLevelRaw)
-            changingProperties.m_properties.set(CSSPropertyTestRenderStyleStorageTwoLevelRaw);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleStorageTwoLevelRaw));
         if (a.testRenderStyleStorageTwoLevelReference != b.testRenderStyleStorageTwoLevelReference)
-            changingProperties.m_properties.set(CSSPropertyTestRenderStyleStorageTwoLevelReference);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleStorageTwoLevelReference));
         if (a.testRenderStyleStorageTwoLevelValue != b.testRenderStyleStorageTwoLevelValue)
-            changingProperties.m_properties.set(CSSPropertyTestRenderStyleStorageTwoLevelValue);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleStorageTwoLevelValue));
 
         if (a.visitedLinkTestColorPropertyWithVisitedLinkSupport != b.visitedLinkTestColorPropertyWithVisitedLinkSupport)
-            changingProperties.m_properties.set(CSSPropertyTestColorPropertyWithVisitedLinkSupport);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestColorPropertyWithVisitedLinkSupport));
     }
 
-    static void collect_level1(const auto& a, const auto& b, CSSPropertiesBitSet& changingProperties)
+    static void collect_level1(const auto& a, const auto& b, CSSPropertiesBitSet& changingProperties, const Settings& settings)
     {
         if (a.level2.ptr() != b.level2.ptr())
-            collect_level1_level2(*a.level2, *b.level2, changingProperties);
+            collect_level1_level2(protect(*a.level2).get(), protect(*b.level2).get(), changingProperties, settings);
 
+        if (a.testCodegenGroupVariantFirst != b.testCodegenGroupVariantFirst)
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestCodegenGroupVariantFirst));
+        if (a.testCodegenGroupVariantSecond != b.testCodegenGroupVariantSecond)
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestCodegenGroupVariantSecond));
+        if (a.testCodegenSubgroupVariantFirst != b.testCodegenSubgroupVariantFirst)
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestCodegenSubgroupVariantFirst));
+        if (a.testCodegenSubgroupVariantSecond != b.testCodegenSubgroupVariantSecond)
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestCodegenSubgroupVariantSecond));
         if (a.testColor != b.testColor)
-            changingProperties.m_properties.set(CSSPropertyTestColor);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestColor));
         if (a.testColorAllowsTypesAbsolute != b.testColorAllowsTypesAbsolute)
-            changingProperties.m_properties.set(CSSPropertyTestColorAllowsTypesAbsolute);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestColorAllowsTypesAbsolute));
         if (a.testColorPropertyWithVisitedLinkSupport != b.testColorPropertyWithVisitedLinkSupport)
-            changingProperties.m_properties.set(CSSPropertyTestColorPropertyWithVisitedLinkSupport);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestColorPropertyWithVisitedLinkSupport));
+        if (a.testFontProperty != b.testFontProperty)
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestFontProperty));
+        if (a.testFontPropertyGetterNodeleteFalse != b.testFontPropertyGetterNodeleteFalse)
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestFontPropertyGetterNodeleteFalse));
         if (a.testLogicalPropertyGroupPhysicalHorizontal != b.testLogicalPropertyGroupPhysicalHorizontal)
-            changingProperties.m_properties.set(CSSPropertyTestLogicalPropertyGroupPhysicalHorizontal);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestLogicalPropertyGroupPhysicalHorizontal));
         if (a.testLogicalPropertyGroupPhysicalVertical != b.testLogicalPropertyGroupPhysicalVertical)
-            changingProperties.m_properties.set(CSSPropertyTestLogicalPropertyGroupPhysicalVertical);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestLogicalPropertyGroupPhysicalVertical));
+        if (a.testRenderStyleGetterNodeleteFalse != b.testRenderStyleGetterNodeleteFalse)
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleGetterNodeleteFalse));
         if (a.testRenderStyleStorageOneLevelEnum != b.testRenderStyleStorageOneLevelEnum)
-            changingProperties.m_properties.set(CSSPropertyTestRenderStyleStorageOneLevelEnum);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleStorageOneLevelEnum));
         if (a.testRenderStyleStorageOneLevelRaw != b.testRenderStyleStorageOneLevelRaw)
-            changingProperties.m_properties.set(CSSPropertyTestRenderStyleStorageOneLevelRaw);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleStorageOneLevelRaw));
         if (a.testRenderStyleStorageOneLevelReference != b.testRenderStyleStorageOneLevelReference)
-            changingProperties.m_properties.set(CSSPropertyTestRenderStyleStorageOneLevelReference);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleStorageOneLevelReference));
+        if (settings.cssSettingsRenderStyleStorageEnabled() && a.testRenderStyleStorageOneLevelSettingsFlag != b.testRenderStyleStorageOneLevelSettingsFlag)
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleStorageOneLevelSettingsFlag));
         if (a.testRenderStyleStorageOneLevelValue != b.testRenderStyleStorageOneLevelValue)
-            changingProperties.m_properties.set(CSSPropertyTestRenderStyleStorageOneLevelValue);
+            changingProperties.m_properties.set(std::to_underlying(CSSPropertyID::TestRenderStyleStorageOneLevelValue));
     }
 
-    static void collect(const auto& a, const auto& b, CSSPropertiesBitSet& changingProperties)
+    static void collect(const auto& a, const auto& b, CSSPropertiesBitSet& changingProperties, const Settings& settings)
     {
         if (a.coordinateValueList.ptr() != b.coordinateValueList.ptr())
-            collect_coordinateValueList(*a.coordinateValueList, *b.coordinateValueList, changingProperties);
+            collect_coordinateValueList(protect(*a.coordinateValueList).get(), protect(*b.coordinateValueList).get(), changingProperties, settings);
         if (a.level1.ptr() != b.level1.ptr())
-            collect_level1(*a.level1, *b.level1, changingProperties);
+            collect_level1(protect(*a.level1).get(), protect(*b.level1).get(), changingProperties, settings);
     }
 
 };
 
-void ChangedAnimatablePropertiesGenerated::conservativelyCollectChangedAnimatableProperties(const ComputedStyle& a, const ComputedStyle& b, CSSPropertiesBitSet& changingProperties)
+void ChangedAnimatablePropertiesGenerated::conservativelyCollectChangedAnimatableProperties(const ComputedStyle& a, const ComputedStyle& b, CSSPropertiesBitSet& changingProperties, const Settings& settings)
 {
-    ChangedAnimatablePropertiesFunctions::collect(a, b, changingProperties);
+    ChangedAnimatablePropertiesFunctions::collect(a, b, changingProperties, settings);
 }
 
 } // namespace WebCore

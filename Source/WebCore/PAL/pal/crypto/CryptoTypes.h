@@ -27,12 +27,12 @@
 
 #include <cstdint>
 #include <span>
-#include <wtf/BorrowedBytes.h>
+#include <wtf/EscapableByteSpan.h>
 #include <wtf/Vector.h>
 
 namespace PAL::Crypto {
 
-using VectorUInt8 = WTF::VectorUInt8;
+using VectorUInt8 = Vector<uint8_t>;
 
 using SpanConstUInt8 = std::span<const uint8_t>;
 

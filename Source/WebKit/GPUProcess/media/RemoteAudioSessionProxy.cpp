@@ -36,9 +36,10 @@
 #include "RemoteAudioSessionProxyMessages.h"
 #include <WebCore/AudioSession.h>
 #include <WebCore/AVAudioSessionCaptureDeviceManager.h>
+#include <wtf/RunLoop.h>
 #include <wtf/TZoneMalloc.h>
 
-#define MESSAGE_CHECK(assertion) MESSAGE_CHECK_BASE(assertion, protect(connection()).ptr())
+#define MESSAGE_CHECK(assertion) MESSAGE_CHECK_BASE(assertion, connection().ptr())
 
 namespace WebKit {
 
@@ -58,7 +59,7 @@ RefPtr<GPUConnectionToWebProcess> RemoteAudioSessionProxy::gpuConnectionToWebPro
     return m_gpuConnection.get();
 }
 
-IPC::Connection& RemoteAudioSessionProxy::connection() const
+Ref<IPC::Connection> RemoteAudioSessionProxy::connection() const
 {
     return m_gpuConnection.get()->connection();
 }
@@ -70,7 +71,7 @@ WebCore::ProcessIdentifier RemoteAudioSessionProxy::processIdentifier()
 
 RemoteAudioSessionConfiguration RemoteAudioSessionProxy::configuration()
 {
-    Ref session = protect(audioSessionManager())->session();
+    Ref session = audioSessionManager()->session();
     return {
         session->routingContextUID(),
         session->sampleRate(),
@@ -83,6 +84,7 @@ RemoteAudioSessionConfiguration RemoteAudioSessionProxy::configuration()
         m_sceneIdentifier,
         m_soundStageSize,
         session->categoryOverride(),
+        m_active,
     };
 }
 
@@ -95,88 +97,106 @@ void RemoteAudioSessionProxy::setCategory(AudioSession::CategoryType category, A
     m_mode = mode;
     m_routeSharingPolicy = policy;
     m_isPlayingToBluetoothOverrideChanged = false;
-    protect(audioSessionManager())->updateCategory();
+    audioSessionManager()->updateCategory();
 }
 
 void RemoteAudioSessionProxy::setPreferredBufferSize(uint64_t size)
 {
     m_preferredBufferSize = size;
-    protect(audioSessionManager())->updatePreferredBufferSizeForProcess();
+    audioSessionManager()->updatePreferredBufferSizeForProcess();
 }
 
 void RemoteAudioSessionProxy::tryToSetActive(bool active, SetActiveCompletion&& completion)
 {
     Ref manager = audioSessionManager();
-    auto success = manager->tryToSetActiveForProcess(*this, active);
-    bool hasActiveChanged = success && m_active != active;
-    if (success) {
-        m_active = active;
-        if (m_active)
-            m_isInterrupted = false;
-
+    manager->tryToSetActiveForProcess(*this, active)->whenSettled(
+        RunLoop::mainSingleton(),
+        [this, protectedThis = Ref { *this }, manager = WTF::move(manager), active, completion = WTF::move(completion)](auto&& result) mutable {
+            bool success = result.has_value();
+            bool hasActiveChanged = success && m_active != active;
+            if (success) {
+                m_active = active;
+                if (m_active)
+                    m_isInterrupted = false;
 #if ENABLE(MEDIA_STREAM) && PLATFORM(IOS_FAMILY)
-        if (m_active)
-            AVAudioSessionCaptureDeviceManager::singleton().setPreferredSpeakerID(m_speakerID);
+                if (m_active)
+                    AVAudioSessionCaptureDeviceManager::singleton().setPreferredSpeakerID(m_speakerID);
 #endif
-    }
+            }
+            completion(success);
+            if (hasActiveChanged && m_gpuConnection.get())
+                configurationChanged();
+            manager->updatePresentingProcesses();
+            manager->updateSpatialExperience();
+        });
+}
 
-    completion(success);
-
-    if (hasActiveChanged)
-        configurationChanged();
-
-    manager->updatePresentingProcesses();
-    manager->updateSpatialExperience();
+void RemoteAudioSessionProxy::tryToSetActiveSync(bool active, SetActiveCompletion&& completion)
+{
+    tryToSetActive(active, WTF::move(completion));
 }
 
 void RemoteAudioSessionProxy::setIsPlayingToBluetoothOverride(std::optional<bool>&& value)
 {
     m_isPlayingToBluetoothOverrideChanged = true;
-    protect(protect(audioSessionManager())->session())->setIsPlayingToBluetoothOverride(WTF::move(value));
+    protect(audioSessionManager()->session())->setIsPlayingToBluetoothOverride(WTF::move(value));
 }
 
 void RemoteAudioSessionProxy::configurationChanged()
 {
-    protect(connection())->send(Messages::RemoteAudioSession::ConfigurationChanged(configuration()), { });
+    connection()->send(Messages::RemoteAudioSession::ConfigurationChanged(configuration()), { });
 }
 
 void RemoteAudioSessionProxy::beginInterruption()
 {
     m_isInterrupted = true;
-    protect(connection())->send(Messages::RemoteAudioSession::BeginInterruptionRemote(), { });
+    connection()->send(Messages::RemoteAudioSession::BeginInterruptionRemote(), { });
 }
 
 void RemoteAudioSessionProxy::endInterruption(AudioSession::MayResume mayResume)
 {
     m_isInterrupted = false;
-    protect(connection())->send(Messages::RemoteAudioSession::EndInterruptionRemote(mayResume), { });
+    connection()->send(Messages::RemoteAudioSession::EndInterruptionRemote(mayResume), { });
 }
 
 void RemoteAudioSessionProxy::beginInterruptionRemote()
 {
-    protect(audioSessionManager())->beginInterruptionRemote();
+    audioSessionManager()->beginInterruptionRemote();
 }
 
 void RemoteAudioSessionProxy::endInterruptionRemote(AudioSession::MayResume mayResume)
 {
-    protect(audioSessionManager())->endInterruptionRemote(mayResume);
+    audioSessionManager()->endInterruptionRemote(mayResume);
 }
 
 void RemoteAudioSessionProxy::setSceneIdentifier(const String& sceneIdentifier)
 {
     m_sceneIdentifier = sceneIdentifier;
-    protect(audioSessionManager())->updateSpatialExperience();
+    audioSessionManager()->updateSpatialExperience();
 }
 
 void RemoteAudioSessionProxy::setSoundStageSize(AudioSession::SoundStageSize size)
 {
     m_soundStageSize = size;
-    protect(audioSessionManager())->updateSpatialExperience();
+    audioSessionManager()->updateSpatialExperience();
 }
 
-RemoteAudioSessionProxyManager& RemoteAudioSessionProxy::audioSessionManager()
+Ref<RemoteAudioSessionProxyManager> RemoteAudioSessionProxy::audioSessionManager()
 {
     return m_gpuConnection.get()->gpuProcess().audioSessionManager();
+}
+
+void RemoteAudioSessionProxy::systemCategoryForTesting(CompletionHandler<void(WebCore::AudioSessionCategory)>&& completionHandler)
+{
+    // The category the GPU process applied to the real session, after reconciling what every web
+    // process reported. Each process's own AudioSession only knows the value it asked for.
+    completionHandler(AudioSession::singleton().category());
+}
+
+void RemoteAudioSessionProxy::systemActivationCountForTesting(CompletionHandler<void(uint64_t)>&& completionHandler)
+{
+    // How many times the GPU process made the real session active..
+    completionHandler(AudioSession::singleton().activationCountForTesting());
 }
 
 void RemoteAudioSessionProxy::triggerBeginInterruptionForTesting()

@@ -24,13 +24,12 @@
 
 #pragma once
 
-#include <WebCore/StyleCustomIdent.h>
+#include <WebCore/ScopedName.h>
 #include <WebCore/StyleScrollFunction.h>
 #include <WebCore/StyleValueTypes.h>
 #include <WebCore/StyleViewFunction.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 // <single-animation-timeline> = auto | none | <custom-ident> | <scroll()> | <view()>
 // https://www.w3.org/TR/css-animations-2/#typedef-single-animation-timeline
@@ -45,8 +44,8 @@ struct SingleAnimationTimeline {
     {
     }
 
-    SingleAnimationTimeline(CustomIdent&& identifier)
-        : m_value { identifier }
+    SingleAnimationTimeline(ScopedName&& name)
+        : m_value { name }
     {
     }
 
@@ -62,14 +61,14 @@ struct SingleAnimationTimeline {
 
     bool isAuto() const { return std::holds_alternative<CSS::Keyword::Auto>(m_value); }
     bool isNone() const { return std::holds_alternative<CSS::Keyword::None>(m_value); }
-    bool isCustomIdent() const { return std::holds_alternative<CustomIdent>(m_value); }
-    std::optional<CustomIdent> tryCustomIdent() const { return isCustomIdent() ? std::make_optional(std::get<CustomIdent>(m_value)) : std::nullopt; }
+    bool isScopedName() const { return std::holds_alternative<ScopedName>(m_value); }
+    std::optional<ScopedName> tryScopedName() const { return isScopedName() ? std::make_optional(std::get<ScopedName>(m_value)) : std::nullopt; }
     bool isScrollFunction() const { return std::holds_alternative<ScrollFunction>(m_value); }
     std::optional<ScrollFunction> tryScrollFunction() const { return isScrollFunction() ? std::make_optional(std::get<ScrollFunction>(m_value)) : std::nullopt; }
     bool isViewFunction() const { return std::holds_alternative<ViewFunction>(m_value); }
     std::optional<ViewFunction> tryViewFunction() const { return isViewFunction() ? std::make_optional(std::get<ViewFunction>(m_value)) : std::nullopt; }
 
-    template<typename... F> decltype(auto) switchOn(F&&... f) const
+    template<typename... F> decltype(auto) switchOn(NOESCAPE F&&... f) const
     {
         return WTF::switchOn(m_value, std::forward<F>(f)...);
     }
@@ -77,14 +76,13 @@ struct SingleAnimationTimeline {
     bool operator==(const SingleAnimationTimeline&) const = default;
 
 private:
-    Variant<CSS::Keyword::Auto, CSS::Keyword::None, CustomIdent, ScrollFunction, ViewFunction> m_value;
+    Variant<CSS::Keyword::Auto, CSS::Keyword::None, ScopedName, ScrollFunction, ViewFunction> m_value;
 };
 
 // MARK: - Conversion
 
 template<> struct CSSValueConversion<SingleAnimationTimeline> { auto operator()(BuilderState&, const CSSValue&) -> SingleAnimationTimeline; };
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style
 
 DEFINE_VARIANT_LIKE_CONFORMANCE(WebCore::Style::SingleAnimationTimeline)

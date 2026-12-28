@@ -60,7 +60,7 @@ Ref<InbandTextTrack> InbandTextTrack::create(ScriptExecutionContext& context, In
 }
 
 InbandTextTrack::InbandTextTrack(ScriptExecutionContext& context, InbandTextTrackPrivate& trackPrivate)
-    : TextTrack(&context, emptyAtom(), trackPrivate.id(), AtomString { trackPrivate.label().isolatedCopy() }, AtomString { trackPrivate.language().isolatedCopy() }, InBand)
+    : TextTrack(&context, emptyAtom(), trackPrivate.id(), AtomString { trackPrivate.label() }, AtomString { trackPrivate.language() }, InBand)
     , m_private(trackPrivate)
 {
     addClientToTrackPrivateBase(*this, trackPrivate);
@@ -86,13 +86,13 @@ void InbandTextTrack::setPrivate(InbandTextTrackPrivate& trackPrivate)
     setId(protect(m_private)->id());
 }
 
-void InbandTextTrack::setMode(Mode mode)
+void InbandTextTrack::setMode(Mode mode, ModeChangeType changeType)
 {
-    TextTrack::setMode(mode);
+    TextTrack::setMode(mode, changeType);
     setModeInternal(mode);
 }
 
-static inline InbandTextTrackPrivate::Mode NODELETE toPrivate(TextTrack::Mode mode)
+NODELETE static inline InbandTextTrackPrivate::Mode toPrivate(TextTrack::Mode mode)
 {
     switch (mode) {
     case TextTrack::Mode::Disabled:
@@ -163,12 +163,12 @@ void InbandTextTrack::idChanged(TrackID id)
 
 void InbandTextTrack::labelChanged(const String& label)
 {
-    setLabel(AtomString { label.isolatedCopy() });
+    setLabel(AtomString { label });
 }
 
 void InbandTextTrack::languageChanged(const String& language)
 {
-    setLanguage(AtomString { language.isolatedCopy() });
+    setLanguage(AtomString { language });
 }
 
 void InbandTextTrack::willRemove()

@@ -33,6 +33,7 @@
 #include <pal/crypto/CryptoEDKeyBridging.h>
 #include <pal/crypto/CryptoTypes.h>
 #include <pal/spi/cocoa/CoreCryptoSPI.h>
+#include <wtf/Borrow.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/Base64.h>
 
@@ -52,7 +53,7 @@ std::optional<CryptoKeyPair> CryptoKeyOKP::platformGeneratePair(CryptoAlgorithmI
     case CryptoAlgorithmIdentifier::Ed25519: {
         auto privateKeyPlatform = PAL::Crypto::EdKey::generatePrivateKey(PAL::Crypto::EdSigningAlgorithm::ED25519);
         RELEASE_ASSERT(privateKeyPlatform.size() == 32);
-        auto publicKeyPlatformRv = PAL::Crypto::EdKey::privateToPublic(PAL::Crypto::EdSigningAlgorithm::ED25519, privateKeyPlatform.span());
+        auto publicKeyPlatformRv = PAL::Crypto::EdKey::privateToPublic(PAL::Crypto::EdSigningAlgorithm::ED25519, privateKeyPlatform);
         if (publicKeyPlatformRv.errorCode != PAL::Crypto::Error::Success)
             return std::nullopt;
         bool isPublicKeyExtractable = true;
@@ -65,7 +66,7 @@ std::optional<CryptoKeyPair> CryptoKeyOKP::platformGeneratePair(CryptoAlgorithmI
     case CryptoAlgorithmIdentifier::X25519: {
         auto privateKeyPlatform = PAL::Crypto::EdKey::generatePrivateKeyKeyAgreement(PAL::Crypto::EdKeyAgreementAlgorithm::X25519);
         RELEASE_ASSERT(privateKeyPlatform.size() == 32);
-        auto publicKeyPlatformRv = PAL::Crypto::EdKey::privateToPublicKeyAgreement(PAL::Crypto::EdKeyAgreementAlgorithm::X25519, privateKeyPlatform.span());
+        auto publicKeyPlatformRv = PAL::Crypto::EdKey::privateToPublicKeyAgreement(PAL::Crypto::EdKeyAgreementAlgorithm::X25519, privateKeyPlatform);
         if (publicKeyPlatformRv.errorCode != PAL::Crypto::Error::Success)
             return std::nullopt;
         bool isPublicKeyExtractable = true;
@@ -91,9 +92,9 @@ bool CryptoKeyOKP::platformCheckPairedKeys(CryptoAlgorithmIdentifier identifier,
 
     switch (identifier) {
     case CryptoAlgorithmIdentifier::Ed25519:
-        return PAL::Crypto::EdKey::validateKeyPair(PAL::Crypto::EdSigningAlgorithm::ED25519, privateKey.span(), publicKey.span());
+        return PAL::Crypto::EdKey::validateKeyPair(PAL::Crypto::EdSigningAlgorithm::ED25519, privateKey, publicKey);
     case CryptoAlgorithmIdentifier::X25519:
-        return PAL::Crypto::EdKey::validateKeyPairKeyAgreement(PAL::Crypto::EdKeyAgreementAlgorithm::X25519, privateKey.span(), publicKey.span());
+        return PAL::Crypto::EdKey::validateKeyPairKeyAgreement(PAL::Crypto::EdKeyAgreementAlgorithm::X25519, privateKey, publicKey);
     default:
         RELEASE_ASSERT_NOT_REACHED();
         return false;
@@ -109,8 +110,9 @@ bool CryptoKeyOKP::platformCheckPairedKeys(CryptoAlgorithmIdentifier identifier,
 // id-Ed25519   OBJECT IDENTIFIER ::= { 1 3 101 112 }
 // id-Ed448     OBJECT IDENTIFIER ::= { 1 3 101 113 }
 // For all of the OIDs, the parameters MUST be absent.
-RefPtr<CryptoKeyOKP> CryptoKeyOKP::importSpki(CryptoAlgorithmIdentifier identifier, NamedCurve namedCurve, Vector<uint8_t>&& keyData, bool extractable, CryptoKeyUsageBitmap usages)
+RefPtr<CryptoKeyOKP> CryptoKeyOKP::importSpki(CryptoAlgorithmIdentifier identifier, NamedCurve namedCurve, Vector<uint8_t>&& keyDataMoveIn, bool extractable, CryptoKeyUsageBitmap usages)
 {
+    const auto keyData = WTF::move(keyDataMoveIn);
     if (!supportsNamedCurve())
         return nullptr;
 
@@ -209,8 +211,7 @@ ExceptionOr<Vector<uint8_t>> CryptoKeyOKP::exportSpki() const
 
     // SEQUENCE, length, SEQUENCE, length, OID, Bit String (Initial octet prepended)
     size_t totalSize = 1 + 1 + 1 + 1 + 5 + 1 + 1 + 1 + keySize;
-    Vector<uint8_t> result;
-    result.reserveInitialCapacity(totalSize);
+    Vector<uint8_t> result(ReserveCapacityTag { }, totalSize);
     result.append(SequenceMark);
     addEncodedASN1Length(result, totalSize - 2);
     result.append(SequenceMark);
@@ -237,8 +238,9 @@ ExceptionOr<Vector<uint8_t>> CryptoKeyOKP::exportSpki() const
 // id-Ed25519   OBJECT IDENTIFIER ::= { 1 3 101 112 }
 // id-Ed448     OBJECT IDENTIFIER ::= { 1 3 101 113 }
 // For all of the OIDs, the parameters MUST be absent.
-RefPtr<CryptoKeyOKP> CryptoKeyOKP::importPkcs8(CryptoAlgorithmIdentifier identifier, NamedCurve namedCurve, Vector<uint8_t>&& keyData, bool extractable, CryptoKeyUsageBitmap usages)
+RefPtr<CryptoKeyOKP> CryptoKeyOKP::importPkcs8(CryptoAlgorithmIdentifier identifier, NamedCurve namedCurve, Vector<uint8_t>&& keyDataMoveIn, bool extractable, CryptoKeyUsageBitmap usages)
 {
+    const auto keyData = WTF::move(keyDataMoveIn);
     if (!supportsNamedCurve())
         return nullptr;
 
@@ -318,8 +320,7 @@ ExceptionOr<Vector<uint8_t>> CryptoKeyOKP::exportPkcs8() const
 
     // SEQUENCE, length, version SEQUENCE, length, OID, Octet String Octet String
     size_t totalSize = 1 + 1 + 3 + 1 + 1 + 5 + 1 + 1 + 1 + 1 + keySize;
-    Vector<uint8_t> result;
-    result.reserveInitialCapacity(totalSize);
+    Vector<uint8_t> result(ReserveCapacityTag { }, totalSize);
     result.append(SequenceMark);
     addEncodedASN1Length(result, totalSize - 2);
 
@@ -346,25 +347,25 @@ ExceptionOr<Vector<uint8_t>> CryptoKeyOKP::exportPkcs8() const
 String CryptoKeyOKP::generateJwkD() const
 {
     ASSERT(type() == CryptoKeyType::Private);
-    return base64URLEncodeToString(m_data);
+    return base64URLEncodeToString(borrow(m_data)->span());
 }
 
 String CryptoKeyOKP::generateJwkX() const
 {
     if (type() == CryptoKeyType::Public)
-        return base64URLEncodeToString(m_data);
+        return base64URLEncodeToString(borrow(m_data)->span());
 
     ASSERT(type() == CryptoKeyType::Private);
     switch (namedCurve()) {
     case NamedCurve::Ed25519: {
-        auto publicKeyPlatformRv = PAL::Crypto::EdKey::privateToPublic(PAL::Crypto::EdSigningAlgorithm::ED25519, platformKey().span());
+        auto publicKeyPlatformRv = PAL::Crypto::EdKey::privateToPublic(PAL::Crypto::EdSigningAlgorithm::ED25519, platformKey());
         RELEASE_ASSERT(publicKeyPlatformRv.errorCode == PAL::Crypto::Error::Success);
-        return base64URLEncodeToString(publicKeyPlatformRv.result.span());
+        return base64URLEncodeToString(borrow(publicKeyPlatformRv.result)->span());
     }
     case NamedCurve::X25519: {
-        auto publicKeyPlatformRv = PAL::Crypto::EdKey::privateToPublicKeyAgreement(PAL::Crypto::EdKeyAgreementAlgorithm::X25519, platformKey().span());
+        auto publicKeyPlatformRv = PAL::Crypto::EdKey::privateToPublicKeyAgreement(PAL::Crypto::EdKeyAgreementAlgorithm::X25519, platformKey());
         RELEASE_ASSERT(publicKeyPlatformRv.errorCode == PAL::Crypto::Error::Success);
-        return base64URLEncodeToString(publicKeyPlatformRv.result.span());
+        return base64URLEncodeToString(borrow(publicKeyPlatformRv.result)->span());
     }
     default:
         RELEASE_ASSERT_NOT_REACHED();

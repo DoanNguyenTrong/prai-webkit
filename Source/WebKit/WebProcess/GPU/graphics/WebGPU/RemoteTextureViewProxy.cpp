@@ -26,19 +26,17 @@
 #include "config.h"
 #include "RemoteTextureViewProxy.h"
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
 #include "RemoteTextureViewMessages.h"
-#include "WebGPUConvertToBackingContext.h"
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebKit::WebGPU {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RemoteTextureViewProxy);
 
-RemoteTextureViewProxy::RemoteTextureViewProxy(RemoteTextureProxy& parent, ConvertToBackingContext& convertToBackingContext, WebGPUIdentifier identifier)
+RemoteTextureViewProxy::RemoteTextureViewProxy(RemoteTextureProxy& parent, WebGPUTextureViewIdentifier identifier)
     : m_backing(identifier)
-    , m_convertToBackingContext(convertToBackingContext)
     , m_root(parent.root())
 {
 }
@@ -49,12 +47,18 @@ RemoteTextureViewProxy::~RemoteTextureViewProxy()
     UNUSED_VARIABLE(sendResult);
 }
 
-void RemoteTextureViewProxy::setLabelInternal(const String& label)
+void RemoteTextureViewProxy::setLabel(String&& label)
 {
-    auto sendResult = send(Messages::RemoteTextureView::SetLabel(label));
+    auto sendResult = send(Messages::RemoteTextureView::SetLabel(WTF::move(label)));
     UNUSED_VARIABLE(sendResult);
+}
+
+bool RemoteTextureViewProxy::isValid() const
+{
+    // The Web Process cannot know. RemoteGPU::isValid() answers it for tests.
+    RELEASE_ASSERT_NOT_REACHED();
 }
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

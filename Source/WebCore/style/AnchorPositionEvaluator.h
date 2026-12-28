@@ -56,7 +56,7 @@ class RenderLayerModelObject;
 class RenderElement;
 class RenderView;
 
-enum CSSPropertyID : uint16_t;
+enum class CSSPropertyID : uint16_t;
 
 namespace Style {
 class ComputedStyle;
@@ -83,15 +83,14 @@ public:
 class AnchorScrollAdjuster {
 public:
     AnchorScrollAdjuster(RenderBox& anchored, const RenderBoxModelObject& defaultAnchor);
-    RenderBox* NODELETE anchored() const;
+    NODELETE RenderBox* anchored() const;
 
-    inline bool NODELETE isEmpty() const;
+    NODELETE inline bool isEmpty() const;
     bool mayNeedAdjustment() const { return m_needsXAdjustment | m_needsYAdjustment; }
     bool mayNeedXAdjustment() const { return m_needsXAdjustment; }
     bool mayNeedYAdjustment() const { return m_needsYAdjustment; }
 
     bool isHidden() const { return m_isHidden; }
-    void setHidden(bool hide) { m_isHidden = hide; }
 
     inline void addScrollSnapshot(const RenderBox& scroller);
     enum Direction : int8_t { Normal = 1, Reverse = -1 };
@@ -101,7 +100,7 @@ public:
     inline void addStickySnapshot(const RenderBoxModelObject& sticky);
 
     enum Diff : uint8_t { New, SnapshotsDiffer, SnapshotsMatch };
-    bool NODELETE recaptureDiffers(const AnchorScrollAdjuster&) const; // Snapshot differences can require invalidation.
+    NODELETE bool recaptureDiffers(const AnchorScrollAdjuster&) const; // Snapshot differences can require invalidation.
     void removeMatchingSnapshots(const AnchorScrollAdjuster&);
 
     void setFallbackLimits(const RenderBox& anchored);
@@ -155,7 +154,7 @@ using AnchorElements = HashMap<ResolvedScopedName, WeakPtr<Element, WeakPtrImplW
 
 struct AnchorPositionedState {
     AnchorElements anchorElements;
-    HashSet<ResolvedScopedName> anchorNames;
+    HashMap<ResolvedScopedName, ScopeOrdinal> anchorNames;
     AnchorPositionResolutionStage stage;
 
     WTF_MAKE_STRUCT_TZONE_ALLOCATED(AnchorPositionedState);
@@ -190,7 +189,7 @@ struct AnchorPositionedToAnchorEntry {
     WTF_MAKE_STRUCT_TZONE_ALLOCATED(AnchorPositionedToAnchorEntry);
 };
 
-using AnchorPositionedToAnchorMap = HashMap<WeakStyleable, AnchorPositionedToAnchorEntry>;
+using AnchorPositionedToAnchorMap = SingleThreadWeakHashMap<const RenderElement, AnchorPositionedToAnchorEntry>;
 using AnchorToAnchorPositionedMap = SingleThreadWeakHashMap<const RenderBoxModelObject, Vector<Ref<Element>>>;
 
 class AnchorPositionEvaluator {
@@ -211,9 +210,9 @@ public:
 
     static AnchorToAnchorPositionedMap makeAnchorPositionedForAnchorMap(AnchorPositionedToAnchorMap&);
 
-    static bool NODELETE isAnchorPositioned(const Style::ComputedStyle&);
-    static bool NODELETE isStyleTimeAnchorPositioned(const Style::ComputedStyle&);
-    static bool NODELETE isLayoutTimeAnchorPositioned(const Style::ComputedStyle&);
+    NODELETE static bool isAnchorPositioned(const Style::ComputedStyle&);
+    NODELETE static bool isStyleTimeAnchorPositioned(const Style::ComputedStyle&);
+    NODELETE static bool isLayoutTimeAnchorPositioned(const Style::ComputedStyle&);
 
     static CSSPropertyID resolvePositionTryFallbackProperty(CSSPropertyID, WritingMode, const BuilderPositionTryFallback&);
     static CSSValueID resolvePositionTryFallbackValueForSelfPosition(CSSPropertyID, CSSValueID, WritingMode, const BuilderPositionTryFallback&);
@@ -221,7 +220,11 @@ public:
     static bool overflowsInsetModifiedContainingBlock(const RenderBox& anchoredBox);
     static bool isDefaultAnchorInvisibleOrClippedByInterveningBoxes(const RenderBox& anchoredBox);
 
-    static ScopedName defaultAnchorName(const Style::ComputedStyle&);
+    // Given a style, determine the name of the default anchor. If it has a default anchor,
+    // return the name (either an explicit name, or the name of the implicit anchor).
+    // Otherwise, it doesn't have a default anchor, and returns std::nullopt.
+    static std::optional<ScopedName> defaultAnchorName(const Style::ComputedStyle&);
+
     static bool isAnchor(const Style::ComputedStyle&);
     static bool isImplicitAnchor(const Style::ComputedStyle&);
 
@@ -233,7 +236,6 @@ private:
     static CheckedPtr<RenderBoxModelObject> findAnchorForAnchorFunctionAndAttemptResolution(BuilderState&, std::optional<ScopedName> elementName);
     static RefPtr<const Element> anchorPositionedElementOrPseudoElement(BuilderState&);
     static void addAnchorFunctionScrollCompensatedAxis(Style::ComputedStyle&, const RenderBox& anchored, const RenderBoxModelObject& anchor, BoxAxis);
-    static LayoutSize scrollOffsetFromAnchor(const RenderBoxModelObject& anchor, const RenderBox& anchored);
 };
 
 } // namespace Style

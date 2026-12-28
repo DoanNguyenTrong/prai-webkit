@@ -57,7 +57,7 @@ enum class CaptionUserPreferencesDisplayMode : uint8_t {
 class CaptionUserPreferences : public RefCountedAndCanMakeWeakPtr<CaptionUserPreferences> {
     WTF_MAKE_TZONE_ALLOCATED(CaptionUserPreferences);
 public:
-    static Ref<CaptionUserPreferences> create(PageGroup&);
+    NODELETE static Ref<CaptionUserPreferences> create(PageGroup&);
     virtual ~CaptionUserPreferences();
 
     using CaptionDisplayMode = CaptionUserPreferencesDisplayMode;
@@ -97,6 +97,7 @@ public:
     virtual String displayNameForTrack(const TextTrack&) const;
     MediaSelectionOption mediaSelectionOptionForTrack(const TextTrack&) const;
     virtual Vector<Ref<TextTrack>> sortedTrackListForMenu(TextTrackList*, HashSet<TextTrack::Kind>);
+    RefPtr<TextTrack> bestTextTrackToEnable(const TextTrackList&) const;
 
     virtual String displayNameForTrack(const AudioTrack&) const;
     MediaSelectionOption mediaSelectionOptionForTrack(const AudioTrack&) const;
@@ -111,20 +112,20 @@ public:
     virtual bool testingMode() const { return m_testingModeCount; }
 
     friend class CaptionUserPreferencesTestingModeToken;
-    WEBCORE_EXPORT UniqueRef<CaptionUserPreferencesTestingModeToken> NODELETE createTestingModeToken();
+    NODELETE WEBCORE_EXPORT UniqueRef<CaptionUserPreferencesTestingModeToken> createTestingModeToken();
 
     virtual String captionPreviewTitle() const;
     virtual String captionPreviewProfileID() const { return emptyString(); }
     virtual void setCaptionPreviewProfileID(const String&) { }
 
-    PageGroup& NODELETE pageGroup() const;
+    NODELETE PageGroup& pageGroup() const;
 
 protected:
     explicit CaptionUserPreferences(PageGroup&);
 
     void updateCaptionStyleSheetOverride();
-    void NODELETE beginBlockingNotifications();
-    void NODELETE endBlockingNotifications();
+    NODELETE void beginBlockingNotifications();
+    NODELETE void endBlockingNotifications();
 
 private:
     void incrementTestingModeCount() { ++m_testingModeCount; }
@@ -137,7 +138,7 @@ private:
 
     void timerFired();
     void notify();
-    RefPtr<Page> NODELETE currentPage() const;
+    NODELETE RefPtr<Page> currentPage() const;
 
     WeakRef<PageGroup> m_pageGroup;
     mutable CaptionDisplayMode m_displayMode;

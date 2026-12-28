@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "WebKitSharedExportMacros.h"
 #include <wtf/HashFunctions.h>
 #include <wtf/HashMap.h>
 #include <wtf/WeakPtr.h>
@@ -38,7 +39,7 @@ class Decoder;
 class MessageReceiver;
 enum class ReceiverName : uint8_t;
 
-class MessageReceiverMap {
+class WEBKIT_SHARED_EXPORT MessageReceiverMap {
 public:
     MessageReceiverMap();
     ~MessageReceiverMap();
@@ -57,9 +58,9 @@ public:
 
 private:
     // Message receivers that don't require a destination ID.
-    HashMap<ReceiverName, WeakPtr<MessageReceiver>, WTF::IntHash<ReceiverName>, WTF::StrongEnumHashTraits<ReceiverName>> m_globalMessageReceivers;
+    HashMap<ReceiverName, WeakPtr<MessageReceiver>, WTF::IntHash<ReceiverName>> m_globalMessageReceivers;
 
-    HashMap<std::pair<ReceiverName, uint64_t>, WeakPtr<MessageReceiver>, DefaultHash<std::pair<ReceiverName, uint64_t>>, PairHashTraits<WTF::StrongEnumHashTraits<ReceiverName>, HashTraits<uint64_t>>> m_messageReceivers;
+    HashMap<std::pair<ReceiverName, uint64_t>, WeakPtr<MessageReceiver>> m_messageReceivers;
 };
 
 };

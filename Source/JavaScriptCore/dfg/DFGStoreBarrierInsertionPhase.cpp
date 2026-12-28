@@ -41,7 +41,7 @@
 #include <wtf/HashSet.h>
 #include <wtf/IndexMap.h>
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 namespace {
 
@@ -108,8 +108,8 @@ public:
             // towards believing that all nodes need barriers. "Needing a barrier" is like
             // saying that the node is in a past epoch. "Not needing a barrier" is like saying
             // that the node is in the current epoch.
-            m_stateAtHead = makeUniqueWithoutFastMallocCheck<IndexMap<BasicBlock*, UncheckedKeyHashSet<Node*>>>(m_graph.numBlocks());
-            m_stateAtTail = makeUniqueWithoutFastMallocCheck<IndexMap<BasicBlock*, UncheckedKeyHashSet<Node*>>>(m_graph.numBlocks());
+            m_stateAtHead = makeUniqueWithoutFastMallocCheck<IndexMap<BasicBlock*, HashSet<Node*>>>(m_graph.numBlocks());
+            m_stateAtTail = makeUniqueWithoutFastMallocCheck<IndexMap<BasicBlock*, HashSet<Node*>>>(m_graph.numBlocks());
             
             BlockList postOrder = m_graph.blocksInPostOrder();
             
@@ -205,7 +205,7 @@ private:
 
         bool result = true;
 
-        UncheckedKeyHashMap<AbstractHeap, Node*> potentialStackEscapes;
+        HashMap<AbstractHeap, Node*> potentialStackEscapes;
         auto escape = [&](Node* node) {
             if (mode == PhaseMode::Global) {
                 m_interpreter->phiChildren()->forAllTransitiveIncomingValues(
@@ -271,8 +271,7 @@ private:
                 break;
             }
 
-            case ArrayPush:
-            case ArrayUnshift: {
+            case ArrayPush: {
                 switch (m_node->arrayMode().type()) {
                 case Array::Contiguous:
                 case Array::ArrayStorage:
@@ -290,6 +289,19 @@ private:
                 default:
                     break;
                 }
+                break;
+            }
+
+            case ArrayUnshift: {
+                // Only a single-element Contiguous unshift is emitted inline; every other case
+                // calls an operation that runs its own barrier. Inline, unshift moves the
+                // existing element up to make room, which can conceal an already-live cell from
+                // a concurrent collector: it sits outside the scanned range until publicLength
+                // is updated. The moved element is what needs barriering, so this considers the
+                // array itself rather than any of the operands.
+                unsigned elementCount = m_node->numChildren() - 2;
+                if (elementCount == 1 && m_node->arrayMode().type() == Array::Contiguous)
+                    considerBarrier(m_graph.varArgChild(m_node, 1));
                 break;
             }
 
@@ -435,6 +447,7 @@ private:
             case NewSet:
             case NewWeakMap:
             case NewWeakSet:
+            case NewProxyObject:
             case NewSymbol:
             case MaterializeNewObject:
             case MaterializeNewArrayWithButterfly:
@@ -550,6 +563,15 @@ private:
                         break;
                     case MultiPutByOffset:
                         escape(m_node->child2().node());
+                        break;
+                    case PutByValDirectResolved:
+                        if (m_node->arrayMode().isSpecific()) {
+                            escape(m_graph.varArgChild(m_node, 2).node());
+                            break;
+                        }
+                        m_graph.doToChildren(m_node, [&](Edge edge) {
+                            escape(edge.node());
+                        });
                         break;
                     case PutClosureVar:
                         escape(m_node->child2().node());
@@ -699,7 +721,7 @@ private:
         m_insertionSet.insertNode(nodeIndex, SpecNone, FencedStoreBarrier, origin, base);
     }
     
-    bool NODELETE reallyInsertBarriers()
+    NODELETE bool reallyInsertBarriers()
     {
         return mode == PhaseMode::Fast || m_isConverged;
     }
@@ -712,8 +734,8 @@ private:
     // Things we only use in Global mode.
     std::unique_ptr<InPlaceAbstractState> m_state;
     std::unique_ptr<AbstractInterpreter<InPlaceAbstractState>> m_interpreter;
-    std::unique_ptr<IndexMap<BasicBlock*, UncheckedKeyHashSet<Node*>>> m_stateAtHead;
-    std::unique_ptr<IndexMap<BasicBlock*, UncheckedKeyHashSet<Node*>>> m_stateAtTail;
+    std::unique_ptr<IndexMap<BasicBlock*, HashSet<Node*>>> m_stateAtHead;
+    std::unique_ptr<IndexMap<BasicBlock*, HashSet<Node*>>> m_stateAtTail;
     bool m_isConverged;
 };
 
@@ -729,7 +751,7 @@ bool performGlobalStoreBarrierInsertion(Graph& graph)
     return runPhase<StoreBarrierInsertionPhase<PhaseMode::Global>>(graph);
 }
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 #endif // ENABLE(DFG_JIT)
 

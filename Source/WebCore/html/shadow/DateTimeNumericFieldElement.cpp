@@ -33,8 +33,9 @@
 #include "KeyboardEvent.h"
 #include "PathOperation.h"
 #include "PlatformLocale.h"
-#include "RenderBlock.h"
 #include "StyleComputedStyle+SettersInlines.h"
+#include "TextRun.h"
+#include "TextUtil.h"
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringToIntegerConversion.h>
@@ -65,7 +66,7 @@ DateTimeNumericFieldElement::DateTimeNumericFieldElement(Document& document, Dat
 
 void DateTimeNumericFieldElement::adjustMinInlineSize(Style::ComputedStyle& style) const
 {
-    CheckedRef font = style.fontCascade();
+    auto& font = style.fontCascade();
 
     unsigned length = 2;
     if (m_range.maximum > 999)
@@ -78,8 +79,8 @@ void DateTimeNumericFieldElement::adjustMinInlineSize(Style::ComputedStyle& styl
     float inlineSize = 0;
     for (char c = '0'; c <= '9'; ++c) {
         auto numberString = locale->convertToLocalizedNumber(makeString(pad(c, length, makeString(c))));
-        auto textRun = RenderBlock::constructTextRun(numberString, style);
-        inlineSize = std::max(inlineSize, font->width(protect(textRun)));
+        auto textRun = Layout::TextUtil::textRunForMeasuring(numberString, style);
+        inlineSize = std::max(inlineSize, font.width(textRun));
     }
 
     style.setLogicalMinWidth(Style::MinimumSize::Fixed { inlineSize / style.usedZoomForLength().value });

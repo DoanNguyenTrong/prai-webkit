@@ -28,6 +28,7 @@
 #if ENABLE(WK_WEB_EXTENSIONS)
 
 #include "JSWebExtensionAPIPort.h"
+#include "Protected.h"
 #include "WebExtensionAPIEvent.h"
 #include "WebExtensionAPIObject.h"
 #include "WebExtensionMessageSenderParameters.h"
@@ -49,26 +50,34 @@ public:
     using PortSet = HashSet<Ref<WebExtensionAPIPort>>;
 
     static PortSet get(WebExtensionPortChannelIdentifier);
+    static void disconnectPortsForPage(WebPageProxyIdentifier);
 
     WebExtensionContentWorldType targetContentWorldType() const { return m_targetContentWorldType; }
     WebExtensionPortChannelIdentifier channelIdentifier() const { return *m_channelIdentifier; }
     std::optional<WebPageProxyIdentifier> owningPageProxyIdentifier() const { return m_owningPageProxyIdentifier; }
     const std::optional<WebExtensionMessageSenderParameters>& senderParameters() const LIFETIME_BOUND { return m_senderParameters; }
 
-    void postMessage(WebFrame&, const String&, NSString **outExceptionString);
+    void postMessage(WebFrame&, const WebExtensionMessage&, NSString **outExceptionString);
     void disconnect();
+    void fireDisconnectEventIfNeeded();
+
+    // Both ends of a port use the format its opener chose. Native ports always carry JSON.
+    bool usesStructuredCloneMessageSerialization() const { return m_usesStructuredCloneMessageSerialization && targetContentWorldType() != WebExtensionContentWorldType::Native; }
 
     bool isDisconnected() const { return m_disconnected; }
+#endif
     bool isQuarantined() const { return !m_channelIdentifier; }
+    void setUsesStructuredCloneMessageSerialization(bool usesStructuredClone) { m_usesStructuredCloneMessageSerialization = usesStructuredClone; }
 
+#if PLATFORM(COCOA)
     NSString *name();
-    NSDictionary *sender();
+    JSValueRef sender(JSContextRef);
 
-    JSValue *NODELETE error();
-    void setError(JSValue *);
+    JSValue *error();
+    void setError(JSContextRef, JSValueRef);
 
-    WebExtensionAPIEvent& onMessage();
-    WebExtensionAPIEvent& onDisconnect();
+    WebExtensionAPIEvent& onMessage() LIFETIME_BOUND;
+    WebExtensionAPIEvent& onDisconnect() LIFETIME_BOUND;
 
     virtual ~WebExtensionAPIPort()
     {
@@ -78,11 +87,12 @@ public:
 
         remove();
     }
+#endif
 
 private:
     friend class WebExtensionContextProxy;
 
-    explicit WebExtensionAPIPort(const WebExtensionAPIObject& parentObject, const String& name)
+    explicit WebExtensionAPIPort(WebExtensionAPIObject& parentObject, const String& name)
         : WebExtensionAPIObject(parentObject)
         , m_targetContentWorldType(WebExtensionContentWorldType::Main)
         , m_name(name)
@@ -90,7 +100,7 @@ private:
         ASSERT(isQuarantined());
     }
 
-    explicit WebExtensionAPIPort(const WebExtensionAPIObject& parentObject, WebPageProxyIdentifier owningPageProxyIdentifier, WebExtensionContentWorldType targetContentWorldType, const String& name)
+    explicit WebExtensionAPIPort(WebExtensionAPIObject& parentObject, WebPageProxyIdentifier owningPageProxyIdentifier, WebExtensionContentWorldType targetContentWorldType, const String& name)
         : WebExtensionAPIObject(parentObject)
         , m_targetContentWorldType(targetContentWorldType)
         , m_owningPageProxyIdentifier(owningPageProxyIdentifier)
@@ -110,24 +120,26 @@ private:
         add();
     }
 
-    explicit WebExtensionAPIPort(const WebExtensionAPIObject& parentObject, WebPageProxyIdentifier owningPageProxyIdentifier, WebExtensionContentWorldType targetContentWorldType, const String& name, const WebExtensionMessageSenderParameters& senderParameters)
+    explicit WebExtensionAPIPort(WebExtensionAPIObject& parentObject, WebPageProxyIdentifier owningPageProxyIdentifier, WebExtensionContentWorldType targetContentWorldType, const String& name, const WebExtensionMessageSenderParameters& senderParameters)
         : WebExtensionAPIObject(parentObject)
         , m_targetContentWorldType(targetContentWorldType)
         , m_owningPageProxyIdentifier(owningPageProxyIdentifier)
         , m_channelIdentifier(WebExtensionPortChannelIdentifier::generate())
         , m_name(name)
         , m_senderParameters(senderParameters)
+        , m_usesStructuredCloneMessageSerialization(senderParameters.usesStructuredCloneMessageSerialization)
     {
         add();
     }
 
-    explicit WebExtensionAPIPort(const WebExtensionAPIObject& parentObject, WebPageProxyIdentifier owningPageProxyIdentifier, WebExtensionContentWorldType targetContentWorldType, WebExtensionPortChannelIdentifier channelIdentifier, const String& name, const WebExtensionMessageSenderParameters& senderParameters)
+    explicit WebExtensionAPIPort(WebExtensionAPIObject& parentObject, WebPageProxyIdentifier owningPageProxyIdentifier, WebExtensionContentWorldType targetContentWorldType, WebExtensionPortChannelIdentifier channelIdentifier, const String& name, const WebExtensionMessageSenderParameters& senderParameters)
         : WebExtensionAPIObject(parentObject)
         , m_targetContentWorldType(targetContentWorldType)
         , m_owningPageProxyIdentifier(owningPageProxyIdentifier)
         , m_channelIdentifier(channelIdentifier)
         , m_name(name)
         , m_senderParameters(senderParameters)
+        , m_usesStructuredCloneMessageSerialization(senderParameters.usesStructuredCloneMessageSerialization)
     {
         add();
     }
@@ -135,8 +147,9 @@ private:
     void add();
     void remove();
 
-    void fireMessageEventIfNeeded(id message, bool userGesture);
-    void fireDisconnectEventIfNeeded();
+#if PLATFORM(COCOA)
+    void fireMessageEventIfNeeded(const WebExtensionMessage&, bool userGesture);
+#endif
 
     WebExtensionContentWorldType m_targetContentWorldType;
     Markable<WebPageProxyIdentifier> m_owningPageProxyIdentifier;
@@ -144,12 +157,12 @@ private:
     bool m_disconnected { false };
 
     String m_name;
-    RetainPtr<JSValue> m_error;
-    std::optional<WebExtensionMessageSenderParameters> m_senderParameters;
+    Protected<JSValueRef> m_error;
+    const std::optional<WebExtensionMessageSenderParameters> m_senderParameters;
+    bool m_usesStructuredCloneMessageSerialization { false };
 
     const RefPtr<WebExtensionAPIEvent> m_onMessage;
     const RefPtr<WebExtensionAPIEvent> m_onDisconnect;
-#endif
 };
 
 } // namespace WebKit

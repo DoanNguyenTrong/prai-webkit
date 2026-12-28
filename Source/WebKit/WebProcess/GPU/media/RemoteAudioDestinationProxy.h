@@ -75,13 +75,13 @@ private:
     void stopRenderingThread();
     void renderAudio(unsigned frameCount);
 
-    IPC::Connection* connection();
-    IPC::Connection* existingConnection();
+    RefPtr<IPC::Connection> connection();
+    RefPtr<IPC::Connection> existingConnection();
 
     // GPUProcessConnection::Client.
     void gpuProcessConnectionDidClose(GPUProcessConnection&) final;
 
-    uint32_t NODELETE totalFrameCount() const;
+    NODELETE uint32_t totalFrameCount() const;
 
 #if PLATFORM(IOS_FAMILY)
     void setSceneIdentifier(const String&) final;
@@ -101,8 +101,8 @@ private:
     IPC::Semaphore m_renderSemaphore;
 
     String m_inputDeviceId;
-    unsigned m_numberOfInputChannels { 0 };
-    float m_remoteSampleRate { 0 };
+    unsigned m_numberOfInputChannels;
+    float m_remoteSampleRate;
     size_t m_audioUnitLatency { 0 };
 #if PLATFORM(IOS_FAMILY)
     String m_sceneIdentifier;

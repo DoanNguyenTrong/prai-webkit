@@ -37,8 +37,7 @@
 #include <array>
 #include <span>
 
-namespace JSC {
-namespace TemporalCore {
+namespace JSC::TemporalCore {
 
 // GapOffsets carries the timezone offsets bracketing a DST spring-forward gap.
 // beforeNs: UTC offset (ns) just before the transition — used for Later/Compatible disambiguation.
@@ -72,13 +71,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
 JS_EXPORT_PRIVATE ISO8601::PlainDateTime exactTimeToLocalDateAndTime(ISO8601::ExactTime, int64_t offsetNs);
 
-// https://tc39.es/proposal-canonical-tz/#sec-temporal-timezoneequals
-// Fast path: both operands are already Time Zone Identifier Records. No parsing,
-// no string comparison — at most one array lookup per side to resolve aliases.
 JS_EXPORT_PRIVATE bool timeZoneEquals(const TimeZone&, const TimeZone&);
-// String form: parses each side to a TimeZone, then delegates. Returns false if
-// either input is not a syntactically valid identifier.
-JS_EXPORT_PRIVATE bool timeZoneEquals(StringView id1, StringView id2);
 
 JS_EXPORT_PRIVATE TemporalResult<int64_t> getOffsetNanosecondsFor(const TimeZone&, ISO8601::ExactTime);
 
@@ -92,5 +85,4 @@ JS_EXPORT_PRIVATE TemporalResult<ISO8601::ExactTime> getEpochNanosecondsFor(cons
 
 JS_EXPORT_PRIVATE TemporalResult<ISO8601::ExactTime> addZonedDateTime(ISO8601::ExactTime startEpochNs, const TimeZone&, const ISO8601::Duration&, TemporalOverflow, CalendarID calendarKind = iso8601CalendarID());
 
-} // namespace TemporalCore
-} // namespace JSC
+} // namespace JSC::TemporalCore

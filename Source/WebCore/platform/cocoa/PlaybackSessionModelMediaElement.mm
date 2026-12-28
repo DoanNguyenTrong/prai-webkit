@@ -82,7 +82,7 @@ void PlaybackSessionModelMediaElement::setMediaElement(HTMLMediaElement* mediaEl
 
     if (oldMediaElement == newMediaElement) {
         if (oldMediaElement) {
-            for (auto& client : m_clients)
+            for (CheckedPtr client : m_clients)
                 client->isPictureInPictureSupportedChanged(isPictureInPictureSupported());
         }
         return;
@@ -119,6 +119,7 @@ void PlaybackSessionModelMediaElement::setMediaElement(HTMLMediaElement* mediaEl
     }
 
     m_mediaElement = newMediaElement;
+    m_lastSeekableRanges.reset();
 
     if (newMediaElement) {
         newMediaElement->addClient(*this);
@@ -144,14 +145,14 @@ void PlaybackSessionModelMediaElement::setMediaElement(HTMLMediaElement* mediaEl
 
     updateForEventName(eventNameAll());
 
-    for (auto& client : m_clients)
+    for (CheckedPtr client : m_clients)
         client->isPictureInPictureSupportedChanged(isPictureInPictureSupported());
 }
 
 void PlaybackSessionModelMediaElement::mediaEngineChanged()
 {
     bool wirelessVideoPlaybackDisabled = this->wirelessVideoPlaybackDisabled();
-    for (auto& client : m_clients)
+    for (CheckedPtr client : m_clients)
         client->wirelessVideoPlaybackDisabledChanged(wirelessVideoPlaybackDisabled);
 }
 
@@ -175,19 +176,19 @@ void PlaybackSessionModelMediaElement::updateForEventName(const WTF::AtomString&
     if (all
         || eventName == eventNames().durationchangeEvent) {
         double duration = this->duration();
-        for (auto& client : m_clients)
+        for (CheckedPtr client : m_clients)
             client->durationChanged(duration);
         // These is no standard event for minFastReverseRateChange; duration change is a reasonable proxy for it.
         // It happens every time a new item becomes ready to play.
         bool canPlayFastReverse = this->canPlayFastReverse();
-        for (auto& client : m_clients)
+        for (CheckedPtr client : m_clients)
             client->canPlayFastReverseChanged(canPlayFastReverse);
     }
 
     if (all
         || eventName == eventNames().playEvent
         || eventName == eventNames().playingEvent) {
-        for (auto& client : m_clients)
+        for (CheckedPtr client : m_clients)
             client->playbackStartedTimeChanged(playbackStartedTime());
     }
 
@@ -203,19 +204,15 @@ void PlaybackSessionModelMediaElement::updateForEventName(const WTF::AtomString&
         || eventName == eventNames().timeupdateEvent) {
         auto currentTime = this->currentTime();
         auto anchorTime = [[NSProcessInfo processInfo] systemUptime];
-        for (auto& client : m_clients)
+        for (CheckedPtr client : m_clients)
             client->currentTimeChanged(currentTime, anchorTime);
     }
 
     if (all
         || eventName == eventNames().progressEvent) {
         auto bufferedTime = this->bufferedTime();
-        auto seekableTimeRangesLastModifiedTime = this->seekableTimeRangesLastModifiedTime();
-        auto liveUpdateInterval = this->liveUpdateInterval();
-        for (auto& client : m_clients) {
+        for (CheckedPtr client : m_clients)
             client->bufferedTimeChanged(bufferedTime);
-            client->seekableRangesChanged(seekableRanges(), seekableTimeRangesLastModifiedTime, liveUpdateInterval);
-        }
     }
 
     if (all
@@ -228,11 +225,12 @@ void PlaybackSessionModelMediaElement::updateForEventName(const WTF::AtomString&
         bool enabled = externalPlaybackEnabled();
         ExternalPlaybackTargetType targetType = externalPlaybackTargetType();
         String localizedDeviceName = externalPlaybackLocalizedDeviceName();
+        String localizedRouteName = externalPlaybackLocalizedRouteName();
 
         bool wirelessVideoPlaybackDisabled = this->wirelessVideoPlaybackDisabled();
 
-        for (auto& client : m_clients) {
-            client->externalPlaybackChanged(enabled, targetType, localizedDeviceName);
+        for (CheckedPtr client : m_clients) {
+            client->externalPlaybackChanged(enabled, targetType, localizedDeviceName, localizedRouteName);
             client->wirelessVideoPlaybackDisabledChanged(wirelessVideoPlaybackDisabled);
         }
     }
@@ -242,7 +240,7 @@ void PlaybackSessionModelMediaElement::updateForEventName(const WTF::AtomString&
         bool isPictureInPictureActive = this->isPictureInPictureActive();
         bool isInWindowFullscreenActive = this->isInWindowFullscreenActive();
 
-        for (auto& client : m_clients) {
+        for (CheckedPtr client : m_clients) {
             client->pictureInPictureActiveChanged(isPictureInPictureActive);
             client->isInWindowFullscreenActiveChanged(isInWindowFullscreenActive);
         }
@@ -256,7 +254,7 @@ void PlaybackSessionModelMediaElement::updateForEventName(const WTF::AtomString&
 
     if (all
         || eventName == eventNames().volumechangeEvent) {
-        for (auto& client : m_clients) {
+        for (CheckedPtr client : m_clients) {
             client->mutedChanged(isMuted());
             client->volumeChanged(volume());
         }
@@ -272,6 +270,8 @@ void PlaybackSessionModelMediaElement::addClient(PlaybackSessionModelClient& cli
 {
     ASSERT(!m_clients.contains(&client));
     m_clients.add(&client);
+    // The new client has not been told anything yet; let the next update through.
+    m_lastSeekableRanges.reset();
 }
 
 void PlaybackSessionModelMediaElement::removeClient(PlaybackSessionModelClient& client)
@@ -422,7 +422,7 @@ void PlaybackSessionModelMediaElement::enterInWindowFullscreen()
     if (!element)
         return;
 
-    UserGestureIndicator indicator { IsProcessingUserGesture::Yes, &element->document() };
+    UserGestureIndicator indicator { IsProcessingUserGesture::Yes, protect(element->document()).ptr() };
 
     if (element->fullscreenMode() != MediaPlayerEnums::VideoFullscreenModeInWindow)
         element->setPresentationModeIgnoringPermissionsPolicy(HTMLVideoElement::VideoPresentationMode::InWindow);
@@ -437,7 +437,7 @@ void PlaybackSessionModelMediaElement::exitInWindowFullscreen()
     if (!element)
         return;
 
-    UserGestureIndicator indicator { IsProcessingUserGesture::Yes, &element->document() };
+    UserGestureIndicator indicator { IsProcessingUserGesture::Yes, protect(element->document()).ptr() };
 
     if (element->fullscreenMode() == MediaPlayerEnums::VideoFullscreenModeInWindow)
         element->setPresentationMode(HTMLVideoElement::VideoPresentationMode::Inline);
@@ -451,7 +451,7 @@ void PlaybackSessionModelMediaElement::enterFullscreen()
     if (!element)
         return;
 
-    UserGestureIndicator indicator { IsProcessingUserGesture::Yes, &element->document() };
+    UserGestureIndicator indicator { IsProcessingUserGesture::Yes, protect(element->document()).ptr() };
     element->enterFullscreenIgnoringPermissionsPolicy();
 }
 
@@ -472,7 +472,7 @@ void PlaybackSessionModelMediaElement::exitFullscreen()
     if (!element)
         return;
 
-    UserGestureIndicator indicator { IsProcessingUserGesture::Yes, &element->document() };
+    UserGestureIndicator indicator { IsProcessingUserGesture::Yes, protect(element->document()).ptr() };
     element->webkitExitFullscreen();
 }
 
@@ -529,7 +529,7 @@ void PlaybackSessionModelMediaElement::updateMediaSelectionOptions()
     if (!mediaElement->document().page())
         return;
 
-    Ref captionPreferences = protect(protect(mediaElement->document())->page()->group())->ensureCaptionPreferences();
+    Ref captionPreferences = protect(protect(protect(mediaElement->document())->page())->group())->ensureCaptionPreferences();
     auto* textTracks = mediaElement->textTracks();
     if (textTracks && textTracks->length())
         m_legibleTracksForMenu = captionPreferences->sortedTrackListForMenu(textTracks, { TextTrack::Kind::Subtitles, TextTrack::Kind::Captions, TextTrack::Kind::Descriptions });
@@ -547,7 +547,7 @@ void PlaybackSessionModelMediaElement::updateMediaSelectionOptions()
     auto legibleOptions = legibleMediaSelectionOptions();
     auto legibleIndex = legibleMediaSelectedIndex();
 
-    for (auto& client : m_clients) {
+    for (CheckedPtr client : m_clients) {
         client->audioMediaSelectionOptionsChanged(audioOptions, audioIndex);
         client->legibleMediaSelectionOptionsChanged(legibleOptions, legibleIndex);
     }
@@ -577,7 +577,7 @@ void PlaybackSessionModelMediaElement::maybeUpdateVideoMetadata()
     if (immersiveVideoMetadata != m_immersiveVideoMetadata) {
         m_immersiveVideoMetadata = WTF::move(immersiveVideoMetadata);
         ALWAYS_LOG_IF_POSSIBLE(LOGIDENTIFIER, "immersiveVideoMetadata: ", m_immersiveVideoMetadata);
-        for (auto& client : m_clients)
+        for (CheckedPtr client : m_clients)
             client->immersiveVideoMetadataChanged(m_immersiveVideoMetadata);
     }
 }
@@ -587,7 +587,7 @@ void PlaybackSessionModelMediaElement::updateRate()
     auto playbackState = this->playbackState();
     double playbackRate =  this->playbackRate();
     double defaultPlaybackRate = this->defaultPlaybackRate();
-    for (auto& client : m_clients)
+    for (CheckedPtr client : m_clients)
         client->rateChanged(playbackState, playbackRate, defaultPlaybackRate);
 }
 
@@ -596,7 +596,7 @@ void PlaybackSessionModelMediaElement::updateMediaSelectionIndices()
     auto audioIndex = audioMediaSelectedIndex();
     auto legibleIndex = legibleMediaSelectedIndex();
 
-    for (auto& client : m_clients) {
+    for (CheckedPtr client : m_clients) {
         client->audioMediaSelectionIndexChanged(audioIndex);
         client->legibleMediaSelectionIndexChanged(legibleIndex);
     }
@@ -634,7 +634,7 @@ const Vector<AtomString>& PlaybackSessionModelMediaElement::observedEventNames()
 
 const AtomString&  PlaybackSessionModelMediaElement::eventNameAll()
 {
-    static MainThreadNeverDestroyed<const AtomString> eventNameAll("allEvents"_s);
+    static NeverDestroyed<const AtomString> eventNameAll("allEvents"_s);
     return eventNameAll;
 }
 
@@ -731,7 +731,7 @@ Vector<MediaSelectionOption> PlaybackSessionModelMediaElement::audioMediaSelecti
     if (!mediaElement || !mediaElement->document().page())
         return { };
 
-    Ref captionPreferences = protect(protect(mediaElement->document())->page()->group())->ensureCaptionPreferences();
+    Ref captionPreferences = protect(protect(protect(mediaElement->document())->page())->group())->ensureCaptionPreferences();
     return m_audioTracksForMenu.map([&](auto& audioTrack) {
         return captionPreferences->mediaSelectionOptionForTrack(audioTrack.get());
     });
@@ -762,7 +762,7 @@ Vector<MediaSelectionOption> PlaybackSessionModelMediaElement::legibleMediaSelec
     }
 #endif
 
-    Ref captionPreferences = protect(protect(mediaElement->document())->page()->group())->ensureCaptionPreferences();
+    Ref captionPreferences = protect(protect(protect(mediaElement->document())->page())->group())->ensureCaptionPreferences();
     return m_legibleTracksForMenu.map([&](auto& track) {
         return captionPreferences->mediaSelectionOptionForTrack(track.get());
     });
@@ -845,6 +845,13 @@ String PlaybackSessionModelMediaElement::externalPlaybackLocalizedDeviceName() c
     return emptyString();
 }
 
+String PlaybackSessionModelMediaElement::externalPlaybackLocalizedRouteName() const
+{
+    if (RefPtr mediaElement = m_mediaElement; mediaElement && mediaElement->mediaControlsHost())
+        return mediaElement->mediaControlsHost()->externalDeviceRouteName();
+    return emptyString();
+}
+
 bool PlaybackSessionModelMediaElement::wirelessVideoPlaybackDisabled() const
 {
     if (RefPtr mediaElement = m_mediaElement)
@@ -899,6 +906,36 @@ void PlaybackSessionModelMediaElement::captionTracksChanged()
 void PlaybackSessionModelMediaElement::captionsEnabledChanged()
 {
     updateMediaSelectionOptions();
+}
+
+void PlaybackSessionModelMediaElement::seekableRangesChanged()
+{
+    updateSeekableRanges();
+}
+
+void PlaybackSessionModelMediaElement::updateSeekableRanges()
+{
+    if (m_clients.isEmpty())
+        return;
+
+    auto timeRanges = seekableRanges();
+    auto seekableTimeRangesLastModifiedTime = this->seekableTimeRangesLastModifiedTime();
+    auto liveUpdateInterval = this->liveUpdateInterval();
+
+    // The media source reports a buffered change on every append; only tell the clients when the
+    // seekable range they would show actually moved.
+    if (m_lastSeekableRanges
+        && *m_lastSeekableRanges == timeRanges
+        && m_lastSeekableTimeRangesLastModifiedTime == seekableTimeRangesLastModifiedTime
+        && m_lastLiveUpdateInterval == liveUpdateInterval)
+        return;
+
+    m_lastSeekableRanges = timeRanges;
+    m_lastSeekableTimeRangesLastModifiedTime = seekableTimeRangesLastModifiedTime;
+    m_lastLiveUpdateInterval = liveUpdateInterval;
+
+    for (CheckedPtr client : m_clients)
+        client->seekableRangesChanged(timeRanges, seekableTimeRangesLastModifiedTime, liveUpdateInterval);
 }
 
 #if !RELEASE_LOG_DISABLED

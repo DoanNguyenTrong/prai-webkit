@@ -31,6 +31,7 @@
 #include "ICStatusUtils.h"
 #include "InlineCacheCompiler.h"
 #include "PropertyInlineCache.h"
+#include <wtf/Borrow.h>
 #include <wtf/ListDump.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -55,9 +56,7 @@ DeleteByStatus DeleteByStatus::computeForBaseline(CodeBlock* baselineBlock, ICSt
     DeleteByStatus result;
 
 #if ENABLE(DFG_JIT)
-    result = computeForPropertyInlineCacheWithoutExitSiteFeedback(
-        locker, baselineBlock, map.get(CodeOrigin(bytecodeIndex)).propertyCache);
-
+    result = computeForPropertyInlineCacheWithoutExitSiteFeedback(locker, baselineBlock, map.get(CodeOrigin(bytecodeIndex)).propertyCache);
     if (didExit)
         return result.slowVersion();
 #else
@@ -108,17 +107,18 @@ DeleteByStatus DeleteByStatus::computeForPropertyInlineCacheWithoutExitSiteFeedb
             ASSERT(!access.viaGlobalProxy());
 
             Structure* structure = access.structure();
-            ASSERT(structure);
 
             switch (access.type()) {
             case AccessCase::DeleteMiss:
             case AccessCase::DeleteNonConfigurable: {
+                ASSERT(structure);
                 DeleteByVariant variant(access.identifier(), access.type() == AccessCase::DeleteMiss, structure, nullptr, invalidOffset);
                 if (!result.appendVariant(variant))
                     return DeleteByStatus(JSC::slowVersion(summary), *propertyCache);
                 break;
             }
             case AccessCase::Delete: {
+                ASSERT(structure);
                 PropertyOffset offset;
                 Structure* newStructure = Structure::removePropertyTransitionFromExistingStructureConcurrently(structure, access.identifier().uid(), offset);
                 if (!newStructure)
@@ -130,6 +130,10 @@ DeleteByStatus DeleteByStatus::computeForPropertyInlineCacheWithoutExitSiteFeedb
                     return DeleteByStatus(JSC::slowVersion(summary), *propertyCache);
                 break;
             }
+            case AccessCase::IndexedInt32Delete:
+            case AccessCase::IndexedDoubleDelete:
+            case AccessCase::IndexedContiguousDelete:
+                return DeleteByStatus(JSC::slowVersion(summary), *propertyCache);
             default:
                 ASSERT_NOT_REACHED();
                 return DeleteByStatus(JSC::slowVersion(summary), *propertyCache);
@@ -174,8 +178,7 @@ DeleteByStatus DeleteByStatus::computeFor(
             DeleteByStatus result;
             {
                 ConcurrentJSLocker locker(context->optimizedCodeBlock->m_lock);
-                result = computeForPropertyInlineCacheWithoutExitSiteFeedback(
-                    locker, context->optimizedCodeBlock, status.propertyCache);
+                result = computeForPropertyInlineCacheWithoutExitSiteFeedback(locker, context->optimizedCodeBlock, status.propertyCache);
             }
             if (result.isSet())
                 return bless(result);
@@ -269,10 +272,10 @@ void DeleteByStatus::markIfCheap(Visitor& visitor)
 template void DeleteByStatus::markIfCheap(AbstractSlotVisitor&);
 template void DeleteByStatus::markIfCheap(SlotVisitor&);
 
-bool DeleteByStatus::finalize(VM& vm)
+bool DeleteByStatus::isStillLive(VM& vm)
 {
     for (auto& variant : m_variants) {
-        if (!variant.finalize(vm))
+        if (!variant.isStillLive(vm))
             return false;
     }
     return true;
@@ -295,7 +298,7 @@ void DeleteByStatus::dump(PrintStream& out) const
         out.print("ObservedTakesSlowPath");
         break;
     }
-    out.print(", ", listDump(m_variants), ")");
+    out.print(", ", listDump(borrow(m_variants)), ")");
 }
 
 } // namespace JSC

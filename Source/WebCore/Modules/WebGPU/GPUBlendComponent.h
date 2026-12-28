@@ -25,14 +25,17 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUBlendFactor.h"
 #include "GPUBlendOperation.h"
-#include "WebGPUBlendComponent.h"
+#include <WebCore/WebGPUCppAPI.h>
+#include <wtf/Forward.h>
 
 namespace WebCore {
 
 struct GPUBlendComponent {
-    WebGPU::BlendComponent convertToBacking() const
+    ::WebGPU::BlendComponent convertToBacking() const
     {
         return {
             WebCore::convertToBacking(operation),
@@ -41,9 +44,13 @@ struct GPUBlendComponent {
         };
     }
 
+    Ref<JSON::Object> toJSON() const;
+
     GPUBlendOperation operation { GPUBlendOperation::Add };
     GPUBlendFactor srcFactor { GPUBlendFactor::One };
     GPUBlendFactor dstFactor { GPUBlendFactor::Zero };
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

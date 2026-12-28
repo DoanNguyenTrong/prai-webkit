@@ -78,8 +78,14 @@ WEBCORE_EXPORT JSC::JSObject* constructEmptyObject(JSC::JSGlobalObject*, JSC::JS
 WEBCORE_EXPORT JSC::JSObject* constructEmptyObject(JSC::JSGlobalObject*, JSC::Structure*);
 
 WEBCORE_EXPORT JSC::PropertyOffset structureGet(JSC::Structure*, JSC::VM&, JSC::PropertyName);
-WEBCORE_EXPORT JSC::JSValue storedPrototype(JSC::Structure*, const JSC::JSObject*);
-WEBCORE_EXPORT JSC::JSObject* storedPrototypeObject(JSC::Structure*);
+NODELETE WEBCORE_EXPORT JSC::JSValue storedPrototype(JSC::Structure*, const JSC::JSObject*);
+NODELETE WEBCORE_EXPORT JSC::JSObject* storedPrototypeObject(JSC::Structure*);
+
+// Reconcile a prototype property against its runtime-enable condition after the prototype has already
+// been created. See ScriptController::reevaluateQuirkDependentProperties(). Both return whether they
+// changed anything, and neither ever overwrites a value the page put there itself.
+WEBCORE_EXPORT bool removeRuntimeEnabledProperty(JSC::VM&, JSC::JSObject& target, ASCIILiteral name);
+WEBCORE_EXPORT bool addRuntimeEnabledProperty(JSC::VM&, JSC::JSObject& target, const JSC::ClassInfo*, std::span<const JSC::HashTableValue>, ASCIILiteral name);
 
 WEBCORE_EXPORT JSC::JSValue arrayGetDirectIndex(JSC::JSArray*, JSC::JSGlobalObject*, unsigned);
 
@@ -103,24 +109,13 @@ WEBCORE_EXPORT JSC::JSValue freezeObject(JSC::JSGlobalObject&, JSC::JSObject*);
 
 WEBCORE_EXPORT JSC::JSBoundFunction* createBoundFunction(JSC::VM&, JSC::JSGlobalObject*, JSC::JSObject* target, JSC::JSValue boundThis, JSC::ArgList, double length, ASCIILiteral sourceName);
 
-JSC::JSArray* arrayFromValue(JSC::JSValue, unsigned expectedLength);
-JSC::Strong<JSC::JSObject> objectFromArrayAt(JSC::JSGlobalObject&, JSC::VM&, JSC::ThrowScope&, JSC::JSArray&, unsigned);
+bool fillInternalBuiltinResultObjects(JSC::JSGlobalObject&, JSC::JSValue, std::span<JSC::Strong<JSC::JSObject>>);
 template<unsigned expectedLength>
 std::optional<std::array<JSC::Strong<JSC::JSObject>, expectedLength>> getInternalBuiltinResultObjects(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
 {
-    auto* array = arrayFromValue(value, expectedLength);
-    if (!array) [[unlikely]]
-        return { };
-
-    auto& vm = JSC::getVM(&globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
     std::array<JSC::Strong<JSC::JSObject>, expectedLength> result;
-    for (unsigned index = 0; index < expectedLength; ++index) {
-        auto element = objectFromArrayAt(globalObject, vm, scope, *array, index);
-        if (!element) [[unlikely]]
-            return { };
-        result[index] = WTF::move(element);
-    }
+    if (!fillInternalBuiltinResultObjects(globalObject, value, result)) [[unlikely]]
+        return { };
     return result;
 }
 

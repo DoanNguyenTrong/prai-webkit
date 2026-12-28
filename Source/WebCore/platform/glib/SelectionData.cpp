@@ -20,6 +20,8 @@
 #include "SelectionData.h"
 
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/glib/GLibExtras.h>
+#include <wtf/glib/GMallocString.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/MakeString.h>
@@ -30,7 +32,7 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(SelectionData);
 
-SelectionData::SelectionData(const String& text, const String& markup, const URL& url, const String& uriList, Vector<String>&& filenames, RefPtr<WebCore::Image>&& image, RefPtr<WebCore::SharedBuffer>&& buffer, bool canSmartReplace)
+SelectionData::SelectionData(const String& text, const String& markup, const URL& url, const String& uriList, Vector<String>&& filenames, RefPtr<ShareableBitmap>&& image, RefPtr<WebCore::SharedBuffer>&& buffer, bool canSmartReplace)
     : m_text(text)
     , m_markup(markup)
     , m_url(url)
@@ -76,7 +78,7 @@ void SelectionData::setURIList(const String& uriListString)
         if (line[0] == '#')
             continue;
 
-        URL url { line };
+        URL url { line.impl() };
         if (url.isValid()) {
             if (!setURL) {
                 m_url = url;
@@ -84,7 +86,7 @@ void SelectionData::setURIList(const String& uriListString)
             }
 
             GUniqueOutPtr<GError> error;
-            GUniquePtr<gchar> filename(g_filename_from_uri(line.utf8().data(), 0, &error.outPtr()));
+            GUniquePtr<gchar> filename(g_filename_from_uri(makeUTF8CString(line).legacyCStringPointer(), 0, &error.outPtr()));
             if (!error && filename)
                 m_filenames.append(String::fromUTF8(filename.get()));
         }
@@ -104,21 +106,19 @@ void SelectionData::setURL(const URL& url, const String& label)
         return;
 
     String actualLabel = label.isEmpty() ? url.string() : label;
-    GUniquePtr<gchar> escaped(g_markup_escape_text(actualLabel.utf8().data(), -1));
-
-    setMarkup(makeString("<a href=\""_s, url.string(), "\">"_s,
-        String::fromUTF8(escaped.get()), "</a>"_s));
+    auto escaped = gMarkupEscapeText(makeUTF8CString(actualLabel));
+    setMarkup(makeString("<a href=\""_s, url.string(), "\">"_s, escaped.span(), "</a>"_s));
 }
 
-const String& SelectionData::urlLabel() const
+StringImpl* SelectionData::urlLabel() const
 {
     if (hasText())
-        return text();
+        return text().impl();
 
     if (hasURL())
         return url().string();
 
-    return emptyString();
+    return StringImpl::empty();
 }
 
 void SelectionData::clearAllExceptFilenames()

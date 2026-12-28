@@ -277,12 +277,12 @@
         "HSS_FMP4_AVC_AAC_VTT__Seek" : ["passed"]
     },
     "hss-html5-test" : {
-        "HSS_FMP4_AVC_AAC_VTT_PLAYBACK_START_TIME__Performance" : ["passed"],
-        "HSS_FMP4_AVC_AAC_VTT__Pause" : ["passed"],
-        "HSS_FMP4_AVC_AAC_VTT__PlayRate" : ["passed"],
-        "HSS_FMP4_AVC_AAC_VTT__Playback" : ["passed"],
-        "HSS_FMP4_AVC_AAC_VTT__Seek" : ["passed"],
-        "HSS_FMP4_AVC_AAC_VTT__Subtitles" : ["passed"]
+        "HSS_FMP4_AVC_AAC_VTT_PLAYBACK_START_TIME__Performance" : ["failed"],
+        "HSS_FMP4_AVC_AAC_VTT__Pause" : ["failed"],
+        "HSS_FMP4_AVC_AAC_VTT__PlayRate" : ["failed"],
+        "HSS_FMP4_AVC_AAC_VTT__Playback" : ["failed"],
+        "HSS_FMP4_AVC_AAC_VTT__Seek" : ["failed"],
+        "HSS_FMP4_AVC_AAC_VTT__Subtitles" : ["failed"]
     },
     "progressive-html5-test" : {
         "PROG_MKV_AVC_AAC_VTT__Subtitles" : ["passed"],
@@ -334,9 +334,9 @@
         "PROG_MP4_AVC_MP3__PlayRate" : ["passed"],
         "PROG_MP4_AVC_MP3__Playback" : ["passed"],
         "PROG_MP4_AVC_MP3__Seek" : ["passed"],
-        "PROG_MP4_AVC__Pause" : ["failed", "passed"],
-        "PROG_MP4_AVC__PlayRate" : ["failed", "passed"],
-        "PROG_MP4_AVC__Playback" : ["failed", "passed"],
+        "PROG_MP4_AVC__Pause" : ["passed"],
+        "PROG_MP4_AVC__PlayRate" : ["passed"],
+        "PROG_MP4_AVC__Playback" : ["passed"],
         "PROG_MP4_AVC__Seek" : ["failed", "passed"],
         "PROG_MP4_EAC3__Pause" : ["failed"],
         "PROG_MP4_EAC3__Playback" : ["failed"],

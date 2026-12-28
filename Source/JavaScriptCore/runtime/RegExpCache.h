@@ -61,23 +61,27 @@ public:
 
     DECLARE_VISIT_AGGREGATE;
 
-    RegExp* lookup(VM&, const WTF::String& patternString, OptionSet<Yarr::Flags>);
+    RegExp* lookup(VM&, StringImpl* patternString, OptionSet<Yarr::Flags>);
+    RegExp* lookup(StringView pattern, OptionSet<Yarr::Flags>);
 
 private:
+    template<typename CharacterType>
+    RegExp* lookupCharacters(std::span<const CharacterType> pattern, OptionSet<Yarr::Flags>);
+
     static constexpr unsigned maxStrongCacheablePatternLength = 256;
 
     static constexpr int maxStrongCacheableEntries = 64;
 
-    void finalize(Handle<Unknown>, void* context) final;
+    FinalizeResult finalize(Handle<Unknown>, void* context) final;
 
     RegExp* ensureEmptyRegExpSlow(VM&);
 
-    RegExp* lookupOrCreate(VM&, const WTF::String& patternString, OptionSet<Yarr::Flags>);
+    RegExp* lookupOrCreate(VM&, StringImpl* patternString, OptionSet<Yarr::Flags>);
     void addToStrongCache(RegExp*);
 
     unsigned m_nextEntryInStrongCache { 0 };
     Lock m_lock;
-    RegExpCacheMap m_weakCache; // Holds all regular expressions currently live.
+    RegExpCacheMap m_weakCache WTF_GUARDED_BY_LOCK(m_lock); // Holds all regular expressions currently live.
     std::array<RegExp*, maxStrongCacheableEntries> m_strongCache { }; // Holds a select few regular expressions that have compiled and executed
     RegExp* m_emptyRegExp { nullptr };
 };

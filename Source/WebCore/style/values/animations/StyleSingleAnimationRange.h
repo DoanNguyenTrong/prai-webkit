@@ -29,8 +29,7 @@
 #include <WebCore/StyleValueTypes.h>
 #include <WebCore/TimelineRangeValue.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 // <single-animation-range-[start|end]> = [ normal | <length-percentage> | <timeline-range-name> <length-percentage>? ]
 // https://drafts.csswg.org/scroll-animations-1/#propdef-animation-range-start
@@ -38,13 +37,26 @@ namespace Style {
 
 enum class SingleAnimationRangeType : bool { Start, End };
 
-using SingleAnimationRangeEdgeOffset = LengthPercentage<CSS::AllUnzoomed>;
+using SingleAnimationRangeEdgeOffset = LengthPercentage<>;
 
-template<SingleAnimationRangeType type>
+template<SingleAnimationRangeType rangeType>
 struct SingleAnimationRangeEdge {
+    static constexpr auto type = rangeType;
     using Base = SingleAnimationRangeEdge<type>;
     using Name = SingleAnimationRangeName;
     using Offset = SingleAnimationRangeEdgeOffset;
+
+    SingleAnimationRangeEdge(Name name, Offset&& offset)
+        : m_name { name }
+        , m_offset { WTF::move(offset) }
+    {
+    }
+
+    SingleAnimationRangeEdge(Name name, std::optional<Offset>&& offset = std::nullopt)
+        : m_name { name }
+        , m_offset { offset ? *offset : defaultOffset() }
+    {
+    }
 
     SingleAnimationRangeEdge(Offset&& offset)
         : SingleAnimationRangeEdge { Name::Omitted, WTF::move(offset) }
@@ -85,7 +97,7 @@ struct SingleAnimationRangeEdge {
 
     bool isNormal() const { return m_name == Name::Normal; }
 
-    template<typename... F> decltype(auto) switchOn(F&&... f) const
+    template<typename... F> decltype(auto) switchOn(NOESCAPE F&&... f) const
     {
         auto visitor = WTF::makeVisitor(std::forward<F>(f)...);
 
@@ -121,24 +133,12 @@ struct SingleAnimationRangeEdge {
     Name name() const { return m_name; }
     const Offset& offset() const LIFETIME_BOUND { return m_offset; }
 
-    static Offset NODELETE defaultOffset();
+    NODELETE static Offset defaultOffset();
     bool hasDefaultOffset() const { return m_offset == defaultOffset(); }
 
-    bool operator==(const SingleAnimationRangeEdge<type>&) const = default;
+    bool operator==(const SingleAnimationRangeEdge&) const = default;
 
 protected:
-    SingleAnimationRangeEdge(Name name, Offset&& offset)
-        : m_name { name }
-        , m_offset { WTF::move(offset) }
-    {
-    }
-
-    SingleAnimationRangeEdge(Name name, std::optional<Offset>&& offset)
-        : m_name { name }
-        , m_offset { offset ? *offset : defaultOffset() }
-    {
-    }
-
     Name m_name { Name::Normal };
     Offset m_offset;
 };
@@ -172,8 +172,8 @@ struct SingleAnimationRange {
 
     bool operator==(const SingleAnimationRange&) const = default;
 
-    static SingleAnimationRange NODELETE defaultForScrollTimeline();
-    static SingleAnimationRange NODELETE defaultForViewTimeline();
+    NODELETE static SingleAnimationRange defaultForScrollTimeline();
+    NODELETE static SingleAnimationRange defaultForViewTimeline();
 
     bool isDefault() const { return start.isNormal() && end.isNormal(); }
 };
@@ -196,8 +196,7 @@ template<> struct DeprecatedCSSValueConversion<SingleAnimationRangeEnd> {
     auto operator()(const CSSValue&) -> std::optional<SingleAnimationRangeEnd>;
 };
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style
 
 DEFINE_VARIANT_LIKE_CONFORMANCE(WebCore::Style::SingleAnimationRangeStart)
 DEFINE_VARIANT_LIKE_CONFORMANCE(WebCore::Style::SingleAnimationRangeEnd)

@@ -34,9 +34,10 @@
 #include "JSWebAssemblyStruct.h"
 #include "WasmCallee.h"
 #include <wtf/FastMalloc.h>
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/MakeString.h>
 
-namespace JSC { namespace Wasm {
+namespace JSC::Wasm {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(BlockSignature);
 
@@ -45,20 +46,14 @@ bool WasmCallableFunction::isJS() const
     return boxedCallee == CalleeBits { &WasmToJSCallee::singleton() };
 }
 
-std::unique_ptr<Segment> Segment::tryCreate(std::optional<I32InitExpr> offset, uint32_t sizeInBytes, Kind kind, uint32_t memoryIndex)
+std::unique_ptr<Segment> Segment::tryCreate(std::optional<I32InitExpr> offset, std::span<const uint8_t> data, SectionPayloadLifetime lifetime, Kind kind, uint32_t memoryIndex)
 {
-    auto result = tryFastZeroedMalloc(allocationSize(sizeInBytes));
-    void* memory;
-    if (!result.getValue(memory))
+    auto bytes = BorrowedOrOwnedBytes::tryCreate(data, lifetime);
+    if (!bytes)
         return nullptr;
 
     ASSERT(kind == Kind::Passive || !!offset);
-    return std::unique_ptr<Segment>(new (memory) Segment(sizeInBytes, kind, WTF::move(offset), memoryIndex));
-}
-
-String makeString(const Name& characters)
-{
-    return WTF::makeString(characters);
+    return makeUnique<Segment>(WTF::move(*bytes), kind, WTF::move(offset), memoryIndex);
 }
 
 #if ASSERT_ENABLED
@@ -87,14 +82,14 @@ void validateWasmValue(uint64_t wasmValue, Type expectedType)
             ASSERT(is<JSWebAssemblyArray>(value));
 
         if (isRefWithTypeIndex(expectedType)) {
-            auto expectedRTT = Wasm::TypeInformation::getCanonicalRTT(expectedType.index);
+            Ref expectedRTT = Wasm::TypeInformation::canonicalRTT(expectedType.index());
             if (expectedRTT->kind() == RTTKind::Function) {
                 ASSERT(is<JSFunction>(value));
                 return;
             }
             auto objectPtr = uncheckedDowncast<WebAssemblyGCObjectBase>(value);
-            auto& objectRTT = objectPtr->rtt();
-            ASSERT(objectRTT.isSubRTT(expectedRTT.get()));
+            Ref objectRTT = objectPtr->rtt();
+            ASSERT(objectRTT->isSubRTT(expectedRTT));
         }
     }
 }
@@ -106,7 +101,7 @@ void BlockSignature::dump(PrintStream& out) const
         out.print("("_s);
         CommaPrinter comma;
         for (FunctionArgCount arg = 0; arg < argumentCount(); ++arg)
-            out.print(comma, makeString(argumentType(arg).kind));
+            out.print(comma, makeString(argumentType(arg).kind()));
         out.print(")"_s);
     }
 
@@ -114,12 +109,12 @@ void BlockSignature::dump(PrintStream& out) const
         CommaPrinter comma;
         out.print(" -> ["_s);
         for (FunctionArgCount ret = 0; ret < returnCount(); ++ret)
-            out.print(comma, makeString(returnType(ret).kind));
+            out.print(comma, makeString(returnType(ret).kind()));
         out.print("]"_s);
     }
 }
 
-} } // namespace JSC::Wasm
+} // namespace JSC::Wasm
 
 namespace WTF {
 

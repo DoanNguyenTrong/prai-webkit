@@ -138,7 +138,7 @@ struct CombinedPrintToStringParamName
 
 #define ANGLE_ALL_TEST_PLATFORMS_ES3                                                   \
     ES3_D3D11(), ES3_OPENGL(), ES3_OPENGLES(), ES3_VULKAN(), ES3_VULKAN_SWIFTSHADER(), \
-        ES3_METAL(),                                                                   \
+        ES3_METAL(), ES3_WEBGPU(),                                                     \
         ES3_VULKAN()                                                                   \
             .enable(Feature::EnableParallelCompileAndLink)                             \
             .enable(Feature::VaryingsRequireMatchingPrecisionInSpirv),                 \
@@ -343,6 +343,16 @@ struct CombinedPrintToStringParamName
         , testName,                                                                                \
         testing::Combine(ANGLE_INSTANTIATE_TEST_PLATFORMS(testName), combine1, combine2, combine3, \
                          combine4, combine5, combine6),                                            \
+        print)
+
+#define ANGLE_INSTANTIATE_TEST_COMBINE_7(testName, print, combine1, combine2, combine3, combine4, \
+                                         combine5, combine6, combine7, first, ...)                 \
+    const std::remove_reference<decltype(first)>::type testName##params[] = {first,               \
+                                                                             ##__VA_ARGS__};       \
+    INSTANTIATE_TEST_SUITE_P(                                                                      \
+        , testName,                                                                                \
+        testing::Combine(ANGLE_INSTANTIATE_TEST_PLATFORMS(testName), combine1, combine2, combine3, \
+                         combine4, combine5, combine6, combine7),                                  \
         print)
 
 // Variants of ANGLE_INSTANTIATE_TEST_COMBINE_N that take a variantName used as

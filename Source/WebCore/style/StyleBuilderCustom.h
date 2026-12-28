@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2013-2014 Google Inc. All rights reserved.
- * Copyright (C) 2014-2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2014-2026 Apple Inc. All rights reserved.
  * Copyright (C) 2025-2026 Samuel Weinig <sam@webkit.org>
  *
  * Redistribution and use in source and binary forms, with or without
@@ -58,15 +58,16 @@
 #include "StylePrimitiveNumericOrKeyword+CSSValueConversion.h"
 #include "StylePrimitiveNumericTypes+CSSValueConversion.h"
 #include "StyleResolveForFont.h"
+#include "StyleResolvedColors.h"
 #include "StyleResolver.h"
+#include "StyleSizeOrKeyword+CSSValueConversion.h"
 #include "StyleTextEdge+CSSValueConversion.h"
 #include "StyleValueTypes+CSSValueConversion.h"
 #include "TextSpacing.h"
 #include "ViewTimeline.h"
 #include <ranges>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 template<typename T>
 decltype(auto) forwardInheritedValue(T&& value)
@@ -91,11 +92,9 @@ public:
     static void applyInitialLetterSpacing(BuilderState&);
     static void applyValueLetterSpacing(BuilderState&, CSSValue&);
 
-#if ENABLE(TEXT_AUTOSIZING)
     static void applyInheritLineHeight(BuilderState&);
     static void applyInitialLineHeight(BuilderState&);
     static void applyValueLineHeight(BuilderState&, CSSValue&);
-#endif
 
     static void applyInheritWordSpacing(BuilderState&);
     static void applyInitialWordSpacing(BuilderState&);
@@ -105,29 +104,23 @@ public:
     static void applyInitialZoom(BuilderState&);
     static void applyValueZoom(BuilderState&, CSSValue&);
 
-    // Custom handling of initial setting only.
-    static void applyInitialBorderTopWidth(BuilderState&);
-    static void applyInitialBorderRightWidth(BuilderState&);
-    static void applyInitialBorderBottomWidth(BuilderState&);
-    static void applyInitialBorderLeftWidth(BuilderState&);
-    static void applyInitialOutlineWidth(BuilderState&);
-    static void applyInitialColumnRuleWidth(BuilderState&);
     static void applyInitialColor(BuilderState&);
+    static void applyValueColor(BuilderState&, CSSValue&);
+    static void applyHighlightInitialColor(BuilderState&);
+    static void applyHighlightInheritColor(BuilderState&);
+    static void applyHighlightValueColor(BuilderState&, CSSValue&);
 
     // Custom handling of value setting only.
-    static void applyValueColor(BuilderState&, CSSValue&);
-    static void applyValueWebkitLocale(BuilderState&, CSSValue&);
     static void applyValueTextOrientation(BuilderState&, CSSValue&);
-#if ENABLE(TEXT_AUTOSIZING)
     static void applyValueWebkitTextSizeAdjust(BuilderState&, CSSValue&);
-#endif
     static void applyValueWebkitTextZoom(BuilderState&, CSSValue&);
     static void applyValueWritingMode(BuilderState&, CSSValue&);
-    static void applyValueFontSizeAdjust(BuilderState&, CSSValue&);
 
 private:
     static void resetUsedZoom(BuilderState&);
 
+    static void applyFontFamilies(BuilderState&, FontFamilies&&);
+    static float adjustFontSizeForGenericFamilyChange(BuilderState&, float size, bool oldFamilyUsedFixedDefaultSize);
     static float largerFontSize(float size);
     static float smallerFontSize(float size);
     static float determineRubyTextSizeMultiplier(BuilderState&);
@@ -180,7 +173,7 @@ void applyValueCoordinatedValueListProperty(BuilderState& builderState, CSSValue
     auto& list = (builderState.style().*listMutableGetter)();
 
     auto set = [&](auto i, auto& item) {
-        if (isValueID(item, CSSValueInitial))
+        if (isValueID(item, CSSValueID::Initial))
             PropertyAccessor { list[i] }.set(PropertyAccessor::initial());
         else
             PropertyAccessor { list[i] }.set(toStyleFromCSSValue<ItemType>(builderState, item));
@@ -229,7 +222,7 @@ inline void BuilderCustom::applyValueZoom(BuilderState& builderState, CSSValue& 
 {
     if (auto* keywordValue = dynamicDowncast<CSSKeywordValue>(value)) {
         switch (keywordValue->valueID()) {
-        case CSSValueNormal:
+        case CSSValueID::Normal:
             resetUsedZoom(builderState);
             builderState.setZoom(Style::ComputedStyle::initialZoom());
             return;
@@ -243,33 +236,6 @@ inline void BuilderCustom::applyValueZoom(BuilderState& builderState, CSSValue& 
     resetUsedZoom(builderState);
     auto zoom = toStyleFromCSSValue<Zoom>(builderState, value);
     builderState.setZoom(isZero(zoom) ? Zoom { 1.0f } : zoom);
-}
-
-void maybeUpdateFontForLetterSpacingOrWordSpacing(BuilderState& builderState, CSSValue& value)
-{
-    // This is unfortunate. It's related to https://github.com/w3c/csswg-drafts/issues/5498.
-    //
-    // From StyleBuilder's point of view, there's a dependency cycle:
-    // letter-spacing accepts an arbitrary <length>, which must be resolved against a font, which must
-    // be selected after all the properties that affect font selection are processed, but letter-spacing
-    // itself affects font selection because it can disable font features. StyleBuilder has some (valid)
-    // ASSERT()s which would fire because of this cycle.
-    //
-    // There isn't *actually* a dependency cycle, though, as none of the font-relative units are
-    // actually sensitive to font features (luckily). The problem is that our StyleBuilder is only
-    // smart enough to consider fonts as one indivisible thing, rather than having the deeper
-    // understanding that different parts of fonts may or may not depend on each other.
-    //
-    // So, we update the font early here, so that if there is a font-relative unit inside the CSSValue,
-    // its font is updated and ready to go. In the worst case there might be a second call to
-    // updateFont() later, but that isn't bad for perf because 1. It only happens twice if there is
-    // actually a font-relative unit passed to letter-spacing or word-spacing, and 2. updateFont() internally
-    // has logic to only do work if the font is actually dirty.
-
-    if (auto* primitiveValue = dynamicDowncast<CSSPrimitiveValue>(value)) {
-        if (primitiveValue->isFontRelativeLength() || primitiveValue->isCalculated())
-            builderState.updateFont();
-    }
 }
 
 inline void BuilderCustom::applyInheritWordSpacing(BuilderState& builderState)
@@ -286,7 +252,6 @@ inline void BuilderCustom::applyInitialWordSpacing(BuilderState& builderState)
 
 void BuilderCustom::applyValueWordSpacing(BuilderState& builderState, CSSValue& value)
 {
-    maybeUpdateFontForLetterSpacingOrWordSpacing(builderState, value);
     builderState.style().setWordSpacing(toStyleFromCSSValue<WordSpacing>(builderState, value));
     builderState.setFontDirty();
 }
@@ -305,49 +270,45 @@ inline void BuilderCustom::applyInitialLetterSpacing(BuilderState& builderState)
 
 inline void BuilderCustom::applyValueLetterSpacing(BuilderState& builderState, CSSValue& value)
 {
-    maybeUpdateFontForLetterSpacingOrWordSpacing(builderState, value);
     builderState.style().setLetterSpacing(toStyleFromCSSValue<LetterSpacing>(builderState, value));
     builderState.setFontDirty();
 }
 
-#if ENABLE(TEXT_AUTOSIZING)
-
 inline void BuilderCustom::applyInheritLineHeight(BuilderState& builderState)
 {
+    builderState.style().setTextAutosizingAdjustedLineHeight(forwardInheritedValue(builderState.parentStyle().textAutosizingAdjustedLineHeight()));
     builderState.style().setLineHeight(forwardInheritedValue(builderState.parentStyle().lineHeight()));
-    builderState.style().setSpecifiedLineHeight(forwardInheritedValue(builderState.parentStyle().specifiedLineHeight()));
 }
 
 inline void BuilderCustom::applyInitialLineHeight(BuilderState& builderState)
 {
+    builderState.style().setTextAutosizingAdjustedLineHeight(ComputedStyle::initialLineHeight());
     builderState.style().setLineHeight(ComputedStyle::initialLineHeight());
-    builderState.style().setSpecifiedLineHeight(ComputedStyle::initialSpecifiedLineHeight());
 }
 
-static inline float computeBaseSpecifiedFontSize(const Document& document, const ComputedStyle& style, bool percentageAutosizingEnabled)
+static inline float computeBaseComputedFontSize(const Document& document, const ComputedStyle& style)
 {
-    float result = style.specifiedFontSize();
-    auto* frame = document.frame();
+    float result = style.fontSize();
+    RefPtr frame = document.frame();
     if (frame && style.textZoom() != TextZoom::Reset)
         result *= frame->textZoomFactor();
     result *= style.usedZoom();
-    if (percentageAutosizingEnabled
-        && (!document.settings().textAutosizingUsesIdempotentMode() || document.settings().idempotentModeAutosizingOnlyHonorsPercentages()))
-        result *= style.textSizeAdjust().multiplier();
+    if (auto multiplier = style.textSizeAdjust().usedFontSizeMultiplier(document))
+        result *= *multiplier;
     return result;
 }
 
 static inline float computeLineHeightMultiplierDueToFontSize(const Document& document, const ComputedStyle& style, const CSSValue& value)
 {
-    bool percentageAutosizingEnabled = document.settings().textAutosizingEnabled() && style.textSizeAdjust().isPercentage();
+    bool percentageAutosizingEnabled = document.textAutosizingEnabled() && style.textSizeAdjust().isPercentage();
 
     if (RefPtr primitiveValue = dynamicDowncast<CSSPrimitiveValue>(value); primitiveValue && primitiveValue->isLength()) {
         auto minimumFontSize = document.settings().minimumFontSize();
         if (minimumFontSize > 0) {
-            auto specifiedFontSize = computeBaseSpecifiedFontSize(document, style, percentageAutosizingEnabled);
+            auto computedFontSize = computeBaseComputedFontSize(document, style);
             // Small font sizes cause a preposterously large (near infinity) line-height. Add a fuzz-factor of 1px which opts out of
             // boosted line-height.
-            if (specifiedFontSize < minimumFontSize && specifiedFontSize >= 1) {
+            if (computedFontSize < minimumFontSize && computedFontSize >= 1) {
                 // FIXME: There are two settings which are relevant here: minimum font size, and minimum logical font size (as
                 // well as things like the zoom property, text zoom on the page, and text autosizing). The minimum logical font
                 // size is nonzero by default, and already incorporated into the computed font size, so if we just use the ratio
@@ -358,7 +319,7 @@ static inline float computeLineHeightMultiplierDueToFontSize(const Document& doc
 
                 // This calculation matches the line-height computed size calculation in
                 // TextAutoSizing::Value::adjustTextNodeSizes().
-                auto scaleChange = minimumFontSize / specifiedFontSize;
+                auto scaleChange = minimumFontSize / computedFontSize;
                 return scaleChange;
             }
         }
@@ -378,7 +339,7 @@ inline void BuilderCustom::applyValueLineHeight(BuilderState& builderState, CSSV
 
     auto lineHeight = toStyleFromCSSValue<LineHeight>(builderState, value, 1.0f);
 
-    auto computedLineHeight = [&] -> LineHeight {
+    auto textAutosizingAdjustedLineHeight = [&] -> LineHeight {
         if (lineHeight.isNormal())
             return lineHeight;
 
@@ -389,15 +350,8 @@ inline void BuilderCustom::applyValueLineHeight(BuilderState& builderState, CSSV
         return toStyleFromCSSValue<LineHeight>(builderState, value, multiplier);
     }();
 
-    builderState.style().setLineHeight(WTF::move(computedLineHeight));
-    builderState.style().setSpecifiedLineHeight(WTF::move(lineHeight));
-}
-
-#endif
-
-inline void BuilderCustom::applyValueWebkitLocale(BuilderState& builderState, CSSValue& value)
-{
-    builderState.setFontDescriptionSpecifiedLocale(toStyleFromCSSValue<WebkitLocale>(builderState, value));
+    builderState.style().setTextAutosizingAdjustedLineHeight(WTF::move(textAutosizingAdjustedLineHeight));
+    builderState.style().setLineHeight(WTF::move(lineHeight));
 }
 
 inline void BuilderCustom::applyValueWritingMode(BuilderState& builderState, CSSValue& value)
@@ -411,13 +365,11 @@ inline void BuilderCustom::applyValueTextOrientation(BuilderState& builderState,
     builderState.setTextOrientation(fromCSSValue<TextOrientation>(value));
 }
 
-#if ENABLE(TEXT_AUTOSIZING)
 inline void BuilderCustom::applyValueWebkitTextSizeAdjust(BuilderState& builderState, CSSValue& value)
 {
     builderState.style().setTextSizeAdjust(toStyleFromCSSValue<TextSizeAdjust>(builderState, value));
     builderState.setFontDirty();
 }
-#endif
 
 inline void BuilderCustom::applyValueWebkitTextZoom(BuilderState& builderState, CSSValue& value)
 {
@@ -425,98 +377,59 @@ inline void BuilderCustom::applyValueWebkitTextZoom(BuilderState& builderState, 
     builderState.setFontDirty();
 }
 
-inline void BuilderCustom::applyInitialFontFamily(BuilderState& builderState)
+inline float BuilderCustom::adjustFontSizeForGenericFamilyChange(BuilderState& builderState, float size, bool oldFamilyUsedFixedDefaultSize)
 {
     auto& fontDescription = builderState.fontDescription();
-    auto initialDesc = FontCascadeDescription();
+    bool usesFixedDefaultSize = fontDescription.useFixedDefaultSize();
+    if (usesFixedDefaultSize == oldFamilyUsedFixedDefaultSize)
+        return size;
 
-    // We need to adjust the size to account for the generic family change from monospace to non-monospace.
-    if (fontDescription.useFixedDefaultSize()) {
-        if (CSSValueID sizeIdentifier = fontDescription.keywordSizeAsIdentifier())
-            builderState.setFontDescriptionFontSize(fontSizeForKeyword(sizeIdentifier, false, builderState.document()));
-    }
+    if (auto sizeIdentifier = fontDescription.keywordSizeAsIdentifier(); sizeIdentifier != CSSValueID::Invalid)
+        return fontSizeForKeyword(sizeIdentifier, usesFixedDefaultSize, protect(builderState.document()));
 
-    if (!initialDesc.firstFamily().name.isEmpty())
-        builderState.setFontDescriptionFamilies(FontFamilies { initialDesc.families(), fontDescription.hasAuthorSpecifiedNonGenericPrimaryFont() });
+    if (fontDescription.isAbsoluteSize())
+        return size;
+
+    auto fixedSize = builderState.document().settings().defaultFixedFontSize();
+    auto defaultSize = builderState.document().settings().defaultFontSize();
+    float fixedScaleFactor = fixedSize && defaultSize ? static_cast<float>(fixedSize) / defaultSize : 1;
+    return usesFixedDefaultSize ? size * fixedScaleFactor : size / fixedScaleFactor;
+}
+
+inline void BuilderCustom::applyFontFamilies(BuilderState& builderState, FontFamilies&& families)
+{
+    bool oldFamilyUsedFixedDefaultSize = builderState.fontDescription().useFixedDefaultSize();
+    builderState.setFontDescriptionFamilies(WTF::move(families));
+    if (builderState.fontDescription().useFixedDefaultSize() == oldFamilyUsedFixedDefaultSize)
+        return;
+
+    builderState.setFontDescriptionFontSize(adjustFontSizeForGenericFamilyChange(builderState, builderState.fontDescription().computedSize(), oldFamilyUsedFixedDefaultSize));
+}
+
+inline void BuilderCustom::applyInitialFontFamily(BuilderState& builderState)
+{
+    applyFontFamilies(builderState, FontFamilies { standardFamily, FontFamilyKind::Generic });
 }
 
 inline void BuilderCustom::applyInheritFontFamily(BuilderState& builderState)
 {
-    builderState.setFontDescriptionFamilies(forwardInheritedValue(builderState.parentStyle().fontFamily()));
+    applyFontFamilies(builderState, forwardInheritedValue(protect(builderState.parentStyle())->fontFamily()));
 }
 
 inline void BuilderCustom::applyValueFontFamily(BuilderState& builderState, CSSValue& value)
 {
-    auto& fontDescription = builderState.fontDescription();
-
-    // Before mapping in a new font-family property, we should reset the generic family.
-    bool oldFamilyUsedFixedDefaultSize = fontDescription.useFixedDefaultSize();
-
-    builderState.setFontDescriptionFamilies(toStyleFromCSSValue<FontFamilies>(builderState, value));
-
-    if (fontDescription.useFixedDefaultSize() != oldFamilyUsedFixedDefaultSize) {
-        if (CSSValueID sizeIdentifier = fontDescription.keywordSizeAsIdentifier())
-            builderState.setFontDescriptionFontSize(fontSizeForKeyword(sizeIdentifier, !oldFamilyUsedFixedDefaultSize, builderState.document()));
-    }
-}
-
-inline void BuilderCustom::applyInitialBorderTopWidth(BuilderState& builderState)
-{
-    if (!builderState.cssToLengthConversionData().evaluationTimeZoomEnabled())
-        builderState.style().setBorderTopWidth(LineWidth::snapLengthAsBorderWidth(3.0f * builderState.style().usedZoom(), builderState.style().deviceScaleFactor()));
-    else
-        builderState.style().setBorderTopWidth(ComputedStyle::initialBorderTopWidth());
-}
-
-inline void BuilderCustom::applyInitialBorderRightWidth(BuilderState& builderState)
-{
-    if (!builderState.cssToLengthConversionData().evaluationTimeZoomEnabled())
-        builderState.style().setBorderRightWidth(LineWidth::snapLengthAsBorderWidth(3.0f * builderState.style().usedZoom(), builderState.style().deviceScaleFactor()));
-    else
-        builderState.style().setBorderRightWidth(ComputedStyle::initialBorderRightWidth());
-}
-
-inline void BuilderCustom::applyInitialBorderBottomWidth(BuilderState& builderState)
-{
-    if (!builderState.cssToLengthConversionData().evaluationTimeZoomEnabled())
-        builderState.style().setBorderBottomWidth(LineWidth::snapLengthAsBorderWidth(3.0f * builderState.style().usedZoom(), builderState.style().deviceScaleFactor()));
-    else
-        builderState.style().setBorderBottomWidth(ComputedStyle::initialBorderBottomWidth());
-}
-
-inline void BuilderCustom::applyInitialBorderLeftWidth(BuilderState& builderState)
-{
-    if (!builderState.cssToLengthConversionData().evaluationTimeZoomEnabled())
-        builderState.style().setBorderLeftWidth(LineWidth::snapLengthAsBorderWidth(3.0f * builderState.style().usedZoom(), builderState.style().deviceScaleFactor()));
-    else
-        builderState.style().setBorderLeftWidth(ComputedStyle::initialBorderLeftWidth());
-}
-
-inline void BuilderCustom::applyInitialOutlineWidth(BuilderState& builderState)
-{
-    if (!builderState.cssToLengthConversionData().evaluationTimeZoomEnabled())
-        builderState.style().setOutlineWidth(LineWidth::snapLengthAsBorderWidth(3.0f * builderState.style().usedZoom(), builderState.style().deviceScaleFactor()));
-    else
-        builderState.style().setOutlineWidth(ComputedStyle::initialOutlineWidth());
-}
-
-inline void BuilderCustom::applyInitialColumnRuleWidth(BuilderState& builderState)
-{
-    if (!builderState.cssToLengthConversionData().evaluationTimeZoomEnabled())
-        builderState.style().setColumnRuleWidth(LineWidth::snapLengthAsBorderWidth(3.0f * builderState.style().usedZoom(), builderState.style().deviceScaleFactor()));
-    else
-        builderState.style().setColumnRuleWidth(ComputedStyle::initialColumnRuleWidth());
+    applyFontFamilies(builderState, toStyleFromCSSValue<FontFamilies>(builderState, value));
 }
 
 inline void BuilderCustom::applyInitialFontSize(BuilderState& builderState)
 {
     auto fontDescription = builderState.fontDescription();
-    float size = fontSizeForKeyword(CSSValueMedium, fontDescription.useFixedDefaultSize(), builderState.document());
+    float size = fontSizeForKeyword(CSSValueID::Medium, fontDescription.useFixedDefaultSize(), protect(builderState.document()));
 
     if (size < 0)
         return;
 
-    fontDescription.setKeywordSizeFromIdentifier(CSSValueMedium);
+    fontDescription.setKeywordSizeFromIdentifier(CSSValueID::Medium);
     builderState.setFontSize(fontDescription, size);
     builderState.setFontDescription(WTF::move(fontDescription));
 }
@@ -524,13 +437,13 @@ inline void BuilderCustom::applyInitialFontSize(BuilderState& builderState)
 inline void BuilderCustom::applyInheritFontSize(BuilderState& builderState)
 {
     const auto& parentFontDescription = builderState.parentStyle().fontDescription();
-    float size = parentFontDescription.specifiedSize();
+    float size = parentFontDescription.computedSize();
 
     if (size < 0)
         return;
 
     builderState.setFontDescriptionKeywordSize(parentFontDescription.keywordSize());
-    builderState.setFontDescriptionFontSize(size);
+    builderState.setFontDescriptionFontSize(adjustFontSizeForGenericFamilyChange(builderState, size, parentFontDescription.useFixedDefaultSize()));
 }
 
 // When the CSS keyword "larger" is used, this function will attempt to match within the keyword
@@ -632,41 +545,41 @@ inline float BuilderCustom::determineMathDepthScale(BuilderState& builderState)
 inline void BuilderCustom::applyValueFontSize(BuilderState& builderState, CSSValue& value)
 {
     auto& fontDescription = builderState.fontDescription();
-    builderState.setFontDescriptionKeywordSizeFromIdentifier(CSSValueInvalid);
+    builderState.setFontDescriptionKeywordSizeFromIdentifier(CSSValueID::Invalid);
 
-    float parentSize = builderState.parentStyle().fontDescription().specifiedSize();
+    float parentSize = builderState.parentStyle().fontDescription().computedSize();
     bool parentIsAbsoluteSize = builderState.parentStyle().fontDescription().isAbsoluteSize();
 
     float size = 0;
     if (RefPtr keywordValue = dynamicDowncast<CSSKeywordValue>(value)) {
         auto ident = keywordValue->valueID();
-        builderState.setFontDescriptionIsAbsoluteSize((parentIsAbsoluteSize && (ident == CSSValueLarger || ident == CSSValueSmaller || ident == CSSValueWebkitRubyText || ident == CSSValueMath)) || CSSPropertyParserHelpers::isSystemFontShorthand(ident));
+        builderState.setFontDescriptionIsAbsoluteSize((parentIsAbsoluteSize && (ident == CSSValueID::Larger || ident == CSSValueID::Smaller || ident == CSSValueID::WebkitRubyText || ident == CSSValueID::Math)) || CSSPropertyParserHelpers::isSystemFontShorthand(ident));
 
         if (CSSPropertyParserHelpers::isSystemFontShorthand(ident))
             size = SystemFontDatabase::singleton().systemFontShorthandSize(CSSPropertyParserHelpers::lowerFontShorthand(ident));
 
         switch (ident) {
-        case CSSValueXxSmall:
-        case CSSValueXSmall:
-        case CSSValueSmall:
-        case CSSValueMedium:
-        case CSSValueLarge:
-        case CSSValueXLarge:
-        case CSSValueXxLarge:
-        case CSSValueXxxLarge:
-            size = fontSizeForKeyword(ident, fontDescription.useFixedDefaultSize(), builderState.document());
+        case CSSValueID::XxSmall:
+        case CSSValueID::XSmall:
+        case CSSValueID::Small:
+        case CSSValueID::Medium:
+        case CSSValueID::Large:
+        case CSSValueID::XLarge:
+        case CSSValueID::XxLarge:
+        case CSSValueID::XxxLarge:
+            size = fontSizeForKeyword(ident, fontDescription.useFixedDefaultSize(), protect(builderState.document()));
             builderState.setFontDescriptionKeywordSizeFromIdentifier(ident);
             break;
-        case CSSValueLarger:
+        case CSSValueID::Larger:
             size = largerFontSize(parentSize);
             break;
-        case CSSValueSmaller:
+        case CSSValueID::Smaller:
             size = smallerFontSize(parentSize);
             break;
-        case CSSValueMath:
+        case CSSValueID::Math:
             size = determineMathDepthScale(builderState) * parentSize;
             break;
-        case CSSValueWebkitRubyText:
+        case CSSValueID::WebkitRubyText:
             size = determineRubyTextSizeMultiplier(builderState) * parentSize;
             break;
         default:
@@ -676,9 +589,7 @@ inline void BuilderCustom::applyValueFontSize(BuilderState& builderState, CSSVal
         // FIXME: Checking `primitiveValue->isPercentageOrParentFontRelativeLength()` is not sufficient to determine if any parent relative length units have been used, as arbitrary calc() expressions may contain them as well. For example, `font-size: calc(1px + 1em)`.
         builderState.setFontDescriptionIsAbsoluteSize(parentIsAbsoluteSize || !primitiveValue->isPercentageOrParentFontRelativeLength());
 
-        auto conversionData = builderState.cssToLengthConversionData().copyForFontSize();
-
-        using StyleType = LengthPercentage<CSS::NonnegativeUnzoomed, float>;
+        using StyleType = LengthPercentage<CSS::Nonnegative>;
 
         auto handleLength = [](const auto& length) -> float { return length.resolveZoom(ZoomFactor::none()); };
         auto handlePercentage = [&](const auto& percentage) -> float { return percentage.value * parentSize / 100.0f; };
@@ -688,7 +599,7 @@ inline void BuilderCustom::applyValueFontSize(BuilderState& builderState, CSSVal
             [&](const CSSPrimitiveValue::Calc& calc) -> float {
                 using CSSRaw = typename StyleType::CSS::Raw;
 
-                auto resolved = toStyle(CSS::UnevaluatedCalc<CSSRaw> { calc }, conversionData);
+                auto resolved = toStyle(CSS::UnevaluatedCalc<CSSRaw> { calc }, builderState);
                 return WTF::switchOn(resolved,
                     [&](const typename StyleType::Dimension& length) {
                         return handleLength(length);
@@ -706,9 +617,9 @@ inline void BuilderCustom::applyValueFontSize(BuilderState& builderState, CSSVal
                 using CSSPercentageRaw = typename StyleType::Percentage::CSS::Raw;
 
                 if (auto unit = CSSDimensionRaw::UnitTraits::validate(raw.unit))
-                    return handleLength(toStyle(CSSDimensionRaw(*unit, raw.value), conversionData));
+                    return handleLength(toStyle(CSSDimensionRaw(*unit, raw.value), builderState));
                 if (auto unit = CSSPercentageRaw::UnitTraits::validate(raw.unit))
-                    return handlePercentage(toStyle(CSSPercentageRaw(*unit, raw.value), conversionData));
+                    return handlePercentage(toStyle(CSSPercentageRaw(*unit, raw.value), builderState));
 
                 builderState.setCurrentPropertyInvalidAtComputedValueTime();
                 return 0;
@@ -722,43 +633,126 @@ inline void BuilderCustom::applyValueFontSize(BuilderState& builderState, CSSVal
     if (size < 0)
         return;
 
-    builderState.setFontDescriptionFontSize(std::min(maximumAllowedFontSize, size));
+    builderState.setFontDescriptionFontSize(adjustFontSizeForGenericFamilyChange(builderState, std::min(maximumAllowedFontSize, size), builderState.parentStyle().fontDescription().useFixedDefaultSize()));
 }
 
 // CanvasText is the initial color according to spec.
 // https://www.w3.org/TR/css-color-4/#the-color-property
+// FIXME: the logic is almost identical to applyValueColor, so we should de-duplicate it.
 inline void BuilderCustom::applyInitialColor(BuilderState& builderState)
 {
-    const CSS::Color initialColor { CSS::KeywordColor { CSSValueCanvastext } };
+    const CSS::Color initialColor { CSS::KeywordColor { CSSValueID::Canvastext } };
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    bool axCustomColorModeActive = protect(builderState.document())->isAXCustomColorModeActive();
+#endif
 
     if (builderState.applyPropertyToRegularStyle()) {
         auto styleColor = toStyle(initialColor, builderState, ForVisitedLink::No);
-        builderState.style().setColor(styleColor.resolveColor(builderState.parentStyle().color()));
-    }
-    if (builderState.applyPropertyToVisitedLinkStyle()) {
-        auto styleColor = toStyle(initialColor, builderState, ForVisitedLink::Yes);
-        builderState.style().setVisitedLinkColor(styleColor.resolveColor(builderState.parentStyle().visitedLinkColor()));
+        builderState.style().setColor(styleColor.resolveColor(ResolvedColors::fromStyle(protect(builderState.parentStyle()), StyleColorOptionsPurpose::ComputedStyle)));
+#if ENABLE(ADAPTIVE_DARK_MODE)
+        if (axCustomColorModeActive)
+            builderState.style().setOverrideColor(styleColor.resolveColor(ResolvedColors::fromStyle(builderState.parentStyle(), StyleColorOptionsPurpose::Rendering)));
+#endif
     }
 
-    builderState.style().setDisallowsFastPathInheritance();
+    if (builderState.applyPropertyToVisitedLinkStyle()) {
+        auto styleColor = toStyle(initialColor, builderState, ForVisitedLink::Yes);
+        builderState.style().setVisitedLinkColor(styleColor.resolveColor(ResolvedColors::fromVisitedLinkStyle(protect(builderState.parentStyle()), StyleColorOptionsPurpose::ComputedStyle)));
+#if ENABLE(ADAPTIVE_DARK_MODE)
+        if (axCustomColorModeActive)
+            builderState.style().setOverrideVisitedLinkColor(styleColor.resolveColor(ResolvedColors::fromVisitedLinkStyle(builderState.parentStyle(), StyleColorOptionsPurpose::Rendering)));
+#endif
+    }
+
+    builderState.setDisallowsFastPathInheritance();
     builderState.style().setHasExplicitlySetColor(builderState.isAuthorOrigin());
 }
 
 // For the color property, "currentcolor" is actually the inherited computed color.
 inline void BuilderCustom::applyValueColor(BuilderState& builderState, CSSValue& value)
 {
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    bool axCustomColorModeActive = protect(builderState.document())->isAXCustomColorModeActive();
+#endif
+
+    CheckedRef parentStyle = builderState.parentStyle();
+
     if (builderState.applyPropertyToRegularStyle()) {
         auto color = toStyleFromCSSValue<Color>(builderState, value, ForVisitedLink::No);
-        builderState.style().setColor(color.resolveColor(builderState.parentStyle().color()));
-    }
-    if (builderState.applyPropertyToVisitedLinkStyle()) {
-        auto color = toStyleFromCSSValue<Color>(builderState, value, ForVisitedLink::Yes);
-        builderState.style().setVisitedLinkColor(color.resolveColor(builderState.parentStyle().visitedLinkColor()));
+        builderState.style().setColor(color.resolveColor(ResolvedColors::fromStyle(parentStyle, StyleColorOptionsPurpose::ComputedStyle)));
+#if ENABLE(ADAPTIVE_DARK_MODE)
+        if (axCustomColorModeActive)
+            builderState.style().setOverrideColor(color.resolveColor(ResolvedColors::fromStyle(parentStyle, StyleColorOptionsPurpose::Rendering)));
+#endif
     }
 
-    builderState.style().setDisallowsFastPathInheritance();
+    if (builderState.applyPropertyToVisitedLinkStyle()) {
+        auto color = toStyleFromCSSValue<Color>(builderState, value, ForVisitedLink::Yes);
+        builderState.style().setVisitedLinkColor(color.resolveColor(ResolvedColors::fromVisitedLinkStyle(parentStyle, StyleColorOptionsPurpose::ComputedStyle)));
+#if ENABLE(ADAPTIVE_DARK_MODE)
+        if (axCustomColorModeActive)
+            builderState.style().setOverrideVisitedLinkColor(color.resolveColor(ResolvedColors::fromVisitedLinkStyle(parentStyle, StyleColorOptionsPurpose::Rendering)));
+#endif
+    }
+
+    builderState.setDisallowsFastPathInheritance();
     builderState.style().setHasExplicitlySetColor(builderState.isAuthorOrigin());
 }
 
-} // namespace Style
-} // namespace WebCore
+inline void BuilderCustom::applyHighlightInitialColor(BuilderState& builderState)
+{
+    applyInitialColor(builderState);
+
+    if (builderState.applyPropertyToRegularStyle())
+        builderState.style().setColorForHighlight(Color { builderState.style().color() });
+}
+
+// currentcolor in a highlight pseudo-element is the originating element's color, so the chain
+// inherits the unresolved value and each level resolves it against its own originating element.
+// At the start of the chain the inherited value is the initial one, currentcolor.
+// https://drafts.csswg.org/css-pseudo-4/#highlight-cascade
+inline void BuilderCustom::applyHighlightInheritColor(BuilderState& builderState)
+{
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    bool axCustomColorModeActive = protect(builderState.document())->isAXCustomColorModeActive();
+#endif
+
+    CheckedPtr parentHighlightStyle = builderState.parentHighlightStyle();
+    auto& inheritedColor = parentHighlightStyle ? parentHighlightStyle->colorForHighlight() : Color::currentColor();
+
+    if (builderState.applyPropertyToRegularStyle()) {
+        builderState.style().setColor(inheritedColor.resolveColor(ResolvedColors::fromStyle(protect(builderState.parentStyle()), StyleColorOptionsPurpose::ComputedStyle)));
+#if ENABLE(ADAPTIVE_DARK_MODE)
+        if (axCustomColorModeActive)
+            builderState.style().setOverrideColor(inheritedColor.resolveColor(ResolvedColors::fromStyle(builderState.parentStyle(), StyleColorOptionsPurpose::Rendering)));
+#endif
+        builderState.style().setColorForHighlight(Color { inheritedColor });
+    }
+    // FIXME: visitedLinkColor needs its own unresolved value for this.
+    if (builderState.applyPropertyToVisitedLinkStyle()) {
+        builderState.style().setVisitedLinkColor(inheritedColor.resolveColor(ResolvedColors::fromVisitedLinkStyle(protect(builderState.parentStyle()), StyleColorOptionsPurpose::ComputedStyle)));
+#if ENABLE(ADAPTIVE_DARK_MODE)
+        if (axCustomColorModeActive)
+            builderState.style().setOverrideVisitedLinkColor(inheritedColor.resolveColor(ResolvedColors::fromVisitedLinkStyle(builderState.parentStyle(), StyleColorOptionsPurpose::Rendering)));
+#endif
+    }
+
+    builderState.setDisallowsFastPathInheritance();
+    // Builder::applyHighlightInheritance() calls this with no declaration, so the origin comes from
+    // the source style instead.
+    // FIXME: At the start of the chain the source is the originating element, so a color set on the
+    // element makes the highlight look like it set one itself. Painting uses this bit to decide whether
+    // the highlight overrides the text color of the layers below it.
+    CheckedRef sourceStyle = parentHighlightStyle ? *parentHighlightStyle : builderState.parentStyle();
+    builderState.style().setHasExplicitlySetColor(builderState.isAuthorOrigin() || sourceStyle->hasExplicitlySetColor());
+}
+
+inline void BuilderCustom::applyHighlightValueColor(BuilderState& builderState, CSSValue& value)
+{
+    applyValueColor(builderState, value);
+
+    if (builderState.applyPropertyToRegularStyle())
+        builderState.style().setColorForHighlight(toStyleFromCSSValue<Color>(builderState, value, ForVisitedLink::No));
+}
+
+} // namespace WebCore::Style

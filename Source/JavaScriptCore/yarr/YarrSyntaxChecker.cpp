@@ -27,40 +27,43 @@
 #include "config.h"
 #include "YarrSyntaxChecker.h"
 
+#include "Options.h"
 #include "YarrFlags.h"
 #include "YarrParser.h"
 
-namespace JSC { namespace Yarr {
+namespace JSC::Yarr {
 
 class SyntaxChecker {
 public:
-    void NODELETE assertionBOL() { }
-    void NODELETE assertionEOL() { }
-    void NODELETE assertionWordBoundary(bool) { }
-    void NODELETE atomPatternCharacter(char32_t, bool) { }
-    void NODELETE atomBuiltInCharacterClass(BuiltInCharacterClassID, bool) { }
-    void NODELETE atomCharacterClassBegin(bool = false) { }
-    void NODELETE atomCharacterClassAtom(char16_t) { }
-    void NODELETE atomCharacterClassRange(char16_t, char16_t) { }
-    void NODELETE atomCharacterClassBuiltIn(BuiltInCharacterClassID, bool) { }
-    void NODELETE atomClassStringDisjunction(Vector<Vector<char32_t>>&) { }
-    void NODELETE atomCharacterClassSetOp(CharacterClassSetOp) { }
-    void NODELETE atomCharacterClassPushNested(bool) { }
-    void NODELETE atomCharacterClassPopNested(bool) { }
-    void NODELETE atomCharacterClassEnd() { }
-    void NODELETE atomParenthesesSubpatternBegin(bool, std::optional<String> = std::nullopt) { }
-    void NODELETE atomParentheticalAssertionBegin(bool, MatchDirection) { }
-    void NODELETE atomParentheticalModifierBegin(OptionSet<Flags>, OptionSet<Flags>) { }
-    void NODELETE atomParenthesesEnd() { }
-    void NODELETE atomBackReference(unsigned) { }
-    void NODELETE atomNamedBackReference(const String&) { }
-    void NODELETE atomNamedForwardReference(const String&) { }
-    void NODELETE quantifyAtom(unsigned, unsigned, bool) { }
-    void NODELETE disjunction(CreateDisjunctionPurpose) { }
-    void NODELETE resetForReparsing() { }
+    NODELETE void assertionBOL() { }
+    NODELETE void assertionEOL() { }
+    NODELETE void assertionBOI() { }
+    NODELETE void assertionEOI(bool) { }
+    NODELETE void assertionWordBoundary(bool) { }
+    NODELETE void atomPatternCharacter(char32_t, bool) { }
+    NODELETE void atomBuiltInCharacterClass(BuiltInCharacterClassID, bool) { }
+    NODELETE void atomCharacterClassBegin(bool = false) { }
+    NODELETE void atomCharacterClassAtom(char16_t) { }
+    NODELETE void atomCharacterClassRange(char16_t, char16_t) { }
+    NODELETE void atomCharacterClassBuiltIn(BuiltInCharacterClassID, bool) { }
+    NODELETE void atomClassStringDisjunction(Vector<Vector<char32_t>>&) { }
+    NODELETE void atomCharacterClassSetOp(CharacterClassSetOp) { }
+    NODELETE void atomCharacterClassPushNested(bool) { }
+    NODELETE void atomCharacterClassPopNested(bool) { }
+    NODELETE void atomCharacterClassEnd() { }
+    NODELETE void atomParenthesesSubpatternBegin(bool, std::optional<RefPtr<StringImpl>> = std::nullopt) { }
+    NODELETE void atomParentheticalAssertionBegin(bool, MatchDirection) { }
+    NODELETE void atomParentheticalModifierBegin(OptionSet<Flags>, OptionSet<Flags>) { }
+    NODELETE void atomParenthesesEnd() { }
+    NODELETE void atomBackReference(unsigned) { }
+    NODELETE void atomNamedBackReference(StringImpl*) { }
+    NODELETE void atomNamedForwardReference(StringImpl*) { }
+    NODELETE void quantifyAtom(unsigned, unsigned, bool) { }
+    NODELETE void disjunction(CreateDisjunctionPurpose) { }
+    NODELETE void resetForReparsing() { }
 
-    constexpr static bool NODELETE abortedDueToError() { return false; }
-    constexpr static ErrorCode NODELETE abortErrorCode() { return ErrorCode::NoError; }
+    NODELETE constexpr static bool abortedDueToError() { return false; }
+    NODELETE constexpr static ErrorCode abortErrorCode() { return ErrorCode::NoError; }
 };
 static_assert(YarrSyntaxCheckable<SyntaxChecker>);
 
@@ -72,7 +75,7 @@ ErrorCode checkSyntax(StringView pattern, StringView flags)
     if (!parsedFlags)
         return ErrorCode::InvalidRegularExpressionFlags;
 
-    return parse(syntaxChecker, pattern, compileMode(parsedFlags));
+    return parse(syntaxChecker, pattern, compileMode(parsedFlags), quantifyInfinite, true, Options::useRegExpBufferBoundaries());
 }
 
-}} // JSC::Yarr
+} // namespace JSC::Yarr

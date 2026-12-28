@@ -50,8 +50,8 @@ void VideoTrackPrivateMediaSourceAVFObjC::resetPropertiesFromTrack()
     setTrackIndex(m_impl->index());
     setKind(m_impl->videoKind());
     setId(m_impl->id());
-    setLabel(m_impl->label().isolatedCopy());
-    setLanguage(m_impl->language().isolatedCopy());
+    setLabel(m_impl->label());
+    setLanguage(m_impl->language());
     setConfiguration(m_impl->videoTrackConfiguration());
 }
 
@@ -62,7 +62,7 @@ AVAssetTrack* VideoTrackPrivateMediaSourceAVFObjC::assetTrack() const
 
 FloatSize VideoTrackPrivateMediaSourceAVFObjC::naturalSize() const
 {
-    return FloatSize([assetTrack() naturalSize]);
+    return FloatSize([protect(assetTrack()) naturalSize]);
 }
 
 }

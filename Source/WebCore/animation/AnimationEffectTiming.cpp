@@ -167,7 +167,11 @@ BasicEffectTiming AnimationEffectTiming::getBasicTiming(const ResolutionData& da
             // Set unlimited current time based on the first matching condition:
             // - start time is resolved: (timeline time - start time) × playback rate
             // - Otherwise: animation's current time
-            auto unlimitedCurrentTime = (data.startTime && data.timelineTime) ? (*data.timelineTime - *data.startTime) * data.playbackRate : *data.localTime;
+            // An unresolved timeline time leaves the first case unresolved, and so leaves
+            // "effective timeline progress" below neither 0 nor 1.
+            if (data.startTime && !data.timelineTime)
+                return false;
+            auto unlimitedCurrentTime = data.startTime ? (*data.timelineTime - *data.startTime) * data.playbackRate : *data.localTime;
             // Let effective timeline time be unlimited current time / animation’s playback rate + effective start time
             auto effectiveTimelineTime = unlimitedCurrentTime / data.playbackRate + effectiveStartTime;
             // Let effective timeline progress be effective timeline time / timeline duration
@@ -226,8 +230,13 @@ BasicEffectTiming AnimationEffectTiming::getBasicTiming(const ResolutionData& da
         }
 
         // If the animation effect is in the active phase, return the result of evaluating local time - start delay.
+        // Since the phase boundaries are compared with a tolerance, an animation effect in the active phase can have a local time
+        // marginally outside of its active interval, for instance when an animation playing backwards starts from the end of its
+        // effect. We clamp the result since an active time past the active duration would otherwise yield a simple iteration
+        // progress close to zero, instead of the 1.0 required at the end of the active interval, and thus a current iteration
+        // that is one too high.
         if (phase == AnimationEffectPhase::Active)
-            return *localTime - startDelay;
+            return std::max(std::min(*localTime - startDelay, activeDuration), localTime->matchingZero());
 
         // If the animation effect is in the after phase, the result depends on the first matching
         // condition from the following,
@@ -281,6 +290,15 @@ ResolvedEffectTiming AnimationEffectTiming::resolve(const ResolutionData& data) 
 
         // 3. Return the result of calculating overall progress + iteration start.
         overallProgress += iterationStart;
+
+        // At the end of the active interval, floating-point error can leave the overall progress marginally off the whole number
+        // it should be, for instance (0.1s × 3) / 0.1s is 3.0000000000000004 for 3 iterations of 0.1s, which would yield a simple
+        // iteration progress close to 0 in an extra iteration rather than 1.0 at the end of the last one.
+        if (activeTime->approximatelyEqualTo(activeDuration)) {
+            if (auto roundedOverallProgress = std::round(overallProgress); WTF::areEssentiallyEqual(overallProgress, roundedOverallProgress))
+                overallProgress = roundedOverallProgress;
+        }
+
         return std::abs(overallProgress);
     }();
 
@@ -418,6 +436,20 @@ ResolvedEffectTiming AnimationEffectTiming::resolve(const ResolutionData& data) 
     }();
 
     return { currentIteration, phase, transformedProgress, simpleIterationProgress, before };
+}
+
+TextStream& operator<<(TextStream& ts, const AnimationEffectTiming& timing)
+{
+    ts << "iteration duration: " << timing.iterationDuration;
+    if (timing.iterations > 1) {
+        ts << ", iterations: " << timing.iterations;
+        ts << ", active duration: " << timing.activeDuration;
+    }
+    if (timing.startDelay != 0_s)
+        ts << ", start delay: " << timing.startDelay;
+    if (timing.endDelay != 0_s)
+        ts << ", end delay: " << timing.endDelay;
+    return ts;
 }
 
 } // namespace WebCore

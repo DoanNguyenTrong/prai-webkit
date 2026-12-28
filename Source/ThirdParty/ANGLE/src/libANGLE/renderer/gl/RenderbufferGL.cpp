@@ -12,6 +12,7 @@
 #include "libANGLE/Caps.h"
 #include "libANGLE/Context.h"
 #include "libANGLE/angletypes.h"
+#include "libANGLE/formatutils.h"
 #include "libANGLE/renderer/gl/BlitGL.h"
 #include "libANGLE/renderer/gl/ContextGL.h"
 #include "libANGLE/renderer/gl/FunctionsGL.h"
@@ -23,8 +24,9 @@
 
 namespace rx
 {
+
 RenderbufferGL::RenderbufferGL(const gl::RenderbufferState &state, GLuint id)
-    : RenderbufferImpl(state), mRenderbufferID(id)
+    : RenderbufferImpl(state), mRenderbufferID(id), mNativeInternalFormat(GL_NONE)
 {}
 
 RenderbufferGL::~RenderbufferGL()
@@ -34,7 +36,16 @@ RenderbufferGL::~RenderbufferGL()
 
 void RenderbufferGL::onDestroy(const gl::Context *context)
 {
+    if (mIsEGLImageTarget &&
+        GetFeaturesGL(context).finishBeforeDeletingEGLImageRenderbuffer.enabled)
+    {
+        // Make sure the GPU is done with the renderbuffer, so the driver frees it right away
+        // instead of keeping it as a ghost that can outlive the EGLImage source.
+        GetFunctionsGL(context)->finish();
+    }
+
     StateManagerGL *stateManager = GetStateManagerGL(context);
+    stateManager->flushBeforeAttachmentReallocation();
     stateManager->deleteRenderbuffer(mRenderbufferID);
     mRenderbufferID = 0;
 }
@@ -48,6 +59,17 @@ angle::Result RenderbufferGL::setStorage(const gl::Context *context,
     StateManagerGL *stateManager      = GetStateManagerGL(context);
     const angle::FeaturesGL &features = GetFeaturesGL(context);
 
+    nativegl::RenderbufferFormat renderbufferFormat =
+        nativegl::GetRenderbufferFormat(functions, features, internalformat);
+
+    ANGLE_TRY(RejectIfDriverStorageSizeWraps(context, renderbufferFormat.internalFormat,
+                                             gl::Extents(width, height, 1), 0));
+
+    if (mState.getFormat().valid())
+    {
+        stateManager->flushBeforeAttachmentReallocation();
+    }
+
     if (features.reattachFboDepthStencilOnReallocation.enabled)
     {
         onStateChange(angle::SubjectMessage::ObjectReallocated);
@@ -55,13 +77,12 @@ angle::Result RenderbufferGL::setStorage(const gl::Context *context,
 
     stateManager->bindRenderbuffer(GL_RENDERBUFFER, mRenderbufferID);
 
-    nativegl::RenderbufferFormat renderbufferFormat =
-        nativegl::GetRenderbufferFormat(functions, features, internalformat);
     ANGLE_GL_TRY_ALWAYS_CHECK(
         context, functions->renderbufferStorage(GL_RENDERBUFFER, renderbufferFormat.internalFormat,
                                                 width, height));
 
     mNativeInternalFormat = renderbufferFormat.internalFormat;
+    mIsEGLImageTarget     = false;
 
     return angle::Result::Continue;
 }
@@ -77,6 +98,17 @@ angle::Result RenderbufferGL::setStorageMultisample(const gl::Context *context,
     StateManagerGL *stateManager      = GetStateManagerGL(context);
     const angle::FeaturesGL &features = GetFeaturesGL(context);
 
+    nativegl::RenderbufferFormat renderbufferFormat =
+        nativegl::GetRenderbufferFormat(functions, features, internalformat);
+
+    ANGLE_TRY(RejectIfDriverStorageSizeWraps(context, renderbufferFormat.internalFormat,
+                                             gl::Extents(width, height, 1), samples));
+
+    if (mState.getFormat().valid())
+    {
+        stateManager->flushBeforeAttachmentReallocation();
+    }
+
     if (features.reattachFboDepthStencilOnReallocation.enabled)
     {
         onStateChange(angle::SubjectMessage::ObjectReallocated);
@@ -84,8 +116,6 @@ angle::Result RenderbufferGL::setStorageMultisample(const gl::Context *context,
 
     stateManager->bindRenderbuffer(GL_RENDERBUFFER, mRenderbufferID);
 
-    nativegl::RenderbufferFormat renderbufferFormat =
-        nativegl::GetRenderbufferFormat(functions, features, internalformat);
     if (mode == gl::MultisamplingMode::Regular)
     {
         ANGLE_GL_TRY_ALWAYS_CHECK(context, functions->renderbufferStorageMultisample(
@@ -114,6 +144,7 @@ angle::Result RenderbufferGL::setStorageMultisample(const gl::Context *context,
     }
 
     mNativeInternalFormat = renderbufferFormat.internalFormat;
+    mIsEGLImageTarget     = false;
 
     return angle::Result::Continue;
 }
@@ -121,8 +152,14 @@ angle::Result RenderbufferGL::setStorageMultisample(const gl::Context *context,
 angle::Result RenderbufferGL::setStorageEGLImageTarget(const gl::Context *context,
                                                        egl::Image *image)
 {
+    if (mState.getFormat().valid())
+    {
+        GetStateManagerGL(context)->flushBeforeAttachmentReallocation();
+    }
     ImageGL *imageGL = GetImplAs<ImageGL>(image);
-    return imageGL->setRenderbufferStorage(context, this, &mNativeInternalFormat);
+    ANGLE_TRY(imageGL->setRenderbufferStorage(context, this, &mNativeInternalFormat));
+    mIsEGLImageTarget = true;
+    return angle::Result::Continue;
 }
 
 GLuint RenderbufferGL::getRenderbufferID() const

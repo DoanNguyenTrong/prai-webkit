@@ -24,8 +24,11 @@
 
 #pragma once
 
+#include "WebKitSharedExportMacros.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <span>
 #include <type_traits>
 #include <wtf/EnumTraits.h>
 #include <wtf/text/ASCIILiteral.h>
@@ -52,30 +55,35 @@ enum class ReceiverName : uint8_t {
     , TestWithImageData = 8
     , TestWithLegacyReceiver = 9
     , TestWithMultiLineExtendedAttributes = 10
-    , TestWithSemaphore = 11
-    , TestWithSpanOfConst = 12
-    , TestWithStream = 13
-    , TestWithStreamBatched = 14
-    , TestWithStreamBuffer = 15
-    , TestWithStreamServerConnectionHandle = 16
-    , TestWithSuperclass = 17
-    , TestWithSuperclassAndWantsAsyncDispatch = 18
-    , TestWithSuperclassAndWantsDispatch = 19
-    , TestWithSwift = 20
-    , TestWithSwiftConditionally = 21
-    , TestWithValidator = 22
-    , TestWithWantsAsyncDispatch = 23
-    , TestWithWantsDispatch = 24
-    , TestWithWantsDispatchNoSyncMessages = 25
-    , TestWithoutAttributes = 26
-    , TestWithoutUsingIPCConnection = 27
-    , IPC = 28
-    , Invalid = 29
+    , TestWithMultipleDispatchedFrom = 11
+    , TestWithSemaphore = 12
+    , TestWithSpanOfConst = 13
+    , TestWithStream = 14
+    , TestWithStreamBatched = 15
+    , TestWithStreamBuffer = 16
+    , TestWithStreamServerConnectionHandle = 17
+    , TestWithStreamSwift = 18
+    , TestWithStreamSwiftEnabledBy = 19
+    , TestWithSuperclass = 20
+    , TestWithSuperclassAndWantsAsyncDispatch = 21
+    , TestWithSuperclassAndWantsDispatch = 22
+    , TestWithSwift = 23
+    , TestWithSwiftConditionally = 24
+    , TestWithSwiftConditionallyAndEnabledBy = 25
+    , TestWithSwiftTypes = 26
+    , TestWithSwiftTypesOptIn = 27
+    , TestWithValidator = 28
+    , TestWithWantsAsyncDispatch = 29
+    , TestWithWantsDispatch = 30
+    , TestWithWantsDispatchNoSyncMessages = 31
+    , TestWithoutAttributes = 32
+    , TestWithoutUsingIPCConnection = 33
+    , IPC = 34
+    , Invalid = 35
 };
 
 enum class MessageName : uint16_t {
 #if USE(AVFOUNDATION)
-    TestWithCVPixelBuffer_ReceiveCVPixelBuffer,
     TestWithCVPixelBuffer_ReceiveCVPixelBufferReply,
     TestWithCVPixelBuffer_SendCVPixelBuffer,
 #endif
@@ -84,6 +92,7 @@ enum class MessageName : uint16_t {
     TestWithDeferSendingOption_NoOptions,
     TestWithDeferSendingOption_OneIndex,
     TestWithDispatchedFromAndTo_AlwaysEnabled,
+    TestWithDispatchedFromAndTo_UntrustedOrigin,
     TestWithEnabledByAndConjunction_AlwaysEnabled,
     TestWithEnabledByOrConjunction_AlwaysEnabled,
     TestWithEnabledBy_AlwaysEnabled,
@@ -93,14 +102,13 @@ enum class MessageName : uint16_t {
 #if PLATFORM(COCOA) || PLATFORM(GTK)
     TestWithIfMessage_LoadURL,
 #endif
-    TestWithImageData_ReceiveImageData,
     TestWithImageData_ReceiveImageDataReply,
+    TestWithImageData_SendBitmapOrText,
     TestWithImageData_SendImageData,
 #if (ENABLE(TOUCH_EVENTS) && (NESTED_MESSAGE_CONDITION && SOME_OTHER_MESSAGE_CONDITION))
     TestWithLegacyReceiver_AddEvent,
 #endif
     TestWithLegacyReceiver_Close,
-    TestWithLegacyReceiver_CreatePlugin,
     TestWithLegacyReceiver_CreatePluginReply,
 #if ENABLE(DEPRECATED_FEATURE)
     TestWithLegacyReceiver_DeprecatedOperation,
@@ -112,10 +120,8 @@ enum class MessageName : uint16_t {
 #if ENABLE(FEATURE_FOR_TESTING)
     TestWithLegacyReceiver_ExperimentalOperation,
 #endif
-    TestWithLegacyReceiver_GetPlugins,
     TestWithLegacyReceiver_GetPluginsReply,
 #if PLATFORM(MAC)
-    TestWithLegacyReceiver_InterpretKeyEvent,
     TestWithLegacyReceiver_InterpretKeyEventReply,
 #endif
 #if ENABLE(TOUCH_EVENTS)
@@ -123,10 +129,8 @@ enum class MessageName : uint16_t {
     TestWithLegacyReceiver_LoadSomethingElse,
 #endif
     TestWithLegacyReceiver_LoadURL,
-    TestWithLegacyReceiver_OpaqueTypeSecurityAssertion,
     TestWithLegacyReceiver_OpaqueTypeSecurityAssertionReply,
     TestWithLegacyReceiver_PreferencesDidChange,
-    TestWithLegacyReceiver_RunJavaScriptAlert,
     TestWithLegacyReceiver_RunJavaScriptAlertReply,
     TestWithLegacyReceiver_SendDoubleAndFloat,
     TestWithLegacyReceiver_SendInts,
@@ -137,7 +141,7 @@ enum class MessageName : uint16_t {
     TestWithLegacyReceiver_TouchEvent,
 #endif
     TestWithMultiLineExtendedAttributes_AlwaysEnabled,
-    TestWithSemaphore_ReceiveSemaphore,
+    TestWithMultipleDispatchedFrom_AlwaysEnabled,
     TestWithSemaphore_ReceiveSemaphoreReply,
     TestWithSemaphore_SendSemaphore,
     TestWithSpanOfConst_TestSpanOfConstFloat,
@@ -145,37 +149,44 @@ enum class MessageName : uint16_t {
     TestWithStreamBatched_SendString,
     TestWithStreamBuffer_SendStreamBuffer,
     TestWithStreamServerConnectionHandle_SendStreamServerConnection,
-    TestWithStream_CallWithIdentifier,
+    TestWithStreamSwiftEnabledBy_SendString,
+    TestWithStreamSwift_SendString,
     TestWithStream_CallWithIdentifierReply,
 #if PLATFORM(COCOA)
     TestWithStream_SendMachSendRight,
 #endif
     TestWithStream_SendString,
-    TestWithStream_SendStringAsync,
     TestWithStream_SendStringAsyncReply,
     TestWithSuperclassAndWantsAsyncDispatch_LoadURL,
     TestWithSuperclassAndWantsDispatch_LoadURL,
     TestWithSuperclass_LoadURL,
 #if ENABLE(TEST_FEATURE)
-    TestWithSuperclass_TestAsyncMessage,
-    TestWithSuperclass_TestAsyncMessageAnyThread,
     TestWithSuperclass_TestAsyncMessageAnyThreadReply,
     TestWithSuperclass_TestAsyncMessageReply,
-    TestWithSuperclass_TestAsyncMessageWithConnection,
     TestWithSuperclass_TestAsyncMessageWithConnectionReply,
-    TestWithSuperclass_TestAsyncMessageWithMultipleArguments,
     TestWithSuperclass_TestAsyncMessageWithMultipleArgumentsReply,
-    TestWithSuperclass_TestAsyncMessageWithNoArguments,
     TestWithSuperclass_TestAsyncMessageWithNoArgumentsReply,
 #endif
-    TestWithSwiftConditionally_TestAsyncMessage,
+    TestWithSuperclass_TestMessageWithMessageName,
+    TestWithSwiftConditionallyAndEnabledBy_TestAsyncMessageReply,
     TestWithSwiftConditionally_TestAsyncMessageReply,
-    TestWithSwift_TestAsyncMessage,
+    TestWithSwiftTypesOptIn_CxxTypedMessageReply,
+    TestWithSwiftTypesOptIn_SwiftTypedMessageReply,
+    TestWithSwiftTypesOptIn_SwiftTypedMessageWithoutReply,
+    TestWithSwiftTypes_MessageWithCxxTypesReply,
+    TestWithSwiftTypes_MessageWithEmptyReplyReply,
+    TestWithSwiftTypes_MessageWithMultipleRepliesReply,
+    TestWithSwiftTypes_MessageWithRefsReply,
+    TestWithSwiftTypes_MessageWithReplyReply,
+    TestWithSwiftTypes_MessageWithoutParameters,
+    TestWithSwiftTypes_MessageWithoutReply,
     TestWithSwift_TestAsyncMessageReply,
+    TestWithSwift_TestMessageWithAliasedParameter,
+    TestWithSwift_TestMessageWithEmptyReplyReply,
+    TestWithSwift_TestThrowingMessageWithoutReply,
     TestWithValidator_AlwaysEnabled,
     TestWithValidator_EnabledIfPassValidation,
     TestWithValidator_EnabledIfSomeFeatureEnabledAndPassValidation,
-    TestWithValidator_MessageWithReply,
     TestWithValidator_MessageWithReplyReply,
     TestWithWantsAsyncDispatch_TestMessage,
     TestWithWantsDispatchNoSyncMessages_TestMessage,
@@ -184,7 +195,6 @@ enum class MessageName : uint16_t {
     TestWithoutAttributes_AddEvent,
 #endif
     TestWithoutAttributes_Close,
-    TestWithoutAttributes_CreatePlugin,
     TestWithoutAttributes_CreatePluginReply,
 #if ENABLE(DEPRECATED_FEATURE)
     TestWithoutAttributes_DeprecatedOperation,
@@ -196,10 +206,8 @@ enum class MessageName : uint16_t {
 #if ENABLE(FEATURE_FOR_TESTING)
     TestWithoutAttributes_ExperimentalOperation,
 #endif
-    TestWithoutAttributes_GetPlugins,
     TestWithoutAttributes_GetPluginsReply,
 #if PLATFORM(MAC)
-    TestWithoutAttributes_InterpretKeyEvent,
     TestWithoutAttributes_InterpretKeyEventReply,
 #endif
 #if ENABLE(TOUCH_EVENTS)
@@ -207,10 +215,8 @@ enum class MessageName : uint16_t {
     TestWithoutAttributes_LoadSomethingElse,
 #endif
     TestWithoutAttributes_LoadURL,
-    TestWithoutAttributes_OpaqueTypeSecurityAssertion,
     TestWithoutAttributes_OpaqueTypeSecurityAssertionReply,
     TestWithoutAttributes_PreferencesDidChange,
-    TestWithoutAttributes_RunJavaScriptAlert,
     TestWithoutAttributes_RunJavaScriptAlertReply,
     TestWithoutAttributes_SendDoubleAndFloat,
     TestWithoutAttributes_SendInts,
@@ -230,18 +236,63 @@ enum class MessageName : uint16_t {
     TestWithoutUsingIPCConnection_MessageWithoutArgumentAndEmptyReplyReply,
     TestWithoutUsingIPCConnection_MessageWithoutArgumentAndReplyWithArgument,
     TestWithoutUsingIPCConnection_MessageWithoutArgumentAndReplyWithArgumentReply,
+    CancelAsyncReply,
     CancelSyncMessageReply,
 #if PLATFORM(COCOA)
     InitializeConnection,
 #endif
+    InitializeStreamClientConnection,
     LegacySessionState,
     ProcessOutOfStreamMessage,
     SetStreamDestinationID,
     SyncMessageReply,
+    FirstAsyncWithReply,
+    LastAsyncWithoutReply = FirstAsyncWithReply - 1,
+#if USE(AVFOUNDATION)
+    TestWithCVPixelBuffer_ReceiveCVPixelBuffer,
+#endif
+    TestWithImageData_ReceiveImageData,
+    TestWithLegacyReceiver_CreatePlugin,
+    TestWithLegacyReceiver_GetPlugins,
+#if PLATFORM(MAC)
+    TestWithLegacyReceiver_InterpretKeyEvent,
+#endif
+    TestWithLegacyReceiver_OpaqueTypeSecurityAssertion,
+    TestWithLegacyReceiver_RunJavaScriptAlert,
+    TestWithSemaphore_ReceiveSemaphore,
+    TestWithStream_CallWithIdentifier,
+    TestWithStream_SendStringAsync,
+#if ENABLE(TEST_FEATURE)
+    TestWithSuperclass_TestAsyncMessage,
+    TestWithSuperclass_TestAsyncMessageAnyThread,
+    TestWithSuperclass_TestAsyncMessageWithConnection,
+    TestWithSuperclass_TestAsyncMessageWithMultipleArguments,
+    TestWithSuperclass_TestAsyncMessageWithNoArguments,
+#endif
+    TestWithSwiftConditionallyAndEnabledBy_TestAsyncMessage,
+    TestWithSwiftConditionally_TestAsyncMessage,
+    TestWithSwiftTypesOptIn_CxxTypedMessage,
+    TestWithSwiftTypesOptIn_SwiftTypedMessage,
+    TestWithSwiftTypes_MessageWithCxxTypes,
+    TestWithSwiftTypes_MessageWithEmptyReply,
+    TestWithSwiftTypes_MessageWithMultipleReplies,
+    TestWithSwiftTypes_MessageWithRefs,
+    TestWithSwiftTypes_MessageWithReply,
+    TestWithSwift_TestAsyncMessage,
+    TestWithSwift_TestMessageWithEmptyReply,
+    TestWithValidator_MessageWithReply,
+    TestWithoutAttributes_CreatePlugin,
+    TestWithoutAttributes_GetPlugins,
+#if PLATFORM(MAC)
+    TestWithoutAttributes_InterpretKeyEvent,
+#endif
+    TestWithoutAttributes_OpaqueTypeSecurityAssertion,
+    TestWithoutAttributes_RunJavaScriptAlert,
     FirstSynchronous,
     LastAsynchronous = FirstSynchronous - 1,
     TestWithLegacyReceiver_GetPluginProcessConnection,
     TestWithLegacyReceiver_TestMultipleAttributes,
+    TestWithStreamSwift_SendStringSync,
 #if PLATFORM(COCOA)
     TestWithStream_ReceiveMachSendRight,
     TestWithStream_SendAndReceiveMachSendRight,
@@ -251,8 +302,14 @@ enum class MessageName : uint16_t {
     TestWithSuperclassAndWantsDispatch_TestSyncMessage,
     TestWithSuperclass_TestSyncMessage,
     TestWithSuperclass_TestSynchronousMessage,
+    TestWithSwiftConditionallyAndEnabledBy_TestSyncMessage,
     TestWithSwiftConditionally_TestSyncMessage,
+    TestWithSwiftTypesOptIn_CxxTypedSynchronousMessage,
+    TestWithSwiftTypesOptIn_SwiftTypedSynchronousMessage,
+    TestWithSwiftTypes_SynchronousMessage,
+    TestWithSwiftTypes_SynchronousMessageWithoutParameters,
     TestWithSwift_TestSyncMessage,
+    TestWithSwift_TestThrowingMessageWithReply,
     TestWithWantsAsyncDispatch_TestSyncMessage,
     TestWithWantsDispatch_TestSyncMessage,
     TestWithoutAttributes_GetPluginProcessConnection,
@@ -265,7 +322,8 @@ enum class MessageName : uint16_t {
 
 namespace Detail {
 struct MessageDescription {
-    ASCIILiteral description;
+    const char* description;
+    MessageName name;
     ReceiverName receiverName;
     bool messageAllowedWhenWaitingForSyncReply : 1;
     bool messageAllowedWhenWaitingForUnboundedSyncReply : 1;
@@ -273,45 +331,72 @@ struct MessageDescription {
     ProcessName dispatchedFrom;
     ProcessName dispatchedTo;
 };
+}
 
-using MessageDescriptionsArray = std::array<MessageDescription, static_cast<size_t>(MessageName::Count) + 1>;
-extern const MessageDescriptionsArray messageDescriptions;
+// The messages that a process sends or receives, ending with the entry for MessageName::Invalid.
+struct MessageTable {
+    std::span<const Detail::MessageDescription> descriptions;
+    // The entry in descriptions for each MessageName. The complete table has none: its entries are in MessageName order.
+    std::span<const uint16_t> indices;
+};
 
+const MessageTable& completeMessageTable();
+const MessageTable& gpuProcessMessageTable();
+const MessageTable& networkProcessMessageTable();
+#if ENABLE(MODEL_PROCESS)
+const MessageTable& modelProcessMessageTable();
+#endif
+
+// Installs the table this process looks messages up in. A lookup before the first install crashes.
+WEBKIT_SHARED_EXPORT void setMessageTable(const MessageTable&);
+
+namespace Detail {
+WEBKIT_SHARED_EXPORT extern std::atomic<const MessageTable*> installedMessageTable;
+[[noreturn]] WEBKIT_SHARED_EXPORT void messageTableNotInstalled();
+
+inline const MessageDescription& messageDescription(MessageName messageName)
+{
+    auto* table = installedMessageTable.load(std::memory_order_relaxed);
+    if (!table) [[unlikely]]
+        messageTableNotInstalled();
+    auto index = static_cast<size_t>(std::min(messageName, MessageName::Last));
+    return table->descriptions[table->indices.empty() ? index : table->indices[index]];
+}
 }
 
 inline ReceiverName receiverName(MessageName messageName)
 {
-    messageName = std::min(messageName, MessageName::Last);
-    return Detail::messageDescriptions[static_cast<size_t>(messageName)].receiverName;
+    return Detail::messageDescription(messageName).receiverName;
 }
 
 inline ASCIILiteral description(MessageName messageName)
 {
-    messageName = std::min(messageName, MessageName::Last);
-    return Detail::messageDescriptions[static_cast<size_t>(messageName)].description;
+    return ASCIILiteral::fromLiteralUnsafe(Detail::messageDescription(messageName).description);
 }
 
 inline bool messageAllowedWhenWaitingForSyncReply(MessageName messageName)
 {
-    messageName = std::min(messageName, MessageName::Last);
-    return Detail::messageDescriptions[static_cast<size_t>(messageName)].messageAllowedWhenWaitingForSyncReply;
+    return Detail::messageDescription(messageName).messageAllowedWhenWaitingForSyncReply;
 }
 
 inline bool messageAllowedWhenWaitingForUnboundedSyncReply(MessageName messageName)
 {
-    messageName = std::min(messageName, MessageName::Last);
-    return Detail::messageDescriptions[static_cast<size_t>(messageName)].messageAllowedWhenWaitingForUnboundedSyncReply;
+    return Detail::messageDescription(messageName).messageAllowedWhenWaitingForUnboundedSyncReply;
 }
 
-inline bool isAsyncReply(MessageName messageName)
+inline bool messageIsReplyToAsyncWithReply(MessageName messageName)
 {
-    messageName = std::min(messageName, MessageName::Last);
-    return Detail::messageDescriptions[static_cast<size_t>(messageName)].isAsyncReply;
+    return Detail::messageDescription(messageName).isAsyncReply;
 }
 
 constexpr bool messageIsSync(MessageName name)
 {
     return name >= MessageName::FirstSynchronous;
+}
+
+constexpr bool messageIsAsyncWithReply(MessageName name)
+{
+    return name >= MessageName::FirstAsyncWithReply && name < MessageName::FirstSynchronous;
 }
 
 ASCIILiteral processLiteral(ProcessName);

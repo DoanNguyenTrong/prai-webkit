@@ -26,7 +26,9 @@
 #include "config.h"
 #include "EventDispatcher.h"
 
+#include "AXObjectCache.h"
 #include "CompositionEvent.h"
+#include "DocumentInlines.h"
 #include "DocumentView.h"
 #include "EventContext.h"
 #include "EventNames.h"
@@ -49,6 +51,7 @@
 #include "TouchEvent.h"
 #include "page/LocalDOMWindow.h"
 #include <wtf/Scope.h>
+#include <wtf/UniqueRef.h>
 #include <wtf/text/TextStream.h>
 
 namespace WebCore {
@@ -76,14 +79,17 @@ static void callDefaultEventHandlersInBubblingOrder(Event& event, const EventPat
 
     size_t size = path.size();
     for (size_t i = 1; i < size; ++i) {
-        Ref currentNode { *path.contextAt(i).node() };
+        auto& eventContext = path.contextAt(i);
+        if (eventContext.isWindowContext())
+            continue;
+        Ref currentNode { *eventContext.node() };
         currentNode->defaultEventHandler(event);
         if (event.defaultPrevented() || event.defaultHandled())
             return;
     }
 }
 
-static bool NODELETE isInShadowTree(EventTarget* target)
+NODELETE static bool isInShadowTree(EventTarget* target)
 {
     auto* node = dynamicDowncast<Node>(target);
     return node && node->isInShadowTree();
@@ -99,9 +105,9 @@ static void dispatchEventInDOM(Event& event, const EventPath& path, const Docume
                 event.setEventPhase(Event::AT_TARGET);
             else
                 event.setEventPhase(Event::CAPTURING_PHASE);
-            eventContext.handleLocalEvents(event, EventTarget::EventInvokePhase::Capturing);
             if (event.propagationStopped())
                 return;
+            eventContext.handleLocalEvents(event, EventTarget::EventInvokePhase::Capturing);
         }
     }
 
@@ -116,9 +122,9 @@ static void dispatchEventInDOM(Event& event, const EventPath& path, const Docume
             event.setEventPhase(Event::BUBBLING_PHASE);
         else
             continue;
-        eventContext.handleLocalEvents(event, EventTarget::EventInvokePhase::Bubbling);
         if (event.propagationStopped())
             return;
+        eventContext.handleLocalEvents(event, EventTarget::EventInvokePhase::Bubbling);
     }
 }
 
@@ -127,7 +133,7 @@ static bool shouldSuppressEventDispatchInDOM(Node& node, Event& event)
     if (!event.isTrusted())
         return false;
 
-    RefPtr localMainFrame = protect(node.document())->localMainFrame();
+    RefPtr localMainFrame = node.document().localMainFrame();
     if (!localMainFrame)
         return false;
 
@@ -140,13 +146,18 @@ static bool shouldSuppressEventDispatchInDOM(Node& node, Event& event)
     return isAnyOf<CompositionEvent, InputEvent, KeyboardEvent>(event);
 }
 
-static HTMLInputElement* NODELETE findInputElementInEventPath(const EventPath& path)
+static RefPtr<HTMLInputElement> findInputElementInEventPath(const EventPath& path)
 {
+    // The legacy pre-activation behavior only applies to the event's activation target, which is
+    // the innermost node in the event path that has activation behavior. If that node is an input
+    // element, it is the one whose legacy pre-activation behavior (e.g. toggling a checkbox) runs.
+    // https://dom.spec.whatwg.org/#eventtarget-activation-behavior
     size_t size = path.size();
     for (size_t i = 0; i < size; ++i) {
-        auto& eventContext = path.contextAt(i);
-        if (auto* inputElement = dynamicDowncast<HTMLInputElement>(eventContext.currentTarget()))
-            return inputElement;
+        RefPtr node = path.contextAt(i).node();
+        if (!node || !node->hasActivationBehavior())
+            continue;
+        return dynamicDowncast<HTMLInputElement>(node.releaseNonNull());
     }
     return nullptr;
 }
@@ -177,10 +188,25 @@ static void resetAfterDispatchInShadowTree(Event& event)
     // FIXME: We should also clear the event's touch target list.
 }
 
-void EventDispatcher::dispatchEvent(Node& node, Event& event)
+static void dispatchEventWithoutDebuggerDeferral(Node&, Event&);
+
+void EventDispatcher::dispatchEventToNode(Node& node, Event& event)
 {
     ASSERT_WITH_SECURITY_IMPLICATION(ScriptDisallowedScope::InMainThread::isEventDispatchAllowedInSubtree(node));
 
+    Ref document = node.document();
+    if (document->shouldDeferLifecycleEventForDebugger(event)) [[unlikely]] {
+        document->queueTaskToDispatchDeferredLifecycleEvent(node, [event = Ref { event }](Node& queuedNode) {
+            dispatchEventWithoutDebuggerDeferral(queuedNode, event);
+        });
+        return;
+    }
+
+    dispatchEventWithoutDebuggerDeferral(node, event);
+}
+
+static void dispatchEventWithoutDebuggerDeferral(Node& node, Event& event)
+{
     LOG_WITH_STREAM(Events, stream << "EventDispatcher::dispatchEvent " << event << " on node " << node);
 
     Ref protectedNode { node };
@@ -208,16 +234,16 @@ void EventDispatcher::dispatchEvent(Node& node, Event& event)
         return;
     }
 
-    EventPath eventPath { node, event };
+    auto eventPath = makeUniqueRef<EventPath>(node, event);
 
     if (event.isTrusted() && is<MouseEvent>(event)
         && (typeInfo.type() == EventType::mousedown || typeInfo.type() == EventType::mouseup || typeInfo.type() == EventType::click || typeInfo.type() == EventType::dblclick)) {
-        eventPath.adjustForDisabledFormControl();
+        eventPath->adjustForDisabledFormControl();
     }
 
     bool shouldClearTargetsAfterDispatch = false;
-    for (size_t i = eventPath.size(); i > 0; --i) {
-        const EventContext& eventContext = eventPath.contextAt(i - 1);
+    for (size_t i = eventPath->size(); i > 0; --i) {
+        const EventContext& eventContext = eventPath->contextAt(i - 1);
         // FIXME: We should also set shouldClearTargetsAfterDispatch to true if an EventTarget object in eventContext's touch target list
         // is a node and its root is a shadow root.
         if (eventContext.target()) {
@@ -231,8 +257,8 @@ void EventDispatcher::dispatchEvent(Node& node, Event& event)
         // Use the retargeted target from the outermost event path context,
         // since the EventPath applies retargeting across shadow boundaries.
         // The path may be empty if adjustForDisabledFormControl() truncated it.
-        if (!eventPath.isEmpty()) {
-            event.setTarget(RefPtr { eventPath.last().target() });
+        if (!eventPath->isEmpty()) {
+            event.setTarget(RefPtr { eventPath->last().target() });
             if (shouldClearTargetsAfterDispatch)
                 resetAfterDispatchInShadowTree(event);
         }
@@ -256,7 +282,12 @@ void EventDispatcher::dispatchEvent(Node& node, Event& event)
         inputForLegacyPreActivationBehavior->willDispatchEvent(event, clickHandlingState);
     }
 
-    if (!event.propagationStopped() && !eventPath.isEmpty() && !shouldSuppressEventDispatchInDOM(node, event) && listenerCounts.hasAny()) {
+    if (event.isTrusted() && (typeInfo.type() == EventType::click || typeInfo.type() == EventType::keydown)) {
+        if (CheckedPtr cache = document->existingAXObjectCache())
+            cache->onTrustedUserInputWillDispatch(node, event);
+    }
+
+    if (!eventPath->isEmpty() && !shouldSuppressEventDispatchInDOM(node, event) && listenerCounts.hasAny()) {
         event.setEventPath(eventPath);
         dispatchEventInDOM(event, eventPath, listenerCounts);
     }
@@ -288,7 +319,7 @@ static void dispatchEventWithType(std::span<T* const> targets, Event& event)
     ASSERT(targets.size() >= 1);
     ASSERT(targets.front());
 
-    EventPath eventPath { targets };
+    auto eventPath = makeUniqueRef<EventPath>(targets);
     event.setTarget(RefPtr { targets.front() });
     event.setEventPath(eventPath);
     event.resetBeforeDispatch();
@@ -297,7 +328,25 @@ static void dispatchEventWithType(std::span<T* const> targets, Event& event)
     event.resetAfterDispatch();
 }
 
-void EventDispatcher::dispatchEvent(std::span<EventTarget* const> targets, Event& event)
+void EventDispatcher::dispatchEventToTarget(EventTarget& target, Event& event, EventTarget* legacyTargetOverride)
+{
+    ASSERT(!is<Node>(target));
+
+    auto eventPath = makeUniqueRef<EventPath>(target);
+    event.setTarget(legacyTargetOverride ? legacyTargetOverride : &target);
+    event.setCurrentTarget(&target);
+    event.setEventPhase(Event::AT_TARGET);
+    event.resetBeforeDispatch();
+    event.setEventPath(eventPath);
+    for (auto phase : { EventTarget::EventInvokePhase::Capturing, EventTarget::EventInvokePhase::Bubbling }) {
+        if (event.propagationStopped())
+            break;
+        target.fireEventListeners(event, phase);
+    }
+    event.resetAfterDispatch();
+}
+
+void EventDispatcher::dispatchEventToTargets(std::span<EventTarget* const> targets, Event& event)
 {
     dispatchEventWithType<EventTarget>(targets, event);
 }

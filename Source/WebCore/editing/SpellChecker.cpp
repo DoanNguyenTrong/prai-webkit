@@ -40,6 +40,7 @@
 #include "Settings.h"
 #include "TextCheckerClient.h"
 #include "TextIterator.h"
+#include <wtf/Borrow.h>
 #include <wtf/SetForScope.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/ZippedRange.h>
@@ -176,8 +177,9 @@ bool SpellChecker::isCheckable(const SimpleRange& range) const
     return !element || element->isSpellCheckingEnabled();
 }
 
-void SpellChecker::requestCheckingFor(Ref<SpellCheckRequest>&& request)
+void SpellChecker::requestCheckingFor(Ref<SpellCheckRequest>&& requestMoveIn)
 {
+    Ref request = WTF::move(requestMoveIn);
     if (!canCheckAsynchronously(request->paragraphRange()))
         return;
 
@@ -195,8 +197,9 @@ void SpellChecker::requestCheckingFor(Ref<SpellCheckRequest>&& request)
     invokeRequest(WTF::move(request));
 }
 
-void SpellChecker::requestExtendedCheckingFor(Ref<SpellCheckRequest>&& request, const Vector<TextCheckingResult>& results)
+void SpellChecker::requestExtendedCheckingFor(Ref<SpellCheckRequest>&& requestMoveIn, const Vector<TextCheckingResult>& results)
 {
+    Ref request = WTF::move(requestMoveIn);
     if (m_inRecheck)
         return;
 
@@ -249,7 +252,7 @@ static bool containsGrammarResult(TextCheckingResult result, const Vector<TextCh
 
 static bool containsAdditionalGrammarResults(const Vector<TextCheckingResult>& results, const Vector<TextCheckingResult>& existingResults)
 {
-    for (const auto& result : results) {
+    for (const auto& result : borrow(results)) {
         if (result.type.containsOnly({ TextCheckingType::Grammar }) && !containsGrammarResult(result, existingResults))
             return true;
     }
@@ -258,17 +261,19 @@ static bool containsAdditionalGrammarResults(const Vector<TextCheckingResult>& r
 
 void SpellChecker::didCheck(TextCheckingRequestIdentifier identifier, const Vector<TextCheckingResult>& results, const Vector<TextCheckingResult>& existingResults, const std::optional<SimpleRange>& range)
 {
-    if (!m_processingRequest || protect(m_processingRequest)->data().identifier() != identifier) {
+    RefPtr processingRequest = m_processingRequest;
+    Ref editor = protect(document())->editor();
+    if (!processingRequest || processingRequest->data().identifier() != identifier) {
         // This is the extended checking case
         if (!range || !containsAdditionalGrammarResults(results, existingResults))
             return;
         VisibleSelection selection = VisibleSelection(*range);
         SetForScope isRecheckingForScope(m_inRecheck, true);
-        protect(document())->editor().markMisspellingsAndBadGrammar(selection);
+        editor->markMisspellingsAndBadGrammar(selection);
         return;
     }
 
-    protect(document())->editor().markAndReplaceFor(protect(*m_processingRequest), results);
+    editor->markAndReplaceFor(*processingRequest, results);
 
     if (!m_lastProcessedIdentifier || *m_lastProcessedIdentifier < identifier)
         m_lastProcessedIdentifier = identifier;

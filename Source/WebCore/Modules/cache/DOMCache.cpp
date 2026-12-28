@@ -29,6 +29,7 @@
 #include "CacheQueryOptions.h"
 #include "CachedResourceRequestInitiatorTypes.h"
 #include "ContextDestructionObserverInlines.h"
+#include "CrossOriginAccessControl.h"
 #include "EventLoop.h"
 #include "FetchResponse.h"
 #include "HTTPParsers.h"
@@ -38,7 +39,9 @@
 #include "JSDOMPromiseDeferred.h"
 #include "JSFetchRequest.h"
 #include "JSFetchResponse.h"
+#include "OriginAccessPatterns.h"
 #include "ScriptExecutionContextInlines.h"
+#include <wtf/Borrow.h>
 #include <wtf/CompletionHandler.h>
 #include <wtf/URL.h>
 
@@ -115,9 +118,9 @@ void DOMCache::doMatch(RequestInfo&& info, CacheQueryOptions&& options, MatchCal
         return;
     }
 
-    auto request = requestOrException.releaseReturnValue()->resourceRequest();
+    auto request = protect(requestOrException.returnValue())->resourceRequest();
     auto requestStart = MonotonicTime::now();
-    queryCache(WTF::move(request), options, ShouldRetrieveResponses::Yes, [this, callback = WTF::move(callback), requestStart](auto&& result) mutable {
+    queryCache(WTF::move(request), options, ShouldRetrieveResponses::Yes, [this, protectedThis = Ref { *this }, callback = WTF::move(callback), requestStart](auto&& result) mutable {
         if (result.hasException()) {
             callback(result.releaseException());
             return;
@@ -125,7 +128,7 @@ void DOMCache::doMatch(RequestInfo&& info, CacheQueryOptions&& options, MatchCal
 
         RefPtr<FetchResponse> response;
         if (!result.returnValue().isEmpty())
-            response = createResponse(*scriptExecutionContext(), result.returnValue()[0], requestStart);
+            response = createResponse(*protect(scriptExecutionContext()), result.returnValue()[0], requestStart);
 
         callback(WTF::move(response));
     });
@@ -134,7 +137,7 @@ void DOMCache::doMatch(RequestInfo&& info, CacheQueryOptions&& options, MatchCal
 Vector<Ref<FetchResponse>> DOMCache::cloneResponses(const Vector<DOMCacheEngine::Record>& records, MonotonicTime requestStart)
 {
     return WTF::map(records, [this, requestStart] (const auto& record) {
-        return createResponse(*scriptExecutionContext(), record, requestStart);
+        return createResponse(*protect(scriptExecutionContext()), record, requestStart);
     });
 }
 
@@ -154,11 +157,11 @@ void DOMCache::matchAll(std::optional<RequestInfo>&& info, CacheQueryOptions&& o
                 promise.reject(requestOrException.releaseException());
             return;
         }
-        resourceRequest = requestOrException.releaseReturnValue()->resourceRequest();
+        resourceRequest = protect(requestOrException.returnValue())->resourceRequest();
     }
 
     auto requestStart = MonotonicTime::now();
-    queryCache(WTF::move(resourceRequest), options, ShouldRetrieveResponses::Yes, [this, promise = WTF::move(promise), requestStart]<typename Result> (Result&& result) mutable {
+    queryCache(WTF::move(resourceRequest), options, ShouldRetrieveResponses::Yes, [this, protectedThis = Ref { *this }, promise = WTF::move(promise), requestStart]<typename Result> (Result&& result) mutable {
         queueTaskKeepingObjectAlive(*this, TaskSource::DOMManipulation, [promise = WTF::move(promise), result = std::forward<Result>(result), requestStart](auto& cache) mutable {
             if (result.hasException()) {
                 promise.reject(result.releaseException());
@@ -195,24 +198,45 @@ public:
             m_callback(WTF::move(m_records));
     }
 
-    const Vector<Record>& NODELETE records() const { return m_records; }
+    bool hasMatchingRecord(const ResourceRequest& request) const
+    {
+        Borrow recordPositionsByURL { m_recordPositionsByURL };
+        auto iterator = recordPositionsByURL->find(request.url().stringWithoutFragmentIdentifier());
+        if (iterator == recordPositionsByURL->end())
+            return false;
+
+        CacheQueryOptions options;
+        Borrow borrowedRecords = m_records;
+        for (auto position : iterator->value) {
+            auto& record = borrowedRecords[position];
+            if (DOMCacheEngine::queryCacheMatch(request, record.request, record.response, options))
+                return true;
+        }
+        return false;
+    }
 
     size_t addRecord(Record&& record)
     {
         ASSERT(!isDone());
+        auto url = record.request.url().stringWithoutFragmentIdentifier();
         m_records.append(WTF::move(record));
-        return m_records.size() - 1;
+        auto position = m_records.size() - 1;
+        m_recordPositionsByURL.ensure(WTF::move(url), [] {
+            return Vector<size_t> { };
+        }).iterator->value.append(position);
+        return position;
     }
 
     void addResponseBody(size_t position, FetchResponse& response, DOMCacheEngine::ResponseBody&& data)
     {
         ASSERT(!isDone());
-        auto& record = m_records[position];
+        Borrow borrowedRecords = m_records;
+        auto& record = borrowedRecords[position];
         record.responseBodySize = m_domCache->connection().computeRecordBodySize(response, data);
         record.responseBody = WTF::move(data);
     }
 
-    bool NODELETE isDone() const { return !m_callback; }
+    NODELETE bool isDone() const { return !m_callback; }
 
     void error(Exception&& exception)
     {
@@ -229,6 +253,7 @@ private:
 
     const Ref<DOMCache> m_domCache;
     Vector<Record> m_records;
+    HashMap<String, Vector<size_t>> m_recordPositionsByURL;
     CompletionHandler<void(ExceptionOr<Vector<Record>>&&)> m_callback;
 };
 
@@ -264,9 +289,8 @@ void DOMCache::addAll(Vector<RequestInfo>&& infos, DOMPromiseDeferred<void>&& pr
     if (!scriptExecutionContext) [[unlikely]]
         return;
 
-    Vector<Ref<FetchRequest>> requests;
-    requests.reserveInitialCapacity(infos.size());
-    for (auto& info : infos) {
+    Vector<Ref<FetchRequest>> requests(ReserveCapacityTag { }, infos.size());
+    for (auto& info : borrow(infos)) {
         bool ignoreMethod = false;
         auto requestOrException = requestFromInfo(WTF::move(info), ignoreMethod);
         if (requestOrException.hasException()) {
@@ -295,7 +319,7 @@ void DOMCache::addAll(Vector<RequestInfo>&& infos, DOMPromiseDeferred<void>&& pr
             taskHandler->error(Exception { ExceptionCode::AbortError, "Request signal is aborted"_s });
             return;
         }
-        FetchResponse::fetch(*scriptExecutionContext, request.get(), [this, request, taskHandler](auto&& result) mutable {
+        FetchResponse::fetch(*scriptExecutionContext, request.get(), [this, protectedThis = Ref { *this }, request, taskHandler](auto&& result) mutable {
 
             if (taskHandler->isDone())
                 return;
@@ -305,10 +329,9 @@ void DOMCache::addAll(Vector<RequestInfo>&& infos, DOMPromiseDeferred<void>&& pr
                 return;
             }
 
-            auto protectedResponse = result.releaseReturnValue();
-            auto& response = protectedResponse.get();
+            Ref response = result.releaseReturnValue();
 
-            if (!response.ok()) {
+            if (!response->ok()) {
                 taskHandler->error(Exception { ExceptionCode::TypeError, "Response is not OK"_s });
                 return;
             }
@@ -318,21 +341,18 @@ void DOMCache::addAll(Vector<RequestInfo>&& infos, DOMPromiseDeferred<void>&& pr
                 return;
             }
 
-            if (response.status() == 206) {
+            if (response->status() == 206) {
                 taskHandler->error(Exception { ExceptionCode::TypeError, "Response is a 206 partial"_s });
                 return;
             }
 
-            CacheQueryOptions options;
-            for (const auto& record : taskHandler->records()) {
-                if (DOMCacheEngine::queryCacheMatch(request->resourceRequest(), record.request, record.response, options)) {
-                    taskHandler->error(Exception { ExceptionCode::InvalidStateError, "addAll cannot store several matching requests"_s });
-                    return;
-                }
+            if (taskHandler->hasMatchingRecord(request->resourceRequest())) {
+                taskHandler->error(Exception { ExceptionCode::InvalidStateError, "addAll cannot store several matching requests"_s });
+                return;
             }
             size_t recordPosition = taskHandler->addRecord(toConnectionRecord(request.get(), response, nullptr));
 
-            response.consumeBodyReceivedByChunk([taskHandler = WTF::move(taskHandler), recordPosition, data = SharedBufferBuilder(), response = WTF::move(protectedResponse)] (auto&& result) mutable {
+            response->consumeBodyReceivedByChunk([taskHandler = WTF::move(taskHandler), recordPosition, data = SharedBufferBuilder(), response = response.copyRef()] (auto&& result) mutable {
                 if (taskHandler->isDone())
                     return;
 
@@ -350,8 +370,9 @@ void DOMCache::addAll(Vector<RequestInfo>&& infos, DOMPromiseDeferred<void>&& pr
     }
 }
 
-void DOMCache::putWithResponseData(DOMPromiseDeferred<void>&& promise, Ref<FetchRequest>&& request, Ref<FetchResponse>&& response, ExceptionOr<RefPtr<SharedBuffer>>&& responseBody)
+void DOMCache::putWithResponseData(DOMPromiseDeferred<void>&& promise, Ref<FetchRequest>&& requestMoveIn, Ref<FetchResponse>&& response, ExceptionOr<RefPtr<SharedBuffer>>&& responseBody)
 {
+    const Ref request = WTF::move(requestMoveIn);
     if (responseBody.hasException()) {
         queueTaskKeepingObjectAlive(*this, TaskSource::DOMManipulation, [promise = WTF::move(promise), exception = responseBody.releaseException()](auto&) mutable {
             promise.reject(WTF::move(exception));
@@ -369,8 +390,9 @@ void DOMCache::putWithResponseData(DOMPromiseDeferred<void>&& promise, Ref<Fetch
     });
 }
 
-void DOMCache::put(RequestInfo&& info, Ref<FetchResponse>&& response, DOMPromiseDeferred<void>&& promise)
+void DOMCache::put(RequestInfo&& info, Ref<FetchResponse>&& responseMoveIn, DOMPromiseDeferred<void>&& promise)
 {
+    Ref response = WTF::move(responseMoveIn);
     if (isContextStopped())
         return;
 
@@ -412,11 +434,11 @@ void DOMCache::put(RequestInfo&& info, Ref<FetchResponse>&& response, DOMPromise
     }
 
     if (response->isBodyReceivedByChunk()) {
-        auto& responseRef = response.get();
-        responseRef.consumeBodyReceivedByChunk([promise = WTF::move(promise), request = WTF::move(request), response = WTF::move(response), data = SharedBufferBuilder(), pendingActivity = makePendingActivity(*this)](auto&& result) mutable {
+        Ref responseRef = response;
+        responseRef->consumeBodyReceivedByChunk([promise = WTF::move(promise), request = WTF::move(request), response = WTF::move(response), data = SharedBufferBuilder(), pendingActivity = makePendingActivity(*this)](auto&& result) mutable {
 
             if (result.hasException()) {
-                pendingActivity->object().putWithResponseData(WTF::move(promise), WTF::move(request), WTF::move(response), result.releaseException().isolatedCopy());
+                pendingActivity->object().putWithResponseData(WTF::move(promise), WTF::move(request), WTF::move(response), result.releaseException());
                 return;
             }
 
@@ -440,9 +462,13 @@ void DOMCache::remove(RequestInfo&& info, CacheQueryOptions&& options, DOMPromis
     if (!scriptExecutionContext()) [[unlikely]]
         return;
 
-    auto requestOrException = requestFromInfo(WTF::move(info), options.ignoreMethod);
+    bool requestValidationFailed = false;
+    auto requestOrException = requestFromInfo(WTF::move(info), options.ignoreMethod, &requestValidationFailed);
     if (requestOrException.hasException()) {
-        promise.resolve(false);
+        if (requestValidationFailed)
+            promise.resolve(false);
+        else
+            promise.reject(requestOrException.releaseException());
         return;
     }
 
@@ -466,15 +492,19 @@ void DOMCache::keys(std::optional<RequestInfo>&& info, CacheQueryOptions&& optio
 
     ResourceRequest resourceRequest;
     if (info) {
-        auto requestOrException = requestFromInfo(WTF::move(info.value()), options.ignoreMethod);
+        bool requestValidationFailed = false;
+        auto requestOrException = requestFromInfo(WTF::move(info.value()), options.ignoreMethod, &requestValidationFailed);
         if (requestOrException.hasException()) {
-            promise.resolve(Vector<Ref<FetchRequest>> { });
+            if (requestValidationFailed)
+                promise.resolve(Vector<Ref<FetchRequest>> { });
+            else
+                promise.reject(requestOrException.releaseException());
             return;
         }
-        resourceRequest = requestOrException.releaseReturnValue()->resourceRequest();
+        resourceRequest = protect(requestOrException.returnValue())->resourceRequest();
     }
 
-    queryCache(WTF::move(resourceRequest), options, ShouldRetrieveResponses::No, [this, promise = WTF::move(promise)](auto&& result) mutable {
+    queryCache(WTF::move(resourceRequest), options, ShouldRetrieveResponses::No, [this, protectedThis = Ref { *this }, promise = WTF::move(promise)](auto&& result) mutable {
         queueTaskKeepingObjectAlive(*this, TaskSource::DOMManipulation, [promise = WTF::move(promise), result = WTF::move(result)](auto& cache) mutable {
             if (result.hasException()) {
                 promise.reject(result.releaseException());
@@ -483,10 +513,25 @@ void DOMCache::keys(std::optional<RequestInfo>&& info, CacheQueryOptions&& optio
 
             auto records = result.releaseReturnValue();
             promise.resolve(WTF::map(records, [&](auto& record) {
-                return createRequest(*cache.scriptExecutionContext(), record);
+                return createRequest(*protect(cache.scriptExecutionContext()), record);
             }));
         });
     });
+}
+
+// https://fetch.spec.whatwg.org/#cross-origin-resource-policy-check
+// https://wicg.github.io/document-isolation-policy/#dip-corp
+static void queueCORPViolationReports(ScriptExecutionContext& context, const Vector<CORPViolation>& violations)
+{
+    auto* client = context.reportingClient();
+    if (!client)
+        return;
+
+    // The network process decided what to block, so this only queues the reports.
+    for (auto& violation : borrow(violations)) {
+        CORPViolationReportContext reportContext { *client, context.url(), FetchOptions::Destination::EmptyString, violation.blockedURL };
+        performCrossOriginResourcePolicyCheck(context.crossOriginEmbedderPolicy(), context.documentIsolationPolicy(), *protect(context.securityOrigin()), violation.blockedURL, false, violation.responseURL, violation.crossOriginResourcePolicy, violation.requestIncludesCredentials, violation.responseAddressSpace, context.ipAddressSpace(), ForNavigation::No, OriginAccessPatternsForWebProcess::singleton(), &reportContext);
+    }
 }
 
 void DOMCache::queryCache(ResourceRequest&& request, const CacheQueryOptions& options, ShouldRetrieveResponses shouldRetrieveResponses, RecordsCallback&& callback)
@@ -497,7 +542,7 @@ void DOMCache::queryCache(ResourceRequest&& request, const CacheQueryOptions& op
         return;
     }
 
-    RetrieveRecordsOptions retrieveOptions { WTF::move(request), scriptExecutionContext()->crossOriginEmbedderPolicy(), *scriptExecutionContext()->securityOrigin(), options.ignoreSearch, options.ignoreMethod, options.ignoreVary, shouldRetrieveResponses == ShouldRetrieveResponses::Yes };
+    RetrieveRecordsOptions retrieveOptions { WTF::move(request), context->crossOriginEmbedderPolicy(), context->documentIsolationPolicy(), *context->securityOrigin(), context->ipAddressSpace(), options.ignoreSearch, options.ignoreMethod, options.ignoreVary, shouldRetrieveResponses == ShouldRetrieveResponses::Yes };
 
     context->enqueueTaskWhenSettled(m_connection->retrieveRecords(m_identifier, WTF::move(retrieveOptions)), TaskSource::DOMManipulation, [pendingActivity = makePendingActivity(*this), callback = WTF::move(callback)] (auto&& result) mutable {
         RefPtr scriptExecutionContext = pendingActivity->object().scriptExecutionContext();
@@ -511,7 +556,15 @@ void DOMCache::queryCache(ResourceRequest&& request, const CacheQueryOptions& op
             return;
         }
 
-        auto records = WTF::map(WTF::move(result).value(), [](CrossThreadRecord&& record) {
+        if (scriptExecutionContext)
+            queueCORPViolationReports(*scriptExecutionContext, result->corpViolations);
+
+        if (!result->records) {
+            callback(DOMCacheEngine::convertToExceptionAndLog(scriptExecutionContext.get(), result->records.error()));
+            return;
+        }
+
+        auto records = WTF::map(WTF::move(result->records).value(), [](CrossThreadRecord&& record) {
             return fromCrossThreadRecord(WTF::move(record));
         });
         callback(WTF::move(records));

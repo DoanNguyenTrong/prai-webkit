@@ -30,6 +30,7 @@
 #include <WebCore/CertificateInfo.h>
 #include <WebCore/HTTPHeaderMap.h>
 #include <WebCore/IPAddressSpace.h>
+#include <WebCore/IncludesCredentials.h>
 #include <WebCore/NetworkLoadMetrics.h>
 #include <WebCore/ParsedContentRange.h>
 #include <optional>
@@ -40,6 +41,7 @@
 #include <wtf/Markable.h>
 #include <wtf/Seconds.h>
 #include <wtf/TZoneMalloc.h>
+#include <wtf/TypeCasts.h>
 #include <wtf/URL.h>
 #include <wtf/WallTime.h>
 #include <wtf/persistence/PersistentCoders.h>
@@ -64,7 +66,7 @@ static constexpr unsigned bitWidthOfWasPrivateRelayed = 1;
 static_assert(static_cast<unsigned>(WasPrivateRelayed::Yes) <= ((1U << bitWidthOfWasPrivateRelayed) - 1));
 
 static constexpr unsigned bitWidthOfIPAddressSpace = 2;
-static_assert(((1U << bitWidthOfIPAddressSpace) - 1) >= static_cast<unsigned>(IPAddressSpace::Loopback));
+static_assert(((1U << bitWidthOfIPAddressSpace) - 1) >= static_cast<unsigned>(IPAddressSpace::Unknown));
 
 enum class ResourceResponseBaseType : uint8_t { Basic, Cors, Default, Error, Opaque, Opaqueredirect };
 enum class ResourceResponseBaseTainting : uint8_t { Basic, Cors, Opaque, Opaqueredirect };
@@ -91,6 +93,8 @@ public:
     WEBCORE_EXPORT bool isSuccessful() const;
 
     WEBCORE_EXPORT const URL& url() const LIFETIME_BOUND;
+    // FIXME: (rdar://193738426) Remove once Swift can call url(), which returns a reference, without unsafe.
+    URL urlCopy() const { return url(); }
     WEBCORE_EXPORT void setURL(URL&&);
 
     WEBCORE_EXPORT const String& mimeType() const LIFETIME_BOUND;
@@ -104,7 +108,7 @@ public:
 
     WEBCORE_EXPORT int httpStatusCode() const;
     WEBCORE_EXPORT void setHTTPStatusCode(int);
-    WEBCORE_EXPORT bool NODELETE isRedirection() const;
+    NODELETE WEBCORE_EXPORT bool isRedirection() const;
 
     WEBCORE_EXPORT const String& httpStatusText() const LIFETIME_BOUND;
     WEBCORE_EXPORT void setHTTPStatusText(String&&);
@@ -121,6 +125,9 @@ public:
 
     String httpHeaderField(StringView name) const;
     WEBCORE_EXPORT String httpHeaderField(HTTPHeaderName) const;
+    // FIXME: Remove these when WebKit no longer builds its Swift with Swift 6.4, which fails to link httpHeaderField().
+    String httpLocation() const { return httpHeaderField(HTTPHeaderName::Location); }
+    String httpXFrameOptions() const { return httpHeaderField(HTTPHeaderName::XFrameOptions); }
     WEBCORE_EXPORT void setHTTPHeaderField(const String& name, const String& value);
     WEBCORE_EXPORT void setUncommonHTTPHeaderField(const String& name, const String& value);
     WEBCORE_EXPORT void setHTTPHeaderField(HTTPHeaderName, const String& value);
@@ -128,6 +135,8 @@ public:
     WEBCORE_EXPORT void addHTTPHeaderField(HTTPHeaderName, const String& value);
     WEBCORE_EXPORT void addHTTPHeaderField(const String& name, const String& value);
     WEBCORE_EXPORT void addUncommonHTTPHeaderField(const String& name, const String& value);
+
+    WEBCORE_EXPORT void removeHTTPHeaderField(HTTPHeaderName);
 
     // Instead of passing a string literal to any of these functions, just use a HTTPHeaderName instead.
     template<size_t length> String httpHeaderField(ASCIILiteral) const = delete;
@@ -153,8 +162,11 @@ public:
     void setProxyName(String&& proxyName) { m_proxyName = WTF::move(proxyName); }
     const String& proxyName() const LIFETIME_BOUND { return m_proxyName; }
 
-    IPAddressSpace ipAddressSpace() { return m_ipAddressSpace; }
+    IPAddressSpace ipAddressSpace() const { return m_ipAddressSpace; }
     void setIPAddressSpace(IPAddressSpace ipAddressSpace) { m_ipAddressSpace = ipAddressSpace; }
+
+    const Vector<String>& resolvedCNAMEChain() const LIFETIME_BOUND { return m_resolvedCNAMEChain; }
+    void setResolvedCNAMEChain(Vector<String>&& chain) { m_resolvedCNAMEChain = WTF::move(chain); }
 
     // These functions return parsed values of the corresponding response headers.
     WEBCORE_EXPORT bool cacheControlContainsNoCache() const;
@@ -180,9 +192,9 @@ public:
         m_source = source;
     }
 
-    // FIXME: This should be eliminated from ResourceResponse.
-    // Network loading metrics should be delivered via didFinishLoad
-    // and should not be part of the ResourceResponse.
+    // FIXME <webkit.org/b/324751>: This should be eliminated from
+    // ResourceResponse. Network loading metrics should be delivered via
+    // didFinishLoading and should not be part of the ResourceResponse.
     const NetworkLoadMetrics* deprecatedNetworkLoadMetricsOrNull() const LIFETIME_BOUND
     {
         if (m_networkLoadMetrics)
@@ -205,7 +217,7 @@ public:
         return 1280;
     }
 
-    WEBCORE_EXPORT void NODELETE setType(Type);
+    NODELETE WEBCORE_EXPORT void setType(Type);
     Type type() const { return m_type; }
 
     void setRedirected(bool isRedirected) { m_isRedirected = isRedirected; }
@@ -224,9 +236,14 @@ public:
     bool isRangeRequested() const { return m_isRangeRequested; }
     void setAsRangeRequested() { m_isRangeRequested = true; }
 
+    // https://fetch.spec.whatwg.org/#response-request-includes-credentials
+    IncludesCredentials requestIncludesCredentials() const { return m_requestIncludesCredentials; }
+    void setRequestIncludesCredentials(IncludesCredentials requestIncludesCredentials) { m_requestIncludesCredentials = requestIncludesCredentials; }
+
     WEBCORE_EXPORT bool containsInvalidHTTPHeaders() const;
 
     WEBCORE_EXPORT static ResourceResponse dataURLResponse(const URL&, const DataURLDecoder::Result&);
+    WEBCORE_EXPORT static ResourceResponse responseForMIMEType(URL&&, const String& mimeType, long long expectedLength, const String& textEncodingName);
     
     WEBCORE_EXPORT ResourceResponseBase(std::optional<ResourceResponseData>&&);
     
@@ -239,7 +256,7 @@ protected:
         AllFields
     };
 
-    WEBCORE_EXPORT ResourceResponseBase();
+    NODELETE WEBCORE_EXPORT ResourceResponseBase();
     WEBCORE_EXPORT ResourceResponseBase(URL&&, String&& mimeType, long long expectedLength, String&& textEncodingName);
 
     WEBCORE_EXPORT void lazyInit(InitLevel) const;
@@ -253,7 +270,7 @@ protected:
 
 private:
     void parseCacheControlDirectives() const;
-    void NODELETE updateHeaderParsedState(HTTPHeaderName);
+    NODELETE void updateHeaderParsedState(HTTPHeaderName);
     void sanitizeHTTPHeaderFieldsAccordingToTainting();
 
 protected:
@@ -275,6 +292,7 @@ protected:
     mutable UsedLegacyTLS m_usedLegacyTLS : bitWidthOfUsedLegacyTLS { UsedLegacyTLS::No };
     mutable WasPrivateRelayed m_wasPrivateRelayed : bitWidthOfWasPrivateRelayed { WasPrivateRelayed::No };
     String m_proxyName;
+    Vector<String> m_resolvedCNAMEChain;
 
 private:
     friend struct WTF::Persistence::Coder<ResourceResponse>;
@@ -293,11 +311,12 @@ private:
     mutable bool m_haveParsedContentRangeHeader : 1 { false };
     bool m_isRedirected : 1 { false };
     bool m_isRangeRequested : 1 { false };
+    IncludesCredentials m_requestIncludesCredentials : 1 { IncludesCredentials::Yes };
 
     Tainting m_tainting : bitWidthOfTainting { Tainting::Basic };
     Source m_source : bitWidthOfSource { Source::Unknown };
     Type m_type : bitWidthOfType { Type::Default };
-    IPAddressSpace m_ipAddressSpace : bitWidthOfIPAddressSpace { IPAddressSpace::Public };
+    IPAddressSpace m_ipAddressSpace : bitWidthOfIPAddressSpace { IPAddressSpace::Unknown };
 
 };
 
@@ -307,7 +326,7 @@ struct ResourceResponseData {
     ResourceResponseData() = default;
     ResourceResponseData(ResourceResponseData&&) = default;
     ResourceResponseData& operator=(ResourceResponseData&&) = default;
-    ResourceResponseData(URL&& url, String&& mimeType, long long expectedContentLength, String&& textEncodingName, int httpStatusCode, String&& httpStatusText, String&& httpVersion, HTTPHeaderMap&& httpHeaderFields, std::optional<NetworkLoadMetrics>&& networkLoadMetrics, ResourceResponseSource source, ResourceResponseBaseType type, ResourceResponseBaseTainting tainting, bool isRedirected, UsedLegacyTLS usedLegacyTLS, WasPrivateRelayed wasPrivateRelayed, String&& proxyName, bool isRangeRequested, std::optional<CertificateInfo> certificateInfo, IPAddressSpace ipAddressSpace)
+    ResourceResponseData(URL&& url, String&& mimeType, long long expectedContentLength, String&& textEncodingName, int httpStatusCode, String&& httpStatusText, String&& httpVersion, HTTPHeaderMap&& httpHeaderFields, std::optional<NetworkLoadMetrics>&& networkLoadMetrics, ResourceResponseSource source, ResourceResponseBaseType type, ResourceResponseBaseTainting tainting, bool isRedirected, UsedLegacyTLS usedLegacyTLS, WasPrivateRelayed wasPrivateRelayed, String&& proxyName, bool isRangeRequested, std::optional<CertificateInfo>&& certificateInfo, IPAddressSpace ipAddressSpace, IncludesCredentials requestIncludesCredentials, Vector<String>&& resolvedCNAMEChain)
         : url(WTF::move(url))
         , mimeType(WTF::move(mimeType))
         , expectedContentLength(expectedContentLength)
@@ -325,8 +344,10 @@ struct ResourceResponseData {
         , wasPrivateRelayed(wasPrivateRelayed)
         , proxyName(WTF::move(proxyName))
         , isRangeRequested(isRangeRequested)
-        , certificateInfo(certificateInfo)
+        , certificateInfo(WTF::move(certificateInfo))
         , ipAddressSpace(ipAddressSpace)
+        , requestIncludesCredentials(requestIncludesCredentials)
+        , resolvedCNAMEChain(WTF::move(resolvedCNAMEChain))
     {
     }
 
@@ -351,6 +372,8 @@ struct ResourceResponseData {
     bool isRangeRequested;
     std::optional<CertificateInfo> certificateInfo;
     IPAddressSpace ipAddressSpace;
+    IncludesCredentials requestIncludesCredentials { IncludesCredentials::Yes };
+    Vector<String> resolvedCNAMEChain;
 };
 
 } // namespace WebCore
@@ -395,6 +418,16 @@ template<> struct EnumTraitsForPersistence<WebCore::ResourceResponseBase::Source
     >;
 };
 
+template<> struct EnumTraitsForPersistence<WebCore::IPAddressSpace> {
+    using values = EnumValues<
+        WebCore::IPAddressSpace,
+        WebCore::IPAddressSpace::Public,
+        WebCore::IPAddressSpace::Local,
+        WebCore::IPAddressSpace::Loopback,
+        WebCore::IPAddressSpace::Unknown
+    >;
+};
+
 namespace Persistence {
 
 class Decoder;
@@ -408,3 +441,8 @@ template<> struct Coder<WebCore::ResourceResponseData> {
 } // namespace Persistence
 
 } // namespace WTF
+
+SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::ResourceResponse)
+    // ResourceResponse is the only subclass of ResourceResponseBase.
+    static bool isType(const WebCore::ResourceResponseBase&) { return true; }
+SPECIALIZE_TYPE_TRAITS_END()

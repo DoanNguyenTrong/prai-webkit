@@ -63,9 +63,11 @@
 #include "Quirks.h"
 #include "RealtimeMediaSourceCenter.h"
 #include "ScriptExecutionContext.h"
+#include "ScriptExecutionContextInlines.h"
 #include "Settings.h"
 #include "WebAudioSourceProvider.h"
 #include <JavaScriptCore/ConsoleTypes.h>
+#include <wtf/Borrow.h>
 #include <wtf/CompletionHandler.h>
 #include <wtf/NativePromise.h>
 #include <wtf/NeverDestroyed.h>
@@ -92,7 +94,6 @@ MediaStreamTrack::MediaStreamTrack(ScriptExecutionContext& context, Ref<MediaStr
     , m_muted(m_private->muted())
     , m_isCaptureTrack(is<Document>(context) && m_private->isCaptureTrack())
 {
-    relaxAdoptionRequirement();
     ALWAYS_LOG(LOGIDENTIFIER);
 
     m_private->addObserver(*this);
@@ -119,7 +120,7 @@ MediaStreamTrack::~MediaStreamTrack()
     if (isCaptureTrack() && !ended()) {
         if (RefPtr context = scriptExecutionContext()) {
             context->postTask([](auto& context) {
-                context.addConsoleMessage(MessageSource::JS, MessageLevel::Warning, "A capture MediaStreamTrack was destroyed without having been stopped explicitly"_s);
+                context.addConsoleMessage(MessageSource::Media, MessageLevel::Warning, "A capture MediaStreamTrack was destroyed without having been stopped explicitly"_s);
             });
         }
     }
@@ -159,9 +160,9 @@ static AtomString contentHintToAtomString(MediaStreamTrackHintValue hint)
     case MediaStreamTrackHintValue::Motion:
         return "motion"_s;
     case MediaStreamTrackHintValue::Detail:
-        return "detail"_s;
+        return detailAtom();
     case MediaStreamTrackHintValue::Text:
-        return "text"_s;
+        return textAtom();
     default:
         return emptyAtom();
     }
@@ -277,6 +278,18 @@ MediaStreamTrack::TrackSettings MediaStreamTrack::getSettings() const
 {
     auto& settings = m_private->settings();
     TrackSettings result;
+
+    // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-getsettings
+    if (m_readyState == State::Ended) {
+        if (settings.supportsFacingMode())
+            result.facingMode = convertEnumerationToString(settings.facingMode());
+        if (settings.supportsDeviceId())
+            result.deviceId = settings.deviceId();
+        if (settings.supportsGroupId())
+            result.groupId = settings.groupId();
+        return result;
+    }
+
     if (settings.supportsWidth() && settings.width())
         result.width = settings.width();
     if (settings.supportsHeight() && settings.height())
@@ -469,6 +482,7 @@ MediaProducerMediaStateFlags MediaStreamTrack::captureState(const RealtimeMediaS
             return MediaProducerMediaState::HasActiveScreenCaptureDevice;
         break;
     case CaptureDevice::DeviceType::Window:
+    case CaptureDevice::DeviceType::BrowserTab:
         if (source.muted())
             return MediaProducerMediaState::HasMutedWindowCaptureDevice;
         if (source.interrupted())
@@ -512,7 +526,7 @@ void MediaStreamTrack::trackEnded(MediaStreamTrackPrivate&)
     ALWAYS_LOG(LOGIDENTIFIER);
 
     if (m_isCaptureTrack && m_private->captureDidFail() && m_readyState != State::Ended)
-        protect(scriptExecutionContext())->addConsoleMessage(MessageSource::JS, MessageLevel::Error, "A MediaStreamTrack ended due to a capture failure"_s);
+        protect(scriptExecutionContext())->addConsoleMessage(MessageSource::Media, MessageLevel::Error, "A MediaStreamTrack ended due to a capture failure"_s);
 
     // http://w3c.github.io/mediacapture-main/#life-cycle
     // When a MediaStreamTrack track ends for any reason other than the stop() method being invoked, the User Agent must
@@ -535,7 +549,7 @@ void MediaStreamTrack::trackEnded(MediaStreamTrackPrivate&)
     if (m_ended)
         return;
 
-    for (auto& observer : m_observers)
+    for (auto& observer : borrow(m_observers))
         observer->trackDidEnd();
 
     configureTrackRendering();
@@ -547,7 +561,18 @@ void MediaStreamTrack::trackMutedChanged(MediaStreamTrackPrivate&)
     if (scriptExecutionContext()->activeDOMObjectsAreStopped() || m_ended)
         return;
 
-    Function<void()> updateMuted = [this, protectedThis = Ref { *this }, muted = m_private->muted()] {
+    bool muted = m_private->muted();
+    RefPtr<GenericPromise> sessionActivated;
+    if (isAudio() && isCaptureTrack()) {
+        if (RefPtr manager = mediaSessionManager()) {
+            Ref stateChanged = manager->audioCaptureSourceStateChanged(muted ? MediaSessionManagerInterface::IsCaptureStarting::No : MediaSessionManagerInterface::IsCaptureStarting::Yes);
+            // Only unmuting has something to wait for: muting requests deactivation without waiting.
+            if (!muted)
+                sessionActivated = WTF::move(stateChanged);
+        }
+    }
+
+    Function<void()> updateMuted = [this, protectedThis = Ref { *this }, muted] {
         RefPtr context = scriptExecutionContext();
         if (!context || context->activeDOMObjectsAreStopped())
             return;
@@ -556,10 +581,6 @@ void MediaStreamTrack::trackMutedChanged(MediaStreamTrackPrivate&)
             return;
 
         m_muted = muted;
-
-        if (isAudio() && isCaptureTrack())
-            if (RefPtr manager = mediaSessionManager())
-                manager->audioCaptureSourceStateChanged(muted ? MediaSessionManagerInterface::IsCaptureStarting::No : MediaSessionManagerInterface::IsCaptureStarting::Yes);
 
         dispatchEvent(Event::create(muted ? eventNames().muteEvent : eventNames().unmuteEvent, Event::CanBubble::No, Event::IsCancelable::No));
 
@@ -571,7 +592,13 @@ void MediaStreamTrack::trackMutedChanged(MediaStreamTrackPrivate&)
 
     if (m_shouldFireMuteEventImmediately)
         updateMuted();
-    else {
+    else if (sessionActivated) {
+        // Unmuting an audio capture track activates the audio session asynchronously. Delay the event
+        // until it has, so listeners observe an active session.
+        context->enqueueTaskWhenSettled(sessionActivated.releaseNonNull(), TaskSource::Networking, [updateMuted = WTF::move(updateMuted)](auto&&) mutable {
+            updateMuted();
+        });
+    } else {
         queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [updateMuted = WTF::move(updateMuted)](auto&) {
             updateMuted();
         });
@@ -648,16 +675,26 @@ RefPtr<WebAudioSourceProvider> MediaStreamTrack::createAudioSourceProvider()
 }
 #endif
 
-bool MediaStreamTrack::isCapturingAudio() const
+bool MediaStreamTrack::needsActiveAudioSession() const
 {
     ASSERT(isCaptureTrack() && m_private->isAudio());
-    return !ended() && !muted();
+    return !ended() && (!m_private->muted() || isListeningToVoiceActivity());
 }
 
 bool MediaStreamTrack::wantsToCaptureAudio() const
 {
     ASSERT(isCaptureTrack() && m_private->isAudio());
-    return !ended() && (!muted() || m_private->interrupted());
+    return !ended() && (!m_private->muted() || m_private->interrupted() || isListeningToVoiceActivity());
+}
+
+bool MediaStreamTrack::isListeningToVoiceActivity() const
+{
+#if ENABLE(MEDIA_SESSION)
+    RefPtr document = dynamicDowncast<Document>(scriptExecutionContext());
+    return document && document->shouldListenToVoiceActivity();
+#else
+    return false;
+#endif
 }
 
 UniqueRef<MediaStreamTrackDataHolder> MediaStreamTrack::detach()

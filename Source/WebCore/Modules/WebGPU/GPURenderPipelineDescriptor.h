@@ -25,6 +25,8 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUDepthStencilState.h"
 #include "GPUFragmentState.h"
 #include "GPUMultisampleState.h"
@@ -33,11 +35,12 @@
 #include "GPUVertexState.h"
 #include "WebGPURenderPipelineDescriptor.h"
 #include <optional>
+#include <wtf/Forward.h>
 
 namespace WebCore {
 
 struct GPURenderPipelineDescriptor : public GPUPipelineDescriptorBase {
-    WebGPU::RenderPipelineDescriptor convertToBacking(const Ref<GPUPipelineLayout>& autoLayout) const
+    WebGPURenderPipelineDescriptor convertToBacking(const Ref<GPUPipelineLayout>& autoLayout) const
     {
         return {
             {
@@ -52,6 +55,8 @@ struct GPURenderPipelineDescriptor : public GPUPipelineDescriptorBase {
         };
     }
 
+    Ref<JSON::Object> toJSON() const;
+
     GPUVertexState vertex;
     std::optional<GPUPrimitiveState> primitive;
     std::optional<GPUDepthStencilState> depthStencil;
@@ -60,3 +65,5 @@ struct GPURenderPipelineDescriptor : public GPUPipelineDescriptorBase {
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

@@ -34,6 +34,8 @@
 #include "JSObject.h"
 #include "ObjectConstructor.h"
 #include <unicode/ucol.h>
+#include <wtf/SIMDHelpers.h>
+#include <wtf/UnalignedAccess.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
@@ -42,30 +44,33 @@ namespace JSC {
 template<typename StringType>
 static constexpr uint32_t computeTwoCharacters16Code(const StringType& string)
 {
-    return static_cast<uint16_t>(string.codeUnitAt(0)) | (static_cast<uint32_t>(static_cast<uint16_t>(string.codeUnitAt(1))) << 16);
+    if constexpr (WTF::StringImplPointerLike<StringType>)
+        return static_cast<uint16_t>(codeUnitAt(string, 0)) | (static_cast<uint32_t>(static_cast<uint16_t>(codeUnitAt(string, 1))) << 16);
+    else
+        return static_cast<uint16_t>(string.codeUnitAt(0)) | (static_cast<uint32_t>(static_cast<uint16_t>(string.codeUnitAt(1))) << 16);
 }
 
-template<typename Predicate> String bestAvailableLocale(const String& locale, Predicate predicate)
+template<typename Predicate> RefPtr<StringImpl> bestAvailableLocale(StringImpl* locale, Predicate predicate)
 {
     // BestAvailableLocale (availableLocales, locale)
     // https://tc39.github.io/ecma402/#sec-bestavailablelocale
 
-    String candidate = locale;
-    while (!candidate.isEmpty()) {
+    RefPtr<StringImpl> candidate = locale;
+    while (!isEmpty(candidate)) {
         if (predicate(candidate))
             return candidate;
 
-        size_t pos = candidate.reverseFind('-');
+        size_t pos = reverseFind(candidate, '-');
         if (pos == notFound)
-            return String();
+            return nullptr;
 
-        if (pos >= 2 && candidate[pos - 2] == '-')
+        if (pos >= 2 && codeUnitAt(candidate, pos - 2) == '-')
             pos -= 2;
 
-        candidate = candidate.left(pos);
+        candidate = left(candidate, pos);
     }
 
-    return String();
+    return nullptr;
 }
 
 template<typename Constructor, typename Factory>
@@ -82,7 +87,7 @@ JSValue constructIntlInstanceWithWorkaroundForLegacyIntlConstructor(JSGlobalObje
     if (thisValue.isObject()) {
         JSObject* thisObject = asObject(thisValue);
         ASSERT(!callee->template inherits<JSBoundFunction>());
-        JSValue prototype = callee->getDirect(vm, vm.propertyNames->prototype); // Passed constructors always have `prototype` which cannot be deleted.
+        JSValue prototype = callee->getDirect(vm, Identifiers::prototypeAtom()); // Passed constructors always have `prototype` which cannot be deleted.
         ASSERT(prototype);
         bool hasInstance = JSObject::defaultHasInstance(globalObject, thisObject, prototype);
         RETURN_IF_EXCEPTION(scope, JSValue());
@@ -111,7 +116,7 @@ InstanceType* unwrapForLegacyIntlConstructor(JSGlobalObject* globalObject, JSVal
         return instance;
 
     ASSERT(!constructor->template inherits<JSBoundFunction>());
-    JSValue prototype = constructor->getDirect(vm, vm.propertyNames->prototype); // Passed constructors always have `prototype` which cannot be deleted.
+    JSValue prototype = constructor->getDirect(vm, Identifiers::prototypeAtom()); // Passed constructors always have `prototype` which cannot be deleted.
     ASSERT(prototype);
     bool hasInstance = JSObject::defaultHasInstance(globalObject, thisObject, prototype);
     RETURN_IF_EXCEPTION(scope, nullptr);
@@ -141,7 +146,7 @@ ResultType intlOption(JSGlobalObject* globalObject, JSObject* options, PropertyN
     RETURN_IF_EXCEPTION(scope, { });
 
     if (!value.isUndefined()) {
-        String stringValue = value.toWTFString(globalObject);
+        RefPtr<StringImpl> stringValue = value.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
 
         for (const auto& entry : values) {
@@ -183,12 +188,12 @@ ResultType intlStringOrBooleanOption(JSGlobalObject* globalObject, JSObject* opt
     if (!valueBoolean)
         return falsyValue;
 
-    String stringValue = value.toWTFString(globalObject);
+    RefPtr<StringImpl> stringValue = value.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
     // FIXME: We need to know whether this fallback is actually correct.
     // https://github.com/tc39/proposal-intl-numberformat-v3/issues/111
-    if (stringValue == "true"_s || stringValue == "false"_s)
+    if (equal(stringValue, "true"_s) || equal(stringValue, "false"_s))
         return fallback;
 
     for (const auto& entry : values) {
@@ -241,20 +246,82 @@ UCollationResult compareASCIIWithUCADUCETLevel3(std::span<const CharacterType1> 
     return UCOL_EQUAL;
 }
 
+// Every byte in [0x20, 0x7E] has a non-zero DUCET level-1 weight, so a run of identical such bytes cannot
+// decide the comparison at any level. The overlapping final loads only revisit bytes already known to be
+// part of that run.
+ALWAYS_INLINE size_t identicalPrintableASCIIPrefixLength(const Latin1Character* characters1, const Latin1Character* characters2, size_t length)
+{
+    constexpr size_t stride = SIMD::stride<uint8_t>;
+    if (length >= stride) {
+        auto findStop = [&](size_t offset) {
+            auto input1 = SIMD::load(std::bit_cast<const uint8_t*>(characters1 + offset));
+            auto input2 = SIMD::load(std::bit_cast<const uint8_t*>(characters2 + offset));
+            auto different = SIMD::bitNot(SIMD::equal(input1, input2));
+            auto control = SIMD::lessThan(input1, SIMD::splat<uint8_t>(0x20));
+            auto deleteOrNonASCII = SIMD::greaterThan(input1, SIMD::splat<uint8_t>(0x7E));
+            return SIMD::findFirstNonZeroIndex(SIMD::bitOr(different, control, deleteOrNonASCII));
+        };
+        size_t position = 0;
+        for (; position + stride <= length; position += stride) {
+            if (auto index = findStop(position))
+                return position + *index;
+        }
+        if (position == length)
+            return length;
+        if (auto index = findStop(length - stride))
+            return length - stride + *index;
+        return length;
+    }
+
+    if (length >= sizeof(uint64_t)) {
+        // Only the lowest set bit is exact: borrows and carries out of a flagged byte can flag the bytes above it.
+        auto findStop = [&](size_t offset) -> std::optional<size_t> {
+            uint64_t word1 = WTF::unalignedLoad<uint64_t>(characters1 + offset);
+            uint64_t word2 = WTF::unalignedLoad<uint64_t>(characters2 + offset);
+            uint64_t nonPrintable = (word1 | (word1 - 0x2020202020202020ULL) | (word1 + 0x0101010101010101ULL)) & 0x8080808080808080ULL;
+            if (uint64_t stop = (word1 ^ word2) | nonPrintable)
+                return std::countr_zero(stop) / 8;
+            return std::nullopt;
+        };
+        if (auto index = findStop(0))
+            return *index;
+        if (auto index = findStop(length - sizeof(uint64_t)))
+            return length - sizeof(uint64_t) + *index;
+        return length;
+    }
+
+    return 0;
+}
+
 template<typename CharacterType1, typename CharacterType2>
 inline std::optional<UCollationResult> compareASCIIWithUCADUCET(std::span<const CharacterType1> characters1, std::span<const CharacterType2> characters2)
 {
-    if (characters1.size() == characters2.size()) {
-        if (equal(characters1.data(), characters2))
-            return UCOL_EQUAL;
-    }
-
     auto* data1 = characters1.data();
     auto* data2 = characters2.data();
     size_t commonLength = std::min(characters1.size(), characters2.size());
-    for (unsigned position = 0; position < commonLength; ++position) {
+    size_t position = 0;
+
+    if constexpr (std::is_same_v<CharacterType1, Latin1Character> && std::is_same_v<CharacterType2, Latin1Character>)
+        position = identicalPrintableASCIIPrefixLength(data1, data2, commonLength);
+    else if (characters1.size() == characters2.size() && equal(data1, characters2))
+        return UCOL_EQUAL;
+
+    size_t firstDifference = commonLength;
+    for (; position < commonLength; ++position) {
         auto lhs = data1[position];
         auto rhs = data2[position];
+
+        if (lhs == rhs) {
+            if (canUseASCIIUCADUCETComparison(lhs)) [[likely]]
+                continue;
+            if constexpr (std::is_same_v<CharacterType1, Latin1Character> && std::is_same_v<CharacterType2, Latin1Character>) {
+                if (firstDifference == commonLength && characters1.size() == characters2.size() && equal(data1 + position, characters2.subspan(position)))
+                    return UCOL_EQUAL;
+            }
+            return std::nullopt;
+        }
+        if (firstDifference == commonLength)
+            firstDifference = position;
 
         if (!canUseASCIIUCADUCETComparison(lhs) || !canUseASCIIUCADUCETComparison(rhs))
             return std::nullopt;
@@ -271,8 +338,11 @@ inline std::optional<UCollationResult> compareASCIIWithUCADUCET(std::span<const 
         return leftWeight > rightWeight ? UCOL_GREATER : UCOL_LESS;
     }
 
-    if (characters1.size() == characters2.size())
-        return compareASCIIWithUCADUCETLevel3(characters1, characters2);
+    if (characters1.size() == characters2.size()) {
+        if (firstDifference == commonLength)
+            return UCOL_EQUAL;
+        return compareASCIIWithUCADUCETLevel3(characters1.subspan(firstDifference), characters2.subspan(firstDifference));
+    }
 
     // If the next character is valid, then we do not need to look into the rest of characters.
     if (characters1.size() > characters2.size()) {
@@ -325,7 +395,8 @@ JSArray* createArrayFromStringVector(JSGlobalObject* globalObject, const Contain
         return nullptr;
     }
     for (unsigned index = 0; index < elements.size(); ++index) {
-        result->putDirectIndex(globalObject, index, jsString(vm, elements[index]));
+        RefPtr<StringImpl> element = elements[index];
+        result->putDirectIndex(globalObject, index, jsString(vm, WTF::move(element)));
         RETURN_IF_EXCEPTION(scope, { });
     }
     return result;
@@ -348,31 +419,6 @@ JSArray* createArrayFromIntVector(JSGlobalObject* globalObject, const Container&
     }
     return result;
 }
-
-class ListFormatInput {
-    WTF_MAKE_NONCOPYABLE(ListFormatInput);
-public:
-    ListFormatInput(Vector<String, 4>&& strings)
-        : m_strings(WTF::move(strings))
-    {
-        m_stringPointers.reserveInitialCapacity(m_strings.size());
-        m_stringLengths.reserveInitialCapacity(m_strings.size());
-        for (auto& string : m_strings) {
-            string.convertTo16Bit();
-            m_stringPointers.append(string.span16().data());
-            m_stringLengths.append(string.length());
-        }
-    }
-
-    int32_t size() const { return m_stringPointers.size(); }
-    const char16_t* const* stringPointers() const { return m_stringPointers.span().data(); }
-    const int32_t* stringLengths() const LIFETIME_BOUND { return m_stringLengths.span().data(); }
-
-private:
-    Vector<String, 4> m_strings;
-    Vector<const char16_t*, 4> m_stringPointers;
-    Vector<int32_t, 4> m_stringLengths;
-};
 
 } // namespace JSC
 

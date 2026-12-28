@@ -51,8 +51,9 @@ from webkitcorepy.file_lock import FileLock
 from webkitcorepy.null_context import NullContext
 from webkitcorepy.filtered_call import filtered_call
 from webkitcorepy.partial_proxy import PartialProxy
+from webkitcorepy.config import Config
 
-version = Version(1, 0, 11)
+version = Version(1, 0, 12)
 
 from webkitcorepy.autoinstall import Package, AutoInstall
 
@@ -68,7 +69,7 @@ AutoInstall.register(Package('entrypoints', Version(0, 3, 0)))
 AutoInstall.register(Package('funcsigs', Version(1, 0, 2)))
 AutoInstall.register(Package('idna', Version(2, 10)))
 AutoInstall.register(Package('packaging', Version(21, 3), implicit_deps=['pyparsing']))
-AutoInstall.register(Package('pyparsing', Version(2, 4, 7)))
+AutoInstall.register(Package('pyparsing', Version(3, 3, 2)))
 AutoInstall.register(Package('requests', Version(2, 26, 0)))
 AutoInstall.register(Package('tomli', Version(2, 0, 1), wheel=True))
 AutoInstall.register(Package('setuptools_scm', Version(6, 4, 2), pypi_name='setuptools-scm', implicit_deps=['tomli']))
@@ -97,3 +98,38 @@ AutoInstall.register(Package('keyring', Version(23, 2, 1)))
 
 
 name = 'webkitcorepy'
+
+__all__ = [
+    'AutoInstall',
+    'BytesIO',
+    'CallByNeed',
+    'CompletedProcess',
+    'Editor',
+    'Environment',
+    'FileLock',
+    'LoggerCapture',
+    'MeasureTime',
+    'NestedFuzzyDict',
+    'NullContext',
+    'OutputCapture',
+    'OutputDuplicate',
+    'Package',
+    'PartialProxy',
+    'StringIO',
+    'TaskPool',
+    'Terminal',
+    'Thread',
+    'Timeout',
+    'TimeoutExpired',
+    'Timer',
+    'UnicodeIO',
+    'Version',
+    'credentials',
+    'delete_credentials',
+    'filtered_call',
+    'log',
+    'name',
+    'run',
+    'unicode',
+    'version',
+]

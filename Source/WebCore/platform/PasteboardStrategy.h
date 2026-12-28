@@ -69,6 +69,9 @@ public:
 
     virtual int64_t addTypes(const Vector<String>& pasteboardTypes, const String& pasteboardName, const PasteboardContext*) = 0;
     virtual int64_t setTypes(const Vector<String>& pasteboardTypes, const String& pasteboardName, const PasteboardContext*) = 0;
+#if PLATFORM(MAC)
+    virtual int64_t setTypesForImageCopy(const Vector<String>& pasteboardTypes, SharedBuffer* originalImageData, const String& originalImageType, const String& pasteboardName, const PasteboardContext*) = 0;
+#endif
     virtual int64_t setBufferForType(SharedBuffer*, const String& pasteboardType, const String& pasteboardName, const PasteboardContext*) = 0;
     virtual int64_t setURL(const PasteboardURL&, const String& pasteboardName, const PasteboardContext*) = 0;
     virtual int64_t setColor(const Color&, const String& pasteboardName, const PasteboardContext*) = 0;
@@ -96,11 +99,14 @@ public:
     virtual RefPtr<SharedBuffer> readBufferFromClipboard(const String& pasteboardName, const String& pasteboardType) = 0;
     virtual void writeToClipboard(const String& pasteboardName, SelectionData&&) = 0;
     virtual void clearClipboard(const String& pasteboardName) = 0;
-    virtual int64_t changeCount(const String& pasteboardName) = 0;
 #elif USE(LIBWPE)
     virtual void getTypes(Vector<String>& types) = 0;
     virtual void writeToPasteboard(const PasteboardWebContent&) = 0;
     virtual void writeToPasteboard(const String& pasteboardType, const String&) = 0;
+#endif
+
+#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(WIN)
+    virtual int64_t changeCount(const String& pasteboardName) = 0;
 #endif
 
 protected:

@@ -52,6 +52,7 @@
 #include "WebCoreOpaqueRoot.h"
 #include <JavaScriptCore/JSCJSValueInlines.h>
 #include <JavaScriptCore/Uint8Array.h>
+#include <wtf/Borrow.h>
 #include <wtf/Lock.h>
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
@@ -82,7 +83,7 @@ void BlobURLRegistry::registerURL(const ScriptExecutionContext& context, const U
     ASSERT(&blob.registry() == this);
     {
         Locker locker { m_urlsPerContextLock };
-        m_urlsPerContext.add(context.identifier(), HashSet<URL>()).iterator->value.add(publicURL.isolatedCopy());
+        m_urlsPerContext.add(context.identifier(), HashSet<URL>()).iterator->value.add(publicURL);
     }
     ThreadableBlobRegistry::registerBlobURL(protect(context.securityOrigin()).get(), context.policyContainer(), publicURL, downcast<Blob>(blob).url(), context.topOrigin().data());
 }
@@ -92,14 +93,17 @@ void BlobURLRegistry::unregisterURL(const URL& url, const SecurityOriginData& to
     bool isURLRegistered = false;
     {
         Locker locker { m_urlsPerContextLock };
-        for (auto& [contextIdentifier, urls] : m_urlsPerContext) {
+        std::optional<ScriptExecutionContextIdentifier> contextToRemove;
+        for (auto& [contextIdentifier, urls] : borrow(m_urlsPerContext)) {
             if (!urls.remove(url))
                 continue;
             if (urls.isEmpty())
-                m_urlsPerContext.remove(contextIdentifier);
+                contextToRemove = contextIdentifier;
             isURLRegistered = true;
             break;
         }
+        if (contextToRemove)
+            m_urlsPerContext.remove(*contextToRemove);
     }
     if (!isURLRegistered)
         return;
@@ -139,11 +143,11 @@ Blob::Blob(ScriptExecutionContext* context)
     ThreadableBlobRegistry::registerInternalBlobURL(m_internalURL, { }, { });
 }
 
-static size_t computeMemoryCost(const std::optional<Vector<BlobPartVariant>>& blobPartVariants)
+size_t Blob::memoryCostForParts(const std::optional<Vector<BlobPartVariant>>& blobPartVariants)
 {
     size_t memoryCost = 0;
     if (blobPartVariants) {
-        for (auto& blobPartVariant : *blobPartVariants) {
+        for (auto& blobPartVariant : borrow(*blobPartVariants)) {
             WTF::switchOn(blobPartVariant,
                 [&](const Ref<Blob>& blob) {
                     memoryCost += blob->memoryCost();
@@ -163,28 +167,55 @@ static size_t computeMemoryCost(const std::optional<Vector<BlobPartVariant>>& bl
     return memoryCost;
 }
 
-static Vector<BlobPart> buildBlobData(std::optional<Vector<BlobPartVariant>>&& blobPartVariants, const BlobPropertyBag& propertyBag)
+static std::optional<Vector<BlobPart>> buildBlobData(std::optional<Vector<BlobPartVariant>>&& blobPartVariants, const BlobPropertyBag& propertyBag)
 {
     BlobBuilder builder(propertyBag.endings);
     if (blobPartVariants) {
-        for (auto& blobPartVariant : *blobPartVariants) {
+        for (auto& blobPartVariant : borrow(*blobPartVariants)) {
+            bool success = true;
             WTF::switchOn(WTF::move(blobPartVariant),
-                [&](auto&& part) {
+                [&](Ref<Blob>&& part) {
                     builder.append(WTF::move(part));
+                },
+                [&](auto&& part) {
+                    success = builder.append(WTF::move(part));
                 }
             );
+            // A blob part can be larger than the buffer we are able to allocate for it.
+            if (!success)
+                return std::nullopt;
         }
     }
     return builder.finalize();
 }
 
-Blob::Blob(ScriptExecutionContext& context, std::optional<Vector<BlobPartVariant>>&& blobPartVariants, const BlobPropertyBag& propertyBag)
+ExceptionOr<Vector<BlobPart>> Blob::blobDataForParts(std::optional<Vector<BlobPartVariant>>&& blobPartVariants, const BlobPropertyBag& propertyBag)
+{
+    auto blobData = buildBlobData(WTF::move(blobPartVariants), propertyBag);
+    if (!blobData)
+        return Exception { ExceptionCode::RangeError, "Blob parts are too large"_s };
+    return WTF::move(*blobData);
+}
+
+ExceptionOr<Ref<Blob>> Blob::create(ScriptExecutionContext& context, std::optional<Vector<BlobPartVariant>>&& blobPartVariants, const BlobPropertyBag& propertyBag)
+{
+    auto memoryCost = memoryCostForParts(blobPartVariants);
+    auto blobData = blobDataForParts(WTF::move(blobPartVariants), propertyBag);
+    if (blobData.hasException())
+        return blobData.releaseException();
+
+    Ref blob = adoptRef(*new Blob(context, blobData.releaseReturnValue(), memoryCost, propertyBag));
+    blob->suspendIfNeeded();
+    return blob;
+}
+
+Blob::Blob(ScriptExecutionContext& context, Vector<BlobPart>&& blobData, size_t memoryCost, const BlobPropertyBag& propertyBag)
     : ActiveDOMObject(&context)
     , m_type(normalizedContentType(propertyBag.type))
-    , m_memoryCost(computeMemoryCost(blobPartVariants))
+    , m_memoryCost(memoryCost)
     , m_internalURL(BlobURL::createInternalURL())
 {
-    ThreadableBlobRegistry::registerInternalBlobURL(m_internalURL, buildBlobData(WTF::move(blobPartVariants), propertyBag), m_type);
+    ThreadableBlobRegistry::registerInternalBlobURL(m_internalURL, WTF::move(blobData), m_type);
 }
 
 Blob::Blob(ScriptExecutionContext* context, Vector<uint8_t>&& data, const String& contentType)
@@ -259,7 +290,7 @@ Ref<Blob> Blob::slice(long long start, long long end, const String& contentType)
             sliceMemoryCost = positiveEnd - positiveStart;
         ASSERT(sliceMemoryCost <= totalMemoryCost);
     }
-    auto blob = adoptRef(*new Blob(scriptExecutionContext(), m_internalURL, start, end, sliceMemoryCost, contentType));
+    Ref blob = adoptRef(*new Blob(protect(scriptExecutionContext()), m_internalURL, start, end, sliceMemoryCost, contentType));
     blob->suspendIfNeeded();
     return blob;
 }
@@ -309,7 +340,7 @@ void Blob::loadBlob(FileReaderLoader::ReadType readType, Function<void(BlobLoade
 
 void Blob::text(Ref<DeferredPromise>&& promise)
 {
-    loadBlob(FileReaderLoader::ReadAsText, [promise = WTF::move(promise)](BlobLoader& blobLoader) mutable {
+    loadBlob(FileReaderLoader::ReadAsUTF8Text, [promise = WTF::move(promise)](BlobLoader& blobLoader) mutable {
         if (auto optionalErrorCode = blobLoader.errorCode()) {
             promise->reject(Exception { *optionalErrorCode });
             return;
@@ -368,8 +399,9 @@ ExceptionOr<Ref<ReadableStream>> Blob::stream()
         void ref() const final { RefCounted::ref(); }
         void deref() const final { RefCounted::deref(); }
 
-        void pull(JSDOMGlobalObject& globalObject, ReadableByteStreamController& controller, Ref<DeferredPromise>&& promise)
+        void pull(JSDOMGlobalObject& globalObject, ReadableByteStreamController& controller, Ref<DeferredPromise>&& promiseMoveIn)
         {
+            Ref promise = WTF::move(promiseMoveIn);
             if (closeStreamIfNeeded(globalObject, controller, promise.get()))
                 return;
 
@@ -382,8 +414,9 @@ ExceptionOr<Ref<ReadableStream>> Blob::stream()
             tryEnqueuing(m_queue.takeFirst().get(), controller, WTF::move(promise), &globalObject);
         }
 
-        void cancel(Ref<DeferredPromise>&& promise)
+        void cancel(Ref<DeferredPromise>&& promiseMoveIn)
         {
+            const Ref promise = WTF::move(promiseMoveIn);
             m_loaderState = LoaderState::Cancelled;
             m_loader->cancel();
             m_queue.clear();
@@ -397,7 +430,6 @@ ExceptionOr<Ref<ReadableStream>> Blob::stream()
         BlobStreamSource(ScriptExecutionContext& scriptExecutionContext, Blob& blob)
             : m_loader(FileReaderLoader::create(FileReaderLoader::ReadType::ReadAsBinaryChunks, this))
         {
-            relaxAdoptionRequirement();
             m_loader->start(&scriptExecutionContext, blob);
         }
 
@@ -537,7 +569,7 @@ bool Blob::isNormalizedContentType(const String& contentType)
     return true;
 }
 
-bool Blob::isNormalizedContentType(const CString& contentType)
+bool Blob::isNormalizedContentType(const ASCIICString& contentType)
 {
     // FIXME: Do we really want to treat the empty string and null string as valid content types?
     for (auto character : contentType.span()) {

@@ -99,17 +99,11 @@ struct FunctionOverridesAssertScope {
 FunctionOverrides& FunctionOverrides::overrides()
 {
     FunctionOverridesAssertScope assertScope;
-    static LazyNeverDestroyed<FunctionOverrides> overrides;
-    static std::once_flag initializeListFlag;
-    std::call_once(initializeListFlag, [] {
-        FunctionOverridesAssertScope assertScope;
-        const char* overridesFileName = Options::functionOverrides();
-        overrides.construct(overridesFileName);
-    });
+    static NeverDestroyed<FunctionOverrides> overrides(Options::functionOverrides());
     return overrides;
 }
     
-FunctionOverrides::FunctionOverrides(const char* overridesFileName)
+FunctionOverrides::FunctionOverrides(const char8_t* overridesFileName)
 {
     FunctionOverridesAssertScope assertScope;
     Locker locker { m_lock };
@@ -121,7 +115,7 @@ void FunctionOverrides::reinstallOverrides()
     FunctionOverridesAssertScope assertScope;
     FunctionOverrides& overrides = FunctionOverrides::overrides();
     Locker locker { overrides.m_lock };
-    const char* overridesFileName = Options::functionOverrides();
+    const char8_t* overridesFileName = Options::functionOverrides();
     overrides.clear();
     overrides.parseOverridesInFile(overridesFileName);
 }
@@ -142,16 +136,12 @@ static void initializeOverrideInfo(const SourceCode& origCode, const String& new
     URL url({ }, overridden);
     Ref<SourceProvider> newProvider = StringSourceProvider::create(newProviderString, SourceOrigin { url }, overridden, SourceTaintedOrigin::Untainted);
 
-    info.firstLine = 1;
-    info.lineCount = 1; // Faking it. This doesn't really matter for now.
-    info.startColumn = 1;
-    info.endColumn = 1; // Faking it. This doesn't really matter for now.
     info.parametersStartOffset = newProviderString.find('(');
     info.functionStart = 0;
     info.functionEnd = newProviderString.length() - 1;
 
     info.sourceCode =
-        SourceCode(WTF::move(newProvider), info.parametersStartOffset, info.functionEnd + 1, 1, 1);
+        SourceCode(WTF::move(newProvider), info.parametersStartOffset, info.functionEnd + 1);
 }
     
 bool FunctionOverrides::initializeOverrideFor(const SourceCode& origCode, FunctionOverrides::OverrideInfo& result)
@@ -169,10 +159,10 @@ bool FunctionOverrides::initializeOverrideFor(const SourceCode& origCode, Functi
     String newBody;
     {
         Locker locker { overrides.m_lock };
-        auto it = overrides.m_entries.find(WTF::move(sourceBodyString).isolatedCopy());
+        auto it = overrides.m_entries.find(sourceBodyString);
         if (it == overrides.m_entries.end())
             return false;
-        newBody = it->value.isolatedCopy();
+        newBody = it->value;
     }
 
     initializeOverrideInfo(origCode, newBody, result);
@@ -190,7 +180,7 @@ bool FunctionOverrides::initializeOverrideFor(const SourceCode& origCode, Functi
     } while (false)
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-static bool NODELETE hasDisallowedCharacters(const char* str, size_t length)
+NODELETE static bool hasDisallowedCharacters(const char* str, size_t length)
 {
     while (length--) {
         char c = *str++;
@@ -222,13 +212,13 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
         FAIL_WITH_ERROR(SYNTAX_ERROR, ("Missing { after '", keyword, "' clause start delimiter:\n", line, "\n"));
 
     size_t delimiterLength = delimiterEnd - delimiterStart;
-    String delimiter(unsafeMakeSpan(delimiterStart, delimiterLength));
+    String delimiter = String::fromLatin1(unsafeMakeSpan(delimiterStart, delimiterLength));
 
     if (hasDisallowedCharacters(delimiterStart, delimiterLength))
         FAIL_WITH_ERROR(SYNTAX_ERROR, ("Delimiter '", delimiter, "' cannot have '{', '}', or whitespace:\n", line, "\n"));
 
-    CString terminatorCString = makeString('}', delimiter).ascii();
-    const char* terminator = terminatorCString.data();
+    auto terminatorCString = makeLatin1CString(makeString('}', delimiter));
+    const char* terminator = byteCast<char>(terminatorCString.data());
     line = delimiterEnd; // Start from the {.
 
     StringBuilder builder;
@@ -253,13 +243,13 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 }
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
-void FunctionOverrides::parseOverridesInFile(const char* fileName)
+void FunctionOverrides::parseOverridesInFile(const char8_t* fileName)
 {
     FunctionOverridesAssertScope assertScope;
     if (!fileName)
         return;
     
-    FILE* file = fopen(fileName, "r");
+    FILE* file = fopen(byteCast<char>(fileName), "r");
     if (!file)
         FAIL_WITH_ERROR(IO_ERROR, ("Failed to open file ", fileName, ". Did you add the file-read-data entitlement to WebProcess.sb?\n"));
 
@@ -291,7 +281,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
     
     int result = fclose(file);
     if (result)
-        dataLogLn("Failed to close file ", fileName, ": ", safeStrerror(errno).data());
+        dataLogLn("Failed to close file ", fileName, ": ", safeStrerror(errno));
 }
     
 } // namespace JSC

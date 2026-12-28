@@ -36,6 +36,7 @@
 #import "AudioFileReader.h"
 #import "AudioSampleDataSource.h"
 #import "AudioTrackPrivateWebM.h"
+#import "AudioUtilitiesCocoa.h"
 #import "CMUtilities.h"
 #import "FloatConversion.h"
 #import "InbandTextTrackPrivate.h"
@@ -153,7 +154,7 @@ static inline void destroyAudioBufferList(AudioBufferList* bufferList)
     fastFree(bufferList);
 }
 
-static bool NODELETE validateAudioBufferList(AudioBufferList* bufferList)
+NODELETE static bool validateAudioBufferList(AudioBufferList* bufferList)
 {
     if (!bufferList)
         return false;
@@ -172,7 +173,7 @@ static bool NODELETE validateAudioBufferList(AudioBufferList* bufferList)
     return true;
 }
 
-static OSStatus readProc(void* clientData, SInt64 position, UInt32 requestCount, void* rawBuffer, UInt32* actualCount)
+NODELETE static OSStatus readProc(void* clientData, SInt64 position, UInt32 requestCount, void* rawBuffer, UInt32* actualCount)
 {
     auto* dataSpan = static_cast<std::span<const uint8_t>*>(clientData);
     auto buffer = unsafeMakeSpan(static_cast<uint8_t*>(rawBuffer), requestCount);
@@ -191,7 +192,7 @@ static OSStatus readProc(void* clientData, SInt64 position, UInt32 requestCount,
     return noErr;
 }
 
-static SInt64 NODELETE getSizeProc(void* clientData)
+NODELETE static SInt64 getSizeProc(void* clientData)
 {
     return static_cast<std::span<const uint8_t>*>(clientData)->size();
 }
@@ -238,6 +239,17 @@ static String mimeTypeFor(std::span<const uint8_t> data)
         return "audio/wav"_s;
     case kAudioFileCAFType:
         return "audio/x-caf"_s;
+    // ISO-BMFF containers. MIMESniffer::getMIMETypeFromContent() only recognizes an MP4 file
+    // when a compatible brand begins with "mp4", so files carrying other valid brands (such as
+    // an M4A whose brands are "M4A "/"isom"/"iso2") reach here and must be handled.
+    case kAudioFileMPEG4Type:
+    case kAudioFileM4AType:
+    case kAudioFileM4BType:
+        return "audio/mp4"_s;
+    case kAudioFile3GPType:
+        return "audio/3gpp"_s;
+    case kAudioFile3GP2Type:
+        return "audio/3gpp2"_s;
     case 'MooV': // kAudioFileQTMovieType
         return "video/quicktime"_s;
     case 'ec-3': // kAudioFileEAC3Type
@@ -265,11 +277,11 @@ public:
             destroyAudioBufferList(m_bufferList);
     }
 
-    explicit operator bool() const { return !!m_bufferList; }
-    AudioBufferList* NODELETE operator->() const { return m_bufferList; }
-    operator AudioBufferList*() const { return m_bufferList; }
-    AudioBufferList& NODELETE operator*() const { ASSERT(m_bufferList); return *m_bufferList; }
-    bool NODELETE isValid() const { return validateAudioBufferList(m_bufferList); }
+    NODELETE explicit operator bool() const { return !!m_bufferList; }
+    NODELETE AudioBufferList* operator->() const { return m_bufferList; }
+    NODELETE operator AudioBufferList*() const { return m_bufferList; }
+    NODELETE AudioBufferList& operator*() const { ASSERT(m_bufferList); return *m_bufferList; }
+    NODELETE bool isValid() const { return validateAudioBufferList(m_bufferList); }
 private:
     AudioBufferList* m_bufferList;
 };
@@ -321,7 +333,7 @@ static std::optional<size_t> framesInSamples(Vector<Ref<MediaSampleAVFObjC>>& sa
         RetainPtr formatDescription = PAL::CMSampleBufferGetFormatDescription(sampleBuffer.get());
         if (!formatDescription)
             continue;
-        const AudioStreamBasicDescription* const asbd = PAL::CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription.get());
+        const AudioStreamBasicDescription* const asbd = richestDecodableStreamBasicDescription(formatDescription.get());
         if (!asbd)
             return { };
 
@@ -379,7 +391,7 @@ ALLOW_DEPRECATED_DECLARATIONS_BEGIN
     RetainPtr audioTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
 ALLOW_DEPRECATED_DECLARATIONS_END
     if (!audioTracks || ![audioTracks count]) {
-        RELEASE_LOG_FAULT(WebAudio, "AudioFileReader: No audio tracks found for '%s' type", mimeType.utf8().data());
+        RELEASE_LOG_FAULT(WebAudio, "AudioFileReader: No audio tracks found for '%s' type", mimeType);
         return nullptr;
     }
 
@@ -545,6 +557,21 @@ struct PassthroughUserData {
 // has gone wrong during decoding and we're done processing the packet.
 const uint32_t kNoMoreDataErr = 'MOAR';
 
+static bool isOggLayout(AudioChannelLayoutTag layoutTag)
+{
+    switch (layoutTag) {
+    case kAudioChannelLayoutTag_Ogg_3_0:
+    case kAudioChannelLayoutTag_Ogg_4_0:
+    case kAudioChannelLayoutTag_Ogg_5_0:
+    case kAudioChannelLayoutTag_Ogg_5_1:
+    case kAudioChannelLayoutTag_Ogg_6_1:
+    case kAudioChannelLayoutTag_Ogg_7_1:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static OSStatus passthroughInputDataCallback(AudioConverterRef, UInt32* numDataPackets, AudioBufferList* data, AudioStreamPacketDescription** packetDesc, void* inUserData)
 {
     ASSERT(numDataPackets && data && inUserData);
@@ -586,35 +613,6 @@ static OSStatus passthroughInputDataCallback(AudioConverterRef, UInt32* numDataP
     return noErr;
 }
 
-static UInt32 NODELETE SMPTEEquivalentLayout(UInt32 layout)
-{
-    // https://webaudio.github.io/web-audio-api/#ChannelOrdering
-    // WebAudio API requires SMPTE channel ordering. However webkit has been returning
-    // incorrectly ordered channels for as long as WebAudio has been supported and sites
-    // have adopted workaround it.
-    // To avoid breaking existing behaviour, we leave all other layouts unchanged.
-    // There are no system constants matching SMPTE, so we use the equivalent for a given channels count.
-    switch (layout) {
-    case kAudioChannelLayoutTag_Mono:
-    case kAudioChannelLayoutTag_Stereo:
-        return layout;
-    case kAudioChannelLayoutTag_Ogg_3_0:
-        return kAudioChannelLayoutTag_WAVE_3_0; // L R C
-    case kAudioChannelLayoutTag_Ogg_4_0:
-        return kAudioChannelLayoutTag_WAVE_4_0_B; // L R Rls Rrs
-    case kAudioChannelLayoutTag_Ogg_5_0:
-        return kAudioChannelLayoutTag_WAVE_5_0_B; // L R C LFE Rls Rrs
-    case kAudioChannelLayoutTag_Ogg_5_1:
-        return kAudioChannelLayoutTag_WAVE_5_1_B;
-    case kAudioChannelLayoutTag_Ogg_6_1:
-        return kAudioChannelLayoutTag_MPEG_6_1_A; // L R C LFE Ls Rs Cs
-    case kAudioChannelLayoutTag_Ogg_7_1:
-        return kAudioChannelLayoutTag_MPEG_7_1_C; // L R C LFE Ls Rs Rls Rrs
-    default:
-        return layout;
-    }
-}
-
 std::optional<size_t> AudioFileReader::decodeData(AudioBufferList& bufferList, size_t numberOfFrames, const AudioStreamBasicDescription& inFormat, const AudioStreamBasicDescription& outFormat) const
 {
     AudioConverterRef converter;
@@ -636,21 +634,11 @@ std::optional<size_t> AudioFileReader::decodeData(AudioBufferList& bufferList, s
     if (magicCookie && magicCookieSize)
         PAL::AudioConverterSetProperty(converter, kAudioConverterDecompressionMagicCookie, magicCookieSize, magicCookie);
 
-    auto setChannelLayoutIfNeeded = [&] {
-        auto* formatListItem = PAL::CMAudioFormatDescriptionGetRichestDecodableFormat(formatDescription.get());
-        if (!formatListItem)
-            return;
-        auto outputLayoutTag = SMPTEEquivalentLayout(formatListItem->mChannelLayoutTag);
-        if (outputLayoutTag == formatListItem->mChannelLayoutTag)
-            return;
-        auto inputLayout = channelLayoutFromChannelLayoutTag(formatListItem->mChannelLayoutTag);
-        auto outputLayout = channelLayoutFromChannelLayoutTag(outputLayoutTag);
-        if (!inputLayout.first || !outputLayout.first)
-            return;
-        PAL::AudioConverterSetProperty(converter, kAudioConverterInputChannelLayout, inputLayout.second, inputLayout.first.get());
-        PAL::AudioConverterSetProperty(converter, kAudioConverterOutputChannelLayout, outputLayout.second, outputLayout.first.get());
-    };
-    setChannelLayoutIfNeeded();
+    // WebAudio API requires the channels to be ordered as per https://webaudio.github.io/web-audio-api/#ChannelOrdering.
+    // However WebKit has been returning the codec's channel order for as long as WebAudio has been supported and
+    // sites have adopted workarounds. To avoid breaking existing behaviour, only the Ogg layouts are reordered.
+    if (auto* formatListItem = PAL::CMAudioFormatDescriptionGetRichestDecodableFormat(formatDescription.get()); formatListItem && isOggLayout(formatListItem->mChannelLayoutTag))
+        setWebAudioChannelOrderIfNeeded(converter, formatListItem->mChannelLayoutTag, outFormat.mChannelsPerFrame);
 
     AudioBufferListHolder decodedBufferList(inFormat.mChannelsPerFrame);
     if (!decodedBufferList) {
@@ -753,7 +741,9 @@ std::optional<AudioStreamBasicDescription> AudioFileReader::fileDataFormat() con
     if (!formatDescription)
         return { };
 
-    const AudioStreamBasicDescription* const asbd = PAL::CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription.get());
+    const AudioStreamBasicDescription* const asbd = richestDecodableStreamBasicDescription(formatDescription.get());
+    if (!asbd)
+        return { };
     return *asbd;
 }
 

@@ -43,14 +43,14 @@ bool File::shouldReplaceFile(const String& path)
     if (path.isEmpty())
         return false;
 
-    NSError *error;
+    NSError *error = nil;
     RetainPtr pathURL = [NSURL URLByResolvingAliasFileAtURL:[NSURL fileURLWithPath:path.createNSString().get() isDirectory:NO] options:NSURLBookmarkResolutionWithoutUI error:&error];
     if (!pathURL) {
-        LOG_ERROR("Failed to resolve alias at path %s with error %@.\n", path.utf8().data(), error);
+        LOG_ERROR("Failed to resolve alias at path %s with error %@.\n", path, error);
         return false;
     }
 
-    UTType *uti;
+    UTType *uti = nil;
     if (![pathURL getResourceValue:&uti forKey:NSURLContentTypeKey error:&error]) {
         LOG_ERROR("Failed to get type identifier of resource at URL %@ with error %@.\n", pathURL.get(), error);
         return false;
@@ -61,9 +61,9 @@ bool File::shouldReplaceFile(const String& path)
 
 void File::computeNameAndContentTypeForReplacedFile(const String& path, const String& nameOverride, String& effectiveName, String& effectiveContentType)
 {
-    ASSERT(!FileSystem::pathFileName(path).endsWith('/')); // Expecting to get a path without trailing slash, even for directories.
+    ASSERT(!endsWith(FileSystem::pathFileName(path.impl()), '/')); // Expecting to get a path without trailing slash, even for directories.
     effectiveContentType = "application/zip"_s;
-    effectiveName = makeString((nameOverride.isNull() ? FileSystem::pathFileName(path) : nameOverride), ".zip"_s);
+    effectiveName = makeString((nameOverride.isNull() ? FileSystem::pathFileName(path.impl()) : nameOverride), ".zip"_s);
 }
 
 }

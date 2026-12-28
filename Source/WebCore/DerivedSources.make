@@ -109,6 +109,9 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/WebGPU/GPUDeviceLostInfo.idl \
     $(WebCore)/Modules/WebGPU/GPUDeviceLostReason.idl \
     $(WebCore)/Modules/WebGPU/GPUDeviceUncapturedError.idl \
+	$(WebCore)/Modules/WebGPU/GPUDrawElementImageDestination.idl \
+	$(WebCore)/Modules/WebGPU/GPUDrawElementImageSource.idl \
+    $(WebCore)/Modules/WebGPU/GPUError.idl \
     $(WebCore)/Modules/WebGPU/GPUErrorFilter.idl \
     $(WebCore)/Modules/WebGPU/GPUExtent3DDict.idl \
     $(WebCore)/Modules/WebGPU/GPUExternalTexture.idl \
@@ -223,6 +226,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/applepay/ApplePayDateComponents.idl \
     $(WebCore)/Modules/applepay/ApplePayDateComponentsRange.idl \
     $(WebCore)/Modules/applepay/ApplePayDeferredPaymentRequest.idl \
+    $(WebCore)/Modules/applepay/ApplePayDelegateSessionUpdate.idl \
     $(WebCore)/Modules/applepay/ApplePayDisbursementRequest.idl \
     $(WebCore)/Modules/applepay/ApplePayDetailsUpdateBase.idl \
     $(WebCore)/Modules/applepay/ApplePayError.idl \
@@ -251,6 +255,8 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/applepay/ApplePayPaymentTokenContext.idl \
     $(WebCore)/Modules/applepay/ApplePayRecurringPaymentDateUnit.idl \
     $(WebCore)/Modules/applepay/ApplePayRecurringPaymentRequest.idl \
+    $(WebCore)/Modules/applepay/ApplePayReferenceRequest.idl \
+    $(WebCore)/Modules/applepay/ApplePayReferenceSession.idl \
     $(WebCore)/Modules/applepay/ApplePayRequestBase.idl \
     $(WebCore)/Modules/applepay/ApplePaySession.idl \
     $(WebCore)/Modules/applepay/ApplePaySessionError.idl \
@@ -312,6 +318,12 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/credentialmanagement/IdentityCredentialRequestOptions.idl \
     $(WebCore)/Modules/credentialmanagement/Navigator+Credentials.idl \
     $(WebCore)/Modules/credentialmanagement/OTPCredentialRequestOptions.idl \
+    $(WebCore)/Modules/device-posture/DevicePosture.idl \
+    $(WebCore)/Modules/device-posture/DevicePostureType.idl \
+    $(WebCore)/Modules/device-posture/Navigator+DevicePosture.idl \
+    $(WebCore)/Modules/documentpip/DOMWindow+DocumentPictureInPicture.idl \
+    $(WebCore)/Modules/documentpip/DocumentPictureInPicture.idl \
+    $(WebCore)/Modules/documentpip/DocumentPictureInPictureEvent.idl \
     $(WebCore)/Modules/encryptedmedia/MediaKeyEncryptionScheme.idl \
     $(WebCore)/Modules/encryptedmedia/MediaKeyMessageEventInit.idl \
     $(WebCore)/Modules/encryptedmedia/MediaKeyMessageEvent.idl \
@@ -339,13 +351,17 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/entriesapi/FileSystemEntryCallback.idl \
     $(WebCore)/Modules/entriesapi/FileSystemFileEntry.idl \
     $(WebCore)/Modules/entriesapi/HTMLInputElement+EntriesAPI.idl \
+    $(WebCore)/Modules/fetch/DOMWindow+FetchLater.idl \
+    $(WebCore)/Modules/fetch/DeferredRequestInit.idl \
     $(WebCore)/Modules/fetch/FetchBody.idl \
     $(WebCore)/Modules/fetch/FetchHeaders.idl \
+    $(WebCore)/Modules/fetch/FetchLaterResult.idl \
     $(WebCore)/Modules/fetch/FetchReferrerPolicy.idl \
     $(WebCore)/Modules/fetch/FetchRequest.idl \
     $(WebCore)/Modules/fetch/FetchRequestCache.idl \
     $(WebCore)/Modules/fetch/FetchRequestCredentials.idl \
     $(WebCore)/Modules/fetch/FetchRequestDestination.idl \
+    $(WebCore)/Modules/fetch/FetchRequestDuplex.idl \
     $(WebCore)/Modules/fetch/FetchRequestInit.idl \
     $(WebCore)/Modules/fetch/FetchRequestMode.idl \
     $(WebCore)/Modules/fetch/FetchRequestRedirect.idl \
@@ -367,6 +383,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/gamepad/GamepadHapticEffectType.idl \
     $(WebCore)/Modules/gamepad/Navigator+Gamepad.idl \
     $(WebCore)/Modules/gamepad/WindowEventHandlers+Gamepad.idl \
+    $(WebCore)/Modules/geolocation/AccuracyMode.idl \
     $(WebCore)/Modules/geolocation/Geolocation.idl \
     $(WebCore)/Modules/geolocation/GeolocationCoordinates.idl \
     $(WebCore)/Modules/geolocation/GeolocationPosition.idl \
@@ -377,11 +394,16 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/geolocation/PositionOptions.idl \
     $(WebCore)/Modules/highlight/HighlightRegistry.idl \
     $(WebCore)/Modules/highlight/Highlight.idl \
+    $(WebCore)/Modules/highlight/HighlightHitResult.idl \
+    $(WebCore)/Modules/highlight/HighlightsFromPointOptions.idl \
     $(WebCore)/Modules/identity/DigitalCredential.idl \
     $(WebCore)/Modules/identity/DigitalCredentialGetRequest.idl \
     $(WebCore)/Modules/identity/DigitalCredentialRequestOptions.idl \
     $(WebCore)/Modules/identity/DigitalCredentialPresentationProtocol.idl \
     $(WebCore)/Modules/identity/protocols/ISO18013/MobileDocumentRequest.idl \
+    $(WebCore)/Modules/identity/protocols/openid/OpenID4VPMultisignedRequest.idl \
+    $(WebCore)/Modules/identity/protocols/openid/OpenID4VPSignature.idl \
+    $(WebCore)/Modules/identity/protocols/openid/OpenID4VPSignedRequest.idl \
     $(WebCore)/Modules/indexeddb/IDBCursor.idl \
     $(WebCore)/Modules/indexeddb/IDBCursorDirection.idl \
     $(WebCore)/Modules/indexeddb/IDBCursorWithValue.idl \
@@ -435,6 +457,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/mediasource/TextTrack+MediaSource.idl \
     $(WebCore)/Modules/mediasource/VideoPlaybackQuality.idl \
     $(WebCore)/Modules/mediasource/VideoTrack+MediaSource.idl \
+    $(WebCore)/Modules/mediasession/CallToActionLabel.idl \
     $(WebCore)/Modules/mediasession/MediaImage.idl \
     $(WebCore)/Modules/mediasession/MediaMetadata.idl \
     $(WebCore)/Modules/mediasession/MediaMetadataInit.idl \
@@ -444,6 +467,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/mediasession/MediaSessionAction.idl \
     $(WebCore)/Modules/mediasession/MediaSessionActionDetails.idl \
     $(WebCore)/Modules/mediasession/MediaSessionActionHandler.idl \
+    $(WebCore)/Modules/mediasession/MediaSessionActionHandlerOptions.idl \
     $(WebCore)/Modules/mediasession/MediaSessionCaptionTrack.idl \
     $(WebCore)/Modules/mediasession/MediaSessionCoordinator.idl \
     $(WebCore)/Modules/mediasession/MediaSessionCoordinatorMixin.idl \
@@ -582,6 +606,9 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/permissions/PermissionStatus.idl \
     $(WebCore)/Modules/permissions/Permissions.idl \
     $(WebCore)/Modules/permissions/WorkerNavigator+Permissions.idl \
+    $(WebCore)/Modules/phonenumberpossession/PhoneNumberPossessionCredential.idl \
+    $(WebCore)/Modules/phonenumberpossession/PhoneNumberPossessionRequestOptions.idl \
+    $(WebCore)/Modules/phonenumberpossession/PhoneNumberPossessionResponseType.idl \
     $(WebCore)/Modules/pictureinpicture/DocumentOrShadowRoot+PictureInPicture.idl \
     $(WebCore)/Modules/pictureinpicture/Document+PictureInPicture.idl \
     $(WebCore)/Modules/pictureinpicture/HTMLVideoElement+PictureInPicture.idl \
@@ -605,13 +632,9 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/remoteplayback/HTMLMediaElement+RemotePlayback.idl \
     $(WebCore)/Modules/remoteplayback/RemotePlayback.idl \
     $(WebCore)/Modules/remoteplayback/RemotePlaybackAvailabilityCallback.idl \
-    $(WebCore)/Modules/reporting/DeprecationReportBody.idl \
-    $(WebCore)/Modules/reporting/IntegrityPolicyViolationReportBody.idl \
     $(WebCore)/Modules/reporting/Report.idl \
-    $(WebCore)/Modules/reporting/ReportBody.idl \
     $(WebCore)/Modules/reporting/ReportingObserver.idl \
     $(WebCore)/Modules/reporting/ReportingObserverCallback.idl \
-    $(WebCore)/Modules/reporting/TestReportBody.idl \
     $(WebCore)/Modules/screen-wake-lock/Navigator+ScreenWakeLock.idl \
     $(WebCore)/Modules/screen-wake-lock/WakeLock.idl \
     $(WebCore)/Modules/screen-wake-lock/WakeLockSentinel.idl \
@@ -671,7 +694,6 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/webaudio/AnalyserNode.idl \
     $(WebCore)/Modules/webaudio/AnalyserOptions.idl \
     $(WebCore)/Modules/webaudio/AudioBuffer.idl \
-    $(WebCore)/Modules/webaudio/AudioBufferCallback.idl \
     $(WebCore)/Modules/webaudio/AudioBufferOptions.idl \
     $(WebCore)/Modules/webaudio/AudioBufferSourceNode.idl \
     $(WebCore)/Modules/webaudio/AudioBufferSourceOptions.idl \
@@ -689,6 +711,9 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/webaudio/AudioProcessingEvent.idl \
     $(WebCore)/Modules/webaudio/AudioProcessingEventInit.idl \
     $(WebCore)/Modules/webaudio/AudioScheduledSourceNode.idl \
+    $(WebCore)/Modules/webaudio/AudioSinkInfo.idl \
+    $(WebCore)/Modules/webaudio/AudioSinkOptions.idl \
+    $(WebCore)/Modules/webaudio/AudioSinkType.idl \
     $(WebCore)/Modules/webaudio/AudioTimestamp.idl \
     $(WebCore)/Modules/webaudio/AudioWorklet.idl \
     $(WebCore)/Modules/webaudio/AudioWorkletGlobalScope.idl \
@@ -711,6 +736,8 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/webaudio/ConstantSourceOptions.idl \
     $(WebCore)/Modules/webaudio/ConvolverNode.idl \
     $(WebCore)/Modules/webaudio/ConvolverOptions.idl \
+    $(WebCore)/Modules/webaudio/DecodeErrorCallback.idl \
+    $(WebCore)/Modules/webaudio/DecodeSuccessCallback.idl \
     $(WebCore)/Modules/webaudio/DelayNode.idl \
     $(WebCore)/Modules/webaudio/DelayOptions.idl \
     $(WebCore)/Modules/webaudio/DistanceModelType.idl \
@@ -773,6 +800,8 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/webauthn/PublicKeyCredentialType.idl \
     $(WebCore)/Modules/webauthn/ResidentKeyRequirement.idl \
     $(WebCore)/Modules/webauthn/UserVerificationRequirement.idl \
+    $(WebCore)/Modules/webauthn/WebAuthnOperationErrorCode.idl \
+    $(WebCore)/Modules/webauthn/WebAuthnOperationException.idl \
     $(WebCore)/Modules/webauthn/UnknownCredentialOptions.idl \
     $(WebCore)/Modules/webauthn/AllAcceptedCredentialsOptions.idl \
     $(WebCore)/Modules/webauthn/CurrentUserDetailsOptions.idl \
@@ -783,6 +812,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/webcodecs/FlacEncoderConfig.idl \
     $(WebCore)/Modules/webcodecs/LatencyMode.idl \
     $(WebCore)/Modules/webcodecs/HardwareAcceleration.idl \
+    $(WebCore)/Modules/webcodecs/HevcEncoderConfig.idl \
     $(WebCore)/Modules/webcodecs/OpusEncoderConfig.idl \
     $(WebCore)/Modules/webcodecs/PlaneLayout.idl \
     $(WebCore)/Modules/webcodecs/VideoColorPrimaries.idl \
@@ -810,6 +840,10 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/webcodecs/WebCodecsEncodedVideoChunkOutputCallback.idl \
     $(WebCore)/Modules/webcodecs/WebCodecsEncodedVideoChunkType.idl \
     $(WebCore)/Modules/webcodecs/WebCodecsErrorCallback.idl \
+	$(WebCore)/Modules/webcodecs/WebCodecsImageDecodeResult.idl \
+	$(WebCore)/Modules/webcodecs/WebCodecsImageDecoder.idl \
+	$(WebCore)/Modules/webcodecs/WebCodecsImageTrack.idl \
+	$(WebCore)/Modules/webcodecs/WebCodecsImageTrackList.idl \
     $(WebCore)/Modules/webcodecs/WebCodecsSvcOutputMetadata.idl \
     $(WebCore)/Modules/webcodecs/WebCodecsVideoDecoder.idl \
     $(WebCore)/Modules/webcodecs/WebCodecsVideoDecoderConfig.idl \
@@ -855,10 +889,12 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/webtransport/WebTransportSendStream.idl \
     $(WebCore)/Modules/webtransport/WebTransportSendStreamOptions.idl \
     $(WebCore)/Modules/webtransport/WebTransportSendStreamStats.idl \
+    $(WebCore)/Modules/webtransport/WebTransportWriter.idl \
     $(WebCore)/Modules/webxr/Navigator+WebXR.idl \
     $(WebCore)/Modules/webxr/WebXRBoundedReferenceSpace.idl \
     $(WebCore)/Modules/webxr/WebXRFrame+HandInput.idl \
     $(WebCore)/Modules/webxr/WebXRFrame+HitTest.idl \
+    $(WebCore)/Modules/webxr/WebXRFrame+PlaneDetection.idl \
     $(WebCore)/Modules/webxr/WebXRFrame.idl \
     $(WebCore)/Modules/webxr/WebXRHand.idl \
     $(WebCore)/Modules/webxr/WebXRHitTestResult.idl \
@@ -870,6 +906,8 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/webxr/WebXRJointPose.idl \
     $(WebCore)/Modules/webxr/WebXRJointSpace.idl \
     $(WebCore)/Modules/webxr/WebXRLayer.idl \
+    $(WebCore)/Modules/webxr/WebXRPlane.idl \
+    $(WebCore)/Modules/webxr/WebXRPlaneSet.idl \
     $(WebCore)/Modules/webxr/WebXRPose.idl \
     $(WebCore)/Modules/webxr/WebXRRay.idl \
     $(WebCore)/Modules/webxr/WebXRReferenceSpace.idl \
@@ -879,6 +917,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/webxr/WebXRSession+AR.idl \
     $(WebCore)/Modules/webxr/WebXRSession+Layers.idl \
     $(WebCore)/Modules/webxr/WebXRSession+HitTest.idl \
+    $(WebCore)/Modules/webxr/WebXRSession+PlaneDetection.idl \
     $(WebCore)/Modules/webxr/WebXRSession.idl \
     $(WebCore)/Modules/webxr/WebXRSpace.idl \
     $(WebCore)/Modules/webxr/WebXRSystem.idl \
@@ -913,6 +952,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/Modules/webxr/XRLayerInit.idl \
     $(WebCore)/Modules/webxr/XRLayerLayout.idl \
     $(WebCore)/Modules/webxr/XRLayerQuality.idl \
+    $(WebCore)/Modules/webxr/XRPlaneOrientation.idl \
     $(WebCore)/Modules/webxr/XRProjectionLayer.idl \
     $(WebCore)/Modules/webxr/XRProjectionLayerInit.idl \
     $(WebCore)/Modules/webxr/XRQuadLayer.idl \
@@ -941,6 +981,8 @@ JS_BINDING_IDLS := \
     $(WebCore)/animation/AnimationPlaybackEvent.idl \
     $(WebCore)/animation/AnimationPlaybackEventInit.idl \
     $(WebCore)/animation/AnimationTimeline.idl \
+    $(WebCore)/animation/AnimationTrigger.idl \
+    $(WebCore)/animation/AnimationTriggerAction.idl \
     $(WebCore)/animation/CSSAnimation.idl \
     $(WebCore)/animation/CSSAnimationEvent.idl \
     $(WebCore)/animation/CSSTransition.idl \
@@ -970,6 +1012,9 @@ JS_BINDING_IDLS := \
     $(WebCore)/animation/ScrollTimeline.idl \
     $(WebCore)/animation/ScrollTimelineOptions.idl \
     $(WebCore)/animation/TimelineRangeOffset.idl \
+    $(WebCore)/animation/TimelineTrigger.idl \
+    $(WebCore)/animation/TimelineTriggerRange.idl \
+    $(WebCore)/animation/TimelineTriggerRangeInit.idl \
     $(WebCore)/animation/ViewTimeline.idl \
     $(WebCore)/animation/ViewTimelineOptions.idl \
     $(WebCore)/animation/WebAnimation.idl \
@@ -1005,6 +1050,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/css/CSSConditionRule.idl \
     $(WebCore)/css/CSSContainerRule.idl \
     $(WebCore)/css/CSSCounterStyleRule.idl \
+    $(WebCore)/css/CSSEnvironmentMapRule.idl \
     $(WebCore)/css/CSSFontFaceDescriptors.idl \
     $(WebCore)/css/CSSFontFaceRule.idl \
     $(WebCore)/css/CSSFontFeatureValuesRule.idl \
@@ -1051,6 +1097,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/css/ElementCSSInlineStyle.idl \
     $(WebCore)/css/ElementCSSInlineStyle+Typedom.idl \
     $(WebCore)/css/FontFace.idl \
+    $(WebCore)/css/FontFaceLoadStatus.idl \
     $(WebCore)/css/FontFaceSet.idl \
     $(WebCore)/css/FontFaceSource.idl \
     $(WebCore)/css/LinkStyle.idl \
@@ -1179,6 +1226,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/dom/Element+PointerEvents.idl \
     $(WebCore)/dom/Element+PointerLock.idl \
     $(WebCore)/dom/Element+Typedom.idl \
+    $(WebCore)/dom/Element+VolumetricScene.idl \
     $(WebCore)/dom/Element.idl \
     $(WebCore)/dom/ElementContentEditable.idl \
     $(WebCore)/dom/ElementCreationOptions.idl \
@@ -1190,6 +1238,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/dom/EventListenerOptions.idl \
     $(WebCore)/dom/EventModifierInit.idl \
     $(WebCore)/dom/EventTarget.idl \
+    $(WebCore)/dom/EventTarget+Observable.idl \
     $(WebCore)/dom/FocusEvent.idl \
     $(WebCore)/dom/FocusOptions.idl \
     $(WebCore)/dom/FormDataEvent.idl \
@@ -1225,6 +1274,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/dom/NonDocumentTypeChildNode.idl \
     $(WebCore)/dom/NonElementParentNode.idl \
     $(WebCore)/dom/Observable.idl \
+    $(WebCore)/dom/ObservableEventListenerOptions.idl \
     $(WebCore)/dom/ObservableInspector.idl \
     $(WebCore)/dom/ObservableInspectorAbortCallback.idl \
     $(WebCore)/dom/PageRevealEvent.idl \
@@ -1238,11 +1288,16 @@ JS_BINDING_IDLS := \
     $(WebCore)/dom/ProcessingInstruction.idl \
     $(WebCore)/dom/ProgressEvent.idl \
     $(WebCore)/dom/PromiseRejectionEvent.idl \
+    $(WebCore)/dom/QuotaExceededError.idl \
+    $(WebCore)/dom/QuotaExceededErrorOptions.idl \
     $(WebCore)/dom/Range+CSSOMView.idl \
     $(WebCore)/dom/Range+DOMParsing.idl \
     $(WebCore)/dom/Range.idl \
     $(WebCore)/dom/ReducerCallback.idl \
     $(WebCore)/dom/RequestAnimationFrameCallback.idl \
+    $(WebCore)/dom/Scheduler.idl \
+    $(WebCore)/dom/SchedulerPostTaskCallback.idl \
+    $(WebCore)/dom/SchedulerPostTaskOptions.idl \
     $(WebCore)/dom/SecurityPolicyViolationEvent.idl \
     $(WebCore)/dom/SecurityPolicyViolationEventDisposition.idl \
     $(WebCore)/dom/ShadowRoot.idl \
@@ -1258,6 +1313,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/dom/SubscriberCallback.idl \
     $(WebCore)/dom/SubscriptionObserver.idl \
     $(WebCore)/dom/SubscriptionObserverCallback.idl \
+    $(WebCore)/dom/TaskPriority.idl \
     $(WebCore)/dom/Text.idl \
     $(WebCore)/dom/TextDecoder.idl \
     $(WebCore)/dom/TextDecoderStream.idl \
@@ -1284,6 +1340,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/dom/VisibilityState.idl \
     $(WebCore)/dom/VisitorCallback.idl \
     $(WebCore)/dom/WheelEvent.idl \
+    $(WebCore)/dom/WindowOrWorkerGlobalScope+Scheduler.idl \
     $(WebCore)/dom/WindowOrWorkerGlobalScope+TrustedTypes.idl \
     $(WebCore)/dom/XMLDocument.idl \
     $(WebCore)/fileapi/Blob.idl \
@@ -1294,6 +1351,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/fileapi/FileList.idl \
     $(WebCore)/fileapi/FileReader.idl \
     $(WebCore)/fileapi/FileReaderSync.idl \
+    $(WebCore)/html/CameraMovedEvent.idl \
     $(WebCore)/html/CaptionDisplaySettingsOptions.idl \
     $(WebCore)/html/DOMFormData.idl \
     $(WebCore)/html/DOMTokenList.idl \
@@ -1411,29 +1469,41 @@ JS_BINDING_IDLS := \
     $(WebCore)/html/canvas/ANGLEInstancedArrays.idl \
     $(WebCore)/html/canvas/CanvasCompositing.idl \
     $(WebCore)/html/canvas/CanvasDirection.idl \
+	$(WebCore)/html/canvas/CanvasDrawElementImage.idl \
+	$(WebCore)/html/canvas/CanvasDrawElementImageOptions.idl \
     $(WebCore)/html/canvas/CanvasDrawImage.idl \
     $(WebCore)/html/canvas/CanvasDrawPath.idl \
+    $(WebCore)/html/canvas/CanvasElementGeometryUpdateEvent.idl \
+	$(WebCore)/html/canvas/CanvasElementImage.idl \
     $(WebCore)/html/canvas/CanvasFillRule.idl \
     $(WebCore)/html/canvas/CanvasFillStrokeStyles.idl \
     $(WebCore)/html/canvas/CanvasFilters.idl \
+    $(WebCore)/html/canvas/CanvasFontKerning.idl \
+    $(WebCore)/html/canvas/CanvasFontStretch.idl \
+    $(WebCore)/html/canvas/CanvasFontVariantCaps.idl \
     $(WebCore)/html/canvas/CanvasGradient.idl \
     $(WebCore)/html/canvas/CanvasImageData.idl \
     $(WebCore)/html/canvas/CanvasImageSmoothing.idl \
     $(WebCore)/html/canvas/CanvasLayers.idl \
     $(WebCore)/html/canvas/CanvasLineCap.idl \
     $(WebCore)/html/canvas/CanvasLineJoin.idl \
+	$(WebCore)/html/canvas/CanvasPaintEvent.idl \
     $(WebCore)/html/canvas/CanvasPath.idl \
     $(WebCore)/html/canvas/CanvasPathDrawingStyles.idl \
     $(WebCore)/html/canvas/CanvasPattern.idl \
     $(WebCore)/html/canvas/CanvasRect.idl \
     $(WebCore)/html/canvas/CanvasRenderingContext2D.idl \
     $(WebCore)/html/canvas/CanvasRenderingContext2DSettings.idl \
+    $(WebCore)/html/canvas/CanvasSettings.idl \
     $(WebCore)/html/canvas/CanvasShadowStyles.idl \
     $(WebCore)/html/canvas/CanvasState.idl \
     $(WebCore)/html/canvas/CanvasText.idl \
     $(WebCore)/html/canvas/CanvasTextAlign.idl \
     $(WebCore)/html/canvas/CanvasTextBaseline.idl \
+    $(WebCore)/html/canvas/CanvasToneMapping.idl \
+    $(WebCore)/html/canvas/CanvasToneMappingMode.idl \
     $(WebCore)/html/canvas/CanvasTextDrawingStyles.idl \
+    $(WebCore)/html/canvas/CanvasTextRendering.idl \
     $(WebCore)/html/canvas/CanvasTransform.idl \
     $(WebCore)/html/canvas/CanvasUserInterface.idl \
     $(WebCore)/html/canvas/EXTBlendMinMax.idl \
@@ -1476,6 +1546,8 @@ JS_BINDING_IDLS := \
     $(WebCore)/html/canvas/PaintRenderingContext2D.idl \
     $(WebCore)/html/canvas/Path2D.idl \
     $(WebCore)/html/canvas/PredefinedColorSpace.idl \
+    $(WebCore)/html/canvas/RenderingMode.idl \
+	$(WebCore)/html/canvas/UpdateElementGeometryOptions.idl \
     $(WebCore)/html/canvas/WebGL2RenderingContext.idl \
     $(WebCore)/html/canvas/WebGLActiveInfo.idl \
     $(WebCore)/html/canvas/WebGLBlendFuncExtended.idl \
@@ -1490,6 +1562,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/html/canvas/WebGLCompressedTextureS3TCsRGB.idl \
     $(WebCore)/html/canvas/WebGLContextAttributes.idl \
     $(WebCore)/html/canvas/WebGLContextEvent.idl \
+	$(WebCore)/html/canvas/WebGLCopyElementImageConfig.idl \
     $(WebCore)/html/canvas/WebGLDebugRendererInfo.idl \
     $(WebCore)/html/canvas/WebGLDebugShaders.idl \
     $(WebCore)/html/canvas/WebGLDepthTexture.idl \
@@ -1535,6 +1608,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/html/track/VideoTrack.idl \
     $(WebCore)/html/track/VideoTrackConfiguration.idl \
     $(WebCore)/html/track/VideoTrackList.idl \
+    $(WebCore)/mathml/MathMLAnchorElement.idl \
     $(WebCore)/mathml/MathMLElement.idl \
     $(WebCore)/mathml/MathMLMathElement.idl \
     $(WebCore)/inspector/CommandLineAPIHost.idl \
@@ -1543,8 +1617,6 @@ JS_BINDING_IDLS := \
     $(WebCore)/inspector/InspectorAuditResourcesObject.idl \
     $(WebCore)/inspector/InspectorFrontendHost.idl \
     $(WebCore)/inspector/RTCLogsCallback.idl \
-    $(WebCore)/loader/COEPInheritenceViolationReportBody.idl \
-    $(WebCore)/loader/CORPViolationReportBody.idl \
     $(WebCore)/page/BarProp.idl \
     $(WebCore)/page/Crypto.idl \
     $(WebCore)/page/DOMSelection.idl \
@@ -1556,6 +1628,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/page/DOMWindow+DeviceOrientation.idl \
     $(WebCore)/page/DOMWindow+RequestIdleCallback.idl \
     $(WebCore)/page/DOMWindow+Selection.idl \
+    $(WebCore)/page/DOMWindow+Viewport.idl \
     $(WebCore)/page/DOMWindow+VisualViewport.idl \
     $(WebCore)/page/EventCounts.idl \
     $(WebCore)/page/EventSource.idl \
@@ -1573,9 +1646,15 @@ JS_BINDING_IDLS := \
     $(WebCore)/page/NavigationActivation.idl \
     $(WebCore)/page/NavigationCurrentEntryChangeEvent.idl \
     $(WebCore)/page/NavigationDestination.idl \
+    $(WebCore)/page/NavigationHistoryBehavior.idl \
     $(WebCore)/page/NavigationHistoryEntry.idl \
     $(WebCore)/page/NavigationInterceptHandler.idl \
+    $(WebCore)/page/NavigationNavigateOptions.idl \
     $(WebCore)/page/NavigationNavigationType.idl \
+    $(WebCore)/page/NavigationOptions.idl \
+    $(WebCore)/page/NavigationPrecommitController.idl \
+    $(WebCore)/page/NavigationPrecommitHandler.idl \
+    $(WebCore)/page/NavigationReloadOptions.idl \
     $(WebCore)/page/NavigationTransition.idl \
     $(WebCore)/page/Navigator.idl \
     $(WebCore)/page/NavigatorUA.idl \
@@ -1623,11 +1702,11 @@ JS_BINDING_IDLS := \
     $(WebCore)/page/Screen.idl \
     $(WebCore)/page/ScreenOrientation.idl \
     $(WebCore)/page/ScrollBehavior.idl \
+    $(WebCore)/page/ScrollIntoViewContainer.idl \
     $(WebCore)/page/ScrollIntoViewOptions.idl \
     $(WebCore)/page/ScrollLogicalPosition.idl \
     $(WebCore)/page/ScrollOptions.idl \
     $(WebCore)/page/ScrollToOptions.idl \
-    $(WebCore)/page/ShadowRealmGlobalScope.idl \
     $(WebCore)/page/ShareData.idl \
     $(WebCore)/page/StructuredSerializeOptions.idl \
     $(WebCore)/page/UADataValues.idl \
@@ -1636,6 +1715,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/page/UndoManager.idl \
     $(WebCore)/page/UserMessageHandler.idl \
     $(WebCore)/page/UserMessageHandlersNamespace.idl \
+    $(WebCore)/page/Viewport.idl \
     $(WebCore)/page/VisualViewport.idl \
     $(WebCore)/page/WebKitJSHandle.idl \
     $(WebCore)/page/WebKitNamespace.idl \
@@ -1651,7 +1731,6 @@ JS_BINDING_IDLS := \
     $(WebCore)/page/WebKitBuffer.idl \
     $(WebCore)/page/WebKitBufferNamespace.idl \
     $(WebCore)/page/WorkerNavigator.idl \
-    $(WebCore)/page/csp/CSPViolationReportBody.idl \
     $(WebCore)/plugins/DOMMimeType.idl \
     $(WebCore)/plugins/DOMMimeTypeArray.idl \
     $(WebCore)/plugins/DOMPlugin.idl \
@@ -1730,27 +1809,6 @@ JS_BINDING_IDLS := \
     $(WebCore)/svg/SVGNumber.idl \
     $(WebCore)/svg/SVGNumberList.idl \
     $(WebCore)/svg/SVGPathElement.idl \
-    $(WebCore)/svg/SVGPathSeg.idl \
-    $(WebCore)/svg/SVGPathSegArcAbs.idl \
-    $(WebCore)/svg/SVGPathSegArcRel.idl \
-    $(WebCore)/svg/SVGPathSegClosePath.idl \
-    $(WebCore)/svg/SVGPathSegCurvetoCubicAbs.idl \
-    $(WebCore)/svg/SVGPathSegCurvetoCubicRel.idl \
-    $(WebCore)/svg/SVGPathSegCurvetoCubicSmoothAbs.idl \
-    $(WebCore)/svg/SVGPathSegCurvetoCubicSmoothRel.idl \
-    $(WebCore)/svg/SVGPathSegCurvetoQuadraticAbs.idl \
-    $(WebCore)/svg/SVGPathSegCurvetoQuadraticRel.idl \
-    $(WebCore)/svg/SVGPathSegCurvetoQuadraticSmoothAbs.idl \
-    $(WebCore)/svg/SVGPathSegCurvetoQuadraticSmoothRel.idl \
-    $(WebCore)/svg/SVGPathSegLinetoAbs.idl \
-    $(WebCore)/svg/SVGPathSegLinetoHorizontalAbs.idl \
-    $(WebCore)/svg/SVGPathSegLinetoHorizontalRel.idl \
-    $(WebCore)/svg/SVGPathSegLinetoRel.idl \
-    $(WebCore)/svg/SVGPathSegLinetoVerticalAbs.idl \
-    $(WebCore)/svg/SVGPathSegLinetoVerticalRel.idl \
-    $(WebCore)/svg/SVGPathSegList.idl \
-    $(WebCore)/svg/SVGPathSegMovetoAbs.idl \
-    $(WebCore)/svg/SVGPathSegMovetoRel.idl \
     $(WebCore)/svg/SVGPatternElement.idl \
     $(WebCore)/svg/SVGPoint.idl \
     $(WebCore)/svg/SVGPointList.idl \
@@ -1783,7 +1841,6 @@ JS_BINDING_IDLS := \
     $(WebCore)/svg/SVGViewElement.idl \
     $(WebCore)/svg/SVGViewSpec.idl \
     $(WebCore)/svg/SVGZoomAndPan.idl \
-    $(WebCore)/testing/GCObservation.idl \
     $(WebCore)/testing/InternalSettings.idl \
     $(WebCore)/testing/Internals.idl \
     $(WebCore)/testing/InternalsMapLike.idl \
@@ -1801,9 +1858,15 @@ JS_BINDING_IDLS := \
     $(WebCore)/testing/MockPaymentContactFields.idl \
     $(WebCore)/testing/MockPaymentCoordinator.idl \
     $(WebCore)/testing/MockPaymentError.idl \
+    $(WebCore)/testing/MockPhoneNumberPossessionConfiguration.idl \
     $(WebCore)/testing/MockWebAuthenticationConfiguration.idl \
+    $(WebCore)/testing/RequestedGPU.idl \
     $(WebCore)/testing/ServiceWorkerInternals.idl \
+    $(WebCore)/testing/SimulatedWebGLContextEvent.idl \
     $(WebCore)/testing/TypeConversions.idl \
+    $(WebCore)/testing/WorkerInternals.idl \
+    $(WebCore)/testing/FakeXRAnchorCreationCallback.idl \
+    $(WebCore)/testing/FakeXRAnchorCreationParameters.idl \
     $(WebCore)/testing/FakeXRBoundsPoint.idl \
     $(WebCore)/testing/FakeXRButtonStateInit.idl \
     $(WebCore)/testing/FakeXRInputSourceInit.idl \
@@ -1811,6 +1874,7 @@ JS_BINDING_IDLS := \
     $(WebCore)/testing/FakeXRRigidTransformInit.idl \
     $(WebCore)/testing/FakeXRViewInit.idl \
     $(WebCore)/testing/FakeXRWorldInit.idl \
+    $(WebCore)/testing/WebFakeXRAnchorController.idl \
     $(WebCore)/testing/WebFakeXRDevice.idl \
     $(WebCore)/testing/WebFakeXRInputController.idl \
     $(WebCore)/testing/WebXRTest.idl \
@@ -2000,6 +2064,8 @@ all : \
     StylePropertyShorthandFunctions.h \
     TagName.cpp \
     TagName.h \
+    UsedStyleProperties.h \
+    UsedStyleProperties.cpp \
     CSSStyleProperties+PropertyNames.idl \
     WebKitFontFamilyNames.cpp \
     WebKitFontFamilyNames.h \
@@ -2049,6 +2115,8 @@ CSS_PROPERTY_NAME_FILES = \
     StyleInterpolationWrapperMap.h \
     StylePropertyShorthandFunctions.cpp \
     StylePropertyShorthandFunctions.h \
+    UsedStyleProperties.h \
+    UsedStyleProperties.cpp \
 #
 CSS_PROPERTY_NAME_FILES_PATTERNS = $(call to-pattern, $(CSS_PROPERTY_NAME_FILES))
 
@@ -2060,6 +2128,7 @@ $(CSS_PROPERTY_NAME_FILES_PATTERNS) : $(WEBCORE_CSS_PROPERTY_NAMES) $(WebCore)/c
 CSS_VALUE_KEYWORD_FILES = \
     CSSValueKeywords.h \
     CSSValueKeywords.cpp \
+    CSSValueKeywords.serialization.in \
 #
 CSS_VALUE_KEYWORD_FILES_PATTERNS = $(call to-pattern, $(CSS_VALUE_KEYWORD_FILES))
 
@@ -2165,6 +2234,9 @@ LocalizableAdditions.strings.out : $(WebCore)/preprocess-localizable-strings.pl 
 
 # modern media controls
 
+# The style sheets below are concatenated into one sheet that every media element shares through
+# the style sheet contents cache. Do not use CSS nesting in them: one nested rule makes the whole
+# sheet uncacheable, and each media element would parse its own copy.
 MODERN_MEDIA_CONTROLS_STYLE_SHEETS = \
     $(WebCore)/Modules/modern-media-controls/controls/activity-indicator.css \
     $(WebCore)/Modules/modern-media-controls/controls/airplay-button.css \
@@ -2222,9 +2294,11 @@ USER_AGENT_STYLE_SHEETS = \
     $(WebCore)/css/mathmlLegacyFontSizeMath.css \
     $(WebCore)/css/popover.css \
     $(WebCore)/css/quirks.css \
+    $(WebCore)/css/selectMultipleAndListBox.css \
     $(WebCore)/css/svg.css \
     $(WebCore)/css/viewTransitions.css \
     $(WebCore)/html/shadow/mac/imageControlsMac.css \
+    $(WebCore)/html/shadow/attachmentElementInlineProgressShadow.css \
     $(WebCore)/html/shadow/attachmentElementShadow.css \
     $(WebCore)/html/shadow/detailsElementShadow.css \
     $(WebCore)/html/shadow/imageOverlay.css \
@@ -2320,6 +2394,7 @@ MODERN_MEDIA_CONTROLS_SCRIPTS = \
     $(WebCore)/Modules/modern-media-controls/media/seek-forward-support.js \
     $(WebCore)/Modules/modern-media-controls/media/skip-back-support.js \
     $(WebCore)/Modules/modern-media-controls/media/skip-forward-support.js \
+    $(WebCore)/Modules/modern-media-controls/media/spatial-video-support.js \
     $(WebCore)/Modules/modern-media-controls/media/start-support.js \
     $(WebCore)/Modules/modern-media-controls/media/status-support.js \
     $(WebCore)/Modules/modern-media-controls/media/time-control-support.js \
@@ -2563,8 +2638,12 @@ $(NAMESPACE_GENERATED_PATTERNS) : $(DOM_NAME_ENUM_DEPS)
 
 # Internal Settings
 
+# Only the first match is used, since the file can be present both in the build output and in the SDK.
+WEB_PREFERENCES_ADDITIONS = $(firstword $(wildcard $(addsuffix /WebPreferencesAdditions.yaml, $(WEBKITADDITIONS_HEADER_SEARCH_PATHS))))
+
 WEB_PREFERENCES_INPUT_FILES = \
     ${WTF_BUILD_SCRIPTS_DIR}/Preferences/UnifiedWebPreferences.yaml \
+    $(WEB_PREFERENCES_ADDITIONS) \
     ${WebCore}/page/Settings.yaml \
 #
 
@@ -2580,6 +2659,45 @@ all : $(GENERATE_SETTINGS)
 
 $(GENERATE_SETTINGS) : % : $(WebCore)/Scripts/SettingsTemplates/%.erb $(WEB_PREFERENCES_INPUT_FILES) $(WebCore)/Scripts/GenerateSettings.rb
 	$(RUBY) $(WebCore)/Scripts/GenerateSettings.rb $(WEB_PREFERENCES_INPUT_FILES) --template $<
+
+# --------
+
+all : QuirkTable.jsonl
+
+QuirkTable.jsonl : $(WebCore)/page/QuirkTable.json $(WebCore)/Scripts/generate-quirk-table-jsonl.py
+	$(PYTHON) $(WebCore)/Scripts/generate-quirk-table-jsonl.py $(WebCore)/page/QuirkTable.json -o QuirkTable.jsonl
+
+# --------
+
+# Quirk behaviors
+
+QUIRK_BEHAVIORS_INPUT_FILES = \
+    $(WebCore)/page/QuirkBehaviors.yaml \
+    $(WebCore)/page/QuirkBuildConditions.yaml \
+#
+
+GENERATE_QUIRK_BEHAVIORS = \
+    QuirkBehaviorDeclarations.cpp \
+    QuirkBehaviorDeclarations.h \
+    QuirkBehaviorID.h \
+    QuirkBehaviorID.serialization.in \
+    QuirksAccessors.cpp \
+    QuirksAccessors.h \
+#
+
+GENERATE_QUIRK_BEHAVIORS_TEMPLATES = $(addprefix $(WebCore)/Scripts/QuirkBehaviorsTemplates/, $(addsuffix .erb, $(GENERATE_QUIRK_BEHAVIORS)))
+
+# The generator leaves unchanged outputs untouched, so track the last run with a stamp file
+# rather than the outputs' mtimes; otherwise make would rerun it on every build.
+QUIRK_BEHAVIORS_STAMP = .quirk-behaviors-stamp
+
+all : $(GENERATE_QUIRK_BEHAVIORS)
+
+$(QUIRK_BEHAVIORS_STAMP) : $(GENERATE_QUIRK_BEHAVIORS_TEMPLATES) $(QUIRK_BEHAVIORS_INPUT_FILES) $(WebCore)/Scripts/GenerateQuirkBehaviors.rb
+	$(RUBY) $(WebCore)/Scripts/GenerateQuirkBehaviors.rb $(QUIRK_BEHAVIORS_INPUT_FILES) $(addprefix --template , $(GENERATE_QUIRK_BEHAVIORS_TEMPLATES))
+	touch $(QUIRK_BEHAVIORS_STAMP)
+
+$(GENERATE_QUIRK_BEHAVIORS) : $(QUIRK_BEHAVIORS_STAMP)
 
 # --------
 
@@ -2611,7 +2729,6 @@ CLIENT_ISO_SUBSPACES_HEADER_FILE = DOMClientIsoSubspaces.h
 CONSTRUCTORS_HEADER_FILE = DOMConstructors.h
 WINDOW_CONSTRUCTORS_FILE = DOMWindowConstructors.idl
 WORKERGLOBALSCOPE_CONSTRUCTORS_FILE = WorkerGlobalScopeConstructors.idl
-SHADOWREALMGLOBALSCOPE_CONSTRUCTORS_FILE = ShadowRealmGlobalScopeConstructors.idl
 DEDICATEDWORKERGLOBALSCOPE_CONSTRUCTORS_FILE = DedicatedWorkerGlobalScopeConstructors.idl
 SERVICEWORKERGLOBALSCOPE_CONSTRUCTORS_FILE = ServiceWorkerGlobalScopeConstructors.idl
 SHAREDWORKERGLOBALSCOPE_CONSTRUCTORS_FILE = SharedWorkerGlobalScopeConstructors.idl
@@ -2619,6 +2736,7 @@ WORKLETGLOBALSCOPE_CONSTRUCTORS_FILE = WorkletGlobalScopeConstructors.idl
 PAINTWORKLETGLOBALSCOPE_CONSTRUCTORS_FILE = PaintWorkletGlobalScopeConstructors.idl
 AUDIOWORKLETGLOBALSCOPE_CONSTRUCTORS_FILE = AudioWorkletGlobalScopeConstructors.idl
 IDL_ATTRIBUTES_FILE = $(WebCore)/bindings/scripts/IDLAttributes.json
+INSPECTOR_NATIVE_FUNCTION_PARAMETERS_FILE = InspectorNativeFunctionParameters.json
 
 IDL_INTERMEDIATE_FILES = \
     $(SUPPLEMENTAL_MAKEFILE_DEPS) \
@@ -2628,7 +2746,6 @@ IDL_INTERMEDIATE_FILES = \
     $(CONSTRUCTORS_HEADER_FILE) \
     $(WINDOW_CONSTRUCTORS_FILE) \
     $(WORKERGLOBALSCOPE_CONSTRUCTORS_FILE) \
-    $(SHADOWREALMGLOBALSCOPE_CONSTRUCTORS_FILE) \
     $(DEDICATEDWORKERGLOBALSCOPE_CONSTRUCTORS_FILE) \
     $(SERVICEWORKERGLOBALSCOPE_CONSTRUCTORS_FILE) \
     $(SHAREDWORKERGLOBALSCOPE_CONSTRUCTORS_FILE) \
@@ -2643,7 +2760,7 @@ $(IDL_FILE_NAMES_LIST) : $(JS_BINDING_IDLS) $(WebCore)/DerivedSources.make
 	echo $(JS_BINDING_IDLS) | tr " " "\n" > $@
 
 $(IDL_INTERMEDIATE_PATTERNS) : $(PREPROCESS_IDLS_SCRIPTS) $(IDL_ATTRIBUTES_FILE) $(JS_BINDING_IDLS) $(FEATURE_AND_PLATFORM_FLAGS_RESPONSE_FILE) | $(IDL_FILE_NAMES_LIST)
-	$(PERL) $(WebCore)/bindings/scripts/preprocess-idls.pl --defines "$(FEATURE_AND_PLATFORM_DEFINES) LANGUAGE_JAVASCRIPT" --idlFileNamesList $(IDL_FILE_NAMES_LIST) --idlAttributesFile $(IDL_ATTRIBUTES_FILE) --supplementalDependencyFile $(SUPPLEMENTAL_DEPENDENCY_FILE) --isoSubspacesHeaderFile $(ISO_SUBSPACES_HEADER_FILE) --clientISOSubspacesHeaderFile $(CLIENT_ISO_SUBSPACES_HEADER_FILE) --constructorsHeaderFile $(CONSTRUCTORS_HEADER_FILE) --windowConstructorsFile $(WINDOW_CONSTRUCTORS_FILE) --workerGlobalScopeConstructorsFile $(WORKERGLOBALSCOPE_CONSTRUCTORS_FILE) --shadowRealmGlobalScopeConstructorsFile $(SHADOWREALMGLOBALSCOPE_CONSTRUCTORS_FILE) --dedicatedWorkerGlobalScopeConstructorsFile $(DEDICATEDWORKERGLOBALSCOPE_CONSTRUCTORS_FILE) --serviceWorkerGlobalScopeConstructorsFile $(SERVICEWORKERGLOBALSCOPE_CONSTRUCTORS_FILE) --sharedWorkerGlobalScopeConstructorsFile $(SHAREDWORKERGLOBALSCOPE_CONSTRUCTORS_FILE) --workletGlobalScopeConstructorsFile $(WORKLETGLOBALSCOPE_CONSTRUCTORS_FILE) --paintWorkletGlobalScopeConstructorsFile $(PAINTWORKLETGLOBALSCOPE_CONSTRUCTORS_FILE) --audioWorkletGlobalScopeConstructorsFile $(AUDIOWORKLETGLOBALSCOPE_CONSTRUCTORS_FILE) --supplementalMakefileDeps $(SUPPLEMENTAL_MAKEFILE_DEPS)
+	$(PERL) $(WebCore)/bindings/scripts/preprocess-idls.pl --defines "$(FEATURE_AND_PLATFORM_DEFINES) LANGUAGE_JAVASCRIPT" --idlFileNamesList $(IDL_FILE_NAMES_LIST) --idlAttributesFile $(IDL_ATTRIBUTES_FILE) --supplementalDependencyFile $(SUPPLEMENTAL_DEPENDENCY_FILE) --isoSubspacesHeaderFile $(ISO_SUBSPACES_HEADER_FILE) --clientISOSubspacesHeaderFile $(CLIENT_ISO_SUBSPACES_HEADER_FILE) --constructorsHeaderFile $(CONSTRUCTORS_HEADER_FILE) --windowConstructorsFile $(WINDOW_CONSTRUCTORS_FILE) --workerGlobalScopeConstructorsFile $(WORKERGLOBALSCOPE_CONSTRUCTORS_FILE) --dedicatedWorkerGlobalScopeConstructorsFile $(DEDICATEDWORKERGLOBALSCOPE_CONSTRUCTORS_FILE) --serviceWorkerGlobalScopeConstructorsFile $(SERVICEWORKERGLOBALSCOPE_CONSTRUCTORS_FILE) --sharedWorkerGlobalScopeConstructorsFile $(SHAREDWORKERGLOBALSCOPE_CONSTRUCTORS_FILE) --workletGlobalScopeConstructorsFile $(WORKLETGLOBALSCOPE_CONSTRUCTORS_FILE) --paintWorkletGlobalScopeConstructorsFile $(PAINTWORKLETGLOBALSCOPE_CONSTRUCTORS_FILE) --audioWorkletGlobalScopeConstructorsFile $(AUDIOWORKLETGLOBALSCOPE_CONSTRUCTORS_FILE) --supplementalMakefileDeps $(SUPPLEMENTAL_MAKEFILE_DEPS)
 
 #
 # Emit the rules to generate bindings from IDL files. Note that there are
@@ -2710,6 +2827,10 @@ $(JS_BINDINGS_STAMP): $(JS_BINDING_IDLS) $(JS_BINDINGS_SCRIPTS) \
 		--exclude EventListener.idl
 	touch $(JS_BINDINGS_STAMP)
 
+all : $(INSPECTOR_NATIVE_FUNCTION_PARAMETERS_FILE)
+$(INSPECTOR_NATIVE_FUNCTION_PARAMETERS_FILE): $(JS_BINDINGS_STAMP) $(WebCore)/bindings/scripts/combine-inspector-native-function-parameters.pl $(IDL_FILE_NAMES_LIST)
+	$(PERL) $(WebCore)/bindings/scripts/combine-inspector-native-function-parameters.pl --idlFilesList $(IDL_FILE_NAMES_LIST) --output $(INSPECTOR_NATIVE_FUNCTION_PARAMETERS_FILE)
+
 $(JS_DOM_HEADERS) $(JS_DOM_IMPLEMENTATIONS): $(JS_BINDINGS_STAMP)
 # -------------------------------------------------
 
@@ -2727,7 +2848,6 @@ WebCore_BUILTINS_SOURCES = \
     $(WebCore)/Modules/streams/TransformStreamDefaultController.js \
     $(WebCore)/Modules/streams/TransformStreamInternals.js \
     $(WebCore)/Modules/streams/WritableStreamDefaultController.js \
-    $(WebCore)/Modules/streams/WritableStreamDefaultWriter.js \
     $(WebCore)/Modules/streams/WritableStreamInternals.js \
     $(WebCore)/dom/TextDecoderStream.js \
     $(WebCore)/dom/TextEncoderStream.js \

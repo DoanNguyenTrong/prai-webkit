@@ -34,13 +34,20 @@
 #include "RemoteGraphicsContextMessages.h"
 #include "RemoteImageBuffer.h"
 #include "RemoteSharedResourceCache.h"
+#include "SharedFont.h"
 #include "SharedPreferencesForWebProcess.h"
 #include "SharedVideoFrame.h"
 #include <WebCore/BitmapImage.h>
 #include <WebCore/FEImage.h>
 #include <WebCore/FilterResults.h>
+#include <WebCore/FreeformGradient.h>
+#include <WebCore/MeshGradient.h>
 #include <WebCore/SVGFilterRenderer.h>
 #include <wtf/URL.h>
+
+#if USE(METAL)
+#include <WebCore/MeshGradientRendererMetal.h>
+#endif
 
 #if USE(SYSTEM_PREVIEW)
 #include <WebCore/ARKitBadgeSystemImage.h>
@@ -49,6 +56,7 @@
 #if PLATFORM(COCOA) && ENABLE(VIDEO)
 #include "IPCSemaphore.h"
 #include "RemoteVideoFrameObjectHeap.h"
+#include <WebCore/VideoFrame.h>
 #endif
 
 #define MESSAGE_CHECK(assertion) MESSAGE_CHECK_BASE(assertion, m_renderingBackend->streamConnection());
@@ -68,7 +76,7 @@ RemoteGraphicsContext::~RemoteGraphicsContext() = default;
 Ref<ControlFactory> RemoteGraphicsContext::controlFactory()
 {
     if (!m_controlFactory)
-        m_controlFactory = ControlFactory::create();
+        lazyInitialize(m_controlFactory, ControlFactory::create());
     return *m_controlFactory;
 }
 
@@ -100,7 +108,11 @@ void RemoteGraphicsContext::save()
 
 void RemoteGraphicsContext::restore()
 {
-    context().restore();
+    // After the GPU process is relaunched, the web process restores the states it saved in the previous
+    // GPU process. They were not saved in this one, so the stack is empty for them.
+    if (!context().stackSize())
+        return;
+    MESSAGE_CHECK(context().restore());
 }
 
 void RemoteGraphicsContext::translate(float x, float y)
@@ -128,6 +140,19 @@ void RemoteGraphicsContext::concatCTM(const AffineTransform& ctm)
     context().concatCTM(ctm);
 }
 
+void RemoteGraphicsContext::saveTransform()
+{
+    context().saveTransform();
+}
+
+void RemoteGraphicsContext::restoreTransform()
+{
+    // See restore().
+    if (!context().stackSize())
+        return;
+    MESSAGE_CHECK(context().restoreTransform());
+}
+
 void RemoteGraphicsContext::setFillPackedColor(PackedColor::RGBA color)
 {
     context().setFillColor(asSRGBA(color));
@@ -145,7 +170,7 @@ void RemoteGraphicsContext::setFillCachedGradient(RemoteGradientIdentifier ident
     context().setFillGradient(gradient.releaseNonNull(), spaceTransform);
 }
 
-void RemoteGraphicsContext::setFillGradient(Ref<Gradient>&& gradient, const AffineTransform& spaceTransform)
+void RemoteGraphicsContext::setFillGradient(Ref<const Gradient>&& gradient, const AffineTransform& spaceTransform)
 {
     context().setFillGradient(WTF::move(gradient), spaceTransform);
 }
@@ -154,14 +179,7 @@ void RemoteGraphicsContext::setFillPatternNativeImage(RenderingResourceIdentifie
 {
     RefPtr tileImage = resourceCache().cachedNativeImage(identifier);
     MESSAGE_CHECK(tileImage);
-    context().setFillPattern(WebCore::Pattern::create({ tileImage.releaseNonNull() }, parameters));
-}
-
-void RemoteGraphicsContext::setFillPatternImageBuffer(RenderingResourceIdentifier identifier, const PatternParameters& parameters)
-{
-    RefPtr tileImageBuffer = this->imageBuffer(identifier);
-    MESSAGE_CHECK(tileImageBuffer);
-    context().setFillPattern(WebCore::Pattern::create({ tileImageBuffer.releaseNonNull() }, parameters));
+    context().setFillPattern(WebCore::Pattern::create(tileImage.releaseNonNull(), parameters));
 }
 
 void RemoteGraphicsContext::setFillRule(WindRule rule)
@@ -186,7 +204,7 @@ void RemoteGraphicsContext::setStrokeCachedGradient(RemoteGradientIdentifier ide
     context().setStrokeGradient(gradient.releaseNonNull(), spaceTransform);
 }
 
-void RemoteGraphicsContext::setStrokeGradient(Ref<Gradient>&& gradient, const AffineTransform& spaceTransform)
+void RemoteGraphicsContext::setStrokeGradient(Ref<const Gradient>&& gradient, const AffineTransform& spaceTransform)
 {
     context().setStrokeGradient(WTF::move(gradient), spaceTransform);
 }
@@ -195,14 +213,7 @@ void RemoteGraphicsContext::setStrokePatternNativeImage(RenderingResourceIdentif
 {
     RefPtr tileImage = resourceCache().cachedNativeImage(identifier);
     MESSAGE_CHECK(tileImage);
-    context().setStrokePattern(WebCore::Pattern::create({ tileImage.releaseNonNull() }, parameters));
-}
-
-void RemoteGraphicsContext::setStrokePatternImageBuffer(RenderingResourceIdentifier identifier, const PatternParameters& parameters)
-{
-    RefPtr tileImageBuffer = imageBuffer(identifier);
-    MESSAGE_CHECK(tileImageBuffer);
-    context().setStrokePattern(WebCore::Pattern::create({ tileImageBuffer.releaseNonNull() }, parameters));
+    context().setStrokePattern(WebCore::Pattern::create(tileImage.releaseNonNull(), parameters));
 }
 
 void RemoteGraphicsContext::setStrokePackedColorAndThickness(PackedColor::RGBA color, float thickness)
@@ -274,11 +285,6 @@ void RemoteGraphicsContext::setShadowsIgnoreTransforms(bool value)
     context().setShadowsIgnoreTransforms(value);
 }
 
-void RemoteGraphicsContext::setDrawLuminanceMask(bool value)
-{
-    context().setDrawLuminanceMask(value);
-}
-
 void RemoteGraphicsContext::setLineCap(LineCap lineCap)
 {
     context().setLineCap(lineCap);
@@ -319,16 +325,11 @@ void RemoteGraphicsContext::clipOutRoundedRect(const FloatRoundedRect& rect)
     context().clipOutRoundedRect(rect);
 }
 
-void RemoteGraphicsContext::clipToImageBuffer(RenderingResourceIdentifier imageBufferIdentifier, const FloatRect& destinationRect)
+void RemoteGraphicsContext::clipToNativeImage(RenderingResourceIdentifier imageIdentifier, const FloatRect& destinationRect)
 {
-    RefPtr clipImage = imageBuffer(imageBufferIdentifier);
-    if (!clipImage) {
-        ASSERT_NOT_REACHED();
-        // FIXME: https://bugs.webkit.org/show_bug.cgi?id=298384
-        // Switch to MESSAGE_CHECK(clipImage) when root cause is clear.
-        return;
-    }
-    context().clipToImageBuffer(*clipImage, destinationRect);
+    RefPtr image = resourceCache().cachedNativeImage(imageIdentifier);
+    MESSAGE_CHECK(image);
+    context().clipToNativeImage(*image, destinationRect);
 }
 
 void RemoteGraphicsContext::clipOutToPath(const Path& path)
@@ -348,6 +349,20 @@ void RemoteGraphicsContext::clipCachedPath(RemotePathImplIdentifier identifier, 
 
     Path path(pathImpl.releaseNonNull());
     context().clipPath(path, rule);
+}
+
+void RemoteGraphicsContext::clipTransformedPath(const AffineTransform& pathTransform, const Path& path, WindRule rule)
+{
+    context().clipTransformedPath(pathTransform, path, rule);
+}
+
+void RemoteGraphicsContext::clipTransformedCachedPath(const AffineTransform& pathTransform, RemotePathImplIdentifier identifier, WebCore::WindRule rule)
+{
+    RefPtr pathImpl = resourceCache().cachedPathImpl(identifier);
+    MESSAGE_CHECK(pathImpl);
+
+    Path path(pathImpl.releaseNonNull());
+    context().clipTransformedPath(pathTransform, path, rule);
 }
 
 void RemoteGraphicsContext::resetClip()
@@ -375,13 +390,14 @@ void RemoteGraphicsContext::drawFilteredImageBufferInternal(std::optional<Render
     context().drawFilteredImageBuffer(sourceImageBuffer.get(), sourceImageRect, filter, results);
 }
 
-void RemoteGraphicsContext::drawFilteredImageBuffer(std::optional<RenderingResourceIdentifier> sourceImageIdentifier, const FloatRect& sourceImageRect, Ref<Filter>&& filter)
+void RemoteGraphicsContext::drawFilteredImageBuffer(std::optional<RenderingResourceIdentifier> sourceImageIdentifier, const FloatRect& sourceImageRect, Ref<Filter>&& filterMoveIn)
 {
+    const Ref filter = WTF::move(filterMoveIn);
     RefPtr svgFilter = dynamicDowncast<SVGFilterRenderer>(filter);
 
     if (!svgFilter || !svgFilter->hasValidRenderingResourceIdentifier()) {
 #if HAVE(IOSURFACE)
-        FilterResults results(makeUnique<ImageBufferShareableAllocator>(m_sharedResourceCache->resourceOwner(), &m_sharedResourceCache->ioSurfacePool()));
+        FilterResults results(makeUnique<ImageBufferShareableAllocator>(m_sharedResourceCache->resourceOwner(), &m_sharedResourceCache->ioSurfacePool(), useIOSurfaceWebKitBehavior()));
 #else
         FilterResults results(makeUnique<ImageBufferShareableAllocator>(m_sharedResourceCache->resourceOwner()));
 #endif
@@ -397,7 +413,7 @@ void RemoteGraphicsContext::drawFilteredImageBuffer(std::optional<RenderingResou
 
     auto& results = cachedSVGFilter->ensureResults([&]() {
 #if HAVE(IOSURFACE)
-        auto allocator = makeUnique<ImageBufferShareableAllocator>(m_sharedResourceCache->resourceOwner(), &m_sharedResourceCache->ioSurfacePool());
+        auto allocator = makeUnique<ImageBufferShareableAllocator>(m_sharedResourceCache->resourceOwner(), &m_sharedResourceCache->ioSurfacePool(), useIOSurfaceWebKitBehavior());
 #else
         auto allocator = makeUnique<ImageBufferShareableAllocator>(m_sharedResourceCache->resourceOwner());
 #endif
@@ -411,12 +427,12 @@ void RemoteGraphicsContext::drawGlyphs(RenderingResourceIdentifier fontIdentifie
 {
     RefPtr font = resourceCache().cachedFont(fontIdentifier);
     MESSAGE_CHECK(font);
-    Vector<GlyphBufferGlyph, 128> glyphs { glyphsAdvances.span<0>() };
-    Vector<GlyphBufferAdvance, 128> advances { glyphsAdvances.span<1>() };
-    context().drawGlyphs(*font, glyphs.span(), advances.span(), localAnchor, fontSmoothingMode);
+    const Vector<GlyphBufferGlyph, 128> glyphs { glyphsAdvances.span<0>() };
+    const Vector<GlyphBufferAdvance, 128> advances { glyphsAdvances.span<1>() };
+    context().drawGlyphsImmediate(*font, glyphs.span(), advances.span(), localAnchor, fontSmoothingMode);
 }
 
-void RemoteGraphicsContext::drawImageBuffer(RenderingResourceIdentifier imageBufferIdentifier, const FloatRect& destinationRect, const FloatRect& srcRect, ImagePaintingOptions options)
+void RemoteGraphicsContext::drawImageBuffer(RenderingResourceIdentifier imageBufferIdentifier, const FloatRect& destinationRect, const FloatRect& srcRect, RasterDrawingOptions options)
 {
     RefPtr sourceImage = imageBuffer(imageBufferIdentifier);
     MESSAGE_CHECK(sourceImage);
@@ -431,35 +447,41 @@ void RemoteGraphicsContext::drawDisplayList(RemoteDisplayListIdentifier identifi
     context().drawDisplayList(*displayList, controlFactory());
 }
 
-void RemoteGraphicsContext::drawNativeImage(RenderingResourceIdentifier imageIdentifier, const FloatRect& destRect, const FloatRect& srcRect, ImagePaintingOptions options)
+void RemoteGraphicsContext::drawNativeImage(RenderingResourceIdentifier imageIdentifier, const FloatRect& destRect, const FloatRect& srcRect, RasterDrawingOptions options)
 {
     RefPtr image = resourceCache().cachedNativeImage(imageIdentifier);
     MESSAGE_CHECK(image);
     context().drawNativeImage(*image, destRect, srcRect, options);
 }
 
+#if USE(SYSTEM_PREVIEW)
+void RemoteGraphicsContext::drawBadgeSystemImage(std::optional<RenderingResourceIdentifier> imageIdentifier, const FloatRect& destinationRect)
+{
+    RefPtr<NativeImage> nativeImage;
+
+    if (imageIdentifier) {
+        nativeImage = resourceCache().cachedNativeImage(*imageIdentifier);
+        MESSAGE_CHECK(nativeImage);
+    }
+
+    Ref badge = ARKitBadgeSystemImage::create(WTF::move(nativeImage));
+    drawSystemImage(WTF::move(badge), destinationRect);
+}
+#endif
+
 void RemoteGraphicsContext::drawSystemImage(Ref<SystemImage>&& systemImage, const FloatRect& destinationRect)
 {
-#if USE(SYSTEM_PREVIEW)
-    if (auto* badge = dynamicDowncast<ARKitBadgeSystemImage>(systemImage.get())) {
-        if (auto imageIdentifier = badge->imageIdentifier()) {
-            RefPtr nativeImage = resourceCache().cachedNativeImage(*imageIdentifier);
-            MESSAGE_CHECK(nativeImage);
-            badge->setImage(BitmapImage::create(nativeImage.releaseNonNull()));
-        }
-    }
-#endif
-    context().drawSystemImage(systemImage, destinationRect);
+    context().drawSystemImage(Ref { WTF::move(systemImage) }, destinationRect);
 }
 
-void RemoteGraphicsContext::drawPatternNativeImage(RenderingResourceIdentifier imageIdentifier, const FloatRect& destRect, const FloatRect& tileRect, const AffineTransform& transform, const FloatPoint& phase, const FloatSize& spacing, ImagePaintingOptions options)
+void RemoteGraphicsContext::drawPatternNativeImage(RenderingResourceIdentifier imageIdentifier, const FloatRect& destRect, const FloatRect& tileRect, const AffineTransform& transform, const FloatPoint& phase, const FloatSize& spacing, RasterDrawingOptions options)
 {
     RefPtr image = resourceCache().cachedNativeImage(imageIdentifier);
     MESSAGE_CHECK(image);
     context().drawPattern(*image, destRect, tileRect, transform, phase, spacing, options);
 }
 
-void RemoteGraphicsContext::drawPatternImageBuffer(RenderingResourceIdentifier imageIdentifier, const FloatRect& destRect, const FloatRect& tileRect, const AffineTransform& transform, const FloatPoint& phase, const FloatSize& spacing, ImagePaintingOptions options)
+void RemoteGraphicsContext::drawPatternImageBuffer(RenderingResourceIdentifier imageIdentifier, const FloatRect& destRect, const FloatRect& tileRect, const AffineTransform& transform, const FloatPoint& phase, const FloatSize& spacing, RasterDrawingOptions options)
 {
     RefPtr image = imageBuffer(imageIdentifier);
     MESSAGE_CHECK(image);
@@ -501,6 +523,27 @@ void RemoteGraphicsContext::drawDotsForDocumentMarker(const FloatRect& rect, con
     context().drawDotsForDocumentMarker(rect, style);
 }
 
+void RemoteGraphicsContext::drawFreeformGradient(RemoteFreeformGradientIdentifier identifier, const FloatRect& destination)
+{
+    RefPtr gradient = resourceCache().cachedFreeformGradient(identifier);
+    MESSAGE_CHECK(gradient);
+
+    context().drawFreeformGradient(*gradient, destination);
+}
+
+void RemoteGraphicsContext::drawMeshGradient(RemoteMeshGradientIdentifier identifier, const FloatRect& destination)
+{
+    RefPtr gradient = resourceCache().cachedMeshGradient(identifier);
+    MESSAGE_CHECK(gradient);
+
+#if USE(METAL)
+    if (auto* metalRenderer = MeshGradientRendererMetal::singleton(); metalRenderer && metalRenderer->draw(context(), *gradient, destination))
+        return;
+#endif
+
+    context().drawMeshGradient(*gradient, destination);
+}
+
 void RemoteGraphicsContext::drawEllipse(const FloatRect& rect)
 {
     context().drawEllipse(rect);
@@ -531,14 +574,14 @@ void RemoteGraphicsContext::fillRectWithColor(const FloatRect& rect, const Color
     context().fillRect(rect, color);
 }
 
-void RemoteGraphicsContext::fillRectWithGradient(const FloatRect& rect, Ref<Gradient>&& gradient)
+void RemoteGraphicsContext::fillRectWithGradient(const FloatRect& rect, Ref<const Gradient>&& gradient)
 {
-    context().fillRect(rect, gradient);
+    context().fillRect(rect, Ref { WTF::move(gradient) });
 }
 
-void RemoteGraphicsContext::fillRectWithGradientAndSpaceTransform(const FloatRect& rect, Ref<Gradient>&& gradient, const AffineTransform& transform, GraphicsContext::RequiresClipToRect requiresClipToRect)
+void RemoteGraphicsContext::fillRectWithGradientAndSpaceTransform(const FloatRect& rect, Ref<const Gradient>&& gradient, const AffineTransform& transform, GraphicsContext::RequiresClipToRect requiresClipToRect)
 {
-    context().fillRect(rect, gradient, transform, requiresClipToRect);
+    context().fillRect(rect, Ref { WTF::move(gradient) }, transform, requiresClipToRect);
 }
 
 void RemoteGraphicsContext::fillCompositedRect(const FloatRect& rect, const Color& color, CompositeOperator op, BlendMode blendMode)
@@ -606,19 +649,19 @@ void RemoteGraphicsContext::fillEllipse(const FloatRect& rect)
 }
 
 #if PLATFORM(COCOA) && ENABLE(VIDEO)
-SharedVideoFrameReader& RemoteGraphicsContext::sharedVideoFrameReader()
+SharedVideoFrameReader& RemoteGraphicsContext::sharedVideoFrameReader() LIFETIME_BOUND
 {
     if (!m_sharedVideoFrameReader) {
         Ref gpuConnectionToWebProcess = m_renderingBackend->gpuConnectionToWebProcess();
-        m_sharedVideoFrameReader = makeUnique<SharedVideoFrameReader>(Ref { gpuConnectionToWebProcess->videoFrameObjectHeap() }, gpuConnectionToWebProcess->webProcessIdentity());
+        lazyInitialize(m_sharedVideoFrameReader, makeUnique<SharedVideoFrameReader>(Ref { gpuConnectionToWebProcess->videoFrameObjectHeap() }, gpuConnectionToWebProcess->webProcessIdentity()));
     }
     return *m_sharedVideoFrameReader;
 }
 
-void RemoteGraphicsContext::drawVideoFrame(SharedVideoFrame&& frame, const FloatRect& destination, ImageOrientation orientation, bool shouldDiscardAlpha)
+void RemoteGraphicsContext::drawVideoFrame(SharedVideoFrame&& frame, const FloatRect& destination, ShouldDiscardAlpha shouldDiscardAlpha, RasterDrawingOptions options)
 {
     if (auto videoFrame = sharedVideoFrameReader().read(WTF::move(frame)))
-        context().drawVideoFrame(*videoFrame, destination, orientation, shouldDiscardAlpha);
+        context().drawVideoFrame(*videoFrame, destination, shouldDiscardAlpha, options);
 }
 
 void RemoteGraphicsContext::setSharedVideoFrameSemaphore(IPC::Semaphore&& semaphore)
@@ -667,6 +710,23 @@ void RemoteGraphicsContext::strokeArc(const PathArc& arc)
     context().strokeArc(arc);
 }
 
+void RemoteGraphicsContext::strokeArcsWithColorAndThickness(std::span<const PathArcColorThickness> arcs)
+{
+    std::optional<PackedColor::RGBA> lastColor;
+    std::optional<float> lastThickness;
+    for (const auto& entry : arcs) {
+        if (lastColor != entry.color) {
+            setStrokePackedColor(entry.color);
+            lastColor = entry.color;
+        }
+        if (lastThickness != entry.thickness) {
+            setStrokeThickness(std::max(entry.thickness, 0.f));
+            lastThickness = entry.thickness;
+        }
+        context().strokeArc(entry.arc());
+    }
+}
+
 void RemoteGraphicsContext::strokeClosedArc(const PathClosedArc& closedArc)
 {
     context().strokePath(Path({ PathSegment { closedArc } }));
@@ -702,26 +762,13 @@ void RemoteGraphicsContext::clearRect(const FloatRect& rect)
     context().clearRect(rect);
 }
 
-void RemoteGraphicsContext::drawControlPart(Ref<ControlPart>&& part, const FloatRoundedRect& borderRect, float deviceScaleFactor, const ControlStyle& style)
+void RemoteGraphicsContext::drawControlPart(Ref<ControlPart>&& partMoveIn, const FloatRoundedRect& borderRect, float deviceScaleFactor, const ControlStyle& style)
 {
+    const Ref part = WTF::move(partMoveIn);
     part->setOverrideControlFactory(controlFactory().ptr());
     context().drawControlPart(part, borderRect, deviceScaleFactor, style);
     part->setOverrideControlFactory(nullptr);
 }
-
-#if USE(CG)
-
-void RemoteGraphicsContext::applyStrokePattern()
-{
-    context().applyStrokePattern();
-}
-
-void RemoteGraphicsContext::applyFillPattern()
-{
-    context().applyFillPattern();
-}
-
-#endif // USE(CG)
 
 void RemoteGraphicsContext::applyDeviceScaleFactor(float scaleFactor)
 {
@@ -747,6 +794,18 @@ std::optional<SharedPreferencesForWebProcess> RemoteGraphicsContext::sharedPrefe
 {
     return m_renderingBackend->sharedPreferencesForWebProcess();
 }
+
+#if HAVE(IOSURFACE)
+bool RemoteGraphicsContext::useIOSurfaceWebKitBehavior() const
+{
+#if USE(APPLE_INTERNAL_SDK)
+    auto preferences = sharedPreferencesForWebProcess();
+    return preferences && preferences->useIOSurfaceWebKitBehavior;
+#else
+    return false;
+#endif
+}
+#endif
 
 } // namespace WebKit
 

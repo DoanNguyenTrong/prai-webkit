@@ -25,6 +25,7 @@
 from __future__ import with_statement
 import argparse
 import glob
+import io
 import os
 import re
 import sys
@@ -32,6 +33,38 @@ import sys
 import webkit.messages
 import webkit.parser
 import webkit.model
+from webkit.output import write_output
+
+
+def find_additions_fragment(receiver_name, additions_dirs):
+    for additions_dir in additions_dirs:
+        path = os.path.join(additions_dir, '%sAdditions.messages.in' % receiver_name)
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def splice_additions(source_file, receiver_name, additions_dirs):
+    fragment_path = find_additions_fragment(receiver_name, additions_dirs)
+    if not fragment_path:
+        return source_file
+
+    lines = source_file.readlines()
+    closing_brace = None
+    for index in reversed(range(len(lines))):
+        if lines[index].strip() == '}':
+            closing_brace = index
+            break
+    if closing_brace is None:
+        sys.stderr.write("Error: no closing brace in %s to splice %s into\n" % (source_file.name, fragment_path))
+        sys.exit(1)
+
+    with open(fragment_path) as fragment_file:
+        fragment_lines = [line for line in fragment_file.readlines()
+                          if not line.startswith('#') or line.startswith(('#if', '#else', '#endif'))]
+
+    return io.StringIO(''.join(lines[:closing_brace] + fragment_lines + lines[closing_brace:]))
+
 
 def main(argv):
     parser = argparse.ArgumentParser(description='Generate message receivers from input files')
@@ -42,6 +75,12 @@ def main(argv):
                         help='Write *MessageReceiver.cpp to a subdirectory mirroring the .messages.in path')
     parser.add_argument('--output-sources', metavar='FILE',
                         help='Write a unified-source list of generated *MessageReceiver.cpp paths to FILE')
+    parser.add_argument('--additions-dir', action='append', default=[], metavar='DIR',
+                        help='Directory to search for <Receiver>Additions.messages.in fragments. May be repeated; '
+                             'the first directory containing a given fragment wins.')
+    parser.add_argument('--write-if-changed', action='store_true',
+                        help='Do not rewrite output files whose contents did not change, so that build systems that check '
+                             'whether outputs changed (like ninja\'s restat) do not rebuild their dependents.')
 
     args = parser.parse_args(argv[1:])
 
@@ -72,15 +111,15 @@ def main(argv):
         if args.preserve_subdirs:
             receiver_dirs[receiver_name] = os.path.dirname(message_receiver)
 
-        if os.path.exists('%s/%s.messages.in' % (os.getcwd(), message_receiver)):
-            with open('%s/%s.messages.in' % (os.getcwd(), message_receiver)) as source_file:
-                receiver = webkit.parser.parse(source_file)
-        else:
-            with open('%s/%s.messages.in' % (base_dir, message_receiver)) as source_file:
-                receiver = webkit.parser.parse(source_file)
+        source_path = '%s/%s.messages.in' % (os.getcwd(), message_receiver)
+        if not os.path.exists(source_path):
+            source_path = '%s/%s.messages.in' % (base_dir, message_receiver)
+        with open(source_path) as source_file:
+            receiver = webkit.parser.parse(splice_additions(source_file, receiver_name, args.additions_dir))
 
         receiver.enforce_attribute_constraints()
         receiver.enforce_opaque_ipc_types_usage()
+        receiver.enforce_untrusted_origin_usage()
 
         receivers.append(receiver)
         if receiver_name != receiver.name:
@@ -109,25 +148,21 @@ def main(argv):
         receiver_dir = receiver_dirs.get(receiver.name, '')
         if receiver_dir and not os.path.isdir(output_path(receiver_dir)):
             os.makedirs(output_path(receiver_dir))
-        with open(output_path(os.path.join(receiver_dir, '%sMessageReceiver.cpp' % receiver.name)), "w+") as implementation_output:
-            implementation_output.write(webkit.messages.generate_message_handler(receiver))
+        write_output(output_path(os.path.join(receiver_dir, '%sMessageReceiver.cpp' % receiver.name)), webkit.messages.generate_message_handler(receiver), args.write_if_changed)
         if receiver.swift_receiver or receiver.swift_receiver_build_enabled_by:
-            with open(output_path('%sMessageReceiver.swift' % receiver.name), "w+") as swift_implementation_output:
-                swift_implementation_output.write(webkit.messages.generate_swift_message_handler(receiver))
+            write_output(output_path('%sMessageReceiver.swift' % receiver.name), webkit.messages.generate_swift_message_handler(receiver), args.write_if_changed)
 
         receiver_message_header = '%sMessages.h' % receiver.name
         receiver_header_files.append(receiver_message_header)
-        with open(output_path(receiver_message_header), "w+") as header_output:
-            header_output.write(webkit.messages.generate_messages_header(receiver))
+        write_output(output_path(receiver_message_header), webkit.messages.generate_messages_header(receiver), args.write_if_changed)
 
-    with open(output_path('MessageNames.h'), "w+") as message_names_header_output:
-        message_names_header_output.write(webkit.messages.generate_message_names_header(receivers))
-
-    with open(output_path('MessageNames.cpp'), "w+") as message_names_implementation_output:
-        message_names_implementation_output.write(webkit.messages.generate_message_names_implementation(receivers))
-
-    with open(output_path('MessageArgumentDescriptions.cpp'), "w+") as message_descriptions_implementation_output:
-        message_descriptions_implementation_output.write(webkit.messages.generate_message_argument_description_implementation(receivers, receiver_header_files))
+    write_output(output_path('MessageNames.h'), webkit.messages.generate_message_names_header(receivers), args.write_if_changed)
+    write_output(output_path('MessageNames.cpp'), webkit.messages.generate_message_names_implementation(receivers), args.write_if_changed)
+    write_output(output_path('MessageNamesLookup.cpp'), webkit.messages.generate_message_names_lookup_implementation(receivers), args.write_if_changed)
+    for process in webkit.messages.PER_PROCESS_MESSAGE_TABLES:
+        write_output(output_path('MessageNames%s.cpp' % process), webkit.messages.generate_process_message_table_implementation(receivers, process), args.write_if_changed)
+    write_output(output_path('MessageArgumentDescriptions.cpp'), webkit.messages.generate_message_argument_description_implementation(receivers, receiver_header_files), args.write_if_changed)
+    write_output(output_path('MessageArgumentJSValues.cpp'), webkit.messages.generate_message_argument_js_value_implementation(receivers), args.write_if_changed)
 
     return 0
 

@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2012-2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2026 Igalia S.L.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -63,6 +64,10 @@ JSC_ANNOTATE_JIT_OPERATION_RETURN(llint_function_for_call_arity_checkUntagGateAf
 JSC_ANNOTATE_JIT_OPERATION_RETURN(llint_function_for_call_arity_checkTagGateAfter);
 JSC_ANNOTATE_JIT_OPERATION_RETURN(llint_function_for_construct_arity_checkUntagGateAfter);
 JSC_ANNOTATE_JIT_OPERATION_RETURN(llint_function_for_construct_arity_checkTagGateAfter);
+#if ENABLE(WEBASSEMBLY)
+JSC_ANNOTATE_JIT_OPERATION_RETURN(crossInstanceRestoreFrameOriginalReturnPCRetagGateAfter);
+JSC_ANNOTATE_JIT_OPERATION_RETURN(crossInstanceRestoreFrameTaggedRestoreFramePtrGateAfter);
+#endif
 JSC_ANNOTATE_JIT_OPERATION(vmEntryCustomGetter);
 JSC_ANNOTATE_JIT_OPERATION(vmEntryCustomSetter);
 JSC_ANNOTATE_JIT_OPERATION(vmEntryHostFunction);
@@ -80,7 +85,7 @@ namespace LLInt {
 // and others LLIntEntrypoints.
 
 template<PtrTag tag>
-static MacroAssemblerCodeRef<tag> generateThunkWithJumpTo(LLIntCode target, const char *thunkKind)
+static MacroAssemblerCodeRef<tag> generateThunkWithJumpTo(LLIntCode target, ASCIILiteral thunkKind)
 {
     JSInterfaceJIT jit;
 
@@ -95,17 +100,17 @@ static MacroAssemblerCodeRef<tag> generateThunkWithJumpTo(LLIntCode target, cons
     jit.farJump(scratch, OperationPtrTag);
 
     LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
-    return FINALIZE_THUNK(patchBuffer, tag, ASCIILiteral::fromLiteralUnsafe(thunkKind), "LLInt %s thunk", thunkKind);
+    return FINALIZE_THUNK(patchBuffer, tag, thunkKind, "LLInt %s thunk", thunkKind.characters());
 }
 
 template<PtrTag tag>
-static MacroAssemblerCodeRef<tag> generateThunkWithJumpTo(OpcodeID opcodeID, const char *thunkKind)
+static MacroAssemblerCodeRef<tag> generateThunkWithJumpTo(OpcodeID opcodeID, ASCIILiteral thunkKind)
 {
     return generateThunkWithJumpTo<tag>(LLInt::getCodeFunctionPtr<OperationPtrTag>(opcodeID), thunkKind);
 }
 
 template<PtrTag tag>
-static MacroAssemblerCodeRef<tag> generateThunkWithJumpToPrologue(OpcodeID opcodeID, const char *thunkKind)
+static MacroAssemblerCodeRef<tag> generateThunkWithJumpToPrologue(OpcodeID opcodeID, ASCIILiteral thunkKind)
 {
     JSInterfaceJIT jit;
 
@@ -122,92 +127,64 @@ static MacroAssemblerCodeRef<tag> generateThunkWithJumpToPrologue(OpcodeID opcod
     jit.farJump(scratch, OperationPtrTag);
 
     LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
-    return FINALIZE_THUNK(patchBuffer, tag, ASCIILiteral::fromLiteralUnsafe(thunkKind), "LLInt %s jump to prologue thunk", thunkKind);
+    return FINALIZE_THUNK(patchBuffer, tag, thunkKind, "LLInt %s jump to prologue thunk", thunkKind.characters());
 }
 
 template<PtrTag tag>
-static MacroAssemblerCodeRef<tag> generateThunkWithJumpToLLIntReturnPoint(LLIntCode target, const char *thunkKind)
+static MacroAssemblerCodeRef<tag> generateThunkWithJumpToLLIntReturnPoint(LLIntCode target, ASCIILiteral thunkKind)
 {
     JSInterfaceJIT jit;
     assertIsTaggedWith<OperationPtrTag>(target);
     jit.farJump(CCallHelpers::TrustedImmPtr(target), OperationPtrTag);
     LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
-    return FINALIZE_THUNK(patchBuffer, tag, ASCIILiteral::fromLiteralUnsafe(thunkKind), "LLInt %s return point thunk", thunkKind);
+    return FINALIZE_THUNK(patchBuffer, tag, thunkKind, "LLInt %s return point thunk", thunkKind.characters());
 }
 
 template<PtrTag tag>
-static MacroAssemblerCodeRef<tag> generateThunkWithJumpToLLIntReturnPoint(OpcodeID opcodeID, const char *thunkKind)
+static MacroAssemblerCodeRef<tag> generateThunkWithJumpToLLIntReturnPoint(OpcodeID opcodeID, ASCIILiteral thunkKind)
 {
     return generateThunkWithJumpToLLIntReturnPoint<tag>(LLInt::getCodeFunctionPtr<OperationPtrTag>(opcodeID), thunkKind);
 }
 
 MacroAssemblerCodeRef<JSEntryPtrTag> functionForCallEntryThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_function_for_call_prologue, "function for call"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_function_for_call_prologue, "function for call"));
     return codeRef;
 }
 
 MacroAssemblerCodeRef<JSEntryPtrTag> functionForConstructEntryThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_function_for_construct_prologue, "function for construct"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_function_for_construct_prologue, "function for construct"));
     return codeRef;
 }
 
 MacroAssemblerCodeRef<JSEntryPtrTag> functionForCallArityCheckThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_function_for_call_arity_check, "function for call with arity check"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_function_for_call_arity_check, "function for call with arity check"));
     return codeRef;
 }
 
 MacroAssemblerCodeRef<JSEntryPtrTag> functionForConstructArityCheckThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_function_for_construct_arity_check, "function for construct with arity check"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_function_for_construct_arity_check, "function for construct with arity check"));
     return codeRef;
 }
 
 MacroAssemblerCodeRef<JSEntryPtrTag> evalEntryThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_eval_prologue, "eval"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_eval_prologue, "eval"));
     return codeRef;
 }
 
 MacroAssemblerCodeRef<JSEntryPtrTag> programEntryThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_program_prologue, "program"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_program_prologue, "program"));
     return codeRef;
 }
 
 MacroAssemblerCodeRef<JSEntryPtrTag> moduleProgramEntryThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_module_program_prologue, "module_program"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToPrologue<JSEntryPtrTag>(llint_module_program_prologue, "module_program"));
     return codeRef;
 }
 
@@ -222,10 +199,8 @@ ALWAYS_INLINE void* untaggedPtr(void* ptr)
 
 MacroAssemblerCodeRef<JSEntryPtrTag> defaultCallThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        // The callee is in regT0 (for JSVALUE32_64, the tag is in regT1).
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef = [] {
+        // The callee is in regT0.
         // The return address is on the stack, or in the link register. We will hence
         // jump to the callee, or save the return address to the call frame while we
         // make a C++ function call to the appropriate JIT operation.
@@ -256,17 +231,14 @@ MacroAssemblerCodeRef<JSEntryPtrTag> defaultCallThunk()
         jit.farJump(GPRInfo::returnValueGPR, JSEntryPtrTag);
 
         LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::Thunk);
-        codeRef.construct(FINALIZE_CODE(patchBuffer, JSEntryPtrTag, "DefaultCall"_s, "Default Call thunk"));
-        return;
-    });
+        return FINALIZE_CODE(patchBuffer, JSEntryPtrTag, "DefaultCall"_s, "Default Call thunk");
+    }();
     return codeRef;
 }
 
 MacroAssemblerCodeRef<JSEntryPtrTag> getHostCallReturnValueThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef = [] {
         CCallHelpers jit;
 
         jit.emitFunctionPrologue();
@@ -281,33 +253,25 @@ MacroAssemblerCodeRef<JSEntryPtrTag> getHostCallReturnValueThunk()
         jit.loadPtr(CCallHelpers::Address(GPRInfo::regT0, PreciseAllocation::offsetOfWeakSet() + WeakSet::offsetOfVM() - PreciseAllocation::headerSize()), GPRInfo::regT0);
 
         loadedCase.link(&jit);
-        jit.loadValue(CCallHelpers::Address(GPRInfo::regT0, VM::offsetOfEncodedHostCallReturnValue()), JSRInfo::returnValueJSR);
+        jit.loadValue(CCallHelpers::Address(GPRInfo::regT0, VM::offsetOfEncodedHostCallReturnValue()), GPRInfo::returnValueGPR);
         jit.emitFunctionEpilogue();
         jit.ret();
 
         LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
-        codeRef.construct(FINALIZE_CODE(patchBuffer, JSEntryPtrTag, "getHostCallReturnValue"_s, "LLInt::getHostCallReturnValue thunk"));
-    });
+        return FINALIZE_CODE(patchBuffer, JSEntryPtrTag, "getHostCallReturnValue"_s, "LLInt::getHostCallReturnValue thunk");
+    }();
     return codeRef;
 }
 
 MacroAssemblerCodeRef<ExceptionHandlerPtrTag> callToThrowThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<ExceptionHandlerPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpTo<ExceptionHandlerPtrTag>(llint_throw_during_call_trampoline, "LLInt::callToThrow thunk"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<ExceptionHandlerPtrTag>> codeRef(generateThunkWithJumpTo<ExceptionHandlerPtrTag>(llint_throw_during_call_trampoline, "LLInt::callToThrow thunk"));
     return codeRef;
 }
 
 MacroAssemblerCodeRef<ExceptionHandlerPtrTag> handleUncaughtExceptionThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<ExceptionHandlerPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpTo<ExceptionHandlerPtrTag>(llint_handle_uncaught_exception, "handle_uncaught_exception"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<ExceptionHandlerPtrTag>> codeRef(generateThunkWithJumpTo<ExceptionHandlerPtrTag>(llint_handle_uncaught_exception, "handle_uncaught_exception"));
     return codeRef;
 }
 
@@ -315,27 +279,15 @@ MacroAssemblerCodeRef<ExceptionHandlerPtrTag> handleCatchThunk(OpcodeSize size)
 {
     switch (size) {
     case OpcodeSize::Narrow: {
-        static LazyNeverDestroyed<MacroAssemblerCodeRef<ExceptionHandlerPtrTag>> codeRef;
-        static std::once_flag onceKey;
-        std::call_once(onceKey, [&] {
-            codeRef.construct(generateThunkWithJumpTo<ExceptionHandlerPtrTag>(LLInt::getCodeFunctionPtr<OperationPtrTag>(op_catch), "op_catch"));
-        });
+        static NeverDestroyed<MacroAssemblerCodeRef<ExceptionHandlerPtrTag>> codeRef(generateThunkWithJumpTo<ExceptionHandlerPtrTag>(LLInt::getCodeFunctionPtr<OperationPtrTag>(op_catch), "op_catch"));
         return codeRef;
     }
     case OpcodeSize::Wide16: {
-        static LazyNeverDestroyed<MacroAssemblerCodeRef<ExceptionHandlerPtrTag>> codeRef;
-        static std::once_flag onceKey;
-        std::call_once(onceKey, [&] {
-            codeRef.construct(generateThunkWithJumpTo<ExceptionHandlerPtrTag>(LLInt::getWide16CodeFunctionPtr<OperationPtrTag>(op_catch), "op_catch16"));
-        });
+        static NeverDestroyed<MacroAssemblerCodeRef<ExceptionHandlerPtrTag>> codeRef(generateThunkWithJumpTo<ExceptionHandlerPtrTag>(LLInt::getWide16CodeFunctionPtr<OperationPtrTag>(op_catch), "op_catch16"));
         return codeRef;
     }
     case OpcodeSize::Wide32: {
-        static LazyNeverDestroyed<MacroAssemblerCodeRef<ExceptionHandlerPtrTag>> codeRef;
-        static std::once_flag onceKey;
-        std::call_once(onceKey, [&] {
-            codeRef.construct(generateThunkWithJumpTo<ExceptionHandlerPtrTag>(LLInt::getWide32CodeFunctionPtr<OperationPtrTag>(op_catch), "op_catch32"));
-        });
+        static NeverDestroyed<MacroAssemblerCodeRef<ExceptionHandlerPtrTag>> codeRef(generateThunkWithJumpTo<ExceptionHandlerPtrTag>(LLInt::getWide32CodeFunctionPtr<OperationPtrTag>(op_catch), "op_catch32"));
         return codeRef;
     }
     }
@@ -347,27 +299,15 @@ MacroAssemblerCodeRef<JSEntryPtrTag> genericReturnPointThunk(OpcodeSize size)
 {
     switch (size) {
     case OpcodeSize::Narrow: {
-        static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-        static std::once_flag onceKey;
-        std::call_once(onceKey, [&] {
-            codeRef.construct(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(LLInt::getCodeFunctionPtr<OperationPtrTag>(llint_generic_return_point), "llint_generic_return_point"));
-        });
+        static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(LLInt::getCodeFunctionPtr<OperationPtrTag>(llint_generic_return_point), "llint_generic_return_point"));
         return codeRef;
     }
     case OpcodeSize::Wide16: {
-        static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-        static std::once_flag onceKey;
-        std::call_once(onceKey, [&] {
-            codeRef.construct(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(LLInt::getWide16CodeFunctionPtr<OperationPtrTag>(llint_generic_return_point), "llint_generic_return_point16"));
-        });
+        static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(LLInt::getWide16CodeFunctionPtr<OperationPtrTag>(llint_generic_return_point), "llint_generic_return_point16"));
         return codeRef;
     }
     case OpcodeSize::Wide32: {
-        static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-        static std::once_flag onceKey;
-        std::call_once(onceKey, [&] {
-            codeRef.construct(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(LLInt::getWide32CodeFunctionPtr<OperationPtrTag>(llint_generic_return_point), "llint_generic_return_point32"));
-        });
+        static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(LLInt::getWide32CodeFunctionPtr<OperationPtrTag>(llint_generic_return_point), "llint_generic_return_point32"));
         return codeRef;
     }
     }
@@ -377,27 +317,20 @@ MacroAssemblerCodeRef<JSEntryPtrTag> genericReturnPointThunk(OpcodeSize size)
 
 MacroAssemblerCodeRef<JSEntryPtrTag> fuzzerReturnEarlyFromLoopHintThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpTo<JSEntryPtrTag>(fuzzer_return_early_from_loop_hint, "fuzzer_return_early_from_loop_hint"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpTo<JSEntryPtrTag>(fuzzer_return_early_from_loop_hint, "fuzzer_return_early_from_loop_hint"));
     return codeRef;
 }
 
 #if ENABLE(JIT)
 MacroAssemblerCodeRef<JITThunkPtrTag> arityFixupThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JITThunkPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&]{
+    static NeverDestroyed<MacroAssemblerCodeRef<JITThunkPtrTag>> codeRef = [] {
         CCallHelpers jit;
 
         // We enter with fixup count in argumentGPR0
         // Caller's linkRegister in argumentGPR1
         // argumentCountIncludingThis in argumentGPR2
         // We have the guarantee that a0, a1, a2, t3, t4 and t5 (or t0 for Windows) are all distinct :-)
-#if USE(JSVALUE64)
         static_assert(noOverlap(GPRInfo::argumentGPR0, GPRInfo::argumentGPR1, GPRInfo::argumentGPR2, GPRInfo::regT3, GPRInfo::regT4, GPRInfo::regT5));
 #if CPU(X86_64)
         jit.pop(JSInterfaceJIT::regT4);
@@ -467,64 +400,9 @@ MacroAssemblerCodeRef<JITThunkPtrTag> arityFixupThunk()
 #endif
         jit.ret();
 
-#else // USE(JSVALUE64) section above, USE(JSVALUE32_64) section below.
-        jit.subPtr(JSInterfaceJIT::stackPointerRegister, CCallHelpers::TrustedImm32(static_cast<int32_t>(sizeof(CallerFrameAndPC))), JSInterfaceJIT::regT3); // Initially expected callFramePointer after prologue.
-        jit.add32(JSInterfaceJIT::TrustedImm32(CallFrame::headerSizeInRegisters), JSInterfaceJIT::argumentGPR2);
-
-        // Check to see if we have extra slots we can use
-        jit.move(JSInterfaceJIT::argumentGPR0, GPRInfo::regT4);
-        jit.and32(JSInterfaceJIT::TrustedImm32(stackAlignmentRegisters() - 1), GPRInfo::regT4);
-        JSInterfaceJIT::Jump noExtraSlot = jit.branchTest32(MacroAssembler::Zero, GPRInfo::regT4);
-        JSInterfaceJIT::Label fillExtraSlots(jit.label());
-        jit.move(JSInterfaceJIT::TrustedImm32(0), JSInterfaceJIT::regT5);
-        jit.store32(JSInterfaceJIT::regT5, MacroAssembler::BaseIndex(JSInterfaceJIT::regT3, JSInterfaceJIT::argumentGPR2, JSInterfaceJIT::TimesEight, PayloadOffset));
-        jit.move(JSInterfaceJIT::TrustedImm32(JSValue::UndefinedTag), JSInterfaceJIT::regT5);
-        jit.store32(JSInterfaceJIT::regT5, MacroAssembler::BaseIndex(JSInterfaceJIT::regT3, JSInterfaceJIT::argumentGPR2, JSInterfaceJIT::TimesEight, TagOffset));
-        jit.add32(JSInterfaceJIT::TrustedImm32(1), JSInterfaceJIT::argumentGPR2);
-        jit.branchSub32(JSInterfaceJIT::NonZero, JSInterfaceJIT::TrustedImm32(1), GPRInfo::regT4).linkTo(fillExtraSlots, &jit);
-        jit.and32(JSInterfaceJIT::TrustedImm32(-stackAlignmentRegisters()), JSInterfaceJIT::argumentGPR0);
-        JSInterfaceJIT::Jump done = jit.branchTest32(MacroAssembler::Zero, JSInterfaceJIT::argumentGPR0);
-        noExtraSlot.link(&jit);
-
-        jit.neg32(JSInterfaceJIT::argumentGPR0);
-
-        // Adjust call frame register and stack pointer to account for missing args.
-        // We need to change the stack pointer first before performing copy/fill loops.
-        // This stack space below the stack pointer is considered unused by OS. Therefore,
-        // OS may corrupt this space when constructing a signal stack.
-        jit.move(JSInterfaceJIT::argumentGPR0, JSInterfaceJIT::regT5);
-        jit.lshift32(JSInterfaceJIT::TrustedImm32(3), JSInterfaceJIT::regT5);
-        jit.addPtr(JSInterfaceJIT::regT5, JSInterfaceJIT::stackPointerRegister);
-
-        // Move current frame down argumentGPR0 number of slots
-        JSInterfaceJIT::Label copyLoop(jit.label());
-        jit.load32(MacroAssembler::Address(JSInterfaceJIT::regT3, PayloadOffset), JSInterfaceJIT::regT5);
-        jit.store32(JSInterfaceJIT::regT5, MacroAssembler::BaseIndex(JSInterfaceJIT::regT3, JSInterfaceJIT::argumentGPR0, JSInterfaceJIT::TimesEight, PayloadOffset));
-        jit.load32(MacroAssembler::Address(JSInterfaceJIT::regT3, TagOffset), JSInterfaceJIT::regT5);
-        jit.store32(JSInterfaceJIT::regT5, MacroAssembler::BaseIndex(JSInterfaceJIT::regT3, JSInterfaceJIT::argumentGPR0, JSInterfaceJIT::TimesEight, TagOffset));
-        jit.addPtr(JSInterfaceJIT::TrustedImm32(8), JSInterfaceJIT::regT3);
-        jit.branchSub32(MacroAssembler::NonZero, JSInterfaceJIT::TrustedImm32(1), JSInterfaceJIT::argumentGPR2).linkTo(copyLoop, &jit);
-
-        // Fill in argumentGPR0 missing arg slots with undefined
-        jit.move(JSInterfaceJIT::argumentGPR0, JSInterfaceJIT::argumentGPR2);
-        JSInterfaceJIT::Label fillUndefinedLoop(jit.label());
-        jit.move(JSInterfaceJIT::TrustedImm32(0), JSInterfaceJIT::regT5);
-        jit.store32(JSInterfaceJIT::regT5, MacroAssembler::BaseIndex(JSInterfaceJIT::regT3, JSInterfaceJIT::argumentGPR0, JSInterfaceJIT::TimesEight, PayloadOffset));
-        jit.move(JSInterfaceJIT::TrustedImm32(JSValue::UndefinedTag), JSInterfaceJIT::regT5);
-        jit.store32(JSInterfaceJIT::regT5, MacroAssembler::BaseIndex(JSInterfaceJIT::regT3, JSInterfaceJIT::argumentGPR0, JSInterfaceJIT::TimesEight, TagOffset));
-
-        jit.addPtr(JSInterfaceJIT::TrustedImm32(8), JSInterfaceJIT::regT3);
-        jit.branchAdd32(MacroAssembler::NonZero, JSInterfaceJIT::TrustedImm32(1), JSInterfaceJIT::argumentGPR2).linkTo(fillUndefinedLoop, &jit);
-
-        done.link(&jit);
-
-        jit.tagReturnAddress();
-        jit.ret();
-#endif // End of USE(JSVALUE32_64) section.
-
         LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
-        codeRef.construct(FINALIZE_CODE(patchBuffer, JITThunkPtrTag, "arityFixup"_s, "fixup arity"));
-    });
+        return FINALIZE_CODE(patchBuffer, JITThunkPtrTag, "arityFixup"_s, "fixup arity");
+    }();
     return codeRef;
 }
 #endif
@@ -583,89 +461,79 @@ MacroAssemblerCodeRef<NativeToJITGatePtrTag> createWasmTailCallGate(PtrTag tag)
 
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> loopOSREntryGateThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
+    static NeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef = [] {
         CCallHelpers jit;
 
         jit.farJump(GPRInfo::argumentGPR0, JSEntryPtrTag);
 
         LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
-        codeRef.construct(FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "LoopOSREntry"_s, "loop OSR entry thunk"));
-    });
+        return FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "LoopOSREntry"_s, "loop OSR entry thunk");
+    }();
     return codeRef;
 }
 
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> entryOSREntryGateThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
+    static NeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef = [] {
         CCallHelpers jit;
 
         jit.untagReturnAddress();
         jit.farJump(GPRInfo::argumentGPR0, JSEntryPtrTag);
 
         LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
-        codeRef.construct(FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "OSREntry"_s, "entry OSR entry thunk"));
-    });
+        return FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "OSREntry"_s, "entry OSR entry thunk");
+    }();
     return codeRef;
 }
 
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> wasmOSREntryGateThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
+    static NeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef = [] {
         CCallHelpers jit;
 
         jit.untagReturnAddress();
         jit.farJump(GPRInfo::wasmScratchGPR0, WasmEntryPtrTag);
 
         LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
-        codeRef.construct(FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "WasmOSREntry"_s, "wasm OSR entry thunk"));
-    });
+        return FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "WasmOSREntry"_s, "wasm OSR entry thunk");
+    }();
     return codeRef;
 }
 
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> exceptionHandlerGateThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
+    static NeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef = [] {
         CCallHelpers jit;
 
         jit.farJump(GPRInfo::regT0, ExceptionHandlerPtrTag);
 
         LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
-        codeRef.construct(FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "exceptionHandler"_s, "exception handler thunk"));
-    });
+        return FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "exceptionHandler"_s, "exception handler thunk");
+    }();
     return codeRef;
 }
 
+#if ENABLE(JIT_CAGE) && !ENABLE(JIT_CAGE_RELAXATION)
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> returnFromLLIntGateThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
+    static NeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef = [] {
         CCallHelpers jit;
 
         jit.ret();
 
         LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
-        codeRef.construct(FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "returnFromLLInt"_s, "returnFromLLInt thunk"));
-    });
+        return FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "returnFromLLInt"_s, "returnFromLLInt thunk");
+    }();
     return codeRef;
 }
+#endif
 
-MacroAssemblerCodeRef<NativeToJITGatePtrTag> tagGateThunk(void* pointer)
+static void tagLR(CCallHelpers& jit, void* pointer, GPRReg scratch)
 {
-    CCallHelpers jit;
-
-    GPRReg signingTagReg = GPRInfo::regT3;
+    GPRReg signingTagReg = scratch;
     if (!Options::allowNonSPTagging()) {
         JIT_COMMENT(jit, "lldb dynamic execution / posix signals could trash your stack"); // We don't have to worry about signals because they shouldn't fire in WebContent process in this window.
-        jit.move(MacroAssembler::stackPointerRegister, GPRInfo::regT3);
+        jit.move(MacroAssembler::stackPointerRegister, scratch);
         signingTagReg = MacroAssembler::stackPointerRegister;
     }
 
@@ -675,14 +543,32 @@ MacroAssemblerCodeRef<NativeToJITGatePtrTag> tagGateThunk(void* pointer)
 
     if (!Options::allowNonSPTagging()) {
         JIT_COMMENT(jit, "lldb dynamic execution / posix signals are ok again");
-        jit.move(GPRInfo::regT3, MacroAssembler::stackPointerRegister);
+        jit.move(scratch, MacroAssembler::stackPointerRegister);
     }
 
-    jit.move(CCallHelpers::TrustedImmPtr(pointer), GPRInfo::regT3);
-    jit.farJump(GPRInfo::regT3, OperationPtrTag);
+    jit.move(CCallHelpers::TrustedImmPtr(pointer), scratch);
+    jit.farJump(scratch, OperationPtrTag);
+}
+
+MacroAssemblerCodeRef<NativeToJITGatePtrTag> tagGateThunk(void* pointer)
+{
+    CCallHelpers jit;
+
+    tagLR(jit, pointer, GPRInfo::regT3);
 
     LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
     return FINALIZE_THUNK(patchBuffer, NativeToJITGatePtrTag, "tag"_s, "tag thunk");
+}
+
+MacroAssemblerCodeRef<NativeToJITGatePtrTag> tagConstantGateThunk(void* pointer, const void* constant)
+{
+    CCallHelpers jit;
+
+    jit.move(CCallHelpers::TrustedImmPtr(constant), ARM64Registers::lr);
+    tagLR(jit, pointer, GPRInfo::regT5);
+
+    LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
+    return FINALIZE_THUNK(patchBuffer, NativeToJITGatePtrTag, "tag (constant)"_s, "tag (constant) thunk");
 }
 
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> untagGateThunk(void* pointer)
@@ -700,15 +586,54 @@ MacroAssemblerCodeRef<NativeToJITGatePtrTag> untagGateThunk(void* pointer)
     return FINALIZE_THUNK(patchBuffer, NativeToJITGatePtrTag, "untag"_s, "untag thunk");
 }
 
+// Resigns a return pointer with a new cfr
+// Security: NativeToJITGatePtrTag call sites all look like:
+// loadp g_config (which is on a RO page)
+// jump *g_config[constant expression]
+// Hence: this gate can't be swapped with any other, and it can't be used with a non-NativeToJITGatePtrTag callsite,
+// so this resign gadget is safe.
+MacroAssemblerCodeRef<NativeToJITGatePtrTag> retagGateThunk(void* pointer)
+{
+    CCallHelpers jit;
+
+    GPRReg newCFRIn = GPRInfo::regT4;
+    const GPRReg scratch = GPRInfo::regT5;
+    GPRReg signingTagReg = scratch;
+
+    jit.loadPtr(CCallHelpers::Address(GPRInfo::callFrameRegister, sizeof(CPURegister)), ARM64Registers::lr);
+    jit.addPtr(CCallHelpers::TrustedImm32(sizeof(CallerFrameAndPC)), GPRInfo::callFrameRegister, scratch);
+    jit.untagPtr(scratch, ARM64Registers::lr);
+    jit.validateUntaggedPtr(ARM64Registers::lr, scratch);
+
+    if (!Options::allowNonSPTagging()) {
+        JIT_COMMENT(jit, "lldb dynamic execution / posix signals could trash your stack"); // See tagLR above
+        jit.move(MacroAssembler::stackPointerRegister, scratch);
+        signingTagReg = MacroAssembler::stackPointerRegister;
+    }
+
+    jit.addPtr(CCallHelpers::TrustedImm32(sizeof(CallerFrameAndPC)), newCFRIn, signingTagReg);
+    jit.tagPtr(signingTagReg, ARM64Registers::lr);
+    jit.storePtr(ARM64Registers::lr, CCallHelpers::Address(newCFRIn, sizeof(CPURegister)));
+
+    if (!Options::allowNonSPTagging()) {
+        JIT_COMMENT(jit, "lldb dynamic execution / posix signals are ok again");
+        jit.move(scratch, MacroAssembler::stackPointerRegister);
+    }
+
+    jit.move(CCallHelpers::TrustedImmPtr(pointer), scratch);
+    jit.farJump(scratch, OperationPtrTag);
+
+    LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
+    return FINALIZE_THUNK(patchBuffer, NativeToJITGatePtrTag, "retag"_s, "retag thunk");
+}
+
 #endif // CPU(ARM64E)
 
 #if ENABLE(JIT_CAGE)
 #if ENABLE(WEBASSEMBLY)
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> wasmRestoreFrameGateThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
+    static NeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef = [] {
         CCallHelpers jit;
 
         JIT_COMMENT(jit, "wasmRestoreFrame gate: restore instance and memory");
@@ -735,22 +660,31 @@ MacroAssemblerCodeRef<NativeToJITGatePtrTag> wasmRestoreFrameGateThunk()
 #endif
 
         LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
-        codeRef.construct(FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "wasmRestoreFrame"_s, "wasmRestoreFrame thunk"));
-    });
+        return FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "wasmRestoreFrame"_s, "wasmRestoreFrame thunk");
+    }();
     return codeRef;
 }
 #endif // ENABLE(WEBASSEMBLY)
 
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> jitCagePtrThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
+    static NeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef = [] {
         CCallHelpers jit;
         JSC_JIT_CAGE_COMPILE_IMPL(jit);
         LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
-        codeRef.construct(FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "jitCagePtr"_s, "jitCagePtr thunk"));
-    });
+        return FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "jitCagePtr"_s, "jitCagePtr thunk");
+    }();
+    return codeRef;
+}
+
+MacroAssemblerCodeRef<NativeToJITGatePtrTag> jitCageProbeThunk()
+{
+    static NeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef = [] {
+        CCallHelpers jit;
+        JSC_JIT_CAGE_PROBE_IMPL(jit);
+        LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::LLIntThunk);
+        return FINALIZE_CODE(patchBuffer, NativeToJITGatePtrTag, "jitCageProbe"_s, "jitCageProbe thunk");
+    }();
     return codeRef;
 }
 
@@ -758,11 +692,7 @@ MacroAssemblerCodeRef<NativeToJITGatePtrTag> jitCagePtrThunk()
 
 MacroAssemblerCodeRef<JSEntryPtrTag> normalOSRExitTrampolineThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(normal_osr_exit_trampoline, "normal_osr_exit_trampoline thunk"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(normal_osr_exit_trampoline, "normal_osr_exit_trampoline thunk"));
     return codeRef;
 }
 
@@ -770,31 +700,19 @@ MacroAssemblerCodeRef<JSEntryPtrTag> normalOSRExitTrampolineThunk()
 
 MacroAssemblerCodeRef<JSEntryPtrTag> checkpointOSRExitTrampolineThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(checkpoint_osr_exit_trampoline, "checkpoint_osr_exit_trampoline thunk"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(checkpoint_osr_exit_trampoline, "checkpoint_osr_exit_trampoline thunk"));
     return codeRef;
 }
 
 MacroAssemblerCodeRef<JSEntryPtrTag> checkpointOSRExitFromInlinedCallTrampolineThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(checkpoint_osr_exit_from_inlined_call_trampoline, "checkpoint_osr_exit_from_inlined_call_trampoline thunk"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(checkpoint_osr_exit_from_inlined_call_trampoline, "checkpoint_osr_exit_from_inlined_call_trampoline thunk"));
     return codeRef;
 }
 
 MacroAssemblerCodeRef<JSEntryPtrTag> arraySortComparatorReturnTrampolineThunk()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(array_sort_comparator_return_trampoline, "array_sort_comparator_return_trampoline thunk"));
-    });
+    static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(array_sort_comparator_return_trampoline, "array_sort_comparator_return_trampoline thunk"));
     return codeRef;
 }
 
@@ -804,27 +722,15 @@ MacroAssemblerCodeRef<JSEntryPtrTag> returnLocationThunk(OpcodeID opcodeID, Opco
     case name##_return_location: { \
         switch (size) { \
         case OpcodeSize::Narrow: { \
-            static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef; \
-            static std::once_flag onceKey; \
-            std::call_once(onceKey, [&] { \
-                codeRef.construct(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(LLInt::getCodeFunctionPtr<OperationPtrTag>(name##_return_location),  #name "_return_location thunk")); \
-            }); \
+            static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(LLInt::getCodeFunctionPtr<OperationPtrTag>(name##_return_location),  #name "_return_location thunk")); \
             return codeRef; \
         } \
         case OpcodeSize::Wide16: { \
-            static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef; \
-            static std::once_flag onceKey; \
-            std::call_once(onceKey, [&] { \
-                codeRef.construct(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(LLInt::getWide16CodeFunctionPtr<OperationPtrTag>(name##_return_location),  #name "_return_location16 thunk")); \
-            }); \
+            static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(LLInt::getWide16CodeFunctionPtr<OperationPtrTag>(name##_return_location),  #name "_return_location16 thunk")); \
             return codeRef; \
         } \
         case OpcodeSize::Wide32: { \
-            static LazyNeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef; \
-            static std::once_flag onceKey; \
-            std::call_once(onceKey, [&] { \
-                codeRef.construct(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(LLInt::getWide32CodeFunctionPtr<OperationPtrTag>(name##_return_location), #name "_return_location32 thunk")); \
-            }); \
+            static NeverDestroyed<MacroAssemblerCodeRef<JSEntryPtrTag>> codeRef(generateThunkWithJumpToLLIntReturnPoint<JSEntryPtrTag>(LLInt::getWide32CodeFunctionPtr<OperationPtrTag>(name##_return_location), #name "_return_location32 thunk")); \
             return codeRef; \
         } \
         } \
@@ -851,16 +757,6 @@ namespace LLInt {
 
 #if ENABLE(WEBASSEMBLY)
 #if ENABLE(JIT)
-
-MacroAssemblerCodeRef<JITThunkPtrTag> inPlaceInterpreterEntryThunk()
-{
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JITThunkPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        codeRef.construct(generateThunkWithJumpToPrologue<JITThunkPtrTag>(ipint_entry, "function for IPInt entry"));
-    });
-    return codeRef;
-}
 
 #if CPU(ARM64E)
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> relocateJITReturnPCThunk(void* returnLocation)
@@ -904,17 +800,17 @@ MacroAssemblerCodeRef<NativeToJITGatePtrTag> getSentinelFrameReturnPCGateThunk(v
 }
 #endif // CPU(ARM64E)
 
+#define DEFINE_IPINT_THUNK_FOR_ENTRY(funcName, target) \
+    MacroAssemblerCodeRef<JITThunkPtrTag> funcName() \
+    { \
+        static NeverDestroyed<MacroAssemblerCodeRef<JITThunkPtrTag>> codeRef(generateThunkWithJumpToPrologue<JITThunkPtrTag>(target, #target)); \
+        return codeRef; \
+    }
+
 #define DEFINE_IPINT_THUNK_FOR_CATCH(funcName, target) \
     MacroAssemblerCodeRef<JITThunkPtrTag> funcName() \
     { \
-        static LazyNeverDestroyed<MacroAssemblerCodeRef<JITThunkPtrTag>> codeRef; \
-        static std::once_flag onceKey; \
-        std::call_once(onceKey, [&] { \
-            if (Options::useJIT()) \
-                codeRef.construct(generateThunkWithJumpTo<JITThunkPtrTag>(target, #target)); \
-            else \
-                codeRef.construct(getCodeRef<JITThunkPtrTag>(target)); \
-        }); \
+        static NeverDestroyed<MacroAssemblerCodeRef<JITThunkPtrTag>> codeRef(Options::useJIT() ? generateThunkWithJumpTo<JITThunkPtrTag>(target, #target) : getCodeRef<JITThunkPtrTag>(target)); \
         return codeRef; \
     }
 
@@ -923,16 +819,15 @@ MacroAssemblerCodeRef<NativeToJITGatePtrTag> getSentinelFrameReturnPCGateThunk(v
 #define DEFINE_IPINT_THUNK_FOR_CATCH(funcName, target) \
     MacroAssemblerCodeRef<JITThunkPtrTag> funcName() \
     { \
-        static LazyNeverDestroyed<MacroAssemblerCodeRef<JITThunkPtrTag>> codeRef; \
-        static std::once_flag onceKey; \
-        std::call_once(onceKey, [&] { \
-            codeRef.construct(getCodeRef<JITThunkPtrTag>(target)); \
-        }); \
+        static NeverDestroyed<MacroAssemblerCodeRef<JITThunkPtrTag>> codeRef(getCodeRef<JITThunkPtrTag>(target)); \
         return codeRef; \
     }
 
 #endif
 
+#if ENABLE(JIT)
+DEFINE_IPINT_THUNK_FOR_ENTRY(inPlaceInterpreterEntryThunk, ipint_entry)
+#endif
 DEFINE_IPINT_THUNK_FOR_CATCH(inPlaceInterpreterCatchEntryThunk, ipint_catch_entry)
 DEFINE_IPINT_THUNK_FOR_CATCH(inPlaceInterpreterCatchAllEntryThunk, ipint_catch_all_entry)
 DEFINE_IPINT_THUNK_FOR_CATCH(inPlaceInterpreterTableCatchEntryThunk, ipint_table_catch_entry)

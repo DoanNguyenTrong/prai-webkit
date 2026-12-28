@@ -25,9 +25,8 @@
 
 #pragma once
 
+#include "WebKitSharedExportMacros.h"
 #include <wtf/Platform.h>
-
-#if !PLATFORM(COCOA) || !__has_feature(modules) || (defined(WK_SUPPORTS_SWIFT_OBJCXX_INTEROP) && WK_SUPPORTS_SWIFT_OBJCXX_INTEROP)
 
 #include <WebCore/NotificationPayload.h>
 #include <optional>
@@ -50,15 +49,13 @@ struct WebPushMessage {
     std::optional<WebCore::NotificationPayload> notificationPayload;
 
 #if ENABLE(DECLARATIVE_WEB_PUSH)
-    WebCore::NotificationData notificationPayloadToCoreData() const;
+    WEBKIT_SHARED_EXPORT WebCore::NotificationData notificationPayloadToCoreData() const;
 #endif
 
 #if PLATFORM(COCOA)
-    static std::optional<WebPushMessage> fromDictionary(NSDictionary *);
-    RetainPtr<NSDictionary> toDictionary() const;
+    WEBKIT_SHARED_EXPORT static std::optional<WebPushMessage> fromDictionary(NSDictionary *);
+    WEBKIT_SHARED_EXPORT RetainPtr<NSDictionary> toDictionary() const;
 #endif
 };
 
 } // namespace WebKit
-
-#endif // !PLATFORM(COCOA) || !__has_feature(modules) || (defined(WK_SUPPORTS_SWIFT_OBJCXX_INTEROP) && WK_SUPPORTS_SWIFT_OBJCXX_INTEROP)

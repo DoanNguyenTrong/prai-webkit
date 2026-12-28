@@ -64,7 +64,7 @@
 #include <array>
 #include <wtf/GraphNodeWorklist.h>
 
-namespace JSC { namespace B3 {
+namespace JSC::B3 {
 
 inline constexpr unsigned numberOfB3Opcodes = static_cast<unsigned>(Oops) + 1;
 
@@ -110,8 +110,6 @@ ALWAYS_INLINE bool Value::mustExecute() const
     case SExt8: \
     case SExt16: \
     case Trunc: \
-    case TruncHigh: \
-    case Stitch: \
     case SExt8To64: \
     case SExt16To64: \
     case SExt32: \
@@ -187,8 +185,12 @@ ALWAYS_INLINE bool Value::mustExecute() const
     case Store16: \
     case Store: \
         return MACRO(MemoryValue); \
-    case MemoryCopy: \
-    case MemoryFill: \
+    case MemoryMove: \
+    case MemoryFill8: \
+    case MemoryFill16: \
+    case MemoryFill32: \
+    case MemoryFill64: \
+    case MemoryFill128: \
         return MACRO(BulkMemoryValue); \
     case Switch: \
         return MACRO(SwitchValue); \
@@ -331,7 +333,7 @@ ALWAYS_INLINE Value* Value::cloneImpl() const
 }
 
 template<typename BottomProvider>
-void Value::replaceWithBottom(const BottomProvider& bottomProvider)
+void Value::replaceWithBottom(NOESCAPE const BottomProvider& bottomProvider)
 {
     if (m_type == Void) {
         replaceWithNop();
@@ -420,16 +422,12 @@ inline bool Value::isInt(int64_t value) const
 
 inline bool Value::hasIntPtr() const
 {
-    if (is64Bit())
-        return hasInt64();
-    return hasInt32();
+    return hasInt64();
 }
 
 inline intptr_t Value::asIntPtr() const
 {
-    if (is64Bit())
-        return asInt64();
-    return asInt32();
+    return asInt64();
 }
 
 inline bool Value::isIntPtr(intptr_t value) const
@@ -530,7 +528,7 @@ inline T Value::asNumber() const
 }
 
 template<typename Functor>
-void Value::walk(const Functor& functor, PhiChildren* phiChildren)
+void Value::walk(NOESCAPE const Functor& functor, PhiChildren* phiChildren)
 {
     GraphNodeWorklist<Value*> worklist;
     worklist.push(this);
@@ -562,6 +560,6 @@ inline SIMDValue* Value::asSIMDValue()
     return as<SIMDValue>();
 }
 
-} } // namespace JSC::B3
+} // namespace JSC::B3
 
 #endif // ENABLE(B3_JIT)

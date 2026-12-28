@@ -29,8 +29,10 @@
 #include "Node.h"
 #include "ReferrerPolicy.h"
 #include <algorithm>
+#include <wtf/Borrow.h>
 #include <wtf/HashSet.h>
 #include <wtf/JSONValues.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/URL.h>
 #include <wtf/URLHash.h>
 #include <wtf/Vector.h>
@@ -64,7 +66,7 @@ static std::optional<Vector<String>> parseStringOrStringList(JSON::Object& objec
     if (value->type() == JSON::Value::Type::String) {
         String stringValue = value->asString();
         if (!stringValue.isNull()) {
-            result.append(stringValue);
+            result.append(WTF::move(stringValue));
             return result;
         }
     }
@@ -75,7 +77,7 @@ static std::optional<Vector<String>> parseStringOrStringList(JSON::Object& objec
                 String element = item->asString();
                 if (element.isNull())
                     return std::nullopt;
-                result.append(element);
+                result.append(WTF::move(element));
             } else
                 return std::nullopt;
         }
@@ -94,7 +96,7 @@ static std::optional<SpeculationRules::DocumentPredicate> parseDocumentPredicate
     if (andValue && andValue->type() == JSON::Value::Type::Array) {
         if (auto array = andValue->asArray()) {
             SpeculationRules::Conjunction conjunction;
-            for (auto& item : *array) {
+            for (Ref item : *array) {
                 auto clauseObject = item->asObject();
                 if (!clauseObject)
                     return std::nullopt;
@@ -111,7 +113,7 @@ static std::optional<SpeculationRules::DocumentPredicate> parseDocumentPredicate
     if (orValue && orValue->type() == JSON::Value::Type::Array) {
         if (auto array = orValue->asArray()) {
             SpeculationRules::Disjunction disjunction;
-            for (auto& item : *array) {
+            for (Ref item : *array) {
                 auto clauseObject = item->asObject();
                 if (!clauseObject)
                     return std::nullopt;
@@ -170,13 +172,13 @@ static std::optional<SpeculationRules::DocumentPredicate> parseDocumentPredicate
 // https://html.spec.whatwg.org/C#parse-a-speculation-rule
 static std::optional<SpeculationRules::Rule> parseSingleRule(const JSON::Object& input, const String& rulesetLevelTag, const URL& rulesetBaseURL, const URL& documentBaseURL)
 {
-    const HashSet<String> allowedKeys = {
+    static NeverDestroyed<HashSet<String>> allowedKeys = std::initializer_list<String> {
         "source"_s, "urls"_s, "where"_s, "requires"_s, "target_hint"_s,
         "referrer_policy"_s, "relative_to"_s, "eagerness"_s,
         "expects_no_vary_search"_s, "tag"_s
     };
     for (const auto& key : input.keys()) {
-        if (!allowedKeys.contains(key))
+        if (!allowedKeys->contains(key.get()))
             return std::nullopt;
     }
 
@@ -223,7 +225,7 @@ static std::optional<SpeculationRules::Rule> parseSingleRule(const JSON::Object&
             if (urlValue->type() != JSON::Value::Type::String)
                 return std::nullopt;
             String urlString = urlValue->asString();
-            URL parsedURL(currentBaseURL, urlString);
+            URL parsedURL(currentBaseURL, urlString.impl());
             if (parsedURL.isValid() && (parsedURL.protocolIs("http"_s) || parsedURL.protocolIs("https"_s)))
                 rule.urls.append(parsedURL);
         }
@@ -258,7 +260,7 @@ static std::optional<SpeculationRules::Rule> parseSingleRule(const JSON::Object&
                 String requirement = reqValue->asString();
                 if (requirement != "anonymous-client-ip-when-cross-origin"_s)
                     return std::nullopt;
-                rule.requirements.append(requirement);
+                rule.requirements.append(WTF::move(requirement));
             }
         }
     }
@@ -310,7 +312,7 @@ static std::optional<SpeculationRules::Rule> parseSingleRule(const JSON::Object&
         String processedRuleTag = ruleTagBuilder.toString();
         // 18.2 Append input["tag"] to tags if it's different from ruleset tag.
         if (processedRuleTag != rulesetLevelTag)
-            rule.tags.append(processedRuleTag);
+            rule.tags.append(WTF::move(processedRuleTag));
     }
 
     // 19. If tags is empty, then append null to tags.
@@ -332,7 +334,7 @@ static std::optional<Vector<SpeculationRules::Rule>> parseRules(const JSON::Obje
         return Vector<SpeculationRules::Rule> { };
 
     Vector<SpeculationRules::Rule> rules;
-    for (auto& item : *array) {
+    for (Ref item : *array) {
         // 8.1.1 If parsed[type] is a list, then for each rule of parsed[type]:
         auto ruleObject = item->asObject();
         if (!ruleObject)
@@ -401,8 +403,8 @@ Vector<URL> SpeculationRules::unregisterSpeculationRules(Node& sourceNode)
     Vector<URL> removedURLs;
     auto it = m_prefetchRulesByNode.find(sourceNode);
     if (it != m_prefetchRulesByNode.end()) {
-        for (const auto& rule : it->value) {
-            for (const auto& url : rule.urls)
+        for (const auto& rule : borrow(it->value)) {
+            for (const auto& url : borrow(rule.urls))
                 removedURLs.append(url);
         }
         m_prefetchRulesByNode.remove(it);

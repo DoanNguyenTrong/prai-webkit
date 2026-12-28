@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "WebKitSharedExportMacros.h"
 #include <WebCore/SharedMemory.h>
 #include <cstddef>
 #include <span>
@@ -74,7 +75,7 @@ class Encoder;
 class StreamConnectionBuffer {
     WTF_MAKE_NONCOPYABLE(StreamConnectionBuffer);
 public:
-    ~StreamConnectionBuffer();
+    WEBKIT_SHARED_EXPORT ~StreamConnectionBuffer();
 
     using Handle = WebCore::SharedMemory::Handle;
     Handle createHandle();
@@ -118,13 +119,13 @@ public:
 
     static constexpr size_t maximumSize() { return std::min(static_cast<size_t>(ClientOffset::serverIsSleepingTag), static_cast<size_t>(ServerOffset::clientIsWaitingTag)) - 1; }
 
-    std::span<uint8_t> NODELETE headerForTesting();
+    NODELETE std::span<uint8_t> headerForTesting() LIFETIME_BOUND;
     std::span<uint8_t> dataForTesting() LIFETIME_BOUND { return mutableSpan(); }
 
     static constexpr bool sharedMemorySizeIsValid(size_t size) { return headerSize() < size && size <= headerSize() + maximumSize(); }
 
 protected:
-    StreamConnectionBuffer(Ref<WebCore::SharedMemory>&&);
+    WEBKIT_SHARED_EXPORT StreamConnectionBuffer(Ref<WebCore::SharedMemory>&&);
     StreamConnectionBuffer(StreamConnectionBuffer&&) = default;
     StreamConnectionBuffer& operator=(StreamConnectionBuffer&&) = default;
 

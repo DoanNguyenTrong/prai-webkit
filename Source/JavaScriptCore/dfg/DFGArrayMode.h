@@ -107,13 +107,19 @@ enum Conversion : uint8_t {
 };
 } // namespace Array
 
-IndexingType NODELETE toIndexingShape(Array::Type);
+NODELETE IndexingType toIndexingShape(Array::Type);
 
-TypedArrayType NODELETE toTypedArrayType(Array::Type);
-Array::Type NODELETE toArrayType(TypedArrayType);
-Array::Type NODELETE refineTypedArrayType(Array::Type, TypedArrayType);
+NODELETE TypedArrayType toTypedArrayType(Array::Type);
+NODELETE Array::Type toArrayType(TypedArrayType);
+NODELETE Array::Type refineTypedArrayType(Array::Type, TypedArrayType);
 
-bool NODELETE permitsBoundsCheckLowering(Array::Type);
+NODELETE bool permitsBoundsCheckLowering(Array::Type);
+
+// Only arrays with ArrayStorage can have a non-writable length.
+inline bool arrayModeImpliesWritableLength(Array::Type type)
+{
+    return type == Array::Int32 || type == Array::Double || type == Array::Contiguous;
+}
 
 class ArrayMode {
 public:
@@ -209,7 +215,7 @@ public:
         return ArrayMode(word);
     }
     
-    static ArrayMode fromObserved(const ConcurrentJSLocker&, ArrayProfile*, Array::Action, bool makeSafe);
+    static ArrayMode fromObserved(ArrayProfile, Array::Action, bool makeSafe);
 
     ArrayMode withType(Array::Type type) const
     {
@@ -246,31 +252,31 @@ public:
         return ArrayMode(type(), arrayClass, speculation(), conversion(), action(), mayBeLargeTypedArray(), mayBeResizableOrGrowableSharedTypedArray());
     }
 
-    static Array::Speculation speculationFromProfile(const ConcurrentJSLocker& locker, ArrayProfile* profile, bool makeSafe)
+    static Array::Speculation speculationFromProfile(ArrayProfile profile, bool makeSafe)
     {
         if (makeSafe)
             return Array::OutOfBounds;
-        else if (profile->mayStoreToHole(locker))
+        else if (profile.mayStoreToHole())
             return Array::ToHole;
         else
             return Array::InBounds;
     }
 
-    ArrayMode withSpeculationFromProfile(const ConcurrentJSLocker& locker, ArrayProfile* profile, bool makeSafe) const
+    ArrayMode withSpeculationFromProfile(ArrayProfile profile, bool makeSafe) const
     {
-        return withSpeculation(speculationFromProfile(locker, profile, makeSafe));
+        return withSpeculation(speculationFromProfile(profile, makeSafe));
     }
 
-    ArrayMode withProfile(const ConcurrentJSLocker& locker, ArrayProfile* profile, bool makeSafe) const
+    ArrayMode withProfile(ArrayProfile profile, bool makeSafe) const
     {
         Array::Class myArrayClass;
         if (isJSArray()) {
-            if (profile->usesOriginalArrayStructures(locker) && benefitsFromOriginalArray()) {
+            if (profile.usesOriginalArrayStructures() && benefitsFromOriginalArray()) {
                 switch (type()) {
                 case Array::Int32:
                 case Array::Double:
                 case Array::Contiguous: {
-                    ArrayModes arrayModes = profile->observedArrayModes(locker);
+                    ArrayModes arrayModes = profile.observedArrayModes();
                     if (hasSeenCopyOnWriteArray(arrayModes) && !hasSeenWritableArray(arrayModes))
                         myArrayClass = Array::OriginalCopyOnWriteArray;
                     else if (!hasSeenCopyOnWriteArray(arrayModes) && hasSeenWritableArray(arrayModes))
@@ -293,11 +299,9 @@ public:
         } else
             myArrayClass = arrayClass();
 
-        Array::Speculation speculation = speculationFromProfile(locker, profile, makeSafe);
+        Array::Speculation speculation = speculationFromProfile(profile, makeSafe);
 
-        bool mayBeLargeTypedArray = profile->mayBeLargeTypedArray(locker);
-        bool mayBeResizableOrGrowableSharedTypedArray = profile->mayBeResizableOrGrowableSharedTypedArray(locker);
-        return withArrayClassAndSpeculation(myArrayClass, speculation, mayBeLargeTypedArray, mayBeResizableOrGrowableSharedTypedArray);
+        return withArrayClassAndSpeculation(myArrayClass, speculation, profile.mayBeLargeTypedArray(), profile.mayBeResizableOrGrowableSharedTypedArray());
     }
     
     static constexpr SpeculatedType unusedIndexSpeculatedType = SpecInt32Only;
@@ -507,10 +511,7 @@ public:
         return conversion() != Array::AsIs;
     }
 
-    bool structureWouldPassArrayModeFiltering(Structure* structure)
-    {
-        return arrayModesAlreadyChecked(arrayModesFromStructure(structure), arrayModesThatPassFiltering());
-    }
+    bool structureWouldPassArrayModeFiltering(Structure*) const;
     
     ArrayModes arrayModesThatPassFiltering() const
     {
@@ -602,6 +603,8 @@ public:
     }
     
 private:
+    static ArrayMode fromObservedArrayModes(ArrayProfile, Array::Action, bool makeSafe);
+
     explicit ArrayMode(unsigned word)
     {
         u.asWord = word;

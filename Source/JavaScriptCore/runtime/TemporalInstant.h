@@ -59,7 +59,7 @@ public:
 
     ISO8601::ExactTime exactTime() const { return m_exactTime; }
 
-    String toString(PrecisionData precision = { { Precision::Auto, 0 }, TemporalUnit::Nanosecond, 1 }) const
+    RefPtr<StringImpl> toString(PrecisionData precision = { { Precision::Auto, 0 }, TemporalUnit::Nanosecond, 1 }) const
     {
         return TemporalCore::instantToString(exactTime(), std::nullopt, precision);
     }
@@ -71,5 +71,7 @@ private:
 };
 
 JS_EXPORT_PRIVATE std::optional<ISO8601::ExactTime> bigIntValueToExactTime(JSGlobalObject*, JSValue bigIntValue, ASCIILiteral typeName);
+
+TemporalInstant* createTemporalInstant(JSGlobalObject*, ISO8601::ExactTime, TemporalNewTarget);
 
 } // namespace JSC

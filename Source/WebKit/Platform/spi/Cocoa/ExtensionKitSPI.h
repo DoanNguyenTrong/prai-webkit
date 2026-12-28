@@ -32,24 +32,30 @@ DECLARE_SYSTEM_HEADER
 #import <BrowserEngineKit/BrowserEngineKit.h>
 
 #import <Foundation/Foundation.h>
+#if PLATFORM(IOS_FAMILY)
 #import <UIKit/UIKit.h>
+#endif
 
 NS_ASSUME_NONNULL_BEGIN
 
 @interface BEWebContentProcess (ExtensionProcess)
 +(void)webContentProcessWithBundleID:(NSString *_Nullable)bundleID interruptionHandler:(void(^)(void) _Nullable)interruptionHandler completion:(void(^)(BEWebContentProcess *_Nullable process, NSError *_Nullable error))completion;
+-(void)invalidateWithReason:(NSString *)reason;
 @end
 
 @interface BENetworkingProcess (ExtensionProcess)
 +(void)networkProcessWithBundleID:(NSString *_Nullable)bundleID interruptionHandler:(void(^)(void) _Nullable)interruptionHandler completion:(void(^)(BENetworkingProcess *_Nullable process, NSError *_Nullable error))completion;
+-(void)invalidateWithReason:(NSString *)reason;
 @end
 
 @interface BERenderingProcess (ExtensionProcess)
 +(void)renderingProcessWithBundleID:(NSString *_Nullable)bundleID interruptionHandler:(void(^)(void) _Nullable)interruptionHandler completion:(void(^)(BERenderingProcess  *_Nullable process, NSError *_Nullable error))completion;
+-(void)invalidateWithReason:(NSString *)reason;
 @end
 
 NS_ASSUME_NONNULL_END
 
+#if USE(EXTENSIONKIT_LAYER_HOSTING)
 #if __has_include(<BrowserEngineKit/BELayerHierarchy_Private.h>)
 #import <BrowserEngineKit/BELayerHierarchy_Private.h>
 #else
@@ -66,6 +72,7 @@ NS_ASSUME_NONNULL_BEGIN
 NS_ASSUME_NONNULL_END
 
 #endif
+#endif // USE(EXTENSIONKIT_LAYER_HOSTING)
 
 #if __has_include(<ServiceExtensions/ServiceExtensions_Private.h>)
 #import <ServiceExtensions/ServiceExtensions_Private.h>

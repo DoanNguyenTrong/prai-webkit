@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022-2025 Apple Inc. All rights reserved.
+ * Copyright (C) 2022-2026 Apple Inc. All rights reserved.
  * Copyright (C) 2025 Igalia, S.L. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -41,6 +41,7 @@
 #include <JavaScriptCore/APICast.h>
 #include <JavaScriptCore/ScriptCallStack.h>
 #include <JavaScriptCore/ScriptCallStackFactory.h>
+#include <WebCore/DocumentPage.h>
 #include <WebCore/LocalFrameInlines.h>
 
 namespace WebKit {
@@ -49,7 +50,7 @@ std::pair<String, unsigned> WebExtensionAPITest::scriptLocation(JSContextRef con
 {
     auto callStack = Inspector::createScriptCallStack(toJS(context));
     if (const Inspector::ScriptCallFrame* frame = callStack->firstNonNativeCallFrame()) {
-        auto sourceURL = frame->sourceURL();
+        String sourceURL = frame->sourceURL();
         if (sourceURL.isEmpty())
             sourceURL = "global code"_s;
         return { sourceURL, frame->lineNumber() };
@@ -71,8 +72,7 @@ JSValueRef WebExtensionAPITest::invokeMethod(JSContextRef context, JSValueRef va
     if (!thisObject || (exception && *exception))
         return JSValueMakeUndefined(context);
 
-    // This is a safer cpp false positive (rdar://163760990).
-    SUPPRESS_UNCOUNTED_ARG JSValueRef function = JSObjectGetProperty(context, thisObject, toJSString(method).get(), exception);
+    JSValueRef function = JSObjectGetProperty(context, thisObject, toJSString(method).get(), exception);
     if (!function || (exception && *exception))
         return JSValueMakeUndefined(context);
 
@@ -128,26 +128,26 @@ void WebExtensionAPITest::sendMessage(JSContextRef context, const String& messag
     WebProcess::singleton().send(Messages::WebExtensionController::TestSentMessage(message, toSortedJSONString(context, argument), location.first, location.second), webExtensionControllerProxy->identifier());
 }
 
-WebExtensionAPIEvent& WebExtensionAPITest::onMessage()
+WebExtensionAPIEvent& WebExtensionAPITest::onMessage() LIFETIME_BOUND
 {
     if (!m_onMessage)
-        m_onMessage = WebExtensionAPIEvent::create(*this, WebExtensionEventListenerType::TestOnMessage);
+        lazyInitialize(m_onMessage, WebExtensionAPIEvent::create(*this, WebExtensionEventListenerType::TestOnMessage));
 
     return *m_onMessage;
 }
 
-WebExtensionAPIEvent& WebExtensionAPITest::onTestStarted()
+WebExtensionAPIEvent& WebExtensionAPITest::onTestStarted() LIFETIME_BOUND
 {
     if (!m_onTestStarted)
-        m_onTestStarted = WebExtensionAPIEvent::create(*this, WebExtensionEventListenerType::TestOnTestStarted);
+        lazyInitialize(m_onTestStarted, WebExtensionAPIEvent::create(*this, WebExtensionEventListenerType::TestOnTestStarted));
 
     return *m_onTestStarted;
 }
 
-WebExtensionAPIEvent& WebExtensionAPITest::onTestFinished()
+WebExtensionAPIEvent& WebExtensionAPITest::onTestFinished() LIFETIME_BOUND
 {
     if (!m_onTestFinished)
-        m_onTestFinished = WebExtensionAPIEvent::create(*this, WebExtensionEventListenerType::TestOnTestFinished);
+        lazyInitialize(m_onTestFinished, WebExtensionAPIEvent::create(*this, WebExtensionEventListenerType::TestOnTestFinished));
 
     return *m_onTestFinished;
 }
@@ -155,7 +155,7 @@ WebExtensionAPIEvent& WebExtensionAPITest::onTestFinished()
 JSValueRef WebExtensionAPITest::runWithUserGesture(WebFrame& frame, JSContextRef context, JSValueRef function)
 {
     RefPtr coreFrame = frame.coreLocalFrame();
-    WebCore::UserGestureIndicator gestureIndicator(WebCore::IsProcessingUserGesture::Yes, coreFrame ? coreFrame->document() : nullptr);
+    WebCore::UserGestureIndicator gestureIndicator(WebCore::IsProcessingUserGesture::Yes, protect(coreFrame ? coreFrame->document() : nullptr));
 
     return callObjectWithArguments<0>(function, context, { });
 }
@@ -163,6 +163,11 @@ JSValueRef WebExtensionAPITest::runWithUserGesture(WebFrame& frame, JSContextRef
 bool WebExtensionAPITest::isProcessingUserGesture()
 {
     return WebCore::UserGestureIndicator::processingUserGesture();
+}
+
+bool WebExtensionAPITest::isUserGestureActive()
+{
+    return isProcessingUserGesture();
 }
 
 String WebExtensionAPITest::debugString(JSContextRef contextRef, JSValueRef valueRef)
@@ -217,6 +222,8 @@ void WebExtensionAPITest::assertTrue(JSContextRef context, bool actualValue, con
     recordAssertionIfNeeded(actualValue, message, location, outExceptionString);
 
     WebProcess::singleton().send(Messages::WebExtensionController::TestResult(actualValue, message, location.first, location.second), webExtensionControllerProxy->identifier());
+
+    failRunOutsideTestIfNeeded(webExtensionControllerProxy->identifier(), actualValue, message, location);
 }
 
 void WebExtensionAPITest::assertFalse(JSContextRef context, bool actualValue, const String& message, String& outExceptionString)
@@ -247,12 +254,14 @@ void WebExtensionAPITest::assertDeepEq(JSContextRef context, JSValueRef actualVa
     recordAssertionIfNeeded(deepEqual, message, location, outExceptionString);
 
     WebProcess::singleton().send(Messages::WebExtensionController::TestEqual(deepEqual, expectedJSONValue, actualJSONValue, message, location.first, location.second), webExtensionControllerProxy->identifier());
+
+    failRunOutsideTestIfNeeded(webExtensionControllerProxy->identifier(), deepEqual, message, location);
 }
 
 String WebExtensionAPITest::combineMessages(const String& messageOne, const String& messageTwo)
 {
     if (!messageOne.isEmpty() && !messageTwo.isEmpty()) {
-        Vector<String> stringList = { messageOne, messageTwo };
+        const Vector<String> stringList = { messageOne, messageTwo };
         return makeStringByJoining(stringList, "\n"_s);
     }
 
@@ -276,6 +285,8 @@ void WebExtensionAPITest::assertEquals(JSContextRef context, bool result, const 
     recordAssertionIfNeeded(result, message, location, outExceptionString);
 
     WebProcess::singleton().send(Messages::WebExtensionController::TestEqual(result, expectedString, actualString, message, location.first, location.second), webExtensionControllerProxy->identifier());
+
+    failRunOutsideTestIfNeeded(webExtensionControllerProxy->identifier(), result, message, location);
 }
 
 void WebExtensionAPITest::assertEq(JSContextRef context, JSValueRef actualValue, JSValueRef expectedValue, const String& message, String& outExceptionString)
@@ -304,9 +315,8 @@ void WebExtensionAPITest::assertThrows(JSContextRef context, JSValueRef function
     if (JSValueIsObject(context, exceptionValue)) {
         JSObjectRef object = JSValueToObject(context, exceptionValue, nullptr);
 
-        // This is a safer cpp false positive (rdar://163760990).
-        SUPPRESS_UNCOUNTED_ARG if (JSObjectHasProperty(context, object, toJSString("message"_s).get()))
-            SUPPRESS_UNCOUNTED_ARG exceptionMessageValue = JSObjectGetProperty(context, object, toJSString("message"_s).get(), 0);
+        if (JSObjectHasProperty(context, object, toJSString("message"_s).get()))
+            exceptionMessageValue = JSObjectGetProperty(context, object, toJSString("message"_s).get(), 0);
     }
 
     // Clear the exception since it was caught.
@@ -326,7 +336,7 @@ void WebExtensionAPITest::assertThrows(JSContextRef context, JSValueRef function
     assertEquals(context, JSValueIsEqual(context, expectedError, exceptionMessageValue, nullptr), debugString(context, expectedError), debugString(context, exceptionMessageValue), combineMessages(message, "Function threw an exception that didn't equal"_s), outExceptionString);
 }
 
-JSValueRef WebExtensionAPITest::assertSafe(JSContextRef context, JSValueRef function, const String& message)
+JSValueRef WebExtensionAPITest::assertSafe(JSContextRef context, JSValueRef function, const String& message, String& outExceptionString)
 {
     JSValueRef exceptionValue = nullptr;
     JSValueRef result = callObjectWithArguments<0>(function, context, { }, &exceptionValue, false);
@@ -340,23 +350,22 @@ JSValueRef WebExtensionAPITest::assertSafe(JSContextRef context, JSValueRef func
     if (JSValueIsObject(context, exceptionValue)) {
         JSObjectRef object = JSValueToObject(context, exceptionValue, nullptr);
 
-        // This is a safer cpp false positive (rdar://163760990).
-        SUPPRESS_UNCOUNTED_ARG if (JSObjectHasProperty(context, object, toJSString("message"_s).get()))
-            SUPPRESS_UNCOUNTED_ARG exceptionMessageValue = JSObjectGetProperty(context, object, toJSString("message"_s).get(), 0);
+        if (JSObjectHasProperty(context, object, toJSString("message"_s).get()))
+            exceptionMessageValue = JSObjectGetProperty(context, object, toJSString("message"_s).get(), 0);
     }
 
     // Clear the exception since it was caught.
     exceptionValue = nullptr;
 
-    fail(context, combineMessages(message, makeString("Function threw an exception: "_s, debugString(context, exceptionMessageValue))));
+    assertTrue(context, false, combineMessages(message, makeString("Function threw an exception: "_s, debugString(context, exceptionMessageValue))), outExceptionString);
 
     return JSValueMakeUndefined(context);
 }
 
-JSValueRef WebExtensionAPITest::assertSafeResolve(JSContextRef context, JSValueRef function, const String& message)
+JSValueRef WebExtensionAPITest::assertSafeResolve(JSContextRef context, JSValueRef function, const String& message, String& outExceptionString)
 {
-    JSValueRef result = assertSafe(context, function, message);
-    if (!isThenable(context, function))
+    JSValueRef result = assertSafe(context, function, message, outExceptionString);
+    if (!isThenable(context, result))
         return result;
 
     return assertResolves(context, result, message);
@@ -374,8 +383,51 @@ JSValueRef WebExtensionAPITest::runTests(JSContextRef context, Vector<Protected<
     for (Protected<JSValueRef> testFunction : testFunctions)
         invokeMethod<1>(context, testResultPromises, "push"_s, { addTest(context, testFunction.get(), "test.runTests()"_s) });
 
-    // This is a safer cpp false positive (rdar://163760990).
-    SUPPRESS_UNCOUNTED_ARG return invokeMethod<1>(context, JSObjectGetProperty(context, JSContextGetGlobalObject(context), toJSString("Promise"_s).get(), nullptr), "all"_s, { testResultPromises });
+    return invokeMethod<1>(context, JSObjectGetProperty(context, JSContextGetGlobalObject(context), toJSString("Promise"_s).get(), nullptr), "all"_s, { testResultPromises });
+}
+
+std::optional<unsigned> WebExtensionAPITest::beginAsyncAssertion()
+{
+    if (!m_testInProgress)
+        return std::nullopt;
+
+    ++m_pendingAsyncAssertions;
+
+    return m_testGeneration;
+}
+
+void WebExtensionAPITest::settleAsyncAssertion(std::optional<unsigned> generation, NOESCAPE const Function<void()>& recordAssertions)
+{
+    if (!generation) {
+        recordAssertions();
+        return;
+    }
+
+    if (m_testInProgress && *generation == m_testGeneration) {
+        --m_pendingAsyncAssertions;
+        recordAssertions();
+        return;
+    }
+
+    // The test that started this assertion already finished and was reported, so its result must not fail the current test.
+    bool hitAssertion = std::exchange(m_hitAssertion, false);
+    auto assertionMessage = std::exchange(m_assertionMessage, String { });
+
+    recordAssertions();
+
+    m_hitAssertion = hitAssertion;
+    m_assertionMessage = WTF::move(assertionMessage);
+}
+
+void WebExtensionAPITest::failRunOutsideTestIfNeeded(WebExtensionControllerIdentifier identifier, bool result, const String& message, std::pair<String, unsigned> location)
+{
+    if (result || m_runningTest || m_notifiedFailure)
+        return;
+
+    // No queued test is running to fail, so finish the run like notifyFail() instead of waiting for a timeout.
+    m_notifiedFailure = true;
+
+    WebProcess::singleton().send(Messages::WebExtensionController::TestFinished(nullString(), false, message, location.first, location.second), identifier);
 }
 
 void WebExtensionAPITest::recordAssertionIfNeeded(bool result, const String& message, std::pair<String, unsigned> location, String& outExceptionString)
@@ -386,7 +438,7 @@ void WebExtensionAPITest::recordAssertionIfNeeded(bool result, const String& mes
     m_hitAssertion = true;
     m_assertionMessage = message;
 
-    Vector<String> locationVector = { location.first, String::number(location.second) };
+    const Vector<String> locationVector = { location.first, String::number(location.second) };
     auto locationString = makeStringByJoining(locationVector, ":"_s);
     outExceptionString = message.isNull()
         ? makeString("Assertion Failed: "_s, locationString)
@@ -397,14 +449,14 @@ void WebExtensionContextProxy::dispatchTestMessageEvent(const String& message, c
 {
     if (contentWorldType == WebExtensionContentWorldType::WebPage) {
         enumerateFramesAndWebPageNamespaceObjects([&](auto&, auto& namespaceObject) {
-            namespaceObject.test().onMessage().invokeListenersWithJSONArgument(message, argumentJSON);
+            protect(protect(namespaceObject.test())->onMessage())->invokeListenersWithJSONArgument(message, argumentJSON);
         });
 
         return;
     }
 
     enumerateFramesAndNamespaceObjects([&](auto&, auto& namespaceObject) {
-        namespaceObject.test().onMessage().invokeListenersWithJSONArgument(message, argumentJSON);
+        protect(protect(namespaceObject.test())->onMessage())->invokeListenersWithJSONArgument(message, argumentJSON);
     }, toDOMWrapperWorld(contentWorldType));
 }
 
@@ -412,14 +464,14 @@ void WebExtensionContextProxy::dispatchTestStartedEvent(const String& argumentJS
 {
     if (contentWorldType == WebExtensionContentWorldType::WebPage) {
         enumerateFramesAndWebPageNamespaceObjects([&](auto&, auto& namespaceObject) {
-            namespaceObject.test().onTestStarted().invokeListenersWithJSONArgument(argumentJSON);
+            protect(protect(namespaceObject.test())->onTestStarted())->invokeListenersWithJSONArgument(argumentJSON);
         });
 
         return;
     }
 
     enumerateFramesAndNamespaceObjects([&](auto&, auto& namespaceObject) {
-        namespaceObject.test().onTestStarted().invokeListenersWithJSONArgument(argumentJSON);
+        protect(protect(namespaceObject.test())->onTestStarted())->invokeListenersWithJSONArgument(argumentJSON);
     }, toDOMWrapperWorld(contentWorldType));
 }
 
@@ -427,14 +479,14 @@ void WebExtensionContextProxy::dispatchTestFinishedEvent(const String& argumentJ
 {
     if (contentWorldType == WebExtensionContentWorldType::WebPage) {
         enumerateFramesAndWebPageNamespaceObjects([&](auto&, auto& namespaceObject) {
-            namespaceObject.test().onTestFinished().invokeListenersWithJSONArgument(argumentJSON);
+            protect(protect(namespaceObject.test())->onTestFinished())->invokeListenersWithJSONArgument(argumentJSON);
         });
 
         return;
     }
 
     enumerateFramesAndNamespaceObjects([&](auto&, auto& namespaceObject) {
-        namespaceObject.test().onTestFinished().invokeListenersWithJSONArgument(argumentJSON);
+        protect(protect(namespaceObject.test())->onTestFinished())->invokeListenersWithJSONArgument(argumentJSON);
     }, toDOMWrapperWorld(contentWorldType));
 }
 

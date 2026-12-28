@@ -38,11 +38,11 @@ const ClassInfo SetConstructor::s_info = { "Function"_s, &Base::s_info, nullptr,
 
 void SetConstructor::finishCreation(VM& vm, SetPrototype* setPrototype)
 {
-    Base::finishCreation(vm, 0, vm.propertyNames->Set.string(), PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, setPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    Base::finishCreation(vm, 0, Identifiers::SetAtom().string(), PropertyAdditionMode::WithoutStructureTransition);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), setPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     JSGlobalObject* globalObject = setPrototype->realm();
     GetterSetter* speciesGetterSetter = GetterSetter::create(vm, globalObject, JSFunction::create(vm, globalObject, 0, "get [Symbol.species]"_s, globalFuncSpeciesGetter, ImplementationVisibility::Public, SpeciesGetterIntrinsic), nullptr);
-    putDirectNonIndexAccessorWithoutTransition(vm, vm.propertyNames->speciesSymbol, speciesGetterSetter, PropertyAttribute::Accessor | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+    putDirectNonIndexAccessorWithoutTransition(vm, Identifiers::speciesSymbol(), speciesGetterSetter, PropertyAttribute::Accessor | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
 }
 
 static JSC_DECLARE_HOST_FUNCTION(callSet);
@@ -84,7 +84,7 @@ JSC_DEFINE_HOST_FUNCTION(constructSet, (JSGlobalObject* globalObject, CallFrame*
     JSValue adderFunction;
     CallData adderFunctionCallData;
     if (!canPerformFastAdd) {
-        adderFunction = set->JSObject::get(globalObject, vm.propertyNames->add);
+        adderFunction = set->JSObject::get(globalObject, Identifiers::addAtom());
         RETURN_IF_EXCEPTION(scope, { });
 
         adderFunctionCallData = JSC::getCallDataInline(adderFunction);
@@ -99,10 +99,10 @@ JSC_DEFINE_HOST_FUNCTION(constructSet, (JSGlobalObject* globalObject, CallFrame*
             return;
         }
 
-        MarkedArgumentBuffer arguments;
-        arguments.append(nextValue);
-        ASSERT(!arguments.hasOverflowed());
-        call(globalObject, adderFunction, adderFunctionCallData, set, arguments);
+        auto arguments = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(nextValue),
+        });
+        call(globalObject, adderFunction, adderFunctionCallData, set, ArgList { arguments.data(), arguments.size() });
     });
 
     return JSValue::encode(set);

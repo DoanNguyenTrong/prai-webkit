@@ -38,7 +38,6 @@
 #include "ElementRareData.h"
 #include "Event.h"
 #include "EventHandler.h"
-#include "EventLoop.h"
 #include "EventNames.h"
 #include "FrameDestructionObserverInlines.h"
 #include "HTMLAttachmentElement.h"
@@ -52,25 +51,25 @@
 #include "RenderImage.h"
 #include "Settings.h"
 #include "ShadowRoot.h"
+#include "TaskSource.h"
 #include "TreeScopeInlines.h"
 #include "UserAgentParts.h"
 #include "UserAgentStyleSheets.h"
 #include <wtf/text/AtomString.h>
 
-namespace WebCore {
-namespace ImageControlsMac {
+namespace WebCore::ImageControlsMac {
 
 #if ENABLE(SERVICE_CONTROLS)
 
 static const AtomString& imageControlsElementIdentifier()
 {
-    static MainThreadNeverDestroyed<const AtomString> identifier("image-controls"_s);
+    static NeverDestroyed<const AtomString> identifier("image-controls"_s);
     return identifier;
 }
 
 static const AtomString& imageControlsButtonIdentifier()
 {
-    static MainThreadNeverDestroyed<const AtomString> identifier("image-controls-button"_s);
+    static NeverDestroyed<const AtomString> identifier("image-controls-button"_s);
     return identifier;
 }
 
@@ -129,17 +128,6 @@ void createImageControls(HTMLElement& element)
         renderImage->setHasShadowControls(true);
 }
 
-static Image* imageFromImageElementNode(Node& node)
-{
-    CheckedPtr renderer = dynamicDowncast<RenderImage>(node.renderer());
-    if (!renderer)
-        return nullptr;
-    RefPtr image = renderer->cachedImage();
-    if (!image || image->errorOccurred())
-        return nullptr;
-    return image->imageForRenderer(renderer.get());
-}
-
 bool handleEvent(HTMLElement& element, Event& event)
 {
     if (!isAnyClick(event))
@@ -170,15 +158,16 @@ bool handleEvent(HTMLElement& element, Event& event)
         if (!view)
             return false;
 
-        auto point = view->contentsToWindow(renderer->absoluteBoundingBoxRect()).minXMaxYCorner();
+        auto point = view->contentsToMainFrameView(renderer->absoluteBoundingBoxRect()).minXMaxYCorner();
 
-        if (RefPtr shadowHost = dynamicDowncast<HTMLImageElement>(target->shadowHost())) {
-            RefPtr image = imageFromImageElementNode(*shadowHost);
-            if (!image)
-                return false;
-            page->chrome().client().handleImageServiceClick(frame->frameID(), point, *image, *shadowHost);
-        } else if (RefPtr shadowHost = dynamicDowncast<HTMLAttachmentElement>(target->shadowHost()))
-            page->chrome().client().handlePDFServiceClick(frame->frameID(), point, *shadowHost);
+        bool handled = false;
+        if (RefPtr shadowHost = dynamicDowncast<HTMLImageElement>(target->shadowHost()))
+            handled = page->chrome().client().handleImageServiceClick(frame->frameID(), point, *shadowHost);
+        else if (RefPtr shadowHost = dynamicDowncast<HTMLAttachmentElement>(target->shadowHost()))
+            handled = page->chrome().client().handlePDFServiceClick(frame->frameID(), point, *shadowHost);
+
+        if (!handled)
+            return false;
 
         event.setDefaultHandled();
         return true;
@@ -186,7 +175,7 @@ bool handleEvent(HTMLElement& element, Event& event)
     return false;
 }
 
-static bool NODELETE isImageMenuEnabled(HTMLElement& element)
+NODELETE static bool isImageMenuEnabled(HTMLElement& element)
 {
     if (auto* imageElement = dynamicDowncast<HTMLImageElement>(element))
         return imageElement->isImageMenuEnabled();
@@ -206,7 +195,7 @@ void updateImageControls(HTMLElement& element)
     if (!element.document().settings().imageControlsEnabled())
         return;
 
-    protect(protect(element.document())->eventLoop())->queueTask(TaskSource::InternalAsyncTask, [weakElement = WeakPtr { element }] {
+    protect(element.document())->queueTask(TaskSource::InternalAsyncTask, [weakElement = WeakPtr { element }] {
         RefPtr protectedElement = weakElement.get();
         if (!protectedElement)
             return;
@@ -253,5 +242,4 @@ void destroyImageControls(HTMLElement& element)
 
 #endif // ENABLE(SERVICE_CONTROLS)
 
-} // namespace ImageControlsMac
-} // namespace WebCore
+} // namespace WebCore::ImageControlsMac

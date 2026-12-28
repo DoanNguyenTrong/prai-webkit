@@ -86,6 +86,8 @@ localizedStrings["%s Snapshot %s"] = "%s Snapshot %s";
 localizedStrings["%s \u2013 %s"] = "%s \u2013 %s";
 localizedStrings["%s \u2013 %s (%s)"] = "%s \u2013 %s (%s)";
 localizedStrings["%s \u2014 %s"] = "%s \u2014 %s";
+/* Title of the CPU usage graph of the main thread of one process. %s is the name of the process, such as the host of its frames. */
+localizedStrings["%s \u2014 Main Thread"] = "%s \u2014 Main Thread";
 localizedStrings["%s cannot be modified"] = "%s cannot be modified";
 localizedStrings["%s delay"] = "%s delay";
 localizedStrings["%s eval\n%s async"] = "%s eval\n%s async";
@@ -172,6 +174,7 @@ localizedStrings["All Layers"] = "All Layers";
 localizedStrings["All Microtasks @ JavaScript Breakpoint"] = "All Microtasks";
 /* Property value for `font-variant-capitals: all-petite-caps`. */
 localizedStrings["All Petite Capitals @ Font Details Sidebar Property Value"] = "All Petite Capitals";
+localizedStrings["All Processes"] = "All Processes";
 /* A submenu item of 'Break on' that breaks (pauses) before all network requests */
 localizedStrings["All Requests"] = "All Requests";
 /* Property value for `font-variant-capitals: all-small-caps`. */
@@ -295,6 +298,7 @@ localizedStrings["Break on"] = "Break on";
 localizedStrings["Breakdown"] = "Breakdown";
 localizedStrings["Breakdown of each memory category at the end of the selected time range"] = "Breakdown of each memory category at the end of the selected time range";
 localizedStrings["Breakdown of time spent on the main thread"] = "Breakdown of time spent on the main thread";
+localizedStrings["Breakdown of time spent on the main threads"] = "Breakdown of time spent on the main threads";
 localizedStrings["Breakpoint"] = "Breakpoint";
 localizedStrings["Breakpoints"] = "Breakpoints";
 localizedStrings["Breakpoints disabled"] = "Breakpoints disabled";
@@ -338,6 +342,8 @@ localizedStrings["Canvases"] = "Canvases";
 localizedStrings["Capitals @ Font Details Sidebar Property"] = "Capitals";
 /* Capture screenshot of the selected DOM node */
 localizedStrings["Capture Screenshot"] = "Capture Screenshot";
+/* Capture screenshots of the selected DOM nodes */
+localizedStrings["Capture Screenshots"] = "Capture Screenshots";
 localizedStrings["Capturing"] = "Capturing";
 localizedStrings["Case Sensitive"] = "Case Sensitive";
 /* Context menu label for whether searches should be case sensitive. */
@@ -351,6 +357,10 @@ localizedStrings["Changes"] = "Changes";
 /* Title for Channels row in Media Sidebar */
 localizedStrings["Channels @ Media Sidebar"] = "Channels";
 localizedStrings["Character Data"] = "Character Data";
+/* Property title for character ranges for which no font glyph was found. */
+localizedStrings["Characters @ Missing Font Details Sidebar Property"] = "Characters";
+/* Property title for character ranges rendered by a font. */
+localizedStrings["Characters @ Rendered Font Details Sidebar Property"] = "Characters";
 localizedStrings["Charge \u201C%s\u201D to Callers"] = "Charge \u201C%s\u201D to Callers";
 localizedStrings["Checked"] = "Checked";
 /* A submenu item of 'Add' to append DOM nodes to the selected DOM node */
@@ -373,6 +383,7 @@ localizedStrings["Clear Filters @ Heap Allocations Timeline View"] = "Clear Filt
 localizedStrings["Clear Local Storage"] = "Clear Local Storage";
 localizedStrings["Clear Log"] = "Clear Log";
 localizedStrings["Clear Network Items (%s)"] = "Clear Network Items (%s)";
+localizedStrings["Clear Recordings"] = "Clear Recordings";
 localizedStrings["Clear Session Storage"] = "Clear Session Storage";
 localizedStrings["Clear Timeline (%s)"] = "Clear Timeline (%s)";
 localizedStrings["Clear focus"] = "Clear focus";
@@ -556,6 +567,7 @@ localizedStrings["Delete this breakpoint action"] = "Delete this breakpoint acti
 localizedStrings["Demo Audit"] = "Demo Audit";
 localizedStrings["Detach into separate window"] = "Detach into separate window";
 localizedStrings["Detached"] = "Detached";
+localizedStrings["Detail"] = "Detail";
 localizedStrings["Details"] = "Details";
 /* Label for the details sidebar. */
 localizedStrings["Details @ Sidebar"] = "Details";
@@ -619,6 +631,8 @@ localizedStrings["Document"] = "Document";
 localizedStrings["Document Fragment"] = "Document Fragment";
 localizedStrings["Document Type"] = "Document Type";
 localizedStrings["Documents"] = "Documents";
+/* Checkbox label for running a bootstrap script in documents. */
+localizedStrings["Documents @ Bootstrap Script Popover"] = "Documents";
 localizedStrings["Domain"] = "Domain";
 localizedStrings["Done"] = "Done";
 localizedStrings["Download"] = "Download";
@@ -647,6 +661,7 @@ localizedStrings["Edit"] = "Edit";
 localizedStrings["Edit %s"] = "Edit %s";
 localizedStrings["Edit Audit"] = "Edit Audit";
 localizedStrings["Edit Breakpoint\u2026"] = "Edit Breakpoint\u2026";
+localizedStrings["Edit Inspector Bootstrap Script\u2026"] = "Edit Inspector Bootstrap Script\u2026";
 localizedStrings["Edit Local Override\u2026"] = "Edit Local Override\u2026";
 localizedStrings["Edit \u201Cbox-shadow\u201D"] = "Edit \u201Cbox-shadow\u201D";
 localizedStrings["Edit \u201Ccubic-bezier\u201D function"] = "Edit \u201Ccubic-bezier\u201D function";
@@ -683,12 +698,17 @@ localizedStrings["Element is <model>"] = "Element is <model>";
 localizedStrings["Element is <video>"] = "Element is <video>";
 localizedStrings["Element is a backdrop root"] = "Element is a backdrop root";
 localizedStrings["Element is a plug-in"] = "Element is a plug-in";
+localizedStrings["Element is a spatial portal"] = "Element is a spatial portal";
 localizedStrings["Element is a stacking context and has composited descendants with CSS blending applied"] = "Element is a stacking context and has composited descendants with CSS blending applied";
+localizedStrings["Element is anchor-positioned and moves with the scrolling of its anchor"] = "Element is anchor-positioned and moves with the scrolling of its anchor";
 localizedStrings["Element is animated"] = "Element is animated";
+localizedStrings["Element is hosted by a spatial portal"] = "Element is hosted by a spatial portal";
 localizedStrings["Element is masked and has composited descendants"] = "Element is masked and has composited descendants";
+localizedStrings["Element is protected from screen capture"] = "Element is protected from screen capture";
 localizedStrings["Element is the root element"] = "Element is the root element";
 localizedStrings["Element may overlap another compositing element"] = "Element may overlap another compositing element";
 localizedStrings["Element overlaps other compositing element"] = "Element overlaps other compositing element";
+localizedStrings["Element scrolls differently from the composited layer it paints into"] = "Element scrolls differently from the composited layer it paints into";
 localizedStrings["Elements"] = "Elements";
 /* Name of Elements Tab */
 localizedStrings["Elements Tab Name"] = "Elements";
@@ -717,6 +737,7 @@ localizedStrings["Enabled"] = "Enabled";
 localizedStrings["Enabled Timelines @ Timelines Tab"] = "Enabled Timelines";
 localizedStrings["Encoded"] = "Encoded";
 localizedStrings["Encoding"] = "Encoding";
+localizedStrings["End Time"] = "End Time";
 localizedStrings["Energy Impact"] = "Energy Impact";
 localizedStrings["Ensure aria-hidden=\u0022%s\u0022 is not used."] = "Ensure aria-hidden=\u0022%s\u0022 is not used.";
 localizedStrings["Ensure that \u201C%s\u201D is spelled correctly."] = "Ensure that \u201C%s\u201D is spelled correctly.";
@@ -740,8 +761,10 @@ localizedStrings["Error: "] = "Error: ";
 localizedStrings["Errors"] = "Errors";
 localizedStrings["Errors:"] = "Errors:";
 localizedStrings["Estimated energy impact."] = "Estimated energy impact.";
+localizedStrings["Estimated memory usage of this canvas and its associated graphics resources"] = "Estimated memory usage of this canvas and its associated graphics resources";
 localizedStrings["Eval Code"] = "Eval Code";
 localizedStrings["Evaluate JavaScript"] = "Evaluate JavaScript";
+localizedStrings["Evaluation previews"] = "Evaluation previews";
 localizedStrings["Evaluations"] = "Evaluations";
 localizedStrings["Event"] = "Event";
 localizedStrings["Event Breakpoint\u2026"] = "Event Breakpoint\u2026";
@@ -784,6 +807,7 @@ localizedStrings["Failed to upgrade"] = "Failed to upgrade";
 localizedStrings["Failure status code"] = "Failure status code";
 /* Section title for font feature properties. */
 localizedStrings["Feature Properties @ Font Details Sidebar Section"] = "Feature Properties";
+localizedStrings["Features"] = "Features";
 /* Resource loaded via 'fetch' method */
 localizedStrings["Fetch"] = "Fetch";
 /* Resources loaded via 'fetch' method */
@@ -799,12 +823,15 @@ localizedStrings["Filter Full URL"] = "Filter Full URL";
 localizedStrings["Filter:"] = "Filter:";
 localizedStrings["Find Next (%s)"] = "Find Next (%s)";
 localizedStrings["Find Previous (%s)"] = "Find Previous (%s)";
+localizedStrings["Finish Now"] = "Finish Now";
+localizedStrings["Finish now without waiting for the rest of the data"] = "Finish now without waiting for the rest of the data";
 localizedStrings["First Contentful Paint"] = "First Contentful Paint";
 /* Flexbox layout section name */
 localizedStrings["Flexbox @ Elements details sidebar"] = "Flexbox";
 localizedStrings["Flows"] = "Flows";
 localizedStrings["Focus on Subtree"] = "Focus on Subtree";
 localizedStrings["Focused"] = "Focused";
+localizedStrings["Follow source maps when stepping"] = "Follow source maps when stepping";
 localizedStrings["Font"] = "Font";
 /* Title for the Font details sidebar. */
 localizedStrings["Font @ Font Details Sidebar Title"] = "Font";
@@ -815,6 +842,8 @@ localizedStrings["Font was synthesized to be oblique because no italic font is a
 /* A warning that is shown in the Font Details Sidebar when the font had to be synthesized to support the provided style. */
 localizedStrings["Font was synthesized to be oblique because no oblique font is available."] = "Font was synthesized to be oblique because no oblique font is available.";
 localizedStrings["Fonts"] = "Fonts";
+/* Checkbox label for running a bootstrap script in documents and/or workers. */
+localizedStrings["For @ Bootstrap Script Popover"] = "For";
 localizedStrings["Force print media styles"] = "Force print media styles";
 /* Layout phase records that were imperative (forced) */
 localizedStrings["Forced Layout"] = "Forced Layout";
@@ -969,6 +998,7 @@ localizedStrings["Input: "] = "Input: ";
 /* Checkbox label for the inset of a CSS box shadow. */
 localizedStrings["Inset @ Box Shadow Editor"] = "Inset";
 localizedStrings["Inspector Bootstrap Script"] = "Inspector Bootstrap Script";
+localizedStrings["Inspector Bootstrap Script\u2026"] = "Inspector Bootstrap Script\u2026";
 localizedStrings["Inspector Style Sheet"] = "Inspector Style Sheet";
 localizedStrings["Instances"] = "Instances";
 localizedStrings["Invalid"] = "Invalid";
@@ -1059,11 +1089,15 @@ localizedStrings["Log Animation"] = "Log Animation";
 localizedStrings["Log Canvas Context"] = "Log Canvas Context";
 /* Log (print) DOM element to Console */
 localizedStrings["Log Element"] = "Log Element";
+/* Log (print) multiple DOM elements to Console */
+localizedStrings["Log Elements"] = "Log Elements";
 localizedStrings["Log Frame Text"] = "Log Frame Text";
 localizedStrings["Log Frame Value"] = "Log Frame Value";
 localizedStrings["Log Message"] = "Log Message";
 /* Log (print) DOM node to Console */
 localizedStrings["Log Node"] = "Log Node";
+/* Log (print) multiple DOM nodes to Console */
+localizedStrings["Log Nodes"] = "Log Nodes";
 localizedStrings["Log Symbol"] = "Log Symbol";
 localizedStrings["Log Value"] = "Log Value";
 localizedStrings["Log WebSocket"] = "Log WebSocket";
@@ -1080,6 +1114,7 @@ localizedStrings["MIME Type @ Local Override Popover"] = "MIME Type";
 localizedStrings["MIME Type:"] = "MIME Type:";
 localizedStrings["MSE Logging:"] = "MSE Logging:";
 localizedStrings["Main Thread"] = "Main Thread";
+localizedStrings["Main Threads"] = "Main Threads";
 localizedStrings["Main: %s"] = "Main: %s";
 /* Navigation item that changes the local override to fetch its content from a directory on disk. */
 localizedStrings["Map to Directory @ Resource Preview"] = "Map to Directory";
@@ -1094,7 +1129,7 @@ localizedStrings["Max Comparison"] = "Max Comparison";
 localizedStrings["Maximum"] = "Maximum";
 localizedStrings["Maximum CPU Usage: %s"] = "Maximum CPU Usage: %s";
 localizedStrings["Maximum Size: %s"] = "Maximum Size: %s";
-localizedStrings["Maximum maximum memory size in this recording"] = "Maximum maximum memory size in this recording";
+localizedStrings["Maximum memory size in this recording"] = "Maximum memory size in this recording";
 /* Max axis value @ Font Details Sidebar */
 localizedStrings["Maximum value of variation axis"] = "Maximum value of variation axis";
 localizedStrings["Media"] = "Media";
@@ -1109,7 +1144,6 @@ localizedStrings["Medium @ Network Priority"] = "Medium";
 localizedStrings["Medium @ Timeline Energy Impact"] = "Medium";
 localizedStrings["Memory"] = "Memory";
 localizedStrings["Memory Cache"] = "Memory Cache";
-localizedStrings["Memory usage of this canvas"] = "Memory usage of this canvas";
 localizedStrings["Memory: %s"] = "Memory: %s";
 localizedStrings["Message"] = "Message";
 localizedStrings["Method"] = "Method";
@@ -1117,10 +1151,12 @@ localizedStrings["Microtask Dispatched"] = "Microtask Dispatched";
 localizedStrings["Microtask Fired"] = "Microtask Fired";
 /* Min axis value @ Font Details Sidebar */
 localizedStrings["Minimum value of variation axis"] = "Minimum value of variation axis";
+/* Section title for characters for which no font glyph was found. */
+localizedStrings["Missing Characters @ Font Details Sidebar Section"] = "Missing Characters";
 localizedStrings["Missing result level"] = "Missing result level";
 localizedStrings["Mixed"] = "Mixed";
 localizedStrings["Modifications are saved automatically and will apply the next time the Console Snippet is run."] = "Modifications are saved automatically and will apply the next time the Console Snippet is run.";
-localizedStrings["Modifications made here will take effect on the next load of any page or sub-frame."] = "Modifications made here will take effect on the next load of any page or sub-frame.";
+localizedStrings["Modifications made here will take effect on the next load of any page or sub-frame, or the creation of any dedicated worker."] = "Modifications made here will take effect on the next load of any page or sub-frame, or the creation of any dedicated worker.";
 localizedStrings["Module Code"] = "Module Code";
 localizedStrings["Mono"] = "Mono";
 localizedStrings["More information is available at <https://webkit.org/web-inspector/console-snippets/>."] = "More information is available at <https://webkit.org/web-inspector/console-snippets/>.";
@@ -1129,6 +1165,8 @@ localizedStrings["Multi-Entry"] = "Multi-Entry";
 localizedStrings["Name"] = "Name";
 /* Property title for the family name of the font. */
 localizedStrings["Name @ Font Details Sidebar Property"] = "Name";
+/* Property title for the family name of a rendered font. */
+localizedStrings["Name @ Rendered Font Details Sidebar Property"] = "Name";
 /* Label for the navigation sidebar. */
 localizedStrings["Navigation @ Sidebar"] = "Navigation";
 localizedStrings["Network"] = "Network";
@@ -1153,7 +1191,6 @@ localizedStrings["No CSS Flex Containers @ Layout Details Sidebar Panel"] = "No 
 localizedStrings["No CSS Grid Containers @ Layout Details Sidebar Panel"] = "No CSS Grid Containers";
 localizedStrings["No Canvas Contexts"] = "No Canvas Contexts";
 localizedStrings["No Canvas Selected"] = "No Canvas Selected";
-localizedStrings["No Chart Available"] = "No Chart Available";
 localizedStrings["No Child Layers"] = "No Child Layers";
 localizedStrings["No Console Snippets"] = "No Console Snippets";
 localizedStrings["No Data Bindings"] = "No Data Bindings";
@@ -1245,6 +1282,7 @@ localizedStrings["Open closed tabs\u2026"] = "Open closed tabs\u2026";
 localizedStrings["Open in New Window @ Context Menu Item"] = "Open in New Window";
 /* Property title for `font-optical-sizing` and `opzs` variation axis. */
 localizedStrings["Optical Sizing @ Font Details Sidebar Property Value"] = "Optical Sizing";
+localizedStrings["Optimize message rendering"] = "Optimize message rendering";
 localizedStrings["Option-click to pick color from screen."] = "Option-click to pick color from screen.";
 localizedStrings["Option-click to show source"] = "Option-click to show source";
 /* Tooltip with instructions on how to show all hidden CSS variables */
@@ -1348,6 +1386,7 @@ localizedStrings["Privacy"] = "Privacy";
 localizedStrings["Probe Expression"] = "Probe Expression";
 localizedStrings["Probe Sample Recorded"] = "Probe Sample Recorded";
 localizedStrings["Probes"] = "Probes";
+localizedStrings["Process %d"] = "Process %d";
 localizedStrings["Processing Instruction"] = "Processing Instruction";
 localizedStrings["Program %d"] = "Program %d";
 /* Title for Projection row in Media Sidebar */
@@ -1375,6 +1414,12 @@ localizedStrings["Readonly"] = "Readonly";
 localizedStrings["Ready"] = "Ready";
 localizedStrings["Reasons for compositing"] = "Reasons for compositing";
 localizedStrings["Reasons for compositing:"] = "Reasons for compositing:";
+/* Label for a canvas that uses the Rec. 2100 HLG color space. */
+localizedStrings["Rec. 2100 HLG @ Color Space"] = "Rec. 2100 HLG";
+/* Label for a canvas that uses the linear Rec. 2100 color space. */
+localizedStrings["Rec. 2100 Linear @ Color Space"] = "Rec. 2100 Linear";
+/* Label for a canvas that uses the Rec. 2100 PQ color space. */
+localizedStrings["Rec. 2100 PQ @ Color Space"] = "Rec. 2100 PQ";
 localizedStrings["Recording"] = "Recording";
 localizedStrings["Recording %d"] = "Recording %d";
 localizedStrings["Recording Error: %s"] = "Recording Error: %s";
@@ -1388,6 +1433,8 @@ localizedStrings["Recording Type Canvas Bitmap Renderer"] = "Bitmap Renderer";
 localizedStrings["Recording Type Canvas WebGL"] = "WebGL";
 /* A type of canvas recording in the Graphics Tab. */
 localizedStrings["Recording Type Canvas WebGL2"] = "WebGL2";
+/* A type of canvas recording in the Graphics Tab. */
+localizedStrings["Recording Type Canvas WebGPU"] = "WebGPU";
 /* A type of canvas recording in the Graphics Tab. */
 localizedStrings["Recording Type Offscreen Canvas 2D"] = "Offscreen2D";
 /* A type of canvas recording in the Graphics Tab. */
@@ -1422,9 +1469,12 @@ localizedStrings["Regular Expression @ Settings"] = "Regular Expression";
 localizedStrings["Reload Web Inspector"] = "Reload Web Inspector";
 localizedStrings["Reload page (%s)\nReload page ignoring cache (%s)"] = "Reload page (%s)\nReload page ignoring cache (%s)";
 localizedStrings["Removals"] = "Removals";
+localizedStrings["Remove Recording"] = "Remove Recording";
 localizedStrings["Removed ancestor "] = "Removed ancestor ";
 localizedStrings["Removed descendant "] = "Removed descendant ";
 localizedStrings["Render Pipeline %d"] = "Render Pipeline %d";
+/* Section title for text grouped by rendered font. */
+localizedStrings["Rendered Text @ Font Details Sidebar Section"] = "Rendered Text";
 localizedStrings["Rendering Frames"] = "Rendering Frames";
 localizedStrings["Repeating Conic Gradient"] = "Repeating Conic Gradient";
 localizedStrings["Repeating Linear Gradient"] = "Repeating Linear Gradient";
@@ -1451,6 +1501,7 @@ localizedStrings["Resource Size"] = "Resource Size";
 localizedStrings["Resource Type"] = "Resource Type";
 localizedStrings["Resource does not have timing data"] = "Resource does not have timing data";
 localizedStrings["Resource failed to load."] = "Resource failed to load.";
+localizedStrings["Resource has binary content."] = "Resource has binary content.";
 /* An error message shown when there is no cached content for a HTTP 304 Not Modified resource response. */
 localizedStrings["Resource has no cached content. @ Resource Preview"] = "Resource has no cached content.";
 localizedStrings["Resource has no content."] = "Resource has no content.";
@@ -1475,6 +1526,7 @@ localizedStrings["Result"] = "Result";
 localizedStrings["Result Data"] = "Result Data";
 localizedStrings["Result Levels"] = "Result Levels";
 localizedStrings["Results"] = "Results";
+localizedStrings["Resume Frame"] = "Resume Frame";
 localizedStrings["Resume Processing"] = "Resume Processing";
 localizedStrings["Resume Thread"] = "Resume Thread";
 localizedStrings["Retained Size"] = "Retained Size";
@@ -1526,6 +1578,7 @@ localizedStrings["Scope"] = "Scope";
 localizedStrings["Scope Chain"] = "Scope Chain";
 localizedStrings["Screen Shot %s-%s-%s at %s.%s.%s"] = "Screen Shot %s-%s-%s at %s.%s.%s";
 localizedStrings["Screen size"] = "Screen size";
+localizedStrings["Screenshot unavailable"] = "Screenshot unavailable";
 localizedStrings["Screenshots"] = "Screenshots";
 localizedStrings["Script"] = "Script";
 localizedStrings["Script Element %d"] = "Script Element %d";
@@ -1558,6 +1611,7 @@ localizedStrings["Select an audit in the navigation sidebar to edit it."] = "Sel
 localizedStrings["Select an audit in the navigation sidebar to view its results."] = "Select an audit in the navigation sidebar to view its results.";
 localizedStrings["Select baseline snapshot"] = "Select baseline snapshot";
 localizedStrings["Select comparison snapshot"] = "Select comparison snapshot";
+localizedStrings["Select comparison snapshot of %s"] = "Select comparison snapshot of %s";
 localizedStrings["Selected"] = "Selected";
 /* Appears as a label when a given web animation is logged to the Console */
 localizedStrings["Selected Animation"] = "Selected Animation";
@@ -1663,8 +1717,12 @@ localizedStrings["Some examples of ways to use this script include (but are not 
 localizedStrings["Sort Ascending"] = "Sort Ascending";
 localizedStrings["Sort Descending"] = "Sort Descending";
 localizedStrings["Source"] = "Source";
+/* Property title for the source URL of the font. */
+localizedStrings["Source @ Font Details Sidebar Property"] = "Source";
 /* Title for Source row in Media Sidebar */
 localizedStrings["Source @ Media Sidebar"] = "Source";
+/* Property title for the source URL of a rendered font. */
+localizedStrings["Source @ Rendered Font Details Sidebar Property"] = "Source";
 localizedStrings["Source Map \u0022%s\u0022 has %s"] = "Source Map \u0022%s\u0022 has %s";
 localizedStrings["Source Map loading errors"] = "Source Map loading errors";
 localizedStrings["Source Maps:"] = "Source Maps:";
@@ -1773,7 +1831,7 @@ localizedStrings["Text"] = "Text";
 localizedStrings["Text Color"] = "Text Color";
 localizedStrings["Text Frame"] = "Text Frame";
 localizedStrings["Text Node"] = "Text Node";
-localizedStrings["The Inspector Bootstrap Script is guaranteed to be the first script evaluated in any page, as well as any sub-frames."] = "The Inspector Bootstrap Script is guaranteed to be the first script evaluated in any page, as well as any sub-frames.";
+localizedStrings["The Inspector Bootstrap Script is guaranteed to be the first script evaluated in any page, sub-frame, or dedicated worker."] = "The Inspector Bootstrap Script is guaranteed to be the first script evaluated in any page, sub-frame, or dedicated worker.";
 localizedStrings["The \u201C%s\u201D audit failed"] = "The \u201C%s\u201D audit failed";
 localizedStrings["The \u201C%s\u201D audit is unsupported"] = "The \u201C%s\u201D audit is unsupported";
 localizedStrings["The \u201C%s\u201D audit passed"] = "The \u201C%s\u201D audit passed";
@@ -1838,6 +1896,7 @@ localizedStrings["This text resource could benefit from compression"] = "This te
 localizedStrings["Threads"] = "Threads";
 localizedStrings["Time"] = "Time";
 localizedStrings["Time spent on the main thread"] = "Time spent on the main thread";
+localizedStrings["Time spent on the main threads"] = "Time spent on the main threads";
 localizedStrings["Time to First Byte"] = "Time to First Byte";
 localizedStrings["Timeline"] = "Timeline";
 localizedStrings["Timeline Recording %d"] = "Timeline Recording %d";
@@ -1920,6 +1979,7 @@ localizedStrings["Use strict word boundary checks for glob pattern matching"] = 
 localizedStrings["User Agent"] = "User Agent";
 localizedStrings["User Agent Style Sheet"] = "User Agent Style Sheet";
 localizedStrings["User Style Sheet"] = "User Style Sheet";
+localizedStrings["User Timing"] = "User Timing";
 localizedStrings["User preferences overridden"] = "User preferences overridden";
 localizedStrings["Valid From"] = "Valid From";
 localizedStrings["Valid Until"] = "Valid Until";
@@ -2037,8 +2097,6 @@ localizedStrings["WebGL2 @ Offscreen Canvas Context Type"] = "WebGL2 (Offscreen)
 /* WebGPU is a type of rendering context associated with a <canvas> element. */
 localizedStrings["WebGPU @ Canvas Context Type"] = "WebGPU";
 localizedStrings["WebKit Threads"] = "WebKit Threads";
-/* WebMetal is a type of rendering context associated with a <canvas> element. */
-localizedStrings["WebMetal @ Canvas Context Type"] = "WebMetal";
 localizedStrings["WebP"] = "WebP";
 localizedStrings["WebRTC"] = "WebRTC";
 localizedStrings["WebRTC Logging:"] = "WebRTC Logging:";
@@ -2058,6 +2116,8 @@ localizedStrings["Worker"] = "Worker";
 localizedStrings["Worker Thread"] = "Worker Thread";
 localizedStrings["Worker Threads"] = "Worker Threads";
 localizedStrings["Worker: %s"] = "Worker: %s";
+/* Checkbox label for running a bootstrap script in dedicated workers. */
+localizedStrings["Workers @ Bootstrap Script Popover"] = "Workers";
 /* Title for list of JavaScript web worker execution contexts */
 localizedStrings["Workers @ Execution Context Picker"] = "Workers";
 localizedStrings["Wrap lines to editor width"] = "Wrap lines to editor width";
@@ -2078,6 +2138,7 @@ localizedStrings["\u0022%s\u0022 has a non-number \u0022%s\u0022 value"] = "\u00
 localizedStrings["\u0022%s\u0022 has a non-object \u0022%s\u0022 value"] = "\u0022%s\u0022 has a non-object \u0022%s\u0022 value";
 localizedStrings["\u0022%s\u0022 has a non-string \u0022%s\u0022 value"] = "\u0022%s\u0022 has a non-string \u0022%s\u0022 value";
 localizedStrings["\u0022%s\u0022 has an invalid \u0022%s\u0022 value"] = "\u0022%s\u0022 has an invalid \u0022%s\u0022 value";
+localizedStrings["\u0022%s\u0022 is deprecated. Use \u0022%s\u0022 instead."] = "\u0022%s\u0022 is deprecated. Use \u0022%s\u0022 instead.";
 localizedStrings["\u0022%s\u0022 is not JSON serializable"] = "\u0022%s\u0022 is not JSON serializable";
 localizedStrings["\u0022%s\u0022 is not valid for %s"] = "\u0022%s\u0022 is not valid for %s";
 localizedStrings["\u0022%s\u0022 is too new to run in the inspected page"] = "\u0022%s\u0022 is too new to run in the inspected page";

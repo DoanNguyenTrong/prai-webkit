@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2006-2024 Apple Inc. All rights reserved.
+ * Copyright (C) 2006-2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -27,7 +27,10 @@
 
 #include "AffineTransform.h"
 #include "CanvasDirection.h"
+#include "CanvasDrawElementImageOptions.h"
+#include "CanvasElementImage.h"
 #include "CanvasFillRule.h"
+#include "CanvasImageSource.h"
 #include "CanvasLineCap.h"
 #include "CanvasLineJoin.h"
 #include "CanvasPath.h"
@@ -51,6 +54,7 @@
 #include "StyleFilter.h"
 #include "Timer.h"
 #include "TypedArrayPixelBuffer.h"
+#include <wtf/ScopedLambda.h>
 #include <wtf/Vector.h>
 #include <wtf/text/WTFString.h>
 
@@ -60,9 +64,10 @@ struct Uint8ClampedAdaptor;
 
 namespace WebCore {
 
-class CachedImage;
 class CanvasLayerContextSwitcher;
 class CanvasGradient;
+class CanvasPrintRecorder;
+class ConcreteObjectSize;
 class DOMMatrix;
 class FloatRect;
 class GraphicsContext;
@@ -70,30 +75,18 @@ class ImageData;
 class OffscreenCanvas;
 class Path2D;
 class RenderElement;
-class RenderObject;
 class SVGImageElement;
 class TextMetrics;
 class WebCodecsVideoFrame;
 
 struct DOMMatrix2DInit;
+struct DrawableImage;
 struct GlyphOverflow;
 
-using CanvasImageSource = Variant<
-      Ref<HTMLImageElement>
-    , Ref<SVGImageElement>
-    , Ref<HTMLCanvasElement>
-    , Ref<ImageBitmap>
-    , Ref<CSSStyleImageValue>
-#if ENABLE(OFFSCREEN_CANVAS)
-    , Ref<OffscreenCanvas>
-#endif
-#if ENABLE(VIDEO)
-    , Ref<HTMLVideoElement>
-#endif
-#if ENABLE(WEB_CODECS)
-    , Ref<WebCodecsVideoFrame>
-#endif
->;
+enum class CanvasFontKerning : uint8_t;
+enum class CanvasFontStretch : uint8_t;
+enum class CanvasFontVariantCaps : uint8_t;
+enum class CanvasTextRendering : uint8_t;
 
 class CanvasRenderingContext2DBase : public CanvasRenderingContext, public CanvasPath {
     WTF_MAKE_TZONE_ALLOCATED(CanvasRenderingContext2DBase);
@@ -106,6 +99,12 @@ public:
     virtual ~CanvasRenderingContext2DBase();
 
     bool isAccelerated() const;
+    bool hasDrawableContent() const;
+    bool ensureBackingStore();
+#if ENABLE(PIXEL_FORMAT_RGBA16F)
+    bool isHDR() const final;
+    void setDynamicRangeLimit(PlatformDynamicRangeLimit) final;
+#endif
 
     const CanvasRenderingContext2DSettings& getContextAttributes() const LIFETIME_BOUND { return m_settings; }
     using RenderingMode = WebCore::RenderingMode;
@@ -162,6 +161,21 @@ public:
     String wordSpacing() const { return state().wordSpacing; }
     void setWordSpacing(const String&);
 
+    String lang() const { return state().lang; }
+    void setLang(const String&);
+
+    CanvasFontKerning fontKerning() const { return state().canvasFontKerning(); }
+    void setFontKerning(CanvasFontKerning);
+
+    CanvasFontStretch fontStretch() const { return state().canvasFontStretch(); }
+    void setFontStretch(CanvasFontStretch);
+
+    CanvasFontVariantCaps fontVariantCaps() const { return state().canvasFontVariantCaps(); }
+    void setFontVariantCaps(CanvasFontVariantCaps);
+
+    CanvasTextRendering textRendering() const { return state().canvasTextRendering(); }
+    void setTextRendering(CanvasTextRendering);
+
     void save() { ++m_unrealizedSaveCount; }
     void restore();
 
@@ -216,17 +230,22 @@ public:
     ExceptionOr<void> drawImage(CanvasImageSource&&, float dx, float dy, float dw, float dh);
     ExceptionOr<void> drawImage(CanvasImageSource&&, float sx, float sy, float sw, float sh, float dx, float dy, float dw, float dh);
 
+    ExceptionOr<void> drawElementImage(CanvasElementImageSource&&, float dx, float dy, std::optional<CanvasDrawElementImageOptions>);
+    ExceptionOr<void> drawElementImage(CanvasElementImageSource&&, float dx, float dy, float dw, float dh, std::optional<CanvasDrawElementImageOptions>);
+    ExceptionOr<void> drawElementImage(CanvasElementImageSource&&, float sx, float sy, float sw, float sh, float dx, float dy, std::optional<CanvasDrawElementImageOptions>);
+    ExceptionOr<void> drawElementImage(CanvasElementImageSource&&, float sx, float sy, float sw, float sh, float dx, float dy, float dw, float dh, std::optional<CanvasDrawElementImageOptions>);
+
     void clearCanvas();
 
     using StyleVariant = Variant<String, Ref<CanvasGradient>, Ref<CanvasPattern>>;
     StyleVariant strokeStyle() const;
     void setStrokeStyle(String&&);
-    void setStrokeStyle(RefPtr<CanvasGradient>&&);
-    void setStrokeStyle(RefPtr<CanvasPattern>&&);
+    void setStrokeStyle(Ref<CanvasGradient>&&);
+    void setStrokeStyle(Ref<CanvasPattern>&&);
     StyleVariant fillStyle() const;
     void setFillStyle(String&&);
-    void setFillStyle(RefPtr<CanvasGradient>&&);
-    void setFillStyle(RefPtr<CanvasPattern>&&);
+    void setFillStyle(Ref<CanvasGradient>&&);
+    void setFillStyle(Ref<CanvasPattern>&&);
 
     ExceptionOr<Ref<CanvasGradient>> createLinearGradient(float x0, float y0, float x1, float y1);
     ExceptionOr<Ref<CanvasGradient>> createRadialGradient(float x0, float y0, float r0, float x1, float y1, float r1);
@@ -259,21 +278,22 @@ public:
     void setTextBaseline(CanvasTextBaseline);
 
     using Direction = CanvasDirection;
+    Direction direction() const { return state().direction; }
     void setDirection(Direction);
 
     class FontProxy final : public RefCounted<FontProxy>, public FontSelectorClient {
     public:
         static Ref<FontProxy> create();
-        Ref<FontProxy> NODELETE clone() const;
+        Ref<FontProxy> clone() const;
 
         virtual ~FontProxy();
 
         bool realized() const { return m_font.hasFontSelector(); }
         void initialize(FontSelector&, const FontCascade&);
         const FontMetrics& metricsOfPrimaryFont() const LIFETIME_BOUND;
-        const FontCascadeDescription& NODELETE fontDescription() const LIFETIME_BOUND;
+        NODELETE const FontCascadeDescription& fontDescription() const LIFETIME_BOUND;
         float width(const TextRun&, GlyphOverflow* = 0) const;
-        void drawBidiText(GraphicsContext&, const TextRun&, const FloatPoint&, FontCascade::CustomFontNotReadyAction) const;
+        void drawBidiText(GraphicsContext&, const TextRun&, const FloatPoint&, FontCascadeCustomFontNotReadyAction) const;
 
 #if ASSERT_ENABLED
         bool isPopulated() const { return m_font.fonts(); }
@@ -287,13 +307,15 @@ public:
         float wordSpacing() const { return m_font.wordSpacing(); }
         void setWordSpacing(float wordSpacing) { m_font.setWordSpacing(wordSpacing); }
 
+        void update(NOESCAPE const ScopedLambda<void(FontCascadeDescription&)>&);
+
     private:
         FontProxy() = default;
 
-        // Don't use these to make a copy, use clone() instead,
-        // which ensures the resulting copy is ref-counted.
+        // Use clone() to create a ref-counted copy.
         FontProxy(const FontProxy&);
         FontProxy& operator=(const FontProxy&);
+
         void update(FontSelector&);
         void fontsNeedUpdate(FontSelector&) final;
 
@@ -310,68 +332,94 @@ public:
         State(State&&) = default;
         State& operator=(State&&) = default;
 
+        // If the current stroke/fill style is a color, this is the color string before
+        // parsing. We avoid re-parsing if the stroke/fill style is set to the same color.
+        // NOTE: they're set only if the color is cacheable (i.e anything not involving
+        // currentColor or color-scheme dependant colors). Otherwise it's null.
         String unparsedStrokeColor;
         String unparsedFillColor;
+
         CanvasStyle strokeStyle;
         CanvasStyle fillStyle;
+        // CanvasStyle::gradientPatternVersion() when the drawing context brushes were last set to match the fill and
+        // stroke styles, or no version after a style was set. The initial brushes match the initial styles.
+        Markable<CanvasStyleVersion> drawingContextStyleVersion { CanvasStyleVersion { } };
         double lineWidth;
-        LineCap lineCap;
-        LineJoin lineJoin;
         double miterLimit;
         FloatSize shadowOffset;
-        float shadowBlur;
         Color shadowColor;
         double globalAlpha;
-        CompositeOperator globalComposite;
-        BlendMode globalBlend;
         AffineTransform transform;
         std::optional<AffineTransform> transformInverse;
         Vector<double> lineDash;
         double lineDashOffset;
-        bool imageSmoothingEnabled;
+        float shadowBlur;
+        LineCap lineCap;
+        LineJoin lineJoin;
+        CompositeOperator globalComposite;
+        BlendMode globalBlend;
         ImageSmoothingQuality imageSmoothingQuality;
         TextAlign textAlign;
         TextBaseline textBaseline;
         Direction direction;
+        bool imageSmoothingEnabled;
+        bool hasClip { false };
 
         String filterString;
         Style::Filter filter;
 
         String letterSpacing;
         String wordSpacing;
+        String lang;
 
         String unparsedFont;
         Ref<FontProxy> font;
+        // The font description `unparsedFont` was resolved against. Relative values in the font
+        // shorthand depend on it, so `font` is stale once it no longer matches the canvas element.
+        FontCascadeDescription fontResolutionBase;
+        // Likewise for the root element's font, which root font relative values depend on.
+        FontCascadeDescription rootFontResolutionBase;
 
         RefPtr<CanvasLayerContextSwitcher> targetSwitcher;
 
-        CanvasLineCap NODELETE canvasLineCap() const;
-        CanvasLineJoin NODELETE canvasLineJoin() const;
-        CanvasTextAlign NODELETE canvasTextAlign() const;
-        CanvasTextBaseline NODELETE canvasTextBaseline() const;
+        CanvasLineCap canvasLineCap() const;
+        CanvasLineJoin canvasLineJoin() const;
+        CanvasTextAlign canvasTextAlign() const;
+        CanvasTextBaseline canvasTextBaseline() const;
+        CanvasFontKerning canvasFontKerning() const;
+        CanvasFontStretch canvasFontStretch() const;
+        CanvasFontVariantCaps canvasFontVariantCaps() const;
+        CanvasTextRendering canvasTextRendering() const;
         String fontString() const;
         String globalCompositeOperationString() const;
         String shadowColorString() const;
 
-private:
-        // Use clone() to make a copy.
+    private:
+        // Use clone() to make a copy instead.
         State(const State&) = default;
     };
     const Vector<State, 1>& stateStack() LIFETIME_BOUND;
 
 protected:
-    static const int DefaultFontSize;
-    static const ASCIILiteral DefaultFontFamily;
+    static constexpr auto DefaultFontSize = 10;
+    static constexpr auto DefaultFontFamily = "sans-serif"_s;
 
     const State& state() const LIFETIME_BOUND { return m_stateStack.last(); }
     void realizeSaves();
     State& modifiableState() LIFETIME_BOUND { ASSERT(!m_unrealizedSaveCount || m_stateStack.size() >= MaxSaveCount); return m_stateStack.last(); }
 
+    void carryOverKerningAndTextRendering(FontCascadeDescription&) const;
+    AtomString effectiveLanguage() const;
+
     GraphicsContext* drawingContext() const;
-    GraphicsContext* effectiveDrawingContext() const;
+    // The drawing context, or the context of the target switcher, with the fill and stroke brushes set to match the
+    // fill and stroke styles.
+    GraphicsContext* effectiveDrawingContext();
+    // The same context without setting the brushes, for uses that don't depend on them.
+    GraphicsContext* effectiveDrawingContextNoSync() const;
     AffineTransform baseTransform() const;
 
-    enum class DidDrawOption {
+    enum class WillUpdateContentsOption {
         ApplyTransform = 1 << 0,
         ApplyShadow = 1 << 1,
         ApplyClip = 1 << 2,
@@ -379,28 +427,27 @@ protected:
         PreserveCachedContents = 1 << 4,
     };
 
-    static constexpr OptionSet<DidDrawOption> defaultDidDrawOptions()
+    static constexpr OptionSet<WillUpdateContentsOption> defaultWillUpdateContentsOptions()
     {
         return {
-            DidDrawOption::ApplyTransform,
-            DidDrawOption::ApplyShadow,
-            DidDrawOption::ApplyClip,
-            DidDrawOption::ApplyPostProcessing,
+            WillUpdateContentsOption::ApplyTransform,
+            WillUpdateContentsOption::ApplyShadow,
+            WillUpdateContentsOption::ApplyClip,
+            WillUpdateContentsOption::ApplyPostProcessing,
         };
     }
 
-    static constexpr OptionSet<DidDrawOption> defaultDidDrawOptionsWithoutPostProcessing()
+    static constexpr OptionSet<WillUpdateContentsOption> defaultWillUpdateContentsOptionsWithoutPostProcessing()
     {
         return {
-            DidDrawOption::ApplyTransform,
-            DidDrawOption::ApplyShadow,
-            DidDrawOption::ApplyClip,
+            WillUpdateContentsOption::ApplyTransform,
+            WillUpdateContentsOption::ApplyShadow,
+            WillUpdateContentsOption::ApplyClip,
         };
     }
-    void didDraw(std::optional<FloatRect>, OptionSet<DidDrawOption> = defaultDidDrawOptions());
-    void didDrawEntireCanvas(OptionSet<DidDrawOption> options = defaultDidDrawOptions());
-    void didDraw(bool entireCanvas, const FloatRect&, OptionSet<DidDrawOption> options = defaultDidDrawOptions());
-    template<typename RectProvider> void didDraw(bool entireCanvas, NOESCAPE const RectProvider&, OptionSet<DidDrawOption> options = defaultDidDrawOptions());
+    void willUpdateContents(std::optional<FloatRect>, OptionSet<WillUpdateContentsOption> = defaultWillUpdateContentsOptions());
+    void willUpdateContents(GraphicsContext& effectiveContext, std::optional<FloatRect>, OptionSet<WillUpdateContentsOption> = defaultWillUpdateContentsOptions());
+    void willUpdateEntireContents(OptionSet<WillUpdateContentsOption> options = defaultWillUpdateContentsOptions());
 
     virtual std::optional<Style::Filter> setFilterStringWithoutUpdatingStyle(const String&) { return std::nullopt; }
 
@@ -413,13 +460,13 @@ protected:
     void drawTextUnchecked(const TextRun&, double x, double y, bool fill, std::optional<double> maxWidth = std::nullopt);
 
     Ref<TextMetrics> measureTextInternal(const TextRun&);
-    Ref<TextMetrics> measureTextInternal(const String& text);
 
     bool usesCSSCompatibilityParseMode() const { return m_usesCSSCompatibilityParseMode; }
 
-    void NODELETE updateStateTransform(const AffineTransform&);
+    void updateStateTransform(const AffineTransform&);
 
     RefPtr<ImageBuffer> allocateImageBuffer() const;
+    RefPtr<ImageBuffer> createCompatibleImageBuffer(GraphicsContext&, const FloatSize&) const;
     bool hasCreatedImageBuffer() const { return m_hasCreatedImageBuffer; }
     ImageBuffer* buffer() const;
     RefPtr<ImageBuffer> makeRenderingResultsAvailable(ShouldApplyPostProcessingToDirtyRect = ShouldApplyPostProcessingToDirtyRect::Yes);
@@ -432,37 +479,51 @@ private:
     struct CachedContentsUnknown {
     };
     struct CachedContentsImageData {
-        CachedContentsImageData(CanvasRenderingContext2DBase&, Ref<ByteArrayPixelBuffer>);
+        CachedContentsImageData(CanvasRenderingContext2DBase&, Ref<ArrayPixelBuffer>);
 
-        Ref<ByteArrayPixelBuffer> imageData;
+        Ref<ArrayPixelBuffer> imageData;
         DeferrableOneShotTimer evictionTimer;
     };
 
     void applyLineDash() const;
+    void invalidateCachedContents(OptionSet<WillUpdateContentsOption>);
+    void notifyCanvasEntireContentsWillChange(ShouldApplyPostProcessingToDirtyRect);
+    GraphicsContext* effectiveDrawingContextSync();
     // For CanvasFilterContextSwitcher, which sets a target switcher for one draw and then sets back the previous
     // one. The draw does not save() or restore(), so the target switcher is set without realizeSaves(), in the
     // state that unrealized saves share with the level below.
-    void setTargetSwitcherForDraw(RefPtr<CanvasLayerContextSwitcher>&&);
+    RefPtr<CanvasLayerContextSwitcher> setTargetSwitcherForDraw(RefPtr<CanvasLayerContextSwitcher>&&);
     void setShadow(const FloatSize& offset, float blur, const Color&);
     void applyShadow();
-    bool NODELETE shouldDrawShadows() const;
+    NODELETE bool shouldDrawShadows() const;
 
+    bool delegatesDisplay() const final;
     bool needsPreparationForDisplay() const final;
     void prepareForDisplay() final;
 
     void clearAccumulatedDirtyRect() final;
-    bool NODELETE isEntireBackingStoreDirty() const;
+    NODELETE bool isEntireBackingStoreDirty() const;
     FloatRect backingStoreBounds() const { return FloatRect { { }, FloatSize { canvasBase().size() } }; }
 
     PixelFormat pixelFormat() const final;
-    DestinationColorSpace colorSpace() const final;
+    ColorSpace colorSpace() const final;
     bool willReadFrequently() const final;
+#if ENABLE(PIXEL_FORMAT_RGBA16F)
+    bool canStoreEDRContent() const { return m_canStoreEDRContent; }
+    bool shouldShowEDRContent() const { return m_shouldShowEDRContent; }
+    PlatformDynamicRangeLimit effectiveDynamicRangeLimit() const;
+#endif
+
+#if ENABLE(PIXEL_FORMAT_RGBA16F)
+    std::optional<double> getEffectiveDynamicRangeLimitValue() const final;
+    RasterDrawingOptions drawingOptionsForDisplay() const final;
+#endif
 
     void realizeSavesLoop();
     void setStrokeColorImpl(Color&& color, String&& unparsedColor = { });
     void setFillColorImpl(Color&& color, String&& unparsedColor = { });
 
-    ExceptionOr<RefPtr<CanvasPattern>> createPattern(CachedImage&, RenderElement*, bool repeatX, bool repeatY);
+    ExceptionOr<RefPtr<CanvasPattern>> createPattern(const DrawableImage&, bool originClean, bool repeatX, bool repeatY);
     ExceptionOr<RefPtr<CanvasPattern>> createPattern(HTMLImageElement&, bool repeatX, bool repeatY);
     ExceptionOr<RefPtr<CanvasPattern>> createPattern(SVGImageElement&, bool repeatX, bool repeatY);
     ExceptionOr<RefPtr<CanvasPattern>> createPattern(CanvasBase&, bool repeatX, bool repeatY);
@@ -480,7 +541,7 @@ private:
     ExceptionOr<void> drawImage(SVGImageElement&, const FloatRect& srcRect, const FloatRect& dstRect);
     ExceptionOr<void> drawImage(SVGImageElement&, const FloatRect& srcRect, const FloatRect& dstRect, const CompositeOperator&, const BlendMode&);
     ExceptionOr<void> drawImage(CanvasBase&, const FloatRect& srcRect, const FloatRect& dstRect);
-    ExceptionOr<void> drawImage(Document&, CachedImage&, const RenderObject*, const FloatRect& imageRect, const FloatRect& srcRect, const FloatRect& dstRect, const CompositeOperator&, const BlendMode&, ImageOrientation = ImageOrientation::Orientation::FromImage);
+    ExceptionOr<void> drawImage(Document&, const DrawableImage&, const FloatRect& srcRect, const FloatRect& dstRect, const CompositeOperator&, const BlendMode&);
 #if ENABLE(VIDEO)
     ExceptionOr<void> drawImage(HTMLVideoElement&, const FloatRect& srcRect, const FloatRect& dstRect);
 #endif
@@ -489,6 +550,10 @@ private:
 #if ENABLE(WEB_CODECS)
     ExceptionOr<void> drawImage(WebCodecsVideoFrame&, const FloatRect& srcRect, const FloatRect& dstRect);
 #endif
+
+    ExceptionOr<void> drawElementImage(CanvasElementImageSource&&, const FloatRect& srcRect, const FloatRect& dstRect, std::optional<CanvasDrawElementImageOptions>);
+    ExceptionOr<void> drawElementSnapshot(Ref<HTMLCanvasElement>&&, Ref<Element>&&, const CanvasElementSnapshot&, const FloatRect& srcRect, const FloatRect& dstRect, std::optional<CanvasDrawElementImageOptions>);
+    ExceptionOr<AffineTransform> drawElementSnapshot(const CanvasElementSnapshot&, const FloatRect& srcRect, const FloatRect& dstRect);
 
     void beginCompositeLayer();
     void endCompositeLayer();
@@ -502,44 +567,74 @@ private:
 
     Path transformAreaToDevice(const Path&) const;
     Path transformAreaToDevice(const FloatRect&) const;
-    bool rectContainsCanvas(const FloatRect&) const;
+    NODELETE bool rectContainsCanvas(const FloatRect&) const;
 
     template<class T> IntRect calculateCompositingBufferRect(const T&, IntSize*);
     void compositeBuffer(ImageBuffer&, const IntRect&, CompositeOperator);
 
-    FloatRect inflatedStrokeRect(const FloatRect&) const;
+    NODELETE FloatRect inflatedStrokeRect(const FloatRect&) const;
 
-    template<class T> void fullCanvasCompositedDrawImage(T&, const FloatRect&, const FloatRect&, CompositeOperator);
+    void fullCanvasCompositedDraw(const FloatRect& destination, CompositeOperator, const auto& draw);
 
     RefPtr<ImageBuffer> surfaceBufferToImageBuffer(SurfaceBuffer) final;
+    RefPtr<NativeImage> surfaceBufferToNativeImage(SurfaceBuffer) final;
     bool isSurfaceBufferTransparentBlack(SurfaceBuffer) const override;
-#if USE(SKIA)
     RefPtr<GraphicsLayerContentsDisplayDelegate> layerContentsDisplayDelegate() override;
-#endif
+    void clearContentsFromLayer() final;
     bool hasDeferredOperations() const final;
     void flushDeferredOperations() final;
+
+    bool drawRecordingForPrinting(GraphicsContext&, const FloatRect&) final;
+    void stopRecordingForPrinting() final;
+    bool shouldRecordForPrinting() const;
+    // Call only right after the whole canvas is cleared.
+    void startRecordingForPrinting();
 
     // The relationship between FontCascade and CanvasRenderingContext2D::FontProxy must hold certain invariants.
     // Therefore, all font operations must pass through the proxy.
     virtual const FontProxy* fontProxy() { return nullptr; }
+    virtual AtomString inheritedLanguage() const { return nullAtom(); }
 
     FloatPoint textOffset(float width, TextDirection);
 
-    RefPtr<ByteArrayPixelBuffer> cacheImageDataIfPossible(const ImageData&, const IntRect& sourceRect, const IntPoint& destinationPosition);
-    RefPtr<ImageData> makeImageDataIfContentsCached(const IntRect& sourceRect, PredefinedColorSpace) const;
+    RefPtr<ArrayPixelBuffer> cacheImageDataIfPossible(const ImageData&, const IntRect& sourceRect, const IntPoint& destinationPosition);
+    RefPtr<ImageData> makeImageDataIfContentsCached(const IntRect& sourceRect, PixelFormat, PredefinedColorSpace) const;
     void evictCachedImageData();
 
     static constexpr unsigned MaxSaveCount = 1024 * 16;
     mutable RefPtr<ImageBuffer> m_buffer;
-    Vector<State, 1> m_stateStack; // References go m_stateStack -> targetSwitcher -> m_buffer, so destroy state stack first.
+    RefPtr<NativeImage> m_bufferNativeImage;
+    std::unique_ptr<CanvasPrintRecorder> m_printRecorder;
+
+    // When layers are opened, m_stateStack contains target switchers where the top
+    // targetSwitcher on the stack draws to the targetSwitcher under it, ... until
+    // it eventually draws to m_buffer. So m_stateStack has to be freed in the stack
+    // order (top in stack/last in vector first, bottom in stack/first in vector last),
+    // then m_buffer can be freed after.
+    Vector<State, 1> m_stateStack;
+
     FloatRect m_dirtyRect;
     unsigned m_unrealizedSaveCount { 0 };
     bool m_usesCSSCompatibilityParseMode;
     mutable Variant<CachedContentsTransparent, CachedContentsUnknown, CachedContentsImageData> m_cachedContents;
-    CanvasRenderingContext2DSettings m_settings;
+    const CanvasRenderingContext2DSettings m_settings;
     bool m_hasDeferredOperations { false };
     mutable bool m_hasCreatedImageBuffer { false };
+#if ENABLE(PIXEL_FORMAT_RGBA16F)
+    const bool m_canStoreEDRContent;
+    const bool m_shouldShowEDRContent;
+    PlatformDynamicRangeLimit m_dynamicRangeLimit { PlatformDynamicRangeLimit::initialValue() };
+#endif
 };
+
+// While the version matches, the brushes of the effective drawing context match the styles: a target switcher context
+// copies the brushes of the context it draws into, or draws into it.
+inline GraphicsContext* CanvasRenderingContext2DBase::effectiveDrawingContext()
+{
+    if (state().drawingContextStyleVersion == CanvasStyle::gradientPatternVersion()) [[likely]]
+        return effectiveDrawingContextNoSync();
+    return effectiveDrawingContextSync();
+}
 
 } // namespace WebCore
 

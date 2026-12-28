@@ -29,7 +29,7 @@ WI.DOMTreeElementPathComponent = class DOMTreeElementPathComponent extends WI.Hi
     {
         var node = domTreeElement.representedObject;
 
-        var title = null;
+        let title;
 
         switch (node.nodeType()) {
         case Node.ELEMENT_NODE:
@@ -57,7 +57,7 @@ WI.DOMTreeElementPathComponent = class DOMTreeElementPathComponent extends WI.Hi
             break;
 
         case Node.CDATA_SECTION_NODE:
-            title = "<![CDATA[" + node.truncateEnd(32) + "]]>";
+            title = "<![CDATA[" + node.nodeValue().truncateEnd(32) + "]]>";
             break;
 
         case Node.DOCUMENT_FRAGMENT_NODE:
@@ -76,7 +76,7 @@ WI.DOMTreeElementPathComponent = class DOMTreeElementPathComponent extends WI.Hi
             break;
 
         default:
-            console.error("Unknown DOM node type: ", node.nodeType());
+            console.assert(false, node);
             title = node.nodeNameInCorrectCase();
         }
 
@@ -119,7 +119,7 @@ WI.DOMTreeElementPathComponent = class DOMTreeElementPathComponent extends WI.Hi
             return WI.DOMTreeElementPathComponent.DOMDocumentTypeIconStyleClassName;
         }
 
-        console.error("Unknown DOM node type: ", domNode.nodeType());
+        console.assert(false, domNode.nodeType());
         return WI.DOMTreeElementPathComponent.DOMNodeIconStyleClassName;
     }
 

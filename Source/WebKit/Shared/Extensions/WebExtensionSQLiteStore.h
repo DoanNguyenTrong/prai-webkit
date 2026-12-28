@@ -27,6 +27,7 @@
 #pragma once
 
 #include "WebExtensionSQLiteDatabase.h"
+#include "WebKitSharedExportMacros.h"
 #include <wtf/CompletionHandler.h>
 #include <wtf/Forward.h>
 #include <wtf/Function.h>
@@ -42,7 +43,7 @@ typedef int SchemaVersion;
 typedef int DatabaseResult;
 using WTF::UUID;
 
-class WebExtensionSQLiteStore : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<WebExtensionSQLiteStore> {
+class WEBKIT_SHARED_EXPORT WebExtensionSQLiteStore : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<WebExtensionSQLiteStore> {
     WTF_MAKE_TZONE_ALLOCATED(WebExtensionSQLiteStore);
     WTF_MAKE_NONCOPYABLE(WebExtensionSQLiteStore)
 
@@ -73,15 +74,15 @@ protected:
     DatabaseResult setDatabaseSchemaVersion(SchemaVersion newVersion);
     virtual SchemaVersion migrateToCurrentSchemaVersionIfNeeded();
 
-    WorkQueue& queue() { return m_queue; };
+    WorkQueue& queue() LIFETIME_BOUND { return m_queue; };
     RefPtr<WebExtensionSQLiteDatabase> database() { return m_database; };
     String uniqueIdentifier() { return m_uniqueIdentifier; };
-    CString lastErrorMessage() { return m_database->m_lastErrorMessage; };
+    const UTF8CString& lastErrorMessage() LIFETIME_BOUND { return m_database->m_lastErrorMessage; };
     URL directory() { return m_directory; };
 
 private:
     void vacuum();
-    bool NODELETE isDatabaseOpen();
+    NODELETE bool isDatabaseOpen();
     String openDatabase(const URL& databaseURL, WebExtensionSQLiteDatabase::AccessType, bool deleteDatabaseFileOnError);
     String deleteDatabaseFileAtURL(const URL& databaseURL, bool reopenDatabase);
     String deleteDatabase();

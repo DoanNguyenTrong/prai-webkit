@@ -72,23 +72,23 @@ inline Structure* Structure::create(VM& vm, Structure* previous, DeferredStructu
 }
 
 template<typename Functor>
-void Structure::forEachPropertyConcurrently(const Functor& functor)
+void Structure::forEachPropertyConcurrently(NOESCAPE const Functor& functor)
 {
-    Vector<Structure*, 8> structures;
+    Vector<TransitionSnapshot, 8> transitions;
     Structure* tableStructure;
     PropertyTable* table;
-    
-    bool didFindStructure = findStructuresAndMapForMaterialization(structures, tableStructure, table);
 
-    UncheckedKeyHashSet<UniquedStringImpl*> seenProperties;
+    bool didFindStructure = findStructuresAndMapForMaterialization(transitions, tableStructure, table);
 
-    for (auto* structure : structures) {
-        if (!structure->m_transitionPropertyName || seenProperties.contains(structure->m_transitionPropertyName.get()))
+    HashSet<UniquedStringImpl*> seenProperties;
+
+    for (auto& transition : transitions) {
+        if (seenProperties.contains(transition.propertyName))
             continue;
 
-        seenProperties.add(structure->m_transitionPropertyName.get());
+        seenProperties.add(transition.propertyName);
 
-        switch (structure->transitionKind()) {
+        switch (transition.kind) {
         case TransitionKind::PropertyAddition:
         case TransitionKind::PropertyAttributeChange:
             break;
@@ -100,7 +100,7 @@ void Structure::forEachPropertyConcurrently(const Functor& functor)
             break;
         }
 
-        if (!functor(PropertyTableEntry(structure->m_transitionPropertyName.get(), structure->transitionOffset(), structure->transitionPropertyAttributes()))) {
+        if (!functor(PropertyTableEntry(transition.propertyName, transition.offset, transition.attributes))) {
             if (didFindStructure) {
                 assertIsHeld(tableStructure->m_lock); // Sadly Clang needs some help here.
                 tableStructure->m_lock.unlock();
@@ -108,7 +108,7 @@ void Structure::forEachPropertyConcurrently(const Functor& functor)
             return;
         }
     }
-    
+
     if (didFindStructure) {
         assertIsHeld(tableStructure->m_lock); // Sadly Clang needs some help here.
         table->forEachProperty([&](const auto& entry) {
@@ -125,7 +125,7 @@ void Structure::forEachPropertyConcurrently(const Functor& functor)
 }
 
 template<typename Functor>
-void Structure::forEachProperty(VM& vm, const Functor& functor)
+void Structure::forEachProperty(VM& vm, NOESCAPE const Functor& functor)
 {
     if (PropertyTable* table = ensurePropertyTableIfNotEmpty(vm)) {
         table->forEachProperty([&](const auto& entry) {
@@ -232,7 +232,7 @@ inline void Structure::cacheSpecialProperty(JSGlobalObject* globalObject, VM& vm
 }
 
 template<Structure::ShouldPin shouldPin, typename Func>
-inline PropertyOffset Structure::add(VM& vm, PropertyName propertyName, unsigned attributes, const Func& func)
+inline PropertyOffset Structure::add(VM& vm, PropertyName propertyName, unsigned attributes, NOESCAPE const Func& func)
 {
     ASSERT(!isCompilationThread());
     PropertyTable* table = ensurePropertyTable(vm);
@@ -262,9 +262,9 @@ inline PropertyOffset Structure::add(VM& vm, PropertyName propertyName, unsigned
         if (attributes & PropertyAttribute::ReadOnlyOrAccessorOrCustomAccessorOrValue)
             setHasNonConfigurableReadOnlyOrGetterSetterProperties(true);
     }
-    if (propertyName == vm.propertyNames->underscoreProto)
+    if (propertyName == Identifiers::underscoreProtoAtom())
         setHasUnderscoreProtoPropertyExcludingOriginalProto(true);
-    else if (propertyName == vm.propertyNames->then)
+    else if (propertyName == Identifiers::thenAtom())
         setHasSpecialProperties(true);
 
     auto rep = propertyName.uid();
@@ -289,7 +289,7 @@ inline PropertyOffset Structure::add(VM& vm, PropertyName propertyName, unsigned
 }
 
 template<Structure::ShouldPin shouldPin, typename Func>
-inline PropertyOffset Structure::remove(VM& vm, PropertyName propertyName, const Func& func)
+inline PropertyOffset Structure::remove(VM& vm, PropertyName propertyName, NOESCAPE const Func& func)
 {
     ASSERT(!isCompilationThread());
     PropertyTable* table = ensurePropertyTable(vm);
@@ -331,7 +331,7 @@ inline PropertyOffset Structure::remove(VM& vm, PropertyName propertyName, const
 }
 
 template<Structure::ShouldPin shouldPin, typename Func>
-inline PropertyOffset Structure::attributeChange(VM& vm, PropertyName propertyName, unsigned attributes, const Func& func)
+inline PropertyOffset Structure::attributeChange(VM& vm, PropertyName propertyName, unsigned attributes, NOESCAPE const Func& func)
 {
     ASSERT(!isCompilationThread());
     PropertyTable* table = ensurePropertyTable(vm);
@@ -378,13 +378,13 @@ inline PropertyOffset Structure::attributeChange(VM& vm, PropertyName propertyNa
 }
 
 template<typename Func>
-inline PropertyOffset Structure::addPropertyWithoutTransition(VM& vm, PropertyName propertyName, unsigned attributes, const Func& func)
+inline PropertyOffset Structure::addPropertyWithoutTransition(VM& vm, PropertyName propertyName, unsigned attributes, NOESCAPE const Func& func)
 {
     return add<ShouldPin::Yes>(vm, propertyName, attributes, func);
 }
 
 template<typename Func>
-inline PropertyOffset Structure::removePropertyWithoutTransition(VM& vm, PropertyName propertyName, const Func& func)
+inline PropertyOffset Structure::removePropertyWithoutTransition(VM& vm, PropertyName propertyName, NOESCAPE const Func& func)
 {
     ASSERT(isUncacheableDictionary());
     ASSERT(isPinnedPropertyTable());
@@ -394,7 +394,7 @@ inline PropertyOffset Structure::removePropertyWithoutTransition(VM& vm, Propert
 }
 
 template<typename Func>
-ALWAYS_INLINE auto Structure::addOrReplacePropertyWithoutTransition(VM& vm, PropertyName propertyName, unsigned newAttributes, const Func& func) -> decltype(auto)
+ALWAYS_INLINE auto Structure::addOrReplacePropertyWithoutTransition(VM& vm, PropertyName propertyName, unsigned newAttributes, NOESCAPE const Func& func) -> decltype(auto)
 {
     ASSERT(!isCompilationThread());
     PropertyTable* table = ensurePropertyTable(vm);
@@ -422,9 +422,9 @@ ALWAYS_INLINE auto Structure::addOrReplacePropertyWithoutTransition(VM& vm, Prop
         if (newAttributes & PropertyAttribute::ReadOnlyOrAccessorOrCustomAccessorOrValue)
             setHasNonConfigurableReadOnlyOrGetterSetterProperties(true);
     }
-    if (propertyName == vm.propertyNames->underscoreProto)
+    if (propertyName == Identifiers::underscoreProtoAtom())
         setHasUnderscoreProtoPropertyExcludingOriginalProto(true);
-    else if (propertyName == vm.propertyNames->then)
+    else if (propertyName == Identifiers::thenAtom())
         setHasSpecialProperties(true);
 
     PropertyOffset newOffset = table->nextOffset(m_inlineCapacity);
@@ -447,7 +447,7 @@ ALWAYS_INLINE auto Structure::addOrReplacePropertyWithoutTransition(VM& vm, Prop
 }
 
 template<typename Func>
-inline PropertyOffset Structure::attributeChangeWithoutTransition(VM& vm, PropertyName propertyName, unsigned attributes, const Func& func)
+inline PropertyOffset Structure::attributeChangeWithoutTransition(VM& vm, PropertyName propertyName, unsigned attributes, NOESCAPE const Func& func)
 {
     return attributeChange<ShouldPin::Yes>(vm, propertyName, attributes, func);
 }
@@ -610,7 +610,7 @@ inline Structure* StructureTransitionTable::get(PointerKey rep, unsigned attribu
     return map()->get(StructureTransitionTable::Hash::createKey(rep, attributes, transitionKind));
 }
 
-inline void StructureTransitionTable::finalizeUnconditionally(VM& vm, CollectionScope)
+inline void StructureTransitionTable::reconcileWeakReferencesAtGCEnd(VM& vm, CollectionScope)
 {
     if (auto* transition = trySingleTransition()) {
         if (!vm.heap.isMarked(transition))
@@ -694,6 +694,64 @@ inline JSValue Structure::cachedSpecialProperty(CachedSpecialPropertyKey key)
     if (!hasRareData())
         return JSValue();
     return rareData()->cachedSpecialProperty(key);
+}
+
+inline JSString* Structure::defaultToPrimitiveFastAndNonObservable(VM& vm)
+{
+    if (typeInfo().type() != FinalObjectType)
+        return nullptr;
+
+    if (!hasRareData())
+        return nullptr;
+
+    // Use the object's own realm: the cached special properties below were resolved against this
+    // structure's prototype chain, so they must be compared against that realm's primordials.
+    JSGlobalObject* globalObject = this->realm();
+    if (!globalObject) [[unlikely]]
+        return nullptr;
+
+    if (!globalObject->objectPrototypeChainIsSaneWatchpointSet().isStillValid()) [[unlikely]]
+        return nullptr;
+
+    StructureRareData* rareData = this->rareData();
+    switch (rareData->cachedHasDefaultToPrimitiveFastAndNonObservable()) {
+    case TriState::True:
+        return asString(rareData->cachedSpecialProperty(CachedSpecialPropertyKey::ToStringTag));
+    case TriState::False:
+        return nullptr;
+    case TriState::Indeterminate:
+        break;
+    }
+
+    JSValue toPrimitive = rareData->cachedSpecialProperty(CachedSpecialPropertyKey::ToPrimitive);
+    JSValue valueOf = rareData->cachedSpecialProperty(CachedSpecialPropertyKey::ValueOf);
+    JSValue toString = rareData->cachedSpecialProperty(CachedSpecialPropertyKey::ToString);
+    JSValue toStringTag = rareData->cachedSpecialProperty(CachedSpecialPropertyKey::ToStringTag);
+
+    bool definitelySlow = (toPrimitive && !toPrimitive.isUndefined())
+        || (valueOf && valueOf != globalObject->objectProtoValueOfFunction())
+        || (toString && toString != globalObject->objectProtoToStringFunction())
+        || (toStringTag && !toStringTag.isString());
+
+    if (definitelySlow)
+        rareData->setCachedHasDefaultToPrimitiveFastAndNonObservable(TriState::False);
+    else {
+        if (toPrimitive && valueOf && toString && toStringTag) {
+            rareData->setCachedHasDefaultToPrimitiveFastAndNonObservable(TriState::True);
+            return asString(toStringTag);
+        }
+
+        // Memoize Slow only when the verdict is stable. An empty cache with no own special property is
+        // merely not-yet-probed, so leave it Unknown and let a later call reach Fast once it populates.
+        bool hasOwnSpecialProperty = isValidOffset(get(vm, Identifiers::valueOfAtom()))
+            || isValidOffset(get(vm, Identifiers::toStringAtom()))
+            || isValidOffset(get(vm, Identifiers::toPrimitiveSymbol()))
+            || isValidOffset(get(vm, Identifiers::toStringTagSymbol()));
+        if (hasOwnSpecialProperty)
+            rareData->setCachedHasDefaultToPrimitiveFastAndNonObservable(TriState::False);
+    }
+
+    return nullptr;
 }
 
 inline void Structure::clearCachedPrototypeChain()

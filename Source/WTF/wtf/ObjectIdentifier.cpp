@@ -28,43 +28,38 @@
 
 #include <atomic>
 #include <wtf/MainThread.h>
+#include <wtf/MathExtras.h>
 #include <wtf/PrintStream.h>
 #include <wtf/text/TextStream.h>
 
 namespace WTF {
 
-uint64_t ObjectIdentifierMainThreadAccessTraits<uint64_t>::generateIdentifierInternal()
+static uint64_t currentMainThreadIdentifier;
+static std::atomic<uint64_t> currentThreadSafeIdentifier;
+
+void initializeObjectIdentifierDomain(ObjectIdentifierDomain domain)
 {
-    ASSERT(isMainThread()); // You should use AtomicObjectIdentifier if you're hitting this assertion.
-    static uint64_t current = 0;
-    return ++current;
+    ASSERT(!currentMainThreadIdentifier);
+    ASSERT(!currentThreadSafeIdentifier);
+    currentMainThreadIdentifier = static_cast<uint64_t>(domain);
+    ASSERT(ctz(currentMainThreadIdentifier) >= 60); // 1 identifier per ns, 2^60 identifiers, 1e18ns. 1e16 ns/year that is still scale of 100 years.
+    currentThreadSafeIdentifier = currentMainThreadIdentifier;
 }
 
-void printInternal(PrintStream& out, const ObjectIdentifierGenericBase<uint64_t>& identifier)
+uint64_t ObjectIdentifierMainThreadAccessTraits::generateIdentifierInternal()
 {
-    out.print(identifier.toRawValue());
+    ASSERT_WITH_SECURITY_IMPLICATION(isMainThread()); // You should use AtomicObjectIdentifier if you're hitting this assertion.
+    return ++currentMainThreadIdentifier;
 }
 
-uint64_t ObjectIdentifierThreadSafeAccessTraits<uint64_t>::generateIdentifierInternal()
+void printInternal(PrintStream& out, const ObjectIdentifierGenericBase& identifier)
 {
-    static std::atomic<uint64_t> current;
-    return ++current;
+    out.print(identifier.toUInt64());
 }
 
-UUID ObjectIdentifierMainThreadAccessTraits<UUID>::generateIdentifierInternal()
+uint64_t ObjectIdentifierThreadSafeAccessTraits::generateIdentifierInternal()
 {
-    ASSERT(isMainThread()); // You should use AtomicObjectIdentifier if you're hitting this assertion.
-    return UUID::createVersion4();
-}
-
-UUID ObjectIdentifierThreadSafeAccessTraits<UUID>::generateIdentifierInternal()
-{
-    return UUID::createVersion4();
-}
-
-void printInternal(PrintStream& out, const ObjectIdentifierGenericBase<UUID>& identifier)
-{
-    out.print(identifier.toRawValue());
+    return ++currentThreadSafeIdentifier;
 }
 
 } // namespace WTF

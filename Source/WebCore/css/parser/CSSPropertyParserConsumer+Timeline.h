@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2024 Apple Inc. All rights reserved.
- * Copyright (C) 2024 Samuel Weinig <sam@webkit.org>
+ * Copyright (C) 2024-2026 Samuel Weinig <sam@webkit.org>
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -31,7 +31,8 @@ namespace WebCore {
 
 class CSSParserTokenRange;
 class CSSValue;
-enum CSSValueID : uint16_t;
+class Document;
+enum class CSSValueID : uint16_t;
 struct CSSParserContext;
 
 namespace CSS {
@@ -39,12 +40,20 @@ struct PropertyParserState;
 }
 
 namespace Style {
+enum class SingleAnimationRangeName : uint8_t;
 enum class SingleAnimationRangeType : bool;
+struct SingleAnimationRangeEnd;
+struct SingleAnimationRangeStart;
+struct TimelineTriggerActiveRangeEnd;
+struct TimelineTriggerActiveRangeStart;
+struct ViewTimelineInsetItem;
 }
 
 namespace CSSPropertyParserHelpers {
 
-bool NODELETE isTimelineRangeName(CSSValueID);
+NODELETE bool isTimelineRangeName(CSSValueID);
+std::optional<Style::SingleAnimationRangeName> parseTimelineRangeNameRaw(StringView);
+std::optional<Style::SingleAnimationRangeName> parseTimelineRangeNameOrNormalRaw(StringView);
 
 // MARK: - Consumer functions
 
@@ -59,14 +68,30 @@ RefPtr<CSSValue> consumeAnimationTimelineView(CSSParserTokenRange&, CSS::Propert
 // <single-view-timeline-inset-item> = <single-view-timeline-inset>{1,2}
 // https://drafts.csswg.org/scroll-animations-1/#propdef-view-timeline-inset
 RefPtr<CSSValue> consumeSingleViewTimelineInsetItem(CSSParserTokenRange&, CSS::PropertyParserState&);
-RefPtr<CSSValue> parseSingleViewTimelineInsetItem(const String&, const CSSParserContext&);
+
+std::optional<Style::ViewTimelineInsetItem> parseAbsoluteSingleViewTimelineInsetItemRaw(StringView, const CSSParserContext&, const Document&);
 
 // <single-animation-range> = normal | <length-percentage> | <timeline-range-name> <length-percentage>?
 // https://drafts.csswg.org/scroll-animations-1/#propdef-animation-range-start
 RefPtr<CSSValue> consumeSingleAnimationRange(CSSParserTokenRange&, CSS::PropertyParserState&, Style::SingleAnimationRangeType);
 RefPtr<CSSValue> consumeSingleAnimationRangeStart(CSSParserTokenRange&, CSS::PropertyParserState&);
 RefPtr<CSSValue> consumeSingleAnimationRangeEnd(CSSParserTokenRange&, CSS::PropertyParserState&);
-RefPtr<CSSValue> parseSingleAnimationRange(const String&, const CSSParserContext&, Style::SingleAnimationRangeType);
+
+// <single-animation-range-start> <single-animation-range-end>?, with an omitted end derived from the start
+// as specified for the `animation-range` shorthand.
+// https://drafts.csswg.org/scroll-animations-1/#animation-range
+std::optional<std::pair<Ref<CSSValue>, Ref<CSSValue>>> consumeSingleAnimationRangeStartAndEnd(CSSParserTokenRange&, CSS::PropertyParserState&);
+
+// <single-timeline-trigger-active-range-start> <single-timeline-trigger-active-range-end>?, with an omitted end
+// derived from the start as for `consumeSingleAnimationRangeStartAndEnd()`, `auto` being its initial value.
+// https://drafts.csswg.org/animation-triggers-1/#propdef-timeline-trigger-active-range
+std::optional<std::pair<Ref<CSSValue>, Ref<CSSValue>>> consumeSingleTimelineTriggerActiveRangeStartAndEnd(CSSParserTokenRange&, CSS::PropertyParserState&);
+
+std::optional<Style::SingleAnimationRangeStart> parseAbsoluteSingleAnimationRangeStartRaw(StringView, const CSSParserContext&, const Document&);
+std::optional<Style::SingleAnimationRangeEnd> parseAbsoluteSingleAnimationRangeEndRaw(StringView, const CSSParserContext&, const Document&);
+
+std::optional<Style::TimelineTriggerActiveRangeStart> parseAbsoluteSingleTimelineTriggerActiveRangeStartRaw(StringView, const CSSParserContext&, const Document&);
+std::optional<Style::TimelineTriggerActiveRangeEnd> parseAbsoluteSingleTimelineTriggerActiveRangeEndRaw(StringView, const CSSParserContext&, const Document&);
 
 } // namespace CSSPropertyParserHelpers
 } // namespace WebCore

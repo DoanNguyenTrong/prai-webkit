@@ -23,18 +23,19 @@
 
 #if HAVE_CREDENTIAL_UPDATE_API
 
+import AuthenticationServices
 import Foundation
-
-@_spi(Private) import AuthenticationServices
 
 @objc
 @implementation
 extension CredentialUpdaterShim {
+    @concurrent
     class func signalUnknownCredential(withRelyingPartyIdentifier relyingPartyIdentifier: String, credentialID: Data) async throws {
         try await ASCredentialDataManager()
             .reportUnknownPublicKeyCredential(relyingPartyIdentifier: relyingPartyIdentifier, credentialID: credentialID)
     }
 
+    @concurrent
     class func signalAllAcceptedCredentials(
         withRelyingPartyIdentifier relyingPartyIdentifier: String,
         userHandle: Data,
@@ -48,6 +49,7 @@ extension CredentialUpdaterShim {
             )
     }
 
+    @concurrent
     class func signalCurrentUserDetails(
         withRelyingPartyIdentifier relyingPartyIdentifier: String,
         userHandle: Data,

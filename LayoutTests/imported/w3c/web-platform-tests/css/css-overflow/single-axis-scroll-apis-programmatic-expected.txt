@@ -1,0 +1,6 @@
+
+PASS LTR clipped X
+PASS RTL clipped X
+PASS LTR clipped Y
+PASS RTL clipped Y
+

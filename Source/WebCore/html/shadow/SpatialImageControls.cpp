@@ -26,6 +26,7 @@
 #include "config.h"
 #include "SpatialImageControls.h"
 
+#include "CommonAtomStrings.h"
 #include "ContainerNodeInlines.h"
 #include "DiagnosticLoggingClient.h"
 #include "DocumentEventLoop.h"
@@ -33,7 +34,6 @@
 #include "ElementInlines.h"
 #include "ElementRareData.h"
 #include "Event.h"
-#include "EventLoop.h"
 #include "FrameDestructionObserverInlines.h"
 #include "HTMLButtonElement.h"
 #include "HTMLDivElement.h"
@@ -47,24 +47,24 @@
 #include "RenderImage.h"
 #include "Settings.h"
 #include "ShadowRoot.h"
+#include "TaskSource.h"
 #include "TreeScopeInlines.h"
 #include "UserAgentStyleSheets.h"
 #include <wtf/text/AtomString.h>
 
-namespace WebCore {
-namespace SpatialImageControls {
+namespace WebCore::SpatialImageControls {
 
 #if ENABLE(SPATIAL_IMAGE_CONTROLS)
 
 static const AtomString& spatialImageControlsElementIdentifier()
 {
-    static MainThreadNeverDestroyed<const AtomString> identifier("spatial-image-controls"_s);
+    static NeverDestroyed<const AtomString> identifier("spatial-image-controls"_s);
     return identifier;
 }
 
 static const AtomString& spatialImageControlsButtonIdentifier()
 {
-    static MainThreadNeverDestroyed<const AtomString> identifier("spatial-image-controls-button"_s);
+    static NeverDestroyed<const AtomString> identifier("spatial-image-controls-button"_s);
     return identifier;
 }
 
@@ -118,7 +118,7 @@ void ensureSpatialControls(HTMLImageElement& imageElement)
     if (!shouldHaveSpatialControls(imageElement) || hasSpatialImageControls(imageElement))
         return;
 
-    protect(protect(imageElement.document())->eventLoop())->queueTask(TaskSource::InternalAsyncTask, [weakElement = WeakPtr { imageElement }] {
+    protect(imageElement.document())->queueTask(TaskSource::InternalAsyncTask, [weakElement = WeakPtr { imageElement }] {
         RefPtr element = weakElement.get();
         if (!element)
             return;
@@ -159,14 +159,14 @@ void ensureSpatialControls(HTMLImageElement& imageElement)
         Ref controlLayer = HTMLDivElement::create(document.get());
         controlLayer->setIdAttribute(spatialImageControlsElementIdentifier());
         controlLayer->setAttributeWithoutSynchronization(HTMLNames::contenteditableAttr, falseAtom());
-        controlLayer->setAttributeWithoutSynchronization(HTMLNames::dirAttr, isRTL ? "rtl"_s : "ltr"_s);
-        controlLayer->setInlineStyleProperty(CSSPropertyDisplay, "flex"_s);
-        controlLayer->setInlineStyleProperty(CSSPropertyFlexDirection, "column"_s);
-        controlLayer->setInlineStyleProperty(CSSPropertyJustifyContent, "space-between"_s);
-        controlLayer->setInlineStyleProperty(CSSPropertyPosition, "relative"_s);
-        controlLayer->setInlineStyleProperty(CSSPropertyBoxSizing, "border-box"_s);
-        controlLayer->setInlineStyleProperty(CSSPropertyBorderRadius, "inherit"_s);
-        controlLayer->setInlineStyleProperty(CSSPropertyPadding, paddingValue, CSSUnitType::CSS_PX);
+        controlLayer->setAttributeWithoutSynchronization(HTMLNames::dirAttr, isRTL ? rtlAtom() : ltrAtom());
+        controlLayer->setInlineStyleProperty(CSSPropertyID::Display, "flex"_s);
+        controlLayer->setInlineStyleProperty(CSSPropertyID::FlexDirection, "column"_s);
+        controlLayer->setInlineStyleProperty(CSSPropertyID::JustifyContent, "space-between"_s);
+        controlLayer->setInlineStyleProperty(CSSPropertyID::Position, "relative"_s);
+        controlLayer->setInlineStyleProperty(CSSPropertyID::BoxSizing, "border-box"_s);
+        controlLayer->setInlineStyleProperty(CSSPropertyID::BorderRadius, "inherit"_s);
+        controlLayer->setInlineStyleProperty(CSSPropertyID::Padding, paddingValue, CSSUnitType::Px);
         shadowRoot->appendChild(controlLayer);
 
         static MainThreadNeverDestroyed<const String> shadowStyle(StringImpl::createWithoutCopying(spatialImageControlsUserAgentStyleSheet));
@@ -274,7 +274,7 @@ bool handleEvent(HTMLElement& element, Event& event)
 
 void destroySpatialImageControls(HTMLElement& element)
 {
-    protect(protect(element.document())->eventLoop())->queueTask(TaskSource::InternalAsyncTask, [weakElement = WeakPtr { element }] {
+    protect(element.document())->queueTask(TaskSource::InternalAsyncTask, [weakElement = WeakPtr { element }] {
         RefPtr protectedElement = weakElement.get();
         if (!protectedElement)
             return;
@@ -310,5 +310,4 @@ void updateSpatialImageControls(HTMLImageElement& element)
 
 #endif
 
-} // namespace SpatialImageControls
-} // namespace WebCore
+} // namespace WebCore::SpatialImageControls

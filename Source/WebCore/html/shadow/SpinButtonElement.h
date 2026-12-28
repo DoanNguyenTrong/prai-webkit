@@ -29,20 +29,12 @@
 #include "HTMLDivElement.h"
 #include "PopupOpeningObserver.h"
 #include "Timer.h"
+#include <wtf/AbstractRefCountedAndCanMakeWeakPtr.h>
 #include <wtf/WeakPtr.h>
 
 namespace WebCore {
-class SpinButtonOwner;
-}
 
-namespace WTF {
-template<typename T> struct IsDeprecatedWeakRefSmartPointerException;
-template<> struct IsDeprecatedWeakRefSmartPointerException<WebCore::SpinButtonOwner> : std::true_type { };
-}
-
-namespace WebCore {
-
-class SpinButtonOwner : public CanMakeWeakPtr<SpinButtonOwner> {
+class SpinButtonOwner : public AbstractRefCountedAndCanMakeWeakPtr<SpinButtonOwner> {
 public:
     virtual ~SpinButtonOwner() = default;
     virtual void focusAndSelectSpinButtonOwner() = 0;
@@ -84,7 +76,7 @@ private:
     SpinButtonElement(Document&, SpinButtonOwner&);
 
     void willDetachRenderers() final;
-    bool NODELETE isSpinButtonElement() const final { return true; }
+    NODELETE bool isSpinButtonElement() const final { return true; }
     bool isDisabledFormControl() const final;
     bool matchesReadWritePseudoClass() const final;
     void defaultEventHandler(Event&) final;
@@ -94,6 +86,7 @@ private:
     void stopRepeatingTimer();
     void repeatingTimerFired();
     void setHovered(bool, Style::InvalidationScope, HitTestRequest) final;
+    void setUpDownState(UpDownState);
     bool shouldRespondToMouseEvents() const;
     bool isMouseFocusable() const final { return false; }
 

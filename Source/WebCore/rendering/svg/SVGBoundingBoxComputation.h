@@ -40,11 +40,11 @@ public:
         IncludeClippers                     = 1 << 3, /* corresponds to 'bool clippers' */
         IncludeMaskers                      = 1 << 4, /* WebKit extension - internal    */
         IncludeOutline                      = 1 << 5, /* WebKit extension - internal    */
-        IgnoreTransformations               = 1 << 6, /* WebKit extension - internal    */
+        IgnoreTransforms                    = 1 << 6, /* WebKit extension - internal    */
         OverrideBoxWithFilterBox            = 1 << 7, /* WebKit extension - internal    */
         OverrideBoxWithFilterBoxForChildren = 1 << 8, /* WebKit extension - internal    */
         CalculateFastRepaintRect            = 1 << 9, /* WebKit extension - internal    */
-        UseFilterBoxOnEmptyRect             = 1 << 10  /* WebKit extension - internal    */
+        IgnoreViewportClip                  = 1 << 10  /* WebKit extension - internal    */
     };
 
     using DecorationOptions = OptionSet<DecorationOption>;
@@ -74,6 +74,7 @@ public:
     }
 
     static LayoutRect computeVisualOverflowRect(const RenderLayerModelObject&);
+    static LayoutRect computeVisualOverflowRectIgnoringViewportClip(const RenderLayerModelObject&);
 
     // Recompute the transform-dependent bounding boxes shared by RenderSVGContainer and
     // RenderSVGRoot after a descendant transform changed outside layout. Pass objectBoundingBoxValid
@@ -87,7 +88,7 @@ private:
 
     void adjustBoxForClippingAndEffects(const DecorationOptions&, FloatRect& box, const DecorationOptions& optionsToCheckForFilters = filterBoundingBoxDecoration) const;
 
-    SingleThreadWeakRef<const RenderLayerModelObject> m_renderer;
+    const CheckedRef<const RenderLayerModelObject> m_renderer;
 };
 
 } // namespace WebCore

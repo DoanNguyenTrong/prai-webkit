@@ -36,6 +36,7 @@
 #import "WebPageProxy.h"
 #import <UIKit/UIPickerView.h>
 #import <pal/system/ios/UserInterfaceIdiom.h>
+#import <wtf/Borrow.h>
 #import <wtf/RetainPtr.h>
 
 using namespace WebKit;
@@ -45,8 +46,7 @@ static const CGFloat minimumOptionFontSize = 12;
 CGFloat adjustedFontSize(CGFloat textWidth, UIFont *font, CGFloat initialFontSize, const Vector<OptionItem>& items)
 {
     CGFloat adjustedSize = initialFontSize;
-    for (size_t i = 0; i < items.size(); ++i) {
-        const OptionItem& item = items[i];
+    for (auto& item : borrow(items)) {
         if (item.text.isEmpty())
             continue;
 
@@ -123,6 +123,13 @@ CGFloat adjustedFontSize(CGFloat textWidth, UIFont *font, CGFloat initialFontSiz
 {
     if ([self.control respondsToSelector:@selector(menuItemTitles)])
         return [id<WKSelectTesting>(self.control) menuItemTitles];
+    return nil;
+}
+
+- (NSArray<NSString *> *)menuItemAccessibilityLabels
+{
+    if ([self.control respondsToSelector:@selector(menuItemAccessibilityLabels)])
+        return [id<WKSelectTesting>(self.control) menuItemAccessibilityLabels];
     return nil;
 }
 

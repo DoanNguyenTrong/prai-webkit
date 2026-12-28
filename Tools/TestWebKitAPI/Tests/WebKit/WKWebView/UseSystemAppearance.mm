@@ -32,6 +32,7 @@
 #import "Helpers/cocoa/TestWKWebView.h"
 #import <WebKit/WKUserContentControllerPrivate.h>
 #import <WebKit/WKWebViewPrivate.h>
+#import <WebKit/WKWebViewPrivateForTesting.h>
 #import <WebKit/WebScriptWorld.h>
 #import <WebKit/WebViewPrivate.h>
 #import <WebKit/_WKUserStyleSheet.h>
@@ -105,5 +106,40 @@ TEST(UseSystemAppearance, UserStyleSheetParsing)
     [webView _setUseSystemAppearance:NO];
     EXPECT_WK_STREQ("rgb(0, 0, 0)", [webView stringByEvaluatingJavaScript:@"getComputedStyle(test).color"]);
 }
+
+TEST(UseSystemAppearance, SetUseDarkAppearanceForTesting)
+{
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 400, 300)]);
+    [webView forceLightMode];
+    [webView synchronouslyLoadHTMLString:@"<style>@media (prefers-color-scheme: dark) { #test { color: green } }</style><div id=test></div>"];
+
+    EXPECT_WK_STREQ("rgb(0, 0, 0)", [webView stringByEvaluatingJavaScript:@"getComputedStyle(test).color"]);
+
+    [webView _setUseDarkAppearanceForTesting:YES];
+    EXPECT_WK_STREQ("rgb(0, 128, 0)", [webView stringByEvaluatingJavaScript:@"getComputedStyle(test).color"]);
+
+    [webView _setUseDarkAppearanceForTesting:NO];
+    EXPECT_WK_STREQ("rgb(0, 0, 0)", [webView stringByEvaluatingJavaScript:@"getComputedStyle(test).color"]);
+}
+
+#if PLATFORM(IOS_FAMILY)
+
+TEST(UseSystemAppearance, ForcedAppearanceUpdatesPrefersColorScheme)
+{
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 400, 300)]);
+    [webView forceLightMode];
+    [webView synchronouslyLoadHTMLString:@"<body></body>"];
+
+    NSString *prefersDarkScript = @"String(matchMedia('(prefers-color-scheme: dark)').matches)";
+    EXPECT_WK_STREQ("false", [webView stringByEvaluatingJavaScript:prefersDarkScript]);
+
+    [webView forceDarkMode];
+    EXPECT_WK_STREQ("true", [webView stringByEvaluatingJavaScript:prefersDarkScript]);
+
+    [webView forceLightMode];
+    EXPECT_WK_STREQ("false", [webView stringByEvaluatingJavaScript:prefersDarkScript]);
+}
+
+#endif // PLATFORM(IOS_FAMILY)
 
 #endif // PLATFORM(COCOA)

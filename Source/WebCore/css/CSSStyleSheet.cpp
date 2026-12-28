@@ -28,6 +28,7 @@
 #include "DocumentSecurityOrigin.h"
 #include "HTMLLinkElement.h"
 #include "HTMLStyleElement.h"
+#include "InspectorInstrumentation.h"
 #include "JSCSSStyleSheet.h"
 #include "JSDOMConvertInterface.h"
 #include "JSDOMPromiseDeferred.h"
@@ -52,7 +53,7 @@
 
 namespace WebCore {
 
-static Style::Scope& NODELETE styleScopeFor(ContainerNode& treeScope)
+NODELETE static Style::Scope& styleScopeFor(ContainerNode& treeScope)
 {
     ASSERT(is<Document>(treeScope) || is<ShadowRoot>(treeScope));
     if (auto* shadowRoot = dynamicDowncast<ShadowRoot>(treeScope))
@@ -67,13 +68,13 @@ public:
     StyleSheetCSSRuleList(CSSStyleSheet* sheet) : m_styleSheet(sheet) { }
     
 private:
-    void NODELETE ref() const final { m_styleSheet->ref(); }
+    NODELETE void ref() const final { m_styleSheet->ref(); }
     void deref() const final { m_styleSheet->deref(); }
 
     unsigned length() const final { return m_styleSheet->length(); }
     CSSRule* item(unsigned index) const final { return protect(m_styleSheet)->item(index); }
 
-    CSSStyleSheet* NODELETE styleSheet() const final { return m_styleSheet.get(); }
+    NODELETE CSSStyleSheet* styleSheet() const final { return m_styleSheet.get(); }
 
     // CSSStyleSheet::item() lazily creates the child wrappers, so it must not be reached from the
     // GC marker threads; the sheet is the list's opaque root anyway.
@@ -186,13 +187,14 @@ CSSStyleSheet::~CSSStyleSheet()
             m_childRuleCSSOMWrappers[i]->setParentStyleSheet(nullptr);
     }
     if (m_mediaCSSOMWrapper)
-        protect(m_mediaCSSOMWrapper)->detachFromParent();
+        m_mediaCSSOMWrapper->detachFromParent();
 
     protect(m_contents)->unregisterClient(this);
 }
 
 Node* CSSStyleSheet::ownerNode() const
 {
+    assertIsOwnerThread();
     return m_ownerNode.get();
 }
 
@@ -244,10 +246,10 @@ void CSSStyleSheet::didMutateRules(RuleMutationType mutationType, ContentsCloned
 {
     ASSERT(m_contents->isMutable());
     ASSERT(m_contents->hasOneClient());
-    m_contents->setHasResolvedNesting(false);
+    m_wasMutated = true;
 
     forEachStyleScope([&](Style::Scope& scope) {
-        if ((mutationType == RuleInsertion || mutationType == RuleReplace) && contentsClonedForMutation == ContentsClonedForMutation::No && !scope.activeStyleSheetsContains(*this)) {
+        if ((mutationType == RuleInsertion || mutationType == RuleReplace) && contentsClonedForMutation == ContentsClonedForMutation::No && !scope.activeStyleSheetsContains(rootStyleSheet())) {
             if (insertedKeyframesRule) {
                 if (RefPtr resolver = scope.resolverIfExists())
                     resolver->addKeyframeStyle(*insertedKeyframesRule);
@@ -263,8 +265,6 @@ void CSSStyleSheet::didMutateRules(RuleMutationType mutationType, ContentsCloned
         }
 
         scope.didChangeStyleSheetContents();
-
-        m_wasMutated = true;
     });
 }
 
@@ -275,6 +275,8 @@ void CSSStyleSheet::didMutate()
 
         m_wasMutated = true;
     });
+
+    InspectorInstrumentation::didMutateStyleSheet(*this, StyleSheetMutation::DeclarationOrMedia);
 }
 
 void CSSStyleSheet::forEachStyleScope(NOESCAPE const Function<void(Style::Scope&)>& apply)
@@ -285,7 +287,7 @@ void CSSStyleSheet::forEachStyleScope(NOESCAPE const Function<void(Style::Scope&
     }
 
     for (const auto& treeScope : copyToVectorOf<Ref<ContainerNode>>(m_adoptingTreeScopes))
-        apply(styleScopeFor(treeScope));
+        apply(protect(styleScopeFor(treeScope)));
 }
 
 void CSSStyleSheet::clearOwnerNode()
@@ -301,7 +303,8 @@ WebCoreOpaqueRoot CSSStyleSheet::opaqueRootForGCThread()
         return root(m_ownerNode.get());
     if (SUPPRESS_UNCOUNTED_LOCAL SUPPRESS_UNCHECKED_LOCAL CSSImportRule* ownerRule = m_ownerRule.get()) {
         Locker ruleLocker { ownerRule->opaqueRootLockForGC() };
-        if (auto* parentSheet = ownerRule->parentStyleSheet())
+        // Cannot ref on the GC thread, same as ownerRule above.
+        if (SUPPRESS_UNCOUNTED_LOCAL auto* parentSheet = ownerRule->parentStyleSheet())
             return parentSheet->opaqueRootForGCThread();
     }
     return WebCoreOpaqueRoot { this };
@@ -340,7 +343,7 @@ void CSSStyleSheet::setDisabled(bool disabled)
 
 void CSSStyleSheet::setMediaQueries(MQ::MediaQueryList&& mediaQueries)
 {
-    m_mediaQueries = WTF::move(mediaQueries);
+    m_mediaQueries = MQ::makeShared(WTF::move(mediaQueries));
 }
 
 unsigned CSSStyleSheet::length() const
@@ -362,7 +365,7 @@ CSSRule* CSSStyleSheet::item(unsigned index)
 
     RefPtr<CSSRule>& cssRule = m_childRuleCSSOMWrappers[index];
     if (!cssRule)
-        cssRule = protect(m_contents)->ruleAt(index)->createCSSOMWrapper(*this);
+        cssRule = protect(protect(m_contents)->ruleAt(index))->createCSSOMWrapper(*this);
     return cssRule.get();
 }
 
@@ -393,7 +396,7 @@ ExceptionOr<unsigned> CSSStyleSheet::insertRule(const String& ruleString, unsign
 
     if (index > length())
         return Exception { ExceptionCode::IndexSizeError };
-    RefPtr rule = CSSParser::parseRule(ruleString, m_contents.get().parserContext(), m_contents.ptr(), CSSParser::AllowedRules::ImportRules);
+    RefPtr rule = CSSParser::parseRule(ruleString, m_contents.get().parserContext(), protect(m_contents).ptr(), CSSParser::AllowedRules::ImportRules);
 
     if (!rule)
         return Exception { ExceptionCode::SyntaxError };
@@ -401,10 +404,10 @@ ExceptionOr<unsigned> CSSStyleSheet::insertRule(const String& ruleString, unsign
     if (m_wasConstructedByJS && rule->isImportRule())
         return Exception { ExceptionCode::SyntaxError, "Cannot inserted an @import rule in a constructed CSSStyleSheet object"_s };
 
-    RuleMutationScope mutationScope(this, RuleInsertion, dynamicDowncast<StyleRuleKeyframes>(*rule));
+    RuleMutationScope mutationScope(this, RuleInsertion, dynamicDowncast<StyleRuleKeyframes>(*rule), index);
 
     bool isNamespace = rule->isNamespaceRule();
-    bool success = m_contents.get().wrapperInsertRule(rule.releaseNonNull(), index);
+    bool success = protect(m_contents)->wrapperInsertRule(rule.releaseNonNull(), index);
     if (!success) {
         if (isNamespace)
             return Exception { ExceptionCode::InvalidStateError };
@@ -496,7 +499,7 @@ bool CSSStyleSheet::isLoading() const
 MediaList* CSSStyleSheet::media() const 
 {
     if (!m_mediaCSSOMWrapper)
-        m_mediaCSSOMWrapper = MediaList::create(const_cast<CSSStyleSheet*>(this));
+        lazyInitialize(m_mediaCSSOMWrapper, MediaList::create(const_cast<CSSStyleSheet*>(this)));
     return m_mediaCSSOMWrapper.get();
 }
 
@@ -506,15 +509,15 @@ CSSStyleSheet* CSSStyleSheet::parentStyleSheet() const
     return ownerRule ? ownerRule->parentStyleSheet() : nullptr;
 }
 
-CSSStyleSheet& CSSStyleSheet::rootStyleSheet()
+Ref<CSSStyleSheet> CSSStyleSheet::rootStyleSheet()
 {
-    auto* root = this;
+    RefPtr root = this;
     while (root->parentStyleSheet())
         root = root->parentStyleSheet();
-    return *root;
+    return root.releaseNonNull();
 }
 
-const CSSStyleSheet& CSSStyleSheet::rootStyleSheet() const
+Ref<const CSSStyleSheet> CSSStyleSheet::rootStyleSheet() const
 {
     return const_cast<CSSStyleSheet&>(*this).rootStyleSheet();
 }
@@ -562,8 +565,9 @@ String CSSStyleSheet::cssText(const CSS::SerializationContext& context)
 }
 
 // https://w3c.github.io/csswg-drafts/cssom-1/#dom-cssstylesheet-replace
-void CSSStyleSheet::replace(String&& text, Ref<DeferredPromise>&& promise)
+void CSSStyleSheet::replace(String&& text, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    const Ref promise = WTF::move(promiseMoveIn);
     auto result = replaceSync(WTF::move(text));
     if (result.hasException())
         promise->reject(result.releaseException());
@@ -575,6 +579,9 @@ ExceptionOr<void> CSSStyleSheet::replaceSync(String&& text)
 {
     if (!m_wasConstructedByJS)
         return Exception { ExceptionCode::NotAllowedError, "This CSSStyleSheet object was not constructed by JavaScript"_s };
+
+    if (text.isNull())
+        return { };
 
     // Try to use the cache in the case where contents is replaced before the stylesheet is attached to the document.
     if (isDetached() && m_childRuleCSSOMWrappers.isEmpty()) {
@@ -620,9 +627,10 @@ ExceptionOr<void> CSSStyleSheet::replaceSync(String&& text)
 
 bool CSSStyleSheet::isDetached() const
 {
+    assertIsOwnerThread();
     return !m_ownerNode
         && !m_ownerRule
-        && m_adoptingTreeScopes.isEmptyIgnoringNullReferences();
+        && m_adoptingTreeScopes.computeIsEmpty();
 }
 
 Document* CSSStyleSheet::constructorDocument() const
@@ -634,14 +642,14 @@ void CSSStyleSheet::addAdoptingTreeScope(ContainerNode& treeScope)
 {
     ASSERT(is<Document>(treeScope) || is<ShadowRoot>(treeScope));
     m_adoptingTreeScopes.add(treeScope);
-    styleScopeFor(treeScope).didChangeActiveStyleSheetCandidates();
+    protect(styleScopeFor(treeScope))->didChangeActiveStyleSheetCandidates();
 }
 
 void CSSStyleSheet::removeAdoptingTreeScope(ContainerNode& treeScope)
 {
     ASSERT(is<Document>(treeScope) || is<ShadowRoot>(treeScope));
     m_adoptingTreeScopes.remove(treeScope);
-    styleScopeFor(treeScope).didChangeStyleSheetContents();
+    protect(styleScopeFor(treeScope))->didChangeStyleSheetContents();
 }
 
 void CSSStyleSheet::getChildStyleSheets(HashSet<Ref<CSSStyleSheet>>& childStyleSheets)
@@ -656,13 +664,15 @@ void CSSStyleSheet::getChildStyleSheets(HashSet<Ref<CSSStyleSheet>>& childStyleS
     }
 }
 
-CSSStyleSheet::RuleMutationScope::RuleMutationScope(CSSStyleSheet* sheet, RuleMutationType mutationType, StyleRuleKeyframes* insertedKeyframesRule)
+CSSStyleSheet::RuleMutationScope::RuleMutationScope(CSSStyleSheet* sheet, RuleMutationType mutationType, StyleRuleKeyframes* insertedKeyframesRule, std::optional<unsigned> insertedRuleIndex)
     : m_styleSheet(sheet)
     , m_mutationType(mutationType)
     , m_insertedKeyframesRule(insertedKeyframesRule)
+    , m_insertedRuleIndex(insertedRuleIndex)
+    , m_previousRuleCount(sheet ? sheet->length() : 0)
 {
     ASSERT(m_styleSheet);
-    m_contentsClonedForMutation = protect(m_styleSheet)->willMutateRules();
+    m_contentsClonedForMutation = m_styleSheet->willMutateRules();
 }
 
 CSSStyleSheet::RuleMutationScope::RuleMutationScope(CSSRule* rule)
@@ -675,15 +685,21 @@ CSSStyleSheet::RuleMutationScope::RuleMutationScope(CSSRule* rule)
         return cssKeyframeRule ? cssKeyframeRule->name() : emptyAtom();
     }())
 {
-    if (RefPtr styleSheet = m_styleSheet.get())
+    if (RefPtr styleSheet = m_styleSheet) {
+        m_previousRuleCount = styleSheet->length();
         m_contentsClonedForMutation = styleSheet->willMutateRules();
+    }
 }
 
 CSSStyleSheet::RuleMutationScope::~RuleMutationScope()
 {
-    if (RefPtr styleSheet = m_styleSheet.get()) {
+    if (RefPtr styleSheet = m_styleSheet) {
         styleSheet->didMutateRules(m_mutationType, m_contentsClonedForMutation, m_insertedKeyframesRule.get(), m_modifiedKeyframesRuleName);
         styleSheet->contents().clearHasNestingRulesCache();
+        if (m_mutationType == RuleInsertion && styleSheet->length() == m_previousRuleCount)
+            return;
+        auto mutation = (m_insertedRuleIndex && *m_insertedRuleIndex == m_previousRuleCount) ? StyleSheetMutation::RuleAppend : StyleSheetMutation::Other;
+        InspectorInstrumentation::didMutateStyleSheet(*styleSheet, mutation);
     }
 }
 

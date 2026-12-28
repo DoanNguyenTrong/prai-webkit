@@ -25,7 +25,7 @@
 
 #pragma once
 
-#ifdef __cplusplus
+#if defined(__cplusplus) && !defined(__swift__)
 
 #if USE(APPKIT)
 OBJC_CLASS NSImage;
@@ -40,9 +40,8 @@ using CocoaColor = UIColor;
 namespace TestWebKitAPI::Util {
 
 CocoaColor *pixelColor(CocoaImage *, CGPoint = CGPointZero);
-CocoaColor *toSRGBColor(CocoaColor *);
 bool compareColors(CocoaColor *, CocoaColor *, float tolerance = 0.01);
 
 } // namespace TestWebKitAPI::Util
 
-#endif // __cplusplus
+#endif // defined(__cplusplus) && !defined(__swift__)

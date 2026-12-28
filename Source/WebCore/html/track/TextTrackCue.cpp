@@ -55,6 +55,7 @@
 #include "VTTRegionList.h"
 #include "WebCoreOpaqueRootInlines.h"
 #include <limits.h>
+#include <wtf/Borrow.h>
 #include <wtf/HexNumber.h>
 #include <wtf/MainThread.h>
 #include <wtf/MathExtras.h>
@@ -93,7 +94,7 @@ TextTrackCue* TextTrackCueBox::getCue() const
     return m_cue.get();
 }
 
-static inline bool NODELETE isLegalNode(Node& node)
+NODELETE static inline bool isLegalNode(Node& node)
 {
     return node.hasTagName(HTMLNames::bTag)
         || node.hasTagName(HTMLNames::brTag)
@@ -130,6 +131,37 @@ static ExceptionOr<void> checkForInvalidNodeTypes(Node& root)
     }
 
     return { };
+}
+
+static bool isAllowedAttribute(const QualifiedName& name)
+{
+    return name.matches(HTMLNames::classAttr)
+        || name.matches(HTMLNames::cueAttr)
+        || name.matches(HTMLNames::cuebackgroundAttr)
+        || name.matches(HTMLNames::dirAttr)
+        || name.matches(HTMLNames::idAttr)
+        || name.matches(HTMLNames::langAttr)
+        || name.matches(HTMLNames::styleAttr);
+}
+
+static void removeDisallowedAttributes(Node& node)
+{
+    RefPtr element = dynamicDowncast<Element>(node);
+    if (!element)
+        return;
+
+    if (element->hasAttributes()) {
+        Vector<QualifiedName> disallowedAttributes;
+        for (auto& attribute : element->attributes()) {
+            if (!isAllowedAttribute(attribute.name()))
+                disallowedAttributes.append(attribute.name());
+        }
+        for (const auto& name : borrow(disallowedAttributes))
+            element->removeAttribute(name);
+    }
+
+    for (RefPtr child = element->firstChild(); child; child = child->nextSibling())
+        removeDisallowedAttributes(*child);
 }
 
 enum RequiredNodes {
@@ -198,6 +230,9 @@ ExceptionOr<Ref<TextTrackCue>> TextTrackCue::create(Document& document, double s
             return result.releaseException();
     }
     cueFragment.cloneChildNodes(document, nullptr, fragment);
+
+    for (RefPtr node = fragment->firstChild(); node; node = node->nextSibling())
+        removeDisallowedAttributes(*node);
 
     OptionSet<RequiredNodes> nodeTypes = { };
     for (RefPtr node = fragment->firstChild(); node; node = node->nextSibling()) {
@@ -275,7 +310,16 @@ void TextTrackCue::didChange(bool affectOrder)
 
 TextTrack* TextTrackCue::track() const
 {
+    assertIsOwnerThread();
     return m_track.get();
+}
+
+bool TextTrackCue::containsTrackAsOpaqueRootInGCThread(JSC::AbstractSlotVisitor& visitor) const
+{
+    Locker locker { m_trackLockForGC };
+    if (!m_track)
+        return false;
+    SUPPRESS_UNCHECKED_ARG return containsWebCoreOpaqueRoot(visitor, m_track.get());
 }
 
 void TextTrackCue::setTrack(TextTrack* track)
@@ -428,11 +472,11 @@ void TextTrackCue::toJSON(JSON::Object& value) const
     value.setDouble("endTime"_s, endTime());
 }
 
-String TextTrackCue::toJSONString() const
+RefPtr<StringImpl> TextTrackCue::toJSONString() const
 {
     auto object = JSON::Object::create();
     toJSON(object.get());
-    return object->toJSONString();
+    return object->toJSONString().releaseImpl();
 }
 
 #ifndef NDEBUG
@@ -524,16 +568,6 @@ void TextTrackCue::rebuildDisplayTree()
             style->setTextContent(makeString(page->captionUserPreferencesStyleSheet(),
                 " ::"_s, UserAgentParts::cue(), "{font-size:"_s, m_fontSize, m_fontSizeIsImportant ? "px !important}"_s : "px}"_s));
             m_displayTree->appendChild(style);
-        }
-    }
-
-    if (track()) {
-        if (const auto& styleSheets = track()->styleSheets()) {
-            for (const auto& cssString : *styleSheets) {
-                Ref style = HTMLStyleElement::create(HTMLNames::styleTag, *document, false);
-                style->setTextContent(String { cssString });
-                m_displayTree->appendChild(WTF::move(style));
-            }
         }
     }
 

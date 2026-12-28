@@ -23,12 +23,14 @@
 #include <stdint.h>
 
 #include <cstddef>
+#include <initializer_list>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include "absl/base/macros.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -38,16 +40,68 @@
 #include "api/rtp_header_extension_id.h"
 #include "api/rtp_transceiver_direction.h"
 #include "api/video/resolution.h"
+#include "api/video/video_codec_constants.h"
 #include "api/video_codecs/scalability_mode.h"
+#include "rtc_base/containers/flat_map.h"
 #include "rtc_base/strings/str_join.h"
-#include "rtc_base/strong_alias.h"
 #include "rtc_base/system/rtc_export.h"
 
 namespace webrtc {
 
 class StringBuilder;
 
-using CodecParameterMap = std::map<std::string, std::string>;
+// Codec parameters, e.g. fmtp parameters, keyed and sorted by name.
+// Note that unlike with std::map, inserting or erasing elements invalidates
+// iterators and references to elements of the map.
+struct RTC_EXPORT CodecParameterMap
+    : public flat_map<std::string, std::string> {
+  using flat_map<std::string, std::string>::flat_map;
+
+  CodecParameterMap() = default;
+  CodecParameterMap(const CodecParameterMap&) = default;
+  CodecParameterMap(CodecParameterMap&&) = default;
+  CodecParameterMap& operator=(const CodecParameterMap&) = default;
+  CodecParameterMap& operator=(CodecParameterMap&&) = default;
+
+  // TODO(bugs.webrtc.org/42223790): Remove these implicit converters when
+  // downstream projects have been updated to not rely on them.
+  // A std::map is already sorted and unique, so no sorting is needed.
+  CodecParameterMap(
+      const std::map<std::string, std::string>& o)  // NOLINT(runtime/explicit)
+      : flat_map<std::string, std::string>(sorted_unique_t(),
+                                           o.begin(),
+                                           o.end()) {}
+  CodecParameterMap(
+      std::map<std::string, std::string>&& o)  // NOLINT(runtime/explicit)
+      : flat_map<std::string, std::string>(sorted_unique_t(),
+                                           std::make_move_iterator(o.begin()),
+                                           std::make_move_iterator(o.end())) {}
+
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  operator std::map<std::string, std::string>() const {
+    return std::map<std::string, std::string>(begin(), end());
+  }
+
+  CodecParameterMap(
+      std::initializer_list<std::pair<absl::string_view, absl::string_view>>
+          il) {
+    reserve(il.size());
+    for (const auto& p : il) {
+      emplace(p.first, p.second);
+    }
+  }
+
+  CodecParameterMap& operator=(
+      std::initializer_list<std::pair<absl::string_view, absl::string_view>>
+          il) {
+    clear();
+    reserve(il.size());
+    for (const auto& p : il) {
+      emplace(p.first, p.second);
+    }
+    return *this;
+  }
+};
 
 enum class FecMechanism {
   RED,
@@ -60,7 +114,7 @@ enum class FecMechanism {
 enum class RtcpFeedbackType {
   NONE,
   CCM,
-  LNTF,  // "goog-lntf"
+  LNTF,  // "goog-lntf" (deprecated, kept for UMA enum numbering)
   NACK,
   REMB,  // "goog-remb"
   TRANSPORT_CC,
@@ -181,7 +235,7 @@ struct RTC_EXPORT RtpCodec {
   virtual ~RtpCodec();
 
   // Build MIME "type/subtype" string from `name` and `kind`.
-  std::string mime_type() const { return MediaTypeToString(kind) + "/" + name; }
+  std::string mime_type() const;
 
   // Used to identify the codec. Equivalent to MIME subtype.
   std::string name;
@@ -207,7 +261,7 @@ struct RTC_EXPORT RtpCodec {
   //
   // Corresponds to "a=fmtp" parameters in SDP. The keys are lowercase strings.
   // Boolean values are represented by the string "1".
-  std::map<std::string, std::string> parameters;
+  CodecParameterMap parameters;
 
   bool operator==(const RtpCodec& o) const {
     return name == o.name && kind == o.kind && clock_rate == o.clock_rate &&
@@ -305,6 +359,11 @@ struct RTC_EXPORT RtpHeaderExtensionCapability {
   RtpHeaderExtensionCapability();
   explicit RtpHeaderExtensionCapability(absl::string_view uri);
   RtpHeaderExtensionCapability(absl::string_view uri,
+                               RtpTransceiverDirection direction);
+  RtpHeaderExtensionCapability(absl::string_view uri,
+                               bool preferred_encrypt,
+                               RtpTransceiverDirection direction);
+  RtpHeaderExtensionCapability(absl::string_view uri,
                                RtpHeaderExtensionId preferred_id);
   RtpHeaderExtensionCapability(absl::string_view uri,
                                RtpHeaderExtensionId preferred_id,
@@ -313,27 +372,7 @@ struct RTC_EXPORT RtpHeaderExtensionCapability {
                                RtpHeaderExtensionId preferred_id,
                                bool preferred_encrypt,
                                RtpTransceiverDirection direction);
-  // Backwards compatibility overloads.
-  // TODO: bugs.webrtc.org/514817938 - Remove when downstream is updated.
-  ABSL_DEPRECATE_AND_INLINE()
-  RtpHeaderExtensionCapability(absl::string_view uri, int preferred_id)
-      : RtpHeaderExtensionCapability(uri, RtpHeaderExtensionId(preferred_id)) {}
-  ABSL_DEPRECATE_AND_INLINE()
-  RtpHeaderExtensionCapability(absl::string_view uri,
-                               int preferred_id,
-                               RtpTransceiverDirection direction)
-      : RtpHeaderExtensionCapability(uri,
-                                     RtpHeaderExtensionId(preferred_id),
-                                     direction) {}
-  ABSL_DEPRECATE_AND_INLINE()
-  RtpHeaderExtensionCapability(absl::string_view uri,
-                               int preferred_id,
-                               bool preferred_encrypt,
-                               RtpTransceiverDirection direction)
-      : RtpHeaderExtensionCapability(uri,
-                                     RtpHeaderExtensionId(preferred_id),
-                                     preferred_encrypt,
-                                     direction) {}
+
   ~RtpHeaderExtensionCapability();
 
   bool operator==(const RtpHeaderExtensionCapability& o) const {
@@ -373,17 +412,11 @@ struct RTC_EXPORT RtpExtension {
   RtpExtension();
   RtpExtension(absl::string_view uri, RtpHeaderExtensionId id);
   RtpExtension(absl::string_view uri, RtpHeaderExtensionId id, bool encrypt);
-  // Backwards compatibility overloads.
-  // TODO: bugs.webrtc.org/514817938 - Remove when downstream is updated.
-  ABSL_DEPRECATE_AND_INLINE()
-  RtpExtension(absl::string_view uri, int id)
-      : RtpExtension(uri, RtpHeaderExtensionId(id)) {}
-  ABSL_DEPRECATE_AND_INLINE()
-  RtpExtension(absl::string_view uri, int id, bool encrypt)
-      : RtpExtension(uri, RtpHeaderExtensionId(id), encrypt) {}
+
   ~RtpExtension();
 
   std::string ToString() const;
+  std::string SanitizedUriForLogging() const;
   bool operator==(const RtpExtension& rhs) const {
     return uri == rhs.uri && id == rhs.id && encrypt == rhs.encrypt;
   }
@@ -507,16 +540,7 @@ struct RTC_EXPORT RtpExtension {
   static constexpr char kCorruptionDetectionUri[] =
       "http://www.webrtc.org/experiments/rtp-hdrext/corruption-detection";
 
-  // Inclusive min and max IDs for two-byte header extensions and one-byte
-  // header extensions, per RFC8285 Section 4.2-4.3.
-  ABSL_DEPRECATE_AND_INLINE()
-  static constexpr RtpHeaderExtensionId kMinId = RtpHeaderExtensionId::kMinId;
-  ABSL_DEPRECATE_AND_INLINE()
-  static constexpr RtpHeaderExtensionId kMaxId = RtpHeaderExtensionId::kMaxId;
   static constexpr int kMaxValueSize = 255;
-  ABSL_DEPRECATE_AND_INLINE()
-  static constexpr RtpHeaderExtensionId kOneByteHeaderExtensionMaxId =
-      RtpHeaderExtensionId::kOneByteHeaderExtensionMaxId;
   static constexpr int kOneByteHeaderExtensionMaxValueSize = 16;
 
   std::string uri;
@@ -526,9 +550,11 @@ struct RTC_EXPORT RtpExtension {
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const RtpExtension& extension) {
     if (extension.encrypt) {
-      absl::Format(&sink, "[%v %s (encrypted)]", extension.id, extension.uri);
+      absl::Format(&sink, "[%v %s (encrypted)]", extension.id,
+                   extension.SanitizedUriForLogging());
     } else {
-      absl::Format(&sink, "[%v %s]", extension.id, extension.uri);
+      absl::Format(&sink, "[%v %s]", extension.id,
+                   extension.SanitizedUriForLogging());
     }
   }
 };
@@ -669,6 +695,11 @@ struct RTC_EXPORT RtpEncodingParameters {
   // Allow changing the used codec for this encoding.
   std::optional<RtpCodec> codec;
 
+  // Indicates the desired complexity for this encoding. This will be gated
+  // behind a flag until https://github.com/w3c/webrtc-extensions/pull/252 has
+  // been landed.
+  std::optional<VideoCodecComplexity> encoding_complexity;
+
   bool operator==(const RtpEncodingParameters& o) const {
     return ssrc == o.ssrc && csrcs == o.csrcs &&
            bitrate_priority == o.bitrate_priority &&
@@ -681,7 +712,7 @@ struct RTC_EXPORT RtpEncodingParameters {
            active == o.active && rid == o.rid &&
            adaptive_ptime == o.adaptive_ptime &&
            scale_resolution_down_to == o.scale_resolution_down_to &&
-           codec == o.codec;
+           codec == o.codec && encoding_complexity == o.encoding_complexity;
   }
   bool operator!=(const RtpEncodingParameters& o) const {
     return !(*this == o);
@@ -720,6 +751,10 @@ struct RTC_EXPORT RtpEncodingParameters {
     }
     if (p.codec) {
       absl::Format(&sink, "codec: %v, ", *p.codec);
+    }
+    if (p.encoding_complexity) {
+      absl::Format(&sink, "encoding_complexity: %d, ",
+                   static_cast<int>(*p.encoding_complexity));
     }
     absl::Format(&sink, "adaptive_ptime: %s}",
                  p.adaptive_ptime ? "true" : "false");

@@ -43,14 +43,16 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderSVGResourceMasker);
 
-RenderSVGResourceMasker::RenderSVGResourceMasker(SVGMaskElement& element, Style::ComputedStyle&& style)
+RenderSVGResourceMasker::RenderSVGResourceMasker(SVGMaskElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderSVGResourceContainer(Type::SVGResourceMasker, element, WTF::move(style))
 {
 }
 
 RenderSVGResourceMasker::~RenderSVGResourceMasker() = default;
 
-static RefPtr<ImageBuffer> createImageBuffer(const FloatRect& targetRect, const AffineTransform& absoluteTransform, const DestinationColorSpace& colorSpace, const GraphicsContext* context)
+static constexpr size_t maximumCachedMasksPerClient = 4;
+
+static RefPtr<ImageBuffer> createImageBuffer(const FloatRect& targetRect, const AffineTransform& absoluteTransform, const ColorSpace& colorSpace, const GraphicsContext& context)
 {
     IntRect paintRect = enclosingIntRect(absoluteTransform.mapRect(targetRect));
     // Don't create empty ImageBuffers.
@@ -60,8 +62,7 @@ static RefPtr<ImageBuffer> createImageBuffer(const FloatRect& targetRect, const 
     FloatSize scale;
     FloatSize clampedSize = ImageBuffer::clampedSize(paintRect.size(), scale);
 
-    UNUSED_PARAM(context);
-    auto imageBuffer = ImageBuffer::create(clampedSize, RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, colorSpace, PixelFormat::BGRA8);
+    auto imageBuffer = context.createImageBuffer(clampedSize, 1, colorSpace, RenderingMode::Unaccelerated);
     if (!imageBuffer)
         return nullptr;
 
@@ -78,7 +79,6 @@ void RenderSVGResourceMasker::applyMask(PaintInfo& paintInfo, const RenderLayerM
 {
     ASSERT(hasLayer());
     ASSERT(layer()->isSelfPaintingLayer());
-    ASSERT(targetRenderer.hasLayer());
 
     static NeverDestroyed<SVGVisitedRendererTracking::VisitedSet> s_visitedSet;
 
@@ -92,57 +92,98 @@ void RenderSVGResourceMasker::applyMask(PaintInfo& paintInfo, const RenderLayerM
     GraphicsContextStateSaver stateSaver(context);
 
     auto objectBoundingBox = targetRenderer.objectBoundingBox();
-    auto boundingBoxTopLeftCorner = flooredLayoutPoint(objectBoundingBox.minXMinYCorner());
-    auto coordinateSystemOriginTranslation = adjustedPaintOffset - boundingBoxTopLeftCorner;
+    auto coordinateSystemOriginTranslation = adjustedPaintOffset - targetRenderer.nominalSVGLayoutLocation();
     if (!coordinateSystemOriginTranslation.isZero())
         context.translate(coordinateSystemOriginTranslation);
 
     auto decoratedBounds = targetRenderer.decoratedBoundingBox();
     auto absoluteTransform = context.getCTM(GraphicsContext::DefinitelyIncludeDeviceScale);
 
-    auto maskColorSpace = DestinationColorSpace::SRGB();
-    auto drawColorSpace = DestinationColorSpace::SRGB();
+    auto maskColorSpace = ColorSpace::SRGB();
+    auto drawColorSpace = ColorSpace::SRGB();
 
     if (style().colorInterpolation() == ColorInterpolation::LinearRGB) {
 #if USE(CG) || USE(SKIA)
-        maskColorSpace = DestinationColorSpace::LinearSRGB();
+        maskColorSpace = ColorSpace::LinearSRGB();
 #endif
-        drawColorSpace = DestinationColorSpace::LinearSRGB();
+        drawColorSpace = ColorSpace::LinearSRGB();
     }
 
-    RefPtr<ImageBuffer> maskImage = m_masker.get(targetRenderer);
-    bool missingMaskerData = !maskImage;
-    if (missingMaskerData) {
-        // FIXME: try to use GraphicsContext::createScaledImageBuffer instead.
-        maskImage = createImageBuffer(decoratedBounds, absoluteTransform, maskColorSpace, &context);
-        if (!maskImage)
-            return;
+    decoratedBounds.intersect(maskBoundsInLocalCoordinates(objectBoundingBox, RepaintRectCalculation::Accurate));
+
+    auto absoluteTransformWithoutTranslation = absoluteTransform;
+    absoluteTransformWithoutTranslation.setE(0);
+    absoluteTransformWithoutTranslation.setF(0);
+
+    RefPtr<ImageBuffer> maskImage;
+    if (auto it = m_masker.find(targetRenderer); it != m_masker.end()) {
+        const auto& cachedMasks = it->value;
+        auto matchesTransform = [&](const auto& mask) {
+            return mask.absoluteTransformWithoutTranslation == absoluteTransformWithoutTranslation;
+        };
+        if (cachedMasks.objectBoundingBox != objectBoundingBox || cachedMasks.decoratedBounds != decoratedBounds)
+            m_masker.remove(it);
+        else if (auto index = cachedMasks.masks.findIf(matchesTransform); index != notFound)
+            maskImage = cachedMasks.masks[index].image.ptr();
     }
+
+    bool missingMaskerData = !maskImage;
+    if (missingMaskerData && !decoratedBounds.isEmpty())
+        maskImage = createImageBuffer(decoratedBounds, absoluteTransform, maskColorSpace, context);
 
     context.setCompositeOperation(CompositeOperator::DestinationIn);
     context.beginTransparencyLayer(1);
 
-    if (missingMaskerData) {
-        drawContentIntoContext(maskImage->context(), objectBoundingBox);
+    if (maskImage) {
+        if (missingMaskerData) {
+            drawContentIntoContext(maskImage->context(), objectBoundingBox);
 
 #if !USE(CG) && !USE(SKIA)
-        maskImage->transformToColorSpace(drawColorSpace);
+            maskImage->transformToColorSpace(drawColorSpace);
 #else
-        UNUSED_PARAM(drawColorSpace);
+            UNUSED_PARAM(drawColorSpace);
 #endif
 
-        if (style().maskType() == MaskType::Luminance)
-            maskImage->convertToLuminanceMask();
-        m_masker.set(targetRenderer, maskImage);
-    }
-    context.setCompositeOperation(CompositeOperator::SourceOver);
+            if (style().maskType() == MaskType::Luminance)
+                maskImage->convertToLuminanceMask();
+            auto& cachedMasks = m_masker.ensure(targetRenderer, [&] {
+                return CachedMasks { objectBoundingBox, decoratedBounds, { } };
+            }).iterator->value;
+            if (cachedMasks.masks.size() == maximumCachedMasksPerClient)
+                cachedMasks.masks.removeAt(0);
+            cachedMasks.masks.append({ absoluteTransformWithoutTranslation, *maskImage });
+        }
+        context.setCompositeOperation(CompositeOperator::SourceOver);
 
-    // The mask image has been created in the absolute coordinate space, as the image should not be scaled.
-    // So the actual masking process has to be done in the absolute coordinate space as well.
-    FloatRect absoluteTargetRect = enclosingIntRect(absoluteTransform.mapRect(decoratedBounds));
-    context.concatCTM(absoluteTransform.inverse().value_or(AffineTransform()));
-    context.drawImageBuffer(*maskImage, absoluteTargetRect);
+        // The mask image has been created in the absolute coordinate space, as the image should not be scaled.
+        // So the actual masking process has to be done in the absolute coordinate space as well.
+        FloatRect absoluteTargetRect = enclosingIntRect(absoluteTransform.mapRect(decoratedBounds));
+        context.concatCTM(absoluteTransform.inverse().value_or(AffineTransform()));
+        context.drawImageBuffer(*maskImage, absoluteTargetRect);
+    }
+
     context.endTransparencyLayer();
+}
+
+FloatRect RenderSVGResourceMasker::maskBoundsInLocalCoordinates(const FloatRect& targetBoundingBox, RepaintRectCalculation repaintRectCalculation)
+{
+    Ref maskElement = this->maskElement();
+    auto maskRect = maskElement->calculateMaskContentRepaintRect(repaintRectCalculation);
+    if (maskElement->maskContentUnits() == SVGUnitTypes::SVG_UNIT_TYPE_OBJECTBOUNDINGBOX) {
+        AffineTransform contentTransform;
+        contentTransform.translate(targetBoundingBox.location());
+        contentTransform.scale(targetBoundingBox.size());
+        maskRect = contentTransform.mapRect(maskRect);
+    }
+
+    maskRect.intersect(SVGLengthContext::resolveRectangle(maskElement.get(), maskElement->maskUnits(), targetBoundingBox));
+    if (maskRect.isEmpty())
+        return { };
+
+    // The mask image is rasterized over whole pixels, while painting clips to this area, and a
+    // rectangular clip is not antialiased. Round outwards, so the clip cannot round away the
+    // outermost row and column of the mask.
+    return enclosingIntRect(maskRect);
 }
 
 FloatRect RenderSVGResourceMasker::resourceBoundingBox(const RenderObject& object, RepaintRectCalculation repaintRectCalculation)
@@ -156,17 +197,7 @@ FloatRect RenderSVGResourceMasker::resourceBoundingBox(const RenderObject& objec
 
     SVGVisitedRendererTracking::Scope recursionScope(recursionTracking, *this);
 
-    Ref maskElement = this->maskElement();
-    auto maskRect = maskElement->calculateMaskContentRepaintRect(repaintRectCalculation);
-    if (maskElement->maskContentUnits() == SVGUnitTypes::SVG_UNIT_TYPE_OBJECTBOUNDINGBOX) {
-        AffineTransform contentTransform;
-        contentTransform.translate(targetBoundingBox.location());
-        contentTransform.scale(targetBoundingBox.size());
-        maskRect = contentTransform.mapRect(maskRect);
-    }
-
-    auto maskBoundaries = SVGLengthContext::resolveRectangle(maskElement.get(), maskElement->maskUnits(), targetBoundingBox);
-    maskRect.intersect(maskBoundaries);
+    auto maskRect = maskBoundsInLocalCoordinates(targetBoundingBox, repaintRectCalculation);
     if (maskRect.isEmpty())
         return targetBoundingBox;
     return maskRect;
@@ -181,22 +212,24 @@ void RenderSVGResourceMasker::removeReferencingCSSClient(const RenderElement& cl
 bool RenderSVGResourceMasker::drawContentIntoContext(GraphicsContext& context, const FloatRect& objectBoundingBox)
 {
     // Eventually adjust the mask image context according to the target objectBoundingBox.
-    AffineTransform maskContentTransformation;
+    AffineTransform maskContentTransform;
 
     if (protect(maskElement())->maskContentUnits() == SVGUnitTypes::SVG_UNIT_TYPE_OBJECTBOUNDINGBOX) {
-        maskContentTransformation.translate(objectBoundingBox.location());
-        maskContentTransformation.scale(objectBoundingBox.size());
+        maskContentTransform.translate(objectBoundingBox.location());
+        maskContentTransform.scale(objectBoundingBox.size());
     }
 
     // Draw the content into the ImageBuffer.
-    protect(layer())->paintResourceLayerForSVG(context, maskContentTransformation);
+    protect(layer())->paintResourceLayerForSVG(context, maskContentTransform);
     return true;
 }
 
-bool RenderSVGResourceMasker::drawContentIntoContext(GraphicsContext& context, const FloatRect& destinationRect, const FloatRect& sourceRect, ImagePaintingOptions options)
+bool RenderSVGResourceMasker::drawContentIntoContext(GraphicsContext& context, const FloatRect& destinationRect, const FloatRect& sourceRect, const ImageDrawDescriptor& descriptor)
 {
     GraphicsContextStateSaver stateSaver(context);
-    context.setCompositeOperation(options.compositeOperator(), options.blendMode());
+    context.setCompositeOperation(descriptor.compositeOperator, descriptor.blendMode);
+    if (descriptor.rendition.interpolationQuality != InterpolationQuality::Default)
+        context.setImageInterpolationQuality(descriptor.rendition.interpolationQuality);
     context.translate(destinationRect.location());
 
     if (destinationRect.size() != sourceRect.size())

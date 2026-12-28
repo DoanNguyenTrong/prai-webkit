@@ -92,38 +92,7 @@
 #include <WebCore/AppleVisualEffect.h>
 #endif
 
-namespace WebCore {
-namespace Style {
-
-constexpr LineWidth ComputedStyleProperties::initialBorderBottomWidth()
-{
-    return LineWidth { 3.0f };
-}
-
-constexpr LineWidth ComputedStyleProperties::initialBorderLeftWidth()
-{
-    return LineWidth { 3.0f };
-}
-
-constexpr LineWidth ComputedStyleProperties::initialBorderRightWidth()
-{
-    return LineWidth { 3.0f };
-}
-
-constexpr LineWidth ComputedStyleProperties::initialBorderTopWidth()
-{
-    return LineWidth { 3.0f };
-}
-
-constexpr LineWidth ComputedStyleProperties::initialColumnRuleWidth()
-{
-    return LineWidth { 3.0f };
-}
-
-constexpr LineWidth ComputedStyleProperties::initialOutlineWidth()
-{
-    return LineWidth { 3.0f };
-}
+namespace WebCore::Style {
 
 constexpr WebkitLineBoxContain ComputedStyleProperties::initialLineBoxContain()
 {
@@ -137,8 +106,7 @@ constexpr TextEmphasisPosition ComputedStyleProperties::initialTextEmphasisPosit
 
 constexpr PositionVisibility ComputedStyleProperties::initialPositionVisibility()
 {
-    return PositionVisibilityValue::AnchorsVisible;
+    return PositionVisibilityValue::AnchorVisible;
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

@@ -25,29 +25,14 @@
 
 #pragma once
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
-#include "WebGPUObjectDescriptorBase.h"
-#include <WebCore/WebGPUIntegralTypes.h>
-#include <WebCore/WebGPUTextureAspect.h>
-#include <WebCore/WebGPUTextureFormat.h>
-#include <WebCore/WebGPUTextureUsage.h>
-#include <WebCore/WebGPUTextureViewDimension.h>
-#include <optional>
+#include <WebCore/WebGPUCppAPI.h>
 
 namespace WebKit::WebGPU {
 
-struct TextureViewDescriptor : public ObjectDescriptorBase {
-    std::optional<WebCore::WebGPU::TextureFormat> format;
-    std::optional<WebCore::WebGPU::TextureViewDimension> dimension;
-    WebCore::WebGPU::TextureUsageFlags usage;
-    WebCore::WebGPU::TextureAspect aspect { WebCore::WebGPU::TextureAspect::All };
-    WebCore::WebGPU::IntegerCoordinate baseMipLevel { 0 };
-    std::optional<WebCore::WebGPU::IntegerCoordinate> mipLevelCount;
-    WebCore::WebGPU::IntegerCoordinate baseArrayLayer { 0 };
-    std::optional<WebCore::WebGPU::IntegerCoordinate> arrayLayerCount;
-};
+using TextureViewDescriptor = ::WebGPU::TextureViewDescriptor;
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

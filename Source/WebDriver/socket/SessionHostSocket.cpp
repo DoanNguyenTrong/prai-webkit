@@ -63,7 +63,7 @@ void SessionHost::sendWebInspectorEvent(const String& event)
     if (!m_clientID)
         return;
 
-    send(m_clientID.value(), byteCast<uint8_t>(event.utf8().span()));
+    send(m_clientID.value(), utf8Bytes(event));
 }
 
 #if PLATFORM(WIN)
@@ -175,9 +175,9 @@ void SessionHost::connectToBrowser(Function<void (std::optional<String> error)>&
     } else
         m_isRemoteBrowser = true;
 
-    m_clientID = connectInet(targetIp.utf8().data(), targetPort);
+    m_clientID = connectInet(makeUTF8CString(targetIp), targetPort);
     if (!m_clientID)
-        completionHandler(makeString(targetIp.utf8().span(), ':', targetPort, " is not reachable."_s));
+        completionHandler(makeString(makeUTF8CString(targetIp).span(), ':', targetPort, " is not reachable."_s));
     else
         completionHandler(std::nullopt);
 }
@@ -210,8 +210,8 @@ std::optional<Vector<SessionHost::Target>> SessionHost::parseTargetList(const st
     Vector<SessionHost::Target> targetList;
     for (const auto& itemObject : *result) {
         SessionHost::Target target;
-        String name;
-        String type;
+        RefPtr<StringImpl> name;
+        RefPtr<StringImpl> type;
         auto targetId = itemObject->getInteger("targetID"_s);
         if (!targetId
             || !itemObject->getString("name"_s, name)
@@ -220,7 +220,7 @@ std::optional<Vector<SessionHost::Target>> SessionHost::parseTargetList(const st
             continue;
 
         target.id = *targetId;
-        target.name = name.utf8();
+        target.name = makeUTF8CString(name);
         targetList.append(target);
     }
     return targetList;
@@ -267,12 +267,12 @@ void SessionHost::startAutomationSession(Function<void (bool, std::optional<Stri
     capabilitiesObject->setBoolean("acceptInsecureCerts"_s, m_capabilities.acceptInsecureCerts.value_or(false));
 
     auto messageObject = JSON::Object::create();
-    messageObject->setString("sessionID"_s, m_sessionID);
+    messageObject->setString("sessionID"_s, m_sessionID.impl());
     messageObject->setObject("capabilities"_s, capabilitiesObject);
 
     auto sendMessageEvent = JSON::Object::create();
     sendMessageEvent->setString("event"_s, "StartAutomationSession"_s);
-    sendMessageEvent->setString("message"_s, messageObject->toJSONString());
+    sendMessageEvent->setString("message"_s, messageObject->toJSONString().releaseImpl());
     sendWebInspectorEvent(sendMessageEvent->toJSONString());
 }
 
@@ -324,7 +324,7 @@ void SessionHost::sendMessageToBackend(const String& message)
     sendEvent->setString("event"_s, "SendMessageToBackend"_s);
     sendEvent->setInteger("connectionID"_s, m_connectionID);
     sendEvent->setInteger("targetID"_s, m_target.id);
-    sendEvent->setString("message"_s, message);
+    sendEvent->setString("message"_s, message.impl());
     sendWebInspectorEvent(sendEvent->toJSONString());
 }
 

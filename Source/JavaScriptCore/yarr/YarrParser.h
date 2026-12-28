@@ -37,7 +37,7 @@
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-namespace JSC { namespace Yarr {
+namespace JSC::Yarr {
 
 enum class CreateDisjunctionPurpose : uint8_t { NotForNextAlternative, ForNextAlternative };
 
@@ -48,9 +48,11 @@ enum class CharacterClassSetOp : uint8_t {
     Subtraction
 };
 
-template <class T> concept YarrSyntaxCheckable = requires (T& checker, Vector<Vector<char32_t>>& disjunctionStrings, const String& subpatternName) {
+template <class T> concept YarrSyntaxCheckable = requires (T& checker, Vector<Vector<char32_t>>& disjunctionStrings, StringImpl* subpatternName) {
     { checker.assertionBOL() } -> std::same_as<void>;
     { checker.assertionEOL() } -> std::same_as<void>;
+    { checker.assertionBOI() } -> std::same_as<void>;
+    { checker.assertionEOI(bool { }) } -> std::same_as<void>;
     { checker.assertionWordBoundary(bool { }) } -> std::same_as<void>;
     { checker.atomPatternCharacter(char32_t { }, bool { }) } -> std::same_as<void>;
     { checker.atomBuiltInCharacterClass(BuiltInCharacterClassID { }, bool { }) } -> std::same_as<void>;
@@ -66,7 +68,7 @@ template <class T> concept YarrSyntaxCheckable = requires (T& checker, Vector<Ve
     { checker.atomCharacterClassPopNested(bool { }) } -> std::same_as<void>;
     { checker.atomCharacterClassEnd() } -> std::same_as<void>;
     { checker.atomParenthesesSubpatternBegin(bool { }) } -> std::same_as<void>;
-    { checker.atomParenthesesSubpatternBegin(bool { }, std::optional<String> { }) } -> std::same_as<void>;
+    { checker.atomParenthesesSubpatternBegin(bool { }, std::optional<RefPtr<StringImpl>> { }) } -> std::same_as<void>;
     { checker.atomParentheticalAssertionBegin(bool { }, MatchDirection { }) } -> std::same_as<void>;
     { checker.atomParentheticalModifierBegin(OptionSet<Flags> { }, OptionSet<Flags> { }) } -> std::same_as<void>;
     { checker.atomParenthesesEnd() } -> std::same_as<void>;
@@ -84,13 +86,14 @@ template <class T> concept YarrSyntaxCheckable = requires (T& checker, Vector<Ve
 template<YarrSyntaxCheckable Delegate, typename CharType>
 class Parser {
 public:
-    Parser(Delegate& delegate, std::span<const CharType> pattern, CompileMode compileMode, unsigned backReferenceLimit, bool isNamedForwardReferenceAllowed)
+    Parser(Delegate& delegate, std::span<const CharType> pattern, CompileMode compileMode, unsigned backReferenceLimit, bool isNamedForwardReferenceAllowed, bool allowRegExpBufferBoundaries)
         : m_delegate(delegate)
         , m_data(pattern.data())
         , m_size(pattern.size())
         , m_compileMode(compileMode)
         , m_backReferenceLimit(backReferenceLimit)
         , m_isNamedForwardReferenceAllowed(isNamedForwardReferenceAllowed)
+        , m_allowRegExpBufferBoundaries(allowRegExpBufferBoundaries)
     {
     }
 
@@ -119,7 +122,7 @@ private:
     static constexpr char32_t errorCodePoint = 0xFFFFFFFFu;
 
     template<YarrSyntaxCheckable FriendDelegate>
-    friend ErrorCode parse(FriendDelegate&, StringView pattern, CompileMode, unsigned backReferenceLimit, bool isNamedForwardReferenceAllowed);
+    friend ErrorCode parse(FriendDelegate&, StringView pattern, CompileMode, unsigned backReferenceLimit, bool isNamedForwardReferenceAllowed, bool allowRegExpBufferBoundaries);
 
     enum class UnicodeParseContext : uint8_t { PatternCodePoint, GroupName };
 
@@ -134,7 +137,7 @@ private:
     };
 
     class NamedCaptureGroups {
-        typedef UncheckedKeyHashSet<String> GroupNameHashSet;
+        typedef HashSet<RefPtr<StringImpl>> GroupNameHashSet;
 
     public:
         NamedCaptureGroups()
@@ -143,7 +146,7 @@ private:
             m_activeCaptureGroupNames.grow(1);
         }
 
-        bool contains(String name)
+        bool contains(StringImpl* name)
         {
             return m_captureGroupNames.contains(name);
         }
@@ -192,7 +195,7 @@ private:
             m_activeCaptureGroupNames.removeLast();
         }
 
-        GroupNameHashSet::AddResult add(String name)
+        GroupNameHashSet::AddResult add(StringImpl* name)
         {
             m_captureGroupNames.add(name);
 
@@ -363,10 +366,12 @@ private:
 
         // parseEscape() should never call these delegate methods when
         // invoked with inCharacterClass set.
+        NO_RETURN_DUE_TO_ASSERT void assertionBOI() { RELEASE_ASSERT_NOT_REACHED(); }
+        NO_RETURN_DUE_TO_ASSERT void assertionEOI(bool) { RELEASE_ASSERT_NOT_REACHED(); }
         NO_RETURN_DUE_TO_ASSERT void assertionWordBoundary(bool) { RELEASE_ASSERT_NOT_REACHED(); }
         NO_RETURN_DUE_TO_ASSERT void atomBackReference(unsigned) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomNamedBackReference(const String&) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomNamedForwardReference(const String&) { RELEASE_ASSERT_NOT_REACHED(); }
+        NO_RETURN_DUE_TO_ASSERT void atomNamedBackReference(StringImpl*) { RELEASE_ASSERT_NOT_REACHED(); }
+        NO_RETURN_DUE_TO_ASSERT void atomNamedForwardReference(StringImpl*) { RELEASE_ASSERT_NOT_REACHED(); }
 
     private:
         Delegate& m_delegate;
@@ -445,6 +450,7 @@ private:
         bool nestedClassEnd()
         {
             flushCachedCharacterIfNeeded();
+            m_processingEscape = false;
 
             if (m_inverted && m_mayContainStrings)
                 m_errorCode = ErrorCode::NegatedClassSetMayContainStrings;
@@ -543,6 +549,7 @@ private:
         void afterSetOperand()
         {
             flushCachedCharacterIfNeeded();
+            m_processingEscape = false;
             m_state = ClassSetConstructionState::AfterSetOperand;
         }
 
@@ -669,10 +676,9 @@ private:
                 if (!unionOpActive)
                     m_errorCode = ErrorCode::InvalidClassSetOperation;
 
-                if (ch == '-')
+                if (!processingEscape && ch == '-')
                     m_errorCode = ErrorCode::InvalidClassSetOperation;
                 else {
-                    m_delegate.atomCharacterClassAtom(m_character);
                     switchFromDefaultOpToUnionOpIfNeeded();
                     processCharacter();
                 }
@@ -772,10 +778,12 @@ private:
 
         // parseEscape() should never call these delegate methods when
         // invoked with inCharacterClass set.
+        NO_RETURN_DUE_TO_ASSERT void assertionBOI() { RELEASE_ASSERT_NOT_REACHED(); }
+        NO_RETURN_DUE_TO_ASSERT void assertionEOI(bool) { RELEASE_ASSERT_NOT_REACHED(); }
         NO_RETURN_DUE_TO_ASSERT void assertionWordBoundary(bool) { RELEASE_ASSERT_NOT_REACHED(); }
         NO_RETURN_DUE_TO_ASSERT void atomBackReference(unsigned) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomNamedBackReference(const String&) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomNamedForwardReference(const String&) { RELEASE_ASSERT_NOT_REACHED(); }
+        NO_RETURN_DUE_TO_ASSERT void atomNamedBackReference(StringImpl*) { RELEASE_ASSERT_NOT_REACHED(); }
+        NO_RETURN_DUE_TO_ASSERT void atomNamedForwardReference(StringImpl*) { RELEASE_ASSERT_NOT_REACHED(); }
 
     private:
         Delegate& m_delegate;
@@ -842,10 +850,12 @@ private:
         bool mayContainStrings() { return m_mayContainStrings; }
 
         // parseEscape() should never call these delegate methods when parsing a class string disjunction.
+        NO_RETURN_DUE_TO_ASSERT void assertionBOI() { RELEASE_ASSERT_NOT_REACHED(); }
+        NO_RETURN_DUE_TO_ASSERT void assertionEOI(bool) { RELEASE_ASSERT_NOT_REACHED(); }
         NO_RETURN_DUE_TO_ASSERT void assertionWordBoundary(bool) { RELEASE_ASSERT_NOT_REACHED(); }
         NO_RETURN_DUE_TO_ASSERT void atomBackReference(unsigned) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomNamedBackReference(const String&) { RELEASE_ASSERT_NOT_REACHED(); }
-        NO_RETURN_DUE_TO_ASSERT void atomNamedForwardReference(const String&) { RELEASE_ASSERT_NOT_REACHED(); }
+        NO_RETURN_DUE_TO_ASSERT void atomNamedBackReference(StringImpl*) { RELEASE_ASSERT_NOT_REACHED(); }
+        NO_RETURN_DUE_TO_ASSERT void atomNamedForwardReference(StringImpl*) { RELEASE_ASSERT_NOT_REACHED(); }
         NO_RETURN_DUE_TO_ASSERT void atomBuiltInCharacterClass(BuiltInCharacterClassID, bool) { RELEASE_ASSERT_NOT_REACHED(); }
 
     private:
@@ -895,11 +905,13 @@ private:
      *    void atomPatternCharacter(char32_t ch, bool hyphenIsRange);
      *
      *   Optional methods based on parseEscapeMode:
+     *    void assertionBOI();
+     *    void assertionEOI(bool withOptionalLineTerminator);
      *    void assertionWordBoundary(bool invert);
      *    void atomBuiltInCharacterClass(BuiltInCharacterClassID classID, bool invert);
      *    void atomBackReference(unsigned subpatternId);
-     *    void atomNamedBackReference(const String& subpatternName);
-     *    void atomNamedForwardReference(const String& subpatternName);
+     *    void atomNamedBackReference(StringImpl* subpatternName);
+     *    void atomNamedForwardReference(StringImpl* subpatternName);
      */
     template<ParseEscapeMode parseEscapeMode, class EscapeDelegate>
     TokenType parseEscape(EscapeDelegate& delegate)
@@ -911,6 +923,29 @@ private:
         if (atEndOfPattern()) {
             m_errorCode = ErrorCode::EscapeUnterminated;
             return TokenType::NotAtom;
+        }
+
+        if (m_allowRegExpBufferBoundaries && isEitherUnicodeCompilation()) [[unlikely]] {
+            switch (peek()) {
+            case 'A':
+                consume();
+                if (parseEscapeMode != ParseEscapeMode::Normal) {
+                    m_errorCode = ErrorCode::InvalidIdentityEscape;
+                    return TokenType::Atom;
+                }
+                delegate.assertionBOI();
+                return TokenType::NotAtom;
+            case 'z':
+            case 'Z': {
+                char32_t escapeChar = consume();
+                if (parseEscapeMode != ParseEscapeMode::Normal) {
+                    m_errorCode = ErrorCode::InvalidIdentityEscape;
+                    return TokenType::Atom;
+                }
+                delegate.assertionEOI(/* withOptionalLineTerminator */ escapeChar == 'Z');
+                return TokenType::NotAtom;
+            }
+            }
         }
 
         switch (peek()) {
@@ -2106,7 +2141,7 @@ private:
         return n;
     }
 
-    std::optional<String> tryConsumeGroupName()
+    std::optional<RefPtr<StringImpl>> tryConsumeGroupName()
     {
         if (atEndOfPattern())
             return std::nullopt;
@@ -2122,7 +2157,7 @@ private:
             while (!atEndOfPattern()) {
                 ch = tryConsumeIdentifierCharacter();
                 if (ch == '>')
-                    return identifierBuilder.toString();
+                    return identifierBuilder.releaseStringImpl();
 
                 if (!isIdentifierPart(ch))
                     break;
@@ -2144,7 +2179,7 @@ private:
         }
 
         StringBuilder expressionBuilder;
-        String unicodePropertyName;
+        RefPtr<StringImpl> unicodePropertyName;
         bool foundEquals = false;
         unsigned errors = 0;
 
@@ -2160,13 +2195,13 @@ private:
                 }
 
                 if (foundEquals) {
-                    auto result = unicodeMatchPropertyValue(unicodePropertyName, expressionBuilder.toString());
+                    auto result = unicodeMatchPropertyValue(unicodePropertyName.get(), expressionBuilder.toString().impl());
                     if (!result)
                         m_errorCode = ErrorCode::InvalidUnicodePropertyExpression;
                     return result;
                 }
 
-                auto result = unicodeMatchProperty(expressionBuilder.toString(), m_compileMode);
+                auto result = unicodeMatchProperty(expressionBuilder.toString().impl(), m_compileMode);
                 if (!result)
                     m_errorCode = ErrorCode::InvalidUnicodePropertyExpression;
                 return result;
@@ -2176,8 +2211,7 @@ private:
             if (ch == '=') {
                 if (!foundEquals) {
                     foundEquals = true;
-                    unicodePropertyName = expressionBuilder.toString();
-                    expressionBuilder.clear();
+                    unicodePropertyName = expressionBuilder.releaseStringImpl();
                 } else
                     errors++;
             } else if (!isUnicodePropertyValueExpressionChar(ch))
@@ -2214,10 +2248,11 @@ private:
     unsigned m_maxSeenBackReference { 0 };
     unsigned m_numCaptures { 0 };
     bool m_isNamedForwardReferenceAllowed;
+    bool m_allowRegExpBufferBoundaries;
     bool m_kIdentityEscapeSeen { false };
     Vector<ParenthesesType, 16> m_parenthesesStack;
     NamedCaptureGroups m_namedCaptureGroups;
-    UncheckedKeyHashSet<String> m_forwardReferenceNames;
+    HashSet<RefPtr<StringImpl>> m_forwardReferenceNames;
 
     static constexpr unsigned maxPatternSize = 1024 * 1024; // Derived by empirical testing of compile time in PCRE and WREC.
     static constexpr unsigned maxCapturesCount = (1 << 16) / 2; // Derived from V8's configuration.
@@ -2275,13 +2310,13 @@ inline CompileMode compileMode(std::optional<OptionSet<Flags>> flags)
 }
 
 template<YarrSyntaxCheckable Delegate>
-ErrorCode parse(Delegate& delegate, const StringView pattern, CompileMode compileMode, unsigned backReferenceLimit = quantifyInfinite, bool isNamedForwardReferenceAllowed = true)
+ErrorCode parse(Delegate& delegate, const StringView pattern, CompileMode compileMode, unsigned backReferenceLimit = quantifyInfinite, bool isNamedForwardReferenceAllowed = true, bool allowRegExpBufferBoundaries = false)
 {
     if (pattern.is8Bit())
-        return Parser<Delegate, Latin1Character>(delegate, pattern.span8(), compileMode, backReferenceLimit, isNamedForwardReferenceAllowed).parse();
-    return Parser<Delegate, char16_t>(delegate, pattern.span16(), compileMode, backReferenceLimit, isNamedForwardReferenceAllowed).parse();
+        return Parser<Delegate, Latin1Character>(delegate, pattern.span8(), compileMode, backReferenceLimit, isNamedForwardReferenceAllowed, allowRegExpBufferBoundaries).parse();
+    return Parser<Delegate, char16_t>(delegate, pattern.span16(), compileMode, backReferenceLimit, isNamedForwardReferenceAllowed, allowRegExpBufferBoundaries).parse();
 }
 
-} } // namespace JSC::Yarr
+} // namespace JSC::Yarr
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END

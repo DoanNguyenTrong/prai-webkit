@@ -33,6 +33,7 @@
 #include "ICStatusUtils.h"
 #include "InlineCacheCompiler.h"
 #include "PropertyInlineCache.h"
+#include <wtf/Borrow.h>
 #include <wtf/ListDump.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -59,7 +60,6 @@ InByStatus InByStatus::computeFor(CodeBlock* profiledBlock, ICStatusMap& map, By
 
 #if ENABLE(DFG_JIT)
     result = computeForPropertyInlineCacheWithoutExitSiteFeedback(locker, profiledBlock, map.get(CodeOrigin(bytecodeIndex)).propertyCache, callExitSiteData, codeOrigin);
-
     if (!result.takesSlowPath() && didExit)
         return InByStatus(TakesSlowPath);
 #else
@@ -200,7 +200,8 @@ InByStatus InByStatus::computeForPropertyInlineCacheWithoutExitSiteFeedback(cons
                 return InByStatus(TakesSlowPath);
             }
 
-            ComplexGetStatus complexGetStatus = ComplexGetStatus::computeFor(structure, access.conditionSet(), access.uid());
+            bool isPrivate = propertyCache->accessType == AccessType::HasPrivateName;
+            ComplexGetStatus complexGetStatus = ComplexGetStatus::computeFor(structure, access.conditionSet(), access.uid(), isPrivate);
             switch (complexGetStatus.kind()) {
             case ComplexGetStatus::ShouldSkip:
                 continue;
@@ -217,6 +218,7 @@ InByStatus InByStatus::computeForPropertyInlineCacheWithoutExitSiteFeedback(cons
                     return InByStatus(TakesSlowPath);
                 }
 
+                ASSERT(!isPrivate || isValidOffset(complexGetStatus.offset()) == (access.type() == AccessCase::InHit));
                 InByVariant variant(
                     access.identifier(), StructureSet(structure), complexGetStatus.offset(),
                     complexGetStatus.conditionSet());
@@ -312,10 +314,10 @@ void InByStatus::markIfCheap(Visitor& visitor)
 template void InByStatus::markIfCheap(AbstractSlotVisitor&);
 template void InByStatus::markIfCheap(SlotVisitor&);
 
-bool InByStatus::finalize(VM& vm)
+bool InByStatus::isStillLive(VM& vm)
 {
     for (InByVariant& variant : m_variants) {
-        if (!variant.finalize(vm))
+        if (!variant.isStillLive(vm))
             return false;
     }
     return true;
@@ -346,7 +348,7 @@ void InByStatus::dump(PrintStream& out) const
         out.print("TakesSlowPath");
         break;
     }
-    out.print(", ", listDump(m_variants), ")");
+    out.print(", ", listDump(borrow(m_variants)), ")");
 }
 
 } // namespace JSC

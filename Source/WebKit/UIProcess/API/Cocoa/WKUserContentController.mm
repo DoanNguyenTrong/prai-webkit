@@ -28,7 +28,7 @@
 
 #import "APIContentWorld.h"
 #import "InjectUserScriptImmediately.h"
-#import "JavaScriptEvaluationResult.h"
+#import "JavaScriptEvaluationResultUIProcess.h"
 #import "WKContentRuleListInternal.h"
 #import "WKContentWorldInternal.h"
 #import "WKFrameInfoInternal.h"
@@ -47,7 +47,6 @@
 #import <WebCore/SecurityOrigin.h>
 #import <WebCore/SecurityOriginData.h>
 #import <WebCore/SerializedScriptValue.h>
-#import <WebCore/WebCoreObjCExtras.h>
 #import <wtf/Scope.h>
 #import <wtf/TZoneMallocInlines.h>
 #import <wtf/cocoa/SpanCocoa.h>
@@ -67,11 +66,10 @@ WK_OBJECT_DISABLE_DISABLE_KVC_IVAR_ACCESS;
     return self;
 }
 
+WK_OBJECT_DEALLOC_ON_MAIN_THREAD(WKUserContentController);
+
 - (void)dealloc
 {
-    if (WebCoreObjCScheduleDeallocateOnMainRunLoop(WKUserContentController.class, self))
-        return;
-
     SUPPRESS_UNRETAINED_ARG _userContentControllerProxy->~WebUserContentControllerProxy();
 
     [super dealloc];
@@ -149,16 +147,16 @@ public:
     {
     }
 
-    void didPostMessage(WebKit::WebPageProxy& page, WebKit::FrameInfoData&& frameInfoData, API::ContentWorld& world, WebKit::JavaScriptEvaluationResult&& jsMessage, CompletionHandler<void(Expected<WebKit::JavaScriptEvaluationResult, String>&&)>&& replyHandler) final
+    void didPostMessage(WebKit::WebPageProxy& page, WebKit::FrameInfoData&& frameInfoData, API::ContentWorld& world, WebKit::JavaScriptEvaluationResult&& jsMessage, CompletionHandler<void(std::expected<WebKit::JavaScriptEvaluationResult, String>&&)>&& replyHandler) final
     {
         @autoreleasepool {
             if (!page.cocoaView())
                 return replyHandler(makeUnexpected("The WKWebView was deallocated before the message was delivered"_s));
 
-            RetainPtr message = wrapper(API::ScriptMessage::create(jsMessage.toID(), page, API::FrameInfo::create(WTF::move(frameInfoData)), RetainPtr { m_name }, world));
+            RetainPtr message = wrapper(API::ScriptMessage::create(WebKit::toID(WTF::move(jsMessage)), page, API::FrameInfo::create(WTF::move(frameInfoData)), RetainPtr { m_name }, world));
 
             if (m_supportsAsyncReply) {
-                __block auto handler = CompletionHandlerWithFinalizer<void(Expected<WebKit::JavaScriptEvaluationResult, String>&&)>(WTF::move(replyHandler), [](auto& function) {
+                __block auto handler = CompletionHandlerWithFinalizer<void(std::expected<WebKit::JavaScriptEvaluationResult, String>&&)>(WTF::move(replyHandler), [](auto& function) {
                     function(makeUnexpected("WKWebView API client did not respond to this postMessage"_s));
                 });
                 [(id<WKScriptMessageHandlerWithReply>)m_handler.get() userContentController:m_controller.get() didReceiveScriptMessage:message.get() replyHandler:^(id result, NSString *errorMessage) {
@@ -168,7 +166,7 @@ public:
                     if (errorMessage)
                         return handler(makeUnexpected(errorMessage));
 
-                    auto extracted = WebKit::JavaScriptEvaluationResult::extract(result);
+                    auto extracted = WebKit::extractJavaScriptEvaluationResult(result);
                     if (!extracted)
                         return handler(makeUnexpected("The result value passed back from the WKWebView API client was unable to be serialized"_s));
                     handler(WTF::move(*extracted));
@@ -260,7 +258,7 @@ private:
 
     RefPtr<WebCore::SharedMemory> sharedMemory;
     if (isInReadOnlyRegion(dataSpan))
-        sharedMemory = WebCore::SharedMemory::wrapMap(dataSpan, WebCore::SharedMemoryProtection::ReadOnly);
+        sharedMemory = WebCore::SharedMemory::wrapMapWithZeroedEdges(dataSpan);
 
     if (!sharedMemory) {
         // If we have a Data, wrapping it can possibly give us a memory usage win.

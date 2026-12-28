@@ -220,15 +220,15 @@ void SpielSpeechWrapper::speakUtterance(RefPtr<PlatformSpeechSynthesisUtterance>
 
     const auto& uri = utterance->voice()->voiceURI();
     if (!m_voices.contains(uri)) {
-        GST_ERROR("Unknown voice URI: %s", uri.utf8().data());
+        GST_ERROR("Unknown voice URI: %s", uri);
         ASSERT_NOT_REACHED();
         return;
     }
 
     // TODO: Detect whether the utterance text is XML and enable SSML if that is the case.
     auto voice = m_voices.get(uri);
-    GRefPtr spielUtterance = adoptGRef(spiel_utterance_new(utterance->text().utf8().data()));
-    spiel_utterance_set_language(spielUtterance.get(), utterance->lang().utf8().data());
+    GRefPtr spielUtterance = adoptGRef(spiel_utterance_new(makeUTF8CString(utterance->text()).legacyCStringPointer()));
+    spiel_utterance_set_language(spielUtterance.get(), makeUTF8CString(utterance->lang()).legacyCStringPointer());
     spiel_utterance_set_voice(spielUtterance.get(), voice);
     spiel_utterance_set_volume(spielUtterance.get(), utterance->volume());
     spiel_utterance_set_pitch(spielUtterance.get(), utterance->pitch());
@@ -265,11 +265,11 @@ PlatformSpeechSynthesizer::~PlatformSpeechSynthesizer() = default;
 void PlatformSpeechSynthesizer::initializeVoiceList()
 {
     if (!m_platformSpeechWrapper) {
-        m_platformSpeechWrapper = makeUnique<SpielSpeechWrapper>(*this, [&] {
+        lazyInitialize(m_platformSpeechWrapper, makeUnique<SpielSpeechWrapper>(*this, [&] {
             m_voiceList = m_platformSpeechWrapper->initializeVoiceList();
             if (RefPtr speechClient = client())
                 speechClient->voicesDidChange();
-        });
+        }));
         return;
     }
     m_voiceList = m_platformSpeechWrapper->initializeVoiceList();
@@ -292,9 +292,9 @@ void PlatformSpeechSynthesizer::resume()
 void PlatformSpeechSynthesizer::speak(RefPtr<PlatformSpeechSynthesisUtterance>&& utterance)
 {
     if (!m_platformSpeechWrapper) {
-        m_platformSpeechWrapper = makeUnique<SpielSpeechWrapper>(*this, [&, utterance = WTF::move(utterance)]() mutable {
+        lazyInitialize(m_platformSpeechWrapper, makeUnique<SpielSpeechWrapper>(*this, [&, utterance = WTF::move(utterance)]() mutable {
             m_platformSpeechWrapper->speakUtterance(WTF::move(utterance));
-        });
+        }));
         return;
     }
     m_platformSpeechWrapper->speakUtterance(WTF::move(utterance));

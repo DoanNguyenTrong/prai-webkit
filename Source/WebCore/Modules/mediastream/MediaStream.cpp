@@ -41,6 +41,7 @@
 #include "Page.h"
 #include "RealtimeMediaSource.h"
 #include "ScriptWrappableInlines.h"
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
@@ -62,14 +63,10 @@ Ref<MediaStream> MediaStream::create(Document& document, MediaStream& stream)
 Ref<MediaStream> MediaStream::create(Document& document, Vector<Ref<MediaStreamTrack>>&& tracks, CheckDuplicate checkDuplicate)
 {
     if (checkDuplicate == CheckDuplicate::Yes) {
-        HashSet<MediaStreamTrack*> existingTracks;
-        Vector<size_t> tracksToRemove;
-        for (size_t counter = 0; counter < tracks.size(); ++counter) {
-            if (!existingTracks.add(tracks[counter].ptr()).isNewEntry)
-                tracksToRemove.append(counter);
-        }
-        for (auto iterator = tracksToRemove.rbegin(); iterator != tracksToRemove.rend(); ++iterator)
-            tracks.removeAt(*iterator);
+        HashSet<Ref<MediaStreamTrack>> existingTracks;
+        tracks.removeAllMatching([&](auto& track) {
+            return !existingTracks.add(track).isNewEntry;
+        });
     }
 
     auto mediaStream = adoptRef(*new MediaStream(document, WTF::move(tracks)));
@@ -97,7 +94,7 @@ MediaStream::MediaStream(Document& document, Vector<Ref<MediaStreamTrack>>&& tra
     // This constructor preserves MediaStreamTrack instances and must be used by calls originating
     // from the JavaScript MediaStream constructor.
 
-    for (auto& track : m_tracks)
+    for (Ref track : borrow(m_tracks))
         track->setMediaStreamId(id());
 
     setIsActive(m_private->active());
@@ -128,8 +125,9 @@ MediaStream::~MediaStream()
     m_isActive = false;
     m_private->removeObserver(*this);
     if (WeakPtr document = this->document()) {
+        // Don't ref the document here since it may have already started destruction.
         if (m_isWaitingUntilMediaCanStart)
-            document->removeMediaCanStartListener(*this);
+            SUPPRESS_UNCOUNTED_ARG document->removeMediaCanStartListener(*this);
     }
 }
 
@@ -141,8 +139,7 @@ RefPtr<MediaStream> MediaStream::clone()
     if (!document)
         return nullptr;
 
-    Vector<Ref<MediaStreamTrack>> clonedTracks;
-    clonedTracks.reserveInitialCapacity(m_tracks.size());
+    Vector<Ref<MediaStreamTrack>> clonedTracks(ReserveCapacityTag { }, m_tracks.size());
     for (Ref track : m_tracks) {
         if (auto clone = track->clone())
             clonedTracks.append(clone.releaseNonNull());
@@ -169,7 +166,7 @@ void MediaStream::removeTrack(MediaStreamTrack& track)
     }
 }
 
-MediaStreamTrack* MediaStream::getTrackById(String id)
+MediaStreamTrack* MediaStream::getTrackById(const String& id)
 {
     auto position = m_tracks.findIf([&](auto& track) {
         return track->id() == id;
@@ -251,8 +248,9 @@ void MediaStream::didRemoveTrack(MediaStreamTrackPrivate& trackPrivate)
     }
 }
 
-void MediaStream::addTrackFromPlatform(Ref<MediaStreamTrack>&& track)
+void MediaStream::addTrackFromPlatform(Ref<MediaStreamTrack>&& trackMoveIn)
 {
+    Ref track = WTF::move(trackMoveIn);
     ALWAYS_LOG(LOGIDENTIFIER, track->logIdentifier());
     ASSERT(m_allowEventTracks == AllowEventTracks::Yes);
 
@@ -277,7 +275,7 @@ RefPtr<MediaStreamTrack> MediaStream::internalTakeTrack(const String& trackId)
     if (position == notFound)
         return nullptr;
 
-    RefPtr track = m_tracks[position].get();
+    Ref track = m_tracks[position];
     m_tracks.removeAt(position);
 
     return track;

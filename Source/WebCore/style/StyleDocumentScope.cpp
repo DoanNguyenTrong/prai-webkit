@@ -33,6 +33,7 @@
 #include "CSSKeyframesRule.h"
 #include "CSSStyleSheet.h"
 #include "ContainerNodeInlines.h"
+#include "ContainerQueryEvaluator.h"
 #include "DocumentInlines.h"
 #include "DocumentView.h"
 #include "Element.h"
@@ -40,26 +41,28 @@
 #include "ElementChildIteratorInlines.h"
 #include "ElementRareData.h"
 #include "InspectorInstrumentation.h"
+#include "LocalFrameView.h"
 #include "MatchResultCache.h"
 #include "RenderBoxInlines.h"
 #include "RenderElementStyleInlines.h"
 #include "RenderLayer.h"
+#include "RenderLayerScrollableArea.h"
 #include "RenderObjectInlines.h"
 #include "RenderView.h"
 #include "RuleSet.h"
 #include "ScriptDisallowedScope.h"
+#include "ScrollableArea.h"
 #include "ShadowRoot.h"
 #include "StyleableInlines.h"
 #include "StyleCustomPropertyRegistry.h"
+#include "StyleEnvironmentVariables.h"
 #include "StyleInvalidator.h"
 #include "StyleResolver.h"
 #include "StyleSheetContents.h"
 #include <wtf/SetForScope.h>
 #include <wtf/TZoneMallocInlines.h>
 
-namespace WebCore {
-
-namespace Style {
+namespace WebCore::Style {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(DocumentScope);
 
@@ -78,21 +81,22 @@ void DocumentScope::createDocumentResolver()
     SetForScope isUpdatingStyleResolver { m_isUpdatingStyleResolver, true };
     ScriptDisallowedScope::InMainThread scriptDisallowedScope;
 
-    m_resolver = Resolver::create(m_document, Resolver::ScopeType::Document);
+    Ref resolver = Resolver::create(m_document, Resolver::ScopeType::Document);
+    m_resolver = resolver.copyRef();
 
     if (!m_dynamicViewTransitionsStyle)
         m_dynamicViewTransitionsStyle = RuleSet::create();
 
-    m_resolver->ruleSets().setDynamicViewTransitionsStyle(m_dynamicViewTransitionsStyle.get());
+    resolver->ruleSets().setDynamicViewTransitionsStyle(protect(m_dynamicViewTransitionsStyle).get());
 
     for (auto& keyframes : m_viewTransitionKeyframes)
-        m_resolver->addKeyframeStyle(keyframes.copyRef());
+        resolver->addKeyframeStyle(keyframes.copyRef());
 
     protect(m_document->fontSelector())->buildStarted();
 
-    m_resolver->ruleSets().initializeUserStyle();
-    m_resolver->addCurrentSVGFontFaceRules();
-    m_resolver->appendAuthorStyleSheets(m_activeStyleSheets);
+    resolver->ruleSets().initializeUserStyle();
+    resolver->addCurrentSVGFontFaceRules();
+    resolver->appendAuthorStyleSheets(m_activeStyleSheets);
 
     protect(m_document->fontSelector())->buildCompleted();
 }
@@ -117,8 +121,9 @@ void DocumentScope::addViewTransitionKeyframes(Ref<StyleRuleKeyframes>&& rule)
 void DocumentScope::releaseMemory()
 {
     ScriptDisallowedScope::InMainThread scriptDisallowedScope;
-    for (auto& descendantShadowRoot : m_document->inDocumentShadowRoots())
-        const_cast<ShadowRoot&>(descendantShadowRoot).styleScope().releaseMemory();
+    for (Ref descendantShadowRoot : m_document->inDocumentShadowRoots()) {
+        protect(const_cast<ShadowRoot&>(descendantShadowRoot.get()).styleScope())->releaseMemory();
+    }
 
     Scope::releaseMemory();
 
@@ -137,7 +142,7 @@ void DocumentScope::setPreferredStylesheetSetName(const WTF::String& name)
 auto DocumentScope::mediaQueryViewportStateForDocument(const Document& document) -> MediaQueryViewportState
 {
     // These things affect evaluation of viewport dependent media queries.
-    return { document.view()->layoutSize(), document.frame()->pageZoomFactor(), document.printing() };
+    return { protect(document.view())->layoutSize(), document.frame()->pageZoomFactor(), document.printing() };
 }
 
 void DocumentScope::evaluateMediaQueriesForViewportChange()
@@ -177,16 +182,16 @@ auto DocumentScope::collectResolverScopes() -> ResolverScopes
 
     ScriptDisallowedScope::InMainThread scriptDisallowedScope;
     for (Ref shadowRoot : m_document->inDocumentShadowRoots()) {
-        auto& scope = const_cast<ShadowRoot&>(shadowRoot.get()).styleScope();
+        CheckedRef scope = const_cast<ShadowRoot&>(shadowRoot.get()).styleScope();
 
-        if (RefPtr resolver = scope.resolverIfExists())
-            resolverScopes.add(*resolver, Vector<WeakPtr<Scope>> { }).iterator->value.append(&scope);
+        if (RefPtr resolver = scope->resolverIfExists())
+            resolverScopes.add(*resolver, Vector<WeakPtr<Scope>> { }).iterator->value.append(scope.ptr());
     }
     return resolverScopes;
 }
 
 template <typename TestFunction>
-void DocumentScope::evaluateMediaQueries(TestFunction&& testFunction)
+void DocumentScope::evaluateMediaQueries(NOESCAPE const TestFunction& testFunction)
 {
     bool hadChanges = false;
 
@@ -201,11 +206,11 @@ void DocumentScope::evaluateMediaQueries(TestFunction&& testFunction)
             switch (evaluationChanges->type) {
             case DynamicMediaQueryEvaluationChanges::Type::InvalidateStyle: {
                 Invalidator invalidator(evaluationChanges->invalidationRuleSets);
-                invalidator.invalidateStyle(*scope);
+                invalidator.invalidateStyle(protect(*scope));
                 break;
             }
             case DynamicMediaQueryEvaluationChanges::Type::ResetStyle:
-                scope->scheduleUpdate(UpdateType::ContentsOrInterpretation);
+                protect(scope)->scheduleUpdate(UpdateType::ContentsOrInterpretation);
                 break;
             }
         }
@@ -223,8 +228,9 @@ void DocumentScope::didChangeStyleSheetEnvironment()
     m_sharedShadowTreeResolvers.clear();
 
     ScriptDisallowedScope::InMainThread scriptDisallowedScope;
-    for (auto& descendantShadowRoot : m_document->inDocumentShadowRoots())
-        const_cast<ShadowRoot&>(descendantShadowRoot).styleScope().scheduleUpdate(UpdateType::ContentsOrInterpretation);
+    for (Ref descendantShadowRoot : m_document->inDocumentShadowRoots()) {
+        protect(const_cast<ShadowRoot&>(descendantShadowRoot.get()).styleScope())->scheduleUpdate(UpdateType::ContentsOrInterpretation);
+    }
 
     m_document->invalidateCachedCSSParserContext();
     m_document->invalidateCachedInitialStyle();
@@ -238,8 +244,9 @@ void DocumentScope::didChangeExtensionStyleSheets()
     // content extension processing. In this case we schedule an asyncronous full stylesheet update.
     // FIXME: We should defer all resource loading after style resolution completes.
     ScriptDisallowedScope::InMainThread scriptDisallowedScope;
-    for (auto& descendantShadowRoot : m_document->inDocumentShadowRoots())
-        const_cast<ShadowRoot&>(descendantShadowRoot).styleScope().scheduleUpdate(UpdateType::FullForExtensionStyleSheets);
+    for (Ref descendantShadowRoot : m_document->inDocumentShadowRoots()) {
+        protect(const_cast<ShadowRoot&>(descendantShadowRoot.get()).styleScope())->scheduleUpdate(UpdateType::FullForExtensionStyleSheets);
+    }
 
     scheduleUpdate(UpdateType::FullForExtensionStyleSheets);
 }
@@ -250,8 +257,37 @@ bool DocumentScope::invalidateForLayoutDependencies(LayoutDependencyUpdateContex
     didInvalidate |= invalidateForContainerDependencies(context);
     didInvalidate |= invalidateForAnchorDependencies(context);
     didInvalidate |= invalidateForPositionTryFallbacks(context);
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    invalidateForSmartImageResizer(context, didInvalidate);
+#endif
     return didInvalidate;
 }
+
+#if ENABLE(ADAPTIVE_DARK_MODE)
+void DocumentScope::invalidateForSmartImageResizer(LayoutDependencyUpdateContext& context, bool& didInvalidate)
+{
+    // Tile detection depends on layout, but shouldn't ever *change* layout, so only
+    // invalidate once the dependencies above have finished since they will change geometry.
+    if (didInvalidate)
+        return;
+
+    auto shouldInvalidate = [&] {
+        if (m_document->inRenderTreeUpdate())
+            return false;
+
+        if (std::exchange(context.didUpdateForSmartImageResizer, true))
+            return false;
+
+        CheckedPtr renderView = m_document->renderView();
+        if (!renderView)
+            return false;
+
+        return renderView->updateForSmartImageResizer() == DidInvalidateStyle::Yes;
+    };
+
+    didInvalidate |= shouldInvalidate();
+}
+#endif
 
 bool DocumentScope::invalidateForContainerDependencies(LayoutDependencyUpdateContext& context)
 {
@@ -263,8 +299,8 @@ bool DocumentScope::invalidateForContainerDependencies(LayoutDependencyUpdateCon
 
     Vector<CheckedPtr<Element>> containersToInvalidate;
 
-    for (auto& containerRenderer : m_document->renderView()->containerQueryBoxes()) {
-        CheckedPtr containerElement = containerRenderer.element();
+    for (CheckedRef containerRenderer : m_document->renderView()->containerQueryBoxes()) {
+        CheckedPtr containerElement = containerRenderer->element();
 
         // Invalidation uses real elements, replace ::before/::after with its host.
         if (auto* pseudoElement = dynamicDowncast<PseudoElement>(containerElement.get()))
@@ -273,10 +309,10 @@ bool DocumentScope::invalidateForContainerDependencies(LayoutDependencyUpdateCon
         if (!containerElement)
             continue;
 
-        auto size = containerRenderer.logicalSize();
+        auto size = ContainerQueryEvaluator::queryContainerLogicalSize(containerRenderer);
 
         auto sizeChanged = [&](LayoutSize oldSize) {
-            auto& type = containerRenderer.style().containerType();
+            auto& type = containerRenderer->style().containerType();
             if (type.hasInlineSize())
                 return size.width() != oldSize.width();
             if (type.hasSize())
@@ -293,9 +329,94 @@ bool DocumentScope::invalidateForContainerDependencies(LayoutDependencyUpdateCon
     }
 
     for (auto& toInvalidate : containersToInvalidate)
-        toInvalidate->invalidateForQueryContainerSizeChange();
+        toInvalidate->invalidateForQueryContainerChange();
 
     return !containersToInvalidate.isEmpty();
+}
+
+// The scroll state a scroll-state query container exposes: which edges it can still be scrolled
+// toward, and which it was most recently scrolled toward.
+static DocumentScope::ScrollState scrollStateFor(const RenderBox& containerRenderer)
+{
+    CheckedPtr<const ScrollableArea> scrollableArea;
+    bool canScrollHorizontally = false;
+    bool canScrollVertically = false;
+
+    if (containerRenderer.isDocumentElementRenderer()) {
+        // In standards mode the document element scrolls the viewport, which is driven by the frame
+        // view rather than the element's own layer.
+        auto& frameView = containerRenderer.view().frameView();
+        scrollableArea = &frameView;
+        canScrollHorizontally = frameView.horizontalScrollbarMode() != ScrollbarMode::AlwaysOff;
+        canScrollVertically = frameView.verticalScrollbarMode() != ScrollbarMode::AlwaysOff;
+    } else if (CheckedPtr layer = containerRenderer.layer()) {
+        scrollableArea = layer->scrollableArea();
+        // Only auto and scroll overflow are reachable through user initiated scrolling, which is what
+        // the feature queries; scrollable never matches a hidden container.
+        canScrollHorizontally = containerRenderer.scrollsOverflowX();
+        canScrollVertically = containerRenderer.scrollsOverflowY();
+    }
+
+    if (!scrollableArea)
+        return { };
+
+    auto scrollPosition = scrollableArea->scrollPosition();
+    auto minimumScrollPosition = scrollableArea->minimumScrollPosition();
+    auto maximumScrollPosition = scrollableArea->maximumScrollPosition();
+
+    return {
+        // Top, right, bottom, left.
+        {
+            canScrollVertically && scrollPosition.y() > minimumScrollPosition.y(),
+            canScrollHorizontally && scrollPosition.x() < maximumScrollPosition.x(),
+            canScrollVertically && scrollPosition.y() < maximumScrollPosition.y(),
+            canScrollHorizontally && scrollPosition.x() > minimumScrollPosition.x()
+        },
+        scrollableArea->scrolledDirections()
+    };
+}
+
+// https://drafts.csswg.org/css-conditional-5/#updating-scroll-state
+// Reading live scroll state during style resolution would allow layout cycles, since a scroll-state
+// query can change style, which changes layout, which changes the scroll state. Instead the state is
+// snapshotted here, after layout, and that snapshot is what evaluation sees until the next snapshot.
+void DocumentScope::updateScrollStateSnapshots()
+{
+    CheckedPtr renderView = m_document->renderView();
+    if (!renderView)
+        return;
+
+    auto previousScrollStates = WTF::move(m_queryContainerScrollStatesOnLastUpdate);
+    m_queryContainerScrollStatesOnLastUpdate.clear();
+
+    Vector<CheckedPtr<Element>> containersToInvalidate;
+
+    for (CheckedRef containerRenderer : renderView->scrollStateQueryBoxes()) {
+        CheckedPtr containerElement = containerRenderer->element();
+        if (!containerElement)
+            continue;
+
+        auto scrollState = scrollStateFor(containerRenderer);
+
+        auto it = previousScrollStates.find(*containerElement);
+        // A container seen for the first time is always invalidated, even when its state matches the
+        // default that evaluation falls back to: the first style resolution ran before this container
+        // had a renderer, so its queries evaluated to false and need resolving again.
+        bool changed = it == previousScrollStates.end() || it->value != scrollState;
+
+        m_queryContainerScrollStatesOnLastUpdate.add(*containerElement, scrollState);
+
+        if (changed)
+            containersToInvalidate.append(containerElement);
+    }
+
+    for (auto& toInvalidate : containersToInvalidate)
+        toInvalidate->invalidateForQueryContainerChange();
+}
+
+auto DocumentScope::scrollStateSnapshotFor(const Element& element) const -> ScrollState
+{
+    return m_queryContainerScrollStatesOnLastUpdate.get(element);
 }
 
 bool DocumentScope::invalidateForAnchorDependencies(LayoutDependencyUpdateContext& context)
@@ -308,7 +429,7 @@ bool DocumentScope::invalidateForAnchorDependencies(LayoutDependencyUpdateContex
 
     Vector<CheckedRef<Element>> anchoredElementsToInvalidate;
 
-    if (m_document->renderView()->anchors().isEmptyIgnoringNullReferences())
+    if (m_document->renderView()->anchors().computeIsEmpty())
         return false;
 
     auto anchorMap = AnchorPositionEvaluator::makeAnchorPositionedForAnchorMap(m_anchorPositionedToAnchorMap);
@@ -318,14 +439,14 @@ bool DocumentScope::invalidateForAnchorDependencies(LayoutDependencyUpdateContex
         result.absoluteRect = anchorRenderer.absoluteBoundingBoxRect();
         // Include containing block sizes as anchor function insets may be computed against any side and if they change
         // we need to invalidate.
-        for (auto* containingBlock = anchorRenderer.containingBlock(); containingBlock; containingBlock = containingBlock->containingBlock()) {
+        for (CheckedPtr containingBlock = anchorRenderer.containingBlock(); containingBlock; containingBlock = containingBlock->containingBlock()) {
             if (containingBlock->canContainAbsolutelyPositionedObjects())
                 result.containingBlockSizes.append(containingBlock->contentBoxSize());
         }
         return result;
     };
 
-    for (auto& anchorRenderer : m_document->renderView()->anchors()) {
+    for (CheckedRef anchorRenderer : m_document->renderView()->anchors()) {
         auto anchorPosition = makeAnchorPosition(anchorRenderer);
         m_anchorPositionsOnLastUpdate.add(anchorRenderer, anchorPosition);
 
@@ -362,11 +483,11 @@ bool DocumentScope::invalidateForPositionTryFallbacks(LayoutDependencyUpdateCont
 
     bool invalidated = false;
 
-    for (auto& box : m_document->renderView()->positionTryBoxes()) {
+    for (CheckedRef box : m_document->renderView()->positionTryBoxes()) {
         if (!AnchorPositionEvaluator::overflowsInsetModifiedContainingBlock(box))
             continue;
 
-        CheckedPtr element = box.element();
+        CheckedPtr element = box->element();
         if (auto* pseudoElement = dynamicDowncast<PseudoElement>(element.get()))
             element = pseudoElement->hostElement();
 
@@ -386,6 +507,13 @@ MatchResultCache& DocumentScope::matchResultCache()
     if (!m_matchResultCache)
         m_matchResultCache = makeUnique<MatchResultCache>();
     return *m_matchResultCache;
+}
+
+EnvironmentVariables& DocumentScope::environmentVariables() const
+{
+    if (!m_environmentVariables)
+        lazyInitialize(m_environmentVariables, makeUnique<EnvironmentVariables>(m_document.get()));
+    return *m_environmentVariables;
 }
 
 void DocumentScope::updateAnchorPositioningStateAfterStyleResolution()
@@ -413,5 +541,4 @@ void DocumentScope::forgetLastSuccessfulPositionOptionIndex(const Styleable& sty
     m_lastSuccessfulPositionOptionIndexes.remove(styleable);
 }
 
-}
 }

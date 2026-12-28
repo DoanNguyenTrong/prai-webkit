@@ -27,14 +27,14 @@
 
 #include "CSSCalcOperator.h"
 #include "CSSValueKeywords.h"
+#include <algorithm>
 #include <numbers>
 #include <numeric>
 #include <ranges>
 #include <wtf/Forward.h>
 #include <wtf/MathExtras.h>
 
-namespace WebCore {
-namespace CSSCalc {
+namespace WebCore::CSSCalc {
 
 // This file contains an implementation of math operations used by CSSCalc::Tree and Style::Calculation::Tree.
 
@@ -408,11 +408,11 @@ template<> struct OperatorExecutor<Operator::Hypot> {
             return std::numeric_limits<double>::quiet_NaN();
         if (range.size() == 1)
             return std::abs(*range.begin());
-        double sum = 0;
-        for (double value : range) {
-            sum += (value * value);
-        }
-        return std::sqrt(sum);
+        return std::ranges::fold_left(range, 0.0, [](double a, double b) {
+            if (std::isnan(a) || std::isnan(b))
+                return std::numeric_limits<double>::quiet_NaN();
+            return std::hypot(a, b);
+        });
     }
 
     template<typename T, std::invocable<const T&> Functor> double operator()(const Vector<T>& range, Functor&& functor)
@@ -560,5 +560,4 @@ template<> struct OperatorExecutor<Operator::Random> {
     }
 };
 
-} // namespace CSSCalc
-} // namespace WebCore
+} // namespace WebCore::CSSCalc

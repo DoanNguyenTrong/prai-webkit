@@ -27,14 +27,11 @@
 #include "RenderIFrame.h"
 
 #include "HTMLIFrameElement.h"
-#include "HTMLNames.h"
 #include "LocalFrame.h"
 #include "LocalFrameView.h"
 #include "RenderBoxInlines.h"
 #include "RenderBoxModelObjectInlines.h"
-#include "RenderView.h"
 #include "RenderWidgetInlines.h"
-#include "Settings.h"
 #include "StyleComputedStyle+GettersInlines.h"
 #include <wtf/StackStats.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -43,9 +40,8 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderIFrame);
 
-using namespace HTMLNames;
     
-RenderIFrame::RenderIFrame(HTMLIFrameElement& element, Style::ComputedStyle&& style)
+RenderIFrame::RenderIFrame(HTMLIFrameElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderFrameBase(Type::IFrame, element, WTF::move(style))
 {
     ASSERT(isRenderIFrame());
@@ -53,7 +49,7 @@ RenderIFrame::RenderIFrame(HTMLIFrameElement& element, Style::ComputedStyle&& st
 
 RenderIFrame::~RenderIFrame() = default;
 
-HTMLIFrameElement& NODELETE RenderIFrame::iframeElement() const
+NODELETE HTMLIFrameElement& RenderIFrame::iframeElement() const
 {
     return downcast<HTMLIFrameElement>(RenderFrameBase::frameOwnerElement());
 }
@@ -61,13 +57,6 @@ HTMLIFrameElement& NODELETE RenderIFrame::iframeElement() const
 bool RenderIFrame::requiresLayer() const
 {
     return RenderFrameBase::requiresLayer() || style().resize() != Style::Resize::None;
-}
-
-bool RenderIFrame::isFullScreenIFrame() const
-{
-    // Some authors implement fullscreen popups as out-of-flow iframes with size set to full viewport (using vw/vh units).
-    // The size used may not perfectly match the viewport size so the following heuristic uses a relaxed constraint.
-    return style().hasOutOfFlowPosition() && style().usesViewportUnits();
 }
 
 void RenderIFrame::layout()

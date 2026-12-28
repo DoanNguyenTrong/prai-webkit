@@ -22,7 +22,7 @@
 #include "config.h"
 #include "RenderTheme.h"
 
-#include "BorderShape.h"
+#include "BorderShapePainter.h"
 #include "ButtonPart.h"
 #include "CSSContrastColorResolver.h"
 #include "CSSPropertyNames.h"
@@ -35,6 +35,7 @@
 #include "DataListButtonElement.h"
 #include "DeprecatedGlobalSettings.h"
 #include "Document.h"
+#include "Element.h"
 #include "FileList.h"
 #include "FloatConversion.h"
 #include "FloatRoundedRect.h"
@@ -53,7 +54,6 @@
 #include "HTMLProgressElement.h"
 #include "HTMLSelectElement.h"
 #include "HTMLTextAreaElement.h"
-#include "ImageAdapter.h"
 #include "ImageControlsButtonPart.h"
 #include "InnerSpinButtonPart.h"
 #include "LocalFrame.h"
@@ -61,6 +61,8 @@
 #include "MenuListButtonPart.h"
 #include "MenuListPart.h"
 #include "MeterPart.h"
+#include "NativeImage.h"
+#include "NodeInlinesLight.h"
 #include "Page.h"
 #include "PaintInfo.h"
 #include "PlatformRenderTheme.h"
@@ -69,12 +71,13 @@
 #include "RenderElementInlines.h"
 #include "RenderObjectInlines.h"
 #include "RenderProgress.h"
+#include "RenderSlider.h"
 #include "RenderText.h"
 #include "RenderView.h"
 #include "SearchFieldCancelButtonPart.h"
 #include "SearchFieldPart.h"
 #include "SearchFieldResultsPart.h"
-#include "SelectPopoverElement.h"
+#include "Settings.h"
 #include "SliderThumbElement.h"
 #include "SliderThumbPart.h"
 #include "SliderTrackPart.h"
@@ -113,9 +116,9 @@ using namespace HTMLNames;
 RenderTheme::RenderTheme() = default;
 RenderTheme::~RenderTheme() = default;
 
-float RenderTheme::usedZoomForComputedStyle(const Style::ComputedStyle& renderStyle) const
+float RenderTheme::usedZoomForComputedStyle(const Style::ComputedStyle&) const
 {
-    return renderStyle.evaluationTimeZoomEnabled() ? 1.0f : renderStyle.usedZoom();
+    return 1.0f;
 }
 
 StyleAppearance RenderTheme::adjustAppearanceForElement(Style::ComputedStyle& style, const Style::ComputedStyle& parentStyle, const Element* element, StyleAppearance autoAppearance) const
@@ -143,7 +146,7 @@ StyleAppearance RenderTheme::adjustAppearanceForElement(Style::ComputedStyle& st
 
     auto appearance = style.usedAppearance();
     if (appearance == StyleAppearance::BaseSelect) {
-        if (isAnyOf<HTMLSelectElement, SelectPopoverElement>(element)) [[likely]] {
+        if (element && element->supportsBaseAppearance(StyleAppearance::BaseSelect)) [[likely]] {
             style.setUsedAppearance(StyleAppearance::Base);
             return StyleAppearance::Base;
         }
@@ -207,12 +210,16 @@ StyleAppearance RenderTheme::adjustAppearanceForElement(Style::ComputedStyle& st
     }
 
 #if ENABLE(APPLE_PAY)
-    // Only apply `appearance: -apple-pay-button` on buttons and non-form controls.
+    // Only apply `appearance: -apple-pay-button` on buttons (excluding buttons with UA parts) and non-form controls.
     if (appearance == StyleAppearance::ApplePayButton) {
-        if (autoAppearance == StyleAppearance::Button)
-            return appearance;
+        bool allowsApplePayButtonAppearance = [&] {
+            if (element->isInUserAgentShadowTree() && !element->userAgentPart().isNull())
+                return false;
 
-        if (!inputElement && autoAppearance == StyleAppearance::None)
+            return (autoAppearance == StyleAppearance::Button) || (!inputElement && autoAppearance == StyleAppearance::None);
+        }();
+
+        if (allowsApplePayButtonAppearance)
             return appearance;
 
         style.setUsedAppearance(autoAppearance);
@@ -223,7 +230,7 @@ StyleAppearance RenderTheme::adjustAppearanceForElement(Style::ComputedStyle& st
     return appearance;
 }
 
-static bool NODELETE isAppearanceAllowedForAllElements(StyleAppearance appearance)
+NODELETE static bool isAppearanceAllowedForAllElements(StyleAppearance appearance)
 {
 #if ENABLE(APPLE_PAY)
     if (appearance == StyleAppearance::ApplePayButton)
@@ -243,7 +250,7 @@ static bool devolvableWidgetsSupported()
 #endif
 }
 
-static bool NODELETE shouldCheckLegacyStylesForNativeAppearance(const Element* element)
+NODELETE static bool shouldCheckLegacyStylesForNativeAppearance(const Element* element)
 {
 #if PLATFORM(MAC)
 #if ENABLE(FORM_CONTROL_REFRESH)
@@ -312,7 +319,7 @@ void RenderTheme::adjustStyle(Style::ComputedStyle& style, const Style::Computed
         style.setUsedAppearance(appearance);
     }
 
-    if (appearance == StyleAppearance::SearchField && searchFieldShouldAppearAsTextField(style, element->document().settings())) {
+    if (appearance == StyleAppearance::SearchField && searchFieldShouldAppearAsTextField(style, protect(element->document().settings()))) {
         appearance = StyleAppearance::TextField;
         style.setUsedAppearance(appearance);
     }
@@ -329,6 +336,14 @@ void RenderTheme::adjustStyle(Style::ComputedStyle& style, const Style::Computed
     if (!supportsBoxShadow(style))
         style.setBoxShadow(CSS::Keyword::None { });
 
+    adjustStyleForAppearance(style, appearance, element);
+
+    if (element)
+        adjustControlBorderRadius(style, *element);
+}
+
+void RenderTheme::adjustStyleForAppearance(Style::ComputedStyle& style, StyleAppearance appearance, const Element* element) const
+{
     switch (appearance) {
     case StyleAppearance::Checkbox:
         return adjustCheckboxStyle(style, element);
@@ -394,6 +409,10 @@ void RenderTheme::adjustStyle(Style::ComputedStyle& style, const Style::Computed
     }
 }
 
+void RenderTheme::adjustControlBorderRadius(Style::ComputedStyle&, const Element&) const
+{
+}
+
 StyleAppearance RenderTheme::autoAppearanceForElement(Style::ComputedStyle& style, const Element* elementPtr) const
 {
     if (!elementPtr)
@@ -401,7 +420,7 @@ StyleAppearance RenderTheme::autoAppearanceForElement(Style::ComputedStyle& styl
 
     Ref element = *elementPtr;
 
-    if (RefPtr input = dynamicDowncast<HTMLInputElement>(element)) {
+    if (auto* input = dynamicDowncast<HTMLInputElement>(element)) {
         if (input->isTextButton())
             return StyleAppearance::Button;
 
@@ -472,7 +491,7 @@ StyleAppearance RenderTheme::autoAppearanceForElement(Style::ComputedStyle& styl
     if (element->isInUserAgentShadowTree()) {
         auto& part = element->userAgentPart();
 
-        if (RefPtr button = dynamicDowncast<DataListButtonElement>(element)) {
+        if (auto* button = dynamicDowncast<DataListButtonElement>(element)) {
             ASSERT(part == UserAgentParts::webkitListButton());
             if (!button->canAdjustStyleForAppearance())
                 return StyleAppearance::None;
@@ -521,7 +540,7 @@ static void updateApplePayButtonPartForRenderer(ApplePayButtonPart& applePayButt
     CheckedRef style = renderer.style();
 
     auto platformLocale = [&] -> String {
-        auto locale = style->computedLocale();
+        auto locale = style->usedLocale();
         if (locale.isAuto())
             return defaultLanguage(ShouldMinimizeLanguages::No);
         return Style::toPlatform(locale);
@@ -535,40 +554,23 @@ static void updateApplePayButtonPartForRenderer(ApplePayButtonPart& applePayButt
 
 static void updateMeterPartForRenderer(MeterPart& meterPart, const RenderMeter& renderMeter)
 {
-    Ref element = *renderMeter.meterElement();
-    MeterPart::GaugeRegion gaugeRegion;
-
-    switch (element->gaugeRegion()) {
-    case HTMLMeterElement::GaugeRegion::Optimum:
-        gaugeRegion = MeterPart::GaugeRegion::Optimum;
-        break;
-    case HTMLMeterElement::GaugeRegion::Suboptimal:
-        gaugeRegion = MeterPart::GaugeRegion::Suboptimal;
-        break;
-    case HTMLMeterElement::GaugeRegion::EvenLessGood:
-        gaugeRegion = MeterPart::GaugeRegion::EvenLessGood;
-        break;
-    }
-
-    meterPart.setGaugeRegion(gaugeRegion);
-    meterPart.setValue(element->value());
-    meterPart.setMinimum(element->min());
-    meterPart.setMaximum(element->max());
+    auto& values = renderMeter.values();
+    meterPart.setGaugeRegion(values.gaugeRegion);
+    meterPart.setValue(values.value);
+    meterPart.setMinimum(values.minimum);
+    meterPart.setMaximum(values.maximum);
 }
 
-static void NODELETE updateProgressBarPartForRenderer(ProgressBarPart& progressBarPart, const RenderProgress& renderProgress)
+NODELETE static void updateProgressBarPartForRenderer(ProgressBarPart& progressBarPart, const RenderProgress& renderProgress)
 {
     progressBarPart.setPosition(renderProgress.position());
     progressBarPart.setAnimationStartTime(renderProgress.animationStartTime().secondsSinceEpoch());
 }
 
-static void updateSliderTrackPartForRenderer(SliderTrackPart& sliderTrackPart, const RenderElement& renderer)
+static void updateSliderTrackPartForRenderer(SliderTrackPart& sliderTrackPart, const RenderSlider& slider)
 {
-    Ref input = downcast<HTMLInputElement>(*renderer.element());
-    ASSERT(input->isRangeControl());
-
     IntSize thumbSize;
-    if (CheckedPtr thumbRenderer = input->sliderThumbElement()->renderer()) {
+    if (CheckedPtr thumbRenderer = slider.thumbRenderer()) {
         const auto& thumbStyle = thumbRenderer->style();
         auto zoom = thumbStyle.usedZoomForLength();
 
@@ -581,33 +583,25 @@ static void updateSliderTrackPartForRenderer(SliderTrackPart& sliderTrackPart, c
     }
 
     IntRect trackBounds;
-    if (CheckedPtr trackRenderer = input->sliderTrackElement()->renderer()) {
+    if (CheckedPtr trackRenderer = slider.trackRenderer()) {
         trackBounds = trackRenderer->absoluteBoundingBoxRectIgnoringTransforms();
 
         // We can ignoring transforms because transform is handled by the graphics context.
-        auto sliderBounds = renderer.absoluteBoundingBoxRectIgnoringTransforms();
+        auto sliderBounds = slider.absoluteBoundingBoxRectIgnoringTransforms();
 
         // Make position relative to the transformed ancestor element.
         trackBounds.moveBy(-sliderBounds.location());
     }
 
-    double minimum = input->minimum();
-    double maximum = input->maximum();
-    double thumbPosition = 0;
-    if (maximum > minimum)
-        thumbPosition = (input->valueAsNumber() - minimum) / (maximum - minimum);
+    auto& values = slider.values();
+    double minimum = values.minimum;
+    double maximum = values.maximum;
+    double thumbPosition = slider.valueRatio();
 
     Vector<double> tickRatios;
     if (maximum > minimum) {
-        if (auto dataList = input->dataList()) {
-            for (Ref optionElement : dataList->suggestions()) {
-                auto optionValue = input->listOptionValueAsDouble(optionElement.get());
-                if (!optionValue)
-                    continue;
-                double tickRatio = (*optionValue - minimum) / (maximum - minimum);
-                tickRatios.append(tickRatio);
-            }
-        }
+        for (auto optionValue : values.dataListValues)
+            tickRatios.append((optionValue - minimum) / (maximum - minimum));
     }
 
     sliderTrackPart.setThumbSize(thumbSize);
@@ -618,11 +612,11 @@ static void updateSliderTrackPartForRenderer(SliderTrackPart& sliderTrackPart, c
 
 static void updateSwitchPartForRenderer(SwitchPart& switchPart, const RenderElement& renderer)
 {
-    Ref input = downcast<HTMLInputElement>(*renderer.element());
-    ASSERT(input->isSwitch());
-
-    switchPart.setIsOn(input->isSwitchVisuallyOn());
-    switchPart.setProgress(input->switchAnimationVisuallyOnProgress());
+    auto* values = renderer.switchValues();
+    if (!values)
+        return;
+    switchPart.setIsOn(values->isVisuallyOn);
+    switchPart.setProgress(values->visuallyOnProgress);
 }
 
 RefPtr<ControlPart> RenderTheme::createControlPart(const RenderElement& renderer) const
@@ -736,7 +730,7 @@ void RenderTheme::updateControlPartForRenderer(ControlPart& part, const RenderEl
     }
 
     if (auto* sliderTrackPart = dynamicDowncast<SliderTrackPart>(part)) {
-        updateSliderTrackPartForRenderer(*sliderTrackPart, renderer);
+        updateSliderTrackPartForRenderer(*sliderTrackPart, downcast<RenderSlider>(renderer));
         return;
     }
 
@@ -755,6 +749,16 @@ void RenderTheme::updateControlPartForRenderer(ControlPart& part, const RenderEl
 
 OptionSet<ControlStyle::State> RenderTheme::extractControlStyleStatesForRendererInternal(const RenderElement& renderer) const
 {
+    auto useDarkAppearance = [](const RenderElement& renderer) {
+        if (renderer.useDarkAppearance())
+            return true;
+#if ENABLE(ADAPTIVE_DARK_MODE)
+        auto options = renderer.styleColorOptions(StyleColorOptionsPurpose::Rendering);
+        if (options.contains(StyleColorOptions::UseDarkAppearance))
+            return true;
+#endif
+        return false;
+    };
     OptionSet<ControlStyle::State> states;
     if (isHovered(renderer)) {
         states.add(ControlStyle::State::Hovered);
@@ -782,7 +786,7 @@ OptionSet<ControlStyle::State> RenderTheme::extractControlStyleStatesForRenderer
         states.add(ControlStyle::State::Presenting);
     if (useFormSemanticContext())
         states.add(ControlStyle::State::FormSemanticContext);
-    if (renderer.useDarkAppearance())
+    if (useDarkAppearance(renderer))
         states.add(ControlStyle::State::DarkAppearance);
     if (renderer.writingMode().isInlineFlipped())
         states.add(ControlStyle::State::InlineFlippedWritingMode);
@@ -800,7 +804,7 @@ OptionSet<ControlStyle::State> RenderTheme::extractControlStyleStatesForRenderer
     return states;
 }
 
-static const RenderElement* NODELETE effectiveRendererForAppearance(const RenderObject& renderObject)
+NODELETE static const RenderElement* effectiveRendererForAppearance(const RenderObject& renderObject)
 {
     auto* renderer = dynamicDowncast<RenderElement>(renderObject);
     if (!renderer) {
@@ -836,11 +840,11 @@ ControlStyle RenderTheme::extractControlStyleForRenderer(const RenderElement& re
     CheckedRef style = renderer->style();
     return {
         extractControlStyleStatesForRendererInternal(*renderer),
-        style->computedFontSize(),
+        style->usedFontSize(),
         style->usedZoom(),
-        style->usedAccentColor(renderObject.styleColorOptions()),
+        style->usedAccentColor(renderObject.styleColorOptions(StyleColorOptionsPurpose::Rendering)),
         style->visitedDependentColorApplyingColorFilter(),
-        Style::evaluate<FloatBoxExtent>(style->usedBorderWidths().to<Style::LineWidthBox>(), style->usedZoomForLength(), style->deviceScaleFactor())
+        Style::evaluate<FloatBoxExtent>(Style::effectiveBorderWidths(style.get()).to<Style::LineWidthBox>(), style->usedZoomForLength(), renderer->documentState().deviceScaleFactor)
     };
 }
 
@@ -860,9 +864,9 @@ bool RenderTheme::paint(const RenderBox& box, ControlPart& part, const PaintInfo
 
     updateControlPartForRenderer(part, box);
 
-    float deviceScaleFactor = protect(box.document())->deviceScaleFactor();
+    float deviceScaleFactor = box.documentState().deviceScaleFactor;
     auto zoomedRect = snapRectToDevicePixels(rect, deviceScaleFactor);
-    auto borderShape = BorderShape::shapeForBorderRect(protect(box.style()).get(), LayoutRect(zoomedRect));
+    auto borderShape = Paint::BorderShapePainter::shapeForBorderRect(box.usedStyle(), LayoutRect(zoomedRect));
     auto controlStyle = extractControlStyleForRenderer(box);
     auto& context = paintInfo.context();
 
@@ -888,7 +892,7 @@ bool RenderTheme::paint(const RenderBox& box, const PaintInfo& paintInfo, const 
     if (!canPaint(paintInfo, protect(box.settings()), appearance)) [[unlikely]]
         return false;
 
-    float deviceScaleFactor = protect(box.document())->deviceScaleFactor();
+    float deviceScaleFactor = box.documentState().deviceScaleFactor;
     FloatRect devicePixelSnappedRect = snapRectToDevicePixels(rect, deviceScaleFactor);
 
     switch (appearance) {
@@ -1007,7 +1011,7 @@ void RenderTheme::paintDecorations(const RenderBox& box, const PaintInfo& paintI
     if (paintInfo.context().paintingDisabled())
         return;
 
-    FloatRect devicePixelSnappedRect = snapRectToDevicePixels(rect, protect(box.document())->deviceScaleFactor());
+    FloatRect devicePixelSnappedRect = snapRectToDevicePixels(rect, box.documentState().deviceScaleFactor);
 
     // Call the appropriate paint method based off the appearance value.
     switch (box.style().usedAppearance()) {
@@ -1212,80 +1216,52 @@ bool RenderTheme::isWindowActive(const RenderElement& renderer) const
 
 bool RenderTheme::isChecked(const RenderElement& renderer) const
 {
-    auto* element = dynamicDowncast<HTMLInputElement>(renderer.element());
-    return element && element->matchesCheckedPseudoClass();
+    return renderer.controlStates().contains(RenderElement::ControlState::Checked);
 }
 
 bool RenderTheme::isIndeterminate(const RenderElement& renderer) const
 {
-    // This does not currently support multiple elements and therefore radio buttons are excluded.
-    // FIXME: However, what about <progress>?
-    RefPtr input = dynamicDowncast<HTMLInputElement>(renderer.element());
-    return input && input->isCheckbox() && input->matchesIndeterminatePseudoClass();
+    return renderer.controlStates().contains(RenderElement::ControlState::Indeterminate);
 }
 
 bool RenderTheme::isEnabled(const RenderElement& renderer) const
 {
-    RefPtr element = renderer.element();
-    return element && !element->isDisabledFormControl();
+    return renderer.controlStates().contains(RenderElement::ControlState::Enabled);
 }
 
 bool RenderTheme::isFocused(const RenderElement& renderer) const
 {
-    RefPtr element = renderer.element();
-    if (!element)
-        return false;
-
-    // FIXME: This should be part of RenderTheme::extractControlStyleForRenderer().
-    RefPtr delegate = element;
-    if (RefPtr sliderThumb = dynamicDowncast<SliderThumbElement>(element))
-        delegate = sliderThumb->hostInput();
-
-    Ref document = delegate->document();
-    RefPtr frame = document->frame();
-    return delegate == document->focusedElement() && frame && protect(frame->selection())->isFocusedAndActive();
+    return renderer.controlStates().contains(RenderElement::ControlState::Focused);
 }
 
 bool RenderTheme::isPressed(const RenderElement& renderer) const
 {
-    RefPtr element = renderer.element();
-    return element && element->active();
+    return renderer.controlStates().contains(RenderElement::ControlState::Pressed);
 }
 
 bool RenderTheme::isSpinUpButtonPartPressed(const RenderElement& renderer) const
 {
-    if (RefPtr spinButton = dynamicDowncast<SpinButtonElement>(renderer.element()))
-        return spinButton->active() && spinButton->upDownState() == SpinButtonElement::Up;
-    return false;
+    return renderer.controlStates().containsAll({ RenderElement::ControlState::Pressed, RenderElement::ControlState::SpinUp });
 }
 
 bool RenderTheme::isReadOnlyControl(const RenderElement& renderer) const
 {
-    if (RefPtr element = renderer.element())
-        return is<HTMLFormControlElement>(*element) && !element->matchesReadWritePseudoClass();
-    return false;
+    return renderer.controlStates().contains(RenderElement::ControlState::ReadOnly);
 }
 
 bool RenderTheme::isHovered(const RenderElement& renderer) const
 {
-    if (RefPtr spinButton = dynamicDowncast<SpinButtonElement>(renderer.element()))
-        return spinButton->hovered() && spinButton->upDownState() != SpinButtonElement::Indeterminate;
-    if (RefPtr element = renderer.element())
-        return element->hovered();
-    return false;
+    return renderer.controlStates().contains(RenderElement::ControlState::Hovered);
 }
 
 bool RenderTheme::isSpinUpButtonPartHovered(const RenderElement& renderer) const
 {
-    if (auto* spinButton = dynamicDowncast<SpinButtonElement>(renderer.element()))
-        return spinButton->upDownState() == SpinButtonElement::Up;
-    return false;
+    return renderer.controlStates().contains(RenderElement::ControlState::SpinUp);
 }
 
 bool RenderTheme::isPresenting(const RenderElement& renderer) const
 {
-    auto* input = dynamicDowncast<HTMLInputElement>(renderer.element());
-    return input && input->isPresentingAttachedView();
+    return renderer.controlStates().contains(RenderElement::ControlState::Presenting);
 }
 
 bool RenderTheme::isDefault(const RenderElement& renderer) const
@@ -1299,18 +1275,12 @@ bool RenderTheme::isDefault(const RenderElement& renderer) const
 
 bool RenderTheme::hasListButton(const RenderElement& renderer) const
 {
-    RefPtr input = dynamicDowncast<HTMLInputElement>(renderer.generatingElement());
-    return input && input->hasDataList();
+    return renderer.controlStates().contains(RenderElement::ControlState::ListButton);
 }
 
 bool RenderTheme::hasListButtonPressed(const RenderElement& renderer) const
 {
-    RefPtr input = dynamicDowncast<HTMLInputElement>(renderer.generatingElement());
-    if (!input)
-        return false;
-
-    RefPtr dataListButton = input->dataListButtonElement();
-    return dataListButton && dataListButton->active();
+    return renderer.controlStates().contains(RenderElement::ControlState::ListButtonPressed);
 }
 
 std::optional<FontCascadeDescription> RenderTheme::controlFont(StyleAppearance, const FontCascade&, float) const
@@ -1378,9 +1348,9 @@ Style::LineWidthBox RenderTheme::controlBorder(StyleAppearance appearance, const
 void RenderTheme::adjustButtonOrCheckboxOrColorWellOrInnerSpinButtonOrRadioStyle(Style::ComputedStyle& style, const Element* element) const
 {
     auto appearance = style.usedAppearance();
-    CheckedRef fontCascade = style.fontCascade();
+    auto& fontCascade = style.fontCascade();
 
-    auto borderBox = controlBorder(appearance, fontCascade.get(), style.usedBorderWidths().to<Style::LineWidthBox>(), style.usedZoom(), element);
+    auto borderBox = controlBorder(appearance, fontCascade, Style::effectiveBorderWidths(style).to<Style::LineWidthBox>(), style.usedZoom(), element);
 
     auto supportsVerticalWritingMode = [](StyleAppearance appearance) {
         return appearance == StyleAppearance::Button
@@ -1394,27 +1364,27 @@ void RenderTheme::adjustButtonOrCheckboxOrColorWellOrInnerSpinButtonOrRadioStyle
         borderBox.transpose();
 
     auto zoom = style.usedZoomForLength();
-    auto deviceScaleFactor = style.deviceScaleFactor();
+    auto deviceScaleFactor = element ? element->document().deviceScaleFactor() : 1.0f;
 
-    if (Style::evaluate<float>(borderBox.top(), zoom, deviceScaleFactor) != Style::evaluate<int>(style.usedBorderTopWidth(), zoom, deviceScaleFactor)) {
+    if (Style::evaluate<float>(borderBox.top(), zoom, deviceScaleFactor) != Style::evaluate<int>(Style::effectiveBorderWidths(style).top(), zoom, deviceScaleFactor)) {
         if (!borderBox.top().isZero())
             style.setBorderTopWidth(Style::LineWidth { borderBox.top() });
         else
             style.resetBorderTop();
     }
-    if (Style::evaluate<float>(borderBox.right(), zoom, deviceScaleFactor) != Style::evaluate<int>(style.usedBorderRightWidth(), zoom, deviceScaleFactor)) {
+    if (Style::evaluate<float>(borderBox.right(), zoom, deviceScaleFactor) != Style::evaluate<int>(Style::effectiveBorderWidths(style).right(), zoom, deviceScaleFactor)) {
         if (!borderBox.right().isZero())
             style.setBorderRightWidth(Style::LineWidth { borderBox.right() });
         else
             style.resetBorderRight();
     }
-    if (Style::evaluate<float>(borderBox.bottom(), zoom, deviceScaleFactor) != Style::evaluate<int>(style.usedBorderBottomWidth(), zoom, deviceScaleFactor)) {
+    if (Style::evaluate<float>(borderBox.bottom(), zoom, deviceScaleFactor) != Style::evaluate<int>(Style::effectiveBorderWidths(style).bottom(), zoom, deviceScaleFactor)) {
         if (!borderBox.bottom().isZero())
             style.setBorderBottomWidth(Style::LineWidth { borderBox.bottom() });
         else
             style.resetBorderBottom();
     }
-    if (Style::evaluate<float>(borderBox.left(), zoom, deviceScaleFactor) != Style::evaluate<int>(style.usedBorderLeftWidth(), zoom, deviceScaleFactor)) {
+    if (Style::evaluate<float>(borderBox.left(), zoom, deviceScaleFactor) != Style::evaluate<int>(Style::effectiveBorderWidths(style).left(), zoom, deviceScaleFactor)) {
         if (!borderBox.left().isZero())
             style.setBorderLeftWidth(Style::LineWidth { borderBox.left() });
         else
@@ -1436,14 +1406,14 @@ void RenderTheme::adjustButtonOrCheckboxOrColorWellOrInnerSpinButtonOrRadioStyle
     // The width and height here are affected by the zoom.
     // FIXME: Check is flawed, since it doesn't take min-width/max-width into account.
     auto zoomForDeterminingControlSize = Style::ZoomFactor { usedZoomForComputedStyle(style) };
-    auto controlSize = this->controlSize(appearance, fontCascade.get(), { style.width(), style.height() }, zoomForDeterminingControlSize.value);
+    auto controlSize = this->controlSize(appearance, fontCascade, { style.width(), style.height() }, zoomForDeterminingControlSize.value);
     if (controlSize.width() != style.width())
         style.setWidth(Style::PreferredSize { controlSize.width() });
     if (controlSize.height() != style.height())
         style.setHeight(Style::PreferredSize { controlSize.height() });
 
     // Min-Width / Min-Height
-    auto minimumControlSize = this->minimumControlSize(appearance, fontCascade.get(), { style.minWidth(), style.minHeight() }, { style.width(), style.height() }, zoomForDeterminingControlSize.value);
+    auto minimumControlSize = this->minimumControlSize(appearance, fontCascade, { style.minWidth(), style.minHeight() }, { style.width(), style.height() }, zoomForDeterminingControlSize.value);
 
     // FIXME: The min-width/min-heigh value should use `calc-size()` when supported to make non-specified overrides work.
 
@@ -1496,9 +1466,11 @@ void RenderTheme::adjustButtonOrCheckboxOrColorWellOrInnerSpinButtonOrRadioStyle
     }
 
     // Font
-    if (auto controlFont = this->controlFont(appearance, fontCascade.get(), style.usedZoom())) {
+    if (auto controlFont = this->controlFont(appearance, fontCascade, style.usedZoom())) {
         // If overriding the specified font with the theme font, also override the line height with the standard line height.
         style.setLineHeight(Style::ComputedStyle::initialLineHeight());
+        style.setTextAutosizingAdjustedLineHeight(Style::ComputedStyle::initialLineHeight());
+
         style.setFontDescription(WTF::move(controlFont.value()));
     }
 
@@ -1560,16 +1532,12 @@ String RenderTheme::attachmentStyleSheet() const
 
 void RenderTheme::paintSliderTicks(const RenderElement& renderer, const PaintInfo& paintInfo, const FloatRect& rect)
 {
-    RefPtr input = dynamicDowncast<HTMLInputElement>(renderer.element());
-    if (!input || !input->isRangeControl())
+    CheckedPtr slider = dynamicDowncast<RenderSlider>(renderer);
+    if (!slider || !slider->values().hasDataList)
         return;
 
-    auto dataList = input->dataList();
-    if (!dataList)
-        return;
-
-    double min = input->minimum();
-    double max = input->maximum();
+    double min = slider->values().minimum;
+    double max = slider->values().maximum;
     CheckedRef style = renderer.style();
     auto appearance = style->usedAppearance();
     // We don't support ticks on alternate sliders like MediaVolumeSliders.
@@ -1578,7 +1546,7 @@ void RenderTheme::paintSliderTicks(const RenderElement& renderer, const PaintInf
     bool isHorizontal = appearance == StyleAppearance::SliderHorizontal;
 
     IntSize thumbSize;
-    if (CheckedPtr thumbRenderer = input->sliderThumbElement()->renderer()) {
+    if (CheckedPtr thumbRenderer = slider->thumbRenderer()) {
         auto& thumbStyle = thumbRenderer->style();
 
         int thumbWidth = 0;
@@ -1601,7 +1569,7 @@ void RenderTheme::paintSliderTicks(const RenderElement& renderer, const PaintInf
     int tickRegionWidth = 0;
     IntRect trackBounds;
     // We can ignoring transforms because transform is handled by the graphics context.
-    if (CheckedPtr trackRenderer = input->sliderTrackElement()->renderer())
+    if (CheckedPtr trackRenderer = slider->trackRenderer())
         trackBounds = trackRenderer->absoluteBoundingBoxRectIgnoringTransforms();
     IntRect sliderBounds = renderer.absoluteBoundingBoxRectIgnoringTransforms();
 
@@ -1625,49 +1593,46 @@ void RenderTheme::paintSliderTicks(const RenderElement& renderer, const PaintInf
     GraphicsContextStateSaver stateSaver(paintInfo.context());
     paintInfo.context().setFillColor(style->visitedDependentColorApplyingColorFilter());
     bool isInlineFlipped = (!isHorizontal && renderer.writingMode().isHorizontal()) || renderer.writingMode().isInlineFlipped();
-    for (Ref optionElement : dataList->suggestions()) {
-        if (auto optionValue = input->listOptionValueAsDouble(optionElement.get())) {
-            double tickFraction = (*optionValue - min) / (max - min);
-            double tickRatio = isInlineFlipped ? 1.0 - tickFraction : tickFraction;
-            double tickPosition = round(tickRegionSideMargin + tickRegionWidth * tickRatio);
-            if (isHorizontal)
-                tickRect.setX(tickPosition);
-            else
-                tickRect.setY(tickPosition);
-            paintInfo.context().fillRect(tickRect);
-        }
+    for (auto optionValue : slider->values().dataListValues) {
+        double tickFraction = (optionValue - min) / (max - min);
+        double tickRatio = isInlineFlipped ? 1.0 - tickFraction : tickFraction;
+        double tickPosition = round(tickRegionSideMargin + tickRegionWidth * tickRatio);
+        if (isHorizontal)
+            tickRect.setX(tickPosition);
+        else
+            tickRect.setY(tickPosition);
+        paintInfo.context().fillRect(tickRect);
     }
 }
 
 void RenderTheme::paintPlatformResizer(const RenderLayerModelObject& renderer, GraphicsContext& context, const LayoutRect& resizerCornerRect)
 {
-    RefPtr<Image> resizeCornerImage;
-    FloatSize cornerResizerSize;
-    Ref document = renderer.document();
-    if (document->deviceScaleFactor() >= 2) {
-        static NeverDestroyed<Image*> resizeCornerImageHiRes(&ImageAdapter::loadPlatformResource("textAreaResizeCorner@2x").leakRef());
-        resizeCornerImage = resizeCornerImageHiRes;
-        cornerResizerSize = resizeCornerImage->size();
-        cornerResizerSize.scale(0.5f);
+    RefPtr<NativeImage> resizeCornerImage;
+    auto deviceScaleFactor = renderer.documentState().deviceScaleFactor;
+    if (deviceScaleFactor >= 2) {
+        static NeverDestroyed<RefPtr<NativeImage>> resizeCornerImageHiRes = NativeImage::createFromPlatformResource("textAreaResizeCorner@2x"_s);
+        resizeCornerImage = resizeCornerImageHiRes.get();
     } else {
-        static NeverDestroyed<Image*> resizeCornerImageLoRes(&ImageAdapter::loadPlatformResource("textAreaResizeCorner").leakRef());
-        resizeCornerImage = resizeCornerImageLoRes;
-        cornerResizerSize = resizeCornerImage->size();
+        static NeverDestroyed<RefPtr<NativeImage>> resizeCornerImageLoRes = NativeImage::createFromPlatformResource("textAreaResizeCorner"_s);
+        resizeCornerImage = resizeCornerImageLoRes.get();
     }
+    if (!resizeCornerImage)
+        return;
+
+    FloatSize cornerResizerSize = resizeCornerImage->size();
+    if (deviceScaleFactor >= 2)
+        cornerResizerSize.scale(0.5f);
 
     if (renderer.shouldPlaceVerticalScrollbarOnLeft()) {
         GraphicsContextStateSaver stateSaver(context);
         context.translate(resizerCornerRect.x() + cornerResizerSize.width(), resizerCornerRect.y() + resizerCornerRect.height() - cornerResizerSize.height());
         context.scale(FloatSize(-1.0, 1.0));
-        if (resizeCornerImage)
-            context.drawImage(*resizeCornerImage, FloatRect(FloatPoint(), cornerResizerSize));
+        context.drawNativeImage(*resizeCornerImage, FloatRect { FloatPoint { }, cornerResizerSize });
         return;
     }
 
-    if (!resizeCornerImage)
-        return;
-    FloatRect imageRect = snapRectToDevicePixels(LayoutRect(resizerCornerRect.maxXMaxYCorner() - cornerResizerSize, cornerResizerSize), document->deviceScaleFactor());
-    context.drawImage(*resizeCornerImage, imageRect);
+    FloatRect imageRect = snapRectToDevicePixels(LayoutRect(resizerCornerRect.maxXMaxYCorner() - cornerResizerSize, cornerResizerSize), deviceScaleFactor);
+    context.drawNativeImage(*resizeCornerImage, imageRect);
 }
 
 void RenderTheme::paintPlatformResizerFrame(const RenderLayerModelObject&, GraphicsContext& context, const LayoutRect& resizerAbsRect)
@@ -1692,7 +1657,7 @@ void RenderTheme::setColorWellSwatchBackground(HTMLElement& swatch, Color color)
 {
     if (!color.isOpaque())
         color = blendSourceOver(Color::white, color);
-    swatch.setInlineStyleProperty(CSSPropertyBackgroundColor, serializationForHTML(color));
+    swatch.setInlineStyleProperty(CSSPropertyID::BackgroundColor, serializationForHTML(color));
 }
 
 void RenderTheme::adjustSliderThumbStyle(Style::ComputedStyle& style, const Element* element) const
@@ -1705,14 +1670,14 @@ void RenderTheme::adjustSwitchStyle(Style::ComputedStyle& style, const Element*)
     // FIXME: This probably has the same flaw as
     // RenderTheme::adjustButtonOrCheckboxOrColorWellOrInnerSpinButtonOrRadioStyle() by not taking
     // min-width/min-height into account.
-    auto controlSize = this->controlSize(StyleAppearance::Switch, protect(style.fontCascade()).get(), { style.logicalWidth(), style.logicalHeight() }, usedZoomForComputedStyle(style));
+    auto controlSize = this->controlSize(StyleAppearance::Switch, style.fontCascade(), { style.logicalWidth(), style.logicalHeight() }, usedZoomForComputedStyle(style));
     style.setLogicalWidth(Style::PreferredSize { controlSize.width() });
     style.setLogicalHeight(Style::PreferredSize { controlSize.height() });
 }
 
-Style::PaddingBox RenderTheme::popupInternalPaddingBox(const Style::ComputedStyle& style) const
+Style::PaddingBox RenderTheme::popupInternalPaddingBox(const Style::ComputedStyle& style, float deviceScaleFactor) const
 {
-    auto padding = platformPopupInternalPaddingBox(style);
+    auto padding = platformPopupInternalPaddingBox(style, deviceScaleFactor);
     auto mode = style.writingMode();
     // Platform returns padding in horizontal-tb LTR.
     Style::PaddingBox result { 0_css_px };
@@ -1728,7 +1693,7 @@ Style::PaddingBox RenderTheme::popupInternalPaddingBox(const Style::ComputedStyl
     return result;
 }
 
-Style::PaddingBox RenderTheme::platformPopupInternalPaddingBox(const Style::ComputedStyle&) const
+Style::PaddingBox RenderTheme::platformPopupInternalPaddingBox(const Style::ComputedStyle&, float) const
 {
     return Style::PaddingBox { 0_css_px };
 }
@@ -1757,12 +1722,12 @@ auto RenderTheme::colorCache(OptionSet<StyleColorOptions> options) const -> Colo
 
 static Color defaultLinkColor(bool useDarkAppearance)
 {
-    return useDarkAppearance ? SRGBA<uint8_t> { 158, 158, 255 } : SRGBA<uint8_t> { 0, 0, 238 };
+    return { useDarkAppearance ? SRGBA<uint8_t> { 158, 158, 255 } : SRGBA<uint8_t> { 0, 0, 238 }, Color::Flags::Semantic };
 }
 
 static Color defaultVisitedLinkColor(bool useDarkAppearance)
 {
-    return useDarkAppearance ? SRGBA<uint8_t> { 208, 173, 240 } : SRGBA<uint8_t> { 85, 26, 139 };
+    return { useDarkAppearance ? SRGBA<uint8_t> { 208, 173, 240 } : SRGBA<uint8_t> { 85, 26, 139 }, Color::Flags::Semantic };
 }
 
 Color RenderTheme::systemColor(CSSValueID cssValueId, OptionSet<StyleColorOptions> options) const
@@ -1773,106 +1738,106 @@ Color RenderTheme::systemColor(CSSValueID cssValueId, OptionSet<StyleColorOption
     switch (cssValueId) {
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-canvas
     // Background of application content or documents.
-    case CSSValueCanvas:
+    case CSSValueID::Canvas:
         return Color::white;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-canvastext
     // Text in application content or documents.
-    case CSSValueCanvastext:
+    case CSSValueID::Canvastext:
         return Color::black;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-linktext
     // Text in non-active, non-visited links. For light backgrounds, traditionally blue.
-    case CSSValueLinktext:
+    case CSSValueID::Linktext:
         return defaultLinkColor(useDarkAppearance);
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-visitedtext
     // Text in visited links. For light backgrounds, traditionally purple.
-    case CSSValueVisitedtext:
+    case CSSValueID::Visitedtext:
         return defaultVisitedLinkColor(useDarkAppearance);
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-activetext
     // Text in active links. For light backgrounds, traditionally red.
-    case CSSValueActivetext:
-    case CSSValueWebkitActivelink: // Non-standard addition.
-        return useDarkAppearance ? SRGBA<uint8_t> { 255, 158, 158 } : Color::red;
+    case CSSValueID::Activetext:
+    case CSSValueID::WebkitActivelink: // Non-standard addition.
+        return { useDarkAppearance ? SRGBA<uint8_t> { 255, 158, 158 } : Color::red, Color::Flags::Semantic };
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-buttonface
     // The face background color for push buttons.
-    case CSSValueButtonface:
+    case CSSValueID::Buttonface:
         return Color::lightGray;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-buttontext
     // Text on push buttons.
-    case CSSValueButtontext:
+    case CSSValueID::Buttontext:
         return Color::black;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-buttonborder
     // The base border color for push buttons.
-    case CSSValueButtonborder:
+    case CSSValueID::Buttonborder:
         return Color::white;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-field
     // Background of input fields.
-    case CSSValueField:
+    case CSSValueID::Field:
         return Color::white;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-fieldtext
     // Text in input fields.
-    case CSSValueFieldtext:
+    case CSSValueID::Fieldtext:
         return Color::black;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-highlight
     // Background of selected text, for example from ::selection.
-    case CSSValueHighlight:
+    case CSSValueID::Highlight:
         return SRGBA<uint8_t> { 181, 213, 255 };
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-highlighttext
     // Text of selected text.
-    case CSSValueHighlighttext:
+    case CSSValueID::Highlighttext:
         return Color::black;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-selecteditem
     // Background of selected items, for example a selected checkbox.
-    case CSSValueSelecteditem:
+    case CSSValueID::Selecteditem:
         return Color::lightGray;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-selecteditemtext
     // Text of selected items.
-    case CSSValueSelecteditemtext:
+    case CSSValueID::Selecteditemtext:
         return Color::black;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-mark
     // Background of text that has been specially marked (such as by the HTML mark element).
-    case CSSValueMark:
+    case CSSValueID::Mark:
         return Color::yellow;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-marktext
     // Text that has been specially marked (such as by the HTML mark element).
-    case CSSValueMarktext:
+    case CSSValueID::Marktext:
         return Color::black;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-graytext
     // Disabled text. (Often, but not necessarily, gray.)
-    case CSSValueGraytext:
+    case CSSValueID::Graytext:
         return Color::darkGray;
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-accentcolor
     // Background of accented user interface controls.
-    case CSSValueAccentcolor:
+    case CSSValueID::Accentcolor:
         return SRGBA<uint8_t> { 0, 122, 255 };
 
     // https://drafts.csswg.org/css-color-4/#valdef-system-color-accentcolortext
     // Text of accented user interface controls.
-    case CSSValueAccentcolortext:
+    case CSSValueID::Accentcolortext:
         return Color::black;
 
     // Non-standard addition.
-    case CSSValueActivebuttontext:
+    case CSSValueID::Activebuttontext:
         return Color::black;
 
     // Non-standard addition.
-    case CSSValueWebkitLink: {
+    case CSSValueID::WebkitLink: {
         if (forVisitedLink)
             return defaultVisitedLinkColor(useDarkAppearance);
         return defaultLinkColor(useDarkAppearance);
@@ -1883,129 +1848,133 @@ Color RenderTheme::systemColor(CSSValueID cssValueId, OptionSet<StyleColorOption
 
     // https://drafts.csswg.org/css-color-4/#activeborder
     // DEPRECATED: Active window border.
-    case CSSValueActiveborder:
-        return systemColor(CSSValueButtonborder, options);
+    case CSSValueID::Activeborder:
+        return systemColor(CSSValueID::Buttonborder, options);
 
     // https://drafts.csswg.org/css-color-4/#activecaption
     // DEPRECATED: Active window caption.
-    case CSSValueActivecaption:
-        return systemColor(CSSValueCanvastext, options);
+    case CSSValueID::Activecaption:
+#if PLATFORM(COCOA)
+        if (!linkedOnOrAfterSDKWithBehavior(SDKAlignedBehavior::DeprecatedSystemColorsUseCSSColor4Mappings))
+            return systemColor(CSSValueID::Canvastext, options);
+#endif
+        return systemColor(CSSValueID::Canvas, options);
 
     // https://drafts.csswg.org/css-color-4/#appworkspace
     // DEPRECATED: Background color of multiple document interface.
-    case CSSValueAppworkspace:
-        return systemColor(CSSValueCanvas, options);
+    case CSSValueID::Appworkspace:
+        return systemColor(CSSValueID::Canvas, options);
 
     // https://drafts.csswg.org/css-color-4/#background
     // DEPRECATED: Desktop background.
-    case CSSValueBackground:
-        return systemColor(CSSValueCanvas, options);
+    case CSSValueID::Background:
+        return systemColor(CSSValueID::Canvas, options);
 
     // https://drafts.csswg.org/css-color-4/#buttonhighlight
     // DEPRECATED: The color of the border facing the light source for 3-D elements that
     // appear 3-D due to one layer of surrounding border.
-    case CSSValueButtonhighlight:
-        return systemColor(CSSValueButtonface, options);
+    case CSSValueID::Buttonhighlight:
+        return systemColor(CSSValueID::Buttonface, options);
 
     // https://drafts.csswg.org/css-color-4/#buttonshadow
     // DEPRECATED: The color of the border away from the light source for 3-D elements that
     // appear 3-D due to one layer of surrounding border.
-    case CSSValueButtonshadow:
-        return systemColor(CSSValueButtonface, options);
+    case CSSValueID::Buttonshadow:
+        return systemColor(CSSValueID::Buttonface, options);
 
     // https://drafts.csswg.org/css-color-4/#captiontext
     // DEPRECATED: Text in caption, size box, and scrollbar arrow box.
-    case CSSValueCaptiontext:
-        return systemColor(CSSValueCanvastext, options);
+    case CSSValueID::Captiontext:
+        return systemColor(CSSValueID::Canvastext, options);
 
     // https://drafts.csswg.org/css-color-4/#inactiveborder
     // DEPRECATED: Inactive window border.
-    case CSSValueInactiveborder:
-        return systemColor(CSSValueButtonborder, options);
+    case CSSValueID::Inactiveborder:
+        return systemColor(CSSValueID::Buttonborder, options);
 
     // https://drafts.csswg.org/css-color-4/#inactivecaption
     // DEPRECATED: Inactive window caption.
-    case CSSValueInactivecaption:
-        return systemColor(CSSValueCanvas, options);
+    case CSSValueID::Inactivecaption:
+        return systemColor(CSSValueID::Canvas, options);
 
     // https://drafts.csswg.org/css-color-4/#inactivecaptiontext
     // DEPRECATED: Color of text in an inactive caption.
-    case CSSValueInactivecaptiontext:
-        return systemColor(CSSValueGraytext, options);
+    case CSSValueID::Inactivecaptiontext:
+        return systemColor(CSSValueID::Graytext, options);
 
     // https://drafts.csswg.org/css-color-4/#infobackground
     // DEPRECATED: Background color for tooltip controls.
-    case CSSValueInfobackground:
-        return systemColor(CSSValueCanvas, options);
+    case CSSValueID::Infobackground:
+        return systemColor(CSSValueID::Canvas, options);
 
     // https://drafts.csswg.org/css-color-4/#infotext
     // DEPRECATED: Text color for tooltip controls.
-    case CSSValueInfotext:
-        return systemColor(CSSValueCanvastext, options);
+    case CSSValueID::Infotext:
+        return systemColor(CSSValueID::Canvastext, options);
 
     // https://drafts.csswg.org/css-color-4/#menu
     // DEPRECATED: Menu background.
-    case CSSValueMenu:
-        return systemColor(CSSValueCanvas, options);
+    case CSSValueID::Menu:
+        return systemColor(CSSValueID::Canvas, options);
 
     // https://drafts.csswg.org/css-color-4/#menutext
     // DEPRECATED: Text in menus.
-    case CSSValueMenutext:
-        return systemColor(CSSValueCanvastext, options);
+    case CSSValueID::Menutext:
+        return systemColor(CSSValueID::Canvastext, options);
 
     // https://drafts.csswg.org/css-color-4/#scrollbar
     // DEPRECATED: Scroll bar gray area.
-    case CSSValueScrollbar:
-        return systemColor(CSSValueCanvas, options);
+    case CSSValueID::Scrollbar:
+        return systemColor(CSSValueID::Canvas, options);
 
     // https://drafts.csswg.org/css-color-4/#threeddarkshadow
     // DEPRECATED: The color of the darker (generally outer) of the two borders away from
     // thelight source for 3-D elements that appear 3-D due to two concentric layers of
     // surrounding border.
-    case CSSValueThreeddarkshadow:
-        return systemColor(CSSValueButtonborder, options);
+    case CSSValueID::Threeddarkshadow:
+        return systemColor(CSSValueID::Buttonborder, options);
 
     // https://drafts.csswg.org/css-color-4/#threedface
     // DEPRECATED: The face background color for 3-D elements that appear 3-D due to two
     // concentric layers of surrounding border
-    case CSSValueThreedface:
-        return systemColor(CSSValueButtonface, options);
+    case CSSValueID::Threedface:
+        return systemColor(CSSValueID::Buttonface, options);
 
     // https://drafts.csswg.org/css-color-4/#threedhighlight
     // DEPRECATED: The color of the lighter (generally outer) of the two borders facing
     // the light source for 3-D elements that appear 3-D due to two concentric layers of
     // surrounding border.
-    case CSSValueThreedhighlight:
-        return systemColor(CSSValueButtonborder, options);
+    case CSSValueID::Threedhighlight:
+        return systemColor(CSSValueID::Buttonborder, options);
 
     // https://drafts.csswg.org/css-color-4/#threedlightshadow
     // DEPRECATED: The color of the darker (generally inner) of the two borders facing
     // the light source for 3-D elements that appear 3-D due to two concentric layers of
     // surrounding border
-    case CSSValueThreedlightshadow:
-        return systemColor(CSSValueButtonborder, options);
+    case CSSValueID::Threedlightshadow:
+        return systemColor(CSSValueID::Buttonborder, options);
 
     // https://drafts.csswg.org/css-color-4/#threedshadow
     // DEPRECATED: The color of the lighter (generally inner) of the two borders away
     // from the light source for 3-D elements that appear 3-D due to two concentric layers
     // of surrounding border.
-    case CSSValueThreedshadow:
-        return systemColor(CSSValueButtonborder, options);
+    case CSSValueID::Threedshadow:
+        return systemColor(CSSValueID::Buttonborder, options);
 
     // https://drafts.csswg.org/css-color-4/#window
     // DEPRECATED: Window background.
-    case CSSValueWindow:
-        return systemColor(CSSValueCanvas, options);
+    case CSSValueID::Window:
+        return systemColor(CSSValueID::Canvas, options);
 
     // https://drafts.csswg.org/css-color-4/#windowframe
     // DEPRECATED: Window frame.
-    case CSSValueWindowframe:
-        return systemColor(CSSValueButtonborder, options);
+    case CSSValueID::Windowframe:
+        return systemColor(CSSValueID::Buttonborder, options);
 
     // https://drafts.csswg.org/css-color-4/#windowtext
     // DEPRECATED: Text in windows.
-    case CSSValueWindowtext:
-        return systemColor(CSSValueCanvastext, options);
+    case CSSValueID::Windowtext:
+        return systemColor(CSSValueID::Canvastext, options);
 
     default:
         return { };
@@ -2056,7 +2025,7 @@ Color RenderTheme::defaultButtonTextColor(OptionSet<StyleColorOptions> options) 
 
 Color RenderTheme::platformDefaultButtonTextColor(OptionSet<StyleColorOptions> options) const
 {
-    return systemColor(CSSValueActivebuttontext, options);
+    return systemColor(CSSValueID::Activebuttontext, options);
 }
 
 #if ENABLE(CSS_TAP_HIGHLIGHT_COLOR)
@@ -2112,7 +2081,7 @@ Color RenderTheme::platformDictationAlternativesMarkerColor(OptionSet<StyleColor
 
 Color RenderTheme::autocorrectionReplacementMarkerColor(const RenderText& renderer) const
 {
-    auto options = renderer.styleColorOptions();
+    auto options = renderer.styleColorOptions(StyleColorOptionsPurpose::Rendering);
     auto& cache = colorCache(options);
     if (!cache.autocorrectionReplacementMarkerColor.isValid())
         cache.autocorrectionReplacementMarkerColor = platformAutocorrectionReplacementMarkerColor(options);
@@ -2139,7 +2108,7 @@ Color RenderTheme::platformGrammarMarkerColor(OptionSet<StyleColorOptions>) cons
 
 Color RenderTheme::documentMarkerLineColor(const RenderText& renderer, DocumentMarkerLineStyleMode mode) const
 {
-    auto options = renderer.styleColorOptions();
+    auto options = renderer.styleColorOptions(StyleColorOptionsPurpose::Rendering);
 
     switch (mode) {
     case DocumentMarkerLineStyleMode::Spelling:
@@ -2189,7 +2158,7 @@ String RenderTheme::fileListNameForWidth(const FileList* fileList, const FontCas
 }
 
 #if USE(SYSTEM_PREVIEW)
-void RenderTheme::paintSystemPreviewBadge(Image&, const PaintInfo& paintInfo, const FloatRect& rect)
+void RenderTheme::paintSystemPreviewBadge(RefPtr<NativeImage>&&, const PaintInfo& paintInfo, const FloatRect& rect)
 {
     paintSystemPreviewBadge(paintInfo, rect);
 }

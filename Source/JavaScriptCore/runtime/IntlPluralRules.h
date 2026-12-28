@@ -72,15 +72,17 @@ public:
     friend void appendNumberFormatNotationOptionsToSkeleton(IntlType*, StringBuilder&);
 
     void initializePluralRules(JSGlobalObject*, JSValue locales, JSValue options);
-    JSValue select(JSGlobalObject*, double value) const;
+    JSValue select(JSGlobalObject*, double targetValue) const;
+    JSValue select(JSGlobalObject*, IntlMathematicalValue&& targetValue) const;
     JSValue selectRange(JSGlobalObject*, double start, double end) const;
+    JSValue selectRange(JSGlobalObject*, IntlMathematicalValue&& start, IntlMathematicalValue&& end) const;
     JSObject* resolvedOptions(JSGlobalObject*) const;
 
 private:
     IntlPluralRules(VM&, Structure*);
     DECLARE_DEFAULT_FINISH_CREATION;
 
-    static Vector<String> NODELETE localeData(const String&, RelevantExtensionKey);
+    NODELETE static Vector<RefPtr<StringImpl>> localeData(StringImpl*, RelevantExtensionKey);
 
     enum class Type : bool { Cardinal, Ordinal };
 
@@ -88,7 +90,7 @@ private:
     std::unique_ptr<UNumberFormatter, UNumberFormatterDeleter> m_numberFormatter;
     std::unique_ptr<UNumberRangeFormatter, UNumberRangeFormatterDeleter> m_numberRangeFormatter;
 
-    String m_locale;
+    RefPtr<StringImpl> m_locale;
     unsigned m_minimumIntegerDigits { 1 };
     unsigned m_minimumFractionDigits { 0 };
     unsigned m_maximumFractionDigits { 3 };

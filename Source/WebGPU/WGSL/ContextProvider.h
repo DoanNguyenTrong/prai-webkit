@@ -25,7 +25,10 @@
 
 #pragma once
 
+#include "ASTIdentifier.h"
 #include <wtf/HashMap.h>
+#include <wtf/Noncopyable.h>
+#include <wtf/Nonmovable.h>
 
 namespace WGSL {
 
@@ -35,42 +38,50 @@ class Identifier;
 
 template<typename ContextValue>
 class ContextProvider {
-    class Context;
     friend class ContextScope;
 
 protected:
-    using ContextMap = HashMap<String, ContextValue>;
+    using ContextMap = HashMap<RefPtr<StringImpl>, ContextValue>;
 
+private:
+    class Context {
+    public:
+        Context(const Context* parent, const ContextMap* fallbackMap = nullptr);
+
+        // Name is StringImpl* or AST::Identifier; looking up an identifier doesn't need a reference to its string.
+        template<typename Name> const ContextValue* lookup(const Name&) const;
+        const ContextValue* add(RefPtr<StringImpl>&&, const ContextValue&);
+
+    private:
+        const Context* m_parent { nullptr };
+        const ContextMap* m_fallbackMap { nullptr };
+        ContextMap m_map;
+    };
+
+protected:
     class ContextScope {
+        WTF_MAKE_NONCOPYABLE(ContextScope);
+        WTF_MAKE_NONMOVABLE(ContextScope);
     public:
         ContextScope(ContextProvider*);
+        ContextScope(ContextProvider*, const ContextMap* fallbackMap);
         ~ContextScope();
 
     private:
         ContextProvider& m_provider;
         Context* m_previousContext;
+        Context m_scopeContext;
     };
 
-    ContextProvider();
+    ContextProvider(const ContextMap* fallbackMap = nullptr);
 
-    const ContextValue* introduceVariable(const String&, const ContextValue&);
-    const ContextValue* readVariable(const String&) const;
+    const ContextValue* introduceVariable(RefPtr<StringImpl>&&, const ContextValue&);
+    const ContextValue* introduceVariable(const AST::Identifier& name, const ContextValue& value) { return introduceVariable(RefPtr { name.id() }, value); }
+    const ContextValue* readVariable(StringImpl*) const;
+    const ContextValue* readVariable(const AST::Identifier&) const;
 
 private:
-    class Context {
-    public:
-        Context(const Context *const parent);
-
-        const ContextValue* lookup(const String&) const;
-        const ContextValue* add(const String&, const ContextValue&);
-
-    private:
-        const Context* m_parent { nullptr };
-        ContextMap m_map;
-    };
-
-    Context* m_context;
-    Vector<std::unique_ptr<Context>> m_contexts;
+    Context* m_context { nullptr };
     ContextScope m_globalScope;
 };
 

@@ -3,7 +3,7 @@
  * Copyright (C) 2004, 2005, 2006, 2007 Nikolas Zimmermann <zimmermann@kde.org>
  * Copyright (C) 2004, 2005 Rob Buis <buis@kde.org>
  * Copyright (C) 2005 Eric Seidel <eric@webkit.org>
- * Copyright (C) 2021-2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2021-2026 Apple Inc. All rights reserved.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Library General Public
@@ -30,7 +30,7 @@ namespace WebCore {
 
 class SpotLightSource : public LightSource {
 public:
-    WEBCORE_EXPORT static Ref<SpotLightSource> create(const FloatPoint3D& position, const FloatPoint3D& pointsAt, float specularExponent, float limitingConeAngle);
+    NODELETE WEBCORE_EXPORT static Ref<SpotLightSource> create(const FloatPoint3D& position, const FloatPoint3D& pointsAt, float specularExponent, float limitingConeAngle);
 
     bool operator==(const SpotLightSource&) const;
 
@@ -50,7 +50,7 @@ public:
     bool setLimitingConeAngle(float) override;
 
     void initPaintingData(const Filter&, const FilterImage& result, PaintingData&) const override;
-    ComputedLightingData computePixelLightingData(const PaintingData&, int x, int y, float z) const final;
+    NODELETE ComputedLightingData computePixelLightingData(const PaintingData&, int x, int y, float z) const final;
 
     WTF::TextStream& externalRepresentation(WTF::TextStream&) const override;
 
@@ -61,8 +61,6 @@ private:
 
     FloatPoint3D m_position;
     FloatPoint3D m_pointsAt;
-
-    mutable FloatPoint3D m_bufferPosition;
 
     float m_specularExponent;
     float m_limitingConeAngle;

@@ -32,7 +32,7 @@
 #include "ProfilerDumper.h"
 #include <wtf/StringPrintStream.h>
 
-namespace JSC { namespace Profiler {
+namespace JSC::Profiler {
 
 Compilation::Compilation(Bytecodes* bytecodes, CompilationKind kind)
     : m_kind(kind)
@@ -53,7 +53,7 @@ void Compilation::addProfiledBytecodes(Database& database, CodeBlock* profiledBl
     
     // First make sure that we haven't already added profiled bytecodes for this code
     // block. We do this using an O(N) search because I suspect that this list will
-    // tend to be fairly small, and the additional space costs of having a UncheckedKeyHashMap/Set
+    // tend to be fairly small, and the additional space costs of having a HashMap/Set
     // would be greater than the time cost of occasionally doing this search.
     
     for (unsigned i = m_profiledBytecodes.size(); i--;) {
@@ -69,7 +69,7 @@ void Compilation::addDescription(const CompiledBytecode& compiledBytecode)
     m_descriptions.append(compiledBytecode);
 }
 
-void Compilation::addDescription(const OriginStack& stack, const CString& description)
+void Compilation::addDescription(const OriginStack& stack, const UTF8CString& description)
 {
     addDescription(CompiledBytecode(stack, description));
 }
@@ -101,9 +101,9 @@ void Compilation::setJettisonReason(JettisonReason jettisonReason, const FireDet
     
     m_jettisonReason = jettisonReason;
     if (detail)
-        m_additionalJettisonReason = toCString(*detail);
+        m_additionalJettisonReason = toUTF8CString(*detail);
     else
-        m_additionalJettisonReason = CString();
+        m_additionalJettisonReason = { };
 }
 
 void Compilation::dump(PrintStream& out) const
@@ -114,49 +114,48 @@ void Compilation::dump(PrintStream& out) const
 Ref<JSON::Value> Compilation::toJSON(Dumper& dumper) const
 {
     auto result = JSON::Object::create();
-    result->setDouble(dumper.keys().m_bytecodesID, m_bytecodes->id());
-    result->setString(dumper.keys().m_compilationKind, String::fromUTF8(toCString(m_kind).span()));
+    result->setDouble(dumper.keys().m_bytecodesID.get(), m_bytecodes->id());
+    result->setString(dumper.keys().m_compilationKind.get(), String::fromUTF8(toUTF8CString(m_kind).span()).releaseImpl());
 
     auto profiledBytecodes = JSON::Array::create();
     for (const auto& bytecode : m_profiledBytecodes)
         profiledBytecodes->pushValue(bytecode.toJSON(dumper));
-    result->setValue(dumper.keys().m_profiledBytecodes, WTF::move(profiledBytecodes));
+    result->setValue(dumper.keys().m_profiledBytecodes.get(), WTF::move(profiledBytecodes));
 
     auto descriptions = JSON::Array::create();
     for (const auto& description : m_descriptions)
         descriptions->pushValue(description.toJSON(dumper));
-    result->setValue(dumper.keys().m_descriptions, WTF::move(descriptions));
+    result->setValue(dumper.keys().m_descriptions.get(), WTF::move(descriptions));
 
     auto counters = JSON::Array::create();
     for (const auto& [key, value] : m_counters) {
         auto counterEntry = JSON::Object::create();
-        counterEntry->setValue(dumper.keys().m_origin, key.toJSON(dumper));
-        counterEntry->setDouble(dumper.keys().m_executionCount, value->count());
+        counterEntry->setValue(dumper.keys().m_origin.get(), key.toJSON(dumper));
+        counterEntry->setDouble(dumper.keys().m_executionCount.get(), value->count());
         counters->pushValue(WTF::move(counterEntry));
     }
-    result->setValue(dumper.keys().m_counters, WTF::move(counters));
+    result->setValue(dumper.keys().m_counters.get(), WTF::move(counters));
 
     auto exitSites = JSON::Array::create();
     for (const auto& osrExitSite : m_osrExitSites)
         exitSites->pushValue(osrExitSite.toJSON(dumper));
-    result->setValue(dumper.keys().m_osrExitSites, WTF::move(exitSites));
+    result->setValue(dumper.keys().m_osrExitSites.get(), WTF::move(exitSites));
 
     auto exits = JSON::Array::create();
     for (unsigned i = 0; i < m_osrExits.size(); ++i)
         exits->pushValue(m_osrExits[i].toJSON(dumper));
-    result->setValue(dumper.keys().m_osrExits, WTF::move(exits));
+    result->setValue(dumper.keys().m_osrExits.get(), WTF::move(exits));
 
-    result->setDouble(dumper.keys().m_numInlinedGetByIds, m_numInlinedGetByIds);
-    result->setDouble(dumper.keys().m_numInlinedPutByIds, m_numInlinedPutByIds);
-    result->setDouble(dumper.keys().m_numInlinedCalls, m_numInlinedCalls);
-    result->setString(dumper.keys().m_jettisonReason, String::fromUTF8(toCString(m_jettisonReason).span()));
+    result->setDouble(dumper.keys().m_numInlinedGetByIds.get(), m_numInlinedGetByIds);
+    result->setDouble(dumper.keys().m_numInlinedPutByIds.get(), m_numInlinedPutByIds);
+    result->setDouble(dumper.keys().m_numInlinedCalls.get(), m_numInlinedCalls);
+    result->setString(dumper.keys().m_jettisonReason.get(), String::fromUTF8(toUTF8CString(m_jettisonReason).span()).releaseImpl());
     if (!m_additionalJettisonReason.isNull())
-        result->setString(dumper.keys().m_additionalJettisonReason, String::fromUTF8(m_additionalJettisonReason.span()));
+        result->setString(dumper.keys().m_additionalJettisonReason.get(), String::fromUTF8(m_additionalJettisonReason.span()).releaseImpl());
 
-    result->setString(dumper.keys().m_uid, makeString(m_uid));
+    result->setString(dumper.keys().m_uid.get(), makeString(m_uid).releaseImpl());
 
     return result;
 }
 
-} } // namespace JSC::Profiler
-
+} // namespace JSC::Profiler

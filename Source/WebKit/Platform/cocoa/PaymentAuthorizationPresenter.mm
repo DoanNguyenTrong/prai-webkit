@@ -66,7 +66,7 @@ namespace WebKit {
 // FIXME: Rather than having these free functions scattered about, Apple Pay data types should know
 // how to convert themselves to and from their platform representations.
 
-static PKPaymentAuthorizationStatus NODELETE toPKPaymentAuthorizationStatus(WebCore::ApplePayPaymentAuthorizationResult::Status status)
+NODELETE static PKPaymentAuthorizationStatus toPKPaymentAuthorizationStatus(WebCore::ApplePayPaymentAuthorizationResult::Status status)
 {
     switch (status) {
     case WebCore::ApplePayPaymentAuthorizationResult::Success:
@@ -90,7 +90,7 @@ static PKPaymentAuthorizationStatus NODELETE toPKPaymentAuthorizationStatus(WebC
     }
 }
 
-static PKPaymentErrorCode NODELETE toPKPaymentErrorCode(WebCore::ApplePayErrorCode code)
+NODELETE static PKPaymentErrorCode toPKPaymentErrorCode(WebCore::ApplePayErrorCode code)
 {
     switch (code) {
     case WebCore::ApplePayErrorCode::Unknown:
@@ -168,7 +168,7 @@ static RetainPtr<PKContactField> toPKContactField(WebCore::ApplePayErrorContactF
 
 static NSError *toNSError(const WebCore::ApplePayError& error)
 {
-    auto userInfo = adoptNS([[NSMutableDictionary alloc] init]);
+    RetainPtr userInfo = adoptNS([[NSMutableDictionary alloc] init]);
     [userInfo setObject:error.message().createNSString().get() forKey:NSLocalizedDescriptionKey];
 
 #if HAVE(PASSKIT_DISBURSEMENTS)
@@ -316,11 +316,11 @@ void PaymentAuthorizationPresenter::completePaymentMethodSelection(std::optional
 #if HAVE(PASSKIT_INSTALLMENTS) && ENABLE(APPLE_PAY_INSTALLMENTS)
     [paymentMethodUpdate setInstallmentGroupIdentifier:update->installmentGroupIdentifier.createNSString().get()];
 #endif // HAVE(PASSKIT_INSTALLMENTS) && ENABLE(APPLE_PAY_INSTALLMENTS)
-    [protect(platformDelegate()) completePaymentMethodSelection:paymentMethodUpdate.get()];
 #if HAVE(PASSKIT_DEFERRED_PAYMENTS)
     if (auto& deferredPaymentRequest = update->newDeferredPaymentRequest)
         [paymentMethodUpdate setDeferredPaymentRequest:platformDeferredPaymentRequest(WTF::move(*deferredPaymentRequest)).get()];
 #endif
+    [protect(platformDelegate()) completePaymentMethodSelection:paymentMethodUpdate.get()];
 }
 
 void PaymentAuthorizationPresenter::completePaymentSession(WebCore::ApplePayPaymentAuthorizationResult&& result)
@@ -459,6 +459,25 @@ void PaymentAuthorizationPresenter::completeCouponCodeChange(std::optional<WebCo
 }
 
 #endif // HAVE(PASSKIT_COUPON_CODE)
+
+#if HAVE(PASSKIT_DELEGATED_WEB_CHECKOUT)
+
+void PaymentAuthorizationPresenter::completeDelegateValidation(const std::optional<String>& delegateSession)
+{
+    ASSERT(platformDelegate());
+    RetainPtr<PKPaymentDelegateSession> session;
+    // FIXME: <rdar://193748128> (Remove delegated web checkout staging code from WebKit)
+    if (delegateSession && [PAL::getPKPaymentDelegateSessionClassSingleton() instancesRespondToSelector:@selector(initWithSessionData:)])
+        session = adoptNS([PAL::allocPKPaymentDelegateSessionInstance() initWithSessionData:delegateSession->createNSString().get()]);
+    [protect(platformDelegate()) completeDelegateValidation:session.get()];
+}
+
+void PaymentAuthorizationPresenter::setUsesDelegateValidation(bool usesDelegateValidation)
+{
+    [protect(platformDelegate()) setUsesDelegateValidation:usesDelegateValidation];
+}
+
+#endif // HAVE(PASSKIT_DELEGATED_WEB_CHECKOUT)
 
 } // namespace WebKit
 

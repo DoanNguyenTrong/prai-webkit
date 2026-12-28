@@ -13,6 +13,7 @@
 #include "compiler/translator/ImmutableStringBuilder.h"
 #include "compiler/translator/Symbol.h"
 #include "compiler/translator/Types.h"
+#include "compiler/translator/tree_util/IntermNode_util.h"
 #include "compiler/translator/util.h"
 
 namespace sh
@@ -222,6 +223,24 @@ template void WriteWgslType<TStringStream>(TStringStream &output,
                                            const TType &type,
                                            const EmitTypeConfig &config);
 
+bool IsIntegerSamplerWithoutWgslSampler(TBasicType type)
+{
+    switch (type)
+    {
+        case EbtISampler2D:
+        case EbtISampler3D:
+        case EbtISamplerCube:
+        case EbtISampler2DArray:
+        case EbtUSampler2D:
+        case EbtUSampler3D:
+        case EbtUSamplerCube:
+        case EbtUSampler2DArray:
+            return true;
+        default:
+            return false;
+    }
+}
+
 template <typename StringStreamType>
 void WriteWgslSamplerType(StringStreamType &output,
                           const TType &type,
@@ -244,7 +263,12 @@ void WriteWgslSamplerType(StringStreamType &output,
             ASSERT(!IsSampler2DMSArray(type.getBasicType()));
         }
 
-        if (IsSampler2D(type.getBasicType()) || IsSampler2DArray(type.getBasicType()))
+        if (IsSamplerCube(type.getBasicType()) &&
+            IsIntegerSamplerWithoutWgslSampler(type.getBasicType()))
+        {
+            output << "_2d_array";
+        }
+        else if (IsSampler2D(type.getBasicType()) || IsSampler2DArray(type.getBasicType()))
         {
             output << "_2d";
         }
@@ -369,9 +393,12 @@ GlobalVars FindGlobalVars(TIntermBlock *root)
     return globals;
 }
 
-WgslPointerAddressSpace GetWgslAddressSpaceForPointer(const TType &type)
+WgslPointerAddressSpace GetWgslAddressSpaceForPointer(TIntermNode *pointee)
 {
-    switch (type.getQualifier())
+    // The address space is determined by the variable at the root of the access chain: indexing,
+    // field selection and swizzle nodes are always EvqTemporary, even when they access a
+    // module-scope variable.
+    switch (FindRootVariable(pointee)->getType().getQualifier())
     {
         case EvqTemporary:
         // NOTE: As of Sept 2025, parameters are immutable in WGSL (and are handled by an AST pass

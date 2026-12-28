@@ -22,6 +22,7 @@
 #include "config.h"
 #include "SVGTests.h"
 
+#include "ElementInlines.h"
 #include "HTMLNames.h"
 #include "NodeName.h"
 #include "SVGElement.h"
@@ -70,7 +71,7 @@ bool SVGTests::hasExtension(const String& extension)
 // FIXME: RFC 4647 Basic Filtering with parent language tags can cause cross-script
 // matches (e.g., "zh" matching "zh-Hant" when user prefers "zh-Hans"). Consider
 // Extended Filtering (RFC 4647 3.3.2) for script-aware matching.
-static bool matchesLanguageTag(StringView range, StringView tag)
+NODELETE static bool matchesLanguageTag(StringView range, StringView tag)
 {
     if (range.isEmpty())
         return false;
@@ -83,7 +84,7 @@ static bool matchesLanguageTag(StringView range, StringView tag)
 
 // SVG2 5.6.5 implementation note: try the full user language tag, then iteratively
 // strip subtags to synthesize parent language tags (e.g. "zh-Hans-CN" → "zh-Hans" → "zh").
-static bool userLanguageMatchesAnyListedTag(StringView userLanguage, const Vector<String>& listedTags)
+NODELETE static bool userLanguageMatchesAnyListedTag(StringView userLanguage, const Vector<String>& listedTags)
 {
     for (StringView range = userLanguage; !range.isEmpty(); ) {
         for (auto& listedTag : listedTags) {
@@ -104,14 +105,25 @@ bool SVGTests::isValid() const
     if (!attributes)
         return true;
 
+    // A present attribute with an empty list evaluates to false. The list is empty while the attribute
+    // is present after script empties it (clear(), removeItem()): the attribute is then rewritten
+    // lazily, without being parsed again.
+    // https://w3c.github.io/svgwg/svg2-draft/struct.html#ConditionalProcessingSystemLanguageAttribute
     auto& systemLanguageList = attributes->systemLanguage().items();
-    if (!systemLanguageList.isEmpty()) {
-        // Match against the same value navigator.language / navigator.languages exposes.
-        if (!userLanguageMatchesAnyListedTag(defaultLanguage(), systemLanguageList))
+    if (systemLanguageList.isEmpty()) {
+        if (protect(m_contextElement.get())->hasAttributeWithoutSynchronization(SVGNames::systemLanguageAttr))
             return false;
+    } else if (!userLanguageMatchesAnyListedTag(defaultLanguage().get(), systemLanguageList)) {
+        // Match against the same value navigator.language / navigator.languages exposes.
+        return false;
     }
 
-    for (auto& extension : attributes->requiredExtensions().items()) {
+    // https://w3c.github.io/svgwg/svg2-draft/struct.html#RequiredExtensionsAttribute
+    auto& requiredExtensionsList = attributes->requiredExtensions().items();
+    if (requiredExtensionsList.isEmpty() && protect(m_contextElement.get())->hasAttributeWithoutSynchronization(SVGNames::requiredExtensionsAttr))
+        return false;
+
+    for (auto& extension : requiredExtensionsList) {
         if (!hasExtension(extension))
             return false;
     }

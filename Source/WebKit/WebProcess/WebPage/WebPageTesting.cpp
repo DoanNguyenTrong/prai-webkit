@@ -34,6 +34,7 @@
 #include "WebPage.h"
 #include "WebPageTestingMessages.h"
 #include "WebProcess.h"
+#include <JavaScriptCore/Options.h>
 #include <WebCore/BackForwardController.h>
 #include <WebCore/Document.h>
 #include <WebCore/DocumentView.h>
@@ -79,6 +80,34 @@ void WebPageTesting::numberOfLiveDocuments(CompletionHandler<void(uint64_t)>&& c
     completionHandler(WebCore::Document::allDocuments().size());
 }
 
+void WebPageTesting::enabledJSCTiers(CompletionHandler<void(Vector<String>&&)>&& completionHandler)
+{
+    Vector<String> tiers;
+    auto appendIf = [&](bool enabled, ASCIILiteral name) {
+        if (enabled)
+            tiers.append(name);
+    };
+    bool useJIT = JSC::Options::useJIT();
+    bool useWasm = JSC::Options::useWasm();
+    appendIf(useJIT && JSC::Options::useBaselineJIT(), "Baseline"_s);
+    appendIf(useJIT && JSC::Options::useDFGJIT(), "DFG"_s);
+    appendIf(useJIT && JSC::Options::useFTLJIT(), "FTL"_s);
+    appendIf(useJIT && JSC::Options::useLOLJIT(), "LOL"_s);
+    appendIf(useJIT && JSC::Options::useRegExpJIT(), "RegExp"_s);
+    appendIf(useJIT && JSC::Options::useDOMJIT(), "DOM"_s);
+    appendIf(useJIT && JSC::Options::useCSSJIT(), "CSS"_s);
+    appendIf(useWasm && JSC::Options::useWasmIPInt(), "IPInt"_s);
+    appendIf(useJIT && useWasm && JSC::Options::useBBQJIT(), "BBQ"_s);
+    appendIf(useJIT && useWasm && JSC::Options::useOMGJIT(), "OMG"_s);
+    completionHandler(WTF::move(tiers));
+}
+
+void WebPageTesting::preferredRenderingUpdateIntervalInMilliseconds(CompletionHandler<void(double)>&& completionHandler)
+{
+    RefPtr page = m_page ? m_page->corePage() : nullptr;
+    completionHandler(page ? page->preferredRenderingUpdateInterval().milliseconds() : 0);
+}
+
 void WebPageTesting::setPermissionLevel(const String& origin, bool allowed)
 {
 #if ENABLE(NOTIFICATIONS)
@@ -110,6 +139,20 @@ void WebPageTesting::isEditingCommandEnabled(const String& commandName, Completi
     completionHandler(command.isSupported() && command.isEnabled());
 }
 
+#if PLATFORM(IOS_FAMILY)
+void WebPageTesting::screenIsBeingCaptured(CompletionHandler<void(bool)>&& completionHandler)
+{
+    completionHandler(m_page && m_page->screenIsBeingCaptured());
+}
+#endif
+
+#if USE(UICONTEXTMENU)
+void WebPageTesting::hasActiveContextMenuInteraction(CompletionHandler<void(bool)>&& completionHandler)
+{
+    completionHandler(m_page && m_page->hasActiveContextMenuInteraction());
+}
+#endif
+
 #if ENABLE(NOTIFICATIONS)
 void WebPageTesting::clearNotificationPermissionState()
 {
@@ -140,7 +183,7 @@ void WebPageTesting::startMonitoringWheelEventsForTesting(CompletionHandler<void
     completionHandler();
 }
 
-void WebPageTesting::waitForWheelEventsToCompleteForTesting(CompletionHandler<void()>&& completionHandler)
+void WebPageTesting::waitForWheelEventsToCompleteForTesting(bool expectMomentumEnd, CompletionHandler<void()>&& completionHandler)
 {
     RefPtr page = m_page ? m_page->corePage() : nullptr;
     if (!page || !page->isMonitoringWheelEvents()) {
@@ -149,7 +192,7 @@ void WebPageTesting::waitForWheelEventsToCompleteForTesting(CompletionHandler<vo
     }
 
     if (auto wheelEventTestMonitor = page->wheelEventTestMonitor())
-        wheelEventTestMonitor->setTestCallbackAndStartMonitoring(true, false, WTF::move(completionHandler));
+        wheelEventTestMonitor->setTestCallbackAndStartMonitoring(true, expectMomentumEnd, WTF::move(completionHandler));
     else
         completionHandler();
 }

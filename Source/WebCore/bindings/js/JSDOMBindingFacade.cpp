@@ -111,6 +111,39 @@ JSC::JSObject* storedPrototypeObject(JSC::Structure* structure)
     return structure->storedPrototypeObject();
 }
 
+bool removeRuntimeEnabledProperty(JSC::VM& vm, JSC::JSObject& target, ASCIILiteral name)
+{
+    auto propertyName = JSC::Identifier::fromString(vm, name);
+    unsigned attributes;
+    if (!JSC::isValidOffset(target.structure()->get(vm, propertyName, attributes)))
+        return false;
+
+    JSC::VM::DeletePropertyModeScope scope(vm, JSC::VM::DeletePropertyMode::IgnoreConfigurable);
+    JSC::DeletePropertySlot slot;
+    JSC::JSObject::deleteProperty(&target, target.realm(), propertyName, slot);
+    return true;
+}
+
+bool addRuntimeEnabledProperty(JSC::VM& vm, JSC::JSObject& target, const JSC::ClassInfo* classInfo, std::span<const JSC::HashTableValue> tableValues, ASCIILiteral name)
+{
+    auto propertyName = JSC::Identifier::fromString(vm, name);
+    unsigned attributes;
+    // Never overwrite what is already there. If the page installed its own value while the property was
+    // disabled, that value wins over reinstating the native one.
+    if (JSC::isValidOffset(target.structure()->get(vm, propertyName, attributes)))
+        return false;
+
+    for (auto& value : tableValues) {
+        if (value.m_key != name)
+            continue;
+        JSC::reifyStaticProperty(vm, classInfo, propertyName, value, target);
+        return true;
+    }
+
+    ASSERT_NOT_REACHED();
+    return false;
+}
+
 JSC::JSValue arrayGetDirectIndex(JSC::JSArray* array, JSC::JSGlobalObject* globalObject, unsigned index)
 {
     return array->getDirectIndex(globalObject, index);
@@ -229,26 +262,27 @@ JSC::JSBoundFunction* createBoundFunction(JSC::VM& vm, JSC::JSGlobalObject* glob
     return JSC::JSBoundFunction::create(vm, globalObject, target, boundThis, boundArgs, length, JSC::jsEmptyString(vm), JSC::makeSource(sourceName, JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted));
 }
 
-JSC::JSArray* arrayFromValue(JSC::JSValue value, unsigned expectedLength)
+bool fillInternalBuiltinResultObjects(JSC::JSGlobalObject& globalObject, JSC::JSValue value, std::span<JSC::Strong<JSC::JSObject>> result)
 {
     if (!value || !value.isObject())
-        return nullptr;
+        return false;
     auto* object = JSC::asObject(value);
     if (!JSC::isJSArray(object))
-        return nullptr;
+        return false;
     auto* array = JSC::asArray(object);
-    if (array->length() != expectedLength)
-        return nullptr;
-    return array;
-}
+    if (array->length() != result.size())
+        return false;
 
-JSC::Strong<JSC::JSObject> objectFromArrayAt(JSC::JSGlobalObject& globalObject, JSC::VM& vm, JSC::ThrowScope& scope, JSC::JSArray& array, unsigned index)
-{
-    auto element = array.getDirectIndex(&globalObject, index);
-    RETURN_IF_EXCEPTION(scope, { });
-    if (!element || !element.isObject())
-        return { };
-    return { vm, JSC::asObject(element) };
+    auto& vm = globalObject.vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    for (unsigned index = 0; index < result.size(); ++index) {
+        auto element = array->getDirectIndex(&globalObject, index);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!element || !element.isObject())
+            return false;
+        result[index] = { vm, JSC::asObject(element) };
+    }
+    return true;
 }
 
 } // namespace WebCore

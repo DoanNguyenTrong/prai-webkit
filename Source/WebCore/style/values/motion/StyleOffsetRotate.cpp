@@ -29,6 +29,7 @@
 
 #include "CSSKeywordValue.h"
 #include "CSSOffsetRotateValue.h"
+#include "CSSValueTypeSwitch.h"
 #include "StyleBuilderState.h"
 #include "StyleKeyword+Logging.h"
 #include "StylePrimitiveNumericTypes+Blending.h"
@@ -36,8 +37,7 @@
 #include "StylePrimitiveNumericTypes+Logging.h"
 #include <wtf/text/TextStream.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 // MARK: - Conversion
 
@@ -45,45 +45,48 @@ auto CSSValueConversion<OffsetRotate>::operator()(BuilderState& state, const CSS
 {
     using namespace CSS::Literals;
 
-    if (auto* offsetRotateValue = dynamicDowncast<CSSOffsetRotateValue>(value)) {
-        OffsetRotate::Angle angle = 0_css_deg;
+    return switchOnType(value,
+        [&](const CSSOffsetRotateValue& offsetRotateValue) -> OffsetRotate {
+            OffsetRotate::Angle angle = 0_css_deg;
 
-        if (auto* angleValue = offsetRotateValue->angle())
-            angle = toStyleFromCSSValue<OffsetRotate::Angle>(state, *angleValue);
+            if (auto* angleValue = offsetRotateValue.angle())
+                angle = toStyleFromCSSValue<OffsetRotate::Angle>(state, *angleValue);
 
-        if (auto* modifierValue = offsetRotateValue->modifier()) {
-            switch (modifierValue->valueID()) {
-            case CSSValueAuto:
-                return OffsetRotate { CSS::Keyword::Auto { }, angle };
-            case CSSValueReverse:
-                angle.value += 180.0f;
-                return OffsetRotate { CSS::Keyword::Auto { }, angle };
+            if (auto* modifierValue = offsetRotateValue.modifier()) {
+                switch (modifierValue->valueID()) {
+                case CSSValueID::Auto:
+                    return OffsetRotate { CSS::Keyword::Auto { }, angle };
+                case CSSValueID::Reverse:
+                    angle.value += 180.0f;
+                    return OffsetRotate { CSS::Keyword::Auto { }, angle };
+                default:
+                    state.setCurrentPropertyInvalidAtComputedValueTime();
+                    return CSS::Keyword::Auto { };
+                }
+            }
+
+            return OffsetRotate { std::nullopt, angle };
+        },
+        // Values coming from CSSTypedOM didn't go through the parser and may not have been converted to a CSSOffsetRotateValue.
+        [&](const CSSKeywordValue& keywordValue) -> OffsetRotate {
+            switch (keywordValue.valueID()) {
+            case CSSValueID::Auto:
+                return OffsetRotate { CSS::Keyword::Auto { }, 0_css_deg };
+            case CSSValueID::Reverse:
+                return OffsetRotate { CSS::Keyword::Auto { }, 180_css_deg };
             default:
                 state.setCurrentPropertyInvalidAtComputedValueTime();
                 return CSS::Keyword::Auto { };
             }
-        }
-
-        return OffsetRotate { std::nullopt, angle };
-    }
-
-    // Values coming from CSSTypedOM didn't go through the parser and may not have been converted to a CSSOffsetRotateValue.
-    if (auto* keywordValue = dynamicDowncast<CSSKeywordValue>(value)) {
-        switch (keywordValue->valueID()) {
-        case CSSValueAuto:
-            return OffsetRotate { CSS::Keyword::Auto { }, 0_css_deg };
-        case CSSValueReverse:
-            return OffsetRotate { CSS::Keyword::Auto { }, 180_css_deg };
-        default:
+        },
+        [&](const CSSPrimitiveValue& primitiveValue) -> OffsetRotate {
+            return OffsetRotate { std::nullopt, toStyleFromCSSValue<OffsetRotate::Angle>(state, primitiveValue) };
+        },
+        [&](const CSSValue&) -> OffsetRotate {
             state.setCurrentPropertyInvalidAtComputedValueTime();
             return CSS::Keyword::Auto { };
         }
-    }
-    if (auto* primitiveValue = dynamicDowncast<CSSPrimitiveValue>(value))
-        return OffsetRotate { std::nullopt, toStyleFromCSSValue<OffsetRotate::Angle>(state, *primitiveValue) };
-
-    state.setCurrentPropertyInvalidAtComputedValueTime();
-    return CSS::Keyword::Auto { };
+    );
 }
 
 // MARK: - Blending
@@ -124,5 +127,4 @@ WTF::TextStream& operator<<(WTF::TextStream& ts, const OffsetRotate& rotate)
     return ts;
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

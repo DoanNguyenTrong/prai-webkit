@@ -51,6 +51,7 @@ _test_receiver_names = [
     'TestWithImageData',
     'TestWithLegacyReceiver',
     'TestWithMultiLineExtendedAttributes',
+    'TestWithMultipleDispatchedFrom',
     'TestWithoutAttributes',
     'TestWithoutUsingIPCConnection',
     'TestWithSemaphore',
@@ -59,11 +60,16 @@ _test_receiver_names = [
     'TestWithStreamBatched',
     'TestWithStreamBuffer',
     'TestWithStreamServerConnectionHandle',
+    'TestWithStreamSwift',
+    'TestWithStreamSwiftEnabledBy',
     'TestWithSuperclass',
     'TestWithSuperclassAndWantsAsyncDispatch',
     'TestWithSuperclassAndWantsDispatch',
     'TestWithSwift',
     'TestWithSwiftConditionally',
+    'TestWithSwiftConditionallyAndEnabledBy',
+    'TestWithSwiftTypes',
+    'TestWithSwiftTypesOptIn',
     'TestWithValidator',
     'TestWithWantsAsyncDispatch',
     'TestWithWantsDispatch',
@@ -125,11 +131,26 @@ class GeneratedFileContentsTest(unittest.TestCase):
         self.assertGeneratedFileContentsEqual(header_contents, os.path.join(tests_directory, 'MessageNames.h'))
         implementation_contents = messages.generate_message_names_implementation(self.receivers)
         self.assertGeneratedFileContentsEqual(implementation_contents, os.path.join(tests_directory, 'MessageNames.cpp'))
+        lookup_contents = messages.generate_message_names_lookup_implementation(self.receivers)
+        self.assertGeneratedFileContentsEqual(lookup_contents, os.path.join(tests_directory, 'MessageNamesLookup.cpp'))
+        for process in messages.PER_PROCESS_MESSAGE_TABLES:
+            table_contents = messages.generate_process_message_table_implementation(self.receivers, process)
+            self.assertGeneratedFileContentsEqual(table_contents, os.path.join(tests_directory, 'MessageNames{}.cpp'.format(process)))
+
+    def test_message_names_without_async_with_reply_messages(self):
+        receivers = model.generate_global_model([parse_receiver(receiver_name) for receiver_name in ['TestWithStreamBuffer', 'TestWithoutUsingIPCConnection']])
+        header_contents = messages.generate_message_names_header(receivers)
+        self.assertNotIn('FirstAsyncWithReply', header_contents)
+        self.assertIn('constexpr bool messageIsAsyncWithReply(MessageName name)\n{\n    UNUSED_PARAM(name);\n    return false;\n}\n', header_contents)
 
     def test_message_argument_description(self):
         receiver_header_files = ['{}Messages.h'.format(receiver.name) for receiver in self.receivers]
         implementation_contents = messages.generate_message_argument_description_implementation(self.receivers, receiver_header_files)
         self.assertGeneratedFileContentsEqual(implementation_contents, os.path.join(tests_directory, 'MessageArgumentDescriptions.cpp'))
+
+    def test_message_argument_js_value(self):
+        implementation_contents = messages.generate_message_argument_js_value_implementation(self.receivers)
+        self.assertGeneratedFileContentsEqual(implementation_contents, os.path.join(tests_directory, 'MessageArgumentJSValues.cpp'))
 
 
 def parse_sys_argv():

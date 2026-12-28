@@ -1,7 +1,7 @@
 /*
  * Copyright (C) 2004, 2005, 2006 Nikolas Zimmermann <zimmermann@kde.org>
  * Copyright (C) 2004, 2005, 2006, 2007, 2010 Rob Buis <buis@kde.org>
- * Copyright (C) 2015-2019 Apple Inc. All rights reserved.
+ * Copyright (C) 2015-2026 Apple Inc. All rights reserved.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Library General Public
@@ -30,8 +30,12 @@
 namespace WebCore {
 
 struct DOMMatrix2DInit;
+struct NaturalDimensions;
+class RenderElement;
 class SMILTimeContainer;
 class SVGAngle;
+class SVGFragmentIdentifier;
+class SVGFragmentIdentifierCandidates;
 class SVGLength;
 class SVGMatrix;
 class SVGNumber;
@@ -40,6 +44,8 @@ class SVGTransform;
 class SVGViewElement;
 class SVGViewSpec;
 
+enum class AllowsSpatialMediaFragments : bool { No, Yes };
+
 class SVGSVGElement final : public SVGGraphicsElement, public SVGFitToViewBox, public SVGZoomAndPan {
     WTF_MAKE_TZONE_ALLOCATED(SVGSVGElement);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(SVGSVGElement);
@@ -47,7 +53,7 @@ public: // DOM
     float currentScale() const;
     void setCurrentScale(float);
 
-    SVGPoint& currentTranslate() { return m_currentTranslate; }
+    SVGPoint& currentTranslate() LIFETIME_BOUND { return m_currentTranslate; }
     FloatPoint currentTranslateValue() const { return m_currentTranslate->value(); }
 
     bool useCurrentView() const { return m_useCurrentView; }
@@ -60,12 +66,12 @@ public: // DOM
 
     void deselectAll();
 
-    static Ref<SVGNumber> createSVGNumber();
+    NODELETE static Ref<SVGNumber> createSVGNumber();
     static Ref<SVGLength> createSVGLength();
-    static Ref<SVGAngle> createSVGAngle();
-    static Ref<SVGPoint> createSVGPoint();
-    static Ref<SVGMatrix> createSVGMatrix();
-    static Ref<SVGRect> createSVGRect();
+    NODELETE static Ref<SVGAngle> createSVGAngle();
+    NODELETE static Ref<SVGPoint> createSVGPoint();
+    NODELETE static Ref<SVGMatrix> createSVGMatrix();
+    NODELETE static Ref<SVGRect> createSVGRect();
     static Ref<SVGTransform> createSVGTransform();
     static Ref<SVGTransform> createSVGTransformFromMatrix(DOMMatrix2DInit&&);
 
@@ -74,8 +80,7 @@ public: // DOM
     void pauseAnimations();
     void unpauseAnimations();
     bool resumePausedAnimationsIfNeeded(const IntRect&);
-    bool NODELETE animationsPaused() const;
-    bool NODELETE hasActiveAnimation() const;
+    NODELETE bool animationsPaused() const;
     float getCurrentTime() const;
     void setCurrentTime(float);
     
@@ -87,15 +92,17 @@ public: // DOM
 public:
     static Ref<SVGSVGElement> create(const QualifiedName&, Document&);
     static Ref<SVGSVGElement> create(Document&);
-    bool scrollToFragment(StringView fragmentIdentifier);
-    void resetScrollAnchor();
+    bool setViewForFragment(StringView fragmentIdentifier);
+    void resetViewToDefault();
+
+    void setIgnoresPreserveAspectRatioForSVGImage(bool ignores) { m_ignoresPreserveAspectRatioForSVGImage = ignores; }
 
     using PropertyRegistry = SVGPropertyOwnerRegistry<SVGSVGElement, SVGGraphicsElement, SVGFitToViewBox>;
     using SVGGraphicsElement::ref;
     using SVGGraphicsElement::deref;
 
-    SMILTimeContainer& timeContainer() { return m_timeContainer.get(); }
-    const SMILTimeContainer& timeContainer() const { return m_timeContainer.get(); }
+    SMILTimeContainer& timeContainer() LIFETIME_BOUND { return m_timeContainer.get(); }
+    const SMILTimeContainer& timeContainer() const LIFETIME_BOUND { return m_timeContainer.get(); }
 
     void setCurrentTranslate(const FloatPoint&); // Used to pan.
     void updateCurrentTranslate();
@@ -107,10 +114,24 @@ public:
 
     bool hasIntrinsicDimensions() const;
 
+    // https://drafts.csswg.org/css-images-3/#natural-dimensions
+    NaturalDimensions naturalDimensions() const;
+    NaturalDimensions naturalDimensionsForFragment(const SVGFragmentIdentifierCandidates&, AllowsSpatialMediaFragments);
+    NaturalDimensions naturalDimensionsInCurrentView() const;
+
     FloatSize currentViewportSizeExcludingZoom() const;
-    void invalidateCachedViewportSizeExcludingZoom() const { m_cachedViewportSizeExcludingZoom = std::nullopt; }
+    void invalidateCachedViewportSizes() const
+    {
+        m_cachedViewportSizeExcludingZoom = std::nullopt;
+        m_cachedViewportSizeForLengthResolution = std::nullopt;
+    }
+
+    FloatSize viewportSizeForLengthResolution() const;
 
     FloatRect currentViewBoxRect() const;
+    bool hasSynthesizedViewBoxForSVGImage() const;
+
+    NODELETE bool viewBoxDisablesPainting() const;
 
     AffineTransform viewBoxToViewTransform(float viewWidth, float viewHeight) const;
     bool hasTransformRelatedAttributes() const final;
@@ -120,12 +141,13 @@ public:
     const SVGLengthValue& width() const LIFETIME_BOUND { return m_width->currentValue(); }
     const SVGLengthValue& height() const LIFETIME_BOUND { return m_height->currentValue(); }
 
-    SVGAnimatedLength& xAnimated() { return m_x; }
-    SVGAnimatedLength& yAnimated() { return m_y; }
-    SVGAnimatedLength& widthAnimated() { return m_width; }
-    SVGAnimatedLength& heightAnimated() { return m_height; }
+    SVGAnimatedLength& xAnimated() LIFETIME_BOUND { return m_x; }
+    SVGAnimatedLength& yAnimated() LIFETIME_BOUND { return m_y; }
+    SVGAnimatedLength& widthAnimated() LIFETIME_BOUND { return m_width; }
+    SVGAnimatedLength& heightAnimated() LIFETIME_BOUND { return m_height; }
 
     void inheritViewAttributes(const SVGViewElement&);
+    void invalidateCurrentView(RenderElement&);
 
 private:
     SVGSVGElement(const QualifiedName&, Document&);
@@ -133,11 +155,13 @@ private:
 
     void attributeChanged(const QualifiedName&, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason) override;
     void svgAttributeChanged(const QualifiedName&) override;
+    void collectExtraStyleForPresentationalHints(MutableStyleProperties&) final;
     bool selfHasRelativeLengths() const override;
     bool isValid() const override;
+    bool supportsFocus() const final;
 
     bool rendererIsNeeded(const Style::ComputedStyle&) override;
-    RenderPtr<RenderElement> createElementRenderer(Style::ComputedStyle&&, const RenderTreePosition&) override;
+    RenderPtr<RenderElement> createElementRenderer(UniqueRef<Style::ComputedStyle>&&, const RenderTreePosition&) override;
     bool isReplaced(const Style::ComputedStyle* = nullptr) const final;
     NeedsPostConnectionSteps insertionSteps(InsertionType, ContainerNode&) override;
     void removingSteps(RemovalType, ContainerNode&) override;
@@ -150,20 +174,34 @@ private:
     Ref<NodeList> collectIntersectionOrEnclosureList(SVGRect&, SVGElement*, bool (*checkFunction)(SVGElement&, SVGRect&));
 
     FloatSize computeCurrentViewportSizeExcludingZoom() const;
+    FloatRect synthesizedViewBoxForSVGImage(float viewWidth, float viewHeight) const;
+    NaturalDimensions naturalDimensions(const FloatRect& viewBox) const;
 
+    struct SelectedView {
+        RefPtr<SVGViewElement> viewElement; // Null if the fragment doesn't name a <view>.
+    };
+    // Fills in the view that the fragment selects, or returns std::nullopt if it selects none.
+    std::optional<SelectedView> resolveViewForFragment(const SVGFragmentIdentifier&, AllowsSpatialMediaFragments, SVGViewSpec&) const;
+    std::optional<FloatRect> viewBoxForFragment(const SVGFragmentIdentifier&, AllowsSpatialMediaFragments);
     RefPtr<SVGViewElement> findViewAnchor(StringView fragmentIdentifier) const;
-    SVGSVGElement* NODELETE findRootAnchor(const SVGViewElement*) const;
     SVGSVGElement* findRootAnchor(StringView) const;
+    void setCurrentViewElement(SVGViewElement&);
+    void copyViewAttributesTo(SVGViewSpec&) const;
+    void copyViewAttributesTo(SVGViewSpec&, const SVGViewElement&) const;
 
-    bool m_useCurrentView { false };
     const Ref<SMILTimeContainer> m_timeContainer;
-    RefPtr<SVGViewSpec> m_viewSpec;
+    const RefPtr<SVGViewSpec> m_viewSpec;
     RefPtr<SVGViewElement> m_currentViewElement;
     String m_currentViewFragmentIdentifier;
 
-    Ref<SVGPoint> m_currentTranslate { SVGPoint::create() };
+    const Ref<SVGPoint> m_currentTranslate { SVGPoint::create() };
 
     mutable std::optional<FloatSize> m_cachedViewportSizeExcludingZoom;
+    mutable std::optional<FloatSize> m_cachedViewportSizeForLengthResolution;
+
+    float m_currentScale { 1 };
+    bool m_useCurrentView { false };
+    bool m_ignoresPreserveAspectRatioForSVGImage { false };
 
     const Ref<SVGAnimatedLength> m_x { SVGAnimatedLength::create(this, SVGLengthMode::Width) };
     const Ref<SVGAnimatedLength> m_y { SVGAnimatedLength::create(this, SVGLengthMode::Height) };

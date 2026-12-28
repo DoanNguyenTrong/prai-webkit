@@ -25,25 +25,34 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUBindGroupLayoutEntry.h"
 #include "GPUObjectDescriptorBase.h"
-#include "WebGPUBindGroupLayoutDescriptor.h"
+#include <WebCore/WebGPUCppAPI.h>
+#include <wtf/Forward.h>
 #include <wtf/Vector.h>
 
 namespace WebCore {
 
 struct GPUBindGroupLayoutDescriptor : public GPUObjectDescriptorBase {
-    WebGPU::BindGroupLayoutDescriptor convertToBacking() const
+    // The descriptor borrows the entries from entriesStorage.
+    ::WebGPU::BindGroupLayoutDescriptor convertToBacking(Vector<::WebGPU::BindGroupLayoutEntry>& entriesStorage) const
     {
+        entriesStorage = entries.map([](auto& entry) {
+            return entry.convertToBacking();
+        });
         return {
-            { label },
-            entries.map([](auto& entry) {
-                return entry.convertToBacking();
-            }),
+            .label = label,
+            .entries = entriesStorage.span(),
         };
     }
+
+    Ref<JSON::Object> toJSON() const;
 
     Vector<GPUBindGroupLayoutEntry> entries;
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

@@ -64,7 +64,6 @@
 #include "JSPromise.h"
 #include "JSPromiseCombinatorsGlobalContext.h"
 #include "JSPromiseReaction.h"
-#include "JSRemoteFunction.h"
 #include "JSString.h"
 #include "JSWebAssemblyException.h"
 #include "LLIntThunks.h"
@@ -91,6 +90,7 @@
 #include <stdio.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Scope.h>
+#include <wtf/SmallSet.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
@@ -136,7 +136,7 @@ JSValue eval(CallFrame* callFrame, JSValue thisValue, JSScope* callerScopeChain,
                 auto code = globalObject->globalObjectMethodTable()->codeForEval(globalObject, program);
                 RETURN_IF_EXCEPTION(scope, { });
                 if (!code.isNull()) {
-                    programString = jsString(vm, code);
+                    programString = jsString(vm, code.impl());
                     isTrusted = true;
                 }
             }
@@ -149,7 +149,7 @@ JSValue eval(CallFrame* callFrame, JSValue thisValue, JSScope* callerScopeChain,
     if (globalObject->trustedTypesEnforcement() != TrustedTypesEnforcement::None && !isTrusted) [[unlikely]] {
         auto programSource = programString->value(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
-        bool canCompileStrings = globalObject->globalObjectMethodTable()->canCompileStrings(globalObject, CompilationType::DirectEval, programSource.data, *vm.emptyList);
+        bool canCompileStrings = globalObject->globalObjectMethodTable()->canCompileStrings(globalObject, CompilationType::DirectEval, programSource->get(), *vm.emptyList);
         RETURN_IF_EXCEPTION(scope, { });
         if (!canCompileStrings) [[unlikely]] {
             throwException(globalObject, scope, createEvalError(globalObject, "Refused to evaluate a string as JavaScript because this document requires a 'Trusted Type' assignment."_s));
@@ -161,14 +161,14 @@ JSValue eval(CallFrame* callFrame, JSValue thisValue, JSScope* callerScopeChain,
     if (!globalObject->evalEnabled() && globalObject->trustedTypesEnforcement() != TrustedTypesEnforcement::EnforcedWithEvalEnabled) [[unlikely]] {
         auto programSource = programString->value(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
-        globalObject->globalObjectMethodTable()->reportViolationForUnsafeEval(globalObject, programSource.data);
-        throwException(globalObject, scope, createEvalError(globalObject, globalObject->evalDisabledErrorMessage()));
+        globalObject->globalObjectMethodTable()->reportViolationForUnsafeEval(globalObject, programSource->get());
+        throwException(globalObject, scope, createEvalError(globalObject, globalObject->evalDisabledErrorMessage().impl()));
         return { };
     }
 
     auto programStr = programString->value(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
-    auto cacheKey = DirectEvalCodeCache::CacheLookupKey(programStr.data.impl(), bytecodeIndex);
+    auto cacheKey = DirectEvalCodeCache::CacheLookupKey(programStr->get(), bytecodeIndex);
     DirectEvalExecutable* eval = callerBaselineCodeBlock->directEvalCodeCache().get(cacheKey);
     if (!eval) {
         // GC needs to be deferred as it's possible cacheKey holds one of programString's fibers'
@@ -177,11 +177,11 @@ JSValue eval(CallFrame* callFrame, JSValue thisValue, JSScope* callerScopeChain,
         // content StringImpl to be deref'd if when the JSString is swept.
         DeferGC deferGC(vm);
 
-        auto programSource = programStr.data;
-        if (SourceProfiler::g_profilerHook) [[unlikely]] {
-            SourceTaintedOrigin sourceTaintedOrigin = computeNewSourceTaintedOriginFromStack(vm, callFrame);
+        String programSource = programStr->get();
+        if (SourceProfiler::isActive()) [[unlikely]] {
+            SourceTaintedness sourceTaintedOrigin = computeNewSourceTaintednessFromStack(vm, callFrame);
             auto source = makeSource(programSource, callerBaselineCodeBlock->source().provider()->sourceOrigin(), sourceTaintedOrigin);
-            SourceProfiler::profile(SourceProfiler::Type::Eval, source);
+            SourceProfiler::profile(SourceProfiler::Type::Eval, globalObject, source);
         }
 
         if (!(lexicallyScopedFeatures & StrictModeLexicallyScopedFeature)) {
@@ -202,7 +202,7 @@ JSValue eval(CallFrame* callFrame, JSValue thisValue, JSScope* callerScopeChain,
         TDZEnvironment variablesUnderTDZ;
         PrivateNameEnvironment privateNameEnvironment;
         JSScope::collectClosureVariablesUnderTDZ(callerScopeChain, variablesUnderTDZ, privateNameEnvironment);
-        SourceTaintedOrigin sourceTaintedOrigin = computeNewSourceTaintedOriginFromStack(vm, callFrame);
+        SourceTaintedness sourceTaintedOrigin = computeNewSourceTaintednessFromStack(vm, callFrame);
 
         UnlinkedCodeBlock* callerUnlinkedCodeBlock = callerBaselineCodeBlock->unlinkedCodeBlock();
 
@@ -227,9 +227,14 @@ JSValue eval(CallFrame* callFrame, JSValue thisValue, JSScope* callerScopeChain,
             return { };
 
         // Skip the eval cache if tainted since another eval call could have a different taintedness.
-        if (sourceTaintedOrigin == SourceTaintedOrigin::Untainted)
+        if (!sourceTaintedOrigin.couldBeTainted())
             callerBaselineCodeBlock->directEvalCodeCache().set(globalObject, callerBaselineCodeBlock, cacheKey, eval);
     }
+
+    // Template objects belong to the top-level executable and every evaluation needs its own, so eval code with
+    // tagged templates always runs in a fresh executable, sharing only the unlinked code of a cacheable one.
+    if (!eval->canShareExecutable())
+        eval = DirectEvalExecutable::createSharingUnlinkedCode(globalObject, *eval);
 
     RELEASE_AND_RETURN(scope, vm.interpreter.executeEval(eval, thisValue, callerScopeChain));
 }
@@ -251,13 +256,13 @@ unsigned sizeOfVarargs(JSGlobalObject* globalObject, JSValue arguments, uint32_t
     unsigned length;
     switch (cell->type()) {
     case DirectArgumentsType:
-        length = uncheckedDowncast<DirectArguments>(cell)->length(globalObject);
+        length = clampToUnsigned(uncheckedDowncast<DirectArguments>(cell)->length(globalObject));
         break;
     case ScopedArgumentsType:
-        length = uncheckedDowncast<ScopedArguments>(cell)->length(globalObject);
+        length = clampToUnsigned(uncheckedDowncast<ScopedArguments>(cell)->length(globalObject));
         break;
     case ClonedArgumentsType:
-        length = uncheckedDowncast<ClonedArguments>(cell)->length(globalObject);
+        length = clampToUnsigned(uncheckedDowncast<ClonedArguments>(cell)->length(globalObject));
         break;
     case JSCellButterflyType:
         length = uncheckedDowncast<JSCellButterfly>(cell)->length();
@@ -310,9 +315,39 @@ unsigned sizeFrameForVarargs(JSGlobalObject* globalObject, CallFrame* callFrame,
         throwStackOverflowError(globalObject, scope);
         return 0;
     }
-    
+
     return length;
 }
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+unsigned sizeFrameForVarargsWithSpread(JSGlobalObject* globalObject, CallFrame* callFrame, VM& vm, JSValue* values, unsigned argc, const BitVector& bitVector, unsigned numUsedStackSlots)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    CheckedUint32 checkedLength = 0;
+    for (unsigned i = 0; i < argc; ++i) {
+        if (bitVector.get(i)) {
+            JSCellButterfly* array = uncheckedDowncast<JSCellButterfly>(values[-static_cast<int>(i)]);
+            checkedLength += array->publicLength();
+        } else
+            checkedLength += 1U;
+    }
+
+    if (checkedLength.hasOverflowed() || checkedLength > maxArguments) [[unlikely]] {
+        throwStackOverflowError(globalObject, scope);
+        return 0;
+    }
+
+    unsigned length = checkedLength;
+    CallFrame* calleeFrame = calleeFrameForVarargs(callFrame, numUsedStackSlots, length + 1);
+    if (!vm.ensureJSStackCapacityFor(calleeFrame->registers())) [[unlikely]] {
+        throwStackOverflowError(globalObject, scope);
+        return 0;
+    }
+
+    return length;
+}
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
@@ -413,6 +448,83 @@ void setupVarargsFrameAndSetThis(JSGlobalObject* globalObject, CallFrame* callFr
     newCallFrame->setThisValue(thisValue);
 }
 
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+void setupVarargsFrameWithSpread(JSGlobalObject* globalObject, CallFrame* callFrame, CallFrame* newCallFrame, JSValue* values, unsigned argc, const BitVector& bitVector, unsigned length)
+{
+    VirtualRegister calleeFrameOffset(newCallFrame - callFrame);
+    JSValue* dest = std::bit_cast<JSValue*>(&callFrame->r(calleeFrameOffset + CallFrame::argumentOffset(0)));
+
+    for (unsigned i = 0; i < argc; ++i) {
+        JSValue value = values[-static_cast<int>(i)];
+        if (bitVector.get(i)) {
+            JSCellButterfly* array = uncheckedDowncast<JSCellButterfly>(value);
+            unsigned n = array->publicLength();
+            array->copyToArguments(globalObject, dest, 0, n);
+            dest += n;
+        } else
+            *dest++ = value;
+    }
+
+    newCallFrame->setArgumentCountIncludingThis(length + 1);
+}
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+
+void setupVarargsFrameWithSpreadAndSetThis(JSGlobalObject* globalObject, CallFrame* callFrame, CallFrame* newCallFrame, JSValue thisValue, JSValue* values, unsigned argc, const BitVector& bitVector, unsigned length)
+{
+    setupVarargsFrameWithSpread(globalObject, callFrame, newCallFrame, values, argc, bitVector, length);
+    newCallFrame->setThisValue(thisValue);
+}
+
+// A buffer slot is a spread iff it is a JSCellButterfly (user values never are), so no bitVector.
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+unsigned sizeFrameForVarargsWithSpreadBuffer(JSGlobalObject* globalObject, CallFrame* callFrame, VM& vm, JSValue* buffer, unsigned argc, unsigned numUsedStackSlots)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    ActiveScratchBufferScope activeScratchBufferScope(ScratchBuffer::fromData(buffer), argc);
+
+    CheckedUint32 checkedLength = 0;
+    for (unsigned i = 0; i < argc; ++i) {
+        if (JSCellButterfly* array = dynamicDowncast<JSCellButterfly>(buffer[i]))
+            checkedLength += array->publicLength();
+        else
+            checkedLength += 1U;
+    }
+
+    if (checkedLength.hasOverflowed() || checkedLength > maxArguments) [[unlikely]] {
+        throwStackOverflowError(globalObject, scope);
+        return 0;
+    }
+
+    unsigned length = checkedLength;
+    CallFrame* calleeFrame = calleeFrameForVarargs(callFrame, numUsedStackSlots, length + 1);
+    if (!vm.ensureJSStackCapacityFor(calleeFrame->registers())) [[unlikely]] {
+        throwStackOverflowError(globalObject, scope);
+        return 0;
+    }
+
+    return length;
+}
+
+void setupVarargsFrameWithSpreadBuffer(JSGlobalObject* globalObject, CallFrame* callFrame, CallFrame* newCallFrame, JSValue* buffer, unsigned argc, unsigned length)
+{
+    ActiveScratchBufferScope activeScratchBufferScope(ScratchBuffer::fromData(buffer), argc);
+    VirtualRegister calleeFrameOffset(newCallFrame - callFrame);
+    JSValue* dest = std::bit_cast<JSValue*>(&callFrame->r(calleeFrameOffset + CallFrame::argumentOffset(0)));
+
+    for (unsigned i = 0; i < argc; ++i) {
+        JSValue value = buffer[i];
+        if (JSCellButterfly* array = dynamicDowncast<JSCellButterfly>(value)) {
+            unsigned n = array->publicLength();
+            array->copyToArguments(globalObject, dest, 0, n);
+            dest += n;
+        } else
+            *dest++ = value;
+    }
+
+    newCallFrame->setArgumentCountIncludingThis(length + 1);
+}
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+
 void setupForwardArgumentsFrame(JSGlobalObject*, CallFrame* execCaller, CallFrame* execCallee, uint32_t length)
 {
     ASSERT(length == execCaller->argumentCount());
@@ -450,17 +562,15 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 #if ENABLE(COMPUTED_GOTO_OPCODES)
 #if !ENABLE(LLINT_EMBEDDED_OPCODE_ID) || ASSERT_ENABLED
-UncheckedKeyHashMap<Opcode, OpcodeID>& Interpreter::opcodeIDTable()
+HashMap<Opcode, OpcodeID>& Interpreter::opcodeIDTable()
 {
-    static LazyNeverDestroyed<UncheckedKeyHashMap<Opcode, OpcodeID>> opcodeIDTable;
-
-    static std::once_flag initializeKey;
-    std::call_once(initializeKey, [&] {
-        opcodeIDTable.construct();
+    static NeverDestroyed<HashMap<Opcode, OpcodeID>> opcodeIDTable = [] {
+        HashMap<Opcode, OpcodeID> table;
         const Opcode* opcodeTable = LLInt::opcodeMap();
         for (unsigned i = 0; i < NUMBER_OF_BYTECODE_IDS; ++i)
-            opcodeIDTable->add(opcodeTable[i], static_cast<OpcodeID>(i));
-    });
+            table.add(opcodeTable[i], static_cast<OpcodeID>(i));
+        return table;
+    }();
 
     return opcodeIDTable;
 }
@@ -498,7 +608,8 @@ void Interpreter::getAsyncStackTrace(JSCell* owner, Vector<StackFrame>& results,
         return promise->asyncStackTraceContext();
     };
 
-    auto getParentGenerator = [&](JSAsyncFunctionGenerator* gen) -> JSAsyncFunctionGenerator* {
+    SmallSet<JSCell*> visitedCombinators;
+    auto getParentGenerator = [&](JSAsyncFunctionGenerator* gen) ALWAYS_INLINE_LAMBDA -> JSAsyncFunctionGenerator* {
         JSValue generatorContext = gen->internalField(static_cast<unsigned>(JSAsyncFunctionGenerator::Field::Context)).get();
         ASSERT(generatorContext);
         JSPromise* awaitedPromise = dynamicDowncast<JSPromise>(generatorContext);
@@ -510,6 +621,9 @@ void Interpreter::getAsyncStackTrace(JSCell* owner, Vector<StackFrame>& results,
         // handle simple `await`
         if (auto* generator = dynamicDowncast<JSAsyncFunctionGenerator>(promiseContext))
             return generator;
+
+        if (!promiseContext.isCell() || !visitedCombinators.add(promiseContext.asCell()).isNewEntry)
+            return nullptr;
 
         // handle `Promise.all`, `Promise.allSettled`, and `Promise.any`
         if (auto* globalContext = dynamicDowncast<JSPromiseCombinatorsGlobalContext>(promiseContext)) {
@@ -534,23 +648,6 @@ void Interpreter::getAsyncStackTrace(JSCell* owner, Vector<StackFrame>& results,
         return nullptr;
     };
 
-    auto computeBytecodeIndex = [&](CodeBlock* codeBlock, JSAsyncFunctionGenerator* generator) -> BytecodeIndex {
-        BytecodeIndex bytecodeIndex(0);
-        JSValue stateValue = generator->internalField(static_cast<unsigned>(JSAsyncFunctionGenerator::Field::State)).get();
-        if (stateValue.isInt32()) {
-            int32_t state = stateValue.asInt32();
-            size_t numberOfJumpTables = codeBlock->numberOfUnlinkedSwitchJumpTables();
-            if (state > 0 && numberOfJumpTables > 0) {
-                size_t lastTableIndex = numberOfJumpTables - 1;
-                const UnlinkedSimpleJumpTable& jumpTable = codeBlock->unlinkedSwitchJumpTable(lastTableIndex);
-                int32_t offset = jumpTable.offsetForValue(state);
-                if (offset)
-                    bytecodeIndex = BytecodeIndex(offset);
-            }
-        }
-        return bytecodeIndex;
-    };
-
     JSAsyncFunctionGenerator* currentGenerator = getParentGenerator(generator);
     while (currentGenerator && results.size() < maxStackSize) {
         JSValue nextValue = currentGenerator->internalField(static_cast<unsigned>(JSAsyncFunctionGenerator::Field::Next)).get();
@@ -559,7 +656,7 @@ void Interpreter::getAsyncStackTrace(JSCell* owner, Vector<StackFrame>& results,
             if (FunctionExecutable* executable = asyncFunction->jsExecutable()) {
                 // If a CodeBlock doesn't already exist, the stack trace will only show the filename and won't show line column
                 if (CodeBlock* codeBlock = executable->codeBlockForCall()) {
-                    BytecodeIndex bytecodeIndex = computeBytecodeIndex(codeBlock, currentGenerator);
+                    BytecodeIndex bytecodeIndex = currentGenerator->resumeBytecodeIndex(*codeBlock).value_or(BytecodeIndex(0));
                     results.append(StackFrame(vm, owner, asyncFunction, codeBlock, bytecodeIndex, /* isAsyncFrame */ true));
                 } else
                     results.append(StackFrame(vm, owner, asyncFunction, /* isAsyncFrame */ true));
@@ -694,14 +791,13 @@ void Interpreter::getStackTrace(JSCell* owner, Vector<StackFrame>& results, size
 
 String Interpreter::stackTraceAsString(VM& vm, const Vector<StackFrame>& stackTrace)
 {
-    // FIXME: JSStringJoiner could be more efficient than StringBuilder here.
     StringBuilder builder;
     for (unsigned i = 0; i < stackTrace.size(); i++) {
-        builder.append(String(stackTrace[i].toString(vm)));
+        stackTrace[i].appendTo(vm, builder);
         if (i != stackTrace.size() - 1)
             builder.append('\n');
     }
-    return builder.toString();
+    return WTF::move(builder).toString();
 }
 
 ALWAYS_INLINE static HandlerInfo* findExceptionHandler(StackVisitor& visitor, CodeBlock* codeBlock, RequiredHandler requiredHandler)
@@ -739,6 +835,10 @@ public:
             return IterationStatus::Continue;
 
         m_handler = findExceptionHandler(visitor, codeBlock, RequiredHandler::CatchHandler);
+        // An optimized handler table can omit in-frame catches. The debugger needs to
+        // know whether there is a catch, even when unwinding won't consult that table.
+        if (!m_handler && codeBlock->baselineAlternative() != codeBlock)
+            m_handler = codeBlock->baselineAlternative()->handlerForBytecodeIndex(visitor->bytecodeIndex(), RequiredHandler::CatchHandler);
         if (m_handler)
             return IterationStatus::Done;
 
@@ -748,6 +848,54 @@ public:
 private:
     mutable HandlerInfo* m_handler;
 };
+
+// Optimized CodeBlocks only record the innermost handler at each call site, and none at all for
+// exception checks that jump to an in-frame catch, so consult the bytecode's full handler table.
+static std::optional<bool> isCatchingHandlerUserCatchClause(UnlinkedCodeBlock* unlinkedCodeBlock, BytecodeIndex bytecodeIndex)
+{
+    unsigned offset = bytecodeIndex.offset();
+    // Handlers are ordered innermost first.
+    for (size_t i = 0; i < unlinkedCodeBlock->numberOfExceptionHandlers(); ++i) {
+        auto& handler = unlinkedCodeBlock->exceptionHandler(i);
+        if (offset < handler.start || offset >= handler.end)
+            continue;
+        switch (handler.type()) {
+        case HandlerType::Finally:
+        case HandlerType::SynthesizedFinally:
+            continue;
+        case HandlerType::Catch:
+            return !unlinkedCodeBlock->isBuiltinFunction();
+        case HandlerType::SynthesizedCatch:
+            return false;
+        }
+    }
+    return std::nullopt;
+}
+
+bool Interpreter::isExceptionCaughtByUserCatchClause()
+{
+    AssertNoGC assertNoGC;
+    VM& vm = this->vm();
+    bool result = false;
+    StackVisitor::visit(vm.topCallFrame, vm, [&](StackVisitor& visitor) ALWAYS_INLINE_LAMBDA {
+        if (visitor->isNativeCalleeFrame())
+            return IterationStatus::Done;
+
+        if (CodeBlock* codeBlock = visitor->codeBlock()) {
+            if (auto isUserCatchClause = isCatchingHandlerUserCatchClause(codeBlock->unlinkedCodeBlock(), visitor->bytecodeIndex())) {
+                result = *isUserCatchClause;
+                return IterationStatus::Done;
+            }
+        }
+
+        if (visitor->isInlinedDFGFrame())
+            return IterationStatus::Continue;
+        // Native code reaches JS only through a VM entry, so stopping there means a host frame is
+        // only ever visited as the thrower, never as a caller that could catch the throw.
+        return visitor->callerIsEntryFrame() ? IterationStatus::Done : IterationStatus::Continue;
+    });
+    return result;
+}
 
 CatchInfo::CatchInfo(const HandlerInfo* handler, CodeBlock* codeBlock)
 {
@@ -798,13 +946,12 @@ CatchInfo::CatchInfo(const Wasm::HandlerInfo* handler, const Wasm::Callee* calle
 
 class UnwindFunctor : UnwindFunctorBase {
 public:
-    UnwindFunctor(VM& vm, CallFrame*& callFrame, Exception* exception, JSValue thrownValue, CodeBlock*& codeBlock, CatchInfo& handler, JSRemoteFunction*& seenRemoteFunction)
+    UnwindFunctor(VM& vm, CallFrame*& callFrame, Exception* exception, JSValue thrownValue, CodeBlock*& codeBlock, CatchInfo& handler)
         : UnwindFunctorBase(vm)
         , m_callFrame(callFrame)
         , m_isTermination(vm.isTerminationException(exception))
         , m_codeBlock(codeBlock)
         , m_handler(handler)
-        , m_seenRemoteFunction(seenRemoteFunction)
 #if ENABLE(WEBASSEMBLY)
         , m_exception(exception)
     {
@@ -857,7 +1004,7 @@ public:
                     if (wasmCallee->hasExceptionHandlers()) {
                         JSWebAssemblyInstance* instance = m_callFrame->wasmInstance();
                         unsigned exceptionHandlerIndex = visitor->wasmCallSiteIndex().bits();
-                        auto* wasmHandler = wasmCallee->handlerForIndex(*instance, exceptionHandlerIndex, m_wasmTag.get());
+                        auto* wasmHandler = wasmCallee->handlerForIndex(*instance, exceptionHandlerIndex, protect(m_wasmTag).get());
                         m_handler = { wasmHandler, wasmCallee };
                         if (m_handler.m_valid) {
                             if (m_wasmTag == &Wasm::Tag::jsExceptionTag())
@@ -874,12 +1021,6 @@ public:
                 break;
             }
             }
-        }
-
-        if (!m_callFrame->isNativeCalleeFrame() && JSC::isRemoteFunction(m_callFrame->jsCallee()) && !m_isTermination) {
-            // Continue searching for a handler, but mark that a marshalling function was on the stack so that we can
-            // translate the exception before jumping to the handler.
-            m_seenRemoteFunction = uncheckedDowncast<JSRemoteFunction>(m_callFrame->jsCallee());
         }
 
         JSGlobalObject* globalObject = m_callFrame->lexicalGlobalObject(m_vm);
@@ -899,7 +1040,6 @@ private:
     bool m_isTermination;
     CodeBlock*& m_codeBlock;
     CatchInfo& m_handler;
-    JSRemoteFunction*& m_seenRemoteFunction;
 
 #if ENABLE(WEBASSEMBLY)
     Exception* m_exception;
@@ -907,35 +1047,6 @@ private:
     bool m_catchableFromWasm { false };
 #endif
 };
-
-// Replace an exception which passes across a marshalling boundary with a TypeError for its handler's global object.
-static void sanitizeRemoteFunctionException(VM& vm, JSRemoteFunction* remoteFunction, Exception* exception)
-{
-    ASSERT(vm.traps().isDeferringTermination());
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    ASSERT(exception);
-    ASSERT(!vm.isTerminationException(exception));
-
-    JSGlobalObject* globalObject = remoteFunction->realm();
-    JSValue exceptionValue = exception->value();
-    TRY_CLEAR_EXCEPTION(scope, void());
-
-    // Avoid user-observable ToString()
-    String exceptionString;
-    if (exceptionValue.isPrimitive())
-        exceptionString = exceptionValue.toWTFString(globalObject);
-    else if (exceptionValue.asCell()->inherits<ErrorInstance>())
-        exceptionString = static_cast<ErrorInstance*>(exceptionValue.asCell())->sanitizedMessageString(globalObject);
-
-    EXCEPTION_ASSERT(!scope.exception()); // We must not have entered JS at this point
-
-    if (exceptionString.length()) {
-        throwVMTypeError(globalObject, scope, exceptionString);
-        return;
-    }
-
-    throwVMTypeError(globalObject, scope);
-}
 
 NEVER_INLINE CatchInfo Interpreter::unwind(VM& vm, CallFrame*& callFrame, Exception* exception)
 {
@@ -978,15 +1089,8 @@ NEVER_INLINE CatchInfo Interpreter::unwind(VM& vm, CallFrame*& callFrame, Except
 
     // Calculate an exception handler vPC, unwinding call frames as necessary.
     CatchInfo catchInfo;
-    JSRemoteFunction* seenRemoteFunction = nullptr;
-    UnwindFunctor functor(vm, callFrame, exception, exceptionValue, codeBlock, catchInfo, seenRemoteFunction);
+    UnwindFunctor functor(vm, callFrame, exception, exceptionValue, codeBlock, catchInfo);
     StackVisitor::visit<StackVisitor::TerminateIfTopEntryFrameIsEmpty>(callFrame, vm, functor);
-
-    if (seenRemoteFunction) {
-        ASSERT(!vm.isTerminationException(exception));
-        sanitizeRemoteFunctionException(vm, seenRemoteFunction, exception);
-        exception = scope.exception(); // clear m_needExceptionCheck
-    }
 
     if (vm.hasCheckpointOSRSideState())
         vm.popAllCheckpointOSRSideStateUntil(callFrame);
@@ -994,12 +1098,19 @@ NEVER_INLINE CatchInfo Interpreter::unwind(VM& vm, CallFrame*& callFrame, Except
     return catchInfo;
 }
 
+static JSPromise* toPromise(JSCell* cell)
+{
+    if (auto* generator = dynamicDowncast<JSAsyncFunctionGenerator>(cell))
+        return dynamicDowncast<JSPromise>(generator->context());
+    return dynamicDowncast<JSPromise>(cell);
+}
+
 void Interpreter::notifyDebuggerOfExceptionToBeThrown(VM& vm, JSGlobalObject* globalObject, CallFrame* callFrame, Exception* exception)
 {
     ASSERT(!vm.isTerminationException(exception));
 
     Debugger* debugger = globalObject->debugger();
-    if (debugger && debugger->needsExceptionCallbacks() && !exception->didNotifyInspectorOfThrow()) {
+    if (debugger && debugger->needsExceptionCallbacks() && !exception->didNotifyInspectorOfThrow()) [[unlikely]] {
         // This code assumes that if the debugger is enabled then there is no inlining.
         // If that assumption turns out to be false then we'll ignore the inlined call
         // frames.
@@ -1014,8 +1125,10 @@ void Interpreter::notifyDebuggerOfExceptionToBeThrown(VM& vm, JSGlobalObject* gl
         if (!hasCatchHandler) {
             if (vm.topEntryFrame) {
                 auto* entryRecord = vmEntryRecord(vm.topEntryFrame);
-                if (entryRecord->m_context)
-                    hasCatchHandler = true;
+                if (auto* context = entryRecord->m_context) {
+                    JSPromise* promise = toPromise(context);
+                    hasCatchHandler = !promise || !promise->hasUnhandledRejectionChain();
+                }
             }
         }
 
@@ -1038,8 +1151,8 @@ JSValue Interpreter::executeProgram(const SourceCode& source, JSGlobalObject*, J
         vm.didEnterVM = true;
     });
 
-    if (SourceProfiler::g_profilerHook) [[unlikely]]
-        SourceProfiler::profile(SourceProfiler::Type::Program, source);
+    if (SourceProfiler::isActive()) [[unlikely]]
+        SourceProfiler::profile(SourceProfiler::Type::Program, globalObject, source);
 
     ProgramExecutable* program = ProgramExecutable::create(globalObject, source);
     EXCEPTION_ASSERT(throwScope.exception() || program);
@@ -1066,7 +1179,7 @@ JSValue Interpreter::executeProgram(const SourceCode& source, JSGlobalObject*, J
     StringView programSource = program->source().view();
     // Skip JSONP if the program is tainted. We want there to be a tainted
     // frame on the stack in case the program does an eval via a setter.
-    if (source.provider()->sourceTaintedOrigin() != SourceTaintedOrigin::Untainted)
+    if (source.provider()->couldBeTainted())
         goto failedJSONP;
 
     if (programSource.isNull())
@@ -1171,11 +1284,11 @@ JSValue Interpreter::executeProgram(const SourceCode& source, JSGlobalObject*, J
                 auto callData = JSC::getCallDataInline(function);
                 if (callData.type == CallData::Type::None)
                     return throwException(globalObject, throwScope, createNotAFunctionError(globalObject, function));
-                MarkedArgumentBuffer jsonArg;
-                jsonArg.append(JSONPValue);
-                ASSERT(!jsonArg.hasOverflowed());
+                auto jsonArg = WTF::toArray<EncodedJSValue>({
+                    JSValue::encode(JSONPValue),
+                });
                 JSValue thisValue = JSONPPath.size() == 1 ? jsUndefined() : baseObject;
-                JSONPValue = JSC::call(globalObject, function, callData, thisValue, jsonArg);
+                JSONPValue = JSC::call(globalObject, function, callData, thisValue, ArgList { jsonArg.data(), jsonArg.size() });
                 RETURN_IF_EXCEPTION(throwScope, JSValue());
                 break;
             }
@@ -1301,7 +1414,7 @@ ALWAYS_INLINE JSValue Interpreter::executeCallImpl(VM& vm, JSObject* function, c
     if (vm.disallowVMEntryCount) [[unlikely]]
         return VM::checkVMEntryPermission();
 
-    RefPtr<JSC::JITCode> jitCode;
+    void* entry = nullptr;
     ProtoCallFrame protoCallFrame;
     {
         DeferTraps deferTraps(vm); // We can't jettison this code if we're about to run it.
@@ -1312,13 +1425,12 @@ ALWAYS_INLINE JSValue Interpreter::executeCallImpl(VM& vm, JSObject* function, c
             functionExecutable->prepareForExecution<FunctionExecutable>(vm, uncheckedDowncast<JSFunction>(function), functionScope, CodeSpecializationKind::CodeForCall, newCodeBlock);
             RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(scope, scope.exception());
             ASSERT(newCodeBlock);
-            newCodeBlock->m_shouldAlwaysBeInlined = false;
         }
 
         {
             AssertNoGC assertNoGC; // Ensure no GC happens. GC can replace CodeBlock in Executable.
             if (isJSCall)
-                jitCode = functionExecutable->generatedJITCodeForCall();
+                entry = functionExecutable->generatedJITCodeAddressForCall();
             protoCallFrame.init(newCodeBlock, globalObject, function, thisValue, context, argsCount, args.data());
         }
     }
@@ -1326,8 +1438,8 @@ ALWAYS_INLINE JSValue Interpreter::executeCallImpl(VM& vm, JSObject* function, c
     // Execute the code:
     scope.release();
     if (isJSCall) {
-        ASSERT(jitCode == functionExecutable->generatedJITCodeForCall().ptr());
-        return JSValue::decode(vmEntryToJavaScript(jitCode->addressForCall(), &vm, &protoCallFrame));
+        ASSERT(entry == functionExecutable->generatedJITCodeAddressForCall());
+        return JSValue::decode(vmEntryToJavaScript(entry, &vm, &protoCallFrame));
     }
 
 #if ENABLE(WEBASSEMBLY)
@@ -1408,7 +1520,6 @@ JSObject* Interpreter::executeConstruct(JSObject* constructor, const CallData& c
             constructData.js.functionExecutable->prepareForExecution<FunctionExecutable>(vm, uncheckedDowncast<JSFunction>(constructor), scope, CodeSpecializationKind::CodeForConstruct, newCodeBlock);
             RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(throwScope, nullptr);
             ASSERT(newCodeBlock);
-            newCodeBlock->m_shouldAlwaysBeInlined = false;
         }
 
         {
@@ -1445,7 +1556,6 @@ CodeBlock* Interpreter::prepareForCachedCall(CachedCall& cachedCall, JSFunction*
     RETURN_IF_EXCEPTION(throwScope, { });
 
     ASSERT(newCodeBlock);
-    newCodeBlock->m_shouldAlwaysBeInlined = false;
 
     cachedCall.m_addressForCall = newCodeBlock->jitCode()->addressForCall();
     newCodeBlock->linkIncomingCall(nullptr, &cachedCall);
@@ -1463,7 +1573,6 @@ CodeBlock* Interpreter::prepareForMicrotaskCall(MicrotaskCall& microtaskCall, JS
     RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(throwScope, { });
 
     ASSERT(newCodeBlock);
-    newCodeBlock->m_shouldAlwaysBeInlined = false;
 
     microtaskCall.m_addressForCall = newCodeBlock->jitCode()->addressForCall();
     newCodeBlock->linkIncomingCall(nullptr, &microtaskCall);
@@ -1535,7 +1644,7 @@ JSValue Interpreter::executeEval(EvalExecutable* eval, JSValue thisValue, JSScop
                 JSValue resolvedScope = JSScope::resolveScopeForHoistingFuncDeclInEval(globalObject, scope, ident);
                 RETURN_IF_EXCEPTION(throwScope, throwScope.exception());
                 if (resolvedScope.isUndefined())
-                    return throwSyntaxError(globalObject, throwScope, makeString("Can't create duplicate variable in eval: '"_s, StringView(ident.impl()), '\''));
+                    return throwSyntaxError(globalObject, throwScope, makeString("Can't create duplicate variable in eval: '"_s, StringView(ident.impl()), '\'').impl());
             }
 
             for (auto& slot : functionDecls) {
@@ -1543,7 +1652,7 @@ JSValue Interpreter::executeEval(EvalExecutable* eval, JSValue thisValue, JSScop
                 JSValue resolvedScope = JSScope::resolveScopeForHoistingFuncDeclInEval(globalObject, scope, function->name());
                 RETURN_IF_EXCEPTION(throwScope, throwScope.exception());
                 if (resolvedScope.isUndefined())
-                    return throwSyntaxError(globalObject, throwScope, makeString("Can't create duplicate variable in eval: '"_s, StringView(function->name().impl()), '\''));
+                    return throwSyntaxError(globalObject, throwScope, makeString("Can't create duplicate variable in eval: '"_s, StringView(function->name().impl()), '\'').impl());
             }
         }
 

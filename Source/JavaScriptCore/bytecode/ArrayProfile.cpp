@@ -143,6 +143,9 @@ void ArrayProfile::computeUpdatedPrediction(CodeBlock* codeBlock, Structure* las
     if (lastSeenStructure->typeInfo().interceptsGetOwnPropertySlotByIndexEvenWhenLengthIsNotZero())
         m_arrayProfileFlags.add(ArrayProfileFlag::MayInterceptIndexedAccesses);
 
+    if (isCopyOnWrite(lastSeenStructure->indexingMode()) && !lastSeenStructure->isStructureExtensible())
+        m_arrayProfileFlags.add(ArrayProfileFlag::MayBeFrozenCopyOnWrite);
+
     JSGlobalObject* globalObject = codeBlock->globalObject();
     bool isResizableOrGrowableShared = false;
     if (!globalObject->isOriginalArrayStructure(lastSeenStructure) && !globalObject->isOriginalTypedArrayStructure(lastSeenStructure, isResizableOrGrowableShared)) {
@@ -174,13 +177,13 @@ void ArrayProfile::observeIndexedRead(JSCell* cell, unsigned index)
     }
 }
 
-CString ArrayProfile::briefDescription(CodeBlock* codeBlock)
+UTF8CString ArrayProfile::briefDescription(CodeBlock* codeBlock)
 {
     computeUpdatedPrediction(codeBlock);
     return briefDescriptionWithoutUpdating();
 }
 
-CString ArrayProfile::briefDescriptionWithoutUpdating()
+UTF8CString ArrayProfile::briefDescriptionWithoutUpdating()
 {
     StringPrintStream out;
     CommaPrinter comma;
@@ -198,7 +201,7 @@ CString ArrayProfile::briefDescriptionWithoutUpdating()
     if (!m_arrayProfileFlags.contains(ArrayProfileFlag::MayBeResizableOrGrowableSharedTypedArray))
         out.print(comma, "Resizable"_s);
 
-    return out.toCString();
+    return out.toUTF8CString();
 }
 
 } // namespace JSC

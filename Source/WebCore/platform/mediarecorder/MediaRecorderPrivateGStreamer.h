@@ -35,7 +35,7 @@
 
 namespace WebCore {
 
-class ContentType;
+class MIMEType;
 class MediaStreamTrackPrivate;
 struct MediaRecorderPrivateOptions;
 
@@ -107,7 +107,7 @@ public:
     explicit MediaRecorderPrivateGStreamer(Ref<MediaRecorderPrivateBackend>&&);
     ~MediaRecorderPrivateGStreamer() = default;
 
-    static bool isTypeSupported(const ContentType&);
+    static bool isTypeSupported(const MIMEType&);
 
 private:
     void videoFrameAvailable(VideoFrame&, VideoFrameTimeMetadata) final { };
@@ -120,7 +120,7 @@ private:
     void resumeRecording(CompletionHandler<void()>&&) final;
     String mimeType() const final;
 
-    Ref<MediaRecorderPrivateBackend> m_recorder;
+    const Ref<MediaRecorderPrivateBackend> m_recorder;
 };
 
 } // namespace WebCore

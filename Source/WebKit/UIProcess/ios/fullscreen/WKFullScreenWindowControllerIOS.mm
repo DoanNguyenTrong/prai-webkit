@@ -29,6 +29,7 @@
 #if PLATFORM(IOS_FAMILY) && ENABLE(FULLSCREEN_API)
 
 #import "APIFullscreenClient.h"
+#import "PlaybackSessionManagerProxy.h"
 #import "UIKitSPI.h"
 #import "VideoPresentationManagerProxy.h"
 #import "WKFullScreenViewController.h"
@@ -60,9 +61,10 @@
 #import <WebCore/ViewportArguments.h>
 #import <objc/runtime.h>
 #import <pal/spi/cf/CFNetworkSPI.h>
-#import <pal/spi/cocoa/NSStringSPI.h>
 #import <pal/spi/cocoa/QuartzCoreSPI.h>
 #import <pal/spi/cocoa/URLFormattingSPI.h>
+#import <pal/system/ios/Device.h>
+#import <wtf/Box.h>
 #import <wtf/SoftLinking.h>
 #import <wtf/cocoa/Entitlements.h>
 #import <wtf/cocoa/NSURLExtras.h>
@@ -82,20 +84,11 @@
 
 #import "WebKitSwiftSoftLink.h"
 
-#if !HAVE(URL_FORMATTING)
-SOFT_LINK_PRIVATE_FRAMEWORK_OPTIONAL(LinkPresentation)
-#endif
-
 static constexpr Seconds DefaultWatchdogTimerInterval = 1_s;
 
 namespace WebKit {
 using namespace WebKit;
 using namespace WebCore;
-
-static constexpr float ZoomForFullscreenWindow = 1.0;
-#if PLATFORM(VISION)
-static constexpr float ZoomForVisionFullscreenVideoWindow = 1.36;
-#endif
 
 #if PLATFORM(VISION)
 #if HAVE(FULLSCREEN_LIGHTSPILL)
@@ -171,12 +164,27 @@ enum FullScreenState : NSInteger {
     ExitingFullScreen,
 };
 
+static CGFloat baseScale()
+{
+#if PLATFORM(APPLETV)
+    if (PAL::deviceClassIsHomeView())
+        return 544. / 448;
+#endif
+    return 1;
+}
+
+static CGFloat baseMinimumEffectiveDeviceWidth()
+{
+#if PLATFORM(APPLETV)
+    if (PAL::deviceClassIsHomeView())
+        return 448;
+#endif
+    return 0;
+}
+
 #if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/WKFullScreenWindowControllerIOSAdditions.mm>)
 #import <WebKitAdditions/WKFullScreenWindowControllerIOSAdditions.mm>
 #else
-static constexpr auto baseScale = 1;
-static constexpr auto baseMinimumEffectiveDeviceWidth = 0;
-
 #if PLATFORM(VISION)
 static void setLightspillEnabledForElementFullscreenLayer(CALayer *, bool) { }
 #endif
@@ -184,9 +192,9 @@ static void setLightspillEnabledForElementFullscreenLayer(CALayer *, bool) { }
 
 struct WKWebViewState {
     WebCore::FloatBoxExtent _savedWebPageObscuredContentInsets;
-    CGFloat _savedPageScale = baseScale;
+    CGFloat _savedPageScale = baseScale();
     CGFloat _savedViewScale = 1.0;
-    CGFloat _savedZoomScale = baseScale;
+    CGFloat _savedZoomScale = baseScale();
     CGFloat _savedContentZoomScale = 1;
     BOOL _savedContentInsetWasExternallyOverridden = NO;
     UIEdgeInsets _savedEdgeInset = UIEdgeInsetsZero;
@@ -198,10 +206,10 @@ struct WKWebViewState {
     BOOL _savedContentInsetAdjustmentBehaviorWasExternallyOverridden = NO;
 #endif
     UIScrollViewContentInsetAdjustmentBehavior _savedContentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentAutomatic;
-    CGPoint _savedContentOffset = CGPointZero;
+    std::optional<CGPoint> _savedContentOffset;
     BOOL _savedBouncesZoom = NO;
     BOOL _savedForceAlwaysUserScalable = NO;
-    CGFloat _savedMinimumEffectiveDeviceWidth = baseMinimumEffectiveDeviceWidth;
+    CGFloat _savedMinimumEffectiveDeviceWidth = baseMinimumEffectiveDeviceWidth();
     BOOL _savedHaveSetUnobscuredSafeAreaInsets = NO;
     UIEdgeInsets _savedUnobscuredSafeAreaInsets = UIEdgeInsetsZero;
     BOOL _savedHasOverriddenLayoutParameters = NO;
@@ -224,7 +232,8 @@ struct WKWebViewState {
         else
             [scrollView _resetContentInset];
 
-        scrollView.get().contentOffset = _savedContentOffset;
+        if (_savedContentOffset)
+            scrollView.get().contentOffset = *_savedContentOffset;
         scrollView.get().scrollIndicatorInsets = _savedScrollIndicatorInsets;
 
 #if !PLATFORM(WATCHOS) && !PLATFORM(APPLETV)
@@ -244,7 +253,7 @@ struct WKWebViewState {
         else
             [webView _clearOverrideLayoutParameters];
 
-        if (RefPtr page = webView._page.get()) {
+        if (RefPtr page = [webView _page]) {
             page->setObscuredContentInsets(_savedWebPageObscuredContentInsets);
             page->setForceAlwaysUserScalable(_savedForceAlwaysUserScalable);
         }
@@ -268,8 +277,9 @@ ALLOW_DEPRECATED_DECLARATIONS_BEGIN
 ALLOW_DEPRECATED_DECLARATIONS_END
 #if !PLATFORM(WATCHOS) && !PLATFORM(APPLETV)
         _savedContentInsetAdjustmentBehaviorWasExternallyOverridden = scrollView._contentInsetAdjustmentBehaviorWasExternallyOverridden;
+        _savedContentInsetAdjustmentBehavior = scrollView.contentInsetAdjustmentBehavior;
 #endif
-        if (RefPtr page = webView._page.get()) {
+        if (RefPtr page = [webView _page]) {
             _savedWebPageObscuredContentInsets = page->obscuredContentInsets();
             _savedForceAlwaysUserScalable = page->forceAlwaysUserScalable();
         }
@@ -348,7 +358,7 @@ struct LogArgument;
 
 template<>
 struct LogArgument<WebKit::FullScreenState> {
-    static String toString(WebKit::FullScreenState state)
+    static RefPtr<StringImpl> toString(WebKit::FullScreenState state)
     {
         switch (state) {
         case WebKit::NotInFullScreen: return "NotInFullScreen"_s;
@@ -840,6 +850,8 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 
 @implementation WKFullScreenWindowController {
     RetainPtr<WKFullScreenPlaceholderView> _webViewPlaceholder;
+    RetainPtr<CGImageRef> _placeholderSnapshot;
+    RetainPtr<UIView> _placeholderSnapshotView;
 
     WebKit::FullScreenState _fullScreenState;
     WebKit::WKWebViewState _viewState;
@@ -853,6 +865,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     RetainPtr<UISwipeGestureRecognizer> _startDismissGestureRecognizer;
     RetainPtr<UIPanGestureRecognizer> _interactivePanDismissGestureRecognizer;
     RetainPtr<WKFullScreenInteractiveTransition> _interactiveDismissTransitionCoordinator;
+    BOOL _suppressDismissalGestures;
 #endif
 #if PLATFORM(VISION)
     RetainPtr<UIWindow> _lastKnownParentWindow;
@@ -903,7 +916,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 
     self._webView = webView;
 #if !RELEASE_LOG_DISABLED
-    if (auto webPage = RefPtr { [webView _page].get() }) {
+    if (RefPtr webPage = [webView _page]) {
         _logger = webPage->logger();
         _logIdentifier = webPage->logIdentifier();
     }
@@ -974,10 +987,17 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 
 - (void)enterFullScreen:(CGSize)mediaDimensions completionHandler:(CompletionHandler<void(bool)>&&)completionHandler
 {
+    RetainPtr placeholderSnapshot = std::exchange(_placeholderSnapshot, nil);
+    completionHandler = [weakSelf = WeakObjCPtr<WKFullScreenWindowController> { self }, completionHandler = WTF::move(completionHandler)](bool success) mutable {
+        if (!success)
+            [weakSelf.get() _removePlaceholderSnapshotView];
+        completionHandler(success);
+    };
+
     if (self.isFullScreen)
         return completionHandler(false);
 
-    RefPtr page = self._webView._page.get();
+    RefPtr page = [self._webView _page];
     if (!page)
         return completionHandler(false);
 
@@ -985,7 +1005,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 
     auto logIdentifier = OBJC_LOGIDENTIFIER;
     WeakObjCPtr<WKFullScreenWindowController> weakSelf { self };
-    page->fullscreenClient().requestPresentingViewController([logIdentifier, weakSelf = WTF::move(weakSelf), mediaDimensions, completionHandler = WTF::move(completionHandler)] (UIViewController *viewController, NSError *error) mutable {
+    page->fullscreenClient().requestPresentingViewController([logIdentifier, weakSelf = WTF::move(weakSelf), mediaDimensions, placeholderSnapshot = WTF::move(placeholderSnapshot), completionHandler = WTF::move(completionHandler)](UIViewController *viewController, NSError *error) mutable {
         RetainPtr strongSelf = weakSelf.get();
         if (!strongSelf)
             return completionHandler(false);
@@ -1017,7 +1037,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
             return completionHandler(false);
         }
 
-        [strongSelf _enterFullScreen:mediaDimensions windowScene:windowScene.get() completionHandler:WTF::move(completionHandler)];
+        [strongSelf _enterFullScreen:mediaDimensions windowScene:windowScene.get() placeholderSnapshot:placeholderSnapshot.get() completionHandler:WTF::move(completionHandler)];
     });
 }
 
@@ -1035,26 +1055,24 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     if (!self.isFullScreen || !WebKit::useSpatialFullScreenTransition())
         return;
 
-    bool prefersAutoDimming = true;
-    if (RefPtr videoPresentationManager = [self _videoPresentationManager]) {
-        if (RefPtr bestVideo = videoPresentationManager->bestVideoForElementFullscreen())
-            prefersAutoDimming = bestVideo->playbackSessionModel()->prefersAutoDimming();
-    }
+    bool prefersAutoDimming = WebKit::PlaybackSessionModelContext::persistedPrefersAutoDimming();
 
     WKSurroundingsEffectType targetEffect = prefersAutoDimming ? WebKit::DefaultFullscreenSurroundingsEffect : WKSurroundingsEffectTypeNone;
     if ([WKSurroundingsEffectManager shared].currentEffect != targetEffect)
         [WKSurroundingsEffectManager shared].currentEffect = targetEffect;
+
+    WebKit::setLightspillEnabledForElementFullscreenLayer([_window layer], prefersAutoDimming);
 #endif
 }
 
-- (void)_enterFullScreen:(CGSize)mediaDimensions windowScene:(UIWindowScene *)windowScene completionHandler:(CompletionHandler<void(bool)>&&)completionHandler
+- (void)_enterFullScreen:(CGSize)mediaDimensions windowScene:(UIWindowScene *)windowScene placeholderSnapshot:(CGImageRef)placeholderSnapshot completionHandler:(CompletionHandler<void(bool)>&&)completionHandler
 {
     ASSERT(_fullScreenState == WebKit::WaitingToEnterFullScreen);
     ASSERT(!_exitRequested);
     ASSERT(windowScene);
 
     RetainPtr<WKWebView> webView = self._webView;
-    RefPtr page = [webView _page].get();
+    RefPtr page = [webView _page];
     RefPtr<WebKit::WebFullScreenManagerProxy> manager = self._manager;
     if (!page || !manager)
         return completionHandler(false);
@@ -1161,9 +1179,14 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     [self _updateLocationInfo];
 
 #if ENABLE(FULLSCREEN_DISMISSAL_GESTURES)
+    // A projected video uses drag to aim its camera, and this recognizer cancels touches in the
+    // view, so a downward drag would exit fullscreen instead of tilting the view.
+    _suppressDismissalGestures = manager->isProjectedVideo();
+
     _startDismissGestureRecognizer = adoptNS([[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(_startToDismissFullscreenChanged:)]);
     [_startDismissGestureRecognizer setDelegate:self];
-    [_startDismissGestureRecognizer setCancelsTouchesInView:YES];
+    [_startDismissGestureRecognizer setEnabled:!_suppressDismissalGestures];
+    [_startDismissGestureRecognizer setCancelsTouchesInView:!_suppressDismissalGestures];
     [_startDismissGestureRecognizer setNumberOfTouchesRequired:1];
     [_startDismissGestureRecognizer setDirection:UISwipeGestureRecognizerDirectionDown];
     [_fullscreenViewController.get().view addGestureRecognizer:_startDismissGestureRecognizer.get()];
@@ -1187,9 +1210,9 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 
     WKSnapshotConfiguration* config = nil;
     auto logIdentifier = OBJC_LOGIDENTIFIER;
-    [webView takeSnapshotWithConfiguration:config completionHandler:makeBlockPtr([self, protectedSelf = RetainPtr { self }, logIdentifier, completionHandler = WTF::move(completionHandler)] (UIImage * snapshotImage, NSError * error) mutable {
+    auto didTakeSnapshot = [self, protectedSelf = RetainPtr { self }, logIdentifier, completionHandler = WTF::move(completionHandler)](UIImage * snapshotImage, NSError * error) mutable {
         RetainPtr<WKWebView> webView = self._webView;
-        RefPtr page = [self._webView _page].get();
+        RefPtr page = [self._webView _page];
         if (!page)
             return completionHandler(false);
 
@@ -1199,6 +1222,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 
         [[_webViewPlaceholder layer] setContents:(id)protect([snapshotImage CGImage]).get()];
         WebKit::replaceViewWithView(webView.get(), _webViewPlaceholder.get());
+        [self _removePlaceholderSnapshotView];
 
         [webView setAutoresizingMask:(UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight)];
         // FIXME (267139): Changing the web view's frame should ideally only be done by the fullscreen view controller.
@@ -1210,7 +1234,6 @@ ALLOW_DEPRECATED_DECLARATIONS_END
         [webView _setMinimumEffectiveDeviceWidth:0];
         [webView _setViewScale:1.f];
         [webView _setForcesInitialScaleFactor:YES];
-        [webView _resetContentOffset];
         [_window insertSubview:webView.get() atIndex:0];
         WebKit::WKWebViewState().applyTo(webView.get());
         [webView setNeedsLayout];
@@ -1242,7 +1265,60 @@ ALLOW_DEPRECATED_DECLARATIONS_END
         });
 
         [CATransaction commit];
+    };
+
+    if (placeholderSnapshot) {
+        OBJC_ALWAYS_LOG(logIdentifier, "using snapshot captured at request time");
+        didTakeSnapshot(adoptNS([[UIImage alloc] initWithCGImage:placeholderSnapshot scale:page->deviceScaleFactor() orientation:UIImageOrientationUp]).get(), nil);
+        return;
+    }
+
+    [webView takeSnapshotWithConfiguration:config completionHandler:makeBlockPtr(WTF::move(didTakeSnapshot)).get()];
+}
+
+- (void)installPlaceholderSnapshot
+{
+    _placeholderSnapshot = nullptr;
+    [self _removePlaceholderSnapshotView];
+
+#if HAVE(CORE_ANIMATION_RENDER_SERVER)
+    RetainPtr<WKWebView> webView = self._webView;
+    RefPtr page = [webView _page];
+    CGRect bounds = [webView bounds];
+    if (!page || CGRectIsEmpty(bounds))
+        return;
+
+    // Only keep a snapshot taken synchronously; one taken later may include changes the page made after requesting fullscreen.
+    auto placeholderSnapshot = Box<RetainPtr<CGImageRef>>::create();
+    [webView _snapshotRectAfterScreenUpdates:YES rectInViewCoordinates:bounds intoImageOfWidth:bounds.size.width * page->deviceScaleFactor() completionHandler:makeBlockPtr([placeholderSnapshot](CGImageRef image) {
+        *placeholderSnapshot = image;
     }).get()];
+    _placeholderSnapshot = WTF::move(*placeholderSnapshot);
+
+    if (_placeholderSnapshot) {
+        _placeholderSnapshotView = adoptNS([[UIView alloc] initWithFrame:[webView frame]]);
+        [_placeholderSnapshotView setAutoresizingMask:[webView autoresizingMask]];
+        [_placeholderSnapshotView setUserInteractionEnabled:NO];
+        [[_placeholderSnapshotView layer] setContents:(id)_placeholderSnapshot.get()];
+        [[webView superview] insertSubview:_placeholderSnapshotView.get() aboveSubview:webView.get()];
+    }
+
+    OBJC_ALWAYS_LOG(OBJC_LOGIDENTIFIER, _placeholderSnapshot ? "captured" : "capture failed");
+#endif
+}
+
+- (void)discardPlaceholderSnapshot
+{
+    if (!_placeholderSnapshot)
+        return;
+
+    _placeholderSnapshot = nullptr;
+    [self _removePlaceholderSnapshotView];
+}
+
+- (void)_removePlaceholderSnapshotView
+{
+    [std::exchange(_placeholderSnapshotView, nil) removeFromSuperview];
 }
 
 #if ENABLE(QUICKLOOK_FULLSCREEN)
@@ -1315,7 +1391,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
             return completionHandler(false);
         }
 
-        RefPtr page = [[strongSelf _webView] _page].get();
+        RefPtr page = [[strongSelf _webView] _page];
         RefPtr manager = [strongSelf _manager];
 
         if (page && manager) {
@@ -1389,7 +1465,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     }
 
     // Switch the active tab if needed
-    if (RefPtr page = [self._webView _page].get())
+    if (RefPtr page = [self._webView _page])
         page->fullscreenMayReturnToInline();
 
     if (RefPtr<WebKit::WebFullScreenManagerProxy> manager = self._manager) {
@@ -1425,6 +1501,11 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 
 - (void)exitFullScreen:(CompletionHandler<void()>&&)completionHandler
 {
+    if (_fullScreenState > WebKit::InFullScreen) {
+        OBJC_ALWAYS_LOG(OBJC_LOGIDENTIFIER, _fullScreenState, " > InFullScreen, already exiting");
+        return completionHandler();
+    }
+
     [self _cancelWatchdogTimer];
 
     if (_fullScreenState == WebKit::NotInFullScreen) {
@@ -1447,6 +1528,8 @@ ALLOW_DEPRECATED_DECLARATIONS_END
             [_previewWindowController setDelegate:nil];
             _previewWindowController = nil;
         }
+
+        [self _removePlaceholderSnapshotView];
 
         if (self._manager) {
             OBJC_ALWAYS_LOG(OBJC_LOGIDENTIFIER);
@@ -1496,7 +1579,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     _finalFrame.size = WebKit::sizeExpandedToSize(_finalFrame.size, CGSizeMake(1, 1));
     _finalFrame = WebKit::safeInlineRect(_finalFrame, [_rootViewController view].frame.size);
 
-    if (RefPtr page = [self._webView _page].get()) {
+    if (RefPtr page = [self._webView _page]) {
         page->setSuppressVisibilityUpdates(true);
         page->startDeferringResizeEvents();
         page->startDeferringScrollEvents();
@@ -1529,7 +1612,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 
     [webView _setForcesInitialScaleFactor:NO];
     _viewState.applyTo(webView.get());
-    if (RefPtr page = [webView _page].get())
+    if (RefPtr page = [webView _page])
         page->setOverrideViewportArguments(std::nullopt);
 
     [webView setNeedsLayout];
@@ -1562,7 +1645,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
         manager->setAnimatingFullScreen(false);
     completionHandler();
 
-    if (RefPtr page = [self._webView _page].get()) {
+    if (RefPtr page = [self._webView _page]) {
         page->flushDeferredResizeEvents();
         page->flushDeferredScrollEvents();
         page->flushDeferredIntersectionObservations();
@@ -1582,10 +1665,11 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 #endif
 
     CompletionHandler<void()> completionHandlerAfterRenderingUpdateIfFocused([protectedSelf = retainPtr(self), self, windowWasKey, logIdentifier = OBJC_LOGIDENTIFIER] {
-        _webViewPlaceholder.get().parent = nil;
-        [_webViewPlaceholder removeFromSuperview];
+        RetainPtr webViewPlaceholder = std::exchange(_webViewPlaceholder, nil);
+        [webViewPlaceholder setParent:nil];
+        [webViewPlaceholder removeFromSuperview];
 
-        if (RefPtr page = [self._webView _page].get()) {
+        if (RefPtr page = [self._webView _page]) {
             page->setSuppressVisibilityUpdates(false);
             page->setNeedsDOMWindowResizeEvent();
             page->flushDeferredResizeEvents();
@@ -1607,7 +1691,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
         [CATransaction commit];
     });
 
-    RefPtr page = [self._webView _page].get();
+    RefPtr page = [self._webView _page];
     if (page && page->isViewFocused())
         page->updateRenderingWithForcedRepaint(WTF::move(completionHandlerAfterRenderingUpdateIfFocused));
     else
@@ -1621,6 +1705,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 - (void)close
 {
     OBJC_ALWAYS_LOG(OBJC_LOGIDENTIFIER);
+    [self _removePlaceholderSnapshotView];
     [self _exitFullscreenImmediately];
     self._webView = nil;
 }
@@ -1799,7 +1884,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     _fullScreenState = WebKit::NotInFullScreen;
     _shouldReturnToFullscreenFromPictureInPicture = false;
 
-    RefPtr page = [webView _page].get();
+    RefPtr page = [webView _page];
     if (page)
         page->setSuppressVisibilityUpdates(true);
 
@@ -1863,28 +1948,28 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     if (!trust)
         return nil;
 
-    auto infoDictionary = adoptCF(SecTrustCopyInfo(trust.get()));
-    // If SecTrustCopyInfo returned NULL then it's likely that the SecTrustRef has not been evaluated
+    RetainPtr result = adoptCF(SecTrustCopyResult(trust.get()));
+    // If SecTrustCopyResult returned NULL then it's likely that the SecTrustRef has not been evaluated
     // and the only way to get the information we need is to call SecTrustEvaluate ourselves.
-    if (!infoDictionary) {
+    if (!result) {
         if (!SecTrustEvaluateWithError(trust.get(), nullptr))
             return nil;
-        infoDictionary = adoptCF(SecTrustCopyInfo(trust.get()));
-        if (!infoDictionary)
+        result = adoptCF(SecTrustCopyResult(trust.get()));
+        if (!result)
             return nil;
     }
 
     // Make sure that the EV certificate is valid against our certificate chain.
-    id hasEV = [(__bridge NSDictionary *)infoDictionary.get() objectForKey:(__bridge NSString *)kSecTrustInfoExtendedValidationKey];
+    id hasEV = [(__bridge NSDictionary *)result.get() objectForKey:(__bridge NSString *)kSecTrustExtendedValidation];
     if (![hasEV isKindOfClass:[NSValue class]] || ![hasEV boolValue])
         return nil;
 
     // Make sure that we could contact revocation server and it is still valid.
-    id isNotRevoked = [(__bridge NSDictionary *)infoDictionary.get() objectForKey:(__bridge NSString *)kSecTrustInfoRevocationKey];
+    id isNotRevoked = [(__bridge NSDictionary *)result.get() objectForKey:(__bridge NSString *)kSecTrustRevocationChecked];
     if (![isNotRevoked isKindOfClass:[NSValue class]] || ![isNotRevoked boolValue])
         return nil;
 
-    _EVOrganizationName = [(__bridge NSDictionary *)infoDictionary.get() objectForKey:(__bridge NSString *)kSecTrustInfoCompanyNameKey];
+    _EVOrganizationName = [(__bridge NSDictionary *)result.get() objectForKey:(__bridge NSString *)kSecTrustOrganizationName];
     return _EVOrganizationName.get();
 }
 
@@ -1895,16 +1980,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     NSString *EVOrganizationName = [self _EVOrganizationName];
     BOOL showsEVOrganizationName = [EVOrganizationName length] > 0;
 
-    NSString *domain = nil;
-
-#if HAVE(URL_FORMATTING)
-    domain = [url _lp_simplifiedDisplayString];
-#else
-    if (LinkPresentationLibrary())
-        domain = [url _lp_simplifiedDisplayString];
-    else
-        domain = WTF::userVisibleString(url);
-#endif
+    NSString *domain = [url _lp_simplifiedDisplayString];
 
     NSString *text = nil;
     if ([[url scheme] caseInsensitiveCompare:@"data"] == NSOrderedSame)
@@ -1919,14 +1995,14 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 
 - (WebKit::WebFullScreenManagerProxy*)_manager
 {
-    if (RefPtr page = [self._webView _page].get())
+    if (RefPtr page = [self._webView _page])
         return page->fullScreenManager();
     return nullptr;
 }
 
 - (WebKit::VideoPresentationManagerProxy*)_videoPresentationManager
 {
-    if (RefPtr page = [self._webView _page].get())
+    if (RefPtr page = [self._webView _page])
         return page->videoPresentationManager();
     return nullptr;
 }
@@ -1938,7 +2014,6 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 
     OBJC_ALWAYS_LOG(OBJC_LOGIDENTIFIER);
     _inInteractiveDismiss = true;
-    [self requestExitFullScreen];
     [self _dismissFullscreenViewController:[] { }];
 }
 
@@ -2019,14 +2094,14 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 
 - (BOOL)_sceneDimmingEnabled
 {
-    if (auto page = [self._webView _page])
+    if (RefPtr page = [self._webView _page])
         return page->preferences().fullscreenSceneDimmingEnabled();
     return NO;
 }
 
 - (BOOL)_sceneAspectRatioLockingEnabled
 {
-    if (auto page = [self._webView _page])
+    if (RefPtr page = [self._webView _page])
         return page->preferences().fullscreenSceneAspectRatioLockingEnabled();
     return YES;
 }
@@ -2036,12 +2111,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     if (![self _sceneDimmingEnabled])
         return NO;
 
-    if (RefPtr videoPresentationManager = [self _videoPresentationManager]) {
-        if (RefPtr bestVideo = videoPresentationManager->bestVideoForElementFullscreen())
-            return bestVideo->playbackSessionModel()->prefersAutoDimming();
-    }
-
-    return YES;
+    return WebKit::PlaybackSessionModelContext::persistedPrefersAutoDimming();
 }
 
 // FIXME: https://bugs.webkit.org/show_bug.cgi?id=307396
@@ -2217,7 +2287,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     BOOL allowSceneGeometryUpdates = NO;
 #if ENABLE(SCENE_GEOMETRY_UPDATE)
     // FIXME: https://bugs.webkit.org/show_bug.cgi?id=303664
-    if (auto page = [self._webView _page])
+    if (RefPtr page = [self._webView _page])
         allowSceneGeometryUpdates = page->preferences().updateSceneGeometryEnabled() && shouldAnimateResizeScene;
 #endif
 
@@ -2323,10 +2393,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 {
     BOOL updatedPrefersSceneDimming = !self.prefersSceneDimming;
 
-    if (RefPtr videoPresentationManager = [self _videoPresentationManager]) {
-        if (RefPtr bestVideo = videoPresentationManager->bestVideoForElementFullscreen())
-            bestVideo->playbackSessionModel()->setPrefersAutoDimming(updatedPrefersSceneDimming);
-    }
+    WebKit::PlaybackSessionModelContext::setPersistedPrefersAutoDimming(updatedPrefersSceneDimming);
 
     if (self.isFullScreen) {
         WKSurroundingsEffectType target = updatedPrefersSceneDimming ? WebKit::DefaultFullscreenSurroundingsEffect : (_parentWindowState ? [_parentWindowState preferredSurroundingsEffect] : WKSurroundingsEffectTypeNone);

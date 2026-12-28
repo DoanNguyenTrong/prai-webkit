@@ -29,6 +29,7 @@
 #include <WebCore/HTMLNames.h>
 #include <WebCore/ICUSearcher.h>
 #include <WebCore/TextExtractionTypes.h>
+#include <wtf/Borrow.h>
 #include <wtf/EnumSet.h>
 #include <wtf/JSONValues.h>
 #include <wtf/RunLoop.h>
@@ -125,72 +126,77 @@ static String truncateByWordCount(StringView text, uint64_t wordLimit, const Vec
 
         int simpleCutPosition = wordPositions[wordLimit - 1].second;
 
-        Vector<CharacterRange> linksBeyondCut;
-        for (auto& range : localLinkRanges) {
-            if (range.location + range.length > static_cast<uint64_t>(simpleCutPosition))
-                linksBeyondCut.append(range);
-        }
+        const auto linksBeyondCut = [&] {
+            Vector<CharacterRange> linksBeyondCut;
+            for (auto& range : borrow(localLinkRanges)) {
+                if (range.location + range.length > static_cast<uint64_t>(simpleCutPosition))
+                    linksBeyondCut.append(range);
+            }
+            return linksBeyondCut;
+        }();
 
         if (linksBeyondCut.isEmpty())
             return makeString(component.left(simpleCutPosition), u"…"_str);
 
-        Vector<std::pair<uint64_t, uint64_t>> protectedRanges;
-        for (auto& linkRange : linksBeyondCut) {
-            uint64_t linkStart = linkRange.location;
-            uint64_t linkEnd = linkRange.location + linkRange.length;
+        const auto protectedRanges = [&] {
+            Vector<std::pair<uint64_t, uint64_t>> protectedRanges;
+            for (auto& linkRange : borrow(linksBeyondCut)) {
+                uint64_t linkStart = linkRange.location;
+                uint64_t linkEnd = linkRange.location + linkRange.length;
 
-            std::optional<uint64_t> firstWordIndex;
-            std::optional<uint64_t> lastWordIndex;
-            if (!linkRange.length) {
-                for (uint64_t i = 0; i < totalWords; ++i) {
-                    if (static_cast<uint64_t>(wordPositions[i].first) >= linkStart || static_cast<uint64_t>(wordPositions[i].second) >= linkStart) {
-                        firstWordIndex = i;
-                        lastWordIndex = i;
-                        break;
-                    }
-                }
-                if (!firstWordIndex && totalWords > 0) {
-                    firstWordIndex = totalWords - 1;
-                    lastWordIndex = totalWords - 1;
-                }
-            } else {
-                for (uint64_t i = 0; i < totalWords; ++i) {
-                    auto [wordStart, wordEnd] = wordPositions[i];
-                    if (static_cast<uint64_t>(wordEnd) > linkStart && static_cast<uint64_t>(wordStart) < linkEnd) {
-                        if (!firstWordIndex)
+                std::optional<uint64_t> firstWordIndex;
+                std::optional<uint64_t> lastWordIndex;
+                if (!linkRange.length) {
+                    for (uint64_t i = 0; i < totalWords; ++i) {
+                        if (static_cast<uint64_t>(wordPositions[i].first) >= linkStart || static_cast<uint64_t>(wordPositions[i].second) >= linkStart) {
                             firstWordIndex = i;
-                        lastWordIndex = i;
+                            lastWordIndex = i;
+                            break;
+                        }
+                    }
+                    if (!firstWordIndex && totalWords > 0) {
+                        firstWordIndex = totalWords - 1;
+                        lastWordIndex = totalWords - 1;
+                    }
+                } else {
+                    for (uint64_t i = 0; i < totalWords; ++i) {
+                        auto [wordStart, wordEnd] = wordPositions[i];
+                        if (static_cast<uint64_t>(wordEnd) > linkStart && static_cast<uint64_t>(wordStart) < linkEnd) {
+                            if (!firstWordIndex)
+                                firstWordIndex = i;
+                            lastWordIndex = i;
+                        }
                     }
                 }
-            }
 
-            if (!firstWordIndex)
-                continue;
+                if (!firstWordIndex)
+                    continue;
 
-            uint64_t rangeStart;
-            uint64_t rangeEnd;
-            if (!linkRange.length) {
-                // Zero-length ranges are virtual boundary markers. Protect linkContextWords
-                // words ending at the anchor (the link is adjacent, not overlapping).
-                rangeStart = *firstWordIndex >= linkContextWords ? *firstWordIndex - linkContextWords + 1 : 0;
-                rangeEnd = *lastWordIndex;
-            } else {
-                rangeStart = *firstWordIndex > linkContextWords ? *firstWordIndex - linkContextWords : 0;
-                rangeEnd = std::min(*lastWordIndex + linkContextWords, totalWords - 1);
+                uint64_t rangeStart;
+                uint64_t rangeEnd;
+                if (!linkRange.length) {
+                    // Zero-length ranges are virtual boundary markers. Protect linkContextWords
+                    // words ending at the anchor (the link is adjacent, not overlapping).
+                    rangeStart = *firstWordIndex >= linkContextWords ? *firstWordIndex - linkContextWords + 1 : 0;
+                    rangeEnd = *lastWordIndex;
+                } else {
+                    rangeStart = *firstWordIndex > linkContextWords ? *firstWordIndex - linkContextWords : 0;
+                    rangeEnd = std::min(*lastWordIndex + linkContextWords, totalWords - 1);
+                }
+                protectedRanges.append({ rangeStart, rangeEnd });
             }
-            protectedRanges.append({ rangeStart, rangeEnd });
-        }
+            std::ranges::sort(borrow(protectedRanges));
+            return protectedRanges;
+        }();
 
         if (protectedRanges.isEmpty())
             return makeString(component.left(simpleCutPosition), u"…"_str);
 
-        std::sort(protectedRanges.begin(), protectedRanges.end());
         Vector<std::pair<uint64_t, uint64_t>> mergedRanges;
         mergedRanges.append(protectedRanges[0]);
         for (size_t i = 1; i < protectedRanges.size(); ++i) {
-            auto& last = mergedRanges.last();
-            if (protectedRanges[i].first <= last.second + 1)
-                last.second = std::max(last.second, protectedRanges[i].second);
+            if (protectedRanges[i].first <= mergedRanges.last().second + 1)
+                mergedRanges.last().second = std::max(mergedRanges.last().second, protectedRanges[i].second);
             else
                 mergedRanges.append(protectedRanges[i]);
         }
@@ -200,14 +206,13 @@ static String truncateByWordCount(StringView text, uint64_t wordLimit, const Vec
             totalProtectedWords += rangeEnd - rangeStart + 1;
 
         while (totalProtectedWords > wordLimit && !mergedRanges.isEmpty()) {
-            auto& [rangeStart, rangeEnd] = mergedRanges.first();
             uint64_t excess = totalProtectedWords - wordLimit;
-            uint64_t rangeSize = rangeEnd - rangeStart + 1;
+            uint64_t rangeSize = mergedRanges.first().second - mergedRanges.first().first + 1;
             if (excess >= rangeSize) {
                 totalProtectedWords -= rangeSize;
                 mergedRanges.removeAt(0);
             } else {
-                rangeStart += excess;
+                mergedRanges.first().first += excess;
                 totalProtectedWords -= excess;
             }
         }
@@ -227,7 +232,7 @@ static String truncateByWordCount(StringView text, uint64_t wordLimit, const Vec
         if (headWords > 0)
             lastEmittedWordIndex = headWords - 1;
 
-        for (auto& [rangeStart, rangeEnd] : mergedRanges) {
+        for (auto& [rangeStart, rangeEnd] : borrow(mergedRanges)) {
             if (rangeEnd < headWords)
                 continue;
 
@@ -255,7 +260,7 @@ static String truncateByWordCount(StringView text, uint64_t wordLimit, const Vec
         uint64_t componentLength = component.length();
 
         Vector<CharacterRange> localRanges;
-        for (auto& range : linkCharacterRanges) {
+        for (auto& range : borrow(linkCharacterRanges)) {
             uint64_t rangeStart = range.location;
             uint64_t rangeEnd = range.location + range.length;
             bool overlapsComponent = rangeEnd > componentStart && rangeStart < componentStart + componentLength;
@@ -271,7 +276,7 @@ static String truncateByWordCount(StringView text, uint64_t wordLimit, const Vec
         cumulativeOffset += componentLength + 1;
     }
 
-    return makeStringByJoining(WTF::move(result), "\n"_s);
+    return makeStringByJoining(borrow(result)->span(), "\n"_s);
 }
 
 static bool isEmptyMarkdownListItem(StringView line)
@@ -317,7 +322,7 @@ static constexpr auto currentTextExtractionOutputVersion = 2;
 
 static String commaSeparatedString(const Vector<String>& parts)
 {
-    return makeStringByJoining(parts, ","_s);
+    return makeStringByJoining(borrow(parts)->span(), ","_s);
 }
 
 static String escapeString(const String& string)
@@ -336,6 +341,11 @@ static String escapeString(const String& string)
     return result;
 }
 
+static String escapeAttributeValue(const String& value)
+{
+    return escapeString(trimAndSimplifyWhitespace(value));
+}
+
 static String escapeStringForHTML(const String& string)
 {
     auto result = string;
@@ -345,6 +355,7 @@ static String escapeStringForHTML(const String& string)
     result = makeStringByReplacingAll(result, '>', "&gt;"_s);
     // FIXME: Consider representing hard line breaks using <br>.
     result = makeStringByReplacingAll(result, '\n', " "_s);
+    result = makeStringByReplacingAll(result, '\r', " "_s);
     result = makeStringByReplacingAll(result, '\'', "&#39;"_s);
     result = makeStringByReplacingAll(result, '"', "&quot;"_s);
     result = makeStringByReplacingAll(result, '\0', "\\0"_s);
@@ -373,6 +384,21 @@ struct TextExtractionLine {
     unsigned superscriptLevel { 0 };
     unsigned visualBlockContainerNumber { 0 };
     std::optional<String> nodeIdentifier { };
+    bool cachedChildTextIsRedundant { false };
+};
+
+struct TableLinePosition {
+    unsigned tableIndex { 0 };
+    std::optional<unsigned> rowIndex;
+    unsigned columnIndex { 0 };
+    unsigned columnSpan { 1 };
+    bool isHeader { false };
+};
+
+struct TextExtractionAggregatedLine {
+    String textForClient;
+    TextExtractionLine metadata;
+    String textForCache;
 };
 
 static bool shouldEmitFullStopBetweenLines(const TextExtractionLine& previous, const String& previousText, const TextExtractionLine& line, const String& text)
@@ -459,7 +485,7 @@ static FoldedTextResult foldForReplacement(const String& source)
             ASSERT(status == U_BUFFER_OVERFLOW_ERROR);
             heapBuffer.grow(needed);
             status = U_ZERO_ERROR;
-            unorm2_normalize(normalizer, foldedSpan.data(), foldedSpan.size(), heapBuffer.mutableSpan().data(), heapBuffer.size(), &status);
+            unorm2_normalize(normalizer, foldedSpan.data(), foldedSpan.size(), borrow(heapBuffer)->mutableSpan().data(), heapBuffer.size(), &status);
             ASSERT(U_SUCCESS(status));
             decomposed = heapBuffer.span();
         }
@@ -500,27 +526,70 @@ String foldTextForReplacement(const String& source)
     return foldForReplacement(source).text;
 }
 
+static bool isWordCharacter(char32_t codePoint)
+{
+    return !!u_isalnum(codePoint);
+}
+
+static bool anchorsToWordBoundary(char32_t codePoint)
+{
+    if (!isWordCharacter(codePoint))
+        return false;
+
+    switch (u_getIntPropertyValue(codePoint, UCHAR_LINE_BREAK)) {
+    case U_LB_IDEOGRAPHIC:
+    case U_LB_COMPLEX_CONTEXT:
+    case U_LB_CONDITIONAL_JAPANESE_STARTER:
+    case U_LB_NONSTARTER:
+    case U_LB_H2:
+    case U_LB_H3:
+    case U_LB_JL:
+    case U_LB_JV:
+    case U_LB_JT:
+        return false;
+    default:
+        return true;
+    }
+}
+
+static bool matchIsWordBounded(StringView text, StringView key, unsigned start)
+{
+    bool keyMayComprisePartOfAnEmailAddress = key.contains("@"_s);
+    if (keyMayComprisePartOfAnEmailAddress)
+        return true;
+
+    if (start && anchorsToWordBoundary(key.codePointAt(0)) && isWordCharacter(text.codePointBefore(start)))
+        return false;
+
+    auto end = start + key.length();
+    return end >= text.length() || !anchorsToWordBoundary(key.codePointBefore(key.length())) || !isWordCharacter(text.codePointAt(end));
+}
+
 String applyReplacements(const String& text, const Vector<std::pair<String, String>>& replacementStrings)
 {
     if (replacementStrings.isEmpty())
         return text;
 
     auto folded = foldForReplacement(text);
+    auto foldedView = StringView { folded.text };
     StringBuilder result;
     result.reserveCapacity(text.length());
     unsigned cursor = 0;
-    while (cursor < folded.text.length()) {
+    while (cursor < foldedView.length()) {
         bool matched = false;
-        for (auto [foldedKey, replacement] : replacementStrings) {
+        for (auto& [foldedKey, replacement] : borrow(replacementStrings)) {
             if (foldedKey.isEmpty()) {
                 ASSERT_NOT_REACHED();
                 break;
             }
 
-            if (foldedKey.length() > folded.text.length() - cursor)
+            if (foldedKey.length() > foldedView.length() - cursor)
                 continue;
 
-            if (StringView { folded.text }.substring(cursor, foldedKey.length()) != foldedKey)
+            if (foldedView.substring(cursor, foldedKey.length()) != foldedKey)
+                continue;
+
+            if (!matchIsWordBounded(foldedView, foldedKey, cursor))
                 continue;
 
             result.append(replacement);
@@ -559,6 +628,129 @@ public:
         m_completion({ takeResults(), m_filteredOutAnyText, std::exchange(m_shortenedURLStrings, { }), std::exchange(m_textToContainerMap, { }), std::exchange(m_lineContents, { }) });
     }
 
+    void replaceTableLinesWithTables()
+    {
+        struct CellText {
+            unsigned columnIndex { 0 };
+            unsigned columnSpan { 1 };
+            bool isHeader { false };
+            Vector<String> parts;
+        };
+
+        struct TableText {
+            size_t firstLineIndex { 0 };
+            Vector<size_t> lineIndices;
+            Vector<String> captionParts;
+            Vector<Vector<CellText>> rows;
+        };
+
+        Vector<std::optional<TableText>> tables(m_nextTableIndex);
+        Borrow borrowedTables = tables;
+        Borrow borrowedLines = m_lines;
+        Borrow borrowedTableLinePositions = m_tableLinePositions;
+        for (size_t lineIndex = 0; lineIndex < m_lines.size() && lineIndex < m_tableLinePositions.size(); ++lineIndex) {
+            auto& position = borrowedTableLinePositions[lineIndex];
+            if (!position)
+                continue;
+
+            auto& table = borrowedTables[position->tableIndex];
+            if (!table)
+                table = TableText { .firstLineIndex = lineIndex, .lineIndices = { }, .captionParts = { }, .rows = { } };
+
+            table->lineIndices.append(lineIndex);
+            auto text = borrowedLines[lineIndex].textForClient.trim(isASCIIWhitespace);
+            if (!position->rowIndex) {
+                if (!text.isEmpty())
+                    table->captionParts.append(WTF::move(text));
+                continue;
+            }
+
+            auto rowIndex = *position->rowIndex;
+            if (table->rows.size() <= rowIndex)
+                table->rows.grow(rowIndex + 1);
+
+            Borrow rows = table->rows;
+            auto& row = rows[rowIndex];
+            if (row.isEmpty() || row.last().columnIndex != position->columnIndex)
+                row.append({ .columnIndex = position->columnIndex, .columnSpan = position->columnSpan, .isHeader = position->isHeader, .parts = { } });
+            if (!text.isEmpty())
+                row.last().parts.append(WTF::move(text));
+        }
+
+        for (size_t tableIndex = 0; tableIndex < tables.size(); ++tableIndex) {
+            auto& table = borrowedTables[tableIndex];
+            if (!table)
+                continue;
+
+            Borrow rows = table->rows;
+            unsigned columnCount = 0;
+            for (auto& row : rows) {
+                for (auto& cell : borrow(row))
+                    columnCount = std::max(columnCount, cell.columnIndex + cell.columnSpan);
+            }
+
+            static constexpr size_t maximumCellCountForTableLayout = 100000;
+            if (rows->size() * columnCount > maximumCellCountForTableLayout)
+                continue;
+
+            for (auto lineIndex : borrow(table->lineIndices))
+                borrowedLines[lineIndex].textForClient = { };
+
+            auto repeatedStrings = [&](const String& string) {
+                Vector<String> strings;
+                strings.fill(string, columnCount);
+                return strings;
+            };
+
+            auto cellStrings = [&](const Vector<CellText>& row) {
+                auto strings = repeatedStrings(emptyString());
+                for (auto& cell : borrow(row)) {
+                    if (cell.columnIndex >= columnCount)
+                        continue;
+                    auto text = makeStringByJoining(borrow(cell.parts)->span(), " "_s);
+                    if (useMarkdownOutput())
+                        text = makeStringByReplacingAll(text, '|', "\\|"_s);
+                    borrow(strings)[cell.columnIndex] = makeStringByReplacingAll(text, '\n', " "_s);
+                }
+                return strings;
+            };
+
+            Vector<String> tableLines;
+            if (!table->captionParts.isEmpty()) {
+                tableLines.append(makeStringByJoining(borrow(table->captionParts)->span(), " "_s));
+                if (useMarkdownOutput())
+                    tableLines.append(emptyString());
+            }
+
+            if (columnCount) {
+                if (useMarkdownOutput()) {
+                    auto markdownRow = [](const Vector<String>& cells) {
+                        return makeString("| "_s, makeStringByJoining(borrow(cells)->span(), " | "_s), " |"_s);
+                    };
+                    auto& firstRow = rows->first();
+                    bool firstRowIsHeader = !firstRow.isEmpty() && std::ranges::all_of(firstRow, [](auto& cell) {
+                        return cell.isHeader;
+                    });
+                    tableLines.append(markdownRow(firstRowIsHeader ? cellStrings(firstRow) : repeatedStrings(emptyString())));
+                    tableLines.append(markdownRow(repeatedStrings("---"_s)));
+                    for (size_t rowIndex = firstRowIsHeader ? 1 : 0; rowIndex < rows->size(); ++rowIndex)
+                        tableLines.append(markdownRow(cellStrings(rows[rowIndex])));
+                } else {
+                    for (auto& row : rows)
+                        tableLines.append(makeStringByJoining(cellStrings(row).span(), "\t"_s));
+                }
+            }
+
+            auto& line = borrowedLines[table->firstLineIndex];
+            auto blockNumber = std::numeric_limits<unsigned>::max() - static_cast<unsigned>(tableIndex);
+            line.textForClient = makeStringByJoining(borrow(tableLines)->span(), "\n"_s);
+            line.textForCache = { };
+            line.metadata.enclosingBlockNumber = blockNumber;
+            line.metadata.visualBlockContainerNumber = blockNumber;
+            line.metadata.superscriptLevel = 0;
+        }
+    }
+
     String takeResults()
     {
         if (useJSONOutput()) {
@@ -571,21 +763,23 @@ public:
             return rootObject->toJSONString();
         }
 
+        if (useMarkdownOutput() || usePlainTextOutput())
+            replaceTableLinesWithTables();
+
         m_lines.removeAllMatching([](auto& line) {
-            return line.first.isEmpty();
+            return line.textForClient.isEmpty();
         });
 
         if (useMarkdownOutput()) {
             m_lines.removeAllMatching([](auto& line) {
-                return isEmptyMarkdownListItem(line.first);
+                return isEmptyMarkdownListItem(line.textForClient);
             });
         }
 
         if (m_lines.size() > 1) {
-            Vector<std::pair<String, TextExtractionLine>> unduplicatedLines;
-            unduplicatedLines.reserveInitialCapacity(m_lines.size());
-            for (auto& line : m_lines) {
-                if (unduplicatedLines.isEmpty() || unduplicatedLines.last().first != line.first)
+            Vector<TextExtractionAggregatedLine> unduplicatedLines(ReserveCapacityTag { }, m_lines.size());
+            for (auto& line : borrow(m_lines)) {
+                if (unduplicatedLines.isEmpty() || unduplicatedLines.last().textForClient != line.textForClient)
                     unduplicatedLines.append(WTF::move(line));
             }
             m_lines = WTF::move(unduplicatedLines);
@@ -593,22 +787,23 @@ public:
 
         if (useTextTreeOutput() || useHTMLOutput()) {
             if (useTextTreeOutput()) {
-                m_lineContents = m_lines.map([](auto& stringAndLine) {
+                m_lineContents = m_lines.map([](auto& line) {
                     return TextExtractionLineContent {
-                        lineWithoutNodeIdentifier(stringAndLine.first, stringAndLine.second.nodeIdentifier),
-                        stringAndLine.second.nodeIdentifier
+                        lineWithoutNodeIdentifier(line.textForClient, line.metadata.nodeIdentifier),
+                        line.textForCache,
+                        line.metadata.nodeIdentifier
                     };
                 });
             }
-            return makeStringByJoining(m_lines.map([](auto& stringAndLine) {
-                return stringAndLine.first;
+            return makeStringByJoining(m_lines.map([](auto& line) {
+                return line.textForClient;
             }), "\n"_s);
         }
 
         std::optional<TextExtractionLine> previousLine;
         String previousText;
         StringBuilder buffer;
-        for (auto&& [text, line] : WTF::move(m_lines)) {
+        for (auto&& [text, line, cachedText] : borrow(m_lines)) {
             auto separator = [&] -> std::optional<String> {
                 if (!previousLine)
                     return std::nullopt;
@@ -648,27 +843,34 @@ public:
         return adoptRef(*new TextExtractionAggregator(WTF::move(options), WTF::move(completion)));
     }
 
-    void addResult(const TextExtractionLine& line, Vector<String>&& components)
+    void addResult(const TextExtractionLine& line, Vector<String>&& components, Vector<String>&& cachedComponents = { })
     {
         if (components.isEmpty())
             return;
 
-        auto [lineIndex, indentLevel, enclosingBlockNumber, superscriptLevel, visualBlockContainerNumber, nodeIdentifier] = line;
+        auto [lineIndex, indentLevel, enclosingBlockNumber, superscriptLevel, visualBlockContainerNumber, nodeIdentifier, cachedChildTextIsRedundant] = line;
         if (lineIndex >= m_lines.size()) {
             ASSERT_NOT_REACHED();
             return;
         }
 
         static constexpr auto separator = " "_s;
-        auto text = makeStringByJoining(WTF::move(components), separator);
+        auto text = makeStringByJoining(borrow(components)->span(), separator);
+        auto cachedText = makeStringByJoining(borrow(cachedComponents)->span(), separator);
 
-        if (!m_lines[lineIndex].first.isEmpty()) {
-            m_lines[lineIndex].first = makeString(m_lines[lineIndex].first, separator, WTF::move(text));
+        if (!m_lines[lineIndex].textForClient.isEmpty()) {
+            m_lines[lineIndex].textForClient = makeString(m_lines[lineIndex].textForClient, separator, WTF::move(text));
+            if (!cachedText.isEmpty()) {
+                m_lines[lineIndex].textForCache = m_lines[lineIndex].textForCache.isEmpty()
+                    ? WTF::move(cachedText)
+                    : makeString(m_lines[lineIndex].textForCache, separator, WTF::move(cachedText));
+            }
             return;
         }
 
+        Borrow borrowedLines = m_lines;
         if (usePlainTextOutput()) {
-            m_lines[lineIndex] = { WTF::move(text), line };
+            borrowedLines[lineIndex] = { WTF::move(text), line, WTF::move(cachedText) };
             return;
         }
 
@@ -680,72 +882,85 @@ public:
                 indentation.append('\t');
         }
 
-        m_lines[lineIndex] = { makeString(indentation.toString(), WTF::move(text)), line };
+        borrowedLines[lineIndex] = { makeString(indentation.toString(), WTF::move(text)), line, WTF::move(cachedText) };
     }
 
     unsigned advanceToNextLine()
     {
         auto index = m_nextLineIndex++;
         m_lines.resize(m_nextLineIndex);
+        m_tableLinePositions.resize(m_nextLineIndex);
+        if (!m_tableLinePositionStack.isEmpty())
+            m_tableLinePositions[index] = m_tableLinePositionStack.last();
         return index;
     }
 
-    bool NODELETE useTagNameForTextFormControls() const
+    unsigned beginTable() { return m_nextTableIndex++; }
+    void pushTableLinePosition(TableLinePosition&& position) { m_tableLinePositionStack.append(WTF::move(position)); }
+    void popTableLinePosition() { m_tableLinePositionStack.removeLast(); }
+    bool isInsideTable() const { return !m_tableLinePositionStack.isEmpty(); }
+
+    NODELETE bool useTagNameForTextFormControls() const
     {
         return m_versionBehaviors.contains(TextExtractionVersionBehavior::TagNameForTextFormControls);
     }
 
-    bool NODELETE includeRects() const
+    NODELETE bool includeRects() const
     {
         return !usePlainTextOutput() && m_options.flags.contains(TextExtractionOptionFlag::IncludeRects);
     }
 
-    bool NODELETE includeSelectOptions() const
+    NODELETE bool includeSelectOptions() const
     {
         return !usePlainTextOutput() && m_options.flags.contains(TextExtractionOptionFlag::IncludeSelectOptions);
     }
 
-    bool NODELETE includeTagName() const
+    NODELETE bool includeTagName() const
     {
         return useTextTreeOutput() && m_options.flags.contains(TextExtractionOptionFlag::IncludeTagName);
     }
 
-    bool NODELETE includeURLs() const
+    NODELETE bool canOmitContainerIdentifiers() const
+    {
+        return useTextTreeOutput() && !includeTagName() && !m_options.flags.contains(TextExtractionOptionFlag::PreserveContainerIdentifiers);
+    }
+
+    NODELETE bool includeURLs() const
     {
         return !usePlainTextOutput() && m_options.flags.contains(TextExtractionOptionFlag::IncludeURLs);
     }
 
-    bool NODELETE shortenURLs() const
+    NODELETE bool shortenURLs() const
     {
         return m_options.flags.contains(TextExtractionOptionFlag::ShortenURLs);
     }
 
-    bool NODELETE usePlainTextOutput() const
+    NODELETE bool usePlainTextOutput() const
     {
         return m_options.outputFormat == TextExtractionOutputFormat::PlainText;
     }
 
-    bool NODELETE useHTMLOutput() const
+    NODELETE bool useHTMLOutput() const
     {
         return m_options.outputFormat == TextExtractionOutputFormat::HTMLMarkup;
     }
 
-    bool NODELETE useMarkdownOutput() const
+    NODELETE bool useMarkdownOutput() const
     {
         return m_options.outputFormat == TextExtractionOutputFormat::Markdown;
     }
 
-    bool NODELETE useTextTreeOutput() const
+    NODELETE bool useTextTreeOutput() const
     {
         return m_options.outputFormat == TextExtractionOutputFormat::TextTree;
     }
 
-    bool NODELETE useJSONOutput() const
+    NODELETE bool useJSONOutput() const
     {
         return m_options.outputFormat == TextExtractionOutputFormat::MinifiedJSON;
     }
 
-    RefPtr<TextExtractionFilterPromise> filter(const String& text, const std::optional<FrameIdentifier>& frameIdentifier, const std::optional<NodeIdentifier>& identifier)
+    RefPtr<TextExtractionFilterPromise> filter(const String& text, const std::optional<FrameIdentifier>& frameIdentifier, const std::optional<NodeIdentifier>& identifier, TextExtraction::TextVisibility visibility)
     {
         if (m_options.filterCallbacks.isEmpty())
             return nullptr;
@@ -753,16 +968,21 @@ public:
         TextExtractionFilterPromise::Producer producer;
         Ref promise = producer.promise();
 
-        filterRecursive(text, frameIdentifier, identifier, 0, [producer = WTF::move(producer)](auto&& result) mutable {
+        filterRecursive(text, frameIdentifier, identifier, visibility, 0, [producer = WTF::move(producer)](auto&& result) mutable {
             producer.settle(WTF::move(result));
         });
 
         return promise;
     }
 
-    void applyReplacements(String& text)
+    String redactedText(const String& text) const
     {
-        text = WebKit::applyReplacements(text, m_options.replacementStrings);
+        return WebKit::applyReplacements(text, m_options.replacementStrings);
+    }
+
+    void applyReplacements(String& text) const
+    {
+        text = redactedText(text);
     }
 
     void truncateTextByWordLimitIfNeeded(String& text, const Vector<CharacterRange>& linkCharacterRanges = { }, HasAdjacentLinkAfter hasAdjacentLinkAfter = HasAdjacentLinkAfter::No)
@@ -787,7 +1007,7 @@ public:
             ASSERT_NOT_REACHED();
             return;
         }
-        m_lines[lineIndex].first = makeString(m_lines[lineIndex].first, text);
+        m_lines[lineIndex].textForClient = makeString(m_lines[lineIndex].textForClient, text);
     }
 
     void pushURLString(String&& urlString)
@@ -795,7 +1015,7 @@ public:
         m_urlStringStack.append(WTF::move(urlString));
     }
 
-    std::optional<String> NODELETE currentURLString() const
+    NODELETE std::optional<String> currentURLString() const
     {
         if (m_urlStringStack.isEmpty())
             return std::nullopt;
@@ -813,9 +1033,9 @@ public:
         m_urlStringStack.removeLast();
     }
 
-    void NODELETE pushSuperscript() { m_superscriptLevel++; }
-    bool NODELETE superscriptLevel() const { return m_superscriptLevel; }
-    void NODELETE popSuperscript()
+    NODELETE void pushSuperscript() { m_superscriptLevel++; }
+    NODELETE bool superscriptLevel() const { return m_superscriptLevel; }
+    NODELETE void popSuperscript()
     {
         if (!m_superscriptLevel) {
             ASSERT_NOT_REACHED();
@@ -824,9 +1044,9 @@ public:
         m_superscriptLevel--;
     }
 
-    void NODELETE pushStrikethrough() { m_strikethroughLevel++; }
-    bool NODELETE isInsideStrikethrough() const { return m_strikethroughLevel > 0; }
-    void NODELETE popStrikethrough()
+    NODELETE void pushStrikethrough() { m_strikethroughLevel++; }
+    NODELETE bool isInsideStrikethrough() const { return m_strikethroughLevel > 0; }
+    NODELETE void popStrikethrough()
     {
         if (!m_strikethroughLevel) {
             ASSERT_NOT_REACHED();
@@ -884,20 +1104,20 @@ public:
     }
 
 private:
-    void filterRecursive(const String& originalText, const std::optional<FrameIdentifier>& frameIdentifier, const std::optional<NodeIdentifier>& identifier, size_t index, CompletionHandler<void(String&&)>&& completion)
+    void filterRecursive(const String& originalText, const std::optional<FrameIdentifier>& frameIdentifier, const std::optional<NodeIdentifier>& identifier, TextExtraction::TextVisibility visibility, size_t index, CompletionHandler<void(String&&)>&& completion)
     {
         if (index >= m_options.filterCallbacks.size())
             return completion(String { originalText });
 
-        Ref promise = m_options.filterCallbacks[index](originalText, std::optional { frameIdentifier }, std::optional { identifier });
-        promise->whenSettled(RunLoop::mainSingleton(), [originalText, completion = WTF::move(completion), protectedThis = Ref { *this }, frameIdentifier, identifier, index](auto&& result) mutable {
+        Ref promise = borrow(m_options.filterCallbacks)[index](originalText, std::optional { frameIdentifier }, std::optional { identifier }, visibility);
+        promise->whenSettled(RunLoop::mainSingleton(), [originalText, completion = WTF::move(completion), protectedThis = Ref { *this }, frameIdentifier, identifier, visibility, index](auto&& result) mutable {
             if (originalText != result)
                 protectedThis->m_filteredOutAnyText = true;
 
             if (!result)
                 return completion({ });
 
-            protectedThis->filterRecursive(WTF::move(*result), frameIdentifier, identifier, index + 1, WTF::move(completion));
+            protectedThis->filterRecursive(WTF::move(*result), frameIdentifier, identifier, visibility, index + 1, WTF::move(completion));
         });
     }
 
@@ -947,8 +1167,8 @@ private:
 
         if (useJSONOutput()) {
             Ref itemsArray = JSON::Array::create();
-            for (auto& itemTitle : m_options.nativeMenuItems)
-                itemsArray->pushString(itemTitle);
+            for (auto& itemTitle : borrow(m_options.nativeMenuItems))
+                itemsArray->pushString(redactedText(itemTitle).impl());
 
             Ref menuObject = JSON::Object::create();
             menuObject->setString("type"_s, "nativePopupMenu"_s);
@@ -959,8 +1179,8 @@ private:
             return;
         }
 
-        auto escapedQuotedItemTitles = m_options.nativeMenuItems.map([](auto& itemTitle) {
-            return makeString('\'', escapeString(itemTitle), '\'');
+        auto escapedQuotedItemTitles = m_options.nativeMenuItems.map([&](auto& itemTitle) {
+            return makeString('\'', escapeString(redactedText(itemTitle)), '\'');
         });
         auto itemsDescription = makeString("items=["_s, commaSeparatedString(escapedQuotedItemTitles), ']');
         addResult({ advanceToNextLine(), 0 }, { "nativePopupMenu"_s, WTF::move(itemsDescription) });
@@ -974,18 +1194,21 @@ private:
         protect(rootJSONObject())->setInteger("version"_s, version());
     }
 
-    uint32_t NODELETE version() const
+    NODELETE uint32_t version() const
     {
         return m_options.version.value_or(currentTextExtractionOutputVersion);
     }
 
     const TextExtractionOptions m_options;
-    Vector<std::pair<String, TextExtractionLine>> m_lines;
+    Vector<TextExtractionAggregatedLine> m_lines;
     Vector<TextExtractionLineContent> m_lineContents;
     Vector<String, 1> m_urlStringStack;
     unsigned m_superscriptLevel { 0 };
     unsigned m_strikethroughLevel { 0 };
     unsigned m_nextLineIndex { 0 };
+    unsigned m_nextTableIndex { 0 };
+    Vector<std::optional<TableLinePosition>> m_tableLinePositions;
+    Vector<TableLinePosition> m_tableLinePositionStack;
     CompletionHandler<void(TextExtractionResult&&)> m_completion;
     TextExtractionVersionBehaviors m_versionBehaviors;
     bool m_filteredOutAnyText { false };
@@ -995,6 +1218,21 @@ private:
 };
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(TextExtractionAggregator);
+
+static String redactedAndEscaped(const TextExtractionAggregator& aggregator, const String& value)
+{
+    return escapeAttributeValue(aggregator.redactedText(value));
+}
+
+static String redactedAndEscapedForHTML(const TextExtractionAggregator& aggregator, const String& value)
+{
+    return escapeStringForHTML(trimAndSimplifyWhitespace(aggregator.redactedText(value)));
+}
+
+static String redactedAndEscapedForMarkdown(const TextExtractionAggregator& aggregator, const String& value)
+{
+    return escapeStringForMarkdown(trimAndSimplifyWhitespace(aggregator.redactedText(value)));
+}
 
 static Vector<String> eventListenerTypesToStringArray(OptionSet<TextExtraction::EventListenerCategory> eventListeners)
 {
@@ -1039,6 +1277,12 @@ static String containerTypeString(TextExtraction::ContainerType containerType)
         return "superscript"_s;
     case TextExtraction::ContainerType::Strikethrough:
         return "strikethrough"_s;
+    case TextExtraction::ContainerType::Table:
+        return "table"_s;
+    case TextExtraction::ContainerType::TableCaption:
+        return "caption"_s;
+    case TextExtraction::ContainerType::TableRow:
+        return "row"_s;
     case TextExtraction::ContainerType::Generic:
         return { };
     }
@@ -1066,7 +1310,9 @@ static String jsonTypeStringForItem(const TextExtraction::Item& item, const Text
         },
         [](const TextExtraction::FormData&) -> String { return "form"_s; },
         [](const TextExtraction::LinkItemData&) -> String { return "link"_s; },
-        [](const TextExtraction::IFrameData&) -> String { return "iframe"_s; }
+        [](const TextExtraction::IFrameData&) -> String { return "iframe"_s; },
+        [](const TextExtraction::MediaItemData& mediaData) -> String { return mediaData.type == TextExtraction::MediaType::Video ? "video"_s : "audio"_s; },
+        [](const TextExtraction::TableCellData&) -> String { return "cell"_s; }
     );
 }
 
@@ -1116,16 +1362,13 @@ static Ref<JSON::Array> eventListenerTypesToJSONArray(OptionSet<TextExtraction::
     return result;
 }
 
-static std::pair<Vector<String>, String> recognizedClassesAndIdForItem(const TextExtraction::Item& item)
+static bool itemLacksLabelingAttributes(const TextExtraction::Item& item)
 {
-    if (item.classNames.isEmpty() && item.idAttribute.isEmpty())
-        return { };
-
     if (!item.title.isEmpty())
-        return { };
+        return false;
 
     if (!item.ariaAttributes.isEmpty() || !item.clientAttributes.isEmpty())
-        return { };
+        return false;
 
     bool hasLabelingData = WTF::switchOn(item.data,
         [](const TextExtraction::TextFormControlData& data) {
@@ -1157,17 +1400,28 @@ static std::pair<Vector<String>, String> recognizedClassesAndIdForItem(const Tex
             return false;
         });
     if (hasLabelingData)
-        return { };
+        return false;
 
     if (item.children.size() > 1)
-        return { };
+        return false;
 
     if (item.children.size() == 1) {
         if (auto* textData = std::get_if<TextExtraction::TextItemData>(&item.children[0].data)) {
             if (textData->content.trim(isASCIIWhitespace).length() > 2)
-                return { };
+                return false;
         }
     }
+
+    return true;
+}
+
+static std::pair<Vector<String>, String> recognizedClassesAndIdForItem(const TextExtraction::Item& item)
+{
+    if (item.classNames.isEmpty() && item.idAttribute.isEmpty())
+        return { };
+
+    if (!itemLacksLabelingAttributes(item))
+        return { };
 
 #if PLATFORM(COCOA)
     auto& tokenizer = TextExtractionTokenizer::singleton();
@@ -1179,7 +1433,7 @@ static std::pair<Vector<String>, String> recognizedClassesAndIdForItem(const Tex
     Vector<String> classes;
     if (idValue.isEmpty()) {
         classes.reserveInitialCapacity(item.classNames.size());
-        for (auto& className : item.classNames) {
+        for (auto& className : borrow(item.classNames)) {
             if (tokenizer.isMostlyRecognized(className))
                 classes.append(className);
         }
@@ -1191,13 +1445,50 @@ static std::pair<Vector<String>, String> recognizedClassesAndIdForItem(const Tex
 #endif
 }
 
+static bool isUninformativeImage(const TextExtraction::Item&, const TextExtraction::Item& parent, const TextExtraction::Item* previousSibling, const TextExtractionAggregator&);
+static const TextExtraction::Item* firstChildToEmit(const TextExtraction::Item&, const TextExtractionAggregator&);
+
+static std::optional<std::pair<String, String>> recognizedDataAttributeForItem(const TextExtraction::Item& item, const TextExtractionAggregator& aggregator)
+{
+    if (item.dataAttributeCandidates.isEmpty())
+        return std::nullopt;
+
+    if (item.dataAs<TextExtraction::ContainerType>() != TextExtraction::ContainerType::Button || !item.accessibilityRole.isEmpty())
+        return std::nullopt;
+
+    if (!itemLacksLabelingAttributes(item))
+        return std::nullopt;
+
+    if (item.children.size() > 1 || (item.children.size() == 1 && !isUninformativeImage(borrow(item.children)[0], item, nullptr, aggregator)))
+        return std::nullopt;
+
+#if PLATFORM(COCOA)
+    auto& tokenizer = TextExtractionTokenizer::singleton();
+
+    std::optional<std::pair<String, String>> bestCandidate;
+    double bestFraction = 0.5;
+    for (auto& candidate : borrow(item.dataAttributeCandidates)) {
+        auto fraction = tokenizer.recognizedFraction(candidate.second);
+        if (!fraction || *fraction <= bestFraction)
+            continue;
+
+        bestFraction = *fraction;
+        bestCandidate = candidate;
+    }
+
+    return bestCandidate;
+#else
+    return std::nullopt;
+#endif
+}
+
 static void setCommonJSONProperties(JSON::Object& jsonObject, const TextExtraction::Item& item, const TextExtractionAggregator& aggregator)
 {
     if (!item.nodeName.isEmpty() && !item.hasData<TextExtraction::TextItemData>())
-        jsonObject.setString("nodeName"_s, item.nodeName.convertToASCIILowercase());
+        jsonObject.setString("nodeName"_s, item.nodeName.convertToASCIILowercase().releaseImpl());
 
     if (item.nodeIdentifier)
-        jsonObject.setString("uid"_s, aggregator.stringForIdentifiers(item.frameIdentifier, *item.nodeIdentifier));
+        jsonObject.setString("uid"_s, aggregator.stringForIdentifiers(item.frameIdentifier, *item.nodeIdentifier).impl());
 
     if (aggregator.includeRects()) {
         Ref rect = JSON::Object::create();
@@ -1209,29 +1500,32 @@ static void setCommonJSONProperties(JSON::Object& jsonObject, const TextExtracti
     }
 
     if (!item.accessibilityRole.isEmpty())
-        jsonObject.setString("role"_s, item.accessibilityRole);
+        jsonObject.setString("role"_s, item.accessibilityRole.impl());
 
     if (!item.title.isEmpty())
-        jsonObject.setString("title"_s, item.title);
+        jsonObject.setString("title"_s, aggregator.redactedText(item.title).impl());
+
+    if (item.isDisabled)
+        jsonObject.setBoolean("disabled"_s, true);
 
     if (!item.eventListeners.isEmpty())
         jsonObject.setArray("events"_s, eventListenerTypesToJSONArray(item.eventListeners));
 
     if (!item.ariaAttributes.isEmpty()) {
-        for (auto& [key, value] : item.ariaAttributes)
-            jsonObject.setString(key, value);
+        for (auto& [key, value] : borrow(item.ariaAttributes))
+            jsonObject.setString(key.impl(), aggregator.redactedText(value).impl());
     }
 
     if (!item.clientAttributes.isEmpty()) {
-        for (auto& [key, value] : item.clientAttributes)
-            jsonObject.setString(key, value);
+        for (auto& [key, value] : borrow(item.clientAttributes))
+            jsonObject.setString(key.impl(), value.impl());
     }
 
     auto [classes, idValue] = recognizedClassesAndIdForItem(item);
     if (!classes.isEmpty())
-        jsonObject.setString("class"_s, makeStringByJoining(classes, " "_s));
+        jsonObject.setString("class"_s, makeStringByJoining(borrow(classes)->span(), " "_s).impl());
     if (!idValue.isEmpty())
-        jsonObject.setString("id"_s, idValue);
+        jsonObject.setString("id"_s, idValue.impl());
 }
 
 static void addJSONTextContent(Ref<JSON::Object>&& jsonObject, const TextExtraction::TextItemData& textData, const std::optional<FrameIdentifier>& frameIdentifier, const std::optional<NodeIdentifier>& identifier, TextExtractionAggregator& aggregator)
@@ -1247,7 +1541,7 @@ static void addJSONTextContent(Ref<JSON::Object>&& jsonObject, const TextExtract
         if (content.isEmpty())
             return;
 
-        jsonObject->setString("content"_s, content);
+        jsonObject->setString("content"_s, content.impl());
 
         if (selectedRange && selectedRange->length > 0) {
             Ref selected = JSON::Object::create();
@@ -1258,7 +1552,7 @@ static void addJSONTextContent(Ref<JSON::Object>&& jsonObject, const TextExtract
     };
 
     auto originalContent = textData.content;
-    RefPtr filterPromise = aggregator.filter(originalContent, frameIdentifier, identifier);
+    RefPtr filterPromise = aggregator.filter(originalContent, frameIdentifier, identifier, textData.visibility);
     if (!filterPromise)
         return completion(WTF::move(originalContent));
 
@@ -1275,7 +1569,7 @@ static void populateJSONForItem(JSON::Object&, const TextExtraction::Item&, std:
 static Vector<String> selectedOptionDisplayValues(const TextExtraction::SelectData& selectData)
 {
     Vector<String> displays;
-    for (auto& option : selectData.options) {
+    for (auto& option : borrow(selectData.options)) {
         if (!option.isSelected)
             continue;
         auto& display = !option.value.isEmpty() ? option.value : option.label;
@@ -1295,7 +1589,7 @@ static Ref<JSON::Object> createJSONForChildItem(const TextExtraction::Item& item
 
 static void populateJSONForItem(JSON::Object& jsonObject, const TextExtraction::Item& item, std::optional<NodeIdentifier>&& enclosingNode, TextExtractionAggregator& aggregator)
 {
-    jsonObject.setString("type"_s, jsonTypeStringForItem(item, aggregator));
+    jsonObject.setString("type"_s, jsonTypeStringForItem(item, aggregator).impl());
 
     setCommonJSONProperties(jsonObject, item, aggregator);
 
@@ -1320,17 +1614,17 @@ static void populateJSONForItem(JSON::Object& jsonObject, const TextExtraction::
         },
         [&](const TextExtraction::ImageItemData& imageData) {
             if (!imageData.completedSource.isEmpty() && aggregator.includeURLs())
-                jsonObject.setString("src"_s, aggregator.stringForURL(imageData));
+                jsonObject.setString("src"_s, aggregator.stringForURL(imageData).impl());
             if (!imageData.altText.isEmpty())
-                jsonObject.setString("alt"_s, imageData.altText);
+                jsonObject.setString("alt"_s, aggregator.redactedText(imageData.altText).impl());
         },
         [&](const TextExtraction::SelectData& selectData) {
             Ref optionsArray = JSON::Array::create();
             if (aggregator.includeSelectOptions()) {
-                for (auto& option : selectData.options) {
+                for (auto& option : borrow(selectData.options)) {
                     Ref object = JSON::Object::create();
-                    object->setString("value"_s, option.value);
-                    object->setString("label"_s, option.label);
+                    object->setString("value"_s, aggregator.redactedText(option.value).impl());
+                    object->setString("label"_s, aggregator.redactedText(option.label).impl());
                     object->setBoolean("selected"_s, option.isSelected);
                     optionsArray->pushObject(WTF::move(object));
                 }
@@ -1338,11 +1632,11 @@ static void populateJSONForItem(JSON::Object& jsonObject, const TextExtraction::
             if (optionsArray->length())
                 jsonObject.setArray("options"_s, WTF::move(optionsArray));
             else {
-                auto displays = selectedOptionDisplayValues(selectData);
+                const auto displays = selectedOptionDisplayValues(selectData);
                 if (!displays.isEmpty()) {
                     Ref selectedArray = JSON::Array::create();
                     for (auto& display : displays)
-                        selectedArray->pushString(display);
+                        selectedArray->pushString(aggregator.redactedText(display).impl());
                     jsonObject.setArray("selected"_s, WTF::move(selectedArray));
                 }
             }
@@ -1357,19 +1651,19 @@ static void populateJSONForItem(JSON::Object& jsonObject, const TextExtraction::
         },
         [&](const TextExtraction::TextFormControlData& controlData) {
             if (!controlData.controlType.isEmpty())
-                jsonObject.setString("controlType"_s, controlData.controlType);
+                jsonObject.setString("controlType"_s, controlData.controlType.impl());
             if (!controlData.autocomplete.isEmpty())
-                jsonObject.setString("autocomplete"_s, controlData.autocomplete);
+                jsonObject.setString("autocomplete"_s, controlData.autocomplete.impl());
             if (!controlData.editable.label.isEmpty())
-                jsonObject.setString("label"_s, controlData.editable.label);
+                jsonObject.setString("label"_s, aggregator.redactedText(controlData.editable.label).impl());
             if (!controlData.editable.placeholder.isEmpty())
-                jsonObject.setString("placeholder"_s, controlData.editable.placeholder);
+                jsonObject.setString("placeholder"_s, aggregator.redactedText(controlData.editable.placeholder).impl());
             if (!controlData.pattern.isEmpty())
-                jsonObject.setString("pattern"_s, controlData.pattern);
+                jsonObject.setString("pattern"_s, controlData.pattern.impl());
             if (!controlData.name.isEmpty())
-                jsonObject.setString("name"_s, controlData.name);
+                jsonObject.setString("name"_s, controlData.name.impl());
             if (shouldIncludeFormControlValue(controlData, item))
-                jsonObject.setString("value"_s, controlData.value);
+                jsonObject.setString("value"_s, aggregator.redactedText(controlData.value).impl());
             if (controlData.minLength)
                 jsonObject.setInteger("minLength"_s, *controlData.minLength);
             if (controlData.maxLength)
@@ -1378,8 +1672,6 @@ static void populateJSONForItem(JSON::Object& jsonObject, const TextExtraction::
                 jsonObject.setBoolean("required"_s, true);
             if (controlData.isReadonly)
                 jsonObject.setBoolean("readonly"_s, true);
-            if (controlData.isDisabled)
-                jsonObject.setBoolean("disabled"_s, true);
             if (controlData.isChecked)
                 jsonObject.setBoolean("checked"_s, true);
             if (controlData.editable.isSecure)
@@ -1391,28 +1683,40 @@ static void populateJSONForItem(JSON::Object& jsonObject, const TextExtraction::
         },
         [&](const TextExtraction::FormData& formData) {
             if (!formData.autocomplete.isEmpty())
-                jsonObject.setString("autocomplete"_s, formData.autocomplete);
+                jsonObject.setString("autocomplete"_s, formData.autocomplete.impl());
             if (!formData.name.isEmpty())
-                jsonObject.setString("name"_s, formData.name);
+                jsonObject.setString("name"_s, formData.name.impl());
         },
         [&](const TextExtraction::LinkItemData& linkData) {
             if (!linkData.completedURL.isEmpty() && aggregator.includeURLs())
-                jsonObject.setString("url"_s, aggregator.stringForURL(linkData));
+                jsonObject.setString("url"_s, aggregator.stringForURL(linkData).impl());
             if (!linkData.target.isEmpty())
-                jsonObject.setString("target"_s, linkData.target);
+                jsonObject.setString("target"_s, linkData.target.impl());
         },
         [&](const TextExtraction::IFrameData& iframeData) {
             if (iframeData.isSameOriginAsParent)
                 return;
             if (!iframeData.shortenedOrigin.isEmpty())
-                jsonObject.setString("origin"_s, iframeData.shortenedOrigin);
+                jsonObject.setString("origin"_s, iframeData.shortenedOrigin.impl());
+        },
+        [&](const TextExtraction::MediaItemData& mediaData) {
+            if (mediaData.hasControls)
+                jsonObject.setBoolean("controls"_s, true);
+        },
+        [&](const TextExtraction::TableCellData& cellData) {
+            if (cellData.isHeader)
+                jsonObject.setBoolean("header"_s, true);
+            if (cellData.columnSpan > 1)
+                jsonObject.setInteger("colspan"_s, cellData.columnSpan);
+            if (cellData.rowSpan > 1)
+                jsonObject.setInteger("rowspan"_s, cellData.rowSpan);
         },
         [](auto) { }
     );
 
     if (!item.children.isEmpty()) {
         Ref children = JSON::Array::create();
-        for (auto& child : item.children)
+        for (auto& child : borrow(item.children))
             children->pushObject(createJSONForChildItem(child, std::optional { identifier }, aggregator));
         jsonObject.setArray("children"_s, WTF::move(children));
     }
@@ -1423,6 +1727,102 @@ static String quoteValue(const String& value, bool conditionalQuoting)
     if (!conditionalQuoting || value.contains(' '))
         return makeString('\'', value, '\'');
     return value;
+}
+
+static bool hasInteractiveRole(const TextExtraction::Item& item)
+{
+    static constexpr auto interactiveRoles = WTF::toArray({
+        "button"_s,
+        "link"_s,
+        "checkbox"_s,
+        "radio"_s,
+        "switch"_s,
+        "tab"_s,
+        "menuitem"_s,
+        "menuitemcheckbox"_s,
+        "menuitemradio"_s,
+        "option"_s,
+        "combobox"_s,
+        "slider"_s,
+        "spinbutton"_s,
+        "textbox"_s,
+        "searchbox"_s,
+    });
+
+    return std::ranges::any_of(interactiveRoles, [&](const auto& role) {
+        return equalLettersIgnoringASCIICase(item.accessibilityRole, role);
+    });
+}
+
+static bool roleIsImpliedByItemType(const TextExtraction::Item& item)
+{
+    auto& role = item.accessibilityRole;
+    return WTF::switchOn(item.data,
+        [&](TextExtraction::ContainerType type) {
+            switch (type) {
+            case TextExtraction::ContainerType::List:
+                return equalLettersIgnoringASCIICase(role, "list"_s);
+            case TextExtraction::ContainerType::ListItem:
+                return equalLettersIgnoringASCIICase(role, "listitem"_s);
+            case TextExtraction::ContainerType::Article:
+                return equalLettersIgnoringASCIICase(role, "article"_s);
+            case TextExtraction::ContainerType::Nav:
+                return equalLettersIgnoringASCIICase(role, "navigation"_s);
+            case TextExtraction::ContainerType::Button:
+                return equalLettersIgnoringASCIICase(role, "button"_s);
+            default:
+                return false;
+            }
+        },
+        [&](const TextExtraction::ImageItemData&) {
+            return equalLettersIgnoringASCIICase(role, "img"_s) || equalLettersIgnoringASCIICase(role, "image"_s);
+        },
+        [&](const TextExtraction::LinkItemData&) {
+            return equalLettersIgnoringASCIICase(role, "link"_s);
+        },
+        [&](const TextExtraction::FormData&) {
+            return equalLettersIgnoringASCIICase(role, "form"_s);
+        },
+        [&](const TextExtraction::TextFormControlData&) {
+            return equalLettersIgnoringASCIICase(role, "textbox"_s);
+        },
+        [](const auto&) {
+            return false;
+        });
+}
+
+static bool roleIsEmittedAsItemName(const TextExtraction::Item& item, const TextExtractionAggregator& aggregator)
+{
+    if (!aggregator.useTextTreeOutput() || aggregator.includeTagName())
+        return false;
+
+    if (item.dataAs<TextExtraction::ContainerType>() != TextExtraction::ContainerType::Generic)
+        return false;
+
+    return !item.accessibilityRole.isEmpty() && item.accessibilityRole.containsOnly<isASCIIAlpha>();
+}
+
+static String itemNameForRole(const String& role)
+{
+    if (equalLettersIgnoringASCIICase(role, "img"_s))
+        return "image"_s;
+
+    if (equalLettersIgnoringASCIICase(role, "listitem"_s))
+        return containerTypeString(TextExtraction::ContainerType::ListItem);
+
+    return role.convertToASCIILowercase();
+}
+
+static bool shouldEmitClickableToken(const TextExtraction::Item& item)
+{
+    return item.isVisuallyClickable && !hasInteractiveRole(item);
+}
+
+static bool shouldInlineSingleTextLabel(const TextExtraction::Item& item)
+{
+    return item.hasData<TextExtraction::LinkItemData>()
+        || item.dataAs<TextExtraction::ContainerType>() == TextExtraction::ContainerType::Button
+        || equalLettersIgnoringASCIICase(item.accessibilityRole, "button"_s);
 }
 
 enum class IncludeRectForParentItem : bool { No, Yes };
@@ -1442,27 +1842,62 @@ static String lineWithoutNodeIdentifier(const String& line, const std::optional<
     return makeString(StringView { line }.left(start), StringView { line }.substring(end));
 }
 
-static Vector<String> partsForItem(const TextExtraction::Item& item, const TextExtractionAggregator& aggregator, IncludeRectForParentItem includeRectForParentItem)
+struct TextExtractionParts {
+    Vector<String> textForClient;
+    Vector<String> textForCache;
+};
+
+static bool isTransientAriaAttribute(StringView outputKey)
+{
+    return outputKey == "selected"_s || outputKey == "expanded"_s;
+}
+
+static TextExtractionParts partsForItem(const TextExtraction::Item& item, const TextExtractionAggregator& aggregator, IncludeRectForParentItem includeRectForParentItem, std::optional<NodeIdentifier> nodeIdentifierAdoptedFromOnlyChild = std::nullopt)
 {
     Vector<String> parts;
+    Vector<String> cachedParts;
     bool streamlined = aggregator.useTextTreeOutput();
 
-    if (item.nodeIdentifier)
-        parts.append(makeString("uid="_s, aggregator.stringForIdentifiers(item.frameIdentifier, *item.nodeIdentifier)));
+    if (auto nodeIdentifier = item.nodeIdentifier ?: nodeIdentifierAdoptedFromOnlyChild)
+        parts.append(makeString("uid="_s, aggregator.stringForIdentifiers(item.frameIdentifier, *nodeIdentifier)));
 
-    if ((item.children.isEmpty() || includeRectForParentItem == IncludeRectForParentItem::Yes) && aggregator.includeRects() && !aggregator.useHTMLOutput()) {
-        auto origin = item.rectInRootView.location();
-        auto size = item.rectInRootView.size();
-        parts.append(makeString("["_s,
-            static_cast<int>(origin.x()), ',', static_cast<int>(origin.y()), ";"_s,
-            static_cast<int>(size.width()), u'×', static_cast<int>(size.height()), ']'));
+    if (item.isDisabled) {
+        parts.append("disabled"_s);
+        cachedParts.append("disabled"_s);
     }
 
-    if (!item.accessibilityRole.isEmpty())
-        parts.append(makeString("role="_s, quoteValue(escapeString(item.accessibilityRole), streamlined)));
+    if ((item.children.isEmpty() || includeRectForParentItem == IncludeRectForParentItem::Yes) && aggregator.includeRects() && !aggregator.useHTMLOutput()) {
+        auto rect = makeString("["_s,
+            static_cast<int>(item.rectInRootView.location().x()), ',', static_cast<int>(item.rectInRootView.location().y()), ";"_s,
+            static_cast<int>(item.rectInRootView.size().width()), u'×', static_cast<int>(item.rectInRootView.size().height()), ']');
+        parts.append(rect);
+        cachedParts.append(WTF::move(rect));
+    }
 
-    if (!item.title.isEmpty())
-        parts.append(makeString("title="_s, quoteValue(escapeString(item.title), streamlined)));
+    if (!item.accessibilityRole.isEmpty() && !(streamlined && roleIsImpliedByItemType(item)) && !roleIsEmittedAsItemName(item, aggregator)) {
+        auto role = makeString("role="_s, quoteValue(escapeAttributeValue(item.accessibilityRole), streamlined));
+        parts.append(role);
+        cachedParts.append(WTF::move(role));
+    }
+
+    StringView firstChildText;
+    if (streamlined) {
+        if (auto* firstChild = firstChildToEmit(item, aggregator)) {
+            if (auto* textData = std::get_if<TextExtraction::TextItemData>(&firstChild->data))
+                firstChildText = StringView { textData->content }.trim(isASCIIWhitespace);
+        }
+    }
+
+    auto isRedundantWithFirstChildText = [&](const String& value) {
+        return !firstChildText.isEmpty() && firstChildText.contains(value);
+    };
+
+    bool titleIsRedundant = streamlined && (equalIgnoringASCIICase(item.title, item.ariaAttributes.get("aria-label"_s)) || isRedundantWithFirstChildText(item.title));
+    if (!item.title.isEmpty() && !titleIsRedundant) {
+        auto title = makeString("title="_s, quoteValue(redactedAndEscaped(aggregator, item.title), streamlined));
+        parts.append(title);
+        cachedParts.append(WTF::move(title));
+    }
 
     if (!streamlined) {
         auto listeners = eventListenerTypesToStringArray(item.eventListeners);
@@ -1474,12 +1909,6 @@ static Vector<String> partsForItem(const TextExtraction::Item& item, const TextE
         }
     }
 
-    StringView firstChildText;
-    if (streamlined && !item.children.isEmpty()) {
-        if (auto* textData = std::get_if<TextExtraction::TextItemData>(&item.children[0].data))
-            firstChildText = textData->content;
-    }
-
     for (auto& key : sortedKeys(item.ariaAttributes)) {
         auto value = item.ariaAttributes.get(key);
         auto outputKey = streamlined && key.startsWith("aria-"_s) ? key.substring(5) : key;
@@ -1487,33 +1916,55 @@ static Vector<String> partsForItem(const TextExtraction::Item& item, const TextE
         if (streamlined && value == "false"_s)
             continue;
 
-        if (streamlined && outputKey == "label"_s) {
-            auto trimmed = firstChildText.trim(isASCIIWhitespace);
-            if (!trimmed.isEmpty() && trimmed.contains(value))
-                continue;
+        if (outputKey == "disabled"_s && value == "true"_s) {
+            parts.append("disabled"_s);
+            cachedParts.append("disabled"_s);
+            continue;
         }
 
-        parts.append(makeString(outputKey, '=', quoteValue(escapeString(value), streamlined)));
+        if (streamlined && outputKey == "label"_s && isRedundantWithFirstChildText(value))
+            continue;
+
+        auto token = streamlined && value == "true"_s ? outputKey : makeString(outputKey, '=', quoteValue(redactedAndEscaped(aggregator, value), streamlined));
+        parts.append(token);
+        if (!streamlined || !isTransientAriaAttribute(outputKey))
+            cachedParts.append(WTF::move(token));
     }
 
-    for (auto& key : sortedKeys(item.clientAttributes))
-        parts.append(makeString(key, '=', quoteValue(item.clientAttributes.get(key), streamlined)));
+    for (auto& key : sortedKeys(item.clientAttributes)) {
+        auto token = makeString(key, '=', quoteValue(item.clientAttributes.get(key), streamlined));
+        parts.append(token);
+        cachedParts.append(WTF::move(token));
+    }
 
     if (aggregator.useTextTreeOutput() || aggregator.useHTMLOutput()) {
         auto [classes, idValue] = recognizedClassesAndIdForItem(item);
-        if (!classes.isEmpty())
-            parts.append(makeString("class="_s, quoteValue(makeStringByJoining(classes, " "_s), streamlined)));
-        if (!idValue.isEmpty())
-            parts.append(makeString("id="_s, quoteValue(idValue, streamlined)));
+        if (!classes.isEmpty()) {
+            auto escapedClasses = classes.map(escapeString);
+            auto token = makeString("class="_s, quoteValue(makeStringByJoining(borrow(escapedClasses)->span(), " "_s), streamlined));
+            parts.append(token);
+            cachedParts.append(WTF::move(token));
+        }
+        if (!idValue.isEmpty()) {
+            auto token = makeString("id="_s, quoteValue(escapeAttributeValue(idValue), streamlined));
+            parts.append(token);
+            cachedParts.append(WTF::move(token));
+        }
+        if (auto dataAttribute = recognizedDataAttributeForItem(item, aggregator)) {
+            auto token = makeString(dataAttribute->first, '=', quoteValue(redactedAndEscaped(aggregator, dataAttribute->second), streamlined));
+            parts.append(token);
+            cachedParts.append(WTF::move(token));
+        }
     }
 
-    return parts;
+    return { WTF::move(parts), WTF::move(cachedParts) };
 }
 
 enum class HasLineThroughStyle : bool { No, Yes };
 
-static void addPartsForText(const TextExtraction::TextItemData& textItem, Vector<String>&& itemParts, const std::optional<FrameIdentifier>& frameIdentifier, const std::optional<NodeIdentifier>& enclosingNode, const TextExtractionLine& line, Ref<TextExtractionAggregator>&& aggregator, HasLineThroughStyle hasLineThrough = HasLineThroughStyle::No, const String& closingTag = { }, HasAdjacentLinkAfter hasAdjacentLinkAfter = HasAdjacentLinkAfter::No)
+static void addPartsForText(const TextExtraction::TextItemData& textItem, TextExtractionParts&& itemParts, const std::optional<FrameIdentifier>& frameIdentifier, const std::optional<NodeIdentifier>& enclosingNode, const TextExtractionLine& line, Ref<TextExtractionAggregator>&& aggregatorMoveIn, HasLineThroughStyle hasLineThrough = HasLineThroughStyle::No, const String& closingTag = { }, HasAdjacentLinkAfter hasAdjacentLinkAfter = HasAdjacentLinkAfter::No)
 {
+    Ref aggregator = WTF::move(aggregatorMoveIn);
     auto completion = [
         itemParts = WTF::move(itemParts),
         selectedRange = textItem.selectedRange,
@@ -1526,6 +1977,7 @@ static void addPartsForText(const TextExtraction::TextItemData& textItem, Vector
         hasAdjacentLinkAfter
     ](String&& filteredText) mutable {
         Vector<String> textParts;
+        Vector<String> cachedTextParts;
         auto currentLine = line;
         bool includeSelectionAsAttribute = !aggregator->useHTMLOutput() && !aggregator->useMarkdownOutput();
         if (!filteredText.isEmpty()) {
@@ -1572,8 +2024,12 @@ static void addPartsForText(const TextExtraction::TextItemData& textItem, Vector
                     if (isStrikethrough)
                         escapedText = makeString("~~"_s, WTF::move(escapedText), "~~"_s);
                     textParts.append(WTF::move(escapedText));
-                } else
-                    textParts.append(makeString('\'', escapeString(trimmedContent), '\''));
+                } else {
+                    auto quoted = makeString('\'', escapeString(trimmedContent), '\'');
+                    if (!currentLine.cachedChildTextIsRedundant)
+                        cachedTextParts.append(quoted);
+                    textParts.append(WTF::move(quoted));
+                }
 
                 if (includeSelectionAsAttribute && selectedRange && selectedRange->length > 0) {
                     if (!trimmedContent.isEmpty()) {
@@ -1591,11 +2047,12 @@ static void addPartsForText(const TextExtraction::TextItemData& textItem, Vector
         } else if (includeSelectionAsAttribute && selectedRange)
             textParts.append("selected=[0,0]"_s);
 
-        textParts.appendVector(WTF::move(itemParts));
-        aggregator->addResult(currentLine, WTF::move(textParts));
+        textParts.appendVector(WTF::move(itemParts.textForClient));
+        cachedTextParts.appendVector(WTF::move(itemParts.textForCache));
+        aggregator->addResult(currentLine, WTF::move(textParts), WTF::move(cachedTextParts));
     };
 
-    RefPtr filterPromise = aggregator->filter(textItem.content, frameIdentifier, enclosingNode);
+    RefPtr filterPromise = aggregator->filter(textItem.content, frameIdentifier, enclosingNode, textItem.visibility);
     if (!filterPromise) {
         completion(String { textItem.content });
         return;
@@ -1609,12 +2066,27 @@ static void addPartsForText(const TextExtraction::TextItemData& textItem, Vector
     });
 }
 
-static void addPartsForItem(const TextExtraction::Item& item, std::optional<NodeIdentifier>&& enclosingNode, TextExtractionLine line, TextExtractionAggregator& aggregator, IncludeRectForParentItem includeRectForParentItem, HasAdjacentLinkAfter hasAdjacentLinkAfter = HasAdjacentLinkAfter::No)
+static void addPartsForItem(const TextExtraction::Item& item, std::optional<NodeIdentifier>&& enclosingNode, TextExtractionLine line, TextExtractionAggregator& aggregator, IncludeRectForParentItem includeRectForParentItem, HasAdjacentLinkAfter hasAdjacentLinkAfter = HasAdjacentLinkAfter::No, std::optional<NodeIdentifier> nodeIdentifierAdoptedFromOnlyChild = std::nullopt)
 {
     Vector<String> parts;
+    Vector<String> cachedParts;
     bool streamlined = aggregator.useTextTreeOutput();
-    if (item.nodeIdentifier)
-        line.nodeIdentifier = aggregator.stringForIdentifiers(item.frameIdentifier, *item.nodeIdentifier);
+    if (auto nodeIdentifier = item.nodeIdentifier ?: nodeIdentifierAdoptedFromOnlyChild)
+        line.nodeIdentifier = aggregator.stringForIdentifiers(item.frameIdentifier, *nodeIdentifier);
+
+    auto appendBoth = [&](String&& token) {
+        cachedParts.append(token);
+        parts.append(WTF::move(token));
+    };
+    auto appendClientOnly = [&](String&& token) {
+        parts.append(WTF::move(token));
+    };
+    auto appendItemParts = [&] {
+        auto itemParts = partsForItem(item, aggregator, includeRectForParentItem, nodeIdentifierAdoptedFromOnlyChild);
+        parts.appendVector(WTF::move(itemParts.textForClient));
+        cachedParts.appendVector(WTF::move(itemParts.textForCache));
+    };
+
     WTF::switchOn(item.data,
         [&](const TextExtraction::ContainerType& containerType) {
             auto containerString = containerTypeString(containerType);
@@ -1625,11 +2097,11 @@ static void addPartsForItem(const TextExtraction::Item& item, std::optional<Node
                     tagName = item.nodeName.convertToASCIILowercase();
 
                 if (!tagName.isEmpty()) {
-                    auto attributes = partsForItem(item, aggregator, includeRectForParentItem);
+                    auto attributes = partsForItem(item, aggregator, includeRectForParentItem).textForClient;
                     if (attributes.isEmpty())
                         parts.append(makeString('<', tagName, '>'));
                     else
-                        parts.append(makeString('<', tagName, ' ', makeStringByJoining(attributes, " "_s), '>'));
+                        parts.append(makeString('<', tagName, ' ', makeStringByJoining(borrow(attributes)->span(), " "_s), '>'));
                 }
             } else if (aggregator.useMarkdownOutput()) {
                 if (containerType == TextExtraction::ContainerType::BlockQuote)
@@ -1641,16 +2113,41 @@ static void addPartsForItem(const TextExtraction::Item& item, std::optional<Node
             } else {
                 bool isGenericContainer = containerString.isEmpty();
                 if (!containerString.isEmpty())
-                    parts.append(WTF::move(containerString));
+                    appendBoth(WTF::move(containerString));
                 else if (aggregator.includeTagName() && !item.nodeName.isEmpty())
-                    parts.append(item.nodeName.convertToASCIILowercase());
+                    appendBoth(item.nodeName.convertToASCIILowercase());
+                else if (roleIsEmittedAsItemName(item, aggregator))
+                    appendBoth(itemNameForRole(item.accessibilityRole));
 
-                parts.appendVector(partsForItem(item, aggregator, includeRectForParentItem));
+                appendItemParts();
 
-                if (isGenericContainer && item.isVisuallyClickable)
-                    parts.append("clickable"_s);
+                if (isGenericContainer && shouldEmitClickableToken(item))
+                    appendBoth("clickable"_s);
             }
-            aggregator.addResult(line, WTF::move(parts));
+            aggregator.addResult(line, WTF::move(parts), WTF::move(cachedParts));
+        },
+        [&](const TextExtraction::TableCellData& cellData) {
+            if (aggregator.useHTMLOutput()) {
+                auto attributes = partsForItem(item, aggregator, includeRectForParentItem).textForClient;
+                if (cellData.columnSpan > 1)
+                    attributes.append(makeString("colspan='"_s, cellData.columnSpan, '\''));
+                if (cellData.rowSpan > 1)
+                    attributes.append(makeString("rowspan='"_s, cellData.rowSpan, '\''));
+                auto tagName = item.nodeName.convertToASCIILowercase();
+                auto closingTagForEmptyCell = item.children.isEmpty() ? makeString("</"_s, tagName, '>') : emptyString();
+                if (attributes.isEmpty())
+                    parts.append(makeString('<', tagName, '>', closingTagForEmptyCell));
+                else
+                    parts.append(makeString('<', tagName, ' ', makeStringByJoining(borrow(attributes)->span(), " "_s), '>', closingTagForEmptyCell));
+            } else if (!aggregator.useMarkdownOutput()) {
+                appendBoth(cellData.isHeader ? "header"_s : "cell"_s);
+                if (cellData.columnSpan > 1)
+                    appendBoth(makeString("colspan="_s, cellData.columnSpan));
+                if (cellData.rowSpan > 1)
+                    appendBoth(makeString("rowspan="_s, cellData.rowSpan));
+                appendItemParts();
+            }
+            aggregator.addResult(line, WTF::move(parts), WTF::move(cachedParts));
         },
         [&](const TextExtraction::TextItemData& textData) {
             auto hasLineThrough = item.hasLineThrough ? HasLineThroughStyle::Yes : HasLineThroughStyle::No;
@@ -1658,7 +2155,7 @@ static void addPartsForItem(const TextExtraction::Item& item, std::optional<Node
         },
         [&](const TextExtraction::ContentEditableData& editableData) {
             if (aggregator.useHTMLOutput()) {
-                auto attributes = partsForItem(item, aggregator, includeRectForParentItem);
+                auto attributes = partsForItem(item, aggregator, includeRectForParentItem).textForClient;
                 if (editableData.isPlainTextOnly)
                     attributes.append("contenteditable='plaintext-only'"_s);
                 else
@@ -1666,49 +2163,49 @@ static void addPartsForItem(const TextExtraction::Item& item, std::optional<Node
                 if (attributes.isEmpty())
                     parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), '>'));
                 else
-                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(attributes, " "_s), '>'));
+                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(borrow(attributes)->span(), " "_s), '>'));
             } else if (!aggregator.useMarkdownOutput()) {
-                parts.append("contentEditable"_s);
-                parts.appendVector(partsForItem(item, aggregator, includeRectForParentItem));
+                appendBoth("contentEditable"_s);
+                appendItemParts();
 
                 if (editableData.isFocused)
-                    parts.append("focused"_s);
+                    appendClientOnly("focused"_s);
 
                 if (editableData.isPlainTextOnly)
-                    parts.append("plaintext"_s);
+                    appendBoth("plaintext"_s);
             }
 
-            aggregator.addResult(line, WTF::move(parts));
+            aggregator.addResult(line, WTF::move(parts), WTF::move(cachedParts));
         },
         [&](const TextExtraction::FormData& formData) {
             if (aggregator.useHTMLOutput()) {
-                auto attributes = partsForItem(item, aggregator, includeRectForParentItem);
+                auto attributes = partsForItem(item, aggregator, includeRectForParentItem).textForClient;
                 if (!formData.autocomplete.isEmpty())
                     attributes.append(makeString("autocomplete='"_s, formData.autocomplete, '\''));
 
                 if (!formData.name.isEmpty())
-                    attributes.append(makeString("name='"_s, escapeString(formData.name), '\''));
+                    attributes.append(makeString("name='"_s, escapeAttributeValue(formData.name), '\''));
 
                 if (attributes.isEmpty())
                     parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), '>'));
                 else
-                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(attributes, " "_s), '>'));
+                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(borrow(attributes)->span(), " "_s), '>'));
             } else if (!aggregator.useMarkdownOutput()) {
-                parts.append("form"_s);
-                parts.appendVector(partsForItem(item, aggregator, includeRectForParentItem));
+                appendBoth("form"_s);
+                appendItemParts();
                 if (!formData.autocomplete.isEmpty())
-                    parts.append(makeString("autocomplete="_s, quoteValue(formData.autocomplete, streamlined)));
+                    appendBoth(makeString("autocomplete="_s, quoteValue(formData.autocomplete, streamlined)));
 
                 if (!formData.name.isEmpty())
-                    parts.append(makeString("name="_s, quoteValue(escapeString(formData.name), streamlined)));
+                    appendBoth(makeString("name="_s, quoteValue(escapeAttributeValue(formData.name), streamlined)));
             }
-            aggregator.addResult(line, WTF::move(parts));
+            aggregator.addResult(line, WTF::move(parts), WTF::move(cachedParts));
         },
         [&](const TextExtraction::TextFormControlData& controlData) {
             auto tagName = aggregator.useTagNameForTextFormControls() ? item.nodeName.convertToASCIILowercase() : String { "textFormControl"_s };
 
             if (aggregator.useHTMLOutput()) {
-                auto attributes = partsForItem(item, aggregator, includeRectForParentItem);
+                auto attributes = partsForItem(item, aggregator, includeRectForParentItem).textForClient;
 
                 if (!controlData.controlType.isEmpty() && !equalIgnoringASCIICase(controlData.controlType, item.nodeName))
                     attributes.insert(0, makeString("type='"_s, controlData.controlType, '\''));
@@ -1717,19 +2214,19 @@ static void addPartsForItem(const TextExtraction::Item& item, std::optional<Node
                     attributes.append(makeString("autocomplete='"_s, controlData.autocomplete, '\''));
 
                 if (!controlData.editable.label.isEmpty())
-                    attributes.append(makeString("label='"_s, escapeString(controlData.editable.label), '\''));
+                    attributes.append(makeString("label='"_s, redactedAndEscaped(aggregator, controlData.editable.label), '\''));
 
                 if (!controlData.editable.placeholder.isEmpty())
-                    attributes.append(makeString("placeholder='"_s, escapeString(controlData.editable.placeholder), '\''));
+                    attributes.append(makeString("placeholder='"_s, redactedAndEscaped(aggregator, controlData.editable.placeholder), '\''));
 
                 if (!controlData.pattern.isEmpty())
                     attributes.append(makeString("pattern='"_s, escapeString(controlData.pattern), '\''));
 
                 if (!controlData.name.isEmpty())
-                    attributes.append(makeString("name='"_s, escapeString(controlData.name), '\''));
+                    attributes.append(makeString("name='"_s, escapeAttributeValue(controlData.name), '\''));
 
                 if (shouldIncludeFormControlValue(controlData, item))
-                    attributes.append(makeString("value='"_s, escapeString(controlData.value), '\''));
+                    attributes.append(makeString("value='"_s, redactedAndEscaped(aggregator, controlData.value), '\''));
 
                 if (auto minLength = controlData.minLength)
                     attributes.append(makeString("minlength="_s, *minLength));
@@ -1743,10 +2240,10 @@ static void addPartsForItem(const TextExtraction::Item& item, std::optional<Node
                 if (attributes.isEmpty())
                     parts.append(makeString('<', tagName, '>'));
                 else
-                    parts.append(makeString('<', tagName, ' ', makeStringByJoining(attributes, " "_s), '>'));
+                    parts.append(makeString('<', tagName, ' ', makeStringByJoining(borrow(attributes)->span(), " "_s), '>'));
             } else if (!aggregator.useMarkdownOutput()) {
-                parts.append(WTF::move(tagName));
-                parts.appendVector(partsForItem(item, aggregator, includeRectForParentItem));
+                appendBoth(WTF::move(tagName));
+                appendItemParts();
 
                 bool shouldIncludeType = [&] {
                     if (controlData.controlType.isEmpty())
@@ -1770,20 +2267,19 @@ static void addPartsForItem(const TextExtraction::Item& item, std::optional<Node
                     return true;
                 }();
 
-                if (shouldIncludeType)
+                if (shouldIncludeType) {
                     parts.insert(1, controlData.controlType);
+                    cachedParts.insert(1, controlData.controlType);
+                }
 
                 if (!controlData.autocomplete.isEmpty())
-                    parts.append(makeString("autocomplete="_s, quoteValue(controlData.autocomplete, streamlined)));
+                    appendBoth(makeString("autocomplete="_s, quoteValue(controlData.autocomplete, streamlined)));
 
                 if (controlData.isReadonly)
-                    parts.append("readonly"_s);
-
-                if (controlData.isDisabled)
-                    parts.append("disabled"_s);
+                    appendBoth("readonly"_s);
 
                 if (controlData.isChecked)
-                    parts.append("checked"_s);
+                    appendBoth("checked"_s);
 
                 if (!controlData.editable.label.isEmpty()) {
                     bool skipLabel = false;
@@ -1795,45 +2291,45 @@ static void addPartsForItem(const TextExtraction::Item& item, std::optional<Node
                         }
                     }
                     if (!skipLabel)
-                        parts.append(makeString("label="_s, quoteValue(escapeString(controlData.editable.label), streamlined)));
+                        appendBoth(makeString("label="_s, quoteValue(redactedAndEscaped(aggregator, controlData.editable.label), streamlined)));
                 }
 
                 if (!controlData.editable.placeholder.isEmpty())
-                    parts.append(makeString("placeholder="_s, quoteValue(escapeString(controlData.editable.placeholder), streamlined)));
+                    appendBoth(makeString("placeholder="_s, quoteValue(redactedAndEscaped(aggregator, controlData.editable.placeholder), streamlined)));
 
                 if (!controlData.pattern.isEmpty())
-                    parts.append(makeString("pattern="_s, quoteValue(escapeString(controlData.pattern), streamlined)));
+                    appendBoth(makeString("pattern="_s, quoteValue(escapeString(controlData.pattern), streamlined)));
 
                 if (!controlData.name.isEmpty())
-                    parts.append(makeString("name="_s, quoteValue(escapeString(controlData.name), streamlined)));
+                    appendBoth(makeString("name="_s, quoteValue(escapeAttributeValue(controlData.name), streamlined)));
 
                 if (shouldIncludeFormControlValue(controlData, item))
-                    parts.append(makeString("value="_s, quoteValue(escapeString(trimAndSimplifyWhitespace(controlData.value)), streamlined)));
+                    appendBoth(makeString("value="_s, quoteValue(redactedAndEscaped(aggregator, controlData.value), streamlined)));
 
                 if (auto minLength = controlData.minLength)
-                    parts.append(makeString("minlength="_s, *minLength));
+                    appendBoth(makeString("minlength="_s, *minLength));
 
                 if (auto maxLength = controlData.maxLength)
-                    parts.append(makeString("maxlength="_s, *maxLength));
+                    appendBoth(makeString("maxlength="_s, *maxLength));
 
                 if (controlData.isRequired)
-                    parts.append("required"_s);
+                    appendBoth("required"_s);
 
                 if (controlData.editable.isSecure)
-                    parts.append("secure"_s);
+                    appendBoth("secure"_s);
 
                 if (controlData.editable.isFocused)
-                    parts.append("focused"_s);
+                    appendClientOnly("focused"_s);
 
                 if (controlData.isAutofilled)
-                    parts.append("autofilled"_s);
+                    appendBoth("autofilled"_s);
             }
 
-            aggregator.addResult(line, WTF::move(parts));
+            aggregator.addResult(line, WTF::move(parts), WTF::move(cachedParts));
         },
         [&](const TextExtraction::LinkItemData& linkData) {
             if (aggregator.useHTMLOutput()) {
-                auto attributes = partsForItem(item, aggregator, includeRectForParentItem);
+                auto attributes = partsForItem(item, aggregator, includeRectForParentItem).textForClient;
 
                 if (!linkData.completedURL.isEmpty() && aggregator.includeURLs()) {
                     auto urlString = aggregator.shortenedURLStringForLink(linkData);
@@ -1844,24 +2340,47 @@ static void addPartsForItem(const TextExtraction::Item& item, std::optional<Node
                 if (attributes.isEmpty())
                     parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), '>'));
                 else
-                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(attributes, " "_s), '>'));
+                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(borrow(attributes)->span(), " "_s), '>'));
             } else if (!aggregator.useMarkdownOutput()) {
-                parts.append("link"_s);
-                parts.appendVector(partsForItem(item, aggregator, includeRectForParentItem));
+                appendBoth("link"_s);
+                appendItemParts();
 
                 if (!linkData.completedURL.isEmpty() && aggregator.includeURLs()) {
                     auto urlString = aggregator.shortenedURLStringForLink(linkData);
                     if (!urlString.isEmpty())
-                        parts.append(makeString("url="_s, quoteValue(urlString, streamlined)));
+                        appendClientOnly(makeString("url="_s, quoteValue(urlString, streamlined)));
+
+                    // Use the canonical (non-elided) URL so self- and non-self-referencing instances of the same link agree in the cache.
+                    if (streamlined)
+                        cachedParts.append(makeString("url="_s, quoteValue(aggregator.stringForURL(linkData), true)));
                 }
             }
 
-            aggregator.addResult(line, WTF::move(parts));
+            aggregator.addResult(line, WTF::move(parts), WTF::move(cachedParts));
+        },
+        [&](const TextExtraction::MediaItemData& mediaData) {
+            if (aggregator.useHTMLOutput()) {
+                auto attributes = partsForItem(item, aggregator, includeRectForParentItem).textForClient;
+                if (mediaData.hasControls)
+                    attributes.append("controls"_s);
+
+                if (attributes.isEmpty())
+                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), '>'));
+                else
+                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(borrow(attributes)->span(), " "_s), '>'));
+            } else if (!aggregator.useMarkdownOutput()) {
+                appendBoth(mediaData.type == TextExtraction::MediaType::Video ? "video"_s : "audio"_s);
+                appendItemParts();
+
+                if (mediaData.hasControls)
+                    appendBoth("controls"_s);
+            }
+            aggregator.addResult(line, WTF::move(parts), WTF::move(cachedParts));
         },
         [&](const TextExtraction::IFrameData& iframeData) {
             bool shouldEmitOrigin = !iframeData.isSameOriginAsParent && !iframeData.shortenedOrigin.isEmpty();
             if (aggregator.useHTMLOutput()) {
-                auto attributes = partsForItem(item, aggregator, includeRectForParentItem);
+                auto attributes = partsForItem(item, aggregator, includeRectForParentItem).textForClient;
 
                 if (shouldEmitOrigin)
                     attributes.append(makeString("src='"_s, iframeData.shortenedOrigin, '\''));
@@ -1869,129 +2388,132 @@ static void addPartsForItem(const TextExtraction::Item& item, std::optional<Node
                 if (attributes.isEmpty())
                     parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), '>'));
                 else
-                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(attributes, " "_s), '>'));
+                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(borrow(attributes)->span(), " "_s), '>'));
             } else if (!aggregator.useMarkdownOutput()) {
-                parts.append("iframe"_s);
-                parts.appendVector(partsForItem(item, aggregator, includeRectForParentItem));
+                appendBoth("iframe"_s);
+                appendItemParts();
 
                 if (shouldEmitOrigin)
-                    parts.append(makeString("origin="_s, quoteValue(iframeData.shortenedOrigin, streamlined)));
+                    appendBoth(makeString("origin="_s, quoteValue(iframeData.shortenedOrigin, streamlined)));
             }
 
-            aggregator.addResult(line, WTF::move(parts));
+            aggregator.addResult(line, WTF::move(parts), WTF::move(cachedParts));
         },
         [&](const TextExtraction::ScrollableItemData& scrollableData) {
             if (aggregator.useHTMLOutput()) {
                 auto tagName = scrollableData.isRoot ? "body"_s : item.nodeName.convertToASCIILowercase();
-                auto attributes = partsForItem(item, aggregator, includeRectForParentItem);
+                auto attributes = partsForItem(item, aggregator, includeRectForParentItem).textForClient;
                 if (attributes.isEmpty())
                     parts.append(makeString('<', tagName, '>'));
                 else
-                    parts.append(makeString('<', tagName, ' ', makeStringByJoining(attributes, " "_s), '>'));
+                    parts.append(makeString('<', tagName, ' ', makeStringByJoining(borrow(attributes)->span(), " "_s), '>'));
             } else if (!aggregator.useMarkdownOutput()) {
-                parts.append(scrollableData.isRoot ? "root"_s : "scrollable"_s);
-                parts.appendVector(partsForItem(item, aggregator, includeRectForParentItem));
+                appendBoth(scrollableData.isRoot ? "root"_s : "scrollable"_s);
+                appendItemParts();
                 if (scrollableData.hasOverflowItems) {
-                    parts.append(makeString("scrollPosition=("_s, scrollableData.scrollPosition.x(), ',', scrollableData.scrollPosition.y(), ')'));
-                    parts.append(makeString("contentSize=["_s, scrollableData.contentSize.width(), u'×', scrollableData.contentSize.height(), ']'));
+                    appendBoth(makeString("scrollPosition=("_s, scrollableData.scrollPosition.x(), ',', scrollableData.scrollPosition.y(), ')'));
+                    appendBoth(makeString("contentSize=["_s, scrollableData.contentSize.width(), u'×', scrollableData.contentSize.height(), ']'));
                 }
             }
-            aggregator.addResult(line, WTF::move(parts));
+            aggregator.addResult(line, WTF::move(parts), WTF::move(cachedParts));
         },
         [&](const TextExtraction::SelectData& selectData) {
             if (aggregator.useHTMLOutput()) {
-                auto attributes = partsForItem(item, aggregator, includeRectForParentItem);
+                auto attributes = partsForItem(item, aggregator, includeRectForParentItem).textForClient;
                 if (!aggregator.includeSelectOptions()) {
-                    auto displays = selectedOptionDisplayValues(selectData);
+                    const auto displays = selectedOptionDisplayValues(selectData);
                     if (!displays.isEmpty())
-                        attributes.append(makeString("selected='"_s, escapeStringForHTML(makeStringByJoining(displays, ","_s)), '\''));
+                        attributes.append(makeString("selected='"_s, redactedAndEscapedForHTML(aggregator, makeStringByJoining(displays, ","_s)), '\''));
                 }
                 if (attributes.isEmpty())
                     parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), '>'));
                 else
-                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(attributes, " "_s), '>'));
+                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(borrow(attributes)->span(), " "_s), '>'));
 
-                aggregator.addResult(line, WTF::move(parts));
+                aggregator.addResult(line, WTF::move(parts), { });
 
                 if (aggregator.includeSelectOptions()) {
-                    for (auto& option : selectData.options) {
+                    for (auto& option : borrow(selectData.options)) {
                         auto optionLine = TextExtractionLine { aggregator.advanceToNextLine(), line.indentLevel + 1, line.enclosingBlockNumber, line.superscriptLevel, line.visualBlockContainerNumber };
                         if (option.isSelected)
-                            aggregator.addResult(optionLine, { makeString("<option value='"_s, escapeStringForHTML(option.value), "' selected>"_s, escapeStringForHTML(option.label), "</option>"_s) });
+                            aggregator.addResult(optionLine, { makeString("<option value='"_s, redactedAndEscapedForHTML(aggregator, option.value), "' selected>"_s, redactedAndEscapedForHTML(aggregator, option.label), "</option>"_s) }, { });
                         else
-                            aggregator.addResult(optionLine, { makeString("<option value='"_s, escapeStringForHTML(option.value), "'>"_s, escapeStringForHTML(option.label), "</option>"_s) });
+                            aggregator.addResult(optionLine, { makeString("<option value='"_s, redactedAndEscapedForHTML(aggregator, option.value), "'>"_s, redactedAndEscapedForHTML(aggregator, option.label), "</option>"_s) }, { });
                     }
                 }
 
-                aggregator.addResult({ aggregator.advanceToNextLine(), line.indentLevel, line.enclosingBlockNumber, line.superscriptLevel, line.visualBlockContainerNumber }, { makeString("</select>"_s) });
+                aggregator.addResult({ aggregator.advanceToNextLine(), line.indentLevel, line.enclosingBlockNumber, line.superscriptLevel, line.visualBlockContainerNumber }, { makeString("</select>"_s) }, { });
             } else if (!aggregator.useMarkdownOutput()) {
-                parts.append("select"_s);
-                parts.appendVector(partsForItem(item, aggregator, includeRectForParentItem));
+                appendBoth("select"_s);
+                appendItemParts();
 
                 if (aggregator.includeSelectOptions()) {
-                    for (auto& option : selectData.options) {
+                    for (auto& option : borrow(selectData.options)) {
                         auto optionLine = TextExtractionLine { aggregator.advanceToNextLine(), line.indentLevel + 1, line.enclosingBlockNumber, line.superscriptLevel, line.visualBlockContainerNumber };
                         Vector<String> optionParts { "option"_s };
                         if (option.isSelected)
                             optionParts.append("selected"_s);
                         if (!option.value.isEmpty())
-                            optionParts.append(makeString("value="_s, quoteValue(escapeString(option.value), streamlined)));
+                            optionParts.append(makeString("value="_s, quoteValue(redactedAndEscaped(aggregator, option.value), streamlined)));
                         if (!option.label.isEmpty() && !equalIgnoringASCIICase(option.label, option.value))
-                            optionParts.append(makeString('\'', escapeString(option.label), '\''));
-                        aggregator.addResult(optionLine, WTF::move(optionParts));
+                            optionParts.append(makeString('\'', redactedAndEscaped(aggregator, option.label), '\''));
+                        // Per-option selection is transient UI state, so these lines are excluded from the cache.
+                        aggregator.addResult(optionLine, WTF::move(optionParts), { });
                     }
                 } else {
-                    auto displays = selectedOptionDisplayValues(selectData);
+                    const auto displays = selectedOptionDisplayValues(selectData);
                     if (!displays.isEmpty())
-                        parts.append(makeString("selected="_s, quoteValue(escapeString(makeStringByJoining(displays, ","_s)), streamlined)));
+                        appendClientOnly(makeString("selected="_s, quoteValue(redactedAndEscaped(aggregator, makeStringByJoining(displays, ","_s)), streamlined)));
                 }
 
                 if (selectData.isMultiple)
-                    parts.append("multiple"_s);
+                    appendBoth("multiple"_s);
 
-                aggregator.addResult(line, WTF::move(parts));
+                aggregator.addResult(line, WTF::move(parts), WTF::move(cachedParts));
             }
         },
         [&](const TextExtraction::ImageItemData& imageData) {
             if (aggregator.useHTMLOutput()) {
-                auto attributes = partsForItem(item, aggregator, includeRectForParentItem);
+                auto attributes = partsForItem(item, aggregator, includeRectForParentItem).textForClient;
 
                 if (!imageData.completedSource.isEmpty() && aggregator.includeURLs())
                     attributes.append(makeString("src='"_s, aggregator.stringForURL(imageData), '\''));
 
                 if (!imageData.altText.isEmpty())
-                    attributes.append(makeString("alt='"_s, escapeString(imageData.altText), '\''));
+                    attributes.append(makeString("alt='"_s, redactedAndEscaped(aggregator, imageData.altText), '\''));
 
                 if (attributes.isEmpty())
                     parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), '>'));
                 else
-                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(attributes, " "_s), '>'));
+                    parts.append(makeString('<', item.nodeName.convertToASCIILowercase(), ' ', makeStringByJoining(borrow(attributes)->span(), " "_s), '>'));
             } else if (aggregator.useMarkdownOutput()) {
                 String imageSource;
                 if (auto attributeFromClient = item.clientAttributes.get("src"_s); !attributeFromClient.isEmpty())
                     imageSource = WTF::move(attributeFromClient);
                 else if (aggregator.includeURLs())
                     imageSource = aggregator.stringForURL(imageData);
-                auto imageMarkdown = makeString("!["_s, escapeStringForMarkdown(imageData.altText), "]("_s, WTF::move(imageSource), ')');
+                auto imageMarkdown = makeString("!["_s, redactedAndEscapedForMarkdown(aggregator, imageData.altText), "]("_s, WTF::move(imageSource), ')');
                 if (auto urlString = aggregator.currentURLString(); urlString && !urlString->isEmpty())
                     parts.append(makeString(WTF::move(imageMarkdown), " []("_s, WTF::move(*urlString), ')'));
                 else
                     parts.append(WTF::move(imageMarkdown));
             } else {
-                parts.append("image"_s);
-                parts.appendVector(partsForItem(item, aggregator, includeRectForParentItem));
+                appendBoth("image"_s);
+                appendItemParts();
 
                 if (!imageData.completedSource.isEmpty() && aggregator.includeURLs())
-                    parts.append(makeString("src="_s, quoteValue(aggregator.stringForURL(imageData), streamlined)));
+                    appendBoth(makeString("src="_s, quoteValue(aggregator.stringForURL(imageData), streamlined)));
 
-                if (!imageData.altText.isEmpty())
-                    parts.append(makeString("alt="_s, quoteValue(escapeString(imageData.altText), streamlined)));
+                auto& altText = imageData.altText;
+                bool altTextIsRedundant = streamlined && (equalIgnoringASCIICase(altText, item.ariaAttributes.get("aria-label"_s)) || equalIgnoringASCIICase(altText, item.title));
+                if (!altText.isEmpty() && !altTextIsRedundant)
+                    appendBoth(makeString("alt="_s, quoteValue(redactedAndEscaped(aggregator, altText), streamlined)));
 
-                if (item.isVisuallyClickable)
-                    parts.append("clickable"_s);
+                if (shouldEmitClickableToken(item))
+                    appendBoth("clickable"_s);
             }
 
-            aggregator.addResult(line, WTF::move(parts));
+            aggregator.addResult(line, WTF::move(parts), WTF::move(cachedParts));
         }
     );
 }
@@ -2019,6 +2541,374 @@ static bool childTextNodeIsRedundant(const TextExtractionAggregator& aggregator,
     return false;
 }
 
+static bool isTransparentLabelContainer(const TextExtraction::Item& item)
+{
+    if (item.dataAs<TextExtraction::ContainerType>() != TextExtraction::ContainerType::Generic)
+        return false;
+
+    if (!item.accessibilityRole.isEmpty() || !item.title.isEmpty())
+        return false;
+
+    bool hasEmittedAriaAttribute = std::ranges::any_of(item.ariaAttributes, [](auto& entry) {
+        return entry.value != "false"_s;
+    });
+    if (hasEmittedAriaAttribute || !item.clientAttributes.isEmpty())
+        return false;
+
+    auto [classes, idValue] = recognizedClassesAndIdForItem(item);
+    return classes.isEmpty() && idValue.isEmpty();
+}
+
+static bool isUninformativeImage(const TextExtraction::Item& item, const TextExtraction::Item& parent, const TextExtraction::Item* previousSibling, const TextExtractionAggregator& aggregator)
+{
+    if (!aggregator.useTextTreeOutput())
+        return false;
+
+    auto* imageData = std::get_if<TextExtraction::ImageItemData>(&item.data);
+    if (!imageData)
+        return false;
+
+    if (!imageData->altText.isEmpty())
+        return false;
+
+    if (!imageData->completedSource.isEmpty() && aggregator.includeURLs())
+        return false;
+
+    if (!item.children.isEmpty() || !item.accessibilityRole.isEmpty() || !item.title.isEmpty())
+        return false;
+
+    bool hasEmittedAriaAttribute = std::ranges::any_of(item.ariaAttributes, [](auto& entry) {
+        return entry.value != "false"_s;
+    });
+    if (hasEmittedAriaAttribute || !item.clientAttributes.isEmpty())
+        return false;
+
+    auto [classes, idValue] = recognizedClassesAndIdForItem(item);
+    if (!classes.isEmpty() || !idValue.isEmpty())
+        return false;
+
+    if (shouldEmitClickableToken(item))
+        return false;
+
+    static constexpr auto actionableRoles = WTF::toArray({
+        "button"_s,
+        "link"_s,
+        "checkbox"_s,
+        "radio"_s,
+        "switch"_s,
+        "menuitemcheckbox"_s,
+        "menuitemradio"_s,
+        "option"_s,
+    });
+
+    bool parentHasActionableRole = std::ranges::any_of(actionableRoles, [&](const auto& role) {
+        return equalLettersIgnoringASCIICase(parent.accessibilityRole, role);
+    });
+
+    bool parentIsActionable = parent.hasData<TextExtraction::LinkItemData>()
+        || parent.dataAs<TextExtraction::ContainerType>() == TextExtraction::ContainerType::Button
+        || parent.isVisuallyClickable
+        || parent.eventListeners.contains(TextExtraction::EventListenerCategory::Click)
+        || parentHasActionableRole;
+
+    return parentIsActionable || !previousSibling || !previousSibling->hasData<TextExtraction::TextItemData>();
+}
+
+static bool imageRepeatsParentLabel(const TextExtraction::Item& item, const TextExtraction::Item& parent, const TextExtractionAggregator& aggregator)
+{
+    if (!aggregator.useTextTreeOutput())
+        return false;
+
+    auto* imageData = std::get_if<TextExtraction::ImageItemData>(&item.data);
+    if (!imageData || !item.children.isEmpty())
+        return false;
+
+    if (!imageData->completedSource.isEmpty() && aggregator.includeURLs())
+        return false;
+
+    if (!item.clientAttributes.isEmpty() || shouldEmitClickableToken(item))
+        return false;
+
+    if (!item.accessibilityRole.isEmpty() && !roleIsImpliedByItemType(item))
+        return false;
+
+    auto parentLabel = parent.ariaAttributes.get("aria-label"_s);
+    if (parentLabel.isEmpty())
+        parentLabel = parent.title;
+
+    if (parentLabel.isEmpty())
+        return false;
+
+    bool hasName = false;
+    auto isEmptyOrMatchesParentLabel = [&](const String& name) {
+        if (name.isEmpty())
+            return true;
+
+        hasName = true;
+        return equalIgnoringASCIICase(name, parentLabel);
+    };
+
+    if (!isEmptyOrMatchesParentLabel(imageData->altText) || !isEmptyOrMatchesParentLabel(item.title))
+        return false;
+
+    for (auto& [key, value] : item.ariaAttributes) {
+        if (value == "false"_s)
+            continue;
+
+        if (key != "aria-label"_s || !isEmptyOrMatchesParentLabel(value))
+            return false;
+    }
+
+    return hasName;
+}
+
+static bool shouldOmitChild(const TextExtraction::Item& child, const TextExtraction::Item& parent, const TextExtraction::Item* previousSibling, const TextExtractionAggregator& aggregator)
+{
+    return isUninformativeImage(child, parent, previousSibling, aggregator) || imageRepeatsParentLabel(child, parent, aggregator);
+}
+
+static Vector<size_t> indicesOfChildrenToEmit(const TextExtraction::Item& item, const TextExtractionAggregator& aggregator)
+{
+    Borrow borrowedChildren = item.children;
+    Vector<size_t> indices;
+    for (size_t i = 0; i < item.children.size(); ++i) {
+        if (!shouldOmitChild(borrowedChildren[i], item, i ? &borrowedChildren[i - 1] : nullptr, aggregator))
+            indices.append(i);
+    }
+    return indices;
+}
+
+static const TextExtraction::Item* firstChildToEmit(const TextExtraction::Item& item, const TextExtractionAggregator& aggregator)
+{
+    Borrow borrowedChildren = item.children;
+    for (size_t i = 0; i < item.children.size(); ++i) {
+        if (!shouldOmitChild(borrowedChildren[i], item, i ? &borrowedChildren[i - 1] : nullptr, aggregator))
+            return &item.children[i];
+    }
+    return nullptr;
+}
+
+static TextExtraction::Item mergeTextItems(std::span<const TextExtraction::Item> textItems)
+{
+    auto mergedItem = textItems.front();
+    if (textItems.size() == 1)
+        return mergedItem;
+
+    TextExtraction::TextItemData mergedData;
+    StringBuilder mergedContent;
+    for (auto& textItem : textItems) {
+        auto& textData = std::get<TextExtraction::TextItemData>(textItem.data);
+        auto leadingWhitespaceLength = textData.content.find([](auto character) {
+            return !isASCIIWhitespace(character);
+        });
+        if (leadingWhitespaceLength == notFound)
+            continue;
+
+        if (!mergedContent.isEmpty())
+            mergedContent.append(' ');
+
+        auto shiftedRange = [&](CharacterRange range) {
+            auto location = std::max<uint64_t>(range.location, leadingWhitespaceLength) - leadingWhitespaceLength;
+            return CharacterRange { location + mergedContent.length(), range.length };
+        };
+
+        for (auto& [url, range] : borrow(textData.links))
+            mergedData.links.append({ url, shiftedRange(range) });
+
+        if (!mergedData.selectedRange && textData.selectedRange)
+            mergedData.selectedRange = shiftedRange(*textData.selectedRange);
+
+        mergedContent.append(textData.content.trim(isASCIIWhitespace));
+        mergedItem.rectInRootView.unite(textItem.rectInRootView);
+    }
+
+    mergedData.content = mergedContent.toString();
+    mergedItem.data = WTF::move(mergedData);
+    return mergedItem;
+}
+
+static bool emitsNoAttributesBesidesRole(const TextExtraction::Item& item)
+{
+    if (!item.title.isEmpty())
+        return false;
+
+    bool hasEmittedAriaAttribute = std::ranges::any_of(item.ariaAttributes, [](auto& entry) {
+        return entry.key != "aria-disabled"_s && entry.value != "false"_s;
+    });
+    if (hasEmittedAriaAttribute || !item.clientAttributes.isEmpty())
+        return false;
+
+    auto [classes, idValue] = recognizedClassesAndIdForItem(item);
+    if (!classes.isEmpty() || !idValue.isEmpty())
+        return false;
+
+    return !shouldEmitClickableToken(item);
+}
+
+static bool emitsNoAttributes(const TextExtraction::Item& item)
+{
+    if (!item.accessibilityRole.isEmpty() && !roleIsImpliedByItemType(item))
+        return false;
+
+    return emitsNoAttributesBesidesRole(item);
+}
+
+static bool isIdentityFreeContainer(const TextExtraction::Item& item, const std::optional<TextExtraction::ContainerType>& containerType, const TextExtractionAggregator& aggregator)
+{
+    if (!aggregator.useTextTreeOutput() || !containerType || aggregator.includeTagName())
+        return false;
+
+    switch (*containerType) {
+    case TextExtraction::ContainerType::List:
+    case TextExtraction::ContainerType::ListItem:
+    case TextExtraction::ContainerType::Section:
+    case TextExtraction::ContainerType::Generic:
+        break;
+    case TextExtraction::ContainerType::ViewportConstrained:
+    case TextExtraction::ContainerType::BlockQuote:
+    case TextExtraction::ContainerType::Article:
+    case TextExtraction::ContainerType::Nav:
+    case TextExtraction::ContainerType::Button:
+    case TextExtraction::ContainerType::Canvas:
+    case TextExtraction::ContainerType::Subscript:
+    case TextExtraction::ContainerType::Superscript:
+    case TextExtraction::ContainerType::Strikethrough:
+    case TextExtraction::ContainerType::Table:
+    case TextExtraction::ContainerType::TableCaption:
+    case TextExtraction::ContainerType::TableRow:
+        return false;
+    }
+
+    if (item.nodeIdentifier)
+        return false;
+
+    return emitsNoAttributes(item);
+}
+
+static bool onlyChildToEmitIsEmittedWithNodeIdentifier(const TextExtraction::Item&, const TextExtractionAggregator&);
+
+static bool isEmittedWithNodeIdentifier(const TextExtraction::Item& item, const TextExtractionAggregator& aggregator)
+{
+    if (item.nodeIdentifier)
+        return true;
+
+    return isIdentityFreeContainer(item, item.dataAs<TextExtraction::ContainerType>(), aggregator) && onlyChildToEmitIsEmittedWithNodeIdentifier(item, aggregator);
+}
+
+static bool onlyChildToEmitIsEmittedWithNodeIdentifier(const TextExtraction::Item& item, const TextExtractionAggregator& aggregator)
+{
+    auto childIndices = indicesOfChildrenToEmit(item, aggregator);
+    return childIndices.size() == 1 && isEmittedWithNodeIdentifier(borrow(item.children)[childIndices.first()], aggregator);
+}
+
+static bool isRedundantWrapperAroundIdentifiedItem(const TextExtraction::Item& item, const TextExtraction::Item& onlyChildToEmit, const TextExtractionAggregator& aggregator)
+{
+    if (!aggregator.canOmitContainerIdentifiers())
+        return false;
+
+    if (item.dataAs<TextExtraction::ContainerType>() != TextExtraction::ContainerType::Generic)
+        return false;
+
+    if (!isEmittedWithNodeIdentifier(onlyChildToEmit, aggregator))
+        return false;
+
+    return emitsNoAttributes(item);
+}
+
+static const TextExtraction::Item* bareIdentifiedContainerEndingWrapperChain(const TextExtraction::Item& item, const TextExtractionAggregator& aggregator)
+{
+    if (item.dataAs<TextExtraction::ContainerType>() != TextExtraction::ContainerType::Generic || !emitsNoAttributes(item))
+        return nullptr;
+
+    auto childIndices = indicesOfChildrenToEmit(item, aggregator);
+    if (childIndices.size() == 1) {
+        Borrow borrowedChildren = item.children;
+        auto& onlyChild = borrowedChildren[childIndices.first()];
+        if (isEmittedWithNodeIdentifier(onlyChild, aggregator))
+            return bareIdentifiedContainerEndingWrapperChain(onlyChild, aggregator);
+    }
+
+    return item.nodeIdentifier ? &item : nullptr;
+}
+
+static const TextExtraction::Item* containerToAdoptNodeIdentifierFrom(const TextExtraction::Item& item, const TextExtraction::Item& onlyChildToEmit, const TextExtractionAggregator& aggregator)
+{
+    if (!aggregator.canOmitContainerIdentifiers() || item.nodeIdentifier)
+        return nullptr;
+
+    auto containerType = item.dataAs<TextExtraction::ContainerType>();
+    if (!containerType)
+        return nullptr;
+
+    switch (*containerType) {
+    case TextExtraction::ContainerType::Generic:
+    case TextExtraction::ContainerType::ViewportConstrained:
+    case TextExtraction::ContainerType::List:
+    case TextExtraction::ContainerType::ListItem:
+    case TextExtraction::ContainerType::BlockQuote:
+    case TextExtraction::ContainerType::Article:
+    case TextExtraction::ContainerType::Section:
+    case TextExtraction::ContainerType::Nav:
+        break;
+    case TextExtraction::ContainerType::Button:
+    case TextExtraction::ContainerType::Canvas:
+    case TextExtraction::ContainerType::Subscript:
+    case TextExtraction::ContainerType::Superscript:
+    case TextExtraction::ContainerType::Strikethrough:
+    case TextExtraction::ContainerType::Table:
+    case TextExtraction::ContainerType::TableCaption:
+    case TextExtraction::ContainerType::TableRow:
+        return nullptr;
+    }
+
+    return bareIdentifiedContainerEndingWrapperChain(onlyChildToEmit, aggregator);
+}
+
+static bool isListItemWithoutOtherRole(const TextExtraction::Item& item)
+{
+    auto containerType = item.dataAs<TextExtraction::ContainerType>();
+    if (containerType == TextExtraction::ContainerType::ListItem)
+        return item.accessibilityRole.isEmpty() || roleIsImpliedByItemType(item);
+
+    return containerType == TextExtraction::ContainerType::Generic && equalLettersIgnoringASCIICase(item.accessibilityRole, "listitem"_s);
+}
+
+static bool isListWithoutOtherRole(const TextExtraction::Item& item)
+{
+    auto containerType = item.dataAs<TextExtraction::ContainerType>();
+    if (containerType == TextExtraction::ContainerType::List)
+        return item.accessibilityRole.isEmpty() || roleIsImpliedByItemType(item);
+
+    return containerType == TextExtraction::ContainerType::Generic && equalLettersIgnoringASCIICase(item.accessibilityRole, "list"_s);
+}
+
+static bool isListContainingOnlyListItems(const TextExtraction::Item& item, const TextExtractionAggregator& aggregator)
+{
+    if (!aggregator.useTextTreeOutput() || aggregator.includeTagName() || !isListWithoutOtherRole(item))
+        return false;
+
+    auto childIndices = indicesOfChildrenToEmit(item, aggregator);
+    Borrow borrowedChildren = item.children;
+    return !childIndices.isEmpty() && std::ranges::all_of(childIndices, [&](auto index) {
+        return isListItemWithoutOtherRole(borrowedChildren[index]);
+    });
+}
+
+static bool isElidableListItem(const TextExtraction::Item& item, const TextExtractionAggregator& aggregator)
+{
+    if (!isListItemWithoutOtherRole(item) || !emitsNoAttributesBesidesRole(item))
+        return false;
+
+    if (!item.nodeIdentifier)
+        return true;
+
+    return aggregator.canOmitContainerIdentifiers() && onlyChildToEmitIsEmittedWithNodeIdentifier(item, aggregator);
+}
+
+static void addTableRepresentation(const TextExtraction::Item& table, std::optional<NodeIdentifier>&& enclosingNode, unsigned depth, TextExtractionAggregator&);
+static void addChildrenOfElidedItem(const TextExtraction::Item&, std::optional<NodeIdentifier>&& enclosingNode, unsigned depth, TextExtractionAggregator&, HasAdjacentLinkAfter);
+static void addChildRepresentation(const TextExtraction::Item& child, bool parentIsListContainingOnlyListItems, std::optional<NodeIdentifier>&& enclosingNode, unsigned depth, TextExtractionAggregator&, HasAdjacentLinkAfter);
+
 static void addTextRepresentationRecursive(const TextExtraction::Item& item, std::optional<NodeIdentifier>&& enclosingNode, unsigned depth, TextExtractionAggregator& aggregator, HasAdjacentLinkAfter hasAdjacentLinkAfter = HasAdjacentLinkAfter::No)
 {
     auto identifier = item.nodeIdentifier;
@@ -2028,11 +2918,17 @@ static void addTextRepresentationRecursive(const TextExtraction::Item& item, std
     if (std::holds_alternative<TextExtraction::TextItemData>(item.data))
         aggregator.collectTextMapping(std::get<TextExtraction::TextItemData>(item.data).content, item.frameIdentifier, identifier, item.nodeIdentifier ? ExtractedNodeInfo::IsInteractive::Yes : ExtractedNodeInfo::IsInteractive::No);
 
+    if (item.dataAs<TextExtraction::ContainerType>() == TextExtraction::ContainerType::Table && (aggregator.useMarkdownOutput() || aggregator.usePlainTextOutput()) && !aggregator.isInsideTable()) {
+        addTableRepresentation(item, WTF::move(identifier), depth, aggregator);
+        return;
+    }
+
+    Borrow borrowedChildren = item.children;
     if (aggregator.usePlainTextOutput()) {
         if (std::holds_alternative<TextExtraction::TextItemData>(item.data))
             addPartsForText(std::get<TextExtraction::TextItemData>(item.data), { }, item.frameIdentifier, identifier, { aggregator.advanceToNextLine(), depth }, aggregator, HasLineThroughStyle::No, { }, hasAdjacentLinkAfter);
         for (size_t i = 0; i < item.children.size(); ++i) {
-            auto& child = item.children[i];
+            auto& child = borrowedChildren[i];
             bool childHasLinkAfter = i + 1 < item.children.size() && item.children[i + 1].hasData<TextExtraction::LinkItemData>();
             addTextRepresentationRecursive(child, std::optional { identifier }, depth + 1, aggregator, childHasLinkAfter ? HasAdjacentLinkAfter::Yes : HasAdjacentLinkAfter::No);
         }
@@ -2071,28 +2967,62 @@ static void addTextRepresentationRecursive(const TextExtraction::Item& item, std
     });
 
     if (aggregator.useTextTreeOutput() && containerType == TextExtraction::ContainerType::ListItem && item.children.size() == 1 && !item.nodeIdentifier) {
-        addTextRepresentationRecursive(item.children[0], std::optional { identifier }, depth, aggregator, hasAdjacentLinkAfter);
+        addTextRepresentationRecursive(borrowedChildren[0], std::optional { identifier }, depth, aggregator, hasAdjacentLinkAfter);
         return;
     }
 
-    bool omitChildTextNode = [&] {
-        if (aggregator.useMarkdownOutput())
-            return false;
+    if (isIdentityFreeContainer(item, containerType, aggregator)) {
+        addChildrenOfElidedItem(item, std::optional { identifier }, depth, aggregator, hasAdjacentLinkAfter);
+        return;
+    }
 
-        if (item.children.size() != 1)
-            return false;
+    auto childIndicesToEmit = indicesOfChildrenToEmit(item, aggregator);
+    auto onlyChildIndexToEmit = childIndicesToEmit.size() == 1 ? std::optional { childIndicesToEmit.first() } : std::nullopt;
 
-        auto text = item.children[0].dataAs<TextExtraction::TextItemData>();
+    if (onlyChildIndexToEmit && isRedundantWrapperAroundIdentifiedItem(item, borrowedChildren[*onlyChildIndexToEmit], aggregator)) {
+        addTextRepresentationRecursive(borrowedChildren[*onlyChildIndexToEmit], std::optional { identifier }, depth, aggregator, hasAdjacentLinkAfter);
+        return;
+    }
+
+    const TextExtraction::Item* containerWithAdoptedNodeIdentifier = onlyChildIndexToEmit ? containerToAdoptNodeIdentifierFrom(item, borrowedChildren[*onlyChildIndexToEmit], aggregator) : nullptr;
+    std::optional<NodeIdentifier> nodeIdentifierAdoptedFromOnlyChild;
+    if (containerWithAdoptedNodeIdentifier) {
+        nodeIdentifierAdoptedFromOnlyChild = containerWithAdoptedNodeIdentifier->nodeIdentifier;
+        identifier = nodeIdentifierAdoptedFromOnlyChild;
+    }
+
+    auto singleChildText = [&]() -> std::optional<String> {
+        if (!onlyChildIndexToEmit)
+            return std::nullopt;
+
+        auto text = borrowedChildren[*onlyChildIndexToEmit].dataAs<TextExtraction::TextItemData>();
         if (!text)
-            return false;
+            return std::nullopt;
 
-        return childTextNodeIsRedundant(aggregator, item, text->content.trim(isASCIIWhitespace));
+        return text->content.trim(isASCIIWhitespace);
     }();
+
+    bool omitChildTextNode = !aggregator.useMarkdownOutput() && singleChildText && childTextNodeIsRedundant(aggregator, item, *singleChildText);
 
     auto includeRectForParentItem = omitChildTextNode ? IncludeRectForParentItem::Yes : IncludeRectForParentItem::No;
 
     TextExtractionLine line { aggregator.advanceToNextLine(), depth, item.enclosingBlockNumber, aggregator.superscriptLevel(), item.visualBlockContainerNumber };
-    addPartsForItem(item, std::optional { identifier }, line, aggregator, includeRectForParentItem, hasAdjacentLinkAfter);
+
+    // Unlike `omitChildTextNode` above, this uses the canonical (non-self-link-redacted) URL, so self- and
+    // non-self-referencing instances of the same link agree on whether the text is redundant.
+    if (aggregator.useTextTreeOutput() && singleChildText && !singleChildText->isEmpty()) {
+        if (auto link = item.dataAs<TextExtraction::LinkItemData>()) {
+            if (aggregator.stringForURL(*link).containsIgnoringASCIICase(*singleChildText))
+                line.cachedChildTextIsRedundant = true;
+        }
+    }
+
+    addPartsForItem(item, std::optional { identifier }, line, aggregator, includeRectForParentItem, hasAdjacentLinkAfter, nodeIdentifierAdoptedFromOnlyChild);
+
+    if (containerWithAdoptedNodeIdentifier) {
+        addChildrenOfElidedItem(*containerWithAdoptedNodeIdentifier, std::optional { identifier }, depth + 1, aggregator, HasAdjacentLinkAfter::No);
+        return;
+    }
 
     auto closingTagName = [&] -> String {
         if (!aggregator.useHTMLOutput())
@@ -2104,28 +3034,44 @@ static void addTextRepresentationRecursive(const TextExtraction::Item& item, std
         return item.nodeName.convertToASCIILowercase();
     }();
 
-    if (item.children.size() == 1) {
-        if (auto text = item.children[0].dataAs<TextExtraction::TextItemData>()) {
+    if (onlyChildIndexToEmit) {
+        auto& onlyChild = borrowedChildren[*onlyChildIndexToEmit];
+        if (auto text = onlyChild.dataAs<TextExtraction::TextItemData>()) {
             aggregator.collectTextMapping(text->content.trim(isASCIIWhitespace), item.frameIdentifier, identifier, item.nodeIdentifier ? ExtractedNodeInfo::IsInteractive::Yes : ExtractedNodeInfo::IsInteractive::No);
 
             if (omitChildTextNode)
                 return;
 
             if (aggregator.useHTMLOutput()) {
-                auto hasLineThrough = item.children[0].hasLineThrough ? HasLineThroughStyle::Yes : HasLineThroughStyle::No;
-                addPartsForText(*text, partsForItem(item.children[0], aggregator, includeRectForParentItem), item.frameIdentifier, identifier, line, aggregator, hasLineThrough, makeString("</"_s, closingTagName, '>'));
+                auto hasLineThrough = onlyChild.hasLineThrough ? HasLineThroughStyle::Yes : HasLineThroughStyle::No;
+                addPartsForText(*text, partsForItem(onlyChild, aggregator, includeRectForParentItem), item.frameIdentifier, identifier, line, aggregator, hasLineThrough, makeString("</"_s, closingTagName, '>'));
                 return;
             }
 
             // In the case of a single text child, we append that text to the same line.
-            addPartsForItem(item.children[0], WTF::move(identifier), line, aggregator, includeRectForParentItem);
+            addPartsForItem(onlyChild, WTF::move(identifier), line, aggregator, includeRectForParentItem);
             return;
+        }
+
+        if (aggregator.useTextTreeOutput() && shouldInlineSingleTextLabel(item)) {
+            // FIXME: This is not lifetime safe. Nothing prevents our tree of vectors from mutating while `descendant` is in use.
+            SUPPRESS_UNBORROWED_LOCAL const TextExtraction::Item* descendant = &onlyChild;
+            while (!descendant->hasData<TextExtraction::TextItemData>()) {
+                if (descendant->children.size() != 1 || !isTransparentLabelContainer(*descendant))
+                    break;
+                descendant = &descendant->children[0];
+            }
+
+            if (auto text = descendant->dataAs<TextExtraction::TextItemData>(); text && !StringView { text->content }.trim(isASCIIWhitespace).isEmpty()) {
+                aggregator.collectTextMapping(text->content.trim(isASCIIWhitespace), item.frameIdentifier, identifier, item.nodeIdentifier ? ExtractedNodeInfo::IsInteractive::Yes : ExtractedNodeInfo::IsInteractive::No);
+                addPartsForItem(*descendant, WTF::move(identifier), line, aggregator, includeRectForParentItem);
+                return;
+            }
         }
     }
 
-    std::optional<size_t> inlinedTextChildIndex;
-    std::optional<size_t> elidedTextChildIndex;
-    if (aggregator.useTextTreeOutput() && item.children.size() > 1 && (containerType == TextExtraction::ContainerType::Button || item.hasData<TextExtraction::LinkItemData>())) {
+    std::optional<std::pair<size_t, size_t>> skippedTextChildRange;
+    if (aggregator.useTextTreeOutput() && item.children.size() > 1 && shouldInlineSingleTextLabel(item)) {
         size_t textChildCount = 0;
         size_t firstTextChildIndex = 0;
         for (size_t i = 0; i < item.children.size(); ++i) {
@@ -2136,35 +3082,105 @@ static void addTextRepresentationRecursive(const TextExtraction::Item& item, std
             }
         }
 
-        if (textChildCount == 1) {
-            auto& textChild = item.children[firstTextChildIndex];
-            if (auto textData = textChild.dataAs<TextExtraction::TextItemData>()) {
-                auto trimmed = textData->content.trim(isASCIIWhitespace);
-                aggregator.collectTextMapping(trimmed, item.frameIdentifier, identifier, item.nodeIdentifier ? ExtractedNodeInfo::IsInteractive::Yes : ExtractedNodeInfo::IsInteractive::No);
-                if (childTextNodeIsRedundant(aggregator, item, trimmed))
-                    elidedTextChildIndex = firstTextChildIndex;
-                else {
-                    inlinedTextChildIndex = firstTextChildIndex;
+        size_t trailingTextChildCount = 0;
+        for (size_t i = item.children.size(); i > 0 && item.children[i - 1].hasData<TextExtraction::TextItemData>(); --i)
+            ++trailingTextChildCount;
+
+        std::optional<std::pair<size_t, size_t>> candidateRange;
+        if (trailingTextChildCount > 1 && trailingTextChildCount == textChildCount)
+            candidateRange = { item.children.size() - trailingTextChildCount, item.children.size() };
+        else if (item.children[0].hasData<TextExtraction::TextItemData>())
+            candidateRange = { 0, 1 };
+        else if (textChildCount == 1)
+            candidateRange = { firstTextChildIndex, firstTextChildIndex + 1 };
+
+        if (candidateRange) {
+            auto [start, end] = *candidateRange;
+            auto textChildren = borrowedChildren->span().subspan(start, end - start);
+            auto textChild = mergeTextItems(textChildren);
+            auto trimmed = std::get<TextExtraction::TextItemData>(textChild.data).content.trim(isASCIIWhitespace);
+            if (!trimmed.isEmpty()) {
+                auto interactivity = item.nodeIdentifier ? ExtractedNodeInfo::IsInteractive::Yes : ExtractedNodeInfo::IsInteractive::No;
+                for (auto& child : textChildren)
+                    aggregator.collectTextMapping(std::get<TextExtraction::TextItemData>(child.data).content, item.frameIdentifier, identifier, interactivity);
+                aggregator.collectTextMapping(trimmed, item.frameIdentifier, identifier, interactivity);
+                skippedTextChildRange = candidateRange;
+                if (!childTextNodeIsRedundant(aggregator, item, trimmed))
                     addPartsForItem(textChild, std::optional { identifier }, line, aggregator, includeRectForParentItem);
-                }
             }
         }
     }
 
-    for (size_t i = 0; i < item.children.size(); ++i) {
-        if (inlinedTextChildIndex && i == *inlinedTextChildIndex)
+    bool itemIsListContainingOnlyListItems = isListContainingOnlyListItems(item, aggregator);
+    for (auto i : childIndicesToEmit) {
+        if (skippedTextChildRange && i >= skippedTextChildRange->first && i < skippedTextChildRange->second)
             continue;
 
-        if (elidedTextChildIndex && i == *elidedTextChildIndex)
-            continue;
-
-        auto& child = item.children[i];
+        auto& child = borrowedChildren[i];
         bool childHasLinkAfter = i + 1 < item.children.size() && item.children[i + 1].hasData<TextExtraction::LinkItemData>();
-        addTextRepresentationRecursive(child, std::optional { identifier }, depth + 1, aggregator, childHasLinkAfter ? HasAdjacentLinkAfter::Yes : HasAdjacentLinkAfter::No);
+        addChildRepresentation(child, itemIsListContainingOnlyListItems, std::optional { identifier }, depth + 1, aggregator, childHasLinkAfter ? HasAdjacentLinkAfter::Yes : HasAdjacentLinkAfter::No);
     }
 
     if (aggregator.useHTMLOutput() && !item.children.isEmpty())
         aggregator.addResult({ aggregator.advanceToNextLine(), depth }, { makeString("</"_s, closingTagName, '>') });
+}
+
+static void addChildrenOfElidedItem(const TextExtraction::Item& item, std::optional<NodeIdentifier>&& enclosingNode, unsigned depth, TextExtractionAggregator& aggregator, HasAdjacentLinkAfter hasAdjacentLinkAfter)
+{
+    auto identifier = item.nodeIdentifier ?: enclosingNode;
+    bool itemIsListContainingOnlyListItems = isListContainingOnlyListItems(item, aggregator);
+    Borrow borrowedChildren = item.children;
+    for (size_t i = 0; i < item.children.size(); ++i) {
+        auto& child = borrowedChildren[i];
+        if (shouldOmitChild(child, item, i ? &borrowedChildren[i - 1] : nullptr, aggregator))
+            continue;
+
+        auto childHasLinkAfter = i + 1 < item.children.size()
+            ? (item.children[i + 1].hasData<TextExtraction::LinkItemData>() ? HasAdjacentLinkAfter::Yes : HasAdjacentLinkAfter::No)
+            : hasAdjacentLinkAfter;
+
+        addChildRepresentation(child, itemIsListContainingOnlyListItems, std::optional { identifier }, depth, aggregator, childHasLinkAfter);
+    }
+}
+
+static void addChildRepresentation(const TextExtraction::Item& child, bool parentIsListContainingOnlyListItems, std::optional<NodeIdentifier>&& enclosingNode, unsigned depth, TextExtractionAggregator& aggregator, HasAdjacentLinkAfter hasAdjacentLinkAfter)
+{
+    if (parentIsListContainingOnlyListItems && isElidableListItem(child, aggregator)) {
+        addChildrenOfElidedItem(child, WTF::move(enclosingNode), depth, aggregator, hasAdjacentLinkAfter);
+        return;
+    }
+
+    addTextRepresentationRecursive(child, WTF::move(enclosingNode), depth, aggregator, hasAdjacentLinkAfter);
+}
+
+static void addTableRepresentation(const TextExtraction::Item& table, std::optional<NodeIdentifier>&& enclosingNode, unsigned depth, TextExtractionAggregator& aggregator)
+{
+    auto tableIndex = aggregator.beginTable();
+    unsigned rowIndex = 0;
+    for (auto& child : borrow(table.children)) {
+        if (child.dataAs<TextExtraction::ContainerType>() != TextExtraction::ContainerType::TableRow) {
+            aggregator.pushTableLinePosition({ .tableIndex = tableIndex, .rowIndex = std::nullopt });
+            addTextRepresentationRecursive(child, std::optional { enclosingNode }, depth + 1, aggregator);
+            aggregator.popTableLinePosition();
+            continue;
+        }
+
+        unsigned columnIndex = 0;
+        for (auto& cell : borrow(child.children)) {
+            auto cellData = cell.dataAs<TextExtraction::TableCellData>();
+            unsigned columnSpan = cellData ? std::max(cellData->columnSpan, 1u) : 1;
+            aggregator.pushTableLinePosition({ .tableIndex = tableIndex, .rowIndex = rowIndex, .columnIndex = columnIndex, .columnSpan = columnSpan, .isHeader = cellData && cellData->isHeader });
+            aggregator.advanceToNextLine();
+            if (cellData) {
+                for (auto& cellChild : borrow(cell.children))
+                    addTextRepresentationRecursive(cellChild, std::optional { enclosingNode }, depth + 2, aggregator);
+            } else
+                addTextRepresentationRecursive(cell, std::optional { enclosingNode }, depth + 2, aggregator);
+            aggregator.popTableLinePosition();
+            columnIndex += columnSpan;
+        }
+        ++rowIndex;
+    }
 }
 
 void convertToText(TextExtraction::Item&& item, TextExtractionOptions&& options, CompletionHandler<void(TextExtractionResult&&)>&& completion)
@@ -2177,46 +3193,6 @@ void convertToText(TextExtraction::Item&& item, TextExtractionOptions&& options,
     }
 
     addTextRepresentationRecursive(item, { }, 0, aggregator);
-}
-
-String formatPDFMarkdownForOutput(const String& pdfText, TextExtractionOutputFormat outputFormat)
-{
-    using enum TextExtractionOutputFormat;
-    switch (outputFormat) {
-    case Markdown:
-    case PlainText:
-        return pdfText;
-
-    case TextTree: {
-        auto visibleText = trimAndSimplifyWhitespace(pdfText);
-        return makeString("root\n\t'"_s, escapeString(visibleText), '\'');
-    }
-
-    case HTMLMarkup: {
-        auto escaped = trimAndSimplifyWhitespace(pdfText);
-        escaped = makeStringByReplacingAll(escaped, '&', "&amp;"_s);
-        escaped = makeStringByReplacingAll(escaped, '<', "&lt;"_s);
-        escaped = makeStringByReplacingAll(escaped, '>', "&gt;"_s);
-        return makeString("<body>"_s, WTF::move(escaped), "</body>"_s);
-    }
-
-    case MinifiedJSON: {
-        Ref textObject = JSON::Object::create();
-        textObject->setString("type"_s, "text"_s);
-        textObject->setString("content"_s, trimAndSimplifyWhitespace(pdfText));
-
-        Ref children = JSON::Array::create();
-        children->pushObject(WTF::move(textObject));
-
-        Ref root = JSON::Object::create();
-        root->setString("type"_s, "root"_s);
-        root->setArray("children"_s, WTF::move(children));
-        return root->toJSONString();
-    }
-    }
-
-    ASSERT_NOT_REACHED();
-    return pdfText;
 }
 
 } // namespace WebKit

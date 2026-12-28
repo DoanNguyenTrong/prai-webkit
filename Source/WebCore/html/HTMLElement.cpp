@@ -56,6 +56,7 @@
 #include "EventListener.h"
 #include "EventLoop.h"
 #include "EventNames.h"
+#include "FormListedElement.h"
 #include "FrameLoader.h"
 #include "HTMLBRElement.h"
 #include "HTMLButtonElement.h"
@@ -65,6 +66,7 @@
 #include "HTMLFieldSetElement.h"
 #include "HTMLFormElement.h"
 #include "HTMLHeadingElement.h"
+#include "HTMLImageElement.h"
 #include "HTMLInputElement.h"
 #include "HTMLMaybeFormAssociatedCustomElement.h"
 #include "HTMLNames.h"
@@ -87,18 +89,24 @@
 #include "PopoverData.h"
 #include "Position.h"
 #include "PseudoClassChangeInvalidation.h"
+#include "RenderBlock.h"
 #include "RenderElement.h"
 #include "ScriptController.h"
 #include "ScriptDisallowedScope.h"
+#include "ScriptElement.h"
 #include "SelectionGeometry.h"
 #include "Settings.h"
 #include "ShadowRoot.h"
 #include "SimulatedClick.h"
+#if ENABLE(SPATIAL_PORTAL)
+#include "SpatialPortalController.h"
+#endif
 #include "StyleProperties.h"
 #include "Text.h"
 #include "ToggleEvent.h"
 #include "TypedElementDescendantIteratorInlines.h"
 #include "UserAgentStyleSheets.h"
+#include "UserGestureIndicator.h"
 #include "XMLNames.h"
 #include "markup.h"
 #include <wtf/NeverDestroyed.h>
@@ -159,11 +167,11 @@ String HTMLElement::nodeName() const
     return Element::nodeName();
 }
 
-static inline CSSValueID NODELETE unicodeBidiAttributeForDirAuto(HTMLElement& element)
+NODELETE static inline CSSValueID unicodeBidiAttributeForDirAuto(HTMLElement& element)
 {
     if (element.hasTagName(preTag) || element.hasTagName(textareaTag))
-        return CSSValuePlaintext;
-    return CSSValueIsolate;
+        return CSSValueID::Plaintext;
+    return CSSValueID::Isolate;
 }
 
 unsigned HTMLElement::parseBorderWidthAttribute(const AtomString& value) const
@@ -176,8 +184,8 @@ unsigned HTMLElement::parseBorderWidthAttribute(const AtomString& value) const
 
 void HTMLElement::applyBorderAttributeToStyle(const AtomString& value, MutableStyleProperties& style)
 {
-    addPropertyToPresentationalHintStyle(style, CSSPropertyBorderWidth, parseBorderWidthAttribute(value), CSSUnitType::CSS_PX);
-    addPropertyToPresentationalHintStyle(style, CSSPropertyBorderStyle, CSSValueSolid);
+    addPropertyToPresentationalHintStyle(style, CSSPropertyID::BorderWidth, parseBorderWidthAttribute(value), CSSUnitType::Px);
+    addPropertyToPresentationalHintStyle(style, CSSPropertyID::BorderStyle, CSSValueID::Solid);
 }
 
 bool HTMLElement::hasPresentationalHintsForAttribute(const QualifiedName& name) const
@@ -228,52 +236,52 @@ void HTMLElement::collectPresentationalHintsForAttribute(const QualifiedName& na
     switch (name.nodeName()) {
     case AttributeNames::alignAttr:
         if (equalLettersIgnoringASCIICase(value, "middle"_s))
-            addPropertyToPresentationalHintStyle(style, CSSPropertyTextAlign, CSSValueCenter);
+            addPropertyToPresentationalHintStyle(style, CSSPropertyID::TextAlign, CSSValueID::Center);
         else
-            addPropertyToPresentationalHintStyle(style, CSSPropertyTextAlign, value);
+            addPropertyToPresentationalHintStyle(style, CSSPropertyID::TextAlign, value);
         break;
     case AttributeNames::contenteditableAttr: {
-        CSSValueID userModifyValue = CSSValueReadWrite;
+        CSSValueID userModifyValue = CSSValueID::ReadWrite;
         switch (contentEditableType(value)) {
         case ContentEditableType::Inherit:
             return;
         case ContentEditableType::False:
-            userModifyValue = CSSValueReadOnly;
+            userModifyValue = CSSValueID::ReadOnly;
             break;
         case ContentEditableType::PlaintextOnly:
-            userModifyValue = CSSValueReadWritePlaintextOnly;
+            userModifyValue = CSSValueID::ReadWritePlaintextOnly;
             [[fallthrough]];
         case ContentEditableType::True:
-            addPropertyToPresentationalHintStyle(style, CSSPropertyOverflowWrap, CSSValueBreakWord);
-            addPropertyToPresentationalHintStyle(style, CSSPropertyWebkitNbspMode, CSSValueSpace);
-            addPropertyToPresentationalHintStyle(style, CSSPropertyLineBreak, CSSValueAfterWhiteSpace);
+            addPropertyToPresentationalHintStyle(style, CSSPropertyID::OverflowWrap, CSSValueID::BreakWord);
+            addPropertyToPresentationalHintStyle(style, CSSPropertyID::WebkitNbspMode, CSSValueID::Space);
+            addPropertyToPresentationalHintStyle(style, CSSPropertyID::LineBreak, CSSValueID::AfterWhiteSpace);
 #if PLATFORM(IOS_FAMILY)
-            addPropertyToPresentationalHintStyle(style, CSSPropertyWebkitTextSizeAdjust, CSSValueNone);
+            addPropertyToPresentationalHintStyle(style, CSSPropertyID::WebkitTextSizeAdjust, CSSValueID::None);
 #endif
             break;
         }
-        addPropertyToPresentationalHintStyle(style, CSSPropertyWebkitUserModify, userModifyValue);
+        addPropertyToPresentationalHintStyle(style, CSSPropertyID::WebkitUserModify, userModifyValue);
         break;
     }
     case AttributeNames::hiddenAttr:
         if (document().settings().hiddenUntilFoundEnabled() && equalIgnoringASCIICase(value, "until-found"_s))
-            addPropertyToPresentationalHintStyle(style, CSSPropertyContentVisibility, CSSValueHidden);
+            addPropertyToPresentationalHintStyle(style, CSSPropertyID::ContentVisibility, CSSValueID::Hidden);
         else
-            addPropertyToPresentationalHintStyle(style, CSSPropertyDisplay, CSSValueNone);
+            addPropertyToPresentationalHintStyle(style, CSSPropertyID::Display, CSSValueID::None);
         break;
     case AttributeNames::draggableAttr:
         if (equalLettersIgnoringASCIICase(value, "true"_s))
-            addPropertyToPresentationalHintStyle(style, CSSPropertyWebkitUserDrag, CSSValueElement);
+            addPropertyToPresentationalHintStyle(style, CSSPropertyID::WebkitUserDrag, CSSValueID::Element);
         else if (equalLettersIgnoringASCIICase(value, "false"_s))
-            addPropertyToPresentationalHintStyle(style, CSSPropertyWebkitUserDrag, CSSValueNone);
+            addPropertyToPresentationalHintStyle(style, CSSPropertyID::WebkitUserDrag, CSSValueID::None);
         break;
     case AttributeNames::dirAttr:
         if (equalLettersIgnoringASCIICase(value, "auto"_s))
-            addPropertyToPresentationalHintStyle(style, CSSPropertyUnicodeBidi, unicodeBidiAttributeForDirAuto(*this));
+            addPropertyToPresentationalHintStyle(style, CSSPropertyID::UnicodeBidi, unicodeBidiAttributeForDirAuto(*this));
         else if (equalLettersIgnoringASCIICase(value, "rtl"_s) || equalLettersIgnoringASCIICase(value, "ltr"_s)) {
-            addPropertyToPresentationalHintStyle(style, CSSPropertyDirection, value);
+            addPropertyToPresentationalHintStyle(style, CSSPropertyID::Direction, value);
             if (!hasTagName(bdiTag) && !hasTagName(bdoTag) && !hasTagName(outputTag))
-                addPropertyToPresentationalHintStyle(style, CSSPropertyUnicodeBidi, CSSValueIsolate);
+                addPropertyToPresentationalHintStyle(style, CSSPropertyID::UnicodeBidi, CSSValueID::Isolate);
         }
         break;
     case AttributeNames::XML::langAttr:
@@ -404,6 +412,10 @@ void HTMLElement::attributeChanged(const QualifiedName& name, const AtomString& 
     case AttributeNames::inertAttr:
         invalidateStyle();
         return;
+    case AttributeNames::drawableAttr:
+        if (document().settings().htmlInCanvasEnabled())
+            invalidateStyleAndRenderersForSubtree();
+        return;
     case AttributeNames::inputmodeAttr:
         if (Ref document = this->document(); this == document->focusedElement()) {
             if (RefPtr page = document->page())
@@ -451,6 +463,25 @@ void HTMLElement::removingSteps(RemovalType removalType, ContainerNode& oldParen
     StyledElement::removingSteps(removalType, oldParentOfRemovedTree);
 }
 
+void HTMLElement::movingSteps(MovingType movingType, ContainerNode& oldParent, Node& subtreeRoot)
+{
+    StyledElement::movingSteps(movingType, oldParent, subtreeRoot);
+
+    RefPtr formAssociatedElement = asFormAssociatedElement();
+    if (!formAssociatedElement)
+        return;
+
+    RefPtr listedElement = formAssociatedElement->isFormListedElement() ? asFormListedElement() : nullptr;
+    if (listedElement && movingType.didInsertIntoNewTreeScope)
+        listedElement->formAttributeTreeScopeChanged();
+
+    bool hasFormAttribute = listedElement && hasAttributeWithoutSynchronization(formAttr);
+    if (RefPtr form = formAssociatedElement->form(); form && !hasFormAttribute && subtreeRoot.isShadowIncludingInclusiveAncestorOf(*form))
+        return;
+
+    formAssociatedElement->resetFormOwner(FallbackToCurrentForm::No);
+}
+
 static Ref<DocumentFragment> textToFragment(Document& document, const String& text)
 {
     Ref fragment = DocumentFragment::create(document);
@@ -492,12 +523,10 @@ static Ref<DocumentFragment> textToFragment(Document& document, const String& te
 // http://www.whatwg.org/specs/web-apps/current-work/multipage/common-dom-interfaces.html#limited-to-only-known-values
 static inline const AtomString& toValidDirValue(const AtomString& value)
 {
-    static MainThreadNeverDestroyed<const AtomString> ltrValue("ltr"_s);
-    static MainThreadNeverDestroyed<const AtomString> rtlValue("rtl"_s);
     if (equalLettersIgnoringASCIICase(value, "ltr"_s))
-        return ltrValue;
+        return ltrAtom();
     if (equalLettersIgnoringASCIICase(value, "rtl"_s))
-        return rtlValue;
+        return rtlAtom();
     if (equalLettersIgnoringASCIICase(value, "auto"_s))
         return autoAtom();
     return nullAtom();
@@ -511,6 +540,13 @@ const AtomString& HTMLElement::dir() const
 ExceptionOr<void> HTMLElement::setInnerText(String&& text)
 {
     // FIXME: This doesn't take whitespace collapsing into account at all.
+
+#if PLATFORM(COCOA) || USE(ATSPI)
+    if (UserGestureIndicator::processingUserGesture() && hasEditableStyle() && !isTextControlInnerTextElement()) {
+        if (CheckedPtr cache = protect(document())->existingAXObjectCache())
+            cache->deferTypingNotificationForEditableTextReplacement(*this, textContent());
+    }
+#endif
 
     if (!text.contains([](char16_t c) { return c == '\n' || c == '\r'; })) {
         stringReplaceAll(WTF::move(text));
@@ -597,9 +633,9 @@ void HTMLElement::applyAspectRatioWithoutDimensionalRulesFromWidthAndHeightAttri
 
 void HTMLElement::addParsedWidthAndHeightToAspectRatioList(double width, double height, MutableStyleProperties& style)
 {
-    style.setProperty(CSSPropertyAspectRatio,
+    style.setProperty(CSSPropertyID::AspectRatio,
         CSSValueList::createSpaceSeparated(
-            CSSKeywordValue::create(CSSValueAuto),
+            CSSKeywordValue::create(CSSValueID::Auto),
             CSSRatioValue::create(CSS::Ratio { width, height })
         )
     );
@@ -609,33 +645,33 @@ void HTMLElement::applyAlignmentAttributeToStyle(const AtomString& alignment, Mu
 {
     // Vertical alignment with respect to the current baseline of the text
     // right or left means floating images.
-    CSSValueID floatValue = CSSValueInvalid;
-    CSSValueID verticalAlignValue = CSSValueInvalid;
+    CSSValueID floatValue = CSSValueID::Invalid;
+    CSSValueID verticalAlignValue = CSSValueID::Invalid;
 
     if (equalLettersIgnoringASCIICase(alignment, "absmiddle"_s) || equalLettersIgnoringASCIICase(alignment, "abscenter"_s))
-        verticalAlignValue = CSSValueMiddle;
+        verticalAlignValue = CSSValueID::Middle;
     else if (equalLettersIgnoringASCIICase(alignment, "absbottom"_s))
-        verticalAlignValue = CSSValueBottom;
+        verticalAlignValue = CSSValueID::Bottom;
     else if (equalLettersIgnoringASCIICase(alignment, "left"_s)) {
-        floatValue = CSSValueLeft;
-        verticalAlignValue = CSSValueTop;
+        floatValue = CSSValueID::Left;
+        verticalAlignValue = CSSValueID::Top;
     } else if (equalLettersIgnoringASCIICase(alignment, "right"_s)) {
-        floatValue = CSSValueRight;
-        verticalAlignValue = CSSValueTop;
+        floatValue = CSSValueID::Right;
+        verticalAlignValue = CSSValueID::Top;
     } else if (equalLettersIgnoringASCIICase(alignment, "top"_s))
-        verticalAlignValue = CSSValueTop;
+        verticalAlignValue = CSSValueID::Top;
     else if (equalLettersIgnoringASCIICase(alignment, "middle"_s) || equalLettersIgnoringASCIICase(alignment, "center"_s))
-        verticalAlignValue = CSSValueWebkitBaselineMiddle;
+        verticalAlignValue = CSSValueID::WebkitBaselineMiddle;
     else if (equalLettersIgnoringASCIICase(alignment, "bottom"_s))
-        verticalAlignValue = CSSValueBaseline;
+        verticalAlignValue = CSSValueID::Baseline;
     else if (equalLettersIgnoringASCIICase(alignment, "texttop"_s))
-        verticalAlignValue = CSSValueTextTop;
+        verticalAlignValue = CSSValueID::TextTop;
 
-    if (floatValue != CSSValueInvalid)
-        addPropertyToPresentationalHintStyle(style, CSSPropertyFloat, floatValue);
+    if (floatValue != CSSValueID::Invalid)
+        addPropertyToPresentationalHintStyle(style, CSSPropertyID::Float, floatValue);
 
-    if (verticalAlignValue != CSSValueInvalid)
-        addPropertyToPresentationalHintStyle(style, CSSPropertyVerticalAlign, verticalAlignValue);
+    if (verticalAlignValue != CSSValueID::Invalid)
+        addVerticalAlignToPresentationalHintStyle(style, verticalAlignValue);
 }
 
 bool HTMLElement::hasCustomFocusLogic() const
@@ -772,6 +808,28 @@ String HTMLElement::title() const
     return attributeWithoutSynchronization(titleAttr);
 }
 
+// https://html.spec.whatwg.org/multipage/form-elements.html#get-html-aware-text-content
+String HTMLElement::htmlAwareTextContent(const Element& element, IncludeAltText includeAltText)
+{
+    StringBuilder text;
+    for (RefPtr node = element.firstChild(); node;) {
+        if (isScriptElement(*node)) {
+            node = NodeTraversal::nextSkippingChildren(*node, &element);
+            continue;
+        }
+        if (RefPtr textNode = dynamicDowncast<Text>(*node))
+            text.append(textNode->data());
+        if (RefPtr image = dynamicDowncast<HTMLImageElement>(*node)) {
+            if (includeAltText == IncludeAltText::Yes)
+                text.append(image->attributeWithoutSynchronization(altAttr));
+            node = NodeTraversal::nextSkippingChildren(*node, &element);
+            continue;
+        }
+        node = NodeTraversal::next(*node, &element);
+    }
+    return text.toString().simplifyWhiteSpace(isASCIIWhitespace);
+}
+
 bool HTMLElement::translate() const
 {
     for (Ref element : lineageOfType<HTMLElement>(*this)) {
@@ -802,13 +860,13 @@ void HTMLElement::addHTMLLengthToStyle(MutableStyleProperties& style, CSSPropert
         return;
     if (dimensionValue->type == HTMLDimension::Type::Percentage) {
         if (allowPercentage == AllowPercentage::Yes)
-            addPropertyToPresentationalHintStyle(style, propertyID, dimensionValue->number, CSSUnitType::CSS_PERCENTAGE);
+            addPropertyToPresentationalHintStyle(style, propertyID, dimensionValue->number, CSSUnitType::Percentage);
         return;
     }
     if (useCSSPX == UseCSSPXAsUnitType::Yes)
-        addPropertyToPresentationalHintStyle(style, propertyID, dimensionValue->number, CSSUnitType::CSS_PX);
+        addPropertyToPresentationalHintStyle(style, propertyID, dimensionValue->number, CSSUnitType::Px);
     else
-        addPropertyToPresentationalHintStyle(style, propertyID, dimensionValue->number, CSSUnitType::CSS_NUMBER);
+        addPropertyToPresentationalHintStyle(style, propertyID, dimensionValue->number, CSSUnitType::Number);
 }
 
 // https://www.w3.org/TR/html4/sgml/dtd.html#Length, including pixel and percentage values.
@@ -836,7 +894,7 @@ void HTMLElement::addHTMLPixelLengthToStyle(MutableStyleProperties& style, CSSPr
     auto result = parseHTMLNonNegativeInteger(value);
     if (!result)
         return;
-    addPropertyToPresentationalHintStyle(style, propertyID, result.value(), CSSUnitType::CSS_PX);
+    addPropertyToPresentationalHintStyle(style, propertyID, result.value(), CSSUnitType::Px);
 }
 
 // This is specific to <marquee> attributes, including pixel and CSS_NUMBER values.
@@ -1128,7 +1186,8 @@ static ExceptionOr<bool> checkPopoverValidity(HTMLElement& element, PopoverVisib
     if (auto* dialog = dynamicDowncast<HTMLDialogElement>(element); dialog && dialog->isModal())
         return Exception { ExceptionCode::InvalidStateError, "Element is a modal <dialog> element"_s };
 
-    if (!protect(element.document())->isFullyActive())
+    // Hiding must still work after the document is deactivated; only showing is rejected.
+    if (expectedState == PopoverVisibilityState::Hidden && !protect(element.document())->isFullyActive())
         return Exception { ExceptionCode::InvalidStateError, "Invalid for popovers within documents that are not fully active"_s };
 
 #if ENABLE(FULLSCREEN_API)
@@ -1180,7 +1239,7 @@ ExceptionOr<void> HTMLElement::showPopover(const ShowPopoverOptions& options)
     // handler) is not allowed. See popover-open-in-beforetoggle.html.
     if (document().isRunningPopoverShowOrHide())
         return Exception { ExceptionCode::InvalidStateError, "Cannot show a popover while a popover is being shown or hidden"_s };
-    return showPopoverInternal(options.source.get());
+    return showPopoverInternal(protect(options.source).get());
 }
 
 ExceptionOr<void> HTMLElement::showPopoverInternal(HTMLElement* source)
@@ -1284,8 +1343,8 @@ ExceptionOr<void> HTMLElement::showPopoverInternal(HTMLElement* source)
         popoverData->setPreviouslyFocusedElement(nullptr);
 
     Style::PseudoClassChangeInvalidation styleInvalidation(*this, CSSSelector::PseudoClass::PopoverOpen, true);
-    if (auto* popoverData = this->popoverData())
-        popoverData->setVisibilityState(PopoverVisibilityState::Showing);
+    if (popoverData())
+        setPopoverVisibilityState(PopoverVisibilityState::Showing);
 
     runPopoverFocusingSteps(*this);
 
@@ -1335,7 +1394,7 @@ ExceptionOr<void> HTMLElement::hidePopoverInternal(FocusPreviousElement focusPre
     if (popoverState() == PopoverState::Auto && !popoverData()->showingAsHint()) {
         document->hideAutoPopoversUntil(this, focusPreviousElement, fireEvents);
 
-        check = checkPopoverValidity(*this, PopoverVisibilityState::Showing);
+        check = checkPopoverValidity(*this, PopoverVisibilityState::Showing, document.ptr());
         if (check.hasException())
             return check.releaseException();
         if (!check.returnValue())
@@ -1371,7 +1430,7 @@ ExceptionOr<void> HTMLElement::hidePopoverInternal(FocusPreviousElement focusPre
             Event::IsCancelable::No));
     }
 
-    check = checkPopoverValidity(*this, PopoverVisibilityState::Showing);
+    check = checkPopoverValidity(*this, PopoverVisibilityState::Showing, document.ptr());
     if (check.hasException())
         return check.releaseException();
     if (!check.returnValue())
@@ -1385,8 +1444,7 @@ ExceptionOr<void> HTMLElement::hidePopoverInternal(FocusPreviousElement focusPre
     std::optional<Style::PseudoClassChangeInvalidation> styleInvalidation;
     if (parentNode())
         styleInvalidation.emplace(*this, CSSSelector::PseudoClass::PopoverOpen, false);
-    popoverWasHidden();
-    popoverData()->setVisibilityState(PopoverVisibilityState::Hidden);
+    setPopoverVisibilityState(PopoverVisibilityState::Hidden);
     popoverData()->setShowingAsHint(false);
     popoverData()->setHintStackParent(nullptr);
 
@@ -1399,18 +1457,29 @@ ExceptionOr<void> HTMLElement::hidePopoverInternal(FocusPreviousElement focusPre
             options.preventScroll = true;
             element->focus(options);
         }
-        popoverData()->setPreviouslyFocusedElement(nullptr);
+
+        if (auto* popoverData = this->popoverData())
+            popoverData->setPreviouslyFocusedElement(nullptr);
     }
 
     if (CheckedPtr cache = document->existingAXObjectCache())
         cache->onPopoverToggle(*this);
 
-    if (RefPtr closeWatcher = popoverData()->closeWatcher()) {
-        closeWatcher->destroy();
-        popoverData()->setCloseWatcher(nullptr);
+    if (auto* popoverData = this->popoverData()) {
+        if (RefPtr closeWatcher = popoverData->closeWatcher()) {
+            closeWatcher->destroy();
+            popoverData->setCloseWatcher(nullptr);
+        }
     }
 
+    popoverWasHidden();
+
     return { };
+}
+
+void HTMLElement::setPopoverVisibilityState(PopoverVisibilityState visibilityState)
+{
+    popoverData()->setVisibilityState(visibilityState);
 }
 
 ExceptionOr<void> HTMLElement::hidePopover()
@@ -1532,9 +1601,19 @@ void HTMLElement::setPopover(const AtomString& value)
     setAttributeWithoutSynchronization(HTMLNames::popoverAttr, value);
 }
 
-SelectionRenderingBehavior HTMLElement::selectionRenderingBehavior(const Node* node)
+SelectionRenderingBehavior HTMLElement::selectionRenderingBehavior(const Node* node, const FloatQuad& quad)
 {
-    return ImageOverlay::isOverlayText(node) ? SelectionRenderingBehavior::UseIndividualQuads : SelectionRenderingBehavior::CoalesceBoundingRects;
+    if (ImageOverlay::isOverlayText(node))
+        return SelectionRenderingBehavior::UseIndividualQuads;
+
+#if ENABLE(SPATIAL_PORTAL)
+    if (node && !quad.isRectilinear() && SpatialPortalController::isNodeInSpatialPortal(*node))
+        return SelectionRenderingBehavior::UseIndividualQuads;
+#else
+    UNUSED_PARAM(quad);
+#endif
+
+    return SelectionRenderingBehavior::CoalesceBoundingRects;
 }
 
 } // namespace WebCore
@@ -1546,7 +1625,7 @@ void dumpInnerHTML(WebCore::HTMLElement*);
 
 void dumpInnerHTML(WebCore::HTMLElement* element)
 {
-    SAFE_PRINTF("%s\n", element->innerHTML().ascii());
+    SAFE_PRINTF("%s\n", element->innerHTML());
 }
 
 #endif

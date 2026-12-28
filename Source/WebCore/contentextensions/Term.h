@@ -31,13 +31,12 @@
 #include <WebCore/NFA.h>
 #include <unicode/utypes.h>
 #include <wtf/ASCIICType.h>
+#include <wtf/Borrow.h>
 #include <wtf/Hasher.h>
 #include <wtf/Vector.h>
 #include <wtf/text/StringBuilder.h>
 
-namespace WebCore {
-
-namespace ContentExtensions {
+namespace WebCore::ContentExtensions {
 
 enum class AtomQuantifier : uint8_t {
     One,
@@ -620,18 +619,19 @@ inline void Term::generateSubgraphForAtom(NFA& nfa, ImmutableCharNFANodeBuilder&
             return;
         }
 
-        if (m_atomData.group.terms.size() == 1) {
-            m_atomData.group.terms.first().generateGraph(nfa, source, destination);
+        Borrow terms { m_atomData.group.terms };
+        if (terms->size() == 1) {
+            terms->first().generateGraph(nfa, source, destination);
             return;
         }
 
-        ImmutableCharNFANodeBuilder lastTarget = m_atomData.group.terms.first().generateGraph(nfa, source, ActionList());
-        for (unsigned i = 1; i < m_atomData.group.terms.size() - 1; ++i) {
-            const Term& currentTerm = m_atomData.group.terms[i];
+        ImmutableCharNFANodeBuilder lastTarget = terms->first().generateGraph(nfa, source, ActionList());
+        for (unsigned i = 1; i < terms->size() - 1; ++i) {
+            const auto& currentTerm = terms[i];
             ImmutableCharNFANodeBuilder newNode = currentTerm.generateGraph(nfa, lastTarget, ActionList());
             lastTarget = WTF::move(newNode);
         }
-        const Term& lastTerm = m_atomData.group.terms.last();
+        const Term& lastTerm = terms->last();
         lastTerm.generateGraph(nfa, lastTarget, destination);
         break;
     }
@@ -665,7 +665,6 @@ inline size_t Term::memoryUsed() const
 }
 #endif
 
-} // namespace ContentExtensions
-} // namespace WebCore
+} // namespace WebCore::ContentExtensions
 
 #endif // ENABLE(CONTENT_EXTENSIONS)

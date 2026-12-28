@@ -51,6 +51,7 @@
 #include "PointerLockManager.h"
 #include "ScreenManager.h"
 #include "ToplevelWindow.h"
+#include "TouchActionPanFilter.h"
 #include "ViewGestureController.h"
 #include "WebEventFactory.h"
 #include "WebInspectorUIProxy.h"
@@ -78,6 +79,7 @@
 #include <WebCore/Scrollbar.h>
 #include <WebCore/SkiaUtilities.h>
 #include <WebCore/SystemSettings.h>
+#include <WebCore/TouchAction.h>
 #include <cmath>
 #include <gdk/gdk.h>
 #include <gdk/gdkkeysyms.h>
@@ -91,10 +93,12 @@
 #include <wtf/MathExtras.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/NotFound.h>
+#include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/RunLoopSourcePriority.h>
 #include <wtf/glib/WTFGType.h>
 #include <wtf/text/CString.h>
+#include <wtf/text/MakeString.h>
 
 #if ENABLE(FULLSCREEN_API)
 #include "WebFullScreenManagerProxy.h"
@@ -316,7 +320,7 @@ struct _WebKitWebViewBasePrivate {
 #if !USE(GTK4)
     ClickCounter clickCounter;
 #endif
-    CString tooltipText;
+    UTF8CString tooltipText;
     IntRect tooltipArea;
     WebHitTestResultData::IsScrollbar mouseIsOverScrollbar;
 #if USE(GTK4)
@@ -372,7 +376,7 @@ struct _WebKitWebViewBasePrivate {
 
 #if GTK_CHECK_VERSION(3, 24, 0)
     GtkWidget* emojiChooser;
-    CompletionHandler<void(String)> emojiChooserCompletionHandler;
+    CompletionHandler<void(String&&)> emojiChooserCompletionHandler;
     RunLoop::Timer releaseEmojiChooserTimer;
 #endif
 
@@ -381,6 +385,10 @@ struct _WebKitWebViewBasePrivate {
     bool isLongPressed;
     bool isBeingDragged;
     bool pageGrabbedTouch;
+    // The touch actions of the current touch sequence. They come from the web process after the
+    // gestures have started, so until then, the gestures behave as with touch-action: auto.
+    OptionSet<TouchAction> touchActions { TouchAction::Auto };
+    TouchActionPanFilter touchActionPanFilter;
 
     // Synthesized touches bypass the GTK gestures, so their taps are recognized separately.
     struct SyntheticTap {
@@ -471,7 +479,11 @@ static void webkitWebViewBaseUpdateDisplayID(WebKitWebViewBase* webViewBase, Gdk
     if (!monitor)
         return;
 
-    auto displayID = ScreenManager::singleton().displayID(monitor);
+    RefPtr screen = ScreenManager::singleton().screen(monitor);
+    if (!screen)
+        return;
+
+    auto displayID = screen->id();
     if (displayID == webViewBase->priv->displayID)
         return;
 
@@ -843,10 +855,10 @@ void webkitWebViewBaseRemoveWebInspector(WebKitWebViewBase* webViewBase, GtkWidg
 }
 
 #if GTK_CHECK_VERSION(3, 24, 0)
-static void webkitWebViewBaseCompleteEmojiChooserRequest(WebKitWebViewBase* webView, const String& text)
+static void webkitWebViewBaseCompleteEmojiChooserRequest(WebKitWebViewBase* webView, String&& text)
 {
     if (auto completionHandler = std::exchange(webView->priv->emojiChooserCompletionHandler, nullptr))
-        completionHandler(text);
+        completionHandler(WTF::move(text));
 }
 #endif
 
@@ -878,7 +890,7 @@ static void webkitWebViewBaseDispose(GObject* gobject)
     SystemSettings::singleton().removeObserver(webView);
     webkitWebViewBaseSetToplevelOnScreenWindow(webView, nullptr);
 #if GTK_CHECK_VERSION(3, 24, 0)
-    webkitWebViewBaseCompleteEmojiChooserRequest(webView, emptyString());
+    webkitWebViewBaseCompleteEmojiChooserRequest(webView, String { emptyString() });
 #endif
     if (webView->priv->pointerLockManager) {
         webView->priv->pointerLockManager->unlock();
@@ -1220,7 +1232,7 @@ static gboolean webkitWebViewBaseKeyPressEvent(GtkWidget* widget, GdkEventKey* k
 
     auto filterResult = priv->inputMethodFilter.filterKeyEvent(reinterpret_cast<GdkEvent*>(keyEvent));
     if (!filterResult.handled) {
-        priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent(reinterpret_cast<GdkEvent*>(keyEvent), filterResult.keyText, isAutoRepeat,
+        priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent::create(reinterpret_cast<GdkEvent*>(keyEvent), filterResult.keyText, isAutoRepeat,
             priv->keyBindingTranslator.commandsForKeyEvent(keyEvent)));
     }
 
@@ -1235,7 +1247,7 @@ static gboolean webkitWebViewBaseKeyReleaseEvent(GtkWidget* widget, GdkEventKey*
     priv->keyAutoRepeatHandler.keyRelease();
 
     if (!priv->inputMethodFilter.filterKeyEvent(reinterpret_cast<GdkEvent*>(keyEvent)).handled)
-        priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent(reinterpret_cast<GdkEvent*>(keyEvent), { }, false, { }));
+        priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent::create(reinterpret_cast<GdkEvent*>(keyEvent), { }, false, { }));
 
     return GDK_EVENT_STOP;
 }
@@ -1295,7 +1307,7 @@ static gboolean webkitWebViewBaseKeyPressed(WebKitWebViewBase* webViewBase, unsi
 
     auto filterResult = priv->inputMethodFilter.filterKeyEvent(event);
     if (!filterResult.handled) {
-        priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent(event, filterResult.keyText, isAutoRepeat,
+        priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent::create(event, filterResult.keyText, isAutoRepeat,
             priv->keyBindingTranslator.commandsForKeyEvent(GTK_EVENT_CONTROLLER_KEY(controller))));
     }
 
@@ -1310,7 +1322,7 @@ static void webkitWebViewBaseKeyReleased(WebKitWebViewBase* webViewBase, unsigne
 
     auto* event = gtk_event_controller_get_current_event(controller);
     if (!priv->inputMethodFilter.filterKeyEvent(event).handled)
-        priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent(event, { }, false, { }));
+        priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent::create(event, { }, false, { }));
 }
 #endif
 
@@ -1365,7 +1377,7 @@ static void webkitWebViewBaseHandleMouseEvent(WebKitWebViewBase* webViewBase, Gd
         ASSERT_NOT_REACHED();
     }
 
-    priv->pageProxy->handleMouseEvent(NativeWebMouseEvent(event, clickCount, movementDelta));
+    priv->pageProxy->handleMouseEvent(NativeWebMouseEvent::create(event, clickCount, movementDelta));
 }
 
 static gboolean webkitWebViewBaseButtonPressEvent(GtkWidget* widget, GdkEventButton* event)
@@ -1426,7 +1438,7 @@ static void webkitWebViewBaseButtonPressed(WebKitWebViewBase* webViewBase, int c
         priv->contextMenuEvent = event;
 #endif
 
-    priv->pageProxy->handleMouseEvent(NativeWebMouseEvent(event, DoublePoint(x, y), clickCount, std::nullopt));
+    priv->pageProxy->handleMouseEvent(NativeWebMouseEvent::create(event, DoublePoint(x, y), clickCount, std::nullopt));
 }
 
 static void webkitWebViewBaseButtonReleased(WebKitWebViewBase* webViewBase, int clickCount, double x, double y, GtkGesture* gesture)
@@ -1442,7 +1454,7 @@ static void webkitWebViewBaseButtonReleased(WebKitWebViewBase* webViewBase, int 
     auto* sequence = gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture));
     gtk_gesture_set_sequence_state(gesture, sequence, GTK_EVENT_SEQUENCE_CLAIMED);
 
-    priv->pageProxy->handleMouseEvent(NativeWebMouseEvent(gtk_gesture_get_last_event(gesture, sequence), DoublePoint(x, y), clickCount, std::nullopt));
+    priv->pageProxy->handleMouseEvent(NativeWebMouseEvent::create(gtk_gesture_get_last_event(gesture, sequence), DoublePoint(x, y), clickCount, std::nullopt));
 }
 #endif
 
@@ -1545,7 +1557,7 @@ static gboolean webkitWebViewBaseScrollEvent(GtkWidget* widget, GdkEventScroll* 
 
     FloatSize delta = wheelTicks.scaled(stepX, stepY);
 
-    priv->pageProxy->handleNativeWheelEvent(NativeWebWheelEvent(event, position, globalPosition, delta, wheelTicks, phase, WebWheelEvent::Phase::None, hasPreciseScrollingDeltas));
+    priv->pageProxy->handleNativeWheelEvent(NativeWebWheelEvent::create(event, position, globalPosition, delta, wheelTicks, phase, WebWheelEvent::Phase::None, hasPreciseScrollingDeltas));
 
     return GDK_EVENT_STOP;
 }
@@ -1621,7 +1633,7 @@ static gboolean handleScroll(WebKitWebViewBase* webViewBase, double deltaX, doub
     delta = wheelTicks.scaled(stepX, stepY);
 #endif
 
-    priv->pageProxy->handleNativeWheelEvent(NativeWebWheelEvent(event, position, position, delta, wheelTicks, phase, WebWheelEvent::Phase::None, hasPreciseScrollingDeltas));
+    priv->pageProxy->handleNativeWheelEvent(NativeWebWheelEvent::create(event, position, position, delta, wheelTicks, phase, WebWheelEvent::Phase::None, hasPreciseScrollingDeltas));
 
     return GDK_EVENT_STOP;
 }
@@ -1641,6 +1653,25 @@ static void webkitWebViewBaseScrollEnd(WebKitWebViewBase* webViewBase, GtkEventC
     handleScroll(webViewBase, 0, 0, true, controller);
 }
 #endif
+
+// Returns a point just outside the view, to synthesize a mouse event that lets WebCore know the pointer left it.
+// It takes the edge of the view closest to the last known pointer position and goes one pixel past it. This is not
+// necessarily the closest point outside the view, but it's simple to calculate and surely good enough.
+static IntPoint pointOutsideViewClosestTo(const IntPoint& position, const IntSize& viewSize)
+{
+    int xDistanceFromRightEdge = viewSize.width() - position.x();
+    int yDistanceFromBottomEdge = viewSize.height() - position.y();
+    if (position.x() <= xDistanceFromRightEdge && position.x() <= position.y() && position.x() <= yDistanceFromBottomEdge)
+        return { -1, position.y() };
+    if (xDistanceFromRightEdge <= position.x() && xDistanceFromRightEdge <= position.y() && xDistanceFromRightEdge <= yDistanceFromBottomEdge)
+        return { viewSize.width(), position.y() };
+    if (position.y() <= position.x() && position.y() <= xDistanceFromRightEdge && position.y() <= yDistanceFromBottomEdge)
+        return { position.x(), -1 };
+    ASSERT(yDistanceFromBottomEdge <= position.x());
+    ASSERT(yDistanceFromBottomEdge <= position.y());
+    ASSERT(yDistanceFromBottomEdge <= xDistanceFromRightEdge);
+    return { position.x(), viewSize.height() };
+}
 
 #if !USE(GTK4)
 #if ENABLE(CONTEXT_MENUS)
@@ -1722,6 +1753,16 @@ static gboolean webkitWebViewBaseCrossingNotifyEvent(GtkWidget* widget, GdkEvent
     else if (y >= height && y < height + 1)
         y = height + 1;
 
+    // On Wayland, leave events carry no position: GDK fills them with the last known pointer position, which is still
+    // inside the view when the pointer leaves quickly, so WebCore would keep hovering the element under it. Use a point
+    // just outside the edge closest to that position instead, like webkitWebViewBaseLeave() does for GTK4.
+    if (crossingEvent->type == GDK_LEAVE_NOTIFY && crossingEvent->mode == GDK_CROSSING_NORMAL && crossingEvent->detail != GDK_NOTIFY_INFERIOR
+        && x >= 0 && x < width && y >= 0 && y < height) {
+        auto pointOutside = pointOutsideViewClosestTo(roundedIntPoint(DoublePoint(x, y)), IntSize(allocation.width, allocation.height));
+        x = pointOutside.x();
+        y = pointOutside.y();
+    }
+
     GdkEvent* event = reinterpret_cast<GdkEvent*>(crossingEvent);
     GUniquePtr<GdkEvent> copiedEvent;
     if (x != xEvent || y != yEvent) {
@@ -1751,7 +1792,7 @@ static void webkitWebViewBaseEnter(WebKitWebViewBase* webViewBase, double x, dou
         return;
 #endif
 
-    priv->pageProxy->handleMouseEvent(NativeWebMouseEvent(DoublePoint(x, y)));
+    priv->pageProxy->handleMouseEvent(NativeWebMouseEvent::create(DoublePoint(x, y)));
 }
 
 static gboolean webkitWebViewBaseMotion(WebKitWebViewBase* webViewBase, double x, double y, GtkEventController* controller)
@@ -1772,7 +1813,7 @@ static gboolean webkitWebViewBaseMotion(WebKitWebViewBase* webViewBase, double x
         movementDelta = motionEvent.position - priv->lastMotionEvent->position;
     priv->lastMotionEvent = WTF::move(motionEvent);
 
-    webViewBase->priv->pageProxy->handleMouseEvent(NativeWebMouseEvent(event, DoublePoint(x, y), 0, movementDelta));
+    webViewBase->priv->pageProxy->handleMouseEvent(NativeWebMouseEvent::create(event, DoublePoint(x, y), 0, movementDelta));
 
     return GDK_EVENT_PROPAGATE;
 }
@@ -1794,32 +1835,9 @@ static void webkitWebViewBaseLeave(WebKitWebViewBase* webViewBase, GtkEventContr
     if (!priv->lastMotionEvent)
         return;
 
-    // We need to synthesize a fake mouse event here to let WebCore know that the mouse has left the
-    // web view. Let's compute a point outside the web view that is close to the previous
-    // coordinates of the pointer before it left the web view. First we'll figure out which
-    // coordinate is closest to an edge of the web view, then we'll adjust the coordinate to be one
-    // pixel outside the view. This is not necessarily the closest point outside the web view, but
-    // it's simple to calculate and surely good enough.
-
-    int previousX = std::round(priv->lastMotionEvent->position.x());
-    int previousY = std::round(priv->lastMotionEvent->position.y());
-    int width = gtk_widget_get_width(GTK_WIDGET(webViewBase));
-    int height = gtk_widget_get_height(GTK_WIDGET(webViewBase));
-    int xDistanceFromRightEdge = width - previousX;
-    int yDistanceFromBottomEdge = height - previousY;
-
-    if (previousX <= xDistanceFromRightEdge && previousX <= previousY && previousX <= yDistanceFromBottomEdge)
-        priv->pageProxy->handleMouseEvent(NativeWebMouseEvent(DoublePoint(-1, previousY)));
-    else if (xDistanceFromRightEdge <= previousX && xDistanceFromRightEdge <= previousY && xDistanceFromRightEdge <= yDistanceFromBottomEdge)
-        priv->pageProxy->handleMouseEvent(NativeWebMouseEvent(DoublePoint(width, previousY)));
-    else if (previousY <= previousX && previousY <= xDistanceFromRightEdge && previousY <= yDistanceFromBottomEdge)
-        priv->pageProxy->handleMouseEvent(NativeWebMouseEvent(DoublePoint(previousX, -1)));
-    else {
-        ASSERT(yDistanceFromBottomEdge <= previousX);
-        ASSERT(yDistanceFromBottomEdge <= previousY);
-        ASSERT(yDistanceFromBottomEdge <= xDistanceFromRightEdge);
-        priv->pageProxy->handleMouseEvent(NativeWebMouseEvent(DoublePoint(previousX, height)));
-    }
+    IntSize viewSize(gtk_widget_get_width(GTK_WIDGET(webViewBase)), gtk_widget_get_height(GTK_WIDGET(webViewBase)));
+    auto pointOutside = pointOutsideViewClosestTo(roundedIntPoint(priv->lastMotionEvent->position), viewSize);
+    priv->pageProxy->handleMouseEvent(NativeWebMouseEvent::create(DoublePoint(pointOutside)));
 }
 #endif
 
@@ -1892,8 +1910,7 @@ static void webkitWebViewBaseCancelTouchSequences(WebKitWebViewBase* webViewBase
     if (priv->touchEvents.isEmpty())
         return;
 
-    Vector<WebPlatformTouchPoint> touchPoints;
-    touchPoints.reserveInitialCapacity(priv->touchEvents.size());
+    Vector<WebPlatformTouchPoint> touchPoints(ReserveCapacityTag { }, priv->touchEvents.size());
     GtkWidget* widget = GTK_WIDGET(webViewBase);
     for (const auto& it : priv->touchEvents)
         appendTouchEvent(widget, touchPoints, it.value.get(), WebPlatformTouchPoint::State::Cancelled);
@@ -1901,7 +1918,7 @@ static void webkitWebViewBaseCancelTouchSequences(WebKitWebViewBase* webViewBase
     priv->touchEvents.clear();
     priv->pageGrabbedTouch = false;
 
-    priv->pageProxy->handleTouchEvent(nullptr, NativeWebTouchEvent(WebEventType::TouchCancel, { }, WTF::move(touchPoints)));
+    priv->pageProxy->handleTouchEvent(nullptr, NativeWebTouchEvent::create(WebEventType::TouchCancel, { }, WTF::move(touchPoints)));
 }
 
 #if USE(GTK4)
@@ -1922,8 +1939,10 @@ static gboolean webkitWebViewBaseTouchEvent(GtkWidget* widget, GdkEventTouch* ev
     GdkEventType type = gdk_event_get_event_type(touchEvent);
     switch (type) {
     case GDK_TOUCH_BEGIN: {
-        if (priv->touchEvents.isEmpty())
+        if (priv->touchEvents.isEmpty()) {
             priv->pageGrabbedTouch = false;
+            priv->touchActions = TouchAction::Auto;
+        }
         ASSERT(!priv->touchEvents.contains(sequence));
 #if USE(GTK4)
         GRefPtr<GdkEvent> event = touchEvent;
@@ -1960,7 +1979,7 @@ static gboolean webkitWebViewBaseTouchEvent(GtkWidget* widget, GdkEventTouch* ev
 
     Vector<WebPlatformTouchPoint> touchPoints;
     webkitWebViewBaseGetTouchPointsForEvent(webViewBase, touchEvent, touchPoints);
-    priv->pageProxy->handleTouchEvent(nullptr, NativeWebTouchEvent(reinterpret_cast<GdkEvent*>(event), WTF::move(touchPoints)));
+    priv->pageProxy->handleTouchEvent(nullptr, NativeWebTouchEvent::create(reinterpret_cast<GdkEvent*>(event), WTF::move(touchPoints)));
 
 #if USE(GTK4)
     return GDK_EVENT_PROPAGATE;
@@ -2014,7 +2033,7 @@ GVariant* webkitWebViewBaseContentsOfUserInterfaceItem(WebKitWebViewBase* webVie
 
     GVariantBuilder subBuilder;
     g_variant_builder_init(&subBuilder, G_VARIANT_TYPE_VARDICT);
-    g_variant_builder_add(&subBuilder, "{sv}", "message", g_variant_new_string(message.utf8().data()));
+    g_variant_builder_add(&subBuilder, "{sv}", "message", gVariantNewString(makeUTF8CString(message)));
     g_variant_builder_add(&subBuilder, "{sv}", "fontSize", g_variant_new_double(fontSize));
 
     GVariantBuilder builder;
@@ -2042,7 +2061,7 @@ static gboolean webkitWebViewBaseQueryTooltip(GtkWidget* widget, gint /* x */, g
         gtk_tooltip_set_tip_area(tooltip, &area);
     } else
         gtk_tooltip_set_tip_area(tooltip, 0);
-    gtk_tooltip_set_text(tooltip, priv->tooltipText.data());
+    gtk_tooltip_set_text(tooltip, priv->tooltipText.legacyCStringPointer());
 
     return TRUE;
 }
@@ -2156,12 +2175,14 @@ static void webkitWebViewBaseZoomBegin(WebKitWebViewBase* webViewBase, GdkEventS
     if (priv->pageGrabbedTouch)
         return;
 
-    double x, y;
-    gtk_gesture_get_bounding_box_center(gesture, &x, &y);
+    if (touchActionsAllowPinchZoom(priv->touchActions)) {
+        double x, y;
+        gtk_gesture_get_bounding_box_center(gesture, &x, &y);
 
-    auto* event = gtk_gesture_get_last_event(gesture, sequence);
+        auto* event = gtk_gesture_get_last_event(gesture, sequence);
 
-    webkitWebViewBaseSynthesizeWheelEvent(webViewBase, event, 0, 0, x, y, WheelEventPhase::Began, WheelEventPhase::NoPhase, true);
+        webkitWebViewBaseSynthesizeWheelEvent(webViewBase, event, 0, 0, x, y, WheelEventPhase::Began, WheelEventPhase::NoPhase, true);
+    }
 
 #if !USE(GTK4)
     GtkGesture* click = GTK_GESTURE(g_object_get_data(G_OBJECT(webViewBase), "wk-view-multi-press-gesture"));
@@ -2175,7 +2196,10 @@ static void webkitWebViewBaseZoomChanged(WebKitWebViewBase* webViewBase, gdouble
     if (priv->pageGrabbedTouch)
         return;
 
+    // A pinch that can't zoom is still claimed, so that it doesn't end in a tap or a drag.
     gtk_gesture_set_state(gesture, GTK_EVENT_SEQUENCE_CLAIMED);
+    if (!touchActionsAllowPinchZoom(priv->touchActions))
+        return;
 
     ViewGestureController* controller = webkitWebViewBaseViewGestureController(webViewBase);
     if (!controller)
@@ -2270,7 +2294,8 @@ static void webkitWebViewBaseTouchDragBegin(WebKitWebViewBase* webViewBase, gdou
     auto* sequence = gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture));
     auto* event = gtk_gesture_get_last_event(gesture, sequence);
 
-    webkitWebViewBaseSynthesizeWheelEvent(webViewBase, event, 0, 0, startX, startY, WheelEventPhase::Began, WheelEventPhase::NoPhase, true);
+    // The scrolling tree drops zero-delta scrolls that begin, but takes this to stop kinetic scrolling, as fingers touching a trackpad do.
+    webkitWebViewBaseSynthesizeWheelEvent(webViewBase, event, 0, 0, startX, startY, WheelEventPhase::MayBegin, WheelEventPhase::NoPhase, true);
 }
 
 static void webkitWebViewBaseTouchDragUpdate(WebKitWebViewBase* webViewBase, double offsetX, double offsetY, GtkGesture* gesture)
@@ -2296,8 +2321,12 @@ static void webkitWebViewBaseTouchDragUpdate(WebKitWebViewBase* webViewBase, dou
             // Drag after long press forwards emulated mouse events (for e.g. text selection)
             webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Motion, 0, 0, x, y, modifiers, 1, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
             webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Press, GDK_BUTTON_PRIMARY, GDK_BUTTON1_MASK, x, y, modifiers, 1, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
-        } else
-            webkitWebViewBaseSynthesizeWheelEvent(webViewBase, event, 0, 0, x, y, WheelEventPhase::Began, WheelEventPhase::NoPhase, true);
+        } else {
+            double hintX = offsetX;
+            double hintY = offsetY;
+            if (priv->touchActionPanFilter.filter(priv->touchActions, TouchActionPanFilter::Phase::Begin, hintX, hintY))
+                webkitWebViewBaseSynthesizeWheelEvent(webViewBase, event, 0, 0, x, y, WheelEventPhase::Began, WheelEventPhase::NoPhase, true);
+        }
     }
 
     if (priv->isLongPressed)
@@ -2309,6 +2338,9 @@ static void webkitWebViewBaseTouchDragUpdate(WebKitWebViewBase* webViewBase, dou
         double deltaX = priv->dragOffset.x() - offsetX;
         double deltaY = priv->dragOffset.y() - offsetY;
         priv->dragOffset.set(offsetX, offsetY);
+        // A drag that can't pan is still claimed above, so that it doesn't end in a tap.
+        if (!priv->touchActionPanFilter.filter(priv->touchActions, TouchActionPanFilter::Phase::Update, deltaX, deltaY))
+            return;
 
         ViewGestureController* controller = webkitWebViewBaseViewGestureController(webViewBase);
         if (controller && controller->isSwipeGestureEnabled()) {
@@ -2347,6 +2379,9 @@ static void webkitWebViewBaseTouchSwipe(WebKitWebViewBase* webViewBase, gdouble 
 {
     WebKitWebViewBasePrivate* priv = webViewBase->priv;
     if (priv->pageGrabbedTouch || !priv->isBeingDragged || priv->isLongPressed)
+        return;
+
+    if (!priv->touchActionPanFilter.filter(priv->touchActions, TouchActionPanFilter::Phase::End, velocityX, velocityY))
         return;
 
     double x, y;
@@ -2608,14 +2643,14 @@ void webkitWebViewBaseCreateWebPage(WebKitWebViewBase* webkitWebViewBase, Ref<AP
     }, webkitWebViewBase);
 }
 
-void webkitWebViewBaseSetTooltipText(WebKitWebViewBase* webViewBase, const char* tooltip)
+void webkitWebViewBaseSetTooltipText(WebKitWebViewBase* webViewBase, const String& tooltip)
 {
     WebKitWebViewBasePrivate* priv = webViewBase->priv;
-    if (tooltip && tooltip[0] != '\0') {
-        priv->tooltipText = tooltip;
+    if (!tooltip.isEmpty()) {
+        priv->tooltipText = makeUTF8CString(tooltip);
         gtk_widget_set_has_tooltip(GTK_WIDGET(webViewBase), TRUE);
     } else {
-        priv->tooltipText = "";
+        priv->tooltipText = ""_s;
         gtk_widget_set_has_tooltip(GTK_WIDGET(webViewBase), FALSE);
     }
 
@@ -2959,12 +2994,15 @@ void webkitWebViewBaseExitAcceleratedCompositingMode(WebKitWebViewBase* webkitWe
 void webkitWebViewBaseWillSwapWebProcess(WebKitWebViewBase* webkitWebViewBase)
 {
     WebKitWebViewBasePrivate* priv = webkitWebViewBase->priv;
+    // The state is of the web process that the page leaves, and the next one may send none.
+    priv->inputMethodFilter.setState(std::nullopt);
     if (priv->viewGestureController)
         priv->viewGestureController->disconnectFromProcess();
 }
 
 void webkitWebViewBaseDidExitWebProcess(WebKitWebViewBase* webkitWebViewBase)
 {
+    webkitWebViewBase->priv->inputMethodFilter.setState(std::nullopt);
     webkitWebViewBase->priv->viewGestureController = nullptr;
 }
 
@@ -3102,13 +3140,13 @@ static void emojiChooserClosed(WebKitWebViewBase* webkitWebViewBase)
     // The emoji chooser first closes the popover and then emits emoji-picked signal, so complete
     // the request if the emoji isn't picked before the next run loop iteration.
     RunLoop::mainSingleton().dispatch([webViewBase = GRefPtr<WebKitWebViewBase>(webkitWebViewBase)] {
-        webkitWebViewBaseCompleteEmojiChooserRequest(webViewBase.get(), emptyString());
+        webkitWebViewBaseCompleteEmojiChooserRequest(webViewBase.get(), String { emptyString() });
     });
     webkitWebViewBase->priv->releaseEmojiChooserTimer.startOneShot(2_min);
 }
 #endif
 
-void webkitWebViewBaseShowEmojiChooser(WebKitWebViewBase* webkitWebViewBase, const IntRect& caretRect, CompletionHandler<void(String)>&& completionHandler)
+void webkitWebViewBaseShowEmojiChooser(WebKitWebViewBase* webkitWebViewBase, const IntRect& caretRect, CompletionHandler<void(String&&)>&& completionHandler)
 {
 #if GTK_CHECK_VERSION(3, 24, 0)
     WebKitWebViewBasePrivate* priv = webkitWebViewBase->priv;
@@ -3134,7 +3172,7 @@ void webkitWebViewBaseShowEmojiChooser(WebKitWebViewBase* webkitWebViewBase, con
 #else
     UNUSED_PARAM(webkitWebViewBase);
     UNUSED_PARAM(caretRect);
-    completionHandler(emptyString());
+    completionHandler(String { emptyString() });
 #endif
 }
 
@@ -3177,7 +3215,7 @@ WebKitInputMethodContext* webkitWebViewBaseGetInputMethodContext(WebKitWebViewBa
 
 void webkitWebViewBaseSynthesizeCompositionKeyPress(WebKitWebViewBase* webViewBase, const String& text, std::optional<Vector<CompositionUnderline>>&& underlines, std::optional<EditingRange>&& selectionRange)
 {
-    webViewBase->priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent(text, WTF::move(underlines), WTF::move(selectionRange)));
+    webViewBase->priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent::create(text, WTF::move(underlines), WTF::move(selectionRange)));
 }
 
 static inline OptionSet<WebEventModifier> toWebKitModifiers(unsigned modifiers)
@@ -3304,7 +3342,7 @@ void webkitWebViewBaseSynthesizeMouseEvent(WebKitWebViewBase* webViewBase, Mouse
         break;
     }
 
-    priv->pageProxy->handleMouseEvent(NativeWebMouseEvent(webEventType, webEventButton, webEventButtons, DoublePoint(x, y),
+    priv->pageProxy->handleMouseEvent(NativeWebMouseEvent::create(webEventType, webEventButton, webEventButtons, DoublePoint(x, y),
         widgetRootCoords(GTK_WIDGET(webViewBase), x, y), clickCount, toWebKitModifiers(modifiers), movementDelta,
         primaryPointerForType(pointerType), pointerType.isNull() ? mousePointerEventType() : pointerType, isTouchEvent, static_cast<WebMouseEventSyntheticClickType>(syntheticClickType)));
 }
@@ -3402,7 +3440,7 @@ void webkitWebViewBaseSynthesizeKeyEvent(WebKitWebViewBase* webViewBase, KeyEven
 
         auto filterResult = priv->inputMethodFilter.filterKeyEvent(GDK_KEY_PRESS, keyval, keycode, modifiers);
         if (!filterResult.handled) {
-            priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent(
+            priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent::create(
                 WebEventType::KeyDown,
                 filterResult.keyText.isNull() ? WebKeyboardEvent::singleCharacterStringForGdkKeyval(keyval) : filterResult.keyText,
                 WebKeyboardEvent::keyValueStringForGdkKeyval(keyval),
@@ -3419,7 +3457,7 @@ void webkitWebViewBaseSynthesizeKeyEvent(WebKitWebViewBase* webViewBase, KeyEven
 
     if (type != KeyEventType::Press) {
         if (!priv->inputMethodFilter.filterKeyEvent(GDK_KEY_RELEASE, keyval, keycode, modifiers).handled) {
-            priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent(
+            priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent::create(
                 WebEventType::KeyUp,
                 WebKeyboardEvent::singleCharacterStringForGdkKeyval(keyval),
                 WebKeyboardEvent::keyValueStringForGdkKeyval(keyval),
@@ -3474,7 +3512,7 @@ void webkitWebViewBaseSynthesizeWheelEvent(WebKitWebViewBase* webViewBase, const
     if (!hasPreciseDeltas)
         delta.scale(static_cast<float>(Scrollbar::pixelsPerLineStep()));
 
-    priv->pageProxy->handleNativeWheelEvent(NativeWebWheelEvent(const_cast<GdkEvent*>(event), { x, y }, widgetRootCoords(GTK_WIDGET(webViewBase), x, y),
+    priv->pageProxy->handleNativeWheelEvent(NativeWebWheelEvent::create(const_cast<GdkEvent*>(event), { x, y }, widgetRootCoords(GTK_WIDGET(webViewBase), x, y),
         delta, wheelTicks, toWebKitWheelEventPhase(phase), toWebKitWheelEventPhase(momentumPhase), true));
 }
 
@@ -3530,7 +3568,7 @@ void webkitWebViewBaseSynthesizeTouchEvent(WebKitWebViewBase* webViewBase, Touch
         return WebPlatformTouchPoint(point.id, toWebPlatformTouchPointState(point.state), DoublePoint(rootCoords.x(), rootCoords.y()), DoublePoint(point.x, point.y));
     });
 
-    priv->pageProxy->handleTouchEvent(nullptr, NativeWebTouchEvent(webEventType, toWebKitModifiers(modifiers), WTF::move(touchPoints)));
+    priv->pageProxy->handleTouchEvent(nullptr, NativeWebTouchEvent::create(webEventType, toWebKitModifiers(modifiers), WTF::move(touchPoints)));
 }
 
 void webkitWebViewBaseSynthesizedTouchEndWasNotHandled(WebKitWebViewBase* webViewBase)
@@ -3549,6 +3587,13 @@ void webkitWebViewBaseMakeBlank(WebKitWebViewBase* webViewBase, bool makeBlank)
     priv->isBlank = makeBlank;
     gtk_widget_queue_draw(GTK_WIDGET(webViewBase));
 }
+
+#if ENABLE(COORDINATED_TOUCH_EVENTS)
+void webkitWebViewBaseSetTouchActions(WebKitWebViewBase* webViewBase, OptionSet<TouchAction> touchActions)
+{
+    webViewBase->priv->touchActions = touchActions;
+}
+#endif
 
 void webkitWebViewBasePageGrabbedTouch(WebKitWebViewBase* webViewBase)
 {
@@ -3584,14 +3629,12 @@ void webkitWebViewBaseSetPlugID(WebKitWebViewBase* webViewBase, const String& pl
 
     GUniqueOutPtr<GError> error;
 
-    auto plugBusName = tokens[0].utf8();
-    RELEASE_ASSERT(g_dbus_is_name(plugBusName.data()));
+    auto plugBusName = makeUTF8CString(tokens[0]);
+    RELEASE_ASSERT(g_dbus_is_name(plugBusName.legacyCStringPointer()));
 
-    auto* busNamePrefix = !g_dbus_is_unique_name(plugBusName.data()) ? "" : ":";
+    auto busName = makeUTF8CString(g_dbus_is_unique_name(plugBusName.legacyCStringPointer()) ? ":"_s : ""_s, tokens[0]);
 
-    GUniquePtr<char> busName(g_strdup_printf("%s%s", busNamePrefix, plugBusName.data()));
-
-    priv->socketAccessible = adoptGRef(gtk_at_spi_socket_new(busName.get(), tokens[1].utf8().data(), &error.outPtr()));
+    priv->socketAccessible = adoptGRef(gtk_at_spi_socket_new(busName.legacyCStringPointer(), makeUTF8CString(tokens[1]).legacyCStringPointer(), &error.outPtr()));
 
     if (priv->socketAccessible) {
         auto* widget = gtk_widget_get_first_child(GTK_WIDGET(webViewBase));
@@ -3663,15 +3706,8 @@ SkImage* webkitWebViewBaseSnapshotForTesting(WebKitWebViewBase* webViewBase)
         return webkitWebViewBaseSnapshotFromWidget(GTK_WIDGET(webViewBase));
 
     if (auto image = webViewBase->priv->acceleratedBackingStore->bufferAsNativeImageForTesting()) {
-        if (sk_sp<SkImage> skImage = image->platformImage()) {
-            auto scaleFactor = webViewBase->priv->pageProxy->deviceScaleFactor();
-            if (scaleFactor == 1)
-                return skImage.release();
-
-            auto imageInfo = SkImageInfo::MakeN32Premul(skImage->width() / scaleFactor, skImage->height() / scaleFactor, skImage->refColorSpace());
-            if (auto scaledImage = skImage->makeScaled(imageInfo, SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNearest)))
-                return scaledImage.release();
-        }
+        if (sk_sp<SkImage> skImage = image->platformImage())
+            return skImage.release();
     }
 
     return webkitWebViewBaseSnapshotFromWidget(GTK_WIDGET(webViewBase));
@@ -3777,7 +3813,7 @@ static const char* cursorName(const Cursor& cursor)
 struct SetCursorCallbackData {
     GRefPtr<GdkTexture> texture;
     IntPoint hotSpot;
-    float scale { 1 };
+    IntSize size;
 };
 WEBKIT_DEFINE_ASYNC_DATA_STRUCT(SetCursorCallbackData)
 #endif
@@ -3814,16 +3850,17 @@ void webkitWebViewBaseSetCursor(WebKitWebViewBase* webViewBase, const Cursor& cu
         return;
     }
 
-    RefPtr nativeImage = cursor.image()->currentNativeImage();
+    RefPtr nativeImage = cursor.image();
     if (!nativeImage)
         return;
 
-    auto cursorScale = cursor.imageScaleFactor();
-    IntPoint effectiveHotSpot = determineHotSpot(cursor.image().get(), cursor.hotSpot()).scaled(1 / cursorScale);
+    auto cursorScale = FloatSize { nativeImage->size() } / cursor.size();
+    IntPoint effectiveHotSpot = cursor.hotSpot().scaled(1 / cursorScale.width(), 1 / cursorScale.height());
     auto platformImage = nativeImage->platformImage();
 
 #if USE(GTK4)
-    if (cursorScale != 1) {
+    if (cursor.size() != FloatSize { nativeImage->size() }) {
+        auto scaledSize = expandedIntSize(cursor.size());
 #if GTK_CHECK_VERSION(4, 22, 0)
         auto texture = skiaImageToGdkTexture(*platformImage.get());
         if (!texture)
@@ -3832,12 +3869,12 @@ void webkitWebViewBaseSetCursor(WebKitWebViewBase* webViewBase, const Cursor& cu
         auto* data = createSetCursorCallbackData();
         data->texture = WTF::move(texture);
         data->hotSpot = effectiveHotSpot;
-        data->scale = cursorScale;
+        data->size = scaledSize;
 
         GRefPtr<GdkCursor> newCursor = adoptGRef(gdk_cursor_new_from_callback(+[](GdkCursor*, int, double, int* width, int* height, int* x, int* y, gpointer userData) -> GdkTexture* {
             auto* data = static_cast<SetCursorCallbackData*>(userData);
-            *width = gdk_texture_get_width(data->texture.get()) / data->scale;
-            *height = gdk_texture_get_height(data->texture.get()) / data->scale;
+            *width = data->size.width();
+            *height = data->size.height();
             *x = data->hotSpot.x();
             *y = data->hotSpot.y();
             return GDK_TEXTURE(g_object_ref(data->texture.get()));
@@ -3845,7 +3882,6 @@ void webkitWebViewBaseSetCursor(WebKitWebViewBase* webViewBase, const Cursor& cu
         gtk_widget_set_cursor(GTK_WIDGET(webViewBase), newCursor.get());
         return;
 #else
-        auto scaledSize = expandedIntSize(FloatSize(nativeImage->size()).scaled(1 / cursorScale));
         platformImage = SkiaUtilities::scaleImagePixels(platformImage, scaledSize);
         if (!platformImage)
             return;
@@ -3863,7 +3899,7 @@ void webkitWebViewBaseSetCursor(WebKitWebViewBase* webViewBase, const Cursor& cu
     if (!surface)
         return;
 
-    cairo_surface_set_device_scale(surface.get(), cursorScale, cursorScale);
+    cairo_surface_set_device_scale(surface.get(), cursorScale.width(), cursorScale.height());
     GRefPtr<GdkCursor> newCursor = adoptGRef(gdk_cursor_new_from_surface(gtk_widget_get_display(GTK_WIDGET(webViewBase)), surface.get(), effectiveHotSpot.x(), effectiveHotSpot.y()));
     gdk_window_set_cursor(window, newCursor.get());
 #endif // USE(GTK4)

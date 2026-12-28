@@ -156,6 +156,7 @@ sub new
     $idlFileNamesList = shift;
     $ignoreStandaloneConstructorAttributes = shift // 0;
 
+    $reference->{writeIfChanged} = shift // 0;
     bless($reference, $object);
     return $reference;
 }
@@ -222,13 +223,8 @@ sub GenerateEmptyHeaderAndCpp
     scripts from trying to regenerate ${headerName} and ${cppName} on every build.
 */
 ";
-    open FH, "> ${useOutputHeadersDir}/${headerName}" or die "Cannot open ${headerName}\n";
-    print FH $contents;
-    close FH;
-
-    open FH, "> ${useOutputDir}/${cppName}" or die "Cannot open ${cppName}\n";
-    print FH $contents;
-    close FH;
+    $object->UpdateFile("${useOutputHeadersDir}/${headerName}", $contents);
+    $object->UpdateFile("${useOutputDir}/${cppName}", $contents);
 }
 
 sub ProcessDictionaryAndEnumerationImplementedAsOverrides
@@ -263,9 +259,57 @@ sub ProcessInterfaces
     $object->ProcessInterfaceSupplementalDependencies($interface, $useDocument);
     $object->ProcessDictionaryAndEnumerationImplementedAsOverrides($useDocument);
 
+    $object->WriteInspectorNativeFunctionParameters($interface) if $useGenerator eq "JS";
+
     print "Generating $useGenerator bindings code for IDL interface \"" . $interface->type->name . "\"\n" if $verbose;
     $codeGenerator->GenerateInterface($interface, $defines, $useDocument->enumerations, $useDocument->dictionaries);
     $codeGenerator->WriteData($interface, $useOutputDir, $useOutputHeadersDir);
+}
+
+sub WriteInspectorNativeFunctionParameters
+{
+    my ($object, $interface) = @_;
+
+    return unless $interface->extendedAttributes->{"Exposed"};
+
+    my %entry = ("prototype" => {}, "constructor" => {});
+
+    foreach my $operation (@{$interface->operations}) {
+        my $operationName = $operation->name;
+        next unless defined $operationName && $operationName ne "";
+
+        my $kind = ($interface->isNamespaceObject || $operation->isStatic) ? "constructor" : "prototype";
+        next if exists $entry{$kind}{$operationName}; # Only keep the first overload.
+
+        my @formattedArguments = ();
+        foreach my $argument (@{$operation->arguments}) {
+            my $argumentName = $argument->name;
+            $argumentName =~ s/^_//;
+            if ($argument->isVariadic) {
+                push(@formattedArguments, "...${argumentName}");
+            } elsif ($argument->isOptional) {
+                push(@formattedArguments, "[${argumentName}]");
+            } else {
+                push(@formattedArguments, $argumentName);
+            }
+        }
+        next if scalar @formattedArguments == 0;
+
+        $entry{$kind}{$operationName} = join(", ", @formattedArguments);
+    }
+
+    delete $entry{"prototype"} unless %{$entry{"prototype"}};
+    delete $entry{"constructor"} unless %{$entry{"constructor"}};
+    return unless %entry;
+
+    my $interfaceName = $interface->extendedAttributes->{"InterfaceName"} || $interface->type->name;
+
+    require JSON::PP;
+    my $contents = JSON::PP->new->utf8->canonical->pretty->indent_length(4)->space_before(0)->encode({ $interfaceName => \%entry });
+
+    my $basename = fileparse($useDocument->fileName, ".idl");
+    my $filename = "${basename}.inspector-native-function-parameters.json";
+    $object->UpdateFile("${useOutputDir}/${filename}", $contents);
 }
 
 sub ProcessCallbackFunctions
@@ -546,6 +590,13 @@ sub UpdateFile
     my $fileName = shift;
     my $contents = shift;
 
+    if ($object->{writeIfChanged} && open(my $existingFile, "<", $fileName)) {
+        local $/;
+        my $existingContents = <$existingFile>;
+        close($existingFile);
+        return if defined $existingContents && $existingContents eq $contents;
+    }
+
     open FH, ">", $fileName or die "Couldn't open $fileName: $!\n";
     print FH $contents;
     close FH;
@@ -601,19 +652,27 @@ sub IDLFileForInterface
 sub BuildInheritanceMap
 {
     my ($object, $currentInterface) = @_;
-    return if %childrenMap;
 
     $object->IDLFileForInterface($currentInterface) unless $idlFiles;
-    foreach my $interfaceName (keys %{$idlFiles}) {
-        my $filename = $object->IDLFileForInterface($interfaceName);
-        my $fileContents = slurp($filename);
+    ChildInterfaceNamesByParent($idlFiles || { });
+}
 
-        # Extract parent interface name.
-        if ($fileContents =~ /interface\s+\Q$interfaceName\E\s*:\s*(\w+)\s*\{/) {
-            my $parent = $1;
-            push @{$childrenMap{$parent}}, $interfaceName;
+sub ChildInterfaceNamesByParent
+{
+    my $idlFilesByInterfaceName = shift;
+
+    unless (%childrenMap) {
+        foreach my $interfaceName (keys %{$idlFilesByInterfaceName}) {
+            my $fileContents = slurp($idlFilesByInterfaceName->{$interfaceName});
+
+            # Extract parent interface name.
+            if ($fileContents =~ /interface\s+\Q$interfaceName\E\s*:\s*(\w+)\s*\{/) {
+                my $parent = $1;
+                push @{$childrenMap{$parent}}, $interfaceName;
+            }
         }
     }
+    return \%childrenMap;
 }
 
 sub ForEachChildInterface
@@ -935,22 +994,6 @@ sub IsSVGAnimatedType
     return $object->IsSVGAnimatedTypeName($type->name);
 }
 
-sub IsSVGPathSegTypeName
-{
-    my ($object, $typeName) = @_;
-
-    return $typeName =~ /^SVGPathSeg/;
-}
-
-sub IsSVGPathSegType
-{
-    my ($object, $type) = @_;
-
-    assert("Not a type") if ref($type) ne "IDLType";
-
-    return $object->IsSVGPathSegTypeName($type->name);
-}
-
 sub IsConstructorType
 {
     my ($object, $type) = @_;
@@ -1015,6 +1058,44 @@ sub IsBufferSourceType
     return 0;
 }
 
+sub GetTypesAllowedForExtendedAttribute
+{
+    my ($object, $extendedAttributeName) = @_;
+
+    return exists $idlAttributes->{$extendedAttributeName} ? $idlAttributes->{$extendedAttributeName}->{"typesAllowed"} : undef;
+}
+
+# Whether the type matches the "typesAllowed", "supportsNullableTypes", and "supportsUnionTypes" entries
+# of the extended attribute in IDLAttributes.json. Extended attributes without "typesAllowed" allow any type.
+sub IsTypeAllowedForExtendedAttribute
+{
+    my ($object, $type, $extendedAttributeName) = @_;
+
+    assert("Not a type") if ref($type) ne "IDLType";
+
+    my $typesAllowed = $object->GetTypesAllowedForExtendedAttribute($extendedAttributeName);
+    return 1 unless $typesAllowed;
+
+    my $idlAttribute = $idlAttributes->{$extendedAttributeName};
+    return 0 if $type->isNullable && !$idlAttribute->{"supportsNullableTypes"};
+
+    if ($type->isUnion) {
+        return 0 unless $idlAttribute->{"supportsUnionTypes"};
+        foreach my $memberType (@{$type->subtypes}) {
+            return 0 unless $object->IsTypeAllowedForExtendedAttribute($memberType, $extendedAttributeName);
+        }
+        return 1;
+    }
+
+    foreach my $typeAllowed (@{$typesAllowed}) {
+        return 1 if $typeAllowed eq $type->name;
+        return 1 if $typeAllowed eq "integer types" && $object->IsIntegerType($type);
+        return 1 if $typeAllowed eq "buffer source types" && $object->IsBufferSourceType($type);
+    }
+
+    return 0;
+}
+
 sub IsPromiseType
 {
     my ($object, $type) = @_;
@@ -1073,7 +1154,7 @@ sub slurp
 {
     my $file = shift;
 
-    open my $fh, '<', $file or die;
+    open my $fh, '<', $file or die "Couldn't open $file: $!";
     local $/ = undef;
     my $content = <$fh>;
     close $fh;

@@ -28,10 +28,6 @@
 
 #include <WebCore/ResourceError.h>
 
-#if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/AboutSchemeHandlerAdditions.h>)
-#include <WebKitAdditions/AboutSchemeHandlerAdditions.h>
-#endif
-
 namespace WebKit {
 
 Ref<AboutSchemeHandler> AboutSchemeHandler::create()
@@ -57,7 +53,7 @@ void AboutSchemeHandler::platformStartTask(WebPageProxy&, WebURLSchemeTask& task
     auto url = task.request().url();
 
     if (auto* handler = handlerForURL(url)) {
-        handler->loadContent(url, [task = Ref { task }](auto&& response, auto&& buffer) mutable {
+        handler->loadContent(WTF::move(url), [task = Ref { task }](auto&& response, auto&& buffer) mutable {
             task->didReceiveResponse(WTF::move(response));
             task->didReceiveData(WTF::move(buffer));
             task->didComplete({ });
@@ -75,17 +71,16 @@ bool AboutSchemeHandler::canHandleURL(const URL& url) const
     return url.protocolIsAbout() && url.hasOpaquePath() && m_handlers.contains<StringViewHashTranslator>(url.path());
 }
 
+#if !PLATFORM(COCOA)
 void AboutSchemeHandler::platformInitialize()
 {
-#if PLATFORM(COCOA) && HAVE(CUSTOM_ABOUT_SCHEME_HANDLER)
-    registerCocoaAboutHandlers(*this);
-#endif
 }
+#endif
 
 void AboutSchemeHandler::registerHandler(const String& opaquePath, std::unique_ptr<OpaquePathHandler>&& handler)
 {
-    auto addResult = m_handlers.set(opaquePath, WTF::move(handler));
-    ASSERT_UNUSED(addResult, addResult.isNewEntry);
+    bool isNewEntry = m_handlers.set(opaquePath, WTF::move(handler)).isNewEntry;
+    ASSERT_UNUSED(isNewEntry, isNewEntry);
 }
 
 } // namespace WebKit

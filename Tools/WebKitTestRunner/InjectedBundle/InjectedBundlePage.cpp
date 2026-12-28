@@ -32,12 +32,10 @@
 #include "StringFunctions.h"
 #include "WPTFunctions.h"
 #include "WebCoreTestSupport.h"
+#include <JavaScriptCore/JSStringRefPtr.h>
 #include <cmath>
-#include <JavaScriptCore/JSRetainPtr.h>
 #include <WebKit/WKArray.h>
 #include <WebKit/WKBundle.h>
-#include <WebKit/WKBundleBackForwardList.h>
-#include <WebKit/WKBundleBackForwardListItem.h>
 #include <WebKit/WKBundleFrame.h>
 #include <WebKit/WKBundleFramePrivate.h>
 #include <WebKit/WKBundleHitTestResult.h>
@@ -275,6 +273,7 @@ void InjectedBundlePage::resetAfterTest()
     InjectedBundle::singleton().resetUserScriptInjectedCount();
 
     m_didCommitMainFrameLoad = false;
+    m_topLoadingFrame = nullptr;
 }
 
 // Loader Client Callbacks
@@ -386,8 +385,8 @@ void InjectedBundlePage::didStartProvisionalLoadForFrame(WKBundleFrameRef frame)
     if (testRunner->shouldDumpFrameLoadCallbacks())
         dumpLoadEvent(frame, "didStartProvisionalLoadForFrame"_s);
 
-    if (!injectedBundle.topLoadingFrame())
-        injectedBundle.setTopLoadingFrame(frame);
+    if (!m_topLoadingFrame)
+        setTopLoadingFrame(frame);
 
     if (testRunner->shouldStopProvisionalFrameLoads())
         dumpLoadEvent(frame, "stopping load in didStartProvisionalLoadForFrame callback"_s);
@@ -431,6 +430,12 @@ void InjectedBundlePage::didFailProvisionalLoadWithErrorForFrame(WKBundleFrameRe
 
 void InjectedBundlePage::didCommitLoadForFrame(WKBundleFrameRef frame)
 {
+    if (WKBundleFrameIsMainFrame(frame)) {
+        static uint64_t mainFrameCommitCount;
+        m_mainFrameCommitOrder = ++mainFrameCommitCount;
+        m_didHandleMainFrameOnloadEvents = false;
+    }
+
     RefPtr testRunner = InjectedBundle::singleton().testRunner();
     if (!testRunner)
         return;
@@ -572,12 +577,11 @@ void InjectedBundlePage::dump()
         ALLOW_DEPRECATED_DECLARATIONS_END
     }
 
-    if (testRunner->shouldDumpBackForwardListsForAllWindows())
-        injectedBundle.dumpBackForwardListsForAllPages(stringBuilder);
-
     if (injectedBundle.shouldDumpPixels() && testRunner->shouldDumpPixels()) {
         bool shouldCreateSnapshot = injectedBundle.isPrinting();
-        if (shouldCreateSnapshot) {
+        if (injectedBundle.shouldDumpCSSPageBoxes())
+            injectedBundle.setPixelResultIsPending(true);
+        else if (shouldCreateSnapshot) {
             WKSnapshotOptions options = kWKSnapshotOptionsShareable;
             ALLOW_DEPRECATED_DECLARATIONS_BEGIN
             WKRect snapshotRect = WKBundleFrameGetVisibleContentBounds(WKBundlePageGetMainFrame(m_page));
@@ -595,7 +599,7 @@ void InjectedBundlePage::dump()
         } else
             injectedBundle.setPixelResultIsPending(true);
 
-        if (WKBundlePageIsTrackingRepaints(m_page) && !injectedBundle.isPrinting())
+        if (WKBundlePageIsTrackingRepaints(m_page) && !injectedBundle.isPrinting() && !injectedBundle.shouldDumpCSSPageBoxes())
             injectedBundle.setRepaintRects(adoptWK(WKBundlePageCopyTrackedRepaintRects(m_page)).get());
     }
 
@@ -723,6 +727,9 @@ void InjectedBundlePage::didFinishDocumentLoadForFrame(WKBundleFrameRef frame)
 
 void InjectedBundlePage::didHandleOnloadEventsForFrame(WKBundleFrameRef frame)
 {
+    if (WKBundleFrameIsMainFrame(frame))
+        m_didHandleMainFrameOnloadEvents = true;
+
     RefPtr testRunner = InjectedBundle::singleton().testRunner();
     if (!testRunner)
         return;
@@ -776,7 +783,7 @@ WKURLRequestRef InjectedBundlePage::willSendRequestForFrame(WKBundlePageRef page
 
             auto blockedURL = sanitizeExternalURL(urlString.get());
             auto script = makeString("console.log('Blocked access to external URL "_s, blockedURL, "');"_s);
-            auto scriptRef = adopt(JSStringCreateWithUTF8CString(script.utf8().data()));
+            RefPtr scriptRef = adoptRef(JSStringCreateWithUTF8CString(makeUTF8CString(script).legacyCStringPointer()));
             JSEvaluateScript(jsContext, scriptRef.get(), 0, 0, 0, 0);
             return nullptr;
         }
@@ -785,7 +792,7 @@ WKURLRequestRef InjectedBundlePage::willSendRequestForFrame(WKBundlePageRef page
     if (testRunner) {
         String body = testRunner->willSendRequestHTTPBody();
         if (!body.isEmpty()) {
-            CString cBody = body.utf8();
+            auto cBody = makeUTF8CString(body);
             auto body = adoptWK(WKDataCreate(reinterpret_cast<const unsigned char*>(cBody.data()), cBody.length()));
             return WKURLRequestCopySettingHTTPBody(request, body.get());
         }
@@ -1037,15 +1044,6 @@ void InjectedBundlePage::didChangeSelection(WKStringRef notificationName)
     injectedBundle.outputText(makeString("EDITING DELEGATE: webViewDidChangeSelection:"_s, notificationName, '\n'));
 }
 
-String InjectedBundlePage::dumpHistory()
-{
-    return makeString(
-        "\n============== Back Forward List ==============\n"_s,
-        adoptWK(WKBundlePageDumpHistoryForTesting(m_page, toWK("/LayoutTests/").get())).get(),
-        "===============================================\n"_s
-    );
-}
-
 #if !PLATFORM(COCOA)
 void InjectedBundlePage::platformDidStartProvisionalLoadForFrame(WKBundleFrameRef)
 {
@@ -1083,6 +1081,46 @@ static void dumpAfterWaitAttributeIsRemoved(WKBundlePageRef page)
         currentPage->dump();
 }
 
+static void sendTestRenderedEventAndDump(WKBundlePageRef page)
+{
+    ALLOW_DEPRECATED_DECLARATIONS_BEGIN
+    if (auto frame = WKBundlePageGetMainFrame(page))
+        sendTestRenderedEvent(WKBundleFrameGetJavaScriptContext(frame));
+    ALLOW_DEPRECATED_DECLARATIONS_END
+    dumpAfterWaitAttributeIsRemoved(page);
+}
+
+static JSValueRef fontsAreReadyCallback(JSContextRef context, JSObjectRef, JSObjectRef, size_t, const JSValueRef[], JSValueRef*)
+{
+    if (auto currentPage = InjectedBundle::singleton().page()) {
+        auto page = currentPage->page();
+        WKRetain(page);
+        // Let the promise reactions of the test run first.
+        WKBundlePageCallAfterTasksAndTimers(page, [](void* typelessPage) {
+            auto page = static_cast<WKBundlePageRef>(typelessPage);
+            if (InjectedBundle::singleton().isTestRunning())
+                sendTestRenderedEventAndDump(page);
+            WKRelease(page);
+        }, const_cast<OpaqueWKBundlePage*>(page));
+    }
+    return JSValueMakeUndefined(context);
+}
+
+static bool dumpAfterFontsAreReady(WKBundlePageRef page)
+{
+    ALLOW_DEPRECATED_DECLARATIONS_BEGIN
+    auto frame = WKBundlePageGetMainFrame(page);
+    ALLOW_DEPRECATED_DECLARATIONS_END
+    if (!frame)
+        return false;
+
+    auto url = adoptWK(WKBundleFrameCopyURL(frame));
+    if (!url || !isWebPlatformTestURL(URL { toWTFString(adoptWK(WKURLCopyString(url.get()))).releaseImpl() }))
+        return false;
+
+    return callWhenFontsAreReady(WKBundleFrameGetJavaScriptContext(frame), fontsAreReadyCallback);
+}
+
 void InjectedBundlePage::frameDidChangeLocation(WKBundleFrameRef frame)
 {
     auto& injectedBundle = InjectedBundle::singleton();
@@ -1092,10 +1130,13 @@ void InjectedBundlePage::frameDidChangeLocation(WKBundleFrameRef frame)
         return;
     }
 
-    if (frame != injectedBundle.topLoadingFrame())
+    if (frame != m_topLoadingFrame.get())
         return;
 
-    injectedBundle.setTopLoadingFrame(nullptr);
+    setTopLoadingFrame(nullptr);
+
+    if (injectedBundle.page() != this)
+        return;
 
     if (testRunner->shouldDisplayOnLoadFinish()) {
         if (auto page = InjectedBundle::singleton().page())
@@ -1117,16 +1158,20 @@ void InjectedBundlePage::frameDidChangeLocation(WKBundleFrameRef frame)
         return;
     }
 
-    ALLOW_DEPRECATED_DECLARATIONS_BEGIN
-    if (auto frame = WKBundlePageGetMainFrame(page->page()))
-        sendTestRenderedEvent(WKBundleFrameGetJavaScriptContext(frame));
-    ALLOW_DEPRECATED_DECLARATIONS_END
-    dumpAfterWaitAttributeIsRemoved(page->page());
+    // The document.fonts.ready promise stays pending if the load was stopped before the load event.
+    if (m_didHandleMainFrameOnloadEvents && injectedBundle.shouldDumpPixels() && testRunner->shouldDumpPixels() && dumpAfterFontsAreReady(page->page()))
+        return;
+
+    sendTestRenderedEventAndDump(page->page());
 }
 
 void InjectedBundlePage::notifyDone()
 {
-    if (InjectedBundle::singleton().topLoadingFrame())
+    // With site isolation, a provisional load that continues in another process (e.g. after a cross-site redirect)
+    // never gets didFinishLoad or didFailProvisionalLoad in this process, so stop waiting once the frame is no longer loading here.
+    if (m_topLoadingFrame && WKBundleFrameGetFrameLoadState(m_topLoadingFrame.get()) == kWKFrameLoadStateFinished)
+        setTopLoadingFrame(nullptr);
+    if (m_topLoadingFrame)
         return;
     forceImmediateCompletion();
 }

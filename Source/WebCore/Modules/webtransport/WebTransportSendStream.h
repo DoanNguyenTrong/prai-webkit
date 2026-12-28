@@ -39,7 +39,9 @@ struct WebTransportSendStreamOptions;
 struct WebTransportSendStreamStats;
 struct WebTransportStreamIdentifierType;
 
-using WebTransportStreamIdentifier = ObjectIdentifier<WebTransportStreamIdentifierType>;
+class WebTransportWriter;
+
+using WebTransportStreamIdentifier = AtomicObjectIdentifier<WebTransportStreamIdentifierType>;
 
 class WebTransportSendStream : public WritableStream {
 public:
@@ -47,7 +49,8 @@ public:
     ~WebTransportSendStream();
 
     void getStats(ScriptExecutionContext&, Ref<DeferredPromise>&&);
-    WebTransportSendGroup* NODELETE sendGroup();
+    ExceptionOr<Ref<WebTransportWriter>> getWriter(JSDOMGlobalObject&);
+    NODELETE WebTransportSendGroup* sendGroup();
     ExceptionOr<void> setSendGroup(WebTransportSendGroup*);
     int64_t sendOrder() { return m_sendOrder; }
     void setSendOrder(int64_t order) { m_sendOrder = order; }

@@ -35,7 +35,7 @@
 
 namespace WebCore {
 
-#if !PLATFORM(COCOA) && !USE(GCRYPT)
+#if !PLATFORM(COCOA) && !USE(GCRYPT) && !HAVE(OPENSSL_OKP)
 ExceptionOr<Vector<uint8_t>> CryptoAlgorithmEd25519::platformSign(const CryptoKeyOKP&, const Vector<uint8_t>&)
 {
     ASSERT_NOT_REACHED();
@@ -51,6 +51,30 @@ ExceptionOr<bool> CryptoAlgorithmEd25519::platformVerify(const CryptoKeyOKP&, co
 }
 #endif // PLATFORM(COCOA)
 
+bool CryptoAlgorithmEd25519::isSmallOrderPoint(std::span<const uint8_t> point)
+{
+    // Encodings of the points of order 1, 2, 4 and 8 (https://eprint.iacr.org/2020/1244.pdf), ignoring
+    // the sign bit, including the non-canonical encodings of y = 0 and y = 1.
+    static constexpr std::array<std::array<uint8_t, 32>, 7> smallOrderPoints { {
+        { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+        { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+        { 0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05 },
+        { 0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a },
+        { 0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f },
+        { 0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f },
+        { 0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f },
+    } };
+
+    if (point.size() != 32)
+        return false;
+
+    return std::ranges::any_of(smallOrderPoints, [&](auto& smallOrderPoint) {
+        // The encoding is y in little-endian, with the top bit of the last byte holding the sign of x.
+        // Ignore that bit, so that each entry matches both points that share the same y.
+        return equalSpans(point.first(31), std::span { smallOrderPoint }.first(31)) && (point[31] & 0x7f) == smallOrderPoint[31];
+    });
+}
+
 Ref<CryptoAlgorithm> CryptoAlgorithmEd25519::create()
 {
     return adoptRef(*new CryptoAlgorithmEd25519);
@@ -58,7 +82,7 @@ Ref<CryptoAlgorithm> CryptoAlgorithmEd25519::create()
 
 void CryptoAlgorithmEd25519::generateKey(const CryptoAlgorithmParameters&, bool extractable, CryptoKeyUsageBitmap usages, KeyOrKeyPairCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&)
 {
-    if (usages & (CryptoKeyUsageEncrypt | CryptoKeyUsageDecrypt | CryptoKeyUsageDeriveKey | CryptoKeyUsageDeriveBits | CryptoKeyUsageWrapKey | CryptoKeyUsageUnwrapKey)) {
+    if (usages & ~(CryptoKeyUsageSign | CryptoKeyUsageVerify)) {
         exceptionCallback(ExceptionCode::SyntaxError);
         return;
     }
@@ -145,17 +169,17 @@ void CryptoAlgorithmEd25519::importKey(CryptoKeyFormat format, KeyData&& data, c
     callback(*result);
 }
 
-void CryptoAlgorithmEd25519::exportKey(CryptoKeyFormat format, Ref<CryptoKey>&& key, KeyDataCallback&& callback, ExceptionCallback&& exceptionCallback)
+void CryptoAlgorithmEd25519::exportKey(CryptoKeyFormat format, Ref<CryptoKey>&& keyMoveIn, KeyDataCallback&& callback, ExceptionCallback&& exceptionCallback)
 {
-    const auto& okpKey = downcast<CryptoKeyOKP>(key.get());
-    if (!okpKey.keySizeInBits()) {
+    const Ref okpKey = downcast<CryptoKeyOKP>(WTF::move(keyMoveIn));
+    if (!okpKey->keySizeInBits()) {
         exceptionCallback(ExceptionCode::OperationError);
         return;
     }
     KeyData result;
     switch (format) {
     case CryptoKeyFormat::Jwk: {
-        auto jwk = okpKey.exportJwk();
+        auto jwk = okpKey->exportJwk();
         if (jwk.hasException()) {
             exceptionCallback(jwk.releaseException().code());
             return;
@@ -164,7 +188,7 @@ void CryptoAlgorithmEd25519::exportKey(CryptoKeyFormat format, Ref<CryptoKey>&& 
         break;
     }
     case CryptoKeyFormat::Raw: {
-        auto raw = okpKey.exportRaw();
+        auto raw = okpKey->exportRaw();
         if (raw.hasException()) {
             exceptionCallback(raw.releaseException().code());
             return;
@@ -173,7 +197,7 @@ void CryptoAlgorithmEd25519::exportKey(CryptoKeyFormat format, Ref<CryptoKey>&& 
         break;
     }
     case CryptoKeyFormat::Spki: {
-        auto spki = okpKey.exportSpki();
+        auto spki = okpKey->exportSpki();
         if (spki.hasException()) {
             exceptionCallback(spki.releaseException().code());
             return;
@@ -182,7 +206,7 @@ void CryptoAlgorithmEd25519::exportKey(CryptoKeyFormat format, Ref<CryptoKey>&& 
         break;
     }
     case CryptoKeyFormat::Pkcs8: {
-        auto pkcs8 = okpKey.exportPkcs8();
+        auto pkcs8 = okpKey->exportPkcs8();
         if (pkcs8.hasException()) {
             exceptionCallback(pkcs8.releaseException().code());
             return;

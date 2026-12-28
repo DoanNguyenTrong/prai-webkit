@@ -31,6 +31,7 @@ namespace WebCore {
 
 class FloatPoint;
 class FloatRect;
+class FloatSize;
 class ImageBuffer;
 class LayoutRect;
 class RenderBoxModelObject;
@@ -45,6 +46,8 @@ namespace Style {
 class ComputedStyle;
 }
 
+enum class StrokeBoundingBoxPurpose : bool { Painting, HitTesting };
+
 // SVGRendererSupport is a helper class sharing code between all SVG renderers.
 class SVGRenderSupport {
 public:
@@ -54,7 +57,7 @@ public:
     static void layoutChildren(RenderElement&, bool selfNeedsLayout);
 
     // Helper function determining wheter overflow is hidden
-    static bool NODELETE isOverflowHidden(const RenderElement&);
+    NODELETE static bool isOverflowHidden(const RenderElement&);
 
     // Applies filter/clipper/masker resource effects to a geometric bounding rect.
     // This is the preferred API for resource code (masks, gradients, clippers) that needs
@@ -83,24 +86,26 @@ public:
     static ContainerBoundingBoxes computeContainerBoundingBoxes(const RenderElement&, RepaintRectCalculation = RepaintRectCalculation::Fast);
 
     static FloatRect computeContainerStrokeBoundingBox(const RenderElement& container);
-    static bool paintInfoIntersectsRepaintRect(const FloatRect& localRepaintRect, const AffineTransform& localTransform, const PaintInfo&);
+    NODELETE static bool paintInfoIntersectsRepaintRect(const FloatRect& localRepaintRect, const AffineTransform& localTransform, const PaintInfo&);
 
     // Important functions used by nearly all SVG renderers centralizing coordinate transformations / repaint rect calculations
-    static LayoutRect clippedOverflowRectForRepaint(const RenderElement&, const RenderLayerModelObject* container, VisibleRectContext);
-    static std::optional<FloatRect> computeFloatVisibleRectInContainer(const RenderElement&, const FloatRect&, const RenderLayerModelObject* container, VisibleRectContext);
+    static LayoutRect clippedOverflowRectForRepaint(const RenderElement&, const RenderLayerModelObject* container, const VisibleRectContext&);
+    static std::optional<FloatRect> computeFloatVisibleRectInContainer(const RenderElement&, const FloatRect&, const RenderLayerModelObject* container, const VisibleRectContext&, VisibleRectState);
     static const RenderElement& localToParentTransform(const RenderElement&, AffineTransform&);
     static void mapLocalToContainer(const RenderElement&, const RenderLayerModelObject* ancestorContainer, TransformState&, bool* wasFixed);
-    static const RenderElement* pushMappingToContainer(const RenderElement&, const RenderLayerModelObject* ancestorToStopAt, RenderGeometryMap&);
+    static CheckedPtr<const RenderElement> pushMappingToContainer(const RenderElement&, const RenderLayerModelObject* ancestorToStopAt, RenderGeometryMap&);
     static LayoutRepainter::CheckForRepaint checkForSVGRepaintDuringLayout(const RenderElement&);
 
-    static FloatRect calculateApproximateStrokeBoundingBox(const RenderElement&);
+    static FloatRect calculateApproximateStrokeBoundingBox(const RenderElement&, StrokeBoundingBoxPurpose = StrokeBoundingBoxPurpose::Painting);
 
-    static void NODELETE updateAncestorNonScalingStrokeCounts(RenderElement&, int delta);
+    NODELETE static void updateAncestorNonScalingStrokeCounts(RenderElement&, int delta);
 
     static bool computeHasScalingAncestor(const RenderElement&);
 
-    static void NODELETE elementInsertedIntoTree(RenderElement&);
-    static void NODELETE elementWillBeRemovedFromTree(RenderElement&);
+    NODELETE static void elementInsertedIntoTree(RenderElement&);
+    NODELETE static void elementWillBeRemovedFromTree(RenderElement&);
+
+    static AffineTransform legacyNonScalingStrokeTransform(const SVGElement&);
 
     // Shared between SVG renderers and resources.
     static void applyStrokeStyleToContext(GraphicsContext&, const Style::ComputedStyle&, const RenderElement&);
@@ -110,13 +115,16 @@ public:
 
     static void clipContextToCSSClippingArea(GraphicsContext&, const RenderElement& renderer);
 
+    // Offset from a renderer's origin-relative bounding box to where it actually paints its content.
+    NODELETE static FloatSize svgContentLocationOffset(const RenderObject&);
+
     static void styleChanged(RenderElement&, const Style::ComputedStyle*);
 
     static bool isolatesBlending(const Style::ComputedStyle&);
     static void updateMaskedAncestorShouldIsolateBlending(const RenderElement&);
 
-    static LegacyRenderSVGRoot* NODELETE findTreeRootObject(RenderElement&);
-    static const LegacyRenderSVGRoot* NODELETE findTreeRootObject(const RenderElement&);
+    NODELETE static LegacyRenderSVGRoot* findTreeRootObject(RenderElement&);
+    NODELETE static const LegacyRenderSVGRoot* findTreeRootObject(const RenderElement&);
 
 private:
     // This class is not constructable.

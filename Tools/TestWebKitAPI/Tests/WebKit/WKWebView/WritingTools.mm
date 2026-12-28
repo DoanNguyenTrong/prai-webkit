@@ -49,11 +49,13 @@
 #import <WebKit/WKContentWorldPrivate.h>
 #import <WebKit/WKJSHandle.h>
 #import <WebKit/WKMenuItemIdentifiersPrivate.h>
+#import <WebKit/WKPreferencesPrivate.h>
 #import <WebKit/WKWebViewConfigurationPrivate.h>
 #import <WebKit/WKWebViewPrivate.h>
 #import <WebKit/WKWebViewPrivateForTesting.h>
 #import <WebKit/WebKit.h>
 #import <WebKit/_WKContentWorldConfiguration.h>
+#import <WebKit/_WKFeature.h>
 #import <WebKit/_WKProcessPoolConfiguration.h>
 #import <WebKit/_WKTextPreview.h>
 #import <pal/spi/cocoa/WritingToolsSPI.h>
@@ -98,22 +100,6 @@
 @end
 
 #endif
-
-@protocol WKIntelligenceTextEffectCoordinating;
-
-@protocol WKIntelligenceTextEffectCoordinatorDelegate <NSObject>
-
-#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-- (void)intelligenceTextEffectCoordinator:(id<WKIntelligenceTextEffectCoordinating>)coordinator textPreviewsForRange:(NSRange)range completion:(void (^)(UITargetedPreview *))completion;
-#else
-- (void)intelligenceTextEffectCoordinator:(id<WKIntelligenceTextEffectCoordinating>)coordinator textPreviewsForRange:(NSRange)range completion:(void (^)(NSArray<_WKTextPreview *> *))completion;
-#endif
-
-- (void)intelligenceTextEffectCoordinator:(id<WKIntelligenceTextEffectCoordinating>)coordinator rectsForProofreadingSuggestionsInRange:(NSRange)range completion:(void (^)(NSArray<NSValue *> *))completion;
-
-- (void)intelligenceTextEffectCoordinator:(id<WKIntelligenceTextEffectCoordinating>)coordinator updateTextVisibilityForRange:(NSRange)range visible:(BOOL)visible identifier:(NSUUID *)identifier completion:(void (^)(void))completion;
-
-@end
 
 @interface NSString (Extras)
 - (NSString *)_withVisibleReplacementCharacters;
@@ -163,13 +149,30 @@ using PlatformTextPlaceholder = UITextPlaceholder;
 using PlatformTextPlaceholder = NSTextPlaceholder;
 #endif
 
-#if PLATFORM(MAC)
+#if PLATFORM(MAC) && HAVE(NSWRITINGTOOLSCOORDINATOR)
+#define FORCE_WRITING_TOOLS_AVAILABLE() \
+ClassMethodSwizzler availabilitySwizzler(PAL::getWTWritingToolsViewControllerClassSingleton(), @selector(isAvailable), imp_implementationWithBlock(^{ \
+    return YES; \
+})); \
+ClassMethodSwizzler coordinatorAvailabilitySwizzler(NSWritingToolsCoordinator.class, @selector(isWritingToolsAvailable), imp_implementationWithBlock(^{ \
+    return YES; \
+}));
+#elif PLATFORM(MAC)
 #define FORCE_WRITING_TOOLS_AVAILABLE() \
 ClassMethodSwizzler availabilitySwizzler(PAL::getWTWritingToolsViewControllerClassSingleton(), @selector(isAvailable), imp_implementationWithBlock(^{ \
     return YES; \
 }));
 #else
 #define FORCE_WRITING_TOOLS_AVAILABLE()
+#endif
+
+#if PLATFORM(MAC) && HAVE(APPKIT_SIRI_AFFORDANCE)
+#define FORCE_ENHANCED_SIRI_UNAVAILABLE() \
+ClassMethodSwizzler enhancedSiriAvailabilitySwizzler(PAL::getWTWritingToolsViewControllerClassSingleton(), @selector(isEnhancedSiriAvailable), imp_implementationWithBlock(^{ \
+    return NO; \
+}));
+#else
+#define FORCE_ENHANCED_SIRI_UNAVAILABLE()
 #endif
 
 @interface WritingToolsWKWebView : TestWKWebView
@@ -197,7 +200,11 @@ ClassMethodSwizzler availabilitySwizzler(PAL::getWTWritingToolsViewControllerCla
     auto configuration = [WKWebViewConfiguration _test_configurationWithTestPlugInClassName:@"WebProcessPlugInWithInternals" configureJSCForTesting:YES];
     [configuration setWritingToolsBehavior:behavior];
     [configuration _setAttachmentElementEnabled:attachmentElementEnabled];
+    return [self initWithHTMLString:string configuration:configuration];
+}
 
+- (instancetype)initWithHTMLString:(NSString *)string configuration:(WKWebViewConfiguration *)configuration
+{
     if (!(self = [super initWithFrame:CGRectMake(0, 0, 320, 568) configuration:configuration]))
         return nil;
 
@@ -533,6 +540,49 @@ TEST(WritingTools, ProofreadingWithLongReplacement)
     TestWebKitAPI::Util::run(&finished);
 }
 
+TEST(WritingTools, ProofreadingUndoRevertsEverySuggestionInBatch)
+{
+    RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeProofreading textViewDelegate:nil]);
+
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body contenteditable><p id='first'>I don't thin so. I didn't quite here him.</p></body>"]);
+    [webView focusDocumentBodyAndSelectAll];
+
+    NSString *originalText = @"I don't thin so. I didn't quite here him.";
+    NSString *proofreadText = @"I don't someveryveryverylongword so. I didn't quite hear him.";
+
+    __block bool finished = false;
+
+    [[webView writingToolsDelegate] willBeginWritingToolsSession:session.get() requestContexts:^(NSArray<WTContext *> *contexts) {
+        EXPECT_EQ(1UL, contexts.count);
+
+        [[webView writingToolsDelegate] didBeginWritingToolsSession:session.get() contexts:contexts];
+
+        auto suggestions = @[
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:NSMakeRange(8, 4) replacement:@"someveryveryverylongword"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:NSMakeRange(32, 4) replacement:@"hear"]).get()
+        ];
+
+        [[webView writingToolsDelegate] proofreadingSession:session.get() didReceiveSuggestions:suggestions processedRange:NSMakeRange(0, originalText.length) inContext:contexts.firstObject finished:YES];
+        [webView waitForProofreadingSuggestionsToBeReplaced];
+
+        EXPECT_WK_STREQ(proofreadText, [webView contentsAsString]);
+
+        [[webView writingToolsDelegate] didEndWritingToolsSession:session.get() accepted:YES];
+        [webView waitForNextPresentationUpdate];
+
+        [webView _synchronouslyExecuteEditCommand:@"Undo" argument:@""];
+        EXPECT_WK_STREQ(originalText, [webView contentsAsString]);
+        EXPECT_WK_STREQ(@"thin", [webView stringByEvaluatingJavaScript:@"window.getSelection().toString()"]);
+
+        [webView _synchronouslyExecuteEditCommand:@"Redo" argument:@""];
+        EXPECT_WK_STREQ(proofreadText, [webView contentsAsString]);
+
+        finished = true;
+    }];
+
+    TestWebKitAPI::Util::run(&finished);
+}
+
 TEST(WritingTools, ProofreadingShowOriginal)
 {
     RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeProofreading textViewDelegate:nil]);
@@ -860,6 +910,33 @@ TEST(WritingTools, ProofreadingWithUntitledImageAttachment)
     EXPECT_WK_STREQ(@"sunset-in-cupertino-200px.png", [attachment fileWrapper].preferredFilename);
 }
 
+TEST(WritingTools, ProofreadingWithImageFromContentProperty)
+{
+    RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeProofreading textViewDelegate:nil]);
+
+    // The <img> has no image of its own, and shows one from its 'content' property.
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body contenteditable><p>Hello<img style='content: url(sunset-in-cupertino-200px.png)'></p></body>"]);
+    [webView focusDocumentBodyAndSelectAll];
+
+    __block bool finished = false;
+    __block RetainPtr<NSAttributedString> attributedText;
+    [[webView writingToolsDelegate] willBeginWritingToolsSession:session.get() requestContexts:^(NSArray<WTContext *> *contexts) {
+        EXPECT_EQ(1UL, contexts.count);
+        attributedText = contexts.firstObject.attributedText;
+        finished = true;
+    }];
+    TestWebKitAPI::Util::run(&finished);
+
+    __block RetainPtr<NSData> attachmentData;
+    [attributedText enumerateAttribute:NSAttachmentAttributeName inRange:NSMakeRange(0, [attributedText length]) options:0 usingBlock:^(NSTextAttachment *attachment, NSRange, BOOL *) {
+        if (attachment)
+            attachmentData = attachment.fileWrapper.regularFileContents;
+    }];
+
+    RetainPtr pngData = [NSData dataWithContentsOfURL:[NSBundle.test_resourcesBundle URLForResource:@"sunset-in-cupertino-200px" withExtension:@"png"]];
+    EXPECT_TRUE([attachmentData isEqualToData:pngData.get()]);
+}
+
 TEST(WritingTools, ProofreadingWithLinks)
 {
     RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeProofreading textViewDelegate:nil]);
@@ -939,6 +1016,268 @@ TEST(WritingTools, ProofreadingWithAttemptedEditing)
         [webView waitForProofreadingSuggestionsToBeReplaced];
 
         EXPECT_WK_STREQ("Test", [webView contentsAsString]);
+
+        finished = true;
+    }];
+
+    TestWebKitAPI::Util::run(&finished);
+}
+
+TEST(WritingTools, ProofreadingWithUserSelectAllElement)
+{
+    RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeProofreading textViewDelegate:nil]);
+
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body contenteditable><p>Thanks &#x200B;<span contenteditable='false' style='display: inline-block; -webkit-user-select: all;'><b>Marked Preserved Text</b></span>&#x200B;&nbsp;for teh help, she sent teh file yesterday and it were great.</p></body>"]);
+    [webView focusDocumentBodyAndSelectAll];
+
+    RetainPtr<NSString> originalText = [webView contentsAsString];
+    RetainPtr proofreadText = [[originalText stringByReplacingOccurrencesOfString:@"teh" withString:@"the"] stringByReplacingOccurrencesOfString:@"were" withString:@"was"];
+
+    __block bool finished = false;
+    [[webView writingToolsDelegate] willBeginWritingToolsSession:session.get() requestContexts:^(NSArray<WTContext *> *contexts) {
+        EXPECT_EQ(1UL, contexts.count);
+
+        [[webView writingToolsDelegate] didBeginWritingToolsSession:session.get() contexts:contexts];
+
+        RetainPtr contextText = [[contexts.firstObject attributedText] string];
+        auto firstTeh = [contextText rangeOfString:@"teh"];
+        auto secondTeh = [contextText rangeOfString:@"teh" options:0 range:NSMakeRange(NSMaxRange(firstTeh), [contextText length] - NSMaxRange(firstTeh))];
+        auto were = [contextText rangeOfString:@"were"];
+
+        auto suggestions = @[
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:firstTeh replacement:@"the"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:secondTeh replacement:@"the"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:were replacement:@"was"]).get(),
+        ];
+
+        [[webView writingToolsDelegate] proofreadingSession:session.get() didReceiveSuggestions:suggestions processedRange:NSMakeRange(0, [contextText length]) inContext:contexts.firstObject finished:YES];
+        [webView waitForProofreadingSuggestionsToBeReplaced];
+
+        EXPECT_WK_STREQ(proofreadText.get(), [webView contentsAsString]);
+
+        [[webView writingToolsDelegate] didEndWritingToolsSession:session.get() accepted:YES];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(proofreadText.get(), [webView contentsAsString]);
+
+        finished = true;
+    }];
+
+    TestWebKitAPI::Util::run(&finished);
+}
+
+TEST(WritingTools, ProofreadingInNestedEditableRoot)
+{
+    RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeProofreading textViewDelegate:nil]);
+
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body contenteditable><p>She sent teh file. <span contenteditable='false'><span contenteditable='true'>Here is teh note.</span></span> Thanks for teh help, it were great.</p></body>"]);
+    [webView focusDocumentBodyAndSelectAll];
+
+    RetainPtr<NSString> originalText = [webView contentsAsString];
+    RetainPtr proofreadText = [[originalText stringByReplacingOccurrencesOfString:@"teh" withString:@"the"] stringByReplacingOccurrencesOfString:@"were" withString:@"was"];
+
+    __block bool finished = false;
+    [[webView writingToolsDelegate] willBeginWritingToolsSession:session.get() requestContexts:^(NSArray<WTContext *> *contexts) {
+        EXPECT_EQ(1UL, contexts.count);
+
+        [[webView writingToolsDelegate] didBeginWritingToolsSession:session.get() contexts:contexts];
+
+        RetainPtr contextText = [[contexts.firstObject attributedText] string];
+
+        auto rangeAfter = [&](NSString *string, NSRange previous) {
+            return [contextText rangeOfString:string options:0 range:NSMakeRange(NSMaxRange(previous), [contextText length] - NSMaxRange(previous))];
+        };
+        auto firstTeh = [contextText rangeOfString:@"teh"];
+        auto nestedTeh = rangeAfter(@"teh", firstTeh);
+        auto lastTeh = rangeAfter(@"teh", nestedTeh);
+        auto were = rangeAfter(@"were", lastTeh);
+
+        auto suggestions = @[
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:firstTeh replacement:@"the"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:nestedTeh replacement:@"the"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:lastTeh replacement:@"the"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:were replacement:@"was"]).get(),
+        ];
+
+        [[webView writingToolsDelegate] proofreadingSession:session.get() didReceiveSuggestions:suggestions processedRange:NSMakeRange(0, [contextText length]) inContext:contexts.firstObject finished:YES];
+        [webView waitForProofreadingSuggestionsToBeReplaced];
+
+        EXPECT_WK_STREQ(proofreadText.get(), [webView contentsAsString]);
+
+        [[webView writingToolsDelegate] didEndWritingToolsSession:session.get() accepted:YES];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(proofreadText.get(), [webView contentsAsString]);
+
+        finished = true;
+    }];
+
+    TestWebKitAPI::Util::run(&finished);
+}
+
+TEST(WritingTools, ProofreadingWithUserSelectAllElementInEditableWebView)
+{
+    RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeProofreading textViewDelegate:nil]);
+
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<html><head></head><body dir='auto' style='overflow-wrap: break-word; -webkit-nbsp-mode: space; line-break: after-white-space;'><div dir='auto' style='overflow-wrap: break-word; -webkit-nbsp-mode: space; line-break: after-white-space;'>Thanks &#x200B;<span style='display: inline-block; -webkit-user-select: all;' contenteditable='false'><b><font color='#0088ff' style='color: -apple-system-blue;'>Marked Preserved Text</font></b></span>&nbsp;for teh help, she sent teh file yesterday and it was great!</div></body></html>"]);
+    [webView _setEditable:YES];
+    [webView focusDocumentBodyAndSelectAll];
+
+    RetainPtr<NSString> originalText = [webView contentsAsString];
+    RetainPtr proofreadText = [[[[originalText stringByReplacingOccurrencesOfString:@"Thanks" withString:@"Thanks,"] stringByReplacingOccurrencesOfString:@"teh" withString:@"the"] stringByReplacingOccurrencesOfString:@"help," withString:@"help;"] stringByReplacingOccurrencesOfString:@"yesterday" withString:@"yesterday,"];
+
+    __block bool finished = false;
+    [[webView writingToolsDelegate] willBeginWritingToolsSession:session.get() requestContexts:^(NSArray<WTContext *> *contexts) {
+        EXPECT_EQ(1UL, contexts.count);
+
+        [[webView writingToolsDelegate] didBeginWritingToolsSession:session.get() contexts:contexts];
+
+        RetainPtr contextText = [[contexts.firstObject attributedText] string];
+
+        auto rangeAfter = [&](NSString *string, NSRange previous) {
+            return [contextText rangeOfString:string options:0 range:NSMakeRange(NSMaxRange(previous), [contextText length] - NSMaxRange(previous))];
+        };
+        auto thanks = [contextText rangeOfString:@"Thanks"];
+        auto preservedWord = rangeAfter(@"Text", thanks);
+        auto firstTeh = rangeAfter(@"teh", preservedWord);
+        auto help = rangeAfter(@"help,", firstTeh);
+        auto secondTeh = rangeAfter(@"teh", help);
+        auto yesterday = rangeAfter(@"yesterday", secondTeh);
+
+        auto suggestions = @[
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:thanks replacement:@"Thanks,"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:preservedWord replacement:@"Text,"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:firstTeh replacement:@"the"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:help replacement:@"help;"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:secondTeh replacement:@"the"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:yesterday replacement:@"yesterday,"]).get(),
+        ];
+
+        [[webView writingToolsDelegate] proofreadingSession:session.get() didReceiveSuggestions:suggestions processedRange:NSMakeRange(0, [contextText length]) inContext:contexts.firstObject finished:YES];
+        [webView waitForProofreadingSuggestionsToBeReplaced];
+
+        EXPECT_WK_STREQ(proofreadText.get(), [webView contentsAsString]);
+
+        [[webView writingToolsDelegate] didEndWritingToolsSession:session.get() accepted:YES];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(proofreadText.get(), [webView contentsAsString]);
+
+        finished = true;
+    }];
+
+    TestWebKitAPI::Util::run(&finished);
+}
+
+TEST(WritingTools, ProofreadingWithClientPreservedUserSelectAllElement)
+{
+    RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeProofreading textViewDelegate:nil]);
+
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<html><head></head><body dir='auto' style='overflow-wrap: break-word; -webkit-nbsp-mode: space; line-break: after-white-space;'><div dir='auto' style='overflow-wrap: break-word; -webkit-nbsp-mode: space; line-break: after-white-space;'>Thanks &#x200B;<span id='preserved' style='display: inline-block; -webkit-user-select: all;' contenteditable='false'><b><font color='#0088ff' style='color: -apple-system-blue;'>Marked Preserved Text</font></b></span>&nbsp;for teh help, she sent teh file yesterday and it was great!</div></body></html>"]);
+    [webView _setEditable:YES];
+    [webView focusDocumentBodyAndSelectAll];
+
+    RetainPtr worldConfiguration = adoptNS([_WKContentWorldConfiguration new]);
+    [worldConfiguration setJSHandleCreationEnabled:YES];
+    RetainPtr world = [WKContentWorld _worldWithConfiguration:worldConfiguration.get()];
+
+    RetainPtr handle = [webView querySelector:@"#preserved" frame:nil world:world.get()];
+    EXPECT_NOT_NULL(handle);
+    [webView _addWritingToolsPreservedNodes:@[ handle.get() ]];
+
+    RetainPtr<NSString> originalText = [webView contentsAsString];
+    RetainPtr proofreadText = [[[[originalText stringByReplacingOccurrencesOfString:@"Thanks" withString:@"Thanks,"] stringByReplacingOccurrencesOfString:@"teh" withString:@"the"] stringByReplacingOccurrencesOfString:@"help," withString:@"help;"] stringByReplacingOccurrencesOfString:@"yesterday" withString:@"yesterday,"];
+
+    __block bool finished = false;
+    [[webView writingToolsDelegate] willBeginWritingToolsSession:session.get() requestContexts:^(NSArray<WTContext *> *contexts) {
+        EXPECT_EQ(1UL, contexts.count);
+
+        [[webView writingToolsDelegate] didBeginWritingToolsSession:session.get() contexts:contexts];
+
+        RetainPtr contextText = [[contexts.firstObject attributedText] string];
+
+        __block RetainPtr<NSMutableString> preservedText = adoptNS([[NSMutableString alloc] init]);
+        [[contexts.firstObject attributedText] enumerateAttribute:WTWritingToolsPreservedAttributeName inRange:NSMakeRange(0, [contextText length]) options:0 usingBlock:^(id value, NSRange attributeRange, BOOL *) {
+            if ([value boolValue])
+                [preservedText appendString:[contextText substringWithRange:attributeRange]];
+        }];
+        EXPECT_WK_STREQ("Marked Preserved Text", preservedText.get());
+
+        auto rangeAfter = [&](NSString *string, NSRange previous) {
+            return [contextText rangeOfString:string options:0 range:NSMakeRange(NSMaxRange(previous), [contextText length] - NSMaxRange(previous))];
+        };
+        auto thanks = [contextText rangeOfString:@"Thanks"];
+        auto firstTeh = rangeAfter(@"teh", thanks);
+        auto help = rangeAfter(@"help,", firstTeh);
+        auto secondTeh = rangeAfter(@"teh", help);
+        auto yesterday = rangeAfter(@"yesterday", secondTeh);
+
+        auto suggestions = @[
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:thanks replacement:@"Thanks,"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:firstTeh replacement:@"the"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:help replacement:@"help;"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:secondTeh replacement:@"the"]).get(),
+            adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:yesterday replacement:@"yesterday,"]).get(),
+        ];
+
+        [[webView writingToolsDelegate] proofreadingSession:session.get() didReceiveSuggestions:suggestions processedRange:NSMakeRange(0, [contextText length]) inContext:contexts.firstObject finished:YES];
+        [webView waitForProofreadingSuggestionsToBeReplaced];
+
+        EXPECT_WK_STREQ(proofreadText.get(), [webView contentsAsString]);
+
+        [[webView writingToolsDelegate] didEndWritingToolsSession:session.get() accepted:YES];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(proofreadText.get(), [webView contentsAsString]);
+
+        finished = true;
+    }];
+
+    TestWebKitAPI::Util::run(&finished);
+}
+
+TEST(WritingTools, ProofreadingReviewWithUserSelectAllElement)
+{
+    RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeProofreading textViewDelegate:nil]);
+
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body contenteditable><p>Thnaks &#x200B;<span contenteditable='false' style='display: inline-block; -webkit-user-select: all;'><b>Marked Preserved Text</b></span>&#x200B;&nbsp;for teh help, she sent teh file yesterday and it were great.</p></body>"]);
+    [webView focusDocumentBodyAndSelectAll];
+
+    RetainPtr<NSString> originalText = [webView contentsAsString];
+    RetainPtr proofreadText = [[[originalText stringByReplacingOccurrencesOfString:@"Thnaks" withString:@"Thanks"] stringByReplacingOccurrencesOfString:@"teh" withString:@"the"] stringByReplacingOccurrencesOfString:@"were" withString:@"was"];
+
+    __block bool finished = false;
+    [(id)[webView writingToolsDelegate] willBeginWritingToolsSession:session.get() forProofreadingReview:YES requestContexts:^(NSArray<WTContext *> *contexts) {
+        EXPECT_EQ(1UL, contexts.count);
+
+        [[webView writingToolsDelegate] didBeginWritingToolsSession:session.get() contexts:contexts];
+
+        RetainPtr contextText = [[contexts.firstObject attributedText] string];
+        auto firstTeh = [contextText rangeOfString:@"teh"];
+        auto secondTeh = [contextText rangeOfString:@"teh" options:0 range:NSMakeRange(NSMaxRange(firstTeh), [contextText length] - NSMaxRange(firstTeh))];
+        auto were = [contextText rangeOfString:@"were"];
+        auto thnaks = [contextText rangeOfString:@"Thnaks"];
+
+        RetainPtr firstSuggestion = adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:firstTeh replacement:@"the"]);
+        RetainPtr secondSuggestion = adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:secondTeh replacement:@"the"]);
+        RetainPtr thirdSuggestion = adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:were replacement:@"was"]);
+        RetainPtr suggestionBeforeElement = adoptNS([[WTTextSuggestion alloc] initWithOriginalRange:thnaks replacement:@"Thanks"]);
+
+        [[webView writingToolsDelegate] proofreadingSession:session.get() didReceiveSuggestions:@[ suggestionBeforeElement.get(), firstSuggestion.get(), secondSuggestion.get(), thirdSuggestion.get() ] processedRange:NSMakeRange(0, [contextText length]) inContext:contexts.firstObject finished:YES];
+        [webView waitForProofreadingSuggestionsToBeReplaced];
+
+        EXPECT_WK_STREQ(originalText.get(), [webView contentsAsString]);
+
+        for (WTTextSuggestion *suggestion in @[ firstSuggestion.get(), secondSuggestion.get(), thirdSuggestion.get(), suggestionBeforeElement.get() ])
+            [[webView writingToolsDelegate] proofreadingSession:session.get() didUpdateState:WTTextSuggestionStateAccepted forSuggestionWithUUID:[suggestion uuid] inContext:contexts.firstObject];
+        [webView waitForProofreadingSuggestionsToBeReplaced];
+
+        EXPECT_WK_STREQ(proofreadText.get(), [webView contentsAsString]);
+
+        [[webView writingToolsDelegate] didEndWritingToolsSession:session.get() accepted:YES];
+        [webView waitForProofreadingSuggestionsToBeReplaced];
+
+        EXPECT_WK_STREQ(proofreadText.get(), [webView contentsAsString]);
 
         finished = true;
     }];
@@ -1128,11 +1467,12 @@ TEST(WritingTools, CompositionWithAttemptedEditing)
         RetainPtr attributedText = adoptNS([[NSAttributedString alloc] initWithString:@"NSAttributedString is a class in the Objective-C programming language that represents a string with attributes. It allows you to set and retrieve attributes for individual characters or ranges of characters in the string. NSAttributedString is a subclass of NSMutableAttributedString, which is a class that allows you to modify the attributes of an attributed string."]);
 
         [[webView writingToolsDelegate] compositionSession:session.get() didReceiveText:attributedText.get() replacementRange:NSMakeRange(0, 476) inContext:contexts.firstObject finished:NO];
-        // FIXME: Remove this, and all other delays, once there is testing infrastructure in place to be able to wait for animations to finish.
-        TestWebKitAPI::Util::runFor(1_s);
+
+        NSString *partiallyRewrittenText = @"NSAttributedString is a class in the Objective-C programming language that represents a string with attributes. It allows you to set and retrieve attributes for individual characters or ranges of characters in the string. NSAttributedString is a subclass of NSMutableAttributedString, which is a class that allows you to modify the attributes of an attributed string.\nAn attributed string identifies attributes by name, using an NSDictionary object to store a value under the specified name. You can assign any attribute name/value pair you wish to a range of characters—it is up to your application to interpret custom attributes (see Attributed String Programming Guide). If you are using attributed strings with the Core Text framework, you can also use the attribute keys defined by that framework";
+        [webView waitForContentValue:partiallyRewrittenText];
 
         [webView attemptEditingForTesting];
-        EXPECT_WK_STREQ("NSAttributedString is a class in the Objective-C programming language that represents a string with attributes. It allows you to set and retrieve attributes for individual characters or ranges of characters in the string. NSAttributedString is a subclass of NSMutableAttributedString, which is a class that allows you to modify the attributes of an attributed string.\nAn attributed string identifies attributes by name, using an NSDictionary object to store a value under the specified name. You can assign any attribute name/value pair you wish to a range of characters—it is up to your application to interpret custom attributes (see Attributed String Programming Guide). If you are using attributed strings with the Core Text framework, you can also use the attribute keys defined by that framework", [webView contentsAsStringWithoutNBSP]);
+        EXPECT_WK_STREQ(partiallyRewrittenText, [webView contentsAsStringWithoutNBSP]);
 
         NSString *result = @"NSAttributedString is a class in the Objective-C programming language that represents a string with attributes. It allows you to set and retrieve attributes for individual characters or ranges of characters in the string. NSAttributedString is a subclass of NSMutableAttributedString, which is a class that allows you to modify the attributes of an attributed string.\n\nAn attributed string is a type of string that can contain attributes. Attributes are properties that can be set on a string and can be accessed and manipulated by other code. The attributes can be used to add custom information to a string, such as colors, fonts, or images. The Core Text framework provides a set of attribute keys that can be used to define the attributes that can be used in attributed strings.";
 
@@ -1536,6 +1876,108 @@ TEST(WritingTools, Composition)
     TestWebKitAPI::Util::run(&finished);
 }
 
+static void beginCompositionWithPartialReplacement(WritingToolsWKWebView *webView, WTSession *session, void (^completion)(WTContext *))
+{
+    __block bool done = false;
+    [[webView writingToolsDelegate] willBeginWritingToolsSession:session requestContexts:^(NSArray<WTContext *> *contexts) {
+        EXPECT_EQ(1UL, contexts.count);
+
+        [[webView writingToolsDelegate] didBeginWritingToolsSession:session contexts:contexts];
+
+        RetainPtr partialText = adoptNS([[NSAttributedString alloc] initWithString:@"ZZZZ"]);
+        [[webView writingToolsDelegate] compositionSession:session didReceiveText:partialText.get() replacementRange:NSMakeRange(5, 4) inContext:contexts.firstObject finished:NO];
+
+        [webView waitForContentValue:@"AAAA ZZZZ CCCC"];
+        [webView waitForNextPresentationUpdate];
+
+        completion(contexts.firstObject);
+        done = true;
+    }];
+    TestWebKitAPI::Util::run(&done);
+}
+
+TEST(WritingTools, TextAnimationIndicatorsReleasedWhenWebProcessTerminates)
+{
+    RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeComposition textViewDelegate:nil]);
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body id='p' contenteditable><p id='first'>AAAA BBBB CCCC</p></body>"]);
+    [webView focusDocumentBodyAndSelectAll];
+    [webView waitForNextPresentationUpdate];
+
+    beginCompositionWithPartialReplacement(webView.get(), session.get(), ^(WTContext *) { });
+    EXPECT_GT([webView _textAnimationIndicatorCountForTesting], 0U);
+
+    [webView _killWebContentProcessAndResetState];
+
+    TestWebKitAPI::Util::waitForConditionWithLogging([&] {
+        return ![webView _textAnimationIndicatorCountForTesting];
+    }, 2, @"Expected text animation indicators to be released after the web process terminated.");
+    EXPECT_EQ(0U, [webView _textAnimationIndicatorCountForTesting]);
+}
+
+TEST(WritingTools, CompositionWithSelectionStartingAtNonEditableElement)
+{
+    RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeComposition textViewDelegate:nil]);
+
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<html><head></head><body dir='auto' style='overflow-wrap: break-word; -webkit-nbsp-mode: space; line-break: after-white-space;'><div dir='auto'>Thanks &#x200B;<span id='non-editable' contenteditable='false' style='display: inline-block; -webkit-user-select: all;'><b>Non-editable Content</b></span>&nbsp;for teh help, she sent teh file yesterday and it were great!</div></body></html>"]);
+    [webView _setEditable:YES];
+    [webView focusDocumentBodyAndSelectAll];
+
+    [webView stringByEvaluatingJavaScript:@"(() => { const div = document.querySelector('div'); getSelection().setBaseAndExtent(div, 1, div.lastChild, div.lastChild.length); })()"];
+    [webView waitForNextPresentationUpdate];
+
+    RetainPtr originalText = [webView contentsAsStringWithoutNBSP];
+    RetainPtr rewrittenText = @"Non-editable Content was a big help; she sent the file yesterday, and it was great!";
+    RetainPtr expectedText = [[originalText substringToIndex:[originalText rangeOfString:@"Non-editable Content"].location] stringByAppendingString:rewrittenText];
+
+    __block bool finished = false;
+    [[webView writingToolsDelegate] willBeginWritingToolsSession:session requestContexts:^(NSArray<WTContext *> *contexts) {
+        EXPECT_EQ(1UL, contexts.count);
+
+        RetainPtr contextText = [contexts.firstObject attributedText];
+        auto elementRange = [[contextText string] rangeOfString:@"Non-editable Content"];
+        EXPECT_EQ(8UL, elementRange.location);
+        EXPECT_NULL([contextText attribute:WTWritingToolsPreservedAttributeName atIndex:elementRange.location effectiveRange:nil]);
+
+        auto replacementRange = [contexts.firstObject range];
+        EXPECT_EQ(elementRange.location, replacementRange.location);
+        EXPECT_EQ([contextText length], NSMaxRange(replacementRange));
+
+        [[webView writingToolsDelegate] didBeginWritingToolsSession:session contexts:contexts];
+        [[webView writingToolsDelegate] writingToolsSession:session didReceiveAction:WTActionCompositionRestart];
+
+        RetainPtr attributedText = adoptNS([[NSAttributedString alloc] initWithString:rewrittenText]);
+
+        [[webView writingToolsDelegate] compositionSession:session didReceiveText:attributedText replacementRange:replacementRange inContext:contexts.firstObject finished:NO];
+        [webView waitForContentValue:expectedText];
+
+        [[webView writingToolsDelegate] compositionSession:session didReceiveText:attributedText replacementRange:replacementRange inContext:contexts.firstObject finished:YES];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(expectedText, [webView contentsAsStringWithoutNBSP]);
+        EXPECT_FALSE([[webView objectByEvaluatingJavaScript:@"!!document.getElementById('non-editable')"] boolValue]);
+
+        [[webView writingToolsDelegate] writingToolsSession:session didReceiveAction:WTActionShowOriginal];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(originalText, [webView contentsAsStringWithoutNBSP]);
+        EXPECT_TRUE([[webView objectByEvaluatingJavaScript:@"!!document.getElementById('non-editable')"] boolValue]);
+
+        [[webView writingToolsDelegate] writingToolsSession:session didReceiveAction:WTActionShowRewritten];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(expectedText, [webView contentsAsStringWithoutNBSP]);
+
+        [[webView writingToolsDelegate] didEndWritingToolsSession:session accepted:YES];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(expectedText, [webView contentsAsStringWithoutNBSP]);
+
+        finished = true;
+    }];
+
+    TestWebKitAPI::Util::run(&finished);
+}
+
 TEST(WritingTools, CompositionRevert)
 {
     RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeComposition textViewDelegate:nil]);
@@ -1573,6 +2015,166 @@ TEST(WritingTools, CompositionRevert)
         [[webView writingToolsDelegate] didEndWritingToolsSession:session.get() accepted:NO];
 
         EXPECT_WK_STREQ(@"AAAA BBBB CCCC", [webView contentsAsStringWithoutNBSP]);
+
+        finished = true;
+    }];
+
+    TestWebKitAPI::Util::run(&finished);
+}
+
+TEST(WritingTools, CompositionWithUserSelectAllElementInEditableWebView)
+{
+    RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeComposition textViewDelegate:nil]);
+
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<html><head></head><body style='-webkit-nbsp-mode: space;'>Hi &#x200B;<span id='preserved' contenteditable='false' style='display: inline-block; -webkit-user-select: all;'><b>Marked Preserved Text</b></span>&#x200B; can you help me review the thing that I needed to review<div><div>Sent from my iPhone</div></div></body></html>"]);
+    [webView _setEditable:YES];
+    [webView focusDocumentBodyAndSelectAll];
+
+    // Select everything except the last line.
+    [webView stringByEvaluatingJavaScript:@"getSelection().setBaseAndExtent(document.body.firstChild, 0, document.body.childNodes[2], document.body.childNodes[2].length)"];
+    [webView waitForNextPresentationUpdate];
+
+    RetainPtr worldConfiguration = adoptNS([_WKContentWorldConfiguration new]);
+    [worldConfiguration setJSHandleCreationEnabled:YES];
+    RetainPtr world = [WKContentWorld _worldWithConfiguration:worldConfiguration];
+
+    RetainPtr handle = [webView querySelector:@"#preserved" frame:nil world:world];
+    EXPECT_NOT_NULL(handle);
+    [webView _addWritingToolsPreservedNodes:@[ handle ]];
+
+    RetainPtr textAfterPreservedNode = @"\u200B can you help me review the thing that I needed to review";
+    RetainPtr rewrittenText = @", could you help me review what I needed to review?";
+
+    RetainPtr originalText = [webView contentsAsStringWithoutNBSP];
+    EXPECT_TRUE([originalText containsString:textAfterPreservedNode]);
+    EXPECT_TRUE([originalText containsString:@"Sent from my iPhone"]);
+    RetainPtr expectedText = [originalText stringByReplacingOccurrencesOfString:textAfterPreservedNode withString:rewrittenText];
+
+    __block bool finished = false;
+    [[webView writingToolsDelegate] willBeginWritingToolsSession:session requestContexts:^(NSArray<WTContext *> *contexts) {
+        EXPECT_EQ(1UL, contexts.count);
+
+        RetainPtr<NSAttributedString> contextText = [contexts.firstObject attributedText];
+        EXPECT_WK_STREQ(@"Hi \u200BMarked Preserved Text\u200B can you help me review the thing that I needed to review", [contextText string]);
+        EXPECT_EQ(0UL, [contexts.firstObject range].location);
+        EXPECT_EQ([contextText length], [contexts.firstObject range].length);
+
+        NSRange preservedRange;
+        EXPECT_NOT_NULL([contextText attribute:WTWritingToolsPreservedAttributeName atIndex:4 longestEffectiveRange:&preservedRange inRange:NSMakeRange(0, [contextText length])]);
+        EXPECT_EQ(4UL, preservedRange.location);
+        EXPECT_EQ(21UL, preservedRange.length);
+
+        auto replacementRange = NSMakeRange(NSMaxRange(preservedRange), [contextText length] - NSMaxRange(preservedRange));
+        EXPECT_EQ(25UL, replacementRange.location);
+        EXPECT_EQ(58UL, replacementRange.length);
+        EXPECT_WK_STREQ(textAfterPreservedNode, [[contextText string] substringWithRange:replacementRange]);
+
+        [[webView writingToolsDelegate] didBeginWritingToolsSession:session contexts:contexts];
+        [[webView writingToolsDelegate] writingToolsSession:session didReceiveAction:WTActionCompositionRestart];
+
+        RetainPtr attributedText = adoptNS([[NSAttributedString alloc] initWithString:rewrittenText attributes:[contextText attributesAtIndex:replacementRange.location + 1 effectiveRange:nil]]);
+
+        [[webView writingToolsDelegate] compositionSession:session didReceiveText:attributedText replacementRange:replacementRange inContext:contexts.firstObject finished:NO];
+        [webView waitForContentValue:expectedText];
+
+        [[webView writingToolsDelegate] compositionSession:session didReceiveText:attributedText replacementRange:replacementRange inContext:contexts.firstObject finished:YES];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(expectedText, [webView contentsAsStringWithoutNBSP]);
+
+        [[webView writingToolsDelegate] writingToolsSession:session didReceiveAction:WTActionShowOriginal];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(originalText, [webView contentsAsStringWithoutNBSP]);
+
+        [[webView writingToolsDelegate] writingToolsSession:session didReceiveAction:WTActionShowRewritten];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(expectedText, [webView contentsAsStringWithoutNBSP]);
+
+        [[webView writingToolsDelegate] didEndWritingToolsSession:session accepted:YES];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(expectedText, [webView contentsAsStringWithoutNBSP]);
+
+        finished = true;
+    }];
+
+    TestWebKitAPI::Util::run(&finished);
+}
+
+TEST(WritingTools, CompositionBeforeUserSelectAllElementInEditableWebView)
+{
+    RetainPtr session = adoptNS([[WTSession alloc] initWithType:WTSessionTypeComposition textViewDelegate:nil]);
+
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<html><head></head><body style='-webkit-nbsp-mode: space;'>I'm having a terribul day &#x200B;<span id='preserved' contenteditable='false' style='display: inline-block; -webkit-user-select: all;'><b>Marked Preserved Text</b></span>&#x200B;&nbsp;<br><div>Sent from my iPhone</div></body></html>"]);
+    [webView _setEditable:YES];
+    [webView focusDocumentBodyAndSelectAll];
+
+    // Select everything except the last line.
+    [webView stringByEvaluatingJavaScript:@"getSelection().setBaseAndExtent(document.body.firstChild, 0, document.body.childNodes[2], document.body.childNodes[2].length)"];
+    [webView waitForNextPresentationUpdate];
+
+    RetainPtr worldConfiguration = adoptNS([_WKContentWorldConfiguration new]);
+    [worldConfiguration setJSHandleCreationEnabled:YES];
+    RetainPtr world = [WKContentWorld _worldWithConfiguration:worldConfiguration];
+
+    RetainPtr handle = [webView querySelector:@"#preserved" frame:nil world:world];
+    EXPECT_NOT_NULL(handle);
+    [webView _addWritingToolsPreservedNodes:@[ handle ]];
+
+    RetainPtr textBeforePreservedNode = @"I'm having a terribul day \u200B";
+    RetainPtr rewrittenText = @"I am experiencing a rather dreadful day.";
+
+    RetainPtr originalText = [webView contentsAsStringWithoutNBSP];
+    EXPECT_TRUE([originalText containsString:textBeforePreservedNode]);
+    EXPECT_TRUE([originalText containsString:@"Sent from my iPhone"]);
+    RetainPtr expectedText = [originalText stringByReplacingOccurrencesOfString:textBeforePreservedNode withString:rewrittenText.get()];
+
+    __block bool finished = false;
+    [[webView writingToolsDelegate] willBeginWritingToolsSession:session requestContexts:^(NSArray<WTContext *> *contexts) {
+        EXPECT_EQ(1UL, contexts.count);
+
+        RetainPtr contextText = [contexts.firstObject attributedText];
+        EXPECT_WK_STREQ(@"I'm having a terribul day \u200BMarked Preserved Text\u200B ", [contextText string]);
+        EXPECT_EQ(0UL, [contexts.firstObject range].location);
+        EXPECT_EQ([contextText length], [contexts.firstObject range].length);
+
+        NSRange preservedRange;
+        EXPECT_NOT_NULL([contextText attribute:WTWritingToolsPreservedAttributeName atIndex:27 longestEffectiveRange:&preservedRange inRange:NSMakeRange(0, [contextText length])]);
+        EXPECT_EQ(27UL, preservedRange.location);
+        EXPECT_EQ(21UL, preservedRange.length);
+
+        auto replacementRange = NSMakeRange(0, preservedRange.location);
+        EXPECT_WK_STREQ(textBeforePreservedNode, [[contextText string] substringWithRange:replacementRange]);
+
+        [[webView writingToolsDelegate] didBeginWritingToolsSession:session contexts:contexts];
+        [[webView writingToolsDelegate] writingToolsSession:session.get() didReceiveAction:WTActionCompositionRestart];
+
+        RetainPtr attributedText = adoptNS([[NSAttributedString alloc] initWithString:rewrittenText.get() attributes:[contextText attributesAtIndex:0 effectiveRange:nil]]);
+
+        [[webView writingToolsDelegate] compositionSession:session didReceiveText:attributedText replacementRange:replacementRange inContext:contexts.firstObject finished:NO];
+        [webView waitForContentValue:expectedText];
+
+        [[webView writingToolsDelegate] compositionSession:session didReceiveText:attributedText replacementRange:replacementRange inContext:contexts.firstObject finished:YES];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(expectedText, [webView contentsAsStringWithoutNBSP]);
+
+        [[webView writingToolsDelegate] writingToolsSession:session didReceiveAction:WTActionShowOriginal];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(originalText, [webView contentsAsStringWithoutNBSP]);
+
+        [[webView writingToolsDelegate] writingToolsSession:session didReceiveAction:WTActionShowRewritten];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(expectedText, [webView contentsAsStringWithoutNBSP]);
+
+        [[webView writingToolsDelegate] didEndWritingToolsSession:session accepted:YES];
+        [webView waitForNextPresentationUpdate];
+
+        EXPECT_WK_STREQ(expectedText, [webView contentsAsStringWithoutNBSP]);
 
         finished = true;
     }];
@@ -2333,6 +2935,8 @@ static bool didInvokeUpdateState = false;
     _suggestions = suggestions;
     _expectedRects = expectedRects;
 
+    didInvokeShowDetailsForSuggestionWithUUID = false;
+
     return self;
 }
 
@@ -2463,17 +3067,10 @@ TEST(WritingTools, ShowDetailsForSuggestions)
     RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body id='p' contenteditable><p id='first'>AAAA BBBB CCCC</p></body>"]);
     [webView focusDocumentBodyAndSelectAll];
 
-#if PLATFORM(MAC)
     const Vector<WebCore::IntRect> expectedRects {
         { { 8, 9 }, { 40, 18 } },
         { { 97, 9 }, { 47, 18 } },
     };
-#else
-    const Vector<WebCore::IntRect> expectedRects {
-        { { 8, 9 }, { 40, 20 } },
-        { { 97, 9 }, { 47, 20 } },
-    };
-#endif
 
     RetainPtr textViewDelegate = adoptNS([[WKConcreteWTTextViewDelegate alloc] initWithWritingToolsDelegate:[webView writingToolsDelegate] suggestions:suggestions expectedRects:expectedRects]);
 
@@ -2791,6 +3388,21 @@ static bool didCallScheduleShowAffordanceForSelectionRect = false;
 
 #endif
 
+static RetainPtr<WKWebViewConfiguration> configurationForWritingToolsBehaviorTest(CocoaWritingToolsBehavior behavior)
+{
+    RetainPtr configuration = [WKWebViewConfiguration _test_configurationWithTestPlugInClassName:@"WebProcessPlugInWithInternals" configureJSCForTesting:YES];
+    [configuration setWritingToolsBehavior:behavior];
+#if PLATFORM(MAC)
+    for (_WKFeature *feature in [WKPreferences _features]) {
+        if ([feature.key isEqualToString:@"TextInputClientSelectionUpdatesEnabled"]) {
+            [[configuration preferences] _setEnabled:YES forFeature:feature];
+            break;
+        }
+    }
+#endif
+    return configuration;
+}
+
 static void expectScheduleShowAffordanceForSelectionRectCalled(bool expectation)
 {
 #if PLATFORM(MAC)
@@ -2813,6 +3425,8 @@ TEST(WritingTools, APIWithBehaviorNone)
 {
     // If `CocoaWritingToolsBehaviorNone`, there should be no affordance, no context menu item, and no inline editing support.
 
+    FORCE_ENHANCED_SIRI_UNAVAILABLE()
+
 #if PLATFORM(MAC)
     InstanceMethodSwizzler swizzler(PAL::getWTWritingToolsClassSingleton(), @selector(scheduleShowAffordanceForSelectionRect:ofView:forDelegate:), imp_implementationWithBlock(^(id object, NSRect rect, NSView *view, id delegate) {
         didCallScheduleShowAffordanceForSelectionRect = true;
@@ -2831,7 +3445,7 @@ TEST(WritingTools, APIWithBehaviorNone)
     }];
 #endif
 
-    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body id='p' contenteditable><p id='first'>AAAA BBBB CCCC</p></body>" writingToolsBehavior:CocoaWritingToolsBehaviorNone]);
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body id='p' contenteditable><p id='first'>AAAA BBBB CCCC</p></body>" configuration:configurationForWritingToolsBehaviorTest(CocoaWritingToolsBehaviorNone)]);
     [webView setUIDelegate:delegate.get()];
 
     [webView focusDocumentBodyAndSelectAll];
@@ -2862,6 +3476,7 @@ TEST(WritingTools, APIWithBehaviorDefault)
     // If `CocoaWritingToolsBehaviorDefault` (or `Limited`), there should be a context menu item, but no affordance nor inline editing support.
 
     FORCE_WRITING_TOOLS_AVAILABLE()
+    FORCE_ENHANCED_SIRI_UNAVAILABLE()
 
 #if PLATFORM(MAC)
     InstanceMethodSwizzler swizzler(PAL::getWTWritingToolsClassSingleton(), @selector(scheduleShowAffordanceForSelectionRect:ofView:forDelegate:), imp_implementationWithBlock(^(id object, NSRect rect, NSView *view, id delegate) {
@@ -2881,7 +3496,7 @@ TEST(WritingTools, APIWithBehaviorDefault)
     }];
 #endif
 
-    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body id='p' contenteditable><p id='first'>AAAA BBBB CCCC</p></body>" writingToolsBehavior:CocoaWritingToolsBehaviorDefault]);
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body id='p' contenteditable><p id='first'>AAAA BBBB CCCC</p></body>" configuration:configurationForWritingToolsBehaviorTest(CocoaWritingToolsBehaviorDefault)]);
     [webView setUIDelegate:delegate.get()];
 
     [webView focusDocumentBodyAndSelectAll];
@@ -2912,6 +3527,7 @@ TEST(WritingTools, APIWithBehaviorComplete)
     // If `CocoaWritingToolsBehaviorComplete`, there should be a context menu item, an affordance, and inline editing support.
 
     FORCE_WRITING_TOOLS_AVAILABLE()
+    FORCE_ENHANCED_SIRI_UNAVAILABLE()
 
 #if PLATFORM(MAC)
     InstanceMethodSwizzler swizzler(PAL::getWTWritingToolsClassSingleton(), @selector(scheduleShowAffordanceForSelectionRect:ofView:forDelegate:), imp_implementationWithBlock(^(id object, NSRect rect, NSView *view, id delegate) {
@@ -2931,7 +3547,7 @@ TEST(WritingTools, APIWithBehaviorComplete)
     }];
 #endif
 
-    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body id='p' contenteditable><p id='first'>AAAA BBBB CCCC</p></body>" writingToolsBehavior:CocoaWritingToolsBehaviorComplete]);
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body id='p' contenteditable><p id='first'>AAAA BBBB CCCC</p></body>" configuration:configurationForWritingToolsBehaviorTest(CocoaWritingToolsBehaviorComplete)]);
     [webView setUIDelegate:delegate.get()];
 
     [webView focusDocumentBodyAndSelectAll];
@@ -2956,6 +3572,43 @@ TEST(WritingTools, APIWithBehaviorComplete)
 #endif
 #endif
 }
+
+#if PLATFORM(MAC) && HAVE(APPKIT_SIRI_AFFORDANCE)
+
+static void testWritingToolsBehaviorWithEnhancedSiri(CocoaWritingToolsBehavior behavior, bool expectsAffordance)
+{
+    ClassMethodSwizzler enhancedSiriAvailabilitySwizzler(PAL::getWTWritingToolsViewControllerClassSingleton(), @selector(isEnhancedSiriAvailable), imp_implementationWithBlock(^{
+        return YES;
+    }));
+
+    __block unsigned didUpdateSelectionCount = 0;
+    InstanceMethodSwizzler didUpdateSelectionSwizzler(NSTextInputContext.class, @selector(textInputClientDidUpdateSelection), imp_implementationWithBlock(^{
+        didUpdateSelectionCount++;
+    }));
+
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body id='p' contenteditable><p id='first'>AAAA BBBB CCCC</p></body>" configuration:configurationForWritingToolsBehaviorTest(behavior)]);
+    [webView focusDocumentBodyAndSelectAll];
+
+    EXPECT_EQ(didUpdateSelectionCount > 0, expectsAffordance);
+    EXPECT_EQ(static_cast<bool>([webView allowsWritingToolsAffordance]), expectsAffordance);
+}
+
+TEST(WritingTools, APIWithBehaviorNoneAndEnhancedSiri)
+{
+    testWritingToolsBehaviorWithEnhancedSiri(CocoaWritingToolsBehaviorNone, false);
+}
+
+TEST(WritingTools, APIWithBehaviorDefaultAndEnhancedSiri)
+{
+    testWritingToolsBehaviorWithEnhancedSiri(CocoaWritingToolsBehaviorDefault, true);
+}
+
+TEST(WritingTools, APIWithBehaviorCompleteAndEnhancedSiri)
+{
+    testWritingToolsBehaviorWithEnhancedSiri(CocoaWritingToolsBehaviorComplete, true);
+}
+
+#endif // PLATFORM(MAC) && HAVE(APPKIT_SIRI_AFFORDANCE)
 
 @interface IsWritingToolsAvailableKVOWrapper : NSObject
 
@@ -3592,6 +4245,42 @@ TEST(WritingTools, ContextMenuItemsEditableEmpty)
 #endif
 }
 
+#if HAVE(NSWRITINGTOOLSCOORDINATOR)
+TEST(WritingTools, ContextMenuItemsHiddenWhenWritingToolsUnavailable)
+{
+    FORCE_WRITING_TOOLS_AVAILABLE()
+    FORCE_ENHANCED_SIRI_UNAVAILABLE()
+
+    ClassMethodSwizzler unavailableSwizzler(NSWritingToolsCoordinator.class, @selector(isWritingToolsAvailable), imp_implementationWithBlock(^{
+        return NO;
+    }));
+
+    RetainPtr delegate = adoptNS([[TestUIDelegate alloc] init]);
+
+    __block RetainPtr<NSMenu> proposedMenu;
+    __block bool gotProposedMenu = false;
+    [delegate setGetContextMenuFromProposedMenu:^(NSMenu *menu, _WKContextMenuElementInfo *, id<NSSecureCoding>, void (^completion)(NSMenu *)) {
+        proposedMenu = menu;
+        completion(nil);
+        gotProposedMenu = true;
+    }];
+
+    RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body contenteditable><p>AAAA BBBB CCCC</p></body>" writingToolsBehavior:CocoaWritingToolsBehaviorComplete]);
+    [webView setUIDelegate:delegate.get()];
+
+    [webView focusDocumentBodyAndSelectAll];
+
+    [webView rightClickAtPoint:NSMakePoint(10, [webView frame].size.height - 10)];
+    TestWebKitAPI::Util::run(&gotProposedMenu);
+
+    EXPECT_NULL([proposedMenu itemWithIdentifier:_WKMenuItemIdentifierWritingTools]);
+#if ENABLE(TOP_LEVEL_WRITING_TOOLS_CONTEXT_MENU_ITEMS)
+    EXPECT_NULL([proposedMenu itemWithIdentifier:_WKMenuItemIdentifierProofread]);
+    EXPECT_NULL([proposedMenu itemWithIdentifier:_WKMenuItemIdentifierRewrite]);
+#endif
+}
+#endif
+
 TEST(WritingTools, AppMenuNonEditable)
 {
     RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body><p>AAAA BBBB CCCC</p></body>" writingToolsBehavior:CocoaWritingToolsBehaviorComplete]);
@@ -3671,6 +4360,12 @@ TEST(WritingTools, ShouldAllowAffordance)
         [webView focusDocumentBodyAndSelectAll];
         [webView waitForNextPresentationUpdate];
         EXPECT_TRUE([webView allowsWritingToolsAffordance]);
+    }
+    {
+        RetainPtr webView = adoptNS([[WritingToolsWKWebView alloc] initWithHTMLString:@"<body contenteditable><p>AAAA BBBB CCCC</p></body>" writingToolsBehavior:CocoaWritingToolsBehaviorNone]);
+        [webView focusDocumentBodyAndSelectAll];
+        [webView waitForNextPresentationUpdate];
+        EXPECT_FALSE([webView allowsWritingToolsAffordance]);
     }
 }
 
@@ -4261,17 +4956,10 @@ TEST(WritingTools, IntelligenceTextEffectCoordinatorDelegate_RectsForProofreadin
     TestWebKitAPI::Util::run(&finished);
     finished = false;
 
-#if PLATFORM(MAC)
     const Vector<WebCore::IntRect> expectedRects {
         { { 196, 8 }, { 29, 18 } },
         { { 84, 42 }, { 40, 18 } },
     };
-#else
-    const Vector<WebCore::IntRect> expectedRects {
-        { { 196, 8 }, { 29, 20 } },
-        { { 84, 44 }, { 40, 20 } },
-    };
-#endif
 
     for (NSUInteger i = 0; i < [rectValues count]; i++) {
         auto actualRect = [rectValues objectAtIndex:i].rectValue;
@@ -4516,7 +5204,7 @@ static void runContextGenerationTest(const ASCIILiteral& html, const DecomposedA
 
     TextStream stream;
     stream << "expected " << actual << " to equal " << expected;
-    EXPECT_EQ(actual, expected) << stream.release().utf8().data();
+    EXPECT_EQ(actual, expected) << makeUTF8CString(stream.release()).toStdString();
 }
 
 TEST(WritingToolsContextGeneration, ContextWithBasicOrderedList)

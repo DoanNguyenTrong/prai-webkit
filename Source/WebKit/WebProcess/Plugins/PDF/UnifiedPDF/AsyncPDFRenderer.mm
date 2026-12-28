@@ -38,6 +38,7 @@
 #include <WebCore/GraphicsLayer.h>
 #include <WebCore/ImageBuffer.h>
 #include <WebCore/NativeImage.h>
+#include <wtf/Borrow.h>
 #include <wtf/NumberOfCores.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/TextStream.h>
@@ -87,9 +88,9 @@ AsyncPDFRenderer::~AsyncPDFRenderer()
 
 void AsyncPDFRenderer::teardown()
 {
-    for (auto& keyValuePair : m_layerIDtoLayerMap) {
+    for (auto& keyValuePair : borrow(m_layerIDtoLayerMap)) {
         auto& layer = keyValuePair.value;
-        if (CheckedPtr tiledBacking = layer->tiledBacking())
+        if (CheckedPtr tiledBacking = protect(layer)->tiledBacking())
             tiledBacking->setClient(nullptr);
     }
 
@@ -116,6 +117,17 @@ void AsyncPDFRenderer::releaseMemory()
     }
 
     LOG_WITH_STREAM(PDFAsyncRendering, stream << "AsyncPDFRenderer::releaseMemory - reduced page preview count from " << oldPagePreviewCount << " to " << m_pagePreviews.size());
+}
+
+void AsyncPDFRenderer::invalidateAllRenderedContent()
+{
+    clearRequestsAndCachedTiles();
+    m_rendereredTiles.clear();
+    m_rendereredTilesForOldState.clear();
+    m_pendingPagePreviewOrder.clear();
+    m_pendingPagePreviews.clear();
+    m_pagePreviews.clear();
+    ensurePreviewsForCurrentPageCoverage();
 }
 
 void AsyncPDFRenderer::startTrackingLayer(GraphicsLayer& layer)
@@ -157,7 +169,7 @@ void AsyncPDFRenderer::setShowDebugBorders(bool showDebugBorders)
 static RefPtr<NativeImage> renderPDFPagePreview(RetainPtr<PDFDocument>&& pdfDocument, const PDFPagePreviewRenderRequest& request)
 {
     ASSERT(!isMainRunLoop());
-    RefPtr imageBuffer = ImageBuffer::create(request.normalizedPageBounds.size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, request.scale, DestinationColorSpace::SRGB(), PixelFormat::BGRA8);
+    RefPtr imageBuffer = ImageBuffer::create(request.normalizedPageBounds.size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, request.scale, ColorSpace::SRGB(), PixelFormat::BGRA8);
     if (!imageBuffer)
         return nullptr;
     if (RetainPtr pdfPage = [pdfDocument pageAtIndex:request.pageIndex]) {
@@ -172,6 +184,7 @@ static RefPtr<NativeImage> renderPDFPagePreview(RetainPtr<PDFDocument>&& pdfDocu
         RetainPtr platformContext = context.platformContext();
         CGContextSetShouldSubpixelQuantizeFonts(platformContext.get(), false);
         CGContextSetAllowsFontSubpixelPositioning(platformContext.get(), true);
+        applyPDFContentAXColorAdjustment(platformContext, pdfPage, request.accessibilityDisplayMode);
         LOG_WITH_STREAM(PDFAsyncRendering, stream << "renderPDFPagePreview - page:" << request.pageIndex);
         [pdfPage drawWithBox:kPDFDisplayBoxCropBox toContext:platformContext.get()];
     }
@@ -197,7 +210,7 @@ void AsyncPDFRenderer::generatePreviewImageForPage(PDFDocumentLayout::PageIndex 
     auto pageBounds = presentationController->layoutBoundsForPageAtIndex(pageIndex);
     pageBounds.setLocation({ });
 
-    PDFPagePreviewRenderRequest request { pageIndex, pageBounds, scale, m_showDebugBorders };
+    PDFPagePreviewRenderRequest request { pageIndex, pageBounds, scale, m_showDebugBorders, presentationController->accessibilityDisplayMode() };
     m_pendingPagePreviews.set(key, request);
     m_pendingPagePreviewOrder.appendOrMoveToLast(key);
     serviceRequestQueues();
@@ -214,7 +227,7 @@ void AsyncPDFRenderer::removePreviewForPage(PDFDocumentLayout::PageIndex pageInd
 
 void AsyncPDFRenderer::didCompletePagePreviewRender(RefPtr<NativeImage>&& image, const PDFPagePreviewRenderRequest& request)
 {
-    ASSERT(isMainRunLoop());
+    RELEASE_ASSERT(isMainRunLoop());
     RefPtr presentationController = m_presentationController.get();
     if (!presentationController)
         return;
@@ -260,8 +273,9 @@ std::optional<PDFTileRenderIdentifier> AsyncPDFRenderer::enqueueTileRenderForTil
     auto tileInfo = TileForGrid { gridIdentifier, tileIndex };
 
     auto haveValidTile = [&](const TileForGrid& tileInfo) {
-        auto it = m_rendereredTiles.find(tileInfo);
-        if (it == m_rendereredTiles.end())
+        Borrow rendereredTiles { m_rendereredTiles };
+        auto it = rendereredTiles->find(tileInfo);
+        if (it == rendereredTiles->end())
             return false;
 
         auto& renderInfo = it->value.tileInfo;
@@ -321,7 +335,7 @@ void AsyncPDFRenderer::ensurePreviewsForCurrentPageCoverage()
     if (!presentationController)
         return;
 
-    auto pageCoverage = *m_currentPageCoverage;
+    const Vector pageCoverage = *m_currentPageCoverage;
     auto pagePreviewScale = presentationController->scaleForPagePreviews();
 
     for (auto& pageInfo : pageCoverage) {
@@ -360,10 +374,10 @@ void AsyncPDFRenderer::removePagePreviewsOutsideCoverageRect(const FloatRect& co
     if (!presentationController)
         return;
 
-    auto pageCoverage = presentationController->pageCoverageForContentsRect(coverageRect, layoutRow);
+    const Vector pageCoverage = presentationController->pageCoverageForContentsRect(coverageRect, layoutRow);
 
     using PDFPageIndex = PDFDocumentLayout::PageIndex;
-    HashSet<PDFPageIndex, IntHash<PDFPageIndex>, WTF::UnsignedWithZeroKeyHashTraits<PDFPageIndex>> unwantedPageIndices;
+    HashSet<PDFPageIndex> unwantedPageIndices;
     for (auto key : m_pagePreviews.keys())
         unwantedPageIndices.add(key.pageIndex);
 
@@ -411,13 +425,11 @@ void AsyncPDFRenderer::didRevalidateTiles(TiledBacking& tiledBacking, TileGridId
     revalidationStateForGrid(gridIdentifier).inFullTileRevalidation = false;
 }
 
-auto AsyncPDFRenderer::revalidationStateForGrid(TileGridIdentifier gridIdentifier) -> RevalidationStateForGrid&
+auto AsyncPDFRenderer::revalidationStateForGrid(TileGridIdentifier gridIdentifier) LIFETIME_BOUND -> RevalidationStateForGrid&
 {
-    auto addResult = m_gridRevalidationState.ensure(gridIdentifier, [] {
+    return *m_gridRevalidationState.ensure(gridIdentifier, [] {
         return makeUnique<RevalidationStateForGrid>();
-    });
-
-    return *addResult.iterator->value;
+    }).iterator->value;
 }
 
 void AsyncPDFRenderer::trackRendersForStaleTileMaintenance(TileGridIdentifier gridIdentifier, HashSet<PDFTileRenderIdentifier>&& revalidationRenderIdentifiers)
@@ -466,14 +478,9 @@ void AsyncPDFRenderer::willRemoveGrid(TiledBacking&, TileGridIdentifier gridIden
         return keyValuePair.key.gridIdentifier == gridIdentifier;
     });
 
-    Vector<TileForGrid> requestsToRemove;
-    for (auto& tileRequests : m_pendingTileRenderOrder) {
-        if (tileRequests.gridIdentifier == gridIdentifier)
-            requestsToRemove.append(tileRequests);
-    }
-
-    for (auto& tile : requestsToRemove)
-        m_pendingTileRenderOrder.remove(tile);
+    m_pendingTileRenderOrder.removeIf([gridIdentifier](auto& tileRequests) {
+        return tileRequests.gridIdentifier == gridIdentifier;
+    });
 
     m_tileGridToLayerIDMap.remove(gridIdentifier);
 }
@@ -509,15 +516,18 @@ std::optional<PDFTileRenderIdentifier> AsyncPDFRenderer::enqueueTileRenderIfNece
 
     // If there's an existing partial render for this tile, we need to override it, uniting partial updates.
     // We can't support multiple full/partial renders per tile since we have no ordering guarantees on which finishes first.
-    auto it = m_pendingTileRenders.find(tileInfo);
-    if (it != m_pendingTileRenders.end()) {
-        auto& existingRenderInfo = it->value.renderInfo;
+    {
+        Borrow pendingTileRenders { m_pendingTileRenders };
+        auto it = pendingTileRenders->find(tileInfo);
+        if (it != pendingTileRenders->end()) {
+            auto& existingRenderInfo = it->value.renderInfo;
 
-        // If we already have a full tile paint pending, no need to start a new one.
-        if (existingRenderInfo == renderInfo)
-            return std::nullopt;
+            // If we already have a full tile paint pending, no need to start a new one.
+            if (existingRenderInfo == renderInfo)
+                return std::nullopt;
 
-        renderInfo.renderRect.unite(existingRenderInfo.renderRect);
+            renderInfo.renderRect.unite(existingRenderInfo.renderRect);
+        }
     }
 
     auto renderIdentifier = PDFTileRenderIdentifier::generate();
@@ -555,7 +565,7 @@ TileRenderInfo AsyncPDFRenderer::renderInfoForTile(const TiledBacking& tiledBack
 
     auto pageCoverage = presentationController->pageCoverageAndScalesForContentsRect(paintingClipRect, layoutRow, tilingScaleFactor);
 
-    return TileRenderInfo { tileRect, encloseRectToDevicePixels(renderRect, pageCoverage.deviceScaleFactor), WTF::move(background), pageCoverage, m_showDebugBorders };
+    return TileRenderInfo { tileRect, encloseRectToDevicePixels(renderRect, pageCoverage.deviceScaleFactor), WTF::move(background), pageCoverage, m_showDebugBorders, presentationController->accessibilityDisplayMode() };
 }
 
 static void renderPDFTile(PDFDocument *pdfDocument, const TileRenderInfo& renderInfo, GraphicsContext& context)
@@ -568,14 +578,14 @@ static void renderPDFTile(PDFDocument *pdfDocument, const TileRenderInfo& render
     context.translate(-renderInfo.pageCoverage.contentsOffset);
     context.scale(renderInfo.pageCoverage.pdfDocumentScale);
 
-    for (auto& pageInfo : renderInfo.pageCoverage.pages) {
+    for (auto& pageInfo : borrow(renderInfo.pageCoverage.pages)) {
         RetainPtr pdfPage = [pdfDocument pageAtIndex:pageInfo.pageIndex];
         if (!pdfPage)
             continue;
         auto destinationRect = pageInfo.pageBounds;
         auto pageStateSaver = GraphicsContextStateSaver(context);
         context.clip(destinationRect);
-        context.fillRect(destinationRect, Color::white);
+        context.fillRect(destinationRect, pdfPageBackgroundColor(renderInfo.accessibilityDisplayMode));
         if (renderInfo.showDebugIndicators)
             context.fillRect(destinationRect, Color::green.colorWithAlphaByte(32));
 
@@ -585,14 +595,16 @@ static void renderPDFTile(PDFDocument *pdfDocument, const TileRenderInfo& render
         context.scale({ 1, -1 });
 
         LOG_WITH_STREAM(PDFAsyncRendering, stream << "renderPDFTile renderInfo:" << renderInfo << ", PDF page:" << pageInfo.pageIndex << " destinationRect:" << destinationRect);
-        [pdfPage drawWithBox:kPDFDisplayBoxCropBox toContext:RetainPtr { context.platformContext() }.get()];
+        RetainPtr platformContext = context.platformContext();
+        applyPDFContentAXColorAdjustment(platformContext, pdfPage, renderInfo.accessibilityDisplayMode);
+        [pdfPage drawWithBox:kPDFDisplayBoxCropBox toContext:platformContext];
     }
 }
 
 static RefPtr<NativeImage> renderPDFTileToImage(PDFDocument *pdfDocument, const TileRenderInfo& renderInfo)
 {
     ASSERT(!isMainRunLoop());
-    RefPtr tileBuffer = ImageBuffer::create(renderInfo.tileRect.size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, renderInfo.pageCoverage.deviceScaleFactor, DestinationColorSpace::SRGB(), PixelFormat::BGRA8);
+    RefPtr tileBuffer = ImageBuffer::create(renderInfo.tileRect.size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, renderInfo.pageCoverage.deviceScaleFactor, ColorSpace::SRGB(), PixelFormat::BGRA8);
     if (!tileBuffer)
         return nullptr;
     {
@@ -610,7 +622,7 @@ static std::optional<DynamicContentScalingDisplayList> renderPDFTileToDynamicCon
     ASSERT(!isMainRunLoop());
     WebCore::ImageBufferCreationContext creationContext;
     creationContext.dynamicContentScalingResourceCache = dynamicContentScalingResourceCache;
-    RefPtr tileBuffer = ImageBuffer::create<DynamicContentScalingImageBufferBackend, DynamicContentScalingImageBuffer>(renderInfo.tileRect.size(), renderInfo.pageCoverage.deviceScaleFactor, DestinationColorSpace::SRGB(), { PixelFormat::BGRA8 }, RenderingPurpose::Unspecified, creationContext);
+    RefPtr tileBuffer = ImageBuffer::create<DynamicContentScalingImageBufferBackend, DynamicContentScalingImageBuffer>(renderInfo.tileRect.size(), renderInfo.pageCoverage.deviceScaleFactor, ColorSpace::SRGB(), { PixelFormat::BGRA8 }, RenderingPurpose::Unspecified, creationContext);
     if (!tileBuffer)
         return std::nullopt;
     // Fixup incremental rendering requests to render the contents covering the full tile.
@@ -729,14 +741,14 @@ bool AsyncPDFRenderer::paintTilesForPage(const GraphicsLayer* layer, GraphicsCon
 
     {
         // If we have any tiles from a previous tile size or scale config, paint them first so we don't flash back to the low-res page preview.
-        for (auto& keyValuePair : m_rendereredTilesForOldState) {
+        for (auto& keyValuePair : borrow(m_rendereredTilesForOldState)) {
             auto& tileForGrid = keyValuePair.key;
             auto& renderedTile = keyValuePair.value;
 
             if (tileForGrid.gridIdentifier != tileGridIdentifier)
                 continue;
 
-            for (auto& pageInfo : renderedTile.tileInfo.pageCoverage.pages) {
+            for (auto& pageInfo : borrow(renderedTile.tileInfo.pageCoverage.pages)) {
                 if (pageInfo.pageIndex != pageIndex)
                     continue;
 
@@ -771,7 +783,7 @@ bool AsyncPDFRenderer::paintTilesForPage(const GraphicsLayer* layer, GraphicsCon
         context.concatCTM(scaleTransform);
 
         // Linear traversal of all the tiles isn't great.
-        for (auto& keyValuePair : m_rendereredTiles) {
+        for (auto& keyValuePair : borrow(m_rendereredTiles)) {
             auto& tileForGrid = keyValuePair.key;
             auto& renderedTile = keyValuePair.value;
 
@@ -823,7 +835,7 @@ void AsyncPDFRenderer::setNeedsRenderForRect(GraphicsLayer& layer, const FloatRe
     auto boundsInTileCoordinates = bounds;
     boundsInTileCoordinates.scale(tiledBacking->tilingScaleFactor());
 
-    for (auto& keyValuePair : m_rendereredTiles) {
+    for (auto& keyValuePair : borrow(m_rendereredTiles)) {
         auto& tileInfo = keyValuePair.key;
         auto& renderedTile = keyValuePair.value;
         auto tileRect = renderedTile.tileInfo.tileRect;
@@ -842,7 +854,7 @@ void AsyncPDFRenderer::invalidatePreviewsForPageCoverage(const PDFPageCoverage& 
     RefPtr presentationController = m_presentationController.get();
     if (!presentationController)
         return;
-    for (auto& pageInfo : pageCoverage)
+    for (auto& pageInfo : borrow(pageCoverage))
         removePreviewForPage(pageInfo.pageIndex);
 
     ensurePreviewsForCurrentPageCoverage();

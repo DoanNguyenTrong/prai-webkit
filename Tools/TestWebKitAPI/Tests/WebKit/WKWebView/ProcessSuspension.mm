@@ -26,13 +26,22 @@
 #import "config.h"
 
 #import "Helpers/PlatformUtilities.h"
+#import "Helpers/Test.h"
+#import "Helpers/Utilities.h"
+#import "Helpers/cocoa/HTTPServer.h"
 #import "Helpers/cocoa/TestNavigationDelegate.h"
+#import "Helpers/cocoa/TestUIDelegate.h"
 #import "Helpers/cocoa/TestWKWebView.h"
+#import <WebKit/WKPreferencesPrivate.h>
 #import <WebKit/WKWebViewConfiguration.h>
 #import <WebKit/WKWebViewConfigurationPrivate.h>
 #import <WebKit/WKWebViewPrivate.h>
 #import <WebKit/WKWebViewPrivateForTesting.h>
 #import <wtf/Function.h>
+
+#if PLATFORM(MAC)
+#import "AppKitSPI.h"
+#endif
 
 TEST(ProcessSuspension, CancelWebProcessSuspension)
 {
@@ -217,6 +226,42 @@ TEST(ProcessSuspension, WKWebViewSuspendPage)
     EXPECT_EQ(pid, [webView _webProcessIdentifier]);
 }
 
+TEST(ProcessSuspension, ResumedPageCompletesMainFrame)
+{
+    TestWebKitAPI::HTTPServer server({
+        { "/main"_s, { "<head></head>"_s } },
+        { "/refreshed"_s, { ""_s } }
+    });
+
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600)]);
+    [webView synchronouslyLoadRequest:server.request("/main"_s)];
+
+    __block bool done = false;
+    [webView _suspendPage:^(BOOL success) {
+        EXPECT_TRUE(success);
+        done = true;
+    }];
+    TestWebKitAPI::Util::run(&done);
+
+    done = false;
+    [webView _resumePage:^(BOOL success) {
+        EXPECT_TRUE(success);
+        done = true;
+    }];
+    TestWebKitAPI::Util::run(&done);
+
+    // A meta refresh only starts its timer once the frame has completed loading.
+    [webView objectByEvaluatingJavaScript:@"(() => {"
+        @"  const meta = document.createElement('meta');"
+        @"  meta.httpEquiv = 'refresh';"
+        @"  meta.content = '0;url=/refreshed';"
+        @"  document.head.appendChild(meta);"
+        @"})(); true"];
+    EXPECT_TRUE(TestWebKitAPI::Util::waitFor([&] {
+        return [[webView URL].path isEqualToString:@"/refreshed"];
+    }, 50));
+}
+
 TEST(ProcessSuspension, DeallocateSuspendedView)
 {
     // Deallocating a suspended WebView should not throw or crash.
@@ -235,3 +280,77 @@ TEST(ProcessSuspension, DeallocateSuspendedView)
         [webView _close];
     }
 }
+
+#if PLATFORM(MAC) && HAVE(LIQUID_GLASS)
+
+TEST(ProcessSuspension, TopScrollPocketCaptureViewAfterResuming)
+{
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600)]);
+    [webView setObscuredContentInsets:NSEdgeInsetsMake(100, 0, 0, 0)];
+    [webView synchronouslyLoadTestPageNamed:@"simple"];
+    [webView waitForNextPresentationUpdate];
+
+    RetainPtr captureView = [[webView _topScrollPocket] captureView];
+    EXPECT_NOT_NULL([[captureView layer] superlayer]);
+
+    __block bool done = false;
+    [webView _processWillSuspendForTesting:^{
+        done = true;
+    }];
+    TestWebKitAPI::Util::run(&done);
+
+    [webView _processDidResumeForTesting];
+    [webView waitForNextPresentationUpdate];
+
+    EXPECT_EQ(captureView.get(), [[webView _topScrollPocket] captureView]);
+    EXPECT_NOT_NULL([[captureView layer] superlayer]);
+}
+
+#endif // PLATFORM(MAC) && HAVE(LIQUID_GLASS)
+
+#if USE(RUNNINGBOARD)
+
+TEST(ProcessSuspension, SharedProcessMixedInactiveSchedulingPolicies)
+{
+    RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    configuration.get().preferences._siteIsolationEnabled = NO;
+    configuration.get().preferences.javaScriptCanOpenWindowsAutomatically = YES;
+    configuration.get().preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicySuspend;
+
+    RetainPtr opener = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600) configuration:configuration.get() addToWindow:NO]);
+
+    __block RetainPtr<TestWKWebView> popup;
+    RetainPtr uiDelegate = adoptNS([[TestUIDelegate alloc] init]);
+    uiDelegate.get().createWebViewWithConfiguration = ^(WKWebViewConfiguration *popupConfiguration, WKNavigationAction *, WKWindowFeatures *) {
+        RetainPtr popupPreferences = adoptNS([[WKPreferences alloc] init]);
+        popupPreferences.get()._siteIsolationEnabled = NO;
+        popupPreferences.get().inactiveSchedulingPolicy = WKInactiveSchedulingPolicyThrottle;
+        popupConfiguration.preferences = popupPreferences.get();
+
+        popup = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600) configuration:popupConfiguration addToWindow:NO]);
+        return popup.get();
+    };
+    opener.get().UIDelegate = uiDelegate.get();
+
+    [opener synchronouslyLoadHTMLString:@"<script>window.open('about:blank')</script>"];
+    ASSERT_NOT_NULL(popup);
+    EXPECT_NE([opener _webProcessIdentifier], 0);
+    EXPECT_EQ([opener _webProcessIdentifier], [popup _webProcessIdentifier]);
+
+    EXPECT_TRUE(TestWebKitAPI::Util::waitFor([&] {
+        return [[opener _processAssertionTypeForTesting] isEqualToString:@"near-suspended"];
+    }));
+    EXPECT_FALSE([opener _hasDropNearSuspendedAssertionTimerForTesting]);
+
+    popup.get().configuration.preferences._pageVisibilityBasedProcessSuppressionEnabled = NO;
+    popup.get().configuration.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicySuspend;
+    EXPECT_WK_STREQ("near-suspended", [opener _processAssertionTypeForTesting]);
+    EXPECT_FALSE([opener _hasDropNearSuspendedAssertionTimerForTesting]);
+
+    [popup _close];
+    EXPECT_TRUE(TestWebKitAPI::Util::waitFor([&] {
+        return ![opener _processAssertionTypeForTesting];
+    }));
+}
+
+#endif // USE(RUNNINGBOARD)

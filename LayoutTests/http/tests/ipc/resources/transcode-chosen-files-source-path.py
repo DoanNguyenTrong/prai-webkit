@@ -8,7 +8,7 @@ import os
 import sys
 
 image = os.path.realpath(os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', '..', 'http', 'tests', 'resources', 'square100.png'))
+    os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'http', 'tests', 'resources', 'square100.png'))
 
 sys.stdout.write('Content-Type: text/plain\r\n')
 sys.stdout.write('Cache-Control: no-store\r\n\r\n')

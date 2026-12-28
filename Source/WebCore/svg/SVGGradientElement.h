@@ -30,6 +30,8 @@
 
 namespace WebCore {
 
+struct GradientAttributes;
+
 enum SVGSpreadMethodType {
     SVGSpreadMethodUnknown = 0,
     SVGSpreadMethodPad,
@@ -82,6 +84,7 @@ public:
     };
 
     GradientColorStops buildStops();
+    void collectCommonGradientAttributes(GradientAttributes&);
 
     using PropertyRegistry = SVGPropertyOwnerRegistry<SVGGradientElement, SVGElement, SVGURIReference>;
 
@@ -89,12 +92,12 @@ public:
     SVGUnitTypes::SVGUnitType gradientUnits() const { return m_gradientUnits->currentValue<SVGUnitTypes::SVGUnitType>(); }
     const SVGTransformList& gradientTransform() const LIFETIME_BOUND { return m_gradientTransform->currentValue(); }
 
-    SVGAnimatedEnumeration& spreadMethodAnimated() { return m_spreadMethod; }
-    SVGAnimatedEnumeration& gradientUnitsAnimated() { return m_gradientUnits; }
-    SVGAnimatedTransformList& gradientTransformAnimated() { return m_gradientTransform; }
+    SVGAnimatedEnumeration& spreadMethodAnimated() LIFETIME_BOUND { return m_spreadMethod; }
+    SVGAnimatedEnumeration& gradientUnitsAnimated() LIFETIME_BOUND { return m_gradientUnits; }
+    SVGAnimatedTransformList& gradientTransformAnimated() LIFETIME_BOUND { return m_gradientTransform; }
 
 protected:
-    SVGGradientElement(const QualifiedName&, Document&, UniqueRef<SVGPropertyRegistry>&&);
+    SVGGradientElement(const QualifiedName&, Document&, const SVGPropertyRegistry&);
 
     void attributeChanged(const QualifiedName&, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason) override;
     void svgAttributeChanged(const QualifiedName&) override;

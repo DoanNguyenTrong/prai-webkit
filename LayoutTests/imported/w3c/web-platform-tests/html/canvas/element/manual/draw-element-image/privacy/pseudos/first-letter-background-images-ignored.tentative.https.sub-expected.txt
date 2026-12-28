@@ -1,0 +1,4 @@
+One line of text beginning in a big letter O.
+
+PASS drawElementImage does not draw cross-origin background images for first-letter
+

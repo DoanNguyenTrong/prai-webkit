@@ -239,10 +239,6 @@ WI.contentLoaded = function()
     WI.layoutMeasurementContainer = document.body.appendChild(document.createElement("div"));
     WI.layoutMeasurementContainer.id = "layout-measurement-container";
 
-    WI.settings.showJavaScriptTypeInformation.addEventListener(WI.Setting.Event.Changed, WI._showJavaScriptTypeInformationSettingChanged, WI);
-    WI.settings.enableControlFlowProfiler.addEventListener(WI.Setting.Event.Changed, WI._enableControlFlowProfilerSettingChanged, WI);
-    WI.settings.resourceCachingDisabled.addEventListener(WI.Setting.Event.Changed, WI._resourceCachingDisabledSettingChanged, WI);
-    WI.settings.clearNetworkOnNavigate.addEventListener(WI.Setting.Event.Changed, WI._clearResourceDataOnNavigateSettingChanged, WI);
     WI.settings.experimentalAllowInspectingInspector.addEventListener(WI.Setting.Event.Changed, WI._allowInspectingInspectorSettingChanged, WI);
 
     function setTabSize() {
@@ -472,6 +468,7 @@ WI.contentLoaded = function()
     WI._updateReloadTabBarButton();
 
     WI.consoleManager.addEventListener(WI.ConsoleManager.Event.MessageAdded, WI._updateConsoleTabBarButtons, WI);
+    WI.consoleManager.addEventListener(WI.ConsoleManager.Event.MessageLevelChanged, WI._updateConsoleTabBarButtons, WI);
     WI.consoleManager.addEventListener(WI.ConsoleManager.Event.PreviousMessageRepeatCountUpdated, WI._updateConsoleTabBarButtons, WI);
     WI.consoleManager.addEventListener(WI.ConsoleManager.Event.Cleared, WI._updateConsoleTabBarButtons, WI);
     WI._updateConsoleTabBarButtons();
@@ -632,13 +629,51 @@ WI.performOneTimeFrontendInitializationsUsingTarget = function(target)
 WI.initializeTarget = function(target)
 {
     if (target.hasDomain("Page")) {
+        // Under Site Isolation, the WebPage target owns Show Rulers across main-frame process swaps.
+        if (WI.networkManager.enabledPageForSiteIsolation && WI.backendTarget?.hasCommand("Page.setShowRulers"))
+            return;
+
         // COMPATIBILITY (iOS 13.4): Page.setShowRulers was removed.
         if (target.hasCommand("Page.setShowRulers") && WI.settings.showRulers.value)
-            target.PageAgent.setShowRulers(true).catch((error) => {
-                // FIXME <rdar://105244623> iOS platforms without a matching legacy protocol definition will fall back to the local macOS protocol definition.
-                console.error(error);
-            });
+            WI._setShowRulersForTarget(target, true);
     }
+};
+
+WI.initializeBackendTargetForSiteIsolation = function(target)
+{
+    // Show Rulers enabled before the first frame target was sent to the page targets only.
+    // COMPATIBILITY (macOS 27.3, iOS 27.3): Page.setShowRulers did not support the WebPage target yet.
+    if (WI.settings.showRulers.value && target?.hasCommand("Page.setShowRulers"))
+        WI._setShowRulersForTarget(target, true);
+};
+
+WI.setShowRulers = function(showRulers)
+{
+    // With frame targets, the WebPage target owns Show Rulers for both the page and cross-site frame highlights.
+    // COMPATIBILITY (macOS 27.3, iOS 27.3): Page.setShowRulers did not support the WebPage target yet.
+    if (WI.networkManager.enabledPageForSiteIsolation && WI.backendTarget?.hasCommand("Page.setShowRulers")) {
+        WI._setShowRulersForTarget(WI.backendTarget, showRulers);
+        return;
+    }
+
+    for (let target of WI.targets) {
+        if (target.hasCommand("Page.setShowRulers"))
+            WI._setShowRulersForTarget(target, showRulers);
+    }
+};
+
+WI._setShowRulersForTarget = function(target, showRulers)
+{
+    target.PageAgent.setShowRulers(showRulers).catch((error) => {
+        // FIXME <rdar://105244623> iOS platforms without a matching legacy protocol definition will fall back to the local macOS protocol definition.
+        console.assert(false, error);
+    });
+};
+
+// FIXME: <https://webkit.org/b/335218> Nothing in the frontend calls InspectorFrontendHost.requestDisableSiteIsolation(). Either add an entry point for it or remove this API.
+WI.setSiteIsolationDisablingAvailable = function(available)
+{
+    WI._siteIsolationDisablingAvailable = available;
 };
 
 WI.targetsAvailable = function()
@@ -680,7 +715,7 @@ WI._createTabContentViewForType = function(tabType)
 {
     let tabClass = WI._knownTabClassesByType.get(tabType);
     if (!tabClass) {
-        console.error("Unknown tab type", tabType);
+        console.assert(false, tabType);
         return null;
     }
 
@@ -1397,7 +1432,7 @@ WI.tabContentViewForRepresentedObject = function(representedObject, options = {}
 
     var tabContentViewClass = WI.tabContentViewClassForRepresentedObject(representedObject);
     if (!tabContentViewClass) {
-        console.error("Unknown representedObject, couldn't create TabContentView.", representedObject);
+        console.assert(false, representedObject);
         return null;
     }
 
@@ -1481,9 +1516,6 @@ WI.showSourceCodeForFrame = function(frameIdentifier, options = {})
 
 WI.showSourceCode = function(sourceCode, options = {})
 {
-    const positionToReveal = options.positionToReveal;
-
-    console.assert(!positionToReveal || positionToReveal instanceof WI.SourceCodePosition, positionToReveal);
     var representedObject = sourceCode;
 
     if (representedObject instanceof WI.Script) {
@@ -1491,7 +1523,24 @@ WI.showSourceCode = function(sourceCode, options = {})
         representedObject = representedObject.resource || representedObject;
     }
 
-    var cookie = positionToReveal ? {lineNumber: positionToReveal.lineNumber, columnNumber: positionToReveal.columnNumber} : {};
+    let cookie = {forceUnformatted: options.forceUnformatted};
+
+    let positionToReveal = options.positionToReveal;
+    if (positionToReveal) {
+        console.assert(positionToReveal instanceof WI.SourceCodePosition, positionToReveal);
+        cookie.lineNumber = positionToReveal.lineNumber;
+        cookie.columnNumber = positionToReveal.columnNumber;
+    }
+
+    let textRangeToSelect = options.textRangeToSelect;
+    if (textRangeToSelect) {
+        console.assert(textRangeToSelect instanceof WI.TextRange, textRangeToSelect);
+        cookie.startLine = textRangeToSelect.startLine;
+        cookie.startColumn = textRangeToSelect.startColumn;
+        cookie.endLine = textRangeToSelect.endLine;
+        cookie.endColumn = textRangeToSelect.endColumn;
+    }
+
     WI.showRepresentedObject(representedObject, cookie, options);
 };
 
@@ -1891,6 +1940,8 @@ WI._updateAccentColorClass = function()
         document.body.style.removeProperty("--selected-background-color-active");
         document.body.style.removeProperty("--selected-text-background-color");
     }
+
+    WI.notifications.dispatchEventToListeners(WI.Notification.SystemAppearanceDidChange);
 };
 
 WI._windowKeyDown = function(event)
@@ -1928,26 +1979,6 @@ WI._contextMenuRequested = function(event)
         proposedContextMenu.appendItem(WI.unlocalizedString("Reload Web Inspector"), () => {
             InspectorFrontendHost.reopen();
         });
-
-        let protocolSubMenu = proposedContextMenu.appendSubMenuItem(WI.unlocalizedString("Protocol Debugging"), null, false);
-        let isCapturingTraffic = InspectorBackend.activeTracer instanceof WI.CapturingProtocolTracer;
-
-        protocolSubMenu.appendCheckboxItem(WI.unlocalizedString("Capture Trace"), () => {
-            if (isCapturingTraffic)
-                InspectorBackend.activeTracer = null;
-            else
-                InspectorBackend.activeTracer = new WI.CapturingProtocolTracer;
-        }, isCapturingTraffic);
-
-        let trace = InspectorBackend.activeTracer?.trace;
-        if (trace && WI.FileUtilities.canSave(trace.saveMode)) {
-            protocolSubMenu.appendSeparator();
-
-            protocolSubMenu.appendItem(WI.unlocalizedString("Export Trace\u2026"), () => {
-                const forceSaveAs = true;
-                WI.FileUtilities.save(trace.saveMode, trace.saveData, forceSaveAs);
-            }, !isCapturingTraffic);
-        }
     } else {
         const onlyExisting = true;
         proposedContextMenu = WI.ContextMenu.createFromEvent(event, onlyExisting);
@@ -2090,7 +2121,7 @@ WI._domStorageWasInspected = function(event)
 
 WI._domNodeWasInspected = function(event)
 {
-    WI.domManager.highlightDOMNodeForTwoSeconds(event.data.node.id);
+    WI.domManager.highlightDOMNodeForTwoSeconds(event.data.node);
 
     InspectorFrontendHost.bringToFront();
 
@@ -2643,55 +2674,6 @@ WI._showTabAtIndexFromShortcut = function(i)
     }
 };
 
-WI._showJavaScriptTypeInformationSettingChanged = function(event)
-{
-    let shouldEnable = WI.settings.showJavaScriptTypeInformation.value;
-    for (let target of WI.targets) {
-        // FIXME: <https://webkit.org/b/298910> Add Runtime support for FrameTarget.
-        if (target instanceof WI.FrameTarget)
-            continue;
-
-        if (shouldEnable)
-            target.RuntimeAgent.enableTypeProfiler();
-        else
-            target.RuntimeAgent.disableTypeProfiler();
-    }
-};
-
-WI._enableControlFlowProfilerSettingChanged = function(event)
-{
-    let shouldEnable = WI.settings.enableControlFlowProfiler.value;
-    for (let target of WI.targets) {
-        // FIXME: <https://webkit.org/b/298910> Add Runtime support for FrameTarget.
-        if (target instanceof WI.FrameTarget)
-            continue;
-
-        if (shouldEnable)
-            target.RuntimeAgent.enableControlFlowProfiler();
-        else
-            target.RuntimeAgent.disableControlFlowProfiler();
-    }
-};
-
-WI._resourceCachingDisabledSettingChanged = function(event)
-{
-    for (let target of WI.targets) {
-        // FIXME: <https://webkit.org/b/298979> Add Network support for FrameTarget.
-        if (target instanceof WI.FrameTarget)
-            continue;
-
-        target.NetworkAgent.setResourceCachingDisabled(WI.settings.resourceCachingDisabled.value);
-    }
-};
-
-WI._clearResourceDataOnNavigateSettingChanged = function(event)
-{
-    for (let target of WI.targets) {
-        if (target.hasCommand("Network.setClearResourceDataOnNavigate"))
-            target.NetworkAgent.setClearResourceDataOnNavigate(WI.settings.clearNetworkOnNavigate.value);
-    }
-};
-
 WI._allowInspectingInspectorSettingChanged = function(event)
 {
     InspectorFrontendHost.setAllowsInspectingInspector(WI.settings.experimentalAllowInspectingInspector.value);
@@ -2861,10 +2843,18 @@ WI.linkifyElement = function(linkElement, sourceCodeLocation, options = {}) {
         event.stopPropagation();
         event.preventDefault();
 
-        if (event.metaKey)
+        if (event.metaKey) {
             WI.showOriginalUnformattedSourceCodeLocation(sourceCodeLocation, options);
-        else
-            WI.showSourceCodeLocation(sourceCodeLocation, options);
+            return;
+        }
+
+        let stackTrace = options.stackTrace;
+        if (stackTrace?.callFrames.length > 1 || stackTrace?.parentStackTrace || stackTrace?.truncated) {
+            WI.StackTracePopover.present(stackTrace, linkElement);
+            return;
+        }
+
+        WI.showSourceCodeLocation(sourceCodeLocation, options);
     }
 
     linkElement.addEventListener("click", showSourceCodeLocation);
@@ -2898,7 +2888,7 @@ WI.linkifyURLAsNode = function(url, linkText, className)
 WI.linkifyStringAsFragmentWithCustomLinkifier = function(string, linkifier)
 {
     var container = document.createDocumentFragment();
-    var linkStringRegEx = /(?:[a-zA-Z][a-zA-Z0-9+.-]{2,}:\/\/|www\.)[\w$\-_+*'=\|\/\\(){}[\]%@&#~,:;.!?]{2,}[\w$\-_+*=\|\/\\({%@&#~]/;
+    let linkStringRegEx = /(?:[a-zA-Z][a-zA-Z0-9+.-]{2,}:\/\/|www\.)[\w$\-_+*'=|/\\(){}[\]%@&#~,:;.!?]{2,}[\w$\-_+*=|/\\({%@&#~]/;
     var lineColumnRegEx = /:(\d+)(:(\d+))?$/;
 
     while (string) {
@@ -3095,26 +3085,39 @@ WI.archiveMainFrame = function()
     WI._downloadingPage = true;
     WI._updateDownloadTabBarButton();
 
+    // Under Site Isolation only the backend target's PageAgent archives frames in every process.
     let target = WI.assumingMainTarget();
-    target.PageAgent.archive((error, data) => {
-        WI._downloadingPage = false;
-        WI._updateDownloadTabBarButton();
+    if (WI.backendTarget && WI.networkManager.enabledPageForSiteIsolation && WI.backendTarget.hasCommand("Page.archive"))
+        target = WI.backendTarget;
 
-        if (error) {
-            WI.reportInternalError(error);
-            return;
+    let requested = false;
+    try {
+        target.PageAgent.archive((error, data) => {
+            WI._downloadingPage = false;
+            WI._updateDownloadTabBarButton();
+
+            if (error) {
+                WI.reportInternalError(error);
+                return;
+            }
+
+            let mainFrame = WI.networkManager.mainFrame;
+            let archiveName = mainFrame.mainResource.urlComponents.host || mainFrame.mainResource.displayName || "Archive";
+
+            const forceSaveAs = true;
+            WI.FileUtilities.save(WI.FileUtilities.SaveMode.SingleFile, {
+                suggestedName: archiveName + ".webarchive",
+                content: data,
+                base64Encoded: true,
+            }, forceSaveAs);
+        });
+        requested = true;
+    } finally {
+        if (!requested) {
+            WI._downloadingPage = false;
+            WI._updateDownloadTabBarButton();
         }
-
-        let mainFrame = WI.networkManager.mainFrame;
-        let archiveName = mainFrame.mainResource.urlComponents.host || mainFrame.mainResource.displayName || "Archive";
-
-        const forceSaveAs = true;
-        WI.FileUtilities.save(WI.FileUtilities.SaveMode.SingleFile, {
-            suggestedName: archiveName + ".webarchive",
-            content: data,
-            base64Encoded: true,
-        }, forceSaveAs);
-    });
+    }
 };
 
 WI.canArchiveMainFrame = function()
@@ -3176,15 +3179,14 @@ WI.reportInternalError = function(errorOrString, details = {})
     let error = errorOrString instanceof Error ? errorOrString : new Error(errorOrString);
     error.details = details;
 
+    // This assert allows us to stop the debugger at an internal exception. It doesn't re-throw
+    // exceptions because the original exception would be lost through window.onerror.
+    // This workaround can be removed once <https://webkit.org/b/158192> is fixed.
+    console.assert(false, error);
+
     // The error will be displayed in the Uncaught Exception Reporter sheet if DebugUI is enabled.
-    if (WI.isDebugUIEnabled()) {
-        // This assert allows us to stop the debugger at an internal exception. It doesn't re-throw
-        // exceptions because the original exception would be lost through window.onerror.
-        // This workaround can be removed once <https://webkit.org/b/158192> is fixed.
-        console.assert(false, "An internal exception was thrown.", error);
+    if (WI.isDebugUIEnabled())
         handleInternalException(error);
-    } else
-        console.error(error);
 };
 
 // Many places assume the "main" target has resources.

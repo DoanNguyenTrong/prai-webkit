@@ -184,6 +184,20 @@ WebCore::CertificateInfo::CertificateChain createCertificateChain(X509_STORE_CTX
     return pemDataFromCtx(StackOfX509(ctx));
 }
 
+#if OS(WINDOWS)
+static String toString(const ASN1_STRING* name)
+{
+    unsigned char* data { nullptr };
+    auto length = ASN1_STRING_to_UTF8(&data, name);
+    if (length <= 0)
+        return String();
+
+    String result({ byteCast<Latin1Character>(data), static_cast<size_t>(length) });
+    OPENSSL_free(data);
+    return result;
+}
+#endif
+
 static String getSubjectEntry(const X509* x509, int nid)
 {
     auto subjectName = X509_get_subject_name(x509);
@@ -231,7 +245,7 @@ static String getSubjectName(const X509* x509)
     return bio.getDataAsString();
 }
 
-static std::optional<Seconds> convertASN1TimeToSeconds(const ASN1_TIME* ans1Time)
+std::optional<Seconds> convertASN1TimeToSeconds(const ASN1_TIME* ans1Time)
 {
     if (!ans1Time)
         return std::nullopt;
@@ -274,9 +288,8 @@ static std::optional<Seconds> convertASN1TimeToSeconds(const ASN1_TIME* ans1Time
     if ((ans1Time->length >= digitLength + 2) && isASCIIDigit(data[8]) && isASCIIDigit(data[9]))
         time.tm_sec = (data[8] - '0') * 10 + (data[9] - '0');
 
-    auto gmtTime = mktime(&time);
-    auto localTimeOffset = calculateLocalTimeOffset(gmtTime * 1000.0);
-    return Seconds(gmtTime + (localTimeOffset.offset / 1000.0));
+    auto days = dateToDaysFrom1970(time.tm_year + 1900, time.tm_mon, time.tm_mday);
+    return Seconds(days * secondsPerDay + timeToMS(time.tm_hour, time.tm_min, time.tm_sec, 0) / msPerSecond);
 }
 
 static void getSubjectAltName(const X509* x509, Vector<String>& dnsNames, Vector<String>& ipAddresses)
@@ -292,7 +305,7 @@ static void getSubjectAltName(const X509* x509, Vector<String>& dnsNames, Vector
             continue;
 
         if (value->type == GEN_DNS) {
-            auto dnsName = toString(value->d.dNSName);
+            String dnsName = toString(value->d.dNSName);
             if (!dnsName.isNull())
                 dnsNames.append(WTF::move(dnsName));
         } else if (value->type == GEN_IPADD) {

@@ -25,8 +25,7 @@
 #include "config.h"
 #include "CSSPosition.h"
 
-namespace WebCore {
-namespace CSS {
+namespace WebCore::CSS {
 
 bool isCenterPosition(const Position& position)
 {
@@ -34,10 +33,10 @@ bool isCenterPosition(const Position& position)
         return WTF::switchOn(component.offset,
             [](auto)            { return false; },
             [](Keyword::Center) { return true;  },
-            [](const LengthPercentage<AllUnzoomed>& value) {
+            [](const LengthPercentage<>& value) {
                 return WTF::switchOn(value,
-                    [](const LengthPercentage<AllUnzoomed>::Raw& raw) { return raw == 50_css_percentage; },
-                    [](const LengthPercentage<AllUnzoomed>::Calc&) { return false; }
+                    [](const LengthPercentage<>::Raw& raw) { return raw == 50_css_percentage; },
+                    [](const LengthPercentage<>::Calc&) { return false; }
                 );
             }
         );
@@ -81,5 +80,4 @@ std::pair<CSS::PositionX, CSS::PositionY> split(CSS::Position&& position)
     );
 }
 
-} // namespace CSS
-} // namespace WebCore
+} // namespace WebCore::CSS

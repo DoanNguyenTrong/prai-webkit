@@ -25,6 +25,8 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "ActiveDOMObject.h"
 #include "EventTarget.h"
 #include "EventTargetInterfaces.h"
@@ -33,12 +35,16 @@
 #include "GPUDeviceLostInfo.h"
 #include "GPUError.h"
 #include "GPUErrorFilter.h"
-#include "GPURenderPipeline.h"
 #include "GPUQueue.h"
+#include "GPURenderPipeline.h"
 #include "JSDOMPromiseDeferredForward.h"
 #include "ScriptExecutionContext.h"
 #include "WebGPUDevice.h"
+#include <WebCore/WebGPUCppAPI.h>
 #include <optional>
+#include <wtf/CurrentThread.h>
+#include <wtf/HashSet.h>
+#include <wtf/Lock.h>
 #include <wtf/Ref.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/WeakHashMap.h>
@@ -85,41 +91,40 @@ class WebXRSession;
 class XRGPUBinding;
 template<typename T> struct UniquelyAnnotatedDescriptor;
 
-namespace WebGPU {
-class XRBinding;
-}
-
 class GPUDevice : public RefCounted<GPUDevice>, public ActiveDOMObject, public EventTarget {
     WTF_MAKE_TZONE_ALLOCATED(GPUDevice);
 public:
-    static Ref<GPUDevice> create(ScriptExecutionContext* scriptExecutionContext, Ref<WebGPU::Device>&& backing, String&& queueLabel, GPUAdapterInfo& info)
-    {
-        return adoptRef(*new GPUDevice(scriptExecutionContext, WTF::move(backing), WTF::move(queueLabel), info));
-    }
+    static Ref<GPUDevice> create(ScriptExecutionContext*, Ref<::WebGPU::Device>&&, Ref<WebGPUIntegration>&&, String&& label, String&& queueLabel, GPUAdapterInfo&);
+
+    NODELETE static HashSet<GPUDevice*>& instances() WTF_REQUIRES_LOCK(instancesLock());
+    NODELETE static Lock& instancesLock() WTF_RETURNS_LOCK(s_instancesLock);
 
     virtual ~GPUDevice();
+
+    uint32_t owningThreadUID() const { return m_owningThreadUID; }
+    bool isContextThread() const { return m_owningThreadUID == currentThreadID(); }
 
     // ContextDestructionObserver.
     void ref() const final { RefCounted::ref(); }
     void deref() const final { RefCounted::deref(); }
     USING_CAN_MAKE_WEAKPTR(EventTarget);
 
-    String NODELETE label() const;
+    NODELETE String label() const;
     void setLabel(String&&);
 
-    Ref<GPUSupportedFeatures> NODELETE features() const;
-    Ref<GPUSupportedLimits> NODELETE limits() const;
+    NODELETE Ref<GPUSupportedFeatures> features() const;
+    NODELETE Ref<GPUSupportedLimits> limits() const;
 
-    Ref<GPUQueue> NODELETE queue() const;
+    NODELETE Ref<GPUQueue> queue() const;
 
     void destroy(ScriptExecutionContext&);
 
-    RefPtr<WebGPU::XRBinding> createXRBinding(const WebXRSession&);
+    RefPtr<::WebGPU::XRBinding> createXRBinding(const WebXRSession&);
     ExceptionOr<Ref<GPUBuffer>> createBuffer(GPUBufferDescriptor&&);
     ExceptionOr<Ref<GPUTexture>> createTexture(GPUTextureDescriptor&&);
     std::optional<String> errorValidatingSupportedFormat(GPUTextureFormat) const;
     ExceptionOr<Ref<GPUSampler>> createSampler(std::optional<GPUSamplerDescriptor>&&);
-    ExceptionOr<Ref<GPUExternalTexture>> importExternalTexture(GPUExternalTextureDescriptor&&);
+    ExceptionOr<Ref<GPUExternalTexture>> importExternalTexture(ScriptExecutionContext&, GPUExternalTextureDescriptor&&);
 
     ExceptionOr<Ref<GPUBindGroupLayout>> createBindGroupLayout(GPUBindGroupLayoutDescriptor&&);
     ExceptionOr<Ref<GPUPipelineLayout>> createPipelineLayout(GPUPipelineLayoutDescriptor&&);
@@ -139,43 +144,83 @@ public:
     ExceptionOr<Ref<GPUQuerySet>> createQuerySet(GPUQuerySetDescriptor&&);
 
     void pushErrorScope(GPUErrorFilter);
-    using ErrorScopePromise = DOMPromiseDeferred<IDLNullable<IDLUnion<IDLInterface<GPUOutOfMemoryError>, IDLInterface<GPUValidationError>, IDLInterface<GPUInternalError>>>>;
+    using ErrorScopePromise = DOMPromiseDeferred<IDLNullable<IDLInterface<GPUError>>>;
     void popErrorScope(ErrorScopePromise&&);
-
-    bool addEventListener(const AtomString& eventType, Ref<EventListener>&&, const AddEventListenerOptions&) override;
-    using EventTarget::addEventListener;
-    void listenForUncapturedErrors();
 
     using LostPromise = DOMPromiseProxy<IDLInterface<GPUDeviceLostInfo>>;
     LostPromise& lost() LIFETIME_BOUND;
 
-    WebGPU::Device& backing() { return m_backing; }
-    const WebGPU::Device& backing() const { return m_backing; }
+    NODELETE ScriptExecutionContext* scriptExecutionContext() const final;
+
+    ::WebGPU::Device& backing() LIFETIME_BOUND { return m_backing; }
+    const ::WebGPU::Device& backing() const LIFETIME_BOUND { return m_backing; }
+    // The integration that created the device, which the canvas presenting it has to use too.
+    WebGPUIntegration& integration() const LIFETIME_BOUND { return m_gpu; }
+    // Stand-ins for the objects that cannot be created, or are no longer valid, made invalid on
+    // purpose. The empty bind group layout stands in for a missing pipeline layout slot.
+    Ref<::WebGPU::CommandEncoder> invalidCommandEncoder() const { return *m_invalidCommandEncoder; }
+    Ref<::WebGPU::CommandBuffer> invalidCommandBuffer() const { return *m_invalidCommandBuffer; }
+    Ref<::WebGPU::RenderPassEncoder> invalidRenderPassEncoder() const { return *m_invalidRenderPassEncoder; }
+    Ref<::WebGPU::ComputePassEncoder> invalidComputePassEncoder() const { return *m_invalidComputePassEncoder; }
+    Ref<::WebGPU::BindGroupLayout> emptyBindGroupLayout() const { return *m_emptyBindGroupLayout; }
     void removeBufferToUnmap(GPUBuffer&);
     void addBufferToUnmap(GPUBuffer&);
-    Ref<GPUAdapterInfo> NODELETE adapterInfo() const;
+    NODELETE Ref<GPUAdapterInfo> adapterInfo() const;
+    NODELETE size_t memoryCost() const;
 
 #if ENABLE(VIDEO)
-    WeakPtr<GPUExternalTexture> takeExternalTextureForVideoElement(const HTMLVideoElement&);
+    bool removeExternalTextureForVideoElement(const HTMLVideoElement&, const GPUExternalTexture&);
 #endif
 
+    bool hasActiveInspectorCanvasCallTracer() const { return m_hasActiveInspectorCanvasCallTracer; }
+    void setHasActiveInspectorCanvasCallTracer(bool active) { m_hasActiveInspectorCanvasCallTracer = active; }
+
 private:
-    GPUDevice(ScriptExecutionContext*, Ref<WebGPU::Device>&&, String&& queueLabel, GPUAdapterInfo&);
+    friend class GPUBuffer;
+    friend class GPUTexture;
+
+    GPUDevice(ScriptExecutionContext*, Ref<::WebGPU::Device>&&, Ref<WebGPUIntegration>&&, String&& label, String&& queueLabel, GPUAdapterInfo&);
+
+    void didChangeBufferMemoryCost(GPUBuffer&);
+    void didChangeTextureMemoryCost(GPUTexture&);
+    void willDestroyBuffer(GPUBuffer&);
+    void willDestroyTexture(GPUTexture&);
+    void notifyMemoryCostChanged();
+    void listenForUncapturedErrors();
+    void stopListeningForUncapturedErrorsIfUnused();
+    void dispatchUncapturedError(::WebGPU::Error&&);
 
     // FIXME: We probably need to override more methods to make this work properly.
     RefPtr<GPUPipelineLayout> createAutoPipelineLayout();
+    ExceptionOr<Ref<GPUExternalTexture>> importOrUpdateExternalTexture(const GPUExternalTextureDescriptor&);
+
+    // ActiveDOMObject.
+    bool virtualHasPendingActivity() const final;
+    void stop() final;
 
     // EventTarget.
     enum EventTargetInterfaceType eventTargetInterface() const final { return EventTargetInterfaceType::GPUDevice; }
-    ScriptExecutionContext* NODELETE scriptExecutionContext() const final;
     void refEventTarget() final { ref(); }
     void derefEventTarget() final { deref(); }
+    void eventListenersDidChange() final;
+
+    static Lock s_instancesLock;
 
     const UniqueRef<LostPromise> m_lostPromise;
-    const Ref<WebGPU::Device> m_backing;
+    // The root, which has the commands that take WebCore sources.
+    const Ref<WebGPUIntegration> m_gpu;
+    const Ref<::WebGPU::Device> m_backing;
     const Ref<GPUQueue> m_queue;
-    RefPtr<GPUPipelineLayout> m_autoPipelineLayout;
+    const RefPtr<GPUPipelineLayout> m_autoPipelineLayout;
+    String m_label;
+    RefPtr<::WebGPU::CommandEncoder> m_invalidCommandEncoder;
+    RefPtr<::WebGPU::CommandBuffer> m_invalidCommandBuffer;
+    RefPtr<::WebGPU::RenderPassEncoder> m_invalidRenderPassEncoder;
+    RefPtr<::WebGPU::ComputePassEncoder> m_invalidComputePassEncoder;
+    RefPtr<::WebGPU::BindGroupLayout> m_emptyBindGroupLayout;
     WeakHashSet<GPUBuffer> m_buffersToUnmap;
+    WeakHashSet<GPUBuffer> m_buffers;
+    WeakHashSet<GPUTexture> m_textures;
 
 #if ENABLE(VIDEO)
     GPUExternalTexture* externalTextureForDescriptor(const GPUExternalTextureDescriptor&);
@@ -187,11 +232,17 @@ private:
     const Ref<GPUSupportedFeatures> m_features;
     const Ref<GPUSupportedLimits> m_limits;
     const Ref<GPUAdapterInfo> m_adapterInfo;
+    const uint32_t m_owningThreadUID;
 
     bool m_waitingForDeviceLostPromise { false };
     bool m_listeningForUncapturedErrors { false };
+    bool m_willStopListeningForUncapturedErrors { false };
+    bool m_hasActiveInspectorCanvasCallTracer { false };
+    bool m_isDestroyed { false };
 };
 
 } // namespace WebCore
 
 SPECIALIZE_TYPE_TRAITS_EVENTTARGET(GPUDevice)
+
+#endif // ENABLE(WEBGPU)

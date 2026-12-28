@@ -11,6 +11,7 @@
 
 #import <pal/spi/cocoa/CompositorServicesSPI.h>
 #import <wtf/SoftLinking.h>
+#import <wtf/cocoa/TypeCastsCocoa.h>
 
 SOFT_LINK_FRAMEWORK_FOR_HEADER(PAL, CompositorServices)
 
@@ -41,13 +42,25 @@ SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_drawable_get_rasteriza
 #define cp_drawable_get_rasterization_rate_map PAL::softLink_CompositorServices_cp_drawable_get_rasterization_rate_map
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_drawable_set_write_forward_depth, void, (cp_drawable_t drawable, bool is_forward_z), (drawable, is_forward_z));
 #define cp_drawable_set_write_forward_depth PAL::softLink_CompositorServices_cp_drawable_set_write_forward_depth
+SOFT_LINK_FUNCTION_MAY_FAIL_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_configuration_set_far_plane_discarded, void, (cp_layer_renderer_configuration_t configuration, bool far_plane_discarded), (configuration, far_plane_discarded))
+#define cp_layer_renderer_configuration_set_far_plane_discarded PAL::softLink_CompositorServices_cp_layer_renderer_configuration_set_far_plane_discarded
 
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_frame_end_submission, void, (cp_frame_t frame), (frame))
 #define cp_frame_end_submission PAL::softLink_CompositorServices_cp_frame_end_submission
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_frame_get_frame_index, cp_layer_frame_index_t, (cp_frame_t frame), (frame))
 #define cp_frame_get_frame_index PAL::softLink_CompositorServices_cp_frame_get_frame_index
+SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_frame_query_drawables, cp_drawable_array_t, (cp_frame_t frame), (frame))
+#define cp_frame_query_drawables PAL::softLink_CompositorServices_cp_frame_query_drawables
+SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_drawable_array_get_count, size_t, (cp_drawable_array_t drawable_array), (drawable_array))
+#define cp_drawable_array_get_count PAL::softLink_CompositorServices_cp_drawable_array_get_count
+SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_drawable_array_get_drawable, cp_drawable_t, (cp_drawable_array_t drawable_array, size_t index), (drawable_array, index))
+#define cp_drawable_array_get_drawable PAL::softLink_CompositorServices_cp_drawable_array_get_drawable
+SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_drawable_get_target, cp_drawable_target, (cp_drawable_t drawable), (drawable))
+#define cp_drawable_get_target PAL::softLink_CompositorServices_cp_drawable_get_target
+#if !PLATFORM(MAC)
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_frame_query_drawable, cp_drawable_t, (cp_frame_t frame), (frame))
 #define cp_frame_query_drawable PAL::softLink_CompositorServices_cp_frame_query_drawable
+#endif
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_frame_predict_timing, cp_frame_timing_t, (cp_frame_t frame), (frame))
 #define cp_frame_predict_timing PAL::softLink_CompositorServices_cp_frame_predict_timing
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_frame_skip_frame, void, (cp_frame_t frame), (frame))
@@ -59,6 +72,10 @@ SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_set_min
 #define cp_layer_renderer_set_minimum_frame_repeat_count PAL::softLink_CompositorServices_cp_layer_renderer_set_minimum_frame_repeat_count
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_get_completion_event, id<MTLEvent>, (cp_layer_renderer_t layer), (layer))
 #define cp_layer_renderer_get_completion_event PAL::softLink_CompositorServices_cp_layer_renderer_get_completion_event
+SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_get_configuration, cp_layer_renderer_configuration_t, (cp_layer_renderer_t layer), (layer))
+#define cp_layer_renderer_get_configuration PAL::softLink_CompositorServices_cp_layer_renderer_get_configuration
+SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_set_late_frame_monitoring_enabled, void, (cp_layer_renderer_t layer, bool enabled), (layer, enabled))
+#define cp_layer_renderer_set_late_frame_monitoring_enabled PAL::softLink_CompositorServices_cp_layer_renderer_set_late_frame_monitoring_enabled
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_get_device, id<MTLDevice>, (cp_layer_renderer_t layer), (layer))
 #define cp_layer_renderer_get_device PAL::softLink_CompositorServices_cp_layer_renderer_get_device
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_get_state, cp_layer_renderer_state, (cp_layer_renderer_t layer), (layer))
@@ -70,13 +87,17 @@ SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_query_n
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_wait_until_running, void, (cp_layer_renderer_t layer), (layer))
 #define cp_layer_renderer_wait_until_running PAL::softLink_CompositorServices_cp_layer_renderer_wait_until_running
 
-SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_capabilities_copy_system_default, cp_layer_renderer_capabilities_t, (CFErrorRef *error), (error))
+SOFT_LINK_FUNCTION_FOR_HEADER_WITH_OS_OBJECT_RETURNS_RETAINED(PAL, CompositorServices, cp_layer_renderer_capabilities_copy_system_default, cp_layer_renderer_capabilities_t, (CFErrorRef *error), (error))
 #define cp_layer_renderer_capabilities_copy_system_default PAL::softLink_CompositorServices_cp_layer_renderer_capabilities_copy_system_default
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_capabilities_supported_minimum_near_plane_distance, float, (cp_layer_renderer_capabilities_t layer_capabilities), (layer_capabilities))
 #define cp_layer_renderer_capabilities_supported_minimum_near_plane_distance PAL::softLink_CompositorServices_cp_layer_renderer_capabilities_supported_minimum_near_plane_distance
 
-SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_configuration_copy_system_default, cp_layer_renderer_configuration_t, (CFErrorRef *error), (error))
+SOFT_LINK_FUNCTION_FOR_HEADER_WITH_OS_OBJECT_RETURNS_RETAINED(PAL, CompositorServices, cp_layer_renderer_configuration_create, cp_layer_renderer_configuration_t, (void), ())
+#define cp_layer_renderer_configuration_create PAL::softLink_CompositorServices_cp_layer_renderer_configuration_create
+SOFT_LINK_FUNCTION_FOR_HEADER_WITH_OS_OBJECT_RETURNS_RETAINED(PAL, CompositorServices, cp_layer_renderer_configuration_copy_system_default, cp_layer_renderer_configuration_t, (CFErrorRef *error), (error))
 #define cp_layer_renderer_configuration_copy_system_default PAL::softLink_CompositorServices_cp_layer_renderer_configuration_copy_system_default
+SOFT_LINK_FUNCTION_FOR_HEADER_WITH_OS_OBJECT_RETURNS_RETAINED(PAL, CompositorServices, cp_layer_renderer_configuration_copy_system_default_with_connection, cp_layer_renderer_configuration_t, (NSXPCConnection *connection, CFErrorRef *error), (connection, error))
+#define cp_layer_renderer_configuration_copy_system_default_with_connection PAL::softLink_CompositorServices_cp_layer_renderer_configuration_copy_system_default_with_connection
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_configuration_get_default_depth_range, simd_float2, (cp_layer_renderer_configuration_t configuration), (configuration))
 #define cp_layer_renderer_configuration_get_default_depth_range PAL::softLink_CompositorServices_cp_layer_renderer_configuration_get_default_depth_range
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_configuration_get_contents_inverted_vertically, bool, (cp_layer_renderer_configuration_t configuration), (configuration))
@@ -98,13 +119,17 @@ SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_configu
 
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_configuration_set_color_format, void, (cp_layer_renderer_configuration_t configuration, MTLPixelFormat color_format), (configuration, color_format))
 #define cp_layer_renderer_configuration_set_color_format PAL::softLink_CompositorServices_cp_layer_renderer_configuration_set_color_format
+SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_configuration_set_color_usage, void, (cp_layer_renderer_configuration_t configuration, MTLTextureUsage color_usage), (configuration, color_usage))
+#define cp_layer_renderer_configuration_set_color_usage PAL::softLink_CompositorServices_cp_layer_renderer_configuration_set_color_usage
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_configuration_set_depth_format, void, (cp_layer_renderer_configuration_t configuration, MTLPixelFormat depth_format), (configuration, depth_format))
 #define cp_layer_renderer_configuration_set_depth_format PAL::softLink_CompositorServices_cp_layer_renderer_configuration_set_depth_format
+SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_configuration_set_depth_usage, void, (cp_layer_renderer_configuration_t configuration, MTLTextureUsage depth_usage), (configuration, depth_usage))
+#define cp_layer_renderer_configuration_set_depth_usage PAL::softLink_CompositorServices_cp_layer_renderer_configuration_set_depth_usage
 
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_configuration_set_use_shared_events, void, (cp_layer_renderer_configuration_t configuration, bool use_shared_events), (configuration, use_shared_events))
 #define cp_layer_renderer_configuration_set_use_shared_events PAL::softLink_CompositorServices_cp_layer_renderer_configuration_set_use_shared_events
 
-SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_properties_create_using_configuration, cp_layer_renderer_properties_t, (cp_layer_renderer_configuration_t configuration, CFErrorRef *error), (configuration, error))
+SOFT_LINK_FUNCTION_FOR_HEADER_WITH_OS_OBJECT_RETURNS_RETAINED(PAL, CompositorServices, cp_layer_renderer_properties_create_using_configuration, cp_layer_renderer_properties_t, (cp_layer_renderer_configuration_t configuration, CFErrorRef *error), (configuration, error))
 #define cp_layer_renderer_properties_create_using_configuration PAL::softLink_CompositorServices_cp_layer_renderer_properties_create_using_configuration
 
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_layer_renderer_properties_get_texture_topology_count, size_t, (cp_layer_renderer_properties_t layer_properties), (layer_properties))
@@ -131,6 +156,8 @@ SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_view_texture_map_get_v
 #define cp_view_texture_map_get_viewport PAL::softLink_CompositorServices_cp_view_texture_map_get_viewport
 SOFT_LINK_FUNCTION_FOR_HEADER(PAL, CompositorServices, cp_view_texture_map_get_slice_index, size_t, (cp_view_texture_map_t view_texture_map), (view_texture_map))
 #define cp_view_texture_map_get_slice_index PAL::softLink_CompositorServices_cp_view_texture_map_get_slice_index
+
+SPECIALIZE_OBJC_TYPE_TRAITS(CP_OBJECT_cp_layer_renderer, PAL::getCP_OBJECT_cp_layer_rendererClassSingleton())
 
 #endif // ENABLE(WEBXR)
 

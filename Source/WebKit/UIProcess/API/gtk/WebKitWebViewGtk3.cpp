@@ -23,29 +23,6 @@
 #include <gtk/gtk.h>
 
 #if !USE(GTK4)
-/**
- * WebKitWebsiteDataTypes:
- * @WEBKIT_WEBSITE_DATA_MEMORY_CACHE: Memory cache.
- * @WEBKIT_WEBSITE_DATA_DISK_CACHE: HTTP disk cache.
- * @WEBKIT_WEBSITE_DATA_OFFLINE_APPLICATION_CACHE: Offline web application cache.
- * @WEBKIT_WEBSITE_DATA_SESSION_STORAGE: Session storage data.
- * @WEBKIT_WEBSITE_DATA_LOCAL_STORAGE: Local storage data.
- * @WEBKIT_WEBSITE_DATA_WEBSQL_DATABASES: WebSQL databases. Deprecated 2.24
- * @WEBKIT_WEBSITE_DATA_INDEXEDDB_DATABASES: IndexedDB databases.
- * @WEBKIT_WEBSITE_DATA_PLUGIN_DATA: Plugins data. Deprecated 2.32
- * @WEBKIT_WEBSITE_DATA_COOKIES: Cookies.
- * @WEBKIT_WEBSITE_DATA_DEVICE_ID_HASH_SALT: Hash salt used to generate the device ids used by webpages. Since 2.24
- * @WEBKIT_WEBSITE_DATA_HSTS_CACHE: HSTS cache. Since 2.26
- * @WEBKIT_WEBSITE_DATA_ITP: Intelligent Tracking Prevention data. Since 2.30.
- * @WEBKIT_WEBSITE_DATA_SERVICE_WORKER_REGISTRATIONS: Service worker registrations. Since 2.30
- * @WEBKIT_WEBSITE_DATA_DOM_CACHE: DOM (CacheStorage) cache. Since 2.30
- * @WEBKIT_WEBSITE_DATA_ALL: All types.
- *
- * Enum values with flags representing types of Website data.
- *
- * Since: 2.16
- */
-
 guint createContextMenuSignal(WebKitWebViewClass* webViewClass)
 {
     /**
@@ -143,16 +120,18 @@ guint createShowOptionMenuSignal(WebKitWebViewClass* webViewClass)
 /**
  * webkit_web_view_set_background_color:
  * @web_view: a #WebKitWebView
- * @rgba: a #GdkRGBA
+ * @rgba: (nullable): a #GdkRGBA, or %NULL to reset to the default system appearance color
  *
  * Sets the color that will be used to draw the @web_view background.
  *
  * Sets the color that will be used to draw the @web_view background before
  * the actual contents are rendered. Note that if the web page loaded in @web_view
  * specifies a background color, it will take precedence over the @rgba color.
- * By default the @web_view background color is opaque white.
+ * By default the @web_view background color is based on the system appearance.
  * Note that the parent window must have an RGBA visual and
  * #GtkWidget:app-paintable property set to %TRUE for background colors to work.
+ *
+ * Since 2.56, %NULL can be passed to reset the background color to the default system appearance color.
  *
  * ```c
  * static void browser_window_set_background_color (BrowserWindow *window,

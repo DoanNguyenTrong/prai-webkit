@@ -28,12 +28,11 @@
 #include "CSSMaskBorder.h"
 #include "CSSPrimitiveNumericTypes.h"
 
-namespace WebCore {
-namespace CSS {
+namespace WebCore::CSS {
 
 struct WebkitBoxReflection {
     using Direction = Variant<Keyword::Above, Keyword::Below, Keyword::Left, Keyword::Right>;
-    using Offset = LengthPercentage<CSS::AllUnzoomed, float>;
+    using Offset = LengthPercentage<>;
     using Mask = MaskBorder;
 
     Direction direction;
@@ -42,7 +41,7 @@ struct WebkitBoxReflection {
 
     bool operator==(const WebkitBoxReflection&) const = default;
 };
-template<size_t I> const auto& get(const WebkitBoxReflection& value)
+template<size_t I> const auto& get(const WebkitBoxReflection& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.direction;
@@ -62,7 +61,7 @@ struct WebkitBoxReflect {
     bool isReflection() const { return !!m_reflection; }
     std::optional<WebkitBoxReflection> tryReflection() const { return m_reflection; }
 
-    template<typename... F> decltype(auto) switchOn(F&&... f) const
+    template<typename... F> decltype(auto) switchOn(NOESCAPE F&&... f) const
     {
         auto visitor = WTF::makeVisitor(std::forward<F>(f)...);
 
@@ -81,8 +80,7 @@ private:
 
 template<> struct Serialize<WebkitBoxReflection> { void operator()(StringBuilder&, const CSS::SerializationContext&, const WebkitBoxReflection&); };
 
-} // namespace CSS
-} // namespace WebCore
+} // namespace WebCore::CSS
 
 DEFINE_SPACE_SEPARATED_TUPLE_LIKE_CONFORMANCE(WebCore::CSS::WebkitBoxReflection, 3)
 DEFINE_VARIANT_LIKE_CONFORMANCE(WebCore::CSS::WebkitBoxReflect);

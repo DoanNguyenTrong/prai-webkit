@@ -42,13 +42,14 @@ public:
 
     void visit(AST::Function&) override;
     void visit(AST::CallExpression&) override;
+    void visit(AST::DiscardStatement&) override;
 
 private:
     template<typename... Arguments>
     void error(const SourceSpan&, Arguments&&...);
 
     ShaderModule& m_shaderModule;
-    ShaderStage m_stage;
+    ShaderStage m_stage { ShaderStage::Vertex };
 };
 
 VisibilityValidator::VisibilityValidator(ShaderModule& shaderModule)
@@ -84,10 +85,16 @@ void VisibilityValidator::visit(AST::CallExpression& call)
         error(call.span(), "built-in cannot be used by "_s, toString(m_stage), " pipeline stage"_s);
 }
 
+void VisibilityValidator::visit(AST::DiscardStatement& statement)
+{
+    if (m_stage != ShaderStage::Fragment)
+        error(statement.span(), "discard statement cannot be used by "_s, toString(m_stage), " pipeline stage"_s);
+}
+
 template<typename... Arguments>
 void VisibilityValidator::error(const SourceSpan& span, Arguments&&... arguments)
 {
-    setError({ makeString(std::forward<Arguments>(arguments)...), span });
+    setError({ makeString(std::forward<Arguments>(arguments)...).releaseImpl(), span });
 }
 
 std::optional<FailedCheck> validateVisibility(ShaderModule& shaderModule)

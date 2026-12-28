@@ -51,13 +51,14 @@
 #include "ProgressTracker.h"
 #include "SecurityOrigin.h"
 #include "SubresourceLoader.h"
+#include <wtf/Borrow.h>
 #include <wtf/CompletionHandler.h>
-#include <wtf/MainThread.h>
 #include <wtf/MathExtras.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/URL.h>
 #include <wtf/Vector.h>
 #include <wtf/text/CString.h>
+#include <wtf/text/TextStream.h>
 
 #if USE(QUICK_LOOK)
 #include "QuickLook.h"
@@ -75,7 +76,7 @@ DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(CachedResourceResponseData);
 
 static Seconds deadDecodedDataDeletionIntervalForResourceType(CachedResource::Type type)
 {
-    if (type == CachedResource::Type::Script || type == CachedResource::Type::JSON)
+    if (type == CachedResource::Type::Script || type == CachedResource::Type::JSON || type == CachedResource::Type::Text)
         return 5_s;
 
     return MemoryCache::singleton().deadDecodedDataDeletionInterval();
@@ -93,16 +94,15 @@ CachedResource::CachedResource(CachedResourceRequest&& request, Type type, PAL::
     , m_preloadResult(PreloadResult::PreloadNotReferenced)
     , m_status(Pending)
     , m_isLinkPreload(request.isLinkPreload())
-    , m_isLinkModulePreload(request.isLinkModulePreload())
     , m_hasUnknownEncoding(request.isLinkPreload())
     , m_ignoreForRequestCount(request.ignoreForRequestCount())
 {
     ASSERT(m_sessionID.isValid());
 
-    setLoadPriority(request.priority(), request.fetchPriority());
+    setLoadPriority(request.internalPriority(), request.priority());
 
     // FIXME: We should have a better way of checking for Navigation loads, maybe FetchMode::Options::Navigate.
-    ASSERT(m_origin || m_type == Type::MainResource || m_options.cachingPolicy == CachingPolicy::AllowCachingMainResourcePrefetch);
+    ASSERT(m_origin || m_type == Type::MainResource || m_type == Type::MainResourcePrefetch);
 
     if (isRequestCrossOrigin(m_origin.get(), m_resourceRequest.url(), m_options))
         setCrossOrigin();
@@ -118,7 +118,6 @@ CachedResource::CachedResource(const URL& url, Type type, PAL::SessionID session
     , m_preloadResult(PreloadResult::PreloadNotReferenced)
     , m_status(Cached)
     , m_isLinkPreload(false)
-    , m_isLinkModulePreload(false)
     , m_hasUnknownEncoding(false)
     , m_ignoreForRequestCount(false)
 {
@@ -132,7 +131,7 @@ CachedResource::~CachedResource()
     ASSERT(url().isNull() || !allowsCaching() || MemoryCache::singleton().resourceForRequest(resourceRequest(), sessionID()) != this);
 
     auto callbacks = std::exchange(m_loadedCallbacks, { });
-    for (auto& callback : callbacks)
+    for (auto& callback : borrow(callbacks))
         callback();
 }
 
@@ -140,15 +139,16 @@ void CachedResource::deref() const
 {
     // Invoke the inspector notification while the object is still fully intact
     // (i.e. before derived class destructors have run).
-    if (hasOneRef())
+    if (hasOneRef()) {
         InspectorInstrumentation::willDestroyCachedResource(const_cast<CachedResource&>(*this));
+    }
     RefCountedAndCanMakeWeakPtr::deref();
 }
 
 void CachedResource::failBeforeStarting()
 {
     // FIXME: What if resources in other frames were waiting for this revalidation?
-    LOG(ResourceLoading, "Cannot start loading '%s'", url().string().latin1().data());
+    LOG_WITH_STREAM(ResourceLoading, stream << "Cannot start loading '"_s << url().string() << "'"_s);
     if (allowsCaching() && m_resourceToRevalidate)
         MemoryCache::singleton().revalidationFailed(*this);
     error(CachedResource::LoadError);
@@ -230,7 +230,7 @@ void CachedResource::load(CachedResourceLoader& cachedResourceLoader)
 
     if (type() == Type::LinkPrefetch)
         m_resourceRequest.setHTTPHeaderField(HTTPHeaderName::SecPurpose, "prefetch"_s);
-    m_resourceRequest.setPriority(loadPriority());
+    m_resourceRequest.setInternalPriority(loadPriority());
 
     // Navigation algorithm is setting up the request before sending it to CachedResourceLoader?CachedResource.
     // So no need for extra fields for MainResource.
@@ -255,30 +255,6 @@ void CachedResource::load(CachedResourceLoader& cachedResourceLoader)
         return;
     }
 
-    // FIXME: Deprecate that code path.
-    if (m_options.keepAlive && shouldUsePingLoad(type()) && platformStrategies()->loaderStrategy()->usePingLoad()) {
-        ASSERT(m_originalRequest);
-        RefPtr protectedThis { *this };
-
-        auto identifier = ResourceLoaderIdentifier::generate();
-        InspectorInstrumentation::willSendRequestOfType(frame.ptr(), identifier, protect(frameLoader->activeDocumentLoader()).get(), request, Inspector::UncachedLoadType::Beacon);
-
-        platformStrategies()->loaderStrategy()->startPingLoad(frame, request, m_originalRequest->httpHeaderFields(), m_options, m_options.contentSecurityPolicyImposition, [this, protectedThis = Ref { *this }, frame = Ref { frame }, identifier] (const ResourceError& error, const ResourceResponse& response) {
-            if (!response.isNull())
-                InspectorInstrumentation::didReceiveResourceResponse(frame, identifier, protect(frame->loader().activeDocumentLoader()), response, nullptr);
-            if (!error.isNull()) {
-                setResourceError(error);
-                this->error(LoadError);
-                InspectorInstrumentation::didFailLoading(frame.ptr(), protect(frame->loader().activeDocumentLoader()), identifier, error);
-                return;
-            }
-            finishLoading(nullptr, { });
-            NetworkLoadMetrics emptyMetrics;
-            InspectorInstrumentation::didFinishLoading(frame.ptr(), protect(frame->loader().activeDocumentLoader()), identifier, emptyMetrics, nullptr);
-        });
-        return;
-    }
-
     platformStrategies()->loaderStrategy()->loadResource(frame, *this, WTF::move(request), m_options, [this, protectedThis = RefPtr { *this }, frameRef = Ref { frame }] (RefPtr<SubresourceLoader>&& loader) {
         m_loader = WTF::move(loader);
         if (!m_loader) {
@@ -298,7 +274,7 @@ void CachedResource::loadFrom(const CachedResource& resource)
 
     if (isCrossOrigin() && m_options.mode == FetchOptions::Mode::Cors) {
         ASSERT(m_origin);
-        auto accessControlCheckResult = WebCore::passesAccessControlCheck(resource.response(), m_options.storedCredentialsPolicy, *protect(m_origin), &CrossOriginAccessControlCheckDisabler::singleton());
+        auto accessControlCheckResult = WebCore::passesAccessControlCheck(resource.response(), m_options.storedCredentialsPolicy, *m_origin, &CrossOriginAccessControlCheckDisabler::singleton());
         if (!accessControlCheckResult) {
             setResourceError(ResourceError(String(), 0, url(), accessControlCheckResult.error(), ResourceError::Type::AccessControl));
             return;
@@ -313,7 +289,7 @@ void CachedResource::loadFrom(const CachedResource& resource)
 
 void CachedResource::setBodyDataFrom(const CachedResource& resource)
 {
-    setResourceBuffer(RefPtr { resource.m_data });
+    m_data = resource.m_data;
     m_cryptographicDigests = resource.m_cryptographicDigests;
     mutableResponse() = resource.response();
     mutableResponse().setTainting(m_responseTainting);
@@ -352,7 +328,7 @@ void CachedResource::error(CachedResource::Status status)
 {
     setStatus(status);
     ASSERT(errorOccurred());
-    setResourceBuffer(nullptr);
+    m_data = nullptr;
 
     clearCachedCryptographicDigests();
     setLoading(false);
@@ -393,7 +369,7 @@ void CachedResource::setLoading(bool b)
     if (m_loading)
         return;
     auto callbacks = std::exchange(m_loadedCallbacks, { });
-    for (auto& callback : callbacks)
+    for (auto& callback : borrow(callbacks))
         callback();
 }
 
@@ -500,7 +476,7 @@ void CachedResource::setResponse(ResourceResponse&& newResponse)
 {
     ASSERT(response().type() == ResourceResponse::Type::Default || isOpaqueRedirectResponseWithoutLocationHeader(response()));
     mutableResponseData().m_response = WTF::move(newResponse);
-    m_varyingHeaderValues = collectVaryingRequestHeaders(protect(m_cookieJar).get(), m_resourceRequest, response());
+    m_varyingHeaderValues = collectVaryingRequestHeaders(m_cookieJar.get(), m_resourceRequest, response());
 
     if (response().source() == ResourceResponse::Source::ServiceWorker) {
         m_responseTainting = response().tainting();
@@ -564,7 +540,7 @@ bool CachedResource::addClientToSet(CachedResourceClient& client)
     if (allowsCaching() && !hasClients() && inCache())
         MemoryCache::singleton().addToLiveResourcesSize(*this);
 
-    if ((m_type == Type::RawResource || m_type == Type::MainResource) && !response().isNull() && !m_proxyResource && m_options.cachingPolicy != CachingPolicy::AllowCachingMainResourcePrefetch) {
+    if ((m_type == Type::RawResource || m_type == Type::MainResource) && !response().isNull() && !m_proxyResource) {
         // Certain resources (especially XHRs and main resources) do crazy things if an asynchronous load returns
         // synchronously (e.g., scripts may not have set all the state they need to handle the load).
         // Therefore, rather than immediately sending callbacks on a cache hit like other CachedResources,
@@ -616,7 +592,7 @@ void CachedResource::removeClient(CachedResourceClient& client)
             memoryCache->remove(*this);
             return;
         }
-        if (RefPtr data = resourceBuffer())
+        if (RefPtr data = m_data)
             data->hintMemoryNotNeededSoon();
     }
 
@@ -771,23 +747,24 @@ void CachedResource::switchClientsToRevalidatedResource()
         }
     }
 
-    for (auto& client : clientsToMove) {
-        if (client)
-            removeClient(*client);
+    for (auto& client : borrow(clientsToMove)) {
+        if (RefPtr protectedClient = client)
+            removeClient(*protectedClient);
     }
     ASSERT(!m_clients.computeSize());
 
-    for (auto& client : clientsToMove) {
-        if (client)
-            protect(m_resourceToRevalidate)->addClientToSet(*client);
+    for (auto& client : borrow(clientsToMove)) {
+        if (RefPtr protectedClient = client)
+            protect(m_resourceToRevalidate)->addClientToSet(*protectedClient);
     }
-    for (auto& client : clientsToMove) {
+    for (auto& client : borrow(clientsToMove)) {
         // Calling didAddClient may do anything, including trying to cancel revalidation.
         // Assert that it didn't succeed.
         ASSERT(m_resourceToRevalidate);
         // Calling didAddClient for a client may end up removing another client. In that case it won't be in the set anymore.
-        if (client && m_resourceToRevalidate->m_clients.contains(*client))
-            protect(m_resourceToRevalidate)->didAddClient(*client);
+        RefPtr protectedClient = client;
+        if (protectedClient && m_resourceToRevalidate->m_clients.contains(*protectedClient))
+            protect(m_resourceToRevalidate)->didAddClient(*protectedClient);
     }
     m_switchingClientsToRevalidatedResource = false;
 }
@@ -867,13 +844,13 @@ bool CachedResource::varyHeaderValuesMatch(const ResourceRequest& request)
     if (m_varyingHeaderValues.isEmpty())
         return true;
 
-    return verifyVaryingRequestHeaders(protect(m_cookieJar).get(), m_varyingHeaderValues, request);
+    return verifyVaryingRequestHeaders(m_cookieJar.get(), m_varyingHeaderValues, request);
 }
 
 unsigned CachedResource::overheadSize() const
 {
     static const int kAverageClientsHashMapSize = 384;
-    return sizeof(CachedResource) + response().memoryUsage() + kAverageClientsHashMapSize + m_resourceRequest.url().string().length() * 2;
+    return sizeof(CachedResource) + response().memoryUsage() + kAverageClientsHashMapSize + length(m_resourceRequest.url().string()) * 2;
 }
 
 void CachedResource::setLoadPriority(const std::optional<ResourceLoadPriority>& loadPriority, RequestPriority fetchPriority)
@@ -896,8 +873,9 @@ CachedResource::ResponseData::ResponseData(CachedResource& resource)
 
 CachedResource::ResponseData& CachedResource::mutableResponseData() const
 {
-    if (!m_response)
+    if (!m_response) {
         m_response = makeUnique<ResponseData>(*const_cast<CachedResource*>(this));
+    }
     return *m_response;
 }
 
@@ -964,8 +942,8 @@ unsigned CachedResource::decodedSize() const
 
 inline CachedResourceCallback::CachedResourceCallback(CachedResource& resource, CachedResourceClient& client)
     : m_timer([resource = RefPtr { resource }, client = WeakPtr { client }] {
-        if (client)
-            resource->didAddClient(*client);
+        if (RefPtr protectedClient = client)
+            resource->didAddClient(*protectedClient);
     })
 {
     m_timer.startOneShot(0_s);
@@ -976,42 +954,23 @@ inline void CachedResourceCallback::cancel()
     m_timer.stop();
 }
 
-void CachedResource::setResourceBuffer(RefPtr<FragmentedSharedBuffer>&& buffer)
-{
-    RELEASE_ASSERT(isMainThread());
-
-    RefPtr<FragmentedSharedBuffer> oldBuffer;
-    {
-        Locker locker { m_dataLock };
-        oldBuffer = std::exchange(m_data, WTF::move(buffer));
-    }
-    // oldBuffer is released here, with m_dataLock no longer held, so that a concurrent reader
-    // blocked in resourceBufferConcurrently() is not kept waiting on ~FragmentedSharedBuffer().
-}
-
-RefPtr<FragmentedSharedBuffer> CachedResource::resourceBufferConcurrently() const
-{
-    Locker locker { m_dataLock };
-    return m_data;
-}
-
 #if ENABLE(SHAREABLE_RESOURCE)
 
 void CachedResource::tryReplaceEncodedData(SharedBuffer& newBuffer)
 {
-    if (!resourceBuffer())
+    if (!m_data)
         return;
-
+    
     if (!mayTryReplaceEncodedData())
         return;
 
     // We have to compare the buffers because we can't tell if the replacement file backed data is for the
     // same resource or if we made a second request with the same URL which gave us a different resource.
     // We have seen this happen for cached POST resources.
-    if (*resourceBuffer() != newBuffer)
+    if (*m_data != newBuffer)
         return;
 
-    setResourceBuffer(&newBuffer);
+    m_data = newBuffer;
     didReplaceSharedBufferContents();
 }
 
@@ -1034,7 +993,7 @@ ResourceCryptographicDigest CachedResource::cryptographicDigest(ResourceCryptogr
     ASSERT(std::to_underlying(algorithm) == (1 << digestIndex));
     auto& existingDigest = m_cryptographicDigests[digestIndex];
     if (!existingDigest)
-        existingDigest = cryptographicDigestForSharedBuffer(algorithm, protect(resourceBuffer()).get());
+        existingDigest = cryptographicDigestForSharedBuffer(algorithm, protect(m_data).get());
     return *existingDigest;
 }
 

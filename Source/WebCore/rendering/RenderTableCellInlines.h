@@ -20,8 +20,10 @@
 
 #pragma once
 
+#include "RenderElementInlines.h"
 #include "RenderTableCell.h"
 #include "RenderTableCol.h"
+#include "StyleBaselineShift.h"
 #include "StyleComputedStyle+GettersInlines.h"
 #include "StyleContentAlignmentData.h"
 
@@ -53,30 +55,53 @@ inline const BorderValue& RenderTableCell::borderAdjoiningTableStart() const
 
 inline std::pair<Style::PreferredSize, Style::ZoomFactor> RenderTableCell::styleOrColLogicalWidth() const
 {
-    auto& style = this->style();
-    auto& styleWidth = style.logicalWidth();
+    CheckedRef style = this->style();
+    auto& styleWidth = style->logicalWidth();
     if (!styleWidth.isAuto())
-        return { styleWidth, style.usedZoomForLength() };
-    if (RenderTableCol* firstColumn = table()->colElement(col())) {
+        return { styleWidth, style->usedZoomForLength() };
+    if (CheckedPtr firstColumn = protect(table())->colElement(col())) {
         // logicalWidthFromColumns will return a zoomed size so we return a zoom
         // factor of 1.0 to avoid double zooming.
         return { logicalWidthFromColumns(firstColumn, styleWidth), Style::ZoomFactor { 1.0f } };
     }
-    return { styleWidth, style.usedZoomForLength() };
+    return { styleWidth, style->usedZoomForLength() };
 }
 
 inline bool RenderTableCell::isBaselineAligned() const
 {
-    if (auto alignContent = style().alignContent(); !alignContent.isNormal())
-        return alignContent.isFirstBaseline();
+    return verticalAlignment() == VerticalAlignment::Baseline;
+}
 
-    auto& verticalAlign = style().verticalAlign();
-    return WTF::holdsAlternative<CSS::Keyword::Baseline>(verticalAlign)
-        || WTF::holdsAlternative<CSS::Keyword::TextBottom>(verticalAlign)
-        || WTF::holdsAlternative<CSS::Keyword::TextTop>(verticalAlign)
-        || WTF::holdsAlternative<CSS::Keyword::Super>(verticalAlign)
-        || WTF::holdsAlternative<CSS::Keyword::Sub>(verticalAlign)
-        || WTF::holdsAlternative<Style::VerticalAlign::LengthPercentage>(verticalAlign);
+inline RenderTableCell::VerticalAlignment RenderTableCell::verticalAlignment() const
+{
+    // align-content overrides vertical-align
+    if (auto alignContent = usedStyle().alignContent(); !alignContent.isNormal()) {
+        if (alignContent.position() == ContentPosition::Baseline)
+            return VerticalAlignment::Baseline;
+        if (alignContent.isCentered())
+            return VerticalAlignment::Middle;
+        if (alignContent.isStartward())
+            return VerticalAlignment::Top;
+        if (alignContent.isEndward())
+            return VerticalAlignment::Bottom;
+        ASSERT_NOT_REACHED(); // Fall through. But we shouldn't get here.
+    }
+
+    auto& baselineShift = style().baselineShift();
+    if (baselineShift.isTop())
+        return VerticalAlignment::Top;
+    if (baselineShift.isBottom())
+        return VerticalAlignment::Bottom;
+
+    switch (style().alignmentBaseline()) {
+    case AlignmentBaseline::Middle:
+        return VerticalAlignment::Middle;
+    case AlignmentBaseline::WebkitBaselineMiddle:
+        // This keeps the cell's content where it is, like top.
+        return VerticalAlignment::Top;
+    default:
+        return VerticalAlignment::Baseline;
+    }
 }
 
 inline bool RenderTableCell::isOrthogonal() const

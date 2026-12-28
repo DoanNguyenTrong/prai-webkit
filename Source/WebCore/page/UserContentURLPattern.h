@@ -31,6 +31,11 @@
 
 namespace WebCore {
 
+class Document;
+class RegistrableDomain;
+
+enum class UserContentMatchParentFrame : uint8_t;
+
 class UserContentURLPattern {
 public:
     UserContentURLPattern() = default;
@@ -80,16 +85,21 @@ public:
     bool matchesHost(const UserContentURLPattern& other) const { return matchesHost(other.host()); }
     bool matchesPath(const UserContentURLPattern& other) const { return matchesPath(other.path()); }
 
-    WEBCORE_EXPORT bool NODELETE operator==(const UserContentURLPattern& other) const;
+    NODELETE WEBCORE_EXPORT bool operator==(const UserContentURLPattern& other) const;
 
     static bool matchesPatterns(const URL&, const Vector<String>& allowlist, const Vector<String>& blocklist);
+
+    // The URL to match user content patterns against for the document, which is the parent frame's URL for some documents.
+    static URL urlForMatching(const Document&, UserContentMatchParentFrame);
+
+    WEBCORE_EXPORT static std::optional<RegistrableDomain> siteMatchedByPatterns(const Vector<UserContentURLPattern>&);
 
 private:
     WEBCORE_EXPORT Error parse(StringView pattern);
     void normalizeHostAndSetMatchSubdomains();
 
-    WEBCORE_EXPORT bool NODELETE matchesHost(const String&) const;
-    WEBCORE_EXPORT bool NODELETE matchesPath(const String&) const;
+    NODELETE WEBCORE_EXPORT bool matchesHost(const String&) const;
+    NODELETE WEBCORE_EXPORT bool matchesPath(const String&) const;
 
     String m_scheme;
     String m_host;
@@ -99,6 +109,6 @@ private:
     bool m_matchSubdomains { false };
 };
 
-WEBCORE_EXPORT bool NODELETE matchesWildcardPattern(const String& pattern, const String& testString);
+NODELETE WEBCORE_EXPORT bool matchesWildcardPattern(StringView pattern, StringView testString);
 
 } // namespace WebCore

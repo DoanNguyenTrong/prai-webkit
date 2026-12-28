@@ -47,7 +47,7 @@
 #import <wtf/SafeStrerror.h>
 #import <wtf/StdLibExtras.h>
 #import <wtf/WeakObjCPtr.h>
-#import <wtf/spi/darwin/DataVaultSPI.h>
+#import <wtf/darwin/DarwinExtras.h>
 #import <wtf/text/MakeString.h>
 
 #if JSC_OBJC_API_ENABLED
@@ -82,26 +82,26 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
 
     String systemPath = cachePathURL.fileSystemPath();
 
-    if (auto fileType = FileSystem::fileType(systemPath)) {
+    if (auto fileType = FileSystem::fileType(systemPath.impl())) {
         if (*fileType != FileSystem::FileType::Regular) {
             createError([NSString stringWithFormat:@"Cache path `%@` already exists and is not a file", systemPath.createNSString().get()], error);
             return false;
         }
     }
 
-    String directory = FileSystem::parentPath(systemPath);
+    String directory = FileSystem::parentPath(systemPath.impl());
     if (directory.isNull()) {
         createError([NSString stringWithFormat:@"Cache path `%@` does not contain in a valid directory", systemPath.createNSString().get()], error);
         return false;
     }
 
-    if (FileSystem::fileType(directory) != FileSystem::FileType::Directory) {
+    if (FileSystem::fileType(directory.impl()) != FileSystem::FileType::Directory) {
         createError([NSString stringWithFormat:@"Cache directory `%@` is not a directory or does not exist", directory.createNSString().get()], error);
         return false;
     }
 
 #if USE(APPLE_INTERNAL_SDK)
-    if (rootless_check_datavault_flag(FileSystem::fileSystemRepresentation(directory).data(), nullptr)) {
+    if (rootlessCheckDatavaultFlag(FileSystem::fileSystemRepresentation(directory.impl()), nullptr)) {
         createError([NSString stringWithFormat:@"Cache directory `%@` is not a data vault", directory.createNSString().get()], error);
         return false;
     }
@@ -135,7 +135,7 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
         return createError([NSString stringWithFormat:@"File path %@ is not a local file", filePathURL.createNSURL().get()], error);
 
     String systemPath = filePathURL.fileSystemPath();
-    auto fileData = FileSystem::mapFile(systemPath, FileSystem::MappedFileMode::Shared);
+    auto fileData = FileSystem::mapFile(systemPath.impl(), FileSystem::MappedFileMode::Shared);
     if (!fileData)
         return createError([NSString stringWithFormat:@"File at path %@ could not be mapped.", systemPath.createNSString().get()], error);
 
@@ -160,7 +160,7 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
 
     String cacheFilename = [m_cachePath path];
 
-    auto handle = FileSystem::openFile(cacheFilename, FileSystem::FileOpenMode::Read, FileSystem::FileAccessPermission::All, { FileSystem::FileLockMode::Exclusive, FileSystem::FileLockMode::Nonblocking });
+    auto handle = FileSystem::openFile(cacheFilename.impl(), FileSystem::FileOpenMode::Read, FileSystem::FileAccessPermission::All, { FileSystem::FileLockMode::Exclusive, FileSystem::FileLockMode::Nonblocking });
     if (!handle)
         return;
 
@@ -172,7 +172,7 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
 
     // Ensure we at least have a SHA1::Digest to read.
     if (fileData.size() < sizeof(SHA1::Digest)) {
-        FileSystem::deleteFile(cacheFilename);
+        FileSystem::deleteFile(cacheFilename.impl());
         return;
     }
 
@@ -188,7 +188,7 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
     memcpySpan(std::span { fileHash }, hashSpan);
 
     if (computedHash != fileHash) {
-        FileSystem::deleteFile(cacheFilename);
+        FileSystem::deleteFile(cacheFilename.impl());
         return;
     }
 
@@ -267,11 +267,11 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
 
     TextPosition startPosition { };
     String filename = String { [[self sourceURL] absoluteString] };
-    URL url = URL({ }, filename);
+    URL url = URL({ }, filename.impl());
     auto type = m_type == kJSScriptTypeModule ? JSC::SourceProviderSourceType::Module : JSC::SourceProviderSourceType::Program;
     JSC::SourceOrigin origin(url);
     Ref<JSScriptSourceProvider> sourceProvider = JSScriptSourceProvider::create(self, origin, WTF::move(filename), String(), JSC::SourceTaintedOrigin::Untainted, startPosition, type);
-    JSC::SourceCode sourceCode(WTF::move(sourceProvider), startPosition.m_line.oneBasedInt(), startPosition.m_column.oneBasedInt());
+    JSC::SourceCode sourceCode(WTF::move(sourceProvider));
     return sourceCode;
 }
 
@@ -304,13 +304,13 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
     const char* tempFileName = [cachePathString stringByAppendingString:@".tmp"].UTF8String;
     auto fileHandle = FileSystem::FileHandle::adopt(open(cacheFileName, O_CREAT | O_WRONLY | O_EXLOCK | O_NONBLOCK, 0600));
     if (!fileHandle) {
-        error = makeString("Could not open or lock the bytecode cache file. It's likely another VM or process is already using it. Error: "_s, safeStrerror(errno).span());
+        error = makeString("Could not open or lock the bytecode cache file. It's likely another VM or process is already using it. Error: "_s, safeStrerror(errno));
         return NO;
     }
 
     auto tempFileHandle = FileSystem::FileHandle::adopt(open(tempFileName, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0600));
     if (!tempFileHandle) {
-        error = makeString("Could not open or lock the bytecode cache temp file. Error: "_s, safeStrerror(errno).span());
+        error = makeString("Could not open or lock the bytecode cache temp file. Error: "_s, safeStrerror(errno));
         return NO;
     }
 

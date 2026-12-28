@@ -76,15 +76,17 @@ public:
     virtual int uniqueId() const { return m_uniqueId; }
 
 #if ENABLE(MEDIA_SOURCE)
-    SourceBuffer* NODELETE sourceBuffer() const;
-    void NODELETE setSourceBuffer(SourceBuffer*);
+    NODELETE SourceBuffer* sourceBuffer() const;
+    NODELETE void setSourceBuffer(SourceBuffer*);
 #endif
 
     void setTrackList(TrackListBase&);
     void clearTrackList();
-    TrackListBase* NODELETE trackList() const;
+
+    NODELETE TrackListBase* trackList() const;
+
     void setOpaqueRoot(TrackOpaqueRoot&);
-    WebCoreOpaqueRoot NODELETE opaqueRoot() const;
+    NODELETE WebCoreOpaqueRoot opaqueRoot() const;
 
     virtual bool enabled() const = 0;
 

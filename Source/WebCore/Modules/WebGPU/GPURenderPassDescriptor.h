@@ -25,12 +25,14 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUObjectDescriptorBase.h"
 #include "GPUQuerySet.h"
 #include "GPURenderPassColorAttachment.h"
 #include "GPURenderPassDepthStencilAttachment.h"
 #include "GPURenderPassTimestampWrites.h"
-#include "WebGPURenderPassDescriptor.h"
+#include <WebCore/WebGPUCppAPI.h>
 #include <optional>
 #include <wtf/RefPtr.h>
 #include <wtf/Vector.h>
@@ -38,19 +40,23 @@
 namespace WebCore {
 
 struct GPURenderPassDescriptor : public GPUObjectDescriptorBase {
-    WebGPU::RenderPassDescriptor convertToBacking() const
+    // The descriptor borrows the color attachments from colorAttachmentsStorage.
+    ::WebGPU::RenderPassDescriptor convertToBacking(Vector<std::optional<::WebGPU::RenderPassColorAttachment>>& colorAttachmentsStorage) const
     {
+        colorAttachmentsStorage = colorAttachments.map([](auto& colorAttachment) -> std::optional<::WebGPU::RenderPassColorAttachment> {
+            return colorAttachment ? std::optional { colorAttachment->convertToBacking() } : std::nullopt;
+        });
         return {
-            { label },
-            colorAttachments.map([](auto& colorAttachment) -> std::optional<WebGPU::RenderPassColorAttachment> {
-                return colorAttachment ? std::optional { colorAttachment->convertToBacking() } : std::nullopt;
-            }),
-            depthStencilAttachment ? std::optional { depthStencilAttachment->convertToBacking() } : std::nullopt,
-            occlusionQuerySet ? &occlusionQuerySet->backing() : nullptr,
-            timestampWrites ? std::optional { timestampWrites->convertToBacking() } : std::nullopt,
-            maxDrawCount,
+            .label = label,
+            .colorAttachments = colorAttachmentsStorage.span(),
+            .depthStencilAttachment = depthStencilAttachment ? std::optional { depthStencilAttachment->convertToBacking() } : std::nullopt,
+            .occlusionQuerySet = occlusionQuerySet ? &occlusionQuerySet->backing() : nullptr,
+            .timestampWrites = timestampWrites ? std::optional { timestampWrites->convertToBacking() } : std::nullopt,
+            .maxDrawCount = maxDrawCount,
         };
     }
+
+    Ref<JSON::Object> toJSON() const;
 
     Vector<std::optional<GPURenderPassColorAttachment>> colorAttachments;
     std::optional<GPURenderPassDepthStencilAttachment> depthStencilAttachment;
@@ -60,3 +66,5 @@ struct GPURenderPassDescriptor : public GPUObjectDescriptorBase {
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

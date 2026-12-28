@@ -8,7 +8,7 @@
 
 #include <gtest/gtest.h>
 #include <optional>
-#include "common/unsafe_buffers.h"
+#include <string_view>
 
 #include "common/string_utils.h"
 #include "libANGLE/Display.h"
@@ -236,8 +236,7 @@ TEST_P(EGLFeatureControlTest, OverrideFeaturesWildcard)
             std::transform(featureName.begin(), featureName.end(), featureName.begin(),
                            [](unsigned char c) { return std::tolower(c); });
 
-            const bool featureMatch =
-                ANGLE_UNSAFE_TODO(strncmp(featureName.c_str(), "allowhostimage", 14)) == 0;
+            const bool featureMatch = BeginsWith(featureName, "allowhostimage");
 
             std::optional<bool> overrideState;
             if (featureMatch)
@@ -340,7 +339,7 @@ TEST_P(EGLFeatureControlTest, OverrideFeaturesDependent)
         bool featureMatch = false;
         for (auto *ptr : featuresExpectDisabled)
         {
-            if (ANGLE_UNSAFE_TODO(strcmp(ptr, feature->name)) == 0)
+            if (std::string_view(ptr) == feature->name)
             {
                 featureMatch = true;
                 break;
@@ -389,8 +388,10 @@ TEST_P(EGLFeatureControlTest, OverrideFeaturesDependent)
 ANGLE_INSTANTIATE_TEST(EGLFeatureControlTest,
                        WithNoFixture(ES2_D3D11()),
                        WithNoFixture(ES2_METAL()),
+                       WithNoFixture(ES2_WEBGPU()),
                        WithNoFixture(ES2_OPENGL()),
                        WithNoFixture(ES2_VULKAN()),
                        WithNoFixture(ES3_D3D11()),
                        WithNoFixture(ES3_METAL()),
+                       WithNoFixture(ES3_WEBGPU()),
                        WithNoFixture(ES3_OPENGL()));

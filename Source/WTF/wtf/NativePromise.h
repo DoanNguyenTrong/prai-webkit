@@ -35,7 +35,6 @@
 #include <utility>
 #include <wtf/Assertions.h>
 #include <wtf/CrossThreadCopier.h>
-#include <wtf/Expected.h>
 #include <wtf/FastMalloc.h>
 #include <wtf/Forward.h>
 #include <wtf/Function.h>
@@ -53,6 +52,9 @@
 #include <wtf/text/MakeString.h>
 
 namespace WTF {
+
+// Instantiate Function<void()> so the static analyzer does not treat it as forward declared.
+static_assert(sizeof(Function<void()>));
 
 /*
  * A promise manages an asynchronous request that may or may not be able to be fulfilled immediately.
@@ -77,8 +79,9 @@ namespace WTF {
  * - values are passed to the resolve/reject callbacks through either const references or pointers.
  * - the resolve or reject object will be deleted on the last SerialFunctionDispatcher that got used.
  *
- * By default, a NativePromise will use crossThreadCopy() on the resolved or rejected object if it contains a type with the `isolatedCopy()` method
- * or an AtomString (be it directly, or in a composited object (e.g. Vector<AtomString>).
+ * By default, a NativePromise will use crossThreadCopy() on the resolved or rejected object if it needs to be copied (CrossThreadCopier<T>::IsNeeded),
+ * for instance because it contains a type with an `isolatedCopy()` method (be it directly, or in a composited object (e.g. Vector<URL>)).
+ * Strings and AtomStrings are shared across threads as is.
  * This behaviour can be overridden with either PromiseOption::WithCrossThreadCopy or PromiseOption::WithoutCrossThreadCopy
  *
  * A typical workflow would be as follow:
@@ -254,7 +257,7 @@ public:
     virtual void assertIsDead() = 0;
     virtual ~NativePromiseBase() = default;
 #if !LOG_DISABLED || !RELEASE_LOG_DISABLED
-    WTF_EXPORT_PRIVATE static WTFLogChannel& NODELETE logChannel();
+    NODELETE WTF_EXPORT_PRIVATE static WTFLogChannel& logChannel();
 #endif
     template<typename... Args>
     static inline void log(UNUSED_VARIADIC_PARAMS const Args&... arguments)
@@ -373,7 +376,7 @@ public:
     static_assert(!WithAutomaticCrossThreadCopy || IsExclusive, "Using Non-Exclusive NativePromise with a ResolveValueT or RejectValueT requiring a call to isolatedCopy() must be explicitly set with WithCrossThreadCopy or WithoutCrossThreadCopy option");
     using ResolveValueType = std::conditional_t<WithAutomaticCrossThreadCopy || WithCrossThreadCopy, typename CrossThreadCopier<ResolveValueT>::Type, ResolveValueT>;
     using RejectValueType = std::conditional_t<std::is_void_v<RejectValueT>, detail::VoidPlaceholder, std::conditional_t<WithAutomaticCrossThreadCopy || WithCrossThreadCopy, typename CrossThreadCopier<RejectValueT>::Type, RejectValueT>>;
-    using Result = Expected<ResolveValueType, RejectValueType>;
+    using Result = std::expected<ResolveValueType, RejectValueType>;
     using Error = std::unexpected<RejectValueType>;
     using ResultRunnable = Function<Result(void)>;
 
@@ -408,7 +411,8 @@ private:
     }
 
 public:
-    template<typename ResolveValueType_, typename = std::enable_if<!std::is_void_v<ResolveValueT>>>
+    template<typename ResolveValueType_>
+        requires (!std::is_void_v<ResolveValueT>)
     static Ref<NativePromise> createAndResolve(ResolveValueType_&& resolveValue, const Logger::LogSiteIdentifier& resolveSite = DEFAULT_LOGSITEIDENTIFIER)
     {
         auto p = adoptRef(*new NativePromise(resolveSite));
@@ -416,15 +420,15 @@ public:
         return p;
     }
 
-    template<typename = std::enable_if<std::is_void_v<ResolveValueT>>>
-    static Ref<NativePromise> createAndResolve(const Logger::LogSiteIdentifier& resolveSite = DEFAULT_LOGSITEIDENTIFIER)
+    static Ref<NativePromise> createAndResolve(const Logger::LogSiteIdentifier& resolveSite = DEFAULT_LOGSITEIDENTIFIER) requires (std::is_void_v<ResolveValueT>)
     {
         auto p = adoptRef(*new NativePromise(resolveSite));
         p->resolve(resolveSite);
         return p;
     }
 
-    template<typename RejectValueType_, typename = std::enable_if<!std::is_void_v<RejectValueT>>>
+    template<typename RejectValueType_>
+        requires (!std::is_void_v<RejectValueT>)
     static Ref<NativePromise> createAndReject(RejectValueType_&& rejectValue, const Logger::LogSiteIdentifier& rejectSite = DEFAULT_LOGSITEIDENTIFIER)
     {
         auto p = adoptRef(*new NativePromise(rejectSite));
@@ -432,8 +436,7 @@ public:
         return p;
     }
 
-    template<typename = std::enable_if<std::is_void_v<RejectValueT>>>
-    static Ref<NativePromise> createAndReject(const Logger::LogSiteIdentifier& rejectSite = DEFAULT_LOGSITEIDENTIFIER)
+    static Ref<NativePromise> createAndReject(const Logger::LogSiteIdentifier& rejectSite = DEFAULT_LOGSITEIDENTIFIER) requires (std::is_void_v<RejectValueT>)
     {
         auto p = adoptRef(*new NativePromise(rejectSite));
         p->reject(rejectSite);
@@ -448,7 +451,9 @@ public:
         return p;
     }
 
-    using AllPromiseType = NativePromise<std::conditional_t<std::is_void_v<ResolveValueType>, void, Vector<ResolveValueType>>, RejectValueType, options>;
+    // RejectValueType substitutes detail::VoidPlaceholder for a void RejectValueT; map it back to void so that the
+    // composite promise keeps a void rejection type instead of exposing the placeholder as a real reject value.
+    using AllPromiseType = NativePromise<std::conditional_t<std::is_void_v<ResolveValueType>, void, Vector<ResolveValueType>>, std::conditional_t<std::is_void_v<RejectValueT>, void, RejectValueType>, options>;
     using AllSettledPromiseType = NativePromise<Vector<Result>, bool, options>;
 
 private:
@@ -464,40 +469,40 @@ private:
         dispatchAll(lock);
     }
 
-    template<typename ResolveValueType_, typename = std::enable_if<!std::is_void_v<ResolveValueT>>>
+    template<typename ResolveValueType_>
+        requires (!std::is_void_v<ResolveValueT>)
     void resolve(ResolveValueType_&& resolveValue, const Logger::LogSiteIdentifier& resolveSite)
     {
         static_assert(std::is_convertible_v<ResolveValueType_, ResolveValueT>, "resolve() argument must be implicitly convertible to NativePromise's ResolveValueT");
         Locker lock { m_lock };
         PROMISE_LOG(resolveSite, " resolving ", *this);
         if constexpr (WithCrossThreadCopy || WithAutomaticCrossThreadCopy)
-            settleImpl(crossThreadCopy(std::forward<ResolveValueType_>(resolveValue)), lock);
+            settleImpl(crossThreadCopyIfNeeded(std::forward<ResolveValueType_>(resolveValue)), lock);
         else
             settleImpl(std::forward<ResolveValueType_>(resolveValue), lock);
     }
 
-    template<typename = std::enable_if<std::is_void_v<ResolveValueT>>>
-    void resolve(const Logger::LogSiteIdentifier& resolveSite)
+    void resolve(const Logger::LogSiteIdentifier& resolveSite) requires (std::is_void_v<ResolveValueT>)
     {
         Locker lock { m_lock };
         PROMISE_LOG(resolveSite, " resolving ", *this);
         settleImpl(Result { }, lock);
     }
 
-    template<typename RejectValueType_, typename = std::enable_if<!std::is_void_v<RejectValueT>>>
+    template<typename RejectValueType_>
+        requires (!std::is_void_v<RejectValueT>)
     void reject(RejectValueType_&& rejectValue, const Logger::LogSiteIdentifier& rejectSite)
     {
         static_assert(std::is_convertible_v<RejectValueType_, RejectValueT>, "reject() argument must be implicitly convertible to NativePromise's RejectValueT");
         Locker lock { m_lock };
         PROMISE_LOG(rejectSite, " rejecting ", *this);
         if constexpr (WithCrossThreadCopy || WithAutomaticCrossThreadCopy)
-            settleImpl(std::unexpected<RejectValueT>(crossThreadCopy(std::forward<RejectValueType_>(rejectValue))), lock);
+            settleImpl(std::unexpected<RejectValueT>(crossThreadCopyIfNeeded(std::forward<RejectValueType_>(rejectValue))), lock);
         else
             settleImpl(std::unexpected<RejectValueT>(std::forward<RejectValueType_>(rejectValue)), lock);
     }
 
-    template<typename = std::enable_if<std::is_void_v<RejectValueT>>>
-    void reject(const Logger::LogSiteIdentifier& rejectSite)
+    void reject(const Logger::LogSiteIdentifier& rejectSite) requires (std::is_void_v<RejectValueT>)
     {
         Locker lock { m_lock };
         PROMISE_LOG(rejectSite, " rejecting ", *this);
@@ -511,7 +516,7 @@ private:
         Locker lock { m_lock };
         PROMISE_LOG(site, " settling ", *this);
         if constexpr (WithCrossThreadCopy || WithAutomaticCrossThreadCopy)
-            settleImpl(crossThreadCopy(std::forward<SettleValueType>(result)), lock);
+            settleImpl(crossThreadCopyIfNeeded(std::forward<SettleValueType>(result)), lock);
         else
             settleImpl(std::forward<SettleValueType>(result), lock);
     }
@@ -661,12 +666,12 @@ public:
         auto producer = adoptRef(new AllPromiseProducer(promises.size()));
         auto promise = producer->promise();
         for (size_t i = 0; i < promises.size(); ++i) {
-            promises[i]->whenSettled([producer, i] (ResultParam result) {
+            protect(promises[i])->whenSettled([producer, i](ResultParam result) {
                 if (result) {
                     if constexpr (std::is_void_v<ResolveValueT>)
                         producer->resolve(i, detail::VoidPlaceholder());
                     else
-                        producer->resolve(i, maybeMove(result.value()));
+                        producer->resolve(i, maybeMove(*result));
                     return;
                 }
                 if constexpr (std::is_void_v<RejectValueT>)
@@ -686,7 +691,7 @@ public:
         auto producer = adoptRef(new AllSettledPromiseProducer(promises.size()));
         auto promise = producer->promise();
         for (size_t i = 0; i < promises.size(); ++i) {
-            promises[i]->whenSettled([producer, i] (ResultParam result) {
+            protect(promises[i])->whenSettled([producer, i](ResultParam result) {
                 producer->settle(i, maybeMove(result));
             });
         }
@@ -848,8 +853,9 @@ private:
         CallBackType m_settleFunction;
     };
 
-    void maybeSettle(Ref<ThenCallbackBase>&& thenCallback, const Logger::LogSiteIdentifier& callSite)
+    void maybeSettle(Ref<ThenCallbackBase>&& thenCallbackMoveIn, const Logger::LogSiteIdentifier& callSite)
     {
+        Ref thenCallback = WTF::move(thenCallbackMoveIn);
         Locker lock { m_lock };
         ASSERT(!IsExclusive || !m_haveRequest, "Using an exclusive promise in a non-exclusive fashion");
         m_haveRequest = true;
@@ -890,7 +896,7 @@ private:
         // Allow calling ->then()/whenSettled() again for more promise chaining or ->track() to
         // end chaining and track the request for future disconnection.
         // Defined -> operator for consistency in calling pattern.
-        ThenCommand* operator->() { return this; }
+        ThenCommand* operator->() LIFETIME_BOUND { return this; }
 
         operator RefPtr<PromiseType>()
         {
@@ -968,22 +974,20 @@ private:
         const Logger::LogSiteIdentifier m_logSiteIdentifier;
     };
 
-    struct LambdaReturnTrait {
-        template <typename T, typename = std::enable_if_t<IsConvertibleToNativePromise<T>>>
-        Ref<typename T::PromiseType> lambda();
-
-        template <typename T, typename = std::enable_if_t<std::is_void_v<T>>>
-        void lambda();
-
-        template <typename T, typename = std::enable_if_t<IsConvertibleToNativePromise<T>>>
-        typename T::PromiseType type();
-
-        template <typename T, typename = std::enable_if_t<std::is_void_v<T>>>
-        void type();
+    // A settle callback returns either a NativePromise or void. std::conditional_t forms both of its arguments, and
+    // void has no PromiseType member, so pick the type to read PromiseType from first.
+    struct VoidCallbackReturn {
+        using PromiseType = void;
     };
 
+    template<typename R>
+    using CallbackPromiseType = typename std::conditional_t<IsConvertibleToNativePromise<R>, R, VoidCallbackReturn>::PromiseType;
+
+    template<typename R>
+    using CallbackLambdaReturnType = std::conditional_t<IsConvertibleToNativePromise<R>, Ref<CallbackPromiseType<R>>, void>;
+
     template <typename F, typename Arg>
-    static auto invokeWithVoidOrWithArg(F&& f, Arg&& arg)
+    static auto invokeWithVoidOrWithArg(NOESCAPE F&& f, Arg&& arg)
     {
         if constexpr (std::is_invocable_v<F>)
             return std::invoke(std::forward<F>(f));
@@ -1017,13 +1021,13 @@ public:
         using R1 = typename RemoveSmartPointer<decltype(invokeWithVoidOrWithArg(std::forward<SettleFunction>(settleFunction), std::declval<Result>()))>::type;
         using IsChaining = std::bool_constant<IsConvertibleToNativePromise<R1>>;
         static_assert(IsConvertibleToNativePromise<R1> || std::is_void_v<R1>, "Settle method must return a promise or nothing");
-        using LambdaReturnType = decltype(std::declval<LambdaReturnTrait>().template lambda<R1>());
+        using LambdaReturnType = CallbackLambdaReturnType<R1>;
 
         auto lambda = [settleFunction = std::forward<SettleFunction>(settleFunction)] (ResultParam result) mutable -> LambdaReturnType {
             return invokeWithVoidOrWithArg(WTF::move(settleFunction), maybeMove(result));
         };
 
-        using ThenCallbackType = ThenCallback<IsChaining::value, decltype(std::declval<LambdaReturnTrait>().template type<R1>())>;
+        using ThenCallbackType = ThenCallback<IsChaining::value, CallbackPromiseType<R1>>;
         using ReturnType = ThenCommand<ThenCallbackType>;
 
         auto thenCallback = adoptRef(*new ThenCallbackType(RefPtr { &targetQueue }, WTF::move(lambda), callSite));
@@ -1035,7 +1039,7 @@ public:
     {
         using R1 = typename RemoveSmartPointer<decltype(invokeWithVoidOrWithArg(thisVal, settleMethod, std::declval<Result>()))>::type;
         static_assert(IsConvertibleToNativePromise<R1> || std::is_void_v<R1>, "Settle method must return a promise or nothing");
-        using LambdaReturnType = decltype(std::declval<LambdaReturnTrait>().template lambda<R1>());
+        using LambdaReturnType = CallbackLambdaReturnType<R1>;
 
         return whenSettled(targetQueue, [thisVal = Ref { thisVal }, settleMethod] (ResultParam result) mutable -> LambdaReturnType {
             return invokeWithVoidOrWithArg(thisVal.get(), settleMethod, maybeMove(result));
@@ -1049,14 +1053,14 @@ public:
         using R2 = typename RemoveSmartPointer<decltype(invokeWithVoidOrWithArg(std::forward<RejectFunction>(rejectFunction), std::declval<RejectValueType>()))>::type;
         using IsChaining = std::bool_constant<RelatedNativePromise<R1, R2>>;
         static_assert(IsChaining::value || (std::is_void_v<R1> && std::is_void_v<R2>), "resolve/reject methods must return a promise of the same type or nothing");
-        using LambdaReturnType = decltype(std::declval<LambdaReturnTrait>().template lambda<R1>());
+        using LambdaReturnType = CallbackLambdaReturnType<R1>;
 
         return whenSettled(targetQueue, [resolveFunction = std::forward<ResolveFunction>(resolveFunction), rejectFunction = std::forward<RejectFunction>(rejectFunction)] (ResultParam result) mutable -> LambdaReturnType {
             if (result) {
                 if constexpr (std::is_void_v<ResolveValueT>)
                     return invokeWithVoidOrWithArg(WTF::move(resolveFunction), detail::VoidPlaceholder());
                 else
-                    return invokeWithVoidOrWithArg(WTF::move(resolveFunction), maybeMove(result.value()));
+                    return invokeWithVoidOrWithArg(WTF::move(resolveFunction), maybeMove(*result));
             }
             return invokeWithVoidOrWithArg(WTF::move(rejectFunction), maybeMove(result.error()));
         }, callSite);
@@ -1069,14 +1073,14 @@ public:
         using R2 = typename RemoveSmartPointer<decltype(invokeWithVoidOrWithArg(thisVal, rejectMethod, std::declval<RejectValueType>()))>::type;
         using IsChaining = std::bool_constant<RelatedNativePromise<R1, R2>>;
         static_assert(IsChaining::value || (std::is_void_v<R1> && std::is_void_v<R2>), "resolve/reject methods must return a promise of the same type or nothing");
-        using LambdaReturnType = decltype(std::declval<LambdaReturnTrait>().template lambda<R1>());
+        using LambdaReturnType = CallbackLambdaReturnType<R1>;
 
         return whenSettled(targetQueue, [thisVal = Ref { thisVal }, resolveMethod, rejectMethod] (ResultParam result) -> LambdaReturnType {
             if (result) {
                 if constexpr (std::is_void_v<ResolveValueT>)
                     return invokeWithVoidOrWithArg(thisVal.get(), resolveMethod, detail::VoidPlaceholder());
                 else
-                    return invokeWithVoidOrWithArg(thisVal.get(), resolveMethod, maybeMove(result.value()));
+                    return invokeWithVoidOrWithArg(thisVal.get(), resolveMethod, maybeMove(*result));
             }
             return invokeWithVoidOrWithArg(thisVal.get(), rejectMethod, maybeMove(result.error()));
         }, callSite);
@@ -1319,8 +1323,7 @@ public:
     static constexpr bool AutoReject = options & PromiseOption::AutoRejectProducer;
     static constexpr bool AutoRejectNonVoid = AutoReject && !std::is_void_v<RejectValueT>;
 
-    template<typename = std::enable_if<!AutoRejectNonVoid>>
-    explicit NativePromiseProducer(PromiseDispatchMode dispatchMode = PromiseDispatchMode::Default, const Logger::LogSiteIdentifier& creationSite = DEFAULT_LOGSITEIDENTIFIER)
+    explicit NativePromiseProducer(PromiseDispatchMode dispatchMode = PromiseDispatchMode::Default, const Logger::LogSiteIdentifier& creationSite = DEFAULT_LOGSITEIDENTIFIER) requires (!AutoRejectNonVoid)
         : m_promise(adoptRef(new PromiseType(creationSite)))
         , m_creationSite(creationSite)
     {
@@ -1328,14 +1331,15 @@ public:
             protect(m_promise)->setDispatchMode(dispatchMode, creationSite);
     }
 
-    template<typename RejectValueT_ = RejectValueT, typename = std::enable_if<AutoRejectNonVoid>>
-    explicit NativePromiseProducer(RejectValueT_&& defaulReject, PromiseDispatchMode dispatchMode = PromiseDispatchMode::Default, const Logger::LogSiteIdentifier& creationSite = DEFAULT_LOGSITEIDENTIFIER)
+    template<typename RejectValueT_ = RejectValueT>
+        requires (AutoRejectNonVoid)
+    explicit NativePromiseProducer(RejectValueT_&& defaultReject, PromiseDispatchMode dispatchMode = PromiseDispatchMode::Default, const Logger::LogSiteIdentifier& creationSite = DEFAULT_LOGSITEIDENTIFIER)
         : m_promise(adoptRef(new PromiseType(creationSite)))
         , m_creationSite(creationSite)
-        , m_defaultReject(std::forward<RejectValueT_>(defaulReject))
+        , m_defaultReject(std::forward<RejectValueT_>(defaultReject))
     {
         if constexpr (PromiseType::IsExclusive)
-            m_promise->setDispatchMode(dispatchMode, creationSite);
+            protect(m_promise)->setDispatchMode(dispatchMode, creationSite);
     }
 
     NativePromiseProducer(NativePromiseProducer&& other) = default;
@@ -1360,14 +1364,14 @@ public:
         ASSERT(m_promise, "used after moved");
         return m_promise && protect(m_promise)->isSettled();
     }
-    explicit operator bool() const { return isSettled(); }
     bool isNothing() const
     {
         ASSERT(m_promise, "used after moved");
         return m_promise && !protect(m_promise)->isSettled();
     }
 
-    template<typename ResolveValueType_, typename = std::enable_if<!std::is_void_v<ResolveValueT>>>
+    template<typename ResolveValueType_>
+        requires (!std::is_void_v<ResolveValueT>)
     void resolve(ResolveValueType_&& resolveValue, const Logger::LogSiteIdentifier& resolveSite = DEFAULT_LOGSITEIDENTIFIER) const
     {
         ASSERT(isNothing());
@@ -1378,8 +1382,7 @@ public:
         protect(m_promise)->resolve(std::forward<ResolveValueType_>(resolveValue), resolveSite);
     }
 
-    template<typename = std::enable_if<std::is_void_v<ResolveValueT>>>
-    void resolve(const Logger::LogSiteIdentifier& resolveSite = DEFAULT_LOGSITEIDENTIFIER) const
+    void resolve(const Logger::LogSiteIdentifier& resolveSite = DEFAULT_LOGSITEIDENTIFIER) const requires (std::is_void_v<ResolveValueT>)
     {
         ASSERT(isNothing());
         if (!isNothing()) {
@@ -1389,7 +1392,8 @@ public:
         protect(m_promise)->resolve(resolveSite);
     }
 
-    template<typename RejectValueType_, typename = std::enable_if<!std::is_void_v<RejectValueT>>>
+    template<typename RejectValueType_>
+        requires (!std::is_void_v<RejectValueT>)
     void reject(RejectValueType_&& rejectValue, const Logger::LogSiteIdentifier& rejectSite = DEFAULT_LOGSITEIDENTIFIER) const
     {
         ASSERT(isNothing());
@@ -1400,8 +1404,7 @@ public:
         protect(m_promise)->reject(std::forward<RejectValueType_>(rejectValue), rejectSite);
     }
 
-    template<typename = std::enable_if<std::is_void_v<RejectValueT>>>
-    void reject(const Logger::LogSiteIdentifier& rejectSite = DEFAULT_LOGSITEIDENTIFIER) const
+    void reject(const Logger::LogSiteIdentifier& rejectSite = DEFAULT_LOGSITEIDENTIFIER) const requires (std::is_void_v<RejectValueT>)
     {
         ASSERT(isNothing());
         if (!isNothing()) {
@@ -1409,6 +1412,34 @@ public:
             return;
         }
         protect(m_promise)->reject(rejectSite);
+    }
+
+    template<typename ResolveValueType_, typename = std::enable_if<!std::is_void_v<ResolveValueT>>>
+    void resolveIfNeeded(ResolveValueType_&& resolveValue, const Logger::LogSiteIdentifier& resolveSite = DEFAULT_LOGSITEIDENTIFIER) const
+    {
+        if (isNothing())
+            protect(m_promise)->resolve(std::forward<ResolveValueType_>(resolveValue), resolveSite);
+    }
+
+    template<typename = std::enable_if<std::is_void_v<ResolveValueT>>>
+    void resolveIfNeeded(const Logger::LogSiteIdentifier& resolveSite = DEFAULT_LOGSITEIDENTIFIER) const
+    {
+        if (isNothing())
+            protect(m_promise)->resolve(resolveSite);
+    }
+
+    template<typename RejectValueType_, typename = std::enable_if<!std::is_void_v<RejectValueT>>>
+    void rejectIfNeeded(RejectValueType_&& rejectValue, const Logger::LogSiteIdentifier& rejectSite = DEFAULT_LOGSITEIDENTIFIER) const
+    {
+        if (isNothing())
+            protect(m_promise)->reject(std::forward<RejectValueType_>(rejectValue), rejectSite);
+    }
+
+    template<typename = std::enable_if<std::is_void_v<RejectValueT>>>
+    void rejectIfNeeded(const Logger::LogSiteIdentifier& rejectSite = DEFAULT_LOGSITEIDENTIFIER) const
+    {
+        if (isNothing())
+            protect(m_promise)->reject(rejectSite);
     }
 
     template<typename SettleValue>
@@ -1425,8 +1456,7 @@ public:
             protect(m_promise)->settle(std::forward<SettleValue>(result), site);
     }
 
-    template<typename = std::enable_if<PromiseType::IsExclusive>>
-    void settleWithFunction(typename PromiseType::ResultRunnable&& resultRunnable, const Logger::LogSiteIdentifier& site = DEFAULT_LOGSITEIDENTIFIER)
+    void settleWithFunction(typename PromiseType::ResultRunnable&& resultRunnable, const Logger::LogSiteIdentifier& site = DEFAULT_LOGSITEIDENTIFIER) requires (PromiseType::IsExclusive)
     {
         ASSERT(isNothing());
         if (!isNothing()) {
@@ -1497,7 +1527,8 @@ public:
         m_promise->template chainTo<ResolveValueT2, RejectValueT2, options2>(WTF::move(chainedPromise), callSite);
     }
 
-    template<typename RejectValueType_, typename = std::enable_if<AutoRejectNonVoid>>
+    template<typename RejectValueType_>
+        requires (AutoRejectNonVoid)
     void setDefaultReject(RejectValueType_&& rejectValue)
     {
         m_defaultReject = std::forward<RejectValueType_>(rejectValue);
@@ -1534,7 +1565,7 @@ using GenericPromise = NativePromise<void, void>;
 using GenericNonExclusivePromise = NativePromise<void, void, PromiseOption::Default | PromiseOption::NonExclusive>;
 
 template<typename S, typename E>
-Ref<NativePromise<S, E>> createSettledPromise(Expected<S, E>&& result)
+Ref<NativePromise<S, E>> createSettledPromise(std::expected<S, E>&& result)
 {
     return NativePromise<S, E>::createAndSettle(WTF::move(result));
 }
@@ -1542,20 +1573,21 @@ Ref<NativePromise<S, E>> createSettledPromise(Expected<S, E>&& result)
 // Invoke a function object (e.g., lambda) asynchronously.
 // Returns a promise that the function should eventually resolve or reject once the original promise returned by the lambda
 // is itself resolved or rejected.
-// The lambda can return an Expected<T, U> or void.
+// The lambda can return an std::expected<T, U> or void.
 template<typename Function>
-static auto invokeAsync(SerialFunctionDispatcher& targetQueue, Function&& function, const Logger::LogSiteIdentifier& callerName = DEFAULT_LOGSITEIDENTIFIER)
+auto invokeAsync(SerialFunctionDispatcher& targetQueue, Function&& function, const Logger::LogSiteIdentifier& callerName = DEFAULT_LOGSITEIDENTIFIER)
 {
     static_assert(!std::is_lvalue_reference_v<Function>, "Function object must not be passed by lvalue-ref (to avoid unplanned copies); WTF::move() the object.");
     using ReturnType = decltype(function());
     using ReturnTypeNoRef = typename RemoveSmartPointer<ReturnType>::type;
-    static_assert((IsSmartRef<ReturnType>::value && IsConvertibleToNativePromise<ReturnTypeNoRef>) || IsExpected<ReturnType>::value || std::is_void_v<ReturnType>, "Function object must return Ref<NativePromise>, Expected<T, F> or void");
+    static_assert((IsSmartRef<ReturnType>::value && IsConvertibleToNativePromise<ReturnTypeNoRef>) || IsExpected<ReturnType>::value || std::is_void_v<ReturnType>, "Function object must return Ref<NativePromise>, std::expected<T, F> or void");
 
     if constexpr (IsConvertibleToNativePromise<ReturnTypeNoRef>) {
         typename ReturnTypeNoRef::PromiseType::Producer proxyPromiseProducer(PromiseDispatchMode::Default, callerName);
         auto promise = proxyPromiseProducer.promise();
         targetQueue.dispatch([producer = WTF::move(proxyPromiseProducer), function = std::forward<Function>(function)] () mutable {
-            static_cast<Ref<typename ReturnTypeNoRef::PromiseType>>(function())->chainTo(WTF::move(producer), { "invokeAsync proxy", 0 });
+            Ref<typename ReturnTypeNoRef::PromiseType> result = function();
+            result->chainTo(WTF::move(producer), { "invokeAsync proxy", 0 });
         });
         return promise;
     } else if constexpr (std::is_void_v<ReturnType>) {
@@ -1578,17 +1610,17 @@ static auto invokeAsync(SerialFunctionDispatcher& targetQueue, Function&& functi
 
 template<typename ResolveValueT, typename RejectValueT, unsigned options>
 struct LogArgument<NativePromise<ResolveValueT, RejectValueT, options>> {
-    static String toString(const NativePromise<ResolveValueT, RejectValueT, options>& p)
+    static RefPtr<StringImpl> toString(const NativePromise<ResolveValueT, RejectValueT, options>& p)
     {
-        return makeString("NativePromise"_s, LogArgument<const void*>::toString(&p), '<', LogArgument<Logger::LogSiteIdentifier>::toString(p.logSiteIdentifier()), '>');
+        return makeString("NativePromise"_s, LogArgument<const void*>::toString(&p), '<', LogArgument<Logger::LogSiteIdentifier>::toString(p.logSiteIdentifier()), '>').releaseImpl();
     }
 };
 
 template<>
 struct LogArgument<GenericPromise> {
-    static String toString(const GenericPromise& p)
+    static RefPtr<StringImpl> toString(const GenericPromise& p)
     {
-        return makeString("GenericPromise"_s, LogArgument<const void*>::toString(&p), '<', LogArgument<Logger::LogSiteIdentifier>::toString(p.logSiteIdentifier()), '>');
+        return makeString("GenericPromise"_s, LogArgument<const void*>::toString(&p), '<', LogArgument<Logger::LogSiteIdentifier>::toString(p.logSiteIdentifier()), '>').releaseImpl();
     }
 };
 

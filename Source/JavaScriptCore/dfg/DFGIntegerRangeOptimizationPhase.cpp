@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2015-2021 Apple Inc. All rights reserved.
+ * Copyright (C) 2026 Igalia S.L.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -36,7 +37,7 @@
 #include "JSCJSValueInlines.h"
 #include <wtf/IndexMap.h>
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 namespace {
 
@@ -44,17 +45,18 @@ namespace DFGIntegerRangeOptimizationPhaseInternal {
 static constexpr bool verbose = false;
 }
 const unsigned giveUpThreshold = 50;
+constexpr size_t relationshipListInlineCapacity = 8;
 
-int64_t NODELETE clampedSumImpl() { return 0; }
+NODELETE int64_t clampedSumImpl() { return 0; }
 
 template<typename... Args>
-int64_t NODELETE clampedSumImpl(int left, Args... args)
+NODELETE int64_t clampedSumImpl(int left, Args... args)
 {
     return static_cast<int64_t>(left) + clampedSumImpl(args...);
 }
 
 template<typename... Args>
-int NODELETE clampedSum(Args... args)
+NODELETE int clampedSum(Args... args)
 {
     int64_t result = clampedSumImpl(args...);
     return static_cast<int>(WTF::min(
@@ -64,7 +66,7 @@ int NODELETE clampedSum(Args... args)
             result)));
 }
 
-bool NODELETE isGeneralOffset(int offset)
+NODELETE bool isGeneralOffset(int offset)
 {
     return offset >= -1 && offset <= 1;
 }
@@ -80,7 +82,7 @@ public:
 
     // Some relationships provide more information than others. When a relationship provides more
     // information, it is less vague.
-    static unsigned NODELETE vagueness(Kind kind)
+    NODELETE static unsigned vagueness(Kind kind)
     {
         switch (kind) {
         case Equal:
@@ -98,7 +100,7 @@ public:
     static constexpr unsigned minVagueness = 0;
     static constexpr unsigned maxVagueness = 2;
     
-    static Kind NODELETE flipped(Kind kind)
+    NODELETE static Kind flipped(Kind kind)
     {
         switch (kind) {
         case LessThan:
@@ -128,7 +130,7 @@ public:
         RELEASE_ASSERT(m_left != m_right);
     }
     
-    static Relationship NODELETE safeCreate(NodeFlowProjection left, NodeFlowProjection right, Kind kind, int offset = 0)
+    NODELETE static Relationship safeCreate(NodeFlowProjection left, NodeFlowProjection right, Kind kind, int offset = 0)
     {
         if (!left.isStillValid() || !right.isStillValid() || left == right)
             return Relationship();
@@ -137,14 +139,14 @@ public:
 
     explicit operator bool() const { return !!m_left; }
     
-    NodeFlowProjection NODELETE left() const { return m_left; }
-    NodeFlowProjection NODELETE right() const { return m_right; }
-    Kind NODELETE kind() const { return m_kind; }
-    int NODELETE offset() const { return m_offset; }
+    NODELETE NodeFlowProjection left() const { return m_left; }
+    NODELETE NodeFlowProjection right() const { return m_right; }
+    NODELETE Kind kind() const { return m_kind; }
+    NODELETE int offset() const { return m_offset; }
 
-    unsigned NODELETE vagueness() const { return vagueness(kind()); }
+    NODELETE unsigned vagueness() const { return vagueness(kind()); }
     
-    Relationship NODELETE flipped() const
+    NODELETE Relationship flipped() const
     {
         if (!*this)
             return Relationship();
@@ -177,7 +179,7 @@ public:
         return Relationship(m_right, m_left, flipped(m_kind), -m_offset);
     }
     
-    Relationship NODELETE inverse() const
+    NODELETE Relationship inverse() const
     {
         if (!*this)
             return *this;
@@ -200,22 +202,22 @@ public:
         RELEASE_ASSERT_NOT_REACHED();
     }
     
-    bool NODELETE isCanonical() const { return m_left < m_right; }
+    NODELETE bool isCanonical() const { return m_left < m_right; }
     
-    Relationship NODELETE canonical() const
+    NODELETE Relationship canonical() const
     {
         if (isCanonical())
             return *this;
         return flipped();
     }
     
-    bool NODELETE sameNodesAs(const Relationship& other) const
+    NODELETE bool sameNodesAs(const Relationship& other) const
     {
         return m_left == other.m_left
             && m_right == other.m_right;
     }
 
-    bool NODELETE isEquivalentTo(const Relationship& other) const
+    NODELETE bool isEquivalentTo(const Relationship& other) const
     {
         if (m_left != other.m_left || m_kind != other.m_kind)
             return false;
@@ -237,14 +239,14 @@ public:
         return false;
     }
     
-    bool NODELETE operator==(const Relationship& other) const
+    NODELETE bool operator==(const Relationship& other) const
     {
         return sameNodesAs(other)
             && m_kind == other.m_kind
             && m_offset == other.m_offset;
     }
     
-    bool NODELETE operator<(const Relationship& other) const
+    NODELETE bool operator<(const Relationship& other) const
     {
         if (m_left != other.m_left)
             return m_left < other.m_left;
@@ -258,7 +260,7 @@ public:
     // If possible, returns a form of this relationship where the given node is the left
     // side. Returns a null relationship if this relationship cannot say anything about this
     // node.
-    Relationship NODELETE forNode(NodeFlowProjection node) const
+    NODELETE Relationship forNode(NodeFlowProjection node) const
     {
         if (m_left == node)
             return *this;
@@ -267,17 +269,17 @@ public:
         return Relationship();
     }
     
-    void NODELETE setLeft(NodeFlowProjection left)
+    NODELETE void setLeft(NodeFlowProjection left)
     {
         RELEASE_ASSERT(left != m_right);
         m_left = left;
     }
-    void NODELETE setRight(NodeFlowProjection right)
+    NODELETE void setRight(NodeFlowProjection right)
     {
         RELEASE_ASSERT(right != m_left);
         m_right = right;
     }
-    bool NODELETE addToOffset(int offset)
+    NODELETE bool addToOffset(int offset)
     {
         if (sumOverflows<int>(m_offset, offset))
             return false;
@@ -359,7 +361,7 @@ public:
     // produce two relationships as a result of the merge, the total number of relationships that
     // can be present at head of block is limited by O(graph.size^2).
     template<typename Functor>
-    void merge(const Relationship& other, const Functor& functor) const
+    void merge(const Relationship& other, NOESCAPE const Functor& functor) const
     {
         // Handle the super obvious case first.
         if (*this == other) {
@@ -440,7 +442,7 @@ public:
     // In some cases, it will do something conservative. It's always safe for this to return
     // *this, or to return other. It'll do that sometimes, mainly to accelerate convergence for
     // things that we don't think are important enough to slow down the analysis.
-    Relationship NODELETE filter(const Relationship& other) const
+    NODELETE Relationship filter(const Relationship& other) const
     {
         // We are only interested in merging relationships over the same nodes.
         ASSERT(sameNodesAs(other));
@@ -537,7 +539,7 @@ public:
     // return this or it may return something else, but whatever it returns, it will have the same nodes as
     // this. This is not automatically done by filter() because it currently only makes sense to call this
     // during a very particular part of setOneSide().
-    Relationship NODELETE filterConstant(const Relationship& other) const
+    NODELETE Relationship filterConstant(const Relationship& other) const
     {
         ASSERT(m_left == other.m_left);
         ASSERT(m_right->isInt32Constant());
@@ -581,7 +583,7 @@ public:
         return Relationship();
     }
     
-    int NODELETE minValueOfLeft() const
+    NODELETE int minValueOfLeft() const
     {
         if (m_left->isInt32Constant())
             return m_left->asInt32();
@@ -599,7 +601,7 @@ public:
         return clampedSum(minRightValue, m_offset);
     }
     
-    int NODELETE maxValueOfLeft() const
+    NODELETE int maxValueOfLeft() const
     {
         if (m_left->isInt32Constant())
             return m_left->asInt32();
@@ -652,7 +654,7 @@ public:
     }
     
 private:
-    Relationship NODELETE mergeImpl(const Relationship& other) const
+    NODELETE Relationship mergeImpl(const Relationship& other) const
     {
         ASSERT(sameNodesAs(other));
         ASSERT(m_kind != GreaterThan);
@@ -716,8 +718,9 @@ private:
                 int bestOffset = WTF::max(m_offset, other.m_offset);
                 
                 // We have something like @a < @b + 2. We can't represent this under the
-                // -1,0,1 rule.
-                if (isGeneralOffset(bestOffset))
+                // -1,0,1 rule. On the other hand, something like @a < @b - 2 implies
+                // @a < @b - 1, so we weaken it to that instead of giving up.
+                if (bestOffset <= 1)
                     return Relationship(m_left, m_right, LessThan, WTF::max(bestOffset, -1));
                 
                 return Relationship();
@@ -744,8 +747,9 @@ private:
 
             int bestOffset = WTF::max(m_offset, other.m_offset + 1);
             
-            // We have something like @a < @b + 2. We can't do it.
-            if (isGeneralOffset(bestOffset))
+            // We have something like @a < @b + 2. We can't do it. On the other hand, something
+            // like @a < @b - 2 implies @a < @b - 1, so we weaken it to that instead of giving up.
+            if (bestOffset <= 1)
                 return Relationship(m_left, m_right, LessThan, WTF::max(bestOffset, -1));
 
             return Relationship();
@@ -763,23 +767,24 @@ private:
         // inequality that involves a constant that is -1,0,1. Note that we will never have
         // lessThan and greaterThan because the constants are constrained to -1,0,1. The only
         // way for both of them to be valid is a<b+1 and a>b-1, but then we would have said
-        // a==b.
+        // a==b. Something like @a < @b - 2 implies @a < @b - 1, and something like @a > @b + 2
+        // implies @a > @b + 1, so we weaken them to those instead of giving up.
 
         Relationship lessThan;
         Relationship greaterThan;
         
         int lessThanEqOffset = WTF::max(m_offset, other.m_offset);
-        if (lessThanEqOffset >= -2 && lessThanEqOffset <= 0) {
+        if (lessThanEqOffset <= 0) {
             lessThan = Relationship(
-                m_left, other.m_right, LessThan, lessThanEqOffset + 1);
+                m_left, other.m_right, LessThan, WTF::max(lessThanEqOffset + 1, -1));
             
             ASSERT(isGeneralOffset(lessThan.offset()));
         }
         
         int greaterThanEqOffset = WTF::min(m_offset, other.m_offset);
-        if (greaterThanEqOffset >= 0 && greaterThanEqOffset <= 2) {
+        if (greaterThanEqOffset >= 0) {
             greaterThan = Relationship(
-                m_left, other.m_right, GreaterThan, greaterThanEqOffset - 1);
+                m_left, other.m_right, GreaterThan, WTF::min(greaterThanEqOffset - 1, 1));
             
             ASSERT(isGeneralOffset(greaterThan.offset()));
         }
@@ -795,7 +800,7 @@ private:
     }
 
     template<typename Functor>
-    void mergeConstantsImpl(const Relationship& other, const Functor& functor) const
+    void mergeConstantsImpl(const Relationship& other, NOESCAPE const Functor& functor) const
     {
         ASSERT(m_left == other.m_left);
 
@@ -1001,7 +1006,7 @@ private:
     int m_offset { 0 }; // This offset can be arbitrarily large.
 };
 
-typedef UncheckedKeyHashMap<NodeFlowProjection, Vector<Relationship>> RelationshipMap;
+typedef HashMap<NodeFlowProjection, Vector<Relationship>> RelationshipMap;
 
 class IntegerRangeOptimizationPhase : public Phase {
 public:
@@ -1018,7 +1023,7 @@ public:
         Relationship proof { };
     };
 
-    std::optional<std::tuple<RangeBound, RangeBound>> NODELETE rangeFor(Node* node)
+    NODELETE std::optional<std::tuple<RangeBound, RangeBound>> rangeFor(Node* node)
     {
         if (node->isInt32Constant()) {
             int32_t value = node->asInt32();
@@ -1075,8 +1080,21 @@ public:
     // otherwise it might break the inductive reasoning around phis/upsilons.
     // For example, if lhs > 0 => node(lhs) > 0, you can't add that relationship. Pruning
     // relationships involving lhs won't prune this new relationship.
-    bool NODELETE provablyGreaterThan(Node* lhs, Node* rhs, int32_t minOffset = 0)
+    NODELETE bool provablyGreaterThan(Node* lhs, Node* rhs, int32_t minOffset = 0)
     {
+        if (rhs->isInt32Constant()) {
+            if (auto range = rangeFor(lhs))
+                return static_cast<int64_t>(std::get<0>(*range).value) > static_cast<int64_t>(rhs->asInt32()) + minOffset;
+            return false;
+        }
+
+        if (lhs->isInt32Constant()) {
+            if (auto range = rangeFor(rhs)) {
+                if (static_cast<int64_t>(lhs->asInt32()) > static_cast<int64_t>(std::get<1>(*range).value) + minOffset)
+                    return true;
+            }
+        }
+
         auto iter = m_relationships.find(lhs);
         if (iter != m_relationships.end()) {
             for (Relationship relationship : iter->value) {
@@ -1089,12 +1107,12 @@ public:
         return false;
     }
 
-    bool NODELETE provablyGreaterThanOrEqual(Node* lhs, Node* rhs)
+    NODELETE bool provablyGreaterThanOrEqual(Node* lhs, Node* rhs)
     {
         return provablyGreaterThan(lhs, rhs, -1);
     }
 
-    bool NODELETE provablyNonNegative(Node* lhs)
+    NODELETE bool provablyNonNegative(Node* lhs)
     {
         return provablyGreaterThanOrEqual(lhs, m_zero);
     }
@@ -1181,7 +1199,8 @@ public:
         bool changed = true;
         while (changed) {
             ++m_iterations;
-            if (m_iterations >= giveUpThreshold) {
+
+            if (outOfWorkBudget() || m_iterations >= giveUpThreshold) {
                 // This case is not necessarily wrong but it can be a sign that this phase
                 // does not converge. The value giveUpThreshold was chosen emperically based on
                 // current tests and real world JS.
@@ -1194,6 +1213,9 @@ public:
 
             changed = false;
             for (unsigned postOrderIndex = postOrder.size(); postOrderIndex--;) {
+                if (outOfWorkBudget()) [[unlikely]]
+                    return false;
+
                 BasicBlock* block = postOrder[postOrderIndex];
                 DFG_ASSERT(
                     m_graph, nullptr,
@@ -1300,19 +1322,16 @@ public:
 
                     if (relationshipForTrue.size() || relationshipForFalse.size()) {
                         RelationshipMap forTrue = m_relationships;
-                        RelationshipMap forFalse = m_relationships;
-
                         for (auto relationship : relationshipForTrue) {
                             dataLogLnIf(DFGIntegerRangeOptimizationPhaseInternal::verbose, "Dealing with true: ", relationship);
                             setRelationship(forTrue, relationship);
                         }
+                        changed |= mergeTo(forTrue, branchData->taken.block);
                         for (auto relationship : relationshipForFalse) {
                             dataLogLnIf(DFGIntegerRangeOptimizationPhaseInternal::verbose, "Dealing with false: ", relationship);
-                            setRelationship(forFalse, relationship);
+                            setRelationship(m_relationships, relationship);
                         }
-
-                        changed |= mergeTo(forTrue, branchData->taken.block);
-                        changed |= mergeTo(forFalse, branchData->notTaken.block);
+                        changed |= mergeTo(m_relationships, branchData->notTaken.block);
                         alreadyMerged = true;
                     }
                 }
@@ -1516,30 +1535,50 @@ public:
                 }
 
                 case CheckInBounds: {
-                    auto iter = m_relationships.find(node->child1().node());
-                    if (iter == m_relationships.end())
-                        break;
-                    
+                    Node* index = node->child1().node();
+                    Node* length = node->child2().node();
                     bool nonNegative = false;
                     bool lessThanLength = false;
-                    for (Relationship relationship : iter->value) {
-                        if (relationship.minValueOfLeft() >= 0)
-                            nonNegative = true;
-                        
-                        if (relationship.right() == node->child2().node()) {
-                            if (relationship.kind() == Relationship::Equal
-                                && relationship.offset() < 0)
+                    RangeBound lengthMinBound { 0 };
+
+                    if (index->isInt32Constant()) {
+                        int32_t indexValue = index->asInt32();
+                        if (indexValue < 0)
+                            break;
+                        nonNegative = true;
+                        if (auto lengthRange = rangeFor(length)) {
+                            RangeBound candidateMin = std::get<0>(*lengthRange);
+                            if (indexValue < candidateMin.value) {
                                 lessThanLength = true;
-                            
-                            if (relationship.kind() == Relationship::LessThan
-                                && relationship.offset() <= 0)
-                                lessThanLength = true;
+                                lengthMinBound = candidateMin;
+                            }
+                        }
+                    }
+
+                    if (!nonNegative || !lessThanLength) {
+                        auto iter = m_relationships.find(index);
+                        if (iter != m_relationships.end()) {
+                            for (Relationship relationship : iter->value) {
+                                if (relationship.minValueOfLeft() >= 0)
+                                    nonNegative = true;
+
+                                if (relationship.right() == length) {
+                                    if (relationship.kind() == Relationship::Equal
+                                        && relationship.offset() < 0)
+                                        lessThanLength = true;
+
+                                    if (relationship.kind() == Relationship::LessThan
+                                        && relationship.offset() <= 0)
+                                        lessThanLength = true;
+                                }
+                            }
                         }
                     }
 
                     dataLogLnIf(DFGIntegerRangeOptimizationPhaseInternal::verbose, "CheckInBounds ", node, " has: ", nonNegative, " ", lessThanLength);
                     
                     if (nonNegative && lessThanLength) {
+                        pinRangeBounds(lengthMinBound);
                         executeNode(block->at(nodeIndex));
                         if (Options::validateBoundsCheckElimination()) [[unlikely]] {
                             if (node->op() == CheckInBounds)
@@ -1558,15 +1597,8 @@ public:
                     if (node->arrayMode().type() != Array::Undecided)
                         break;
 
-                    auto iter = m_relationships.find(m_graph.varArgChild(node, 1).node());
-                    if (iter == m_relationships.end())
-                        break;
-
-                    int minValue = std::numeric_limits<int>::min();
-                    for (Relationship relationship : iter->value)
-                        minValue = std::max(minValue, relationship.minValueOfLeft());
-
-                    if (minValue < 0)
+                    auto range = rangeFor(m_graph.varArgChild(node, 1).node());
+                    if (!range || std::get<0>(*range).value < 0)
                         break;
 
                     executeNode(block->at(nodeIndex));
@@ -1587,6 +1619,12 @@ public:
     }
 
 private:
+    bool outOfWorkBudget() const
+    {
+        unsigned budget = Options::maxIntegerRangeOptimizationWork();
+        return budget && m_work >= budget;
+    }
+
     void executeNode(Node* node)
     {
         switch (node->op()) {
@@ -1610,14 +1648,8 @@ private:
 
             // If ArithAbs does not care about overflow, it can return INT32_MIN if the input is INT32_MIN.
             // If minValue is not INT32_MIN, we can still say it is `x >= 0`.
-            int minValue = std::numeric_limits<int>::min();
-            auto iter = m_relationships.find(node->child1().node());
-            if (iter != m_relationships.end()) {
-                for (Relationship relationship : iter->value)
-                    minValue = std::max(minValue, relationship.minValueOfLeft());
-            }
-
-            if (minValue > std::numeric_limits<int>::min())
+            auto range = rangeFor(node->child1().node());
+            if (range && std::get<0>(*range).value > std::numeric_limits<int>::min())
                 setRelationship(Relationship(node, m_zero, Relationship::GreaterThan, -1));
             break;
         }
@@ -1648,7 +1680,7 @@ private:
             
             auto iter = m_relationships.find(node->child1().node());
             if (iter != m_relationships.end()) {
-                Vector<Relationship> toAdd;
+                Vector<Relationship, relationshipListInlineCapacity> toAdd;
                 for (Relationship relationship : iter->value) {
                     // We have:
                     //     add: ArithAdd(@x, C)
@@ -1859,7 +1891,7 @@ private:
         
         auto iter = m_relationships.find(oldNode);
         if (iter != m_relationships.end()) {
-            Vector<Relationship> toAdd;
+            Vector<Relationship, relationshipListInlineCapacity> toAdd;
             for (Relationship relationship : iter->value) {
                 Relationship newRelationship = relationship;
                 // Avoid creating any kind of self-relationship.
@@ -1881,6 +1913,14 @@ private:
     void setRelationship(
         RelationshipMap& relationshipMap, Relationship relationship, unsigned timeToLive = 1)
     {
+        if (!relationship)
+            return;
+
+        // Constant-constant facts (e.g., 3 >= 0 or 4 == 1 + 3) are already known from the
+        // values themselves; storing them only adds redundant entries to scan and merge.
+        if (relationship.left()->isInt32Constant() && relationship.right()->isInt32Constant())
+            return;
+
         setOneSide(relationshipMap, relationship, timeToLive);
         setOneSide(relationshipMap, relationship.flipped(), timeToLive);
     }
@@ -1890,6 +1930,8 @@ private:
     {
         if (!relationship)
             return;
+
+        ASSERT(!relationship.left()->isInt32Constant() || !relationship.right()->isInt32Constant());
         
         if (DFGIntegerRangeOptimizationPhaseInternal::verbose)
             dataLogLn("    Setting: ", relationship, " (ttl = ", timeToLive, ")");
@@ -1897,6 +1939,8 @@ private:
         auto result = relationshipMap.add(
             relationship.left(), Vector<Relationship>());
         Vector<Relationship>& relationships = result.iterator->value;
+
+        m_work += relationships.size();
 
         if (relationship.right()->isInt32Constant()) {
             // We want to do some work to refine relationships over constants. This is necessary because
@@ -1967,7 +2011,7 @@ private:
             }
         }
 
-        Vector<Relationship> toAdd;
+        Vector<Relationship, relationshipListInlineCapacity> toAdd;
         bool found = false;
         for (Relationship& otherRelationship : relationships) {
             if (otherRelationship.sameNodesAs(relationship)) {
@@ -1997,7 +2041,8 @@ private:
                 // Where: @a == relationship.left(), @b == relationship.right(),
                 // @a == otherRelationship.left(), @c == otherRelationship.right().
                 
-                if (otherRelationship.offset() != std::numeric_limits<int>::min()) {
+                if (otherRelationship.offset() != std::numeric_limits<int>::min()
+                    && (!relationship.right()->isInt32Constant() || !otherRelationship.right()->isInt32Constant())) {
                     Relationship newRelationship = relationship;
                     if (newRelationship.right() != otherRelationship.right()) {
                         newRelationship.setLeft(otherRelationship.right());
@@ -2008,11 +2053,15 @@ private:
             }
         }
 
-        if (timeToLive && relationship.kind() != Relationship::Equal) {
-            for (Relationship& possibleEquality : relationshipMap.get(relationship.right())) {
+        auto possibleEqualities = timeToLive && relationship.kind() != Relationship::Equal
+            ? relationshipMap.find(relationship.right())
+            : relationshipMap.end();
+        if (possibleEqualities != relationshipMap.end()) {
+            for (Relationship& possibleEquality : possibleEqualities->value) {
                 if (possibleEquality.kind() != Relationship::Equal
                     || possibleEquality.offset() == std::numeric_limits<int>::min()
-                    || possibleEquality.right() == relationship.left())
+                    || possibleEquality.right() == relationship.left()
+                    || (relationship.left()->isInt32Constant() && possibleEquality.right()->isInt32Constant()))
                     continue;
                 dataLogLnIf(DFGIntegerRangeOptimizationPhaseInternal::verbose, "      Considering (rhs): ", possibleEquality);
 
@@ -2032,7 +2081,8 @@ private:
             }
         }
 
-        if (!found)
+        unsigned maxRelationships = Options::maxIntegerRangeOptimizationRelationshipsPerNode();
+        if (!found && (!maxRelationships || relationships.size() < maxRelationships))
             relationships.append(relationship);
         
         for (Relationship anotherRelationship : toAdd) {
@@ -2073,7 +2123,7 @@ private:
                 }
                 
                 std::sort(values.begin(), values.end());
-                m_relationshipsAtHead[target].add(entry.key, values);
+                m_relationshipsAtHead[target].add(entry.key, WTF::move(values));
             }
             return true;
         }
@@ -2084,7 +2134,7 @@ private:
         // assigned would only happen if we have not processed the node's predecessor. We
         // shouldn't process blocks until we have processed the block's predecessor because we
         // are using reverse postorder.
-        Vector<NodeFlowProjection> toRemove;
+        Vector<NodeFlowProjection, relationshipListInlineCapacity> toRemove;
         bool changed = false;
         for (auto& entry : m_relationshipsAtHead[target]) {
             auto iter = relationshipMap.find(entry.key);
@@ -2094,13 +2144,16 @@ private:
                 continue;
             }
 
-            Vector<Relationship> constantRelationshipsAtHead;
-            for (Relationship& relationshipAtHead : entry.value) {
-                if (relationshipAtHead.right()->isInt32Constant())
-                    constantRelationshipsAtHead.append(relationshipAtHead);
+            Vector<Relationship, relationshipListInlineCapacity> constantRelationshipsAtHead;
+            if (!entry.key->isInt32Constant()) {
+                for (Relationship& relationshipAtHead : entry.value) {
+                    if (relationshipAtHead.right()->isInt32Constant())
+                        constantRelationshipsAtHead.append(relationshipAtHead);
+                }
             }
 
-            Vector<Relationship> mergedRelationships;
+            Vector<Relationship, relationshipListInlineCapacity> mergedRelationships;
+            m_work += static_cast<uint64_t>(entry.value.size()) * iter->value.size();
             for (Relationship targetRelationship : entry.value) {
                 for (Relationship sourceRelationship : iter->value) {
                     dataLogLnIf(DFGIntegerRangeOptimizationPhaseInternal::verbose, "  Merging ", targetRelationship, " and ", sourceRelationship, ":");
@@ -2109,7 +2162,7 @@ private:
                         [&] (Relationship newRelationship) {
                             dataLogLnIf(DFGIntegerRangeOptimizationPhaseInternal::verbose, "    Got ", newRelationship);
 
-                            if (newRelationship.right()->isInt32Constant()) {
+                            if (!constantRelationshipsAtHead.isEmpty() && newRelationship.right()->isInt32Constant()) {
                                 // We can produce a relationship with a constant equivalent to
                                 // an existing relationship yet of a different form. For example:
                                 //
@@ -2199,6 +2252,8 @@ private:
     InsertionSet m_insertionSet;
 
     unsigned m_iterations { 0 };
+
+    uint64_t m_work { 0 };
 };
     
 } // anonymous namespace
@@ -2208,6 +2263,6 @@ bool performIntegerRangeOptimization(Graph& graph)
     return runPhase<IntegerRangeOptimizationPhase>(graph);
 }
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 #endif // ENABLE(DFG_JIT)

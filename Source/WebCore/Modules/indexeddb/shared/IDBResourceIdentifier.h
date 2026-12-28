@@ -50,8 +50,8 @@ using IDBResourceObjectIdentifier = AtomicObjectIdentifier<IDBResourceObjectIden
 
 class IDBResourceIdentifier {
 public:
-    explicit IDBResourceIdentifier(const IDBClient::IDBConnectionProxy&);
-    IDBResourceIdentifier(const IDBClient::IDBConnectionProxy&, const IDBRequest&);
+    NODELETE explicit IDBResourceIdentifier(const IDBClient::IDBConnectionProxy&);
+    NODELETE IDBResourceIdentifier(const IDBClient::IDBConnectionProxy&, const IDBRequest&);
     explicit IDBResourceIdentifier(const IDBServer::IDBConnectionToClient&);
 
     bool isEmpty() const
@@ -63,17 +63,15 @@ public:
     
     std::optional<IDBConnectionIdentifier> connectionIdentifier() const { return m_idbConnectionIdentifier; }
 
-    WEBCORE_EXPORT IDBResourceIdentifier NODELETE isolatedCopy() const;
-
     WEBCORE_EXPORT String loggingString() const;
 
-    WEBCORE_EXPORT IDBResourceIdentifier();
+    NODELETE WEBCORE_EXPORT IDBResourceIdentifier();
 private:
     friend struct IPC::ArgumentCoder<IDBResourceIdentifier>;
     friend struct IDBResourceIdentifierHashTraits;
     friend void add(Hasher&, const IDBResourceIdentifier&);
 
-    WEBCORE_EXPORT IDBResourceIdentifier(std::optional<IDBConnectionIdentifier>, std::optional<IDBResourceObjectIdentifier>);
+    NODELETE WEBCORE_EXPORT IDBResourceIdentifier(std::optional<IDBConnectionIdentifier>, std::optional<IDBResourceObjectIdentifier>);
 
     Markable<IDBConnectionIdentifier> m_idbConnectionIdentifier;
     Markable<IDBResourceObjectIdentifier> m_resourceNumber;
@@ -116,9 +114,6 @@ namespace WTF {
 
 template<> struct HashTraits<WebCore::IDBResourceIdentifier> : WebCore::IDBResourceIdentifierHashTraits { };
 
-inline WebCore::IDBConnectionIdentifier crossThreadCopy(WebCore::IDBConnectionIdentifier identifier)
-{
-    return identifier;
-}
+template<> inline constexpr bool isCrossThreadShareable<WebCore::IDBResourceIdentifier> = true;
 
 } // namespace WTF

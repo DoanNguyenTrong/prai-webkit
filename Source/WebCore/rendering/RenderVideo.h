@@ -37,15 +37,24 @@ class RenderVideo final : public RenderMedia {
     WTF_MAKE_TZONE_ALLOCATED(RenderVideo);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(RenderVideo);
 public:
-    RenderVideo(HTMLVideoElement&, Style::ComputedStyle&&);
+    RenderVideo(HTMLVideoElement&, UniqueRef<Style::ComputedStyle>&&);
     virtual ~RenderVideo();
 
-    WEBCORE_EXPORT HTMLVideoElement& NODELETE videoElement() const;
+    NODELETE WEBCORE_EXPORT HTMLVideoElement& videoElement() const;
 
     IntRect videoBox() const;
-    WEBCORE_EXPORT IntRect videoBoxInRootView() const;
+    WEBCORE_EXPORT IntRect videoBoxInMainFrameView() const;
+    LayoutRect croppedVideoBoxForCompositing() const;
+    LayoutRect inlineVideoBox() const;
 
-    static IntSize NODELETE defaultSize();
+    // True once a fullscreen-to-Picture-in-Picture transition has settled, at which point
+    // object-view-box cropping is bypassed in favor of showing the full natural video (see
+    // videoBox()). Shared by RenderLayerBacking::updateContentsRects() so the compositing
+    // contents/clip rects agree with videoBox()/croppedVideoBoxForCompositing() on when the
+    // bypass is active.
+    bool isBypassingObjectViewBoxForPictureInPicture() const;
+
+    NODELETE static IntSize defaultSize();
 
     bool supportsAcceleratedRendering() const;
     void acceleratedRenderingStateChanged();
@@ -55,7 +64,9 @@ public:
     bool shouldDisplayVideo() const;
     bool failedToLoadPosterImage() const;
 
-    void updateFromElement() final;
+    // Synchronous, since the element tells the player about the new video box right after.
+    void videoElementChanged();
+
     bool hasVideoMetadata() const;
     bool hasPosterFrameSize() const;
     bool hasDefaultObjectSize() const;
@@ -64,21 +75,26 @@ private:
     void willBeDestroyed() override;
     void mediaElement() const = delete;
 
-    void intrinsicSizeChanged() final;
-    LayoutSize calculateIntrinsicSizeInternal();
-    LayoutSize calculateIntrinsicSize();
-    bool updateIntrinsicSize();
+    NaturalDimensions zoomedNaturalDimensions() const final;
+    bool shouldBeSizedByNaturalDimensions() const final;
 
-    void imageChanged(WrappedImagePtr, const IntRect*) final;
+    void naturalSizeChanged() final;
+    LayoutSize calculateNaturalSizeInternal();
+    LayoutSize calculateNaturalSize();
+    bool updateNaturalSize();
+
+    std::optional<LayoutRect> objectFitContentsRectForFullscreenCompositing(const LayoutRect&) const;
+    LayoutSize posterAwareNaturalSize() const;
+
+    void imageChanged(const Style::Image&, const IntRect*) override final;
 
     ASCIILiteral renderName() const final { return "RenderVideo"_s; }
 
     bool requiresLayer() const final { return true; }
 
-    void paintReplaced(PaintInfo&, const LayoutPoint&) final;
+    void paintReplaced(PaintInfo&, const LayoutPoint&) const final;
 
     void layout() final;
-    void styleDidChange(Style::Difference, const Style::ComputedStyle* oldStyle) final;
 
     void visibleInViewportStateChanged() final;
 
@@ -89,6 +105,9 @@ private:
 
     bool foregroundIsKnownToBeOpaqueInRect(const LayoutRect& localRect, unsigned maxDepthToTest) const final;
     void invalidateLineLayout();
+
+    RefPtr<ShareableBitmap> createShareableBitmap(const CreateShareableBitmapFromImageOptions& = { }) const final;
+    Ref<NativePromise<Ref<ShareableBitmap>, void>> createShareableBitmapAsync(const CreateShareableBitmapFromImageOptions& = { }) const final;
 
     LayoutSize m_cachedImageSize;
 };

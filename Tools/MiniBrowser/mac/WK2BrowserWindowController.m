@@ -30,13 +30,17 @@
 #if __MAC_OS_X_VERSION_MIN_REQUIRED >= 270000
 #import <AppKit/NSRefreshController.h>
 #endif
+#import <Metal/Metal.h>
 #import <PDFKit/PDFDocument.h>
 #import <QuartzCore/CATextLayer.h>
 #import <SecurityInterface/SFCertificateTrustPanel.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <WebKit/WKDownload.h>
+#import <WebKit/WKDownloadDelegate.h>
 #import <WebKit/WKFrameInfo.h>
 #import <WebKit/WKNavigationActionPrivate.h>
 #import <WebKit/WKNavigationDelegate.h>
+#import <WebKit/WKNavigationDelegatePrivate.h>
 #import <WebKit/WKOpenPanelParametersPrivate.h>
 #import <WebKit/WKPreferencesPrivate.h>
 #import <WebKit/WKUIDelegate.h>
@@ -53,11 +57,13 @@
 #import <WebKit/_WKFindOptions.h>
 #import <WebKit/_WKIconLoadingDelegate.h>
 #import <WebKit/_WKInspector.h>
+#import <WebKit/_WKInspectorDelegate.h>
 #import <WebKit/_WKLinkIconParameters.h>
 #import <WebKit/_WKUserInitiatedAction.h>
 #import <objc/runtime.h>
 
 static void* keyValueObservingContext = &keyValueObservingContext;
+static void* tabSelectionObservingContext = &tabSelectionObservingContext;
 static const int testHeaderBannerHeight = 42;
 static const int testFooterBannerHeight = 58;
 
@@ -98,11 +104,41 @@ static const int testFooterBannerHeight = 58;
 
 @end
 
-@interface WK2BrowserWindowController () <NSTextFinderBarContainer, _WKFindDelegate, NSSearchFieldDelegate, WKNavigationDelegate, WKUIDelegate, WKUIDelegatePrivate, _WKIconLoadingDelegate>
+// A JavaScript dialog, shown as a sheet. WebDriver answers it through the same sheet.
+@interface JavaScriptDialog : NSObject
+- (instancetype)initWithType:(_WKAutomationSessionJavaScriptDialogType)type message:(NSString *)message defaultText:(NSString *)defaultText completionHandler:(void (^)(BOOL accepted, NSString *text))completionHandler;
+@property (readonly) _WKAutomationSessionJavaScriptDialogType type;
+@property (readonly) NSString *message;
+@property (readonly) NSString *defaultText;
+@property (readonly) NSAlert *alert;
+// The text field of a prompt.
+@property (strong) NSTextField *input;
+// Nil once the dialog is complete.
+@property (copy) void (^completionHandler)(BOOL accepted, NSString *text);
+@end
+
+@implementation JavaScriptDialog
+
+- (instancetype)initWithType:(_WKAutomationSessionJavaScriptDialogType)type message:(NSString *)message defaultText:(NSString *)defaultText completionHandler:(void (^)(BOOL accepted, NSString *text))completionHandler
+{
+    if (!(self = [super init]))
+        return nil;
+    _type = type;
+    _message = [message copy];
+    _defaultText = [defaultText copy];
+    _alert = [[NSAlert alloc] init];
+    _completionHandler = [completionHandler copy];
+    return self;
+}
+
+@end
+
+@interface WK2BrowserWindowController () <NSTextFinderBarContainer, _WKFindDelegate, NSSearchFieldDelegate, WKDownloadDelegate, WKNavigationDelegate, WKNavigationDelegatePrivate, WKUIDelegate, WKUIDelegatePrivate, _WKIconLoadingDelegate, _WKInspectorDelegate>
 @end
 
 @implementation WK2BrowserWindowController {
     WKWebViewConfiguration *_configuration;
+    WKWindowFeatures *_windowFeatures;
     WKWebView *_webView;
     BOOL _zoomTextOnly;
     BOOL _isPrivateBrowsingWindow;
@@ -123,6 +159,17 @@ static const int testFooterBannerHeight = 58;
 
     CATextLayer *_pointerLockBanner;
 
+    // WebKit runs one JavaScript dialog per page at a time.
+    JavaScriptDialog *_currentJavaScriptDialog;
+
+    _WKSessionState *_sessionStateToRestoreWhenInspectorLoads;
+
+    // The window whose page opened this one with an opener, i.e. this page has JavaScript access back to it.
+    __weak WK2BrowserWindowController *_openerController;
+
+    NSWindowTabGroup *_observedTabGroup;
+    BOOL _webViewHadFocusWhenHidden;
+
 #if __MAC_OS_X_VERSION_MIN_REQUIRED >= 270000
     NSRefreshController *_refreshController;
 #endif
@@ -137,6 +184,12 @@ static const int testFooterBannerHeight = 58;
     _webView.allowsMagnification = YES;
     _webView.allowsBackForwardNavigationGestures = YES;
     _webView._editable = self.isEditable;
+    // Under automation, a page counts as hidden when its window is minimized or closed, or its tab isn't selected (see
+    // -hideWebViewWhenTabIsInBackground), but not when other windows cover it. Several MiniBrowsers can run tests side
+    // by side, and a test bot's screen has room for few of their windows, so they cover each other. A hidden page would
+    // stop updating its rendering and throttle its timers.
+    if (_configuration._controlledByAutomation)
+        _webView._windowOcclusionDetectionEnabled = NO;
 
     [_webView setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
     [containerView addSubview:_webView];
@@ -151,6 +204,7 @@ static const int testFooterBannerHeight = 58;
 
     _webView.navigationDelegate = self;
     _webView.UIDelegate = self;
+    _webView._inspector.delegate = self;
 
     SettingsController *settingsController = [[NSApplication sharedApplication] browserAppDelegate].settingsController;
     // This setting installs the new WK2 Icon Loading Delegate and tests that mechanism by
@@ -198,11 +252,22 @@ static const int testFooterBannerHeight = 58;
 
 - (instancetype)initWithConfiguration:(WKWebViewConfiguration *)configuration
 {
+    return [self initWithConfiguration:configuration windowFeatures:nil];
+}
+
+- (instancetype)initWithConfiguration:(WKWebViewConfiguration *)configuration windowFeatures:(WKWindowFeatures *)windowFeatures
+{
     if (!(self = [super initWithWindowNibName:@"BrowserWindow"]))
         return nil;
 
     _configuration = [configuration copy];
+    _windowFeatures = windowFeatures;
     _isPrivateBrowsingWindow = !_configuration.websiteDataStore.isPersistent;
+
+    // AppKit cascades a window after -windowDidLoad, which would offset each additional automation window
+    // from the fixed frame that -applyAutomationWindowFrame sets.
+    if (_configuration._controlledByAutomation)
+        self.shouldCascadeWindows = NO;
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(userAgentDidChange:) name:kUserAgentChangedNotificationName object:nil];
     return self;
@@ -210,12 +275,14 @@ static const int testFooterBannerHeight = 58;
 
 - (void)dealloc
 {
+    [self _completeAllJavaScriptDialogs];
+
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     if (_findBarClickMonitor)
         [NSEvent removeMonitor:_findBarClickMonitor];
-    _webView._findDelegate = nil;
     _textFinder.client = nil;
     _textFinder.findBarContainer = nil;
+    [self _stopObservingTabGroup];
     [_webView removeObserver:self forKeyPath:@"title"];
     [_webView removeObserver:self forKeyPath:@"URL"];
     [_webView removeObserver:self forKeyPath:@"hasOnlySecureContent"];
@@ -225,6 +292,67 @@ static const int testFooterBannerHeight = 58;
     [progressIndicator unbind:NSValueBinding];
 }
 
+static NSRect frameForWindowFeatures(WKWindowFeatures *features, NSWindow *window)
+{
+    NSRect contentRect = [window contentRectForFrameRect:window.frame];
+
+    // The web view insets its viewport underneath the titlebar and toolbar, so that inset has to be
+    // added back on to give the page the size it asked for.
+    CGFloat viewportInset = NSHeight(window.contentView.frame) - NSHeight(window.contentLayoutRect);
+
+    if (features.width.doubleValue > 0)
+        contentRect.size.width = features.width.doubleValue;
+    if (features.height.doubleValue > 0)
+        contentRect.size.height = features.height.doubleValue + viewportInset;
+
+    NSRect frameRect = [window frameRectForContentRect:contentRect];
+
+    if (features.x)
+        frameRect.origin.x = features.x.doubleValue;
+
+    if (features.y)
+        frameRect.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - features.y.doubleValue - NSHeight(frameRect);
+    else
+        frameRect.origin.y = NSMaxY(window.frame) - NSHeight(frameRect);
+
+    return [window constrainFrameRect:frameRect toScreen:nil];
+}
+
+- (void)applyWindowFeatures
+{
+    if (!_windowFeatures.x && !_windowFeatures.y && !_windowFeatures.width && !_windowFeatures.height)
+        return;
+
+    NSWindow *window = self.window;
+
+    // For windows that are opened with specific geometry, ignore AppKit's frame autosaving (and don't contribute to it).
+    self.windowFrameAutosaveName = @"";
+    window.tabbingMode = NSWindowTabbingModeDisallowed;
+
+    [window layoutIfNeeded];
+    [window setFrame:frameForWindowFeatures(_windowFeatures, window) display:NO];
+}
+
+// WPT's WebDriver tests set this window rect before each test (webdriver/tests/support/defaults.py).
+// Starting with it makes those requests no-ops, so that tests don't wait for a resize and relayout.
+// In WebDriver's coordinates: the top left corner, relative to the top left of the main screen.
+static const NSRect automationWindowRect = { { 200, 100 }, { 800, 600 } };
+
+- (void)applyAutomationWindowFrame
+{
+    NSWindow *window = self.window;
+
+    // Ignore the frame saved by interactive use, so that test results don't depend on how
+    // MiniBrowser windows were last sized by hand, and don't save automation frames over it.
+    self.windowFrameAutosaveName = @"";
+    [window setFrameAutosaveName:@""];
+    window.restorable = NO;
+
+    NSRect frame = automationWindowRect;
+    frame.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - NSMinY(automationWindowRect) - NSHeight(automationWindowRect);
+    [window setFrame:[window constrainFrameRect:frame toScreen:window.screen] display:NO];
+}
+
 - (void)windowDidLoad
 {
     [super windowDidLoad];
@@ -232,6 +360,11 @@ static const int testFooterBannerHeight = 58;
     // Private windows get separate identifier so they can't merge with regular windows
     if (_isPrivateBrowsingWindow)
         self.window.tabbingIdentifier = @"MiniBrowserPrivateWindow";
+
+    if (_configuration._controlledByAutomation)
+        [self applyAutomationWindowFrame];
+
+    [self applyWindowFeatures];
 }
 
 - (void)userAgentDidChange:(NSNotification *)notification
@@ -245,6 +378,12 @@ static const int testFooterBannerHeight = 58;
 {
     [urlText setStringValue:[self addProtocolIfNecessary:urlText.stringValue]];
     NSURL *url = [NSURL _webkit_URLWithUserTypedString:urlText.stringValue];
+
+    // WebKit puts a page that the app navigates to another site in a new browsing context group, which cuts its
+    // opener. Comparing hosts is close enough to comparing sites here.
+    if (![url.host isEqualToString:_webView.URL.host])
+        _openerController = nil;
+
     [_webView loadURL:url];
 }
 
@@ -280,7 +419,7 @@ static const int testFooterBannerHeight = 58;
 
 - (void)_webView:(WKWebView *)webView requestNotificationPermissionForSecurityOrigin:(WKSecurityOrigin *)securityOrigin decisionHandler:(void (^)(BOOL))decisionHandler
 {
-    NSDictionary *permissions = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"NotificationPermissions"];
+    NSDictionary *permissions = [MiniBrowserUserDefaults() dictionaryForKey:@"NotificationPermissions"];
     NSString *originString = [NSString stringWithFormat:@"%@://%@", securityOrigin.protocol, securityOrigin.host];
     id value = [permissions valueForKey:originString];
     if (value) {
@@ -297,13 +436,30 @@ static const int testFooterBannerHeight = 58;
     [alert beginSheetModalForWindow:self.window completionHandler:^void (NSModalResponse response) {
         BOOL granted = response == NSAlertSecondButtonReturn;
 
-        NSMutableDictionary *permissions = [[[NSUserDefaults standardUserDefaults] dictionaryForKey:@"NotificationPermissions"] mutableCopy];
+        NSMutableDictionary *permissions = [[MiniBrowserUserDefaults() dictionaryForKey:@"NotificationPermissions"] mutableCopy];
         if (!permissions)
             permissions = [NSMutableDictionary dictionaryWithCapacity:1];
         [permissions setValue:@(granted) forKey:originString];
-        [[NSUserDefaults standardUserDefaults] setObject:permissions forKey:@"NotificationPermissions"];
+        [MiniBrowserUserDefaults() setObject:permissions forKey:@"NotificationPermissions"];
 
         decisionHandler(granted);
+    }];
+}
+
+- (void)_webView:(WKWebView *)webView requestLocalNetworkAccessPermissionForSecurityOrigin:(WKSecurityOrigin *)securityOrigin topLevelOrigin:(WKSecurityOrigin *)topLevelOrigin isLoopback:(BOOL)isLoopback decisionHandler:(void (^)(WKPermissionDecision))decisionHandler
+{
+    NSString *originString = [NSString stringWithFormat:@"%@://%@", topLevelOrigin.protocol, topLevelOrigin.host];
+    NSString *frameString = [securityOrigin.host isEqualToString:topLevelOrigin.host] ? @"" : [NSString stringWithFormat:@" (requested by %@://%@)", securityOrigin.protocol, securityOrigin.host];
+    NSString *target = isLoopback ? @"this device (loopback)" : @"devices on your local network";
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    [alert setMessageText:[NSString stringWithFormat:@"Allow %@ to connect to %@?%@", originString, target, frameString]];
+    [alert setInformativeText:@"Allowing this grants access to every address in that space, not just one device or port."];
+    [alert addButtonWithTitle:@"Deny"];
+    [alert addButtonWithTitle:@"Allow"];
+
+    [alert beginSheetModalForWindow:self.window completionHandler:^void (NSModalResponse response) {
+        decisionHandler(response == NSAlertSecondButtonReturn ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
     }];
 }
 
@@ -556,6 +712,8 @@ static BOOL areEssentiallyEqual(double a, double b)
 
 - (void)windowWillClose:(NSNotification *)notification
 {
+    [self _stopObservingTabGroup];
+    [self _completeAllJavaScriptDialogs];
     [[[NSApplication sharedApplication] browserAppDelegate] browserWindowWillClose:self.window];
 }
 
@@ -620,6 +778,10 @@ static BOOL areEssentiallyEqual(double a, double b)
     preferences._colorFilterEnabled = settings.appleColorFilterEnabled;
     preferences.siteSpecificQuirksModeEnabled = settings.siteSpecificQuirksModeEnabled;
     preferences._punchOutWhiteBackgroundsInDarkMode = settings.punchOutWhiteBackgroundsInDarkMode;
+    if ([preferences respondsToSelector:@selector(_setAXCustomColorModeEnabled:)])
+        preferences._axCustomColorModeEnabled = settings.axCustomColorModeEnabled;
+    if ([preferences respondsToSelector:@selector(_setShowAXCustomColorModeControls:)])
+        preferences._showAXCustomColorModeControls = settings.showAXCustomColorModeControls;
     preferences._mockCaptureDevicesEnabled = settings.useMockCaptureDevices;
     preferences.tabFocusesLinks = settings.tabFocusesLinksEnabled;
 
@@ -661,6 +823,8 @@ static BOOL areEssentiallyEqual(double a, double b)
         visibleOverlayRegions |= _WKInteractionRegion;
     if (settings.enhancedSecurityOverlayVisible)
         visibleOverlayRegions |= _WKEnhancedSecurityRegion;
+    if (settings.touchActionRegionOverlayVisible)
+        visibleOverlayRegions |= _WKTouchActionRegion;
 
     preferences._visibleDebugOverlayRegions = visibleOverlayRegions;
 
@@ -733,14 +897,47 @@ static BOOL areEssentiallyEqual(double a, double b)
     if (_webView._editable)
         [subtitle appendString:@" ✏️"];
 
-    if (_webView.configuration.preferences._siteIsolationEnabled)
+    if (_webView.configuration.siteIsolationEnabled)
         [subtitle appendString:@" (Site Isolated)"];
 
     self.window.subtitle = subtitle;
 }
 
+- (void)hideWebViewWhenTabIsInBackground
+{
+    // AppKit hides a tab that isn't selected only from the window server, so its window still counts as visible, and so
+    // would its page without occlusion detection. Safari's tabs in the background aren't in a window at all.
+    [self _stopObservingTabGroup];
+    _observedTabGroup = self.window.tabGroup;
+    [_observedTabGroup addObserver:self forKeyPath:@"selectedWindow" options:NSKeyValueObservingOptionInitial context:tabSelectionObservingContext];
+}
+
+- (void)_stopObservingTabGroup
+{
+    [_observedTabGroup removeObserver:self forKeyPath:@"selectedWindow" context:tabSelectionObservingContext];
+    _observedTabGroup = nil;
+}
+
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context
 {
+    if (context == tabSelectionObservingContext) {
+        NSWindow *selectedWindow = _observedTabGroup.selectedWindow;
+        BOOL hidden = selectedWindow && selectedWindow != self.window;
+        if (hidden == _webView.hidden)
+            return;
+        // AppKit moves focus out of a view that it hides, to the next view that takes it, and doesn't move it back.
+        if (hidden) {
+            NSResponder *firstResponder = self.window.firstResponder;
+            _webViewHadFocusWhenHidden = [firstResponder isKindOfClass:NSView.class] && [(NSView *)firstResponder isDescendantOf:_webView];
+            _webView.hidden = YES;
+        } else {
+            _webView.hidden = NO;
+            if (_webViewHadFocusWhenHidden)
+                [self.window makeFirstResponder:_webView];
+        }
+        return;
+    }
+
     if (context != keyValueObservingContext || object != _webView)
         return;
 
@@ -756,60 +953,144 @@ static BOOL areEssentiallyEqual(double a, double b)
 
 - (nullable WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(WKWindowFeatures *)windowFeatures
 {
-    WK2BrowserWindowController *controller = [[WK2BrowserWindowController alloc] initWithConfiguration:configuration];
+    WK2BrowserWindowController *controller = [[WK2BrowserWindowController alloc] initWithConfiguration:configuration windowFeatures:windowFeatures];
+    if (navigationAction._hasOpener)
+        controller->_openerController = self;
     [controller.window makeKeyAndOrderFront:self];
-    
+    if (_configuration._controlledByAutomation)
+        [controller hideWebViewWhenTabIsInBackground];
+
     [[[NSApplication sharedApplication] browserAppDelegate] didCreateBrowserWindowController:controller];
 
     return controller->_webView;
 }
 
+- (void)webViewDidClose:(WKWebView *)webView
+{
+    // WebKit asks to close the web view, for example for window.close() or WebDriver's Close Window.
+    // Unlike Cmd-W, this doesn't ask windowShouldClose:, because closing has already been decided:
+    // window.close() runs beforeunload handlers first, and WebDriver's Close Window doesn't run them
+    // at all.
+    [self.window close];
+
+    // Close the web view now, too, rather than when it's deallocated, which can be much later, for
+    // example after the animation that closes a tab. WebDriver replies to Close Window after this
+    // returns, and by then, the web view must be gone from its list of windows.
+    [webView _close];
+}
+
+- (_WKAutomationSessionJavaScriptDialogType)automationDialogType
+{
+    return _currentJavaScriptDialog ? _currentJavaScriptDialog.type : _WKAutomationSessionJavaScriptDialogTypeNone;
+}
+
+- (NSString *)automationDialogMessage
+{
+    return _currentJavaScriptDialog.message;
+}
+
+- (NSString *)automationDialogDefaultText
+{
+    return _currentJavaScriptDialog.defaultText;
+}
+
+- (NSString *)automationDialogUserInput
+{
+    return _currentJavaScriptDialog.input.stringValue;
+}
+
+- (void)setAutomationDialogUserInput:(NSString *)userInput
+{
+    _currentJavaScriptDialog.input.stringValue = userInput ?: @"";
+}
+
+- (void)completeAutomationDialogAccepting:(BOOL)accepted
+{
+    JavaScriptDialog *dialog = _currentJavaScriptDialog;
+    if (!dialog)
+        return;
+
+    // End the sheet as its buttons do, so that WebDriver and the user go through the same code. An alert only has OK.
+    BOOL pressesFirstButton = accepted || dialog.type == _WKAutomationSessionJavaScriptDialogTypeAlert;
+    [self.window endSheet:dialog.alert.window returnCode:pressesFirstButton ? NSAlertFirstButtonReturn : NSAlertSecondButtonReturn];
+    // In case the sheet wasn't showing.
+    [self _completeJavaScriptDialog:dialog accepted:accepted];
+}
+
+- (void)_completeJavaScriptDialog:(JavaScriptDialog *)dialog accepted:(BOOL)accepted
+{
+    void (^completionHandler)(BOOL accepted, NSString *text) = dialog.completionHandler;
+    if (!completionHandler)
+        return;
+
+    dialog.completionHandler = nil;
+    [dialog.input validateEditing];
+    // WebKit can show the next dialog before the completion handler returns.
+    _currentJavaScriptDialog = nil;
+    completionHandler(accepted, dialog.input.stringValue);
+}
+
+- (void)_completeAllJavaScriptDialogs
+{
+    // WebKit requires every dialog to be completed, including the ones it had queued.
+    while (_currentJavaScriptDialog)
+        [self _completeJavaScriptDialog:_currentJavaScriptDialog accepted:NO];
+}
+
+- (void)_showJavaScriptDialog:(JavaScriptDialog *)dialog
+{
+    // WebAutomationSession checks for a dialog on the next run loop iteration, so it has to be recorded now.
+    _currentJavaScriptDialog = dialog;
+
+    __weak WK2BrowserWindowController *weakSelf = self;
+    [dialog.alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        [weakSelf _completeJavaScriptDialog:dialog accepted:response == NSAlertFirstButtonReturn];
+    }];
+}
+
 - (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler
 {
-    NSAlert* alert = [[NSAlert alloc] init];
-
-    [alert setMessageText:[NSString stringWithFormat:@"JavaScript alert dialog from %@.", [frame.request.URL absoluteString]]];
-    [alert setInformativeText:message];
-    [alert addButtonWithTitle:@"OK"];
-
-    [alert beginSheetModalForWindow:self.window completionHandler:^void (NSModalResponse response) {
+    JavaScriptDialog *dialog = [[JavaScriptDialog alloc] initWithType:_WKAutomationSessionJavaScriptDialogTypeAlert message:message defaultText:nil completionHandler:^(BOOL accepted, NSString *text) {
         completionHandler();
     }];
+
+    [dialog.alert setMessageText:[NSString stringWithFormat:@"JavaScript alert dialog from %@.", [frame.request.URL absoluteString]]];
+    [dialog.alert setInformativeText:message];
+    [dialog.alert addButtonWithTitle:@"OK"];
+
+    [self _showJavaScriptDialog:dialog];
 }
 
 - (void)webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL result))completionHandler
 {
-    NSAlert* alert = [[NSAlert alloc] init];
-
-    [alert setMessageText:[NSString stringWithFormat:@"JavaScript confirm dialog from %@.", [frame.request.URL  absoluteString]]];
-    [alert setInformativeText:message];
-    
-    [alert addButtonWithTitle:@"OK"];
-    [alert addButtonWithTitle:@"Cancel"];
-
-    [alert beginSheetModalForWindow:self.window completionHandler:^void (NSModalResponse response) {
-        completionHandler(response == NSAlertFirstButtonReturn);
+    JavaScriptDialog *dialog = [[JavaScriptDialog alloc] initWithType:_WKAutomationSessionJavaScriptDialogTypeConfirm message:message defaultText:nil completionHandler:^(BOOL accepted, NSString *text) {
+        completionHandler(accepted);
     }];
+
+    [dialog.alert setMessageText:[NSString stringWithFormat:@"JavaScript confirm dialog from %@.", [frame.request.URL  absoluteString]]];
+    [dialog.alert setInformativeText:message];
+    [dialog.alert addButtonWithTitle:@"OK"];
+    [dialog.alert addButtonWithTitle:@"Cancel"];
+
+    [self _showJavaScriptDialog:dialog];
 }
 
 - (void)webView:(WKWebView *)webView runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt defaultText:(NSString *)defaultText initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSString *result))completionHandler
 {
-    NSAlert* alert = [[NSAlert alloc] init];
-
-    [alert setMessageText:[NSString stringWithFormat:@"JavaScript prompt dialog from %@.", [frame.request.URL absoluteString]]];
-    [alert setInformativeText:prompt];
-    
-    [alert addButtonWithTitle:@"OK"];
-    [alert addButtonWithTitle:@"Cancel"];
-    
-    NSTextField* input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 200, 24)];
-    [input setStringValue:defaultText];
-    [alert setAccessoryView:input];
-    
-    [alert beginSheetModalForWindow:self.window completionHandler:^void (NSModalResponse response) {
-        [input validateEditing];
-        completionHandler(response == NSAlertFirstButtonReturn ? [input stringValue] : nil);
+    JavaScriptDialog *dialog = [[JavaScriptDialog alloc] initWithType:_WKAutomationSessionJavaScriptDialogTypePrompt message:prompt defaultText:defaultText completionHandler:^(BOOL accepted, NSString *text) {
+        completionHandler(accepted ? text : nil);
     }];
+
+    [dialog.alert setMessageText:[NSString stringWithFormat:@"JavaScript prompt dialog from %@.", [frame.request.URL absoluteString]]];
+    [dialog.alert setInformativeText:prompt];
+    [dialog.alert addButtonWithTitle:@"OK"];
+    [dialog.alert addButtonWithTitle:@"Cancel"];
+
+    dialog.input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 200, 24)];
+    [dialog.input setStringValue:defaultText];
+    [dialog.alert setAccessoryView:dialog.input];
+
+    [self _showJavaScriptDialog:dialog];
 }
 
 - (void)webView:(WKWebView *)webView runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> * URLs))completionHandler
@@ -848,6 +1129,27 @@ static BOOL areEssentiallyEqual(double a, double b)
 - (WKDragDestinationAction)_webView:(WKWebView *)webView dragDestinationActionMaskForDraggingInfo:(id)draggingInfo
 {
     return WKDragDestinationActionAny;
+}
+
+- (void)_webView:(WKWebView *)webView setWindowFrame:(CGRect)frame
+{
+    if (!webView.configuration._isControlledByAutomation)
+        return;
+
+    NSRect screensFrame = NSZeroRect;
+    for (NSScreen *screen in NSScreen.screens)
+        screensFrame = NSUnionRect(screensFrame, screen.frame);
+
+    // AppKit only enforces minSize for user resizes. WebDriver accepts frames far larger than any screen, so keep the
+    // frame no larger than the screens' bounding box, and touching or overlapping it.
+    NSSize minSize = self.window.minSize;
+    NSRect newFrame = frame;
+    newFrame.size.width = MAX(MIN(NSWidth(frame), NSWidth(screensFrame)), minSize.width);
+    newFrame.size.height = MAX(MIN(NSHeight(frame), NSHeight(screensFrame)), minSize.height);
+    newFrame.origin.y = NSMaxY(frame) - NSHeight(newFrame);
+    newFrame.origin.x = MIN(MAX(NSMinX(newFrame), NSMinX(screensFrame) - NSWidth(newFrame)), NSMaxX(screensFrame));
+    newFrame.origin.y = MIN(MAX(NSMinY(newFrame), NSMinY(screensFrame) - NSHeight(newFrame)), NSMaxY(screensFrame));
+    [self.window setFrame:newFrame display:YES];
 }
 
 - (void)_webView:(WKWebView *)webView printFrame:(_WKFrameHandle *)frame pdfFirstPageSize:(CGSize)size completionHandler:(void (^)(void))completionHandler
@@ -927,6 +1229,19 @@ static BOOL isJavaScriptURL(NSURL *url)
     return [url.scheme isEqualToString:@"javascript"];
 }
 
+static BOOL responseIsAttachment(NSURLResponse *response)
+{
+    if (![response isKindOfClass:[NSHTTPURLResponse class]])
+        return NO;
+
+    NSString *disposition = [(NSHTTPURLResponse *)response valueForHTTPHeaderField:@"Content-Disposition"];
+    if (!disposition.length)
+        return NO;
+
+    NSString *type = [[disposition componentsSeparatedByString:@";"].firstObject stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return [type caseInsensitiveCompare:@"attachment"] == NSOrderedSame;
+}
+
 #pragma mark WKNavigationDelegate
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction preferences:(WKWebpagePreferences *)preferences decisionHandler:(void (^)(WKNavigationActionPolicy, WKWebpagePreferences *))decisionHandler
@@ -944,6 +1259,13 @@ static BOOL isJavaScriptURL(NSURL *url)
     }();
 
     preferences.allowsContentJavaScript = NSApplication.sharedApplication.browserAppDelegate.settingsController.allowsContentJavascript;
+
+    // This has to be tested before _canHandleRequest, which is true for the http and https
+    // URLs that a download attribute usually points at.
+    if (navigationAction.shouldPerformDownload) {
+        decisionHandler(WKNavigationActionPolicyDownload, preferences);
+        return;
+    }
 
     if (navigationAction._canHandleRequest) {
         decisionHandler(WKNavigationActionPolicyAllow, preferences);
@@ -964,7 +1286,11 @@ static BOOL isJavaScriptURL(NSURL *url)
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler
 {
     LOG(@"decidePolicyForNavigationResponse");
-    decisionHandler(WKNavigationResponsePolicyAllow);
+
+    // WebKit does not turn these into downloads on the client's behalf, so a browser that wants
+    // them downloaded has to ask for it here.
+    BOOL shouldDownload = responseIsAttachment(navigationResponse.response) || (!navigationResponse.canShowMIMEType && navigationResponse.forMainFrame);
+    decisionHandler(shouldDownload ? WKNavigationResponsePolicyDownload : WKNavigationResponsePolicyAllow);
     [self validateToolbar];
 }
 
@@ -1025,7 +1351,8 @@ static BOOL isJavaScriptURL(NSURL *url)
         }];
         return;
     } else if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
-        if ([[NSApplication sharedApplication] browserAppDelegate].settingsController.acceptAllTLSCertificates) {
+        BrowserAppDelegate *appDelegate = [[NSApplication sharedApplication] browserAppDelegate];
+        if (appDelegate.settingsController.acceptAllTLSCertificates || (webView.configuration._isControlledByAutomation && appDelegate.automationAcceptsInsecureCertificates)) {
             completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust]);
             return;
         }
@@ -1036,6 +1363,24 @@ static BOOL isJavaScriptURL(NSURL *url)
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error
 {
     LOG(@"didFailNavigation: %@, error %@", navigation, error);
+}
+
+- (void)webView:(WKWebView *)webView navigationAction:(WKNavigationAction *)navigationAction didBecomeDownload:(WKDownload *)download
+{
+    LOG(@"navigationAction didBecomeDownload: %@", download);
+    download.delegate = self;
+}
+
+- (void)webView:(WKWebView *)webView navigationResponse:(WKNavigationResponse *)navigationResponse didBecomeDownload:(WKDownload *)download
+{
+    LOG(@"navigationResponse didBecomeDownload: %@", download);
+    download.delegate = self;
+}
+
+- (void)_webView:(WKWebView *)webView contextMenuDidCreateDownload:(WKDownload *)download
+{
+    LOG(@"contextMenuDidCreateDownload: %@", download);
+    download.delegate = self;
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView
@@ -1067,6 +1412,129 @@ static BOOL isJavaScriptURL(NSURL *url)
     completionHandler(^void (NSData *data) {
         LOG(@"Icon URL %@ received icon data of length %u", parameters.url, (unsigned)data.length);
     });
+}
+
+#pragma mark _WKInspectorDelegate
+
+- (void)inspectorDidRequestDisablingSiteIsolation:(_WKInspector *)inspector
+{
+    if (!_webView.configuration.siteIsolationEnabled)
+        return;
+
+    // Site Isolation can't be toggled on a live page, so reopen the page in a new window without it.
+    WKWebViewConfiguration *configuration = [_webView.configuration copy];
+    configuration.preferences = [configuration.preferences copy];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    configuration.preferences._siteIsolationEnabled = NO;
+#pragma clang diagnostic pop
+
+    // A page that another page opened has that page as its related web view, which would put the new window in the
+    // opener's browsing context group and process, where Site Isolation is on.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    configuration._relatedWebView = nil;
+#pragma clang diagnostic pop
+
+    WK2BrowserWindowController *controller = [[WK2BrowserWindowController alloc] initWithConfiguration:configuration];
+    [[[NSApplication sharedApplication] browserAppDelegate] didCreateBrowserWindowController:controller];
+    [controller.window makeKeyAndOrderFront:nil];
+
+    // Load the page only once the new inspector can record the load.
+    controller->_sessionStateToRestoreWhenInspectorLoads = [_webView _sessionState];
+    [controller->_webView._inspector show];
+
+    // The windows that this page opened can't reach the new window, so close them rather than leave them looking
+    // connected to it.
+    for (WK2BrowserWindowController *openedController in self._browserWindowControllersOpenedWithOpener)
+        [openedController.window close];
+
+    // Avoid closing this window, and with it this inspector, from inside one of the inspector's own callbacks.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.window close];
+    });
+}
+
+- (NSArray<WK2BrowserWindowController *> *)_browserWindowControllersOpenedWithOpener
+{
+    NSSet<BrowserWindowController *> *browserWindowControllers = [[NSApplication sharedApplication] browserAppDelegate].browserWindowControllers;
+    NSMutableArray<WK2BrowserWindowController *> *openedControllers = [NSMutableArray array];
+    NSMutableArray<WK2BrowserWindowController *> *openersToVisit = [NSMutableArray arrayWithObject:self];
+    while (openersToVisit.count) {
+        WK2BrowserWindowController *opener = openersToVisit.lastObject;
+        [openersToVisit removeLastObject];
+
+        for (BrowserWindowController *browserWindowController in browserWindowControllers) {
+            if (![browserWindowController isKindOfClass:WK2BrowserWindowController.class])
+                continue;
+
+            WK2BrowserWindowController *controller = (WK2BrowserWindowController *)browserWindowController;
+            if (controller->_openerController != opener)
+                continue;
+
+            [openedControllers addObject:controller];
+            [openersToVisit addObject:controller];
+        }
+    }
+
+    return openedControllers;
+}
+
+- (void)inspectorFrontendLoaded:(_WKInspector *)inspector
+{
+    _WKSessionState *sessionState = _sessionStateToRestoreWhenInspectorLoads;
+    if (!sessionState)
+        return;
+
+    _sessionStateToRestoreWhenInspectorLoads = nil;
+    [_webView _restoreSessionState:sessionState andNavigate:YES];
+}
+
+#pragma mark WKDownloadDelegate
+
+static NSURL *availableDownloadURLWithFilename(NSString *filename)
+{
+    // FIXME: Under automation, use the folder from browser.setDownloadBehavior when there is one. https://bugs.webkit.org/show_bug.cgi?id=303204
+    NSURL *downloadsDirectory = [[NSApplication sharedApplication] browserAppDelegate].downloadsDirectory;
+    if (!downloadsDirectory)
+        return nil;
+
+    NSURL *candidate = [downloadsDirectory URLByAppendingPathComponent:filename];
+
+    // WebKit refuses a destination that already exists rather than overwriting it, so keep
+    // looking until the name is free.
+    NSString *base = candidate.URLByDeletingPathExtension.lastPathComponent;
+    NSString *extension = candidate.pathExtension;
+    for (unsigned suffix = 1; [NSFileManager.defaultManager fileExistsAtPath:candidate.path]; ++suffix) {
+        candidate = [downloadsDirectory URLByAppendingPathComponent:[NSString stringWithFormat:@"%@-%u", base, suffix]];
+        if (extension.length)
+            candidate = [candidate URLByAppendingPathExtension:extension];
+    }
+
+    return candidate;
+}
+
+- (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response suggestedFilename:(NSString *)suggestedFilename completionHandler:(void (^)(NSURL *))completionHandler
+{
+    NSURL *destination = availableDownloadURLWithFilename(suggestedFilename.length ? suggestedFilename : @"download");
+    if (!destination) {
+        NSLog(@"Cancelling download of %@: no download folder.", download.originalRequest.URL);
+        completionHandler(nil);
+        return;
+    }
+
+    NSLog(@"Downloading %@ to %@", download.originalRequest.URL, destination.path);
+    completionHandler(destination);
+}
+
+- (void)downloadDidFinish:(WKDownload *)download
+{
+    NSLog(@"Finished downloading %@", download.progress.fileURL.path);
+}
+
+- (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData *)resumeData
+{
+    NSLog(@"Failed downloading %@: %@", download.originalRequest.URL, error);
 }
 
 #pragma mark Find in Page
@@ -1398,7 +1866,10 @@ static const NSUInteger findMaxMatchCount = 1000;
     _WKSessionState *sessionState = [_webView _sessionState];
 
     WKWebViewConfiguration *configuration = _webView.configuration;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     _configuration.preferences._siteIsolationEnabled = siteIsolated;
+#pragma clang diagnostic pop
 
     WK2BrowserWindowController *controller = [[WK2BrowserWindowController alloc] initWithConfiguration:configuration];
     [controller.window makeKeyAndOrderFront:self];
@@ -1498,6 +1969,13 @@ static const NSUInteger findMaxMatchCount = 1000;
 - (void)_webViewDidLosePointerLock:(WKWebView *)webView
 {
     [webView _setHeaderBannerLayer:nil];
+}
+
+#pragma mark WebXR
+
+- (void)_webView:(WKWebView *)webView requestPermissionForXRSessionOrigin:(NSString *)originString mode:(_WKXRSessionMode)mode grantedFeatures:(_WKXRSessionFeatureFlags)grantedFeatures consentRequiredFeatures:(_WKXRSessionFeatureFlags)consentRequiredFeatures consentOptionalFeatures:(_WKXRSessionFeatureFlags)consentOptionalFeatures requiredFeaturesRequested:(_WKXRSessionFeatureFlags)requiredFeaturesRequested optionalFeaturesRequested:(_WKXRSessionFeatureFlags)optionalFeaturesRequested completionHandler:(void (^)(_WKXRSessionFeatureFlags))completionHandler
+{
+    completionHandler(grantedFeatures | consentRequiredFeatures | consentOptionalFeatures);
 }
 
 - (NSImage *)windowSnapshotInRect:(CGRect)rect

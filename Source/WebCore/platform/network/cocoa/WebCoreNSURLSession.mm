@@ -60,26 +60,16 @@ static NSDate * __nullable networkLoadMetricsDate(MonotonicTime time)
 
 @interface WebCoreNSURLSessionTaskTransactionMetrics : NSObject
 - (instancetype)_initWithMetrics:(WebCore::NetworkLoadMetrics&&)metrics onTarget:(GuaranteedSerialFunctionDispatcher*)targetDispatcher;
-/* FIXME: This is a safer cpp false positive (rdar://161063702). */
-@property (nullable, copy, readonly) NSDate *fetchStartDate SUPPRESS_UNRETAINED_MEMBER;
-/* FIXME: This is a safer cpp false positive (rdar://161063702). */
-@property (nullable, copy, readonly) NSDate *domainLookupStartDate SUPPRESS_UNRETAINED_MEMBER;
-/* FIXME: This is a safer cpp false positive (rdar://161063702). */
-@property (nullable, copy, readonly) NSDate *domainLookupEndDate SUPPRESS_UNRETAINED_MEMBER;
-/* FIXME: This is a safer cpp false positive (rdar://161063702). */
-@property (nullable, copy, readonly) NSDate *connectStartDate SUPPRESS_UNRETAINED_MEMBER;
-/* FIXME: This is a safer cpp false positive (rdar://161063702). */
-@property (nullable, copy, readonly) NSDate *secureConnectionStartDate SUPPRESS_UNRETAINED_MEMBER;
-/* FIXME: This is a safer cpp false positive (rdar://161063702). */
-@property (nullable, copy, readonly) NSDate *connectEndDate SUPPRESS_UNRETAINED_MEMBER;
-/* FIXME: This is a safer cpp false positive (rdar://161063702). */
-@property (nullable, copy, readonly) NSDate *requestStartDate SUPPRESS_UNRETAINED_MEMBER;
-/* FIXME: This is a safer cpp false positive (rdar://161063702). */
-@property (nullable, copy, readonly) NSDate *responseStartDate SUPPRESS_UNRETAINED_MEMBER;
-/* FIXME: This is a safer cpp false positive (rdar://161063702). */
-@property (nullable, copy, readonly) NSDate *responseEndDate SUPPRESS_UNRETAINED_MEMBER;
-/* FIXME: This is a safer cpp false positive (rdar://161063702). */
-@property (nullable, copy, readonly) NSString *networkProtocolName SUPPRESS_UNRETAINED_MEMBER;
+@property (nullable, copy, readonly) NSDate *fetchStartDate;
+@property (nullable, copy, readonly) NSDate *domainLookupStartDate;
+@property (nullable, copy, readonly) NSDate *domainLookupEndDate;
+@property (nullable, copy, readonly) NSDate *connectStartDate;
+@property (nullable, copy, readonly) NSDate *secureConnectionStartDate;
+@property (nullable, copy, readonly) NSDate *connectEndDate;
+@property (nullable, copy, readonly) NSDate *requestStartDate;
+@property (nullable, copy, readonly) NSDate *responseStartDate;
+@property (nullable, copy, readonly) NSDate *responseEndDate;
+@property (nullable, copy, readonly) NSString *networkProtocolName;
 @property (assign, readonly, getter=isReusedConnection) BOOL reusedConnection;
 @property (readonly, getter=isCellular) BOOL cellular;
 @property (readonly, getter=isExpensive) BOOL expensive;
@@ -235,8 +225,7 @@ static NSDate * __nullable networkLoadMetricsDate(MonotonicTime time)
 
 @interface WebCoreNSURLSessionTaskMetrics : NSObject
 - (instancetype)_initWithMetrics:(WebCore::NetworkLoadMetrics&&)metrics onTarget:(nonnull GuaranteedSerialFunctionDispatcher *)targetDispatcher;
-/* FIXME: This is a safer cpp false positive (rdar://161063702). */
-@property (copy, readonly) NSArray<NSURLSessionTaskTransactionMetrics *> *transactionMetrics SUPPRESS_UNRETAINED_MEMBER;
+@property (copy, readonly) NSArray<NSURLSessionTaskTransactionMetrics *> *transactionMetrics;
 @end
 
 @implementation WebCoreNSURLSessionTaskMetrics {
@@ -285,8 +274,7 @@ static NSDate * __nullable networkLoadMetricsDate(MonotonicTime time)
 @interface WebCoreNSURLSessionDataTask ()
 - (id)initWithSession:(WebCoreNSURLSession *)session identifier:(NSUInteger)identifier request:(NSURLRequest *)request targetDispatcher:(GuaranteedSerialFunctionDispatcher *)targetDispatcher;
 - (void)_cancel;
-/* FIXME: This is a safer cpp false positive (rdar://161063702). */
-@property (assign) WebCoreNSURLSession * _Nullable session SUPPRESS_UNRETAINED_MEMBER;
+@property (assign) WebCoreNSURLSession * _Nullable session;
 
 @end
 
@@ -445,7 +433,7 @@ NS_ASSUME_NONNULL_END
 {
     ASSERT(isMainThread());
     Locker<Lock> locker(_dataTasksLock);
-    for (auto& responseOrigin : _origins) {
+    for (Ref responseOrigin : _origins) {
         if (!origin.isSameOriginDomain(responseOrigin))
             return true;
     }
@@ -531,7 +519,7 @@ NS_ASSUME_NONNULL_END
     if (self.invalidated)
         return nil;
 
-    auto task = adoptNS([[WebCoreNSURLSessionDataTask alloc] initWithSession:self identifier:++_nextTaskIdentifier request:request targetDispatcher:_targetDispatcher.get()]);
+    RetainPtr task = adoptNS([[WebCoreNSURLSessionDataTask alloc] initWithSession:self identifier:++_nextTaskIdentifier request:request targetDispatcher:protect(_targetDispatcher).get()]);
     {
         Locker<Lock> locker(_dataTasksLock);
         _dataTasks.add(task.get());
@@ -550,7 +538,7 @@ NS_ASSUME_NONNULL_END
         if (self.invalidated)
             return pongHandler(adoptNS([[NSError alloc] initWithDomain:NSURLErrorDomain code:NSURLErrorUnknown userInfo:nil]).get(), 0);
 
-        Ref { self.loader }->sendH2Ping(url.get(), [self, protectedSelf = WTF::move(protectedSelf), pongHandler = WTF::move(pongHandler)] (Expected<Seconds, ResourceError>&& result) mutable {
+        Ref { self.loader }->sendH2Ping(url.get(), [self, protectedSelf = WTF::move(protectedSelf), pongHandler = WTF::move(pongHandler)] (std::expected<Seconds, ResourceError>&& result) mutable {
             NSTimeInterval interval = 0;
             RetainPtr<NSError> error;
             if (result)
@@ -888,7 +876,7 @@ void WebCoreNSURLSessionDataTaskClient::loadFinished(PlatformMediaResource& reso
         _resumeSessionID++;
         Ref loader = [strongSession loader];
         if (auto resource = loader->requestResource(self.originalRequest, PlatformMediaResourceLoader::LoadOption::DisallowCaching)) {
-            resource->setClient(adoptRef(*new WebCoreNSURLSessionDataTaskClient(protectedSelf.get(), *_targetDispatcher)));
+            resource->setClient(adoptRef(*new WebCoreNSURLSessionDataTaskClient(protectedSelf.get(), *protect(_targetDispatcher))));
             if (self->_state != NSURLSessionTaskStateRunning) {
                 resource->shutdown();
                 return;
@@ -1041,7 +1029,7 @@ void WebCoreNSURLSessionDataTaskClient::loadFinished(PlatformMediaResource& reso
     RetainPtr<WebCoreNSURLSessionDataTask> strongSelf { self };
     RetainPtr<WebCoreNSURLSession> strongSession { self.session };
     RetainPtr<NSError> strongError { error };
-    auto taskMetrics = adoptNS([[WebCoreNSURLSessionTaskMetrics alloc] _initWithMetrics:metrics.isolatedCopy() onTarget:_targetDispatcher.get()]);
+    RetainPtr taskMetrics = adoptNS([[WebCoreNSURLSessionTaskMetrics alloc] _initWithMetrics:WebCore::NetworkLoadMetrics { metrics } onTarget:protect(_targetDispatcher).get()]);
     [strongSession addDelegateOperation:[strongSelf, strongSession, strongError, taskMetrics = WTF::move(taskMetrics), targetDispatcher = _targetDispatcher] () mutable {
         RetainPtr<id<NSURLSessionTaskDelegate>> delegate = (id<NSURLSessionTaskDelegate>)strongSession.get().delegate;
 

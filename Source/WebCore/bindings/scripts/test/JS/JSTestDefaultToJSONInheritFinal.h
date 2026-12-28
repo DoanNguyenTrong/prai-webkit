@@ -47,9 +47,10 @@ public:
     }
     static JSC::GCClient::IsoSubspace* subspaceForImpl(JSC::VM& vm);
     static void analyzeHeap(JSCell*, JSC::HeapAnalyzer&);
-    TestDefaultToJSONInheritFinal& wrapped() const
+    TestDefaultToJSONInheritFinal& wrapped() const LIFETIME_BOUND
     {
-        return static_cast<TestDefaultToJSONInheritFinal&>(Base::wrapped());
+        // JSTestDefaultToJSONInheritFinal wrappers always wrap TestDefaultToJSONInheritFinal objects.
+        SUPPRESS_MEMORY_UNSAFE_CAST return static_cast<TestDefaultToJSONInheritFinal&>(Base::wrapped());
     }
 
 protected:

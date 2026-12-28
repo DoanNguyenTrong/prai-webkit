@@ -29,13 +29,12 @@
 #include "CSSPropertyParserConsumer+MetaConsumerDefinitions.h"
 #include "CSSPropertyParserState.h"
 
-namespace WebCore {
-namespace CSSPropertyParserHelpers {
+namespace WebCore::CSSPropertyParserHelpers {
 
 struct LengthValidator {
     static constexpr std::optional<CSS::LengthUnit> validate(CSSUnitType unitType, CSS::PropertyParserState& state, CSSPropertyParserOptions options)
     {
-        if (unitType == CSSUnitType::CSS_QUIRKY_EM && !isUASheetBehavior(options.overrideParserMode.value_or(state.context.mode)))
+        if (unitType == CSSUnitType::QuirkyEm && !isUASheetBehavior(options.overrideParserMode.value_or(state.context.mode)))
             return std::nullopt;
         auto result = CSS::UnitTraits<CSS::LengthUnit>::validate(unitType);
         if (result && state.absoluteLengthUnitsOnly && CSS::conversionToCanonicalUnitRequiresConversionData(*result))
@@ -74,5 +73,4 @@ template<auto R, typename V> struct ConsumerDefinition<CSS::LengthRaw<R, V>> {
     using NumberToken = NumberConsumerForUnitlessValues<CSS::Length<R, V>, LengthValidator, CSS::LengthUnit::Px>;
 };
 
-} // namespace CSSPropertyParserHelpers
-} // namespace WebCore
+} // namespace WebCore::CSSPropertyParserHelpers

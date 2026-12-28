@@ -128,7 +128,7 @@ my $inspectorLicense = <<'EOF';
  * Copyright (C) 2014-2015 Saam Barati <saambarati1@gmail.com>
  * Copyright (C) 2014 Antoine Quint
  * Copyright (C) 2015 Tobias Reiss <tobi+webkit@basecode.de>
- * Copyright (C) 2015-2017 Devin Rousso <webkit@devinrousso.com>. All rights reserved.
+ * Copyright (C) 2015-2026 Devin Rousso <webkit@devinrousso.com>. All rights reserved.
  * Copyright (C) 2017 The Chromium Authors
  * Copyright (C) 2017-2018 Sony Interactive Entertainment Inc.
  *
@@ -212,6 +212,21 @@ if (!$shouldCombineMain) {
 make_path($derivedSourcesDir);
 my $derivedSourcesMainHTML = File::Spec->catfile($derivedSourcesDir, 'Main.html');
 copy(File::Spec->catfile($uiRoot, 'Main.html'), File::Spec->catfile($derivedSourcesDir, 'Main.html')) or die "Copy failed: $!";
+
+my $derivedModelsDir = File::Spec->catdir($derivedSourcesDir, 'Models');
+my $targetModelsDir = File::Spec->catdir($targetResourcePath, 'Models');
+my $nativeFunctionParametersScript = File::Spec->catfile($scriptsRoot, 'update-NativeFunctionParameters.py');
+my $nativeFunctionParametersOverrides = File::Spec->catfile($uiRoot, 'Models', 'NativeFunctionParameters-overrides.json');
+my $generatedNativeFunctionParameters = File::Spec->catfile($derivedModelsDir, 'NativeFunctionParameters.js');
+
+my $nativeFunctionParametersJSON = '';
+$nativeFunctionParametersJSON = File::Spec->catfile($ENV{'WEBCORE_PRIVATE_HEADERS_DIR'}, 'InspectorNativeFunctionParameters.json') if defined $ENV{'WEBCORE_PRIVATE_HEADERS_DIR'};
+
+make_path($derivedModelsDir);
+system($python, $nativeFunctionParametersScript, '--overrides', $nativeFunctionParametersOverrides, '--output', $generatedNativeFunctionParameters, '--json', $nativeFunctionParametersJSON) == 0 or die "Generating NativeFunctionParameters.js failed: $!";
+
+make_path($targetModelsDir);
+copy($generatedNativeFunctionParameters, File::Spec->catfile($targetModelsDir, 'NativeFunctionParameters.js')) or die "Copy of NativeFunctionParameters.js failed: $!";
 
 if (!$shouldIncludeBrowserInspectorFrontendHost) {
     system($perl, $combineResourcesCmd,

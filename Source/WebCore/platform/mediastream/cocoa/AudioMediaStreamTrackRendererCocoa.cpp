@@ -125,9 +125,10 @@ void AudioMediaStreamTrackRendererCocoa::setAudioOutputDevice(const String& devi
     m_shouldRecreateDataSource = true;
 }
 
-void AudioMediaStreamTrackRendererCocoa::setRegisteredDataSource(RefPtr<AudioSampleDataSource>&& source)
+void AudioMediaStreamTrackRendererCocoa::setRegisteredDataSource(RefPtr<AudioSampleDataSource>&& sourceMoveIn)
 {
-    ASSERT(isMainThread());
+    const RefPtr source = WTF::move(sourceMoveIn);
+    RELEASE_ASSERT(isMainThread());
 
     if (RefPtr registeredDataSource = m_registeredDataSource)
         rendererUnit().removeSource(m_deviceID, *registeredDataSource);
@@ -139,13 +140,15 @@ void AudioMediaStreamTrackRendererCocoa::setRegisteredDataSource(RefPtr<AudioSam
     if (!m_registeredDataSource)
         return;
 
+    AudioMediaStreamTrackRendererUnit::singleton().setLastDeviceUsed(m_deviceID);
+
     source->setLogger(logger(), logIdentifier());
     source->setVolume(volume());
     rendererUnit().addResetObserver(m_deviceID, m_resetObserver);
     rendererUnit().addSource(m_deviceID, *source);
 }
 
-static unsigned NODELETE pollSamplesCount()
+NODELETE static unsigned pollSamplesCount()
 {
 #if USE(LIBWEBRTC)
     return LibWebRTCAudioModule::PollSamplesCount + 1;
@@ -156,7 +159,7 @@ static unsigned NODELETE pollSamplesCount()
 
 void AudioMediaStreamTrackRendererCocoa::pushSamples(const MediaTime& sampleTime, const PlatformAudioData& audioData, const AudioStreamDescription& description, size_t sampleCount)
 {
-    ASSERT(!isMainThread());
+    ASSERT_WITH_SECURITY_IMPLICATION(!isMainThread());
     ASSERT(description.platformDescription().type == PlatformDescription::CAAudioStreamBasicType);
     RefPtr dataSource = m_dataSource;
     auto currentInputDescription = dataSource ? dataSource->inputDescription() : std::nullopt;

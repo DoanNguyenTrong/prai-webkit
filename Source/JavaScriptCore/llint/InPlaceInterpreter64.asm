@@ -1,4 +1,4 @@
-# Copyright (C) 2023-2025 Apple Inc. All rights reserved.
+# Copyright (C) 2023-2026 Apple Inc. All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
 # modification, are permitted provided that the following conditions
@@ -64,21 +64,34 @@ end
 
 # Tail-call bytecode dispatch
 
-macro nextIPIntInstruction()
-    loadb [PC], t0
+macro dispatchIPIntOpcode(opcode)
 if ARM64 or ARM64E
-    # x0 = opcode
     pcrtoaddr ipint_dispatch_base, t7
-    addlshiftp t7, t0, (constexpr (WTF::fastLog2(JSC::IPInt::alignIPInt))), t0
+    addlshiftp t7, opcode, (constexpr (WTF::fastLog2(JSC::IPInt::alignIPInt))), t0
     jmp t0
 elsif X86_64
     pcrtoaddr ipint_dispatch_base, t1
-    lshiftq (constexpr (WTF::fastLog2(JSC::IPInt::alignIPInt))), t0
-    addq t1, t0
-    jmp t0
+    lshiftq (constexpr (WTF::fastLog2(JSC::IPInt::alignIPInt))), opcode
+    addq t1, opcode
+    jmp opcode
 else
     error
 end
+end
+
+macro nextIPIntInstruction()
+    loadb [PC], t0
+    dispatchIPIntOpcode(t0)
+end
+
+macro advancePCAndDispatch(amount)
+    if ARM64 or ARM64E
+        loadbpreinc amount[PC], t0
+    else
+        loadb amount[PC], t0
+        advancePC(amount)
+    end
+    dispatchIPIntOpcode(t0)
 end
 
 # Stack operations
@@ -167,16 +180,18 @@ const argumINTSrc = csr2
 const argumINTEnd = csr3
 const argumINTDsp = csr4
 
-macro ipintEntry()
-    const argumINTEndAsScratch = argumINTEnd
-    checkStackOverflow(ws0, argumINTEndAsScratch)
+macro ipintEntry(data)
+    # The scratch must be a pinned register, as Wasm::throwWasmToJSExceptionFromPrologue requires.
+    # memoryBase is reloaded before the body runs.
+    const memoryBaseAsScratch = memoryBase
+    checkStackOverflow(ws0, data, memoryBaseAsScratch)
 
     # Allocate space for locals and rethrow values
     if ARM64 or ARM64E
-        loadpairi Wasm::IPIntCallee::m_localSizeToAlloc[ws0], argumINTTmp, argumINTEnd
+        loadpairi Wasm::IPIntCallee::IPIntData::m_localSizeToAlloc[data], argumINTTmp, argumINTEnd
     else
-        loadi Wasm::IPIntCallee::m_localSizeToAlloc[ws0], argumINTTmp
-        loadi Wasm::IPIntCallee::m_numRethrowSlotsToAlloc[ws0], argumINTEnd
+        loadi Wasm::IPIntCallee::IPIntData::m_localSizeToAlloc[data], argumINTTmp
+        loadi Wasm::IPIntCallee::IPIntData::m_numRethrowSlotsToAlloc[data], argumINTEnd
     end
     mulp LocalSize, argumINTEnd
     mulp LocalSize, argumINTTmp
@@ -189,9 +204,7 @@ macro ipintEntry()
     # so after localSizeToAlloc handlers, argumINTDst = argumINTDsp - LocalSize.
     move argumINTDsp, argumINTEnd
     subp LocalSize, argumINTEnd
-    loadp Wasm::IPIntCallee::m_signatureRTT[ws0], MC
-    loadp Wasm::RTT::m_argumINTBytecode[MC], MC
-    addp (constexpr (Wasm::IPIntSharedBytecode::offsetOfData())), MC
+    loadp Wasm::IPIntCallee::IPIntData::m_argumINTBytecode[data], MC
 
     push argumINTTmp, argumINTDst, argumINTSrc, argumINTEnd
 
@@ -204,9 +217,8 @@ macro ipintEntry()
 end
 
 macro argumINTDispatch()
-    loadb [MC], argumINTTmp
-    addp 1, MC
-    bbgteq argumINTTmp, (constexpr IPInt::ArgumINTBytecode::NumOpcodes), _ipint_argument_dispatch_err
+    loadbAndAdvance(MC, argumINTTmp)
+    bbaeq argumINTTmp, (constexpr IPInt::ArgumINTBytecode::NumOpcodes), _ipint_argument_dispatch_err
     lshiftp (constexpr (WTF::fastLog2(JSC::IPInt::alignArgumInt))), argumINTTmp
 if ARM64 or ARM64E or X86_64
     pcrtoaddr _argumINT_begin, argumINTDsp
@@ -218,10 +230,12 @@ end
 end
 
 macro argumINTInitializeDefaultLocals()
-    # zero out remaining locals (argumINTDst moves downward toward argumINTEnd)
     bpeq argumINTDst, argumINTEnd, .ipint_entry_finish_zero
-    loadb [MC], argumINTTmp
-    addp 1, MC
+    loadp UnboxedWasmCalleeStackSlot[cfr], MC
+    loadp Wasm::IPIntCallee::m_data[MC], MC
+    loadp Wasm::IPIntCallee::IPIntData::m_localInitBytecode + VectorBufferOffset[MC], MC
+.ipint_entry_end_local_loop:
+    loadbAndAdvance(MC, argumINTTmp)
     sxb2p argumINTTmp, argumINTTmp
     andp ValueNull, argumINTTmp
 if ARM64 or ARM64E
@@ -232,6 +246,7 @@ elsif X86_64
     storep 0, 8[argumINTDst]
 end
     subp LocalSize, argumINTDst
+    bpneq argumINTDst, argumINTEnd, .ipint_entry_end_local_loop
 end
 
 macro argumINTFinish()
@@ -248,8 +263,7 @@ end)
 
 ipintOp(_nop, macro()
     # nop
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_block, macro()
@@ -268,14 +282,30 @@ end
     nextIPIntInstruction()
 end)
 
+# The block type is a single byte unless it is (ref null $t) / (ref $t) (0x63 / 0x64, followed by a
+# heap type LEB) or a type index that needs a multi-byte LEB (high bit set).
+macro ipintLoopTail()
+    advanceMC(constexpr (sizeof(IPInt::LoopMetadata)))
+    loadb 1[PC], t0
+    bbb t0, 0x63, .singleByteBlockType
+    bbb t0, 0x65, .ipint_loop_multi_byte_block_type
+    bbaeq t0, 0x80, .ipint_loop_multi_byte_block_type
+.singleByteBlockType:
+    advancePCAndDispatch(2)
+end
+
 ipintOp(_loop, macro()
     # loop
-    # We already validateOpcodeConfig in ipintLoopOSR.
-    ipintLoopOSR(1)
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMCByReg(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
-    nextIPIntInstruction()
+if WEBASSEMBLY_BBQJIT
+    validateOpcodeConfig(ws0)
+    loadp UnboxedWasmCalleeStackSlot[cfr], ws0
+    loadp Wasm::IPIntCallee::m_data[ws0], ws1
+    loadi IPInt::LoopMetadata::tierUpIncrement[MC], t0
+    baddis t0, Wasm::IPIntCallee::IPIntData::m_tierUpCounter + Wasm::IPIntTierUpCounter::m_counter[ws1], .continue
+    jmp _ipint_op_loop_tier_up
+.continue:
+end
+    ipintLoopTail()
 end)
 
 ipintOp(_if, macro()
@@ -320,9 +350,8 @@ end)
 
 ipintOp(_try, macro()
     validateOpcodeConfig(t0)
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
+    loadbAndAdvance(MC, t0)
     advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
     nextIPIntInstruction()
 end)
 
@@ -343,50 +372,19 @@ end
 end)
 
 ipintOp(_throw, macro()
-    saveCallSiteIndex()
-
-    loadp JSWebAssemblyInstance::m_vm[wasmInstance], t0
-    loadp VM::topEntryFrame[t0], t0
-    copyCalleeSavesToEntryFrameCalleeSavesBuffer(t0)
-
-    move cfr, a1
-    move sp, a2
-    loadi IPInt::ThrowMetadata::exceptionIndex[MC], a3
-    operationCall(macro() cCall4(_ipint_extern_throw_exception) end)
-    jumpToException()
+    jmp _ipint_op_throw
 end)
 
 ipintOp(_rethrow, macro()
-    saveCallSiteIndex()
-
-    loadp JSWebAssemblyInstance::m_vm[wasmInstance], t0
-    loadp VM::topEntryFrame[t0], t0
-    copyCalleeSavesToEntryFrameCalleeSavesBuffer(t0)
-
-    move cfr, a1
-    loadi IPInt::RethrowMetadata::tryDepth[MC], a2
-    operationCall(macro() cCall3(_ipint_extern_rethrow_exception) end)
-    jumpToException()
+    jmp _ipint_op_rethrow
 end)
 
 ipintOp(_throw_ref, macro()
-    popQuad(a2)
-    bieq a2, ValueNull, _ipint_throw_NullExnrefReference
-
-    saveCallSiteIndex()
-
-    loadp JSWebAssemblyInstance::m_vm[wasmInstance], t0
-    loadp VM::topEntryFrame[t0], t0
-    copyCalleeSavesToEntryFrameCalleeSavesBuffer(t0)
-
-    move cfr, a1
-    operationCall(macro() cCall3(_ipint_extern_throw_ref) end)
-    jumpToException()
+    jmp _ipint_op_throw_ref
 end)
 
 macro uintDispatch()
-    loadb [MC], sc1
-    addq 1, MC
+    loadbAndAdvance(MC, sc1)
     bigteq sc1, (constexpr IPInt::UINTBytecode::NumOpcodes), _ipint_uint_dispatch_err
     lshiftq (constexpr (WTF::fastLog2(JSC::IPInt::alignUInt))), sc1
     pcrtoaddr _uint_begin, PC
@@ -400,28 +398,10 @@ if X86_64
     loadp UnboxedWasmCalleeStackSlot[cfr], ws0
 end
     loadp Wasm::IPIntCallee::m_bytecodeEnd[ws0], t1
-    bqeq PC, t1, .ipint_end_ret
     advancePC(1)
+    bqeq PC, t1, _ipint_end_ret
     nextIPIntInstruction()
 end)
-
-# This implementation is specially defined out of ipintOp scope to make end implementation tight.
-.ipint_end_ret:
-    ipintEpilogueOSR(10)
-if X86_64
-    loadp UnboxedWasmCalleeStackSlot[cfr], ws0
-end
-    # uINT buffer lives on the signature RTT. The stack-return FP offset is
-    # embedded as a u32 at the head of the buffer.
-    loadp Wasm::IPIntCallee::m_signatureRTT[ws0], MC
-    loadp Wasm::RTT::m_uINTBytecode[MC], MC
-    addp (constexpr (Wasm::IPIntSharedBytecode::offsetOfData())), MC
-    loadi [MC], sc0
-    addp cfr, sc0
-    addp 4, MC
-
-    // We've already validateOpcodeConfig() in all the places that can jump to .ipint_end_ret.
-    uintDispatch()
 
 ipintOp(_br, macro()
     # br
@@ -437,19 +417,15 @@ ipintOp(_br, macro()
     # d  e
     #
     # [sp + k + numToPop] = [sp + k] for k in numToKeep-1 -> 0
-    move t0, t2
-    mulq StackValueSize, t2
+    mulq StackValueSize, t0, t2
     leap [sp, t2], t2
 
 .ipint_br_poploop:
     bqeq t1, 0, .ipint_br_popend
     subq 1, t1
-    move t1, t3
-    mulq StackValueSize, t3
-    loadq [sp, t3], t0
-    storeq t0, [t2, t3]
-    loadq 8[sp, t3], t0
-    storeq t0, 8[t2, t3]
+    mulq StackValueSize, t1, t3
+    loadv [sp, t3], v0
+    storev v0, [t2, t3]
     jmp .ipint_br_poploop
 .ipint_br_popend:
     loadh IPInt::BranchTargetMetadata::toPop[MC], t0
@@ -505,7 +481,7 @@ end
 
     # This is guaranteed going to an end instruction, so skip
     # dispatch and end of program check for speed
-    jmp .ipint_end_ret
+    jmp _ipint_end_ret
 end)
 
 if ARM64 or ARM64E
@@ -543,8 +519,7 @@ ipintOp(_call, macro()
 end)
 
 ipintOp(_call_indirect, macro()
-    // The operationCall below already calls validateOpcodeConfig().
-    saveCallSiteIndex()
+    // The operationCallMayThrow below already calls validateOpcodeConfig() and saveCallSiteIndex().
 
     # Get function index by pointer, use it as a return for callee
     move sp, a2
@@ -596,8 +571,7 @@ ipintOp(_return_call, macro()
 end)
 
 ipintOp(_return_call_indirect, macro()
-    // The operationCallMayThrow below already calls validateOpcodeConfig().
-    saveCallSiteIndex()
+    // The operationCallMayThrow below already calls validateOpcodeConfig() and saveCallSiteIndex().
 
     # Get function index by pointer, use it as a return for callee
     move sp, a2
@@ -624,8 +598,7 @@ ipintOp(_return_call_indirect, macro()
 end)
 
 ipintOp(_call_ref, macro()
-    // The operationCall below already calls validateOpcodeConfig().
-    saveCallSiteIndex()
+    // The operationCallMayThrow below already calls validateOpcodeConfig() and saveCallSiteIndex().
 
     move cfr, a1
     move MC, a2
@@ -644,8 +617,7 @@ ipintOp(_call_ref, macro()
 end)
 
 ipintOp(_return_call_ref, macro()
-    // The operationCallMayThrow below already calls validateOpcodeConfig().
-    saveCallSiteIndex()
+    // The operationCallMayThrow below already calls validateOpcodeConfig() and saveCallSiteIndex().
 
     move cfr, a1
     move MC, a2
@@ -705,41 +677,36 @@ end)
 
 ipintOp(_drop, macro()
     addq StackValueSize, sp
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_select, macro()
     popInt32(t0)
     bieq t0, 0, .ipint_select_val2
     addq StackValueSize, sp
-    advancePC(1)
     advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 .ipint_select_val2:
     popVec(v1)
     popVec(v0)
     pushVec(v1)
-    advancePC(1)
     advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_select_t, macro()
     popInt32(t0)
     bieq t0, 0, .ipint_select_t_val2
     addq StackValueSize, sp
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
+    loadbAndAdvance(MC, t0)
     advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
     nextIPIntInstruction()
 .ipint_select_t_val2:
     popVec(v1)
     popVec(v0)
     pushVec(v1)
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
+    loadbAndAdvance(MC, t0)
     advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
     nextIPIntInstruction()
 end)
 
@@ -785,8 +752,7 @@ ipintOp(_local_get, macro()
     bbaeq t0, 0x80, .ipint_local_get_slow_path
     localGet()
     pushVec(v0)
-    advancePC(2)
-    nextIPIntInstruction()
+    advancePCAndDispatch(2)
 end)
 
 ipintOp(_local_set, macro()
@@ -795,8 +761,7 @@ ipintOp(_local_set, macro()
     bbaeq t0, 0x80, .ipint_local_set_slow_path
     popVec(v0)
     localSet()
-    advancePC(2)
-    nextIPIntInstruction()
+    advancePCAndDispatch(2)
 end)
 
 ipintOp(_local_tee, macro()
@@ -805,8 +770,7 @@ ipintOp(_local_tee, macro()
     bbaeq t0, 0x80, .ipint_local_tee_slow_path
     loadv [sp], v0
     localSet()
-    advancePC(2)
-    nextIPIntInstruction()
+    advancePCAndDispatch(2)
 end)
 
 ipintOp(_global_get, macro()
@@ -832,10 +796,17 @@ ipintOp(_global_get, macro()
     nextIPIntInstruction()
 end)
 
+macro ipintGlobalSetTail()
+    loadb IPInt::GlobalMetadata::instructionLength[MC], t0
+    advanceMC(constexpr (sizeof(IPInt::GlobalMetadata)))
+    advancePCByReg(t0)
+    nextIPIntInstruction()
+end
+
 ipintOp(_global_set, macro()
     # isRef = 1 => ref, use slowpath
     loadb IPInt::GlobalMetadata::isRef[MC], t0
-    bineq t0, 0, .ipint_global_set_refpath
+    bineq t0, 0, _ipint_op_global_set_ref
     # bindingMode = 1 => portable
     loadb IPInt::GlobalMetadata::bindingMode[MC], t2
     # get global addr
@@ -849,31 +820,12 @@ ipintOp(_global_set, macro()
     # portable: dereference then set
     loadp [t0, t1, 8], t0
     storev v0, [t0]
-    loadb IPInt::GlobalMetadata::instructionLength[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::GlobalMetadata)))
-    jmp .ipint_global_set_dispatch
+    ipintGlobalSetTail()
 
 .ipint_global_set_embedded:
     # embedded: set directly
     storev v0, [t0, t1, 8]
-    loadb IPInt::GlobalMetadata::instructionLength[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::GlobalMetadata)))
-    jmp .ipint_global_set_dispatch
-
-.ipint_global_set_refpath:
-    loadi IPInt::GlobalMetadata::index[MC], a1
-    # Pop from stack
-    popQuad(a2)
-    operationCall(macro() cCall3(_ipint_extern_set_global_ref) end)
-
-    loadb IPInt::GlobalMetadata::instructionLength[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::GlobalMetadata)))
-
-.ipint_global_set_dispatch:
-    nextIPIntInstruction()
+    ipintGlobalSetTail()
 end)
 
 ipintOp(_table_get, macro()
@@ -908,62 +860,106 @@ end)
 
 reservedOpcode(0x27)
 
-macro popMemoryIndex(reg)
+# Pops the address operand of a memory access, leaving it unextended. An i32 address may carry
+# garbage in its upper half, and only the memory being accessed determines how wide the address is,
+# so loadStoreMakePointerFast/Slow do the narrowing once they know which memory that is.
+macro popMemoryAddress(reg)
     popInt64(reg) # Note that popInt32 and popInt64 are same implementation.
-    btbnz JSWebAssemblyInstance::m_cachedIsMemory64[wasmInstance], .done
+end
+
+# Narrows an address to 32 bits unless memory 0, which is bit 0 of the bitset, is 64-bit.
+macro zeroExtendAddressForMemory0(reg)
+    btbnz (constexpr (JSWebAssemblyInstance::offsetOfMemoryIsMemory64Bits()))[wasmInstance], 0x1, .done
     zxi2q reg, reg
 .done:
 end
 
-macro baddpc(src, dst, label)
-    # FIXME: make this a proper instruction
-    addp src, dst
-    bpb dst, src, label # unsigned overflow check
+# As above, for an arbitrary memory whose index is already in indexReg.
+macro zeroExtendAddressForMemory(indexReg, addrReg, scratch1, scratch2)
+    move indexReg, scratch1
+    urshiftq 6, scratch1
+    lshiftp 3, scratch1
+    loadq (constexpr (JSWebAssemblyInstance::offsetOfMemoryIsMemory64Bits()))[wasmInstance, scratch1], scratch1
+    move indexReg, scratch2
+    andq 63, scratch2
+    urshiftq scratch2, scratch1
+    btqnz scratch1, 0x1, .done
+    zxi2q addrReg, addrReg
+.done:
 end
 
+macro baddpc(src, dst, label)
+    if ARM64 or ARM64E
+        addps src, dst
+    else
+        addp src, dst
+    end
+    bc label # unsigned overflow check
+end
 
-macro loadStoreMakePointerFast(alignAccess, offsetAccess, wasmAddrReg, size, scratch, scratch2, slowLabel)
+# addrReg += offsetReg and endReg = addrReg + size - 1, trapping at label if either wraps around.
+macro addMemoryOffsetAndSize(offsetReg, size, addrReg, endReg, label)
+    baddpc(offsetReg, addrReg, label)
+    if ARM64 or ARM64E
+        addps (size - 1), addrReg, endReg
+        bc label
+    else
+        move size - 1, endReg
+        baddpc(addrReg, endReg, label)
+    end
+end
+
+macro loadStoreMakePointerFast(memargAccess, wasmAddrReg, size, scratch, scratch2, slowLabel)
     # overwrites wasmAddrReg with computed pointer.
-    # Fast path: alignment byte < 0x40 (single-byte, no multi-memory),
-    # and offset byte < 0x80 (single-byte). Memory index is 0.
-    # alignAccess/offsetAccess are memory access patterns for the memarg bytes.
-    # For non-SIMD: pass (1[PC], 2[PC]). For SIMD: pass ([t4], 1[t4]).
+    # memargAccess reads the memarg's alignment/flags byte; the offset byte follows it, so both are
+    # taken with one halfword load. For non-SIMD pass 1[PC], for SIMD [t4].
+    # Fast path: alignment byte < 0x40 (single-byte, no multi-memory), and offset byte < 0x80
+    # (single-byte). Memory index is 0.
+    loadh memargAccess, scratch          # alignment/flags byte | offset byte << 8
+    if ARM64 or ARM64E
+        # One test covers all three rejects. Shifting the halfword up by 9 lands the alignment
+        # byte's bit 6 on the offset byte's bit 7 and its bit 7 just above, so bits 15 and 16 of
+        # the result mean "multi-memory, or either field needs more than one byte".
+        orlshifti scratch, scratch, 9, scratch2
+        andi scratch2, 0x18000, scratch2
+        bineq scratch2, 0, slowLabel
+        urshifti 8, scratch              # scratch = offset byte
+    else
+        andi scratch, 0xc0, scratch2
+        bineq scratch2, 0, slowLabel     # alignment is multi-byte, or multi-memory
+        urshifti 8, scratch              # scratch = offset byte
+        bbaeq scratch, 0x80, slowLabel   # offset is multi-byte
+    end
 
-    # Check alignment byte: if >= 0x40, it's multi-memory or unusual alignment
-    loadb alignAccess, scratch2          # alignment/flags byte
-    bbaeq scratch2, 0x40, slowLabel
-    loadb offsetAccess, scratch          # offset byte
-    bbaeq scratch, 0x80, slowLabel
-
-    # Both single-byte, memory index = 0. scratch = offset value.
-    baddpc(scratch, wasmAddrReg, _ipint_throw_OutOfBoundsMemoryAccess)
-    move size - 1, scratch2
-    baddpc(wasmAddrReg, scratch2, _ipint_throw_OutOfBoundsMemoryAccess)
+    zeroExtendAddressForMemory0(wasmAddrReg)
+    addMemoryOffsetAndSize(scratch, size, wasmAddrReg, scratch2, _ipint_throw_OutOfBoundsMemoryAccess)
 
     bpaeq scratch2, boundsCheckingSize, _ipint_throw_OutOfBoundsMemoryAccess # scratch2 contains wasm address + size - 1
     addp memoryBase, wasmAddrReg
 end
 
-# Note: wasmAddrReg (t0) is set by the handler's popMemoryIndex before branching here.
+# Note: wasmAddrReg (t0) is set by the handler's popMemoryAddress before branching here.
 # For store ops, the data register (t3 for int, ft0 for float) is also set by the handler.
 macro loadStoreMakePointerSlow(cursor, wasmAddrReg, size, scratch, scratch2, decodeScratch1, decodeScratch2)
     # 1. Decode flags/alignment, check multi-memory bit
-    decodeLEBVarUInt(scratch, cursor, decodeScratch1, decodeScratch2)
+    decodeLEBVarUInt32(scratch, cursor, decodeScratch1, decodeScratch2)
 
     # 2. If multi-memory, decode memory index; otherwise 0
     btiz scratch, 0x40, .memoryIndex0
-    decodeLEBVarUInt(scratch, cursor, decodeScratch1, decodeScratch2)
+    decodeLEBVarUInt32(scratch, cursor, decodeScratch1, decodeScratch2)
     jmp .decodeOffset
 .memoryIndex0:
     move 0, scratch
 
 .decodeOffset:
     # 3. Decode offset
-    decodeLEBVarUInt(scratch2, cursor, decodeScratch1, decodeScratch2)
+    decodeLEBVarUInt64(scratch2, cursor, decodeScratch1, decodeScratch2)
 
-    baddpc(scratch2, wasmAddrReg, _ipint_throw_OutOfBoundsMemoryAccess)
-    move size - 1, scratch2
-    baddpc(wasmAddrReg, scratch2, _ipint_throw_OutOfBoundsMemoryAccess)
+    # 4. Narrow the address unless the memory being accessed is 64-bit. This has to happen before the
+    # offset is added, and it consults the accessed memory rather than memory 0.
+    zeroExtendAddressForMemory(scratch, wasmAddrReg, decodeScratch1, decodeScratch2)
+
+    addMemoryOffsetAndSize(scratch2, size, wasmAddrReg, scratch2, _ipint_throw_OutOfBoundsMemoryAccess)
 
     btinz scratch, .memoryIsNotZero
     bpaeq scratch2, boundsCheckingSize, _ipint_throw_OutOfBoundsMemoryAccess # scratch2 contains wasm address + size - 1
@@ -983,174 +979,160 @@ end
 ipintOp(_i32_load_mem, macro()
     # i32.load
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 4, t1, t2, .ipint_i32_load_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 4, t1, t2, .ipint_i32_load_mem_slow_path)
     # load memory location
     loadi [t0], t1
     pushInt32(t1)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i64_load_mem, macro()
     # i32.load
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 8, t1, t2, .ipint_i64_load_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 8, t1, t2, .ipint_i64_load_mem_slow_path)
     # load memory location
     loadq [t0], t1
     pushInt64(t1)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_f32_load_mem, macro()
     # f32.load
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 4, t1, t2, .ipint_f32_load_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 4, t1, t2, .ipint_f32_load_mem_slow_path)
     # load memory location
     loadf [t0], ft0
     pushFloat32(ft0)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_f64_load_mem, macro()
     # f64.load
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 8, t1, t2, .ipint_f64_load_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 8, t1, t2, .ipint_f64_load_mem_slow_path)
     # load memory location
     loadd [t0], ft0
     pushFloat64(ft0)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i32_load8s_mem, macro()
     # i32.load8_s
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 1, t1, t2, .ipint_i32_load8s_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 1, t1, t2, .ipint_i32_load8s_mem_slow_path)
     loadbsi [t0], t1
     pushInt32(t1)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i32_load8u_mem, macro()
     # i32.load8_u
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 1, t1, t2, .ipint_i32_load8u_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 1, t1, t2, .ipint_i32_load8u_mem_slow_path)
     loadb [t0], t1
     pushInt32(t1)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i32_load16s_mem, macro()
     # i32.load16_s
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 2, t1, t2, .ipint_i32_load16s_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 2, t1, t2, .ipint_i32_load16s_mem_slow_path)
     loadhsi [t0], t1
     pushInt32(t1)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i32_load16u_mem, macro()
     # i32.load16_u
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 2, t1, t2, .ipint_i32_load16u_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 2, t1, t2, .ipint_i32_load16u_mem_slow_path)
     loadh [t0], t1
     pushInt32(t1)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i64_load8s_mem, macro()
     # i64.load8_s
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 1, t1, t2, .ipint_i64_load8s_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 1, t1, t2, .ipint_i64_load8s_mem_slow_path)
     loadbsq [t0], t1
     pushInt64(t1)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i64_load8u_mem, macro()
     # i64.load8_u
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 1, t1, t2, .ipint_i64_load8u_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 1, t1, t2, .ipint_i64_load8u_mem_slow_path)
     loadb [t0], t1
     pushInt64(t1)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i64_load16s_mem, macro()
     # i64.load16_s
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 2, t1, t2, .ipint_i64_load16s_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 2, t1, t2, .ipint_i64_load16s_mem_slow_path)
     loadhsq [t0], t1
     pushInt64(t1)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i64_load16u_mem, macro()
     # i64.load16_u
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 2, t1, t2, .ipint_i64_load16u_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 2, t1, t2, .ipint_i64_load16u_mem_slow_path)
     loadh [t0], t1
     pushInt64(t1)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i64_load32s_mem, macro()
     # i64.load32_s
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 4, t1, t2, .ipint_i64_load32s_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 4, t1, t2, .ipint_i64_load32s_mem_slow_path)
     loadi [t0], t1
     sxi2q t1, t1
     pushInt64(t1)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i64_load32u_mem, macro()
     # i64.load8_s
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 4, t1, t2, .ipint_i64_load32u_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 4, t1, t2, .ipint_i64_load32u_mem_slow_path)
     loadi [t0], t1
     pushInt64(t1)
 
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i32_store_mem, macro()
@@ -1158,11 +1140,10 @@ ipintOp(_i32_store_mem, macro()
     # pop data
     popInt32(t3)
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 4, t1, t2, .ipint_i32_store_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 4, t1, t2, .ipint_i32_store_mem_slow_path)
     storei t3, [t0]
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i64_store_mem, macro()
@@ -1170,11 +1151,10 @@ ipintOp(_i64_store_mem, macro()
     # pop data
     popInt64(t3)
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 8, t1, t2, .ipint_i64_store_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 8, t1, t2, .ipint_i64_store_mem_slow_path)
     storeq t3, [t0]
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_f32_store_mem, macro()
@@ -1182,11 +1162,10 @@ ipintOp(_f32_store_mem, macro()
     # pop data
     popFloat32(ft0)
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 4, t1, t2, .ipint_f32_store_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 4, t1, t2, .ipint_f32_store_mem_slow_path)
     storef ft0, [t0]
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_f64_store_mem, macro()
@@ -1194,11 +1173,10 @@ ipintOp(_f64_store_mem, macro()
     # pop data
     popFloat64(ft0)
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 8, t1, t2, .ipint_f64_store_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 8, t1, t2, .ipint_f64_store_mem_slow_path)
     stored ft0, [t0]
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i32_store8_mem, macro()
@@ -1206,11 +1184,10 @@ ipintOp(_i32_store8_mem, macro()
     # pop data
     popInt32(t3)
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 1, t1, t2, .ipint_i32_store8_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 1, t1, t2, .ipint_i32_store8_mem_slow_path)
     storeb t3, [t0]
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i32_store16_mem, macro()
@@ -1218,11 +1195,10 @@ ipintOp(_i32_store16_mem, macro()
     # pop data
     popInt32(t3)
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 2, t1, t2, .ipint_i32_store16_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 2, t1, t2, .ipint_i32_store16_mem_slow_path)
     storeh t3, [t0]
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i64_store8_mem, macro()
@@ -1230,11 +1206,10 @@ ipintOp(_i64_store8_mem, macro()
     # pop data
     popInt64(t3)
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 1, t1, t2, .ipint_i64_store8_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 1, t1, t2, .ipint_i64_store8_mem_slow_path)
     storeb t3, [t0]
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i64_store16_mem, macro()
@@ -1242,11 +1217,10 @@ ipintOp(_i64_store16_mem, macro()
     # pop data
     popInt64(t3)
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 2, t1, t2, .ipint_i64_store16_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 2, t1, t2, .ipint_i64_store16_mem_slow_path)
     storeh t3, [t0]
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_i64_store32_mem, macro()
@@ -1254,16 +1228,14 @@ ipintOp(_i64_store32_mem, macro()
     # pop data
     popInt64(t3)
     # pop index
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast(1[PC], 2[PC], t0, 4, t1, t2, .ipint_i64_store32_mem_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast(1[PC], t0, 4, t1, t2, .ipint_i64_store32_mem_slow_path)
     storei t3, [t0]
-    advancePC(3)
-    nextIPIntInstruction()
+    advancePCAndDispatch(3)
 end)
 
 ipintOp(_memory_size, macro()
     loadb IPInt::MemorySizeMetadata::memoryIndex[MC], t0
-    advanceMC(constexpr (sizeof(IPInt::MemorySizeMetadata)))
     btinz t0, .callMemorySize
     loadp constexpr (JSWebAssemblyInstance::offsetOfCachedMemory0Size())[wasmInstance], t0 # size of memory 0
     jmp .doneLoadingMemorySize
@@ -1275,19 +1247,14 @@ ipintOp(_memory_size, macro()
     urshiftp 16, t0
     zxi2q t0, t0
     pushInt32(t0)
-    advancePC(2)
+    loadb IPInt::MemorySizeMetadata::instructionLength[MC], t0
+    advancePCByReg(t0)
+    advanceMC(constexpr (sizeof(IPInt::MemorySizeMetadata)))
     nextIPIntInstruction()
 end)
 
 ipintOp(_memory_grow, macro()
-    popInt32(a1)
-    loadb IPInt::MemoryGrowMetadata::memoryIndex[MC], a2
-    advanceMC(constexpr (sizeof(IPInt::MemoryGrowMetadata)))
-    operationCall(macro() cCall3(_ipint_extern_memory_grow) end)
-    pushInt32(r0)
-    ipintReloadMemory(t2)
-    advancePC(2)
-    nextIPIntInstruction()
+    jmp _ipint_op_memory_grow
 end)
 
     ################################
@@ -1302,8 +1269,7 @@ ipintOp(_i32_const, macro()
     lshifti 25, t0
     rshifti 25, t0
     pushInt32(t0)
-    advancePC(2)
-    nextIPIntInstruction()
+    advancePCAndDispatch(2)
 end)
 
 ipintOp(_i64_const, macro()
@@ -1314,8 +1280,7 @@ ipintOp(_i64_const, macro()
     lshiftq 57, t0
     rshiftq 57, t0
     pushInt64(t0)
-    advancePC(2)
-    nextIPIntInstruction()
+    advancePCAndDispatch(2)
 end)
 
 ipintOp(_f32_const, macro()
@@ -1324,8 +1289,7 @@ ipintOp(_f32_const, macro()
     loadf 1[PC], ft0
     pushFloat32(ft0)
 
-    advancePC(5)
-    nextIPIntInstruction()
+    advancePCAndDispatch(5)
 end)
 
 ipintOp(_f64_const, macro()
@@ -1334,8 +1298,7 @@ ipintOp(_f64_const, macro()
     loadd 1[PC], ft0
     pushFloat64(ft0)
 
-    advancePC(9)
-    nextIPIntInstruction()
+    advancePCAndDispatch(9)
 end)
 
     ###############################
@@ -1347,8 +1310,7 @@ ipintOp(_i32_eqz, macro()
     popInt32(t0)
     cieq t0, 0, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_eq, macro()
@@ -1357,8 +1319,7 @@ ipintOp(_i32_eq, macro()
     popInt32(t0)
     cieq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_ne, macro()
@@ -1367,8 +1328,7 @@ ipintOp(_i32_ne, macro()
     popInt32(t0)
     cineq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_lt_s, macro()
@@ -1377,8 +1337,7 @@ ipintOp(_i32_lt_s, macro()
     popInt32(t0)
     cilt t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_lt_u, macro()
@@ -1387,8 +1346,7 @@ ipintOp(_i32_lt_u, macro()
     popInt32(t0)
     cib t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_gt_s, macro()
@@ -1397,8 +1355,7 @@ ipintOp(_i32_gt_s, macro()
     popInt32(t0)
     cigt t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_gt_u, macro()
@@ -1407,8 +1364,7 @@ ipintOp(_i32_gt_u, macro()
     popInt32(t0)
     cia t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_le_s, macro()
@@ -1417,8 +1373,7 @@ ipintOp(_i32_le_s, macro()
     popInt32(t0)
     cilteq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_le_u, macro()
@@ -1427,8 +1382,7 @@ ipintOp(_i32_le_u, macro()
     popInt32(t0)
     cibeq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_ge_s, macro()
@@ -1437,8 +1391,7 @@ ipintOp(_i32_ge_s, macro()
     popInt32(t0)
     cigteq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_ge_u, macro()
@@ -1447,8 +1400,7 @@ ipintOp(_i32_ge_u, macro()
     popInt32(t0)
     ciaeq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
     ###############################
@@ -1460,8 +1412,7 @@ ipintOp(_i64_eqz, macro()
     popInt64(t0)
     cqeq t0, 0, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_eq, macro()
@@ -1470,8 +1421,7 @@ ipintOp(_i64_eq, macro()
     popInt64(t0)
     cqeq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_ne, macro()
@@ -1480,8 +1430,7 @@ ipintOp(_i64_ne, macro()
     popInt64(t0)
     cqneq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_lt_s, macro()
@@ -1490,8 +1439,7 @@ ipintOp(_i64_lt_s, macro()
     popInt64(t0)
     cqlt t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_lt_u, macro()
@@ -1500,8 +1448,7 @@ ipintOp(_i64_lt_u, macro()
     popInt64(t0)
     cqb t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_gt_s, macro()
@@ -1510,8 +1457,7 @@ ipintOp(_i64_gt_s, macro()
     popInt64(t0)
     cqgt t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_gt_u, macro()
@@ -1520,8 +1466,7 @@ ipintOp(_i64_gt_u, macro()
     popInt64(t0)
     cqa t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_le_s, macro()
@@ -1530,8 +1475,7 @@ ipintOp(_i64_le_s, macro()
     popInt64(t0)
     cqlteq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_le_u, macro()
@@ -1540,8 +1484,7 @@ ipintOp(_i64_le_u, macro()
     popInt64(t0)
     cqbeq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_ge_s, macro()
@@ -1550,8 +1493,7 @@ ipintOp(_i64_ge_s, macro()
     popInt64(t0)
     cqgteq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_ge_u, macro()
@@ -1560,8 +1502,7 @@ ipintOp(_i64_ge_u, macro()
     popInt64(t0)
     cqaeq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
     ###############################
@@ -1574,8 +1515,7 @@ ipintOp(_f32_eq, macro()
     popFloat32(ft0)
     cfeq ft0, ft1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_ne, macro()
@@ -1584,8 +1524,7 @@ ipintOp(_f32_ne, macro()
     popFloat32(ft0)
     cfnequn ft0, ft1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_lt, macro()
@@ -1594,8 +1533,7 @@ ipintOp(_f32_lt, macro()
     popFloat32(ft0)
     cflt ft0, ft1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_gt, macro()
@@ -1604,8 +1542,7 @@ ipintOp(_f32_gt, macro()
     popFloat32(ft0)
     cfgt ft0, ft1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_le, macro()
@@ -1614,8 +1551,7 @@ ipintOp(_f32_le, macro()
     popFloat32(ft0)
     cflteq ft0, ft1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_ge, macro()
@@ -1624,8 +1560,7 @@ ipintOp(_f32_ge, macro()
     popFloat32(ft0)
     cfgteq ft0, ft1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
     ###############################
@@ -1638,8 +1573,7 @@ ipintOp(_f64_eq, macro()
     popFloat64(ft0)
     cdeq ft0, ft1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_ne, macro()
@@ -1648,8 +1582,7 @@ ipintOp(_f64_ne, macro()
     popFloat64(ft0)
     cdnequn ft0, ft1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_lt, macro()
@@ -1658,8 +1591,7 @@ ipintOp(_f64_lt, macro()
     popFloat64(ft0)
     cdlt ft0, ft1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_gt, macro()
@@ -1668,8 +1600,7 @@ ipintOp(_f64_gt, macro()
     popFloat64(ft0)
     cdgt ft0, ft1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_le, macro()
@@ -1678,8 +1609,7 @@ ipintOp(_f64_le, macro()
     popFloat64(ft0)
     cdlteq ft0, ft1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_ge, macro()
@@ -1688,8 +1618,7 @@ ipintOp(_f64_ge, macro()
     popFloat64(ft0)
     cdgteq ft0, ft1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
     ###############################
@@ -1702,8 +1631,7 @@ ipintOp(_i32_clz, macro()
     lzcnti t0, t1
     pushInt32(t1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_ctz, macro()
@@ -1712,8 +1640,7 @@ ipintOp(_i32_ctz, macro()
     tzcnti t0, t1
     pushInt32(t1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_popcnt, macro()
@@ -1722,8 +1649,7 @@ ipintOp(_i32_popcnt, macro()
     operationCall(macro() cCall2(_slow_path_wasm_popcount) end)
     pushInt32(r1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_add, macro()
@@ -1733,8 +1659,7 @@ ipintOp(_i32_add, macro()
     addi t1, t0
     pushInt32(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_sub, macro()
@@ -1744,8 +1669,7 @@ ipintOp(_i32_sub, macro()
     subi t1, t0
     pushInt32(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_mul, macro()
@@ -1755,8 +1679,7 @@ ipintOp(_i32_mul, macro()
     muli t1, t0
     pushInt32(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_div_s, macro()
@@ -1780,8 +1703,7 @@ ipintOp(_i32_div_s, macro()
         error
     end
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_div_u, macro()
@@ -1799,8 +1721,7 @@ ipintOp(_i32_div_u, macro()
         error
     end
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_rem_s, macro()
@@ -1834,8 +1755,7 @@ ipintOp(_i32_rem_s, macro()
 
 .ipint_i32_rem_s_return:
     pushInt32(t2)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_rem_u, macro()
@@ -1857,8 +1777,7 @@ ipintOp(_i32_rem_u, macro()
         error
     end
     pushInt32(t2)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_and, macro()
@@ -1868,8 +1787,7 @@ ipintOp(_i32_and, macro()
     andi t1, t0
     pushInt32(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_or, macro()
@@ -1879,8 +1797,7 @@ ipintOp(_i32_or, macro()
     ori t1, t0
     pushInt32(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_xor, macro()
@@ -1890,8 +1807,7 @@ ipintOp(_i32_xor, macro()
     xori t1, t0
     pushInt32(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_shl, macro()
@@ -1901,8 +1817,7 @@ ipintOp(_i32_shl, macro()
     lshifti t1, t0
     pushInt32(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_shr_s, macro()
@@ -1912,8 +1827,7 @@ ipintOp(_i32_shr_s, macro()
     rshifti t1, t0
     pushInt32(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_shr_u, macro()
@@ -1923,8 +1837,7 @@ ipintOp(_i32_shr_u, macro()
     urshifti t1, t0
     pushInt32(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_rotl, macro()
@@ -1934,8 +1847,7 @@ ipintOp(_i32_rotl, macro()
     lrotatei t1, t0
     pushInt32(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_rotr, macro()
@@ -1945,8 +1857,7 @@ ipintOp(_i32_rotr, macro()
     rrotatei t1, t0
     pushInt32(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
     ###############################
@@ -1959,8 +1870,7 @@ ipintOp(_i64_clz, macro()
     lzcntq t0, t1
     pushInt64(t1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_ctz, macro()
@@ -1969,8 +1879,7 @@ ipintOp(_i64_ctz, macro()
     tzcntq t0, t1
     pushInt64(t1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_popcnt, macro()
@@ -1979,8 +1888,7 @@ ipintOp(_i64_popcnt, macro()
     operationCall(macro() cCall2(_slow_path_wasm_popcountll) end)
     pushInt64(r1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_add, macro()
@@ -1990,8 +1898,7 @@ ipintOp(_i64_add, macro()
     addq t1, t0
     pushInt64(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_sub, macro()
@@ -2001,8 +1908,7 @@ ipintOp(_i64_sub, macro()
     subq t1, t0
     pushInt64(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_mul, macro()
@@ -2012,8 +1918,7 @@ ipintOp(_i64_mul, macro()
     mulq t1, t0
     pushInt64(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_div_s, macro()
@@ -2037,8 +1942,7 @@ ipintOp(_i64_div_s, macro()
         error
     end
     pushInt64(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_div_u, macro()
@@ -2056,8 +1960,7 @@ ipintOp(_i64_div_u, macro()
         error
     end
     pushInt64(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_rem_s, macro()
@@ -2091,8 +1994,7 @@ ipintOp(_i64_rem_s, macro()
 
 .ipint_i64_rem_s_return:
     pushInt64(t2)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_rem_u, macro()
@@ -2114,8 +2016,7 @@ ipintOp(_i64_rem_u, macro()
         error
     end
     pushInt64(t2)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_and, macro()
@@ -2125,8 +2026,7 @@ ipintOp(_i64_and, macro()
     andq t1, t0
     pushInt64(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_or, macro()
@@ -2136,8 +2036,7 @@ ipintOp(_i64_or, macro()
     orq t1, t0
     pushInt64(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_xor, macro()
@@ -2147,8 +2046,7 @@ ipintOp(_i64_xor, macro()
     xorq t1, t0
     pushInt64(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_shl, macro()
@@ -2158,8 +2056,7 @@ ipintOp(_i64_shl, macro()
     lshiftq t1, t0
     pushInt64(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_shr_s, macro()
@@ -2169,8 +2066,7 @@ ipintOp(_i64_shr_s, macro()
     rshiftq t1, t0
     pushInt64(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_shr_u, macro()
@@ -2180,8 +2076,7 @@ ipintOp(_i64_shr_u, macro()
     urshiftq t1, t0
     pushInt64(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_rotl, macro()
@@ -2191,8 +2086,7 @@ ipintOp(_i64_rotl, macro()
     lrotateq t1, t0
     pushInt64(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_rotr, macro()
@@ -2202,8 +2096,7 @@ ipintOp(_i64_rotr, macro()
     rrotateq t1, t0
     pushInt64(t0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
     ###############################
@@ -2216,8 +2109,7 @@ ipintOp(_f32_abs, macro()
     absf ft0, ft1
     pushFloat32(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_neg, macro()
@@ -2226,8 +2118,7 @@ ipintOp(_f32_neg, macro()
     negf ft0, ft1
     pushFloat32(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_ceil, macro()
@@ -2236,8 +2127,7 @@ ipintOp(_f32_ceil, macro()
     ceilf ft0, ft1
     pushFloat32(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_floor, macro()
@@ -2246,8 +2136,7 @@ ipintOp(_f32_floor, macro()
     floorf ft0, ft1
     pushFloat32(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_trunc, macro()
@@ -2256,8 +2145,7 @@ ipintOp(_f32_trunc, macro()
     truncatef ft0, ft1
     pushFloat32(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_nearest, macro()
@@ -2266,8 +2154,7 @@ ipintOp(_f32_nearest, macro()
     roundf ft0, ft1
     pushFloat32(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_sqrt, macro()
@@ -2276,8 +2163,7 @@ ipintOp(_f32_sqrt, macro()
     sqrtf ft0, ft1
     pushFloat32(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_add, macro()
@@ -2287,8 +2173,7 @@ ipintOp(_f32_add, macro()
     addf ft1, ft0
     pushFloat32(ft0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_sub, macro()
@@ -2298,8 +2183,7 @@ ipintOp(_f32_sub, macro()
     subf ft1, ft0
     pushFloat32(ft0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_mul, macro()
@@ -2309,8 +2193,7 @@ ipintOp(_f32_mul, macro()
     mulf ft1, ft0
     pushFloat32(ft0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_div, macro()
@@ -2320,8 +2203,7 @@ ipintOp(_f32_div, macro()
     divf ft1, ft0
     pushFloat32(ft0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_min, macro()
@@ -2334,59 +2216,42 @@ ipintOp(_f32_min, macro()
 
 .ipint_f32_min_NaN:
     addf ft0, ft1
-    pushFloat32(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
+    jmp .ipint_f32_min_return
 
 .ipint_f32_min_equal:
     orf ft0, ft1
-    pushFloat32(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
+    jmp .ipint_f32_min_return
 
 .ipint_f32_min_lt:
     moved ft0, ft1
-    pushFloat32(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
 
 .ipint_f32_min_return:
     pushFloat32(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_max, macro()
     # f32.max
     popFloat32(ft1)
     popFloat32(ft0)
-
     bfeq ft1, ft0, .ipint_f32_max_equal
     bflt ft1, ft0, .ipint_f32_max_lt
     bfgt ft1, ft0, .ipint_f32_max_return
 
 .ipint_f32_max_NaN:
     addf ft0, ft1
-    pushFloat32(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
+    jmp .ipint_f32_max_return
 
 .ipint_f32_max_equal:
     andf ft0, ft1
-    pushFloat32(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
+    jmp .ipint_f32_max_return
 
 .ipint_f32_max_lt:
     moved ft0, ft1
-    pushFloat32(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
 
 .ipint_f32_max_return:
     pushFloat32(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_copysign, macro()
@@ -2407,8 +2272,7 @@ ipintOp(_f32_copysign, macro()
 
     pushFloat32(ft0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
     ###############################
@@ -2421,8 +2285,7 @@ ipintOp(_f64_abs, macro()
     absd ft0, ft1
     pushFloat64(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_neg, macro()
@@ -2431,8 +2294,7 @@ ipintOp(_f64_neg, macro()
     negd ft0, ft1
     pushFloat64(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_ceil, macro()
@@ -2441,8 +2303,7 @@ ipintOp(_f64_ceil, macro()
     ceild ft0, ft1
     pushFloat64(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_floor, macro()
@@ -2451,8 +2312,7 @@ ipintOp(_f64_floor, macro()
     floord ft0, ft1
     pushFloat64(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_trunc, macro()
@@ -2461,8 +2321,7 @@ ipintOp(_f64_trunc, macro()
     truncated ft0, ft1
     pushFloat64(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_nearest, macro()
@@ -2471,8 +2330,7 @@ ipintOp(_f64_nearest, macro()
     roundd ft0, ft1
     pushFloat64(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_sqrt, macro()
@@ -2481,8 +2339,7 @@ ipintOp(_f64_sqrt, macro()
     sqrtd ft0, ft1
     pushFloat64(ft1)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_add, macro()
@@ -2492,8 +2349,7 @@ ipintOp(_f64_add, macro()
     addd ft1, ft0
     pushFloat64(ft0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_sub, macro()
@@ -2503,8 +2359,7 @@ ipintOp(_f64_sub, macro()
     subd ft1, ft0
     pushFloat64(ft0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_mul, macro()
@@ -2514,8 +2369,7 @@ ipintOp(_f64_mul, macro()
     muld ft1, ft0
     pushFloat64(ft0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_div, macro()
@@ -2525,8 +2379,7 @@ ipintOp(_f64_div, macro()
     divd ft1, ft0
     pushFloat64(ft0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_min, macro()
@@ -2539,59 +2392,42 @@ ipintOp(_f64_min, macro()
 
 .ipint_f64_min_NaN:
     addd ft0, ft1
-    pushFloat64(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
+    jmp .ipint_f64_min_return
 
 .ipint_f64_min_equal:
     ord ft0, ft1
-    pushFloat64(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
+    jmp .ipint_f64_min_return
 
 .ipint_f64_min_lt:
     moved ft0, ft1
-    pushFloat64(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
 
 .ipint_f64_min_return:
     pushFloat64(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_max, macro()
     # f64.max
     popFloat64(ft1)
     popFloat64(ft0)
-
     bdeq ft1, ft0, .ipint_f64_max_equal
     bdlt ft1, ft0, .ipint_f64_max_lt
     bdgt ft1, ft0, .ipint_f64_max_return
 
 .ipint_f64_max_NaN:
     addd ft0, ft1
-    pushFloat64(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
+    jmp .ipint_f64_max_return
 
 .ipint_f64_max_equal:
     andd ft0, ft1
-    pushFloat64(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
+    jmp .ipint_f64_max_return
 
 .ipint_f64_max_lt:
     moved ft0, ft1
-    pushFloat64(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
 
 .ipint_f64_max_return:
     pushFloat64(ft1)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_copysign, macro()
@@ -2612,8 +2448,7 @@ ipintOp(_f64_copysign, macro()
 
     pushFloat64(ft0)
 
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
     ############################
@@ -2622,8 +2457,7 @@ end)
 
 ipintOp(_i32_wrap_i64, macro()
     # because of how we store values on stack, do nothing
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 
@@ -2639,8 +2473,7 @@ ipintOp(_i32_trunc_f32_s, macro()
 
     truncatef2is ft0, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 
 end)
 
@@ -2656,8 +2489,7 @@ ipintOp(_i32_trunc_f32_u, macro()
 
     truncatef2i ft0, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 
 end)
 
@@ -2673,8 +2505,7 @@ ipintOp(_i32_trunc_f64_s, macro()
 
     truncated2is ft0, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 
 end)
 
@@ -2690,16 +2521,14 @@ ipintOp(_i32_trunc_f64_u, macro()
 
     truncated2i ft0, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_extend_i32_s, macro()
     popInt32(t0)
     sxi2q t0, t0
     pushInt64(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_extend_i32_u, macro()
@@ -2708,8 +2537,7 @@ ipintOp(_i64_extend_i32_u, macro()
     noti t1
     andq t1, t0
     pushInt64(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_trunc_f32_s, macro()
@@ -2724,8 +2552,7 @@ ipintOp(_i64_trunc_f32_s, macro()
 
     truncatef2qs ft0, t0
     pushInt64(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 
 end)
 
@@ -2741,8 +2568,7 @@ ipintOp(_i64_trunc_f32_u, macro()
 
     truncatef2q ft0, t0
     pushInt64(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 
 end)
 
@@ -2758,8 +2584,7 @@ ipintOp(_i64_trunc_f64_s, macro()
 
     truncated2qs ft0, t0
     pushInt64(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 
 end)
 
@@ -2775,35 +2600,31 @@ ipintOp(_i64_trunc_f64_u, macro()
 
     truncated2q ft0, t0
     pushInt64(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 
 end)
 
 ipintOp(_f32_convert_i32_s, macro()
     popInt32(t0)
-    andq 0xffffffff, t0
+    zxi2q t0, t0
     ci2fs t0, ft0
     pushFloat32(ft0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_convert_i32_u, macro()
     popInt32(t0)
-    andq 0xffffffff, t0
+    zxi2q t0, t0
     ci2f t0, ft0
     pushFloat32(ft0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_convert_i64_s, macro()
     popInt64(t0)
     cq2fs t0, ft0
     pushFloat32(ft0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_convert_i64_u, macro()
@@ -2814,42 +2635,37 @@ ipintOp(_f32_convert_i64_u, macro()
         cq2f t0, ft0
     end
     pushFloat32(ft0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_demote_f64, macro()
     popFloat64(ft0)
     cd2f ft0, ft0
     pushFloat32(ft0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_convert_i32_s, macro()
     popInt32(t0)
-    andq 0xffffffff, t0
+    zxi2q t0, t0
     ci2ds t0, ft0
     pushFloat64(ft0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_convert_i32_u, macro()
     popInt32(t0)
-    andq 0xffffffff, t0
+    zxi2q t0, t0
     ci2d t0, ft0
     pushFloat64(ft0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_convert_i64_s, macro()
     popInt64(t0)
     cq2ds t0, ft0
     pushFloat64(ft0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_convert_i64_u, macro()
@@ -2860,44 +2676,38 @@ ipintOp(_f64_convert_i64_u, macro()
         cq2d t0, ft0
     end
     pushFloat64(ft0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_promote_f32, macro()
     popFloat32(ft0)
     cf2d ft0, ft0
     pushFloat64(ft0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_reinterpret_f32, macro()
     popFloat32(ft0)
     ff2i ft0, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_reinterpret_f64, macro()
     popFloat64(ft0)
     fd2q ft0, t0
     pushInt64(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f32_reinterpret_i32, macro()
     # nop because of stack layout
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_f64_reinterpret_i64, macro()
     # nop because of stack layout
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_extend8_s, macro()
@@ -2905,8 +2715,7 @@ ipintOp(_i32_extend8_s, macro()
     popInt32(t0)
     sxb2i t0, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i32_extend16_s, macro()
@@ -2914,8 +2723,7 @@ ipintOp(_i32_extend16_s, macro()
     popInt32(t0)
     sxh2i t0, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_extend8_s, macro()
@@ -2923,8 +2731,7 @@ ipintOp(_i64_extend8_s, macro()
     popInt64(t0)
     sxb2q t0, t0
     pushInt64(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_extend16_s, macro()
@@ -2932,8 +2739,7 @@ ipintOp(_i64_extend16_s, macro()
     popInt64(t0)
     sxh2q t0, t0
     pushInt64(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_i64_extend32_s, macro()
@@ -2941,8 +2747,7 @@ ipintOp(_i64_extend32_s, macro()
     popInt64(t0)
     sxi2q t0, t0
     pushInt64(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 reservedOpcode(0xc5)
@@ -2974,8 +2779,7 @@ ipintOp(_ref_is_null, macro()
     popQuad(t0)
     cqeq t0, ValueNull, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_ref_func, macro()
@@ -2993,15 +2797,13 @@ ipintOp(_ref_eq, macro()
     popQuad(t1)
     cqeq t0, t1, t0
     pushInt32(t0)
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_ref_as_non_null, macro()
     loadq [sp], t0
     bqeq t0, ValueNull, _ipint_throw_NullRefAsNonNull
-    advancePC(1)
-    nextIPIntInstruction()
+    advancePCAndDispatch(1)
 end)
 
 ipintOp(_br_on_null, macro()
@@ -3067,87 +2869,73 @@ reservedOpcode(0xf8)
 reservedOpcode(0xf9)
 reservedOpcode(0xfa)
 
+macro dispatchPrefixedOpcode(opcodeLimit, dispatchBase)
+    biaeq t0, opcodeLimit, .nonexistent
+    leap _os_script_config_storage, t1
+    loadp dispatchBase[t1], t1
+    if ARM64 or ARM64E
+        addlshiftp t1, t0, (constexpr (WTF::fastLog2(JSC::IPInt::alignIPInt))), t0
+        jmp t0
+    elsif X86_64
+        lshiftq (constexpr (WTF::fastLog2(JSC::IPInt::alignIPInt))), t0
+        addq t1, t0
+        jmp t0
+    end
+
+.nonexistent:
+    break
+end
+
+macro dispatchGcOpcode()
+    # Security guarantee: always less than 30 (0x00 -> 0x1e)
+    dispatchPrefixedOpcode(0x1f, JSC::LLInt::OpcodeConfig::ipint_gc_dispatch_base)
+end
+
+macro dispatchConversionOpcode()
+    # Security guarantee: always less than 23 (0x00 -> 0x16)
+    dispatchPrefixedOpcode(0x17, JSC::LLInt::OpcodeConfig::ipint_conversion_dispatch_base)
+end
+
+macro dispatchSimdOpcode()
+    # Security guarantee: always less than 276 (0x00 -> 0x113, including relaxed SIMD)
+    dispatchPrefixedOpcode(0x114, JSC::LLInt::OpcodeConfig::ipint_simd_dispatch_base)
+end
+
+macro dispatchAtomicOpcode()
+    # Security guarantee: always less than 78 (0x00 -> 0x4e)
+    dispatchPrefixedOpcode(0x4f, JSC::LLInt::OpcodeConfig::ipint_atomic_dispatch_base)
+end
+
+macro decodeAndDispatchPrefixedOpcode(slowPath, dispatchOpcode)
+    loadb 1[PC], t0
+    bbaeq t0, 0x80, slowPath
+    leap 2[PC], t4
+    dispatchOpcode()
+end
+
+macro decodeAndDispatchPrefixedOpcodeSlow(dispatchOpcode)
+    leap 2[PC], t4
+    decodeMultiByteLEBVarUInt32(t0, t4, t1, t2)
+    dispatchOpcode()
+end
+
 # If the following four instructions are given more descriptive names,
 # the changes should be matched in IPINT_INSTRUCTIONS in Tools/lldb/debug_ipint.py
 
 ipintOp(_gc_prefix, macro()
-    leap 1[PC], t4
-    decodeLEBVarUInt(t0, t4, t1, t2)
-    # Security guarantee: always less than 30 (0x00 -> 0x1e)
-    biaeq t0, 0x1f, .ipint_gc_nonexistent
-    leap _os_script_config_storage, t1
-    loadp JSC::LLInt::OpcodeConfig::ipint_gc_dispatch_base[t1], t1
-    if ARM64 or ARM64E
-        addlshiftp t1, t0, (constexpr (WTF::fastLog2(JSC::IPInt::alignIPInt))), t0
-        jmp t0
-    elsif X86_64
-        lshiftq (constexpr (WTF::fastLog2(JSC::IPInt::alignIPInt))), t0
-        addq t1, t0
-        jmp t0
-    end
-
-.ipint_gc_nonexistent:
-    break
+    decodeAndDispatchPrefixedOpcode(.ipint_gc_prefix_slow_path, dispatchGcOpcode)
 end)
 
 ipintOp(_conversion_prefix, macro()
-    leap 1[PC], t4
-    decodeLEBVarUInt(t0, t4, t1, t2)
-    # Security guarantee: always less than 23 (0x00 -> 0x16)
-    biaeq t0, 0x17, .ipint_conversion_nonexistent
-    leap _os_script_config_storage, t1
-    loadp JSC::LLInt::OpcodeConfig::ipint_conversion_dispatch_base[t1], t1
-    if ARM64 or ARM64E
-        addlshiftp t1, t0, (constexpr (WTF::fastLog2(JSC::IPInt::alignIPInt))), t0
-        jmp t0
-    elsif X86_64
-        lshiftq (constexpr (WTF::fastLog2(JSC::IPInt::alignIPInt))), t0
-        addq t1, t0
-        jmp t0
-    end
-
-.ipint_conversion_nonexistent:
-    break
+    decodeAndDispatchPrefixedOpcode(.ipint_conversion_prefix_slow_path, dispatchConversionOpcode)
 end)
 
 ipintOp(_simd_prefix, macro()
-    leap 1[PC], t4
-    decodeLEBVarUInt(t0, t4, t1, t2)
-    # Security guarantee: always less than 276 (0x00 -> 0x113, including relaxed SIMD)
-    biaeq t0, 0x114, .ipint_simd_nonexistent
-    leap _os_script_config_storage, t1
-    loadp JSC::LLInt::OpcodeConfig::ipint_simd_dispatch_base[t1], t1
-    if ARM64 or ARM64E
-        addlshiftp t1, t0, (constexpr (WTF::fastLog2(JSC::IPInt::alignIPInt))), t0
-        jmp t0
-    elsif X86_64
-        lshiftq (constexpr (WTF::fastLog2(JSC::IPInt::alignIPInt))), t0
-        addq t1, t0
-        jmp t0
-    end
-
-.ipint_simd_nonexistent:
-    break
+    decodeAndDispatchPrefixedOpcode(.ipint_simd_prefix_slow_path, dispatchSimdOpcode)
 end)
 
 ipintOp(_atomic_prefix, macro()
-    leap 1[PC], t4
-    decodeLEBVarUInt(t0, t4, t1, t2)
-    # Security guarantee: always less than 78 (0x00 -> 0x4e)
-    biaeq t0, 0x4f, .ipint_atomic_nonexistent
-    leap _os_script_config_storage, t1
-    loadp JSC::LLInt::OpcodeConfig::ipint_atomic_dispatch_base[t1], t1
-    if ARM64 or ARM64E
-        addlshiftp t1, t0, (constexpr (WTF::fastLog2(JSC::IPInt::alignAtomicIPInt))), t0
-        jmp t0
-    elsif X86_64
-        lshiftq (constexpr (WTF::fastLog2(JSC::IPInt::alignAtomicIPInt))), t0
-        addq t1, t0
-        jmp t0
-    end
-
-.ipint_atomic_nonexistent:
-    break
+    decodeAndDispatchPrefixedOpcode(.ipint_atomic_prefix_slow_path, dispatchAtomicOpcode)
 end)
 
 reservedOpcode(0xff)
@@ -3181,17 +2969,27 @@ ipintOp(_struct_new_default, macro()
     nextIPIntInstruction()
 end)
 
-ipintOp(_struct_get, macro()
-    popQuad(a1)  # object
-    loadi IPInt::StructGetSetMetadata::fieldIndex[MC], a2  # field index
-    subp StackValueSize, sp  # allocate space for result
-    move sp, a3  # result location
-    operationCallMayThrow(macro() cCall4(_ipint_extern_struct_get) end)
-
+macro ipintStructGetTail()
     loadb IPInt::StructGetSetMetadata::length[MC], t0
     advancePCByReg(t0)
     advanceMC(constexpr (sizeof(IPInt::StructGetSetMetadata)))
     nextIPIntInstruction()
+end
+
+ipintOp(_struct_get, macro()
+    loadb IPInt::StructGetSetMetadata::inlineAccessSize[MC], t1
+    btiz t1, _ipint_struct_get_slow_path
+    loadq [sp], t0  # object
+    bqeq t0, ValueNull, _ipint_throw_NullAccess
+    loadi IPInt::StructGetSetMetadata::fieldOffset[MC], t2
+    bieq t1, 4, .load32
+    loadq [t0, t2], t0
+    jmp .done
+.load32:
+    loadi [t0, t2], t0
+.done:
+    storeq t0, [sp]
+    ipintStructGetTail()
 end)
 
 ipintOp(_struct_get_s, macro()
@@ -3200,37 +2998,35 @@ ipintOp(_struct_get_s, macro()
     subp StackValueSize, sp  # allocate space for result
     move sp, a3  # result location
     operationCallMayThrow(macro() cCall4(_ipint_extern_struct_get_s) end)
-
-    loadb IPInt::StructGetSetMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::StructGetSetMetadata)))
-    nextIPIntInstruction()
+    ipintStructGetTail()
 end)
 
 ipintOp(_struct_get_u, macro()
-    popQuad(a1)  # object
-    loadi IPInt::StructGetSetMetadata::fieldIndex[MC], a2  # field index
-    subp StackValueSize, sp  # allocate space for result
-    move sp, a3  # result location
-    operationCallMayThrow(macro() cCall4(_ipint_extern_struct_get) end)
-
-    loadb IPInt::StructGetSetMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::StructGetSetMetadata)))
-    nextIPIntInstruction()
+    jmp _ipint_struct_get_slow_path
 end)
 
-ipintOp(_struct_set, macro()
-    loadp StackValueSize[sp], a1  # object
-    loadi IPInt::StructGetSetMetadata::fieldIndex[MC], a2  # field index
-    move sp, a3
-    operationCallMayThrow(macro() cCall4(_ipint_extern_struct_set) end)
-
+macro ipintStructSetTail()
     loadb IPInt::StructGetSetMetadata::length[MC], t0
     addp 2 * StackValueSize, sp
     advancePCByReg(t0)
     advanceMC(constexpr (sizeof(IPInt::StructGetSetMetadata)))
     nextIPIntInstruction()
+end
+
+ipintOp(_struct_set, macro()
+    loadb IPInt::StructGetSetMetadata::inlineAccessSize[MC], t1
+    btiz t1, _ipint_struct_set_slow_path
+    loadq StackValueSize[sp], t0  # object
+    bqeq t0, ValueNull, _ipint_throw_NullAccess
+    loadi IPInt::StructGetSetMetadata::fieldOffset[MC], t2
+    loadq [sp], t3  # value
+    bieq t1, 4, .store32
+    storeq t3, [t0, t2]
+    jmp .done
+.store32:
+    storei t3, [t0, t2]
+.done:
+    ipintStructSetTail()
 end)
 
 ipintOp(_array_new, macro()
@@ -3308,56 +3104,65 @@ ipintOp(_array_new_elem, macro()
     nextIPIntInstruction()
 end)
 
-ipintOp(_array_get, macro()
-    loadi IPInt::ArrayGetSetMetadata::type[MC], a1  # type
-    move sp, a2 # all args on stack, result will be returned on stack
-    operationCallMayThrow(macro() cCall3(_ipint_extern_array_get) end)
-
+macro ipintArrayGetTail()
     addp StackValueSize, sp # 2 args - 1 result
-
     loadb IPInt::ArrayGetSetMetadata::length[MC], t0
     advancePCByReg(t0)
     advanceMC(constexpr (sizeof(IPInt::ArrayGetSetMetadata)))
     nextIPIntInstruction()
+end
+
+ipintOp(_array_get, macro()
+    loadb IPInt::ArrayGetSetMetadata::inlineAccessSize[MC], t2
+    btiz t2, _ipint_array_get_slow_path
+    loadq StackValueSize[sp], t0  # array
+    bqeq t0, ValueNull, _ipint_throw_NullAccess
+    loadi [sp], t1  # index
+    biaeq t1, JSWebAssemblyArray::m_size[t0], _ipint_array_get_slow_path
+    bieq t2, 4, .load32
+    loadq (constexpr (JSWebAssemblyArray::alignedOffsetOfData(8)))[t0, t1, 8], t0
+    jmp .done
+.load32:
+    loadi (constexpr (JSWebAssemblyArray::alignedOffsetOfData(4)))[t0, t1, 4], t0
+.done:
+    storeq t0, StackValueSize[sp]
+    ipintArrayGetTail()
 end)
 
 ipintOp(_array_get_s, macro()
     loadi IPInt::ArrayGetSetMetadata::type[MC], a1  # type
     move sp, a2 # all args on stack, result will be returned on stack
     operationCallMayThrow(macro() cCall3(_ipint_extern_array_get_s) end)
-
-    addp StackValueSize, sp # 2 args - 1 result
-
-    loadb IPInt::ArrayGetSetMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::ArrayGetSetMetadata)))
-    nextIPIntInstruction()
+    ipintArrayGetTail()
 end)
 
 ipintOp(_array_get_u, macro()
-    loadi IPInt::ArrayGetSetMetadata::type[MC], a1  # type
-    move sp, a2 # all args on stack, result will be returned on stack
-    operationCallMayThrow(macro() cCall3(_ipint_extern_array_get) end)
-
-    addp StackValueSize, sp # 2 args - 1 result
-
-    loadb IPInt::ArrayGetSetMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::ArrayGetSetMetadata)))
-    nextIPIntInstruction()
+    jmp _ipint_array_get_slow_path
 end)
 
-ipintOp(_array_set, macro()
-    loadi IPInt::ArrayGetSetMetadata::type[MC], a1  # type
-    move sp, a2  # stack pointer with all the arguments
-    operationCallMayThrow(macro() cCall3(_ipint_extern_array_set) end)
-
+macro ipintArraySetTail()
     addq StackValueSize * 3, sp
-
     loadb IPInt::ArrayGetSetMetadata::length[MC], t0
     advancePCByReg(t0)
     advanceMC(constexpr (sizeof(IPInt::ArrayGetSetMetadata)))
     nextIPIntInstruction()
+end
+
+ipintOp(_array_set, macro()
+    loadb IPInt::ArrayGetSetMetadata::inlineAccessSize[MC], t2
+    btiz t2, _ipint_array_set_slow_path
+    loadq 2 * StackValueSize[sp], t0  # array
+    bqeq t0, ValueNull, _ipint_throw_NullAccess
+    loadi StackValueSize[sp], t1  # index
+    biaeq t1, JSWebAssemblyArray::m_size[t0], _ipint_array_set_slow_path
+    loadq [sp], t3  # value
+    bieq t2, 4, .store32
+    storeq t3, (constexpr (JSWebAssemblyArray::alignedOffsetOfData(8)))[t0, t1, 8]
+    jmp .done
+.store32:
+    storei t3, (constexpr (JSWebAssemblyArray::alignedOffsetOfData(4)))[t0, t1, 4]
+.done:
+    ipintArraySetTail()
 end)
 
 ipintOp(_array_len, macro()
@@ -3365,9 +3170,8 @@ ipintOp(_array_len, macro()
     bqeq t0, ValueNull, _ipint_throw_NullAccess
     loadi JSWebAssemblyArray::m_size[t0], t0
     pushInt32(t0)
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
+    loadbAndAdvance(MC, t0)
     advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
     nextIPIntInstruction()
 end)
 
@@ -3377,9 +3181,8 @@ ipintOp(_array_fill, macro()
 
     addp StackValueSize * 4, sp
 
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
+    loadbAndAdvance(MC, t0)
     advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
     nextIPIntInstruction()
 end)
 
@@ -3389,9 +3192,8 @@ ipintOp(_array_copy, macro()
 
     addp StackValueSize * 5, sp
 
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
+    loadbAndAdvance(MC, t0)
     advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
     nextIPIntInstruction()
 end)
 
@@ -3513,17 +3315,15 @@ ipintOp(_any_convert_extern, macro()
     popQuad(a1)
     operationCall(macro() cCall2(_ipint_extern_any_convert_extern) end)
     pushQuad(r0)
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
+    loadbAndAdvance(MC, t0)
     advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
     nextIPIntInstruction()
 end)
 
 ipintOp(_extern_convert_any, macro()
     # do nothing
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
+    loadbAndAdvance(MC, t0)
     advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
     nextIPIntInstruction()
 end)
 
@@ -3534,9 +3334,8 @@ ipintOp(_ref_i31, macro()
     orq TagNumber, t0
     pushQuad(t0)
 
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
+    loadbAndAdvance(MC, t0)
     advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
     nextIPIntInstruction()
 end)
 
@@ -3545,9 +3344,8 @@ ipintOp(_i31_get_s, macro()
     bqeq t0, ValueNull, _ipint_throw_NullI31Get
     pushInt32(t0)
 
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
+    loadbAndAdvance(MC, t0)
     advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
     nextIPIntInstruction()
 end)
 
@@ -3557,9 +3355,8 @@ ipintOp(_i31_get_u, macro()
     andq 0x7fffffff, t0
     pushInt32(t0)
 
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
+    loadbAndAdvance(MC, t0)
     advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
     nextIPIntInstruction()
 end)
 
@@ -3579,28 +3376,24 @@ ipintOp(_i32_trunc_sat_f32_s, macro()
     bfgtequn ft0, ft1, .ipint_i32_trunc_sat_f32_s_outOfBoundsTruncSatMax
 
     truncatef2is ft0, t0
-    pushInt32(t0)
 
 .end:
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
+    pushInt32(t0)
+    loadbAndAdvance(MC, t1)
+    advancePCByReg(t1)
     nextIPIntInstruction()
 
 .ipint_i32_trunc_sat_f32_s_outOfBoundsTruncSatMinOrNaN:
     bfeq ft0, ft0, .ipint_i32_trunc_sat_f32_s_outOfBoundsTruncSatMin
     move 0, t0
-    pushInt32(t0)
     jmp .end
 
 .ipint_i32_trunc_sat_f32_s_outOfBoundsTruncSatMax:
     move (constexpr INT32_MAX), t0
-    pushInt32(t0)
     jmp .end
 
 .ipint_i32_trunc_sat_f32_s_outOfBoundsTruncSatMin:
     move (constexpr INT32_MIN), t0
-    pushInt32(t0)
     jmp .end
 end)
 
@@ -3616,22 +3409,19 @@ ipintOp(_i32_trunc_sat_f32_u, macro()
     bfgtequn ft0, ft1, .ipint_i32_trunc_sat_f32_u_outOfBoundsTruncSatMax
 
     truncatef2i ft0, t0
-    pushInt32(t0)
 
 .end:
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
+    pushInt32(t0)
+    loadbAndAdvance(MC, t1)
+    advancePCByReg(t1)
     nextIPIntInstruction()
 
 .ipint_i32_trunc_sat_f32_u_outOfBoundsTruncSatMin:
     move 0, t0
-    pushInt32(t0)
     jmp .end
 
 .ipint_i32_trunc_sat_f32_u_outOfBoundsTruncSatMax:
     move (constexpr UINT32_MAX), t0
-    pushInt32(t0)
     jmp .end
 end)
 
@@ -3647,28 +3437,24 @@ ipintOp(_i32_trunc_sat_f64_s, macro()
     bdgtequn ft0, ft1, .ipint_i32_trunc_sat_f64_s_outOfBoundsTruncSatMax
 
     truncated2is ft0, t0
-    pushInt32(t0)
 
 .end:
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
+    pushInt32(t0)
+    loadbAndAdvance(MC, t1)
+    advancePCByReg(t1)
     nextIPIntInstruction()
 
 .ipint_i32_trunc_sat_f64_s_outOfBoundsTruncSatMinOrNaN:
     bdeq ft0, ft0, .ipint_i32_trunc_sat_f64_s_outOfBoundsTruncSatMin
     move 0, t0
-    pushInt32(t0)
     jmp .end
 
 .ipint_i32_trunc_sat_f64_s_outOfBoundsTruncSatMax:
     move (constexpr INT32_MAX), t0
-    pushInt32(t0)
     jmp .end
 
 .ipint_i32_trunc_sat_f64_s_outOfBoundsTruncSatMin:
     move (constexpr INT32_MIN), t0
-    pushInt32(t0)
     jmp .end
 end)
 
@@ -3684,22 +3470,19 @@ ipintOp(_i32_trunc_sat_f64_u, macro()
     bdgtequn ft0, ft1, .ipint_i32_trunc_sat_f64_u_outOfBoundsTruncSatMax
 
     truncated2i ft0, t0
-    pushInt32(t0)
 
 .end:
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
+    pushInt32(t0)
+    loadbAndAdvance(MC, t1)
+    advancePCByReg(t1)
     nextIPIntInstruction()
 
 .ipint_i32_trunc_sat_f64_u_outOfBoundsTruncSatMin:
     move 0, t0
-    pushInt32(t0)
     jmp .end
 
 .ipint_i32_trunc_sat_f64_u_outOfBoundsTruncSatMax:
     move (constexpr UINT32_MAX), t0
-    pushInt32(t0)
     jmp .end
 end)
 
@@ -3715,28 +3498,24 @@ ipintOp(_i64_trunc_sat_f32_s, macro()
     bfgtequn ft0, ft1, .ipint_i64_trunc_sat_f32_s_outOfBoundsTruncSatMax
 
     truncatef2qs ft0, t0
-    pushInt64(t0)
 
 .end:
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
+    pushInt64(t0)
+    loadbAndAdvance(MC, t1)
+    advancePCByReg(t1)
     nextIPIntInstruction()
 
 .ipint_i64_trunc_sat_f32_s_outOfBoundsTruncSatMinOrNaN:
     bfeq ft0, ft0, .ipint_i64_trunc_sat_f32_s_outOfBoundsTruncSatMin
     move 0, t0
-    pushInt64(t0)
     jmp .end
 
 .ipint_i64_trunc_sat_f32_s_outOfBoundsTruncSatMax:
     move (constexpr INT64_MAX), t0
-    pushInt64(t0)
     jmp .end
 
 .ipint_i64_trunc_sat_f32_s_outOfBoundsTruncSatMin:
     move (constexpr INT64_MIN), t0
-    pushInt64(t0)
     jmp .end
 end)
 
@@ -3752,22 +3531,19 @@ ipintOp(_i64_trunc_sat_f32_u, macro()
     bfgtequn ft0, ft1, .ipint_i64_trunc_sat_f32_u_outOfBoundsTruncSatMax
 
     truncatef2q ft0, t0
-    pushInt64(t0)
 
 .end:
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
+    pushInt64(t0)
+    loadbAndAdvance(MC, t1)
+    advancePCByReg(t1)
     nextIPIntInstruction()
 
 .ipint_i64_trunc_sat_f32_u_outOfBoundsTruncSatMin:
     move 0, t0
-    pushInt64(t0)
     jmp .end
 
 .ipint_i64_trunc_sat_f32_u_outOfBoundsTruncSatMax:
     move (constexpr UINT64_MAX), t0
-    pushInt64(t0)
     jmp .end
 end)
 
@@ -3782,28 +3558,24 @@ ipintOp(_i64_trunc_sat_f64_s, macro()
     bdgtequn ft0, ft1, .ipint_i64_trunc_sat_f64_s_outOfBoundsTruncSatMax
 
     truncated2qs ft0, t0
-    pushInt64(t0)
 
 .end:
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
+    pushInt64(t0)
+    loadbAndAdvance(MC, t1)
+    advancePCByReg(t1)
     nextIPIntInstruction()
 
 .ipint_i64_trunc_sat_f64_s_outOfBoundsTruncSatMinOrNaN:
     bdeq ft0, ft0, .ipint_i64_trunc_sat_f64_s_outOfBoundsTruncSatMin
     move 0, t0
-    pushInt64(t0)
     jmp .end
 
 .ipint_i64_trunc_sat_f64_s_outOfBoundsTruncSatMax:
     move (constexpr INT64_MAX), t0
-    pushInt64(t0)
     jmp .end
 
 .ipint_i64_trunc_sat_f64_s_outOfBoundsTruncSatMin:
     move (constexpr INT64_MIN), t0
-    pushInt64(t0)
     jmp .end
 end)
 
@@ -3819,22 +3591,19 @@ ipintOp(_i64_trunc_sat_f64_u, macro()
     bdgtequn ft0, ft1, .ipint_i64_trunc_sat_f64_u_outOfBoundsTruncSatMax
 
     truncated2q ft0, t0
-    pushInt64(t0)
 
 .end:
-    loadb IPInt::InstructionLengthMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::InstructionLengthMetadata)))
+    pushInt64(t0)
+    loadbAndAdvance(MC, t1)
+    advancePCByReg(t1)
     nextIPIntInstruction()
 
 .ipint_i64_trunc_sat_f64_u_outOfBoundsTruncSatMin:
     move 0, t0
-    pushInt64(t0)
     jmp .end
 
 .ipint_i64_trunc_sat_f64_u_outOfBoundsTruncSatMax:
     move (constexpr UINT64_MAX), t0
-    pushInt64(t0)
     jmp .end
 end)
 
@@ -4176,12 +3945,38 @@ macro simdLoadSplat64()
     end
 end
 
+# A scalar FP load clears the upper lanes of the vector register on ARM64 and X86_64.
+macro simdLoad32Zero()
+    if ARM64 or ARM64E or X86_64
+        loadf [t0], ft0
+        pushVec(ft0)
+    else
+        loadi [t0], t0
+        subp V128ISize, sp
+        storei t0, [sp]
+        storei 0, 4[sp]
+        storeq 0, 8[sp]
+    end
+end
+
+macro simdLoad64Zero()
+    if ARM64 or ARM64E or X86_64
+        loadd [t0], ft0
+        pushVec(ft0)
+    else
+        loadq [t0], t0
+        subp V128ISize, sp
+        storeq t0, [sp]
+        storeq 0, 8[sp]
+    end
+end
+
 # 0xFD 0x00 - 0xFD 0x0B: memory
 
 ipintOp(_simd_v128_load_mem, macro()
     # v128.load
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 16, t1, t2, .simd_v128_load_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 16, t1, t2, .simd_v128_load_slow_path)
     loadv [t0], v0
     pushVec(v0)
     leap 2[t4], PC
@@ -4190,8 +3985,8 @@ end)
 
 ipintOp(_simd_v128_load_8x8s_mem, macro()
     # v128.load8x8_s
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .simd_v128_load_8x8s_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .simd_v128_load_8x8s_slow_path)
     simdLoad8x8s()
     pushVec(v0)
     leap 2[t4], PC
@@ -4200,8 +3995,8 @@ end)
 
 ipintOp(_simd_v128_load_8x8u_mem, macro()
     # v128.load8x8_u
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .simd_v128_load_8x8u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .simd_v128_load_8x8u_slow_path)
     simdLoad8x8u()
     pushVec(v0)
     leap 2[t4], PC
@@ -4210,8 +4005,8 @@ end)
 
 ipintOp(_simd_v128_load_16x4s_mem, macro()
     # v128.load16x4_s
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .simd_v128_load_16x4s_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .simd_v128_load_16x4s_slow_path)
     simdLoad16x4s()
     pushVec(v0)
     leap 2[t4], PC
@@ -4220,8 +4015,8 @@ end)
 
 ipintOp(_simd_v128_load_16x4u_mem, macro()
     # v128.load16x4_u
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .simd_v128_load_16x4u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .simd_v128_load_16x4u_slow_path)
     simdLoad16x4u()
     pushVec(v0)
     leap 2[t4], PC
@@ -4230,8 +4025,8 @@ end)
 
 ipintOp(_simd_v128_load_32x2s_mem, macro()
     # v128.load32x2_s
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .simd_v128_load_32x2s_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .simd_v128_load_32x2s_slow_path)
     simdLoad32x2s()
     pushVec(v0)
     leap 2[t4], PC
@@ -4240,8 +4035,8 @@ end)
 
 ipintOp(_simd_v128_load_32x2u_mem, macro()
     # v128.load32x2_u
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .simd_v128_load_32x2u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .simd_v128_load_32x2u_slow_path)
     simdLoad32x2u()
     pushVec(v0)
     leap 2[t4], PC
@@ -4250,8 +4045,8 @@ end)
 
 ipintOp(_simd_v128_load8_splat_mem, macro()
     # v128.load8_splat
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .simd_v128_load8_splat_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .simd_v128_load8_splat_slow_path)
     simdLoadSplat8()
     pushVec(v0)
     leap 2[t4], PC
@@ -4260,8 +4055,8 @@ end)
 
 ipintOp(_simd_v128_load16_splat_mem, macro()
     # v128.load16_splat
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .simd_v128_load16_splat_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .simd_v128_load16_splat_slow_path)
     simdLoadSplat16()
     pushVec(v0)
     leap 2[t4], PC
@@ -4270,8 +4065,8 @@ end)
 
 ipintOp(_simd_v128_load32_splat_mem, macro()
     # v128.load32_splat
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .simd_v128_load32_splat_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .simd_v128_load32_splat_slow_path)
     simdLoadSplat32()
     pushVec(v0)
     leap 2[t4], PC
@@ -4280,8 +4075,8 @@ end)
 
 ipintOp(_simd_v128_load64_splat_mem, macro()
     # v128.load64_splat
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .simd_v128_load64_splat_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .simd_v128_load64_splat_slow_path)
     simdLoadSplat64()
     pushVec(v0)
     leap 2[t4], PC
@@ -4291,8 +4086,8 @@ end)
 ipintOp(_simd_v128_store_mem, macro()
     # v128.store
     popVec(v0)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 16, t1, t2, .simd_v128_store_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 16, t1, t2, .simd_v128_store_slow_path)
     storev v0, [t0]
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -5556,8 +5351,8 @@ end)
 
 ipintOp(_simd_v128_load8_lane_mem, macro()
     popVec(v0)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .simd_v128_load8_lane_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .simd_v128_load8_lane_slow_path)
     loadb [t0], t0
     loadb 2[t4], t1
     andi ImmLaneIdx16Mask, t1
@@ -5569,8 +5364,8 @@ end)
 
 ipintOp(_simd_v128_load16_lane_mem, macro()
     popVec(v0)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .simd_v128_load16_lane_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .simd_v128_load16_lane_slow_path)
     loadh [t0], t0
     loadb 2[t4], t1
     andi ImmLaneIdx8Mask, t1
@@ -5582,8 +5377,8 @@ end)
 
 ipintOp(_simd_v128_load32_lane_mem, macro()
     popVec(v0)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .simd_v128_load32_lane_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .simd_v128_load32_lane_slow_path)
     loadi [t0], t0
     loadb 2[t4], t1
     andi ImmLaneIdx4Mask, t1
@@ -5595,8 +5390,8 @@ end)
 
 ipintOp(_simd_v128_load64_lane_mem, macro()
     popVec(v0)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .simd_v128_load64_lane_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .simd_v128_load64_lane_slow_path)
     loadq [t0], t0
     loadb 2[t4], t1
     andi ImmLaneIdx2Mask, t1
@@ -5609,8 +5404,8 @@ end)
 ipintOp(_simd_v128_store8_lane_mem, macro()
     # Stack: [addr, v128] with v128 on top. Pop both, parse memarg, extract lane, store.
     popVec(v0)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .simd_v128_store8_lane_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .simd_v128_store8_lane_slow_path)
     loadb 2[t4], t1
     andi ImmLaneIdx16Mask, t1
     # Extract byte from v0 via temp push
@@ -5624,8 +5419,8 @@ end)
 
 ipintOp(_simd_v128_store16_lane_mem, macro()
     popVec(v0)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .simd_v128_store16_lane_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .simd_v128_store16_lane_slow_path)
     loadb 2[t4], t1
     andi ImmLaneIdx8Mask, t1
     pushVec(v0)
@@ -5638,8 +5433,8 @@ end)
 
 ipintOp(_simd_v128_store32_lane_mem, macro()
     popVec(v0)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .simd_v128_store32_lane_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .simd_v128_store32_lane_slow_path)
     loadb 2[t4], t1
     andi ImmLaneIdx4Mask, t1
     pushVec(v0)
@@ -5652,8 +5447,8 @@ end)
 
 ipintOp(_simd_v128_store64_lane_mem, macro()
     popVec(v0)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .simd_v128_store64_lane_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .simd_v128_store64_lane_slow_path)
     loadb 2[t4], t1
     andi ImmLaneIdx2Mask, t1
     pushVec(v0)
@@ -5666,25 +5461,18 @@ end)
 
 ipintOp(_simd_v128_load32_zero_mem, macro()
     # v128.load32_zero - load 32-bit value from memory and zero-pad to 128 bits
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .simd_v128_load32_zero_slow_path)
-    loadi [t0], t0
-    subp V128ISize, sp
-    storei t0, [sp]
-    storei 0, 4[sp]
-    storeq 0, 8[sp]
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .simd_v128_load32_zero_slow_path)
+    simdLoad32Zero()
     leap 2[t4], PC
     nextIPIntInstruction()
 end)
 
 ipintOp(_simd_v128_load64_zero_mem, macro()
     # v128.load64_zero - load 64-bit value from memory and zero-pad to 128 bits
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .simd_v128_load64_zero_slow_path)
-    loadq [t0], t0
-    subp V128ISize, sp
-    storeq t0, [sp]
-    storeq 0, 8[sp]
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .simd_v128_load64_zero_slow_path)
+    simdLoad64Zero()
     leap 2[t4], PC
     nextIPIntInstruction()
 end)
@@ -9984,101 +9772,118 @@ macro doI64AtomicRmwXchg32(mem, val, memCopy, scratch)
     end
 end
 
-macro doI32AtomicCmpxchg(mem, expected, newVal, memCopy, scratch)
-    checkAlignment4(mem, _ipint_throw_UnalignedMemoryAccess)
-    move mem, memCopy
-    move expected, mem
-    andq 0xffffffff, mem
-    if ARM64E or X86_64
-        atomicweakcasi mem, newVal, [memCopy]
-    elsif ARM64
-        weakCASExchangeInt(memCopy, newVal, mem, scratch, expected)
-    else
-        error
-    end
+# On plain ARM64 the CAS retry loop lives out of line (_ipint_weak_cas_exchange_* below) and is
+# reached by `call`, so it cannot take its operands as macro parameters. Both it and the cmpxchg
+# opcode bodies take their registers from here so that the two cannot drift apart.
+macro withCmpxchgRegisters(fn)
+    # mem carries the address in and the loaded value out; expected is dead once the opcode
+    # prologue has narrowed it into mem, so the retry loop reuses it as a second scratch.
+    fn(t0, t3, t7, t2, t1)
 end
 
-macro doI64AtomicCmpxchg(mem, expected, newVal, memCopy, scratch)
-    checkAlignment8(mem, _ipint_throw_UnalignedMemoryAccess)
-    move mem, memCopy
-    move expected, mem
-    if ARM64E or X86_64
-        atomicweakcasq mem, newVal, [memCopy]
-    elsif ARM64
-        weakCASExchangeQuad(memCopy, newVal, mem, scratch, expected)
-    else
-        error
-    end
+macro doI32AtomicCmpxchg()
+    withCmpxchgRegisters(macro (mem, expected, newVal, memCopy, scratch)
+        checkAlignment4(mem, _ipint_throw_UnalignedMemoryAccess)
+        move mem, memCopy
+        zxi2q expected, mem
+        if ARM64E or X86_64
+            atomicweakcasi mem, newVal, [memCopy]
+        elsif ARM64
+            call _ipint_weak_cas_exchange_int
+        else
+            error
+        end
+    end)
 end
 
-macro doI32AtomicCmpxchg8(mem, expected, newVal, memCopy, scratch)
-    noAlignmentCheck(mem, _ipint_throw_UnalignedMemoryAccess)
-    move mem, memCopy
-    move expected, mem
-    andq 0xff, mem
-    if ARM64E or X86_64
-        atomicweakcasb mem, newVal, [memCopy]
-    elsif ARM64
-        weakCASExchangeByte(memCopy, newVal, mem, scratch, expected)
-    else
-        error
-    end
+macro doI64AtomicCmpxchg()
+    withCmpxchgRegisters(macro (mem, expected, newVal, memCopy, scratch)
+        checkAlignment8(mem, _ipint_throw_UnalignedMemoryAccess)
+        move mem, memCopy
+        move expected, mem
+        if ARM64E or X86_64
+            atomicweakcasq mem, newVal, [memCopy]
+        elsif ARM64
+            call _ipint_weak_cas_exchange_quad
+        else
+            error
+        end
+    end)
 end
 
-macro doI32AtomicCmpxchg16(mem, expected, newVal, memCopy, scratch)
-    checkAlignment2(mem, _ipint_throw_UnalignedMemoryAccess)
-    move mem, memCopy
-    move expected, mem
-    andq 0xffff, mem
-    if ARM64E or X86_64
-        atomicweakcash mem, newVal, [memCopy]
-    elsif ARM64
-        weakCASExchangeHalf(memCopy, newVal, mem, scratch, expected)
-    else
-        error
-    end
+macro doI32AtomicCmpxchg8()
+    withCmpxchgRegisters(macro (mem, expected, newVal, memCopy, scratch)
+        noAlignmentCheck(mem, _ipint_throw_UnalignedMemoryAccess)
+        move mem, memCopy
+        andi expected, 0xff, mem
+        if ARM64E or X86_64
+            atomicweakcasb mem, newVal, [memCopy]
+        elsif ARM64
+            call _ipint_weak_cas_exchange_byte
+        else
+            error
+        end
+    end)
 end
 
-macro doI64AtomicCmpxchg8(mem, expected, newVal, memCopy, scratch)
-    noAlignmentCheck(mem, _ipint_throw_UnalignedMemoryAccess)
-    move mem, memCopy
-    move expected, mem
-    andq 0xff, mem
-    if ARM64E or X86_64
-        atomicweakcasb mem, newVal, [memCopy]
-    elsif ARM64
-        weakCASExchangeByte(memCopy, newVal, mem, scratch, expected)
-    else
-        error
-    end
+macro doI32AtomicCmpxchg16()
+    withCmpxchgRegisters(macro (mem, expected, newVal, memCopy, scratch)
+        checkAlignment2(mem, _ipint_throw_UnalignedMemoryAccess)
+        move mem, memCopy
+        andi expected, 0xffff, mem
+        if ARM64E or X86_64
+            atomicweakcash mem, newVal, [memCopy]
+        elsif ARM64
+            call _ipint_weak_cas_exchange_half
+        else
+            error
+        end
+    end)
 end
 
-macro doI64AtomicCmpxchg16(mem, expected, newVal, memCopy, scratch)
-    checkAlignment2(mem, _ipint_throw_UnalignedMemoryAccess)
-    move mem, memCopy
-    move expected, mem
-    andq 0xffff, mem
-    if ARM64E or X86_64
-        atomicweakcash mem, newVal, [memCopy]
-    elsif ARM64
-        weakCASExchangeHalf(memCopy, newVal, mem, scratch, expected)
-    else
-        error
-    end
+macro doI64AtomicCmpxchg8()
+    withCmpxchgRegisters(macro (mem, expected, newVal, memCopy, scratch)
+        noAlignmentCheck(mem, _ipint_throw_UnalignedMemoryAccess)
+        move mem, memCopy
+        andi expected, 0xff, mem
+        if ARM64E or X86_64
+            atomicweakcasb mem, newVal, [memCopy]
+        elsif ARM64
+            call _ipint_weak_cas_exchange_byte
+        else
+            error
+        end
+    end)
 end
 
-macro doI64AtomicCmpxchg32(mem, expected, newVal, memCopy, scratch)
-    checkAlignment4(mem, _ipint_throw_UnalignedMemoryAccess)
-    move mem, memCopy
-    move expected, mem
-    andq 0xffffffff, mem
-    if ARM64E or X86_64
-        atomicweakcasi mem, newVal, [memCopy]
-    elsif ARM64
-        weakCASExchangeInt(memCopy, newVal, mem, scratch, expected)
-    else
-        error
-    end
+macro doI64AtomicCmpxchg16()
+    withCmpxchgRegisters(macro (mem, expected, newVal, memCopy, scratch)
+        checkAlignment2(mem, _ipint_throw_UnalignedMemoryAccess)
+        move mem, memCopy
+        andi expected, 0xffff, mem
+        if ARM64E or X86_64
+            atomicweakcash mem, newVal, [memCopy]
+        elsif ARM64
+            call _ipint_weak_cas_exchange_half
+        else
+            error
+        end
+    end)
+end
+
+macro doI64AtomicCmpxchg32()
+    withCmpxchgRegisters(macro (mem, expected, newVal, memCopy, scratch)
+        checkAlignment4(mem, _ipint_throw_UnalignedMemoryAccess)
+        move mem, memCopy
+        zxi2q expected, mem
+        if ARM64E or X86_64
+            atomicweakcasi mem, newVal, [memCopy]
+        elsif ARM64
+            call _ipint_weak_cas_exchange_int
+        else
+            error
+        end
+    end)
 end
 
 ipintAtomicOp(_memory_atomic_notify, macro()
@@ -10103,69 +9908,11 @@ ipintAtomicOp(_memory_atomic_notify, macro()
 end)
 
 ipintAtomicOp(_memory_atomic_wait32, macro()
-    # starting at sp: timeout, value, pointer
-    loadb IPInt::AtomicMemoryAccessMetadata::memoryIndex[MC], t0
-    pushInt32(t0)
-    loadq (StackValueSize * 3)[sp], t0
-    btbnz JSWebAssemblyInstance::m_cachedIsMemory64[wasmInstance], .pointerIsMemory64
-    zxi2q t0, t0
-.pointerIsMemory64:
-    loadq IPInt::AtomicMemoryAccessMetadata::offset[MC], t1
-    baddpc(t1, t0, _ipint_throw_OutOfBoundsMemoryAccess)
-    storeq t0, (StackValueSize * 3)[sp] # replace pointer with pointer + offset
-
-    # Push callee/cfr/PC/MC for debugger; operands shift to args[4..7].
-    subq (StackValueSize * 4), sp
-    storeq ws0, (StackValueSize * 0)[sp]  # args[0] = IPIntCallee*
-    storeq cfr, (StackValueSize * 1)[sp]  # args[1] = cfr
-    storeq PC,  (StackValueSize * 2)[sp]  # args[2] = PC
-    storeq MC,  (StackValueSize * 3)[sp]  # args[3] = MC
-
-    move sp, a1
-
-    operationCall(macro() cCall2(_ipint_extern_memory_atomic_wait32) end)
-    bilt r0, 0, _ipint_throw_OutOfBoundsMemoryAccess
-
-    addq (StackValueSize * 8), sp
-
-    pushInt32(r0)
-    loadb IPInt::AtomicMemoryAccessMetadata::instructionLength[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::AtomicMemoryAccessMetadata)))
-    nextIPIntInstruction()
+    jmp _ipint_op_memory_atomic_wait32
 end)
 
 ipintAtomicOp(_memory_atomic_wait64, macro()
-    # starting at sp: timeout, value, pointer
-    loadb IPInt::AtomicMemoryAccessMetadata::memoryIndex[MC], t0
-    pushInt32(t0)
-    loadq (StackValueSize * 3)[sp], t0
-    btbnz JSWebAssemblyInstance::m_cachedIsMemory64[wasmInstance], .pointerIsMemory64
-    zxi2q t0, t0
-.pointerIsMemory64:
-    loadq IPInt::AtomicMemoryAccessMetadata::offset[MC], t1
-    baddpc(t1, t0, _ipint_throw_OutOfBoundsMemoryAccess)
-    storeq t0, (StackValueSize * 3)[sp] # replace pointer with pointer + offset
-
-    # Push callee/cfr/PC/MC for debugger; operands shift to args[4..7].
-    subq (StackValueSize * 4), sp
-    storeq ws0, (StackValueSize * 0)[sp]  # args[0] = IPIntCallee*
-    storeq cfr, (StackValueSize * 1)[sp]  # args[1] = cfr
-    storeq PC,  (StackValueSize * 2)[sp]  # args[2] = PC
-    storeq MC,  (StackValueSize * 3)[sp]  # args[3] = MC
-
-    move sp, a1
-
-    operationCall(macro() cCall2(_ipint_extern_memory_atomic_wait64) end)
-    bilt r0, 0, _ipint_throw_OutOfBoundsMemoryAccess
-
-    addq (StackValueSize * 8), sp
-
-    pushInt32(r0)
-    loadb IPInt::AtomicMemoryAccessMetadata::instructionLength[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::AtomicMemoryAccessMetadata)))
-    nextIPIntInstruction()
+    jmp _ipint_op_memory_atomic_wait64
 end)
 
 ipintAtomicOp(_atomic_fence, macro()
@@ -10188,8 +9935,8 @@ reservedAtomicOpcode(atomic_0xe)
 reservedAtomicOpcode(atomic_0xf)
 
 ipintAtomicOp(_i32_atomic_load, macro()
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i32_atomic_load_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i32_atomic_load_slow_path)
     doI32AtomicLoad(t0, t2)
     pushInt32(t2)
     leap 2[t4], PC
@@ -10197,8 +9944,8 @@ ipintAtomicOp(_i32_atomic_load, macro()
 end)
 
 ipintAtomicOp(_i64_atomic_load, macro()
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .ipint_i64_atomic_load_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .ipint_i64_atomic_load_slow_path)
     doI64AtomicLoad(t0, t2)
     pushInt64(t2)
     leap 2[t4], PC
@@ -10206,8 +9953,8 @@ ipintAtomicOp(_i64_atomic_load, macro()
 end)
 
 ipintAtomicOp(_i32_atomic_load8_u, macro()
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i32_atomic_load8_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i32_atomic_load8_u_slow_path)
     doI32AtomicLoad8(t0, t2)
     pushInt32(t2)
     leap 2[t4], PC
@@ -10215,8 +9962,8 @@ ipintAtomicOp(_i32_atomic_load8_u, macro()
 end)
 
 ipintAtomicOp(_i32_atomic_load16_u, macro()
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i32_atomic_load16_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i32_atomic_load16_u_slow_path)
     doI32AtomicLoad16(t0, t2)
     pushInt32(t2)
     leap 2[t4], PC
@@ -10224,8 +9971,8 @@ ipintAtomicOp(_i32_atomic_load16_u, macro()
 end)
 
 ipintAtomicOp(_i64_atomic_load8_u, macro()
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i64_atomic_load8_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i64_atomic_load8_u_slow_path)
     doI64AtomicLoad8(t0, t2)
     pushInt64(t2)
     leap 2[t4], PC
@@ -10233,8 +9980,8 @@ ipintAtomicOp(_i64_atomic_load8_u, macro()
 end)
 
 ipintAtomicOp(_i64_atomic_load16_u, macro()
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i64_atomic_load16_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i64_atomic_load16_u_slow_path)
     doI64AtomicLoad16(t0, t2)
     pushInt64(t2)
     leap 2[t4], PC
@@ -10242,8 +9989,8 @@ ipintAtomicOp(_i64_atomic_load16_u, macro()
 end)
 
 ipintAtomicOp(_i64_atomic_load32_u, macro()
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i64_atomic_load32_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i64_atomic_load32_u_slow_path)
     doI64AtomicLoad32(t0, t2)
     pushInt64(t2)
     leap 2[t4], PC
@@ -10252,8 +9999,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_store, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i32_atomic_store_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i32_atomic_store_slow_path)
     doI32AtomicStore(t0, t3, t2, t1)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10261,8 +10008,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_store, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .ipint_i64_atomic_store_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .ipint_i64_atomic_store_slow_path)
     doI64AtomicStore(t0, t3, t2, t1)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10270,8 +10017,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_store8_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i32_atomic_store8_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i32_atomic_store8_u_slow_path)
     doI32AtomicStore8(t0, t3, t2, t1)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10279,8 +10026,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_store16_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i32_atomic_store16_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i32_atomic_store16_u_slow_path)
     doI32AtomicStore16(t0, t3, t2, t1)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10288,8 +10035,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_store8_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i64_atomic_store8_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i64_atomic_store8_u_slow_path)
     doI64AtomicStore8(t0, t3, t2, t1)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10297,8 +10044,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_store16_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i64_atomic_store16_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i64_atomic_store16_u_slow_path)
     doI64AtomicStore16(t0, t3, t2, t1)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10306,8 +10053,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_store32_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i64_atomic_store32_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i64_atomic_store32_u_slow_path)
     doI64AtomicStore32(t0, t3, t2, t1)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10315,8 +10062,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw_add, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_add_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_add_slow_path)
     doI32AtomicRmwAdd(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10325,8 +10072,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw_add, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_add_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_add_slow_path)
     doI64AtomicRmwAdd(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10335,8 +10082,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw8_add_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_add_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_add_u_slow_path)
     doI32AtomicRmwAdd8(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10345,8 +10092,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw16_add_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_add_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_add_u_slow_path)
     doI32AtomicRmwAdd16(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10355,8 +10102,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw8_add_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_add_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_add_u_slow_path)
     doI64AtomicRmwAdd8(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10365,8 +10112,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw16_add_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_add_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_add_u_slow_path)
     doI64AtomicRmwAdd16(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10375,8 +10122,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw32_add_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_add_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_add_u_slow_path)
     doI64AtomicRmwAdd32(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10385,8 +10132,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw_sub, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_sub_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_sub_slow_path)
     doI32AtomicRmwSub(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10395,8 +10142,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw_sub, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_sub_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_sub_slow_path)
     doI64AtomicRmwSub(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10405,8 +10152,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw8_sub_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_sub_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_sub_u_slow_path)
     doI32AtomicRmwSub8(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10415,8 +10162,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw16_sub_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_sub_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_sub_u_slow_path)
     doI32AtomicRmwSub16(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10425,8 +10172,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw8_sub_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_sub_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_sub_u_slow_path)
     doI64AtomicRmwSub8(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10435,8 +10182,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw16_sub_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_sub_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_sub_u_slow_path)
     doI64AtomicRmwSub16(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10445,8 +10192,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw32_sub_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_sub_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_sub_u_slow_path)
     doI64AtomicRmwSub32(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10455,8 +10202,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw_and, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_and_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_and_slow_path)
     doI32AtomicRmwAnd(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10465,8 +10212,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw_and, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_and_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_and_slow_path)
     doI64AtomicRmwAnd(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10475,8 +10222,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw8_and_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_and_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_and_u_slow_path)
     doI32AtomicRmwAnd8(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10485,8 +10232,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw16_and_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_and_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_and_u_slow_path)
     doI32AtomicRmwAnd16(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10495,8 +10242,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw8_and_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_and_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_and_u_slow_path)
     doI64AtomicRmwAnd8(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10505,8 +10252,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw16_and_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_and_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_and_u_slow_path)
     doI64AtomicRmwAnd16(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10515,8 +10262,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw32_and_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_and_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_and_u_slow_path)
     doI64AtomicRmwAnd32(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10525,8 +10272,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw_or, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_or_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_or_slow_path)
     doI32AtomicRmwOr(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10535,8 +10282,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw_or, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_or_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_or_slow_path)
     doI64AtomicRmwOr(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10545,8 +10292,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw8_or_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_or_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_or_u_slow_path)
     doI32AtomicRmwOr8(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10555,8 +10302,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw16_or_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_or_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_or_u_slow_path)
     doI32AtomicRmwOr16(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10565,8 +10312,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw8_or_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_or_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_or_u_slow_path)
     doI64AtomicRmwOr8(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10575,8 +10322,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw16_or_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_or_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_or_u_slow_path)
     doI64AtomicRmwOr16(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10585,8 +10332,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw32_or_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_or_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_or_u_slow_path)
     doI64AtomicRmwOr32(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10595,8 +10342,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw_xor, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_xor_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_xor_slow_path)
     doI32AtomicRmwXor(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10605,8 +10352,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw_xor, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_xor_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_xor_slow_path)
     doI64AtomicRmwXor(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10615,8 +10362,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw8_xor_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_xor_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_xor_u_slow_path)
     doI32AtomicRmwXor8(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10625,8 +10372,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw16_xor_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_xor_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_xor_u_slow_path)
     doI32AtomicRmwXor16(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10635,8 +10382,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw8_xor_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_xor_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_xor_u_slow_path)
     doI64AtomicRmwXor8(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10645,8 +10392,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw16_xor_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_xor_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_xor_u_slow_path)
     doI64AtomicRmwXor16(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10655,8 +10402,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw32_xor_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_xor_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_xor_u_slow_path)
     doI64AtomicRmwXor32(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10665,8 +10412,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw_xchg, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_xchg_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_xchg_slow_path)
     doI32AtomicRmwXchg(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10675,8 +10422,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw_xchg, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_xchg_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_xchg_slow_path)
     doI64AtomicRmwXchg(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10685,8 +10432,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw8_xchg_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_xchg_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_xchg_u_slow_path)
     doI32AtomicRmwXchg8(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10695,8 +10442,8 @@ end)
 
 ipintAtomicOp(_i32_atomic_rmw16_xchg_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_xchg_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_xchg_u_slow_path)
     doI32AtomicRmwXchg16(t0, t3, t2, t1)
     pushInt32(t0)
     leap 2[t4], PC
@@ -10705,8 +10452,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw8_xchg_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_xchg_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_xchg_u_slow_path)
     doI64AtomicRmwXchg8(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10715,8 +10462,8 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw16_xchg_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_xchg_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_xchg_u_slow_path)
     doI64AtomicRmwXchg16(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
@@ -10725,100 +10472,84 @@ end)
 
 ipintAtomicOp(_i64_atomic_rmw32_xchg_u, macro()
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_xchg_u_slow_path)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_xchg_u_slow_path)
     doI64AtomicRmwXchg32(t0, t3, t2, t1)
     pushInt64(t0)
     leap 2[t4], PC
     nextIPIntInstruction()
 end)
 
-macro weakCASExchangeByte(mem, value, expected, scratch, scratch2)
-    if ARM64
+macro weakCASExchangeByteImpl(mem, value, expected, scratch, scratch2)
     validateOpcodeConfig(scratch2)
-    .loop:
-        loadlinkacqb [mem], scratch2
-        bqneq expected, scratch2, .fail
-        storecondrelb scratch, value, [mem]
-        bieq scratch, 0, .done
-        jmp .loop
-    .fail:
-        storecondrelb scratch, scratch2, [mem]
-        bieq scratch, 0, .done
-        jmp .loop
-    .done:
-        move scratch2, expected
-    else
-        error
-    end
+.loop:
+    loadlinkacqb [mem], scratch2
+    bqneq expected, scratch2, .fail
+    storecondrelb scratch, value, [mem]
+    bieq scratch, 0, .done
+    jmp .loop
+.fail:
+    storecondrelb scratch, scratch2, [mem]
+    bieq scratch, 0, .done
+    jmp .loop
+.done:
+    move scratch2, expected
 end
 
-macro weakCASExchangeHalf(mem, value, expected, scratch, scratch2)
-    if ARM64
+macro weakCASExchangeHalfImpl(mem, value, expected, scratch, scratch2)
     validateOpcodeConfig(scratch2)
-    .loop:
-        loadlinkacqh [mem], scratch2
-        bqneq expected, scratch2, .fail
-        storecondrelh scratch, value, [mem]
-        bieq scratch, 0, .done
-        jmp .loop
-    .fail:
-        storecondrelh scratch, scratch2, [mem]
-        bieq scratch, 0, .done
-        jmp .loop
-    .done:
-        move scratch2, expected
-    else
-        error
-    end
+.loop:
+    loadlinkacqh [mem], scratch2
+    bqneq expected, scratch2, .fail
+    storecondrelh scratch, value, [mem]
+    bieq scratch, 0, .done
+    jmp .loop
+.fail:
+    storecondrelh scratch, scratch2, [mem]
+    bieq scratch, 0, .done
+    jmp .loop
+.done:
+    move scratch2, expected
 end
 
-macro weakCASExchangeInt(mem, value, expected, scratch, scratch2)
-    if ARM64
+macro weakCASExchangeIntImpl(mem, value, expected, scratch, scratch2)
     validateOpcodeConfig(scratch2)
-    .loop:
-        loadlinkacqi [mem], scratch2
-        bqneq expected, scratch2, .fail
-        storecondreli scratch, value, [mem]
-        bieq scratch, 0, .done
-        jmp .loop
-    .fail:
-        storecondreli scratch, scratch2, [mem]
-        bieq scratch, 0, .done
-        jmp .loop
-    .done:
-        move scratch2, expected
-    else
-        error
-    end
+.loop:
+    loadlinkacqi [mem], scratch2
+    bqneq expected, scratch2, .fail
+    storecondreli scratch, value, [mem]
+    bieq scratch, 0, .done
+    jmp .loop
+.fail:
+    storecondreli scratch, scratch2, [mem]
+    bieq scratch, 0, .done
+    jmp .loop
+.done:
+    move scratch2, expected
 end
 
-macro weakCASExchangeQuad(mem, value, expected, scratch, scratch2)
-    if ARM64
+macro weakCASExchangeQuadImpl(mem, value, expected, scratch, scratch2)
     validateOpcodeConfig(scratch2)
-    .loop:
-        loadlinkacqq [mem], scratch2
-        bqneq expected, scratch2, .fail
-        storecondrelq scratch, value, [mem]
-        bieq scratch, 0, .done
-        jmp .loop
-    .fail:
-        storecondrelq scratch, scratch2, [mem]
-        bieq scratch, 0, .done
-        jmp .loop
-    .done:
-        move scratch2, expected
-    else
-        error
-    end
+.loop:
+    loadlinkacqq [mem], scratch2
+    bqneq expected, scratch2, .fail
+    storecondrelq scratch, value, [mem]
+    bieq scratch, 0, .done
+    jmp .loop
+.fail:
+    storecondrelq scratch, scratch2, [mem]
+    bieq scratch, 0, .done
+    jmp .loop
+.done:
+    move scratch2, expected
 end
 
 ipintAtomicOp(_i32_atomic_rmw_cmpxchg, macro()
     popInt64(t7)
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_cmpxchg_slow_path)
-    doI32AtomicCmpxchg(t0, t3, t7, t2, t1)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i32_atomic_rmw_cmpxchg_slow_path)
+    doI32AtomicCmpxchg()
     pushInt32(t0)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10827,9 +10558,9 @@ end)
 ipintAtomicOp(_i64_atomic_rmw_cmpxchg, macro()
     popInt64(t7)
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_cmpxchg_slow_path)
-    doI64AtomicCmpxchg(t0, t3, t7, t2, t1)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 8, t1, t2, .ipint_i64_atomic_rmw_cmpxchg_slow_path)
+    doI64AtomicCmpxchg()
     pushInt64(t0)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10838,9 +10569,9 @@ end)
 ipintAtomicOp(_i32_atomic_rmw8_cmpxchg_u, macro()
     popInt64(t7)
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_cmpxchg_u_slow_path)
-    doI32AtomicCmpxchg8(t0, t3, t7, t2, t1)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i32_atomic_rmw8_cmpxchg_u_slow_path)
+    doI32AtomicCmpxchg8()
     pushInt32(t0)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10849,9 +10580,9 @@ end)
 ipintAtomicOp(_i32_atomic_rmw16_cmpxchg_u, macro()
     popInt64(t7)
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_cmpxchg_u_slow_path)
-    doI32AtomicCmpxchg16(t0, t3, t7, t2, t1)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i32_atomic_rmw16_cmpxchg_u_slow_path)
+    doI32AtomicCmpxchg16()
     pushInt32(t0)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10860,9 +10591,9 @@ end)
 ipintAtomicOp(_i64_atomic_rmw8_cmpxchg_u, macro()
     popInt64(t7)
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_cmpxchg_u_slow_path)
-    doI64AtomicCmpxchg8(t0, t3, t7, t2, t1)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 1, t1, t2, .ipint_i64_atomic_rmw8_cmpxchg_u_slow_path)
+    doI64AtomicCmpxchg8()
     pushInt64(t0)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10871,9 +10602,9 @@ end)
 ipintAtomicOp(_i64_atomic_rmw16_cmpxchg_u, macro()
     popInt64(t7)
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_cmpxchg_u_slow_path)
-    doI64AtomicCmpxchg16(t0, t3, t7, t2, t1)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 2, t1, t2, .ipint_i64_atomic_rmw16_cmpxchg_u_slow_path)
+    doI64AtomicCmpxchg16()
     pushInt64(t0)
     leap 2[t4], PC
     nextIPIntInstruction()
@@ -10882,37 +10613,217 @@ end)
 ipintAtomicOp(_i64_atomic_rmw32_cmpxchg_u, macro()
     popInt64(t7)
     popInt64(t3)
-    popMemoryIndex(t0)
-    loadStoreMakePointerFast([t4], 1[t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_cmpxchg_u_slow_path)
-    doI64AtomicCmpxchg32(t0, t3, t7, t2, t1)
+    popMemoryAddress(t0)
+    loadStoreMakePointerFast([t4], t0, 4, t1, t2, .ipint_i64_atomic_rmw32_cmpxchg_u_slow_path)
+    doI64AtomicCmpxchg32()
     pushInt64(t0)
     leap 2[t4], PC
     nextIPIntInstruction()
 end)
+
+################################################################
+## Out-of-line bodies for opcodes too large for an IPInt slot ##
+################################################################
+
+if ARM64
+_ipint_weak_cas_exchange_byte:
+    tagReturnAddress sp
+    withCmpxchgRegisters(macro (mem, expected, newVal, memCopy, scratch)
+        weakCASExchangeByteImpl(memCopy, newVal, mem, scratch, expected)
+    end)
+    ret
+
+_ipint_weak_cas_exchange_half:
+    tagReturnAddress sp
+    withCmpxchgRegisters(macro (mem, expected, newVal, memCopy, scratch)
+        weakCASExchangeHalfImpl(memCopy, newVal, mem, scratch, expected)
+    end)
+    ret
+
+_ipint_weak_cas_exchange_int:
+    tagReturnAddress sp
+    withCmpxchgRegisters(macro (mem, expected, newVal, memCopy, scratch)
+        weakCASExchangeIntImpl(memCopy, newVal, mem, scratch, expected)
+    end)
+    ret
+
+_ipint_weak_cas_exchange_quad:
+    tagReturnAddress sp
+    withCmpxchgRegisters(macro (mem, expected, newVal, memCopy, scratch)
+        weakCASExchangeQuadImpl(memCopy, newVal, mem, scratch, expected)
+    end)
+    ret
+end
+
+_ipint_end_ret:
+    # The stack-return FP offset is embedded as a u32 at the head of the uINT buffer.
+    loadp Wasm::IPIntCallee::m_data[ws0], MC
+    ipintEpilogueOSR(MC)
+    loadp Wasm::IPIntCallee::IPIntData::m_uINTBytecode[MC], MC
+    loadi [MC], sc0
+    addp cfr, sc0
+    addp 4, MC
+
+    // We've already validateOpcodeConfig() in all the places that can jump to _ipint_end_ret.
+    uintDispatch()
+
+_ipint_op_global_set_ref:
+    loadi IPInt::GlobalMetadata::index[MC], a1
+    # Pop from stack
+    popQuad(a2)
+    operationCall(macro() cCall3(_ipint_extern_set_global_ref) end)
+    ipintGlobalSetTail()
+
+_ipint_struct_get_slow_path:
+    popQuad(a1)  # object
+    loadi IPInt::StructGetSetMetadata::fieldIndex[MC], a2  # field index
+    subp StackValueSize, sp  # allocate space for result
+    move sp, a3  # result location
+    operationCallMayThrow(macro() cCall4(_ipint_extern_struct_get) end)
+    ipintStructGetTail()
+
+_ipint_array_get_slow_path:
+    loadi IPInt::ArrayGetSetMetadata::type[MC], a1  # type
+    move sp, a2 # all args on stack, result will be returned on stack
+    operationCallMayThrow(macro() cCall3(_ipint_extern_array_get) end)
+    ipintArrayGetTail()
+
+_ipint_array_set_slow_path:
+    loadi IPInt::ArrayGetSetMetadata::type[MC], a1  # type
+    move sp, a2  # stack pointer with all the arguments
+    operationCallMayThrow(macro() cCall3(_ipint_extern_array_set) end)
+    ipintArraySetTail()
+
+_ipint_struct_set_slow_path:
+    loadp StackValueSize[sp], a1  # object
+    loadi IPInt::StructGetSetMetadata::fieldIndex[MC], a2  # field index
+    move sp, a3
+    operationCallMayThrow(macro() cCall4(_ipint_extern_struct_set) end)
+    ipintStructSetTail()
+
+_ipint_op_loop_tier_up:
+    ipintLoopOSRTierUp()
+    ipintLoopTail()
+
+# In both multi-byte forms, what follows the first block type byte is one complete LEB.
+.ipint_loop_multi_byte_block_type:
+    advancePC(2)
+    skipLEB128(PC, t0)
+    nextIPIntInstruction()
+
+_ipint_op_throw:
+    saveCallSiteIndex()
+
+    loadp JSWebAssemblyInstance::m_vm[wasmInstance], t0
+    loadp VM::topEntryFrame[t0], t0
+    copyCalleeSavesToEntryFrameCalleeSavesBuffer(t0)
+
+    move cfr, a1
+    move sp, a2
+    loadi IPInt::ThrowMetadata::exceptionIndex[MC], a3
+    operationCall(macro() cCall4(_ipint_extern_throw_exception) end)
+    jumpToException()
+
+_ipint_op_rethrow:
+    saveCallSiteIndex()
+
+    loadp JSWebAssemblyInstance::m_vm[wasmInstance], t0
+    loadp VM::topEntryFrame[t0], t0
+    copyCalleeSavesToEntryFrameCalleeSavesBuffer(t0)
+
+    move cfr, a1
+    loadi IPInt::RethrowMetadata::tryDepth[MC], a2
+    operationCall(macro() cCall3(_ipint_extern_rethrow_exception) end)
+    jumpToException()
+
+_ipint_op_throw_ref:
+    popQuad(a2)
+    bieq a2, ValueNull, _ipint_throw_NullExnrefReference
+
+    saveCallSiteIndex()
+
+    loadp JSWebAssemblyInstance::m_vm[wasmInstance], t0
+    loadp VM::topEntryFrame[t0], t0
+    copyCalleeSavesToEntryFrameCalleeSavesBuffer(t0)
+
+    move cfr, a1
+    operationCall(macro() cCall3(_ipint_extern_throw_ref) end)
+    jumpToException()
+
+_ipint_op_memory_grow:
+    popInt32(a1)
+    loadb IPInt::MemoryGrowMetadata::memoryIndex[MC], a2
+    operationCall(macro() cCall3(_ipint_extern_memory_grow) end)
+    pushInt32(r0)
+    ipintReloadMemory(t2)
+    loadb IPInt::MemoryGrowMetadata::instructionLength[MC], t0
+    advancePCByReg(t0)
+    advanceMC(constexpr (sizeof(IPInt::MemoryGrowMetadata)))
+    nextIPIntInstruction()
+
+macro ipintMemoryAtomicWaitImpl(operation)
+    # starting at sp: timeout, value, pointer
+    loadb IPInt::AtomicMemoryAccessMetadata::memoryIndex[MC], t2
+    pushInt32(t2)
+    loadq (StackValueSize * 3)[sp], t0
+    zeroExtendAddressForMemory(t2, t0, t3, t5)
+    loadq IPInt::AtomicMemoryAccessMetadata::offset[MC], t1
+    baddpc(t1, t0, _ipint_throw_OutOfBoundsMemoryAccess)
+    storeq t0, (StackValueSize * 3)[sp] # replace pointer with pointer + offset
+
+    # Push callee/cfr/PC/MC for debugger; operands shift to args[4..7].
+    subq (StackValueSize * 4), sp
+if X86_64
+    loadp UnboxedWasmCalleeStackSlot[cfr], ws0
+end
+    storeq ws0, (StackValueSize * 0)[sp]  # args[0] = IPIntCallee*
+    storeq cfr, (StackValueSize * 1)[sp]  # args[1] = cfr
+    storeq PC,  (StackValueSize * 2)[sp]  # args[2] = PC
+    storeq MC,  (StackValueSize * 3)[sp]  # args[3] = MC
+
+    move sp, a1
+
+    operationCall(macro() cCall2(operation) end)
+    bilt r0, 0, _ipint_throw_OutOfBoundsMemoryAccess
+
+    addq (StackValueSize * 8), sp
+
+    pushInt32(r0)
+    loadb IPInt::AtomicMemoryAccessMetadata::instructionLength[MC], t0
+    advancePCByReg(t0)
+    advanceMC(constexpr (sizeof(IPInt::AtomicMemoryAccessMetadata)))
+    nextIPIntInstruction()
+end
+
+_ipint_op_memory_atomic_wait32:
+    ipintMemoryAtomicWaitImpl(_ipint_extern_memory_atomic_wait32)
+
+_ipint_op_memory_atomic_wait64:
+    ipintMemoryAtomicWaitImpl(_ipint_extern_memory_atomic_wait64)
 
 #######################################
 ## ULEB128 decoding logic for locals ##
 #######################################
 
 .ipint_local_get_slow_path:
-    leap 1[PC], t4
-    decodeLEBVarUInt(t0, t4, t1, t2)
+    leap 2[PC], t4
+    decodeMultiByteLEBVarUInt32(t0, t4, t1, t2)
     localGet()
     pushVec(v0)
     move t4, PC
     nextIPIntInstruction()
 
 .ipint_local_set_slow_path:
-    leap 1[PC], t4
-    decodeLEBVarUInt(t0, t4, t1, t2)
+    leap 2[PC], t4
+    decodeMultiByteLEBVarUInt32(t0, t4, t1, t2)
     popVec(v0)
     localSet()
     move t4, PC
     nextIPIntInstruction()
 
 .ipint_local_tee_slow_path:
-    leap 1[PC], t4
-    decodeLEBVarUInt(t0, t4, t1, t2)
+    leap 2[PC], t4
+    decodeMultiByteLEBVarUInt32(t0, t4, t1, t2)
     loadv [sp], v0
     localSet()
     move t4, PC
@@ -10923,25 +10834,41 @@ end)
 ##########################################
 
 .ipint_i32_const_slow_path:
-    leap 1[PC], t4
-    decodeLEBVarSInt32(t0, t4, t1, t2)
+    leap 2[PC], t4
+    decodeMultiByteLEBVarSInt32(t0, t4, t1, t2)
     pushInt32(t0)
     move t4, PC
     nextIPIntInstruction()
 
 .ipint_i64_const_slow_path:
-    leap 1[PC], t4
-    decodeLEBVarSInt64(t0, t4, t1, t2)
+    leap 2[PC], t4
+    decodeMultiByteLEBVarSInt64(t0, t4, t1, t2)
     pushInt64(t0)
     move t4, PC
     nextIPIntInstruction()
+
+################################################
+## Out-of-line prefixed sub-opcode slow paths ##
+################################################
+
+.ipint_gc_prefix_slow_path:
+    decodeAndDispatchPrefixedOpcodeSlow(dispatchGcOpcode)
+
+.ipint_conversion_prefix_slow_path:
+    decodeAndDispatchPrefixedOpcodeSlow(dispatchConversionOpcode)
+
+.ipint_simd_prefix_slow_path:
+    decodeAndDispatchPrefixedOpcodeSlow(dispatchSimdOpcode)
+
+.ipint_atomic_prefix_slow_path:
+    decodeAndDispatchPrefixedOpcodeSlow(dispatchAtomicOpcode)
 
 ##################################################
 ## Out-of-line slow paths for memory load/store ##
 ##################################################
 
 # The handler's fast path pops values and branches here on multi-byte memarg.
-# t0 = wasm address (from popMemoryIndex), t3 = data value (for int stores),
+# t0 = wasm address (from popMemoryAddress), t3 = data value (for int stores),
 # ft0 = data value (for float stores). These must survive loadStoreMakePointerSlow.
 # For int stores, t3 is saved/restored around the macro since t3 is used as scratch.
 
@@ -11125,7 +11052,7 @@ end)
 ## Out-of-line slow paths for SIMD memory access ##
 ###################################################
 
-# t0 = wasm address (from popMemoryIndex before branching).
+# t0 = wasm address (from popMemoryAddress before branching).
 # t4 = cursor pointing to start of memarg (past SIMD opcode, set by simd_prefix).
 # After loadStoreMakePointerSlow, t4 points past the memarg.
 
@@ -11214,20 +11141,13 @@ end)
 
 .simd_v128_load32_zero_slow_path:
     loadStoreMakePointerSlow(t4, t0, 4, t1, t2, t5, t6)
-    loadi [t0], t0
-    subp V128ISize, sp
-    storei t0, [sp]
-    storei 0, 4[sp]
-    storeq 0, 8[sp]
+    simdLoad32Zero()
     move t4, PC
     nextIPIntInstruction()
 
 .simd_v128_load64_zero_slow_path:
     loadStoreMakePointerSlow(t4, t0, 8, t1, t2, t5, t6)
-    loadq [t0], t0
-    subp V128ISize, sp
-    storeq t0, [sp]
-    storeq 0, 8[sp]
+    simdLoad64Zero()
     move t4, PC
     nextIPIntInstruction()
 
@@ -11325,7 +11245,7 @@ end)
 ## Out-of-line slow paths for atomic memory operations ##
 #########################################################
 
-# t0 = wasm address (from popMemoryIndex before branching).
+# t0 = wasm address (from popMemoryAddress before branching).
 # t4 = cursor pointing to start of memarg (past atomic sub-opcode, set by atomic_prefix).
 # t3 = data value (for store/RMW ops, survives loadStoreMakePointerSlow).
 # t7 = new value for CAS (must be push/popped around loadStoreMakePointerSlow).
@@ -11718,49 +11638,49 @@ end)
 
 .ipint_i32_atomic_rmw_cmpxchg_slow_path:
     loadStoreMakePointerSlow(t4, t0, 4, t1, t2, t5, t6)
-    doI32AtomicCmpxchg(t0, t3, t7, t2, t1)
+    doI32AtomicCmpxchg()
     pushInt32(t0)
     move t4, PC
     nextIPIntInstruction()
 
 .ipint_i64_atomic_rmw_cmpxchg_slow_path:
     loadStoreMakePointerSlow(t4, t0, 8, t1, t2, t5, t6)
-    doI64AtomicCmpxchg(t0, t3, t7, t2, t1)
+    doI64AtomicCmpxchg()
     pushInt64(t0)
     move t4, PC
     nextIPIntInstruction()
 
 .ipint_i32_atomic_rmw8_cmpxchg_u_slow_path:
     loadStoreMakePointerSlow(t4, t0, 1, t1, t2, t5, t6)
-    doI32AtomicCmpxchg8(t0, t3, t7, t2, t1)
+    doI32AtomicCmpxchg8()
     pushInt32(t0)
     move t4, PC
     nextIPIntInstruction()
 
 .ipint_i32_atomic_rmw16_cmpxchg_u_slow_path:
     loadStoreMakePointerSlow(t4, t0, 2, t1, t2, t5, t6)
-    doI32AtomicCmpxchg16(t0, t3, t7, t2, t1)
+    doI32AtomicCmpxchg16()
     pushInt32(t0)
     move t4, PC
     nextIPIntInstruction()
 
 .ipint_i64_atomic_rmw8_cmpxchg_u_slow_path:
     loadStoreMakePointerSlow(t4, t0, 1, t1, t2, t5, t6)
-    doI64AtomicCmpxchg8(t0, t3, t7, t2, t1)
+    doI64AtomicCmpxchg8()
     pushInt64(t0)
     move t4, PC
     nextIPIntInstruction()
 
 .ipint_i64_atomic_rmw16_cmpxchg_u_slow_path:
     loadStoreMakePointerSlow(t4, t0, 2, t1, t2, t5, t6)
-    doI64AtomicCmpxchg16(t0, t3, t7, t2, t1)
+    doI64AtomicCmpxchg16()
     pushInt64(t0)
     move t4, PC
     nextIPIntInstruction()
 
 .ipint_i64_atomic_rmw32_cmpxchg_u_slow_path:
     loadStoreMakePointerSlow(t4, t0, 4, t1, t2, t5, t6)
-    doI64AtomicCmpxchg32(t0, t3, t7, t2, t1)
+    doI64AtomicCmpxchg32()
     pushInt64(t0)
     move t4, PC
     nextIPIntInstruction()
@@ -11782,8 +11702,7 @@ macro mintPopV(reg)
 end
 
 macro mintArgDispatch()
-    loadb [MC], sc0
-    addq 1, MC
+    loadbAndAdvance(MC, sc0)
     bigteq sc0, (constexpr IPInt::CallArgumentBytecode::NumOpcodes), _ipint_mint_arg_dispatch_err
     lshiftq (constexpr (WTF::fastLog2(JSC::IPInt::alignMInt))), sc0
 if ARM64 or ARM64E
@@ -11798,8 +11717,7 @@ end
 end
 
 macro mintRetDispatch()
-    loadb [MC], sc0
-    addq 1, MC
+    loadbAndAdvance(MC, sc0)
     bigteq sc0, (constexpr IPInt::CallResultBytecode::NumOpcodes), _ipint_mint_ret_dispatch_err
     lshiftq (constexpr (WTF::fastLog2(JSC::IPInt::alignMInt))), sc0
 if ARM64 or ARM64E
@@ -11916,6 +11834,13 @@ end
     # need a common entrypoint because of x86 PC base
     jmp .ipint_mint_arg_dispatch
 
+if ARM64E
+    global _crossInstanceRestoreFrameOriginalReturnPCRetagTrampoline
+    global _crossInstanceRestoreFrameOriginalReturnPCRetagGateAfter
+    global _crossInstanceRestoreFrameTaggedRestoreFramePtrTrampoline
+    global _crossInstanceRestoreFrameTaggedRestoreFramePtrGateAfter
+end
+
 .ipint_tail_call_common:
     # Check whether this tail call needs a restore frame inserted.
     # Registers on entry:
@@ -11953,12 +11878,17 @@ end
     loadp [cfr], t5
     storep t5, [t4]                         # originalCallerFrame
 if ARM64E
+    leap _g_config, t5
+    jmp JSCConfigGateMapOffset + (constexpr Gate::crossInstanceRestoreFrameOriginalReturnPCRetag) * PtrSize[t5], NativeToJITGatePtrTag
+    # For useJIT=0
+    _crossInstanceRestoreFrameOriginalReturnPCRetagTrampoline:
     loadp ReturnPC[cfr], lr
     addp CallerFrameAndPCSize, cfr, t5
     untagReturnAddress t5
     addp CallerFrameAndPCSize, t4, t5
     tagReturnAddress t5
     storep lr, ReturnPC[t4]                 # originalReturnPC (resigned for restore_cfr)
+    _crossInstanceRestoreFrameOriginalReturnPCRetagGateAfter:
 else
     loadp ReturnPC[cfr], t5
     storep t5, ReturnPC[t4]                 # originalReturnPC
@@ -12000,15 +11930,18 @@ end
     storep t4, [cfr]                        # CallerFrame = restore_cfr
 
 if ARM64E
-    leap _g_config, t4
-    loadp JSCConfigGateMapOffset + (constexpr Gate::wasmRestoreFrame) * PtrSize[t4], t4
-    removeCodePtrTag t4
+    pcrtoaddr _wasm_restore_frame_return, lr
+    leap _g_config, t5
+    jmp JSCConfigGateMapOffset + (constexpr Gate::crossInstanceRestoreFrameReturnAddressToRestoreFrameGate) * PtrSize[t5], NativeToJITGatePtrTag
+    _crossInstanceRestoreFrameTaggedRestoreFramePtrTrampoline:
     addp CallerFrameAndPCSize, cfr, t5
-    tagCodePtr t4, t5
+    tagReturnAddress t5
+    storep lr, ReturnPC[cfr]                # ReturnPC = wasmRestoreFrame gate
+    _crossInstanceRestoreFrameTaggedRestoreFramePtrGateAfter:
 else
     pcrtoaddr _wasm_restore_frame_return, t4
-end
     storep t4, ReturnPC[cfr]                # ReturnPC = wasmRestoreFrame gate
+end
 
 .ipint_tail_call_no_restore_frame:
     # Free up r0 to be used as argument register
@@ -12574,7 +12507,7 @@ end
 if X86_64
     pop sc1, sc0
     storep sc0, ReturnPC[sc2]
-elsif ARM64 or ARM64E or ARMv7 or RISCV64
+elsif ARM64 or ARM64E or RISCV64
     pop sc1, lr
 end
 
@@ -12654,9 +12587,14 @@ _ipint_mint_ret_dispatch_err:
     move 0x88, a0
     break
 
+_ipint_operation_call_exception:
+    operationCallMayThrowExceptionTail(0, _wasm_throw_from_slow_path_trampoline)
+
+_ipint_prologue_call_exception_preserving_volatile_registers:
+    operationCallMayThrowExceptionTail((NumberOfVolatileGPRs * MachineRegisterSize) + (NumberOfWasmArgumentFPRs * VectorRegisterSize), _wasm_throw_from_prologue_trampoline)
+
 _ipint_throw_Unreachable:
     handleDebuggerTrapIfNeededAndThrowWasmTrap(Unreachable)
-
 _ipint_throw_NullExnrefReference:
     handleDebuggerTrapIfNeededAndThrowWasmTrap(NullExnrefReference)
 

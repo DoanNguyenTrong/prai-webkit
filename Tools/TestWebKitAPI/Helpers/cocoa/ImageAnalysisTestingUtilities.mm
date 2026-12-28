@@ -30,6 +30,8 @@
 
 #if HAVE(VK_IMAGE_ANALYSIS)
 
+#import "Helpers/PlatformUtilities.h"
+#import "Helpers/cocoa/TestWKWebView.h"
 #import <wtf/BlockPtr.h>
 #import <pal/cocoa/VisionKitCoreSoftLink.h>
 
@@ -274,18 +276,51 @@ RetainPtr<VKImageAnalyzerRequest> createRequest(CGImageRef image, VKImageOrienta
     return adoptNS(static_cast<VKImageAnalyzerRequest *>([[TestVKImageAnalyzerRequest alloc] initWithCGImage:image orientation:orientation requestType:types]));
 }
 
+static VKImageAnalyzerRequest *makeFakeRequest(id, SEL, CGImageRef image, VKImageOrientation orientation, VKAnalysisTypes requestTypes)
+{
+    return createRequest(image, orientation, requestTypes).leakRef();
+}
+
+static IMP makeProcessRequestHandler(ImageAnalysisRequestSwizzler::Result result, Vector<RetainPtr<VKImageAnalyzerRequest>>& processedRequests)
+{
+    return imp_implementationWithBlock([result, &processedRequests](id, VKImageAnalyzerRequest *request, void (^)(double progress), void (^completion)(VKImageAnalysis *, NSError *)) {
+        processedRequests.append(request);
+        if (result == ImageAnalysisRequestSwizzler::Result::Error)
+            completion(nil, [NSError errorWithDomain:NSCocoaErrorDomain code:1 userInfo:nil]);
+        else
+            completion(createImageAnalysisWithSimpleFixedResults(), nil);
+    });
+}
+
+ImageAnalysisRequestSwizzler::ImageAnalysisRequestSwizzler(Result result)
+    : m_processRequestSwizzler { PAL::getVKImageAnalyzerClassSingleton(), @selector(processRequest:progressHandler:completionHandler:), makeProcessRequestHandler(result, m_processedRequests) }
+    , m_makeRequestSwizzler { PAL::getVKImageAnalyzerRequestClassSingleton(), @selector(initWithCGImage:orientation:requestType:), reinterpret_cast<IMP>(makeFakeRequest) }
+{
+}
+
+void waitForImageAnalysisRequests(TestWKWebView *webView, const ImageAnalysisRequestSwizzler& requestSwizzler, unsigned numberOfRequests)
+{
+    Util::waitForConditionWithLogging([&] {
+        return requestSwizzler.processedRequestCount() == numberOfRequests;
+    }, 3, @"Timed out waiting for %u image analysis requests to complete.", numberOfRequests);
+
+    [webView waitForNextPresentationUpdate];
+    EXPECT_EQ(requestSwizzler.processedRequestCount(), numberOfRequests);
+}
+
 #if ENABLE(IMAGE_ANALYSIS)
 
-IMP makeRequestHandler(CGImageRef image, CGRect cropRect)
+static IMP makeRequestHandler(CGImageRef image, CGRect cropRect, std::optional<CGSize>& lastRequestImageSize)
 {
-    return imp_implementationWithBlock([image = RetainPtr { image }, cropRect](VKCRemoveBackgroundRequestHandler *, VKCRemoveBackgroundRequest *, void (^completion)(VKCRemoveBackgroundResult *, NSError *)) {
+    return imp_implementationWithBlock([image = RetainPtr { image }, cropRect, &lastRequestImageSize](VKCRemoveBackgroundRequestHandler *, VKCRemoveBackgroundRequest *request, void (^completion)(VKCRemoveBackgroundResult *, NSError *)) {
+        lastRequestImageSize = CGSizeMake(CGImageGetWidth(request.CGImage), CGImageGetHeight(request.CGImage));
         RetainPtr result = adoptNS([[FakeRemoveBackgroundResult alloc] initWithImage:image.get() cropRect:cropRect]);
         completion(static_cast<VKCRemoveBackgroundResult *>(result.get()), nil);
     });
 }
 
 RemoveBackgroundSwizzler::RemoveBackgroundSwizzler(CGImageRef image, CGRect cropRect)
-    : m_removeBackgroundRequestSwizzler { PAL::getVKCRemoveBackgroundRequestHandlerClassSingleton(), @selector(performRequest:completion:), makeRequestHandler(image, cropRect) }
+    : m_removeBackgroundRequestSwizzler { PAL::getVKCRemoveBackgroundRequestHandlerClassSingleton(), @selector(performRequest:completion:), makeRequestHandler(image, cropRect, m_lastRequestImageSize) }
 {
 }
 

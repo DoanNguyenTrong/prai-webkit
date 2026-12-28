@@ -30,16 +30,17 @@
 namespace JSC {
 
 template<typename JSCellType>
-void InferredValue<JSCellType>::finalizeUnconditionally(VM& vm, CollectionScope)
+void InferredValue<JSCellType>::reconcileWeakReferencesAtGCEnd(VM& vm, CollectionScope)
+{
+    if (hasDeadWeakReferenceAtGCEnd(vm))
+        invalidate(vm, StringFireDetail("InferredValue clean-up during GC"));
+}
+
+template<typename JSCellType>
+bool InferredValue<JSCellType>::hasDeadWeakReferenceAtGCEnd(VM& vm)
 {
     JSCellType* value = inferredValue();
-
-    if (value) {
-        if (vm.heap.isMarked(value))
-            return;
-
-        invalidate(vm, StringFireDetail("InferredValue clean-up during GC"));
-    }
+    return value && !vm.heap.isMarked(value);
 }
 
 } // namespace JSC

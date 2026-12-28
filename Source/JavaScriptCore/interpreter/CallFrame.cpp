@@ -85,12 +85,12 @@ bool CallFrame::callSiteBitsAreCodeOriginIndex() const
 
 unsigned CallFrame::callSiteAsRawBits() const
 {
-    return this[static_cast<int>(CallFrameSlot::argumentCountIncludingThis)].tag();
+    return this[static_cast<int>(CallFrameSlot::argumentCountIncludingThis)].highWord();
 }
 
 SUPPRESS_ASAN unsigned CallFrame::unsafeCallSiteAsRawBits() const
 {
-    return this[static_cast<int>(CallFrameSlot::argumentCountIncludingThis)].unsafeTag();
+    return this[static_cast<int>(CallFrameSlot::argumentCountIncludingThis)].unsafeHighWord();
 }
 
 CallSiteIndex CallFrame::callSiteIndex() const
@@ -112,7 +112,7 @@ const JSInstruction* CallFrame::currentVPC() const
 void CallFrame::setCurrentVPC(const JSInstruction* vpc)
 {
     CallSiteIndex callSite(codeBlock()->bytecodeIndex(vpc));
-    this[static_cast<int>(CallFrameSlot::argumentCountIncludingThis)].tag() = callSite.bits();
+    this[static_cast<int>(CallFrameSlot::argumentCountIncludingThis)].highWord() = callSite.bits();
     ASSERT(currentVPC() == vpc);
 }
 
@@ -321,7 +321,7 @@ void CallFrame::dump(PrintStream& out) const
         if (!source.isEmpty()) {
             out.print(" at ");
 
-            URL url = URL(source);
+            URL url = URL(source.impl());
             if (url.hasPath())
                 out.print(url.lastPathComponent());
             else
@@ -345,17 +345,13 @@ void CallFrame::dump(PrintStream& out) const
 const char* CallFrame::describeFrame()
 {
     constexpr size_t bufferSize = 200;
-    static char* buffer = nullptr;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        buffer = static_cast<char*>(fastZeroedMalloc(bufferSize + 1));
-    });
+    static char* buffer = static_cast<char*>(fastZeroedMalloc(bufferSize + 1));
 
     WTF::StringPrintStream stringStream;
 
     dump(stringStream);
 
-    strncpy(buffer, stringStream.toCString().data(), bufferSize);
+    strncpy(buffer, stringStream.toUTF8CString().legacyCStringPointer(), bufferSize);
     buffer[bufferSize] = '\0';
 
     return buffer;
@@ -364,7 +360,8 @@ const char* CallFrame::describeFrame()
 void CallFrame::convertToZombieFrame(VM& vm, CodeBlock* codeBlockToKeepAliveUntilFrameIsUnwound)
 {
     ASSERT(!isEmptyTopLevelCallFrameForDebugger());
-    ASSERT(codeBlockToKeepAliveUntilFrameIsUnwound->inherits<CodeBlock>());
+    // Wasm frames pass nullptr: their CodeBlock slot holds a JSWebAssemblyInstance, which must not look like a CodeBlock.
+    ASSERT(!codeBlockToKeepAliveUntilFrameIsUnwound || codeBlockToKeepAliveUntilFrameIsUnwound->inherits<CodeBlock>());
 
     EntryFrame* entryFrame = vm.topEntryFrame;
     CallFrame* throwOriginFrame = this;
@@ -437,11 +434,7 @@ bool isFromJSCode(void* returnAddress)
 JSWebAssemblyInstance* CallFrame::wasmInstance() const
 {
     ASSERT(callee().isNativeCallee());
-#if USE(JSVALUE32_64)
-    return std::bit_cast<JSWebAssemblyInstance*>(this[static_cast<int>(CallFrameSlot::codeBlock)].asanUnsafePointer());
-#else
     return uncheckedDowncast<JSWebAssemblyInstance>(this[static_cast<int>(CallFrameSlot::codeBlock)].jsValue());
-#endif
 }
 #endif
 

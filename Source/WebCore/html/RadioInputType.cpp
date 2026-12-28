@@ -202,7 +202,7 @@ bool RadioInputType::isKeyboardFocusable(const FocusEventData& focusEventData) c
     // Never allow keyboard tabbing to leave you in the same radio group.  Always
     // skip any other elements in the group.
     if (RefPtr focusedInput = dynamicDowncast<HTMLInputElement>(element->document().focusedElement())) {
-        if (focusedInput->isRadioButton() && focusedInput->form() == element->form() && focusedInput->name() == element->name())
+        if (focusedInput->isRadioButton() && &focusedInput->treeScope() == &element->treeScope() && focusedInput->form() == element->form() && focusedInput->name() == element->name())
             return false;
     }
 
@@ -243,8 +243,8 @@ void RadioInputType::didDispatchClick(Event& event, const InputElementClickState
         // Make sure it is still a radio button and only do the restoration if it still belongs to our group.
         auto& button = state.checkedRadioButton;
         ASSERT(element);
-        if (button && button->isRadioButton() && button->form() == element->form() && button->name() == element->name())
-            button->setChecked(true);
+        if (button && button->isRadioButton() && button->form() == element->form() && protect(button)->name() == element->name())
+            protect(button)->setChecked(true);
         else
             element->setChecked(false);
     } else if (state.checked != element->checked())

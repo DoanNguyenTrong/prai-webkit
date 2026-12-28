@@ -102,6 +102,20 @@ class RunWPTLintTest(unittest.TestCase):
         configuration.write_style_error.assert_not_called()
         increment.assert_not_called()
 
+    # Like a case-insensitive file system after css/Test.html was renamed to css/test.html.
+    @patch('os.listdir', side_effect=lambda path: {'/wpt': ['css'], os.path.join('/wpt', 'css'): ['test.html']}[path])
+    @patch('os.path.exists', side_effect=lambda path: path.lower() == os.path.join('/wpt', 'css', 'test.html'))
+    @patch('webkitpy.style.checkers.wpt.WPTLinter')
+    def test_skips_paths_that_only_resolve_ignoring_case(self, MockLinter, _exists, _listdir):
+        MockLinter.return_value.lint.return_value = iter([])
+        old_path, new_path, deleted_path = (os.path.join('css', name) for name in ('Test.html', 'test.html', 'deleted.html'))
+
+        run_wpt_lint('/wpt', [old_path], MagicMock(), MagicMock())
+        MockLinter.assert_not_called()
+
+        run_wpt_lint('/wpt', [old_path, new_path, deleted_path], MagicMock(), MagicMock())
+        MockLinter.return_value.lint.assert_called_once_with([new_path, deleted_path])
+
 
 class NormalizeRuleNameTest(unittest.TestCase):
     def test_spaces_and_hyphens_become_underscores(self):

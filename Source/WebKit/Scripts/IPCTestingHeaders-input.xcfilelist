@@ -8,6 +8,7 @@
 $(SRCROOT)/Platform/IPC/ArgumentCoders.h
 $(SRCROOT)/Shared/Cocoa/ArgumentCodersCocoa.h
 $(SRCROOT)/Platform/IPC/ArrayReferenceTuple.h
+$(SRCROOT)/Platform/IPC/AsyncReplyID.h
 $(SRCROOT)/Platform/IPC/Attachment.h
 $(SRCROOT)/Platform/IPC/Connection.h
 $(SRCROOT)/Platform/IPC/ConnectionHandle.h
@@ -17,6 +18,7 @@ $(SRCROOT)/Shared/Cocoa/CoreIPCData.h
 $(SRCROOT)/Shared/Cocoa/CoreIPCDate.h
 $(SRCROOT)/Shared/Cocoa/CoreIPCError.h
 $(SRCROOT)/Shared/Cocoa/CoreIPCNSURLCredential.h
+$(SRCROOT)/Shared/Cocoa/CoreIPCNSURLProtectionSpace.h
 $(SRCROOT)/Shared/Cocoa/CoreIPCNSURLRequest.h
 $(SRCROOT)/Shared/cf/CoreIPCNumber.h
 $(SRCROOT)/Shared/Cocoa/CoreIPCPKPayment.h
@@ -26,11 +28,11 @@ $(SRCROOT)/Shared/Cocoa/CoreIPCPKShippingMethod.h
 $(SRCROOT)/Shared/Cocoa/CoreIPCPlistArray.h
 $(SRCROOT)/Shared/Cocoa/CoreIPCPlistDictionary.h
 $(SRCROOT)/Shared/Cocoa/CoreIPCPlistObject.h
-$(SRCROOT)/Shared/Cocoa/CoreIPCRetainPtr.h
 $(SRCROOT)/Shared/cf/CoreIPCSecTrust.h
 $(SRCROOT)/Shared/Cocoa/CoreIPCString.h
 $(SRCROOT)/Shared/Cocoa/CoreIPCURL.h
 $(SRCROOT)/Platform/IPC/Decoder.h
+$(SRCROOT)/UIProcess/DeviceIdHashSaltStorage.h
 $(SRCROOT)/Shared/EditingRange.h
 $(SRCROOT)/Platform/IPC/Encoder.h
 $(BUILT_PRODUCTS_DIR)/DerivedSources/WebKit/IPC/GeneratedSerializers.h
@@ -38,8 +40,8 @@ $(SRCROOT)/Platform/IPC/IPCEvent.h
 $(SRCROOT)/Platform/IPC/IPCSemaphore.h
 $(SRCROOT)/Platform/IPC/IPCUtilities.h
 $(SRCROOT)/Platform/IPC/cocoa/ImportanceAssertion.h
-$(SRCROOT)/Shared/LogStream.h
 $(SRCROOT)/Shared/LogStreamIdentifier.h
+$(SRCROOT)/Platform/IPC/cocoa/MachMessage.h
 $(SRCROOT)/Platform/IPC/MessageLog.h
 $(BUILT_PRODUCTS_DIR)/DerivedSources/WebKit/IPC/MessageNames.h
 $(SRCROOT)/Platform/IPC/MessageObserver.h
@@ -52,6 +54,7 @@ $(SRCROOT)/Platform/IPC/ObjectIdentifierReferenceTracker.h
 $(BUILT_PRODUCTS_DIR)/DerivedSources/WebKit/IPC/PushClientConnectionMessages.h
 $(SRCROOT)/Shared/PushMessageForTesting.h
 $(SRCROOT)/Platform/IPC/ReceiverMatcher.h
+$(BUILT_PRODUCTS_DIR)/DerivedSources/WebKit/SecurityFlags.h
 $(SRCROOT)/Platform/IPC/StreamClientConnection.h
 $(SRCROOT)/Platform/IPC/StreamClientConnectionBuffer.h
 $(SRCROOT)/Platform/IPC/StreamConnectionBuffer.h
@@ -65,6 +68,9 @@ $(SRCROOT)/Platform/IPC/ThreadSafeObjectHeap.h
 $(SRCROOT)/Platform/IPC/Timeout.h
 $(SRCROOT)/Platform/IPC/TransferString.h
 $(SRCROOT)/Shared/Cocoa/WKKeyedCoder.h
+$(SRCROOT)/Shared/WebFoundTextRange.h
+$(SRCROOT)/Platform/WebKitSharedExportMacros.h
 $(SRCROOT)/Shared/WebPushDaemonConnectionConfiguration.h
+$(SRCROOT)/Platform/IPC/WorkQueueMessageReceiver.h
 $(SRCROOT)/Shared/Cocoa/XPCEndpoint.h
 $(SRCROOT)/Shared/Cocoa/XPCEndpointClient.h

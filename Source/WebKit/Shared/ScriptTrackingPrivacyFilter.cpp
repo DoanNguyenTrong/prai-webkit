@@ -29,6 +29,7 @@
 #include <WebCore/RegistrableDomain.h>
 #include <WebCore/ScriptTrackingPrivacyCategory.h>
 #include <WebCore/SecurityOrigin.h>
+#include <wtf/Borrow.h>
 
 #if PLATFORM(COCOA)
 #include "WebPrivacyHelpers.h"
@@ -39,7 +40,7 @@ namespace WebKit {
 static void initializeFilterRules(Vector<ScriptTrackingPrivacyHost>&& source, HostToAllowedCategoriesMap& target, WebCore::ScriptTrackingPrivacyFlags& categoriesWithAllowedHosts)
 {
     target.reserveInitialCapacity(source.size());
-    for (auto&& [host, allowedCategories] : WTF::move(source)) {
+    for (auto&& [host, allowedCategories] : borrow(source)) {
         if (host.isEmpty()) {
             ASSERT_NOT_REACHED();
             continue;
@@ -60,13 +61,15 @@ ScriptTrackingPrivacyFilter::ScriptTrackingPrivacyFilter(ScriptTrackingPrivacyRu
 
 auto ScriptTrackingPrivacyFilter::lookup(const URL& url, const WebCore::SecurityOrigin& topOrigin) -> LookupResult
 {
-    WebCore::RegistrableDomain scriptTopDomain { url };
+    return lookup(url.host().toStringWithoutCopying(), WebCore::RegistrableDomain { url }, topOrigin);
+}
 
-    auto scriptTopDomainName = scriptTopDomain.string();
+auto ScriptTrackingPrivacyFilter::lookup(const String& hostName, const WebCore::RegistrableDomain& scriptTopDomain, const WebCore::SecurityOrigin& topOrigin) -> LookupResult
+{
+    auto& scriptTopDomainName = scriptTopDomain.string();
     if (scriptTopDomainName.isEmpty())
         return { };
 
-    auto hostName = url.host().toStringWithoutCopying();
     if (hostName.isEmpty())
         return { };
 
@@ -90,6 +93,11 @@ auto ScriptTrackingPrivacyFilter::lookup(const URL& url, const WebCore::Security
 bool ScriptTrackingPrivacyFilter::matches(const URL& url, const WebCore::SecurityOrigin& topOrigin)
 {
     return lookup(url, topOrigin).foundMatch;
+}
+
+bool ScriptTrackingPrivacyFilter::matches(const String& host, const WebCore::SecurityOrigin& topOrigin)
+{
+    return lookup(host, WebCore::RegistrableDomain::uncheckedCreateFromHost(host), topOrigin).foundMatch;
 }
 
 bool ScriptTrackingPrivacyFilter::shouldAllowAccess(const URL& url, const WebCore::SecurityOrigin& topOrigin, WebCore::ScriptTrackingPrivacyCategory category)

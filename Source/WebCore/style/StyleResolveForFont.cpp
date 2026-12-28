@@ -42,12 +42,15 @@
 #include "CSSValueList.h"
 #include "CSSValuePair.h"
 #include "Document.h"
+#include "Element.h"
 #include "FontCascade.h"
 #include "FontCascadeDescription.h"
 #include "FontSelectionValueInlines.h"
+#include "RenderView.h"
 #include "ScriptExecutionContext.h"
 #include "Settings.h"
 #include "StyleBuilderChecking.h"
+#include "StyleComputedStyle+GettersInlines.h"
 #include "StyleComputedStyle.h"
 #include "StyleFontFamily.h"
 #include "StyleFontSizeFunctions.h"
@@ -59,8 +62,7 @@
 #include "StylePrimitiveNumericTypes+Evaluation.h"
 #include "WebKitFontFamilyNames.h"
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 using namespace WebKitFontFamilyNames;
 
@@ -74,12 +76,12 @@ FontSelectionValue fontWeightFromCSSValueDeprecated(const CSSValue& value)
     }
 
     switch (valueID(value)) {
-    case CSSValueNormal:
+    case CSSValueID::Normal:
         return normalWeightValue();
-    case CSSValueBold:
-    case CSSValueBolder:
+    case CSSValueID::Bold:
+    case CSSValueID::Bolder:
         return boldWeightValue();
-    case CSSValueLighter:
+    case CSSValueID::Lighter:
         return lightWeightValue();
     default:
         ASSERT_NOT_REACHED();
@@ -92,13 +94,13 @@ static FontSelectionValue fontWeightFromUnresolvedFontWeight(const CSSPropertyPa
     return WTF::switchOn(unresolvedWeight,
         [&](CSSValueID ident) {
             switch (ident) {
-            case CSSValueNormal:
+            case CSSValueID::Normal:
                 return normalWeightValue();
-            case CSSValueBold:
+            case CSSValueID::Bold:
                 return boldWeightValue();
-            case CSSValueBolder:
+            case CSSValueID::Bolder:
                 return FontCascadeDescription::bolderWeight(fontDescription.weight());
-            case CSSValueLighter:
+            case CSSValueID::Lighter:
                 return FontCascadeDescription::lighterWeight(fontDescription.weight());
             default:
                 ASSERT_NOT_REACHED();
@@ -114,9 +116,9 @@ static FontSelectionValue fontWeightFromUnresolvedFontWeight(const CSSPropertyPa
     );
 }
 
-// MARK: - 'font-stretch'
+// MARK: - 'font-width'
 
-FontSelectionValue fontStretchFromCSSValueDeprecated(const CSSValue& value)
+FontSelectionValue fontWidthFromCSSValueDeprecated(const CSSValue& value)
 {
     if (RefPtr primitiveValue = dynamicDowncast<CSSPrimitiveValue>(value)) {
         ASSERT(primitiveValue->isPercentage());
@@ -129,6 +131,20 @@ FontSelectionValue fontStretchFromCSSValueDeprecated(const CSSValue& value)
 
     ASSERT(CSSPropertyParserHelpers::isSystemFontShorthand(keywordValue.valueID()));
     return normalWidthValue();
+}
+
+static FontSelectionValue fontWidthFromUnresolvedFontWidth(const CSSPropertyParserHelpers::UnresolvedFontWidth& unresolvedWidth)
+{
+    return WTF::switchOn(unresolvedWidth,
+        [&](CSSValueID ident) {
+            return fontWidthValue(ident).value_or(normalWidthValue());
+        },
+        [&](const CSSPropertyParserHelpers::UnresolvedFontWidthPercentage& percentage) {
+            if (requiresConversionData(percentage))
+                return normalWidthValue();
+            return FontSelectionValue::clampFloat(Style::toStyleNoConversionDataRequired(percentage).value);
+        }
+    );
 }
 
 // MARK: - 'font-style'
@@ -146,10 +162,10 @@ std::optional<FontSelectionValue> fontStyleFromCSSValueDeprecated(const CSSValue
         return fontStyleAngleFromCSSFontStyleWithAngleValueDeprecated(*fontStyleValue);
 
     auto valueID = downcast<CSSKeywordValue>(value).valueID();
-    if (valueID == CSSValueNormal)
+    if (valueID == CSSValueID::Normal)
         return std::nullopt;
 
-    ASSERT(valueID == CSSValueItalic || valueID == CSSValueOblique);
+    ASSERT(valueID == CSSValueID::Italic || valueID == CSSValueID::Oblique);
     return italicValue();
 }
 
@@ -164,19 +180,19 @@ static ResolvedFontStyle fontStyleFromUnresolvedFontStyle(const CSSPropertyParse
     return WTF::switchOn(unresolvedStyle,
         [](CSSValueID ident) -> ResolvedFontStyle {
             switch (ident) {
-            case CSSValueNormal:
+            case CSSValueID::Normal:
                 return {
                     .slope = std::nullopt,
                     .axis = FontStyleAxis::normal
                 };
 
-            case CSSValueItalic:
+            case CSSValueID::Italic:
                 return {
                     .slope = italicValue(),
                     .axis = FontStyleAxis::ital
                 };
 
-            case CSSValueOblique:
+            case CSSValueID::Oblique:
                 return {
                     .slope = FontSelectionValue(0.0f),
                     .axis = FontStyleAxis::slnt
@@ -209,40 +225,40 @@ struct ResolvedFontSize {
     CSSValueID keyword;
 };
 
-static ResolvedFontSize fontSizeFromUnresolvedFontSize(const CSSPropertyParserHelpers::UnresolvedFontSize& unresolvedSize, float parentSize, const FontCascadeDescription& fontDescription, Ref<ScriptExecutionContext> context)
+static std::optional<ResolvedFontSize> fontSizeFromUnresolvedFontSize(const CSSPropertyParserHelpers::UnresolvedFontSize& unresolvedSize, float parentSize, const FontCascadeDescription& fontDescription, Ref<ScriptExecutionContext> context)
 {
     return WTF::switchOn(unresolvedSize,
-        [&](CSSValueID ident) -> ResolvedFontSize {
+        [&](CSSValueID ident) -> std::optional<ResolvedFontSize> {
             switch (ident) {
-            case CSSValueXxSmall:
-            case CSSValueXSmall:
-            case CSSValueSmall:
-            case CSSValueMedium:
-            case CSSValueLarge:
-            case CSSValueXLarge:
-            case CSSValueXxLarge:
-            case CSSValueXxxLarge:
-                return {
+            case CSSValueID::XxSmall:
+            case CSSValueID::XSmall:
+            case CSSValueID::Small:
+            case CSSValueID::Medium:
+            case CSSValueID::Large:
+            case CSSValueID::XLarge:
+            case CSSValueID::XxLarge:
+            case CSSValueID::XxxLarge:
+                return ResolvedFontSize {
                     .size = Style::fontSizeForKeyword(ident, fontDescription.useFixedDefaultSize(), context->settingsValues()),
                     .keyword = ident
                 };
 
-            case CSSValueLarger:
-                return {
-                    .size = parentSize * 1.02f,
-                    .keyword = CSSValueInvalid
+            case CSSValueID::Larger:
+                return ResolvedFontSize {
+                    .size = parentSize * 1.2f,
+                    .keyword = CSSValueID::Invalid
                 };
 
-            case CSSValueSmaller:
-                return {
-                    .size = parentSize / 1.02f,
-                    .keyword = CSSValueInvalid
+            case CSSValueID::Smaller:
+                return ResolvedFontSize {
+                    .size = parentSize / 1.2f,
+                    .keyword = CSSValueID::Invalid
                 };
 
-            case CSSValueMath:
-                return {
-                    .size = 0.0f,
-                    .keyword = CSSValueInvalid
+            case CSSValueID::Math:
+                return ResolvedFontSize {
+                    .size = parentSize,
+                    .keyword = CSSValueID::Invalid
                 };
 
             default:
@@ -250,19 +266,19 @@ static ResolvedFontSize fontSizeFromUnresolvedFontSize(const CSSPropertyParserHe
             }
 
             ASSERT_NOT_REACHED();
-            return { .size = 0.0f, .keyword = CSSValueInvalid };
+            return std::nullopt;
         },
-        [&](const CSS::LengthPercentage<CSS::NonnegativeUnzoomed>& lengthPercentage) -> ResolvedFontSize {
+        [&](const CSS::LengthPercentage<CSS::Nonnegative>& lengthPercentage) -> std::optional<ResolvedFontSize> {
             return WTF::switchOn(lengthPercentage,
-                [&](const CSS::LengthPercentage<CSS::NonnegativeUnzoomed>::Raw& lengthPercentage) -> ResolvedFontSize {
+                [&](const CSS::LengthPercentage<CSS::Nonnegative>::Raw& lengthPercentage) -> std::optional<ResolvedFontSize> {
                     return CSS::switchOnUnitType(lengthPercentage.unit,
-                        [&](CSS::PercentageUnit) -> ResolvedFontSize {
-                            return {
+                        [&](CSS::PercentageUnit) -> std::optional<ResolvedFontSize> {
+                            return ResolvedFontSize {
                                 .size = Style::evaluate<float>(Style::Percentage<> { narrowPrecisionToFloat(lengthPercentage.value) }, parentSize),
-                                .keyword = CSSValueInvalid
+                                .keyword = CSSValueID::Invalid
                             };
                         },
-                        [&](CSS::LengthUnit lengthUnit) -> ResolvedFontSize {
+                        [&](CSS::LengthUnit lengthUnit) -> std::optional<ResolvedFontSize> {
                             auto fontCascade = FontCascade(FontCascadeDescription(fontDescription));
                             fontCascade.update(context->cssFontSelector());
 
@@ -271,24 +287,31 @@ static ResolvedFontSize fontSizeFromUnresolvedFontSize(const CSSPropertyParserHe
                             //        It's unclear in the specification if they're expected to work on OffscreenCanvas, given
                             //        that it's off-screen and therefore doesn't strictly have an associated viewport.
                             //        This needs clarification and possibly fixing.
-                            // FIXME: How should root font units work in OffscreenCanvas?
+                            // Root font units resolve against the root element's font whenever the context is a document,
+                            // including for an OffscreenCanvas created in a window. They fall back to the element's own
+                            // font only in a worker, where there is no root element.
+                            // See https://github.com/whatwg/html/issues/10893 for the open question of how non-absolute
+                            // <length> values should behave here.
 
                             RefPtr document = dynamicDowncast<Document>(context);
-                            return {
-                                .size = static_cast<float>(Style::computeUnzoomedNonCalcLengthDouble(lengthPercentage.value, lengthUnit, CSSPropertyFontSize, &fontCascade, CSS::RangeZoomOptions::Default, document ? document->renderView() : nullptr)),
-                                .keyword = CSSValueInvalid
-                            };
+                            CheckedPtr renderView = document ? document->renderView() : nullptr;
+                            auto* rootFontCascade = rootFontCascadeForRootFontUnits(context);
+                            auto size = static_cast<float>(Style::resolveLength(lengthPercentage.value, lengthUnit, CSSPropertyID::FontSize, fontCascade, rootFontCascade ? *rootFontCascade : fontCascade, renderView.get()));
+                            // Without a viewport, like in a worker, vw and vh always resolve to 0, so ignore them.
+                            if (!size && lengthPercentage.value && !renderView)
+                                return std::nullopt;
+                            return ResolvedFontSize { .size = size, .keyword = CSSValueID::Invalid };
                         }
                     );
                 },
-                [&](const CSS::LengthPercentage<CSS::NonnegativeUnzoomed>::Calc& calc) -> ResolvedFontSize {
+                [&](const CSS::LengthPercentage<CSS::Nonnegative>::Calc& calc) -> std::optional<ResolvedFontSize> {
                     // FIXME: Figure out correct behavior when conversion data is required.
                     if (requiresConversionData(calc))
-                        return { .size = 0.0f, .keyword = CSSValueInvalid };
+                        return std::nullopt;
 
-                    return {
+                    return ResolvedFontSize {
                         .size = Style::evaluate<float>(Style::toStyleNoConversionDataRequired(calc), parentSize, Style::ZoomFactor::none()),
-                        .keyword = CSSValueInvalid
+                        .keyword = CSSValueID::Invalid
                     };
                 }
             );
@@ -298,7 +321,7 @@ static ResolvedFontSize fontSizeFromUnresolvedFontSize(const CSSPropertyParserHe
 
 // MARK: - 'font-variant-caps'
 
-static FontVariantCaps NODELETE fontVariantCapsFromUnresolvedFontVariantCaps(const CSSPropertyParserHelpers::UnresolvedFontVariantCaps& unresolvedVariantCaps)
+NODELETE static FontVariantCaps fontVariantCapsFromUnresolvedFontVariantCaps(const CSSPropertyParserHelpers::UnresolvedFontVariantCaps& unresolvedVariantCaps)
 {
     return fromCSSValueID<FontVariantCaps>(unresolvedVariantCaps);
 }
@@ -318,11 +341,11 @@ static ResolvedFontFamily fontFamilyFromUnresolvedFontFamily(const CSSPropertyPa
     auto families = WTF::compactMap(unresolvedFamily, [&](auto& item) -> std::optional<WebCore::FontFamily> {
         auto [familyName, isGenericFamily] = switchOn(item,
             [&](CSSValueID ident) -> std::pair<AtomString, bool> {
-                if (ident != CSSValueWebkitBody) {
+                if (ident != CSSValueID::WebkitBody) {
                     // FIXME: Treat system-ui like other generic font families
-                    if (ident == CSSValueSystemUi)
-                        return { nameString(CSSValueSystemUi), true };
-                    return { *familyNamesData->at(CSSPropertyParserHelpers::genericFontFamilyIndex(ident)), true };
+                    if (ident == CSSValueID::SystemUi)
+                        return { nameString(CSSValueID::SystemUi), true };
+                    return { AtomString { familyNames->at(CSSPropertyParserHelpers::genericFontFamilyIndex(ident)) }, true };
                 }
                 return { AtomString(context->settingsValues().fontGenericFamilies.standardFontFamily()), false };
             },
@@ -347,6 +370,25 @@ static ResolvedFontFamily fontFamilyFromUnresolvedFontFamily(const CSSPropertyPa
     };
 }
 
+// MARK: - Root Font Units
+
+const FontCascade* rootFontCascadeForRootFontUnits(ScriptExecutionContext& context)
+{
+    RefPtr document = dynamicDowncast<Document>(context);
+    if (!document)
+        return nullptr;
+    RefPtr documentElement = document->documentElement();
+    if (!documentElement)
+        return nullptr;
+
+    // Deliberately does not resolve style. Callers run with script disallowed and update style
+    // before getting here, so a missing style means there is nothing to resolve against.
+    CheckedPtr rootStyle = documentElement->existingComputedStyle();
+    if (!rootStyle)
+        return nullptr;
+    return &rootStyle->fontCascade();
+}
+
 // MARK: - Unresolved Font Shorthand Resolution
 
 std::optional<FontCascade> resolveForUnresolvedFont(const CSSPropertyParserHelpers::UnresolvedFont& unresolvedFont, FontCascadeDescription&& fontDescription, ScriptExecutionContext& context)
@@ -356,11 +398,11 @@ std::optional<FontCascade> resolveForUnresolvedFont(const CSSPropertyParserHelpe
     ASSERT(protectedContext->cssFontSelector());
 
     // Map the font property longhands into the style.
-    float parentSize = fontDescription.specifiedSize();
+    float parentSize = fontDescription.computedSize();
 
     auto useFixedDefaultSize = [](const FontCascadeDescription& fontDescription) {
         return fontDescription.familyCount() == 1
-            && fontDescription.firstFamily().name == *familyNamesData->at(FamilyNamesIndex::MonospaceFamily);
+            && fontDescription.firstFamily().name == monospaceFamily.get();
     };
 
     // Font family applied in the same way as StyleBuilderCustom::applyValueFontFamily
@@ -374,10 +416,10 @@ std::optional<FontCascade> resolveForUnresolvedFont(const CSSPropertyParserHelpe
     fontDescription.setHasAuthorSpecifiedNonGenericPrimaryFont(resolvedFamily.hasAuthorSpecifiedNonGenericPrimaryFont);
 
     if (useFixedDefaultSize(fontDescription) != oldFamilyUsedFixedDefaultSize) {
-        if (auto sizeIdentifier = fontDescription.keywordSizeAsIdentifier()) {
+        if (auto sizeIdentifier = fontDescription.keywordSizeAsIdentifier(); sizeIdentifier != CSSValueID::Invalid) {
             auto size = Style::fontSizeForKeyword(sizeIdentifier, !oldFamilyUsedFixedDefaultSize, protectedContext->settingsValues());
-            fontDescription.setSpecifiedSize(size);
-            fontDescription.setComputedSize(Style::computedFontSizeFromSpecifiedSize(size, fontDescription.isAbsoluteSize(), 1.0, MinimumFontSizeRule::None, protectedContext->settingsValues()));
+            fontDescription.setComputedSize(size);
+            fontDescription.setUsedSize(usedFontSizeFromComputedSize(size, fontDescription.isAbsoluteSize(), 1.0, MinimumFontSizeRule::None, protectedContext->settingsValues()));
         }
     }
 
@@ -391,12 +433,13 @@ std::optional<FontCascade> resolveForUnresolvedFont(const CSSPropertyParserHelpe
     auto resolvedWeight = fontWeightFromUnresolvedFontWeight(unresolvedFont.weight, fontDescription);
     fontDescription.setWeight(resolvedWeight);
 
-    auto resolvedSize = fontSizeFromUnresolvedFontSize(unresolvedFont.size, parentSize, fontDescription, protectedContext);
+    auto resolvedWidth = fontWidthFromUnresolvedFontWidth(unresolvedFont.width);
+    fontDescription.setWidth(resolvedWidth);
+
+    auto resolvedSize = fontSizeFromUnresolvedFontSize(unresolvedFont.size, parentSize, fontDescription, protectedContext).value_or(ResolvedFontSize { .size = parentSize, .keyword = CSSValueID::Invalid });
     fontDescription.setKeywordSizeFromIdentifier(resolvedSize.keyword);
-    if (resolvedSize.size > 0) {
-        fontDescription.setSpecifiedSize(resolvedSize.size);
-        fontDescription.setComputedSize(resolvedSize.size);
-    }
+    fontDescription.setComputedSize(resolvedSize.size);
+    fontDescription.setUsedSize(resolvedSize.size);
 
     // As there is no line-height on FontCascade, there's no need to resolve it, even
     // though there is line-height information on CSSPropertyParserHelpers::UnresolvedFont.
@@ -406,5 +449,4 @@ std::optional<FontCascade> resolveForUnresolvedFont(const CSSPropertyParserHelpe
     return fontCascade;
 }
 
-}
 }

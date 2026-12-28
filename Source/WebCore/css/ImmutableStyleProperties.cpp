@@ -61,7 +61,7 @@ Ref<ImmutableStyleProperties> ImmutableStyleProperties::create(std::span<const C
     return adoptRef(*new (NotNull, slot) ImmutableStyleProperties(properties, mode));
 }
 
-static auto& NODELETE deduplicationMap()
+NODELETE static auto& deduplicationMap()
 {
     static NeverDestroyed<HashMap<unsigned, Ref<ImmutableStyleProperties>, AlreadyHashed>> map;
     return map.get();
@@ -88,9 +88,11 @@ Ref<ImmutableStyleProperties> ImmutableStyleProperties::createDeduplicating(std:
     if (!hash)
         return create(properties, mode);
 
-    auto result = deduplicationMap().ensure(AlreadyHashed::avoidDeletedValue(hash), [&] {
+    bool isNewEntry = false;
+    Ref result = deduplicationMap().ensure(AlreadyHashed::avoidDeletedValue(hash), [&] {
+        isNewEntry = true;
         return create(properties, mode);
-    });
+    }).iterator->value;
 
     auto isEqual = [&](auto& existingValue) {
         if (existingValue.propertyCount() != properties.size())
@@ -104,10 +106,10 @@ Ref<ImmutableStyleProperties> ImmutableStyleProperties::createDeduplicating(std:
         return true;
     };
 
-    if (!result.isNewEntry && !isEqual(result.iterator->value.get()))
+    if (!isNewEntry && !isEqual(result.get()))
         return create(properties, mode);
 
-    return result.iterator->value;
+    return result;
 }
 
 void ImmutableStyleProperties::clearDeduplicationMap()
@@ -133,7 +135,7 @@ int ImmutableStyleProperties::findCustomPropertyIndex(StringView propertyName) c
     auto metadataSpan = this->metadataSpan();
     auto valueSpan = this->valueSpan();
     for (int n = metadataSpan.size() - 1 ; n >= 0; --n) {
-        if (metadataSpan[n].m_propertyID == CSSPropertyCustom) {
+        if (metadataSpan[n].m_propertyID == std::to_underlying(CSSPropertyID::Custom)) {
             // We found a custom property. See if the name matches.
             RefPtr value = valueSpan[n].get();
             if (!value)

@@ -30,15 +30,17 @@
 #include "Document.h"
 #include "RenderChildIterator.h"
 #include "RenderDescendantIterator.h"
+#include "RenderElementInlines.h"
+#include "RenderElementStyleInlines.h"
 #include "RenderGrid.h"
 #include "RenderText.h"
 #include "RenderView.h"
 #include "Settings.h"
+#include "UsedStyle.h"
 #include <pal/Logging.h>
 #include <wtf/text/TextStream.h>
 
-namespace WebCore {
-namespace LayoutIntegration {
+namespace WebCore::LayoutIntegration {
 
 enum class ReasonCollectionMode : bool {
     FirstOnly,
@@ -46,21 +48,18 @@ enum class ReasonCollectionMode : bool {
 };
 
 enum class GridAvoidanceReason : uint8_t {
-    GridHasVerticalWritingMode,
+    GridHasUnsupportedWritingMode,
     GridHasRTLDirection, // http://webkit.org/b/317334
-    GridHasMarginTrim,
     GridNeedsBaseline,
     GridHasOutOfFlowChild,
     GridHasNonVisibleOverflow,
     GridItemIsReplacedElement,
-    GridItemDoesNotHaveElement,
     GridItemIsSubgrid,
     GridIsEmpty,
     GridHasGridTemplateAreas,
-    GridHasColumnAutoFlow,
     GridHasNonFixedGaps,
     GridIsOutOfFlow,
-    GridHasContainsSize,
+    GridHasSizeOrInlineSizeContainment,
     GridHasUnsupportedGridTemplateColumns,
     GridHasUnsupportedGridTemplateRows,
     GridHasUnsupportedJustifyContent,
@@ -69,37 +68,25 @@ enum class GridAvoidanceReason : uint8_t {
     GridHasUnsupportedMaxWidth,
     GridHasUnsupportedMinHeight,
     GridHasUnsupportedMaxHeight,
-    GridItemHasNonInitialMaxWidth,
-    GridItemHasNonInitialMaxHeight,
-    GridItemHasPercentOrCalcPadding,
-    GridItemHasMargin,
-    GridItemHasBorderBoxSizing,
-    GridItemHasVerticalWritingMode,
+    GridItemHasUnsupportedMaxWidth,
+    GridItemHasUnsupportedMaxHeight,
+    GridItemHasUnsupportedWritingMode,
     GridItemHasRTLDirection,
     GridItemHasAspectRatio,
     GridItemHasUnsupportedInlineAxisAlignment,
     GridItemHasUnsupportedBlockAxisAlignment,
     GridItemHasNonVisibleOverflow,
-    GridItemHasContainsSize,
     GridItemNeedsSecondColumnSizingPass,
+    RelativeGridItemHasPercentageInset,
 
     GridItemColumnStartHasLineName,
-    GridItemColumnStartHasNegativeLineNumber,
-    GridItemColumnStartHasSpan,
-    GridItemHasColumnStartOutsideExplicitGrid,
     GridItemHasUnsupportedColumnEnd,
 
-    GridNeedsImplicitColumnsForItemsLockedToRow,
     GridItemRowStartHasLineName,
-    GridItemRowStartHasNegativeLineNumber,
-    GridItemRowStartHasSpan,
-    GridItemHasRowStartOutsideExplicitGrid,
     GridItemHasUnsupportedRowEnd,
 
     GridItemHasUnsupportedWidthValue,
-    GridItemHasUnsupportedAutomaticInlineSizing,
     GridItemHasUnsupportedHeightValue,
-    GridItemHasUnsupportedAutomaticBlockSizing,
     GridItemHasUnsupportedMinWidth,
     GridItemHasUnsupportedMinHeight,
     NotAGrid,
@@ -111,9 +98,6 @@ static bool avoidanceReasonIsColumnPlacementRelated(GridAvoidanceReason gridAvoi
 {
     switch (gridAvoidanceReason) {
     case GridAvoidanceReason::GridItemColumnStartHasLineName:
-    case GridAvoidanceReason::GridItemColumnStartHasNegativeLineNumber:
-    case GridAvoidanceReason::GridItemColumnStartHasSpan:
-    case GridAvoidanceReason::GridItemHasColumnStartOutsideExplicitGrid:
     case GridAvoidanceReason::GridItemHasUnsupportedColumnEnd:
         return true;
     default:
@@ -125,9 +109,6 @@ static bool avoidanceReasonIsRowPlacementRelated(GridAvoidanceReason gridAvoidan
 {
     switch (gridAvoidanceReason) {
     case GridAvoidanceReason::GridItemRowStartHasLineName:
-    case GridAvoidanceReason::GridItemRowStartHasNegativeLineNumber:
-    case GridAvoidanceReason::GridItemRowStartHasSpan:
-    case GridAvoidanceReason::GridItemHasRowStartOutsideExplicitGrid:
     case GridAvoidanceReason::GridItemHasUnsupportedRowEnd:
         return true;
     default:
@@ -152,49 +133,20 @@ static bool avoidanceReasonIsRowPlacementRelated(GridAvoidanceReason gridAvoidan
     }
 #endif
 
-static bool hasValidColumnEnd(const Style::GridPositionExplicit& explicitColumnStart, const Style::GridPosition columnEnd, size_t linesFromGridTemplateColumnsCount)
+// GFC resolves numeric lines and numeric spans in either position. Named lines, including
+// named spans (e.g. span foo), require named grid line resolution which GFC does not implement.
+static bool hasValidEndForExplicitStart(const Style::GridPosition& end)
 {
-    return WTF::switchOn(columnEnd,
+    return WTF::switchOn(end,
         [](const CSS::Keyword::Auto&) {
-            return false;
+            // An auto end with an explicit start resolves to a single-track span at the start line.
+            return true;
         },
         [&](const Style::GridPositionExplicit&) {
-            if (!columnEnd.namedGridLine().value.isEmpty() || columnEnd.explicitPosition() < 0 || columnEnd.explicitPosition() > static_cast<int>(linesFromGridTemplateColumnsCount))
-                return false;
-
-            // FIXME: Multi-span items are not yet supported in intrinsic sizing
-            // (see TrackSizingAlgorithm::sizeTracksForIntrinsicSizing).
-            // Only accept items that span a single column.
-            auto startPosition = explicitColumnStart.position.value;
-            auto endPosition = columnEnd.explicitPosition();
-            auto gridLineDistance = endPosition - startPosition;
-            if (gridLineDistance != 1)
-                return false;
-
-            return true;
+            return end.namedGridLine().value.isEmpty();
         },
         [&](const Style::GridPositionSpan&) {
-            return false;
-        },
-        [&](const Style::CustomIdent&) {
-            return false;
-        }
-    );
-}
-
-static bool hasValidColumnEnd(const CSS::Keyword::Auto& autoColumnStart, const Style::GridPosition columnEnd)
-{
-    UNUSED_PARAM(autoColumnStart);
-
-    return WTF::switchOn(columnEnd,
-        [](const CSS::Keyword::Auto&) {
-            return true;
-        },
-        [](const Style::GridPositionExplicit&) {
-            return false;
-        },
-        [](const Style::GridPositionSpan&) {
-            return false;
+            return end.namedGridLine().value.isEmpty();
         },
         [](const Style::CustomIdent&) {
             return false;
@@ -202,19 +154,17 @@ static bool hasValidColumnEnd(const CSS::Keyword::Auto& autoColumnStart, const S
     );
 }
 
-static bool hasValidRowEnd(const CSS::Keyword::Auto& autoRowStart, const Style::GridPosition rowEnd)
+static bool hasValidEndForAutoStart(const Style::GridPosition& end)
 {
-    UNUSED_PARAM(autoRowStart);
-
-    return WTF::switchOn(rowEnd,
+    return WTF::switchOn(end,
         [](const CSS::Keyword::Auto&) {
             return true;
         },
         [](const Style::GridPositionExplicit&) {
             return false;
         },
-        [](const Style::GridPositionSpan&) {
-            return false;
+        [&](const Style::GridPositionSpan&) {
+            return end.namedGridLine().value.isEmpty();
         },
         [](const Style::CustomIdent&) {
             return false;
@@ -222,38 +172,32 @@ static bool hasValidRowEnd(const CSS::Keyword::Auto& autoRowStart, const Style::
     );
 }
 
-static bool hasValidRowEnd(const Style::GridPositionExplicit& explicitRowStart, const Style::GridPosition rowEnd, size_t linesFromGridTemplateRowsCount)
+static bool hasValidEndForSpanStart(const Style::GridPosition& end)
 {
-    return WTF::switchOn(rowEnd,
-        [&](const CSS::Keyword::Auto&) {
+    return WTF::switchOn(end,
+        [](const CSS::Keyword::Auto&) {
             return true;
         },
         [&](const Style::GridPositionExplicit&) {
-            if (!rowEnd.namedGridLine().value.isEmpty() || rowEnd.explicitPosition() < 0 || rowEnd.explicitPosition() > static_cast<int>(linesFromGridTemplateRowsCount))
-                return false;
-
-            // FIXME: Multi-span items are not yet supported in intrinsic sizing
-            // (see TrackSizingAlgorithm::sizeTracksForIntrinsicSizing).
-            // Only accept items that span a single row.
-            auto startPosition = explicitRowStart.position.value;
-            auto endPosition = rowEnd.explicitPosition();
-            auto gridLineDistance = endPosition - startPosition;
-            if (gridLineDistance != 1)
-                return false;
-
+            return end.namedGridLine().value.isEmpty();
+        },
+        [](const Style::GridPositionSpan&) {
+            // https://drafts.csswg.org/css-grid-1/#grid-placement-errors
+            // "If the placement contains two spans, remove the one contributed by the end
+            // grid-placement property."
             return true;
         },
-        [&](const Style::GridPositionSpan&) {
-            return false;
-        },
-        [&](const Style::CustomIdent&) {
+        [](const Style::CustomIdent&) {
             return false;
         }
     );
 }
 
+// A stretch() answers to its fixed argument, which GFC would size as the box selected by box-sizing rather than the margin box.
 static bool gridItemHasValidWidth(const Style::PreferredSize& width)
 {
+    if (width.isStretchFunction())
+        return false;
     return WTF::switchOn(width,
         [&](const CSS::Keyword::Auto&) {
             return true;
@@ -267,15 +211,10 @@ static bool gridItemHasValidWidth(const Style::PreferredSize& width)
     );
 }
 
-static bool canComputeAutomaticInlineSize(const RenderBox& gridItem, const StyleSelfAlignmentData& usedJustifySelf)
-{
-    return (usedJustifySelf.position() == ItemPosition::Normal || usedJustifySelf.position() == ItemPosition::Stretch)
-        && !protect(gridItem.element())->isReplaced()
-        && !gridItem.style().aspectRatio().hasRatio();
-}
-
 static bool gridItemHasValidHeight(const Style::PreferredSize& height)
 {
+    if (height.isStretchFunction())
+        return false;
     return WTF::switchOn(height,
         [](const CSS::Keyword::Auto&) {
             return true;
@@ -289,18 +228,84 @@ static bool gridItemHasValidHeight(const Style::PreferredSize& height)
     );
 }
 
-static bool canComputeAutomaticBlockSize(const RenderBox& gridItem, const StyleSelfAlignmentData& usedAlignSelf)
+NODELETE static bool isUnsupportedGridTrackSize(const Style::GridTrackSize& trackSize)
 {
-    return (usedAlignSelf.position() == ItemPosition::Normal || usedAlignSelf.position() == ItemPosition::Stretch)
-        && !protect(gridItem.element())->isReplaced()
-        && !gridItem.style().aspectRatio().hasRatio();
+    return trackSize.isFitContent();
+}
+
+static bool hasUnsupportedRepeatEntry(const Style::RepeatTrackList& repeatTrackList)
+{
+    return repeatTrackList.containsIf([](auto& repeatEntry) {
+        return WTF::switchOn(repeatEntry,
+            [](const Style::GridTrackSize& trackSize) {
+                return isUnsupportedGridTrackSize(trackSize);
+            },
+            [](const Style::GridLineNames& names) {
+                return !names.isEmpty();
+            }
+        );
+    });
+}
+
+static bool hasUnsupportedGridTrackListEntry(const Style::GridTrackList& trackList)
+{
+    return trackList.containsIf([](auto& trackListEntry) {
+        return WTF::switchOn(trackListEntry,
+            [](const Style::GridTrackSize& trackSize) {
+                return isUnsupportedGridTrackSize(trackSize);
+            },
+            [](const Style::GridLineNames& names) {
+                return !names.isEmpty();
+            },
+            [](const Style::GridTrackEntryRepeat& repeat) {
+                return hasUnsupportedRepeatEntry(repeat.list);
+            },
+            [](const Style::GridTrackEntryAutoRepeat& autoRepeat) {
+                return hasUnsupportedRepeatEntry(autoRepeat.list);
+            },
+            [](const Style::GridTrackEntrySubgrid&) {
+                return true;
+            }
+        );
+    });
+}
+
+static bool isSupportedContentAlignment(const StyleContentAlignmentData& usedContentAlignment, LogicalBoxAxis axis)
+{
+    switch (usedContentAlignment.distribution()) {
+    case ContentDistribution::Default:
+    case ContentDistribution::Stretch:
+        break;
+    case ContentDistribution::SpaceBetween:
+    case ContentDistribution::SpaceAround:
+    case ContentDistribution::SpaceEvenly:
+        return false;
+    }
+
+    switch (usedContentAlignment.position()) {
+    case ContentPosition::Normal:
+    case ContentPosition::Start:
+    case ContentPosition::FlexStart:
+        return true;
+    case ContentPosition::Left:
+        return axis == LogicalBoxAxis::Inline;
+    case ContentPosition::Baseline:
+    case ContentPosition::LastBaseline:
+    case ContentPosition::Center:
+    case ContentPosition::End:
+    case ContentPosition::FlexEnd:
+    case ContentPosition::Right:
+        return false;
+    }
+    ASSERT_NOT_REACHED();
+    return false;
 }
 
 static EnumSet<GridAvoidanceReason> gridLayoutAvoidanceReason(const RenderGrid& renderGrid, ReasonCollectionMode reasonCollectionMode)
 {
     auto reasons = EnumSet<GridAvoidanceReason> { };
 
-    if (!renderGrid.document().settings().gridFormattingContextIntegrationEnabled())
+    if (!renderGrid.pageSettings().gridFormattingContextIntegrationEnabled)
         ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridFormattingContextIntegrationDisabled, reasons, reasonCollectionMode);
 
     CheckedRef renderGridStyle = renderGrid.style();
@@ -313,26 +318,17 @@ static EnumSet<GridAvoidanceReason> gridLayoutAvoidanceReason(const RenderGrid& 
     if (renderGridStyle->display() != Style::DisplayType::BlockGrid)
         ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::NotAGrid, reasons, reasonCollectionMode);
 
-    if (!renderGridStyle->writingMode().isHorizontal())
-        ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasVerticalWritingMode, reasons, reasonCollectionMode);
+    if (!renderGridStyle->writingMode().isHorizontal() || renderGridStyle->writingMode().isBlockFlipped())
+        ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasUnsupportedWritingMode, reasons, reasonCollectionMode);
 
     if (renderGridStyle->writingMode().bidiDirection() == TextDirection::RTL)
         ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasRTLDirection, reasons, reasonCollectionMode);
-
-    if (!renderGridStyle->marginTrim().isNone())
-        ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasMarginTrim, reasons, reasonCollectionMode);
 
     if (!renderGridStyle->isOverflowVisible())
         ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasNonVisibleOverflow, reasons, reasonCollectionMode);
 
     if (!renderGrid.firstInFlowChild())
         ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridIsEmpty, reasons, reasonCollectionMode);
-
-    // GFC currently supports grid-auto-flow: row and row dense
-    // Column auto-flow is not yet supported
-    auto gridAutoFlow = renderGridStyle->gridAutoFlow();
-    if (gridAutoFlow.isColumn())
-        ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasColumnAutoFlow, reasons, reasonCollectionMode);
 
     // Check for non-fixed gaps. GFC currently only supports fixed-length gaps.
     if (!renderGridStyle->rowGap().isNormal()) {
@@ -353,110 +349,42 @@ static EnumSet<GridAvoidanceReason> gridLayoutAvoidanceReason(const RenderGrid& 
 
     auto& gridTemplateColumns = renderGridStyle->gridTemplateColumns();
     auto& gridTemplateColumnsTrackList = gridTemplateColumns.list;
-    if (gridTemplateColumnsTrackList.isEmpty())
+    if (gridTemplateColumnsTrackList.isEmpty() || hasUnsupportedGridTrackListEntry(gridTemplateColumnsTrackList))
         ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasUnsupportedGridTemplateColumns, reasons, reasonCollectionMode);
 
-    for (auto& columnsTrackListEntry : gridTemplateColumnsTrackList) {
-        auto avoidanceReason = WTF::switchOn(columnsTrackListEntry,
-            [&](const Style::GridTrackSize& trackSize) -> std::optional<GridAvoidanceReason> {
-                // Since a GridTrackSize type of Breadth sets the MinTrackBreadth and
-                // MaxTrackBreadth to the same value we only need to check one.
-                if (!trackSize.isBreadth())
-                    return GridAvoidanceReason::GridHasUnsupportedGridTemplateColumns;
-                return { };
-            },
-            [&](const Style::GridLineNames& names) -> std::optional<GridAvoidanceReason> {
-                if (!names.isEmpty())
-                    return GridAvoidanceReason::GridHasUnsupportedGridTemplateColumns;
-                return std::nullopt;
-            },
-            [&](const Style::GridTrackEntryRepeat&) {
-                return std::make_optional(GridAvoidanceReason::GridHasUnsupportedGridTemplateColumns);
-            },
-            [&](const Style::GridTrackEntryAutoRepeat&) {
-                return std::make_optional(GridAvoidanceReason::GridHasUnsupportedGridTemplateColumns);
-            },
-            [&](const Style::GridTrackEntrySubgrid&) {
-                return std::make_optional(GridAvoidanceReason::GridHasUnsupportedGridTemplateColumns);
-            }
-        );
-
-        if (avoidanceReason) {
-            reasons.add(*avoidanceReason);
-            if (reasonCollectionMode == ReasonCollectionMode::FirstOnly)
-                return reasons;
-        }
-    }
-
     auto& gridTemplateRows = renderGridStyle->gridTemplateRows();
-    auto& gridTemplateRowsTrackList = gridTemplateRows.list;
+    if (hasUnsupportedGridTrackListEntry(gridTemplateRows.list))
+        ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasUnsupportedGridTemplateRows, reasons, reasonCollectionMode);
 
-    for (auto& rowsTrackListEntry : gridTemplateRowsTrackList) {
-        auto avoidanceReason = WTF::switchOn(rowsTrackListEntry,
-            [&](const Style::GridTrackSize& trackSize) -> std::optional<GridAvoidanceReason> {
-                // Since a GridTrackSize type of Breadth sets the MinTrackBreadth and
-                // MaxTrackBreadth to the same value we only need to check one.
-                if (!trackSize.isBreadth())
-                    return GridAvoidanceReason::GridHasUnsupportedGridTemplateRows;
-                return { };
-            },
-            [&](const Style::GridLineNames& names) -> std::optional<GridAvoidanceReason> {
-                if (!names.isEmpty())
-                    return GridAvoidanceReason::GridHasUnsupportedGridTemplateRows;
-                return std::nullopt;
-            },
-            [&](const Style::GridTrackEntryRepeat&) {
-                return std::make_optional(GridAvoidanceReason::GridHasUnsupportedGridTemplateRows);
-            },
-            [&](const Style::GridTrackEntryAutoRepeat&) {
-                return std::make_optional(GridAvoidanceReason::GridHasUnsupportedGridTemplateRows);
-            },
-            [&](const Style::GridTrackEntrySubgrid&) {
-                return std::make_optional(GridAvoidanceReason::GridHasUnsupportedGridTemplateRows);
-            }
-        );
+    // These are the forms of containment GFC cannot honour: it would size these grids' tracks from
+    // their grid items rather than from contain-intrinsic-size.
+    if (renderGrid.shouldApplySizeOrInlineSizeContainment())
+        ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasSizeOrInlineSizeContainment, reasons, reasonCollectionMode);
 
-        if (avoidanceReason) {
-            reasons.add(*avoidanceReason);
-            if (reasonCollectionMode == ReasonCollectionMode::FirstOnly)
-                return reasons;
-        }
-    }
-
-    if (renderGridStyle->usedContain().contains(Style::ContainValue::Size))
-        ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasContainsSize, reasons, reasonCollectionMode);
-
-    if (!renderGridStyle->justifyContent().isNormal())
+    if (!isSupportedContentAlignment(renderGrid.usedStyle().justifyContent(), LogicalBoxAxis::Inline))
         ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasUnsupportedJustifyContent, reasons, reasonCollectionMode);
 
-    if (!renderGridStyle->alignContent().isNormal())
+    if (!isSupportedContentAlignment(renderGrid.usedStyle().alignContent(), LogicalBoxAxis::Block))
         ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasUnsupportedAlignContent, reasons, reasonCollectionMode);
 
-    // GFC cannot yet resolve intrinsic (min-content/max-content/fit-content) sizing on the grid container itself.
-    if (renderGridStyle->minWidth().isIntrinsic())
+    // GFC cannot yet resolve intrinsic (min-content/max-content/fit-content) sizing on the grid container itself,
+    // and would size a stretch() as the box selected by box-sizing rather than the margin box.
+    if (renderGridStyle->minWidth().isIntrinsic() || renderGridStyle->minWidth().isStretchFunction())
         ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasUnsupportedMinWidth, reasons, reasonCollectionMode);
 
-    if (renderGridStyle->maxWidth().isIntrinsic())
+    if (renderGridStyle->maxWidth().isIntrinsic() || renderGridStyle->maxWidth().isStretchFunction())
         ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasUnsupportedMaxWidth, reasons, reasonCollectionMode);
 
-    if (renderGridStyle->minHeight().isIntrinsic())
+    if (renderGridStyle->minHeight().isIntrinsic() || renderGridStyle->minHeight().isStretchFunction())
         ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasUnsupportedMinHeight, reasons, reasonCollectionMode);
 
-    if (renderGridStyle->maxHeight().isIntrinsic())
+    if (renderGridStyle->maxHeight().isIntrinsic() || renderGridStyle->maxHeight().isStretchFunction())
         ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasUnsupportedMaxHeight, reasons, reasonCollectionMode);
-
-    ASSERT(renderGridStyle->gridAutoFlow().isRow(),
-        "If we end up supporting column auto flow before broader implicit grid support then the logic using explicitlyPlacedItemsInRowCount will need to be reworked to be based upon the auto flow direction");
-    Vector<size_t> explicitlyPlacedItemsInRowCount;
 
     for (CheckedRef gridItem : childrenOfType<RenderBox>(renderGrid)) {
         // We do not yet support grid item sizing spec for replaced elements.
         // See: https://drafts.csswg.org/css-grid/#grid-item-sizing
-        RefPtr gridItemElement = gridItem->element();
-        if (!gridItemElement)
-            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemDoesNotHaveElement, reasons, reasonCollectionMode);
-
-        if (gridItemElement->isReplaced())
+        if (gridItem->isRenderReplaced())
             ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemIsReplacedElement, reasons, reasonCollectionMode);
 
         // GFC has no subgrid support, so a subgrid item would fall through to the legacy
@@ -469,91 +397,62 @@ static EnumSet<GridAvoidanceReason> gridLayoutAvoidanceReason(const RenderGrid& 
 
         auto usedJustifySelf = gridItemStyle->justifySelf().resolve(renderGridStyle.ptr());
 
-        if ((usedJustifySelf.position() != ItemPosition::Start && usedJustifySelf.position() != ItemPosition::Normal && usedJustifySelf.position() != ItemPosition::Stretch)
-            || usedJustifySelf.overflow() != OverflowAlignment::Default || usedJustifySelf.positionType() != ItemPositionType::NonLegacy)
+        // Every non-baseline self-alignment value is handled by GridLayout's self alignment,
+        // including the safe overflow alignment. Baseline alignment additionally requires the
+        // track sizing algorithm to form baseline-sharing groups and to grow the tracks which
+        // those groups span, which GFC does not implement yet.
+        if (isBaselinePosition(usedJustifySelf.position()))
             ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasUnsupportedInlineAxisAlignment, reasons, reasonCollectionMode);
 
         auto& gridItemWidth = gridItemStyle->width();
         if (!gridItemHasValidWidth(gridItemWidth))
             ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasUnsupportedWidthValue, reasons, reasonCollectionMode);
 
-        if (gridItemWidth.isAuto() && !canComputeAutomaticInlineSize(gridItem, usedJustifySelf))
-            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasUnsupportedAutomaticInlineSizing, reasons, reasonCollectionMode);
-
         auto usedAlignSelf = gridItemStyle->alignSelf().resolve(renderGridStyle.ptr());
 
-        if ((usedAlignSelf.position() != ItemPosition::Start && usedAlignSelf.position() != ItemPosition::Normal && usedAlignSelf.position() != ItemPosition::Stretch)
-            || usedAlignSelf.overflow() != OverflowAlignment::Default || usedAlignSelf.positionType() != ItemPositionType::NonLegacy)
+        if (isBaselinePosition(usedAlignSelf.position()))
             ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasUnsupportedBlockAxisAlignment, reasons, reasonCollectionMode);
 
         auto& gridItemHeight = gridItemStyle->height();
         if (!gridItemHasValidHeight(gridItemHeight))
             ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasUnsupportedHeightValue, reasons, reasonCollectionMode);
 
-        if (gridItemHeight.isAuto() && !canComputeAutomaticBlockSize(gridItem, usedAlignSelf))
-            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasUnsupportedAutomaticBlockSizing, reasons, reasonCollectionMode);
-
         auto& minWidth = gridItemStyle->minWidth();
-        if (!minWidth.isFixed() && !minWidth.isAuto())
+        if ((!minWidth.isFixed() || minWidth.isStretchFunction()) && !minWidth.isAuto())
             ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasUnsupportedMinWidth, reasons, reasonCollectionMode);
 
-        if (!gridItemStyle->maxWidth().isNone())
-            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasNonInitialMaxWidth, reasons, reasonCollectionMode);
+        auto& maxWidth = gridItemStyle->maxWidth();
+        if ((!maxWidth.isFixed() || maxWidth.isStretchFunction()) && !maxWidth.isNone())
+            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasUnsupportedMaxWidth, reasons, reasonCollectionMode);
 
         auto& minHeight = gridItemStyle->minHeight();
-        if (!minHeight.isFixed() && !minHeight.isAuto())
+        if ((!minHeight.isFixed() || minHeight.isStretchFunction()) && !minHeight.isAuto())
             ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasUnsupportedMinHeight, reasons, reasonCollectionMode);
 
-        if (!gridItemStyle->maxHeight().isNone())
-            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasNonInitialMaxHeight, reasons, reasonCollectionMode);
+        auto& maxHeight = gridItemStyle->maxHeight();
+        if ((!maxHeight.isFixed() || maxHeight.isStretchFunction()) && !maxHeight.isNone())
+            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasUnsupportedMaxHeight, reasons, reasonCollectionMode);
 
-        // Fixed padding is threaded into item and track sizing as part of the border-box size and lays
-        // out identically to legacy RenderGrid. Percentage and calc() padding resolve against the grid
-        // item's grid area, which needs additional plumbing, so keep those items on the legacy path.
-        // FIXME: Support percentage and calc() padding on grid items and remove this restriction.
-        auto gridItemHasUnsupportedPadding = [&] {
-            return gridItemStyle->paddingBox().anyOf([](const Style::PaddingEdge& paddingEdge) {
-                return paddingEdge.isPercentOrCalculated();
-            });
-        };
-        if (gridItemHasUnsupportedPadding())
-            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasPercentOrCalcPadding, reasons, reasonCollectionMode);
-
-        auto gridItemHasMargins = [&] {
-            return gridItemStyle->marginBox().anyOf([](const Style::MarginEdge& marginEdge) {
-                return marginEdge.isAuto() || marginEdge.isCalculated() || !marginEdge.isPossiblyZero();
-            });
-        };
-        if (gridItemHasMargins())
-            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasMargin, reasons, reasonCollectionMode);
-
-        if (gridItemStyle->boxSizing() == BoxSizing::BorderBox)
-            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasBorderBoxSizing, reasons, reasonCollectionMode);
-
-        auto linesFromGridTemplateColumnsCount = gridTemplateColumns.sizes.size() + 1;
-        auto linesFromGridTemplateRowsCount = gridTemplateRows.sizes.size() + 1;
         auto& columnStart = gridItemStyle->gridItemColumnStart();
         auto columnPositioningAvoidanceReason = WTF::switchOn(columnStart,
-            [&](const CSS::Keyword::Auto& autoPosition) -> std::optional<GridAvoidanceReason> {
-                auto& columnEnd = gridItemStyle->gridItemColumnEnd();
-                if (!hasValidColumnEnd(autoPosition, columnEnd))
+            [&](const CSS::Keyword::Auto&) -> std::optional<GridAvoidanceReason> {
+                if (!hasValidEndForAutoStart(gridItemStyle->gridItemColumnEnd()))
                     return GridAvoidanceReason::GridItemHasUnsupportedColumnEnd;
                 return { };
             },
-            [&](const Style::GridPositionExplicit& explicitPosition) -> std::optional<GridAvoidanceReason> {
-                auto columnStartLineNumber = explicitPosition.position.value;
+            [&](const Style::GridPositionExplicit&) -> std::optional<GridAvoidanceReason> {
                 if (!columnStart.namedGridLine().value.isEmpty())
                     return GridAvoidanceReason::GridItemColumnStartHasLineName;
-                if (columnStartLineNumber < 0)
-                    return GridAvoidanceReason::GridItemColumnStartHasNegativeLineNumber;
-                if (columnStartLineNumber > static_cast<int>(linesFromGridTemplateColumnsCount))
-                    return GridAvoidanceReason::GridItemHasColumnStartOutsideExplicitGrid;
-                if (!hasValidColumnEnd(explicitPosition, gridItemStyle->gridItemColumnEnd(), linesFromGridTemplateColumnsCount))
+                if (!hasValidEndForExplicitStart(gridItemStyle->gridItemColumnEnd()))
                     return GridAvoidanceReason::GridItemHasUnsupportedColumnEnd;
                 return { };
             },
             [&](const Style::GridPositionSpan&) -> std::optional<GridAvoidanceReason> {
-                return GridAvoidanceReason::GridItemColumnStartHasSpan;
+                if (!columnStart.namedGridLine().value.isEmpty())
+                    return GridAvoidanceReason::GridItemColumnStartHasLineName;
+                if (!hasValidEndForSpanStart(gridItemStyle->gridItemColumnEnd()))
+                    return GridAvoidanceReason::GridItemHasUnsupportedColumnEnd;
+                return { };
             },
             [&](const Style::CustomIdent&) -> std::optional<GridAvoidanceReason> {
                 return GridAvoidanceReason::GridItemColumnStartHasLineName;
@@ -567,34 +466,24 @@ static EnumSet<GridAvoidanceReason> gridLayoutAvoidanceReason(const RenderGrid& 
 
         auto& rowStart = gridItemStyle->gridItemRowStart();
         auto rowPositioningAvoidanceReason = WTF::switchOn(rowStart,
-            [&](const CSS::Keyword::Auto& autoPosition) -> std::optional<GridAvoidanceReason> {
-                if (!hasValidRowEnd(autoPosition, gridItemStyle->gridItemRowEnd()))
+            [&](const CSS::Keyword::Auto&) -> std::optional<GridAvoidanceReason> {
+                if (!hasValidEndForAutoStart(gridItemStyle->gridItemRowEnd()))
                     return GridAvoidanceReason::GridItemHasUnsupportedRowEnd;
                 return { };
             },
-            [&](const Style::GridPositionExplicit& explicitPosition) -> std::optional<GridAvoidanceReason> {
-                auto rowStartLineNumber = explicitPosition.position.value;
+            [&](const Style::GridPositionExplicit&) -> std::optional<GridAvoidanceReason> {
                 if (!rowStart.namedGridLine().value.isEmpty())
                     return GridAvoidanceReason::GridItemRowStartHasLineName;
-                if (rowStartLineNumber < 0)
-                    return GridAvoidanceReason::GridItemRowStartHasNegativeLineNumber;
-                if (rowStartLineNumber > static_cast<int>(linesFromGridTemplateRowsCount))
-                    return GridAvoidanceReason::GridItemHasRowStartOutsideExplicitGrid;
-
-                auto rowEnd = gridItemStyle->gridItemRowEnd();
-                if (!hasValidRowEnd(explicitPosition, rowEnd, linesFromGridTemplateRowsCount))
+                if (!hasValidEndForExplicitStart(gridItemStyle->gridItemRowEnd()))
                     return GridAvoidanceReason::GridItemHasUnsupportedRowEnd;
-
-                ASSERT(rowEnd.isExplicit());
-                size_t rowIndex = rowStartLineNumber + 1;
-                auto rowsCount = explicitlyPlacedItemsInRowCount.size();
-                if (rowIndex > rowsCount)
-                    explicitlyPlacedItemsInRowCount.insertFill(rowsCount, 0, rowIndex - rowsCount);
-                ++explicitlyPlacedItemsInRowCount[rowStartLineNumber];
                 return { };
             },
             [&](const Style::GridPositionSpan&) -> std::optional<GridAvoidanceReason> {
-                return GridAvoidanceReason::GridItemRowStartHasSpan;
+                if (!rowStart.namedGridLine().value.isEmpty())
+                    return GridAvoidanceReason::GridItemRowStartHasLineName;
+                if (!hasValidEndForSpanStart(gridItemStyle->gridItemRowEnd()))
+                    return GridAvoidanceReason::GridItemHasUnsupportedRowEnd;
+                return { };
             },
             [&](const Style::CustomIdent&) -> std::optional<GridAvoidanceReason> {
                 return GridAvoidanceReason::GridItemRowStartHasLineName;
@@ -606,18 +495,8 @@ static EnumSet<GridAvoidanceReason> gridLayoutAvoidanceReason(const RenderGrid& 
             ADD_REASON_AND_RETURN_IF_NEEDED(*rowPositioningAvoidanceReason, reasons, reasonCollectionMode);
         }
 
-        // If there are too many items in a given row compared to the total number of columns in the
-        // explicit grid, then we may need to add additional columns to the implicit grid to place
-        // them properly. We can be more fine grained than what we are doing now, but this is
-        // a good start as we allow more complex placements.
-        auto ineligibleRowIndex = explicitlyPlacedItemsInRowCount.findIf([&](size_t itemsInRowCount) {
-            return itemsInRowCount >= linesFromGridTemplateColumnsCount;
-        });
-        if (ineligibleRowIndex != notFound)
-            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridNeedsImplicitColumnsForItemsLockedToRow, reasons, reasonCollectionMode);
-
-        if (gridItemStyle->writingMode().isVertical())
-            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasVerticalWritingMode, reasons, reasonCollectionMode);
+        if (gridItemStyle->writingMode().isVertical() || gridItemStyle->writingMode().isBlockFlipped())
+            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasUnsupportedWritingMode, reasons, reasonCollectionMode);
 
         if (gridItemStyle->writingMode().bidiDirection() == TextDirection::RTL)
             ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasRTLDirection, reasons, reasonCollectionMode);
@@ -625,14 +504,23 @@ static EnumSet<GridAvoidanceReason> gridLayoutAvoidanceReason(const RenderGrid& 
         if (gridItem->isOutOfFlowPositioned())
             ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridHasOutOfFlowChild, reasons, reasonCollectionMode);
 
+        // A relatively (or sticky) positioned grid item resolves percentage inset offsets against
+        // its containing block, which for a grid item is its grid area. GFC does not yet set the
+        // grid-area size on the item, so such percentages would incorrectly resolve against the
+        // grid container's content box. Keep these items on the legacy path.
+        if (gridItemStyle->position() == Style::PositionType::Relative || gridItemStyle->position() == Style::PositionType::Sticky) {
+            auto hasPercentageInsetOffset = gridItemStyle->insetBox().anyOf([](const Style::InsetEdge& insetEdge) {
+                return insetEdge.isPercentOrCalculated();
+            });
+            if (hasPercentageInsetOffset)
+                ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::RelativeGridItemHasPercentageInset, reasons, reasonCollectionMode);
+        }
+
         if (gridItemStyle->aspectRatio().hasRatio())
             ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasAspectRatio, reasons, reasonCollectionMode);
 
         if (!gridItemStyle->isOverflowVisible())
             ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasNonVisibleOverflow, reasons, reasonCollectionMode);
-
-        if (gridItemStyle->usedContain().contains(Style::ContainValue::Size))
-            ADD_REASON_AND_RETURN_IF_NEEDED(GridAvoidanceReason::GridItemHasContainsSize, reasons, reasonCollectionMode);
 
         auto gridItemIsStretchedInBlockAxis = [&] {
             return gridItemHeight.isAuto() && usedAlignSelf.isStretchy(ItemPosition::Stretch);
@@ -641,8 +529,7 @@ static EnumSet<GridAvoidanceReason> gridLayoutAvoidanceReason(const RenderGrid& 
         auto gridItemHasChildWithInlineSizeComputedFromAspectRatio = [&] {
             for (CheckedRef gridItemChild : childrenOfType<RenderBox>(gridItem.get())) {
                 CheckedRef gridItemChildStyle = gridItemChild->style();
-                RefPtr gridItemChildElement = gridItemChild->element();
-                bool hasAspectRatio = (gridItemChildElement && gridItemChildElement->isReplaced()) || gridItemChildStyle->aspectRatio().hasRatio();
+                bool hasAspectRatio = gridItemChild->isRenderReplaced() || gridItemChildStyle->aspectRatio().hasRatio();
                 if (hasAspectRatio && gridItemChildStyle->width().isAuto() && gridItemChildStyle->height().isPercent())
                     return true;
             }
@@ -696,14 +583,11 @@ static void printReason(GridAvoidanceReason reason, TextStream& stream)
     case GridAvoidanceReason::GridFormattingContextIntegrationDisabled:
         stream << "grid formatting context integration is disabled";
         break;
-    case GridAvoidanceReason::GridHasVerticalWritingMode:
-        stream << "grid has vertical writing mode";
+    case GridAvoidanceReason::GridHasUnsupportedWritingMode:
+        stream << "grid has unsupported writing mode";
         break;
     case GridAvoidanceReason::GridHasRTLDirection:
         stream << "grid has RTL direction";
-        break;
-    case GridAvoidanceReason::GridHasMarginTrim:
-        stream << "grid has margin-trim";
         break;
     case GridAvoidanceReason::GridNeedsBaseline:
         stream << "inline grid needs baseline";
@@ -713,9 +597,6 @@ static void printReason(GridAvoidanceReason reason, TextStream& stream)
         break;
     case GridAvoidanceReason::GridHasNonVisibleOverflow:
         stream << "grid has non-visible overflow";
-        break;
-    case GridAvoidanceReason::GridItemDoesNotHaveElement:
-        stream << "grid item does not have a corresponding element";
         break;
     case GridAvoidanceReason::GridItemIsReplacedElement:
         stream << "grid item is a replaced element";
@@ -729,17 +610,14 @@ static void printReason(GridAvoidanceReason reason, TextStream& stream)
     case GridAvoidanceReason::GridHasGridTemplateAreas:
         stream << "grid has grid-template-areas";
         break;
-    case GridAvoidanceReason::GridHasColumnAutoFlow:
-        stream << "grid has column auto-flow";
-        break;
     case GridAvoidanceReason::GridHasNonFixedGaps:
         stream << "grid has non-fixed gaps";
         break;
     case GridAvoidanceReason::GridIsOutOfFlow:
         stream << "grid is out-of-flow";
         break;
-    case GridAvoidanceReason::GridHasContainsSize:
-        stream << "grid has contains: size";
+    case GridAvoidanceReason::GridHasSizeOrInlineSizeContainment:
+        stream << "grid has size or inline-size containment";
         break;
     case GridAvoidanceReason::GridHasUnsupportedGridTemplateColumns:
         stream << "grid has unsupported grid-template-columns";
@@ -756,32 +634,17 @@ static void printReason(GridAvoidanceReason reason, TextStream& stream)
     case GridAvoidanceReason::GridItemHasUnsupportedWidthValue:
         stream << "grid item has unsupported width value";
         break;
-    case GridAvoidanceReason::GridItemHasUnsupportedAutomaticInlineSizing:
-        stream << "grid item has unsupported automatic inline sizing";
-        break;
     case GridAvoidanceReason::GridItemHasUnsupportedHeightValue:
         stream << "grid item has unsupported height value";
         break;
-    case GridAvoidanceReason::GridItemHasUnsupportedAutomaticBlockSizing:
-        stream << "grid item has unsupported automatic block sizing";
+    case GridAvoidanceReason::GridItemHasUnsupportedMaxWidth:
+        stream << "grid item has unsupported max-width";
         break;
-    case GridAvoidanceReason::GridItemHasNonInitialMaxWidth:
-        stream << "grid item has non-initial max-width";
+    case GridAvoidanceReason::GridItemHasUnsupportedMaxHeight:
+        stream << "grid item has unsupported max-height";
         break;
-    case GridAvoidanceReason::GridItemHasNonInitialMaxHeight:
-        stream << "grid item has non-initial max-height";
-        break;
-    case GridAvoidanceReason::GridItemHasPercentOrCalcPadding:
-        stream << "grid item has percent or calc padding";
-        break;
-    case GridAvoidanceReason::GridItemHasMargin:
-        stream << "grid item has margin";
-        break;
-    case GridAvoidanceReason::GridItemHasBorderBoxSizing:
-        stream << "grid item has border-box box-sizing";
-        break;
-    case GridAvoidanceReason::GridItemHasVerticalWritingMode:
-        stream << "grid item has vertical writing mode";
+    case GridAvoidanceReason::GridItemHasUnsupportedWritingMode:
+        stream << "grid item has unsupported writing mode";
         break;
     case GridAvoidanceReason::GridItemHasRTLDirection:
         stream << "grid item has RTL direction";
@@ -798,41 +661,20 @@ static void printReason(GridAvoidanceReason reason, TextStream& stream)
     case GridAvoidanceReason::GridItemHasNonVisibleOverflow:
         stream << "grid item has non-visible overflow";
         break;
-    case GridAvoidanceReason::GridItemHasContainsSize:
-        stream << "grid item has contains: size";
-        break;
     case GridAvoidanceReason::GridItemNeedsSecondColumnSizingPass:
         stream << "grid item needs second column sizing support";
+        break;
+    case GridAvoidanceReason::RelativeGridItemHasPercentageInset:
+        stream << "relative grid item has percentage inset";
         break;
     case GridAvoidanceReason::GridItemColumnStartHasLineName:
         stream << "grid item column start has line name";
         break;
-    case GridAvoidanceReason::GridItemColumnStartHasNegativeLineNumber:
-        stream << "grid item column start has negative line number";
-        break;
-    case GridAvoidanceReason::GridItemColumnStartHasSpan:
-        stream << "grid item column start has span";
-        break;
-    case GridAvoidanceReason::GridItemHasColumnStartOutsideExplicitGrid:
-        stream << "grid item has column start outside explicit grid";
-        break;
     case GridAvoidanceReason::GridItemHasUnsupportedColumnEnd:
         stream << "grid item has unsupported column end";
         break;
-    case GridAvoidanceReason::GridNeedsImplicitColumnsForItemsLockedToRow:
-        stream << "grid needs implicit columns for items locked to row";
-        break;
     case GridAvoidanceReason::GridItemRowStartHasLineName:
         stream << "grid item row start has line name";
-        break;
-    case GridAvoidanceReason::GridItemRowStartHasNegativeLineNumber:
-        stream << "grid item row start has negative line number";
-        break;
-    case GridAvoidanceReason::GridItemRowStartHasSpan:
-        stream << "grid item row start has span";
-        break;
-    case GridAvoidanceReason::GridItemHasRowStartOutsideExplicitGrid:
-        stream << "grid item has row start outside explicit grid";
         break;
     case GridAvoidanceReason::GridItemHasUnsupportedRowEnd:
         stream << "grid item has unsupported row end";
@@ -893,7 +735,7 @@ static void printLegacyGridReasons()
         stream << "\n";
     }
     stream << "---------------------------------------------------\n";
-    WTFLogAlways("%s", stream.release().utf8().data());
+    SAFE_WTFLOGALWAYS("%s", stream.release());
 }
 #endif
 
@@ -909,5 +751,4 @@ bool canUseForGridLayout(const RenderGrid& renderGrid)
     return reasons.isEmpty();
 }
 
-} // namespace LayoutIntegration
-} // namespace WebCore
+} // namespace WebCore::LayoutIntegration

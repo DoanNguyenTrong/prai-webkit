@@ -20,14 +20,16 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 [AdditionalEncoder=StreamConnectionEncoder] struct WebKit::WebGPU::CanvasConfiguration {
-    WebKit::WebGPUIdentifier device
-    WebCore::WebGPU::TextureFormat format
-    WebCore::WebGPU::TextureUsageFlags usage
-    Vector<WebCore::WebGPU::TextureFormat> viewFormats
-    WebCore::WebGPU::PredefinedColorSpace colorSpace
-    WebCore::WebGPU::CanvasToneMappingMode toneMappingMode
-    WebCore::WebGPU::CanvasAlphaMode compositingAlphaMode
+    WebKit::WebGPUDeviceIdentifier device
+    ::WebGPU::TextureFormat format
+    OptionSet<::WebGPU::TextureUsage> usage
+    Vector<::WebGPU::TextureFormat> viewFormats
+    WebCore::PredefinedColorSpace colorSpace
+    ::WebGPU::CanvasToneMappingMode toneMappingMode
+    ::WebGPU::CanvasAlphaMode compositingAlphaMode
     bool reportValidationErrors
+    uint32_t width
+    uint32_t height
 }

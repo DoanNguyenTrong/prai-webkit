@@ -25,6 +25,7 @@
 #pragma once
 
 #include <WebCore/CSSShapeFunction.h>
+#include <WebCore/StyleCoordinatePair.h>
 #include <WebCore/StyleFillRule.h>
 #include <WebCore/StylePathComputation.h>
 #include <WebCore/StylePosition.h>
@@ -38,9 +39,6 @@ struct AcceleratedEffectShapeFunction;
 namespace Style {
 
 struct Path;
-
-// <coordinate-pair> = <length-percentage>{2}
-using CoordinatePair  = SpaceSeparatedPoint<LengthPercentage<CSS::AllUnzoomed>>;
 
 using CommandAffinity = CSS::CommandAffinity;
 using ArcSweep        = CSS::ArcSweep;
@@ -82,7 +80,7 @@ struct RelativeControlPoint {
 
     bool operator==(const RelativeControlPoint&) const = default;
 };
-template<size_t I> const auto& get(const RelativeControlPoint& value)
+template<size_t I> const auto& get(const RelativeControlPoint& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.offset;
@@ -107,7 +105,7 @@ struct AbsoluteControlPoint {
 
     bool operator==(const AbsoluteControlPoint&) const = default;
 };
-template<size_t I> const auto& get(const AbsoluteControlPoint& value)
+template<size_t I> const auto& get(const AbsoluteControlPoint& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.offset;
@@ -127,7 +125,7 @@ template<> struct Blending<AbsoluteControlPoint> {
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-move-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2412816773
 struct MoveCommand {
-    static constexpr auto name = CSSValueMove;
+    static constexpr auto name = CSSValueID::Move;
     using To = ToPosition;
     using By = ByCoordinatePair;
     Variant<To, By> toBy;
@@ -143,7 +141,7 @@ DEFINE_TYPE_MAPPING(CSS::MoveCommand, MoveCommand)
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-line-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2412816773
 struct LineCommand {
-    static constexpr auto name = CSSValueLine;
+    static constexpr auto name = CSSValueID::Line;
     using To = ToPosition;
     using By = ByCoordinatePair;
     Variant<To, By> toBy;
@@ -159,7 +157,7 @@ DEFINE_TYPE_MAPPING(CSS::LineCommand, LineCommand)
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-hv-line-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2426552611
 struct HLineCommand {
-    static constexpr auto name = CSSValueHline;
+    static constexpr auto name = CSSValueID::Hline;
     struct To {
         static constexpr CommandAffinity affinity = CSS::Keyword::To { };
         using Offset = TwoComponentPositionHorizontal;
@@ -170,7 +168,7 @@ struct HLineCommand {
     };
     struct By {
         static constexpr CommandAffinity affinity = CSS::Keyword::By { };
-        using Offset = LengthPercentage<CSS::AllUnzoomed>;
+        using Offset = LengthPercentage<>;
 
         Offset offset;
 
@@ -193,7 +191,7 @@ DEFINE_TYPE_MAPPING(CSS::HLineCommand, HLineCommand)
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-hv-line-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2426552611
 struct VLineCommand {
-    static constexpr auto name = CSSValueVline;
+    static constexpr auto name = CSSValueID::Vline;
     struct To {
         static constexpr CommandAffinity affinity = CSS::Keyword::To { };
         using Offset = TwoComponentPositionVertical;
@@ -204,7 +202,7 @@ struct VLineCommand {
     };
     struct By {
         static constexpr CommandAffinity affinity = CSS::Keyword::By { };
-        using Offset = LengthPercentage<CSS::AllUnzoomed>;
+        using Offset = LengthPercentage<>;
 
         Offset offset;
 
@@ -228,7 +226,7 @@ DEFINE_TYPE_MAPPING(CSS::VLineCommand, VLineCommand)
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-curve-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2412816773
 struct CurveCommand {
-    static constexpr auto name = CSSValueCurve;
+    static constexpr auto name = CSSValueID::Curve;
     struct To {
         static constexpr CommandAffinity affinity = CSS::Keyword::To { };
 
@@ -251,7 +249,7 @@ struct CurveCommand {
 
     bool operator==(const CurveCommand&) const = default;
 };
-template<size_t I> const auto& get(const CurveCommand::To& value)
+template<size_t I> const auto& get(const CurveCommand::To& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.offset;
@@ -260,7 +258,7 @@ template<size_t I> const auto& get(const CurveCommand::To& value)
     if constexpr (I == 2)
         return value.controlPoint2;
 }
-template<size_t I> const auto& get(const CurveCommand::By& value)
+template<size_t I> const auto& get(const CurveCommand::By& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.offset;
@@ -282,7 +280,7 @@ DEFINE_TYPE_MAPPING(CSS::CurveCommand::By, CurveCommand::By)
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-smooth-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2412816773
 struct SmoothCommand {
-    static constexpr auto name = CSSValueSmooth;
+    static constexpr auto name = CSSValueID::Smooth;
     struct To {
         static constexpr CommandAffinity affinity = CSS::Keyword::To { };
 
@@ -303,14 +301,14 @@ struct SmoothCommand {
 
     bool operator==(const SmoothCommand&) const = default;
 };
-template<size_t I> const auto& get(const SmoothCommand::To& value)
+template<size_t I> const auto& get(const SmoothCommand::To& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.offset;
     if constexpr (I == 1)
         return value.controlPoint;
 }
-template<size_t I> const auto& get(const SmoothCommand::By& value)
+template<size_t I> const auto& get(const SmoothCommand::By& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.offset;
@@ -329,12 +327,12 @@ DEFINE_TYPE_MAPPING(CSS::SmoothCommand::By, SmoothCommand::By)
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-arc-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2412816773
 struct ArcCommand {
-    static constexpr auto name = CSSValueArc;
+    static constexpr auto name = CSSValueID::Arc;
     using To = ToPosition;
     using By = ByCoordinatePair;
     Variant<To, By> toBy;
 
-    using SizeOfEllipse = MinimallySerializingSpaceSeparatedSize<LengthPercentage<CSS::AllUnzoomed>>;
+    using SizeOfEllipse = MinimallySerializingSpaceSeparatedSize<LengthPercentage<>>;
     SizeOfEllipse size;
 
     ArcSweep arcSweep;
@@ -343,7 +341,7 @@ struct ArcCommand {
 
     bool operator==(const ArcCommand&) const = default;
 };
-template<size_t I> const auto& get(const ArcCommand& value)
+template<size_t I> const auto& get(const ArcCommand& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.toBy;
@@ -397,9 +395,9 @@ struct Shape {
 
     bool operator==(const Shape&) const;
 };
-using ShapeFunction = FunctionNotation<CSSValueShape, Shape>;
+using ShapeFunction = FunctionNotation<CSSValueID::Shape, Shape>;
 
-template<size_t I> const auto& get(const Shape& value)
+template<size_t I> const auto& get(const Shape& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.fillRule;
@@ -412,7 +410,7 @@ template<size_t I> const auto& get(const Shape& value)
 DEFINE_TYPE_MAPPING(CSS::Shape, Shape)
 
 template<> struct PathComputation<Shape> { WebCore::Path operator()(const Shape&, const FloatRect&, ZoomFactor); };
-template<> struct WindRuleComputation<Shape> { WebCore::WindRule NODELETE operator()(const Shape&); };
+template<> struct WindRuleComputation<Shape> { NODELETE WebCore::WindRule operator()(const Shape&); };
 
 template<> struct Blending<Shape> {
     auto canBlend(const Shape&, const Shape&) -> bool;

@@ -29,33 +29,28 @@
 #include <gst/app/gstappsink.h>
 #include <gst/audio/audio-info.h>
 #include <gst/gst.h>
+#include <wtf/CheckedPtr.h>
 #include <wtf/MainThread.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/PrintStream.h>
 #include <wtf/RunLoop.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/Threading.h>
+#include <wtf/UniqueRef.h>
 #include <wtf/WeakPtr.h>
+#include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/text/MakeString.h>
-
-namespace WebCore {
-class AudioFileReader;
-}
-
-namespace WTF {
-template<typename T> struct IsDeprecatedWeakRefSmartPointerException;
-template<> struct IsDeprecatedWeakRefSmartPointerException<WebCore::AudioFileReader> : std::true_type { };
-}
 
 namespace WebCore {
 
 GST_DEBUG_CATEGORY(webkit_audio_file_reader_debug);
 #define GST_CAT_DEFAULT webkit_audio_file_reader_debug
 
-class AudioFileReader : public CanMakeWeakPtr<AudioFileReader, WeakPtrFactoryInitialization::Eager> {
+class AudioFileReader final : public CanMakeWeakPtr<AudioFileReader, WeakPtrFactoryInitialization::Eager>, public CanMakeCheckedPtr<AudioFileReader> {
     WTF_MAKE_TZONE_ALLOCATED_INLINE(AudioFileReader);
     WTF_MAKE_NONCOPYABLE(AudioFileReader);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(AudioFileReader);
 public:
     explicit AudioFileReader(std::span<const uint8_t>);
     ~AudioFileReader();
@@ -311,10 +306,8 @@ void AudioFileReader::handleNewDeinterleavePad(GstPad* pad)
         [](GstAppSink* sink, gpointer userData) -> GstFlowReturn {
             return static_cast<AudioFileReader*>(userData)->handleSample(sink);
         },
-#if GST_CHECK_VERSION(1, 20, 0)
         // new_event
         nullptr,
-#endif
 #if GST_CHECK_VERSION(1, 24, 0)
         // propose_allocation
         nullptr,
@@ -390,7 +383,7 @@ void AudioFileReader::decodeAudioForBusCreation()
     // Build the pipeline giostreamsrc ! decodebin
     // A deinterleave element is added once a src pad becomes available in decodebin.
     static Atomic<uint32_t> pipelineId;
-    m_pipeline = gst_pipeline_new(makeString("audio-file-reader-"_s, pipelineId.exchangeAdd(1)).ascii().data());
+    m_pipeline = gst_pipeline_new(makeUTF8CString("audio-file-reader-"_s, pipelineId.exchangeAdd(1)).legacyCStringPointer());
     registerActivePipeline(m_pipeline);
 
     GRefPtr<GstBus> bus = adoptGRef(gst_pipeline_get_bus(GST_PIPELINE(m_pipeline.get())));
@@ -403,8 +396,8 @@ void AudioFileReader::decodeAudioForBusCreation()
             GRefPtr<GstMessage> protectMessage(message);
             WeakPtr weakThis { reader };
             reader.m_runLoop.dispatch([weakThis, protectMessage] {
-                if (weakThis)
-                    weakThis->handleMessage(protectMessage.get());
+                if (CheckedPtr checkedThis = weakThis)
+                    checkedThis->handleMessage(protectMessage.get());
             });
         }
         gst_message_unref(message);
@@ -412,7 +405,7 @@ void AudioFileReader::decodeAudioForBusCreation()
     }, this, nullptr);
 
     auto* source = makeGStreamerElement("giostreamsrc"_s);
-    GRefPtr memoryStream = adoptGRef(g_memory_input_stream_new_from_data(m_data.data(), m_data.size(), nullptr));
+    GRefPtr memoryStream = gMemoryInputStreamNewFromStaticData(m_data);
     g_object_set(source, "stream", memoryStream.get(), nullptr);
 
     m_decodebin = makeGStreamerElement("decodebin"_s, "decodebin"_s);
@@ -475,7 +468,7 @@ RefPtr<AudioBus> createBusFromInMemoryAudioFile(std::span<const uint8_t> data, b
     GST_DEBUG("Creating bus from in-memory audio data (%zu bytes)", data.size());
     RefPtr<AudioBus> bus;
     auto thread = Thread::create("AudioFileReader"_s, [&bus, data, mixToMono, sampleRate] {
-        bus = AudioFileReader(data).createBus(sampleRate, mixToMono);
+        bus = makeUniqueRef<AudioFileReader>(data)->createBus(sampleRate, mixToMono);
     });
     thread->waitForCompletion();
     return bus;

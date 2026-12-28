@@ -28,6 +28,7 @@
 
 #include "KeyedCoding.h"
 #include <algorithm>
+#include <wtf/Borrow.h>
 #include <wtf/CrossThreadCopier.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/MakeString.h>
@@ -49,7 +50,7 @@ IDBKeyData::IDBKeyData(const IDBKey* key)
     case IndexedDB::KeyType::Array: {
         m_value = Vector<IDBKeyData>();
         auto& array = std::get<Vector<IDBKeyData>>(m_value);
-        for (auto& key2 : key->array())
+        for (Ref key2 : borrow(key->array()))
             array.append(IDBKeyData(key2.ptr()));
         break;
     }
@@ -69,13 +70,6 @@ IDBKeyData::IDBKeyData(const IDBKey* key)
     case IndexedDB::KeyType::Min:
         break;
     }
-}
-
-IDBKeyData::IDBKeyData(const IDBKeyData& data, IsolatedCopyTag)
-    : m_isDeletedValue(data.m_isDeletedValue)
-    , m_isPlaceholder(data.m_isPlaceholder)
-    , m_value(crossThreadCopy(data.m_value))
-{
 }
 
 IndexedDB::KeyType IDBKeyData::type() const
@@ -134,11 +128,6 @@ RefPtr<IDBKey> IDBKeyData::maybeCreateIDBKey() const
     return nullptr;
 }
 
-IDBKeyData IDBKeyData::isolatedCopy() const
-{
-    return { *this, IsolatedCopy };
-}
-
 void IDBKeyData::encode(KeyedEncoder& encoder) const
 {
     encoder.encodeBool("null"_s, isNull());
@@ -161,7 +150,7 @@ void IDBKeyData::encode(KeyedEncoder& encoder) const
         auto* data = std::get<ThreadSafeDataBuffer>(m_value).data();
         encoder.encodeBool("hasBinary"_s, !!data);
         if (data)
-            encoder.encodeBytes("binary"_s, data->span());
+            encoder.encodeBytes("binary"_s, borrow(*data)->span());
         return;
     }
     case IndexedDB::KeyType::String:
@@ -393,7 +382,7 @@ bool IDBKeyData::isValid() const
         return false;
     
     if (type() == IndexedDB::KeyType::Array) {
-        for (auto& key : array()) {
+        for (auto& key : borrow(array())) {
             if (!key.isValid())
                 return false;
         }

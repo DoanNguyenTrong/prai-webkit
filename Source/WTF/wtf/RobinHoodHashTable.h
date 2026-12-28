@@ -63,6 +63,199 @@ namespace WTF {
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 class RobinHoodHashTable;
 
+template<typename HashTable, typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits>
+class RobinHoodHashTableIterator;
+
+template<typename HashTable, typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits>
+class WTF_VIEW_TYPE RobinHoodHashTableConstIterator {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(RobinHoodHashTableConstIterator);
+public:
+    using iterator_category = std::forward_iterator_tag;
+    using value_type = Value;
+    using difference_type = ptrdiff_t;
+    using pointer = const value_type*;
+    using reference = const value_type&;
+
+private:
+    using HashTableType = HashTable;
+    typedef RobinHoodHashTableIterator<HashTableType, Key, Value, Extractor, HashFunctions, Traits, KeyTraits> iterator;
+    typedef RobinHoodHashTableConstIterator<HashTableType, Key, Value, Extractor, HashFunctions, Traits, KeyTraits> const_iterator;
+    typedef Value ValueType;
+    typedef const ValueType& ReferenceType;
+    typedef const ValueType* PointerType;
+
+    friend HashTableType;
+    friend iterator;
+
+    void skipEmptyBuckets()
+    {
+        while (m_position != m_endPosition && HashTableType::isEmptyOrDeletedOrWeakNullBucket(*m_position))
+            ++m_position;
+    }
+
+    RobinHoodHashTableConstIterator(const HashTableType* table, PointerType position, PointerType endPosition)
+        : m_position(position), m_endPosition(endPosition)
+    {
+        addIterator(table, this);
+        skipEmptyBuckets();
+    }
+
+    RobinHoodHashTableConstIterator(const HashTableType* table, PointerType position, PointerType endPosition, HashItemKnownGoodTag)
+        : m_position(position), m_endPosition(endPosition)
+    {
+        addIterator(table, this);
+    }
+
+public:
+    RobinHoodHashTableConstIterator()
+    {
+        addIterator(static_cast<const HashTableType*>(0), this);
+    }
+
+    // default copy, assignment and destructor are OK if CHECK_HASHTABLE_ITERATORS is 0
+
+#if CHECK_HASHTABLE_ITERATORS
+    ~RobinHoodHashTableConstIterator()
+    {
+        removeIterator(this);
+    }
+
+    RobinHoodHashTableConstIterator(const const_iterator& other)
+        : m_position(other.m_position), m_endPosition(other.m_endPosition)
+    {
+        addIterator(other.m_table, this);
+    }
+
+    const_iterator& operator=(const const_iterator& other)
+    {
+        m_position = other.m_position;
+        m_endPosition = other.m_endPosition;
+
+        removeIterator(this);
+        addIterator(other.m_table, this);
+
+        return *this;
+    }
+#endif
+
+    PointerType get() const
+    {
+        checkValidity();
+        RELEASE_ASSERT(m_position != m_endPosition);
+        return m_position;
+    }
+    ReferenceType operator*() const { return *get(); }
+    PointerType operator->() const { return get(); }
+
+    const_iterator& operator++()
+    {
+        checkValidity();
+        ASSERT_WITH_SECURITY_IMPLICATION(m_position != m_endPosition);
+        ++m_position;
+        skipEmptyBuckets();
+        return *this;
+    }
+
+    // postfix ++ intentionally omitted
+
+    // Comparison.
+    bool operator==(const const_iterator& other) const
+    {
+        checkValidity(other);
+        // Iterators of the same table share m_endPosition. Comparing against our own end position when
+        // other is an end iterator lets the compiler drop the end check in get() after `it != end()`.
+        return m_position == (other.m_position == other.m_endPosition ? m_endPosition : other.m_position);
+    }
+    bool operator==(const iterator& other) const
+    {
+        return *this == static_cast<const_iterator>(other);
+    }
+
+private:
+    void checkValidity() const
+    {
+#if CHECK_HASHTABLE_ITERATORS
+        ASSERT(m_table);
+#endif
+    }
+
+#if CHECK_HASHTABLE_ITERATORS
+    void checkValidity(const const_iterator& other) const
+    {
+        ASSERT(m_table);
+        ASSERT_UNUSED(other, other.m_table);
+        ASSERT(m_table == other.m_table);
+    }
+#else
+    void checkValidity(const const_iterator&) const { }
+#endif
+
+    PointerType m_position { nullptr };
+    PointerType m_endPosition { nullptr };
+
+#if CHECK_HASHTABLE_ITERATORS
+public:
+    // Any modifications of the m_next or m_previous of an iterator that is in a linked list of a HashTable::m_iterator,
+    // should be guarded with m_table->m_mutex.
+    mutable const HashTableType* m_table;
+    mutable const_iterator* m_next;
+    mutable const_iterator* m_previous;
+#endif
+};
+
+template<typename HashTable, typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits>
+class WTF_VIEW_TYPE RobinHoodHashTableIterator {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(RobinHoodHashTableIterator);
+public:
+    using iterator_category = std::forward_iterator_tag;
+    using value_type = Value;
+    using difference_type = ptrdiff_t;
+    using pointer = value_type*;
+    using reference = value_type&;
+
+private:
+    using HashTableType = HashTable;
+    typedef RobinHoodHashTableIterator<HashTableType, Key, Value, Extractor, HashFunctions, Traits, KeyTraits> iterator;
+    typedef RobinHoodHashTableConstIterator<HashTableType, Key, Value, Extractor, HashFunctions, Traits, KeyTraits> const_iterator;
+    typedef Value ValueType;
+    typedef ValueType& ReferenceType;
+    typedef ValueType* PointerType;
+
+    friend HashTableType;
+
+    RobinHoodHashTableIterator(HashTableType* table, PointerType pos, PointerType end)
+        : m_iterator(table, pos, end)
+    {
+    }
+
+    RobinHoodHashTableIterator(HashTableType* table, PointerType pos, PointerType end, HashItemKnownGoodTag tag)
+        : m_iterator(table, pos, end, tag)
+    {
+    }
+
+public:
+    RobinHoodHashTableIterator() { }
+
+    // default copy, assignment and destructor are OK
+
+    PointerType get() const { return const_cast<PointerType>(m_iterator.get()); }
+    ReferenceType operator*() const { return *get(); }
+    PointerType operator->() const { return get(); }
+
+    iterator& operator++() { ++m_iterator; return *this; }
+
+    // postfix ++ intentionally omitted
+
+    // Comparison.
+    bool operator==(const iterator& other) const { return m_iterator == other.m_iterator; }
+    bool operator==(const const_iterator& other) const { return m_iterator == other; }
+
+    operator const_iterator() const { return m_iterator; }
+
+private:
+    const_iterator m_iterator;
+};
+
 // 95% load factor. This a bit regress "insertion" performance, while it keeps lookup performance sane.
 // RobinHoodHashTable can work with 95% load factor because of maintained probe distance.
 struct MemoryCompactLookupOnlyRobinHoodHashTableSizePolicy {
@@ -108,8 +301,8 @@ template<typename Key, typename Value, typename Extractor, typename HashFunction
 class RobinHoodHashTable {
 public:
     using HashTableType = RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>;
-    using iterator = HashTableIterator<HashTableType, Key, Value, Extractor, HashFunctions, Traits, KeyTraits>;
-    using const_iterator = HashTableConstIterator<HashTableType, Key, Value, Extractor, HashFunctions, Traits, KeyTraits>;
+    using iterator = RobinHoodHashTableIterator<HashTableType, Key, Value, Extractor, HashFunctions, Traits, KeyTraits>;
+    using const_iterator = RobinHoodHashTableConstIterator<HashTableType, Key, Value, Extractor, HashFunctions, Traits, KeyTraits>;
     using ValueTraits = Traits;
     using KeyType = Key;
     using ValueType = Value;
@@ -125,6 +318,7 @@ public:
 
     ~RobinHoodHashTable()
     {
+        crashIfBorrowed();
         invalidateIterators(this);
         if (m_table)
             deallocateTable(m_table, tableSize());
@@ -141,9 +335,17 @@ public:
     // This is more efficient because we don't have to skip all the empty and deleted
     // buckets, and iterating an empty table is a common case that's worth optimizing.
     iterator begin() LIFETIME_BOUND { return isEmpty() ? end() : makeIterator(m_table); }
-    iterator end() LIFETIME_BOUND { return makeKnownGoodIterator(m_table + tableSize()); }
+    iterator end() LIFETIME_BOUND { return makeEndIterator(); }
     const_iterator begin() const LIFETIME_BOUND { return isEmpty() ? end() : makeConstIterator(m_table); }
-    const_iterator end() const LIFETIME_BOUND { return makeKnownGoodConstIterator(m_table + tableSize()); }
+    const_iterator end() const LIFETIME_BOUND { return makeEndConstIterator(); }
+
+    // add() never returns end(). Wrapping the result of a call that may not be inlined lets the
+    // compiler drop the end check in get() at the call site.
+    static ALWAYS_INLINE AddResult knownGoodAddResult(AddResult result)
+    {
+        assumeNotEnd(result.iterator.m_iterator.m_position, result.iterator.m_iterator.m_endPosition);
+        return result;
+    }
 
     iterator random() LIFETIME_BOUND
     {
@@ -165,6 +367,7 @@ public:
 
     void reserveInitialCapacity(unsigned keyCount)
     {
+        crashIfBorrowed();
         ASSERT(!m_table);
         ASSERT(!tableSize());
 
@@ -179,36 +382,47 @@ public:
         internalCheckTableConsistency();
     }
 
-    template<ShouldValidateKey shouldValidateKey> AddResult add(const ValueType& value) LIFETIME_BOUND { return add<IdentityTranslatorType, shouldValidateKey>(Extractor::extract(value), [&]() ALWAYS_INLINE_LAMBDA { return value; }); }
-    template<ShouldValidateKey shouldValidateKey> AddResult add(ValueType&& value) LIFETIME_BOUND { return add<IdentityTranslatorType, shouldValidateKey>(Extractor::extract(value), [&]() ALWAYS_INLINE_LAMBDA { return WTF::move(value); }); }
+    AddResult add(const ValueType& value) LIFETIME_BOUND { return add<IdentityTranslatorType>(Extractor::extract(value), [&] ALWAYS_INLINE_LAMBDA { return value; }); }
+    AddResult add(ValueType&& value) LIFETIME_BOUND { return add<IdentityTranslatorType>(Extractor::extract(value), [&] ALWAYS_INLINE_LAMBDA { return WTF::move(value); }); }
 
     // A special version of add() that finds the object by hashing and comparing
     // with some other type, to avoid the cost of type conversion if the object is already
     // in the table.
-    template<typename HashTranslator, ShouldValidateKey> AddResult add(auto&& key, NOESCAPE const std::invocable<> auto& functor) LIFETIME_BOUND;
-    template<typename HashTranslator, ShouldValidateKey> AddResult addPassingHashCode(auto&& key, NOESCAPE const std::invocable<> auto& functor) LIFETIME_BOUND;
+    template<typename HashTranslator> AddResult add(auto&& key, NOESCAPE const std::invocable<> auto& functor) LIFETIME_BOUND;
+    template<typename HashTranslator> AddResult addPassingHashCode(auto&& key, NOESCAPE const std::invocable<> auto& functor) LIFETIME_BOUND;
 
-    template<ShouldValidateKey shouldValidateKey> iterator find(const KeyType& key) LIFETIME_BOUND { return find<IdentityTranslatorType, shouldValidateKey>(key); }
-    template<ShouldValidateKey shouldValidateKey> const_iterator find(const KeyType& key) const LIFETIME_BOUND { return find<IdentityTranslatorType, shouldValidateKey>(key); }
-    template<ShouldValidateKey shouldValidateKey> bool contains(const KeyType& key) const { return contains<IdentityTranslatorType, shouldValidateKey>(key); }
+    iterator find(const KeyType& key) LIFETIME_BOUND { return find<IdentityTranslatorType>(key); }
+    const_iterator find(const KeyType& key) const LIFETIME_BOUND { return find<IdentityTranslatorType>(key); }
+    bool contains(const KeyType& key) const { return contains<IdentityTranslatorType>(key); }
 
-    template<typename HashTranslator, ShouldValidateKey, typename T> iterator find(const T&) LIFETIME_BOUND;
-    template<typename HashTranslator, ShouldValidateKey, typename T> const_iterator find(const T&) const LIFETIME_BOUND;
-    template<typename HashTranslator, ShouldValidateKey, typename T> bool contains(const T&) const;
+    template<typename HashTranslator, typename T> iterator find(const T&) LIFETIME_BOUND;
+    template<typename HashTranslator, typename T> const_iterator find(const T&) const LIFETIME_BOUND;
+    template<typename HashTranslator, typename T> bool contains(const T&) const;
 
     void remove(const KeyType&);
     void remove(iterator);
     void removeWithoutEntryConsistencyCheck(iterator);
     void removeWithoutEntryConsistencyCheck(const_iterator);
+    bool removeIf(NOESCAPE const Invocable<bool(ValueType&)> auto&);
     void clear();
 
     static bool isEmptyBucket(const ValueType& value) { return isHashTraitsEmptyValue<KeyTraits>(Extractor::extract(value)); }
     static bool isEmptyOrDeletedBucket(const ValueType& value) { return isEmptyBucket(value); }
     static bool isEmptyOrDeletedOrWeakNullBucket(const ValueType& value) { static_assert(!KeyTraits::hasIsWeakNullValueFunction); return isEmptyOrDeletedBucket(value); }
 
-    template<ShouldValidateKey shouldValidateKey> ValueType* lookup(const Key& key) { return lookup<IdentityTranslatorType, shouldValidateKey>(key); }
-    template<typename HashTranslator, ShouldValidateKey, typename T> ValueType* lookup(const T&);
-    template<typename HashTranslator, ShouldValidateKey, typename T> ValueType* inlineLookup(const T&);
+    static bool isValidKey(const Key& key)
+    {
+        if (KeyTraits::isDeletedValue(key))
+            return false;
+        if constexpr (HashFunctions::safeToCompareToEmptyOrDeleted)
+            return key != KeyTraits::emptyValue();
+        else
+            return !isHashTraitsEmptyValue<KeyTraits>(key);
+    }
+
+    ValueType* lookup(const Key& key) LIFETIME_BOUND { return lookup<IdentityTranslatorType>(key); }
+    template<typename HashTranslator, typename T> ValueType* lookup(const T&) LIFETIME_BOUND;
+    template<typename HashTranslator, typename T> ValueType* inlineLookup(const T&) LIFETIME_BOUND;
 
 #if ASSERT_ENABLED
         void checkTableConsistency() const;
@@ -230,18 +444,30 @@ public:
     }
 
 private:
+    template<typename, typename, typename, typename, typename, typename, typename> friend class HashMap;
+
+    bool setIsBorrowed(bool isBorrowed) const
+    {
+        bool old = m_isBorrowed;
+        m_isBorrowed = isBorrowed;
+        return old;
+    }
+
+    void crashIfBorrowed() const { RELEASE_ASSERT(!m_isBorrowed); }
+
     static ValueType* allocateTable(unsigned size);
     static void deallocateTable(ValueType* table, unsigned size);
 
     using LookupType = std::pair<ValueType*, bool>;
 
-    template<typename HashTranslator, ShouldValidateKey, typename T> void checkKey(const T&);
+    template<typename HashTranslator, typename T> void checkKey(const T&);
 
     void maintainProbeDistanceForAdd(ValueType&&, unsigned index, unsigned distance, unsigned size, unsigned sizeMask, unsigned tableHash);
 
     void removeAndInvalidateWithoutEntryConsistencyCheck(ValueType*);
     void removeAndInvalidate(ValueType*);
     void remove(ValueType*);
+    void shiftDeleteWithoutShrink(ValueType*);
 
     static unsigned computeTableHash(ValueType* table) { return DefaultHash<ValueType*>::hash(table); }
 
@@ -278,8 +504,28 @@ private:
 
     iterator makeIterator(ValueType* pos) { return iterator(this, pos, m_table + tableSize()); }
     const_iterator makeConstIterator(ValueType* pos) const { return const_iterator(this, pos, m_table + tableSize()); }
-    iterator makeKnownGoodIterator(ValueType* pos) { return iterator(this, pos, m_table + tableSize(), HashItemKnownGood); }
-    const_iterator makeKnownGoodConstIterator(ValueType* pos) const { return const_iterator(this, pos, m_table + tableSize(), HashItemKnownGood); }
+    iterator makeEndIterator() { auto* end = m_table + tableSize(); return iterator(this, end, end, HashItemKnownGood); }
+    const_iterator makeEndConstIterator() const { auto* end = m_table + tableSize(); return const_iterator(this, end, end, HashItemKnownGood); }
+
+    // Known-good iterators point to an occupied bucket. Telling the compiler that they are not
+    // the end iterator lets it drop the end check in RobinHoodHashTableConstIterator::get().
+    static ALWAYS_INLINE void assumeNotEnd(const ValueType* position, const ValueType* endPosition)
+    {
+        if (position == endPosition)
+            WTF_UNREACHABLE();
+    }
+    iterator makeKnownGoodIterator(ValueType* pos)
+    {
+        auto* end = m_table + tableSize();
+        assumeNotEnd(pos, end);
+        return iterator(this, pos, end, HashItemKnownGood);
+    }
+    const_iterator makeKnownGoodConstIterator(ValueType* pos) const
+    {
+        auto* end = m_table + tableSize();
+        assumeNotEnd(pos, end);
+        return const_iterator(this, pos, end, HashItemKnownGood);
+    }
 
 #if ASSERT_ENABLED
         void checkTableConsistencyExceptSize() const;
@@ -301,6 +547,7 @@ private:
     unsigned m_keyCount { 0 };
     unsigned m_tableHash { 0 };
     bool m_willExpand { false };
+    mutable bool m_isBorrowed { false };
 
 #if CHECK_HASHTABLE_ITERATORS
 public:
@@ -312,12 +559,9 @@ public:
 };
 
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
-template<typename HashTranslator, ShouldValidateKey shouldValidateKey, typename T>
+template<typename HashTranslator, typename T>
 void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::checkKey(const T& key)
 {
-    if constexpr (!ASSERT_ENABLED && shouldValidateKey == ShouldValidateKey::No)
-        return;
-
     if (!HashFunctions::safeToCompareToEmptyOrDeleted)
         return;
     RELEASE_ASSERT(!HashTranslator::equal(KeyTraits::emptyValue(), key));
@@ -328,17 +572,17 @@ void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
 }
 
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
-template<typename HashTranslator, ShouldValidateKey shouldValidateKey, typename T>
-inline auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::lookup(const T& key) -> ValueType*
+template<typename HashTranslator, typename T>
+inline auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::lookup(const T& key) LIFETIME_BOUND -> ValueType*
 {
-    return inlineLookup<HashTranslator, shouldValidateKey>(key);
+    return inlineLookup<HashTranslator>(key);
 }
 
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
-template<typename HashTranslator, ShouldValidateKey shouldValidateKey, typename T>
-ALWAYS_INLINE auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::inlineLookup(const T& key) -> ValueType*
+template<typename HashTranslator, typename T>
+ALWAYS_INLINE auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::inlineLookup(const T& key) LIFETIME_BOUND -> ValueType*
 {
-    checkKey<HashTranslator, shouldValidateKey>(key);
+    checkKey<HashTranslator>(key);
 
     ValueType* table = m_table;
     if (!table)
@@ -374,14 +618,18 @@ ALWAYS_INLINE auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Trai
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::initializeBucket(ValueType& bucket)
 {
-    initializeHashTableBucket<Traits>(bucket);
+    if constexpr (Traits::emptyValueIsZero)
+        zeroBytes(bucket);
+    else
+        Traits::template constructEmptyValue<Traits>(bucket);
 }
 
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
-template<typename HashTranslator, ShouldValidateKey shouldValidateKey, typename T>
+template<typename HashTranslator, typename T>
 ALWAYS_INLINE auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::add(T&& key, NOESCAPE const std::invocable<> auto& functor) LIFETIME_BOUND -> AddResult
 {
-    checkKey<HashTranslator, shouldValidateKey>(key);
+    crashIfBorrowed();
+    checkKey<HashTranslator>(key);
 
     invalidateIterators(this);
 
@@ -407,7 +655,8 @@ ALWAYS_INLINE auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Trai
         if (isEmptyBucket(*entry)) {
             if (distance >= probeDistanceThreshold)
                 m_willExpand = true;
-            HashTranslator::translate(*entry, std::forward<T>(key), functor);
+            entry->~ValueType();
+            HashTranslator::translate(static_cast<ValueType*>(entry), std::forward<T>(key), functor);
             break;
         }
 
@@ -420,8 +669,7 @@ ALWAYS_INLINE auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Trai
             // Start swapping existing entry to maintain probe-distance invariant.
             ValueType existingEntry = WTF::move(*entry);
             entry->~ValueType();
-            initializeBucket(*entry);
-            HashTranslator::translate(*entry, std::forward<T>(key), functor);
+            HashTranslator::translate(static_cast<ValueType*>(entry), std::forward<T>(key), functor);
             maintainProbeDistanceForAdd(WTF::move(existingEntry), index, entryDistance, size, sizeMask, tableHash);
             break;
         }
@@ -468,10 +716,11 @@ ALWAYS_INLINE void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Trai
 
 
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
-template<typename HashTranslator, ShouldValidateKey shouldValidateKey, typename T>
+template<typename HashTranslator, typename T>
 inline auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::addPassingHashCode(T&& key, NOESCAPE const std::invocable<> auto& functor) LIFETIME_BOUND -> AddResult
 {
-    checkKey<HashTranslator, shouldValidateKey>(key);
+    crashIfBorrowed();
+    checkKey<HashTranslator>(key);
 
     invalidateIterators(this);
 
@@ -498,7 +747,8 @@ inline auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, Key
         if (isEmptyBucket(*entry)) {
             if (distance >= probeDistanceThreshold)
                 m_willExpand = true;
-            HashTranslator::translate(*entry, std::forward<T>(key), functor, originalHash);
+            entry->~ValueType();
+            HashTranslator::translate(static_cast<ValueType*>(entry), std::forward<T>(key), functor, originalHash);
             break;
         }
 
@@ -511,8 +761,7 @@ inline auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, Key
             // Start swapping existing entry to maintain probe-distance invariant.
             ValueType existingEntry = WTF::move(*entry);
             entry->~ValueType();
-            initializeBucket(*entry);
-            HashTranslator::translate(*entry, std::forward<T>(key), functor, originalHash);
+            HashTranslator::translate(static_cast<ValueType*>(entry), std::forward<T>(key), functor, originalHash);
             maintainProbeDistanceForAdd(WTF::move(existingEntry), index, entryDistance, size, sizeMask, tableHash);
             break;
         }
@@ -562,13 +811,13 @@ inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, Key
 }
 
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
-template <typename HashTranslator, ShouldValidateKey shouldValidateKey, typename T>
+template <typename HashTranslator, typename T>
 auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::find(const T& key) LIFETIME_BOUND -> iterator
 {
     if (!m_table)
         return end();
 
-    ValueType* entry = lookup<HashTranslator, shouldValidateKey>(key);
+    ValueType* entry = lookup<HashTranslator>(key);
     if (!entry)
         return end();
 
@@ -576,13 +825,13 @@ auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
 }
 
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
-template <typename HashTranslator, ShouldValidateKey shouldValidateKey, typename T>
+template <typename HashTranslator, typename T>
 auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::find(const T& key) const LIFETIME_BOUND -> const_iterator
 {
     if (!m_table)
         return end();
 
-    ValueType* entry = const_cast<RobinHoodHashTable*>(this)->lookup<HashTranslator, shouldValidateKey>(key);
+    ValueType* entry = const_cast<RobinHoodHashTable*>(this)->lookup<HashTranslator>(key);
     if (!entry)
         return end();
 
@@ -590,13 +839,13 @@ auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
 }
 
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
-template <typename HashTranslator, ShouldValidateKey shouldValidateKey, typename T>
+template <typename HashTranslator, typename T>
 bool RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::contains(const T& key) const
 {
     if (!m_table)
         return false;
 
-    return const_cast<RobinHoodHashTable*>(this)->lookup<HashTranslator, shouldValidateKey>(key);
+    return const_cast<RobinHoodHashTable*>(this)->lookup<HashTranslator>(key);
 }
 
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
@@ -615,12 +864,14 @@ void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
 }
 
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
-void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::remove(ValueType* pos)
+void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::shiftDeleteWithoutShrink(ValueType* pos)
 {
     // This is removal via "backward-shift-deletion". This basically shift existing entries to removed empty entry place so that we make
     // the table as if no removal happened so far. This decreases distance-to-initial-bucket (DIB) of the subsequent entries by 1. This maintains
     // DIB of the table low and relatively constant even if we have many removals, compared to using tombstones.
     // https://codecapsule.com/2013/11/17/robin-hood-hashing-backward-shift-deletion/
+    // Unlike remove(), this does NOT shrink the table afterwards, so a caller removing many entries (removeIf) can defer a single
+    // shrink to the end instead of rehashing repeatedly mid-removal.
     deleteBucket(*pos);
     initializeBucket(*pos);
     m_keyCount -= 1;
@@ -650,6 +901,12 @@ void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
         indexPrevious = index;
         index = (index + 1) & sizeMask;
     }
+}
+
+template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
+void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::remove(ValueType* pos)
+{
+    shiftDeleteWithoutShrink(pos);
 
     if (shouldShrink())
         shrink();
@@ -658,8 +915,50 @@ void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
 }
 
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
+inline bool RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::removeIf(NOESCAPE const Invocable<bool(ValueType&)> auto& functor)
+{
+    crashIfBorrowed();
+    if (!m_table)
+        return false;
+
+    invalidateIterators(this);
+    internalCheckTableConsistency();
+
+    // Sweep the table forward, backward-shift-deleting every matching live entry. Because shiftDeleteWithoutShrink() shifts the
+    // following in-cluster entries down into the just-emptied slot, a not-yet-examined entry can move into the current slot, so we
+    // re-examine the same index after a removal rather than advancing. Backward-shift can only move an entry into an already-swept
+    // slot from an equal-or-lower (already-swept, hence known non-matching) slot, so no match is ever skipped. Deferring shrink()
+    // keeps m_table and tableSize() stable for the whole sweep (a mid-sweep rehash would relocate every entry and invalidate the
+    // index-based iteration); we do a single shrinkToBestSize() at the end, mirroring HashTable::removeIf().
+    //
+    // The per-entry removal work is the same backward shift as the second-loop remove() this replaces (minus its re-find() and
+    // per-removal shrink()), so this is never slower than collect-into-a-Vector-then-remove. A caller deleting a long *contiguous*
+    // run within one probe cluster re-shifts that cluster's tail once per removal, which a "collect doomed slots up front, then
+    // rebuild survivors in one pass" variant would avoid; that is not implemented here because it shares no code with remove() and
+    // RobinHood's low, bounded probe distances (expansion is forced past probeDistanceThreshold) keep clusters short by design.
+    unsigned removedCount = 0;
+    unsigned size = tableSize();
+    for (unsigned index = 0; index < size;) {
+        ValueType* entry = m_table + index;
+        if (isEmptyBucket(*entry) || !functor(*entry)) {
+            ++index;
+            continue;
+        }
+        shiftDeleteWithoutShrink(entry);
+        ++removedCount;
+    }
+
+    if (removedCount && shouldShrink())
+        shrinkToBestSize();
+
+    internalCheckTableConsistency();
+    return removedCount;
+}
+
+template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::remove(iterator it)
 {
+    crashIfBorrowed();
     if (it == end())
         return;
 
@@ -669,6 +968,7 @@ inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, Key
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::removeWithoutEntryConsistencyCheck(iterator it)
 {
+    crashIfBorrowed();
     if (it == end())
         return;
 
@@ -678,6 +978,7 @@ inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, Key
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::removeWithoutEntryConsistencyCheck(const_iterator it)
 {
+    crashIfBorrowed();
     if (it == end())
         return;
 
@@ -687,6 +988,7 @@ inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, Key
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::remove(const KeyType& key)
 {
+    crashIfBorrowed();
     remove(find(key));
 }
 
@@ -790,6 +1092,7 @@ void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::clear()
 {
+    crashIfBorrowed();
     invalidateIterators(this);
     if (!m_table)
         return;
@@ -828,6 +1131,8 @@ RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, Size
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::swap(RobinHoodHashTable& other)
 {
+    crashIfBorrowed();
+    other.crashIfBorrowed();
     using std::swap; // For C++ ADL.
     invalidateIterators(this);
     invalidateIterators(&other);
@@ -845,6 +1150,7 @@ void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::operator=(const RobinHoodHashTable& other) -> RobinHoodHashTable&
 {
+    crashIfBorrowed();
     if (&other == this)
         return *this;
 
@@ -856,6 +1162,7 @@ auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::RobinHoodHashTable(RobinHoodHashTable&& other)
 {
+    other.crashIfBorrowed();
     invalidateIterators(&other);
 
     m_table = std::exchange(other.m_table, nullptr);
@@ -871,6 +1178,8 @@ inline RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTrait
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::operator=(RobinHoodHashTable&& other) -> RobinHoodHashTable&
 {
+    crashIfBorrowed();
+    other.crashIfBorrowed();
     RobinHoodHashTable temp(WTF::move(other));
     swap(temp);
     return *this;

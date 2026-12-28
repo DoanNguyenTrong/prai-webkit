@@ -79,6 +79,12 @@ bool JSNodeOwner::isReachableFromOpaqueRoots(JSC::Handle<JSC::Unknown> handle, v
         }
     }
 
+    if (is<Attr>(node) && containsWebCoreOpaqueRoot(visitor, uncheckedDowncast<Attr>(node).opaqueRootForOwnerElementInGCThread())) {
+        if (reason) [[unlikely]]
+            *reason = "Attr whose owner element is reachable"_s;
+        return true;
+    }
+
     if (reason) [[unlikely]]
         *reason = "Connected node"_s;
 
@@ -88,7 +94,8 @@ bool JSNodeOwner::isReachableFromOpaqueRoots(JSC::Handle<JSC::Unknown> handle, v
 template<typename Visitor>
 void JSNode::visitAdditionalChildrenInGCThread(Visitor& visitor)
 {
-    addWebCoreOpaqueRoot(visitor, wrapped());
+    // Cannot ref on the GC thread.
+    SUPPRESS_UNCOUNTED_ARG SUPPRESS_UNCHECKED_ARG addWebCoreOpaqueRoot(visitor, wrapped());
 }
 
 DEFINE_VISIT_ADDITIONAL_CHILDREN_IN_GC_THREAD(JSNode);
@@ -100,13 +107,15 @@ JSDOMGlobalObject* globalObjectForNode(Node& node, JSDOMGlobalObject* globalObje
     if (window && window->cachedMainWorldGlobalObject() == globalObject) [[likely]]
         return globalObject;
 
-    if (auto* documentGlobalObject = toJSDOMGlobalObject(node.document(), globalObject->world()))
+    // node keeps its document alive.
+    SUPPRESS_UNCOUNTED_ARG SUPPRESS_UNCHECKED_ARG if (auto* documentGlobalObject = toJSDOMGlobalObject(node.document(), globalObject->world()))
         return documentGlobalObject;
     return globalObject;
 }
 
-static ALWAYS_INLINE JSValue createWrapperForGlobalObject(JSGlobalObject* lexicalGlobalObject, JSDOMGlobalObject* globalObject, Ref<Node>&& node)
+static ALWAYS_INLINE JSValue createWrapperForGlobalObject(JSGlobalObject* lexicalGlobalObject, JSDOMGlobalObject* globalObject, Ref<Node>&& nodeMoveIn)
 {
+    Ref node = WTF::move(nodeMoveIn);
     ASSERT(!getCachedWrapper(globalObject->world(), node));
 
     JSDOMObject* wrapper;
@@ -157,8 +166,9 @@ static ALWAYS_INLINE JSValue createWrapperForGlobalObject(JSGlobalObject* lexica
     return wrapper;
 }
 
-static ALWAYS_INLINE JSValue createWrapperInline(JSGlobalObject* lexicalGlobalObject, JSDOMGlobalObject* globalObject, Ref<Node>&& node)
+static ALWAYS_INLINE JSValue createWrapperInline(JSGlobalObject* lexicalGlobalObject, JSDOMGlobalObject* globalObject, Ref<Node>&& nodeMoveIn)
 {
+    Ref node = WTF::move(nodeMoveIn);
     return createWrapperForGlobalObject(lexicalGlobalObject, globalObjectForNode(node, globalObject), WTF::move(node));
 }
 
@@ -196,6 +206,30 @@ void createNodeWrapperInDocumentRealmSlowCase(Node& node, Document& document)
 
     JSLockHolder lock(globalObject);
     createWrapperForGlobalObject(globalObject, globalObject, node);
+}
+
+void createAttrWrapperInElementRealmSlowCase(Attr& attr, Element& element)
+{
+    ASSERT(!attr.wrapper());
+
+    // FIXME: This only preserves the realm for the main world.
+    auto* elementWrapper = element.wrapper();
+    if (!elementWrapper)
+        return;
+
+    auto* globalObject = downcast<JSDOMGlobalObject>(elementWrapper->realm());
+    JSLockHolder lock(globalObject);
+    createWrapperForGlobalObject(globalObject, globalObject, attr);
+}
+
+bool isNodeInDocumentRealm(Node& node, Document& document)
+{
+    // A node without a wrapper gets one in its document's realm.
+    auto* wrapper = node.wrapper();
+    if (!wrapper)
+        return true;
+    auto* globalObject = dynamicDowncast<JSDOMWindowBase>(wrapper->realm());
+    return globalObject && &globalObject->wrapped() == document.contextDocument().window();
 }
 
 } // namespace WebCore

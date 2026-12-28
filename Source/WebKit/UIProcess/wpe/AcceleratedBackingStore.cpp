@@ -35,6 +35,8 @@
 #include <WebCore/ShareableBitmap.h>
 #include <wpe/wpe-platform.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/glib/GLibExtras.h>
+#include <wtf/glib/GSpanExtras.h>
 #include <wtf/glib/GUniquePtr.h>
 
 #if OS(ANDROID)
@@ -76,6 +78,10 @@ AcceleratedBackingStore::AcceleratedBackingStore(WebPageProxy& webPage, WPEView*
         auto& backingStore = *static_cast<AcceleratedBackingStore*>(userData);
         backingStore.bufferReleased(buffer);
     }), this);
+    g_signal_connect(m_wpeView.get(), "buffer-discarded", G_CALLBACK(+[](WPEView*, WPEBuffer* buffer, gpointer userData) {
+        auto& backingStore = *static_cast<AcceleratedBackingStore*>(userData);
+        backingStore.bufferDiscarded(buffer);
+    }), this);
     g_signal_connect(m_wpeView.get(), "notify::toplevel", G_CALLBACK(+[](WPEView* view, GParamSpec*, gpointer userData) {
         auto& backingStore = *static_cast<AcceleratedBackingStore*>(userData);
         backingStore.toplevelChanged();
@@ -97,9 +103,8 @@ void AcceleratedBackingStore::updateSurfaceID(uint64_t surfaceID)
         return;
 
     if (m_surfaceID) {
-        if (m_pendingBuffer) {
-            frameDone();
-            m_pendingBuffer = nullptr;
+        if (auto buffer = std::exchange(m_pendingBuffer, nullptr)) {
+            bufferDiscarded(buffer.get());
             m_pendingDamageRects = { };
         }
         m_buffers.clear();
@@ -127,8 +132,7 @@ void AcceleratedBackingStore::notifyBufferConfigurationIfNeeded()
 
     m_targetBufferCount.reset();
 
-    Vector<WPEBuffer*, 2> buffers;
-    buffers.reserveInitialCapacity(m_buffers.size());
+    Vector<WPEBuffer*, 2> buffers(ReserveCapacityTag { }, m_buffers.size());
     for (auto& value : m_buffers.values())
         buffers.append(value.get());
 
@@ -138,8 +142,7 @@ void AcceleratedBackingStore::notifyBufferConfigurationIfNeeded()
 
 void AcceleratedBackingStore::didCreateDMABufBuffer(RendererBufferIdentifier id, WebCore::DMABufBufferAttributes&& dmaBufAttributes, RendererBufferFormat::Usage usage)
 {
-    Vector<int> fileDescriptors;
-    fileDescriptors.reserveInitialCapacity(dmaBufAttributes.fds.size());
+    Vector<int> fileDescriptors(ReserveCapacityTag { }, dmaBufAttributes.fds.size());
     for (auto& fd : dmaBufAttributes.fds)
         fileDescriptors.append(fd.release());
     GRefPtr<WPEBuffer> buffer = adoptGRef(WPE_BUFFER(wpe_buffer_dma_buf_new(wpe_view_get_display(m_wpeView.get()), dmaBufAttributes.size.width(), dmaBufAttributes.size.height(), dmaBufAttributes.fourcc.value, dmaBufAttributes.fds.size(), fileDescriptors.mutableSpan().data(), dmaBufAttributes.offsets.mutableSpan().data(), dmaBufAttributes.strides.mutableSpan().data(), dmaBufAttributes.modifier)));
@@ -209,7 +212,7 @@ void AcceleratedBackingStore::frame(RendererBufferIdentifier bufferID, Rects&& d
         m_fenceMonitor.addFileDescriptor(WTF::move(renderingFenceFD));
 }
 
-static Expected<SkImageInfo, String> getImageInfoFromBuffer(const  GRefPtr<WPEBuffer>& buffer)
+static std::expected<SkImageInfo, String> getImageInfoFromBuffer(const  GRefPtr<WPEBuffer>& buffer)
 {
     auto width = wpe_buffer_get_width(buffer.get());
     auto height = wpe_buffer_get_height(buffer.get());
@@ -229,7 +232,7 @@ static Expected<SkImageInfo, String> getImageInfoFromBuffer(const  GRefPtr<WPEBu
     return makeUnexpected("Failed to extract snapshot pixel information"_s);
 }
 
-static Expected<Ref<ViewSnapshot>, String> saveBufferSnapshot(const GRefPtr<WPEBuffer>& buffer, std::optional<WebCore::IntRect>&& clipRect)
+static std::expected<Ref<ViewSnapshot>, String> saveBufferSnapshot(const GRefPtr<WPEBuffer>& buffer, std::optional<WebCore::IntRect>&& clipRect)
 {
     GUniqueOutPtr<GError> error;
     GBytes* pixels = wpe_buffer_import_to_pixels(buffer.get(), &error.outPtr());
@@ -239,9 +242,7 @@ static Expected<Ref<ViewSnapshot>, String> saveBufferSnapshot(const GRefPtr<WPEB
         return makeUnexpected("Failed to read current WPEBuffer for snapshot"_s);
     }
 
-    gsize pixelsDataSize;
-    const auto* pixelsData = g_bytes_get_data(pixels, &pixelsDataSize);
-    GRefPtr<GBytes> bytes = adoptGRef(g_bytes_new(pixelsData, pixelsDataSize));
+    GRefPtr bytes = gBytesNew(span(pixels));
 
     auto info = getImageInfoFromBuffer(buffer);
     if (!info)
@@ -268,7 +269,7 @@ static Expected<Ref<ViewSnapshot>, String> saveBufferSnapshot(const GRefPtr<WPEB
     return { ViewSnapshot::create(WTF::move(image)) };
 }
 
-Expected<Ref<ViewSnapshot>, String> AcceleratedBackingStore::takeSnapshot(std::optional<WebCore::IntRect>&& clipRect)
+std::expected<Ref<ViewSnapshot>, String> AcceleratedBackingStore::takeSnapshot(std::optional<WebCore::IntRect>&& clipRect)
 {
     if (!m_committedBuffer && !m_pendingBuffer) [[unlikely]]
         return makeUnexpected("No buffer to create snapshot from"_s);
@@ -291,8 +292,7 @@ void AcceleratedBackingStore::renderPendingBuffer()
     GUniqueOutPtr<GError> error;
     if (!wpe_view_render_buffer(m_wpeView.get(), m_pendingBuffer.get(), rects, m_pendingDamageRects.size(), &error.outPtr())) {
         g_warning("Failed to render frame: %s", error->message);
-        frameDone();
-        m_pendingBuffer = nullptr;
+        bufferDiscarded(std::exchange(m_pendingBuffer, nullptr).get());
     } else
         m_committedBuffer = WTF::move(m_pendingBuffer);
     m_pendingDamageRects = { };
@@ -317,6 +317,15 @@ void AcceleratedBackingStore::bufferReleased(WPEBuffer* buffer)
         if (RefPtr legacyMainFrameProcess = m_legacyMainFrameProcess.get())
             legacyMainFrameProcess->send(Messages::AcceleratedSurface::ReleaseBuffer(*id, WTF::move(releaseFence)), m_surfaceID);
     }
+}
+
+void AcceleratedBackingStore::bufferDiscarded(WPEBuffer* buffer)
+{
+    if (auto id = m_bufferIDs.getOptional(buffer)) {
+        if (RefPtr legacyMainFrameProcess = m_legacyMainFrameProcess)
+            legacyMainFrameProcess->send(Messages::AcceleratedSurface::DiscardBuffer(*id), m_surfaceID);
+    } else
+        frameDone();
 }
 
 void AcceleratedBackingStore::toplevelChanged()

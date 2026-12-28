@@ -32,6 +32,7 @@
 #import "Helpers/cocoa/TestCocoa.h"
 #import "Helpers/cocoa/TestWKWebView.h"
 #import "Helpers/Utilities.h"
+#import <WebKit/WKWebViewPrivate.h>
 #import <wtf/RetainPtr.h>
 
 #if PLATFORM(MAC)
@@ -148,11 +149,7 @@ TEST(WKScrollGeometry, FixedSizeDiv)
 
 TEST(WKScrollGeometry, AbsolutePositionedRootElement)
 {
-#if PLATFORM(IOS_FAMILY)
-    CGFloat expectedHeight = 136;
-#else
     CGFloat expectedHeight = 134;
-#endif
 
     runContentSizeTest(@""
         "<html>"
@@ -170,11 +167,7 @@ TEST(WKScrollGeometry, AbsolutePositionedRootElement)
 
 TEST(WKScrollGeometry, SimpleText)
 {
-#if PLATFORM(IOS_FAMILY)
-    CGFloat expectedHeight = 36;
-#else
     CGFloat expectedHeight = 34;
-#endif
 
     runContentSizeTest(@""
         "<html>"
@@ -412,5 +405,40 @@ TEST(WKScrollGeometry, MarginBottomCollapsePrevented)
         "</body>"
         "</html>", CGSizeMake(792, 268));
 }
+
+#if PLATFORM(MAC)
+
+@interface CloseWebViewOnScrollGeometryChangeDelegate : NSObject <WKUIDelegate>
+- (void)_webView:(WKWebView *)webView geometryDidChange:(WKScrollGeometry *)geometry;
+@property (nonatomic, readonly) BOOL didClose;
+@end
+
+@implementation CloseWebViewOnScrollGeometryChangeDelegate
+
+- (void)_webView:(WKWebView *)webView geometryDidChange:(WKScrollGeometry *)geometry
+{
+    if (_didClose)
+        return;
+    _didClose = YES;
+    [webView _close];
+}
+
+@end
+
+TEST(WKScrollGeometry, CloseWebViewFromGeometryDidChangeCallback)
+{
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600)]);
+    [webView _setNeedsScrollGeometryUpdates:YES];
+
+    RetainPtr delegate = adoptNS([[CloseWebViewOnScrollGeometryChangeDelegate alloc] init]);
+    [webView setUIDelegate:delegate];
+
+    [webView loadHTMLString:@"<body style='height: 10000px'>Test</body>" baseURL:nil];
+    TestWebKitAPI::Util::waitFor([&] {
+        return [delegate didClose];
+    });
+}
+
+#endif // PLATFORM(MAC)
 
 #endif // ENABLE(SWIFTUI)

@@ -38,7 +38,7 @@
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-namespace JSC { namespace B3 {
+namespace JSC::B3 {
 
 namespace {
 
@@ -67,10 +67,10 @@ public:
 
 private:
     template<typename Filter>
-    void hoistConstants(const Filter& filter)
+    void hoistConstants(NOESCAPE const Filter& filter)
     {
         Dominators& dominators = m_proc.dominators();
-        UncheckedKeyHashMap<ValueKey, Value*> valueForConstant;
+        HashMap<ValueKey, Value*> valueForConstant;
         IndexMap<BasicBlock*, Vector<Value*>> materializations(m_proc.size());
 
         // We determine where things get materialized based on where they are used.
@@ -265,7 +265,7 @@ private:
     {
         unsigned doubleSize = 0;
         unsigned v128Size = 0;
-        UncheckedKeyHashMap<ValueKey, unsigned> constTable;
+        HashMap<ValueKey, unsigned> constTable;
         for (Value* value : m_proc.values()) {
             if (!goesInTable(value))
                 continue;
@@ -331,12 +331,6 @@ private:
                     if (child->type().isVector())
                         continue;
 
-                    // BigImms don't work reliably for 32-bit, so this is the most reliable.
-                    if constexpr (is32Bit()) {
-                        if (child->hasDouble() && !WTF::isIdentical(child->asDouble(), 0.0))
-                            continue;
-                    }
-
                     ValueKey key = child->key();
                     child = m_insertionSet.insertValue(
                         valueIndex, key.materialize(m_proc, value->origin()));
@@ -373,7 +367,7 @@ private:
         }
     }
 
-    static bool NODELETE goesInTable(const Value* value)
+    NODELETE static bool goesInTable(const Value* value)
     {
         switch (value->opcode()) {
         case ConstDouble: {
@@ -401,7 +395,7 @@ void moveConstants(Procedure& proc)
     moveConstants.run();
 }
 
-} } // namespace JSC::B3
+} // namespace JSC::B3
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 

@@ -52,7 +52,7 @@ public:
     virtual WebCoreOpaqueRoot opaqueRootForGCThread() const = 0;
 
 protected:
-    CSSRuleList();
+    NODELETE CSSRuleList();
 };
 
 class StaticCSSRuleList final : public CSSRuleList, public RefCounted<StaticCSSRuleList> {
@@ -88,19 +88,23 @@ public:
     {
     }
     
-    void ref() const final { m_rule.ref(); }
-    void deref() const final { m_rule.deref(); }
+    void ref() const final { m_rule->ref(); }
+    void deref() const final { m_rule->deref(); }
 
 private:
-    unsigned length() const final { return m_rule.length(); }
-    CSSRule* item(unsigned index) const final { return m_rule.item(index); }
-    CSSStyleSheet* styleSheet() const final { return m_rule.parentStyleSheet(); }
+    unsigned length() const final { return protect(m_rule)->length(); }
+    CSSRule* item(unsigned index) const final { return protect(m_rule)->item(index); }
+    CSSStyleSheet* styleSheet() const final { return m_rule->parentStyleSheet(); }
     
     // The owning rule is what keeps this list alive, so its opaque root is the list's opaque root,
     // and it can be computed without materializing any child wrapper.
-    WebCoreOpaqueRoot opaqueRootForGCThread() const final { return m_rule.opaqueRootForGCThread(); }
+    WebCoreOpaqueRoot opaqueRootForGCThread() const final
+    {
+        // This gets called on the GC thread so we cannot protect() the rule.
+        SUPPRESS_UNCOUNTED_ARG return m_rule->opaqueRootForGCThread();
+    }
 
-    Rule& m_rule;
+    WeakRef<Rule> m_rule;
 };
 
 WTF_MAKE_TZONE_ALLOCATED_TEMPLATE_IMPL(template<class Rule>, LiveCSSRuleList<Rule>);

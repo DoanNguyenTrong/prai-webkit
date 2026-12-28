@@ -21,12 +21,19 @@
 #include "config.h"
 #include "StyleSheetContents.h"
 
+#include "CSSCounterStyleRule.h"
+#include "CSSEnvironmentMapRule.h"
 #include "CSSImportRule.h"
+#include "CSSKeyframeRule.h"
+#include "CSSKeyframesRule.h"
 #include "CSSParser.h"
+#include "CSSPositionTryRule.h"
 #include "CSSStyleSheet.h"
+#include "CSSViewTransitionRule.h"
 #include "CachePolicy.h"
 #include "CachedCSSStyleSheet.h"
 #include "CommonAtomStrings.h"
+#include "DocumentLoader.h"
 #include "DocumentPage.h"
 #include "FrameConsoleClient.h"
 #include "FrameDestructionObserverInlines.h"
@@ -39,8 +46,11 @@
 #include "RuleSet.h"
 #include "SecurityOrigin.h"
 #include "StyleProperties.h"
+#include "StylePropertiesInlines.h"
 #include "StyleRule.h"
+#include "StyleRuleFunction.h"
 #include "StyleRuleImport.h"
+#include "StyleRuleTypeSwitch.h"
 #include "UserContentProvider.h"
 #include <wtf/Deque.h>
 #include <wtf/NeverDestroyed.h>
@@ -61,7 +71,7 @@ unsigned StyleSheetContents::estimatedSizeInBytes() const
     // The assumption is that nearly all of of them are atoms that would exist anyway.
     unsigned size = sizeof(*this);
 
-    // FIXME: This ignores the children of media and region rules.
+    // FIXME: This ignores the children of grouping rules like @media, @supports, @layer and @container.
     // Most rules are StyleRules.
     size += ruleCount() * StyleRule::averageSizeInBytes();
 
@@ -83,7 +93,6 @@ StyleSheetContents::StyleSheetContents(StyleRuleImport* ownerRule, const String&
 
 StyleSheetContents::StyleSheetContents(const StyleSheetContents& o)
     : m_originalURL(o.m_originalURL)
-    , m_encodingFromCharsetRule(o.m_encodingFromCharsetRule)
     , m_layerRulesBeforeImportRules(o.m_layerRulesBeforeImportRules.size())
     , m_importRules(o.m_importRules.size())
     , m_namespaceRules(o.m_namespaceRules.size())
@@ -110,6 +119,23 @@ StyleSheetContents::StyleSheetContents(const StyleSheetContents& o)
 
     for (size_t i = 0; i < m_childRules.size(); ++i)
         m_childRules[i] = protect(o.m_childRules[i])->copy();
+
+    for (Ref rule : m_childRules)
+        adoptScopeRules(rule);
+}
+
+void StyleSheetContents::adoptScopeRules(StyleRuleBase& rule) const
+{
+    if (RefPtr scopeRule = dynamicDowncast<StyleRuleScope>(rule))
+        scopeRule->setStyleSheetContents(*this);
+    if (RefPtr styleRule = dynamicDowncast<StyleRuleWithNesting>(rule)) {
+        for (Ref nestedRule : styleRule->nestedRules())
+            adoptScopeRules(nestedRule);
+    }
+    if (RefPtr groupRule = dynamicDowncast<StyleRuleGroup>(rule)) {
+        for (Ref childRule : groupRule->childRules())
+            adoptScopeRules(childRule);
+    }
 }
 
 StyleSheetContents::~StyleSheetContents()
@@ -158,14 +184,14 @@ void StyleSheetContents::parserAppendRule(Ref<StyleRuleBase>&& rule)
 {
     ASSERT(!rule->isCharsetRule());
 
-    if (auto* layerRule = dynamicDowncast<StyleRuleLayer>(rule.get()); layerRule && m_importRules.isEmpty() && m_childRules.isEmpty() && m_namespaceRules.isEmpty()) {
+    if (RefPtr layerRule = dynamicDowncast<StyleRuleLayer>(rule); layerRule && m_importRules.isEmpty() && m_childRules.isEmpty() && m_namespaceRules.isEmpty()) {
         if (layerRule->isStatement()) {
             m_layerRulesBeforeImportRules.append(*layerRule);
             return;
         }
     }
 
-    if (auto* importRule = dynamicDowncast<StyleRuleImport>(rule.get())) {
+    if (RefPtr importRule = dynamicDowncast<StyleRuleImport>(rule)) {
         // Parser enforces that @import rules come before anything else except @charset.
         ASSERT(m_childRules.isEmpty());
         m_importRules.append(*importRule);
@@ -174,7 +200,7 @@ void StyleSheetContents::parserAppendRule(Ref<StyleRuleBase>&& rule)
         return;
     }
 
-    if (auto* namespaceRule = dynamicDowncast<StyleRuleNamespace>(rule.get())) {
+    if (RefPtr namespaceRule = dynamicDowncast<StyleRuleNamespace>(rule)) {
         // Parser enforces that @namespace rules come before all rules other than
         // import/charset rules
         ASSERT(m_childRules.isEmpty());
@@ -190,7 +216,7 @@ void StyleSheetContents::parserAppendRule(Ref<StyleRuleBase>&& rule)
             return;
     }
 
-    if (auto* styleRule = dynamicDowncast<StyleRule>(rule.get()); styleRule && styleRule->selectorList().componentCount() > Style::RuleData::maximumSelectorComponentCount) {
+    if (RefPtr styleRule = dynamicDowncast<StyleRule>(rule); styleRule && styleRule->selectorList().componentCount() > Style::RuleData::maximumSelectorComponentCount) {
         // If we're adding a rule with a huge number of selectors, split it up into multiple rules
         m_childRules.appendVector(styleRule->splitIntoMultipleRulesWithMaximumSelectorComponentCount(Style::RuleData::maximumSelectorComponentCount));
         return;
@@ -232,11 +258,6 @@ unsigned StyleSheetContents::ruleCount() const
     return result;
 }
 
-void StyleSheetContents::clearCharsetRule()
-{
-    m_encodingFromCharsetRule = String();
-}
-
 void StyleSheetContents::clearRules()
 {
     for (unsigned i = 0; i < m_importRules.size(); ++i) {
@@ -247,18 +268,11 @@ void StyleSheetContents::clearRules()
     m_importRules.clear();
     m_namespaceRules.clear();
     m_childRules.clear();
-    clearCharsetRule();
 }
 
-void StyleSheetContents::parserSetEncodingFromCharsetRule(const String& encoding)
+bool StyleSheetContents::wrapperInsertRule(Ref<StyleRuleBase>&& ruleMoveIn, unsigned index)
 {
-    // Parser enforces that there is ever only one @charset.
-    ASSERT(m_encodingFromCharsetRule.isNull());
-    m_encodingFromCharsetRule = encoding; 
-}
-
-bool StyleSheetContents::wrapperInsertRule(Ref<StyleRuleBase>&& rule, unsigned index)
-{
+    Ref rule = WTF::move(ruleMoveIn);
     ASSERT(m_isMutable);
     ASSERT_WITH_SECURITY_IMPLICATION(index <= ruleCount());
     // Parser::parseRule doesn't currently allow @charset so we don't need to deal with it.
@@ -280,7 +294,7 @@ bool StyleSheetContents::wrapperInsertRule(Ref<StyleRuleBase>&& rule, unsigned i
 
     unsigned childVectorIndex = index;
     if (childVectorIndex < m_layerRulesBeforeImportRules.size() || (childVectorIndex == m_layerRulesBeforeImportRules.size() && is<StyleRuleLayer>(rule))) {
-        auto* layerRule = dynamicDowncast<StyleRuleLayer>(rule.get());
+        RefPtr layerRule = dynamicDowncast<StyleRuleLayer>(rule);
         if (!layerRule)
             return false;
         if (layerRule->isStatement()) {
@@ -294,7 +308,7 @@ bool StyleSheetContents::wrapperInsertRule(Ref<StyleRuleBase>&& rule, unsigned i
 
     if (childVectorIndex < m_importRules.size() || (childVectorIndex == m_importRules.size() && rule->isImportRule())) {
         // Inserting non-import rule before @import is not allowed.
-        auto* importRule = dynamicDowncast<StyleRuleImport>(rule.get());
+        RefPtr importRule = dynamicDowncast<StyleRuleImport>(rule);
         if (!importRule)
             return false;
         m_importRules.insert(childVectorIndex, *importRule);
@@ -311,7 +325,7 @@ bool StyleSheetContents::wrapperInsertRule(Ref<StyleRuleBase>&& rule, unsigned i
     if (childVectorIndex < m_namespaceRules.size() || (childVectorIndex == m_namespaceRules.size() && rule->isNamespaceRule())) {
         // Inserting non-namespace rules other than import and layer statement rules before @namespace is
         // not allowed.
-        auto* namespaceRule = dynamicDowncast<StyleRuleNamespace>(rule.get());
+        RefPtr namespaceRule = dynamicDowncast<StyleRuleNamespace>(rule);
         if (!namespaceRule)
             return false;
         // Inserting @namespace rule when rules other than import/namespace/charset
@@ -342,6 +356,7 @@ bool StyleSheetContents::wrapperInsertRule(Ref<StyleRuleBase>&& rule, unsigned i
             return false;
     }
 
+    adoptScopeRules(rule);
     m_childRules.insert(childVectorIndex, WTF::move(rule));
     return true;
 }
@@ -368,7 +383,7 @@ bool StyleSheetContents::wrapperDeleteRule(unsigned index)
 
     if (childVectorIndex < m_namespaceRules.size()) {
         // Deleting @namespace rule when list contains anything other than @import or @namespace rules is not allowed.
-        if (!m_childRules.isEmpty())
+        if (!m_childRules.isEmpty() || !m_layerRulesBeforeImportRules.isEmpty())
             return false;
         m_namespaceRules.removeAt(childVectorIndex);
         return true;
@@ -397,35 +412,35 @@ const AtomString& StyleSheetContents::namespaceURIFromPrefix(const AtomString& p
     return it->value;
 }
 
-bool StyleSheetContents::parseAuthorStyleSheet(const CachedCSSStyleSheet* cachedStyleSheet, const SecurityOrigin* securityOrigin)
+bool StyleSheetContents::parseAuthorStyleSheet(const CachedCSSStyleSheet& cachedStyleSheet, const SecurityOrigin* securityOrigin)
 {
-    bool isSameOriginRequest = securityOrigin && securityOrigin->canRequest(baseURL(), OriginAccessPatternsForWebProcess::singleton());
+    bool isSameOriginRequest = securityOrigin && securityOrigin->canRequest(baseURL(), OriginAccessPatternsForWebProcess::singleton()) && !cachedStyleSheet.isCrossOrigin();
     CachedCSSStyleSheet::MIMETypeCheckHint mimeTypeCheckHint = isStrictParserMode(m_parserContext.mode) || !isSameOriginRequest ? CachedCSSStyleSheet::MIMETypeCheckHint::Strict : CachedCSSStyleSheet::MIMETypeCheckHint::Lax;
-    bool hasValidMIMEType = true;
-    bool hasHTTPStatusOK = true;
-    String sheetText = cachedStyleSheet->sheetText(mimeTypeCheckHint, &hasValidMIMEType, &hasHTTPStatusOK);
+    auto sheetTextOrError = cachedStyleSheet.sheetText(mimeTypeCheckHint);
 
-    if (!hasHTTPStatusOK) {
-        ASSERT(sheetText.isNull());
-        return false;
+    if (sheetTextOrError) {
+        CSSParser::parseStyleSheet(*sheetTextOrError, parserContext(), *this);
+        return true;
     }
-    if (!hasValidMIMEType) {
-        ASSERT(sheetText.isNull());
+
+    switch (sheetTextOrError.error()) {
+    case CachedCSSStyleSheet::Error::UnsuccessfulRequest:
+        break;
+
+    case CachedCSSStyleSheet::Error::InvalidMIMEType:
         if (RefPtr document = singleOwnerDocument()) {
             if (RefPtr frame = document->frame()) {
                 if (isStrictParserMode(m_parserContext.mode))
-                    frame->console().addMessage(MessageSource::Security, MessageLevel::Error, makeString("Did not parse stylesheet at '"_s, cachedStyleSheet->url().stringCenterEllipsizedToLength(), "' because non CSS MIME types are not allowed in strict mode."_s));
-                else if (!cachedStyleSheet->mimeTypeAllowedByNosniff())
-                    frame->console().addMessage(MessageSource::Security, MessageLevel::Error, makeString("Did not parse stylesheet at '"_s, cachedStyleSheet->url().stringCenterEllipsizedToLength(), "' because non CSS MIME types are not allowed when 'X-Content-Type-Options: nosniff' is given."_s));
+                    frame->console().addMessage(MessageSource::Security, MessageLevel::Error, makeString("Did not parse stylesheet at '"_s, cachedStyleSheet.url().stringCenterEllipsizedToLength(), "' because non CSS MIME types are not allowed in strict mode."_s));
+                else if (!cachedStyleSheet.mimeTypeAllowedByNosniff())
+                    frame->console().addMessage(MessageSource::Security, MessageLevel::Error, makeString("Did not parse stylesheet at '"_s, cachedStyleSheet.url().stringCenterEllipsizedToLength(), "' because non CSS MIME types are not allowed when 'X-Content-Type-Options: nosniff' is given."_s));
                 else
-                    frame->console().addMessage(MessageSource::Security, MessageLevel::Error, makeString("Did not parse stylesheet at '"_s, cachedStyleSheet->url().stringCenterEllipsizedToLength(), "' because non CSS MIME types are not allowed for cross-origin stylesheets."_s));
+                    frame->console().addMessage(MessageSource::Security, MessageLevel::Error, makeString("Did not parse stylesheet at '"_s, cachedStyleSheet.url().stringCenterEllipsizedToLength(), "' because non CSS MIME types are not allowed for cross-origin stylesheets."_s));
             }
         }
-        return false;
     }
 
-    CSSParser::parseStyleSheet(sheetText, parserContext(), *this);
-    return true;
+    return false;
 }
 
 bool StyleSheetContents::parseString(const String& sheetText)
@@ -505,7 +520,7 @@ Document* StyleSheetContents::singleOwnerDocument() const
 
 static bool traverseRulesInVector(const Vector<Ref<StyleRuleBase>>& rules, NOESCAPE const Function<bool(const StyleRuleBase&)>& handler)
 {
-    for (auto& rule : rules) {
+    for (Ref rule : rules) {
         if (handler(rule))
             return true;
         if (RefPtr styleRuleWithNesting = dynamicDowncast<StyleRuleWithNesting>(rule.ptr())) {
@@ -523,7 +538,7 @@ static bool traverseRulesInVector(const Vector<Ref<StyleRuleBase>>& rules, NOESC
 
 bool StyleSheetContents::traverseRules(NOESCAPE const Function<bool(const StyleRuleBase&)>& handler) const
 {
-    for (auto& importRule : m_importRules) {
+    for (Ref importRule : m_importRules) {
         if (handler(importRule))
             return true;
         RefPtr importedStyleSheet = importRule->styleSheet();
@@ -551,47 +566,45 @@ bool StyleSheetContents::hasNestingRules() const
 
 bool StyleSheetContents::traverseSubresources(NOESCAPE const Function<bool(const CachedResource&)>& handler) const
 {
-    return traverseRules([&] (const StyleRuleBase& rule) {
-        switch (rule.type()) {
-        case StyleRuleType::Style:
-            return protect(uncheckedDowncast<StyleRule>(rule))->properties().traverseSubresources(handler);
-        case StyleRuleType::StyleWithNesting:
-            return protect(uncheckedDowncast<StyleRuleWithNesting>(rule))->properties().traverseSubresources(handler);
-        case StyleRuleType::NestedDeclarations:
-            return protect(uncheckedDowncast<StyleRuleNestedDeclarations>(rule))->properties().traverseSubresources(handler);
-        case StyleRuleType::FontFace:
-            return protect(uncheckedDowncast<StyleRuleFontFace>(rule))->properties().traverseSubresources(handler);
-        case StyleRuleType::Import:
-            if (RefPtr cachedResource = uncheckedDowncast<StyleRuleImport>(rule).cachedCSSStyleSheet())
-                return handler(*cachedResource);
-            return false;
-        case StyleRuleType::CounterStyle:
-            return m_parserContext.counterStyleAtRuleImageSymbolsEnabled;
-        case StyleRuleType::Media:
-        case StyleRuleType::Page:
-        case StyleRuleType::Keyframes:
-        case StyleRuleType::Namespace:
-        case StyleRuleType::Charset:
-        case StyleRuleType::Keyframe:
-        case StyleRuleType::Supports:
-        case StyleRuleType::LayerBlock:
-        case StyleRuleType::LayerStatement:
-        case StyleRuleType::Container:
-        case StyleRuleType::FontFeatureValues:
-        case StyleRuleType::FontFeatureValuesBlock:
-        case StyleRuleType::FontPaletteValues:
-        case StyleRuleType::Margin:
-        case StyleRuleType::Property:
-        case StyleRuleType::Scope:
-        case StyleRuleType::StartingStyle:
-        case StyleRuleType::ViewTransition:
-        case StyleRuleType::PositionTry:
-        case StyleRuleType::Function:
-        case StyleRuleType::FunctionDeclarations:
-            return false;
-        };
-        ASSERT_NOT_REACHED();
-        return false;
+    return traverseRules([&](const StyleRuleBase& rule) {
+        return switchOnType(rule,
+            [&](const StyleRule& rule) {
+                return protect(rule.properties())->traverseSubresources(handler);
+            },
+            [&](const StyleRuleFontFace& rule) {
+                return protect(rule.properties())->traverseSubresources(handler);
+            },
+            [&](const StyleRuleImport& rule) {
+                if (RefPtr cachedResource = rule.cachedCSSStyleSheet())
+                    return handler(*cachedResource);
+                return false;
+            },
+            [&](const StyleRuleCounterStyle&) {
+                return m_parserContext.counterStyleAtRuleImageSymbolsEnabled;
+            },
+#if ENABLE(SPATIAL_PORTAL)
+            [](const StyleRuleEnvironmentMap&) { return false; },
+#endif
+            [](const StyleRuleCharset&) { return false; },
+            [](const StyleRuleMedia&) { return false; },
+            [](const StyleRulePage&) { return false; },
+            [](const StyleRuleKeyframes&) { return false; },
+            [](const StyleRuleKeyframe&) { return false; },
+            [](const StyleRuleNamespace&) { return false; },
+            [](const StyleRuleSupports&) { return false; },
+            [](const StyleRuleFontFeatureValues&) { return false; },
+            [](const StyleRuleViewTransition&) { return false; },
+            [](const StyleRuleLayer&) { return false; },
+            [](const StyleRuleContainer&) { return false; },
+            [](const StyleRuleFontPaletteValues&) { return false; },
+            [](const StyleRuleFontFeatureValuesBlock&) { return false; },
+            [](const StyleRuleProperty&) { return false; },
+            [](const StyleRuleScope&) { return false; },
+            [](const StyleRuleStartingStyle&) { return false; },
+            [](const StyleRulePositionTry&) { return false; },
+            [](const StyleRuleFunction&) { return false; },
+            [](const StyleRuleFunctionDeclarations&) { return false; }
+        );
     });
 }
 
@@ -609,7 +622,7 @@ bool StyleSheetContents::subresourcesAllowReuse(CachePolicy cachePolicy, FrameLo
 #if ENABLE(CONTENT_EXTENSIONS)
         // If a cached subresource is blocked or made HTTPS by a content blocker, we cannot reuse the cached stylesheet.
         RefPtr page = loader.frame().page();
-        auto* documentLoader = loader.documentLoader();
+        RefPtr documentLoader = loader.documentLoader();
         if (page && documentLoader) {
             const auto& request = resource.resourceRequest();
             auto results = userContentProvider->processContentRuleListsForLoad(*page, request.url(), ContentExtensions::toResourceType(resource.type(), resource.resourceRequest().requester(), loader.frame().isMainFrame()), *documentLoader);
@@ -635,43 +648,46 @@ bool StyleSheetContents::isLoadingSubresources() const
 bool StyleSheetContents::mayDependOnBaseURL() const
 {
     return traverseRules([&](const StyleRuleBase& rule) -> bool {
-        switch (rule.type()) {
-        case StyleRuleType::Style:
-            return protect(uncheckedDowncast<StyleRule>(rule))->properties().mayDependOnBaseURL();
-        case StyleRuleType::StyleWithNesting:
-            return protect(uncheckedDowncast<StyleRuleWithNesting>(rule))->properties().mayDependOnBaseURL();
-        case StyleRuleType::NestedDeclarations:
-            return protect(uncheckedDowncast<StyleRule>(rule))->properties().mayDependOnBaseURL();
-        case StyleRuleType::FontFace:
-            return protect(uncheckedDowncast<StyleRuleFontFace>(rule))->properties().mayDependOnBaseURL();
-        case StyleRuleType::Import:
-        case StyleRuleType::CounterStyle:
-        case StyleRuleType::Media:
-        case StyleRuleType::Page:
-        case StyleRuleType::Keyframes:
-        case StyleRuleType::Namespace:
-        case StyleRuleType::Charset:
-        case StyleRuleType::Keyframe:
-        case StyleRuleType::Supports:
-        case StyleRuleType::LayerBlock:
-        case StyleRuleType::LayerStatement:
-        case StyleRuleType::Container:
-        case StyleRuleType::FontFeatureValues:
-        case StyleRuleType::FontFeatureValuesBlock:
-        case StyleRuleType::FontPaletteValues:
-        case StyleRuleType::Margin:
-        case StyleRuleType::Property:
-        case StyleRuleType::Scope:
-        case StyleRuleType::StartingStyle:
-        case StyleRuleType::ViewTransition:
-        case StyleRuleType::PositionTry:
-        case StyleRuleType::Function:
-        case StyleRuleType::FunctionDeclarations:
-            return false;
-        };
-        ASSERT_NOT_REACHED();
-        return false;
+        return switchOnType(rule,
+            [](const StyleRule& rule) {
+                return protect(rule.properties())->mayDependOnBaseURL();
+            },
+            [](const StyleRuleFontFace& rule) {
+                return protect(rule.properties())->mayDependOnBaseURL();
+            },
+#if ENABLE(SPATIAL_PORTAL)
+            [](const StyleRuleEnvironmentMap& rule) {
+                return protect(rule.properties())->mayDependOnBaseURL();
+            },
+#endif
+            [](const StyleRuleImport&) { return false; },
+            [](const StyleRuleCounterStyle&) { return false; },
+            [](const StyleRuleCharset&) { return false; },
+            [](const StyleRuleMedia&) { return false; },
+            [](const StyleRulePage&) { return false; },
+            [](const StyleRuleKeyframes&) { return false; },
+            [](const StyleRuleKeyframe&) { return false; },
+            [](const StyleRuleNamespace&) { return false; },
+            [](const StyleRuleSupports&) { return false; },
+            [](const StyleRuleFontFeatureValues&) { return false; },
+            [](const StyleRuleViewTransition&) { return false; },
+            [](const StyleRuleLayer&) { return false; },
+            [](const StyleRuleContainer&) { return false; },
+            [](const StyleRuleFontPaletteValues&) { return false; },
+            [](const StyleRuleFontFeatureValuesBlock&) { return false; },
+            [](const StyleRuleProperty&) { return false; },
+            [](const StyleRuleScope&) { return false; },
+            [](const StyleRuleStartingStyle&) { return false; },
+            [](const StyleRulePositionTry&) { return false; },
+            [](const StyleRuleFunction&) { return false; },
+            [](const StyleRuleFunctionDeclarations&) { return false; }
+        );
     });
+}
+
+StyleRuleImport* StyleSheetContents::ownerRule() const
+{
+    return m_ownerRule;
 }
 
 StyleSheetContents* StyleSheetContents::parentStyleSheet() const
@@ -681,7 +697,7 @@ StyleSheetContents* StyleSheetContents::parentStyleSheet() const
 
 void StyleSheetContents::registerClient(CSSStyleSheet* sheet)
 {
-    ASSERT(!m_clients.contains(sheet));
+    ASSERT_WITH_SECURITY_IMPLICATION(!m_clients.contains(sheet));
     m_clients.append(sheet);
 }
 

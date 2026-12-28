@@ -32,8 +32,9 @@
 #include <WebCore/CSSParserToken.h>
 #include <WebCore/CSSTokenizerInputStream.h>
 #include <climits>
+#include <optional>
+#include <span>
 #include <wtf/text/StringView.h>
-#include <wtf/text/WTFString.h>
 
 namespace WebCore {
 
@@ -46,28 +47,28 @@ class CSSTokenizer {
     WTF_MAKE_NONCOPYABLE(CSSTokenizer);
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(CSSTokenizer, CSSTokenizer);
 public:
-    static std::unique_ptr<CSSTokenizer> tryCreate(const String&);
-    static std::unique_ptr<CSSTokenizer> tryCreate(const String&, CSSParserObserverWrapper&); // For the inspector
+    static std::unique_ptr<CSSTokenizer> tryCreate(StringView string LIFETIME_BOUND);
+    static std::unique_ptr<CSSTokenizer> tryCreate(StringView string LIFETIME_BOUND, CSSParserObserverWrapper&); // For the inspector
 
-    WEBCORE_EXPORT explicit CSSTokenizer(const String&);
-    CSSTokenizer(const String&, CSSParserObserverWrapper&); // For the inspector
+    WEBCORE_EXPORT explicit CSSTokenizer(StringView string LIFETIME_BOUND);
+    CSSTokenizer(StringView string LIFETIME_BOUND, CSSParserObserverWrapper&); // For the inspector
 
-    WEBCORE_EXPORT CSSParserTokenRange NODELETE tokenRange() const LIFETIME_BOUND;
-    unsigned NODELETE tokenCount();
+    NODELETE WEBCORE_EXPORT CSSParserTokenRange tokenRange() const LIFETIME_BOUND;
+    NODELETE unsigned tokenCount() const;
 
-    static bool NODELETE isWhitespace(CSSParserTokenType);
+    NODELETE static bool isWhitespace(CSSParserTokenType);
 
     Vector<String>&& escapedStringsForAdoption() { return WTF::move(m_stringPool); }
 
 private:
-    CSSTokenizer(const String&, CSSParserObserverWrapper*, bool* constructionSuccess);
+    CSSTokenizer(StringView string LIFETIME_BOUND, CSSParserObserverWrapper*, bool* constructionSuccess);
 
     CSSParserToken nextToken();
 
-    char16_t NODELETE consume();
-    void NODELETE reconsume(char16_t);
+    NODELETE char16_t consume();
+    NODELETE void reconsume(char16_t);
 
-    String preprocessString(const String&);
+    StringView preprocessString(StringView);
 
     CSSParserToken consumeNumericToken();
     CSSParserToken consumeIdentLikeToken();
@@ -75,19 +76,19 @@ private:
     CSSParserToken consumeStringTokenUntil(char16_t);
     CSSParserToken consumeURLToken();
 
-    void consumeBadUrlRemnants();
-    void NODELETE consumeSingleWhitespaceIfNext();
-    void NODELETE consumeUntilCommentEndFound();
+    NODELETE void consumeBadUrlRemnants();
+    NODELETE void consumeSingleWhitespaceIfNext();
+    void consumeUntilCommentEndFound();
 
-    bool NODELETE consumeIfNext(char16_t);
+    NODELETE bool consumeIfNext(char16_t);
     StringView consumeName();
-    char32_t consumeEscape();
+    NODELETE char32_t consumeEscape();
 
-    bool NODELETE nextTwoCharsAreValidEscape();
-    bool NODELETE nextCharsAreNumber(char16_t);
-    bool NODELETE nextCharsAreNumber();
-    bool NODELETE nextCharsAreIdentifier(char16_t);
-    bool NODELETE nextCharsAreIdentifier();
+    NODELETE bool nextTwoCharsAreValidEscape();
+    NODELETE bool nextCharsAreNumber(char16_t);
+    NODELETE bool nextCharsAreNumber();
+    NODELETE bool nextCharsAreIdentifier(char16_t);
+    NODELETE bool nextCharsAreIdentifier();
 
     CSSParserToken blockStart(CSSParserTokenType);
     CSSParserToken blockStart(CSSParserTokenType blockType, CSSParserTokenType, StringView);
@@ -117,11 +118,11 @@ private:
     CSSParserToken commercialAt(char16_t);
     CSSParserToken reverseSolidus(char16_t);
     CSSParserToken asciiDigit(char16_t);
-    CSSParserToken letterU(char16_t);
     CSSParserToken nameStart(char16_t);
     CSSParserToken stringStart(char16_t);
     CSSParserToken endOfFile(char16_t);
 
+    StringView registerString(String&&);
     StringView registerString(const String&);
 
     using CodePoint = CSSParserToken (CSSTokenizer::*)(char16_t);
@@ -133,5 +134,13 @@ private:
     Vector<String> m_stringPool;
     CSSTokenizerInputStream m_input;
 };
+
+// Lexes `characters` as exactly one <number-token>, <percentage-token> or <dimension-token>,
+// producing the same type, value and unit as `CSSTokenizer::consumeNumericToken()` would.
+// Returns `std::nullopt` for anything else, including strings the tokenizer would still
+// accept (whitespace, comments, escapes or non-ASCII code points in the unit).
+std::optional<LexedNumericToken> lexNumericToken(std::span<const Latin1Character>);
+std::optional<LexedNumericToken> lexNumericToken(std::span<const char16_t>);
+std::optional<LexedNumericToken> lexNumericToken(StringView);
 
 } // namespace WebCore

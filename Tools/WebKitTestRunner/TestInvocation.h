@@ -37,6 +37,7 @@
 #include <wtf/Seconds.h>
 #include <wtf/WeakPtr.h>
 #include <wtf/text/StringBuilder.h>
+#include <wtf/text/UTF8CStringView.h>
 
 namespace WTR {
 
@@ -55,19 +56,21 @@ public:
 
     void setIsPixelTest(const std::string& expectedPixelHash);
     void setForceDumpPixels(bool forceDumpPixels) { m_forceDumpPixels = forceDumpPixels; }
+    void setIsReference(bool isReference) { m_isReference = isReference; }
 
     void setCustomTimeout(Seconds duration) { m_timeout = duration; }
     void setDumpJSConsoleLogInStdErr(bool value) { m_dumpJSConsoleLogInStdErr = value; }
     bool shouldDumpJSConsoleLogInStdErr() const { return m_dumpJSConsoleLogInStdErr; }
     bool gotFinalMessage() const { return m_gotFinalMessage; }
+    bool gotInitialResponse() const { return m_gotInitialResponse; }
+    void webProcessTerminatedAsExpected();
 
     Seconds shortTimeout() const;
 
     void invoke();
     void didReceiveMessageFromInjectedBundle(WKStringRef messageName, WKTypeRef messageBody);
-    WKRetainPtr<WKTypeRef> didReceiveSynchronousMessageFromInjectedBundle(WKStringRef messageName, WKTypeRef messageBody);
+    WKRetainPtr<WKTypeRef> didReceiveSynchronousMessageFromInjectedBundle(WKStringRef messageName, WKTypeRef messageBody, bool fromMainFrameProcess);
 
-    static void dumpWebProcessUnresponsiveness(const char* errorMessage);
     void outputText(const String&);
     void outputResourceLoadCallback(const String&);
 
@@ -107,14 +110,15 @@ private:
     void done();
     void setWaitUntilDone(bool);
 
-    // Returns true if the caller bundle should proceed with dumping synchronously.
-    // Returns false if the WKTR invokes dumping through page, asynchronously.
-    // Resets waitUntilDone. canCompleteSynchronously is true when the caller hosts the local main frame.
+    // Returns true if the caller bundle should complete the dump locally (as without site isolation), false if
+    // the WKTR routes it to the main-frame process. Resets waitUntilDone. canCompleteSynchronously reflects
+    // whether the message came from the main-frame process.
     bool resolveNotifyDone(bool canCompleteSynchronously);
     bool resolveForceImmediateCompletion(bool canCompleteSynchronously);
 
     void dumpResults();
-    static void dump(const char* textToStdout, const char* textToStderr = 0, bool seenError = false);
+    static void dump(UTF8CStringView textToStdout);
+    static void dumpEndOfResults();
     enum class SnapshotResultType { WebView, WebContents };
     void dumpPixelsAndCompareWithExpected(SnapshotResultType, WKArrayRef repaintRects, WKImageRef = nullptr);
     void dumpAudio(WKDataRef);
@@ -148,6 +152,7 @@ private:
     bool m_startedTesting { false };
     bool m_gotInitialResponse { false };
     bool m_gotFinalMessage { false };
+    bool m_didTerminateWebProcess { false };
     bool m_gotRepaint { false };
 #if PLATFORM(GTK) || PLATFORM(WPE)
     bool m_gotPresentationUpdate { false };
@@ -161,6 +166,7 @@ private:
     bool m_globalFlag { false };
     bool m_dumpPixels { false };
     bool m_forceDumpPixels { false };
+    bool m_isReference { false };
     bool m_pixelResultIsPending { false };
     bool m_forceRepaint { true };
     bool m_shouldDumpResourceLoadStatistics { false };

@@ -269,7 +269,6 @@
         SYS_open_dprotected_np
         SYS_open_nocancel
         SYS_openat
-        SYS_openat_dprotected_np
         SYS_os_fault_with_payload
         SYS_pathconf
         SYS_persona
@@ -295,7 +294,6 @@
         SYS_recvfrom_nocancel
         SYS_recvmsg
         SYS_rename
-        SYS_renameat
         SYS_rmdir
         SYS_select
         SYS_select_nocancel
@@ -334,6 +332,10 @@
         SYS_write
         SYS_write_nocancel
         SYS_writev))
+
+(define (syscall-unix-allowed-with-telemetry)
+    (syscall-number
+        SYS_fgetattrlist))
 
 (define (syscall-mach-allowed)
     (machtrap-number
@@ -421,11 +423,13 @@
     (allow syscall-mig
         (kernel-mig-routine-in-use-watchos))
 #endif
+#if ASAN_ENABLED || HAVE(SAFE_MEMORY_TRANSFER)
+    (allow syscall-mig
+        (kernel-mig-routine mach_vm_region_recurse))
+#endif
 #if ASAN_ENABLED
     (allow syscall-mig
-        (kernel-mig-routine
-            mach_vm_region_recurse
-            task_set_exc_guard_behavior))
+        (kernel-mig-routine task_set_exc_guard_behavior))
 #endif
     (allow syscall-mig (kernel-mig-routine-allowed)))
 

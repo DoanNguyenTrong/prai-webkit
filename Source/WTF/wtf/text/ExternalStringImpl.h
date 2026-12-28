@@ -48,7 +48,7 @@ private:
     inline void freeExternalBuffer(void* buffer, unsigned bufferSize);
 
     ExternalStringImplFreeFunction m_free;
-};
+} DERIVED_CLASS_SWIFT_SHARED_REFERENCE(.ref, .deref);
 
 ALWAYS_INLINE void ExternalStringImpl::freeExternalBuffer(void* buffer, unsigned bufferSize)
 {
@@ -56,5 +56,9 @@ ALWAYS_INLINE void ExternalStringImpl::freeExternalBuffer(void* buffer, unsigned
 }
 
 } // namespace WTF
+
+SPECIALIZE_TYPE_TRAITS_BEGIN(WTF::ExternalStringImpl)
+    static bool isType(const WTF::StringImpl& impl) { return impl.isExternal(); }
+SPECIALIZE_TYPE_TRAITS_END()
 
 using WTF::ExternalStringImpl;

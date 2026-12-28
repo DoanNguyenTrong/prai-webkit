@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2023, 2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -25,34 +25,43 @@
 
 #pragma once
 
+#include "IPCEvent.h"
 #include "IPCSemaphore.h"
 #include "StreamConnectionBuffer.h"
 #include "StreamConnectionEncoder.h"
+#include <atomic>
+#include <limits>
 
 namespace IPC {
 
 class StreamClientConnectionBuffer : public StreamConnectionBuffer {
 public:
-    static std::optional<StreamClientConnectionBuffer> create(unsigned dataSizeLog2);
-    StreamClientConnectionBuffer(StreamClientConnectionBuffer&&) = default;
-    StreamClientConnectionBuffer& operator=(StreamClientConnectionBuffer&&) = default;
+    static std::optional<StreamClientConnectionBuffer> create(unsigned dataSizeLog2, Event&& clientWait);
+    StreamClientConnectionBuffer(StreamClientConnectionBuffer&&);
+    StreamClientConnectionBuffer& operator=(StreamClientConnectionBuffer&&);
 
+    std::optional<std::span<uint8_t>> acquireNoWait();
+    // Re-reads the server offset. Returns a span only if it is larger than previousSpanSize.
+    std::optional<std::span<uint8_t>> acquireLargerNoWait(size_t previousSpanSize);
     std::optional<std::span<uint8_t>> tryAcquire(Timeout);
     std::optional<std::span<uint8_t>> tryAcquireAll(Timeout);
 
     enum class WakeUpServer : bool { No, Yes };
     WakeUpServer release(size_t writeSize);
     void resetClientOffset();
-    std::span<uint8_t> alignedMutableSpan(size_t offset, size_t limit);
-    void setSemaphores(IPC::Semaphore&& wakeUp, IPC::Semaphore&& clientWait);
-    bool hasSemaphores() const { return m_semaphores.has_value(); }
+    std::span<uint8_t> alignedMutableSpan(size_t offset, size_t limit) LIFETIME_BOUND;
+    // Called once, from the connection receive thread, when the server sends its wake up semaphore.
+    void setWakeUpSemaphore(IPC::Semaphore&&);
+    bool hasWakeUpSemaphore() const { return m_hasWakeUpSemaphore.load(std::memory_order_acquire); }
     void wakeUpServer();
 
 private:
     static constexpr size_t minimumMessageSize = StreamConnectionEncoder::minimumMessageSize;
     static constexpr size_t messageAlignment = StreamConnectionEncoder::messageAlignment;
-    explicit StreamClientConnectionBuffer(Ref<WebCore::SharedMemory>);
+    static constexpr size_t invalidCachedClientLimit = std::numeric_limits<size_t>::max();
+    StreamClientConnectionBuffer(Ref<WebCore::SharedMemory>, Event&& clientWait);
 
+    std::optional<std::span<uint8_t>> acquireFromSharedLimitNoWait(size_t minimumSize);
     size_t size(size_t offset, size_t limit) const;
     size_t alignOffset(size_t offset) const { return StreamConnectionBuffer::alignOffset<messageAlignment>(offset, minimumMessageSize); }
     Atomic<ClientOffset>& sharedClientOffset() { return clientOffset(); }
@@ -61,14 +70,44 @@ private:
     size_t toLimit(ClientLimit) const;
 
     size_t m_clientOffset { 0 };
-    struct Semaphores {
-        Semaphore wakeUp;
-        Semaphore clientWait;
-    };
-    std::optional<Semaphores> m_semaphores;
+    // The last serverOffset read from the shared header, or invalidCachedClientLimit when it has to be read again.
+    size_t m_cachedClientLimit { invalidCachedClientLimit };
+    // Waited on for ring buffer backpressure. The client owns this end from the start, so senders can
+    // always wait, even before the server has opened its end of the connection. The matching Signal
+    // travels to the server in StreamServerConnectionHandle, so the wait is also interrupted if the
+    // server process dies and no senders remain.
+    Event m_clientWait;
+    // The work queue's wake up semaphore is per work queue, so it can only come from the server, in
+    // MessageName::InitializeStreamClientConnection. It is written by the connection receive thread
+    // and read by the sender, exactly once and never reset, so m_hasWakeUpSemaphore publishes it:
+    // only access m_wakeUp after hasWakeUpSemaphore() has returned true.
+    std::optional<Semaphore> m_wakeUp;
+    std::atomic<bool> m_hasWakeUpSemaphore { false };
 };
 
-inline std::optional<StreamClientConnectionBuffer> StreamClientConnectionBuffer::create(unsigned dataSizeLog2)
+inline StreamClientConnectionBuffer::StreamClientConnectionBuffer(StreamClientConnectionBuffer&& other)
+    : StreamConnectionBuffer(WTF::move(other))
+    , m_clientOffset(other.m_clientOffset)
+    , m_cachedClientLimit(other.m_cachedClientLimit)
+    , m_clientWait(WTF::move(other.m_clientWait))
+    , m_wakeUp(WTF::move(other.m_wakeUp))
+    , m_hasWakeUpSemaphore(other.m_hasWakeUpSemaphore.load(std::memory_order_relaxed))
+{
+    // The buffer is moved only during construction, before it is shared with other threads.
+}
+
+inline StreamClientConnectionBuffer& StreamClientConnectionBuffer::operator=(StreamClientConnectionBuffer&& other)
+{
+    StreamConnectionBuffer::operator=(WTF::move(other));
+    m_clientOffset = other.m_clientOffset;
+    m_cachedClientLimit = other.m_cachedClientLimit;
+    m_clientWait = WTF::move(other.m_clientWait);
+    m_wakeUp = WTF::move(other.m_wakeUp);
+    m_hasWakeUpSemaphore.store(other.m_hasWakeUpSemaphore.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    return *this;
+}
+
+inline std::optional<StreamClientConnectionBuffer> StreamClientConnectionBuffer::create(unsigned dataSizeLog2, Event&& clientWait)
 {
     // Currently expected to be not that big, and offset to fit in size_t with the tag bits.
     if (dataSizeLog2 >= 31)
@@ -84,40 +123,79 @@ inline std::optional<StreamClientConnectionBuffer> StreamClientConnectionBuffer:
     auto memory = WebCore::SharedMemory::allocate(size);
     if (!memory)
         return std::nullopt;
-    return StreamClientConnectionBuffer { memory.releaseNonNull() };
+    return StreamClientConnectionBuffer { memory.releaseNonNull(), WTF::move(clientWait) };
 }
 
-inline StreamClientConnectionBuffer::StreamClientConnectionBuffer(Ref<WebCore::SharedMemory> memory)
+inline StreamClientConnectionBuffer::StreamClientConnectionBuffer(Ref<WebCore::SharedMemory> memory, Event&& clientWait)
     : StreamConnectionBuffer(WTF::move(memory))
+    , m_clientWait(WTF::move(clientWait))
 {
     RELEASE_ASSERT_WITH_SECURITY_IMPLICATION(sharedMemorySizeIsValid(m_sharedMemory->size()));
 
     // Read starts from 0 with limit of 0 and reader sleeping.
-    sharedClientOffset().store(ClientOffset::serverIsSleepingTag, std::memory_order_relaxed);
+    sharedClientOffset().store<MemoryOrder::Relaxed>(ClientOffset::serverIsSleepingTag);
     // Write starts from 0 with a limit of the whole buffer.
-    sharedClientLimit().store(static_cast<ClientLimit>(0), std::memory_order_relaxed);
+    sharedClientLimit().store<MemoryOrder::Relaxed>(static_cast<ClientLimit>(0));
+}
+
+inline std::optional<std::span<uint8_t>> StreamClientConnectionBuffer::acquireNoWait()
+{
+    // The server only moves serverOffset forward and never past clientOffset, so the space up to a stale
+    // value is still free. This avoids reading the shared offset for every message.
+    if (m_cachedClientLimit != invalidCachedClientLimit) {
+        auto result = alignedMutableSpan(m_clientOffset, m_cachedClientLimit);
+        if (result.size() >= minimumMessageSize)
+            return result;
+    }
+
+    return acquireFromSharedLimitNoWait(minimumMessageSize);
+}
+
+inline std::optional<std::span<uint8_t>> StreamClientConnectionBuffer::acquireLargerNoWait(size_t previousSpanSize)
+{
+    return acquireFromSharedLimitNoWait(std::max(previousSpanSize + 1, minimumMessageSize));
+}
+
+inline std::optional<std::span<uint8_t>> StreamClientConnectionBuffer::acquireFromSharedLimitNoWait(size_t minimumSize)
+{
+    ClientLimit clientLimit = sharedClientLimit().load<MemoryOrder::Acquire>();
+    // This would mean we try to send messages after a timeout. It is a programming error.
+    // Since the value is trusted, we only assert.
+    ASSERT(clientLimit != ClientLimit::clientIsWaitingTag);
+
+    if (clientLimit == ClientLimit::clientIsWaitingTag)
+        return std::nullopt;
+    m_cachedClientLimit = toLimit(clientLimit);
+    auto result = alignedMutableSpan(m_clientOffset, m_cachedClientLimit);
+    if (result.size() >= minimumSize)
+        return result;
+    return std::nullopt;
 }
 
 inline std::optional<std::span<uint8_t>> StreamClientConnectionBuffer::tryAcquire(Timeout timeout)
 {
-    ClientLimit clientLimit = sharedClientLimit().load(std::memory_order_acquire);
+    ClientLimit clientLimit = sharedClientLimit().load<MemoryOrder::Acquire>();
     // This would mean we try to send messages after a timeout. It is a programming error.
     // Since the value is trusted, we only assert.
     ASSERT(clientLimit != ClientLimit::clientIsWaitingTag);
 
     for (;;) {
         if (clientLimit != ClientLimit::clientIsWaitingTag) {
-            auto result = alignedMutableSpan(m_clientOffset, toLimit(clientLimit));
+            m_cachedClientLimit = toLimit(clientLimit);
+            auto result = alignedMutableSpan(m_clientOffset, m_cachedClientLimit);
             if (result.size() >= minimumMessageSize)
                 return result;
         }
         if (timeout.didTimeOut())
             break;
-        ClientLimit oldClientLimit = sharedClientLimit().compareExchangeStrong(clientLimit, ClientLimit::clientIsWaitingTag, std::memory_order_acq_rel, std::memory_order_acquire);
+        ClientLimit oldClientLimit = sharedClientLimit().compareExchangeStrong<MemoryOrder::AcquireRelease, MemoryOrder::Acquire>(clientLimit, ClientLimit::clientIsWaitingTag);
         if (clientLimit == oldClientLimit) {
-            if (!m_semaphores || !m_semaphores->clientWait.waitFor(timeout))
+            if (!m_clientWait.waitFor(timeout)) {
+                // serverOffset may still hold clientIsWaitingTag: read it again before writing.
+                m_cachedClientLimit = invalidCachedClientLimit;
                 return std::nullopt;
-            clientLimit = sharedClientLimit().load(std::memory_order_acquire);
+            }
+            clientLimit = sharedClientLimit().load<MemoryOrder::Acquire>();
         } else
             clientLimit = oldClientLimit;
         // The alignedMutableSpan uses the minimumMessageSize to calculate the next beginning position in the buffer,
@@ -133,7 +211,7 @@ inline std::optional<std::span<uint8_t>> StreamClientConnectionBuffer::tryAcquir
 {
     // This would mean we try to send messages after a timeout. It is a programming error.
     // Since the value is trusted, we only assert.
-    ASSERT(sharedClientLimit().load(std::memory_order_acquire) != ClientLimit::clientIsWaitingTag);
+    ASSERT(sharedClientLimit().load<MemoryOrder::Acquire>() != ClientLimit::clientIsWaitingTag);
 
     // The server acknowledges that sync message has been processed by setting clientOffset == clientLimit == 0.
     // Wait for this condition, or then the condition where server says that it started to sleep after setting that condition.
@@ -142,19 +220,20 @@ inline std::optional<std::span<uint8_t>> StreamClientConnectionBuffer::tryAcquir
     // If the transaction commits, server is guaranteed to signal.
 
     for (;;) {
-        ClientLimit clientLimit = sharedClientLimit().exchange(ClientLimit::clientIsWaitingTag, std::memory_order_acq_rel);
-        ClientOffset clientOffset = sharedClientOffset().load(std::memory_order_acquire);
+        ClientLimit clientLimit = sharedClientLimit().exchange<MemoryOrder::AcquireRelease>(ClientLimit::clientIsWaitingTag);
+        ClientOffset clientOffset = sharedClientOffset().load<MemoryOrder::Acquire>();
         if (!clientLimit && (clientOffset == ClientOffset::serverIsSleepingTag || !clientOffset))
             break;
 
-        if (!m_semaphores || !m_semaphores->clientWait.waitFor(timeout))
+        if (!m_clientWait.waitFor(timeout))
             return std::nullopt;
         if (timeout.didTimeOut())
             return std::nullopt;
     }
     // In case the transaction was cancelled, undo the transaction marker.
-    sharedClientLimit().store(static_cast<ClientLimit>(0), std::memory_order_release);
+    sharedClientLimit().store<MemoryOrder::Release>(static_cast<ClientLimit>(0));
     m_clientOffset = 0;
+    m_cachedClientLimit = invalidCachedClientLimit;
     return alignedMutableSpan(m_clientOffset, 0);
 }
 
@@ -164,7 +243,7 @@ inline StreamClientConnectionBuffer::WakeUpServer StreamClientConnectionBuffer::
     m_clientOffset = wrapOffset(alignOffset(m_clientOffset) + size);
     ASSERT(m_clientOffset < dataSize());
     // If the server wrote over the clientOffset with serverIsSleepingTag, we know it is sleeping.
-    ClientOffset oldClientOffset = sharedClientOffset().exchange(static_cast<ClientOffset>(m_clientOffset), std::memory_order_acq_rel);
+    ClientOffset oldClientOffset = sharedClientOffset().exchange<MemoryOrder::AcquireRelease>(static_cast<ClientOffset>(m_clientOffset));
     if (oldClientOffset == ClientOffset::serverIsSleepingTag)
         return WakeUpServer::Yes;
     ASSERT(!(oldClientOffset & ClientOffset::serverIsSleepingTag));
@@ -175,9 +254,10 @@ inline void StreamClientConnectionBuffer::resetClientOffset()
 {
     // For synchronous send protocols with replies out-of-band.
     m_clientOffset = 0;
+    m_cachedClientLimit = invalidCachedClientLimit;
 }
 
-inline std::span<uint8_t> StreamClientConnectionBuffer::alignedMutableSpan(size_t offset, size_t limit)
+inline std::span<uint8_t> StreamClientConnectionBuffer::alignedMutableSpan(size_t offset, size_t limit) LIFETIME_BOUND
 {
     ASSERT(offset < dataSize());
     ASSERT(limit < dataSize());
@@ -209,17 +289,20 @@ inline size_t StreamClientConnectionBuffer::toLimit(ClientLimit clientLimit) con
     return static_cast<size_t>(clientLimit);
 }
 
-inline void StreamClientConnectionBuffer::setSemaphores(IPC::Semaphore&& wakeUp, IPC::Semaphore&& clientWait)
+inline void StreamClientConnectionBuffer::setWakeUpSemaphore(IPC::Semaphore&& wakeUp)
 {
-    m_semaphores = { WTF::move(wakeUp), WTF::move(clientWait) };
-    m_semaphores->wakeUp.signal();
+    ASSERT(!hasWakeUpSemaphore());
+    m_wakeUp = WTF::move(wakeUp);
+    m_hasWakeUpSemaphore.store(true, std::memory_order_release);
+    // Let the server drain whatever was written before its semaphore arrived.
+    m_wakeUp->signal();
 }
 
 inline void StreamClientConnectionBuffer::wakeUpServer()
 {
-    if (!m_semaphores)
+    if (!hasWakeUpSemaphore())
         return;
-    m_semaphores->wakeUp.signal();
+    m_wakeUp->signal();
 }
 
 }

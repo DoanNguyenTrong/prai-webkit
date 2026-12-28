@@ -27,10 +27,14 @@
 #include "InlineItemsBuilder.h"
 
 #include "FontCascade.h"
+#include "FontCascadeCache.h"
 #include "FontCascadeFonts.h"
+#include "InlineFormattingContext.h"
 #include "InlineFormattingUtils.h"
 #include "FontCascadeInlines.h"
 #include "InlineSoftLineBreakItem.h"
+#include "LayoutBoxInlines.h"
+#include "LayoutIterator.h"
 #include "RenderObjectInlines.h"
 #include "StyleComputedStyle+GettersInlines.h"
 #include "StyleResolver.h"
@@ -43,8 +47,7 @@
 #include <wtf/text/TextBreakIterator.h>
 #include <wtf/unicode/CharacterNames.h>
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
 struct WhitespaceContent {
     size_t length { 0 };
@@ -86,9 +89,15 @@ static unsigned moveToNextBreakablePosition(unsigned startPosition, CachedLineBr
     return textLength - startPosition;
 }
 
-static inline bool NODELETE isTextOrLineBreak(const Box& layoutBox)
+NODELETE static inline bool isTextOrLineBreak(const Box& layoutBox)
 {
     return layoutBox.isInFlow() && (layoutBox.isInlineTextBox() || (layoutBox.isLineBreakBox() && !layoutBox.isWordBreakOpportunity()));
+}
+
+NODELETE static inline bool isTextWithStyleOfItsOwn(const Box& layoutBox)
+{
+    auto* inlineTextBox = dynamicDowncast<InlineTextBox>(layoutBox);
+    return inlineTextBox && inlineTextBox->inheritsStyleFromDisplayContentsParent();
 }
 
 struct WidthAndGlyphOverflow {
@@ -97,7 +106,7 @@ struct WidthAndGlyphOverflow {
 };
 static inline WidthAndGlyphOverflow nonWhitespaceContentWidth(const auto& inlineTextBox, auto startPosition, auto endPosition, auto mayHaveGlyphOverflow)
 {
-    CheckedRef fontCascade = inlineTextBox.style().fontCascade();
+    auto& fontCascade = inlineTextBox.style().fontCascade();
     if (!mayHaveGlyphOverflow)
         return { TextUtil::width(inlineTextBox, fontCascade, startPosition, endPosition, { }, TextUtil::UseTrailingWhitespaceMeasuringOptimization::Yes), { } };
 
@@ -106,22 +115,29 @@ static inline WidthAndGlyphOverflow nonWhitespaceContentWidth(const auto& inline
     glyphOverflow.computeBounds = true;
     auto width = TextUtil::width(inlineTextBox, fontCascade, startPosition, endPosition, { }, TextUtil::UseTrailingWhitespaceMeasuringOptimization::Yes, { }, &glyphOverflow);
 
-    auto& fontMetrics = fontCascade->metricsOfPrimaryFont();
-    glyphOverflow.top = std::max(0.f, glyphOverflow.top - fontMetrics.ascent(FontBaseline::Alphabetic));
-    glyphOverflow.bottom = std::max(0.f, glyphOverflow.bottom - fontMetrics.descent(FontBaseline::Alphabetic));
+    CheckedRef fontMetrics = fontCascade.metricsOfPrimaryFont();
+    glyphOverflow.top = std::max(0.f, glyphOverflow.top - fontMetrics->ascent(FontBaseline::Alphabetic));
+    glyphOverflow.bottom = std::max(0.f, glyphOverflow.bottom - fontMetrics->descent(FontBaseline::Alphabetic));
     return { width, std::pair<LayoutUnit, LayoutUnit> { std::clamp(glyphOverflow.top, 0_lu, 31_lu), std::clamp(glyphOverflow.bottom, 0_lu, 7_lu) } };
 }
 
-InlineItemsBuilder::InlineItemsBuilder(InlineContentCache& inlineContentCache, const ElementBox& root, const SecurityOrigin& securityOrigin)
+InlineItemsBuilder::InlineItemsBuilder(InlineContentCache& inlineContentCache, const ElementBox& root, const SecurityOrigin& securityOrigin, bool shouldNotForceLineBreakAtLineSeparator)
     : m_inlineContentCache(inlineContentCache)
     , m_root(root)
     , m_securityOrigin(securityOrigin)
+    , m_shouldNotForceLineBreakAtLineSeparator(shouldNotForceLineBreakAtLineSeparator)
 {
 }
 
 void InlineItemsBuilder::build(InlineItemPosition startPosition)
 {
-    InlineItemList inlineItemList;
+    auto& inlineItemCache = inlineContentCache().inlineItems();
+    ASSERT(!startPosition || startPosition.index < inlineItemCache.size());
+    if (startPosition.index >= inlineItemCache.size())
+        startPosition = { };
+
+    // Rebuild in the cached list, so appending to large content grows it rather than allocating a merged copy.
+    auto& inlineItemList = inlineItemCache.content();
     collectInlineItems(inlineItemList, startPosition);
 
     if (m_hasWhiteSpaceTrim)
@@ -135,23 +151,16 @@ void InlineItemsBuilder::build(InlineItemPosition startPosition)
     if (contentRequiresVisualReordering() || m_hasTextAutospace)
         computeInlineTextItemWidthsAndTextSpacing(inlineItemList);
 
-    auto adjustInlineContentCacheWithNewInlineItems = [&] {
-        ASSERT(!startPosition || startPosition.index < inlineContentCache().inlineItems().content().size());
-
-        auto contentAttributes = InlineContentCache::InlineItems::ContentAttributes { m_contentRequiresVisualReordering, m_hasTextAndLineBreakOnlyContent, m_hasTextAutospace, m_hasWhiteSpaceTrim, m_inlineBoxCount };
-        auto isPopulatedFromCache = m_textContentPopulatedFromCache && *m_textContentPopulatedFromCache ? InlineContentCache::InlineItems::IsPopulatedFromCache::Yes : InlineContentCache::InlineItems::IsPopulatedFromCache::No;
-        auto& inlineItemCache = inlineContentCache().inlineItems();
-        if (!startPosition || startPosition.index >= inlineItemCache.content().size())
-            return inlineItemCache.set(WTF::move(inlineItemList), contentAttributes, isPopulatedFromCache);
-        inlineItemCache.replace(startPosition.index, WTF::move(inlineItemList), contentAttributes, isPopulatedFromCache);
-    };
-    adjustInlineContentCacheWithNewInlineItems();
+    auto contentAttributes = InlineContentCache::InlineItems::ContentAttributes { m_contentRequiresVisualReordering, m_hasTextAndLineBreakOnlyContent, m_hasTextWithStyleOfItsOwn, m_hasTextAutospace, m_hasWhiteSpaceTrim, m_inlineBoxCount };
+    auto isPopulatedFromCache = m_textContentPopulatedFromCache && *m_textContentPopulatedFromCache ? InlineContentCache::InlineItems::IsPopulatedFromCache::Yes : InlineContentCache::InlineItems::IsPopulatedFromCache::No;
+    inlineItemCache.didRebuild(contentAttributes, isPopulatedFromCache, startPosition ? InlineContentCache::InlineItems::IsPartialRebuild::Yes : InlineContentCache::InlineItems::IsPartialRebuild::No);
 
 #if ASSERT_ENABLED
     // Check if we've got matching inline box start/end pairs and unique inline level items (non-text, non-inline box items).
     size_t inlineBoxStart = 0;
     size_t inlineBoxEnd = 0;
     auto hasTextAndLineBreakOnlyContent = true;
+    auto hasTextWithStyleOfItsOwn = false;
     auto inlineLevelItems = HashSet<const Box*> { };
     for (auto& inlineItem : inlineContentCache().inlineItems().content()) {
         if (inlineItem.isInlineBoxStart()) {
@@ -166,114 +175,208 @@ void InlineItemsBuilder::build(InlineItemPosition startPosition)
         if (hasToBeUniqueLayoutBox)
             ASSERT(inlineLevelItems.add(&inlineItem.layoutBox()).isNewEntry);
         hasTextAndLineBreakOnlyContent &= isTextOrLineBreak(inlineItem.layoutBox());
+        hasTextWithStyleOfItsOwn |= isTextWithStyleOfItsOwn(inlineItem.layoutBox());
     }
     ASSERT(inlineBoxStart == inlineBoxEnd);
     ASSERT(m_inlineBoxCount == inlineBoxStart);
     ASSERT(m_hasTextAndLineBreakOnlyContent == hasTextAndLineBreakOnlyContent);
+    // 'white-space-trim' may discard every item of a text box, which leaves the flag computed from the boxes set.
+    ASSERT(m_hasTextWithStyleOfItsOwn == hasTextWithStyleOfItsOwn || (m_hasWhiteSpaceTrim && m_hasTextWithStyleOfItsOwn));
 #endif
 }
 
-static bool isNonReplacedInlineBlock(const Box& layoutBox)
+NODELETE static bool isNonReplacedInlineBlock(const Box& layoutBox)
 {
     // inline-block (InlineFlowRoot) is the inline-level block container 'white-space-trim' applies to; it already
-    // implies isAtomicInlineBox(). A replaced box or iframe may carry InlineFlowRoot display but is not a block container.
-    return layoutBox.isInlineBlockBox() && !layoutBox.isReplacedBox() && !layoutBox.isIFrame();
+    // implies isAtomicInlineBox(). A replaced box may carry InlineFlowRoot display but is not a block container.
+    return layoutBox.isInlineBlockBox() && !layoutBox.isReplacedBox();
+}
+
+NODELETE static bool isDocumentWhiteSpace(const InlineItem& item)
+{
+    // https://drafts.csswg.org/css-text-4/#document-white-space-characters
+    // Spaces, tabs and segment breaks, preserved or not.
+    if (auto* textItem = dynamicDowncast<InlineTextItem>(item))
+        return textItem->isWhitespace();
+    auto* softLineBreakItem = dynamicDowncast<InlineSoftLineBreakItem>(item);
+    return softLineBreakItem && softLineBreakItem->isSegmentBreak();
+}
+
+NODELETE static bool isPreservedWhiteSpace(const InlineItem& documentWhiteSpaceItem)
+{
+    ASSERT(isDocumentWhiteSpace(documentWhiteSpaceItem));
+    // A preserved segment break is a soft line break item.
+    auto* textItem = dynamicDowncast<InlineTextItem>(documentWhiteSpaceItem);
+    return !textItem || InlineTextItem::shouldPreserveSpacesAndTabs(*textItem);
+}
+
+NODELETE static bool isContentful(const InlineItem& item)
+{
+    if (auto* textItem = dynamicDowncast<InlineTextItem>(item))
+        return textItem->length();
+    return item.isAtomicInlineBox() || item.isLineBreak() || item.isBlock();
+}
+
+enum class TrimDirection : bool { Forward, Backward };
+
+static void collectWhiteSpaceToDiscardAfterEdges(const InlineItemList& inlineItemList, TrimDirection direction, BitVector& itemsToDiscard)
+{
+    // Collects the white space that follows a box edge in the direction of travel:
+    //  - Walking forward: the white space after a discard-after box (an inline box end, or an inline-block)
+    //    and the white space at the start of a discard-inner inline box's content.
+    //  - Walking backward: the white space before a discard-before box (an inline box start, or an
+    //    inline-block) and the white space at the end of a discard-inner inline box's content.
+    // 'discard-inner' only reaches the element's own content: it stops at the element's far edge, even when
+    // the element contains nothing but white space.
+    //
+    // When walking forward we enter an inline box through its start and leave it through its end; walking
+    // backward it is the other way around. The value that trims past the edge we leave a box through is
+    // discard-after (forward) or discard-before (backward).
+    auto enteringEdge = direction == TrimDirection::Forward ? InlineItem::Type::InlineBoxStart : InlineItem::Type::InlineBoxEnd;
+    auto discardOutside = direction == TrimDirection::Forward ? Style::WhiteSpaceTrimValue::DiscardAfter : Style::WhiteSpaceTrimValue::DiscardBefore;
+    // Set by a discard-outside edge we just left; trims up to the next piece of content.
+    bool isTrimmingOutsideWhiteSpace = false;
+    // The number of open discard-inner inline boxes with no content so far. Content resets it, so these are
+    // always the innermost open discard-inner boxes: when it is non-zero, the next one to close is among them.
+    size_t discardInnerBoxesWithoutContent = 0;
+
+    auto itemCount = inlineItemList.size();
+    for (size_t step = 0; step < itemCount; ++step) {
+        auto index = direction == TrimDirection::Forward ? step : itemCount - 1 - step;
+        auto& item = inlineItemList[index];
+        if (isDocumentWhiteSpace(item)) {
+            auto isPreserved = isPreservedWhiteSpace(item);
+            if (discardInnerBoxesWithoutContent || (isTrimmingOutsideWhiteSpace && !isPreserved)) {
+                itemsToDiscard.quickSet(index);
+                continue;
+            }
+            // discard-before / discard-after don't reach across preserved white space.
+            isTrimmingOutsideWhiteSpace &= !isPreserved;
+            continue;
+        }
+        if (item.isInlineBoxStart() || item.isInlineBoxEnd()) {
+            // Inline box boundaries are transparent: carry the state across them.
+            auto whiteSpaceTrim = item.layoutBox().style().whiteSpaceTrim();
+            auto isDiscardInner = whiteSpaceTrim.contains(Style::WhiteSpaceTrimValue::DiscardInner);
+            if (item.type() == enteringEdge) {
+                discardInnerBoxesWithoutContent += isDiscardInner;
+                continue;
+            }
+            if (isDiscardInner && discardInnerBoxesWithoutContent)
+                --discardInnerBoxesWithoutContent;
+            isTrimmingOutsideWhiteSpace |= whiteSpaceTrim.contains(discardOutside);
+            continue;
+        }
+        if (!isContentful(item))
+            continue;
+        // Any other item is content and ends both adjacencies. An inline-block is a block container
+        // 'white-space-trim' applies to: it is content too, but it can still trim the non-preserved white
+        // space past its own edge.
+        discardInnerBoxesWithoutContent = 0;
+        isTrimmingOutsideWhiteSpace = isNonReplacedInlineBlock(item.layoutBox()) && item.layoutBox().style().whiteSpaceTrim().contains(discardOutside);
+    }
+}
+
+static bool hasSegmentBreak(const InlineItem& documentWhiteSpaceItem)
+{
+    ASSERT(isDocumentWhiteSpace(documentWhiteSpaceItem));
+    auto* textItem = dynamicDowncast<InlineTextItem>(documentWhiteSpaceItem);
+    if (!textItem) {
+        // A soft line break item is a single segment break.
+        return true;
+    }
+    return StringView { textItem->inlineTextBox().content() }.substring(textItem->start(), textItem->length()).find(newlineCharacter) != notFound;
+}
+
+static void collectWhiteSpaceToDiscardAtBlockContainerEdges(const InlineItemList& inlineItemList, BitVector& itemsToDiscard)
+{
+    // On a block container, discard-inner discards the white space at the beginning of the element up to and
+    // including the last segment break before the first non-white-space character, and the white space at the
+    // end starting with the first segment break after the last non-white-space character. The white space on
+    // the content side of those segment breaks (e.g. the indentation of the first line) stays.
+    // Whole items are discarded: a preserved segment break is an item of its own, and when the segment break
+    // is inside a non-preserved white space item, the rest of that item would be trimmed at the line's edge
+    // anyway.
+    auto discardWhiteSpaceInRange = [&](size_t from, size_t to) {
+        for (auto index = from; index < to; ++index) {
+            if (isDocumentWhiteSpace(inlineItemList[index]))
+                itemsToDiscard.quickSet(index);
+        }
+    };
+
+    auto itemCount = inlineItemList.size();
+    size_t firstContentIndex = 0;
+    std::optional<size_t> lastSegmentBreakBeforeContent;
+    for (; firstContentIndex < itemCount; ++firstContentIndex) {
+        auto& item = inlineItemList[firstContentIndex];
+        if (isDocumentWhiteSpace(item)) {
+            if (hasSegmentBreak(item))
+                lastSegmentBreakBeforeContent = firstContentIndex;
+            continue;
+        }
+        if (isContentful(item))
+            break;
+    }
+
+    if (firstContentIndex == itemCount) {
+        // Nothing but white space: the leading part runs up to the last segment break and the trailing part
+        // starts at the first one, so together they cover all of it.
+        if (lastSegmentBreakBeforeContent)
+            discardWhiteSpaceInRange(0, itemCount);
+        return;
+    }
+    if (lastSegmentBreakBeforeContent)
+        discardWhiteSpaceInRange(0, *lastSegmentBreakBeforeContent + 1);
+
+    std::optional<size_t> firstSegmentBreakAfterContent;
+    for (auto index = itemCount; index-- > firstContentIndex;) {
+        auto& item = inlineItemList[index];
+        if (isDocumentWhiteSpace(item)) {
+            if (hasSegmentBreak(item))
+                firstSegmentBreakAfterContent = index;
+            continue;
+        }
+        if (isContentful(item))
+            break;
+    }
+    if (firstSegmentBreakAfterContent)
+        discardWhiteSpaceInRange(*firstSegmentBreakAfterContent, itemCount);
 }
 
 void InlineItemsBuilder::adjustInlineItemsForWhiteSpaceTrim(InlineItemList& inlineItemList)
 {
     // https://drafts.csswg.org/css-text-4/#white-space-trim
-    // 'discard-before' / 'discard-after' remove the collapsible white space immediately before the start /
-    // after the end of an element; 'discard-inner' removes the collapsible white space at the start and end
-    // of the element's own content (i.e. immediately inside its edges). Discarding the corresponding inline
-    // items here -before line building, bidi resolution and intrinsic sizing consume them- keeps the removed
-    // white space out of every downstream computation (rendering, soft wrap opportunities and min/max-content)
-    // at once. Inline box boundaries are transparent to this adjacency, matching white space collapsing.
-    //
-    // A single forward pass (each item is visited once):
-    //  - 'discardAfterActive' is armed by a discard-after box edge (an inline box end, or an inline-block) or
-    //    a discard-inner inline box start, and discards the collapsible white space that follows it, up to the
-    //    next piece of real content.
-    //  - 'discardBeforeCandidates' holds the collapsible white space seen since the last piece of real
-    //    content; a discard-before box edge (an inline box start, or an inline-block) or a discard-inner
-    //    inline box end discards that entire preceding run.
+    // 'discard-before' / 'discard-after' remove the non-preserved white space immediately before the start /
+    // after the end of an element; 'discard-inner' removes all white space at the start and end of the
+    // element's own content (i.e. immediately inside its edges), preserved or not. Discarding the
+    // corresponding inline items here -before line building, bidi resolution and intrinsic sizing consume
+    // them- keeps the removed white space out of every downstream computation (rendering, soft wrap
+    // opportunities and min/max-content) at once. Inline box boundaries are transparent to this adjacency,
+    // matching white space collapsing. On the root block container 'discard-inner' trims by segment breaks
+    // instead.
     ASSERT(m_hasWhiteSpaceTrim);
 
-    auto isTrimmableWhitespace = [](const InlineItem& item) {
-        auto* textItem = dynamicDowncast<InlineTextItem>(item);
-        return textItem && textItem->isFullyTrimmable();
-    };
-
     BitVector itemsToDiscard(inlineItemList.size());
-    bool hasItemsToDiscard = false;
-    bool discardAfterActive = false;
-    Vector<size_t, 4> discardBeforeCandidates;
-
-    auto discardPrecedingWhitespace = [&] {
-        for (auto candidate : discardBeforeCandidates)
-            itemsToDiscard.quickSet(candidate);
-        hasItemsToDiscard |= !discardBeforeCandidates.isEmpty();
-        discardBeforeCandidates.clear();
-    };
-
-    for (size_t index = 0; index < inlineItemList.size(); ++index) {
-        auto& item = inlineItemList[index];
-        if (isTrimmableWhitespace(item)) {
-            if (discardAfterActive) {
-                itemsToDiscard.quickSet(index);
-                hasItemsToDiscard = true;
-            } else
-                discardBeforeCandidates.append(index);
-            continue;
-        }
-        if (item.isInlineBoxStart()) {
-            auto whiteSpaceTrim = item.layoutBox().style().whiteSpaceTrim();
-            if (whiteSpaceTrim.contains(Style::WhiteSpaceTrimValue::DiscardBefore))
-                discardPrecedingWhitespace();
-            if (whiteSpaceTrim.contains(Style::WhiteSpaceTrimValue::DiscardInner))
-                discardAfterActive = true;
-            // Inline box boundaries are transparent: carry both states across them.
-            continue;
-        }
-        if (item.isInlineBoxEnd()) {
-            auto whiteSpaceTrim = item.layoutBox().style().whiteSpaceTrim();
-            if (whiteSpaceTrim.contains(Style::WhiteSpaceTrimValue::DiscardAfter))
-                discardAfterActive = true;
-            if (whiteSpaceTrim.contains(Style::WhiteSpaceTrimValue::DiscardInner))
-                discardPrecedingWhitespace();
-            continue;
-        }
-        if (item.isFloat() || item.isOutOfFlow()) {
-            // Floats and out-of-flow boxes are not in-flow content; like white space collapsing they are
-            // transparent to this adjacency and neither start nor terminate a discardable white space run.
-            continue;
-        }
-        if (isNonReplacedInlineBlock(item.layoutBox())) {
-            // An inline-block is a block container 'white-space-trim' applies to. Unlike an inline box
-            // boundary it is real content, so it terminates the preceding white space run rather than being
-            // transparent to it, but it can still trim the collapsible white space at both its own edges.
-            auto whiteSpaceTrim = item.layoutBox().style().whiteSpaceTrim();
-            if (whiteSpaceTrim.contains(Style::WhiteSpaceTrimValue::DiscardBefore)) {
-                for (auto candidate : discardBeforeCandidates)
-                    itemsToDiscard.quickSet(candidate);
-                hasItemsToDiscard |= !discardBeforeCandidates.isEmpty();
-            }
-            discardBeforeCandidates.clear();
-            discardAfterActive = whiteSpaceTrim.contains(Style::WhiteSpaceTrimValue::DiscardAfter);
-            continue;
-        }
-        // Any other item is real content and ends both adjacencies.
-        discardAfterActive = false;
-        discardBeforeCandidates.clear();
-    }
-    if (!hasItemsToDiscard)
+    // FIXME: A block container with block-level children keeps its inline content in anonymous block containers,
+    // which don't have the property ('white-space-trim' is not inherited), so nothing is trimmed there.
+    if (root().style().whiteSpaceTrim().contains(Style::WhiteSpaceTrimValue::DiscardInner))
+        collectWhiteSpaceToDiscardAtBlockContainerEdges(inlineItemList, itemsToDiscard);
+    collectWhiteSpaceToDiscardAfterEdges(inlineItemList, TrimDirection::Forward, itemsToDiscard);
+    collectWhiteSpaceToDiscardAfterEdges(inlineItemList, TrimDirection::Backward, itemsToDiscard);
+    if (itemsToDiscard.isEmpty())
         return;
 
-    InlineItemList remainingItems;
-    remainingItems.reserveInitialCapacity(inlineItemList.size());
+    InlineItemList remainingItems(ReserveCapacityTag { }, inlineItemList.size());
     for (size_t index = 0; index < inlineItemList.size(); ++index) {
         if (!itemsToDiscard.quickGet(index))
             remainingItems.append(WTF::move(inlineItemList[index]));
+    }
+    if (remainingItems.isEmpty()) {
+        // A block container with nothing but white space in it. Leave an empty text item behind: the formatting
+        // context treats that as empty content, while an empty list means the list has not been built yet.
+        // Unlike InlineTextItem::createEmptyItem, the text box is not empty here.
+        CheckedRef inlineTextBox = downcast<InlineTextBox>(inlineItemList.first().layoutBox());
+        remainingItems.append(InlineTextItem { inlineTextBox.get(), 0, 0, UBIDI_DEFAULT_LTR, false, false, { }, InlineTextItem::TextItemType::Undefined });
     }
     inlineItemList = WTF::move(remainingItems);
 }
@@ -312,7 +415,7 @@ void InlineItemsBuilder::computeInlineBoxBoundaryTextSpacings(const InlineItemLi
         auto start = inlineTextItem->start();
         auto length = inlineTextItem->length();
         CheckedRef inlineTextBox = inlineTextItem->inlineTextBox();
-        auto content = inlineTextBox->content().substring(start, length);
+        auto content = StringView { inlineTextBox->content() }.substring(start, length);
         if (!processInlineBoxBoundary || !lastCharacterFromPreviousRun) {
             lastCharacterFromPreviousRun = TextUtil::lastBaseCharacterFromText(content);
             lastCharacterDepth = currentCharacterDepth;
@@ -336,18 +439,18 @@ void InlineItemsBuilder::computeInlineBoxBoundaryTextSpacings(const InlineItemLi
         inlineContentCache().setInlineBoxBoundaryTextSpacings(WTF::move(spacings));
 }
 
-static bool NODELETE requiresVisualReordering(const Box& layoutBox)
+NODELETE static bool requiresVisualReordering(const Box& layoutBox)
 {
     if (auto* inlineTextBox = dynamicDowncast<InlineTextBox>(layoutBox))
         return inlineTextBox->hasStrongDirectionalityContent();
-    if (layoutBox.isInlineBox() && layoutBox.isInFlow()) {
+    if ((layoutBox.isInlineBox() || layoutBox.isLineBreakBox()) && layoutBox.isInFlow()) {
         auto& style = layoutBox.style();
         return style.writingMode().isBidiRTL() || (style.rtlOrdering() == Order::Logical && style.unicodeBidi() != UnicodeBidi::Normal);
     }
     return false;
 }
 
-static inline bool NODELETE isInlineBoxWithInlineContent(const Box& layoutBox)
+NODELETE static inline bool isInlineBoxWithInlineContent(const Box& layoutBox)
 {
     return layoutBox.isInlineBox() && !layoutBox.isLineBreakBox() && !layoutBox.isOutOfFlowPositioned();
 }
@@ -360,10 +463,15 @@ InlineItemsBuilder::LayoutQueue InlineItemsBuilder::traverseUntilDamaged(const B
         queue.append(layoutBox);
         m_contentRequiresVisualReordering = m_contentRequiresVisualReordering || requiresVisualReordering(layoutBox);
         m_hasTextAndLineBreakOnlyContent &= (isInlineBoxWithInlineContent(layoutBox) || isTextOrLineBreak(layoutBox));
-        return &layoutBox == &firstDamagedLayoutBox;
+        m_hasTextWithStyleOfItsOwn |= isTextWithStyleOfItsOwn(layoutBox);
+        if (&layoutBox == &firstDamagedLayoutBox)
+            return true;
+        if (CheckedPtr inlineTextBox = dynamicDowncast<InlineTextBox>(layoutBox))
+            m_textLengthBeforeDamagedBox += inlineTextBox->content().length();
+        return false;
     };
 
-    if (appendAndCheckForDamage(*root().firstChild()))
+    if (appendAndCheckForDamage(*protect(root().firstChild())))
         return queue;
 
     while (!queue.isEmpty()) {
@@ -389,16 +497,30 @@ InlineItemsBuilder::LayoutQueue InlineItemsBuilder::traverseUntilDamaged(const B
     }
     // How did we miss the damaged box?
     ASSERT_NOT_REACHED();
-    queue.append(*root().firstChild());
+    queue.append(*protect(root().firstChild()));
     return queue;
+}
+
+// Text length of the given box and all content after it in this inline formatting context.
+static size_t textLengthFromBoxToEnd(const Box& firstBox, const ElementBox& root)
+{
+    size_t textLength = 0;
+    for (CheckedPtr<const Box> box = &firstBox; box;) {
+        if (CheckedPtr inlineTextBox = dynamicDowncast<InlineTextBox>(*box))
+            textLength += inlineTextBox->content().length();
+        box = isInlineBoxWithInlineContent(*box) ? LayoutBoxTraversal::next(*box, root) : LayoutBoxTraversal::nextSkippingChildren(*box, root);
+    }
+    return textLength;
 }
 
 InlineItemsBuilder::LayoutQueue InlineItemsBuilder::initializeLayoutQueue(InlineItemPosition startPosition)
 {
     CheckedRef root = this->root();
     if (!root->firstChild()) {
-        // There should always be at least one inflow child in this inline formatting context.
-        ASSERT_NOT_REACHED();
+        // A list item's outside marker is not in the box tree and takes no part in the line, so a list item with
+        // nothing else in it has no inflow child at all while still needing the line the marker sits on
+        // (see InlineFormattingContext::layout). Nothing else establishes a childless inline formatting context.
+        ASSERT(root->isListItem());
         return { };
     }
 
@@ -427,26 +549,37 @@ void InlineItemsBuilder::collectInlineItems(InlineItemList& inlineItemList, Inli
 {
     // Traverse the tree and create inline items out of inline boxes and leaf nodes. This essentially turns the tree inline structure into a flat one.
     // <span>text<span></span><img></span> -> [InlineBoxStart][InlineLevelBox][InlineBoxStart][InlineBoxEnd][InlineLevelBox][InlineBoxEnd]
+    // The list holds the cached items: the ones before the damaged item stay, and the rest are rebuilt after them.
     auto layoutQueue = initializeLayoutQueue(startPosition);
-    auto& inlineItemCache = this->inlineContentCache().inlineItems();
+
+    // Rebuilding resumes inside the damaged item's text, so read where before dropping it.
+    CheckedPtr<const Box> damagedLayoutBox;
+    std::optional<size_t> damagedContentOffset;
+    if (startPosition) {
+        auto& damagedInlineItem = inlineItemList[startPosition.index];
+        damagedLayoutBox = &damagedInlineItem.layoutBox();
+        if (auto* inlineTextItem = dynamicDowncast<InlineTextItem>(damagedInlineItem))
+            damagedContentOffset = inlineTextItem->start();
+        else if (auto* inlineSoftLineBreakItem = dynamicDowncast<InlineSoftLineBreakItem>(damagedInlineItem))
+            damagedContentOffset = inlineSoftLineBreakItem->position();
+    }
+    inlineItemList.shrink(startPosition.index);
+
+    if (damagedLayoutBox) {
+        // Expect the rebuilt content to have as many items per character as the cached items before it.
+        auto textLengthBeforeDamage = m_textLengthBeforeDamagedBox + damagedContentOffset.value_or(0);
+        if (textLengthBeforeDamage && !inlineItemList.isEmpty()) {
+            auto itemsPerCharacter = std::min(1.0, static_cast<double>(inlineItemList.size()) / textLengthBeforeDamage);
+            auto remainingTextLength = textLengthFromBoxToEnd(*damagedLayoutBox, root()) - damagedContentOffset.value_or(0);
+            InlineFormattingUtils::reserveCapacityForEstimatedSize(inlineItemList, inlineItemList.size() + static_cast<size_t>(remainingTextLength * itemsPerCharacter * InlineFormattingUtils::estimatedSizeMargin));
+        }
+    }
 
     auto partialContentOffset = [&](auto& inlineTextBox) -> std::optional<size_t> {
-        if (!startPosition)
+        if (&inlineTextBox != damagedLayoutBox.get())
             return { };
-        auto& currentInlineItems = inlineItemCache.content();
-        if (startPosition.index >= currentInlineItems.size()) {
-            ASSERT_NOT_REACHED();
-            return { };
-        }
-        auto& damagedInlineItem = currentInlineItems[startPosition.index];
-        if (&inlineTextBox != &damagedInlineItem.layoutBox())
-            return { };
-        if (auto* inlineTextItem = dynamicDowncast<InlineTextItem>(damagedInlineItem))
-            return inlineTextItem->start();
-        if (auto* inlineSoftLineBreakItem = dynamicDowncast<InlineSoftLineBreakItem>(damagedInlineItem))
-            return inlineSoftLineBreakItem->position();
-        ASSERT_NOT_REACHED();
-        return { };
+        ASSERT(damagedContentOffset);
+        return damagedContentOffset;
     };
 
     while (!layoutQueue.isEmpty()) {
@@ -459,15 +592,16 @@ void InlineItemsBuilder::collectInlineItems(InlineItemList& inlineItemList, Inli
             CheckedRef inlineBox = downcast<ElementBox>(layoutBox);
             if (!inlineBox->hasChild())
                 break;
-            layoutQueue.append(*inlineBox->firstChild());
+            layoutQueue.append(*protect(inlineBox->firstChild()));
         }
 
         while (!layoutQueue.isEmpty()) {
             auto layoutBox = layoutQueue.takeLast();
             m_hasTextAndLineBreakOnlyContent &= (isInlineBoxWithInlineContent(layoutBox) || isTextOrLineBreak(layoutBox));
+            m_hasTextWithStyleOfItsOwn |= isTextWithStyleOfItsOwn(layoutBox);
             if (layoutBox->isOutOfFlowPositioned())
                 inlineItemList.append({ layoutBox, InlineItem::Type::OutOfFlow });
-            else if (CheckedPtr inlineTextBox = dynamicDowncast<InlineTextBox>(layoutBox.get()))
+            else if (CheckedPtr inlineTextBox = dynamicDowncast<InlineTextBox>(layoutBox))
                 handleTextContent(*inlineTextBox, inlineItemList, partialContentOffset(*inlineTextBox));
             else if (layoutBox->isAtomicInlineBox() || layoutBox->isLineBreakBox())
                 handleInlineLevelBox(layoutBox, inlineItemList);
@@ -681,7 +815,7 @@ static inline void buildBidiParagraph(const Style::ComputedStyle& rootStyle, con
         if (isBidiParagraphSeparator())
             handleBidiParagraphStart(paragraphContentBuilder, inlineItemOffsetList, bidiContextStack);
         else if (inlineItem.isText() || inlineItem.isSoftLineBreak()) {
-            CheckedPtr inlineTextBox = dynamicDowncast<InlineTextBox>(layoutBox.get());
+            CheckedPtr inlineTextBox = dynamicDowncast<InlineTextBox>(layoutBox);
             auto mayAppendTextContentAsOneEntry = inlineTextBox && !TextUtil::shouldPreserveNewline(*inlineTextBox);
             if (mayAppendTextContentAsOneEntry) {
                 // Append the entire InlineTextBox content and keep track of individual inline item positions as we process them.
@@ -744,12 +878,13 @@ static inline void buildBidiParagraph(const Style::ComputedStyle& rootStyle, con
 
 void InlineItemsBuilder::breakAndComputeBidiLevels(InlineItemList& inlineItemList)
 {
-    ASSERT(!inlineItemList.isEmpty());
+    // A list item with nothing but its outside marker has no inline items at all, the marker not being in the box
+    // tree, and still needs the line the marker sits on (see InlineFormattingContext::layout).
+    ASSERT(!inlineItemList.isEmpty() || root().isListItem());
 
     StringBuilder paragraphContentBuilder;
-    InlineItemOffsetList inlineItemOffsets;
-    inlineItemOffsets.reserveInitialCapacity(inlineItemList.size());
-    buildBidiParagraph(root().style(), inlineItemList, paragraphContentBuilder, inlineItemOffsets);
+    InlineItemOffsetList inlineItemOffsets(ReserveCapacityTag { }, inlineItemList.size());
+    buildBidiParagraph(protect(root().style()), inlineItemList, paragraphContentBuilder, inlineItemOffsets);
     if (paragraphContentBuilder.isEmpty()) {
         // Style may trigger visual reordering even on a completely empty content.
         // e.g. <div><span style="direction:rtl"></span></div>
@@ -800,8 +935,9 @@ void InlineItemsBuilder::breakAndComputeBidiLevels(InlineItemList& inlineItemLis
         ubidi_getLogicalRun(ubidi, currentPosition, &endPosition, &bidiLevel);
 
         auto setBidiLevelOnRange = [&](size_t bidiEnd, auto bidiLevelForRange) {
-            // We should always have inline item(s) associated with a bidi range.
-            ASSERT(inlineItemIndex < inlineItemOffsets.size());
+            // We should always have inline item(s) associated with a bidi range, unless 'white-space-trim' discarded
+            // them (the paragraph has the entire content of the text box).
+            ASSERT(inlineItemIndex < inlineItemOffsets.size() || m_hasWhiteSpaceTrim);
             // Start of the range is always where we left off (bidi ranges do not have gaps).
             for (; inlineItemIndex < inlineItemOffsets.size(); ++inlineItemIndex) {
                 auto offset = inlineItemOffsets[inlineItemIndex];
@@ -841,8 +977,7 @@ void InlineItemsBuilder::breakAndComputeBidiLevels(InlineItemList& inlineItemLis
         // Let's not confuse ubidi with non-content entries.
         // Opaque runs are excluded from the visual list (ie. only empty inline boxes should be kept around as bidi content -to figure out their visual order).
         enum class InlineBoxHasContent : bool { No, Yes };
-        Vector<InlineBoxHasContent> inlineBoxContentFlagStack;
-        inlineBoxContentFlagStack.reserveInitialCapacity(inlineItemList.size());
+        Vector<InlineBoxHasContent> inlineBoxContentFlagStack(ReserveCapacityTag { }, inlineItemList.size());
         for (auto index = inlineItemList.size(); index--;) {
             auto& inlineItem = inlineItemList[index];
             CheckedRef style = inlineItem.style();
@@ -882,16 +1017,34 @@ void InlineItemsBuilder::breakAndComputeBidiLevels(InlineItemList& inlineItemLis
     setBidiLevelForOpaqueInlineItems();
 }
 
-static inline bool canCacheWidthOnInlineTextItem(const InlineTextBox& inlineTextBox, bool isWhitespace)
+static inline bool widthDependsOnPlacement(const InlineTextBox& inlineTextBox, bool isWhitespace)
 {
-    // Do not cache when:
+    // The width depends on placement when:
     // 1. first-line style's unique font properties may produce non-matching width values.
     // 2. position dependent content is present (preserved tab character atm).
-    if (&inlineTextBox.style() != &inlineTextBox.firstLineStyle() && !inlineTextBox.style().fontCascadeEqual(inlineTextBox.firstLineStyle()))
-        return false;
-    if (!isWhitespace || !TextUtil::shouldPreserveSpacesAndTabs(inlineTextBox))
+    if (&inlineTextBox.style() != &inlineTextBox.firstLineStyle() && !protect(inlineTextBox.style())->fontCascadeEqual(protect(inlineTextBox.firstLineStyle())))
         return true;
-    return !inlineTextBox.hasPositionDependentContentWidth();
+    if (!isWhitespace || !TextUtil::shouldPreserveSpacesAndTabs(inlineTextBox))
+        return false;
+    return inlineTextBox.textAnalysis().mayHavePositionDependentWidth();
+}
+
+static bool textBoxMayHaveGlyphOverflow(const InlineTextBox& inlineTextBox)
+{
+    auto& fontCascade = inlineTextBox.style().fontCascade();
+    return inlineTextBox.textAnalysis().mayHaveGlyphOverflow() || fontCascade.primaryFont().origin() == FontOrigin::Remote;
+}
+
+static bool canUseTextBreakingPositionCacheForWidths(const InlineTextBox& inlineTextBox, bool contentMayAdjustWidths, bool mayHaveGlyphOverflow)
+{
+    if (contentMayAdjustWidths || mayHaveGlyphOverflow || widthDependsOnPlacement(inlineTextBox, false))
+        return false;
+    return inlineTextBox.style().fontCascade().widthsDependOnlyOnTextAndFonts(inlineTextBox.textAnalysis());
+}
+
+static FontCascadeCacheKey fontCascadeIdentifier(const FontCascade& fontCascade)
+{
+    return makeFontCascadeCacheKey(fontCascade.fontDescription(), fontCascade.platformFontDescription(), protect(fontCascade.fontSelector()));
 }
 
 static void handleTextSpacing(TextSpacing::SpacingState& spacingState, TrimmableTextSpacings& trimmableTextSpacings, const InlineTextItem& inlineTextItem, size_t inlineItemIndex)
@@ -927,7 +1080,7 @@ void InlineItemsBuilder::computeInlineTextItemWidthsAndTextSpacing(InlineItemLis
         auto& inlineItem = inlineItemList[inlineItemIndex];
 
         if (auto* inlineTextItem = dynamicDowncast<InlineTextItem>(inlineItem)) {
-            auto needsMeasuring = inlineTextItem->length() && !inlineTextItem->isZeroWidthSpaceSeparator() && canCacheWidthOnInlineTextItem(inlineTextItem->inlineTextBox(), inlineTextItem->isWhitespace());
+            auto needsMeasuring = inlineTextItem->length() && !inlineTextItem->isZeroWidthSpaceSeparator() && !widthDependsOnPlacement(protect(inlineTextItem->inlineTextBox()), inlineTextItem->isWhitespace());
             if (needsMeasuring) {
                 auto start = inlineTextItem->start();
                 if (inlineItemIndex) {
@@ -936,11 +1089,11 @@ void InlineItemsBuilder::computeInlineTextItemWidthsAndTextSpacing(InlineItemLis
                     if (auto inlineBoxBoundaryTextSpacing = inlineBoxBoundaryTextSpacings.find(potentialInlineBoxStartIndex); inlineBoxBoundaryTextSpacing != inlineBoxBoundaryTextSpacings.end())
                         extraInlineTextSpacing = inlineBoxBoundaryTextSpacing->value;
                 }
-                CheckedRef fontCascade = inlineTextItem->style().fontCascade();
+                auto& fontCascade = inlineTextItem->style().fontCascade();
                 auto width = InlineLayoutUnit { };
                 auto mayHaveGlyphOverflow = [&] {
                     if (currentInlineTextBox != &inlineTextItem->inlineTextBox()) {
-                        currentInlineTextBoxMayHaveGlyphOverflow = !inlineTextItem->inlineTextBox().canUseSimpleFontCodePath() || fontCascade->primaryFont().origin() == FontOrigin::Remote;
+                        currentInlineTextBoxMayHaveGlyphOverflow = textBoxMayHaveGlyphOverflow(protect(inlineTextItem->inlineTextBox()));
                         currentInlineTextBox = &inlineTextItem->inlineTextBox();
                     }
                     return currentInlineTextBoxMayHaveGlyphOverflow;
@@ -949,10 +1102,10 @@ void InlineItemsBuilder::computeInlineTextItemWidthsAndTextSpacing(InlineItemLis
                     // We don't need glyph overflow until after display boxes are created, but walking the content again is a major performance hit. See InlineDisplayContentBuilder::appendTextDisplayBox's addGlyphOverflow.
                     GlyphOverflow glyphOverflow;
                     glyphOverflow.computeBounds = true;
-                    width = TextUtil::width(*inlineTextItem, fontCascade.get(), start, start + inlineTextItem->length(), { }, TextUtil::UseTrailingWhitespaceMeasuringOptimization::Yes, spacingState, &glyphOverflow);
+                    width = TextUtil::width(*inlineTextItem, fontCascade, start, start + inlineTextItem->length(), { }, TextUtil::UseTrailingWhitespaceMeasuringOptimization::Yes, spacingState, &glyphOverflow);
                     inlineTextItem->setGlyphOverflow(std::clamp(glyphOverflow.top, 0_lu, 31_lu), std::clamp(glyphOverflow.bottom, 0_lu, 7_lu));
                 } else
-                    width = TextUtil::width(*inlineTextItem, fontCascade.get(), start, start + inlineTextItem->length(), { }, TextUtil::UseTrailingWhitespaceMeasuringOptimization::Yes, spacingState);
+                    width = TextUtil::width(*inlineTextItem, fontCascade, start, start + inlineTextItem->length(), { }, TextUtil::UseTrailingWhitespaceMeasuringOptimization::Yes, spacingState);
                 inlineTextItem->setWidth(width + extraInlineTextSpacing);
                 handleTextSpacing(spacingState, trimmableTextSpacings, *inlineTextItem, inlineItemIndex);
             }
@@ -966,9 +1119,11 @@ void InlineItemsBuilder::computeInlineTextItemWidthsAndTextSpacing(InlineItemLis
 bool InlineItemsBuilder::buildInlineItemListForTextFromBreakingPositionsCache(const InlineTextBox& inlineTextBox, InlineItemList& inlineItemList)
 {
     auto& text = inlineTextBox.content();
-    auto* breakingPositions = TextBreakingPositionCache::singleton().get({ text, { inlineTextBox.style() }, m_securityOrigin.data() });
-    if (!breakingPositions)
+    TextBreakingPositionCache::Key cacheKey { text, { inlineTextBox.style() }, m_securityOrigin->data() };
+    auto* cacheEntry = TextBreakingPositionCache::singleton().get(cacheKey);
+    if (!cacheEntry)
         return false;
+    auto& breakingPositions = cacheEntry->breakingPositions;
 
     auto shouldPreserveNewline = TextUtil::shouldPreserveNewline(inlineTextBox);
     auto shouldPreserveSpacesAndTabs = TextUtil::shouldPreserveSpacesAndTabs(inlineTextBox);
@@ -978,14 +1133,36 @@ bool InlineItemsBuilder::buildInlineItemListForTextFromBreakingPositionsCache(co
     auto contentLength = text.length();
     ASSERT(contentLength);
 
-    CheckedRef fontCascade = style->fontCascade();
+    auto& fontCascade = style->fontCascade();
     auto [ deferNonWhitespaceMeasurement, deferWhitespaceMeasurement ] = shouldDeferTextMeasurement(inlineTextBox);
-    auto singleSpaceWidth = !deferWhitespaceMeasurement ? std::optional(std::max(0.f, TextUtil::singleSpaceWidth(fontCascade.get(), inlineTextBox.canUseSimplifiedContentMeasuring()))) : std::nullopt;
-    auto mayHaveGlyphOverflow = !inlineTextBox.canUseSimpleFontCodePath() || fontCascade->primaryFont().origin() == FontOrigin::Remote;
+    auto singleSpaceWidth = !deferWhitespaceMeasurement ? std::optional(std::max(0.0f, TextUtil::singleSpaceWidth(fontCascade, inlineTextBox.textAnalysis()))) : std::nullopt;
+    auto mayHaveGlyphOverflow = textBoxMayHaveGlyphOverflow(inlineTextBox);
 
-    inlineItemList.reserveCapacity(inlineItemList.size() + breakingPositions->size());
-    size_t previousPosition = 0;
-    for (auto endPosition : *breakingPositions) {
+    auto canUseWidthCache = canUseTextBreakingPositionCacheForWidths(inlineTextBox, contentRequiresVisualReordering() || m_hasTextAutospace, mayHaveGlyphOverflow);
+    std::optional<FontCascadeCacheKey> widthCacheFontCascadeIdentifier;
+    const TextBreakingPositionCache::WidthList* cachedWidths = nullptr;
+    TextBreakingPositionCache::WidthList measuredWidths;
+    if (canUseWidthCache) {
+        widthCacheFontCascadeIdentifier = fontCascadeIdentifier(fontCascade);
+        cachedWidths = TextBreakingPositionCache::singleton().widths(*cacheEntry, *widthCacheFontCascadeIdentifier);
+    }
+    size_t nonWhitespaceIndex = 0;
+
+    auto nonWhitespaceItemWidth = [&](unsigned startPosition, unsigned endPosition) -> WidthAndGlyphOverflow {
+        if (cachedWidths && nonWhitespaceIndex < cachedWidths->size()) {
+            auto cachedWidth = (*cachedWidths)[nonWhitespaceIndex];
+            ASSERT(cachedWidth == nonWhitespaceContentWidth(inlineTextBox, startPosition, endPosition, mayHaveGlyphOverflow).width);
+            ASSERT(!mayHaveGlyphOverflow);
+            return { cachedWidth, { } };
+        }
+        auto measured = nonWhitespaceContentWidth(inlineTextBox, startPosition, endPosition, mayHaveGlyphOverflow);
+        if (canUseWidthCache && !cachedWidths)
+            measuredWidths.append(measured.width);
+        return measured;
+    };
+
+    unsigned previousPosition = 0;
+    for (auto endPosition : breakingPositions) {
         auto startPosition = std::exchange(previousPosition, endPosition);
         if (endPosition > contentLength || startPosition >= endPosition) {
             ASSERT_NOT_REACHED();
@@ -997,7 +1174,7 @@ bool InlineItemsBuilder::buildInlineItemListForTextFromBreakingPositionsCache(co
         }
 
         auto character = text[startPosition];
-        if (character == lineSeparator || character == paragraphSeparator || (character == newlineCharacter && shouldPreserveNewline)) {
+        if (isForcedLineBreak(character, shouldPreserveNewline)) {
             inlineItemList.append(InlineSoftLineBreakItem::createSoftLineBreakItem(inlineTextBox, startPosition));
             continue;
         }
@@ -1019,14 +1196,33 @@ bool InlineItemsBuilder::buildInlineItemListForTextFromBreakingPositionsCache(co
         ASSERT(endPosition);
         auto hasTrailingSoftHyphen = text[endPosition - 1] == softHyphen;
         auto length = endPosition - startPosition;
-        if (deferNonWhitespaceMeasurement || !length)
+        if (deferNonWhitespaceMeasurement || !length) {
             inlineItemList.append(InlineTextItem::createNonWhitespaceItem(inlineTextBox, startPosition, length, UBIDI_DEFAULT_LTR, hasTrailingSoftHyphen));
-        else {
-            auto widthAndGlyphOverflow = nonWhitespaceContentWidth(inlineTextBox, startPosition, endPosition, mayHaveGlyphOverflow);
-            inlineItemList.append(InlineTextItem::createNonWhitespaceItem(inlineTextBox, startPosition, length, UBIDI_DEFAULT_LTR, hasTrailingSoftHyphen, widthAndGlyphOverflow.width, widthAndGlyphOverflow.topBottomOverflow));
+            continue;
         }
+        auto [width, topBottomOverflow] = nonWhitespaceItemWidth(startPosition, endPosition);
+        inlineItemList.append(InlineTextItem::createNonWhitespaceItem(inlineTextBox, startPosition, length, UBIDI_DEFAULT_LTR, hasTrailingSoftHyphen, width, topBottomOverflow));
+        ++nonWhitespaceIndex;
     }
+
+    if (canUseWidthCache && !cachedWidths && !measuredWidths.isEmpty())
+        TextBreakingPositionCache::singleton().addWidths(cacheKey, *widthCacheFontCascadeIdentifier, WTF::move(measuredWidths));
+
     return true;
+}
+
+bool InlineItemsBuilder::isForcedLineBreak(char16_t character, bool shouldPreserveNewline) const
+{
+    switch (character) {
+    case lineSeparator:
+        return !m_shouldNotForceLineBreakAtLineSeparator;
+    case paragraphSeparator:
+        return true;
+    case newlineCharacter:
+        return shouldPreserveNewline;
+    default:
+        return false;
+    }
 }
 
 void InlineItemsBuilder::handleTextContent(const InlineTextBox& inlineTextBox, InlineItemList& inlineItemList, std::optional<size_t> partialContentOffset)
@@ -1049,13 +1245,13 @@ void InlineItemsBuilder::handleTextContent(const InlineTextBox& inlineTextBox, I
 
     m_textContentPopulatedFromCache = false;
     CheckedRef style = inlineTextBox.style();
-    CheckedRef fontCascade = style->fontCascade();
+    auto& fontCascade = style->fontCascade();
     auto [ deferNonWhitespaceMeasurement, deferWhitespaceMeasurement ] = shouldDeferTextMeasurement(inlineTextBox);
-    auto mayHaveGlyphOverflow = !inlineTextBox.canUseSimpleFontCodePath() || fontCascade->primaryFont().origin() == FontOrigin::Remote;
-    auto singleSpaceWidth = !deferWhitespaceMeasurement ? std::optional(std::max(0.f, TextUtil::singleSpaceWidth(fontCascade.get(), inlineTextBox.canUseSimplifiedContentMeasuring()))) : std::nullopt;
+    auto mayHaveGlyphOverflow = textBoxMayHaveGlyphOverflow(inlineTextBox);
+    auto singleSpaceWidth = !deferWhitespaceMeasurement ? std::optional(std::max(0.0f, TextUtil::singleSpaceWidth(fontCascade, inlineTextBox.textAnalysis()))) : std::nullopt;
     auto shouldPreserveSpacesAndTabs = TextUtil::shouldPreserveSpacesAndTabs(inlineTextBox);
     auto shouldPreserveNewline = TextUtil::shouldPreserveNewline(inlineTextBox);
-    auto lineBreakIteratorFactory = CachedLineBreakIteratorFactory { text, Style::toPlatform(style->computedLocale()), TextUtil::lineBreakIteratorMode(style->lineBreak()), TextUtil::contentAnalysis(style->wordBreak()) };
+    auto lineBreakIteratorFactory = CachedLineBreakIteratorFactory { text, Style::toPlatform(style->usedLocale()).impl(), TextUtil::lineBreakIteratorMode(style->lineBreak()), TextUtil::contentAnalysis(style->wordBreak()) };
     auto currentPosition = partialContentOffset.value_or(0lu);
     ASSERT(currentPosition <= contentLength);
 
@@ -1063,13 +1259,13 @@ void InlineItemsBuilder::handleTextContent(const InlineTextBox& inlineTextBox, I
         // U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are always forced line breaks (UAX#14 class BK, CSS Text §5.1).
         // U+000A is a forced line break only when white-space preserves newlines.
         auto character = text[currentPosition];
-        if (character != lineSeparator && character != paragraphSeparator && (character != newlineCharacter || !shouldPreserveNewline))
+        if (!isForcedLineBreak(character, shouldPreserveNewline))
             return false;
         inlineItemList.append(InlineSoftLineBreakItem::createSoftLineBreakItem(inlineTextBox, currentPosition++));
         return true;
     };
     auto handleWhitespace = [&] {
-        auto stopAtWordSeparatorBoundary = shouldPreserveSpacesAndTabs && fontCascade->wordSpacing();
+        auto stopAtWordSeparatorBoundary = shouldPreserveSpacesAndTabs && fontCascade.wordSpacing();
         auto whitespaceContent = text.is8Bit()
             ? moveToNextNonWhitespacePosition(text.span8(), currentPosition, shouldPreserveNewline, shouldPreserveSpacesAndTabs, stopAtWordSeparatorBoundary)
             : moveToNextNonWhitespacePosition(text.span16(), currentPosition, shouldPreserveNewline, shouldPreserveSpacesAndTabs, stopAtWordSeparatorBoundary);
@@ -1176,6 +1372,9 @@ void InlineItemsBuilder::handleInlineBoxEnd(const Box& inlineBox, InlineItemList
 
 void InlineItemsBuilder::handleInlineLevelBox(const Box& layoutBox, InlineItemList& inlineItemList)
 {
+    if (layoutBox.isLineBreakBox())
+        return inlineItemList.append({ layoutBox, layoutBox.isWordBreakOpportunity() ? InlineItem::Type::WordBreakOpportunity : InlineItem::Type::HardLineBreak });
+
     if (layoutBox.isRubyAnnotationBox())
         return inlineItemList.append({ layoutBox, InlineItem::Type::OutOfFlow });
 
@@ -1187,13 +1386,28 @@ void InlineItemsBuilder::handleInlineLevelBox(const Box& layoutBox, InlineItemLi
         return inlineItemList.append({ layoutBox, InlineItem::Type::AtomicInlineBox });
     }
 
-    if (layoutBox.isLineBreakBox())
-        return inlineItemList.append({ layoutBox, layoutBox.isWordBreakOpportunity() ? InlineItem::Type::WordBreakOpportunity : InlineItem::Type::HardLineBreak });
-
     ASSERT_NOT_REACHED();
 }
 
-void InlineItemsBuilder::populateBreakingPositionCache(const InlineItemList& inlineItemList, const Document& document)
+static TextBreakingPositionCache::WidthList collectWidthsFromBuiltItems(const InlineTextBox& inlineTextBox, std::span<const InlineItem> span, bool contentMayAdjustWidths)
+{
+    if (!canUseTextBreakingPositionCacheForWidths(inlineTextBox, contentMayAdjustWidths, textBoxMayHaveGlyphOverflow(inlineTextBox)))
+        return { };
+
+    TextBreakingPositionCache::WidthList widths;
+    for (auto& inlineItem : span) {
+        auto* textItem = dynamicDowncast<InlineTextItem>(inlineItem);
+        if (!textItem || textItem->isWhitespace())
+            continue;
+        auto width = textItem->width();
+        if (!width)
+            return { };
+        widths.append(*width);
+    }
+    return widths;
+}
+
+void InlineItemsBuilder::populateBreakingPositionCache(const InlineItemList& inlineItemList, const Document& document, bool contentMayAdjustWidths)
 {
     if (inlineItemList.size() < TextBreakingPositionCache::minimumRequiredContentBreaks)
         return;
@@ -1240,8 +1454,7 @@ void InlineItemsBuilder::populateBreakingPositionCache(const InlineItemList& inl
             continue;
         }
 
-        TextBreakingPositionCache::List breakingPositionList;
-        breakingPositionList.reserveInitialCapacity(span.size());
+        TextBreakingPositionCache::List breakingPositionList(ReserveCapacityTag { }, span.size());
         for (auto& inlineItem : span) {
             if (auto* inlineTextItem = dynamicDowncast<InlineTextItem>(inlineItem))
                 breakingPositionList.append(inlineTextItem->end());
@@ -1255,8 +1468,15 @@ void InlineItemsBuilder::populateBreakingPositionCache(const InlineItemList& inl
         }
 
         ASSERT(!breakingPositionList.isEmpty());
-        if (breakingPositionList.size() >= TextBreakingPositionCache::minimumRequiredContentBreaks)
-            breakingPositionCache.set({ inlineTextBox->content(), context, securityOrigin->data() }, WTF::move(breakingPositionList));
+        if (breakingPositionList.size() >= TextBreakingPositionCache::minimumRequiredContentBreaks) {
+            auto widths = collectWidthsFromBuiltItems(*inlineTextBox, span, contentMayAdjustWidths);
+            TextBreakingPositionCache::Key key { inlineTextBox->content(), context, securityOrigin->data() };
+            breakingPositionCache.set(key, WTF::move(breakingPositionList));
+            if (!widths.isEmpty()) {
+                auto& fontCascade = inlineTextBox->style().fontCascade();
+                breakingPositionCache.addWidths(key, fontCascadeIdentifier(fontCascade), WTF::move(widths));
+            }
+        }
         index += span.size();
     }
 }
@@ -1264,8 +1484,7 @@ void InlineItemsBuilder::populateBreakingPositionCache(const InlineItemList& inl
 std::pair<bool, bool> InlineItemsBuilder::shouldDeferTextMeasurement(const InlineTextBox& inlineTextBox) const
 {
     auto shouldDefer = contentRequiresVisualReordering() || m_hasTextAutospace;
-    return { shouldDefer || !canCacheWidthOnInlineTextItem(inlineTextBox, false), shouldDefer || !canCacheWidthOnInlineTextItem(inlineTextBox, true) };
+    return { shouldDefer || widthDependsOnPlacement(inlineTextBox, false), shouldDefer || widthDependsOnPlacement(inlineTextBox, true) };
 }
 
-}
 }

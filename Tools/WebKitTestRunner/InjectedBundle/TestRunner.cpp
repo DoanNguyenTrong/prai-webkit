@@ -34,14 +34,13 @@
 #include "PlatformWebView.h"
 #include "TestController.h"
 #include <JavaScriptCore/JSCTestRunnerUtils.h>
-#include <WebCore/NetworkStorageSession.h>
+#include <JavaScriptCore/JSRetainPtr.h>
+#include <JavaScriptCore/JSStringRefCPP.h>
 #include <WebCore/ResourceLoadObserver.h>
 #include <WebKit/WKBase.h>
 #include <WebKit/WKBundle.h>
-#include <WebKit/WKBundleBackForwardList.h>
 #include <WebKit/WKBundleFrame.h>
 #include <WebKit/WKBundleFramePrivate.h>
-#include <WebKit/WKBundleNodeHandlePrivate.h>
 #include <WebKit/WKBundlePage.h>
 #include <WebKit/WKBundlePagePrivate.h>
 #include <WebKit/WKBundlePrivate.h>
@@ -220,7 +219,7 @@ void TestRunner::waitUntilDone()
         [[maybe_unused]] WTF::String testURL = "(unknown test)"_s;
         if (WKURLRef url = m_testURL.get())
             testURL = toWTFString(adoptWK(WKURLCopyString(url)));
-        LOG_ERROR("(%s) testRunner.waitUntilDone() called after test has terminated. Possibly an async handler was not awaited.", testURL.utf8().data());
+        LOG_ERROR("(%s) testRunner.waitUntilDone() called after test has terminated. Possibly an async handler was not awaited.", testURL);
         return;
     }
 
@@ -247,11 +246,10 @@ void TestRunner::notifyDone()
     auto& injectedBundle = InjectedBundle::singleton();
     if (!injectedBundle.isTestRunning())
         return;
-    // notifyDone() defers the dump while the main frame is still loading (see InjectedBundlePage::notifyDone),
-    // so it can only complete synchronously once loading has finished. When called mid-load, fall back to the
-    // asynchronous path that dumps after load, matching non-site-isolation behavior.
-    bool canCompleteSynchronously = injectedBundle.pageHasLocalMainFrame() && !injectedBundle.topLoadingFrame();
-    if (!postSynchronousMessageReturningBoolean("ResolveNotifyDone", adoptWK(WKBooleanCreate(canCompleteSynchronously))))
+    // The UI process replies true when this came from the main-frame process; then the injected bundle
+    // completes notifyDone() locally (deferring while loading, as without site isolation). Otherwise the UI
+    // process routes the dump to the process that owns the main frame.
+    if (!postSynchronousPageMessageReturningBoolean("ResolveNotifyDone"))
         return;
     if (!injectedBundle.page())
         return;
@@ -263,8 +261,8 @@ void TestRunner::forceImmediateCompletion()
     auto& injectedBundle = InjectedBundle::singleton();
     if (!injectedBundle.isTestRunning())
         return;
-    bool canCompleteSynchronously = injectedBundle.pageHasLocalMainFrame();
-    if (!postSynchronousMessageReturningBoolean("ResolveForceImmediateCompletion", adoptWK(WKBooleanCreate(canCompleteSynchronously))))
+    // Reply true when this came from the main-frame process; otherwise the UI process routes the dump.
+    if (!postSynchronousPageMessageReturningBoolean("ResolveForceImmediateCompletion"))
         return;
     if (!injectedBundle.page())
         return;
@@ -400,28 +398,36 @@ void TestRunner::setVirtualWalletBehavior(JSStringRef action, JSStringRef protoc
     }));
 }
 
-JSRetainPtr<JSStringRef>  TestRunner::lastAddedBackgroundFetchIdentifier() const
+double TestRunner::textScaleFactorForContentSizeCategory(JSStringRef contentSizeCategory)
+{
+    auto result = postSynchronousMessageWithReturnValue("TextScaleFactorForContentSizeCategory", toWK(contentSizeCategory));
+    if (!result || WKGetTypeID(result.get()) != WKDoubleGetTypeID())
+        return 1;
+    return WKDoubleGetValue(static_cast<WKDoubleRef>(result.get()));
+}
+
+RefPtr<OpaqueJSString> TestRunner::lastAddedBackgroundFetchIdentifier() const
 {
     auto identifier = InjectedBundle::singleton().lastAddedBackgroundFetchIdentifier();
-    return WKStringCopyJSString(identifier.get());
+    return adoptRef(WKStringCopyJSString(identifier.get()));
 }
 
-JSRetainPtr<JSStringRef>  TestRunner::lastRemovedBackgroundFetchIdentifier() const
+RefPtr<OpaqueJSString> TestRunner::lastRemovedBackgroundFetchIdentifier() const
 {
     auto identifier = InjectedBundle::singleton().lastRemovedBackgroundFetchIdentifier();
-    return WKStringCopyJSString(identifier.get());
+    return adoptRef(WKStringCopyJSString(identifier.get()));
 }
 
-JSRetainPtr<JSStringRef> TestRunner::lastUpdatedBackgroundFetchIdentifier() const
+RefPtr<OpaqueJSString> TestRunner::lastUpdatedBackgroundFetchIdentifier() const
 {
     auto identifier = InjectedBundle::singleton().lastUpdatedBackgroundFetchIdentifier();
-    return WKStringCopyJSString(identifier.get());
+    return adoptRef(WKStringCopyJSString(identifier.get()));
 }
 
-JSRetainPtr<JSStringRef> TestRunner::backgroundFetchState(JSStringRef identifier)
+RefPtr<OpaqueJSString> TestRunner::backgroundFetchState(JSStringRef identifier)
 {
     auto state = InjectedBundle::singleton().backgroundFetchState(toWK(identifier).get());
-    return WKStringCopyJSString(state.get());
+    return adoptRef(WKStringCopyJSString(state.get()));
 }
 
 void TestRunner::setShouldSwapToEphemeralSessionOnNextNavigation(bool shouldSwap)
@@ -451,14 +457,6 @@ bool TestRunner::isPageBoxVisible(JSContextRef context, int pageIndex)
     return WKBundleIsPageBoxVisible(injectedBundle.bundle(), frame, pageIndex);
 }
 
-void TestRunner::setValueForUser(JSContextRef context, JSValueRef element, JSStringRef value)
-{
-    if (!element || !JSValueIsObject(context, element))
-        return;
-
-    WKBundleNodeHandleSetHTMLInputElementValueForUser(adoptWK(WKBundleNodeHandleCreate(context, const_cast<JSObjectRef>(element))).get(), toWK(value).get());
-}
-
 void TestRunner::setAudioResult(JSContextRef context, JSValueRef data)
 {
     auto& injectedBundle = InjectedBundle::singleton();
@@ -486,6 +484,12 @@ void TestRunner::showWebInspector()
 void TestRunner::closeWebInspector()
 {
     WKBundlePageCloseInspectorForTest(page());
+}
+
+void TestRunner::disconnectFrameInspectorTarget(JSContextRef context)
+{
+    // Synchronous so that the disconnect lands before this returns, while breakpoint evaluation is still running.
+    postSynchronousPageMessage("DisconnectFrameInspectorTarget", adoptWK(WKBundleFrameCreateFrameHandle(WKBundleFrameForJavaScriptContext(context))));
 }
 
 void TestRunner::evaluateInWebInspector(JSStringRef script)
@@ -533,9 +537,7 @@ void TestRunner::evaluateScriptInIsolatedWorld(JSContextRef context, unsigned wo
 
 void TestRunner::setPOSIXLocale(JSStringRef locale)
 {
-    char localeBuf[32];
-    JSStringGetUTF8CString(locale, localeBuf, sizeof(localeBuf));
-    setlocale(LC_ALL, localeBuf);
+    setlocale(LC_ALL, utf8CString(locale).legacyCStringPointer());
 }
 
 void TestRunner::setTextDirection(JSContextRef context, JSStringRef direction)
@@ -559,10 +561,10 @@ void TestRunner::clearDidReceiveServerRedirectForProvisionalNavigation()
     postSynchronousPageMessage("ClearDidReceiveServerRedirectForProvisionalNavigation");
 }
 
-JSRetainPtr<JSStringRef> TestRunner::lastProvisionalNavigationFailureURL() const
+RefPtr<OpaqueJSString> TestRunner::lastProvisionalNavigationFailureURL() const
 {
     auto url = InjectedBundle::singleton().lastProvisionalNavigationFailureURL();
-    return WKStringCopyJSString(url.get());
+    return adoptRef(WKStringCopyJSString(url.get()));
 }
 
 void TestRunner::setPageVisibility(JSStringRef state)
@@ -748,10 +750,10 @@ void TestRunner::simulateWebNotificationClickForServiceWorkerNotifications()
     InjectedBundle::singleton().postSimulateWebNotificationClickForServiceWorkerNotifications();
 }
 
-JSRetainPtr<JSStringRef> TestRunner::getBackgroundFetchIdentifier()
+RefPtr<OpaqueJSString> TestRunner::getBackgroundFetchIdentifier()
 {
     auto identifier = InjectedBundle::singleton().getBackgroundFetchIdentifier();
-    return WKStringCopyJSString(identifier.get());
+    return adoptRef(WKStringCopyJSString(identifier.get()));
 }
 
 void TestRunner::abortBackgroundFetch(JSStringRef identifier)
@@ -774,10 +776,20 @@ void TestRunner::simulateClickBackgroundFetch(JSStringRef identifier)
     postSynchronousPageMessageWithReturnValue("SimulateClickBackgroundFetch", toWK(identifier));
 }
 
-void TestRunner::setGeolocationPermission(bool enabled)
+GeolocationPermissionOptions* toGeolocationPermissionOptions(JSContextRef context, JSValueRef argument)
+{
+    if (!JSValueIsObject(context, argument))
+        return nullptr;
+
+    static GeolocationPermissionOptions options;
+    options.approximate = booleanProperty(context, (JSObjectRef)argument, "approximate", false);
+    return &options;
+}
+
+void TestRunner::setGeolocationPermission(bool enabled, GeolocationPermissionOptions* options)
 {
     // FIXME: This should be done by frame.
-    InjectedBundle::singleton().setGeolocationPermission(enabled);
+    InjectedBundle::singleton().setGeolocationPermission(enabled, options && options->approximate);
 }
 
 void TestRunner::setScreenWakeLockPermission(bool enabled)
@@ -1073,6 +1085,11 @@ void TestRunner::setStatisticsCrossSiteLoadWithLinkDecoration(JSStringRef fromHo
         { "ToHost", toWK(toHost) },
         { "WasFiltered", adoptWK(WKBooleanCreate(wasFiltered)) },
     }));
+}
+
+void TestRunner::setStatisticsLinkDecorationFilteringData(JSStringRef queryParameter)
+{
+    postSynchronousMessage("SetStatisticsLinkDecorationFilteringData", toWK(queryParameter));
 }
 
 void TestRunner::setStatisticsTimeToLiveUserInteraction(double seconds)
@@ -1528,13 +1545,13 @@ void TestRunner::simulatePrivateClickMeasurementSessionRestart()
 void TestRunner::setPrivateClickMeasurementTokenPublicKeyURLForTesting(JSStringRef urlString)
 {
     postSynchronousPageMessage("SetPrivateClickMeasurementTokenPublicKeyURLForTesting",
-        adoptWK(WKURLCreateWithUTF8CString(toWTFString(urlString).utf8().data())));
+        toWKURL(toWTFString(urlString)));
 }
 
 void TestRunner::setPrivateClickMeasurementTokenSignatureURLForTesting(JSStringRef urlString)
 {
     postSynchronousPageMessage("SetPrivateClickMeasurementTokenSignatureURLForTesting",
-        adoptWK(WKURLCreateWithUTF8CString(toWTFString(urlString).utf8().data())));
+        toWKURL(toWTFString(urlString)));
 }
 
 void TestRunner::setPrivateClickMeasurementAttributionReportURLsForTesting(JSStringRef sourceURLString, JSStringRef destinationURLString)
@@ -1586,6 +1603,11 @@ bool TestRunner::didLoadNonAppInitiatedRequest()
     return postSynchronousPageMessageReturningBoolean("DidLoadNonAppInitiatedRequest");
 }
 
+bool TestRunner::isDisplayCaptureCapabilityActive()
+{
+    return postSynchronousPageMessageReturningBoolean("IsDisplayCaptureCapabilityActive");
+}
+
 void TestRunner::setIsSpeechRecognitionPermissionGranted(bool granted)
 {
     postSynchronousPageMessage("SetIsSpeechRecognitionPermissionGranted", granted);
@@ -1607,11 +1629,6 @@ void TestRunner::dumpBackForwardList()
     postSynchronousPageMessage("DumpBackForwardList");
 }
 
-bool TestRunner::shouldDumpBackForwardListsForAllWindows() const
-{
-    return postSynchronousPageMessageReturningBoolean("ShouldDumpBackForwardListsForAllWindows");
-}
-
 void TestRunner::dumpChildFrameScrollPositions()
 {
     postSynchronousPageMessage("DumpChildFrameScrollPositions");
@@ -1625,6 +1642,11 @@ bool TestRunner::shouldDumpAllFrameScrollPositions() const
 void TestRunner::setHasMouseDeviceForTesting(bool hasMouseDevice)
 {
     postSynchronousPageMessage("SetHasMouseDeviceForTesting", hasMouseDevice);
+}
+
+void TestRunner::setHasFakePaymentUIForTesting(bool hasFakePaymentUI)
+{
+    postSynchronousPageMessage("SetHasFakePaymentUIForTesting", hasFakePaymentUI);
 }
 
 void TestRunner::exitImmersive()

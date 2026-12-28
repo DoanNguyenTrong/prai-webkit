@@ -26,10 +26,12 @@
 #import "config.h"
 #import "WKWebViewFindStringFindDelegate.h"
 
-#import "Helpers/DeprecatedGlobalValues.h"
+#import "Helpers/Utilities.h"
+#import <wtf/RetainPtr.h>
 
 @implementation WKWebViewFindStringFindDelegate {
     RetainPtr<NSString> _findString;
+    bool _didReceiveFindResult;
 }
 
 - (NSString *)findString
@@ -37,12 +39,18 @@
     return _findString.get();
 }
 
+- (void)waitForFindResult
+{
+    _didReceiveFindResult = false;
+    TestWebKitAPI::Util::run(&_didReceiveFindResult);
+}
+
 - (void)_webView:(WKWebView *)webView didCountMatches:(NSUInteger)matches forString:(NSString *)string
 {
     _findString = string;
     _matchesCount = matches;
     _didFail = NO;
-    isDone = YES;
+    _didReceiveFindResult = true;
 }
 
 - (void)_webView:(WKWebView *)webView didFindMatches:(NSUInteger)matches forString:(NSString *)string withMatchIndex:(NSInteger)matchIndex
@@ -51,14 +59,14 @@
     _matchesCount = matches;
     _matchIndex = matchIndex;
     _didFail = NO;
-    isDone = YES;
+    _didReceiveFindResult = true;
 }
 
 - (void)_webView:(WKWebView *)webView didFailToFindString:(NSString *)string
 {
     _findString = string;
     _didFail = YES;
-    isDone = YES;
+    _didReceiveFindResult = true;
 }
 
 @end

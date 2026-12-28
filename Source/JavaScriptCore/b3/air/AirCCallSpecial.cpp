@@ -31,7 +31,7 @@
 #include "CCallHelpers.h"
 #include <wtf/TZoneMallocInlines.h>
 
-namespace JSC { namespace B3 { namespace Air {
+namespace JSC::B3::Air {
 
 WTF_MAKE_SEQUESTERED_ARENA_ALLOCATED_IMPL(CCallSpecial);
 
@@ -46,7 +46,7 @@ CCallSpecial::CCallSpecial(bool isSIMDContext)
 
 CCallSpecial::~CCallSpecial() = default;
 
-void CCallSpecial::forEachArg(Inst& inst, const ScopedLambda<Inst::EachArgCallback>& callback)
+void CCallSpecial::forEachArg(Inst& inst, NOESCAPE const ScopedLambda<Inst::EachArgCallback>& callback)
 {
     for (unsigned i = 0; i < numCalleeArgs; ++i)
         callback(inst.args()[calleeArgOffset + i], Arg::Use, GP, pointerWidth());
@@ -74,13 +74,8 @@ bool CCallSpecial::isValid(Inst& inst)
             return false;
         switch (arg.kind()) {
         case Arg::Imm:
-            if (is32Bit())
-                break;
             return false;
         case Arg::BigImm:
-            if (is64Bit())
-                break;
-            return false;
         case Arg::Tmp:
         case Arg::Addr:
         case Arg::ExtendedOffsetAddr:
@@ -171,6 +166,6 @@ void CCallSpecial::deepDumpImpl(PrintStream& out) const
     out.print("function call that uses the C calling convention.");
 }
 
-} } } // namespace JSC::B3::Air
+} // namespace JSC::B3::Air
 
 #endif // ENABLE(B3_JIT)

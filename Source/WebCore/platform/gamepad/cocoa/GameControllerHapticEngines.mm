@@ -91,8 +91,8 @@ void GameControllerHapticEngines::playEffect(GamepadHapticEffectType type, const
         effect->stop();
 
     currentEffect = WTF::move(newEffect);
-    currentEffect->start([weakThis = WeakPtr { *this }, effect = WeakPtr { *currentEffect }, type, completionHandler = WTF::move(completionHandler)](bool success) mutable {
-        ASSERT(isMainThread());
+    protect(currentEffect)->start([weakThis = WeakPtr { *this }, effect = WeakPtr { *currentEffect }, type, completionHandler = WTF::move(completionHandler)](bool success) mutable {
+        RELEASE_ASSERT(isMainThread());
 
         completionHandler(success);
 

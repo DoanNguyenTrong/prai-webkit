@@ -36,7 +36,7 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(LegacyRenderSVGResourceMasker);
 
-LegacyRenderSVGResourceMasker::LegacyRenderSVGResourceMasker(SVGMaskElement& element, Style::ComputedStyle&& style)
+LegacyRenderSVGResourceMasker::LegacyRenderSVGResourceMasker(SVGMaskElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : LegacyRenderSVGResourceContainer(Type::LegacySVGResourceMasker, element, WTF::move(style))
 {
 }
@@ -60,11 +60,11 @@ auto LegacyRenderSVGResourceMasker::applyResource(RenderElement& renderer, const
     ASSERT_UNUSED(resourceMode, !resourceMode);
 
     auto result = m_masker.ensure(renderer, [] {
-        return makeUnique<MaskerData>();
+        return MaskerData::create();
     });
 
     bool missingMaskerData = result.isNewEntry;
-    MaskerData* maskerData = result.iterator->value.get();
+    Ref maskerData = result.iterator->value;
     AffineTransform absoluteTransform = SVGRenderingContext::calculateTransformationToOutermostCoordinateSystem(renderer);
     FloatRect decoratedBounds = renderer.decoratedBoundingBox();
 
@@ -77,51 +77,53 @@ auto LegacyRenderSVGResourceMasker::applyResource(RenderElement& renderer, const
 
     // Determine scale factor for the mask. The size of intermediate ImageBuffers shouldn't be bigger than kMaxFilterSize.
     ImageBuffer::sizeNeedsClamping(decoratedBounds.size(), scale);
+    auto maskImageRect = GraphicsContext::scaledImageBufferRect(decoratedBounds, scale);
 
-    if (!maskerData->maskImage && !decoratedBounds.isEmpty()) {
-        auto maskColorSpace = DestinationColorSpace::SRGB();
-        auto drawColorSpace = DestinationColorSpace::SRGB();
+    if (!maskerData->maskImage() && !decoratedBounds.isEmpty()) {
+        auto maskColorSpace = ColorSpace::SRGB();
+        auto drawColorSpace = ColorSpace::SRGB();
 
         if (style().colorInterpolation() == ColorInterpolation::LinearRGB) {
 #if USE(CG) || USE(SKIA)
-            maskColorSpace = DestinationColorSpace::LinearSRGB();
+            maskColorSpace = ColorSpace::LinearSRGB();
 #endif
-            drawColorSpace = DestinationColorSpace::LinearSRGB();
+            drawColorSpace = ColorSpace::LinearSRGB();
         }
         // FIXME (149470): This image buffer should not be unconditionally unaccelerated. Making it match the context breaks alpha masking, though.
-        maskerData->maskImage = context->createScaledImageBuffer(decoratedBounds, scale, maskColorSpace, RenderingMode::Unaccelerated);
-        if (!maskerData->maskImage)
+        RefPtr maskImageBuffer = context->createImageBufferForScaledRect(maskImageRect, scale, maskColorSpace, RenderingMode::Unaccelerated);
+        if (!maskImageBuffer)
             return { };
 
-        if (!drawContentIntoMaskImage(maskerData, drawColorSpace, &renderer))
-            maskerData->maskImage = nullptr;
+        if (drawContentIntoMaskImage(*maskImageBuffer, drawColorSpace, &renderer))
+            maskerData->setMaskImage(ImageBuffer::sinkIntoNativeImage(WTF::move(maskImageBuffer)));
     }
 
-    if (!maskerData->maskImage)
+    RefPtr maskImage = maskerData->maskImage();
+    if (!maskImage)
         return { };
 
-    SVGRenderingContext::clipToImageBuffer(*context, decoratedBounds, scale, maskerData->maskImage, missingMaskerData);
+    SVGRenderingContext::clipToNativeImage(*context, maskImageRect, scale, maskImage, missingMaskerData);
+    maskerData->setMaskImage(WTF::move(maskImage));
     return { ApplyResult::ResourceApplied };
 }
 
-bool LegacyRenderSVGResourceMasker::drawContentIntoMaskImage(MaskerData* maskerData, const DestinationColorSpace& colorSpace, RenderObject* object)
+bool LegacyRenderSVGResourceMasker::drawContentIntoMaskImage(ImageBuffer& maskImage, const ColorSpace& colorSpace, RenderObject* object)
 {
-    RefPtr maskImage = maskerData->maskImage;
-    auto& maskImageContext = maskImage->context();
+    auto& maskImageContext = maskImage.context();
     auto objectBoundingBox = object->objectBoundingBox();
 
     if (!drawContentIntoContext(maskImageContext, objectBoundingBox))
         return false;
 
 #if !USE(CG) && !USE(SKIA)
-    maskImage->transformToColorSpace(colorSpace);
+    maskImage.transformToColorSpace(colorSpace);
 #else
     UNUSED_PARAM(colorSpace);
 #endif
 
     // Create the luminance mask.
     if (style().maskType() == MaskType::Luminance)
-        maskImage->convertToLuminanceMask();
+        maskImage.convertToLuminanceMask();
 
     return true;
 }
@@ -154,11 +156,13 @@ bool LegacyRenderSVGResourceMasker::drawContentIntoContext(GraphicsContext& cont
     return true;
 }
 
-bool LegacyRenderSVGResourceMasker::drawContentIntoContext(GraphicsContext& context, const FloatRect& destinationRect, const FloatRect& sourceRect, ImagePaintingOptions options)
+bool LegacyRenderSVGResourceMasker::drawContentIntoContext(GraphicsContext& context, const FloatRect& destinationRect, const FloatRect& sourceRect, const ImageDrawDescriptor& descriptor)
 {
     GraphicsContextStateSaver stateSaver(context);
 
-    context.setCompositeOperation(options.compositeOperator(), options.blendMode());
+    context.setCompositeOperation(descriptor.compositeOperator, descriptor.blendMode);
+    if (descriptor.rendition.interpolationQuality != InterpolationQuality::Default)
+        context.setImageInterpolationQuality(descriptor.rendition.interpolationQuality);
 
     context.translate(destinationRect.location());
 

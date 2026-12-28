@@ -29,9 +29,11 @@
 #include "Helpers/Test.h"
 #include "MoveOnly.h"
 #include <string>
+#include <wtf/Borrow.h>
 #include <wtf/Ref.h>
 #include <wtf/RefCounted.h>
 #include <wtf/RefPtr.h>
+#include <wtf/UniqueRef.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringHash.h>
 #include <wtf/text/WTFString.h>
@@ -117,6 +119,26 @@ TEST(WTF_OrderedHashMap, GetOptional)
 
     auto missing = map.getOptional(999);
     EXPECT_FALSE(missing.has_value());
+}
+
+TEST(WTF_OrderedHashMap, UniqueRefValue)
+{
+    OrderedHashMap<int, UniqueRef<int>> map;
+    map.add(5, makeUniqueRefWithoutFastMallocCheck<int>(5));
+    map.ensure(6, [] {
+        return makeUniqueRefWithoutFastMallocCheck<int>(6);
+    });
+
+    const auto& constMap = map;
+    int* shouldBeFive = constMap.get(5);
+    ASSERT_NE(shouldBeFive, nullptr);
+    EXPECT_EQ(*shouldBeFive, 5);
+    EXPECT_EQ(constMap.get(999), nullptr);
+
+    std::unique_ptr<int> takenFive = map.take(5);
+    EXPECT_EQ(*takenFive, 5);
+    EXPECT_FALSE(map.contains(5));
+    EXPECT_EQ(*map.get(6), 6);
 }
 
 TEST(WTF_OrderedHashMap, InsertionOrderPreserved)
@@ -448,9 +470,9 @@ TEST(WTF_OrderedHashMap, StringKeys)
         keys.append(pair.key);
 
     EXPECT_EQ(3u, keys.size());
-    EXPECT_STREQ("banana", keys[0].utf8().data());
-    EXPECT_STREQ("apple", keys[1].utf8().data());
-    EXPECT_STREQ("cherry", keys[2].utf8().data());
+    EXPECT_EQ("banana"_s, keys[0]);
+    EXPECT_EQ("apple"_s, keys[1]);
+    EXPECT_EQ("cherry"_s, keys[2]);
 }
 
 TEST(WTF_OrderedHashMap, InitializerList)
@@ -937,6 +959,172 @@ TEST(WTF_OrderedHashMap, EqualIgnoringOrderEmpty)
 
     a.add("key"_s, 0);
     EXPECT_FALSE(equalIgnoringOrder(a, b));
+}
+
+TEST(WTF_OrderedHashMapBorrow, ReadWhileBorrowedThenMutateAfter)
+{
+    OrderedHashMap<int, int> map { { 1, 10 }, { 2, 20 } };
+    {
+        auto borrowed = borrow(map);
+        EXPECT_EQ(borrowed->get(1), 10);
+        for (auto& entry : borrow(map))
+            entry.value++;
+        int keySum = 0;
+        for (int key : borrowed->keys())
+            keySum += key;
+        EXPECT_EQ(keySum, 3);
+    }
+    map.add(3, 30);
+    map.remove(1);
+    EXPECT_EQ(map.size(), 2u);
+    EXPECT_EQ(map.get(2), 21);
+}
+
+TEST(WTF_OrderedHashMapBorrow, NestedBorrows)
+{
+    OrderedHashMap<int, int> map { { 1, 10 } };
+    {
+        auto outer = borrow(map);
+        {
+            auto inner = borrow(map);
+            EXPECT_EQ(inner->size(), 1u);
+        }
+        EXPECT_EQ(outer->size(), 1u);
+    }
+    map.clear();
+    EXPECT_TRUE(map.isEmpty());
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, AddWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        OrderedHashMap<int, int> map { { 1, 10 } };
+        auto borrowed = borrow(map);
+        map.add(2, 20);
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, AddToEmptyMapWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        OrderedHashMap<int, int> map;
+        auto borrowed = borrow(map);
+        map.add(1, 10);
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, SetWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        OrderedHashMap<int, int> map { { 1, 10 } };
+        auto borrowed = borrow(map);
+        map.set(1, 20);
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, EnsureWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        OrderedHashMap<int, int> map { { 1, 10 } };
+        auto borrowed = borrow(map);
+        map.ensure(2, [] { return 20; });
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, RemoveWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        OrderedHashMap<int, int> map { { 1, 10 } };
+        auto borrowed = borrow(map);
+        map.remove(1);
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, RemoveIfWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        OrderedHashMap<int, int> map { { 1, 10 }, { 2, 20 } };
+        auto borrowed = borrow(map);
+        map.removeIf([](auto& entry) { return entry.key == 1; });
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, TakeWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        OrderedHashMap<int, int> map { { 1, 10 } };
+        auto borrowed = borrow(map);
+        map.take(1);
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, TakeOptionalWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        OrderedHashMap<int, int> map { { 1, 10 } };
+        auto borrowed = borrow(map);
+        map.takeOptional(1);
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, ClearWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        OrderedHashMap<int, int> map { { 1, 10 } };
+        auto borrowed = borrow(map);
+        map.clear();
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, SwapWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        OrderedHashMap<int, int> map { { 1, 10 } };
+        OrderedHashMap<int, int> other { { 2, 20 } };
+        auto borrowed = borrow(map);
+        other.swap(map);
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, MoveFromWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        OrderedHashMap<int, int> map { { 1, 10 } };
+        auto borrowed = borrow(map);
+        OrderedHashMap<int, int> other = WTF::move(map);
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, AssignWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        OrderedHashMap<int, int> map { { 1, 10 } };
+        OrderedHashMap<int, int> other { { 2, 20 } };
+        auto borrowed = borrow(map);
+        map = other;
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_OrderedHashMapBorrowDeathTest, DestroyWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        auto* map = new OrderedHashMap<int, int> { { 1, 10 } };
+        auto borrowed = borrow(*map);
+        delete map;
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
 }
 
 } // namespace TestWebKitAPI

@@ -25,21 +25,24 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUIntegralTypes.h"
 #include "GPUObjectDescriptorBase.h"
 #include "GPUTextureFormat.h"
 #include "WebGPURenderPassLayout.h"
 #include <optional>
+#include <wtf/Forward.h>
 #include <wtf/Vector.h>
 
 namespace WebCore {
 
 struct GPURenderPassLayout : public GPUObjectDescriptorBase {
-    WebGPU::RenderPassLayout convertToBacking() const
+    WebGPURenderPassLayout convertToBacking() const
     {
         return {
             { label },
-            colorFormats.map([](auto& colorFormat) -> std::optional<WebGPU::TextureFormat> {
+            colorFormats.map([](auto& colorFormat) -> std::optional<::WebGPU::TextureFormat> {
                 return colorFormat ? std::optional { WebCore::convertToBacking(*colorFormat) } : std::nullopt;
             }),
             depthStencilFormat ? std::optional { WebCore::convertToBacking(*depthStencilFormat) } : std::nullopt,
@@ -47,9 +50,13 @@ struct GPURenderPassLayout : public GPUObjectDescriptorBase {
         };
     }
 
+    Ref<JSON::Object> toJSON() const;
+
     Vector<std::optional<GPUTextureFormat>> colorFormats;
     std::optional<GPUTextureFormat> depthStencilFormat;
     GPUSize32 sampleCount { 1 };
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

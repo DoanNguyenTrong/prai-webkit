@@ -29,10 +29,8 @@
 
 #if ENABLE(CONTEXT_MENUS)
 
-#include "WebEventConversion.h"
 #include <WebCore/ContextMenuContext.h>
 #include <WebCore/GraphicsContext.h>
-#include <WebCore/MouseEvent.h>
 
 namespace WebKit {
 
@@ -46,69 +44,33 @@ ContextMenuContextData::ContextMenuContextData()
 {
 }
 
-ContextMenuContextData::ContextMenuContextData(const IntPoint& menuLocation, const Vector<WebKit::WebContextMenuItemData>& menuItems, const ContextMenuContext& context)
-#if ENABLE(SERVICE_CONTROLS)
-    : m_type(context.controlledImage() ? Type::ServicesMenu : context.type())
-#else
-    : m_type(context.type())
-#endif
+ContextMenuContextData::ContextMenuContextData(Type type, IntPoint menuLocation, Vector<WebContextMenuItemData> menuItems, WebHitTestResultData webHitTestResultData, String selectedText, bool hasEntireImage, bool allowsFollowingLink, bool allowsFollowingImageURL, std::optional<WebEventInputSource> inputSource)
+    : m_type(type)
     , m_menuLocation(menuLocation)
-    , m_menuItems(menuItems)
-    , m_webHitTestResultData({ context.hitTestResult(), true })
-    , m_selectedText(context.selectedText())
-    , m_hasEntireImage(context.hasEntireImage())
-    , m_allowsFollowingLink(context.allowsFollowingLink())
-    , m_allowsFollowingImageURL(context.allowsFollowingImageURL())
+    , m_menuItems(WTF::move(menuItems))
+    , m_webHitTestResultData(WTF::move(webHitTestResultData))
+    , m_selectedText(WTF::move(selectedText))
+    , m_hasEntireImage(hasEntireImage)
+    , m_allowsFollowingLink(allowsFollowingLink)
+    , m_allowsFollowingImageURL(allowsFollowingImageURL)
 #if ENABLE(SERVICE_CONTROLS)
     , m_selectionIsEditable(false)
 #endif
+    , m_inputSource(inputSource)
 {
-#if ENABLE(SERVICE_CONTROLS)
-    if (RefPtr image = context.controlledImage())
-        setImage(*image);
-#endif
-#if ENABLE(CONTEXT_MENU_QR_CODE_DETECTION)
-    if (RefPtr image = context.potentialQRCodeNodeSnapshotImage())
-        setPotentialQRCodeNodeSnapshotImage(*image);
-
-    if (RefPtr image = context.potentialQRCodeViewportSnapshotImage())
-        setPotentialQRCodeViewportSnapshotImage(*image);
-#endif
-
-#if ENABLE(MEDIA_CONTROLS_CONTEXT_MENUS)
-    if (auto identifier = context.mediaElementIdentifier())
-        setMediaElementIdentifier(*identifier);
-#endif
-
-    if (RefPtr event = dynamicDowncast<WebCore::MouseEvent>(context.event())) {
-        m_inputSource = event->inputSource()
-            .transform([](auto& inputSource) {
-                return kit(inputSource);
-            });
-    }
 }
 
 #if ENABLE(SERVICE_CONTROLS)
-ContextMenuContextData::ContextMenuContextData(const WebCore::IntPoint& menuLocation, WebCore::Image& image, bool isEditable, const WebCore::IntRect& imageRect, const String& attachmentID, std::optional<ElementContext>&& elementContext, const String& sourceImageMIMEType)
+ContextMenuContextData::ContextMenuContextData(const WebCore::IntPoint& menuLocation, RefPtr<WebCore::ShareableBitmap>&& controlledImage, bool isEditable, const WebCore::IntRect& imageRect, const String& attachmentID, std::optional<ElementContext>&& elementContext, const String& sourceImageMIMEType)
     : m_type(Type::ServicesMenu)
     , m_menuLocation(menuLocation)
+    , m_controlledImage(WTF::move(controlledImage))
     , m_selectionIsEditable(isEditable)
     , m_controlledImageBounds(imageRect)
     , m_controlledImageAttachmentID(attachmentID)
     , m_controlledImageElementContext(WTF::move(elementContext))
     , m_controlledImageMIMEType(sourceImageMIMEType)
 {
-    setImage(image);
-}
-
-void ContextMenuContextData::setImage(WebCore::Image& image)
-{
-    // FIXME: figure out the rounding strategy for ShareableBitmap.
-
-    RefPtr controlledImage = ShareableBitmap::create({ IntSize(image.size()) });
-    m_controlledImage = controlledImage;
-    if (auto graphicsContext = controlledImage->createGraphicsContext())
-        graphicsContext->drawImage(image, IntPoint());
 }
 
 std::optional<ShareableBitmap::Handle> ContextMenuContextData::createControlledImageReadOnlyHandle() const
@@ -121,20 +83,20 @@ std::optional<ShareableBitmap::Handle> ContextMenuContextData::createControlledI
 
 #if ENABLE(CONTEXT_MENU_QR_CODE_DETECTION)
 
-void ContextMenuContextData::setPotentialQRCodeNodeSnapshotImage(WebCore::Image& image)
+void ContextMenuContextData::setPotentialQRCodeNodeSnapshotImage(WebCore::NativeImage& image)
 {
     RefPtr potentialQRCodeNodeSnapshotImage = ShareableBitmap::create({ IntSize(image.size()) });
     m_potentialQRCodeNodeSnapshotImage = potentialQRCodeNodeSnapshotImage;
     if (auto graphicsContext = potentialQRCodeNodeSnapshotImage->createGraphicsContext())
-        graphicsContext->drawImage(image, IntPoint());
+        graphicsContext->drawNativeImage(image);
 }
 
-void ContextMenuContextData::setPotentialQRCodeViewportSnapshotImage(WebCore::Image& image)
+void ContextMenuContextData::setPotentialQRCodeViewportSnapshotImage(WebCore::NativeImage& image)
 {
     RefPtr potentialQRCodeViewportSnapshotImage = ShareableBitmap::create({ IntSize(image.size()) });
     m_potentialQRCodeViewportSnapshotImage = potentialQRCodeViewportSnapshotImage;
     if (auto graphicsContext = potentialQRCodeViewportSnapshotImage->createGraphicsContext())
-        graphicsContext->drawImage(image, IntPoint());
+        graphicsContext->drawNativeImage(image);
 }
 
 std::optional<ShareableBitmap::Handle> ContextMenuContextData::createPotentialQRCodeNodeSnapshotImageReadOnlyHandle() const
@@ -179,6 +141,9 @@ ContextMenuContextData::ContextMenuContextData(WebCore::ContextMenuContext::Type
     , std::optional<WebCore::HTMLMediaElementIdentifier> mediaElementIdentifier
 #endif
     , std::optional<WebEventInputSource> inputSource
+#if HAVE(APPKIT_GESTURES_SUPPORT)
+    , std::optional<ContextMenuForDragRequestIdentifier> dragRequestID
+#endif
 )
     : m_type(type)
     , m_menuLocation(WTF::move(menuLocation))
@@ -201,6 +166,9 @@ ContextMenuContextData::ContextMenuContextData(WebCore::ContextMenuContext::Type
     , m_mediaElementIdentifier(WTF::move(mediaElementIdentifier))
 #endif
     , m_inputSource(inputSource)
+#if HAVE(APPKIT_GESTURES_SUPPORT)
+    , m_dragRequestID(dragRequestID)
+#endif
 {
 #if ENABLE(SERVICE_CONTROLS)
     if (controlledImageHandle)

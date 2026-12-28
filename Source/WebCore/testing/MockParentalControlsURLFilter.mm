@@ -28,21 +28,24 @@
 
 #if HAVE(WEBCONTENTRESTRICTIONS)
 
+#import <wtf/Borrow.h>
 #import <wtf/CompletionHandler.h>
 #import <wtf/MainThread.h>
 #import <wtf/URL.h>
 #import <wtf/WorkQueue.h>
+#import <wtf/cocoa/SpanCocoa.h>
 
 namespace WebCore {
 
-Ref<MockParentalControlsURLFilter> MockParentalControlsURLFilter::create(Vector<URL>&& blockedURLs)
+Ref<MockParentalControlsURLFilter> MockParentalControlsURLFilter::create(Vector<URL>&& blockedURLs, std::span<const uint8_t> replacementData)
 {
-    return adoptRef(*new MockParentalControlsURLFilter(WTF::move(blockedURLs)));
+    return adoptRef(*new MockParentalControlsURLFilter(WTF::move(blockedURLs), replacementData));
 }
 
-MockParentalControlsURLFilter::MockParentalControlsURLFilter(Vector<URL>&& blockedURLs)
+MockParentalControlsURLFilter::MockParentalControlsURLFilter(Vector<URL>&& blockedURLs, std::span<const uint8_t> replacementData)
+    : m_replacementData(WTF::toNSData(replacementData))
 {
-    for (auto& url : blockedURLs)
+    for (auto& url : borrow(blockedURLs))
         m_blockedURLs.add(WTF::move(url));
 }
 
@@ -55,12 +58,13 @@ bool MockParentalControlsURLFilter::isEnabledImpl() const
 
 void MockParentalControlsURLFilter::isURLAllowedImpl(IsMainFrameLoad, const URL& mainDocumentURL, const URL& url, CompletionHandler<void(bool, NSData *)>&& completionHandler)
 {
-    ASSERT(isMainThread());
+    ASSERT_WITH_SECURITY_IMPLICATION(isMainThread());
 
     bool isBlocked = m_blockedURLs.contains(url) || (!mainDocumentURL.isEmpty() && m_blockedURLs.contains(mainDocumentURL));
 
-    workQueueSingleton().dispatch([completionHandler = WTF::move(completionHandler), isAllowed = !isBlocked]() mutable {
-        completionHandler(isAllowed, nullptr);
+    // If no replacement data is populated, the shield is null & renders as blank.
+    workQueueSingleton().dispatch([completionHandler = WTF::move(completionHandler), replacementData = m_replacementData, isAllowed = !isBlocked]() mutable {
+        completionHandler(isAllowed, replacementData.get());
     });
 }
 

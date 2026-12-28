@@ -51,7 +51,7 @@ namespace WebKit {
 
 class JSWebExtensionWrappable;
 
-NSString *WebExtensionAPILocalization::getMessage(NSString* messageName, id substitutions)
+NSString *WebExtensionAPILocalization::getMessage(NSString* messageName, JSValue *substitutions)
 {
     // Documentation: https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/i18n/getMessage
 
@@ -59,18 +59,19 @@ NSString *WebExtensionAPILocalization::getMessage(NSString* messageName, id subs
     if (!localization)
         return @"";
 
-    NSArray<NSString *> *substitutionsArray;
-    if ([substitutions isKindOfClass:NSString.class])
-        substitutionsArray = @[ substitutions ];
-    else if ([substitutions isKindOfClass:NSArray.class]) {
-        substitutionsArray = filterObjects((NSArray *)substitutions, ^bool(id, id value) {
-            return [value isKindOfClass:NSString.class];
-        });
+    Vector<String> substitutionsVector;
+
+    if (substitutions && !substitutions.isUndefined && !substitutions.isNull) {
+        if (substitutions.isArray) {
+            auto count = [[substitutions valueForProperty:@"length"] toUInt32];
+            substitutionsVector.reserveInitialCapacity(count);
+            for (unsigned i = 0; i < count; ++i)
+                substitutionsVector.append(String { [[substitutions valueAtIndex:i] toString] });
+        } else
+            substitutionsVector.append(String { [substitutions toString] });
     }
 
-    auto substitutionsVector = makeVector<String>(substitutionsArray);
-
-    return localization->localizedStringForKey(messageName, substitutionsVector).createNSString().autorelease();
+    return localization->localizedStringForKey(messageName, WTF::move(substitutionsVector)).createNSString().autorelease();
 }
 
 NSString *WebExtensionAPILocalization::getUILanguage()
@@ -80,8 +81,9 @@ NSString *WebExtensionAPILocalization::getUILanguage()
     return toWebAPI(NSLocale.currentLocale);
 }
 
-void WebExtensionAPILocalization::getAcceptLanguages(Ref<WebExtensionCallbackHandler>&& callback)
+void WebExtensionAPILocalization::getAcceptLanguages(Ref<WebExtensionCallbackHandler>&& callbackMoveIn)
 {
+    const Ref callback = WTF::move(callbackMoveIn);
     // Documentation: https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/i18n/getAcceptLanguages
 
     NSArray<NSString *> *preferredLocaleIdentifiers = NSLocale.preferredLanguages;
@@ -94,14 +96,23 @@ void WebExtensionAPILocalization::getAcceptLanguages(Ref<WebExtensionCallbackHan
     callback->call(toJSValueRef(callback->globalContext(), acceptLanguages.array));
 }
 
-void WebExtensionAPILocalization::getPreferredSystemLanguages(Ref<WebExtensionCallbackHandler>&& callback)
+void WebExtensionAPILocalization::getPreferredSystemLanguages(Ref<WebExtensionCallbackHandler>&& callbackMoveIn)
 {
+    const Ref callback = WTF::move(callbackMoveIn);
     callback->call(toJSValueRef(callback->globalContext(), NSLocale.preferredLanguages));
 }
 
-void WebExtensionAPILocalization::getSystemUILanguage(Ref<WebExtensionCallbackHandler>&& callback)
+void WebExtensionAPILocalization::getSystemUILanguage(Ref<WebExtensionCallbackHandler>&& callbackMoveIn)
 {
+    const Ref callback = WTF::move(callbackMoveIn);
     callback->call(toJSValueRef(callback->globalContext(), NSLocale._deviceLanguage));
+}
+
+void WebExtensionAPILocalization::getAvailableLanguages(Ref<WebExtensionCallbackHandler>&& callback)
+{
+    WebProcess::singleton().sendWithAsyncReply(Messages::WebExtensionContext::LocalizationGetAvailableLanguages(), [protectedThis = Ref { *this }, callback = WTF::move(callback)](Vector<String>&& languages) {
+        callback->call(fromArray(callback->globalContext(), WTF::move(languages)));
+    }, extensionContext().identifier());
 }
 
 } // namespace WebKit

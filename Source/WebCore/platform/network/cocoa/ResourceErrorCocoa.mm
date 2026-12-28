@@ -33,6 +33,7 @@
 #import <wtf/NeverDestroyed.h>
 #import <wtf/URL.h>
 #import <wtf/cocoa/TypeCastsCocoa.h>
+#import <wtf/darwin/NetworkOSObject.h>
 #import <wtf/text/WTFString.h>
 
 @interface NSError (WebExtras)
@@ -83,7 +84,7 @@ static NSDictionary* dictionaryThatCanCode(NSDictionary* src)
 
 - (void)encodeWithCoder:(NSCoder *)coder
 {
-    NSDictionary* newUserInfo = dictionaryThatCanCode([self userInfo]);
+    RetainPtr newUserInfo = dictionaryThatCanCode([self userInfo]);
 
     [[NSError errorWithDomain:[self domain] code:[self code] userInfo:newUserInfo] encodeWithCoder:coder];
 }
@@ -191,11 +192,8 @@ ResourceError::ErrorRecoveryMethod ResourceError::errorRecoveryMethod() const
         case NSURLErrorClientCertificateRequired:
             isRecoverableError = true;
         }
-    } else if ([nsDomain isEqualToString:@"WebKitErrorDomain"]) {
-        // FIXME: These literals should be moved into a central location that is shared with WebKit::API.
-        constexpr auto httpsUpgradeRedirectLoop { 304 };
-        isRecoverableError = m_errorCode == httpsUpgradeRedirectLoop;
-    }
+    } else if (m_domain == errorDomainWebKitNetwork)
+        isRecoverableError = m_errorCode == errorCodeHTTPSUpgradeRedirectLoop;
 
     if (isRecoverableError && m_failingURL.protocolIs("https"_s))
         return ResourceError::ErrorRecoveryMethod::HTTPFallback;
@@ -229,7 +227,7 @@ void ResourceError::platformLazyInit()
 
     RetainPtr userInfo = [m_platformError userInfo];
     if (RetainPtr failingURLString = dynamic_objc_cast<NSString>([userInfo valueForKey:@"NSErrorFailingURLStringKey"]))
-        m_failingURL = URL { failingURLString.get() };
+        m_failingURL = URL { StringImpl::create(failingURLString.get()) };
     else if (RetainPtr failingURL = dynamic_objc_cast<NSURL>([userInfo valueForKey:NSURLErrorFailingURLErrorKey]))
         m_failingURL = URL { failingURL.get() };
     // Workaround for <rdar://problem/6554067>
@@ -316,7 +314,7 @@ String ResourceError::blockedTrackerHostName() const
     ASSERT(blockedKnownTracker());
 
     RetainPtr error = nsError();
-    if (RetainPtr<id> failingPath = error.get().userInfo[@"_NSURLErrorNWPathKey"]) {
+    if (OSObjectPtr failingPath = dynamicOSObjectCast<nw_path_t>(error.get().userInfo[@"_NSURLErrorNWPathKey"])) {
         auto failingEndpoint = adoptNS(nw_path_copy_effective_remote_endpoint(failingPath.get()));
         if (auto* hostName = nw_endpoint_get_known_tracker_name(failingEndpoint.get()))
             return String::fromUTF8(hostName);
@@ -324,7 +322,7 @@ String ResourceError::blockedTrackerHostName() const
     }
     // This loop can be removed when the CFNetwork loader is no longer in use
     for (NSError *underlyingError in error.get().underlyingErrors) {
-        if (RetainPtr<id> failingPath = underlyingError.userInfo[@"_NSURLErrorNWPathKey"]) {
+        if (OSObjectPtr failingPath = dynamicOSObjectCast<nw_path_t>(underlyingError.userInfo[@"_NSURLErrorNWPathKey"])) {
             auto failingEndpoint = adoptNS(nw_path_copy_effective_remote_endpoint(failingPath.get()));
             if (auto* hostName = nw_endpoint_get_known_tracker_name(failingEndpoint.get()))
                 return String::fromUTF8(hostName);

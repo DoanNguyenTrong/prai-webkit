@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,8 +33,8 @@
 #include "absl/debugging/leak_check.h"
 #include "absl/debugging/stacktrace.h"
 #include "absl/debugging/symbolize.h"
+#include "absl/functional/function_ref.h"
 #include "absl/hash/hash.h"
-#include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/status_payload_printer.h"
 #include "absl/strings/cord.h"
@@ -100,9 +101,12 @@ StatusRep::EraseResult StatusRep::ErasePayload(absl::string_view type_url) {
       status_internal::FindPayloadIndexByUrl(payloads_.get(), type_url);
   if (!index.has_value()) return {false, Status::PointerToRep(this)};
   payloads_->erase(payloads_->begin() + index.value());
-  if (payloads_->empty() && message_.empty()) {
+  if (payloads_->empty() && message_.empty() &&
+      code_ != absl::StatusCode::kOk) {
     // Special case: If this can be represented inlined, it MUST be inlined
-    // (== depends on this behavior).
+    // (== depends on this behavior). An out-of-line StatusRep with
+    // StatusCode::kOk originates from Status::MakeNonOkStatusWithOkCode and
+    // must stay out-of-line so it does not become OkStatus().
     EraseResult result = {true, Status::CodeToInlinedRep(code_)};
     Unref();
     return result;

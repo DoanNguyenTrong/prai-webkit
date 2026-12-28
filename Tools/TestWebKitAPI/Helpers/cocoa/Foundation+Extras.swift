@@ -47,6 +47,26 @@ extension RangeReplaceableCollection {
     }
 }
 
+extension Array where Element: Equatable {
+    /// Returns whether the array has the same elements as another array, in any order.
+    ///
+    /// Unlike comparing sets, this counts repeated elements, so `[a, a, b]` doesn't match `[a, b, b]`.
+    func hasSameElementsInAnyOrder(as other: [Element]) -> Bool {
+        guard count == other.count else {
+            return false
+        }
+
+        var unmatched = other
+        for element in self {
+            guard let index = unmatched.firstIndex(of: element) else {
+                return false
+            }
+            unmatched.remove(at: index)
+        }
+        return true
+    }
+}
+
 extension AsyncSequence {
     /// Waits for the current sequence to terminate or throw a failure.
     ///
@@ -98,7 +118,26 @@ public struct Future: Sendable, ~Copyable {
         case signaled
     }
 
-    private let state = Mutex<State>(.initial)
+    private final class Storage: Sendable {
+        let state = Mutex<State>(.initial)
+
+        func signal() {
+            let continuation = state.withLock { state -> CheckedContinuation<Void, Never>? in
+                defer {
+                    state = .signaled
+                }
+
+                if case .waiting(let continuation) = state {
+                    return continuation
+                }
+
+                return nil
+            }
+            continuation?.resume()
+        }
+    }
+
+    private let storage = Storage()
 
     /// Create a new Future.
     public init() {
@@ -106,41 +145,80 @@ public struct Future: Sendable, ~Copyable {
 
     /// Resolves the promise of this Future.
     public func signal() {
-        let continuation = state.withLock { state -> CheckedContinuation<Void, Never>? in
-            defer {
-                state = .signaled
-            }
-
-            if case .waiting(let continuation) = state {
-                return continuation
-            }
-
-            return nil
-        }
-        continuation?.resume()
+        storage.signal()
     }
 
-    /// Waits for the promise of this Future to be resolved.
+    /// Waits for the promise of this Future to be resolved, or for the current task to be cancelled.
+    @concurrent
     public func wait() async {
-        await withCheckedContinuation { continuation in
-            let resumeImmediately = state.withLock { state in
-                switch state {
-                case .signaled:
-                    return true
+        let storage = self.storage
 
-                case .initial:
-                    state = .waiting(continuation)
-                    return false
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let resumeImmediately = storage.state.withLock { state in
+                    switch state {
+                    case .signaled:
+                        return true
 
-                case .waiting:
-                    preconditionFailure("Future only supports a single waiter")
+                    case .initial:
+                        state = .waiting(continuation)
+                        return false
+
+                    case .waiting:
+                        preconditionFailure("Future only supports a single waiter")
+                    }
+                }
+
+                if resumeImmediately {
+                    continuation.resume()
                 }
             }
-
-            if resumeImmediately {
-                continuation.resume()
-            }
+        } onCancel: {
+            storage.signal()
         }
+    }
+}
+
+/// An error thrown when a condition doesn't become true before a timeout.
+public struct ConditionTimedOut: Error, CustomStringConvertible {
+    /// A description of the condition that was being waited for.
+    public let condition: String
+
+    /// How long the condition was waited for.
+    public let timeout: Duration
+
+    // swift-format-ignore: AllPublicDeclarationsHaveDocumentation
+    public var description: String {
+        "Timed out after \(timeout) waiting for \(condition)"
+    }
+}
+
+/// Waits until a condition becomes true, checking it periodically.
+///
+/// ```swift
+/// try await waitForCondition("the safe browsing warning to appear") {
+///     webView._safeBrowsingWarning != nil
+/// }
+/// ```
+///
+/// - Parameters:
+///   - description: A description of the condition, used when it times out.
+///   - timeout: How long to wait for the condition before giving up.
+///   - condition: A closure that returns whether the condition is true.
+/// - Throws: ``ConditionTimedOut`` if the condition isn't true before the timeout, or any error thrown by `condition`.
+@MainActor
+public func waitForCondition(
+    _ description: String,
+    timeout: Duration = .seconds(5),
+    _ condition: () async throws -> Bool
+) async throws {
+    let deadline = ContinuousClock.now + timeout
+
+    while !(try await condition()) {
+        guard ContinuousClock.now < deadline else {
+            throw ConditionTimedOut(condition: description, timeout: timeout)
+        }
+        try await Task.sleep(for: .milliseconds(10))
     }
 }
 
@@ -175,7 +253,7 @@ public nonisolated(nonsending) func withSwizzledObjectiveCInstanceMethod<Result,
     replacing class: AnyClass,
     name: Selector,
     with implementation: Any,
-    perform body: () async throws(Failure) -> sending Result
+    perform body: nonisolated(nonsending) () async throws(Failure) -> sending Result
 ) async throws(Failure) -> sending Result where Result: ~Copyable, Failure: Error {
     guard let targetMethod = unsafe class_getInstanceMethod(`class`, name) else {
         fatalError("\(`class`) does not respond to \(name)")
@@ -189,6 +267,49 @@ public nonisolated(nonsending) func withSwizzledObjectiveCInstanceMethod<Result,
     }
 
     return try await body()
+}
+
+/// Like `withSwizzledObjectiveCInstanceMethod(replacing:name:with:perform:)`, but passes the method's original implementation to
+/// `makeImplementation`, so that the replacement can call through to it, for instance to observe a call without changing it.
+///
+/// To call the original, cast it to an `@convention(c)` function that takes the receiver and the selector, followed by the
+/// method's arguments:
+///
+/// ```swift
+/// typealias CanReadItem = @convention(c) (NSPasteboard, Selector, [String]) -> Bool
+/// let selector = #selector(NSPasteboard.canReadItem(withDataConformingToTypes:))
+/// try await withSwizzledObjectiveCInstanceMethod(replacing: NSPasteboard.self, name: selector, wrapping: { original in
+///     let canReadItem = unsafe unsafeBitCast(original, to: CanReadItem.self)
+///     let implementation: @convention(block) (NSPasteboard, [String]) -> Bool = { pasteboard, types in
+///         canReadItem(pasteboard, selector, types)
+///     }
+///     return implementation
+/// }) {
+///     // Code under test runs here, with each call observed.
+/// }
+/// ```
+///
+/// - Parameters:
+///   - class: The class whose instance method will be temporarily replaced.
+///   - name: The selector identifying the instance method to swap.
+///   - makeImplementation: Returns an `@convention(block)` closure whose signature matches the method, given the method's
+///     original implementation.
+///   - body: The work to run while the swap is in effect.
+/// - Returns: The value returned by `body`.
+/// - Throws: Rethrows any error thrown by `body`.
+@discardableResult
+public nonisolated(nonsending) func withSwizzledObjectiveCInstanceMethod<Result, Failure>(
+    replacing class: AnyClass,
+    name: Selector,
+    wrapping makeImplementation: (_ originalImplementation: IMP) -> Any,
+    perform body: nonisolated(nonsending) () async throws(Failure) -> sending Result
+) async throws(Failure) -> sending Result where Result: ~Copyable, Failure: Error {
+    guard let targetMethod = unsafe class_getInstanceMethod(`class`, name) else {
+        fatalError("\(`class`) does not respond to \(name)")
+    }
+
+    let implementation = unsafe makeImplementation(method_getImplementation(targetMethod))
+    return try await withSwizzledObjectiveCInstanceMethod(replacing: `class`, name: name, with: implementation, perform: body)
 }
 
 /// Temporarily replaces the implementation of an Objective-C class method with a custom block implementation for the lifetime of `body`.
@@ -271,4 +392,32 @@ public func createTuple<S, each T>(of type: (repeat each T).Type, from sequence:
     }
 
     return (repeat extract((each T).self, iterator: &iterator))
+}
+
+/// Runs `body` with the process's preferred languages overridden.
+///
+/// Replaces `AppleLanguages` in the volatile argument domain and restores the previous domain when `body`
+/// returns or throws. The argument domain is process-wide, so a suite using this must be `.serialized`.
+/// `.serialized` only orders the tests within that suite, so if the runner ran suites in parallel,
+/// locale-sensitive tests in other suites could observe the override.
+///
+/// - Parameters:
+///   - languages: The language identifiers to prefer, most preferred first.
+///   - body: The work to perform while the override is in effect.
+/// - Returns: Whatever `body` returns.
+/// - Throws: Whatever `body` throws.
+@MainActor
+public func withAppleLanguages<T, E: Error>(
+    _ languages: [String],
+    _ body: @MainActor () async throws(E) -> T
+) async throws(E) -> T {
+    let defaults = UserDefaults.standard
+    let savedArgumentDomain = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+
+    var argumentDomain = savedArgumentDomain
+    argumentDomain["AppleLanguages"] = languages
+    defaults.setVolatileDomain(argumentDomain, forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(savedArgumentDomain, forName: UserDefaults.argumentDomain) }
+
+    return try await body()
 }

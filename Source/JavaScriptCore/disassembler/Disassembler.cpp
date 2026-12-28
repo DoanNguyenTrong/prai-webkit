@@ -44,15 +44,11 @@ namespace Disassembler {
 
 Lock labelMapLock;
 
-using LabelMap = UncheckedKeyHashMap<void*, Variant<CString, const char*>>;
-LazyNeverDestroyed<LabelMap> labelMap;
+using LabelMap = HashMap<void*, Variant<ASCIICString, const char*>>;
 
 static LabelMap& ensureLabelMap() WTF_REQUIRES_LOCK(labelMapLock)
 {
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [] {
-        labelMap.construct();
-    });
+    static NeverDestroyed<LabelMap> labelMap;
     return labelMap.get();
 }
 
@@ -66,7 +62,7 @@ void disassemble(const CodePtr<DisassemblyPtrTag>& codePtr, size_t size, void* c
     out.printf("%sdisassembly not available for range %p...%p\n", prefix, codePtr.untaggedPtr(), codePtr.untaggedPtr<char*>() + size);
 }
 
-void registerLabel(void* thunkAddress, CString&& label)
+void registerLabel(void* thunkAddress, ASCIICString&& label)
 {
     Locker lock { Disassembler::labelMapLock };
     Disassembler::ensureLabelMap().add(thunkAddress, WTF::move(label));
@@ -85,8 +81,8 @@ const char* labelFor(void* thunkAddress)
     auto it = map.find(thunkAddress);
     if (it == map.end())
         return nullptr;
-    if (std::holds_alternative<CString>(it->value))
-        return std::get<CString>(it->value).data();
+    if (std::holds_alternative<ASCIICString>(it->value))
+        return std::get<ASCIICString>(it->value).data();
     return std::get<const char*>(it->value);
 }
 

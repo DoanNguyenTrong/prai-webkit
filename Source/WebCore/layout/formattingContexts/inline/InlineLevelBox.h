@@ -31,6 +31,7 @@
 #include <WebCore/InlineRect.h>
 #include <WebCore/LayoutBox.h>
 #include <WebCore/LayoutUnits.h>
+#include <WebCore/StyleBaselineShift.h>
 #include <WebCore/StyleLineFitEdge.h>
 #include <WebCore/StyleLineHeight.h>
 #include <WebCore/StylePrimitiveNumericTypes+Evaluation.h>
@@ -38,8 +39,7 @@
 #include <WebCore/StyleWebKitLineBoxContain.h>
 #include <wtf/EnumSet.h>
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
 class LineBox;
 class LineBoxBuilder;
@@ -69,9 +69,12 @@ public:
     bool hasContent() const { return m_hasContent; }
     void setHasContent();
 
-    using VerticalAlignment = Variant<CSS::Keyword::Baseline, CSS::Keyword::Sub, CSS::Keyword::Super, CSS::Keyword::Top, CSS::Keyword::TextTop, CSS::Keyword::Middle, CSS::Keyword::Bottom, CSS::Keyword::TextBottom, CSS::Keyword::WebkitBaselineMiddle, InlineLayoutUnit>;
-    const VerticalAlignment& verticalAlign() const LIFETIME_BOUND { return m_style.verticalAlignment; }
-    bool hasLineBoxRelativeAlignment() const;
+    const WebCore::Style::BaselineShift& baselineShift() const LIFETIME_BOUND { return m_style.baselineShift; }
+    inline InlineLayoutUnit usedBaselineShift(const InlineLevelBox& parentInlineBox) const; // How far baseline-shift raises the box from its alignment point. Zero for line-box-relative values like 'top'.
+
+    AlignmentBaseline alignmentBaseline() const { return m_style.alignmentBaseline; }
+    inline bool hasCSS2AlignmentBaseline() const;
+    inline bool hasLineBoxRelativeAlignment() const;
 
     InlineLayoutUnit preferredLineHeight() const;
     bool isPreferredLineHeightFontMetricsBased() const { return m_style.lineHeight.isNormal(); }
@@ -94,7 +97,6 @@ public:
     bool isRootInlineBox() const { return m_type == Type::RootInlineBox; }
     bool isLineSpanningInlineBox() const { return m_type == Type::LineSpanningInlineBox; }
     bool isAtomicInlineBox() const { return m_type == Type::AtomicInlineBox; }
-    bool isListMarker() const { return isAtomicInlineBox() && layoutBox().isListMarkerBox(); }
     bool isLineBreakBox() const { return m_type == Type::LineBreakBox; }
 
     enum class Type : uint8_t {
@@ -163,7 +165,7 @@ private:
     Type m_type { Type::InlineBox };
 
     struct Style {
-        const FontMetrics& primaryFontMetrics;
+        CheckedRef<const FontMetrics> primaryFontMetrics;
         const WebCore::Style::LineHeight& lineHeight;
         TextBoxTrim textBoxTrim;
         WebCore::Style::TextBoxEdge textBoxEdge;
@@ -171,7 +173,8 @@ private:
         WebCore::Style::ZoomFactor zoomFactor { 1.0f };
         WebCore::Style::WebkitLineBoxContain lineBoxContain;
         InlineLayoutUnit primaryFontSize { 0 };
-        VerticalAlignment verticalAlignment { };
+        const WebCore::Style::BaselineShift& baselineShift;
+        AlignmentBaseline alignmentBaseline { AlignmentBaseline::Baseline };
     };
     Style m_style;
 
@@ -197,23 +200,58 @@ inline InlineLayoutUnit InlineLevelBox::preferredLineHeight() const
         [&](const CSS::Keyword::Normal&) -> InlineLayoutUnit {
             return 0;
         },
-        [&](const WebCore::Style::LineHeight::Fixed& fixed) -> InlineLayoutUnit {
-            return WebCore::Style::evaluate<InlineLayoutUnit>(fixed, m_style.zoomFactor);
+        [&](const WebCore::Style::LineHeight::Length& length) -> InlineLayoutUnit {
+            return WebCore::Style::evaluate<InlineLayoutUnit>(length, m_style.zoomFactor);
         },
-        [&](const WebCore::Style::LineHeight::Percentage& percentage) -> InlineLayoutUnit {
-            return WebCore::Style::evaluate<LayoutUnit>(percentage, LayoutUnit { fontSize() });
-        },
-        [&](const WebCore::Style::LineHeight::Calc& calc) -> InlineLayoutUnit {
-            return WebCore::Style::evaluate<LayoutUnit>(calc, LayoutUnit { fontSize() }, m_style.zoomFactor);
+        [&](const WebCore::Style::LineHeight::Number& number) -> InlineLayoutUnit {
+            return LayoutUnit { number.value * LayoutUnit { fontSize() } };
         }
     );
 }
 
-inline bool InlineLevelBox::hasLineBoxRelativeAlignment() const
+inline InlineLayoutUnit InlineLevelBox::usedBaselineShift(const InlineLevelBox& parentInlineBox) const
 {
-    return WTF::holdsAlternative<CSS::Keyword::Top>(m_style.verticalAlignment)
-        || WTF::holdsAlternative<CSS::Keyword::Bottom>(m_style.verticalAlignment);
+    // A shift of zero is the common case.
+    if (m_style.baselineShift.isZero())
+        return { };
+
+    return WTF::switchOn(m_style.baselineShift,
+        [&](const WebCore::Style::BaselineShift::LengthPercentage& value) -> InlineLayoutUnit {
+            auto basis = [&] { return preferredLineHeight(); };
+            return WebCore::Style::evaluate<InlineLayoutUnit>(value, basis, m_style.zoomFactor);
+        },
+        [&](const CSS::Keyword::Sub&) -> InlineLayoutUnit {
+            return -(parentInlineBox.fontSize() / 5 + 1);
+        },
+        [&](const CSS::Keyword::Super&) -> InlineLayoutUnit {
+            return parentInlineBox.fontSize() / 3 + 1;
+        },
+        [](const CSS::Keyword::Top&) -> InlineLayoutUnit {
+            return { };
+        },
+        [](const CSS::Keyword::Bottom&) -> InlineLayoutUnit {
+            return { };
+        }
+    );
 }
 
+inline bool InlineLevelBox::hasCSS2AlignmentBaseline() const
+{
+    switch (m_style.alignmentBaseline) {
+    case AlignmentBaseline::Baseline:
+    case AlignmentBaseline::Middle:
+    case AlignmentBaseline::TextTop:
+    case AlignmentBaseline::TextBottom:
+    case AlignmentBaseline::WebkitBaselineMiddle:
+        return true;
+    default:
+        return false;
+    }
 }
+
+inline bool InlineLevelBox::hasLineBoxRelativeAlignment() const
+{
+    return m_style.baselineShift.isTop() || m_style.baselineShift.isBottom();
 }
+
+} // namespace WebCore::Layout

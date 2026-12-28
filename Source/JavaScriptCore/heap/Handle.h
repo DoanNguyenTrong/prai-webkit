@@ -44,7 +44,6 @@ template <> class Handle<JSValue>;
 class HandleBase {
     template <typename T> friend class Weak;
     template <typename T, ShouldStrongDestructorGrabLock shouldStrongDestructorGrabLock> friend class Strong;
-    friend class HandleSet;
     friend struct JSCallbackObjectData;
 
 public:
@@ -95,7 +94,7 @@ template <typename Base> struct HandleConverter<Base, Unknown> {
     Handle<JSObject> asObject() const;
     bool isObject() const { return jsValue().isObject(); }
     bool getNumber(double number) const { return jsValue().getNumber(number); }
-    WTF::String getString(JSGlobalObject*) const;
+    RefPtr<WTF::StringImpl> getString(JSGlobalObject*) const;
     bool isUndefinedOrNull() const { return jsValue().isUndefinedOrNull(); }
 
 private:
@@ -126,7 +125,6 @@ protected:
     }
 
 private:
-    friend class HandleSet;
     friend class WeakBlock;
 
     static Handle<T> wrapSlot(HandleSlot slot)

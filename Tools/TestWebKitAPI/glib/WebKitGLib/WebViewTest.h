@@ -24,6 +24,7 @@
 #include <optional>
 #include <wtf/OptionSet.h>
 #include <wtf/text/CString.h>
+#include <wtf/text/UTF8CStringView.h>
 
 class WebViewTest: public Test {
 public:
@@ -39,6 +40,7 @@ public:
     void platformDestroy();
 
     virtual void loadURI(const char* uri);
+    void loadURI(const UTF8CString& uri) { loadURI(uri.legacyCStringPointer()); }
     virtual void loadHtml(const char* html, const char* baseURI, WebKitWebView* = nullptr);
     virtual void loadPlainText(const char* plainText);
     virtual void loadRequest(WebKitURIRequest*);
@@ -79,22 +81,6 @@ public:
         Meta    = 1 << 3
     };
 
-    class NetworkPolicyGuard {
-    public:
-        NetworkPolicyGuard(WebViewTest*, WebKitTLSErrorsPolicy);
-        ~NetworkPolicyGuard();
-
-        void setErrorPolicy(WebKitTLSErrorsPolicy);
-
-    private:
-        WebKitTLSErrorsPolicy m_originalPolicy;
-#if ENABLE(2022_GLIB_API)
-        WebViewTest* m_test;
-#else
-        WebKitWebsiteDataManager* m_manager;
-#endif
-    };
-
     void mouseMoveTo(int x, int y, OptionSet<Modifiers> = OptionSet<Modifiers>());
     void clickMouseButton(int x, int y, MouseButton = MouseButton::Primary, OptionSet<Modifiers> = OptionSet<Modifiers>());
     void keyStroke(unsigned keyVal, OptionSet<Modifiers> = OptionSet<Modifiers>());
@@ -109,11 +95,13 @@ public:
 #endif
 
     JSCValue* runJavaScriptAndWaitUntilFinished(const char* javascript, GError**, WebKitWebView* = nullptr);
+    JSCValue* runJavaScriptAndWaitUntilFinished(UTF8CStringView javascript, GError**, WebKitWebView* = nullptr);
     JSCValue* runJavaScriptAndWaitUntilFinished(const char* javascript, gsize, GError**);
     JSCValue* runJavaScriptFromGResourceAndWaitUntilFinished(const char* resource, GError**);
     JSCValue* runJavaScriptInWorldAndWaitUntilFinished(const char* javascript, const char* world, const char* sourceURI, GError**);
     JSCValue* runAsyncJavaScriptFunctionInWorldAndWaitUntilFinished(const char* body, GVariant* arguments, const char* world, GError**);
-    JSCValue* runJavaScriptWithoutForcedUserGesturesAndWaitUntilFinished(const char* javascript, GError**);
+    JSCValue* runJavaScriptWithoutUserGestureAndWaitUntilFinished(const char* javascript, GError**);
+    JSCValue* runAsyncJavaScriptFunctionWithoutUserGestureAndWaitUntilFinished(const char* body, GVariant* arguments, const char* world, GError**);
     void runJavaScriptAndWait(const char* javascript);
 
     // Javascript result helpers.
@@ -144,11 +132,27 @@ public:
 
     GRefPtr<GDBusProxy> extensionProxy();
 
+    class NetworkPolicyGuard {
+    public:
+        NetworkPolicyGuard(WebViewTest*, WebKitTLSErrorsPolicy);
+        ~NetworkPolicyGuard();
+
+        void setErrorPolicy(WebKitTLSErrorsPolicy);
+
+    private:
+        WebKitTLSErrorsPolicy m_originalPolicy;
+#if ENABLE(2022_GLIB_API)
+        WebViewTest* m_test;
+#else
+        WebKitWebsiteDataManager* m_manager;
+#endif
+    };
+
     GRefPtr<WebKitUserContentManager> m_userContentManager;
     GRefPtr<WebKitWebView> m_webView;
     GMainLoop* m_mainLoop;
-    CString m_activeURI;
-    CString m_expectedTitle;
+    UTF8CString m_activeURI;
+    UTF8CString m_expectedTitle;
     GRefPtr<JSCValue> m_javascriptResult;
     GError** m_javascriptError { nullptr };
     GUniquePtr<char> m_resourceData { nullptr };

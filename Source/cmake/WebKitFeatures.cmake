@@ -43,6 +43,26 @@ macro(WEBKIT_OPTION_DEFAULT_PORT_VALUE _name _public _value)
     set(_WEBKIT_AVAILABLE_OPTIONS_INITIAL_VALUE_${_name} ${_value})
 endmacro()
 
+# Retires options whose value wtf/Platform.h owns on this port. That value can
+# depend on the SDK, so it isn't knowable at configure time: dropping them from
+# the option list keeps cmakeconfig.h from overriding Platform.h, keeps them out
+# of FEATURE_DEFINES, and makes CMake code that reads one fail loudly. The
+# generators get them from the build-time --defines-file instead. Bug 312033.
+macro(WEBKIT_OPTION_OWNED_BY_PLATFORM_H)
+    _ENSURE_OPTION_MODIFICATION_IS_ALLOWED()
+
+    foreach (_platform_h_owned_name ${ARGN})
+        _ENSURE_IS_WEBKIT_OPTION(${_platform_h_owned_name})
+
+        # Don't let a value cached before the option was retired survive.
+        unset(${_platform_h_owned_name} CACHE)
+        unset(${_platform_h_owned_name})
+
+        list(REMOVE_ITEM _WEBKIT_AVAILABLE_OPTIONS ${_platform_h_owned_name})
+        list(REMOVE_ITEM _WEBKIT_CONFIG_FILE_VARIABLES ${_platform_h_owned_name})
+    endforeach ()
+endmacro()
+
 macro(WEBKIT_OPTION_CONFLICT _name _conflict)
     _ENSURE_OPTION_MODIFICATION_IS_ALLOWED()
     _ENSURE_IS_WEBKIT_OPTION(${_name})
@@ -96,20 +116,6 @@ macro(WEBKIT_OPTION_BEGIN)
         set(USE_MIMALLOC_DEFAULT OFF)
         set(ENABLE_C_LOOP_DEFAULT OFF)
         set(ENABLE_SAMPLING_PROFILER_DEFAULT ON)
-    elseif (WTF_CPU_ARM AND WTF_OS_LINUX AND ARM_THUMB2_DETECTED)
-        set(ENABLE_JIT_DEFAULT ON)
-        set(ENABLE_FTL_DEFAULT OFF)
-        set(USE_SYSTEM_MALLOC_DEFAULT OFF)
-        set(USE_MIMALLOC_DEFAULT ON)
-        set(ENABLE_C_LOOP_DEFAULT OFF)
-        set(ENABLE_SAMPLING_PROFILER_DEFAULT ON)
-    elseif (WTF_CPU_MIPS AND WTF_OS_LINUX)
-        set(ENABLE_JIT_DEFAULT OFF)
-        set(ENABLE_FTL_DEFAULT OFF)
-        set(USE_SYSTEM_MALLOC_DEFAULT OFF)
-        set(USE_MIMALLOC_DEFAULT ON)
-        set(ENABLE_C_LOOP_DEFAULT ON)
-        set(ENABLE_SAMPLING_PROFILER_DEFAULT OFF)
     elseif (WTF_CPU_RISCV64)
         set(ENABLE_JIT_DEFAULT ON)
         set(ENABLE_FTL_DEFAULT ON)
@@ -149,18 +155,23 @@ macro(WEBKIT_OPTION_BEGIN)
     # can build it: Clang (not GCC) with a new-enough Swift. Otherwise they stay off;
     # an explicit -D against such a toolchain is rejected in WEBKIT_OPTION_END.
     #
-    # If either value was already set before this point (e.g. by a platform config),
-    # keep whatever is already defined and only fill in the one(s) still unset.
+    # If the value was already set before this point (e.g. by a platform config),
+    # keep whatever is already defined.
     # When cross-building default to off, because the auto-detection here would pick
     # up the host swiftc instead of a cross-aware one and break the target build.
-    if (NOT DEFINED ENABLE_SWIFT_DEMO_URI_SCHEME_DEFAULT OR NOT DEFINED ENABLE_BACK_FORWARD_LIST_SWIFT_DEFAULT)
-        if (CMAKE_CROSSCOMPILING)
+    # Unless the toolchain sets CMAKE_Swift_COMPILER_TARGET for its own swiftc.
+    if (CMAKE_CROSSCOMPILING AND NOT CMAKE_Swift_COMPILER_TARGET)
+        set(_swift_cross_toolchain_unknown TRUE)
+    else ()
+        set(_swift_cross_toolchain_unknown FALSE)
+    endif ()
+    if (NOT DEFINED ENABLE_BACK_FORWARD_LIST_SWIFT_DEFAULT)
+        if (_swift_cross_toolchain_unknown)
             set(_swift_features_default OFF)
         elseif (COMPILER_IS_CLANG)
             _WEBKIT_DETECT_SWIFT_CXX_INTEROP_SUPPORT(_swift_interop_ok)
             if (_swift_interop_ok)
-                # Temporally workaround for enabling Clang on WPE/GTK bots. See: https://webkit.org/b/316878#c15
-                set(_swift_features_default OFF)
+                set(_swift_features_default ON)
             else ()
                 set(_swift_features_default OFF)
             endif ()
@@ -168,11 +179,32 @@ macro(WEBKIT_OPTION_BEGIN)
             set(_swift_features_default OFF)
         endif ()
 
-        if (NOT DEFINED ENABLE_SWIFT_DEMO_URI_SCHEME_DEFAULT)
-            set(ENABLE_SWIFT_DEMO_URI_SCHEME_DEFAULT ${_swift_features_default})
+        set(ENABLE_BACK_FORWARD_LIST_SWIFT_DEFAULT ${_swift_features_default})
+    endif ()
+
+    if (NOT DEFINED ENABLE_JAVASCRIPTCORE_TOOLS)
+        # Currently, libJavaScriptCoreTools relies on Mach API (for the corpse code). Hence,
+        # only Apple platforms are supported. Simulators and MacCatalyst are not supported by design.
+        if (APPLE AND NOT WEBKIT_SDK_IS_SIMULATOR AND NOT WEBKIT_SDK_IS_MACCATALYST)
+            set(ENABLE_JAVASCRIPTCORE_TOOLS ON)
+        else ()
+            set(ENABLE_JAVASCRIPTCORE_TOOLS OFF)
         endif ()
-        if (NOT DEFINED ENABLE_BACK_FORWARD_LIST_SWIFT_DEFAULT)
-            set(ENABLE_BACK_FORWARD_LIST_SWIFT_DEFAULT ${_swift_features_default})
+    endif ()
+    if (NOT APPLE)
+        SET_AND_EXPOSE_TO_BUILD(ENABLE_LIB_JSC_TOOLS ${ENABLE_JAVASCRIPTCORE_TOOLS})
+    endif ()
+
+    # Annotating WTF's ref-counted base classes for Swift needs Swift 6.4 or newer;
+    # older toolchains don't apply the annotation to derived classes. Cocoa ports
+    # gate this in PlatformEnable.h on the SDK version instead.
+    if (NOT DEFINED ENABLE_SWIFT_BASE_CLASS_ANNOTATIONS_DEFAULT)
+        set(ENABLE_SWIFT_BASE_CLASS_ANNOTATIONS_DEFAULT OFF)
+        if (NOT APPLE AND NOT _swift_cross_toolchain_unknown)
+            _WEBKIT_DETECT_SWIFT_VERSION_NUMBER(_swift_version_number)
+            if (_swift_version_number AND _swift_version_number VERSION_GREATER_EQUAL 6.4)
+                set(ENABLE_SWIFT_BASE_CLASS_ANNOTATIONS_DEFAULT ON)
+            endif ()
         endif ()
     endif ()
 
@@ -185,6 +217,7 @@ macro(WEBKIT_OPTION_BEGIN)
     WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_DEFERRED_LINE_ITEM "Toggle Apple Pay deferred line item support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_DEFERRED_PAYMENTS "Toggle Apple Pay deferred payments support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_DELEGATED_REQUEST "Toggle Apple Pay delegated request support" PRIVATE OFF)
+    WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_DELEGATED_WEB_CHECKOUT "Toggle Apple Pay delegated web checkout support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_DISBURSEMENTS "Toggle Apple Pay disbursements support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_INSTALLMENTS "Toggle Apple Pay installments support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_LATER "Toggle Apple Pay Later support" PRIVATE OFF)
@@ -194,6 +227,7 @@ macro(WEBKIT_OPTION_BEGIN)
     WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_PAYMENT_ORDER_DETAILS "Toggle Apple Pay payment order details support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_RECURRING_LINE_ITEM "Toggle Apple Pay recurring line item support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_RECURRING_PAYMENTS "Toggle Apple Pay recurring payments support" PRIVATE OFF)
+    WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_REFERENCE_SESSION "Toggle Apple Pay reference session support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_SELECTED_SHIPPING_METHOD "Toggle Apple Pay selected shipping method support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_SHIPPING_CONTACT_EDITING_MODE "Toggle Apple Pay shipping contact editing mode support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_APPLE_PAY_SHIPPING_METHOD_DATE_COMPONENTS_RANGE "Toggle Apple Pay shipping method date range support" PRIVATE OFF)
@@ -207,6 +241,7 @@ macro(WEBKIT_OPTION_BEGIN)
     WEBKIT_OPTION_DEFINE(ENABLE_BREAKPAD "Toggle breakpad minidump support." PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_BUBBLEWRAP_SANDBOX "Toggle Bubblewrap sandboxing support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_CACHE_PARTITIONING "Toggle cache partitioning support" PRIVATE OFF)
+    WEBKIT_OPTION_DEFINE(ENABLE_CONNECTED_VOLUMETRIC_SCENE "Toggle connected volumetric scene support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_CONTENT_EXTENSIONS "Toggle Content Extensions support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_CONTENT_FILTERING "Toggle content filtering support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_CONTEXT_MENUS "Toggle Context Menu support" PRIVATE ON)
@@ -225,13 +260,14 @@ macro(WEBKIT_OPTION_BEGIN)
     WEBKIT_OPTION_DEFINE(ENABLE_GAMEPAD "Toggle Gamepad support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_GEOLOCATION "Toggle Geolocation support" PRIVATE ON)
     WEBKIT_OPTION_DEFINE(ENABLE_GPU_PROCESS "Toggle GPU Process support" PRIVATE OFF)
+    WEBKIT_OPTION_DEFINE(ENABLE_GPU_PROCESS_SPATIAL_PORTAL "Toggle Spatial CSS Portal support for GPU Process models" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_IMAGE_DIFF "Toggle image diff support for layout tests" PRIVATE ON)
     WEBKIT_OPTION_DEFINE(ENABLE_INSPECTOR_ALTERNATE_DISPATCHERS "Toggle inspector alternate dispatchers support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_INSPECTOR_EXTENSIONS "Toggle inspector web extensions support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_INSPECTOR_TELEMETRY "Toggle inspector telemetry support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_IOS_GESTURE_EVENTS "Toggle iOS gesture events support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_IOS_TOUCH_EVENTS "Toggle iOS touch events support" PRIVATE OFF)
-    WEBKIT_OPTION_DEFINE(ENABLE_IPC_TESTING_SWIFT "Toggle Swift-based IPC testing support" PRIVATE OFF)
+    WEBKIT_OPTION_DEFINE(ENABLE_IPC_TESTING_SWIFT "Toggle Swift-based IPC testing support" PRIVATE ${ENABLE_BACK_FORWARD_LIST_SWIFT_DEFAULT})
     WEBKIT_OPTION_DEFINE(ENABLE_JAVASCRIPT_SHELL "Toggle JavaScript shell and testing support" PRIVATE ON)
     WEBKIT_OPTION_DEFINE(ENABLE_JIT "Toggle JustInTime JavaScript support" PRIVATE ${ENABLE_JIT_DEFAULT})
     WEBKIT_OPTION_DEFINE(ENABLE_LAYOUT_TESTS "Toggle layout test support (DumpRenderTree/WebkitTestRunner)" PRIVATE OFF)
@@ -239,6 +275,7 @@ macro(WEBKIT_OPTION_BEGIN)
     WEBKIT_OPTION_DEFINE(ENABLE_LEGACY_ENCRYPTED_MEDIA "Toggle Legacy EME V2 support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_LLVM_PROFILE_GENERATION "Include LLVM's instrumentation to generate profiles for PGO" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_MALLOC_HEAP_BREAKDOWN "Whether to enable malloc heap breakdown." PRIVATE OFF)
+    WEBKIT_OPTION_DEFINE(ENABLE_MAC_GESTURE_EVENTS "Toggle macOS gesture events support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_MATHML "Toggle MathML support" PRIVATE ON)
     WEBKIT_OPTION_DEFINE(ENABLE_MEDIA_CAPTURE "Toggle Media Capture support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_MEDIA_CONTROLS_CONTEXT_MENUS "Toggle Media controls context menus." PRIVATE OFF)
@@ -267,9 +304,12 @@ macro(WEBKIT_OPTION_BEGIN)
     WEBKIT_OPTION_DEFINE(ENABLE_PDFKIT_PLUGIN "Toggle PDFKit plugin support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_UNIFIED_PDF "Toggle unified PDF support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_PERIODIC_MEMORY_MONITOR "Toggle periodical memory monitor support" PRIVATE OFF)
+    WEBKIT_OPTION_DEFINE(ENABLE_UIPROCESS_PERIODIC_MEMORY_MONITOR "Toggle UIProcess periodic memory monitor support" PRIVATE OFF)
+    WEBKIT_OPTION_DEFINE(ENABLE_PHONE_NUMBER_POSSESSION "Toggle Phone Number Possession API support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_PICTURE_IN_PICTURE_API "Toggle Picture-in-Picture API support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_POINTER_LOCK "Toggle pointer lock support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_PREDEFINED_COLOR_SPACE_DISPLAY_P3 "Toggle display-p3 PredefinedColorSpace enum values" PRIVATE OFF)
+    WEBKIT_OPTION_DEFINE(ENABLE_PREDEFINED_COLOR_SPACE_REC2100 "Toggle rec2100-* PredefinedColorSpace enum values" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_REFTRACKER "Enable debugging tools for tracking RAII objects" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_RELEASE_LOG "Toggle release log support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_REMOTE_INSPECTOR "Toggle remote inspector support" PRIVATE ON)
@@ -283,9 +323,8 @@ macro(WEBKIT_OPTION_BEGIN)
     WEBKIT_OPTION_DEFINE(ENABLE_SPEECH_SYNTHESIS "Toggle Speech Synthesis API support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_SPELLCHECK "Toggle Spellchecking support (requires Enchant)" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_STREAMING_IPC_IN_LOG_FORWARDING "Toggle streaming connection in WebKit::LogStream" PRIVATE OFF)
-    WEBKIT_OPTION_DEFINE(ENABLE_SWIFT_DEMO_URI_SCHEME "Toggle Swift demo URI feature" PRIVATE ${ENABLE_SWIFT_DEMO_URI_SCHEME_DEFAULT})
+    WEBKIT_OPTION_DEFINE(ENABLE_SWIFT_BASE_CLASS_ANNOTATIONS "Toggle Swift reference counting annotations on WTF base classes" PRIVATE ${ENABLE_SWIFT_BASE_CLASS_ANNOTATIONS_DEFAULT})
     WEBKIT_OPTION_DEFINE(ENABLE_TELEPHONE_NUMBER_DETECTION "Toggle telephone number detection support" PRIVATE OFF)
-    WEBKIT_OPTION_DEFINE(ENABLE_TEXT_AUTOSIZING "Toggle automatic text size adjustment support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_THUNDER "Toggle EME V3 Thunder support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_TOUCH_EVENTS "Toggle Touch Events support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_UNIFIED_BUILDS "Toggle unified builds" PRIVATE ${ENABLE_UNIFIED_BUILDS_DEFAULT})
@@ -305,12 +344,15 @@ macro(WEBKIT_OPTION_BEGIN)
     WEBKIT_OPTION_DEFINE(ENABLE_WEBDRIVER_TOUCH_INTERACTIONS "Toggle WebDriver touch interactions" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_WEBDRIVER_WHEEL_INTERACTIONS "Toggle WebDriver wheel interactions" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_WEBGL "Toggle WebGL support" PRIVATE ON)
+    WEBKIT_OPTION_DEFINE(ENABLE_WEBGL_WEBGPU "Toggle the WebGL implementation that runs ANGLE in the Web Process on its WebGPU backend" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_WEBGPU "Toggle WebGPU support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY "Toggle accelerated scrolling support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY "Toggle -webkit-touch-callout CSS property" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_WEBXR "Toggle WebXR support" PRIVATE OFF)
+    WEBKIT_OPTION_DEFINE(ENABLE_WEBXR_ANCHORS "Toggle WebXR Anchors Module support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_WEBXR_HIT_TEST "Toggle WebXR Hit Test Module support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_WEBXR_LAYERS "Toggle WebXR Layers support" PRIVATE OFF)
+    WEBKIT_OPTION_DEFINE(ENABLE_WEBXR_PLANE_DETECTION "Toggle WebXR Plane Detection Module support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_WEB_API_STATISTICS "Toggle Web API statistics support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_WEB_AUDIO "Toggle Web Audio support" PRIVATE ON)
     WEBKIT_OPTION_DEFINE(ENABLE_WEB_AUTHN "Toggle Web AuthN support" PRIVATE OFF)
@@ -321,6 +363,7 @@ macro(WEBKIT_OPTION_BEGIN)
     WEBKIT_OPTION_DEFINE(ENABLE_WRITING_TOOLS "Toggle Writing Tools support" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(ENABLE_XSLT "Toggle XSLT support" PRIVATE ON)
     WEBKIT_OPTION_DEFINE(USE_AVIF "Toggle support for AVIF images." PRIVATE ON)
+    WEBKIT_OPTION_DEFINE(USE_EXTENSIONKIT "Toggle launching the auxiliary processes as ExtensionKit extensions rather than XPC services" PRIVATE OFF)
     WEBKIT_OPTION_DEFINE(USE_LCMS "Toggle support for image color management using libcms2" PRIVATE ON)
     WEBKIT_OPTION_DEFINE(USE_ISO_MALLOC "Toggle IsoMalloc support" PRIVATE ${USE_ISO_MALLOC_DEFAULT})
     WEBKIT_OPTION_DEFINE(USE_JPEGXL "Toggle support for JPEG XL images" PRIVATE ON)
@@ -337,6 +380,8 @@ macro(WEBKIT_OPTION_BEGIN)
     WEBKIT_OPTION_CONFLICT(ENABLE_WEBASSEMBLY ENABLE_C_LOOP)
 
     WEBKIT_OPTION_DEPEND(ENABLE_WEB_RTC ENABLE_MEDIA_STREAM)
+    WEBKIT_OPTION_DEPEND(ENABLE_CONNECTED_VOLUMETRIC_SCENE ENABLE_SPATIAL_PORTAL)
+    WEBKIT_OPTION_DEPEND(ENABLE_PHONE_NUMBER_POSSESSION ENABLE_WEB_AUTHN)
     WEBKIT_OPTION_DEPEND(ENABLE_ENCRYPTED_MEDIA ENABLE_VIDEO)
     WEBKIT_OPTION_DEPEND(ENABLE_LEGACY_ENCRYPTED_MEDIA ENABLE_VIDEO)
     WEBKIT_OPTION_DEPEND(ENABLE_DFG_JIT ENABLE_JIT)
@@ -352,9 +397,13 @@ macro(WEBKIT_OPTION_BEGIN)
     WEBKIT_OPTION_DEPEND(ENABLE_THUNDER ENABLE_ENCRYPTED_MEDIA)
     WEBKIT_OPTION_DEPEND(ENABLE_VIDEO_PRESENTATION_MODE ENABLE_VIDEO)
     WEBKIT_OPTION_DEPEND(ENABLE_VIDEO_USES_ELEMENT_FULLSCREEN ENABLE_VIDEO)
+    WEBKIT_OPTION_DEPEND(ENABLE_WEBGL_WEBGPU ENABLE_WEBGL)
+    WEBKIT_OPTION_DEPEND(ENABLE_WEBGL_WEBGPU ENABLE_WEBGPU)
     WEBKIT_OPTION_DEPEND(ENABLE_WEBXR ENABLE_WEBGL)
+    WEBKIT_OPTION_DEPEND(ENABLE_WEBXR_ANCHORS ENABLE_WEBXR)
     WEBKIT_OPTION_DEPEND(ENABLE_WEBXR_HIT_TEST ENABLE_WEBXR)
     WEBKIT_OPTION_DEPEND(ENABLE_WEBXR_LAYERS ENABLE_WEBXR)
+    WEBKIT_OPTION_DEPEND(ENABLE_WEBXR_PLANE_DETECTION ENABLE_WEBXR)
     WEBKIT_OPTION_DEPEND(USE_SKIA_ENCODERS USE_SKIA)
 endmacro()
 
@@ -397,6 +446,46 @@ macro(_WEBKIT_OPTION_ENFORCE_ALL_CONFLICTS)
     endforeach ()
 endmacro()
 
+# enable_language(Swift) hasn't run yet and gets replaced by swiftc-wrapper
+# anyway, so resolve swiftc from PATH like the wrapper does on non-Apple hosts.
+# Honor SWIFTC first like enable_language(Swift). A cross toolchain sets it, and
+# find_program() could pick a host swiftc from CMAKE_PREFIX_PATH.
+macro(_WEBKIT_FIND_PROBE_SWIFTC _swiftc_var)
+    set(${_swiftc_var} "${CMAKE_Swift_COMPILER}")
+    if (NOT ${_swiftc_var} OR ${_swiftc_var} MATCHES "swiftc-wrapper")
+        if (NOT _WEBKIT_PROBE_SWIFTC AND NOT "$ENV{SWIFTC}" STREQUAL "")
+            get_filename_component(_probe_swiftc "$ENV{SWIFTC}" PROGRAM)
+            if (EXISTS "${_probe_swiftc}")
+                set(_WEBKIT_PROBE_SWIFTC "${_probe_swiftc}" CACHE FILEPATH "swiftc used to probe Swift support")
+            endif ()
+        endif ()
+        find_program(_WEBKIT_PROBE_SWIFTC NAMES swiftc)
+        set(${_swiftc_var} "${_WEBKIT_PROBE_SWIFTC}")
+    endif ()
+endmacro()
+
+# Sets _result_var to the Swift toolchain's version number (e.g. "6.4"), or to an
+# empty string if there is no usable swiftc.
+function(_WEBKIT_DETECT_SWIFT_VERSION_NUMBER _result_var)
+    if (DEFINED SWIFT_DETECTED_VERSION_NUMBER)
+        set(${_result_var} "${SWIFT_DETECTED_VERSION_NUMBER}" PARENT_SCOPE)
+        return ()
+    endif ()
+
+    _WEBKIT_FIND_PROBE_SWIFTC(_swiftc)
+    set(_number "")
+    if (_swiftc)
+        execute_process(COMMAND "${_swiftc}" --version
+            OUTPUT_VARIABLE _version ERROR_QUIET)
+        if (_version MATCHES "Swift version ([0-9]+(\\.[0-9]+)*)")
+            set(_number "${CMAKE_MATCH_1}")
+        endif ()
+    endif ()
+
+    set(SWIFT_DETECTED_VERSION_NUMBER "${_number}" CACHE INTERNAL "Detected Swift toolchain version number")
+    set(${_result_var} "${_number}" PARENT_SCOPE)
+endfunction()
+
 # Probe whether the Swift toolchain is new enough for WebKit's Swift/C++ reverse
 # interop, which needs the -emit-clang-header-min-access frontend flag (first
 # shipped in Swift 6.3; 6.2 and earlier reject it with "unknown argument"). Tests
@@ -406,16 +495,10 @@ endmacro()
 function(_WEBKIT_DETECT_SWIFT_CXX_INTEROP_SUPPORT _result_var)
     if (DEFINED SWIFT_CXX_INTEROP_SUPPORTED)
         set(${_result_var} ${SWIFT_CXX_INTEROP_SUPPORTED} PARENT_SCOPE)
-        return()
+        return ()
     endif ()
 
-    # enable_language(Swift) hasn't run yet and gets replaced by swiftc-wrapper
-    # anyway, so resolve swiftc from PATH like the wrapper does on non-Apple hosts.
-    set(_swiftc "${CMAKE_Swift_COMPILER}")
-    if (NOT _swiftc OR _swiftc MATCHES "swiftc-wrapper")
-        find_program(_WEBKIT_PROBE_SWIFTC NAMES swiftc)
-        set(_swiftc "${_WEBKIT_PROBE_SWIFTC}")
-    endif ()
+    _WEBKIT_FIND_PROBE_SWIFTC(_swiftc)
 
     set(_supported FALSE)
     set(_version "not found")
@@ -483,35 +566,33 @@ macro(WEBKIT_OPTION_END)
     # Swift-emitted C++ thunks rely on Clang ABI details), so refuse to configure
     # a Swift feature under a non-Clang compiler.
     if (NOT COMPILER_IS_CLANG)
-        if (ENABLE_SWIFT_DEMO_URI_SCHEME OR ENABLE_BACK_FORWARD_LIST_SWIFT)
+        if (ENABLE_BACK_FORWARD_LIST_SWIFT OR ENABLE_IPC_TESTING_SWIFT)
             message(FATAL_ERROR
                 "Swift/C++ interop on the GLib ports requires Clang, but the "
                 "configured C++ compiler is ${CMAKE_CXX_COMPILER_ID}. Re-run "
                 "the configure step with CC=clang CXX=clang++, or pass "
-                "-DENABLE_SWIFT_DEMO_URI_SCHEME=OFF "
-                "-DENABLE_BACK_FORWARD_LIST_SWIFT=OFF.")
+                "-DENABLE_BACK_FORWARD_LIST_SWIFT=OFF -DENABLE_IPC_TESTING_SWIFT=OFF.")
         endif ()
     endif ()
 
     # A Swift feature still on with a too-old toolchain was requested explicitly
     # (the default declines to auto-enable it), so fail loudly rather than drop it
     # silently. Apple is gated elsewhere; non-Clang is already rejected above.
-    if (NOT APPLE AND COMPILER_IS_CLANG AND (ENABLE_SWIFT_DEMO_URI_SCHEME OR ENABLE_BACK_FORWARD_LIST_SWIFT))
+    if (NOT APPLE AND COMPILER_IS_CLANG AND (ENABLE_BACK_FORWARD_LIST_SWIFT OR ENABLE_IPC_TESTING_SWIFT))
         _WEBKIT_DETECT_SWIFT_CXX_INTEROP_SUPPORT(_swift_interop_ok)
         if (NOT _swift_interop_ok)
             message(FATAL_ERROR
-                "ENABLE_SWIFT_DEMO_URI_SCHEME / ENABLE_BACK_FORWARD_LIST_SWIFT "
-                "were requested, but the Swift toolchain is too old for WebKit's "
+                "ENABLE_BACK_FORWARD_LIST_SWIFT or ENABLE_IPC_TESTING_SWIFT "
+                "was requested, but the Swift toolchain is too old for WebKit's "
                 "Swift/C++ interop: it lacks the -emit-clang-header-min-access "
                 "frontend flag, first shipped in Swift 6.3 (6.2 and earlier do "
                 "not have it). Detected: ${SWIFT_DETECTED_VERSION}. Install Swift "
                 "6.3 or newer from swift.org and reconfigure, or pass "
-                "-DENABLE_SWIFT_DEMO_URI_SCHEME=OFF "
-                "-DENABLE_BACK_FORWARD_LIST_SWIFT=OFF.")
+                "-DENABLE_BACK_FORWARD_LIST_SWIFT=OFF -DENABLE_IPC_TESTING_SWIFT=OFF.")
         endif ()
     endif ()
 
-    if (ENABLE_SWIFT_DEMO_URI_SCHEME OR ENABLE_BACK_FORWARD_LIST_SWIFT)
+    if (ENABLE_BACK_FORWARD_LIST_SWIFT OR ENABLE_IPC_TESTING_SWIFT)
         set(SWIFT_REQUIRED ON)
     else ()
         set(SWIFT_REQUIRED OFF)

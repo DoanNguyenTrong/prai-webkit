@@ -73,35 +73,35 @@ public:
     bool isSet() const { return kind() != NotSet; }
     bool operator!() const { return !isSet(); }
     
-    const StructureSet& structure() const
+    const StructureSet& structure() const LIFETIME_BOUND
     {
         ASSERT(kind() == Replace || kind() == Setter || kind() == Proxy || kind() == CustomAccessorSetter);
         return m_oldStructure;
     }
     
-    const StructureSet& oldStructure() const
+    const StructureSet& oldStructure() const LIFETIME_BOUND
     {
         ASSERT(kind() == Transition || kind() == Replace || kind() == Setter || kind() == CustomAccessorSetter || kind() == Proxy);
         return m_oldStructure;
     }
     
-    const StructureSet& structureSet() const
+    const StructureSet& structureSet() const LIFETIME_BOUND
     {
         return oldStructure();
     }
     
-    StructureSet& oldStructure()
+    StructureSet& oldStructure() LIFETIME_BOUND
     {
         ASSERT(kind() == Transition || kind() == Replace || kind() == Setter || kind() == CustomAccessorSetter || kind() == Proxy);
         return m_oldStructure;
     }
     
-    StructureSet& structureSet()
+    StructureSet& structureSet() LIFETIME_BOUND
     {
         return oldStructure();
     }
     
-    Structure* NODELETE oldStructureForTransition() const;
+    NODELETE Structure* oldStructureForTransition() const;
     
     Structure* newStructure() const
     {
@@ -109,11 +109,11 @@ public:
         return m_newStructure;
     }
     
-    void NODELETE fixTransitionToReplaceIfNecessary();
+    void fixTransitionToReplaceIfNecessary();
 
-    bool NODELETE writesStructures() const;
-    bool NODELETE reallocatesStorage() const;
-    bool NODELETE makesCalls() const;
+    NODELETE bool writesStructures() const;
+    NODELETE bool reallocatesStorage() const;
+    NODELETE bool makesCalls() const;
     
     const ObjectPropertyConditionSet& conditionSet() const LIFETIME_BOUND { return m_conditionSet; }
     
@@ -139,7 +139,7 @@ public:
     
     DECLARE_VISIT_AGGREGATE;
     template<typename Visitor> void markIfCheap(Visitor&);
-    bool finalize(VM&);
+    bool isStillLive(VM&);
     
     void dump(PrintStream&) const;
     void dumpInContext(PrintStream&, DumpContext*) const;

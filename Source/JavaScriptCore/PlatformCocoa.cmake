@@ -1,9 +1,5 @@
 add_definitions(-D__STDC_WANT_LIB_EXT1__)
 
-target_compile_options(JavaScriptCore PRIVATE
-    "$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:-fno-threadsafe-statics>"
-)
-
 find_library(SECURITY_LIBRARY Security)
 find_library(COREGRAPHICS_LIBRARY CoreGraphics)
 find_library(CORETEXT_LIBRARY CoreText)
@@ -14,7 +10,7 @@ list(APPEND JavaScriptCore_LIBRARIES
 )
 
 target_link_options(JavaScriptCore PRIVATE
-    -Wl,-unexported_symbols_list,${JAVASCRIPTCORE_DIR}/unexported-libc++.txt
+    "LINKER:-unexported_symbols_list,${JAVASCRIPTCORE_DIR}/unexported-libc++.txt"
 )
 
 list(APPEND JavaScriptCore_UNIFIED_SOURCE_LIST_FILES
@@ -32,19 +28,6 @@ list(APPEND JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     inspector/remote/RemoteInspectorConstants.h
 
     inspector/remote/cocoa/RemoteInspectorXPCConnection.h
-)
-
-# Headers Xcode marks Private but cmake omits from JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS.
-list(APPEND JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
-    ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcode.h
-
-    bytecode/DirectEvalCodeCacheInlines.h
-
-    runtime/FractionToDouble.h
-
-    wasm/WasmTypeSectionState.h
-
-    wasm/js/JSWebAssemblyStreamingContextInlines.h
 )
 
 list(REMOVE_ITEM JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
@@ -125,7 +108,6 @@ list(REMOVE_ITEM JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
 
     profiler/ProfilerDumper.h
 
-    runtime/ArrayIteratorPrototype.h
     runtime/BigInteger.h
     runtime/IndexingTypeInlines.h
     runtime/JSSetIteratorInlines.h
@@ -173,4 +155,170 @@ if (NOT EXISTS ${JavaScriptCore_DERIVED_SOURCES_DIR}/InspectorFrontendDispatcher
 endif ()
 if (NOT EXISTS ${JavaScriptCore_DERIVED_SOURCES_DIR}/InspectorProtocolObjects.h)
     file(WRITE ${JavaScriptCore_DERIVED_SOURCES_DIR}/InspectorProtocolObjects.h "#include \"inspector/InspectorProtocolObjects.h\"")
+endif ()
+
+
+if (JavaScriptCore_INSTALL_NAME_DIR)
+    set_target_properties(JavaScriptCore PROPERTIES
+        INSTALL_NAME_DIR "${JavaScriptCore_INSTALL_NAME_DIR}"
+    )
+endif ()
+
+# Used to substitute placeholders in Info.plist.
+set(BUNDLE_VERSION "${MACOSX_FRAMEWORK_BUNDLE_VERSION}")
+set(SHORT_VERSION_STRING "${MACOSX_FRAMEWORK_SHORT_VERSION_STRING}")
+set(PRODUCT_NAME "JavaScriptCore")
+set(PRODUCT_BUNDLE_IDENTIFIER "com.apple.JavaScriptCore")
+
+WEBKIT_PROCESS_INFO_PLIST(${JAVASCRIPTCORE_DIR}/Info.plist ${CMAKE_CURRENT_BINARY_DIR}/JavaScriptCore-Info.plist TARGET JavaScriptCore)
+
+# iOS-family framework packaging (identity, versioning, and the private
+# headers / module maps the iOS framework ships).
+if (WEBKIT_SDK_IS_IOS_FAMILY)
+    set(MACOSX_FRAMEWORK_IDENTIFIER com.apple.JavaScriptCore)
+
+    if (WTF_LIBRARY_TYPE STREQUAL "STATIC")
+        target_link_options(JavaScriptCore PRIVATE
+            "LINKER:-force_load,$<TARGET_FILE:WTF>"
+        )
+    endif ()
+
+    # BrowserEngineCore provides the inline-JIT-permissions API (be_memory_*)
+    # that threadSelfRestrict uses; weak-linked (iOS 17.4+).
+    target_link_options(JavaScriptCore PRIVATE "LINKER:-weak_framework,BrowserEngineCore")
+
+    target_compile_definitions(JavaScriptCore PRIVATE PAS_BMALLOC_HIDDEN=1)
+
+    # arm64e: MacroAssembler.h conditionally includes this via CPU(ARM64E).
+    list(APPEND JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
+        assembler/MacroAssemblerARM64E.h
+        heap/GCSegmentedArrayInlines.h
+    )
+
+    # Build-system scripts that ship as private framework headers.
+    list(APPEND JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
+        Scripts/UpdateContents.py
+        Scripts/cssmin.py
+        Scripts/generate-combined-inspector-json.py
+        Scripts/generate-js-builtins.py
+        Scripts/inline-and-minify-stylesheets-and-scripts.py
+        Scripts/jsmin.py
+        Scripts/lazywriter.py
+        Scripts/make-js-file-arrays.py
+        Scripts/xxd.pl
+
+        Scripts/wkbuiltins/builtins_generate_combined_header.py
+        Scripts/wkbuiltins/builtins_generate_combined_implementation.py
+        Scripts/wkbuiltins/builtins_generate_internals_wrapper_header.py
+        Scripts/wkbuiltins/builtins_generate_internals_wrapper_implementation.py
+        Scripts/wkbuiltins/builtins_generate_separate_header.py
+        Scripts/wkbuiltins/builtins_generate_separate_implementation.py
+        Scripts/wkbuiltins/builtins_generate_wrapper_header.py
+        Scripts/wkbuiltins/builtins_generate_wrapper_implementation.py
+        Scripts/wkbuiltins/builtins_generator.py
+        Scripts/wkbuiltins/builtins_model.py
+        Scripts/wkbuiltins/builtins_templates.py
+        Scripts/wkbuiltins/wkbuiltins.py
+
+        inspector/scripts/generate-inspector-protocol-bindings.py
+
+        inspector/scripts/codegen/cpp_generator.py
+        inspector/scripts/codegen/cpp_generator_templates.py
+        inspector/scripts/codegen/generate_cpp_alternate_backend_dispatcher_header.py
+        inspector/scripts/codegen/generate_cpp_backend_dispatcher_header.py
+        inspector/scripts/codegen/generate_cpp_backend_dispatcher_implementation.py
+        inspector/scripts/codegen/generate_cpp_frontend_dispatcher_header.py
+        inspector/scripts/codegen/generate_cpp_frontend_dispatcher_implementation.py
+        inspector/scripts/codegen/generate_cpp_protocol_types_header.py
+        inspector/scripts/codegen/generate_cpp_protocol_types_implementation.py
+        inspector/scripts/codegen/generate_js_backend_commands.py
+        inspector/scripts/codegen/generate_objc_backend_dispatcher_header.py
+        inspector/scripts/codegen/generate_objc_backend_dispatcher_implementation.py
+        inspector/scripts/codegen/generate_objc_configuration_header.py
+        inspector/scripts/codegen/generate_objc_configuration_implementation.py
+        inspector/scripts/codegen/generate_objc_frontend_dispatcher_implementation.py
+        inspector/scripts/codegen/generate_objc_header.py
+        inspector/scripts/codegen/generate_objc_internal_header.py
+        inspector/scripts/codegen/generate_objc_protocol_type_conversions_header.py
+        inspector/scripts/codegen/generate_objc_protocol_type_conversions_implementation.py
+        inspector/scripts/codegen/generate_objc_protocol_types_implementation.py
+        inspector/scripts/codegen/generator.py
+        inspector/scripts/codegen/generator_templates.py
+        inspector/scripts/codegen/models.py
+        inspector/scripts/codegen/objc_generator.py
+        inspector/scripts/codegen/objc_generator_templates.py
+    )
+
+    configure_file(${JAVASCRIPTCORE_DIR}/JavaScriptCore.modulemap ${CMAKE_BINARY_DIR}/JavaScriptCore/Modules/module.modulemap COPYONLY)
+    configure_file("${JAVASCRIPTCORE_DIR}/JavaScriptCore_Private.modulemap" ${CMAKE_BINARY_DIR}/JavaScriptCore/Modules/module.private.modulemap COPYONLY)
+endif ()
+
+WEBKIT_COPY_FILES(JavaScriptCore_CopyFrameworkSandboxProfile
+    DESTINATION "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/JavaScriptCore.framework/${WEBKIT_FRAMEWORK_RESOURCES_PATH}"
+    FILES ${JAVASCRIPTCORE_DIR}/framework.sb
+    FLATTENED NO_SYMLINK STAMP)
+add_dependencies(JavaScriptCore JavaScriptCore_CopyFrameworkSandboxProfile)
+WEBKIT_ADD_CODE_SIGN_INPUTS(JavaScriptCore ${JavaScriptCore_SCRIPTS} ${JavaScriptCore_SCRIPTS_DIR}/CombinedDomains.json)
+
+list(APPEND JavaScriptCore_PUBLIC_FRAMEWORK_HEADERS
+    API/JSContext.h
+    API/JSExport.h
+    API/JSManagedValue.h
+    API/JSStringRefCF.h
+    API/JSValue.h
+    API/JSVirtualMachine.h
+    API/JavaScriptCore.h
+)
+
+# Private headers the JavaScriptCore_Private module map needs to parse.
+list(APPEND JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
+    API/MARReportCrashPrivate.h
+    API/PASReportCrashPrivate.h
+
+    inspector/augmentable/AlternateDispatchableAgent.h
+    inspector/augmentable/AugmentableInspectorController.h
+)
+
+# Headers that Xcode builds leave out of JavaScriptCore.framework, which the header map still resolves.
+set(JavaScriptCore_PRIVATE_HEADERS
+    API/JSCallbackFunction.h
+
+    runtime/JSSentinel.h
+    runtime/JSSentinelInlines.h
+
+    wasm/js/JSWebAssemblySuspendingWrapper.h
+)
+list(REMOVE_ITEM JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS ${JavaScriptCore_PRIVATE_HEADERS})
+
+# Stage the module maps into the framework bundle so the Swift Clang importer
+# finds JavaScriptCore / JavaScriptCore_Private as modules via -F. Otherwise
+# <JavaScriptCore/*.h> is parsed textually and collides with other importers.
+WEBKIT_COPY_MODULE_MAPS(JavaScriptCore_CopyModules
+    "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/JavaScriptCore.framework/${WEBKIT_FRAMEWORK_VERSION_PATH}Modules"
+    PUBLIC "${JAVASCRIPTCORE_DIR}/JavaScriptCore.modulemap"
+    PRIVATE "${JAVASCRIPTCORE_DIR}/JavaScriptCore_Private.modulemap")
+add_dependencies(JavaScriptCore JavaScriptCore_CopyModules)
+
+if (SWIFT_REQUIRED)
+    target_sources(JavaScriptCore PRIVATE ${JAVASCRIPTCORE_DIR}/JavaScriptCore.swift)
+
+    # An empty list skips generating the Swift -> C++ interop header.
+    set(JavaScriptCore_SWIFT_TYPECHECK_SOURCES "")
+    WEBKIT_SETUP_SWIFT_AND_GENERATE_SWIFT_CPP_INTEROP_HEADER(JavaScriptCore JavaScriptCore
+        "${JavaScriptCore_HEADERS_DIR}"
+        "JavaScriptCoreSwift-Generated.h")
+
+    webkit_target_add_swift_options(JavaScriptCore
+        -enable-library-evolution
+        "-library-level api"
+        -DJSC_SUPPORTS_SWIFT
+    )
+    webkit_target_add_swift_availability_macros(JavaScriptCore)
+
+    # Swift imports the underlying JavaScriptCore Clang module from the build directory.
+    add_dependencies(JavaScriptCore JavaScriptCore_CopyHeaders)
+endif ()
+
+if (WEBKIT_SDK_IS_MACOS AND ENABLE_JAVASCRIPT_SHELL)
+    set(JavaScriptCore_HELPERS jsc)
 endif ()

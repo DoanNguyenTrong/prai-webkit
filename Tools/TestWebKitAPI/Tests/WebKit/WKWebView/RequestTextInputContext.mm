@@ -37,6 +37,7 @@
 #import <WebKit/WKWebViewConfigurationPrivate.h>
 #import <WebKit/WKWebViewPrivateForTesting.h>
 #import <WebKit/_WKTextInputContext.h>
+#import <pal/system/ios/UserInterfaceIdiom.h>
 #import <wtf/RetainPtr.h>
 
 namespace TestWebKitAPI {
@@ -349,7 +350,7 @@ TEST(RequestTextInputContext, FocusedEditableLineWithOnlyLineBreak)
 
     NSArray<_WKTextInputContext *> *contexts = [webView synchronouslyRequestTextInputContextsInRect:[webView bounds]];
     EXPECT_EQ(1UL, contexts.count);
-    EXPECT_EQ(CGRectMake(0, 0, 0, 20), contexts[0].boundingRect);
+    EXPECT_EQ(CGRectMake(0, 0, 0, 18), contexts[0].boundingRect);
 }
 
 TEST(RequestTextInputContext, FocusAfterNavigation)
@@ -526,7 +527,7 @@ TEST(RequestTextInputContext, FocusFieldWithPaddingAndPlaceCaretAtEnd)
     RetainPtr<_WKTextInputContext> inputElement = contexts[0];
 
     CGRect boundingRect = [inputElement boundingRect];
-    CGPoint endPosition = CGPointMake(boundingRect.origin.x + boundingRect.size.width, boundingRect.origin.y);
+    CGPoint endPosition = CGPointMake(boundingRect.origin.x + boundingRect.size.width, boundingRect.origin.y + boundingRect.size.height / 2);
     EXPECT_EQ((UIResponder<UITextInput> *)[webView textInputContentView], [webView synchronouslyFocusTextInputContext:inputElement.get() placeCaretAt:endPosition]);
     EXPECT_WK_STREQ("INPUT", [webView stringByEvaluatingJavaScript:@"document.activeElement.tagName"]);
     EXPECT_EQ(static_cast<int>(exampleTextLength), [[webView objectByEvaluatingJavaScript:@"document.activeElement.selectionStart"] intValue]);
@@ -637,12 +638,22 @@ TEST(RequestTextInputContext, FocusingAssistedElementShouldNotScrollPage)
     EXPECT_EQ(2000, [[webView objectByEvaluatingJavaScript:@"window.scrollY"] intValue]);
 }
 
+static RetainPtr<TestWKWebView> createWebViewWithCompactWidth(WKWebViewConfiguration *configuration)
+{
+    PAL::updateCurrentUserInterfaceIdiom();
+
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration]);
+    [webView traitOverrides].horizontalSizeClass = UIUserInterfaceSizeClassCompact;
+    [webView updateTraitsIfNeeded];
+    return webView;
+}
+
 TEST(RequestTextInputContext, TextInteraction_FocusingReadOnlyElementShouldScrollToReveal)
 {
     IPhoneUserInterfaceSwizzler userInterfaceSwizzler;
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
-    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+    RetainPtr webView = createWebViewWithCompactWidth(configuration);
     [webView synchronouslyLoadHTMLString:applyStyle(@"<body style='height: 4096px'><input id='input'></body>")];
 
     NSArray<_WKTextInputContext *> *contexts = [webView synchronouslyRequestTextInputContextsInRect:[webView bounds]];
@@ -703,7 +714,7 @@ TEST(RequestTextInputContext, TextInteraction_FocusingElementShouldScrollToRevea
     IPhoneUserInterfaceSwizzler userInterfaceSwizzler;
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
-    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+    RetainPtr webView = createWebViewWithCompactWidth(configuration);
     [webView synchronouslyLoadHTMLString:applyStyle(@"<body style='height: 4096px'><input id='input'></body>")];
 
     NSArray<_WKTextInputContext *> *contexts = [webView synchronouslyRequestTextInputContextsInRect:[webView bounds]];
@@ -732,7 +743,7 @@ TEST(RequestTextInputContext, TextInteraction_FocusingElementMultipleTimesShould
     IPhoneUserInterfaceSwizzler userInterfaceSwizzler;
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
-    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+    RetainPtr webView = createWebViewWithCompactWidth(configuration);
     [webView synchronouslyLoadHTMLString:applyStyle(@"<body style='height: 4096px'><input id='input'></body>")];
 
     NSArray<_WKTextInputContext *> *contexts = [webView synchronouslyRequestTextInputContextsInRect:[webView bounds]];
@@ -802,7 +813,7 @@ TEST(RequestTextInputContext, TextInteraction_FocusDefocusFocusAgainShouldScroll
     IPhoneUserInterfaceSwizzler userInterfaceSwizzler;
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
-    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+    RetainPtr webView = createWebViewWithCompactWidth(configuration);
     [webView synchronouslyLoadHTMLString:applyStyle(@"<body style='height: 4096px'><input id='input'></body>")];
 
     NSArray<_WKTextInputContext *> *contexts = [webView synchronouslyRequestTextInputContextsInRect:[webView bounds]];
@@ -872,7 +883,7 @@ TEST(RequestTextInputContext, TextInteraction_FocusingNonAssistedFocusedElementS
     IPhoneUserInterfaceSwizzler userInterfaceSwizzler;
 
     RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
-    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+    RetainPtr webView = createWebViewWithCompactWidth(configuration);
     RetainPtr inputDelegate = adoptNS([[TestInputDelegate alloc] init]);
     [webView _setInputDelegate:inputDelegate.get()];
     [webView synchronouslyLoadHTMLString:applyStyle(@"<body style='height: 4096px'><input id='input'></body>")];

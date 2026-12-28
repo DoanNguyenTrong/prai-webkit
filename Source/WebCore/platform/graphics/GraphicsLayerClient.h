@@ -102,6 +102,12 @@ public:
     // initialized to identity already. Returns false if the layer has no transform.
     virtual bool getCurrentTransform(const GraphicsLayer*, TransformationMatrix&) const { return false; }
 
+#if ENABLE(THREADED_ANIMATIONS)
+    // Provides the time at which the current rendering update started, used as a reference to threaded
+    // animations will move layers to in upcoming frames.
+    virtual std::optional<MonotonicTime> renderingUpdateTimestamp() const { return std::nullopt; }
+#endif
+
     // Allows the client to modify a layer position used during the visibleRect calculation, for example to ignore
     // scroll overhang.
     virtual void customPositionForVisibleRectComputation(const GraphicsLayer*, FloatPoint&) const { }
@@ -111,6 +117,7 @@ public:
     // Page scale factor.
     virtual float pageScaleFactor() const { return 1; }
     virtual float zoomedOutPageScaleFactor() const { return 0; }
+    virtual bool delegatesScaling() const { return false; }
 
     virtual FloatSize enclosingFrameViewVisibleSize() const { return { }; }
 
@@ -131,6 +138,10 @@ public:
     virtual bool useGiantTiles() const { return false; }
     virtual bool cssUnprefixedBackdropFilterEnabled() const { return false; }
 
+#if ENABLE(SPATIAL_SCENE_SELECTION)
+    virtual bool prefersSpatialSceneLayer() const { return false; }
+#endif
+
     virtual bool needsPixelAligment() const { return false; }
 
     virtual bool needsIOSDumpRenderTreeMainFrameRenderViewLayerIsAlwaysOpaqueHack(const GraphicsLayer&) const { return false; }
@@ -144,8 +155,6 @@ public:
 #if ENABLE(RE_DYNAMIC_CONTENT_SCALING)
     virtual bool layerAllowsDynamicContentScaling(const GraphicsLayer*) const { return true; }
 #endif
-
-    virtual bool layerNeedsPlatformContext(const GraphicsLayer&) const { return false; }
 
     virtual bool backdropRootIsOpaque(const GraphicsLayer*) const { return false; }
 

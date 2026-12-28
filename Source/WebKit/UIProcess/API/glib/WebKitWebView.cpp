@@ -77,7 +77,6 @@
 #include "WebKitWindowPropertiesPrivate.h"
 #include "WebPageMessages.h"
 #include <JavaScriptCore/APICast.h>
-#include <JavaScriptCore/JSRetainPtr.h>
 #include <WebCore/CertificateInfo.h>
 #include <WebCore/FloatPoint.h>
 #include <WebCore/FloatSize.h>
@@ -85,6 +84,7 @@
 #include <WebCore/RunJavaScriptParameters.h>
 #include <WebCore/SharedBuffer.h>
 #include <WebCore/URLSoup.h>
+#include <glib-object.h>
 #include <glib/gi18n-lib.h>
 #include <jsc/JSCContextPrivate.h>
 #include <libsoup/soup.h>
@@ -92,12 +92,13 @@
 #include <wtf/StdLibExtras.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/URL.h>
+#include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/GSpanExtras.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/glib/WTFGType.h>
-#include <wtf/text/CStringView.h>
 #include <wtf/text/StringBuilder.h>
+#include <wtf/text/UTF8CStringView.h>
 
 #if ENABLE(POINTER_LOCK)
 #include "WebKitPointerLockPermissionRequest.h"
@@ -132,10 +133,15 @@
 #endif
 
 #if ENABLE(2022_GLIB_API)
+#include "WebKitApplicationManifestPrivate.h"
 #include "WebKitImagePrivate.h"
 #include "WebKitNetworkSessionPrivate.h"
 #else
 #include "WebKitJavascriptResultPrivate.h"
+#endif
+
+#if ENABLE(WK_WEB_EXTENSIONS)
+#include "WebKitWebExtensionContextPrivate.h"
 #endif
 
 using namespace WebKit;
@@ -200,9 +206,7 @@ enum {
 
     SHOW_NOTIFICATION,
 
-#if PLATFORM(GTK)
     RUN_COLOR_CHOOSER,
-#endif
     SHOW_OPTION_MENU,
 
     USER_MESSAGE_RECEIVED,
@@ -243,6 +247,7 @@ enum {
     PROP_MAGNIFICATION,
     PROP_IS_LOADING,
     PROP_IS_PLAYING_AUDIO,
+    PROP_HAS_PROTECTED_MEDIA,
 #if !ENABLE(2022_GLIB_API)
     PROP_IS_EPHEMERAL,
 #endif
@@ -266,6 +271,10 @@ enum {
 
 #if ENABLE(2022_GLIB_API)
     PROP_PAGE_ICONS,
+#endif
+
+#if ENABLE(WK_WEB_EXTENSIONS)
+    PROP_WEB_EXTENSION_CONTEXT,
 #endif
 
     N_PROPERTIES,
@@ -387,9 +396,9 @@ struct _WebKitWebViewPrivate {
 
     RefPtr<API::PageConfiguration> configurationForNextRelatedView;
     WebKitWebView* relatedView;
-    CString title;
-    CString customTextEncoding;
-    CString activeURI;
+    UTF8CString title;
+    UTF8CString customTextEncoding;
+    UTF8CString activeURI;
     bool isActiveURIChangeBlocked;
     bool isLoading;
 #if !ENABLE(2022_GLIB_API)
@@ -433,7 +442,7 @@ struct _WebKitWebViewPrivate {
 #endif
     GRefPtr<GCancellable> faviconCancellable;
 
-    CString faviconURI;
+    UTF8CString faviconURI;
     unsigned long faviconChangedHandlerID;
 #endif
 
@@ -451,12 +460,15 @@ struct _WebKitWebViewPrivate {
 #endif
     GRefPtr<WebKitWebsitePolicies> websitePolicies;
 
-    CString defaultContentSecurityPolicy;
+    UTF8CString defaultContentSecurityPolicy;
     WebKitWebExtensionMode webExtensionMode;
 
     bool isWebProcessResponsive;
 #if ENABLE(WEBXR) && USE(OPENXR)
     bool isImmersiveModeEnabled;
+#endif
+#if ENABLE(WK_WEB_EXTENSIONS)
+    GWeakPtr<WebKitWebExtensionContext> webExtensionContext;
 #endif
 };
 
@@ -497,7 +509,7 @@ void PageLoadStateObserver::didChangeIsLoading()
 
 void PageLoadStateObserver::didChangeTitle()
 {
-    m_webView->priv->title = getPage(m_webView).pageLoadState().title().utf8();
+    m_webView->priv->title = makeUTF8CString(getPage(m_webView).pageLoadState().title());
     g_object_notify_by_pspec(G_OBJECT(m_webView), sObjProperties[PROP_TITLE]);
     g_object_thaw_notify(G_OBJECT(m_webView));
 }
@@ -513,7 +525,7 @@ void PageLoadStateObserver::didChangeActiveURL()
 {
     if (m_webView->priv->isActiveURIChangeBlocked)
         return;
-    m_webView->priv->activeURI = getPage(m_webView).pageLoadState().activeURL().string().utf8();
+    m_webView->priv->activeURI = makeUTF8CString(getPage(m_webView).pageLoadState().activeURL().string());
     g_object_notify_by_pspec(G_OBJECT(m_webView), sObjProperties[PROP_URI]);
     g_object_thaw_notify(G_OBJECT(m_webView));
 }
@@ -521,6 +533,11 @@ void PageLoadStateObserver::didChangeActiveURL()
 void webkitWebViewIsPlayingAudioChanged(WebKitWebView* webView)
 {
     g_object_notify_by_pspec(G_OBJECT(webView), sObjProperties[PROP_IS_PLAYING_AUDIO]);
+}
+
+void webkitWebViewHasProtectedMediaChanged(WebKitWebView* webView)
+{
+    g_object_notify_by_pspec(G_OBJECT(webView), sObjProperties[PROP_HAS_PROTECTED_MEDIA]);
 }
 
 void webkitWebViewMediaCaptureStateDidChange(WebKitWebView* webView, WebCore::MediaProducer::MediaStateFlags mediaStateFlags)
@@ -551,6 +568,16 @@ GRefPtr<WebKitOptionMenu> WebKitWebViewClient::showOptionMenu(WebKitPopupMenu& p
     if (webkitWebViewShowOptionMenu(WEBKIT_WEB_VIEW(m_webView), rect, menu.get()))
         return menu;
     return nullptr;
+}
+
+void WebKitWebViewClient::requestClipboardPermission(WebKitClipboardPermissionRequest* request)
+{
+    webkitWebViewMakePermissionRequest(WEBKIT_WEB_VIEW(m_webView), WEBKIT_PERMISSION_REQUEST(request));
+}
+
+bool WebKitWebViewClient::runColorChooser(WebKitColorChooserRequest* request)
+{
+    return webkitWebViewEmitRunColorChooser(m_webView, request);
 }
 
 void WebKitWebViewClient::frameDisplayed(WKWPE::View&)
@@ -717,6 +744,13 @@ static WebKitFaviconDatabase* webkitWebViewGetFaviconDatabase(WebKitWebView* web
 }
 #endif // PLATFORM(GTK) || ENABLE(2021_GLIB_API)
 
+#if ENABLE(WK_WEB_EXTENSIONS)
+WebKitWebExtensionContext* webkitWebViewGetWebExtensionContext(WebKitWebView *webView)
+{
+    return webView->priv->webExtensionContext.get();
+}
+#endif
+
 #if PLATFORM(GTK)
 static void enableBackForwardNavigationGesturesChanged(WebKitSettings* settings, GParamSpec*, WebKitWebView* webView)
 {
@@ -773,24 +807,24 @@ static void webkitWebViewRequestFavicon(WebKitWebView* webView)
         return;
 
     priv->faviconCancellable = adoptGRef(g_cancellable_new());
-    webkitFaviconDatabaseGetFaviconInternal(database, priv->activeURI.data(), webkitWebViewIsEphemeral(webView), priv->faviconCancellable.get(), gotFaviconCallback, webView);
+    webkitFaviconDatabaseGetFaviconInternal(database, priv->activeURI, webkitWebViewIsEphemeral(webView), priv->faviconCancellable.get(), gotFaviconCallback, webView);
 }
 
-static void webkitWebViewUpdateFaviconURI(WebKitWebView* webView, const char* faviconURI)
+static void webkitWebViewUpdateFaviconURI(WebKitWebView* webView, UTF8CString&& faviconURI)
 {
     if (webView->priv->faviconURI == faviconURI)
         return;
 
-    webView->priv->faviconURI = faviconURI;
+    webView->priv->faviconURI = WTF::move(faviconURI);
     webkitWebViewRequestFavicon(webView);
 }
 
 static void faviconChangedCallback(WebKitFaviconDatabase*, const char* pageURI, const char* faviconURI, WebKitWebView* webView)
 {
-    if (webView->priv->activeURI != pageURI)
+    if (webView->priv->activeURI != UTF8CString::unsafeFromUTF8(pageURI))
         return;
 
-    webkitWebViewUpdateFaviconURI(webView, faviconURI);
+    webkitWebViewUpdateFaviconURI(webView, UTF8CString::unsafeFromUTF8(faviconURI));
 }
 #endif // PLATFORM(GTK)
 
@@ -890,8 +924,22 @@ static Ref<API::PageConfiguration> webkitWebViewCreatePageConfiguration(WebKitWe
         break;
     }
 
+#if ENABLE(WK_WEB_EXTENSIONS)
+    if (WebKitWebExtensionContext *ctx = webkitWebViewGetWebExtensionContext(webView); priv->webExtensionMode != WEBKIT_WEB_EXTENSION_MODE_NONE && ctx) {
+        RefPtr<WebExtensionContext> context = webkitWebExtensionContextToImpl(ctx);
+        pageConfiguration->setCrossOriginAccessControlCheckEnabled(false);
+        pageConfiguration->setProcessDisplayName(context->processDisplayName());
+        pageConfiguration->setRequiredWebExtensionBaseURL(URL(context->baseURL()));
+        pageConfiguration->setShouldRelaxThirdPartyCookieBlocking(WebCore::ShouldRelaxThirdPartyCookieBlocking::Yes);
+
+        pageConfiguration->setMaskedURLSchemes({ });
+
+        pageConfiguration->setCORSDisablingPatterns(context->corsDisablingPatterns());
+    }
+#endif
+
     if (!priv->defaultContentSecurityPolicy.isNull())
-        pageConfiguration->setOverrideContentSecurityPolicy(String::fromUTF8(priv->defaultContentSecurityPolicy.data()));
+        pageConfiguration->setOverrideContentSecurityPolicy(String { priv->defaultContentSecurityPolicy });
 
 #if ENABLE(2022_GLIB_API)
     auto* manager = webkit_network_session_get_website_data_manager(priv->networkSession.get());
@@ -923,7 +971,9 @@ static void webkitWebViewCreatePage(WebKitWebView* webView, Ref<API::PageConfigu
 #endif
 #endif
 #if USE(LIBWPE)
+    ALLOW_DEPRECATED_DECLARATIONS_BEGIN
     webView->priv->view = WKWPE::ViewLegacy::create(webkit_web_view_backend_get_wpe_backend(webView->priv->backend.get()), configuration.get());
+    ALLOW_DEPRECATED_DECLARATIONS_END
 #endif
 #endif
 }
@@ -1011,6 +1061,10 @@ static void webkitWebViewConstructed(GObject* object)
     }
 #endif
 
+#if ENABLE(WK_WEB_EXTENSIONS)
+    if (!priv->websitePolicies && priv->webExtensionMode != WEBKIT_WEB_EXTENSION_MODE_NONE)
+        priv->websitePolicies = adoptGRef(webkit_website_policies_new_with_policies("autoplay", WEBKIT_AUTOPLAY_ALLOW, nullptr));
+#endif
     if (!priv->websitePolicies)
         priv->websitePolicies = adoptGRef(webkit_website_policies_new());
 
@@ -1149,8 +1203,13 @@ static void webkitWebViewSetProperty(GObject* object, guint propId, const GValue
         webView->priv->webExtensionMode = static_cast<WebKitWebExtensionMode>(g_value_get_enum(value));
         break;
     case PROP_DEFAULT_CONTENT_SECURITY_POLICY:
-        webView->priv->defaultContentSecurityPolicy = CString(g_value_get_string(value));
+        webView->priv->defaultContentSecurityPolicy = UTF8CString::unsafeFromUTF8(g_value_get_string(value));
         break;
+#if ENABLE(WK_WEB_EXTENSIONS)
+    case PROP_WEB_EXTENSION_CONTEXT:
+        webView->priv->webExtensionContext.reset(static_cast<WebKitWebExtensionContext*>(g_value_get_object(value)));
+        break;
+#endif
     default:
         G_OBJECT_WARN_INVALID_PROPERTY_ID(object, propId, paramSpec);
     }
@@ -1188,7 +1247,7 @@ static void webkitWebViewGetProperty(GObject* object, guint propId, GValue* valu
         break;
 #endif
     case PROP_TITLE:
-        g_value_set_string(value, webView->priv->title.data());
+        gValueSetString(value, webView->priv->title);
         break;
     case PROP_ESTIMATED_LOAD_PROGRESS:
         g_value_set_double(value, webkit_web_view_get_estimated_load_progress(webView));
@@ -1216,6 +1275,9 @@ static void webkitWebViewGetProperty(GObject* object, guint propId, GValue* valu
         break;
     case PROP_IS_PLAYING_AUDIO:
         g_value_set_boolean(value, webkit_web_view_is_playing_audio(webView));
+        break;
+    case PROP_HAS_PROTECTED_MEDIA:
+        g_value_set_boolean(value, webkit_web_view_has_protected_media(webView));
         break;
 #if !ENABLE(2022_GLIB_API)
     case PROP_IS_EPHEMERAL:
@@ -1276,6 +1338,11 @@ static void webkitWebViewGetProperty(GObject* object, guint propId, GValue* valu
 #if ENABLE(2022_GLIB_API)
     case PROP_PAGE_ICONS:
         g_value_set_boxed(value, webkit_web_view_get_page_icons(webView));
+        break;
+#endif
+#if ENABLE(WK_WEB_EXTENSIONS)
+    case PROP_WEB_EXTENSION_CONTEXT:
+        g_value_set_object(value, webkitWebViewGetWebExtensionContext(webView));
         break;
 #endif
     default:
@@ -1344,19 +1411,23 @@ static void webkit_web_view_class_init(WebKitWebViewClass* webViewClass)
 
 #if PLATFORM(WPE)
 #if USE(LIBWPE)
+    ALLOW_DEPRECATED_DECLARATIONS_BEGIN
     /**
      * WebKitWebView:backend:
      *
      * The #WebKitWebViewBackend of the view.
      *
      * Since: 2.20
+     *
+     * Deprecated: 2.56: Use WPE Platform API instead.
      */
     sObjProperties[PROP_BACKEND] =
         g_param_spec_boxed(
             "backend",
             nullptr, nullptr,
             WEBKIT_TYPE_WEB_VIEW_BACKEND,
-            static_cast<GParamFlags>(WEBKIT_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY));
+            static_cast<GParamFlags>(WEBKIT_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_DEPRECATED));
+    ALLOW_DEPRECATED_DECLARATIONS_END
 #endif
 #if ENABLE(WPE_PLATFORM)
     /**
@@ -1583,6 +1654,25 @@ static void webkit_web_view_class_init(WebKitWebViewClass* webViewClass)
     sObjProperties[PROP_IS_PLAYING_AUDIO] =
         g_param_spec_boolean(
             "is-playing-audio",
+            nullptr, nullptr,
+            FALSE,
+            WEBKIT_PARAM_READABLE);
+
+    /**
+     * WebKitWebView:has-protected-media:
+     *
+     * Whether a page in the #WebKitWebView has a media element with
+     * Encrypted Media Extensions (EME) MediaKeys attached, i.e. it may be
+     * presenting DRM-protected content. This property becomes %TRUE as soon
+     * as MediaKeys are attached to a media element, independently of whether
+     * playback is running, and is set back to %FALSE once no media element
+     * has MediaKeys attached anymore.
+     *
+     * Since: 2.56
+     */
+    sObjProperties[PROP_HAS_PROTECTED_MEDIA] =
+        g_param_spec_boolean(
+            "has-protected-media",
             nullptr, nullptr,
             FALSE,
             WEBKIT_PARAM_READABLE);
@@ -1871,6 +1961,24 @@ static void webkit_web_view_class_init(WebKitWebViewClass* webViewClass)
         nullptr, nullptr,
         FALSE,
         WEBKIT_PARAM_READABLE);
+
+#if ENABLE(WK_WEB_EXTENSIONS)
+    /**
+     * WebKitWebView:web-extension-context:
+     *
+     * The #WebKitWebExtensionContext this web view belongs to.
+     *
+     * It is likely that #WebKitWebExtensionContext or #WebKitWebView:web-extension-mode should be used instead.
+     *
+     * Since: 2.56
+     */
+    sObjProperties[PROP_WEB_EXTENSION_CONTEXT] =
+    g_param_spec_object(
+        "web-extension-context",
+        nullptr, nullptr,
+        WEBKIT_TYPE_WEB_EXTENSION_CONTEXT,
+        static_cast<GParamFlags>(WEBKIT_PARAM_WRITABLE | G_PARAM_CONSTRUCT_ONLY));
+#endif
 
     g_object_class_install_properties(gObjectClass, N_PROPERTIES, sObjProperties.data());
 
@@ -2588,44 +2696,7 @@ static void webkit_web_view_class_init(WebKitWebViewClass* webViewClass)
         G_TYPE_BOOLEAN, 1,
         WEBKIT_TYPE_NOTIFICATION);
 
-#if PLATFORM(GTK)
-     /**
-      * WebKitWebView::run-color-chooser:
-      * @web_view: the #WebKitWebView on which the signal is emitted
-      * @request: a #WebKitColorChooserRequest
-      *
-      * This signal is emitted when the user interacts with a <input
-      * type='color' /> HTML element, requesting from WebKit to show
-      * a dialog to select a color. To let the application know the details of
-      * the color chooser, as well as to allow the client application to either
-      * cancel the request or perform an actual color selection, the signal will
-      * pass an instance of the #WebKitColorChooserRequest in the @request
-      * argument.
-      *
-      * It is possible to handle this request asynchronously by increasing the
-      * reference count of the request.
-      *
-      * The default signal handler will asynchronously run a regular
-      * #GtkColorChooser for the user to interact with.
-      *
-      * Returns: %TRUE to stop other handlers from being invoked for the event.
-      *   %FALSE to propagate the event further.
-      *
-      * Since: 2.8
-      */
-    signals[RUN_COLOR_CHOOSER] = g_signal_new(
-        "run-color-chooser",
-        G_TYPE_FROM_CLASS(webViewClass),
-        G_SIGNAL_RUN_LAST,
-        G_STRUCT_OFFSET(WebKitWebViewClass, run_color_chooser),
-        g_signal_accumulator_true_handled, nullptr,
-        g_cclosure_marshal_generic,
-        G_TYPE_BOOLEAN, 1,
-        WEBKIT_TYPE_COLOR_CHOOSER_REQUEST);
-#endif // PLATFORM(GTK)
-
-    // This signal is different for WPE and GTK, so it's declared in
-    // WebKitWebView[Gtk,WPE].cpp to ensure we don't break the introspection.
+    signals[RUN_COLOR_CHOOSER] = createRunColorChooserSignal(webViewClass);
     signals[SHOW_OPTION_MENU] = createShowOptionMenuSignal(webViewClass);
 
     /**
@@ -2733,7 +2804,7 @@ void webkitWebViewWillStartLoad(WebKitWebView* webView)
 
     GUniquePtr<GError> error(g_error_new_literal(WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED, _("Load request cancelled")));
     webkitWebViewLoadFailed(webView, pageLoadState.isProvisional() ? WEBKIT_LOAD_STARTED : WEBKIT_LOAD_COMMITTED,
-        pageLoadState.isProvisional() ? pageLoadState.provisionalURL().string().utf8().data() : pageLoadState.url().string().utf8().data(),
+        pageLoadState.isProvisional() ? pageLoadState.provisionalURL().string() : pageLoadState.url().string(),
         error.get());
 }
 
@@ -2752,7 +2823,7 @@ void webkitWebViewLoadChanged(WebKitWebView* webView, WebKitLoadEvent loadEvent,
         webView->priv->isActiveURIChangeBlocked = false;
         break;
     case WEBKIT_LOAD_COMMITTED: {
-        auto activeURL = getPage(webView).pageLoadState().activeURL().string().utf8();
+        auto activeURL = makeUTF8CString(getPage(webView).pageLoadState().activeURL().string());
         // Active URL is trusted now. If it's different to our active URI, due to the
         // update block before WEBKIT_LOAD_STARTED, we update it here to be in sync
         // again with the page load state.
@@ -2762,8 +2833,8 @@ void webkitWebViewLoadChanged(WebKitWebView* webView, WebKitLoadEvent loadEvent,
         }
 #if PLATFORM(GTK)
         if (auto* database = webkitWebViewGetFaviconDatabase(webView)) {
-            GUniquePtr<char> faviconURI(webkit_favicon_database_get_favicon_uri(database, priv->activeURI.data()));
-            webkitWebViewUpdateFaviconURI(webView, faviconURI.get());
+            GUniquePtr<char> faviconURI(webkit_favicon_database_get_favicon_uri(database, priv->activeURI.legacyCStringPointer()));
+            webkitWebViewUpdateFaviconURI(webView, UTF8CString::unsafeFromUTF8(faviconURI.get()));
         }
 #endif
         break;
@@ -2778,16 +2849,16 @@ void webkitWebViewLoadChanged(WebKitWebView* webView, WebKitLoadEvent loadEvent,
     g_signal_emit(webView, signals[LOAD_CHANGED], 0, loadEvent);
 }
 
-void webkitWebViewLoadFailed(WebKitWebView* webView, WebKitLoadEvent loadEvent, const char* failingURI, GError *error)
+void webkitWebViewLoadFailed(WebKitWebView* webView, WebKitLoadEvent loadEvent, const String& failingURI, GError *error)
 {
     webkitWebViewCompleteAuthenticationRequest(webView);
 
     gboolean returnValue;
-    g_signal_emit(webView, signals[LOAD_FAILED], 0, loadEvent, failingURI, error, &returnValue);
+    gSignalEmit(webView, signals[LOAD_FAILED], 0, loadEvent, makeUTF8CString(failingURI), error, &returnValue);
     g_signal_emit(webView, signals[LOAD_CHANGED], 0, WEBKIT_LOAD_FINISHED);
 }
 
-void webkitWebViewLoadFailedWithTLSErrors(WebKitWebView* webView, const char* failingURI, GError* error, GTlsCertificateFlags tlsErrors, GTlsCertificate* certificate)
+void webkitWebViewLoadFailedWithTLSErrors(WebKitWebView* webView, const String& failingURI, GError* error, GTlsCertificateFlags tlsErrors, GTlsCertificate* certificate)
 {
     webkitWebViewCompleteAuthenticationRequest(webView);
 
@@ -2798,17 +2869,18 @@ void webkitWebViewLoadFailedWithTLSErrors(WebKitWebView* webView, const char* fa
     WebKitTLSErrorsPolicy tlsErrorsPolicy = webkit_website_data_manager_get_tls_errors_policy(websiteDataManager);
 #endif
     if (tlsErrorsPolicy == WEBKIT_TLS_ERRORS_POLICY_FAIL) {
+        auto failingURIUTF8 = makeUTF8CString(failingURI);
         gboolean returnValue;
-        g_signal_emit(webView, signals[LOAD_FAILED_WITH_TLS_ERRORS], 0, failingURI, certificate, tlsErrors, &returnValue);
+        gSignalEmit(webView, signals[LOAD_FAILED_WITH_TLS_ERRORS], 0, failingURIUTF8, certificate, tlsErrors, &returnValue);
         if (!returnValue)
-            g_signal_emit(webView, signals[LOAD_FAILED], 0, WEBKIT_LOAD_STARTED, failingURI, error, &returnValue);
+            gSignalEmit(webView, signals[LOAD_FAILED], 0, WEBKIT_LOAD_STARTED, failingURIUTF8, error, &returnValue);
     }
 
     g_signal_emit(webView, signals[LOAD_CHANGED], 0, WEBKIT_LOAD_FINISHED);
 }
 
 #if PLATFORM(GTK) || ENABLE(2022_GLIB_API)
-void webkitWebViewGetLoadDecisionForIcons(WebKitWebView* webView, const HashMap<CallbackID, WebCore::LinkIcon>& icons, CompletionHandler<void(HashSet<WebKit::CallbackID>&&)>&& completionHandler)
+void webkitWebViewGetLoadDecisionForIcons(WebKitWebView* webView, const Vector<std::pair<CallbackID, WebCore::LinkIcon>>& icons, CompletionHandler<void(HashSet<WebKit::CallbackID>&&)>&& completionHandler)
 {
     struct CallbackAggregator final : public ThreadSafeRefCounted<CallbackAggregator>  {
         explicit CallbackAggregator(CompletionHandler<void(HashSet<WebKit::CallbackID>&&)>&& completionHandler)
@@ -2832,7 +2904,7 @@ void webkitWebViewGetLoadDecisionForIcons(WebKitWebView* webView, const HashMap<
         return;
 
     const auto isEphemeral = webkitWebViewIsEphemeral(webView);
-    const auto& activeURL = getPage(webView).pageLoadState().activeURL().string();
+    String activeURL = getPage(webView).pageLoadState().activeURL().string();
     for (const auto& [identifier, icon] : icons) {
         // FIXME: Maybe we should consider other icon types as loadable.
         if (!icon.url.protocolIsInHTTPFamily() || icon.type != LinkIconType::Favicon)
@@ -2853,7 +2925,7 @@ void webkitWebViewUpdatePageIcons(WebKitWebView *webView)
         return;
 
     auto cancellable = adoptGRef(g_cancellable_new());
-    webkit_favicon_database_get_page_icons(database, getPage(webView).pageLoadState().activeURL().string().utf8().data(), cancellable.get(), [](GObject* database, GAsyncResult* result, gpointer userData) {
+    webkit_favicon_database_get_page_icons(database, makeUTF8CString(getPage(webView).pageLoadState().activeURL().string()).legacyCStringPointer(), cancellable.get(), [](GObject* database, GAsyncResult* result, gpointer userData) {
         auto webView = adoptGRef(WEBKIT_WEB_VIEW(userData));
 
         GUniqueOutPtr<GError> error;
@@ -2891,6 +2963,7 @@ RefPtr<WebPageProxy> webkitWebViewCreateNewPage(WebKitWebView* webView, Ref<API:
 
     Ref newPage = getPage(newWebView);
     ASSERT(newPage->configuration().windowFeatures());
+    newPage->setPlatformView(newWebView);
     webkitWindowPropertiesUpdateFromWebWindowFeatures(newWebView->priv->windowProperties.get(), *newPage->configuration().windowFeatures());
     return newPage;
 }
@@ -2930,7 +3003,7 @@ void webkitWebViewClosePage(WebKitWebView* webView)
     g_signal_emit(webView, signals[CLOSE], 0, NULL);
 }
 
-void webkitWebViewRunJavaScriptAlert(WebKitWebView* webView, const CString& message, Function<void()>&& completionHandler)
+void webkitWebViewRunJavaScriptAlert(WebKitWebView* webView, const UTF8CString& message, Function<void()>&& completionHandler)
 {
     ASSERT(!webView->priv->currentScriptDialog);
     webView->priv->currentScriptDialog = webkitScriptDialogCreate(WEBKIT_SCRIPT_DIALOG_ALERT, message, { }, [webView, completionHandler = WTF::move(completionHandler)](bool, const String&) {
@@ -2942,7 +3015,7 @@ void webkitWebViewRunJavaScriptAlert(WebKitWebView* webView, const CString& mess
     webkit_script_dialog_unref(webView->priv->currentScriptDialog);
 }
 
-void webkitWebViewRunJavaScriptConfirm(WebKitWebView* webView, const CString& message, Function<void(bool)>&& completionHandler)
+void webkitWebViewRunJavaScriptConfirm(WebKitWebView* webView, const UTF8CString& message, Function<void(bool)>&& completionHandler)
 {
     ASSERT(!webView->priv->currentScriptDialog);
     webView->priv->currentScriptDialog = webkitScriptDialogCreate(WEBKIT_SCRIPT_DIALOG_CONFIRM, message, { }, [webView, completionHandler = WTF::move(completionHandler)](bool result, const String&) {
@@ -2954,7 +3027,7 @@ void webkitWebViewRunJavaScriptConfirm(WebKitWebView* webView, const CString& me
     webkit_script_dialog_unref(webView->priv->currentScriptDialog);
 }
 
-void webkitWebViewRunJavaScriptPrompt(WebKitWebView* webView, const CString& message, const CString& defaultText, Function<void(const String&)>&& completionHandler)
+void webkitWebViewRunJavaScriptPrompt(WebKitWebView* webView, const UTF8CString& message, const UTF8CString& defaultText, Function<void(const String&)>&& completionHandler)
 {
     ASSERT(!webView->priv->currentScriptDialog);
     webView->priv->currentScriptDialog = webkitScriptDialogCreate(WEBKIT_SCRIPT_DIALOG_PROMPT, message, defaultText, [webView, completionHandler = WTF::move(completionHandler)](bool, const String& result) {
@@ -2966,7 +3039,7 @@ void webkitWebViewRunJavaScriptPrompt(WebKitWebView* webView, const CString& mes
     webkit_script_dialog_unref(webView->priv->currentScriptDialog);
 }
 
-void webkitWebViewRunJavaScriptBeforeUnloadConfirm(WebKitWebView* webView, const CString& message, Function<void(bool)>&& completionHandler)
+void webkitWebViewRunJavaScriptBeforeUnloadConfirm(WebKitWebView* webView, const UTF8CString& message, Function<void(bool)>&& completionHandler)
 {
     ASSERT(!webView->priv->currentScriptDialog);
     webView->priv->currentScriptDialog = webkitScriptDialogCreate(WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM, message, { }, [webView, completionHandler = WTF::move(completionHandler)](bool result, const String&) {
@@ -3220,14 +3293,12 @@ bool webkitWebViewEmitShowNotification(WebKitWebView* webView, WebKitNotificatio
     return handled;
 }
 
-#if PLATFORM(GTK)
 bool webkitWebViewEmitRunColorChooser(WebKitWebView* webView, WebKitColorChooserRequest* request)
 {
     gboolean handled;
     g_signal_emit(webView, signals[RUN_COLOR_CHOOSER], 0, request, &handled);
     return handled;
 }
-#endif
 
 void webkitWebViewSelectionDidChange(WebKitWebView* webView)
 {
@@ -3286,8 +3357,7 @@ void webkitWebViewRequestPointerLock(WebKitWebView* webView, CompletionHandler<v
 #endif
 
 #if PLATFORM(WPE)
-    webView->priv->view->requestPointerLock();
-    completionHandler(true);
+    completionHandler(webView->priv->view->requestPointerLock());
 #endif
 }
 
@@ -3376,6 +3446,8 @@ RendererBufferDescription webkitWebViewGetRendererBufferDescription(WebKitWebVie
  * Returns: (transfer none): the #WebKitWebViewBackend of @web_view
  *
  * Since: 2.20
+ *
+ * Deprecated: 2.56: Use WPE Platform API instead.
  */
 WebKitWebViewBackend* webkit_web_view_get_backend(WebKitWebView* webView)
 {
@@ -3595,7 +3667,7 @@ void webkit_web_view_load_uri(WebKitWebView* webView, const gchar* uri)
     g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
     g_return_if_fail(uri);
 
-    getPage(webView).loadRequest(URL({ }, String::fromUTF8(uri)));
+    getPage(webView).loadRequest(URL({ }, String::fromUTF8(uri).impl()));
 }
 
 /**
@@ -3620,8 +3692,7 @@ void webkit_web_view_load_html(WebKitWebView* webView, const gchar* content, con
     g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
     g_return_if_fail(content);
 
-    auto contentData = spanReinterpretCast<const uint8_t>(CStringView::unsafeFromUTF8(content).span());
-    getPage(webView).loadData(WebCore::SharedBuffer::create(WTF::move(contentData)), "text/html"_s, "UTF-8"_s, String::fromUTF8(baseURI));
+    getPage(webView).loadData(WebCore::SharedBuffer::create(spanReinterpretCast<const uint8_t>(unsafeSpan(content))), "text/html"_s, "UTF-8"_s, String::fromUTF8(baseURI).releaseImpl());
 }
 
 /**
@@ -3644,8 +3715,7 @@ void webkit_web_view_load_alternate_html(WebKitWebView* webView, const gchar* co
     g_return_if_fail(content);
     g_return_if_fail(contentURI);
 
-    Vector contentData(spanReinterpretCast<const uint8_t>(CStringView::unsafeFromUTF8(content).span()));
-    getPage(webView).loadAlternateHTML(WebCore::DataSegment::create(WTF::move(contentData)), "UTF-8"_s, URL { String::fromUTF8(baseURI) }, URL { String::fromUTF8(contentURI) }, nullptr);
+    getPage(webView).loadAlternateHTML(WebCore::VectorDataSegment::create(spanReinterpretCast<const uint8_t>(unsafeSpan(content))), "UTF-8"_s, URL { String::fromUTF8(baseURI).releaseImpl() }, URL { String::fromUTF8(contentURI).releaseImpl() }, nullptr);
 }
 
 /**
@@ -3746,7 +3816,7 @@ const gchar* webkit_web_view_get_title(WebKitWebView* webView)
 {
     g_return_val_if_fail(WEBKIT_IS_WEB_VIEW(webView), 0);
 
-    return webView->priv->title.data();
+    return webView->priv->title.legacyCStringPointer();
 }
 
 /**
@@ -3837,6 +3907,29 @@ gboolean webkit_web_view_is_playing_audio(WebKitWebView* webView)
     g_return_val_if_fail(WEBKIT_IS_WEB_VIEW(webView), FALSE);
 
     return getPage(webView).isPlayingAudio();
+}
+
+/**
+ * webkit_web_view_has_protected_media:
+ * @web_view: a #WebKitWebView
+ *
+ * Gets the value of the #WebKitWebView:has-protected-media property.
+ *
+ * You can monitor when a page in a #WebKitWebView may be presenting
+ * DRM-protected media by connecting to the notify::has-protected-media
+ * signal of @web_view. This is useful when the application needs to keep
+ * protected content out of screenshots or recordings.
+ *
+ * Returns: %TRUE if a page in @web_view has a media element with MediaKeys
+ *    attached or %FALSE otherwise.
+ *
+ * Since: 2.56
+ */
+gboolean webkit_web_view_has_protected_media(WebKitWebView* webView)
+{
+    g_return_val_if_fail(WEBKIT_IS_WEB_VIEW(webView), FALSE);
+
+    return getPage(webView).hasProtectedMedia();
 }
 
 /**
@@ -3985,7 +4078,7 @@ const gchar* webkit_web_view_get_uri(WebKitWebView* webView)
 {
     g_return_val_if_fail(WEBKIT_IS_WEB_VIEW(webView), 0);
 
-    return webView->priv->activeURI.data();
+    return webView->priv->activeURI.legacyCStringPointer();
 }
 
 #if PLATFORM(GTK)
@@ -4020,8 +4113,8 @@ const gchar* webkit_web_view_get_custom_charset(WebKitWebView* webView)
     if (customTextEncoding.isEmpty())
         return 0;
 
-    webView->priv->customTextEncoding = customTextEncoding.utf8();
-    return webView->priv->customTextEncoding.data();
+    webView->priv->customTextEncoding = makeUTF8CString(customTextEncoding);
+    return webView->priv->customTextEncoding.legacyCStringPointer();
 }
 
 /**
@@ -4461,35 +4554,13 @@ static void webkitWebViewRunJavaScriptWithParams(WebKitWebView* webView, WebKit:
                 builder.append(": "_s);
             }
             builder.append(exceptionDetails.message);
-            g_task_return_new_error(task.get(), WEBKIT_JAVASCRIPT_ERROR, WEBKIT_JAVASCRIPT_ERROR_SCRIPT_FAILED,
-                "%s", builder.toString().utf8().data());
+            SAFE_G_TASK_RETURN_NEW_ERROR(task.get(), WEBKIT_JAVASCRIPT_ERROR, WEBKIT_JAVASCRIPT_ERROR_SCRIPT_FAILED,
+                "%s", makeUTF8CString(builder.toString()));
         }
     });
 }
 
-void webkitWebViewRunJavascriptWithoutForcedUserGestures(WebKitWebView* webView, const gchar* script, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
-{
-    g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
-    g_return_if_fail(script);
-    GRefPtr task = adoptGRef(g_task_new(webView, cancellable, callback, userData));
-    auto string = IPC::TransferString::create(String::fromUTF8(script));
-    if (!string) {
-        g_task_return_new_error(task.get(), WEBKIT_JAVASCRIPT_ERROR, WEBKIT_JAVASCRIPT_ERROR_SCRIPT_FAILED, "Out of memory");
-        return;
-    }
-    WebKit::RunJavaScriptParameters params {
-        WTF::move(*string),
-        JSC::SourceTaintedOrigin::Untainted,
-        URL { },
-        RunAsAsyncFunction::No,
-        std::nullopt,
-        ForceUserGesture::No,
-        RemoveTransientActivation::Yes
-    };
-    webkitWebViewRunJavaScriptWithParams(webView, WTF::move(params), nullptr, RunJavascriptReturnType::JSCValue, WTF::move(task));
-}
-
-static void webkitWebViewEvaluateJavascriptInternal(WebKitWebView* webView, const char* script, gssize length, const char* worldName, const char* sourceURI, RunJavascriptReturnType returnType, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
+static void webkitWebViewEvaluateJavascriptInternal(WebKitWebView* webView, const char* script, gssize length, const char* worldName, const char* sourceURI, RunJavascriptReturnType returnType, ForceUserGesture forceUserGesture, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
 {
     g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
     g_return_if_fail(script);
@@ -4502,10 +4573,10 @@ static void webkitWebViewEvaluateJavascriptInternal(WebKitWebView* webView, cons
     WebKit::RunJavaScriptParameters params {
         WTF::move(*string),
         JSC::SourceTaintedOrigin::Untainted,
-        URL({ }, String::fromUTF8(sourceURI)),
+        URL({ }, String::fromUTF8(sourceURI).impl()),
         RunAsAsyncFunction::No,
         std::nullopt,
-        ForceUserGesture::Yes,
+        forceUserGesture,
         RemoveTransientActivation::Yes
     };
     webkitWebViewRunJavaScriptWithParams(webView, WTF::move(params), worldName, returnType, WTF::move(task));
@@ -4530,6 +4601,9 @@ static void webkitWebViewEvaluateJavascriptInternal(WebKitWebView* webView, cons
  * Note that if #WebKitSettings:enable-javascript is %FALSE, this method will do nothing.
  * If you want to use this method but still prevent web content from executing its own
  * JavaScript, then use #WebKitSettings:enable-javascript-markup.
+ *
+ * The script runs as a user gesture. Use webkit_web_view_evaluate_javascript_without_user_gesture() for a script
+ * that the application runs on its own.
  *
  * When the operation is finished, @callback will be called. You can then call
  * webkit_web_view_evaluate_javascript_finish() to get the result of the operation.
@@ -4581,7 +4655,12 @@ static void webkitWebViewEvaluateJavascriptInternal(WebKitWebView* webView, cons
  */
 void webkit_web_view_evaluate_javascript(WebKitWebView* webView, const char* script, gssize length, const char* worldName, const char* sourceURI, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
 {
-    webkitWebViewEvaluateJavascriptInternal(webView, script, length, worldName, sourceURI, RunJavascriptReturnType::JSCValue, cancellable, callback, userData);
+    webkitWebViewEvaluateJavascriptInternal(webView, script, length, worldName, sourceURI, RunJavascriptReturnType::JSCValue, ForceUserGesture::Yes, cancellable, callback, userData);
+}
+
+void webkit_web_view_evaluate_javascript_without_user_gesture(WebKitWebView* webView, const char* script, gssize length, const char* worldName, const char* sourceURI, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
+{
+    webkitWebViewEvaluateJavascriptInternal(webView, script, length, worldName, sourceURI, RunJavascriptReturnType::JSCValue, ForceUserGesture::No, cancellable, callback, userData);
 }
 
 /**
@@ -4590,7 +4669,8 @@ void webkit_web_view_evaluate_javascript(WebKitWebView* webView, const char* scr
  * @result: a #GAsyncResult
  * @error: return location for error or %NULL to ignore
  *
- * Finish an asynchronous operation started with webkit_web_view_evaluate_javascript().
+ * Finish an asynchronous operation started with webkit_web_view_evaluate_javascript() or
+ * webkit_web_view_evaluate_javascript_without_user_gesture().
  *
  * Returns: (transfer full): a #JSCValue with the result of the last executed statement in script
  *    or %NULL in case of error
@@ -4630,14 +4710,17 @@ static Vector<std::pair<String, JavaScriptEvaluationResult>> parseAsyncFunctionA
     return argumentsVector;
 }
 
-static void webkitWebViewCallAsyncJavascriptFunctionInternal(WebKitWebView* webView, const char* body, gssize length, GVariant* arguments, const char* worldName, const char* sourceURI, RunJavascriptReturnType returnType, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
+static void webkitWebViewCallAsyncJavascriptFunctionInternal(WebKitWebView* webView, const char* body, gssize length, GVariant* arguments, const char* worldName, const char* sourceURI, RunJavascriptReturnType returnType, ForceUserGesture forceUserGesture, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
 {
     g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
     g_return_if_fail(body);
     g_return_if_fail(!arguments || g_variant_is_of_type(arguments, G_VARIANT_TYPE("a{sv}")));
+
+    // We sink the reference in case of being floating.
+    GRefPtr<GVariant> adoptedArguments = arguments;
     GRefPtr task = adoptGRef(g_task_new(webView, cancellable, callback, userData));
     GError* error = nullptr;
-    auto argumentsVector = parseAsyncFunctionArguments(arguments, &error);
+    auto argumentsVector = parseAsyncFunctionArguments(adoptedArguments.get(), &error);
     if (error) {
         g_task_return_error(task.get(), error);
         return;
@@ -4650,10 +4733,10 @@ static void webkitWebViewCallAsyncJavascriptFunctionInternal(WebKitWebView* webV
     WebKit::RunJavaScriptParameters params {
         WTF::move(*string),
         JSC::SourceTaintedOrigin::Untainted,
-        URL({ }, String::fromUTF8(sourceURI)),
+        URL({ }, String::fromUTF8(sourceURI).impl()),
         RunAsAsyncFunction::Yes,
         WTF::move(argumentsVector),
-        ForceUserGesture::Yes,
+        forceUserGesture,
         RemoveTransientActivation::Yes
     };
     webkitWebViewRunJavaScriptWithParams(webView, WTF::move(params), worldName, returnType, WTF::move(task));
@@ -4673,6 +4756,7 @@ static void webkitWebViewCallAsyncJavascriptFunctionInternal(WebKitWebView* webV
  *
  * Asynchronously call @body with @arguments in the script world with name @world_name of the main frame current context in @web_view.
  * The @arguments values must be one of the following types, or contain only the following GVariant types: number, string and dictionary.
+ * If @arguments is floating, it's consumed.
  * The result of the operation can be a Promise that will be properly passed to the callback.
  * If @world_name is %NULL, the default world is used. Any value that is not %NULL is a distinct world.
  * The @source_uri will be shown in exceptions and doesn't affect the behavior of the script.
@@ -4681,6 +4765,9 @@ static void webkitWebViewCallAsyncJavascriptFunctionInternal(WebKitWebView* webV
  * Note that if #WebKitSettings:enable-javascript is %FALSE, this method will do nothing.
  * If you want to use this method but still prevent web content from executing its own
  * JavaScript, then use #WebKitSettings:enable-javascript-markup.
+ *
+ * The function runs as a user gesture. Use webkit_web_view_call_async_javascript_function_without_user_gesture() for
+ * a function that the application runs on its own.
  *
  * When the operation is finished, @callback will be called. You can then call
  * webkit_web_view_call_async_javascript_function_finish() to get the result of the operation.
@@ -4733,7 +4820,12 @@ static void webkitWebViewCallAsyncJavascriptFunctionInternal(WebKitWebView* webV
  */
 void webkit_web_view_call_async_javascript_function(WebKitWebView* webView, const char* body, gssize length, GVariant* arguments, const char* worldName, const char* sourceURI, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
 {
-    webkitWebViewCallAsyncJavascriptFunctionInternal(webView, body, length, arguments, worldName, sourceURI, RunJavascriptReturnType::JSCValue, cancellable, callback, userData);
+    webkitWebViewCallAsyncJavascriptFunctionInternal(webView, body, length, arguments, worldName, sourceURI, RunJavascriptReturnType::JSCValue, ForceUserGesture::Yes, cancellable, callback, userData);
+}
+
+void webkit_web_view_call_async_javascript_function_without_user_gesture(WebKitWebView* webView, const char* body, gssize length, GVariant* arguments, const char* worldName, const char* sourceURI, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
+{
+    webkitWebViewCallAsyncJavascriptFunctionInternal(webView, body, length, arguments, worldName, sourceURI, RunJavascriptReturnType::JSCValue, ForceUserGesture::No, cancellable, callback, userData);
 }
 
 /**
@@ -4742,7 +4834,8 @@ void webkit_web_view_call_async_javascript_function(WebKitWebView* webView, cons
  * @result: a #GAsyncResult
  * @error: return location for error or %NULL to ignore
  *
- * Finish an asynchronous operation started with webkit_web_view_call_async_javascript_function().
+ * Finish an asynchronous operation started with webkit_web_view_call_async_javascript_function() or
+ * webkit_web_view_call_async_javascript_function_without_user_gesture().
  *
  * Returns: (transfer full): a #JSCValue with the return value of the async function
  *    or %NULL in case of error
@@ -4777,7 +4870,7 @@ JSCValue* webkit_web_view_call_async_javascript_function_finish(WebKitWebView* w
  */
 void webkit_web_view_run_javascript(WebKitWebView* webView, const gchar* script, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
 {
-    webkitWebViewEvaluateJavascriptInternal(webView, script, -1, nullptr, nullptr, RunJavascriptReturnType::WebKitJavascriptResult, cancellable, callback, userData);
+    webkitWebViewEvaluateJavascriptInternal(webView, script, -1, nullptr, nullptr, RunJavascriptReturnType::WebKitJavascriptResult, ForceUserGesture::Yes, cancellable, callback, userData);
 }
 
 /**
@@ -4871,12 +4964,12 @@ void webkit_web_view_run_javascript_in_world(WebKitWebView* webView, const gchar
 {
     g_return_if_fail(worldName);
 
-    webkitWebViewEvaluateJavascriptInternal(webView, script, -1, worldName, nullptr, RunJavascriptReturnType::WebKitJavascriptResult, cancellable, callback, userData);
+    webkitWebViewEvaluateJavascriptInternal(webView, script, -1, worldName, nullptr, RunJavascriptReturnType::WebKitJavascriptResult, ForceUserGesture::Yes, cancellable, callback, userData);
 }
 
 void webkit_web_view_run_async_javascript_function_in_world(WebKitWebView* webView, const gchar* body, GVariant* arguments, const char* worldName, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
 {
-    webkitWebViewCallAsyncJavascriptFunctionInternal(webView, body, -1, arguments, worldName, nullptr, RunJavascriptReturnType::WebKitJavascriptResult, cancellable, callback, userData);
+    webkitWebViewCallAsyncJavascriptFunctionInternal(webView, body, -1, arguments, worldName, nullptr, RunJavascriptReturnType::WebKitJavascriptResult, ForceUserGesture::Yes, cancellable, callback, userData);
 }
 
 /**
@@ -4964,7 +5057,7 @@ void webkit_web_view_run_javascript_from_gresource(WebKitWebView* webView, const
     }
 
     GTask* task = g_task_new(webView, cancellable, callback, userData);
-    GRefPtr<GOutputStream> outputStream = adoptGRef(g_memory_output_stream_new(0, 0, fastRealloc, fastFree));
+    GRefPtr<GOutputStream> outputStream = adoptGRef(g_memory_output_stream_new(0, 0, fastRealloc, fastFreeCallback));
     g_output_stream_splice_async(outputStream.get(), inputStream.get(),
         static_cast<GOutputStreamSpliceFlags>(G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE | G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET),
         G_PRIORITY_DEFAULT, cancellable, resourcesStreamReadCallback, task);
@@ -5154,7 +5247,7 @@ GInputStream* webkit_web_view_save_finish(WebKitWebView* webView, GAsyncResult* 
     ViewSaveAsyncData* data = static_cast<ViewSaveAsyncData*>(g_task_get_task_data(task));
     auto bytes = data->webData->span();
     if (!bytes.empty())
-        g_memory_input_stream_add_data(G_MEMORY_INPUT_STREAM(dataStream), fastMemDup(bytes.data(), bytes.size()), bytes.size(), fastFree);
+        g_memory_input_stream_add_data(G_MEMORY_INPUT_STREAM(dataStream), fastMemDup(bytes.data(), bytes.size()), bytes.size(), fastFreeCallback);
 
     return dataStream;
 #else
@@ -5602,6 +5695,8 @@ void webkit_web_view_remove_frame_displayed_callback(WebKitWebView* webView, uns
  * webkit_web_view_send_message_to_page_finish() to get the message reply.
  *
  * Since: 2.28
+ *
+ * Deprecated: 2.56
  */
 void webkit_web_view_send_message_to_page(WebKitWebView* webView, WebKitUserMessage* message, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
 {
@@ -5626,7 +5721,7 @@ void webkit_web_view_send_message_to_page(WebKitWebView* webView, WebKitUserMess
             g_task_return_pointer(task.get(), g_object_ref_sink(webkitUserMessageCreate(WTF::move(replyMessage))), static_cast<GDestroyNotify>(g_object_unref));
             break;
         case UserMessage::Type::Error:
-            g_task_return_new_error(task.get(), WEBKIT_USER_MESSAGE_ERROR, replyMessage.errorCode, _("Message %s was not handled"), replyMessage.name.data());
+            SAFE_G_TASK_RETURN_NEW_ERROR(task.get(), WEBKIT_USER_MESSAGE_ERROR, replyMessage.errorCode, _("Message %s was not handled"), replyMessage.name);
             break;
         }
     };
@@ -5645,6 +5740,8 @@ void webkit_web_view_send_message_to_page(WebKitWebView* webView, WebKitUserMess
  * Returns: (transfer full): a #WebKitUserMessage with the reply or %NULL in case of error.
  *
  * Since: 2.28
+ *
+ * Deprecated: 2.56
  */
 WebKitUserMessage* webkit_web_view_send_message_to_page_finish(WebKitWebView* webView, GAsyncResult* result, GError** error)
 {
@@ -6064,7 +6161,7 @@ webkit_web_view_get_default_content_security_policy(WebKitWebView* webView)
     if (webView->priv->defaultContentSecurityPolicy.isNull())
         return nullptr;
 
-    return webView->priv->defaultContentSecurityPolicy.data();
+    return webView->priv->defaultContentSecurityPolicy.legacyCStringPointer();
 }
 
 #if ENABLE(WEBXR) && USE(OPENXR)
@@ -6153,4 +6250,80 @@ WebKitImageList* webkit_web_view_get_page_icons(WebKitWebView* webView)
     g_return_val_if_fail(WEBKIT_IS_WEB_VIEW(webView), nullptr);
     return webView->priv->pageIcons.get();
 }
+
+/**
+ * webkit_web_view_get_application_manifest:
+ * @web_view: a #WebKitWebView
+ * @cancellable: (nullable): a #GCancellable or %NULL to ignore
+ * @callback: (scope async): a #GAsyncReadyCallback to call when the request is satisfied
+ * @user_data: the data to pass to callback function
+ *
+ * Asynchronously get the application manifest of the currently loaded page.
+ *
+ * The manifest is loaded from the `<link rel="manifest">` element of the main
+ * frame document, so this should be called once the page has finished loading,
+ * for example on [signal@WebView::load-changed] with %WEBKIT_LOAD_FINISHED.
+ *
+ * When the operation is finished, @callback will be called. You can then call
+ * webkit_web_view_get_application_manifest_finish() to get the result of the operation.
+ *
+ * Since: 2.56
+ */
+void webkit_web_view_get_application_manifest(WebKitWebView* webView, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
+{
+    g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
+
+    GRefPtr<GTask> task = adoptGRef(g_task_new(webView, cancellable, callback, userData));
+#if ENABLE(APPLICATION_MANIFEST)
+    getPage(webView).getApplicationManifest([task = WTF::move(task)](const std::optional<WebCore::ApplicationManifest>& coreManifest) {
+        if (g_task_return_error_if_cancelled(task.get()))
+            return;
+
+        if (!coreManifest) {
+            g_task_return_pointer(task.get(), nullptr, nullptr);
+            return;
+        }
+
+        auto* webView = WEBKIT_WEB_VIEW(g_task_get_source_object(task.get()));
+        g_task_return_pointer(task.get(), webkitApplicationManifestCreate(webView, *coreManifest), g_object_unref);
+    });
+#else
+    g_task_return_pointer(task.get(), nullptr, nullptr);
 #endif
+}
+
+/**
+ * webkit_web_view_get_application_manifest_finish:
+ * @web_view: a #WebKitWebView
+ * @result: a #GAsyncResult
+ * @error: return location for error or %NULL to ignore
+ *
+ * Finish an asynchronous operation started with webkit_web_view_get_application_manifest().
+ *
+ * Returns: (transfer full) (nullable): the page [class@ApplicationManifest], or %NULL
+ *    if the page does not have a valid manifest or in case of error.
+ *
+ * Since: 2.56
+ */
+WebKitApplicationManifest* webkit_web_view_get_application_manifest_finish(WebKitWebView* webView, GAsyncResult* result, GError** error)
+{
+    g_return_val_if_fail(WEBKIT_IS_WEB_VIEW(webView), nullptr);
+    g_return_val_if_fail(g_task_is_valid(result, webView), nullptr);
+
+    return static_cast<WebKitApplicationManifest*>(g_task_propagate_pointer(G_TASK(result), error));
+}
+#endif
+
+void webkitWebViewLoadServiceWorker(WebKitWebView* webView, const URL& url, bool usingModules, CompletionHandler<void(bool success)>&& completionHandler)
+{
+    Ref page = getPage(webView);
+
+    if (page->isServiceWorkerPage()) {
+        completionHandler(false);
+        return;
+    }
+
+    page->loadServiceWorker(url, usingModules, [completionHandler = WTF::move(completionHandler)](bool success) mutable {
+        completionHandler(success);
+    });
+}

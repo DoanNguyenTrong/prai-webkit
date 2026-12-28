@@ -105,10 +105,10 @@ private:
     NodeList& addedNodes() override { return lazilyInitializeEmptyNodeList(m_addedNodes); }
     NodeList& removedNodes() override { return lazilyInitializeEmptyNodeList(m_removedNodes); }
 
-    static NodeList& lazilyInitializeEmptyNodeList(RefPtr<NodeList>& nodeList)
+    static NodeList& lazilyInitializeEmptyNodeList(const RefPtr<NodeList>& nodeList)
     {
         if (!nodeList)
-            nodeList = StaticNodeList::create();
+            lazyInitialize(nodeList, StaticNodeList::create());
         return *nodeList;
     }
 
@@ -119,8 +119,8 @@ private:
 
     const Ref<Node> m_target;
     String m_oldValue;
-    RefPtr<NodeList> m_addedNodes;
-    RefPtr<NodeList> m_removedNodes;
+    const RefPtr<NodeList> m_addedNodes;
+    const RefPtr<NodeList> m_removedNodes;
 };
 
 class AttributesRecord final : public RecordWithEmptyNodeLists {
@@ -181,19 +181,19 @@ private:
 
 const AtomString& ChildListRecord::type()
 {
-    static MainThreadNeverDestroyed<const AtomString> childList("childList"_s);
+    static NeverDestroyed<const AtomString> childList("childList"_s);
     return childList;
 }
 
 const AtomString& AttributesRecord::type()
 {
-    static MainThreadNeverDestroyed<const AtomString> attributes("attributes"_s);
+    static NeverDestroyed<const AtomString> attributes("attributes"_s);
     return attributes;
 }
 
 const AtomString& CharacterDataRecord::type()
 {
-    static MainThreadNeverDestroyed<const AtomString> characterData("characterData"_s);
+    static NeverDestroyed<const AtomString> characterData("characterData"_s);
     return characterData;
 }
 

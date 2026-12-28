@@ -47,6 +47,8 @@ namespace WebCore {
 
 class JSDOMGlobalObject;
 class LocalFrame;
+class MessagePortDirectDelivery;
+enum class MessagePortRemovalReason : bool;
 class SerializedScriptValue;
 class WebCoreOpaqueRoot;
 
@@ -80,9 +82,13 @@ public:
     static ExceptionOr<Vector<TransferredMessagePort>> disentanglePorts(Vector<Ref<MessagePort>>&&);
     static Vector<Ref<MessagePort>> entanglePorts(ScriptExecutionContext&, Vector<TransferredMessagePort>&&);
 
-    WEBCORE_EXPORT static bool isMessagePortAliveForTesting(const MessagePortIdentifier&);
+    NODELETE WEBCORE_EXPORT static bool isMessagePortAliveForTesting(const MessagePortIdentifier&);
     WEBCORE_EXPORT static void notifyMessageAvailable(const MessagePortIdentifier&);
     WEBCORE_EXPORT static void notifyAllConnectionsClosed();
+#if ASSERT_ENABLED
+    // Such a port must not get messages through MessagePortChannelProvider.
+    WEBCORE_EXPORT static bool takesOnlyDirectMessages(const MessagePortIdentifier&);
+#endif
 
     WEBCORE_EXPORT void messageAvailable();
     bool isStarted() const { return m_state == State::Started; }
@@ -93,7 +99,7 @@ public:
     // Returns null if there is no entangled port, or if the entangled port is run by a different thread.
     // This is used solely to enable a GC optimization. Some platforms may not be able to determine ownership
     // of the remote port (since it may live cross-process) - those platforms may always return null.
-    MessagePort* NODELETE locallyEntangledPort() const;
+    NODELETE MessagePort* locallyEntangledPort() const;
 
     const MessagePortIdentifier& identifier() const LIFETIME_BOUND { return m_identifier; }
     const MessagePortIdentifier& remoteIdentifier() const LIFETIME_BOUND { return m_remoteIdentifier; }
@@ -114,7 +120,7 @@ public:
 
     // Short-circuits message delivery for same-context ports. Should only be used for
     // ports that have never been shippped, to avoid potential message reordering.
-    static void NODELETE entangleLocally(MessagePort&, MessagePort&);
+    NODELETE static void entangleLocally(MessagePort&, MessagePort&);
 
 private:
     MessagePort(ScriptExecutionContext&, const MessagePortIdentifier& local, const MessagePortIdentifier& remote);
@@ -123,6 +129,10 @@ private:
     using EventTarget::addEventListener;
     bool removeEventListener(const AtomString& eventType, EventListener&, const EventListenerOptions&) final;
     void drainOneLocalMessage();
+    void unregister();
+    void queueMessageEvents(Vector<MessageWithMessagePorts>&&);
+
+    void removeDirectDelivery(MessagePortRemovalReason);
 
     // ActiveDOMObject.
     void contextDestroyed() final;
@@ -135,7 +145,10 @@ private:
     // and the channel is re-attached later, upon reception, to the new port. See https://github.com/whatwg/html/issues/12490
     enum class State : uint8_t { NotStartedYet, Started, Disentangled };
     State m_state { State::NotStartedYet };
-    bool m_hasMessageEventListener { false };
+    bool m_hasMessageOrMessageErrorEventListener { false };
+    // Set when the provider lost its record of this port's channel while the port was entangled locally.
+    bool m_isUnknownToProvider { false };
+    bool m_isRegistered { true };
 
     MessagePortIdentifier m_identifier;
     MessagePortIdentifier m_remoteIdentifier;
@@ -144,9 +157,10 @@ private:
     Deque<MessageWithMessagePorts> m_localQueue;
     ThreadSafeWeakPtr<MessagePort> m_localPartner;
     unsigned m_newLocalMessages { 0 };
+    RefPtr<MessagePortDirectDelivery> m_directDelivery;
 };
 
-WebCoreOpaqueRoot NODELETE root(MessagePort*);
+NODELETE WebCoreOpaqueRoot root(MessagePort*);
 
 } // namespace WebCore
 

@@ -29,7 +29,11 @@
 #include <WebCore/CanBeCrossOriginIsolated.h>
 #include <WebCore/ContentSecurityPolicyResponseHeaders.h>
 #include <WebCore/CrossOriginEmbedderPolicy.h>
+#include <WebCore/DocumentIsolationPolicy.h>
 #include <WebCore/FetchRequestCredentials.h>
+#include <WebCore/IPAddressSpace.h>
+#include <WebCore/IsSecureContext.h>
+#include <WebCore/NetworkLoadPolicy.h>
 #include <WebCore/NotificationPermission.h>
 #include <WebCore/ScriptExecutionContextIdentifier.h>
 #include <WebCore/ServiceWorkerRegistrationData.h>
@@ -75,11 +79,14 @@ public:
     URL ownerURL;
     String name;
     String inspectorIdentifier;
+    String inspectorBootstrapScript { };
     String userAgent;
+    String navigatorPlatform;
     bool isOnline;
     ContentSecurityPolicyResponseHeaders contentSecurityPolicyResponseHeaders;
     bool shouldBypassMainWorldContentSecurityPolicy;
     CrossOriginEmbedderPolicy crossOriginEmbedderPolicy;
+    IPAddressSpace ipAddressSpace { IPAddressSpace::Public };
     MonotonicTime timeOrigin;
     ReferrerPolicy referrerPolicy;
     WorkerType workerType;
@@ -92,9 +99,11 @@ public:
     OptionSet<AdvancedPrivacyProtections> advancedPrivacyProtections;
     std::optional<uint64_t> noiseInjectionHashSalt;
     String agentClusterID;
+    NetworkLoadPolicy networkLoadPolicy;
+    IsSecureContext isSecureContext;
+    bool hasUnpartitionedStorageAccess { false };
     CanBeCrossOriginIsolated canBeCrossOriginIsolated { CanBeCrossOriginIsolated::No };
-
-    WorkerParameters isolatedCopy() const;
+    DocumentIsolationPolicy documentIsolationPolicy { };
 };
 
 class WorkerThread : public WorkerOrWorkletThread {
@@ -107,7 +116,7 @@ public:
     WorkerReportingProxy* workerReportingProxy() const { return m_workerReportingProxy.get(); }
 
     // Number of active worker threads.
-    WEBCORE_EXPORT static unsigned NODELETE workerThreadCount();
+    NODELETE WEBCORE_EXPORT static unsigned workerThreadCount();
 
     JSC::RuntimeFlags runtimeFlags() const { return m_runtimeFlags; }
     bool isInStaticScriptEvaluation() const { return m_isInStaticScriptEvaluation; }
@@ -115,16 +124,22 @@ public:
     void clearProxies() override;
 
     void setWorkerClient(std::unique_ptr<WorkerClient> client) { m_workerClient = WTF::move(client); }
+
+    // The callback is called on the worker thread before the worker script is evaluated. It is not called
+    // for a worker that was stopped before it started.
+    using GlobalScopeCreatedCallback = void(WorkerGlobalScope&);
+    NODELETE WEBCORE_EXPORT static void setGlobalScopeCreatedCallbackForTesting(GlobalScopeCreatedCallback*);
+
 protected:
     WorkerThread(const WorkerParameters&, const ScriptBuffer& sourceCode, WorkerLoaderProxy&, WorkerDebuggerProxy&, WorkerReportingProxy&, WorkerBadgeProxy&, WorkerThreadStartMode, const SecurityOrigin& topOrigin, IDBClient::IDBConnectionProxy*, SocketProvider*, JSC::RuntimeFlags);
 
     // Factory method for creating a new worker context for the thread.
     virtual Ref<WorkerGlobalScope> createWorkerGlobalScope(const WorkerParameters&, Ref<SecurityOrigin>&&, Ref<SecurityOrigin>&& topOrigin) = 0;
 
-    WorkerGlobalScope* NODELETE globalScope();
+    NODELETE WorkerGlobalScope* globalScope();
 
-    IDBClient::IDBConnectionProxy* idbConnectionProxy() { return m_idbConnectionProxy.get(); }
-    SocketProvider* socketProvider() { return m_socketProvider.get(); }
+    IDBClient::IDBConnectionProxy* idbConnectionProxy() LIFETIME_BOUND { return m_idbConnectionProxy.get(); }
+    SocketProvider* socketProvider() LIFETIME_BOUND { return m_socketProvider.get(); }
 
     std::unique_ptr<WorkerClient> m_workerClient;
 private:
@@ -157,3 +172,5 @@ private:
 SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::WorkerThread)
     static bool isType(const WebCore::WorkerOrWorkletThread& thread) { return thread.isWorkerThread(); }
 SPECIALIZE_TYPE_TRAITS_END()
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::WorkerParameters> = true;

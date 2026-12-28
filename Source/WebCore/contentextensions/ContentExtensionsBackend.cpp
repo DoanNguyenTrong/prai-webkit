@@ -50,10 +50,10 @@
 #include "Settings.h"
 #include "UserContentController.h"
 #include <ranges>
+#include <wtf/Borrow.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/URL.h>
-#include <wtf/text/CString.h>
 #include <wtf/text/MakeString.h>
 
 namespace WebCore::ContentExtensions {
@@ -138,8 +138,7 @@ auto ContentExtensionsBackend::actionsFromContentRuleList(const ContentExtension
 
     const auto& universalActions = contentExtension.universalActions();
     if (auto totalActionCount = actionLocations.size() + universalActions.size()) {
-        Vector<uint32_t> vector;
-        vector.reserveInitialCapacity(totalActionCount);
+        Vector<uint32_t> vector(ReserveCapacityTag { }, totalActionCount);
         vector.appendContainerWithMapping(actionLocations, [](uint64_t actionLocation) {
             return static_cast<uint32_t>(actionLocation);
         });
@@ -158,7 +157,7 @@ auto ContentExtensionsBackend::actionsFromContentRuleList(const ContentExtension
 
         // ...and iterate in reverse order to properly deal with IgnorePreviousRules.
         for (auto i = actionsStruct.actions.size(); i; i--) {
-            auto action = actionsStruct.actions[i - 1];
+            auto action = copy(actionsStruct.actions[i - 1]);
             if (std::holds_alternative<IgnorePreviousRulesAction>(action.data())) {
                 actionsStruct.sawIgnorePreviousRules = true;
                 actionsStruct.actions.removeAt(0, i);
@@ -169,7 +168,7 @@ auto ContentExtensionsBackend::actionsFromContentRuleList(const ContentExtension
     return actionsStruct;
 }
 
-auto ContentExtensionsBackend::actionsForResourceLoad(const ResourceLoadInfo& resourceLoadInfo, const RuleListFilter& ruleListFilter) const -> Vector<ActionsFromContentRuleList>
+auto ContentExtensionsBackend::actionsForResourceLoad(const ResourceLoadInfo& resourceLoadInfo, NOESCAPE const RuleListFilter& ruleListFilter) const -> Vector<ActionsFromContentRuleList>
 {
 #if CONTENT_EXTENSIONS_PERFORMANCE_REPORTING
     MonotonicTime addedTimeStart = MonotonicTime::now();
@@ -194,7 +193,7 @@ auto ContentExtensionsBackend::actionsForResourceLoad(const ResourceLoadInfo& re
 
 #if CONTENT_EXTENSIONS_PERFORMANCE_REPORTING
     MonotonicTime addedTimeEnd = MonotonicTime::now();
-    dataLogF("Time added: %f microseconds %s \n", (addedTimeEnd - addedTimeStart).microseconds(), resourceLoadInfo.resourceURL.string().utf8().data());
+    dataLogLn("Time added: "_s, (addedTimeEnd - addedTimeStart).microseconds(), " microseconds "_s, resourceLoadInfo.resourceURL.string());
 #endif
     return actionsVector;
 }
@@ -202,7 +201,7 @@ auto ContentExtensionsBackend::actionsForResourceLoad(const ResourceLoadInfo& re
 void ContentExtensionsBackend::forEach(NOESCAPE const Function<void(const String&, ContentExtension&)>& apply) const
 {
     for (auto& pair : m_contentExtensions)
-        apply(pair.key, pair.value);
+        apply(pair.key, protect(pair.value));
 }
 
 StyleSheetContents* ContentExtensionsBackend::globalDisplayNoneStyleSheet(const String& identifier) const
@@ -226,10 +225,10 @@ std::optional<String> customTrackerBlockingMessageForConsole(const ContentRuleLi
 
     auto trackerBlockingMessage = "Blocked connection to known tracker"_s;
     if (!requestURL.isEmpty() && !documentURL.isEmpty())
-        return makeString(trackerBlockingMessage, ' ', requestURL.string(), " in frame displaying "_s, documentURL.string());
+        return makeString(trackerBlockingMessage, ' ', protect(requestURL.string()), " in frame displaying "_s, protect(documentURL.string()));
 
     if (!requestURL.isEmpty())
-        return makeString(trackerBlockingMessage, ' ', requestURL.string());
+        return makeString(trackerBlockingMessage, ' ', protect(requestURL.string()));
 
     return trackerBlockingMessage;
 #else
@@ -240,14 +239,14 @@ std::optional<String> customTrackerBlockingMessageForConsole(const ContentRuleLi
 #endif
 }
 
-ContentRuleListResults ContentExtensionsBackend::processContentRuleListsForLoad(Page& page, const URL& url, OptionSet<ResourceType> resourceType, DocumentLoader& initiatingDocumentLoader, const URL& redirectFrom, const RuleListFilter& ruleListFilter) const
+ContentRuleListResults ContentExtensionsBackend::processContentRuleListsForLoad(Page& page, const URL& url, OptionSet<ResourceType> resourceType, DocumentLoader& initiatingDocumentLoader, const URL& redirectFrom, NOESCAPE const RuleListFilter& ruleListFilter) const
 {
     RefPtr<Document> currentDocument;
     URL mainDocumentURL;
     URL frameURL;
     bool mainFrameContext = false;
     RequestMethod requestMethod = readRequestMethod(initiatingDocumentLoader.request().httpMethod()).value_or(RequestMethod::None);
-    auto requestId = WTF::UUID::createVersion4Weak().toString();
+    String requestId = WTF::UUID::createVersion4Weak().toString();
     double frameId;
     double parentFrameId;
 
@@ -277,11 +276,11 @@ ContentRuleListResults ContentExtensionsBackend::processContentRuleListsForLoad(
     if (page.httpsUpgradeEnabled())
         makeSecureIfNecessary(results, url, redirectFrom);
     results.results.reserveInitialCapacity(actions.size());
-    for (const auto& actionsFromContentRuleList : actions) {
+    for (const auto& actionsFromContentRuleList : borrow(actions)) {
         const String& contentRuleListIdentifier = actionsFromContentRuleList.contentRuleListIdentifier;
         ContentRuleListResults::Result result;
-        for (const auto& action : actionsFromContentRuleList.actions) {
-            WTF::visit(WTF::makeVisitor([&](const BlockLoadAction&) {
+        for (const auto& action : borrow(actionsFromContentRuleList.actions)) {
+            WTF::switchOn(action.data(), [&](const BlockLoadAction&) {
                 if (results.summary.redirected)
                     return;
 
@@ -294,7 +293,7 @@ ContentRuleListResults ContentExtensionsBackend::processContentRuleListsForLoad(
                 if (resourceType.containsAny({ ResourceType::TopDocument, ResourceType::ChildDocument }))
                     initiatingDocumentLoader.addPendingContentExtensionDisplayNoneSelector(contentRuleListIdentifier, actionData.string, action.actionID());
                 else if (currentDocument)
-                    currentDocument->extensionStyleSheets().addDisplayNoneSelector(contentRuleListIdentifier, actionData.string, action.actionID());
+                    protect(currentDocument->extensionStyleSheets())->addDisplayNoneSelector(contentRuleListIdentifier, actionData.string, action.actionID());
             }, [&](const NotifyAction& actionData) {
                 results.summary.hasNotifications = true;
                 result.notifications.append(actionData.string);
@@ -314,13 +313,23 @@ ContentRuleListResults ContentExtensionsBackend::processContentRuleListsForLoad(
                     results.summary.modifyHeadersActions.append(action);
                 }
             }, [&] (const RedirectAction& redirectAction) {
+                auto extensionBaseURL = m_contentExtensions.get(contentRuleListIdentifier)->extensionBaseURL();
+
+                // Only the highest priority redirect applies, but same-priority redirects that only remove query parameters compose.
+                if (results.summary.redirected) {
+                    Borrow redirectActions { results.summary.redirectActions };
+                    auto& [winningAction, winningBaseURL] = redirectActions->first();
+                    if (redirectAction.priority != winningAction.priority || winningBaseURL != extensionBaseURL || !redirectAction.onlyRemovesQueryParameters() || !winningAction.onlyRemovesQueryParameters())
+                        return;
+                }
+
                 if (initiatingDocumentLoader.allowsActiveContentRuleListActionsForURL(contentRuleListIdentifier, url)) {
                     if (results.summary.blockedLoad)
                         return;
 
                     result.redirected = true;
                     results.summary.redirected = true;
-                    results.summary.redirectActions.append({ redirectAction, m_contentExtensions.get(contentRuleListIdentifier)->extensionBaseURL() });
+                    results.summary.redirectActions.append({ redirectAction, WTF::move(extensionBaseURL) });
                 }
             }, [&] (const ReportIdentifierAction& reportIdentifierAction) {
                 std::optional<String> initiator;
@@ -347,7 +356,7 @@ ContentRuleListResults ContentExtensionsBackend::processContentRuleListsForLoad(
                 // We create a requestId here since ResourceRequest objects don't have one, and it's a non-optional parameter.
                 // We set documentLifecycle to null because that will require Safari API to be implemented.
                 page.chrome().client().contentRuleListMatchedRule({ { reportIdentifierAction.identifier, reportIdentifierAction.string, contentRuleListIdentifier }, { frameId, parentFrameId, initiatingDocumentLoader.request().httpMethod(), requestId, -1, resourceTypeToStringForMatchedRule(resourceType), url.string(), initiator, documentId, std::nullopt, frameType, std::nullopt } });
-            }), action.data());
+            });
         }
 
         if (!actionsFromContentRuleList.sawIgnorePreviousRules) {
@@ -355,7 +364,7 @@ ContentRuleListResults ContentExtensionsBackend::processContentRuleListsForLoad(
                 if (resourceType.containsAny({ ResourceType::TopDocument, ResourceType::ChildDocument }))
                     initiatingDocumentLoader.addPendingContentExtensionSheet(contentRuleListIdentifier, *styleSheetContents);
                 else if (currentDocument)
-                    currentDocument->extensionStyleSheets().maybeAddContentExtensionSheet(contentRuleListIdentifier, *styleSheetContents);
+                    protect(currentDocument->extensionStyleSheets())->maybeAddContentExtensionSheet(contentRuleListIdentifier, *styleSheetContents);
             }
         }
 
@@ -366,7 +375,7 @@ ContentRuleListResults ContentExtensionsBackend::processContentRuleListsForLoad(
         if (results.summary.madeHTTPS) {
             ASSERT(url.protocolIs("http"_s) || url.protocolIs("ws"_s));
             String newProtocol = url.protocolIs("http"_s) ? "https"_s : "wss"_s;
-            currentDocument->addConsoleMessage(MessageSource::ContentBlocker, MessageLevel::Info, makeString("Promoted URL from "_s, url.string(), " to "_s, newProtocol));
+            currentDocument->addConsoleMessage(MessageSource::ContentBlocker, MessageLevel::Info, makeString("Promoted URL from "_s, protect(url.string()), " to "_s, newProtocol));
         }
 
         if (results.shouldBlock()) {
@@ -374,16 +383,16 @@ ContentRuleListResults ContentExtensionsBackend::processContentRuleListsForLoad(
             if (auto message = customTrackerBlockingMessageForConsole(results, url, mainDocumentURL))
                 consoleMessage = WTF::move(*message);
             else
-                consoleMessage = makeString("Content blocker prevented frame displaying "_s, mainDocumentURL.string(), " from loading a resource from "_s, url.string());
+                consoleMessage = makeString("Content blocker prevented frame displaying "_s, protect(mainDocumentURL.string()), " from loading a resource from "_s, protect(url.string()));
             currentDocument->addConsoleMessage(MessageSource::ContentBlocker, MessageLevel::Info, WTF::move(consoleMessage));
-        
+
             // Quirk for content-blocker interference with Google's anti-flicker optimization (rdar://problem/45968770).
             // https://developers.google.com/optimize/
             if (currentDocument->settings().googleAntiFlickerOptimizationQuirkEnabled()
                 && ((equalLettersIgnoringASCIICase(url.host(), "www.google-analytics.com"_s) && equalLettersIgnoringASCIICase(url.path(), "/analytics.js"_s))
                     || (equalLettersIgnoringASCIICase(url.host(), "www.googletagmanager.com"_s) && equalLettersIgnoringASCIICase(url.path(), "/gtm.js"_s)))) {
                 if (RefPtr frame = currentDocument->frame())
-                    frame->script().evaluateIgnoringException(ScriptSourceCode { "try { window.dataLayer.hide.end(); console.log('Called window.dataLayer.hide.end() in frame ' + document.URL + ' because the content blocker blocked the load of the https://www.google-analytics.com/analytics.js script'); } catch (e) { }"_s, JSC::SourceTaintedOrigin::Untainted });
+                    protect(frame->script())->evaluateIgnoringException(ScriptSourceCode { "try { window.dataLayer.hide.end(); console.log('Called window.dataLayer.hide.end() in frame ' + document.URL + ' because the content blocker blocked the load of the https://www.google-analytics.com/analytics.js script'); } catch (e) { }"_s, JSC::SourceTaintedOrigin::Untainted });
             }
         }
     }
@@ -399,8 +408,8 @@ ContentRuleListResults ContentExtensionsBackend::processContentRuleListsForPingL
 
     ContentRuleListResults results;
     makeSecureIfNecessary(results, url);
-    for (const auto& actionsFromContentRuleList : actions) {
-        for (const auto& action : actionsFromContentRuleList.actions) {
+    for (const auto& actionsFromContentRuleList : borrow(actions)) {
+        for (const auto& action : borrow(actionsFromContentRuleList.actions)) {
             WTF::visit(WTF::makeVisitor([&](const BlockLoadAction&) {
                 results.summary.blockedLoad = true;
             }, [&](const BlockCookiesAction&) {
@@ -428,32 +437,26 @@ ContentRuleListResults ContentExtensionsBackend::processContentRuleListsForPingL
     return results;
 }
 
+bool ContentExtensionsBackend::shouldBlockLoad(const ResourceLoadInfo& resourceLoadInfo) const
+{
+    return std::ranges::any_of(actionsForResourceLoad(resourceLoadInfo), [](const auto& actionsFromContentRuleList) {
+        return std::ranges::any_of(actionsFromContentRuleList.actions, [](const auto& action) {
+            return WTF::switchOn(action.data(), [](const BlockLoadAction&) {
+                return true;
+            }, [](const IgnorePreviousRulesAction&) -> bool {
+                RELEASE_ASSERT_NOT_REACHED();
+            }, [](const IgnoreFollowingRulesAction&) -> bool {
+                RELEASE_ASSERT_NOT_REACHED();
+            }, [](const auto&) {
+                return false;
+            });
+        });
+    });
+}
+
 bool ContentExtensionsBackend::processContentRuleListsForResourceMonitoring(const URL& url, const URL& mainDocumentURL, const URL& frameURL, OptionSet<ResourceType> resourceType)
 {
-    ResourceLoadInfo resourceLoadInfo { url, mainDocumentURL, frameURL, resourceType };
-    auto actions = actionsForResourceLoad(resourceLoadInfo);
-
-    bool matched = false;
-    for (const auto& actionsFromContentRuleList : actions) {
-        for (const auto& action : actionsFromContentRuleList.actions) {
-            WTF::visit(WTF::makeVisitor([&](const BlockLoadAction&) {
-                matched = true;
-            }, [&](const BlockCookiesAction&) {
-            }, [&](const CSSDisplayNoneSelectorAction&) {
-            }, [&](const NotifyAction&) {
-            }, [&](const MakeHTTPSAction&) {
-            }, [&](const IgnorePreviousRulesAction&) {
-                RELEASE_ASSERT_NOT_REACHED();
-            }, [&](const IgnoreFollowingRulesAction&) {
-                RELEASE_ASSERT_NOT_REACHED();
-            }, [&] (const ModifyHeadersAction&) {
-            }, [&] (const RedirectAction&) {
-            }, [&] (const ReportIdentifierAction&) {
-            }), action.data());
-        }
-    }
-
-    return matched;
+    return shouldBlockLoad({ url, mainDocumentURL, frameURL, resourceType });
 }
 
 const String& ContentExtensionsBackend::displayNoneCSSRule()
@@ -468,7 +471,7 @@ void applyResultsToRequestIfCrossOriginRedirect(ContentRuleListResults&& results
         return;
 
     URL url = request.url();
-    for (auto& pair : results.summary.redirectActions)
+    for (auto& pair : borrow(results.summary.redirectActions))
         pair.first.modifyURL(url, pair.second);
 
     if (RegistrableDomain { request.url() } == RegistrableDomain { url })
@@ -490,11 +493,11 @@ void applyResultsToRequest(ContentRuleListResults&& results, Page* page, Resourc
     std::ranges::sort(results.summary.modifyHeadersActions, std::ranges::greater { }, &ModifyHeadersAction::priority);
 
     HashMap<String, ModifyHeadersAction::ModifyHeadersOperationType> headerNameToFirstOperationApplied;
-    for (auto& action : results.summary.modifyHeadersActions)
+    for (auto& action : borrow(results.summary.modifyHeadersActions))
         action.applyToRequest(request, headerNameToFirstOperationApplied);
 
     if (redirectURL.isEmpty()) {
-        for (auto& pair : results.summary.redirectActions)
+        for (auto& pair : borrow(results.summary.redirectActions))
             pair.first.applyToRequest(request, pair.second);
     } else
         request.setURL(URL { redirectURL });

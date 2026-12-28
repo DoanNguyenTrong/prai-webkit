@@ -27,6 +27,7 @@
 #pragma once
 
 #include "APIError.h"
+#include "WebKitSharedExportMacros.h"
 #include <sqlite3.h>
 #include <wtf/Forward.h>
 #include <wtf/Noncopyable.h>
@@ -61,7 +62,7 @@ public:
         ASSERT(!m_db);
     }
 
-    static URL inMemoryDatabaseURL();
+    WEBKIT_SHARED_EXPORT static URL inMemoryDatabaseURL();
 
     enum class AccessType : uint8_t {
         ReadOnly = 0,
@@ -82,13 +83,13 @@ public:
     bool enableWAL(RefPtr<API::Error>&);
 
     void reportErrorWithCode(int, const String& query, RefPtr<API::Error>&);
-    void reportErrorWithCode(int, sqlite3_stmt* statement, RefPtr<API::Error>&);
+    WEBKIT_SHARED_EXPORT void reportErrorWithCode(int, sqlite3_stmt* statement, RefPtr<API::Error>&);
 
     int close();
 
     sqlite3* sqlite3Handle() const LIFETIME_BOUND { return m_db; };
-    void NODELETE assertQueue();
-    WorkQueue& queue() const { return m_queue; };
+    NODELETE void assertQueue();
+    WorkQueue& queue() const LIFETIME_BOUND { return m_queue; };
 
 private:
     WebExtensionSQLiteDatabase(const URL&, Ref<WorkQueue>&&);
@@ -99,7 +100,7 @@ private:
     sqlite3* m_db { nullptr };
     URL m_url;
 
-    CString m_lastErrorMessage;
+    UTF8CString m_lastErrorMessage;
 
     const Ref<WorkQueue> m_queue;
 };

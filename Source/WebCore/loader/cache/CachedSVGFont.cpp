@@ -69,7 +69,7 @@ RefPtr<Font> CachedSVGFont::createFont(const FontDescription& fontDescription, c
 FontPlatformData CachedSVGFont::platformDataFromCustomData(const FontDescription& fontDescription, const FontCreationContext& fontCreationContext)
 {
     if (m_externalSVGDocument)
-        return FontPlatformData(fontDescription.computedSize(), computeSyntheticBold(false, fontDescription, fontCreationContext), computeSyntheticItalic(false, fontDescription, fontCreationContext)); // FIXME: Why are we creating a bogus font here?
+        return FontPlatformData(fontDescription.usedSize(), shouldSynthesize(fontCreationContext.synthesisValues().bold, false), shouldSynthesize(fontCreationContext.synthesisValues().italic, false)); // FIXME: Why are we creating a bogus font here?
     return CachedFont::platformDataFromCustomData(fontDescription, fontCreationContext);
 }
 
@@ -79,17 +79,17 @@ bool CachedSVGFont::ensureCustomFontData()
     if (m_settings->downloadableBinaryFontTrustedTypes() == DownloadableBinaryFontTrustedTypes::SafeFontParser)
         return false;
 
-    if (!m_externalSVGDocument && !errorOccurred() && !isLoading() && resourceBuffer()) {
+    if (!m_externalSVGDocument && !errorOccurred() && !isLoading() && m_data) {
         bool sawError = false;
         {
             // We may get here during render tree updates when events are forbidden.
             // Frameless document can't run scripts or call back to the client so this is safe.
             Ref externalSVGDocument = SVGDocument::create(nullptr, m_settings.copyRef(), URL());
-            Ref decoder = TextResourceDecoder::create("application/xml"_s);
+            Ref decoder = TextResourceDecoder::create(TextResourceDecoder::ContentType::XML);
 
             ScriptDisallowedScope::DisableAssertionsInScope disabledScope;
 
-            externalSVGDocument->setMarkupUnsafe(decoder->decodeAndFlush(protect(resourceBuffer())->makeContiguous()->span()), { ParserContentPolicy::AllowDeclarativeShadowRoots });
+            externalSVGDocument->setMarkupUnsafe(decoder->decodeAndFlush(protect(m_data)->makeContiguous()->span()), { ParserContentPolicy::AllowDeclarativeShadowRoots });
             sawError = decoder->sawError();
             m_externalSVGDocument = WTF::move(externalSVGDocument);
         }
@@ -101,7 +101,7 @@ bool CachedSVGFont::ensureCustomFontData()
         if (!m_externalSVGFontElement || !firstFontFace())
             return false;
         if (auto convertedFont = convertSVGToOTFFont(Ref { *m_externalSVGFontElement }))
-            m_convertedFont = SharedBuffer::create(WTF::move(convertedFont.value()));
+            lazyInitialize(m_convertedFont, SharedBuffer::create(WTF::move(convertedFont.value())));
         else {
             m_externalSVGDocument = nullptr;
             m_externalSVGFontElement = nullptr;

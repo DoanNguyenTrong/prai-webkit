@@ -27,14 +27,14 @@
 #include "DataURLDecoder.h"
 
 #include "HTTPParsers.h"
-#include "ParsedContentType.h"
-#include <pal/text/DecodeEscapeSequences.h>
-#include <pal/text/TextEncoding.h>
+#include "MIMEType.h"
+#include <wtf/Borrow.h>
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/RunLoop.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/URL.h>
+#include <wtf/URLEscapeSequences.h>
 #include <wtf/WorkQueue.h>
 #include <wtf/text/Base64.h>
 #include <wtf/text/MakeString.h>
@@ -43,8 +43,7 @@
 #include <wtf/cocoa/RuntimeApplicationChecksCocoa.h>
 #endif
 
-namespace WebCore {
-namespace DataURLDecoder {
+namespace WebCore::DataURLDecoder {
 
 static bool shouldRemoveFragmentIdentifier(const String& mediaType)
 {
@@ -71,8 +70,8 @@ static WorkQueue& decodeQueueSingleton()
 
 static Result parseMediaType(const String& mediaType)
 {
-    if (std::optional<ParsedContentType> parsedContentType = ParsedContentType::create(mediaType))
-        return { parsedContentType->mimeType().isolatedCopy(), parsedContentType->charset().isolatedCopy(), parsedContentType->serialize().isolatedCopy(), { } };
+    if (std::optional<MIMEType> mimeType = MIMEType::parse(mediaType))
+        return { mimeType->essence(), mimeType->charset(), mimeType->serialize(), { } };
     return { "text/plain"_s, "US-ASCII"_s, "text/plain;charset=US-ASCII"_s, { } };
 }
 
@@ -80,7 +79,7 @@ struct DecodeTask {
     WTF_MAKE_TZONE_ALLOCATED_INLINE(DecodeTask);
 public:
     DecodeTask(const URL& url, const ScheduleContext& scheduleContext, ShouldValidatePadding shouldValidatePadding, DecodeCompletionHandler&& completionHandler)
-        : url(url.isolatedCopy())
+        : url(url)
         , scheduleContext(scheduleContext)
         , shouldValidatePadding(shouldValidatePadding)
         , completionHandler(WTF::move(completionHandler))
@@ -95,15 +94,15 @@ public:
         //  mediatype := [<mimetype>][;charset=<charsettype>]
 
         constexpr auto dataString = "data:"_s;
-        ASSERT(url.string().startsWith(dataString));
+        ASSERT(startsWith(url.string(), dataString));
 
         size_t headerStart = dataString.length();
-        size_t headerEnd = url.string().find(',', headerStart);
+        size_t headerEnd = find(url.string(), ',', headerStart);
         if (headerEnd == notFound)
             return false;
-        if (size_t fragmentInHeader = url.string().reverseFind('#', headerEnd); fragmentInHeader != notFound)
+        if (size_t fragmentInHeader = reverseFind(url.string(), '#', headerEnd); fragmentInHeader != notFound)
             return false;
-        size_t encodedDataStart = headerEnd == notFound ? headerEnd : headerEnd + 1;
+        size_t encodedDataStart = headerEnd + 1;
 
         auto header = StringView(url.string()).substring(headerStart, headerEnd - headerStart);
         
@@ -158,17 +157,18 @@ static std::optional<Result> decodeSynchronously(DecodeTask& task)
     if (!task.process())
         return std::nullopt;
 
+    auto data = decodeURLEscapeSequencesAsData(task.encodedData);
     if (task.isBase64) {
         OptionSet<Base64DecodeOption> options = { Base64DecodeOption::IgnoreWhitespace };
         if (task.shouldValidatePadding == ShouldValidatePadding::Yes)
             options.add(Base64DecodeOption::ValidatePadding);
-        auto decodedData = base64Decode(PAL::decodeURLEscapeSequences(task.encodedData), options);
+        auto decodedData = base64Decode(borrow(data)->span(), options);
         if (!decodedData)
             return std::nullopt;
-        task.result.data = WTF::move(*decodedData);
-    } else
-        task.result.data = PAL::decodeURLEscapeSequencesAsData(task.encodedData);
+        data = WTF::move(*decodedData);
+    }
 
+    task.result.data = WTF::move(data);
     task.result.data.shrinkToFit();
     return WTF::move(task.result);
 }
@@ -204,5 +204,4 @@ std::optional<Result> decode(const URL& url, ShouldValidatePadding shouldValidat
     return decodeSynchronously(*task);
 }
 
-} // namespace DataURLDecoder
-} // namespace WebCore
+} // namespace WebCore::DataURLDecoder

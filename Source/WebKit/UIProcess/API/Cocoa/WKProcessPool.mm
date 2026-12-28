@@ -43,6 +43,7 @@
 #import "WKWebViewInternal.h"
 #import "WKWebsiteDataStoreInternal.h"
 #import "WebBackForwardCache.h"
+#import "WebGeolocationManagerProxy.h"
 #import "WebNotificationManagerProxy.h"
 #import "WebPageProxy.h"
 #import "WebProcessCache.h"
@@ -56,7 +57,6 @@
 #import <WebCore/CertificateInfo.h>
 #import <WebCore/PluginData.h>
 #import <WebCore/RegistrableDomain.h>
-#import <WebCore/WebCoreObjCExtras.h>
 #import <pal/spi/cf/CFNetworkSPI.h>
 #import <wtf/BlockPtr.h>
 #import <wtf/Borrow.h>
@@ -79,7 +79,7 @@
 @end
 
 ALLOW_DEPRECATED_DECLARATIONS_BEGIN
-static RetainPtr<WKProcessPool>& NODELETE sharedProcessPool()
+NODELETE static RetainPtr<WKProcessPool>& sharedProcessPool()
 {
     static NeverDestroyed<RetainPtr<WKProcessPool>> sharedProcessPool;
     return sharedProcessPool;
@@ -123,11 +123,10 @@ ALLOW_DEPRECATED_DECLARATIONS_BEGIN
 }
 ALLOW_DEPRECATED_DECLARATIONS_END
 
+WK_OBJECT_DEALLOC_ON_MAIN_THREAD(WKProcessPool);
+
 - (void)dealloc
 {
-    if (WebCoreObjCScheduleDeallocateOnMainRunLoop(WKProcessPool.class, self))
-        return;
-
     SUPPRESS_UNRETAINED_ARG _processPool->~WebProcessPool();
 
     [super dealloc];
@@ -154,7 +153,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     if ([coder decodeBoolForKey:@"isSharedProcessPool"]) {
         [self release];
 
-        return [[WKProcessPool _sharedProcessPool] retain];
+        SUPPRESS_RETAINPTR_CTOR_ADOPT return retainPtr([WKProcessPool _sharedProcessPool]).leakRef();
     }
 
     return self;
@@ -168,7 +167,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 ALLOW_DEPRECATED_DECLARATIONS_BEGIN
 - (_WKProcessPoolConfiguration *)_configuration
 {
-    return wrapper(_processPool->configuration().copy()).autorelease();
+    return wrapper(protect(_processPool->configuration())->copy()).autorelease();
 }
 ALLOW_DEPRECATED_DECLARATIONS_END
 
@@ -187,6 +186,24 @@ ALLOW_DEPRECATED_DECLARATIONS_END
 #endif // PLATFORM(IOS_FAMILY)
 
 @end
+
+static RefPtr<WebKit::WebProcessProxy> webProcessWithPID(WebKit::WebProcessPool& processPool, pid_t pid)
+{
+    for (Ref process : borrow(processPool.processes()).get()) {
+        if (process->processID() == pid)
+            return process;
+    }
+    return nullptr;
+}
+
+static BOOL requestWebProcessTermination(WebKit::WebProcessPool& processPool, pid_t pid, WebKit::ProcessTerminationReason reason)
+{
+    RefPtr process = webProcessWithPID(processPool, pid);
+    if (!process)
+        return NO;
+    process->requestTermination(reason);
+    return YES;
+}
 
 ALLOW_DEPRECATED_IMPLEMENTATIONS_BEGIN
 @implementation WKProcessPool (WKPrivate)
@@ -397,6 +414,14 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
     return result.autorelease();
 }
 
+- (NSSet<NSNumber *> *)_crossOriginIsolatedProcessIdentifiersForTesting
+{
+    RetainPtr result = adoptNS([[NSMutableSet alloc] init]);
+    for (auto pid : protect(*_processPool)->crossOriginIsolatedProcessIdentifiers())
+        [result addObject:@(pid)];
+    return result.autorelease();
+}
+
 - (void)_countWebPagesInAllProcessesForTesting:(void(^)(unsigned))completionHandler
 {
     protect(*_processPool)->countWebPagesInAllProcessesForTesting([completionHandler = makeBlockPtr(completionHandler)] (unsigned result) {
@@ -406,7 +431,7 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
 
 - (void)_clearWebProcessCache
 {
-    _processPool->webProcessCache().clear();
+    protect(_processPool->webProcessCache())->clear();
 }
 
 - (void)_setCachedProcessLifetimeForTesting:(NSTimeInterval)lifetime
@@ -436,12 +461,34 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
 
 - (BOOL)_requestWebProcessTermination:(pid_t)pid
 {
-    for (Ref process : borrow(_processPool->processes()).get()) {
-        if (process->processID() == pid)
-            process->requestTermination(WebKit::ProcessTerminationReason::RequestedByClient);
-        return YES;
-    }
-    return NO;
+    return requestWebProcessTermination(protect(*_processPool), pid, WebKit::ProcessTerminationReason::RequestedByClient);
+}
+
+- (BOOL)_requestWebProcessTerminationForTesting:(pid_t)pid reason:(_WKProcessTerminationReason)reason
+{
+    auto terminationReason = [&] {
+        switch (reason) {
+        case _WKProcessTerminationReasonExceededMemoryLimit:
+            return WebKit::ProcessTerminationReason::ExceededMemoryLimit;
+        case _WKProcessTerminationReasonExceededCPULimit:
+            return WebKit::ProcessTerminationReason::ExceededCPULimit;
+        case _WKProcessTerminationReasonRequestedByClient:
+            return WebKit::ProcessTerminationReason::RequestedByClient;
+        case _WKProcessTerminationReasonCrash:
+            return WebKit::ProcessTerminationReason::Crash;
+        case _WKProcessTerminationReasonExceededSharedProcessCrashLimit:
+            return WebKit::ProcessTerminationReason::GPUProcessCrashedTooManyTimes;
+        }
+        ASSERT_NOT_REACHED();
+        return WebKit::ProcessTerminationReason::Crash;
+    }();
+    return requestWebProcessTermination(protect(*_processPool), pid, terminationReason);
+}
+
+- (BOOL)_detectAndHandleTerminationForTesting:(pid_t)pid
+{
+    RefPtr process = webProcessWithPID(protect(*_processPool), pid);
+    return process && process->detectAndHandleTermination();
 }
 
 - (BOOL)_isWebProcessSuspended:(pid_t)pid
@@ -453,9 +500,55 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
     return NO;
 }
 
+- (void)_setWebProcessTerminationHandlerForTesting:(void (^)(pid_t processIdentifier, NSString *reason))handler
+{
+    if (!handler) {
+        protect(*_processPool)->setWebProcessTerminationHandlerForTesting(nullptr);
+        return;
+    }
+    protect(*_processPool)->setWebProcessTerminationHandlerForTesting([handler = makeBlockPtr(handler)](ProcessID processIdentifier, WebKit::ProcessTerminationReason reason) {
+        // The block may replace this handler, which destroys this lambda.
+        auto protectedHandler = handler;
+        protectedHandler(processIdentifier, WebKit::processTerminationReasonToString(reason).createNSString().get());
+    });
+}
+
+- (void)_sendMemoryPressureEventToWebProcessesForTesting:(BOOL)critical
+{
+    protect(*_processPool)->sendMemoryPressureEventToWebProcessesForTesting(critical);
+}
+
+- (void)_setGPUProcessSimulatedMemoryPressureForTesting:(BOOL)isUnderMemoryPressure
+{
+#if ENABLE(GPU_PROCESS)
+    protect(*_processPool)->setGPUProcessSimulatedMemoryPressureForTesting(isUnderMemoryPressure);
+#else
+    UNUSED_PARAM(isUnderMemoryPressure);
+#endif
+}
+
 - (void)_makeNextWebProcessLaunchFailForTesting
 {
     _processPool->setShouldMakeNextWebProcessLaunchFailForTesting(true);
+}
+
+static WebKit::WebProcessPool::AXAuthenticationTestingMode toAXAuthenticationTestingMode(_WKAXAuthenticationTestingMode mode)
+{
+    switch (mode) {
+    case _WKAXAuthenticationTestingModeDefault:
+        return WebKit::WebProcessPool::AXAuthenticationTestingMode::Default;
+    case _WKAXAuthenticationTestingModeAllow:
+        return WebKit::WebProcessPool::AXAuthenticationTestingMode::Allow;
+    case _WKAXAuthenticationTestingModeDeny:
+        return WebKit::WebProcessPool::AXAuthenticationTestingMode::Deny;
+    }
+    ASSERT_NOT_REACHED();
+    return WebKit::WebProcessPool::AXAuthenticationTestingMode::Default;
+}
+
+- (void)_setAXAuthenticationModeForTesting:(_WKAXAuthenticationTestingMode)mode
+{
+    _processPool->setAXAuthenticationTestingMode(toAXAuthenticationTestingMode(mode));
 }
 
 - (BOOL)_hasPrewarmedWebProcess
@@ -558,11 +651,6 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
     IPC::Connection::setShouldCrashOnMessageCheckFailure(true);
 }
 
-+ (void)_forceUseSharedMemoryForSendingForTesting:(BOOL)force
-{
-    IPC::Connection::setForceUseSharedMemoryForSendingForTesting(force);
-}
-
 + (void)_setLinkedOnOrAfterEverything
 {
     enableAllSDKAlignedBehaviors();
@@ -612,6 +700,15 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
     return WebKit::GPUProcessProxy::isMetalShaderValidationEnabledInNewGPUProcessesForTesting();
 }
 
++ (void)_setGPUProcessShutdownPreventingScopeTimeoutForTesting:(NSTimeInterval)timeout
+{
+#if ENABLE(GPU_PROCESS)
+    WebKit::WebProcessProxy::setGPUProcessShutdownPreventingScopeTimeoutForTesting(Seconds { timeout });
+#else
+    UNUSED_PARAM(timeout);
+#endif
+}
+
 - (BOOL)_isCookieStoragePartitioningEnabled
 {
     return _processPool->cookieStoragePartitioningEnabled();
@@ -635,12 +732,28 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
 
     _coreLocationProvider = coreLocationProvider;
 }
+
+- (void)_resetGeolocationPermissionForWebsite:(NSString *)websiteIdentifier
+{
+    protect(protect(*_processPool)->supplement<WebKit::WebGeolocationManagerProxy>())->resetGeolocation(websiteIdentifier);
+}
 #endif // PLATFORM(IOS_FAMILY)
 
 - (void)_getActivePagesOriginsInWebProcessForTesting:(pid_t)pid completionHandler:(void(^)(NSArray<NSString *> *))completionHandler
 {
     protect(*_processPool)->activePagesOriginsInWebProcessForTesting(pid, [completionHandler = makeBlockPtr(completionHandler)] (Vector<String>&& activePagesOrigins) {
         completionHandler(createNSArray(activePagesOrigins).get());
+    });
+}
+
+- (void)_getUnhandledMessagesInWebProcessForTesting:(pid_t)pid completionHandler:(void(^)(NSNumber *count, NSArray<NSString *> *names))completionHandler
+{
+    protect(*_processPool)->unhandledMessagesInWebProcessForTesting(pid, [completionHandler = makeBlockPtr(completionHandler)](std::optional<uint64_t> count, Vector<String>&& names) {
+        if (!count) {
+            completionHandler(nil, nil);
+            return;
+        }
+        completionHandler(@(*count), createNSArray(names).get());
     });
 }
 
@@ -686,6 +799,21 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
     protect(*_processPool)->setUsesOnlyHIDGamepadProviderForTesting(usesHIDProvider);
 }
 
+- (void)_setHasEnhancedSecurityDefaultOptOutEntitlementForTesting:(BOOL)hasEntitlement
+{
+    protect(*_processPool)->setHasEnhancedSecurityDefaultOptOutEntitlementForTesting(!!hasEntitlement);
+}
+
+- (void)_clearHasEnhancedSecurityDefaultOptOutEntitlementForTesting
+{
+    protect(*_processPool)->setHasEnhancedSecurityDefaultOptOutEntitlementForTesting(std::nullopt);
+}
+
+- (void)_setIsSystemApplicationForTesting:(BOOL)isSystemApp
+{
+    protect(*_processPool)->setIsSystemApplicationForTesting(isSystemApp);
+}
+
 - (void)_terminateAllWebContentProcesses
 {
     protect(*_processPool)->terminateAllWebContentProcesses(WebKit::ProcessTerminationReason::RequestedByClient);
@@ -720,7 +848,7 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
     return result.autorelease();
 }
 
-+ (NSArray<_WKProcessInfo *> *)_webContentProcessInfo
+static NSArray<_WKProcessInfo *> *allWebContentProcessInfo()
 {
     RetainPtr result = adoptNS([NSMutableArray new]);
 
@@ -732,6 +860,16 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
     }
 
     return result.autorelease();
+}
+
++ (NSArray<_WKProcessInfo *> *)_webContentProcessInfo
+{
+    return allWebContentProcessInfo();
+}
+
++ (NSArray<_WKProcessInfo *> *)_webContentProcessInfoForTesting
+{
+    return allWebContentProcessInfo();
 }
 
 #if PLATFORM(MAC)
@@ -758,7 +896,7 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
 @synthesize totalSystemCPUTime = _totalSystemCPUTime;
 @synthesize physicalFootprint = _physicalFootprint;
 
-static _WKProcessState NODELETE processStateFromThrottleState(WebKit::ProcessThrottleState state)
+NODELETE static _WKProcessState processStateFromThrottleState(WebKit::ProcessThrottleState state)
 {
     switch (state) {
     case WebKit::ProcessThrottleState::Foreground:
@@ -798,6 +936,7 @@ static _WKProcessState NODELETE processStateFromThrottleState(WebKit::ProcessThr
     NSTimeInterval _totalForegroundTime;
     NSTimeInterval _totalBackgroundTime;
     NSTimeInterval _totalSuspendedTime;
+    BOOL _enhancedSecurity;
 }
 
 @synthesize webContentState = _webContentState;
@@ -806,6 +945,7 @@ static _WKProcessState NODELETE processStateFromThrottleState(WebKit::ProcessThr
 @synthesize totalForegroundTime = _totalForegroundTime;
 @synthesize totalBackgroundTime = _totalBackgroundTime;
 @synthesize totalSuspendedTime = _totalSuspendedTime;
+@synthesize enhancedSecurity = _enhancedSecurity;
 
 - (instancetype)initWithTaskInfo:(const WebKit::AuxiliaryProcessProxy::TaskInfo&)info process:(const WebKit::WebProcessProxy&)process
 {
@@ -834,6 +974,8 @@ static _WKProcessState NODELETE processStateFromThrottleState(WebKit::ProcessThr
     _totalForegroundTime = process.totalForegroundTime().seconds();
     _totalBackgroundTime = process.totalBackgroundTime().seconds();
     _totalSuspendedTime = process.totalSuspendedTime().seconds();
+
+    _enhancedSecurity = WebKit::isEnhancedSecurityEnabledForState(process.enhancedSecurity());
 
     return self;
 }

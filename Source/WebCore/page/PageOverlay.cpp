@@ -26,6 +26,7 @@
 #include "config.h"
 #include "PageOverlay.h"
 
+#include "DocumentView.h"
 #include "GraphicsContext.h"
 #include "LocalFrame.h"
 #include "LocalFrameView.h"
@@ -38,12 +39,11 @@
 
 namespace WebCore {
 
-static const Seconds fadeAnimationDuration { 200_ms };
 static const double fadeAnimationFrameRate = 30;
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(PageOverlay);
 
-static PageOverlay::PageOverlayID NODELETE generatePageOverlayID()
+NODELETE static PageOverlay::PageOverlayID generatePageOverlayID()
 {
     static PageOverlay::PageOverlayID pageOverlayID;
     return ++pageOverlayID;
@@ -57,7 +57,6 @@ Ref<PageOverlay> PageOverlay::create(PageOverlayClient& client, OverlayType over
 PageOverlay::PageOverlay(PageOverlayClient& client, OverlayType overlayType, AlwaysTileOverlayLayer alwaysTileOverlayLayer)
     : m_client(client)
     , m_fadeAnimationTimer(*this, &PageOverlay::fadeAnimationTimerFired)
-    , m_fadeAnimationDuration(fadeAnimationDuration)
     , m_needsSynchronousScrolling(overlayType == OverlayType::View)
     , m_overlayType(overlayType)
     , m_alwaysTileOverlayLayer(alwaysTileOverlayLayer)
@@ -79,12 +78,39 @@ PageOverlayController* PageOverlay::controller() const
     return &m_page->pageOverlayController();
 }
 
+void PageOverlay::setAssociatedFrame(LocalFrame& frame)
+{
+    ASSERT(m_overlayType == OverlayType::Document);
+    ASSERT(frame.isRootFrame());
+    ASSERT(!m_isScopedToFrame);
+    ASSERT(!m_page);
+    m_associatedFrame = frame;
+    m_isScopedToFrame = true;
+}
+
+LocalFrame* PageOverlay::associatedFrame() const
+{
+    return m_associatedFrame.get();
+}
+
+// The associated frame for an overlay scoped to a frame (null once that frame is gone); otherwise the
+// local main frame, preserving the legacy single-overlay geometry for page-level overlays.
+LocalFrame* PageOverlay::frameForGeometry() const
+{
+    if (isScopedToFrame())
+        return associatedFrame();
+    return protect(m_page)->localMainFrame();
+}
+
 IntRect PageOverlay::bounds() const
 {
     if (!m_overrideFrame.isEmpty())
         return { { }, m_overrideFrame.size() };
 
-    RefPtr frameView = protect(m_page->mainFrame())->virtualView();
+    // Scope to the associated frame under Site Isolation; the page's main frame can be a RemoteFrame
+    // whose view has no contents size, which would give empty bounds.
+    RefPtr localFrame = frameForGeometry();
+    RefPtr frameView = localFrame ? localFrame->view() : nullptr;
     if (!frameView)
         return IntRect();
 
@@ -93,7 +119,7 @@ IntRect PageOverlay::bounds() const
         int width = frameView->width();
         int height = frameView->height();
 
-        if (!ScrollbarTheme::theme().usesOverlayScrollbars()) {
+        if (!frameView->usesOverlayScrollbars()) {
             if (RefPtr scrollbar = frameView->verticalScrollbar())
                 width -= scrollbar->width();
             if (RefPtr scrollbar = frameView->horizontalScrollbar())
@@ -135,7 +161,8 @@ IntSize PageOverlay::viewToOverlayOffset() const
         return IntSize();
 
     case OverlayType::Document: {
-        RefPtr frameView = protect(m_page->mainFrame())->virtualView();
+        RefPtr localFrame = frameForGeometry();
+        RefPtr frameView = localFrame ? localFrame->view() : nullptr;
         return frameView ? toIntSize(frameView->viewToContents(IntPoint())) : IntSize();
     }
     }
@@ -186,7 +213,8 @@ void PageOverlay::drawRect(GraphicsContext& graphicsContext, const IntRect& dirt
     GraphicsContextStateSaver stateSaver(graphicsContext);
 
     if (m_overlayType == PageOverlay::OverlayType::Document) {
-        if (RefPtr frameView = protect(m_page->mainFrame())->virtualView()) {
+        RefPtr localFrame = frameForGeometry();
+        if (RefPtr frameView = localFrame ? localFrame->view() : nullptr) {
             auto offset = frameView->scrollOrigin();
             graphicsContext.translate(toFloatSize(offset));
             paintRect.moveBy(-offset);
@@ -200,8 +228,11 @@ bool PageOverlay::mouseEvent(const PlatformMouseEvent& mouseEvent)
 {
     IntPoint mousePositionInOverlayCoordinates(flooredIntPoint(mouseEvent.position()));
 
-    if (m_overlayType == PageOverlay::OverlayType::Document)
-        mousePositionInOverlayCoordinates = protect(protect(m_page->mainFrame())->virtualView())->windowToContents(mousePositionInOverlayCoordinates);
+    if (m_overlayType == PageOverlay::OverlayType::Document) {
+        RefPtr localFrame = frameForGeometry();
+        if (RefPtr frameView = localFrame ? localFrame->view() : nullptr)
+            mousePositionInOverlayCoordinates = frameView->windowToContents(mousePositionInOverlayCoordinates);
+    }
     mousePositionInOverlayCoordinates.moveBy(-frame().location());
 
     // Ignore events outside the bounds.
@@ -216,12 +247,12 @@ void PageOverlay::didScrollFrame(LocalFrame& frame)
     m_client.didScrollFrame(*this, frame);
 }
 
-bool PageOverlay::copyAccessibilityAttributeStringValueForPoint(String attribute, FloatPoint parameter, String& value)
+bool PageOverlay::copyAccessibilityAttributeStringValueForPoint(const String& attribute, FloatPoint parameter, String& value)
 {
     return m_client.copyAccessibilityAttributeStringValueForPoint(*this, attribute, parameter, value);
 }
 
-bool PageOverlay::copyAccessibilityAttributeBoolValueForPoint(String attribute, FloatPoint parameter, bool& value)
+bool PageOverlay::copyAccessibilityAttributeBoolValueForPoint(const String& attribute, FloatPoint parameter, bool& value)
 {
     return m_client.copyAccessibilityAttributeBoolValueForPoint(*this, attribute, parameter, value);
 }
@@ -273,7 +304,7 @@ void PageOverlay::fadeAnimationTimerFired()
     auto controller = this->controller();
     ASSERT(controller);
 
-    float animationProgress = (WallTime::now() - m_fadeAnimationStartTime) / m_fadeAnimationDuration;
+    float animationProgress = (WallTime::now() - m_fadeAnimationStartTime) / fadeAnimationDuration();
 
     if (animationProgress >= 1.0)
         animationProgress = 1.0;

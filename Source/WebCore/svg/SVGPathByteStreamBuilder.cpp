@@ -21,14 +21,9 @@
 #include "config.h"
 #include "SVGPathByteStreamBuilder.h"
 
-#include "SVGPathSeg.h"
+#include "SVGPathSegType.h"
 
 namespace WebCore {
-
-SVGPathByteStreamBuilder::SVGPathByteStreamBuilder(SVGPathByteStream& byteStream)
-    : m_byteStream(byteStream)
-{
-}
 
 void SVGPathByteStreamBuilder::moveTo(const FloatPoint& targetPoint, bool, PathCoordinateMode mode)
 {

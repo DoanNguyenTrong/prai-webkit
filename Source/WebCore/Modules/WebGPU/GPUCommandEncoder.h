@@ -25,6 +25,9 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
+#include "EventTarget.h"
 #include "GPUCommandBufferDescriptor.h"
 #include "GPUComputePassDescriptor.h"
 #include "GPUComputePassEncoder.h"
@@ -34,30 +37,28 @@
 #include "GPUIntegralTypes.h"
 #include "GPURenderPassDescriptor.h"
 #include "GPURenderPassEncoder.h"
-#include "WebGPUCommandEncoder.h"
+#include <WebCore/WebGPUCppAPI.h>
 #include <optional>
 #include <wtf/Ref.h>
-#include <wtf/RefCounted.h>
+#include <wtf/RefCountedAndCanMakeWeakPtr.h>
+#include <wtf/WeakPtr.h>
 #include <wtf/text/WTFString.h>
 
 namespace WebCore {
 
 class GPUBuffer;
 class GPUCommandBuffer;
+class GPUDevice;
 class GPUQuerySet;
 
-namespace WebGPU {
-class Device;
-}
-
-class GPUCommandEncoder : public RefCounted<GPUCommandEncoder> {
+class GPUCommandEncoder : public RefCountedAndCanMakeWeakPtr<GPUCommandEncoder> {
 public:
-    static Ref<GPUCommandEncoder> create(Ref<WebGPU::CommandEncoder>&& backing, WebGPU::Device& device)
+    static Ref<GPUCommandEncoder> create(Ref<::WebGPU::CommandEncoder>&& backing, String&& label, GPUDevice& device)
     {
-        return adoptRef(*new GPUCommandEncoder(WTF::move(backing), device));
+        return adoptRef(*new GPUCommandEncoder(WTF::move(backing), WTF::move(label), device));
     }
 
-    String NODELETE label() const;
+    NODELETE String label() const;
     void setLabel(String&&);
 
     ExceptionOr<Ref<GPURenderPassEncoder>> beginRenderPass(const GPURenderPassDescriptor&);
@@ -65,13 +66,13 @@ public:
 
     void copyBufferToBuffer(
         const GPUBuffer& source,
-        const GPUBuffer& destination,
+        GPUBuffer& destination,
         std::optional<GPUSize64>);
 
     void copyBufferToBuffer(
         const GPUBuffer& source,
         GPUSize64 sourceOffset,
-        const GPUBuffer& destination,
+        GPUBuffer& destination,
         GPUSize64 destinationOffset,
         std::optional<GPUSize64>);
 
@@ -91,7 +92,7 @@ public:
         const GPUExtent3D& copySize);
 
     void clearBuffer(
-        const GPUBuffer&,
+        GPUBuffer&,
         GPUSize64 offset,
         std::optional<GPUSize64>);
 
@@ -99,27 +100,34 @@ public:
     void popDebugGroup();
     void insertDebugMarker(String&& markerLabel);
 
-    void writeTimestamp(const GPUQuerySet&, GPUSize32 queryIndex);
+    void writeTimestamp(GPUQuerySet&, GPUSize32 queryIndex);
 
     void resolveQuerySet(
         const GPUQuerySet&,
         GPUSize32 firstQuery,
         GPUSize32 queryCount,
-        const GPUBuffer& destination,
+        GPUBuffer& destination,
         GPUSize64 destinationOffset);
 
     ExceptionOr<Ref<GPUCommandBuffer>> finish(const std::optional<GPUCommandBufferDescriptor>&);
 
-    WebGPU::CommandEncoder& backing() { return m_backing; }
-    const WebGPU::CommandEncoder& backing() const { return m_backing; }
-    void setBacking(WebGPU::CommandEncoder&);
+    ::WebGPU::CommandEncoder& backing() LIFETIME_BOUND { return m_backing; }
+    const ::WebGPU::CommandEncoder& backing() const LIFETIME_BOUND { return m_backing; }
+    void setBacking(::WebGPU::CommandEncoder&);
+
+    NODELETE GPUDevice* device() const;
+
+    bool hasActiveInspectorCanvasCallTracer() const;
 
 private:
-    GPUCommandEncoder(Ref<WebGPU::CommandEncoder>&&, WebGPU::Device&);
+    GPUCommandEncoder(Ref<::WebGPU::CommandEncoder>&&, String&& label, GPUDevice&);
 
-    Ref<WebGPU::CommandEncoder> m_backing;
-    WeakPtr<WebGPU::Device> m_device;
+    Ref<::WebGPU::CommandEncoder> m_backing;
+    String m_label;
+    WeakPtr<GPUDevice, WeakPtrImplWithEventTargetData> m_device;
     std::optional<String> m_overrideLabel;
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

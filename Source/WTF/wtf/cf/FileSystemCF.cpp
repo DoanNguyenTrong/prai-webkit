@@ -36,33 +36,34 @@
 
 namespace WTF {
 
-CString FileSystem::fileSystemRepresentation(const String& path)
+UTF8CString FileSystem::fileSystemRepresentation(StringImpl* path)
 {
-    RetainPtr<CFStringRef> cfString = path.createCFString();
+    RetainPtr<CFStringRef> cfString = createCFString(path);
 
     if (!cfString)
-        return CString();
+        return { };
 
     CFIndex size = CFStringGetMaximumSizeOfFileSystemRepresentation(cfString.get());
 
     Vector<char> buffer(size);
 
     if (!CFStringGetFileSystemRepresentation(cfString.get(), buffer.mutableSpan().data(), buffer.size())) {
-        LOG_ERROR("Failed to get filesystem representation to create CString from cfString");
-        return CString();
+        LOG_ERROR("Failed to get filesystem representation to create UTF8CString from cfString");
+        return { };
     }
 
-    return buffer.span().data();
+    // CFStringGetFileSystemRepresentation() produces UTF-8, null-terminated within the buffer.
+    return UTF8CString::unsafeFromUTF8(buffer.span().data());
 }
 
-String FileSystem::stringFromFileSystemRepresentation(const char* fileSystemRepresentation)
+RefPtr<StringImpl> FileSystem::stringFromFileSystemRepresentation(UTF8CStringView fileSystemRepresentation)
 {
-    return adoptCF(CFStringCreateWithFileSystemRepresentation(kCFAllocatorDefault, fileSystemRepresentation)).get();
+    return StringImpl::create(adoptCF(CFStringCreateWithFileSystemRepresentation(kCFAllocatorDefault, fileSystemRepresentation.utf8())).get());
 }
 
-RetainPtr<CFURLRef> FileSystem::pathAsURL(const String& path)
+RetainPtr<CFURLRef> FileSystem::pathAsURL(StringImpl* path)
 {
-    return adoptCF(CFURLCreateWithFileSystemPath(nullptr, path.createCFString().get(), kCFURLPOSIXPathStyle, FALSE));
+    return adoptCF(CFURLCreateWithFileSystemPath(nullptr, createCFString(path).get(), kCFURLPOSIXPathStyle, FALSE));
 }
 
 } // namespace WTF

@@ -23,6 +23,59 @@
  * THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+enum WebExtensionWindowState {
+    "normal",
+    "minimized",
+    "maximized",
+    "fullscreen"
+};
+
+enum WebExtensionWindowType {
+    "normal",
+    "popup"
+};
+
+dictionary WebExtensionWindow {
+    boolean alwaysOnTop;
+    boolean focused;
+    double height;
+    double id;
+    boolean incognito;
+    double left;
+    WebExtensionWindowState state;
+    sequence<WebExtensionTab> tabs;
+    double top;
+    WebExtensionWindowType type;
+    double width;
+};
+
+dictionary WebExtensionWindowGetInfo {
+    boolean populate;
+    sequence<DOMString> windowTypes;
+};
+
+dictionary WebExtensionWindowCreateData {
+    DOMString type;
+    boolean incognito;
+    any url;
+    double tabId;
+    DOMString state;
+    boolean focused;
+    double top;
+    double left;
+    double width;
+    double height;
+};
+
+dictionary WebExtensionWindowUpdateInfo {
+    DOMString state;
+    boolean focused;
+    double top;
+    double left;
+    double width;
+    double height;
+};
+
 [
     Conditional=WK_WEB_EXTENSIONS,
     MainWorldOnly,
@@ -41,6 +94,10 @@
 
     [ImplementedAs=windowIdentifierNone] readonly attribute double WINDOW_ID_NONE;
     [ImplementedAs=windowIdentifierCurrent] readonly attribute double WINDOW_ID_CURRENT;
+
+    [ImplementedAs=createType] readonly attribute any CreateType;
+    [ImplementedAs=windowState] readonly attribute any WindowState;
+    [ImplementedAs=windowType] readonly attribute any WindowType;
 
     readonly attribute WebExtensionAPIWindowsEvent onCreated;
     readonly attribute WebExtensionAPIWindowsEvent onRemoved;

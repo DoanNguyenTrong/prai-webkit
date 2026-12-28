@@ -114,10 +114,10 @@ public:
     bool operator==(const Option&) const;
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-    ASCIILiteral NODELETE name() const { return g_constMetaData[m_id].name; }
-    ASCIILiteral NODELETE description() const { return g_constMetaData[m_id].description; }
-    Options::Type NODELETE type() const { return g_constMetaData[m_id].type; }
-    Options::Availability NODELETE availability() const { return g_constMetaData[m_id].availability; }
+    NODELETE ASCIILiteral name() const { return g_constMetaData[m_id].name; }
+    NODELETE ASCIILiteral description() const { return g_constMetaData[m_id].description; }
+    NODELETE Options::Type type() const { return g_constMetaData[m_id].type; }
+    NODELETE Options::Availability availability() const { return g_constMetaData[m_id].availability; }
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
     Option(Options::ID id, void* addressOfValue)
@@ -136,7 +136,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
         int32_t m_int32;
         size_t m_size;
         OptionRange m_optionRange;
-        const char* m_optionString;
+        const char8_t* m_optionString;
         GCLogging::Level m_gcLogLevel;
         OSLogType m_osLogType;
     };
@@ -169,7 +169,7 @@ static const Option defaultFor(Options::ID id)
     return Option(id, addressOfDefault);
 }
 
-inline static void* NODELETE addressOfOption(Options::ID id)
+NODELETE inline static void* addressOfOption(Options::ID id)
 {
     auto offset = g_constMetaData[id].offsetOfOption;
     return reinterpret_cast<uint8_t*>(&g_jscConfig.options) + offset;
@@ -182,18 +182,18 @@ static const Option optionFor(Options::ID id)
     return Option(id, addressOfOption(id));
 }
 
-inline static bool NODELETE hasMetadata()
+NODELETE inline static bool hasMetadata()
 {
     return !!g_metadata.get();
 }
 
-inline static bool NODELETE wasOverridden(Options::ID id)
+NODELETE inline static bool wasOverridden(Options::ID id)
 {
     ASSERT(id < NumberOfOptions);
     return g_optionWasOverridden->get(id);
 }
 
-inline static void NODELETE setWasOverridden(Options::ID id)
+NODELETE inline static void setWasOverridden(Options::ID id)
 {
     ASSERT(id < NumberOfOptions);
     g_optionWasOverridden->set(id);
@@ -265,13 +265,13 @@ std::optional<OptionsStorage::OptionRange> parse(const char* string)
 template<>
 std::optional<OptionsStorage::OptionString> parse(const char* string)
 {
-    const char* value = nullptr;
+    const char8_t* value = nullptr;
     if (!strlen(string))
         return value;
 
     // FIXME <https://webkit.org/b/169057>: This could leak if this option is set more than once.
     // Given that Options are typically used for testing, this isn't considered to be a problem.
-    value = WTF::fastStrDup(string);
+    value = byteCast<char8_t>(WTF::fastStrDup(string));
     return value;
 }
 
@@ -318,7 +318,7 @@ std::optional<OptionsStorage::OSLogType> parse(const char* string)
 }
 
 #if OS(DARWIN)
-static os_log_type_t NODELETE asDarwinOSLogType(OSLogType type)
+NODELETE static os_log_type_t asDarwinOSLogType(OSLogType type)
 {
     switch (type) {
     case OSLogType::None:
@@ -422,7 +422,7 @@ bool Options::overrideAliasedOptionWithHeuristic(const char* name)
         return false;
 
     auto aliasedOption = makeString(unsafeSpan(&name[4]), '=', unsafeSpan(stringValue));
-    if (Options::setOption(aliasedOption.utf8().data()))
+    if (Options::setOption(makeUTF8CString(aliasedOption).legacyCStringPointer()))
         return true;
 
     fprintf(stderr, "WARNING: failed to parse %s=%s\n", name, stringValue);
@@ -445,17 +445,15 @@ unsigned Options::computeNumberOfWorkerThreads(int maxNumberOfWorkerThreads, int
     return cpusToUse;
 }
 
-int32_t Options::computePriorityDeltaOfWorkerThreads(int32_t twoCorePriorityDelta, int32_t multiCorePriorityDelta)
-{
-    if (kernTCSMAwareNumberOfProcessorCores() <= 2)
-        return twoCorePriorityDelta;
-
-    return multiCorePriorityDelta;
-}
-
 unsigned Options::computeNumberOfGCMarkers(unsigned maxNumberOfGCMarkers)
 {
     return computeNumberOfWorkerThreads(maxNumberOfGCMarkers);
+}
+
+unsigned Options::defaultThreadPoolCapacity()
+{
+    // Leave a core for the thread running JavaScript.
+    return std::max(kernTCSMAwareNumberOfProcessorCores(), 2) - 1;
 }
 
 bool Options::defaultTCSMValue()
@@ -559,8 +557,15 @@ static void scaleJITPolicy()
     scaleOption(Options::thresholdForOMGOptimizeSoon(), 1);
 }
 
-#if OS(DARWIN)
 static void disableAllSignalHandlerBasedOptions();
+
+#if OS(DARWIN) && CPU(ARM64)
+static unsigned numberOfSuperAndPerformanceCores()
+{
+    if (int32_t coresOverride = Options::numberOfSuperAndPerformanceCoresOverride(); coresOverride > 0)
+        return coresOverride;
+    return hwNumberOfCores(CoreCategory::Super) + hwNumberOfCores(CoreCategory::Performance);
+}
 #endif
 
 static void overrideDefaults()
@@ -587,24 +592,24 @@ static void overrideDefaults()
 #if OS(DARWIN) && CPU(ARM64)
     {
         // Example topologies.
-        //                P0       P1       GC
-        // M1       :      4        4        6
-        // M1 Pro   :      6        2        6
-        // M1 Max   :      8        2        7
-        // M1 Ultra :     16        4        7
-        // M4       :    3-4      4-6      6-7
-        // M4 Pro   :   8-10        4        7
-        // M4 Max   :  10-12        4        7
-        // M5       :    3-4        6        7
-        // M5 Pro   :    5-6    10-12        7
-        // M5 Max   :      6       12        7
-        // A18      :      2        4        4
-        unsigned p0 = hwNumberOfP0Cores();
-        unsigned p1 = hwNumberOfP1Cores();
+        //           Super  Performance  Efficiency   GC
+        // M1            0            4           4    6
+        // M1 Pro        0            6           2    6
+        // M1 Max        0            8           2    7
+        // M1 Ultra      0           16           4    7
+        // M4            0          3-4         4-6  6-7
+        // M4 Pro        0         8-10           4    7
+        // M4 Max        0        10-12           4    7
+        // M5            0          3-4           6    7
+        // M5 Pro      5-6        10-12           0    7
+        // M5 Max        6           12           0    7
+        // A18           0            2           4    4
+        unsigned performanceCores = numberOfSuperAndPerformanceCores();
+        unsigned efficiencyCores = hwNumberOfCores(CoreCategory::Efficiency);
         unsigned gcMarkers = 0;
-        if (p0 < 3)
+        if (performanceCores < 3)
             gcMarkers = std::min<unsigned>(4, kernTCSMAwareNumberOfProcessorCores());
-        else if ((p0 + p1) < 9)
+        else if ((performanceCores + efficiencyCores) < 9)
             gcMarkers = std::min<unsigned>(6, kernTCSMAwareNumberOfProcessorCores());
         else
             gcMarkers = std::min<unsigned>(7, kernTCSMAwareNumberOfProcessorCores());
@@ -612,10 +617,9 @@ static void overrideDefaults()
     }
 
     Options::minNumberOfWorklistThreads() = 1;
-    Options::maxNumberOfWorklistThreads() = std::min<unsigned>(4, kernTCSMAwareNumberOfProcessorCores());
-    Options::numberOfBaselineCompilerThreads() = std::min<unsigned>(4, kernTCSMAwareNumberOfProcessorCores());
-    Options::numberOfDFGCompilerThreads() = std::min<unsigned>(4, kernTCSMAwareNumberOfProcessorCores());
-    Options::numberOfFTLCompilerThreads() = std::min<unsigned>(4, kernTCSMAwareNumberOfProcessorCores());
+    Options::numberOfBaselineCompilerThreads() = std::min<unsigned>(maxJITCompilerThreads, kernTCSMAwareNumberOfProcessorCores());
+    Options::numberOfDFGCompilerThreads() = std::min<unsigned>(maxJITCompilerThreads, kernTCSMAwareNumberOfProcessorCores());
+    Options::numberOfFTLCompilerThreads() = std::min<unsigned>(maxJITCompilerThreads, kernTCSMAwareNumberOfProcessorCores());
     Options::worklistLoadFactor() = 20;
     Options::worklistBaselineLoadWeight() = 2;
     Options::worklistDFGLoadWeight() = 5;
@@ -624,24 +628,23 @@ static void overrideDefaults()
 #endif
 
 #if PLATFORM(MAC) && CPU(ARM64)
-    // JIT compilation can contribute to thermal load on low P-core count Apple silicon Macs.
-    constexpr int32_t maxP0CoresForThresholdScaling = 2;
-    if (hwNumberOfP0Cores() <= maxP0CoresForThresholdScaling) {
-        Options::thresholdForOptimizeAfterWarmUp() *= Options::dfgThresholdScaleForLowP0Cores();
-        Options::thresholdForOptimizeAfterLongWarmUp() *= Options::dfgThresholdScaleForLowP0Cores();
-        Options::thresholdForOptimizeSoon() *= Options::dfgThresholdScaleForLowP0Cores();
-        Options::thresholdForFTLOptimizeAfterWarmUp() *= Options::ftlThresholdScaleForLowP0Cores();
-        Options::thresholdForFTLOptimizeSoon() *= Options::ftlThresholdScaleForLowP0Cores();
+    // JIT compilation can contribute to thermal load on Apple silicon Macs with few fast cores.
+    constexpr unsigned maxPerformanceCoresForThresholdScaling = 2;
+    if (numberOfSuperAndPerformanceCores() <= maxPerformanceCoresForThresholdScaling) {
+        Options::thresholdForOptimizeAfterWarmUp() *= Options::dfgThresholdScaleForFewPerformanceCores();
+        Options::thresholdForOptimizeAfterLongWarmUp() *= Options::dfgThresholdScaleForFewPerformanceCores();
+        Options::thresholdForOptimizeSoon() *= Options::dfgThresholdScaleForFewPerformanceCores();
+        Options::thresholdForFTLOptimizeAfterWarmUp() *= Options::ftlThresholdScaleForFewPerformanceCores();
+        Options::thresholdForFTLOptimizeSoon() *= Options::ftlThresholdScaleForFewPerformanceCores();
     }
 #endif
 
-#if OS(LINUX) && CPU(ARM)
-    Options::maximumFunctionForCallInlineCandidateBytecodeCostForDFG() = 77;
-    Options::maximumOptimizationCandidateBytecodeCost() = 42403;
-    Options::maximumFunctionForClosureCallInlineCandidateBytecodeCostForDFG() = 68;
-    Options::maximumInliningCallerBytecodeCost() = 9912;
-    Options::maximumInliningDepth() = 8;
-    Options::maximumInliningRecursion() = 3;
+#if OS(LINUX) && !OS(ANDROID) && CPU(ARM64)
+    constexpr int maxCoresForThresholdScaling = 4;
+    if (WTF::numberOfProcessorCores() <= maxCoresForThresholdScaling) {
+        Options::thresholdForFTLOptimizeAfterWarmUp() *= Options::ftlThresholdScaleForFewCores();
+        Options::thresholdForFTLOptimizeSoon() *= Options::ftlThresholdScaleForFewCores();
+    }
 #endif
 
 #if USE(MEMORY_FOOTPRINT_API)
@@ -694,7 +697,7 @@ void Options::setAllJITCodeValidations(bool value)
     Options::useJITAsserts() = value;
 }
 
-static inline void NODELETE disableAllWasmJITOptions()
+NODELETE static inline void disableAllWasmJITOptions()
 {
 #if ENABLE(WEBASSEMBLY)
     // This really only makes sense if could use wasm, otherwise we should not override this.
@@ -710,7 +713,7 @@ static inline void NODELETE disableAllWasmJITOptions()
     Options::dumpOMGDisassembly() = false;
 }
 
-static inline void NODELETE disableAllWasmOptions()
+NODELETE static inline void disableAllWasmOptions()
 {
     disableAllWasmJITOptions();
 
@@ -728,7 +731,7 @@ static inline void NODELETE disableAllWasmOptions()
     Options::useWasmTailCalls() = false;
 }
 
-static inline void NODELETE disableAllJITOptions()
+NODELETE static inline void disableAllJITOptions()
 {
 #if ENABLE(WEBASSEMBLY)
     // This really only makes sense if could use wasm, otherwise we should not override this.
@@ -742,6 +745,7 @@ static inline void NODELETE disableAllJITOptions()
     Options::useDFGJIT() = false;
     Options::useFTLJIT() = false;
     Options::useDOMJIT() = false;
+    Options::useCSSJIT() = false;
     Options::useRegExpJIT() = false;
     Options::useJITCage() = false;
     Options::useConcurrentJIT() = false;
@@ -756,15 +760,60 @@ static inline void NODELETE disableAllJITOptions()
     Options::needDisassemblySupport() = false;
 }
 
-#if OS(DARWIN)
-static void NODELETE disableAllSignalHandlerBasedOptions()
+NODELETE static void disableAllSignalHandlerBasedOptions()
 {
     Options::usePollingTraps() = true;
-    Options::useSharedArrayBuffer() = false;
+    Options::alwaysUseSharedArrayBuffer() = false;
+    Options::allowSharedArrayBuffer() = false;
     Options::useWasmFastMemory() = false;
     Options::useWasmFaultSignalHandler() = false;
 }
-#endif
+
+void Options::applyPreset(Preset preset)
+{
+    // Options must not change after finalize(). Fail clearly instead of changing them late or faulting on the frozen config.
+    RELEASE_ASSERT(!g_jscConfig.options.isFinalized);
+
+    if (presetDisablesJIT(preset))
+        Options::useJIT() = false;
+
+    switch (preset) {
+    case Preset::Default:
+        return;
+    case Preset::EnhancedSecurity:
+        Options::useDFGJIT() = false;
+        Options::useFTLJIT() = false;
+        Options::useLOLJIT() = false;
+        Options::useRegExpJIT() = false;
+        Options::useDOMJIT() = false;
+        Options::useCSSJIT() = false;
+        Options::useOMGJIT() = false;
+        return;
+    case Preset::LockdownMode:
+        disableAllSignalHandlerBasedOptions();
+        Options::useGenerationalGC() = false;
+        Options::useConcurrentGC() = false;
+        Options::useLLIntICs() = false;
+        Options::useWasm() = false;
+        Options::useZombieMode() = true;
+        Options::allowDoubleShape() = false;
+        Options::alwaysHaveABadTime() = true;
+        return;
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+std::optional<Options::Preset> Options::presetFromName(const char* name)
+{
+    auto nameView = StringView::fromLatin1(name);
+    if (nameView == "default"_s)
+        return Preset::Default;
+    if (nameView == "enhancedSecurity"_s)
+        return Preset::EnhancedSecurity;
+    if (nameView == "lockdownMode"_s)
+        return Preset::LockdownMode;
+    return std::nullopt;
+}
 
 void Options::executeDumpOptions()
 {
@@ -820,6 +869,9 @@ void Options::notifyOptionsChanged()
 #if !ENABLE(YARR_JIT)
     Options::useRegExpJIT() = false;
 #endif
+#if !ENABLE(CSS_SELECTOR_JIT)
+    Options::useCSSJIT() = false;
+#endif
 #if !ENABLE(DFG_JIT)
     Options::useDFGJIT() = false;
     Options::useFTLJIT() = false;
@@ -841,16 +893,13 @@ void Options::notifyOptionsChanged()
     Options::forceUnlinkedDFG() = false;
     Options::useWasmSIMD() = false;
     Options::useWasmIPInt() = false;
-#if !CPU(ARM_THUMB2)
     Options::useBBQJIT() = false;
-#endif
 #endif
 
 #if !CPU(ARM64)
     Options::useRandomizingExecutableIslandAllocation() = false;
 #endif
 
-    Options::useHandlerICInFTL() = false; // Currently, it is not completed. Disable forcefully.
     Options::forceUnlinkedDFG() = false; // Currently, IC is rapidly changing. We disable this until we get the final form of Data IC.
 
     if (!Options::allowDoubleShape())
@@ -865,17 +914,12 @@ void Options::notifyOptionsChanged()
     if (!Options::useWasmIPInt())
         Options::thresholdForBBQOptimizeAfterWarmUp() = 0; // Trigger immediate BBQ tier up.
 
-#if CPU(ARM_THUMB2)
-    // WasmIPInt is not supported on ARM32, so disable wasm if BBQJIT is disabled.
-    if (Options::useWasm() && !Options::useBBQJIT())
-        Options::useWasm() = false;
-#endif
-
 #if ENABLE(WEBASSEMBLY)
 #if CPU(ARM64)
     if (Options::enableWasmDebugger()) [[unlikely]] {
         Options::useBBQJIT() = false;
         Options::useOMGJIT() = false;
+        Options::useWasmIPIntLazyParsing() = false;
     }
 #else
     Options::enableWasmDebugger() = false;
@@ -1048,7 +1092,7 @@ void Options::notifyOptionsChanged()
         // FIXME: Should support for OSR exit as well.
     }
 
-#if CPU(ADDRESS32) || PLATFORM(PLAYSTATION) || OS(WINDOWS)
+#if CPU(ADDRESS32) || PLATFORM(PLAYSTATION)
     Options::useWasmFastMemory() = false;
 #endif
 
@@ -1070,7 +1114,7 @@ inline bool strncasecmp(const char* str1, const char* str2, size_t n)
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-void Options::initializeWithOptionsCustomization(const ScopedLambda<void()>& optionsCustomizationCallback)
+void Options::initializeWithOptionsCustomization(NOESCAPE const ScopedLambda<void()>& optionsCustomizationCallback)
 {
     static std::once_flag initializeOptionsOnceFlag;
     
@@ -1181,7 +1225,7 @@ void Options::finalize()
     OptionsHelper::releaseMetadata();
 }
 
-static bool NODELETE isSeparator(char c)
+NODELETE static bool isSeparator(char c)
 {
     return isUnicodeCompatibleASCIIWhitespace(c) || (c == ',');
 }
@@ -1340,7 +1384,7 @@ bool Options::setAliasedOption(const char* arg, bool verify)
                 return false;                                           \
             unaliasedOption = makeString(unaliasedOption, '=', invertedValueStr); \
         }                                                               \
-        return setOptionWithoutAlias(unaliasedOption.utf8().data(), verify);    \
+        return setOptionWithoutAlias(makeUTF8CString(unaliasedOption).legacyCStringPointer(), verify);    \
     }
 
     FOR_EACH_JSC_ALIASED_OPTION(FOR_EACH_OPTION)
@@ -1388,7 +1432,7 @@ void Options::dumpAllOptions(DumpLevel level, ASCIILiteral title)
 {
     StringBuilder builder;
     dumpAllOptions(builder, level, title, { }, "   "_s, "\n"_s, DumpDefaults);
-    dataLog(builder.toString().utf8().data());
+    dataLog(builder.toString());
 }
 
 void Options::dumpOption(StringBuilder& builder, DumpLevel level, Options::ID id,
@@ -1512,7 +1556,7 @@ void Option::dump(StringBuilder& builder) const
         builder.append(unsafeSpan(m_optionRange.rangeString()));
         break;
     case Options::Type::OptionString:
-        builder.append('"', m_optionString ? unsafeSpan(m_optionString) : ""_span, '"');
+        builder.append('"', unsafeSpan(m_optionString), '"');
         break;
     case Options::Type::GCLogLevel:
         builder.append(m_gcLogLevel);
@@ -1541,7 +1585,7 @@ bool Option::operator==(const Option& other) const
         return m_optionRange.rangeString() == other.m_optionRange.rangeString();
     case Options::Type::OptionString:
         return (m_optionString == other.m_optionString)
-            || (m_optionString && other.m_optionString && !strcmp(m_optionString, other.m_optionString));
+            || (m_optionString && other.m_optionString && equalSpans(unsafeSpan(m_optionString), unsafeSpan(other.m_optionString)));
     case Options::Type::GCLogLevel:
         return m_gcLogLevel == other.m_gcLogLevel;
     case Options::Type::OSLogType:
@@ -1555,15 +1599,13 @@ bool Option::operator==(const Option& other) const
 #if ENABLE(JIT_CAGE)
 SUPPRESS_ASAN bool canUseJITCage()
 {
-    if (JSC_FORCE_USE_JIT_CAGE)
-        return true;
     return JSC_JIT_CAGE_VERSION() && !ASAN_ENABLED && WTF::processHasEntitlement("com.apple.private.verified-jit"_s);
 }
 #else
-bool NODELETE canUseJITCage() { return false; }
+NODELETE bool canUseJITCage() { return false; }
 #endif
 
-bool NODELETE canUseWasm()
+NODELETE bool canUseWasm()
 {
 #if ENABLE(WEBASSEMBLY) && !PLATFORM(WATCHOS)
     return true;
@@ -1572,7 +1614,7 @@ bool NODELETE canUseWasm()
 #endif
 }
 
-bool NODELETE hasCapacityToUseLargeGigacage()
+NODELETE bool hasCapacityToUseLargeGigacage()
 {
     // Gigacage::hasCapacityToUseLargeGigacage is determined based on EFFECTIVE_ADDRESS_WIDTH.
     // If we have enough address range to potentially use a large gigacage,

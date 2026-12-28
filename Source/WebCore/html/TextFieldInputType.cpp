@@ -43,7 +43,6 @@
 #include "DocumentView.h"
 #include "Editor.h"
 #include "ElementRareData.h"
-#include "EventLoop.h"
 #include "EventNames.h"
 #include "FrameDestructionObserverInlines.h"
 #include "FrameSelection.h"
@@ -67,6 +66,8 @@
 #include "ScriptDisallowedScope.h"
 #include "Settings.h"
 #include "ShadowRoot.h"
+#include "StylePropertiesInlines.h"
+#include "TaskSource.h"
 #include "TextControlInnerElements.h"
 #include "TextEvent.h"
 #include "TextIterator.h"
@@ -307,11 +308,10 @@ bool TextFieldInputType::shouldSubmitImplicitly(Event& event)
         || InputType::shouldSubmitImplicitly(event);
 }
 
-RenderPtr<RenderElement> TextFieldInputType::createInputRenderer(Style::ComputedStyle&& style)
+RenderPtr<RenderElement> TextFieldInputType::createInputRenderer(UniqueRef<Style::ComputedStyle>&& style)
 {
     ASSERT(element());
-    // FIXME: https://github.com/llvm/llvm-project/pull/142471 Moving style is not unsafe.
-    SUPPRESS_UNCOUNTED_ARG return createRenderer<RenderTextControlSingleLine>(RenderObject::Type::TextControlSingleLine, *protect(element()), WTF::move(style));
+    return createRenderer<RenderTextControlSingleLine>(RenderObject::Type::TextControlSingleLine, *protect(element()), WTF::move(style));
 }
 
 bool TextFieldInputType::shouldHaveSpinButton() const
@@ -377,7 +377,7 @@ void TextFieldInputType::createShadowSubtree()
         capsLockIndicator->setUserAgentPart(UserAgentParts::webkitCapsLockIndicator());
 
         bool shouldDrawCapsLockIndicator = this->shouldDrawCapsLockIndicator();
-        capsLockIndicator->setInlineStyleProperty(CSSPropertyDisplay, shouldDrawCapsLockIndicator ? CSSValueBlock : CSSValueNone, IsImportant::Yes);
+        capsLockIndicator->setInlineStyleProperty(CSSPropertyID::Display, shouldDrawCapsLockIndicator ? CSSValueID::Block : CSSValueID::None, IsImportant::Yes);
     }
 
     updateAutoFillButton();
@@ -478,7 +478,7 @@ void TextFieldInputType::createDataListDropdownIndicator()
     m_dataListDropdownIndicator = dataListDropdownIndicator.copyRef();
     RefPtr { m_container }->appendChild(dataListDropdownIndicator);
     dataListDropdownIndicator->setUserAgentPart(UserAgentParts::webkitListButton());
-    dataListDropdownIndicator->setInlineStyleProperty(CSSPropertyDisplay, CSSValueNone, IsImportant::Yes);
+    dataListDropdownIndicator->setInlineStyleProperty(CSSPropertyID::Display, CSSValueID::None, IsImportant::Yes);
 }
 
 static ValueOrReference<String> limitLength(const String& string LIFETIME_BOUND, unsigned maxLength)
@@ -714,12 +714,12 @@ void TextFieldInputType::didSetValueByUserEdit()
 
 void TextFieldInputType::spinButtonStepDown()
 {
-    stepUpFromRenderer(-1);
+    stepUpOrDown(StepDirection::Down);
 }
 
 void TextFieldInputType::spinButtonStepUp()
 {
-    stepUpFromRenderer(1);
+    stepUpOrDown(StepDirection::Up);
 }
 
 void TextFieldInputType::updateInnerTextValue()
@@ -777,8 +777,21 @@ void TextFieldInputType::capsLockStateMayHaveChanged()
     if (!capsLockIndicator)
         return;
 
+    RefPtr inlineStyle = capsLockIndicator->inlineStyle();
+    bool wasDrawingCapsLockIndicator = inlineStyle && inlineStyle->propertyAsValueID(CSSPropertyID::Display) == CSSValueID::Block;
     bool shouldDrawCapsLockIndicator = this->shouldDrawCapsLockIndicator();
-    capsLockIndicator->setInlineStyleProperty(CSSPropertyDisplay, shouldDrawCapsLockIndicator ? CSSValueBlock : CSSValueNone, IsImportant::Yes);
+    capsLockIndicator->setInlineStyleProperty(CSSPropertyID::Display, shouldDrawCapsLockIndicator ? CSSValueID::Block : CSSValueID::None, IsImportant::Yes);
+    if (shouldDrawCapsLockIndicator == wasDrawingCapsLockIndicator)
+        return;
+
+    // Showing or hiding the caps lock indicator resizes the inner text, which may move the selection
+    // out of view (say, the caret was after the last character in the text field). Reveal it again
+    // once layout is up to date.
+    Ref element = *this->element();
+    if (element->document().focusedElement() != element.ptr())
+        return;
+    if (RefPtr frame = element->document().frame(); frame && frame->selection().isFocusedAndActive())
+        protect(frame->selection())->setNeedsSelectionUpdate(FrameSelection::RevealSelectionAfterUpdate::Forced);
 }
 
 bool TextFieldInputType::shouldDrawAutoFillButton() const
@@ -829,7 +842,8 @@ void TextFieldInputType::createContainer(PreserveSelectionRange preserveSelectio
     innerBlock->appendChild(Ref { *m_innerText });
 
     if (selectionState) {
-        protect(document->eventLoop())->queueTask(TaskSource::DOMManipulation, [selectionState = *selectionState, element = WeakPtr { element }] {
+        document->queueTask(TaskSource::DOMManipulation, [selectionState = *selectionState, weakElement = WeakPtr { element }] {
+            RefPtr element = weakElement.get();
             if (!element || !element->focused())
                 return;
 
@@ -886,12 +900,12 @@ void TextFieldInputType::updateAutoFillButton()
             autoFillButton->setAttributeWithoutSynchronization(aria_labelAttr, AtomString { autoFillButtonTypeToAccessibilityLabel(autoFillButtonType) });
             autoFillButton->setTextContent(autoFillButtonTypeToAutoFillButtonText(autoFillButtonType));
         }
-        autoFillButton->setInlineStyleProperty(CSSPropertyDisplay, CSSValueBlock, IsImportant::Yes);
+        autoFillButton->setInlineStyleProperty(CSSPropertyID::Display, CSSValueID::Block, IsImportant::Yes);
         return;
     }
     
     if (RefPtr autoFillButton = m_autoFillButton)
-        autoFillButton->setInlineStyleProperty(CSSPropertyDisplay, CSSValueNone, IsImportant::Yes);
+        autoFillButton->setInlineStyleProperty(CSSPropertyID::Display, CSSValueID::None, IsImportant::Yes);
 }
 
 void TextFieldInputType::dataListMayHaveChanged()
@@ -906,7 +920,7 @@ void TextFieldInputType::dataListMayHaveChanged()
     RefPtr element = this->element();
     if (!element)
         return;
-    RefPtr { m_dataListDropdownIndicator }->setInlineStyleProperty(CSSPropertyDisplay, element->list() ? CSSValueBlock : CSSValueNone, IsImportant::Yes);
+    RefPtr { m_dataListDropdownIndicator }->setInlineStyleProperty(CSSPropertyID::Display, element->list() ? CSSValueID::Block : CSSValueID::None, IsImportant::Yes);
     if (element->hasDataList() && element->focused())
         displaySuggestions(DataListSuggestionActivationType::DataListMayHaveChanged);
 }
@@ -929,12 +943,12 @@ void TextFieldInputType::dataListButtonElementWasClicked()
     }
 }
 
-IntRect TextFieldInputType::elementRectInRootViewCoordinates() const
+IntRect TextFieldInputType::elementRectInMainFrameViewCoordinates() const
 {
     if (!element()->renderer())
         return IntRect();
     Ref element = *this->element();
-    return protect(element->document().view())->contentsToRootView(protect(element->renderer())->absoluteBoundingBoxRect());
+    return protect(element->document().view())->contentsToMainFrameView(protect(element->renderer())->absoluteBoundingBoxRect());
 }
 
 std::optional<FrameIdentifier> TextFieldInputType::rootFrameID() const

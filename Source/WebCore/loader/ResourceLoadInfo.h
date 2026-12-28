@@ -99,7 +99,7 @@ OptionSet<ResourceType> toResourceType(CachedResource::Type, ResourceRequestRequ
 std::optional<OptionSet<ResourceType>> readResourceType(StringView);
 std::optional<OptionSet<LoadType>> readLoadType(StringView);
 std::optional<OptionSet<LoadContext>> readLoadContext(StringView);
-std::optional<RequestMethod> readRequestMethod(StringView);
+std::optional<RequestMethod> WEBCORE_EXPORT readRequestMethod(StringView);
 
 ASCIILiteral resourceTypeToString(OptionSet<ResourceType>);
 ASCIILiteral resourceTypeToStringForMatchedRule(OptionSet<ResourceType>);
@@ -114,10 +114,10 @@ struct ResourceLoadInfo {
 
     bool isThirdParty() const;
     ResourceFlags getResourceFlags() const;
-    ResourceLoadInfo isolatedCopy() const & { return { resourceURL.isolatedCopy(), mainDocumentURL.isolatedCopy(), frameURL.isolatedCopy(), type, mainFrameContext, requestMethod }; }
-    ResourceLoadInfo isolatedCopy() && { return { WTF::move(resourceURL).isolatedCopy(), WTF::move(mainDocumentURL).isolatedCopy(), WTF::move(frameURL).isolatedCopy(), type, mainFrameContext, requestMethod }; }
 };
 
 } // namespace WebCore::ContentExtensions
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::ContentExtensions::ResourceLoadInfo> = true;
 
 #endif

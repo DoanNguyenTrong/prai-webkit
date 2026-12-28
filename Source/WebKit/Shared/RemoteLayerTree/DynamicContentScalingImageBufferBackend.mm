@@ -29,8 +29,9 @@
 #if ENABLE(RE_DYNAMIC_CONTENT_SCALING)
 
 #import "Logging.h"
-#import <CoreRE/RECGCommandsContext.h>
+#import <WebCore/DynamicContentScalingCommandsContext.h>
 #import <WebCore/DynamicContentScalingDisplayList.h>
+#import <WebCore/DynamicContentScalingResourceCache.h>
 #import <WebCore/GraphicsContextCG.h>
 #import <WebCore/PixelBuffer.h>
 #import <WebCore/SharedMemory.h>
@@ -49,20 +50,20 @@ namespace WebKit {
 
 using namespace WebCore;
 
-static CFDictionaryRef makeContextOptions(const DynamicContentScalingImageBufferBackend::Parameters& parameters)
+static CFDictionaryRef makeContextOptions(const WebCore::ColorSpace& colorSpace)
 {
-    RetainPtr colorSpace = parameters.colorSpace.platformColorSpace();
-    if (!colorSpace)
+    RetainPtr platformColorSpace = colorSpace.platformColorSpace();
+    if (!platformColorSpace)
         return nil;
     return (CFDictionaryRef)@{
-        @"colorspace" : (id)colorSpace.get()
+        @"colorspace" : (id)platformColorSpace.get()
     };
 }
 
 class GraphicsContextDynamicContentScaling : public WebCore::GraphicsContextCG {
 public:
-    GraphicsContextDynamicContentScaling(const DynamicContentScalingImageBufferBackend::Parameters& parameters, WebCore::RenderingMode renderingMode)
-        : GraphicsContextCG(adoptCF(RECGCommandsContextCreate(parameters.backendSize, makeContextOptions(parameters))).autorelease(), GraphicsContextCG::Unknown, renderingMode)
+    GraphicsContextDynamicContentScaling(const WebCore::IntSize& backendSize, const WebCore::ColorSpace& colorSpace, WebCore::RenderingMode renderingMode)
+        : GraphicsContextCG(createDynamicContentScalingCommandsContext(backendSize, makeContextOptions(colorSpace)).autorelease(), GraphicsContextCG::Unknown, renderingMode)
     {
     }
 
@@ -71,30 +72,23 @@ public:
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(DynamicContentScalingImageBufferBackend);
 
-size_t DynamicContentScalingImageBufferBackend::calculateMemoryCost(const Parameters& parameters)
+std::unique_ptr<DynamicContentScalingImageBufferBackend> DynamicContentScalingImageBufferBackend::create(const WebCore::ImageBufferParameters& parameters, const WebCore::ImageBufferCreationContext& creationContext)
 {
-    // FIXME: This is fairly meaningless, because we don't actually have a bitmap, and
-    // should really be based on the encoded data size.
-    return WebCore::ImageBufferBackend::calculateMemoryCost(parameters.backendSize, calculateBytesPerRow(parameters.backendSize, parameters.bufferFormat.pixelFormat));
-}
-
-std::unique_ptr<DynamicContentScalingImageBufferBackend> DynamicContentScalingImageBufferBackend::create(const Parameters& parameters, const WebCore::ImageBufferCreationContext& creationContext)
-{
-    if (parameters.backendSize.isEmpty())
+    if (parameters.backendSize().isEmpty())
         return nullptr;
 
     return std::unique_ptr<DynamicContentScalingImageBufferBackend>(new DynamicContentScalingImageBufferBackend(parameters, creationContext, WebCore::RenderingMode::Unaccelerated));
 }
 
-DynamicContentScalingImageBufferBackend::DynamicContentScalingImageBufferBackend(const Parameters& parameters, const WebCore::ImageBufferCreationContext& creationContext, WebCore::RenderingMode renderingMode)
+DynamicContentScalingImageBufferBackend::DynamicContentScalingImageBufferBackend(const WebCore::ImageBufferParameters& parameters, const WebCore::ImageBufferCreationContext& creationContext, WebCore::RenderingMode renderingMode)
     : ImageBufferCGBackend { parameters }
     , m_resourceCache(creationContext.dynamicContentScalingResourceCache)
     , m_renderingMode(renderingMode)
 {
     // FIXME: We should make callers always specify a cache and have an assertion here instead
-    // of making a temporary one. RemoteLayerWithRemoteRenderingBackingStore currently does not.
+    // of making a temporary one. RemoteLayerBackingStore currently does not.
     if (!m_resourceCache)
-        m_resourceCache = bridge_id_cast(adoptCF(RECGCommandsCacheCreate(nullptr)));
+        lazyInitialize(m_resourceCache, DynamicContentScalingResourceCache::create());
 }
 
 DynamicContentScalingImageBufferBackend::~DynamicContentScalingImageBufferBackend() = default;
@@ -121,7 +115,7 @@ std::optional<DynamicContentScalingDisplayList> DynamicContentScalingImageBuffer
         };
     }
 
-    auto data = adoptCF(RECGCommandsContextCopyEncodedDataWithOptions(m_context->platformContext(), bridge_cast(options.get())));
+    auto data = copyDynamicContentScalingCommandsEncodedData(m_context->platformContext(), bridge_cast(options.get()));
     ASSERT(data);
 
     Vector<MachSendRight> sendRights;
@@ -138,7 +132,7 @@ std::optional<DynamicContentScalingDisplayList> DynamicContentScalingImageBuffer
 WebCore::GraphicsContext& DynamicContentScalingImageBufferBackend::context()
 {
     if (!m_context) {
-        m_context = makeUnique<GraphicsContextDynamicContentScaling>(m_parameters, m_renderingMode);
+        m_context = makeUnique<GraphicsContextDynamicContentScaling>(size(), colorSpace(), m_renderingMode);
         applyBaseTransform(*m_context);
     }
     return *m_context;
@@ -146,7 +140,7 @@ WebCore::GraphicsContext& DynamicContentScalingImageBufferBackend::context()
 
 unsigned DynamicContentScalingImageBufferBackend::bytesPerRow() const
 {
-    return calculateBytesPerRow(m_parameters.backendSize, m_parameters.bufferFormat.pixelFormat);
+    return calculateBytesPerRow(size(), pixelFormat());
 }
 
 void DynamicContentScalingImageBufferBackend::releaseGraphicsContext()

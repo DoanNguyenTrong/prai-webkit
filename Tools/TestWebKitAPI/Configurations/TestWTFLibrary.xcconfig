@@ -24,6 +24,17 @@
 //
 
 PRODUCT_NAME = TestWTF;
+// The Swift module must not be named TestWTF, or it would collide with the module
+// emitted by the TestWTF target, which shares this PRODUCT_NAME.
+PRODUCT_MODULE_NAME = TestWTFLibrary;
 SKIP_INSTALL = YES;
 GCC_SYMBOLS_PRIVATE_EXTERN = YES;
 
+SWIFT_OBJC_INTEROP_MODE = objcxx;
+
+// FIXME: (rdar://149474443) Swift/Cxx interop does not respect CLANG_CXX_LANGUAGE_STANDARD = "c++2b";
+// FIXME: (rdar://103177280) "-no-verify-emitted-module-interface;" is needed to workaround a SwiftVerifyEmittedModuleInterface bug
+OTHER_SWIFT_FLAGS = $(inherited) -Xcc -std=c++2b -no-verify-emitted-module-interface;
+
+// SIMDe's `#pragma clang loop vectorize(enable)` isn't always honored in optimized x86_64 builds.
+WARNING_CFLAGS = $(inherited) -Wno-pass-failed;

@@ -64,19 +64,20 @@ def main():
     AutoInstall.register(Package('reporelaypy', Version(0, 4, 1)), local=True)
     AutoInstall.register(Package('webkitflaskpy', Version(0, 3, 0)), local=True)
 
-    # Register testing-only packages.
-    AutoInstall.register(Package('mypy', Version(1, 16, 1)))
-    AutoInstall.register(Package('mypy_extensions', Version(1, 1, 0)))
-    AutoInstall.register(Package('pathspec', Version(0, 12, 1)))
+    # Register testing-only packages, including mypy and its dependencies.
+    import webkitcorepy.testing  # noqa: F401
 
     tester = Tester()
+    tester.add_tree(os.path.join(_webkit_root, 'Tools', 'Scripts'), 'swift')
     tester.add_tree(os.path.join(_webkit_root, 'Tools', 'Scripts'), 'webkitpy')
+    tester.add_tree(os.path.join(_webkit_root, 'Tools', 'Scripts', 'test262'), 'test262')
     tester.add_tree(os.path.join(_webkit_root, 'Tools', 'Scripts', 'libraries', 'webkitcorepy'), 'webkitcorepy')
     tester.add_tree(os.path.join(_webkit_root, 'Tools', 'Scripts', 'libraries', 'webkitbugspy'), 'webkitbugspy')
     tester.add_tree(os.path.join(_webkit_root, 'Tools', 'Scripts', 'libraries', 'webkitscmpy'), 'webkitscmpy')
     tester.add_tree(os.path.join(_webkit_root, 'Tools', 'Scripts', 'libraries', 'webkitflaskpy'), 'webkitflaskpy')
     tester.add_tree(os.path.join(_webkit_root, 'Tools', 'Scripts', 'libraries', 'reporelaypy'), 'reporelaypy')
     tester.add_tree(os.path.join(_webkit_root, 'Tools', 'Scripts', 'libraries', 'webkitapipy'), 'webkitapipy')
+    tester.add_tree(os.path.join(_webkit_root, 'Tools', 'Scripts', 'webkit-sysprof'), 'webkitsysprof')
     tester.add_tree(os.path.join(_webkit_root, 'Source', 'WebKit', 'Scripts'), 'webkit')
 
     tester.skip(('webkitpy.common.checkout.scm.scm_unittest',), 'are really, really, slow', 31818)
@@ -96,9 +97,11 @@ def main():
         'webkitpy.port.ios_device_unittest',
         'webkitpy.port.ios_simulator_unittest',
         'webkitpy.port.mac_unittest',
+        'webkitpy.port.visionos_simulator_unittest',
         'webkitpy.port.watch_simulator_unittest',
     )
     linux_only_tests = (
+        'webkitpy.api_tests.glib_api_test_runner_unittest',
         'webkitpy.port.gtk_unittest',
         'webkitpy.port.headlessdriver_unittest',
         'webkitpy.port.linux_get_crash_log_unittest',
@@ -109,14 +112,24 @@ def main():
         'webkitpy.port.xvfbdriver_unittest',
     )
     windows_only_tests = ('webkitpy.port.win_unittest',)
+    # Tools that are used on Mac or Linux, but not on Windows.
+    non_windows_tests = (
+        'webkitapipy',
+        'webkitpy.llvm_profile_utils_unittest',
+        'webkitpy.port.leakdetector_unittest',
+        'webkitpy.port.leakdetector_valgrind_unittest',
+        'webkitpy.port.linux_container_sdk_utils_unittest',
+        'webkitpy.safer_cpp',
+        'webkitpy.scripts.measure_build_time_unittest',
+        'webkitsysprof',
+    )
 
     # Skip platform specific tests on Windows and Linux
     # The webkitpy EWS is run on Mac so only skip tests that won't run on it
     if sys.platform.startswith('darwin'):
         skip_tests = None
     elif sys.platform.startswith('win'):
-        skip_tests = mac_only_tests + linux_only_tests + \
-            ('webkitpy.port.leakdetector_unittest', 'webkitpy.port.leakdetector_valgrind_unittest')
+        skip_tests = mac_only_tests + linux_only_tests + non_windows_tests
     else:
         skip_tests = mac_only_tests + windows_only_tests
 
@@ -263,13 +276,23 @@ class Tester(object):
                 results[test] = Upload.create_test_result(actual=Upload.Expectations.ERROR, log='/n'.join(errors))
             for test, failures in test_runner.failures:
                 results[test] = Upload.create_test_result(actual=Upload.Expectations.FAIL, log='/n'.join(failures))
+            for test in test_runner.expected_failures:
+                results[test] = Upload.create_test_result(
+                    expected=Upload.Expectations.FAIL, actual=Upload.Expectations.FAIL)
+            for test in test_runner.unexpected_successes:
+                results[test] = Upload.create_test_result(
+                    expected=Upload.Expectations.FAIL, actual=Upload.Expectations.PASS)
 
             _host.initialize_scm()
+            if _host.platform.is_linux():
+                version = '{}.{}'.format(sys.version_info.major, sys.version_info.minor)
+            else:
+                version = str(_host.platform.os_version)
             upload = Upload(
                 suite=self._options.suite or 'webkitpy-tests',
                 configuration=Upload.create_configuration(
                     platform=_host.platform.os_name,
-                    version=str(_host.platform.os_version),
+                    version=version,
                     version_name=_host.platform.os_version_name(),
                     style=self.upload_style,
                     sdk=_host.platform.build_version(),

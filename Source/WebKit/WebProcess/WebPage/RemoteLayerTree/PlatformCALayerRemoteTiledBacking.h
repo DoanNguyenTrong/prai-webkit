@@ -31,6 +31,8 @@
 namespace WebKit {
 
 class PlatformCALayerRemoteTiledBacking final : public PlatformCALayerRemote {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(PlatformCALayerRemoteTiledBacking);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(PlatformCALayerRemoteTiledBacking);
     friend class PlatformCALayerRemote;
 public:
     virtual ~PlatformCALayerRemoteTiledBacking();
@@ -38,7 +40,7 @@ public:
 private:
     PlatformCALayerRemoteTiledBacking(WebCore::PlatformCALayer::LayerType, WebCore::PlatformCALayerClient* owner, RemoteLayerTreeContext&);
 
-    WebCore::TiledBacking* tiledBacking() final { return m_tileController.ptr(); }
+    WebCore::TiledBacking* tiledBacking() LIFETIME_BOUND final { return m_tileController.ptr(); }
 
     void setNeedsDisplayInRect(const WebCore::FloatRect& dirtyRect) override;
     void setNeedsDisplay() override;

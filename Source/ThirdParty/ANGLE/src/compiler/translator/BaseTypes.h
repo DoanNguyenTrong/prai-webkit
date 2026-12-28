@@ -176,12 +176,12 @@ class TBasicMangledName
         }
     }
 
-    constexpr char *getName() { return mName; }
-
     static constexpr int mangledNameSize = 2;
 
+    constexpr const std::array<char, mangledNameSize> &getName() const { return mName; }
+
   private:
-    char mName[mangledNameSize];
+    std::array<char, mangledNameSize> mName;
 };
 
 const char *getBasicString(TBasicType t);
@@ -1019,6 +1019,24 @@ enum TQualifier
 inline bool IsQualifierUnspecified(TQualifier qualifier)
 {
     return (qualifier == EvqTemporary || qualifier == EvqGlobal);
+}
+
+inline bool IsPrivate(TQualifier qualifier)
+{
+    switch (qualifier)
+    {
+        case EvqTemporary:
+        case EvqGlobal:
+        case EvqConst:
+        case EvqParamIn:
+        case EvqParamOut:
+        case EvqParamInOut:
+        case EvqParamConst:
+            // Every other qualifier denotes a shader interface variable
+            return true;
+        default:
+            return false;
+    }
 }
 
 inline bool IsStorageBuffer(TQualifier qualifier)

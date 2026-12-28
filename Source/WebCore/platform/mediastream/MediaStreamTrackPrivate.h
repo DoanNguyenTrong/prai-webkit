@@ -59,7 +59,6 @@ public:
     virtual void trackConfigurationChanged(MediaStreamTrackPrivate&) { };
     virtual void trackEnabledChanged(MediaStreamTrackPrivate&) = 0;
     virtual void readyStateChanged(MediaStreamTrackPrivate&) { };
-    virtual void dataFlowStarted(MediaStreamTrackPrivate&) { };
 };
 
 class MediaStreamTrackPrivateSourceObserverSourceProxy;
@@ -70,7 +69,7 @@ public:
 
     void initialize(MediaStreamTrackPrivate&);
     std::function<void(Function<void()>&&)> getPostTask() { return m_postTask; }
-    RealtimeMediaSource& NODELETE source() { return m_source.get(); }
+    NODELETE RealtimeMediaSource& source() LIFETIME_BOUND { return m_source.get(); }
     void start();
     void stop();
     void requestToEnd();
@@ -106,23 +105,16 @@ public:
     const String& id() const LIFETIME_BOUND { return m_data.trackId; }
     const String& label() const LIFETIME_BOUND { return m_data.label; }
 
-    const RealtimeMediaSourceSettings& settings() const LIFETIME_BOUND { return m_data.settings; }
-    const RealtimeMediaSourceCapabilities& capabilities() const LIFETIME_BOUND { return m_data.capabilities; }
-
-    MediaStreamTrackPrivateSourceObserver& sourceObserver() { return m_sourceObserver; }
-
     bool isActive() const { return enabled() && !ended() && !muted(); }
 
     bool ended() const { return m_data.isEnded; }
 
     MediaStreamTrackHintValue contentHint() const { return m_data.contentHint; }
-    void NODELETE setContentHint(MediaStreamTrackHintValue);
+    NODELETE void setContentHint(MediaStreamTrackHintValue);
     
     void startProducingData();
     void stopProducingData();
     bool isProducingData() const { return m_data.isProducingData; }
-
-    void dataFlowStarted();
 
     bool muted() const { return m_data.isMuted; }
     void setMuted(bool);
@@ -138,10 +130,10 @@ public:
 
     Ref<MediaStreamTrackPrivate> clone();
 
-    WEBCORE_EXPORT RealtimeMediaSource& NODELETE source();
-    const RealtimeMediaSource& source() const;
-    RealtimeMediaSource& NODELETE sourceForProcessor();
-    bool NODELETE hasSource(const RealtimeMediaSource*) const;
+    NODELETE WEBCORE_EXPORT RealtimeMediaSource& source();
+    NODELETE const RealtimeMediaSource& source() const;
+    NODELETE RealtimeMediaSource& sourceForProcessor();
+    NODELETE bool hasSource(const RealtimeMediaSource*) const;
 
     RealtimeMediaSource::Type type() const { return m_data.type; }
     CaptureDevice::DeviceType deviceType() const { return m_data.deviceType; }
@@ -153,6 +145,9 @@ public:
     void addObserver(MediaStreamTrackPrivateObserver&);
     void removeObserver(MediaStreamTrackPrivateObserver&);
     bool hasObserver(MediaStreamTrackPrivateObserver& observer) const { return m_observers.contains(observer); }
+
+    const RealtimeMediaSourceSettings& settings() const LIFETIME_BOUND { return m_data.settings; }
+    const RealtimeMediaSourceCapabilities& capabilities() const LIFETIME_BOUND { return m_data.capabilities; }
 
     Ref<RealtimeMediaSource::TakePhotoNativePromise> takePhoto(PhotoSettings&&);
     Ref<RealtimeMediaSource::PhotoCapabilitiesNativePromise> getPhotoCapabilities();
@@ -186,6 +181,8 @@ public:
     UniqueRef<MediaStreamTrackDataHolder> toDataHolder(ShouldClone = ShouldClone::No);
 
     void updateLabelIfRemoteTrack();
+
+    MediaStreamTrackPrivateSourceObserver& sourceObserver() LIFETIME_BOUND { return m_sourceObserver; }
     size_t settingsCapabilitiesUpdateCount() const { return m_data.settingsCapabilitiesUpdateCount; }
 
 private:
@@ -211,7 +208,7 @@ private:
     WTFLogChannel& logChannel() const final;
 #endif
 
-#if ASSERT_ENABLED
+#if ASSERT_ENABLED || ENABLE(SECURITY_ASSERTIONS)
     bool isOnCreationThread();
 #endif
 
@@ -227,7 +224,7 @@ private:
 #if !RELEASE_LOG_DISABLED
     const uint64_t m_logIdentifier;
 #endif
-#if ASSERT_ENABLED
+#if ASSERT_ENABLED || ENABLE(SECURITY_ASSERTIONS)
     uint32_t m_creationThreadId { 0 };
 #endif
 };

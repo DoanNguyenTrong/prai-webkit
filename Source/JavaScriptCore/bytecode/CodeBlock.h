@@ -31,6 +31,7 @@
 
 #include <JavaScriptCore/CallFrameInlines.h>
 #include <JavaScriptCore/CodeBlockHash.h>
+#include <JavaScriptCore/DFGCommon.h>
 #include <JavaScriptCore/DirectEvalCodeCache.h>
 #include <JavaScriptCore/ICStatusMap.h>
 #include <JavaScriptCore/JSCell.h>
@@ -79,7 +80,7 @@ struct StringJumpTable;
 enum class AccessType : int8_t;
 enum class CompilationResult : uint8_t;
 enum class JITType : uint8_t;
-enum ReoptimizationMode { DontCountReoptimization, CountReoptimization };
+enum ReoptimizationMode : uint8_t { DontCountReoptimization, CountReoptimization };
 
 #if ENABLE(JIT)
 namespace DFG {
@@ -181,12 +182,12 @@ public:
 
     UnlinkedCodeBlock* unlinkedCodeBlock() const LIFETIME_BOUND { return m_unlinkedCode.get(); }
 
-    CString inferredName() const;
+    UTF8CString inferredName() const;
     String inferredNameWithHash() const;
     CodeBlockHash hash() const;
-    bool NODELETE hasHash() const;
-    CString sourceCodeForTools() const;
-    CString sourceCodeOnOneLine() const; // As sourceCodeForTools(), but replaces all whitespace runs with a single space.
+    NODELETE bool hasHash() const;
+    UTF8CString sourceCodeForTools() const;
+    UTF8CString sourceCodeOnOneLine() const; // As sourceCodeForTools(), but replaces all whitespace runs with a single space.
     void dumpAssumingJITType(PrintStream&, JITType) const;
     JS_EXPORT_PRIVATE void dump(PrintStream&) const;
 
@@ -214,15 +215,14 @@ public:
     CodeBlock* alternative() const { return static_cast<CodeBlock*>(m_alternative.get()); }
     void setAlternative(VM&, CodeBlock*);
 
-    template <typename Functor> void forEachRelatedCodeBlock(Functor&& functor)
+    template <typename Functor> void forEachRelatedCodeBlock(NOESCAPE const Functor& functor)
     {
-        Functor f(std::forward<Functor>(functor));
         Vector<CodeBlock*, 4> codeBlocks;
         codeBlocks.append(this);
 
         while (!codeBlocks.isEmpty()) {
             CodeBlock* currentCodeBlock = codeBlocks.takeLast();
-            f(currentCodeBlock);
+            functor(currentCodeBlock);
 
             if (CodeBlock* alternative = currentCodeBlock->alternative())
                 codeBlocks.append(alternative);
@@ -237,17 +237,21 @@ public:
     }
 
     CodeBlock* alternativeForJettison();    
-    JS_EXPORT_PRIVATE CodeBlock* NODELETE baselineAlternative();
+    NODELETE JS_EXPORT_PRIVATE CodeBlock* baselineAlternative();
     
     // FIXME: Get rid of this.
     // https://bugs.webkit.org/show_bug.cgi?id=123677
-    CodeBlock* NODELETE baselineVersion();
+    NODELETE CodeBlock* baselineVersion();
 
     DECLARE_VISIT_CHILDREN;
 
     static size_t estimatedSize(JSCell*, VM&);
     static void destroy(JSCell*);
-    void finalizeUnconditionally(VM&, CollectionScope);
+    void reconcileWeakReferencesAtGCEnd(VM&, CollectionScope);
+    // Runs on GC helper threads once marking has finished, with the world stopped and compiler threads suspended. Other
+    // CodeBlocks run it at the same time, so it must not write state they share except atomically. Must be followed by
+    // reconcileWeakReferencesAtGCEnd() in the same collection, which consumes its results.
+    void reconcileOwnDataAtGCEnd();
 
     void notifyLexicalBindingUpdate();
 
@@ -263,7 +267,7 @@ public:
     void printStructures(PrintStream&, const JSInstruction*);
     void printStructure(PrintStream&, const char* name, const JSInstruction*, int operand);
 
-    void NODELETE dumpMathICStats();
+    NODELETE void dumpMathICStats();
 
     bool isConstructor() const { return m_unlinkedCode->isConstructor(); }
     CodeType codeType() const { return m_unlinkedCode->codeType(); }
@@ -279,8 +283,8 @@ public:
         return reg.offset() >= static_cast<int>(m_numVars);
     }
 
-    HandlerInfo* NODELETE handlerForBytecodeIndex(BytecodeIndex, RequiredHandler = RequiredHandler::AnyHandler);
-    HandlerInfo* NODELETE handlerForIndex(unsigned, RequiredHandler = RequiredHandler::AnyHandler);
+    NODELETE HandlerInfo* handlerForBytecodeIndex(BytecodeIndex, RequiredHandler = RequiredHandler::AnyHandler);
+    NODELETE HandlerInfo* handlerForIndex(unsigned, RequiredHandler = RequiredHandler::AnyHandler);
     void removeExceptionHandlerForCallSite(DisposableCallSiteIndex);
 
     LineColumn lineColumnForBytecodeIndex(BytecodeIndex) const;
@@ -300,9 +304,6 @@ public:
     void setupWithUnlinkedBaselineCode(Ref<BaselineJITCode>);
 
     static constexpr ptrdiff_t offsetOfJITData() { return OBJECT_OFFSETOF(CodeBlock, m_jitData); }
-
-    // O(n) operation. Use getICStatusMap() unless you really only intend to get one stub info.
-    PropertyInlineCache* findPropertyCache(CodeOrigin);
 
     const JITCodeMap& jitCodeMap();
 
@@ -343,13 +344,15 @@ public:
 
     unsigned instructionsSize() const { return instructions().size(); }
     unsigned bytecodeCost() const;
+    unsigned bytecodeCostForFTLInlining() const;
 
     // Exactly equivalent to codeBlock->ownerExecutable()->newReplacementCodeBlockFor(codeBlock->specializationKind())
     CodeBlock* newReplacement();
-    CodeBlock* NODELETE replacement();
+    NODELETE CodeBlock* replacement();
 
-    void setJITCode(Ref<JSC::JITCode>&& code)
+    void setJITCode(Ref<JSC::JITCode>&& codeMoveIn)
     {
+        Ref code = WTF::move(codeMoveIn);
         if (!code->isShared())
             heap()->reportExtraMemoryAllocated(this, code->size());
 
@@ -379,9 +382,9 @@ public:
     DFG::CapabilityLevel capabilityLevel();
     DFG::CapabilityLevel capabilityLevelState() { return static_cast<DFG::CapabilityLevel>(m_capabilityLevelState); }
 
-    CodeBlock* NODELETE optimizedReplacement(JITType typeToReplace);
+    NODELETE CodeBlock* optimizedReplacement(JITType typeToReplace);
     CodeBlock* optimizedReplacement(); // the typeToReplace is my JITType
-    bool NODELETE hasOptimizedReplacement(JITType typeToReplace);
+    NODELETE bool hasOptimizedReplacement(JITType typeToReplace);
     bool hasOptimizedReplacement(); // the typeToReplace is my JITType
 #endif
 
@@ -413,10 +416,6 @@ public:
 
     const SourceCode& source() const LIFETIME_BOUND { return m_ownerExecutable->source(); }
     unsigned sourceOffset() const { return m_ownerExecutable->source().startOffset(); }
-    unsigned firstLineColumnOffset() const { return m_ownerExecutable->startColumn(); }
-
-    size_t numberOfJumpTargets() const { return m_unlinkedCode->numberOfJumpTargets(); }
-    unsigned jumpTarget(int index) const { return m_unlinkedCode->jumpTarget(index); }
 
     String nameForRegister(VirtualRegister);
 
@@ -438,23 +437,21 @@ public:
 
     ValueProfile& valueProfileForOffset(unsigned profileOffset) { return m_metadata->valueProfileForOffset(profileOffset); }
 
-    ValueProfile* NODELETE tryGetValueProfileForBytecodeIndex(BytecodeIndex);
-    ValueProfile& NODELETE valueProfileForBytecodeIndex(BytecodeIndex);
-    SpeculatedType valueProfilePredictionForBytecodeIndex(const ConcurrentJSLocker&, BytecodeIndex, JSValue* specFailValue = nullptr);
+    NODELETE ValueProfile* tryGetValueProfileForBytecodeIndex(BytecodeIndex);
+    NODELETE ValueProfile& valueProfileForBytecodeIndex(BytecodeIndex);
+    SpeculatedType valueProfilePredictionForBytecodeIndex(BytecodeIndex, JSValue* specFailValue = nullptr);
 
-    template<typename Functor> void forEachValueProfile(const Functor&);
-    template<typename Functor> void forEachArrayAllocationProfile(const Functor&);
-    template<typename Functor> void forEachObjectAllocationProfile(const Functor&);
-    template<typename Functor> void forEachLLIntOrBaselineCallLinkInfo(const Functor&);
+    template<typename Functor> void forEachValueProfile(NOESCAPE const Functor&);
+    template<typename Functor> void forEachArrayAllocationProfile(NOESCAPE const Functor&);
+    template<typename Functor> void forEachObjectAllocationProfile(NOESCAPE const Functor&);
+    template<typename Functor> void forEachLLIntOrBaselineCallLinkInfo(NOESCAPE const Functor&);
 
-    BinaryArithProfile* NODELETE binaryArithProfileForBytecodeIndex(BytecodeIndex);
-    UnaryArithProfile* NODELETE unaryArithProfileForBytecodeIndex(BytecodeIndex);
-    BinaryArithProfile* NODELETE binaryArithProfileForPC(const JSInstruction*);
-    UnaryArithProfile* NODELETE unaryArithProfileForPC(const JSInstruction*);
+    NODELETE BinaryArithProfile* binaryArithProfileForBytecodeIndex(BytecodeIndex);
+    NODELETE UnaryArithProfile* unaryArithProfileForBytecodeIndex(BytecodeIndex);
+    NODELETE BinaryArithProfile* binaryArithProfileForPC(const JSInstruction*);
+    NODELETE UnaryArithProfile* unaryArithProfileForPC(const JSInstruction*);
 
-    bool NODELETE couldTakeSpecialArithFastCase(BytecodeIndex bytecodeOffset);
-
-    ArrayProfile* NODELETE getArrayProfile(const ConcurrentJSLocker&, BytecodeIndex);
+    NODELETE ArrayProfile* getArrayProfile(BytecodeIndex);
 
     // Exception handling support
 
@@ -484,7 +481,7 @@ public:
         return codeOrigins().get(index.bits());
     }
 
-    CompressedLazyValueProfileHolder& lazyValueProfiles()
+    CompressedLazyValueProfileHolder& lazyValueProfiles() LIFETIME_BOUND
     {
         return m_lazyValueProfiles;
     }
@@ -523,7 +520,7 @@ public:
     const Vector<WriteBarrier<Unknown>>& constantRegisters() LIFETIME_BOUND { return m_constantRegisters; }
     WriteBarrier<Unknown>& constantRegister(VirtualRegister reg) { return m_constantRegisters[reg.toConstantIndex()]; }
     ALWAYS_INLINE JSValue getConstant(VirtualRegister reg) const { return m_constantRegisters[reg.toConstantIndex()].get(); }
-    bool NODELETE isConstantOwnedByUnlinkedCodeBlock(VirtualRegister) const;
+    NODELETE bool isConstantOwnedByUnlinkedCodeBlock(VirtualRegister) const;
     ALWAYS_INLINE SourceCodeRepresentation constantSourceCodeRepresentation(VirtualRegister reg) const { return m_unlinkedCode->constantSourceCodeRepresentation(reg); }
     ALWAYS_INLINE SourceCodeRepresentation constantSourceCodeRepresentation(unsigned index) const { return m_unlinkedCode->constantSourceCodeRepresentation(index); }
     static constexpr ptrdiff_t offsetOfConstantsVectorBuffer() { return OBJECT_OFFSETOF(CodeBlock, m_constantRegisters) + decltype(m_constantRegisters)::dataMemoryOffset(); }
@@ -541,7 +538,7 @@ public:
 
     static constexpr ptrdiff_t offsetOfGlobalObject() { return OBJECT_OFFSETOF(CodeBlock, m_globalObject); }
 
-    JSGlobalObject* NODELETE globalObjectFor(CodeOrigin);
+    JSGlobalObject* globalObjectFor(CodeOrigin);
 
     BytecodeLivenessAnalysis& livenessAnalysis()
     {
@@ -607,10 +604,7 @@ public:
     // Functions for controlling when JITting kicks in, in a mixed mode
     // execution world.
 
-    bool checkIfJITThresholdReached()
-    {
-        return m_unlinkedCode->llintExecuteCounter().checkIfThresholdCrossedAndSet(this);
-    }
+    bool checkIfJITThresholdReached();
 
     void dontJITAnytimeSoon()
     {
@@ -625,7 +619,7 @@ public:
         return m_unlinkedCode->llintExecuteCounter();
     }
 
-    typedef UncheckedKeyHashMap<std::tuple<StructureID, BytecodeIndex>, FixedVector<LLIntPrototypeLoadAdaptiveStructureWatchpoint>> StructureWatchpointMap;
+    typedef HashMap<std::tuple<StructureID, BytecodeIndex>, FixedVector<LLIntPrototypeLoadAdaptiveStructureWatchpoint>> StructureWatchpointMap;
     StructureWatchpointMap& llintGetByIdWatchpointMap() LIFETIME_BOUND { return m_llintGetByIdWatchpointMap; }
 
     // Functions for controlling when tiered compilation kicks in. This
@@ -649,13 +643,13 @@ public:
     // When we observe a lot of speculation failures, we trigger a
     // reoptimization. But each time, we increase the optimization trigger
     // to avoid thrashing.
-    JS_EXPORT_PRIVATE unsigned NODELETE reoptimizationRetryCounter() const;
-    void NODELETE countReoptimization();
+    NODELETE JS_EXPORT_PRIVATE unsigned reoptimizationRetryCounter() const;
+    NODELETE void countReoptimization();
 
 #if !ENABLE(C_LOOP)
     static unsigned numberOfLLIntBaselineCalleeSaveRegisters() { return RegisterSet::llintBaselineCalleeSaveRegisters().numberOfSetRegisters(); }
     static size_t llintBaselineCalleeSaveSpaceAsVirtualRegisters();
-    static size_t NODELETE calleeSaveSpaceAsVirtualRegisters(const RegisterAtOffsetList&);
+    NODELETE static size_t calleeSaveSpaceAsVirtualRegisters(const RegisterAtOffsetList&);
 #else
     static unsigned numberOfLLIntBaselineCalleeSaveRegisters() { return 0; }
     static size_t llintBaselineCalleeSaveSpaceAsVirtualRegisters() { return 1; };
@@ -663,9 +657,14 @@ public:
 #endif
 
 #if ENABLE(JIT)
-    unsigned NODELETE numberOfDFGCompiles();
+    NODELETE unsigned numberOfDFGCompiles();
+    void noteUncountedReoptimization()
+    {
+        if (m_uncountedReoptimizations < maxUncountedReoptimizationsForStatistics)
+            m_uncountedReoptimizations++;
+    }
 
-    int32_t NODELETE codeTypeThresholdMultiplier() const;
+    NODELETE int32_t codeTypeThresholdMultiplier() const;
 
     int32_t adjustedCounterValue(int32_t desiredThreshold);
 
@@ -725,29 +724,29 @@ public:
 
     void forceOptimizationSlowPathConcurrently();
 
-    void setOptimizationThresholdBasedOnCompilationResult(CompilationResult);
+    void setOptimizationThresholdBasedOnCompilationResult(CompilationResult, ReoptimizationMode = CountReoptimization);
     
-    BytecodeIndex NODELETE bytecodeIndexForExit(BytecodeIndex) const;
+    NODELETE BytecodeIndex bytecodeIndexForExit(BytecodeIndex) const;
     uint32_t osrExitCounter() const { return m_osrExitCounter; }
 
     void countOSRExit() { m_osrExitCounter++; }
 
     static constexpr ptrdiff_t offsetOfOSRExitCounter() { return OBJECT_OFFSETOF(CodeBlock, m_osrExitCounter); }
 
-    uint32_t NODELETE adjustedExitCountThreshold(uint32_t desiredThreshold);
-    uint32_t NODELETE exitCountThresholdForReoptimization();
-    uint32_t NODELETE exitCountThresholdForReoptimizationFromLoop();
-    bool NODELETE shouldReoptimizeNow();
-    bool NODELETE shouldReoptimizeFromLoopNow();
+    NODELETE uint32_t adjustedExitCountThreshold(uint32_t desiredThreshold);
+    NODELETE uint32_t exitCountThresholdForReoptimization();
+    NODELETE uint32_t exitCountThresholdForReoptimizationFromLoop();
+    NODELETE bool shouldReoptimizeNow();
+    NODELETE bool shouldReoptimizeFromLoopNow();
 
-    void NODELETE didInstallDFGCode();
-    void NODELETE didDFGJettison(Profiler::JettisonReason);
-    void NODELETE didFailDFGCompilation();
+    NODELETE void didInstallDFGCode();
+    NODELETE void didDFGJettison(Profiler::JettisonReason);
+    NODELETE void didFailDFGCompilation();
 
 #if ENABLE(FTL_JIT)
-    void NODELETE didInstallFTLCode();
-    void NODELETE didFTLJettison(Profiler::JettisonReason);
-    void NODELETE didFailFTLCompilation();
+    NODELETE void didInstallFTLCode();
+    NODELETE void didFTLJettison(Profiler::JettisonReason);
+    NODELETE void didFailFTLCompilation();
 #endif
 
 #else // No JIT
@@ -756,12 +755,13 @@ public:
     unsigned numberOfDFGCompiles() { return 0; }
 #endif
 
-    bool shouldOptimizeNowFromBaseline();
-    void updateAllNonLazyValueProfilePredictions(const ConcurrentJSLocker&);
-    void updateAllLazyValueProfilePredictions(const ConcurrentJSLocker&);
+    bool shouldOptimizeNowFromBaseline(BytecodeIndex);
+    void updateAllNonLazyValueProfilePredictions();
+    void updateAllLazyValueProfilePredictions();
     void updateAllArrayProfilePredictions();
     void updateAllArrayAllocationProfilePredictions();
     void updateAllPredictions();
+    void updatePredictionsConcurrently();
 
     unsigned frameRegisterCount();
     int stackPointerOffset();
@@ -812,19 +812,16 @@ public:
     // concurrent compilation threads finish what they're doing.
     mutable ConcurrentJSLock m_lock;
 
-    bool m_shouldAlwaysBeInlined { true }; // Not a bitfield because the JIT wants to store to it.
-
-#if USE(JSVALUE64)
-    // 64bit environment does not need a lock for ValueProfile operations.
-    NoLockingNecessaryTag valueProfileLock() { return NoLockingNecessary; }
-#else
-    ConcurrentJSLock& valueProfileLock() LIFETIME_BOUND { return m_lock; }
-#endif
-
-    static constexpr ptrdiff_t offsetOfShouldAlwaysBeInlined() { return OBJECT_OFFSETOF(CodeBlock, m_shouldAlwaysBeInlined); }
-
 #if ENABLE(JIT)
-    unsigned m_capabilityLevelState : 2; // DFG::CapabilityLevel
+    unsigned m_capabilityLevelState : 2 { DFG::CapabilityLevelNotSet }; // DFG::CapabilityLevel
+    static constexpr unsigned uncountedReoptimizationsBits = 2;
+    unsigned m_uncountedExitReoptimizations : uncountedReoptimizationsBits { 0 };
+    unsigned m_uncountedWatchpointReoptimizations : uncountedReoptimizationsBits { 0 };
+    static constexpr unsigned maxUncountedReoptimizations = 3;
+    static_assert(maxUncountedReoptimizations < (1u << uncountedReoptimizationsBits));
+    static constexpr unsigned uncountedReoptimizationsForStatisticsBits = 6;
+    unsigned m_uncountedReoptimizations : uncountedReoptimizationsForStatisticsBits { 0 };
+    static constexpr unsigned maxUncountedReoptimizationsForStatistics = (1u << uncountedReoptimizationsForStatisticsBits) - 1;
 #endif
 
     bool m_didFailJITCompilation : 1;
@@ -832,7 +829,24 @@ public:
     bool m_hasBeenCompiledWithFTL : 1;
     bool m_isJettisoned : 1;
 
-    bool m_visitChildrenSkippedDueToOldAge { false };
+    // A separate memory location from the bits above, which the mutator and compiler threads write while marking runs.
+    bool : 0;
+    bool m_visitChildrenSkippedDueToOldAge : 1 { false };
+private:
+    // Written and read only in the GC end phase.
+#if ASSERT_ENABLED
+    bool m_ownDataReconciledAtGCEnd : 1 { false };
+#endif
+    // True unless reconcileOwnDataAtGCEnd() proved there is no work, so a CodeBlock it skips still gets the full serial reconciliation.
+    bool m_callLinkInfosNeedReconciliationAtGCEnd : 1 { true };
+    bool m_llintGetByIdWatchpointsNeedReconciliationAtGCEnd : 1 { true };
+#if ENABLE(JIT)
+    bool m_jitInlineCachesNeedReconciliationAtGCEnd : 1 { true };
+#endif
+#if ENABLE(DFG_JIT)
+    bool m_recordedStatusesNeedReconciliationAtGCEnd : 1 { true };
+#endif
+public:
 
     // Internal methods for use by validation code. It would be private if it wasn't
     // for the fact that we use it from anonymous namespaces.
@@ -895,12 +909,19 @@ public:
     double optimizationThresholdScalingFactor() const;
 
 protected:
-    void finalizeLLIntInlineCaches();
+    void reconcileLLIntMetadataAtGCEnd();
+    void reconcileLLIntGetByIdWatchpointsAtGCEnd();
+    bool llintGetByIdWatchpointsHaveDeadWeakReferenceAtGCEnd();
+    bool llintOrBaselineCallLinkInfosHaveDeadWeakReferenceAtGCEnd();
 #if ENABLE(JIT)
-    void finalizeJITInlineCaches();
+    void reconcileJITInlineCachesAtGCEnd();
+    bool jitInlineCachesHaveDeadWeakReferenceAtGCEnd();
 #endif
 #if ENABLE(DFG_JIT)
+    bool recordedStatusesHaveStatusToRemoveAtGCEnd();
     void tallyFrequentExitSites();
+    enum class OnlyCoverageExits : bool { No, Yes };
+    bool hasOnlyExitedInOwnCode(OnlyCoverageExits);
 #else
     void tallyFrequentExitSites() { }
 #endif
@@ -912,6 +933,9 @@ private:
 
     enum class QuickTierUpCheck : bool { Apply, Ignore };
     template<QuickTierUpCheck> void optimizeAfterWarmUpImpl();
+#if ENABLE(DFG_JIT)
+    void optimizeAfterDeferredCompilationFinishes();
+#endif
 
     template<typename Visitor> ALWAYS_INLINE void visitChildren(Visitor&);
 
@@ -921,7 +945,7 @@ private:
     
     void noticeIncomingCall(JSCell* caller);
 
-    void updateAllNonLazyValueProfilePredictionsAndCountLiveness(const ConcurrentJSLocker&, unsigned& numberOfLiveNonArgumentValueProfiles, unsigned& numberOfSamplesInProfiles);
+    void updateAllNonLazyValueProfilePredictionsAndCountLiveness(unsigned& numberOfLiveNonArgumentValueProfiles, unsigned& numberOfSamplesInProfiles);
 
     Vector<unsigned> setConstantRegisters(const FixedVector<WriteBarrier<Unknown>>& constants, const FixedVector<SourceCodeRepresentation>& constantsSourceCodeRepresentation);
     void initializeTemplateObjects(ScriptExecutable* topLevelExecutable, const Vector<unsigned>& templateObjectIndices);
@@ -969,8 +993,14 @@ private:
     const unsigned m_numCalleeLocals;
     const unsigned m_numVars;
     unsigned m_numParameters;
-    unsigned m_numberOfArgumentsToSkip : 31 { 0 };
-    unsigned m_couldBeTainted : 1 { 0 };
+    union {
+        // The LLInt reads this union as a word and tests the sign bit to check m_couldBeTainted.
+        unsigned m_numberOfArgumentsToSkipAndCouldBeTainted { 0 };
+        struct {
+            unsigned m_numberOfArgumentsToSkip : 31;
+            unsigned m_couldBeTainted : 1;
+        };
+    };
     uint32_t m_osrExitCounter { 0 };
     union {
         unsigned m_debuggerRequests;
@@ -1002,7 +1032,7 @@ public:
     void* m_jitData { nullptr };
 private:
 #endif
-    RefPtr<MetadataTable> m_metadata;
+    const RefPtr<MetadataTable> m_metadata;
 #if ENABLE(DFG_JIT)
     // This is relevant to non-DFG code blocks that serve as the profiled code block
     // for DFG code blocks.
@@ -1024,11 +1054,11 @@ private:
 
     std::unique_ptr<RareData> m_rareData;
     NO_UNIQUE_ADDRESS CrashChecker m_checker;
-    ALWAYS_INLINE CrashChecker& checker() { return m_checker; }
+    ALWAYS_INLINE CrashChecker& checker() LIFETIME_BOUND { return m_checker; }
 
 #if ASSERT_ENABLED
     Lock m_cachedIdentifierUidsLock;
-    UncheckedKeyHashSet<UniquedStringImpl*> m_cachedIdentifierUids;
+    HashSet<UniquedStringImpl*> m_cachedIdentifierUids;
     uint32_t m_magic;
 #endif
 };
@@ -1060,7 +1090,7 @@ void ScriptExecutable::prepareForExecution(VM& vm, JSFunction* function, JSScope
 #define CODEBLOCK_LOG_EVENT(codeBlock, summary, details) \
     do { \
         if (codeBlock) \
-            (codeBlock->vm().logEvent(codeBlock, summary, [&] () { return toCString details; })); \
+            (codeBlock->vm().logEvent(codeBlock, summary, [&] () { return toUTF8CString details; })); \
     } while (0)
 
 

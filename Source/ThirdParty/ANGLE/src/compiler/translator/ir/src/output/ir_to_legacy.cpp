@@ -30,28 +30,36 @@ namespace ffi
 
 namespace
 {
-ImmutableString Str(rust::Str str)
+ImmutableString Str(rust::Slice<const uint8_t> str)
 {
     ImmutableStringBuilder builder(str.length());
-    builder << ImmutableString(str.data(), str.length());
+    builder << ImmutableString(reinterpret_cast<const char *>(str.data()), str.length());
     return builder;
 }
 
 ImmutableString Str(const SymbolName &name)
 {
-    constexpr uint32_t kNoId = 0xFFFF'FFFF;
-    const bool appendId      = name.id != kNoId;
-    const uint32_t appendExtraChars = appendId ? 1 + 11 : 0;  // underscore + 32-bit number
-    ImmutableStringBuilder builder(name.name.length() + appendExtraChars);
+    constexpr uint32_t kNoId             = 0xFFFF'FFFF;
+    constexpr uint32_t kAppendExtraChars = 1 + 11;  // underscore + 32-bit number
+    const bool appendId                  = name.id != kNoId;
+    const bool appendSuffix              = !name.suffix.empty();
+    const uint32_t appendExtraChars =
+        (appendId ? kAppendExtraChars : 0) +
+        (appendSuffix ? 1 + static_cast<uint32_t>(name.suffix.length()) : 0);
+    // Hash length is kSHA1Length, and every byte is written as two hex characters
+    constexpr uint32_t kHashChars = 2 * angle::base::kSHA1Length;
+    ImmutableStringBuilder builder(std::max<size_t>(name.name.length(), kHashChars) +
+                                   appendExtraChars);
     // If appending ID and the name is too long, cut off the end of the name.  The ID makes it
     // unique anyway.
     //
     // Note: this is technically not true for global structs, which get appended _0 instead of _id
     // because they might need to match between shaders.  If two structs have a very long name and
     // they differ only in the last characters, this could cause a name collision, so long names are
-    // hashed instead.
-    if (appendId && name.id == 0 &&
-        name.name.length() > kESSLMaxIdentifierLength - appendExtraChars)
+    // hashed instead; any name longer than the hash length itself risks collision, if unhashed,
+    // with a hashed name.
+    static_assert(kHashChars < kESSLMaxIdentifierLength - kAppendExtraChars);
+    if (appendId && name.id == 0 && name.name.length() > kHashChars)
     {
         angle::base::SecureHashAlgorithm hasher;
         hasher.Init();
@@ -65,12 +73,18 @@ ImmutableString Str(const SymbolName &name)
     else
     {
         builder << ImmutableString(
-            name.name.data(),
+            reinterpret_cast<const char *>(name.name.data()),
             std::min<size_t>(name.name.length(), kESSLMaxIdentifierLength - appendExtraChars));
         if (appendId)
         {
             builder << '_';
             builder << name.id;
+        }
+        if (appendSuffix)
+        {
+            builder << '_';
+            builder << ImmutableString(reinterpret_cast<const char *>(name.suffix.data()),
+                                       name.suffix.length());
         }
     }
     return builder;
@@ -217,7 +231,8 @@ TType *make_unsized_array_type(const TType *elementType)
 TType *make_struct_type(TCompiler *compiler,
                         const SymbolName &name,
                         rust::Slice<const ASTFieldInfo> fields,
-                        bool isInterfaceBlock)
+                        bool isInterfaceBlock,
+                        bool isShaderInterface)
 {
     const SymbolType structSymbolType = static_cast<SymbolType>(name.symbol_type);
     // The field symbol types usually inherit from the struct itself.  Except when the symbol type
@@ -228,29 +243,29 @@ TType *make_struct_type(TCompiler *compiler,
     fieldList->reserve(fields.size());
     for (const ASTFieldInfo &fieldInfo : fields)
     {
-        TType *fieldType = Type(fieldInfo.base_type, fieldInfo.ast_type);
+        TType *fieldType                = Type(fieldInfo.base_type, fieldInfo.ast_type);
+        const ImmutableString fieldName = Str(fieldInfo.name);
         if (fieldSymbolType == SymbolType::BuiltIn)
         {
-            if (fieldInfo.name == "gl_Position")
+            if (fieldName == "gl_Position")
             {
-                fieldType->setQualifier(EvqPosition);
+                ASSERT(fieldType->getQualifier() == EvqPosition);
             }
-            if (fieldInfo.name == "gl_PointSize")
+            if (fieldName == "gl_PointSize")
             {
-                fieldType->setQualifier(EvqPointSize);
+                ASSERT(fieldType->getQualifier() == EvqPointSize);
             }
-            if (fieldInfo.name == "gl_ClipDistance")
+            if (fieldName == "gl_ClipDistance")
             {
-                fieldType->setQualifier(EvqClipDistance);
+                ASSERT(fieldType->getQualifier() == EvqClipDistance);
             }
-            if (fieldInfo.name == "gl_CullDistance")
+            if (fieldName == "gl_CullDistance")
             {
-                fieldType->setQualifier(EvqCullDistance);
+                ASSERT(fieldType->getQualifier() == EvqCullDistance);
             }
         }
 
-        fieldList->push_back(
-            new TField(fieldType, Str(fieldInfo.name), TSourceLoc(), fieldSymbolType));
+        fieldList->push_back(new TField(fieldType, fieldName, TSourceLoc(), fieldSymbolType));
     }
 
     if (isInterfaceBlock)
@@ -275,6 +290,7 @@ TType *make_struct_type(TCompiler *compiler,
     {
         TStructure *structure =
             new TStructure(&compiler->getSymbolTable(), Str(name), fieldList, structSymbolType);
+        structure->setAtGlobalScope(isShaderInterface);
         return new TType(structure, false);
     }
 }

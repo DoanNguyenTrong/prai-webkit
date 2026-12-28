@@ -34,19 +34,17 @@
 #include "InlineIteratorTextBox.h"
 #include "RenderBoxModelObjectInlines.h"
 #include "RenderElementInlines.h"
-#include "RenderInline.h"
 #include "RenderObjectInlines.h"
 #include "StyleTextDecorationInset.h"
 
 namespace WebCore {
 
 struct UnderlineOffsetArguments {
-    const Style::ComputedStyle& lineStyle;
     std::optional<TextUnderlinePositionUnder> textUnderlinePositionUnder { };
     std::optional<Style::TextUnderlineOffset> offsetOverride { };
 };
 
-static bool NODELETE isAncestorAndWithinBlock(const RenderInline& ancestor, const RenderObject* child)
+NODELETE static bool isAncestorAndWithinBlock(const RenderBoxModelObject& ancestor, const RenderObject* child)
 {
     const RenderObject* object = child;
     while (object && (!object->isRenderBlock() || object->isInline())) {
@@ -57,47 +55,47 @@ static bool NODELETE isAncestorAndWithinBlock(const RenderInline& ancestor, cons
     return false;
 }
 
-static float minLogicalTopForTextDecorationLineUnder(const InlineIterator::LineBoxIterator& lineBox, float textRunLogicalTop, const RenderElement& decoratingBoxRendererForUnderline)
+static float minLogicalTopForTextDecorationLineUnder(const InlineIterator::LineBox& lineBox, float textRunLogicalTop, const RenderElement& decoratingBoxRendererForUnderline)
 {
     auto minLogicalTop = textRunLogicalTop;
-    for (auto run = lineBox->lineLeftmostLeafBox(); run; run.traverseLineRightwardOnLine()) {
-        if (run->renderer().isOutOfFlowPositioned())
+    for (auto& run : lineBox.leafBoxes()) {
+        if (run.renderer().isOutOfFlowPositioned())
             continue; // Positioned placeholders don't affect calculations.
 
-        CheckedRef runStyle = run->style();
+        CheckedRef runStyle = run.style();
         if (!runStyle->textDecorationLineInEffect().hasUnderline())
             continue; // If the text decoration isn't in effect on the child, then it must be outside of |decoratingBoxRendererForUnderline|'s hierarchy.
 
-        if (auto* renderInline = dynamicDowncast<RenderInline>(decoratingBoxRendererForUnderline); renderInline && !isAncestorAndWithinBlock(*renderInline, &run->renderer()))
+        if (decoratingBoxRendererForUnderline.isInlineBox() && !isAncestorAndWithinBlock(downcast<RenderBoxModelObject>(decoratingBoxRendererForUnderline), &run.renderer()))
             continue;
 
-        if (run->isText() || runStyle->textDecorationSkipInk() == TextDecorationSkipInk::None)
-            minLogicalTop = std::min<float>(minLogicalTop, run->logicalTop());
+        if (run.isText() || runStyle->textDecorationSkipInk() == TextDecorationSkipInk::None)
+            minLogicalTop = std::min<float>(minLogicalTop, run.logicalTop());
     }
     return minLogicalTop;
 }
 
-static float maxLogicalBottomForTextDecorationLineUnder(const InlineIterator::LineBoxIterator& lineBox, float textRunLogicalBottom, const RenderElement& decoratingBoxRendererForUnderline)
+static float maxLogicalBottomForTextDecorationLineUnder(const InlineIterator::LineBox& lineBox, float textRunLogicalBottom, const RenderElement& decoratingBoxRendererForUnderline)
 {
     auto maxLogicalBottom = textRunLogicalBottom;
-    for (auto run = lineBox->lineLeftmostLeafBox(); run; run.traverseLineRightwardOnLine()) {
-        if (run->renderer().isOutOfFlowPositioned())
+    for (auto& run : lineBox.leafBoxes()) {
+        if (run.renderer().isOutOfFlowPositioned())
             continue; // Positioned placeholders don't affect calculations.
 
-        CheckedRef runStyle = run->style();
+        CheckedRef runStyle = run.style();
         if (!runStyle->textDecorationLineInEffect().hasUnderline())
             continue; // If the text decoration isn't in effect on the child, then it must be outside of |decoratingBoxRendererForUnderline|'s hierarchy.
 
-        if (auto* renderInline = dynamicDowncast<RenderInline>(decoratingBoxRendererForUnderline); renderInline && !isAncestorAndWithinBlock(*renderInline, &run->renderer()))
+        if (decoratingBoxRendererForUnderline.isInlineBox() && !isAncestorAndWithinBlock(downcast<RenderBoxModelObject>(decoratingBoxRendererForUnderline), &run.renderer()))
             continue;
 
-        if (run->isText() || runStyle->textDecorationSkipInk() == TextDecorationSkipInk::None)
-            maxLogicalBottom = std::max<float>(maxLogicalBottom, run->logicalBottom());
+        if (run.isText() || runStyle->textDecorationSkipInk() == TextDecorationSkipInk::None)
+            maxLogicalBottom = std::max<float>(maxLogicalBottom, run.logicalBottom());
     }
     return maxLogicalBottom;
 }
 
-static float boxOffsetFromBottomMost(const InlineIterator::LineBoxIterator& lineBox, const RenderElement& decoratingInlineBoxRenderer, float boxLogicalTop, float boxLogicalBottom)
+static float boxOffsetFromBottomMost(const InlineIterator::LineBox& lineBox, const RenderElement& decoratingInlineBoxRenderer, float boxLogicalTop, float boxLogicalBottom)
 {
     if (decoratingInlineBoxRenderer.writingMode().isLineInverted())
         return boxLogicalTop - minLogicalTopForTextDecorationLineUnder(lineBox, boxLogicalTop, decoratingInlineBoxRenderer);
@@ -108,10 +106,10 @@ static inline float defaultGap(const Style::ComputedStyle& style)
 {
     // This represents the gap between the baseline and the closest edge of the underline.
     const float textDecorationBaseFontSize = 16.f;
-    return std::max(1.f, ceilf(style.computedFontSize() / textDecorationBaseFontSize / 2.f));
+    return std::max(1.f, ceilf(style.usedFontSize() / textDecorationBaseFontSize / 2.f));
 }
 
-static float computedUnderlineOffset(const UnderlineOffsetArguments& context, const RenderObject* renderer)
+static float computedUnderlineOffset(const Style::ComputedStyle& styleToUse, const UnderlineOffsetArguments& context, bool hasRenderer)
 {
     // FIXME: The code for visual overflow detection passes in a null inline text box. This means it is now
     // broken for the case where auto needs to behave like "under".
@@ -121,13 +119,12 @@ static float computedUnderlineOffset(const UnderlineOffsetArguments& context, co
     // Strictly speaking this can occur whenever the line contains ideographs
     // even if it is horizontal, but detecting this has performance implications. For now we only work with
     // vertical text, since we already determined the baseline type to be ideographic in that case.
-    auto& styleToUse = context.lineStyle;
-    auto& fontMetrics = styleToUse.metricsOfPrimaryFont();
+    CheckedRef fontMetrics = styleToUse.metricsOfPrimaryFont();
     auto ascent = [&]() -> float {
-        if (renderer)
-            return fontMetrics.ascent();
+        if (hasRenderer)
+            return fontMetrics->ascent();
         // This is temporary until after subpixel layout in enabled -used only for ink overflow.
-        return fontMetrics.intAscent();
+        return fontMetrics->intAscent();
     };
     auto underlineOffset = 0.f;
     auto textUnderlineOffset = context.offsetOverride.value_or(styleToUse.textUnderlineOffset());
@@ -146,7 +143,7 @@ static float computedUnderlineOffset(const UnderlineOffsetArguments& context, co
             underlineOffset = std::max<float>(desiredOffset, ascent());
         }
     } else if (textUnderlinePosition.isFromFont())
-        underlineOffset = ascent() + fontMetrics.underlinePosition().value_or(0) + textUnderlineOffset.resolve(styleToUse);
+        underlineOffset = ascent() + fontMetrics->underlinePosition().value_or(0) + textUnderlineOffset.resolve(styleToUse);
     else
         underlineOffset = ascent() + textUnderlineOffset.resolve(styleToUse, defaultGap(styleToUse));
     return underlineOffset;
@@ -176,11 +173,11 @@ static InkOverflowForDecorations computedInkOverflowForDecorations(const Style::
     float wavyOffset = 0;
 
     TextDecorationStyle decorationStyle = lineStyle.textDecorationStyle();
-    float height = lineStyle.fontCascade().metricsOfPrimaryFont().height();
+    float height = lineStyle.metricsOfPrimaryFont().height();
     InkOverflowForDecorations overflowResult;
 
     if (decorationStyle == TextDecorationStyle::Wavy) {
-        wavyStrokeParameters = WebCore::wavyStrokeParameters(lineStyle.computedFontSize());
+        wavyStrokeParameters = WebCore::wavyStrokeParameters(lineStyle.usedFontSize());
         wavyOffset = wavyOffsetFromDecoration();
         overflowResult.left() = strokeThickness;
         overflowResult.right() = strokeThickness;
@@ -231,7 +228,7 @@ static InkOverflowForDecorations computedInkOverflowForDecorations(const Style::
     // or it gets clipped / left unrepainted. A positive inset (and 'auto', which only trims inward)
     // needs no expansion. We expand both inline edges by the largest outward amount, which is a safe
     // superset regardless of writing mode / direction.
-    auto outwardInset = std::max<float>({ 0.f, -lineStyle.textDecorationInset().resolvedStart(lineStyle, 0.f), -lineStyle.textDecorationInset().resolvedEnd(lineStyle, 0.f) });
+    auto outwardInset = lineStyle.textDecorationInset().outwardExtent(lineStyle, 0.f);
     if (outwardInset) {
         overflowResult.left() = std::max(overflowResult.left(), LayoutUnit(ceilf(outwardInset)));
         overflowResult.right() = std::max(overflowResult.right(), LayoutUnit(ceilf(outwardInset)));
@@ -255,9 +252,8 @@ bool isAlignedForUnder(const Style::ComputedStyle& decoratingBoxStyle)
         // In vertical typographic modes, the underline is aligned as for under for 'left' and 'right'.
         return true;
     case Style::TextUnderlinePosition::Side::NoPreference:
-        // When left/right support is not enabled.
-        // FIXME: The offset check is mostly about visual overflow, consider splitting out.
-        return underlinePosition.isAuto() && decoratingBoxStyle.textUnderlineOffset().isAuto();
+        // A non-auto text-underline-offset must not disable vertical under-alignment; it is applied within the under branch.
+        return underlinePosition.isAuto();
     }
     RELEASE_ASSERT_NOT_REACHED();
 }
@@ -265,7 +261,7 @@ bool isAlignedForUnder(const Style::ComputedStyle& decoratingBoxStyle)
 InkOverflowForDecorations inkOverflowForDecorations(const Style::ComputedStyle& style, TextUnderlinePositionUnder textUnderlinePositionUnder)
 {
     auto underlineOffset = style.textDecorationLineInEffect().hasUnderline()
-        ? std::make_optional(computedUnderlineOffset({ style, textUnderlinePositionUnder }, { }))
+        ? std::make_optional(computedUnderlineOffset(style, { textUnderlinePositionUnder }, false))
         : std::nullopt;
     return computedInkOverflowForDecorations(style, underlineOffset);
 }
@@ -273,7 +269,7 @@ InkOverflowForDecorations inkOverflowForDecorations(const Style::ComputedStyle& 
 InkOverflowForDecorations inkOverflowForDecorations(const Style::ComputedStyle& style)
 {
     auto underlineOffset = style.textDecorationLineInEffect().hasUnderline()
-        ? std::make_optional(computedUnderlineOffset({ style, { } }, { }))
+        ? std::make_optional(computedUnderlineOffset(style, { }, false))
         : std::nullopt;
     return computedInkOverflowForDecorations(style, underlineOffset);
 }
@@ -281,8 +277,10 @@ InkOverflowForDecorations inkOverflowForDecorations(const Style::ComputedStyle& 
 static inline float inlineBoxContentBoxHeight(const InlineIterator::InlineBox& inlineBox)
 {
     auto contentBoxHeight = inlineBox.logicalHeight();
-    if (!inlineBox.isRootInlineBox())
-        contentBoxHeight -= (inlineBox.renderer().borderAndPaddingBefore() + inlineBox.renderer().borderAndPaddingAfter());
+    if (!inlineBox.isRootInlineBox()) {
+        CheckedRef renderer = inlineBox.renderer();
+        contentBoxHeight -= (renderer->borderAndPaddingBefore() + renderer->borderAndPaddingAfter());
+    }
     return contentBoxHeight;
 }
 
@@ -300,16 +298,16 @@ float textBoxEdgeAdjustmentForUnderline(const Style::ComputedStyle& style)
     if (!textEdge)
         return 0.f;
 
-    auto& fontMetrics = style.metricsOfPrimaryFont();
+    CheckedRef fontMetrics = style.metricsOfPrimaryFont();
     switch (textEdge->over) {
     case TextEdgeOver::Text:
         return 0.f;
     case TextEdgeOver::Cap:
-        return fontMetrics.ascent() - fontMetrics.capHeight().value_or(0.f);
+        return fontMetrics->ascent() - fontMetrics->capHeight().value_or(0.f);
     case TextEdgeOver::Ex:
-        return fontMetrics.ascent() - fontMetrics.xHeight().value_or(0.f);
+        return fontMetrics->ascent() - fontMetrics->xHeight().value_or(0.f);
     case TextEdgeOver::Ideographic:
-        return fontMetrics.ascent(FontBaseline::Ideographic);
+        return fontMetrics->ascent(FontBaseline::Ideographic);
     case TextEdgeOver::IdeographicInk:
         ASSERT_NOT_IMPLEMENTED_YET();
         return 0.f;
@@ -322,12 +320,11 @@ float textBoxEdgeAdjustmentForUnderline(const Style::ComputedStyle& style)
 float underlineOffsetForTextBoxPainting(const InlineIterator::InlineBox& inlineBox, const Style::ComputedStyle& style, std::optional<Style::TextUnderlineOffset> offsetOverride)
 {
     auto underlineOffset = 0.f;
-    auto& renderer = inlineBox.renderer();
     if (!isAlignedForUnder(style))
-        underlineOffset = computedUnderlineOffset({ style, { }, offsetOverride }, &renderer);
+        underlineOffset = computedUnderlineOffset(style, { { }, offsetOverride }, true);
     else {
-        auto textRunOffset = boxOffsetFromBottomMost(inlineBox.lineBox(), renderer, inlineBox.logicalTop(), inlineBox.logicalBottom());
-        underlineOffset = computedUnderlineOffset({ style, TextUnderlinePositionUnder { inlineBoxContentBoxHeight(inlineBox), textRunOffset }, offsetOverride }, &renderer);
+        auto textRunOffset = boxOffsetFromBottomMost(inlineBox.lineBox(), protect(inlineBox.renderer()), inlineBox.logicalTop(), inlineBox.logicalBottom());
+        underlineOffset = computedUnderlineOffset(style, { TextUnderlinePositionUnder { inlineBoxContentBoxHeight(inlineBox), textRunOffset }, offsetOverride }, true);
     }
 
     return underlineOffset - (!inlineBox.isRootInlineBox() ? textBoxEdgeAdjustmentForUnderline(style) : 0.f);
@@ -335,8 +332,10 @@ float underlineOffsetForTextBoxPainting(const InlineIterator::InlineBox& inlineB
 
 float overlineOffsetForTextBoxPainting(const InlineIterator::InlineBox& inlineBox, const Style::ComputedStyle& style)
 {
-    if (!style.writingMode().isVerticalTypographic())
-        return { };
+    if (!style.writingMode().isVerticalTypographic()) {
+        // Like the underline, the overline stays where it would be without text-box-trim, even though the decorating box is moved to the trimmed edge.
+        return !inlineBox.isRootInlineBox() ? -textBoxEdgeAdjustmentForUnderline(style) : 0.f;
+    }
 
     // If 'right' causes the underline to be drawn on the "over" side of the text, then an overline also switches sides and is drawn on the "under" side.
     auto underlinePosition = style.textUnderlinePosition();

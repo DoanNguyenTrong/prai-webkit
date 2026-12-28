@@ -832,7 +832,16 @@ bool IsOutputNULL(ShShaderOutput output)
 
 bool IsOutputESSL(ShShaderOutput output)
 {
-    return output == SH_ESSL_OUTPUT;
+    switch (output)
+    {
+        case SH_ESSL_300_OUTPUT:
+        case SH_ESSL_310_OUTPUT:
+        case SH_ESSL_320_OUTPUT:
+            return true;
+        default:
+            break;
+    }
+    return false;
 }
 
 bool IsOutputGLSL(ShShaderOutput output)
@@ -1014,6 +1023,27 @@ bool IsIndexOp(TOperator op)
         default:
             return false;
     }
+}
+
+int GetPerVertexMemberIndex(const ImmutableString &name)
+{
+    if (name == "gl_Position")
+    {
+        return 0;
+    }
+    if (name == "gl_PointSize")
+    {
+        return 1;
+    }
+    if (name == "gl_ClipDistance")
+    {
+        return 2;
+    }
+    if (name == "gl_CullDistance")
+    {
+        return 3;
+    }
+    return -1;
 }
 
 }  // namespace sh

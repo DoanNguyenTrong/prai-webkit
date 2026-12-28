@@ -51,6 +51,23 @@ std::unique_ptr<NowPlayingManager> MediaStrategy::createNowPlayingManager() cons
     return makeUnique<NowPlayingManager>();
 }
 
+void MediaStrategy::isActiveNowPlayingSessionInGPUProcessForTesting(MediaSessionIdentifier, CompletionHandler<void(bool)>&& completion)
+{
+    completion(false);
+}
+
+#if ENABLE(VIDEO)
+void MediaStrategy::hostedVideoLayerBoundsInGPUProcessForTesting(HTMLMediaElementIdentifier, CompletionHandler<void(std::optional<FloatRect>)>&& completion)
+{
+    completion(std::nullopt);
+}
+#endif
+
+void MediaStrategy::isRemoteCommandTargetSessionInGPUProcessForTesting(MediaSessionIdentifier, CompletionHandler<void(bool)>&& completion)
+{
+    completion(false);
+}
+
 void MediaStrategy::resetMediaEngines()
 {
 #if ENABLE(VIDEO)

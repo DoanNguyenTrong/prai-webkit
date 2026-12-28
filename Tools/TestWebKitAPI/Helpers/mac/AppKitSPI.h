@@ -42,6 +42,10 @@ DECLARE_SYSTEM_HEADER
 #import <AppKit/NSView_UnifiedLayout.h>
 #import <AppKit/NSWindow_Private.h>
 
+#if HAVE(APPKIT_SIRI_AFFORDANCE)
+#import <AppKit/NSCampoLightweightUIController.h>
+#endif
+
 #if ENABLE(CONTENT_INSET_BACKGROUND_FILL)
 #import <AppKit/NSScrollPocket_Private.h>
 #endif
@@ -53,6 +57,7 @@ DECLARE_SYSTEM_HEADER
 
 #else
 
+@class CAContext;
 @class NSTextPlaceholder;
 
 @protocol NSTextInputClient_Async
@@ -63,6 +68,8 @@ DECLARE_SYSTEM_HEADER
 - (void)firstRectForCharacterRange:(NSRange)range completionHandler:(void(^)(NSRect firstRect, NSRange actualRange))completionHandler;
 
 @optional
+
+- (void)characterIndexForPoint:(NSPoint)point completionHandler:(void(^)(NSUInteger))completionHandler;
 
 - (void)insertTextPlaceholderWithSize:(CGSize)size completionHandler:(void (^)(NSTextPlaceholder *))completionHandler;
 
@@ -106,6 +113,10 @@ NSString * const NSInspectorBarTextAlignmentItemIdentifier = @"NSInspectorBarTex
 - (void)setInspectorBar:(NSInspectorBar *)bar;
 @end
 
+@interface NSWindow ()
+@property (readonly, nullable) CAContext *_windowLayerContext;
+@end
+
 @protocol NSScrollViewSeparatorTrackingAdapter
 @property (readonly) NSRect scrollViewFrame;
 @property (readonly) BOOL hasScrolledContentsUnderTitlebar;
@@ -116,8 +127,12 @@ NSString * const NSInspectorBarTextAlignmentItemIdentifier = @"NSInspectorBarTex
 @end
 
 @interface NSScrollPocket : NSView
+@property (readonly, strong) NSView *captureView;
 @property (copy, nullable) NSColor *captureColor;
 @property BOOL prefersSolidColorHardPocket;
+#if HAVE(LIQUID_GLASS_ADJUSTMENTS)
+@property BOOL allowsSeparator;
+#endif
 @end
 
 @interface NSImage (SPI)
@@ -128,7 +143,7 @@ NSString * const NSInspectorBarTextAlignmentItemIdentifier = @"NSInspectorBarTex
 @property (readonly) BOOL _wantsConstraintBasedLayout;
 @end
 
-#if HAVE(NSVIEW_CORNER_CONFIGURATION)
+#if HAVE(NSVIEW_CORNER_CONFIGURATION) && !HAVE(NSVIEW_CORNER_CONFIGURATION_API)
 
 @interface _NSCornerRadius : NSObject
 @property (class, copy, readonly) _NSCornerRadius *containerConcentricRadius;
@@ -171,6 +186,14 @@ NSString * const NSInspectorBarTextAlignmentItemIdentifier = @"NSInspectorBarTex
 
 @interface NSRefreshController (Staging_179255418)
 @property (strong, nonatomic, readonly) NSRefreshControl *refreshControl;
+@end
+#endif
+
+#if HAVE(APPKIT_SIRI_AFFORDANCE)
+@interface NSCampoLightweightUIController : NSObject
++ (instancetype)sharedInstance;
+- (void)dismiss;
+@property (nonatomic, readonly) BOOL isVisible;
 @end
 #endif
 

@@ -25,13 +25,15 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUCompositorIntegration.h"
 #include "WebGPUPresentationContextDescriptor.h"
 
 namespace WebCore {
 
 struct GPUPresentationContextDescriptor {
-    WebGPU::PresentationContextDescriptor convertToBacking() const
+    WebGPUPresentationContextDescriptor convertToBacking() const
     {
         return {
             layout->backing(),
@@ -42,3 +44,5 @@ struct GPUPresentationContextDescriptor {
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

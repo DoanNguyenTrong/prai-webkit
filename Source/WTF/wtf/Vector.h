@@ -58,6 +58,31 @@ DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER_AND_EXPORT(VectorBuffer, WTF_EXPORT_PRIVA
 
 enum class NulloptBehavior : bool { Ignore, Abort };
 
+template<typename T, typename U> concept HasVectorElementEquals = requires(const T& item, const U& value)
+{
+    { VectorTraits<T>::elementEquals(item, value) } -> std::same_as<bool>;
+};
+
+namespace Detail {
+
+template<typename T, typename U> ALWAYS_INLINE bool vectorItemEquals(const T& item, const U& value)
+{
+    if constexpr (HasVectorElementEquals<T, U>)
+        return VectorTraits<T>::elementEquals(item, value);
+    else
+        return item == value;
+}
+
+template<typename T, typename V> ALWAYS_INLINE bool vectorItemEqualsPointer(const T& item, V* pointer)
+{
+    if constexpr (HasVectorElementEquals<T, V*>)
+        return VectorTraits<T>::elementEquals(item, pointer);
+    else
+        return GetPtrHelper<T>::getPtr(item) == pointer;
+}
+
+} // namespace Detail
+
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 template<typename T>
@@ -221,6 +246,7 @@ public:
     bool allocateBuffer(size_t newCapacity)
     {
         static_assert(action == FailureAction::Crash || action == FailureAction::Report);
+        crashIfBorrowed();
         ASSERT(newCapacity);
         if (!isValidCapacityForVector<T>(newCapacity)) {
             if constexpr (action == FailureAction::Crash)
@@ -244,7 +270,6 @@ public:
     }
 
     ALWAYS_INLINE void allocateBuffer(size_t newCapacity) { allocateBuffer<FailureAction::Crash>(newCapacity); }
-    ALWAYS_INLINE bool tryAllocateBuffer(size_t newCapacity) { return allocateBuffer<FailureAction::Report>(newCapacity); }
 
     bool shouldReallocateBuffer(size_t newCapacity) const
     {
@@ -253,6 +278,7 @@ public:
 
     void reallocateBuffer(size_t newCapacity)
     {
+        crashIfBorrowed();
         ASSERT(shouldReallocateBuffer(newCapacity));
         if (newCapacity > std::numeric_limits<size_t>::max() / sizeof(T))
             CRASH();
@@ -263,6 +289,7 @@ public:
 
     void deallocateBuffer(T* bufferToDeallocate)
     {
+        crashIfBorrowed();
         if (!bufferToDeallocate)
             return;
         
@@ -284,6 +311,7 @@ public:
 
     MallocSpan<T, Malloc> releaseBuffer()
     {
+        crashIfBorrowed();
         m_capacity = 0;
         return adoptMallocSpan<T, Malloc>(unsafeMakeSpan(std::exchange(m_buffer, nullptr), std::exchange(m_size, 0)));
     }
@@ -307,6 +335,7 @@ protected:
 
     ~VectorBufferBase()
     {
+        crashIfBorrowed();
         // FIXME: It would be nice to find a way to ASSERT that m_buffer hasn't leaked here.
     }
 
@@ -340,8 +369,7 @@ protected:
 
     void crashIfBorrowed() const
     {
-        // FIXME: Switch to RELEASE_ASSERT once we have more experience and stability.
-        ASSERT(!m_isBorrowed);
+        RELEASE_ASSERT(!m_isBorrowed);
     }
 };
 
@@ -370,6 +398,8 @@ public:
     
     void swap(VectorBuffer<T, 0, Malloc>& other, size_t, size_t)
     {
+        crashIfBorrowed();
+        other.crashIfBorrowed();
         std::swap(m_buffer, other.m_buffer);
         Base::swapCapacity(other);
     }
@@ -384,7 +414,6 @@ public:
 #endif
 
     using Base::allocateBuffer;
-    using Base::tryAllocateBuffer;
     using Base::shouldReallocateBuffer;
     using Base::reallocateBuffer;
     using Base::deallocateBuffer;
@@ -403,6 +432,7 @@ protected:
 
     VectorBuffer(VectorBuffer<T, 0, Malloc>&& other)
     {
+        other.crashIfBorrowed();
         m_buffer = std::exchange(other.m_buffer, nullptr);
         m_capacity = other.exchangeCapacity(0);
         m_size = std::exchange(other.m_size, 0);
@@ -410,6 +440,8 @@ protected:
 
     void adopt(VectorBuffer&& other)
     {
+        crashIfBorrowed();
+        other.crashIfBorrowed();
         deallocateBuffer(buffer());
         m_buffer = std::exchange(other.m_buffer, nullptr);
         m_capacity = other.exchangeCapacity(0);
@@ -448,6 +480,7 @@ public:
     template<FailureAction action>
     bool allocateBuffer(size_t newCapacity)
     {
+        crashIfBorrowed();
         // FIXME: This should ASSERT(!m_buffer) to catch misuse/leaks. https://bugs.webkit.org/show_bug.cgi?id=250801
         if (newCapacity > inlineCapacity)
             return Base::template allocateBuffer<action>(newCapacity);
@@ -457,10 +490,10 @@ public:
     }
 
     ALWAYS_INLINE void allocateBuffer(size_t newCapacity) { allocateBuffer<FailureAction::Crash>(newCapacity); }
-    ALWAYS_INLINE bool tryAllocateBuffer(size_t newCapacity) { return allocateBuffer<FailureAction::Report>(newCapacity); }
 
     void deallocateBuffer(T* bufferToDeallocate)
     {
+        crashIfBorrowed();
         if (bufferToDeallocate == inlineBuffer())
             return;
         Base::deallocateBuffer(bufferToDeallocate);
@@ -480,6 +513,8 @@ public:
 
     void swap(VectorBuffer& other, size_t mySize, size_t otherSize)
     {
+        crashIfBorrowed();
+        other.crashIfBorrowed();
         if (buffer() == inlineBuffer() && other.buffer() == other.inlineBuffer()) {
             swapInlineBuffer(other, mySize, otherSize);
             Base::swapCapacity(other);
@@ -543,9 +578,12 @@ protected:
     VectorBuffer(VectorBuffer&& other)
         : Base(inlineBuffer(), inlineCapacity, 0)
     {
-        if (other.buffer() == other.inlineBuffer())
+        other.crashIfBorrowed();
+        if (other.buffer() == other.inlineBuffer()) {
+            RELEASE_ASSERT_WITH_SECURITY_IMPLICATION(other.m_size <= inlineCapacity);
+            ASSERT(other.m_capacity == inlineCapacity);
             VectorTypeOperations<T>::move(other.inlineBuffer(), other.inlineBuffer() + other.m_size, inlineBuffer());
-        else {
+        } else {
             m_buffer = std::exchange(other.m_buffer, other.inlineBuffer());
             m_capacity = other.exchangeCapacity(inlineCapacity);
         }
@@ -554,13 +592,17 @@ protected:
 
     void adopt(VectorBuffer&& other)
     {
+        crashIfBorrowed();
+        other.crashIfBorrowed();
         if (buffer() != inlineBuffer()) {
             deallocateBuffer(buffer());
             m_buffer = inlineBuffer();
         }
         if (other.buffer() == other.inlineBuffer()) {
+            RELEASE_ASSERT_WITH_SECURITY_IMPLICATION(other.m_size <= inlineCapacity);
+            ASSERT(other.m_capacity == inlineCapacity);
             VectorTypeOperations<T>::move(other.inlineBuffer(), other.inlineBuffer() + other.m_size, inlineBuffer());
-            m_capacity = other.m_capacity;
+            m_capacity = inlineCapacity;
         } else {
             m_buffer = std::exchange(other.m_buffer, other.inlineBuffer());
             m_capacity = other.exchangeCapacity(inlineCapacity);
@@ -615,9 +657,15 @@ struct UnsafeVectorOverflow {
     }
 };
 
+// FIXME: Drop the 6.5 checks once WebKit stops building Swift with 6.4, whose Span overload breaks for RefPtr<FRT> elements.
+#if defined(__swift__) && __swift__ >= 60500
+// Selects Vector's Swift-only std::span constructor.
+struct SwiftSpanTag { };
+#endif
+
 // Template default values are in Forward.h.
 template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
-class Vector : private VectorBuffer<T, inlineCapacity, Malloc> {
+class WTF_OWNER_TYPE Vector : private VectorBuffer<T, inlineCapacity, Malloc> {
     WTF_MAKE_CONFIGURABLE_ALLOCATED_WITH_HEAP_IDENTIFIER(Vector, FastMalloc);
 private:
     typedef VectorBuffer<T, inlineCapacity, Malloc> Base;
@@ -629,6 +677,10 @@ public:
     // FIXME: Remove uses of ValueType and standardize on value_type, which is required for std::span.
     typedef T ValueType;
     typedef T value_type;
+#if defined(__swift__)
+    // VectorProtocol's Element, which Swift 6.3 can't infer from Vector's members.
+    using Element = T;
+#endif
 
     typedef T* iterator;
     typedef const T* const_iterator;
@@ -636,6 +688,12 @@ public:
     typedef std::reverse_iterator<const_iterator> const_reverse_iterator;
 
     Vector()
+    {
+    }
+
+    // Constructs an empty Vector with room for at least `capacity` elements.
+    Vector(ReserveCapacityTag, size_t capacity)
+        : Base(capacity, 0)
     {
     }
 
@@ -714,6 +772,23 @@ public:
             VectorCopier<T>::uninitializedCopy(spanConstCast<const U>(span), mutableSpan());
     }
 
+#if defined(__swift__) && __swift__ >= 60500
+    // Swift can't call the template above, because Extent is a non-type template parameter. Swift calls this through
+    // VectorProtocol's init(copying:); the tag stops overload resolution from checking every Vector<T>(x) for a std::span.
+    Vector(SwiftSpanTag, NOESCAPE_FOR_SWIFT std::span<const T> span)
+        : Base(span.size(), span.size())
+    {
+        // Swift instantiates this even for move-only elements, though it only calls it for copyable ones.
+        if constexpr (std::is_copy_constructible_v<T>) {
+            asanSetInitialBufferSizeTo(span.size());
+
+            if (begin())
+                VectorCopier<T>::uninitializedCopy(span, mutableSpan());
+        } else
+            RELEASE_ASSERT_NOT_REACHED();
+    }
+#endif
+
     Vector(std::initializer_list<T> initializerList)
     {
         reserveInitialCapacity(initializerList.size());
@@ -727,14 +802,21 @@ public:
     template<typename... Items>
     static Vector from(Items&&... items)
     {
-        Vector result;
         auto size = sizeof...(items);
-
-        result.reserveInitialCapacity(size);
+        Vector result(ReserveCapacityTag { }, size);
         result.asanSetInitialBufferSizeTo(size);
         result.m_size = size;
 
         result.uncheckedInitialize<0>(std::forward<Items>(items)...);
+        return result;
+    }
+
+    template<typename SizedRange, typename MapFunction>
+    static Vector map(SizedRange&& range, NOESCAPE const MapFunction& mapFunction)
+    {
+        Vector result(ReserveCapacityTag { }, std::size(range));
+        for (auto&& item : range)
+            result.unsafeAppendWithoutCapacityCheck(mapFunction(std::forward<decltype(item)>(item)));
         return result;
     }
 
@@ -885,6 +967,7 @@ public:
 
     void removeAt(size_t position);
     void removeAt(size_t position, size_t length);
+    void moveTo(size_t oldPosition, size_t newPosition);
     bool removeFirst(const auto&);
     template<SmartPtr U = T, typename V> requires std::same_as<U, T> && std::derived_from<V, typename GetPtrHelper<U>::UnderlyingType>
     bool removeFirst(V*);
@@ -906,6 +989,9 @@ public:
     void fill(const T& val) { fill(val, size()); }
 
     template<typename Iterator> void appendRange(Iterator start, Iterator end);
+    template<typename Range>
+        requires std::ranges::sized_range<Range> && std::convertible_to<std::ranges::range_value_t<Range>, T>
+    void appendRange(Range&&);
     template<typename ContainerType, typename MapFunction> void appendContainerWithMapping(ContainerType&&, NOESCAPE const MapFunction&);
 
     MallocSpan<T, Malloc> releaseBuffer();
@@ -955,8 +1041,11 @@ private:
     template<FailureAction> T* expandCapacity(size_t newMinCapacity, T*);
     template<FailureAction, typename U> U* expandCapacity(size_t newMinCapacity, U*);
     template<FailureAction, typename U> bool appendSlowCase(U&&);
+    template<FailureAction> bool appendSlowCaseByValue(T);
     template<FailureAction, typename... Args> bool constructAndAppend(Args&&...);
     template<FailureAction, typename... Args> bool constructAndAppendSlowCase(Args&&...);
+    template<typename A> using SlowCaseArg = std::conditional_t<std::is_trivially_copyable_v<std::remove_cvref_t<A>> && std::is_trivially_copy_constructible_v<std::remove_cvref_t<A>> && !std::is_array_v<std::remove_cvref_t<A>> && sizeof(std::remove_cvref_t<A>) <= 2 * sizeof(void*), std::remove_cvref_t<A>, A&&>;
+    template<FailureAction, typename... SlowArgs> bool constructAndAppendSlowCaseOutOfLine(SlowArgs...);
 
     template<FailureAction, typename U> bool append(U&&);
     template<FailureAction, typename U, size_t Extent> bool append(std::span<const U, Extent>);
@@ -997,7 +1086,6 @@ private:
     using Base::swap;
     using Base::allocateBuffer;
     using Base::deallocateBuffer;
-    using Base::tryAllocateBuffer;
     using Base::shouldReallocateBuffer;
     using Base::reallocateBuffer;
     using Base::restoreInlineBufferIfNeeded;
@@ -1005,7 +1093,7 @@ private:
 #if ASAN_ENABLED
     using Base::endOfBuffer;
 #endif
-} SWIFT_ESCAPABLE_IF(T);
+} SWIFT_SELF_CONTAINED_IF(T) SWIFT_COPYABLE_IF(T) SWIFT_CONFORMS_TO_PROTOCOL(wtf.VectorProtocol);
 
 template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
 Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::Vector(const Vector& other)
@@ -1136,7 +1224,7 @@ template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t min
 size_t Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::find(const auto& value) const
 {
     return findIf([&](auto& item) {
-        return item == value;
+        return Detail::vectorItemEquals(item, value);
     });
 }
 
@@ -1155,7 +1243,7 @@ template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t min
 size_t Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::reverseFind(const auto& value) const
 {
     return reverseFindIf([&](auto& item) {
-        return item == value;
+        return Detail::vectorItemEquals(item, value);
     });
 }
 
@@ -1180,7 +1268,7 @@ template<SmartPtr U, typename V> requires std::same_as<U, T> && std::derived_fro
 size_t Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::find(V* ptr) const
 {
     return findIf([&](auto& item) {
-        return GetPtrHelper<U>::getPtr(item) == ptr;
+        return Detail::vectorItemEqualsPointer(item, ptr);
     });
 }
 
@@ -1189,7 +1277,7 @@ template<SmartPtr U, typename V> requires std::same_as<U, T> && std::derived_fro
 size_t Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::reverseFind(V* ptr) const
 {
     return reverseFindIf([&](auto& item) {
-        return GetPtrHelper<U>::getPtr(item) == ptr;
+        return Detail::vectorItemEqualsPointer(item, ptr);
     });
 }
 
@@ -1198,7 +1286,7 @@ template<SmartPtr U, typename V> requires std::same_as<U, T> && std::derived_fro
 bool Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::removeFirst(V* ptr)
 {
     return removeFirstMatching([&](auto& item) {
-        return GetPtrHelper<U>::getPtr(item) == ptr;
+        return Detail::vectorItemEqualsPointer(item, ptr);
     });
 }
 
@@ -1239,6 +1327,20 @@ void Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::appendRang
             unsafeAppendWithoutCapacityCheck(*it);
         else
             append(*it);
+    }
+}
+
+template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
+template<typename Range>
+    requires std::ranges::sized_range<Range> && std::convertible_to<std::ranges::range_value_t<Range>, T>
+void Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::appendRange(Range&& range)
+{
+    reserveCapacity(size() + std::ranges::size(range));
+    for (auto&& item : range) {
+        if constexpr (std::is_rvalue_reference_v<Range&&>)
+            unsafeAppendWithoutCapacityCheck(WTF::move(item));
+        else
+            unsafeAppendWithoutCapacityCheck(item);
     }
 }
 
@@ -1298,7 +1400,8 @@ inline U* Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::expan
 template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
 inline void Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::resize(size_t size)
 {
-    if (size <= m_size) {
+    if (size < m_size) {
+        Base::crashIfBorrowed();
         TypeOperations::destruct(begin() + size, end());
         asanBufferSizeWillChangeTo(size);
     } else {
@@ -1322,6 +1425,7 @@ void Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::resizeToFi
 template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
 void Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::shrink(size_t size)
 {
+    Base::crashIfBorrowed();
     TypeOperations::destruct(mutableSpan().subspan(size).data(), end());
     asanBufferSizeWillChangeTo(size);
     m_size = size;
@@ -1539,7 +1643,11 @@ ALWAYS_INLINE bool Vector<T, inlineCapacity, OverflowHandler, minCapacity, Mallo
         return true;
     }
 
-    return appendSlowCase<action, U>(std::forward<U>(value));
+    // A small trivially copyable argument needs no caller stack slot and is copied before the buffer grows.
+    if constexpr (std::is_same_v<std::remove_cvref_t<U>, T> && std::is_trivially_copyable_v<T> && std::is_trivially_copy_constructible_v<T> && sizeof(T) <= 2 * sizeof(void*))
+        return appendSlowCaseByValue<action>(value);
+    else
+        return appendSlowCase<action, U>(std::forward<U>(value));
 }
 
 template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
@@ -1553,7 +1661,7 @@ ALWAYS_INLINE bool Vector<T, inlineCapacity, OverflowHandler, minCapacity, Mallo
         return true;
     }
 
-    return constructAndAppendSlowCase<action>(std::forward<Args>(args)...);
+    return constructAndAppendSlowCaseOutOfLine<action, SlowCaseArg<Args>...>(std::forward<Args>(args)...);
 }
 
 template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
@@ -1563,23 +1671,49 @@ bool Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::appendSlow
     static_assert(action == FailureAction::Crash || action == FailureAction::Report);
     ASSERT_WITH_SECURITY_IMPLICATION(size() == capacity());
 
-    auto ptr = const_cast<std::remove_cvref_t<U>*>(std::addressof(value));
-    ptr = expandCapacity<action>(size() + 1, ptr);
-    if constexpr (action == FailureAction::Report) {
-        if (!ptr) [[unlikely]]
-            return false;
+    // expandCapacity() only needs to relocate the argument if it is one of our elements.
+    if constexpr (std::is_same_v<std::remove_cvref_t<U>, T>) {
+        auto ptr = const_cast<T*>(addressOfArgument(value));
+        ptr = expandCapacity<action>(size() + 1, ptr);
+        if constexpr (action == FailureAction::Report) {
+            if (!ptr) [[unlikely]]
+                return false;
+        }
+        ASSERT(begin());
+        asanBufferSizeWillChangeTo(m_size + 1);
+        new (NotNull, end()) T(std::forward<U>(*ptr));
+    } else {
+        bool success = expandCapacity<action>(size() + 1);
+        if constexpr (action == FailureAction::Report) {
+            if (!success) [[unlikely]]
+                return false;
+        }
+        UNUSED_PARAM(success);
+        ASSERT(begin());
+        asanBufferSizeWillChangeTo(m_size + 1);
+        new (NotNull, end()) T(std::forward<U>(value));
     }
-    ASSERT(begin());
-
-    asanBufferSizeWillChangeTo(m_size + 1);
-    new (NotNull, end()) T(std::forward<U>(*ptr));
     ++m_size;
     return true;
 }
 
 template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
+template<FailureAction action>
+NEVER_INLINE bool Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::appendSlowCaseByValue(T value)
+{
+    return constructAndAppendSlowCase<action>(value);
+}
+
+template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
+template<FailureAction action, typename... SlowArgs>
+NEVER_INLINE bool Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::constructAndAppendSlowCaseOutOfLine(SlowArgs... args)
+{
+    return constructAndAppendSlowCase<action>(std::forward<SlowArgs>(args)...);
+}
+
+template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
 template<FailureAction action, typename... Args>
-bool Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::constructAndAppendSlowCase(Args&&... args)
+ALWAYS_INLINE bool Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::constructAndAppendSlowCase(Args&&... args)
 {
     static_assert(action == FailureAction::Crash || action == FailureAction::Report);
     ASSERT_WITH_SECURITY_IMPLICATION(size() == capacity());
@@ -1638,6 +1772,7 @@ template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t min
 template<typename U, std::size_t Extent>
 void Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::insertSpan(size_t position, std::span<U, Extent> data)
 {
+    Base::crashIfBorrowed();
     size_t newSize = m_size + data.size();
     if (newSize > capacity()) {
         data = unsafeMakeSpan<U, Extent>(expandCapacity<FailureAction::Crash>(newSize, data.data()), data.size());
@@ -1656,23 +1791,43 @@ template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t min
 template<typename U>
 inline void Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::insert(size_t position, U&& value)
 {
-    auto ptr = const_cast<std::remove_cvref_t<U>*>(std::addressof(value));
-    if (size() == capacity()) {
-        ptr = expandCapacity<FailureAction::Crash>(size() + 1, ptr);
-        ASSERT(begin());
+    Base::crashIfBorrowed();
+
+    // expandCapacity() only needs to relocate the argument if it is one of our elements.
+    if constexpr (std::is_same_v<std::remove_cvref_t<U>, T>) {
+        auto ptr = const_cast<T*>(addressOfArgument(value));
+        if (size() == capacity()) {
+            ptr = expandCapacity<FailureAction::Crash>(size() + 1, ptr);
+            ASSERT(begin());
+        }
+
+        asanBufferSizeWillChangeTo(m_size + 1);
+
+        T* spot = mutableSpan().subspan(position).data();
+        // If the argument is an element at or after the insertion point, it is about to be shifted.
+        if (ptr >= spot && ptr < end())
+            ++ptr;
+        TypeOperations::moveOverlapping(spot, end(), spot + 1);
+        new (NotNull, spot) T(std::forward<U>(*ptr));
+    } else {
+        if (size() == capacity()) {
+            expandCapacity<FailureAction::Crash>(size() + 1);
+            ASSERT(begin());
+        }
+
+        asanBufferSizeWillChangeTo(m_size + 1);
+
+        T* spot = mutableSpan().subspan(position).data();
+        TypeOperations::moveOverlapping(spot, end(), spot + 1);
+        new (NotNull, spot) T(std::forward<U>(value));
     }
-
-    asanBufferSizeWillChangeTo(m_size + 1);
-
-    T* spot = mutableSpan().subspan(position).data();
-    TypeOperations::moveOverlapping(spot, end(), spot + 1);
-    new (NotNull, spot) T(std::forward<U>(*ptr));
     ++m_size;
 }
 
 template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
 void Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::insertFill(size_t position, const T& data, size_t dataSize)
 {
+    Base::crashIfBorrowed();
     // Copy data before mutating the vector, since data may reference an element
     // within this vector that could be invalidated by reallocation or the
     // moveOverlapping shift.
@@ -1708,6 +1863,7 @@ inline void Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::rem
 template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
 inline void Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::removeAt(size_t position, size_t length)
 {
+    Base::crashIfBorrowed();
     auto beginSpot = mutableSpan().subspan(position);
     T* endSpot = beginSpot.subspan(length).data();
     TypeOperations::destruct(beginSpot.data(), endSpot);
@@ -1717,10 +1873,32 @@ inline void Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::rem
 }
 
 template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
+inline void Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::moveTo(size_t oldPosition, size_t newPosition)
+{
+    RELEASE_ASSERT_WITH_SECURITY_IMPLICATION(oldPosition < size());
+    RELEASE_ASSERT_WITH_SECURITY_IMPLICATION(newPosition < size());
+
+    if (oldPosition == newPosition)
+        return;
+
+    Base::crashIfBorrowed();
+
+    // Lift the element out, shift only the range between the two positions into the gap, then drop it back.
+    T* data = mutableSpan().data();
+    T element = WTF::move(data[oldPosition]);
+    TypeOperations::destruct(data + oldPosition, data + oldPosition + 1);
+    if (oldPosition < newPosition)
+        TypeOperations::moveOverlapping(data + oldPosition + 1, data + newPosition + 1, data + oldPosition);
+    else
+        TypeOperations::moveOverlapping(data + newPosition, data + oldPosition, data + newPosition + 1);
+    new (NotNull, data + newPosition) T(WTF::move(element));
+}
+
+template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t minCapacity, typename Malloc>
 inline bool Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::removeFirst(const auto& value)
 {
     return removeFirstMatching([&value] (const T& current) {
-        return current == value;
+        return Detail::vectorItemEquals(current, value);
     });
 }
 
@@ -1740,7 +1918,7 @@ template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t min
 inline bool Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::removeLast(const auto& value)
 {
     return removeLastMatching([&value] (const T& current) {
-        return current == value;
+        return Detail::vectorItemEquals(current, value);
     });
 }
 
@@ -1766,7 +1944,7 @@ template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t min
 inline unsigned Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::removeAll(const auto& value)
 {
     return removeAllMatching([&value] (const T& current) {
-        return current == value;
+        return Detail::vectorItemEquals(current, value);
     });
 }
 
@@ -1778,9 +1956,10 @@ inline unsigned Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>:
     unsigned matchCount = 0;
     for (auto it = begin() + startIndex, itEnd = end(); it < itEnd; ++it) {
         if (matches(*it)) {
-            if (holeBegin == end())
+            if (holeBegin == end()) {
+                Base::crashIfBorrowed();
                 holeBegin = it;
-            else if (holeEnd != it) {
+            } else if (holeEnd != it) {
                 TypeOperations::moveOverlapping(holeEnd, it, holeBegin);
                 holeBegin += it - holeEnd;
             }
@@ -1808,8 +1987,7 @@ template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t min
 template<typename ResultVector>
 inline ResultVector Vector<T, inlineCapacity, OverflowHandler, minCapacity, Malloc>::map(NOESCAPE const std::invocable<const T&> auto& mapFunction) const
 {
-    ResultVector result;
-    result.reserveInitialCapacity(size());
+    ResultVector result(ReserveCapacityTag { }, size());
     for (size_t i = 0; i < size(); ++i)
         result.unsafeAppendWithoutCapacityCheck(mapFunction(at(i)));
     return result;
@@ -1890,7 +2068,7 @@ template<typename T> struct ValueCheck<Vector<T>> {
 #endif // ENABLE(SECURITY_ASSERTIONS)
 
 template<typename VectorType, typename Func>
-size_t removeRepeatedElements(VectorType& vector, const Func& func)
+size_t removeRepeatedElements(VectorType& vector, NOESCAPE const Func& func)
 {
     auto end = std::unique(vector.begin(), vector.end(), func);
     size_t newSize = end - vector.begin();
@@ -1909,11 +2087,12 @@ struct CollectionInspector {
     using RealSourceType = typename std::remove_reference<SourceType>::type;
     using IteratorType = decltype(std::begin(std::declval<RealSourceType>()));
     using SourceItemType = typename std::iterator_traits<IteratorType>::value_type;
+    using IteratedItemType = std::remove_reference_t<decltype(*std::begin(std::declval<RealSourceType&>()))>;
 };
 
 template<typename MapFunction, typename DestinationVectorType, typename SourceType>
 struct Mapper {
-    static void map(DestinationVectorType& result, SourceType&& source, const MapFunction& mapFunction)
+    static void map(DestinationVectorType& result, SourceType&& source, NOESCAPE const MapFunction& mapFunction)
     {
         result.reserveInitialCapacity(containerSize(source));
         for (auto&& item : std::forward<SourceType>(source))
@@ -1922,26 +2101,26 @@ struct Mapper {
 };
 
 template<size_t inlineCapacity = 0, typename OverflowHandler = CrashOnOverflow, size_t minCapacity = 16, typename MapFunction, typename SourceType>
-Vector<typename std::invoke_result<MapFunction, typename CollectionInspector<SourceType>::SourceItemType&&>::type, inlineCapacity, OverflowHandler, minCapacity> map(SourceType&& source, NOESCAPE MapFunction&& mapFunction)
+Vector<typename std::invoke_result<const MapFunction&, typename CollectionInspector<SourceType>::IteratedItemType&&>::type, inlineCapacity, OverflowHandler, minCapacity> map(SourceType&& source, NOESCAPE const MapFunction& mapFunction)
 {
-    using SourceItemType = typename CollectionInspector<SourceType>::SourceItemType;
-    using DestinationItemType = typename std::invoke_result<MapFunction, SourceItemType&&>::type;
+    using IteratedItemType = typename CollectionInspector<SourceType>::IteratedItemType;
+    using DestinationItemType = typename std::invoke_result<const MapFunction&, IteratedItemType&&>::type;
     using DestinationVectorType = Vector<DestinationItemType, inlineCapacity, OverflowHandler, minCapacity>;
 
     DestinationVectorType result;
-    Mapper<MapFunction, DestinationVectorType, SourceType>::map(result, std::forward<SourceType>(source), std::forward<MapFunction>(mapFunction));
+    Mapper<MapFunction, DestinationVectorType, SourceType>::map(result, std::forward<SourceType>(source), mapFunction);
     return result;
 }
 
 template<size_t inlineCapacity = 0, typename OverflowHandler = CrashOnOverflow, size_t minCapacity = 16, typename MapFunction, typename SourceType>
-Vector<typename std::invoke_result<MapFunction, typename CollectionInspector<SourceType>::SourceItemType&>::type, inlineCapacity, OverflowHandler, minCapacity> map(SourceType& source, NOESCAPE MapFunction&& mapFunction)
+Vector<typename std::invoke_result<const MapFunction&, typename CollectionInspector<SourceType>::IteratedItemType&>::type, inlineCapacity, OverflowHandler, minCapacity> map(SourceType& source, NOESCAPE const MapFunction& mapFunction)
 {
-    using SourceItemType = typename CollectionInspector<SourceType>::SourceItemType;
-    using DestinationItemType = typename std::invoke_result<MapFunction, SourceItemType&>::type;
+    using IteratedItemType = typename CollectionInspector<SourceType>::IteratedItemType;
+    using DestinationItemType = typename std::invoke_result<const MapFunction&, IteratedItemType&>::type;
     using DestinationVectorType = Vector<DestinationItemType, inlineCapacity, OverflowHandler, minCapacity>;
 
     DestinationVectorType result;
-    Mapper<MapFunction, DestinationVectorType, SourceType&>::map(result, source, std::forward<MapFunction>(mapFunction));
+    Mapper<MapFunction, DestinationVectorType, SourceType&>::map(result, source, mapFunction);
     return result;
 }
 
@@ -1982,8 +2161,8 @@ struct CompactMapTraits<RetainPtr<T>> {
 
 template<typename MapFunction, typename DestinationVectorType, typename SourceType, typename Enable = void>
 struct CompactMapper {
-    using SourceItemType = typename CollectionInspector<SourceType>::SourceItemType;
-    using ResultItemType = typename std::invoke_result<MapFunction, SourceItemType&>::type;
+    using IteratedItemType = typename CollectionInspector<SourceType>::IteratedItemType;
+    using ResultItemType = typename std::invoke_result<const MapFunction&, IteratedItemType&>::type;
 
     static void compactMap(DestinationVectorType& result, const SourceType& source, NOESCAPE const MapFunction& mapFunction)
     {
@@ -1999,13 +2178,13 @@ struct CompactMapper {
 template<typename MapFunction, typename DestinationVectorType, typename SourceType>
     requires (std::is_rvalue_reference_v<SourceType&&>)
 struct CompactMapper<MapFunction, DestinationVectorType, SourceType> {
-    using SourceItemType = typename CollectionInspector<SourceType>::SourceItemType;
-    using ResultItemType = typename std::invoke_result<MapFunction, SourceItemType&&>::type;
+    using IteratedItemType = typename CollectionInspector<SourceType>::IteratedItemType;
+    using ResultItemType = typename std::invoke_result<const MapFunction&, IteratedItemType&&>::type;
 
     static void compactMap(DestinationVectorType& result, SourceType&& source, NOESCAPE const MapFunction& mapFunction)
     {
         for (auto&& item : source) {
-            auto itemResult = mapFunction(WTF::move(item));
+            auto itemResult = mapFunction(WTF::forward_like_preserving_const<SourceType>(item));
             if (CompactMapTraits<ResultItemType>::hasValue(itemResult))
                 result.unsafeAppendWithoutCapacityCheck(CompactMapTraits<ResultItemType>::extractValue(WTF::move(itemResult)));
         }
@@ -2014,39 +2193,37 @@ struct CompactMapper<MapFunction, DestinationVectorType, SourceType> {
 };
 
 template<size_t inlineCapacity = 0, typename OverflowHandler = CrashOnOverflow, size_t minCapacity = 16, typename MapFunction, typename SourceType>
-Vector<typename CompactMapTraits<typename std::invoke_result<MapFunction, typename CollectionInspector<SourceType>::SourceItemType&&>::type>::ItemType, inlineCapacity, OverflowHandler, minCapacity> compactMap(SourceType&& source, NOESCAPE MapFunction&& mapFunction)
+Vector<typename CompactMapTraits<typename std::invoke_result<const MapFunction&, typename CollectionInspector<SourceType>::IteratedItemType&&>::type>::ItemType, inlineCapacity, OverflowHandler, minCapacity> compactMap(SourceType&& source, NOESCAPE const MapFunction& mapFunction)
 {
-    using SourceItemType = typename CollectionInspector<SourceType>::SourceItemType;
-    using ResultItemType = typename std::invoke_result<MapFunction, SourceItemType&&>::type;
+    using IteratedItemType = typename CollectionInspector<SourceType>::IteratedItemType;
+    using ResultItemType = typename std::invoke_result<const MapFunction&, IteratedItemType&&>::type;
     using DestinationItemType = typename CompactMapTraits<ResultItemType>::ItemType;
     using DestinationVectorType = Vector<DestinationItemType, inlineCapacity, OverflowHandler, minCapacity>;
 
-    DestinationVectorType result;
-    result.reserveInitialCapacity(containerSize(source));
-    CompactMapper<MapFunction, DestinationVectorType, SourceType>::compactMap(result, std::forward<SourceType>(source), std::forward<MapFunction>(mapFunction));
+    DestinationVectorType result(ReserveCapacityTag { }, containerSize(source));
+    CompactMapper<MapFunction, DestinationVectorType, SourceType>::compactMap(result, std::forward<SourceType>(source), mapFunction);
     return result;
 }
 
 template<size_t inlineCapacity = 0, typename OverflowHandler = CrashOnOverflow, size_t minCapacity = 16, typename MapFunction, typename SourceType>
-Vector<typename CompactMapTraits<typename std::invoke_result<MapFunction, typename CollectionInspector<SourceType>::SourceItemType&>::type>::ItemType, inlineCapacity, OverflowHandler, minCapacity> compactMap(SourceType& source, NOESCAPE MapFunction&& mapFunction)
+Vector<typename CompactMapTraits<typename std::invoke_result<const MapFunction&, typename CollectionInspector<SourceType>::IteratedItemType&>::type>::ItemType, inlineCapacity, OverflowHandler, minCapacity> compactMap(SourceType& source, NOESCAPE const MapFunction& mapFunction)
 {
-    using SourceItemType = typename CollectionInspector<SourceType>::SourceItemType;
-    using ResultItemType = typename std::invoke_result<MapFunction, SourceItemType&>::type;
+    using IteratedItemType = typename CollectionInspector<SourceType>::IteratedItemType;
+    using ResultItemType = typename std::invoke_result<const MapFunction&, IteratedItemType&>::type;
     using DestinationItemType = typename CompactMapTraits<ResultItemType>::ItemType;
     using DestinationVectorType = Vector<DestinationItemType, inlineCapacity, OverflowHandler, minCapacity>;
 
-    DestinationVectorType result;
-    result.reserveInitialCapacity(containerSize(source));
-    CompactMapper<MapFunction, DestinationVectorType, SourceType&>::compactMap(result, source, std::forward<MapFunction>(mapFunction));
+    DestinationVectorType result(ReserveCapacityTag { }, containerSize(source));
+    CompactMapper<MapFunction, DestinationVectorType, SourceType&>::compactMap(result, source, mapFunction);
     return result;
 }
 
 template<typename MapFunction, typename SourceType>
 struct FlatMapper {
-    using SourceItemType = typename CollectionInspector<SourceType>::SourceItemType;
-    using DestinationItemType = typename CollectionInspector<typename std::invoke_result<MapFunction, SourceItemType&>::type>::SourceItemType;
+    using IteratedItemType = typename CollectionInspector<SourceType>::IteratedItemType;
+    using DestinationItemType = typename CollectionInspector<typename std::invoke_result<const MapFunction&, IteratedItemType&>::type>::SourceItemType;
 
-    static Vector<DestinationItemType> flatMap(const SourceType& source, const MapFunction& mapFunction)
+    static Vector<DestinationItemType> flatMap(const SourceType& source, NOESCAPE const MapFunction& mapFunction)
     {
         Vector<DestinationItemType> result;
         for (auto&& item : source)
@@ -2059,30 +2236,29 @@ struct FlatMapper {
 template<typename MapFunction, typename SourceType>
     requires (std::is_rvalue_reference_v<SourceType&&>)
 struct FlatMapper<MapFunction, SourceType> {
-    using SourceItemType = typename CollectionInspector<SourceType>::SourceItemType;
-    using DestinationItemType = typename CollectionInspector<typename std::invoke_result<MapFunction, SourceItemType&&>::type>::SourceItemType;
+    using IteratedItemType = typename CollectionInspector<SourceType>::IteratedItemType;
+    using DestinationItemType = typename CollectionInspector<typename std::invoke_result<const MapFunction&, IteratedItemType&&>::type>::SourceItemType;
 
-    static Vector<DestinationItemType> flatMap(SourceType&& source, const MapFunction& mapFunction)
+    static Vector<DestinationItemType> flatMap(SourceType&& source, NOESCAPE const MapFunction& mapFunction)
     {
         Vector<DestinationItemType> result;
         for (auto&& item : source)
-            result.appendVector(mapFunction(WTF::move(item)));
+            result.appendVector(mapFunction(WTF::forward_like_preserving_const<SourceType>(item)));
         result.shrinkToFit();
         return result;
     }
 };
 
 template<typename MapFunction, typename SourceType>
-Vector<typename FlatMapper<MapFunction, SourceType>::DestinationItemType> flatMap(SourceType&& source, NOESCAPE MapFunction&& mapFunction)
+Vector<typename FlatMapper<MapFunction, SourceType>::DestinationItemType> flatMap(SourceType&& source, NOESCAPE const MapFunction& mapFunction)
 {
-    return FlatMapper<MapFunction, SourceType>::flatMap(std::forward<SourceType>(source), std::forward<MapFunction>(mapFunction));
+    return FlatMapper<MapFunction, SourceType>::flatMap(std::forward<SourceType>(source), mapFunction);
 }
 
 template<typename DestinationVector, typename Collection>
 inline auto copyToVectorSpecialization(const Collection& collection) -> DestinationVector
 {
-    DestinationVector result;
-    result.reserveInitialCapacity(std::size(collection));
+    DestinationVector result(ReserveCapacityTag { }, std::size(collection));
     for (auto&& item : collection)
         result.unsafeAppendWithoutCapacityCheck(item);
     return result;
@@ -2121,7 +2297,7 @@ inline Vector<typename CopyOrMoveToVectorResult<Collection>::Type> moveToVector(
     return moveToVectorOf<typename CopyOrMoveToVectorResult<Collection>::Type>(collection);
 }
 
-template<typename T, size_t inlineCapacity = 0> static bool insertInUniquedSortedVector(Vector<T, inlineCapacity>& vector, const T& value)
+template<typename T, size_t inlineCapacity = 0> bool insertInUniquedSortedVector(Vector<T, inlineCapacity>& vector, const T& value)
 {
     auto it = std::ranges::lower_bound(vector, value);
     if (it != vector.end() && *it == value) [[unlikely]]

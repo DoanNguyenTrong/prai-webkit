@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include "CSSNoConversionDataRequiredToken.h"
 #include "CSSPrimitiveNumericRange.h"
 #include "StylePrimitiveNumericTypes+Rounding.h"
 #include <concepts>
@@ -31,10 +32,11 @@
 namespace WebCore {
 
 class CSSToLengthConversionData;
+class Document;
 class FontCascade;
 class RenderView;
 
-enum CSSPropertyID : uint16_t;
+enum class CSSPropertyID : uint16_t;
 
 namespace CSS {
 enum class LengthUnit : uint8_t;
@@ -42,47 +44,50 @@ enum class LengthUnit : uint8_t;
 
 namespace Style {
 
+class BuilderState;
 class ComputedStyle;
 
-// FIXME: These functions have odd names and invariants and could use improvements.
+// Resolves length `value` of the provided `CSS::LengthUnit` type to a length with `CSS::LengthUnit::Px` type.
+double resolveLength(double value, CSS::LengthUnit, const BuilderState&);
+double resolveLength(double value, CSS::LengthUnit, const CSSToLengthConversionData&);
 
-// NOTE: `computeUnzoomedNonCalcLengthDouble` has the following restrictions:
-//
-// It can never be called with the following LengthUnits:
-//    Lh, Rlh, Cqw, Cqh, Cqi, Cqb, Cqmin, Cqmax (line height, and container-percentage units)
-//
-// If `fontCascadeForUnit` is nullptr, it additionally cannot be called with the following LengthUnits:
-//    Em, QuirkyEm, Ex, Cap, Ch, Ic, Rca, Rc, Re, Re, Ri (font and root font dependent units)
+// Like `resolveLength`, but for canonicalizing calc() leaves, whose results are resolved again as px afterward.
+double resolveLengthForCalc(double value, CSS::LengthUnit, const CSSToLengthConversionData&);
+
+// Only valid for absolute length units (Px, Cm, Mm, Q, In, Pt, Pc).
+NODELETE double resolveLength(double value, CSS::LengthUnit, NoConversionDataRequiredToken);
+
+// `rootFontCascadeForUnit` is used to resolve the root font relative units (Rem, Rex, Rcap, Rch, Ric).
+// Callers that have no separate root font should pass `fontCascadeForUnit` for both.
 //
 // If `RenderView` is nullptr, the following LengthUnits will all cause a return value of zero:
-//    Vw, Vh, Vmin, Vmax, Vb, Vi, Svw, Svh, Svmin, Svmax, Svb, Svi, Lvw, Lvh, Lvmin, Lvmax, Lvb, Lvi, Dvw, Dvh, Dvmin, Dvmax, Dvb, Dvi (viewport-percentage units)
-double computeUnzoomedNonCalcLengthDouble(double value, CSS::LengthUnit, CSSPropertyID, const FontCascade* fontCascadeForUnit = nullptr, CSS::RangeZoomOptions = CSS::RangeZoomOptions::Default, const RenderView* = nullptr);
-double computeNonCalcLengthDouble(double value, CSS::LengthUnit, const CSSToLengthConversionData&);
-double computeCanonicalNonCalcLengthDouble(double value, CSS::LengthUnit, const CSSToLengthConversionData&);
+//    Vw, Vh, Vb, Vi, Svw, Svh, Svb, Svi, Lvw, Lvh, Lvb, Lvi, Dvw, Dvh, Dvb, Dvi (width/height/block/inline viewport-percentage units)
+// and the following LengthUnits will all cause a return value of `value`:
+//    Vmin, Vmax, Svmin, Svmax, Lvmin, Lvmax, Dvmin, Dvmax (min/max viewport-percentage units)
+double resolveLength(double value, CSS::LengthUnit, CSSPropertyID, const FontCascade& fontCascadeForUnit, const FontCascade& rootFontCascadeForUnit, const RenderView*);
 
-// True if `computeNonCalcLengthDouble` would produce identical results when resolved against both these styles.
-bool equalForLengthResolution(const Style::ComputedStyle&, const Style::ComputedStyle&);
+// True if `resolveLength` would produce identical results when resolved against both these styles.
+bool equalForLengthResolution(const ComputedStyle&, const ComputedStyle&);
 
 // Utilities for common conversions.
 
-double emToPxDouble(double value, const CSSToLengthConversionData&);
-double emToPxDouble(double value, const Style::ComputedStyle&);
+double emToPxDouble(double value, const ComputedStyle&, const Document&);
+NODELETE double emToPxDoubleZoomed(double value, const ComputedStyle&);
 
-template<typename T> inline T emToPx(double value, const CSSToLengthConversionData& conversionData)
+template<typename T> inline T emToPx(double value, const ComputedStyle& style, const Document& document)
 {
     if constexpr (std::floating_point<T>)
-        return static_cast<T>(emToPxDouble(value, conversionData));
+        return static_cast<T>(emToPxDouble(value, style, document));
     else if constexpr (std::integral<T>)
-        return roundForImpreciseConversion<T>(emToPxDouble(value, conversionData));
+        return roundForImpreciseConversion<T>(emToPxDouble(value, style, document));
 }
 
-template<typename T> inline T emToPx(double value, const Style::ComputedStyle& style)
+template<typename T> inline T emToPxZoomed(double value, const ComputedStyle& style)
 {
-    // For `em`, we only need the element's style, so we can overload this to take just a `ComputedStyle`.
     if constexpr (std::floating_point<T>)
-        return static_cast<T>(emToPxDouble(value, style));
+        return static_cast<T>(emToPxDoubleZoomed(value, style));
     else if constexpr (std::integral<T>)
-        return roundForImpreciseConversion<T>(emToPxDouble(value, style));
+        return roundForImpreciseConversion<T>(emToPxDoubleZoomed(value, style));
 }
 
 } // namespace Style

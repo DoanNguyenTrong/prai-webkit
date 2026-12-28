@@ -39,13 +39,18 @@
 #include "DataCue.h"
 #include "Event.h"
 #include "ExceptionOr.h"
+#include "MediaQueryEvaluator.h"
+#include "RuleSet.h"
+#include "RuleSetBuilder.h"
 #include "SourceBuffer.h"
+#include "StyleSheetContents.h"
 #include "TextTrackClient.h"
 #include "TextTrackCueList.h"
 #include "TextTrackList.h"
 #include "VTTRegion.h"
 #include "VTTRegionList.h"
 #include <numeric>
+#include <wtf/Borrow.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -55,25 +60,25 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(TextTrack);
 
 static const AtomString& descriptionsKeyword()
 {
-    static MainThreadNeverDestroyed<const AtomString> descriptions("descriptions"_s);
+    static NeverDestroyed<const AtomString> descriptions("descriptions"_s);
     return descriptions;
 }
 
 static const AtomString& chaptersKeyword()
 {
-    static MainThreadNeverDestroyed<const AtomString> chapters("chapters"_s);
+    static NeverDestroyed<const AtomString> chapters("chapters"_s);
     return chapters;
 }
 
 static const AtomString& metadataKeyword()
 {
-    static MainThreadNeverDestroyed<const AtomString> metadata("metadata"_s);
+    static NeverDestroyed<const AtomString> metadata("metadata"_s);
     return metadata;
 }
     
 static const AtomString& forcedKeyword()
 {
-    static MainThreadNeverDestroyed<const AtomString> forced("forced"_s);
+    static NeverDestroyed<const AtomString> forced("forced"_s);
     return forced;
 }
 
@@ -199,6 +204,32 @@ bool TextTrack::isValidKindKeyword(const AtomString& value)
     return false;
 }
 
+void TextTrack::addStyleSheets(Vector<Ref<StyleSheetContents>>&& styleSheets)
+{
+    if (styleSheets.isEmpty())
+        return;
+    m_styleSheets.appendVector(WTF::move(styleSheets));
+    m_embeddedStyleRuleSet = nullptr;
+}
+
+const Style::RuleSet* TextTrack::embeddedStyleRuleSet()
+{
+    if (m_styleSheets.isEmpty())
+        return nullptr;
+
+    if (!m_embeddedStyleRuleSet) {
+        // WebVTTParser only accepts ::cue style rules, so there are no media queries to evaluate.
+        Ref ruleSet = Style::RuleSet::create();
+        {
+            Style::RuleSetBuilder builder(ruleSet, MQ::MediaQueryEvaluator { screenAtom(), MQ::EvaluationResult::True });
+            for (Ref styleSheet : borrow(m_styleSheets))
+                builder.addRulesFromSheet(styleSheet);
+        }
+        m_embeddedStyleRuleSet = WTF::move(ruleSet);
+    }
+    return m_embeddedStyleRuleSet.get();
+}
+
 const AtomString& TextTrack::kindKeyword() const
 {
     switch (m_kind) {
@@ -270,7 +301,7 @@ void TextTrack::setKindKeywordIgnoringASCIICase(StringView keyword)
     }
 }
 
-void TextTrack::setMode(Mode mode)
+void TextTrack::setMode(Mode mode, ModeChangeType changeType)
 {
     // On setting, if the new value isn't equal to what the attribute would currently
     // return, the new value must be processed as follows ...
@@ -294,8 +325,8 @@ void TextTrack::setMode(Mode mode)
 
     m_mode = mode;
 
-    m_clients.forEach([this](auto& client) {
-        client.textTrackModeChanged(*this);
+    m_clients.forEach([this, changeType](auto& client) {
+        client.textTrackModeChanged(*this, changeType);
     });
 }
 
@@ -342,8 +373,9 @@ TextTrackCueList* TextTrack::activeCues() const LIFETIME_BOUND
     return &m_cues->activeCues();
 }
 
-ExceptionOr<void> TextTrack::addCue(Ref<TextTrackCue>&& cue)
+ExceptionOr<void> TextTrack::addCue(Ref<TextTrackCue>&& cueMoveIn)
 {
+    const Ref cue = WTF::move(cueMoveIn);
     // 4.7.10.12.6 Text tracks exposing in-band metadata
     // The UA will use DataCue to expose only text track cue objects that belong to a text track that has a text
     // track kind of metadata.
@@ -431,14 +463,14 @@ void TextTrack::removeCuesNotInTimeRanges(const PlatformTimeRanges& buffered)
 
     INFO_LOG(LOGIDENTIFIER, "purging ", toPurge.size());
 
-    for (auto& cue : toPurge)
+    for (auto& cue : borrow(toPurge))
         removeCue(cue);
 }
 
 VTTRegionList& TextTrack::ensureVTTRegionList()
 {
     if (!m_regions)
-        m_regions = VTTRegionList::create();
+        lazyInitialize(m_regions, VTTRegionList::create());
 
     return *m_regions;
 }

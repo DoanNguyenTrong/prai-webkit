@@ -34,8 +34,13 @@ from unittest.mock import patch
 from webkitcorepy import OutputCapture, StringIO, decorators, mocks, string_utils
 
 from webkitscmpy import Commit, Contributor, local
+from webkitscmpy.program.canonicalize import IdentifierTrailer
 from webkitscmpy.program.canonicalize.committer import main as committer_main
 from webkitscmpy.program.canonicalize.message import main as message_main
+
+
+# 'git config' spells listing two ways, and both appear in the wild
+LIST_OPTION = re.compile(r'^(-l|--list)$')
 
 
 class Git(mocks.Subprocess):
@@ -47,7 +52,7 @@ class Git(mocks.Subprocess):
     #     merge = refs/heads/main
     RE_SINGLE_TOP = re.compile(r'^\[\s*(?P<key>\S+)\s*\]')
     RE_MULTI_TOP = re.compile(r'^\[\s*(?P<keya>\S+) "(?P<keyb>\S+)"\s*\]')
-    RE_ELEMENT = re.compile(r'^\s+(?P<key>\S+)\s*=\s*(?P<value>.*\S+)')
+    RE_ELEMENT = re.compile(r'^\s+(?P<key>[^\s=]+)\s*=\s*(?P<value>.*\S+)')
 
     def __init__(
         self, path='/.invalid-git', datafile=None,
@@ -68,7 +73,7 @@ class Git(mocks.Subprocess):
         try:
             self.executable = local.Git.executable()
         except (OSError, AssertionError):
-            self.executable = '/usr/bin/git'
+            self.executable = os.path.realpath('/usr/bin/git')
 
         with open(datafile or os.path.join(os.path.dirname(os.path.dirname(__file__)), 'git-repo.json')) as file:
             self.commits = json.load(file)
@@ -212,6 +217,14 @@ class Git(mocks.Subprocess):
                 completion=mocks.ProcessCompletion(returncode=1, elapsed=2),
             )]
 
+        diff_name_routes = [
+            mocks.Subprocess.Route(
+                self.executable, '-c', 'diff.renames=false', 'diff', *listing, '-z',
+                cwd=self.path,
+                generator=self.diff_names,
+            ) for listing in (['--name-only'], ['--name-only', '--staged'], ['--name-status', '--staged'])
+        ]
+
         super(Git, self).__init__(
             mocks.Subprocess.Route(
                 self.executable, 'symbolic-ref', '-q', 'HEAD',
@@ -339,7 +352,7 @@ nothing to commit, working tree clean
                     stdout='{}\n'.format(self.find(args[2]).hash),
                 ) if self.find(args[2]) else mocks.ProcessCompletion(returncode=128)
             ), mocks.Subprocess.Route(
-                self.executable, 'log', re.compile(r'.+'), '-1', '--no-decorate', '--date=unix',
+                self.executable, 'log', re.compile(r'.+'), '-1', '--no-decorate', '--no-abbrev-commit', '--date=unix',
                 cwd=self.path,
                 generator=lambda *args, **kwargs: mocks.ProcessCompletion(
                     returncode=0,
@@ -364,7 +377,7 @@ nothing to commit, working tree clean
                         ),
                 ) if self.find(args[2]) else mocks.ProcessCompletion(returncode=128),
             ), mocks.Subprocess.Route(
-                self.executable, 'log', '--format=fuller', '--no-decorate', '--date=unix', re.compile(r'.+'),
+                self.executable, 'log', '--format=fuller', '--no-decorate', '--no-abbrev-commit', '--date=unix', re.compile(r'.+'),
                 cwd=self.path,
                 generator=lambda *args, **kwargs: mocks.ProcessCompletion(
                     returncode=0,
@@ -388,7 +401,7 @@ nothing to commit, working tree clean
                                     commit.revision,
                                 )] if git_svn else []),
                             )
-                        ) for commit in list(self.rev_list(args[5]))
+                        ) for commit in list(self.rev_list(args[6]))
                     ])
                 )
             ),
@@ -412,6 +425,15 @@ nothing to commit, working tree clean
                         commit.hash for commit in self.commits[self.branch] if commit.identifier % 2
                     ][:int(args[2].split('=')[-1])])
                 )
+            ), mocks.Subprocess.Route(
+                self.executable, 'log', '--first-parent', '--format=%ct', re.compile(r'--since=.+'), re.compile(r'.+'),
+                cwd=self.path,
+                generator=lambda *args, **kwargs: mocks.ProcessCompletion(
+                    returncode=0,
+                    stdout=''.join([
+                        '{}\n'.format(int(commit.timestamp)) for commit in self.rev_list(args[5])
+                    ])
+                ) if self.find(args[5]) else mocks.ProcessCompletion(returncode=128),
             ), mocks.Subprocess.Route(
                 self.executable, 'log', '--oneline', re.compile(r'.+'),
                 cwd=self.path,
@@ -492,7 +514,7 @@ nothing to commit, working tree clean
                 cwd=self.path,
                 generator=lambda *args, **kwargs: self.filter_branch(
                     args[-1],
-                    identifier_template=args[-2].split("'")[-2] if args[-3] == '--msg-filter' else None,
+                    identifier_trailer=IdentifierTrailer.from_json(kwargs['env'].get('WEBKITSCMPY_CANONICALIZE_IDENTIFIER_TRAILER')),
                     environment_shell=args[4] if args[3] == '--env-filter' and args[4] else None,
                 )
             ), mocks.Subprocess.Route(
@@ -521,12 +543,16 @@ nothing to commit, working tree clean
                 cwd=self.path,
                 generator=lambda *args, **kwargs: self.pull(autostash=True),
             ), mocks.Subprocess.Route(
-                self.executable, 'config', '-l',
+                self.executable, 'rebase', '--fork-point', '--autostash', re.compile(r'refs/remotes/.+'),
+                cwd=self.path,
+                generator=lambda *args, **kwargs: self.pull(autostash=True),
+            ), mocks.Subprocess.Route(
+                self.executable, 'config', LIST_OPTION,
                 cwd=self.path,
                 generator=lambda *args, **kwargs:
                     mocks.ProcessCompletion(
                         returncode=0,
-                        stdout='\n'.join(['{}={}'.format(key, value) for key, value in self.config().items()])
+                        stdout='\n'.join([f'{key}={value}' for key, value in self.config_entries()])
                     ),
             ), mocks.Subprocess.Route(
                 self.executable, 'config', '--get-regexp', re.compile(r'.+'),
@@ -537,17 +563,17 @@ nothing to commit, working tree clean
                         stdout='\n'.join(['{} {}'.format(key, value) for key, value in self.config().items() if key.startswith(args[3])])
                     ),
             ), mocks.Subprocess.Route(
-                self.executable, 'config', '-l', '--file', re.compile(r'.+'),
+                self.executable, 'config', LIST_OPTION, '--file', re.compile(r'.+'),
                 cwd=self.path,
                 generator=lambda *args, **kwargs:
                     mocks.ProcessCompletion(
                         returncode=0,
                         stdout='\n'.join([
-                            '{}={}'.format(key, value) for key, value in self.config(path=os.path.join(self.path, args[4])).items()
+                            f'{key}={value}' for key, value in self.config_entries(path=os.path.join(self.path, args[4]))
                         ])
                     ),
             ), mocks.Subprocess.Route(
-                self.executable, 'config', '-l', '--global',
+                self.executable, 'config', LIST_OPTION, '--global',
                 generator=lambda *args, **kwargs:
                     mocks.ProcessCompletion(
                         returncode=0,
@@ -555,6 +581,11 @@ nothing to commit, working tree clean
                     ),
             ), mocks.Subprocess.Route(
                 self.executable, 'config', '--add', re.compile(r'.+'), re.compile(r'.+'),
+                cwd=self.path,
+                generator=lambda *args, **kwargs:
+                    self.edit_config(args[3], args[4], add=True),
+            ), mocks.Subprocess.Route(
+                self.executable, 'config', '--replace-all', re.compile(r'.+'), re.compile(r'.+'),
                 cwd=self.path,
                 generator=lambda *args, **kwargs:
                     self.edit_config(args[3], args[4]),
@@ -574,26 +605,7 @@ nothing to commit, working tree clean
                 completion=mocks.ProcessCompletion(
                     returncode=0,
                 ),
-            ), mocks.Subprocess.Route(
-                self.executable, 'diff', '--name-only',
-                cwd=self.path,
-                generator=lambda *args, **kwargs:
-                    mocks.ProcessCompletion(returncode=0, stdout='\n'.join(sorted([
-                        key for key, value in self.modified.items() if value.startswith('diff')
-                    ]))),
-            ), mocks.Subprocess.Route(
-                self.executable, 'diff', '--name-only', '--staged',
-                cwd=self.path,
-                generator=lambda *args, **kwargs:
-                    mocks.ProcessCompletion(returncode=0, stdout='\n'.join(sorted(self.staged.keys()))),
-            ), mocks.Subprocess.Route(
-                self.executable, 'diff', '--name-status', '--staged',
-                cwd=self.path,
-                generator=lambda *args, **kwargs:
-                    mocks.ProcessCompletion(returncode=0, stdout='\n'.join(sorted([
-                        '{}       {}'.format('M' if value.startswith('diff') else 'A', key) for key, value in self.staged.items()
-                    ]))),
-            ), mocks.Subprocess.Route(
+            ), *diff_name_routes, mocks.Subprocess.Route(
                 self.executable, 'diff', '--cached', '--quiet',
                 cwd=self.path,
                 generator=lambda *args, **kwargs:
@@ -852,15 +864,26 @@ nothing to commit, working tree clean
             ), *git_svn_routes
         )
 
+        which_patch = patch(
+            'shutil.which',
+            lambda cmd, *args, **kwargs: self.executable if cmd == 'git' else which_patch.temp_original(cmd, *args, **kwargs),
+        )
+        self.patches.append(which_patch)
+
     def __enter__(self):
         local.Git.executable.clear()  # Clear the memoized cache prior to patching
-        p = patch('shutil.which', lambda cmd: self.executable if cmd == 'git' else p.temp_original(cmd))
-        self.patches.append(p)
         return super(Git, self).__enter__()
 
     def __exit__(self, typ, exc, tb):
         super().__exit__(typ, exc, tb)
         local.Git.executable.clear()  # Clear the memoized cache after patching
+
+    def diff_names(self, *args, **kwargs):
+        files = self.staged if '--staged' in args else {key: value for key, value in self.modified.items() if value.startswith('diff')}
+        entries = [('M' if value.startswith('diff') else 'A', key) for key, value in sorted(files.items())]
+        if '--name-status' in args:
+            return mocks.ProcessCompletion(returncode=0, stdout=''.join('{}\0{}\0'.format(*entry) for entry in entries))
+        return mocks.ProcessCompletion(returncode=0, stdout=''.join('{}\0'.format(key) for _, key in entries))
 
     @property
     def branch(self):
@@ -982,6 +1005,17 @@ nothing to commit, working tree clean
             return mocks.ProcessCompletion(returncode=0, stdout='Updated 1 path from the index')
 
         commit = self.find(source)
+        if create and not force and source != something:
+            if not commit or something in self.commits:
+                return False
+            self.commits[something] = (self.commits[source][:] if source in self.commits else [])
+            self.commits[something].append(Commit.from_json(Commit.Encoder().default(commit)))
+            self.head = self.commits[something][-1]
+            setattr(self.head, 'bridge_commit', True)
+            self.head.branch = something
+            self.detached = False
+            return True
+
         if commit and source in self.commits:
             self.commits[something] = self.commits[source]
 
@@ -1018,7 +1052,7 @@ nothing to commit, working tree clean
             self.detached = something not in self.commits.keys()
         return True if commit else False
 
-    def filter_branch(self, range, identifier_template=None, environment_shell=None, sed=None, autostash=False):
+    def filter_branch(self, range, identifier_trailer=None, environment_shell=None, sed=None, autostash=False):
         if not autostash and (self.modified or self.staged):
             return mocks.ProcessCompletion(returncode=128)
 
@@ -1064,12 +1098,12 @@ nothing to commit, working tree clean
                         total=len(commits_to_edit),
                     ))
 
-                if identifier_template:
+                if identifier_trailer:
                     messagefile = StringIO()
                     messagefile.write(commit.message)
                     messagefile.seek(0)
                     with OutputCapture() as captured:
-                        message_main(messagefile, identifier_template)
+                        message_main(messagefile, identifier_trailer)
                     lines = captured.stdout.getvalue().splitlines()
                     if lines[-1].startswith('git-svn-id: https://svn'):
                         lines.pop(-1)
@@ -1124,28 +1158,33 @@ nothing to commit, working tree clean
                 'sendemail.transferencoding': 'base64',
             })
 
-        top = None
-        result = Git.config()
-        path = path or os.path.join(context.path, '.git', 'config')
+        return OrderedDict(context.config_entries(path=path))
+
+    def config_entries(self, path=None):
+        """Every configured value in order, keeping the repeated keys git allows a single option."""
+        result = list(Git.config().items())
+        path = path or os.path.join(self.path, '.git', 'config')
         if not os.path.isfile(path):
             return result
+
+        top = None
         with open(path, 'r') as configfile:
             for line in configfile.readlines():
-                match = context.RE_MULTI_TOP.match(line)
+                match = self.RE_MULTI_TOP.match(line)
                 if match:
-                    top = '{}.{}'.format(match.group('keya'), match.group('keyb'))
+                    top = f"{match.group('keya')}.{match.group('keyb')}"
                     continue
-                match = context.RE_SINGLE_TOP.match(line)
+                match = self.RE_SINGLE_TOP.match(line)
                 if match:
                     top = match.group('key')
                     continue
 
-                match = context.RE_ELEMENT.match(line)
+                match = self.RE_ELEMENT.match(line)
                 if top and match:
-                    result['{}.{}'.format(top, match.group('key'))] = match.group('value')
+                    result.append((f"{top}.{match.group('key')}", match.group('value')))
         return result
 
-    def edit_config(self, key, value):
+    def edit_config(self, key, value, add=False):
         with open(os.path.join(self.path, '.git', 'config'), 'r') as configfile:
             lines = [line for line in configfile.readlines()]
 
@@ -1156,7 +1195,7 @@ nothing to commit, working tree clean
         with open(os.path.join(self.path, '.git', 'config'), 'w') as configfile:
             for line in lines:
                 match = self.RE_ELEMENT.match(line)
-                if not match or match.group('key') != key_b:
+                if add or not match or match.group('key') != key_b:
                     configfile.write(line)
                 match = self.RE_MULTI_TOP.match(line)
                 if not match or '{}.{}'.format(match.group('keya'), match.group('keyb')) != key_a:
@@ -1341,6 +1380,7 @@ nothing to commit, working tree clean
             self.commits[to_be_moved] = self.commits[moved_to]
             self.head = self.commits[to_be_moved][-1]
             return mocks.ProcessCompletion(returncode=0)
+        # The first commit of a non-default branch is its branch point, which is already on the default branch
         self.commits[to_be_moved] += [
             Commit(
                 branch=to_be_moved, repository_id=commit.repository_id,
@@ -1348,7 +1388,7 @@ nothing to commit, working tree clean
                 identifier=commit.identifier + (commit.branch_point or 0), branch_point=None,
                 hash=commit.hash, revision=commit.revision,
                 author=commit.author, message=commit.message,
-            ) for commit in self.commits[moved_to]
+            ) for commit in self.commits[moved_to][1:]
         ]
         self.head = self.commits[to_be_moved][-1]
         return mocks.ProcessCompletion(returncode=0)
@@ -1483,8 +1523,10 @@ nothing to commit, working tree clean
             head_index = None
             if not remote:
                 commits_part = self.commits[last_commit.branch]
-            else:
+            elif '{}/{}'.format(remote, last_commit.branch) in self.remotes:
                 commits_part = self.remotes['{}/{}'.format(remote, last_commit.branch)]
+            else:  # Remote refs moved by update-ref already contain their full history
+                break
             for i in range(len(commits_part)):
                 if commits_part[i].hash == last_commit.hash:
                     head_index = i
@@ -1503,48 +1545,30 @@ nothing to commit, working tree clean
         A..B = A u B - A
         A...B = A u B - A n B
         """
-        two_dots = False
-        triple_dots = False
-        a_commit = None
-        a_remote = None
-        b_commit = None
-        b_remote = None
-        if '...' in something:
-            something = something.split('...')
-            triple_dots = True
-            a_commit = self.find(something[0])
-            b_commit = self.find(something[1])
-            if something[0] in self.remotes:
-                a_remote = something[0].replace('/{}'.format(a_commit.branch), '')
-            if something[1] in self.remotes:
-                b_remote = something[1].replace('/{}'.format(b_commit.branch), '')
-        elif '..' in something:
-            something = something.split('..')
-            two_dots = True
-            a_commit = self.find(something[0])
-            b_commit = self.find(something[1])
-            if something[0] in self.remotes:
-                a_remote = something[0].replace('/{}'.format(a_commit.branch), '')
-            if something[1] in self.remotes:
-                b_remote = something[1].replace('/{}'.format(b_commit.branch), '')
+        def resolve(ref):
+            ref = str(ref).replace('refs/remotes/', '').replace('remotes/', '')
+            commit = self.find(ref)
+            if not commit:
+                return None, []
+            # Remote refs are resolved by the branch they name, not the branch of their tip commit
+            remote, branch = ref.split('/', 1) if ref in self.remotes else (None, commit.branch)
+            commits = []
+            for candidate in self.resolve_all_commits(branch, remote=remote):
+                commits.append(candidate)
+                if candidate.hash == commit.hash:
+                    break
+            return commit, commits
+
+        two_dots = '..' in something and '...' not in something
+        triple_dots = '...' in something
+        if triple_dots:
+            a, b = something.split('...')
+        elif two_dots:
+            a, b = something.split('..')
         else:
-            a_commit = self.find(something)
-            if something in self.remotes:
-                a_remote = something.replace('/{}'.format(a_commit.branch), '')
-
-        a_commits = []
-        a_branch_commits = self.resolve_all_commits(a_commit.branch, remote=a_remote) if a_commit else []
-        for commit in a_branch_commits:
-            a_commits.append(commit)
-            if commit.hash == a_commit.hash:
-                break
-
-        b_commits = []
-        b_branch_commits = self.resolve_all_commits(b_commit.branch, remote=b_remote) if b_commit else []
-        for commit in b_branch_commits:
-            b_commits.append(commit)
-            if commit.hash == b_commit.hash:
-                break
+            a, b = something, None
+        a_commit, a_commits = resolve(a)
+        b_commit, b_commits = resolve(b) if b else (None, [])
 
         if not two_dots and not triple_dots:
             return list(reversed(a_commits))

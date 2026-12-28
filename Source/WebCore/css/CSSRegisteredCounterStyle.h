@@ -26,6 +26,7 @@
 #pragma once
 
 #include <WebCore/CSSCounterStyleDescriptors.h>
+#include <WebCore/StyleCounterStyle.h>
 #include <WebCore/WritingMode.h>
 #include <wtf/Forward.h>
 #include <wtf/RefCountedAndCanMakeWeakPtr.h>
@@ -39,6 +40,7 @@ class StyleRuleCounterStyle;
 class CSSRegisteredCounterStyle : public RefCountedAndCanMakeWeakPtr<CSSRegisteredCounterStyle> {
 public:
     static Ref<CSSRegisteredCounterStyle> create(const CSSCounterStyleDescriptors&, bool isPredefinedCounterStyle);
+    static Ref<CSSRegisteredCounterStyle> create(const Style::SymbolsFunction&);
 
     bool operator==(const CSSRegisteredCounterStyle& other) const
     {
@@ -46,7 +48,7 @@ public:
             && m_predefinedCounterStyle == other.m_predefinedCounterStyle;
     }
 
-    String text(int, WritingMode);
+    RefPtr<StringImpl> text(int, WritingMode);
     const CSSCounterStyleDescriptors::Name& name() const LIFETIME_BOUND { return m_descriptors.m_name; }
     CSSCounterStyleDescriptors::System system() const { return m_descriptors.m_system; }
     const CSSCounterStyleDescriptors::NegativeSymbols& negative() const LIFETIME_BOUND { return m_descriptors.m_negativeSymbols; }
@@ -74,49 +76,50 @@ public:
     void setSpeakAs(CSSCounterStyleDescriptors::SpeakAs speakAs) { m_descriptors.m_speakAs = speakAs; }
     void setFirstSymbolValueForFixedSystem(int firstSymbolValue) { m_descriptors.m_fixedSystemFirstSymbolValue = firstSymbolValue; }
 
-    void NODELETE setFallbackReference(Ref<CSSRegisteredCounterStyle>&&);
+    NODELETE void setFallbackReference(Ref<CSSRegisteredCounterStyle>&&);
     bool isFallbackUnresolved() { return !m_fallbackReference; }
     bool isExtendsUnresolved() { return !m_descriptors.m_isExtendedResolved; };
     bool isExtendsSystem() const { return system() == CSSCounterStyleDescriptors::System::Extends; }
     void extendAndResolve(const CSSRegisteredCounterStyle&);
 
-    static String counterForSystemSimplifiedChineseInformal(int);
-    static String counterForSystemSimplifiedChineseFormal(int);
-    static String counterForSystemTraditionalChineseInformal(int);
-    static String counterForSystemTraditionalChineseFormal(int);
-    static String counterForSystemEthiopicNumeric(unsigned);
-    static String counterForSystemDisclosureClosed(WritingMode);
-    static String counterForSystemDisclosureOpen(WritingMode);
+    static RefPtr<StringImpl> counterForSystemSimplifiedChineseInformal(unsigned);
+    static RefPtr<StringImpl> counterForSystemSimplifiedChineseFormal(unsigned);
+    static RefPtr<StringImpl> counterForSystemTraditionalChineseInformal(unsigned);
+    static RefPtr<StringImpl> counterForSystemTraditionalChineseFormal(unsigned);
+    static RefPtr<StringImpl> counterForSystemJapaneseInformal(unsigned);
+    static RefPtr<StringImpl> counterForSystemJapaneseFormal(unsigned);
+    static RefPtr<StringImpl> counterForSystemKoreanHangulFormal(unsigned);
+    static RefPtr<StringImpl> counterForSystemKoreanHanjaInformal(unsigned);
+    static RefPtr<StringImpl> counterForSystemKoreanHanjaFormal(unsigned);
+    static RefPtr<StringImpl> counterForSystemEthiopicNumeric(unsigned);
+    static RefPtr<StringImpl> counterForSystemDisclosureClosed(WritingMode);
+    static RefPtr<StringImpl> counterForSystemDisclosureOpen(WritingMode);
 
 private:
     CSSRegisteredCounterStyle(const CSSCounterStyleDescriptors&, bool isPredefinedCounterStyle);
 
     // https://www.w3.org/TR/css-counter-styles-3/#counter-style-range
-    bool NODELETE isInRange(int) const;
+    NODELETE bool isInRange(int) const;
     // https://www.w3.org/TR/css-counter-styles-3/#counter-style-negative
-    bool usesNegativeSign();
-    bool NODELETE shouldApplyNegativeSymbols(int) const;
+    NODELETE bool shouldApplyNegativeSymbols(int) const;
     // https://www.w3.org/TR/css-counter-styles-3/#counter-style-fallback
     WeakPtr<CSSRegisteredCounterStyle> fallback() const { return m_fallbackReference; };
-    String fallbackText(int, WritingMode);
+    RefPtr<StringImpl> fallbackText(int, WritingMode);
     // Generates a CSSRegisteredCounterStyle object as it was defined by a 'decimal' descriptor. It is used as a last-resource in case we can't resolve fallback references.
-    bool applyPadSymbols(String&, int) const;
-    void applyNegativeSymbols(String&) const;
+    bool applyPadSymbols(RefPtr<StringImpl>&, int) const;
+    void applyNegativeSymbols(RefPtr<StringImpl>&) const;
     // Initial text representation for the counter, before applying pad and/or negative symbols. Suffix and Prefix are also not considered as described by https://www.w3.org/TR/css-counter-styles-3/#counter-styles.
-    String initialRepresentation(int, WritingMode) const;
+    RefPtr<StringImpl> initialRepresentation(int, WritingMode) const;
 
-    String NODELETE counterForSystemCyclic(int) const;
-    String NODELETE counterForSystemFixed(int) const;
-    String counterForSystemSymbolic(unsigned) const;
-    String counterForSystemAlphabetic(unsigned) const;
-    String counterForSystemNumeric(unsigned) const;
-    String counterForSystemAdditive(unsigned) const;
+    NODELETE RefPtr<StringImpl> counterForSystemCyclic(int) const;
+    NODELETE RefPtr<StringImpl> counterForSystemFixed(int) const;
+    RefPtr<StringImpl> counterForSystemSymbolic(unsigned) const;
+    RefPtr<StringImpl> counterForSystemAlphabetic(unsigned) const;
+    RefPtr<StringImpl> counterForSystemNumeric(unsigned) const;
+    RefPtr<StringImpl> counterForSystemAdditive(unsigned) const;
 
     bool isPredefinedCounterStyle() const { return m_predefinedCounterStyle; }
     bool isAutoRange() const { return ranges().isEmpty(); }
-
-    // Fixed and Extends system can/must have extra data in the system descriptor (https://www.w3.org/TR/css-counter-styles-3/#fixed-system and https://www.w3.org/TR/css-counter-styles-3/#extends-system).
-    void extractDataFromSystemDescriptor(const StyleRuleCounterStyle&);
 
     CSSCounterStyleDescriptors m_descriptors;
     bool m_predefinedCounterStyle { false };

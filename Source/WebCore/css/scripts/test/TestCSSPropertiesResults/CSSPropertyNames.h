@@ -10,158 +10,169 @@ namespace WebCore {
 
 class Settings;
 
-enum CSSPropertyID : uint16_t {
-    CSSPropertyInvalid = 0,
-    CSSPropertyCustom = 1,
-    CSSPropertyTestTopPriority = 2,
-    CSSPropertyTestHighPriority = 3,
-    CSSPropertyTestMediumPriority = 4,
-    CSSPropertyBackgroundCoordinatedValueListPropertyTestDiscrete = 5,
-    CSSPropertyBackgroundCoordinatedValueListPropertyTestTwo = 6,
-    CSSPropertyFirstTestDescriptorForFirstDescriptor = 7,
-    CSSPropertyFirstTestDescriptorForSecondDescriptor = 8,
-    CSSPropertyTestAnimationWrapper = 9,
-    CSSPropertyTestAnimationWrapperAccelerationAlways = 10,
-    CSSPropertyTestAnimationWrapperAccelerationThreadedOnly = 11,
-    CSSPropertyTestBoundedRepetitionWithCommas = 12,
-    CSSPropertyTestBoundedRepetitionWithCommasFixed = 13,
-    CSSPropertyTestBoundedRepetitionWithCommasNoSingleItemOpt = 14,
-    CSSPropertyTestBoundedRepetitionWithCommasSingleItemOpt = 15,
-    CSSPropertyTestBoundedRepetitionWithSpaces = 16,
-    CSSPropertyTestBoundedRepetitionWithSpacesFixed = 17,
-    CSSPropertyTestBoundedRepetitionWithSpacesNoSingleItemOpt = 18,
-    CSSPropertyTestBoundedRepetitionWithSpacesSingleItemOpt = 19,
-    CSSPropertyTestBoundedRepetitionWithSpacesWithType = 20,
-    CSSPropertyTestBoundedRepetitionWithSpacesWithTypeNoSingleItemOpt = 21,
-    CSSPropertyTestBoundedRepetitionWithSpacesWithTypeWithDefaultPrevious = 22,
-    CSSPropertyTestBoundedRepetitionWithSpacesWithTypeWithDefaultPreviousTwo = 23,
-    CSSPropertyTestColor = 24,
-    CSSPropertyTestColorAllowsTypesAbsolute = 25,
-    CSSPropertyTestColorPropertyWithVisitedLinkSupport = 26,
-    CSSPropertyTestCustomExtractor = 27,
-    CSSPropertyTestFunctionBoundedParameters = 28,
-    CSSPropertyTestFunctionFixedParameters = 29,
-    CSSPropertyTestFunctionNoParameters = 30,
-    CSSPropertyTestFunctionParametersMatchAllAnyOrder = 31,
-    CSSPropertyTestFunctionParametersMatchAllAnyOrderWithOptional = 32,
-    CSSPropertyTestFunctionParametersMatchAllOrdered = 33,
-    CSSPropertyTestFunctionParametersMatchAllOrderedWithOptional = 34,
-    CSSPropertyTestFunctionParametersMatchOneOrMoreAnyOrder = 35,
-    CSSPropertyTestFunctionSingleParameter = 36,
-    CSSPropertyTestFunctionSingleParameterMatchOne = 37,
-    CSSPropertyTestFunctionSingleParameterOptional = 38,
-    CSSPropertyTestFunctionUnboundedParametersNoMin = 39,
-    CSSPropertyTestFunctionUnboundedParametersWithMinimum = 40,
-    CSSPropertyTestImage = 41,
-    CSSPropertyTestImageNoImageSet = 42,
-    CSSPropertyTestKeyword = 43,
-    CSSPropertyTestKeywordWithAliasedTo = 44,
-    CSSPropertyTestMatchAllAnyOrder = 45,
-    CSSPropertyTestMatchAllAnyOrderWithCustomType = 46,
-    CSSPropertyTestMatchAllAnyOrderWithOptional = 47,
-    CSSPropertyTestMatchAllAnyOrderWithOptionalAndCustomType = 48,
-    CSSPropertyTestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndCustomType = 49,
-    CSSPropertyTestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndCustomTypeNoSingleItemOpt = 50,
-    CSSPropertyTestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndPreserveOrderAndCustomType = 51,
-    CSSPropertyTestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndPreserveOrderAndCustomTypeNoSingleItemOpt = 52,
-    CSSPropertyTestMatchAllAnyOrderWithOptionalAndPreserveOrderAndCustomType = 53,
-    CSSPropertyTestMatchAllAnyOrderWithOptionalNoSingleItemOpt = 54,
-    CSSPropertyTestMatchAllAnyOrderWithOptionalSingleItemOpt = 55,
-    CSSPropertyTestMatchAllAnyOrderWithOptionalWithPreserveOrder = 56,
-    CSSPropertyTestMatchAllAnyOrderWithOptionalWithPreserveOrderNoSingleItemOpt = 57,
-    CSSPropertyTestMatchAllAnyOrderWithPreserveOrder = 58,
-    CSSPropertyTestMatchAllAnyOrderWithPreserveOrderAndCustomType = 59,
-    CSSPropertyTestMatchAllAnyOrderWithPreserveOrderNoSingleItemOpt = 60,
-    CSSPropertyTestMatchAllOrdered = 61,
-    CSSPropertyTestMatchAllOrderedWithCustomType = 62,
-    CSSPropertyTestMatchAllOrderedWithOptional = 63,
-    CSSPropertyTestMatchAllOrderedWithOptionalAndCustomType = 64,
-    CSSPropertyTestMatchAllOrderedWithOptionalAndCustomTypeAndNoSingleItemOpt = 65,
-    CSSPropertyTestMatchAllOrderedWithOptionalAndMultipleRequired = 66,
-    CSSPropertyTestMatchAllOrderedWithOptionalAndMultipleRequiredAndCustomType = 67,
-    CSSPropertyTestMatchAllOrderedWithOptionalNoSingleItemOpt = 68,
-    CSSPropertyTestMatchAllOrderedWithOptionalSingleItemOpt = 69,
-    CSSPropertyTestMatchOne = 70,
-    CSSPropertyTestMatchOneOrMoreAnyOrder = 71,
-    CSSPropertyTestMatchOneOrMoreAnyOrderNoSingleItemOpt = 72,
-    CSSPropertyTestMatchOneOrMoreAnyOrderWithCustomType = 73,
-    CSSPropertyTestMatchOneOrMoreAnyOrderWithCustomTypeNoSingleItemOpt = 74,
-    CSSPropertyTestMatchOneOrMoreAnyOrderWithPreserveOrder = 75,
-    CSSPropertyTestMatchOneOrMoreAnyOrderWithPreserveOrderAndCustomType = 76,
-    CSSPropertyTestMatchOneOrMoreAnyOrderWithPreserveOrderAndCustomTypeNoSingleItemOpt = 77,
-    CSSPropertyTestMatchOneOrMoreAnyOrderWithPreserveOrderNoSingleItemOpt = 78,
-    CSSPropertyTestMatchOneWithGroupWithSettingsFlag = 79,
-    CSSPropertyTestMatchOneWithKeywordWithSettingsFlag = 80,
-    CSSPropertyTestMatchOneWithMultipleKeywords = 81,
-    CSSPropertyTestMatchOneWithReferenceWithSettingsFlag = 82,
-    CSSPropertyTestMatchOneWithSettingsFlag = 83,
-    CSSPropertyTestNumericValueRange = 84,
-    CSSPropertyTestProperty = 85,
-    CSSPropertyTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin = 86,
-    CSSPropertyTestRenderStyleHasExplicitlySetPolicyAllBorderRadius = 87,
-    CSSPropertyTestRenderStyleHasExplicitlySetPolicyValueOnly = 88,
-    CSSPropertyTestRenderStyleStorageOneLevelEnum = 89,
-    CSSPropertyTestRenderStyleStorageOneLevelRaw = 90,
-    CSSPropertyTestRenderStyleStorageOneLevelReference = 91,
-    CSSPropertyTestRenderStyleStorageOneLevelValue = 92,
-    CSSPropertyTestRenderStyleStorageTwoLevelEnum = 93,
-    CSSPropertyTestRenderStyleStorageTwoLevelRaw = 94,
-    CSSPropertyTestRenderStyleStorageTwoLevelReference = 95,
-    CSSPropertyTestRenderStyleStorageTwoLevelValue = 96,
-    CSSPropertyTestSettingsOne = 97,
-    CSSPropertyTestUnboundedRepetitionWithCommasWithMin = 98,
-    CSSPropertyTestUnboundedRepetitionWithCommasWithMinNoSingleItemOpt = 99,
-    CSSPropertyTestUnboundedRepetitionWithCommasWithMinSingleItemOpt = 100,
-    CSSPropertyTestUnboundedRepetitionWithSpacesNoMin = 101,
-    CSSPropertyTestUnboundedRepetitionWithSpacesNoMinNoSingleItemOpt = 102,
-    CSSPropertyTestUnboundedRepetitionWithSpacesWithMin = 103,
-    CSSPropertyTestUnboundedRepetitionWithSpacesWithMinNoSingleItemOpt = 104,
-    CSSPropertyTestUnboundedRepetitionWithSpacesWithMinSingleItemOpt = 105,
-    CSSPropertyTestUrlWithModifiers = 106,
-    CSSPropertyTestUrlWithNoModifiers = 107,
-    CSSPropertyTestUsingSharedRule = 108,
-    CSSPropertyTestUsingSharedRuleExported = 109,
-    CSSPropertyTestUsingSharedRuleWithOverrideFunction = 110,
-    CSSPropertyTestSinkPriority = 111,
-    CSSPropertyTestLogicalPropertyGroupPhysicalHorizontal = 112,
-    CSSPropertyTestLogicalPropertyGroupPhysicalVertical = 113,
-    CSSPropertyTestLogicalPropertyGroupLogicalBlock = 114,
-    CSSPropertyTestLogicalPropertyGroupLogicalInline = 115,
-    CSSPropertyAll = 116,
-    CSSPropertyFont = 117,
-    CSSPropertyTestShorthandOne = 118,
-    CSSPropertyTestShorthandTwo = 119,
+enum class CSSPropertyID : uint16_t {
+    Invalid = 0,
+    Custom = 1,
+    TestTopPriority = 2,
+    TestHighPriority = 3,
+    TestMediumPriority = 4,
+    BackgroundCoordinatedValueListPropertyTestDiscrete = 5,
+    BackgroundCoordinatedValueListPropertyTestSettingsFlag = 6,
+    BackgroundCoordinatedValueListPropertyTestTwo = 7,
+    FirstTestDescriptorForFirstDescriptor = 8,
+    FirstTestDescriptorForSecondDescriptor = 9,
+    TestAnimationWrapper = 10,
+    TestAnimationWrapperAccelerationAlways = 11,
+    TestAnimationWrapperAccelerationThreadedOnly = 12,
+    TestBoundedRepetitionWithCommas = 13,
+    TestBoundedRepetitionWithCommasFixed = 14,
+    TestBoundedRepetitionWithCommasNoSingleItemOpt = 15,
+    TestBoundedRepetitionWithCommasSingleItemOpt = 16,
+    TestBoundedRepetitionWithSpaces = 17,
+    TestBoundedRepetitionWithSpacesFixed = 18,
+    TestBoundedRepetitionWithSpacesNoSingleItemOpt = 19,
+    TestBoundedRepetitionWithSpacesSingleItemOpt = 20,
+    TestBoundedRepetitionWithSpacesWithType = 21,
+    TestBoundedRepetitionWithSpacesWithTypeNoSingleItemOpt = 22,
+    TestBoundedRepetitionWithSpacesWithTypeWithDefaultPrevious = 23,
+    TestBoundedRepetitionWithSpacesWithTypeWithDefaultPreviousTwo = 24,
+    TestCodegenGroupVariantFirst = 25,
+    TestCodegenGroupVariantSecond = 26,
+    TestCodegenSubgroupVariantFirst = 27,
+    TestCodegenSubgroupVariantSecond = 28,
+    TestColor = 29,
+    TestColorAllowsTypesAbsolute = 30,
+    TestColorPropertyWithVisitedLinkSupport = 31,
+    TestCustomExtractor = 32,
+    TestFontProperty = 33,
+    TestFontPropertyGetterNodeleteFalse = 34,
+    TestFunctionBoundedParameters = 35,
+    TestFunctionFixedParameters = 36,
+    TestFunctionNoParameters = 37,
+    TestFunctionParametersMatchAllAnyOrder = 38,
+    TestFunctionParametersMatchAllAnyOrderWithOptional = 39,
+    TestFunctionParametersMatchAllOrdered = 40,
+    TestFunctionParametersMatchAllOrderedWithOptional = 41,
+    TestFunctionParametersMatchOneOrMoreAnyOrder = 42,
+    TestFunctionSingleParameter = 43,
+    TestFunctionSingleParameterMatchOne = 44,
+    TestFunctionSingleParameterOptional = 45,
+    TestFunctionUnboundedParametersNoMin = 46,
+    TestFunctionUnboundedParametersWithMinimum = 47,
+    TestImage = 48,
+    TestImageNoImageSet = 49,
+    TestKeyword = 50,
+    TestKeywordWithAliasedTo = 51,
+    TestMatchAllAnyOrder = 52,
+    TestMatchAllAnyOrderWithCustomType = 53,
+    TestMatchAllAnyOrderWithOptional = 54,
+    TestMatchAllAnyOrderWithOptionalAndCustomType = 55,
+    TestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndCustomType = 56,
+    TestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndCustomTypeNoSingleItemOpt = 57,
+    TestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndPreserveOrderAndCustomType = 58,
+    TestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndPreserveOrderAndCustomTypeNoSingleItemOpt = 59,
+    TestMatchAllAnyOrderWithOptionalAndPreserveOrderAndCustomType = 60,
+    TestMatchAllAnyOrderWithOptionalNoSingleItemOpt = 61,
+    TestMatchAllAnyOrderWithOptionalSingleItemOpt = 62,
+    TestMatchAllAnyOrderWithOptionalWithPreserveOrder = 63,
+    TestMatchAllAnyOrderWithOptionalWithPreserveOrderNoSingleItemOpt = 64,
+    TestMatchAllAnyOrderWithPreserveOrder = 65,
+    TestMatchAllAnyOrderWithPreserveOrderAndCustomType = 66,
+    TestMatchAllAnyOrderWithPreserveOrderNoSingleItemOpt = 67,
+    TestMatchAllOrdered = 68,
+    TestMatchAllOrderedWithCustomType = 69,
+    TestMatchAllOrderedWithOptional = 70,
+    TestMatchAllOrderedWithOptionalAndCustomType = 71,
+    TestMatchAllOrderedWithOptionalAndCustomTypeAndNoSingleItemOpt = 72,
+    TestMatchAllOrderedWithOptionalAndMultipleRequired = 73,
+    TestMatchAllOrderedWithOptionalAndMultipleRequiredAndCustomType = 74,
+    TestMatchAllOrderedWithOptionalNoSingleItemOpt = 75,
+    TestMatchAllOrderedWithOptionalSingleItemOpt = 76,
+    TestMatchOne = 77,
+    TestMatchOneOrMoreAnyOrder = 78,
+    TestMatchOneOrMoreAnyOrderNoSingleItemOpt = 79,
+    TestMatchOneOrMoreAnyOrderWithCustomType = 80,
+    TestMatchOneOrMoreAnyOrderWithCustomTypeNoSingleItemOpt = 81,
+    TestMatchOneOrMoreAnyOrderWithPreserveOrder = 82,
+    TestMatchOneOrMoreAnyOrderWithPreserveOrderAndCustomType = 83,
+    TestMatchOneOrMoreAnyOrderWithPreserveOrderAndCustomTypeNoSingleItemOpt = 84,
+    TestMatchOneOrMoreAnyOrderWithPreserveOrderNoSingleItemOpt = 85,
+    TestMatchOneWithGroupWithSettingsFlag = 86,
+    TestMatchOneWithKeywordWithSettingsFlag = 87,
+    TestMatchOneWithMultipleKeywords = 88,
+    TestMatchOneWithReferenceWithSettingsFlag = 89,
+    TestMatchOneWithSettingsFlag = 90,
+    TestNumericValueRange = 91,
+    TestPrefixedValues = 92,
+    TestProperty = 93,
+    TestRenderStyleGetterNodeleteFalse = 94,
+    TestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin = 95,
+    TestRenderStyleHasExplicitlySetPolicyAllBorderRadius = 96,
+    TestRenderStyleHasExplicitlySetPolicyValueOnly = 97,
+    TestRenderStyleStorageOneLevelEnum = 98,
+    TestRenderStyleStorageOneLevelRaw = 99,
+    TestRenderStyleStorageOneLevelReference = 100,
+    TestRenderStyleStorageOneLevelSettingsFlag = 101,
+    TestRenderStyleStorageOneLevelValue = 102,
+    TestRenderStyleStorageTwoLevelEnum = 103,
+    TestRenderStyleStorageTwoLevelRaw = 104,
+    TestRenderStyleStorageTwoLevelReference = 105,
+    TestRenderStyleStorageTwoLevelValue = 106,
+    TestSettingsOne = 107,
+    TestUnboundedRepetitionWithCommasWithMin = 108,
+    TestUnboundedRepetitionWithCommasWithMinNoSingleItemOpt = 109,
+    TestUnboundedRepetitionWithCommasWithMinSingleItemOpt = 110,
+    TestUnboundedRepetitionWithSpacesNoMin = 111,
+    TestUnboundedRepetitionWithSpacesNoMinNoSingleItemOpt = 112,
+    TestUnboundedRepetitionWithSpacesWithMin = 113,
+    TestUnboundedRepetitionWithSpacesWithMinNoSingleItemOpt = 114,
+    TestUnboundedRepetitionWithSpacesWithMinSingleItemOpt = 115,
+    TestUrlWithModifiers = 116,
+    TestUrlWithNoModifiers = 117,
+    TestUsingSharedRule = 118,
+    TestUsingSharedRuleExported = 119,
+    TestUsingSharedRuleWithOverrideFunction = 120,
+    WebkitTestPrefixedValues = 121,
+    TestSinkPriority = 122,
+    TestLogicalPropertyGroupPhysicalHorizontal = 123,
+    TestLogicalPropertyGroupPhysicalVertical = 124,
+    TestLogicalPropertyGroupLogicalBlock = 125,
+    TestLogicalPropertyGroupLogicalInline = 126,
+    All = 127,
+    Font = 128,
+    TestShorthandOne = 129,
+    TestShorthandTwo = 130,
 };
 
 // Enum value of the first "real" CSS property, which excludes
-// CSSPropertyInvalid and CSSPropertyCustom.
+// CSSPropertyID::Invalid and CSSPropertyID::Custom.
 constexpr uint16_t firstCSSProperty = 2;
 // Total number of enum values in the CSSPropertyID enum. If making an array
 // that can be indexed into using the enum value, use this as the size.
-constexpr uint16_t cssPropertyIDEnumValueCount = 120;
+constexpr uint16_t cssPropertyIDEnumValueCount = 131;
 // Number of "real" CSS properties. This differs from cssPropertyIDEnumValueCount,
-// as this doesn't consider CSSPropertyInvalid and CSSPropertyCustom.
-constexpr uint16_t numCSSProperties = 118;
+// as this doesn't consider CSSPropertyID::Invalid and CSSPropertyID::Custom.
+constexpr uint16_t numCSSProperties = 129;
 constexpr unsigned maxCSSPropertyNameLength = 114;
-constexpr auto firstTopPriorityProperty = CSSPropertyID::CSSPropertyTestTopPriority;
-constexpr auto lastTopPriorityProperty = CSSPropertyID::CSSPropertyTestTopPriority;
-constexpr auto firstHighPriorityProperty = CSSPropertyID::CSSPropertyTestHighPriority;
-constexpr auto lastHighPriorityProperty = CSSPropertyID::CSSPropertyTestHighPriority;
-constexpr auto firstMediumPriorityProperty = CSSPropertyID::CSSPropertyTestMediumPriority;
-constexpr auto lastMediumPriorityProperty = CSSPropertyID::CSSPropertyTestMediumPriority;
-constexpr auto firstLowPriorityProperty = CSSPropertyID::CSSPropertyBackgroundCoordinatedValueListPropertyTestDiscrete;
-constexpr auto lastLowPriorityProperty = CSSPropertyID::CSSPropertyTestSinkPriority;
-constexpr auto firstLogicalGroupPhysicalProperty = CSSPropertyID::CSSPropertyTestLogicalPropertyGroupPhysicalHorizontal;
-constexpr auto lastLogicalGroupPhysicalProperty = CSSPropertyID::CSSPropertyTestLogicalPropertyGroupPhysicalVertical;
-constexpr auto firstLogicalGroupLogicalProperty = CSSPropertyID::CSSPropertyTestLogicalPropertyGroupLogicalBlock;
-constexpr auto lastLogicalGroupLogicalProperty = CSSPropertyID::CSSPropertyTestLogicalPropertyGroupLogicalInline;
+constexpr auto firstTopPriorityProperty = CSSPropertyID::TestTopPriority;
+constexpr auto lastTopPriorityProperty = CSSPropertyID::TestTopPriority;
+constexpr auto firstHighPriorityProperty = CSSPropertyID::TestHighPriority;
+constexpr auto lastHighPriorityProperty = CSSPropertyID::TestHighPriority;
+constexpr auto firstMediumPriorityProperty = CSSPropertyID::TestMediumPriority;
+constexpr auto lastMediumPriorityProperty = CSSPropertyID::TestMediumPriority;
+constexpr auto firstLowPriorityProperty = CSSPropertyID::BackgroundCoordinatedValueListPropertyTestDiscrete;
+constexpr auto lastLowPriorityProperty = CSSPropertyID::TestSinkPriority;
+constexpr auto firstLogicalGroupPhysicalProperty = CSSPropertyID::TestLogicalPropertyGroupPhysicalHorizontal;
+constexpr auto lastLogicalGroupPhysicalProperty = CSSPropertyID::TestLogicalPropertyGroupPhysicalVertical;
+constexpr auto firstLogicalGroupLogicalProperty = CSSPropertyID::TestLogicalPropertyGroupLogicalBlock;
+constexpr auto lastLogicalGroupLogicalProperty = CSSPropertyID::TestLogicalPropertyGroupLogicalInline;
 constexpr auto firstLogicalGroupProperty = firstLogicalGroupPhysicalProperty;
 constexpr auto lastLogicalGroupProperty = lastLogicalGroupLogicalProperty;
-constexpr auto firstShorthandProperty = CSSPropertyID::CSSPropertyAll;
-constexpr auto lastShorthandProperty = CSSPropertyID::CSSPropertyTestShorthandTwo;
-constexpr uint16_t numCSSPropertyLonghands = firstShorthandProperty - firstCSSProperty;
+constexpr auto firstShorthandProperty = CSSPropertyID::All;
+constexpr auto lastShorthandProperty = CSSPropertyID::TestShorthandTwo;
+constexpr uint16_t numCSSPropertyLonghands = std::to_underlying(firstShorthandProperty) - firstCSSProperty;
 
-extern const std::array<CSSPropertyID, 22> computedPropertyIDs;
+extern const std::array<CSSPropertyID, 31> computedPropertyIDs;
 
 template<CSSPropertyID C> struct PropertyNameConstant {
     static constexpr auto value = C;
@@ -173,7 +184,9 @@ struct CSSPropertySettings {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(CSSPropertySettings);
 
     bool cssDescriptorEnabled : 1 { false };
+    bool cssSettingsCoordinatedValueListEnabled : 1 { false };
     bool cssSettingsOneEnabled : 1 { false };
+    bool cssSettingsRenderStyleStorageEnabled : 1 { false };
     bool cssSettingsShorthandEnabled : 1 { false };
 
     CSSPropertySettings() = default;
@@ -206,7 +219,7 @@ template<CSSPropertyID first, CSSPropertyID last> struct CSSPropertiesRange {
     };
     static constexpr Iterator begin() { return { }; }
     static constexpr std::nullptr_t end() { return nullptr; }
-    static constexpr uint16_t size() { return last - first + 1; }
+    static constexpr uint16_t size() { return std::to_underlying(last) - std::to_underlying(first) + 1; }
 };
 using AllCSSPropertiesRange = CSSPropertiesRange<static_cast<CSSPropertyID>(firstCSSProperty), lastShorthandProperty>;
 using AllLonghandCSSPropertiesRange = CSSPropertiesRange<static_cast<CSSPropertyID>(firstCSSProperty), lastLogicalGroupProperty>;
@@ -248,7 +261,11 @@ WTF::TextStream& operator<<(WTF::TextStream&, CSSPropertyID);
 
 namespace WTF {
 
-template<> struct DefaultHash<WebCore::CSSPropertyID> : IntHash<unsigned> { };
+template<> struct DefaultHash<WebCore::CSSPropertyID> {
+    static unsigned hash(WebCore::CSSPropertyID key) { return IntHash<unsigned>::hash(std::to_underlying(key)); }
+    static bool equal(WebCore::CSSPropertyID a, WebCore::CSSPropertyID b) { return a == b; }
+    static constexpr bool safeToCompareToEmptyOrDeleted = true;
+};
 
 template<> struct HashTraits<WebCore::CSSPropertyID> : GenericHashTraits<WebCore::CSSPropertyID> {
     static const bool emptyValueIsZero = true;

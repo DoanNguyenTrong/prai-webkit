@@ -34,8 +34,7 @@
 #include "RenderView.h"
 #include "StyleFontSizeFunctions.h"
 
-namespace WebCore {
-namespace MQ {
+namespace WebCore::MQ {
 
 MediaQueryEvaluator::MediaQueryEvaluator(const AtomString& mediaType, const Document& document)
     : GenericMediaQueryEvaluator()
@@ -81,7 +80,18 @@ bool MediaQueryEvaluator::evaluate(const MediaQuery& query) const
         if (!document->view() || !document->documentElement())
             return EvaluationResult::Unknown;
 
-        FeatureEvaluationContext context { *document, { document->initialStyle(), &document->initialStyle(), &document->initialStyle(), document->renderView(), nullptr, CSS::RangeZoomOptions::Unzoomed }, nullptr };
+        CheckedRef initialStyle = document->initialStyle();
+        FeatureEvaluationContext context {
+            .document = *document,
+            .conversionData = CSSToLengthConversionData {
+                initialStyle,
+                initialStyle.ptr(),
+                initialStyle.ptr(),
+                protect(document->renderView()),
+                nullptr
+            },
+            .renderer = nullptr
+        };
         return evaluateCondition(*query.condition, context);
     }();
 
@@ -138,5 +148,4 @@ bool MediaQueryEvaluator::isPrintMedia() const
     return m_mediaType == printAtom();
 }
 
-}
 }

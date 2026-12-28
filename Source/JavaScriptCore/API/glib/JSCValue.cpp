@@ -28,7 +28,7 @@
 #include "JSCContextPrivate.h"
 #include "JSCInlines.h"
 #include "JSCValuePrivate.h"
-#include "JSRetainPtr.h"
+#include "JSStringRef.h"
 #include "JSTypedArray.h"
 #include "LiteralParser.h"
 #include "MarkedVector.h"
@@ -36,6 +36,7 @@
 #include "TypedArrayType.h"
 #include <array>
 #include <gobject/gvaluecollector.h>
+#include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/GSpanExtras.h>
 #include <wtf/glib/GUniquePtr.h>
@@ -349,7 +350,7 @@ JSCValue* jsc_value_new_string(JSCContext* context, const char* string)
 
     JSValueRef jsStringValue;
     if (string) {
-        JSRetainPtr<JSStringRef> jsString(Adopt, JSStringCreateWithUTF8CString(string));
+        RefPtr jsString = adoptRef(JSStringCreateWithUTF8CString(string));
         jsStringValue = JSValueMakeString(jscContextGetJSContext(context), jsString.get());
     } else
         jsStringValue = JSValueMakeString(jscContextGetJSContext(context), nullptr);
@@ -373,7 +374,7 @@ JSCValue* jsc_value_new_string_from_bytes(JSCContext* context, GBytes* bytes)
         return jsc_value_new_string(context, nullptr);
 
     auto string = String::fromUTF8(span(bytes));
-    JSRetainPtr<JSStringRef> jsString(Adopt, OpaqueJSString::tryCreate(WTF::move(string)).leakRef());
+    RefPtr jsString = OpaqueJSString::tryCreate(string.releaseImpl());
     return jscContextGetOrCreateValue(context, JSValueMakeString(jscContextGetJSContext(context), jsString.get())).leakRef();
 }
 
@@ -408,7 +409,7 @@ char* jsc_value_to_string(JSCValue* value)
 
     JSCValuePrivate* priv = value->priv;
     JSValueRef exception = nullptr;
-    JSRetainPtr<JSStringRef> jsString(Adopt, JSValueToStringCopy(jscContextGetJSContext(priv->context.get()), priv->jsValue, &exception));
+    RefPtr jsString = adoptRef(JSValueToStringCopy(jscContextGetJSContext(priv->context.get()), priv->jsValue, &exception));
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return nullptr;
 
@@ -440,7 +441,7 @@ GBytes* jsc_value_to_string_as_bytes(JSCValue* value)
 
     JSCValuePrivate* priv = value->priv;
     JSValueRef exception = nullptr;
-    JSRetainPtr<JSStringRef> jsString(Adopt, JSValueToStringCopy(jscContextGetJSContext(priv->context.get()), priv->jsValue, &exception));
+    RefPtr jsString = adoptRef(JSValueToStringCopy(jscContextGetJSContext(priv->context.get()), priv->jsValue, &exception));
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return nullptr;
 
@@ -449,7 +450,7 @@ GBytes* jsc_value_to_string_as_bytes(JSCValue* value)
 
     size_t maxSize = JSStringGetMaximumUTF8CStringSize(jsString.get());
     if (maxSize == 1)
-        return g_bytes_new_static("", 0);
+        return gBytesNewStatic(""_span).leakRef();
 
     auto* string = static_cast<char*>(fastMalloc(maxSize));
     auto stringSize = JSStringGetUTF8CString(jsString.get(), string, maxSize);
@@ -459,7 +460,7 @@ GBytes* jsc_value_to_string_as_bytes(JSCValue* value)
     }
 
     // Ignore the null character added by JSStringGetUTF8CString.
-    return g_bytes_new_with_free_func(string, stringSize - 1, fastFree, string);
+    return g_bytes_new_with_free_func(string, stringSize - 1, fastFreeCallback, string);
 }
 
 /**
@@ -501,7 +502,7 @@ JSCValue* jsc_value_new_array(JSCContext* context, GType firstItemType, ...)
         G_VALUE_COLLECT_INIT(&item, itemType, args, G_VALUE_NOCOPY_CONTENTS, &error.outPtr());
         WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
         if (error) {
-            exception = toRef(JSC::createTypeError(globalObject, makeString("failed to collect array item: "_s, unsafeSpan(error.get()))));
+            exception = toRef(JSC::createTypeError(globalObject, makeString("failed to collect array item: "_s, unsafeSpan(error.get())).impl()));
             jscContextHandleExceptionIfNeeded(context, exception);
             jsArray = nullptr;
             break;
@@ -684,7 +685,7 @@ void jsc_value_object_set_property(JSCValue* value, const char* name, JSCValue* 
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return;
 
-    JSRetainPtr<JSStringRef> propertyName(Adopt, JSStringCreateWithUTF8CString(name));
+    RefPtr propertyName = adoptRef(JSStringCreateWithUTF8CString(name));
     JSObjectSetProperty(jsContext, object, propertyName.get(), property->priv->jsValue, kJSPropertyAttributeNone, &exception);
     jscContextHandleExceptionIfNeeded(priv->context.get(), exception);
 }
@@ -710,7 +711,7 @@ JSCValue* jsc_value_object_get_property(JSCValue* value, const char* name)
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return jsc_value_new_undefined(priv->context.get());
 
-    JSRetainPtr<JSStringRef> propertyName(Adopt, JSStringCreateWithUTF8CString(name));
+    RefPtr propertyName = adoptRef(JSStringCreateWithUTF8CString(name));
     JSValueRef result = JSObjectGetProperty(jsContext, object, propertyName.get(), &exception);
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return jsc_value_new_undefined(priv->context.get());
@@ -790,7 +791,7 @@ gboolean jsc_value_object_has_property(JSCValue* value, const char* name)
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return FALSE;
 
-    JSRetainPtr<JSStringRef> propertyName(Adopt, JSStringCreateWithUTF8CString(name));
+    RefPtr propertyName = adoptRef(JSStringCreateWithUTF8CString(name));
     return JSObjectHasProperty(jsContext, object, propertyName.get());
 }
 
@@ -816,7 +817,7 @@ gboolean jsc_value_object_delete_property(JSCValue* value, const char* name)
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return FALSE;
 
-    JSRetainPtr<JSStringRef> propertyName(Adopt, JSStringCreateWithUTF8CString(name));
+    RefPtr propertyName = adoptRef(JSStringCreateWithUTF8CString(name));
     gboolean result = JSObjectDeleteProperty(jsContext, object, propertyName.get(), &exception);
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return FALSE;
@@ -905,7 +906,7 @@ static GRefPtr<JSCValue> jscValueCallFunction(JSCValue* value, JSObjectRef funct
         G_VALUE_COLLECT_INIT(&parameter, parameterType, args, G_VALUE_NOCOPY_CONTENTS, &error.outPtr());
         WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
         if (error) {
-            exception = toRef(JSC::createTypeError(globalObject, makeString("failed to collect function paramater: "_s, unsafeSpan(error.get()))));
+            exception = toRef(JSC::createTypeError(globalObject, makeString("failed to collect function paramater: "_s, unsafeSpan(error.get())).impl()));
             jscContextHandleExceptionIfNeeded(priv->context.get(), exception);
             return adoptGRef(jsc_value_new_undefined(priv->context.get()));
         }
@@ -956,7 +957,7 @@ JSCValue* jsc_value_object_invoke_method(JSCValue* value, const char* name, GTyp
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return jsc_value_new_undefined(priv->context.get());
 
-    JSRetainPtr<JSStringRef> methodName(Adopt, JSStringCreateWithUTF8CString(name));
+    RefPtr methodName = adoptRef(JSStringCreateWithUTF8CString(name));
     JSValueRef functionValue = JSObjectGetProperty(jsContext, object, methodName.get(), &exception);
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return jsc_value_new_undefined(priv->context.get());
@@ -1004,7 +1005,7 @@ JSCValue* jsc_value_object_invoke_methodv(JSCValue* value, const char* name, uns
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return jsc_value_new_undefined(priv->context.get());
 
-    JSRetainPtr<JSStringRef> methodName(Adopt, JSStringCreateWithUTF8CString(name));
+    RefPtr methodName = adoptRef(JSStringCreateWithUTF8CString(name));
     JSValueRef functionValue = JSObjectGetProperty(jsContext, object, methodName.get(), &exception);
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return jsc_value_new_undefined(priv->context.get());
@@ -1068,7 +1069,7 @@ void jsc_value_object_define_property_data(JSCValue* value, const char* property
         return;
     }
 
-    auto name = OpaqueJSString::tryCreate(String::fromUTF8(propertyName));
+    auto name = OpaqueJSString::tryCreate(StringImpl::fromUTF8(propertyName));
     if (!name)
         return;
 
@@ -1101,7 +1102,7 @@ static void jscValueObjectDefinePropertyAccessor(JSCValue* value, const char* pr
         return;
     }
 
-    auto name = OpaqueJSString::tryCreate(String::fromUTF8(propertyName));
+    auto name = OpaqueJSString::tryCreate(StringImpl::fromUTF8(propertyName));
     if (!name)
         return;
 
@@ -2089,12 +2090,12 @@ JSCValue* jsc_value_new_from_json(JSCContext* context, const char* json)
         JSC::LiteralParser<Latin1Character, JSC::JSONReviverMode::Disabled> jsonParser(globalObject, jsonString.span8(), JSC::StrictJSON);
         jsValue = jsonParser.tryLiteralParse();
         if (!jsValue)
-            exception = toRef(JSC::createSyntaxError(globalObject, jsonParser.getErrorMessage()));
+            exception = toRef(JSC::createSyntaxError(globalObject, jsonParser.getErrorMessage().impl()));
     } else {
         JSC::LiteralParser<char16_t, JSC::JSONReviverMode::Disabled> jsonParser(globalObject, jsonString.span16(), JSC::StrictJSON);
         jsValue = jsonParser.tryLiteralParse();
         if (!jsValue)
-            exception = toRef(JSC::createSyntaxError(globalObject, jsonParser.getErrorMessage()));
+            exception = toRef(JSC::createSyntaxError(globalObject, jsonParser.getErrorMessage().impl()));
     }
 
     if (exception) {
@@ -2123,7 +2124,7 @@ char* jsc_value_to_json(JSCValue* value, unsigned indent)
 
     JSCValuePrivate* priv = value->priv;
     JSValueRef exception = nullptr;
-    JSRetainPtr<JSStringRef> jsJSON(Adopt, JSValueCreateJSONString(jscContextGetJSContext(priv->context.get()), priv->jsValue, indent, &exception));
+    RefPtr jsJSON = adoptRef(JSValueCreateJSONString(jscContextGetJSContext(priv->context.get()), priv->jsValue, indent, &exception));
     if (jscContextHandleExceptionIfNeeded(priv->context.get(), exception))
         return nullptr;
 

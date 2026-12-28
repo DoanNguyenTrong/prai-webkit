@@ -70,7 +70,7 @@ void JSCell::analyzeHeap(JSCell*, HeapAnalyzer&)
 {
 }
 
-bool JSCell::getString(JSGlobalObject* globalObject, String& stringValue) const
+bool JSCell::getString(JSGlobalObject* globalObject, RefPtr<StringImpl>& stringValue) const
 {
     if (!isString())
         return false;
@@ -78,9 +78,11 @@ bool JSCell::getString(JSGlobalObject* globalObject, String& stringValue) const
     return true;
 }
 
-String JSCell::getString(JSGlobalObject* globalObject) const
+RefPtr<StringImpl> JSCell::getString(JSGlobalObject* globalObject) const
 {
-    return isString() ? static_cast<const JSString*>(this)->value(globalObject) : String();
+    if (!isString())
+        return nullptr;
+    return RefPtr<StringImpl> { static_cast<const JSString*>(this)->value(globalObject) };
 }
 
 JSObject* JSCell::getObject()
@@ -196,7 +198,7 @@ JSObject* JSCell::toObjectSlow(JSGlobalObject* globalObject) const
     return downcast<Symbol>(this)->toObject(globalObject);
 }
 
-void NODELETE slowValidateCell(JSCell* cell)
+NODELETE void slowValidateCell(JSCell* cell)
 {
     ASSERT_GC_OBJECT_LOOKS_VALID(cell);
 }
@@ -271,7 +273,7 @@ JSString* JSCell::toStringSlowCase(JSGlobalObject* globalObject) const
         // FIXME: we should rather have two cases here: one-character string vs jsNonTrivialString for everything else.
         auto string = bigInt->toString(globalObject, 10);
         RETURN_IF_EXCEPTION(scope, emptyString);
-        JSString* returnString = JSString::create(vm, string.releaseImpl().releaseNonNull());
+        JSString* returnString = JSString::create(vm, string.releaseNonNull());
         RETURN_IF_EXCEPTION(scope, emptyString);
         return returnString;
     }
@@ -317,7 +319,7 @@ NEVER_INLINE NO_RETURN_DUE_TO_CRASH NOT_TAIL_CALLED void reportZappedCellAndCras
     MarkedBlock* foundBlock = nullptr;
     if (foundBlockHandle) {
         foundBlock = &foundBlockHandle->block();
-        subspaceHash = SuperFastHash::computeHash(foundBlockHandle->subspace()->name());
+        subspaceHash = foundBlockHandle->subspace()->nameHash();
         cellSize = foundBlockHandle->cellSize();
 
         variousState |= static_cast<uint64_t>(foundBlockHandle->isFreeListed()) << 0;
@@ -353,7 +355,7 @@ NEVER_INLINE NO_RETURN_DUE_TO_CRASH NOT_TAIL_CALLED void reportZappedCellAndCras
             return IterationStatus::Continue;
         });
         if (foundPreciseAllocation) {
-            subspaceHash = SuperFastHash::computeHash(foundPreciseAllocation->subspace()->name());
+            subspaceHash = foundPreciseAllocation->subspace()->nameHash();
             cellSize = foundPreciseAllocation->cellSize();
 
             variousState |= static_cast<uint64_t>(isFreeListed) << 0;

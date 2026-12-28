@@ -24,19 +24,16 @@
 #include "config.h"
 #include "RenderTextControlSingleLine.h"
 
-#include "CSSFontSelector.h"
+#include "BlockHitTester.h"
 #include "CSSValueKeywords.h"
 #include "ContainerNodeInlines.h"
 #include "Font.h"
 #include "FontCascadeInlines.h"
-#include "FrameSelection.h"
-#include "HTMLNames.h"
 #include "HitTestResult.h"
 #include "InlineIteratorLineBox.h"
 #include "LayoutScope.h"
 #include "LocalFrame.h"
 #include "LocalFrameView.h"
-#include "LocalizedStrings.h"
 #include "PlatformRenderTheme.h"
 #include "RenderBlockFlowInlines.h"
 #include "RenderBoxInlines.h"
@@ -47,7 +44,6 @@
 #include "RenderObjectInlines.h"
 #include "RenderScrollbar.h"
 #include "RenderTheme.h"
-#include "RenderView.h"
 #include "StyleComputedStyle+SettersInlines.h"
 #include "StyleResolver.h"
 #include "TextControlInnerElements.h"
@@ -56,12 +52,10 @@
 
 namespace WebCore {
 
-using namespace HTMLNames;
-
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderTextControlSingleLine);
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderTextControlInnerBlock);
 
-RenderTextControlSingleLine::RenderTextControlSingleLine(Type type, HTMLInputElement& element, Style::ComputedStyle&& style)
+RenderTextControlSingleLine::RenderTextControlSingleLine(Type type, HTMLInputElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderTextControl(type, element, WTF::move(style))
 {
     ASSERT(isRenderTextControlSingleLine());
@@ -69,9 +63,89 @@ RenderTextControlSingleLine::RenderTextControlSingleLine(Type type, HTMLInputEle
 
 RenderTextControlSingleLine::~RenderTextControlSingleLine() = default;
 
-inline HTMLElement* RenderTextControlSingleLine::innerSpinButtonElement() const
+void RenderTextControlSingleLine::setHasAutofillStrongPasswordButton(bool hasAutofillStrongPasswordButton)
 {
-    return protect(inputElement())->innerSpinButtonElement();
+    if (m_hasAutofillStrongPasswordButton == hasAutofillStrongPasswordButton)
+        return;
+    m_hasAutofillStrongPasswordButton = hasAutofillStrongPasswordButton;
+
+    if (parent())
+        setNeedsLayout();
+}
+
+void RenderTextControlSingleLine::setSizeInCharacters(size_t sizeInCharacters, bool sizeIncludesDecoration)
+{
+    if (m_sizeInCharacters == sizeInCharacters && m_sizeIncludesDecoration == sizeIncludesDecoration)
+        return;
+    m_sizeInCharacters = sizeInCharacters;
+    m_sizeIncludesDecoration = sizeIncludesDecoration;
+
+    if (parent())
+        setNeedsLayoutAndInvalidateContentLogicalWidths();
+}
+
+RenderBox* RenderTextControlSingleLine::containerRenderer() const
+{
+    return m_containerRenderer.get();
+}
+
+RenderBox* RenderTextControlSingleLine::innerBlockRenderer() const
+{
+    return m_innerBlockRenderer.get();
+}
+
+RenderBox* RenderTextControlSingleLine::autoFillButtonRenderer() const
+{
+    return m_autoFillButtonRenderer.get();
+}
+
+RenderBox* RenderTextControlSingleLine::spinButtonRenderer() const
+{
+    return m_spinButtonRenderer.get();
+}
+
+void RenderTextControlSingleLine::setContainerRenderer(RenderBox& renderer)
+{
+    m_containerRenderer = renderer;
+}
+
+void RenderTextControlSingleLine::setInnerBlockRenderer(RenderBox& renderer)
+{
+    m_innerBlockRenderer = renderer;
+}
+
+void RenderTextControlSingleLine::setAutoFillButtonRenderer(RenderBox& renderer)
+{
+    m_autoFillButtonRenderer = renderer;
+}
+
+void RenderTextControlSingleLine::setSpinButtonRenderer(RenderBox& renderer)
+{
+    m_spinButtonRenderer = renderer;
+}
+
+LayoutUnit RenderTextControlSingleLine::decorationWidth(LayoutUnit inputWidth) const
+{
+    if (!m_isNumberField)
+        return { };
+
+    CheckedPtr spinRenderer = spinButtonRenderer();
+    if (!spinRenderer)
+        return { };
+
+    auto width = spinRenderer->borderAndPaddingLogicalWidth();
+
+    // The spin button has not been laid out yet, so use the width from its style.
+    // FIXME <https://webkit.org/b/294858>: This is incorrect for anything other than fixed widths.
+    CheckedRef spinStyle = spinRenderer->style();
+    if (auto fixedLogicalWidth = spinStyle->logicalWidth().tryFixed())
+        width += LayoutUnit { fixedLogicalWidth->resolveZoom(spinStyle->usedZoomForLength()) };
+    else if (auto percentageLogicalWidth = spinStyle->logicalWidth().tryPercentage()) {
+        auto percentageLogicalWidthValue = percentageLogicalWidth->value;
+        if (percentageLogicalWidthValue != 100.f)
+            width += LayoutUnit { inputWidth * percentageLogicalWidthValue / (100 - percentageLogicalWidthValue) };
+    }
+    return width;
 }
 
 static void resetOverriddenHeight(RenderBox* box, const RenderObject* ancestor)
@@ -79,10 +153,10 @@ static void resetOverriddenHeight(RenderBox* box, const RenderObject* ancestor)
     ASSERT(box != ancestor);
     if (!box || box->style().logicalHeight().isAuto())
         return; // Null box or its height was not overridden.
-    box->mutableStyle().setLogicalHeight(CSS::Keyword::Auto { });
-    for (RenderObject* renderer = box; renderer != ancestor; renderer = renderer->parent()) {
+    protect(box->mutableStyle())->setLogicalHeight(CSS::Keyword::Auto { });
+    for (CheckedPtr<RenderObject> renderer = box; renderer != ancestor; renderer = renderer->parent()) {
         ASSERT(renderer);
-        renderer->setNeedsLayout(MarkingBehavior::MarkOnlyThis);
+        renderer->setNeedsLayout(MarkingBehavior::OnlyThis);
     }
 }
 
@@ -90,8 +164,11 @@ void RenderTextControlSingleLine::layout()
 {
     StackStats::LayoutCheckPoint layoutCheckPoint;
 
+    if (simplifiedLayout())
+        return;
+
     // FIXME: We should remove the height-related hacks in layout() and
-    // styleDidChange(). We need them because we want to:
+    // StyleChangeInvalidation::updateTextControlInnerElements(). We need them because we want to:
     // - Center the inner elements vertically if the input height is taller than
     //   the intrinsic height of the inner elements.
     // - Shrink the heights of the inner elements if the input height is smaller
@@ -104,9 +181,8 @@ void RenderTextControlSingleLine::layout()
     // because of compability.
 
     CheckedPtr innerTextRenderer = this->innerTextRenderer();
-    RenderBox* innerBlockRenderer = innerBlockElement() ? innerBlockElement()->renderBox() : nullptr;
-    RefPtr container = containerElement();
-    RenderBox* containerRenderer = container ? container->renderBox() : nullptr;
+    CheckedPtr innerBlockRenderer = this->innerBlockRenderer();
+    CheckedPtr containerRenderer = this->containerRenderer();
 
     // To ensure consistency between layouts, we need to reset any conditionally overridden height.
     resetOverriddenHeight(innerTextRenderer.get(), this);
@@ -140,13 +216,13 @@ void RenderTextControlSingleLine::layout()
             return;
 
         if (inputContentBoxLogicalHeight != innerTextLogicalHeight)
-            setNeedsLayout(MarkingBehavior::MarkOnlyThis);
+            setNeedsLayout(MarkingBehavior::OnlyThis);
 
-        innerTextRenderer->mutableStyle().setLogicalHeight(Style::PreferredSize::Fixed { inputContentBoxLogicalHeight });
-        innerTextRenderer->setNeedsLayout(MarkingBehavior::MarkOnlyThis);
+        protect(innerTextRenderer->mutableStyle())->setLogicalHeight(Style::PreferredSize::Fixed { inputContentBoxLogicalHeight });
+        innerTextRenderer->setNeedsLayout(MarkingBehavior::OnlyThis);
         if (innerBlockRenderer) {
-            innerBlockRenderer->mutableStyle().setLogicalHeight(Style::PreferredSize::Fixed { inputContentBoxLogicalHeight });
-            innerBlockRenderer->setNeedsLayout(MarkingBehavior::MarkOnlyThis);
+            protect(innerBlockRenderer->mutableStyle())->setLogicalHeight(Style::PreferredSize::Fixed { inputContentBoxLogicalHeight });
+            innerBlockRenderer->setNeedsLayout(MarkingBehavior::OnlyThis);
         }
         innerTextLogicalHeight = inputContentBoxLogicalHeight;
     };
@@ -159,18 +235,10 @@ void RenderTextControlSingleLine::layout()
         oldContainerLogicalTop = containerRenderer->logicalTop();
         LayoutUnit containerLogicalHeight = containerRenderer->logicalHeight();
 
-        CheckedPtr autoFillStrongPasswordButtonRenderer = [&]() -> RenderBox* {
-            if (!inputElement().hasAutofillStrongPasswordButton())
-                return nullptr;
+        CheckedPtr autoFillStrongPasswordButtonRenderer = m_hasAutofillStrongPasswordButton ? autoFillButtonRenderer() : nullptr;
 
-            RefPtr autoFillButtonElement = protect(inputElement())->autoFillButtonElement();
-            if (!autoFillButtonElement)
-                return nullptr;
-
-            return autoFillButtonElement->renderBox();
-        }();
-
-        auto usedZoomForLength = containerRenderer->style().usedZoomForLength().value;
+        CheckedRef containerStyle = containerRenderer->mutableStyle();
+        auto usedZoomForLength = containerStyle->usedZoomForLength().value;
         if (autoFillStrongPasswordButtonRenderer && innerTextRenderer && innerBlockRenderer) {
             auto newContainerHeight = innerTextLogicalHeight;
 
@@ -178,16 +246,16 @@ void RenderTextControlSingleLine::layout()
             if (autoFillStrongPasswordButtonRenderer->logicalTop() < innerBlockRenderer->logicalBottom())
                 newContainerHeight = std::max<LayoutUnit>(newContainerHeight, autoFillStrongPasswordButtonRenderer->logicalHeight());
 
-            containerRenderer->mutableStyle().setLogicalHeight(Style::PreferredSize::Fixed { newContainerHeight / usedZoomForLength });
-            setNeedsLayout(MarkingBehavior::MarkOnlyThis);
+            containerStyle->setLogicalHeight(Style::PreferredSize::Fixed { newContainerHeight / usedZoomForLength });
+            setNeedsLayout(MarkingBehavior::OnlyThis);
         } else if (containerLogicalHeight > logicalHeightLimit) {
-            containerRenderer->mutableStyle().setLogicalHeight(Style::PreferredSize::Fixed { logicalHeightLimit / usedZoomForLength });
-            setNeedsLayout(MarkingBehavior::MarkOnlyThis);
+            containerStyle->setLogicalHeight(Style::PreferredSize::Fixed { logicalHeightLimit / usedZoomForLength });
+            setNeedsLayout(MarkingBehavior::OnlyThis);
         } else if (containerRenderer->logicalHeight() < contentBoxLogicalHeight()) {
-            containerRenderer->mutableStyle().setLogicalHeight(Style::PreferredSize::Fixed { contentBoxLogicalHeight() / usedZoomForLength });
-            setNeedsLayout(MarkingBehavior::MarkOnlyThis);
+            containerStyle->setLogicalHeight(Style::PreferredSize::Fixed { contentBoxLogicalHeight() / usedZoomForLength });
+            setNeedsLayout(MarkingBehavior::OnlyThis);
         } else
-            containerRenderer->mutableStyle().setLogicalHeight(Style::PreferredSize::Fixed { containerLogicalHeight / usedZoomForLength });
+            containerStyle->setLogicalHeight(Style::PreferredSize::Fixed { containerLogicalHeight / usedZoomForLength });
     }
 
     // If we need another layout pass, we have changed one of children's height so we need to relayout them.
@@ -198,15 +266,19 @@ void RenderTextControlSingleLine::layout()
 
     // Fix up the y-position of the container as it may have been flexed when the strong password or strong
     // confirmation password button wraps to the next line.
-    if (inputElement().hasAutofillStrongPasswordButton() && containerRenderer)
+    if (m_hasAutofillStrongPasswordButton && containerRenderer)
         containerRenderer->setLogicalTop(oldContainerLogicalTop);
 
     // Center the child block in the block progression direction (vertical centering for horizontal text fields).
     auto centerRendererIfNeeded = [&](RenderBox& renderer) {
         auto height = [&] {
             if (auto* blockFlow = dynamicDowncast<RenderBlockFlow>(renderer)) {
-                if (auto lineBox = InlineIterator::firstLineBoxFor(*blockFlow))
+                if (auto lineBox = InlineIterator::firstLineBoxFor(*blockFlow)) {
+                    // With text-box-trim, it's the trimmed line box that gets centered, not the content sticking out of it.
+                    if (style().textBoxTrim() != TextBoxTrim::None)
+                        return LayoutUnit { lineBox->logicalHeight() };
                     return LayoutUnit { std::max(lineBox->logicalHeight(), lineBox->contentLogicalHeight()) };
+                }
             }
             return renderer.logicalHeight();
         }();
@@ -215,39 +287,38 @@ void RenderTextControlSingleLine::layout()
             return;
         renderer.setLogicalTop(renderer.logicalTop() + (contentBoxHeight / 2 - height / 2));
     };
-    if (!container && innerTextRenderer)
-        centerRendererIfNeeded(*innerTextRenderer);
-    else if (container && containerRenderer)
+    if (containerRenderer)
         centerRendererIfNeeded(*containerRenderer);
+    else if (innerTextRenderer)
+        centerRendererIfNeeded(*innerTextRenderer);
 
     bool innerTextSizeChanged = innerTextRenderer && innerTextRenderer->borderBoxSize() != oldInnerTextSize;
 
-    RefPtr placeholderElement = protect(inputElement())->placeholderElement();
-    if (RenderBox* placeholderBox = placeholderElement ? placeholderElement->renderBox() : 0) {
+    if (CheckedPtr placeholderBox = placeholderRenderer()) {
         auto innerTextWidth = LayoutUnit { };
         auto usedZoomForLength = placeholderBox->style().usedZoomForLength().value;
         if (innerTextRenderer)
             innerTextWidth = innerTextRenderer->logicalWidth();
-        placeholderBox->mutableStyle().setWidth(Style::PreferredSize::Fixed { (innerTextWidth - placeholderBox->horizontalBorderAndPaddingExtent()) / usedZoomForLength });
+        protect(placeholderBox->mutableStyle())->setWidth(Style::PreferredSize::Fixed { (innerTextWidth - placeholderBox->horizontalBorderAndPaddingExtent()) / usedZoomForLength });
         bool neededLayout = placeholderBox->needsLayout();
-        bool placeholderBoxHadLayout = placeholderBox->everHadLayout();
+        bool placeholderBoxEverHadLayout = placeholderBox->everHadLayout();
         if (innerTextSizeChanged) {
             // The caps lock indicator was hidden. Layout the placeholder. Its layout does not affect its parent.
-            placeholderBox->setChildNeedsLayout(MarkingBehavior::MarkOnlyThis);
+            placeholderBox->setChildNeedsLayout(MarkingBehavior::OnlyThis);
         }
         placeholderBox->layoutIfNeeded();
         auto placeholderTopLeft = containerRenderer ? containerRenderer->location() : LayoutPoint { };
-        auto* innerBlockRenderer = innerBlockElement() ? innerBlockElement()->renderBox() : nullptr;
         if (innerBlockRenderer)
             placeholderTopLeft += toLayoutSize(innerBlockRenderer->location());
         if (innerTextRenderer)
             placeholderTopLeft += toLayoutSize(innerTextRenderer->location());
+        auto oldPlaceholderLocation = placeholderBox->location();
         placeholderBox->setLogicalLeft(placeholderTopLeft.x());
         // Here the container box indicates the renderer that the placeholder content is aligned with (no parent and/or containing block relationship).
-        auto* containerBox = innerTextRenderer ? innerTextRenderer.get() : innerBlockRenderer ? innerBlockRenderer : containerRenderer;
+        CheckedPtr<RenderBox> containerBox = innerTextRenderer ? innerTextRenderer.get() : innerBlockRenderer ? innerBlockRenderer.get() : containerRenderer.get();
         if (containerBox) {
             auto placeholderHeight = [&] {
-                if (auto* blockFlow = dynamicDowncast<RenderBlockFlow>(*placeholderBox)) {
+                if (CheckedPtr blockFlow = dynamicDowncast<RenderBlockFlow>(*placeholderBox)) {
                     if (auto placeholderLineBox = InlineIterator::firstLineBoxFor(*blockFlow))
                         return LayoutUnit { std::max(placeholderLineBox->logicalHeight(), placeholderLineBox->contentLogicalHeight()) };
                 }
@@ -257,95 +328,31 @@ void RenderTextControlSingleLine::layout()
             auto logicalTop = placeholderTopLeft.y() + (containerBox->logicalHeight() / 2 - placeholderHeight() / 2);
             placeholderBox->setLogicalTop(logicalTop);
         }
-        if (!placeholderBoxHadLayout && placeholderBox->checkForRepaintDuringLayout()) {
-            // This assumes a shadow tree without floats. If floats are added, the
-            // logic should be shared with RenderBlock::layoutBlockChild.
+        if (!placeholderBoxEverHadLayout && placeholderBox->checkForRepaintDuringLayout()) {
+            // This assumes a shadow tree without floats. If floats are added, the logic should be shared with RenderBlock::layoutBlockChild.
             placeholderBox->repaint();
         }
         // The placeholder gets layout last, after the parent text control and its other children,
         // so in order to get the correct overflow from the placeholder we need to recompute it now.
         if (neededLayout) {
-            computeInFlowOverflow(flippedContentBoxRect());
+            computeInFlowOverflow(blockStartRelativeContentBoxRect());
             addOverflowFromOutOfFlowBoxes();
-        }
+        } else if (auto* placeholderLayer = placeholderBox->layer(); placeholderLayer && placeholderBox->location() != oldPlaceholderLocation)
+            placeholderLayer->setNeedsPositionUpdate();
     }
-
-#if PLATFORM(IOS_FAMILY)
-    // FIXME: We should not be adjusting styles during layout. <rdar://problem/7675493>
-    if (inputElement().isSearchField())
-        RenderThemeIOS::adjustRoundBorderRadius(mutableStyle(), *this);
-#endif
-    if (innerTextSizeChanged && frame().selection().isFocusedAndActive() && document().focusedElement() == &inputElement()) {
-        // The caps lock indicator was hidden or shown. If it is now visible then it may be occluding
-        // the current selection (say, the caret was after the last character in the text field).
-        // Schedule an update and reveal of the current selection.
-        frame().selection().setNeedsSelectionUpdate(FrameSelection::RevealSelectionAfterUpdate::Forced);
-    }
-}
-
-bool RenderTextControlSingleLine::nodeAtPoint(const HitTestRequest& request, HitTestResult& result, const HitTestLocation& locationInContainer, const LayoutPoint& accumulatedOffset, HitTestAction hitTestAction)
-{
-    if (!RenderTextControl::nodeAtPoint(request, result, locationInContainer, accumulatedOffset, hitTestAction))
-        return false;
-
-    // Say that we hit the inner text element if
-    //  - we hit a node inside the inner text element,
-    //  - we hit the <input> element (e.g. we're over the border or padding), or
-    //  - we hit regions not in any decoration buttons.
-    RefPtr container = containerElement();
-    if (result.innerNode()->isDescendantOf(innerTextElement().get()) || result.innerNode() == &inputElement() || (container && container == result.innerNode())) {
-        LayoutPoint pointInParent = locationInContainer.point();
-        if (container && innerBlockElement()) {
-            if (innerBlockElement()->renderBox())
-                pointInParent -= toLayoutSize(innerBlockElement()->renderBox()->location());
-            if (container->renderBox())
-                pointInParent -= toLayoutSize(container->renderBox()->location());
-        }
-        hitInnerTextElement(result, pointInParent, accumulatedOffset);
-    }
-    return true;
-}
-
-void RenderTextControlSingleLine::styleDidChange(Style::Difference diff, const Style::ComputedStyle* oldStyle)
-{
-    RenderTextControl::styleDidChange(diff, oldStyle);
-
-    // We may have set the width and the height in the old style in layout().
-    // Reset them now to avoid getting a spurious layout hint.
-    RefPtr innerBlock = innerBlockElement();
-    if (auto* innerBlockRenderer = innerBlock ? innerBlock->renderer() : nullptr) {
-        innerBlockRenderer->mutableStyle().setHeight(CSS::Keyword::Auto { });
-        innerBlockRenderer->mutableStyle().setWidth(CSS::Keyword::Auto { });
-    }
-    RefPtr container = containerElement();
-    if (auto* containerRenderer = container ? container->renderer() : nullptr) {
-        containerRenderer->mutableStyle().setHeight(CSS::Keyword::Auto { });
-        containerRenderer->mutableStyle().setWidth(CSS::Keyword::Auto { });
-    }
-    if (diff == Style::DifferenceResult::Layout) {
-        if (CheckedPtr innerTextRenderer = this->innerTextRenderer())
-            innerTextRenderer->setNeedsLayout(MarkingBehavior::MarkContainingBlockChain);
-        if (RefPtr placeholder = protect(inputElement())->placeholderElement()) {
-            if (placeholder->renderer())
-                placeholder->renderer()->setNeedsLayout(MarkingBehavior::MarkContainingBlockChain);
-        }
-    }
-    setHasNonVisibleOverflow(false);
 }
 
 bool RenderTextControlSingleLine::hasControlClip() const
 {
     auto shouldClipInnerContent = [&] {
         // Apply control clip for text fields with decorations.
-        RenderBox* innerRenderBox = nullptr;
-        if (auto* containerElement = protect(inputElement())->containerElement())
-            innerRenderBox = containerElement->renderBox();
+        CheckedPtr<RenderBox> innerRenderBox = containerRenderer();
 
-        if (!innerRenderBox && protect(inputElement())->placeholderElement())
-            innerRenderBox = protect(inputElement())->placeholderElement()->renderBox();
+        if (!innerRenderBox)
+            innerRenderBox = placeholderRenderer();
 
-        if (!innerRenderBox && protect(inputElement())->innerTextElement())
-            innerRenderBox = protect(inputElement())->innerTextElement()->renderBox();
+        if (!innerRenderBox)
+            innerRenderBox = innerTextRenderer();
 
         return !!innerRenderBox;
     };
@@ -356,8 +363,8 @@ LayoutRect RenderTextControlSingleLine::controlClipRect(const LayoutPoint& addit
 {
     ASSERT(hasControlClip());
     auto clipRect = paddingBoxRect();
-    if (auto* containerElementRenderer = containerElement() ? containerElement()->renderBox() : nullptr)
-        clipRect = unionRect(clipRect, containerElementRenderer->borderBoxRectInContainer());
+    if (CheckedPtr containerRenderer = this->containerRenderer())
+        clipRect = unionRect(clipRect, containerRenderer->borderBoxRectInContainer());
     clipRect.moveBy(additionalOffset);
     return clipRect;
 }
@@ -376,7 +383,7 @@ float RenderTextControlSingleLine::getAverageCharWidth()
     // of MS Shell Dlg, the default font for textareas in Firefox, Safari Win and
     // IE for some encodings (in IE, the default font is encoding specific).
     // 901 is the avgCharWidth value in the OS/2 table for MS Shell Dlg.
-    if (style().fontCascade().firstFamily().name == "Lucida Grande"_s)
+    if (style().fontDescription().firstFamily().name == "Lucida Grande"_s)
         return scaleEmToUnits(901);
 #endif
 
@@ -385,33 +392,31 @@ float RenderTextControlSingleLine::getAverageCharWidth()
 
 LayoutUnit RenderTextControlSingleLine::preferredContentLogicalWidth(float charWidth) const
 {
-    int factor = 0;
-    bool includesDecoration = protect(inputElement())->sizeShouldIncludeDecoration(factor);
-    if (factor <= 0)
-        factor = 20;
+    size_t factor = m_sizeInCharacters ? m_sizeInCharacters : 20;
 
     LayoutUnit result = LayoutUnit::fromFloatCeil(charWidth * factor);
 
     float maxCharWidth = 0.f;
 
 #if !PLATFORM(IOS_FAMILY)
-    const auto& family = style().fontCascade().firstFamily().name;
+    auto& fontCascade = style().fontCascade();
+    const auto& family = fontCascade.fontDescription().firstFamily().name;
     // Since Lucida Grande is the default font, we want this to match the width
     // of MS Shell Dlg, the default font for textareas in Firefox, Safari Win and
     // IE for some encodings (in IE, the default font is encoding specific).
     // 4027 is the (xMax - xMin) value in the "head" font table for MS Shell Dlg.
     if (family == "Lucida Grande"_s)
         maxCharWidth = scaleEmToUnits(4027);
-    else if (style().fontCascade().hasValidAverageCharWidth())
-        maxCharWidth = roundf(style().fontCascade().primaryFont().maxCharWidth());
+    else if (fontCascade.hasValidAverageCharWidth())
+        maxCharWidth = roundf(fontCascade.primaryFont().maxCharWidth());
 #endif
 
     // For text inputs, IE adds some extra width.
     if (maxCharWidth > 0.f)
         result += maxCharWidth - charWidth;
 
-    if (includesDecoration)
-        result += protect(inputElement())->decorationWidth(result);
+    if (m_sizeIncludesDecoration)
+        result += decorationWidth(result);
 
     if (CheckedPtr innerTextRenderer = this->innerTextRenderer())
         result += innerTextRenderer->endPaddingWidthForCaret();
@@ -469,14 +474,14 @@ int RenderTextControlSingleLine::scrollTop() const
 
 void RenderTextControlSingleLine::setScrollLeft(int newLeft, const ScrollPositionChangeOptions&)
 {
-    if (innerTextElement())
-        innerTextElement()->setScrollLeft(newLeft);
+    if (CheckedPtr innerTextRenderer = this->innerTextRenderer())
+        protect(innerTextRenderer->element())->setScrollLeft(newLeft);
 }
 
 void RenderTextControlSingleLine::setScrollTop(int newTop, const ScrollPositionChangeOptions&)
 {
-    if (innerTextElement())
-        innerTextElement()->setScrollTop(newTop);
+    if (CheckedPtr innerTextRenderer = this->innerTextRenderer())
+        protect(innerTextRenderer->element())->setScrollTop(newTop);
 }
 
 void RenderTextControlSingleLine::setScrollPosition(const ScrollPosition& position, const ScrollPositionChangeOptions& options)
@@ -513,12 +518,7 @@ HTMLInputElement& RenderTextControlSingleLine::inputElement() const
     return downcast<HTMLInputElement>(RenderTextControl::textFormControlElement());
 }
 
-RenderTextControlInnerBlock* RenderTextControlSingleLine::innerTextRenderer() const
-{
-    return innerTextElement() ? innerTextElement()->renderer() : nullptr;
-}
-
-RenderTextControlInnerBlock::RenderTextControlInnerBlock(Element& element, Style::ComputedStyle&& style)
+RenderTextControlInnerBlock::RenderTextControlInnerBlock(Element& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderBlockFlow(Type::TextControlInnerBlock, element, WTF::move(style))
 {
     ASSERT(isRenderTextControlInnerBlock());
@@ -526,11 +526,10 @@ RenderTextControlInnerBlock::RenderTextControlInnerBlock(Element& element, Style
 
 RenderTextControlInnerBlock::~RenderTextControlInnerBlock() = default;
 
-bool RenderTextControlInnerBlock::canBeProgramaticallyScrolled() const
+void RenderTextControlInnerBlock::setScreenCaptureProtection(bool requiresLayer, bool shouldHide)
 {
-    if (auto* shadowHost = dynamicDowncast<HTMLInputElement>(element()->shadowHost()))
-        return !shadowHost->hasAutofillStrongPasswordButton();
-    return true;
+    m_requiresLayerForScreenCaptureProtection = requiresLayer;
+    m_shouldHideFromScreenCapture = shouldHide;
 }
 
 }

@@ -106,7 +106,6 @@ private:
         void initializeElements(AppendPipeline*, GstBin*);
         bool isLinked() const { return gst_pad_is_linked(entryPad.get()); }
     };
-    enum class CreateTrackResult { TrackCreated, TrackIgnored, AppendParsingFailed };
 
     void resetElementsForChangeType();
     void setupDemuxing();
@@ -132,9 +131,10 @@ private:
     GstElement* appsrc() { return m_appsrc.get(); }
 
     static AtomString generateTrackId(StreamType, int padIndex);
+    enum class CreateTrackResult { TrackCreated, TrackIgnored, AppendParsingFailed };
     std::pair<CreateTrackResult, AppendPipeline::Track*> tryCreateTrackFromPad(GstPad* demuxerSrcPad, MediaPlayerPrivateGStreamerMSE*);
 
-    bool recycleTrackForPad(GstPad*);
+    void recycleTrackForPad(GstPad*);
     void linkPadWithTrack(GstPad* demuxerSrcPad, Track&);
 
     void consumeAppsinksAvailableSamples();
@@ -164,6 +164,9 @@ private:
     // To simplify the code, mtypefind and m_demux can be a GstIdentity when not needed.
     GRefPtr<GstElement> m_typefind;
     GRefPtr<GstElement> m_demux;
+
+    // Used to match samples to appends, for aiding in debugging.
+    unsigned m_appendCount { 0 };
 
     Vector<std::unique_ptr<Track>> m_tracks;
 

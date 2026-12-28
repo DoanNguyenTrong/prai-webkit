@@ -3,7 +3,10 @@
 # Always pass --sdk to xcrun explicitly -- otherwise, toolchain and SDK
 # are not guaranteed to match.
 
-# Sets CMAKE_OSX_SYSROOT and _sdk_version in the caller's scope.
+# Sets CMAKE_OSX_SYSROOT, WEBKIT_SDK_NAME, WEBKIT_SDK_VERSION,
+# WEBKIT_SDK_SYSTEM_PREFIX (the system prefix of the WEBKIT_SDK_VARIANT, if any),
+# and WEBKIT_TOOLCHAIN_NAME (the toolchain an OS-train SDK was built with, or
+# XcodeDefault) in the caller's scope.
 function(WEBKIT_RESOLVE_SDK)
     foreach (_sdk IN LISTS ARGN)
         execute_process(COMMAND xcrun --sdk ${_sdk} --show-sdk-path
@@ -14,11 +17,34 @@ function(WEBKIT_RESOLVE_SDK)
         if (_sdk_result EQUAL 0 AND _sdk_path)
             file(READ "${_sdk_path}/SDKSettings.json" _sdk_settings)
             string(JSON _sdk_version GET ${_sdk_settings} Version)
-            set(_sdk_version "${_sdk_version}" PARENT_SCOPE)
             string(JSON _sdk_canonical_name GET ${_sdk_settings} CanonicalName)
             string(JSON _platform_name GET ${_sdk_settings} DefaultProperties PLATFORM_NAME)
+            string(JSON _toolchain ERROR_VARIABLE _toolchain_error
+                GET ${_sdk_settings} Toolchains 0)
+            if (_toolchain_error)
+                set(_toolchain XcodeDefault)
+            endif ()
+
+            set(_system_prefix "")
+            if (WEBKIT_SDK_VARIANT)
+                string(JSON _variant_settings ERROR_VARIABLE _variant_error
+                    GET ${_sdk_settings} SupportedTargets ${WEBKIT_SDK_VARIANT})
+                if (_variant_error)
+                    message(FATAL_ERROR "The ${_platform_name} SDK at ${_sdk_path} has no "
+                        "'${WEBKIT_SDK_VARIANT}' variant (WEBKIT_SDK_VARIANT).")
+                endif ()
+                string(JSON _system_prefix ERROR_VARIABLE _variant_error
+                    GET ${_variant_settings} SystemPrefix)
+                if (_variant_error)
+                    set(_system_prefix "")
+                endif ()
+            endif ()
 
             message(STATUS "Xcode SDK: ${_sdk_canonical_name} at ${_sdk_path}")
+            set(WEBKIT_SDK_VERSION "${_sdk_version}" PARENT_SCOPE)
+            set(WEBKIT_SDK_NAME "${_platform_name}" PARENT_SCOPE)
+            set(WEBKIT_SDK_SYSTEM_PREFIX "${_system_prefix}" PARENT_SCOPE)
+            set(WEBKIT_TOOLCHAIN_NAME "${_toolchain}" PARENT_SCOPE)
             set(CMAKE_OSX_SYSROOT "${_sdk_path}" CACHE PATH "" FORCE)
             if (_sdk_path MATCHES "\\.[Ii]nternal.sdk$")
                 set(USE_APPLE_INTERNAL_SDK ON CACHE BOOL "" FORCE)
@@ -41,10 +67,10 @@ function(WEBKIT_RESOLVE_SDK)
                 endforeach ()
 
                 # FIXME: This is different from what we do in the xcodebuild. For devices,
-                # we default to building for all architectures supported by the device 
+                # we default to building for all architectures supported by the device
                 # (for iOS devices, just arm64e). For simulators, we query the system for
                 # created simulator targets and match their architecture (usually arm64).
-                if (PORT STREQUAL "Mac" OR PORT STREQUAL "JSCOnly")
+                if (_platform_name STREQUAL "macosx")
                     # When building for the host machine CMAKE_HOST_SYSTEM_PROCESSOR 
                     # isn't populated until `project()` is called, so consult `uname -m`.
                     # Only set _arch if SDK supports arm64e otherwise let `project()`
@@ -70,7 +96,7 @@ function(WEBKIT_RESOLVE_SDK)
                 endif ()
             endif ()
 
-            return()
+            return ()
         endif ()
     endforeach ()
     message(FATAL_ERROR "xcrun could not locate any SDK in: ${ARGN}")
@@ -90,8 +116,8 @@ function(WEBKIT_XCRUN OUTPUT_VAR)
 endfunction()
 
 function(WEBKIT_RESOLVE_TOOL OUTPUT_VAR _tool)
-    if (DEFINED ${OUTPUT_VAR})
-        return()
+    if (DEFINED ${OUTPUT_VAR} AND EXISTS "${${OUTPUT_VAR}}")
+        return ()
     endif ()
     WEBKIT_XCRUN(_path -f ${_tool})
     if (NOT EXISTS "${_path}")
@@ -102,74 +128,203 @@ function(WEBKIT_RESOLVE_TOOL OUTPUT_VAR _tool)
     endif ()
 endfunction()
 
-# Run Source/${PROJECT}/Scripts/process-entitlements.sh against an executable
-# target to produce its ${target}.xcent, and publish that path as
-# ${target}_CODE_SIGN_ENTITLEMENTS so the centralized signer (_WEBKIT_ADD_CODE_SIGN,
-# invoked from WEBKIT_EXECUTABLE) signs the binary with it.
-#
-# The .xcent generation is a POST_BUILD registered here; because this is called
-# before the target's WEBKIT_EXECUTABLE finalization, that generation runs before
-# the centralized sign. Callers must therefore invoke this before WEBKIT_EXECUTABLE.
-#
-# Usage:
-#   WEBKIT_PROCESS_ENTITLEMENTS(target PROJECT name [PRODUCT_NAME name])
-#
-# PROJECT names the directory under Source/ containing Scripts/process-entitlements.sh
-# (e.g. JavaScriptCore, WebKit). PRODUCT_NAME defaults to the CMake target name;
-# set it explicitly when the script's dispatcher keys off a different name.
-# FIXME: This isn't related to SDK selection, move it.
-function(WEBKIT_PROCESS_ENTITLEMENTS _target)
-    cmake_parse_arguments(_arg "" "PROJECT;PRODUCT_NAME" "" ${ARGN})
-    if (NOT _arg_PROJECT)
-        message(FATAL_ERROR "WEBKIT_PROCESS_ENTITLEMENTS(${_target}): PROJECT is required")
-    endif ()
-    if (NOT _arg_PRODUCT_NAME)
-        set(_arg_PRODUCT_NAME ${_target})
-    endif ()
-    set(_xcent ${CMAKE_CURRENT_BINARY_DIR}/${_target}.xcent)
-    add_custom_command(TARGET ${_target} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E env
-            WK_PROCESSED_XCENT_FILE=${_xcent}
-            WK_PLATFORM_NAME=${WEBKIT_SDK_NAME}
-            PRODUCT_NAME=${_arg_PRODUCT_NAME}
-            ${CMAKE_SOURCE_DIR}/Source/${_arg_PROJECT}/Scripts/process-entitlements.sh
-        VERBATIM
-    )
-    set(${_target}_CODE_SIGN_ENTITLEMENTS ${_xcent} PARENT_SCOPE)
-endfunction()
-
-
 # ----------------------------------------------------------------------------
 # Initialization logic. Sets CMAKE_OSX_SYSROOT if needed, and pins compiler
 # tools from the SDK.
 # ----------------------------------------------------------------------------
 
+set(WEBKIT_SDK_VARIANT "" CACHE STRING "SDK variant to build for, as Xcode's SDK_VARIANT names it (iosmac for Mac Catalyst)")
+
 if (CMAKE_OSX_SYSROOT)
     WEBKIT_RESOLVE_SDK(${CMAKE_OSX_SYSROOT})
-elseif (PORT STREQUAL "Mac" OR PORT STREQUAL "JSCOnly" OR NOT PORT)
+elseif (PORT STREQUAL "Mac" OR PORT STREQUAL "Cocoa" OR PORT STREQUAL "JSCOnly" OR NOT PORT)
     WEBKIT_RESOLVE_SDK(macosx.internal macosx)
 elseif (PORT STREQUAL "IOS" AND CMAKE_IOS_SIMULATOR)
     WEBKIT_RESOLVE_SDK(iphonesimulator.internal iphonesimulator)
-elseif (PORT STREQUAL "IOS" AND NOT CMAKE_IOS_SIMULATOR)
+elseif (PORT STREQUAL "IOS")
     WEBKIT_RESOLVE_SDK(iphoneos.internal iphoneos)
 else ()
     message(FATAL_ERROR "Building for an Apple platform without an SDK "
         "directory (CMAKE_OSX_SYSROOT) or supported PORT variable.")
 endif ()
 
-# Cross-compile setup for iOS. CMake doesn't infer CMAKE_SYSTEM_PROCESSOR once
-# CMAKE_SYSTEM_NAME is set, so it has to be supplied explicitly. Both must be
-# in place before project() runs.
-if (PORT STREQUAL "IOS")
-    set(CMAKE_SYSTEM_NAME iOS)
-    if (NOT CMAKE_OSX_DEPLOYMENT_TARGET)
-        string(REGEX MATCH "^[0-9]+\\.[0-9]+" _ios_deployment_target "${_sdk_version}")
-        set(CMAKE_OSX_DEPLOYMENT_TARGET "${_ios_deployment_target}" CACHE STRING "Minimum iOS version" FORCE)
+# One entry per SDK the Cocoa port builds for, matching SUPPORTED_PLATFORMS in the
+# Xcode configurations. The fields, in order: the platform name Info.plists carry,
+# the CMAKE_SYSTEM_NAME to cross-compile with, the OS as a target triple spells it,
+# the OS as a Swift module triple spells it, and the clang deployment-target flag
+# wtf/Platform.h is evaluated against. macOS is the one platform whose two triple
+# spellings differ, and visionOS the one with no -m<os>-version-min flag.
+set(_wk_sdk_macosx           "MacOSX"           "Darwin"   "macosx"  "macos"   "-mmacosx-version-min=@VERSION@")
+set(_wk_sdk_iphoneos         "iPhoneOS"         "iOS"      "ios"     "ios"     "-miphoneos-version-min=@VERSION@")
+set(_wk_sdk_iphonesimulator  "iPhoneSimulator"  "iOS"      "ios"     "ios"     "-mios-simulator-version-min=@VERSION@")
+set(_wk_sdk_appletvos        "AppleTVOS"        "tvOS"     "tvos"    "tvos"    "-mtvos-version-min=@VERSION@")
+set(_wk_sdk_appletvsimulator "AppleTVSimulator" "tvOS"     "tvos"    "tvos"    "-mtvos-simulator-version-min=@VERSION@")
+set(_wk_sdk_watchos          "WatchOS"          "watchOS"  "watchos" "watchos" "-mwatchos-version-min=@VERSION@")
+set(_wk_sdk_watchsimulator   "WatchSimulator"   "watchOS"  "watchos" "watchos" "-mwatchos-simulator-version-min=@VERSION@")
+set(_wk_sdk_xros             "XROS"             "visionOS" "xros"    "xros"    "-mtargetos=xros@VERSION@")
+set(_wk_sdk_xrsimulator      "XRSimulator"      "visionOS" "xros"    "xros"    "-mtargetos=xros@VERSION@-simulator")
+set(_wk_sdk_macosx_iosmac    "MacOSX"           "Darwin"   "ios"     "ios"     "-mtargetos=ios@VERSION@-macabi")
+
+set(_wk_variant_key "")
+if (WEBKIT_SDK_VARIANT)
+    set(_wk_variant_key _${WEBKIT_SDK_VARIANT})
+endif ()
+
+# Platform detection, derived once from the resolved SDK's PLATFORM_NAME. All
+# downstream CMake branches on these booleans instead of on PORT or an ad-hoc
+# CMAKE_IOS_SIMULATOR flag, so the platform is chosen purely by the selected SDK.
+if (NOT DEFINED _wk_sdk_${WEBKIT_SDK_NAME}${_wk_variant_key})
+    message(FATAL_ERROR "Unsupported Apple SDK '${WEBKIT_SDK_NAME}${_wk_variant_key}'. Add a row for it to "
+        "the SDK table in WebKitXcodeSDK.cmake so the platform name, the system name, the "
+        "triple spellings, and the deployment-target flag that wtf/Platform.h is evaluated "
+        "against are all derived for it.")
+endif ()
+
+set(_wk_sdk_entry ${_wk_sdk_${WEBKIT_SDK_NAME}${_wk_variant_key}})
+list(GET _wk_sdk_entry 0 WEBKIT_PLATFORM_NAME)
+list(GET _wk_sdk_entry 1 WEBKIT_SDK_SYSTEM_NAME)
+list(GET _wk_sdk_entry 2 WEBKIT_SDK_TARGET_OS)
+list(GET _wk_sdk_entry 3 WEBKIT_SDK_MODULE_OS)
+list(GET _wk_sdk_entry 4 _wk_sdk_min_version_flag)
+unset(_wk_sdk_entry)
+
+# Cocoa is macOS plus the iOS family, the same split wtf/PlatformLegacy.h makes
+# between PLATFORM(MAC) and PLATFORM(IOS_FAMILY), so every SDK above that isn't
+# macOS belongs to the family. Mac Catalyst builds with the macOS SDK, so it is
+# WEBKIT_SDK_IS_MACOS, and is in the family too; it is neither PLATFORM(MAC)
+# (WEBKIT_PLATFORM_MAC, AppKit) nor PLATFORM(IOS), which wtf/PlatformLegacy.h
+# limits to iPhone and iPad.
+# FIXME: Provide a WEBKIT_PLATFORM_* variable for each of wtf/Platform.h's
+# PLATFORM() names, as WEBKIT_PLATFORM_MAC does for PLATFORM(MAC).
+set(WEBKIT_SDK_IS_MACOS OFF)
+set(WEBKIT_PLATFORM_MAC OFF)
+set(WEBKIT_SDK_IS_MACCATALYST OFF)
+set(WEBKIT_SDK_IS_IOS_FAMILY OFF)
+set(WEBKIT_SDK_IS_IOS OFF)
+set(WEBKIT_SDK_IS_TVOS OFF)
+set(WEBKIT_SDK_IS_WATCHOS OFF)
+set(WEBKIT_SDK_IS_XROS OFF)
+set(WEBKIT_SDK_IS_SIMULATOR OFF)
+if (WEBKIT_SDK_NAME STREQUAL "macosx" AND WEBKIT_SDK_VARIANT STREQUAL "iosmac")
+    set(WEBKIT_SDK_IS_MACOS ON)
+    set(WEBKIT_SDK_IS_MACCATALYST ON)
+    set(WEBKIT_SDK_IS_IOS_FAMILY ON)
+elseif (WEBKIT_SDK_NAME STREQUAL "macosx")
+    set(WEBKIT_SDK_IS_MACOS ON)
+    set(WEBKIT_PLATFORM_MAC ON)
+else ()
+    set(WEBKIT_SDK_IS_IOS_FAMILY ON)
+endif ()
+if (WEBKIT_SDK_TARGET_OS STREQUAL "ios" AND NOT WEBKIT_SDK_IS_MACCATALYST)
+    set(WEBKIT_SDK_IS_IOS ON)
+elseif (WEBKIT_SDK_TARGET_OS STREQUAL "tvos")
+    set(WEBKIT_SDK_IS_TVOS ON)
+elseif (WEBKIT_SDK_TARGET_OS STREQUAL "watchos")
+    set(WEBKIT_SDK_IS_WATCHOS ON)
+elseif (WEBKIT_SDK_TARGET_OS STREQUAL "xros")
+    set(WEBKIT_SDK_IS_XROS ON)
+endif ()
+if (WEBKIT_SDK_NAME MATCHES "simulator$")
+    set(WEBKIT_SDK_IS_SIMULATOR ON)
+endif ()
+
+# As Configurations/SDKVariant.xcconfig derives it.
+if (WEBKIT_SDK_IS_MACCATALYST)
+    set(WK_PLATFORM_NAME maccatalyst)
+else ()
+    set(WK_PLATFORM_NAME ${WEBKIT_SDK_NAME})
+endif ()
+
+# The UIDeviceFamily values the SDK supports, most significant first:
+# 1=iPhone, 2=iPad, 3=Apple TV, 4=Apple Watch, 6=Mac, 7=Apple Vision.
+function(_WEBKIT_SDK_DEVICE_FAMILIES _result)
+    if (WEBKIT_SDK_IS_XROS)
+        set(${_result} 7 PARENT_SCOPE)
+    elseif (WEBKIT_SDK_IS_TVOS)
+        set(${_result} 3 PARENT_SCOPE)
+    elseif (WEBKIT_SDK_IS_WATCHOS)
+        set(${_result} 4 PARENT_SCOPE)
+    elseif (WEBKIT_SDK_IS_MACCATALYST)
+        set(${_result} 2 6 PARENT_SCOPE)
+    else ()
+        set(${_result} 1 2 PARENT_SCOPE)
     endif ()
+endfunction()
+
+# UIDeviceFamily as Xcode emits it: TARGETED_DEVICE_FAMILY narrowed to the SDK, or, when
+# none is given, the SDK's primary family (iPad and Mac for MacCatalyst).
+function(WEBKIT_GET_DEVICE_FAMILY _result)
+    _WEBKIT_SDK_DEVICE_FAMILIES(_supported)
+    if (NOT ARGN AND WEBKIT_SDK_IS_MACCATALYST)
+        set(_narrowed ${_supported})
+    elseif (NOT ARGN)
+        list(GET _supported 0 _narrowed)
+    else ()
+        set(_narrowed "")
+        foreach (_family IN LISTS ARGN)
+            if (_family IN_LIST _supported)
+                list(APPEND _narrowed ${_family})
+            endif ()
+        endforeach ()
+    endif ()
+    set(${_result} ${_narrowed} PARENT_SCOPE)
+endfunction()
+
+# Building for macOS defaults uses the host system's deployment target. Other
+# platforms deploy to the SDK version.
+if (NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    execute_process(COMMAND sw_vers -productVersion
+        OUTPUT_VARIABLE _host_version
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY)
+    if (WEBKIT_PLATFORM_MAC AND (_host_version VERSION_LESS WEBKIT_SDK_VERSION))
+        set(_deployment_target ${_host_version})
+    else ()
+        set(_deployment_target ${WEBKIT_SDK_VERSION})
+    endif ()
+
+    # Host OS version could be three components, but deployment target is
+    # always a two-component X.Y string.
+    string(REGEX MATCH "^[0-9]+\\.[0-9]+" _deployment_target "${_deployment_target}")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "${_deployment_target}" CACHE STRING "Deployment target" FORCE)
+
+    unset(_host_version)
+    unset(_deployment_target)
+    message(STATUS "Deployment target: ${WK_PLATFORM_NAME}${CMAKE_OSX_DEPLOYMENT_TARGET}")
+endif ()
+
+if (CMAKE_OSX_DEPLOYMENT_TARGET)
+    string(REPLACE "@VERSION@" "${CMAKE_OSX_DEPLOYMENT_TARGET}"
+        WEBKIT_SDK_MIN_VERSION_FLAG "${_wk_sdk_min_version_flag}")
+endif ()
+unset(_wk_sdk_min_version_flag)
+
+# Cross-compile setup for the iOS family (device or simulator). CMake doesn't
+# infer CMAKE_SYSTEM_PROCESSOR once CMAKE_SYSTEM_NAME is set, so it has to be
+# supplied explicitly. Both must be in place before project() runs. Device vs.
+# simulator is inferred by CMake from the sysroot path, so only the system name
+# differs from a macOS build here.
+# Mac Catalyst stays a Darwin build, with the compilers pointed at the -macabi
+# triple.
+if (WEBKIT_SDK_IS_MACCATALYST)
+    # WEBKIT_RESOLVE_SDK chose arm64e for an internal SDK; otherwise the compiler
+    # target needs the host architecture before project() would find it.
+    if (NOT CMAKE_OSX_ARCHITECTURES)
+        execute_process(COMMAND uname -m OUTPUT_VARIABLE _wk_sdk_arch OUTPUT_STRIP_TRAILING_WHITESPACE)
+        set(CMAKE_OSX_ARCHITECTURES "${_wk_sdk_arch}" CACHE STRING "Target architecture" FORCE)
+    endif ()
+    foreach (_lang IN ITEMS C CXX OBJC OBJCXX ASM)
+        set(CMAKE_${_lang}_COMPILER_TARGET "${CMAKE_OSX_ARCHITECTURES}-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET}-macabi")
+    endforeach ()
+    unset(_lang)
+    unset(_wk_sdk_arch)
+elseif (WEBKIT_SDK_IS_IOS_FAMILY)
+    set(CMAKE_SYSTEM_NAME ${WEBKIT_SDK_SYSTEM_NAME})
     if (NOT CMAKE_SYSTEM_PROCESSOR)
         set(CMAKE_SYSTEM_PROCESSOR "aarch64" CACHE STRING "Target processor" FORCE)
     endif ()
 endif ()
+unset(_wk_variant_key)
 
 # Subsequent use of `xcrun` or any of the system Xcode and BSD tools will
 # use the selected SDK and toolchain.
@@ -185,5 +340,30 @@ WEBKIT_RESOLVE_TOOL(CMAKE_INSTALL_NAME_TOOL "install_name_tool")
 WEBKIT_RESOLVE_TOOL(CMAKE_LINKER "ld")
 # FIXME: Move these to proper find modules, as they are not part of any CMake
 # language.
+WEBKIT_RESOLVE_TOOL(DWARFDUMP_EXECUTABLE "dwarfdump")
 WEBKIT_RESOLVE_TOOL(GPERF_EXECUTABLE "gperf")
 WEBKIT_RESOLVE_TOOL(Mig_EXECUTABLE "mig")
+
+# Swift Testing's @Test and @Suite macros must expand with the plugin from the
+# toolchain that built the Testing.framework being linked. Choose it the way Swift
+# Build does: an internal SDK's testing libraries are from its OS train
+# (TEST_BUILD_STYLE=_APPLEINTERNAL), otherwise they are from XcodeDefault. Sets
+# SWIFT_PLUGIN_SERVER, SWIFT_TESTING_PLUGINS_DIR, and SWIFT_TESTING_PLUGIN_FLAGS
+# (empty if the toolchain has no testing plugins).
+WEBKIT_XCRUN(SWIFT_PLUGIN_SERVER -toolchain ${WEBKIT_TOOLCHAIN_NAME} -find swift-plugin-server)
+file(REAL_PATH "${SWIFT_PLUGIN_SERVER}/../.." _wk_testing_toolchain_usr)
+set(SWIFT_TESTING_PLUGINS_DIR "${_wk_testing_toolchain_usr}/lib/swift/host/plugins/testing")
+
+# Like Swift Build, load the plugin in process when it is from the compiler's own
+# toolchain, and through that toolchain's swift-plugin-server otherwise.
+set(SWIFT_TESTING_PLUGIN_FLAGS "")
+if (IS_DIRECTORY "${SWIFT_TESTING_PLUGINS_DIR}")
+    file(REAL_PATH "${CMAKE_Swift_COMPILER}/../.." _wk_swift_toolchain_usr)
+    if (_wk_swift_toolchain_usr STREQUAL _wk_testing_toolchain_usr)
+        set(SWIFT_TESTING_PLUGIN_FLAGS "-plugin-path ${SWIFT_TESTING_PLUGINS_DIR}")
+    else ()
+        set(SWIFT_TESTING_PLUGIN_FLAGS "-external-plugin-path ${SWIFT_TESTING_PLUGINS_DIR}#${SWIFT_PLUGIN_SERVER}")
+    endif ()
+endif ()
+unset(_wk_swift_toolchain_usr)
+unset(_wk_testing_toolchain_usr)

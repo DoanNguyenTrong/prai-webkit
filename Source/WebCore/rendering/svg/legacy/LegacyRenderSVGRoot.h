@@ -27,6 +27,10 @@
 #include "SVGRenderSupport.h"
 #include <wtf/WeakHashSet.h>
 
+#if ENABLE(ADAPTIVE_DARK_MODE)
+#include <WebKitAdditions/AXCustomColorSVGClassifier.h>
+#endif
+
 namespace WebCore {
 
 class AffineTransform;
@@ -36,18 +40,19 @@ class SVGSVGElement;
 class LegacyRenderSVGRoot final : public RenderReplaced {
     WTF_MAKE_TZONE_ALLOCATED(LegacyRenderSVGRoot);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(LegacyRenderSVGRoot);
+    friend class StyleChangeInvalidation;
 public:
-    LegacyRenderSVGRoot(SVGSVGElement&, Style::ComputedStyle&&);
+    bool nodeAtPoint(const HitTestRequest&, HitTestResult&, const HitTestLocation& locationInContainer, const LayoutPoint& accumulatedOffset, HitTestAction);
+
+    LegacyRenderSVGRoot(SVGSVGElement&, UniqueRef<Style::ComputedStyle>&&);
     virtual ~LegacyRenderSVGRoot();
 
-    SVGSVGElement& NODELETE svgSVGElement() const;
+    NODELETE SVGSVGElement& svgSVGElement() const;
 
     bool isEmbeddedThroughSVGImage() const;
-    bool isEmbeddedThroughFrameContainingSVGDocument() const;
+    NODELETE bool isEmbeddedThroughFrameContainingSVGDocument() const;
 
-    FloatSize computeIntrinsicSize() const;
-    FloatSize preferredAspectRatioAsSize() const final;
-    bool hasIntrinsicAspectRatio() const final;
+    bool hasNaturalAspectRatio() const final;
 
     bool isLayoutSizeChanged() const { return m_isLayoutSizeChanged; }
     bool isInLayout() const { return m_inLayout; }
@@ -73,23 +78,32 @@ public:
         m_nonScalingStrokeDescendantCount += delta;
     }
 
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    AXCustomColorSVGClassifier::Characteristics axCustomColorModeCharacteristics() const { return m_axCustomColorModeCharacteristics; }
+    void setAXCustomColorModeCharacteristics(const AXCustomColorSVGClassifier::Characteristics& characteristics) { m_axCustomColorModeCharacteristics = characteristics; }
+#endif
+
 private:
     void element() const = delete;
 
     // Intentionally left 'RenderSVGRoot' instead of 'LegacyRenderSVGRoot', to avoid breaking layout tests.
     ASCIILiteral renderName() const override { return "RenderSVGRoot"_s; }
 
+    NaturalDimensions zoomedNaturalDimensions() const final;
+    bool isSizedByNaturalDimensions() const final { return true; }
+
     LayoutUnit computeReplacedLogicalWidth(IsComputingIntrinsicSize  = IsComputingIntrinsicSize::No) const override;
     LayoutUnit computeReplacedLogicalHeight(std::optional<LayoutUnit> estimatedUsedWidth = std::nullopt) const override;
     void layout() override;
-    void paintReplaced(PaintInfo&, const LayoutPoint&) override;
+    void paintReplaced(PaintInfo&, const LayoutPoint&) const override;
+    void paintContents(PaintInfo&, const LayoutPoint&);
 
     void willBeDestroyed() override;
 
     void insertedIntoTree() override;
     void willBeRemovedFromTree() override;
 
-    void styleDidChange(Style::Difference, const Style::ComputedStyle* oldStyle) override;
+    void setHasBoxDecorations(bool hasBoxDecorations) { m_hasBoxDecorations = hasBoxDecorations; }
 
     const AffineTransform& localToParentTransform() const LIFETIME_BOUND override;
 
@@ -98,24 +112,22 @@ private:
     FloatRect repaintRectInLocalCoordinates(RepaintRectCalculation = RepaintRectCalculation::Fast) const override;
     FloatRect decoratedBoundingBox() const override;
 
-    bool nodeAtPoint(const HitTestRequest&, HitTestResult&, const HitTestLocation& locationInContainer, const LayoutPoint& accumulatedOffset, HitTestAction) override;
-
-    LayoutRect clippedOverflowRect(const RenderLayerModelObject* repaintContainer, VisibleRectContext) const override;
+    LayoutRect clippedOverflowRect(const RenderLayerModelObject* repaintContainer, const VisibleRectContext&) const override;
     RepaintRects rectsForRepaintingAfterLayout(const RenderLayerModelObject* repaintContainer, RepaintOutlineBounds) const override;
 
     LayoutRect localClippedOverflowRect(RepaintRectCalculation) const;
 
     LayoutRect computeContentsInkOverflow() const;
 
-    std::optional<FloatRect> computeFloatVisibleRectInContainer(const FloatRect&, const RenderLayerModelObject* container, VisibleRectContext) const override;
+    std::optional<FloatRect> computeFloatVisibleRectInContainer(const FloatRect&, const RenderLayerModelObject* container, const VisibleRectContext&, VisibleRectState) const override;
 
     void mapLocalToContainer(const RenderLayerModelObject* ancestorContainer, TransformState&, OptionSet<MapCoordinatesMode>, bool* wasFixed) const override;
-    const RenderElement* pushMappingToContainer(const RenderLayerModelObject* ancestorToStopAt, RenderGeometryMap&) const override;
+    CheckedPtr<const RenderElement> pushMappingToContainer(const RenderLayerModelObject* ancestorToStopAt, RenderGeometryMap&) const override;
 
     bool canBeSelectionLeaf() const override { return false; }
     bool canHaveChildren() const override { return true; }
 
-    bool NODELETE shouldApplyViewportClip() const;
+    NODELETE bool shouldApplyViewportClip() const;
     void updateCachedBoundaries();
     void buildLocalToBorderBoxTransform();
 
@@ -133,6 +145,9 @@ private:
     bool m_needsBoundariesOrTransformUpdate : 1 { true };
     bool m_hasBoxDecorations : 1 { false };
     unsigned m_nonScalingStrokeDescendantCount { 0 };
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    AXCustomColorSVGClassifier::Characteristics m_axCustomColorModeCharacteristics;
+#endif
 };
 
 } // namespace WebCore

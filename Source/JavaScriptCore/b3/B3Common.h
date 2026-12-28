@@ -36,7 +36,7 @@
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/ASCIILiteral.h>
 
-namespace JSC { namespace B3 {
+namespace JSC::B3 {
 
 class Procedure;
 
@@ -47,14 +47,14 @@ enum B3CompilationMode {
     AirMode
 };
 
-JS_EXPORT_PRIVATE bool NODELETE shouldDumpIR(Procedure&, B3CompilationMode);
-bool NODELETE shouldDumpIRAtEachPhase(B3CompilationMode);
-bool NODELETE shouldValidateIR();
-bool NODELETE shouldValidateIRAtEachPhase();
-bool NODELETE shouldSaveIRBeforePhase();
+NODELETE JS_EXPORT_PRIVATE bool shouldDumpIR(Procedure&, B3CompilationMode);
+NODELETE bool shouldDumpIRAtEachPhase(B3CompilationMode);
+NODELETE bool shouldValidateIR();
+NODELETE bool shouldValidateIRAtEachPhase();
+NODELETE bool shouldSaveIRBeforePhase();
 
 template<typename IntType>
-static IntType chillDiv(IntType numerator, IntType denominator)
+IntType chillDiv(IntType numerator, IntType denominator)
 {
     if (!denominator)
         return 0;
@@ -64,7 +64,7 @@ static IntType chillDiv(IntType numerator, IntType denominator)
 }
 
 template<typename IntType>
-static IntType chillMod(IntType numerator, IntType denominator)
+IntType chillMod(IntType numerator, IntType denominator)
 {
     if (!denominator)
         return 0;
@@ -74,7 +74,7 @@ static IntType chillMod(IntType numerator, IntType denominator)
 }
 
 template<typename IntType>
-static IntType chillUDiv(IntType numerator, IntType denominator)
+IntType chillUDiv(IntType numerator, IntType denominator)
 {
     auto unsignedNumerator = unsignedCast(numerator);
     auto unsignedDenominator = unsignedCast(denominator);
@@ -84,7 +84,7 @@ static IntType chillUDiv(IntType numerator, IntType denominator)
 }
 
 template<typename IntType>
-static IntType chillUMod(IntType numerator, IntType denominator)
+IntType chillUMod(IntType numerator, IntType denominator)
 {
     auto unsignedNumerator = unsignedCast(numerator);
     auto unsignedDenominator = unsignedCast(denominator);
@@ -94,7 +94,7 @@ static IntType chillUMod(IntType numerator, IntType denominator)
 }
 
 template<typename IntType>
-static IntType rotateRight(IntType value, int32_t shift)
+IntType rotateRight(IntType value, int32_t shift)
 {
     auto uValue = unsignedCast(value);
     int32_t bits = sizeof(IntType) * 8;
@@ -104,7 +104,7 @@ static IntType rotateRight(IntType value, int32_t shift)
 }
 
 template<typename IntType>
-static IntType rotateLeft(IntType value, int32_t shift)
+IntType rotateLeft(IntType value, int32_t shift)
 {
     auto uValue = unsignedCast(value);
     int32_t bits = sizeof(IntType) * 8;
@@ -120,8 +120,8 @@ inline unsigned defaultOptLevel()
     return Options::defaultB3OptLevel();
 }
 
-GPRReg NODELETE extendedOffsetAddrRegister();
+NODELETE GPRReg extendedOffsetAddrRegister();
 
-} } // namespace JSC::B3
+} // namespace JSC::B3
 
 #endif // ENABLE(B3_JIT)

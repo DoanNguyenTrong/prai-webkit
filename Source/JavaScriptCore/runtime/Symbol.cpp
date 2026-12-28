@@ -98,7 +98,7 @@ JSString* Symbol::toString(JSGlobalObject* globalObject)
         throwOutOfMemoryError(globalObject, scope);
         return nullptr;
     }
-    auto* string = jsNontrivialString(vm, description.value());
+    auto* string = jsNontrivialString(vm, description.value().impl());
     m_string.set(vm, this, string);
     ASSERT(!string->isRope());
     return string;
@@ -120,7 +120,7 @@ void Symbol::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 }
 DEFINE_VISIT_CHILDREN(Symbol);
 
-Expected<String, ErrorTypeWithExtension> Symbol::tryGetDescriptiveString() const
+std::expected<String, ErrorTypeWithExtension> Symbol::tryGetDescriptiveString() const
 {
     String description = tryMakeString("Symbol("_s, StringView(m_privateName.uid()), ')');
     if (!description)
@@ -137,7 +137,7 @@ JSString* Symbol::description(VM& vm)
     if (uid.isNullSymbol())
         return nullptr;
 
-    auto* string = jsString(vm, String(uid));
+    auto* string = jsString(vm, String(uid).releaseImpl());
     m_description.set(vm, this, string);
     return string;
 }

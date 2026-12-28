@@ -26,21 +26,31 @@
 #include "config.h"
 #include "ISOOriginalFormatBox.h"
 
-#include <JavaScriptCore/DataView.h>
-
-using JSC::DataView;
-
 namespace WebCore {
 
-ISOOriginalFormatBox::ISOOriginalFormatBox() = default;
+// FIXME: Remove SUPPRESS_NODELETE once NoDeleteChecker stops requiring the default constructors of the members of base classes to be trivial (rdar://192380708).
+// ISOBox constructs m_extendedType, and the default constructor of its std::optional is only seen to be trivial where it is instantiated, as in ISOBox.cpp.
+SUPPRESS_NODELETE ISOOriginalFormatBox::ISOOriginalFormatBox()
+    : ISOBox(boxTypeName())
+{
+}
+
 ISOOriginalFormatBox::~ISOOriginalFormatBox() = default;
 
-bool ISOOriginalFormatBox::parse(DataView& view, unsigned& offset)
+bool ISOOriginalFormatBox::parse(const ByteView& view, unsigned& offset)
 {
     if (!ISOBox::parse(view, offset))
         return false;
 
-    return checkedRead<uint32_t>(m_dataFormat, view, offset, BigEndian);
+    return checkedRead<uint32_t>(m_dataFormat.value, view, offset, BigEndian);
+}
+
+bool ISOOriginalFormatBox::pack(MutableByteView& view, unsigned& offset) const
+{
+    if (!ISOBox::pack(view, offset))
+        return false;
+
+    return checkedWrite<uint32_t>(m_dataFormat.value, view, offset, BigEndian);
 }
 
 }

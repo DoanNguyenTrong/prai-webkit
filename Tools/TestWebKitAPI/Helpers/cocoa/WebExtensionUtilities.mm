@@ -31,6 +31,7 @@
 
 #if ENABLE(WK_WEB_EXTENSIONS)
 
+#import "Helpers/cocoa/SiteIsolationTestUtilities.h"
 #import "Helpers/cocoa/TestWebExtensionsDelegate.h"
 #import "Helpers/cocoa/WebExtensionUtilities.h"
 #import <WebKit/WKPreferencesPrivate.h>
@@ -43,23 +44,85 @@
 #import <wtf/cocoa/TypeCastsCocoa.h>
 #import <wtf/darwin/DispatchExtras.h>
 
-// Enable this to test all web extension tests with site isolation.
-static constexpr BOOL shouldEnableSiteIsolation = NO;
-
 @interface TestWebExtensionManager () <WKWebExtensionControllerDelegatePrivate>
+- (id)_takeTestMessage:(NSString *)message;
+- (void)_recordFailureWithMessage:(NSString *)message sourceURL:(NSString *)sourceURL lineNumber:(unsigned)lineNumber;
+- (nullable NSError *)_collectedFailuresError;
 @end
+
+namespace TestWebKitAPI::Util {
+
+static bool shouldEnableSiteIsolationForWebExtensionsTest = false;
+
+} // namespace TestWebKitAPI::Util
+
+static NSError *managerError(NSString *description)
+{
+    return [NSError errorWithDomain:@"TestWebExtensionManager" code:1 userInfo:@{ NSLocalizedDescriptionKey: description }];
+}
+
+@implementation WKWebExtensionMatchPattern (TestWebKitAPIExtras)
+
++ (instancetype)testCachedPatternWithString:(NSString *)string
+{
+    return [self matchPatternWithString:string];
+}
+
++ (instancetype)testCachedPatternWithScheme:(NSString *)scheme host:(NSString *)host path:(NSString *)path
+{
+    return [self matchPatternWithScheme:scheme host:host path:path];
+}
+
+@end
+
+NSExceptionName testExceptionRaisedBySettingValue(id object, NSString *key, id value)
+{
+    @try {
+        [object setValue:value forKey:key];
+    } @catch (NSException *exception) {
+        return exception.name;
+    }
+
+    return nil;
+}
 
 @implementation TestWebExtensionManager {
     bool _done;
     bool _receivedMessage;
     bool _runningTestFromQueue;
+    NSString *_lastAssertionFailureMessage;
     NSMutableDictionary *_messages;
-    NSMutableArray *_windows;
+    NSMutableArray<TestWebExtensionWindow *> *_windows;
+    void (^_doneHandler)(NSError *);
+    NSMutableArray<NSString *> *_collectedFailures;
+    NSString *_pendingTestMessage;
+    void (^_pendingTestMessageHandler)(id, NSError *);
+}
+
++ (BOOL)shouldEnableSiteIsolation
+{
+    return TestWebKitAPI::Util::shouldEnableSiteIsolationForWebExtensionsTest;
+}
+
++ (void)setShouldEnableSiteIsolation:(BOOL)shouldEnableSiteIsolation
+{
+    TestWebKitAPI::Util::shouldEnableSiteIsolationForWebExtensionsTest = shouldEnableSiteIsolation;
 }
 
 - (instancetype)initForExtension:(WKWebExtension *)extension
 {
     return [self initForExtension:extension extensionControllerConfiguration:nil];
+}
+
+- (instancetype)initWithManifest:(NSDictionary<NSString *, id> *)manifest resources:(NSDictionary<NSString *, id> *)resources
+{
+    return [self initWithManifest:manifest resources:resources extensionControllerConfiguration:nil usesEnhancedSecurity:NO];
+}
+
+- (instancetype)initWithManifest:(NSDictionary<NSString *, id> *)manifest resources:(NSDictionary<NSString *, id> *)resources extensionControllerConfiguration:(WKWebExtensionControllerConfiguration *)configuration usesEnhancedSecurity:(BOOL)usesEnhancedSecurity
+{
+    RetainPtr extension = adoptNS([[WKWebExtension alloc] _initWithManifestDictionary:manifest resources:resources]);
+    return [self initForExtension:extension.get() extensionControllerConfiguration:configuration usesEnhancedSecurity:usesEnhancedSecurity];
 }
 
 - (instancetype)initForExtension:(WKWebExtension *)extension extensionControllerConfiguration:(WKWebExtensionControllerConfiguration *)configuration
@@ -75,7 +138,7 @@ static constexpr BOOL shouldEnableSiteIsolation = NO;
     if (!configuration)
         configuration = WKWebExtensionControllerConfiguration.nonPersistentConfiguration;
 
-    configuration.webViewConfiguration.preferences._siteIsolationEnabled = shouldEnableSiteIsolation;
+    TestWebKitAPI::setFeatureEnabled(configuration.webViewConfiguration, @"SiteIsolationEnabled", TestWebKitAPI::Util::shouldEnableSiteIsolationForWebExtensionsTest);
 
     _extension = extension;
     _context = [[WKWebExtensionContext alloc] initForExtension:extension];
@@ -262,18 +325,28 @@ static constexpr BOOL shouldEnableSiteIsolation = NO;
     [_context _sendTestFinishedWithArgument:argument];
 }
 
+- (NSArray<TestWebExtensionWindow *> *)windows
+{
+    // Copied so that a caller enumerating the result can open or close windows while it does.
+    return [_windows copy];
+}
+
 - (void)load
 {
     NSError *error;
-    EXPECT_TRUE([_controller loadExtensionContext:_context error:&error]);
-    EXPECT_NULL(error);
+    if ([_controller loadExtensionContext:_context error:&error] && !error)
+        return;
+
+    [self _recordFailureWithMessage:error.description ?: @"Failed to load the extension context." sourceURL:@(__FILE__) lineNumber:__LINE__];
 }
 
 - (void)unload
 {
     NSError *error;
-    EXPECT_TRUE([_controller unloadExtensionContext:_context error:&error]);
-    EXPECT_NULL(error);
+    if ([_controller unloadExtensionContext:_context error:&error] && !error)
+        return;
+
+    [self _recordFailureWithMessage:error.description ?: @"Failed to unload the extension context." sourceURL:@(__FILE__) lineNumber:__LINE__];
 }
 
 - (void)run
@@ -283,45 +356,9 @@ static constexpr BOOL shouldEnableSiteIsolation = NO;
     TestWebKitAPI::Util::run(&_done);
 }
 
-- (void)runForTimeInterval:(NSTimeInterval)interval
-{
-    _done = false;
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), mainDispatchQueueSingleton(), ^{
-        self->_done = true;
-    });
-
-    TestWebKitAPI::Util::run(&_done);
-}
-
-- (void)runUntilContextError
-{
-    if (_context.errors.count)
-        return;
-
-    id observer = [NSNotificationCenter.defaultCenter addObserverForName:WKWebExtensionContextErrorsDidUpdateNotification object:_context queue:nil usingBlock:^(NSNotification *) {
-        self->_done = true;
-    }];
-
-    [self runForTimeInterval:5];
-
-    [NSNotificationCenter.defaultCenter removeObserver:observer];
-}
-
 - (id)runUntilTestMessage:(NSString *)message
 {
-    id (^processMessage)(void) = ^id {
-        NSMutableArray *messagesArray = self->_messages[message];
-        if (!messagesArray.count)
-            return nil;
-
-        id argument = messagesArray.firstObject;
-        [messagesArray removeObjectAtIndex:0];
-
-        return argument;
-    };
-
-    if (id result = processMessage())
+    if (id result = [self _takeTestMessage:message])
         return result;
 
     while (true) {
@@ -329,9 +366,86 @@ static constexpr BOOL shouldEnableSiteIsolation = NO;
 
         TestWebKitAPI::Util::run(&_receivedMessage);
 
-        if (id result = processMessage())
+        if (id result = [self _takeTestMessage:message])
             return result;
     }
+}
+
+- (void)runWithCompletionHandler:(void (^)(NSError *))completionHandler
+{
+    if (_done) {
+        _done = false;
+        completionHandler([self _collectedFailuresError]);
+        return;
+    }
+
+    _doneHandler = [completionHandler copy];
+}
+
+- (void)waitForTestMessage:(NSString *)message completionHandler:(void (^)(id, NSError *))completionHandler
+{
+    if (id argument = [self _takeTestMessage:message]) {
+        completionHandler(argument, [self _collectedFailuresError]);
+        return;
+    }
+
+    _pendingTestMessage = [message copy];
+    _pendingTestMessageHandler = [completionHandler copy];
+}
+
+- (void)loadAndRunWithCompletionHandler:(void (^)(NSError *))completionHandler
+{
+    [self load];
+
+    if (NSError *error = [self _collectedFailuresError]) {
+        completionHandler(error);
+        return;
+    }
+
+    [self runWithCompletionHandler:completionHandler];
+}
+
+- (void)waitForContextErrorWithCompletionHandler:(void (^)(NSError *))completionHandler
+{
+    if (_context.errors.count) {
+        completionHandler([self _collectedFailuresError]);
+        return;
+    }
+
+    __block void (^handler)(NSError *) = [completionHandler copy];
+    __block id observer;
+    __weak TestWebExtensionManager *weakSelf = self;
+
+    auto finish = ^{
+        if (!handler)
+            return;
+
+        [NSNotificationCenter.defaultCenter removeObserver:observer];
+        observer = nil;
+
+        auto completionHandler = handler;
+        handler = nil;
+        completionHandler([weakSelf _collectedFailuresError]);
+    };
+
+    observer = [NSNotificationCenter.defaultCenter addObserverForName:WKWebExtensionContextErrorsDidUpdateNotification object:_context queue:nil usingBlock:^(NSNotification *) {
+        finish();
+    }];
+
+    // Stop waiting after 5 seconds, so that a test whose error never arrives fails its own expectations instead of hanging.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), mainDispatchQueueSingleton(), finish);
+}
+
+- (id)_takeTestMessage:(NSString *)message
+{
+    NSMutableArray *messagesArray = _messages[message];
+    if (!messagesArray.count)
+        return nil;
+
+    id argument = messagesArray.firstObject;
+    [messagesArray removeObjectAtIndex:0];
+
+    return argument;
 }
 
 - (void)loadAndRun
@@ -342,7 +456,60 @@ static constexpr BOOL shouldEnableSiteIsolation = NO;
 
 - (void)done
 {
+    // Hand the completion to whoever is waiting for it. With nobody waiting, latch it instead, so
+    // that a -runWithCompletionHandler: that arrives afterwards does not wait for a second one.
+    if (auto handler = _doneHandler) {
+        _doneHandler = nil;
+        handler([self _collectedFailuresError]);
+        return;
+    }
+
+    if (auto handler = _pendingTestMessageHandler) {
+        auto *message = _pendingTestMessage;
+        _pendingTestMessageHandler = nil;
+        _pendingTestMessage = nil;
+
+        handler(nil, [self _collectedFailuresError] ?: managerError([NSString stringWithFormat:@"The extension finished without sending the test message \"%@\".", message]));
+        return;
+    }
+
     _done = true;
+}
+
+- (void)_recordFailureWithMessage:(NSString *)message sourceURL:(NSString *)sourceURL lineNumber:(unsigned)lineNumber
+{
+    if (_collectsFailures) {
+        if (!_collectedFailures)
+            _collectedFailures = [NSMutableArray array];
+
+        [_collectedFailures addObject:[NSString stringWithFormat:@"%@\n  at %@:%u", message, sourceURL, lineNumber]];
+        return;
+    }
+
+    ::testing::internal::AssertHelper(::testing::TestPartResult::kNonFatalFailure, sourceURL.UTF8String, lineNumber, message.UTF8String) = ::testing::Message();
+}
+
+- (NSError *)_collectedFailuresError
+{
+    if (!_collectedFailures.count)
+        return nil;
+
+    auto *description = [_collectedFailures componentsJoinedByString:@"\n"];
+    [_collectedFailures removeAllObjects];
+
+    return managerError(description);
+}
+
+- (BOOL)checkCollectedFailuresWithError:(NSError **)error
+{
+    NSError *failure = [self _collectedFailuresError];
+    if (!failure)
+        return YES;
+
+    if (error)
+        *error = failure;
+
+    return NO;
 }
 
 - (void)_webExtensionController:(WKWebExtensionController *)controller recordTestAssertionResult:(BOOL)result withMessage:(NSString *)message andSourceURL:(NSString *)sourceURL lineNumber:(unsigned)lineNumber
@@ -350,10 +517,12 @@ static constexpr BOOL shouldEnableSiteIsolation = NO;
     if (result || _runningTestFromQueue)
         return;
 
+    _lastAssertionFailureMessage = [message copy] ?: @"";
+
     if (!message.length)
         message = @"Assertion failed with no message.";
 
-    ::testing::internal::AssertHelper(::testing::TestPartResult::kNonFatalFailure, sourceURL.UTF8String, lineNumber, message.UTF8String) = ::testing::Message();
+    [self _recordFailureWithMessage:message sourceURL:sourceURL lineNumber:lineNumber];
 }
 
 - (void)_webExtensionController:(WKWebExtensionController *)controller recordTestEqualityResult:(BOOL)result expectedValue:(NSString *)expectedValue actualValue:(NSString *)actualValue withMessage:(NSString *)message andSourceURL:(NSString *)sourceURL lineNumber:(unsigned)lineNumber
@@ -361,8 +530,15 @@ static constexpr BOOL shouldEnableSiteIsolation = NO;
     if (result || _runningTestFromQueue)
         return;
 
+    _lastAssertionFailureMessage = [message copy] ?: @"";
+
     if (!message.length)
         message = @"Expected equality of these values";
+
+    if (_collectsFailures) {
+        [self _recordFailureWithMessage:[NSString stringWithFormat:@"%@:\n  Actual: %@\nExpected: %@", message, actualValue, expectedValue] sourceURL:sourceURL lineNumber:lineNumber];
+        return;
+    }
 
     ::testing::internal::AssertHelper(::testing::TestPartResult::kNonFatalFailure, sourceURL.UTF8String, lineNumber, "") = ::testing::Message()
         << message.UTF8String << ":\n"
@@ -389,6 +565,18 @@ static constexpr BOOL shouldEnableSiteIsolation = NO;
     }
 
     [messagesArray addObject:argument ?: NSNull.null];
+
+    if (!_pendingTestMessageHandler)
+        return;
+
+    id pendingArgument = [self _takeTestMessage:_pendingTestMessage];
+    if (!pendingArgument)
+        return;
+
+    auto handler = _pendingTestMessageHandler;
+    _pendingTestMessageHandler = nil;
+    _pendingTestMessage = nil;
+    handler(pendingArgument, [self _collectedFailuresError]);
 }
 
 - (void)_webExtensionController:(WKWebExtensionController *)controller recordTestAddedWithName:(NSString *)testName andSourceURL:(NSString *)sourceURL lineNumber:(unsigned)lineNumber
@@ -404,7 +592,7 @@ static constexpr BOOL shouldEnableSiteIsolation = NO;
 
 - (void)_webExtensionController:(WKWebExtensionController *)controller recordTestFinishedWithName:(NSString *)testName result:(BOOL)result message:(NSString *)message andSourceURL:(NSString *)sourceURL lineNumber:(unsigned)lineNumber
 {
-    if (_runningTestFromQueue) {
+    if (_runningTestFromQueue && testName.length) {
         _runningTestFromQueue = NO;
 
         NSMutableDictionary<NSString *, id> *testResults = [_testResults mutableCopy];
@@ -414,15 +602,38 @@ static constexpr BOOL shouldEnableSiteIsolation = NO;
         return;
     }
 
-    _done = true;
+    // Record the failure before signalling, so that an async waiter cannot resume and finish the
+    // test before the failure has been attributed to it. A failed assertion outside a queued test
+    // also finishes the run, and has already been recorded with its details.
+    bool repeatsAssertion = [_lastAssertionFailureMessage isEqualToString:message ?: @""];
+    _lastAssertionFailureMessage = nil;
 
-    if (result)
-        return;
+    if (!result && !repeatsAssertion) {
+        if (!message.length)
+            message = @"Test failed with no message.";
 
-    if (!message.length)
-        message = @"Test failed with no message.";
+        [self _recordFailureWithMessage:message sourceURL:sourceURL lineNumber:lineNumber];
+    }
 
-    ::testing::internal::AssertHelper(::testing::TestPartResult::kNonFatalFailure, sourceURL.UTF8String, lineNumber, message.UTF8String) = ::testing::Message();
+    [self done];
+}
+
++ (NSArray<NSString *> *)pathsOfOpenFilesContaining:(NSString *)substring
+{
+    RetainPtr paths = adoptNS([[NSMutableArray alloc] init]);
+
+    int descriptorCount = getdtablesize();
+    for (int descriptor = 0; descriptor < descriptorCount; ++descriptor) {
+        std::array<char, MAXPATHLEN> path;
+        if (fcntl(descriptor, F_GETPATH, path.data()) == -1)
+            continue;
+
+        RetainPtr pathString = [NSString stringWithUTF8String:path.data()];
+        if ([pathString containsString:substring])
+            [paths addObject:pathString.get()];
+    }
+
+    return paths.autorelease();
 }
 
 @end
@@ -461,8 +672,9 @@ static WKUserContentController *userContentController(BOOL usingPrivateBrowsing)
         configuration.websiteDataStore = usingPrivateBrowsing ? WKWebsiteDataStore.nonPersistentDataStore : extensionController.configuration.defaultWebsiteDataStore;
         configuration.userContentController = userContentController(usingPrivateBrowsing);
 
+        TestWebKitAPI::setFeatureEnabled(configuration, @"SiteIsolationEnabled", TestWebKitAPI::Util::shouldEnableSiteIsolationForWebExtensionsTest);
+
         auto *preferences = configuration.preferences;
-        preferences._siteIsolationEnabled = shouldEnableSiteIsolation;
         preferences._developerExtrasEnabled = YES;
 
         if (_window.usingEnhancedSecurity) {
@@ -523,8 +735,9 @@ static WKUserContentController *userContentController(BOOL usingPrivateBrowsing)
         configuration.websiteDataStore = usingPrivateBrowsing ? WKWebsiteDataStore.nonPersistentDataStore : _extensionController.configuration.defaultWebsiteDataStore;
     configuration.userContentController = userContentController(usingPrivateBrowsing);
 
+    TestWebKitAPI::setFeatureEnabled(configuration, @"SiteIsolationEnabled", TestWebKitAPI::Util::shouldEnableSiteIsolationForWebExtensionsTest);
+
     auto *preferences = configuration.preferences;
-    preferences._siteIsolationEnabled = shouldEnableSiteIsolation;
     preferences._developerExtrasEnabled = YES;
 
     _webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration];
@@ -534,6 +747,16 @@ static WKUserContentController *userContentController(BOOL usingPrivateBrowsing)
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation
 {
     [_extensionController didChangeTabProperties:WKWebExtensionTabChangedPropertiesLoading forTab:self];
+}
+
+- (void)webView:(WKWebView *)webView didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler
+{
+    if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
+        completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust]);
+        return;
+    }
+
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
 }
 
 - (void)webView:(WKWebView *)webView didReceiveServerRedirectForProvisionalNavigation:(WKNavigation *)navigation
@@ -546,19 +769,24 @@ static WKUserContentController *userContentController(BOOL usingPrivateBrowsing)
     [_extensionController didChangeTabProperties:WKWebExtensionTabChangedPropertiesLoading forTab:self];
 }
 
-- (void)_webView:(WKWebView *)webView navigationDidFinishDocumentLoad:(WKNavigation *)navigation
-{
-    [_extensionController didChangeTabProperties:WKWebExtensionTabChangedPropertiesTitle | WKWebExtensionTabChangedPropertiesURL forTab:self];
-}
-
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation
 {
-    [_extensionController didChangeTabProperties:WKWebExtensionTabChangedPropertiesLoading forTab:self];
+    [_extensionController didChangeTabProperties:WKWebExtensionTabChangedPropertiesLoading | WKWebExtensionTabChangedPropertiesTitle | WKWebExtensionTabChangedPropertiesURL forTab:self];
 }
 
 - (WKWebView *)webViewForWebExtensionContext:(WKWebExtensionContext *)context
 {
     return _webView;
+}
+
+- (NSURL *)urlForWebExtensionContext:(WKWebExtensionContext *)context
+{
+    return _overrideURL ?: _webView.URL;
+}
+
+- (BOOL)isReaderModeAvailableForWebExtensionContext:(WKWebExtensionContext *)context
+{
+    return !_readerModeUnavailable;
 }
 
 - (BOOL)isReaderModeActiveForWebExtensionContext:(WKWebExtensionContext *)context
@@ -730,6 +958,10 @@ static WKUserContentController *userContentController(BOOL usingPrivateBrowsing)
 {
     return _shouldBypassPermissions;
 }
+
+#if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/WebExtensionUtilitiesAdditionsImpl.mm>)
+#import <WebKitAdditions/WebExtensionUtilitiesAdditionsImpl.mm>
+#endif
 
 @end
 
@@ -1032,49 +1264,6 @@ RetainPtr<TestWebExtensionManager> loadExtension(NSDictionary *manifest, NSDicti
 void loadAndRunExtension(NSDictionary *manifest, NSDictionary *resources, WKWebExtensionControllerConfiguration *configuration)
 {
     [loadExtension(manifest, resources, configuration) run];
-}
-
-NSData *makePNGData(CGSize size, SEL colorSelector)
-{
-#if USE(APPKIT)
-    RetainPtr image = adoptNS([[NSImage alloc] initWithSize:size]);
-
-    [image lockFocus];
-
-    [[NSColor performSelector:colorSelector] setFill];
-    NSRectFill(NSMakeRect(0, 0, size.width, size.height));
-
-    [image unlockFocus];
-
-    auto cgImageRef = [image CGImageForProposedRect:NULL context:nil hints:nil];
-    RetainPtr newImageRep = adoptNS([[NSBitmapImageRep alloc] initWithCGImage:cgImageRef]);
-    newImageRep.get().size = size;
-
-    return [newImageRep representationUsingType:NSBitmapImageFileTypePNG properties:@{ }];
-#else
-    UIGraphicsBeginImageContextWithOptions(size, NO, 1.0);
-
-    [[UIColor performSelector:colorSelector] setFill];
-    UIRectFill(CGRectMake(0, 0, size.width, size.height));
-
-    auto *image = UIGraphicsGetImageFromCurrentImageContext();
-
-    UIGraphicsEndImageContext();
-
-    return UIImagePNGRepresentation(image);
-#endif
-}
-
-void performWithAppearance(Appearance appearance, void (^block)(void))
-{
-#if USE(APPKIT)
-    auto *appearanceName = appearance == Appearance::Dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
-    [[NSAppearance appearanceNamed:appearanceName] performAsCurrentDrawingAppearance:block];
-#else
-    auto *traitCollection = appearance == Appearance::Dark ? [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark]
-        : [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight];
-    [traitCollection performAsCurrentTraitCollection:block];
-#endif
 }
 
 } // namespace Util

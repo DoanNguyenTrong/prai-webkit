@@ -31,14 +31,18 @@
 #import "WebMockMediaDeviceRoute.h"
 #import <AVKit/AVKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <wtf/Borrow.h>
 #import <wtf/SoftLinking.h>
 #import <wtf/TZoneMallocInlines.h>
+#import <wtf/cocoa/TypeCastsCocoa.h>
 
 SOFT_LINK_FRAMEWORK(AVKit)
 SOFT_LINK_CLASS(AVKit, AVPlaybackUserInterfaceMediaSelectionOption)
 
 SOFT_LINK_FRAMEWORK(UniformTypeIdentifiers)
 SOFT_LINK_CLASS(UniformTypeIdentifiers, UTType)
+
+SPECIALIZE_OBJC_TYPE_TRAITS(UTType, getUTTypeClassSingleton())
 
 namespace WebCore {
 
@@ -81,7 +85,7 @@ String MockMediaDeviceRoute::protocolTypeIdentifier() const
 
 void MockMediaDeviceRoute::setProtocolTypeIdentifier(const String& identifier)
 {
-    [m_platformRoute setProtocolType:[getUTTypeClassSingleton() typeWithIdentifier:identifier.createNSString().get()]];
+    [m_platformRoute setProtocolType:checked_objc_cast<UTType>([getUTTypeClassSingleton() typeWithIdentifier:identifier.createNSString().get()])];
 }
 
 String MockMediaDeviceRoute::routeName() const
@@ -141,7 +145,7 @@ Vector<MockMediaDeviceRoute::AudioOption> MockMediaDeviceRoute::audioOptions() c
 void MockMediaDeviceRoute::setAudioOptions(const Vector<AudioOption>& audioOptions)
 {
     RetainPtr options = [NSMutableArray arrayWithCapacity:audioOptions.size()];
-    for (auto& option : audioOptions) {
+    for (auto& option : borrow(audioOptions)) {
         RetainPtr platformOption = adoptNS([allocAVPlaybackUserInterfaceMediaSelectionOptionInstance() initWithDisplayName:option.displayName.createNSString().get() identifier:option.identifier.createNSString().get() extendedLanguageTag:option.extendedLanguageTag.createNSString().get() mediaCharacteristics:@[]]);
         [options addObject:platformOption.get()];
     }
@@ -199,6 +203,18 @@ bool MockMediaDeviceRoute::muted() const
 void MockMediaDeviceRoute::setMuted(bool muted)
 {
     [m_platformRoute setMuted:muted];
+}
+
+String MockMediaDeviceRoute::lastSeekTolerance() const
+{
+    CMTime tolerance = [m_platformRoute lastSeekTolerance];
+    if (CMTIME_IS_INVALID(tolerance))
+        return "none"_s;
+    if (CMTIME_COMPARE_INLINE(tolerance, ==, kCMTimeZero))
+        return "precise"_s;
+    if (CMTIME_IS_POSITIVE_INFINITY(tolerance))
+        return "approximate"_s;
+    return "unexpected"_s;
 }
 
 } // namespace WebCore

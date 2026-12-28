@@ -183,6 +183,15 @@ void Scope::clearResolver()
     counterStyleRegistry().clearAuthorCounterStyles();
 }
 
+void Scope::registerSubstitutionAttribute(const AtomString& attributeName, AttributeAffectsShadowTree affectsShadowTree) const
+{
+    auto lowercaseName = attributeName.convertToASCIILowercase();
+    if (affectsShadowTree == AttributeAffectsShadowTree::Yes)
+        m_substitutionAttributes.set(lowercaseName, AttributeAffectsShadowTree::Yes);
+    else
+        m_substitutionAttributes.add(lowercaseName, AttributeAffectsShadowTree::No);
+}
+
 void Scope::releaseMemory()
 {
 #if ENABLE(CSS_SELECTOR_JIT)
@@ -278,17 +287,17 @@ void Scope::removePendingSheet(const ProcessingInstruction& processingInstructio
 
 bool Scope::hasPendingSheets() const
 {
-    return hasPendingSheetsBeforeBody() || !m_elementsInBodyWithPendingSheets.isEmptyIgnoringNullReferences();
+    return hasPendingSheetsBeforeBody() || !m_elementsInBodyWithPendingSheets.computeIsEmpty();
 }
 
 bool Scope::hasPendingSheetsBeforeBody() const
 {
-    return !m_elementsInHeadWithPendingSheets.isEmptyIgnoringNullReferences() || !m_processingInstructionsWithPendingSheets.isEmptyIgnoringNullReferences();
+    return !m_elementsInHeadWithPendingSheets.computeIsEmpty() || !m_processingInstructionsWithPendingSheets.computeIsEmpty();
 }
 
 bool Scope::hasPendingSheetsInBody() const
 {
-    return !m_elementsInBodyWithPendingSheets.isEmptyIgnoringNullReferences();
+    return !m_elementsInBodyWithPendingSheets.computeIsEmpty();
 }
 
 void Scope::didRemovePendingStylesheet()
@@ -326,7 +335,7 @@ void Scope::addStyleSheetCandidateNode(Node& node, bool createdByParser)
     // since styles outside of the body and head continue to be shunted into the head
     // (and thus can shift to end up before dynamically added DOM content that is also
     // outside the body).
-    if ((createdByParser && m_document->bodyOrFrameset()) || m_styleSheetCandidateNodes.isEmptyIgnoringNullReferences()) {
+    if ((createdByParser && m_document->bodyOrFrameset()) || m_styleSheetCandidateNodes.computeIsEmpty()) {
         m_styleSheetCandidateNodes.add(node);
         return;
     }
@@ -485,7 +494,7 @@ auto Scope::collectActiveStyleSheets() -> ActiveStyleSheetCollection
         return sheet.title().isEmpty() || sheet.title() == documentScope().m_preferredStylesheetSetName;
     };
 
-    for (auto& adoptedStyleSheet : treeScope().adoptedStyleSheets()) {
+    for (Ref adoptedStyleSheet : treeScope().adoptedStyleSheets()) {
         if (!canActivateAdoptedStyleSheet(adoptedStyleSheet.get()))
             continue;
         sheets.append(adoptedStyleSheet.get());
@@ -556,7 +565,7 @@ void Scope::updateActiveStyleSheets(UpdateType updateType)
     RELEASE_ASSERT(!m_isUpdatingStyleResolver);
     ASSERT(!m_pendingUpdate);
 
-    if (!m_document->hasLivingRenderTree())
+    if (!m_document->canEverRender())
         return;
 
     if (m_document->inStyleRecalc() || m_document->inRenderTreeUpdate()) {
@@ -573,7 +582,7 @@ void Scope::updateActiveStyleSheets(UpdateType updateType)
     Vector<Ref<CSSStyleSheet>> activeCSSStyleSheets;
 
     if (!isForUserAgentShadowTree()) {
-        activeCSSStyleSheets.appendVector(m_document->extensionStyleSheets().injectedAuthorStyleSheets());
+        activeCSSStyleSheets.appendVector(protect(m_document->extensionStyleSheets())->injectedAuthorStyleSheets());
         activeCSSStyleSheets.appendVector(m_document->extensionStyleSheets().authorStyleSheetsForTesting());
     }
 
@@ -704,8 +713,9 @@ void Scope::flushPendingDescendantUpdates()
     ASSERT(m_hasDescendantWithPendingUpdate);
     ASSERT(!m_shadowRoot);
     ScriptDisallowedScope::InMainThread scriptDisallowedScope;
-    for (auto& descendantShadowRoot : m_document->inDocumentShadowRoots())
-        const_cast<ShadowRoot&>(descendantShadowRoot).styleScope().flushPendingUpdate();
+    for (auto& descendantShadowRoot : m_document->inDocumentShadowRoots()) {
+        protect(const_cast<ShadowRoot&>(descendantShadowRoot).styleScope())->flushPendingUpdate();
+    }
     m_hasDescendantWithPendingUpdate = false;
 }
 
@@ -771,7 +781,7 @@ void Scope::didChangeViewportSize()
         for (Ref descendantShadowRoot : m_document->inDocumentShadowRoots()) {
             if (descendantShadowRoot->mode() == ShadowRootMode::UserAgent)
                 continue;
-            const_cast<ShadowRoot&>(descendantShadowRoot.get()).styleScope().didChangeViewportSize();
+            protect(const_cast<ShadowRoot&>(descendantShadowRoot.get()).styleScope())->didChangeViewportSize();
         }
     }
 
@@ -791,8 +801,8 @@ void Scope::didChangeViewportSize()
     // FIXME: Ideally, we should save the list of elements that have viewport units and only iterate over those.
     for (RefPtr element = ElementTraversal::firstWithin(rootNode); element; element = ElementTraversal::nextIncludingPseudo(*element)) {
         bool styleableHasViewportUnitAnimation = Styleable::fromElement(*element).viewportSizeDidChange();
-        auto* renderer = element->renderer();
-        if (styleableHasViewportUnitAnimation || (renderer && renderer->style().usesViewportUnits()))
+        CheckedPtr renderer = element->renderer();
+        if (styleableHasViewportUnitAnimation || (renderer && element->styleUsesViewportUnits()))
             element->invalidateStyle();
     }
 }
@@ -801,8 +811,9 @@ void Scope::invalidateMatchedDeclarationsCache()
 {
     if (!m_shadowRoot) {
         ScriptDisallowedScope::InMainThread scriptDisallowedScope;
-        for (auto& descendantShadowRoot : m_document->inDocumentShadowRoots())
-            const_cast<ShadowRoot&>(descendantShadowRoot).styleScope().invalidateMatchedDeclarationsCache();
+        for (auto& descendantShadowRoot : m_document->inDocumentShadowRoots()) {
+            protect(const_cast<ShadowRoot&>(descendantShadowRoot).styleScope())->invalidateMatchedDeclarationsCache();
+        }
     }
 
     if (RefPtr resolver = resolverIfExists())
@@ -817,10 +828,10 @@ void Scope::pendingUpdateTimerFired()
 const Vector<Ref<StyleSheet>>& Scope::styleSheetsForStyleSheetList()
 {
     // FIXME: StyleSheetList content should be updated separately from style resolver updates.
-    if (m_document->hasLivingRenderTree())
+    if (m_document->canEverRender())
         flushPendingUpdate();
     else if (m_pendingUpdate) {
-        // Documents without a living render tree (e.g. created by DOMParser) can't do full
+        // Documents that never make renderers (e.g. created by DOMParser) can't do full
         // style updates but should still have an accessible styleSheets collection per spec.
         m_pendingUpdate = { };
         m_styleSheetsForStyleSheetList = collectActiveStyleSheets().styleSheetsForStyleSheetList;

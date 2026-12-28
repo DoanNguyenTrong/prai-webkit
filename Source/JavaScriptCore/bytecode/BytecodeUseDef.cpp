@@ -26,6 +26,8 @@
 #include "config.h"
 #include "BytecodeUseDef.h"
 
+#include "BytecodeOperandsForCheckpoint.h"
+
 namespace JSC {
 
 #define CALL_FUNCTOR(__arg) \
@@ -42,7 +44,7 @@ namespace JSC {
 #define USES USES_OR_DEFS
 #define DEFS USES_OR_DEFS
 
-void computeUsesForBytecodeIndexImpl(const JSInstruction* instruction, Checkpoint checkpoint, const ScopedLambda<void(VirtualRegister)>& functor)
+void computeUsesForBytecodeIndexImpl(const JSInstruction* instruction, Checkpoint checkpoint, NOESCAPE const ScopedLambda<void(VirtualRegister)>& functor, NOESCAPE const ScopedLambda<const BitVector&(unsigned)>& bitVector)
 {
     OpcodeID opcodeID = instruction->opcodeID();
 
@@ -86,7 +88,6 @@ void computeUsesForBytecodeIndexImpl(const JSInstruction* instruction, Checkpoin
     case op_jmp:
     case op_new_object:
     case op_new_promise:
-    case op_new_generator:
     case op_new_async_function_generator:
     case op_enter:
     case op_argument_count:
@@ -140,7 +141,6 @@ void computeUsesForBytecodeIndexImpl(const JSInstruction* instruction, Checkpoin
     USES(OpJneqPtr, value, specialPointer)
 
     USES(OpSetFunctionName, function, name)
-    USES(OpAsyncIteratorNext, next, iterator, driver)
     USES(OpLogShadowChickenTail, thisValue, scope)
 
     USES(OpPutByVal, base, property, value)
@@ -172,7 +172,6 @@ void computeUsesForBytecodeIndexImpl(const JSInstruction* instruction, Checkpoin
     USES(OpNewGeneratorFuncExp, scope)
     USES(OpNewAsyncFuncExp, scope)
     USES(OpCreateLexicalEnvironment, scope, symbolTable, initialValue)
-    USES(OpCreateGeneratorFrameEnvironment, scope, symbolTable, initialValue)
     USES(OpResolveScope, scope)
     USES(OpResolveScopeForHoistingFuncDeclInEval, scope)
     USES(OpGetFromScope, scope)
@@ -192,10 +191,10 @@ void computeUsesForBytecodeIndexImpl(const JSInstruction* instruction, Checkpoin
     USES(OpIsUndefinedOrNull, operand)
     USES(OpIsBoolean, operand)
     USES(OpIsNumber, operand)
-    USES(OpIsBigInt, operand)
     USES(OpIsObject, operand)
     USES(OpIsCellWithType, operand)
     USES(OpIsCallable, operand)
+    USES(OpIteratorCloseCheck, iterator, next, iterable)
     USES(OpIsConstructor, operand)
     USES(OpToNumber, operand)
     USES(OpToNumeric, operand)
@@ -267,6 +266,13 @@ void computeUsesForBytecodeIndexImpl(const JSInstruction* instruction, Checkpoin
         useAtEachCheckpoint(bytecode.m_callee, bytecode.m_thisValue, bytecode.m_arguments);
         return;
     }
+    case op_call_varargs_with_spread: {
+        auto bytecode = instruction->as<OpCallVarargsWithSpread>();
+        useAtEachCheckpoint(bytecode.m_callee, bytecode.m_thisValue);
+        // The interleaved arguments live in the sequential m_argv range, like op_new_array_with_spread's.
+        handleNewArrayLike(bytecode);
+        return;
+    }
     case op_tail_call_varargs: {
         auto bytecode = instruction->as<OpTailCallVarargs>();
         useAtEachCheckpoint(bytecode.m_callee, bytecode.m_thisValue, bytecode.m_arguments);
@@ -291,6 +297,16 @@ void computeUsesForBytecodeIndexImpl(const JSInstruction* instruction, Checkpoin
     USES(OpPutInternalField, base, value)
 
     USES(OpYield, argument)
+    USES(OpRestoreGeneratorLocals, frame)
+
+    case op_save_generator_locals: {
+        auto bytecode = instruction->as<OpSaveGeneratorLocals>();
+        functor(bytecode.m_frame);
+        bitVector(bytecode.m_liveLocals).forEachSetBit([&](size_t index) {
+            functor(virtualRegisterForLocal(index));
+        });
+        return;
+    }
 
     USES(OpEnumeratorNext, mode, index, base, enumerator)
     USES(OpEnumeratorGetByVal, base, mode, propertyName, index, enumerator)
@@ -316,6 +332,18 @@ void computeUsesForBytecodeIndexImpl(const JSInstruction* instruction, Checkpoin
         auto bytecode = instruction->as<OpIteratorNext>();
         useAtEachCheckpoint(bytecode.m_iterator, bytecode.m_next);
         useAtEachCheckpointStartingWith(OpIteratorNext::computeNext, bytecode.m_iterable);
+        return;
+    }
+
+    case op_async_iterator_next: {
+        auto bytecode = instruction->as<OpAsyncIteratorNext>();
+        functor(bytecode.m_next);
+        functor(bytecode.m_iterator);
+        functor(bytecode.m_driver);
+        // The resume value isn't a stored field (see BytecodeList.rb); it's call argument index 1,
+        // derived from m_stackOffset, and only present when m_hasValue.
+        if (bytecode.m_hasValue)
+            functor(resumeValueOperandFor(bytecode));
         return;
     }
 
@@ -373,7 +401,7 @@ void computeUsesForBytecodeIndexImpl(const JSInstruction* instruction, Checkpoin
     }
 }
 
-void computeDefsForBytecodeIndexImpl(unsigned numVars, const JSInstruction* instruction, Checkpoint checkpoint, const ScopedLambda<void(VirtualRegister)>& functor)
+void computeDefsForBytecodeIndexImpl(unsigned numVars, const JSInstruction* instruction, Checkpoint checkpoint, NOESCAPE const ScopedLambda<void(VirtualRegister)>& functor, NOESCAPE const ScopedLambda<const BitVector&(unsigned)>& bitVector)
 {
 
     auto defAt = [&] (Checkpoint target, VirtualRegister operand) {
@@ -446,6 +474,7 @@ void computeDefsForBytecodeIndexImpl(unsigned numVars, const JSInstruction* inst
     case op_log_shadow_chicken_prologue:
     case op_log_shadow_chicken_tail:
     case op_yield:
+    case op_save_generator_locals:
     case op_nop:
     case op_unreachable:
     case op_super_sampler_begin:
@@ -460,7 +489,6 @@ void computeDefsForBytecodeIndexImpl(unsigned numVars, const JSInstruction* inst
     DEFS(OpGetParentScope, dst)
     DEFS(OpPushWithScope, dst)
     DEFS(OpCreateLexicalEnvironment, dst)
-    DEFS(OpCreateGeneratorFrameEnvironment, dst)
     DEFS(OpResolveScope, dst)
     DEFS(OpResolveScopeForHoistingFuncDeclInEval, dst)
     DEFS(OpStrcat, dst)
@@ -489,6 +517,11 @@ void computeDefsForBytecodeIndexImpl(unsigned numVars, const JSInstruction* inst
     case op_call_varargs: {
         auto bytecode = instruction->as<OpCallVarargs>();
         defAt(OpCallVarargs::makeCall, bytecode.m_dst);
+        return;
+    }
+    case op_call_varargs_with_spread: {
+        auto bytecode = instruction->as<OpCallVarargsWithSpread>();
+        defAt(OpCallVarargsWithSpread::makeCall, bytecode.m_dst);
         return;
     }
     case op_tail_call_varargs: {
@@ -531,10 +564,10 @@ void computeDefsForBytecodeIndexImpl(unsigned numVars, const JSInstruction* inst
     DEFS(OpIsUndefinedOrNull, dst)
     DEFS(OpIsBoolean, dst)
     DEFS(OpIsNumber, dst)
-    DEFS(OpIsBigInt, dst)
     DEFS(OpIsObject, dst)
     DEFS(OpIsCellWithType, dst)
     DEFS(OpIsCallable, dst)
+    DEFS(OpIteratorCloseCheck, iterator)
     DEFS(OpIsConstructor, dst)
     DEFS(OpInById, dst)
     DEFS(OpInByVal, dst)
@@ -577,7 +610,6 @@ void computeDefsForBytecodeIndexImpl(unsigned numVars, const JSInstruction* inst
     DEFS(OpMov, dst)
     DEFS(OpNewObject, dst)
     DEFS(OpNewPromise, dst)
-    DEFS(OpNewGenerator, dst)
     DEFS(OpNewAsyncFunctionGenerator, dst)
     DEFS(OpToThis, srcDst)
     DEFS(OpGetScope, dst)
@@ -618,6 +650,7 @@ void computeDefsForBytecodeIndexImpl(unsigned numVars, const JSInstruction* inst
     case op_iterator_next: {
         auto bytecode = instruction->as<OpIteratorNext>();
 
+        defAt(OpIteratorNext::computeNext, bytecode.m_next);
         defAt(OpIteratorNext::getDone, bytecode.m_done);
         // We need to claim we set m_value here because we could early exit from the bytecode if we are done.
         defAt(OpIteratorNext::getDone, bytecode.m_value);
@@ -629,6 +662,14 @@ void computeDefsForBytecodeIndexImpl(unsigned numVars, const JSInstruction* inst
     case op_enter: {
         for (unsigned i = numVars; i--;)
             functor(virtualRegisterForLocal(i));
+        return;
+    }
+
+    case op_restore_generator_locals: {
+        auto bytecode = instruction->as<OpRestoreGeneratorLocals>();
+        bitVector(bytecode.m_liveLocals).forEachSetBit([&](size_t index) {
+            functor(virtualRegisterForLocal(index));
+        });
         return;
     }
 

@@ -26,13 +26,13 @@
 #include "config.h"
 
 #include <JavaScriptCore/InitializeThreading.h>
-#include <WebCore/ComplexTextController.h>
+#include <WebCore/FontCascade.h>
 #include <WebCore/FontCascadeFonts.h>
 #include <WebCore/FontCascadeInlines.h>
 #include <WebCore/TextRun.h>
-#include <WebCore/WidthIterator.h>
 #include <wtf/MainThread.h>
 #include <wtf/RunLoop.h>
+#include <wtf/unicode/CharacterNames.h>
 
 using namespace WebCore;
 
@@ -56,21 +56,21 @@ TEST(MonospaceFontsTest, EnsureMonospaceFontInvariants)
             FontPlatformData platformData(ctFont.get(), 16.0);
             FontCascade fontCascade(platformData);
             if (fontCascade.canTakeFixedPitchFastContentMeasuring()) {
+                TextRun::Parameters preservedWhitespace { .spacing = { .tabSize = TabSize { 8 } } };
                 for (uint32_t character = 0; character <= UINT16_MAX; ++character) {
                     const char16_t ch = character;
                     StringView content(span(ch));
-                    if (fontCascade.codePath(TextRun(content)) == FontCascade::CodePath::Complex)
+                    if (fontCascade.codePathForShaping(TextRun(content)) == FontCascade::CodePath::Complex)
                         continue;
-                    constexpr bool whitespaceIsCollapsed = false;
-                    if (!WidthIterator::characterCanUseSimplifiedTextMeasuring(character, whitespaceIsCollapsed))
+                    auto analysis = fontCascade.analyze(content);
+                    if (analysis.mayUseFallbackFonts())
                         continue;
-                    auto glyphData = fontCascade.glyphDataForCharacter(character, false);
-                    if (!glyphData.isValid() || glyphData.font != &fontCascade.primaryFont())
+                    if (character == newlineCharacter || character == carriageReturn)
                         continue;
                     fontCascade.fonts()->glyphGeometryCache().clear();
-                    float width = fontCascade.widthForSimpleTextWithFixedPitch(content, whitespaceIsCollapsed);
+                    float width = fontCascade.width(content, preservedWhitespace, analysis);
                     fontCascade.fonts()->glyphGeometryCache().clear();
-                    float originalWidth = fontCascade.widthForTextUsingSimplifiedMeasuring(content);
+                    float originalWidth = fontCascade.width(TextRun { content, preservedWhitespace });
                     EXPECT_EQ(originalWidth , width);
                 }
                 {
@@ -78,11 +78,10 @@ TEST(MonospaceFontsTest, EnsureMonospaceFontInvariants)
                         ' ', ' ', 'a'
                     };
                     StringView content(characters);
-                    constexpr bool whitespaceIsCollapsed = false;
                     fontCascade.fonts()->glyphGeometryCache().clear();
-                    float width = fontCascade.widthForSimpleTextWithFixedPitch(content, whitespaceIsCollapsed);
+                    float width = fontCascade.width(content, preservedWhitespace, fontCascade.analyze(content));
                     fontCascade.fonts()->glyphGeometryCache().clear();
-                    float originalWidth = fontCascade.widthForTextUsingSimplifiedMeasuring(content);
+                    float originalWidth = fontCascade.width(TextRun { content, preservedWhitespace });
                     EXPECT_EQ(originalWidth , width);
                 }
             }

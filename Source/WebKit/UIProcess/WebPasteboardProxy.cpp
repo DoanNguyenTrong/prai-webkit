@@ -62,6 +62,9 @@ void WebPasteboardProxy::addWebProcessProxy(WebProcessProxy& webProcessProxy)
 void WebPasteboardProxy::removeWebProcessProxy(WebProcessProxy& webProcessProxy)
 {
     m_webProcessProxySet.remove(webProcessProxy);
+#if PLATFORM(MAC)
+    m_userInitiatedCopyGrants.remove(webProcessProxy);
+#endif
 }
 
 RefPtr<WebProcessProxy> WebPasteboardProxy::webProcessProxyForConnection(IPC::Connection& connection) const
@@ -75,7 +78,7 @@ RefPtr<WebProcessProxy> WebPasteboardProxy::webProcessProxyForConnection(IPC::Co
 
 #if !PLATFORM(COCOA)
 
-#if !PLATFORM(GTK) && !PLATFORM(WPE)
+#if !PLATFORM(GTK) && !PLATFORM(WPE) && !PLATFORM(WIN)
 void WebPasteboardProxy::typesSafeForDOMToReadAndWrite(IPC::Connection&, const String&, const String&, std::optional<WebPageProxyIdentifier>, CompletionHandler<void(Vector<String>&&)>&& completionHandler)
 {
     completionHandler({ });
@@ -112,7 +115,7 @@ void WebPasteboardProxy::readBufferFromPasteboard(IPC::Connection&, std::optiona
 }
 #endif
 
-#if !USE(LIBWPE) || PLATFORM(WPE)
+#if (!USE(LIBWPE) || PLATFORM(WPE)) && !PLATFORM(WIN)
 
 void WebPasteboardProxy::readStringFromPasteboard(IPC::Connection&, uint64_t, const String&, const String&, std::optional<WebPageProxyIdentifier>, CompletionHandler<void(String&&)>&& completionHandler)
 {

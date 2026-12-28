@@ -85,6 +85,7 @@ void SpeechSynthesis::setPlatformSynthesizer(Ref<PlatformSpeechSynthesizer>&& sy
     if (m_voiceList)
         m_voiceList = std::nullopt;
     m_utteranceQueue.clear();
+    stopWaitingUntilMediaCanStart();
     // Finish current utterance.
     speakingErrorOccurred();
     m_isPaused = false;
@@ -121,8 +122,8 @@ const Vector<Ref<SpeechSynthesisVoice>>& SpeechSynthesis::getVoices()
     // If the voiceList is empty, that's the cue to get the voices from the platform again.
     RefPtr speechSynthesisClient = m_speechSynthesisClient.get();
     auto& voiceList = speechSynthesisClient ? speechSynthesisClient->voiceList() : protect(ensurePlatformSpeechSynthesizer())->voiceList();
-    m_voiceList = voiceList.map([](auto& voice) {
-        return SpeechSynthesisVoice::create(protect(voice));
+    m_voiceList = voiceList.map([](const Ref<PlatformSpeechSynthesisVoice>& voice) {
+        return SpeechSynthesisVoice::create(voice);
     });
 
     return *m_voiceList;
@@ -138,7 +139,10 @@ bool SpeechSynthesis::speaking() const
 bool SpeechSynthesis::pending() const
 {
     // This is true if there are any utterances that have not started.
-    // That means there will be more than one in the queue.
+    // Normally that means there will be more than one in the queue, but if we are
+    // waiting for the page to allow media to start, even the first one has not started.
+    if (m_isWaitingUntilMediaCanStart)
+        return !m_utteranceQueue.isEmpty();
     return m_utteranceQueue.size() > 1;
 }
 
@@ -159,6 +163,42 @@ void SpeechSynthesis::startSpeakingImmediately(SpeechSynthesisUtterance& utteran
         protect(ensurePlatformSpeechSynthesizer())->speak(&utterance.platformUtterance());
 }
 
+void SpeechSynthesis::startSpeakingOrWaitUntilMediaCanStart(SpeechSynthesisUtterance& utterance)
+{
+    RefPtr document = dynamicDowncast<Document>(scriptExecutionContext());
+    RefPtr page = document ? document->page() : nullptr;
+    if (!page || page->canStartMedia()) {
+        startSpeakingImmediately(utterance);
+        return;
+    }
+
+    ASSERT(!m_isWaitingUntilMediaCanStart);
+    m_isWaitingUntilMediaCanStart = true;
+    document->addMediaCanStartListener(*this);
+}
+
+void SpeechSynthesis::stopWaitingUntilMediaCanStart()
+{
+    if (!m_isWaitingUntilMediaCanStart)
+        return;
+
+    m_isWaitingUntilMediaCanStart = false;
+    if (RefPtr document = dynamicDowncast<Document>(scriptExecutionContext()))
+        document->removeMediaCanStartListener(*this);
+}
+
+void SpeechSynthesis::mediaCanStart(Document& document)
+{
+    ASSERT_UNUSED(document, &document == scriptExecutionContext());
+    ASSERT(m_isWaitingUntilMediaCanStart);
+    m_isWaitingUntilMediaCanStart = false;
+
+    if (m_currentSpeechUtterance || m_utteranceQueue.isEmpty())
+        return;
+
+    startSpeakingImmediately(protect(m_utteranceQueue.first()->utterance()));
+}
+
 void SpeechSynthesis::speak(SpeechSynthesisUtterance& utterance)
 {
     // Like Audio, we should require that the user interact to start a speech synthesis session.
@@ -169,10 +209,10 @@ void SpeechSynthesis::speak(SpeechSynthesisUtterance& utterance)
         return;
 #endif
 
-    m_utteranceQueue.append(utterance);
+    m_utteranceQueue.append(makeUniqueRef<SpeechSynthesisUtteranceActivity>(utterance));
     // If the queue was empty, speak this immediately and add it to the queue.
     if (m_utteranceQueue.size() == 1)
-        startSpeakingImmediately(m_utteranceQueue.first());
+        startSpeakingOrWaitUntilMediaCanStart(protect(m_utteranceQueue.first()->utterance()));
 }
 
 void SpeechSynthesis::cancel()
@@ -183,6 +223,7 @@ void SpeechSynthesis::cancel()
     // Clear m_utteranceQueue before calling cancel to avoid picking up new utterances
     // on completion callback
     auto utteranceQueue = WTF::move(m_utteranceQueue);
+    stopWaitingUntilMediaCanStart();
     if (RefPtr speechSynthesisClient = m_speechSynthesisClient.get())
         speechSynthesisClient->cancel();
     else if (RefPtr platformSpeechSynthesizer = m_platformSpeechSynthesizer)
@@ -196,10 +237,11 @@ void SpeechSynthesis::cancel()
 
     // Trigger canceled events for queued utterances
     while (!utteranceQueue.isEmpty()) {
-        const auto utterance = utteranceQueue.takeFirst();
+        auto activity = utteranceQueue.takeFirst();
+        Ref utterance = activity->utterance();
         // Current utterance is handled in platform cancel()
         if (current.get() != utterance.ptr())
-            utterance.get().errorEventOccurred(eventNames().errorEvent, SpeechSynthesisErrorCode::Canceled);
+            utterance->errorEventOccurred(eventNames().errorEvent, SpeechSynthesisErrorCode::Canceled);
     }
 
     current = nullptr;
@@ -228,7 +270,9 @@ void SpeechSynthesis::resumeSynthesis()
 void SpeechSynthesis::handleSpeakingCompleted(SpeechSynthesisUtterance& utterance, bool errorOccurred)
 {
     // Ignore callbacks for stale utterances. This can happen when cancel() is called
-    // and a new utterance is queued before the platform's async cancel callback fires.
+    // and a new utterance is queued before the platform's async cancel callback fires, or when
+    // stopPlatformSpeech() already cleared m_currentSpeechUtterance and the platform cancel()
+    // fired this callback synchronously (e.g. the mock).
     if (!m_currentSpeechUtterance || &utterance != currentSpeechUtterance())
         return;
 
@@ -242,12 +286,14 @@ void SpeechSynthesis::handleSpeakingCompleted(SpeechSynthesisUtterance& utteranc
         utterance.eventOccurred(eventNames().endEvent, 0, 0, String());
 
     if (m_utteranceQueue.size()) {
-        Ref<SpeechSynthesisUtterance> firstUtterance = m_utteranceQueue.takeFirst();
-        ASSERT(&utterance == firstUtterance.ptr());
+        auto firstUtterance = m_utteranceQueue.takeFirst();
+        ASSERT(&utterance == &firstUtterance->utterance());
 
         // Start the next job if there is one pending.
-        if (!m_utteranceQueue.isEmpty())
-            startSpeakingImmediately(m_utteranceQueue.first());
+        if (!m_utteranceQueue.isEmpty()) {
+            Ref nextUtterance = m_utteranceQueue.first()->utterance();
+            startSpeakingImmediately(nextUtterance.get());
+        }
     }
 }
 
@@ -274,42 +320,42 @@ void SpeechSynthesis::didStartSpeaking()
 {
     if (!m_currentSpeechUtterance)
         return;
-    didStartSpeaking(currentSpeechUtterance()->platformUtterance());
+    didStartSpeaking(protect(currentSpeechUtterance()->platformUtterance()));
 }
 
 void SpeechSynthesis::didFinishSpeaking()
 {
     if (!m_currentSpeechUtterance)
         return;
-    didFinishSpeaking(currentSpeechUtterance()->platformUtterance());
+    didFinishSpeaking(protect(currentSpeechUtterance()->platformUtterance()));
 }
 
 void SpeechSynthesis::didPauseSpeaking()
 {
     if (!m_currentSpeechUtterance)
         return;
-    didPauseSpeaking(currentSpeechUtterance()->platformUtterance());
+    didPauseSpeaking(protect(currentSpeechUtterance()->platformUtterance()));
 }
 
 void SpeechSynthesis::didResumeSpeaking()
 {
     if (!m_currentSpeechUtterance)
         return;
-    didResumeSpeaking(currentSpeechUtterance()->platformUtterance());
+    didResumeSpeaking(protect(currentSpeechUtterance()->platformUtterance()));
 }
 
 void SpeechSynthesis::speakingErrorOccurred()
 {
     if (!m_currentSpeechUtterance)
         return;
-    speakingErrorOccurred(currentSpeechUtterance()->platformUtterance());
+    speakingErrorOccurred(protect(currentSpeechUtterance()->platformUtterance()));
 }
 
 void SpeechSynthesis::boundaryEventOccurred(bool wordBoundary, unsigned charIndex, unsigned charLength)
 {
     if (!m_currentSpeechUtterance)
         return;
-    boundaryEventOccurred(currentSpeechUtterance()->platformUtterance(), wordBoundary ? SpeechBoundary::SpeechWordBoundary : SpeechBoundary::SpeechSentenceBoundary, charIndex, charLength);
+    boundaryEventOccurred(protect(currentSpeechUtterance()->platformUtterance()), wordBoundary ? SpeechBoundary::SpeechWordBoundary : SpeechBoundary::SpeechSentenceBoundary, charIndex, charLength);
 }
 
 void SpeechSynthesis::voicesChanged()
@@ -382,6 +428,7 @@ void SpeechSynthesis::stopPlatformSpeech()
     // late completion callback from the platform will see m_currentSpeechUtterance == nullptr
     // and be ignored by handleSpeakingCompleted().
     m_utteranceQueue.clear();
+    stopWaitingUntilMediaCanStart();
     m_currentSpeechUtterance = nullptr;
     m_isPaused = false;
     if (RefPtr speechSynthesisClient = m_speechSynthesisClient.get())

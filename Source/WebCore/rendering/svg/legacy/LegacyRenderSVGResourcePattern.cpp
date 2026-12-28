@@ -42,7 +42,7 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(LegacyRenderSVGResourcePattern);
 
-LegacyRenderSVGResourcePattern::LegacyRenderSVGResourcePattern(SVGPatternElement& element, Style::ComputedStyle&& style)
+LegacyRenderSVGResourcePattern::LegacyRenderSVGResourcePattern(SVGPatternElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : LegacyRenderSVGResourceContainer(Type::LegacySVGResourcePattern, element, WTF::move(style))
 {
 }
@@ -77,7 +77,7 @@ void LegacyRenderSVGResourcePattern::collectPatternAttributes(PatternAttributes&
 
     while (current) {
         Ref pattern = current->patternElement();
-        pattern->collectPatternAttributes(attributes);
+        pattern->collectOwnPatternAttributes(attributes);
 
         auto* resources = SVGResourcesCache::cachedResourcesForRenderer(*current);
         ASSERT_IMPLIES(resources && resources->linkedResource(), is<LegacyRenderSVGResourcePattern>(resources->linkedResource()));
@@ -89,8 +89,7 @@ PatternData* LegacyRenderSVGResourcePattern::buildPattern(RenderElement& rendere
 {
     ASSERT(!m_shouldCollectPatternAttributes);
 
-    PatternData* currentData = m_patternMap.get(renderer);
-    if (currentData && currentData->pattern)
+    if (auto* currentData = m_patternMap.get(renderer))
         return currentData;
 
     // If we couldn't determine the pattern content element root, stop here.
@@ -122,32 +121,37 @@ PatternData* LegacyRenderSVGResourcePattern::buildPattern(RenderElement& rendere
 
     auto tileImageSize = tileImage->logicalSize();
 
+    // The tile is not drawn again, so keep it as an image.
+    RefPtr tileNativeImage = ImageBuffer::sinkIntoNativeImage(WTF::move(tileImage));
+    if (!tileNativeImage)
+        return nullptr;
+
     // Compute pattern space transformation.
-    auto patternData = makeUnique<PatternData>();
-    patternData->transform.translate(tileBoundaries.location());
-    patternData->transform.scale(tileBoundaries.size() / tileImageSize);
+    AffineTransform transform;
+    transform.translate(tileBoundaries.location());
+    transform.scale(tileBoundaries.size() / tileImageSize);
 
     AffineTransform patternTransform = m_attributes.patternTransform();
     if (!patternTransform.isInvertible())
         return nullptr;
 
     if (!patternTransform.isIdentity())
-        patternData->transform = patternTransform * patternData->transform;
+        transform = patternTransform * transform;
 
-    // Account for text drawing resetting the context to non-scaled, see SVGInlineTextBox::paintTextWithShadows.
+    // Account for text drawing resetting the context to non-scaled, see SVGTextBoxPainter::paintTextWithShadows.
     if (resourceMode.contains(RenderSVGResourceMode::ApplyToText)) {
         auto textScale = computeTextPaintingScale(renderer);
         if (textScale != 1)
-            patternData->transform.scale(textScale);
+            transform.scale(textScale);
     }
 
     // Build pattern.
-    patternData->pattern = Pattern::create({ tileImage.releaseNonNull() }, { true, true, patternData->transform });
+    Ref patternData = PatternData::create(Pattern::create(tileNativeImage.releaseNonNull(), { true, true, transform }), transform);
 
     // Various calls above may trigger invalidations in some fringe cases (ImageBuffer allocation
     // failures in the SVG image cache for example). To avoid having our PatternData deleted by
     // removeAllClientsFromCacheAndMarkForInvalidation(), we only make it visible in the cache at the very end.
-    return m_patternMap.set(renderer, WTF::move(patternData)).iterator->value.get();
+    return m_patternMap.set(renderer, WTF::move(patternData)).iterator->value.ptr();
 }
 
 auto LegacyRenderSVGResourcePattern::applyResource(RenderElement& renderer, const Style::ComputedStyle& style, GraphicsContext*& context, OptionSet<RenderSVGResourceMode> resourceMode) -> OptionSet<ApplyResult>
@@ -169,7 +173,7 @@ auto LegacyRenderSVGResourcePattern::applyResource(RenderElement& renderer, cons
     if (m_attributes.patternUnits() == SVGUnitTypes::SVG_UNIT_TYPE_OBJECTBOUNDINGBOX && objectBoundingBox.isEmpty())
         return { };
 
-    PatternData* patternData = buildPattern(renderer, resourceMode, *context);
+    RefPtr patternData = buildPattern(renderer, resourceMode, *context);
     if (!patternData)
         return { };
 
@@ -178,30 +182,26 @@ auto LegacyRenderSVGResourcePattern::applyResource(RenderElement& renderer, cons
 
     if (resourceMode.contains(RenderSVGResourceMode::ApplyToFill)) {
         context->setAlpha(Style::evaluate<float>(style.fillOpacity()));
-        context->setFillPattern(*patternData->pattern);
+        context->setFillPattern(patternData->pattern());
         context->setFillRule(style.fillRule());
-    } else if (resourceMode.contains(RenderSVGResourceMode::ApplyToStroke)) {
-        if (style.vectorEffect() == VectorEffect::NonScalingStroke)
-            patternData->pattern->setPatternSpaceTransform(transformOnNonScalingStroke(&renderer, patternData->transform));
-        context->setAlpha(Style::evaluate<float>(style.strokeOpacity()));
-        context->setStrokePattern(*patternData->pattern);
-        SVGRenderSupport::applyStrokeStyleToContext(*context, style, renderer);
-    }
-
-    if (resourceMode.contains(RenderSVGResourceMode::ApplyToText)) {
-        if (resourceMode.contains(RenderSVGResourceMode::ApplyToFill)) {
+        if (resourceMode.contains(RenderSVGResourceMode::ApplyToText))
             context->setTextDrawingMode(TextDrawingMode::Fill);
-
-#if USE(CG)
-            context->applyFillPattern();
-#endif
-        } else if (resourceMode.contains(RenderSVGResourceMode::ApplyToStroke)) {
-            context->setTextDrawingMode(TextDrawingMode::Stroke);
-
-#if USE(CG)
-            context->applyStrokePattern();
-#endif
+    } else if (resourceMode.contains(RenderSVGResourceMode::ApplyToStroke)) {
+        Ref pattern = patternData->pattern();
+        if (style.vectorEffect() == VectorEffect::NonScalingStroke) {
+            auto strokeTransform = transformOnNonScalingStroke(&renderer, patternData->transform());
+            RefPtr nonScalingStrokePattern = patternData->nonScalingStrokePattern();
+            if (!nonScalingStrokePattern || nonScalingStrokePattern->patternSpaceTransform() != strokeTransform) {
+                nonScalingStrokePattern = pattern->withPatternSpaceTransform(strokeTransform);
+                patternData->setNonScalingStrokePattern(*nonScalingStrokePattern);
+            }
+            pattern = nonScalingStrokePattern.releaseNonNull();
         }
+        context->setAlpha(Style::evaluate<float>(style.strokeOpacity()));
+        context->setStrokePattern(WTF::move(pattern));
+        if (resourceMode.contains(RenderSVGResourceMode::ApplyToText))
+            context->setTextDrawingMode(TextDrawingMode::Stroke);
+        SVGRenderSupport::applyStrokeStyleToContext(*context, style, renderer);
     }
 
     return { ApplyResult::ResourceApplied };
@@ -271,11 +271,12 @@ RefPtr<ImageBuffer> LegacyRenderSVGResourcePattern::createTileImage(GraphicsCont
 
     // Draw the content into the ImageBuffer.
     for (Ref child : childrenOfType<SVGElement>(*attributes.patternContentElement())) {
-        if (!child->renderer())
+        CheckedPtr renderer = child->renderer();
+        if (!renderer)
             continue;
-        if (child->renderer()->needsLayout())
+        if (renderer->needsLayout())
             return nullptr;
-        SVGRenderingContext::renderSubtreeToContext(tileImageContext, *child->renderer(), contentTransformation);
+        SVGRenderingContext::renderSubtreeToContext(tileImageContext, *renderer, contentTransformation);
     }
 
     return tileImage;

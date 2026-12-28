@@ -54,6 +54,7 @@ cocoa/MediaToolboxSoftLink.cpp
 cocoa/NaturalLanguageSoftLink.mm @nonARC
 cocoa/OpenGLSoftLinkCocoa.mm @nonARC
 cocoa/PassKitSoftLink.mm @nonARC
+cocoa/PDFKitSoftLink.mm @nonARC
 cocoa/QuartzCoreSoftLink.mm @nonARC
 cocoa/RevealSoftLink.mm @nonARC
 cocoa/ScreenTimeSoftLink.mm @nonARC
@@ -92,7 +93,6 @@ system/cocoa/SleepDisablerCocoa.cpp
 system/mac/DefaultSearchProvider.cpp
 system/mac/PopupMenu.mm @nonARC
 system/mac/SystemSleepListenerMac.mm @nonARC
-system/mac/WebPanel.mm @nonARC
 
 text/ios/TextEncodingRegistryIOS.mm @nonARC
 

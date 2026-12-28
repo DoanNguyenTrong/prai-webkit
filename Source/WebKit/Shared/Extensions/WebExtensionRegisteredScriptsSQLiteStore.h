@@ -27,12 +27,13 @@
 
 #include "WebExtensionSQLiteRow.h"
 #include "WebExtensionSQLiteStore.h"
+#include "WebKitSharedExportMacros.h"
 #include <wtf/Forward.h>
 #include <wtf/Noncopyable.h>
 
 namespace WebKit {
 
-class WebExtensionRegisteredScriptsSQLiteStore final : public WebExtensionSQLiteStore {
+class WEBKIT_SHARED_EXPORT WebExtensionRegisteredScriptsSQLiteStore final : public WebExtensionSQLiteStore {
     WTF_MAKE_TZONE_ALLOCATED(WebExtensionRegisteredScriptsSQLiteStore);
 
 public:
@@ -44,7 +45,7 @@ public:
     virtual ~WebExtensionRegisteredScriptsSQLiteStore() = default;
 
     void addScripts(Vector<Ref<JSON::Object>> scripts, CompletionHandler<void(const String& errorMessage)>&&);
-    void deleteScriptsWithIDs(Vector<String> ids, CompletionHandler<void(const String& errorMessage)>&&);
+    void deleteScriptsWithIDs(const Vector<String>& ids, CompletionHandler<void(const String& errorMessage)>&&);
     void getScripts(CompletionHandler<void(Vector<Ref<JSON::Object>> scripts, const String& errorMessage)>&&);
     void updateScripts(Vector<Ref<JSON::Object>> scripts, CompletionHandler<void(const String& errorMessage)>&&);
 
@@ -64,7 +65,9 @@ private:
     Vector<Ref<JSON::Object>> getKeysAndValuesFromRowIterator(Ref<WebExtensionSQLiteRowEnumerator> rows);
     void insertScript(const String& scriptID, const String& scriptData, Ref<WebExtensionSQLiteDatabase>, String& errorMessage);
 
+#if PLATFORM(COCOA)
     void migrateData();
+#endif
 };
 
 } // namespace WebKit

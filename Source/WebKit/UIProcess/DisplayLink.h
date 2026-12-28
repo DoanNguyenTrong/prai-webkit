@@ -34,10 +34,11 @@
 #include <wtf/CheckedPtr.h>
 #include <wtf/HashMap.h>
 #include <wtf/Lock.h>
+#include <wtf/RetainPtr.h>
 #include <wtf/TZoneMalloc.h>
 
 #if PLATFORM(MAC)
-#include <WebCore/CoreVideoExtras.h>
+#include <CoreVideo/CVDisplayLink.h>
 #endif
 
 #if PLATFORM(GTK) || PLATFORM(WPE)
@@ -70,7 +71,10 @@ public:
     WebCore::PlatformDisplayID displayID() const { return m_displayID; }
     WebCore::FramesPerSecond nominalFramesPerSecond() const { return m_displayNominalFramesPerSecond; }
 
-    void NODELETE displayPropertiesChanged();
+#if PLATFORM(MAC)
+    bool displayPropertiesChanged();
+    bool setNominalFramesPerSecondForTesting(WebCore::FramesPerSecond);
+#endif
 
     void addObserver(Client&, DisplayLinkObserverID, WebCore::FramesPerSecond);
     void removeObserver(Client&, DisplayLinkObserverID);
@@ -91,6 +95,7 @@ private:
 #if PLATFORM(MAC)
     static CVReturn displayLinkCallback(CVDisplayLinkRef, const CVTimeStamp*, const CVTimeStamp*, CVOptionFlags, CVOptionFlags*, void* data);
     static WebCore::FramesPerSecond nominalFramesPerSecondFromDisplayLink(CVDisplayLinkRef);
+    bool setNominalFramesPerSecond(WebCore::FramesPerSecond);
 #endif
     void notifyObserversDisplayDidRefresh();
 
@@ -113,10 +118,10 @@ private:
     };
 
 #if PLATFORM(MAC)
-    RefPtr<__CVDisplayLink> m_displayLink;
+    RetainPtr<CVDisplayLinkRef> m_displayLink;
 #endif
 #if PLATFORM(GTK) || PLATFORM(WPE)
-    std::unique_ptr<DisplayVBlankMonitor> m_vblankMonitor;
+    const std::unique_ptr<DisplayVBlankMonitor> m_vblankMonitor;
     unsigned m_fpsThrottleRatio { 1 };
     unsigned m_fpsThrottleCallCounter { 0 };
 #endif
@@ -134,7 +139,7 @@ private:
 class DisplayLinkCollection {
 public:
     DisplayLink& displayLinkForDisplay(WebCore::PlatformDisplayID) LIFETIME_BOUND;
-    DisplayLink* NODELETE existingDisplayLinkForDisplay(WebCore::PlatformDisplayID) const LIFETIME_BOUND;
+    NODELETE DisplayLink* existingDisplayLinkForDisplay(WebCore::PlatformDisplayID) const LIFETIME_BOUND;
 
     std::optional<unsigned> nominalFramesPerSecondForDisplay(WebCore::PlatformDisplayID);
     void startDisplayLink(DisplayLink::Client&, DisplayLinkObserverID, WebCore::PlatformDisplayID, WebCore::FramesPerSecond preferredFramesPerSecond);

@@ -74,6 +74,11 @@ static NSURL *literalURL(const char* literal)
     return WTF::URLWithData(literalAsData(literal), nil);
 }
 
+static NSURL *literalURL(const UTF8CString& string)
+{
+    return WTF::URLWithData(toNSData(byteCast<uint8_t>(string.span())).get(), nil);
+}
+
 TEST(URLExtras, URLExtras)
 {
     EXPECT_STREQ("http://site.com", originalDataAsString(literalURL("http://site.com")));
@@ -177,8 +182,8 @@ TEST(URLExtras, URLExtras_Spoof)
         "xn--jfa"_s, // U+0138
     };
     for (auto& host : punycodedSpoofHosts) {
-        auto url = makeString("http://"_s, host, '/').utf8();
-        EXPECT_STREQ(url.data(), userVisibleString(literalURL(url.data())));
+        auto url = makeUTF8CString(makeString("http://"_s, host, '/'));
+        EXPECT_WK_STREQ(url, userVisibleString(literalURL(url)));
     }
 }
 
@@ -367,23 +372,23 @@ TEST(URLExtras, URLExtras_ParsingError)
     RetainPtr encodedHostName = WTF::encodeHostName(@"http://.com");
     EXPECT_TRUE(encodedHostName.get() == nil);
 
-    WTF::URL url2 { utf16String(u"http://\u2267\u222E\uFE63\u0661\u06F1") };
+    WTF::URL url2 { utf16String(u"http://\u2267\u222E\uFE63\u0661\u06F1").impl() };
     EXPECT_NULL([url2.createNSURL() absoluteString]);
 
     std::array<char16_t, 2> utf16 { 0xC2, 0xB6 };
-    WTF::URL url3 { String(utf16) };
-    EXPECT_FALSE(url3.string().is8Bit());
+    WTF::URL url3 { String(utf16).releaseImpl() };
+    EXPECT_FALSE(is8Bit(url3.string()));
     EXPECT_FALSE(url3.isValid());
     EXPECT_NULL([url3.createNSURL() absoluteString]);
     
     std::array<Latin1Character, 2> latin1 { 0xC2, 0xB6 };
-    WTF::URL url4 { String(latin1) };
+    WTF::URL url4 { String(latin1).releaseImpl() };
     EXPECT_FALSE(url4.isValid());
-    EXPECT_TRUE(url4.string().is8Bit());
+    EXPECT_TRUE(is8Bit(url4.string()));
     EXPECT_NULL([url4.createNSURL() absoluteString]);
 
     std::array<char, 100> buffer = { };
-    WTF::URL url5 { "file:///A%C3%A7%C3%A3o.html"_str };
+    WTF::URL url5 { "file:///A%C3%A7%C3%A3o.html"_s };
     CFURLGetFileSystemRepresentation(url5.createCFURL().get(), false, byteCast<UInt8>(buffer.data()), buffer.size());
     EXPECT_STREQ(buffer.data(), "/Ação.html");
 }
@@ -399,7 +404,7 @@ TEST(URLExtras, URLExtras_Nil)
 
 TEST(URLExtras, CreateNSArray)
 {
-    Vector<URL> urls { URL { "https://webkit.org/"_str } };
+    Vector<URL> urls { URL { "https://webkit.org/"_s } };
     auto array = createNSArray(urls);
     EXPECT_TRUE([array.get()[0] isKindOfClass:NSURL.class]);
 }
@@ -409,7 +414,7 @@ TEST(URLExtras, URLByRemovingUserInfo)
     URL url("https://apple.com%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40%40@foo.github.io/upload/test.zip"_s);
     RetainPtr cfUrl = WTF::URLByRemovingUserInfo(url.createNSURL().get());
     URL url2(cfUrl.get());
-    EXPECT_STREQ("https://foo.github.io/upload/test.zip", url2.string().utf8().data());
+    EXPECT_EQ("https://foo.github.io/upload/test.zip"_s, url2.string());
 }
 
 // isUserVisibleURL() is a fast-path guard that must return YES only when

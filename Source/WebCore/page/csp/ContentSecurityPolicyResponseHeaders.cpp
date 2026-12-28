@@ -28,6 +28,7 @@
 
 #include "HTTPHeaderNames.h"
 #include "ResourceResponse.h"
+#include <wtf/Borrow.h>
 #include <wtf/CrossThreadCopier.h>
 
 namespace WebCore {
@@ -45,25 +46,9 @@ ContentSecurityPolicyResponseHeaders::ContentSecurityPolicyResponseHeaders(const
     m_httpStatusCode = response.httpStatusCode();
 }
 
-ContentSecurityPolicyResponseHeaders ContentSecurityPolicyResponseHeaders::isolatedCopy() const &
-{
-    ContentSecurityPolicyResponseHeaders isolatedCopy;
-    isolatedCopy.m_headers = crossThreadCopy(m_headers);
-    isolatedCopy.m_httpStatusCode = m_httpStatusCode;
-    return isolatedCopy;
-}
-
-ContentSecurityPolicyResponseHeaders ContentSecurityPolicyResponseHeaders::isolatedCopy() &&
-{
-    ContentSecurityPolicyResponseHeaders isolatedCopy;
-    isolatedCopy.m_headers = crossThreadCopy(WTF::move(m_headers));
-    isolatedCopy.m_httpStatusCode = m_httpStatusCode;
-    return isolatedCopy;
-}
-
 void ContentSecurityPolicyResponseHeaders::addPolicyHeadersTo(ResourceResponse& response) const
 {
-    for (const auto& header : m_headers) {
+    for (const auto& header : borrow(m_headers)) {
         switch (header.second) {
         case ContentSecurityPolicyHeaderType::Enforce:
             response.addHTTPHeaderField(HTTPHeaderName::ContentSecurityPolicy, header.first);

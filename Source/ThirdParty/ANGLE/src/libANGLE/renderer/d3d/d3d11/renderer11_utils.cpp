@@ -22,6 +22,7 @@
 #include "libANGLE/formatutils.h"
 #include "libANGLE/renderer/d3d/BufferD3D.h"
 #include "libANGLE/renderer/d3d/FramebufferD3D.h"
+#include "libANGLE/renderer/d3d/IndexBuffer.h"
 #include "libANGLE/renderer/d3d/d3d11/Context11.h"
 #include "libANGLE/renderer/d3d/d3d11/RenderTarget11.h"
 #include "libANGLE/renderer/d3d/d3d11/Renderer11.h"
@@ -1354,7 +1355,6 @@ void GenerateCaps(ID3D11Device *device,
     extensions->packSubimageNV                      = true;
     extensions->copyTextureCHROMIUM                 = true;
     extensions->copyCompressedTextureCHROMIUM       = true;
-    extensions->textureStorageMultisample2dArrayOES = true;
     extensions->textureMirrorClampToEdgeEXT         = true;
     extensions->shaderNoperspectiveInterpolationNV  = (featureLevel >= D3D_FEATURE_LEVEL_10_0);
     extensions->sampleVariablesOES                  = (featureLevel >= D3D_FEATURE_LEVEL_11_0);
@@ -1365,13 +1365,13 @@ void GenerateCaps(ID3D11Device *device,
         caps->minInterpolationOffset          = -0.5f;
         caps->maxInterpolationOffset          = +0.4375f;  // +0.5 - (2 ^ -4)
     }
+    extensions->textureMultisampleANGLE = true;
     extensions->multiviewMultisampleANGLE =
-        (extensions->multiviewOVR && extensions->textureStorageMultisample2dArrayOES);
+        (extensions->multiviewOVR && extensions->textureMultisampleANGLE);
     extensions->copyTexture3dANGLE      = true;
     extensions->textureBorderClampEXT   = true;
     extensions->textureBorderClampOES   = true;
     extensions->multiDrawIndirectEXT    = true;
-    extensions->textureMultisampleANGLE = true;
     extensions->provokingVertexANGLE    = true;
     extensions->blendFuncExtendedEXT    = true;
     // http://anglebug.com/42263500
@@ -1903,56 +1903,6 @@ void MakeValidSize(bool isImage,
     levelOffset = upsampleCount;
 }
 
-angle::Result GenerateInitialTextureData(
-    const gl::Context *context,
-    GLint internalFormat,
-    const Renderer11DeviceCaps &renderer11DeviceCaps,
-    GLuint width,
-    GLuint height,
-    GLuint depth,
-    GLuint mipLevels,
-    gl::TexLevelArray<D3D11_SUBRESOURCE_DATA> *outSubresourceData)
-{
-    const d3d11::Format &d3dFormatInfo = d3d11::Format::Get(internalFormat, renderer11DeviceCaps);
-    ASSERT(d3dFormatInfo.dataInitializerFunction != nullptr);
-
-    const d3d11::DXGIFormatSize &dxgiFormatInfo =
-        d3d11::GetDXGIFormatSizeInfo(d3dFormatInfo.texFormat);
-
-    using CheckedSize        = angle::CheckedNumeric<size_t>;
-    CheckedSize rowPitch     = CheckedSize(dxgiFormatInfo.pixelBytes) * CheckedSize(width);
-    CheckedSize depthPitch   = rowPitch * CheckedSize(height);
-    CheckedSize maxImageSize = depthPitch * CheckedSize(depth);
-
-    Context11 *context11 = GetImplAs<Context11>(context);
-    ANGLE_CHECK_GL_ALLOC(context11, maxImageSize.IsValid());
-
-    angle::MemoryBuffer *scratchBuffer = nullptr;
-    ANGLE_CHECK_GL_ALLOC(context11,
-                         context->getScratchBuffer(maxImageSize.ValueOrDie(), &scratchBuffer));
-
-    d3dFormatInfo.dataInitializerFunction(width, height, depth, scratchBuffer->data(),
-                                          rowPitch.ValueOrDie(), depthPitch.ValueOrDie());
-
-    for (unsigned int i = 0; i < mipLevels; i++)
-    {
-        unsigned int mipWidth  = std::max(width >> i, 1U);
-        unsigned int mipHeight = std::max(height >> i, 1U);
-
-        using CheckedUINT         = angle::CheckedNumeric<UINT>;
-        CheckedUINT mipRowPitch   = CheckedUINT(dxgiFormatInfo.pixelBytes) * CheckedUINT(mipWidth);
-        CheckedUINT mipDepthPitch = mipRowPitch * CheckedUINT(mipHeight);
-
-        ANGLE_CHECK_GL_ALLOC(context11, mipRowPitch.IsValid() && mipDepthPitch.IsValid());
-
-        outSubresourceData->at(i).pSysMem          = scratchBuffer->data();
-        outSubresourceData->at(i).SysMemPitch      = mipRowPitch.ValueOrDie();
-        outSubresourceData->at(i).SysMemSlicePitch = mipDepthPitch.ValueOrDie();
-    }
-
-    return angle::Result::Continue;
-}
-
 UINT GetPrimitiveRestartIndex()
 {
     return std::numeric_limits<UINT>::max();
@@ -2347,6 +2297,64 @@ bool UsePresentPathFast(const Renderer11 *renderer,
             renderer->presentPathFastEnabled());
 }
 
+bool ClipRenderTargetReadArea(const RenderTarget11 &renderTarget,
+                              const gl::Rectangle &readArea,
+                              bool invertTexture,
+                              bool reverseRowOrderIn,
+                              gl::Rectangle *clippedReadAreaOut,
+                              bool *reverseRowOrderOut)
+{
+    const TextureHelper11 &srcTexture = renderTarget.getTexture();
+    ASSERT(srcTexture.valid());
+
+    // Compute the actual D3D11 subresource bounds for this glReadPixels / CopyTexImage call:
+    // - srcTexture.getExtents() queries ID3D11Texture2D::GetDesc(), which always reports mip 0's
+    //   dimensions across the whole texture resource.
+    // - renderTarget.getWidth() / getHeight() reports the attached subresource's dimensions (e.g.
+    //   when glFramebufferTexture2D attaches a non-zero mip level).
+    const gl::Rectangle srcSubresourceRect(
+        0, 0, std::min(renderTarget.getWidth(), srcTexture.getExtents().width),
+        std::min(renderTarget.getHeight(), srcTexture.getExtents().height));
+
+    gl::Rectangle d3dReadArea = readArea;
+    bool reverseRowOrder      = reverseRowOrderIn;
+    if (invertTexture)
+    {
+        // When EGL_EXPERIMENTAL_PRESENT_PATH_FAST_ANGLE is active, the default framebuffer is
+        // rendered upside-down in srcTexture. Because the staging texture is sized only to the
+        // cropped glReadPixels(x, y, width, height, ...) rectangle (clippedReadAreaOut->width x
+        // clippedReadAreaOut->height) and CopySubresourceRegion copies into (0, 0) of the staging
+        // texture without flipping rows, we must both:
+        // 1. Flip d3dReadArea.y (from GL's bottom-up glReadPixels y to D3D11's top-down row index)
+        //    so CopySubresourceRegion selects the corresponding vertical slice from srcTexture.
+        // 2. Toggle reverseRowOrder (combining with glPixelStorei(GL_PACK_REVERSE_ROW_ORDER_ANGLE))
+        //    so PackPixels reads the rows of the staging texture from bottom to top when packing
+        //    into the output buffer or GL_PIXEL_PACK_BUFFER.
+        d3dReadArea.y   = srcSubresourceRect.height - d3dReadArea.y - d3dReadArea.height;
+        reverseRowOrder = !reverseRowOrder;
+    }
+
+    // Before reaching here, FramebufferD3D::readPixels clips the read area against
+    // readAttachment.getSize(), which returns the GL/EGL frontend's attachment size (e.g.,
+    // ImageDesc size from glTexStorage2D / glTexImage2D, or Surface::getSize() for an
+    // EGL_FIXED_SIZE_ANGLE window surface updated via eglSurfaceAttrib before the swapchain is
+    // resized). When the frontend attachment size exceeds the actual D3D11 subresource size
+    // (or when an NPOT texture has non-zero GL_TEXTURE_BASE_LEVEL where
+    // (height >> baseLevel) << baseLevel < height), d3dReadArea can extend partially or
+    // completely outside srcSubresourceRect (including negative d3dReadArea.y when
+    // UsePresentPathFast flips y = srcSubresourceRect.height - y - height).
+    // Intersect d3dReadArea with srcSubresourceRect so callers early-out when the intersection is
+    // empty, and otherwise do not allocate an oversized staging texture, issue an out-of-bounds
+    // CopySubresourceRegion, and pack uninitialized staging texture rows into the output buffer.
+    if (!gl::ClipRectangle(d3dReadArea, srcSubresourceRect, clippedReadAreaOut))
+    {
+        return false;
+    }
+
+    *reverseRowOrderOut = reverseRowOrder;
+    return true;
+}
+
 bool UsePrimitiveRestartWorkaround(bool primitiveRestartFixedIndexEnabled,
                                    gl::DrawElementsType type)
 {
@@ -2374,14 +2382,20 @@ IndexStorageType ClassifyIndexStorage(const gl::State &glState,
         return IndexStorageType::Direct;
     }
 
-    // Use a static copy when available.
+    // Use a static copy when available and either uninitialized (so prepareIndexData will populate
+    // it for the entire buffer) or already populated with a matching translation key. A populated
+    // static copy with a mismatched key is discarded by prepareIndexData, which falls back to
+    // streaming only the current draw's indices.
     StaticIndexBufferInterface *staticBuffer = bufferD3D->getStaticIndexBuffer();
-    if (staticBuffer != nullptr)
+    if (staticBuffer != nullptr &&
+        (staticBuffer->getBufferSize() == 0 ||
+         staticBuffer->matchesIndexData(elementType, destElementType,
+                                        glState.isPrimitiveRestartEnabled())))
     {
         return IndexStorageType::Static;
     }
 
-    // Static buffer not available, fall back to streaming.
+    // Static buffer not available or mismatched, fall back to streaming.
     return IndexStorageType::Dynamic;
 }
 

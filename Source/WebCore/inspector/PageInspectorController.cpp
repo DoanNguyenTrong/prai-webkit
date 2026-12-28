@@ -34,9 +34,16 @@
 
 #include "CommandLineAPIHost.h"
 #include "CommonVM.h"
+#include "DOMWindow.h"
 #include "DOMWrapperWorld.h"
+#include "DebuggerSuspensionController.h"
+#include "Document.h"
+#include "DocumentPage.h"
+#include "Frame.h"
+#include "FrameDebuggerAgent.h"
+#include "FrameInspectorController.h"
+#include "FrameTree.h"
 #include "GraphicsContext.h"
-#include "InspectorAnimationAgent.h"
 #include "InspectorBackendClient.h"
 #include "InspectorCPUProfilerAgent.h"
 #include "InspectorCSSAgent.h"
@@ -44,7 +51,6 @@
 #include "InspectorDOMStorageAgent.h"
 #include "InspectorFrontendClient.h"
 #include "InspectorIdentifierRegistry.h"
-#include "InspectorIndexedDBAgent.h"
 #include "InspectorInstrumentation.h"
 #include "InspectorLayerTreeAgent.h"
 #include "InspectorMemoryAgent.h"
@@ -52,10 +58,14 @@
 #include "InstrumentingAgents.h"
 #include "JSDOMBindingSecurity.h"
 #include "JSDOMWindow.h"
+#include "JSDOMWindowBase.h"
 #include "JSExecState.h"
+#include "JSWindowProxy.h"
 #include "LocalDOMWindow.h"
 #include "LocalFrame.h"
+#include "NodeDocument.h"
 #include "Page.h"
+#include "PageAnimationAgent.h"
 #include "PageAuditAgent.h"
 #include "PageCanvasAgent.h"
 #include "PageConsoleAgent.h"
@@ -63,6 +73,7 @@
 #include "PageDebugger.h"
 #include "PageDebuggerAgent.h"
 #include "PageHeapAgent.h"
+#include "PageIndexedDBAgent.h"
 #include "PageNetworkAgent.h"
 #include "PageRuntimeAgent.h"
 #include "PageTimelineAgent.h"
@@ -71,7 +82,6 @@
 #include "SharedBuffer.h"
 #include "WebInjectedScriptHost.h"
 #include "WebInjectedScriptManager.h"
-#include <JavaScriptCore/IdentifiersFactory.h>
 #include <JavaScriptCore/InspectorAgent.h>
 #include <JavaScriptCore/InspectorBackendDispatcher.h>
 #include <JavaScriptCore/InspectorBackendDispatchers.h>
@@ -93,11 +103,12 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(PageInspectorController);
 PageInspectorController::PageInspectorController(Page& page, std::unique_ptr<InspectorBackendClient>&& inspectorBackendClient)
     : m_page(page)
     , m_instrumentingAgents(InstrumentingAgents::create(*this))
-    , m_injectedScriptManager(WebInjectedScriptManager::create(*this, WebInjectedScriptHost::create()))
+    , m_injectedScriptManager(WebInjectedScriptManager::create(*this, WebInjectedScriptHost::create(), m_instrumentingAgents.get()))
     , m_frontendRouter(FrontendRouter::create())
     , m_backendDispatcher(BackendDispatcher::create(m_frontendRouter.copyRef()))
-    , m_overlay(makeUniqueRefWithoutRefCountedCheck<InspectorOverlay>(*this, inspectorBackendClient.get()))
+    , m_overlay(makeUniqueRefWithoutRefCountedCheck<InspectorOverlay>(*this))
     , m_executionStopwatch(Stopwatch::create())
+    , m_debuggerSuspensionController(makeUniqueRef<DebuggerSuspensionController>(page))
     , m_inspectorBackendClient(WTF::move(inspectorBackendClient))
     , m_identifierRegistry(Inspector::LegacyIdentifierRegistry::create())
 {
@@ -106,8 +117,61 @@ PageInspectorController::PageInspectorController(Page& page, std::unique_ptr<Ins
     auto pageContext = pageAgentContext();
 
     auto consoleAgent = makeUniqueRef<PageConsoleAgent>(pageContext);
-    m_instrumentingAgents->setWebConsoleAgent(consoleAgent.ptr());
+    m_instrumentingAgents->setWebConsoleAgent(protect(consoleAgent).ptr());
     m_agents.append(WTF::move(consoleAgent));
+}
+
+void PageInspectorController::suspendForDebuggerSession(DebuggerPauseSessionIdentifier sessionID)
+{
+    if (!CheckedRef { m_debuggerSuspensionController }->addSessionHold(sessionID))
+        return;
+
+    forEachEnabledFrameDebuggerAgent([](FrameDebuggerAgent& debuggerAgent) {
+        debuggerAgent.cancelPauseAtNextOpportunity();
+    });
+}
+
+void PageInspectorController::resumeFromDebuggerSession(DebuggerPauseSessionIdentifier sessionID)
+{
+    CheckedRef { m_debuggerSuspensionController.get() }->removeSessionHold(sessionID);
+}
+
+void PageInspectorController::mainFrameStartedLoading()
+{
+    if (!DebuggerSuspensionController::isFrameDebuggerPaused())
+        return;
+
+    bool hasPausedAgent = false;
+    forEachEnabledFrameDebuggerAgent([&](FrameDebuggerAgent& debuggerAgent) {
+        hasPausedAgent |= debuggerAgent.isPaused();
+    });
+    if (!hasPausedAgent)
+        return;
+
+    m_isSuppressingPausesForNavigation = true;
+    forEachEnabledFrameDebuggerAgent([](FrameDebuggerAgent& debuggerAgent) {
+        debuggerAgent.setSuppressAllPauses(true);
+        if (debuggerAgent.isPaused())
+            std::ignore = debuggerAgent.resume();
+    });
+}
+
+void PageInspectorController::endPauseSuppressionForNavigation()
+{
+    if (!std::exchange(m_isSuppressingPausesForNavigation, false))
+        return;
+
+    forEachEnabledFrameDebuggerAgent([](FrameDebuggerAgent& debuggerAgent) {
+        debuggerAgent.setSuppressAllPauses(false);
+    });
+}
+
+void PageInspectorController::forEachEnabledFrameDebuggerAgent(NOESCAPE const Function<void(FrameDebuggerAgent&)>& function)
+{
+    protect(m_page.get())->forEachLocalFrame([&](LocalFrame& frame) {
+        if (CheckedPtr debuggerAgent = frame.inspectorController().instrumentingAgents().enabledFrameDebuggerAgent())
+            function(*debuggerAgent);
+    });
 }
 
 PageInspectorController::~PageInspectorController()
@@ -169,7 +233,7 @@ void PageInspectorController::createLazyAgents()
     m_agents.append(makeUniqueRef<PageRuntimeAgent>(pageContext));
 
     auto debuggerAgent = makeUniqueRef<PageDebuggerAgent>(pageContext);
-    auto debuggerAgentPtr = debuggerAgent.ptr();
+    CheckedPtr debuggerAgentPtr = debuggerAgent.ptr();
     m_agents.append(WTF::move(debuggerAgent));
 
     m_agents.append(makeUniqueRef<PageNetworkAgent>(pageContext, m_inspectorBackendClient.get()));
@@ -179,10 +243,10 @@ void PageInspectorController::createLazyAgents()
     m_agents.append(makeUniqueRef<InspectorLayerTreeAgent>(pageContext));
     m_agents.append(makeUniqueRef<PageWorkerAgent>(pageContext));
     m_agents.append(makeUniqueRef<InspectorDOMStorageAgent>(pageContext));
-    m_agents.append(makeUniqueRef<InspectorIndexedDBAgent>(pageContext));
+    m_agents.append(makeUniqueRef<PageIndexedDBAgent>(pageContext));
 
     auto scriptProfilerAgent = makeUniqueRef<InspectorScriptProfilerAgent>(pageContext);
-    m_instrumentingAgents->setPersistentScriptProfilerAgent(scriptProfilerAgent.ptr());
+    m_instrumentingAgents->setPersistentScriptProfilerAgent(protect(scriptProfilerAgent).ptr());
     m_agents.append(WTF::move(scriptProfilerAgent));
 
 #if ENABLE(RESOURCE_USAGE)
@@ -193,12 +257,14 @@ void PageInspectorController::createLazyAgents()
     m_agents.append(makeUniqueRef<PageAuditAgent>(pageContext));
     m_agents.append(makeUniqueRef<PageCanvasAgent>(pageContext));
     m_agents.append(makeUniqueRef<PageTimelineAgent>(pageContext));
-    m_agents.append(makeUniqueRef<InspectorAnimationAgent>(pageContext));
+    m_agents.append(makeUniqueRef<PageAnimationAgent>(pageContext));
 }
 
 void PageInspectorController::siteIsolationFirstEnabled()
 {
     m_identifierRegistry = Inspector::BackendIdentifierRegistry::create();
+    m_executionStopwatch->startAtMonotonicEpoch();
+    m_executionStopwatchIsShared = true;
 }
 
 void PageInspectorController::inspectedPageDestroyed()
@@ -232,7 +298,8 @@ bool PageInspectorController::hasRemoteFrontend() const
 
 unsigned PageInspectorController::inspectionLevel() const
 {
-    return m_inspectorFrontendClient ? m_inspectorFrontendClient->inspectionLevel() : 0;
+    RefPtr inspectorFrontendClient = m_inspectorFrontendClient;
+    return inspectorFrontendClient ? inspectorFrontendClient->inspectionLevel() : 0;
 }
 
 void PageInspectorController::didClearWindowObjectInWorld(LocalFrame& frame, DOMWrapperWorld& world)
@@ -245,8 +312,10 @@ void PageInspectorController::didClearWindowObjectInWorld(LocalFrame& frame, DOM
 
     // If the page is supposed to serve as InspectorFrontend notify inspector frontend
     // client that it's cleared so that the client can expose inspector bindings.
-    if (m_inspectorFrontendClient && frame.isMainFrame())
-        m_inspectorFrontendClient->windowObjectCleared();
+    if (!frame.isMainFrame())
+        return;
+    if (RefPtr inspectorFrontendClient = m_inspectorFrontendClient)
+        inspectorFrontendClient->windowObjectCleared();
 }
 
 void PageInspectorController::connectFrontend(Inspector::FrontendChannel& frontendChannel, bool isAutomaticInspection, bool immediatelyPause)
@@ -290,6 +359,9 @@ void PageInspectorController::disconnectFrontend(FrontendChannel& frontendChanne
         // Notify agents first.
         m_agents.willDestroyFrontendAndBackend(DisconnectReason::InspectorDestroyed);
 
+        // The client suppresses the bars only while it draws highlights of this session.
+        m_overlay->setRulerBarsSuppressed(false);
+
         // Clean up inspector resources.
         m_injectedScriptManager->removeClient();
 
@@ -303,8 +375,8 @@ void PageInspectorController::disconnectFrontend(FrontendChannel& frontendChanne
 void PageInspectorController::disconnectAllFrontends()
 {
     // If the local frontend page was destroyed, close the window.
-    if (m_inspectorFrontendClient)
-        m_inspectorFrontendClient->closeWindow();
+    if (RefPtr inspectorFrontendClient = m_inspectorFrontendClient)
+        inspectorFrontendClient->closeWindow();
 
     // The frontend should call setInspectorFrontendClient(nullptr) under closeWindow().
     ASSERT(!m_inspectorFrontendClient);
@@ -334,11 +406,7 @@ void PageInspectorController::disconnectAllFrontends()
 
 void PageInspectorController::connectRemoteInstrumentation()
 {
-    // Called before any frontend connects to this WebProcess. The UIProcess has an
-    // active frontend on the web-page target and needs this WebProcess to participate
-    // in instrumentation (e.g., network events) before connectFrontend() is called.
-    // frontendCreated() / registerInstrumentingAgents() make InspectorInstrumentation
-    // hooks active so that FrameNetworkAgentProxy can observe early page loads.
+    // Lets InspectorInstrumentation hooks reach the Network and Page agent proxies when no frontend is connected in this process.
     InspectorInstrumentation::frontendCreated();
     InspectorInstrumentation::registerInstrumentingAgents(m_instrumentingAgents.get());
 }
@@ -395,9 +463,40 @@ unsigned PageInspectorController::paintRectCount() const
     return m_overlay->paintRectCount();
 }
 
+Vector<FloatQuad> PageInspectorController::highlightQuadsForLocalRootForTesting(LocalFrame& rootFrame) const
+{
+    return m_inspectorBackendClient->highlightQuadsForLocalRootForTesting(rootFrame);
+}
+
 bool PageInspectorController::shouldShowOverlay() const
 {
     return m_overlay->shouldShowOverlay();
+}
+
+void PageInspectorController::setShowRulers(bool showRulers)
+{
+    m_overlay->setShowRulers(showRulers);
+}
+
+void PageInspectorController::setRulerBarsSuppressed(bool suppressed)
+{
+    m_overlay->setRulerBarsSuppressed(suppressed);
+}
+
+bool PageInspectorController::drawsRulerBars() const
+{
+    return m_overlay->drawsRulerBars();
+}
+
+// The page DOM agent covers the main frame's document and the documents of the frames below it that live in
+// this process. A frame with a RemoteFrame ancestor is only reachable through its own FrameDOMAgent.
+bool PageInspectorController::isCoveredByPageDOMAgent(const LocalFrame& frame)
+{
+    for (RefPtr<const Frame> ancestor = &frame; ancestor; ancestor = ancestor->tree().parent()) {
+        if (!is<LocalFrame>(*ancestor))
+            return false;
+    }
+    return true;
 }
 
 void PageInspectorController::inspect(Node* node)
@@ -405,10 +504,26 @@ void PageInspectorController::inspect(Node* node)
     if (!enabled())
         return;
 
+    if (node) {
+        if (RefPtr frame = node->document().frame(); frame && !isCoveredByPageDOMAgent(*frame)) {
+            Ref frameInspectorController = frame->inspectorController();
+            if (!hasRemoteFrontend() && !frameInspectorController->hasRemoteFrontend())
+                show();
+            frameInspectorController->inspect(*node);
+            return;
+        }
+    }
+
     if (!hasRemoteFrontend())
         show();
 
     CheckedRef { ensureDOMAgent() }->inspect(node);
+}
+
+RefPtr<Node> PageInspectorController::nodeForId(int nodeId) const
+{
+    CheckedPtr domAgent = m_domAgent;
+    return domAgent ? domAgent->nodeForId(nodeId) : nullptr;
 }
 
 bool PageInspectorController::enabled() const
@@ -420,6 +535,21 @@ bool PageInspectorController::enabled() const
 Page& PageInspectorController::inspectedPage() const
 {
     return m_page;
+}
+
+Page* PageInspectorController::overlayOwnerPage() const
+{
+    // Always non-null: this controller is owned by the page.
+    return m_page.ptr();
+}
+
+Vector<size_t> PageInspectorController::overlayOwnerFlexLineStarts(const RenderObject& renderer) const
+{
+    // Deliberately does not create the DOM agent: with no agent there is nothing cached to report.
+    CheckedPtr domAgent = m_domAgent;
+    if (!domAgent)
+        return { };
+    return domAgent->flexibleBoxRendererCachedItemsAtStartOfLine(renderer);
 }
 
 void PageInspectorController::dispatchMessageFromFrontend(const String& message)
@@ -455,7 +585,7 @@ InspectorAgent& PageInspectorController::ensureInspectorAgent()
         auto pageContext = pageAgentContext();
         auto inspectorAgent = makeUniqueRef<InspectorAgent>(pageContext);
         m_inspectorAgent = inspectorAgent.ptr();
-        m_instrumentingAgents->setPersistentInspectorAgent(m_inspectorAgent.get());
+        m_instrumentingAgents->setPersistentInspectorAgent(inspectorAgent.ptr());
         m_agents.append(WTF::move(inspectorAgent));
     }
     return *m_inspectorAgent;
@@ -513,7 +643,7 @@ void PageInspectorController::frontendInitialized()
 {
     if (m_pauseAfterInitialization) {
         m_pauseAfterInitialization = false;
-        if (auto* debuggerAgent = m_instrumentingAgents->enabledPageDebuggerAgent())
+        if (CheckedPtr debuggerAgent = m_instrumentingAgents->enabledPageDebuggerAgent())
             std::ignore = debuggerAgent->pause();
     }
 }
@@ -527,6 +657,28 @@ JSC::Debugger* PageInspectorController::debugger()
 {
     ASSERT_IMPLIES(m_didCreateLazyAgents, m_debugger);
     return m_debugger.get();
+}
+
+bool PageInspectorController::coversGlobalObject(JSC::JSGlobalObject& globalObject) const
+{
+    Ref page = m_page;
+    if (page->settings().siteIsolationEnabled()) {
+        // Under Site Isolation, each frame's samples go to its own frame target.
+        return false;
+    }
+
+    auto* window = dynamicDowncast<JSDOMWindowBase>(globalObject);
+    if (!window)
+        return false;
+
+    // See FrameInspectorController::coversGlobalObject() for why this goes through the window proxy.
+    RefPtr frame = protect(window->proxy().wrapped())->frame();
+    return frame && frame->page() == page.ptr();
+}
+
+bool PageInspectorController::takesUncoveredSamples() const
+{
+    return !m_page->settings().siteIsolationEnabled();
 }
 
 JSC::VM& PageInspectorController::vm()

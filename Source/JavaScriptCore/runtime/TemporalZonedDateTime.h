@@ -35,6 +35,8 @@
 
 namespace JSC {
 
+JS_EXPORT_PRIVATE std::optional<TimeZone> timeZoneFromRecord(const ISO8601::ISOStringTimeZoneParseRecord&);
+
 class TemporalZonedDateTime final : public JSNonFinalObject {
 public:
     using Base = JSNonFinalObject;
@@ -48,7 +50,6 @@ public:
     }
 
     static TemporalZonedDateTime* create(VM&, Structure*, ISO8601::ExactTime, TimeZone, CalendarID);
-    static TemporalZonedDateTime* tryCreate(JSGlobalObject*, Structure*, ISO8601::ExactTime, TimeZone, CalendarID);
     static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
 
     static TemporalZonedDateTime* from(JSGlobalObject*, JSValue item);
@@ -57,9 +58,9 @@ public:
     DECLARE_INFO;
 
     ISO8601::ExactTime exactTime() const { return m_exactTime; }
-    const TimeZone& timeZone() const { return m_timeZone; }
-    String timeZoneId() const { return m_timeZone.toString(); }
-    String calendarId() const { return TemporalCore::calendarIDToString(m_calendarID).toString(); }
+    const TimeZone& timeZone() const LIFETIME_BOUND { return m_timeZone; }
+    RefPtr<StringImpl> timeZoneId() const { return m_timeZone.toString(); }
+    RefPtr<StringImpl> calendarId() const { return intlAvailableCalendars()[m_calendarID]; }
     CalendarID calendarID() const { return m_calendarID; }
 
     std::optional<int64_t> getOffsetNanoseconds(JSGlobalObject*) const;
@@ -67,8 +68,6 @@ public:
     ISO8601::PlainDateTime getLocalDateTime(JSGlobalObject*) const;
 
     static std::optional<ISO8601::ExactTime> getEpochNanosecondsFor(JSGlobalObject*, const TimeZone&, const ISO8601::PlainDate&, const ISO8601::PlainTime&, TemporalDisambiguation);
-
-    TemporalZonedDateTime* withExactTime(JSGlobalObject*, ISO8601::ExactTime epochNs) const;
 
 private:
     TemporalZonedDateTime(VM&, Structure*, ISO8601::ExactTime, TimeZone, CalendarID);
@@ -78,5 +77,8 @@ private:
     TimeZone m_timeZone;
     CalendarID m_calendarID { 0 };
 };
+
+TemporalZonedDateTime* createTemporalZonedDateTime(JSGlobalObject*, ISO8601::ExactTime, TimeZone, CalendarID);
+TemporalZonedDateTime* createTemporalZonedDateTime(JSGlobalObject*, ISO8601::ExactTime, TimeZone, CalendarID, TemporalNewTarget);
 
 } // namespace JSC

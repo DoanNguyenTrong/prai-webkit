@@ -52,6 +52,10 @@ class IntPoint;
 class IntRect;
 class TileCoverageMap;
 class TileGrid;
+class TilePaintQueue;
+struct TilePaintRequest;
+struct TilePaintResult;
+enum class TilePaintOutcome : uint8_t;
 
 typedef Vector<RetainPtr<PlatformLayer>> PlatformLayerList;
 
@@ -64,6 +68,7 @@ class TileController final : public TiledBacking {
 
     friend class TileCoverageMap;
     friend class TileGrid;
+    friend class TilePaintQueue;
 public:
     enum class AllowScrollPerformanceLogging { Yes, No };
     
@@ -79,12 +84,12 @@ public:
     WEBCORE_EXPORT void setNeedsDisplayInRect(const IntRect&);
 
     WEBCORE_EXPORT void setContentsScale(float);
-    WEBCORE_EXPORT float NODELETE contentsScale() const;
+    NODELETE WEBCORE_EXPORT float contentsScale() const;
 
 #if HAVE(SUPPORT_HDR_DISPLAY)
     WEBCORE_EXPORT bool setNeedsDisplayIfEDRHeadroomExceeds(float);
     WEBCORE_EXPORT void setTonemappingEnabled(bool);
-    WEBCORE_EXPORT bool NODELETE tonemappingEnabled() const;
+    NODELETE WEBCORE_EXPORT bool tonemappingEnabled() const;
 #endif
 
     bool acceleratesDrawing() const { return m_acceleratesDrawing; }
@@ -117,6 +122,10 @@ public:
 #endif
 
     float deviceScaleFactor() const { return m_deviceScaleFactor; }
+
+    bool paintsTilesOffMainThread() const { return !!m_tilePaintQueue; }
+    const Color& defaultTileColor() const LIFETIME_BOUND { return m_defaultTileColor; }
+    bool hasVisibleTilesWaitingForPaint() const final;
 
     const Color& tileDebugBorderColor() const LIFETIME_BOUND { return m_tileDebugBorderColor; }
     float tileDebugBorderWidth() const { return m_tileDebugBorderWidth; }
@@ -157,9 +166,9 @@ public:
 
     Ref<PlatformCALayer> createTileLayer(const IntRect&, TileGrid&);
 
-    const TileGrid& tileGrid() const { return *m_tileGrid; }
+    const TileGrid& tileGrid() const LIFETIME_BOUND { return *m_tileGrid; }
 
-    WEBCORE_EXPORT Vector<RefPtr<PlatformCALayer>> containerLayers();
+    WEBCORE_EXPORT Vector<RefPtr<PlatformCALayer>> containerLayers() final;
     
     void logFilledVisibleFreshTile(unsigned blankPixelCount);
 
@@ -168,7 +177,7 @@ public:
 #endif
 
 private:
-    TileGrid& tileGrid() { return *m_tileGrid; }
+    TileGrid& tileGrid() LIFETIME_BOUND { return *m_tileGrid; }
 
     void scheduleTileRevalidation(Seconds interval);
 
@@ -192,6 +201,9 @@ private:
     void prepopulateRect(const FloatRect&) final;
     void setIsInWindow(bool) final;
     bool isInWindow() const final { return m_isInWindow; }
+    void setPaintsTilesOffMainThread(bool) final;
+    TilePaintingStatistics tilePaintingStatisticsForTesting() const final;
+    void setDefaultTileColor(const Color&) final;
     void setTileCoverage(TileCoverage) final;
     void revalidateTiles() final;
     IntRect tileGridExtent() const final;
@@ -209,8 +221,16 @@ private:
     float tilingScaleFactor() const final;
 
     void updateMargins();
+    bool canUseZoomedOutTileGrid() const;
     void clearZoomedOutTileGrid();
     void tileGridsChanged();
+
+    const TileGrid& visibleTileGrid() const LIFETIME_BOUND;
+    void setNeedsTilePaintScheduling();
+    void setNeedsSwapTileContents();
+    Vector<std::pair<TilePaintRequest, TilePainter>> startTilePaints(unsigned maximumCount);
+    TilePaintOutcome didPaintTile(TilePaintResult&&);
+    void swapTileContents();
 
     void tileRevalidationTimerFired();
     void setNeedsRevalidateTiles();
@@ -230,7 +250,7 @@ private:
 
     IntRect boundsForSize(const FloatSize&) const;
 
-    PlatformCALayerClient* owningGraphicsLayer() const { return m_tileCacheLayer.get()->owner(); }
+    PlatformCALayerClient* rootLayerOwner() const { return m_tileCacheLayer.get()->owner(); }
 
     void clearObscuredInsetsAdjustments() final { m_obscuredInsetsDelta = std::nullopt; }
     void obscuredInsetsWillChange(FloatBoxExtent&& obscuredInsetsDelta) final { m_obscuredInsetsDelta = WTF::move(obscuredInsetsDelta); }
@@ -243,12 +263,15 @@ private:
     float m_zoomedOutContentsScale { 0 };
     float m_deviceScaleFactor;
 
-    std::unique_ptr<TileCoverageMap> m_coverageMap;
+    const std::unique_ptr<TileCoverageMap> m_coverageMap;
 
     std::unique_ptr<TileGrid> m_tileGrid;
     std::unique_ptr<TileGrid> m_zoomedOutTileGrid;
+    // Shown while m_tileGrid paints its tiles at a new scale.
+    std::unique_ptr<TileGrid> m_previousTileGrid;
+    RefPtr<TilePaintQueue> m_tilePaintQueue;
 
-    std::unique_ptr<HistoricalVelocityData> m_historicalVelocityData; // Used when we track velocity internally.
+    const std::unique_ptr<HistoricalVelocityData> m_historicalVelocityData; // Used when we track velocity internally.
 
     FloatRect m_visibleRect; // Only used for scroll performance logging.
     std::optional<FloatRect> m_layoutViewportRect; // Only used by the tiled scrolling indicator.
@@ -261,6 +284,8 @@ private:
     TileCoverage m_tileCoverage { CoverageForVisibleArea };
 
     VelocityData m_velocity;
+
+    Color m_defaultTileColor;
 
     int m_marginSize { kDefaultTileSize };
 

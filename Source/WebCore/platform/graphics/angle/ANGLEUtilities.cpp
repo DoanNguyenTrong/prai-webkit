@@ -84,25 +84,6 @@ ScopedRestoreReadFramebufferBinding::~ScopedRestoreReadFramebufferBinding()
         GL_BindFramebuffer(m_framebufferTarget, m_bindingValue);
 }
 
-ScopedReadBuffer::ScopedReadBuffer(GCGLenum mode, bool condition)
-{
-    if (!condition)
-        return;
-    GCGLint current = 0;
-    GL_GetIntegerv(GL_READ_BUFFER, &current);
-    if (static_cast<GCGLenum>(current) == mode)
-        return;
-    m_mode = static_cast<GCGLenum>(current);
-    m_changed = true;
-    GL_ReadBuffer(mode);
-}
-
-ScopedReadBuffer::~ScopedReadBuffer()
-{
-    if (m_changed)
-        GL_ReadBuffer(m_mode);
-}
-
 ScopedPixelStorageMode::ScopedPixelStorageMode(GCGLenum name, bool condition)
     : m_name(condition ? name : 0)
 {
@@ -152,6 +133,12 @@ ScopedFramebuffer::ScopedFramebuffer()
 ScopedFramebuffer::~ScopedFramebuffer()
 {
     GL_DeleteFramebuffers(1, &m_object);
+}
+
+ScopedScratchReadFramebufferBinding::ScopedScratchReadFramebufferBinding(bool isForWebGL2, GCGLuint restoreValue, GCGLuint texture)
+    : m_binding(isForWebGL2, restoreValue, m_framebuffer)
+{
+    GL_FramebufferTexture2D(m_binding.framebufferTarget(), GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
 }
 
 ScopedGLCapability::ScopedGLCapability(GCGLenum capability, bool enable)

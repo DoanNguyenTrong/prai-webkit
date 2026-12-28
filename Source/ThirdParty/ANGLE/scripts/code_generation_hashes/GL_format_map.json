@@ -1,10 +1,10 @@
 {
   "src/libANGLE/es3_format_type_combinations.json":
-    "6db47ff74ca02136aae216441fb8ead3",
+    "b474ad4343e8de5292b86ce01789c646",
   "src/libANGLE/format_map_autogen.cpp":
-    "832b3fbe708f00006fe35c9c6d5bba84",
+    "d3d10cd0ec78f7ff0705851f1b4bc827",
   "src/libANGLE/format_map_data.json":
-    "4234d7b249edacad5105d4b049339125",
+    "1eea0ec63c5f3682dec29f910ffdcd4e",
   "src/libANGLE/gen_format_map.py":
     "32b43aedcbad2aa5eaa47052cc8573ac",
   "src/libANGLE/renderer/angle_format.py":

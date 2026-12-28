@@ -29,14 +29,17 @@
 #include "HitTestRequest.h"
 #include "HitTestResult.h"
 #include "LayoutRepainter.h"
+#include "PaintDispatcher.h"
+#include "RenderElementInlines.h"
 #include "RenderElementStyleInlines.h"
 #include "RenderIterator.h"
 #include "RenderLayer.h"
+#include "RenderObjectInlines.h"
 #include "RenderTreeBuilder.h"
 #include "RenderView.h"
 #include "SVGContainerLayout.h"
-#include "SVGLayerTransformUpdater.h"
 #include "SVGRenderSupport.h"
+#include "SVGTransformLayoutScope.h"
 #include "SVGVisitedRendererTracking.h"
 #include <wtf/SetForScope.h>
 #include <wtf/StackStats.h>
@@ -46,12 +49,12 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderSVGContainer);
 
-RenderSVGContainer::RenderSVGContainer(Type type, Document& document, Style::ComputedStyle&& style, OptionSet<SVGModelObjectFlag> svgFlags)
+RenderSVGContainer::RenderSVGContainer(Type type, Document& document, UniqueRef<Style::ComputedStyle>&& style, OptionSet<SVGModelObjectFlag> svgFlags)
     : RenderSVGModelObject(type, document, WTF::move(style), svgFlags | SVGModelObjectFlag::IsContainer)
 {
 }
 
-RenderSVGContainer::RenderSVGContainer(Type type, SVGElement& element, Style::ComputedStyle&& style, OptionSet<SVGModelObjectFlag> svgFlags)
+RenderSVGContainer::RenderSVGContainer(Type type, SVGElement& element, UniqueRef<Style::ComputedStyle>&& style, OptionSet<SVGModelObjectFlag> svgFlags)
     : RenderSVGModelObject(type, element, WTF::move(style), svgFlags | SVGModelObjectFlag::IsContainer)
 {
 }
@@ -74,14 +77,27 @@ void RenderSVGContainer::layout()
         ASSERT(!m_isLayoutSizeChanged);
         SetForScope trackLayoutSizeChanges(m_isLayoutSizeChanged, updateLayoutSizeIfNeeded());
 
-        ASSERT(!m_didTransformToRootUpdate);
-        SVGLayerTransformUpdater transformUpdater(*this);
-        SetForScope trackTransformChanges(m_didTransformToRootUpdate, transformUpdater.layerTransformChanged() || SVGContainerLayout::transformToRootChanged(parent()));
+        SVGTransformLayoutScope transformScope(*this);
         layoutChildren();
     }
 
     repainter.repaintAfterLayout();
     clearNeedsLayout();
+}
+
+TransformationMatrix RenderSVGContainer::computeChildrenToParentUserSpaceTransform() const
+{
+    // The layer transform is relative to the layout location, which moves with the children.
+    auto* transform = layerTransform();
+    if (!transform)
+        return { };
+    auto location = nominalSVGLayoutLocation();
+    auto childrenOrigin = SVGContainerLayout::containerLayoutLocation(*this);
+    TransformationMatrix result;
+    result.translate(location.x(), location.y());
+    result.multiply(*transform);
+    result.translate(-childrenOrigin.x(), -childrenOrigin.y());
+    return result;
 }
 
 void RenderSVGContainer::layoutChildren()
@@ -98,14 +114,14 @@ void RenderSVGContainer::layoutChildren()
     m_strokeBoundingBox = std::nullopt;
     m_cachedVisualOverflowRect = std::nullopt;
 
-    if (auto objectBoundingBoxWithoutTransformations = overridenObjectBoundingBoxWithoutTransformations())
-        m_objectBoundingBoxWithoutTransformations = objectBoundingBoxWithoutTransformations.value();
+    if (auto objectBoundingBoxWithoutTransforms = overriddenObjectBoundingBoxWithoutTransforms())
+        m_objectBoundingBoxWithoutTransforms = objectBoundingBoxWithoutTransforms.value();
     else {
-        constexpr auto objectBoundingBoxDecorationWithoutTransformations = SVGBoundingBoxComputation::objectBoundingBoxDecoration | SVGBoundingBoxComputation::DecorationOption::IgnoreTransformations;
-        m_objectBoundingBoxWithoutTransformations = boundingBoxComputation.computeDecoratedBoundingBox(objectBoundingBoxDecorationWithoutTransformations);
+        constexpr auto objectBoundingBoxDecorationWithoutTransforms = SVGBoundingBoxComputation::objectBoundingBoxDecoration | SVGBoundingBoxComputation::DecorationOption::IgnoreTransforms;
+        m_objectBoundingBoxWithoutTransforms = boundingBoxComputation.computeDecoratedBoundingBox(objectBoundingBoxDecorationWithoutTransforms);
     }
 
-    setCurrentSVGLayoutRect(enclosingLayoutRect(m_objectBoundingBoxWithoutTransformations));
+    setCurrentSVGLayoutRect(enclosingLayoutRect(m_objectBoundingBoxWithoutTransforms));
 
     containerLayout.positionChildrenRelativeToContainer();
 }
@@ -129,21 +145,8 @@ FloatRect RenderSVGContainer::strokeBoundingBox() const
 
 void RenderSVGContainer::paint(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
 {
-    if (paintInfo.phase != PaintPhase::EventRegion && paintInfo.context().paintingDisabled())
-        return;
-
     static constexpr OptionSet<PaintPhase> relevantPaintPhases { PaintPhase::Foreground, PaintPhase::ClippingMask, PaintPhase::Mask, PaintPhase::Outline, PaintPhase::SelfOutline, PaintPhase::EventRegion };
-    if (!relevantPaintPhases.contains(paintInfo.phase))
-        return;
-
-    if (!paintInfo.shouldPaintWithinRoot(*this))
-        return;
-
-    if (style().display() == Style::DisplayType::None)
-        return;
-
-    // Children can override with "visibility: visible", per SVG spec.
-    if (paintInfo.phase != PaintPhase::Foreground && style().usedVisibility() == Visibility::Hidden)
+    if (!shouldPaintSVGContainerRenderer(paintInfo, relevantPaintPhases))
         return;
 
     if (paintInfo.phase == PaintPhase::ClippingMask) {
@@ -157,10 +160,12 @@ void RenderSVGContainer::paint(PaintInfo& paintInfo, const LayoutPoint& paintOff
         return;
     }
 
-    auto visualOverflowRect = visualOverflowRectEquivalent();
-    visualOverflowRect.moveBy(adjustedPaintOffset);
-    if (!visualOverflowRect.intersects(paintInfo.rect))
-        return;
+    if (auto cachedVisualOverflowRect = cachedVisualOverflowRectIfAvailable()) {
+        auto visualOverflowRect = *cachedVisualOverflowRect;
+        visualOverflowRect.moveBy(adjustedPaintOffset);
+        if (!visualOverflowRect.intersects(paintInfo.rect))
+            return;
+    }
 
     if (paintInfo.phase == PaintPhase::Outline || paintInfo.phase == PaintPhase::SelfOutline) {
         // Children's outlines are painted per-child during the Foreground phase, so later
@@ -179,21 +184,23 @@ void RenderSVGContainer::paint(PaintInfo& paintInfo, const LayoutPoint& paintOff
     GraphicsContextStateSaver stateSaver(childPaintInfo.context());
 
     // For layer-backed containers, clipping is handled by RenderLayer::calculateClipRects().
-    if (isRenderSVGViewportContainer() && SVGRenderSupport::isOverflowHidden(*this))
-        childPaintInfo.context().clip(FloatRect(overflowClipRect(adjustedPaintOffset)));
+    if (isRenderSVGViewportContainer() && SVGRenderSupport::isOverflowHidden(*this)) {
+        if (auto clipRect = overflowClipRectForPainting(adjustedPaintOffset); !clipRect.isInfinite())
+            childPaintInfo.context().clip(FloatRect(clipRect));
+    }
 
     childPaintInfo.updateSubtreePaintRootForChildren(this);
     for (CheckedRef child : childrenOfType<RenderElement>(*this)) {
         if (child->hasSelfPaintingLayer())
             continue;
 
-        child->paint(childPaintInfo, adjustedPaintOffset);
+        Paint::paintSVG(child.get(), childPaintInfo, adjustedPaintOffset);
 
-        if (paintInfo.phase == PaintPhase::Foreground) {
+        if (paintInfo.phase == PaintPhase::Foreground && child->hasOutline()) {
             // Paint each child's outline immediately so later DOM siblings paint on top of it.
             PaintInfo outlinePaintInfo(childPaintInfo);
             outlinePaintInfo.phase = PaintPhase::Outline;
-            child->paint(outlinePaintInfo, adjustedPaintOffset);
+            Paint::paintSVG(child.get(), outlinePaintInfo, adjustedPaintOffset);
         }
     }
 }
@@ -215,7 +222,7 @@ bool RenderSVGContainer::nodeAtPoint(const HitTestRequest& request, HitTestResul
 
     SVGVisitedRendererTracking::Scope recursionScope(recursionTracking, *this);
 
-    auto localPoint = locationInContainer.point();
+    auto localPoint = locationInContainer.transformedPoint();
     auto coordinateSystemOriginTranslation = nominalSVGLayoutLocation() - adjustedLocation;
     localPoint.move(coordinateSystemOriginTranslation);
 
@@ -228,7 +235,9 @@ bool RenderSVGContainer::nodeAtPoint(const HitTestRequest& request, HitTestResul
 
 
     for (CheckedPtr child = lastChild(); child; child = child->previousSibling()) {
-        if (!child->hasLayer() && child->nodeAtPoint(request, result, locationInContainer, adjustedLocation, hitTestAction)) {
+        if (child->hasLayer() || (hasLayer() && child->isTransformed()))
+            continue;
+        if (Paint::hitTestSVG(downcast<RenderElement>(*child), request, result, locationInContainer, adjustedLocation, hitTestAction)) {
             updateHitTestResult(result, locationInContainer.point() - toLayoutSize(adjustedLocation));
             if (result.addNodeToListBasedTestResult(protect(child->node()).get(), request, locationInContainer, visualOverflowRect) == HitTestProgress::Stop)
                 return true;

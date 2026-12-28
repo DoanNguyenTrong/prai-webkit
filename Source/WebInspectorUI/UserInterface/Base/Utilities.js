@@ -154,6 +154,16 @@ Object.defineProperty(Map.prototype, "lastKey",
     }
 });
 
+Object.defineProperty(WeakMap.prototype, "take",
+{
+    value(key)
+    {
+        let deletedValue = this.get(key);
+        this.delete(key);
+        return deletedValue;
+    }
+});
+
 Object.defineProperty(Set.prototype, "find",
 {
     value(predicate)
@@ -1115,21 +1125,6 @@ Object.defineProperty(String, "format",
         if (!format || !substitutions || !substitutions.length)
             return {formattedResult: append(initialValue, format), unusedSubstitutions: substitutions};
 
-        function prettyFunctionName()
-        {
-            return "String.format(\"" + format + "\", \"" + Array.from(substitutions).join("\", \"") + "\")";
-        }
-
-        function warn(msg)
-        {
-            console.warn(prettyFunctionName() + ": " + msg);
-        }
-
-        function error(msg)
-        {
-            console.error(prettyFunctionName() + ": " + msg);
-        }
-
         var result = initialValue;
         var tokens = String.tokenizeFormatString(format);
         var usedSubstitutionIndexes = {};
@@ -1143,22 +1138,21 @@ Object.defineProperty(String, "format",
                 continue;
             }
 
-            if (token.type !== "specifier") {
-                error("Unknown token type \"" + token.type + "\" found.");
+            console.assert(token.type === "specifier", format, substitutions, token);
+            if (token.type !== "specifier")
                 continue;
-            }
 
             let substitutionIndex = token.substitutionIndex - ignoredUnknownSpecifierCount;
+            console.assert(substitutionIndex < substitutions.length, format, substitutions, token);
             if (substitutionIndex >= substitutions.length) {
                 // If there are not enough substitutions for the current substitutionIndex
                 // just output the format specifier literally and move on.
-                error("not enough substitution arguments. Had " + substitutions.length + " but needed " + (substitutionIndex + 1) + ", so substitution was skipped.");
                 result = append(result, "%" + (token.precision > -1 ? token.precision : "") + token.specifier);
                 continue;
             }
 
+            console.assert(token.specifier in formatters, format, substitutions, token);
             if (!(token.specifier in formatters)) {
-                warn(`Unsupported format specifier "%${token.specifier}" will be ignored.`);
                 result = append(result, "%" + token.specifier);
                 ++ignoredUnknownSpecifierCount;
                 continue;
@@ -1198,7 +1192,7 @@ Object.defineProperty(String.prototype, "insertWordBreakCharacters",
         // Add zero width spaces after characters that are good to break after.
         // Otherwise a string with no spaces will not break and overflow its container.
         // This is mainly used on URL strings, so the characters are tailored for URLs.
-        return this.replace(/([\/;:\)\]\}&?])/g, "$1\u200b");
+        return this.replace(/([/;:)\]}&?])/g, "$1\u200b");
     }
 });
 
@@ -1634,7 +1628,9 @@ Object.defineProperty(Promise, "delay",
 {
     value(delay)
     {
-        return new Promise((resolve) => setTimeout(resolve, delay || 0));
+        return new Promise((resolve) => {
+            setTimeout(resolve, delay || 0);
+        });
     }
 });
 
@@ -1760,7 +1756,7 @@ async function retryUntil(predicate, {delay, retries} = {})
         await Promise.delay(delay);
     }
 
-    console.assert(false, "retryUntil exceeded the maximum number of retries.", predicate, retries);
+    console.assert(false, predicate, retries);
     return null;
 }
 

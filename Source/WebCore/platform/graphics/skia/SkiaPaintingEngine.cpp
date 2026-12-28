@@ -28,15 +28,12 @@
 
 #if USE(COORDINATED_GRAPHICS) && USE(SKIA)
 #include "BitmapTexturePool.h"
-#include "CoordinatedBackingStoreProxy.h"
-#include "CoordinatedPlatformLayer.h"
 #include "CoordinatedTileBuffer.h"
 #include "FontRenderOptions.h"
 #include "GLContext.h"
 #include "GraphicsContextSkia.h"
 #include "GraphicsLayerCoordinated.h"
 #include "PlatformDisplay.h"
-#include "ProcessCapabilities.h"
 #include "RenderingMode.h"
 #include "SkiaGPUAtlas.h"
 #include "SkiaImageAtlasLayout.h"
@@ -57,7 +54,6 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/gpu/ganesh/SkImageGanesh.h>
 #include <skia/gpu/ganesh/SkSurfaceGanesh.h>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
-#include <wtf/NumberOfCores.h>
 #include <wtf/SystemTracing.h>
 #include <wtf/text/StringToIntegerConversion.h>
 
@@ -65,23 +61,9 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(SkiaPaintingEngine);
 
-static bool canPerformAcceleratedRendering()
-{
-    return ProcessCapabilities::canUseAcceleratedBuffers() && PlatformDisplay::sharedDisplay().skiaGLContext();
-}
-
 SkiaPaintingEngine::SkiaPaintingEngine(sk_sp<GrContextThreadSafeProxy>&& threadSafeGrContext)
     : m_threadSafeGrContext(WTF::move(threadSafeGrContext))
 {
-    if (canPerformAcceleratedRendering() && !canUseDDL()) {
-        if (auto numberOfGPUThreads = numberOfGPUPaintingThreads())
-            m_paintingWorkerPool = WorkerPool::create("SkiaGPUWorker"_s, numberOfGPUThreads);
-
-        return;
-    }
-
-    if (auto numberOfCPUThreads = numberOfCPUPaintingThreads())
-        m_paintingWorkerPool = WorkerPool::create("SkiaCPUWorker"_s, numberOfCPUThreads);
 }
 
 SkiaPaintingEngine::~SkiaPaintingEngine() = default;
@@ -110,24 +92,6 @@ void SkiaPaintingEngine::paintIntoGraphicsContext(const GraphicsLayer& layer, Gr
     layer.paintGraphicsLayerContents(context, clipRect);
 }
 
-Ref<CoordinatedTileBuffer> SkiaPaintingEngine::createBuffer(RenderingMode renderingMode, const IntSize& size, bool contentsOpaque) const
-{
-    if (renderingMode == RenderingMode::Accelerated) {
-        if (canUseDDL())
-            return CoordinatedAcceleratedTileBuffer::create(m_threadSafeGrContext, size, contentsOpaque ? CoordinatedTileBuffer::NoFlags : CoordinatedTileBuffer::SupportsAlpha);
-
-        PlatformDisplay::sharedDisplay().skiaGLContext()->makeContextCurrent();
-
-        OptionSet<BitmapTexture::Flags> textureFlags;
-        if (!contentsOpaque)
-            textureFlags.add(BitmapTexture::Flags::SupportsAlpha);
-
-        return CoordinatedAcceleratedTileBuffer::create(BitmapTexturePool::singleton().acquireTexture(size, textureFlags));
-    }
-
-    return CoordinatedUnacceleratedTileBuffer::create(size, contentsOpaque ? CoordinatedTileBuffer::NoFlags : CoordinatedTileBuffer::SupportsAlpha);
-}
-
 RefPtr<SkiaGPUAtlas> SkiaPaintingEngine::createAtlas(const SkiaImageAtlasLayout& layout, AtlasUploadCondition& uploadCondition)
 {
     const auto& atlasSize = layout.atlasSize();
@@ -148,7 +112,7 @@ RefPtr<SkiaGPUAtlas> SkiaPaintingEngine::createAtlas(const SkiaImageAtlasLayout&
         isDMABufBackedTexture = true;
 #endif
 
-    auto atlas = SkiaGPUAtlas::create(layout, WTF::move(texture), Ref { uploadCondition }, canUseDDL() ? m_threadSafeGrContext : nullptr);
+    auto atlas = SkiaGPUAtlas::create(layout, WTF::move(texture), Ref { uploadCondition }, m_threadSafeGrContext);
     if (!atlas)
         return nullptr;
 
@@ -160,7 +124,7 @@ RefPtr<SkiaGPUAtlas> SkiaPaintingEngine::createAtlas(const SkiaImageAtlasLayout&
 
     // DMA-buf path: create atlas without uploading, dispatch pixel writes to worker.
     if (!m_uploadWorkQueue)
-        m_uploadWorkQueue = WorkQueue::create("AtlasUpload"_s);
+        lazyInitialize(m_uploadWorkQueue, WorkQueue::create("AtlasUpload"_s));
     uploadCondition.addPending();
     m_uploadWorkQueue->dispatch([atlas = Ref { *atlas }]() mutable {
         atlas->uploadImages();
@@ -178,13 +142,8 @@ bool SkiaPaintingEngine::tryReuseCachedAtlases(SkiaRecordingResult& result, unsi
     return true;
 }
 
-Ref<SkiaRecordingResult> SkiaPaintingEngine::record(const GraphicsLayerCoordinated& layer, const IntRect& recordRect, bool contentsOpaque, float contentsScale, unsigned dirtyTilesCount)
+Ref<SkiaRecordingResult> SkiaPaintingEngine::record(const GraphicsLayerCoordinated& layer, const IntRect& recordRect, RenderingMode renderingMode, bool contentsOpaque, float contentsScale, unsigned dirtyTilesCount)
 {
-    // ### Asynchronous rendering on worker threads ###
-    ASSERT(m_paintingWorkerPool);
-
-    auto renderingMode = canPerformAcceleratedRendering() ? RenderingMode::Accelerated : RenderingMode::Unaccelerated;
-
     WTFBeginSignpost(this, RecordTile);
     SkPictureRecorder pictureRecorder;
     // Use a bounding box hierarchy factory when the picture is going be replayed more than once,
@@ -192,7 +151,7 @@ Ref<SkiaRecordingResult> SkiaPaintingEngine::record(const GraphicsLayerCoordinat
     SkRTreeFactory rtreeFactory;
     auto* recordingCanvas = pictureRecorder.beginRecording(recordRect.width(), recordRect.height(), dirtyTilesCount > 1 ? &rtreeFactory : nullptr);
     GraphicsContextSkia recordingContext(*recordingCanvas, renderingMode, RenderingPurpose::LayerBacking);
-    recordingContext.beginRecording(GraphicsContextSkia::RecordingMode::Tile, canUseDDL() ? m_threadSafeGrContext : nullptr);
+    recordingContext.beginRecording(GraphicsContextSkia::RecordingMode::Tile, m_threadSafeGrContext);
     paintIntoGraphicsContext(layer, recordingContext, recordRect, contentsOpaque, contentsScale);
     auto recordingData = recordingContext.endRecording();
 
@@ -212,9 +171,8 @@ Ref<SkiaRecordingResult> SkiaPaintingEngine::record(const GraphicsLayerCoordinat
             auto* grContext = PlatformDisplay::sharedDisplay().skiaGrContext();
             RELEASE_ASSERT(grContext);
 
-            Vector<Ref<SkiaGPUAtlas>> gpuAtlases;
             auto uploadCondition = AtlasUploadCondition::create();
-            gpuAtlases.reserveInitialCapacity(result->atlasLayouts().size());
+            Vector<Ref<SkiaGPUAtlas>> gpuAtlases(ReserveCapacityTag { }, result->atlasLayouts().size());
 
             const int maxTextureSize = grContext->maxTextureSize();
             for (const auto& layout : result->atlasLayouts()) {
@@ -246,95 +204,40 @@ Ref<SkiaRecordingResult> SkiaPaintingEngine::record(const GraphicsLayerCoordinat
     return result;
 }
 
-Ref<CoordinatedTileBuffer> SkiaPaintingEngine::replay(const GraphicsLayerCoordinated& layer, Ref<SkiaRecordingResult>&& recording, const IntRect& tileRect, const IntRect& dirtyRect)
+void SkiaPaintingEngine::replay(const Ref<CoordinatedTileBuffer>& buffer, const Ref<SkiaRecordingResult>& recording, const IntRect& tileRect, const IntRect& dirtyRect) const
 {
-    // ### Asynchronous rendering on worker threads ###
-    Ref platformLayer = layer.coordinatedPlatformLayer();
-    platformLayer->willPaintTile();
+    auto* canvas = buffer->canvas();
+    if (!canvas)
+        return;
 
-    sk_sp<GrContextThreadSafeProxy> threadSafeGrContext;
-    if (canUseDDL())
-        threadSafeGrContext = m_threadSafeGrContext;
-    auto renderingMode = recording->renderingMode();
-    auto bufferSize = renderingMode == RenderingMode::Accelerated && threadSafeGrContext ? tileRect.size() : dirtyRect.size();
-    auto buffer = createBuffer(renderingMode, bufferSize, recording->contentsOpaque());
-    buffer->beginPainting();
-
-    m_paintingWorkerPool->postTask([platformLayer = WTF::move(platformLayer), buffer = Ref { buffer }, tileRect, dirtyRect, recording = WTF::move(recording), threadSafeGrContext = WTF::move(threadSafeGrContext)]() mutable {
-        if (auto* canvas = buffer->canvas()) {
-            auto replayPicture = [](const sk_sp<SkPicture>& picture, SkCanvas* canvas, const IntRect& recordRect, const IntRect& tileRect, const IntRect& dirtyRect, bool isDDLBuffer) {
-                canvas->save();
-                if (isDDLBuffer) {
-                    canvas->clipRect(SkRect::MakeXYWH(dirtyRect.x() - tileRect.x(), dirtyRect.y() - tileRect.y(), dirtyRect.width(), dirtyRect.height()));
-                    canvas->translate(recordRect.x() - tileRect.x(), recordRect.y() - tileRect.y());
-                } else {
-                    canvas->clear(SkColors::kTransparent);
-                    canvas->clipRect(SkRect::MakeXYWH(0, 0, dirtyRect.width(), dirtyRect.height()));
-                    canvas->translate(recordRect.x() - dirtyRect.x(), recordRect.y() - dirtyRect.y());
-                }
-                picture->playback(canvas);
-                canvas->restore();
-            };
-
-            const bool isDDLBuffer = buffer->isBackedByOpenGL() && !static_cast<CoordinatedAcceleratedTileBuffer&>(buffer.get()).texture();
-            WTFBeginSignpost(canvas, PaintTile, "Skia/%s%s threaded, dirty region %ix%i+%i+%i", buffer->isBackedByOpenGL() ? "GPU" : "CPU", isDDLBuffer ? "(DDL)" : "", dirtyRect.x(), dirtyRect.y(), dirtyRect.width(), dirtyRect.height());
-            // Use SkiaReplayCanvas if there are GPU fences or GPU atlases to handle.
-            if (recording->hasFences() || recording->hasGPUAtlases()) {
-                auto replayCanvas = SkiaReplayCanvas::create(tileRect.size(), recording, threadSafeGrContext);
-                replayCanvas->addCanvas(canvas);
-                replayPicture(replayCanvas->picture(), &replayCanvas.get(), recording->recordRect(), tileRect, dirtyRect, isDDLBuffer);
-                replayCanvas->removeCanvas(canvas);
-            } else
-                replayPicture(recording->picture(), canvas, recording->recordRect(), tileRect, dirtyRect, isDDLBuffer);
-            WTFEndSignpost(canvas, PaintTile);
+    auto replayPicture = [](const sk_sp<SkPicture>& picture, SkCanvas* canvas, const IntRect& recordRect, const IntRect& tileRect, const IntRect& dirtyRect, bool isAcceleratedBuffer) {
+        canvas->save();
+        if (isAcceleratedBuffer) {
+            canvas->clipRect(SkRect::MakeXYWH(dirtyRect.x() - tileRect.x(), dirtyRect.y() - tileRect.y(), dirtyRect.width(), dirtyRect.height()));
+            canvas->translate(recordRect.x() - tileRect.x(), recordRect.y() - tileRect.y());
+        } else {
+            canvas->clear(SkColors::kTransparent);
+            canvas->clipRect(SkRect::MakeXYWH(0, 0, dirtyRect.width(), dirtyRect.height()));
+            canvas->translate(recordRect.x() - dirtyRect.x(), recordRect.y() - dirtyRect.y());
         }
+        picture->playback(canvas);
+        canvas->restore();
+    };
 
-        buffer->completePainting();
-        platformLayer->didPaintTile();
-    });
+    const bool isAcceleratedBuffer = buffer->isBackedByOpenGL();
+    const bool needsReplayCanvas = recording->hasGPUAtlases();
 
-    return buffer;
-}
+    WTFBeginSignpost(canvas, PaintTile, "Skia/%s threaded, dirty region %ix%i+%i+%i, distance %u", isAcceleratedBuffer ? "GPU" : "CPU", dirtyRect.x(), dirtyRect.y(), dirtyRect.width(), dirtyRect.height(), buffer->distance());
 
-unsigned SkiaPaintingEngine::numberOfCPUPaintingThreads()
-{
-    static std::once_flag onceFlag;
-    static unsigned numberOfThreads = 0;
-
-    std::call_once(onceFlag, [] {
-        numberOfThreads = std::max(1, std::min(8, WTF::numberOfProcessorCores() / 2)); // By default, use half the CPU cores, capped at 8.
-
-        if (const char* envString = getenv("WEBKIT_SKIA_CPU_PAINTING_THREADS")) {
-            auto newValue = parseInteger<unsigned>(StringView::fromLatin1(envString));
-            if (newValue && *newValue >= 1 && *newValue <= 8)
-                numberOfThreads = *newValue;
-            else
-                WTFLogAlways("The number of Skia painting threads is not between 1 and 8. Using the default value %u\n", numberOfThreads);
-        }
-    });
-
-    return numberOfThreads;
-}
-
-unsigned SkiaPaintingEngine::numberOfGPUPaintingThreads()
-{
-    static std::once_flag onceFlag;
-    static unsigned numberOfThreads = 0;
-
-    std::call_once(onceFlag, [] {
-        // By default, use 2 GPU worker threads if there are four or more CPU cores, otherwise use 1 thread only.
-        numberOfThreads = WTF::numberOfProcessorCores() >= 4 ? 2 : 1;
-
-        if (const char* envString = getenv("WEBKIT_SKIA_GPU_PAINTING_THREADS")) {
-            auto newValue = parseInteger<unsigned>(StringView::fromLatin1(envString));
-            if (newValue && *newValue >= 1 && *newValue <= 4)
-                numberOfThreads = *newValue;
-            else
-                WTFLogAlways("The number of Skia/GPU painting threads is not between 1 and 4. Using the default value %u\n", numberOfThreads);
-        }
-    });
-
-    return numberOfThreads;
+    // Use SkiaReplayCanvas if there are GPU atlases to handle.
+    if (needsReplayCanvas) {
+        auto replayCanvas = SkiaReplayCanvas::create(tileRect.size(), recording, m_threadSafeGrContext);
+        replayCanvas->addCanvas(canvas);
+        replayPicture(replayCanvas->picture(), &replayCanvas.get(), recording->recordRect(), tileRect, dirtyRect, isAcceleratedBuffer);
+        replayCanvas->removeCanvas(canvas);
+    } else
+        replayPicture(recording->picture(), canvas, recording->recordRect(), tileRect, dirtyRect, isAcceleratedBuffer);
+    WTFEndSignpost(canvas, PaintTile);
 }
 
 bool SkiaPaintingEngine::shouldUseDMABufAtlasTextures()
@@ -393,27 +296,6 @@ bool SkiaPaintingEngine::shouldUseVivanteSuperTiledTileTextures()
     });
 
     return shouldUseVivanteSuperTiledTextures;
-}
-
-bool SkiaPaintingEngine::isDDLEnabled()
-{
-    static std::once_flag onceFlag;
-    static bool isDDLEnabled = true;
-
-    std::call_once(onceFlag, [] {
-        if (const char* envString = getenv("WEBKIT_SKIA_ENABLE_DDL")) {
-            auto envStringView = StringView::fromLatin1(envString);
-            if (envStringView == "0"_s)
-                isDDLEnabled = false;
-        }
-    });
-
-    return isDDLEnabled;
-}
-
-bool SkiaPaintingEngine::canUseDDL() const
-{
-    return m_threadSafeGrContext && isDDLEnabled();
 }
 
 } // namespace WebCore

@@ -37,6 +37,7 @@
 #include <limits>
 #include <wtf/CheckedArithmetic.h>
 #include <wtf/DateMath.h>
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/WallTime.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringParsingBuffer.h>
@@ -66,7 +67,7 @@ std::optional<TimeZoneID> parseTimeZoneName(StringView string)
 }
 
 template<typename CharType>
-static int32_t NODELETE parseDecimalInt32(std::span<const CharType> characters)
+NODELETE static int32_t parseDecimalInt32(std::span<const CharType> characters)
 {
     int32_t result = 0;
     for (auto character : characters) {
@@ -261,7 +262,7 @@ std::optional<Duration> parseDuration(StringView string)
 
 enum class Second60Mode { Accept, Reject };
 template<typename CharacterType>
-static std::optional<PlainTime> parseTimeSpec(StringParsingBuffer<CharacterType>& buffer, Second60Mode second60Mode, bool parseSubMinutePrecision = true, bool* outHasSeconds = nullptr)
+static std::optional<PlainTime> parseTimeSpec(StringParsingBuffer<CharacterType>& buffer, Second60Mode second60Mode, SubMinutePrecision subMinutePrecision = SubMinutePrecision::Yes, bool* outHasSeconds = nullptr)
 {
     // https://tc39.es/proposal-temporal/#prod-TimeSpec
     // TimeSpec :
@@ -326,7 +327,7 @@ static std::optional<PlainTime> parseTimeSpec(StringParsingBuffer<CharacterType>
     } else if (!(*buffer >= '0' && (second60Mode == Second60Mode::Accept ? (*buffer <= '6') : (*buffer <= '5'))))
         return PlainTime(hour, minute, 0, 0, 0, 0);
 
-    if (!parseSubMinutePrecision)
+    if (subMinutePrecision == SubMinutePrecision::No)
         return std::nullopt;
 
     if (outHasSeconds)
@@ -382,7 +383,7 @@ static std::optional<PlainTime> parseTimeSpec(StringParsingBuffer<CharacterType>
 }
 
 template<typename CharacterType>
-static std::optional<int64_t> parseUTCOffset(StringParsingBuffer<CharacterType>& buffer, bool parseSubMinutePrecision = true, bool* outHasSubMinutePrecision = nullptr)
+static std::optional<int64_t> parseUTCOffset(StringParsingBuffer<CharacterType>& buffer, SubMinutePrecision subMinutePrecision = SubMinutePrecision::Yes, bool* outHasSubMinutePrecision = nullptr)
 {
     // UTCOffset[SubMinutePrecision] :
     //     ASCIISign Hour
@@ -410,7 +411,7 @@ static std::optional<int64_t> parseUTCOffset(StringParsingBuffer<CharacterType>&
         return std::nullopt;
 
     bool hasSeconds = false;
-    auto plainTime = parseTimeSpec(buffer, Second60Mode::Reject, parseSubMinutePrecision, &hasSeconds);
+    auto plainTime = parseTimeSpec(buffer, Second60Mode::Reject, subMinutePrecision, &hasSeconds);
     if (!plainTime)
         return std::nullopt;
 
@@ -427,10 +428,10 @@ static std::optional<int64_t> parseUTCOffset(StringParsingBuffer<CharacterType>&
     return (nsPerHour * hour + nsPerMinute * minute + nsPerSecond * second + nsPerMillisecond * millisecond + nsPerMicrosecond * microsecond + nanosecond) * factor;
 }
 
-std::optional<int64_t> parseUTCOffset(StringView string, bool parseSubMinutePrecision)
+std::optional<int64_t> parseUTCOffset(StringView string, SubMinutePrecision subMinutePrecision)
 {
-    return readCharactersForParsing(string, [parseSubMinutePrecision](auto buffer) -> std::optional<int64_t> {
-        auto result = parseUTCOffset(buffer, parseSubMinutePrecision);
+    return readCharactersForParsing(string, [subMinutePrecision](auto buffer) -> std::optional<int64_t> {
+        auto result = parseUTCOffset(buffer, subMinutePrecision);
         if (!buffer.atEnd())
             return std::nullopt;
         return result;
@@ -438,7 +439,7 @@ std::optional<int64_t> parseUTCOffset(StringView string, bool parseSubMinutePrec
 }
 
 template<typename CharacterType>
-static std::optional<int64_t> NODELETE parseUTCOffsetInMinutes(StringParsingBuffer<CharacterType>& buffer)
+NODELETE static std::optional<int64_t> parseUTCOffsetInMinutes(StringParsingBuffer<CharacterType>& buffer)
 {
     // UTCOffset :::
     //     TemporalSign Hour
@@ -538,7 +539,7 @@ std::optional<int64_t> parseUTCOffsetInMinutes(StringView string)
 }
 
 template<typename CharacterType>
-static bool NODELETE canBeRFC9557Annotation(const StringParsingBuffer<CharacterType>& buffer)
+NODELETE static bool canBeRFC9557Annotation(const StringParsingBuffer<CharacterType>& buffer)
 {
     // https://tc39.es/proposal-temporal/#sec-temporal-parseisodatetime
     // Step 4(a)(ii)(2)(a):
@@ -600,7 +601,7 @@ static bool NODELETE canBeRFC9557Annotation(const StringParsingBuffer<CharacterT
 }
 
 template<typename CharacterType>
-static bool NODELETE canBeTimeZone(const StringParsingBuffer<CharacterType>& buffer, CharacterType character)
+NODELETE static bool canBeTimeZone(const StringParsingBuffer<CharacterType>& buffer, CharacterType character)
 {
     switch (static_cast<char16_t>(character)) {
     // UTCDesignator
@@ -626,15 +627,105 @@ static bool NODELETE canBeTimeZone(const StringParsingBuffer<CharacterType>& buf
     }
 }
 
+static bool isTZLeadingChar(char16_t character)
+{
+    // https://tc39.es/proposal-temporal/#prod-TZLeadingChar
+    // TZLeadingChar :::
+    //     Alpha
+    //     .
+    //     _
+    return isASCIIAlpha(character) || character == '.' || character == '_';
+}
+
+static bool isTZChar(char16_t character)
+{
+    // https://tc39.es/proposal-temporal/#prod-TZChar
+    // TZChar :::
+    //     TZLeadingChar
+    //     DecimalDigit
+    //     -
+    //     +
+    return isTZLeadingChar(character) || isASCIIDigit(character) || character == '-' || character == '+';
+}
+
+template<typename CharacterType>
+static std::optional<std::span<const CharacterType>> parseTimeZoneIANAName(StringParsingBuffer<CharacterType>& buffer)
+{
+    // https://tc39.es/proposal-temporal/#prod-TimeZoneIANAName
+    // TimeZoneIANAName :::
+    //     TimeZoneIANANameComponent
+    //     TimeZoneIANAName / TimeZoneIANANameComponent
+    // TimeZoneIANANameComponent :::
+    //     TZLeadingChar
+    //     TimeZoneIANANameComponent TZChar
+    //
+    //  Both left recursions flatten: '/'-separated components, each a TZLeadingChar then any number
+    //  of TZChars. atComponentStart still set at the end means empty or trailing '/'.
+    size_t length = 0;
+    bool atComponentStart = true;
+    while (length < buffer.lengthRemaining()) {
+        auto character = buffer[length];
+        if (character == '/') {
+            if (atComponentStart)
+                break;
+            atComponentStart = true;
+        } else if (atComponentStart ? isTZLeadingChar(character) : isTZChar(character))
+            atComponentStart = false;
+        else
+            break;
+        ++length;
+    }
+    if (atComponentStart)
+        return std::nullopt;
+    return buffer.consume(length);
+}
+
+// https://tc39.es/proposal-temporal/#sec-parsetimezoneidentifier
+template<typename CharacterType>
+static std::optional<TimeZoneIdentifierParseRecord> parseTimeZoneIdentifier(StringParsingBuffer<CharacterType>& buffer)
+{
+    // https://tc39.es/proposal-temporal/#prod-TimeZoneIdentifier
+    // TimeZoneIdentifier :::
+    //     UTCOffset[~SubMinutePrecision]
+    //     TimeZoneIANAName
+    //
+    // Step 1: the two alternatives are the attempts below. They are disjoint, and
+    // parseTimeZoneIANAName consumes nothing on failure, so either order gives the same answer.
+
+    // Step 3: If parseResult contains a |TimeZoneIANAName| Parse Node, then
+    if (auto name = parseTimeZoneIANAName(buffer)) {
+        // Steps 3.a-3.c: per 3.b's NOTE the name need not be available, so nothing is resolved here.
+        return TimeZoneIdentifierParseRecord { Vector<Latin1Character>(*name), std::nullopt };
+    }
+
+    // Steps 4-6: parseUTCOffset matches |UTCOffset[~SubMinutePrecision]| and converts it in one call.
+    auto offsetNanoseconds = parseUTCOffset(buffer, SubMinutePrecision::No);
+
+    // Step 2: If parseResult is a List of errors, throw a RangeError exception.
+    if (!offsetNanoseconds)
+        return std::nullopt;
+
+    // Step 7: offsetMinutes = offsetNanoseconds / (60 × 10**9); exact under ~SubMinutePrecision.
+    // Step 8: Return the Record with [[Name]] ~empty~.
+    return TimeZoneIdentifierParseRecord { { }, *offsetNanoseconds / nsPerMinute };
+}
+
+std::optional<TimeZoneIdentifierParseRecord> parseTimeZoneIdentifier(StringView identifier)
+{
+    return readCharactersForParsing(identifier, [](auto buffer) -> std::optional<TimeZoneIdentifierParseRecord> {
+        auto result = parseTimeZoneIdentifier(buffer);
+        if (!result || !buffer.atEnd())
+            return std::nullopt;
+        return result;
+    });
+}
+
 template<typename CharacterType>
 static std::optional<Variant<Vector<Latin1Character>, int64_t>> parseTimeZoneAnnotation(StringParsingBuffer<CharacterType>& buffer)
 {
     // https://tc39.es/proposal-temporal/#prod-TimeZoneAnnotation
-    // TimeZoneAnnotation :
+    // TimeZoneAnnotation :::
     //     [ AnnotationCriticalFlag_opt TimeZoneIdentifier ]
-    // TimeZoneIdentifier :
-    //     UTCOffset_[~SubMinutePrecision]
-    //     TimeZoneIANAName
 
     if (buffer.lengthRemaining() < 3)
         return std::nullopt;
@@ -646,105 +737,20 @@ static std::optional<Variant<Vector<Latin1Character>, int64_t>> parseTimeZoneAnn
     if (*buffer == '!')
         buffer.advance();
 
-    switch (static_cast<char16_t>(*buffer)) {
-    case '+':
-    case '-': {
-        auto offset = parseUTCOffset(buffer, false);
-        if (!offset)
-            return std::nullopt;
-        if (buffer.atEnd())
-            return std::nullopt;
-        if (*buffer != ']')
-            return std::nullopt;
-        buffer.advance();
-        return offset.value();
-    }
-    default: {
-        // TZLeadingChar :
-        //     Alpha
-        //     .
-        //     _
-        //
-        // TZChar :
-        //     TZLeadingChar
-        //     DecimalDigit
-        //     -
-        //     +
-        //
-        // TimeZoneIANANameComponent :
-        //     TZLeadingChar
-        //     TimeZoneIANANameComponent TZChar
-        //
-        // TimeZoneIANAName :
-        //     TimeZoneIANANameComponent
-        //     TimeZoneIANAName / TimeZoneIANANameComponent
+    // |TimeZoneIdentifier| stops at ']' on its own: ']' is neither a |TZChar| nor part of a
+    // |UTCOffset|, so the follow-set check below is all this production adds.
+    auto identifier = parseTimeZoneIdentifier(buffer);
+    if (!identifier)
+        return std::nullopt;
 
-        unsigned nameLength = 0;
-        {
-            unsigned index = 0;
-            for (; index < buffer.lengthRemaining(); ++index) {
-                auto character = buffer[index];
-                if (character == ']')
-                    break;
-                if (!isASCIIAlpha(character) && !isASCIIDigit(character) && character != '.' && character != '_' && character != '-' && character != '+' && character != '/')
-                    return std::nullopt;
-            }
-            if (!index)
-                return std::nullopt;
-            nameLength = index;
-        }
+    if (buffer.atEnd() || *buffer != ']')
+        return std::nullopt;
+    buffer.advance();
 
-        auto isValidComponent = [&](unsigned start, unsigned end) {
-            unsigned componentLength = end - start;
-            if (!componentLength)
-                return false;
-            if (componentLength > 14)
-                return false;
-            if (componentLength == 1 && buffer[start] == '.')
-                return false;
-            if (componentLength == 2 && buffer[start] == '.' && buffer[start + 1] == '.')
-                return false;
-            return true;
-        };
-
-        unsigned currentNameComponentStartIndex = 0;
-        bool isLeadingCharacterInNameComponent = true;
-        for (unsigned index = 0; index < nameLength; ++index) {
-            auto character = buffer[index];
-            if (isLeadingCharacterInNameComponent) {
-                if (!(isASCIIAlpha(character) || character == '.' || character == '_'))
-                    return std::nullopt;
-
-                currentNameComponentStartIndex = index;
-                isLeadingCharacterInNameComponent = false;
-                continue;
-            }
-
-            if (character == '/') {
-                if (!isValidComponent(currentNameComponentStartIndex, index))
-                    return std::nullopt;
-                isLeadingCharacterInNameComponent = true;
-                continue;
-            }
-
-            if (!(isASCIIAlpha(character) || isASCIIDigit(character) || character == '.' || character == '_' || character == '-' || character == '+'))
-                return std::nullopt;
-        }
-        if (isLeadingCharacterInNameComponent)
-            return std::nullopt;
-        if (!isValidComponent(currentNameComponentStartIndex, nameLength))
-            return std::nullopt;
-
-        Vector<Latin1Character> result(buffer.consume(nameLength));
-
-        if (buffer.atEnd())
-            return std::nullopt;
-        if (*buffer != ']')
-            return std::nullopt;
-        buffer.advance();
-        return result;
-    }
-    }
+    // [[OffsetMinutes]] is minutes; m_nameOrOffset stores the offset in nanoseconds.
+    if (identifier->offsetMinutes)
+        return *identifier->offsetMinutes * nsPerMinute;
+    return WTF::move(identifier->name);
 }
 
 template<typename CharacterType>
@@ -893,7 +899,7 @@ parseCalendar(StringParsingBuffer<CharacterType>& buffer)
 // https://tc39.es/proposal-temporal/#prod-Date
 
 template<typename CharacterType>
-static std::optional<int32_t> NODELETE parseDateYear(StringParsingBuffer<CharacterType>& buffer)
+NODELETE static std::optional<int32_t> parseDateYear(StringParsingBuffer<CharacterType>& buffer)
 {
     if (buffer.atEnd())
         return std::nullopt;
@@ -963,7 +969,7 @@ static std::optional<unsigned> parseDateDay(StringParsingBuffer<CharacterType>& 
 //   DateYear DateSeparator[~Extended] DateMonth DateSeparator[~Extended] DateDay   (YYYYMMDD)
 // Both separators must be the SAME mode (extended-with-hyphen or compact-no-hyphen).
 template<typename CharacterType>
-static std::optional<PlainDate> NODELETE parseDate(StringParsingBuffer<CharacterType>& buffer)
+NODELETE static std::optional<PlainDate> parseDate(StringParsingBuffer<CharacterType>& buffer)
 {
     auto year = parseDateYear(buffer);
     if (!year)
@@ -987,15 +993,12 @@ static std::optional<PlainDate> NODELETE parseDate(StringParsingBuffer<Character
     auto day = parseDateDay(buffer, *year, *month);
     if (!day)
         return std::nullopt;
-    int32_t y = *year;
-    if (!isYearWithinLimits(y)) [[unlikely]]
-        y = outOfRangeYear;
-    return PlainDate(y, *month, *day);
+    return PlainDate(*year, *month, *day);
 }
 
 // DateSpecYearMonth ::: DateYear DateSeparator[?Extended] DateMonth   (YYYY-MM or YYYYMM)
 template<typename CharacterType>
-static std::optional<PlainDate> NODELETE parseDateSpecYearMonth(StringParsingBuffer<CharacterType>& buffer)
+NODELETE static std::optional<PlainDate> parseDateSpecYearMonth(StringParsingBuffer<CharacterType>& buffer)
 {
     auto year = parseDateYear(buffer);
     if (!year)
@@ -1005,17 +1008,14 @@ static std::optional<PlainDate> NODELETE parseDateSpecYearMonth(StringParsingBuf
     auto month = parseDateMonth(buffer);
     if (!month)
         return std::nullopt;
-    int32_t y = *year;
-    if (!isYearWithinLimits(y)) [[unlikely]]
-        y = outOfRangeYear;
-    return PlainDate(y, *month, 1);
+    return PlainDate(*year, *month, 1);
 }
 
 // DateSpecMonthDay :::
 //   `--`? DateMonth DateSeparator[+Extended] DateDay   (--MM-DD or MM-DD)
 //   `--`? DateMonth DateSeparator[~Extended] DateDay   (--MMDD or MMDD)
 template<typename CharacterType>
-static std::optional<PlainDate> NODELETE parseDateSpecMonthDay(StringParsingBuffer<CharacterType>& buffer)
+NODELETE static std::optional<PlainDate> parseDateSpecMonthDay(StringParsingBuffer<CharacterType>& buffer)
 {
     if (buffer.lengthRemaining() >= 2 && buffer[0] == '-' && buffer[1] == '-')
         buffer.advanceBy(2);
@@ -1101,7 +1101,7 @@ static std::optional<ISO8601ParseTokens> tokenizeTemporalInstantString(StringPar
         buffer.advance();
     } else if (*buffer == '+' || *buffer == '-') {
         bool subMinute = false;
-        auto off = parseUTCOffset(buffer, true, &subMinute);
+        auto off = parseUTCOffset(buffer, SubMinutePrecision::Yes, &subMinute);
         if (!off)
             return std::nullopt;
         tokens.utcOffsetNs = *off;
@@ -1146,7 +1146,7 @@ static std::optional<ISO8601ParseTokens> tokenizeTemporalDateTimeString(StringPa
                 buffer.advance();
             } else if (*buffer == '+' || *buffer == '-') {
                 bool subMinute = false;
-                auto off = parseUTCOffset(buffer, true, &subMinute);
+                auto off = parseUTCOffset(buffer, SubMinutePrecision::Yes, &subMinute);
                 if (!off)
                     return std::nullopt;
                 tokens.utcOffsetNs = *off;
@@ -1231,7 +1231,7 @@ static std::optional<ISO8601ParseTokens> tokenizeTemporalAnnotatedTime(StringPar
             return std::nullopt; // DateTimeUTCOffset[~Z] forbids Z.
         if (*buffer == '+' || *buffer == '-') {
             bool subMinute = false;
-            auto off = parseUTCOffset(buffer, true, &subMinute);
+            auto off = parseUTCOffset(buffer, SubMinutePrecision::Yes, &subMinute);
             if (!off)
                 return std::nullopt;
             tokens.utcOffsetNs = *off;
@@ -1249,7 +1249,7 @@ static std::optional<ISO8601ParseTokens> tokenizeTemporalAnnotatedTime(StringPar
 //
 // AnnotatedTime ::: Time DateTimeUTCOffset[~Z]? TimeZoneAnnotation? Annotations?
 template<typename CharacterType>
-static bool NODELETE isAmbiguousAnnotatedTime(StringParsingBuffer<CharacterType>& buffer)
+NODELETE static bool isAmbiguousAnnotatedTime(StringParsingBuffer<CharacterType>& buffer)
 {
     if (!buffer.hasCharactersRemaining())
         return false;
@@ -1399,10 +1399,10 @@ std::optional<ParsedISODateTime> parseISODateTime(StringView string, TemporalPro
         time = timeFields;
 
     // Step 24. timeZoneResult = { [[Z]]: false, [[OffsetString]]: ~empty~, [[TimeZoneAnnotation]]: ~empty~ }.
-    std::optional<TimeZoneRecord> timeZoneResult;
+    std::optional<ISOStringTimeZoneParseRecord> timeZoneResult;
     bool anyTzInfo = parseResult->hasUTCDesignator || parseResult->utcOffsetNs.has_value() || !std::holds_alternative<std::monostate>(parseResult->tzAnnotation);
     if (anyTzInfo) {
-        TimeZoneRecord tz;
+        ISOStringTimeZoneParseRecord tz;
         // Step 25. Set [[TimeZoneAnnotation]].
         if (auto* name = std::get_if<Vector<Latin1Character>>(&parseResult->tzAnnotation))
             tz.m_nameOrOffset = WTF::move(*name);
@@ -1436,24 +1436,10 @@ std::optional<ParsedISODateTime> parseISODateTime(StringView string, TemporalPro
     };
 }
 
-// https://tc39.es/proposal-temporal/#sec-parsetimezoneidentifier
-// Strict version: accepts only a bare UTC offset or a bare IANA timezone name.
-// Does NOT accept full datetime strings with embedded timezone identifiers.
-std::optional<TimeZone> parseTimeZoneIdentifierStrict(StringView string)
-{
-    if (auto offset = parseUTCOffset(string, false))
-        return TimeZone::fromUTCOffset(*offset);
-    if (auto tzId = parseTimeZoneName(string))
-        return TimeZone::fromID(*tzId);
-    return std::nullopt;
-}
-
 uint8_t dayOfWeek(PlainDate plainDate)
 {
-    Int128 dateDays = static_cast<Int128>(dateToDaysFrom1970(plainDate.year(), plainDate.month() - 1, plainDate.day()));
-    int weekDay = static_cast<int>((dateDays + 4) % 7);
-    if (weekDay < 0)
-        weekDay += 7;
+    int32_t days = WTF::daysFromYearMonth(plainDate.year(), plainDate.month() - 1) + (plainDate.day() - 1);
+    int32_t weekDay = WTF::weekDay(days);
     return !weekDay ? 7 : weekDay;
 }
 
@@ -1536,7 +1522,7 @@ uint8_t daysInMonth(uint8_t month)
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal-formattimezoneoffsetstring
-String formatTimeZoneOffsetString(int64_t offset)
+RefPtr<StringImpl> formatTimeZoneOffsetString(int64_t offset)
 {
     bool negative = false;
     if (offset < 0) {
@@ -1550,7 +1536,7 @@ String formatTimeZoneOffsetString(int64_t offset)
 
     if (nanoseconds) {
         // Since nsPerSecond is 1000000000, stringified nanoseconds takes at most 9 characters (999999999).
-        auto fraction = numberToStringUnsigned<Vector<Latin1Character, 9>>(nanoseconds);
+        auto fraction = numberToStringUnsigned<Vector<Latin1Character, 9>>(static_cast<uint64_t>(nanoseconds));
         unsigned paddingLength = 9 - fraction.size();
         unsigned index = fraction.size();
         std::optional<unsigned> validLength;
@@ -1564,19 +1550,19 @@ String formatTimeZoneOffsetString(int64_t offset)
             fraction.shrink(validLength.value());
         else
             fraction.clear();
-        return makeString(negative ? '-' : '+', pad('0', 2, hours), ':', pad('0', 2, minutes), ':', pad('0', 2, seconds), '.', pad('0', paddingLength, emptyString()), fraction);
+        return makeString(negative ? '-' : '+', pad('0', 2, hours), ':', pad('0', 2, minutes), ':', pad('0', 2, seconds), '.', pad('0', paddingLength, emptyString()), fraction).releaseImpl();
     }
     if (seconds)
-        return makeString(negative ? '-' : '+', pad('0', 2, hours), ':', pad('0', 2, minutes), ':', pad('0', 2, seconds));
-    return makeString(negative ? '-' : '+', pad('0', 2, hours), ':', pad('0', 2, minutes));
+        return makeString(negative ? '-' : '+', pad('0', 2, hours), ':', pad('0', 2, minutes), ':', pad('0', 2, seconds)).releaseImpl();
+    return makeString(negative ? '-' : '+', pad('0', 2, hours), ':', pad('0', 2, minutes)).releaseImpl();
 }
 
-String temporalTimeToString(PlainTime plainTime, std::tuple<Precision, unsigned> precision)
+RefPtr<StringImpl> temporalTimeToString(PlainTime plainTime, std::tuple<Precision, unsigned> precision)
 {
     auto [precisionType, precisionValue] = precision;
     ASSERT(precisionType == Precision::Auto || precisionValue < 10);
     if (precisionType == Precision::Minute)
-        return makeString(pad('0', 2, plainTime.hour()), ':', pad('0', 2, plainTime.minute()));
+        return makeString(pad('0', 2, plainTime.hour()), ':', pad('0', 2, plainTime.minute())).releaseImpl();
 
     int64_t milliseconds = plainTime.millisecond();
     int64_t microseconds = plainTime.microsecond();
@@ -1584,8 +1570,8 @@ String temporalTimeToString(PlainTime plainTime, std::tuple<Precision, unsigned>
     int64_t fractionNanoseconds = milliseconds * nsPerMillisecond + microseconds * nsPerMicrosecond + nanoseconds;
     if (precisionType == Precision::Auto) {
         if (!fractionNanoseconds)
-            return makeString(pad('0', 2, plainTime.hour()), ':', pad('0', 2, plainTime.minute()), ':', pad('0', 2, plainTime.second()));
-        auto fraction = numberToStringUnsigned<Vector<Latin1Character, 9>>(fractionNanoseconds);
+            return makeString(pad('0', 2, plainTime.hour()), ':', pad('0', 2, plainTime.minute()), ':', pad('0', 2, plainTime.second())).releaseImpl();
+        auto fraction = numberToStringUnsigned<Vector<Latin1Character, 9>>(static_cast<uint64_t>(fractionNanoseconds));
         unsigned paddingLength = 9 - fraction.size();
         unsigned index = fraction.size();
         std::optional<unsigned> validLength;
@@ -1599,24 +1585,24 @@ String temporalTimeToString(PlainTime plainTime, std::tuple<Precision, unsigned>
             fraction.shrink(validLength.value());
         else
             fraction.clear();
-        return makeString(pad('0', 2, plainTime.hour()), ':', pad('0', 2, plainTime.minute()), ':', pad('0', 2, plainTime.second()), '.', pad('0', paddingLength, emptyString()), fraction);
+        return makeString(pad('0', 2, plainTime.hour()), ':', pad('0', 2, plainTime.minute()), ':', pad('0', 2, plainTime.second()), '.', pad('0', paddingLength, emptyString()), fraction).releaseImpl();
     }
     if (!precisionValue)
-        return makeString(pad('0', 2, plainTime.hour()), ':', pad('0', 2, plainTime.minute()), ':', pad('0', 2, plainTime.second()));
-    auto fraction = numberToStringUnsigned<Vector<Latin1Character, 9>>(fractionNanoseconds);
+        return makeString(pad('0', 2, plainTime.hour()), ':', pad('0', 2, plainTime.minute()), ':', pad('0', 2, plainTime.second())).releaseImpl();
+    auto fraction = numberToStringUnsigned<Vector<Latin1Character, 9>>(static_cast<uint64_t>(fractionNanoseconds));
     unsigned paddingLength = 9 - fraction.size();
     paddingLength = std::min(paddingLength, precisionValue);
     precisionValue -= paddingLength;
     fraction.resize(precisionValue);
-    return makeString(pad('0', 2, plainTime.hour()), ':', pad('0', 2, plainTime.minute()), ':', pad('0', 2, plainTime.second()), '.', pad('0', paddingLength, emptyString()), fraction);
+    return makeString(pad('0', 2, plainTime.hour()), ':', pad('0', 2, plainTime.minute()), ':', pad('0', 2, plainTime.second()), '.', pad('0', paddingLength, emptyString()), fraction).releaseImpl();
 }
 
-static String temporalDateToString(int32_t year, int32_t month)
+static RefPtr<StringImpl> temporalDateToString(int32_t year, int32_t month)
 {
     // If we're printing a date, it should be within range
     ASSERT(isYearWithinLimits(year));
 
-    String prefix;
+    ASCIILiteral prefix = ""_s;
     auto yearDigits = 4;
     if (year < 0 || year > 9999) {
         prefix = year < 0 ? "-"_s : "+"_s;
@@ -1624,27 +1610,27 @@ static String temporalDateToString(int32_t year, int32_t month)
         year = std::abs(year);
     }
 
-    return makeString(prefix, pad('0', yearDigits, year), '-', pad('0', 2, month));
+    return makeString(prefix, pad('0', yearDigits, year), '-', pad('0', 2, month)).releaseImpl();
 }
 
-static String temporalDateToString(int32_t year, int32_t month, int32_t day)
+static RefPtr<StringImpl> temporalDateToString(int32_t year, int32_t month, int32_t day)
 {
     auto first = temporalDateToString(year, month);
-    return makeString(first, '-', pad('0', 2, day));
+    return makeString(first, '-', pad('0', 2, day)).releaseImpl();
 }
 
-String temporalDateTimeToString(PlainDate plainDate, PlainTime plainTime, std::tuple<Precision, unsigned> precision)
+RefPtr<StringImpl> temporalDateTimeToString(PlainDate plainDate, PlainTime plainTime, std::tuple<Precision, unsigned> precision)
 {
-    return makeString(temporalDateToString(plainDate), 'T', temporalTimeToString(plainTime, precision));
+    return makeString(temporalDateToString(plainDate), 'T', temporalTimeToString(plainTime, precision)).releaseImpl();
 }
 
-String temporalDateToString(PlainDate plainDate)
+RefPtr<StringImpl> temporalDateToString(PlainDate plainDate)
 {
     return temporalDateToString(plainDate.year(), plainDate.month(), plainDate.day());
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal-temporalyearmonthtostring
-String temporalYearMonthToString(PlainYearMonth plainYearMonth, StringView calendarName, unsigned calendarId)
+RefPtr<StringImpl> temporalYearMonthToString(PlainYearMonth plainYearMonth, StringView calendarName, unsigned calendarId)
 {
     auto calId = TemporalCore::calendarIDToString(calendarId);
     bool isNonISO = calendarId != iso8601CalendarID();
@@ -1654,36 +1640,36 @@ String temporalYearMonthToString(PlainYearMonth plainYearMonth, StringView calen
         return temporalDateToString(plainYearMonth.year(), plainYearMonth.month());
     }
     if (calendarName == "always"_s)
-        return makeString(temporalDateToString(plainYearMonth.isoPlainDate()), "[u-ca="_s, calId, ']');
+        return makeString(temporalDateToString(plainYearMonth.isoPlainDate()), "[u-ca="_s, calId, ']').releaseImpl();
     if (calendarName == "critical"_s)
-        return makeString(temporalDateToString(plainYearMonth.isoPlainDate()), "[!u-ca="_s, calId, ']');
+        return makeString(temporalDateToString(plainYearMonth.isoPlainDate()), "[!u-ca="_s, calId, ']').releaseImpl();
     if (isNonISO)
-        return makeString(temporalDateToString(plainYearMonth.isoPlainDate()), "[u-ca="_s, calId, ']');
+        return makeString(temporalDateToString(plainYearMonth.isoPlainDate()), "[u-ca="_s, calId, ']').releaseImpl();
     return temporalDateToString(plainYearMonth.year(), plainYearMonth.month());
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal-temporalmonthdaytostring
-String temporalMonthDayToString(PlainMonthDay plainMonthDay, StringView calendarName, unsigned calendarId)
+RefPtr<StringImpl> temporalMonthDayToString(PlainMonthDay plainMonthDay, StringView calendarName, unsigned calendarId)
 {
     auto calId = TemporalCore::calendarIDToString(calendarId);
     bool isNonISO = calendarId != iso8601CalendarID();
     if (calendarName == "never"_s) {
         if (isNonISO)
             return temporalDateToString(plainMonthDay.isoPlainDate());
-        return makeString(pad('0', 2, plainMonthDay.month()), '-', pad('0', 2, plainMonthDay.day()));
+        return makeString(pad('0', 2, plainMonthDay.month()), '-', pad('0', 2, plainMonthDay.day())).releaseImpl();
     }
     if (calendarName == "always"_s)
-        return makeString(temporalDateToString(plainMonthDay.isoPlainDate()), "[u-ca="_s, calId, ']');
+        return makeString(temporalDateToString(plainMonthDay.isoPlainDate()), "[u-ca="_s, calId, ']').releaseImpl();
     if (calendarName == "critical"_s)
-        return makeString(temporalDateToString(plainMonthDay.isoPlainDate()), "[!u-ca="_s, calId, ']');
+        return makeString(temporalDateToString(plainMonthDay.isoPlainDate()), "[!u-ca="_s, calId, ']').releaseImpl();
     if (isNonISO)
-        return makeString(temporalDateToString(plainMonthDay.isoPlainDate()), "[u-ca="_s, calId, ']');
-    return makeString(pad('0', 2, plainMonthDay.month()), '-', pad('0', 2, plainMonthDay.day()));
+        return makeString(temporalDateToString(plainMonthDay.isoPlainDate()), "[u-ca="_s, calId, ']').releaseImpl();
+    return makeString(pad('0', 2, plainMonthDay.month()), '-', pad('0', 2, plainMonthDay.day())).releaseImpl();
 }
 
-String monthCode(uint32_t month)
+RefPtr<StringImpl> monthCode(uint32_t month)
 {
-    return makeString('M', pad('0', 2, month));
+    return makeString('M', pad('0', 2, month)).releaseImpl();
 }
 
 // Parses the MonthCode grammar from https://tc39.es/proposal-temporal/#sec-temporal-parsemonthcode:
@@ -1994,7 +1980,7 @@ Int128 roundTimeDuration(JSGlobalObject* globalObject, Int128 timeDuration, unsi
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal-datedurationsign
-static int32_t NODELETE dateDurationSign(const Duration& d)
+NODELETE static int32_t dateDurationSign(const Duration& d)
 {
     if (d.years() > 0)
         return 1;
@@ -2079,56 +2065,50 @@ bool isValidISODate(double year, double month, double day)
     return true;
 }
 
-// https://tc39.es/proposal-temporal/#sec-temporal-create-iso-date-record
-PlainDate createISODateRecord(double year, double month, double day)
-{
-    ASSERT(isValidISODate(year, month, day));
-    return PlainDate(year, month, day);
-}
-
-// temporal_rs: TimeZone::try_from_str (src/builtins/core/time_zone.rs)
 // https://tc39.es/proposal-temporal/#sec-temporal-parsetemporaltimezonestring
-std::optional<TimeZone> parseTemporalTimeZoneIdentifier(StringView string)
+std::optional<TimeZoneIdentifierParseRecord> parseTemporalTimeZoneString(StringView string)
 {
     // 1. Let parseResult be ParseText(StringToCodePoints(timeZoneString), TimeZoneIdentifier).
     // 2. If parseResult is a Parse Node, return ! ParseTimeZoneIdentifier(timeZoneString).
-    if (auto offset = parseUTCOffset(string, false))
-        return TimeZone::fromUTCOffset(*offset);
-    if (auto tzId = parseTimeZoneName(string))
-        return TimeZone::fromID(*tzId);
+    if (auto parse = parseTimeZoneIdentifier(string))
+        return parse;
 
     // 3. Let result be ? ParseISODateTime(timeZoneString,
-    //      « TemporalDateTimeString[+Zoned], TemporalInstantString »).
-    auto parsed = parseISODateTime(string, { TemporalProduction::DateTimeZoned, TemporalProduction::Instant });
+    //      « TemporalDateTimeString[+Zoned], TemporalDateTimeString[~Zoned], TemporalInstantString,
+    //        TemporalTimeString, TemporalMonthDayString, TemporalYearMonthString »).
+    auto parsed = parseISODateTime(string, {
+        TemporalProduction::DateTimeZoned,
+        TemporalProduction::DateTimeUnzoned,
+        TemporalProduction::Instant,
+        TemporalProduction::Time,
+        TemporalProduction::MonthDay,
+        TemporalProduction::YearMonth,
+    });
     if (!parsed || !parsed->timeZone)
         return std::nullopt;
 
     // 4. Let timeZoneResult be result.[[TimeZone]].
     const auto& tz = *parsed->timeZone;
 
-    // 5. If timeZoneResult.[[TimeZoneAnnotation]] is not ~empty~, return ! ParseTimeZoneIdentifier(...).
-    if (std::holds_alternative<int64_t>(tz.m_nameOrOffset))
-        return TimeZone::fromUTCOffset(std::get<int64_t>(tz.m_nameOrOffset));
-    const auto& name = std::get<Vector<Latin1Character>>(tz.m_nameOrOffset);
-    if (!name.isEmpty()) {
-        if (auto tzId = parseTimeZoneName(StringView(name.span())))
-            return TimeZone::fromID(*tzId);
-        return std::nullopt;
-    }
+    // 5. If timeZoneResult.[[TimeZoneAnnotation]] is not ~empty~, return ! ParseTimeZoneIdentifier(timeZoneResult.[[TimeZoneAnnotation]]).
+    if (auto* offsetNanoseconds = std::get_if<int64_t>(&tz.m_nameOrOffset))
+        return TimeZoneIdentifierParseRecord { { }, *offsetNanoseconds / nsPerMinute };
+    auto& annotationName = std::get<Vector<Latin1Character>>(tz.m_nameOrOffset);
+    if (!annotationName.isEmpty())
+        return TimeZoneIdentifierParseRecord { annotationName, std::nullopt };
 
     // 6. If timeZoneResult.[[Z]] is true, return ! ParseTimeZoneIdentifier("UTC").
     if (tz.m_z)
-        return TimeZone::fromID(utcTimeZoneID());
+        return TimeZoneIdentifierParseRecord { Vector<Latin1Character>("UTC"_span8), std::nullopt };
 
-    // 7-8. Let offsetString be timeZoneResult.[[OffsetString]]; return ? ParseTimeZoneIdentifier(offsetString).
-    //   ParseTimeZoneIdentifier uses UTCOffset[~SubMinutePrecision], so reject sub-minute offsets.
+    // 7. If timeZoneResult.[[OffsetString]] is not ~empty~, return ? ParseTimeZoneIdentifier(timeZoneResult.[[OffsetString]]).
     if (tz.m_offset) {
         if (tz.m_offsetHasSubMinutePrecision)
             return std::nullopt;
-        return TimeZone::fromUTCOffset(*tz.m_offset);
+        return TimeZoneIdentifierParseRecord { { }, *tz.m_offset / nsPerMinute };
     }
 
-    // 9. Throw a RangeError exception.
+    // 8. Throw a RangeError exception.
     return std::nullopt;
 }
 

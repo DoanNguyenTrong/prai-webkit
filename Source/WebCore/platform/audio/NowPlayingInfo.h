@@ -25,19 +25,29 @@
 
 #pragma once
 
-#include <WebCore/Image.h>
 #include <WebCore/MediaPlayerEnums.h>
+#include <WebCore/MediaSessionIdentifier.h>
 #include <WebCore/MediaUniqueIdentifier.h>
+#include <WebCore/NativeImage.h>
+#include <WebCore/PageIdentifier.h>
+#include <WebCore/PlatformMediaSessionTypes.h>
+#include <wtf/MonotonicTime.h>
 #include <wtf/URL.h>
 #include <wtf/Vector.h>
+#include <wtf/WallTime.h>
 #include <wtf/text/WTFString.h>
 
 namespace WebCore {
 
+class ShareableBitmap;
+
 struct NowPlayingInfoArtwork {
     String src;
     String mimeType;
-    RefPtr<Image> image;
+    RefPtr<NativeImage> image;
+
+    WEBCORE_EXPORT RefPtr<ShareableBitmap> shareableBitmap() const;
+    WEBCORE_EXPORT static NowPlayingInfoArtwork fromIPCData(String&& src, String&& mimeType, RefPtr<ShareableBitmap>&&);
 
     bool operator==(const NowPlayingInfoArtwork& other) const
     {
@@ -69,6 +79,33 @@ struct NowPlayingInfo {
     MediaPlayerEnums::VideoFullscreenMode fullscreenMode { MediaPlayerEnums::VideoFullscreenModeNone };
 
     friend bool operator==(const NowPlayingInfo&, const NowPlayingInfo&) = default;
+};
+
+struct NowPlayingCandidateState {
+    std::optional<PageIdentifier> pageIdentifier;
+    std::optional<WallTime> mostRecentUserInteractionTime;
+    MediaSessionIdentifier sessionIdentifier;
+    PlatformMediaSessionMediaType presentationType { PlatformMediaSessionMediaType::None };
+    bool isLargeEnoughForMainContent { false };
+    bool isPlaying { false };
+
+    friend bool operator==(const NowPlayingCandidateState&, const NowPlayingCandidateState&) = default;
+};
+
+struct NowPlayingAudioVideoCandidate {
+    std::optional<MonotonicTime> mostRecentUserInteractionTime;
+    bool isLargeEnoughForMainContent { false };
+    bool isVisibleInViewportOrFullscreen { false };
+    bool isPlayingAudio { false };
+};
+
+// With site isolation each process sees only its own frames' media. This is what the UI process needs from each one
+// to make the same Now Playing choice a single process would make for the whole page.
+struct NowPlayingSelectionState {
+    std::optional<NowPlayingAudioVideoCandidate> bestAudioVideoCandidate;
+    bool hasEligibleAudioVideoSession { false };
+    bool hasNonCandidateThatMayBeConfusedWithMainContent { false };
+    bool hasPlayingWebAudioSession { false };
 };
 
 } // namespace WebCore

@@ -28,11 +28,15 @@
 #if ENABLE(WK_WEB_EXTENSIONS)
 
 #include "Protected.h"
+#include "WebExtensionMessage.h"
+#include "WebExtensionUtilities.h"
 #include <JavaScriptCore/APICast.h>
 #include <JavaScriptCore/JSCJSValuePropertyInlines.h>
 #include <JavaScriptCore/JSCellInlines.h>
+#include <JavaScriptCore/JSContextRefPrivate.h>
 #include <JavaScriptCore/JSLock.h>
 #include <JavaScriptCore/JSRetainPtr.h>
+#include <JavaScriptCore/JSStringRefCPP.h>
 #if PLATFORM(COCOA)
 #include <JavaScriptCore/JavaScriptCore.h>
 #else
@@ -71,7 +75,7 @@ public:
     ~WebExtensionCallbackHandler();
 
     JSGlobalContextRef globalContext() const { return m_globalContext.get(); }
-    JSValueRef NODELETE callbackFunction() const;
+    NODELETE JSValueRef callbackFunction() const;
 
     void reportError(const String&);
 
@@ -88,18 +92,13 @@ private:
     JSObjectRef m_callbackFunction = nullptr;
     JSObjectRef m_rejectFunction = nullptr;
     JSRetainPtr<JSGlobalContextRef> m_globalContext;
-    RefPtr<WebExtensionAPIRuntimeBase> m_runtime;
+    const RefPtr<WebExtensionAPIRuntimeBase> m_runtime;
 };
 
 enum class NullStringPolicy : uint8_t {
     NoNullString,
     NullAsNullString,
     NullAndUndefinedAsNullString
-};
-
-enum class NullOrEmptyString : bool {
-    NullStringAsNull,
-    NullStringAsEmptyString
 };
 
 enum class NullValuePolicy : bool {
@@ -114,11 +113,6 @@ enum class ValuePolicy : bool {
 
 RefPtr<WebFrame> toWebFrame(JSContextRef);
 RefPtr<WebPage> toWebPage(JSContextRef);
-
-inline JSRetainPtr<JSStringRef> toJSString(const String& string)
-{
-    return JSRetainPtr(Adopt, JSStringCreateWithUTF8CString(!string.isEmpty() ? string.utf8().data() : ""));
-}
 
 inline JSValueRef toJSValueRefOrJSNull(JSContextRef context, JSValueRef value)
 {
@@ -141,6 +135,27 @@ inline Ref<WebExtensionCallbackHandler> toJSErrorCallbackHandler(JSContextRef co
     return WebExtensionCallbackHandler::create(context, runtime);
 }
 
+// Stops JSC's API exception reporting from also logging to the console client while a call is made that reports on its own.
+class ScopedAPIExceptionConsoleReportingDisabler {
+    WTF_MAKE_NONCOPYABLE(ScopedAPIExceptionConsoleReportingDisabler);
+public:
+    explicit ScopedAPIExceptionConsoleReportingDisabler(JSC::JSGlobalObject& globalObject)
+        : m_globalObject(globalObject)
+        , m_previousValue(globalObject.reportsAPIExceptionsToConsoleClient())
+    {
+        globalObject.setReportsAPIExceptionsToConsoleClient(false);
+    }
+
+    ~ScopedAPIExceptionConsoleReportingDisabler()
+    {
+        m_globalObject.setReportsAPIExceptionsToConsoleClient(m_previousValue);
+    }
+
+private:
+    JSC::JSGlobalObject& m_globalObject;
+    bool m_previousValue;
+};
+
 template<size_t ArgumentCount>
 JSValueRef callObjectWithArguments(JSValueRef callbackFunction, JSContextRef context, std::array<JSValueRef, ArgumentCount>&& arguments, JSValueRef* exception = nullptr, bool reportException = true)
 {
@@ -154,13 +169,26 @@ JSValueRef callObjectWithArguments(JSValueRef callbackFunction, JSContextRef con
     if (!callbackObject)
         return nullptr;
 
-    auto* globalObject = toJS(JSContextGetGlobalContext(context));
+    JSGlobalContextRef globalContext = JSContextGetGlobalContext(context);
+    auto* globalObject = toJS(globalContext);
     RefPtr executionContext = globalObject ? downcast<WebCore::JSDOMGlobalObject>(globalObject)->scriptExecutionContext() : nullptr;
     if (!executionContext || executionContext->activeDOMObjectsAreStopped())
         return nullptr;
 
+    bool includesNativeCallStack = JSGlobalContextGetIncludesNativeCallStackWhenReportingExceptions(globalContext);
+    if (!reportException)
+        JSGlobalContextSetIncludesNativeCallStackWhenReportingExceptions(globalContext, false);
+
     JSValueRef internalException = nullptr;
-    JSValueRef result = JSObjectCallAsFunction(context, callbackObject, nullptr, ArgumentCount, arguments.data(), &internalException);
+    JSValueRef result = nullptr;
+    {
+        ScopedAPIExceptionConsoleReportingDisabler disabler(*globalObject);
+        result = JSObjectCallAsFunction(context, callbackObject, nullptr, ArgumentCount, arguments.data(), &internalException);
+    }
+
+    if (!reportException)
+        JSGlobalContextSetIncludesNativeCallStackWhenReportingExceptions(globalContext, includesNativeCallStack);
+
     if (internalException && reportException) {
         JSC::JSLockHolder lock(globalObject->vm());
         auto exceptionValue = toJS(globalObject, internalException);
@@ -181,41 +209,43 @@ RefPtr<WebExtensionCallbackHandler> toJSCallbackHandler(JSContextRef, JSValueRef
 
 String toString(JSContextRef, JSValueRef, NullStringPolicy = NullStringPolicy::NullAndUndefinedAsNullString);
 
-String toString(JSStringRef);
-
-JSObjectRef toJSError(JSContextRef, const String&);
-
 JSValueRef deserializeJSONString(JSContextRef, const String& jsonString);
-String serializeJSObject(JSContextRef, JSValueRef, JSValueRef* exception);
 
-String toJSONString(JSContextRef, JSValueRef);
+// Serializes with structured clone when requested, otherwise as JSON. Returns nothing when the value
+// cannot be serialized, and structured clone also sets the exception.
+std::optional<WebExtensionMessage> serializeMessage(JSContextRef, JSValueRef, bool useStructuredClone, JSValueRef* exception);
+std::optional<WebExtensionMessage> serializeMessage(JSContextRef, JSValueRef, bool useStructuredClone, String& outExceptionString);
+
 String toSortedJSONString(JSContextRef, JSValueRef);
-bool isFunction(JSContextRef, JSValueRef);
-bool isDictionary(JSContextRef, JSValueRef);
-bool isRegularExpression(JSContextRef, JSValueRef);
-bool isThenable(JSContextRef, JSValueRef);
 
 JSValueRef fromArray(JSContextRef, Vector<Protected<JSValueRef>>&&);
 JSValueRef fromArray(JSContextRef, Vector<size_t>&&);
 JSValueRef fromArray(JSContextRef, Vector<String>&&);
 
 JSValueRef fromJSON(JSContextRef, RefPtr<JSON::Value>);
+JSValueRef fromMessageJSON(JSContextRef, JSStringRef messageJSON);
 JSValueRef fromObject(JSContextRef, HashMap<String, Protected<JSValueRef>>&&);
+JSValueRef makeEnumObject(JSContextRef, std::initializer_list<std::pair<ASCIILiteral, ASCIILiteral>> entries);
 
-JSValueRef toJSValueRef(JSContextRef, const String&, NullOrEmptyString = NullOrEmptyString::NullStringAsEmptyString);
+JSValueRef toJSValueRef(JSContextRef, const URL&, NullOrEmptyString = NullOrEmptyString::NullStringAsEmptyString);
 
 JSValueRef toWindowObject(JSContextRef, WebFrame&);
 JSValueRef toWindowObject(JSContextRef, WebPage&);
+
+RefPtr<JSON::Value> fromJSValue(JSContextRef, JSValueRef, NullValuePolicy = NullValuePolicy::NotAllowed, ValuePolicy = ValuePolicy::Recursive);
+RefPtr<JSON::Value> toJSONValue(JSContextRef, JSValueRef, NullValuePolicy = NullValuePolicy::NotAllowed, ValuePolicy = ValuePolicy::Recursive);
+inline JSValueRef toJSValueRefOrJSNull(JSContextRef context, RefPtr<JSON::Object> value)
+{
+    ASSERT(context);
+    return value ? fromJSON(context, value) : JSValueMakeNull(context);
+}
 
 #ifdef __OBJC__
 
 id toNSObject(JSContextRef, JSValueRef, Class containingObjectsOfClass = Nil, NullValuePolicy = NullValuePolicy::NotAllowed, ValuePolicy = ValuePolicy::Recursive);
 NSDictionary *toNSDictionary(JSContextRef, JSValueRef, NullValuePolicy = NullValuePolicy::NotAllowed, ValuePolicy = ValuePolicy::Recursive);
 
-JSContext *toJSContext(JSContextRef);
-
 NSArray *toNSArray(JSContextRef, JSValueRef, Class containingObjectsOfClass = NSObject.class);
-JSValue *toJSValue(JSContextRef, JSValueRef);
 
 JSValueRef toJSValueRef(JSContextRef, id);
 

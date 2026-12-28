@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010-2025 Apple Inc. All rights reserved.
+ * Copyright (C) 2010-2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -36,9 +36,11 @@
 #include <vector>
 #include <wtf/CompletionHandler.h>
 #include <wtf/HashMap.h>
+#include <wtf/Lock.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/Seconds.h>
 #include <wtf/Vector.h>
+#include <wtf/WorkQueue.h>
 #include <wtf/text/StringHash.h>
 
 #if PLATFORM(COCOA)
@@ -79,6 +81,18 @@ private:
     RetainPtr<GCMouse> m_fakeMouse;
     std::unique_ptr<ClassMethodSwizzler> m_currentSwizzler;
     std::unique_ptr<ClassMethodSwizzler> m_miceSwizzler;
+};
+#endif
+
+#if PLATFORM(MAC) && ENABLE(APPLE_PAY)
+class FakePaymentUIForTesting {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(FakePaymentUIForTesting);
+    WTF_MAKE_NONCOPYABLE(FakePaymentUIForTesting);
+public:
+    FakePaymentUIForTesting();
+private:
+    std::unique_ptr<ClassMethodSwizzler> m_requestViewControllerSwizzler;
+    std::unique_ptr<InstanceMethodSwizzler> m_beginSheetSwizzler;
 };
 #endif
 
@@ -144,7 +158,6 @@ public:
     void runUntil(bool& done, WTF::Seconds timeout);
     void notifyDone();
 
-    bool usingServerMode() const { return m_usingServerMode; }
     void configureViewForTest(const TestInvocation&);
 
     bool beforeUnloadReturnValue() const { return m_beforeUnloadReturnValue; }
@@ -154,7 +167,7 @@ public:
     void simulateWebNotificationClickForServiceWorkerNotifications();
 
     // Geolocation.
-    void setGeolocationPermission(bool);
+    void setGeolocationPermission(bool, bool approximate);
     void setMockGeolocationPosition(double latitude, double longitude, double accuracy, std::optional<double> altitude, std::optional<double> altitudeAccuracy, std::optional<double> heading, std::optional<double> speed, std::optional<double> floorLevel);
     void setMockGeolocationPositionUnavailableError(WKStringRef errorMessage);
     void handleGeolocationPermissionRequest(WKGeolocationPermissionRequestRef);
@@ -194,6 +207,8 @@ public:
 
     enum class ResetStage { BeforeTest, AfterTest };
     bool resetStateToConsistentValues(const TestOptions&, ResetStage);
+    void reportResetFailure(ResetStage);
+    bool didFailToReset() const { return !!m_failedResetStage; }
     void resetPreferencesToConsistentValues(const TestOptions&);
 
     void willDestroyWebView();
@@ -216,6 +231,9 @@ public:
 
     void setShouldSwapToEphemeralSessionOnNextNavigation(bool value) { m_shouldSwapToEphemeralSessionOnNextNavigation = value; }
     void setShouldSwapToDefaultSessionOnNextNavigation(bool value) { m_shouldSwapToDefaultSessionOnNextNavigation = value; }
+
+    void setGlobalPrivacyControl(bool value) { m_globalPrivacyControlEnabled = value; }
+    bool globalPrivacyControl() const { return m_globalPrivacyControlEnabled.value_or(false); }
 
     void setBlockAllPlugins(bool shouldBlock);
     void setPluginSupportedMode(const String&);
@@ -289,6 +307,7 @@ public:
     void setStatisticsTopFrameUniqueRedirectTo(WKStringRef host, WKStringRef hostRedirectedTo);
     void setStatisticsTopFrameUniqueRedirectFrom(WKStringRef host, WKStringRef hostRedirectedFrom);
     void setStatisticsCrossSiteLoadWithLinkDecoration(WKStringRef fromHost, WKStringRef toHost, bool wasFiltered);
+    void setStatisticsLinkDecorationFilteringData(WKStringRef queryParameter);
 #if PLATFORM(COCOA)
     using SetStatisticsCrossSiteLoadWithLinkDecorationCallBack = void(*)(void* functionContext);
     void platformSetStatisticsCrossSiteLoadWithLinkDecoration(WKStringRef fromHost, WKStringRef toHost, bool wasFiltered, void* context, SetStatisticsCrossSiteLoadWithLinkDecorationCallBack);
@@ -320,6 +339,7 @@ public:
     void setAppBoundDomains(WKArrayRef originURLs, CompletionHandler<void(WKTypeRef)>&&);
     void setManagedDomains(WKArrayRef originURLs, CompletionHandler<void(WKTypeRef)>&&);
     void statisticsResetToConsistentState();
+    void setStatisticsScriptWrittenStorageRemovalEnabled(bool);
 
     void removeAllCookies(CompletionHandler<void(WKTypeRef)>&&);
 
@@ -336,6 +356,7 @@ public:
 
     void setPageScaleFactor(float scaleFactor, int x, int y, CompletionHandler<void(WKTypeRef)>&&);
     void updatePresentation(CompletionHandler<void(WKTypeRef)>&&);
+    void setScrollbarStyleOverride(const String&, CompletionHandler<void(WKTypeRef)>&&);
 
     void reloadFromOrigin();
 
@@ -374,6 +395,12 @@ public:
     void setQuota(uint64_t);
     void setOriginQuotaRatioEnabled(bool);
 
+#if !PLATFORM(COCOA)
+    // Mirrors -[TestWebsiteDataStoreDelegate requestStorageSpace:...]. Returns the quota to use,
+    // which is the unchanged current quota when the request is denied.
+    unsigned long long decideStorageQuota(unsigned long long currentQuota, unsigned long long currentUsage, unsigned long long spaceRequired);
+#endif
+
     bool didReceiveServerRedirectForProvisionalNavigation() const { return m_didReceiveServerRedirectForProvisionalNavigation; }
     void clearDidReceiveServerRedirectForProvisionalNavigation() { m_didReceiveServerRedirectForProvisionalNavigation = false; }
 
@@ -410,6 +437,7 @@ public:
 #if PLATFORM(IOS_FAMILY)
     void setKeyboardInputModeIdentifier(const String&);
     UIKeyboardInputMode *overriddenKeyboardInputMode() const { return m_overriddenKeyboardInputMode.get(); }
+    void restoreDefaultKeyboardInputModeIfNeeded();
     void setIsInHardwareKeyboardMode(bool value) { m_isInHardwareKeyboardMode = value; }
     bool isInHardwareKeyboardMode() const { return m_isInHardwareKeyboardMode; }
     unsigned keyboardUpdateForChangedSelectionCount() const;
@@ -426,8 +454,10 @@ public:
     void abortModal();
 
     bool isDoingMediaCapture() const;
+    bool isEnhancedSecurity() const;
 
     String dumpPrivateClickMeasurement();
+    String dumpBackForwardListsForAllPages();
     void clearPrivateClickMeasurement();
     void clearPrivateClickMeasurementsThroughWebsiteDataRemoval();
     void setPrivateClickMeasurementOverrideTimerForTesting(bool value);
@@ -450,6 +480,7 @@ public:
     WKRetainPtr<WKStringRef> takeViewPortSnapshot();
 
     WKPreferencesRef platformPreferences() { return m_preferences.get(); }
+    bool siteIsolationEnabled() const;
 
     bool grantNotificationPermission(WKStringRef origin);
     bool denyNotificationPermission(WKStringRef origin);
@@ -492,9 +523,14 @@ public:
     bool useWorkQueue() const { return m_useWorkQueue; }
 
     void setHasMouseDeviceForTesting(bool);
+    void setHasFakePaymentUIForTesting(bool);
 
 #if HAVE(MOUSE_DEVICE_OBSERVATION)
     std::unique_ptr<FakeMouseDevice> m_fakeMouseDevice;
+#endif
+
+#if PLATFORM(MAC) && ENABLE(APPLE_PAY)
+    std::unique_ptr<FakePaymentUIForTesting> m_fakePaymentUI;
 #endif
 
 #if ENABLE(MODEL_ELEMENT_IMMERSIVE)
@@ -504,9 +540,17 @@ public:
     void uiScriptDidComplete(const String& result, unsigned scriptCallbackID);
     void cursorDidChange(WKStringRef cursorInfo);
 
+#if HAVE(TEXT_SCALE_FACTOR)
+    double textScaleFactorForContentSizeCategory(WKStringRef);
+#endif
+
 #if PLATFORM(MAC)
     // Client accessibility testing support
     void initializeWebProcessAccessibility();
+    void setAXAuthenticationDeniedForTesting(bool);
+    void resetAXAuthenticationModeForTesting();
+    void terminateWebContentProcessesIfAXAuthenticationWasDenied();
+    void axNotificationReceived(CFTypeRef element, CFStringRef notification, CFDictionaryRef userInfo, pid_t observedPid);
 #endif
 
 #if !PLATFORM(COCOA)
@@ -567,7 +611,8 @@ private:
     void installUserScript(const TestInvocation&);
 
     void ensureViewSupportsOptionsForTest(const TestInvocation&);
-    TestOptions testOptionsForTest(const TestCommand&) const;
+    void configureWebsiteDataStoreForTest(const TestInvocation&);
+    TestOptions testOptionsForTest(const TestCommand&, TestFeatures testHeaderFeatures) const;
     TestFeatures platformSpecificFeatureDefaultsForTest(const TestCommand&) const;
     TestFeatures platformSpecificFeatureOverridesDefaultsForTest(const TestCommand&) const;
 
@@ -607,10 +652,10 @@ private:
 
     // WKPageInjectedBundleClient
     static void didReceivePageMessageFromInjectedBundle(WKPageRef, WKStringRef messageName, WKTypeRef messageBody, const void*);
-    static void didReceiveSynchronousPageMessageFromInjectedBundleWithListener(WKPageRef, WKStringRef messageName, WKTypeRef messageBody, WKMessageListenerRef, const void*);
+    static void didReceiveSynchronousPageMessageFromInjectedBundleWithListenerFromMainFrameProcess(WKPageRef, WKStringRef messageName, WKTypeRef messageBody, bool fromMainFrameProcess, WKMessageListenerRef, const void*);
 
     void didReceiveMessageFromInjectedBundle(WKStringRef messageName, WKTypeRef messageBody);
-    void didReceiveSynchronousMessageFromInjectedBundle(WKStringRef messageName, WKTypeRef messageBody, WKMessageListenerRef);
+    void didReceiveSynchronousMessageFromInjectedBundle(WKStringRef messageName, WKTypeRef messageBody, WKMessageListenerRef, bool fromMainFrameProcess = false);
     WKRetainPtr<WKTypeRef> getInjectedBundleInitializationUserData();
 
     void didReceiveKeyDownMessageFromInjectedBundle(WKDictionaryRef messageBodyDictionary, bool synchronous);
@@ -622,6 +667,8 @@ private:
     uint64_t storeAXElement(CFTypeRef);
     CFTypeRef getAXElement(uint64_t token);
     CFDataRef getRemoteAccessibilityToken();
+    std::optional<WKRetainPtr<WKTypeRef>> handleAXRequest(WKStringRef messageName, WKTypeRef messageBody);
+    void handleAXAsyncRequest(WKDictionaryRef);
     WKRetainPtr<WKTypeRef> handleAXGetRoot();
     RetainPtr<CFTypeRef> axCopyAttributeValue(WKDictionaryRef);
     WKRetainPtr<WKTypeRef> handleAXCopyAttributeValueAsString(WKDictionaryRef);
@@ -629,10 +676,21 @@ private:
     WKRetainPtr<WKTypeRef> handleAXCopyAttributeValueAsElementArray(WKDictionaryRef);
     WKRetainPtr<WKTypeRef> handleAXCopyAttributeValueAsNumber(WKDictionaryRef);
     WKRetainPtr<WKTypeRef> handleAXCopyAttributeValueAsBoolean(WKDictionaryRef);
+    WKRetainPtr<WKTypeRef> handleAXElementsAreEqual(WKDictionaryRef);
     WKRetainPtr<WKTypeRef> handleAXCopyAttributeValueAsPoint(WKDictionaryRef);
     WKRetainPtr<WKTypeRef> handleAXCopyAttributeValueAsSize(WKDictionaryRef);
     WKRetainPtr<WKTypeRef> handleAXSearchPredicate(WKDictionaryRef);
+    WKRetainPtr<WKTypeRef> handleAXElementAtPosition(WKDictionaryRef);
+    WKRetainPtr<WKTypeRef> handleAXCopyAttributeValue(WKDictionaryRef);
+    WKRetainPtr<WKTypeRef> handleAXCopyParameterizedAttributeValue(WKDictionaryRef);
+    WKRetainPtr<WKTypeRef> axAttributeValueToWK(CFTypeRef);
+    RetainPtr<CFTypeRef> axAttributeValueFromWK(WKTypeRef);
     void handleAXPerformAction(WKDictionaryRef);
+    WKRetainPtr<WKTypeRef> handleAXAddNotificationListener();
+    void handleAXRemoveNotificationListener();
+    bool observeAXApplicationForElement(CFTypeRef);
+    bool observeAXApplication(CFTypeRef);
+    WKRetainPtr<WKTypeRef> axValueToWK(CFTypeRef value, CFTypeRef textElement);
 #endif
 
     // WKContextClient
@@ -671,8 +729,8 @@ private:
     void downloadDidWriteData(long long totalBytesWritten, long long totalBytesExpectedToWrite);
     static void downloadDidWriteData(WKDownloadRef, long long bytesWritten, long long totalBytesWritten, long long totalBytesExpectedToWrite, const void* clientInfo);
 
-    static void webProcessDidTerminate(WKPageRef,  WKProcessTerminationReason, const void* clientInfo);
-    void webProcessDidTerminate(WKProcessTerminationReason);
+    static void webProcessDidTerminate(WKPageRef, WKProcessID, WKProcessTerminationReason, const void* clientInfo);
+    void webProcessDidTerminate(WKProcessID, WKProcessTerminationReason);
 
     static void didBeginNavigationGesture(WKPageRef, const void*);
     static void willEndNavigationGesture(WKPageRef, WKBackForwardListItemRef, const void*);
@@ -766,6 +824,7 @@ private:
     bool m_enableAllExperimentalFeatures { true };
     std::vector<std::string> m_paths;
     std::set<std::string> m_allowedHosts;
+    std::set<std::string> m_disabledKeys;
     std::set<std::string> m_localhostAliases;
     TestFeatures m_globalFeatures;
 
@@ -776,6 +835,7 @@ private:
     HashSet<String> m_notificationOriginsToDenyOnPrompt;
 
     HashSet<String> m_geolocationPermissionQueryOrigins;
+    HashMap<String, bool> m_localNetworkAccessPermissions;
 
     std::unique_ptr<PlatformWebView> m_mainWebView;
     Vector<UniqueRef<PlatformWebView>> m_auxiliaryWebViews;
@@ -804,9 +864,14 @@ private:
     };
     State m_state { Initial };
     bool m_doneResetting { false };
+    ASCIILiteral m_resetFailureReason;
+    bool m_resetFailureInWebContentProcess { false };
+    std::optional<ResetStage> m_failedResetStage;
+    bool m_resetTerminatedWebContentProcess { false };
 
     bool m_useWaitToDumpWatchdogTimer { true };
     bool m_forceNoTimeout { false };
+    std::string m_ipAddressSpaceOverrides;
 
     bool m_didPrintWebProcessCrashedMessage { false };
     bool m_shouldExitWhenAuxiliaryProcessCrashes { true };
@@ -817,6 +882,7 @@ private:
     Vector<WKRetainPtr<WKGeolocationPermissionRequestRef> > m_geolocationPermissionRequests;
     bool m_isGeolocationPermissionSet { false };
     bool m_isGeolocationPermissionAllowed { false };
+    bool m_isGeolocationPermissionApproximate { false };
     std::optional<bool> m_screenWakeLockPermission;
 
     typedef Vector<WKRetainPtr<WKUserMediaPermissionRequestRef>> PermissionRequestList;
@@ -867,12 +933,14 @@ private:
 
     std::unique_ptr<EventSenderProxy> m_eventSenderProxy;
     WKRetainPtr<WKWebsiteDataStoreRef> m_websiteDataStore;
+    std::optional<bool> m_scriptWrittenStorageRemovalEnabled;
 
     WorkQueueManager m_workQueueManager;
 
     struct AbandonedDocumentInfo {
         String testURL;
         String abandonedDocumentURL;
+        bool hasBeenReported { false };
 
         AbandonedDocumentInfo() = default;
         AbandonedDocumentInfo(String inTestURL, String inAbandonedDocumentURL)
@@ -881,6 +949,7 @@ private:
         { }
     };
     HashMap<String, AbandonedDocumentInfo> m_abandonedDocumentInfo;
+    bool m_abandonedDocumentInfoIsAfterGC { false };
     CompletionHandler<void()> m_finishExitFullscreenHandler;
 
     class Callbacks {
@@ -905,6 +974,15 @@ private:
     bool m_allowsAnySSLCertificate { true };
     bool m_shouldSwapToEphemeralSessionOnNextNavigation { false };
     bool m_shouldSwapToDefaultSessionOnNextNavigation { false };
+    std::optional<bool> m_globalPrivacyControlEnabled;
+
+#if !PLATFORM(COCOA)
+    // Cocoa answers storage space requests from TestWebsiteDataStoreDelegate. Other ports have no
+    // such delegate, so the quota set by testRunner.setQuota() is tracked here and applied from the
+    // page UI client instead.
+    uint64_t m_quota { 0 };
+    bool m_allowStorageQuotaIncrease { true };
+#endif
     
 #if PLATFORM(COCOA)
     bool m_hasSetApplicationBundleIdentifier { false };
@@ -938,7 +1016,20 @@ private:
 #if PLATFORM(MAC)
     // Client accessibility testing support
     std::atomic<uint64_t> m_nextAXElementToken { 1 };
-    HashMap<uint64_t, RetainPtr<CFTypeRef>> m_axElementTokens;
+    // Client AX requests run on m_axRequestQueue (see handleAXAsyncRequest), so the token map is shared with it.
+    Lock m_axElementTokensLock;
+    HashMap<uint64_t, RetainPtr<CFTypeRef>> m_axElementTokens WTF_GUARDED_BY_LOCK(m_axElementTokensLock);
+    RetainPtr<CFTypeRef> m_axWebContentElement WTF_GUARDED_BY_LOCK(m_axElementTokensLock);
+    RefPtr<WorkQueue> m_axRequestQueue;
+    bool m_didDenyAXAuthenticationForTesting { false };
+    // One AXObserver per observed web content process, keyed by pid, with the application element it
+    // observes. Non-empty only while a client-mode test has a notification listener installed.
+    struct AXApplicationObserver {
+        RetainPtr<CFTypeRef> observer;
+        RetainPtr<CFTypeRef> application;
+    };
+    HashMap<pid_t, AXApplicationObserver> m_axObservers;
+    std::atomic<bool> m_isListeningForAXNotifications { false };
 #endif
 
 #if ENABLE(WPE_PLATFORM)

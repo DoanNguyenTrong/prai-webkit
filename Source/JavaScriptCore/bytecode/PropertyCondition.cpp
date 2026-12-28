@@ -168,7 +168,7 @@ bool PropertyCondition::isStillValidAssumingImpurePropertyWatchpoint(
             return false;
         }
         
-        if (structure->typeInfo().overridesPut() && JSObject::mightBeSpecialProperty(structure->vm(), structure->typeInfo().type(), uid())) {
+        if (structure->typeInfo().overridesPut() && JSObject::mightBeSpecialProperty(structure->typeInfo().type(), uid())) {
             dataLogLnIf(PropertyConditionInternal::verbose, "Invalid because its put() override may treat ", uid(), " property as special non-structure one.");
             return false;
         }
@@ -303,7 +303,7 @@ bool PropertyCondition::isStillValidAssumingImpurePropertyWatchpoint(
 }
 
 IGNORE_RETURN_TYPE_WARNINGS_BEGIN
-static ALWAYS_INLINE Concurrency NODELETE watchabilityToConcurrency(PropertyCondition::WatchabilityEffort effort)
+NODELETE static ALWAYS_INLINE Concurrency watchabilityToConcurrency(PropertyCondition::WatchabilityEffort effort)
 {
     switch (effort) {
     case PropertyCondition::WatchabilityEffort::EnsureWatchability:

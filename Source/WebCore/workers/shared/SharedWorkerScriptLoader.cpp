@@ -79,7 +79,7 @@ void SharedWorkerScriptLoader::notifyFinished(std::optional<ScriptExecutionConte
 
     if (InspectorInstrumentation::hasFrontends()) [[unlikely]] {
         if (scriptExecutionContext && !m_loader->failed()) {
-            ScriptExecutionContext::ensureOnContextThread(*mainContextIdentifier, [identifier = m_loader->identifier(), script = m_loader->script().isolatedCopy()] (auto& mainContext) {
+            ScriptExecutionContext::ensureOnContextThread(*mainContextIdentifier, [identifier = m_loader->identifier(), script = m_loader->script()](auto& mainContext) {
                 InspectorInstrumentation::scriptImported(mainContext, identifier, script.toString());
             });
         }
@@ -103,7 +103,9 @@ void SharedWorkerScriptLoader::notifyFinished(std::optional<ScriptExecutionConte
         m_loader->takeServiceWorkerData(),
         m_loader->clientIdentifier(),
         m_loader->advancedPrivacyProtections(),
-        m_loader->userAgentForSharedWorker()
+        m_loader->userAgentForSharedWorker(),
+        m_loader->navigatorPlatformForSharedWorker(),
+        m_loader->globalPrivacyControlEnabled()
     }); // deletes this.
 }
 

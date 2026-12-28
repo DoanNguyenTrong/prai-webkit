@@ -28,8 +28,9 @@
 
 #if ENABLE(WEBASSEMBLY_DEBUGGER)
 
-#include <mutex>
+#include "ExecutionHandlerTest.h"
 #include <span>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
 #include <wtf/text/WTFString.h>
@@ -145,11 +146,7 @@ static String wasmBytesToJSArray(std::span<const uint8_t> bytes)
 // Each VM runs a different function from the same module.
 String multiVMSameModuleDifferentFunction()
 {
-    static String* cachedScript = nullptr;
-    static std::once_flag once;
-
-    std::call_once(once, [] {
-        cachedScript = new String(makeString(R"script(
+    static NeverDestroyed<String> cachedScript(makeString(R"script(
             // WASM module with 5 different functions
             const wasm = new Uint8Array([)script"_s,
                 wasmBytesToJSArray(wasmMultiFunctionModuleBytes),
@@ -184,20 +181,15 @@ String multiVMSameModuleDifferentFunction()
             while (!$.shouldExit())
                 instance.exports.func1();
         )script"_s));
-    });
 
-    return *cachedScript;
+    return cachedScript;
 }
 
 // Multi-VM test script: creates 5 VMs (main + 4 workers) all running WASM in infinite loops
 // All VMs run the same function (func1) from the same module.
 String multiVMSameModuleSameFunction()
 {
-    static String* cachedScript = nullptr;
-    static std::once_flag once;
-
-    std::call_once(once, [] {
-        cachedScript = new String(makeString(R"script(
+    static NeverDestroyed<String> cachedScript(makeString(R"script(
             // WASM module with 5 functions, but all VMs will run func1
             const wasm = new Uint8Array([)script"_s,
                 wasmBytesToJSArray(wasmMultiFunctionModuleBytes),
@@ -231,9 +223,73 @@ String multiVMSameModuleSameFunction()
             while (!$.shouldExit())
                 instance.exports.func1();
         )script"_s));
-    });
 
-    return *cachedScript;
+    return cachedScript;
+}
+
+// Multi-VM test script: creates 5 VMs (main + 4 workers) all running WASM in infinite loops
+// Each worker holds two live instances of its module, so a module lookup can be ambiguous.
+String multiVMMultipleInstancesPerModule()
+{
+    static NeverDestroyed<String> cachedScript(makeString(R"script(
+            const wasm = new Uint8Array([)script"_s,
+                wasmBytesToJSArray(wasmMultiFunctionModuleBytes),
+            R"script(]);
+
+            const module = new WebAssembly.Module(wasm);
+            const instance = new WebAssembly.Instance(module, { });
+
+            const NUM_WORKERS = 4;
+
+            // Worker script - two live instances of one module, only the first runs
+            const workerScript = `
+                const wasm = new Uint8Array([)script"_s,
+                    wasmBytesToJSArray(wasmMultiFunctionModuleBytes),
+                    R"script(]);
+                const module = new WebAssembly.Module(wasm);
+                const instance = new WebAssembly.Instance(module, { });
+                const idleInstance = new WebAssembly.Instance(module, { });
+
+                while (!$.shouldExit())
+                    instance.exports.func1();
+
+                // Keep the second instance alive for the whole run
+                idleInstance.exports.func1();
+            `;
+
+            // Start worker threads via $.agent.start()
+            for (let i = 0; i < NUM_WORKERS; i++)
+                $.agent.start(workerScript);
+
+            // Main thread also runs func1 in loop until $.shouldExit() returns true
+            while (!$.shouldExit())
+                instance.exports.func1();
+        )script"_s));
+
+    return cachedScript;
+}
+
+// The main VM runs func1 in a loop. The worker creates an instance, passes it to $.holdDestructionOf() and
+// returns, so its ~VM() blocks while the instance is still alive.
+String multiVMWorkerDestroyedWithInstance()
+{
+    static NeverDestroyed<String> cachedScript(makeString(R"script(
+            const instance = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([)script"_s,
+                wasmBytesToJSArray(wasmMultiFunctionModuleBytes),
+            R"script(])), { });
+
+            $.agent.start(`
+                globalThis.instance = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([)script"_s,
+                    wasmBytesToJSArray(wasmMultiFunctionModuleBytes),
+                R"script(])), { });
+                $.holdDestructionOf(globalThis.instance);
+            `);
+
+            while (!$.shouldExit())
+                instance.exports.func1();
+        )script"_s));
+
+    return cachedScript;
 }
 
 // ========== Test Script Registry ==========
@@ -244,14 +300,30 @@ static const TestScript allScripts[] = {
         .description = "5 VMs (1 main + 4 workers) running different WASM functions from same module"_s,
         .scriptGenerator = multiVMSameModuleDifferentFunction,
         .expectedVMs = 5,
+        .expectedInstances = 5,
         .expectedFunctions = 5
-    },
-    {
+    }, {
         .name = "MultiVMSameModuleSameFunction"_s,
         .description = "5 VMs (1 main + 4 workers) all running same WASM function"_s,
         .scriptGenerator = multiVMSameModuleSameFunction,
         .expectedVMs = 5,
+        .expectedInstances = 5,
         .expectedFunctions = 5
+    }, {
+        .name = "MultiVMMultipleInstancesPerModule"_s,
+        .description = "5 VMs (1 main + 4 workers), each worker holding two live instances of its module"_s,
+        .scriptGenerator = multiVMMultipleInstancesPerModule,
+        .expectedVMs = 5,
+        .expectedInstances = 9,
+        .expectedFunctions = 5
+    }, {
+        .name = "WorkerDestroyedWithInstance"_s,
+        .description = "Main + 1 worker whose ~VM() is held while its instance is still alive"_s,
+        .scriptGenerator = multiVMWorkerDestroyedWithInstance,
+        .expectedVMs = 1,
+        .expectedInstances = 2,
+        .expectedFunctions = 5,
+        .specificTest = ExecutionHandlerTest::testInstanceOfVMBeingDestroyed
     },
 };
 

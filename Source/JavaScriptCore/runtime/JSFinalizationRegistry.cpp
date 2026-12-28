@@ -57,8 +57,8 @@ void JSFinalizationRegistry::finishCreation(VM& vm, JSGlobalObject* globalObject
         Base::internalField(index).setWithoutWriteBarrier(values[index]);
     internalField(Field::Callback).setWithoutWriteBarrier(callback);
 
-    // Make sure we init the DOM wrapper for our document since it must be allocated before finalizeUnconditionally is called. finalizeUnconditionally,
-    // is called during the GC flip so no JS objects can be allocated there. This only works because we no longer weakly hold on to DOM wrappers.
+    // Init the DOM wrapper for our document now: reconciliation runs during the GC flip, where no
+    // JS objects can be allocated. This only works because we no longer weakly hold DOM wrappers.
     globalObject->globalObjectMethodTable()->currentScriptExecutionOwner(globalObject);
 }
 
@@ -83,11 +83,11 @@ void JSFinalizationRegistry::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     for (auto& holdings : thisObject->m_noUnregistrationDead)
         visitor.append(holdings);
 
-    size_t totalBufferSizesInBytes = thisObject->m_deadRegistrations.capacity() * sizeof(typename decltype(thisObject->m_deadRegistrations)::KeyValuePairType);
-    totalBufferSizesInBytes += thisObject->m_liveRegistrations.capacity() * sizeof(typename decltype(thisObject->m_deadRegistrations)::KeyValuePairType);
+    size_t totalBufferSizesInBytes = thisObject->m_deadRegistrations.byteSize();
+    totalBufferSizesInBytes += thisObject->m_liveRegistrations.byteSize();
     totalBufferSizesInBytes += thisObject->m_noUnregistrationLive.capacity() * sizeof(decltype(thisObject->m_noUnregistrationLive.takeLast()));
     totalBufferSizesInBytes += thisObject->m_noUnregistrationDead.capacity() * sizeof(decltype(thisObject->m_noUnregistrationLive.takeLast()));
-    visitor.vm().heap.reportExtraMemoryVisited(totalBufferSizesInBytes);
+    thisObject->vm().heap.reportExtraMemoryVisited(totalBufferSizesInBytes);
 }
 
 DEFINE_VISIT_CHILDREN(JSFinalizationRegistry);
@@ -97,7 +97,7 @@ void JSFinalizationRegistry::destroy(JSCell* table)
     static_cast<JSFinalizationRegistry*>(table)->~JSFinalizationRegistry();
 }
 
-void JSFinalizationRegistry::finalizeUnconditionally(VM& vm, CollectionScope)
+void JSFinalizationRegistry::reconcileWeakReferencesAtGCEnd(VM& vm, CollectionScope)
 {
     Locker locker { cellLock() };
 
@@ -129,10 +129,10 @@ void JSFinalizationRegistry::finalizeUnconditionally(VM& vm, CollectionScope)
         ASSERT(bucket.value.size());
 
         bool keyIsDead = !vm.heap.isMarked(bucket.key);
-        DeadRegistrations* deadList = nullptr;
-        auto getDeadList = [&] () -> DeadRegistrations& {
+        DeadRegistrationsForToken* deadList = nullptr;
+        auto getDeadList = [&] -> DeadRegistrationsForToken& {
             if (!deadList) [[unlikely]]
-                deadList = &m_deadRegistrations.add(bucket.key, DeadRegistrations()).iterator->value;
+                deadList = &m_deadRegistrations.add(bucket.key, DeadRegistrationsForToken()).iterator->value;
             return *deadList;
         };
 
@@ -176,9 +176,10 @@ void JSFinalizationRegistry::runFinalizationCleanup(JSGlobalObject* globalObject
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     while (JSValue value = takeDeadHoldingsValue()) {
-        MarkedArgumentBuffer args;
-        args.append(value);
-        call(globalObject, callback(), args, "This should not be visible: please report a bug to bugs.webkit.org"_s);
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(value),
+        });
+        call(globalObject, callback(), ArgList { args.data(), args.size() }, "This should not be visible: please report a bug to bugs.webkit.org"_s);
         RETURN_IF_EXCEPTION(scope, void());
     }
 }
@@ -217,7 +218,7 @@ void JSFinalizationRegistry::registerTarget(VM& vm, JSCell* target, JSValue hold
         m_noUnregistrationLive.append(WTF::move(registration));
     else {
         RELEASE_ASSERT(token.isCell());
-        auto result = m_liveRegistrations.add(token.asCell(), LiveRegistrations());
+        auto result = m_liveRegistrations.add(token.asCell(), LiveRegistrationsForToken());
         result.iterator->value.append(WTF::move(registration));
     }
     vm.writeBarrier(this);

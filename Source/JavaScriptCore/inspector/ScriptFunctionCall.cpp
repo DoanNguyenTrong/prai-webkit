@@ -41,7 +41,7 @@ namespace Inspector {
 
 using namespace JSC;
 
-void ScriptCallArgumentHandler::appendArgument(const String& argument)
+void ScriptCallArgumentHandler::appendArgument(StringImpl* argument)
 {
     VM& vm = m_globalObject->vm();
     JSLockHolder lock(vm);
@@ -52,7 +52,7 @@ void ScriptCallArgumentHandler::appendArgument(const char* argument)
 {
     VM& vm = m_globalObject->vm();
     JSLockHolder lock(vm);
-    m_arguments.append(jsString(vm, String::fromLatin1(argument)));
+    m_arguments.append(jsString(vm, String::fromLatin1(argument).releaseImpl()));
 }
 
 void ScriptCallArgumentHandler::appendArgument(JSValue argument)
@@ -95,17 +95,17 @@ void ScriptCallArgumentHandler::appendArgument(bool argument)
     m_arguments.append(jsBoolean(argument));
 }
 
-ScriptFunctionCall::ScriptFunctionCall(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject, const String& name, ScriptFunctionCallHandler callHandler)
+ScriptFunctionCall::ScriptFunctionCall(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject, RefPtr<StringImpl>&& name, ScriptFunctionCallHandler callHandler)
     : ScriptCallArgumentHandler(globalObject)
     , m_callHandler(callHandler)
     , m_thisObject(globalObject->vm(), thisObject)
-    , m_name(name)
+    , m_name(WTF::move(name))
 {
 }
 
 ScriptFunctionCall::~ScriptFunctionCall() = default;
 
-Expected<JSValue, NakedPtr<Exception>> ScriptFunctionCall::call()
+std::expected<JSValue, NakedPtr<Exception>> ScriptFunctionCall::call()
 {
     JSObject* thisObject = m_thisObject.get();
 
@@ -113,14 +113,14 @@ Expected<JSValue, NakedPtr<Exception>> ScriptFunctionCall::call()
     JSLockHolder lock(vm);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
-    auto makeExceptionResult = [&] (Exception* exception) -> Expected<JSValue, NakedPtr<Exception>> {
+    auto makeExceptionResult = [&] (Exception* exception) -> std::expected<JSValue, NakedPtr<Exception>> {
         // Do not treat a terminated execution exception as having an exception. Just treat it as an empty result.
         if (!vm.isTerminationException(exception))
             return makeUnexpected(exception);
         return { };
     };
 
-    JSValue function = thisObject->get(m_globalObject, Identifier::fromString(vm, m_name));
+    JSValue function = thisObject->get(m_globalObject, Identifier::fromString(vm, String { m_name.get() }));
     Exception* exception = scope.exception();
     if (exception) [[unlikely]] {
         scope.clearException();

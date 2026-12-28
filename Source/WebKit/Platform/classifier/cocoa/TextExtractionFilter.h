@@ -27,6 +27,7 @@
 
 #if ENABLE(TEXT_EXTRACTION_FILTER)
 
+#import "WebKitSharedExportMacros.h"
 #import <wtf/CompletionHandler.h>
 #import <wtf/HashMap.h>
 #import <wtf/Lock.h>
@@ -41,7 +42,7 @@ OBJC_CLASS MLModel;
 
 namespace WebKit {
 
-class TextExtractionFilter : public ThreadSafeRefCounted<TextExtractionFilter> {
+class WEBKIT_SHARED_EXPORT TextExtractionFilter : public ThreadSafeRefCounted<TextExtractionFilter> {
     WTF_MAKE_TZONE_ALLOCATED(TextExtractionFilter);
     WTF_MAKE_NONCOPYABLE(TextExtractionFilter);
 public:
@@ -63,7 +64,7 @@ private:
 
     const Ref<WorkQueue> m_modelQueue;
     RetainPtr<MLModel> m_model;
-    RetainPtr<NLTokenizer> m_tokenizer;
+    const RetainPtr<NLTokenizer> m_tokenizer;
     bool m_failedInitialization { false };
 
     HashMap<unsigned /* String hash */, bool> m_cache WTF_GUARDED_BY_LOCK(m_cacheLock);

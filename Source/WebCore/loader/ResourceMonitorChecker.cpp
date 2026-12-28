@@ -28,6 +28,7 @@
 
 #include "Logging.h"
 #include "ResourceMonitor.h"
+#include <wtf/Borrow.h>
 #include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/Seconds.h>
 #include <wtf/StdLibExtras.h>
@@ -71,7 +72,7 @@ void ResourceMonitorChecker::checkEligibility(ContentExtensions::ResourceLoadInf
 {
     ASSERT(isMainThread());
 
-    m_workQueue->dispatch([this, info = crossThreadCopy(WTF::move(info)), completionHandler = WTF::move(completionHandler)] mutable {
+    m_workQueue->dispatch([this, info = WTF::move(info), completionHandler = WTF::move(completionHandler)] mutable {
         if (!m_ruleList && m_ruleListIsPreparing) {
             m_pendingQueries.append(std::make_pair(WTF::move(info), WTF::move(completionHandler)));
             return;
@@ -90,7 +91,7 @@ ResourceMonitorChecker::Eligibility ResourceMonitorChecker::checkEligibility(con
     ASSERT(m_ruleList);
 
     auto matched = m_ruleList->processContentRuleListsForResourceMonitoring(info.resourceURL, info.mainDocumentURL, info.frameURL, info.type);
-    RESOURCEMONITOR_RELEASE_LOG("checkEligibility: The url is %" PUBLIC_LOG_STRING ": %" SENSITIVE_LOG_STRING " (%" PUBLIC_LOG_STRING ")", (matched ? "eligible" : "not eligible"), info.resourceURL.string().utf8().data(), ContentExtensions::resourceTypeToString(info.type).characters());
+    RESOURCEMONITOR_RELEASE_LOG("checkEligibility: The url is %" PUBLIC_LOG_STRING ": %" SENSITIVE_LOG_STRING " (%" PUBLIC_LOG_STRING ")", (matched ? "eligible" : "not eligible"), info.resourceURL, ContentExtensions::resourceTypeToString(info.type));
 
     return matched ? Eligibility::Eligible : Eligibility::NotEligible;
 }
@@ -99,7 +100,7 @@ void ResourceMonitorChecker::setContentRuleList(ContentExtensions::ContentExtens
 {
     ASSERT(isMainThread());
 
-    m_workQueue->dispatch([this, backend = crossThreadCopy(WTF::move(backend))] mutable {
+    m_workQueue->dispatch([this, backend = WTF::move(backend)] mutable {
         m_ruleList = makeUnique<ContentExtensions::ContentExtensionsBackend>(WTF::move(backend));
         m_ruleListIsPreparing = false;
 
@@ -117,7 +118,7 @@ void ResourceMonitorChecker::finishPendingQueries(Function<Eligibility(const Con
 {
     RESOURCEMONITOR_RELEASE_LOG("finishPendingQueries: Finish pending queries: count=%zu", m_pendingQueries.size());
 
-    for (auto& pair : m_pendingQueries) {
+    for (auto& pair : borrow(m_pendingQueries)) {
         auto& [info, completionHandler] = pair;
 
         Eligibility eligibility = checker(info);

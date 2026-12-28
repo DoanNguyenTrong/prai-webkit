@@ -36,6 +36,7 @@
 #include "NetworkResourceLoader.h"
 #include "NetworkSession.h"
 #include "NetworkStorageManager.h"
+#include "NetworkValidationProcedures.h"
 #include "RemoteWorkerType.h"
 #include "SharedBufferReference.h"
 #include "SharedPreferencesForWebProcess.h"
@@ -62,6 +63,7 @@
 #include <WebCore/ServiceWorkerUpdateViaCache.h>
 #include <algorithm>
 #include <cstdint>
+#include <wtf/Borrow.h>
 #include <wtf/MainThread.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/Vector.h>
@@ -99,24 +101,26 @@ WebSWServerConnection::~WebSWServerConnection()
     if (CheckedPtr session = this->session())
         session->unregisterSWServerConnection(*this);
     if (RefPtr server = this->server()) {
-        for (const auto& keyValue : m_clientOrigins)
+        for (const auto& keyValue : borrow(m_clientOrigins))
             server->unregisterServiceWorkerClient(keyValue.value, keyValue.key);
     }
-    for (auto& completionHandler : m_unregisterJobs.values())
+    for (auto& completionHandler : borrow(m_unregisterJobs).values())
         completionHandler(false);
 }
 
-NetworkProcess& WebSWServerConnection::networkProcess()
+NetworkProcess* WebSWServerConnection::networkProcess()
 {
-    return m_networkConnectionToWebProcess->networkProcess();
+    return m_networkConnectionToWebProcess ? &NetworkProcess::singleton() : nullptr;
 }
 
 std::optional<SharedPreferencesForWebProcess> WebSWServerConnection::sharedPreferencesForWebProcess() const
 {
-    if (!m_networkConnectionToWebProcess)
-        return std::nullopt;
+    return m_networkConnectionToWebProcess ? m_networkConnectionToWebProcess->sharedPreferencesForWebProcess() : std::nullopt;
+}
 
-    return m_networkConnectionToWebProcess->sharedPreferencesForWebProcess();
+CredentiallessSupport WebSWServerConnection::credentiallessSupport() const
+{
+    return m_networkConnectionToWebProcess ? m_networkConnectionToWebProcess->credentiallessSupport() : CredentiallessSupport::No;
 }
 
 void WebSWServerConnection::rejectJobInClient(ServiceWorkerJobIdentifier jobIdentifier, const ExceptionData& exceptionData)
@@ -232,7 +236,7 @@ void WebSWServerConnection::controlClient(const NetworkResourceLoadParameters& p
 
     auto ancestorOrigins = map(parameters.frameAncestorOrigins, [](auto& origin) { return origin->toString(); });
     auto advancedPrivacyProtections = server->advancedPrivacyProtectionsFromClient(registration.key().clientOrigin());
-    ServiceWorkerClientData data { clientIdentifier, clientType, ServiceWorkerClientFrameType::None, request.url(), URL(), parameters.webPageID, parameters.webFrameID, request.isAppInitiated() ? WebCore::LastNavigationWasAppInitiated::Yes : WebCore::LastNavigationWasAppInitiated::No, advancedPrivacyProtections, false, false, 0, WTF::move(ancestorOrigins) };
+    ServiceWorkerClientData data { clientIdentifier, clientType, ServiceWorkerClientFrameType::None, request.url(), URL(), parameters.webPageID, parameters.webFrameID, request.isAppInitiated() ? WebCore::LastNavigationWasAppInitiated::Yes : WebCore::LastNavigationWasAppInitiated::No, advancedPrivacyProtections, false, false, 0, WTF::move(ancestorOrigins), parameters.globalPrivacyControlEnabled };
 
     registerServiceWorkerClientInternal(ClientOrigin { registration.key().topOrigin(), SecurityOriginData::fromURLWithoutStrictOpaqueness(request.url()) }, WTF::move(data), registration.identifier(), request.httpUserAgent(), WebCore::SWServer::IsBeingCreatedClient::Yes);
 }
@@ -256,7 +260,7 @@ RefPtr<ServiceWorkerFetchTask> WebSWServerConnection::createFetchTask(NetworkRes
 
     std::optional<ServiceWorkerRegistrationIdentifier> serviceWorkerRegistrationIdentifier;
     if (auto resultingClientIdentifier = loader.parameters().options.resultingClientIdentifier) {
-        auto topOrigin = loader.parameters().topOriginForServiceWorkers(request.url());
+        auto topOrigin = loader.parameters().topOriginForServiceWorkers(request);
         RefPtr registration = server->doRegistrationMatchingSync(topOrigin, request.url());
         if (!registration)
             return nullptr;
@@ -331,11 +335,12 @@ RefPtr<ServiceWorkerFetchTask> WebSWServerConnection::createFetchTask(NetworkRes
 
 void WebSWServerConnection::startFetch(ServiceWorkerFetchTask& task, SWServerWorker& worker)
 {
-    auto runServerWorkerAndStartFetch = [weakThis = WeakPtr { *this }, task = WeakPtr { task }](bool success) mutable {
+    auto runServerWorkerAndStartFetch = [weakThis = WeakPtr { *this }, weakTask = WeakPtr { task }](bool success) mutable {
+        RefPtr task = weakTask;
         if (!task)
             return;
 
-        RefPtr protectedThis = weakThis.get();
+        RefPtr protectedThis = weakThis;
         if (!protectedThis) {
             task->cannotHandle();
             return;
@@ -372,7 +377,7 @@ void WebSWServerConnection::startFetch(ServiceWorkerFetchTask& task, SWServerWor
             }
 
             if (!contextConnection) {
-                SWSERVERCONNECTION_RELEASE_LOG_ERROR_WITH_THIS(protectedThis, "startFetch: fetchIdentifier=%s DidNotHandle because failed to run service worker", task->fetchIdentifier().loggingString().utf8().data());
+                SWSERVERCONNECTION_RELEASE_LOG_ERROR_WITH_THIS(protectedThis, "startFetch: fetchIdentifier=%s DidNotHandle because failed to run service worker", task->fetchIdentifier().loggingString());
                 task->cannotHandle();
                 return;
             }
@@ -384,8 +389,11 @@ void WebSWServerConnection::startFetch(ServiceWorkerFetchTask& task, SWServerWor
     worker.whenActivated(WTF::move(runServerWorkerAndStartFetch));
 }
 
-void WebSWServerConnection::postMessageToServiceWorker(ServiceWorkerIdentifier destinationIdentifier, MessageWithMessagePorts&& message, const ServiceWorkerOrClientIdentifier& sourceIdentifier)
+void WebSWServerConnection::postMessageToServiceWorker(ServiceWorkerIdentifier destinationIdentifier, MessageWithMessagePorts&& message, const ServiceWorkerOrClientIdentifier& sourceIdentifier, Vector<URL>&& blobURLs)
 {
+    for (auto& url : borrow(blobURLs))
+        MESSAGE_CHECK(!url.isEmpty());
+
     RefPtr server = this->server();
     if (!server)
         return;
@@ -406,18 +414,29 @@ void WebSWServerConnection::postMessageToServiceWorker(ServiceWorkerIdentifier d
     if (!sourceData)
         return;
 
+    CompletionHandlerCallingScope blobURLsInFlight;
+    if (RefPtr connection = m_networkConnectionToWebProcess.get())
+        blobURLsInFlight = connection->retainBlobURLsWhileMessageIsInFlight(blobURLs);
+
     // It's possible this specific worker cannot be re-run (e.g. its registration has been removed)
-    server->runServiceWorkerIfNecessary(destinationIdentifier, [protectedThis = Ref { *this }, destinationIdentifier, message = WTF::move(message), sourceData = WTF::move(*sourceData)](auto* contextConnection) mutable {
+    server->runServiceWorkerIfNecessary(destinationIdentifier, [protectedThis = Ref { *this }, destinationIdentifier, message = WTF::move(message), sourceData = WTF::move(*sourceData), blobURLsInFlight = WTF::move(blobURLsInFlight)](auto* contextConnection) mutable {
         if (!contextConnection)
             return;
 
         // PostMessageToServiceWorker follows a different flow than normal MessagePort post message.
         // We pre-record the destination so impending message checks pass.
-        Ref networkProcess = protectedThis->networkProcess();
+        RefPtr networkProcess = protectedThis->networkProcess();
+        if (!networkProcess)
+            return;
         CheckedRef registry = networkProcess->messagePortChannelRegistry();
-        for (auto& transferredPort : message.transferredPorts)
+        for (auto& transferredPort : borrow(message.transferredPorts))
             registry->recordPendingTransferDestination(transferredPort.first, contextConnection->webProcessIdentifier());
-        sendToContextProcess(*contextConnection, Messages::WebSWContextManagerConnection::PostMessageToServiceWorker { destinationIdentifier, WTF::move(message), WTF::move(sourceData) });
+
+        if (!blobURLsInFlight) {
+            sendToContextProcess(*contextConnection, Messages::WebSWContextManagerConnection::PostMessageToServiceWorker { destinationIdentifier, WTF::move(message), WTF::move(sourceData) });
+            return;
+        }
+        Ref { downcast<WebSWServerToContextConnection>(*contextConnection) }->sendWithAsyncReply(Messages::WebSWContextManagerConnection::PostMessageToServiceWorkerAndNotifyWhenDispatched { destinationIdentifier, WTF::move(message), WTF::move(sourceData) }, [blobURLsInFlight = WTF::move(blobURLsInFlight)] { });
     });
 }
 
@@ -432,7 +451,7 @@ void WebSWServerConnection::scheduleJobInServer(ServiceWorkerJobData&& jobData)
         return;
     }
 
-    SWSERVERCONNECTION_RELEASE_LOG("Scheduling ServiceWorker job %s in server", jobData.identifier().loggingString().utf8().data());
+    SWSERVERCONNECTION_RELEASE_LOG("Scheduling ServiceWorker job %s in server", jobData.identifier().loggingString());
     ASSERT(identifier() == jobData.connectionIdentifier());
 
     if (RefPtr server = this->server())
@@ -446,11 +465,11 @@ URL WebSWServerConnection::clientURLFromIdentifier(ServiceWorkerOrClientIdentifi
         return { };
 
     return WTF::switchOn(contextIdentifier, [&](ScriptExecutionContextIdentifier clientIdentifier) -> URL {
-        auto iterator = m_clientOrigins.find(clientIdentifier);
-        if (iterator == m_clientOrigins.end())
+        auto clientOrigin = m_clientOrigins.getOptional(clientIdentifier);
+        if (!clientOrigin)
             return { };
 
-        auto clientData = server->serviceWorkerClientWithOriginByID(iterator->value, clientIdentifier);
+        auto clientData = server->serviceWorkerClientWithOriginByID(*clientOrigin, clientIdentifier);
         if (!clientData)
             return { };
 
@@ -485,41 +504,56 @@ void WebSWServerConnection::scheduleUnregisterJobInServer(ServiceWorkerJobIdenti
     server->scheduleUnregisterJob(ServiceWorkerJobDataIdentifier { identifier(), jobIdentifier }, *registration, contextIdentifier, WTF::move(clientURL));
 }
 
-void WebSWServerConnection::postMessageToServiceWorkerClient(ScriptExecutionContextIdentifier destinationContextIdentifier, const MessageWithMessagePorts& message, ServiceWorkerIdentifier sourceIdentifier, const SecurityOriginData& sourceOrigin)
+void WebSWServerConnection::postMessageToServiceWorkerClient(ScriptExecutionContextIdentifier destinationContextIdentifier, const MessageWithMessagePorts& message, ServiceWorkerIdentifier sourceIdentifier, const SecurityOriginData& sourceOrigin, CompletionHandlerCallingScope&& blobURLsInFlight)
 {
     RefPtr server = this->server();
     if (!server)
         return;
 
-    server->postMessageToServiceWorkerClient(destinationContextIdentifier, message, sourceIdentifier, sourceOrigin, [protectedThis = Ref { *this }] (auto destinationContextIdentifier, auto& message, auto sourceServiceWorkerData, auto& sourceOrigin) {
+    // FIXME: When the destination client is still being created, SWServer::postMessageToServiceWorkerClient queues the
+    // message in m_clientsToBeCreatedById without invoking this callback, so blobURLsInFlight is destroyed here rather
+    // than once releaseServiceWorkerClientPendingMessage has flushed the message to the client.
+    server->postMessageToServiceWorkerClient(destinationContextIdentifier, message, sourceIdentifier, sourceOrigin, [protectedThis = Ref { *this }, &blobURLsInFlight] (auto destinationContextIdentifier, auto& message, auto sourceServiceWorkerData, auto& sourceOrigin) {
         // PostMessageToServiceWorkerClient follows a different flow than normal MessagePort post message.
         // We pre-record the destination so impending message checks pass.
-        Ref networkProcess = protectedThis->networkProcess();
+        RefPtr networkProcess = protectedThis->networkProcess();
+        if (!networkProcess)
+            return;
         CheckedRef registry = networkProcess->messagePortChannelRegistry();
-        for (auto& transferredPort : message.transferredPorts)
+        for (auto& transferredPort : borrow(message.transferredPorts))
             registry->recordPendingTransferDestination(transferredPort.first, destinationContextIdentifier.processIdentifier());
-        protectedThis->send(Messages::WebSWClientConnection::PostMessageToServiceWorkerClient { destinationContextIdentifier, message, sourceServiceWorkerData, sourceOrigin }, 0);
+        if (!blobURLsInFlight) {
+            protectedThis->send(Messages::WebSWClientConnection::PostMessageToServiceWorkerClient { destinationContextIdentifier, message, sourceServiceWorkerData, sourceOrigin }, 0);
+            return;
+        }
+        protectedThis->sendWithAsyncReply(Messages::WebSWClientConnection::PostMessageToServiceWorkerClientAndNotifyWhenDispatched { destinationContextIdentifier, message, sourceServiceWorkerData, sourceOrigin }, [blobURLsInFlight = WTF::move(blobURLsInFlight)] { }, 0);
     });
 }
 
-void WebSWServerConnection::matchRegistration(const SecurityOriginData& topOrigin, const URL& clientURL, CompletionHandler<void(std::optional<ServiceWorkerRegistrationData>&&)>&& callback)
+void WebSWServerConnection::matchRegistration(IPC::Untrusted<WebCore::SecurityOriginData>&& untrustedTopOrigin, const URL& clientURL, CompletionHandler<void(std::optional<ServiceWorkerRegistrationData>&&)>&& callback)
 {
+    auto topOrigin = WTF::move(untrustedTopOrigin).unsafeExtractWithoutValidation(IPC::UnvalidatedReason::NeedsReview);
+
     if (!checkTopOrigin(topOrigin))
         return;
 
     doRegistrationMatching(topOrigin, clientURL, WTF::move(callback));
 }
 
-void WebSWServerConnection::whenRegistrationReady(const WebCore::SecurityOriginData& topOrigin, const URL& clientURL, CompletionHandler<void(std::optional<WebCore::ServiceWorkerRegistrationData>&&)>&& callback)
+void WebSWServerConnection::whenRegistrationReady(IPC::Untrusted<WebCore::SecurityOriginData>&& untrustedTopOrigin, const URL& clientURL, CompletionHandler<void(std::optional<WebCore::ServiceWorkerRegistrationData>&&)>&& callback)
 {
+    auto topOrigin = WTF::move(untrustedTopOrigin).unsafeExtractWithoutValidation(IPC::UnvalidatedReason::NeedsReview);
+
     if (!checkTopOrigin(topOrigin))
         return;
 
     SWServer::Connection::whenRegistrationReady(topOrigin, clientURL, WTF::move(callback));
 }
 
-void WebSWServerConnection::getRegistrations(const SecurityOriginData& topOrigin, const URL& clientURL, CompletionHandler<void(const Vector<ServiceWorkerRegistrationData>&)>&& callback)
+void WebSWServerConnection::getRegistrations(IPC::Untrusted<WebCore::SecurityOriginData>&& untrustedTopOrigin, const URL& clientURL, CompletionHandler<void(const Vector<ServiceWorkerRegistrationData>&)>&& callback)
 {
+    auto topOrigin = WTF::move(untrustedTopOrigin).unsafeExtractWithoutValidation(IPC::UnvalidatedReason::NeedsReview);
+
     if (!checkTopOrigin(topOrigin))
         return;
 
@@ -532,10 +566,44 @@ void WebSWServerConnection::getRegistrations(const SecurityOriginData& topOrigin
     });
 }
 
-void WebSWServerConnection::registerServiceWorkerClient(WebCore::ClientOrigin&& clientOrigin, ServiceWorkerClientData&& data, const std::optional<ServiceWorkerRegistrationIdentifier>& controllingServiceWorkerRegistrationIdentifier, String&& userAgent)
+void WebSWServerConnection::registerServiceWorkerClient(IPC::Untrusted<WebCore::ClientOrigin>&& untrustedClientOrigin, ServiceWorkerClientData&& data, const std::optional<ServiceWorkerRegistrationIdentifier>& controllingServiceWorkerRegistrationIdentifier, String&& userAgent)
 {
+    auto clientOrigin = WTF::move(untrustedClientOrigin).unsafeExtractWithoutValidation(IPC::UnvalidatedReason::NeedsReview);
+
     MESSAGE_CHECK(data.identifier.processIdentifier() == identifier());
-    if (!checkTopOrigin(clientOrigin.topOrigin))
+    MESSAGE_CHECK(!clientOrigin.topOrigin.isNull());
+
+    // FIXME: Under site isolation, a third-party iframe's top origin check may fail. We relax the check and add logs for further investigations of rdar://188263590.
+    auto checkOrigin = [&] {
+        auto failure = topOriginValidationFailure(clientOrigin.topOrigin);
+        if (!failure)
+            return true;
+        if (*failure != IPC::ValidationFailure::Terminate)
+            return false;
+
+        RefPtr networkConnectionToWebProcess = m_networkConnectionToWebProcess;
+        auto webProcessIdentifier = networkConnectionToWebProcess->webProcessIdentifier();
+
+        bool isSiteIsolation = processUsesSiteIsolation(NetworkProcess::singleton(), webProcessIdentifier);
+        MESSAGE_CHECK_WITH_RETURN_VALUE(isSiteIsolation, false);
+
+        WebCore::RegistrableDomain clientDomain { clientOrigin.clientOrigin };
+        bool isClientDomainAllowed = !clientDomain.isEmpty() && !networkConnectionToWebProcess->mayHostAnyDomain() && networkConnectionToWebProcess->hostsDomain(clientDomain);
+        MESSAGE_CHECK_WITH_RETURN_VALUE(isClientDomainAllowed, false);
+
+        auto topDomain = WebCore::RegistrableDomain::uncheckedCreateFromHost(clientOrigin.topOrigin.host());
+        bool isThirdPartyIframe = clientDomain != topDomain;
+        MESSAGE_CHECK_WITH_RETURN_VALUE(isThirdPartyIframe, false);
+
+#if !RELEASE_LOG_DISABLED
+        auto allowedFirstPartyDomainCount = NetworkProcess::singleton().allowedFirstPartyDomainCountForLogging(webProcessIdentifier);
+        RELEASE_LOG_ERROR(ServiceWorker, "%p - WebSWServerConnection::registerServiceWorkerClient: Ignoring third-party client of process %" PRIu64 " whose top origin (scheme %" PUBLIC_LOG_STRING ") is not an allowed first party, hasAllowedFirstPartiesEntry=%d, allowedFirstPartyDomainCount=%zu, topDomainIsHosted=%d", this, identifier().toUInt64(), makeUTF8CString(clientOrigin.topOrigin.protocol()), !!allowedFirstPartyDomainCount, allowedFirstPartyDomainCount.value_or(0), networkConnectionToWebProcess->hostsDomain(topDomain));
+#endif
+
+        return false;
+    };
+
+    if (!checkOrigin())
         return;
 
     registerServiceWorkerClientInternal(WTF::move(clientOrigin), WTF::move(data), controllingServiceWorkerRegistrationIdentifier, WTF::move(userAgent), SWServer::IsBeingCreatedClient::No);
@@ -552,7 +620,7 @@ void WebSWServerConnection::registerServiceWorkerClientInternal(WebCore::ClientO
 
     MESSAGE_CHECK(!contextOrigin.isNull());
 
-    bool isNewOrigin = std::ranges::all_of(m_clientOrigins.values(), [&contextOrigin](auto& origin) {
+    bool isNewOrigin = std::ranges::all_of(borrow(m_clientOrigins).values(), [&contextOrigin](auto& origin) {
         return contextOrigin != origin.clientOrigin;
     });
     RefPtr server = this->server();
@@ -573,8 +641,8 @@ void WebSWServerConnection::registerServiceWorkerClientInternal(WebCore::ClientO
 
     if (isNewOrigin) {
         server->forEachContextConnectionForRegistrableDomain(RegistrableDomain { contextOrigin }, [&](auto& contextConnection) {
-            auto& connection = downcast<WebSWServerToContextConnection>(contextConnection);
-            networkProcess().parentProcessConnection()->send(Messages::NetworkProcessProxy::RegisterRemoteWorkerClientProcess { RemoteWorkerType::ServiceWorker, identifier(), connection.webProcessIdentifier() }, 0);
+            RefPtr networkProcess = this->networkProcess();
+            protect(networkProcess->parentProcessConnection())->send(Messages::NetworkProcessProxy::RegisterRemoteWorkerClientProcess { RemoteWorkerType::ServiceWorker, identifier(), downcast<WebSWServerToContextConnection>(contextConnection).webProcessIdentifier() }, 0);
         });
     }
 }
@@ -598,7 +666,7 @@ void WebSWServerConnection::unregisterServiceWorkerClient(const ScriptExecutionC
     if (!m_isThrottleable)
         updateThrottleState();
 
-    bool isDeletedOrigin = std::ranges::all_of(m_clientOrigins.values(), [&clientOrigin](auto& origin) {
+    bool isDeletedOrigin = std::ranges::all_of(borrow(m_clientOrigins).values(), [&clientOrigin](auto& origin) {
         return clientOrigin.clientOrigin != origin.clientOrigin;
     });
 
@@ -607,7 +675,8 @@ void WebSWServerConnection::unregisterServiceWorkerClient(const ScriptExecutionC
         if (!hasMatchingClient(potentiallyRemovedDomain)) {
             server->forEachContextConnectionForRegistrableDomain(potentiallyRemovedDomain, [&](auto& contextConnection) {
                 auto& connection = downcast<WebSWServerToContextConnection>(contextConnection);
-                networkProcess().parentProcessConnection()->send(Messages::NetworkProcessProxy::UnregisterRemoteWorkerClientProcess { RemoteWorkerType::ServiceWorker, identifier(), connection.webProcessIdentifier() }, 0);
+                RefPtr networkProcess = downcast<WebSWServerToContextConnection>(contextConnection).networkProcess();
+                protect(networkProcess->parentProcessConnection())->send(Messages::NetworkProcessProxy::UnregisterRemoteWorkerClientProcess { RemoteWorkerType::ServiceWorker, identifier(), connection.webProcessIdentifier() }, 0);
             });
         }
     }
@@ -615,7 +684,7 @@ void WebSWServerConnection::unregisterServiceWorkerClient(const ScriptExecutionC
 
 bool WebSWServerConnection::hasMatchingClient(const RegistrableDomain& domain) const
 {
-    return std::ranges::any_of(m_clientOrigins.values(), [&domain](auto& origin) {
+    return std::ranges::any_of(borrow(m_clientOrigins).values(), [&domain](auto& origin) {
         return domain.matches(origin.clientOrigin);
     });
 }
@@ -641,7 +710,7 @@ void WebSWServerConnection::setThrottleState(bool isThrottleable)
 void WebSWServerConnection::updateThrottleState()
 {
     HashSet<SecurityOriginData> origins;
-    for (auto& origin : m_clientOrigins.values())
+    for (auto& origin : borrow(m_clientOrigins).values())
         origins.add(origin.clientOrigin);
 
     RefPtr server = this->server();
@@ -662,7 +731,7 @@ void WebSWServerConnection::updateThrottleState()
     }
 }
 
-void WebSWServerConnection::subscribeToPushService(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, Vector<uint8_t>&& applicationServerKey, CompletionHandler<void(Expected<PushSubscriptionData, ExceptionData>&&)>&& completionHandler)
+void WebSWServerConnection::subscribeToPushService(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, Vector<uint8_t>&& applicationServerKey, CompletionHandler<void(std::expected<PushSubscriptionData, ExceptionData>&&)>&& completionHandler)
 {
 #if !ENABLE(WEB_PUSH_NOTIFICATIONS)
     UNUSED_PARAM(registrationIdentifier);
@@ -687,18 +756,20 @@ void WebSWServerConnection::subscribeToPushService(WebCore::ServiceWorkerRegistr
         return;
     }
 
-    session->notificationManager().subscribeToPushService(registration->scopeURLWithoutFragment(), WTF::move(applicationServerKey), [weakThis = WeakPtr { *this }, completionHandler = WTF::move(completionHandler), registrableDomain = RegistrableDomain(registration->data().scopeURL)] (Expected<PushSubscriptionData, ExceptionData>&& result) mutable {
-        if (RefPtr resourceLoadStatistics = weakThis && weakThis->session() ? weakThis->session()->resourceLoadStatistics() : nullptr; result && resourceLoadStatistics) {
-            return resourceLoadStatistics->setMostRecentWebPushInteractionTime(WTF::move(registrableDomain), [result = WTF::move(result), completionHandler = WTF::move(completionHandler)] () mutable {
-                completionHandler(WTF::move(result));
-            });
+    session->notificationManager().subscribeToPushService(registration->scopeURLWithoutFragment(), WTF::move(applicationServerKey), [weakThis = WeakPtr { *this }, completionHandler = WTF::move(completionHandler), registrableDomain = RegistrableDomain(registration->data().scopeURL)] (std::expected<PushSubscriptionData, ExceptionData>&& result) mutable {
+        if (RefPtr protectedThis = weakThis) {
+            if (RefPtr resourceLoadStatistics = protectedThis->session() ? protectedThis->session()->resourceLoadStatistics() : nullptr; result && resourceLoadStatistics) {
+                return resourceLoadStatistics->setMostRecentWebPushInteractionTime(WTF::move(registrableDomain), [result = WTF::move(result), completionHandler = WTF::move(completionHandler)] () mutable {
+                    completionHandler(WTF::move(result));
+                });
+            }
         }
         completionHandler(WTF::move(result));
     });
 #endif
 }
 
-void WebSWServerConnection::unsubscribeFromPushService(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, WebCore::PushSubscriptionIdentifier subscriptionIdentifier, CompletionHandler<void(Expected<bool, ExceptionData>&&)>&& completionHandler)
+void WebSWServerConnection::unsubscribeFromPushService(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, WebCore::PushSubscriptionIdentifier subscriptionIdentifier, CompletionHandler<void(std::expected<bool, ExceptionData>&&)>&& completionHandler)
 {
 #if !ENABLE(WEB_PUSH_NOTIFICATIONS)
     UNUSED_PARAM(registrationIdentifier);
@@ -728,7 +799,7 @@ void WebSWServerConnection::unsubscribeFromPushService(WebCore::ServiceWorkerReg
 #endif
 }
 
-void WebSWServerConnection::getPushSubscription(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, CompletionHandler<void(Expected<std::optional<PushSubscriptionData>, ExceptionData>&&)>&& completionHandler)
+void WebSWServerConnection::getPushSubscription(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, CompletionHandler<void(std::expected<std::optional<PushSubscriptionData>, ExceptionData>&&)>&& completionHandler)
 {
 #if !ENABLE(WEB_PUSH_NOTIFICATIONS)
     UNUSED_PARAM(registrationIdentifier);
@@ -757,7 +828,7 @@ void WebSWServerConnection::getPushSubscription(WebCore::ServiceWorkerRegistrati
 #endif
 }
 
-void WebSWServerConnection::getPushPermissionState(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, CompletionHandler<void(Expected<uint8_t, ExceptionData>&&)>&& completionHandler)
+void WebSWServerConnection::getPushPermissionState(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, CompletionHandler<void(std::expected<uint8_t, ExceptionData>&&)>&& completionHandler)
 {
 #if !ENABLE(WEB_PUSH_NOTIFICATIONS)
     UNUSED_PARAM(registrationIdentifier);
@@ -793,8 +864,10 @@ void WebSWServerConnection::contextConnectionCreated(SWServerToContextConnection
     auto& connection =  downcast<WebSWServerToContextConnection>(contextConnection);
     connection.setThrottleState(computeThrottleState(connection.registrableDomain()));
 
-    if (hasMatchingClient(connection.registrableDomain()))
-        protect(networkProcess().parentProcessConnection())->send(Messages::NetworkProcessProxy::RegisterRemoteWorkerClientProcess { RemoteWorkerType::ServiceWorker, identifier(), connection.webProcessIdentifier() }, 0);
+    if (hasMatchingClient(connection.registrableDomain())) {
+        RefPtr networkProcess = this->networkProcess();
+        protect(networkProcess->parentProcessConnection())->send(Messages::NetworkProcessProxy::RegisterRemoteWorkerClientProcess { RemoteWorkerType::ServiceWorker, identifier(), connection.webProcessIdentifier() }, 0);
+    }
 }
 
 void WebSWServerConnection::terminateWorkerFromClient(ServiceWorkerIdentifier serviceWorkerIdentifier, CompletionHandler<void()>&& callback)
@@ -823,7 +896,8 @@ PAL::SessionID WebSWServerConnection::sessionID() const
 
 NetworkSession* WebSWServerConnection::session()
 {
-    return protect(networkProcess())->networkSession(sessionID());
+    RefPtr networkProcess = this->networkProcess();
+    return networkProcess ? networkProcess->networkSession(sessionID()) : nullptr;
 }
 
 template<typename U> void WebSWServerConnection::sendToContextProcess(WebCore::SWServerToContextConnection& connection, U&& message)
@@ -943,15 +1017,15 @@ void WebSWServerConnection::transferServiceWorkerLoadToNewWebProcess(NetworkReso
 std::optional<SWServer::GatheredClientData> WebSWServerConnection::gatherClientData(ScriptExecutionContextIdentifier clientIdentifier)
 {
     ASSERT(clientIdentifier.processIdentifier() == identifier());
-    auto iterator = m_clientOrigins.find(clientIdentifier);
-    if (iterator == m_clientOrigins.end())
+    auto clientOrigin = m_clientOrigins.getOptional(clientIdentifier);
+    if (!clientOrigin)
         return { };
 
     RefPtr server = this->server();
     if (!server)
         return { };
 
-    return server->gatherClientData(iterator->value, clientIdentifier);
+    return server->gatherClientData(*clientOrigin, clientIdentifier);
 }
 
 void WebSWServerConnection::updateBackgroundFetchRegistration(const WebCore::BackgroundFetchInformation& information)
@@ -1029,7 +1103,7 @@ void WebSWServerConnection::cookieChangeSubscriptions(WebCore::ServiceWorkerRegi
     callback(registration->cookieChangeSubscriptions());
 }
 
-void WebSWServerConnection::addRoutes(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, Vector<WebCore::ServiceWorkerRoute>&& routes, CompletionHandler<void(Expected<void, WebCore::ExceptionData>&&)>&& callback)
+void WebSWServerConnection::addRoutes(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, Vector<WebCore::ServiceWorkerRoute>&& routes, CompletionHandler<void(std::expected<void, WebCore::ExceptionData>&&)>&& callback)
 {
     RefPtr server = this->server();
     if (!server) {
@@ -1040,7 +1114,7 @@ void WebSWServerConnection::addRoutes(WebCore::ServiceWorkerRegistrationIdentifi
 }
 
 #if ENABLE(WEB_PUSH_NOTIFICATIONS)
-void WebSWServerConnection::getNotifications(const URL& registrationURL, const String& tag, CompletionHandler<void(Expected<Vector<WebCore::NotificationData>, WebCore::ExceptionData>&&)>&& completionHandler)
+void WebSWServerConnection::getNotifications(const URL& registrationURL, const String& tag, CompletionHandler<void(std::expected<Vector<WebCore::NotificationData>, WebCore::ExceptionData>&&)>&& completionHandler)
 {
     CheckedPtr session = this->session();
     if (!session) {
@@ -1059,16 +1133,29 @@ void WebSWServerConnection::reportNetworkUsageToWorkerClient(WebCore::ScriptExec
 }
 #endif
 
-bool WebSWServerConnection::checkTopOrigin(const WebCore::SecurityOriginData& origin)
+std::optional<IPC::ValidationFailure> WebSWServerConnection::topOriginValidationFailure(const WebCore::SecurityOriginData& origin) const
 {
-    MESSAGE_CHECK_WITH_RETURN_VALUE(!origin.isNull(), false);
+    if (origin.isNull())
+        return IPC::ValidationFailure::Terminate;
+
+    // Not an attack: the connection can go away while a message from it is still being handled.
     RefPtr networkConnectionToWebProcess = m_networkConnectionToWebProcess.get();
     if (!networkConnectionToWebProcess)
-        return false;
+        return IPC::ValidationFailure::Ignore;
 
-    Ref networkProcess = networkConnectionToWebProcess->networkProcess();
-    MESSAGE_CHECK_WITH_RETURN_VALUE(networkProcess->allowsFirstPartyForCookies(networkConnectionToWebProcess->webProcessIdentifier(), WebCore::RegistrableDomain::uncheckedCreateFromHost(origin.host())) != NetworkProcess::AllowCookieAccess::Terminate, false);
-    return true;
+    Ref networkProcess = NetworkProcess::singleton();
+    if (!networkProcess->allowsFirstPartyForCookies(networkConnectionToWebProcess->webProcessIdentifier(), WebCore::RegistrableDomain::uncheckedCreateFromHost(origin.host())))
+        return IPC::ValidationFailure::Terminate;
+    return std::nullopt;
+}
+
+bool WebSWServerConnection::checkTopOrigin(const WebCore::SecurityOriginData& origin)
+{
+    auto failure = topOriginValidationFailure(origin);
+    if (!failure)
+        return true;
+    MESSAGE_CHECK_WITH_RETURN_VALUE(*failure != IPC::ValidationFailure::Terminate, false);
+    return false;
 }
 
 } // namespace WebKit

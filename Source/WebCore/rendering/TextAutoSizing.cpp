@@ -27,15 +27,13 @@
 #include "config.h"
 #include "TextAutoSizing.h"
 
-#if ENABLE(TEXT_AUTOSIZING)
-
 #include "CSSFontSelector.h"
 #include "Document.h"
 #include "FontCascade.h"
 #include "Logging.h"
 #include "RenderBlock.h"
 #include "RenderElementInlines.h"
-#include "RenderListMarker.h"
+#include "RenderListItem.h"
 #include "RenderObjectInlines.h"
 #include "RenderText.h"
 #include "RenderTextFragment.h"
@@ -57,7 +55,7 @@ struct TextAutoSizingHashTranslator {
     static unsigned hash(const Style::ComputedStyle&);
     static bool equal(const Style::ComputedStyle&, const Style::ComputedStyle&);
     static bool equal(const TextAutoSizingKey&, const Style::ComputedStyle&);
-    static void translate(TextAutoSizingKey&, const Style::ComputedStyle&, unsigned hash);
+    static void translate(TextAutoSizingKey*, const Style::ComputedStyle&, unsigned hash);
 };
 
 class TextAutoSizingValue {
@@ -106,10 +104,10 @@ bool TextAutoSizingKey::operator==(const TextAutoSizingKey& other) const
 
 static unsigned computeFontHash(const FontCascade& font)
 {
-    // FIXME: Would be better to hash the family name rather than hashing a hash of the family name. Also, should this use FontCascadeDescription::familyNameHash?
+    // FIXME: Would be better to hash the family name rather than hashing a hash of the family name. Also, should this use FontFamilyName::hash?
     return computeHash(
         ASCIICaseInsensitiveHash::hash(font.fontDescription().firstFamily().name),
-        font.fontDescription().specifiedSize()
+        font.fontDescription().computedSize()
     );
 }
 
@@ -117,12 +115,12 @@ unsigned TextAutoSizingHashTranslator::hash(const Style::ComputedStyle& style)
 {
     // FIXME: Not a very smart hash. Could be improved upon. See <https://bugs.webkit.org/show_bug.cgi?id=121131>.
     unsigned hash = std::to_underlying(style.usedAppearance());
-    hash ^= style.lineClamp().valueForHash();
+    hash ^= style.maxLines().valueForHash();
     hash ^= std::to_underlying(style.overflowWrap());
     hash ^= std::to_underlying(style.nbspMode());
     hash ^= std::to_underlying(style.lineBreak());
     hash ^= std::to_underlying(style.textSecurity());
-    hash ^= style.specifiedLineHeight().valueForHash();
+    hash ^= style.lineHeight().valueForHash();
     hash ^= computeFontHash(style.fontCascade());
     hash ^= WTF::FloatHash<float>::hash(style.borderHorizontalSpacing().unresolvedValue());
     hash ^= WTF::FloatHash<float>::hash(style.borderVerticalSpacing().unresolvedValue());
@@ -130,7 +128,11 @@ unsigned TextAutoSizingHashTranslator::hash(const Style::ComputedStyle& style)
     hash ^= std::to_underlying(style.rtlOrdering());
     hash ^= std::to_underlying(style.position());
     hash ^= std::to_underlying(style.floating());
-    hash ^= std::to_underlying(style.textOverflow());
+    hash ^= style.textOverflow().switchOn(
+        [](const CSS::Keyword::Clip&) -> unsigned { return computeHash(0); },
+        [](const CSS::Keyword::Ellipsis&) -> unsigned { return computeHash(1); },
+        [](const Style::String& string) -> unsigned { return computeHash(2, string.value); }
+    );
     return hash;
 }
 
@@ -142,13 +144,13 @@ bool TextAutoSizingHashTranslator::equal(const TextAutoSizingKey& key, const Sty
 bool TextAutoSizingHashTranslator::equal(const Style::ComputedStyle& styleA, const Style::ComputedStyle& styleB)
 {
     return styleA.usedAppearance() == styleB.usedAppearance()
-        && styleA.lineClamp() == styleB.lineClamp()
+        && styleA.maxLines() == styleB.maxLines()
         && styleA.textSizeAdjust() == styleB.textSizeAdjust()
         && styleA.overflowWrap() == styleB.overflowWrap()
         && styleA.nbspMode() == styleB.nbspMode()
         && styleA.lineBreak() == styleB.lineBreak()
         && styleA.textSecurity() == styleB.textSecurity()
-        && styleA.specifiedLineHeight() == styleB.specifiedLineHeight()
+        && styleA.lineHeight() == styleB.lineHeight()
         && styleA.fontCascade().equalForTextAutoSizing(styleB.fontCascade())
         && styleA.borderHorizontalSpacing() == styleB.borderHorizontalSpacing()
         && styleA.borderVerticalSpacing() == styleB.borderVerticalSpacing()
@@ -159,25 +161,21 @@ bool TextAutoSizingHashTranslator::equal(const Style::ComputedStyle& styleA, con
         && styleA.textOverflow() == styleB.textOverflow();
 }
 
-void TextAutoSizingHashTranslator::translate(TextAutoSizingKey& key, const Style::ComputedStyle& style, unsigned hash)
+void TextAutoSizingHashTranslator::translate(TextAutoSizingKey* key, const Style::ComputedStyle& style, unsigned hash)
 {
-    key = { style, hash };
+    new (NotNull, key) TextAutoSizingKey(style, hash);
 }
 
 // MARK: - TextAutoSizingValue
 
-static Style::ComputedStyle cloneRenderStyleWithState(const Style::ComputedStyle& currentStyle)
+static UniqueRef<Style::ComputedStyle> cloneRenderStyleWithFirstLetterStyle(const Style::ComputedStyle& currentStyle)
 {
     auto newStyle = Style::ComputedStyle::clone(currentStyle);
 
     // FIXME: This should probably handle at least ::first-line too.
-    if (auto* firstLetterStyle = currentStyle.pseudoElementStyle({ PseudoElementType::FirstLetter }))
-        newStyle.addPseudoElementStyle(makeUnique<Style::ComputedStyle>(Style::ComputedStyle::clone(*firstLetterStyle)));
+    if (CheckedPtr firstLetterStyle = currentStyle.pseudoElementStyle({ PseudoElementType::FirstLetter }))
+        newStyle->addPseudoElementStyle(Style::ComputedStyle::clonePtr(*firstLetterStyle));
 
-    if (currentStyle.lastChildState())
-        newStyle.setLastChildState();
-    if (currentStyle.firstChildState())
-        newStyle.setFirstChildState();
     return newStyle;
 }
 
@@ -191,15 +189,10 @@ auto TextAutoSizingValue::adjustTextNodeSizes() -> StillHasNodes
 {
     // Remove stale nodes. Nodes may have had their renderers detached. We'll also need to remove the style from the documents m_textAutoSizedNodes
     // collection. Return true indicates we need to do that removal.
-    Vector<Text*> nodesForRemoval;
-    for (auto& textNode : m_autoSizedNodes) {
+    m_autoSizedNodes.removeIf([&](auto& textNode) {
         auto* renderer = textNode->renderer();
-        if (!renderer || !renderer->style().textSizeAdjust().isAuto() || !renderer->candidateComputedTextSize())
-            nodesForRemoval.append(textNode.ptr());
-    }
-
-    for (auto& node : nodesForRemoval)
-        m_autoSizedNodes.remove(node);
+        return !renderer || !renderer->style().textSizeAdjust().isAuto() || !renderer->candidateComputedTextSize();
+    });
 
     StillHasNodes stillHasNodes = m_autoSizedNodes.isEmpty() ? StillHasNodes::No : StillHasNodes::Yes;
 
@@ -215,93 +208,93 @@ auto TextAutoSizingValue::adjustTextNodeSizes() -> StillHasNodes
     float averageSize = std::round(cumulativeSize / m_autoSizedNodes.size());
 
     // FIXME: Figure out how to make this code use RenderTreeUpdater/Builder properly.
-    RenderTreeBuilder builder((*m_autoSizedNodes.begin())->renderer()->view());
+    RenderTreeBuilder builder(protect((*m_autoSizedNodes.begin())->renderer()->view()));
 
     // Adjust sizes.
     bool firstPass = true;
     for (auto& node : m_autoSizedNodes) {
-        auto& renderer = *node->renderer();
-        if (renderer.style().fontDescription().computedSize() == averageSize)
+        CheckedPtr renderer = node->renderer();
+        if (renderer->style().fontDescription().usedSize() == averageSize)
             continue;
 
-        float specifiedSize = renderer.style().fontDescription().specifiedSize();
-        float maxScaleIncrease = renderer.settings().maxTextAutosizingScaleIncrease();
-        float scaleChange = averageSize / specifiedSize;
+        float computedSize = renderer->style().fontDescription().computedSize();
+        float maxScaleIncrease = renderer->settings().maxTextAutosizingScaleIncrease();
+        float scaleChange = averageSize / computedSize;
         if (scaleChange > maxScaleIncrease && firstPass) {
             firstPass = false;
-            averageSize = std::round(specifiedSize * maxScaleIncrease);
-            scaleChange = averageSize / specifiedSize;
+            averageSize = std::round(computedSize * maxScaleIncrease);
+            scaleChange = averageSize / computedSize;
         }
 
         LOG(TextAutosizing, "  adjust node size %p firstPass=%d averageSize=%f scaleChange=%f", node.ptr(), firstPass, averageSize, scaleChange);
 
-        auto* parentRenderer = renderer.parent();
+        CheckedPtr parentRenderer = renderer->parent();
+        // updateAfterDescendants() below may destroy the text renderer.
+        renderer = nullptr;
 
-        auto style = cloneRenderStyleWithState(renderer.style());
-        auto fontDescription = style.fontDescription();
-        fontDescription.setComputedSize(averageSize);
-        style.setFontDescription(FontCascadeDescription { fontDescription });
+        auto style = cloneRenderStyleWithFirstLetterStyle(protect(parentRenderer->style()));
+        auto fontDescription = style->fontDescription();
+        fontDescription.setUsedSize(averageSize);
+        style->setFontDescription(FontCascadeDescription { fontDescription });
         parentRenderer->setStyle(WTF::move(style));
 
         if (parentRenderer->isAnonymousBlock())
             parentRenderer = parentRenderer->parent();
 
         // If we have a list we should resize ListMarkers separately.
-        if (auto* listMarkerRenderer = dynamicDowncast<RenderListMarker>(*parentRenderer->firstChild())) {
-            auto style = cloneRenderStyleWithState(listMarkerRenderer->style());
-            style.setFontDescription(FontCascadeDescription { fontDescription });
+        if (CheckedPtr listMarkerRenderer = dynamicDowncast<RenderElement>(parentRenderer->firstChild()); listMarkerRenderer && listMarkerRenderer->isOutsideListMarker()) {
+            auto style = cloneRenderStyleWithFirstLetterStyle(protect(listMarkerRenderer->style()));
+            style->setFontDescription(FontCascadeDescription { fontDescription });
             listMarkerRenderer->setStyle(WTF::move(style));
         }
 
         // Resize the line height of the parent.
-        auto& parentStyle = parentRenderer->style();
-        auto& lineHeightLength = parentStyle.specifiedLineHeight();
+        CheckedRef parentStyle = parentRenderer->style();
+        auto& parentLineHeight = parentStyle->lineHeight();
 
-        int specifiedLineHeight = WTF::switchOn(lineHeightLength,
+        int parentEvaluatedLineHeight = WTF::switchOn(parentLineHeight,
             [&](const CSS::Keyword::Normal&) {
                 return 0;
             },
-            [&](const Style::LineHeight::Fixed& fixed) {
-                return Style::evaluate<LayoutUnit>(fixed, Style::ZoomFactor { 1.0f }).toInt();
+            [&](const Style::LineHeight::Length& length) {
+                return Style::evaluate<LayoutUnit>(length, Style::ZoomFactor::none()).toInt();
             },
-            [&](const Style::LineHeight::Percentage& percentage) {
-                return Style::evaluate<LayoutUnit>(percentage, LayoutUnit { fontDescription.specifiedSize() }).toInt();
-            },
-            [&](const Style::LineHeight::Calc&) {
-                return 0;
+            [&](const Style::LineHeight::Number& number) {
+                return LayoutUnit { number.value * LayoutUnit { fontDescription.computedSize() } }.toInt();
             }
         );
+        parentEvaluatedLineHeight *= scaleChange;
 
-        // This calculation matches the line-height computed size calculation in StyleBuilderCustom::applyValueLineHeight().
-        int lineHeight = specifiedLineHeight * scaleChange;
-        if (auto fixedLineHeight = lineHeightLength.tryFixed(); fixedLineHeight && fixedLineHeight->resolveZoom(Style::ZoomFactor { 1.0f }) == lineHeight)
+        // This calculation matches the line-height computed size calculation in Style::BuilderCustom::applyValueLineHeight().
+        if (auto fixedLineHeight = parentLineHeight.tryLength(); fixedLineHeight && fixedLineHeight->resolveZoom(Style::ZoomFactor::none()) == parentEvaluatedLineHeight)
             continue;
 
-        auto newParentStyle = cloneRenderStyleWithState(parentStyle);
-        newParentStyle.setLineHeight(lineHeightLength.isNormal() ? Style::LineHeight { lineHeightLength } : Style::LineHeight { Style::LineHeight::Fixed { static_cast<float>(lineHeight) } });
-        newParentStyle.setSpecifiedLineHeight(Style::LineHeight { lineHeightLength });
-        newParentStyle.setFontDescription(WTF::move(fontDescription));
+        auto newParentStyle = cloneRenderStyleWithFirstLetterStyle(parentStyle);
+        newParentStyle->setTextAutosizingAdjustedLineHeight(parentLineHeight.isNormal()
+            ? Style::LineHeight { parentLineHeight }
+            : Style::LineHeight { Style::LineHeight::Length { static_cast<float>(parentEvaluatedLineHeight) } }
+        );
+        newParentStyle->setLineHeight(Style::LineHeight { parentLineHeight });
+        newParentStyle->setFontDescription(WTF::move(fontDescription));
         parentRenderer->setStyle(WTF::move(newParentStyle));
 
         builder.updateAfterDescendants(*parentRenderer);
     }
 
     for (auto& node : m_autoSizedNodes) {
-        auto* textRenderer = dynamicDowncast<RenderTextFragment>(*node->renderer());
-        if (!textRenderer)
-            continue;
-        CheckedPtr block = textRenderer->blockForAccompanyingFirstLetter();
+        CheckedPtr<RenderBlock> block;
+        if (CheckedPtr textRenderer = dynamicDowncast<RenderTextFragment>(*node->renderer()))
+            block = textRenderer->blockForAccompanyingFirstLetter();
         if (!block)
             continue;
 
-        auto [firstLetter, firstLetterContainer] = block->firstLetterAndContainer();
-        if (firstLetter && firstLetter->parent() && firstLetter->parent()->parent()) {
-            auto& parentStyle = firstLetter->parent()->parent()->style();
-            auto* firstLetterStyle = parentStyle.pseudoElementStyle({ PseudoElementType::FirstLetter });
+        if (CheckedPtr firstLetter = block->firstLetterAndContainer().first; firstLetter && firstLetter->parent() && firstLetter->parent()->parent()) {
+            CheckedRef parentStyle = firstLetter->parent()->parent()->style();
+            CheckedPtr firstLetterStyle = parentStyle->pseudoElementStyle({ PseudoElementType::FirstLetter });
             if (!firstLetterStyle)
                 continue;
             auto fontDescription = firstLetterStyle->fontDescription();
-            fontDescription.setComputedSize(averageSize * fontDescription.specifiedSize() / parentStyle.fontDescription().specifiedSize());
+            fontDescription.setUsedSize(averageSize * fontDescription.computedSize() / parentStyle->fontDescription().computedSize());
             firstLetterStyle->setFontDescription(FontCascadeDescription { fontDescription });
         }
 
@@ -319,21 +312,21 @@ TextAutoSizingValue::~TextAutoSizingValue()
 void TextAutoSizingValue::reset()
 {
     for (auto& node : m_autoSizedNodes) {
-        auto* renderer = node->renderer();
+        CheckedPtr renderer = node->renderer();
         if (!renderer)
             continue;
 
-        auto* parentRenderer = renderer->parent();
+        CheckedPtr parentRenderer = renderer->parent();
         if (!parentRenderer)
             continue;
 
         // Reset the font size back to the original specified size
         auto fontDescription = renderer->style().fontDescription();
-        float originalSize = fontDescription.specifiedSize();
-        if (fontDescription.computedSize() != originalSize) {
-            fontDescription.setComputedSize(originalSize);
-            auto style = cloneRenderStyleWithState(renderer->style());
-            style.setFontDescription(FontCascadeDescription { fontDescription });
+        float originalSize = fontDescription.computedSize();
+        if (fontDescription.usedSize() != originalSize) {
+            fontDescription.setUsedSize(originalSize);
+            auto style = cloneRenderStyleWithFirstLetterStyle(protect(parentRenderer->style()));
+            style->setFontDescription(FontCascadeDescription { fontDescription });
             parentRenderer->setStyle(WTF::move(style));
         }
 
@@ -341,14 +334,14 @@ void TextAutoSizingValue::reset()
         if (parentRenderer->isAnonymousBlock())
             parentRenderer = parentRenderer->parent();
 
-        auto& parentStyle = parentRenderer->style();
-        auto& originalLineHeight = parentStyle.specifiedLineHeight();
-        if (originalLineHeight == parentStyle.lineHeight())
+        CheckedRef parentStyle = parentRenderer->style();
+        auto& originalLineHeight = parentStyle->lineHeight();
+        if (originalLineHeight == parentStyle->textAutosizingAdjustedLineHeight())
             continue;
 
-        auto newParentStyle = cloneRenderStyleWithState(parentStyle);
-        newParentStyle.setLineHeight(Style::LineHeight { originalLineHeight });
-        newParentStyle.setFontDescription(WTF::move(fontDescription));
+        auto newParentStyle = cloneRenderStyleWithFirstLetterStyle(parentStyle);
+        newParentStyle->setTextAutosizingAdjustedLineHeight(Style::LineHeight { originalLineHeight });
+        newParentStyle->setFontDescription(WTF::move(fontDescription));
         parentRenderer->setStyle(WTF::move(newParentStyle));
     }
 }
@@ -361,7 +354,8 @@ TextAutoSizing::~TextAutoSizing() = default;
 void TextAutoSizing::addTextNode(Text& node, float candidateSize)
 {
     LOG(TextAutosizing, " addAutoSizedNode %p candidateSize=%f", &node, candidateSize);
-    auto addResult = m_textNodes.add<TextAutoSizingHashTranslator>(node.renderer()->style(), nullptr);
+    CheckedRef style = node.renderer()->parent()->style();
+    auto addResult = m_textNodes.add<TextAutoSizingHashTranslator>(style.get(), nullptr);
     if (addResult.isNewEntry)
         addResult.iterator->value = makeUnique<TextAutoSizingValue>();
     addResult.iterator->value->addTextNode(node, candidateSize);
@@ -380,5 +374,3 @@ void TextAutoSizing::reset()
 }
 
 } // namespace WebCore
-
-#endif // ENABLE(TEXT_AUTOSIZING)

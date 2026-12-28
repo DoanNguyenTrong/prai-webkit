@@ -14,10 +14,9 @@
 
 #include <openssl/base.h>
 
-#include <memory>
-
 #include <openssl/digest.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/hpke.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
@@ -156,8 +155,7 @@ static const struct argument kArguments[] = {
 static bool LoadOCSPResponse(SSL_CTX *ctx, const char *filename) {
   ScopedFILE f(fopen(filename, "rb"));
   std::vector<uint8_t> data;
-  if (f == nullptr ||
-      !ReadAll(&data, f.get())) {
+  if (f == nullptr || !ReadAll(&data, f.get())) {
     fprintf(stderr, "Error reading %s.\n", filename);
     return false;
   }
@@ -170,14 +168,10 @@ static bool LoadOCSPResponse(SSL_CTX *ctx, const char *filename) {
 }
 
 static bssl::UniquePtr<EVP_PKEY> MakeKeyPairForSelfSignedCert() {
-  bssl::UniquePtr<EC_KEY> ec_key(EC_KEY_new_by_curve_name(NID_X9_62_prime256v1));
-  if (!ec_key || !EC_KEY_generate_key(ec_key.get())) {
+  bssl::UniquePtr<EVP_PKEY> evp_pkey(
+      EVP_PKEY_generate_from_alg(EVP_pkey_ec_p256()));
+  if (!evp_pkey) {
     fprintf(stderr, "Failed to generate key pair.\n");
-    return nullptr;
-  }
-  bssl::UniquePtr<EVP_PKEY> evp_pkey(EVP_PKEY_new());
-  if (!evp_pkey || !EVP_PKEY_assign_EC_KEY(evp_pkey.get(), ec_key.release())) {
-    fprintf(stderr, "Failed to assign key pair.\n");
     return nullptr;
   }
   return evp_pkey;
@@ -210,8 +204,7 @@ static bssl::UniquePtr<X509> MakeSelfSignedCert(EVP_PKEY *evp_pkey,
 
   // macOS requires an explicit EKU extension.
   bssl::UniquePtr<STACK_OF(ASN1_OBJECT)> ekus(sk_ASN1_OBJECT_new_null());
-  if (!ekus ||
-      !sk_ASN1_OBJECT_push(ekus.get(), OBJ_nid2obj(NID_server_auth)) ||
+  if (!ekus || !sk_ASN1_OBJECT_push(ekus.get(), OBJ_nid2obj(NID_server_auth)) ||
       !X509_add1_ext_i2d(x509.get(), NID_ext_key_usage, ekus.get(), /*crit=*/1,
                          /*flags=*/0)) {
     return nullptr;
@@ -386,8 +379,7 @@ bool Server(const std::vector<std::string> &args) {
   }
 
   if (args_map.count("-ech-key") + args_map.count("-ech-config") == 1) {
-    fprintf(stderr,
-            "-ech-config and -ech-key must be specified together.\n");
+    fprintf(stderr, "-ech-config and -ech-key must be specified together.\n");
     return false;
   }
 
@@ -396,8 +388,7 @@ bool Server(const std::vector<std::string> &args) {
     std::string ech_key_path = args_map["-ech-key"];
     ScopedFILE ech_key_file(fopen(ech_key_path.c_str(), "rb"));
     std::vector<uint8_t> ech_key;
-    if (ech_key_file == nullptr ||
-        !ReadAll(&ech_key, ech_key_file.get())) {
+    if (ech_key_file == nullptr || !ReadAll(&ech_key, ech_key_file.get())) {
       fprintf(stderr, "Error reading %s\n", ech_key_path.c_str());
       return false;
     }
@@ -464,7 +455,8 @@ bool Server(const std::vector<std::string> &args) {
 
   if (args_map.count("-ocsp-response") != 0 &&
       !LoadOCSPResponse(ctx.get(), args_map["-ocsp-response"].c_str())) {
-    fprintf(stderr, "Failed to load OCSP response: %s\n", args_map["-ocsp-response"].c_str());
+    fprintf(stderr, "Failed to load OCSP response: %s\n",
+            args_map["-ocsp-response"].c_str());
     return false;
   }
 

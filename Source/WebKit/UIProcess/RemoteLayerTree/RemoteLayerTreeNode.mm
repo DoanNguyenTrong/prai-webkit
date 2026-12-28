@@ -26,18 +26,16 @@
 #import "config.h"
 #import "RemoteLayerTreeNode.h"
 
+#import "RemoteLayerBackingStorePropertiesUIProcess.h"
 #import "RemoteLayerTreeHost.h"
 #import "RemoteLayerTreeLayers.h"
 #import <QuartzCore/CALayer.h>
 #import <WebCore/WebActionDisablingCALayerDelegate.h>
+#import <pal/spi/cocoa/QuartzCoreSPI.h>
 #import <wtf/TZoneMallocInlines.h>
 
 #if PLATFORM(IOS_FAMILY)
 #import <UIKit/UIView.h>
-#endif
-
-#if PLATFORM(VISION)
-#import <pal/spi/cocoa/QuartzCoreSPI.h>
 #endif
 
 #if ENABLE(OVERLAY_REGIONS_REMOTE_EFFECT)
@@ -153,7 +151,7 @@ void RemoteLayerTreeNode::initializeLayer()
 
 void RemoteLayerTreeNode::applyBackingStore(RemoteLayerTreeHost* host, RemoteLayerBackingStoreProperties& properties)
 {
-    if (asyncContentsIdentifier() && properties.contentsRenderingResourceIdentifier() && *asyncContentsIdentifier() >= *properties.contentsRenderingResourceIdentifier())
+    if (asyncContentsIdentifier() && properties.contentsFrameIdentifier() && *asyncContentsIdentifier() >= *properties.contentsFrameIdentifier())
         return;
 
     RetainPtr<UIView> hostingView;
@@ -161,10 +159,31 @@ void RemoteLayerTreeNode::applyBackingStore(RemoteLayerTreeHost* host, RemoteLay
     hostingView = uiView();
 #endif
 
-    properties.applyBackingStoreToNode(*this, host->replayDynamicContentScalingDisplayListsIntoBackingStore(), hostingView.get());
+    bool applied = applyBackingStoreToNode(properties, *this, host->replayDynamicContentScalingDisplayListsIntoBackingStore(), hostingView.get());
+    setAsyncContentsIdentifier(applied ? properties.contentsFrameIdentifier() : std::nullopt);
+}
 
-    if (auto identifier = properties.contentsRenderingResourceIdentifier())
-        setAsyncContentsIdentifier(*identifier);
+void RemoteLayerTreeNode::copyContentsFrom(const RemoteLayerTreeNode& source)
+{
+    RetainPtr sourceLayer = source.layer();
+    RetainPtr layer = this->layer();
+
+    [layer setContents:retainPtr([sourceLayer contents])];
+
+#if PLATFORM(MAC)
+    // FIXME: when implementing mirroring on iOS, contentsOpaque should be handled without SPI.
+    [layer setContentsOpaque:[sourceLayer contentsOpaque]];
+#endif
+
+    if ([CALayer instancesRespondToSelector:@selector(contentsDirtyRect)])
+        [layer setContentsDirtyRect:[sourceLayer contentsDirtyRect]];
+
+#if HAVE(SUPPORT_HDR_DISPLAY_APIS)
+    ALLOW_DEPRECATED_DECLARATIONS_BEGIN
+    [layer setWantsExtendedDynamicRangeContent:[sourceLayer wantsExtendedDynamicRangeContent]];
+    [layer setContentsHeadroom:[sourceLayer contentsHeadroom]];
+    ALLOW_DEPRECATED_DECLARATIONS_END
+#endif
 }
 
 #if ENABLE(GAZE_GLOW_FOR_INTERACTION_REGIONS)
@@ -400,9 +419,17 @@ NSString *RemoteLayerTreeNode::appendLayerDescription(NSString *description, CAL
 void RemoteLayerTreeNode::addToHostingNode(RemoteLayerTreeNode& hostingNode)
 {
 #if PLATFORM(IOS_FAMILY)
-    [protect(hostingNode.uiView()) addSubview:protect(uiView()).get()];
+    RetainPtr hostingView = hostingNode.uiView();
+    RetainPtr view = uiView();
+    if ([view superview] != hostingView.get())
+        [hostingView addSubview:view.get()];
+    ASSERT([hostingView subviews].count == 1);
 #else
-    [protect(hostingNode.layer()) addSublayer:protect(layer()).get()];
+    RetainPtr hostingLayer = hostingNode.layer();
+    RetainPtr layer = this->layer();
+    if ([layer superlayer] != hostingLayer.get())
+        [hostingLayer addSublayer:layer.get()];
+    ASSERT([hostingLayer sublayers].count == 1);
 #endif
 }
 
@@ -418,24 +445,22 @@ void RemoteLayerTreeNode::removeFromHostingNode()
 #if ENABLE(THREADED_ANIMATIONS)
 void RemoteLayerTreeNode::setAcceleratedEffectsAndBaseValues(const WebCore::AcceleratedEffects& effects, const WebCore::AcceleratedEffectValues& baseValues, RemoteLayerTreeHost& host)
 {
-    ASSERT(isUIThread());
+    ASSERT_WITH_SECURITY_IMPLICATION(isUIThread());
 
     RetainPtr layer = this->layer();
     if (RefPtr animationStack = m_animationStack)
         animationStack->clear(layer.get());
     host.animationsWereRemovedFromNode(*this);
 
-    m_hasHighImpactMonotonicAnimations = false;
-
-    if (effects.isEmpty())
+    if (effects.isEmpty()) {
+        m_animationStack = nullptr;
         return;
+    }
 
     Ref animationStack = RemoteAnimationStack::create(effects.map([&](const Ref<WebCore::AcceleratedEffect>& effect) {
         TimelineID timelineID { effect->timelineIdentifier(), m_layerID.processIdentifier() };
         RefPtr timeline = host.timeline(timelineID);
         RELEASE_ASSERT(timeline, "Remote layer tree animations should have a pre-registered timeline.");
-        if (!m_hasHighImpactMonotonicAnimations && timeline->isMonotonic())
-            m_hasHighImpactMonotonicAnimations = effect->hasHighImpact();
         return RemoteAnimation::create(Ref { effect }.get(), *timeline);
     }), baseValues.clone(), layer.get().bounds);
     m_animationStack = animationStack.copyRef();

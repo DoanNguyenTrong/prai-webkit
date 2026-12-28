@@ -52,6 +52,7 @@
 #import <WebKitLegacy/WebEvent.h>
 #import <cmath>
 #import <pal/spi/cocoa/NSAttributedStringSPI.h>
+#import <wtf/Scope.h>
 #import <wtf/darwin/DispatchExtras.h>
 
 #import <pal/cocoa/CoreTelephonySoftLink.h>
@@ -65,6 +66,10 @@ enum class CaretVisibility : bool { Hidden, Visible };
 @interface WKContentView ()
 @property (nonatomic, readonly) NSUndoManager *undoManagerForWebView;
 - (BOOL)_shouldSimulateKeyboardInputOnTextInsertion;
+@end
+
+@interface WKKeyboardScrollViewAnimator : NSObject
+- (BOOL)beginWithEvent:(id)event scrollView:(id)scrollView;
 @end
 
 @interface InputAssistantItemTestingWebView : TestWKWebView
@@ -388,6 +393,133 @@ TEST(KeyboardInputTests, CanHandleKeyEventInCompletionHandler)
     EXPECT_WK_STREQ("a", [webView stringByEvaluatingJavaScript:@"document.querySelector('input').value"]);
 }
 
+static std::pair<RetainPtr<TestWKWebView>, RetainPtr<TestInputDelegate>> webViewWithFocusedFieldForKeyEventTest(NSString *bodyMarkup)
+{
+    RetainPtr inputDelegate = adoptNS([TestInputDelegate new]);
+    [inputDelegate setFocusStartsInputSessionPolicyHandler:[](WKWebView *, id<_WKFocusedElementInfo>) -> _WKFocusStartsInputSessionPolicy {
+        return _WKFocusStartsInputSessionPolicyAllow;
+    }];
+
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
+    [webView _setInputDelegate:inputDelegate.get()];
+    [webView synchronouslyLoadHTMLString:[NSString stringWithFormat:@"<!DOCTYPE html>"
+        "<meta name='viewport' content='width=device-width'>"
+        "<script>"
+        "window.events = [];"
+        "addEventListener('click', event => events.push(`click:${event.target.id}`), true);"
+        "addEventListener('submit', event => {"
+        "    event.preventDefault();"
+        "    events.push(`submit:${event.submitter?.id ?? ''}`);"
+        "}, true);"
+        "</script>"
+        "<body>%@</body>", bodyMarkup]];
+    [webView evaluateJavaScriptAndWaitForInputSessionToChange:@"document.getElementById('field').focus()"];
+    return { WTF::move(webView), WTF::move(inputDelegate) };
+}
+
+static void simulateKeyPress(TestWKWebView *webView, NSString *characters, NSString *textToInsertInKeyUpCompletion, WebEventFlags modifiers = 0)
+{
+    RetainPtr keyDown = adoptNS([[WebEvent alloc] initWithKeyEventType:WebEventKeyDown timeStamp:CFAbsoluteTimeGetCurrent() characters:characters charactersIgnoringModifiers:characters modifiers:modifiers isRepeating:NO withFlags:0 withInputManagerHint:nil keyCode:0 isTabKey:NO]);
+    RetainPtr keyUp = adoptNS([[WebEvent alloc] initWithKeyEventType:WebEventKeyUp timeStamp:CFAbsoluteTimeGetCurrent() characters:characters charactersIgnoringModifiers:characters modifiers:modifiers isRepeating:NO withFlags:0 withInputManagerHint:nil keyCode:0 isTabKey:NO]);
+
+    bool done = false;
+    [webView handleKeyEvent:keyDown.get() completion:[&](WebEvent *, BOOL) {
+        [webView handleKeyEvent:keyUp.get() completion:[&](WebEvent *, BOOL) {
+            if (textToInsertInKeyUpCompletion)
+                [(id<UITextInput>)[webView firstResponder] insertText:textToInsertInKeyUpCompletion];
+            done = true;
+        }];
+    }];
+    TestWebKitAPI::Util::run(&done);
+}
+
+TEST(KeyboardInputTests, NewlineInsertedOutsideKeyEventCompletionSubmitsForm)
+{
+    auto [webView, inputDelegate] = webViewWithFocusedFieldForKeyEventTest(@"<form>"
+        "<input id='field' onkeydown='if (event.key === \"Enter\") event.preventDefault()'>"
+        "<button id='submit'>Submit</button>"
+        "</form>");
+
+    simulateKeyPress(webView.get(), @"\n", nil);
+    TestWebKitAPI::Util::spinRunLoop();
+    [(id<UITextInput>)[webView firstResponder] insertText:@"\n"];
+    EXPECT_WK_STREQ("click:submit,submit:submit", [webView stringByEvaluatingJavaScript:@"events.join()"]);
+
+    [webView stringByEvaluatingJavaScript:@"events = []"];
+    [(id<UITextInput>)[webView firstResponder] insertText:@"\n"];
+    EXPECT_WK_STREQ("click:submit,submit:submit", [webView stringByEvaluatingJavaScript:@"events.join()"]);
+}
+
+TEST(KeyboardInputTests, NewlineInsertedFromKeyEventCompletionIsIgnoredAfterPreventedReturnKey)
+{
+    auto [webView, inputDelegate] = webViewWithFocusedFieldForKeyEventTest(@"<form>"
+        "<input id='field'"
+        "    onkeydown='if (event.key === \"Enter\" && window.preventKeyDown) { event.preventDefault(); if (window.submitFromKeyDown) this.form.requestSubmit(); }'"
+        "    onkeypress='if (event.key === \"Enter\" && window.preventKeyPress) event.preventDefault()'>"
+        "<button id='resend'>Resend Code</button>"
+        "<button id='submit' type='submit'>Submit</button>"
+        "</form>");
+
+    [webView stringByEvaluatingJavaScript:@"preventKeyDown = true"];
+    simulateKeyPress(webView.get(), @"\n", @"\n");
+    EXPECT_WK_STREQ("", [webView stringByEvaluatingJavaScript:@"events.join()"]);
+
+    simulateKeyPress(webView.get(), @"\r", @"\n");
+    EXPECT_WK_STREQ("", [webView stringByEvaluatingJavaScript:@"events.join()"]);
+
+    [webView stringByEvaluatingJavaScript:@"submitFromKeyDown = true"];
+    simulateKeyPress(webView.get(), @"\n", @"\n");
+    EXPECT_WK_STREQ("submit:", [webView stringByEvaluatingJavaScript:@"events.join()"]);
+
+    [webView stringByEvaluatingJavaScript:@"events = []; preventKeyDown = false; submitFromKeyDown = false; preventKeyPress = true"];
+    simulateKeyPress(webView.get(), @"\n", @"\n");
+    EXPECT_WK_STREQ("", [webView stringByEvaluatingJavaScript:@"events.join()"]);
+}
+
+TEST(KeyboardInputTests, TextInsertedFromKeyEventCompletionIsIgnoredOnlyIfItMatchesPreventedKey)
+{
+    auto [webView, inputDelegate] = webViewWithFocusedFieldForKeyEventTest(@"<input id='field' onkeydown='if (window.preventKeyDown) event.preventDefault()'>");
+    auto fieldValueAfterKeyPress = [&](NSString *characters, NSString *textToInsert, WebEventFlags modifiers = 0) {
+        [webView stringByEvaluatingJavaScript:@"document.getElementById('field').value = ''"];
+        simulateKeyPress(webView.get(), characters, textToInsert, modifiers);
+        return String { [webView stringByEvaluatingJavaScript:@"document.getElementById('field').value"] };
+    };
+
+    EXPECT_WK_STREQ("a", fieldValueAfterKeyPress(@"a", @"a"));
+
+    [webView stringByEvaluatingJavaScript:@"preventKeyDown = true"];
+    EXPECT_WK_STREQ("", fieldValueAfterKeyPress(@"a", @"a"));
+    EXPECT_WK_STREQ("b", fieldValueAfterKeyPress(@"a", @"b"));
+    EXPECT_WK_STREQ("a", fieldValueAfterKeyPress(@"a", @"a", WebEventFlagMaskCommandKey));
+}
+
+TEST(KeyboardInputTests, ReentrantKeyEventDuringInterpretKeyEventDoesNotCrash)
+{
+    RetainPtr inputDelegate = adoptNS([TestInputDelegate new]);
+    RetainPtr webView = webViewWithAutofocusedInput(inputDelegate);
+    __block bool didReenter = false;
+    InstanceMethodSwizzler swizzler {
+        NSClassFromString(@"WKKeyboardScrollViewAnimator"),
+        @selector(beginWithEvent:scrollView:),
+        imp_implementationWithBlock(^BOOL(id, WebEvent *, id) {
+            if (std::exchange(didReenter, true))
+                return NO;
+            for (unsigned i = 0; i < 32; ++i) {
+                RetainPtr extraEvent = adoptNS([[WebEvent alloc] initWithKeyEventType:WebEventKeyDown timeStamp:CFAbsoluteTimeGetCurrent() characters:@"b" charactersIgnoringModifiers:@"b" modifiers:0 isRepeating:NO withFlags:0 withInputManagerHint:nil keyCode:0 isTabKey:NO]);
+                [webView handleKeyEvent:extraEvent completion:^(WebEvent *, BOOL) { }];
+            }
+            return NO;
+        })
+    };
+    RetainPtr keyDown = adoptNS([[WebEvent alloc] initWithKeyEventType:WebEventKeyDown timeStamp:CFAbsoluteTimeGetCurrent() characters:@"a" charactersIgnoringModifiers:@"a" modifiers:0 isRepeating:NO withFlags:0 withInputManagerHint:nil keyCode:0 isTabKey:NO]);
+    __block bool done = false;
+    [webView handleKeyEvent:keyDown completion:^(WebEvent *, BOOL) {
+        done = true;
+    }];
+    TestWebKitAPI::Util::run(&done);
+    EXPECT_TRUE(didReenter); // Proves _interpretKeyEvent was reached; passes if no ASan use-after-free in the queued event.
+}
+
 TEST(KeyboardInputTests, ResigningFirstResponderCancelsKeyEvents)
 {
     auto [webView, inputDelegate] = webViewAndInputDelegateWithAutofocusedInput();
@@ -572,6 +704,28 @@ TEST(KeyboardInputTests, IsSingleLineDocument)
     // Content editable
     [webView evaluateJavaScriptAndWaitForInputSessionToChange:@"document.getElementById('third').focus()"];
     EXPECT_FALSE([webView effectiveTextInputTraits].isSingleLineDocument);
+}
+
+TEST(KeyboardInputTests, SecureTextEntryAfterChangingInputTypeFromPassword)
+{
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
+    RetainPtr inputDelegate = adoptNS([[TestInputDelegate alloc] init]);
+    [inputDelegate setFocusStartsInputSessionPolicyHandler:[](WKWebView *, id<_WKFocusedElementInfo>) -> _WKFocusStartsInputSessionPolicy {
+        return _WKFocusStartsInputSessionPolicyAllow;
+    }];
+    [webView _setInputDelegate:inputDelegate];
+
+    [webView synchronouslyLoadHTMLString:@"<body><input id='first' type='password'><input id='second' type='text'></body>"];
+
+    [webView evaluateJavaScriptAndWaitForInputSessionToChange:@"document.getElementById('first').focus()"];
+    EXPECT_TRUE([webView effectiveTextInputTraits].secureTextEntry);
+
+    [webView evaluateJavaScriptAndWaitForInputSessionToChange:@"document.getElementById('first').blur()"];
+    [webView evaluateJavaScriptAndWaitForInputSessionToChange:@"let first = document.getElementById('first'); first.type = 'text'; first.focus()"];
+    EXPECT_TRUE([webView effectiveTextInputTraits].secureTextEntry);
+
+    [webView evaluateJavaScriptAndWaitForInputSessionToChange:@"document.getElementById('second').focus()"];
+    EXPECT_FALSE([webView effectiveTextInputTraits].secureTextEntry);
 }
 
 TEST(KeyboardInputTests, KeyboardTypeForInput)
@@ -1444,6 +1598,9 @@ TEST(KeyboardInputTests, DeviceEIDAndIMEIAutoFill)
         reinterpret_cast<IMP>(allowESIMAutoFillForWebKit)
     };
     [WKWebView _setApplicationBundleIdentifier:@"org.webkit.SomeTelephonyApp"];
+    auto clearApplicationBundleIdentifier = makeScopeExit([] {
+        [WKWebView _clearApplicationBundleIdentifierTestingOverride];
+    });
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
     [webView focusInWindow];
@@ -1505,6 +1662,9 @@ TEST(KeyboardInputTests, AdditionalEsimDeviceAutoFill)
         reinterpret_cast<IMP>(allowESIMAutoFillForWebKit)
     };
     [WKWebView _setApplicationBundleIdentifier:@"org.webkit.SomeTelephonyApp"];
+    auto clearApplicationBundleIdentifier = makeScopeExit([] {
+        [WKWebView _clearApplicationBundleIdentifierTestingOverride];
+    });
 
     RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 500)]);
     [webView focusInWindow];

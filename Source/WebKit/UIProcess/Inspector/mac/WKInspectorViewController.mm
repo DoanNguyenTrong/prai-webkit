@@ -34,6 +34,7 @@
 #import "WKInspectorResourceURLSchemeHandler.h"
 #import "WKInspectorWKWebView.h"
 #import "WKOpenPanelParameters.h"
+#import "WKPreferencesInternal.h"
 #import "WKProcessPoolInternal.h"
 #import "WKWebViewInternal.h"
 #import "WKWebsiteDataStoreInternal.h"
@@ -71,7 +72,7 @@ static void* const safeAreaInsetsKVOContext = (void*)&safeAreaInsetsKVOContext;
     RetainPtr<_WKInspectorConfiguration> _configuration;
 }
 
-- (instancetype)initWithConfiguration:(_WKInspectorConfiguration *)configuration inspectedPage:(NakedPtr<WebKit::WebPageProxy>)inspectedPage
+- (instancetype)initWithConfiguration:(_WKInspectorConfiguration *)configuration inspectedPage:(WebKit::WebPageProxy*)inspectedPage
 {
     if (!(self = [super init]))
         return nil;
@@ -79,7 +80,7 @@ static void* const safeAreaInsetsKVOContext = (void*)&safeAreaInsetsKVOContext;
     _configuration = adoptNS([configuration copy]);
 
     // The (local) inspected page is nil if the controller is hosting a Remote Web Inspector view.
-    _inspectedPage = inspectedPage.get();
+    _inspectedPage = inspectedPage;
 
     return self;
 }
@@ -171,14 +172,18 @@ static void* const safeAreaInsetsKVOContext = (void*)&safeAreaInsetsKVOContext;
     preferences.get()._diagnosticLoggingEnabled = YES;
 
     // Disable Site Isolation for Web Inspector View.
-    preferences.get()._siteIsolationEnabled = NO;
+    protect(*preferences.get()->_preferences)->setSiteIsolationEnabled(false);
+
+    // The Find banner and Search sidebar use the legacy results=N attribute for recent searches.
+    protect(*preferences.get()->_preferences)->setSearchInputResultsAttributeEnabled(true);
+
+    preferences.get()._hiddenPageDOMTimerThrottlingEnabled = NO;
 
     [_configuration applyToWebViewConfiguration:configuration.get()];
 
     RetainPtr delegate = _delegate.get();
     if (!!delegate && [delegate respondsToSelector:@selector(inspectorViewControllerInspectorIsUnderTest:)]) {
         if ([delegate inspectorViewControllerInspectorIsUnderTest:self]) {
-            preferences.get()._hiddenPageDOMTimerThrottlingEnabled = NO;
             preferences.get()._pageVisibilityBasedProcessSuppressionEnabled = NO;
             preferences.get().inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
         }

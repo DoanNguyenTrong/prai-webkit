@@ -27,33 +27,24 @@
 #include "PlacedGridItem.h"
 
 #include "GridAreaLines.h"
-#include "LayoutBoxGeometry.h"
 #include "StyleAlignSelf.h"
 #include "StyleComputedStyle+GettersInlines.h"
 #include "StyleJustifySelf.h"
 #include "UnplacedGridItem.h"
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
-PlacedGridItem::PlacedGridItem(const ElementBox& gridItem, const GridAreaLines& gridAreaLines, const BoxGeometry& gridItemGeometry, const Style::ComputedStyle& gridContainerStyle)
-    : PlacedGridItem(gridItem, gridAreaLines, gridItemGeometry, gridContainerStyle, gridItem.style())
-{
-}
-
-PlacedGridItem::PlacedGridItem(const ElementBox& gridItem, const GridAreaLines& gridAreaLines, const BoxGeometry& gridItemGeometry, const Style::ComputedStyle& gridContainerStyle, const Style::ComputedStyle& gridItemStyle)
-    : m_layoutBox(gridItem)
-    , m_inlineAxisSizes({ gridItemStyle.width(), gridItemStyle.minWidth(), gridItemStyle.maxWidth(), gridItemStyle.marginLeft(), gridItemStyle.marginRight() })
-    , m_blockAxisSizes({ gridItemStyle.height(), gridItemStyle.minHeight(), gridItemStyle.maxHeight(), gridItemStyle.marginTop(), gridItemStyle.marginBottom() })
-    , m_usedInlineBorderAndPadding(gridItemGeometry.horizontalBorderAndPadding())
-    , m_usedBlockBorderAndPadding(gridItemGeometry.verticalBorderAndPadding())
-    , m_inlineAxisAlignment(gridItemStyle.justifySelf().resolve(&gridContainerStyle))
-    , m_blockAxisAlignment(gridItemStyle.alignSelf().resolve(&gridContainerStyle))
-    , m_writingMode(gridItemStyle.writingMode())
-    , m_usedZoom(gridItemStyle.usedZoomForLength())
+PlacedGridItem::PlacedGridItem(const LogicalGridItem& gridItem, const GridAreaLines& gridAreaLines)
+    : m_layoutBox(gridItem.layoutBox)
+    , m_inlineAxisSizes(gridItem.inlineAxisSizes)
+    , m_blockAxisSizes(gridItem.blockAxisSizes)
+    , m_inlineAxisAlignment(gridItem.inlineAxisAlignment)
+    , m_blockAxisAlignment(gridItem.blockAxisAlignment)
+    , m_writingMode(gridItem.writingMode)
+    , m_boxSizing(gridItem.boxSizing)
+    , m_usedZoom(gridItem.usedZoom)
     , m_gridAreaLines(gridAreaLines)
 {
 }
 
-} // namespace Layout
-} // namespace WebCore
+} // namespace WebCore::Layout

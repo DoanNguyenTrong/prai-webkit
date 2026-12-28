@@ -26,6 +26,7 @@
 #pragma once
 
 #include "DisplayList.h"
+#include "DisplayListRecorder.h"
 #include "FloatSizeHash.h"
 #include "FontCascade.h"
 #include "Logging.h"
@@ -40,7 +41,6 @@
 
 namespace WebCore {
 
-class LegacyInlineTextBox;
 struct PaintInfo;
 
 namespace InlineDisplay {
@@ -50,7 +50,7 @@ struct Box;
 class GlyphDisplayListCacheEntry : public RefCounted<GlyphDisplayListCacheEntry>, public CanMakeSingleThreadWeakPtr<GlyphDisplayListCacheEntry> {
     WTF_MAKE_TZONE_ALLOCATED(GlyphDisplayListCacheEntry);
     friend struct GlyphDisplayListCacheKeyTranslator;
-    friend void NODELETE add(Hasher&, const GlyphDisplayListCacheEntry&);
+    friend void add(Hasher&, const GlyphDisplayListCacheEntry&);
 public:
     static Ref<GlyphDisplayListCacheEntry> create(Ref<const DisplayList::DisplayList>&& displayList, const TextRun& textRun, const FontCascade& font, GraphicsContext& context)
     {
@@ -62,18 +62,21 @@ public:
         return m_textRun == other.m_textRun
             && m_scaleFactor == other.m_scaleFactor
             && m_fontCascadeGeneration == other.m_fontCascadeGeneration
-            && m_shouldSubpixelQuantizeFont == other.m_shouldSubpixelQuantizeFont;
+            && m_shouldSubpixelQuantizeFont == other.m_shouldSubpixelQuantizeFont
+            && m_drawGlyphsMode == other.m_drawGlyphsMode;
     }
 
-    const DisplayList::DisplayList& displayList() const { return m_displayList.get(); }
+    const DisplayList::DisplayList& displayList() const LIFETIME_BOUND { return m_displayList.get(); }
+    DisplayList::Recorder::DrawGlyphsMode drawGlyphsMode() const { return m_drawGlyphsMode; }
 
 private:
     GlyphDisplayListCacheEntry(Ref<const DisplayList::DisplayList>&& displayList, const TextRun& textRun, const FontCascade& font, GraphicsContext& context)
         : m_displayList(WTF::move(displayList))
-        , m_textRun(textRun.isolatedCopy())
+        , m_textRun(textRun.clone())
         , m_scaleFactor(context.scaleFactor())
         , m_fontCascadeGeneration(font.generation())
         , m_shouldSubpixelQuantizeFont(context.shouldSubpixelQuantizeFonts())
+        , m_drawGlyphsMode(DisplayList::Recorder::drawGlyphsModeForGlyphDisplayList(context))
     {
     }
 
@@ -83,11 +86,12 @@ private:
     FloatSize m_scaleFactor;
     unsigned m_fontCascadeGeneration;
     bool m_shouldSubpixelQuantizeFont;
+    DisplayList::Recorder::DrawGlyphsMode m_drawGlyphsMode;
 };
 
-inline void add(Hasher& hasher, const GlyphDisplayListCacheEntry& entry)
+NODELETE inline void add(Hasher& hasher, const GlyphDisplayListCacheEntry& entry)
 {
-    add(hasher, entry.m_textRun, entry.m_scaleFactor.width(), entry.m_scaleFactor.height(), entry.m_fontCascadeGeneration, entry.m_shouldSubpixelQuantizeFont);
+    add(hasher, entry.m_textRun, entry.m_scaleFactor.width(), entry.m_scaleFactor.height(), entry.m_fontCascadeGeneration, entry.m_shouldSubpixelQuantizeFont, entry.m_drawGlyphsMode);
 }
 
 class GlyphDisplayListCache {
@@ -96,19 +100,16 @@ class GlyphDisplayListCache {
 public:
     GlyphDisplayListCache() = default;
 
-    static GlyphDisplayListCache& NODELETE singleton();
+    NODELETE static GlyphDisplayListCache& singleton();
 
-    RefPtr<const DisplayList::DisplayList> get(const LegacyInlineTextBox&, const FontCascade&, GraphicsContext&, const TextRun&, const PaintInfo&);
     RefPtr<const DisplayList::DisplayList> get(const InlineDisplay::Box&, const FontCascade&, GraphicsContext&, const TextRun&, const PaintInfo&);
 
-    RefPtr<const DisplayList::DisplayList> getIfExists(const LegacyInlineTextBox&);
     RefPtr<const DisplayList::DisplayList> getIfExists(const InlineDisplay::Box&);
 
-    void remove(const LegacyInlineTextBox& run) { remove(&run); }
-    void remove(const InlineDisplay::Box& run) { remove(&run); }
+    void remove(const InlineDisplay::Box& box) { m_entriesForBox.remove(&box); }
 
     void clear();
-    unsigned NODELETE size() const;
+    NODELETE unsigned size() const;
 
     void setForceUseGlyphDisplayListForTesting(bool flag)
     {
@@ -116,15 +117,9 @@ public:
     }
 
 private:
-    static bool NODELETE canShareDisplayList(const DisplayList::DisplayList&);
+    NODELETE static bool canShareDisplayList(const DisplayList::DisplayList&);
 
-    template<typename LayoutRun>
-    RefPtr<const DisplayList::DisplayList> getDisplayList(const LayoutRun&, const FontCascade&, GraphicsContext&, const TextRun&, const PaintInfo&);
-    template<typename LayoutRun>
-    RefPtr<const DisplayList::DisplayList> getIfExistsImpl(const LayoutRun&);
-    void remove(const void* run);
-
-    HashMap<const void*, Ref<GlyphDisplayListCacheEntry>> m_entriesForLayoutRun;
+    HashMap<const InlineDisplay::Box*, Ref<GlyphDisplayListCacheEntry>> m_entriesForBox;
     Deque<WeakPtr<GlyphDisplayListCacheEntry, SingleThreadWeakPtrImpl>> m_entries;
     bool m_forceUseGlyphDisplayListForTesting { false };
     static constexpr unsigned s_maxDeduplicationCacheSize { 20 };

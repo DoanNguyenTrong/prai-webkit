@@ -34,9 +34,8 @@
 
 namespace JSC {
 
-ALWAYS_INLINE bool RegExpObject::isSymbolMatchFastAndNonObservable()
+ALWAYS_INLINE bool RegExpObject::isSymbolMatchFastAndNonObservable(JSGlobalObject* globalObject)
 {
-    JSGlobalObject* globalObject = this->realm();
     if (!globalObject->regExpPrimordialPropertiesWatchpointSet().isStillValid())
         return false;
 
@@ -62,9 +61,8 @@ ALWAYS_INLINE bool RegExpObject::isSymbolMatchFastAndNonObservable()
     return true;
 }
 
-ALWAYS_INLINE bool RegExpObject::isSymbolSearchFastAndNonObservable()
+ALWAYS_INLINE bool RegExpObject::isSymbolSearchFastAndNonObservable(JSGlobalObject* globalObject)
 {
-    JSGlobalObject* globalObject = this->realm();
     if (!globalObject->regExpPrimordialPropertiesWatchpointSet().isStillValid())
         return false;
 
@@ -96,9 +94,8 @@ ALWAYS_INLINE bool RegExpObject::isSymbolSearchFastAndNonObservable()
     return true;
 }
 
-ALWAYS_INLINE bool RegExpObject::isSymbolMatchAllFastAndNonObservable()
+ALWAYS_INLINE bool RegExpObject::isSymbolMatchAllFastAndNonObservable(JSGlobalObject* globalObject)
 {
-    JSGlobalObject* globalObject = this->realm();
     if (!globalObject->regExpPrimordialPropertiesWatchpointSet().isStillValid())
         return false;
 
@@ -127,9 +124,8 @@ ALWAYS_INLINE bool RegExpObject::isSymbolMatchAllFastAndNonObservable()
     return true;
 }
 
-ALWAYS_INLINE bool RegExpObject::isSymbolReplaceFastAndNonObservable()
+ALWAYS_INLINE bool RegExpObject::isSymbolReplaceFastAndNonObservable(JSGlobalObject* globalObject)
 {
-    JSGlobalObject* globalObject = this->realm();
     if (!globalObject->regExpPrimordialPropertiesWatchpointSet().isStillValid())
         return false;
 
@@ -155,9 +151,8 @@ ALWAYS_INLINE bool RegExpObject::isSymbolReplaceFastAndNonObservable()
     return true;
 }
 
-ALWAYS_INLINE bool RegExpObject::isSymbolSplitFastAndNonObservable()
+ALWAYS_INLINE bool RegExpObject::isSymbolSplitFastAndNonObservable(JSGlobalObject* globalObject)
 {
-    JSGlobalObject* globalObject = this->realm();
     if (!globalObject->regExpPrimordialPropertiesWatchpointSet().isStillValid())
         return false;
 
@@ -301,7 +296,7 @@ inline uint64_t advanceStringUnicode(StringView s, unsigned length, uint64_t cur
     return currentIndex + 2;
 }
 
-inline uint64_t NODELETE advanceStringIndex(StringView str, unsigned strSize, uint64_t index, bool isUnicode)
+NODELETE inline uint64_t advanceStringIndex(StringView str, unsigned strSize, uint64_t index, bool isUnicode)
 {
     if (!isUnicode)
         return ++index;
@@ -309,7 +304,7 @@ inline uint64_t NODELETE advanceStringIndex(StringView str, unsigned strSize, ui
 }
 
 template<typename FixEndFunc>
-JSValue collectMatches(VM& vm, JSGlobalObject* globalObject, JSString* string, StringView s, RegExp* regExp, const FixEndFunc& fixEnd)
+JSValue collectMatches(VM& vm, JSGlobalObject* globalObject, JSString* string, StringView s, RegExp* regExp, NOESCAPE const FixEndFunc& fixEnd)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -415,40 +410,40 @@ ALWAYS_INLINE JSValue collectGlobalAtomMatches(JSGlobalObject* globalObject, JSS
     auto input = string->view(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    const String& pattern = regExp->atom();
-    ASSERT(!pattern.isEmpty());
+    RefPtr pattern = regExp->atom();
+    ASSERT(!isEmpty(pattern));
 
     size_t lastResult = 0;
     bool oneCharacterMatch = false;
-    if (pattern.is8Bit()) {
+    if (is8Bit(pattern)) {
         if (input->is8Bit()) {
-            if (pattern.length() == 1) {
+            if (length(pattern) == 1) {
                 oneCharacterMatch = true;
-                numberOfMatches = WTF::countMatchedCharacters(input->span8(), pattern.span8()[0]);
+                numberOfMatches = WTF::countMatchedCharacters(input->span8(), span8(pattern)[0]);
             } else {
                 size_t startIndex = 0;
-                lastResult = genericMatches(vm, input->span8(), pattern.span8(), numberOfMatches, startIndex);
+                lastResult = genericMatches(vm, input->span8(), span8(pattern), numberOfMatches, startIndex);
             }
         } else {
-            if (pattern.length() == 1) {
+            if (length(pattern) == 1) {
                 oneCharacterMatch = true;
-                numberOfMatches = WTF::countMatchedCharacters(input->span16(), pattern.codeUnitAt(0));
+                numberOfMatches = WTF::countMatchedCharacters(input->span16(), codeUnitAt(pattern, 0));
             } else {
                 size_t startIndex = 0;
-                lastResult = genericMatches(vm, input->span16(), pattern.span8(), numberOfMatches, startIndex);
+                lastResult = genericMatches(vm, input->span16(), span8(pattern), numberOfMatches, startIndex);
             }
         }
     } else {
         if (input->is8Bit()) {
             size_t startIndex = 0;
-            lastResult = genericMatches(vm, input->span8(), pattern.span16(), numberOfMatches, startIndex);
+            lastResult = genericMatches(vm, input->span8(), span16(pattern), numberOfMatches, startIndex);
         } else {
-            if (pattern.length() == 1) {
+            if (length(pattern) == 1) {
                 oneCharacterMatch = true;
-                numberOfMatches = WTF::countMatchedCharacters(input->span16(), pattern.codeUnitAt(0));
+                numberOfMatches = WTF::countMatchedCharacters(input->span16(), codeUnitAt(pattern, 0));
             } else {
                 size_t startIndex = 0;
-                lastResult = genericMatches(vm, input->span16(), pattern.span16(), numberOfMatches, startIndex);
+                lastResult = genericMatches(vm, input->span16(), span16(pattern), numberOfMatches, startIndex);
             }
         }
     }
@@ -461,11 +456,11 @@ ALWAYS_INLINE JSValue collectGlobalAtomMatches(JSGlobalObject* globalObject, JSS
     if (!numberOfMatches)
         return jsNull();
 
-    auto* array = createPatternFilledArray(globalObject, jsString(vm, pattern), numberOfMatches);
+    auto* array = createPatternFilledArray(globalObject, jsString(vm, pattern.get()), numberOfMatches);
     RETURN_IF_EXCEPTION(scope, { });
 
     scope.release();
-    MatchResult matchResult { lastResult, lastResult + pattern.length() };
+    MatchResult matchResult { lastResult, lastResult + length(pattern) };
     globalObject->regExpGlobalData().recordMatch(vm, globalObject, regExp, string, matchResult, oneCharacterMatch);
 
     return array;

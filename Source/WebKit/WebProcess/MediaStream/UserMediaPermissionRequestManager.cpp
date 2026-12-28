@@ -38,6 +38,7 @@
 #include <WebCore/Page.h>
 #include <WebCore/SecurityOrigin.h>
 #include <WebCore/SecurityOriginData.h>
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebKit {
@@ -127,7 +128,7 @@ void UserMediaPermissionRequestManager::mediaCanStart(Document& document)
 {
     ASSERT(document.page()->canStartMedia());
 
-    auto pendingRequests = m_pendingUserMediaRequests.take(document);
+    const Vector pendingRequests = m_pendingUserMediaRequests.take(document);
     for (auto& pendingRequest : pendingRequests)
         sendUserMediaRequest(pendingRequest);
 }
@@ -223,10 +224,11 @@ void UserMediaPermissionRequestManager::captureDevicesChanged()
     // * any of the input devices are attached to an active MediaStream in the browsing context, or
     // * the active document is fully active and has focus.
 
-    auto identifiers = m_deviceChangeObserverMap.keys();
-    for (auto& identifier : identifiers) {
-        auto iterator = m_deviceChangeObserverMap.find(identifier);
-        if (iterator != m_deviceChangeObserverMap.end())
+    auto identifiers = copyToVector(m_deviceChangeObserverMap.keys());
+    for (auto& identifier : borrow(identifiers)) {
+        Borrow deviceChangeObserverMap { m_deviceChangeObserverMap };
+        auto iterator = deviceChangeObserverMap->find(identifier);
+        if (iterator != deviceChangeObserverMap->end())
             (iterator->value)();
     }
 }

@@ -41,6 +41,7 @@
 #include "DocumentSettingsValues.h"
 #include "Font.h"
 #include "FontCache.h"
+#include "FontCascadeCache.h"
 #include "FontCascadeDescription.h"
 #include "FontFace.h"
 #include "FontFaceSet.h"
@@ -52,6 +53,8 @@
 #include "StyleProperties.h"
 #include "StyleResolver.h"
 #include "StyleRule.h"
+#include <wtf/Borrow.h>
+#include <wtf/OrderedHashSet.h>
 #include <wtf/Ref.h>
 #include <wtf/SetForScope.h>
 #include <wtf/text/AtomString.h>
@@ -80,17 +83,7 @@ CSSFontSelector::CSSFontSelector(ScriptExecutionContext& context)
     , m_uniqueId(++fontSelectorId)
     , m_version(0)
 {
-    if (is<Document>(context)) {
-        m_fontFamilyNames.reserveInitialCapacity(familyNames->size());
-        for (auto& familyName : familyNames.get())
-            m_fontFamilyNames.constructAndAppend(familyName);
-    } else {
-        m_fontFamilyNames.appendContainerWithMapping(familyNamesData.get(), [](auto& familyName) {
-            return AtomString { *familyName };
-        });
-    }
-
-    protect(FontCache::forCurrentThread())->addClient(*this);
+    protect(FontCascadeCache::forCurrentThread())->addFontSelector(*this);
     m_cssFontFaceSet->addFontModifiedObserver(m_fontModifiedObserver);
     LOG(Fonts, "CSSFontSelector %p ctor", this);
 }
@@ -101,8 +94,8 @@ CSSFontSelector::~CSSFontSelector()
 
     clearFonts();
 
-    if (CheckedPtr fontCache = FontCache::forCurrentThreadIfNotDestroyed())
-        fontCache->removeClient(*this);
+    if (CheckedPtr fontCascadeCache = FontCascadeCache::forCurrentThreadIfNotDestroyed())
+        fontCascadeCache->removeFontSelector(*this);
 }
 
 FontFaceSet* CSSFontSelector::fontFaceSetIfExists()
@@ -114,7 +107,7 @@ FontFaceSet& CSSFontSelector::fontFaceSet()
 {
     if (!m_fontFaceSet) {
         ASSERT(m_context);
-        m_fontFaceSet = FontFaceSet::create(protect(*scriptExecutionContext()), m_cssFontFaceSet.get());
+        lazyInitialize(m_fontFaceSet, FontFaceSet::create(protect(*scriptExecutionContext()), m_cssFontFaceSet.get()));
     }
 
     return *m_fontFaceSet;
@@ -146,6 +139,7 @@ void CSSFontSelector::buildStarted()
     }
 
     m_paletteMap.clear();
+    m_featureValues.clear();
 }
 
 void CSSFontSelector::buildCompleted()
@@ -156,15 +150,15 @@ void CSSFontSelector::buildCompleted()
     m_buildIsUnderway = false;
 
     // Some font faces weren't re-added during the build process.
-    for (auto& face : m_cssConnectionsPossiblyToRemove) {
+    for (Ref face : m_cssConnectionsPossiblyToRemove) {
         RefPtr connection = face->cssConnection();
         ASSERT(connection);
         if (!m_cssConnectionsEncounteredDuringBuild.contains(*connection))
             m_cssFontFaceSet->remove(face);
     }
 
-    for (auto& item : m_stagingArea)
-        addFontFaceRule(item.styleRuleFontFace, item.isInitiatingElementInUserAgentShadowTree);
+    for (auto& item : borrow(m_stagingArea))
+        addFontFaceRule(protect(item.styleRuleFontFace), item.isInitiatingElementInUserAgentShadowTree);
     m_cssConnectionsEncounteredDuringBuild.clear();
     m_stagingArea.clear();
     m_cssConnectionsPossiblyToRemove.clear();
@@ -179,19 +173,19 @@ void CSSFontSelector::addFontFaceRule(StyleRuleFontFace& fontFaceRule, bool isIn
     }
 
     Ref style = fontFaceRule.properties();
-    RefPtr fontFamily = style->getPropertyCSSValue(CSSPropertyFontFamily);
-    RefPtr fontStyle = style->getPropertyCSSValue(CSSPropertyFontStyle);
-    RefPtr fontWeight = style->getPropertyCSSValue(CSSPropertyFontWeight);
-    RefPtr fontWidth = style->getPropertyCSSValue(CSSPropertyFontWidth);
-    RefPtr srcList = dynamicDowncast<CSSValueList>(style->getPropertyCSSValue(CSSPropertySrc));
-    RefPtr unicodeRange = style->getPropertyCSSValue(CSSPropertyUnicodeRange);
+    RefPtr fontFamily = style->getPropertyCSSValue(CSSPropertyID::FontFamily);
+    RefPtr fontStyle = style->getPropertyCSSValue(CSSPropertyID::FontStyle);
+    RefPtr fontWeight = style->getPropertyCSSValue(CSSPropertyID::FontWeight);
+    RefPtr fontWidth = style->getPropertyCSSValue(CSSPropertyID::FontWidth);
+    RefPtr srcList = dynamicDowncast<CSSValueList>(style->getPropertyCSSValue(CSSPropertyID::Src));
+    RefPtr unicodeRange = style->getPropertyCSSValue(CSSPropertyID::UnicodeRange);
     RefPtr rangeList = downcast<CSSValueList>(unicodeRange.get());
-    RefPtr featureSettings = style->getPropertyCSSValue(CSSPropertyFontFeatureSettings);
-    RefPtr display = style->getPropertyCSSValue(CSSPropertyFontDisplay);
-    RefPtr ascentOverride = style->getPropertyCSSValue(CSSPropertyAscentOverride);
-    RefPtr descentOverride = style->getPropertyCSSValue(CSSPropertyDescentOverride);
-    RefPtr lineGapOverride = style->getPropertyCSSValue(CSSPropertyLineGapOverride);
-    RefPtr sizeAdjust = style->getPropertyCSSValue(CSSPropertySizeAdjust);
+    RefPtr featureSettings = style->getPropertyCSSValue(CSSPropertyID::FontFeatureSettings);
+    RefPtr display = style->getPropertyCSSValue(CSSPropertyID::FontDisplay);
+    RefPtr ascentOverride = style->getPropertyCSSValue(CSSPropertyID::AscentOverride);
+    RefPtr descentOverride = style->getPropertyCSSValue(CSSPropertyID::DescentOverride);
+    RefPtr lineGapOverride = style->getPropertyCSSValue(CSSPropertyID::LineGapOverride);
+    RefPtr sizeAdjust = style->getPropertyCSSValue(CSSPropertyID::SizeAdjust);
     if (!fontFamily || !srcList || (unicodeRange && !rangeList))
         return;
 
@@ -255,8 +249,8 @@ void CSSFontSelector::addFontPaletteValuesRule(const StyleRuleFontPaletteValues&
     if (fontFamilies.isEmpty())
         return;
 
-    for (auto& fontFamily : fontFamilies)
-        m_paletteMap.set(std::make_pair(fontFamily, name), fontPaletteValuesRule.fontPaletteValues());
+    for (auto& fontFamily : borrow(fontFamilies))
+        m_paletteMap.set(std::make_pair(fontFamily, name), fontPaletteValuesRule.customPalette());
 
     ++m_version;
 }
@@ -268,10 +262,10 @@ void CSSFontSelector::addFontFeatureValuesRule(const StyleRuleFontFeatureValues&
     for (const auto& fontFamily : fontFeatureValuesRule.fontFamilies()) {
         // https://www.w3.org/TR/css-fonts-3/#font-family-casing
         auto lowercased = fontFamily.string().convertToLowercaseWithoutLocale();
-        if (RefPtr exist = m_featureValues.get(lowercased))
-            exist->updateOrInsert(fontFeatureValues.get());
-        else
-            m_featureValues.set(lowercased, fontFeatureValues);
+        Ref familyFeatureValues = m_featureValues.ensure(lowercased, [] {
+            return FontFeatureValues::create();
+        }).iterator->value;
+        familyFeatureValues->updateOrInsert(fontFeatureValues.get());
     }
 
     ++m_version;
@@ -299,7 +293,7 @@ void CSSFontSelector::dispatchInvalidationCallbacks()
 
 void CSSFontSelector::opportunisticallyStartFontDataURLLoading(const FontCascadeDescription& description, const AtomString& familyName)
 {
-    RefPtr segmentedFontFace = m_cssFontFaceSet->fontFace(description.fontSelectionRequest(), familyName);
+    RefPtr segmentedFontFace = m_cssFontFaceSet->fontFace(description.fontSelectionRequest(), description.variantCaps(), familyName);
     if (!segmentedFontFace)
         return;
 
@@ -340,9 +334,9 @@ void CSSFontSelector::fontCacheInvalidated()
     dispatchInvalidationCallbacks();
 }
 
-std::optional<AtomString> CSSFontSelector::resolveGenericFamily(const FontDescription& fontDescription, const AtomString& familyName)
+std::optional<AtomString> CSSFontSelector::resolveGenericFamily(const FontCascadeDescription& fontDescription, const AtomString& familyName)
 {
-    auto platformResult = FontDescription::platformResolveGenericFamily(fontDescription.script(), fontDescription.computedLocale(), familyName);
+    auto platformResult = FontDescription::platformResolveGenericFamily(fontDescription.script(), fontDescription.usedLocale(), familyName);
     if (!platformResult.isNull())
         return platformResult;
 
@@ -352,7 +346,7 @@ std::optional<AtomString> CSSFontSelector::resolveGenericFamily(const FontDescri
     const auto& settings = protect(scriptExecutionContext())->settingsValues();
 
     UScriptCode script = fontDescription.script();
-    auto familyNameIndex = m_fontFamilyNames.find(familyName);
+    auto familyNameIndex = familyNames->find(familyName.impl());
     if (familyNameIndex != notFound) {
         if (auto familyString = settings.fontGenericFamilies.fontFamily(static_cast<FamilyNamesIndex>(familyNameIndex), script))
             return AtomString(*familyString);
@@ -361,30 +355,32 @@ std::optional<AtomString> CSSFontSelector::resolveGenericFamily(const FontDescri
     return std::nullopt;
 }
 
-const FontPaletteValues& CSSFontSelector::lookupFontPaletteValues(const AtomString& familyName, const FontDescription& fontDescription) const
+FontPaletteValues CSSFontSelector::lookupFontPaletteValues(const AtomString& familyName, const FontDescription& fontDescription) const
 {
-    static NeverDestroyed<FontPaletteValues> emptyFontPaletteValues;
-    if (fontDescription.fontPalette().type != FontPalette::Type::Custom)
-        return emptyFontPaletteValues.get();
-
-    const AtomString paletteName = fontDescription.fontPalette().identifier;
-
-    auto iterator = m_paletteMap.find(std::make_pair(familyName, paletteName));
-    if (iterator == m_paletteMap.end())
-        return emptyFontPaletteValues.get();
-
-    return iterator->value;
+    Vector<FontPaletteValues::CustomPalette> customPalettes;
+    for (auto& paletteName : fontDescription.fontPalette().referencedIdentifiers()) {
+        auto iterator = m_paletteMap.find(std::make_pair(familyName, paletteName));
+        if (iterator == m_paletteMap.end())
+            continue;
+        auto& customPalette = iterator->value;
+        if (customPalette.basePalette || !customPalette.overrideColors.isEmpty())
+            customPalettes.append(customPalette);
+    }
+    return FontPaletteValues { WTF::move(customPalettes) };
 }
 
-RefPtr<FontFeatureValues> CSSFontSelector::lookupFontFeatureValues(const AtomString& familyName) const
+FontFeatureSettings CSSFontSelector::lookupAlternatesFeatures(const AtomString& familyName, const FontVariantAlternates& alternates) const
 {
+    if (alternates.isNormal())
+        return { };
+
     // https://www.w3.org/TR/css-fonts-3/#font-family-casing
     auto lowercased = familyName.string().convertToLowercaseWithoutLocale();
     auto iterator = m_featureValues.find(lowercased);
     if (iterator == m_featureValues.end())
-        return nullptr;
+        return { };
 
-    return iterator->value.ptr();
+    return protect(iterator->value)->featuresForAlternates(alternates);
 }
 
 // Fonts with appropriate Unicode coverage and OpenType features are required for good math
@@ -437,66 +433,73 @@ static const MathFontList& mathFontList()
     return list;
 }
 
-FontRanges CSSFontSelector::fontRangesForFamily(const FontDescription& fontDescription, const FontFamily& fontFamily)
+UniqueRef<FontRanges> CSSFontSelector::fontRangesForFamily(const FontCascadeDescription& description, const FontDescription& fontDescription, const FontFamily& fontFamily)
 {
     // If this ASSERT() fires, it usually means you forgot a document.updateStyleIfNeeded() somewhere.
-    ASSERT(!m_buildIsUnderway || m_computingRootStyleFontCount);
+    ASSERT(!m_buildIsUnderway);
 
     const auto& familyName = fontFamily.name;
 
     // FIXME: The spec (and Firefox) says user specified generic families (sans-serif etc.) should be resolved before the @font-face lookup too.
-    bool resolveGenericFamilyFirst = familyName == m_fontFamilyNames.at(FamilyNamesIndex::StandardFamily);
+    bool resolveGenericFamilyFirst = familyName == standardFamily.get();
 
     AtomString familyForLookup = familyName;
     auto isGenericFontFamily = IsGenericFontFamily::No;
-    const FontDescription* fontDescriptionForLookup = &fontDescription;
     auto resolveAndAssignGenericFamily = [&] {
         if (!fontFamily.isGeneric())
             return;
-        if (auto genericFamilyOptional = resolveGenericFamily(fontDescription, familyName)) {
+        if (auto genericFamilyOptional = resolveGenericFamily(description, familyName)) {
             familyForLookup = *genericFamilyOptional;
             isGenericFontFamily = IsGenericFontFamily::Yes;
         }
     };
 
-    const auto& fontPaletteValues = lookupFontPaletteValues(familyName, fontDescription);
-    auto fontFeatureValues = lookupFontFeatureValues(familyName);
+    auto fontPaletteValues = lookupFontPaletteValues(familyName, fontDescription);
+    auto alternatesFeatures = lookupAlternatesFeatures(familyName, description.variantAlternates());
 
     // Handle the generic math font family a bit differently.
-    if (fontFamily.isGeneric() && familyName == m_fontFamilyNames.at(FamilyNamesIndex::MathFamily)) {
+    if (fontFamily.isGeneric() && familyName == mathFamily.get()) {
         // First check if the user has defined a preference.
         const auto& settings = protect(scriptExecutionContext())->settingsValues();
-        const String& preferredMathFamily = settings.fontGenericFamilies.mathFontFamily(fontDescription.script());
+        const String& preferredMathFamily = settings.fontGenericFamilies.mathFontFamily(description.script());
         if (!preferredMathFamily.isEmpty() && familyName != preferredMathFamily) {
-            auto ranges = fontRangesForFamily(fontDescription, FontFamily { AtomString(preferredMathFamily), FontFamilyKind::Specified });
-            if (!ranges.isNull())
-                return { WTF::move(ranges), IsGenericFontFamily::Yes };
+            UniqueRef ranges = fontRangesForFamily(description, fontDescription, FontFamily { AtomString(preferredMathFamily), FontFamilyKind::Specified });
+            if (!ranges->isNull()) {
+                ranges->setIsGenericFontFamily(IsGenericFontFamily::Yes);
+                return ranges;
+            }
         }
 
         // Otherwise, iterate through the font list to find a valid fallback.
         for (auto& family : mathFontList()) {
-            auto ranges = fontRangesForFamily(fontDescription, FontFamily { family, FontFamilyKind::Specified });
-            if (!ranges.isNull())
-                return { WTF::move(ranges), IsGenericFontFamily::Yes };
+            UniqueRef ranges = fontRangesForFamily(description, fontDescription, FontFamily { family, FontFamilyKind::Specified });
+            if (!ranges->isNull()) {
+                ranges->setIsGenericFontFamily(IsGenericFontFamily::Yes);
+                return ranges;
+            }
         }
     }
 
     if (resolveGenericFamilyFirst)
         resolveAndAssignGenericFamily();
     RefPtr document = dynamicDowncast<Document>(m_context.get());
-    if (RefPtr face = m_cssFontFaceSet->fontFace(fontDescriptionForLookup->fontSelectionRequest(), familyForLookup)) {
+    if (RefPtr face = m_cssFontFaceSet->fontFace(fontDescription.fontSelectionRequest(), description.variantCaps(), familyForLookup)) {
         if (document && document->settings().webAPIStatisticsEnabled())
             ResourceLoadObserver::singleton().logFontLoad(*document, familyForLookup.string(), true);
-        return { face->fontRanges(*fontDescriptionForLookup, fontPaletteValues, fontFeatureValues), isGenericFontFamily };
+        UniqueRef ranges = face->fontRanges(fontDescription, fontPaletteValues, alternatesFeatures);
+        ranges->setIsGenericFontFamily(isGenericFontFamily);
+        return ranges;
     }
 
     if (!resolveGenericFamilyFirst)
         resolveAndAssignGenericFamily();
 
-    auto font = protect(FontCache::forCurrentThread())->fontForFamily(*fontDescriptionForLookup, familyForLookup, { { }, { }, fontPaletteValues, fontFeatureValues, 1.0 });
+    auto font = protect(FontCache::forCurrentThread())->fontForFamily(fontDescription, familyForLookup, { WTF::move(alternatesFeatures), fontPaletteValues });
     if (document && document->settings().webAPIStatisticsEnabled())
         ResourceLoadObserver::singleton().logFontLoad(*document, familyForLookup.string(), !!font);
-    return { FontRanges { WTF::move(font) }, isGenericFontFamily };
+    UniqueRef ranges = makeUniqueRef<FontRanges>(WTF::move(font));
+    ranges->setIsGenericFontFamily(isGenericFontFamily);
+    return ranges;
 }
 
 void CSSFontSelector::clearFonts()

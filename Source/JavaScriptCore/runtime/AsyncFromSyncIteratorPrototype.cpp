@@ -30,6 +30,7 @@
 #include "IteratorOperations.h"
 #include "JSArrayInlines.h"
 #include "JSArrayIterator.h"
+#include "JSArrayIteratorInlines.h"
 #include "JSAsyncFromSyncIterator.h"
 #include "JSCInlines.h"
 #include "JSInternalFieldObjectImplInlines.h"
@@ -56,9 +57,9 @@ void AsyncFromSyncIteratorPrototype::finishCreation(VM& vm, JSGlobalObject* glob
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
-    putDirectWithoutTransition(vm, vm.propertyNames->next, globalObject->asyncFromSyncIteratorPrototypeNextFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->returnKeyword, asyncFromSyncIteratorPrototypeFuncReturn, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->throwKeyword, asyncFromSyncIteratorPrototypeFuncThrow, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    putDirectWithoutTransition(vm, Identifiers::nextAtom(), globalObject->asyncFromSyncIteratorPrototypeNextFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::returnAtom(), asyncFromSyncIteratorPrototypeFuncReturn, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::throwAtom(), asyncFromSyncIteratorPrototypeFuncThrow, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
 }
 
 AsyncFromSyncIteratorPrototype* AsyncFromSyncIteratorPrototype::create(VM& vm, JSGlobalObject* globalObject, Structure* structure)
@@ -86,11 +87,10 @@ static bool callSyncIteratorMethodAndExtract(JSGlobalObject* globalObject, JSVal
         return { };
     }
 
-    MarkedArgumentBuffer args;
-    if (!argument.isEmpty())
-        args.append(argument);
-    ASSERT(!args.hasOverflowed());
-    JSValue result = call(globalObject, method, callData, syncIterator, args);
+    auto args = WTF::toArray<EncodedJSValue>({
+        JSValue::encode(argument),
+    });
+    JSValue result = call(globalObject, method, callData, syncIterator, ArgList { args.data(), argument.isEmpty() ? 0u : 1u });
     RETURN_IF_EXCEPTION(scope, { });
 
     if (!result.isObject()) [[unlikely]] {
@@ -98,11 +98,11 @@ static bool callSyncIteratorMethodAndExtract(JSGlobalObject* globalObject, JSVal
         return { };
     }
 
-    bool done = result.get(globalObject, vm.propertyNames->done).toBoolean(globalObject);
+    bool done = iteratorComplete(globalObject, result);
     RETURN_IF_EXCEPTION(scope, { });
 
     scope.release();
-    value = result.get(globalObject, vm.propertyNames->value);
+    value = iteratorValue(globalObject, result);
     return done;
 }
 
@@ -114,27 +114,9 @@ static bool driveFastSyncIterator(JSGlobalObject* globalObject, VM& vm, JSObject
     case IterationMode::FastArrayValues:
     case IterationMode::FastArrayKeys:
     case IterationMode::FastArrayEntries: {
-        auto* arrayIterator = uncheckedDowncast<JSArrayIterator>(syncIterator);
-        auto* array = downcast<JSArray>(arrayIterator->iteratedObject());
-        auto& indexSlot = arrayIterator->internalField(JSArrayIterator::Field::Index);
-        int64_t index = indexSlot.get().asAnyInt();
-        if (index == JSArrayIterator::doneIndex || index >= array->length()) {
-            indexSlot.setWithoutWriteBarrier(jsNumber(JSArrayIterator::doneIndex));
-            return true;
-        }
-        indexSlot.setWithoutWriteBarrier(jsNumber(index + 1));
-        if (mode == IterationMode::FastArrayKeys) {
-            value = jsNumber(static_cast<unsigned>(index));
-            return false;
-        }
-        JSValue element = array->getIndex(globalObject, static_cast<unsigned>(index));
+        bool hasNext = uncheckedDowncast<JSArrayIterator>(syncIterator)->next(globalObject, value);
         RETURN_IF_EXCEPTION(scope, false);
-        if (mode == IterationMode::FastArrayEntries) {
-            value = constructArrayPair(globalObject, jsNumber(static_cast<unsigned>(index)), element);
-            RETURN_IF_EXCEPTION(scope, false);
-        } else
-            value = element;
-        return false;
+        return !hasNext;
     }
 
     case IterationMode::FastMapKeys:
@@ -180,6 +162,7 @@ JSValue asyncFromSyncIteratorNext(JSGlobalObject* globalObject, JSAsyncFromSyncI
     if (scope.exception()) [[unlikely]]
         RELEASE_AND_RETURN(scope, promise->rejectWithCaughtException(vm, scope));
 
+    scope.release();
     awaitAndContinue(globalObject, vm, iterator, promise, /* closeSyncIteratorOnRejection */ true, value, done);
     return promise;
 }
@@ -202,7 +185,7 @@ JSC_DEFINE_HOST_FUNCTION(asyncFromSyncIteratorPrototypeFuncReturn, (JSGlobalObje
     auto* iterator = downcast<JSAsyncFromSyncIterator>(callFrame->thisValue());
     JSObject* syncIterator = iterator->syncIterator();
 
-    JSValue returnMethod = syncIterator->get(globalObject, vm.propertyNames->returnKeyword);
+    JSValue returnMethod = syncIterator->get(globalObject, Identifiers::returnAtom());
     if (scope.exception()) [[unlikely]]
         RELEASE_AND_RETURN(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
 
@@ -219,6 +202,7 @@ JSC_DEFINE_HOST_FUNCTION(asyncFromSyncIteratorPrototypeFuncReturn, (JSGlobalObje
     if (scope.exception()) [[unlikely]]
         RELEASE_AND_RETURN(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
 
+    scope.release();
     awaitAndContinue(globalObject, vm, iterator, promise, /* closeSyncIteratorOnRejection */ false, value, done);
     return JSValue::encode(promise);
 }
@@ -234,12 +218,12 @@ JSC_DEFINE_HOST_FUNCTION(asyncFromSyncIteratorPrototypeFuncThrow, (JSGlobalObjec
     auto* iterator = downcast<JSAsyncFromSyncIterator>(callFrame->thisValue());
     JSObject* syncIterator = iterator->syncIterator();
 
-    JSValue throwMethod = syncIterator->get(globalObject, vm.propertyNames->throwKeyword);
+    JSValue throwMethod = syncIterator->get(globalObject, Identifiers::throwAtom());
     if (scope.exception()) [[unlikely]]
         RELEASE_AND_RETURN(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
 
     if (throwMethod.isUndefinedOrNull()) {
-        JSValue returnMethod = syncIterator->get(globalObject, vm.propertyNames->returnKeyword);
+        JSValue returnMethod = syncIterator->get(globalObject, Identifiers::returnAtom());
         if (scope.exception()) [[unlikely]]
             RELEASE_AND_RETURN(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
         if (!returnMethod.isUndefinedOrNull()) {
@@ -269,11 +253,12 @@ JSC_DEFINE_HOST_FUNCTION(asyncFromSyncIteratorPrototypeFuncThrow, (JSGlobalObjec
     if (scope.exception()) [[unlikely]]
         RELEASE_AND_RETURN(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
 
+    scope.release();
     awaitAndContinue(globalObject, vm, iterator, promise, /* closeSyncIteratorOnRejection */ true, value, done);
     return JSValue::encode(promise);
 }
 
-void driveAsyncFromSyncIteratorWithDriver(JSGlobalObject* globalObject, JSAsyncFromSyncIterator* iterator, JSObject* driver)
+void driveAsyncFromSyncIteratorWithDriver(JSGlobalObject* globalObject, JSAsyncFromSyncIterator* iterator, JSObject* driver, JSValue resumeValue)
 {
     VM& vm = globalObject->vm();
 
@@ -282,7 +267,7 @@ void driveAsyncFromSyncIteratorWithDriver(JSGlobalObject* globalObject, JSAsyncF
 
     {
         auto catchScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-        done = driveSyncIterator(globalObject, vm, iterator, JSValue(), value);
+        done = driveSyncIterator(globalObject, vm, iterator, resumeValue, value);
 
         if (catchScope.exception()) [[unlikely]] {
             JSValue error = catchScope.exception()->value();

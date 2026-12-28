@@ -38,7 +38,7 @@
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-namespace JSC { namespace B3 {
+namespace JSC::B3 {
 
 ValueKey ValueKey::intConstant(Type type, int64_t value)
 {
@@ -86,7 +86,6 @@ Value* ValueKey::materialize(Procedure& proc, Origin origin) const
     case FloatToDouble:
     case DoubleToFloat:
     case BitwiseCast:
-    case TruncHigh:
         return proc.add<Value>(kind(), type(), origin, child(proc, 0));
     case Add:
     case Sub:
@@ -118,7 +117,6 @@ Value* ValueKey::materialize(Procedure& proc, Origin origin) const
     case AboveEqual:
     case BelowEqual:
     case EqualOrUnordered:
-    case Stitch:
         return proc.add<Value>(kind(), type(), origin, child(proc, 0), child(proc, 1));
     case Select:
         return proc.add<Value>(kind(), type(), origin, child(proc, 0), child(proc, 1), child(proc, 2));
@@ -283,8 +281,12 @@ Value* ValueKey::materialize(Procedure& proc, Origin origin) const
     case WasmArrayGet:
     case WasmArraySet:
     case WasmArrayNew:
-    case MemoryCopy:
-    case MemoryFill:
+    case MemoryMove:
+    case MemoryFill8:
+    case MemoryFill16:
+    case MemoryFill32:
+    case MemoryFill64:
+    case MemoryFill128:
     case Fence:
     case CCall:
     case Patchpoint:
@@ -309,7 +311,7 @@ Value* ValueKey::materialize(Procedure& proc, Origin origin) const
     return nullptr;
 }
 
-} } // namespace JSC::B3
+} // namespace JSC::B3
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 

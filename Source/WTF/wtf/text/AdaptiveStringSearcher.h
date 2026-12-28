@@ -62,6 +62,10 @@ public:
     // to compensate for the algorithmic overhead compared to simple brute force.
     static constexpr int bmMinPatternLength = 7;
 
+    // The initial search switches to Boyer-Moore-Horspool once more than this many
+    // candidates matching the first and last pattern characters fail in one search.
+    static constexpr unsigned initialSearchFailureThreshold = 16;
+
     static constexpr bool exceedsOneByte(Latin1Character) { return false; }
     static constexpr bool exceedsOneByte(char16_t c) { return c > 0xff; }
 
@@ -82,7 +86,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
         const auto* start = subjectPtr + index;
         const auto searchLength = maxN - index;
         const SubjectChar* charPos = nullptr;
-        ASSERT(maxN - index >= 0);
+        ASSERT_WITH_SECURITY_IMPLICATION(maxN - index >= 0);
         if constexpr (sizeof(SubjectChar) == 2)
             charPos = std::bit_cast<const SubjectChar*>(find16(std::bit_cast<const uint16_t*>(start), searchCharacter, searchLength));
         else
@@ -97,14 +101,36 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 class AdaptiveStringSearcherTables {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(AdaptiveStringSearcherTables);
 public:
-    int* badCharShiftTable() LIFETIME_BOUND { return m_badCharShiftTable.data(); }
-    int* goodSuffixShiftTable() LIFETIME_BOUND { return m_goodSuffixShiftTable.data(); }
-    int* suffixTable() LIFETIME_BOUND { return m_suffixTable.data(); }
+    static constexpr size_t badCharShiftTableSize = AdaptiveStringSearcherBase::ucharAlphabetSize;
+    static constexpr size_t shiftTableSize = AdaptiveStringSearcherBase::bmMaxShift + 1;
+
+    std::span<int, badCharShiftTableSize> badCharShiftTable() LIFETIME_BOUND { return m_badCharShiftTable; }
+    std::span<int, shiftTableSize> goodSuffixShiftTable() LIFETIME_BOUND { return m_goodSuffixShiftTable; }
+    std::span<int, shiftTableSize> suffixTable() LIFETIME_BOUND { return m_suffixTable; }
 
 private:
-    std::array<int, AdaptiveStringSearcherBase::ucharAlphabetSize> m_badCharShiftTable { };
-    std::array<int, AdaptiveStringSearcherBase::bmMaxShift> m_goodSuffixShiftTable { };
-    std::array<int, AdaptiveStringSearcherBase::bmMaxShift + 1> m_suffixTable { };
+    std::array<int, badCharShiftTableSize> m_badCharShiftTable { };
+    std::array<int, shiftTableSize> m_goodSuffixShiftTable { };
+    std::array<int, shiftTableSize> m_suffixTable { };
+};
+
+// Maps pattern indices in [start, patternLength] onto a shift table that only covers the last
+// bmMaxShift + 1 positions of the pattern. Unlike a biased pointer, both ends are bounds-checked
+// against the physical table, and the check is against a compile-time constant extent.
+class BiasedShiftTable {
+public:
+    using Table = std::span<int, AdaptiveStringSearcherTables::shiftTableSize>;
+
+    BiasedShiftTable(Table table, int start)
+        : m_table(table)
+        , m_start(start)
+    { }
+
+    int& operator[](int patternIndex) const { return m_table[static_cast<size_t>(patternIndex - m_start)]; }
+
+private:
+    Table m_table;
+    int m_start;
 };
 
 template <typename PatternChar, typename SubjectChar>
@@ -168,23 +194,22 @@ private:
 
     void populateBoyerMooreTable();
 
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-    static inline int charOccurrence(int* badCharOccurrence, SubjectChar charCode)
+    // The index is always reduced into [0, ucharAlphabetSize) so that the bounds check against the
+    // table's constant extent folds away.
+    static inline int charOccurrence(std::span<const int, AdaptiveStringSearcherTables::badCharShiftTableSize> badCharOccurrence, SubjectChar charCode)
     {
         if constexpr (sizeof(SubjectChar) == 1)
-            return badCharOccurrence[static_cast<int>(charCode)];
+            return badCharOccurrence[static_cast<uint8_t>(charCode)];
 
         if constexpr (sizeof(PatternChar) == 1) {
             if (exceedsOneByte(charCode))
                 return -1;
-            return badCharOccurrence[static_cast<unsigned>(charCode)];
+            return badCharOccurrence[static_cast<uint8_t>(charCode)];
         }
         // Both pattern and subject are UC16. Reduce character to equivalence
         // class.
-        int equivClass = charCode % ucharAlphabetSize;
-        return badCharOccurrence[equivClass];
+        return badCharOccurrence[static_cast<uint16_t>(charCode) % ucharAlphabetSize];
     }
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
     // The following tables are shared by all searches.
     // TODO(lrn): Introduce a way for a pattern to keep its tables
@@ -193,26 +218,14 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
     // Store for the BoyerMoore(Horspool) bad char shift table.
     // Return a table covering the last bmMaxShift+1 positions of
     // pattern.
-    int* badCharTable() LIFETIME_BOUND { return m_tables.badCharShiftTable(); }
+    std::span<int, AdaptiveStringSearcherTables::badCharShiftTableSize> badCharTable() LIFETIME_BOUND { return m_tables.badCharShiftTable(); }
 
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-    // Store for the BoyerMoore good suffix shift table.
-    int* goodSuffixShiftTable()
-    {
-        // Return biased pointer that maps the range  [m_start..m_pattern.size()
-        // to the kGoodSuffixShiftTable array.
-        return m_tables.goodSuffixShiftTable() - m_start;
-    }
+    // Store for the BoyerMoore good suffix shift table, indexed by pattern index.
+    BiasedShiftTable goodSuffixShiftTable() { return { m_tables.goodSuffixShiftTable(), m_start }; }
 
     // Table used temporarily while building the BoyerMoore good suffix
     // shift table.
-    int* suffixTable()
-    {
-        // Return biased pointer that maps the range  [m_start..m_pattern.size()
-        // to the kSuffixTable array.
-        return m_tables.suffixTable() - m_start;
-    }
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+    BiasedShiftTable suffixTable() { return { m_tables.suffixTable(), m_start }; }
 
     AdaptiveStringSearcherTables& m_tables;
     // The pattern to search for.
@@ -249,7 +262,7 @@ template <typename PatternChar, typename SubjectChar>
 int AdaptiveStringSearcher<PatternChar, SubjectChar>::linearSearch(AdaptiveStringSearcher<PatternChar, SubjectChar>& search, std::span<const SubjectChar> subject, int index)
 {
     auto charCompare = [](const PatternChar* pattern, const SubjectChar* subject, int length) ALWAYS_INLINE_LAMBDA {
-        ASSERT(length > 0);
+        ASSERT_WITH_SECURITY_IMPLICATION(length > 0);
         int pos = 0;
         do {
             if (pattern[pos] != subject[pos])
@@ -260,7 +273,7 @@ int AdaptiveStringSearcher<PatternChar, SubjectChar>::linearSearch(AdaptiveStrin
     };
 
     std::span<const PatternChar> pattern = search.m_pattern;
-    ASSERT(pattern.size() > 1);
+    ASSERT_WITH_SECURITY_IMPLICATION(pattern.size() > 1);
     int patternLength = pattern.size();
     int i = index;
     int n = subject.size() - patternLength;
@@ -268,7 +281,7 @@ int AdaptiveStringSearcher<PatternChar, SubjectChar>::linearSearch(AdaptiveStrin
         i = findFirstCharacter(pattern, subject, i);
         if (i == -1)
             return -1;
-        ASSERT(i <= n);
+        ASSERT_WITH_SECURITY_IMPLICATION(i <= n);
         i++;
         // Loop extracted to separate function to allow using return to do
         // a deeper break.
@@ -292,7 +305,7 @@ int AdaptiveStringSearcher<PatternChar, SubjectChar>::initialSearch(AdaptiveStri
     const auto* subjectPtr = subject.data();
     int patternLength = pattern.size();
     int subjectLength = subject.size();
-    ASSERT(patternLength >= 2);
+    ASSERT_WITH_SECURITY_IMPLICATION(patternLength >= 2);
     int maxIndex = subjectLength - patternLength;
     if (startIndex > maxIndex)
         return -1;
@@ -309,9 +322,23 @@ int AdaptiveStringSearcher<PatternChar, SubjectChar>::initialSearch(AdaptiveStri
 
     int i = startIndex;
     int simdLimit = maxIndex - stride + 1;
+    int unrolledLimit = maxIndex - 4 * stride + 1;
     unsigned failureCount = 0;
-    constexpr unsigned failureThreshold = 16;
     while (i <= simdLimit) {
+        // Candidates are rare, so skip four blocks at a time with a single reduction, and leave
+        // locating the candidate to the one-block step below.
+        while (i <= unrolledLimit) {
+            auto candidates0 = SIMD::bitAnd2(SIMD::equal(SIMD::load(std::bit_cast<const UnsignedChar*>(subjectPtr + i)), firstVec), SIMD::equal(SIMD::load(std::bit_cast<const UnsignedChar*>(subjectPtr + i + patternLength - 1)), lastVec));
+            auto candidates1 = SIMD::bitAnd2(SIMD::equal(SIMD::load(std::bit_cast<const UnsignedChar*>(subjectPtr + i + stride)), firstVec), SIMD::equal(SIMD::load(std::bit_cast<const UnsignedChar*>(subjectPtr + i + stride + patternLength - 1)), lastVec));
+            auto candidates2 = SIMD::bitAnd2(SIMD::equal(SIMD::load(std::bit_cast<const UnsignedChar*>(subjectPtr + i + 2 * stride)), firstVec), SIMD::equal(SIMD::load(std::bit_cast<const UnsignedChar*>(subjectPtr + i + 2 * stride + patternLength - 1)), lastVec));
+            auto candidates3 = SIMD::bitAnd2(SIMD::equal(SIMD::load(std::bit_cast<const UnsignedChar*>(subjectPtr + i + 3 * stride)), firstVec), SIMD::equal(SIMD::load(std::bit_cast<const UnsignedChar*>(subjectPtr + i + 3 * stride + patternLength - 1)), lastVec));
+            if (SIMD::isNonZero(SIMD::bitOr(candidates0, candidates1, candidates2, candidates3)))
+                break;
+            i += 4 * stride;
+        }
+        if (i > simdLimit)
+            break;
+
         auto firstBlock = SIMD::load(std::bit_cast<const UnsignedChar*>(subjectPtr + i));
         auto lastBlock = SIMD::load(std::bit_cast<const UnsignedChar*>(subjectPtr + i + patternLength - 1));
         auto mask1 = SIMD::equal(firstBlock, firstVec);
@@ -339,7 +366,7 @@ int AdaptiveStringSearcher<PatternChar, SubjectChar>::initialSearch(AdaptiveStri
 
         i = pos + 1;
 
-        if (++failureCount > failureThreshold) {
+        if (++failureCount > initialSearchFailureThreshold) {
             search.populateBoyerMooreHorspoolTable();
             search.m_strategy = &boyerMooreHorspoolSearch;
             return boyerMooreHorspoolSearch(search, subject, i);
@@ -379,8 +406,8 @@ int AdaptiveStringSearcher<PatternChar, SubjectChar>::boyerMooreSearch(AdaptiveS
     // Only preprocess at most bmMaxShift last characters of pattern.
     int start = search.m_start;
 
-    int* badCharOccurrence = search.badCharTable();
-    int* goodSuffixShift = search.goodSuffixShiftTable();
+    auto badCharOccurrence = search.badCharTable();
+    auto goodSuffixShift = search.goodSuffixShiftTable();
 
     PatternChar lastChar = patternPtr[patternLength - 1];
     int index = startIndex;
@@ -427,8 +454,8 @@ void AdaptiveStringSearcher<PatternChar, SubjectChar>::populateBoyerMooreTable()
 
     // Biased tables so that we can use pattern indices as table indices,
     // even if we only cover the part of the pattern from offset start.
-    int* shiftTable = goodSuffixShiftTable();
-    int* suffixTable = this->suffixTable();
+    auto shiftTable = goodSuffixShiftTable();
+    auto suffixTable = this->suffixTable();
 
     // Initialize table.
     for (int i = start; i < patternLength; i++)
@@ -487,7 +514,7 @@ int AdaptiveStringSearcher<PatternChar, SubjectChar>::boyerMooreHorspoolSearch(A
     const auto* patternPtr = pattern.data();
     int subjectLength = subject.size();
     int patternLength = pattern.size();
-    int* charOccurrences = search.badCharTable();
+    auto charOccurrences = search.badCharTable();
     int badness = -patternLength;
 
     // How bad we are doing without a good-suffix table.
@@ -532,24 +559,20 @@ void AdaptiveStringSearcher<PatternChar, SubjectChar>::populateBoyerMooreHorspoo
 {
     int patternLength = m_pattern.size();
 
-    int* badCharOccurrence = badCharTable();
+    auto badCharOccurrence = badCharTable();
+    static_assert(alphabetSize() == AdaptiveStringSearcherTables::badCharShiftTableSize);
 
     // Only preprocess at most bmMaxShift last characters of pattern.
     int start = m_start;
     // Run forwards to populate badCharTable, so that *last* instance
     // of character equivalence class is the one registered.
     // Notice: Doesn't include the last character.
-    int tableSize = alphabetSize();
-    if (!start) // All patterns less than bmMaxShift in length.
-        memset(badCharOccurrence, -1, tableSize * sizeof(*badCharOccurrence));
-    else {
-        for (int i = 0; i < tableSize; i++)
-            badCharOccurrence[i] = start - 1;
-    }
+    std::ranges::fill(badCharOccurrence, start - 1); // -1 for all patterns shorter than bmMaxShift.
+
     const auto* patternPtr = m_pattern.data();
     for (int i = start; i < patternLength - 1; i++) {
         PatternChar c = patternPtr[i];
-        int bucket = (sizeof(PatternChar) == 1) ? c : c % alphabetSize();
+        int bucket = (sizeof(PatternChar) == 1) ? static_cast<int>(c) : c % alphabetSize();
         badCharOccurrence[bucket] = i;
     }
 }

@@ -59,6 +59,8 @@ WorkletGlobalScope::WorkletGlobalScope(WorkerOrWorkletThread& thread, Ref<JSC::V
     , m_jsRuntimeFlags(parameters.jsRuntimeFlags)
     , m_settingsValues(parameters.settingsValues)
     , m_agentClusterID(parameters.agentClusterID)
+    , m_canBeCrossOriginIsolated(parameters.canBeCrossOriginIsolated)
+    , m_networkLoadPolicy(parameters.networkLoadPolicy)
 {
     ++gNumberOfWorkletGlobalScopes;
 
@@ -74,8 +76,10 @@ WorkletGlobalScope::WorkletGlobalScope(Document& document, Ref<JSC::VM>&& vm, Sc
     , m_url(code.url())
     , m_jsRuntimeFlags(document.settings().javaScriptRuntimeFlags())
     , m_code(WTF::move(code))
-    , m_settingsValues(document.settingsValues().isolatedCopy())
+    , m_settingsValues(document.settingsValues())
     , m_agentClusterID(document.agentClusterID())
+    , m_canBeCrossOriginIsolated(document.crossOriginIsolated() ? CanBeCrossOriginIsolated::Yes : CanBeCrossOriginIsolated::No)
+    , m_networkLoadPolicy(document.networkLoadPolicy())
 {
     ++gNumberOfWorkletGlobalScopes;
 
@@ -119,7 +123,7 @@ String WorkletGlobalScope::userAgent(const URL& url) const
 void WorkletGlobalScope::evaluate()
 {
     if (m_code)
-        script()->evaluate(*m_code);
+        protect(script())->evaluate(*m_code);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#parse-a-url
@@ -127,17 +131,17 @@ URL WorkletGlobalScope::parseURL(const String& url) const
 {
     if (url.isNull())
         return URL();
-    return URL(this->url(), url);
+    return URL(this->url(), url.impl());
 }
 
 void WorkletGlobalScope::logExceptionToConsole(const String& errorMessage, const String& sourceURL, int lineNumber, int columnNumber, RefPtr<ScriptCallStack>&& stack)
 {
     if (settingsValues().logsPageMessagesToSystemConsoleEnabled) [[unlikely]] {
         if (stack) {
-            Inspector::ConsoleMessage message { MessageSource::JS, MessageType::Log, MessageLevel::Error, errorMessage, *stack };
+            Inspector::ConsoleMessage message { MessageSource::JS, MessageType::Log, MessageLevel::Error, errorMessage.impl(), *stack };
             FrameConsoleClient::logMessageToSystemConsole(message);
         } else {
-            Inspector::ConsoleMessage message { MessageSource::JS, MessageType::Log, MessageLevel::Error, errorMessage, sourceURL, static_cast<unsigned>(lineNumber), static_cast<unsigned>(columnNumber) };
+            Inspector::ConsoleMessage message { MessageSource::JS, MessageType::Log, MessageLevel::Error, errorMessage.impl(), sourceURL.impl(), static_cast<unsigned>(lineNumber), static_cast<unsigned>(columnNumber) };
             FrameConsoleClient::logMessageToSystemConsole(message);
         }
     }
@@ -173,8 +177,8 @@ void WorkletGlobalScope::addMessage(MessageSource source, MessageLevel level, co
 
 void WorkletGlobalScope::fetchAndInvokeScript(const URL& moduleURL, FetchRequestCredentials credentials, CompletionHandler<void(std::optional<Exception>&&)>&& completionHandler)
 {
-    ASSERT(!isMainThread());
-    script()->loadAndEvaluateModule(moduleURL, credentials, WTF::move(completionHandler));
+    ASSERT(isContextThread());
+    protect(script())->loadAndEvaluateModule(moduleURL, credentials, WTF::move(completionHandler));
 }
 
 MessagePortChannelProvider& WorkletGlobalScope::messagePortChannelProvider()

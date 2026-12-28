@@ -24,7 +24,6 @@
 #include "config.h"
 #include "RenderEmbeddedObject.h"
 
-#include "CSSValueKeywords.h"
 #include "Chrome.h"
 #include "ChromeClient.h"
 #include "Cursor.h"
@@ -32,17 +31,17 @@
 #include "EventNames.h"
 #include "FontCascadeInlines.h"
 #include "FontSelector.h"
+#include "GlyphPainter.h"
 #include "GraphicsContext.h"
-#include "HTMLEmbedElement.h"
-#include "HTMLNames.h"
-#include "HTMLObjectElement.h"
-#include "HTMLParamElement.h"
 #include "HTMLPlugInElement.h"
 #include "HitTestResult.h"
+#include "LegacyRenderSVGRoot.h"
 #include "LocalFrame.h"
 #include "LocalFrameLoaderClient.h"
+#include "LocalFrameView.h"
 #include "LocalizedStrings.h"
 #include "MouseEvent.h"
+#include "NaturalDimensions.h"
 #include "Page.h"
 #include "PaintInfo.h"
 #include "Path.h"
@@ -50,19 +49,18 @@
 #include "RenderBoxInlines.h"
 #include "RenderLayoutState.h"
 #include "RenderObjectInlines.h"
+#include "RenderSVGRoot.h"
 #include "RenderTheme.h"
 #include "RenderView.h"
 #include "RenderWidgetInlines.h"
+#include "SVGSVGElement.h"
 #include "Settings.h"
 #include "SystemFontDatabase.h"
-#include "Text.h"
 #include "TextRun.h"
 #include <wtf/StackStats.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
-
-using namespace HTMLNames;
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderEmbeddedObject);
 
@@ -81,7 +79,7 @@ static constexpr auto replacementTextRoundedRectColor = SRGBA<uint8_t> { 125, 12
 static constexpr auto replacementTextColor = SRGBA<uint8_t> { 240, 240, 240 };
 static constexpr auto unavailablePluginBorderColor = Color::white.colorWithAlphaByte(216);
 
-RenderEmbeddedObject::RenderEmbeddedObject(HTMLFrameOwnerElement& element, Style::ComputedStyle&& style)
+RenderEmbeddedObject::RenderEmbeddedObject(HTMLFrameOwnerElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderWidget(Type::EmbeddedObject, element, WTF::move(style))
 {
     ASSERT(isRenderEmbeddedObject());
@@ -92,7 +90,7 @@ RenderEmbeddedObject::~RenderEmbeddedObject() = default;
 
 void RenderEmbeddedObject::willBeDestroyed()
 {
-    protect(view())->frameView().removeEmbeddedObjectToUpdate(*this);
+    protect(view().frameView())->removeEmbeddedObjectToUpdate(*this);
     RenderWidget::willBeDestroyed();
 }
 
@@ -105,6 +103,33 @@ bool RenderEmbeddedObject::requiresAcceleratedCompositing() const
     if (!pluginViewBase)
         return false;
     return pluginViewBase->layerHostingStrategy() != PluginLayerHostingStrategy::None;
+}
+
+static RefPtr<SVGSVGElement> embeddedSVGElement(const RenderWidget& renderer)
+{
+    auto* frameView = dynamicDowncast<LocalFrameView>(renderer.widget());
+    if (!frameView)
+        return nullptr;
+    auto* svgRoot = frameView->embeddedSVGRoot();
+    if (!svgRoot)
+        return nullptr;
+    if (auto* modernRoot = dynamicDowncast<RenderSVGRoot>(svgRoot))
+        return &modernRoot->svgSVGElement();
+    if (auto* legacyRoot = dynamicDowncast<LegacyRenderSVGRoot>(svgRoot))
+        return &legacyRoot->svgSVGElement();
+    return nullptr;
+}
+
+NaturalDimensions RenderEmbeddedObject::zoomedNaturalDimensions() const
+{
+    if (RefPtr element = embeddedSVGElement(*this))
+        return element->naturalDimensionsInCurrentView().zoomed(style().usedZoom());
+    return RenderWidget::zoomedNaturalDimensions();
+}
+
+bool RenderEmbeddedObject::hasNaturalAspectRatio() const
+{
+    return embeddedSVGElement(*this) && !preferredAspectRatioAsSize().isEmpty();
 }
 
 ScrollableArea* RenderEmbeddedObject::scrollableArea() const
@@ -196,24 +221,6 @@ void RenderEmbeddedObject::setUnavailablePluginIndicatorIsPressed(bool pressed)
     repaint();
 }
 
-void RenderEmbeddedObject::paint(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
-{
-    // The relevant repainted object heuristic is not tuned for plugin documents.
-    bool countsTowardsRelevantObjects = !document().isPluginDocument() && paintInfo.phase == PaintPhase::Foreground;
-
-    if (isPluginUnavailable()) {
-        if (countsTowardsRelevantObjects)
-            protect(page())->addRelevantUnpaintedObject(*this, visualOverflowRect());
-        RenderReplaced::paint(paintInfo, paintOffset);
-        return;
-    }
-
-    if (countsTowardsRelevantObjects)
-        protect(page())->addRelevantRepaintedObject(*this, visualOverflowRect());
-
-    RenderWidget::paint(paintInfo, paintOffset);
-}
-
 static void drawReplacementArrow(GraphicsContext& context, const FloatRect& insideRect)
 {
     GraphicsContextStateSaver stateSaver(context);
@@ -237,7 +244,7 @@ static void drawReplacementArrow(GraphicsContext& context, const FloatRect& insi
     context.strokePath(path);
 }
 
-void RenderEmbeddedObject::paintReplaced(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
+void RenderEmbeddedObject::paintReplaced(PaintInfo& paintInfo, const LayoutPoint& paintOffset) const
 {
     ASSERT(!isSkippedContentRoot(*this));
 
@@ -277,11 +284,11 @@ void RenderEmbeddedObject::paintReplaced(PaintInfo& paintInfo, const LayoutPoint
     context.setStrokeThickness(2);
     context.strokePath(strokePath);
 
-    const FontMetrics& fontMetrics = font.metricsOfPrimaryFont();
+    CheckedRef fontMetrics = font.metricsOfPrimaryFont();
     float labelX = roundf(replacementTextRect.location().x() + replacementTextRoundedRectLeftTextMargin);
-    float labelY = roundf(replacementTextRect.location().y() + (replacementTextRect.size().height() - fontMetrics.intHeight()) / 2 + fontMetrics.intAscent() + replacementTextRoundedRectTopTextMargin);
+    float labelY = roundf(replacementTextRect.location().y() + (replacementTextRect.size().height() - fontMetrics->intHeight()) / 2 + fontMetrics->intAscent() + replacementTextRoundedRectTopTextMargin);
     context.setFillColor(replacementTextColor);
-    context.drawBidiText(font, run, FloatPoint(labelX, labelY));
+    GlyphPainter::drawBidiText(context, font, run, FloatPoint(labelX, labelY));
 
     if (shouldUnavailablePluginMessageBeButton(protect(page()), m_pluginUnavailabilityReason)) {
         arrowRect.inflate(-replacementArrowCirclePadding);
@@ -319,11 +326,13 @@ void RenderEmbeddedObject::getReplacementTextGeometry(const LayoutPoint& accumul
     FontCascadeDescription fontDescription;
     fontDescription.setOneFamily(SystemFontDatabase::singleton().systemFontShorthandFamily(SystemFontDatabase::FontShorthand::WebkitSmallControl));
     fontDescription.setWeight(boldWeightValue());
-    fontDescription.setComputedSize(12);
-    font = FontCascade(WTF::move(fontDescription));
+    fontDescription.setUsedSize(12);
+    FontCascade newFont(WTF::move(fontDescription));
+    font = WTF::move(newFont);
     font.update(nullptr);
 
-    run = TextRun(m_unavailablePluginReplacementText);
+    TextRun newRun(m_unavailablePluginReplacementText);
+    run = WTF::move(newRun);
     textWidth = font.width(run);
 
     replacementTextRect.setSize(FloatSize(textWidth + replacementTextRoundedRectLeftTextMargin + (includesArrow ? replacementTextRoundedRectRightTextMarginWithArrow : replacementTextRoundedRectRightTextMargin), replacementTextRoundedRectHeight));
@@ -357,40 +366,12 @@ void RenderEmbeddedObject::layout()
     updateLayerTransform();
 
     if (!widget())
-        protect(view())->frameView().addEmbeddedObjectToUpdate(*this);
+        protect(view().frameView())->addEmbeddedObjectToUpdate(*this);
 
     clearNeedsLayout();
 
     if (m_hasShadowContent)
         layoutShadowContent(oldSize);
-}
-
-bool RenderEmbeddedObject::nodeAtPoint(const HitTestRequest& request, HitTestResult& result, const HitTestLocation& locationInContainer, const LayoutPoint& accumulatedOffset, HitTestAction hitTestAction)
-{
-    if (!RenderWidget::nodeAtPoint(request, result, locationInContainer, accumulatedOffset, hitTestAction))
-        return false;
-
-    if (!is<PluginViewBase>(widget()))
-        return true;
-
-    Ref view = downcast<PluginViewBase>(*widget());
-    IntPoint roundedPoint = locationInContainer.roundedPoint();
-
-    if (RefPtr horizontalScrollbar = view->horizontalScrollbar()) {
-        if (horizontalScrollbar->shouldParticipateInHitTesting() && horizontalScrollbar->frameRect().contains(roundedPoint)) {
-            result.setScrollbar(WTF::move(horizontalScrollbar));
-            return true;
-        }
-    }
-
-    if (RefPtr verticalScrollbar = view->verticalScrollbar()) {
-        if (verticalScrollbar->shouldParticipateInHitTesting() && verticalScrollbar->frameRect().contains(roundedPoint)) {
-            result.setScrollbar(WTF::move(verticalScrollbar));
-            return true;
-        }
-    }
-
-    return true;
 }
 
 bool RenderEmbeddedObject::scroll(ScrollDirection direction, ScrollGranularity granularity, unsigned, Element**, RenderBox*, const IntPoint&)
@@ -428,7 +409,7 @@ void RenderEmbeddedObject::handleUnavailablePluginIndicatorEvent(Event* event)
     if (mouseEvent->type() == eventNames().mousedownEvent && mouseEvent->button() == MouseButton::Left) {
         m_mouseDownWasInUnavailablePluginIndicator = isInUnavailablePluginIndicator(*mouseEvent);
         if (m_mouseDownWasInUnavailablePluginIndicator) {
-            frame().eventHandler().setCapturingMouseEventsElement(element.copyRef());
+            protect(frame().eventHandler())->setCapturingMouseEventsElement(element.copyRef());
             element->setIsCapturingMouseEvents(true);
             setUnavailablePluginIndicatorIsPressed(true);
         }
@@ -436,7 +417,7 @@ void RenderEmbeddedObject::handleUnavailablePluginIndicatorEvent(Event* event)
     }
     if (mouseEvent->type() == eventNames().mouseupEvent && mouseEvent->button() == MouseButton::Left) {
         if (m_unavailablePluginIndicatorIsPressed) {
-            frame().eventHandler().setCapturingMouseEventsElement(nullptr);
+            protect(frame().eventHandler())->setCapturingMouseEventsElement(nullptr);
             element->setIsCapturingMouseEvents(false);
             setUnavailablePluginIndicatorIsPressed(false);
         }
@@ -456,11 +437,11 @@ CursorDirective RenderEmbeddedObject::getCursor(const LayoutPoint& point, Cursor
 {
     if (isPluginUnavailable() && shouldUnavailablePluginMessageBeButton(protect(page()), m_pluginUnavailabilityReason) && isInUnavailablePluginIndicator(point)) {
         cursor = handCursor();
-        return CursorDirective::SetCursor;
+        return CursorDirective::Set;
     }
     if (widget() && protect(widget())->isPluginViewBase()) {
         // A plug-in is responsible for setting the cursor when the pointer is over it.
-        return CursorDirective::DoNotSetCursor;
+        return CursorDirective::DoNotSet;
     }
     return RenderWidget::getCursor(point, cursor);
 }

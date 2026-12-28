@@ -122,17 +122,11 @@ WEBCORE_EXPORT Record fromCrossThreadRecord(CrossThreadRecord&&);
 struct CacheInfo {
     DOMCacheIdentifier identifier;
     String name;
-
-    CacheInfo isolatedCopy() const & { return { identifier, name.isolatedCopy() }; }
-    CacheInfo isolatedCopy() && { return { identifier, WTF::move(name).isolatedCopy() }; }
 };
 
 struct CacheInfos {
     Vector<CacheInfo> infos;
     uint64_t updateCounter;
-
-    CacheInfos isolatedCopy() const & { return { crossThreadCopy(infos), updateCounter }; }
-    CacheInfos isolatedCopy() && { return { crossThreadCopy(WTF::move(infos)), updateCounter }; }
 };
 
 struct CacheIdentifierOperationResult {
@@ -141,27 +135,43 @@ struct CacheIdentifierOperationResult {
     bool hadStorageError { false };
 };
 
-using CacheIdentifierOrError = Expected<CacheIdentifierOperationResult, Error>;
+using CacheIdentifierOrError = std::expected<CacheIdentifierOperationResult, Error>;
 using CacheIdentifierCallback = CompletionHandler<void(const CacheIdentifierOrError&)>;
 
-using RemoveCacheIdentifierOrError = Expected<bool, Error>;
+using RemoveCacheIdentifierOrError = std::expected<bool, Error>;
 using RemoveCacheIdentifierCallback = CompletionHandler<void(const RemoveCacheIdentifierOrError&)>;
 
-using RecordIdentifiersOrError = Expected<Vector<uint64_t>, Error>;
+using RecordIdentifiersOrError = std::expected<Vector<uint64_t>, Error>;
 using RecordIdentifiersCallback = CompletionHandler<void(RecordIdentifiersOrError&&)>;
 
 
-using CacheInfosOrError = Expected<CacheInfos, Error>;
+using CacheInfosOrError = std::expected<CacheInfos, Error>;
 using CacheInfosCallback = CompletionHandler<void(CacheInfosOrError&&)>;
 
-using RecordsOrError = Expected<Vector<Record>, Error>;
+using RecordsOrError = std::expected<Vector<Record>, Error>;
 using RecordsCallback = CompletionHandler<void(RecordsOrError&&)>;
 
-using CrossThreadRecordsOrError = Expected<Vector<CrossThreadRecord>, Error>;
-using CrossThreadRecordsCallback = CompletionHandler<void(CrossThreadRecordsOrError&&)>;
+using CrossThreadRecordsOrError = std::expected<Vector<CrossThreadRecord>, Error>;
+
+struct CORPViolation {
+    URL blockedURL;
+    URL responseURL;
+    String crossOriginResourcePolicy;
+    IncludesCredentials requestIncludesCredentials { IncludesCredentials::Yes };
+    IPAddressSpace responseAddressSpace { IPAddressSpace::Unknown };
+};
+
+struct RetrieveRecordsResult {
+    CrossThreadRecordsOrError records;
+    Vector<CORPViolation> corpViolations;
+};
+using RetrieveRecordsCallback = CompletionHandler<void(RetrieveRecordsResult&&)>;
 
 using CompletionCallback = CompletionHandler<void(std::optional<Error>&&)>;
 
 } // namespace DOMCacheEngine
 
 } // namespace WebCore
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::DOMCacheEngine::CacheInfo> = true;
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::DOMCacheEngine::CacheInfos> = true;

@@ -26,7 +26,7 @@
 
 #pragma once
 
-#include <WebCore/StyleFlowTolerance.h>
+#include <WebCore/StyleFitTolerance.h>
 #include <WebCore/StyleGridAutoFlow.h>
 #include <WebCore/StyleGridTemplateAreas.h>
 #include <WebCore/StyleGridTemplateList.h>
@@ -34,8 +34,7 @@
 #include <wtf/Ref.h>
 #include <wtf/RefCounted.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER(GridData);
 class GridData : public RefCounted<GridData> {
@@ -56,13 +55,11 @@ public:
     GridTemplateAreas gridTemplateAreas;
     GridTemplateList gridTemplateColumns;
     GridTemplateList gridTemplateRows;
-    FlowTolerance flowTolerance;
+    FitTolerance fitTolerance;
 
 private:
     GridData();
     GridData(const GridData&);
 };
 
-} // namespace Style
-} // namespace WebCore
-
+} // namespace WebCore::Style

@@ -33,6 +33,7 @@
 #include "NumberPrototype.h"
 #include "ParseInt.h"
 #include "TypeError.h"
+#include "ValueRecovery.h"
 #include <wtf/text/MakeString.h>
 
 namespace JSC {
@@ -69,12 +70,6 @@ double JSValue::toNumberSlowCase(JSGlobalObject* globalObject) const
     ASSERT(!isInt32() && !isDouble());
     if (isCell())
         RELEASE_AND_RETURN(scope, asCell()->toNumber(globalObject));
-#if USE(BIGINT32)
-    if (isBigInt32()) {
-        throwTypeError(globalObject, scope, "Conversion from 'BigInt' to 'number' is not allowed."_s);
-        return 0.0;
-    }
-#endif
     if (isTrue())
         return 1.0;
     return isUndefined() ? PNaN : 0; // null and false both convert to 0.
@@ -107,13 +102,8 @@ JSValue JSValue::toBigInt(JSGlobalObject* globalObject) const
     if (primitive.isBigInt())
         return primitive;
 
-    if (primitive.isBoolean()) {
-#if USE(BIGINT32)
-        return jsBigInt32(primitive.asBoolean());
-#else
+    if (primitive.isBoolean())
         RELEASE_AND_RETURN(scope, JSBigInt::createFrom(globalObject, primitive.asBoolean()));
-#endif
-    }
 
     if (primitive.isString()) {
         scope.release();
@@ -159,10 +149,6 @@ JSObject* JSValue::toObjectSlowCase(JSGlobalObject* globalObject) const
         return constructNumber(globalObject, asValue());
     if (isTrue() || isFalse())
         return constructBooleanFromImmediateBoolean(globalObject, asValue());
-#if USE(BIGINT32)
-    if (isBigInt32())
-        return BigIntObject::create(vm, globalObject, *this);
-#endif
 
     ASSERT(isUndefinedOrNull());
     throwException(globalObject, scope, createNotAnObjectError(globalObject, *this));
@@ -175,10 +161,6 @@ JSValue JSValue::toThisSloppySlowCase(JSGlobalObject* globalObject) const
         return constructNumber(globalObject, asValue());
     if (isTrue() || isFalse())
         return constructBooleanFromImmediateBoolean(globalObject, asValue());
-#if USE(BIGINT32)
-    if (isBigInt32())
-        return BigIntObject::create(globalObject->vm(), globalObject, *this);
-#endif
     ASSERT(isCell());
     return toObject(globalObject);
 }
@@ -201,10 +183,6 @@ JSObject* JSValue::synthesizePrototype(JSGlobalObject* globalObject) const
         return globalObject->numberPrototype();
     if (isBoolean())
         return globalObject->booleanPrototype();
-#if USE(BIGINT32)
-    if (isBigInt32())
-        return globalObject->bigIntPrototype();
-#endif
 
     ASSERT(isUndefinedOrNull());
     throwException(globalObject, scope, createNotAnObjectError(globalObject, *this));
@@ -220,7 +198,7 @@ bool JSValue::putToPrimitive(JSGlobalObject* globalObject, PropertyName property
     if (std::optional<uint32_t> index = parseIndex(propertyName))
         RELEASE_AND_RETURN(scope, putToPrimitiveByIndex(globalObject, index.value(), value, slot.isStrictMode()));
 
-    if (isString() && propertyName.uid() == vm.propertyNames->length.impl())
+    if (isString() && propertyName.uid() == Identifiers::lengthAtom().impl())
         return typeError(globalObject, scope, slot.isStrictMode(), ReadonlyPropertyWriteError);
     // Check if there are any setters or getters in the prototype chain
     JSObject* obj = synthesizePrototype(globalObject);
@@ -261,7 +239,7 @@ void JSValue::dump(PrintStream& out) const
 void JSValue::dumpInContext(PrintStream& out, DumpContext* context) const
 {
     dumpInContextAssumingStructure(
-        out, context, (!!*this && isCell()) ? asCell()->structure() : nullptr);
+        out, context, (!!*this && isCell() && JSValue::encode(*this) != poisonedDeadOSRExitValue) ? asCell()->structure() : nullptr);
 }
 
 void JSValue::dumpInContextAssumingStructure(
@@ -269,21 +247,12 @@ void JSValue::dumpInContextAssumingStructure(
 {
     if (!*this)
         out.print("<JSValue()>");
+    else if (JSValue::encode(*this) == poisonedDeadOSRExitValue)
+        out.print("<DeadOSRExitValue>");
     else if (isInt32())
         out.printf("Int32: %d", asInt32());
     else if (isDouble()) {
-#if USE(JSVALUE64)
         out.printf("Double: %lld, %lf", (long long)reinterpretDoubleToInt64(asDouble()), asDouble());
-#else
-        WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-        union {
-            double asDouble;
-            uint32_t asTwoInt32s[2];
-        } u;
-        u.asDouble = asDouble();
-        out.printf("Double: %08x:%08x, %lf", u.asTwoInt32s[1], u.asTwoInt32s[0], asDouble());
-        WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
-#endif
     } else if (isCell()) {
         if (structure->classInfoForCells()->isSubClassOf(JSString::info())) {
             JSString* string = asString(asCell());
@@ -323,9 +292,7 @@ void JSValue::dumpInContextAssumingStructure(
             out.print("Cell: ", RawPointer(asCell()));
             out.print(" (", inContext(*structure, context), ")");
         }
-#if USE(JSVALUE64)
         out.print(", StructureID: ", asCell()->structureID().bits());
-#endif
     } else if (isTrue())
         out.print("True");
     else if (isFalse())
@@ -334,10 +301,6 @@ void JSValue::dumpInContextAssumingStructure(
         out.print("Null");
     else if (isUndefined())
         out.print("Undefined");
-#if USE(BIGINT32)
-    else if (isBigInt32())
-        out.printf("BigInt[inline]: %d", bigInt32AsInt32());
-#endif
     else
         out.print("INVALID");
 }
@@ -346,6 +309,8 @@ void JSValue::dumpForBacktrace(PrintStream& out) const
 {
     if (!*this)
         out.print("<JSValue()>");
+    else if (JSValue::encode(*this) == poisonedDeadOSRExitValue)
+        out.print("<DeadOSRExitValue>");
     else if (isInt32())
         out.printf("%d", asInt32());
     else if (isDouble())
@@ -373,10 +338,6 @@ void JSValue::dumpForBacktrace(PrintStream& out) const
         out.print("Null");
     else if (isUndefined())
         out.print("Undefined");
-#if USE(BIGINT32)
-    else if (isBigInt32())
-        out.printf("BigInt[inline]: %d", bigInt32AsInt32());
-#endif
     else
         out.print("INVALID");
 }
@@ -405,16 +366,12 @@ JSString* JSValue::toStringSlowCase(JSGlobalObject* globalObject, bool returnEmp
         return vm.smallStrings.nullString();
     if (isUndefined())
         return vm.smallStrings.undefinedString();
-#if USE(BIGINT32)
-    if (isBigInt32())
-        return int32ToString(vm, bigInt32AsInt32(), 10);
-#endif
     JSString* returnString = asCell()->toStringInline(globalObject);
     RETURN_IF_EXCEPTION(scope, errorValue());
     return returnString;
 }
 
-String JSValue::toWTFStringSlowCase(JSGlobalObject* globalObject) const
+RefPtr<StringImpl> JSValue::toWTFStringSlowCase(JSGlobalObject* globalObject) const
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -423,19 +380,19 @@ String JSValue::toWTFStringSlowCase(JSGlobalObject* globalObject) const
     if (isDouble())
         return vm.numericStrings.add(asDouble());
     if (isTrue())
-        return vm.propertyNames->trueKeyword.string();
+        return Identifiers::trueAtom().string().impl();
     if (isFalse())
-        return vm.propertyNames->falseKeyword.string();
+        return Identifiers::falseAtom().string().impl();
     if (isNull())
-        return vm.propertyNames->nullKeyword.string();
+        return Identifiers::nullKeywordAtom().string().impl();
     if (isUndefined())
-        return vm.propertyNames->undefinedKeyword.string();
+        return Identifiers::undefinedAtom().string().impl();
     JSString* string = toString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
-    RELEASE_AND_RETURN(scope, string->value(globalObject));
+    RELEASE_AND_RETURN(scope, RefPtr<StringImpl> { string->value(globalObject) });
 }
 
-WTF::String JSValue::toWTFStringForConsole(JSGlobalObject* globalObject) const
+RefPtr<StringImpl> JSValue::toWTFStringForConsole(JSGlobalObject* globalObject) const
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -444,12 +401,12 @@ WTF::String JSValue::toWTFStringForConsole(JSGlobalObject* globalObject) const
     auto result = string->value(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
     if (isString())
-        return tryMakeString('"', result.data, '"');
+        return tryMakeString('"', result->get(), '"').releaseImpl();
     if (is<JSArray>(*this))
-        return tryMakeString('[', result.data, ']');
+        return tryMakeString('[', result->get(), ']').releaseImpl();
     if (is<JSBigInt>(*this))
-        return tryMakeString(result.data, 'n');
-    return result;
+        return tryMakeString(result->get(), 'n').releaseImpl();
+    return RefPtr<StringImpl> { result };
 }
 
 bool JSValue::isGetterSetterSlow() const

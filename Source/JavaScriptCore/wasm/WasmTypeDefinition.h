@@ -68,6 +68,7 @@ class RTTGroup;
 class SectionParser;
 class TypeSectionState;
 struct CallInformation;
+enum class CallRole : uint8_t;
 
 // Shared aINT/uINT bytecode, canonicalized per signature. Aliased so
 // offlineasm can reference it without template syntax.
@@ -288,7 +289,7 @@ using SupertypeCount = uint32_t;
 
 ALWAYS_INLINE Width Type::width() const
 {
-    switch (kind) {
+    switch (kind()) {
 #define CREATE_CASE(name, id, b3type, inc, wasmName, width, ...) case TypeKind::name: return widthForBytes(width / 8);
     FOR_EACH_WASM_TYPE(CREATE_CASE)
 #undef CREATE_CASE
@@ -300,7 +301,7 @@ ALWAYS_INLINE Width Type::width() const
 #define CREATE_CASE(name, id, b3type, ...) case TypeKind::name: return b3type;
 inline B3::Type toB3Type(Type type)
 {
-    switch (type.kind) {
+    switch (type.kind()) {
     FOR_EACH_WASM_TYPE(CREATE_CASE)
     }
     RELEASE_ASSERT_NOT_REACHED();
@@ -332,13 +333,7 @@ constexpr size_t typeKindSizeInBytes(TypeKind kind)
     case TypeKind::RefNull: {
         return sizeof(WriteBarrierBase<Unknown>);
     }
-    case TypeKind::Array:
-    case TypeKind::Func:
-    case TypeKind::Struct:
     case TypeKind::Void:
-    case TypeKind::Sub:
-    case TypeKind::Subfinal:
-    case TypeKind::Rec:
     case TypeKind::Eqref:
     case TypeKind::Anyref:
     case TypeKind::Noexnref:
@@ -396,7 +391,7 @@ public:
     size_t elementSize() const
     {
         if (is<Type>()) {
-            switch (as<Type>().kind) {
+            switch (as<Type>().kind()) {
             case Wasm::TypeKind::I32:
             case Wasm::TypeKind::F32:
                 return sizeof(uint32_t);
@@ -432,14 +427,14 @@ public:
     int8_t typeCode() const
     {
         if (is<Type>())
-            return static_cast<int8_t>(as<Type>().kind);
+            return static_cast<int8_t>(as<Type>().kind());
         return static_cast<int8_t>(as<PackedType>());
     }
 
     TypeIndex index() const
     {
         if (is<Type>())
-            return as<Type>().index;
+            return as<Type>().index();
         return 0;
     }
     void dump(WTF::PrintStream& out) const;
@@ -450,7 +445,7 @@ private:
 
 inline ASCIILiteral makeString(const StorageType& storageType)
 {
-    return(storageType.is<Type>() ? makeString(storageType.as<Type>().kind) :
+    return(storageType.is<Type>() ? makeString(storageType.as<Type>().kind()) :
         makeString(storageType.as<PackedType>()));
 }
 
@@ -466,7 +461,7 @@ inline size_t typeSizeInBytes(const StorageType& storageType)
         }
         }
     }
-    return typeKindSizeInBytes(storageType.as<Type>().kind);
+    return typeKindSizeInBytes(storageType.as<Type>().kind());
 }
 
 inline size_t typeAlignmentInBytes(const StorageType& storageType)
@@ -591,18 +586,18 @@ public:
     // the rewrite path (RTT::rewriteInternalRefs) and the cycle-break path
     // (RTT::clearReferencedRTTs).
     template<typename Callback>
-    void visitChildrenRTT(Callback&& cb)
+    void visitChildrenRTT(NOESCAPE const Callback& cb)
     {
         for (TypeSlot& slot : m_signature)
             cb(slot);
     }
 
     template<typename Callback>
-    void forEachPayloadRTTRef(Callback&& cb) const
+    void forEachPayloadRTTRef(NOESCAPE const Callback& cb) const
     {
         for (const TypeSlot& slot : m_signature) {
             if (slot.rttAnchor)
-                cb(slot.rttAnchor.get());
+                cb(protect(slot.rttAnchor).get());
         }
     }
 
@@ -641,6 +636,7 @@ public:
     StructFieldCount fieldCount() const { return m_fields.size(); }
     const FieldType& field(StructFieldCount i) const LIFETIME_BOUND { return m_fields[i].type; }
     unsigned offsetOfFieldInPayload(StructFieldCount i) const { return m_fields[i].offset; }
+    const StructFieldEntry& fieldEntry(StructFieldCount i) const LIFETIME_BOUND { return m_fields[i]; }
     size_t instancePayloadSize() const { return m_instancePayloadSize; }
     bool hasRefFieldTypes() const { return m_hasRefFieldTypes; }
     bool hasRecursiveReference() const { return m_hasRecursiveReference; }
@@ -650,7 +646,7 @@ public:
     // built from the entry's FieldType + rttAnchor; mutations are written
     // back into the entry on return.
     template<typename Callback>
-    void visitChildrenRTT(Callback&& cb)
+    void visitChildrenRTT(NOESCAPE const Callback& cb)
     {
         for (StructFieldEntry& entry : m_fields) {
             if (!entry.type.type.is<Type>())
@@ -663,11 +659,11 @@ public:
     }
 
     template<typename Callback>
-    void forEachPayloadRTTRef(Callback&& cb) const
+    void forEachPayloadRTTRef(NOESCAPE const Callback& cb) const
     {
         for (const StructFieldEntry& entry : m_fields) {
             if (entry.rttAnchor)
-                cb(entry.rttAnchor.get());
+                cb(protect(entry.rttAnchor).get());
         }
     }
 
@@ -703,7 +699,7 @@ public:
     // Iterate the (single) ref-bearing element, if any. PackedType element
     // types are skipped. Same view-pattern as RTTStructPayload::visitChildrenRTT.
     template<typename Callback>
-    void visitChildrenRTT(Callback&& cb)
+    void visitChildrenRTT(NOESCAPE const Callback& cb)
     {
         if (!m_elementType.type.is<Type>())
             return;
@@ -714,10 +710,10 @@ public:
     }
 
     template<typename Callback>
-    void forEachPayloadRTTRef(Callback&& cb) const
+    void forEachPayloadRTTRef(NOESCAPE const Callback& cb) const
     {
         if (m_elementTypeAnchor)
-            cb(m_elementTypeAnchor.get());
+            cb(protect(m_elementTypeAnchor).get());
     }
 
 private:
@@ -731,6 +727,7 @@ private:
 class alignas(16) RTT final : public ThreadSafeRefCounted<RTT>, private TrailingArray<RTT, RefPtr<const RTT>> {
     WTF_DEPRECATED_MAKE_FAST_COMPACT_ALLOCATED(RTT);
     WTF_MAKE_NONMOVABLE(RTT);
+    using Malloc = FastCompactMalloc;
     using TrailingArrayType = TrailingArray<RTT, RefPtr<const RTT>>;
     friend TrailingArrayType;
     friend class JSC::LLIntOffsetsExtractor;
@@ -757,9 +754,9 @@ public:
     // to `const RTT*`.
     TypeIndex asTypeIndex() const { return std::bit_cast<TypeIndex>(this); }
 
-    const RTTFunctionPayload& functionPayload() const LIFETIME_BOUND { return std::get<RTTFunctionPayload>(m_payload); }
-    const RTTStructPayload& structPayload() const LIFETIME_BOUND { return std::get<RTTStructPayload>(m_payload); }
-    const RTTArrayPayload& arrayPayload() const LIFETIME_BOUND { return std::get<RTTArrayPayload>(m_payload); }
+    const RTTFunctionPayload& functionPayload() const LIFETIME_BOUND { return checkedPayload<RTTFunctionPayload>(); }
+    const RTTStructPayload& structPayload() const LIFETIME_BOUND { return checkedPayload<RTTStructPayload>(); }
+    const RTTArrayPayload& arrayPayload() const LIFETIME_BOUND { return checkedPayload<RTTArrayPayload>(); }
 
     // Function payload accessors.
     FunctionArgCount argumentCount() const { return functionPayload().argumentCount(); }
@@ -807,6 +804,13 @@ public:
         return structPayload().field(i);
     }
     unsigned offsetOfFieldInPayload(StructFieldCount i) const { return structPayload().offsetOfFieldInPayload(i); }
+
+    const StructFieldEntry& fieldEntry(StructFieldCount i) const LIFETIME_BOUND
+    {
+        ASSERT(m_kind == RTTKind::Struct);
+        return structPayload().fieldEntry(i);
+    }
+
     size_t instancePayloadSize() const { return structPayload().instancePayloadSize(); }
     bool hasRefFieldTypes() const { return structPayload().hasRefFieldTypes(); }
 
@@ -844,22 +848,18 @@ public:
     uint64_t fieldHeapKey(StructFieldCount fieldIndex) const
     {
         uint64_t ptr = std::bit_cast<uintptr_t>(this);
-#if CPU(ADDRESS64)
         static_assert(maxStructFieldCount <= (1U << 20));
         constexpr uint32_t fieldIndexMask = (1 << 20) - 1;
         uint32_t maskedFieldIndex = fieldIndex & fieldIndexMask; // mod 20-bits.
         return static_cast<uint64_t>(ptr | (maskedFieldIndex & 0b1111) | (static_cast<uint64_t>(maskedFieldIndex >> 4) << 48));
-#else
-        return static_cast<uint64_t>(ptr | (static_cast<uint64_t>(fieldIndex) << 32));
-#endif
     }
 
-    bool NODELETE isSubRTT(const RTT& other) const;
-    bool NODELETE isStrictSubRTT(const RTT& other) const;
+    NODELETE bool isSubRTT(const RTT& other) const;
+    NODELETE bool isStrictSubRTT(const RTT& other) const;
     bool isFinalType() const { return m_isFinalType; }
 
     // Print this RTT for debugging.
-    String toString() const;
+    RefPtr<StringImpl> toString() const;
     void dump(WTF::PrintStream& out) const;
 
 #if ENABLE(JIT)
@@ -868,10 +868,12 @@ public:
     CodePtr<JSEntryPtrTag> jsToWasmICEntrypoint() const;
 #endif
 
-    // Function-kind only. Lazy-installed via a CAS in ThreadSafeLazyUniquePtr;
-    // buffer is immutable once published.
-    void ensureArgumINTBytecode(const CallInformation&) const;
-    void ensureUINTBytecode(const CallInformation&) const;
+    uint32_t headerAndArgumentStackSizeInBytes(CallRole) const;
+
+    void ensureIPIntCalleeBytecode() const;
+
+    const IPIntSharedBytecode* argumINTBytecode() const LIFETIME_BOUND { return m_argumINTBytecode.get(); }
+    const IPIntSharedBytecode* uINTBytecode() const LIFETIME_BOUND { return m_uINTBytecode.get(); }
 
     // Unified mINT call bytecode: [arg bytecode][Call][CallReturnMetadata][result bytecode][End].
     // MC walks through this buffer during the entire call -- arg dispatch leaves MC at
@@ -886,34 +888,34 @@ public:
     // rewriteInternalRefs (sets each slot's anchor inline as it rewrites)
     // and clearReferencedRTTs (nulls each anchor).
     template<typename Callback>
-    void visitChildrenRTT(Callback&& cb)
+    void visitChildrenRTT(NOESCAPE const Callback& cb)
     {
         switch (m_kind) {
         case RTTKind::Function:
-            std::get<RTTFunctionPayload>(m_payload).visitChildrenRTT(std::forward<Callback>(cb));
+            std::get<RTTFunctionPayload>(m_payload).visitChildrenRTT(cb);
             return;
         case RTTKind::Struct:
-            std::get<RTTStructPayload>(m_payload).visitChildrenRTT(std::forward<Callback>(cb));
+            std::get<RTTStructPayload>(m_payload).visitChildrenRTT(cb);
             return;
         case RTTKind::Array:
-            std::get<RTTArrayPayload>(m_payload).visitChildrenRTT(std::forward<Callback>(cb));
+            std::get<RTTArrayPayload>(m_payload).visitChildrenRTT(cb);
             return;
         }
         RELEASE_ASSERT_NOT_REACHED();
     }
 
     template<typename Callback>
-    void forEachPayloadRTTRef(Callback&& cb) const
+    void forEachPayloadRTTRef(NOESCAPE const Callback& cb) const
     {
         switch (m_kind) {
         case RTTKind::Function:
-            std::get<RTTFunctionPayload>(m_payload).forEachPayloadRTTRef(std::forward<Callback>(cb));
+            std::get<RTTFunctionPayload>(m_payload).forEachPayloadRTTRef(cb);
             return;
         case RTTKind::Struct:
-            std::get<RTTStructPayload>(m_payload).forEachPayloadRTTRef(std::forward<Callback>(cb));
+            std::get<RTTStructPayload>(m_payload).forEachPayloadRTTRef(cb);
             return;
         case RTTKind::Array:
-            std::get<RTTArrayPayload>(m_payload).forEachPayloadRTTRef(std::forward<Callback>(cb));
+            std::get<RTTArrayPayload>(m_payload).forEachPayloadRTTRef(cb);
             return;
         }
         RELEASE_ASSERT_NOT_REACHED();
@@ -1031,10 +1033,19 @@ private:
     mutable RefPtr<JSToWasmICCallee> m_jsToWasmICCallee;
     mutable Lock m_jitCodeLock;
 #endif
+    mutable Atomic<uint32_t> m_calleeHeaderAndArgumentStackSizeInBytes { 0 };
     mutable ThreadSafeLazyUniquePtr<const IPIntSharedBytecode> m_argumINTBytecode;
     mutable ThreadSafeLazyUniquePtr<const IPIntSharedBytecode> m_uINTBytecode;
     mutable ThreadSafeLazyUniquePtr<const IPIntSharedBytecode> m_callBytecode;
     mutable ThreadSafeLazyUniquePtr<const IPIntSharedBytecode> m_tailCallBytecode;
+    template<typename PayloadType>
+    const PayloadType& checkedPayload() const LIFETIME_BOUND
+    {
+        const PayloadType* payload = std::get_if<PayloadType>(&m_payload);
+        RELEASE_ASSERT(payload);
+        return *payload;
+    }
+
     Variant<RTTFunctionPayload, RTTStructPayload, RTTArrayPayload> m_payload;
 };
 
@@ -1166,8 +1177,7 @@ template<> struct HashTraits<JSC::Wasm::CanonicalSingletonEntry> : SimpleClassHa
 
 } // namespace WTF
 
-
-namespace JSC { namespace Wasm {
+namespace JSC::Wasm {
 
 // Type information is held globally and shared by the entire process to allow all type definitions to be unique.
 // This is required when wasm calls another wasm instance, and must work when modules are shared between multiple VMs.
@@ -1195,20 +1205,28 @@ public:
     // External TypeIndex values for concrete types are RTT pointers (set up
     // by ModuleInformation::typeIndexFromTypeSignatureIndex / Tag::typeIndex /
     // WebAssemblyFunctionBase). This bit-casts directly, no lookup.
-    static Ref<const RTT> getCanonicalRTT(TypeIndex);
+    static const RTT& canonicalRTT(TypeIndex type) { return *std::bit_cast<const RTT*>(type); }
 
-    // The index passed to tryGetRTTRef may be an abstract type or
+    // The index passed to tryGetRTT may be an abstract type or
     // invalid, in which case nullptr is returned. The non-null result
     // assumes the index is a bare RTT pointer (the external/canonical
     // convention).
-    static RefPtr<const RTT> tryGetRTT(TypeIndex);
+    static RefPtr<const RTT> tryGetRTT(TypeIndex typeIndex)
+    {
+        if (isAbstractTypeIndex(typeIndex) || typeIndex == invalidTypeIndex)
+            return nullptr;
+        return std::bit_cast<const RTT*>(typeIndex);
+    }
 
-    static void tryCleanup();
+    static void requestCleanup();
+    static void cleanupIfRequested();
 
     // Total canonical entries currently retained. Used by tests.
     static size_t canonicalTypeCount();
 
 private:
+    static void tryCleanup();
+
     static Ref<const RTT> typeDefinitionForFunction(const Vector<Type, 16>& returnTypes, const Vector<Type, 16>& argumentTypes);
     static Ref<const RTT> typeDefinitionForStruct(const Vector<FieldType>& fields);
     static Ref<const RTT> typeDefinitionForArray(FieldType);
@@ -1220,9 +1238,9 @@ private:
     // TypeSectionState::createCanonicalRTT's rebuild-with-substitution path
     // where the intermediate Vector was purely scaffolding.
     template<typename FieldProvider>
-    static Ref<const RTT> typeDefinitionForStructFromProvider(StructFieldCount, FieldProvider&&);
+    static Ref<const RTT> typeDefinitionForStructFromProvider(StructFieldCount, NOESCAPE const FieldProvider&);
     template<typename ReturnProvider, typename ArgProvider>
-    static Ref<const RTT> typeDefinitionForFunctionFromProviders(FunctionArgCount retCount, ReturnProvider&&, FunctionArgCount argCount, ArgProvider&&);
+    static Ref<const RTT> typeDefinitionForFunctionFromProviders(FunctionArgCount retCount, NOESCAPE const ReturnProvider&, FunctionArgCount, NOESCAPE const ArgProvider&);
 
     // Isorecursive RTT canonicalization at recursion-group granularity.
     // Given a freshly-parsed recursion group identified by recursionGroup
@@ -1273,13 +1291,13 @@ private:
     static bool isRefWithRecursiveReference(Type);
     static bool isRefWithRecursiveReference(StorageType);
 
-    UncheckedKeyHashSet<CanonicalRecursionGroupEntry, CanonicalRecursionGroupEntryHash> m_canonicalRecursionGroups;
-    UncheckedKeyHashSet<CanonicalSingletonEntry> m_canonicalSingletonGroups;
-    RefPtr<const RTT> m_Void_Externref;
+    HashSet<CanonicalRecursionGroupEntry, CanonicalRecursionGroupEntryHash> m_canonicalRecursionGroups;
+    HashSet<CanonicalSingletonEntry> m_canonicalSingletonGroups;
+    const RefPtr<const RTT> m_Void_Externref;
     Lock m_lock;
 };
 
-} } // namespace JSC::Wasm
+} // namespace JSC::Wasm
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 

@@ -39,13 +39,17 @@
 #include "CSSCursorImageValue.h"
 #include "CSSFilterImageValue.h"
 #include "CSSFontSelector.h"
+#include "CSSFreeformGradientValue.h"
 #include "CSSFunctionValue.h"
 #include "CSSGradientValue.h"
 #include "CSSImageSetValue.h"
 #include "CSSImageValue.h"
 #include "CSSLightDarkImageValue.h"
+#include "CSSMeshGradientValue.h"
 #include "CSSNamedImageValue.h"
 #include "CSSPaintImageValue.h"
+#include "CSSParserIdioms.h"
+#include "CSSValueTypeSwitch.h"
 #include "DocumentInlines.h"
 #include "DocumentView.h"
 #include "ElementInlines.h"
@@ -78,8 +82,7 @@
 #include "StylePrimitiveNumericTypes+Evaluation.h"
 #include "StyleScope.h"
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(BuilderState);
 
@@ -92,19 +95,25 @@ BuilderState::BuilderState(ComputedStyle& style, BuilderContext&& context)
 
 const CSSRegisteredCustomProperty* BuilderState::registeredProperty(const AtomString& name) const
 {
-    if (m_context.localPropertyRegistry)
-        return m_context.localPropertyRegistry->get(name);
+    // "Only the custom property registrations in registrations are visible" covers the names a custom
+    // function introduces. A name it does not introduce arrives by inheritance carrying the calling
+    // element's computed value, so it keeps the document registration.
+    // https://drafts.csswg.org/css-mixins/#resolve-function-styles
+    if (m_context.localPropertyRegistry) {
+        if (auto* local = m_context.localPropertyRegistry->get(name))
+            return local;
+        // The result descriptor is never registered document-wide.
+        if (!isCustomPropertyName(name))
+            return nullptr;
+    }
     return document().customPropertyRegistry().get(name);
 }
 
 float BuilderState::zoomWithTextZoomFactor()
 {
-    if (auto* frame = document().frame()) {
-        float textZoomFactor = style().textZoom() != TextZoom::Reset ? frame->textZoomFactor() : 1.0f;
-        float usedZoom = evaluationTimeZoomEnabled(*this) ? 1.0f : style().usedZoom();
-        return usedZoom * textZoomFactor;
-    }
-    return cssToLengthConversionData().zoom();
+    if (auto* frame = document().frame())
+        return style().textZoom() != TextZoom::Reset ? frame->textZoomFactor() : 1.0f;
+    return 1.0f;
 }
 
 // SVG handles zooming in a different way compared to CSS. The whole document is scaled instead
@@ -127,29 +136,50 @@ bool BuilderState::useSVGZoomRulesForLength() const
 
 RefPtr<Image> BuilderState::createStyleImage(const CSSValue& value) const
 {
-    if (auto* imageValue = dynamicDowncast<CSSImageValue>(value))
-        return imageValue->createStyleImage(*this);
-    if (auto* imageSetValue = dynamicDowncast<CSSImageSetValue>(value))
-        return imageSetValue->createStyleImage(*this);
-    if (auto* imageValue = dynamicDowncast<CSSCursorImageValue>(value))
-        return imageValue->createStyleImage(*this);
-    if (auto* imageValue = dynamicDowncast<CSSNamedImageValue>(value))
-        return imageValue->createStyleImage(*this);
-    if (auto* cssCanvasValue = dynamicDowncast<CSSCanvasValue>(value))
-        return cssCanvasValue->createStyleImage(*this);
-    if (auto* crossfadeValue = dynamicDowncast<CSSCrossfadeValue>(value))
-        return crossfadeValue->createStyleImage(*this);
-    if (auto* filterImageValue = dynamicDowncast<CSSFilterImageValue>(value))
-        return filterImageValue->createStyleImage(*this);
-    if (auto* gradientValue = dynamicDowncast<CSSGradientValue>(value))
-        return gradientValue->createStyleImage(*this);
-    if (auto* colorImageValue = dynamicDowncast<CSSColorImageValue>(value))
-        return colorImageValue->createStyleImage(*this);
-    if (auto* lightDarkImageValue = dynamicDowncast<CSSLightDarkImageValue>(value))
-        return lightDarkImageValue->createStyleImage(*this);
-    if (auto* paintImageValue = dynamicDowncast<CSSPaintImageValue>(value))
-        return paintImageValue->createStyleImage(*this);
-    return nullptr;
+    return switchOnType(value,
+        [&](const CSSImageValue& value) {
+            return value.createStyleImage(*this);
+        },
+        [&](const CSSImageSetValue& value) {
+            return value.createStyleImage(*this);
+        },
+        [&](const CSSCursorImageValue& value) -> RefPtr<Image> {
+            return value.createStyleImage(*this);
+        },
+        [&](const CSSNamedImageValue& value) {
+            return value.createStyleImage(*this);
+        },
+        [&](const CSSCanvasValue& value) {
+            return value.createStyleImage(*this);
+        },
+        [&](const CSSCrossfadeValue& value) {
+            return value.createStyleImage(*this);
+        },
+        [&](const CSSFilterImageValue& value) {
+            return value.createStyleImage(*this);
+        },
+        [&](const CSSGradientValue& value) {
+            return value.createStyleImage(*this);
+        },
+        [&](const CSSMeshGradientValue& value) {
+            return value.createStyleImage(*this);
+        },
+        [&](const CSSFreeformGradientValue& value) {
+            return value.createStyleImage(*this);
+        },
+        [&](const CSSColorImageValue& value) {
+            return value.createStyleImage(*this);
+        },
+        [&](const CSSLightDarkImageValue& value) {
+            return value.createStyleImage(*this);
+        },
+        [&](const CSSPaintImageValue& value) {
+            return value.createStyleImage(*this);
+        },
+        [](const CSSValue&) -> RefPtr<Image> {
+            return nullptr;
+        }
+    );
 }
 
 void BuilderState::registerSubstitutionAttribute(const AtomString& attributeLocalName, const Scope* targetScope)
@@ -159,12 +189,12 @@ void BuilderState::registerSubstitutionAttribute(const AtomString& attributeLoca
 
 void BuilderState::adjustStyleForInterCharacterRuby()
 {
-    if (!m_style.isInterCharacterRubyPosition() || !element() || !element()->hasTagName(HTMLNames::rtTag))
+    if (!m_style->isInterCharacterRubyPosition() || !element() || !element()->hasTagName(HTMLNames::rtTag))
         return;
 
-    m_style.setTextAlign(TextAlign::Center);
-    if (!m_style.writingMode().isVerticalTypographic())
-        m_style.setWritingMode(StyleWritingMode::VerticalLr);
+    m_style->setTextAlign(TextAlign::Center);
+    if (!m_style->writingMode().isVerticalTypographic())
+        m_style->setWritingMode(StyleWritingMode::VerticalLr);
 }
 
 void BuilderState::updateFont()
@@ -172,150 +202,108 @@ void BuilderState::updateFont()
     Ref fontSelector = const_cast<Document&>(document()).fontSelector();
 
     auto needsUpdate = [&] {
-        return m_fontDirty || !m_style.fontCascade().fonts();
+        return m_fontDirty || !m_style->fontCascade().fonts();
     };
 
     if (!needsUpdate())
         return;
 
-#if ENABLE(TEXT_AUTOSIZING)
     updateFontForTextSizeAdjust();
-#endif
-    updateFontForGenericFamilyChange();
     updateFontForZoomChange();
     updateFontForOrientationChange();
     updateFontForSizeChange();
 
-    m_style.fontCascade().update(fontSelector.ptr());
+    m_style->fontCascade().update(fontSelector.ptr());
 
     m_fontDirty = false;
 }
 
-#if ENABLE(TEXT_AUTOSIZING)
 void BuilderState::updateFontForTextSizeAdjust()
 {
-    if (m_style.textSizeAdjust().isAuto()
-        || !document().settings().textAutosizingEnabled()
-        || (document().settings().textAutosizingUsesIdempotentMode()
-            && !m_style.textSizeAdjust().isNone()
-            && !document().settings().idempotentModeAutosizingOnlyHonorsPercentages()))
+    if (!document().textAutosizingEnabled())
         return;
 
-    auto newFontDescription = m_style.fontDescription();
-    auto baseSize = newFontDescription.specifiedSize();
-    if (!m_style.textSizeAdjust().isNone())
-        baseSize *= m_style.textSizeAdjust().multiplier();
+    auto textSizeAdjust = m_style->textSizeAdjust();
+    auto multiplier = textSizeAdjust.usedFontSizeMultiplier(document());
+    if (!multiplier && !textSizeAdjust.isNone())
+        return;
 
-    float zoomFactor = m_style.usedZoom();
-    if (auto* frame = document().frame(); frame && m_style.textZoom() != TextZoom::Reset)
+    auto newFontDescription = m_style->fontDescription();
+    auto baseSize = newFontDescription.computedSize() * multiplier.value_or(1.0f);
+
+    float zoomFactor = m_style->usedZoom();
+    if (auto* frame = document().frame(); frame && m_style->textZoom() != TextZoom::Reset)
         zoomFactor *= frame->textZoomFactor();
-    newFontDescription.setComputedSize(baseSize * zoomFactor, zoomFactor);
+    newFontDescription.setUsedSize(baseSize * zoomFactor, zoomFactor);
 
-    m_style.setFontDescriptionWithoutUpdate(WTF::move(newFontDescription));
+    m_style->setFontDescriptionWithoutUpdate(WTF::move(newFontDescription));
 }
-#endif
 
 void BuilderState::updateFontForZoomChange()
 {
-    if (m_style.usedZoom() == parentStyle().usedZoom() && m_style.textZoom() == parentStyle().textZoom())
+    if (m_style->usedZoom() == parentStyle().usedZoom() && m_style->textZoom() == parentStyle().textZoom())
         return;
 
-#if ENABLE(TEXT_AUTOSIZING)
     // When text-size-adjust has an active percentage, updateFontForTextSizeAdjust() has already
     // computed the correct size (incorporating both the multiplier and the current zoom factor).
     // Skip recalculation here to avoid overwriting that result, which would lose the
     // text-size-adjust multiplier.
-    if (document().settings().textAutosizingEnabled()
-        && !m_style.textSizeAdjust().isAuto()
-        && !m_style.textSizeAdjust().isNone()
-        && (!document().settings().textAutosizingUsesIdempotentMode()
-            || document().settings().idempotentModeAutosizingOnlyHonorsPercentages()))
-        return;
-#endif
-
-    setFontDescriptionFontSize(m_style.fontDescription().specifiedSize());
-}
-
-void BuilderState::updateFontForGenericFamilyChange()
-{
-    const auto& childFont = m_style.fontDescription();
-
-    if (childFont.isAbsoluteSize())
+    if (m_style->textSizeAdjust().usedFontSizeMultiplier(document()))
         return;
 
-    const auto& parentFont = parentStyle().fontDescription();
-    if (childFont.useFixedDefaultSize() == parentFont.useFixedDefaultSize())
-        return;
-
-    // We know the parent is monospace or the child is monospace, and that font
-    // size was unspecified. We want to scale our font size as appropriate.
-    // If the font uses a keyword size, then we refetch from the table rather than
-    // multiplying by our scale factor.
-    float size = [&] {
-        if (CSSValueID sizeIdentifier = childFont.keywordSizeAsIdentifier())
-            return Style::fontSizeForKeyword(sizeIdentifier, childFont.useFixedDefaultSize(), document());
-
-        auto fixedSize =  document().settings().defaultFixedFontSize();
-        auto defaultSize =  document().settings().defaultFontSize();
-        float fixedScaleFactor = (fixedSize && defaultSize) ? static_cast<float>(fixedSize) / defaultSize : 1;
-        return parentFont.useFixedDefaultSize() ? childFont.specifiedSize() / fixedScaleFactor : childFont.specifiedSize() * fixedScaleFactor;
-    }();
-
-    auto newFontDescription = childFont;
-    setFontSize(newFontDescription, size);
-    m_style.setFontDescriptionWithoutUpdate(WTF::move(newFontDescription));
+    setFontDescriptionFontSize(m_style->fontDescription().computedSize());
 }
 
 void BuilderState::updateFontForOrientationChange()
 {
-    auto [fontOrientation, glyphOrientation] = m_style.fontAndGlyphOrientation();
+    auto [fontOrientation, glyphOrientation] = m_style->fontAndGlyphOrientation();
 
-    const auto& fontDescription = m_style.fontDescription();
+    const auto& fontDescription = m_style->fontDescription();
     if (fontDescription.orientation() == fontOrientation && fontDescription.nonCJKGlyphOrientation() == glyphOrientation)
         return;
 
     auto newFontDescription = fontDescription;
     newFontDescription.setNonCJKGlyphOrientation(glyphOrientation);
     newFontDescription.setOrientation(fontOrientation);
-    m_style.setFontDescriptionWithoutUpdate(WTF::move(newFontDescription));
+    m_style->setFontDescriptionWithoutUpdate(WTF::move(newFontDescription));
 }
 
 void BuilderState::updateFontForSizeChange()
 {
-    m_style.synchronizeLetterSpacingWithFontCascadeWithoutUpdate();
-    m_style.synchronizeWordSpacingWithFontCascadeWithoutUpdate();
+    m_style->synchronizeLetterSpacingWithFontCascadeWithoutUpdate();
+    m_style->synchronizeWordSpacingWithFontCascadeWithoutUpdate();
 }
 
 void BuilderState::setFontSize(FontCascadeDescription& fontDescription, float size)
 {
-    fontDescription.setSpecifiedSize(size);
-    auto computedFontSize = Style::computedFontSizeFromSpecifiedSize(size, fontDescription.isAbsoluteSize(), useSVGZoomRules(), style(), document());
-    fontDescription.setComputedSize(computedFontSize.size, computedFontSize.usedZoomFactor);
+    fontDescription.setComputedSize(size);
+    auto usedFontSize = Style::usedFontSizeFromComputedSize(size, fontDescription.isAbsoluteSize(), useSVGZoomRules(), style(), document());
+    fontDescription.setUsedSize(usedFontSize.size, usedFontSize.zoomFactor);
 }
 
 CSSPropertyID BuilderState::cssPropertyID() const
 {
-    return m_currentProperty ? m_currentProperty->id : CSSPropertyInvalid;
+    return m_currentProperty ? m_currentProperty->id : CSSPropertyID::Invalid;
+}
+
+// Every custom property shares CSSPropertyID::Custom, so anything keying on cssPropertyID() needs this to
+// tell them apart. Null unless a custom property is being applied.
+AtomString BuilderState::customPropertyName() const
+{
+    if (cssPropertyID() != CSSPropertyID::Custom)
+        return nullAtom();
+    RefPtr customPropertyValue = dynamicDowncast<CSSCustomPropertyValue>(m_currentProperty->cssValue[SelectorChecker::MatchDefault]);
+    return customPropertyValue ? customPropertyValue->name() : nullAtom();
 }
 
 bool BuilderState::isCurrentPropertyInvalidAtComputedValueTime() const
 {
-    return m_invalidAtComputedValueTimeProperties.get(cssPropertyID());
+    return m_invalidAtComputedValueTimeProperties.get(std::to_underlying(cssPropertyID()));
 }
 
 void BuilderState::setCurrentPropertyInvalidAtComputedValueTime()
 {
-    m_invalidAtComputedValueTimeProperties.set(cssPropertyID());
-}
-
-void BuilderState::setUsesViewportUnits()
-{
-    m_style.setUsesViewportUnits();
-}
-
-void BuilderState::setIsContainerDependent()
-{
-    m_style.setIsContainerDependent();
+    m_invalidAtComputedValueTimeProperties.set(std::to_underlying(cssPropertyID()));
 }
 
 double BuilderState::lookupCSSRandomBaseValue(const CSSCalc::RandomCachingKey& key, std::optional<CSS::Keyword::ElementScoped> elementScoped) const
@@ -328,24 +316,36 @@ double BuilderState::lookupCSSRandomBaseValue(const CSSCalc::RandomCachingKey& k
 
 // MARK: - Tree Counting Functions
 
+void BuilderState::setUsesTreeCountingFunctions()
+{
+    m_usesTreeCountingFunctions = true;
+
+    auto* parent = element()->parentNode();
+    if (!parent || !parent->isElementOrShadowRoot())
+        return;
+
+    // FIXME: This should mark through Style::Relations.
+    parent->setChildrenAffectedByBackwardPositionalRules();
+    parent->setChildrenAffectedByForwardPositionalRules();
+}
+
+// "Loosely-matched tree-scoped references" count as 0 for cross-tree styling.
+// https://drafts.csswg.org/css-shadow-1/#tree-scoped-name-loosely-matched
+NODELETE static bool isLooselyMatchedTreeScopedReference(const PropertyCascade::Property* property)
+{
+    return property && property->styleScopeOrdinal <= ScopeOrdinal::ContainingHost;
+}
+
 unsigned BuilderState::siblingCount()
 {
     // https://drafts.csswg.org/css-values-5/#funcdef-sibling-count
 
     ASSERT(element());
 
-    // https://drafts.csswg.org/css-shadow-1/#tree-scoped-name-loosely-matched
-    // "loosely-matched tree-scoped references" return 0 for cross-tree styling.
-    if (m_currentProperty && m_currentProperty->styleScopeOrdinal <= ScopeOrdinal::ContainingHost)
+    if (isLooselyMatchedTreeScopedReference(m_currentProperty))
         return 0;
 
-    auto* parent = element()->parentElement();
-    if (!parent)
-        return 1;
-
-    m_style.setUsesTreeCountingFunctions();
-    parent->setChildrenAffectedByBackwardPositionalRules();
-    parent->setChildrenAffectedByForwardPositionalRules();
+    setUsesTreeCountingFunctions();
 
     unsigned count = 1;
     for (const auto* sibling = ElementTraversal::previousSibling(*element()); sibling; sibling = ElementTraversal::previousSibling(*sibling))
@@ -361,18 +361,10 @@ unsigned BuilderState::siblingIndex()
 
     ASSERT(element());
 
-    // https://drafts.csswg.org/css-shadow-1/#tree-scoped-name-loosely-matched
-    // "loosely-matched tree-scoped references" return 0 for cross-tree styling.
-    if (m_currentProperty && m_currentProperty->styleScopeOrdinal <= ScopeOrdinal::ContainingHost)
+    if (isLooselyMatchedTreeScopedReference(m_currentProperty))
         return 0;
 
-    auto* parent = element()->parentElement();
-    if (!parent)
-        return 1;
-
-    m_style.setUsesTreeCountingFunctions();
-    parent->setChildrenAffectedByBackwardPositionalRules();
-    parent->setChildrenAffectedByForwardPositionalRules();
+    setUsesTreeCountingFunctions();
 
     unsigned count = 1;
     for (const auto* sibling = ElementTraversal::previousSibling(*element()); sibling; sibling = ElementTraversal::previousSibling(*sibling))
@@ -380,11 +372,9 @@ unsigned BuilderState::siblingIndex()
     return count;
 }
 
-void BuilderState::disableNativeAppearanceIfNeeded(CSSPropertyID propertyID, PropertyCascade::Origin origin)
+void BuilderState::didApplyAuthorProperty(CSSPropertyID propertyID)
 {
-    auto shouldDisable = [&] {
-        if (origin != PropertyCascade::Origin::Author)
-            return false;
+    auto shouldDisableNativeAppearance = [&] {
         if (!CSSProperty::disablesNativeAppearance(propertyID))
             return false;
         if (!applyPropertyToRegularStyle())
@@ -392,10 +382,12 @@ void BuilderState::disableNativeAppearanceIfNeeded(CSSPropertyID propertyID, Pro
         SUPPRESS_UNCOUNTED_ARG return element()->isDevolvableWidget() || RenderTheme::hasAppearanceForElementTypeFromUAStyle(*element());
     };
 
-    if (shouldDisable())
+    if (shouldDisableNativeAppearance())
         style().setNativeAppearanceDisabled(true);
+
+    // https://drafts.csswg.org/css-pseudo-4/#paired-defaults
+    if (isBuildingHighlightStyle() && (propertyID == CSSPropertyID::Color || propertyID == CSSPropertyID::BackgroundColor))
+        style().setHasAuthorHighlightColors();
 }
 
-
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

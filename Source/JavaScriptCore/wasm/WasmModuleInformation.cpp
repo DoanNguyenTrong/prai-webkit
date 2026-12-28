@@ -33,10 +33,13 @@
 #include "WasmNameSection.h"
 
 #if ENABLE(WEBASSEMBLY_DEBUGGER)
+#include "WasmIPIntGenerator.h"
 #include "WasmModuleDebugInfo.h"
+#include <wtf/URL.h>
+#include <wtf/text/StringBuilder.h>
 #endif
 
-namespace JSC { namespace Wasm {
+namespace JSC::Wasm {
 
 ModuleInformation::ModuleInformation()
     : m_nameSection(NameSection::create())
@@ -44,11 +47,88 @@ ModuleInformation::ModuleInformation()
     m_nameSectionPtr.store(m_nameSection.ptr(), std::memory_order_relaxed);
 #if ENABLE(WEBASSEMBLY_DEBUGGER)
     if (Options::enableWasmDebugger()) [[unlikely]]
-        debugInfo = WTF::makeUnique<ModuleDebugInfo>(*this);
+        debugInfo = WTF::makeUnique<ModuleDebugInfo>();
 #endif
 }
 
 ModuleInformation::~ModuleInformation() = default;
+
+#if ENABLE(WEBASSEMBLY_DEBUGGER)
+FunctionDebugInfo& ModuleInformation::ensureFunctionDebugInfo(FunctionCodeIndex functionIndex) const
+{
+    RELEASE_ASSERT(functionIndex < functions.size());
+
+    auto iterator = debugInfo->functionIndexToData.find(functionIndex);
+    if (iterator != debugInfo->functionIndexToData.end())
+        return iterator->value;
+
+    dataLogLnIf(Options::verboseWasmDebugger(), "[ModuleDebugInfo] Lazy collection for function ", functionIndex);
+    const auto& function = functions[functionIndex];
+    FunctionSpaceIndex spaceIndex = toSpaceIndex(functionIndex);
+    Ref rtt = this->rtt(spaceIndex);
+    auto& info = debugInfo->functionIndexToData.add(functionIndex, FunctionDebugInfo()).iterator->value;
+    auto functionData = debugInfo->source.subspan(function.start, function.data.size());
+
+    parseForDebugInfo(functionData, rtt.get(), *this, functionIndex, info);
+    dataLogLnIf(Options::verboseWasmDebugger(), "[ModuleDebugInfo] Debug info collection completed for function ", functionIndex, " with ", info.offsetToNextInstructions.size(), " instruction mappings and ", info.locals.size(), " locals");
+    return info;
+}
+
+bool ModuleInformation::isInstructionStart(uint32_t moduleOffset) const
+{
+#if ASSERT_ENABLED
+    for (size_t i = 1; i < functions.size(); ++i)
+        ASSERT(functions[i - 1].start <= functions[i].start);
+#endif
+
+    auto iterator = std::upper_bound(functions.begin(), functions.end(), moduleOffset,
+        [](uint32_t offset, const FunctionData& function) {
+            return offset < function.start;
+        });
+    if (iterator == functions.begin())
+        return false;
+
+    auto functionIterator = std::prev(iterator);
+    const auto& function = *functionIterator;
+    if (moduleOffset < function.start || moduleOffset >= function.end)
+        return false;
+
+    size_t functionIndex = std::distance(functions.begin(), functionIterator);
+    const auto& starts = ensureFunctionDebugInfo(FunctionCodeIndex(functionIndex)).instructionStarts;
+    ASSERT(!starts.isEmpty());
+    return starts.contains(moduleOffset);
+}
+
+RefPtr<StringImpl> ModuleInformation::declaredName() const
+{
+    if (debugInfo->cachedDeclaredName)
+        return debugInfo->cachedDeclaredName->impl();
+
+    StringBuilder result;
+
+    if (!this->sourceURL.isEmpty()) {
+        // LLDB normalizes "//" -> "/" in library names (FileSpec treats them as paths),
+        // so we strip the URL scheme and store only "host/path" to avoid mangling.
+        URL url { this->sourceURL.impl() };
+        if (url.isValid() && !url.host().isEmpty())
+            result.append(makeString(url.host(), url.path()));
+        else
+            result.append(this->sourceURL);
+    }
+
+    const auto& rawName = nameSection().moduleName;
+    if (!rawName.isEmpty()) {
+        if (!result.isEmpty())
+            result.append(':');
+        result.append(rawName);
+    }
+
+    debugInfo->cachedDeclaredName = result.toString();
+    dataLogLnIf(Options::verboseWasmDebugger(), "[ModuleDebugInfo][declaredName] ", *debugInfo->cachedDeclaredName);
+    return debugInfo->cachedDeclaredName->impl();
+}
+#endif
+
 
 void ModuleInformation::setNameSection(Ref<NameSection>&& section)
 {
@@ -69,20 +149,8 @@ void ModuleInformation::setNameSection(Ref<NameSection>&& section)
 // to this ModuleInformation object.
 void ModuleInformation::applyCompileOptions(const WebAssemblyCompileOptions& options)
 {
-    const auto& constants = options.importedStringConstants();
-    if (constants.has_value()) {
-        m_importedStringConstants = constants->isolatedCopy();
-        // We are making an isolated copy so we are not holding onto a unique string specific to some random thread.
-        // The assert below ensures that. Empty strings are special because their isolated copies are all the same canonical atomic empty string.
-        ASSERT(!(m_importedStringConstants->impl()->isAtom() || m_importedStringConstants->impl()->isSymbol()) || m_importedStringConstants->impl() == StringImpl::empty());
-    }
-    const auto& builtinSetNames = options.qualifiedBuiltinSetNames();
-    for (const auto& name : builtinSetNames) {
-        auto copy = name.isolatedCopy();
-        // See the assert notes above.
-        ASSERT(!(copy.impl()->isAtom() || copy.impl()->isSymbol()) || copy.impl() == StringImpl::empty());
-        m_qualifiedBuiltinSetNames.append(copy);
-    }
+    m_importedStringConstants = options.importedStringConstants();
+    m_qualifiedBuiltinSetNames = options.qualifiedBuiltinSetNames();
     populateImportShouldBeHidden();
 }
 
@@ -98,20 +166,16 @@ void ModuleInformation::populateImportShouldBeHidden()
     for (size_t i = 0; i < imports.size(); ++i) {
         const Import& import = imports[i];
 
-        String moduleName = makeString(import.module);
-        if (importedStringConstantsEquals(moduleName))
+        if (importedStringConstantsEquals(import.module.impl()))
             importShouldBeHidden.testAndSet(i);
-        else if (builtinSetsInclude(moduleName)) {
-            auto* builtinSet = WebAssemblyBuiltinRegistry::singleton().findByQualifiedName(moduleName);
-            if (builtinSet) {
-                String fieldName = makeString(import.field);
-                if (builtinSet->findBuiltin(fieldName))
-                    importShouldBeHidden.testAndSet(i);
-            }
+        else if (builtinSetsInclude(import.module.impl())) {
+            auto* builtinSet = WebAssemblyBuiltinRegistry::singleton().findByQualifiedName(import.module.impl());
+            if (builtinSet && builtinSet->findBuiltin(import.field.impl()))
+                importShouldBeHidden.testAndSet(i);
         }
     }
 }
 
-} } // namespace JSC::Wasm
+} // namespace JSC::Wasm
 
 #endif // ENABLE(WEBASSEMBLY)

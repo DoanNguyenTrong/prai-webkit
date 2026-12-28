@@ -39,7 +39,7 @@
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-namespace JSC { namespace Yarr {
+namespace JSC::Yarr {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RegularExpression);
 
@@ -64,7 +64,7 @@ private:
             // Validate the raw pattern syntax first since wrapping with ^(?:...)$
             // can turn an invalid pattern into a valid one (e.g. "a)(b" becomes "^(?:a)(b)$").
             auto syntaxCheckFlags = flagsString(flags);
-            if (checkSyntax(patternString, StringView::fromLatin1(syntaxCheckFlags.data())) != ErrorCode::NoError)
+            if (checkSyntax(patternString, StringView { syntaxCheckFlags.span() }) != ErrorCode::NoError)
                 return nullptr;
             auto anchoredPattern = makeString("^(?:"_s, patternString, ")$"_s);
             return compile(anchoredPattern, flags, MatchMode::Partial);
@@ -72,7 +72,7 @@ private:
 
         YarrPattern pattern(patternString, flags, m_constructionErrorCode);
         if (hasError(m_constructionErrorCode)) {
-            LOG_ERROR("RegularExpression: YARR compile failed with '%s'", errorMessage(m_constructionErrorCode).characters());
+            LOG_ERROR("RegularExpression: YARR compile failed with '%s'", errorMessage(m_constructionErrorCode));
             return nullptr;
         }
 
@@ -171,10 +171,10 @@ int RegularExpression::matchedLength() const
     return d->lastMatchLength;
 }
 
-void replace(String& string, const RegularExpression& target, StringView replacement)
+void replace(RefPtr<StringImpl>& string, const RegularExpression& target, StringView replacement)
 {
     int index = 0;
-    while (index < static_cast<int>(string.length())) {
+    while (index < static_cast<int>(length(string))) {
         int matchLength;
         index = target.match(string, index, &matchLength);
         if (index < 0)
@@ -191,6 +191,6 @@ bool RegularExpression::isValid() const
     return d->m_regExpByteCode.get();
 }
 
-} } // namespace JSC::Yarr
+} // namespace JSC::Yarr
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END

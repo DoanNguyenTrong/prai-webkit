@@ -36,6 +36,7 @@
 #include "InlineCallFrame.h"
 #include "PropertyInlineCache.h"
 #include "StructureInlines.h"
+#include <wtf/Borrow.h>
 #include <wtf/ListDump.h>
 
 namespace JSC {
@@ -82,8 +83,13 @@ PutByStatus PutByStatus::computeFromLLInt(CodeBlock* profiledBlock, BytecodeInde
     UniquedStringImpl* uid = identifier->impl();
 
     StructureID structureID = metadata.m_oldStructureID;
-    if (!structureID)
+    if (!structureID) {
+        // This site has executed even though nothing is cached now, so give it a put IC rather than an OSR exit.
+        // m_sawReplace stays set when the cache is later cleared.
+        if (metadata.m_sawReplace)
+            return PutByStatus(LikelyTakesSlowPath);
         return PutByStatus(NoInformation);
+    }
     
     Structure* structure = structureID.decode();
 
@@ -151,8 +157,7 @@ PutByStatus PutByStatus::computeFor(CodeBlock* profiledBlock, ICStatusMap& map, 
         return PutByStatus(LikelyTakesSlowPath);
     
     PropertyInlineCache* propertyCache = map.get(CodeOrigin(bytecodeIndex)).propertyCache;
-    PutByStatus result = computeForPropertyInlineCache
-(locker, profiledBlock, propertyCache, callExitSiteData, CodeOrigin(bytecodeIndex));
+    PutByStatus result = computeForPropertyInlineCache(locker, profiledBlock, propertyCache, callExitSiteData, CodeOrigin(bytecodeIndex));
     if (!result)
         return computeFromLLInt(profiledBlock, bytecodeIndex);
     
@@ -165,15 +170,12 @@ PutByStatus PutByStatus::computeFor(CodeBlock* profiledBlock, ICStatusMap& map, 
 #endif // ENABLE(JIT)
 }
 
-PutByStatus PutByStatus::computeForPropertyInlineCache
-(const ConcurrentJSLocker& locker, CodeBlock* baselineBlock, PropertyInlineCache* propertyCache, CodeOrigin codeOrigin)
+PutByStatus PutByStatus::computeForPropertyInlineCache(const ConcurrentJSLocker& locker, CodeBlock* baselineBlock, PropertyInlineCache* propertyCache, CodeOrigin codeOrigin)
 {
-    return computeForPropertyInlineCache
-(locker, baselineBlock, propertyCache, CallLinkStatus::computeExitSiteData(baselineBlock, codeOrigin.bytecodeIndex()), codeOrigin);
+    return computeForPropertyInlineCache(locker, baselineBlock, propertyCache, CallLinkStatus::computeExitSiteData(baselineBlock, codeOrigin.bytecodeIndex()), codeOrigin);
 }
 
-PutByStatus PutByStatus::computeForPropertyInlineCache
-(const ConcurrentJSLocker& locker, CodeBlock* profiledBlock, PropertyInlineCache* propertyCache, CallLinkStatus::ExitSiteData callExitSiteData, CodeOrigin)
+PutByStatus PutByStatus::computeForPropertyInlineCache(const ConcurrentJSLocker& locker, CodeBlock* profiledBlock, PropertyInlineCache* propertyCache, CallLinkStatus::ExitSiteData callExitSiteData, CodeOrigin)
 {
     PropertyInlineCacheSummary summary = PropertyInlineCache::summary(locker, profiledBlock->vm(), propertyCache);
     if (!isInlineable(summary))
@@ -287,7 +289,7 @@ PutByStatus PutByStatus::computeForPropertyInlineCache
             case AccessCase::Setter: {
                 Structure* structure = access.structure();
                 
-                ComplexGetStatus complexGetStatus = ComplexGetStatus::computeFor(structure, access.conditionSet(), access.uid());
+                ComplexGetStatus complexGetStatus = ComplexGetStatus::computeFor(structure, access.conditionSet(), access.uid(), /* isPrivate */ false);
                 
                 switch (complexGetStatus.kind()) {
                 case ComplexGetStatus::ShouldSkip:
@@ -352,8 +354,7 @@ PutByStatus PutByStatus::computeFor(CodeBlock* baselineBlock, ICStatusMap& basel
             PutByStatus result;
             {
                 ConcurrentJSLocker locker(context->optimizedCodeBlock->m_lock);
-                result = computeForPropertyInlineCache
-(locker, context->optimizedCodeBlock, status.propertyCache, callExitSiteData, codeOrigin);
+                result = computeForPropertyInlineCache(locker, context->optimizedCodeBlock, status.propertyCache, callExitSiteData, codeOrigin);
             }
             if (result.isSet())
                 return bless(result);
@@ -456,7 +457,10 @@ PutByStatus PutByStatus::computeFor(JSGlobalObject* globalObject, const Structur
         // If the structure is for prototype, we should do a slow path which can invalidate MegamorphicCache.
         if (structure->mayBePrototype())
             return PutByStatus(LikelyTakesSlowPath);
-    
+
+        if (privateFieldPutKind.isDefine() && !structure->privateElementAdditionsAreCacheable())
+            return PutByStatus(LikelyTakesSlowPath);
+
         ObjectPropertyConditionSet conditionSet;
         if (!isDirect) {
             ASSERT(privateFieldPutKind.isNone());
@@ -479,6 +483,14 @@ PutByStatus PutByStatus::computeFor(JSGlobalObject* globalObject, const Structur
     
     result.shrinkToFit();
     return result;
+}
+
+PutByStatus PutByStatus::computeFor(CodeBlock* profiledBlock, BytecodeIndex bytecodeIndex, JSGlobalObject* globalObject, const StructureSet& set, CacheableIdentifier identifier, bool isDirect, PrivateFieldPutKind privateFieldPutKind)
+{
+    if (hasBadCacheExitSite(profiledBlock, bytecodeIndex))
+        return PutByStatus(LikelyTakesSlowPath);
+
+    return computeFor(globalObject, set, identifier, isDirect, privateFieldPutKind);
 }
 #endif
 
@@ -537,10 +549,10 @@ void PutByStatus::markIfCheap(Visitor& visitor)
 template void PutByStatus::markIfCheap(AbstractSlotVisitor&);
 template void PutByStatus::markIfCheap(SlotVisitor&);
 
-bool PutByStatus::finalize(VM& vm)
+bool PutByStatus::isStillLive(VM& vm)
 {
     for (PutByVariant& variant : m_variants) {
-        if (!variant.finalize(vm))
+        if (!variant.isStillLive(vm))
             return false;
     }
     return true;
@@ -639,7 +651,7 @@ void PutByStatus::dump(PrintStream& out) const
         out.print("ObservedSlowPathAndMakesCalls");
         break;
     }
-    out.print(", ", listDump(m_variants), ")");
+    out.print(", ", listDump(borrow(m_variants)), ")");
 }
 
 } // namespace JSC

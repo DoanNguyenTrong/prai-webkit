@@ -29,12 +29,11 @@
 #include "InlineFormattingContext.h"
 #include "InlineFormattingUtils.h"
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
 class LineBoxVerticalAligner {
 public:
-    LineBoxVerticalAligner(const InlineFormattingContext&);
+    NODELETE LineBoxVerticalAligner(const InlineFormattingContext&);
     InlineLayoutUnit computeLogicalHeightAndAlign(LineBox&, bool hasContentfulInlineContent) const;
 
 private:
@@ -55,9 +54,13 @@ private:
     void computeRootInlineBoxVerticalPosition(LineBox&, const LineBoxAlignmentContent&) const;
     void alignInlineLevelBoxes(LineBox&, InlineLayoutUnit lineBoxLogicalHeight) const;
     InlineLayoutUnit adjustForAnnotationIfNeeded(LineBox&, InlineLayoutUnit lineBoxHeight) const;
-    std::optional<InlineLevelBox::AscentAndDescent> layoutBoundsForInlineBoxSubtree(const LineBox::InlineLevelBoxList& nonRootInlineLevelBoxes, size_t inlineBoxIndex) const;
+    std::optional<InlineLevelBox::AscentAndDescent> layoutBoundsForInlineBoxSubtree(const LineBox&, size_t inlineBoxIndex) const;
     enum class IsInlineLevelBoxAlignment : bool { No, Yes };
-    InlineLayoutUnit logicalTopOffsetFromParentBaseline(const InlineLevelBox&, const InlineLevelBox& parentInlineBox, IsInlineLevelBoxAlignment = IsInlineLevelBoxAlignment::No) const;
+    InlineLayoutUnit topOffsetFromParentBaseline(const LineBox&, const InlineLevelBox&, const InlineLevelBox& parentInlineBox, IsInlineLevelBoxAlignment = IsInlineLevelBoxAlignment::No) const;
+    AlignmentBaseline usedAlignmentBaseline(const InlineLevelBox&) const;
+    bool isAlignedToParentBaseline(const InlineLevelBox&) const;
+    InlineLayoutUnit parentAlignmentOffset(const LineBox&, AlignmentBaseline, const InlineLevelBox& parentInlineBox) const;
+    InlineLayoutUnit childAlignmentOffset(const LineBox&, AlignmentBaseline, const InlineLevelBox&, IsInlineLevelBoxAlignment) const;
 
     const InlineFormattingUtils& formattingUtils() const LIFETIME_BOUND { return formattingContext().formattingUtils(); }
     const InlineFormattingContext& formattingContext() const LIFETIME_BOUND { return m_inlineFormattingContext; }
@@ -69,5 +72,3 @@ private:
 };
 
 }
-}
-

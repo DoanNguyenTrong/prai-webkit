@@ -33,13 +33,17 @@
 #include "InspectorInstrumentation.h"
 #include "InstrumentingAgents.h"
 
+#if ENABLE(WEBGPU)
+#include "GPUDevice.h"
+#endif
+
 namespace WebCore {
 
 static InspectorCanvasAgent* enabledCanvasAgent(CanvasRenderingContext& canvasRenderingContext)
 {
     ASSERT(InspectorInstrumentationPublic::hasFrontends());
 
-    RefPtr agents = InspectorInstrumentation::instrumentingAgents(protect(canvasRenderingContext.canvasBase().scriptExecutionContext()).get());
+    RefPtr agents = InspectorInstrumentation::instrumentingAgents(protect(protect(canvasRenderingContext.canvasBase())->scriptExecutionContext()).get());
     ASSERT(agents);
     if (!agents)
         return nullptr;
@@ -48,6 +52,21 @@ static InspectorCanvasAgent* enabledCanvasAgent(CanvasRenderingContext& canvasRe
     return agents->enabledCanvasAgent();
 }
 
+#if ENABLE(WEBGPU)
+static InspectorCanvasAgent* enabledCanvasAgent(GPUDevice& device)
+{
+    ASSERT(InspectorInstrumentationPublic::hasFrontends());
+
+    RefPtr agents = InspectorInstrumentation::instrumentingAgents(protect(device.scriptExecutionContext()));
+    ASSERT(agents);
+    if (!agents)
+        return nullptr;
+
+    ASSERT(agents->enabledCanvasAgent());
+    return agents->enabledCanvasAgent();
+}
+#endif // ENABLE(WEBGPU)
+
 RefPtr<InspectorCanvas> InspectorCanvasCallTracer::enabledInspectorCanvas(CanvasRenderingContext& canvasRenderingContext)
 {
     CheckedPtr canvasAgent = enabledCanvasAgent(canvasRenderingContext);
@@ -55,6 +74,16 @@ RefPtr<InspectorCanvas> InspectorCanvasCallTracer::enabledInspectorCanvas(Canvas
         return nullptr;
     return canvasAgent->findInspectorCanvas(canvasRenderingContext);
 }
+
+#if ENABLE(WEBGPU)
+RefPtr<InspectorCanvas> InspectorCanvasCallTracer::enabledInspectorCanvas(GPUDevice& device)
+{
+    CheckedPtr canvasAgent = enabledCanvasAgent(device);
+    if (!canvasAgent)
+        return nullptr;
+    return canvasAgent->findInspectorCanvas(device);
+}
+#endif
 
 void InspectorCanvasCallTracer::recordAction(CanvasRenderingContext& canvasRenderingContext, String&& name, InspectorCanvasProcessedArguments&& arguments)
 {
@@ -65,7 +94,50 @@ void InspectorCanvasCallTracer::recordAction(CanvasRenderingContext& canvasRende
 void InspectorCanvasCallTracer::recordAction(const CanvasBase& canvasBase, String&& name, InspectorCanvasProcessedArguments&& arguments)
 {
     ASSERT(canvasBase.renderingContext());
-    recordAction(*canvasBase.renderingContext(), WTF::move(name), WTF::move(arguments));
+    Ref context = *canvasBase.renderingContext();
+    recordAction(context, ProcessedArgument { JSON::Value::create(0), RecordingSwizzleType::Canvas }, WTF::move(name), WTF::move(arguments));
 }
+
+void InspectorCanvasCallTracer::recordAction(CanvasRenderingContext& canvasRenderingContext, ProcessedArgument&& receiver, String&& name, ProcessedArguments&& arguments)
+{
+    if (CheckedPtr canvasAgent = enabledCanvasAgent(canvasRenderingContext))
+        canvasAgent->recordAction(canvasRenderingContext, WTF::move(receiver), WTF::move(name), WTF::move(arguments));
+}
+
+#if ENABLE(WEBGPU)
+void InspectorCanvasCallTracer::recordAction(GPUDevice& device, String&& name, InspectorCanvasProcessedArguments&& arguments)
+{
+    if (CheckedPtr canvasAgent = enabledCanvasAgent(device))
+        canvasAgent->recordAction(device, WTF::move(name), WTF::move(arguments));
+}
+
+void InspectorCanvasCallTracer::recordAction(GPUDevice& device, ProcessedArgument&& receiver, String&& name, InspectorCanvasProcessedArguments&& arguments)
+{
+    if (CheckedPtr canvasAgent = enabledCanvasAgent(device))
+        canvasAgent->recordAction(device, WTF::move(receiver), WTF::move(name), WTF::move(arguments));
+}
+#endif // ENABLE(WEBGPU)
+
+void InspectorCanvasCallTracer::recordActionResult(CanvasRenderingContext& canvasRenderingContext, ProcessedArgument&& result)
+{
+    if (CheckedPtr canvasAgent = enabledCanvasAgent(canvasRenderingContext))
+        canvasAgent->recordActionResult(canvasRenderingContext, WTF::move(result));
+}
+
+void InspectorCanvasCallTracer::recordActionResult(const CanvasBase& canvasBase, ProcessedArgument&& result)
+{
+    ASSERT(canvasBase.renderingContext());
+    Ref context = *canvasBase.renderingContext();
+    recordActionResult(context, WTF::move(result));
+}
+
+#if ENABLE(WEBGPU)
+void InspectorCanvasCallTracer::recordActionResult(GPUDevice& device, ProcessedArgument&& result)
+{
+    if (CheckedPtr canvasAgent = enabledCanvasAgent(device))
+        canvasAgent->recordActionResult(device, WTF::move(result));
+}
+#endif
+
 
 } // namespace WebCore

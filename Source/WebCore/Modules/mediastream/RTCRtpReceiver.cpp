@@ -36,6 +36,7 @@
 #include "JSDOMPromiseDeferred.h"
 #include "Logging.h"
 #include "PeerConnectionBackend.h"
+#include "Performance.h"
 #include "RTCEncodedStreamProducer.h"
 #include "RTCRtpCapabilities.h"
 #include "ScriptWrappableInlines.h"
@@ -44,7 +45,7 @@
 namespace WebCore {
 
 #if !RELEASE_LOG_DISABLED
-#define LOGIDENTIFIER_RECEIVER Logger::LogSiteIdentifier(logClassName(), __func__, m_connection->logIdentifier())
+#define LOGIDENTIFIER_RECEIVER Logger::LogSiteIdentifier(logClassName(), __func__, protect(m_connection)->logIdentifier())
 #else
 #define LOGIDENTIFIER_RECEIVER
 #endif
@@ -81,8 +82,19 @@ void RTCRtpReceiver::stop()
     m_track->stopTrack(MediaStreamTrack::StopMode::PostEvent);
 }
 
-void RTCRtpReceiver::getStats(Ref<DeferredPromise>&& promise)
+Vector<RTCRtpContributingSource> RTCRtpReceiver::getContributingSources(ScriptExecutionContext& context) const
 {
+    return m_backend->getContributingSources(Performance::timeResolution(&context));
+}
+
+Vector<RTCRtpSynchronizationSource> RTCRtpReceiver::getSynchronizationSources(ScriptExecutionContext& context) const
+{
+    return m_backend->getSynchronizationSources(Performance::timeResolution(&context));
+}
+
+void RTCRtpReceiver::getStats(Ref<DeferredPromise>&& promiseMoveIn)
+{
+    Ref promise = WTF::move(promiseMoveIn);
     if (!m_connection) {
         promise->reject(ExceptionCode::InvalidStateError);
         return;

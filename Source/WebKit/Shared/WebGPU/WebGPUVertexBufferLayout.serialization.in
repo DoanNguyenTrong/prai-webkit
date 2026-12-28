@@ -20,10 +20,10 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 [AdditionalEncoder=StreamConnectionEncoder] struct WebKit::WebGPU::VertexBufferLayout {
-    WebCore::WebGPU::Size64 arrayStride
-    WebCore::WebGPU::VertexStepMode stepMode
+    uint64_t arrayStride
+    ::WebGPU::VertexStepMode stepMode
     Vector<WebKit::WebGPU::VertexAttribute> attributes
 }
 #endif

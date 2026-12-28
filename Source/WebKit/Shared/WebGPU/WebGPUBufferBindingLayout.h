@@ -25,20 +25,14 @@
 
 #pragma once
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
-#include <WebCore/WebGPUBufferBindingType.h>
-#include <WebCore/WebGPUIntegralTypes.h>
-#include <optional>
+#include <WebCore/WebGPUCppAPI.h>
 
 namespace WebKit::WebGPU {
 
-struct BufferBindingLayout {
-    WebCore::WebGPU::BufferBindingType type { WebCore::WebGPU::BufferBindingType::Uniform };
-    bool hasDynamicOffset { false };
-    WebCore::WebGPU::Size64 minBindingSize { 0 };
-};
+using BufferBindingLayout = ::WebGPU::BufferBindingLayout;
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

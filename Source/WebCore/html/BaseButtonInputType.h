@@ -44,13 +44,15 @@ protected:
     {
     }
     bool dirAutoUsesValue() const override;
+    void attributeChanged(const QualifiedName&) override;
 
 private:
     bool shouldSaveAndRestoreFormControlState() const final;
     bool appendFormData(DOMFormData&) const override;
-    RenderPtr<RenderElement> createInputRenderer(Style::ComputedStyle&&) override;
+    RenderPtr<RenderElement> createInputRenderer(UniqueRef<Style::ComputedStyle>&&) override;
     bool storesValueSeparateFromAttribute() final;
     void setValue(const String&, bool, TextFieldEventBehavior, TextControlSetValueSelection) final;
+    void createShadowSubtree() final;
 };
 
 } // namespace WebCore

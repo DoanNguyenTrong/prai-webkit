@@ -26,6 +26,8 @@
 #include "config.h"
 #include "WebBackForwardCacheEntry.h"
 
+#include "APIWebsitePolicies.h"
+#include "FrameProcess.h"
 #include "Logging.h"
 #include "SuspendedPageProxy.h"
 #include "WebBackForwardCache.h"
@@ -34,6 +36,7 @@
 #include "WebFrameProxy.h"
 #include "WebProcessMessages.h"
 #include "WebProcessProxy.h"
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebKit {
@@ -102,15 +105,11 @@ RefPtr<WebProcessProxy> WebBackForwardCacheEntry::process() const
 HashSet<Ref<WebProcessProxy>> WebBackForwardCacheEntry::iframeProcesses() const
 {
     HashSet<Ref<WebProcessProxy>> result;
-    for (Ref<WebFrameProxy> root : m_cachedChildren) {
+    for (Ref<WebFrameProxy> root : borrow(m_cachedChildren)) {
         result.add(Ref { root->process() });
         for (RefPtr frame = root->traverseNext().frame; frame; frame = frame->traverseNext().frame)
             result.add(Ref { frame->process() });
     }
-
-    if (RefPtr suspendedPage = m_suspendedPage; suspendedPage && suspendedPage->suspendedFrameItemID() == m_backForwardFrameItemID)
-        result.addAll(suspendedPage->iframeProcesses());
-
     return result;
 }
 
@@ -120,6 +119,18 @@ HashSet<Ref<WebProcessProxy>> WebBackForwardCacheEntry::allProcesses() const
     if (RefPtr mainProcess = process())
         result.add(mainProcess.releaseNonNull());
     return result;
+}
+
+void WebBackForwardCacheEntry::setMainFrameProcess(FrameProcess& frameProcess)
+{
+    ASSERT(!m_suspendedPage);
+    ASSERT(frameProcess.process().coreProcessIdentifier() == m_processIdentifier);
+    m_mainFrameProcess = frameProcess;
+}
+
+void WebBackForwardCacheEntry::setWebsitePolicies(RefPtr<API::WebsitePolicies>&& websitePolicies)
+{
+    m_websitePolicies = WTF::move(websitePolicies);
 }
 
 void WebBackForwardCacheEntry::setCachedChildren(Vector<Ref<WebFrameProxy>>&& children)
@@ -134,7 +145,7 @@ std::pair<Vector<Ref<WebFrameProxy>>, Vector<Ref<WebProcessProxy>>> WebBackForwa
     auto children = std::exchange(m_cachedChildren, { });
     Vector<Ref<WebProcessProxy>> processes;
     HashSet<WebCore::ProcessIdentifier> visited;
-    for (auto& root : children) {
+    for (auto& root : borrow(children)) {
         Ref rootProcess = root->process();
         if (visited.add(rootProcess->coreProcessIdentifier()).isNewEntry)
             processes.append(WTF::move(rootProcess));
@@ -149,7 +160,7 @@ std::pair<Vector<Ref<WebFrameProxy>>, Vector<Ref<WebProcessProxy>>> WebBackForwa
 
 bool WebBackForwardCacheEntry::referencesIframeProcess(WebCore::ProcessIdentifier processIdentifier) const
 {
-    for (Ref<WebFrameProxy> root : m_cachedChildren) {
+    for (Ref<WebFrameProxy> root : borrow(m_cachedChildren)) {
         if (root->process().coreProcessIdentifier() == processIdentifier)
             return true;
         for (RefPtr frame = root->traverseNext().frame; frame; frame = frame->traverseNext().frame) {
@@ -171,7 +182,7 @@ void WebBackForwardCacheEntry::expirationTimerFired()
 {
     ASSERT(m_backForwardItemID);
     ASSERT(m_backForwardFrameItemID);
-    RELEASE_LOG(BackForwardCache, "%p - WebBackForwardCacheEntry::expirationTimerFired backForwardItemID=%s backForwardFrameItemID=%s, hasSuspendedPage=%d", this, m_backForwardItemID->toString().utf8().data(), m_backForwardFrameItemID->toString().utf8().data(), !!m_suspendedPage);
+    RELEASE_LOG(BackForwardCache, "%p - WebBackForwardCacheEntry::expirationTimerFired backForwardItemID=%s backForwardFrameItemID=%s, hasSuspendedPage=%d", this, m_backForwardItemID->toString(), m_backForwardFrameItemID->toString(), !!m_suspendedPage);
     RefPtr item = WebBackForwardListFrameItem::itemForID(*m_backForwardItemID, *m_backForwardFrameItemID);
     ASSERT(item);
     if (RefPtr backForwardCache = m_backForwardCache.get()) {

@@ -37,10 +37,11 @@
 #include "MemoryIndexCursor.h"
 #include "MemoryObjectStore.h"
 #include "MemoryObjectStoreCursor.h"
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/text/TextStream.h>
 
-namespace WebCore {
-namespace IDBServer {
+namespace WebCore::IDBServer {
 
 // The IndexedDB spec states the maximum value you can get from the key generator is 2^53.
 constexpr uint64_t maxGeneratedKeyValue = 0x20000000000000;
@@ -87,10 +88,10 @@ IDBError MemoryIDBBackingStore::beginTransaction(const IDBTransactionInfo& info)
 
     // VersionChange transactions are scoped to "every object store".
     if (transaction->isVersionChange()) {
-        for (auto& objectStore : m_objectStoresByIdentifier.values())
+        for (Ref objectStore : borrow(m_objectStoresByIdentifier).values())
             transaction->addExistingObjectStore(objectStore);
     } else if (transaction->isWriting()) {
-        for (auto& iterator : m_objectStoresByName) {
+        for (auto& iterator : borrow(m_objectStoresByName)) {
             if (info.objectStores().contains(iterator.key))
                 transaction->addExistingObjectStore(Ref { iterator.value });
         }
@@ -103,7 +104,7 @@ IDBError MemoryIDBBackingStore::beginTransaction(const IDBTransactionInfo& info)
 
 IDBError MemoryIDBBackingStore::abortTransaction(const IDBResourceIdentifier& transactionIdentifier)
 {
-    LOG(IndexedDB, "MemoryIDBBackingStore::abortTransaction - %s", transactionIdentifier.loggingString().utf8().data());
+    LOG_WITH_STREAM(IndexedDB, stream << "MemoryIDBBackingStore::abortTransaction - "_s << transactionIdentifier.loggingString());
 
     auto transaction = m_transactions.take(transactionIdentifier);
     if (!transaction)
@@ -116,7 +117,7 @@ IDBError MemoryIDBBackingStore::abortTransaction(const IDBResourceIdentifier& tr
 
 IDBError MemoryIDBBackingStore::commitTransaction(const IDBResourceIdentifier& transactionIdentifier)
 {
-    LOG(IndexedDB, "MemoryIDBBackingStore::commitTransaction - %s", transactionIdentifier.loggingString().utf8().data());
+    LOG_WITH_STREAM(IndexedDB, stream << "MemoryIDBBackingStore::commitTransaction - "_s << transactionIdentifier.loggingString());
 
     auto transaction = m_transactions.take(transactionIdentifier);
     if (!transaction)
@@ -129,7 +130,7 @@ IDBError MemoryIDBBackingStore::commitTransaction(const IDBResourceIdentifier& t
 
 IDBError MemoryIDBBackingStore::createObjectStore(const IDBResourceIdentifier& transactionIdentifier, const IDBObjectStoreInfo& info)
 {
-    LOG(IndexedDB, "MemoryIDBBackingStore::createObjectStore - adding OS %s with ID %" PRIu64, info.name().utf8().data(), info.identifier().toRawValue());
+    LOG_WITH_STREAM(IndexedDB, stream << "MemoryIDBBackingStore::createObjectStore - adding OS "_s << info.name() << " with ID "_s << info.identifier().toUInt64());
 
     ASSERT(m_databaseInfo);
     if (m_databaseInfo->hasObjectStore(info.name()))
@@ -555,8 +556,9 @@ IDBError MemoryIDBBackingStore::iterateCursor(const IDBResourceIdentifier& trans
     return IDBError { };
 }
 
-void MemoryIDBBackingStore::registerObjectStore(Ref<MemoryObjectStore>&& objectStore)
+void MemoryIDBBackingStore::registerObjectStore(Ref<MemoryObjectStore>&& objectStoreMoveIn)
 {
+    Ref objectStore = WTF::move(objectStoreMoveIn);
     RELEASE_ASSERT(!m_objectStoresByIdentifier.contains(objectStore->info().identifier()));
     RELEASE_ASSERT(!m_objectStoresByName.contains(objectStore->info().name()));
 
@@ -623,7 +625,7 @@ IDBError MemoryIDBBackingStore::addIndex(const IDBResourceIdentifier& transactio
     auto error = objectStore->addIndex(*transaction, indexInfo);
     if (error.isNull()) {
         objectStoreInfo->addExistingIndex(indexInfo);
-        m_databaseInfo->setMaxIndexID(indexInfo.identifier().toRawValue());
+        m_databaseInfo->setMaxIndexID(indexInfo.identifier().toUInt64());
     }
 
     return error;
@@ -670,7 +672,7 @@ IDBError MemoryIDBBackingStore::updateIndexRecordsWithIndexKey(const IDBResource
     return objectStore->updateIndexRecordsWithIndexKey(*transaction, indexInfo, key, indexKey);
 }
 
-void MemoryIDBBackingStore::forEachObjectStoreRecord(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, Function<void(RecordOrError&&)>&& apply)
+void MemoryIDBBackingStore::forEachObjectStoreRecord(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, NOESCAPE const Function<void(RecordOrError&&)>& apply)
 {
     RefPtr transaction = m_transactions.get(transactionIdentifier);
     if (!transaction) {
@@ -696,5 +698,4 @@ MemoryObjectStore* MemoryIDBBackingStore::objectStoreForName(const String& name)
     return m_objectStoresByName.get(name);
 }
 
-} // namespace IDBServer
-} // namespace WebCore
+} // namespace WebCore::IDBServer

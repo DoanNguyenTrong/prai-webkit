@@ -24,15 +24,24 @@
 #include "GRefPtrGStreamer.h"
 #include "IntSize.h"
 #include <wtf/Forward.h>
-#include <wtf/text/CStringView.h>
+#include <wtf/text/UTF8CStringView.h>
 
 namespace WebCore {
 
 namespace GStreamerCodecUtilities {
 
-std::pair<CStringView, String> parseH264ProfileAndLevel(const String& codec);
-CStringView parseHEVCProfile(const String& codec);
+std::pair<UTF8CStringView, String> parseH264ProfileAndLevel(const String& codec);
+UTF8CStringView parseHEVCProfile(const String& codec);
 std::pair<GRefPtr<GstCaps>, GRefPtr<GstCaps>> capsFromCodecString(const String&, const IntSize&, std::optional<double> frameRate = std::nullopt);
+
+// H.264 profile level validation
+struct H264LevelRequirements {
+    unsigned maxMacroblocksPerSecond;
+    unsigned maxFrameSizeInMacroblocks;
+    unsigned maxBitrate; // in kbps
+};
+
+std::optional<IntSize> adjustToH264ProfileAndLevelConstraints(UTF8CStringView profile, UTF8CStringView level, unsigned width, unsigned height, double fps, H264LevelRequirements&);
 
 } // namespace GStreamerCodecUtilities
 

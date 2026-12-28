@@ -30,16 +30,14 @@
 #include "config.h"
 #include "FontCache.h"
 
-#include "FontCascade.h"
-#include "FontCascadeInlines.h"
+#include "Font.h"
 #include "FontCreationContext.h"
 #include "FontPlatformData.h"
-#include "FontSelector.h"
 #include "Logging.h"
 #include "SystemFontDatabase.h"
 #include "ThreadGlobalData.h"
 #include "WebKitFontFamilyNames.h"
-#include "WorkerOrWorkletThread.h"
+#include <wtf/Borrow.h>
 #include <wtf/Function.h>
 #include <wtf/HashMap.h>
 #include <wtf/MemoryPressureHandler.h>
@@ -47,6 +45,7 @@
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/AtomStringHash.h>
 #include <wtf/text/StringHash.h>
+#include <wtf/text/TextStream.h>
 
 #if ENABLE(OPENTYPE_VERTICAL)
 #include "OpenTypeVerticalData.h"
@@ -76,22 +75,18 @@ inline void add(Hasher& hasher, const FontPlatformDataCacheKey& key)
 
 struct FontPlatformDataCacheKeyHashTraits : public SimpleClassHashTraits<FontPlatformDataCacheKey> {
     static constexpr bool emptyValueIsZero = false;
-    static void NODELETE constructDeletedValue(FontPlatformDataCacheKey& slot)
+    NODELETE static void constructDeletedValue(FontPlatformDataCacheKey& slot)
     {
         new (NotNull, &slot.descriptionKey) FontDescriptionKey(WTF::HashTableDeletedValue);
     }
-    static bool NODELETE isDeletedValue(const FontPlatformDataCacheKey& key)
+    NODELETE static bool isDeletedValue(const FontPlatformDataCacheKey& key)
     {
         return key.descriptionKey.isHashTableDeletedValue();
     }
 };
 
 struct FontDataCacheKeyTraits : WTF::GenericHashTraits<FontPlatformData> {
-#if USE(SKIA)
     static constexpr bool emptyValueIsZero = false;
-#else
-    static constexpr bool emptyValueIsZero = true;
-#endif
 
     static const FontPlatformData& emptyValue()
     {
@@ -102,7 +97,7 @@ struct FontDataCacheKeyTraits : WTF::GenericHashTraits<FontPlatformData> {
     {
         new (NotNull, &slot) FontPlatformData(WTF::HashTableDeletedValue);
     }
-    static bool NODELETE isDeletedValue(const FontPlatformData& value)
+    NODELETE static bool isDeletedValue(const FontPlatformData& value)
     {
         return value.isHashTableDeletedValue();
     }
@@ -223,7 +218,7 @@ FontPlatformData* FontCache::cachedFontPlatformData(const FontDescription& fontD
                 // Look up the key in the hash table again as the previous iterator may have
                 // been invalidated by the recursive call to cachedFontPlatformData().
                 it = m_fontDataCaches->platformData.find(key);
-                ASSERT(it != m_fontDataCaches->platformData.end());
+                RELEASE_ASSERT(it != m_fontDataCaches->platformData.end());
                 if (alternateData)
                     it->value = makeUnique<FontPlatformData>(*alternateData);
             }
@@ -291,9 +286,8 @@ void FontCache::purgeInactiveFontData(unsigned purgeCount)
 {
     LOG(Fonts, "FontCache::purgeInactiveFontData(%u)", purgeCount);
 
-    m_fontCascadeCache.pruneUnreferencedEntries();
-    m_fontCascadeCache.pruneSystemFallbackFonts();
-    m_fontCascadeCache.clearShapedTextCaches();
+    for (CheckedRef observer : m_observers)
+        observer->willPurgeInactiveFontData();
 
 #if PLATFORM(IOS_FAMILY)
     Locker locker { m_fontLock };
@@ -302,7 +296,7 @@ void FontCache::purgeInactiveFontData(unsigned purgeCount)
     while (purgeCount) {
         Vector<Ref<Font>, 20> fontsToDelete;
         for (auto& font : m_fontDataCaches->data.values()) {
-            LOG(Fonts, " trying to purge font %s (has one ref %d)", font->platformData().description().utf8().data(), font->hasOneRef());
+            LOG_WITH_STREAM(Fonts, stream << " trying to purge font "_s << font->platformData().description() << " (has one ref "_s << font->hasOneRef() << ")"_s);
             if (!font->hasOneRef())
                 continue;
             fontsToDelete.append(font.copyRef());
@@ -312,7 +306,7 @@ void FontCache::purgeInactiveFontData(unsigned purgeCount)
         // Fonts may ref other fonts so we loop until there are no changes.
         if (fontsToDelete.isEmpty())
             break;
-        for (auto& font : fontsToDelete) {
+        for (auto& font : borrow(fontsToDelete)) {
             bool success = m_fontDataCaches->data.remove(font->platformData());
             ASSERT_UNUSED(success, success);
 #if ENABLE(OPENTYPE_VERTICAL)
@@ -329,7 +323,7 @@ void FontCache::purgeInactiveFontData(unsigned purgeCount)
 
     LOG(Fonts, " removing %zu keys", keysToRemove.size());
 
-    for (auto& key : keysToRemove)
+    for (auto& key : borrow(keysToRemove))
         m_fontDataCaches->platformData.remove(key);
 
     platformPurgeInactiveFontData();
@@ -344,11 +338,6 @@ RefPtr<OpenTypeVerticalData> FontCache::verticalData(const FontPlatformData& pla
     return addResult.iterator->value;
 }
 #endif
-
-void FontCache::updateFontCascade(const FontCascade& fontCascade)
-{
-    fontCascade.updateFonts(m_fontCascadeCache.retrieveOrAddCachedFonts(fontCascade.fontDescription(), protect(fontCascade.fontSelector())));
-}
 
 size_t FontCache::fontCount()
 {
@@ -368,16 +357,14 @@ size_t FontCache::inactiveFontCount()
     return count;
 }
 
-void FontCache::addClient(FontSelector& client)
+void FontCache::addObserver(FontCacheObserver& observer)
 {
-    ASSERT(!m_clients.contains(client));
-    m_clients.add(client);
+    m_observers.add(observer);
 }
 
-void FontCache::removeClient(FontSelector& client)
+void FontCache::removeObserver(FontCacheObserver& observer)
 {
-    ASSERT(m_clients.contains(client));
-    m_clients.remove(client);
+    m_observers.remove(observer);
 }
 
 void FontCache::invalidate()
@@ -386,7 +373,8 @@ void FontCache::invalidate()
 #if ENABLE(OPENTYPE_VERTICAL)
     m_fontDataCaches->verticalData.clear();
 #endif
-    m_fontCascadeCache.invalidate();
+    for (CheckedRef observer : m_observers)
+        observer->willInvalidateFontCache();
 
     SystemFontDatabase::singleton().invalidate();
 
@@ -394,67 +382,24 @@ void FontCache::invalidate()
 
     ++m_generation;
 
-    for (auto& client : copyToVectorOf<Ref<FontSelector>>(m_clients))
-        client->fontCacheInvalidated();
+    for (CheckedRef observer : m_observers)
+        observer->fontCacheInvalidated();
 
     purgeInactiveFontData();
-}
-
-static Function<void()>& fontCacheInvalidationCallback()
-{
-    static NeverDestroyed<Function<void()>> callback;
-    return callback.get();
-}
-
-void FontCache::registerFontCacheInvalidationCallback(Function<void()>&& callback)
-{
-    fontCacheInvalidationCallback() = WTF::move(callback);
-}
-
-template<typename F>
-static void dispatchToAllFontCaches(F function)
-{
-    ASSERT(isMainThread());
-
-    function(protect(FontCache::forCurrentThread()).get());
-
-    for (Ref thread : WorkerOrWorkletThread::workerOrWorkletThreads()) {
-        thread->runLoop().postTask([function](ScriptExecutionContext&) {
-            if (CheckedPtr fontCache = FontCache::forCurrentThreadIfExists())
-                function(*fontCache);
-        });
-    }
-}
-
-void FontCache::invalidateAllFontCaches(ShouldRunInvalidationCallback shouldRunInvalidationCallback)
-{
-    dispatchToAllFontCaches([](FontCache& fontCache) {
-        fontCache.invalidate();
-    });
-
-    if (shouldRunInvalidationCallback == ShouldRunInvalidationCallback::Yes && fontCacheInvalidationCallback())
-        fontCacheInvalidationCallback()();
 }
 
 void FontCache::releaseNoncriticalMemory()
 {
     purgeInactiveFontData();
-    m_fontCascadeCache.clearMeasurementCaches();
+    for (CheckedRef observer : m_observers)
+        observer->releaseNoncriticalMemory();
     platformReleaseNoncriticalMemory();
 }
 
-void FontCache::releaseNoncriticalMemoryInAllFontCaches()
+void FontCache::releaseCriticalMemory()
 {
-    dispatchToAllFontCaches([](FontCache& fontCache) {
-        fontCache.releaseNoncriticalMemory();
-    });
-}
-
-void FontCache::releaseCriticalMemoryInAllFontCaches()
-{
-    dispatchToAllFontCaches([](FontCache& fontCache) {
-        fontCache.m_fontCascadeCache.clearShapedTextCaches();
-    });
+    for (CheckedRef observer : m_observers)
+        observer->releaseCriticalMemory();
 }
 
 bool FontCache::useBackslashAsYenSignForFamily(const AtomString& family)

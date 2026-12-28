@@ -33,18 +33,16 @@
 #include "StyleColorResolutionState.h"
 #include "StyleComputedStyle.h"
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 Color toStyleColor(const CSS::LightDarkColor& unresolved, ColorResolutionState& state)
 {
     ColorResolutionStateNester nester { state };
 
     Ref<const Document> document = state.document;
-    if (document->useDarkAppearance(CheckedRef { state.style }.ptr()))
+    if (document->useDarkAppearance(state.style.ptr()))
         return toStyleColor(unresolved.darkColor, state);
     return toStyleColor(unresolved.lightColor, state);
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

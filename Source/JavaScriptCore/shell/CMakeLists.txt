@@ -1,4 +1,10 @@
-set(jsc_SOURCES ../jsc.cpp)
+set(jsc_SOURCES
+    StructuredClone.cpp
+    Worker.cpp
+    WorkerChannel.cpp
+
+    ../jsc.cpp
+)
 set(jsc_LIBRARIES ${CMAKE_DL_LIBS})
 set(jsc_FRAMEWORKS
     JavaScriptCore
@@ -22,7 +28,46 @@ if (ENABLE_FUZZILLI)
   list(APPEND jsc_SOURCES ../fuzzilli/Fuzzilli.cpp)
 endif ()
 
+if (ENABLE_JAVASCRIPTCORE_TOOLS)
+    set(mya_SOURCES
+        ../mya/mya.cpp
+
+        ../mya/commands/MyaCommandModules.cpp
+        ../mya/commands/MyaHistoryCommands.cpp
+        ../mya/commands/MyaPrintCommands.cpp
+        ../mya/commands/MyaProcessCommands.cpp
+        ../mya/commands/MyaShellCommands.cpp
+        ../mya/commands/MyaSnapshotCommands.cpp
+        ../mya/commands/MyaThreadCommands.cpp
+
+        ../mya/shell/MyaCommandRegistry.cpp
+        ../mya/shell/MyaHistory.cpp
+        ../mya/shell/MyaSession.cpp
+        ../mya/shell/MyaShell.cpp
+    )
+    set(mya_FRAMEWORKS
+        JavaScriptCore
+        WTF
+        bmalloc
+    )
+
+    set(mya_PRIVATE_INCLUDE_DIRECTORIES
+        $<TARGET_PROPERTY:JavaScriptCore,INCLUDE_DIRECTORIES>
+        ${JAVASCRIPTCORE_DIR}/mya/commands
+        ${JAVASCRIPTCORE_DIR}/mya/shell
+    )
+
+    set(mya_LIBRARIES JavaScriptCoreTools)
+    if (APPLE)
+        list(APPEND mya_LIBRARIES edit)
+    endif ()
+endif ()
+
 WEBKIT_EXECUTABLE_DECLARE(jsc)
+
+if (ENABLE_JAVASCRIPTCORE_TOOLS)
+    WEBKIT_EXECUTABLE_DECLARE(mya)
+endif ()
 
 if (DEVELOPER_MODE)
     set(testapi_SOURCES
@@ -82,6 +127,32 @@ if (DEVELOPER_MODE)
     set(testdfg_PRIVATE_INCLUDE_DIRECTORIES ${jsc_PRIVATE_INCLUDE_DIRECTORIES})
     set(testdfg_FRAMEWORKS ${jsc_FRAMEWORKS})
 
+    if (ENABLE_JAVASCRIPTCORE_TOOLS)
+        set(testLibJSCTools_SOURCES
+            ../corpse/tests/CorpseAddressTest.cpp
+            ../corpse/tests/CorpseByteParserTest.cpp
+            ../corpse/tests/CorpseExportsTrieTest.cpp
+            ../corpse/tests/CorpseMemoryTest.cpp
+            ../corpse/tests/CorpseProcessTest.cpp
+            ../corpse/tests/CorpseRegionTest.cpp
+            ../corpse/tests/CorpseSnapshotTest.cpp
+            ../corpse/tests/CorpseSymbolTest.cpp
+            ../corpse/tests/CorpseThreadTest.cpp
+            ../corpse/tests/LibJSCToolsTestUtilities.cpp
+            ../corpse/tests/testLibJSCTools.cpp
+        )
+        set(testLibJSCTools_DEFINITIONS ${jsc_PRIVATE_DEFINITIONS})
+        set(testLibJSCTools_PRIVATE_INCLUDE_DIRECTORIES
+            ${jsc_PRIVATE_INCLUDE_DIRECTORIES}
+            ${JAVASCRIPTCORE_DIR}/corpse
+        )
+        set(testLibJSCTools_FRAMEWORKS ${jsc_FRAMEWORKS})
+        set(testLibJSCTools_LIBRARIES JavaScriptCoreTools)
+
+        # testLibJSCToolsHelper is a test inspection target. Must NOT link WTF nor JavaScriptCore.
+        set(testLibJSCToolsHelper_SOURCES ../corpse/tests/testLibJSCToolsHelper.cpp)
+    endif ()
+
     set(testwasmdebugger_SOURCES
         ../wasm/debugger/testwasmdebugger.cpp
 
@@ -114,10 +185,26 @@ if (DEVELOPER_MODE)
     WEBKIT_EXECUTABLE_DECLARE(testdfg)
     WEBKIT_EXECUTABLE_DECLARE(testwasmdebugger)
 
+    if (ENABLE_JAVASCRIPTCORE_TOOLS)
+        WEBKIT_EXECUTABLE_DECLARE(testLibJSCTools)
+        WEBKIT_EXECUTABLE_DECLARE(testLibJSCToolsHelper)
+    endif ()
+
     if (COMPILER_IS_GCC_OR_CLANG)
         WEBKIT_ADD_TARGET_CXX_FLAGS(testb3 -Wno-array-bounds)
         WEBKIT_ADD_TARGET_CXX_FLAGS(testair -Wno-array-bounds)
         WEBKIT_ADD_TARGET_CXX_FLAGS(testb3 -Wno-error=stack-exhausted)
+    endif ()
+endif ()
+
+add_custom_target(jsc-all DEPENDS jsc)
+if (ENABLE_JAVASCRIPTCORE_TOOLS)
+    add_dependencies(jsc-all mya)
+endif ()
+if (DEVELOPER_MODE)
+    add_dependencies(jsc-all testapi testRegExp testmasm testb3 testair testdfg testwasmdebugger)
+    if (ENABLE_JAVASCRIPTCORE_TOOLS)
+        add_dependencies(jsc-all testLibJSCTools)
     endif ()
 endif ()
 
@@ -129,6 +216,14 @@ if (SHOULD_INSTALL_JS_SHELL)
     install(TARGETS jsc DESTINATION "${LIBEXEC_INSTALL_DIR}")
 endif ()
 
+if (ENABLE_JAVASCRIPTCORE_TOOLS)
+    WEBKIT_EXECUTABLE(mya)
+
+    if (SHOULD_INSTALL_JS_SHELL)
+        install(TARGETS mya DESTINATION "${LIBEXEC_INSTALL_DIR}")
+    endif ()
+endif ()
+
 if (DEVELOPER_MODE)
     WEBKIT_EXECUTABLE(testapi)
     WEBKIT_EXECUTABLE(testRegExp)
@@ -137,6 +232,12 @@ if (DEVELOPER_MODE)
     WEBKIT_EXECUTABLE(testair)
     WEBKIT_EXECUTABLE(testdfg)
     WEBKIT_EXECUTABLE(testwasmdebugger)
+
+    if (ENABLE_JAVASCRIPTCORE_TOOLS)
+        WEBKIT_EXECUTABLE(testLibJSCTools)
+        WEBKIT_EXECUTABLE(testLibJSCToolsHelper)
+        add_dependencies(testLibJSCTools testLibJSCToolsHelper)
+    endif ()
 
     WEBKIT_ADD_PREFIX_HEADER(testapi ../JavaScriptCorePrefix.h PREFIX_NO_CODEGEN PREFIX_LANGUAGES CXX)
     WEBKIT_REUSE_PREFIX_HEADER(testb3 testapi ../JavaScriptCorePrefix.h PREFIX_LANGUAGES CXX)

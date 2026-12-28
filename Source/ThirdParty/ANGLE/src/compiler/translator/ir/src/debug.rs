@@ -254,25 +254,28 @@ fn image_type_str(basic_type: ImageBasicType, image_type: ImageType) -> String {
     format!("{prefix}{base_name}{suffix}{multisample_suffix}{array_suffix}{shadow_suffix}")
 }
 
-fn name_str(name: &Name, temp_prefix: &'static str, user_prefix: &'static str, id: u32) -> String {
+fn name_str(
+    name: &Name,
+    temp_prefix: &'static IrStr,
+    user_prefix: &'static IrStr,
+    id: u32,
+) -> String {
     // Some names are expected to be output exactly, and are known to be unique.  Others will
     // be disambiguated with an `_N` suffix if they clash with any other name in text outputs.
-    format!(
-        "'{}{}{}'",
-        match name.source {
-            NameSource::ShaderInterface => user_prefix,
-            NameSource::Temporary => temp_prefix,
-            _ => "",
-        },
-        name.name,
-        if name.source == NameSource::Temporary {
-            format!("_{id}")
-        } else if let Some(suffix) = name.suffix {
-            format!("_{}", suffix)
-        } else {
-            "".to_string()
-        }
-    )
+    let prefix = match name.source {
+        NameSource::ShaderInterface => user_prefix,
+        NameSource::Temporary => temp_prefix,
+        _ => b"",
+    };
+    let prefix = prefix.escape_ascii();
+    let base = name.name.escape_ascii();
+    if name.source == NameSource::Temporary {
+        format!("'{prefix}{base}_{id}'")
+    } else if let Some(suffix) = &name.suffix {
+        format!("'{prefix}{base}_{}'", suffix.escape_ascii())
+    } else {
+        format!("'{prefix}{base}'")
+    }
 }
 
 fn block_storage_str(storage: BlockStorage) -> String {
@@ -401,10 +404,15 @@ fn append_decorations(
 }
 
 fn field_str(field: &Field, index: usize) -> String {
+    let built_in = field
+        .built_in
+        .map(|built_in| format!(" <{}>", built_in_str(built_in)))
+        .unwrap_or("".to_string());
     let mut result = format!(
-        "{}: {}",
+        "{}: {}{}",
         name_str(&field.name, TEMP_STRUCT_FIELD_PREFIX, USER_VARIABLE_PREFIX, index as u32),
-        type_id_str(field.type_id)
+        type_id_str(field.type_id),
+        built_in,
     );
     append_decorations(&mut result, field.precision, field.precise, &field.decorations);
     result
@@ -713,6 +721,11 @@ fn built_in_opcode_str(op: BuiltInOpCode) -> &'static str {
         BuiltInOpCode::InterpolateAtCenter => "InterpolateAtCenter",
         BuiltInOpCode::Saturate => "Saturate",
         BuiltInOpCode::LoopForwardProgress => "LoopForwardProgress",
+        BuiltInOpCode::ConvertFromUniformLayout => "ConvertFromUniformLayout",
+        BuiltInOpCode::ModfFract => "ModfFract",
+        BuiltInOpCode::ModfWhole => "ModfWhole",
+        BuiltInOpCode::FrexpFract => "FrexpFract",
+        BuiltInOpCode::FrexpExp => "FrexpExp",
     }
 }
 
@@ -945,7 +958,10 @@ fn dump_shader_properties(ir_meta: &IRMeta, result: &mut String) {
             append_on_new_line(result, gs_invocations_str(ir_meta.get_gs_invocations()), 0);
             append_on_new_line(result, gs_max_vertices_str(ir_meta.get_gs_max_vertices()), 0);
         }
-        _ => {}
+        ShaderType::Compute => {
+            let s = ir_meta.get_compute_local_size();
+            append_on_new_line(result, format!("[Local Size: {}x{}x{}]", s[0], s[1], s[2]), 0);
+        }
     };
 }
 

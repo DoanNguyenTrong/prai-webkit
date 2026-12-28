@@ -72,13 +72,14 @@ void MessagePortChannelProviderImpl::messagePortClosed(const MessagePortIdentifi
 {
     ensureOnMainThread([weakRegistry = WeakPtr { m_registry }, local] {
         if (CheckedPtr registry = weakRegistry.get())
-            registry->didCloseMessagePort(local);
+            registry->didCloseMessagePort(local, MessagePortStatus::Closed);
     });
 }
 
 void MessagePortChannelProviderImpl::postMessageToRemote(MessageWithMessagePorts&& message, const MessagePortIdentifier& remoteTarget)
 {
     ensureOnMainThread([weakRegistry = WeakPtr { m_registry }, message = WTF::move(message), remoteTarget]() mutable {
+        ASSERT(!MessagePort::takesOnlyDirectMessages(remoteTarget));
         CheckedPtr registry = weakRegistry.get();
         if (!registry)
             return;

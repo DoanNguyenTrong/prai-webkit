@@ -28,6 +28,7 @@
 #if ENABLE(SPEECH_SYNTHESIS)
 
 #include "EventTargetInterfaces.h"
+#include "MediaCanStartListener.h"
 #include "PlatformSpeechSynthesisUtterance.h"
 #include "PlatformSpeechSynthesizer.h"
 #include "SpeechSynthesisClient.h"
@@ -36,6 +37,7 @@
 #include "SpeechSynthesisVoice.h"
 #include <wtf/Deque.h>
 #include <wtf/RefCounted.h>
+#include <wtf/UniqueRef.h>
 
 namespace WebCore {
 
@@ -43,7 +45,7 @@ class Document;
 class PlatformSpeechSynthesizerClient;
 class SpeechSynthesisVoice;
 
-class SpeechSynthesis : public PlatformSpeechSynthesizerClient, public SpeechSynthesisClientObserver, public RefCounted<SpeechSynthesis>, public ActiveDOMObject, public EventTarget {
+class SpeechSynthesis : public PlatformSpeechSynthesizerClient, public SpeechSynthesisClientObserver, public RefCounted<SpeechSynthesis>, public ActiveDOMObject, public EventTarget, private MediaCanStartListener {
     WTF_MAKE_TZONE_ALLOCATED(SpeechSynthesis);
 public:
     static Ref<SpeechSynthesis> create(ScriptExecutionContext&);
@@ -54,9 +56,9 @@ public:
     void deref() const final { RefCounted::deref(); }
     USING_CAN_MAKE_WEAKPTR(EventTarget);
 
-    bool NODELETE pending() const;
-    bool NODELETE speaking() const;
-    bool NODELETE paused() const;
+    NODELETE bool pending() const;
+    NODELETE bool speaking() const;
+    NODELETE bool paused() const;
 
     void speak(SpeechSynthesisUtterance&);
     void cancel();
@@ -102,14 +104,19 @@ private:
     // ActiveDOMObject
     void suspend(ReasonForSuspension) final;
     void stop() final;
-    bool NODELETE virtualHasPendingActivity() const final;
+    NODELETE bool virtualHasPendingActivity() const final;
+
+    // MediaCanStartListener
+    void mediaCanStart(Document&) final;
 
     void startSpeakingImmediately(SpeechSynthesisUtterance&);
+    void startSpeakingOrWaitUntilMediaCanStart(SpeechSynthesisUtterance&);
+    void stopWaitingUntilMediaCanStart();
     void handleSpeakingCompleted(SpeechSynthesisUtterance&, bool errorOccurred);
     void stopPlatformSpeech();
 
     // EventTarget
-    ScriptExecutionContext* NODELETE scriptExecutionContext() const final;
+    NODELETE ScriptExecutionContext* scriptExecutionContext() const final;
     enum EventTargetInterfaceType eventTargetInterface() const final { return EventTargetInterfaceType::SpeechSynthesis; }
     void refEventTarget() final { ref(); }
     void derefEventTarget() final { deref(); }
@@ -117,16 +124,17 @@ private:
 
     PlatformSpeechSynthesizer& ensurePlatformSpeechSynthesizer();
 
-    SpeechSynthesisUtterance* NODELETE currentSpeechUtterance();
+    NODELETE SpeechSynthesisUtterance* currentSpeechUtterance();
 
     RefPtr<PlatformSpeechSynthesizer> m_platformSpeechSynthesizer;
     std::optional<Vector<Ref<SpeechSynthesisVoice>>> m_voiceList;
     std::unique_ptr<SpeechSynthesisUtteranceActivity> m_currentSpeechUtterance;
-    Deque<Ref<SpeechSynthesisUtterance>> m_utteranceQueue;
+    Deque<UniqueRef<SpeechSynthesisUtteranceActivity>> m_utteranceQueue;
     bool m_isPaused;
     BehaviorRestrictions m_restrictions;
     WeakPtr<SpeechSynthesisClient> m_speechSynthesisClient;
     bool m_hasEventListener { false };
+    bool m_isWaitingUntilMediaCanStart { false };
 };
 
 } // namespace WebCore

@@ -31,21 +31,20 @@
 #include <WebCore/StylePrimitiveNumericTypes.h>
 #include <WebCore/StyleShadow.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 struct BoxShadow {
     Color color;
-    SpaceSeparatedPoint<Length<CSS::AllUnzoomed>> location;
-    Length<CSS::NonnegativeUnzoomed> blur;
-    Length<CSS::AllUnzoomed> spread;
+    SpaceSeparatedPoint<Length<>> location;
+    Length<CSS::Nonnegative> blur;
+    Length<> spread;
     std::optional<CSS::Keyword::Inset> inset;
     bool isWebkitBoxShadow;
 
     bool operator==(const BoxShadow&) const = default;
 };
 
-template<size_t I> const auto& get(const BoxShadow& value)
+template<size_t I> const auto& get(const BoxShadow& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.color;
@@ -86,7 +85,7 @@ template<> struct Blending<BoxShadow> {
 };
 
 template<> struct Blending<BoxShadows> {
-    auto canBlend(const BoxShadows&, const BoxShadows&, CompositeOperation) -> bool;
+    NODELETE bool canBlend(const BoxShadows&, const BoxShadows&, CompositeOperation);
     constexpr auto requiresInterpolationForAccumulativeIteration(const BoxShadows&, const BoxShadows&) -> bool { return true; }
     auto blend(const BoxShadows&, const BoxShadows&, const Style::ComputedStyle&, const Style::ComputedStyle&, const BlendingContext&) -> BoxShadows;
 };
@@ -108,8 +107,7 @@ inline LayoutUnit paintingSpread(const BoxShadow& shadow, const Style::ZoomFacto
     return LayoutUnit { shadow.spread.resolveZoom(zoomFactor) };
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style
 
 DEFINE_SPACE_SEPARATED_TUPLE_LIKE_CONFORMANCE(WebCore::Style::BoxShadow, 5)
 DEFINE_VARIANT_LIKE_CONFORMANCE(WebCore::Style::BoxShadows)

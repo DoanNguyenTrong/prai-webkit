@@ -25,12 +25,14 @@
 
 #pragma once
 
+#include <new>
 #include <type_traits>
 #include <utility>
 #include <wtf/AlignedStorage.h>
 #include <wtf/ForbidHeapAllocation.h>
 #include <wtf/MainThread.h>
 #include <wtf/RefCounted.h>
+#include <wtf/RefPtr.h>
 
 // NeverDestroyed is a smart-pointer-like class that ensures that the destructor
 // for the given object is never called, but doesn't use the heap to allocate it.
@@ -53,14 +55,14 @@ struct AnyThreadsAccessTraits {
 struct MainThreadAccessTraits {
     static void assertAccess()
     {
-        ASSERT(isMainThread());
+        ASSERT_WITH_SECURITY_IMPLICATION(isMainThread());
     }
 };
 
 struct MainRunLoopAccessTraits {
     static void assertAccess()
     {
-        ASSERT(isMainRunLoop());
+        ASSERT_WITH_SECURITY_IMPLICATION(isMainRunLoop());
     }
 };
 
@@ -72,24 +74,27 @@ public:
     template<typename... Args> NeverDestroyed(Args&&... args)
     {
         AccessTraits::assertAccess();
-        MaybeRelax<T>(new (storagePointer()) T(std::forward<Args>(args)...));
+        new (storagePointer()) T(std::forward<Args>(args)...);
     }
 
     NeverDestroyed(NeverDestroyed&& other)
     {
         AccessTraits::assertAccess();
-        MaybeRelax<T>(new (storagePointer()) T(WTF::move(*other.storagePointer())));
+        new (storagePointer()) T(WTF::move(*other.objectPointer()));
     }
 
-    operator T&() { return *storagePointer(); }
-    T& get() { return *storagePointer(); }
+    operator T&() LIFETIME_BOUND { return *objectPointer(); }
+    T& get() LIFETIME_BOUND { return *objectPointer(); }
 
-    T* operator->() { return storagePointer(); }
+    T* operator->() LIFETIME_BOUND { return objectPointer(); }
 
-    operator const T&() const { return *storagePointer(); }
-    const T& get() const { return *storagePointer(); }
+    operator const T&() const LIFETIME_BOUND { return *objectPointer(); }
+    const T& get() const LIFETIME_BOUND { return *objectPointer(); }
 
-    const T* operator->() const { return storagePointer(); }
+    const T* operator->() const LIFETIME_BOUND { return objectPointer(); }
+
+    using RawPointerType = typename Detail::RefPtrRawPointer<std::remove_const_t<T>>::Type;
+    operator RawPointerType() const requires Detail::RefPtrRawPointer<std::remove_const_t<T>>::isRefPtr { return objectPointer()->get(); }
 
 private:
     using PointerType = typename std::remove_const<T>::type*;
@@ -100,12 +105,8 @@ private:
         return const_cast<PointerType>(m_storage.get());
     }
 
-    template<typename PtrType, bool ShouldRelax = std::is_base_of<RefCountedBase, PtrType>::value> struct MaybeRelax {
-        explicit MaybeRelax(PtrType*) { }
-    };
-    template<typename PtrType> struct MaybeRelax<PtrType, true> {
-        explicit MaybeRelax(PtrType* ptr) { ptr->relaxAdoptionRequirement(); }
-    };
+    // Only valid once T has been constructed in m_storage.
+    PointerType objectPointer() const { return std::launder(storagePointer()); }
 
     // FIXME: Investigate whether we should allocate a hunk of virtual memory
     // and hand out chunks of it to NeverDestroyed instead, to reduce fragmentation.
@@ -135,18 +136,21 @@ public:
 #if ASSERT_ENABLED
         m_isConstructed = true;
 #endif
-        MaybeRelax<T>(new (storagePointerWithoutAccessCheck()) T(std::forward<Args>(args)...));
+        new (storagePointerWithoutAccessCheck()) T(std::forward<Args>(args)...);
     }
 
-    operator T&() { return *storagePointer(); }
-    T& get() { return *storagePointer(); }
+    operator T&() LIFETIME_BOUND { return *objectPointer(); }
+    T& get() LIFETIME_BOUND { return *objectPointer(); }
 
-    T* operator->() { return storagePointer(); }
+    T* operator->() LIFETIME_BOUND { return objectPointer(); }
 
-    operator const T&() const { return *storagePointer(); }
-    const T& get() const { return *storagePointer(); }
+    operator const T&() const LIFETIME_BOUND { return *objectPointer(); }
+    const T& get() const LIFETIME_BOUND { return *objectPointer(); }
 
-    const T* operator->() const { return storagePointer(); }
+    const T* operator->() const LIFETIME_BOUND { return objectPointer(); }
+
+    using RawPointerType = typename Detail::RefPtrRawPointer<std::remove_const_t<T>>::Type;
+    operator RawPointerType() const requires Detail::RefPtrRawPointer<std::remove_const_t<T>>::isRefPtr { return objectPointer()->get(); }
 
 #if ASSERT_ENABLED
     bool isConstructed() const { return m_isConstructed; }
@@ -167,12 +171,8 @@ private:
         return storagePointerWithoutAccessCheck();
     }
 
-    template<typename PtrType, bool ShouldRelax = std::is_base_of<RefCountedBase, PtrType>::value> struct MaybeRelax {
-        explicit MaybeRelax(PtrType*) { }
-    };
-    template<typename PtrType> struct MaybeRelax<PtrType, true> {
-        explicit MaybeRelax(PtrType* ptr) { ptr->relaxAdoptionRequirement(); }
-    };
+    // Only valid once T has been constructed in m_storage.
+    PointerType objectPointer() const { return std::launder(storagePointer()); }
 
 #if ASSERT_ENABLED
     // LazyNeverDestroyed objects are always static, so this variable is initialized to false.

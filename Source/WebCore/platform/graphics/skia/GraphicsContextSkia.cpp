@@ -28,11 +28,13 @@
 
 #if USE(SKIA)
 #include "AffineTransform.h"
+#include "ColorSpaceSkia.h"
 #include "FloatRect.h"
 #include "FloatRoundedRect.h"
 #include "FontRenderOptions.h"
 #include "GLContext.h"
 #include "ImageBuffer.h"
+#include "ImageBufferSkiaAcceleratedBackend.h"
 #include "IntRect.h"
 #include "NativeImage.h"
 #include "NotImplemented.h"
@@ -69,12 +71,53 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 
 namespace WebCore {
 
+static sk_sp<SkColorSpace> skColorSpaceForColorSpace(ColorSpaceName colorSpace)
+{
+    switch (colorSpace) {
+    case ColorSpaceName::SRGB:
+        return sRGBColorSpaceSingleton();
+    case ColorSpaceName::LinearSRGB:
+    case ColorSpaceName::ExtendedLinearSRGB:
+        return linearSRGBColorSpaceSingleton();
+#if ENABLE(DESTINATION_COLOR_SPACE_DISPLAY_P3)
+    case ColorSpaceName::DisplayP3:
+    case ColorSpaceName::ExtendedDisplayP3:
+        return displayP3ColorSpaceSingleton();
+    case ColorSpaceName::LinearDisplayP3:
+    case ColorSpaceName::ExtendedLinearDisplayP3:
+        return linearDisplayP3ColorSpaceSingleton();
+#endif
+    default:
+        break;
+    }
+    return nullptr;
+}
+
+static std::pair<SkColor4f, sk_sp<SkColorSpace>> skColor4fAndColorSpaceForColor(const Color& color)
+{
+    auto [colorSpace, components] = color.colorSpaceAndResolvedColorComponents();
+    if (auto skColorSpace = skColorSpaceForColorSpace(colorSpace)) {
+        auto [r, g, b, a] = components;
+        return { SkColor4f { r, g, b, a }, skColorSpace };
+    }
+
+    // Fall back to a clamped sRGB for color spaces without a direct Skia-managed
+    // representation yet.
+    return { SkColor4f::FromColor(SkColor(color)), nullptr };
+}
+
+static void setPaintColor(SkPaint& paint, const Color& color)
+{
+    auto [skColor, skColorSpace] = skColor4fAndColorSpaceForColor(color);
+    paint.setColor4f(skColor, skColorSpace.get());
+}
+
 GraphicsContextSkia::GraphicsContextSkia(SkCanvas& canvas, RenderingMode renderingMode, RenderingPurpose renderingPurpose, CompletionHandler<void()>&& destroyNotify)
     : m_canvas(canvas)
     , m_renderingMode(renderingMode)
     , m_renderingPurpose(renderingPurpose)
     , m_destroyNotify(WTF::move(destroyNotify))
-    , m_colorSpace(canvas.imageInfo().colorSpace() ? DestinationColorSpace(canvas.imageInfo().refColorSpace()) : DestinationColorSpace::SRGB())
+    , m_colorSpace(canvas.imageInfo().colorSpace() ? ColorSpace(canvas.imageInfo().refColorSpace()) : ColorSpace::SRGB())
 {
 }
 
@@ -100,7 +143,7 @@ SkCanvas* GraphicsContextSkia::platformContext() const
     return &m_canvas;
 }
 
-const DestinationColorSpace& GraphicsContextSkia::colorSpace() const
+const ColorSpace& GraphicsContextSkia::colorSpace() const
 {
     return m_colorSpace;
 }
@@ -148,14 +191,15 @@ void GraphicsContextSkia::save(GraphicsContextState::Purpose purpose)
     m_canvas.save();
 }
 
-void GraphicsContextSkia::restore(GraphicsContextState::Purpose purpose)
+bool GraphicsContextSkia::restore(GraphicsContextState::Purpose purpose)
 {
-    if (!stackSize())
-        return;
+    if (!canRestore(purpose))
+        return false;
 
     GraphicsContext::restore(purpose);
     m_canvas.restore();
     popSkiaState();
+    return true;
 }
 
 // Draws a filled rectangle with a stroked border.
@@ -226,7 +270,7 @@ sk_sp<SkImage> GraphicsContextSkia::imageForCurrentThread(const sk_sp<SkImage>& 
     return imageInThisThread->makeRasterImage(grContext);
 }
 
-void GraphicsContextSkia::drawNativeImage(const NativeImage& nativeImage, const FloatRect& destRect, const FloatRect& srcRect, ImagePaintingOptions options)
+void GraphicsContextSkia::drawNativeImage(const NativeImage& nativeImage, const FloatRect& destRect, const FloatRect& srcRect, RasterDrawingOptions options)
 {
     auto image = nativeImage.platformImage();
     if (!image)
@@ -278,21 +322,20 @@ void GraphicsContextSkia::drawNativeImage(const NativeImage& nativeImage, const 
     auto imageInThisThread = imageForCurrentThread(image);
     if (m_threadSafeGrContext)
         imageInThisThread = SkiaUtilities::createPromiseImageIfNeeded(imageInThisThread, m_threadSafeGrContext);
-    else
-        trackAcceleratedRenderingFenceIfNeeded(imageInThisThread, nativeImage.grContext());
 
     // 'imageForDrawing' references the incoming image (or if it's not directly accessible in this thread the 'imageInThisThread' which is).
     // However, if we have to make a raster copy (see the hasDropShadow() case below), then imageForDrawing will point to the raster copy instead.
     // This is the image we have to pass on to m_canvas.drawImageRect(...) below.
     auto* imageForDrawing = imageInThisThread.get();
+    auto samplingOptions = toSkSamplingOptions(imageInterpolationQualityForOptions(options));
 
     if (hasDropShadow()) {
         inExtraTransparencyLayer = drawOutsetShadow(paint, [&](const SkPaint& paint) {
-            m_canvas.drawImageRect(imageForDrawing, normalizedSrcRect, normalizedDestRect, toSkSamplingOptions(m_state.imageInterpolationQuality()), &paint, clampingConstraint);
+            m_canvas.drawImageRect(imageForDrawing, normalizedSrcRect, normalizedDestRect, samplingOptions, &paint, clampingConstraint);
         });
     }
 
-    m_canvas.drawImageRect(imageForDrawing, normalizedSrcRect, normalizedDestRect, toSkSamplingOptions(m_state.imageInterpolationQuality()), &paint, clampingConstraint);
+    m_canvas.drawImageRect(imageForDrawing, normalizedSrcRect, normalizedDestRect, samplingOptions, &paint, clampingConstraint);
     if (inExtraTransparencyLayer)
         restoreLayer();
 
@@ -310,7 +353,7 @@ void GraphicsContextSkia::drawLine(const FloatPoint& point1, const FloatPoint& p
         return;
 
     SkPaint paint = createStrokePaint();
-    paint.setColor(SkColor(strokeColor().colorWithAlphaMultipliedBy(alpha())));
+    setPaintColor(paint, strokeColor().colorWithAlphaMultipliedBy(alpha()));
 
     const bool isVertical = (point1.x() + strokeThickness() == point2.x());
     float strokeWidth = isVertical ? point2.y() - point1.y() : point2.x() - point1.x();
@@ -502,34 +545,35 @@ sk_sp<SkImageFilter> GraphicsContextSkia::createDropShadowFilterIfNeeded(ShadowS
 
     const auto& state = this->state();
     auto sigma = shadow->radius / 2.0;
+    auto [skShadowColor, skShadowColorSpace] = skColor4fAndColorSpaceForColor(shadowColor);
 
     if (shadowStyle == ShadowStyle::Inset) {
         auto dropShadow = SkImageFilters::DropShadowOnly(offset.width(), offset.height(), sigma, sigma, SK_ColorBLACK, nullptr);
-        return SkImageFilters::ColorFilter(SkColorFilters::Blend(shadowColor, SkBlendMode::kSrcIn), dropShadow);
+        return SkImageFilters::ColorFilter(SkColorFilters::Blend(skShadowColor, skShadowColorSpace, SkBlendMode::kSrcIn), dropShadow);
     }
 
     RELEASE_ASSERT(shadowStyle == ShadowStyle::Outset);
 
     if (!state.shadowsIgnoreTransforms())
-        return SkImageFilters::DropShadowOnly(offset.width(), offset.height(), sigma, sigma, shadowColor, nullptr);
+        return SkImageFilters::DropShadowOnly(offset.width(), offset.height(), sigma, sigma, skShadowColor, skShadowColorSpace, nullptr);
 
     // Fast path: identity CTM doesn't need the transform compensation
     AffineTransform ctm = getCTM(GraphicsContext::IncludeDeviceScale::PossiblyIncludeDeviceScale);
     if (ctm.isIdentity())
-        return SkImageFilters::DropShadowOnly(offset.width(), offset.height(), sigma, sigma, shadowColor, nullptr);
+        return SkImageFilters::DropShadowOnly(offset.width(), offset.height(), sigma, sigma, skShadowColor, skShadowColorSpace, nullptr);
 
     // Ignoring the CTM is practically equal as applying the inverse of
     // the CTM when post-processing the drop shadow.
     if (const std::optional<SkMatrix>& inverse = ctm.inverse()) {
         SkPoint3 p = inverse->mapHomogeneousPoint(SkPoint3::Make(offset.width(), offset.height(), 0));
         sigma = inverse->mapRadius(sigma);
-        return SkImageFilters::DropShadowOnly(p.x(), p.y(), sigma, sigma, shadowColor, nullptr);
+        return SkImageFilters::DropShadowOnly(p.x(), p.y(), sigma, sigma, skShadowColor, skShadowColorSpace, nullptr);
     }
 
     return nullptr;
 }
 
-bool GraphicsContextSkia::drawOutsetShadow(SkPaint& paint, Function<void(const SkPaint&)>&& drawFunction)
+bool GraphicsContextSkia::drawOutsetShadow(SkPaint& paint, NOESCAPE const Function<void(const SkPaint&)>& drawFunction)
 {
     auto shadow = createDropShadowFilterIfNeeded(ShadowStyle::Outset);
     if (!shadow)
@@ -562,12 +606,10 @@ void GraphicsContextSkia::setupFillSource(SkPaint& paint)
     if (auto fillPattern = fillBrush().pattern()) {
         paint.setShader(fillPattern->createPlatformPattern(toSkSamplingOptions(imageInterpolationQuality()), m_threadSafeGrContext));
         paint.setAlphaf(alpha());
-        if (!m_threadSafeGrContext)
-            trackAcceleratedRenderingFenceIfNeeded(*fillPattern);
     } else if (auto fillGradient = fillBrush().gradient())
         paint.setShader(fillGradient->shader(alpha(), fillBrush().gradientSpaceTransform()));
     else
-        paint.setColor(SkColor(fillColor().colorWithAlphaMultipliedBy(alpha())));
+        setPaintColor(paint, fillColor().colorWithAlphaMultipliedBy(alpha()));
 }
 
 SkPaint GraphicsContextSkia::createStrokePaint() const
@@ -586,14 +628,12 @@ SkPaint GraphicsContextSkia::createStrokePaint() const
 
 void GraphicsContextSkia::setupStrokeSource(SkPaint& paint)
 {
-    if (auto strokePattern = strokeBrush().pattern()) {
+    if (auto strokePattern = strokeBrush().pattern())
         paint.setShader(strokePattern->createPlatformPattern(toSkSamplingOptions(imageInterpolationQuality()), m_threadSafeGrContext));
-        if (!m_threadSafeGrContext)
-            trackAcceleratedRenderingFenceIfNeeded(*strokePattern);
-    } else if (auto strokeGradient = strokeBrush().gradient())
+    else if (auto strokeGradient = strokeBrush().gradient())
         paint.setShader(strokeGradient->shader(alpha(), strokeBrush().gradientSpaceTransform()));
     else
-        paint.setColor(SkColor(strokeBrush().color().colorWithAlphaMultipliedBy(alpha())));
+        setPaintColor(paint, strokeBrush().color().colorWithAlphaMultipliedBy(alpha()));
 }
 
 void GraphicsContextSkia::drawSkiaRect(const SkRect& boundaries, SkPaint& paint)
@@ -625,11 +665,11 @@ void GraphicsContextSkia::fillRect(const FloatRect& boundaries, const Color& fil
         return;
 
     SkPaint paint = createFillPaint();
-    paint.setColor(SkColor(fillColor));
+    setPaintColor(paint, fillColor);
     drawSkiaRect(boundaries, paint);
 }
 
-void GraphicsContextSkia::fillRect(const FloatRect& boundaries, Gradient& gradient, const AffineTransform& gradientSpaceTransform, RequiresClipToRect)
+void GraphicsContextSkia::fillRect(const FloatRect& boundaries, const Gradient& gradient, const AffineTransform& gradientSpaceTransform, RequiresClipToRect)
 {
     if (!makeGLContextCurrentIfNeeded())
         return;
@@ -684,33 +724,41 @@ void GraphicsContextSkia::clipPath(const Path& path, WindRule clipRule)
     m_canvas.clipPath(*pathForClip, true);
 }
 
+void GraphicsContextSkia::clipTransformedPath(const AffineTransform& pathTransform, const Path& path, WindRule clipRule)
+{
+    // The clip is stored in device space, so the matrix can be restored afterwards without affecting it.
+    auto matrix = m_canvas.getLocalToDevice();
+    m_canvas.concat(pathTransform);
+    clipPath(path, clipRule);
+    m_canvas.setMatrix(matrix);
+}
+
 IntRect GraphicsContextSkia::clipBounds() const
 {
     return enclosingIntRect(m_canvas.getLocalClipBounds());
 }
 
-void GraphicsContextSkia::clipToImageBuffer(ImageBuffer& buffer, const FloatRect& destRect)
+void GraphicsContextSkia::clipToNativeImage(const NativeImage& nativeImage, const FloatRect& destRect)
 {
-    if (auto nativeImage = nativeImageForDrawing(buffer)) {
-        auto image = nativeImage->platformImage();
-        if (m_threadSafeGrContext)
-            image = SkiaUtilities::createPromiseImageIfNeeded(image, m_threadSafeGrContext);
-        else
-            trackAcceleratedRenderingFenceIfNeeded(image, nativeImage->grContext());
-        auto shader = image->makeShader(SkTileMode::kDecal, SkTileMode::kDecal, { }, SkMatrix::Translate(SkFloatToScalar(destRect.x()), SkFloatToScalar(destRect.y())));
+    auto image = nativeImage.platformImage();
+    if (!image)
+        return;
+    if (m_threadSafeGrContext)
+        image = SkiaUtilities::createPromiseImageIfNeeded(image, m_threadSafeGrContext);
 
-        recordClipIfNeeded({
-            .type = ClipRecord::Type::Shader,
-            .matrix = m_canvas.getTotalMatrix(),
-            .op = SkClipOp::kIntersect,
-            .antialias = false,
-            .rect = { },
-            .path = { },
-            .shader = shader,
-        });
+    auto shader = image->makeShader(SkTileMode::kDecal, SkTileMode::kDecal, { }, SkMatrix::Translate(SkFloatToScalar(destRect.x()), SkFloatToScalar(destRect.y())));
 
-        m_canvas.clipShader(WTF::move(shader));
-    }
+    recordClipIfNeeded({
+        .type = ClipRecord::Type::Shader,
+        .matrix = m_canvas.getTotalMatrix(),
+        .op = SkClipOp::kIntersect,
+        .antialias = false,
+        .rect = { },
+        .path = { },
+        .shader = shader,
+    });
+
+    m_canvas.clipShader(WTF::move(shader));
 }
 
 void GraphicsContextSkia::drawFocusRing(const Path& path, float, const Color& color, float)
@@ -819,14 +867,6 @@ void GraphicsContextSkia::drawDotsForDocumentMarker(const FloatRect& boundaries,
 void GraphicsContextSkia::translate(float x, float y)
 {
     m_canvas.translate(SkFloatToScalar(x), SkFloatToScalar(y));
-}
-
-void GraphicsContextSkia::didUpdateState(GraphicsContextState&)
-{
-}
-
-void GraphicsContextSkia::didUpdateSingleState(GraphicsContextState&, GraphicsContextState::ChangeIndex)
-{
 }
 
 void GraphicsContextSkia::concatCTM(const AffineTransform& ctm)
@@ -1067,6 +1107,21 @@ void GraphicsContextSkia::fillRectWithRoundedHole(const FloatRect& outerRect, co
     m_canvas.drawDRRect(SkRRect::MakeRect(outerRect), innerRRect, paint);
 }
 
+RefPtr<ImageBuffer> GraphicsContextSkia::createImageBuffer(const FloatSize& size, float resolutionScale, const ColorSpace& colorSpace, std::optional<RenderingMode> renderingMode, std::optional<RenderingMethod> renderingMethod, ImageBufferFormat pixelFormat) const
+{
+    // A buffer drawn into an accelerated canvas (e.g. for a canvas filter or layer) is accelerated and uses
+    // MSAA like the canvas, so that its content is antialiased like the rest of the canvas. The buffers of a
+    // CPU canvas are created like other buffers, even when an accelerated one is requested.
+    if (m_renderingPurpose == RenderingPurpose::Canvas && m_renderingMode == RenderingMode::Accelerated && renderingMode.value_or(renderingModeForCompatibleBuffer()) == RenderingMode::Accelerated) {
+        ImageBufferCreationContext creationContext;
+        creationContext.isDrawnIntoCanvas = true;
+        if (auto imageBuffer = ImageBuffer::create<ImageBufferSkiaAcceleratedBackend>(size, resolutionScale, colorSpace, pixelFormat, RenderingPurpose::Unspecified, creationContext))
+            return imageBuffer;
+    }
+
+    return GraphicsContext::createImageBuffer(size, resolutionScale, colorSpace, renderingMode, renderingMethod, pixelFormat);
+}
+
 // FIXME: Make this a GraphicsContextSkia static function, and use it throughout WebCore.
 static sk_sp<SkSurface> createAcceleratedSurface(const IntSize& size)
 {
@@ -1079,14 +1134,15 @@ static sk_sp<SkSurface> createAcceleratedSurface(const IntSize& size)
 
     auto imageInfo = SkImageInfo::Make(size.width(), size.height(), kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
     SkSurfaceProps properties = FontRenderOptions::singleton().createSurfaceProps();
-    auto surface = SkSurfaces::RenderTarget(grContext, skgpu::Budgeted::kNo, imageInfo, PlatformDisplay::sharedDisplay().msaaSampleCount(), kTopLeft_GrSurfaceOrigin, &properties);
+    // No MSAA: the surface is only used to draw an image into a pattern tile.
+    auto surface = SkSurfaces::RenderTarget(grContext, skgpu::Budgeted::kNo, imageInfo, 0, kTopLeft_GrSurfaceOrigin, &properties);
     if (!surface || !surface->getCanvas())
         return nullptr;
 
     return surface;
 }
 
-void GraphicsContextSkia::drawPattern(const NativeImage& nativeImage, const FloatRect& destRect, const FloatRect& tileRect, const AffineTransform& patternTransform, const FloatPoint& phase, const FloatSize& spacing, ImagePaintingOptions options)
+void GraphicsContextSkia::drawPattern(const NativeImage& nativeImage, const FloatRect& destRect, const FloatRect& tileRect, const AffineTransform& patternTransform, const FloatPoint& phase, const FloatSize& spacing, RasterDrawingOptions options)
 {
     if (!patternTransform.isInvertible())
         return;
@@ -1106,7 +1162,7 @@ void GraphicsContextSkia::drawPattern(const NativeImage& nativeImage, const Floa
     SkMatrix phaseMatrix;
     phaseMatrix.setTranslate(phaseOffset.x(), phaseOffset.y());
     SkMatrix shaderMatrix = SkMatrix::Concat(phaseMatrix, patternTransform);
-    auto samplingOptions = toSkSamplingOptions(m_state.imageInterpolationQuality());
+    auto samplingOptions = toSkSamplingOptions(imageInterpolationQualityForOptions(options));
 
     SkPaint paint = createFillPaint();
     paint.setBlendMode(SkiaUtilities::toSkiaBlendMode(options.blendMode(), options.compositeOperator()));
@@ -1126,11 +1182,11 @@ void GraphicsContextSkia::drawPattern(const NativeImage& nativeImage, const Floa
             repeatX = imageSampledRect.x() < 0 || std::trunc(imageSampledRect.right()) > size.width();
             repeatY = imageSampledRect.y() < 0 || std::trunc(imageSampledRect.bottom()) > size.height();
         }
+
         if (m_threadSafeGrContext)
             image = SkiaUtilities::createPromiseImageIfNeeded(image, m_threadSafeGrContext);
+
         paint.setShader(image->makeShader(repeatX ? SkTileMode::kRepeat : SkTileMode::kClamp, repeatY ? SkTileMode::kRepeat : SkTileMode::kClamp, samplingOptions, &shaderMatrix));
-        if (!m_threadSafeGrContext)
-            trackAcceleratedRenderingFenceIfNeeded(image, nativeImage.grContext());
     } else {
         auto tileFloatRectWithSpacing = FloatRect(0, 0, tileRect.width() + spacing.width() / patternTransform.a(), tileRect.height() + spacing.height() / patternTransform.d());
         if (image->isTextureBacked()) {
@@ -1139,14 +1195,12 @@ void GraphicsContextSkia::drawPattern(const NativeImage& nativeImage, const Floa
             auto clipRect = enclosingIntRect(tileFloatRectWithSpacing);
             if (auto surface = createAcceleratedSurface({ clipRect.width(), clipRect.height() })) {
                 surface->getCanvas()->drawImageRect(image, tileRect, dstRect, samplingOptions, nullptr, SkCanvas::kStrict_SrcRectConstraint);
-                auto* recordingContext = surface->recordingContext();
-                auto* grContext = recordingContext ? recordingContext->asDirectContext() : nullptr;
                 auto tileImage = surface->makeImageSnapshot();
+
                 if (m_threadSafeGrContext)
                     tileImage = SkiaUtilities::createPromiseImageIfNeeded(tileImage, m_threadSafeGrContext);
+
                 paint.setShader(tileImage->makeShader(SkTileMode::kRepeat, SkTileMode::kRepeat, samplingOptions, &shaderMatrix));
-                if (!m_threadSafeGrContext)
-                    trackAcceleratedRenderingFenceIfNeeded(tileImage, grContext);
             }
         } else {
             auto dstRect = SkRect::MakeWH(tileRect.width(), tileRect.height());
@@ -1171,6 +1225,7 @@ void GraphicsContextSkia::beginRecording(RecordingMode recordingMode, const sk_s
     case RecordingMode::Tile:
         m_contextMode = ContextMode::TileRecordingMode;
         if (m_renderingMode == RenderingMode::Accelerated) {
+            ASSERT(threadSafeGrContext);
             m_threadSafeGrContext = threadSafeGrContext;
             m_atlasLayoutBuilder = makeUnique<SkiaImageAtlasLayoutBuilder>(PlatformDisplay::sharedDisplay().skiaGrContext()->maxTextureSize());
         } else
@@ -1185,6 +1240,11 @@ void GraphicsContextSkia::beginRecording(RecordingMode recordingMode, const sk_s
             // Seed a base entry so clips issued before the first save() are tracked.
             pushSkiaState();
         }
+        break;
+    case RecordingMode::Scrollbar:
+        ASSERT(threadSafeGrContext);
+        m_threadSafeGrContext = threadSafeGrContext;
+        m_contextMode = ContextMode::ScrollbarRecordingMode;
         break;
     }
 }
@@ -1201,11 +1261,19 @@ SkiaRecordingData GraphicsContextSkia::endRecording()
             imageSetFingerprint = m_atlasLayoutBuilder->imageSetFingerprint();
             m_atlasLayoutBuilder = nullptr;
         }
-        m_threadSafeGrContext = nullptr;
-        return { WTF::move(m_imageToFenceMap), WTF::move(atlasLayouts), imageSetFingerprint };
+
+        if (m_renderingMode == RenderingMode::Accelerated) {
+            ASSERT(m_threadSafeGrContext);
+            m_threadSafeGrContext = nullptr;
+        }
+        return { WTF::move(atlasLayouts), imageSetFingerprint };
     }
     case ContextMode::CanvasRecordingMode:
         ASSERT(!m_threadSafeGrContext);
+        return { };
+    case ContextMode::ScrollbarRecordingMode:
+        ASSERT(m_threadSafeGrContext);
+        m_threadSafeGrContext = nullptr;
         return { };
     case ContextMode::PaintingMode:
         RELEASE_ASSERT_NOT_REACHED();
@@ -1240,34 +1308,6 @@ void GraphicsContextSkia::replayStateOnCanvas(SkCanvas& canvas) const
         }
     }
     canvas.setMatrix(m_canvas.getTotalMatrix());
-}
-
-void GraphicsContextSkia::trackAcceleratedRenderingFenceIfNeeded(const sk_sp<SkImage>& image, GrDirectContext* grContext)
-{
-    ASSERT(!m_threadSafeGrContext);
-
-    if (m_contextMode != ContextMode::TileRecordingMode)
-        return;
-
-    if (!image || !image->isTextureBacked())
-        return;
-
-    if (auto fence = SkiaUtilities::flushAndSubmitImageWithFence(grContext, image))
-        m_imageToFenceMap.add(image.get(), WTF::move(fence));
-}
-
-void GraphicsContextSkia::trackAcceleratedRenderingFenceIfNeeded(Pattern& pattern)
-{
-    ASSERT(!m_threadSafeGrContext);
-
-    if (m_contextMode != ContextMode::TileRecordingMode)
-        return;
-
-    auto nativeImage = pattern.tileNativeImage();
-    if (!nativeImage)
-        return;
-
-    trackAcceleratedRenderingFenceIfNeeded(nativeImage->platformImage(), nativeImage->grContext());
 }
 
 void GraphicsContextSkia::drawSkiaText(const sk_sp<SkTextBlob>& blob, SkScalar x, SkScalar y, bool enableAntialias, bool isVertical)

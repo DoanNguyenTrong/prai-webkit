@@ -29,6 +29,7 @@
 #include "DOMException.h"
 #include "Document.h"
 #include "DocumentPage.h"
+#include "InspectorDOMStorageAgent.h"
 #include "InstrumentingAgents.h"
 #include "LocalFrame.h"
 #include "LocalFrameInlines.h"
@@ -62,7 +63,7 @@ void FrameDOMStorageAgent::didCreateFrontendAndBackend()
 
 void FrameDOMStorageAgent::willDestroyFrontendAndBackend(Inspector::DisconnectReason)
 {
-    disable();
+    std::ignore = disable();
 }
 
 Inspector::CommandResult<void> FrameDOMStorageAgent::enable()
@@ -87,8 +88,9 @@ Inspector::CommandResult<void> FrameDOMStorageAgent::disable()
     return { };
 }
 
-Inspector::CommandResult<Ref<JSON::ArrayOf<Inspector::Protocol::DOMStorage::Item>>> FrameDOMStorageAgent::getDOMStorageItems(Ref<JSON::Object>&& storageId)
+Inspector::CommandResult<Ref<JSON::ArrayOf<Inspector::Protocol::DOMStorage::Item>>> FrameDOMStorageAgent::getDOMStorageItems(Ref<JSON::Object>&& storageIdMoveIn)
 {
+    const Ref storageId = WTF::move(storageIdMoveIn);
     Inspector::Protocol::ErrorString errorString;
 
     RefPtr<LocalFrame> frame;
@@ -102,15 +104,16 @@ Inspector::CommandResult<Ref<JSON::ArrayOf<Inspector::Protocol::DOMStorage::Item
         String value = storageArea->item(key);
 
         auto entry = JSON::ArrayOf<String>::create();
-        entry->addItem(key);
-        entry->addItem(value);
+        entry->addItem(key.impl());
+        entry->addItem(value.impl());
         storageItems->addItem(WTF::move(entry));
     }
     return storageItems;
 }
 
-Inspector::CommandResult<void> FrameDOMStorageAgent::setDOMStorageItem(Ref<JSON::Object>&& storageId, const String& key, const String& value)
+Inspector::CommandResult<void> FrameDOMStorageAgent::setDOMStorageItem(Ref<JSON::Object>&& storageIdMoveIn, const String& key, const String& value)
 {
+    const Ref storageId = WTF::move(storageIdMoveIn);
     Inspector::Protocol::ErrorString errorString;
 
     RefPtr<LocalFrame> frame;
@@ -126,8 +129,9 @@ Inspector::CommandResult<void> FrameDOMStorageAgent::setDOMStorageItem(Ref<JSON:
     return { };
 }
 
-Inspector::CommandResult<void> FrameDOMStorageAgent::removeDOMStorageItem(Ref<JSON::Object>&& storageId, const String& key)
+Inspector::CommandResult<void> FrameDOMStorageAgent::removeDOMStorageItem(Ref<JSON::Object>&& storageIdMoveIn, const String& key)
 {
+    const Ref storageId = WTF::move(storageIdMoveIn);
     Inspector::Protocol::ErrorString errorString;
 
     RefPtr<LocalFrame> frame;
@@ -140,8 +144,9 @@ Inspector::CommandResult<void> FrameDOMStorageAgent::removeDOMStorageItem(Ref<JS
     return { };
 }
 
-Inspector::CommandResult<void> FrameDOMStorageAgent::clearDOMStorageItems(Ref<JSON::Object>&& storageId)
+Inspector::CommandResult<void> FrameDOMStorageAgent::clearDOMStorageItems(Ref<JSON::Object>&& storageIdMoveIn)
 {
+    const Ref storageId = WTF::move(storageIdMoveIn);
     Inspector::Protocol::ErrorString errorString;
 
     RefPtr<LocalFrame> frame;
@@ -154,9 +159,24 @@ Inspector::CommandResult<void> FrameDOMStorageAgent::clearDOMStorageItems(Ref<JS
     return { };
 }
 
+void FrameDOMStorageAgent::didDispatchDOMStorageEvent(const String& key, const String& oldValue, const String& newValue, StorageType storageType, const SecurityOrigin& securityOrigin)
+{
+    // Shared with the page-level agent so both emit an identical StorageId for the same event.
+    auto id = InspectorDOMStorageAgent::storageId(securityOrigin, storageType == StorageType::Local);
+
+    if (key.isNull())
+        m_frontendDispatcher->domStorageItemsCleared(WTF::move(id));
+    else if (newValue.isNull())
+        m_frontendDispatcher->domStorageItemRemoved(WTF::move(id), key);
+    else if (oldValue.isNull())
+        m_frontendDispatcher->domStorageItemAdded(WTF::move(id), key, newValue);
+    else
+        m_frontendDispatcher->domStorageItemUpdated(WTF::move(id), key, oldValue, newValue);
+}
+
 RefPtr<StorageArea> FrameDOMStorageAgent::findStorageArea(Inspector::Protocol::ErrorString& errorString, const JSON::Object& storageId, RefPtr<LocalFrame>& targetFrame)
 {
-    auto securityOrigin = storageId.getString("securityOrigin"_s);
+    String securityOrigin = storageId.getString("securityOrigin"_s);
     if (!securityOrigin) {
         errorString = "Missing securityOrigin in given storageId"_s;
         return nullptr;
@@ -168,10 +188,10 @@ RefPtr<StorageArea> FrameDOMStorageAgent::findStorageArea(Inspector::Protocol::E
         return nullptr;
     }
 
-    RefPtr frame = m_inspectedFrame.get();
-    RefPtr page = frame ? frame->page() : nullptr;
-    RefPtr document = frame ? frame->document() : nullptr;
-    if (!frame || !page || !document) {
+    Ref frame = m_inspectedFrame;
+    RefPtr page = frame->page();
+    RefPtr document = frame->document();
+    if (!page || !document) {
         errorString = "Frame or page not available"_s;
         return nullptr;
     }

@@ -26,25 +26,21 @@
 #pragma once
 
 #include <WebCore/Font.h>
+#include <WebCore/FontAccessor.h>
+#include <wtf/CheckedRef.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/Vector.h>
 
 namespace WebCore {
-
-class FontAccessor;
-
-enum class ExternalResourceDownloadPolicy : bool {
-    Forbid,
-    Allow
-};
 
 enum class IsGenericFontFamily : bool {
     No,
     Yes
 };
 
-class FontRanges {
+class FontRanges final : public CanMakeCheckedPtr<FontRanges> {
     WTF_MAKE_TZONE_ALLOCATED(FontRanges);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(FontRanges);
 public:
     struct Range {
         Range(char32_t from, char32_t to, Ref<FontAccessor>&& fontAccessor)
@@ -62,7 +58,8 @@ public:
         char32_t from() const { return m_from; }
         char32_t to() const { return m_to; }
         WEBCORE_EXPORT const Font* font(ExternalResourceDownloadPolicy) const;
-        const FontAccessor& fontAccessor() const { return m_fontAccessor; }
+        const Font* fontIfRealized() const;
+        const FontAccessor& fontAccessor() const LIFETIME_BOUND { return m_fontAccessor; }
 
     private:
         char32_t m_from;
@@ -75,14 +72,13 @@ public:
     ~FontRanges();
 
     FontRanges(const FontRanges&) = default;
-    FontRanges(FontRanges&& other, IsGenericFontFamily);
-    FontRanges& operator=(FontRanges&&) = default;
+    FontRanges& operator=(const FontRanges&) = delete;
 
     bool isNull() const { return m_ranges.isEmpty(); }
 
     void appendRange(Range&& range) { m_ranges.append(WTF::move(range)); }
     unsigned size() const { return m_ranges.size(); }
-    const Range& rangeAt(unsigned i) const { return m_ranges[i]; }
+    const Range& rangeAt(unsigned i) const LIFETIME_BOUND { return m_ranges[i]; }
 
     void shrinkToFit() { m_ranges.shrinkToFit(); }
 
@@ -100,6 +96,7 @@ public:
     WEBCORE_EXPORT const Font& fontForFirstRange() const;
     bool isLoading() const;
     bool isGenericFontFamily() const { return m_isGenericFontFamily == IsGenericFontFamily::Yes; }
+    void setIsGenericFontFamily(IsGenericFontFamily isGenericFontFamily) { m_isGenericFontFamily = isGenericFontFamily; }
 
 private:
     Vector<Range, 1> m_ranges;

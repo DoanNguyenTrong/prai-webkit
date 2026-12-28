@@ -40,6 +40,7 @@
 #include "WebPreferences.h"
 #include <WebCore/Cursor.h>
 #include <WebCore/NativeImage.h>
+#include <WebCore/SkiaUtilities.h>
 #include <WebCore/SystemSettings.h>
 #include <wtf/glib/GUniquePtr.h>
 
@@ -54,8 +55,13 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 namespace WKWPE {
 using namespace WebKit;
 
+static constexpr Seconds longPressTimeoutDelay = 500_ms;
+
 ViewPlatform::ViewPlatform(WPEDisplay* display, const API::PageConfiguration& configuration)
     : m_wpeView(adoptGRef(wpe_view_new(display)))
+#if ENABLE(CONTEXT_MENUS)
+    , m_longPressTimeout(RunLoop::mainSingleton(), "WPEWebViewPlatform::LongPressTimeout"_s, [this] { handleLongPress(); })
+#endif // ENABLE(CONTEXT_MENUS)
 {
     ASSERT(m_wpeView);
     g_object_set_data(G_OBJECT(m_wpeView.get()), "wk-view", this);
@@ -349,8 +355,7 @@ void ViewPlatform::toplevelStateChanged(WPEToplevelState previousState, WPETople
 #if ENABLE(DEVELOPER_MODE)
 static Vector<WebKit::WebPlatformTouchPoint> platformTouchPoints(const Vector<WPETouchPoint>& touchPoints)
 {
-    Vector<WebPlatformTouchPoint> points;
-    points.reserveInitialCapacity(touchPoints.size());
+    Vector<WebPlatformTouchPoint> points(ReserveCapacityTag { }, touchPoints.size());
     for (const auto& touchPoint : touchPoints) {
         WebCore::IntPoint position(touchPoint.x, touchPoint.y);
         WebPlatformTouchPoint::State state = WebPlatformTouchPoint::State::Stationary;
@@ -399,8 +404,7 @@ Vector<WebKit::WebPlatformTouchPoint> ViewPlatform::touchPointsForEvent(WPEEvent
         RELEASE_ASSERT_NOT_REACHED();
     };
 
-    Vector<WebPlatformTouchPoint> points;
-    points.reserveInitialCapacity(m_touchEvents.size());
+    Vector<WebPlatformTouchPoint> points(ReserveCapacityTag { }, m_touchEvents.size());
     for (const auto& it : m_touchEvents) {
         auto* currentEvent = it.value.get();
         double x, y;
@@ -414,9 +418,19 @@ Vector<WebKit::WebPlatformTouchPoint> ViewPlatform::touchPointsForEvent(WPEEvent
 
 gboolean ViewPlatform::handleEvent(WPEEvent* event)
 {
+#if ENABLE(TOUCH_EVENTS)
+    // A touch stops kinetic scrolling, as fingers touching a trackpad do. Only the first finger, so that another one doesn't interrupt a drag.
+    if (double x, y; wpe_event_get_event_type(event) == WPE_EVENT_TOUCH_DOWN && m_touchEvents.isEmpty() && wpe_event_get_position(event, &x, &y)) {
+        GRefPtr<WPEEvent> simulatedScrollEvent = adoptGRef(wpe_event_scroll_new(
+            m_wpeView.get(), WPE_INPUT_SOURCE_TOUCHSCREEN, wpe_event_get_time(event), static_cast<WPEModifiers>(0), 0, 0, TRUE, FALSE, x, y
+        ));
+        page().handleNativeWheelEvent(WebKit::NativeWebWheelEvent::create(simulatedScrollEvent.get(), WebWheelEvent::Phase::MayBegin));
+    }
+#endif
+
 #if ENABLE(TOUCH_EVENTS) && ENABLE(DEVELOPER_MODE)
     if (wpeEventIsTouchForTesting(event)) {
-        page().handleTouchEvent(nullptr, NativeWebTouchEvent(event, platformTouchPoints(wpeEventTouchPointsForTesting(event))));
+        page().handleTouchEvent(nullptr, NativeWebTouchEvent::create(event, platformTouchPoints(wpeEventTouchPointsForTesting(event))));
         return TRUE;
     }
 #endif
@@ -432,16 +446,16 @@ gboolean ViewPlatform::handleEvent(WPEEvent* event)
     case WPE_EVENT_POINTER_MOVE:
     case WPE_EVENT_POINTER_ENTER:
     case WPE_EVENT_POINTER_LEAVE: {
-        WebKit::NativeWebMouseEvent mouseEvent(event);
+        Ref mouseEvent = WebKit::NativeWebMouseEvent::create(event);
 #if ENABLE(DRAG_SUPPORT)
         if (updateDrag(mouseEvent))
             return TRUE;
 #endif
-        page().handleMouseEvent(mouseEvent);
+        page().handleMouseEvent(WTF::move(mouseEvent));
         return TRUE;
     }
     case WPE_EVENT_SCROLL:
-        page().handleNativeWheelEvent(WebKit::NativeWebWheelEvent(event));
+        page().handleNativeWheelEvent(WebKit::NativeWebWheelEvent::create(event));
         return TRUE;
     case WPE_EVENT_KEYBOARD_KEY_DOWN: {
         auto modifiers = wpe_event_get_modifiers(event);
@@ -453,20 +467,20 @@ gboolean ViewPlatform::handleEvent(WPEEvent* event)
         }
         auto filterResult = m_inputMethodFilter.filterKeyEvent(event);
         if (!filterResult.handled)
-            page().handleKeyboardEvent(WebKit::NativeWebKeyboardEvent(event, filterResult.keyText, m_keyAutoRepeatHandler.keyPress(wpe_event_keyboard_get_keycode(event))));
+            page().handleKeyboardEvent(WebKit::NativeWebKeyboardEvent::create(event, filterResult.keyText, m_keyAutoRepeatHandler.keyPress(wpe_event_keyboard_get_keycode(event))));
         return TRUE;
     }
     case WPE_EVENT_KEYBOARD_KEY_UP: {
         m_keyAutoRepeatHandler.keyRelease();
         auto filterResult = m_inputMethodFilter.filterKeyEvent(event);
         if (!filterResult.handled)
-            page().handleKeyboardEvent(WebKit::NativeWebKeyboardEvent(event, String(), false));
+            page().handleKeyboardEvent(WebKit::NativeWebKeyboardEvent::create(event, String(), false));
         return TRUE;
     }
     case WPE_EVENT_TOUCH_DOWN:
 #if ENABLE(TOUCH_EVENTS)
         m_touchEvents.set(wpe_event_touch_get_sequence_id(event), event);
-        page().handleTouchEvent(nullptr, NativeWebTouchEvent(event, touchPointsForEvent(event)));
+        page().handleTouchEvent(nullptr, NativeWebTouchEvent::create(event, touchPointsForEvent(event)));
 #endif
         return TRUE;
     case WPE_EVENT_TOUCH_UP:
@@ -475,18 +489,25 @@ gboolean ViewPlatform::handleEvent(WPEEvent* event)
         m_touchEvents.set(wpe_event_touch_get_sequence_id(event), event);
         auto points = touchPointsForEvent(event);
         m_touchEvents.remove(wpe_event_touch_get_sequence_id(event));
-        page().handleTouchEvent(nullptr, NativeWebTouchEvent(event, WTF::move(points)));
+        page().handleTouchEvent(nullptr, NativeWebTouchEvent::create(event, WTF::move(points)));
 #endif
         return TRUE;
     }
     case WPE_EVENT_TOUCH_MOVE:
 #if ENABLE(TOUCH_EVENTS)
         m_touchEvents.set(wpe_event_touch_get_sequence_id(event), event);
-        page().handleTouchEvent(nullptr, NativeWebTouchEvent(event, touchPointsForEvent(event)));
+        page().handleTouchEvent(nullptr, NativeWebTouchEvent::create(event, touchPointsForEvent(event)));
 #endif
         return TRUE;
     };
     return FALSE;
+}
+
+void ViewPlatform::cancelGesture()
+{
+    m_touchPanInProgress = false;
+    if (auto* gestureController = wpe_view_get_gesture_controller(m_wpeView.get()))
+        wpe_gesture_controller_cancel(gestureController);
 }
 
 void ViewPlatform::handleGesture(WPEEvent* event)
@@ -495,52 +516,62 @@ void ViewPlatform::handleGesture(WPEEvent* event)
     if (!gestureController)
         return;
 
-    if (!wpe_gesture_controller_handle_event(gestureController, event))
+    if (!wpe_gesture_controller_handle_event(gestureController, event)) {
+        cancelLongPress();
         return;
+    }
 
-    if (wpe_event_get_event_type(event) == WPE_EVENT_TOUCH_DOWN)
+    WPEGesture gesture = wpe_gesture_controller_get_gesture(gestureController);
+
+    // The gesture controller keeps reporting a drag after its touch sequence ends, until a new sequence
+    // starts, so track the pan here. A touch down of another finger is not accepted and keeps the pan.
+    m_touchPanInProgress = gesture == WPE_GESTURE_DRAG && wpe_event_get_event_type(event) != WPE_EVENT_TOUCH_UP;
+
+    bool longPressFired = m_longPressFired;
+    switch (wpe_event_get_event_type(event)) {
+    case WPE_EVENT_TOUCH_DOWN:
+#if ENABLE(CONTEXT_MENUS)
+        cancelLongPress();
+
+        // Start synthetic right-click timer on touch down.
+        if (gesture == WPE_GESTURE_TAP
+            && wpe_gesture_controller_get_gesture_position(gestureController, &m_longPressX, &m_longPressY))
+            m_longPressTimeout.startOneShot(longPressTimeoutDelay);
+#endif // ENABLE(CONTEXT_MENUS)
+
         return;
+#if ENABLE(CONTEXT_MENUS)
+    case WPE_EVENT_TOUCH_UP:
+        cancelLongPress();
 
-    switch (wpe_gesture_controller_get_gesture(gestureController)) {
+        // Ignore touch up for long press gestures.
+        if (longPressFired)
+            return;
+
+        break;
+    case WPE_EVENT_TOUCH_CANCEL:
+        cancelLongPress();
+        break;
+#endif // ENABLE(CONTEXT_MENUS)
+    default:
+        break;
+    }
+
+    switch (gesture) {
     case WPE_GESTURE_NONE:
         break;
     case WPE_GESTURE_TAP:
         if (wpe_event_get_event_type(event) == WPE_EVENT_TOUCH_MOVE)
             return;
-        if (double x, y; wpe_gesture_controller_get_gesture_position(gestureController, &x, &y)) {
-            // A tap ends the composition before it moves the caret, as a pointer press does in handleEvent().
-            // The simulated mouse events below go to the page directly and would skip that.
-            m_inputMethodFilter.cancelComposition();
-
-            // Mouse motion towards the point of the click.
-            {
-                GRefPtr<WPEEvent> simulatedEvent = adoptGRef(wpe_event_pointer_move_new(
-                    WPE_EVENT_POINTER_MOVE, m_wpeView.get(), WPE_INPUT_SOURCE_TOUCHSCREEN, 0, static_cast<WPEModifiers>(0), x, y, 0, 0
-                ));
-                page().handleMouseEvent(WebKit::NativeWebMouseEvent(simulatedEvent.get()));
-            }
-
-            // Mouse down on the point of the click.
-            {
-                GRefPtr<WPEEvent> simulatedEvent = adoptGRef(wpe_event_pointer_button_new(
-                    WPE_EVENT_POINTER_DOWN, m_wpeView.get(), WPE_INPUT_SOURCE_TOUCHSCREEN, 0, WPE_MODIFIER_POINTER_BUTTON1, 1, x, y, 1
-                ));
-                page().handleMouseEvent(WebKit::NativeWebMouseEvent(simulatedEvent.get()));
-            }
-
-            wpe_view_focus_in(m_wpeView.get());
-
-            // Mouse up on the same location.
-            {
-                GRefPtr<WPEEvent> simulatedEvent = adoptGRef(wpe_event_pointer_button_new(
-                    WPE_EVENT_POINTER_UP, m_wpeView.get(), WPE_INPUT_SOURCE_TOUCHSCREEN, 0, static_cast<WPEModifiers>(0), 1, x, y, 0
-                ));
-                page().handleMouseEvent(WebKit::NativeWebMouseEvent(simulatedEvent.get()));
-            }
-        }
+        if (double x, y; wpe_gesture_controller_get_gesture_position(gestureController, &x, &y))
+            simulateClick(x, y, WPE_MODIFIER_POINTER_BUTTON1, 1);
         break;
     case WPE_GESTURE_DRAG:
         if (double x, y, dx, dy; wpe_gesture_controller_get_gesture_position(gestureController, &x, &y) && wpe_gesture_controller_get_gesture_delta(gestureController, &dx, &dy)) {
+#if ENABLE(CONTEXT_MENUS)
+            cancelLongPress();
+#endif // ENABLE(CONTEXT_MENUS)
+
             auto phase = wpe_gesture_controller_is_drag_begin(gestureController)
                 ? WebWheelEvent::Phase::Began
                 : (wpe_event_get_event_type(event) == WPE_EVENT_TOUCH_UP) ? WebWheelEvent::Phase::Ended : WebWheelEvent::Phase::Changed;
@@ -551,17 +582,73 @@ void ViewPlatform::handleGesture(WPEEvent* event)
             if (phase == WebWheelEvent::Phase::Ended)
                 dx = dy = 0;
 
+#if ENABLE(COORDINATED_TOUCH_EVENTS)
+            auto panPhase = phase == WebWheelEvent::Phase::Began ? TouchActionPanFilter::Phase::Begin : phase == WebWheelEvent::Phase::Ended ? TouchActionPanFilter::Phase::End : TouchActionPanFilter::Phase::Update;
+            if (!m_touchActionPanFilter.filter(page().touchActionsForCurrentTouches(), panPhase, dx, dy))
+                return;
+#endif
+
             GRefPtr<WPEEvent> simulatedScrollEvent = adoptGRef(wpe_event_scroll_new(
                 m_wpeView.get(), WPE_INPUT_SOURCE_TOUCHSCREEN, wpe_event_get_time(event), static_cast<WPEModifiers>(0), dx, dy, TRUE, FALSE, x, y
             ));
-            page().handleNativeWheelEvent(WebKit::NativeWebWheelEvent(simulatedScrollEvent.get(), phase));
+            page().handleNativeWheelEvent(WebKit::NativeWebWheelEvent::create(simulatedScrollEvent.get(), phase));
         }
+        break;
+    }
+}
+
+#if ENABLE(CONTEXT_MENUS)
+void ViewPlatform::handleLongPress()
+{
+    simulateClick(m_longPressX, m_longPressY, WPE_MODIFIER_POINTER_BUTTON3, 3);
+    m_longPressFired = true;
+
+    // Prevent sequence from triggering any other gesture.
+    auto* gestureController = wpe_view_get_gesture_controller(m_wpeView.get());
+    if (gestureController)
+        wpe_gesture_controller_cancel(gestureController);
+}
+
+void ViewPlatform::cancelLongPress()
+{
+    m_longPressTimeout.stop();
+    m_longPressFired = false;
+}
+#endif // ENABLE(CONTEXT_MENUS)
+
+void ViewPlatform::simulateClick(double x, double y, WPEModifiers modifiers, guint button)
+{
+    // A tap ends the composition before it moves the caret, as a pointer press does in handleEvent().
+    // The simulated mouse events below go to the page directly and would skip that.
+    m_inputMethodFilter.cancelComposition();
+
+    // Mouse motion towards the point of the click.
+    {
+        GRefPtr<WPEEvent> simulatedEvent = adoptGRef(wpe_event_pointer_move_new(
+            WPE_EVENT_POINTER_MOVE, m_wpeView.get(), WPE_INPUT_SOURCE_TOUCHSCREEN, 0, static_cast<WPEModifiers>(0), x, y, 0, 0));
+        page().handleMouseEvent(WebKit::NativeWebMouseEvent::create(simulatedEvent.get()));
+    }
+
+    // Mouse down on the point of the click.
+    {
+        GRefPtr<WPEEvent> simulatedEvent = adoptGRef(wpe_event_pointer_button_new(
+            WPE_EVENT_POINTER_DOWN, m_wpeView.get(), WPE_INPUT_SOURCE_TOUCHSCREEN, 0, modifiers, button, x, y, 1));
+        page().handleMouseEvent(WebKit::NativeWebMouseEvent::create(simulatedEvent.get()));
+    }
+
+    wpe_view_focus_in(m_wpeView.get());
+
+    // Mouse up on the same location.
+    {
+        GRefPtr<WPEEvent> simulatedEvent = adoptGRef(wpe_event_pointer_button_new(
+            WPE_EVENT_POINTER_UP, m_wpeView.get(), WPE_INPUT_SOURCE_TOUCHSCREEN, 0, static_cast<WPEModifiers>(0), button, x, y, 0));
+        page().handleMouseEvent(WebKit::NativeWebMouseEvent::create(simulatedEvent.get()));
     }
 }
 
 void ViewPlatform::synthesizeCompositionKeyPress(const String& text, std::optional<Vector<WebCore::CompositionUnderline>>&& underlines, std::optional<EditingRange>&& selectionRange)
 {
-    page().handleKeyboardEvent(WebKit::NativeWebKeyboardEvent(text, WTF::move(underlines), WTF::move(selectionRange)));
+    page().handleKeyboardEvent(WebKit::NativeWebKeyboardEvent::create(text, WTF::move(underlines), WTF::move(selectionRange)));
 }
 
 void ViewPlatform::setCursor(const WebCore::Cursor& cursor)
@@ -664,12 +751,29 @@ void ViewPlatform::setCursor(const WebCore::Cursor& cursor)
         return;
     }
 
-    auto nativeImage = cursor.image()->currentNativeImage();
+    RefPtr nativeImage = cursor.image();
     if (!nativeImage)
         return;
 
-    SkPixmap pixmap;
     auto platformImage = nativeImage->platformImage();
+
+    WebCore::FloatSize imageSize { nativeImage->size() };
+    auto cursorScale = std::max(imageSize.width() / cursor.size().width(), imageSize.height() / cursor.size().height());
+    WebCore::IntPoint hotspot = cursor.hotSpot();
+    if (cursor.size() != imageSize) {
+        auto* viewClass = WPE_VIEW_GET_CLASS(m_wpeView.get());
+        // If the view supports cursors but not scale, re-scale the cursor and set scale = 1.
+        if (viewClass->set_cursor_from_bytes && !viewClass->set_cursor_from_bytes_with_scale) {
+            platformImage = WebCore::SkiaUtilities::scaleImagePixels(platformImage, expandedIntSize(cursor.size()));
+            if (!platformImage)
+                return;
+
+            hotspot.scale(cursor.size().width() / imageSize.width(), cursor.size().height() / imageSize.height());
+            cursorScale = 1.;
+        }
+    }
+
+    SkPixmap pixmap;
     if (!platformImage->peekPixels(&pixmap))
         return;
 
@@ -678,15 +782,17 @@ void ViewPlatform::setCursor(const WebCore::Cursor& cursor)
         static_cast<SkImage*>(data)->unref();
     }, platformImage.get()));
 
-    WebCore::IntPoint hotspot = WebCore::determineHotSpot(cursor.image().get(), cursor.hotSpot());
-    wpe_view_set_cursor_from_bytes(m_wpeView.get(), bytes.get(), pixmap.width(), pixmap.height(), pixmap.rowBytes(), hotspot.x(), hotspot.y());
+    wpe_view_set_cursor_from_bytes_with_scale(m_wpeView.get(), bytes.get(), pixmap.width(), pixmap.height(), pixmap.rowBytes(), hotspot.x(), hotspot.y(), cursorScale);
 }
 
 #if ENABLE(POINTER_LOCK)
-void ViewPlatform::requestPointerLock()
+bool ViewPlatform::requestPointerLock()
 {
-    if (wpe_view_lock_pointer(m_wpeView.get()))
-        setCursor(WebCore::noneCursor());
+    if (!wpe_view_lock_pointer(m_wpeView.get()))
+        return false;
+
+    setCursor(WebCore::noneCursor());
+    return true;
 }
 
 void ViewPlatform::didLosePointerLock()
@@ -715,7 +821,7 @@ void ViewPlatform::callAfterNextPresentationUpdate(CompletionHandler<void()>&& c
     }
 }
 
-Expected<Ref<ViewSnapshot>, String> ViewPlatform::takeViewSnapshot(std::optional<WebCore::IntRect>&& clipRect)
+std::expected<Ref<ViewSnapshot>, String> ViewPlatform::takeViewSnapshot(std::optional<WebCore::IntRect>&& clipRect)
 {
     return m_backingStore->takeSnapshot(WTF::move(clipRect));
 }

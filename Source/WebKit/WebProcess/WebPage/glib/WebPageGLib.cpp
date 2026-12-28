@@ -83,7 +83,7 @@ void WebPage::platformInitialize(const WebPageCreationParameters&)
     // process to connect the two worlds through the accessibility
     // object there specifically placed for that purpose (the socket).
     if (RefPtr page = corePage()) {
-        m_accessibilityRootObject = AccessibilityRootAtspi::create(*page);
+        lazyInitialize(m_accessibilityRootObject, AccessibilityRootAtspi::create(*page));
         m_accessibilityRootObject->registerObject([&](const String& plugID) {
             if (!plugID.isEmpty())
                 send(Messages::WebPageProxy::BindAccessibilityTree(plugID));
@@ -254,22 +254,22 @@ void WebPage::getPlatformEditorState(LocalFrame& frame, EditorState& result) con
 #if PLATFORM(GTK)
     const Editor& editor = frame.editor();
     if (selection.isRange()) {
-        if (editor.selectionHasStyle(CSSPropertyFontWeight, "bold"_s) == TriState::True)
+        if (editor.selectionHasStyle(CSSPropertyID::FontWeight, "bold"_s) == TriState::True)
             postLayoutData.typingAttributes.add(TypingAttribute::Bold);
-        if (editor.selectionHasStyle(CSSPropertyFontStyle, "italic"_s) == TriState::True)
+        if (editor.selectionHasStyle(CSSPropertyID::FontStyle, "italic"_s) == TriState::True)
             postLayoutData.typingAttributes.add(TypingAttribute::Italics);
-        if (editor.selectionHasStyle(CSSPropertyWebkitTextDecorationsInEffect, "underline"_s) == TriState::True)
+        if (editor.selectionHasStyle(CSSPropertyID::WebkitTextDecorationsInEffect, "underline"_s) == TriState::True)
             postLayoutData.typingAttributes.add(TypingAttribute::Underline);
-        if (editor.selectionHasStyle(CSSPropertyWebkitTextDecorationsInEffect, "line-through"_s) == TriState::True)
+        if (editor.selectionHasStyle(CSSPropertyID::WebkitTextDecorationsInEffect, "line-through"_s) == TriState::True)
             postLayoutData.typingAttributes.add(TypingAttribute::StrikeThrough);
     } else if (selection.isCaret()) {
-        if (editor.selectionStartHasStyle(CSSPropertyFontWeight, "bold"_s))
+        if (editor.selectionStartHasStyle(CSSPropertyID::FontWeight, "bold"_s))
             postLayoutData.typingAttributes.add(TypingAttribute::Bold);
-        if (editor.selectionStartHasStyle(CSSPropertyFontStyle, "italic"_s))
+        if (editor.selectionStartHasStyle(CSSPropertyID::FontStyle, "italic"_s))
             postLayoutData.typingAttributes.add(TypingAttribute::Italics);
-        if (editor.selectionStartHasStyle(CSSPropertyWebkitTextDecorationsInEffect, "underline"_s))
+        if (editor.selectionStartHasStyle(CSSPropertyID::WebkitTextDecorationsInEffect, "underline"_s))
             postLayoutData.typingAttributes.add(TypingAttribute::Underline);
-        if (editor.selectionStartHasStyle(CSSPropertyWebkitTextDecorationsInEffect, "line-through"_s))
+        if (editor.selectionStartHasStyle(CSSPropertyID::WebkitTextDecorationsInEffect, "line-through"_s))
             postLayoutData.typingAttributes.add(TypingAttribute::StrikeThrough);
     }
 #endif
@@ -313,6 +313,9 @@ static std::optional<InputMethodState> inputMethodStateForElement(Element* eleme
         auto inputMode = inputElement.canonicalInputMode();
         if (inputMode == InputMode::None || (inputMode != InputMode::Unspecified && !inputElement.isPasswordField()))
             state.setPurposeOrHintForInputMode(inputMode);
+        // A password revealed by changing the type of the field to text should not be learned either.
+        if (inputElement.hasEverBeenPasswordField())
+            state.hints.add(InputMethodState::Hint::Private);
 #if ENABLE(AUTOCAPITALIZE)
         state.addHintsForAutocapitalizeType(inputElement.autocapitalizeType());
 #endif
@@ -323,6 +326,10 @@ static std::optional<InputMethodState> inputMethodStateForElement(Element* eleme
         state.addHintsForAutocapitalizeType(htmlElement.autocapitalizeType());
 #endif
     }
+
+    // enterkeyhint applies to any HTML element, including a contenteditable host.
+    if (auto* htmlElement = dynamicDowncast<HTMLElement>(*element))
+        state.enterKeyHint = htmlElement->canonicalEnterKeyHint();
 
     if (element->isSpellCheckingEnabled())
         state.hints.add(InputMethodState::Hint::Spellcheck);
@@ -375,7 +382,7 @@ void WebPage::restoreInputMethodStateAfterPageFocus()
     if (protect(element->document())->focusedElement() != element)
         return;
 
-    sendInputMethodState(element.get(), InhibitOnScreenKeyboard::Yes);
+    sendInputMethodState(element.get(), m_page->settings().showOnScreenKeyboardOnViewFocus() ? InhibitOnScreenKeyboard::No : InhibitOnScreenKeyboard::Yes);
 
     // The UI process forgot the cursor area and the surrounding text when the view lost the focus. The selection did not
     // change, so nothing else is sure to send an editor state.
@@ -383,6 +390,14 @@ void WebPage::restoreInputMethodStateAfterPageFocus()
 }
 
 void WebPage::focusedElementDidChangeReadOnly(Element& element)
+{
+    if (m_focusedElement != &element)
+        return;
+
+    setInputMethodState(&element);
+}
+
+void WebPage::focusedElementDidChangeType(Element& element)
 {
     if (m_focusedElement != &element)
         return;

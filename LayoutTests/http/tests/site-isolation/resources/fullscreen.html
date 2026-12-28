@@ -9,12 +9,23 @@
         if (window.testRunner) { await testRunner.updatePresentation() }
         window.parent.postMessage("Size after exiting fullscreen: " + document.body.clientHeight + "x" + document.body.clientWidth, "*");
     }
-    if (window.internals) {
+    addEventListener("message", event => {
+        if (event.data !== "start" || !window.internals)
+            return;
         internals.withUserGesture(async () => {
+            const parentLoggedEnteredState = new Promise(resolve => {
+                addEventListener("message", event => {
+                    if (event.data === "continue")
+                        resolve();
+                });
+            });
             await enterFullScreen();
+            // The parent inspects the <iframe> element's fullscreen style when it handles our message.
+            // Wait for it to do so; otherwise exiting fullscreen can unfullscreen the <iframe> first.
+            await parentLoggedEnteredState;
             await exitFullScreen();
         });
-    }
+    });
     function becomeUnresponsive() {
         while (1);
     }

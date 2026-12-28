@@ -37,8 +37,7 @@
 #include <optional>
 #include <wtf/text/WTFString.h>
 
-namespace JSC {
-namespace TemporalCore {
+namespace JSC::TemporalCore {
 
 // CalendarFields — extracted calendar representation of an ISO date.
 // temporal_rs: icu4x AnyCalendarDate fields (year, month, day, era, monthCode)
@@ -47,9 +46,9 @@ struct CalendarFields {
     uint8_t month { 1 };
     uint8_t day { 1 };
     bool isLeapMonth { false };
-    std::optional<String> era;
+    RefPtr<StringImpl> era;
     std::optional<int32_t> eraYear;
-    String monthCode;
+    RefPtr<StringImpl> monthCode;
 };
 
 JS_EXPORT_PRIVATE CalendarID calendarIDFromString(StringView);
@@ -59,15 +58,18 @@ inline StringView calendarIDToString(CalendarID id) { return intlAvailableCalend
 inline bool calendarIsISO(CalendarID id) { return id == iso8601CalendarID(); }
 
 // calendarHasEras — true for calendars that expose era/eraYear fields in Temporal.
-// Covers the 15 spec-defined era-bearing calendars; unknown future calendars default to false.
+// Covers the 13 spec-defined era-bearing calendars; unknown future calendars default to false.
 inline bool calendarHasEras(CalendarID id)
 {
     return id == buddhistCalendarID() || id == copticCalendarID() || id == ethioaaCalendarID()
         || id == ethiopicCalendarID() || id == gregoryCalendarID() || id == hebrewCalendarID()
-        || id == indianCalendarID() || id == islamicCalendarID() || id == islamicCivilCalendarID()
-        || id == islamicRgsaCalendarID() || id == islamicTblaCalendarID() || id == islamicUmalquraCalendarID()
+        || id == indianCalendarID() || id == islamicCivilCalendarID()
+        || id == islamicTblaCalendarID() || id == islamicUmalquraCalendarID()
         || id == japaneseCalendarID() || id == persianCalendarID() || id == rocCalendarID();
 }
+
+// https://tc39.es/proposal-intl-era-monthcode/#sec-temporal-calendarhasmidyeareras
+inline bool calendarHasMidYearEras(CalendarID id) { return id == japaneseCalendarID(); }
 
 // calendarIsLunisolar — true for calendars with leap months (Chinese, Dangi, Hebrew).
 // NOTE: temporal_rs Calendar::is_iso() returns true for ISO8601 (opposite semantic).
@@ -76,26 +78,33 @@ inline bool calendarIsLunisolar(CalendarID id)
     return id == chineseCalendarID() || id == dangiCalendarID() || id == hebrewCalendarID();
 }
 
-// Returns true for any Islamic calendar variant.
-inline bool calendarIsIslamic(CalendarID id)
-{
-    return id == islamicCalendarID() || id == islamicCivilCalendarID() || id == islamicRgsaCalendarID()
-        || id == islamicTblaCalendarID() || id == islamicUmalquraCalendarID();
-}
-
 TemporalResult<CalendarFields> isoToCalendarFields(CalendarID, const ISO8601::PlainDate& isoDate);
 
 JS_EXPORT_PRIVATE TemporalResult<int32_t> calendarYear(CalendarID, const ISO8601::PlainDate& isoDate);
 
 JS_EXPORT_PRIVATE TemporalResult<uint8_t> calendarMonth(CalendarID, const ISO8601::PlainDate& isoDate);
 
-JS_EXPORT_PRIVATE TemporalResult<String> calendarMonthCode(CalendarID, const ISO8601::PlainDate& isoDate);
+JS_EXPORT_PRIVATE TemporalResult<RefPtr<StringImpl>> calendarMonthCode(CalendarID, const ISO8601::PlainDate& isoDate);
 
 JS_EXPORT_PRIVATE TemporalResult<uint8_t> calendarDay(CalendarID, const ISO8601::PlainDate& isoDate);
 
-JS_EXPORT_PRIVATE TemporalResult<uint16_t> calendarDayOfYear(CalendarID, const ISO8601::PlainDate& isoDate);
+JS_EXPORT_PRIVATE TemporalResult<int32_t> calendarDayOfYear(CalendarID, const ISO8601::PlainDate& isoDate);
 
-JS_EXPORT_PRIVATE TemporalResult<std::optional<String>> calendarEra(CalendarID, const ISO8601::PlainDate& isoDate);
+JS_EXPORT_PRIVATE uint8_t calendarDayOfWeek(CalendarID, const ISO8601::PlainDate& isoDate);
+
+JS_EXPORT_PRIVATE std::optional<uint8_t> calendarWeekOfYear(CalendarID, const ISO8601::PlainDate& isoDate);
+
+JS_EXPORT_PRIVATE std::optional<int32_t> calendarYearOfWeek(CalendarID, const ISO8601::PlainDate& isoDate);
+
+JS_EXPORT_PRIVATE bool isValidMonthCodeForCalendar(CalendarID, ParsedMonthCode);
+
+JS_EXPORT_PRIVATE TemporalResult<bool> yearContainsMonthCode(CalendarID, int32_t year, ParsedMonthCode);
+
+JS_EXPORT_PRIVATE TemporalResult<ParsedMonthCode> constrainMonthCode(CalendarID, int32_t year, ParsedMonthCode, TemporalOverflow);
+
+JS_EXPORT_PRIVATE TemporalResult<int32_t> monthCodeOrdinalInYear(CalendarID, ParsedMonthCode, int32_t year);
+
+JS_EXPORT_PRIVATE TemporalResult<RefPtr<StringImpl>> calendarEra(CalendarID, const ISO8601::PlainDate& isoDate);
 
 JS_EXPORT_PRIVATE TemporalResult<std::optional<int32_t>> calendarEraYear(CalendarID, const ISO8601::PlainDate& isoDate);
 
@@ -122,11 +131,14 @@ enum class EcmaReferenceYearError : uint8_t {
     UseRegularIfConstrain,
 };
 
-Expected<int32_t, EcmaReferenceYearError> ecmaReferenceYear(CalendarID, uint8_t monthNumber, bool isLeapMonth, uint8_t day);
+std::expected<int32_t, EcmaReferenceYearError> ecmaReferenceYear(CalendarID, uint8_t monthNumber, bool isLeapMonth, uint8_t day);
 
-JS_EXPORT_PRIVATE int32_t lunarCalendarExtendedYearFor1972(CalendarID);
+JS_EXPORT_PRIVATE std::optional<ASCIILiteral> canonicalizeEraInCalendar(CalendarID, StringView era);
 
-JS_EXPORT_PRIVATE TemporalResult<ISO8601::PlainDate> calendarDateFromFields(CalendarID, std::optional<int32_t> year, uint8_t month, uint8_t day, std::optional<StringView> era, std::optional<int32_t> eraYear, std::optional<ParsedMonthCode>, TemporalOverflow);
+JS_EXPORT_PRIVATE std::optional<std::pair<ASCIILiteral, int32_t>> remapNonPositiveEraYear(CalendarID, StringView era, int32_t eraYear);
 
-} // namespace TemporalCore
-} // namespace JSC
+JS_EXPORT_PRIVATE std::optional<int32_t> calendarDateArithmeticYearForEraYear(CalendarID, StringView era, int32_t eraYear);
+
+JS_EXPORT_PRIVATE TemporalResult<ISO8601::PlainDate> nonISOCalendarDateToISO(CalendarID, std::optional<int32_t> year, uint8_t month, uint8_t day, std::optional<ParsedMonthCode>, TemporalOverflow);
+
+} // namespace JSC::TemporalCore

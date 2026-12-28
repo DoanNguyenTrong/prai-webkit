@@ -28,6 +28,7 @@
 #include "TestController.h"
 
 #include "PlatformWebView.h"
+#include "StringFunctions.h"
 #include "TestCommand.h"
 #include "WPTFunctions.h"
 #include <WebKit/WKTextCheckerGLib.h>
@@ -153,7 +154,7 @@ bool TestController::platformResetStateToConsistentValues(const TestOptions&)
 
 static bool shouldEnableAsyncOverflowScrolling(const std::string& pathOrURL)
 {
-    return isWebPlatformTestURL({ { }, String::fromUTF8(pathOrURL.c_str()) });
+    return isWebPlatformTestURL({ { }, String::fromUTF8(pathOrURL.c_str()).impl() });
 }
 
 TestFeatures TestController::platformSpecificFeatureDefaultsForTest(const TestCommand& command) const
@@ -173,7 +174,7 @@ WKRetainPtr<WKStringRef> TestController::takeViewPortSnapshot()
     auto data = SkPngEncoder::Encode(nullptr, image.get(), { });
     RELEASE_ASSERT(data);
     auto uri = makeString("data:image/png;base64,"_s, base64Encoded(std::span { static_cast<const uint8_t*>(data->data()), data->size() }));
-    return adoptWK(WKStringCreateWithUTF8CString(uri.utf8().data()));
+    return toWK(uri);
 }
 
 } // namespace WTR

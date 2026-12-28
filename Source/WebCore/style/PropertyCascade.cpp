@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019 Apple Inc. All rights reserved.
+ * Copyright (C) 2019-2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -29,7 +29,10 @@
 #include "CSSCustomPropertyValue.h"
 #include "CSSKeywordValueInlines.h"
 #include "CSSPaintImageValue.h"
+#include "CSSShorthandSubstitutionValue.h"
+#include "CSSSubstitutionValue.h"
 #include "CSSValuePool.h"
+#include "CSSValueTypeSwitch.h"
 #include "ComputedStyleDependencies.h"
 #include "PaintWorkletGlobalScope.h"
 #include "PropertyAllowlist.h"
@@ -39,15 +42,14 @@
 #include <ranges>
 #include <wtf/TZoneMallocInlines.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(PropertyCascade);
 
 PropertyCascade::PropertyCascade(const MatchResult& matchResult, IncludedProperties&& includedProperties, const HashMap<AnimatableCSSProperty, EnumSet<AnimationSource>>* animatedProperties, const StyleProperties* positionTryFallbackProperties)
     : m_matchResult(matchResult)
     , m_includedProperties(WTF::move(includedProperties))
-    , m_maximumOrigin(positionTryFallbackProperties ? PropertyCascade::Origin::PositionFallback : PropertyCascade::Origin::Author)
+    , m_maximumOrigin(PropertyCascade::Origin::Quirk)
     , m_animationLayer(animatedProperties ? std::optional { AnimationLayer { *animatedProperties } } : std::nullopt)
 {
     ASSERT(!m_includedProperties.isEmpty());
@@ -58,9 +60,19 @@ PropertyCascade::PropertyCascade(const MatchResult& matchResult, IncludedPropert
     buildCascade();
 }
 
+PropertyCascade::IncludedProperties PropertyCascade::rollbackProperties(const PropertyCascade& parent)
+{
+    auto types = normalPropertyTypes();
+    // Preserve starting-style resolution so that a revert inside @starting-style can roll back to
+    // @starting-style declarations from lower priority layers or origins.
+    if (parent.m_includedProperties.types.contains(PropertyType::StartingStyle))
+        types.add(PropertyType::StartingStyle);
+    return { types };
+}
+
 PropertyCascade::PropertyCascade(const PropertyCascade& parent, Origin maximumOrigin, std::optional<ScopeOrdinal> rollbackScope, std::optional<CascadeLayerPriority> maximumCascadeLayerPriorityForRollback)
-    : m_matchResult(parent.m_matchResult)
-    , m_includedProperties(normalProperties()) // Include all properties to the rollback cascade, lower prority layers may not get included otherwise.
+    : m_matchResult(parent.m_matchResult.copyRef())
+    , m_includedProperties(rollbackProperties(parent)) // Include all properties to the rollback cascade, lower prority layers may not get included otherwise.
     , m_maximumOrigin(maximumOrigin)
     , m_rollbackScope(rollbackScope)
     , m_maximumCascadeLayerPriorityForRollback(maximumCascadeLayerPriorityForRollback)
@@ -72,8 +84,8 @@ PropertyCascade::PropertyCascade(const PropertyCascade& parent, Origin maximumOr
 
 // Constructs a cascade where all properties in the parent cascade have been reverted.
 PropertyCascade::PropertyCascade(const PropertyCascade& parent, RevertRuleTag)
-    : m_matchResult(parent.m_matchResult)
-    , m_includedProperties(normalProperties())
+    : m_matchResult(parent.m_matchResult.copyRef())
+    , m_includedProperties(rollbackProperties(parent))
     , m_maximumOrigin(parent.m_maximumOrigin)
     , m_rollbackScope(parent.m_rollbackScope)
     , m_maximumCascadeLayerPriorityForRollback(parent.m_maximumCascadeLayerPriorityForRollback)
@@ -96,8 +108,8 @@ PropertyCascade::AnimationLayer::AnimationLayer(const HashMap<AnimatableCSSPrope
         }
     }
 
-    hasFontSize = properties.contains(CSSPropertyFontSize);
-    hasLineHeight = properties.contains(CSSPropertyLineHeight);
+    hasFontSize = properties.contains(CSSPropertyID::FontSize);
+    hasLineHeight = properties.contains(CSSPropertyID::LineHeight);
 }
 
 void PropertyCascade::buildCascade()
@@ -119,6 +131,13 @@ void PropertyCascade::buildCascade()
         if (!originsWithImportant[std::to_underlying(origin)])
             continue;
         addImportantMatches(origin);
+    }
+
+    // Quirk style sits above all other origins, so its declarations win regardless of importance elsewhere.
+    // Its own !important declarations are still ordered after its normal ones.
+    if (m_maximumOrigin >= Origin::Quirk) {
+        if (addNormalMatches(Origin::Quirk))
+            addImportantMatches(Origin::Quirk);
     }
 
     sortLogicalGroupPropertyIDs();
@@ -157,9 +176,9 @@ void PropertyCascade::set(CSSPropertyID id, CSSValue& cssValue, const MatchedPro
         return;
     }
 
-    ASSERT(id < m_propertyIsPresent.size());
-    if (id == CSSPropertyCustom) {
-        m_propertyIsPresent.set(id);
+    ASSERT(std::to_underlying(id) < m_propertyIsPresent.size());
+    if (id == CSSPropertyID::Custom) {
+        m_propertyIsPresent.set(std::to_underlying(id));
         const auto& customValue = downcast<CSSCustomPropertyValue>(cssValue);
         auto result = m_customProperties.ensure(customValue.name(), [&]() {
             Property property;
@@ -172,8 +191,8 @@ void PropertyCascade::set(CSSPropertyID id, CSSValue& cssValue, const MatchedPro
         return;
     }
 
-    auto& property = m_properties[id];
-    if (!m_propertyIsPresent.testAndSet(id))
+    auto& property = m_properties[std::to_underlying(id)];
+    if (!m_propertyIsPresent.testAndSet(std::to_underlying(id)))
         property.cssValue = { };
     setPropertyInternal(property, id, cssValue, matchedProperties, origin);
 }
@@ -183,7 +202,7 @@ void PropertyCascade::setLogicalGroupProperty(CSSPropertyID id, CSSValue& cssVal
     ASSERT(id >= firstLogicalGroupProperty);
     ASSERT(id <= lastLogicalGroupProperty);
 
-    auto& property = m_properties[id];
+    auto& property = m_properties[std::to_underlying(id)];
     if (!hasLogicalGroupProperty(id)) {
         property.cssValue = { };
         m_lowestSeenLogicalGroupProperty = std::min(m_lowestSeenLogicalGroupProperty, id);
@@ -198,9 +217,9 @@ void PropertyCascade::setDelayingForRuleRollback(CSSPropertyID propertyID, CSSVa
     ASSERT(m_ruleRollbackDepth);
 
     auto key = [&] -> std::pair<unsigned, AtomString>  {
-        if (propertyID == CSSPropertyCustom)
-            return { propertyID, downcast<CSSCustomPropertyValue>(cssValue).name() };
-        return { propertyID, emptyAtom() };
+        if (propertyID == CSSPropertyID::Custom)
+            return { std::to_underlying(propertyID), downcast<CSSCustomPropertyValue>(cssValue).name() };
+        return { std::to_underlying(propertyID), emptyAtom() };
     }();
     auto& delayedValues = m_delayedRollbackProperties.ensure(key, [&] {
         return Deque<DelayedRollbackProperty>();
@@ -213,19 +232,12 @@ void PropertyCascade::setDelayingForRuleRollback(CSSPropertyID propertyID, CSSVa
         return;
 
     auto last = delayedValues.takeLast();
-    SUPPRESS_UNCOUNTED_ARG set(propertyID, last.value, last.properties, last.origin);
-}
-
-bool PropertyCascade::hasProperty(CSSPropertyID propertyID, const CSSValue& value)
-{
-    if (propertyID == CSSPropertyCustom)
-        return hasCustomProperty(downcast<CSSCustomPropertyValue>(value).name());
-    return propertyID < firstLogicalGroupProperty ? hasNormalProperty(propertyID) : hasLogicalGroupProperty(propertyID);
+    set(propertyID, last.value.get(), last.properties, last.origin);
 }
 
 bool PropertyCascade::mayOverrideExistingProperty(CSSPropertyID propertyID, const CSSValue& value)
 {
-    if (propertyID == CSSPropertyCustom)
+    if (propertyID == CSSPropertyID::Custom)
         return hasCustomProperty(downcast<CSSCustomPropertyValue>(value).name());
     if (propertyID < firstLogicalGroupProperty)
         return hasNormalProperty(propertyID);
@@ -237,8 +249,8 @@ bool PropertyCascade::mayOverrideExistingProperty(CSSPropertyID propertyID, cons
 
 const PropertyCascade::Property& PropertyCascade::functionResultProperty() const
 {
-    ASSERT(hasNormalProperty(CSSPropertyResult));
-    return normalProperty(CSSPropertyResult);
+    ASSERT(hasNormalProperty(CSSPropertyID::Result));
+    return normalProperty(CSSPropertyID::Result);
 }
 
 const PropertyCascade::Property* PropertyCascade::lastPropertyResolvingLogicalPropertyPair(CSSPropertyID propertyID, WritingMode writingMode) const
@@ -250,7 +262,7 @@ const PropertyCascade::Property* PropertyCascade::lastPropertyResolvingLogicalPr
             return CSSProperty::resolveDirectionAwareProperty(propertyID, writingMode);
         return CSSProperty::unresolvePhysicalProperty(propertyID, writingMode);
     }();
-    ASSERT(pairID != CSSPropertyInvalid);
+    ASSERT(pairID != CSSPropertyID::Invalid);
 
     auto indexForPropertyID = logicalGroupPropertyIndex(propertyID);
     auto indexForPairID = logicalGroupPropertyIndex(pairID);
@@ -261,6 +273,33 @@ const PropertyCascade::Property* PropertyCascade::lastPropertyResolvingLogicalPr
     ASSERT(!hasLogicalGroupProperty(propertyID));
     ASSERT(!hasLogicalGroupProperty(pairID));
     return nullptr;
+}
+
+// inherit() reads a value from the parent that may be a custom property which does not itself
+// inherit, so like the inherit keyword it has to be re-applied when the parent's non-inherited
+// style changes. https://drafts.csswg.org/css-values-5/#funcdef-inherit
+static bool explicitlyInheritsFromParent(const CSSValue& value)
+{
+    if (isValueID(value, CSSValueID::Inherit))
+        return true;
+    return switchOnType(value,
+        [](const CSSShorthandSubstitutionValue& shorthandValue) {
+            return shorthandValue.shorthandValue().containsInheritFunction();
+        },
+        [](const CSSSubstitutionValue& substitutionValue) {
+            return substitutionValue.containsInheritFunction();
+        },
+        [](const CSSCustomPropertyValue& customPropertyValue) {
+            return WTF::switchOn(customPropertyValue.value(),
+                [](const Ref<CSSSubstitutionValue>& substitution) { return substitution->containsInheritFunction(); },
+                [](const Ref<CSSVariableData>&) { return false; },
+                [](CSSWideKeyword keyword) { return keyword == CSSWideKeyword::Inherit; }
+            );
+        },
+        [](const CSSValue&) {
+            return false;
+        }
+    );
 }
 
 bool PropertyCascade::addMatch(const MatchedProperties& matchedProperties, Origin origin, IsImportant important)
@@ -305,6 +344,12 @@ bool PropertyCascade::addMatch(const MatchedProperties& matchedProperties, Origi
             if (propertyAllowlist == PropertyAllowlist::Highlight && !isValidHighlightStyleProperty(propertyID))
                 return false;
 
+            if (propertyAllowlist == PropertyAllowlist::FirstLetter && !isValidFirstLetterStyleProperty(propertyID))
+                return false;
+
+            if (propertyAllowlist == PropertyAllowlist::FirstLine && !isValidFirstLineStyleProperty(propertyID))
+                return false;
+
             if (m_includedProperties.types.containsAll(normalPropertyTypes()))
                 return true;
 
@@ -329,8 +374,11 @@ bool PropertyCascade::addMatch(const MatchedProperties& matchedProperties, Origi
             bool currentIsInherited = CSSProperty::isInheritedProperty(current.id());
             if (m_includedProperties.types.contains(PropertyType::Inherited) && currentIsInherited)
                 return true;
-            if (m_includedProperties.types.contains(PropertyType::ExplicitlyInherited) && isValueID(*current.value(), CSSValueInherit))
-                return true;
+            if (m_includedProperties.types.contains(PropertyType::ExplicitlyInherited)) {
+                RefPtr value = current.value();
+                if (explicitlyInheritsFromParent(*value))
+                    return true;
+            }
             if (m_includedProperties.types.contains(PropertyType::NonInherited) && !currentIsInherited)
                 return true;
 
@@ -379,9 +427,9 @@ bool PropertyCascade::shouldApplyAfterAnimation(const StyleProperties::PropertyR
     // Check for 'em' units and similar property dependencies.
     if (m_animationLayer->hasFontSize || m_animationLayer->hasLineHeight) {
         auto dependencies = protect(property.value())->computedStyleDependencies();
-        if (m_animationLayer->hasFontSize && dependencies.properties.contains(CSSPropertyFontSize))
+        if (m_animationLayer->hasFontSize && dependencies.properties.contains(CSSPropertyID::FontSize))
             return true;
-        if (m_animationLayer->hasLineHeight && dependencies.properties.contains(CSSPropertyLineHeight))
+        if (m_animationLayer->hasLineHeight && dependencies.properties.contains(CSSPropertyID::LineHeight))
             return true;
     }
 
@@ -401,12 +449,13 @@ void PropertyCascade::addPositionTryFallbackProperties()
     addMatch(*m_positionTryFallbackProperties, Origin::PositionFallback, IsImportant::No);
 }
 
-static auto& NODELETE declarationsForOrigin(const MatchResult& matchResult, PropertyCascade::Origin origin)
+NODELETE static auto& declarationsForOrigin(const MatchResult& matchResult LIFETIME_BOUND, PropertyCascade::Origin origin)
 {
     switch (origin) {
     case PropertyCascade::Origin::UserAgent: return matchResult.userAgentDeclarations;
     case PropertyCascade::Origin::User: return matchResult.userDeclarations;
     case PropertyCascade::Origin::Author: return matchResult.authorDeclarations;
+    case PropertyCascade::Origin::Quirk: return matchResult.quirkDeclarations;
     case PropertyCascade::Origin::PositionFallback: break;
     }
     ASSERT_NOT_REACHED();
@@ -416,13 +465,13 @@ static auto& NODELETE declarationsForOrigin(const MatchResult& matchResult, Prop
 bool PropertyCascade::addNormalMatches(Origin origin)
 {
     bool hasImportant = false;
-    for (auto& matchedDeclarations : declarationsForOrigin(m_matchResult, origin))
+    for (auto& matchedDeclarations : declarationsForOrigin(m_matchResult.get(), origin))
         hasImportant |= addMatch(matchedDeclarations, origin, IsImportant::No);
 
     return hasImportant;
 }
 
-static bool hasImportantProperties(const StyleProperties& properties)
+NODELETE static bool hasImportantProperties(const StyleProperties& properties)
 {
     for (auto property : properties) {
         if (property.isImportant())
@@ -442,7 +491,7 @@ void PropertyCascade::addImportantMatches(Origin origin)
     Vector<ImportantMatch> importantMatches;
     bool hasMatchesFromOtherScopesOrLayers = false;
 
-    auto& matchedDeclarations = declarationsForOrigin(m_matchResult, origin);
+    auto& matchedDeclarations = declarationsForOrigin(m_matchResult.get(), origin);
 
     for (unsigned i = 0; i < matchedDeclarations.size(); ++i) {
         const MatchedProperties& matchedProperties = matchedDeclarations[i];
@@ -479,7 +528,7 @@ void PropertyCascade::addImportantMatches(Origin origin)
 void PropertyCascade::sortLogicalGroupPropertyIDs()
 {
     size_t endIndex = 0;
-    for (uint16_t id = m_lowestSeenLogicalGroupProperty; id <= m_highestSeenLogicalGroupProperty; ++id) {
+    for (uint16_t id = std::to_underlying(m_lowestSeenLogicalGroupProperty); id <= std::to_underlying(m_highestSeenLogicalGroupProperty); ++id) {
         auto propertyID = static_cast<CSSPropertyID>(id);
         if (hasLogicalGroupProperty(propertyID))
             m_logicalGroupPropertyIDs[endIndex++] = propertyID;
@@ -498,5 +547,4 @@ ValueOrReference<HashSet<AnimatableCSSProperty>> PropertyCascade::overriddenAnim
     return { };
 }
 
-}
 }

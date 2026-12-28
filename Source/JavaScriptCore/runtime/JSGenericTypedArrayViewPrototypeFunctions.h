@@ -63,6 +63,7 @@
 #include "TypedArrayAdaptors.h"
 #include "TypedArrayController.h"
 #include "VMEntryScopeInlines.h"
+#include <wtf/Atomics.h>
 #include <wtf/StdLibExtras.h>
 
 #if OS(DARWIN)
@@ -96,8 +97,11 @@ ALWAYS_INLINE bool speciesWatchpointIsValid(JSGlobalObject* globalObject, ViewCl
 // This implements 22.2.4.7 TypedArraySpeciesCreate
 // Note, that this function throws.
 // https://tc39.es/ecma262/#typedarray-species-create
+// constructArgs fills the caller's buffer and returns how many entries it used.
+static constexpr size_t maximumSpeciesConstructArguments = 3;
+
 template<typename ViewClass, typename Functor, typename SlowPathArgsConstructor>
-inline JSArrayBufferView* speciesConstruct(JSGlobalObject* globalObject, ViewClass* exemplar, const Functor& defaultConstructor, const SlowPathArgsConstructor& constructArgs, std::optional<size_t> length)
+inline JSArrayBufferView* speciesConstruct(JSGlobalObject* globalObject, ViewClass* exemplar, NOESCAPE const Functor& defaultConstructor, NOESCAPE const SlowPathArgsConstructor& constructArgs, std::optional<size_t> length)
 {
     VM& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -110,7 +114,7 @@ inline JSArrayBufferView* speciesConstruct(JSGlobalObject* globalObject, ViewCla
             RELEASE_AND_RETURN(scope, defaultConstructor());
     }
 
-    JSValue constructorValue = exemplar->get(globalObject, vm.propertyNames->constructor);
+    JSValue constructorValue = exemplar->get(globalObject, Identifiers::constructorAtom());
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     if (constructorValue.isUndefined())
@@ -129,7 +133,7 @@ inline JSArrayBufferView* speciesConstruct(JSGlobalObject* globalObject, ViewCla
             RELEASE_AND_RETURN(scope, defaultConstructor());
     }
 
-    JSValue species = constructor->get(globalObject, vm.propertyNames->speciesSymbol);
+    JSValue species = constructor->get(globalObject, Identifiers::speciesSymbol());
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     if (species.isUndefinedOrNull())
@@ -139,11 +143,11 @@ inline JSArrayBufferView* speciesConstruct(JSGlobalObject* globalObject, ViewCla
     if (species == viewClassConstructor)
         RELEASE_AND_RETURN(scope, defaultConstructor());
 
-    MarkedArgumentBuffer args;
-    constructArgs(args);
+    std::array<EncodedJSValue, maximumSpeciesConstructArguments> args { };
+    unsigned argCount = constructArgs(args);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    JSValue result = construct(globalObject, species, args, "species is not a constructor"_s);
+    JSValue result = construct(globalObject, species, ArgList { args.data(), argCount }, "species is not a constructor"_s);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     if (JSArrayBufferView* view = dynamicDowncast<JSArrayBufferView>(result); view) [[likely]] {
@@ -360,14 +364,56 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncCopyWithin(VM& vm, JS
     return JSValue::encode(callFrame->thisValue());
 }
 
+#if defined(__GLIBC__) || OS(FREEBSD)
+// For shared memory, indexOf and includes call this function instead of find8, which calls memchr. Another thread can
+// change an element during the search. Returning the index of an element that was equal to the target at some point is
+// fine, even if the element has changed since then. But under concurrent writes, glibc's SSE2 memchr and FreeBSD's
+// amd64 memchr can return an unrelated position, where the element was never equal to the target. This function returns
+// an index only if the value that it reads from that element is equal to the target.
+template<typename ElementType>
+static ALWAYS_INLINE size_t sharedTypedArrayIndexOf(ElementType* array, size_t length, ElementType target, size_t index)
+{
+    for (; index < length; ++index) {
+        if (WTF::atomicLoad<MemoryOrder::Relaxed>(array + index) == target)
+            return index;
+    }
+    return WTF::notFound;
+}
+#endif
+
+#if OS(LINUX) && defined(__GLIBC__)
+// For shared memory, lastIndexOf calls this function instead of reverseFind8. With glibc on Linux, reverseFind8 calls
+// memrchr, and this #if uses the same condition. Another thread can change an element during the search. Returning the
+// index of an element that was equal to the target at some point is fine, even if the element has changed since then.
+// But under concurrent writes, the SSE2 memrchr of glibc 2.35 and earlier can return an unrelated position, where the
+// element was never equal to the target. This function returns an index only if the value that it reads from that
+// element is equal to the target.
+template<typename ElementType>
+static ALWAYS_INLINE size_t sharedTypedArrayLastIndexOf(ElementType* array, size_t searchLength, ElementType target)
+{
+    size_t index = searchLength;
+    while (index--) {
+        if (WTF::atomicLoad<MemoryOrder::Relaxed>(array + index) == target)
+            return index;
+    }
+    return WTF::notFound;
+}
+#endif
+
 template<typename ViewClass>
-static ALWAYS_INLINE size_t typedArrayIndexOfImpl(typename ViewClass::ElementType* array, size_t length, typename ViewClass::ElementType target, size_t index)
+static ALWAYS_INLINE size_t typedArrayIndexOfImpl(ViewClass* thisObject, typename ViewClass::ElementType* array, size_t length, typename ViewClass::ElementType target, size_t index)
 {
     if (index >= length)
         return WTF::notFound;
 
     if constexpr (ViewClass::Adaptor::isInteger) {
         if constexpr (ViewClass::elementSize == 1) {
+#if defined(__GLIBC__) || OS(FREEBSD)
+            if (thisObject->isShared()) [[unlikely]]
+                return sharedTypedArrayIndexOf(array, length, target, index);
+#else
+            UNUSED_PARAM(thisObject);
+#endif
             auto* result = std::bit_cast<typename ViewClass::ElementType*>(WTF::find8(std::bit_cast<const uint8_t*>(array + index), target, length - index));
             if (result)
                 return result - array;
@@ -424,13 +470,19 @@ static ALWAYS_INLINE size_t typedArrayIndexOfImpl(typename ViewClass::ElementTyp
 }
 
 template<typename ViewClass>
-static ALWAYS_INLINE size_t typedArrayLastIndexOfImpl(typename ViewClass::ElementType* array, size_t searchLength, typename ViewClass::ElementType target)
+static ALWAYS_INLINE size_t typedArrayLastIndexOfImpl(ViewClass* thisObject, typename ViewClass::ElementType* array, size_t searchLength, typename ViewClass::ElementType target)
 {
     if (!searchLength)
         return WTF::notFound;
 
     if constexpr (ViewClass::Adaptor::isInteger) {
         if constexpr (ViewClass::elementSize == 1) {
+#if OS(LINUX) && defined(__GLIBC__)
+            if (thisObject->isShared()) [[unlikely]]
+                return sharedTypedArrayLastIndexOf(array, searchLength, target);
+#else
+            UNUSED_PARAM(thisObject);
+#endif
             auto* result = std::bit_cast<typename ViewClass::ElementType*>(WTF::reverseFind8(std::bit_cast<const uint8_t*>(array), target, searchLength));
             if (result)
                 return result - array;
@@ -547,7 +599,7 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncIncludes(VM& vm, JSGl
         }
     }
 
-    size_t result = typedArrayIndexOfImpl<ViewClass>(array, searchLength, targetOption.value(), index);
+    size_t result = typedArrayIndexOfImpl<ViewClass>(thisObject, array, searchLength, targetOption.value(), index);
     return JSValue::encode(jsBoolean(result != WTF::notFound));
 }
 
@@ -590,7 +642,7 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncIndexOf(VM& vm, JSGlo
     RELEASE_ASSERT(!thisObject->isDetached());
 
     size_t searchLength = std::min<size_t>(length, updatedLength);
-    size_t result = typedArrayIndexOfImpl<ViewClass>(array, searchLength, targetOption.value(), index);
+    size_t result = typedArrayIndexOfImpl<ViewClass>(thisObject, array, searchLength, targetOption.value(), index);
     if (result == WTF::notFound)
         return JSValue::encode(jsNumber(-1));
     return JSValue::encode(jsNumber(result));
@@ -618,29 +670,21 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncJoin(VM& vm, JSGlobal
             RELEASE_AND_RETURN(scope, JSValue::encode(joiner.join(globalObject)));
         }
 
-        JSStringJoiner joiner(separator);
-        joiner.reserveCapacity(globalObject, length);
-        RETURN_IF_EXCEPTION(scope, { });
-
         size_t accessibleLength = std::min(length, updatedLength.value());
+        std::span<const typename ViewClass::ElementType> elements = thisObject->typedSpan().first(accessibleLength);
 
-        for (size_t i = 0; i < accessibleLength; i++) {
-            JSValue value;
-            if constexpr (ViewClass::Adaptor::canConvertToJSQuickly)
-                value = thisObject->getIndexQuickly(i);
-            else {
-                auto nativeValue = thisObject->getIndexQuicklyAsNativeValue(i);
-                value = ViewClass::Adaptor::toJSValue(globalObject, nativeValue);
-                RETURN_IF_EXCEPTION(scope, { });
-            }
-            joiner.append(globalObject, value);
+        if (length == 1 && accessibleLength == 1) {
+            JSValue value = ViewClass::Adaptor::toJSValue(globalObject, elements[0]);
             RETURN_IF_EXCEPTION(scope, { });
+            RELEASE_AND_RETURN(scope, JSValue::encode(value.toString(globalObject)));
         }
 
-        for (size_t i = accessibleLength; i < length; i++)
-            joiner.appendEmptyString();
+        if constexpr (std::is_integral_v<typename ViewClass::ElementType>) {
+            if (!thisObject->isShared())
+                RELEASE_AND_RETURN(scope, JSValue::encode(joinIntegerTypedArray(globalObject, elements, length, separator)));
+        }
 
-        RELEASE_AND_RETURN(scope, JSValue::encode(joiner.join(globalObject)));
+        RELEASE_AND_RETURN(scope, JSValue::encode(joinTypedArray(globalObject, elements, length, separator)));
     };
 
     JSValue separatorValue = callFrame->argument(0);
@@ -769,7 +813,7 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncLastIndexOf(VM& vm, J
     RELEASE_ASSERT(!thisObject->isDetached());
 
     size_t searchLength = index + 1;
-    size_t result = typedArrayLastIndexOfImpl<ViewClass>(array, searchLength, targetOption.value());
+    size_t result = typedArrayLastIndexOfImpl<ViewClass>(thisObject, array, searchLength, targetOption.value());
     if (result == WTF::notFound)
         return JSValue::encode(jsNumber(-1));
     return JSValue::encode(jsNumber(result));
@@ -842,24 +886,14 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncForEach(VM& vm, JSGlo
         return JSValue::encode(jsUndefined());
     }
 
-    MarkedArgumentBuffer args;
-
     scope.release();
     typedArrayViewForEachImpl<ForEachDirection::Forward>(globalObject, vm, thisObject, length, [&](JSValue element, size_t index, auto) ALWAYS_INLINE_LAMBDA {
-        auto scope = DECLARE_THROW_SCOPE(vm);
-
-        args.clear();
-
-        args.append(element);
-        args.append(jsNumber(index));
-        args.append(thisObject);
-        if (args.hasOverflowed()) [[unlikely]] {
-            throwOutOfMemoryError(globalObject, scope);
-            return IterationStatus::Continue;
-        }
-
-        scope.release();
-        call(globalObject, functorValue, callData, thisArg, args);
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(element),
+            JSValue::encode(jsNumber(index)),
+            JSValue::encode(thisObject),
+        });
+        call(globalObject, functorValue, callData, thisArg, ArgList { args.data(), args.size() });
         return IterationStatus::Continue;
     });
     return JSValue::encode(jsUndefined());
@@ -894,9 +928,9 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncMap(VM& vm, JSGlobalO
         bool isResizableOrGrowableShared = false;
         Structure* structure = globalObject->typedArrayStructure(ViewClass::TypedArrayStorageType, isResizableOrGrowableShared);
         return ViewClass::createUninitialized(globalObject, structure, length);
-    }, [&](MarkedArgumentBuffer& args) {
-        args.append(jsNumber(length));
-        ASSERT(!args.hasOverflowed());
+    }, [&](auto& args) {
+        args[0] = JSValue::encode(jsNumber(length));
+        return 1;
     }, length);
     RETURN_IF_EXCEPTION(scope, { });
 
@@ -924,23 +958,17 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncMap(VM& vm, JSGlobalO
         return JSValue::encode(result);
     }
 
-    MarkedArgumentBuffer args;
-
     scope.release();
     typedArrayViewForEachImpl<ForEachDirection::Forward>(globalObject, vm, thisObject, length, [&](JSValue element, size_t index, auto) ALWAYS_INLINE_LAMBDA {
         auto scope = DECLARE_THROW_SCOPE(vm);
 
-        args.clear();
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(element),
+            JSValue::encode(jsNumber(index)),
+            JSValue::encode(thisObject),
+        });
 
-        args.append(element);
-        args.append(jsNumber(index));
-        args.append(thisObject);
-        if (args.hasOverflowed()) [[unlikely]] {
-            throwOutOfMemoryError(globalObject, scope);
-            return IterationStatus::Continue;
-        }
-
-        JSValue mapped = call(globalObject, functorValue, callData, thisArg, args);
+        JSValue mapped = call(globalObject, functorValue, callData, thisArg, ArgList { args.data(), args.size() });
         RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(scope, IterationStatus::Done);
 
         scope.release();
@@ -1019,22 +1047,16 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncFilter(VM& vm, JSGlob
         });
         RETURN_IF_EXCEPTION(scope, { });
     } else {
-        MarkedArgumentBuffer args;
-
         typedArrayViewForEachImpl<ForEachDirection::Forward>(globalObject, vm, thisObject, length, [&](JSValue element, size_t index, auto nativeValue) ALWAYS_INLINE_LAMBDA {
             auto scope = DECLARE_THROW_SCOPE(vm);
 
-            args.clear();
+            auto args = WTF::toArray<EncodedJSValue>({
+                JSValue::encode(element),
+                JSValue::encode(jsNumber(index)),
+                JSValue::encode(thisObject),
+            });
 
-            args.append(element);
-            args.append(jsNumber(index));
-            args.append(thisObject);
-            if (args.hasOverflowed()) [[unlikely]] {
-                throwOutOfMemoryError(globalObject, scope);
-                return IterationStatus::Continue;
-            }
-
-            JSValue result = call(globalObject, functorValue, callData, thisArg, args);
+            JSValue result = call(globalObject, functorValue, callData, thisArg, ArgList { args.data(), args.size() });
             RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(scope, IterationStatus::Done);
 
             scope.release();
@@ -1050,9 +1072,9 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncFilter(VM& vm, JSGlob
         bool isResizableOrGrowableShared = false;
         Structure* structure = globalObject->typedArrayStructure(ViewClass::TypedArrayStorageType, isResizableOrGrowableShared);
         return ViewClass::createUninitialized(globalObject, structure, length);
-    }, [&](MarkedArgumentBuffer& args) {
-        args.append(jsNumber(length));
-        ASSERT(!args.hasOverflowed());
+    }, [&](auto& args) {
+        args[0] = JSValue::encode(jsNumber(length));
+        return 1;
     }, length);
     RETURN_IF_EXCEPTION(scope, { });
 
@@ -1113,25 +1135,19 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncFind(VM& vm, JSGlobal
         return JSValue::encode(found);
     }
 
-    MarkedArgumentBuffer args;
-
     scope.release();
 
     JSValue found = jsUndefined();
     typedArrayViewForEachImpl<ForEachDirection::Forward>(globalObject, vm, thisObject, length, [&](JSValue element, size_t index, auto) ALWAYS_INLINE_LAMBDA -> IterationStatus {
         auto scope = DECLARE_THROW_SCOPE(vm);
 
-        args.clear();
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(element),
+            JSValue::encode(jsNumber(index)),
+            JSValue::encode(thisObject),
+        });
 
-        args.append(element);
-        args.append(jsNumber(index));
-        args.append(thisObject);
-        if (args.hasOverflowed()) [[unlikely]] {
-            throwOutOfMemoryError(globalObject, scope);
-            return IterationStatus::Continue;
-        }
-
-        JSValue result = call(globalObject, functorValue, callData, thisArg, args);
+        JSValue result = call(globalObject, functorValue, callData, thisArg, ArgList { args.data(), args.size() });
         RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(scope, { });
 
         scope.release();
@@ -1186,25 +1202,19 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncFindIndex(VM& vm, JSG
         return JSValue::encode(found);
     }
 
-    MarkedArgumentBuffer args;
-
     scope.release();
 
     JSValue found = jsNumber(-1);
     typedArrayViewForEachImpl<ForEachDirection::Forward>(globalObject, vm, thisObject, length, [&](JSValue element, size_t index, auto) ALWAYS_INLINE_LAMBDA -> IterationStatus {
         auto scope = DECLARE_THROW_SCOPE(vm);
 
-        args.clear();
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(element),
+            JSValue::encode(jsNumber(index)),
+            JSValue::encode(thisObject),
+        });
 
-        args.append(element);
-        args.append(jsNumber(index));
-        args.append(thisObject);
-        if (args.hasOverflowed()) [[unlikely]] {
-            throwOutOfMemoryError(globalObject, scope);
-            return IterationStatus::Continue;
-        }
-
-        JSValue result = call(globalObject, functorValue, callData, thisArg, args);
+        JSValue result = call(globalObject, functorValue, callData, thisArg, ArgList { args.data(), args.size() });
         RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(scope, { });
 
         scope.release();
@@ -1259,25 +1269,19 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncFindLast(VM& vm, JSGl
         return JSValue::encode(found);
     }
 
-    MarkedArgumentBuffer args;
-
     scope.release();
 
     JSValue found = jsUndefined();
     typedArrayViewForEachImpl<ForEachDirection::Backward>(globalObject, vm, thisObject, length, [&](JSValue element, size_t index, auto) ALWAYS_INLINE_LAMBDA -> IterationStatus {
         auto scope = DECLARE_THROW_SCOPE(vm);
 
-        args.clear();
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(element),
+            JSValue::encode(jsNumber(index)),
+            JSValue::encode(thisObject),
+        });
 
-        args.append(element);
-        args.append(jsNumber(index));
-        args.append(thisObject);
-        if (args.hasOverflowed()) [[unlikely]] {
-            throwOutOfMemoryError(globalObject, scope);
-            return IterationStatus::Continue;
-        }
-
-        JSValue result = call(globalObject, functorValue, callData, thisArg, args);
+        JSValue result = call(globalObject, functorValue, callData, thisArg, ArgList { args.data(), args.size() });
         RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(scope, { });
 
         scope.release();
@@ -1332,25 +1336,19 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncFindLastIndex(VM& vm,
         return JSValue::encode(found);
     }
 
-    MarkedArgumentBuffer args;
-
     scope.release();
 
     JSValue found = jsNumber(-1);
     typedArrayViewForEachImpl<ForEachDirection::Backward>(globalObject, vm, thisObject, length, [&](JSValue element, size_t index, auto) ALWAYS_INLINE_LAMBDA -> IterationStatus {
         auto scope = DECLARE_THROW_SCOPE(vm);
 
-        args.clear();
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(element),
+            JSValue::encode(jsNumber(index)),
+            JSValue::encode(thisObject),
+        });
 
-        args.append(element);
-        args.append(jsNumber(index));
-        args.append(thisObject);
-        if (args.hasOverflowed()) [[unlikely]] {
-            throwOutOfMemoryError(globalObject, scope);
-            return IterationStatus::Continue;
-        }
-
-        JSValue result = call(globalObject, functorValue, callData, thisArg, args);
+        JSValue result = call(globalObject, functorValue, callData, thisArg, ArgList { args.data(), args.size() });
         RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(scope, { });
 
         scope.release();
@@ -1405,25 +1403,19 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncEvery(VM& vm, JSGloba
         return JSValue::encode(condition);
     }
 
-    MarkedArgumentBuffer args;
-
     scope.release();
 
     JSValue condition = jsBoolean(true);
     typedArrayViewForEachImpl<ForEachDirection::Forward>(globalObject, vm, thisObject, length, [&](JSValue element, size_t index, auto) ALWAYS_INLINE_LAMBDA -> IterationStatus {
         auto scope = DECLARE_THROW_SCOPE(vm);
 
-        args.clear();
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(element),
+            JSValue::encode(jsNumber(index)),
+            JSValue::encode(thisObject),
+        });
 
-        args.append(element);
-        args.append(jsNumber(index));
-        args.append(thisObject);
-        if (args.hasOverflowed()) [[unlikely]] {
-            throwOutOfMemoryError(globalObject, scope);
-            return IterationStatus::Continue;
-        }
-
-        JSValue result = call(globalObject, functorValue, callData, thisArg, args);
+        JSValue result = call(globalObject, functorValue, callData, thisArg, ArgList { args.data(), args.size() });
         RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(scope, { });
 
         scope.release();
@@ -1478,25 +1470,19 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncSome(VM& vm, JSGlobal
         return JSValue::encode(condition);
     }
 
-    MarkedArgumentBuffer args;
-
     scope.release();
 
     JSValue condition = jsBoolean(false);
     typedArrayViewForEachImpl<ForEachDirection::Forward>(globalObject, vm, thisObject, length, [&](JSValue element, size_t index, auto) ALWAYS_INLINE_LAMBDA -> IterationStatus {
         auto scope = DECLARE_THROW_SCOPE(vm);
 
-        args.clear();
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(element),
+            JSValue::encode(jsNumber(index)),
+            JSValue::encode(thisObject),
+        });
 
-        args.append(element);
-        args.append(jsNumber(index));
-        args.append(thisObject);
-        if (args.hasOverflowed()) [[unlikely]] {
-            throwOutOfMemoryError(globalObject, scope);
-            return IterationStatus::Continue;
-        }
-
-        JSValue result = call(globalObject, functorValue, callData, thisArg, args);
+        JSValue result = call(globalObject, functorValue, callData, thisArg, ArgList { args.data(), args.size() });
         RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(scope, { });
 
         scope.release();
@@ -1552,8 +1538,6 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncReduce(VM& vm, JSGlob
         return JSValue::encode(accumulator);
     }
 
-    MarkedArgumentBuffer args;
-
     scope.release();
 
     typedArrayViewForEachImpl<ForEachDirection::Forward>(globalObject, vm, thisObject, length, [&](JSValue element, size_t index, auto) -> IterationStatus {
@@ -1565,19 +1549,15 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncReduce(VM& vm, JSGlob
             return IterationStatus::Continue;
         }
 
-        args.clear();
-
-        args.append(accumulator);
-        args.append(element);
-        args.append(jsNumber(index));
-        args.append(thisObject);
-        if (args.hasOverflowed()) [[unlikely]] {
-            throwOutOfMemoryError(globalObject, scope);
-            return IterationStatus::Continue;
-        }
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(accumulator),
+            JSValue::encode(element),
+            JSValue::encode(jsNumber(index)),
+            JSValue::encode(thisObject),
+        });
 
         scope.release();
-        accumulator = call(globalObject, callback, callData, jsUndefined(), args);
+        accumulator = call(globalObject, callback, callData, jsUndefined(), ArgList { args.data(), args.size() });
         return IterationStatus::Continue;
     });
 
@@ -1628,8 +1608,6 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncReduceRight(VM& vm, J
         return JSValue::encode(accumulator);
     }
 
-    MarkedArgumentBuffer args;
-
     scope.release();
 
     typedArrayViewForEachImpl<ForEachDirection::Backward>(globalObject, vm, thisObject, length, [&](JSValue element, size_t index, auto) -> IterationStatus {
@@ -1641,19 +1619,15 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncReduceRight(VM& vm, J
             return IterationStatus::Continue;
         }
 
-        args.clear();
-
-        args.append(accumulator);
-        args.append(element);
-        args.append(jsNumber(index));
-        args.append(thisObject);
-        if (args.hasOverflowed()) [[unlikely]] {
-            throwOutOfMemoryError(globalObject, scope);
-            return IterationStatus::Continue;
-        }
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(accumulator),
+            JSValue::encode(element),
+            JSValue::encode(jsNumber(index)),
+            JSValue::encode(thisObject),
+        });
 
         scope.release();
-        accumulator = call(globalObject, callback, callData, jsUndefined(), args);
+        accumulator = call(globalObject, callback, callData, jsUndefined(), ArgList { args.data(), args.size() });
         return IterationStatus::Continue;
     });
 
@@ -1765,25 +1739,20 @@ static ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncSortImpl(VM& v
         });
         RETURN_IF_EXCEPTION(scope, { });
     } else {
-        MarkedArgumentBuffer args;
         result = arrayStableSort<MergeStrategy::Simple>(vm, src, workingSet, [&](auto left, auto right) ALWAYS_INLINE_LAMBDA {
             auto scope = DECLARE_THROW_SCOPE(vm);
-
-            args.clear();
 
             JSValue leftValue = ViewClass::Adaptor::toJSValue(globalObject, left);
             RETURN_IF_EXCEPTION(scope, false);
             JSValue rightValue = ViewClass::Adaptor::toJSValue(globalObject, right);
             RETURN_IF_EXCEPTION(scope, false);
 
-            args.append(leftValue);
-            args.append(rightValue);
-            if (args.hasOverflowed()) [[unlikely]] {
-                throwOutOfMemoryError(globalObject, scope);
-                return false;
-            }
+            auto args = WTF::toArray<EncodedJSValue>({
+                JSValue::encode(leftValue),
+                JSValue::encode(rightValue),
+            });
 
-            JSValue jsResult = call(globalObject, comparatorValue, callData, jsUndefined(), args);
+            JSValue jsResult = call(globalObject, comparatorValue, callData, jsUndefined(), ArgList { args.data(), args.size() });
             RETURN_IF_EXCEPTION(scope, false);
             RELEASE_AND_RETURN(scope, coerceComparatorResultToBoolean(globalObject, jsResult));
         });
@@ -1955,9 +1924,9 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncSlice(VM& vm, JSGloba
             return ViewClass::create(globalObject, structure, length);
 
         return ViewClass::createUninitialized(globalObject, structure, length);
-    }, [&](MarkedArgumentBuffer& args) {
-        args.append(jsNumber(length));
-        ASSERT(!args.hasOverflowed());
+    }, [&](auto& args) {
+        args[0] = JSValue::encode(jsNumber(length));
+        return 1;
     }, length);
     RETURN_IF_EXCEPTION(scope, { });
 
@@ -2091,12 +2060,13 @@ ALWAYS_INLINE EncodedJSValue genericTypedArrayViewProtoFuncSubarray(VM& vm, JSGl
     return JSValue::encode(speciesConstruct(globalObject, thisObject, [&]() {
         Structure* structure = globalObject->typedArrayStructure(ViewClass::TypedArrayStorageType, arrayBuffer->isResizableOrGrowableShared());
         return ViewClass::create(globalObject, structure, WTF::move(arrayBuffer), newByteOffset, count);
-    }, [&](MarkedArgumentBuffer& args) {
-        args.append(vm.m_typedArrayController->toJS(globalObject, thisObject->realm(), *arrayBuffer));
-        args.append(jsNumber(newByteOffset));
-        if (count)
-            args.append(jsNumber(count.value()));
-        ASSERT(!args.hasOverflowed());
+    }, [&](auto& args) {
+        args[0] = JSValue::encode(vm.m_typedArrayController->toJS(globalObject, thisObject->realm(), *arrayBuffer));
+        args[1] = JSValue::encode(jsNumber(newByteOffset));
+        if (!count)
+            return 2;
+        args[2] = JSValue::encode(jsNumber(count.value()));
+        return 3;
     }, std::nullopt));
 }
 

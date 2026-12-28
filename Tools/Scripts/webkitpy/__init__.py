@@ -91,7 +91,7 @@ AutoInstall.set_directory(os.path.join(autoinstall_base, 'python-{}-{}'.format(s
 AutoInstall.register(Package('pylint', Version(2, 13, 9)))
 AutoInstall.register(
     Package("pytest", Version(8, 4, 2),
-            implicit_deps=["pluggy", "iniconfig"]
+            implicit_deps=["pluggy", "iniconfig", "pygments"]
             + (["exceptiongroup"] if sys.version_info < (3, 11) else []),
             aliases=["_pytest"],
             wheel=True,
@@ -106,7 +106,7 @@ if sys.version_info < (3, 11):
     AutoInstall.register(Package('backports.asyncio_runner', Version(1, 2, 0), pypi_name="backports-asyncio-runner", wheel=True))
 
 AutoInstall.register(Package('importlib_metadata', Version(4, 8, 1)))
-AutoInstall.register(Package('typing_extensions', Version(4, 13, 2), wheel=True))
+AutoInstall.register(Package('typing_extensions', Version(4, 14, 1), wheel=True))
 AutoInstall.register(Package('atomicwrites', Version(1, 1, 5)))
 AutoInstall.register(Package('attrs', Version(21, 3, 0), aliases=['attr']))
 AutoInstall.register(Package('bs4', Version(4, 12, 0), pypi_name='beautifulsoup4'))
@@ -125,6 +125,7 @@ AutoInstall.register(Package('mozterm', Version(1, 0, 0)))
 AutoInstall.register(Package('pluggy', Version(1, 5, 0)))
 AutoInstall.register(Package('pycodestyle', Version(2, 14, 0)))
 AutoInstall.register(Package('pyfakefs', Version(5, 10, 2)))
+AutoInstall.register(Package('pygments', Version(2, 17, 2), wheel=True))
 AutoInstall.register(Package('soupsieve', Version(2, 2, 1)))
 
 # aioquic (WPT WebTransport-over-HTTP/3 server) and its deps, pinned to what pip resolves for aioquic==1.2.0.
@@ -148,7 +149,9 @@ AutoInstall.register(Package('toml', Version(0, 10, 1), implicit_deps=['pyparsin
 AutoInstall.register(Package('wcwidth', Version(0, 2, 5)))
 AutoInstall.register(Package('webencodings', Version(0, 5, 1)))
 AutoInstall.register(Package('zipp', Version(1, 2, 0)))
-if sys.version_info >= (3, 10):
+if sys.version_info >= (3, 11):
+    AutoInstall.register(Package('zope.interface', Version(8, 7), aliases=['zope'], pypi_name='zope-interface', wheel=True))
+elif sys.version_info >= (3, 10):
     AutoInstall.register(Package('zope.interface', Version(8, 1, 1), aliases=['zope'], pypi_name='zope-interface', wheel=True))
 else:
     AutoInstall.register(Package('zope.interface', Version(7, 0, 1), aliases=['zope'], pypi_name='zope-interface', wheel=True))

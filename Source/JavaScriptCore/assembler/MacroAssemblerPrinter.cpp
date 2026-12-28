@@ -33,15 +33,13 @@
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-namespace JSC {
-
-namespace Printer {
+namespace JSC::Printer {
 
 using CPUState = Probe::CPUState;
 using RegisterID = MacroAssembler::RegisterID;
 using FPRegisterID = MacroAssembler::FPRegisterID;
 
-template<typename T> T NODELETE nextID(T id) { return static_cast<T>(id + 1); }
+template<typename T> NODELETE T nextID(T id) { return static_cast<T>(id + 1); }
 
 void printAllRegisters(PrintStream& out, Context& context)
 {
@@ -56,11 +54,7 @@ void printAllRegisters(PrintStream& out, Context& context)
 
     INDENT; out.print("cpu: {\n");
 
-#if USE(JSVALUE32_64)
-    #define INTPTR_HEX_VALUE_FORMAT "0x%08" PRIxPTR
-#else
     #define INTPTR_HEX_VALUE_FORMAT "0x%016" PRIxPTR
-#endif
 
     for (auto id = MacroAssembler::firstRegister(); id <= MacroAssembler::lastRegister(); id = nextID(id)) {
         intptr_t value = static_cast<intptr_t>(cpu.gpr(id));
@@ -135,12 +129,12 @@ void printMemory(PrintStream& out, Context& context)
     if (memory.dumpStyle == Memory::SingleWordDump) {
         if (memory.numBytes == sizeof(int8_t)) {
             auto p = reinterpret_cast<int8_t*>(ptr);
-            out.printf("%p:<0x%02x %d>", p, *p, *p);
+            out.printf("%p:<0x%02x %d>", p, static_cast<uint8_t>(*p), *p);
             return;
         }
         if (memory.numBytes == sizeof(int16_t)) {
             auto p = std::bit_cast<int16_t*>(ptr);
-            out.printf("%p:<0x%04x %d>", p, *p, *p);
+            out.printf("%p:<0x%04x %d>", p, static_cast<uint16_t>(*p), *p);
             return;
         }
         if (memory.numBytes == sizeof(int32_t)) {
@@ -169,7 +163,7 @@ void printMemory(PrintStream& out, Context& context)
         if (i % 16 == 15)
             out.print("\n");
     }
-    if (numBytes % 16 < 15)
+    if (numBytes % 16)
         out.print("\n");
 }
 
@@ -184,8 +178,7 @@ void SYSV_ABI printCallback(Probe::Context& probeContext)
     }
 }
 
-} // namespace Printer
-} // namespace JSC
+} // namespace JSC::Printer
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 

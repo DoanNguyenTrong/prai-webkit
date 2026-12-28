@@ -36,12 +36,13 @@
 
 namespace WebCore {
 
-void AttachmentAssociatedElement::setAttachmentElement(Ref<HTMLAttachmentElement>&& attachment)
+void AttachmentAssociatedElement::setAttachmentElement(Ref<HTMLAttachmentElement>&& attachmentMoveIn)
 {
+    Ref attachment = WTF::move(attachmentMoveIn);
     if (RefPtr existingAttachment = attachmentElement())
         existingAttachment->remove();
 
-    attachment->setInlineStyleProperty(CSSPropertyDisplay, CSSValueNone, IsImportant::Yes);
+    attachment->setInlineStyleProperty(CSSPropertyID::Display, CSSValueID::None, IsImportant::Yes);
     protect(protect(asHTMLElement())->ensureUserAgentShadowRoot())->appendChild(WTF::move(attachment));
 }
 

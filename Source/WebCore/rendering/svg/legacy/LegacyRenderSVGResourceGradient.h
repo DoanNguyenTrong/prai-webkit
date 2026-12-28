@@ -32,8 +32,10 @@ namespace WebCore {
 
 class GraphicsContext;
 
-struct GradientData {
-    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(GradientData);
+class GradientData : public RefCounted<GradientData> {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(GradientData);
+public:
+    static Ref<GradientData> create() { return adoptRef(*new GradientData); }
 
     struct Inputs {
         friend bool operator==(const Inputs&, const Inputs&) = default;
@@ -44,17 +46,28 @@ struct GradientData {
 
     bool invalidate(const Inputs& inputs)
     {
-        if (this->inputs != inputs) {
-            gradient = nullptr;
-            userspaceTransform = AffineTransform();
-            this->inputs = inputs;
+        if (m_inputs != inputs) {
+            m_gradient = nullptr;
+            m_userspaceTransform = AffineTransform();
+            m_inputs = inputs;
         }
-        return !gradient;
+        return !m_gradient;
     }
 
-    RefPtr<Gradient> gradient;
-    AffineTransform userspaceTransform;
-    Inputs inputs;
+    const Inputs& inputs() const LIFETIME_BOUND { return m_inputs; }
+
+    const Gradient* gradient() const LIFETIME_BOUND { return m_gradient.get(); }
+    void setGradient(Ref<const Gradient>&& gradient) { m_gradient = WTF::move(gradient); }
+
+    const AffineTransform& userspaceTransform() const LIFETIME_BOUND { return m_userspaceTransform; }
+    void setUserspaceTransform(const AffineTransform& userspaceTransform) { m_userspaceTransform = userspaceTransform; }
+
+private:
+    GradientData() = default;
+
+    RefPtr<const Gradient> m_gradient;
+    AffineTransform m_userspaceTransform;
+    Inputs m_inputs;
 };
 
 class GradientApplier {
@@ -83,11 +96,11 @@ public:
     FloatRect resourceBoundingBox(const RenderObject&, RepaintRectCalculation) final { return FloatRect(); }
 
 protected:
-    LegacyRenderSVGResourceGradient(Type, SVGGradientElement&, Style::ComputedStyle&&);
+    LegacyRenderSVGResourceGradient(Type, SVGGradientElement&, UniqueRef<Style::ComputedStyle>&&);
 
     static GradientColorStops stopsByApplyingColorFilter(const GradientColorStops&, const Style::ComputedStyle&);
-    static GradientSpreadMethod NODELETE platformSpreadMethodFromSVGType(SVGSpreadMethodType);
-    ColorInterpolationMethod gradientColorInterpolationMethod() const;
+    NODELETE static GradientSpreadMethod platformSpreadMethodFromSVGType(SVGSpreadMethodType);
+    NODELETE ColorInterpolationMethod gradientColorInterpolationMethod() const;
 
 private:
     void element() const = delete;
@@ -98,9 +111,9 @@ private:
     virtual SVGUnitTypes::SVGUnitType gradientUnits() const = 0;
     virtual AffineTransform gradientTransform() const = 0;
     virtual bool collectGradientAttributes() = 0;
-    virtual Ref<Gradient> buildGradient(const Style::ComputedStyle&) const = 0;
+    virtual Ref<const Gradient> buildGradient(const Style::ComputedStyle&) const = 0;
 
-    HashMap<SingleThreadWeakRef<RenderElement>, std::unique_ptr<GradientData>> m_gradientMap;
+    HashMap<SingleThreadWeakRef<RenderElement>, Ref<GradientData>> m_gradientMap;
 
     std::unique_ptr<GradientApplier> m_gradientApplier;
     bool m_shouldCollectGradientAttributes { true };

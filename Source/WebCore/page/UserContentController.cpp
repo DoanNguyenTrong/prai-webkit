@@ -30,6 +30,7 @@
 #include "UserScript.h"
 #include "UserStyleSheet.h"
 #include <JavaScriptCore/JSObjectInlines.h>
+#include <wtf/Borrow.h>
 
 #if ENABLE(CONTENT_EXTENSIONS)
 #include "CompiledContentExtension.h"
@@ -48,21 +49,21 @@ UserContentController::~UserContentController() = default;
 
 void UserContentController::forEachUserScript(NOESCAPE const Function<void(DOMWrapperWorld&, const UserScript&)>& functor) const
 {
-    auto userScripts = WTF::map(m_userScripts, [](const auto& worldAndUserScriptVector) {
+    const auto userScripts = WTF::map(m_userScripts, [](const auto& worldAndUserScriptVector) {
         return std::pair { Ref { worldAndUserScriptVector.key }, WTF::map(*worldAndUserScriptVector.value, [](const auto& userScript) {
             return *userScript;
         }) };
     });
 
-    for (auto& [world, userScriptVector] : userScripts) {
-        for (const auto& userScript : userScriptVector)
+    for (const auto& [world, userScriptVector] : userScripts) {
+        for (const auto& userScript : borrow(userScriptVector).get())
             functor(world, userScript);
     }
 }
 
 void UserContentController::forEachUserStyleSheet(NOESCAPE const Function<void(const UserStyleSheet&)>& functor) const
 {
-    for (auto& styleSheetVector : m_userStyleSheets.values()) {
+    for (auto& styleSheetVector : borrow(m_userStyleSheets).values()) {
         for (const auto& styleSheet : *styleSheetVector)
             functor(*styleSheet);
     }

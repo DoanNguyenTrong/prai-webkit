@@ -30,6 +30,7 @@
 #include "Lexer.h"
 #include "ParserPrivate.h"
 #include "WGSLShaderModule.h"
+#include <wtf/Borrow.h>
 #include <wtf/Deque.h>
 #include <wtf/HashSet.h>
 #include <wtf/SetForScope.h>
@@ -41,7 +42,7 @@ namespace WGSL {
 
 template<TokenType TT, TokenType... TTs>
 struct TemplateTypes {
-    static bool NODELETE includes(TokenType tokenType)
+    NODELETE static bool includes(TokenType tokenType)
     {
         return TT == tokenType || TemplateTypes<TTs...>::includes(tokenType);
     }
@@ -55,7 +56,7 @@ struct TemplateTypes {
 
 template <TokenType TT>
 struct TemplateTypes<TT> {
-    static bool NODELETE includes(TokenType tokenType)
+    NODELETE static bool includes(TokenType tokenType)
     {
         return TT == tokenType;
     }
@@ -104,7 +105,7 @@ struct TemplateTypes<TT> {
             toString(TokenType::type), \
             ", but got a "_s, \
             toString(name##Expected.error())); \
-        FAIL(WTF::move(error)); \
+        FAIL(error.releaseImpl()); \
     } \
     auto& name = *name##Expected;
 
@@ -116,7 +117,7 @@ struct TemplateTypes<TT> {
                 toString(TokenType::type), \
                 ", but got a "_s, \
                 toString(expectedToken.error())); \
-            FAIL(WTF::move(error)); \
+            FAIL(error.releaseImpl()); \
         } \
     } while (false)
 
@@ -127,7 +128,7 @@ struct TemplateTypes<TT> {
         builder.append("Expected one of ["_s); \
         TemplateTypes<__VA_ARGS__>::appendNameTo(builder); \
         builder.append("], but got a "_s, toString(name##Expected.error())); \
-        FAIL(builder.toString()); \
+        FAIL(builder.releaseStringImpl()); \
     } \
     auto& name = *name##Expected;
 
@@ -135,6 +136,15 @@ struct TemplateTypes<TT> {
     SetForScope __parseDepth(m_parseDepth, m_parseDepth + 1); \
     if (m_parseDepth > 128) \
         FAIL("maximum parser recursive depth reached"_s);
+
+// https://www.w3.org/TR/WGSL/#limits
+// Entered once for each type that has another type nested inside it. A leaf type such as `u32` is
+// not itself a level of nesting, so `array<u32, 1>` is nested one level deep, not two.
+#define CHECK_COMPOSITE_TYPE_NESTING() \
+    static constexpr unsigned maximumCompositeTypeNestingDepth = 15; \
+    SetForScope compositeTypeDepthScope(m_compositeTypeDepth, m_compositeTypeDepth + 1); \
+    if (m_compositeTypeDepth > maximumCompositeTypeNestingDepth) [[unlikely]] \
+        FAIL(makeString("composite type may not be nested more than "_s, String::number(maximumCompositeTypeNestingDepth), " levels"_s).releaseImpl());
 
 template<typename Lexer>
 void Parser<Lexer>::splitMinusMinus()
@@ -163,7 +173,7 @@ bool Parser<Lexer>::canBeginUnaryExpression(const Token& token)
     }
 }
 
-static bool NODELETE canContinueMultiplicativeExpression(const Token& token)
+NODELETE static bool canContinueMultiplicativeExpression(const Token& token)
 {
     switch (token.type) {
     case TokenType::Modulo:
@@ -190,7 +200,7 @@ bool Parser<Lexer>::canContinueAdditiveExpression(const Token& token)
     }
 }
 
-static bool NODELETE canContinueBitwiseExpression(const Token& token)
+NODELETE static bool canContinueBitwiseExpression(const Token& token)
 {
     switch (token.type) {
     case TokenType::And:
@@ -202,7 +212,7 @@ static bool NODELETE canContinueBitwiseExpression(const Token& token)
     }
 }
 
-static bool NODELETE canContinueRelationalExpression(const Token& token)
+NODELETE static bool canContinueRelationalExpression(const Token& token)
 {
     switch (token.type) {
     case TokenType::Gt:
@@ -217,17 +227,17 @@ static bool NODELETE canContinueRelationalExpression(const Token& token)
     }
 }
 
-static bool NODELETE canContinueShortCircuitAndExpression(const Token& token)
+NODELETE static bool canContinueShortCircuitAndExpression(const Token& token)
 {
     return token.type == TokenType::AndAnd;
 }
 
-static bool NODELETE canContinueShortCircuitOrExpression(const Token& token)
+NODELETE static bool canContinueShortCircuitOrExpression(const Token& token)
 {
     return token.type == TokenType::OrOr;
 }
 
-static bool NODELETE canContinueCompoundAssignmentStatement(const Token& token)
+NODELETE static bool canContinueCompoundAssignmentStatement(const Token& token)
 {
     switch (token.type) {
     case TokenType::PlusEq:
@@ -246,7 +256,7 @@ static bool NODELETE canContinueCompoundAssignmentStatement(const Token& token)
     }
 }
 
-static AST::BinaryOperation NODELETE toBinaryOperation(const Token& token)
+NODELETE static AST::BinaryOperation toBinaryOperation(const Token& token)
 {
     switch (token.type) {
     case TokenType::And:
@@ -300,7 +310,7 @@ static AST::BinaryOperation NODELETE toBinaryOperation(const Token& token)
     }
 }
 
-static AST::UnaryOperation NODELETE toUnaryOperation(const Token& token)
+NODELETE static AST::UnaryOperation toUnaryOperation(const Token& token)
 {
     switch (token.type) {
     case TokenType::And:
@@ -322,7 +332,7 @@ static AST::UnaryOperation NODELETE toUnaryOperation(const Token& token)
 template<typename CharacterType>
 std::optional<FailedCheck> parse(ShaderModule& shaderModule)
 {
-    Lexer lexer(shaderModule.source().span<CharacterType>());
+    Lexer lexer(WTF::span<CharacterType>(shaderModule.source()));
     Parser parser(shaderModule, lexer);
     auto result = parser.parseShader();
     Vector<Error> errors;
@@ -336,16 +346,16 @@ std::optional<FailedCheck> parse(ShaderModule& shaderModule)
 
 std::optional<FailedCheck> parse(ShaderModule& shaderModule)
 {
-    if (shaderModule.source().is8Bit())
+    if (is8Bit(shaderModule.source()))
         return parse<Latin1Character>(shaderModule);
     return parse<char16_t>(shaderModule);
 }
 
 template<typename Lexer>
-Expected<Token, TokenType> Parser<Lexer>::consumeType(TokenType type)
+std::expected<Token, TokenType> Parser<Lexer>::consumeType(TokenType type)
 {
     if (current().type == type) {
-        Expected<Token, TokenType> result = { m_current };
+        std::expected<Token, TokenType> result = { m_current };
         consume();
         return result;
     }
@@ -354,7 +364,7 @@ Expected<Token, TokenType> Parser<Lexer>::consumeType(TokenType type)
 
 template<typename Lexer>
 template<TokenType... TTs>
-Expected<Token, TokenType> Parser<Lexer>::consumeTypes()
+std::expected<Token, TokenType> Parser<Lexer>::consumeTypes()
 {
     auto token = m_current;
     if (TemplateTypes<TTs...>::includes(token.type)) {
@@ -368,7 +378,7 @@ template<typename Lexer>
 void Parser<Lexer>::consume()
 {
     do {
-        m_current = m_tokens[++m_currentTokenIndex];
+        m_current = borrow(m_tokens)[++m_currentTokenIndex];
         m_currentPosition = SourcePosition { m_current.span.line, m_current.span.lineOffset, m_current.span.offset };
     } while (m_current.type == TokenType::Placeholder);
 }
@@ -426,7 +436,7 @@ Result<void> Parser<Lexer>::parseEnableDirective()
         CONSUME_TYPE_NAMED(identifier, Identifier);
         auto* extension = parseExtension(identifier.ident);
         if (!extension)
-            FAIL("Expected 'clip_distances', 'f16', 'primitive_index', or 'subgroups'"_s);
+            FAIL("Expected 'clip_distances', 'dual_source_blending', 'f16', 'primitive_index', or 'subgroups'"_s);
         m_shaderModule.enabledExtensions().add(*extension);
 
         if (current().type != TokenType::Comma)
@@ -505,7 +515,8 @@ void Parser<Lexer>::disambiguateTemplates()
         case TokenType::KeywordVar: {
             // Potential start to a template argument list.
             // Push the address-of '<' to the stack, along with the current nesting expr_depth.
-            auto& next = m_tokens[i + 1];
+            Borrow tokens { m_tokens };
+            auto& next = tokens[i + 1];
             if (next.type == TokenType::Lt) {
                 stack.append(StackEntry { &m_tokens[i + 1], expressionDepth });
                 i++;
@@ -696,12 +707,21 @@ Result<std::optional<AST::Attribute::Ref>> Parser<Lexer>::parseAttribute()
         RETURN_ARENA_NODE(LocationAttribute, WTF::move(location));
     }
 
+    if (ident.ident == "blend_src"_s) {
+        CONSUME_TYPE(ParenLeft);
+        PARSE(blendSrc, Expression);
+        if (current().type  == TokenType::Comma)
+            consume();
+        CONSUME_TYPE(ParenRight);
+        RETURN_ARENA_NODE(BlendSrcAttribute, WTF::move(blendSrc));
+    }
+
     if (ident.ident == "builtin"_s) {
         CONSUME_TYPE(ParenLeft);
         PARSE(name, Identifier);
-        auto* builtin = parseBuiltin(name);
-        if (!builtin)
-            FAIL("Unknown builtin value. Expected 'clip_distances', 'vertex_index', 'instance_index', 'position', 'primitive_index', 'front_facing', 'frag_depth', 'sample_index', 'sample_mask', 'local_invocation_id', 'local_invocation_index', 'global_invocation_id', 'workgroup_id' or 'num_workgroups'"_s);
+        auto* builtin = parseBuiltin(name.id());
+        if (!builtin || *builtin == Builtin::ThreadsPerThreadgroup)
+            FAIL("Unknown builtin value. Expected 'clip_distances', 'vertex_index', 'instance_index', 'position', 'primitive_index', 'front_facing', 'frag_depth', 'sample_index', 'sample_mask', 'local_invocation_id', 'local_invocation_index', 'global_invocation_id', 'global_invocation_index', 'workgroup_id', 'workgroup_index' or 'num_workgroups'"_s);
         switch (*builtin) {
         case Builtin::FragDepth:
             m_shaderModule.setUsesFragDepth();
@@ -719,10 +739,25 @@ Result<std::optional<AST::Attribute::Ref>> Parser<Lexer>::parseAttribute()
             break;
         }
 
-        if (current().type  == TokenType::Comma)
+        AST::DepthMode depthMode = AST::DepthMode::Any;
+        if (current().type == TokenType::Comma) {
             consume();
+            if (current().type != TokenType::ParenRight) {
+                if (*builtin != Builtin::FragDepth)
+                    FAIL("Unexpected parameter for @builtin attribute"_s);
+                PARSE(depthModeIdent, Identifier);
+                if (depthModeIdent == "less"_s)
+                    depthMode = AST::DepthMode::Less;
+                else if (depthModeIdent == "greater"_s)
+                    depthMode = AST::DepthMode::Greater;
+                else
+                    FAIL("Unknown frag_depth mode. Expected 'less' or 'greater'"_s);
+                if (current().type == TokenType::Comma)
+                    consume();
+            }
+        }
         CONSUME_TYPE(ParenRight);
-        RETURN_ARENA_NODE(BuiltinAttribute, *builtin);
+        RETURN_ARENA_NODE(BuiltinAttribute, *builtin, depthMode);
     }
 
     if (ident.ident == "workgroup_size"_s) {
@@ -764,7 +799,7 @@ Result<std::optional<AST::Attribute::Ref>> Parser<Lexer>::parseAttribute()
     if (ident.ident == "interpolate"_s) {
         CONSUME_TYPE(ParenLeft);
         PARSE(interpolate, Identifier);
-        auto* interpolationType = parseInterpolationType(interpolate);
+        auto* interpolationType = parseInterpolationType(interpolate.id());
         if (!interpolationType)
             FAIL("Unknown interpolation type. Expected 'flat', 'linear' or 'perspective'"_s);
         std::optional<InterpolationSampling> sampleType;
@@ -773,7 +808,7 @@ Result<std::optional<AST::Attribute::Ref>> Parser<Lexer>::parseAttribute()
 
             if (current().type == TokenType::Identifier) {
                 PARSE(sampling, Identifier);
-                auto* interpolationSampling = parseInterpolationSampling(sampling);
+                auto* interpolationSampling = parseInterpolationSampling(sampling.id());
                 if (!interpolationSampling)
                     FAIL("Unknown interpolation sampling. Expected 'center', 'centroid', 'sample', 'first' or 'either"_s);
                 sampleType = *interpolationSampling;
@@ -837,7 +872,7 @@ Result<std::optional<AST::Diagnostic>> Parser<Lexer>::parseDiagnostic()
     START_PARSE();
     CONSUME_TYPE(ParenLeft);
     PARSE(severity, Identifier);
-    auto* severityControl = parseSeverityControl(severity);
+    auto* severityControl = parseSeverityControl(severity.id());
     if (!severityControl)
         FAIL("Unknown severity control. Expected 'error', 'info', 'off' or 'warning'"_s);
     CONSUME_TYPE(Comma);
@@ -850,7 +885,7 @@ Result<std::optional<AST::Diagnostic>> Parser<Lexer>::parseDiagnostic()
         consume();
         PARSE(suffix, Identifier);
         suffix = WTF::move(suffix);
-    } else if (auto* rule = parseTriggeringRule(name))
+    } else if (auto* rule = parseTriggeringRule(name.id()))
         triggeringRule = *rule;
 
     if (current().type == TokenType::Comma)
@@ -858,7 +893,7 @@ Result<std::optional<AST::Diagnostic>> Parser<Lexer>::parseDiagnostic()
     CONSUME_TYPE(ParenRight);
 
     if (!triggeringRule) {
-        m_warnings.append(Warning { makeString("unrecognized diagnostic rule "_s, name), name.span() });
+        m_warnings.append(Warning { makeString("unrecognized diagnostic rule "_s, name).releaseImpl(), name.span() });
         return { std::nullopt };
     }
 
@@ -875,18 +910,18 @@ Result<AST::Structure::Ref> Parser<Lexer>::parseStructure()
     CONSUME_TYPE(BraceLeft);
 
     AST::StructureMember::List members;
-    HashSet<String> seenMembers;
+    HashSet<RefPtr<StringImpl>> seenMembers;
     while (current().type != TokenType::BraceRight) {
         PARSE(member, StructureMember);
-        auto result = seenMembers.add(member.get().name());
+        auto result = seenMembers.add(member.get().name().id());
         if (!result.isNewEntry)
-            FAIL(makeString("duplicate member '"_s, member.get().name(), "' in struct '"_s, name, '\''));
+            FAIL(makeString("duplicate member '"_s, member.get().name(), "' in struct '"_s, name, '\'').releaseImpl());
         members.append(member);
 
         // https://www.w3.org/TR/WGSL/#limits
         static constexpr unsigned maximumNumberOfStructMembers = 1023;
         if (members.size() > maximumNumberOfStructMembers) [[unlikely]]
-            FAIL(makeString("struct cannot have more than "_s, String::number(maximumNumberOfStructMembers), " members"_s));
+            FAIL(makeString("struct cannot have more than "_s, String::number(maximumNumberOfStructMembers), " members"_s).releaseImpl());
 
         if (current().type == TokenType::Comma)
             consume();
@@ -895,7 +930,7 @@ Result<AST::Structure::Ref> Parser<Lexer>::parseStructure()
     }
 
     if (members.isEmpty())
-        FAIL("structures must have at least one member"_str);
+        FAIL("structures must have at least one member"_s);
 
     CONSUME_TYPE(BraceRight);
 
@@ -920,17 +955,10 @@ Result<AST::Expression::Ref> Parser<Lexer>::parseTypeName()
 {
     START_PARSE();
 
-    auto scope = SetForScope(m_compositeTypeDepth, m_compositeTypeDepth + 1);
-
-    // https://www.w3.org/TR/WGSL/#limits
-    static constexpr unsigned maximumCompositeTypeNestingDepth = 15;
-    if (m_compositeTypeDepth > maximumCompositeTypeNestingDepth) [[unlikely]]
-        FAIL(makeString("composite type may not be nested more than "_s, String::number(maximumCompositeTypeNestingDepth), " levels"_s));
-
     if (current().type == TokenType::Identifier) {
         PARSE(name, Identifier);
         // FIXME: <rdar://150365759> remove the special case for array
-        if (name == "array"_s)
+        if (equal(name, "array"_s))
             return parseArrayType();
         return parseTypeNameAfterIdentifier(WTF::move(name), _startOfElementPosition);
     }
@@ -941,7 +969,26 @@ Result<AST::Expression::Ref> Parser<Lexer>::parseTypeName()
 template<typename Lexer>
 Result<AST::Expression::Ref> Parser<Lexer>::parseTypeNameAfterIdentifier(AST::Identifier&& name, SourcePosition _startOfElementPosition) // NOLINT
 {
+    if (name == "buffer"_s) {
+        if (current().type == TokenType::TemplateArgsLeft) {
+            CHECK_COMPOSITE_TYPE_NESTING();
+            CONSUME_TYPE(TemplateArgsLeft);
+            if (current().type == TokenType::TemplateArgsRight)
+                FAIL("buffer<> requires a size expression"_s);
+            AST::Expression::List arguments;
+            PARSE(elementCount, Expression);
+            arguments.append(WTF::move(elementCount));
+            if (current().type == TokenType::Comma)
+                consume();
+            CONSUME_TYPE(TemplateArgsRight);
+            RETURN_ARENA_NODE(ElaboratedTypeExpression, WTF::move(name), WTF::move(arguments));
+        }
+        RETURN_ARENA_NODE(IdentifierExpression, WTF::move(name));
+    }
+
     if (current().type == TokenType::TemplateArgsLeft) {
+        CHECK_COMPOSITE_TYPE_NESTING();
+
         CONSUME_TYPE(TemplateArgsLeft);
         AST::Expression::List arguments;
         do {
@@ -966,6 +1013,8 @@ Result<AST::Expression::Ref> Parser<Lexer>::parseArrayType()
     AST::Expression::Ptr maybeElementCount = nullptr;
 
     if (current().type == TokenType::TemplateArgsLeft) {
+        CHECK_COMPOSITE_TYPE_NESTING();
+
         // We differ from the WGSL grammar here by allowing the type to be optional,
         // which allows us to use `parseArrayType` in `parseCallExpression`.
         consume();
@@ -1056,7 +1105,7 @@ Result<AST::Variable::Ref> Parser<Lexer>::parseVariableWithAttributes(AST::Attri
                 return "var"_s;
             }
         }();
-        FAIL(makeString(flavor, " declaration requires a type or initializer"_s));
+        FAIL(makeString(flavor, " declaration requires a type or initializer"_s).releaseImpl());
     }
 
     RETURN_ARENA_NODE(Variable, varFlavor, WTF::move(name), WTF::move(maybeQualifier), WTF::move(maybeType), WTF::move(maybeInitializer), WTF::move(attributes));
@@ -1070,7 +1119,8 @@ Result<AST::VariableQualifier::Ref> Parser<Lexer>::parseVariableQualifier()
     CONSUME_TYPE(TemplateArgsLeft);
     PARSE(addressSpace, AddressSpace);
 
-    AccessMode accessMode;
+    AccessMode accessMode = defaultAccessModeForAddressSpace(addressSpace);
+    bool hasExplicitAccessMode = false;
     if (current().type == TokenType::Comma) {
         consume();
 
@@ -1080,16 +1130,16 @@ Result<AST::VariableQualifier::Ref> Parser<Lexer>::parseVariableQualifier()
 
             PARSE(actualAccessMode, AccessMode);
             accessMode = actualAccessMode;
+            hasExplicitAccessMode = true;
 
             if (current().type == TokenType::Comma)
                 consume();
         }
-    } else
-        accessMode = defaultAccessModeForAddressSpace(addressSpace);
+    }
 
 
     CONSUME_TYPE(TemplateArgsRight);
-    RETURN_ARENA_NODE(VariableQualifier, addressSpace, accessMode);
+    RETURN_ARENA_NODE(VariableQualifier, addressSpace, accessMode, hasExplicitAccessMode);
 }
 
 template<typename Lexer>
@@ -1101,7 +1151,7 @@ Result<AddressSpace> Parser<Lexer>::parseAddressSpace()
     if (auto* addressSpace = WGSL::parseAddressSpace(identifier.ident); addressSpace && *addressSpace != AddressSpace::Handle)
         return { *addressSpace };
 
-    FAIL("Expected one of 'function'/'private'/'storage'/'uniform'/'workgroup'"_s);
+    FAIL("Expected one of 'function'/'immediate'/'private'/'storage'/'uniform'/'workgroup'"_s);
 }
 
 template<typename Lexer>
@@ -1150,7 +1200,7 @@ Result<AST::Function::Ref> Parser<Lexer>::parseFunction(AST::Attribute::List&& a
         // https://www.w3.org/TR/WGSL/#limits
         static constexpr unsigned maximumNumberOfFunctionParameters = 255;
         if (parameters.size() > maximumNumberOfFunctionParameters) [[unlikely]]
-            FAIL(makeString("function cannot have more than "_s, String::number(maximumNumberOfFunctionParameters), " parameters"_s));
+            FAIL(makeString("function cannot have more than "_s, String::number(maximumNumberOfFunctionParameters), " parameters"_s).releaseImpl());
 
         if (current().type == TokenType::Comma)
             consume();
@@ -1207,21 +1257,9 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseStatement()
         RETURN_ARENA_NODE(VariableStatement, WTF::move(variable));
     }
     case TokenType::Identifier: {
-        PARSE(ident, Identifier);
-
-        if (current().type == TokenType::TemplateArgsLeft || current().type == TokenType::ParenLeft) {
-            PARSE(type, TypeNameAfterIdentifier, WTF::move(ident), _startOfElementPosition);
-            PARSE(arguments, ArgumentExpressionList);
-            auto& call = MAKE_ARENA_NODE(CallExpression, WTF::move(type), WTF::move(arguments));
-            CONSUME_TYPE(Semicolon);
-            RETURN_ARENA_NODE(CallStatement, call);
-        }
-
-        AST::Expression::Ref identifierExpression = MAKE_ARENA_NODE(IdentifierExpression, WTF::move(ident));
-        PARSE(lhs, PostfixExpression, WTF::move(identifierExpression), _startOfElementPosition);
-        PARSE(variableUpdatingStatement, VariableUpdatingStatement, WTF::move(lhs));
+        PARSE(statement, CallOrVariableUpdatingStatement);
         CONSUME_TYPE(Semicolon);
-        return { variableUpdatingStatement };
+        return { statement };
     }
     case TokenType::ParenLeft:
     case TokenType::And:
@@ -1246,11 +1284,9 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseStatement()
         RETURN_ARENA_NODE(DiscardStatement);
     }
     case TokenType::Underbar : {
-        consume();
-        CONSUME_TYPE(Equal);
-        PARSE(rhs, Expression);
+        PARSE(phonyAssignment, PhonyAssignmentStatement);
         CONSUME_TYPE(Semicolon);
-        RETURN_ARENA_NODE(PhonyAssignmentStatement, WTF::move(rhs));
+        return { phonyAssignment };
     }
     case TokenType::KeywordConstAssert: {
         PARSE(assert, ConstAssert);
@@ -1372,9 +1408,22 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseForStatement(AST::Attribute::Lis
             break;
         }
         case TokenType::Identifier: {
-            // FIXME: <rdar://150364959> this should be should also include function calls
-            PARSE(variableUpdatingStatement, VariableUpdatingStatement);
-            maybeInitializer = &variableUpdatingStatement.get();
+            PARSE(statement, CallOrVariableUpdatingStatement);
+            maybeInitializer = &statement.get();
+            break;
+        }
+        case TokenType::ParenLeft:
+        case TokenType::And:
+        case TokenType::Star: {
+            // A variable_updating_statement whose lhs_expression starts with `(`, `&` or `*`.
+            PARSE(statement, VariableUpdatingStatement);
+            maybeInitializer = &statement.get();
+            break;
+        }
+        case TokenType::Underbar: {
+            // A phony assignment is a variable_updating_statement, so it is allowed here.
+            PARSE(phonyAssignment, PhonyAssignmentStatement);
+            maybeInitializer = &phonyAssignment.get();
             break;
         }
         default:
@@ -1390,12 +1439,27 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseForStatement(AST::Attribute::Lis
     CONSUME_TYPE(Semicolon);
 
     if (current().type != TokenType::ParenRight) {
-        // FIXME: <rdar://150364959> this should be should also include function calls
-        if (current().type != TokenType::Identifier)
+        switch (current().type) {
+        case TokenType::Identifier: {
+            PARSE(statement, CallOrVariableUpdatingStatement);
+            maybeUpdate = &statement.get();
+            break;
+        }
+        case TokenType::ParenLeft:
+        case TokenType::And:
+        case TokenType::Star: {
+            PARSE(statement, VariableUpdatingStatement);
+            maybeUpdate = &statement.get();
+            break;
+        }
+        case TokenType::Underbar: {
+            PARSE(phonyAssignment, PhonyAssignmentStatement);
+            maybeUpdate = &phonyAssignment.get();
+            break;
+        }
+        default:
             FAIL("Invalid for-loop update clause"_s);
-
-        PARSE(variableUpdatingStatement, VariableUpdatingStatement);
-        maybeUpdate = &variableUpdatingStatement.get();
+        }
     }
     CONSUME_TYPE(ParenRight);
 
@@ -1417,6 +1481,11 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseLoopStatement(AST::Attribute::Li
     std::optional<AST::Continuing> maybeContinuing;
 
     while (current().type != TokenType::BraceRight) {
+        if (current().type == TokenType::Semicolon) {
+            consume();
+            continue;
+        }
+
         if (current().type != TokenType::KeywordContinuing) {
             PARSE(statement, Statement);
             bodyStatements.append(WTF::move(statement));
@@ -1432,6 +1501,11 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseLoopStatement(AST::Attribute::Li
 
         CONSUME_TYPE(BraceLeft);
         while (current().type != TokenType::BraceRight) {
+            if (current().type == TokenType::Semicolon) {
+                consume();
+                continue;
+            }
+
             if (current().type != TokenType::KeywordBreak) {
                 PARSE(statement, Statement);
                 continuingStatements.append(statement);
@@ -1455,6 +1529,10 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseLoopStatement(AST::Attribute::Li
         CONSUME_TYPE(BraceRight);
 
         maybeContinuing = { AST::Continuing { WTF::move(continuingStatements), WTF::move(continuingAttributes), breakIf } };
+
+        // https://www.w3.org/TR/WGSL/#loop-statement
+        // The continuing block closes the loop body, so anything following it is a parse error.
+        break;
     }
     CONSUME_TYPE(BraceRight);
 
@@ -1484,6 +1562,8 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseSwitchStatement(AST::Attribute::
             consume();
             do {
                 if (current().type == TokenType::KeywordDefault) {
+                    if (hasDefault)
+                        FAIL("Case selector list contains more than one default selector"_s);
                     consume();
                     hasDefault = true;
                 } else {
@@ -1517,7 +1597,7 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseSwitchStatement(AST::Attribute::
         // https://www.w3.org/TR/WGSL/#limits
         static constexpr unsigned maximumNumberOfCaseSelectors = 1023;
         if (selectorCount > maximumNumberOfCaseSelectors) [[unlikely]]
-            FAIL(makeString("switch statement cannot have more than "_s, String::number(maximumNumberOfCaseSelectors), " case selector values"_s));
+            FAIL(makeString("switch statement cannot have more than "_s, String::number(maximumNumberOfCaseSelectors), " case selector values"_s).releaseImpl());
     }
     CONSUME_TYPE(BraceRight);
 
@@ -1595,6 +1675,45 @@ Result<AST::Statement::Ref> Parser<Lexer>::parseVariableUpdatingStatement(AST::E
     RETURN_ARENA_NODE(AssignmentStatement, WTF::move(lhs), WTF::move(rhs));
 }
 
+
+template<typename Lexer>
+Result<AST::Statement::Ref> Parser<Lexer>::parseCallOrVariableUpdatingStatement()
+{
+    // A func_call_statement and a variable_updating_statement both start with an identifier, so
+    // which one this is only becomes apparent once that identifier has been consumed. Neither
+    // consumes a trailing `;`, since a for-loop's init and update clauses do not have one.
+    START_PARSE();
+
+    PARSE(ident, Identifier);
+
+    if (current().type == TokenType::TemplateArgsLeft || current().type == TokenType::ParenLeft) {
+        PARSE(type, TypeNameAfterIdentifier, WTF::move(ident), _startOfElementPosition);
+        PARSE(arguments, ArgumentExpressionList);
+        auto& call = MAKE_ARENA_NODE(CallExpression, WTF::move(type), WTF::move(arguments));
+        if (current().type == TokenType::BracketLeft || current().type == TokenType::Period) {
+            AST::Expression::Ref callExpr = call;
+            PARSE(lhs, PostfixExpression, WTF::move(callExpr), _startOfElementPosition);
+            return parseVariableUpdatingStatement(WTF::move(lhs));
+        }
+        RETURN_ARENA_NODE(CallStatement, call);
+    }
+
+    AST::Expression::Ref identifierExpression = MAKE_ARENA_NODE(IdentifierExpression, WTF::move(ident));
+    PARSE(lhs, PostfixExpression, WTF::move(identifierExpression), _startOfElementPosition);
+    return parseVariableUpdatingStatement(WTF::move(lhs));
+}
+
+template<typename Lexer>
+Result<AST::Statement::Ref> Parser<Lexer>::parsePhonyAssignmentStatement()
+{
+    // https://www.w3.org/TR/WGSL/#recursive-descent-syntax-assignment_statement
+    START_PARSE();
+
+    CONSUME_TYPE(Underbar);
+    CONSUME_TYPE(Equal);
+    PARSE(rhs, Expression);
+    RETURN_ARENA_NODE(PhonyAssignmentStatement, WTF::move(rhs));
+}
 
 template<typename Lexer>
 Result<AST::Expression::Ref> Parser<Lexer>::parseShortCircuitExpression(AST::Expression::Ref&& lhs, TokenType continuingToken, AST::BinaryOperation op)
@@ -1810,7 +1929,7 @@ Result<AST::Expression::Ref> Parser<Lexer>::parsePrimaryExpression()
     case TokenType::Identifier: {
         PARSE(ident, Identifier);
         // FIXME: <rdar://150365759> remove the special case for array
-        if (ident == "array"_s) {
+        if (equal(ident, "array"_s)) {
             PARSE(arrayType, ArrayType);
             PARSE(arguments, ArgumentExpressionList);
             RETURN_ARENA_NODE(CallExpression, WTF::move(arrayType), WTF::move(arguments));
@@ -1913,6 +2032,11 @@ Result<AST::Expression::Ref> Parser<Lexer>::parseCoreLHSExpression()
     }
     case TokenType::Identifier: {
         PARSE(ident, Identifier);
+        if (current().type == TokenType::TemplateArgsLeft || current().type == TokenType::ParenLeft) {
+            PARSE(type, TypeNameAfterIdentifier, WTF::move(ident), _startOfElementPosition);
+            PARSE(arguments, ArgumentExpressionList);
+            RETURN_ARENA_NODE(CallExpression, WTF::move(type), WTF::move(arguments));
+        }
         RETURN_ARENA_NODE(IdentifierExpression, WTF::move(ident));
     }
     default:

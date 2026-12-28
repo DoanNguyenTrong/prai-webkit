@@ -36,11 +36,13 @@
 #include "DeferGC.h"
 #include "ExecutableBaseInlines.h"
 #include "HeapIterationScope.h"
+#include "IdentifiersFactory.h"
 #include "InjectedScript.h"
 #include "InjectedScriptManager.h"
 #include "InternalFunction.h"
 #include "JITCode.h"
 #include "JITThunks.h"
+#include "JSGlobalObject.h"
 #include "JSJavaScriptCallFrame.h"
 #include "JavaScriptCallFrame.h"
 #include "MarkedSpaceInlines.h"
@@ -52,13 +54,73 @@
 #include "VMInlines.h"
 #include "Weak.h"
 #include <wtf/Box.h>
+#include <wtf/CheckedRef.h>
 #include <wtf/Function.h>
 #include <wtf/JSONValues.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/Stopwatch.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/ThreadSpecific.h>
+#include <wtf/TypeCasts.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringToIntegerConversion.h>
 #include <wtf/text/WTFString.h>
+
+namespace Inspector {
+
+// A callback can run in a different frame than the one whose agent recorded its async call, and each frame of a process has its own agent,
+// so the async calls being dispatched are shared by all agents of a thread.
+static Vector<Ref<AsyncStackTrace>>& activeAsyncCalls()
+{
+    static NeverDestroyed<ThreadSpecific<Vector<Ref<AsyncStackTrace>>>> s_activeAsyncCalls;
+    return *s_activeAsyncCalls.get();
+}
+
+static void removeActiveAsyncCall(const AsyncStackTrace& asyncStackTrace)
+{
+    auto& activeCalls = activeAsyncCalls();
+    auto index = activeCalls.reverseFindIf([&](const Ref<AsyncStackTrace>& call) {
+        return call.ptr() == &asyncStackTrace;
+    });
+    if (index != notFound)
+        activeCalls.removeAt(index);
+}
+
+class SpecialBreakpoint final : public JSC::Breakpoint {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(SpecialBreakpoint);
+public:
+    static Ref<SpecialBreakpoint> create(const String& condition, ActionsVector&& actions, bool autoContinue, size_t ignoreCount)
+    {
+        return adoptRef(*new SpecialBreakpoint(condition, WTF::move(actions), autoContinue, ignoreCount));
+    }
+
+    DebuggerFrontendDispatcher::Reason pauseReason() const { return m_pauseReason; }
+    RefPtr<JSON::Object> pauseData() const { return m_pauseData; }
+
+    void setPauseReasonAndData(DebuggerFrontendDispatcher::Reason reason, RefPtr<JSON::Object>&& data)
+    {
+        m_pauseReason = reason;
+        m_pauseData = WTF::move(data);
+    }
+
+private:
+    SpecialBreakpoint(const String& condition, ActionsVector&& actions, bool autoContinue, size_t ignoreCount)
+        : JSC::Breakpoint(JSC::noBreakpointID, condition.impl(), WTF::move(actions), autoContinue, ignoreCount)
+    {
+    }
+
+    bool isSpecialBreakpoint() const final { return true; }
+
+    // Stays `Other` for the exception and debugger statement breakpoints, which the debugger arms itself.
+    DebuggerFrontendDispatcher::Reason m_pauseReason { DebuggerFrontendDispatcher::Reason::Other };
+    RefPtr<JSON::Object> m_pauseData;
+};
+
+} // namespace Inspector
+
+SPECIALIZE_TYPE_TRAITS_BEGIN(Inspector::SpecialBreakpoint)
+    static bool isType(const JSC::Breakpoint& breakpoint) { return breakpoint.isSpecialBreakpoint(); }
+SPECIALIZE_TYPE_TRAITS_END()
 
 namespace Inspector {
 
@@ -76,17 +138,35 @@ static String objectGroupForBreakpointAction(JSC::BreakpointActionID id)
     return makeString("breakpoint-action-"_s, id);
 }
 
-static bool isWebKitInjectedScript(const String& sourceURL)
-{
-    return sourceURL.startsWith("__InjectedScript_"_s) && sourceURL.endsWith(".js"_s);
-}
-
-static JSC::Debugger::BlackboxRange NODELETE blackboxRange(const JSC::Debugger::Script& script)
+NODELETE static JSC::Debugger::BlackboxRange blackboxRange(const JSC::Debugger::Script& script)
 {
     return {
         { OrdinalNumber::fromZeroBasedInt(script.startLine), OrdinalNumber::fromZeroBasedInt(script.startColumn) },
-        { OrdinalNumber::fromZeroBasedInt(script.endLine), OrdinalNumber::fromZeroBasedInt(script.endColumn) },
+        { OrdinalNumber::fromZeroBasedInt(script.endLine), OrdinalNumber::fromZeroBasedInt(script.endColumn + 1) },
     };
+}
+
+static Protocol::Debugger::ScriptType scriptTypeForScript(const JSC::Debugger::Script& script)
+{
+    if (!script.sourceProvider)
+        return Protocol::Debugger::ScriptType::Program;
+
+    switch (script.sourceProvider->sourceType()) {
+    case JSC::SourceProviderSourceType::Module:
+        return Protocol::Debugger::ScriptType::Module;
+    case JSC::SourceProviderSourceType::WebAssembly:
+        return Protocol::Debugger::ScriptType::WebAssembly;
+    case JSC::SourceProviderSourceType::Program:
+    case JSC::SourceProviderSourceType::JSON:
+    case JSC::SourceProviderSourceType::Text:
+    case JSC::SourceProviderSourceType::ImportMap:
+    // FIXME: Maybe it should be treated as a separate CSS type and not just Program?
+    case JSC::SourceProviderSourceType::CSS:
+        return Protocol::Debugger::ScriptType::Program;
+    }
+
+    ASSERT_NOT_REACHED();
+    return Protocol::Debugger::ScriptType::Program;
 }
 
 static std::optional<JSC::Breakpoint::Action::Type> breakpointActionTypeForString(Protocol::ErrorString& errorString, const String& typeString)
@@ -116,8 +196,9 @@ static std::optional<JSC::Breakpoint::Action::Type> breakpointActionTypeForStrin
 }
 
 template <typename T>
-static T parseBreakpointOptions(Protocol::ErrorString& errorString, RefPtr<JSON::Object>&& options, Function<T(const String&, JSC::Breakpoint::ActionsVector&&, bool, size_t)> callback)
+static T parseBreakpointOptions(Protocol::ErrorString& errorString, RefPtr<JSON::Object>&& optionsMoveIn, Function<T(const String&, JSC::Breakpoint::ActionsVector&&, bool, size_t)> callback)
 {
+    const RefPtr options = WTF::move(optionsMoveIn);
     String condition;
     JSC::Breakpoint::ActionsVector actions;
     bool autoContinue = false;
@@ -137,7 +218,7 @@ static T parseBreakpointOptions(Protocol::ErrorString& errorString, RefPtr<JSON:
                     return { };
                 }
 
-                auto actionTypeString = actionObject->getString("type"_s);
+                String actionTypeString = actionObject->getString("type"_s);
                 if (!actionTypeString) {
                     errorString = "Missing type for item in given actions"_s;
                     return { };
@@ -217,7 +298,7 @@ Ref<JSC::Breakpoint> InspectorDebuggerAgent::ProtocolBreakpoint::createDebuggerB
     ASSERT(sourceID != JSC::noSourceID);
     ASSERT(sourceID == m_sourceID || m_sourceID == JSC::noSourceID);
 
-    auto debuggerBreakpoint = JSC::Breakpoint::create(debuggerBreakpointID, m_condition, copyToVector(m_actions), m_autoContinue, m_ignoreCount);
+    auto debuggerBreakpoint = JSC::Breakpoint::create(debuggerBreakpointID, m_condition.impl(), copyToVector(m_actions), m_autoContinue, m_ignoreCount);
     debuggerBreakpoint->link(sourceID, m_lineNumber, m_columnNumber);
     return debuggerBreakpoint;
 }
@@ -235,15 +316,15 @@ bool InspectorDebuggerAgent::ProtocolBreakpoint::matchesScriptURL(const String& 
 
 RefPtr<JSC::Breakpoint> InspectorDebuggerAgent::debuggerBreakpointFromPayload(Protocol::ErrorString& errorString, RefPtr<JSON::Object>&& options)
 {
-    return parseBreakpointOptions<RefPtr<JSC::Breakpoint>>(errorString, WTF::move(options), [] (const String& condition, JSC::Breakpoint::ActionsVector&& actions, bool autoContinue, size_t ignoreCount) {
-        return JSC::Breakpoint::create(JSC::noBreakpointID, condition, WTF::move(actions), autoContinue, ignoreCount);
+    return parseBreakpointOptions<RefPtr<JSC::Breakpoint>>(errorString, WTF::move(options), [](const String& condition, JSC::Breakpoint::ActionsVector&& actions, bool autoContinue, size_t ignoreCount) -> RefPtr<JSC::Breakpoint> {
+        return SpecialBreakpoint::create(condition, WTF::move(actions), autoContinue, ignoreCount);
     });
 }
 
 InspectorDebuggerAgent::InspectorDebuggerAgent(AgentContext& context)
     : InspectorAgentBase("Debugger"_s)
     , m_frontendDispatcher(makeUniqueRef<DebuggerFrontendDispatcher>(context.frontendRouter))
-    , m_backendDispatcher(DebuggerBackendDispatcher::create(context.backendDispatcher, this))
+    , m_backendDispatcher(DebuggerBackendDispatcher::create(protect(context.backendDispatcher), this))
     , m_debugger(*CheckedRef { context.environment }->debugger())
     , m_injectedScriptManager(context.injectedScriptManager)
 {
@@ -251,7 +332,10 @@ InspectorDebuggerAgent::InspectorDebuggerAgent(AgentContext& context)
     clearPauseDetails();
 }
 
-InspectorDebuggerAgent::~InspectorDebuggerAgent() = default;
+InspectorDebuggerAgent::~InspectorDebuggerAgent()
+{
+    removeActiveAsyncCalls();
+}
 
 void InspectorDebuggerAgent::didCreateFrontendAndBackend()
 {
@@ -443,8 +527,22 @@ void InspectorDebuggerAgent::didScheduleAsyncCall(JSC::JSGlobalObject* globalObj
     if (!callStack->size())
         return;
 
+    didScheduleAsyncCall(WTF::move(callStack), asyncCallType, callbackId, singleShot, currentParentStackTrace());
+}
+
+void InspectorDebuggerAgent::didScheduleAsyncCall(Ref<ScriptCallStack>&& callStack, AsyncCallType asyncCallType, uint64_t callbackId, bool singleShot, RefPtr<AsyncStackTrace>&& parent)
+{
+    if (!m_asyncStackTraceDepth)
+        return;
+
+    if (!breakpointsActive())
+        return;
+
+    if (!callStack->size())
+        return;
+
     auto identifier = asyncCallIdentifier(asyncCallType, callbackId);
-    auto asyncStackTrace = AsyncStackTrace::create(WTF::move(callStack), singleShot, currentParentStackTrace());
+    auto asyncStackTrace = AsyncStackTrace::create(WTF::move(callStack), singleShot, WTF::move(parent));
 
     m_pendingAsyncCalls.set(identifier, WTF::move(asyncStackTrace));
 }
@@ -481,6 +579,7 @@ void InspectorDebuggerAgent::willDispatchAsyncCall(AsyncCallType asyncCallType, 
 
     asyncStackTrace->willDispatchAsyncCall(m_asyncStackTraceDepth);
 
+    activeAsyncCalls().append(Ref { *asyncStackTrace });
     m_currentAsyncCallIdentifierStack.append(WTF::move(identifier));
 }
 
@@ -496,6 +595,7 @@ void InspectorDebuggerAgent::didDispatchAsyncCall(AsyncCallType asyncCallType, u
 
     asyncStackTrace->didDispatchAsyncCall();
 
+    removeActiveAsyncCall(*asyncStackTrace);
     m_currentAsyncCallIdentifierStack.removeLast(identifier);
 
     if (asyncStackTrace->isPending() || m_currentAsyncCallIdentifierStack.contains(identifier))
@@ -506,11 +606,14 @@ void InspectorDebuggerAgent::didDispatchAsyncCall(AsyncCallType asyncCallType, u
 
 AsyncStackTrace* InspectorDebuggerAgent::currentParentStackTrace() const
 {
-    if (m_currentAsyncCallIdentifierStack.isEmpty())
+    if (!m_asyncStackTraceDepth)
         return nullptr;
 
-    auto identifier = m_currentAsyncCallIdentifierStack.last();
-    return m_pendingAsyncCalls.get(identifier);
+    auto& activeCalls = activeAsyncCalls();
+    if (activeCalls.isEmpty())
+        return nullptr;
+
+    return activeCalls.last().ptr();
 }
 
 static Ref<Protocol::Debugger::Location> buildDebuggerLocation(const JSC::Breakpoint& debuggerBreakpoint)
@@ -587,8 +690,9 @@ Protocol::ErrorStringOr<std::tuple<Protocol::Debugger::BreakpointId, Ref<JSON::A
     return { { protocolBreakpoint->id(), WTF::move(locations) } };
 }
 
-Protocol::ErrorStringOr<std::tuple<Protocol::Debugger::BreakpointId, Ref<Protocol::Debugger::Location>>> InspectorDebuggerAgent::setBreakpoint(Ref<JSON::Object>&& location, RefPtr<JSON::Object>&& options)
+Protocol::ErrorStringOr<std::tuple<Protocol::Debugger::BreakpointId, Ref<Protocol::Debugger::Location>>> InspectorDebuggerAgent::setBreakpoint(Ref<JSON::Object>&& locationMoveIn, RefPtr<JSON::Object>&& options)
 {
+    const Ref location = WTF::move(locationMoveIn);
     Protocol::ErrorString errorString;
 
     JSC::SourceID sourceID;
@@ -633,10 +737,14 @@ void InspectorDebuggerAgent::didSetBreakpoint(ProtocolBreakpoint& protocolBreakp
 
 bool InspectorDebuggerAgent::resolveBreakpoint(const JSC::Debugger::Script& script, JSC::Breakpoint& debuggerBreakpoint)
 {
+    // FIXME: Support breakpoints in WebAssembly.
+    if (scriptTypeForScript(script) == Protocol::Debugger::ScriptType::WebAssembly)
+        return false;
+
     if (debuggerBreakpoint.lineNumber() < static_cast<unsigned>(script.startLine) || static_cast<unsigned>(script.endLine) < debuggerBreakpoint.lineNumber())
         return false;
 
-    return m_debugger.resolveBreakpoint(debuggerBreakpoint, script.sourceProvider.get());
+    return m_debugger.resolveBreakpoint(debuggerBreakpoint, protect(script.sourceProvider).get());
 }
 
 bool InspectorDebuggerAgent::setBreakpoint(JSC::Breakpoint& debuggerBreakpoint)
@@ -651,7 +759,7 @@ Protocol::ErrorStringOr<void> InspectorDebuggerAgent::removeBreakpoint(const Pro
 
     for (auto& debuggerBreakpoint : m_debuggerBreakpointsForProtocolBreakpointID.take(protocolBreakpointID)) {
         for (const auto& action : debuggerBreakpoint->actions())
-            injectedScriptManager().releaseObjectGroup(objectGroupForBreakpointAction(action.id));
+            injectedScriptManager().releaseObjectGroup(objectGroupForBreakpointAction(action.id).impl());
 
         JSC::JSLockHolder locker(m_debugger.vm());
         m_debugger.removeBreakpoint(debuggerBreakpoint);
@@ -665,17 +773,17 @@ static String functionName(JSC::InternalFunction& internalFunction)
     return internalFunction.name();
 }
 
-static String NODELETE functionName(JSC::NativeExecutable& nativeExecutable)
+NODELETE static String functionName(JSC::NativeExecutable& nativeExecutable)
 {
     return nativeExecutable.name();
 }
 
-static String NODELETE functionName(JSC::FunctionExecutable& functionExecutable)
+NODELETE static String functionName(JSC::FunctionExecutable& functionExecutable)
 {
-    return functionExecutable.ecmaName().string();
+    return functionExecutable.ecmaOrInferredName().string();
 }
 
-static String NODELETE functionName(JSC::CodeBlock& codeBlock)
+NODELETE static String functionName(JSC::CodeBlock& codeBlock)
 {
     if (auto* functionExecutable = dynamicDowncast<JSC::FunctionExecutable>(codeBlock.ownerExecutable()))
         return functionName(*functionExecutable);
@@ -683,7 +791,7 @@ static String NODELETE functionName(JSC::CodeBlock& codeBlock)
     return nullString();
 }
 
-static String NODELETE functionName(JSC::CallFrame* callFrame)
+NODELETE static String functionName(JSC::CallFrame* callFrame)
 {
     if (callFrame->isNativeCalleeFrame())
         return nullString();
@@ -701,75 +809,65 @@ static String NODELETE functionName(JSC::CallFrame* callFrame)
 
 #if ENABLE(JIT)
 
-struct ReplacedThunk {
-    ~ReplacedThunk()
+struct ReplacedNativeExecutable {
+    ~ReplacedNativeExecutable()
     {
         if (!nativeExecutable)
             return;
 
-        auto restoreThunks = [&] (JSC::CodeSpecializationKind kind) {
-            RELEASE_ASSERT(nativeExecutable->hasJITCodeFor(kind));
-
-            auto jitCode = nativeExecutable->generatedJITCodeFor(kind);
-            if (!jitCode->canSwapCodeRefForDebugger())
-                return;
-
-            JSC::JITCode::CodeRef<JSC::JSEntryPtrTag> oldJITCodeRef;
-            CodePtr<JSC::JSEntryPtrTag> oldWithArityCheckThunk;
+        auto restoreJITCode = [&](JSC::CodeSpecializationKind kind) {
+            RefPtr<JSC::JITCode> originalJITCode;
             CodePtr<JSC::JSEntryPtrTag> oldArityJITCodeRef;
             switch (kind) {
             case JSC::CodeSpecializationKind::CodeForCall:
-                oldJITCodeRef = WTF::move(callThunk);
-                oldWithArityCheckThunk = WTF::move(callWithArityCheckThunk);
-                oldArityJITCodeRef = WTF::move(callArityThunk);
+                originalJITCode = WTF::move(callJITCode);
+                oldArityJITCodeRef = WTF::move(callArityJITCode);
                 break;
 
             case JSC::CodeSpecializationKind::CodeForConstruct:
-                oldJITCodeRef = WTF::move(constructThunk);
-                oldWithArityCheckThunk = WTF::move(constructWithArityCheckThunk);
-                oldArityJITCodeRef = WTF::move(constructArityThunk);
+                originalJITCode = WTF::move(constructJITCode);
+                oldArityJITCodeRef = WTF::move(constructArityJITCode);
                 break;
             }
 
-            jitCode->swapCodeRefForDebugger(WTF::move(oldJITCodeRef));
-            if (jitCode->canSwapCodePtrWithArityCheckForDebugger())
-                jitCode->swapCodePtrWithArityCheckForDebugger(WTF::move(oldWithArityCheckThunk));
+            if (!originalJITCode)
+                return;
+
+            nativeExecutable->swapGeneratedJITCodeForDebugger(kind, WTF::move(originalJITCode));
             nativeExecutable->swapGeneratedJITCodeWithArityCheckForDebugger(kind, oldArityJITCodeRef);
         };
 
-        restoreThunks(JSC::CodeSpecializationKind::CodeForCall);
-        restoreThunks(JSC::CodeSpecializationKind::CodeForConstruct);
+        restoreJITCode(JSC::CodeSpecializationKind::CodeForCall);
+        restoreJITCode(JSC::CodeSpecializationKind::CodeForConstruct);
     }
 
     JSC::Weak<JSC::NativeExecutable> nativeExecutable;
 
-    JSC::JITCode::CodeRef<JSC::JSEntryPtrTag> callThunk;
-    CodePtr<JSC::JSEntryPtrTag> callWithArityCheckThunk;
-    CodePtr<JSC::JSEntryPtrTag> callArityThunk;
+    RefPtr<JSC::JITCode> callJITCode;
+    CodePtr<JSC::JSEntryPtrTag> callArityJITCode;
 
-    JSC::JITCode::CodeRef<JSC::JSEntryPtrTag> constructThunk;
-    CodePtr<JSC::JSEntryPtrTag> constructWithArityCheckThunk;
-    CodePtr<JSC::JSEntryPtrTag> constructArityThunk;
+    RefPtr<JSC::JITCode> constructJITCode;
+    CodePtr<JSC::JSEntryPtrTag> constructArityJITCode;
 
     size_t matchCount { 0 };
 
-    friend inline bool operator==(const Box<ReplacedThunk>& a, const Box<ReplacedThunk>& b)
+    friend inline bool operator==(const Box<ReplacedNativeExecutable>& a, const Box<ReplacedNativeExecutable>& b)
     {
         return a && b && a->nativeExecutable.get() == b->nativeExecutable.get();
     }
 
-    friend inline bool operator==(const Box<ReplacedThunk>& a, const JSC::NativeExecutable* b)
+    friend inline bool operator==(const Box<ReplacedNativeExecutable>& a, const JSC::NativeExecutable* b)
     {
         return a && a->nativeExecutable.get() == b;
     }
 };
 
-static Lock s_replacedThunksLock;
-static Vector<Box<ReplacedThunk>>& NODELETE replacedThunks() WTF_REQUIRES_LOCK(s_replacedThunksLock)
+static Lock s_replacedNativeExecutablesLock;
+NODELETE static Vector<Box<ReplacedNativeExecutable>>& replacedNativeExecutables() WTF_REQUIRES_LOCK(s_replacedNativeExecutablesLock)
 {
-    ASSERT(s_replacedThunksLock.isHeld());
-    static NeverDestroyed<Vector<Box<ReplacedThunk>>> replacedThunks;
-    return replacedThunks;
+    ASSERT(s_replacedNativeExecutablesLock.isHeld());
+    static NeverDestroyed<Vector<Box<ReplacedNativeExecutable>>> replacedNativeExecutables;
+    return replacedNativeExecutables;
 }
 
 struct ReplacedInternalFunction {
@@ -802,7 +900,7 @@ struct ReplacedInternalFunction {
 };
 
 static Lock s_replacedInternalFunctionsLock;
-static Vector<Box<ReplacedInternalFunction>>& NODELETE replacedInternalFunctions() WTF_REQUIRES_LOCK(s_replacedInternalFunctionsLock)
+NODELETE static Vector<Box<ReplacedInternalFunction>>& replacedInternalFunctions() WTF_REQUIRES_LOCK(s_replacedInternalFunctionsLock)
 {
     ASSERT(s_replacedInternalFunctionsLock.isHeld());
     static NeverDestroyed<Vector<Box<ReplacedInternalFunction>>> replacedInternalFunctions;
@@ -829,9 +927,8 @@ static JSC::EncodedJSValue internalFunctionWithDebuggerHook(JSC::JSGlobalObject*
         }
     }
 
-    globalObject->vm().forEachDebugger([&] (JSC::Debugger& debugger) {
-        debugger.willCallInternalFunction(*internalFunction);
-    });
+    if (auto* debugger = globalObject->debugger())
+        debugger->willCallInternalFunction(*internalFunction);
 
     return original(globalObject, callFrame);
 }
@@ -905,14 +1002,14 @@ Protocol::ErrorStringOr<void> InspectorDebuggerAgent::addSymbolicBreakpoint(cons
 
         JSC::MarkedVector<JSC::NativeExecutable*> newNativeExecutables;
         {
-            Locker locker { s_replacedThunksLock };
-            auto& existingReplacedThunks = replacedThunks();
+            Locker locker { s_replacedNativeExecutablesLock };
+            auto& existingReplacedNativeExecutables = replacedNativeExecutables();
 
             for (auto* nativeExecutable : WTF::move(foundNativeExecutables)) {
-                if (auto existingIndex = existingReplacedThunks.find(nativeExecutable); existingIndex != notFound)
-                    ++existingReplacedThunks[existingIndex]->matchCount;
-                else
+                if (auto existingIndex = existingReplacedNativeExecutables.find(nativeExecutable); existingIndex == notFound)
                     newNativeExecutables.append(nativeExecutable);
+                else if (symbolicBreakpoint.matches(functionName(*nativeExecutable)))
+                    ++existingReplacedNativeExecutables[existingIndex]->matchCount;
             }
         }
         for (auto* nativeExecutable : WTF::move(newNativeExecutables))
@@ -924,10 +1021,10 @@ Protocol::ErrorStringOr<void> InspectorDebuggerAgent::addSymbolicBreakpoint(cons
             auto& existingReplacedInternalFunctions = replacedInternalFunctions();
 
             for (auto* internalFunction : WTF::move(foundInternalFunctions)) {
-                if (auto existingIndex = existingReplacedInternalFunctions.find(internalFunction); existingIndex != notFound)
-                    ++existingReplacedInternalFunctions[existingIndex]->matchCount;
-                else
+                if (auto existingIndex = existingReplacedInternalFunctions.find(internalFunction); existingIndex == notFound)
                     newInternalFunctions.append(internalFunction);
+                else if (symbolicBreakpoint.matches(functionName(*internalFunction)))
+                    ++existingReplacedInternalFunctions[existingIndex]->matchCount;
             }
         }
         for (auto* internalFunction : WTF::move(newInternalFunctions))
@@ -964,18 +1061,18 @@ Protocol::ErrorStringOr<void> InspectorDebuggerAgent::removeSymbolicBreakpoint(c
 
 #if ENABLE(JIT)
     {
-        Locker locker { s_replacedThunksLock };
+        Locker locker { s_replacedNativeExecutablesLock };
 
-        replacedThunks().removeAllMatching([&] (auto& replacedThunk) {
-            if (!replacedThunk->nativeExecutable)
+        replacedNativeExecutables().removeAllMatching([&](auto& replacedNativeExecutable) {
+            if (!replacedNativeExecutable->nativeExecutable)
                 return true;
 
-            if (&replacedThunk->nativeExecutable->vm() != &m_debugger.vm())
+            if (&replacedNativeExecutable->nativeExecutable->vm() != &m_debugger.vm())
                 return false;
 
-            if (symbolicBreakpoint.matches(functionName(*replacedThunk->nativeExecutable))) {
-                ASSERT(replacedThunk->matchCount);
-                if (!--replacedThunk->matchCount)
+            if (symbolicBreakpoint.matches(functionName(*replacedNativeExecutable->nativeExecutable))) {
+                ASSERT(replacedNativeExecutable->matchCount);
+                if (!--replacedNativeExecutable->matchCount)
                     return true;
             }
 
@@ -1025,8 +1122,9 @@ Protocol::ErrorStringOr<void> InspectorDebuggerAgent::continueUntilNextRunLoop()
     return { };
 }
 
-Protocol::ErrorStringOr<void> InspectorDebuggerAgent::continueToLocation(Ref<JSON::Object>&& location)
+Protocol::ErrorStringOr<void> InspectorDebuggerAgent::continueToLocation(Ref<JSON::Object>&& locationMoveIn)
 {
+    const Ref location = WTF::move(locationMoveIn);
     Protocol::ErrorString errorString;
 
     if (!assertPaused(errorString))
@@ -1090,7 +1188,7 @@ Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Protocol::GenericTypes::SearchMatch>>>
     if (it == m_scripts.end())
         return makeUnexpected("Missing script for given scriptId"_s);
 
-    return ContentSearchUtilities::searchInTextByLines(it->value.source, query, caseSensitive.value_or(false), isRegex.value_or(false));
+    return ContentSearchUtilities::searchInTextByLines(it->value.source.impl(), query.impl(), caseSensitive.value_or(false), isRegex.value_or(false));
 }
 
 Protocol::ErrorStringOr<String> InspectorDebuggerAgent::getScriptSource(const Protocol::Debugger::ScriptId& scriptId)
@@ -1106,12 +1204,12 @@ Protocol::ErrorStringOr<Ref<Protocol::Debugger::FunctionDetails>> InspectorDebug
 {
     Protocol::ErrorString errorString;
 
-    auto injectedScript = injectedScriptManager().injectedScriptForObjectId(functionId);
+    auto injectedScript = injectedScriptManager().injectedScriptForObjectId(functionId.impl());
     if (injectedScript.hasNoValue())
         return makeUnexpected("Missing injected script for given functionId"_s);
 
     RefPtr<Protocol::Debugger::FunctionDetails> details;
-    injectedScript.getFunctionDetails(errorString, functionId, details);
+    injectedScript.getFunctionDetails(errorString, functionId.impl(), details);
     if (!details)
         return makeUnexpected(errorString);
 
@@ -1147,8 +1245,12 @@ Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Protocol::Debugger::Location>>> Inspec
     if (scriptIterator == m_scripts.end())
         return makeUnexpected("Missing script for scriptId in given start"_s);
 
+    // FIXME: Support breakpoints in WebAssembly.
+    if (scriptTypeForScript(scriptIterator->value) == Protocol::Debugger::ScriptType::WebAssembly)
+        return makeUnexpected("WebAssembly breakpoints are not supported"_s);
+
     auto protocolLocations = JSON::ArrayOf<Protocol::Debugger::Location>::create();
-    m_debugger.forEachBreakpointLocation(startSourceID, scriptIterator->value.sourceProvider.get(), startLineNumber, startColumnNumber, endLineNumber, endColumnNumber, [&] (int lineNumber, int columnNumber) {
+    m_debugger.forEachBreakpointLocation(startSourceID, protect(scriptIterator->value.sourceProvider).get(), startLineNumber, startColumnNumber, endLineNumber, endColumnNumber, [&](int lineNumber, int columnNumber) {
         auto protocolLocation = Protocol::Debugger::Location::create()
             .setScriptId(String::number(startSourceID))
             .setLineNumber(lineNumber)
@@ -1161,7 +1263,7 @@ Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Protocol::Debugger::Location>>> Inspec
 
 void InspectorDebuggerAgent::schedulePauseAtNextOpportunity(DebuggerFrontendDispatcher::Reason reason, RefPtr<JSON::Object>&& data)
 {
-    if (m_javaScriptPauseScheduled)
+    if (m_javaScriptPauseScheduled && m_debugger.isPauseAtNextOpportunityScheduled())
         return;
 
     m_javaScriptPauseScheduled = true;
@@ -1191,17 +1293,13 @@ bool InspectorDebuggerAgent::schedulePauseForSpecialBreakpoint(JSC::Breakpoint& 
     if (!m_debugger.schedulePauseForSpecialBreakpoint(breakpoint))
         return false;
 
-    updatePauseReasonAndData(reason, WTF::move(data));
+    downcast<SpecialBreakpoint>(breakpoint).setPauseReasonAndData(reason, WTF::move(data));
     return true;
 }
 
 bool InspectorDebuggerAgent::cancelPauseForSpecialBreakpoint(JSC::Breakpoint& breakpoint)
 {
-    if (!m_debugger.cancelPauseForSpecialBreakpoint(breakpoint))
-        return false;
-
-    clearPauseDetails();
-    return true;
+    return m_debugger.cancelPauseForSpecialBreakpoint(breakpoint);
 }
 
 Protocol::ErrorStringOr<void> InspectorDebuggerAgent::pause()
@@ -1280,8 +1378,9 @@ void InspectorDebuggerAgent::registerIdleHandler()
     if (!m_registeredIdleCallback) {
         m_registeredIdleCallback = true;
         JSC::VM& vm = m_debugger.vm();
-        vm.whenIdle([this]() {
-            didBecomeIdle();
+        vm.whenIdle([weakThis = WeakPtr { *this }]() {
+            if (CheckedPtr agent = weakThis.get())
+                agent->didBecomeIdle();
         });
     }
 }
@@ -1391,7 +1490,7 @@ Protocol::ErrorStringOr<void> InspectorDebuggerAgent::setPauseOnMicrotasks(bool 
 
 Protocol::ErrorStringOr<std::tuple<Ref<Protocol::Runtime::RemoteObject>, std::optional<bool> /* wasThrown */, std::optional<int> /* savedResultIndex */>> InspectorDebuggerAgent::evaluateOnCallFrame(const Protocol::Debugger::CallFrameId& callFrameId, const String& expression, const String& objectGroup, std::optional<bool>&& includeCommandLineAPI, std::optional<bool>&& doNotPauseOnExceptionsAndMuteConsole, std::optional<bool>&& returnByValue, std::optional<bool>&& generatePreview, std::optional<bool>&& saveResult, std::optional<bool>&& emulateUserGesture)
 {
-    auto injectedScript = injectedScriptManager().injectedScriptForObjectId(callFrameId);
+    auto injectedScript = injectedScriptManager().injectedScriptForObjectId(callFrameId.impl());
     if (injectedScript.hasNoValue())
         return makeUnexpected("Missing injected script for given callFrameId"_s);
 
@@ -1419,7 +1518,7 @@ Protocol::ErrorStringOr<std::tuple<Ref<Protocol::Runtime::RemoteObject>, std::op
     std::optional<bool> wasThrown;
     std::optional<int> savedResultIndex;
 
-    injectedScript.evaluateOnCallFrame(errorString, m_currentCallStack.get(), callFrameId, expression, objectGroup, includeCommandLineAPI.value_or(false), returnByValue.value_or(false), generatePreview.value_or(false), saveResult.value_or(false), result, wasThrown, savedResultIndex);
+    injectedScript.evaluateOnCallFrame(errorString, m_currentCallStack.get(), callFrameId.impl(), expression.impl(), objectGroup.impl(), includeCommandLineAPI.value_or(false), returnByValue.value_or(false), generatePreview.value_or(false), saveResult.value_or(false), result, wasThrown, savedResultIndex);
 
     if (pauseAndMute)
         unmuteConsole();
@@ -1430,8 +1529,9 @@ Protocol::ErrorStringOr<std::tuple<Ref<Protocol::Runtime::RemoteObject>, std::op
     return { { result.releaseNonNull(), WTF::move(wasThrown), WTF::move(savedResultIndex) } };
 }
 
-Protocol::ErrorStringOr<void> InspectorDebuggerAgent::setShouldBlackboxURL(const String& url, bool shouldBlackbox, std::optional<bool>&& optionalCaseSensitive, std::optional<bool>&& optionalIsRegex, RefPtr<JSON::Array>&& protocolSourceRanges)
+Protocol::ErrorStringOr<void> InspectorDebuggerAgent::setShouldBlackboxURL(const String& url, bool shouldBlackbox, std::optional<bool>&& optionalCaseSensitive, std::optional<bool>&& optionalIsRegex, RefPtr<JSON::Array>&& protocolSourceRangesMoveIn)
 {
+    const RefPtr protocolSourceRanges = WTF::move(protocolSourceRangesMoveIn);
     if (url.isEmpty())
         return makeUnexpected("URL must not be empty"_s);
 
@@ -1442,7 +1542,7 @@ Protocol::ErrorStringOr<void> InspectorDebuggerAgent::setShouldBlackboxURL(const
     if (optionalIsRegex)
         blackboxedScript.isRegex = *optionalIsRegex;
 
-    if (blackboxedScript.caseSensitive && !blackboxedScript.isRegex && isWebKitInjectedScript(blackboxedScript.url))
+    if (blackboxedScript.caseSensitive && !blackboxedScript.isRegex && JSC::Debugger::isWebKitInjectedScript(blackboxedScript.url))
         return makeUnexpected("Blackboxing of internal scripts is controlled by 'Debugger.setPauseForInternalScripts'"_s);
 
     m_blackboxedScripts.removeAll(blackboxedScript);
@@ -1500,7 +1600,7 @@ Protocol::ErrorStringOr<void> InspectorDebuggerAgent::setShouldBlackboxURL(const
     }
 
     for (auto& [sourceID, script] : m_scripts) {
-        if (isWebKitInjectedScript(script.sourceURL))
+        if (JSC::Debugger::isWebKitInjectedScript(script.sourceURL))
             continue;
 
         setBlackboxConfiguration(sourceID, script);
@@ -1511,9 +1611,13 @@ Protocol::ErrorStringOr<void> InspectorDebuggerAgent::setShouldBlackboxURL(const
 
 void InspectorDebuggerAgent::setBlackboxConfiguration(JSC::SourceID sourceID, const JSC::Debugger::Script& script)
 {
+    // FIXME: Support blackboxing in WebAssembly.
+    if (scriptTypeForScript(script) == Protocol::Debugger::ScriptType::WebAssembly)
+        return;
+
     JSC::Debugger::BlackboxConfiguration blackboxConfiguration;
 
-    if (!m_pauseForInternalScripts && isWebKitInjectedScript(script.sourceURL)) {
+    if (!m_pauseForInternalScripts && script.isInternalScript) {
         auto& blackboxFlags = blackboxConfiguration.ensure(blackboxRange(script), [] {
             return JSC::Debugger::BlackboxFlags();
         }).iterator->value;
@@ -1570,6 +1674,14 @@ String InspectorDebuggerAgent::sourceMapURLForScript(const JSC::Debugger::Script
     return script.sourceMappingURL;
 }
 
+String InspectorDebuggerAgent::requestIdForScript(JSC::JSGlobalObject*, const JSC::Debugger::Script& script)
+{
+    if (!script.requestIdentifier)
+        return { };
+
+    return IdentifiersFactory::requestId(script.requestIdentifier);
+}
+
 Protocol::ErrorStringOr<void> InspectorDebuggerAgent::setPauseForInternalScripts(bool shouldPause)
 {
     if (shouldPause == m_pauseForInternalScripts)
@@ -1578,7 +1690,7 @@ Protocol::ErrorStringOr<void> InspectorDebuggerAgent::setPauseForInternalScripts
     m_pauseForInternalScripts = shouldPause;
 
     for (auto& [sourceID, script] : m_scripts) {
-        if (!isWebKitInjectedScript(script.sourceURL))
+        if (!script.isInternalScript)
             continue;
 
         setBlackboxConfiguration(sourceID, script);
@@ -1612,23 +1724,23 @@ void InspectorDebuggerAgent::didCreateNativeExecutable(JSC::NativeExecutable& na
     if (!matchCount)
         return;
 
-    Locker locker { s_replacedThunksLock };
+    Locker locker { s_replacedNativeExecutablesLock };
 
-    auto existingIndex = replacedThunks().find(&nativeExecutable);
+    auto existingIndex = replacedNativeExecutables().find(&nativeExecutable);
     if (existingIndex != notFound) {
-        replacedThunks()[existingIndex]->matchCount += matchCount;
+        replacedNativeExecutables()[existingIndex]->matchCount += matchCount;
         return;
     }
 
-    auto replacedThunk = Box<ReplacedThunk>::create();
-    replacedThunk->nativeExecutable = &nativeExecutable;
-    replacedThunk->matchCount = matchCount;
+    auto replacedNativeExecutable = Box<ReplacedNativeExecutable>::create();
+    replacedNativeExecutable->nativeExecutable = &nativeExecutable;
+    replacedNativeExecutable->matchCount = matchCount;
 
-    auto createJITCodeRef = [&] (CodePtr<JSC::JITThunkPtrTag> thunk) {
+    auto createJITCodeRef = [&](CodePtr<JSC::JITThunkPtrTag> thunk) {
         return JSC::JITCode::CodeRef<JSC::JSEntryPtrTag>::createSelfManagedCodeRef(thunk.retagged<JSC::JSEntryPtrTag>());
     };
 
-    auto replaceThunks = [&] (JSC::CodeSpecializationKind kind) {
+    auto replaceJITCode = [&](JSC::CodeSpecializationKind kind) {
         RELEASE_ASSERT(nativeExecutable.hasJITCodeFor(kind));
 
         auto jitCode = nativeExecutable.generatedJITCodeFor(kind);
@@ -1648,51 +1760,41 @@ void InspectorDebuggerAgent::didCreateNativeExecutable(JSC::NativeExecutable& na
 
         RELEASE_ASSERT(nativeExecutable.generatedJITCodeWithArityCheckFor(kind) == jitCode->addressForCall(JSC::ArityCheckMode::MustCheckArity));
 
-        auto oldJITCodeRef = jitCode->swapCodeRefForDebugger(createJITCodeRef(thunk));
-
-        CodePtr<JSC::JSEntryPtrTag> oldWithArityCheckThunk;
-        if (jitCode->canSwapCodePtrWithArityCheckForDebugger())
-            oldWithArityCheckThunk = jitCode->swapCodePtrWithArityCheckForDebugger(thunk.retagged<JSC::JSEntryPtrTag>());
-
-        auto oldArityJITCodeRef = nativeExecutable.swapGeneratedJITCodeWithArityCheckForDebugger(kind, jitCode->addressForCall(JSC::ArityCheckMode::MustCheckArity));
+        RefPtr<JSC::JITCode> replacementJITCode;
+        if (auto* signature = jitCode->signature())
+            replacementJITCode = adoptRef(*new JSC::NativeDOMJITCode(createJITCodeRef(thunk), JSC::JITType::HostCallThunk, jitCode->intrinsic(), signature));
+        else
+            replacementJITCode = adoptRef(*new JSC::NativeJITCode(createJITCodeRef(thunk), JSC::JITType::HostCallThunk, jitCode->intrinsic()));
+        auto originalJITCode = nativeExecutable.swapGeneratedJITCodeForDebugger(kind, WTF::move(replacementJITCode));
+        auto oldArityJITCodeRef = nativeExecutable.swapGeneratedJITCodeWithArityCheckForDebugger(kind, thunk.retagged<JSC::JSEntryPtrTag>());
 
         switch (kind) {
         case JSC::CodeSpecializationKind::CodeForCall:
-            ASSERT(!replacedThunk->callThunk);
-            replacedThunk->callThunk = WTF::move(oldJITCodeRef);
+            ASSERT(!replacedNativeExecutable->callJITCode);
+            replacedNativeExecutable->callJITCode = WTF::move(originalJITCode);
 
-            ASSERT(!replacedThunk->callWithArityCheckThunk);
-            replacedThunk->callWithArityCheckThunk = WTF::move(oldWithArityCheckThunk);
-
-            ASSERT(!replacedThunk->callArityThunk);
-            replacedThunk->callArityThunk = WTF::move(oldArityJITCodeRef);
-
-            RELEASE_ASSERT(jitCode->canSwapCodePtrWithArityCheckForDebugger() || replacedThunk->callThunk.code() == createJITCodeRef(vm.jitStubs->ctiNativeCall(vm)).code());
+            ASSERT(!replacedNativeExecutable->callArityJITCode);
+            replacedNativeExecutable->callArityJITCode = WTF::move(oldArityJITCodeRef);
             break;
 
         case JSC::CodeSpecializationKind::CodeForConstruct:
-            ASSERT(!replacedThunk->constructThunk);
-            replacedThunk->constructThunk = WTF::move(oldJITCodeRef);
+            ASSERT(!replacedNativeExecutable->constructJITCode);
+            replacedNativeExecutable->constructJITCode = WTF::move(originalJITCode);
 
-            ASSERT(!replacedThunk->constructWithArityCheckThunk);
-            replacedThunk->constructWithArityCheckThunk = WTF::move(oldWithArityCheckThunk);
-
-            ASSERT(!replacedThunk->constructArityThunk);
-            replacedThunk->constructArityThunk = WTF::move(oldArityJITCodeRef);
-
-            RELEASE_ASSERT(jitCode->canSwapCodePtrWithArityCheckForDebugger() || replacedThunk->constructThunk.code() == createJITCodeRef(vm.jitStubs->ctiNativeConstruct(vm)).code());
+            ASSERT(!replacedNativeExecutable->constructArityJITCode);
+            replacedNativeExecutable->constructArityJITCode = WTF::move(oldArityJITCodeRef);
             break;
         }
 
         return true;
     };
 
-    bool didReplaceCallThunks = replaceThunks(JSC::CodeSpecializationKind::CodeForCall);
-    bool didReplaceConstructThunks = replaceThunks(JSC::CodeSpecializationKind::CodeForConstruct);
-    if (!didReplaceCallThunks && !didReplaceConstructThunks)
+    bool didReplaceCallJITCode = replaceJITCode(JSC::CodeSpecializationKind::CodeForCall);
+    bool didReplaceConstructJITCode = replaceJITCode(JSC::CodeSpecializationKind::CodeForConstruct);
+    if (!didReplaceCallJITCode && !didReplaceConstructJITCode)
         return;
 
-    replacedThunks().append(WTF::move(replacedThunk));
+    replacedNativeExecutables().append(WTF::move(replacedNativeExecutable));
 #else
     UNUSED_PARAM(nativeExecutable);
 #endif
@@ -1719,7 +1821,7 @@ void InspectorDebuggerAgent::willCallNativeExecutable(JSC::CallFrame* callFrame)
     ASSERT(m_symbolicBreakpoints[index].specialBreakpoint);
 
     auto pauseData = JSON::Object::create();
-    pauseData->setString("name"_s, symbol);
+    pauseData->setString("name"_s, symbol.impl());
 
     breakProgram(DebuggerFrontendDispatcher::Reason::FunctionCall, WTF::move(pauseData), m_symbolicBreakpoints[index].specialBreakpoint.copyRef());
 }
@@ -1793,7 +1895,7 @@ void InspectorDebuggerAgent::willCallInternalFunction(JSC::InternalFunction& int
     ASSERT(m_symbolicBreakpoints[index].specialBreakpoint);
 
     auto pauseData = JSON::Object::create();
-    pauseData->setString("name"_s, symbol);
+    pauseData->setString("name"_s, symbol.impl());
 
     breakProgram(DebuggerFrontendDispatcher::Reason::FunctionCall, WTF::move(pauseData), m_symbolicBreakpoints[index].specialBreakpoint.copyRef());
 }
@@ -1815,22 +1917,27 @@ JSC::JSObject* InspectorDebuggerAgent::debuggerScopeExtensionObject(JSC::Debugge
     return injectedScript.createCommandLineAPIObject(callFrame);
 }
 
-void InspectorDebuggerAgent::didParseSource(JSC::SourceID sourceID, const JSC::Debugger::Script& script)
+void InspectorDebuggerAgent::didParseSource(JSC::JSGlobalObject* globalObject, JSC::SourceID sourceID, const JSC::Debugger::Script& script)
 {
     String scriptIDStr = String::number(sourceID);
     bool hasSourceURL = !script.sourceURL.isEmpty();
     String sourceURL = script.sourceURL;
     String sourceMappingURL = sourceMapURLForScript(script);
+    String requestId = requestIdForScript(globalObject, script);
 
-    m_frontendDispatcher->scriptParsed(scriptIDStr, script.url, script.startLine, script.startColumn, script.endLine, script.endColumn, script.isContentScript, sourceURL, sourceMappingURL, script.sourceProvider->sourceType() == JSC::SourceProviderSourceType::Module);
+    m_frontendDispatcher->scriptParsed(scriptIDStr, script.url, script.startLine, script.startColumn, script.endLine, script.endColumn, injectedScriptManager().injectedScriptIdFor(globalObject), scriptTypeForScript(script), script.isContentScript, sourceURL, sourceMappingURL, script.displayName, requestId);
 
     m_scripts.set(sourceID, script);
+
+    // FIXME: Support breakpoints and blackboxing in WebAssembly.
+    if (scriptTypeForScript(script) == Protocol::Debugger::ScriptType::WebAssembly)
+        return;
+
+    setBlackboxConfiguration(sourceID, script);
 
     String scriptURLForBreakpoints = hasSourceURL ? script.sourceURL : script.url;
     if (scriptURLForBreakpoints.isEmpty())
         return;
-
-    setBlackboxConfiguration(sourceID, script);
 
     for (auto& protocolBreakpoint : m_protocolBreakpointForProtocolBreakpointID.values()) {
         if (!protocolBreakpoint.matchesScriptURL(scriptURLForBreakpoints))
@@ -1876,7 +1983,7 @@ void InspectorDebuggerAgent::willEnter(JSC::CallFrame* callFrame)
     ASSERT(m_symbolicBreakpoints[index].specialBreakpoint);
 
     auto pauseData = JSON::Object::create();
-    pauseData->setString("name"_s, symbol);
+    pauseData->setString("name"_s, symbol.impl());
 
     schedulePauseForSpecialBreakpoint(*m_symbolicBreakpoints[index].specialBreakpoint, DebuggerFrontendDispatcher::Reason::FunctionCall, WTF::move(pauseData));
 }
@@ -1915,15 +2022,21 @@ void InspectorDebuggerAgent::didPause(JSC::JSGlobalObject* globalObject, JSC::De
 
     auto injectedScript = injectedScriptManager().injectedScriptFor(m_pausedGlobalObject);
 
+    RefPtr pausingBreakpoint = m_debugger.pausingBreakpoint();
+    if (pausingBreakpoint && pausingBreakpoint.get() == m_continueToLocationDebuggerBreakpoint.get())
+        pausingBreakpoint = nullptr;
+
+    RefPtr specialBreakpoint = dynamicDowncast<SpecialBreakpoint>(pausingBreakpoint.get());
+    if (specialBreakpoint && specialBreakpoint->pauseReason() != DebuggerFrontendDispatcher::Reason::Other)
+        updatePauseReasonAndData(specialBreakpoint->pauseReason(), specialBreakpoint->pauseData());
+
     // If a high level pause pause reason is not already set, try to infer a reason from the debugger.
     if (m_pauseReason == DebuggerFrontendDispatcher::Reason::Other) {
         switch (m_debugger.reasonForPause()) {
-        case JSC::Debugger::PausedForBreakpoint: {
-            auto debuggerBreakpointId = m_debugger.pausingBreakpointID();
-            if (!m_continueToLocationDebuggerBreakpoint || debuggerBreakpointId != m_continueToLocationDebuggerBreakpoint->id())
-                updatePauseReasonAndData(DebuggerFrontendDispatcher::Reason::Breakpoint, buildBreakpointPauseReason(debuggerBreakpointId));
+        case JSC::Debugger::PausedForBreakpoint:
+            if (pausingBreakpoint)
+                updatePauseReasonAndData(DebuggerFrontendDispatcher::Reason::Breakpoint, buildBreakpointPauseReason(pausingBreakpoint->id()));
             break;
-        }
         case JSC::Debugger::PausedForDebuggerStatement:
             updatePauseReasonAndData(DebuggerFrontendDispatcher::Reason::DebuggerStatement, nullptr);
             break;
@@ -1963,15 +2076,14 @@ void InspectorDebuggerAgent::didPause(JSC::JSGlobalObject* globalObject, JSC::De
         updatePauseReasonAndData(m_pauseReason, nullptr);
 
         RefPtr<JSON::Object> data;
-        if (auto debuggerBreakpointId = m_debugger.pausingBreakpointID()) {
-            ASSERT(!m_continueToLocationDebuggerBreakpoint || debuggerBreakpointId != m_continueToLocationDebuggerBreakpoint->id());
+        if (pausingBreakpoint && pausingBreakpoint->isLinked()) {
             data = JSON::Object::create();
-            data->setString("originalReason"_s, Protocol::Helpers::getEnumConstantValue(DebuggerFrontendDispatcher::Reason::Breakpoint));
-            if (auto pauseReason = buildBreakpointPauseReason(debuggerBreakpointId))
+            data->setString("originalReason"_s, Protocol::Helpers::getEnumConstantValue(DebuggerFrontendDispatcher::Reason::Breakpoint).impl());
+            if (auto pauseReason = buildBreakpointPauseReason(pausingBreakpoint->id()))
                 data->setValue("originalData"_s, pauseReason.releaseNonNull());
         } else if (m_lastPauseData) {
             data = JSON::Object::create();
-            data->setString("originalReason"_s, Protocol::Helpers::getEnumConstantValue(m_lastPauseReason));
+            data->setString("originalReason"_s, Protocol::Helpers::getEnumConstantValue(m_lastPauseReason).impl());
             data->setValue("originalData"_s, m_lastPauseData.releaseNonNull());
         }
         updatePauseReasonAndData(DebuggerFrontendDispatcher::Reason::BlackboxedScript, WTF::move(data));
@@ -1999,8 +2111,10 @@ void InspectorDebuggerAgent::didPause(JSC::JSGlobalObject* globalObject, JSC::De
         m_continueToLocationDebuggerBreakpoint = nullptr;
     }
 
-    auto& stopwatch = protect(injectedScriptManager().inspectorEnvironment())->executionStopwatch();
-    if (stopwatch.isActive()) {
+    // A shared stopwatch keeps running, because other processes do not pause together with this one.
+    CheckedRef environment = injectedScriptManager().inspectorEnvironment();
+    auto& stopwatch = environment->executionStopwatch();
+    if (stopwatch.isActive() && !environment->executionStopwatchIsSharedAcrossProcesses()) {
         stopwatch.stop();
         m_didPauseStopwatch = true;
     }
@@ -2029,7 +2143,7 @@ void InspectorDebuggerAgent::breakpointActionSound(JSC::BreakpointActionID id)
 void InspectorDebuggerAgent::breakpointActionProbe(JSC::JSGlobalObject* globalObject, JSC::BreakpointActionID actionID, unsigned batchId, unsigned sampleId, JSC::JSValue sample)
 {
     auto injectedScript = injectedScriptManager().injectedScriptFor(globalObject);
-    auto payload = injectedScript.wrapObject(sample, objectGroupForBreakpointAction(actionID), true);
+    auto payload = injectedScript.wrapObject(sample, objectGroupForBreakpointAction(actionID).impl(), true);
     if (!payload)
         return;
 
@@ -2047,7 +2161,9 @@ void InspectorDebuggerAgent::didContinue()
 {
     if (m_didPauseStopwatch) {
         m_didPauseStopwatch = false;
-        protect(injectedScriptManager().inspectorEnvironment())->executionStopwatch().start();
+        CheckedRef environment = injectedScriptManager().inspectorEnvironment();
+        ASSERT(!environment->executionStopwatchIsSharedAcrossProcesses());
+        environment->executionStopwatch().start();
     }
 
     m_pausedGlobalObject = nullptr;
@@ -2060,14 +2176,33 @@ void InspectorDebuggerAgent::didContinue()
         m_frontendDispatcher->resumed();
 }
 
-void InspectorDebuggerAgent::didDeferBreakpointPause(JSC::BreakpointID breakpointId)
+void InspectorDebuggerAgent::didStepEndInAnotherDebugger()
 {
-    updatePauseReasonAndData(DebuggerFrontendDispatcher::Reason::Breakpoint, buildBreakpointPauseReason(breakpointId));
+    if (m_conditionToDispatchResumed != ShouldDispatchResumed::WhenIdle)
+        return;
+
+    m_conditionToDispatchResumed = ShouldDispatchResumed::No;
+    m_frontendDispatcher->resumed();
+}
+
+void InspectorDebuggerAgent::didDropPauseAtNextOpportunity()
+{
+    if (!m_javaScriptPauseScheduled)
+        return;
+
+    m_javaScriptPauseScheduled = false;
+    clearPauseDetails();
 }
 
 void InspectorDebuggerAgent::breakProgram(DebuggerFrontendDispatcher::Reason reason, RefPtr<JSON::Object>&& data, RefPtr<JSC::Breakpoint>&& specialBreakpoint)
 {
-    updatePauseReasonAndData(reason, WTF::move(data));
+    if (!m_debugger.canBreakProgram())
+        return;
+
+    if (specialBreakpoint)
+        downcast<SpecialBreakpoint>(*specialBreakpoint).setPauseReasonAndData(reason, WTF::move(data));
+    else
+        updatePauseReasonAndData(reason, WTF::move(data));
 
     m_debugger.breakProgram(WTF::move(specialBreakpoint));
 }
@@ -2089,19 +2224,19 @@ void InspectorDebuggerAgent::clearInspectorBreakpointState()
 
 #if ENABLE(JIT)
     {
-        Locker locker { s_replacedThunksLock };
+        Locker locker { s_replacedNativeExecutablesLock };
 
-        replacedThunks().removeAllMatching([&] (auto& replacedThunk) {
-            if (!replacedThunk->nativeExecutable)
+        replacedNativeExecutables().removeAllMatching([&](auto& replacedNativeExecutable) {
+            if (!replacedNativeExecutable->nativeExecutable)
                 return true;
 
-            if (&replacedThunk->nativeExecutable->vm() != &m_debugger.vm())
+            if (&replacedNativeExecutable->nativeExecutable->vm() != &m_debugger.vm())
                 return false;
 
             for (auto& symbolicBreakpoint : m_symbolicBreakpoints) {
-                if (symbolicBreakpoint.matches(functionName(*replacedThunk->nativeExecutable))) {
-                    ASSERT(replacedThunk->matchCount);
-                    if (!--replacedThunk->matchCount)
+                if (symbolicBreakpoint.matches(functionName(*replacedNativeExecutable->nativeExecutable))) {
+                    ASSERT(replacedNativeExecutable->matchCount);
+                    if (!--replacedNativeExecutable->matchCount)
                         return true;
                 }
             }
@@ -2117,8 +2252,7 @@ void InspectorDebuggerAgent::clearInspectorBreakpointState()
             if (!replacedInternalFunction->internalFunction)
                 return true;
 
-
-            if (&replacedInternalFunction->internalFunction->vm() == &m_debugger.vm())
+            if (&replacedInternalFunction->internalFunction->vm() != &m_debugger.vm())
                 return false;
 
             for (auto& symbolicBreakpoint : m_symbolicBreakpoints) {
@@ -2136,6 +2270,7 @@ void InspectorDebuggerAgent::clearInspectorBreakpointState()
 
     m_symbolicBreakpoints.clear();
 
+    cancelPauseAtNextOpportunity();
     clearDebuggerBreakpointState();
 }
 
@@ -2153,14 +2288,20 @@ void InspectorDebuggerAgent::clearDebuggerBreakpointState()
     m_debuggerBreakpointsForProtocolBreakpointID.clear();
     m_nextDebuggerBreakpointID = JSC::noBreakpointID + 1;
     m_continueToLocationDebuggerBreakpoint = nullptr;
-    clearPauseDetails();
-    m_javaScriptPauseScheduled = false;
     m_hasExceptionValue = false;
 
+    // JSC keeps the pause when the global object is replaced, but may have dropped it before.
+    m_javaScriptPauseScheduled = m_javaScriptPauseScheduled && m_debugger.isPauseAtNextOpportunityScheduled();
+
     if (isPaused()) {
+        // Continuing also cancels a scheduled pause.
+        m_javaScriptPauseScheduled = false;
         m_debugger.continueProgram();
         m_frontendDispatcher->resumed();
     }
+
+    if (!m_javaScriptPauseScheduled)
+        clearPauseDetails();
 }
 
 void InspectorDebuggerAgent::didClearGlobalObject()
@@ -2201,8 +2342,17 @@ void InspectorDebuggerAgent::clearExceptionValue()
     }
 }
 
+void InspectorDebuggerAgent::removeActiveAsyncCalls()
+{
+    for (auto& identifier : m_currentAsyncCallIdentifierStack) {
+        if (auto asyncStackTrace = m_pendingAsyncCalls.get(identifier))
+            removeActiveAsyncCall(*asyncStackTrace);
+    }
+}
+
 void InspectorDebuggerAgent::clearAsyncStackTraceData()
 {
+    removeActiveAsyncCalls();
     m_pendingAsyncCalls.clear();
     m_currentAsyncCallIdentifierStack.clear();
 
@@ -2217,9 +2367,9 @@ bool InspectorDebuggerAgent::BlackboxedScript::matches(const String& url)
     if (!m_urlSearcher) {
         auto searchType = isRegex ? ContentSearchUtilities::SearchType::Regex : ContentSearchUtilities::SearchType::ExactString;
         auto searchCaseSensitive = caseSensitive ? ContentSearchUtilities::SearchCaseSensitive::Yes : ContentSearchUtilities::SearchCaseSensitive::No;
-        m_urlSearcher = ContentSearchUtilities::createSearcherForString(this->url, searchType, searchCaseSensitive);
+        m_urlSearcher = ContentSearchUtilities::createSearcherForString(this->url.impl(), searchType, searchCaseSensitive);
     }
-    return ContentSearchUtilities::searcherMatchesText(*m_urlSearcher, url);
+    return ContentSearchUtilities::searcherMatchesText(*m_urlSearcher, url.impl());
 }
 
 bool InspectorDebuggerAgent::SymbolicBreakpoint::matches(const String& symbol)
@@ -2233,9 +2383,9 @@ bool InspectorDebuggerAgent::SymbolicBreakpoint::matches(const String& symbol)
     if (!m_symbolSearcher) {
         auto searchType = isRegex ? ContentSearchUtilities::SearchType::Regex : ContentSearchUtilities::SearchType::ExactString;
         auto searchCaseSensitive = caseSensitive ? ContentSearchUtilities::SearchCaseSensitive::Yes : ContentSearchUtilities::SearchCaseSensitive::No;
-        m_symbolSearcher = ContentSearchUtilities::createSearcherForString(this->symbol, searchType, searchCaseSensitive);
+        m_symbolSearcher = ContentSearchUtilities::createSearcherForString(this->symbol.impl(), searchType, searchCaseSensitive);
     }
-    if (!ContentSearchUtilities::searcherMatchesText(*m_symbolSearcher, symbol))
+    if (!ContentSearchUtilities::searcherMatchesText(*m_symbolSearcher, symbol.impl()))
         return false;
 
     knownMatchingSymbols.add(symbol);

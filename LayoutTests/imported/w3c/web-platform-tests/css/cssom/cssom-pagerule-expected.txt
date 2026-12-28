@@ -10,10 +10,10 @@ PASS Set selectorText to named page with :first pseudo page
 PASS Set cssText to named page with :first pseudo page
 PASS Set selectorText to named page with case insensitive :first pseudo page
 PASS Set cssText to named page with case insensitive :first pseudo page
-FAIL Set selectorText to named page with two :first pseudo page assert_equals: expected "named:first:first" but got "named:first"
-FAIL Set cssText to named page with two :first pseudo page assert_equals: expected "@page named:first:first { }" but got "@page named:first { }"
-FAIL Set selectorText to named page with pseudo pages of :first, :left, :right, :first in order. assert_equals: expected "named:first:left:right:first" but got "named:first"
-FAIL Set cssText to named page with pseudo pages of :first, :left, :right, :first in order. assert_equals: expected "@page named:first:left:right:first { }" but got "@page named:first { }"
+PASS Set selectorText to named page with two :first pseudo page
+PASS Set cssText to named page with two :first pseudo page
+PASS Set selectorText to named page with pseudo pages of :first, :left, :right, :first in order.
+PASS Set cssText to named page with pseudo pages of :first, :left, :right, :first in order.
 PASS Cannot set selectorText to named page with pseudo, whitespace between
 PASS Cannot set cssText to named page with pseudo, whitespace between - return default @page { }
 PASS Cannot set selectorText to two pseudos, whitespace between

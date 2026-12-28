@@ -28,6 +28,7 @@
 #include "APIData.h"
 #include "APIError.h"
 #include "WebExtensionSQLiteDatabase.h"
+#include "WebKitSharedExportMacros.h"
 #include <sqlite3.h>
 #include <wtf/Forward.h>
 #include <wtf/Noncopyable.h>
@@ -40,7 +41,7 @@ namespace WebKit {
 class WebExtensionSQLiteRow;
 class WebExtensionSQLiteRowEnumerator;
 
-class WebExtensionSQLiteStatement : public RefCounted<WebExtensionSQLiteStatement> {
+class WEBKIT_SHARED_EXPORT WebExtensionSQLiteStatement : public RefCounted<WebExtensionSQLiteStatement> {
     WTF_MAKE_NONCOPYABLE(WebExtensionSQLiteStatement);
     WTF_MAKE_TZONE_ALLOCATED(WebExtensionSQLiteStatement);
 
@@ -64,7 +65,7 @@ public:
     bool execute(RefPtr<API::Error>&);
 
     Ref<WebExtensionSQLiteRowEnumerator> fetch();
-    bool fetchWithEnumerationCallback(Function<void(RefPtr<WebExtensionSQLiteRow>, bool)>&, RefPtr<API::Error>&);
+    bool fetchWithEnumerationCallback(NOESCAPE const Function<void(RefPtr<WebExtensionSQLiteRow>, bool)>&, RefPtr<API::Error>&);
 
     void reset();
     void invalidate();

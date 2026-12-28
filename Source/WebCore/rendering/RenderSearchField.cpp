@@ -24,122 +24,63 @@
 #include "config.h"
 #include "RenderSearchField.h"
 
-#include "ContainerNodeInlines.h"
-#include "CSSFontSelector.h"
-#include "CSSValueKeywords.h"
-#include "Chrome.h"
-#include "DocumentInlines.h"
-#include "DocumentView.h"
 #include "ElementInlines.h"
-#include "Font.h"
-#include "FrameSelection.h"
 #include "HTMLInputElement.h"
-#include "HTMLNames.h"
-#include "HitTestResult.h"
-#include "LocalFrame.h"
-#include "LocalFrameView.h"
-#include "LocalizedStrings.h"
-#include "Page.h"
-#include "PopupMenu.h"
 #include "RenderBoxInlines.h"
 #include "RenderBoxModelObjectInlines.h"
-#include "RenderLayer.h"
-#include "RenderObjectInlines.h"
-#include "RenderTheme.h"
-#include "RenderView.h"
-#include "SearchInputType.h"
-#include "StyleComputedStyle+SettersInlines.h"
-#include "StyleResolver.h"
-#include "TextControlInnerElements.h"
-#include "UnicodeBidi.h"
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
 
-using namespace HTMLNames;
-
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderSearchField);
 
-RenderSearchField::RenderSearchField(HTMLInputElement& element, Style::ComputedStyle&& style)
+RenderSearchField::RenderSearchField(HTMLInputElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderTextControlSingleLine(Type::SearchField, element, WTF::move(style))
-    , m_searchPopupIsVisible(false)
-    , m_searchPopup(nullptr)
 {
     ASSERT(element.isSearchField());
     ASSERT(isRenderSearchField());
 }
 
-// Do not add any code in below destructor. Add it to willBeDestroyed() instead.
 RenderSearchField::~RenderSearchField() = default;
 
-void RenderSearchField::willBeDestroyed()
+RenderBox* RenderSearchField::resultsButtonRenderer() const
 {
-    if (RefPtr searchPopup = std::exchange(m_searchPopup, nullptr))
-        protect(searchPopup->popupMenu())->disconnectClient();
-
-    RenderTextControlSingleLine::willBeDestroyed();
+    return m_resultsButtonRenderer.get();
 }
 
-inline HTMLElement* RenderSearchField::resultsButtonElement() const
+RenderBox* RenderSearchField::cancelButtonRenderer() const
 {
-    return protect(inputElement())->resultsButtonElement();
+    return m_cancelButtonRenderer.get();
 }
 
-inline HTMLElement* RenderSearchField::cancelButtonElement() const
+void RenderSearchField::setResultsButtonRenderer(RenderBox& renderer)
 {
-    return protect(inputElement())->cancelButtonElement();
+    m_resultsButtonRenderer = renderer;
 }
 
-void RenderSearchField::showPopup()
+void RenderSearchField::setCancelButtonRenderer(RenderBox& renderer)
 {
-    if (m_searchPopupIsVisible)
+    m_cancelButtonRenderer = renderer;
+}
+
+void RenderSearchField::setHasResultsDropdown(bool hasResultsDropdown)
+{
+    if (m_hasResultsDropdown == hasResultsDropdown)
         return;
+    m_hasResultsDropdown = hasResultsDropdown;
 
-    if (!m_searchPopup)
-        m_searchPopup = page().chrome().createSearchPopupMenu(downcast<SearchInputType>(*inputElement().inputType()));
-
-    Ref popup = *m_searchPopup;
-    if (!popup->enabled())
-        return;
-
-    m_searchPopupIsVisible = true;
-
-    auto recentSearches = downcast<SearchInputType>(*inputElement().inputType()).recentSearches();
-    const AtomString& name = autosaveName();
-    popup->loadRecentSearches(name, recentSearches);
-
-    // Trim the recent searches list if the maximum size has changed since we last saved.
-
-    if (static_cast<int>(recentSearches.size()) > inputElement().maxResults()) {
-        do {
-            recentSearches.removeLast();
-        } while (static_cast<int>(recentSearches.size()) > inputElement().maxResults());
-
-        popup->saveRecentSearches(name, recentSearches);
-    }
-
-    FloatPoint absTopLeft = localToAbsolute(FloatPoint(), MapCoordinatesMode::UseTransforms);
-    IntRect absBounds = absoluteBoundingBoxRectIgnoringTransforms();
-    absBounds.setLocation(roundedIntPoint(absTopLeft));
-    protect(protect(m_searchPopup)->popupMenu())->show(absBounds, protect(view().frameView()), -1);
-}
-
-void RenderSearchField::hidePopup()
-{
-    if (RefPtr searchPopup = m_searchPopup)
-        protect(searchPopup->popupMenu())->hide();
+    if (parent())
+        repaint();
 }
 
 LayoutUnit RenderSearchField::computeControlLogicalHeight(LayoutUnit lineHeight, LayoutUnit nonContentHeight) const
 {
-    RefPtr resultsButton = resultsButtonElement();
-    if (CheckedPtr resultsRenderer = resultsButton ? resultsButton->renderBox() : nullptr) {
+    if (CheckedPtr resultsRenderer = resultsButtonRenderer()) {
         resultsRenderer->updateLogicalHeight();
         nonContentHeight = std::max(nonContentHeight, resultsRenderer->borderAndPaddingLogicalHeight() + resultsRenderer->marginLogicalHeight());
         lineHeight = std::max(lineHeight, resultsRenderer->logicalHeight());
     }
-    RefPtr cancelButton = cancelButtonElement();
-    if (CheckedPtr cancelRenderer = cancelButton ? cancelButton->renderBox() : nullptr) {
+    if (CheckedPtr cancelRenderer = cancelButtonRenderer()) {
         cancelRenderer->updateLogicalHeight();
         nonContentHeight = std::max(nonContentHeight, cancelRenderer->borderAndPaddingLogicalHeight() + cancelRenderer->marginLogicalHeight());
         lineHeight = std::max(lineHeight, cancelRenderer->logicalHeight());
@@ -147,67 +88,18 @@ LayoutUnit RenderSearchField::computeControlLogicalHeight(LayoutUnit lineHeight,
 
     return lineHeight + nonContentHeight;
 }
-    
-std::span<const RecentSearch> RenderSearchField::recentSearches()
+
+LayoutUnit RenderSearchField::decorationWidth(LayoutUnit) const
 {
-    if (!m_searchPopup)
-        m_searchPopup = page().chrome().createSearchPopupMenu(downcast<SearchInputType>(*inputElement().inputType()));
-
-    auto& recentSearches = downcast<SearchInputType>(*inputElement().inputType().unsafeGet()).recentSearches();
-
-    const AtomString& name = autosaveName();
-    protect(m_searchPopup)->loadRecentSearches(name, recentSearches);
-
-    return recentSearches.span();
-}
-
-void RenderSearchField::updateFromElement()
-{
-    RenderTextControlSingleLine::updateFromElement();
-
-    if (cancelButtonElement())
-        updateCancelButtonVisibility();
-
-    if (m_searchPopupIsVisible)
-        protect(protect(m_searchPopup)->popupMenu())->updateFromElement();
-}
-
-void RenderSearchField::updateCancelButtonVisibility() const
-{
-    CheckedPtr cancelButtonRenderer = cancelButtonElement()->renderer();
-    if (!cancelButtonRenderer)
-        return;
-
-    CheckedRef curStyle = cancelButtonRenderer->style();
-    Visibility buttonVisibility = visibilityForCancelButton();
-    if (curStyle->usedVisibility() == buttonVisibility)
-        return;
-
-    auto cancelButtonStyle = Style::ComputedStyle::clone(curStyle.get());
-    cancelButtonStyle.setVisibility(buttonVisibility);
-    cancelButtonRenderer->setStyle(WTF::move(cancelButtonStyle));
-}
-
-Visibility RenderSearchField::visibilityForCancelButton() const
-{
-    return (style().usedVisibility() == Visibility::Hidden || protect(inputElement())->value()->isEmpty()) ? Visibility::Hidden : Visibility::Visible;
-}
-
-const AtomString& RenderSearchField::autosaveName() const
-{
-    return inputElement().attributeWithoutSynchronization(nameAttr);
-}
-
-void RenderSearchField::updatePopup(const AtomString& name, const Vector<RecentSearch>& searchItems)
-{
-    if (!m_searchPopup)
-        m_searchPopup = page().chrome().createSearchPopupMenu(downcast<SearchInputType>(*inputElement().inputType()));
-    protect(m_searchPopup)->saveRecentSearches(name, searchItems);
-}
-
-void RenderSearchField::popupDidHide()
-{
-    m_searchPopupIsVisible = false;
+    auto fixedLogicalWidth = [](const RenderBox* button) -> LayoutUnit {
+        if (!button)
+            return { };
+        CheckedRef style = button->style();
+        if (auto fixedLogicalWidth = style->logicalWidth().tryFixed())
+            return LayoutUnit { fixedLogicalWidth->resolveZoom(style->usedZoomForLength()) };
+        return { };
+    };
+    return fixedLogicalWidth(resultsButtonRenderer()) + fixedLogicalWidth(cancelButtonRenderer());
 }
 
 #if PLATFORM(WIN)
@@ -229,33 +121,20 @@ int RenderSearchField::clientInsetRight() const
 LayoutUnit RenderSearchField::clientPaddingLeft() const
 {
     LayoutUnit padding = paddingLeft();
-    RefPtr innerBlock = innerBlockElement();
-    if (auto* box = innerBlock ? innerBlock->renderBox() : nullptr)
-        padding += box->x();
+    if (CheckedPtr innerBlockBox = innerBlockRenderer())
+        padding += innerBlockBox->x();
     return padding;
 }
 
 LayoutUnit RenderSearchField::clientPaddingRight() const
 {
     LayoutUnit padding = paddingRight();
-    RefPtr container = containerElement();
-    if (CheckedPtr containerBox = container ? container->renderBox() : nullptr) {
-        RefPtr innerBlock = innerBlockElement();
-        if (auto* innerBlockBox = innerBlock ? innerBlock->renderBox() : nullptr)
+    if (CheckedPtr containerBox = containerRenderer()) {
+        if (CheckedPtr innerBlockBox = innerBlockRenderer())
             padding += containerBox->borderBoxWidth() - (innerBlockBox->x() + innerBlockBox->borderBoxWidth());
     }
     return padding;
 }
-
-FontSelector* RenderSearchField::fontSelector() const
-{
-    return &protect(document())->fontSelector();
-}
-
-HostWindow* RenderSearchField::hostWindow() const
-{
-    return RenderTextControlSingleLine::hostWindow();
-}
 #endif
 
-}
+} // namespace WebCore

@@ -29,11 +29,29 @@ WI.HeapAllocationsTimelineRecord = class HeapAllocationsTimelineRecord extends W
     {
         super(WI.TimelineRecord.Type.HeapAllocations, timestamp, timestamp);
 
-        console.assert(typeof timestamp === "number");
-        console.assert(heapSnapshot instanceof WI.HeapSnapshotProxy);
+        console.assert(typeof timestamp === "number", timestamp);
+        console.assert(heapSnapshot instanceof WI.HeapSnapshotProxy, heapSnapshot);
 
         this._timestamp = timestamp;
         this._heapSnapshot = heapSnapshot;
+    }
+
+    // Static
+
+    // The two records in the order to compare their snapshots, earlier first. A snapshot imported from a heap snapshot file
+    // has a `NaN` timestamp, so then the baseline that the user picked stays first.
+    static orderForComparison(baselineRecord, otherRecord)
+    {
+        let baselineIsLater = baselineRecord.timestamp > otherRecord.timestamp;
+
+        // Snapshots taken while the debugger is paused can share a timestamp, since the backend's execution stopwatch stops
+        // during a pause. Comparable snapshots with the same timestamp have the same target, whose snapshot identifiers increase.
+        if (baselineRecord.timestamp === otherRecord.timestamp)
+            baselineIsLater = baselineRecord.heapSnapshot.identifier > otherRecord.heapSnapshot.identifier;
+
+        if (baselineIsLater)
+            return [otherRecord, baselineRecord];
+        return [baselineRecord, otherRecord];
     }
 
     // Import / Export
@@ -51,7 +69,7 @@ WI.HeapAllocationsTimelineRecord = class HeapAllocationsTimelineRecord extends W
             workerProxy.createImportedSnapshot(snapshotStringData, title, ({objectId, snapshot: serializedSnapshot}) => {
                 let snapshot = WI.HeapSnapshotProxy.deserialize(target ? WI.ImportedTarget.import(target) : null, objectId, serializedSnapshot);
                 snapshot.snapshotStringData = snapshotStringData;
-                resolve(new WI.HeapAllocationsTimelineRecord(timestamp, snapshot));
+                resolve(new WI.HeapAllocationsTimelineRecord(timestamp ?? NaN, snapshot));
             });
         });
     }
@@ -59,10 +77,10 @@ WI.HeapAllocationsTimelineRecord = class HeapAllocationsTimelineRecord extends W
     toJSON()
     {
         return {
-            target: this._heapSnapshot.target.exportData(),
+            target: this._heapSnapshot.target?.exportData(),
             type: this.type,
             timestamp: this._timestamp,
-            title: WI.TimelineTabContentView.displayNameForRecord(this),
+            title: this._heapSnapshot.imported ? this._heapSnapshot.title : WI.TimelineTabContentView.displayNameForRecord(this),
             snapshotStringData: this._heapSnapshot.snapshotStringData,
         };
     }

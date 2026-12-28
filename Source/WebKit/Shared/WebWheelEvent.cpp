@@ -25,59 +25,36 @@
 
 #include "config.h"
 #include "WebWheelEvent.h"
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/TextStream.h>
 
 namespace WebKit {
 
 using namespace WebCore;
 
-WebWheelEvent::WebWheelEvent(WebEvent&& event, const IntPoint& position, const IntPoint& globalPosition, const FloatSize& delta, const FloatSize& wheelTicks, Granularity granularity)
-    : WebEvent(WTF::move(event))
-    , m_position(position)
-    , m_globalPosition(globalPosition)
-    , m_delta(delta)
-    , m_wheelTicks(wheelTicks)
-    , m_granularity(granularity)
+WTF_MAKE_TZONE_ALLOCATED_IMPL(WebWheelEvent);
+
+Ref<WebWheelEvent> WebWheelEvent::create(WebEventData&& eventData, WebWheelEventData&& wheelData)
 {
-    ASSERT(isWheelEventType(type()));
+    return adoptRef(*new WebWheelEvent(WTF::move(eventData), WTF::move(wheelData)));
 }
 
-#if PLATFORM(COCOA)
-WebWheelEvent::WebWheelEvent(WebEvent&& event, const IntPoint& position, const IntPoint& globalPosition, const FloatSize& delta, const FloatSize& wheelTicks, Granularity granularity, bool directionInvertedFromDevice, Phase phase, Phase momentumPhase, bool hasPreciseScrollingDeltas, uint32_t scrollCount, const WebCore::FloatSize& unacceleratedScrollingDelta, MonotonicTime ioHIDEventTimestamp, std::optional<WebCore::FloatSize> rawPlatformDelta, MomentumEndType momentumEndType, WebEventInputSource inputSource)
-    : WebEvent(WTF::move(event))
-    , m_position(position)
-    , m_globalPosition(globalPosition)
-    , m_delta(delta)
-    , m_wheelTicks(wheelTicks)
-    , m_granularity(granularity)
-    , m_phase(phase)
-    , m_momentumPhase(momentumPhase)
-    , m_momentumEndType(momentumEndType)
-    , m_directionInvertedFromDevice(directionInvertedFromDevice)
-    , m_hasPreciseScrollingDeltas(hasPreciseScrollingDeltas)
-    , m_ioHIDEventTimestamp(ioHIDEventTimestamp)
-    , m_rawPlatformDelta(rawPlatformDelta)
-    , m_scrollCount(scrollCount)
-    , m_unacceleratedScrollingDelta(unacceleratedScrollingDelta)
-    , m_inputSource(inputSource)
+Ref<WebWheelEvent> WebWheelEvent::create(WebWheelEventInit&& init)
 {
-    ASSERT(isWheelEventType(type()));
+    return create(WTF::move(init.event), WTF::move(init.wheel));
 }
-#elif PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
-WebWheelEvent::WebWheelEvent(WebEvent&& event, const IntPoint& position, const IntPoint& globalPosition, const FloatSize& delta, const FloatSize& wheelTicks, Granularity granularity, Phase phase, Phase momentumPhase, bool hasPreciseScrollingDeltas)
-    : WebEvent(WTF::move(event))
-    , m_position(position)
-    , m_globalPosition(globalPosition)
-    , m_delta(delta)
-    , m_wheelTicks(wheelTicks)
-    , m_granularity(granularity)
-    , m_phase(phase)
-    , m_momentumPhase(momentumPhase)
-    , m_hasPreciseScrollingDeltas(hasPreciseScrollingDeltas)
+
+Ref<WebWheelEvent> WebWheelEvent::copy() const
 {
-    ASSERT(isWheelEventType(type()));
+    return create(WebEventData { eventData() }, WebWheelEventData { m_data });
 }
-#endif
+
+WebWheelEvent::WebWheelEvent(WebEventData&& eventData, WebWheelEventData&& wheelData)
+    : WebEvent(WTF::move(eventData))
+    , m_data(WTF::move(wheelData))
+{
+    RELEASE_ASSERT(isWheelEventType(type()));
+}
 
 bool WebWheelEvent::isWheelEventType(WebEventType type)
 {
@@ -141,7 +118,7 @@ WTF::TextStream& operator<<(WTF::TextStream& ts, const WebWheelEvent& event)
     ts.dumpProperty("rawPlatformDelta"_s, event.rawPlatformDelta());
     ts.dumpProperty("scrollCount"_s, event.scrollCount());
     ts.dumpProperty("unacceleratedScrollingDelta"_s, event.unacceleratedScrollingDelta());
-    ts.dumpProperty("inputSource"_s, event.inputSource() == WebEventInputSource::Automation ? "automation"_s : "userDriven"_s);
+    ts.dumpProperty("inputSource"_s, event.inputSource() == WebEventInputSource::Touch ? "touch"_s : "default"_s);
 #endif
     return ts;
 }

@@ -36,13 +36,23 @@
 
 namespace WGSL {
 
+// String::number() used to convert half to float; makeString() has no adapter for half.
+template<typename T>
+static RefPtr<StringImpl> numberToString(T value)
+{
+    if constexpr (std::is_same_v<T, half>)
+        return makeString(static_cast<float>(value)).releaseImpl();
+    else
+        return makeString(value).releaseImpl();
+}
+
 // Zero values
 
-using ConstantResult = Expected<ConstantValue, String>;
+using ConstantResult = std::expected<ConstantValue, RefPtr<StringImpl>>;
 using ConstantFunction = ConstantResult(*)(const Type*, const FixedVector<ConstantValue>&);
 
 #define CONSTANT_FUNCTION(name) \
-    [[maybe_unused]] static Expected<ConstantValue, String>(constant ## name)(const Type* resultType, const FixedVector<ConstantValue>& arguments)
+    [[maybe_unused]] static ConstantResult(constant ## name)(const Type* resultType, const FixedVector<ConstantValue>& arguments)
 
 #define CALL_(__tmp, __variable, __fnName, ...) \
     auto __tmp = constant##__fnName(__VA_ARGS__); \
@@ -111,7 +121,7 @@ using ConstantFunction = ConstantResult(*)(const Type*, const FixedVector<Consta
             return result;
         },
         [&](const Types::Struct& structType) -> ConstantValue {
-            HashMap<String, ConstantValue> constantFields;
+            HashMap<RefPtr<StringImpl>, ConstantValue> constantFields;
             for (auto& [key, type] : structType.fields)
                 constantFields.set(key, zeroValue(type));
             return ConstantStruct { WTF::move(constantFields) };
@@ -146,6 +156,9 @@ using ConstantFunction = ConstantResult(*)(const Type*, const FixedVector<Consta
             RELEASE_ASSERT_NOT_REACHED();
         },
         [&](const Types::Atomic&) -> ConstantValue {
+            RELEASE_ASSERT_NOT_REACHED();
+        },
+        [&](const Types::Buffer&) -> ConstantValue {
             RELEASE_ASSERT_NOT_REACHED();
         },
         [&](const Types::TypeConstructor&) -> ConstantValue {
@@ -517,6 +530,13 @@ CONSTANT_FUNCTION(Add)
     }
 
     return constantBinaryOperation<Constraints::Number>(arguments, [&]<typename T>(T left, T right) -> ConstantResult {
+        if constexpr (std::is_same_v<T, int64_t>) {
+            // i32 and u32 wrap on overflow, but AbstractInt has no width to wrap to.
+            T result;
+            if (__builtin_add_overflow(left, right, &result)) [[unlikely]]
+                return makeUnexpected("addition overflow"_s);
+            return { { result } };
+        }
         auto result = static_cast<T>(left + right);
         if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, half>) {
             if (!std::isfinite(static_cast<double>(result)))
@@ -547,6 +567,13 @@ CONSTANT_FUNCTION(Minus)
     }
 
     return constantBinaryOperation<Constraints::Number>(arguments, [&]<typename T>(T left, T right) -> ConstantResult {
+        if constexpr (std::is_same_v<T, int64_t>) {
+            // i32 and u32 wrap on overflow, but AbstractInt has no width to wrap to.
+            T result;
+            if (__builtin_sub_overflow(left, right, &result)) [[unlikely]]
+                return makeUnexpected("subtraction overflow"_s);
+            return { { result } };
+        }
         auto result = static_cast<T>(left - right);
         if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, half>) {
             if (!std::isfinite(static_cast<double>(result)))
@@ -628,6 +655,13 @@ CONSTANT_FUNCTION(Multiply)
     }
 
     return constantBinaryOperation<Constraints::Number>(arguments, [&]<typename T>(T left, T right) -> ConstantResult {
+        if constexpr (std::is_same_v<T, int64_t>) {
+            // i32 and u32 wrap on overflow, but AbstractInt has no width to wrap to.
+            T result;
+            if (__builtin_mul_overflow(left, right, &result)) [[unlikely]]
+                return makeUnexpected("multiply overflow"_s);
+            return { { result } };
+        }
         auto result = static_cast<T>(left * right);
         if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, half>) {
             if (!std::isfinite(static_cast<double>(result)))
@@ -724,8 +758,19 @@ CONSTANT_FUNCTION(BitwiseShiftLeft)
     ASSERT(arguments.size() == 2);
     const auto& shift = [&]<typename T>(T left, uint32_t right) -> ConstantResult {
         constexpr auto bitSize = sizeof(T) * 8;
-        if (right >= bitSize)
-            return makeUnexpected(makeString("shift left value must be less than the bit width of the shifted value, which is "_s, bitSize));
+        if constexpr (std::is_same_v<T, int64_t>) {
+            // https://www.w3.org/TR/WGSL/#bit-expr
+            // An abstract-int shift left is defined as e1 * 2^e2, so the only rule is that the
+            // result has to be representable. Zero shifted by any amount at all is still zero.
+            if (right >= bitSize) {
+                if (left)
+                    return makeUnexpected("shift left overflows"_s);
+                return { left };
+            }
+        } else {
+            if (right >= bitSize)
+                return makeUnexpected(makeString("shift left value must be less than the bit width of the shifted value, which is "_s, bitSize).releaseImpl());
+        }
 
         if constexpr (std::is_unsigned_v<T>) {
             uint64_t mask = -1ull << (bitSize - right);
@@ -767,7 +812,7 @@ CONSTANT_FUNCTION(BitwiseShiftRight)
                 return { left < 0 ? T(-1) : T(0) };
         } else {
             if (right >= bitSize)
-                return makeUnexpected(makeString("shift right value must be less than the bit width of the shifted value, which is "_s, bitSize));
+                return makeUnexpected(makeString("shift right value must be less than the bit width of the shifted value, which is "_s, bitSize).releaseImpl());
         }
         return { left >> right };
     };
@@ -798,7 +843,7 @@ CONSTANT_FUNCTION(I32)
             auto result = convertInteger<int32_t>(*abstractInt);
             if (result)
                 return { *result };
-            return makeUnexpected(makeString("value "_s, *abstractInt, " cannot be represented as 'i32'"_s));
+            return makeUnexpected(makeString("value "_s, *abstractInt, " cannot be represented as 'i32'"_s).releaseImpl());
         }
     }
 
@@ -812,7 +857,7 @@ CONSTANT_FUNCTION(U32)
             auto result = convertInteger<uint32_t>(*abstractInt);
             if (result)
                 return { *result };
-            return makeUnexpected(makeString("value "_s, *abstractInt, " cannot be represented as 'u32'"_s));
+            return makeUnexpected(makeString("value "_s, *abstractInt, " cannot be represented as 'u32'"_s).releaseImpl());
         }
     }
 
@@ -936,7 +981,7 @@ UNARY_OPERATION(Ceil, Float, WRAP_STD(ceil))
 
 TERNARY_OPERATION(Clamp, Number, [&]<typename T>(T e, T low, T high) -> ConstantResult {
     if (low > high)
-        return makeUnexpected(makeString("clamp called with low ("_s, String::number(low), ") greater than high ("_s, String::number(high), ")"_s));
+        return makeUnexpected(makeString("clamp called with low ("_s, numberToString(low), ") greater than high ("_s, numberToString(high), ")"_s).releaseImpl());
     return { { std::min(std::max(e, low), high) } };
 })
 
@@ -967,10 +1012,30 @@ CONSTANT_FUNCTION(Cross)
         auto v1 = std::get<T>(rhs.elements[1]);
         auto v2 = std::get<T>(rhs.elements[2]);
 
+        // Each product has to be representable in T on its own, so it is rounded back to T before
+        // being subtracted: half arithmetic promotes to float, which would otherwise hide a product
+        // that overflows f16 behind a difference that does not.
+        auto product = [](T left, T right) -> std::optional<T> {
+            auto result = static_cast<T>(left * right);
+            if (!std::isfinite(static_cast<double>(result)))
+                return std::nullopt;
+            return result;
+        };
+
+        std::array<std::optional<T>, 6> products {
+            product(u1, v2), product(u2, v1),
+            product(u2, v0), product(u0, v2),
+            product(u0, v1), product(u1, v0),
+        };
+        for (auto& value : products) {
+            if (!value) [[unlikely]]
+                return makeUnexpected("cross overflow"_s);
+        }
+
         ConstantVector result(3);
-        result.elements[0] = static_cast<T>(u1 * v2 - u2 * v1);
-        result.elements[1] = static_cast<T>(u2 * v0 - u0 * v2);
-        result.elements[2] = static_cast<T>(u0 * v1 - u1 * v0);
+        result.elements[0] = static_cast<T>(*products[0] - *products[1]);
+        result.elements[1] = static_cast<T>(*products[2] - *products[3]);
+        result.elements[2] = static_cast<T>(*products[4] - *products[5]);
         return { { result } };
     };
 
@@ -1066,7 +1131,7 @@ CONSTANT_FUNCTION(Dot)
     ConstantValue result = zeroValue(resultType);
     for (auto& element : product.toVector().elements)
         CALL_MOVE(result, Add, resultType,  { result, element });
-    return { { result } };
+    return result;
 }
 
 CONSTANT_FUNCTION(Dot4U8Packed)
@@ -1107,6 +1172,18 @@ CONSTANT_FUNCTION(Length)
 UNARY_OPERATION(Exp, Float, WRAP_STD(exp));
 UNARY_OPERATION(Exp2, Float, WRAP_STD(exp2));
 
+// https://www.w3.org/TR/WGSL/#extractBits-builtin
+// https://www.w3.org/TR/WGSL/#insertBits-builtin
+// offset + count must be at most the bit width of the operand. The sum is taken in 64 bits so that
+// two in-range u32 values cannot wrap past the limit.
+static std::optional<RefPtr<StringImpl>> validateBitOffsetAndCount(uint64_t offset, uint64_t count)
+{
+    constexpr uint64_t bitWidth = 32;
+    if (offset + count > bitWidth)
+        return { makeString("the sum of offset ("_s, String::number(offset), ") and count ("_s, String::number(count), ") must be at most the bit width of the operand, which is "_s, String::number(bitWidth)).releaseImpl() };
+    return std::nullopt;
+}
+
 CONSTANT_FUNCTION(ExtractBits)
 {
     // We can't use a TERNARY_OPERATION here since the arguments might not all have the same type
@@ -1115,6 +1192,8 @@ CONSTANT_FUNCTION(ExtractBits)
     ASSERT(arguments.size() == 3);
     auto offset = std::get<uint32_t>(arguments[1]);
     auto count = std::get<uint32_t>(arguments[2]);
+    if (auto error = validateBitOffsetAndCount(offset, count)) [[unlikely]]
+        return makeUnexpected(*error);
 
     const auto& extractBits = [&]<typename T>(T e) {
         constexpr unsigned w = 32;
@@ -1244,6 +1323,9 @@ CONSTANT_FUNCTION(Frexp)
 CONSTANT_FUNCTION(InsertBits)
 {
     UNUSED_PARAM(resultType);
+    if (auto error = validateBitOffsetAndCount(std::get<uint32_t>(arguments[2]), std::get<uint32_t>(arguments[3]))) [[unlikely]]
+        return makeUnexpected(*error);
+
     return scalarOrVector([&](auto eValue, auto newbitsValue, auto offset, auto count) -> ConstantValue {
         constexpr unsigned w = 32;
         unsigned o = std::min(std::get<uint32_t>(offset), w);
@@ -1286,7 +1368,7 @@ CONSTANT_FUNCTION(Ldexp)
             if (e2Value + bias <= 0)
                 return { static_cast<double>(0) };
             if (e2Value > bias + 1)
-                return makeUnexpected(makeString("e2 must be less than or equal to "_s, bias + 1));
+                return makeUnexpected(makeString("e2 must be less than or equal to "_s, bias + 1).releaseImpl());
             return { std::ldexp(*abstractE1, static_cast<int>(e2Value)) };
         }
 
@@ -1296,7 +1378,7 @@ CONSTANT_FUNCTION(Ldexp)
             if (i32E2 + bias <= 0)
                 return { static_cast<float>(0) };
             if (i32E2 > bias + 1)
-                return makeUnexpected(makeString("e2 must be less than or equal to "_s, bias + 1));
+                return makeUnexpected(makeString("e2 must be less than or equal to "_s, bias + 1).releaseImpl());
             return { std::ldexp(*f32E1, i32E2) };
         }
         if (auto* f16E1 = std::get_if<half>(&e1)) {
@@ -1304,7 +1386,7 @@ CONSTANT_FUNCTION(Ldexp)
             if (i32E2 + bias <= 0)
                 return { static_cast<half>(0) };
             if (i32E2 > bias + 1)
-                return makeUnexpected(makeString("e2 must be less than or equal to "_s, bias + 1));
+                return makeUnexpected(makeString("e2 must be less than or equal to "_s, bias + 1).releaseImpl());
             return { static_cast<half>(std::ldexp(*f16E1, i32E2)) };
         }
         RELEASE_ASSERT_NOT_REACHED();
@@ -1315,7 +1397,24 @@ UNARY_OPERATION(Log, Float, WRAP_STD(log))
 UNARY_OPERATION(Log2, Float, WRAP_STD(log2))
 BINARY_OPERATION(Max, Number, WRAP_STD(max))
 BINARY_OPERATION(Min, Number, WRAP_STD(min))
-TERNARY_OPERATION(Mix, Number, [&]<typename T>(T e1, T e2, T e3) -> T { return  e1 * (1 - e3) + e2 * e3; })
+TERNARY_OPERATION(Mix, Number, [&]<typename T>(T e1, T e2, T e3) -> ConstantResult {
+    // https://www.w3.org/TR/WGSL/#mix-builtin
+    // Every step of e1 * (1 - e3) + e2 * e3 has to be representable in T, so the steps are taken
+    // one at a time and rounded back to T: written as a single expression, half arithmetic
+    // promotes to float and an intermediate that overflows f16 would go unnoticed.
+    auto oneMinusE3 = static_cast<T>(1 - e3);
+    auto scaledE1 = static_cast<T>(e1 * oneMinusE3);
+    auto scaledE2 = static_cast<T>(e2 * e3);
+    auto result = static_cast<T>(scaledE1 + scaledE2);
+    if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, half>) {
+        auto isFinite = [](T value) {
+            return std::isfinite(static_cast<double>(value));
+        };
+        if (!isFinite(oneMinusE3) || !isFinite(scaledE1) || !isFinite(scaledE2) || !isFinite(result))
+            return makeUnexpected("mix overflow"_s);
+    }
+    return { { result } };
+})
 
 CONSTANT_FUNCTION(Modf)
 {
@@ -1372,9 +1471,9 @@ CONSTANT_FUNCTION(Normalize)
 
 BINARY_OPERATION(Pow, Float, [&]<typename T>(T base, T exp) -> ConstantResult {
     if (base < 0)
-        return makeUnexpected(makeString("pow called with negative base ("_s, String::number(base), ")"_s));
+        return makeUnexpected(makeString("pow called with negative base ("_s, numberToString(base), ")"_s).releaseImpl());
     if (!base && exp <= 0)
-        return makeUnexpected(makeString("pow called with base 0 and non-positive exponent ("_s, String::number(exp), ")"_s));
+        return makeUnexpected(makeString("pow called with base 0 and non-positive exponent ("_s, numberToString(exp), ")"_s).releaseImpl());
     auto result = std::pow(base, exp);
     if (!std::isfinite(result))
         return makeUnexpected("pow overflow"_s);
@@ -1385,7 +1484,7 @@ UNARY_OPERATION(QuantizeToF16, F32, [&](float arg) -> ConstantResult {
     UNUSED_PARAM(resultType);
     auto converted = convertFloat<half>(arg);
     if (!converted)
-        return makeUnexpected(makeString("value "_s, String::number(arg), " cannot be represented as 'f16'"_s));
+        return makeUnexpected(makeString("value "_s, String::number(arg), " cannot be represented as 'f16'"_s).releaseImpl());
     return { { static_cast<float>(*converted) } };
 });
 
@@ -1483,7 +1582,7 @@ UNARY_OPERATION(Sign, Number, [&]<typename T>(T e) -> T {
 
 TERNARY_OPERATION(Smoothstep, Float, [&]<typename T>(T low, T high, T x) -> ConstantResult {
     if (low == high)
-        return makeUnexpected(makeString("smoothstep called with low ("_s, String::number(low), ") equal high ("_s, String::number(high), ")"_s));
+        return makeUnexpected(makeString("smoothstep called with low ("_s, numberToString(low), ") equal high ("_s, numberToString(high), ")"_s).releaseImpl());
     auto e = (x - low) / (high - low);
     auto t = std::min(std::max(e, static_cast<decltype(e)>(0)), static_cast<decltype(e)>(1));
     return { { t * t * (3.0 - 2.0 * t) } };
@@ -1615,7 +1714,7 @@ CONSTANT_FUNCTION(Pack2x16float)
         auto e = std::get<float>(vector.elements[i]);
         auto converted = convertFloat<half>(e);
         if (!converted)
-            return makeUnexpected(makeString("value "_s, e, " cannot be represented as 'f16'"_s));
+            return makeUnexpected(makeString("value "_s, e, " cannot be represented as 'f16'"_s).releaseImpl());
         packed[i] = *converted;
     }
     return { { std::bit_cast<uint32_t>(packed) } };
@@ -1709,7 +1808,7 @@ CONSTANT_FUNCTION(Unpack2x16float)
 
 CONSTANT_FUNCTION(Bitcast)
 {
-    const auto& split = [&](ConstantVector& result, const ConstantValue& argument, unsigned offset) -> std::optional<String> {
+    const auto& split = [&](ConstantVector& result, const ConstantValue& argument, unsigned offset) -> std::optional<RefPtr<StringImpl>> {
         uint32_t value;
         if (auto* i32 = std::get_if<int32_t>(&argument))
             value = std::bit_cast<uint32_t>(*i32);
@@ -1720,12 +1819,12 @@ CONSTANT_FUNCTION(Bitcast)
         else if (auto* abstractInt = std::get_if<int64_t>(&argument)) {
             auto i32 = convertInteger<int32_t>(*abstractInt);
             if (!i32)
-                return { makeString("value "_s, String::number(*abstractInt), " cannot be represented as 'i32'"_s) };
+                return { makeString("value "_s, String::number(*abstractInt), " cannot be represented as 'i32'"_s).releaseImpl() };
             value = std::bit_cast<uint32_t>(*i32);
         } else if (auto* abstractFloat = std::get_if<double>(&argument)) {
             auto f32 = convertFloat<float>(*abstractFloat);
             if (!f32)
-                return { makeString("value "_s, String::number(*abstractFloat), " cannot be represented as 'f32'"_s) };
+                return { makeString("value "_s, String::number(*abstractFloat), " cannot be represented as 'f32'"_s).releaseImpl() };
             value = std::bit_cast<uint32_t>(*f32);
         } else {
             RELEASE_ASSERT_NOT_REACHED();
@@ -1785,20 +1884,20 @@ CONSTANT_FUNCTION(Bitcast)
         if (primitive.kind == Types::Primitive::U32) {
             auto result = convertInteger<uint32_t>(*abstractInt);
             if (!result.has_value())
-                return makeUnexpected(makeString("value "_s, *abstractInt, " cannot be represented as 'u32'"_s));
+                return makeUnexpected(makeString("value "_s, *abstractInt, " cannot be represented as 'u32'"_s).releaseImpl());
             return { *result };
         }
 
         auto result = convertInteger<int32_t>(*abstractInt);
         if (!result.has_value())
-            return makeUnexpected(makeString("value "_s, *abstractInt, " cannot be represented as 'i32'"_s));
+            return makeUnexpected(makeString("value "_s, *abstractInt, " cannot be represented as 'i32'"_s).releaseImpl());
         return { convertValue<BitwiseCast>(resultType, *result) };
     }
 
     if (auto* abstractFloat = std::get_if<double>(&argument)) {
         auto result = convertFloat<float>(*abstractFloat);
         if (!result.has_value())
-            return makeUnexpected(makeString("value "_s, *abstractFloat, " cannot be represented as 'f32'"_s));
+            return makeUnexpected(makeString("value "_s, *abstractFloat, " cannot be represented as 'f32'"_s).releaseImpl());
         return { convertValue<BitwiseCast>(resultType, *result) };
     }
 
@@ -1809,7 +1908,7 @@ CONSTANT_FUNCTION(Bitcast)
 
 [[maybe_unused]] static bool containsZero(ConstantValue value, const Type* valueType)
 {
-    auto wrapped = [&]() -> Expected<bool, String> {
+    auto wrapped = [&] -> std::expected<bool, RefPtr<StringImpl>> {
         auto zero = zeroValue(valueType);
         CALL(equal, Equal, nullptr, { value, zero });
         CALL(any, Any, nullptr, { equal });
@@ -1828,7 +1927,7 @@ CONSTANT_FUNCTION(Bitcast)
 #undef CONSTANT_FUNCTION
 
 #define VALIDATION_FUNCTION(name) \
-    [[maybe_unused]] static std::optional<String>(validate ## name)(const FixedVector<std::optional<ConstantValue>>& arguments, const FixedVector<const Type*>& parameterTypes)
+    [[maybe_unused]] static std::optional<RefPtr<StringImpl>>(validate ## name)(const FixedVector<std::optional<ConstantValue>>& arguments, std::span<const Type* const> parameterTypes)
 
 #define CALL_(__tmp, __variable, __fnName, ...) \
     auto __tmp = constant##__fnName(__VA_ARGS__); \
@@ -1846,7 +1945,7 @@ VALIDATION_FUNCTION(Clamp)
         CALL(gt, Gt, nullptr, { *arguments[1], *arguments[2] });
         CALL(any, Any, nullptr, { gt });
         if (any.toBool())
-            return { makeString("clamp called with low ("_s, *arguments[1], ") greater than high ("_s, *arguments[2], ")"_s) };
+            return { makeString("clamp called with low ("_s, *arguments[1], ") greater than high ("_s, *arguments[2], ")"_s).releaseImpl() };
     }
 
     return std::nullopt;
@@ -1879,7 +1978,7 @@ VALIDATION_FUNCTION(Add)
         if (!result)
             return { result.error() };
         if (containsInfinity(*result))
-            return { makeString("addition of ("_s, *arguments[0], ") and ("_s, *arguments[1], ") overflows"_s) };
+            return { makeString("addition of ("_s, *arguments[0], ") and ("_s, *arguments[1], ") overflows"_s).releaseImpl() };
     }
     return std::nullopt;
 }
@@ -1894,7 +1993,7 @@ VALIDATION_FUNCTION(Minus)
         if (!result)
             return { result.error() };
         if (containsInfinity(*result))
-            return { makeString("subtraction of ("_s, *arguments[0], ") and ("_s, *arguments[1], ") overflows"_s) };
+            return { makeString("subtraction of ("_s, *arguments[0], ") and ("_s, *arguments[1], ") overflows"_s).releaseImpl() };
     }
     return std::nullopt;
 }
@@ -1909,7 +2008,7 @@ VALIDATION_FUNCTION(Multiply)
         if (!result)
             return { result.error() };
         if (containsInfinity(*result))
-            return { makeString("multiplication of ("_s, *arguments[0], ") and ("_s, *arguments[1], ") overflows"_s) };
+            return { makeString("multiplication of ("_s, *arguments[0], ") and ("_s, *arguments[1], ") overflows"_s).releaseImpl() };
     }
     return std::nullopt;
 }
@@ -1921,7 +2020,7 @@ VALIDATION_FUNCTION(Smoothstep)
         CALL(equal, Equal, nullptr, { *arguments[0], *arguments[1] });
         CALL(any, Any, nullptr, { equal });
         if (any.toBool())
-            return { makeString("smoothstep called with low ("_s, *arguments[0], ") equal high ("_s, *arguments[1], ")"_s) };
+            return { makeString("smoothstep called with low ("_s, *arguments[0], ") equal high ("_s, *arguments[1], ")"_s).releaseImpl() };
     }
 
     return std::nullopt;
@@ -2001,12 +2100,12 @@ VALIDATION_FUNCTION(Ldexp)
     if (auto* vec = std::get_if<ConstantVector>(&e2)) {
         for (auto& element : vec->elements) {
             if (checkScalar(element))
-                return { makeString("e2 must be less than or equal to "_s, maxExponent) };
+                return { makeString("e2 must be less than or equal to "_s, maxExponent).releaseImpl() };
         }
         return std::nullopt;
     }
     if (checkScalar(e2))
-        return { makeString("e2 must be less than or equal to "_s, maxExponent) };
+        return { makeString("e2 must be less than or equal to "_s, maxExponent).releaseImpl() };
     return std::nullopt;
 }
 
@@ -2057,6 +2156,47 @@ VALIDATION_FUNCTION(BitwiseShiftRight)
     return std::nullopt;
 }
 
+// Only checked when both the offset and the count are known: as const-expressions that is a
+// shader-creation error handled by constantExtractBits/constantInsertBits, and as
+// override-expressions the same call is validated again with the override values substituted in at
+// pipeline creation.
+static std::optional<RefPtr<StringImpl>> validateBitOffsetAndCount(const std::optional<ConstantValue>& offset, const std::optional<ConstantValue>& count)
+{
+    if (!offset || !count)
+        return std::nullopt;
+    return validateBitOffsetAndCount(static_cast<uint64_t>(offset->integerValue()), static_cast<uint64_t>(count->integerValue()));
+}
+
+VALIDATION_FUNCTION(ExtractBits)
+{
+    UNUSED_PARAM(parameterTypes);
+    return validateBitOffsetAndCount(arguments[1], arguments[2]);
+}
+
+VALIDATION_FUNCTION(InsertBits)
+{
+    UNUSED_PARAM(parameterTypes);
+    return validateBitOffsetAndCount(arguments[2], arguments[3]);
+}
+
+// https://www.w3.org/TR/WGSL/#workgroupUniformLoad-builtin
+// The pointee has to be a concrete plain type with a fixed footprint and no atomics in it, which is
+// exactly what constructible means. A pointer straight at an atomic is the other overload of this
+// builtin, and is allowed.
+VALIDATION_FUNCTION(WorkgroupUniformLoad)
+{
+    UNUSED_PARAM(arguments);
+    auto* pointer = std::get_if<Types::Pointer>(parameterTypes[0]);
+    if (!pointer)
+        return std::nullopt;
+
+    auto* element = pointer->element;
+    if (std::holds_alternative<Types::Atomic>(*element) || element->isConstructible())
+        return std::nullopt;
+
+    return { makeString("the type of the argument to 'workgroupUniformLoad' must be constructible, but '"_s, *element, "' is not"_s).releaseImpl() };
+}
+
 // https://www.w3.org/TR/WGSL/#subgroupShuffle-builtin
 // For subgroupShuffle{,Up,Down,Xor}, if the id/delta/mask argument is a const-expression
 // outside the range [0, 128) it is a shader-creation error. Non-const arguments are not
@@ -2067,7 +2207,7 @@ VALIDATION_FUNCTION(SubgroupShuffle)
     if (arguments.size() == 2 && arguments[1]) {
         auto id = arguments[1]->integerValue();
         if (id < 0 || id >= 128)
-            return { makeString("the id argument of a subgroup shuffle must be in the range [0, 128), but was "_s, String::number(id)) };
+            return { makeString("the id argument of a subgroup shuffle must be in the range [0, 128), but was "_s, String::number(id)).releaseImpl() };
     }
     return std::nullopt;
 }
@@ -2081,7 +2221,7 @@ VALIDATION_FUNCTION(SubgroupBroadcast)
         return { "the id argument of subgroupBroadcast must be a const-expression"_s };
     auto id = arguments[1]->integerValue();
     if (id < 0 || id >= 128)
-        return { makeString("the id argument of subgroupBroadcast must be in the range [0, 128), but was "_s, String::number(id)) };
+        return { makeString("the id argument of subgroupBroadcast must be in the range [0, 128), but was "_s, String::number(id)).releaseImpl() };
     return std::nullopt;
 }
 
@@ -2094,7 +2234,7 @@ VALIDATION_FUNCTION(QuadBroadcast)
         return { "the id argument of quadBroadcast must be a const-expression"_s };
     auto id = arguments[1]->integerValue();
     if (id < 0 || id >= 4)
-        return { makeString("the id argument of quadBroadcast must be in the range [0, 4), but was "_s, String::number(id)) };
+        return { makeString("the id argument of quadBroadcast must be in the range [0, 4), but was "_s, String::number(id)).releaseImpl() };
     return std::nullopt;
 }
 

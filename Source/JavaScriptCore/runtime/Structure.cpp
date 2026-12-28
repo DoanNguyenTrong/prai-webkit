@@ -45,7 +45,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 namespace JSC {
 
 template<typename DetailsFunc>
-void Structure::checkOffsetConsistency(PropertyTable* propertyTable, const DetailsFunc& detailsFunc) const
+void Structure::checkOffsetConsistency(PropertyTable* propertyTable, NOESCAPE const DetailsFunc& detailsFunc) const
 {
     // We cannot reliably assert things about the property table in the concurrent
     // compilation thread. It is possible for the table to be stolen and then have
@@ -79,7 +79,7 @@ void Structure::checkOffsetConsistency(PropertyTable* propertyTable, const Detai
 }
 
 #if DUMP_STRUCTURE_ID_STATISTICS
-static UncheckedKeyHashSet<Structure*>& liveStructureSet = *(new UncheckedKeyHashSet<Structure*>);
+static HashSet<Structure*>& liveStructureSet = *(new HashSet<Structure*>);
 #endif
 
 inline void StructureTransitionTable::setSingleTransition(VM& vm, JSCell* owner, Structure* structure)
@@ -341,6 +341,9 @@ Structure::Structure(VM& vm, StructureVariant variant, Structure* previous)
     setDictionaryKind(previous->dictionaryKind());
     setIsPinnedPropertyTable(false);
     setHasBeenFlattenedBefore(previous->hasBeenFlattenedBefore());
+    setGrewPastTransitionLimitThroughPutById(previous->grewPastTransitionLimitThroughPutById());
+    m_keyedAddsPastTransitionLimit = previous->m_keyedAddsPastTransitionLimit;
+    setPrototypeReflattenCount(previous->prototypeReflattenCount());
     setHasAnyKindOfGetterSetterProperties(previous->hasAnyKindOfGetterSetterProperties());
     setHasReadOnlyOrGetterSetterPropertiesExcludingProto(previous->hasReadOnlyOrGetterSetterPropertiesExcludingProto());
     setHasNonEnumerableProperties(previous->hasNonEnumerableProperties());
@@ -412,7 +415,7 @@ Structure* Structure::create(PolyProtoTag, VM& vm, JSGlobalObject* globalObject,
 
     unsigned oldOutOfLineCapacity = result->outOfLineCapacity();
     result->addPropertyWithoutTransition(
-        vm, vm.propertyNames->builtinNames().polyProtoName(), static_cast<unsigned>(PropertyAttribute::DontEnum),
+        vm, Identifiers::polyProtoPrivateName(), static_cast<unsigned>(PropertyAttribute::DontEnum),
         [&] (const GCSafeConcurrentJSLocker&, PropertyOffset offset, PropertyOffset newMaxOffset) {
             RELEASE_ASSERT(Structure::outOfLineCapacity(newMaxOffset) == oldOutOfLineCapacity);
             RELEASE_ASSERT(offset == knownPolyProtoOffset);
@@ -430,25 +433,28 @@ bool Structure::isValidPrototype(JSValue prototype)
     return prototype.isNull() || (prototype.isObject() && prototype.getObject()->mayBePrototype());
 }
 
-bool Structure::findStructuresAndMapForMaterialization(Vector<Structure*, 8>& structures, Structure*& structure, PropertyTable*& table)
+bool Structure::findStructuresAndMapForMaterialization(Vector<TransitionSnapshot, 8>& transitions, Structure*& structure, PropertyTable*& table)
 {
-    ASSERT(structures.isEmpty());
+    ASSERT(transitions.isEmpty());
     table = nullptr;
 
-    for (structure = this; structure; structure = structure->previousID()) {
+    for (structure = this; structure;) {
         structure->m_lock.lock();
-        
+
         table = structure->propertyTableOrNull();
         if (table) {
             // Leave the structure locked, so that the caller can do things to it atomically
             // before it loses its property table.
             return true;
         }
-        
-        structures.append(structure);
+
+        if (UniquedStringImpl* propertyName = structure->m_transitionPropertyName.get())
+            transitions.append({ structure, propertyName, structure->transitionOffset(), structure->transitionPropertyAttributes(), structure->transitionKind() });
+        Structure* previous = structure->previousID();
         structure->m_lock.unlock();
+        structure = previous;
     }
-    
+
     ASSERT(!structure);
     ASSERT(!table);
     return false;
@@ -459,22 +465,22 @@ PropertyTable* Structure::materializePropertyTable(VM& vm, bool setPropertyTable
     ASSERT(!isCompilationThread());
     ASSERT(structure()->classInfoForCells() == info());
     ASSERT(!protectPropertyTableWhileTransitioning());
-    
+
     DeferGC deferGC(vm);
-    
-    Vector<Structure*, 8> structures;
+
+    Vector<TransitionSnapshot, 8> transitions;
     Structure* structure;
     PropertyTable* table;
-    
-    bool didFindStructure = findStructuresAndMapForMaterialization(structures, structure, table);
-    
+
+    bool didFindStructure = findStructuresAndMapForMaterialization(transitions, structure, table);
+
     unsigned capacity = numberOfSlotsForMaxOffset(maxOffset(), m_inlineCapacity);
     if (didFindStructure) {
         table = table->copy(vm, capacity);
         structure->m_lock.unlock();
     } else
         table = PropertyTable::create(vm, capacity);
-    
+
     // Must hold the lock on this structure, since we will be modifying this structure's
     // property map. We don't want getConcurrently() to see the property map in a half-baked
     // state.
@@ -482,15 +488,13 @@ PropertyTable* Structure::materializePropertyTable(VM& vm, bool setPropertyTable
     if (setPropertyTable)
         this->setPropertyTable(vm, table);
 
-    for (size_t i = structures.size(); i--;) {
-        structure = structures[i];
-        if (!structure->m_transitionPropertyName)
-            continue;
-        switch (structure->transitionKind()) {
+    for (size_t i = transitions.size(); i--;) {
+        auto& transition = transitions[i];
+        switch (transition.kind) {
         case TransitionKind::PropertyAddition: {
-            PropertyTableEntry entry(structure->m_transitionPropertyName.get(), structure->transitionOffset(), structure->transitionPropertyAttributes());
-            auto nextOffset = table->nextOffset(structure->inlineCapacity());
-            ASSERT_UNUSED(nextOffset, nextOffset == structure->transitionOffset());
+            PropertyTableEntry entry(transition.propertyName, transition.offset, transition.attributes);
+            auto nextOffset = table->nextOffset(transition.structure->inlineCapacity());
+            ASSERT_UNUSED(nextOffset, nextOffset == transition.offset);
             auto [offset, attribute, result] = table->add(vm, entry);
             ASSERT_UNUSED(result, result);
             ASSERT_UNUSED(offset, offset == nextOffset);
@@ -498,15 +502,15 @@ PropertyTable* Structure::materializePropertyTable(VM& vm, bool setPropertyTable
             break;
         }
         case TransitionKind::PropertyDeletion: {
-            auto [offset, attributes] = table->take(vm, structure->m_transitionPropertyName.get());
+            auto [offset, attributes] = table->take(vm, transition.propertyName);
             ASSERT_UNUSED(offset, offset != invalidOffset);
             UNUSED_VARIABLE(attributes);
-            table->addDeletedOffset(structure->transitionOffset());
+            table->addDeletedOffset(transition.offset);
             break;
         }
         case TransitionKind::PropertyAttributeChange: {
-            PropertyOffset offset = table->updateAttributeIfExists(structure->m_transitionPropertyName.get(), structure->transitionPropertyAttributes());
-            ASSERT_UNUSED(offset, offset == structure->transitionOffset());
+            PropertyOffset offset = table->updateAttributeIfExists(transition.propertyName, transition.attributes);
+            ASSERT_UNUSED(offset, offset == transition.offset);
             break;
         }
         case TransitionKind::SetBrand: {
@@ -517,7 +521,7 @@ PropertyTable* Structure::materializePropertyTable(VM& vm, bool setPropertyTable
             break;
         }
     }
-    
+
     checkOffsetConsistency(
         table,
         [&] () {
@@ -525,11 +529,11 @@ PropertyTable* Structure::materializePropertyTable(VM& vm, bool setPropertyTable
             dataLog("Found structure = ", RawPointer(structure), "\n");
             dataLog("structures = ");
             CommaPrinter comma;
-            for (Structure* structure : structures)
-                dataLog(comma, RawPointer(structure));
+            for (auto& transition : transitions)
+                dataLog(comma, RawPointer(transition.structure));
             dataLog("\n");
         });
-    
+
     return table;
 }
 
@@ -583,6 +587,12 @@ Structure* Structure::addNewPropertyTransition(VM& vm, Structure* structure, Pro
     }
     
     Structure* transition = Structure::create(vm, structure, deferred);
+    if (structure->transitionCountEstimate() >= s_maxTransitionLength) {
+        if (context == PutPropertySlot::PutById)
+            transition->setGrewPastTransitionLimitThroughPutById(true);
+        else if (structure->grewPastTransitionLimitThroughPutById())
+            ++transition->m_keyedAddsPastTransitionLimit;
+    }
 
     transition->m_cachedPrototypeChain.setMayBeNull(vm, transition, structure->m_cachedPrototypeChain.get());
     
@@ -635,7 +645,7 @@ Structure* Structure::removePropertyTransition(VM& vm, Structure* structure, Pro
         vm, structure, propertyName, offset, deferred);
 }
 
-Structure* Structure::removePropertyTransitionFromExistingStructureImpl(Structure* structure, PropertyName propertyName, unsigned attributes, PropertyOffset& offset)
+Structure* Structure::removePropertyTransitionFromExistingStructureImpl(Structure* structure, PropertyName propertyName, PropertyOffset& offset)
 {
     ASSERT(!structure->isUncacheableDictionary());
     ASSERT(structure->isObject());
@@ -645,7 +655,7 @@ Structure* Structure::removePropertyTransitionFromExistingStructureImpl(Structur
     if (structure->hasBeenDictionary())
         return nullptr;
 
-    if (Structure* existingTransition = structure->m_transitionTable.get(propertyName.uid(), attributes, TransitionKind::PropertyDeletion)) {
+    if (Structure* existingTransition = structure->m_transitionTable.get(propertyName.uid(), 0, TransitionKind::PropertyDeletion)) {
         validateOffset(existingTransition->transitionOffset(), existingTransition->inlineCapacity());
         offset = existingTransition->transitionOffset();
         return existingTransition;
@@ -657,19 +667,13 @@ Structure* Structure::removePropertyTransitionFromExistingStructureImpl(Structur
 Structure* Structure::removePropertyTransitionFromExistingStructure(Structure* structure, PropertyName propertyName, PropertyOffset& offset)
 {
     ASSERT(!isCompilationThread());
-    unsigned attributes = 0;
-    if (structure->getConcurrently(propertyName.uid(), attributes) == invalidOffset)
-        return nullptr;
-    return removePropertyTransitionFromExistingStructureImpl(structure, propertyName, attributes, offset);
+    return removePropertyTransitionFromExistingStructureImpl(structure, propertyName, offset);
 }
 
 Structure* Structure::removePropertyTransitionFromExistingStructureConcurrently(Structure* structure, PropertyName propertyName, PropertyOffset& offset)
 {
-    unsigned attributes = 0;
-    if (structure->getConcurrently(propertyName.uid(), attributes) == invalidOffset)
-        return nullptr;
     ConcurrentJSLocker locker(structure->m_lock);
-    return removePropertyTransitionFromExistingStructureImpl(structure, propertyName, attributes, offset);
+    return removePropertyTransitionFromExistingStructureImpl(structure, propertyName, offset);
 }
 
 Structure* Structure::removeNewPropertyTransition(VM& vm, Structure* structure, PropertyName propertyName, PropertyOffset& offset, DeferredStructureTransitionWatchpointFire* deferred)
@@ -900,6 +904,25 @@ Structure* Structure::freezeTransition(VM& vm, Structure* structure, DeferredStr
     return nonPropertyTransition(vm, structure, TransitionKind::Freeze, deferred);
 }
 
+// A frozen array with no named properties keeps its elements in a copy-on-write butterfly, which reads like
+// an ordinary array and which no write can reach in place (see JSObject::freeze).
+bool Structure::canFreezeToCopyOnWrite() const
+{
+    IndexingType type = indexingModeIncludingHistory();
+    if (!(type & IsArray) || (type & MayHaveIndexedAccessors) || outOfLineCapacity() || isValidOffset(maxOffset()))
+        return false;
+    switch (type & IndexingShapeMask) {
+    case NoIndexingShape:
+    case UndecidedShape:
+    case Int32Shape:
+    case DoubleShape:
+    case ContiguousShape:
+        return true;
+    default:
+        return false;
+    }
+}
+
 Structure* Structure::preventExtensionsTransition(VM& vm, Structure* structure, DeferredStructureTransitionWatchpointFire* deferred)
 {
     return nonPropertyTransition(vm, structure, TransitionKind::PreventExtensions, deferred);
@@ -928,6 +951,8 @@ PropertyTable* Structure::takePropertyTableOrCloneIfPinned(VM& vm)
 Structure* Structure::nonPropertyTransitionSlow(VM& vm, Structure* structure, TransitionKind transitionKind, DeferredStructureTransitionWatchpointFire* deferred)
 {
     IndexingType indexingModeIncludingHistory = newIndexingType(structure->indexingModeIncludingHistory(), transitionKind);
+    if (transitionKind == TransitionKind::Freeze && structure->canFreezeToCopyOnWrite())
+        indexingModeIncludingHistory = copyOnWriteIndexingModeForFrozenArray(indexingModeIncludingHistory);
     
     if (!structure->isDictionary()) {
         if (Structure* existingTransition = structure->m_transitionTable.get(nullptr, 0, transitionKind)) {
@@ -952,9 +977,12 @@ Structure* Structure::nonPropertyTransitionSlow(VM& vm, Structure* structure, Tr
     if (preventsExtensions(transitionKind))
         transition->setDidPreventExtensions(true);
 
-    if (transitionKind == TransitionKind::BecomePrototype)
+    if (transitionKind == TransitionKind::BecomePrototype) {
         transition->setMayBePrototype(true);
-    
+        // Allow one more flattening, since inline caches give up on every access that goes through a dictionary prototype.
+        transition->setHasBeenFlattenedBefore(false);
+    }
+
     if (setsDontDeleteOnAllProperties(transitionKind) || setsReadOnlyOnNonAccessorProperties(transitionKind)) {
         // We pin the property table on transitions that do wholesale editing of the property
         // table, since our logic for walking the property transition chain to rematerialize the
@@ -1088,6 +1116,8 @@ Structure* Structure::flattenDictionaryStructure(VM& vm, JSObject* object)
     }
 
     setDictionaryKind(NoneDictionaryKind);
+    if (hasBeenFlattenedBefore())
+        setPrototypeReflattenCount(std::min<unsigned>(prototypeReflattenCount() + 1, s_prototypeReflattenCountMask));
     setHasBeenFlattenedBefore(true);
 
     ASSERT(this->outOfLineCapacity() == afterOutOfLineCapacity);
@@ -1182,8 +1212,8 @@ void Structure::didReplacePropertySlow(PropertyOffset offset)
 void Structure::startWatchingInternalProperties(VM& vm)
 {
     if (!isUncacheableDictionary()) {
-        startWatchingPropertyForReplacements(vm, vm.propertyNames->toString);
-        startWatchingPropertyForReplacements(vm, vm.propertyNames->valueOf);
+        startWatchingPropertyForReplacements(vm, Identifiers::toStringAtom());
+        startWatchingPropertyForReplacements(vm, Identifiers::valueOfAtom());
     }
     setDidWatchInternalProperties(true);
 }
@@ -1231,22 +1261,19 @@ PropertyTable* Structure::copyPropertyTableForPinning(VM& vm)
 
 PropertyOffset Structure::getConcurrently(UniquedStringImpl* uid, unsigned& attributes)
 {
-    Vector<Structure*, 8> structures;
+    Vector<TransitionSnapshot, 8> transitions;
     Structure* tableStructure;
     PropertyTable* table;
 
-    bool didFindStructure = findStructuresAndMapForMaterialization(structures, tableStructure, table);
+    bool didFindStructure = findStructuresAndMapForMaterialization(transitions, tableStructure, table);
 
-    for (auto* structure : structures) {
-        if (!structure->m_transitionPropertyName)
-            continue;
-
-        switch (structure->transitionKind()) {
+    for (auto& transition : transitions) {
+        switch (transition.kind) {
         case TransitionKind::PropertyAddition:
         case TransitionKind::PropertyAttributeChange:
             break;
         case TransitionKind::PropertyDeletion:
-            if (structure->m_transitionPropertyName.get() == uid) {
+            if (transition.propertyName == uid) {
                 if (didFindStructure) {
                     assertIsHeld(tableStructure->m_lock); // Sadly Clang needs some help here.
                     tableStructure->m_lock.unlock();
@@ -1261,9 +1288,9 @@ PropertyOffset Structure::getConcurrently(UniquedStringImpl* uid, unsigned& attr
             break;
         }
 
-        if (structure->m_transitionPropertyName.get() == uid) {
-            PropertyOffset result = structure->transitionOffset();
-            attributes = structure->transitionPropertyAttributes();
+        if (transition.propertyName == uid) {
+            PropertyOffset result = transition.offset;
+            attributes = transition.attributes;
             if (didFindStructure) {
                 assertIsHeld(tableStructure->m_lock); // Sadly Clang needs some help here.
                 tableStructure->m_lock.unlock();
@@ -1433,7 +1460,7 @@ void Structure::visitChildrenImpl(JSCell* cell, Visitor& visitor)
         // NOTE: This can interleave in pin(), in which case it may see a null property table.
         // That's fine, because then the barrier will fire and we will scan this again.
         visitor.append(thisObject->m_propertyTableUnsafe);
-    } else if (visitor.vm().isAnalyzingHeap())
+    } else if (visitor.isAnalyzingHeap())
         visitor.append(thisObject->m_propertyTableUnsafe);
     else if (thisObject->m_propertyTableUnsafe)
         thisObject->m_propertyTableUnsafe.clear();
@@ -1455,7 +1482,7 @@ void Structure::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     }
 
     // Mark only in non Full collection. In full collection, we handle it as a weak-link.
-    if (!(visitor.heap()->collectionScope() == CollectionScope::Full)) {
+    if (visitor.collectionScope() != CollectionScope::Full) {
         if (auto* transition = thisObject->m_transitionTable.trySingleTransition())
             visitor.appendUnbarriered(transition);
     }
@@ -1588,7 +1615,7 @@ void Structure::dumpInContext(PrintStream& out, DumpContext* context) const
         dump(out);
 }
 
-void Structure::dumpBrief(PrintStream& out, const CString& string) const
+void Structure::dumpBrief(PrintStream& out, const ASCIICString& string) const
 {
     out.print("%", string, ":", classInfoForCells()->className);
     if (indexingType() & IndexingShapeMask)
@@ -1747,9 +1774,9 @@ void DeferredStructureTransitionWatchpointFire::fireAllSlow()
     watchpointsToFire().fireAll(m_vm, detail);
 }
 
-void Structure::finalizeUnconditionally(VM& vm, CollectionScope collectionScope)
+void Structure::reconcileWeakReferencesAtGCEnd(VM& vm, CollectionScope collectionScope)
 {
-    m_transitionTable.finalizeUnconditionally(vm, collectionScope);
+    m_transitionTable.reconcileWeakReferencesAtGCEnd(vm, collectionScope);
 }
 
 void dumpTransitionKind(PrintStream& out, TransitionKind kind)

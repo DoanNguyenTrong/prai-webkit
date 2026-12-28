@@ -37,6 +37,7 @@
 
 namespace WebCore {
 
+class Document;
 template<typename> class ExceptionOr;
 
 enum class DOMAudioSessionType : uint8_t { Auto, Playback, Transient, TransientSolo, Ambient, PlayAndRecord };
@@ -58,19 +59,27 @@ public:
 
     ExceptionOr<void> setType(Type);
     Type type() const;
+    static Type typeForDocument(const Document*);
+
+    // Applies the category override a type implies to this process's audio session. Called when the
+    // type set by another process's document arrives through DocumentSyncData, so that every process
+    // of the page computes its category with the same override.
+    static void applyTypeToAudioSessionCategoryOverride(Type);
     State state() const;
+
+    void topDocumentAudioSessionStateChanged();
 
 private:
     explicit DOMAudioSession(ScriptExecutionContext*);
 
     // EventTarget
     EventTargetInterfaceType eventTargetInterface() const final;
-    ScriptExecutionContext* NODELETE scriptExecutionContext() const final;
+    NODELETE ScriptExecutionContext* scriptExecutionContext() const final;
     void refEventTarget() final { ref(); }
     void derefEventTarget() final { deref(); }
 
     // ActiveDOMObject
-    void NODELETE stop() final;
+    NODELETE void stop() final;
     bool virtualHasPendingActivity() const final;
 
     // InterruptionObserver
@@ -79,6 +88,7 @@ private:
     void audioSessionActiveStateChanged() final;
 
     void scheduleStateChangeEvent();
+    State currentState() const;
 
     bool m_hasScheduleStateChangeEvent { false };
     mutable std::optional<State> m_state;

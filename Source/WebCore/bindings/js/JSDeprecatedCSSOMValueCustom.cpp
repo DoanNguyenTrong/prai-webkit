@@ -51,12 +51,13 @@ bool JSDeprecatedCSSOMValueOwner::isReachableFromOpaqueRoots(JSC::Handle<JSC::Un
     return containsWebCoreOpaqueRoot(visitor, jsCSSValue->wrapped().owner());
 }
 
-JSValue toJSNewlyCreated(JSGlobalObject*, JSDOMGlobalObject* globalObject, Ref<DeprecatedCSSOMValue>&& value)
+JSValue toJSNewlyCreated(JSGlobalObject*, JSDOMGlobalObject* globalObject, Ref<DeprecatedCSSOMValue>&& valueMoveIn)
 {
+    Ref value = WTF::move(valueMoveIn);
     if (value->isValueList())
         return createWrapper<DeprecatedCSSOMValueList>(globalObject, WTF::move(value));
     // Expose CSS-wide keywords as plain CSSValues to keep the existing behavior.
-    if (auto* primitiveValue = dynamicDowncast<DeprecatedCSSOMPrimitiveValue>(value.get()); primitiveValue && !primitiveValue->isCSSWideKeyword())
+    if (RefPtr primitiveValue = dynamicDowncast<DeprecatedCSSOMPrimitiveValue>(value); primitiveValue && !primitiveValue->isCSSWideKeyword())
         return createWrapper<DeprecatedCSSOMPrimitiveValue>(globalObject, WTF::move(value));
     return createWrapper<DeprecatedCSSOMValue>(globalObject, WTF::move(value));
 }

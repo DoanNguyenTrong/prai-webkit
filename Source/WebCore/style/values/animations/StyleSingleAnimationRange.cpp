@@ -31,16 +31,24 @@
 #include "StyleBuilderChecking.h"
 #include "StylePrimitiveNumericTypes+CSSValueConversion.h"
 #include "StylePrimitiveNumericTypes+DeprecatedCSSValueConversion.h"
+#include "StylePrimitiveNumericTypes+Evaluation.h"
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 static RefPtr<CSSNumericValue> toCSSNumericValue(const SingleAnimationRangeEdgeOffset& offset, ZoomFactor zoom)
 {
-    // FIXME: This will fail for calc().
-    return offset.isPercentOrCalculated()
-        ? CSSNumericFactory::percent(offset.tryPercentage()->value)
-        : CSSNumericFactory::px(offset.tryFixed()->resolveZoom(zoom));
+    return WTF::switchOn(offset,
+        [&](const SingleAnimationRangeEdgeOffset::Fixed& fixed) -> RefPtr<CSSNumericValue> {
+            return CSSNumericFactory::px(Style::evaluate<double>(fixed, zoom));
+        },
+        [](const SingleAnimationRangeEdgeOffset::Percentage& percentage) -> RefPtr<CSSNumericValue> {
+            return CSSNumericFactory::percent(percentage.value);
+        },
+        [&](const SingleAnimationRangeEdgeOffset::Calc&) -> RefPtr<CSSNumericValue> {
+            // FIXME: This should try to construct a CSSMathValue.
+            return nullptr;
+        }
+    );
 }
 
 TimelineRangeValue SingleAnimationRangeStart::toTimelineRangeValue(ZoomFactor zoom) const
@@ -91,21 +99,21 @@ template<typename Edge> static Edge convertSingleAnimationRangeEdge(BuilderState
 {
     if (RefPtr keywordValue = dynamicDowncast<CSSKeywordValue>(value)) {
         switch (keywordValue->valueID()) {
-        case CSSValueNormal:
+        case CSSValueID::Normal:
             return CSS::Keyword::Normal { };
-        case CSSValueCover:
+        case CSSValueID::Cover:
             return CSS::Keyword::Cover { };
-        case CSSValueContain:
+        case CSSValueID::Contain:
             return CSS::Keyword::Contain { };
-        case CSSValueEntry:
+        case CSSValueID::Entry:
             return CSS::Keyword::Entry { };
-        case CSSValueExit:
+        case CSSValueID::Exit:
             return CSS::Keyword::Exit { };
-        case CSSValueEntryCrossing:
+        case CSSValueID::EntryCrossing:
             return CSS::Keyword::EntryCrossing { };
-        case CSSValueExitCrossing:
+        case CSSValueID::ExitCrossing:
             return CSS::Keyword::ExitCrossing { };
-        case CSSValueScroll:
+        case CSSValueID::Scroll:
             return CSS::Keyword::Scroll { };
         default:
             break;
@@ -125,19 +133,19 @@ template<typename Edge> static Edge convertSingleAnimationRangeEdge(BuilderState
     auto offset = toStyleFromCSSValue<typename Edge::Offset>(state, pair->second.get());
 
     switch (pair->first->valueID()) {
-    case CSSValueCover:
+    case CSSValueID::Cover:
         return { CSS::Keyword::Cover { }, WTF::move(offset) };
-    case CSSValueContain:
+    case CSSValueID::Contain:
         return { CSS::Keyword::Contain { }, WTF::move(offset) };
-    case CSSValueEntry:
+    case CSSValueID::Entry:
         return { CSS::Keyword::Entry { }, WTF::move(offset) };
-    case CSSValueExit:
+    case CSSValueID::Exit:
         return { CSS::Keyword::Exit { }, WTF::move(offset) };
-    case CSSValueEntryCrossing:
+    case CSSValueID::EntryCrossing:
         return { CSS::Keyword::EntryCrossing { }, WTF::move(offset) };
-    case CSSValueExitCrossing:
+    case CSSValueID::ExitCrossing:
         return { CSS::Keyword::ExitCrossing { }, WTF::move(offset) };
-    case CSSValueScroll:
+    case CSSValueID::Scroll:
         return { CSS::Keyword::Scroll { }, WTF::move(offset) };
     default:
         break;
@@ -151,21 +159,21 @@ template<typename Edge> static Edge convertSingleAnimationRangeEdge(const CSSToL
 {
     if (RefPtr keywordValue = dynamicDowncast<CSSKeywordValue>(value)) {
         switch (keywordValue->valueID()) {
-        case CSSValueNormal:
+        case CSSValueID::Normal:
             return CSS::Keyword::Normal { };
-        case CSSValueCover:
+        case CSSValueID::Cover:
             return CSS::Keyword::Cover { };
-        case CSSValueContain:
+        case CSSValueID::Contain:
             return CSS::Keyword::Contain { };
-        case CSSValueEntry:
+        case CSSValueID::Entry:
             return CSS::Keyword::Entry { };
-        case CSSValueExit:
+        case CSSValueID::Exit:
             return CSS::Keyword::Exit { };
-        case CSSValueEntryCrossing:
+        case CSSValueID::EntryCrossing:
             return CSS::Keyword::EntryCrossing { };
-        case CSSValueExitCrossing:
+        case CSSValueID::ExitCrossing:
             return CSS::Keyword::ExitCrossing { };
-        case CSSValueScroll:
+        case CSSValueID::Scroll:
             return CSS::Keyword::Scroll { };
         default:
             break;
@@ -192,19 +200,19 @@ template<typename Edge> static Edge convertSingleAnimationRangeEdge(const CSSToL
         return CSS::Keyword::Normal { };
 
     switch (keywordValue->valueID()) {
-    case CSSValueCover:
+    case CSSValueID::Cover:
         return { CSS::Keyword::Cover { }, WTF::move(offset) };
-    case CSSValueContain:
+    case CSSValueID::Contain:
         return { CSS::Keyword::Contain { }, WTF::move(offset) };
-    case CSSValueEntry:
+    case CSSValueID::Entry:
         return { CSS::Keyword::Entry { }, WTF::move(offset) };
-    case CSSValueExit:
+    case CSSValueID::Exit:
         return { CSS::Keyword::Exit { }, WTF::move(offset) };
-    case CSSValueEntryCrossing:
+    case CSSValueID::EntryCrossing:
         return { CSS::Keyword::EntryCrossing { }, WTF::move(offset) };
-    case CSSValueExitCrossing:
+    case CSSValueID::ExitCrossing:
         return { CSS::Keyword::ExitCrossing { }, WTF::move(offset) };
-    case CSSValueScroll:
+    case CSSValueID::Scroll:
         return { CSS::Keyword::Scroll { }, WTF::move(offset) };
     default:
         break;
@@ -239,19 +247,19 @@ template<typename Edge> static std::optional<Edge> deprecatedConvertSingleAnimat
 {
     if (RefPtr keywordValue = dynamicDowncast<CSSKeywordValue>(value)) {
         switch (keywordValue->valueID()) {
-        case CSSValueCover:
+        case CSSValueID::Cover:
             return { CSS::Keyword::Cover { } };
-        case CSSValueContain:
+        case CSSValueID::Contain:
             return { CSS::Keyword::Contain { } };
-        case CSSValueEntry:
+        case CSSValueID::Entry:
             return { CSS::Keyword::Entry { } };
-        case CSSValueExit:
+        case CSSValueID::Exit:
             return { CSS::Keyword::Exit { } };
-        case CSSValueEntryCrossing:
+        case CSSValueID::EntryCrossing:
             return { CSS::Keyword::EntryCrossing { } };
-        case CSSValueExitCrossing:
+        case CSSValueID::ExitCrossing:
             return { CSS::Keyword::ExitCrossing { } };
-        case CSSValueScroll:
+        case CSSValueID::Scroll:
             return { CSS::Keyword::Scroll { } };
         default:
             break;
@@ -285,19 +293,19 @@ template<typename Edge> static std::optional<Edge> deprecatedConvertSingleAnimat
         return { };
 
     switch (keywordValue->valueID()) {
-    case CSSValueCover:
+    case CSSValueID::Cover:
         return { { CSS::Keyword::Cover { }, WTF::move(offset) } };
-    case CSSValueContain:
+    case CSSValueID::Contain:
         return { { CSS::Keyword::Contain { }, WTF::move(offset) } };
-    case CSSValueEntry:
+    case CSSValueID::Entry:
         return { { CSS::Keyword::Entry { }, WTF::move(offset) } };
-    case CSSValueExit:
+    case CSSValueID::Exit:
         return { { CSS::Keyword::Exit { }, WTF::move(offset) } };
-    case CSSValueEntryCrossing:
+    case CSSValueID::EntryCrossing:
         return { { CSS::Keyword::EntryCrossing { }, WTF::move(offset) } };
-    case CSSValueExitCrossing:
+    case CSSValueID::ExitCrossing:
         return { { CSS::Keyword::ExitCrossing { }, WTF::move(offset) } };
-    case CSSValueScroll:
+    case CSSValueID::Scroll:
         return { { CSS::Keyword::Scroll { }, WTF::move(offset) } };
     default:
         break;
@@ -316,5 +324,4 @@ auto DeprecatedCSSValueConversion<SingleAnimationRangeEnd>::operator()(const CSS
     return deprecatedConvertSingleAnimationRangeEdge<SingleAnimationRangeEnd>(value);
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

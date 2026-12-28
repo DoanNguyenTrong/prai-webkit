@@ -46,22 +46,22 @@ public:
     static constexpr size_t maxCallStackSizeToCapture = 200;
     
     static Ref<ScriptCallStack> create();
-    static Ref<ScriptCallStack> create(Vector<ScriptCallFrame>&&, bool truncated = false, AsyncStackTrace* parentStackTrace = nullptr);
+    JS_EXPORT_PRIVATE static Ref<ScriptCallStack> create(Vector<ScriptCallFrame>&&, bool truncated = false, AsyncStackTrace* parentStackTrace = nullptr);
 
     JS_EXPORT_PRIVATE ~ScriptCallStack();
 
-    JS_EXPORT_PRIVATE const ScriptCallFrame& NODELETE at(size_t) const;
-    JS_EXPORT_PRIVATE size_t NODELETE size() const;
+    NODELETE JS_EXPORT_PRIVATE const ScriptCallFrame& at(size_t) const;
+    NODELETE JS_EXPORT_PRIVATE size_t size() const;
     bool truncated() const { return m_truncated; }
 
-    const RefPtr<AsyncStackTrace>& parentStackTrace() const { return m_parentStackTrace; }
+    const RefPtr<AsyncStackTrace>& parentStackTrace() const LIFETIME_BOUND { return m_parentStackTrace; }
     void removeParentStackTrace();
 
     JS_EXPORT_PRIVATE const ScriptCallFrame* firstNonNativeCallFrame() const;
 
     void append(const ScriptCallFrame&);
 
-    JS_EXPORT_PRIVATE bool NODELETE isEqual(ScriptCallStack*) const;
+    NODELETE JS_EXPORT_PRIVATE bool isEqual(ScriptCallStack*) const;
 
     Ref<JSON::ArrayOf<Protocol::Console::CallFrame>> buildInspectorArray() const;
     JS_EXPORT_PRIVATE Ref<Protocol::Console::StackTrace> buildInspectorObject() const;

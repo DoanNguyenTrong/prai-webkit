@@ -33,7 +33,7 @@
 #include "DFGPhase.h"
 #include "JSCJSValueInlines.h"
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 class CFGSimplificationPhase : public Phase {
 public:
@@ -42,7 +42,7 @@ public:
     {
     }
 
-    bool NODELETE canMergeBlocks(BasicBlock* block, BasicBlock* targetBlock)
+    NODELETE bool canMergeBlocks(BasicBlock* block, BasicBlock* targetBlock)
     {
         return targetBlock->predecessors.size() == 1 && targetBlock != block;
     }
@@ -160,8 +160,10 @@ public:
                     
                     // Switch on constant -> jettison all other targets and merge.
                     Node* terminal = block->terminal();
-                    if (terminal->child1()->hasConstant()) {
-                        FrozenValue* value = terminal->child1()->constant();
+                    if (terminal->child1()->hasConstant() || terminal->child1()->hasLazyJSValue()) {
+                        LazyJSValue value = terminal->child1()->hasConstant()
+                            ? LazyJSValue(terminal->child1()->constant())
+                            : terminal->child1()->lazyJSValue();
                         TriState found = TriState::False;
                         BasicBlock* targetBlock = nullptr;
                         for (unsigned i = data->cases.size(); found == TriState::False && i--;) {
@@ -303,7 +305,7 @@ private:
         jettisonedBlock->removePredecessor(block);
     }
 
-    Vector<BasicBlock*, 1> NODELETE noBlocks()
+    NODELETE Vector<BasicBlock*, 1> noBlocks()
     {
         return Vector<BasicBlock*, 1>();
     }
@@ -382,7 +384,7 @@ bool performCFGSimplification(Graph& graph)
     return runPhase<CFGSimplificationPhase>(graph);
 }
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 #endif // ENABLE(DFG_JIT)
 

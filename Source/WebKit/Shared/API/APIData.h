@@ -26,6 +26,8 @@
 #pragma once
 
 #include "APIObject.h"
+#include "WebKitSharedExportMacros.h"
+#include <wtf/Borrow.h>
 #include <wtf/Function.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/Vector.h>
@@ -68,7 +70,7 @@ public:
     
     static Ref<Data> create(const Vector<unsigned char>& buffer)
     {
-        return create(buffer.span());
+        return create(borrow(buffer)->span());
     }
 
     static Ref<Data> create(Vector<unsigned char>&& vector)
@@ -79,7 +81,7 @@ public:
     }
 
 #if PLATFORM(COCOA)
-    static Ref<Data> createWithoutCopying(NSData *);
+    WEBKIT_SHARED_EXPORT static Ref<Data> createWithoutCopying(NSData *);
 #endif
 
 #if USE(GLIB)

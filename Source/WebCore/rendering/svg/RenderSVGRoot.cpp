@@ -25,17 +25,25 @@
 #include "config.h"
 #include "RenderSVGRoot.h"
 
-#include "BorderShape.h"
+#include "BorderShapePainter.h"
+#include "BoxDecorationPainter.h"
+#include "BoxHitTester.h"
+#include "DisplayIteratorBox.h"
 #include "GraphicsContext.h"
 #include "HitTestResult.h"
 #include "LayoutRepainter.h"
 #include "LocalFrame.h"
+#include "NaturalDimensions.h"
+#include "ObjectSizeNegotiation.h"
+#include "OutlinePainter.h"
 #include "Page.h"
+#include "PaintContentsClip.h"
+#include "PaintDispatcher.h"
 #include "RenderBoxInlines.h"
 #include "RenderChildIterator.h"
+#include "RenderElementInlines.h"
 #include "RenderElementStyleInlines.h"
 #include "RenderFragmentedFlow.h"
-#include "RenderInline.h"
 #include "RenderIterator.h"
 #include "RenderLayerScrollableArea.h"
 #include "RenderLayoutState.h"
@@ -47,9 +55,10 @@
 #include "SVGContainerLayout.h"
 #include "SVGElementTypeHelpers.h"
 #include "SVGImage.h"
-#include "SVGLayerTransformUpdater.h"
 #include "SVGSVGElement.h"
+#include "SVGTransformLayoutScope.h"
 #include "SVGViewSpec.h"
+#include "ScrollbarUpdateScope.h"
 #include "TransformState.h"
 #include "VisibleRectContext.h"
 #include <wtf/SetForScope.h>
@@ -60,19 +69,10 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderSVGRoot);
 
-const int defaultWidth = 300;
-const int defaultHeight = 150;
-
-RenderSVGRoot::RenderSVGRoot(SVGSVGElement& element, Style::ComputedStyle&& style)
+RenderSVGRoot::RenderSVGRoot(SVGSVGElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderReplaced(Type::SVGRoot, element, WTF::move(style))
 {
     ASSERT(isRenderSVGRoot());
-    LayoutSize intrinsicSize(computeIntrinsicSize());
-    if (!svgSVGElement().hasIntrinsicWidth())
-        intrinsicSize.setWidth(defaultWidth);
-    if (!svgSVGElement().hasIntrinsicHeight())
-        intrinsicSize.setHeight(defaultHeight);
-    setIntrinsicSize(intrinsicSize);
 }
 
 RenderSVGRoot::~RenderSVGRoot() = default;
@@ -90,57 +90,10 @@ RenderSVGViewportContainer* RenderSVGRoot::viewportContainer() const
     return dynamicDowncast<RenderSVGViewportContainer>(child);
 }
 
-bool RenderSVGRoot::hasIntrinsicAspectRatio() const
+bool RenderSVGRoot::hasNaturalAspectRatio() const
 {
-    return preferredAspectRatioAsSize().aspectRatioDouble();
-}
-
-FloatSize RenderSVGRoot::computeIntrinsicSize() const
-{
-    // Size containment suppresses intrinsic dimensions from content.
-    // The base class returns values from the cache / contain-intrinsic-size without querying image data.
-    if (shouldApplySizeOrInlineSizeContainment())
-        return { intrinsicLogicalWidth(), intrinsicLogicalHeight() };
-    // https://www.w3.org/TR/SVG/coords.html#IntrinsicSizing
-    Ref element = svgSVGElement();
-    FloatSize intrinsicSize = { element->intrinsicWidth(), element->intrinsicHeight() };
-    // Transpose for vertical writing mode
-    if (!isHorizontalWritingMode())
-        return intrinsicSize.transposedSize();
-    return intrinsicSize;
-}
-
-FloatSize RenderSVGRoot::preferredAspectRatioAsSize() const
-{
-    // Size containment suppresses intrinsic dimensions from content, but the
-    // aspect ratio from the CSS aspect-ratio property is still available via the
-    // base class (which doesn't query image data).
-    if (shouldApplySizeOrInlineSizeContainment())
-        return RenderReplaced::preferredAspectRatioAsSize();
-
-    if (style().aspectRatio().isRatio())
-        return FloatSize::narrowPrecision(style().aspectRatioLogicalWidth().value, style().aspectRatioLogicalHeight().value);
-
-    auto intrinsicSize = computeIntrinsicSize();
-    std::optional<LayoutSize> intrinsicRatioValue;
-    if (!intrinsicSize.isEmpty())
-        intrinsicRatioValue = { intrinsicSize.width(), intrinsicSize.height() }; 
-    else {
-        FloatSize viewBoxSize = protect(svgSVGElement())->currentViewBoxRect().size();
-        if (!viewBoxSize.isEmpty()) {
-            // The viewBox can only yield an intrinsic ratio, not an intrinsic size.
-            if (isHorizontalWritingMode())
-                intrinsicRatioValue = { viewBoxSize.width(), viewBoxSize.height() };
-            else
-                intrinsicRatioValue = { viewBoxSize.height(), viewBoxSize.width() };
-        }
-    }
-
-    if (intrinsicRatioValue)
-        return *intrinsicRatioValue;
-    if (style().aspectRatio().isAutoAndRatio())
-        return FloatSize::narrowPrecision(style().aspectRatioLogicalWidth().value, style().aspectRatioLogicalHeight().value);
-    return { };
+    // Dividing the two components would give NaN for an absent ratio, and NaN converts to true.
+    return !preferredAspectRatioAsSize().isEmpty();
 }
 
 bool RenderSVGRoot::isEmbeddedThroughSVGImage() const
@@ -154,7 +107,7 @@ bool RenderSVGRoot::isEmbeddedThroughFrameContainingSVGDocument() const
     // but we only negotiate if we're in an SVG document inside object/embed, not iframe.
     if (!frame().ownerRenderer() || !frame().ownerRenderer()->isRenderEmbeddedObject() || !isDocumentElementRenderer())
         return false;
-    return frame().document()->isSVGDocument();
+    return documentState().isSVGDocument();
 }
 
 LayoutUnit RenderSVGRoot::computeReplacedLogicalWidth(IsComputingIntrinsicSize isComputingIntrinsicSize) const
@@ -164,20 +117,16 @@ LayoutUnit RenderSVGRoot::computeReplacedLogicalWidth(IsComputingIntrinsicSize i
         return m_containerSize.width();
 
     if (isEmbeddedThroughFrameContainingSVGDocument())
-        return containingBlock()->contentBoxLogicalWidth();
+        return protect(containingBlock())->contentBoxLogicalWidth();
 
     // For intrinsic sizing keywords (e.g. max-content), when the SVG has no intrinsic width
     // but has an intrinsic ratio (from viewBox), compute the width using the default height
     // and the aspect ratio.
     if (style().logicalWidth().isIntrinsic()) {
-        Ref element = svgSVGElement();
-        if (!element->hasIntrinsicWidth()) {
-            FloatSize viewBoxSize = element->currentViewBoxRect().size();
-            if (!viewBoxSize.isEmpty()) {
-                float height = element->hasIntrinsicHeight() ? element->intrinsicHeight() : defaultHeight;
-                double ratio = viewBoxSize.width() / viewBoxSize.height();
-                return computeReplacedLogicalWidthRespectingMinMaxWidth(LayoutUnit(height * ratio), isComputingIntrinsicSize);
-            }
+        auto naturalDimensions = zoomedNaturalDimensions();
+        if (!naturalDimensions.width && naturalDimensions.hasUsableAspectRatio()) {
+            float height = naturalDimensions.height.value_or(ObjectSizeNegotiation::defaultObjectSize.height() * style().usedZoom());
+            return computeReplacedLogicalWidthRespectingMinMaxWidth(LayoutUnit(height * naturalDimensions.aspectRatio->aspectRatioDouble()), isComputingIntrinsicSize);
         }
     }
 
@@ -200,20 +149,16 @@ LayoutUnit RenderSVGRoot::computeReplacedLogicalHeight(std::optional<LayoutUnit>
         return m_containerSize.height();
 
     if (isEmbeddedThroughFrameContainingSVGDocument())
-        return containingBlock()->availableLogicalHeight(AvailableLogicalHeightType::IncludeMarginBorderPadding);
+        return protect(containingBlock())->availableLogicalHeight(AvailableLogicalHeightType::IncludeMarginBorderPadding);
 
     // For intrinsic sizing keywords (e.g. max-content), when the SVG has no intrinsic height
     // but has an intrinsic ratio (from viewBox), compute the height from the used width and the
     // aspect ratio.
     if (style().logicalHeight().isIntrinsic()) {
-        Ref element = svgSVGElement();
-        if (!element->hasIntrinsicHeight()) {
-            FloatSize viewBoxSize = element->currentViewBoxRect().size();
-            if (!viewBoxSize.isEmpty()) {
-                float width = element->hasIntrinsicWidth() ? element->intrinsicWidth() : (estimatedUsedWidth ? estimatedUsedWidth.value() : contentBoxLogicalWidth()).toFloat();
-                double ratio = viewBoxSize.height() / viewBoxSize.width();
-                return computeReplacedLogicalHeightRespectingMinMaxHeight(LayoutUnit(width * ratio));
-            }
+        auto naturalDimensions = zoomedNaturalDimensions();
+        if (!naturalDimensions.height && naturalDimensions.hasUsableAspectRatio()) {
+            float width = naturalDimensions.width.value_or(estimatedUsedWidth.value_or(contentBoxLogicalWidth()).toFloat());
+            return computeReplacedLogicalHeightRespectingMinMaxHeight(LayoutUnit(width / naturalDimensions.aspectRatio->aspectRatioDouble()));
         }
     }
 
@@ -243,12 +188,10 @@ void RenderSVGRoot::layout()
     StackStats::LayoutCheckPoint layoutCheckPoint;
     ASSERT(needsLayout());
 
-    // Drop the cached viewport size before any in-layout length/transform resolution reads it, so a
-    // resize-triggered relayout recomputes against the new content box rather than a stale value.
-    svgSVGElement().invalidateCachedViewportSizeExcludingZoom();
+    svgSVGElement().invalidateCachedViewportSizes();
 
     // Arbitrary affine transforms are incompatible with RenderLayoutState.
-    LayoutStateDisabler layoutStateDisabler(view().frameView().layoutContext());
+    LayoutStateDisabler layoutStateDisabler(protect(view().frameView().layoutContext()));
 
     LayoutRepainter repainter(*this);
 
@@ -260,9 +203,7 @@ void RenderSVGRoot::layout()
         ASSERT(!m_isLayoutSizeChanged);
         SetForScope trackLayoutSizeChanges(m_isLayoutSizeChanged, updateLayoutSizeIfNeeded());
 
-        ASSERT(!m_didTransformToRootUpdate);
-        SVGLayerTransformUpdater transformUpdater(*this);
-        SetForScope trackTransformChanges(m_didTransformToRootUpdate, transformUpdater.layerTransformChanged());
+        SVGTransformLayoutScope transformScope(*this);
         layoutChildren();
     }
 
@@ -272,11 +213,12 @@ void RenderSVGRoot::layout()
     addVisualEffectOverflow();
 
     invalidateBackgroundObscurationStatus();
+    svgSVGElement().invalidateCachedViewportSizes();
 
-    // The viewport size (content box) is finalized - flush the cached value now so post-layout
-    // transform/length resolution recomputes it once instead of repeating the same computation
-    // whenver the view port size is queried.
-    svgSVGElement().invalidateCachedViewportSizeExcludingZoom();
+    if (!isDocumentElementRenderer()) {
+        if (CheckedPtr layer = this->layer(); layer && layer->scrollableArea())
+            layer->updateScrollInfoAfterLayout();
+    }
 
     repainter.repaintAfterLayout();
     clearNeedsLayout();
@@ -296,8 +238,8 @@ void RenderSVGRoot::layoutChildren()
     m_strokeBoundingBox = std::nullopt;
     m_cachedVisualOverflowRect = std::nullopt;
 
-    constexpr auto objectBoundingBoxDecorationWithoutTransformations = SVGBoundingBoxComputation::objectBoundingBoxDecoration | SVGBoundingBoxComputation::DecorationOption::IgnoreTransformations;
-    m_objectBoundingBoxWithoutTransformations = boundingBoxComputation.computeDecoratedBoundingBox(objectBoundingBoxDecorationWithoutTransformations);
+    constexpr auto objectBoundingBoxDecorationWithoutTransforms = SVGBoundingBoxComputation::objectBoundingBoxDecoration | SVGBoundingBoxComputation::DecorationOption::IgnoreTransforms;
+    m_objectBoundingBoxWithoutTransforms = boundingBoxComputation.computeDecoratedBoundingBox(objectBoundingBoxDecorationWithoutTransforms);
 
     containerLayout.positionChildrenRelativeToContainer();
 }
@@ -348,39 +290,37 @@ void RenderSVGRoot::paint(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
     // paints the root's background.
     if (!isDocumentElementRenderer() && !paintInfo.paintBehavior.contains(PaintBehavior::CompositedOverflowScrollContent)) {
         auto overflowBox = visualOverflowRect();
-        flipForWritingMode(overflowBox);
+        blockStartRelativeToPhysical(overflowBox);
         overflowBox.moveBy(adjustedPaintOffset);
         if (!overflowBox.intersects(paintInfo.rect))
             return;
     }
 
-    bool pushedClip = pushContentsClip(paintInfo, adjustedPaintOffset);
-    paintObject(paintInfo, adjustedPaintOffset);
-    if (pushedClip)
-        popContentsClip(paintInfo, paintInfo.phase, adjustedPaintOffset);
+    Paint::paintWithContentsClip(*DisplayIterator::rootBoxFor(*this), paintInfo, adjustedPaintOffset, [&](PaintInfo& paintInfo) {
+        paintContentsAndDecorations(paintInfo, adjustedPaintOffset);
+    });
 
     // Our scrollbar widgets paint exactly when we tell them to, so that they work properly with
     // z-index. We paint after we painted the background/border, so that the scrollbars will
     // sit above the background/border.
     if ((paintInfo.phase == PaintPhase::BlockBackground || paintInfo.phase == PaintPhase::ChildBlockBackground) && hasNonVisibleOverflow() && layer() && layer()->scrollableArea()
-        && style().usedVisibility() == Visibility::Visible && paintInfo.shouldPaintWithinRoot(*this) && !paintInfo.paintRootBackgroundOnly())
-        layer()->scrollableArea()->paintOverflowControls(paintInfo.context(), paintInfo.paintBehavior, roundedIntPoint(adjustedPaintOffset), snappedIntRect(paintInfo.rect));
+        && usedStyle().visibility() == UsedVisibility::Visible && paintInfo.shouldPaintWithinRoot(*this) && !paintInfo.paintRootBackgroundOnly())
+        protect(layer()->scrollableArea())->paintOverflowControls(paintInfo.context(), paintInfo.paintBehavior, roundedIntPoint(adjustedPaintOffset), snappedIntRect(paintInfo.rect));
 }
 
-void RenderSVGRoot::paintObject(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
+void RenderSVGRoot::paintContentsAndDecorations(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
 {
-    if ((paintInfo.phase == PaintPhase::BlockBackground || paintInfo.phase == PaintPhase::ChildBlockBackground) && style().usedVisibility() == Visibility::Visible) {
+    if ((paintInfo.phase == PaintPhase::BlockBackground || paintInfo.phase == PaintPhase::ChildBlockBackground) && usedStyle().visibility() == UsedVisibility::Visible) {
         if (hasVisibleBoxDecorations())
-            paintBoxDecorations(paintInfo, paintOffset);
+            Paint::BoxDecorationPainter { *DisplayIterator::rootBoxFor(*this), paintInfo, paintOffset }.paintBoxDecorations();
     }
 
-    auto adjustedPaintOffset = paintOffset + location();
-    if (paintInfo.phase == PaintPhase::Mask && style().usedVisibility() == Visibility::Visible) {
-        paintSVGMask(paintInfo, adjustedPaintOffset);
+    if (paintInfo.phase == PaintPhase::Mask && usedStyle().visibility() == UsedVisibility::Visible) {
+        paintSVGMask(paintInfo, paintOffset);
         return;
     }
 
-    if (paintInfo.phase == PaintPhase::ClippingMask && style().usedVisibility() == Visibility::Visible) {
+    if (paintInfo.phase == PaintPhase::ClippingMask && usedStyle().visibility() == UsedVisibility::Visible) {
         paintSVGClippingMask(paintInfo, objectBoundingBox());
         return;
     }
@@ -391,9 +331,10 @@ void RenderSVGRoot::paintObject(PaintInfo& paintInfo, const LayoutPoint& paintOf
         // bounds via paintContents below. Skip the interaction-region contribution so the
         // SVG root's border rect doesn't change the interaction-region shape — only the
         // children should contribute to interaction regions.
-        auto borderRect = LayoutRect(adjustedPaintOffset, borderBoxSize());
-        auto borderShape = BorderShape::shapeForBorderRect(style(), borderRect);
-        paintInfo.eventRegionContext()->unite(borderShape.deprecatedPixelSnappedRoundedRect(document().deviceScaleFactor()), *this, style(), false, EventRegionContext::ContributeToInteractionRegions::No);
+        auto borderRect = LayoutRect(paintOffset, borderBoxSize());
+        auto usedStyle = this->usedStyle();
+        auto borderShape = Paint::BorderShapePainter::shapeForBorderRect(usedStyle, borderRect);
+        protect(paintInfo.eventRegionContext())->unite(borderShape, documentState().deviceScaleFactor, *this, usedStyle.computedStyle(), false, EventRegionContext::ContributeToInteractionRegions::No);
     }
 
     if (paintInfo.paintRootBackgroundOnly())
@@ -427,8 +368,8 @@ void RenderSVGRoot::paintObject(PaintInfo& paintInfo, const LayoutPoint& paintOf
     if (paintInfo.phase != PaintPhase::SelfOutline)
         paintContents(paintInfo, scrolledOffset);
 
-    if ((paintInfo.phase == PaintPhase::Outline || paintInfo.phase == PaintPhase::SelfOutline) && hasOutline() && style().usedVisibility() == Visibility::Visible)
-        paintOutline(paintInfo, LayoutRect(adjustedPaintOffset, borderBoxSize()));
+    if ((paintInfo.phase == PaintPhase::Outline || paintInfo.phase == PaintPhase::SelfOutline) && hasOutline() && usedStyle().visibility() == UsedVisibility::Visible)
+        Paint::OutlinePainter { paintInfo }.paintOutline(*this, LayoutRect(paintOffset, borderBoxSize()));
 }
 
 void RenderSVGRoot::paintContents(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
@@ -447,9 +388,9 @@ void RenderSVGRoot::paintContents(PaintInfo& paintInfo, const LayoutPoint& paint
         return;
 
     paintInfoForChild.updateSubtreePaintRootForChildren(this);
-    for (auto& child : childrenOfType<RenderElement>(*this)) {
-        if (!child.hasSelfPaintingLayer())
-            child.paint(paintInfoForChild, paintOffset);
+    for (CheckedRef child : childrenOfType<RenderElement>(*this)) {
+        if (!child->hasSelfPaintingLayer())
+            Paint::paintSVG(child.get(), paintInfoForChild, paintOffset);
     }
 }
 
@@ -481,7 +422,7 @@ bool RenderSVGRoot::paintingAffectedByExternalOffset() const
     return false;
 }
 
-std::optional<FloatRect> RenderSVGRoot::computeFloatVisibleRectInContainer(const FloatRect&, const RenderLayerModelObject*, VisibleRectContext) const
+std::optional<FloatRect> RenderSVGRoot::computeFloatVisibleRectInContainer(const FloatRect&, const RenderLayerModelObject*, const VisibleRectContext&, VisibleRectState) const
 {
     return { };
 }
@@ -503,8 +444,10 @@ void RenderSVGRoot::updateFromStyle()
 
     // Additionally update style of the anonymous RenderSVGViewportContainer,
     // which handles zoom / pan / viewBox transformations.
-    if (CheckedPtr viewportContainer = this->viewportContainer())
+    if (CheckedPtr viewportContainer = this->viewportContainer()) {
         viewportContainer->updateFromStyle();
+        viewportContainer->updateCachedNominalTransform();
+    }
 
     if (shouldApplyViewportClip())
         setHasNonVisibleOverflow();
@@ -518,7 +461,8 @@ void RenderSVGRoot::updateLayerTransform()
         return;
 
     // An empty viewBox disables the rendering -- dirty the visible descendant status!
-    if (svgSVGElement().hasAttribute(SVGNames::viewBoxAttr) && svgSVGElement().hasEmptyViewBox())
+    Ref svgElement = svgSVGElement();
+    if (svgElement->hasAttribute(SVGNames::viewBoxAttr) && svgElement->hasEmptyViewBox())
         layer()->dirtyVisibleContentStatus();
 }
 
@@ -533,8 +477,8 @@ bool RenderSVGRoot::nodeAtPoint(const HitTestRequest& request, HitTestResult& re
     // If we didn't early exit above, we've just hit the container <svg> element. Unlike SVG 1.1, 2nd Edition allows container elements to be hit.
     if ((hitTestAction == HitTestAction::BlockBackground || hitTestAction == HitTestAction::ChildBlockBackground) && visibleToHitTesting(request)) {
         LayoutRect boundsRect(adjustedLocation, borderBoxSize());
-        if (locationInContainer.intersects(boundsRect)) {
-            updateHitTestResult(result, flipForWritingMode(locationInContainer.point() - toLayoutSize(adjustedLocation)));
+        if (locationInContainer.intersects(boundsRect) && Paint::BoxHitTester::hitTestBorderContour(*DisplayIterator::rootBoxFor(*this), locationInContainer, adjustedLocation)) {
+            updateHitTestResult(result, physicalToBlockStartRelative(locationInContainer.point() - toLayoutSize(adjustedLocation)));
             if (result.addNodeToListBasedTestResult(protect(nodeForHitTest()).get(), request, locationInContainer, boundsRect) == HitTestProgress::Stop)
                 return true;
         }
@@ -660,11 +604,6 @@ LayoutRect RenderSVGRoot::overflowClipRect(const LayoutPoint& location, OverlayS
     return clipRect;
 }
 
-void RenderSVGRoot::boundingRects(Vector<LayoutRect>& rects, const LayoutPoint& accumulatedOffset) const
-{
-    rects.append({ accumulatedOffset, borderBoxSize() });
-}
-
 void RenderSVGRoot::absoluteQuads(Vector<FloatQuad>& quads, bool* wasFixed) const
 {
     if (CheckedPtr fragmentedFlow = enclosingFragmentedFlow(); fragmentedFlow && fragmentedFlow->absoluteQuadsForBox(quads, wasFixed, *this))
@@ -673,4 +612,9 @@ void RenderSVGRoot::absoluteQuads(Vector<FloatQuad>& quads, bool* wasFixed) cons
     quads.append(localToAbsoluteQuad(FloatRect { borderBoxRect() }, MapCoordinatesMode::UseTransforms, wasFixed));
 }
 
+NaturalDimensions RenderSVGRoot::zoomedNaturalDimensions() const
+{
+    return protect(svgSVGElement())->naturalDimensionsInCurrentView().zoomed(style().usedZoom());
 }
+
+} // namespace WebCore

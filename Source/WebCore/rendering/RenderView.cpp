@@ -37,6 +37,7 @@
 #include "HTMLImageElement.h"
 #include "HitTestResult.h"
 #include "ImageQualityController.h"
+#include "ImageTypes.h"
 #include "LayoutBoxGeometry.h"
 #include "LayoutInitialContainingBlock.h"
 #include "LayoutIntegrationFormattingContextLayout.h"
@@ -53,7 +54,6 @@
 #include "RenderDescendantIterator.h"
 #include "RenderElementInlines.h"
 #include "RenderGeometryMap.h"
-#include "RenderImage.h"
 #include "RenderIterator.h"
 #include "RenderLayerBacking.h"
 #include "RenderLayerCompositor.h"
@@ -62,12 +62,10 @@
 #include "RenderMultiColumnFlow.h"
 #include "RenderMultiColumnSet.h"
 #include "RenderMultiColumnSpannerPlaceholder.h"
-#include "RenderQuote.h"
 #include "RenderSVGRoot.h"
 #include "RenderTreeBuilder.h"
 #include "RenderWidget.h"
 #include "SVGElementTypeHelpers.h"
-#include "SVGImage.h"
 #include "SVGSVGElement.h"
 #include "Settings.h"
 #include "StyleComputedStyle+GettersInlines.h"
@@ -77,17 +75,35 @@
 #include <wtf/StackStats.h>
 #include <wtf/TZoneMallocInlines.h>
 
+#if ENABLE(ADAPTIVE_DARK_MODE)
+#include "Document.h"
+#include "RenderObjectInlines.h"
+#include <WebKitAdditions/AXCustomColorModeController.h>
+#include <WebKitAdditions/PredominantPageAppearance.h>
+#endif
+
 namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderView);
 
-RenderView::RenderView(Document& document, Style::ComputedStyle&& style)
+static Layout::NeedsGridIntrinsicMinimumsToUseMinimumContributionQuirk needsGridIntrinsicMinimumsToUseMinimumContributionQuirk(const RenderTreeDocumentState& documentState)
+{
+    return documentState.needsGridIntrinsicMinimumsToUseMinimumContributionQuirk ? Layout::NeedsGridIntrinsicMinimumsToUseMinimumContributionQuirk::Yes : Layout::NeedsGridIntrinsicMinimumsToUseMinimumContributionQuirk::No;
+}
+
+RenderView::RenderView(Document& document, UniqueRef<Style::ComputedStyle>&& style, const RenderTreeDocumentState& documentState, const RenderTreePageSettings& pageSettings)
     : RenderBlockFlow(Type::View, document, WTF::move(style))
     , m_frameView(*document.view())
-    , m_initialContainingBlock(makeUniqueRef<Layout::InitialContainingBlock>(Style::ComputedStyle::clone(this->style())))
+    , m_initialContainingBlock(makeUniqueRef<Layout::InitialContainingBlock>(*this, Style::ComputedStyle::clone(this->style())))
     , m_layoutState(makeUniqueRef<Layout::LayoutState>(document, m_initialContainingBlock, Layout::LayoutState::Type::Primary, LayoutIntegration::layoutWithFormattingContextForBox, LayoutIntegration::formattingContextRootLogicalWidthForType, LayoutIntegration::formattingContextRootLogicalHeightForType, LayoutIntegration::layoutWithFormattingContextForBlockInInline))
     , m_selection(*this)
+    , m_documentState(documentState)
+    , m_pageSettings(pageSettings)
 {
+    m_layoutState->setCompatibilityMode(documentState.compatibilityMode);
+    m_layoutState->setNeedsGridIntrinsicMinimumsToUseMinimumContributionQuirk(needsGridIntrinsicMinimumsToUseMinimumContributionQuirk(documentState));
+    m_layoutState->setPageSettings(pageSettings);
+
     // FIXME: We should find a way to enforce this at compile time.
     ASSERT(document.view());
 
@@ -97,9 +113,9 @@ RenderView::RenderView(Document& document, Style::ComputedStyle&& style)
     m_minContentLogicalWidthContribution = 0_lu;
     m_maxContentLogicalWidthContribution = 0_lu;
 
-    invalidateContentLogicalWidths(MarkingBehavior::MarkOnlyThis);
+    invalidateContentLogicalWidths(MarkingBehavior::OnlyThis);
     
-    setPositionState(PositionType::Absolute); // to 0,0 :)
+    setPositionState(Style::PositionType::Absolute); // to 0,0 :)
 
     ASSERT(isRenderView());
 }
@@ -113,26 +129,6 @@ void RenderView::willBeDestroyed()
 {
     invalidateLineLayout(InvalidationReason::InsertionOrRemoval);
     RenderBlockFlow::willBeDestroyed();
-}
-
-void RenderView::styleDidChange(Style::Difference diff, const Style::ComputedStyle* oldStyle)
-{
-    RenderBlockFlow::styleDidChange(diff, oldStyle);
-
-    if (!oldStyle)
-        return;
-
-    bool writingModeChanged = writingMode().computedWritingMode() != oldStyle->writingMode().computedWritingMode();
-    bool directionChanged = writingMode().bidiDirection() != oldStyle->writingMode().bidiDirection();
-
-    if ((writingModeChanged || directionChanged) && multiColumnFlow()) {
-        if (frameView().pagination().mode != Pagination::Mode::Unpaginated)
-            updateColumnProgressionFromStyle(style());
-        updateStylesForColumnChildren(oldStyle);
-    }
-
-    if (directionChanged)
-        frameView().topContentDirectionDidChange();
 }
 
 RenderBox::LogicalExtentComputedValues RenderView::computeLogicalHeight(LayoutUnit logicalHeight, LayoutUnit) const
@@ -160,9 +156,11 @@ LayoutUnit RenderView::availableLogicalHeight(AvailableLogicalHeightType) const
     Ref frameView = this->frameView();
 #if PLATFORM(IOS_FAMILY)
     // Workaround for <rdar://problem/7166808>.
-    if (document().isPluginDocument() && frameView->useFixedLayout())
+    if (m_documentState.isPluginDocument() && frameView->useFixedLayout())
         return frameView->fixedLayoutSize().height();
 #endif
+    if (auto pageAreaLogicalSize = printedPageAreaLogicalSize())
+        return pageAreaLogicalSize->height();
     return isHorizontalWritingMode() ? frameView->layoutSize().height() : frameView->layoutSize().width();
 }
 
@@ -174,7 +172,7 @@ bool RenderView::isChildAllowed(const RenderObject& child, const Style::Computed
 void RenderView::layout()
 {
     StackStats::LayoutCheckPoint layoutCheckPoint;
-    if (!protect(document())->paginated())
+    if (!m_documentState.paginated)
         m_pageLogicalSize = { };
 
     if (shouldUsePrintingLayout()) {
@@ -187,16 +185,16 @@ void RenderView::layout()
     // Use calcWidth/Height to get the new width/height, since this will take the full page zoom factor into account.
     bool relayoutChildren = !shouldUsePrintingLayout() && (borderBoxWidth() != viewWidth() || borderBoxHeight() != viewHeight());
     if (relayoutChildren) {
-        setChildNeedsLayout(MarkingBehavior::MarkOnlyThis);
+        setChildNeedsLayout(MarkingBehavior::OnlyThis);
 
-        for (auto& box : childrenOfType<RenderBox>(*this)) {
-            if (box.hasRelativeLogicalHeight()
-                || box.style().logicalHeight().isPercentOrCalculated()
-                || box.style().logicalMinHeight().isPercentOrCalculated()
-                || box.style().logicalMaxHeight().isPercentOrCalculated()
-                || box.isRenderOrLegacyRenderSVGRoot()
-                )
-                box.setChildNeedsLayout(MarkingBehavior::MarkOnlyThis);
+        for (CheckedRef box : childrenOfType<RenderBox>(*this)) {
+            if (box->hasRelativeLogicalHeight()
+                || box->style().logicalHeight().isPercentOrCalculated()
+                || box->style().logicalMinHeight().isPercentOrCalculated()
+                || box->style().logicalMaxHeight().isPercentOrCalculated()
+                || box->isRenderOrLegacyRenderSVGRoot()) {
+                box->setChildNeedsLayout(MarkingBehavior::OnlyThis);
+            }
         }
     }
 
@@ -217,9 +215,36 @@ void RenderView::layout()
 #endif
 }
 
-void RenderView::updateQuirksMode()
+void RenderView::setDocumentState(const RenderTreeDocumentState& documentState)
 {
-    m_layoutState->updateQuirksMode(protect(document()));
+    // The code that changes this state invalidates style, layout and painting as needed. For example
+    // Page::setDeviceScaleFactor invalidates style and layout for the whole page.
+    if (m_documentState == documentState)
+        return;
+    if (m_documentState.compatibilityMode != documentState.compatibilityMode)
+        m_layoutState->setCompatibilityMode(documentState.compatibilityMode);
+    if (m_documentState.needsGridIntrinsicMinimumsToUseMinimumContributionQuirk != documentState.needsGridIntrinsicMinimumsToUseMinimumContributionQuirk)
+        m_layoutState->setNeedsGridIntrinsicMinimumsToUseMinimumContributionQuirk(needsGridIntrinsicMinimumsToUseMinimumContributionQuirk(documentState));
+    bool pixelSnappingScaleFactorChanged = m_documentState.pixelSnappingScaleFactor != documentState.pixelSnappingScaleFactor;
+    m_documentState = documentState;
+
+    // A compositing update can run between the scale change and this transfer, snapping layer geometry
+    // to the old grid. Page::setPageScaleFactor does that with delegated scaling.
+    if (pixelSnappingScaleFactorChanged) {
+        Ref frameView = this->frameView();
+        frameView->setNeedsCompositingGeometryUpdate();
+        frameView->setDescendantsNeedUpdateBackingAndHierarchyTraversal();
+    }
+}
+
+void RenderView::setPageSettings(const RenderTreePageSettings& pageSettings)
+{
+    // A settings change is applied to the render tree by the code that schedules the update, for example with a
+    // full style rebuild. This only keeps the copy current.
+    if (m_pageSettings == pageSettings)
+        return;
+    m_pageSettings = pageSettings;
+    m_layoutState->setPageSettings(pageSettings);
 }
 
 void RenderView::updateInitialContainingBlockSize()
@@ -292,7 +317,7 @@ void RenderView::mapLocalToContainer(const RenderLayerModelObject* ancestorConta
     }
 }
 
-const RenderElement* RenderView::pushMappingToContainer(const RenderLayerModelObject* ancestorToStopAt, RenderGeometryMap& geometryMap) const
+CheckedPtr<const RenderElement> RenderView::pushMappingToContainer(const RenderLayerModelObject* ancestorToStopAt, RenderGeometryMap& geometryMap) const
 {
     // If a container was specified, and was not nullptr or the RenderView,
     // then we should have found it by now.
@@ -337,150 +362,34 @@ void RenderView::computeColumnCountAndWidth()
     setComputedColumnCountAndWidth(1, columnWidth);
 }
 
-void RenderView::paint(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
+CheckedPtr<RenderElement> RenderView::rendererForRootBackground() const
 {
-    // If we ever require layout but receive a paint anyway, something has gone horribly wrong.
-    ASSERT(!needsLayout());
-    // RenderViews should never be called to paint with an offset not on device pixels.
-    ASSERT(LayoutPoint(IntPoint(paintOffset.x(), paintOffset.y())) == paintOffset);
-
-    // This avoids painting garbage between columns if there is a column gap.
-    Ref frameView = this->frameView();
-    if (frameView->pagination().mode != Pagination::Mode::Unpaginated && paintInfo.shouldPaintWithinRoot(*this))
-        paintInfo.context().fillRect(paintInfo.rect, frameView->baseBackgroundColor());
-
-    paintObject(paintInfo, paintOffset);
-}
-
-RenderElement* RenderView::rendererForRootBackground() const
-{
-    auto* firstChild = this->firstChild();
-    if (!firstChild)
+    CheckedPtr documentRenderer = downcast<RenderElement>(this->firstChild());
+    if (!documentRenderer)
         return nullptr;
 
-    auto& documentRenderer = downcast<RenderElement>(*firstChild);
-    if (documentRenderer.hasBackground())
-        return &documentRenderer;
+    if (documentRenderer->hasBackground())
+        return documentRenderer;
 
     // We propagate the background only for HTML content.
-    if (!is<HTMLHtmlElement>(documentRenderer.element()))
-        return &documentRenderer;
+    if (documentRenderer->elementName() != ElementName::HTML_html)
+        return documentRenderer;
 
-    if (documentRenderer.shouldApplyAnyContainment())
+    if (documentRenderer->shouldApplyAnyContainment())
         return nullptr;
 
     if (RefPtr body = document().body()) {
-        if (auto* renderer = body->renderer()) {
+        if (CheckedPtr renderer = body->renderer()) {
             if (!renderer->shouldApplyAnyContainment())
                 return renderer;
         }
     }
-    return &documentRenderer;
-}
-
-static inline bool rendererObscuresBackground(const RenderElement& rootElement)
-{
-    auto& style = rootElement.style();
-    if (style.usedVisibility() != Visibility::Visible || !style.opacity().isOpaque() || !style.transform().isNone() || !style.offsetPath().isNone())
-        return false;
-
-    if (style.border().hasBorderRadius())
-        return false;
-
-    if (rootElement.isComposited())
-        return false;
-
-    if (rootElement.hasClipPath() && rootElement.isRenderOrLegacyRenderSVGRoot())
-        return false;
-
-    auto* rendererForBackground = rootElement.view().rendererForRootBackground();
-    if (!rendererForBackground)
-        return false;
-
-    if (rendererForBackground->style().backgroundLayers().usedFirst().clip() == FillBox::Text)
-        return false;
-
-    return true;
-}
-
-void RenderView::paintBoxDecorations(PaintInfo& paintInfo, const LayoutPoint&)
-{
-    if (!paintInfo.shouldPaintWithinRoot(*this))
-        return;
-
-    // Check to see if we are enclosed by a layer that requires complex painting rules.  If so, we cannot blit
-    // when scrolling, and we need to use slow repaints.  Examples of layers that require this are transparent layers,
-    // layers with reflections, or transformed layers.
-    // FIXME: This needs to be dynamic.  We should be able to go back to blitting if we ever stop being inside
-    // a transform, transparency layer, etc.
-    Ref document = this->document();
-    for (RefPtr element = document->ownerElement(); element && element->renderer(); element = element->document().ownerElement()) {
-        CheckedPtr layer = element->renderer()->enclosingLayer();
-        if (layer->cannotBlitToWindow()) {
-            frameView().setCannotBlitToWindow();
-            break;
-        }
-
-        if (CheckedPtr compositingLayer = layer->enclosingCompositingLayerForRepaint().layer) {
-            if (!compositingLayer->backing()->paintsIntoWindow()) {
-                frameView().setCannotBlitToWindow();
-                break;
-            }
-        }
-    }
-
-    if (!shouldPaintBaseBackground())
-        return;
-
-    if (paintInfo.skipRootBackground())
-        return;
-
-    bool rootFillsViewport = false;
-    bool rootObscuresBackground = false;
-    auto shouldPropagateBackgroundPaintingToInitialContainingBlock = true;
-    RefPtr documentElement = document->documentElement();
-    if (RenderElement* rootRenderer = documentElement ? documentElement->renderer() : nullptr) {
-        // The document element's renderer is currently forced to be a block, but may not always be.
-        auto* rootBox = dynamicDowncast<RenderBox>(*rootRenderer);
-        rootFillsViewport = rootBox && !rootBox->x() && !rootBox->y() && rootBox->borderBoxWidth() >= borderBoxWidth() && rootBox->borderBoxHeight() >= borderBoxHeight();
-        rootObscuresBackground = rendererObscuresBackground(*rootRenderer);
-        shouldPropagateBackgroundPaintingToInitialContainingBlock = !!rendererForRootBackground();
-    }
-
-    compositor().rootBackgroundColorOrTransparencyChanged();
-
-    RefPtr page = document->page();
-    float pageScaleFactor = page ? page->pageScaleFactor() : 1;
-
-    // If painting will entirely fill the view, no need to fill the background.
-    if (rootFillsViewport && rootObscuresBackground && pageScaleFactor >= 1 && rootElementShouldPaintBaseBackground())
-        return;
-
-    // This code typically only executes if the root element's visibility has been set to hidden,
-    // if there is a transform on the <html>, or if there is a page scale factor less than 1.
-    // Only fill with a background color (typically white) if we're the root document, 
-    // since iframes/frames with no background in the child document should show the parent's background.
-    // We use the base background color unless the backgroundShouldExtendBeyondPage setting is set,
-    // in which case we use the document's background color.
-    Ref frameView = this->frameView();
-    if (frameView->isTransparent()) // FIXME: This needs to be dynamic. We should be able to go back to blitting if we ever stop being transparent.
-        frameView->setCannotBlitToWindow(); // The parent must show behind the child.
-    else {
-        const Color& documentBackgroundColor = frameView->documentBackgroundColor();
-        const Color& backgroundColor = (shouldPropagateBackgroundPaintingToInitialContainingBlock && settings().backgroundShouldExtendBeyondPage() && documentBackgroundColor.isValid()) ? documentBackgroundColor : frameView->baseBackgroundColor();
-        if (backgroundColor.isVisible()) {
-            CompositeOperator previousOperator = paintInfo.context().compositeOperation();
-            paintInfo.context().setCompositeOperation(CompositeOperator::Copy);
-            paintInfo.context().fillRect(paintInfo.rect, backgroundColor);
-            paintInfo.context().setCompositeOperation(previousOperator);
-        } else
-            paintInfo.context().clearRect(paintInfo.rect);
-    }
+    return documentRenderer;
 }
 
 bool RenderView::shouldRepaint(const LayoutRect& rect) const
 {
-    return !printing() && !rect.isEmpty();
+    return !m_documentState.printing && !rect.isEmpty();
 }
 
 void RenderView::repaintRootContents()
@@ -489,7 +398,7 @@ void RenderView::repaintRootContents()
     // If the root is not composited, repainting this RenderView should repaint it and
     // its background. But if it's composited, then the background doesn't get repainted
     // unless we explicitly repaint its layers.
-    if (RefPtr rootElement = protect(document())->documentElement()) {
+    if (RefPtr rootElement = document().documentElement()) {
         if (CheckedPtr rootRenderer = dynamicDowncast<RenderLayerModelObject>(rootElement->renderer())) {
             // Only repaint if its has its own backing. Otherwise, it paints into its
             // ancestor layer (this RenderView), which we're repainting anyway.
@@ -499,7 +408,7 @@ void RenderView::repaintRootContents()
     }
 
     if (layer()->isComposited()) {
-        layer()->setBackingNeedsRepaint(GraphicsLayerShouldClipToLayer::DoNotClip);
+        protect(layer())->setBackingNeedsRepaint(GraphicsLayerShouldClipToLayer::DoNotClip);
         return;
     }
 
@@ -519,7 +428,10 @@ static LayoutRect mapRepaintRectToOwnerCoordinates(LayoutRect rect, const Render
     Ref frameView = renderView.frameView();
     rect.moveBy(-renderView.viewRect().location());
     rect.scale(frameView->frameScaleFactor());
-    rect.moveBy(ownerRenderer.contentBoxRect().location());
+    if (auto* ownerWidget = dynamicDowncast<RenderWidget>(ownerRenderer))
+        rect.moveBy(ownerWidget->widgetContentLocation());
+    else
+        rect.moveBy(ownerRenderer.contentBoxRect().location());
     if (frameView->verticalScrollbar() && frameView->shouldPlaceVerticalScrollbarOnLeft())
         rect.move(LayoutSize(protect(frameView->verticalScrollbar())->occupiedWidth(), 0));
     return rect;
@@ -536,7 +448,7 @@ void RenderView::repaintViewRectangle(const LayoutRect& repaintRect)
 
     Ref document = this->document();
     if (RefPtr ownerElement = document->ownerElement()) {
-        auto* ownerBox = ownerElement->renderBox();
+        CheckedPtr ownerBox = ownerElement->renderBox();
         if (!ownerBox)
             return;
 
@@ -561,7 +473,7 @@ void RenderView::repaintViewRectangle(const LayoutRect& repaintRect)
         return;
     }
 
-    frameView().addTrackedRepaintRect(snapRectToDevicePixels(repaintRect, document->deviceScaleFactor()));
+    frameView().addTrackedRepaintRect(snapRectToDevicePixels(repaintRect, m_documentState.deviceScaleFactor));
 
     if (m_accumulatedRepaintRegion)
         accumulateRepaintRect(enclosingRect, enclosingIntRect(viewRect));
@@ -625,28 +537,28 @@ void RenderView::repaintViewAndCompositedLayers()
         compositor.repaintCompositedLayers();
 }
 
-auto RenderView::computeVisibleRectsInContainer(const RepaintRects& rects, const RenderLayerModelObject* container, VisibleRectContext context) const -> std::optional<RepaintRects>
+auto RenderView::computeVisibleRectsInContainer(const RepaintRects& rects, const RenderLayerModelObject* container, const VisibleRectContext&, VisibleRectState state) const -> std::optional<RepaintRects>
 {
     // If a container was specified, and was not nullptr or the RenderView,
     // then we should have found it by now.
     ASSERT_ARG(container, !container || container == this);
 
-    if (printing())
+    if (m_documentState.printing)
         return rects;
 
     auto adjustedRects = rects;
     if (writingMode().isBlockFlipped()) {
-        // We have to flip by hand since the view's logical height has not been determined.  We
+        // We have to convert by hand since the view's logical height has not been determined. We
         // can use the viewport width and height.
-        adjustedRects.flipForWritingMode(LayoutSize(viewWidth(), viewHeight()), writingMode().isHorizontal());
+        adjustedRects.blockStartRelativeToPhysical(LayoutSize(viewWidth(), viewHeight()), writingMode().isHorizontal());
     }
 
-    if (context.hasPositionFixedDescendant)
+    if (state.hasPositionFixedDescendant)
         adjustedRects.moveBy(frameView().scrollPositionRespectingCustomFixedPosition());
 
     // Apply our transform if we have one (because of full page zooming).
     if (!container && hasLayer() && layer()->transform())
-        adjustedRects.transform(*layer()->transform(), protect(document())->deviceScaleFactor());
+        adjustedRects.transform(*layer()->transform(), documentState().deviceScaleFactor);
 
     return adjustedRects;
 }
@@ -659,10 +571,10 @@ bool RenderView::isScrollableOrRubberbandableBox() const
     return frameView().isScrollable(defineScrollable);
 }
 
-void RenderView::boundingRects(Vector<LayoutRect>& rects, const LayoutPoint& accumulatedOffset) const
+Vector<FloatRect> RenderView::localBorderBoxRects() const
 {
     // FIXME: It's weird that this gets is size from the layer.
-    rects.append(LayoutRect { accumulatedOffset, layer()->size() });
+    return { FloatRect { { }, layer()->size() } };
 }
 
 void RenderView::absoluteQuads(Vector<FloatQuad>& quads, bool* wasFixed) const
@@ -672,14 +584,10 @@ void RenderView::absoluteQuads(Vector<FloatQuad>& quads, bool* wasFixed) const
     quads.append(FloatRect(FloatPoint(), layer()->size()));
 }
 
-bool RenderView::printing() const
-{
-    SUPPRESS_UNCOUNTED_ARG return document().printing();
-}
 
 bool RenderView::shouldUsePrintingLayout() const
 {
-    if (!printing())
+    if (!m_documentState.printing)
         return false;
     return frameView().frame().shouldUsePrintingLayout();
 }
@@ -694,13 +602,13 @@ LayoutRect RenderView::viewRect() const
 IntRect RenderView::unscaledDocumentRect() const
 {
     LayoutRect overflowRect(layoutOverflowRect());
-    flipForWritingMode(overflowRect);
+    blockStartRelativeToPhysical(overflowRect);
     return snappedIntRect(overflowRect);
 }
 
 bool RenderView::rootBackgroundIsEntirelyFixed() const
 {
-    if (auto* rootBackgroundRenderer = rendererForRootBackground())
+    if (CheckedPtr rootBackgroundRenderer = rendererForRootBackground())
         return Style::hasEntirelyFixedBackground(rootBackgroundRenderer->style().backgroundLayers());
     return false;
 }
@@ -786,7 +694,7 @@ IntRect RenderView::documentRect() const
 {
     FloatRect overflowRect(unscaledDocumentRect());
     if (isTransformed())
-        overflowRect = layer()->currentTransform().mapRect(overflowRect);
+        overflowRect = protect(layer())->currentTransform().mapRect(overflowRect);
     return IntRect(overflowRect);
 }
 
@@ -820,20 +728,22 @@ int RenderView::viewLogicalHeight() const
 
 void RenderView::setPageLogicalSize(LayoutSize size)
 {
+    if (m_pageLogicalSize == size)
+        return;
+
     if (!m_pageLogicalSize || m_pageLogicalSize->height() != size.height())
         m_pageLogicalHeightChanged = true;
 
     m_pageLogicalSize = size;
+    // Viewport units resolve against the page area while printing.
+    protect(document())->updateViewportUnitsOnResize();
 }
 
-float RenderView::pageZoomFactor() const
+std::optional<LayoutSize> RenderView::printedPageAreaLogicalSize() const
 {
-    return frameView().frame().pageZoomFactor();
-}
-
-LocalFrameView& RenderView::frameView() const
-{
-    return m_frameView.get();
+    if (!shouldUsePrintingLayout() || !m_pageLogicalSize || m_pageLogicalSize->isEmpty())
+        return std::nullopt;
+    return m_pageLogicalSize;
 }
 
 FloatSize RenderView::sizeForCSSSmallViewportUnits() const
@@ -866,8 +776,10 @@ void RenderView::updateHitTestResult(HitTestResult& result, const LayoutPoint& p
     if (result.innerNode())
         return;
 
-    if (multiColumnFlow() && multiColumnFlow()->firstMultiColumnSet())
-        return multiColumnFlow()->firstMultiColumnSet()->updateHitTestResult(result, point);
+    if (multiColumnFlow()) {
+        if (CheckedPtr firstMultiColumnSet = multiColumnFlow()->firstMultiColumnSet())
+            return firstMultiColumnSet->updateHitTestResult(result, point);
+    }
 
     if (RefPtr node = nodeForHitTest()) {
         result.setInnerNode(node.get());
@@ -881,31 +793,6 @@ void RenderView::updateHitTestResult(HitTestResult& result, const LayoutPoint& p
     }
 }
 
-// FIXME: This function is obsolete and only used by embedded WebViews inside AppKit NSViews.
-// Do not add callers of this function!
-// The idea here is to take into account what object is moving the pagination point, and
-// thus choose the best place to chop it.
-void RenderView::setBestTruncatedAt(int y, RenderBoxModelObject* forRenderer, bool forcedBreak)
-{
-    // Nobody else can set a page break once we have a forced break.
-    if (m_legacyPrinting.m_forcedPageBreak)
-        return;
-
-    // Forced breaks always win over unforced breaks.
-    if (forcedBreak) {
-        m_legacyPrinting.m_forcedPageBreak = true;
-        m_legacyPrinting.m_bestTruncatedAt = y;
-        return;
-    }
-
-    // Prefer the widest object that tries to move the pagination point
-    LayoutRect boundingBox = forRenderer->borderBoundingBox();
-    if (boundingBox.width() > m_legacyPrinting.m_truncatorWidth) {
-        m_legacyPrinting.m_truncatorWidth = boundingBox.width();
-        m_legacyPrinting.m_bestTruncatedAt = y;
-    }
-}
-
 bool RenderView::usesCompositing() const
 {
     return m_compositor && m_compositor->usesCompositing();
@@ -914,7 +801,7 @@ bool RenderView::usesCompositing() const
 RenderLayerCompositor& RenderView::compositor()
 {
     if (!m_compositor)
-        m_compositor = makeUnique<RenderLayerCompositor>(*this);
+        lazyInitialize(m_compositor, makeUnique<RenderLayerCompositor>(*this));
 
     return *m_compositor;
 }
@@ -928,7 +815,7 @@ void RenderView::setIsInWindow(bool isInWindow)
 ImageQualityController& RenderView::imageQualityController()
 {
     if (!m_imageQualityController)
-        m_imageQualityController = makeUnique<ImageQualityController>(*this);
+        lazyInitialize(m_imageQualityController, makeUnique<ImageQualityController>(*this));
     return *m_imageQualityController;
 }
 
@@ -948,22 +835,18 @@ void RenderView::updateVisibleViewportRect(const IntRect& visibleRect)
 {
     resumePausedImageAnimationsIfNeeded(visibleRect);
 
-    for (auto& renderer : m_visibleInViewportRenderers) {
-        auto state = visibleRect.intersects(enclosingIntRect(renderer.absoluteClippedOverflowRectForRepaint())) ? VisibleInViewportState::Yes : VisibleInViewportState::No;
-        renderer.setVisibleInViewportState(state);
+    for (CheckedRef renderer : m_visibleInViewportRenderers) {
+        auto state = visibleRect.intersects(enclosingIntRect(renderer->absoluteClippedOverflowRectForRepaint())) ? VisibleInViewportState::Yes : VisibleInViewportState::No;
+        renderer->setVisibleInViewportState(state);
     }
 }
 
-void RenderView::addRendererWithPausedImageAnimations(RenderElement& renderer, CachedImage& image)
+void RenderView::addRendererWithPausedImageAnimations(RenderElement& renderer)
 {
     ASSERT(!renderer.hasPausedImageAnimations() || m_renderersWithPausedImageAnimation.contains(renderer));
 
     renderer.setHasPausedImageAnimations(true);
-    auto& images = m_renderersWithPausedImageAnimation.ensure(renderer, [] {
-        return Vector<WeakPtr<CachedImage>>();
-    }).iterator->value;
-    if (!images.contains(&image))
-        images.append(image);
+    m_renderersWithPausedImageAnimation.add(renderer);
 }
 
 void RenderView::removeRendererWithPausedImageAnimations(RenderElement& renderer)
@@ -975,47 +858,22 @@ void RenderView::removeRendererWithPausedImageAnimations(RenderElement& renderer
     m_renderersWithPausedImageAnimation.remove(renderer);
 }
 
-void RenderView::removeRendererWithPausedImageAnimations(RenderElement& renderer, CachedImage& image)
-{
-    ASSERT(renderer.hasPausedImageAnimations());
-
-    auto it = m_renderersWithPausedImageAnimation.find(renderer);
-    ASSERT(it != m_renderersWithPausedImageAnimation.end());
-
-    auto& images = it->value;
-    if (!images.contains(&image))
-        return;
-
-    if (images.size() == 1)
-        removeRendererWithPausedImageAnimations(renderer);
-    else
-        images.removeFirst(&image);
-}
-
 void RenderView::resumePausedImageAnimationsIfNeeded(const IntRect& visibleRect)
 {
-    Vector<std::pair<SingleThreadWeakPtr<RenderElement>, WeakPtr<CachedImage>>, 10> toRemove;
-    for (auto it : m_renderersWithPausedImageAnimation) {
-        auto& renderer = it.key;
-        for (auto& image : it.value) {
-            if (renderer.repaintForPausedImageAnimationsIfNeeded(visibleRect, *image))
-                toRemove.append({ WeakPtr { renderer }, image });
-        }
+    Vector<SingleThreadWeakPtr<RenderElement>, 10> toRemove;
+    for (CheckedRef renderer : m_renderersWithPausedImageAnimation) {
+        if (renderer->repaintForPausedImageAnimationsIfNeeded(visibleRect))
+            toRemove.append(renderer.get());
     }
-    for (auto& pair : toRemove)
-        removeRendererWithPausedImageAnimations(*pair.first, protect(*pair.second));
+    for (auto& renderer : toRemove)
+        removeRendererWithPausedImageAnimations(protect(*renderer));
 
-    Vector<Ref<SVGSVGElement>> svgSvgElementsToRemove;
-    m_SVGSVGElementsWithPausedImageAnimation.forEach([&] (WeakPtr<SVGSVGElement, WeakPtrImplWithEventTargetData> svgSvgElement) {
-        if (svgSvgElement && svgSvgElement->resumePausedAnimationsIfNeeded(visibleRect))
-            svgSvgElementsToRemove.append(*svgSvgElement);
+    m_SVGSVGElementsWithPausedImageAnimation.removeIf([&](auto& svgSvgElement) {
+        return svgSvgElement.resumePausedAnimationsIfNeeded(visibleRect);
     });
-    for (auto& svgSvgElement : svgSvgElementsToRemove)
-        m_SVGSVGElementsWithPausedImageAnimation.remove(svgSvgElement.get());
 }
 
-#if ENABLE(ACCESSIBILITY_ANIMATION_CONTROL)
-static SVGSVGElement* NODELETE svgSvgElementFrom(RenderElement& renderElement)
+NODELETE static SVGSVGElement* svgSvgElementFrom(RenderElement& renderElement)
 {
     if (auto* svgSvgElement = dynamicDowncast<SVGSVGElement>(renderElement.element()))
         return svgSvgElement;
@@ -1030,51 +888,43 @@ static SVGSVGElement* NODELETE svgSvgElementFrom(RenderElement& renderElement)
 void RenderView::updatePlayStateForAllAnimations(const IntRect& visibleRect)
 {
     bool animationEnabled = page().imageAnimationEnabled();
-    for (auto& renderElement : descendantsOfType<RenderElement>(*this)) {
+    for (CheckedRef renderElement : descendantsOfType<RenderElement>(*this)) {
         bool needsRepaint = false;
-        bool shouldAnimate = animationEnabled && renderElement.isVisibleInDocumentRect(visibleRect);
+        bool shouldAnimate = animationEnabled && renderElement->isVisibleInDocumentRect(visibleRect);
+        bool hasPausedAnimation = renderElement->hasPausedImageAnimations();
+        bool shouldResume = shouldAnimate && hasPausedAnimation;
+        bool shouldPause = !hasPausedAnimation;
+        bool hasAnimation = false;
 
-        auto updateAnimation = [&](CachedImage* cachedImage) {
-            if (!cachedImage)
-                return;
-
-            bool hasPausedAnimation = renderElement.hasPausedImageAnimations();
-            RefPtr image = cachedImage->image();
-            if (RefPtr svgImage = dynamicDowncast<SVGImage>(image.get())) {
-                if (shouldAnimate && hasPausedAnimation) {
-                    svgImage->resumeAnimation();
-                    removeRendererWithPausedImageAnimations(renderElement, *cachedImage);
-                } else if (!hasPausedAnimation) {
-                    svgImage->stopAnimation();
-                    addRendererWithPausedImageAnimations(renderElement, *cachedImage);
-                }
-            } else if (image && image->isAnimated()) {
+        RefPtr imageElement = dynamicDowncast<HTMLImageElement>(renderElement->element());
+        renderElement->forEachStyleImage([&](Style::Image& image) {
+            if (image.drawsSVGImage()) {
+                if (shouldResume)
+                    image.startAnimation();
+                else if (shouldPause)
+                    image.stopAnimation();
+                hasAnimation = true;
+            } else if (image.isAnimated()) {
                 // Override any individual animation play state that may have been set.
-                if (RefPtr imageElement = dynamicDowncast<HTMLImageElement>(renderElement.element()))
-                    imageElement->setAllowsAnimation(std::nullopt);
+                if (imageElement)
+                    imageElement->setAnimationOverride(ImageAnimationOverride::None);
                 else
-                    image->setAllowsAnimation(std::nullopt);
+                    image.clearAnimationOverride();
 
                 // Animations of this type require a repaint to be paused or resumed.
-                if (shouldAnimate && hasPausedAnimation) {
+                if (shouldResume || shouldPause)
                     needsRepaint = true;
-                    removeRendererWithPausedImageAnimations(renderElement, *cachedImage);
-                } else if (!hasPausedAnimation) {
-                    needsRepaint = true;
-                    addRendererWithPausedImageAnimations(renderElement, *cachedImage);
-                }
+                hasAnimation = true;
             }
-        };
+        });
 
-        for (auto& layer : renderElement.style().backgroundLayers().usedValues()) {
-            RefPtr image = layer.image().tryStyleImage();
-            updateAnimation(image ? protect(image->cachedImage()) : nullptr);
-        }
-        if (auto* renderImage = dynamicDowncast<RenderImage>(renderElement))
-            updateAnimation(protect(renderImage->cachedImage()));
+        if (hasAnimation && shouldResume)
+            removeRendererWithPausedImageAnimations(renderElement);
+        else if (hasAnimation && shouldPause)
+            addRendererWithPausedImageAnimations(renderElement);
 
         if (needsRepaint)
-            renderElement.repaint();
+            renderElement->repaint();
 
         if (RefPtr svgSvgElement = svgSvgElementFrom(renderElement)) {
             if (shouldAnimate) {
@@ -1087,7 +937,6 @@ void RenderView::updatePlayStateForAllAnimations(const IntRect& visibleRect)
         }
     }
 }
-#endif // ENABLE(ACCESSIBILITY_ANIMATION_CONTROL)
 
 RenderView::RepaintRegionAccumulator::RepaintRegionAccumulator(RenderView* view)
 {
@@ -1104,9 +953,8 @@ RenderView::RepaintRegionAccumulator::~RepaintRegionAccumulator()
 {
     if (m_wasAccumulatingRepaintRegion)
         return;
-    if (!m_view)
-        return;
-    m_view->flushAccumulatedRepaintRegion();
+    if (CheckedPtr view = m_view)
+        view->flushAccumulatedRepaintRegion();
 }
 
 unsigned RenderView::pageNumberForBlockProgressionOffset(int offset) const
@@ -1167,14 +1015,31 @@ void RenderView::unregisterContainerQueryBox(const RenderBox& box)
     m_containerQueryBoxes.remove(box);
 }
 
+void RenderView::registerScrollStateQueryBox(const RenderBox& box)
+{
+    m_scrollStateQueryBoxes.add(box);
+}
+
+void RenderView::unregisterScrollStateQueryBox(const RenderBox& box)
+{
+    m_scrollStateQueryBoxes.remove(box);
+}
+
 void RenderView::registerAnchor(const RenderBoxModelObject& renderer)
 {
-    m_anchors.add(renderer);
+    if (m_anchors.add(renderer).isNewEntry)
+        m_newlyRegisteredAnchors.add(renderer);
 }
 
 void RenderView::unregisterAnchor(const RenderBoxModelObject& renderer)
 {
     m_anchors.remove(renderer);
+    m_newlyRegisteredAnchors.remove(renderer);
+}
+
+SingleThreadWeakHashSet<const RenderBoxModelObject> RenderView::takeNewlyRegisteredAnchors()
+{
+    return std::exchange(m_newlyRegisteredAnchors, { });
 }
 
 void RenderView::registerPositionTryBox(const RenderBox& box)
@@ -1190,7 +1055,7 @@ void RenderView::unregisterPositionTryBox(const RenderBox& box)
     // ever comes back (i.e display: none to non-none), we don't accidentally reuse
     // the last successful position option.
     if (auto styleable = Styleable::fromRenderer(box))
-        document().styleScope().forgetLastSuccessfulPositionOptionIndex(*styleable);
+        protect(document().styleScope())->forgetLastSuccessfulPositionOptionIndex(*styleable);
 }
 
 void RenderView::addCounterNeedingUpdate(RenderCounter& renderer)
@@ -1237,5 +1102,64 @@ RenderBox* RenderView::viewTransitionGroupForName(const AtomString& name)
 {
     return m_viewTransitionGroups.get(name);
 }
+
+#if ENABLE(ADAPTIVE_DARK_MODE)
+// The controller is created lazily, so a document that never turns automatic dark mode on never
+// allocates one. Once it exists it keeps being driven even after the mode is switched off, so that it
+// gets the chance to clear its side tables and invalidate the styles that depended on them.
+static CheckedPtr<AXCustomColorModeController> axCustomColorModeControllerForUpdate(Document& document)
+{
+    if (CheckedPtr controller = document.axCustomColorModeControllerIfExists())
+        return controller;
+
+    if (!document.settings().axCustomColorModeEnabled())
+        return nullptr;
+
+    return &document.axCustomColorModeController();
+}
+
+void RenderView::adjustAXCustomColorModeAfterLayout()
+{
+    page().updatePredominantPageAppearanceIfNeeded(PredominantPageAppearanceStage::AfterFirstLayout);
+
+    if (CheckedPtr controller = axCustomColorModeControllerForUpdate(document()))
+        controller->adjustAfterLayout(*this);
+}
+
+DidInvalidateStyle RenderView::updateForSmartImageResizer()
+{
+    if (CheckedPtr controller = axCustomColorModeControllerForUpdate(document()))
+        return controller->updateImageGrids(*this);
+
+    return DidInvalidateStyle::No;
+}
+
+void RenderView::registerImageForSmartImageResizer(RenderImage& image)
+{
+    // Only ever reached with the feature enabled (see RenderImage::insertedIntoTree).
+    document().axCustomColorModeController().registerImage(image);
+}
+
+void RenderView::unregisterImageForSmartImageResizer(RenderImage& image)
+{
+    // Called from RenderImage::willBeDestroyed unconditionally, so it must not create a controller.
+    if (CheckedPtr controller = document().axCustomColorModeControllerIfExists())
+        controller->unregisterImage(image);
+}
+
+void RenderView::rebuildImagesForSmartImageResizer()
+{
+    if (CheckedPtr controller = axCustomColorModeControllerForUpdate(document()))
+        controller->rebuildImages(*this);
+}
+
+void RenderView::setSmartImageResizerNeedsUpdate()
+{
+    // No controller means nothing is registered, so there are no grids to recompute. Callers do not have
+    // to check first: an image-grid pass with nothing registered clears the tables and returns.
+    if (CheckedPtr controller = document().axCustomColorModeControllerIfExists())
+        controller->setImageGridsNeedUpdate();
+}
+#endif
 
 } // namespace WebCore

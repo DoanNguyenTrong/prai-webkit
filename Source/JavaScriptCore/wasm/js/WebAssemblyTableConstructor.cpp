@@ -65,40 +65,45 @@ JSC_DEFINE_HOST_FUNCTION(constructJSWebAssemblyTable, (JSGlobalObject* globalObj
     }
 
     Wasm::AddressType addressType = Wasm::AddressType::I32;
-    Identifier addressIdent = Identifier::fromString(vm, "address"_s);
+    Identifier addressIdent = Identifiers::addressAtom();
     JSValue addressTypeValue = memoryDescriptor->get(globalObject, addressIdent);
     RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
     if (!addressTypeValue.isUndefined()) {
-        String addressTypeString = addressTypeValue.toWTFString(globalObject);
+        RefPtr<StringImpl> addressTypeString = addressTypeValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
 
-        if (addressTypeString == "i64"_s)
+        if (equal(addressTypeString, "i64"_s))
             addressType =  Wasm::AddressType::I64;
-        else if (addressTypeString != "i32"_s) {
+        else if (!equal(addressTypeString, "i32"_s)) {
             throwTypeError(globalObject, throwScope, "WebAssembly.Table 'address' must be a string of value 'i32' or 'i64'"_s);
+            return { };
+        }
+
+        if (addressType.is64Bit() && !Options::useWasmMemory64()) {
+            throwTypeError(globalObject, throwScope, "WebAssembly.Table 'address' of 'i64' requires Memory64 to be enabled"_s);
             return { };
         }
     }
 
     Wasm::TableElementType type;
     {
-        Identifier elementIdent = Identifier::fromString(vm, "element"_s);
+        Identifier elementIdent = Identifiers::elementAtom();
         JSValue elementValue = memoryDescriptor->get(globalObject, elementIdent);
         RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
-        String elementString = elementValue.toWTFString(globalObject);
+        RefPtr<StringImpl> elementString = elementValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
-        if (elementString == "funcref"_s || elementString == "anyfunc"_s)
+        if (equal(elementString, "funcref"_s) || equal(elementString, "anyfunc"_s))
             type = Wasm::TableElementType::Funcref;
-        else if (elementString == "externref"_s)
+        else if (equal(elementString, "externref"_s))
             type = Wasm::TableElementType::Externref;
         else
             return throwVMTypeError(globalObject, throwScope, "WebAssembly.Table expects its 'element' field to be the string 'funcref' or 'externref'"_s);
     }
 
-    Identifier initialIdent = Identifier::fromString(vm, "initial"_s);
+    Identifier initialIdent = Identifiers::initialAtom();
     JSValue initialSizeValue = memoryDescriptor->get(globalObject, initialIdent);
     RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
-    Identifier minimumIdent = Identifier::fromString(vm, "minimum"_s);
+    Identifier minimumIdent = Identifiers::minimumAtom();
     JSValue minSizeValue = memoryDescriptor->get(globalObject, minimumIdent);
     RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
     if (!initialSizeValue.isUndefined() && !minSizeValue.isUndefined())
@@ -110,15 +115,15 @@ JSC_DEFINE_HOST_FUNCTION(constructJSWebAssemblyTable, (JSGlobalObject* globalObj
     uint64_t initial64 = addressValueToUint64(globalObject, initialSizeValue, addressType);
     RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
 
-    if (initial64 > Wasm::maxTableInitializationEntries)
-        return throwVMRangeError(globalObject, throwScope, WTF::makeString("WebAssembly.Table 'initial' value is above the upper bound "_s, Wasm::maxTableInitializationEntries));
+    if (!Wasm::Table::isValidLength(initial64))
+        return throwVMRangeError(globalObject, throwScope, WTF::makeString("WebAssembly.Table 'initial' value is above the upper bound "_s, Wasm::maxTableEntries).impl());
 
-    uint32_t initial = initial64;
+    uint32_t initial = static_cast<uint32_t>(initial64);
 
     // In WebIDL, "present" means that [[Get]] result is undefined, not [[HasProperty]] result.
     // https://webidl.spec.whatwg.org/#idl-dictionaries
     std::optional<uint64_t> maximum;
-    Identifier maximumIdent = Identifier::fromString(vm, "maximum"_s);
+    Identifier maximumIdent = Identifiers::maximumAtom();
     JSValue maxSizeValue = memoryDescriptor->get(globalObject, maximumIdent);
     RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
     if (!maxSizeValue.isUndefined()) {
@@ -140,13 +145,9 @@ JSC_DEFINE_HOST_FUNCTION(constructJSWebAssemblyTable, (JSGlobalObject* globalObj
         : callFrame->uncheckedArgument(1);
     if (jsWebAssemblyTable->table()->isFuncrefTable() && !defaultValue.isNull() && !isWebAssemblyHostFunction(defaultValue))
         return throwVMTypeError(globalObject, throwScope, "WebAssembly.Table.prototype.constructor expects the second argument to be null or an instance of WebAssembly.Function"_s);
-    for (uint32_t tableIndex = 0; tableIndex < initial; ++tableIndex) {
-        if (jsWebAssemblyTable->table()->isFuncrefTable() && !defaultValue.isNull())
-            jsWebAssemblyTable->set(tableIndex, defaultValue);
-        if (jsWebAssemblyTable->table()->isExternrefTable())
-            jsWebAssemblyTable->set(tableIndex, defaultValue);
-        RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
-    }
+
+    if (!defaultValue.isNull())
+        jsWebAssemblyTable->table()->fill(vm, defaultValue);
 
     RELEASE_AND_RETURN(throwScope, JSValue::encode(jsWebAssemblyTable));
 }
@@ -173,7 +174,7 @@ Structure* WebAssemblyTableConstructor::createStructure(VM& vm, JSGlobalObject* 
 void WebAssemblyTableConstructor::finishCreation(VM& vm, WebAssemblyTablePrototype* prototype)
 {
     Base::finishCreation(vm, 1, "Table"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 }
 
 WebAssemblyTableConstructor::WebAssemblyTableConstructor(VM& vm, Structure* structure)

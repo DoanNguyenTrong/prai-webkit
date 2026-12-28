@@ -30,10 +30,10 @@
 #include "CommonSlowPathsInlines.h"
 #include "JIT.h"
 #include "JSCInlines.h"
+#include <wtf/Borrow.h>
 
 namespace JSC {
 
-#if USE(JSVALUE64)
 ALWAYS_INLINE bool JIT::isOperandConstantDouble(VirtualRegister src)
 {
     if (!src.isConstant())
@@ -42,7 +42,6 @@ ALWAYS_INLINE bool JIT::isOperandConstantDouble(VirtualRegister src)
         return false;
     return getConstantOperand(src).isDouble();
 }
-#endif
 
 ALWAYS_INLINE bool JIT::isOperandConstantInt(VirtualRegister src)
 {
@@ -79,7 +78,7 @@ ALWAYS_INLINE void JIT::emitLoadCharacterString(RegisterID src, RegisterID dst, 
     failures.append(branch32(NotEqual, MacroAssembler::Address(dst, StringImpl::lengthMemoryOffset()), TrustedImm32(1)));
     loadPtr(MacroAssembler::Address(dst, StringImpl::dataOffset()), regT1);
 
-    auto is16Bit = branchTest32(Zero, Address(dst, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    auto is16Bit = branchTest64(Zero, Address(dst, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     load8(MacroAssembler::Address(regT1, 0), dst);
     auto done = jump();
     is16Bit.link(this);
@@ -90,15 +89,13 @@ ALWAYS_INLINE void JIT::emitLoadCharacterString(RegisterID src, RegisterID dst, 
 ALWAYS_INLINE void JIT::updateTopCallFrame()
 {
     uint32_t locationBits = CallSiteIndex(m_bytecodeIndex.offset()).bits();
-    store32(TrustedImm32(locationBits), tagFor(CallFrameSlot::argumentCountIncludingThis));
+    store32(TrustedImm32(locationBits), highWordFor(CallFrameSlot::argumentCountIncludingThis));
     prepareCallOperation(*m_vm);
 }
 
 template<typename OperationType>
-ALWAYS_INLINE MacroAssembler::Call JIT::appendCallWithExceptionCheck(const CodePtr<CFunctionPtrTag> function)
+ALWAYS_INLINE void JIT::exceptionCheckAfterCall()
 {
-    updateTopCallFrame();
-    MacroAssembler::Call call = appendCall(function);
     using ResultType = typename FunctionTraits<OperationType>::ResultType;
     if constexpr (isExceptionOperationResult<ResultType>) {
 #if ASSERT_ENABLED
@@ -109,7 +106,14 @@ ALWAYS_INLINE MacroAssembler::Call JIT::appendCallWithExceptionCheck(const CodeP
         exceptionCheck(branchTestPtr(NonZero, operationExceptionRegister<ResultType>()));
     } else
         exceptionCheck();
-    return call;
+}
+
+template<typename OperationType>
+ALWAYS_INLINE void JIT::appendCallWithExceptionCheck(const CodePtr<CFunctionPtrTag> function)
+{
+    updateTopCallFrame();
+    appendCall(function);
+    exceptionCheckAfterCall<OperationType>();
 }
 
 template<typename OperationType>
@@ -117,25 +121,15 @@ ALWAYS_INLINE void JIT::appendCallWithExceptionCheck(Address function)
 {
     updateTopCallFrame();
     appendCall(function);
-    using ResultType = typename FunctionTraits<OperationType>::ResultType;
-    if constexpr (isExceptionOperationResult<ResultType>) {
-#if ASSERT_ENABLED
-        Jump ok = branchPtr(Equal, AbsoluteAddress(vm().addressOfException()), operationExceptionRegister<ResultType>());
-        breakpoint();
-        ok.link(this);
-#endif
-        exceptionCheck(branchTestPtr(NonZero, operationExceptionRegister<ResultType>()));
-    } else
-        exceptionCheck();
+    exceptionCheckAfterCall<OperationType>();
 }
 
 template<typename OperationType>
-ALWAYS_INLINE MacroAssembler::Call JIT::appendCallSetJSValueResult(const CodePtr<CFunctionPtrTag> function, VirtualRegister dst)
+ALWAYS_INLINE void JIT::appendCallSetJSValueResult(const CodePtr<CFunctionPtrTag> function, VirtualRegister dst)
 {
     updateTopCallFrame();
-    MacroAssembler::Call call = appendCall(function);
-    emitPutVirtualRegister(dst, returnValueJSR);
-    return call;
+    appendCall(function);
+    emitPutVirtualRegister(dst, returnValueGPR);
 }
 
 template<typename OperationType>
@@ -143,39 +137,37 @@ ALWAYS_INLINE void JIT::appendCallSetJSValueResult(Address function, VirtualRegi
 {
     updateTopCallFrame();
     appendCall(function);
-    emitPutVirtualRegister(dst, returnValueJSR);
+    emitPutVirtualRegister(dst, returnValueGPR);
 }
 
 template<typename OperationType>
-ALWAYS_INLINE MacroAssembler::Call JIT::appendCallWithExceptionCheckSetJSValueResult(const CodePtr<CFunctionPtrTag> function, VirtualRegister dst)
+ALWAYS_INLINE void JIT::appendCallWithExceptionCheckSetJSValueResult(const CodePtr<CFunctionPtrTag> function, VirtualRegister dst)
 {
-    MacroAssembler::Call call = appendCallWithExceptionCheck<OperationType>(function);
-    emitPutVirtualRegister(dst, returnValueJSR);
-    return call;
+    appendCallWithExceptionCheck<OperationType>(function);
+    emitPutVirtualRegister(dst, returnValueGPR);
 }
 
 template<typename OperationType>
 ALWAYS_INLINE void JIT::appendCallWithExceptionCheckSetJSValueResult(Address function, VirtualRegister dst)
 {
     appendCallWithExceptionCheck<OperationType>(function);
-    emitPutVirtualRegister(dst, returnValueJSR);
+    emitPutVirtualRegister(dst, returnValueGPR);
 }
 
 template<typename OperationType, typename Bytecode>
-ALWAYS_INLINE MacroAssembler::Call JIT::appendCallWithExceptionCheckSetJSValueResultWithProfile(const Bytecode& bytecode, const CodePtr<CFunctionPtrTag> function, VirtualRegister dst)
+ALWAYS_INLINE void JIT::appendCallWithExceptionCheckSetJSValueResultWithProfile(const Bytecode& bytecode, const CodePtr<CFunctionPtrTag> function, VirtualRegister dst)
 {
-    MacroAssembler::Call call = appendCallWithExceptionCheck<OperationType>(function);
-    emitValueProfilingSite(bytecode, returnValueJSR);
-    emitPutVirtualRegister(dst, returnValueJSR);
-    return call;
+    appendCallWithExceptionCheck<OperationType>(function);
+    emitValueProfilingSite(bytecode, returnValueGPR);
+    emitPutVirtualRegister(dst, returnValueGPR);
 }
 
 template<typename OperationType, typename Bytecode>
 ALWAYS_INLINE void JIT::appendCallWithExceptionCheckSetJSValueResultWithProfile(const Bytecode& bytecode, Address function, VirtualRegister dst)
 {
     appendCallWithExceptionCheck<OperationType>(function);
-    emitValueProfilingSite(bytecode, returnValueJSR);
-    emitPutVirtualRegister(dst, returnValueJSR);
+    emitValueProfilingSite(bytecode, returnValueGPR);
+    emitPutVirtualRegister(dst, returnValueGPR);
 }
 
 ALWAYS_INLINE void JIT::linkAllSlowCasesUpToBytecodeIndex(Vector<SlowCaseEntry>& slowCases, Vector<SlowCaseEntry>::iterator& iter, BytecodeIndex bytecodeIndex)
@@ -275,7 +267,7 @@ ALWAYS_INLINE void JIT::emitJumpSlowToHot(Jump jump, int relativeOffset)
 {
     ASSERT(m_bytecodeIndex); // This method should only be called during hot/cold path generation, so that m_bytecodeIndex is set.
 
-    jump.linkTo(m_labels[m_bytecodeIndex.offset() + relativeOffset], this);
+    jump.linkTo(borrow(m_labels)[m_bytecodeIndex.offset() + relativeOffset], this);
 }
 
 #if ENABLE(SAMPLING_FLAGS)
@@ -310,18 +302,41 @@ ALWAYS_INLINE bool JIT::isOperandConstantChar(VirtualRegister src)
     return getConstantOperand(src).isString() && asString(getConstantOperand(src).asCell())->length() == 1;
 }
 
-template<typename Bytecode>
-inline void JIT::emitValueProfilingSite(const Bytecode& bytecode, BytecodeIndex bytecodeIndex, JSValueRegs value)
+ALWAYS_INLINE bool JIT::isOperandConstantBoolean(VirtualRegister src)
+{
+    if (!src.isConstant())
+        return false;
+    if (m_unlinkedCodeBlock->constantSourceCodeRepresentation(src) == SourceCodeRepresentation::LinkTimeConstant)
+        return false;
+    return getConstantOperand(src).isBoolean();
+}
+
+ALWAYS_INLINE std::optional<JIT::BooleanLiteralEquality> JIT::booleanLiteralEquality(VirtualRegister lhs, VirtualRegister rhs)
+{
+    if (isOperandConstantBoolean(rhs))
+        return BooleanLiteralEquality { lhs, getConstantOperand(rhs).asBoolean() };
+    if (isOperandConstantBoolean(lhs))
+        return BooleanLiteralEquality { rhs, getConstantOperand(lhs).asBoolean() };
+    return std::nullopt;
+}
+
+inline void JIT::emitValueProfilingSite(unsigned profileOffset, GPRReg value)
 {
     if (!shouldEmitProfiling())
         return;
 
-    ptrdiff_t offset = -static_cast<ptrdiff_t>(valueProfileOffsetFor<Bytecode>(bytecode, bytecodeIndex.checkpoint())) * sizeof(ValueProfile) + ValueProfile::offsetOfFirstBucket() - sizeof(UnlinkedMetadataTable::LinkingData);
+    ptrdiff_t offset = -static_cast<ptrdiff_t>(profileOffset) * sizeof(ValueProfile) + ValueProfile::offsetOfFirstBucket() - sizeof(UnlinkedMetadataTable::LinkingData);
     storeValue(value, Address(GPRInfo::metadataTableRegister, offset));
 }
 
 template<typename Bytecode>
-inline void JIT::emitValueProfilingSite(const Bytecode& bytecode, JSValueRegs value)
+inline void JIT::emitValueProfilingSite(const Bytecode& bytecode, BytecodeIndex bytecodeIndex, GPRReg value)
+{
+    emitValueProfilingSite(valueProfileOffsetFor<Bytecode>(bytecode, bytecodeIndex.checkpoint()), value);
+}
+
+template<typename Bytecode>
+inline void JIT::emitValueProfilingSite(const Bytecode& bytecode, GPRReg value)
 {
     emitValueProfilingSite(bytecode, m_bytecodeIndex, value);
 }
@@ -354,19 +369,16 @@ ALWAYS_INLINE int32_t JIT::getOperandConstantInt(VirtualRegister src)
     return getConstantOperand(src).asInt32();
 }
 
-#if USE(JSVALUE64)
 ALWAYS_INLINE double JIT::getOperandConstantDouble(VirtualRegister src)
 {
     return getConstantOperand(src).asDouble();
 }
-#endif
 
-ALWAYS_INLINE void JIT::emitGetVirtualRegister(VirtualRegister src, JSValueRegs dst)
+ALWAYS_INLINE void JIT::emitLoadVirtualRegister(VirtualRegister src, GPRReg dst)
 {
-    ASSERT(m_bytecodeIndex); // This method should only be called during hot/cold path generation, so that m_bytecodeIndex is set.
     if (src.isConstant()) {
         if (m_profiledCodeBlock->isConstantOwnedByUnlinkedCodeBlock(src))
-            moveValue(m_unlinkedCodeBlock->getConstant(src), dst);
+            moveValue(m_unlinkedCodeBlock->getConstant(src), dst, HaveTagRegisters);
         else
             loadCodeBlockConstant(src, dst);
         return;
@@ -374,84 +386,59 @@ ALWAYS_INLINE void JIT::emitGetVirtualRegister(VirtualRegister src, JSValueRegs 
     loadValue(addressFor(src), dst);
 }
 
-ALWAYS_INLINE void JIT::emitPutVirtualRegister(VirtualRegister dst, JSValueRegs from)
+ALWAYS_INLINE void JIT::emitGetVirtualRegister(VirtualRegister src, GPRReg dst)
+{
+    ASSERT(m_bytecodeIndex); // This method should only be called during hot/cold path generation, so that m_bytecodeIndex is set.
+    if (m_reusableResult) {
+        emitGetVirtualRegisterWithReusableResult(src, dst);
+        return;
+    }
+    emitLoadVirtualRegister(src, dst);
+}
+
+ALWAYS_INLINE bool JIT::canHoldResultAcrossBytecodes(GPRReg gpr)
+{
+    return GPRInfo::toIndex(gpr) != GPRInfo::InvalidIndex
+        && !RegisterSet::llintBaselineCalleeSaveRegisters().contains(gpr);
+}
+
+ALWAYS_INLINE void JIT::emitPutVirtualRegister(VirtualRegister dst, GPRReg from)
 {
     storeValue(from, addressFor(dst));
+    noteVirtualRegisterIsInRegister(dst, from);
 }
 
-ALWAYS_INLINE void JIT::emitGetVirtualRegisterPayload(VirtualRegister src, RegisterID dst)
+ALWAYS_INLINE void JIT::noteVirtualRegisterIsInRegister(VirtualRegister virtualRegister, GPRReg gpr)
 {
-#if USE(JSVALUE64)
-    emitGetVirtualRegister(src, JSValueRegs { dst });
-#elif USE(JSVALUE32_64)
-    ASSERT(m_bytecodeIndex); // This method should only be called during hot/cold path generation, so that m_bytecodeIndex is set.
-    if (src.isConstant()) {
-        if (m_profiledCodeBlock->isConstantOwnedByUnlinkedCodeBlock(src))
-            move(Imm32(m_unlinkedCodeBlock->getConstant(src).payload()), dst);
-        else
-            loadCodeBlockConstantPayload(src, dst);
-        return;
-    }
-    load32(payloadFor(src), dst);
-#endif
+    if (canHoldResultAcrossBytecodes(gpr))
+        m_resultInRegister = ResultInRegister { virtualRegister, gpr, fallThroughPoint() };
 }
 
-#if USE(JSVALUE32_64)
-ALWAYS_INLINE void JIT::emitGetVirtualRegisterTag(VirtualRegister src, RegisterID dst)
-{
-    ASSERT(m_bytecodeIndex); // This method should only be called during hot/cold path generation, so that m_bytecodeIndex is set.
-    if (src.isConstant()) {
-        if (m_profiledCodeBlock->isConstantOwnedByUnlinkedCodeBlock(src))
-            move(Imm32(m_unlinkedCodeBlock->getConstant(src).tag()), dst);
-        else
-            loadCodeBlockConstantTag(src, dst);
-        return;
-    }
-    load32(tagFor(src), dst);
-}
-
-#elif USE(JSVALUE64)
-ALWAYS_INLINE void JIT::emitGetVirtualRegister(VirtualRegister src, RegisterID dst)
-{
-    emitGetVirtualRegister(src, JSValueRegs { dst });
-}
-
-ALWAYS_INLINE void JIT::emitPutVirtualRegister(VirtualRegister dst, RegisterID from)
-{
-    emitPutVirtualRegister(dst, JSValueRegs { from });
-}
-
-ALWAYS_INLINE JIT::Jump JIT::emitJumpIfNotInt(RegisterID reg1, RegisterID reg2, RegisterID scratch)
+ALWAYS_INLINE JIT::Jump JIT::emitJumpIfNotInt(GPRReg reg1, GPRReg reg2, GPRReg scratch)
 {
     and64(reg1, reg2, scratch);
     return branchIfNotInt32(scratch);
 }
 
-ALWAYS_INLINE void JIT::emitJumpSlowCaseIfNotInt(RegisterID reg1, RegisterID reg2, RegisterID scratch)
+ALWAYS_INLINE void JIT::emitJumpSlowCaseIfNotInt(GPRReg reg1, GPRReg reg2, GPRReg scratch)
 {
     addSlowCase(emitJumpIfNotInt(reg1, reg2, scratch));
 }
 
-ALWAYS_INLINE void JIT::emitJumpSlowCaseIfNotInt(RegisterID gpr)
+ALWAYS_INLINE void JIT::emitJumpSlowCaseIfNotInt(GPRReg gpr)
 {
-    emitJumpSlowCaseIfNotInt(JSValueRegs { gpr });
-}
-#endif
-
-ALWAYS_INLINE void JIT::emitJumpSlowCaseIfNotInt(JSValueRegs jsr)
-{
-    addSlowCase(branchIfNotInt32(jsr));
+    addSlowCase(branchIfNotInt32(gpr));
 }
 
-ALWAYS_INLINE void JIT::emitJumpSlowCaseIfNotJSCell(JSValueRegs reg)
+ALWAYS_INLINE void JIT::emitJumpSlowCaseIfNotJSCell(GPRReg reg)
 {
     addSlowCase(branchIfNotCell(reg));
 }
 
-ALWAYS_INLINE void JIT::emitJumpSlowCaseIfNotJSCell(JSValueRegs jsReg, VirtualRegister vReg)
+ALWAYS_INLINE void JIT::emitJumpSlowCaseIfNotJSCell(GPRReg gpr, VirtualRegister vReg)
 {
     if (!isKnownCell(vReg))
-        emitJumpSlowCaseIfNotJSCell(jsReg);
+        emitJumpSlowCaseIfNotJSCell(gpr);
 }
 
 ALWAYS_INLINE int JIT::jumpTarget(const JSInstruction* instruction, int target)
@@ -530,6 +517,12 @@ template <typename Bytecode>
 ALWAYS_INLINE void JIT::loadPtrFromMetadata(const Bytecode& bytecode, size_t offset, GPRReg result)
 {
     loadPtr(Address(GPRInfo::metadataTableRegister, m_profiledCodeBlock->metadataTable()->offsetInMetadataTable(bytecode) + offset), result);
+}
+
+template <typename Bytecode>
+ALWAYS_INLINE void JIT::loadPairPtrFromMetadata(const Bytecode& bytecode, size_t offset, GPRReg result1, GPRReg result2)
+{
+    loadPairPtr(Address(GPRInfo::metadataTableRegister, m_profiledCodeBlock->metadataTable()->offsetInMetadataTable(bytecode) + offset), result1, result2);
 }
 
 template <typename Bytecode>
@@ -616,33 +609,13 @@ ALWAYS_INLINE static void loadAddrOfCodeBlockConstantBuffer(JIT &jit, GPRReg dst
     jit.loadPtr(JIT::Address(dst, CodeBlock::offsetOfConstantsVectorBuffer()), dst);
 }
 
-ALWAYS_INLINE void JIT::loadCodeBlockConstant(VirtualRegister constant, JSValueRegs dst)
-{
-    RELEASE_ASSERT(constant.isConstant());
-    loadAddrOfCodeBlockConstantBuffer(*this, dst.payloadGPR());
-    loadValue(Address(dst.payloadGPR(), constant.toConstantIndex() * sizeof(Register)), dst);
-}
-
-ALWAYS_INLINE void JIT::loadCodeBlockConstantPayload(VirtualRegister constant, RegisterID dst)
+ALWAYS_INLINE void JIT::loadCodeBlockConstant(VirtualRegister constant, GPRReg dst)
 {
     RELEASE_ASSERT(constant.isConstant());
     loadAddrOfCodeBlockConstantBuffer(*this, dst);
-    Address address(dst, constant.toConstantIndex() * sizeof(Register));
-#if USE(JSVALUE64)
-    load64(address, dst);
-#elif USE(JSVALUE32_64)
-    load32(address.withOffset(PayloadOffset), dst);
-#endif
+    loadValue(Address(dst, constant.toConstantIndex() * sizeof(Register)), dst);
 }
 
-#if USE(JSVALUE32_64)
-ALWAYS_INLINE void JIT::loadCodeBlockConstantTag(VirtualRegister constant, RegisterID dst)
-{
-    RELEASE_ASSERT(constant.isConstant());
-    loadAddrOfCodeBlockConstantBuffer(*this, dst);
-    load32(Address(dst, constant.toConstantIndex() * sizeof(Register) + TagOffset), dst);
-}
-#endif
 
 } // namespace JSC
 

@@ -104,6 +104,7 @@ BIGNUMPtr convertToBigNumber(const Vector<uint8_t>& bytes)
     return BIGNUMPtr(BN_bin2bn(bytes.span().data(), bytes.size(), nullptr));
 }
 
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
 bool AESKey::setKey(const Vector<uint8_t>& key, int enc)
 {
     size_t keySize = key.size() * 8;
@@ -128,7 +129,35 @@ bool AESKey::setKey(const Vector<uint8_t>& key, int enc)
 
 AESKey::~AESKey()
 {
-    memset(&m_key, 0, sizeof m_key);
+    secureZeroBytes(m_key);
 }
+#endif
+
+#if HAVE(OPENSSL_OKP)
+
+int okpPKeyType(CryptoKeyOKP::NamedCurve curve)
+{
+    switch (curve) {
+    case CryptoKeyOKP::NamedCurve::X25519:
+        return EVP_PKEY_X25519;
+    case CryptoKeyOKP::NamedCurve::Ed25519:
+        return EVP_PKEY_ED25519;
+    }
+
+    ASSERT_NOT_REACHED();
+    return EVP_PKEY_NONE;
+}
+
+EvpPKeyPtr createOKPPrivateKey(CryptoKeyOKP::NamedCurve curve, std::span<const uint8_t> privateKey)
+{
+    return EvpPKeyPtr(EVP_PKEY_new_raw_private_key(okpPKeyType(curve), nullptr, privateKey.data(), privateKey.size()));
+}
+
+EvpPKeyPtr createOKPPublicKey(CryptoKeyOKP::NamedCurve curve, std::span<const uint8_t> publicKey)
+{
+    return EvpPKeyPtr(EVP_PKEY_new_raw_public_key(okpPKeyType(curve), nullptr, publicKey.data(), publicKey.size()));
+}
+
+#endif // HAVE(OPENSSL_OKP)
 
 } // namespace WebCore

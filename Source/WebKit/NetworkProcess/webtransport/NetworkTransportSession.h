@@ -30,6 +30,7 @@
 #include "WebPageProxyIdentifier.h"
 #include <WebCore/ProcessQualified.h>
 #include <WebCore/WebTransportOptions.h>
+#include <wtf/CompletionHandler.h>
 #include <wtf/Identified.h>
 #include <wtf/RefCounted.h>
 #include <wtf/TZoneMalloc.h>
@@ -48,8 +49,8 @@ struct WebTransportReceiveStreamStats;
 struct WebTransportSendGroupIdentifierType;
 struct WebTransportSendStreamStats;
 struct WebTransportStreamIdentifierType;
-using WebTransportSendGroupIdentifier = ObjectIdentifier<WebTransportSendGroupIdentifierType>;
-using WebTransportStreamIdentifier = ObjectIdentifier<WebTransportStreamIdentifierType>;
+using WebTransportSendGroupIdentifier = AtomicObjectIdentifier<WebTransportSendGroupIdentifierType>;
+using WebTransportStreamIdentifier = AtomicObjectIdentifier<WebTransportStreamIdentifierType>;
 using WebTransportSessionErrorCode = uint32_t;
 using WebTransportStreamErrorCode = uint64_t;
 }
@@ -68,7 +69,7 @@ using WebTransportSessionIdentifier = AtomicObjectIdentifier<WebTransportSession
 class NetworkTransportSession : public RefCounted<NetworkTransportSession>, public IPC::MessageReceiver, public IPC::MessageSender {
     WTF_MAKE_TZONE_ALLOCATED(NetworkTransportSession);
 public:
-    static RefPtr<NetworkTransportSession> create(NetworkConnectionToWebProcess&, WebTransportSessionIdentifier, URL&&, WebCore::WebTransportOptions&&, WebKit::WebPageProxyIdentifier&&, WebCore::ClientOrigin&&);
+    static RefPtr<NetworkTransportSession> create(NetworkConnectionToWebProcess&, WebTransportSessionIdentifier, URL&&, WebCore::WebTransportOptions&&, Vector<KeyValuePair<String, String>>&&, WebKit::WebPageProxyIdentifier&&, WebCore::ClientOrigin&&);
 
     ~NetworkTransportSession();
 
@@ -84,14 +85,15 @@ public:
     void getSendStreamStats(WebCore::WebTransportStreamIdentifier, CompletionHandler<void(std::optional<WebCore::WebTransportSendStreamStats>&&)>&&);
     void getReceiveStreamStats(WebCore::WebTransportStreamIdentifier, CompletionHandler<void(std::optional<WebCore::WebTransportReceiveStreamStats>&&)>&&);
     void getSendGroupStats(WebCore::WebTransportSendGroupIdentifier, CompletionHandler<void(std::optional<WebCore::WebTransportSendStreamStats>&&)>&&);
+    void exportKeyingMaterial(std::span<const uint8_t> label, std::span<const uint8_t> context, uint32_t outputLength, CompletionHandler<void(std::optional<Vector<uint8_t>>)>&&);
     void destroyOutgoingUnidirectionalStream(WebCore::WebTransportStreamIdentifier);
     void destroyBidirectionalStream(WebCore::WebTransportStreamIdentifier);
     void streamSendBytes(WebCore::WebTransportStreamIdentifier, std::span<const uint8_t>, bool withFin, CompletionHandler<void(std::optional<WebCore::Exception>&&)>&&);
-    void terminate(WebCore::WebTransportSessionErrorCode, CString&&);
-    void NODELETE datagramIncomingMaxAgeUpdated(std::optional<double>);
-    void NODELETE datagramOutgoingMaxAgeUpdated(std::optional<double>);
-    void NODELETE incomingMaxBufferedDatagramsUpdated(uint32_t);
-    void NODELETE outgoingMaxBufferedDatagramsUpdated(uint32_t);
+    void terminate(WebCore::WebTransportSessionErrorCode, UTF8CString&&);
+    NODELETE void datagramIncomingMaxAgeUpdated(std::optional<double>);
+    NODELETE void datagramOutgoingMaxAgeUpdated(std::optional<double>);
+    NODELETE void incomingMaxBufferedDatagramsUpdated(uint32_t);
+    NODELETE void outgoingMaxBufferedDatagramsUpdated(uint32_t);
 
     void receiveDatagram(std::span<const uint8_t>, bool, std::optional<WebCore::Exception>&&);
     void streamReceiveBytes(WebCore::WebTransportStreamIdentifier, std::span<const uint8_t>, bool, std::optional<WebCore::Exception>&&);
@@ -105,12 +107,13 @@ public:
     void destroyStream(WebCore::WebTransportStreamIdentifier, std::optional<WebCore::WebTransportStreamErrorCode>);
 
     void didReceiveMessage(IPC::Connection&, IPC::Decoder&) final;
-    std::optional<SharedPreferencesForWebProcess> NODELETE sharedPreferencesForWebProcess() const;
+    NODELETE std::optional<SharedPreferencesForWebProcess> sharedPreferencesForWebProcess() const;
     bool isSessionClosed() const;
 private:
-#if PLATFORM(COCOA)
+#if PLATFORM(COCOA) && HAVE(WEBTRANSPORT)
     static Ref<NetworkTransportSession> create(NetworkConnectionToWebProcess&, WebTransportSessionIdentifier, WebCore::WebTransportOptions&&, nw_connection_group_t, nw_endpoint_t);
     NetworkTransportSession(NetworkConnectionToWebProcess&, WebTransportSessionIdentifier, WebCore::WebTransportOptions&&, nw_connection_group_t, nw_endpoint_t);
+    RetainPtr<sec_protocol_metadata_t> securityMetadata() const;
 #else
     NetworkTransportSession();
 #endif
@@ -121,7 +124,8 @@ private:
     void setupDatagramConnection(CompletionHandler<void(std::optional<WebCore::WebTransportConnectionInfo>&&)>&&);
     void receiveDatagramLoop();
     void createStream(NetworkTransportStreamType, CompletionHandler<void(std::optional<WebCore::WebTransportStreamIdentifier>)>&&);
-    void completeStatsRequestsAfterInitialization(std::optional<Seconds>);
+    void completeRequestsAfterInitialization(std::optional<Seconds>);
+    void cancelConnections();
 
     HashMap<WebCore::WebTransportStreamIdentifier, Ref<NetworkTransportStream>> m_streams;
     WeakPtr<NetworkConnectionToWebProcess> m_connectionToWebProcess;
@@ -130,20 +134,32 @@ private:
     HashMap<WebCore::WebTransportSendGroupIdentifier, uint64_t> m_datagramBytesSent;
     uint64_t m_datagramBytesReceived { 0 };
 
+    struct StreamRequestBeforeInitialization {
+        NetworkTransportStreamType streamType;
+        CompletionHandler<void(std::optional<WebCore::WebTransportStreamIdentifier>)> completionHandler;
+    };
+    Vector<StreamRequestBeforeInitialization> m_streamRequestsBeforeInitialization;
+    Vector<CompletionHandler<void(std::optional<WebCore::WebTransportConnectionStats>&&)>> m_statsRequestsBeforeInitialization;
+    struct ExportKeyingMaterialRequestBeforeInitialization {
+        Vector<uint8_t> label;
+        Vector<uint8_t> context;
+        uint32_t outputLength;
+        CompletionHandler<void(std::optional<Vector<uint8_t>>)> completionHandler;
+    };
+    Vector<ExportKeyingMaterialRequestBeforeInitialization> m_exportKeyingMaterialRequestsBeforeInitialization;
+
     uint64_t m_bytesSentOnClosedStreams { 0 };
     uint64_t m_bytesReceivedOnClosedStreams { 0 };
-    Seconds m_initializationTime;
     enum class InitializationState : uint8_t {
         Waiting,
         Succeeded,
         Failed
     } m_initializationState { InitializationState::Waiting };
-    Vector<CompletionHandler<void(std::optional<WebCore::WebTransportConnectionStats>&&)>> m_statsRequestsBeforeInitialization;
 
 #if PLATFORM(COCOA)
     const RetainPtr<nw_connection_group_t> m_connectionGroup;
     const RetainPtr<nw_endpoint_t> m_endpoint;
-    RetainPtr<nw_connection_t> m_datagramConnection;
+    const RetainPtr<nw_connection_t> m_datagramConnection;
     RetainPtr<nw_protocol_metadata_t> m_sessionMetadata;
 #endif
 };

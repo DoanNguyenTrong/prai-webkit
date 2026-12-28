@@ -25,7 +25,6 @@
 
 #pragma once
 
-#include <JavaScriptCore/WasmName.h>
 #include <JavaScriptCore/WasmNameSection.h>
 #include <wtf/RefPtr.h>
 #include <wtf/StdLibExtras.h>
@@ -45,43 +44,23 @@ struct IndexOrName {
     friend class JSC::LLIntOffsetsExtractor;
     typedef size_t Index;
 
-private:
-#if USE(JSVALUE32_64)
-    enum class Kind : uint8_t {
-        Empty,
-        Index,
-        Name
-    };
-#endif
 public:
 
     IndexOrName()
     {
-#if USE(JSVALUE64)
         m_indexName.index = emptyTag;
-#elif USE(JSVALUE32_64)
-        m_kind = Kind::Empty;
-#endif
     }
 
-    IndexOrName(Index, std::pair<const Name*, RefPtr<NameSection>>&&);
+    IndexOrName(Index, std::pair<const String*, RefPtr<NameSection>>&&);
 
     bool isEmpty() const
     {
-#if USE(JSVALUE64)
         return std::bit_cast<Index>(m_indexName) & emptyTag;
-#elif USE(JSVALUE32_64)
-        return m_kind == Kind::Empty;
-#endif
     }
 
     bool isIndex() const
     {
-#if USE(JSVALUE64)
         return std::bit_cast<Index>(m_indexName) & indexTag;
-#elif USE(JSVALUE32_64)
-        return m_kind == Kind::Index;
-#endif
     }
 
     bool isName() const
@@ -92,26 +71,20 @@ public:
     Index index() const
     {
         ASSERT(isIndex());
-#if USE(JSVALUE64)
         return m_indexName.index & ~indexTag;
-#elif USE(JSVALUE32_64)
-        return m_indexName.index;
-#endif
     }
 
-    const Name* name() const
+    const String* name() const
     {
         ASSERT(isName());
         return m_indexName.name;
     }
 
-    const std::span<const char8_t> moduleName() const
+    const String& moduleName() const
     {
-        if (nameSection()->moduleName.size())
-            return nameSection()->moduleName.span();
-        if (nameSection()->moduleHash.size())
-            return nameSection()->moduleHash.span();
-        return std::span<const char8_t>();
+        if (!nameSection()->moduleName.isEmpty())
+            return nameSection()->moduleName;
+        return nameSection()->moduleHash;
     }
 
     NameSection* nameSection() const { return m_nameSection.get(); }
@@ -120,23 +93,18 @@ public:
 private:
     union {
         Index index;
-        const Name* name;
+        const String* name;
     } m_indexName;
     RefPtr<NameSection> m_nameSection;
 
-#if USE(JSVALUE64)
     public:
     // Use the top bits as tags. Neither pointers nor the function index space should use them.
     static constexpr Index indexTag = 1ull << (CHAR_BIT * sizeof(Index) - 1);
     static constexpr Index emptyTag = 1ull << (CHAR_BIT * sizeof(Index) - 2);
     static constexpr Index allTags = indexTag | emptyTag;
     private:
-#elif USE(JSVALUE32_64)
-    // Use an explicit tag as pointers might have high bits set
-    Kind m_kind;
-#endif
 };
 
-String makeString(const IndexOrName&);
+RefPtr<StringImpl> makeString(const IndexOrName&);
 
 } } // namespace JSC::Wasm

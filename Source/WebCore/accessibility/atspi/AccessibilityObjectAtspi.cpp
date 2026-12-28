@@ -32,7 +32,7 @@
 #include "RenderAncestorIterator.h"
 #include "RenderBlock.h"
 #include "RenderElementInlines.h"
-#include "RenderInline.h"
+#include "RenderListItem.h"
 #include "RenderObject.h"
 #include "RenderTableCell.h"
 #include "RenderText.h"
@@ -40,8 +40,15 @@
 #include "TextIterator.h"
 #include <glib/gi18n-lib.h>
 #include <wtf/UUID.h>
+#include <wtf/glib/GLibExtras.h>
 
 namespace WebCore {
+
+static bool isImageListMarker(const RenderObject& renderer)
+{
+    CheckedPtr listItem = RenderListItem::listItemForMarker(renderer);
+    return listItem && listItem->markerImage();
+}
 
 Ref<AccessibilityObjectAtspi> AccessibilityObjectAtspi::create(AXCoreObject* coreObject, AccessibilityRootAtspi* root)
 {
@@ -75,7 +82,8 @@ OptionSet<AccessibilityObjectAtspi::Interface> AccessibilityObjectAtspi::interfa
     else if (!coreObject.isWebArea()) {
         if (coreObject.role() != AccessibilityRole::Table) {
             interfaces.add(Interface::Hypertext);
-            if ((renderer && renderer->childrenInline()) || roleIsTextType(coreObject.role()) || coreObject.isMathToken())
+            // Buttons don't expose their label as text.
+            if ((renderer && renderer->childrenInline() && !renderer->isRenderButton()) || roleIsTextType(coreObject.role()) || coreObject.isMathToken())
                 interfaces.add(Interface::Text);
         }
     }
@@ -98,14 +106,11 @@ OptionSet<AccessibilityObjectAtspi::Interface> AccessibilityObjectAtspi::interfa
     if (coreObject.isTable())
         interfaces.add(Interface::Table);
 
-    if (coreObject.role() == AccessibilityRole::Cell
-        || coreObject.role() == AccessibilityRole::GridCell
-        || coreObject.role() == AccessibilityRole::ColumnHeader
-        || coreObject.role() == AccessibilityRole::RowHeader)
+    if (coreObject.isTableCell())
         interfaces.add(Interface::TableCell);
 
     if (coreObject.role() == AccessibilityRole::ListMarker && renderer) {
-        if (renderer->isImage())
+        if (isImageListMarker(*renderer))
             interfaces.add(Interface::Image);
         else
             interfaces.add(Interface::Text);
@@ -388,7 +393,7 @@ GDBusInterfaceVTable AccessibilityObjectAtspi::s_accessibleFunctions = {
         if (!g_strcmp0(methodName, "GetRole"))
             g_dbus_method_invocation_return_value(invocation, g_variant_new("(u)", atspiObject->role()));
         else if (!g_strcmp0(methodName, "GetRoleName"))
-            g_dbus_method_invocation_return_value(invocation, g_variant_new("(s)", atspiObject->roleName().utf8().data()));
+            g_dbus_method_invocation_return_value(invocation, gVariantNew("(s)", makeUTF8CString(atspiObject->roleName())));
         else if (!g_strcmp0(methodName, "GetLocalizedRoleName"))
             g_dbus_method_invocation_return_value(invocation, g_variant_new("(s)", atspiObject->localizedRoleName()));
         else if (!g_strcmp0(methodName, "GetState")) {
@@ -412,7 +417,7 @@ GDBusInterfaceVTable AccessibilityObjectAtspi::s_accessibleFunctions = {
         else if (!g_strcmp0(methodName, "GetChildAtIndex")) {
             int index;
             g_variant_get(parameters, "(i)", &index);
-            auto* wrapper = index >= 0 ? atspiObject->childAt(index) : nullptr;
+            RefPtr wrapper = index >= 0 ? atspiObject->childAt(index) : nullptr;
             g_dbus_method_invocation_return_value(invocation, g_variant_new("(@(so))", wrapper ? wrapper->reference() : AccessibilityAtspi::singleton().nullReference()));
         } else if (!g_strcmp0(methodName, "GetChildren")) {
             GVariantBuilder builder = G_VARIANT_BUILDER_INIT(G_VARIANT_TYPE("a(so)"));
@@ -437,14 +442,14 @@ GDBusInterfaceVTable AccessibilityObjectAtspi::s_accessibleFunctions = {
         atspiObject->updateBackingStore();
 
         if (!g_strcmp0(propertyName, "Name"))
-            return g_variant_new_string(atspiObject->name().data());
+            return gVariantNewString(atspiObject->name());
         if (!g_strcmp0(propertyName, "Description"))
-            return g_variant_new_string(atspiObject->description().data());
+            return gVariantNewString(atspiObject->description());
         if (!g_strcmp0(propertyName, "Locale"))
-            return g_variant_new_string(atspiObject->locale().utf8().data());
+            return gVariantNewString(makeUTF8CString(atspiObject->locale()));
         if (!g_strcmp0(propertyName, "AccessibleId")) {
             auto objectID = atspiObject->m_coreObject->objectID();
-            return g_variant_new_string(atspiObject->m_coreObject ? String::number(objectID.toUInt64()).utf8().data() : "");
+            return gVariantNewString(atspiObject->m_coreObject ? UTF8CStringView { makeUTF8CString(String::number(objectID.toUInt64())) } : ""_s);
         }
         if (!g_strcmp0(propertyName, "Parent"))
             return atspiObject->parentReference();
@@ -512,7 +517,7 @@ const String& AccessibilityObjectAtspi::path()
 
 GVariant* AccessibilityObjectAtspi::reference()
 {
-    return g_variant_new("(so)", AccessibilityAtspi::singleton().uniqueName(), path().utf8().data());
+    return gVariantNew("(so)", AccessibilityAtspi::singleton().uniqueName(), makeUTF8CString(path()));
 }
 
 GVariant* AccessibilityObjectAtspi::hyperlinkReference()
@@ -522,7 +527,7 @@ GVariant* AccessibilityObjectAtspi::hyperlinkReference()
         m_hyperlinkPath = AccessibilityAtspi::singleton().registerHyperlink(*this, { { const_cast<GDBusInterfaceInfo*>(&webkit_hyperlink_interface), &s_hyperlinkFunctions } });
     }
 
-    return g_variant_new("(so)", AccessibilityAtspi::singleton().uniqueName(), m_hyperlinkPath.utf8().data());
+    return gVariantNew("(so)", AccessibilityAtspi::singleton().uniqueName(), makeUTF8CString(m_hyperlinkPath));
 }
 
 void AccessibilityObjectAtspi::setParent(std::optional<AccessibilityObjectAtspi*> atspiParent)
@@ -576,7 +581,7 @@ unsigned AccessibilityObjectAtspi::childCount() const
     return m_coreObject ? m_coreObject->children().size() : 0;
 }
 
-AccessibilityObjectAtspi* AccessibilityObjectAtspi::childAt(unsigned index) const
+RefPtr<AccessibilityObjectAtspi> AccessibilityObjectAtspi::childAt(unsigned index) const
 {
     if (!m_coreObject)
         return nullptr;
@@ -641,15 +646,15 @@ int AccessibilityObjectAtspi::indexInParentForChildrenChanged(AccessibilityAtspi
     return indexInParent();
 }
 
-CString AccessibilityObjectAtspi::name() const
+UTF8CString AccessibilityObjectAtspi::name() const
 {
     if (!m_coreObject)
-        return "";
+        return ""_s;
 
     if (m_coreObject->role() == AccessibilityRole::ListBoxOption || m_coreObject->role() == AccessibilityRole::MenuListOption) {
         auto value = m_coreObject->stringValue();
         if (!value.isEmpty())
-            return value.utf8();
+            return makeUTF8CString(value);
     }
 
     Vector<AccessibilityText> textOrder;
@@ -666,16 +671,16 @@ CString AccessibilityObjectAtspi::name() const
         // in the order defined by that spec. So take the first thing that our platform
         // does not expose via the AtkObject description.
         if (text.textSource != AccessibilityTextSource::Help && text.textSource != AccessibilityTextSource::Summary)
-            return text.text.utf8();
+            return makeUTF8CString(text.text);
     }
 
-    return "";
+    return ""_s;
 }
 
-CString AccessibilityObjectAtspi::description() const
+UTF8CString AccessibilityObjectAtspi::description() const
 {
     if (!m_coreObject)
-        return "";
+        return ""_s;
 
     Vector<AccessibilityText> textOrder;
     m_coreObject->accessibilityText(textOrder);
@@ -686,17 +691,17 @@ CString AccessibilityObjectAtspi::description() const
         // in the order defined by that spec. So take the first thing that our platform
         // does not expose via the AtkObject name.
         if (text.textSource == AccessibilityTextSource::Help || text.textSource == AccessibilityTextSource::Summary)
-            return text.text.utf8();
+            return makeUTF8CString(text.text);
 
         // If there is no other text alternative, the title tag contents will have been
         // used for the AtkObject name. We don't want to duplicate it here.
         if (text.textSource == AccessibilityTextSource::TitleTag && nameTextAvailable)
-            return text.text.utf8();
+            return makeUTF8CString(text.text);
 
         nameTextAvailable = true;
     }
 
-    return "";
+    return ""_s;
 }
 
 String AccessibilityObjectAtspi::locale() const
@@ -718,6 +723,33 @@ static bool shouldIncludeOrientationState(const AXCoreObject& coreObject)
         || coreObject.isTabList()
         || coreObject.isToolbar()
         || coreObject.isSlider();
+}
+
+RefPtr<AccessibilityObjectAtspi> AccessibilityObjectAtspi::focusableAncestor() const
+{
+    if (!m_coreObject)
+        return nullptr;
+
+    auto ancestor = m_coreObject->focusableAncestor();
+    return ancestor ? ancestor->wrapper() : nullptr;
+}
+
+RefPtr<AccessibilityObjectAtspi> AccessibilityObjectAtspi::editableAncestor() const
+{
+    if (!m_coreObject)
+        return nullptr;
+
+    auto ancestor = m_coreObject->editableAncestor();
+    return ancestor ? ancestor->wrapper() : nullptr;
+}
+
+RefPtr<AccessibilityObjectAtspi> AccessibilityObjectAtspi::highestEditableAncestor() const
+{
+    if (!m_coreObject)
+        return nullptr;
+
+    auto ancestor = m_coreObject->highestEditableAncestor();
+    return ancestor ? ancestor->wrapper() : nullptr;
 }
 
 OptionSet<Atspi::State> AccessibilityObjectAtspi::states() const
@@ -759,7 +791,7 @@ OptionSet<Atspi::State> AccessibilityObjectAtspi::states() const
         if (m_coreObject->supportsChecked())
             states.add(Atspi::State::Checkable);
 
-        if (m_coreObject->isTextControl() || m_coreObject->isNonNativeTextControl())
+        if (m_coreObject->isTextControl() || m_coreObject->isNonNativeTextControl() || m_coreObject->editableAncestor())
             states.add(Atspi::State::Editable);
     } else if (liveObject && liveObject->supportsReadOnly())
         states.add(Atspi::State::ReadOnly);
@@ -823,7 +855,7 @@ OptionSet<Atspi::State> AccessibilityObjectAtspi::states() const
     if (m_coreObject->isBusy())
         states.add(Atspi::State::Busy);
 
-    if (m_coreObject->invalidStatus() != "false"_s)
+    if (m_coreObject->invalidStatusIncludingInferred() != "false"_s)
         states.add(Atspi::State::InvalidEntry);
 
     if (liveObject && liveObject->supportsAutoComplete() && liveObject->autoCompleteValue() != "none"_s)
@@ -1015,7 +1047,7 @@ HashMap<String, String> AccessibilityObjectAtspi::attributes() const
 void AccessibilityObjectAtspi::buildAttributes(GVariantBuilder* builder) const
 {
     for (const auto& it : attributes())
-        g_variant_builder_add(builder, "{ss}", it.key.utf8().data(), it.value.utf8().data());
+        gVariantBuilderAdd(builder, "{ss}", makeUTF8CString(it.key), makeUTF8CString(it.value));
 }
 
 RelationMap AccessibilityObjectAtspi::relationMap() const
@@ -1036,10 +1068,10 @@ RelationMap AccessibilityObjectAtspi::relationMap() const
 
     AccessibilityObject::AccessibilityChildrenVector ariaLabelledByElements;
     if (m_coreObject->isControl() || m_coreObject->isFieldset()) {
-        if (auto* label = m_coreObject->titleUIElement())
+        if (RefPtr label = m_coreObject->titleUIElement())
             ariaLabelledByElements.append(*label);
     } else if (m_coreObject->role() == AccessibilityRole::Legend) {
-        if (auto* renderFieldset = ancestorsOfType<RenderBlock>(*m_coreObject->renderer()).first()) {
+        if (auto* renderFieldset = ancestorOfType<RenderBlock>(*m_coreObject->renderer())) {
             if (renderFieldset->isFieldset())
                 ariaLabelledByElements.append(*downcast<AccessibilityObject>(m_coreObject)->axObjectCache()->getOrCreate(renderFieldset));
         }
@@ -1121,7 +1153,7 @@ void AccessibilityObjectAtspi::buildStates(GVariantBuilder* builder) const
 
 void AccessibilityObjectAtspi::serialize(GVariantBuilder* builder) const
 {
-    g_variant_builder_add(builder, "(so)", AccessibilityAtspi::singleton().uniqueName(), m_path.utf8().data());
+    gVariantBuilderAdd(builder, "(so)", AccessibilityAtspi::singleton().uniqueName(), makeUTF8CString(m_path));
     g_variant_builder_add(builder, "@(so)", AccessibilityAtspi::singleton().applicationReference());
     g_variant_builder_add(builder, "@(so)", parentReference());
 
@@ -1133,11 +1165,11 @@ void AccessibilityObjectAtspi::serialize(GVariantBuilder* builder) const
     buildInterfaces(&interfacesBuilder);
     g_variant_builder_add(builder, "@as", g_variant_new("as", &interfacesBuilder));
 
-    g_variant_builder_add(builder, "s", name().data());
+    gVariantBuilderAdd(builder, "s", name());
 
     g_variant_builder_add(builder, "u", role());
 
-    g_variant_builder_add(builder, "s", description().data());
+    gVariantBuilderAdd(builder, "s", description());
 
     GVariantBuilder statesBuilder = G_VARIANT_BUILDER_INIT(G_VARIANT_TYPE("au"));
     buildStates(&statesBuilder);
@@ -1168,7 +1200,7 @@ void AccessibilityObjectAtspi::stateChanged(const char* name, bool value)
     AccessibilityAtspi::singleton().stateChanged(*this, name, value);
 }
 
-void AccessibilityObjectAtspi::loadEvent(const char* event)
+void AccessibilityObjectAtspi::loadEvent(ASCIILiteral event)
 {
     AccessibilityAtspi::singleton().loadEvent(*this, event);
 }
@@ -1187,11 +1219,11 @@ std::optional<Atspi::Role> AccessibilityObjectAtspi::effectiveRole() const
         break;
     case AccessibilityRole::ListMarker: {
         auto* renderer = m_coreObject->renderer();
-        return renderer && renderer->isImage() ? Atspi::Role::Image : Atspi::Role::Text;
+        return renderer && isImageListMarker(*renderer) ? Atspi::Role::Image : Atspi::Role::Text;
     }
     case AccessibilityRole::MathElement:
-        if (m_coreObject->isMathRow())
-            return Atspi::Role::Panel;
+        if (m_coreObject->isMathRow() || liveObject->isMathEmpty())
+            return Atspi::Role::Section;
         if (m_coreObject->isMathTable())
             return Atspi::Role::Table;
         if (m_coreObject->isMathTableRow())
@@ -1212,7 +1244,7 @@ std::optional<Atspi::Role> AccessibilityObjectAtspi::effectiveRole() const
             || liveObject->isMathMultiscriptObject(AccessibilityMathMultiscriptObjectType::PreSuperscript)
             || liveObject->isMathMultiscriptObject(AccessibilityMathMultiscriptObjectType::PostSuperscript)))
             return Atspi::Role::Superscript;
-        if (m_coreObject->isMathToken())
+        if (m_coreObject->isMathToken() || liveObject->isMathText())
             return Atspi::Role::Static;
         break;
     case AccessibilityRole::ListItem: {
@@ -1405,7 +1437,9 @@ AccessibilityObjectInclusion AccessibilityObject::accessibilityPlatformIncludesO
         return AccessibilityObjectInclusion::IgnoreObject;
 
     // Entries and password fields have extraneous children which we want to ignore.
-    if (parent->isSecureField() || parent->isTextControl())
+    // Exclude content-editable regions since they can contain valid non-text
+    // descendants (e.g: a button).
+    if (parent->isSecureField() || (parent->isTextControl() && !parent->hasContentEditableAttributeSet()))
         return AccessibilityObjectInclusion::IgnoreObject;
 
     // We expose the slider as a whole but not its value indicator.
@@ -1432,7 +1466,7 @@ AccessibilityObjectInclusion AccessibilityObject::accessibilityPlatformIncludesO
     // We always want to include table cells (layout and CSS) that have rendered text content.
     if (is<RenderTableCell>(renderObject)) {
         for (const auto& child : childrenOfType<RenderObject>(downcast<RenderElement>(*renderObject))) {
-            if (is<RenderInline>(child) || is<RenderText>(child) || is<HTMLSpanElement>(child.node()))
+            if (child.isInlineBox() || is<RenderText>(child) || is<HTMLSpanElement>(child.node()))
                 return AccessibilityObjectInclusion::IncludeObject;
         }
         return AccessibilityObjectInclusion::DefaultBehavior;

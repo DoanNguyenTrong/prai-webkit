@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2022-2025 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -33,14 +33,11 @@
 #if ENABLE(WK_WEB_EXTENSIONS)
 
 #import "CocoaHelpers.h"
-#import "JSWebExtensionWrapper.h"
 #import "Logging.h"
 #import "WebExtensionAPITabs.h"
 #import "WebExtensionMessageSenderParameters.h"
-#import "WebFrame.h"
-#import <WebCore/Document.h>
-#import <WebCore/LocalFrameInlines.h>
 #import <objc/runtime.h>
+#import <wtf/cocoa/TypeCastsCocoa.h>
 
 #if PLATFORM(IOS_FAMILY)
 #import <UIKit/UIKit.h>
@@ -59,6 +56,7 @@ static NSString *classToClassString(Class classType, bool plural = false)
         [classTypeToSingularClassString setObject:@"null" forKey:NSNull.class];
         [classTypeToSingularClassString setObject:@"an array" forKey:NSArray.class];
         [classTypeToSingularClassString setObject:@"an object" forKey:NSDictionary.class];
+        [classTypeToSingularClassString setObject:@"a date" forKey:NSDate.class];
         return classTypeToSingularClassString;
     }();
     static NSMapTable<Class, NSString *> *classTypeToPluralClassString = [] {
@@ -70,6 +68,7 @@ static NSString *classToClassString(Class classType, bool plural = false)
         [classTypeToPluralClassString setObject:@"null values" forKey:NSNull.class];
         [classTypeToPluralClassString setObject:@"arrays" forKey:NSArray.class];
         [classTypeToPluralClassString setObject:@"objects" forKey:NSDictionary.class];
+        [classTypeToPluralClassString setObject:@"dates" forKey:NSDate.class];
         return classTypeToPluralClassString;
     }();
 
@@ -220,7 +219,7 @@ static bool validateSet(NSString *key, NSObject *value, NSOrderedSet *validClass
         arrayIsValid = true;
 
         addExpectedValueString(NSArray.class, [classOrArray firstObject]);
-        if (validateArray(key, value, classOrArray, nullptr))
+        if (validateArray(key, value, checked_objc_cast<NSArray>(classOrArray), nullptr))
             return true;
     }
 
@@ -315,11 +314,32 @@ bool validateObject(NSObject *object, NSString *sourceKey, id expectedValueType,
     return !errorString;
 }
 
-JSObjectRef toJSRejectedPromise(JSContextRef context, NSString *callingAPIName, NSString *sourceKey, NSString *underlyingErrorString)
+JSContext *toJSContext(JSContextRef context)
+{
+    ASSERT(context);
+    return [JSContext contextWithJSGlobalContextRef:JSContextGetGlobalContext(context)];
+}
+
+JSValue *toJSValue(JSContextRef context, JSValueRef value)
+{
+    ASSERT(context);
+
+    if (!value)
+        return nil;
+
+    return [JSValue valueWithJSValueRef:value inContext:toJSContext(context)];
+}
+
+static JSObjectRef toJSRejectedPromise(JSContextRef context, NSString *callingAPIName, NSString *sourceKey, NSString *underlyingErrorString)
 {
     auto *error = toJSValue(context, toJSError(context, callingAPIName, sourceKey, underlyingErrorString));
     auto *promise = [JSValue valueWithNewPromiseRejectedWithReason:error inContext:toJSContext(context)];
     return JSValueToObject(context, promise.JSValueRef, nullptr);
+}
+
+JSObjectRef toJSRejectedPromise(JSContextRef context, const String& callingAPIName, const String& sourceKey, const String& underlyingErrorString)
+{
+    return toJSRejectedPromise(context, callingAPIName.createNSString().get(), sourceKey.createNSString().get(), underlyingErrorString.createNSString().get());
 }
 
 NSString *toWebAPI(NSLocale *locale)
@@ -333,55 +353,6 @@ NSString *toWebAPI(NSLocale *locale)
     if (locale.countryCode.length)
         [result appendFormat:@"-%@", locale.countryCode];
     return [result copy];
-}
-
-size_t storageSizeOf(NSString *keyOrValue)
-{
-    // The size of a key is the length of the key string.
-    // The size of a value is the length of the JSON representation of the value.
-    // If keyOrValue represents a value we assume that the string is the JSON representation.
-    return [keyOrValue lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-}
-
-size_t storageSizeOf(NSDictionary<NSString *, NSString *> *keysAndValues)
-{
-    __block double storageSize = 0;
-    [keysAndValues enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
-        storageSize += storageSizeOf(key) + storageSizeOf(value);
-    }];
-
-    return storageSize;
-}
-
-bool anyItemsExceedQuota(NSDictionary *items, size_t quota, NSString **outKeyWithError)
-{
-    __block bool itemExceededQuota = false;
-    __block NSString *keyWithError;
-
-    [items enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
-        size_t sizeOfCurrentItem = storageSizeOf(key) + storageSizeOf(value);
-        if (sizeOfCurrentItem > quota) {
-            itemExceededQuota = true;
-            keyWithError = key;
-            *stop = YES;
-        }
-    }];
-
-    ASSERT(!itemExceededQuota || (itemExceededQuota && keyWithError));
-
-    if (outKeyWithError)
-        *outKeyWithError = keyWithError;
-
-    return itemExceededQuota;
-}
-
-Markable<WTF::UUID> toDocumentIdentifier(WebFrame& frame)
-{
-    auto* coreFrame = frame.coreLocalFrame();
-    auto* document = coreFrame ? coreFrame->document() : nullptr;
-    if (!document)
-        return { };
-    return document->identifier().object();
 }
 
 Vector<double> availableScreenScales()

@@ -87,17 +87,17 @@ public:
 
     void animate(SVGElement&, float progress, unsigned repeatCount, Color& animated)
     {
-        auto simpleAnimated = animated.toColorTypeLossy<SRGBA<uint8_t>>().resolved();
-        auto simpleFrom = m_animationMode == AnimationMode::To ? simpleAnimated : m_from.toColorTypeLossy<SRGBA<uint8_t>>().resolved();
-        auto simpleTo = m_to.toColorTypeLossy<SRGBA<uint8_t>>().resolved();
-        auto simpleToAtEndOfDuration = toAtEndOfDuration().toColorTypeLossy<SRGBA<uint8_t>>().resolved();
+        auto simpleAnimated = animated.toColorTypeLossy<SRGBA<float>>().resolved();
+        auto simpleFrom = m_animationMode == AnimationMode::To ? simpleAnimated : m_from.toColorTypeLossy<SRGBA<float>>().resolved();
+        auto simpleTo = m_to.toColorTypeLossy<SRGBA<float>>().resolved();
+        auto simpleToAtEndOfDuration = toAtEndOfDuration().toColorTypeLossy<SRGBA<float>>().resolved();
 
         float red = Base::animate(progress, repeatCount, simpleFrom.red, simpleTo.red, simpleToAtEndOfDuration.red, simpleAnimated.red);
         float green = Base::animate(progress, repeatCount, simpleFrom.green, simpleTo.green, simpleToAtEndOfDuration.green, simpleAnimated.green);
         float blue = Base::animate(progress, repeatCount, simpleFrom.blue, simpleTo.blue, simpleToAtEndOfDuration.blue, simpleAnimated.blue);
         float alpha = Base::animate(progress, repeatCount, simpleFrom.alpha, simpleTo.alpha, simpleToAtEndOfDuration.alpha, simpleAnimated.alpha);
 
-        animated = makeFromComponentsClamping<SRGBA<uint8_t>>(std::lround(red), std::lround(green), std::lround(blue), std::lround(alpha));
+        animated = makeFromComponentsClamping<SRGBA<float>>(red, green, blue, alpha);
     }
 
     std::optional<float> calculateDistance(SVGElement&, const String& from, const String& to) const override;
@@ -252,7 +252,7 @@ private:
     }
 };
 
-class SVGAnimationPathSegListFunction : public SVGAnimationAdditiveValueFunction<SVGPathByteStream> {
+class SVGAnimationPathFunction : public SVGAnimationAdditiveValueFunction<SVGPathByteStream> {
 public:
     using Base = SVGAnimationAdditiveValueFunction<SVGPathByteStream>;
     using Base::Base;
@@ -317,16 +317,24 @@ public:
     using Base = SVGAnimationAdditiveValueFunction<FloatRect>;
     using Base::Base;
 
-    bool setFromAndToValues(SVGElement& targetElement, const String& from, const String& to) override
+    bool setFromAndToValues(SVGElement&, const String& from, const String& to) override
     {
-        m_from = SVGPropertyTraits<FloatRect>::fromString(targetElement, from);
-        m_to = SVGPropertyTraits<FloatRect>::fromString(targetElement, to);
+        // In to-animation mode 'from' is empty; the start value is resolved at runtime.
+        auto fromRect = !from.isEmpty() ? parseRect(from) : std::optional<FloatRect>(FloatRect { });
+        auto toRect = parseRect(to);
+        if (!fromRect || !toRect)
+            return false;
+        m_from = *fromRect;
+        m_to = *toRect;
         return true;
     }
 
-    bool setToAtEndOfDurationValue(SVGElement& targetElement, const String& toAtEndOfDuration) override
+    bool setToAtEndOfDurationValue(SVGElement&, const String& toAtEndOfDuration) override
     {
-        m_toAtEndOfDuration = SVGPropertyTraits<FloatRect>::fromString(targetElement, toAtEndOfDuration);
+        auto toAtEndOfDurationRect = parseRect(toAtEndOfDuration);
+        if (!toAtEndOfDurationRect)
+            return false;
+        m_toAtEndOfDuration = *toAtEndOfDurationRect;
         return true;
     }
 

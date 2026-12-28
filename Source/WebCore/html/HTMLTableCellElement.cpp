@@ -95,14 +95,14 @@ void HTMLTableCellElement::collectPresentationalHintsForAttribute(const Qualifie
 {
     switch (name.nodeName()) {
     case AttributeNames::nowrapAttr:
-        addPropertyToPresentationalHintStyle(style, CSSPropertyWhiteSpaceCollapse, CSSValueCollapse);
-        addPropertyToPresentationalHintStyle(style, CSSPropertyTextWrapMode, CSSValueNowrap);
+        addPropertyToPresentationalHintStyle(style, CSSPropertyID::WhiteSpaceCollapse, CSSValueID::Collapse);
+        addPropertyToPresentationalHintStyle(style, CSSPropertyID::TextWrapMode, CSSValueID::Nowrap);
         break;
     case AttributeNames::widthAttr:
-        addHTMLLengthToStyle(style, CSSPropertyWidth, value, AllowZeroValue::No);
+        addHTMLLengthToStyle(style, CSSPropertyID::Width, value, AllowZeroValue::No);
         break;
     case AttributeNames::heightAttr:
-        addHTMLLengthToStyle(style, CSSPropertyHeight, value, AllowZeroValue::No);
+        addHTMLLengthToStyle(style, CSSPropertyID::Height, value, AllowZeroValue::No);
         break;
     default:
         HTMLTablePartElement::collectPresentationalHintsForAttribute(name, value, style);
@@ -114,13 +114,11 @@ void HTMLTableCellElement::attributeChanged(const QualifiedName& name, const Ato
 {
     HTMLTablePartElement::attributeChanged(name, oldValue, newValue, attributeModificationReason);
 
-    if (name == rowspanAttr || name == colspanAttr) {
-        if (CheckedPtr tableCell = dynamicDowncast<RenderTableCell>(renderer()))
-            tableCell->colSpanOrRowSpanChanged();
-    }
+    if (name == rowspanAttr || name == colspanAttr || name == nowrapAttr)
+        invalidateRendererState();
 }
 
-const MutableStyleProperties* HTMLTableCellElement::additionalPresentationalHintStyle() const
+const ImmutableStyleProperties* HTMLTableCellElement::additionalPresentationalHintStyle() const
 {
     if (auto table = findParentTable())
         return table->additionalCellStyle();
@@ -160,10 +158,10 @@ void HTMLTableCellElement::setRowSpan(unsigned number)
 const AtomString& HTMLTableCellElement::scope() const
 {
     // https://html.spec.whatwg.org/multipage/tables.html#attr-th-scope
-    static MainThreadNeverDestroyed<const AtomString> row("row"_s);
-    static MainThreadNeverDestroyed<const AtomString> col("col"_s);
-    static MainThreadNeverDestroyed<const AtomString> rowgroup("rowgroup"_s);
-    static MainThreadNeverDestroyed<const AtomString> colgroup("colgroup"_s);
+    static NeverDestroyed<const AtomString> row("row"_s);
+    static NeverDestroyed<const AtomString> col("col"_s);
+    static NeverDestroyed<const AtomString> rowgroup("rowgroup"_s);
+    static NeverDestroyed<const AtomString> colgroup("colgroup"_s);
 
     const AtomString& value = attributeWithoutSynchronization(HTMLNames::scopeAttr);
 

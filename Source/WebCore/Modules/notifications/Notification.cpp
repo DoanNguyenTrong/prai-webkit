@@ -68,7 +68,7 @@ namespace WebCore {
 WTF_MAKE_TZONE_ALLOCATED_IMPL(Notification);
 
 static Lock nonPersistentNotificationMapLock;
-static HashMap<WTF::UUID, WeakRef<Notification, WeakPtrImplWithEventTargetData>>& NODELETE nonPersistentNotificationMap() WTF_REQUIRES_LOCK(nonPersistentNotificationMapLock)
+NODELETE static HashMap<WTF::UUID, WeakRef<Notification, WeakPtrImplWithEventTargetData>>& nonPersistentNotificationMap() WTF_REQUIRES_LOCK(nonPersistentNotificationMapLock)
 {
     static NeverDestroyed<HashMap<WTF::UUID, WeakRef<Notification, WeakPtrImplWithEventTargetData>>> map;
     return map;
@@ -178,11 +178,11 @@ Ref<Notification> Notification::create(ScriptExecutionContext& context, const UR
 Notification::Notification(ScriptExecutionContext& context, WTF::UUID identifier, const String& title, Options&& options, Ref<SerializedScriptValue>&& dataForBindings)
     : ActiveDOMObject(&context)
     , m_identifier(identifier)
-    , m_title(title.isolatedCopy())
+    , m_title(title)
     , m_direction(options.dir)
-    , m_lang(WTF::move(options.lang).isolatedCopy())
-    , m_body(WTF::move(options.body).isolatedCopy())
-    , m_tag(WTF::move(options.tag).isolatedCopy())
+    , m_lang(WTF::move(options.lang))
+    , m_body(WTF::move(options.body))
+    , m_tag(WTF::move(options.tag))
     , m_dataForBindings(WTF::move(dataForBindings))
     , m_silent(options.silent)
     , m_state(Idle)
@@ -199,14 +199,14 @@ Notification::Notification(ScriptExecutionContext& context, WTF::UUID identifier
 
 #if ENABLE(DECLARATIVE_WEB_PUSH)
     if (!options.navigate.isEmpty()) {
-        auto navigate = context.parseURL(WTF::move(options.navigate).isolatedCopy());
+        auto navigate = context.parseURL(WTF::move(options.navigate));
         if (navigate.isValid())
             m_navigate = WTF::move(navigate);
     }
 #endif
 
     if (!options.icon.isEmpty()) {
-        auto iconURL = context.parseURL(WTF::move(options.icon).isolatedCopy());
+        auto iconURL = context.parseURL(WTF::move(options.icon));
         if (iconURL.isValid())
             m_icon = iconURL;
     }
@@ -347,7 +347,7 @@ void Notification::dispatchShowEvent()
     if (!context)
         return;
 
-    ASSERT(context->isContextThread());
+    RELEASE_ASSERT(context->isContextThread());
     ASSERT(!isPersistent());
 
     if (m_notificationSource == NotificationSource::ServiceWorker)
@@ -362,7 +362,7 @@ void Notification::dispatchClickEvent()
     if (!context)
         return;
 
-    ASSERT(context->isContextThread());
+    RELEASE_ASSERT(context->isContextThread());
     ASSERT(m_notificationSource != NotificationSource::ServiceWorker);
     ASSERT(!isPersistent());
 
@@ -378,7 +378,7 @@ void Notification::dispatchCloseEvent()
     if (!context)
         return;
 
-    ASSERT(context->isContextThread());
+    RELEASE_ASSERT(context->isContextThread());
     ASSERT(m_notificationSource != NotificationSource::ServiceWorker);
     ASSERT(!isPersistent());
 
@@ -392,7 +392,7 @@ void Notification::dispatchErrorEvent()
     if (!context)
         return;
 
-    ASSERT(context->isContextThread());
+    RELEASE_ASSERT(context->isContextThread());
     ASSERT(m_notificationSource != NotificationSource::ServiceWorker);
     ASSERT(!isPersistent());
 
@@ -419,7 +419,7 @@ auto Notification::permission(ScriptExecutionContext& context) -> Permission
 void Notification::requestPermission(Document& document, RefPtr<NotificationPermissionCallback>&& callback, Ref<DeferredPromise>&& promise)
 {
     auto resolvePromiseAndCallback = [document = protect(document), callback = WTF::move(callback), promise = WTF::move(promise)](Permission permission) mutable {
-        protect(document->eventLoop())->queueTask(TaskSource::DOMManipulation, [callback = WTF::move(callback), promise = WTF::move(promise), permission]() mutable {
+        document->queueTask(TaskSource::DOMManipulation, [callback = WTF::move(callback), promise = WTF::move(promise), permission] mutable {
             if (callback)
                 callback->invoke(permission);
             promise->resolve<IDLEnumeration<NotificationPermission>>(permission);

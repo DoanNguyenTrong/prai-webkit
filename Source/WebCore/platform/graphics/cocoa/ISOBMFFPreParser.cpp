@@ -110,9 +110,10 @@ void ISOBMFFPreParser::setPendingInitializationSegmentForChangeType()
     reset();
 }
 
-Expected<void, PlatformMediaError> ISOBMFFPreParser::appendData(
-    Ref<const SharedBuffer>&& segment, AppendFlags callerFlags)
+std::expected<void, PlatformMediaError> ISOBMFFPreParser::appendData(
+    Ref<const SharedBuffer>&& segmentMoveIn, AppendFlags callerFlags)
 {
+    const Ref segment = WTF::move(segmentMoveIn);
     if (segment->isEmpty())
         return { };
 

@@ -33,9 +33,10 @@
 #include "WGSL.h"
 #include "WGSLShaderModule.h"
 #include <ranges>
+#include <wtf/Borrow.h>
 #include <wtf/DataLog.h>
 #include <wtf/HashMap.h>
-#include <wtf/ListHashSet.h>
+#include <wtf/OrderedHashSet.h>
 #include <wtf/SetForScope.h>
 #include <wtf/text/MakeString.h>
 
@@ -45,7 +46,7 @@ constexpr bool shouldLogGlobalVariableRewriting = false;
 
 class RewriteGlobalVariables : public AST::Visitor {
 public:
-    RewriteGlobalVariables(ShaderModule& shaderModule, const HashMap<String, PipelineLayout*>& pipelineLayouts, HashMap<String, Reflection::EntryPointInformation>& entryPointInformations)
+    RewriteGlobalVariables(ShaderModule& shaderModule, const HashMap<RefPtr<StringImpl>, PipelineLayout*>& pipelineLayouts, HashMap<RefPtr<StringImpl>, Reflection::EntryPointInformation>& entryPointInformations)
         : AST::Visitor()
         , m_shaderModule(shaderModule)
         , m_pipelineLayouts(pipelineLayouts)
@@ -71,7 +72,7 @@ private:
     using Global = CallGraph::Global;
 
     template<typename Value>
-    using IndexMap = HashMap<uint64_t, Value, WTF::IntHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>>;
+    using IndexMap = HashMap<uint64_t, Value>;
 
     using UsedResources = IndexMap<IndexMap<const Global*>>;
     using UsedPrivateGlobals = Vector<const Global*>;
@@ -79,6 +80,7 @@ private:
     struct UsedGlobals {
         UsedResources resources;
         UsedPrivateGlobals privateGlobals;
+        const Global* immediateGlobal { nullptr };
     };
 
     struct Insertion {
@@ -100,19 +102,21 @@ private:
     void collectDynamicOffsetGlobals(const PipelineLayout&);
     void usesOverride(AST::Variable&);
     void validateUsedGlobals(const UsedGlobals&) const;
+    std::optional<Error> errorValidatingTextureSamplerPairs(const CallGraph::EntryPoint&, const PipelineLayout&) const;
     Vector<unsigned> insertStructs(const UsedResources&);
     Result<Vector<unsigned>> insertStructs(PipelineLayout&, const UsedResources&);
     AST::StructureMember& createArgumentBufferEntry(unsigned binding, AST::Variable&);
-    AST::StructureMember& createArgumentBufferEntry(unsigned binding, const SourceSpan&, const String& name, AST::Expression& type);
+    AST::StructureMember& createArgumentBufferEntry(unsigned binding, const SourceSpan&, RefPtr<StringImpl>&& name, AST::Expression& type);
     void finalizeArgumentBufferStruct(unsigned group, Vector<std::pair<unsigned, AST::StructureMember*>>&);
     void insertDynamicOffsetsBufferIfNeeded(const AST::Function&);
     void insertDynamicOffsetsBufferIfNeeded(const SourceSpan&, const AST::Function&);
     void insertParameter(const SourceSpan&, const AST::Function&, unsigned, AST::Identifier&&, AST::Expression* = nullptr, AST::ParameterRole = AST::ParameterRole::BindGroup);
 
-    void insertParameters(AST::Function&, const Vector<unsigned>&);
+    void insertParameters(AST::Function&, const Vector<unsigned>&, const Global* immediateGlobal);
     void insertMaterializations(AST::Function&, const UsedResources&);
     void insertLocalDefinitions(AST::Function&, const UsedPrivateGlobals&);
     const Global* readVariable(AST::IdentifierExpression&);
+    void recordTypeReads(const Type*);
     void insertBeforeCurrentStatement(AST::Statement&);
     AST::Expression& bufferLengthType();
     AST::Expression& bufferLengthReferenceType();
@@ -142,27 +146,35 @@ private:
     Packing getPacking(AST::IdentityExpression&);
     Packing packingForType(const Type*);
 
+    void addOverrideValidation(ShaderModule::OverrideValidator&&);
+
     AST::IdentifierExpression& getBase(AST::Expression&, unsigned&);
+    void addTransitiveCalleesToCurrentEntryPoint(AST::Function&);
+    AST::Expression& computeBufferByteLength(AST::Expression&, AST::Function* callerFunction);
+    AST::Expression& computePointerRemainingByteLength(AST::Expression&, AST::Function* callerFunction, AST::CallExpression* enclosingCall = nullptr, unsigned enclosingCallArgIndex = 0);
+    AST::Expression& rewriteBufferViewCall(AST::CallExpression&, AST::Function* callerFunction);
+    uint64_t effectiveMinBindingSize(const AST::Variable&) const;
+    BindGroupLayoutEntry::BindingMember bindingMemberForGlobal(const Global&) const;
 
     ShaderModule& m_shaderModule;
-    HashMap<String, Global> m_globals;
+    HashMap<RefPtr<StringImpl>, Global> m_globals;
     HashMap<std::tuple<unsigned, unsigned>, AST::Variable*> m_globalsByBinding;
-    IndexMap<Vector<std::pair<unsigned, String>>> m_groupBindingMap;
+    IndexMap<Vector<std::pair<unsigned, RefPtr<StringImpl>>>> m_groupBindingMap;
     IndexMap<const Type*> m_structTypes;
-    HashMap<String, AST::Variable*> m_defs;
-    ListHashSet<String> m_reads;
-    HashMap<AST::Function*, ListHashSet<String>> m_lengthParameters;
-    HashMap<AST::Function*, ListHashSet<String>> m_visitedFunctions;
+    HashMap<RefPtr<StringImpl>, AST::Variable*> m_defs;
+    OrderedHashSet<RefPtr<StringImpl>> m_reads;
+    HashMap<AST::Function*, OrderedHashSet<RefPtr<StringImpl>>> m_lengthParameters;
+    HashMap<AST::Function*, OrderedHashSet<RefPtr<StringImpl>>> m_visitedFunctions;
     Reflection::EntryPointInformation* m_entryPointInformation { nullptr };
-    HashMap<uint32_t, uint32_t, DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> m_generateLayoutGroupMapping;
+    HashMap<uint32_t, uint32_t> m_generateLayoutGroupMapping;
     PipelineLayout* m_generatedLayout { nullptr };
     unsigned m_currentStatementIndex { 0 };
     unsigned m_entryPointID { 0 };
     Vector<Insertion> m_pendingInsertions;
     HashMap<const Types::Struct*, const Type*> m_packedStructTypes;
     ShaderStage m_stage { ShaderStage::Vertex };
-    const HashMap<String, PipelineLayout*>& m_pipelineLayouts;
-    HashMap<String, Reflection::EntryPointInformation>& m_entryPointInformations;
+    const HashMap<RefPtr<StringImpl>, PipelineLayout*>& m_pipelineLayouts;
+    HashMap<RefPtr<StringImpl>, Reflection::EntryPointInformation>& m_entryPointInformations;
     HashMap<AST::Variable*, AST::Variable*> m_bufferLengthMap;
     HashMap<AST::Variable*, AST::Variable*> m_reverseBufferLengthMap;
     AST::Expression* m_bufferLengthType { nullptr };
@@ -172,12 +184,21 @@ private:
     HashSet<AST::Expression*> m_doNotUnpack;
     CheckedUint32 m_combinedFunctionVariablesSize;
     bool m_isTopLevelExpression { true };
-    bool m_suppressOverrideValidation { false };
+    Vector<AST::BinaryExpression*> m_shortCircuitedOperators;
+    HashMap<AST::CallExpression*, AST::Expression*> m_viewByteLengths;
+    HashMap<AST::CallExpression*, AST::Expression*> m_viewBoundsExprs;
+    HashSet<const AST::CallExpression*> m_packedBufferViewCalls;
+    AST::IndexAccessExpression* m_currentIndexAccess { nullptr };
+    AST::CallExpression* m_currentIndexAccessBufferView { nullptr };
+    HashSet<const AST::Function*> m_currentEntryPointFunctions;
+    HashMap<const AST::Variable*, uint64_t> m_currentEntryPointUnsizedMinSizes;
 };
 
 std::optional<Error> RewriteGlobalVariables::run()
 {
     dataLogLnIf(shouldLogGlobalVariableRewriting, "BEGIN: GlobalVariableRewriter");
+
+    m_shaderModule.clearBufferViewBindings();
 
     if (auto error = collectGlobals())
         return error;
@@ -226,16 +247,16 @@ void RewriteGlobalVariables::visitCallee(const CallGraph::Callee& callee)
 
         auto it = m_lengthParameters.find(callee.target);
         if (it != m_lengthParameters.end() && !it->value.isEmpty()) {
-            auto& lengthType = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("u32"_s));
+            auto& lengthType = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("u32"_si));
             lengthType.m_inferredType = m_shaderModule.types().u32Type();
 
             for (auto& length : it->value) {
-                auto lengthName = makeString("__"_s, length, "_ArrayLength"_s);
+                RefPtr<StringImpl> lengthName = makeString("__"_s, length, "_ArrayLength"_s).releaseImpl();
                 if (m_reads.contains(lengthName))
                     continue;
                 m_shaderModule.append(callee.target->parameters(), m_shaderModule.astBuilder().construct<AST::Parameter>(
                     SourceSpan::empty(),
-                    AST::Identifier::make(lengthName),
+                    AST::Identifier::make(lengthName.get()),
                     lengthType,
                     AST::Attribute::List { },
                     AST::ParameterRole::UserDefined
@@ -247,7 +268,7 @@ void RewriteGlobalVariables::visitCallee(const CallGraph::Callee& callee)
     const auto& updateCallSites = [&] {
         for (auto& read : m_reads) {
             dataLogLnIf(shouldLogGlobalVariableRewriting, ">> Updating call site to pass global read: ", read);
-            for (auto& [_, call] : callee.callSites) {
+            for (auto& [_, call] : borrow(callee.callSites)) {
                 auto it = m_globals.find(read);
                 RELEASE_ASSERT(it != m_globals.end());
                 auto& global = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(
@@ -262,66 +283,37 @@ void RewriteGlobalVariables::visitCallee(const CallGraph::Callee& callee)
 
         auto it = m_lengthParameters.find(callee.target);
         if (it != m_lengthParameters.end() && !it->value.isEmpty()) {
-            auto& lengthType = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("u32"_s));
+            auto& lengthType = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("u32"_si));
             lengthType.m_inferredType = m_shaderModule.types().u32Type();
 
-            Vector<std::pair<AST::Function*, String>> pendingLengthParameters;
             for (auto& lengthParameter : it->value) {
-                auto lengthName = makeString("__"_s, lengthParameter, "_ArrayLength"_s);
+                RefPtr<StringImpl> lengthName = makeString("__"_s, lengthParameter, "_ArrayLength"_s).releaseImpl();
                 if (m_reads.contains(lengthName))
                     continue;
 
                 unsigned index = 0;
                 for (auto& parameter : callee.target->parameters()) {
-                    if (parameter.name() == lengthParameter)
+                    if (equal(parameter.name(), lengthParameter))
                         break;
                     ++index;
                 }
-                for (auto& [caller, call] : callee.callSites) {
+                for (auto& [caller, call] : borrow(callee.callSites)) {
                     dataLogLnIf(shouldLogGlobalVariableRewriting, ">> Updating call site ("_s, caller->name(), ") to pass array length: ", lengthName);
                     auto& argument = call->arguments()[index];
-                    unsigned arrayOffset = 0;
-                    auto& base = getBase(argument, arrayOffset);
-                    auto& identifier = base.identifier();
-
-                    pendingLengthParameters.append({ caller, identifier });
-
-                    auto lengthName = makeString("__"_s, identifier, "_ArrayLength"_s);
-                    auto& length = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(
-                        SourceSpan::empty(),
-                        AST::Identifier::make(lengthName)
-                    );
-                    length.m_inferredType = m_shaderModule.types().u32Type();
-                    AST::Expression* lhs = &length;
-                    if (arrayOffset) {
-                        auto& arrayOffsetExpression = m_shaderModule.astBuilder().construct<AST::Unsigned32Literal>(
-                            SourceSpan::empty(),
-                            arrayOffset
-                        );
-                        arrayOffsetExpression.m_inferredType = m_shaderModule.types().u32Type();
-                        lhs = &m_shaderModule.astBuilder().construct<AST::BinaryExpression>(
-                            SourceSpan::empty(),
-                            length,
-                            arrayOffsetExpression,
-                            AST::BinaryOperation::Subtract
-                        );
-                        lhs->m_inferredType = m_shaderModule.types().u32Type();
-                    }
-                    m_shaderModule.append(call->arguments(), *lhs);
+                    auto& lhs = computePointerRemainingByteLength(argument, caller, call, index);
+                    m_shaderModule.append(call->arguments(), lhs);
                 }
-            }
-
-            for (auto&  [caller, lengthParameter] : pendingLengthParameters) {
-                auto result = m_lengthParameters.add(caller, ListHashSet<String> { });
-                result.iterator->value.add(lengthParameter);
             }
         }
     };
 
+    m_currentEntryPointFunctions.add(callee.target);
     dataLogLnIf(shouldLogGlobalVariableRewriting, "ENTER: ", callee.target->name());
     auto it = m_visitedFunctions.find(callee.target);
     if (it != m_visitedFunctions.end()) {
         dataLogLnIf(shouldLogGlobalVariableRewriting, "> Already visited callee: ", callee.target->name());
+        for (auto& nestedCallee : m_shaderModule.callGraph().callees(*callee.target))
+            addTransitiveCalleesToCurrentEntryPoint(*nestedCallee.target);
         m_reads = it->value;
         updateCallSites();
         dataLogLnIf(shouldLogGlobalVariableRewriting, "EXIT: ", callee.target->name());
@@ -338,17 +330,24 @@ void RewriteGlobalVariables::visitCallee(const CallGraph::Callee& callee)
     dataLogLnIf(shouldLogGlobalVariableRewriting, "EXIT: ", callee.target->name());
 }
 
+void RewriteGlobalVariables::addTransitiveCalleesToCurrentEntryPoint(AST::Function& function)
+{
+    if (!m_currentEntryPointFunctions.add(&function).isNewEntry)
+        return;
+    for (auto& nestedCallee : m_shaderModule.callGraph().callees(function))
+        addTransitiveCalleesToCurrentEntryPoint(*nestedCallee.target);
+}
+
 void RewriteGlobalVariables::visit(AST::Function& function)
 {
-    ListHashSet<String> reads;
+    OrderedHashSet<RefPtr<StringImpl>> reads;
     for (auto& callee : m_shaderModule.callGraph().callees(function)) {
         visitCallee(callee);
 
         if (hasError())
             return;
 
-        for (const auto& read : m_reads)
-            reads.add(read);
+        reads.addAll(m_reads);
     }
     m_reads = WTF::move(reads);
     m_defs.clear();
@@ -360,21 +359,44 @@ void RewriteGlobalVariables::visit(AST::Function& function)
     m_currentFunction = nullptr;
 
     // https://www.w3.org/TR/WGSL/#limits
-    constexpr unsigned maximumCombinedFunctionVariablesSize = 8192;
+    constexpr unsigned maximumCombinedFunctionVariablesSize = 32768;
     if (m_combinedFunctionVariablesSize.hasOverflowed() || m_combinedFunctionVariablesSize.value() > maximumCombinedFunctionVariablesSize) [[unlikely]]
-        setError(Error(makeString("The combined byte size of all variables in this function exceeds "_s, String::number(maximumCombinedFunctionVariablesSize), " bytes"_s), function.span()));
+        setError(Error(makeString("The combined byte size of all variables in this function exceeds "_s, String::number(maximumCombinedFunctionVariablesSize), " bytes"_s).releaseImpl(), function.span()));
+}
+
+static bool isPackedPointerType(const Types::Pointer& ptr, bool usesBufferView)
+{
+    return ptr.addressSpace == AddressSpace::Storage
+        || ptr.addressSpace == AddressSpace::Uniform
+        || ptr.addressSpace == AddressSpace::Immediate
+        || (ptr.addressSpace == AddressSpace::Workgroup && (ptr.element->containsRuntimeArray() || (usesBufferView && ptr.element->isHostShareable())));
 }
 
 void RewriteGlobalVariables::visit(AST::Parameter& parameter)
 {
     def(parameter.name(), nullptr);
     AST::Visitor::visit(parameter);
+    const Type* paramType = parameter.typeName().inferredType();
+    if (auto* ptrType = std::get_if<Types::Pointer>(paramType)) {
+        if (std::holds_alternative<Types::Buffer>(*ptrType->element))
+            m_shaderModule.setUsesBufferView();
+        else if (isPackedPointerType(*ptrType, m_shaderModule.usesBufferView())) {
+            packType(ptrType->element);
+            if (auto* vecType = std::get_if<Types::Vector>(ptrType->element); vecType && vecType->size == 3) {
+                m_shaderModule.setUsesPackedVec3();
+                m_shaderModule.setUsesPackVector();
+                m_shaderModule.setUsesUnpackVector();
+            }
+        }
+    }
+    recordTypeReads(paramType);
 }
 
 void RewriteGlobalVariables::visit(AST::Variable& variable)
 {
     def(variable.name(), &variable);
     AST::Visitor::visit(variable);
+    recordTypeReads(variable.storeType());
 }
 
 void RewriteGlobalVariables::visit(AST::CompoundStatement& statement)
@@ -388,7 +410,7 @@ void RewriteGlobalVariables::visit(AST::CompoundStatement& statement)
     }
 
     unsigned offset = 0;
-    for (auto& insertion : m_pendingInsertions) {
+    for (auto& insertion : borrow(m_pendingInsertions)) {
         m_shaderModule.insert(statement.statements(), insertion.index + offset, AST::Statement::Ref(*insertion.statement));
         ++offset;
     }
@@ -432,10 +454,37 @@ void RewriteGlobalVariables::visit(AST::Expression& expression)
     pack(Packing::Unpacked, expression);
 }
 
+static bool skipsRightHandSide(const ShaderModule& shaderModule, const AST::BinaryExpression& expression, const HashMap<RefPtr<StringImpl>, ConstantValue>& overrideValues)
+{
+    ASSERT(expression.operation() == AST::BinaryOperation::ShortCircuitAnd || expression.operation() == AST::BinaryOperation::ShortCircuitOr);
+
+    auto value = evaluate(shaderModule, expression.leftExpression(), overrideValues);
+    if (!value || !std::holds_alternative<bool>(*value))
+        return false;
+
+    return std::get<bool>(*value) == (expression.operation() == AST::BinaryOperation::ShortCircuitOr);
+}
+
+void RewriteGlobalVariables::addOverrideValidation(ShaderModule::OverrideValidator&& validator)
+{
+    if (m_shortCircuitedOperators.isEmpty()) {
+        m_shaderModule.addOverrideValidation(WTF::move(validator));
+        return;
+    }
+
+    m_shaderModule.addOverrideValidation([&shaderModule = m_shaderModule, operators = m_shortCircuitedOperators, validator = WTF::move(validator)](const auto& overrideValues) -> std::optional<Error> {
+        for (auto* operation : borrow(operators)) {
+            if (skipsRightHandSide(shaderModule, *operation, overrideValues))
+                return std::nullopt;
+        }
+        return validator(overrideValues);
+    });
+}
+
 Packing RewriteGlobalVariables::pack(Packing expectedPacking, AST::Expression& expression)
 {
     if (m_isTopLevelExpression && expression.maybeEvaluation().value_or(Evaluation::Runtime) == Evaluation::Override) {
-        m_shaderModule.addOverrideValidation([&shaderModule = m_shaderModule, &expression](auto& overrideValues) -> std::optional<Error> {
+        addOverrideValidation([&shaderModule = m_shaderModule, &expression](const auto& overrideValues) -> std::optional<Error> {
             auto maybeValue = shaderModule.ensureOverrideValue(expression, overrideValues);
             if (!maybeValue)
                 return maybeValue.error();
@@ -485,6 +534,11 @@ Packing RewriteGlobalVariables::pack(Packing expectedPacking, AST::Expression& e
         );
         callee.m_inferredType = m_shaderModule.types().u32Type();
         auto& argument = m_shaderModule.astBuilder().construct<std::remove_cvref_t<decltype(expression)>>(expression);
+        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(expression)>, AST::IndexAccessExpression>)
+            m_shaderModule.moveBoundBufferViewForIndexAccess(&expression, &argument);
+        else if constexpr (std::is_same_v<std::remove_cvref_t<decltype(expression)>, AST::CallExpression>)
+            m_shaderModule.moveBoundBufferViewsForCall(&expression, &argument);
+        m_shaderModule.moveBufferViewBoundsSizeExpr(&expression, &argument);
         auto& call = m_shaderModule.astBuilder().construct<AST::CallExpression>(
             SourceSpan::empty(),
             callee,
@@ -520,10 +574,55 @@ Packing RewriteGlobalVariables::pack(Packing expectedPacking, AST::Expression& e
 Packing RewriteGlobalVariables::getPacking(AST::IdentifierExpression& identifier)
 {
     auto* global = readVariable(identifier);
-    if (global && global->resource.has_value())
+    if (global && (global->resource.has_value() || global->declaration->role() == AST::VariableRole::PackedResource))
         return packingForType(identifier.inferredType());
 
     return Packing::Unpacked;
+}
+
+static AST::CallExpression* findRootBufferViewCall(AST::Expression& expr)
+{
+    AST::Expression* current = &expr;
+    while (true) {
+        if (auto* identity = dynamicDowncast<AST::IdentityExpression>(*current)) {
+            current = &identity->expression();
+            continue;
+        }
+        if (auto* unary = dynamicDowncast<AST::UnaryExpression>(*current)) {
+            current = &unary->expression();
+            continue;
+        }
+        if (auto* deref = dynamicDowncast<AST::PointerDereferenceExpression>(*current)) {
+            current = &deref->target();
+            continue;
+        }
+        if (auto* field = dynamicDowncast<AST::FieldAccessExpression>(*current)) {
+            current = &field->base();
+            continue;
+        }
+        if (auto* index = dynamicDowncast<AST::IndexAccessExpression>(*current)) {
+            current = &index->base();
+            continue;
+        }
+        break;
+    }
+    if (auto* call = dynamicDowncast<AST::CallExpression>(*current); call && call->isBufferViewCall())
+        return call;
+    return nullptr;
+}
+
+static bool isBufferViewCall(AST::Expression& expr)
+{
+    return findRootBufferViewCall(expr) != nullptr;
+}
+
+static bool isPackedPointerExpression(AST::Expression& expr, bool usesBufferView)
+{
+    if (isBufferViewCall(expr))
+        return true;
+    if (auto* ptr = std::get_if<Types::Pointer>(expr.inferredType()))
+        return isPackedPointerType(*ptr, usesBufferView);
+    return false;
 }
 
 Packing RewriteGlobalVariables::getPacking(AST::FieldAccessExpression& expression)
@@ -547,7 +646,10 @@ Packing RewriteGlobalVariables::getPacking(AST::FieldAccessExpression& expressio
     }
 
     if (std::holds_alternative<Types::Vector>(*baseType)) {
-        if (std::holds_alternative<Types::Vector>(*expression.inferredType())) {
+        auto* expressionType = expression.inferredType();
+        if (auto* referenceType = std::get_if<Types::Reference>(expressionType))
+            expressionType = referenceType->element;
+        if (std::holds_alternative<Types::Vector>(*expressionType)) {
             if (isPointer) {
                 auto& dereference = m_shaderModule.astBuilder().construct<AST::UnaryExpression>(
                     expression.base().span(),
@@ -572,7 +674,7 @@ Packing RewriteGlobalVariables::getPacking(AST::FieldAccessExpression& expressio
     }
 
     auto basePacking = pack(Packing::Either, expression.base());
-    if (basePacking & Packing::Unpacked)
+    if (!isPackedPointerExpression(expression.base(), m_shaderModule.usesBufferView()) && (basePacking & Packing::Unpacked))
         return Packing::Unpacked;
 
     ASSERT(std::holds_alternative<Types::Struct>(*baseType));
@@ -584,8 +686,12 @@ Packing RewriteGlobalVariables::getPacking(AST::FieldAccessExpression& expressio
 Packing RewriteGlobalVariables::getPacking(AST::IndexAccessExpression& expression)
 {
     auto basePacking = pack(Packing::Either, expression.base());
-    pack(Packing::Unpacked, expression.index());
-    if (basePacking & Packing::Unpacked)
+    {
+        auto indexAccessScope = SetForScope(m_currentIndexAccess, &expression);
+        auto bvScope = SetForScope(m_currentIndexAccessBufferView, findRootBufferViewCall(expression.base()));
+        pack(Packing::Unpacked, expression.index());
+    }
+    if (!isPackedPointerExpression(expression.base(), m_shaderModule.usesBufferView()) && (basePacking & Packing::Unpacked))
         return Packing::Unpacked;
     auto* baseType = expression.base().inferredType();
     if (auto* referenceType = std::get_if<Types::Reference>(baseType))
@@ -594,8 +700,14 @@ Packing RewriteGlobalVariables::getPacking(AST::IndexAccessExpression& expressio
         baseType = pointerType->element;
     if (std::holds_alternative<Types::Vector>(*baseType))
         return Packing::Unpacked;
-    if (std::holds_alternative<Types::Matrix>(*baseType))
+    if (auto* matrixType = std::get_if<Types::Matrix>(baseType)) {
+        // Indexing a packed matrix (rows == 3) yields a PackedVec3 column,
+        // which still needs to be unpacked before it can be swizzled or used
+        // as a vec3. See Type::packing().
+        if (matrixType->rows == 3)
+            return Packing::PackedVec3;
         return Packing::Unpacked;
+    }
     ASSERT(std::holds_alternative<Types::Array>(*baseType));
     auto& arrayType = std::get<Types::Array>(*baseType);
     return packingForType(arrayType.element);
@@ -607,25 +719,23 @@ Packing RewriteGlobalVariables::getPacking(AST::BinaryExpression& expression)
 
     if (expression.operation() == AST::BinaryOperation::ShortCircuitAnd || expression.operation() == AST::BinaryOperation::ShortCircuitOr) {
         auto leftEval = expression.leftExpression().maybeEvaluation().value_or(Evaluation::Runtime);
-        if (leftEval == Evaluation::Override) {
-            SetForScope suppressScope(m_suppressOverrideValidation, true);
+        if (leftEval < Evaluation::Runtime) {
+            m_shortCircuitedOperators.append(&expression);
             pack(Packing::Unpacked, expression.rightExpression());
+            m_shortCircuitedOperators.removeLast();
             return Packing::Unpacked;
         }
     }
 
     pack(Packing::Unpacked, expression.rightExpression());
 
-    if (m_suppressOverrideValidation)
-        return Packing::Unpacked;
-
     auto operation = toASCIILiteral(expression.operation());
-    if (auto* overload = m_shaderModule.lookupOverload(operation)) {
+    if (auto* overload = m_shaderModule.lookupOverload(StringImpl::create(operation).ptr())) {
         if (auto validate = overload->validationFunction) {
             auto leftEval = expression.leftExpression().maybeEvaluation().value_or(Evaluation::Runtime);
             auto rightEval = expression.rightExpression().maybeEvaluation().value_or(Evaluation::Runtime);
             if (leftEval == Evaluation::Override || rightEval == Evaluation::Override) {
-                m_shaderModule.addOverrideValidation([&shaderModule = m_shaderModule, &expression, validate](auto& overrideValues) -> std::optional<Error> {
+                addOverrideValidation([&shaderModule = m_shaderModule, &expression, validate](const auto& overrideValues) -> std::optional<Error> {
                     FixedVector<std::optional<ConstantValue>> validationArguments(2);
                     if (auto value = evaluate(shaderModule, expression.leftExpression(), overrideValues))
                         validationArguments[0] = { *value };
@@ -662,7 +772,7 @@ Packing RewriteGlobalVariables::getPacking(AST::UnaryExpression& expression)
         // packing of the resulting type from dereferencing
         pack(Packing::Either, expression.expression());
         auto* pointer = std::get_if<Types::Pointer>(expression.expression().inferredType());
-        if (pointer->addressSpace == AddressSpace::Storage || pointer->addressSpace == AddressSpace::Uniform)
+        if ((pointer && isPackedPointerType(*pointer, m_shaderModule.usesBufferView())) || isBufferViewCall(expression.expression()))
             return expression.inferredType()->packing();
         return Packing::Unpacked;
     }
@@ -676,23 +786,37 @@ Packing RewriteGlobalVariables::getPacking(AST::IdentityExpression& expression)
 
 Packing RewriteGlobalVariables::getPacking(AST::CallExpression& call)
 {
+    if (call.isBufferViewCall()) {
+        rewriteBufferViewCall(call, m_currentFunction);
+        return Packing::Either;
+    }
+
+    if (const auto* bufferViewCall = m_shaderModule.bufferViewForBoundsSizeExpr(&call)) {
+        // Synthesized bounds-size calls share their offset/size AST nodes with the owning
+        // bufferView/bufferArrayView call (plus u32 literals and the buffer length expression),
+        // and are always appended after the argument containing that bufferView call.
+        // rewriteBufferViewCall() has already packed the shared offset/size arguments in place
+        // (including any packed globals or nested buffer views), so skipping argument packing
+        // here is safe and prevents double-unpacking them.
+        ASSERT_UNUSED(bufferViewCall, m_packedBufferViewCalls.contains(bufferViewCall));
+        return Packing::Unpacked;
+    }
+
     if (auto target = dynamicDowncast<AST::IdentifierExpression>(call.target())) {
-        if (target->identifier() == "arrayLength"_s) {
+        if (target->identifier() == "__unpack"_s)
+            return Packing::Unpacked;
+        if (target->identifier() == "__pack"_s)
+            return packingForType(call.inferredType());
+        if (target->identifier() == "bufferLength"_s) {
+            ASSERT(call.arguments().size() == 1);
+            auto& lenExpr = computeBufferByteLength(call.arguments()[0], m_currentFunction);
+            m_shaderModule.replace(call, lenExpr);
+            return Packing::Unpacked;
+        }
+        if (equal(target->identifier(), "arrayLength"_s)) {
             ASSERT(call.arguments().size() == 1);
             auto& arrayPointer = call.arguments()[0];
-            unsigned arrayOffset = 0;
-            auto& base = getBase(arrayPointer, arrayOffset);
-            auto& identifier = base.identifier();
-            if (!m_globals.contains(identifier)) {
-                auto result = m_lengthParameters.add(m_currentFunction, ListHashSet<String> { });
-                result.iterator->value.add(identifier);
-            }
-            auto lengthName = makeString("__"_s, identifier, "_ArrayLength"_s);
-            auto& length = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(
-                SourceSpan::empty(),
-                AST::Identifier::make(lengthName)
-            );
-            length.m_inferredType = m_shaderModule.types().u32Type();
+            auto& lhs = computePointerRemainingByteLength(arrayPointer, m_currentFunction);
 
             auto* arrayPointerType = arrayPointer.inferredType();
             ASSERT(std::holds_alternative<Types::Pointer>(*arrayPointerType));
@@ -708,35 +832,23 @@ Packing RewriteGlobalVariables::getPacking(AST::CallExpression& call)
             );
             strideExpression.m_inferredType = m_shaderModule.types().u32Type();
 
-            AST::Expression* lhs = &length;
-            if (arrayOffset) {
-                auto& arrayOffsetExpression = m_shaderModule.astBuilder().construct<AST::Unsigned32Literal>(
-                    SourceSpan::empty(),
-                    arrayOffset
-                );
-                arrayOffsetExpression.m_inferredType = m_shaderModule.types().u32Type();
-                lhs = &m_shaderModule.astBuilder().construct<AST::BinaryExpression>(
-                    SourceSpan::empty(),
-                    length,
-                    arrayOffsetExpression,
-                    AST::BinaryOperation::Subtract
-                );
-                lhs->m_inferredType = m_shaderModule.types().u32Type();
-            }
-
             m_shaderModule.setUsesDivision();
             auto& elementCount = m_shaderModule.astBuilder().construct<AST::BinaryExpression>(
                 SourceSpan::empty(),
-                *lhs,
+                lhs,
                 strideExpression,
                 AST::BinaryOperation::Divide
             );
             elementCount.m_inferredType = m_shaderModule.types().u32Type();
 
             m_shaderModule.replace(call, elementCount);
-            // mark both the array and array length as read
-            readVariable(base);
-            readVariable(length);
+            return Packing::Unpacked;
+        }
+        if (target->identifier() == "workgroupUniformLoad"_s) {
+            ASSERT(call.arguments().size() == 1);
+            pack(Packing::Either, call.arguments()[0]);
+            if (auto* ptr = std::get_if<Types::Pointer>(call.arguments()[0].inferredType()); ptr && isPackedPointerType(*ptr, m_shaderModule.usesBufferView()))
+                return call.inferredType()->packing();
             return Packing::Unpacked;
         }
     }
@@ -744,26 +856,24 @@ Packing RewriteGlobalVariables::getPacking(AST::CallExpression& call)
     for (auto& argument : call.arguments())
         pack(Packing::Unpacked, argument);
 
-    if (!m_suppressOverrideValidation) {
-        if (auto validate = call.validationFunction()) {
-            m_shaderModule.addOverrideValidation([&shaderModule = m_shaderModule, &call, validate](auto& overrideValues) -> std::optional<Error> {
-                unsigned argumentCount = call.arguments().size();
-                FixedVector<std::optional<ConstantValue>> validationArguments(argumentCount);
-                for (unsigned i = 0; i < argumentCount; ++i) {
-                    if (auto value = evaluate(shaderModule, call.arguments()[i], overrideValues))
-                        validationArguments[i] = { *value };
-                }
+    if (auto validate = call.validationFunction()) {
+        addOverrideValidation([&shaderModule = m_shaderModule, &call, validate](const auto& overrideValues) -> std::optional<Error> {
+            unsigned argumentCount = call.arguments().size();
+            FixedVector<std::optional<ConstantValue>> validationArguments(argumentCount);
+            for (unsigned i = 0; i < argumentCount; ++i) {
+                if (auto value = evaluate(shaderModule, call.arguments()[i], overrideValues))
+                    validationArguments[i] = { *value };
+            }
 
-                FixedVector<const Type*> paramTypes(argumentCount);
-                for (unsigned i = 0; i < argumentCount; ++i)
-                    paramTypes[i] = call.arguments()[i].inferredType();
+            FixedVector<const Type*> paramTypes(argumentCount);
+            for (unsigned i = 0; i < argumentCount; ++i)
+                paramTypes[i] = call.arguments()[i].inferredType();
 
-                if (auto error = validate(WTF::move(validationArguments), paramTypes))
-                    return Error(*error, call.span());
+            if (auto error = validate(WTF::move(validationArguments), paramTypes))
+                return Error(*error, call.span());
 
-                return std::nullopt;
-            });
-        }
+            return std::nullopt;
+        });
     }
 
     return Packing::Unpacked;
@@ -778,6 +888,8 @@ AST::IdentifierExpression& RewriteGlobalVariables::getBase(AST::Expression& expr
 {
     if (auto* identityExpression = dynamicDowncast<AST::IdentityExpression>(expression))
         return getBase(identityExpression->expression(), arrayOffset);
+    if (auto* dereferenceExpression = dynamicDowncast<AST::PointerDereferenceExpression>(expression))
+        return getBase(dereferenceExpression->target(), arrayOffset);
     if (auto* unaryExpression = dynamicDowncast<AST::UnaryExpression>(expression))
         return getBase(unaryExpression->expression(), arrayOffset);
     if (auto* fieldAccess = dynamicDowncast<AST::FieldAccessExpression>(expression)) {
@@ -789,7 +901,7 @@ AST::IdentifierExpression& RewriteGlobalVariables::getBase(AST::Expression& expr
             type = pointer->element;
         auto& structure = std::get<Types::Struct>(*type).structure;
         auto& lastMember = structure.members().last();
-        RELEASE_ASSERT(lastMember.name().id() == fieldAccess->fieldName().id());
+        RELEASE_ASSERT(equal(lastMember.name().id(), fieldAccess->fieldName().id()));
         arrayOffset += lastMember.offset();
         return getBase(base, arrayOffset);
     }
@@ -798,7 +910,265 @@ AST::IdentifierExpression& RewriteGlobalVariables::getBase(AST::Expression& expr
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-static unsigned NODELETE buffersForStage(const Configuration& configuration, ShaderStage stage)
+AST::Expression& RewriteGlobalVariables::computeBufferByteLength(AST::Expression& ptrExpr, AST::Function* callerFunction)
+{
+    m_shaderModule.setUsesBufferView();
+    AST::Expression* current = &ptrExpr;
+    while (auto* identity = dynamicDowncast<AST::IdentityExpression>(*current))
+        current = &identity->expression();
+
+    const Types::Buffer* resolvedBufType = nullptr;
+    AST::IdentifierExpression* baseIdent = nullptr;
+    if (auto* ident = dynamicDowncast<AST::IdentifierExpression>(*current))
+        baseIdent = ident;
+    else if (auto* unary = dynamicDowncast<AST::UnaryExpression>(*current); unary && unary->operation() == AST::UnaryOperation::AddressOf) {
+        baseIdent = dynamicDowncast<AST::IdentifierExpression>(unary->expression());
+        if (auto* ref = std::get_if<Types::Reference>(unary->expression().inferredType()))
+            resolvedBufType = std::get_if<Types::Buffer>(ref->element);
+    }
+    if (!resolvedBufType) {
+        const auto& ptrType = std::get<Types::Pointer>(*current->inferredType());
+        resolvedBufType = &std::get<Types::Buffer>(*ptrType.element);
+    }
+    const auto& bufType = *resolvedBufType;
+
+    if (baseIdent && callerFunction == m_currentFunction)
+        readVariable(*baseIdent);
+
+    if (bufType.isCreationFixed()) {
+        unsigned fixedSize = std::get<unsigned>(bufType.size);
+        auto& literal = m_shaderModule.astBuilder().construct<AST::Unsigned32Literal>(SourceSpan::empty(), fixedSize);
+        literal.m_inferredType = m_shaderModule.types().u32Type();
+        literal.setConstantValue(fixedSize);
+        return literal;
+    }
+
+    if (bufType.isOverrideSized()) {
+        AST::Expression& sizeExpr = *std::get<AST::Expression*>(bufType.size);
+        if (callerFunction == m_currentFunction)
+            AST::Visitor::visit(sizeExpr);
+        if (sizeExpr.inferredType() == m_shaderModule.types().u32Type())
+            return sizeExpr;
+        auto& u32Target = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("u32"_si));
+        u32Target.m_inferredType = m_shaderModule.types().u32Type();
+        auto& u32Call = m_shaderModule.astBuilder().construct<AST::CallExpression>(SourceSpan::empty(), u32Target, AST::Expression::List { sizeExpr });
+        u32Call.m_inferredType = m_shaderModule.types().u32Type();
+        u32Call.m_isConstructor = true;
+        return u32Call;
+    }
+
+    RELEASE_ASSERT(baseIdent);
+    auto& identifier = baseIdent->identifier();
+    if (!m_globals.contains(identifier) && callerFunction) {
+        auto result = m_lengthParameters.add(callerFunction, OrderedHashSet<RefPtr<StringImpl>> { });
+        result.iterator->value.add(identifier.id());
+    }
+    RefPtr<StringImpl> lengthName = makeString("__"_s, identifier, "_ArrayLength"_s).releaseImpl();
+    auto& length = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make(lengthName.get()));
+    length.m_inferredType = m_shaderModule.types().u32Type();
+    if (callerFunction == m_currentFunction)
+        readVariable(length);
+    return length;
+}
+
+AST::Expression& RewriteGlobalVariables::rewriteBufferViewCall(AST::CallExpression& call, AST::Function* callerFunction)
+{
+    auto& elaborated = downcast<AST::ElaboratedTypeExpression>(call.target());
+    bool isArrayView = call.isBufferArrayViewCall();
+    const Type* viewType = elaborated.arguments()[0].inferredType();
+
+    if (callerFunction == m_currentFunction && m_packedBufferViewCalls.add(&call).isNewEntry) {
+        pack(Packing::Either, call.arguments()[0]);
+        pack(Packing::Unpacked, call.arguments()[1]);
+        if (isArrayView)
+            pack(Packing::Unpacked, call.arguments()[2]);
+    }
+
+    if (auto it = m_viewByteLengths.find(&call); it != m_viewByteLengths.end()) {
+        if (callerFunction == m_currentFunction)
+            computeBufferByteLength(call.arguments()[0], m_currentFunction);
+        return *it->value;
+    }
+
+    m_shaderModule.setUsesBufferView();
+    packType(viewType);
+    if (auto* vecType = std::get_if<Types::Vector>(viewType); vecType && vecType->size == 3) {
+        m_shaderModule.setUsesPackedVec3();
+        m_shaderModule.setUsesPackVector();
+        m_shaderModule.setUsesUnpackVector();
+    }
+
+    auto& bufLenExpr = computeBufferByteLength(call.arguments()[0], callerFunction);
+    unsigned minBytes = static_cast<unsigned>(std::min<uint64_t>(viewType->minBufferViewSize(), std::numeric_limits<uint32_t>::max()));
+    unsigned alignMask = ~(viewType->alignment() - 1u);
+
+    auto makeU32 = [&](unsigned val) -> AST::Unsigned32Literal& {
+        auto& lit = m_shaderModule.astBuilder().construct<AST::Unsigned32Literal>(SourceSpan::empty(), val);
+        lit.m_inferredType = m_shaderModule.types().u32Type();
+        lit.setConstantValue(val);
+        return lit;
+    };
+
+    if (!isArrayView) {
+        auto& helperTarget = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("__wgslBufferViewOffset"_si));
+        helperTarget.m_inferredType = m_shaderModule.types().u32Type();
+        auto& safeOffsetCall = m_shaderModule.astBuilder().construct<AST::CallExpression>(
+            SourceSpan::empty(),
+            helperTarget,
+            AST::Expression::List { call.arguments()[1], makeU32(alignMask), bufLenExpr, makeU32(minBytes) }
+        );
+        safeOffsetCall.m_inferredType = m_shaderModule.types().u32Type();
+        m_shaderModule.append(call.arguments(), safeOffsetCall);
+
+        auto& sizeHelper = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("__wgslBufferViewSize"_si));
+        sizeHelper.m_inferredType = m_shaderModule.types().u32Type();
+        auto& safeSizeCall = m_shaderModule.astBuilder().construct<AST::CallExpression>(
+            SourceSpan::empty(),
+            sizeHelper,
+            AST::Expression::List { call.arguments()[1], makeU32(alignMask), bufLenExpr, makeU32(minBytes) }
+        );
+        safeSizeCall.m_inferredType = m_shaderModule.types().u32Type();
+
+        auto& boundsHelper = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("__wgslBufferViewBounds"_si));
+        boundsHelper.m_inferredType = m_shaderModule.types().u32Type();
+        auto& boundsCall = m_shaderModule.astBuilder().construct<AST::CallExpression>(
+            SourceSpan::empty(),
+            boundsHelper,
+            AST::Expression::List { call.arguments()[1], makeU32(alignMask), bufLenExpr, makeU32(minBytes) }
+        );
+        boundsCall.m_inferredType = m_shaderModule.types().u32Type();
+
+        m_viewByteLengths.add(&call, &safeSizeCall);
+        m_viewBoundsExprs.add(&call, &boundsCall);
+        m_shaderModule.setBufferViewBoundsSizeExpr(&safeSizeCall, &call);
+        return safeSizeCall;
+    }
+
+    auto& offsetHelper = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("__wgslBufferArrayViewOffset"_si));
+    offsetHelper.m_inferredType = m_shaderModule.types().u32Type();
+    auto& safeOffsetCall = m_shaderModule.astBuilder().construct<AST::CallExpression>(
+        SourceSpan::empty(),
+        offsetHelper,
+        AST::Expression::List { call.arguments()[1], call.arguments()[2], makeU32(alignMask), bufLenExpr, makeU32(minBytes) }
+    );
+    safeOffsetCall.m_inferredType = m_shaderModule.types().u32Type();
+    m_shaderModule.append(call.arguments(), safeOffsetCall);
+
+    auto& sizeHelper = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("__wgslBufferArrayViewSize"_si));
+    sizeHelper.m_inferredType = m_shaderModule.types().u32Type();
+    auto& safeSizeCall = m_shaderModule.astBuilder().construct<AST::CallExpression>(
+        SourceSpan::empty(),
+        sizeHelper,
+        AST::Expression::List { call.arguments()[1], call.arguments()[2], makeU32(alignMask), bufLenExpr, makeU32(minBytes) }
+    );
+    safeSizeCall.m_inferredType = m_shaderModule.types().u32Type();
+
+    auto& boundsHelper = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("__wgslBufferArrayViewBounds"_si));
+    boundsHelper.m_inferredType = m_shaderModule.types().u32Type();
+    auto& boundsCall = m_shaderModule.astBuilder().construct<AST::CallExpression>(
+        SourceSpan::empty(),
+        boundsHelper,
+        AST::Expression::List { call.arguments()[1], call.arguments()[2], makeU32(alignMask), bufLenExpr, makeU32(minBytes) }
+    );
+    boundsCall.m_inferredType = m_shaderModule.types().u32Type();
+
+    m_viewByteLengths.add(&call, &safeSizeCall);
+    m_viewBoundsExprs.add(&call, &boundsCall);
+    m_shaderModule.setBufferViewBoundsSizeExpr(&safeSizeCall, &call);
+    return safeSizeCall;
+}
+
+AST::Expression& RewriteGlobalVariables::computePointerRemainingByteLength(AST::Expression& ptrExpr, AST::Function* callerFunction, AST::CallExpression* enclosingCall, unsigned enclosingCallArgIndex)
+{
+    unsigned fieldByteOffset = 0;
+    AST::Expression* current = &ptrExpr;
+    while (true) {
+        if (auto* identity = dynamicDowncast<AST::IdentityExpression>(*current)) {
+            current = &identity->expression();
+            continue;
+        }
+        if (auto* deref = dynamicDowncast<AST::PointerDereferenceExpression>(*current)) {
+            current = &deref->target();
+            continue;
+        }
+        if (auto* unary = dynamicDowncast<AST::UnaryExpression>(*current)) {
+            current = &unary->expression();
+            continue;
+        }
+        if (auto* fieldAccess = dynamicDowncast<AST::FieldAccessExpression>(*current)) {
+            auto& base = fieldAccess->base();
+            auto* type = base.inferredType();
+            if (auto* reference = std::get_if<Types::Reference>(type))
+                type = reference->element;
+            if (auto* pointer = std::get_if<Types::Pointer>(type))
+                type = pointer->element;
+            auto& structure = std::get<Types::Struct>(*type).structure;
+            auto& lastMember = structure.members().last();
+            RELEASE_ASSERT(equal(lastMember.name().id(), fieldAccess->fieldName().id()));
+            fieldByteOffset += lastMember.offset();
+            current = &base;
+            continue;
+        }
+        break;
+    }
+
+    AST::Expression* baseByteLength = nullptr;
+    if (auto* call = dynamicDowncast<AST::CallExpression>(*current)) {
+        if (call->isBufferViewCall()) {
+            baseByteLength = &rewriteBufferViewCall(*call, callerFunction);
+            if (auto* boundsExpr = m_viewBoundsExprs.get(call)) {
+                if (enclosingCall)
+                    m_shaderModule.addBoundBufferViewForCall(enclosingCall, { call, boundsExpr, enclosingCallArgIndex });
+                else if (m_currentIndexAccess && m_currentIndexAccessBufferView == call)
+                    m_shaderModule.setBoundBufferViewForIndexAccess(m_currentIndexAccess, { call, boundsExpr, 0 });
+            }
+        }
+    }
+
+    if (!baseByteLength) {
+        if (auto* ptrType = std::get_if<Types::Pointer>(current->inferredType()); ptrType && std::holds_alternative<Types::Buffer>(*ptrType->element))
+            baseByteLength = &computeBufferByteLength(*current, callerFunction);
+        else if (auto* refType = std::get_if<Types::Reference>(current->inferredType()); refType && std::holds_alternative<Types::Buffer>(*refType->element)) {
+            auto& addrOf = m_shaderModule.astBuilder().construct<AST::UnaryExpression>(SourceSpan::empty(), *current, AST::UnaryOperation::AddressOf);
+            addrOf.m_inferredType = m_shaderModule.types().pointerType(refType->addressSpace, refType->element, refType->accessMode);
+            baseByteLength = &computeBufferByteLength(addrOf, callerFunction);
+        } else {
+            auto& identExpr = downcast<AST::IdentifierExpression>(*current);
+            auto& identifier = identExpr.identifier();
+            if (!m_globals.contains(identifier) && callerFunction) {
+                auto result = m_lengthParameters.add(callerFunction, OrderedHashSet<RefPtr<StringImpl>> { });
+                result.iterator->value.add(identifier.id());
+            }
+            RefPtr<StringImpl> lengthName = makeString("__"_s, identifier, "_ArrayLength"_s).releaseImpl();
+            auto& length = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make(lengthName.get()));
+            length.m_inferredType = m_shaderModule.types().u32Type();
+            if (callerFunction == m_currentFunction) {
+                readVariable(identExpr);
+                readVariable(length);
+            }
+            baseByteLength = &length;
+        }
+    }
+
+    if (!fieldByteOffset)
+        return *baseByteLength;
+
+    m_shaderModule.setUsesSubSatU32();
+    auto& subSatHelper = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("__wgslSubSatU32"_si));
+    subSatHelper.m_inferredType = m_shaderModule.types().u32Type();
+    auto& offsetLiteral = m_shaderModule.astBuilder().construct<AST::Unsigned32Literal>(SourceSpan::empty(), fieldByteOffset);
+    offsetLiteral.m_inferredType = m_shaderModule.types().u32Type();
+    offsetLiteral.setConstantValue(fieldByteOffset);
+    auto& sub = m_shaderModule.astBuilder().construct<AST::CallExpression>(
+        SourceSpan::empty(),
+        subSatHelper,
+        AST::Expression::List { *baseByteLength, offsetLiteral }
+    );
+    sub.m_inferredType = m_shaderModule.types().u32Type();
+    return sub;
+}
+
+NODELETE static unsigned buffersForStage(const Configuration& configuration, ShaderStage stage)
 {
     switch (stage) {
     case ShaderStage::Compute:
@@ -812,7 +1182,7 @@ static unsigned NODELETE buffersForStage(const Configuration& configuration, Sha
 
 std::optional<Error> RewriteGlobalVariables::collectGlobals()
 {
-    Vector<std::tuple<AST::Variable*, unsigned>> bufferLengths;
+    Vector<std::tuple<AST::Variable*, unsigned, unsigned>> bufferLengths;
     // we can't use a range-based for loop here since we might create new structs
     // and insert them into the declarations vector
     auto size = m_shaderModule.declarations().size();
@@ -826,36 +1196,45 @@ std::optional<Error> RewriteGlobalVariables::collectGlobals()
             unsigned bufferIndex = *globalVar->group();
             auto buffersCountForStage = buffersForStage(m_shaderModule.configuration(), m_stage);
             if (bufferIndex >= buffersCountForStage)
-                return Error(makeString("global has buffer index "_s, bufferIndex, " which exceeds the max allowed buffer index "_s, buffersCountForStage, " for this stage"_s), SourceSpan::empty());
+                return Error(makeString("global has buffer index "_s, bufferIndex, " which exceeds the max allowed buffer index "_s, buffersCountForStage, " for this stage"_s).releaseImpl(), SourceSpan::empty());
 
             resource = { *globalVar->group(), *globalVar->binding() };
         }
 
         dataLogLnIf(shouldLogGlobalVariableRewriting, "> Found global: ", globalVar->name(), ", isResource: ", resource.has_value() ? "yes" : "no");
 
-        auto result = m_globals.add(globalVar->name(), Global {
+        auto result = m_globals.add(globalVar->name().id(), Global {
             resource,
             globalVar
         });
         ASSERT_UNUSED(result, result.isNewEntry);
 
+        if (globalVar->storeType() && std::holds_alternative<Types::Buffer>(*globalVar->storeType()))
+            m_shaderModule.setUsesBufferView();
+
         if (resource.has_value()) {
             m_globalsByBinding.add({ resource->group + 1, resource->binding + 1 }, globalVar);
 
-            auto result = m_groupBindingMap.add(resource->group, Vector<std::pair<unsigned, String>>());
-            result.iterator->value.append({ resource->binding, globalVar->name() });
+            auto result = m_groupBindingMap.add(resource->group, Vector<std::pair<unsigned, RefPtr<StringImpl>>>());
+            result.iterator->value.append({ resource->binding, globalVar->name().id() });
             packResource(*globalVar);
 
-            bufferLengths.append({ globalVar, resource->group });
-        }
+            bufferLengths.append({ globalVar, resource->group, resource->binding });
+        } else if (globalVar->addressSpace() == AddressSpace::Immediate || (m_shaderModule.usesBufferView() && globalVar->addressSpace() == AddressSpace::Workgroup && globalVar->storeType() && globalVar->storeType()->isHostShareable() && !std::holds_alternative<Types::Buffer>(*globalVar->storeType())))
+            packResource(*globalVar);
     }
 
     for (auto& [_, vector] : m_groupBindingMap)
-        std::ranges::sort(vector, { }, &std::pair<unsigned, String>::first);
+        std::ranges::sort(vector, { }, &std::pair<unsigned, RefPtr<StringImpl>>::first);
+
+    // Ensure buffer lengths are sorted by id to avoid clashes
+    std::ranges::sort(bufferLengths, { }, [](const auto& bufferLength) {
+        return std::pair { std::get<1>(bufferLength), std::get<2>(bufferLength) };
+    });
 
     if (!bufferLengths.isEmpty()) {
-        for (const auto& [variable, group] : bufferLengths) {
-            auto name = AST::Identifier::make(makeString("__"_s, variable->name(), "_ArrayLength"_s));
+        for (const auto& [variable, group, webBinding] : borrow(bufferLengths)) {
+            auto name = AST::Identifier::make(makeString("__"_s, variable->name(), "_ArrayLength"_s).releaseImpl());
             auto& lengthVariable = m_shaderModule.astBuilder().construct<AST::Variable>(
                 SourceSpan::empty(),
                 AST::VariableFlavor::Var,
@@ -866,12 +1245,12 @@ std::optional<Error> RewriteGlobalVariables::collectGlobals()
             lengthVariable.m_referenceType = &bufferLengthReferenceType();
 
             auto it = m_groupBindingMap.find(group);
-            ASSERT(it != m_groupBindingMap.end());
+            RELEASE_ASSERT(it != m_groupBindingMap.end());
 
             auto binding = it->value.last().first + 1;
-            it->value.append({ binding, name });
+            it->value.append({ binding, name.id() });
 
-            auto result = m_globals.add(name, Global {
+            auto result = m_globals.add(name.id(), Global {
                 { {
                     group,
                     binding,
@@ -892,7 +1271,7 @@ AST::Expression& RewriteGlobalVariables::bufferLengthType()
 {
     if (m_bufferLengthType)
         return *m_bufferLengthType;
-    m_bufferLengthType = &m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("u32"_s));
+    m_bufferLengthType = &m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("u32"_si));
     m_bufferLengthType->m_inferredType = m_shaderModule.types().u32Type();
     return *m_bufferLengthType;
 }
@@ -935,6 +1314,17 @@ void RewriteGlobalVariables::packResource(AST::Variable& global)
         }
         return;
     }
+
+    if (global.addressSpace() == AddressSpace::Immediate || global.addressSpace() == AddressSpace::Workgroup) {
+        if (auto* vectorType = std::get_if<Types::Vector>(resolvedType)) {
+            if (vectorType->size == 3) {
+                m_shaderModule.setUsesPackedVec3();
+                m_shaderModule.setUsesPackVector();
+                m_shaderModule.setUsesUnpackVector();
+                m_shaderModule.replace(&global.role(), AST::VariableRole::PackedResource);
+            }
+        }
+    }
 }
 
 void RewriteGlobalVariables::packStructResource(AST::Variable& global, const Types::Struct* structType)
@@ -945,7 +1335,7 @@ void RewriteGlobalVariables::packStructResource(AST::Variable& global, const Typ
 
     auto& packedType = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(
         SourceSpan::empty(),
-        AST::Identifier::make(std::get<Types::Struct>(*packedStructType).structure.name().id())
+        AST::Identifier::make(std::get<Types::Struct>(*packedStructType).structure.name())
     );
     packedType.m_inferredType = packedStructType;
     auto& namedTypeName = downcast<AST::IdentifierExpression>(*global.maybeTypeName());
@@ -963,19 +1353,23 @@ void RewriteGlobalVariables::packArrayResource(AST::Variable& global, const Type
     const Type* packedElementType = std::get<Types::Array>(*packedArrayType).element;
     auto& packedType = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(
         SourceSpan::empty(),
-        AST::Identifier::make("__PackedArray"_s) // This name is not used by the codegen
+        AST::Identifier::make("__PackedArray"_si) // This name is not used by the codegen
     );
     packedType.m_inferredType = packedElementType;
 
-    auto& arrayTypeName = downcast<AST::ArrayTypeExpression>(*global.maybeTypeName());
+    auto& typeName = *global.maybeTypeName();
+    auto* maybeArrayTypeName = dynamicDowncast<AST::ArrayTypeExpression>(typeName);
     auto& packedArrayTypeName = m_shaderModule.astBuilder().construct<AST::ArrayTypeExpression>(
-        arrayTypeName.span(),
+        typeName.span(),
         &packedType,
-        arrayTypeName.maybeElementCount()
+        maybeArrayTypeName ? maybeArrayTypeName->maybeElementCount() : nullptr
     );
     packedArrayTypeName.m_inferredType = packedArrayType;
 
-    m_shaderModule.replace(arrayTypeName, packedArrayTypeName);
+    if (maybeArrayTypeName)
+        m_shaderModule.replace(*maybeArrayTypeName, packedArrayTypeName);
+    else
+        m_shaderModule.replace(downcast<AST::IdentifierExpression>(typeName), packedArrayTypeName);
     updateReference(global, packedArrayTypeName);
     m_shaderModule.replace(&global.role(), AST::VariableRole::PackedResource);
 }
@@ -1039,7 +1433,7 @@ const Type* RewriteGlobalVariables::packStructType(const Types::Struct* structTy
     ASSERT(structType->structure.role() == AST::StructureRole::UserDefined);
     m_shaderModule.replace(&structType->structure.role(), AST::StructureRole::UserDefinedResource);
 
-    String packedStructName = makeString("__"_s, structType->structure.name(), "_Packed"_s);
+    RefPtr<StringImpl> packedStructName = makeString("__"_s, structType->structure.name(), "_Packed"_s).releaseImpl();
 
     auto& packedStruct = m_shaderModule.astBuilder().construct<AST::Structure>(
         SourceSpan::empty(),
@@ -1103,6 +1497,9 @@ std::optional<Error> RewriteGlobalVariables::visitEntryPoint(const CallGraph::En
     m_structTypes.clear();
     m_globalsUsingDynamicOffset.clear();
     m_generateLayoutGroupMapping.clear();
+    m_currentEntryPointFunctions.clear();
+    m_currentEntryPointUnsizedMinSizes.clear();
+    m_currentEntryPointFunctions.add(&entryPoint.function);
 
     auto result = m_entryPointInformations.add(entryPoint.originalName, Reflection::EntryPointInformation { });
     RELEASE_ASSERT(result.isNewEntry);
@@ -1114,6 +1511,8 @@ std::optional<Error> RewriteGlobalVariables::visitEntryPoint(const CallGraph::En
 
     switch (m_stage) {
     case ShaderStage::Compute: {
+        m_entryPointInformation->usesWorkgroupIndex = entryPoint.usesWorkgroupIndex;
+        m_entryPointInformation->usesGlobalInvocationIndex = entryPoint.usesGlobalInvocationIndex;
         for (auto& attribute : entryPoint.function.attributes()) {
             auto* workgroupSize = dynamicDowncast<AST::WorkgroupSizeAttribute>(attribute);
             if (!workgroupSize)
@@ -1156,6 +1555,50 @@ std::optional<Error> RewriteGlobalVariables::visitEntryPoint(const CallGraph::En
     if (hasError())
         return AST::Visitor::result().error();
 
+    unsigned minBufferSize = m_shaderModule.enabledExtensions().contains(Extension::F16) ? 2u : 4u;
+    for (const AST::Function* fn : m_currentEntryPointFunctions) {
+        if (const auto* minSizes = m_shaderModule.unsizedBufferMinSizes(fn)) {
+            for (const auto& [varPtr, minBytes] : *minSizes) {
+                auto addRes = m_currentEntryPointUnsizedMinSizes.add(varPtr, minBytes);
+                if (!addRes.isNewEntry)
+                    addRes.iterator->value = std::max<uint64_t>(addRes.iterator->value, minBytes);
+            }
+        }
+        if (const auto* resolvedChecks = m_shaderModule.resolvedBufferViewChecks(fn)) {
+            m_shaderModule.addOverrideValidation([&shaderModule = m_shaderModule, checks = *resolvedChecks, minBufferSize](const auto& overrideValues) -> std::optional<Error> {
+                for (const auto& resolved : borrow(checks)) {
+                    std::optional<uint64_t> bufSize;
+                    if (resolved.fixedBufferSize)
+                        bufSize = *resolved.fixedBufferSize;
+                    else if (resolved.overrideBufferSizeExpr) {
+                        auto evalBuf = evaluate(shaderModule, *resolved.overrideBufferSizeExpr, overrideValues);
+                        if (!evalBuf)
+                            return Error("Failed to evaluate buffer size override"_s, resolved.check.span);
+                        int64_t rawBuf = evalBuf->integerValue();
+                        if (rawBuf < static_cast<int64_t>(minBufferSize) || rawBuf > std::numeric_limits<uint32_t>::max())
+                            return Error("Override buffer size out of range"_s, resolved.check.span);
+                        bufSize = static_cast<uint64_t>(rawBuf);
+                    }
+
+                    const auto& check = resolved.check;
+                    std::optional<int64_t> evalOffset;
+                    if (check.offsetExpr) {
+                        if (auto val = evaluate(shaderModule, *check.offsetExpr, overrideValues))
+                            evalOffset = val->integerValue();
+                    }
+                    std::optional<int64_t> evalSize;
+                    if (check.isArrayView && check.sizeExpr) {
+                        if (auto val = evaluate(shaderModule, *check.sizeExpr, overrideValues))
+                            evalSize = val->integerValue();
+                    }
+                    if (auto validationError = ShaderModule::validateBufferViewBounds(check, bufSize, evalOffset, evalSize))
+                        return validationError;
+                }
+                return std::nullopt;
+            });
+        }
+    }
+
     if (m_reads.isEmpty()) {
         insertDynamicOffsetsBufferIfNeeded(entryPoint.function);
         return std::nullopt;
@@ -1167,17 +1610,23 @@ std::optional<Error> RewriteGlobalVariables::visitEntryPoint(const CallGraph::En
         return maybeUsedGlobals.error();
     }
     auto usedGlobals = *maybeUsedGlobals;
+    if (!m_generatedLayout) {
+        if (auto error = errorValidatingTextureSamplerPairs(entryPoint, *it->value)) {
+            insertDynamicOffsetsBufferIfNeeded(entryPoint.function);
+            return error;
+        }
+    }
     auto maybeGroups = m_generatedLayout ? Result<Vector<unsigned>>(insertStructs(usedGlobals.resources)) : insertStructs(*it->value, usedGlobals.resources);
     if (!maybeGroups) {
         insertDynamicOffsetsBufferIfNeeded(entryPoint.function);
         return maybeGroups.error();
     }
-    insertParameters(entryPoint.function, *maybeGroups);
+    insertParameters(entryPoint.function, *maybeGroups, usedGlobals.immediateGlobal);
     insertMaterializations(entryPoint.function, usedGlobals.resources);
     insertLocalDefinitions(entryPoint.function, usedGlobals.privateGlobals);
     validateUsedGlobals(usedGlobals);
 
-    for (auto* global : usedGlobals.privateGlobals) {
+    for (auto* global : borrow(usedGlobals.privateGlobals)) {
         if (!global || !global->declaration)
             continue;
         auto* variable = global->declaration;
@@ -1203,7 +1652,7 @@ void RewriteGlobalVariables::validateUsedGlobals(const UsedGlobals& usedGlobals)
         }
     };
 
-    for (const auto* global : usedGlobals.privateGlobals)
+    for (const auto* global : borrow(usedGlobals.privateGlobals))
         validateGlobal(global);
 
     for (const auto& [_, bindings] : usedGlobals.resources) {
@@ -1215,8 +1664,8 @@ void RewriteGlobalVariables::validateUsedGlobals(const UsedGlobals& usedGlobals)
 void RewriteGlobalVariables::collectDynamicOffsetGlobals(const PipelineLayout& pipelineLayout)
 {
     unsigned group = 0;
-    for (const auto& bindGroupLayout : pipelineLayout.bindGroupLayouts) {
-        for (const auto& entry : bindGroupLayout.entries) {
+    for (const auto& bindGroupLayout : borrow(pipelineLayout.bindGroupLayouts)) {
+        for (const auto& entry : borrow(bindGroupLayout.entries)) {
             if (!entry.visibility.contains(m_stage))
                 continue;
 
@@ -1240,7 +1689,7 @@ void RewriteGlobalVariables::collectDynamicOffsetGlobals(const PipelineLayout& p
     }
 }
 
-static WGSL::StorageTextureAccess NODELETE convertAccess(const AccessMode accessMode)
+NODELETE static WGSL::StorageTextureAccess convertAccess(const AccessMode accessMode)
 {
     switch (accessMode) {
     case AccessMode::Read:
@@ -1252,7 +1701,15 @@ static WGSL::StorageTextureAccess NODELETE convertAccess(const AccessMode access
     }
 }
 
-static BindGroupLayoutEntry::BindingMember bindingMemberForGlobal(auto& global)
+uint64_t RewriteGlobalVariables::effectiveMinBindingSize(const AST::Variable& variable) const
+{
+    uint64_t baseSize = variable.storeType()->size();
+    if (auto it = m_currentEntryPointUnsizedMinSizes.find(&variable); it != m_currentEntryPointUnsizedMinSizes.end())
+        return std::max<uint64_t>(baseSize, it->value);
+    return baseSize;
+}
+
+BindGroupLayoutEntry::BindingMember RewriteGlobalVariables::bindingMemberForGlobal(const Global& global) const
 {
     auto* variable = global.declaration;
     ASSERT(variable);
@@ -1418,6 +1875,12 @@ static BindGroupLayoutEntry::BindingMember bindingMemberForGlobal(auto& global)
             .hasDynamicOffset = false,
             .minBindingSize = type->size()
         };
+    }, [&](const Types::Buffer&) -> BindGroupLayoutEntry::BindingMember {
+        return BufferBindingLayout {
+            .type = addressSpace(),
+            .hasDynamicOffset = false,
+            .minBindingSize = effectiveMinBindingSize(*variable)
+        };
     }, [&](const PrimitiveStruct&) -> BindGroupLayoutEntry::BindingMember {
         RELEASE_ASSERT_NOT_REACHED();
     }, [&](const Reference&) -> BindGroupLayoutEntry::BindingMember {
@@ -1431,13 +1894,65 @@ static BindGroupLayoutEntry::BindingMember bindingMemberForGlobal(auto& global)
     });
 }
 
+static uint64_t computeRequiredImmediateSlots(const Type* type, unsigned byteOffset)
+{
+    if (!type)
+        return 0;
+    return WTF::switchOn(*type,
+        [&](const Types::Primitive&) -> uint64_t {
+            unsigned size = type->size();
+            if (!size)
+                return 0;
+            uint64_t mask = 0;
+            unsigned firstSlot = byteOffset / 4;
+            unsigned lastSlot = (byteOffset + size - 1) / 4;
+            for (unsigned slot = firstSlot; slot <= lastSlot && slot < 64; ++slot)
+                mask |= (uint64_t { 1 } << slot);
+            return mask;
+        },
+        [&](const Types::Vector&) -> uint64_t {
+            unsigned size = type->size();
+            if (!size)
+                return 0;
+            uint64_t mask = 0;
+            unsigned firstSlot = byteOffset / 4;
+            unsigned lastSlot = (byteOffset + size - 1) / 4;
+            for (unsigned slot = firstSlot; slot <= lastSlot && slot < 64; ++slot)
+                mask |= (uint64_t { 1 } << slot);
+            return mask;
+        },
+        [&](const Types::Matrix& matrix) -> uint64_t {
+            unsigned elementSize = matrix.element->size();
+            unsigned columnSize = matrix.rows * elementSize;
+            unsigned columnStride = (matrix.rows == 3 ? 4 : matrix.rows) * elementSize;
+            uint64_t mask = 0;
+            for (unsigned col = 0; col < matrix.columns; ++col) {
+                unsigned colOffset = byteOffset + col * columnStride;
+                unsigned firstSlot = colOffset / 4;
+                unsigned lastSlot = (colOffset + columnSize - 1) / 4;
+                for (unsigned slot = firstSlot; slot <= lastSlot && slot < 64; ++slot)
+                    mask |= (uint64_t { 1 } << slot);
+            }
+            return mask;
+        },
+        [&](const Types::Struct& structure) -> uint64_t {
+            uint64_t mask = 0;
+            for (auto& member : structure.structure.members())
+                mask |= computeRequiredImmediateSlots(member.type().inferredType(), byteOffset + member.offset());
+            return mask;
+        },
+        [&](const auto&) -> uint64_t {
+            return 0;
+        });
+}
+
 auto RewriteGlobalVariables::determineUsedGlobals(const CallGraph::EntryPoint& entryPoint) -> Result<UsedGlobals>
 {
     UsedGlobals usedGlobals;
     const auto& function = entryPoint.function;
 
     // https://www.w3.org/TR/WGSL/#limits
-    constexpr unsigned maximumCombinedPrivateVariablesSize = 8192;
+    constexpr unsigned maximumCombinedPrivateVariablesSize = 32768;
     unsigned maximumCombinedWorkgroupVariablesSize = m_shaderModule.configuration().maximumCombinedWorkgroupVariablesSize;
     Vector<const Type*, 16> workgroupVariables;
     Vector<const Type*, 16> privateVariables;
@@ -1456,6 +1971,13 @@ auto RewriteGlobalVariables::determineUsedGlobals(const CallGraph::EntryPoint& e
         case AST::VariableFlavor::Let:
         case AST::VariableFlavor::Const:
             if (!global.resource.has_value()) {
+                if (variable.addressSpace() == AddressSpace::Immediate) {
+                    usedGlobals.immediateGlobal = &global;
+                    m_entryPointInformation->immediateSize = variable.storeType()->size();
+                    m_entryPointInformation->requiredImmediateSlots = computeRequiredImmediateSlots(variable.storeType(), 0);
+                    continue;
+                }
+
                 usedGlobals.privateGlobals.append(&global);
 
                 if (auto* qualifier = variable.maybeQualifier(); qualifier && qualifier->addressSpace() == AddressSpace::Workgroup)
@@ -1471,23 +1993,35 @@ auto RewriteGlobalVariables::determineUsedGlobals(const CallGraph::EntryPoint& e
         auto binding = global.resource->binding;
         auto groupResult = usedGlobals.resources.add(group, IndexMap<const Global*>());
         auto bindingResult = groupResult.iterator->value.add(binding, &global);
-        ASSERT_UNUSED(bindingResult, bindingResult.isNewEntry);
+        if (!bindingResult.isNewEntry) [[unlikely]]
+            return makeUnexpected(Error(makeString("entry point '"_s, entryPoint.originalName, "' uses two variables with the same resource binding: @group("_s, group, ") @binding("_s, binding, ')').releaseImpl(), function.span()));
     }
 
-    m_shaderModule.addOverrideValidation([span = function.span(), variables = WTF::move(workgroupVariables), maximumCombinedWorkgroupVariablesSize](auto&) -> std::optional<Error> {
+    unsigned minBufferSize = m_shaderModule.enabledExtensions().contains(Extension::F16) ? 2u : 4u;
+    m_shaderModule.addOverrideValidation([&shaderModule = m_shaderModule, span = function.span(), variables = WTF::move(workgroupVariables), maximumCombinedWorkgroupVariablesSize, minBufferSize](const auto& overrideValues) -> std::optional<Error> {
         CheckedUint32 combinedWorkgroupVariablesSize = 0;
-        for (const Type* type : variables)
-            combinedWorkgroupVariablesSize += type->size();
+        for (const Type* type : borrow(variables)) {
+            if (auto* bufType = std::get_if<Types::Buffer>(type); bufType && bufType->isOverrideSized()) {
+                auto val = evaluate(shaderModule, *std::get<AST::Expression*>(bufType->size), overrideValues);
+                if (!val)
+                    return { Error("Failed to evaluate workgroup buffer size override"_s, span) };
+                int64_t rawSize = val->integerValue();
+                if (rawSize < static_cast<int64_t>(minBufferSize) || rawSize > std::numeric_limits<uint32_t>::max())
+                    return { Error("Workgroup buffer size override out of range"_s, span) };
+                combinedWorkgroupVariablesSize += static_cast<uint32_t>(rawSize);
+            } else
+                combinedWorkgroupVariablesSize += type->size();
+        }
         if (combinedWorkgroupVariablesSize.hasOverflowed() || combinedWorkgroupVariablesSize.value() > maximumCombinedWorkgroupVariablesSize) [[unlikely]]
-            return { Error(makeString("The combined byte size of all variables in the workgroup address space exceeds "_s, String::number(maximumCombinedWorkgroupVariablesSize), " bytes"_s), span) };
+            return { Error(makeString("The combined byte size of all variables in the workgroup address space exceeds "_s, String::number(maximumCombinedWorkgroupVariablesSize), " bytes"_s).releaseImpl(), span) };
         return std::nullopt;
     });
     m_shaderModule.addOverrideValidation([span = function.span(), variables = WTF::move(privateVariables)](auto&) -> std::optional<Error> {
         CheckedUint32 combinedPrivateVariablesSize = 0;
-        for (const Type* type : variables)
+        for (const Type* type : borrow(variables))
             combinedPrivateVariablesSize += type->size();
         if (combinedPrivateVariablesSize.hasOverflowed() || combinedPrivateVariablesSize.value() > maximumCombinedPrivateVariablesSize) [[unlikely]]
-            return { Error(makeString("The combined byte size of all variables in the private address space exceeds "_s, String::number(maximumCombinedPrivateVariablesSize), " bytes"_s), span) };
+            return { Error(makeString("The combined byte size of all variables in the private address space exceeds "_s, String::number(maximumCombinedPrivateVariablesSize), " bytes"_s).releaseImpl(), span) };
         return std::nullopt;
     });
 
@@ -1529,10 +2063,10 @@ void RewriteGlobalVariables::usesOverride(AST::Variable& variable)
         RELEASE_ASSERT_NOT_REACHED();
     }
 
-    String entryName = variable.originalName();
+    RefPtr<StringImpl> entryName = variable.originalName().id();
     if (variable.id())
-        entryName = String::number(*variable.id());
-    m_entryPointInformation->specializationConstants.add(entryName, Reflection::SpecializationConstant { variable.name(), constantType, variable.maybeInitializer() });
+        entryName = String::number(*variable.id()).releaseImpl();
+    m_entryPointInformation->specializationConstants.add(entryName, Reflection::SpecializationConstant { variable.name().id(), constantType, variable.maybeInitializer() });
 }
 
 enum class BindingType {
@@ -1548,7 +2082,7 @@ enum class BindingType {
     TextureExternal,
 };
 
-static BindingType NODELETE bindingTypeForPrimitive(const Types::Primitive& primitive)
+NODELETE static BindingType bindingTypeForPrimitive(const Types::Primitive& primitive)
 {
     switch (primitive.kind) {
     case Types::Primitive::AbstractInt:
@@ -1627,6 +2161,9 @@ static BindingType bindingTypeForType(const Type* type)
         [&](const Types::Atomic&) -> BindingType {
             return BindingType::Buffer;
         },
+        [&](const Types::Buffer&) -> BindingType {
+            return BindingType::Buffer;
+        },
         [&](const Types::TypeConstructor&) -> BindingType {
             RELEASE_ASSERT_NOT_REACHED();
         });
@@ -1686,7 +2223,7 @@ Vector<unsigned> RewriteGlobalVariables::insertStructs(const UsedResources& used
                 .webBinding = global.resource->binding,
                 .visibility = m_stage,
                 .bindingMember = bindingMemberForGlobal(global),
-                .name = global.declaration->name(),
+                .name = global.declaration->name().id(),
                 .vertexArgumentBufferIndex = std::nullopt,
                 .vertexArgumentBufferSizeIndex = std::nullopt,
                 .vertexBufferDynamicOffset = std::nullopt,
@@ -1713,7 +2250,7 @@ Vector<unsigned> RewriteGlobalVariables::insertStructs(const UsedResources& used
 
             auto* type = global.declaration->storeType();
             if (isPrimitive(type, Types::Primitive::TextureExternal))
-                metalId += 4;
+                metalId += 6;
             else
                 ++metalId;
 
@@ -1731,11 +2268,11 @@ Vector<unsigned> RewriteGlobalVariables::insertStructs(const UsedResources& used
 
 AST::StructureMember& RewriteGlobalVariables::createArgumentBufferEntry(unsigned binding, AST::Variable& variable)
 {
-    return createArgumentBufferEntry(binding, variable.span(), variable.name(), *variable.maybeReferenceType());
+    return createArgumentBufferEntry(binding, variable.span(), protect(variable.name().id()), *variable.maybeReferenceType());
 }
 
 
-AST::StructureMember& RewriteGlobalVariables::createArgumentBufferEntry(unsigned binding, const SourceSpan& span, const String& name, AST::Expression& type)
+AST::StructureMember& RewriteGlobalVariables::createArgumentBufferEntry(unsigned binding, const SourceSpan& span, RefPtr<StringImpl>&& name, AST::Expression& type)
 {
     auto& bindingValue = m_shaderModule.astBuilder().construct<AST::AbstractIntegerLiteral>(span, binding);
     bindingValue.m_inferredType = m_shaderModule.types().abstractIntType();
@@ -1744,7 +2281,7 @@ AST::StructureMember& RewriteGlobalVariables::createArgumentBufferEntry(unsigned
     ++m_entryPointInformation->bindingCount;
     return m_shaderModule.astBuilder().construct<AST::StructureMember>(
         span,
-        AST::Identifier::make(name),
+        AST::Identifier::make(WTF::move(name)),
         type,
         AST::Attribute::List { bindingAttribute }
     );
@@ -1755,7 +2292,7 @@ void RewriteGlobalVariables::finalizeArgumentBufferStruct(unsigned group, Vector
     std::ranges::sort(entries, { }, &std::pair<unsigned, AST::StructureMember*>::first);
 
     AST::StructureMember::List structMembers;
-    for (auto& [_, member] : entries)
+    for (auto& [_, member] : borrow(entries))
         structMembers.append(*member);
 
     auto& argumentBufferStruct = m_shaderModule.astBuilder().construct<AST::Structure>(
@@ -1829,7 +2366,7 @@ static bool isSampler(const AST::Variable& variable, SamplerBindingType bindingT
     }
 }
 
-static bool NODELETE textureKindEqualsViewDimension(Types::Texture::Kind kind, TextureViewDimension viewDimension, bool isMultisampled, TextureSampleType sampleType)
+NODELETE static bool textureKindEqualsViewDimension(Types::Texture::Kind kind, TextureViewDimension viewDimension, bool isMultisampled, TextureSampleType sampleType)
 {
     if (isMultisampled)
         return kind == Types::Texture::Kind::TextureMultisampled2d && viewDimension == TextureViewDimension::TwoDimensional;
@@ -1852,7 +2389,7 @@ static bool NODELETE textureKindEqualsViewDimension(Types::Texture::Kind kind, T
     return false;
 }
 
-static bool NODELETE depthTextureKindEqualsViewDimension(Types::TextureDepth::Kind kind, TextureViewDimension viewDimension, bool isMultisampled)
+NODELETE static bool depthTextureKindEqualsViewDimension(Types::TextureDepth::Kind kind, TextureViewDimension viewDimension, bool isMultisampled)
 {
     if (isMultisampled)
         return kind == Types::TextureDepth::Kind::TextureDepthMultisampled2d && viewDimension == TextureViewDimension::TwoDimensional;
@@ -2002,7 +2539,7 @@ static ASCIILiteral nameForPrimitiveKind(Types::Primitive::Kind primitiveKind)
     case Types::Primitive::Sampler:
         return "sampler"_s;
     case Types::Primitive::SamplerComparison:
-        return "sampler_comparion"_s;
+        return "sampler_comparison"_s;
     case Types::Primitive::TextureExternal:
         return "texture_external"_s;
     case Types::Primitive::AccessMode:
@@ -2016,31 +2553,31 @@ static ASCIILiteral nameForPrimitiveKind(Types::Primitive::Kind primitiveKind)
     return "undefined"_s;
 }
 
-static String errorValidatingTexture(const AST::Variable& variable, const TextureBindingLayout& textureBinding)
+static RefPtr<StringImpl> errorValidatingTexture(const AST::Variable& variable, const TextureBindingLayout& textureBinding)
 {
     bool isMultisampled = textureBinding.multisampled;
     auto targetValue = isMultisampled ? BindingType::TextureMultisampled : BindingType::Texture;
     auto storeType = variable.storeType();
     auto bindingForType = bindingTypeForType(storeType);
     if (bindingForType != targetValue)
-        return makeString("types don't match: WGSL type "_s, nameForBindingType(bindingForType), " target type "_s, nameForBindingType(targetValue));
+        return makeString("types don't match: WGSL type "_s, nameForBindingType(bindingForType), " target type "_s, nameForBindingType(targetValue)).releaseImpl();
 
     auto sampleType = textureBinding.sampleType;
     const Types::Texture* possibleTexture = std::get_if<Types::Texture>(storeType);
     if (!possibleTexture) {
         const Types::TextureDepth* possibleTextureDepth = std::get_if<Types::TextureDepth>(storeType);
         if (!possibleTextureDepth || sampleType != TextureSampleType::Depth)
-            return makeString("depth validation failed: "_s, nameForTextureSampleType(sampleType));
+            return makeString("depth validation failed: "_s, nameForTextureSampleType(sampleType)).releaseImpl();
 
         bool result = depthTextureKindEqualsViewDimension(possibleTextureDepth->kind, textureBinding.viewDimension, isMultisampled);
         if (!result)
-            return makeString("viewDimensions don't match: "_s, nameForTextureDepthKind(possibleTextureDepth->kind), ", textureBinding view dimension "_s, nameForTextureViewDimension(textureBinding.viewDimension), ", multisampled = "_s, isMultisampled ? "yes"_s : "no"_s);
+            return makeString("viewDimensions don't match: "_s, nameForTextureDepthKind(possibleTextureDepth->kind), ", textureBinding view dimension "_s, nameForTextureViewDimension(textureBinding.viewDimension), ", multisampled = "_s, isMultisampled ? "yes"_s : "no"_s).releaseImpl();
 
-        return emptyString();
+        return StringImpl::empty();
     }
 
     if (!textureKindEqualsViewDimension(possibleTexture->kind, textureBinding.viewDimension, isMultisampled, sampleType) || !possibleTexture->element)
-        return makeString("viewDimensions don't match: "_s, nameForTextureKind(possibleTexture->kind), ", bindingViewDimension = "_s, nameForTextureViewDimension(textureBinding.viewDimension), ", multisampled = "_s, isMultisampled ? "yes"_s : "no"_s, ", bindingSampleType = "_s, nameForTextureSampleType(sampleType));
+        return makeString("viewDimensions don't match: "_s, nameForTextureKind(possibleTexture->kind), ", bindingViewDimension = "_s, nameForTextureViewDimension(textureBinding.viewDimension), ", multisampled = "_s, isMultisampled ? "yes"_s : "no"_s, ", bindingSampleType = "_s, nameForTextureSampleType(sampleType)).releaseImpl();
 
     bool result = false;
     if (const auto* primitive = std::get_if<Types::Primitive>(possibleTexture->element)) {
@@ -2060,16 +2597,16 @@ static String errorValidatingTexture(const AST::Variable& variable, const Textur
         }
 
         if (!result)
-            return makeString("element types don't match: sampleType "_s, nameForTextureSampleType(sampleType), ", primitive->kind "_s, nameForPrimitiveKind(primitive->kind));
+            return makeString("element types don't match: sampleType "_s, nameForTextureSampleType(sampleType), ", primitive->kind "_s, nameForPrimitiveKind(primitive->kind)).releaseImpl();
     }
 
     if (!result)
-        return makeString("WGSL texture has no elementType: sampleType "_s, nameForTextureSampleType(sampleType));
+        return makeString("WGSL texture has no elementType: sampleType "_s, nameForTextureSampleType(sampleType)).releaseImpl();
 
-    return emptyString();
+    return StringImpl::empty();
 }
 
-static bool NODELETE storageTextureKindEqualsViewDimension(Types::TextureStorage::Kind kind, TextureViewDimension viewDimension)
+NODELETE static bool storageTextureKindEqualsViewDimension(Types::TextureStorage::Kind kind, TextureViewDimension viewDimension)
 {
     switch (viewDimension) {
     case TextureViewDimension::OneDimensional:
@@ -2112,37 +2649,74 @@ static bool isStorageTexture(const AST::Variable& variable, const StorageTexture
     }
 }
 
-static String errorValidatingTypes(const AST::Variable& variable, const BindGroupLayoutEntry::BindingMember& bindingMember)
+static RefPtr<StringImpl> errorValidatingTypes(const AST::Variable& variable, const BindGroupLayoutEntry::BindingMember& bindingMember)
 {
     return WTF::switchOn(bindingMember, [&](const BufferBindingLayout&) {
-        return isBuffer(variable) ? emptyString() : "WGSL variable is not a buffer"_s;
+        return isBuffer(variable) ? RefPtr<StringImpl> { StringImpl::empty() } : "WGSL variable is not a buffer"_si;
     }, [&](const SamplerBindingLayout& samplerBinding) {
-        return isSampler(variable, samplerBinding.type) ? emptyString() : "WGSL variable is not a sampler"_s;
+        return isSampler(variable, samplerBinding.type) ? RefPtr<StringImpl> { StringImpl::empty() } : "WGSL variable is not a sampler"_si;
     }, [&](const TextureBindingLayout& textureBinding) {
         return errorValidatingTexture(variable, textureBinding);
     }, [&](const StorageTextureBindingLayout& storageTexture) {
-        return isStorageTexture(variable, storageTexture) ? emptyString() : "WGSL variable is not a storage texture"_s;
+        return isStorageTexture(variable, storageTexture) ? RefPtr<StringImpl> { StringImpl::empty() } : "WGSL variable is not a storage texture"_si;
     }, [&](const ExternalTextureBindingLayout&) {
-        return isExternalTexture(variable) ? emptyString() : "WGSL variable is not an external texture"_s;
+        return isExternalTexture(variable) ? RefPtr<StringImpl> { StringImpl::empty() } : "WGSL variable is not an external texture"_si;
     });
 }
 
-static String errorValidatingVariableAndEntryMatch(const AST::Variable& variable, const BindGroupLayoutEntry& entry)
+static RefPtr<StringImpl> errorValidatingVariableAndEntryMatch(const AST::Variable& variable, const BindGroupLayoutEntry& entry)
 {
-    if (auto error = errorValidatingTypes(variable, entry.bindingMember); error.length())
+    if (auto error = errorValidatingTypes(variable, entry.bindingMember); length(error))
         return error;
 
     auto variableAddressSpace = variable.addressSpace();
     auto entryAddressSpace = addressSpaceForBindingMember(entry.bindingMember);
     if (variableAddressSpace && *variableAddressSpace != entryAddressSpace)
-        return "variableAddressSpace != entryAddressSpace"_s;
+        return "variableAddressSpace != entryAddressSpace"_si;
 
     auto variableAccessMode = variable.accessMode();
     auto entryAccessMode = accessModeForBindingMember(entry.bindingMember);
     if (variableAccessMode && *variableAccessMode != entryAccessMode)
-        return "variableAccessMode != entryAccessMode"_s;
+        return "variableAccessMode != entryAccessMode"_si;
 
-    return emptyString();
+    return StringImpl::empty();
+}
+
+// https://gpuweb.github.io/gpuweb/#abstract-opdef-validating-gpuprogrammablestage
+std::optional<Error> RewriteGlobalVariables::errorValidatingTextureSamplerPairs(const CallGraph::EntryPoint& entryPoint, const PipelineLayout& layout) const
+{
+    const auto& findEntry = [&](const Global::Resource& resource) -> const BindGroupLayoutEntry* {
+        // A bind group's index into bindGroupLayouts is its @group number.
+        if (resource.group >= layout.bindGroupLayouts.size())
+            return nullptr;
+        for (const auto& entry : layout.bindGroupLayouts[resource.group].entries) {
+            if (entry.binding == resource.binding && entry.visibility.contains(m_stage))
+                return &entry;
+        }
+        return nullptr;
+    };
+
+    for (const auto& pair : borrow(entryPoint.textureSamplerPairs)) {
+        const auto* samplerEntry = findEntry(pair.sampler);
+        if (!samplerEntry)
+            continue;
+        const auto* samplerBinding = std::get_if<SamplerBindingLayout>(&samplerEntry->bindingMember);
+        if (!samplerBinding || samplerBinding->type != SamplerBindingType::Filtering)
+            continue;
+
+        const auto* textureEntry = findEntry(pair.texture);
+        if (!textureEntry)
+            continue;
+        // A texture that is not bound as a plain texture, an external texture for instance, is
+        // filterable whatever the sampler.
+        const auto* textureBinding = std::get_if<TextureBindingLayout>(&textureEntry->bindingMember);
+        if (!textureBinding || textureBinding->sampleType == TextureSampleType::Float)
+            continue;
+
+        return Error(makeString("Shader is incompatible with layout pipeline: entry point '"_s, entryPoint.originalName, "' uses the filtering sampler at @group("_s, pair.sampler.group, ") @binding("_s, pair.sampler.binding, ") with the texture at @group("_s, pair.texture.group, ") @binding("_s, pair.texture.binding, "), whose sample type is "_s, nameForTextureSampleType(textureBinding->sampleType)).releaseImpl(), SourceSpan::empty());
+    }
+
+    return std::nullopt;
 }
 
 Result<Vector<unsigned>> RewriteGlobalVariables::insertStructs(PipelineLayout& layout, const UsedResources& usedResources)
@@ -2150,10 +2724,10 @@ Result<Vector<unsigned>> RewriteGlobalVariables::insertStructs(PipelineLayout& l
     Vector<unsigned> groups;
     unsigned group = 0;
     HashMap<AST::Variable*, BindGroupLayoutEntry*> serializedVariables;
-    for (auto& bindGroupLayout : layout.bindGroupLayouts) {
+    for (auto& bindGroupLayout : borrow(layout.bindGroupLayouts)) {
         Vector<std::pair<unsigned, AST::StructureMember*>> entries;
         Vector<std::pair<unsigned, AST::Variable*>> bufferLengths;
-        for (auto& entry : bindGroupLayout.entries) {
+        for (auto& entry : borrow(bindGroupLayout.entries)) {
             if (!entry.visibility.contains(m_stage))
                 continue;
 
@@ -2195,7 +2769,7 @@ Result<Vector<unsigned>> RewriteGlobalVariables::insertStructs(PipelineLayout& l
             }
 
             if (!variable) {
-                auto& type = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("void"_s));
+                auto& type = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("void"_si));
                 type.m_inferredType = WTF::switchOn(entry.bindingMember,
                     [&](const BufferBindingLayout& buffer) -> const Type* {
                         AddressSpace addressSpace;
@@ -2299,7 +2873,7 @@ Result<Vector<unsigned>> RewriteGlobalVariables::insertStructs(PipelineLayout& l
 
                 entries.append({
                     *argumentBufferIndex,
-                    &createArgumentBufferEntry(*argumentBufferIndex, SourceSpan::empty(), makeString("__ArgumentBufferPlaceholder_"_s, String::number(*argumentBufferIndex)), type)
+                    &createArgumentBufferEntry(*argumentBufferIndex, SourceSpan::empty(), makeString("__ArgumentBufferPlaceholder_"_s, String::number(*argumentBufferIndex)).releaseImpl(), type)
                 });
             }
 
@@ -2316,7 +2890,7 @@ Result<Vector<unsigned>> RewriteGlobalVariables::insertStructs(PipelineLayout& l
             } else {
                 entries.append({
                     binding,
-                    &createArgumentBufferEntry(binding, SourceSpan::empty(), makeString("__ArgumentBufferPlaceholder_"_s, String::number(binding)), bufferLengthType())
+                    &createArgumentBufferEntry(binding, SourceSpan::empty(), makeString("__ArgumentBufferPlaceholder_"_s, String::number(binding)).releaseImpl(), bufferLengthType())
                 });
             }
         }
@@ -2334,11 +2908,11 @@ Result<Vector<unsigned>> RewriteGlobalVariables::insertStructs(PipelineLayout& l
         for (auto [_, global] : bindingGlobalMap) {
             auto* variable = global->declaration;
             if (auto entryIt = serializedVariables.find(variable); entryIt != serializedVariables.end() && entryIt->value) {
-                if (auto error = errorValidatingVariableAndEntryMatch(*variable, *entryIt->value); error.length())
-                    return makeUnexpected(Error(makeString("Shader is incompatible with layout pipeline: "_s, error), SourceSpan::empty()));
+                if (auto error = errorValidatingVariableAndEntryMatch(*variable, *entryIt->value); length(error))
+                    return makeUnexpected(Error(makeString("Shader is incompatible with layout pipeline: "_s, error).releaseImpl(), SourceSpan::empty()));
 
                 if (auto* bufferBindingLayout = std::get_if<BufferBindingLayout>(&entryIt->value->bindingMember))
-                    bufferBindingLayout->minBindingSize = variable->storeType()->size();
+                    bufferBindingLayout->minBindingSize = effectiveMinBindingSize(*variable);
             }
 
             if (!m_reads.contains(variable->name()))
@@ -2368,7 +2942,7 @@ void RewriteGlobalVariables::insertDynamicOffsetsBufferIfNeeded(const SourceSpan
             break;
         }
 
-        auto& type = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(span, AST::Identifier::make("u32"_s));
+        auto& type = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(span, AST::Identifier::make("u32"_si));
         type.m_inferredType = m_shaderModule.types().pointerType(AddressSpace::Uniform, m_shaderModule.types().u32Type(), AccessMode::Read);
 
         insertParameter(span, function, group, AST::Identifier::make(dynamicOffsetVariableName()), &type, AST::ParameterRole::UserDefined);
@@ -2380,12 +2954,18 @@ void RewriteGlobalVariables::insertDynamicOffsetsBufferIfNeeded(const AST::Funct
     insertDynamicOffsetsBufferIfNeeded(function.span(), function);
 }
 
-void RewriteGlobalVariables::insertParameters(AST::Function& function, const Vector<unsigned>& groups)
+void RewriteGlobalVariables::insertParameters(AST::Function& function, const Vector<unsigned>& groups, const Global* immediateGlobal)
 {
     auto span = function.span();
     for (auto group : groups)
         insertParameter(span, function, group, argumentBufferParameterName(group));
     insertDynamicOffsetsBufferIfNeeded(span, function);
+    if (immediateGlobal) {
+        auto& immediateVar = *immediateGlobal->declaration;
+        unsigned immediateBufferIndex = buffersForStage(m_shaderModule.configuration(), m_stage) + 1;
+        auto parameterRole = immediateVar.role() == AST::VariableRole::PackedResource ? AST::ParameterRole::PackedResource : AST::ParameterRole::UserDefined;
+        insertParameter(span, function, immediateBufferIndex, AST::Identifier::make(immediateVar.name()), immediateVar.maybeReferenceType(), parameterRole);
+    }
 }
 
 void RewriteGlobalVariables::insertMaterializations(AST::Function& function, const UsedResources& usedResources)
@@ -2399,10 +2979,10 @@ void RewriteGlobalVariables::insertMaterializations(AST::Function& function, con
 
         for (auto& [binding, global] : bindings) {
             auto& name = global->declaration->name();
-            String fieldName = name;
+            RefPtr<StringImpl> fieldName = name.id();
             auto* storeType = global->declaration->storeType();
             if (isPrimitive(storeType, Types::Primitive::TextureExternal)) {
-                fieldName = makeString("__"_s, name);
+                fieldName = makeString("__"_s, name).releaseImpl();
                 m_shaderModule.setUsesExternalTextures();
             }
             auto& access = m_shaderModule.astBuilder().construct<AST::FieldAccessExpression>(
@@ -2417,7 +2997,7 @@ void RewriteGlobalVariables::insertMaterializations(AST::Function& function, con
                 auto offset = it->value;
                 auto& target = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(
                     SourceSpan::empty(),
-                    AST::Identifier::make("__dynamicOffset"_s)
+                    AST::Identifier::make("__dynamicOffset"_si)
                 );
                 auto& reference = std::get<Types::Reference>(*global->declaration->maybeReferenceType()->inferredType());
                 target.m_inferredType = m_shaderModule.types().pointerType(reference.addressSpace, storeType, reference.accessMode);
@@ -2452,7 +3032,7 @@ void RewriteGlobalVariables::insertMaterializations(AST::Function& function, con
 void RewriteGlobalVariables::insertLocalDefinitions(AST::Function& function, const UsedPrivateGlobals& usedPrivateGlobals)
 {
     auto initialBodySize = function.body().statements().size();
-    for (auto* global : usedPrivateGlobals) {
+    for (auto* global : borrow(usedPrivateGlobals)) {
         auto& variableStatement = m_shaderModule.astBuilder().construct<AST::VariableStatement>(SourceSpan::empty(), *global->declaration);
         m_shaderModule.insert(function.body().statements(), 0, std::reference_wrapper<AST::Statement>(variableStatement));
     }
@@ -2473,7 +3053,7 @@ void RewriteGlobalVariables::initializeVariables(AST::Function& function, const 
 
     auto& testLhs = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(
         SourceSpan::empty(),
-        AST::Identifier::make(localInvocationIndex.id())
+        AST::Identifier::make(localInvocationIndex)
     );
     testLhs.m_inferredType = m_shaderModule.types().u32Type();
 
@@ -2507,7 +3087,7 @@ void RewriteGlobalVariables::initializeVariables(AST::Function& function, const 
 
 void RewriteGlobalVariables::insertWorkgroupBarrier(AST::Function& function, size_t offset)
 {
-    auto& callee = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("workgroupBarrier"_s));
+    auto& callee = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("workgroupBarrier"_si));
     callee.m_inferredType = m_shaderModule.types().voidType();
 
     auto& call = m_shaderModule.astBuilder().construct<AST::CallExpression>(
@@ -2533,7 +3113,7 @@ AST::Identifier& RewriteGlobalVariables::findOrInsertLocalInvocationIndex(AST::F
 
     auto& type = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(
         SourceSpan::empty(),
-        AST::Identifier::make("u32"_s)
+        AST::Identifier::make("u32"_si)
     );
     type.m_inferredType = m_shaderModule.types().u32Type();
 
@@ -2544,7 +3124,7 @@ AST::Identifier& RewriteGlobalVariables::findOrInsertLocalInvocationIndex(AST::F
 
     auto& parameter = m_shaderModule.astBuilder().construct<AST::Parameter>(
         SourceSpan::empty(),
-        AST::Identifier::make("__localInvocationIndex"_s),
+        AST::Identifier::make("__localInvocationIndex"_si),
         type,
         AST::Attribute::List { builtinAttribute },
         AST::ParameterRole::UserDefined
@@ -2558,7 +3138,7 @@ AST::Identifier& RewriteGlobalVariables::findOrInsertLocalInvocationIndex(AST::F
 AST::Statement::List RewriteGlobalVariables::storeInitialValue(const UsedPrivateGlobals& globals)
 {
     AST::Statement::List statements;
-    for (auto* global : globals) {
+    for (auto* global : borrow(globals)) {
         auto& variable = *global->declaration;
 
         if (auto addressSpace = variable.addressSpace(); !addressSpace.has_value() || *addressSpace != AddressSpace::Workgroup)
@@ -2567,7 +3147,7 @@ AST::Statement::List RewriteGlobalVariables::storeInitialValue(const UsedPrivate
         auto* type = variable.storeType();
         auto& target = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(
             SourceSpan::empty(),
-            AST::Identifier::make(variable.name().id())
+            AST::Identifier::make(variable.name())
         );
         target.m_inferredType = type;
         storeInitialValue(target, statements, 0);
@@ -2580,7 +3160,7 @@ void RewriteGlobalVariables::storeInitialValue(AST::Expression& target, AST::Sta
     const auto& zeroInitialize = [&]() {
         m_shaderModule.setUsesZeroWorkgroupVar();
 
-        auto& callee = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("__wgslZeroWorkgroupVar"_s));
+        auto& callee = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("__wgslZeroWorkgroupVar"_si));
         callee.m_inferredType = m_shaderModule.types().voidType();
 
         auto& call = m_shaderModule.astBuilder().construct<AST::CallExpression>(
@@ -2600,7 +3180,7 @@ void RewriteGlobalVariables::storeInitialValue(AST::Expression& target, AST::Sta
     auto* type = target.inferredType();
     if (auto* arrayType = std::get_if<Types::Array>(type)) {
         RELEASE_ASSERT(!arrayType->isRuntimeSized());
-        String indexVariableName = makeString("__i"_s, arrayDepth);
+        RefPtr<StringImpl> indexVariableName = makeString("__i"_s, arrayDepth).releaseImpl();
 
         auto& indexVariable = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(
             SourceSpan::empty(),
@@ -2711,7 +3291,7 @@ void RewriteGlobalVariables::storeInitialValue(AST::Expression& target, AST::Sta
     }
 
     if (type && std::holds_alternative<Types::Atomic>(*type)) {
-        auto& callee = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("atomicStore"_s));
+        auto& callee = m_shaderModule.astBuilder().construct<AST::IdentifierExpression>(SourceSpan::empty(), AST::Identifier::make("atomicStore"_si));
         callee.m_inferredType = m_shaderModule.types().voidType();
 
         auto& pointer = m_shaderModule.astBuilder().construct<AST::UnaryExpression>(
@@ -2745,7 +3325,7 @@ void RewriteGlobalVariables::storeInitialValue(AST::Expression& target, AST::Sta
 void RewriteGlobalVariables::def(const AST::Identifier& name, AST::Variable* variable)
 {
     dataLogLnIf(shouldLogGlobalVariableRewriting, "> def: ", name, " at line:", name.span().line, " column: ", name.span().lineOffset);
-    m_defs.add(name, variable);
+    m_defs.add(name.id(), variable);
 }
 
 auto RewriteGlobalVariables::readVariable(AST::IdentifierExpression& identifier) -> const Global*
@@ -2763,15 +3343,48 @@ auto RewriteGlobalVariables::readVariable(AST::IdentifierExpression& identifier)
         return nullptr;
 
     dataLogLnIf(shouldLogGlobalVariableRewriting, "> read global: ", identifier.identifier(), " at line:", identifier.span().line, " column: ", identifier.span().lineOffset);
-    auto addResult = m_reads.add(identifier.identifier());
+    auto addResult = m_reads.add(it->key);
     if (addResult.isNewEntry) {
         if (auto* type = global.declaration->maybeTypeName())
             visit(*type);
         if (auto* initializer = global.declaration->maybeInitializer())
             visit(*initializer);
+        recordTypeReads(global.declaration->storeType());
     }
 
     return &global;
+}
+
+// An override may only ever be named from within a type, e.g. `array<vec4f, N>`, and the type may
+// in turn only be named through an alias, in which case visiting the type expression above never
+// reaches the override. It would then be missing from the entry point's specialization constants,
+// the pipeline would drop the value supplied for it, and the emitted Metal would refer to an
+// undeclared constant. Walk the resolved type so those overrides are recorded as reads too.
+void RewriteGlobalVariables::recordTypeReads(const Type* type)
+{
+    if (!type)
+        return;
+
+    if (auto* array = std::get_if<Types::Array>(type)) {
+        if (auto* size = std::get_if<AST::Expression*>(&array->size))
+            visit(**size);
+        recordTypeReads(array->element);
+        return;
+    }
+
+    if (auto* buffer = std::get_if<Types::Buffer>(type)) {
+        if (auto* size = std::get_if<AST::Expression*>(&buffer->size))
+            visit(**size);
+        return;
+    }
+
+    // Only the element of these can be an override-sized array; a struct member may not be one.
+    if (auto* reference = std::get_if<Types::Reference>(type))
+        recordTypeReads(reference->element);
+    else if (auto* pointer = std::get_if<Types::Pointer>(type))
+        recordTypeReads(pointer->element);
+    else if (auto* atomic = std::get_if<Types::Atomic>(type))
+        recordTypeReads(atomic->element);
 }
 
 void RewriteGlobalVariables::insertBeforeCurrentStatement(AST::Statement& statement)
@@ -2781,20 +3394,20 @@ void RewriteGlobalVariables::insertBeforeCurrentStatement(AST::Statement& statem
 
 AST::Identifier RewriteGlobalVariables::argumentBufferParameterName(unsigned group)
 {
-    return AST::Identifier::make(makeString("__ArgumentBuffer_"_s, group));
+    return AST::Identifier::make(makeString("__ArgumentBuffer_"_s, group).releaseImpl());
 }
 
 AST::Identifier RewriteGlobalVariables::argumentBufferStructName(unsigned group)
 {
-    return AST::Identifier::make(makeString("__ArgumentBufferT_"_s, m_entryPointID, "_"_s, group));
+    return AST::Identifier::make(makeString("__ArgumentBufferT_"_s, m_entryPointID, "_"_s, group).releaseImpl());
 }
 
 AST::Identifier RewriteGlobalVariables::dynamicOffsetVariableName()
 {
-    return AST::Identifier::make("__DynamicOffsets"_str);
+    return AST::Identifier::make("__DynamicOffsets"_si);
 }
 
-std::optional<Error> rewriteGlobalVariables(ShaderModule& shaderModule, const HashMap<String, PipelineLayout*>& pipelineLayouts, HashMap<String, Reflection::EntryPointInformation>& entryPointInformations)
+std::optional<Error> rewriteGlobalVariables(ShaderModule& shaderModule, const HashMap<RefPtr<StringImpl>, PipelineLayout*>& pipelineLayouts, HashMap<RefPtr<StringImpl>, Reflection::EntryPointInformation>& entryPointInformations)
 {
     return RewriteGlobalVariables(shaderModule, pipelineLayouts, entryPointInformations).run();
 }

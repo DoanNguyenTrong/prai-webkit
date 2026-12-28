@@ -39,6 +39,7 @@
 #import <WebCore/HTTPStatusCodes.h>
 #import <WebCore/ResourceResponse.h>
 #import <wtf/BlockPtr.h>
+#import <wtf/cocoa/TypeCastsCocoa.h>
 
 @interface WKSOSecretDelegate : NSObject <WKNavigationDelegate, WKUIDelegate> {
 @private
@@ -94,7 +95,7 @@
 
 @end
 
-#define AUTHORIZATIONSESSION_RELEASE_LOG(fmt, ...) RELEASE_LOG(AppSSO, "%p - [InitiatingAction=%s][State=%s] PopUpSOAuthorizationSession::" fmt, this, initiatingActionString().characters(), stateString().characters(), ##__VA_ARGS__)
+#define AUTHORIZATIONSESSION_RELEASE_LOG(fmt, ...) RELEASE_LOG(AppSSO, "%p - [InitiatingAction=%s][State=%s] PopUpSOAuthorizationSession::" fmt, this, initiatingActionString(), stateString(), ##__VA_ARGS__)
 
 namespace WebKit {
 
@@ -128,13 +129,16 @@ void PopUpSOAuthorizationSession::shouldStartInternal()
 void PopUpSOAuthorizationSession::fallBackToWebPathInternal()
 {
     AUTHORIZATIONSESSION_RELEASE_LOG("fallBackToWebPathInternal");
-    m_uiClientCallback(releaseNavigationAction(), WTF::move(m_newPageCallback));
+    auto uiClientCallback = WTF::move(m_uiClientCallback);
+    releaseOpenerState();
+    uiClientCallback(releaseNavigationAction(), WTF::move(m_newPageCallback));
 }
 
 void PopUpSOAuthorizationSession::abortInternal()
 {
     AUTHORIZATIONSESSION_RELEASE_LOG("abortInternal: m_page=%p", page());
     if (!page() || page()->isClosed()) {
+        releaseOpenerState();
         m_newPageCallback(nullptr);
         return;
     }
@@ -184,8 +188,12 @@ void PopUpSOAuthorizationSession::initSecretWebView()
 {
     AUTHORIZATIONSESSION_RELEASE_LOG("initSecretWebView");
     ASSERT(page());
-    RetainPtr configuration = wrapper(m_configuration);
-    auto secretViewPreferences = adoptNS([[configuration preferences] copy]);
+    ASSERT(m_configuration);
+    if (!m_configuration)
+        return;
+
+    RetainPtr configuration = wrapper(*m_configuration);
+    RetainPtr secretViewPreferences = checked_objc_cast<WKPreferences>(adoptNS([[configuration preferences] copy]));
     [secretViewPreferences _setExtensibleSSOEnabled:NO];
     [configuration setPreferences:secretViewPreferences.get()];
     m_secretWebView = adoptNS([[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration.get()]);
@@ -196,6 +204,14 @@ void PopUpSOAuthorizationSession::initSecretWebView()
 
     RELEASE_ASSERT(!protect(m_secretWebView->_page->preferences())->isExtensibleSSOEnabled());
     AUTHORIZATIONSESSION_RELEASE_LOG("SecretWebView is created.");
+
+    releaseOpenerState();
+}
+
+void PopUpSOAuthorizationSession::releaseOpenerState()
+{
+    m_configuration = nullptr;
+    m_uiClientCallback = nullptr;
 }
 
 } // namespace WebKit

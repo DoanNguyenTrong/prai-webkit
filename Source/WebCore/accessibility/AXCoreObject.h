@@ -45,8 +45,10 @@
 #include <WebCore/TextIteratorBehavior.h>
 #include <WebCore/VisibleSelection.h>
 #include <WebCore/Widget.h>
+#include <wtf/Borrow.h>
 #include <wtf/HashSet.h>
 #include <wtf/ObjectIdentifier.h>
+#include <wtf/OrderedHashSet.h>
 #include <wtf/Platform.h>
 #include <wtf/ProcessID.h>
 #include <wtf/RefCounted.h>
@@ -282,7 +284,7 @@ struct AccessibilitySearchTextCriteria {
 
         StringBuilder allSearchStrings;
         for (unsigned i = 0; i < searchStrings.size(); i++) {
-            allSearchStrings.append(searchStrings[i]);
+            allSearchStrings.append(copy(searchStrings[i]));
             if (i != searchStrings.size() - 1)
                 allSearchStrings.append(", "_s);
         }
@@ -337,6 +339,7 @@ enum class DescendIntoContainers : bool { No, Yes };
 enum class DidTimeout : bool { No, Yes };
 enum class IncludeListMarkerText : bool { No, Yes };
 enum class IncludeImageAltText : bool { No, Yes };
+enum class IncludeARIAHiddenText : bool { No, Yes };
 enum class TrimWhitespace : bool { No, Yes };
 
 struct TextUnderElementMode {
@@ -418,7 +421,7 @@ enum class AXRelation : uint8_t {
     OwnedBy,
     OwnerFor,
 };
-using AXRelations = HashMap<AXRelation, ListHashSet<AXID>, DefaultHash<uint8_t>, WTF::UnsignedWithZeroKeyHashTraits<uint8_t>>;
+using AXRelations = HashMap<uint8_t, OrderedHashSet<AXID>>;
 
 enum class SpinButtonType : bool {
     // The spin button is standalone. It has no separate controls, and should receive and perform actions itself.
@@ -550,23 +553,25 @@ public:
     ListBoxInterpretation listBoxInterpretation() const;
     bool isListBoxOption() const { return role() == AccessibilityRole::ListBoxOption; }
     virtual bool isAttachment() const = 0;
-    bool NODELETE isMenuRelated() const;
+    NODELETE bool isMenuRelated() const;
     bool isMenu() const { return role() == AccessibilityRole::Menu; }
     bool isMenuBar() const { return role() == AccessibilityRole::MenuBar; }
-    bool NODELETE isMenuItem() const;
+    NODELETE bool isMenuItem() const;
     bool isInputImage() const;
     bool isProgressIndicator() const { return role() == AccessibilityRole::ProgressIndicator || role() == AccessibilityRole::Meter; }
     bool isSlider() const { return role() == AccessibilityRole::Slider; }
     bool isControl() const;
     bool isRadioInput() const;
     // lists support (l, ul, ol, dl)
-    bool NODELETE isList() const;
+    NODELETE bool isList() const;
     virtual bool isDescriptionList() const = 0;
     bool isFileUploadButton() const;
+    // True for a native select.
+    bool isSelectElement() const { return elementName() == ElementName::HTML_select; }
     // Returns true for objects whose role implies interactivity. For example, when a screen
     // reader announces "link", it doesn't need to announce "clickable" or "pressable" — that
     // is implicit in the concept of a link.
-    bool NODELETE isImplicitlyInteractive() const;
+    NODELETE bool isImplicitlyInteractive() const;
     bool isReplacedElement() const;
 
     virtual std::optional<InputType::Type> inputType() const = 0;
@@ -575,9 +580,9 @@ public:
     virtual bool isTable() const = 0;
     virtual bool isExposableTable() const = 0;
     unsigned tableLevel() const;
-    bool NODELETE hasGridRole() const;
-    bool NODELETE hasCellRole() const;
-    bool NODELETE hasCellOrRowRole() const;
+    NODELETE bool hasGridRole() const;
+    NODELETE bool hasCellRole() const;
+    NODELETE bool hasCellOrRowRole() const;
     bool supportsSelectedRows() const { return hasGridRole(); }
     virtual AccessibilityChildrenVector columns() = 0;
     virtual AccessibilityChildrenVector rows() = 0;
@@ -597,12 +602,11 @@ public:
 
     // Table cell support.
     virtual bool isTableCell() const = 0;
-    virtual AXCoreObject* parentTableIfTableCell() const = 0;
+    virtual RefPtr<AXCoreObject> parentTableIfTableCell() const = 0;
     virtual bool isExposedTableCell() const = 0;
     virtual bool isColumnHeader() const { return false; }
     virtual bool isRowHeader() const { return false; }
     bool isTableCellInSameRowGroup(AXCoreObject&);
-    bool isTableCellInSameColGroup(AXCoreObject*);
     std::optional<AXID> rowGroupAncestorID() const;
     virtual String cellScope() const { return { }; }
     // Returns the start location and row span of the cell.
@@ -620,22 +624,22 @@ public:
     AXCoreObject* columnHeader();
 
     // Table row support.
-    virtual AXCoreObject* parentTable() const = 0;
+    virtual RefPtr<AXCoreObject> parentTable() const = 0;
     virtual bool isTableRow() const = 0;
-    virtual AXCoreObject* parentTableIfExposedTableRow() const = 0;
+    virtual RefPtr<AXCoreObject> parentTableIfExposedTableRow() const = 0;
     virtual bool isExposedTableRow() const = 0;
     virtual unsigned rowIndex() const = 0;
-    AXCoreObject* rowHeader();
+    RefPtr<AXCoreObject> rowHeader();
 
     // ARIA tree/grid row support.
     virtual bool isARIAGridRow() const = 0;
     virtual bool isARIATreeGridRow() const = 0;
     virtual AccessibilityChildrenVector disclosedRows() = 0; // Also implemented by ARIATreeItems.
-    virtual AXCoreObject* disclosedByRow() const = 0;
+    virtual RefPtr<AXCoreObject> disclosedByRow() const = 0;
 
     virtual bool isFieldset() const = 0;
     bool isImageMapLink() const;
-    bool NODELETE isGroup() const;
+    NODELETE bool isGroup() const;
 #if PLATFORM(MAC)
     bool isEmptyGroup();
 #endif
@@ -649,7 +653,8 @@ public:
     virtual bool isMockObject() const = 0;
     bool isSwitch() const { return role() == AccessibilityRole::Switch; }
     bool isToggleButton() const { return role() == AccessibilityRole::ToggleButton; }
-    bool NODELETE isTextControl() const;
+    NODELETE bool isTextControl() const;
+    NODELETE static bool isTextControl(AccessibilityRole);
     virtual bool isEditableWebArea() const = 0;
     virtual bool isNonNativeTextControl() const = 0;
     bool isTabList() const { return role() == AccessibilityRole::TabList; }
@@ -672,7 +677,7 @@ public:
 #endif
     virtual bool hasRemoteFrameChild() const = 0;
 
-    bool NODELETE isButton() const;
+    NODELETE bool isButton() const;
     bool isMeter() const { return role() == AccessibilityRole::Meter; }
 
     bool isListItem() const { return role() == AccessibilityRole::ListItem; }
@@ -691,13 +696,15 @@ public:
 #endif
     bool isLineBreak() const { return role() == AccessibilityRole::LineBreak; }
 
-    bool NODELETE isLandmark() const;
+    NODELETE bool isLandmark() const;
     virtual bool isKeyboardFocusable() const = 0;
     virtual bool isOutput() const = 0;
 
     virtual bool isChecked() const = 0;
     virtual bool isEnabled() const = 0;
     virtual bool isSelected() const = 0;
+    // The glyph of a selected option's visible ::checkmark (e.g. in a base-appearance select's picker), or the empty string.
+    virtual String selectedOptionCheckmark() const = 0;
     virtual bool isFocused() const = 0;
     virtual bool isIndeterminate() const = 0;
     virtual bool isLoaded() const = 0;
@@ -753,7 +760,7 @@ public:
     bool canSetExpandedAttribute() const;
 
     virtual Element* element() const = 0;
-    virtual Node* NODELETE node() const = 0;
+    NODELETE virtual Node* node() const = 0;
     virtual RenderObject* renderer() const = 0;
 
     virtual bool isIgnored() const = 0;
@@ -783,13 +790,13 @@ public:
     virtual RefPtr<SharedBuffer> imageData(const AXImageDataParameters&) const = 0;
     virtual String extendedDescription() const = 0;
 
-    bool NODELETE supportsActiveDescendant() const;
+    NODELETE bool supportsActiveDescendant() const;
     bool isActiveDescendantOfFocusedContainer() const;
     virtual bool supportsARIAOwns() const = 0;
-    bool NODELETE supportsARIARoleDescription() const;
+    NODELETE bool supportsARIARoleDescription() const;
 
     // Retrieval of related objects.
-    AXCoreObject* activeDescendant() const;
+    RefPtr<AXCoreObject> activeDescendant() const;
     AccessibilityChildrenVector activeDescendantOfObjects() const { return relatedObjects(AXRelation::ActiveDescendantOf); }
     AccessibilityChildrenVector associatedActionElements() const { return relatedObjects(AXRelation::Actions); }
     AccessibilityChildrenVector ariaActionsOfObjects() const { return relatedObjects(AXRelation::ActionsOf); }
@@ -828,8 +835,9 @@ public:
     String popupValueString() const;
     virtual bool supportsHasPopup() const = 0;
     virtual bool pressedIsPresent() const = 0;
-    virtual String explicitInvalidStatus() const = 0;
-    String invalidStatus() const;
+    // Assembled from aria-invalid, HTML constraint validation and any error message detected beside the
+    // field. Prefer this over explicitInvalidStatus() for determining an object's computed / final invalid state.
+    virtual String invalidStatusIncludingInferred() const = 0;
     virtual bool supportsExpanded() const = 0;
     virtual bool supportsChecked() const = 0;
     virtual AccessibilitySortDirection sortDirection() const = 0;
@@ -843,6 +851,10 @@ public:
     String currentValue() const;
     virtual bool supportsKeyShortcuts() const = 0;
     virtual String keyShortcuts() const = 0;
+#if PLATFORM(COCOA)
+    // keyShortcuts(), with the modifier keys renamed to match the labels printed on Apple keyboards.
+    String keyShortcutsPlatformString() const;
+#endif
 
     virtual bool isModalNode() const = 0;
 
@@ -850,6 +862,12 @@ public:
     virtual bool supportsPosInSet() const = 0;
     virtual int setSize() const = 0;
     virtual int posInSet() const = 0;
+    struct SetPosition {
+        int position { 0 };
+        int size { 0 };
+    };
+    // The position used when the author doesn't specify aria-posinset and aria-setsize.
+    std::optional<SetPosition> implicitSetPosition() const;
 
     // ARIA drag and drop
     virtual bool supportsDropping() const = 0;
@@ -861,8 +879,8 @@ public:
     // Called on the root AX object to return the deepest available element.
     virtual RefPtr<AXCoreObject> accessibilityHitTest(const IntPoint&) const = 0;
 
-    virtual AXCoreObject* focusedUIElement() const = 0;
-    virtual AXCoreObject* focusedUIElementInAnyLocalFrame() const = 0;
+    virtual RefPtr<AXCoreObject> focusedUIElement() const = 0;
+    virtual RefPtr<AXCoreObject> focusedUIElementInAnyLocalFrame() const = 0;
 
 #if PLATFORM(COCOA)
     virtual RetainPtr<RemoteAXObjectRef> remoteParent() const = 0;
@@ -908,13 +926,13 @@ public:
 
     // Finds the next or previous sibling that is not ignored. Uses the parent's
     // children() list, so it works for both live objects and isolated objects.
-    AXCoreObject* nextSiblingUnignored() const;
-    AXCoreObject* previousSiblingUnignored() const;
+    RefPtr<AXCoreObject> nextSiblingUnignored() const;
+    RefPtr<AXCoreObject> previousSiblingUnignored() const;
 
     // Finds objects within |this| object matching the given search criteria.
     virtual AccessibilityChildrenVector findMatchingObjectsWithin(AccessibilitySearchCriteria&&);
     virtual bool isDescendantOfRole(AccessibilityRole) const = 0;
-    AXCoreObject* selfOrFirstTextDescendant();
+    RefPtr<AXCoreObject> selfOrFirstTextDescendant();
 
     virtual bool isInDescriptionListTerm() const = 0;
 
@@ -923,7 +941,7 @@ public:
     virtual Vector<String> performTextOperation(const AccessibilityTextOperation&) = 0;
 
     AccessibilityChildrenVector linkedObjects() const;
-    virtual AXCoreObject* titleUIElement() const;
+    virtual RefPtr<AXCoreObject> titleUIElement() const;
     virtual AXCoreObject* scrollBar(AccessibilityOrientation) = 0;
 
     virtual bool inheritsPresentationalRole() const = 0;
@@ -961,7 +979,19 @@ public:
     virtual bool hasTextRuns() = 0;
     virtual TextEmissionBehavior textEmissionBehavior() const = 0;
     bool emitsNewline() const;
-    virtual AXTextRunLineID listMarkerLineID() const = 0;
+    // True when TextIterator considers this object's node to be a replaced element (form controls,
+    // images, plugins, media, ...). The text-marker APIs represent these with a single U+FFFC
+    // object replacement character (only when the object is unignored, see
+    // AccessibilityObject::replacedNodeNeedsCharacter) rather than with newlines at their block
+    // boundaries, because TextIterator handles them in handleReplacedElement, not exitNode.
+    virtual bool isReplacedElementForTextEmission() const = 0;
+    // True when this object's node is inside a user-agent shadow tree, e.g. the inner text of a
+    // text field or the controls of a <video>. TextIterator walks the light DOM and so never emits
+    // this text, and neither do the text-marker walks over document text.
+    virtual bool isInUserAgentShadowTree() const = 0;
+    // True when this object's node is in the shadow tree of an <input> or <textarea>, as opposed to
+    // an ARIA text control.
+    virtual bool isInsideNativeTextControl() const = 0;
     virtual String listMarkerText() const = 0;
     virtual FontOrientation fontOrientation() const = 0;
 #endif
@@ -1021,7 +1051,7 @@ public:
     virtual String subrolePlatformString() const = 0;
 
     bool supportsPressAction() const;
-    virtual Element* actionElement() const = 0;
+    virtual RefPtr<Element> actionElement() const = 0;
 
     // Rect relative to root document origin (i.e. absolute coordinates), disregarding viewport state.
     // This does not change when the viewport does (i.e via scrolling).
@@ -1057,6 +1087,10 @@ public:
 
     virtual CharacterRange selectedTextRange() const = 0;
     virtual int insertionPointLineNumber() const = 0;
+
+#if ENABLE(WRITING_TOOLS)
+    virtual bool writingToolsAvailable() const = 0;
+#endif // ENABLE(WRITING_TOOLS)
 
     virtual URL url() const = 0;
     virtual VisibleSelection selection() const = 0;
@@ -1114,7 +1148,7 @@ public:
     // which inherently are horizontal or vertical.
     virtual std::optional<AccessibilityOrientation> explicitOrientation() const = 0;
     AccessibilityOrientation orientation() const;
-    std::optional<AccessibilityOrientation> NODELETE defaultOrientation() const;
+    NODELETE std::optional<AccessibilityOrientation> defaultOrientation() const;
 
     virtual void increment() = 0;
     virtual void decrement() = 0;
@@ -1140,7 +1174,7 @@ public:
     // parentObject() call per hop instead of re-fetching via nextSiblingIncludingIgnored() /
     // nextInPreOrder().
     template<typename Visitor>
-    void traverseDescendantsIncludingIgnored(Visitor&&, bool updateChildrenIfNeeded = true);
+    void traverseDescendantsIncludingIgnored(NOESCAPE const Visitor&, bool updateChildrenIfNeeded = true);
 
 #if ENABLE(INCLUDE_IGNORED_IN_CORE_AX_TREE)
     bool onlyAddsUnignoredChildren() const { return isTableColumn() || role() == AccessibilityRole::TableHeaderContainer; }
@@ -1181,6 +1215,12 @@ public:
         return std::nullopt;
     }
 
+    // Resolves this object to its stitch-group representative when it has been stitched away
+    // (i.e. removed from its parent's exposed children); otherwise returns this object. AT-facing
+    // APIs that hand a single object to the client should route through this so a stitched-away
+    // member is never exposed as an element that is absent from the tree.
+    RefPtr<AXCoreObject> stitchRepresentativeOrSelf();
+
     // When ENABLE(INCLUDE_IGNORED_IN_CORE_AX_TREE) is true, this returns IDs of ignored children.
     // When it is not, it returns IDs of unignored children. After ENABLE(INCLUDE_IGNORED_IN_CORE_AX_TREE)
     // is the default, we should rename this function to childrenIDsIncludingIgnored, as that is what all
@@ -1190,7 +1230,6 @@ public:
     RefPtr<AXCoreObject> nextInPreOrder(bool updateChildrenIfNeeded, AXCoreObject* stayWithin, bool includeCrossFrame);
     AXCoreObject* nextSiblingIncludingIgnored(bool updateChildrenIfNeeded) const;
     AXCoreObject* nextSiblingIncludingIgnored(bool updateChildrenIfNeeded, bool includeCrossFrame) const;
-    AXCoreObject* nextUnignoredSibling(bool updateChildrenIfNeeded, AXCoreObject* unignoredParent = nullptr) const;
     AXCoreObject* nextSiblingIncludingIgnoredOrParent() const;
     std::optional<AXID> idOfNextSiblingIncludingIgnoredOrParent() const
     {
@@ -1201,7 +1240,7 @@ public:
     RefPtr<AXCoreObject> previousInPreOrder(bool updateChildrenIfNeeded = true, AXCoreObject* stayWithin = nullptr);
     RefPtr<AXCoreObject> previousInPreOrder(bool updateChildrenIfNeeded, AXCoreObject* stayWithin, bool includeCrossFrame);
     RefPtr<AXCoreObject> previousSiblingIncludingIgnored(bool updateChildrenIfNeeded);
-    AXCoreObject* deepestLastChildIncludingIgnored(bool updateChildrenIfNeeded);
+    RefPtr<AXCoreObject> deepestLastChildIncludingIgnored(bool updateChildrenIfNeeded);
 
     void setIndexInParent(unsigned index)
     {
@@ -1233,7 +1272,7 @@ public:
     AccessibilityChildrenVector listboxSelectedChildren();
     AccessibilityChildrenVector selectedRows();
     AccessibilityChildrenVector selectedListItems();
-    bool NODELETE canHaveSelectedChildren() const;
+    NODELETE bool canHaveSelectedChildren() const;
     AccessibilityChildrenVector selectedChildren();
     virtual void setSelectedChildren(const AccessibilityChildrenVector&) = 0;
     virtual AccessibilityChildrenVector visibleChildren() = 0;
@@ -1350,24 +1389,25 @@ public:
 
     // Root components.
     virtual std::optional<AccessibilityChildrenVector> mathRadicand() = 0;
-    virtual AXCoreObject* mathRootIndexObject() = 0;
+    virtual RefPtr<AXCoreObject> mathRootIndexObject() = 0;
 
     // Under over components.
-    virtual AXCoreObject* mathUnderObject() = 0;
-    virtual AXCoreObject* mathOverObject() = 0;
+    virtual RefPtr<AXCoreObject> mathUnderObject() = 0;
+    virtual RefPtr<AXCoreObject> mathOverObject() = 0;
 
     // Fraction components.
-    virtual AXCoreObject* mathNumeratorObject() = 0;
-    virtual AXCoreObject* mathDenominatorObject() = 0;
+    virtual RefPtr<AXCoreObject> mathNumeratorObject() = 0;
+    virtual RefPtr<AXCoreObject> mathDenominatorObject() = 0;
 
     // Subscript/superscript components.
-    virtual AXCoreObject* mathBaseObject() = 0;
-    virtual AXCoreObject* mathSubscriptObject() = 0;
-    virtual AXCoreObject* mathSuperscriptObject() = 0;
+    virtual RefPtr<AXCoreObject> mathBaseObject() = 0;
+    virtual RefPtr<AXCoreObject> mathSubscriptObject() = 0;
+    virtual RefPtr<AXCoreObject> mathSuperscriptObject() = 0;
 
     // Fenced components.
     virtual String mathFencedOpenString() const = 0;
     virtual String mathFencedCloseString() const = 0;
+    virtual String mathEncloseNotation() const = 0;
     virtual int mathLineThickness() const = 0;
 
     // Multiscripts components.
@@ -1376,7 +1416,7 @@ public:
     virtual void mathPrescripts(AccessibilityMathMultiscriptPairs&) = 0;
     virtual void mathPostscripts(AccessibilityMathMultiscriptPairs&) = 0;
 
-    AccessibilityObjectWrapper* wrapper() const { return m_wrapper.get(); }
+    AccessibilityObjectWrapper* wrapper() const LIFETIME_BOUND { return m_wrapper.get(); }
 #if PLATFORM(COCOA)
     WEBCORE_EXPORT RetainPtr<id> platformElement() const;
 #endif
@@ -1418,10 +1458,10 @@ public:
     // style of pointer-events:none.
     virtual bool hasPointerEventsNone() const = 0;
     AXCoreObject* clickableSelfOrNonInteractiveAncestor();
-    AXCoreObject* clickableSelfOrAncestor(ClickHandlerFilter = ClickHandlerFilter::ExcludeBody) const;
+    RefPtr<AXCoreObject> clickableSelfOrAncestor(ClickHandlerFilter = ClickHandlerFilter::ExcludeBody) const;
     AXCoreObject* focusableAncestor() const;
     AXCoreObject* editableAncestor() const;
-    AXCoreObject* highestEditableAncestor() const;
+    RefPtr<AXCoreObject> highestEditableAncestor() const;
     AXCoreObject* exposedTableAncestor(bool includeSelf = false) const;
     AXCoreObject* detailsAncestor() const;
 
@@ -1470,7 +1510,7 @@ private:
     virtual void detachRemoteParts(AccessibilityDetachmentType) = 0;
     virtual void detachPlatformWrapper(AccessibilityDetachmentType) = 0;
 
-    void ariaTreeRows(AXCoreObject::AccessibilityChildrenVector& rows, AXCoreObject::AccessibilityChildrenVector& ancestors);
+    void ariaTreeRows(OrderedHashSet<Ref<AXCoreObject>>& rows, HashSet<Ref<AXCoreObject>>& ancestors);
 
     size_t indexInSiblings(const AccessibilityChildrenVector&) const;
 
@@ -1520,57 +1560,42 @@ inline Vector<AXID> axIDs(const AXCoreObject::AccessibilityChildrenVector& objec
 }
 
 template<typename Visitor>
-void AXCoreObject::traverseDescendantsIncludingIgnored(Visitor&& visitor, bool updateChildrenIfNeeded)
+void AXCoreObject::traverseDescendantsIncludingIgnored(NOESCAPE const Visitor& visitor, bool updateChildrenIfNeeded)
 {
-    const auto& children = childrenIncludingIgnored(updateChildrenIfNeeded);
-    if (children.isEmpty())
+    if (childrenIncludingIgnored(updateChildrenIfNeeded).isEmpty())
         return;
 
-    RefPtr descendant = children[0].ptr();
-    RefPtr<AXCoreObject> parent;
-    const AccessibilityChildrenVector* siblings = nullptr;
+    // Ascend via this stack, not parentObject(), which can disagree with a stale children list and cycle forever.
+    struct Ancestor {
+        Ref<AXCoreObject> object;
+        size_t nextChildIndex { 0 };
+    };
+    Vector<Ancestor, 16> ancestors;
+    ancestors.append({ *this });
 
-    while (descendant && descendant != this) {
-        AXTraversalResult result = visitor(*descendant);
+    while (!ancestors.isEmpty()) {
+        Ref ancestorObject = ancestors.last().object;
+        size_t childIndex = ancestors.last().nextChildIndex++;
+        const auto& siblings = ancestorObject->childrenIncludingIgnored(/* updateChildrenIfNeeded */ false);
+        if (childIndex >= siblings.size()) {
+            ancestors.removeLast();
+            continue;
+        }
+
+        Ref descendant = siblings[childIndex];
+        AXTraversalResult result = visitor(descendant.get());
         if (result == AXTraversalResult::Stop)
             return;
 
-        if (result == AXTraversalResult::Descend && descendant->shouldSetChildIndexInParent()) {
-            // Ignored or invalid descendant: descend into its subtree to look for unignored nested descendants.
-            // Skip descent into Column and TableHeaderContainer, as they add cells despite not being their "true"
-            // parent (the rows are), so descending would either recurse infinitely or walk the wrong sibling
-            // list. This matches the role check in nextInPreOrder().
-            const auto& descendantChildren = descendant->childrenIncludingIgnored(updateChildrenIfNeeded);
-            if (!descendantChildren.isEmpty()) {
-                descendant = descendantChildren[0].ptr();
-                parent = nullptr;
-                continue;
-            }
-        }
+        // Columns and TableHeaderContainers add cells despite not being their "true" parent (the rows are).
+        if (result != AXTraversalResult::Descend || !descendant->shouldSetChildIndexInParent())
+            continue;
 
-        // Either SkipSubtree, or descent wasn't possible. Advance to the next sibling,
-        // or ascend if there isn't one.
-        while (descendant && descendant != this) {
-            if (!parent) {
-                parent = descendant->parentObject();
-                if (!parent) {
-                    siblings = nullptr;
-                    descendant = nullptr;
-                    break;
-                }
-                siblings = &parent->childrenIncludingIgnored();
-            }
-
-            unsigned nextSiblingIndex = descendant->indexInParent() + 1;
-            if (RefPtr nextSibling = nextSiblingIndex < siblings->size() ? (*siblings)[nextSiblingIndex].ptr() : nullptr) {
-                descendant = WTF::move(nextSibling);
-                break;
-            }
-
-            // No next sibling, ascend to parent.
-            descendant = WTF::move(parent);
-            parent = nullptr;
-        }
+        bool isAncestor = ancestors.containsIf([&](const auto& entry) {
+            return entry.object.ptr() == descendant.ptr();
+        });
+        if (!isAncestor && !descendant->childrenIncludingIgnored(updateChildrenIfNeeded).isEmpty())
+            ancestors.append({ WTF::move(descendant) });
     }
 }
 
@@ -1679,45 +1704,57 @@ namespace Accessibility {
 constexpr unsigned maxDescendantTraversalIterations = 100000;
 
 template<typename T, typename MatchFunctionT, typename StopFunctionT>
-T* crossFrameFindAncestor(const T& object, bool includeSelf, const MatchFunctionT& matches, const StopFunctionT& shouldStop)
+T* crossFrameFindAncestor(const T& object, bool includeSelf, NOESCAPE const MatchFunctionT& matches, NOESCAPE const StopFunctionT& shouldStop)
 {
-    RefPtr<T> current;
-    if (includeSelf)
-        current = const_cast<T*>(&object);
-    else
-        current = object.parentObjectIncludingCrossFrame();
+    if (includeSelf) {
+        if (shouldStop(const_cast<T&>(object)))
+            return nullptr;
+        if (matches(const_cast<T&>(object)))
+            return const_cast<T*>(&object);
+    }
 
-    for (; current; current = current->parentObjectIncludingCrossFrame()) {
+    // Keep both the current ancestor and its child alive while running the callbacks, then
+    // return the match by fetching it again from its child.
+    RefPtr<const T> child = &object;
+    for (RefPtr<T> current = object.parentObjectIncludingCrossFrame(); current; current = current->parentObjectIncludingCrossFrame()) {
         if (shouldStop(*current))
             return nullptr;
 
         if (matches(*current))
-            return current.unsafeGet();
+            return child->parentObjectIncludingCrossFrame();
+
+        child = current;
     }
     return nullptr;
 }
 
 template<typename T, typename MatchFunctionT, typename StopFunctionT>
-T* findAncestor(const T& object, bool includeSelf, const MatchFunctionT& matches, const StopFunctionT& shouldStop)
+T* findAncestor(const T& object, bool includeSelf, NOESCAPE const MatchFunctionT& matches, NOESCAPE const StopFunctionT& shouldStop)
 {
-    RefPtr<T> current;
-    if (includeSelf)
-        current = const_cast<T*>(&object);
-    else
-        current = object.parentObject();
+    if (includeSelf) {
+        if (shouldStop(const_cast<T&>(object)))
+            return nullptr;
+        if (matches(const_cast<T&>(object)))
+            return const_cast<T*>(&object);
+    }
 
-    for (; current; current = current->parentObject()) {
+    // Keep both the current ancestor and its child alive while running the callbacks, then
+    // return the match by fetching it again from its child.
+    RefPtr<const T> child = &object;
+    for (RefPtr<T> current = object.parentObject(); current; current = current->parentObject()) {
         if (shouldStop(*current))
             return nullptr;
 
         if (matches(*current))
-            return current.unsafeGet();
+            return child->parentObject();
+
+        child = current;
     }
     return nullptr;
 }
 
 template<typename T, typename MatchFunctionT>
-T* findAncestor(const T& object, bool includeSelf, const MatchFunctionT& matches)
+T* findAncestor(const T& object, bool includeSelf, NOESCAPE const MatchFunctionT& matches)
 {
     return findAncestor(object, includeSelf, matches, [] (const auto&) {
         return false;
@@ -1725,7 +1762,7 @@ T* findAncestor(const T& object, bool includeSelf, const MatchFunctionT& matches
 }
 
 template<typename T, typename MatchFunctionT>
-T* crossFrameFindAncestor(const T& object, bool includeSelf, const MatchFunctionT& matches)
+T* crossFrameFindAncestor(const T& object, bool includeSelf, NOESCAPE const MatchFunctionT& matches)
 {
     return crossFrameFindAncestor(object, includeSelf, matches, [] (const auto&) {
         return false;
@@ -1733,7 +1770,7 @@ T* crossFrameFindAncestor(const T& object, bool includeSelf, const MatchFunction
 }
 
 template<typename T, typename F>
-T* clickableSelfOrAncestor(const T& startObject, const F& shouldStop)
+RefPtr<T> clickableSelfOrAncestor(const T& startObject, NOESCAPE const F& shouldStop)
 {
     RefPtr<T> ancestor = findAncestor<T>(startObject, true, [](const auto& ancestor) {
         return ancestor.hasClickHandler();
@@ -1742,11 +1779,11 @@ T* clickableSelfOrAncestor(const T& startObject, const F& shouldStop)
     // Presentational objects should not be allowed to be clicked.
     if (ancestor && ancestor->role() == AccessibilityRole::Presentational)
         return nullptr;
-    return ancestor.unsafeGet();
+    return ancestor;
 }
 
 template<typename T>
-T* findRelatedObjectInAncestry(const T& object, AXRelation relation, const T& descendant)
+RefPtr<T> findRelatedObjectInAncestry(const T& object, AXRelation relation, const T& descendant)
 {
     auto relatedObjects = object.relatedObjects(relation);
     for (const auto& relatedObject : relatedObjects) {
@@ -1754,13 +1791,13 @@ T* findRelatedObjectInAncestry(const T& object, AXRelation relation, const T& de
             return relatedObject.get() == &ancestor;
         });
         if (ancestor)
-            return ancestor.unsafeGet();
+            return ancestor;
     }
     return nullptr;
 }
 
 template<typename T, typename F>
-AXCoreObject* findUnignoredDescendant(T& object, bool includeSelf, const F& matches)
+RefPtr<AXCoreObject> findUnignoredDescendant(T& object, bool includeSelf, NOESCAPE const F& matches)
 {
     if (includeSelf && matches(object) && !object.isIgnored())
         return &object;
@@ -1794,21 +1831,21 @@ AXCoreObject* findUnignoredDescendant(T& object, bool includeSelf, const F& matc
         for (const auto& child : current->childrenIncludingIgnored())
             stack.append(child);
     }
-    return result.unsafeGet();
+    return result;
 }
 
 template<typename T, typename F>
-T* findUnignoredChild(T& object, F&& matches)
+RefPtr<T> findUnignoredChild(T& object, NOESCAPE const F& matches)
 {
-    for (auto child : object.unignoredChildren()) {
+    for (auto& child : object.unignoredChildren()) {
         if (matches(child))
-            return downcast<T>(child.unsafePtr());
+            return downcast<T>(child.ptr());
     }
     return nullptr;
 }
 
 template<typename T, typename F>
-void enumerateAncestors(const T& object, bool includeSelf, const F& lambda)
+void enumerateAncestors(const T& object, bool includeSelf, NOESCAPE const F& lambda)
 {
     if (includeSelf)
         lambda(object);
@@ -1818,7 +1855,7 @@ void enumerateAncestors(const T& object, bool includeSelf, const F& lambda)
 }
 
 template<typename T, typename F>
-void enumerateDescendantsIncludingIgnored(T& object, bool includeSelf, const F& lambda)
+void enumerateDescendantsIncludingIgnored(T& object, bool includeSelf, NOESCAPE const F& lambda)
 {
     if (includeSelf)
         lambda(object);
@@ -1850,13 +1887,15 @@ void enumerateDescendantsIncludingIgnored(T& object, bool includeSelf, const F& 
 }
 
 template<typename T, typename F>
-void enumerateUnignoredDescendants(T& object, bool includeSelf, const F& lambda)
+void enumerateUnignoredDescendants(T& object, bool includeSelf, NOESCAPE const F& lambda)
 {
     if (includeSelf)
         lambda(object);
 
+    // Children go onto the stack last to first, so that they come off it in document order.
     Vector<Ref<AXCoreObject>> stack;
-    for (const auto& child : object.unignoredChildren())
+    const auto& children = object.unignoredChildren();
+    for (const auto& child : borrow(children).get() | std::views::reverse)
         stack.append(child);
 
     unsigned iterationCount = 0;
@@ -1876,7 +1915,8 @@ void enumerateUnignoredDescendants(T& object, bool includeSelf, const F& lambda)
             break;
 #endif
         lambda(current.get());
-        for (const auto& child : current->unignoredChildren())
+        const auto& currentChildren = current->unignoredChildren();
+        for (const auto& child : borrow(currentChildren).get() | std::views::reverse)
             stack.append(child);
     }
 }
@@ -2030,9 +2070,9 @@ template<typename T, typename U> inline T retrieveAutoreleasedValueFromMainThrea
 }
 #endif
 
-bool NODELETE inRenderTreeOrStyleUpdate(const Document&);
+NODELETE bool inRenderTreeOrStyleUpdate(const Document&);
 
-using PlatformRoleMap = HashMap<AccessibilityRole, String, DefaultHash<unsigned>, WTF::UnsignedWithZeroKeyHashTraits<unsigned>>;
+using PlatformRoleMap = HashMap<unsigned, String>;
 
 void initializeRoleMap();
 PlatformRoleMap createPlatformRoleMap();
@@ -2087,7 +2127,7 @@ inline AXCoreObject* AXCoreObject::editableAncestor() const
     });
 }
 
-inline AXCoreObject* AXCoreObject::highestEditableAncestor() const
+inline RefPtr<AXCoreObject> AXCoreObject::highestEditableAncestor() const
 {
     RefPtr editableAncestor = this->editableAncestor();
     RefPtr<AXCoreObject> previousEditableAncestor;
@@ -2102,7 +2142,7 @@ inline AXCoreObject* AXCoreObject::highestEditableAncestor() const
         previousEditableAncestor = editableAncestor;
         editableAncestor = editableAncestor->editableAncestor();
     }
-    return previousEditableAncestor.unsafeGet();
+    return previousEditableAncestor;
 }
 
 inline AXCoreObject* AXCoreObject::focusableAncestor() const
@@ -2112,7 +2152,7 @@ inline AXCoreObject* AXCoreObject::focusableAncestor() const
     });
 }
 
-inline AXCoreObject* AXCoreObject::clickableSelfOrAncestor(ClickHandlerFilter filter) const
+inline RefPtr<AXCoreObject> AXCoreObject::clickableSelfOrAncestor(ClickHandlerFilter filter) const
 {
     if (filter == ClickHandlerFilter::IncludeBody) {
         return Accessibility::clickableSelfOrAncestor(*this, [] (const AXCoreObject&) {

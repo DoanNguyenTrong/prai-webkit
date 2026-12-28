@@ -37,7 +37,7 @@ namespace Style {
 
 struct Ellipse {
     using Extent = CSS::Ellipse::Extent;
-    using Length = Style::LengthPercentage<CSS::NonnegativeUnzoomed>;
+    using Length = Style::LengthPercentage<CSS::Nonnegative>;
     using RadialSize = Variant<Length, Extent>;
 
     SpaceSeparatedPair<RadialSize> radii;
@@ -45,9 +45,9 @@ struct Ellipse {
 
     bool operator==(const Ellipse&) const = default;
 };
-using EllipseFunction = FunctionNotation<CSSValueEllipse, Ellipse>;
+using EllipseFunction = FunctionNotation<CSSValueID::Ellipse, Ellipse>;
 
-template<size_t I> const auto& get(const Ellipse& value)
+template<size_t I> const auto& get(const Ellipse& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.radii;
@@ -59,7 +59,9 @@ DEFINE_TYPE_MAPPING(CSS::Ellipse, Ellipse)
 
 FloatPoint resolvePosition(const Ellipse& value, FloatSize boxSize, ZoomFactor);
 FloatSize resolveRadii(const Ellipse&, FloatSize boxSize, FloatPoint center, ZoomFactor);
-WebCore::Path pathForCenterCoordinate(const Ellipse&, const FloatRect&, FloatPoint, ZoomFactor);
+FloatRect boundingRectForCenterCoordinate(const Ellipse&, const FloatRect&, FloatPoint center, ZoomFactor);
+FloatRect boundingRect(const Ellipse&, const FloatRect&, ZoomFactor);
+WebCore::Path pathForCenterCoordinate(const Ellipse&, const FloatRect&, FloatPoint center, ZoomFactor);
 
 template<> struct PathComputation<Ellipse> { WebCore::Path operator()(const Ellipse&, const FloatRect&, ZoomFactor); };
 

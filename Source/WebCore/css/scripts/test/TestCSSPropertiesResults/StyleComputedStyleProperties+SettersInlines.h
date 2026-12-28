@@ -11,6 +11,34 @@
 namespace WebCore {
 namespace Style {
 
+inline void ComputedStyleProperties::setTestCodegenGroupVariantFirst(Style::TestEnumeration value)
+{
+    if (value != static_cast<Style::TestEnumeration>(level1->testCodegenGroupVariantFirst)) {
+        level1.access().testCodegenGroupVariantFirst = static_cast<unsigned>(value);
+    }
+}
+
+inline void ComputedStyleProperties::setTestCodegenGroupVariantSecond(Style::TestEnumeration value)
+{
+    if (value != static_cast<Style::TestEnumeration>(level1->testCodegenGroupVariantSecond)) {
+        level1.access().testCodegenGroupVariantSecond = static_cast<unsigned>(value);
+    }
+}
+
+inline void ComputedStyleProperties::setTestCodegenSubgroupVariantFirst(Style::TestEnumeration value)
+{
+    if (value != static_cast<Style::TestEnumeration>(level1->testCodegenSubgroupVariantFirst)) {
+        level1.access().testCodegenSubgroupVariantFirst = static_cast<unsigned>(value);
+    }
+}
+
+inline void ComputedStyleProperties::setTestCodegenSubgroupVariantSecond(Style::TestEnumeration value)
+{
+    if (value != static_cast<Style::TestEnumeration>(level1->testCodegenSubgroupVariantSecond)) {
+        level1.access().testCodegenSubgroupVariantSecond = static_cast<unsigned>(value);
+    }
+}
+
 inline void ComputedStyleProperties::setTestColor(Style::Color&& value)
 {
     if (value != level1->testColor) {
@@ -36,6 +64,27 @@ inline void ComputedStyleProperties::setVisitedLinkTestColorPropertyWithVisitedL
 {
     if (value != level1->level2->visitedLinkTestColorPropertyWithVisitedLinkSupport) {
         level1.access().level2.access().visitedLinkTestColorPropertyWithVisitedLinkSupport = WTF::move(value);
+    }
+}
+
+inline void ComputedStyleProperties::setTestFontProperty(Style::TestEnumeration value)
+{
+    if (value != static_cast<Style::TestEnumeration>(level1->testFontProperty)) {
+        level1.access().testFontProperty = static_cast<unsigned>(value);
+    }
+}
+
+inline void ComputedStyleProperties::setTestFontPropertyGetterNodeleteFalse(Style::TestEnumeration value)
+{
+    if (value != static_cast<Style::TestEnumeration>(level1->testFontPropertyGetterNodeleteFalse)) {
+        level1.access().testFontPropertyGetterNodeleteFalse = static_cast<unsigned>(value);
+    }
+}
+
+inline void ComputedStyleProperties::setTestRenderStyleGetterNodeleteFalse(Style::TestEnumeration value)
+{
+    if (value != static_cast<Style::TestEnumeration>(level1->testRenderStyleGetterNodeleteFalse)) {
+        level1.access().testRenderStyleGetterNodeleteFalse = static_cast<unsigned>(value);
     }
 }
 
@@ -99,6 +148,13 @@ inline void ComputedStyleProperties::setTestRenderStyleStorageOneLevelReference(
 {
     if (value != level1->testRenderStyleStorageOneLevelReference) {
         level1.access().testRenderStyleStorageOneLevelReference = WTF::move(value);
+    }
+}
+
+inline void ComputedStyleProperties::setTestRenderStyleStorageOneLevelSettingsFlag(Style::Number<> value)
+{
+    if (value != level1->testRenderStyleStorageOneLevelSettingsFlag) {
+        level1.access().testRenderStyleStorageOneLevelSettingsFlag = value;
     }
 }
 

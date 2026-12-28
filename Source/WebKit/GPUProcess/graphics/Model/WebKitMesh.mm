@@ -30,12 +30,16 @@
 
 #import <WebCore/IOSurface.h>
 #import <WebCore/ProcessIdentity.h>
+#import <pal/spi/cf/CoreVideoSPI.h>
 #import <wtf/BlockPtr.h>
+#import <wtf/Borrow.h>
 #import <wtf/CheckedArithmetic.h>
 #import <wtf/CompletionHandler.h>
 #import <wtf/MathExtras.h>
 #import <wtf/RunLoop.h>
+#import <wtf/SHA1.h>
 #import <wtf/TZoneMallocInlines.h>
+#import <wtf/cocoa/SpanCocoa.h>
 #import <wtf/cocoa/VectorCocoa.h>
 #import <wtf/spi/cocoa/IOSurfaceSPI.h>
 #import <wtf/threads/BinarySemaphore.h>
@@ -46,9 +50,9 @@ namespace WebModel {
 
 #if ENABLE(GPU_PROCESS_MODEL)
 
-static WKBridgeTypedResourceId *convert(const TypedResourceId& update)
+static RetainPtr<WKBridgeTypedResourceId> convert(const TypedResourceId& update)
 {
-    return [WebKit::allocWKBridgeTypedResourceIdInstance() initWithValue:[[NSUUID alloc] initWithUUIDString:update.value.createNSString().get()] path:update.path.createNSString().get() hashValue:update.hashValue];
+    return adoptNS([WebKit::allocWKBridgeTypedResourceIdInstance() initWithValue:adoptNS([[NSUUID alloc] initWithUUIDString:update.value.createNSString().get()]).get() path:update.path.createNSString().get() hashValue:update.hashValue]);
 }
 
 // Helper conversion functions from WebGPU types to Metal types
@@ -86,140 +90,142 @@ static WKBridgeVertexSemantic toMetal(VertexSemantic semantic)
     }
 }
 
-static MTLVertexFormat toMetal(WebCore::WebGPU::VertexFormat format)
+static MTLVertexFormat toMetal(::WebGPU::VertexFormat format)
 {
     switch (format) {
-    case WebCore::WebGPU::VertexFormat::Uint8:
+    case ::WebGPU::VertexFormat::Uint8:
         return MTLVertexFormatUChar;
-    case WebCore::WebGPU::VertexFormat::Uint8x2:
+    case ::WebGPU::VertexFormat::Uint8x2:
         return MTLVertexFormatUChar2;
-    case WebCore::WebGPU::VertexFormat::Uint8x4:
+    case ::WebGPU::VertexFormat::Uint8x4:
         return MTLVertexFormatUChar4;
-    case WebCore::WebGPU::VertexFormat::Sint8:
+    case ::WebGPU::VertexFormat::Sint8:
         return MTLVertexFormatChar;
-    case WebCore::WebGPU::VertexFormat::Sint8x2:
+    case ::WebGPU::VertexFormat::Sint8x2:
         return MTLVertexFormatChar2;
-    case WebCore::WebGPU::VertexFormat::Sint8x4:
+    case ::WebGPU::VertexFormat::Sint8x4:
         return MTLVertexFormatChar4;
-    case WebCore::WebGPU::VertexFormat::Unorm8:
+    case ::WebGPU::VertexFormat::Unorm8:
         return MTLVertexFormatUCharNormalized;
-    case WebCore::WebGPU::VertexFormat::Unorm8x2:
+    case ::WebGPU::VertexFormat::Unorm8x2:
         return MTLVertexFormatUChar2Normalized;
-    case WebCore::WebGPU::VertexFormat::Unorm8x4:
+    case ::WebGPU::VertexFormat::Unorm8x4:
         return MTLVertexFormatUChar4Normalized;
-    case WebCore::WebGPU::VertexFormat::Snorm8:
+    case ::WebGPU::VertexFormat::Snorm8:
         return MTLVertexFormatCharNormalized;
-    case WebCore::WebGPU::VertexFormat::Snorm8x2:
+    case ::WebGPU::VertexFormat::Snorm8x2:
         return MTLVertexFormatChar2Normalized;
-    case WebCore::WebGPU::VertexFormat::Snorm8x4:
+    case ::WebGPU::VertexFormat::Snorm8x4:
         return MTLVertexFormatChar4Normalized;
-    case WebCore::WebGPU::VertexFormat::Uint16:
+    case ::WebGPU::VertexFormat::Uint16:
         return MTLVertexFormatUShort;
-    case WebCore::WebGPU::VertexFormat::Uint16x2:
+    case ::WebGPU::VertexFormat::Uint16x2:
         return MTLVertexFormatUShort2;
-    case WebCore::WebGPU::VertexFormat::Uint16x4:
+    case ::WebGPU::VertexFormat::Uint16x4:
         return MTLVertexFormatUShort4;
-    case WebCore::WebGPU::VertexFormat::Sint16:
+    case ::WebGPU::VertexFormat::Sint16:
         return MTLVertexFormatShort;
-    case WebCore::WebGPU::VertexFormat::Sint16x2:
+    case ::WebGPU::VertexFormat::Sint16x2:
         return MTLVertexFormatShort2;
-    case WebCore::WebGPU::VertexFormat::Sint16x4:
+    case ::WebGPU::VertexFormat::Sint16x4:
         return MTLVertexFormatShort4;
-    case WebCore::WebGPU::VertexFormat::Unorm16:
+    case ::WebGPU::VertexFormat::Unorm16:
         return MTLVertexFormatUShortNormalized;
-    case WebCore::WebGPU::VertexFormat::Unorm16x2:
+    case ::WebGPU::VertexFormat::Unorm16x2:
         return MTLVertexFormatUShort2Normalized;
-    case WebCore::WebGPU::VertexFormat::Unorm16x4:
+    case ::WebGPU::VertexFormat::Unorm16x4:
         return MTLVertexFormatUShort4Normalized;
-    case WebCore::WebGPU::VertexFormat::Snorm16:
+    case ::WebGPU::VertexFormat::Snorm16:
         return MTLVertexFormatShortNormalized;
-    case WebCore::WebGPU::VertexFormat::Snorm16x2:
+    case ::WebGPU::VertexFormat::Snorm16x2:
         return MTLVertexFormatShort2Normalized;
-    case WebCore::WebGPU::VertexFormat::Snorm16x4:
+    case ::WebGPU::VertexFormat::Snorm16x4:
         return MTLVertexFormatShort4Normalized;
-    case WebCore::WebGPU::VertexFormat::Float16:
+    case ::WebGPU::VertexFormat::Float16:
         return MTLVertexFormatHalf;
-    case WebCore::WebGPU::VertexFormat::Float16x2:
+    case ::WebGPU::VertexFormat::Float16x2:
         return MTLVertexFormatHalf2;
-    case WebCore::WebGPU::VertexFormat::Float16x4:
+    case ::WebGPU::VertexFormat::Float16x4:
         return MTLVertexFormatHalf4;
-    case WebCore::WebGPU::VertexFormat::Float32:
+    case ::WebGPU::VertexFormat::Float32:
         return MTLVertexFormatFloat;
-    case WebCore::WebGPU::VertexFormat::Float32x2:
+    case ::WebGPU::VertexFormat::Float32x2:
         return MTLVertexFormatFloat2;
-    case WebCore::WebGPU::VertexFormat::Float32x3:
+    case ::WebGPU::VertexFormat::Float32x3:
         return MTLVertexFormatFloat3;
-    case WebCore::WebGPU::VertexFormat::Float32x4:
+    case ::WebGPU::VertexFormat::Float32x4:
         return MTLVertexFormatFloat4;
-    case WebCore::WebGPU::VertexFormat::Uint32:
+    case ::WebGPU::VertexFormat::Uint32:
         return MTLVertexFormatUInt;
-    case WebCore::WebGPU::VertexFormat::Uint32x2:
+    case ::WebGPU::VertexFormat::Uint32x2:
         return MTLVertexFormatUInt2;
-    case WebCore::WebGPU::VertexFormat::Uint32x3:
+    case ::WebGPU::VertexFormat::Uint32x3:
         return MTLVertexFormatUInt3;
-    case WebCore::WebGPU::VertexFormat::Uint32x4:
+    case ::WebGPU::VertexFormat::Uint32x4:
         return MTLVertexFormatUInt4;
-    case WebCore::WebGPU::VertexFormat::Sint32:
+    case ::WebGPU::VertexFormat::Sint32:
         return MTLVertexFormatInt;
-    case WebCore::WebGPU::VertexFormat::Sint32x2:
+    case ::WebGPU::VertexFormat::Sint32x2:
         return MTLVertexFormatInt2;
-    case WebCore::WebGPU::VertexFormat::Sint32x3:
+    case ::WebGPU::VertexFormat::Sint32x3:
         return MTLVertexFormatInt3;
-    case WebCore::WebGPU::VertexFormat::Sint32x4:
+    case ::WebGPU::VertexFormat::Sint32x4:
         return MTLVertexFormatInt4;
-    case WebCore::WebGPU::VertexFormat::Unorm1010102:
+    case ::WebGPU::VertexFormat::Snorm1010102:
+        return MTLVertexFormatInt1010102Normalized;
+    case ::WebGPU::VertexFormat::Unorm1010102:
         return MTLVertexFormatUInt1010102Normalized;
-    case WebCore::WebGPU::VertexFormat::Unorm8x4Bgra:
+    case ::WebGPU::VertexFormat::Unorm8x4Bgra:
         return MTLVertexFormatUChar4Normalized_BGRA;
     }
 }
 
-static MTLTextureType toMetal(WebCore::WebGPU::TextureViewDimension dimension)
+static MTLTextureType toMetal(::WebGPU::TextureViewDimension dimension)
 {
     switch (dimension) {
-    case WebCore::WebGPU::TextureViewDimension::_1d:
+    case ::WebGPU::TextureViewDimension::_1d:
         return MTLTextureType1D;
-    case WebCore::WebGPU::TextureViewDimension::_2d:
+    case ::WebGPU::TextureViewDimension::_2d:
         return MTLTextureType2D;
-    case WebCore::WebGPU::TextureViewDimension::_2dArray:
+    case ::WebGPU::TextureViewDimension::_2dArray:
         return MTLTextureType2DArray;
-    case WebCore::WebGPU::TextureViewDimension::Cube:
+    case ::WebGPU::TextureViewDimension::Cube:
         return MTLTextureTypeCube;
-    case WebCore::WebGPU::TextureViewDimension::CubeArray:
+    case ::WebGPU::TextureViewDimension::CubeArray:
         return MTLTextureTypeCubeArray;
-    case WebCore::WebGPU::TextureViewDimension::_3d:
+    case ::WebGPU::TextureViewDimension::_3d:
         return MTLTextureType3D;
     }
 }
 
-static MTLTextureUsage toMetal(WebCore::WebGPU::TextureUsageFlags flags)
+static MTLTextureUsage toMetal(OptionSet<::WebGPU::TextureUsage> flags)
 {
     MTLTextureUsage usage = 0;
 
-    if (flags.contains(WebCore::WebGPU::TextureUsage::TextureBinding))
+    if (flags.contains(::WebGPU::TextureUsage::TextureBinding))
         usage |= MTLTextureUsageShaderRead;
-    if (flags.contains(WebCore::WebGPU::TextureUsage::StorageBinding))
+    if (flags.contains(::WebGPU::TextureUsage::StorageBinding))
         usage |= MTLTextureUsageShaderWrite;
-    if (flags.contains(WebCore::WebGPU::TextureUsage::RenderAttachment))
+    if (flags.contains(::WebGPU::TextureUsage::RenderAttachment))
         usage |= MTLTextureUsageRenderTarget;
-    if (flags.contains(WebCore::WebGPU::TextureUsage::CopySource) || flags.contains(WebCore::WebGPU::TextureUsage::CopyDestination))
+    if (flags.contains(::WebGPU::TextureUsage::CopySource) || flags.contains(::WebGPU::TextureUsage::CopyDestination))
         usage |= MTLTextureUsagePixelFormatView;
 
     return usage;
 }
 
-static MTLPrimitiveType toMetal(WebCore::WebGPU::PrimitiveTopology topology)
+static MTLPrimitiveType toMetal(::WebGPU::PrimitiveTopology topology)
 {
     switch (topology) {
-    case WebCore::WebGPU::PrimitiveTopology::PointList:
+    case ::WebGPU::PrimitiveTopology::PointList:
         return MTLPrimitiveTypePoint;
-    case WebCore::WebGPU::PrimitiveTopology::LineList:
+    case ::WebGPU::PrimitiveTopology::LineList:
         return MTLPrimitiveTypeLine;
-    case WebCore::WebGPU::PrimitiveTopology::LineStrip:
+    case ::WebGPU::PrimitiveTopology::LineStrip:
         return MTLPrimitiveTypeLineStrip;
-    case WebCore::WebGPU::PrimitiveTopology::TriangleList:
+    case ::WebGPU::PrimitiveTopology::TriangleList:
         return MTLPrimitiveTypeTriangle;
-    case WebCore::WebGPU::PrimitiveTopology::TriangleStrip:
+    case ::WebGPU::PrimitiveTopology::TriangleStrip:
         return MTLPrimitiveTypeTriangleStrip;
     }
 }
@@ -250,210 +256,210 @@ static MTLVertexStepFunction toMetal(WebModel::VertexStepFunction stepFunction)
     }
 }
 
-static MTLPixelFormat toMetal(WebCore::WebGPU::TextureFormat textureFormat)
+static MTLPixelFormat toMetal(::WebGPU::TextureFormat textureFormat)
 {
     switch (textureFormat) {
-    case WebCore::WebGPU::TextureFormat::R8unorm:
+    case ::WebGPU::TextureFormat::R8unorm:
         return MTLPixelFormatR8Unorm;
-    case WebCore::WebGPU::TextureFormat::R8snorm:
+    case ::WebGPU::TextureFormat::R8snorm:
         return MTLPixelFormatR8Snorm;
-    case WebCore::WebGPU::TextureFormat::R8uint:
+    case ::WebGPU::TextureFormat::R8uint:
         return MTLPixelFormatR8Uint;
-    case WebCore::WebGPU::TextureFormat::R8sint:
+    case ::WebGPU::TextureFormat::R8sint:
         return MTLPixelFormatR8Sint;
-    case WebCore::WebGPU::TextureFormat::R16unorm:
+    case ::WebGPU::TextureFormat::R16unorm:
         return MTLPixelFormatR16Unorm;
-    case WebCore::WebGPU::TextureFormat::R16snorm:
+    case ::WebGPU::TextureFormat::R16snorm:
         return MTLPixelFormatR16Snorm;
-    case WebCore::WebGPU::TextureFormat::R16uint:
+    case ::WebGPU::TextureFormat::R16uint:
         return MTLPixelFormatR16Uint;
-    case WebCore::WebGPU::TextureFormat::R16sint:
+    case ::WebGPU::TextureFormat::R16sint:
         return MTLPixelFormatR16Sint;
-    case WebCore::WebGPU::TextureFormat::R16float:
+    case ::WebGPU::TextureFormat::R16float:
         return MTLPixelFormatR16Float;
-    case WebCore::WebGPU::TextureFormat::Rg8unorm:
+    case ::WebGPU::TextureFormat::Rg8unorm:
         return MTLPixelFormatRG8Unorm;
-    case WebCore::WebGPU::TextureFormat::Rg8snorm:
+    case ::WebGPU::TextureFormat::Rg8snorm:
         return MTLPixelFormatRG8Snorm;
-    case WebCore::WebGPU::TextureFormat::Rg8uint:
+    case ::WebGPU::TextureFormat::Rg8uint:
         return MTLPixelFormatRG8Uint;
-    case WebCore::WebGPU::TextureFormat::Rg8sint:
+    case ::WebGPU::TextureFormat::Rg8sint:
         return MTLPixelFormatRG8Sint;
-    case WebCore::WebGPU::TextureFormat::R32float:
+    case ::WebGPU::TextureFormat::R32float:
         return MTLPixelFormatR32Float;
-    case WebCore::WebGPU::TextureFormat::R32uint:
+    case ::WebGPU::TextureFormat::R32uint:
         return MTLPixelFormatR32Uint;
-    case WebCore::WebGPU::TextureFormat::R32sint:
+    case ::WebGPU::TextureFormat::R32sint:
         return MTLPixelFormatR32Sint;
-    case WebCore::WebGPU::TextureFormat::Rg16unorm:
+    case ::WebGPU::TextureFormat::Rg16unorm:
         return MTLPixelFormatRG16Unorm;
-    case WebCore::WebGPU::TextureFormat::Rg16snorm:
+    case ::WebGPU::TextureFormat::Rg16snorm:
         return MTLPixelFormatRG16Snorm;
-    case WebCore::WebGPU::TextureFormat::Rg16uint:
+    case ::WebGPU::TextureFormat::Rg16uint:
         return MTLPixelFormatRG16Uint;
-    case WebCore::WebGPU::TextureFormat::Rg16sint:
+    case ::WebGPU::TextureFormat::Rg16sint:
         return MTLPixelFormatRG16Sint;
-    case WebCore::WebGPU::TextureFormat::Rg16float:
+    case ::WebGPU::TextureFormat::Rg16float:
         return MTLPixelFormatRG16Float;
-    case WebCore::WebGPU::TextureFormat::Rgba8unorm:
+    case ::WebGPU::TextureFormat::Rgba8unorm:
         return MTLPixelFormatRGBA8Unorm;
-    case WebCore::WebGPU::TextureFormat::Rgba8unormSRGB:
+    case ::WebGPU::TextureFormat::Rgba8unormSRGB:
         return MTLPixelFormatRGBA8Unorm_sRGB;
-    case WebCore::WebGPU::TextureFormat::Rgba8snorm:
+    case ::WebGPU::TextureFormat::Rgba8snorm:
         return MTLPixelFormatRGBA8Snorm;
-    case WebCore::WebGPU::TextureFormat::Rgba8uint:
+    case ::WebGPU::TextureFormat::Rgba8uint:
         return MTLPixelFormatRGBA8Uint;
-    case WebCore::WebGPU::TextureFormat::Rgba8sint:
+    case ::WebGPU::TextureFormat::Rgba8sint:
         return MTLPixelFormatRGBA8Sint;
-    case WebCore::WebGPU::TextureFormat::Bgra8unorm:
+    case ::WebGPU::TextureFormat::Bgra8unorm:
         return MTLPixelFormatBGRA8Unorm;
-    case WebCore::WebGPU::TextureFormat::Bgra8unormSRGB:
+    case ::WebGPU::TextureFormat::Bgra8unormSRGB:
         return MTLPixelFormatBGRA8Unorm_sRGB;
-    case WebCore::WebGPU::TextureFormat::Rgb10a2unorm:
+    case ::WebGPU::TextureFormat::Rgb10a2unorm:
         return MTLPixelFormatRGB10A2Unorm;
-    case WebCore::WebGPU::TextureFormat::Rg11b10ufloat:
+    case ::WebGPU::TextureFormat::Rg11b10ufloat:
         return MTLPixelFormatRG11B10Float;
-    case WebCore::WebGPU::TextureFormat::Rgb9e5ufloat:
+    case ::WebGPU::TextureFormat::Rgb9e5ufloat:
         return MTLPixelFormatRGB9E5Float;
-    case WebCore::WebGPU::TextureFormat::Rgb10a2uint:
+    case ::WebGPU::TextureFormat::Rgb10a2uint:
         return MTLPixelFormatRGB10A2Uint;
-    case WebCore::WebGPU::TextureFormat::Rg32float:
+    case ::WebGPU::TextureFormat::Rg32float:
         return MTLPixelFormatRG32Float;
-    case WebCore::WebGPU::TextureFormat::Rg32uint:
+    case ::WebGPU::TextureFormat::Rg32uint:
         return MTLPixelFormatRG32Uint;
-    case WebCore::WebGPU::TextureFormat::Rg32sint:
+    case ::WebGPU::TextureFormat::Rg32sint:
         return MTLPixelFormatRG32Sint;
-    case WebCore::WebGPU::TextureFormat::Rgba16unorm:
+    case ::WebGPU::TextureFormat::Rgba16unorm:
         return MTLPixelFormatRGBA16Unorm;
-    case WebCore::WebGPU::TextureFormat::Rgba16snorm:
+    case ::WebGPU::TextureFormat::Rgba16snorm:
         return MTLPixelFormatRGBA16Snorm;
-    case WebCore::WebGPU::TextureFormat::Rgba16uint:
+    case ::WebGPU::TextureFormat::Rgba16uint:
         return MTLPixelFormatRGBA16Uint;
-    case WebCore::WebGPU::TextureFormat::Rgba16sint:
+    case ::WebGPU::TextureFormat::Rgba16sint:
         return MTLPixelFormatRGBA16Sint;
-    case WebCore::WebGPU::TextureFormat::Rgba16float:
+    case ::WebGPU::TextureFormat::Rgba16float:
         return MTLPixelFormatRGBA16Float;
-    case WebCore::WebGPU::TextureFormat::Rgba32float:
+    case ::WebGPU::TextureFormat::Rgba32float:
         return MTLPixelFormatRGBA32Float;
-    case WebCore::WebGPU::TextureFormat::Rgba32uint:
+    case ::WebGPU::TextureFormat::Rgba32uint:
         return MTLPixelFormatRGBA32Uint;
-    case WebCore::WebGPU::TextureFormat::Rgba32sint:
+    case ::WebGPU::TextureFormat::Rgba32sint:
         return MTLPixelFormatRGBA32Sint;
-    case WebCore::WebGPU::TextureFormat::Stencil8:
+    case ::WebGPU::TextureFormat::Stencil8:
         return MTLPixelFormatStencil8;
-    case WebCore::WebGPU::TextureFormat::Depth16unorm:
+    case ::WebGPU::TextureFormat::Depth16unorm:
         return MTLPixelFormatDepth16Unorm;
-    case WebCore::WebGPU::TextureFormat::Depth24plus:
+    case ::WebGPU::TextureFormat::Depth24plus:
         return MTLPixelFormatDepth32Float;
-    case WebCore::WebGPU::TextureFormat::Depth24plusStencil8:
+    case ::WebGPU::TextureFormat::Depth24plusStencil8:
         return MTLPixelFormatDepth32Float_Stencil8;
-    case WebCore::WebGPU::TextureFormat::Depth32float:
+    case ::WebGPU::TextureFormat::Depth32float:
         return MTLPixelFormatDepth32Float;
-    case WebCore::WebGPU::TextureFormat::Depth32floatStencil8:
+    case ::WebGPU::TextureFormat::Depth32floatStencil8:
         return MTLPixelFormatDepth32Float_Stencil8;
-    case WebCore::WebGPU::TextureFormat::Bc1RgbaUnorm:
+    case ::WebGPU::TextureFormat::Bc1RgbaUnorm:
         return MTLPixelFormatBC1_RGBA;
-    case WebCore::WebGPU::TextureFormat::Bc1RgbaUnormSRGB:
+    case ::WebGPU::TextureFormat::Bc1RgbaUnormSRGB:
         return MTLPixelFormatBC1_RGBA_sRGB;
-    case WebCore::WebGPU::TextureFormat::Bc2RgbaUnorm:
+    case ::WebGPU::TextureFormat::Bc2RgbaUnorm:
         return MTLPixelFormatBC2_RGBA;
-    case WebCore::WebGPU::TextureFormat::Bc2RgbaUnormSRGB:
+    case ::WebGPU::TextureFormat::Bc2RgbaUnormSRGB:
         return MTLPixelFormatBC2_RGBA_sRGB;
-    case WebCore::WebGPU::TextureFormat::Bc3RgbaUnorm:
+    case ::WebGPU::TextureFormat::Bc3RgbaUnorm:
         return MTLPixelFormatBC3_RGBA;
-    case WebCore::WebGPU::TextureFormat::Bc3RgbaUnormSRGB:
+    case ::WebGPU::TextureFormat::Bc3RgbaUnormSRGB:
         return MTLPixelFormatBC3_RGBA_sRGB;
-    case WebCore::WebGPU::TextureFormat::Bc4RUnorm:
+    case ::WebGPU::TextureFormat::Bc4RUnorm:
         return MTLPixelFormatBC4_RUnorm;
-    case WebCore::WebGPU::TextureFormat::Bc4RSnorm:
+    case ::WebGPU::TextureFormat::Bc4RSnorm:
         return MTLPixelFormatBC4_RSnorm;
-    case WebCore::WebGPU::TextureFormat::Bc5RgUnorm:
+    case ::WebGPU::TextureFormat::Bc5RgUnorm:
         return MTLPixelFormatBC5_RGUnorm;
-    case WebCore::WebGPU::TextureFormat::Bc5RgSnorm:
+    case ::WebGPU::TextureFormat::Bc5RgSnorm:
         return MTLPixelFormatBC5_RGSnorm;
-    case WebCore::WebGPU::TextureFormat::Bc6hRgbUfloat:
+    case ::WebGPU::TextureFormat::Bc6hRgbUfloat:
         return MTLPixelFormatBC6H_RGBUfloat;
-    case WebCore::WebGPU::TextureFormat::Bc6hRgbFloat:
+    case ::WebGPU::TextureFormat::Bc6hRgbFloat:
         return MTLPixelFormatBC6H_RGBFloat;
-    case WebCore::WebGPU::TextureFormat::Bc7RgbaUnorm:
+    case ::WebGPU::TextureFormat::Bc7RgbaUnorm:
         return MTLPixelFormatBC7_RGBAUnorm;
-    case WebCore::WebGPU::TextureFormat::Bc7RgbaUnormSRGB:
+    case ::WebGPU::TextureFormat::Bc7RgbaUnormSRGB:
         return MTLPixelFormatBC7_RGBAUnorm_sRGB;
-    case WebCore::WebGPU::TextureFormat::Etc2Rgb8unorm:
+    case ::WebGPU::TextureFormat::Etc2Rgb8unorm:
         return MTLPixelFormatETC2_RGB8;
-    case WebCore::WebGPU::TextureFormat::Etc2Rgb8unormSRGB:
+    case ::WebGPU::TextureFormat::Etc2Rgb8unormSRGB:
         return MTLPixelFormatETC2_RGB8_sRGB;
-    case WebCore::WebGPU::TextureFormat::Etc2Rgb8a1unorm:
+    case ::WebGPU::TextureFormat::Etc2Rgb8a1unorm:
         return MTLPixelFormatETC2_RGB8A1;
-    case WebCore::WebGPU::TextureFormat::Etc2Rgb8a1unormSRGB:
+    case ::WebGPU::TextureFormat::Etc2Rgb8a1unormSRGB:
         return MTLPixelFormatETC2_RGB8A1_sRGB;
-    case WebCore::WebGPU::TextureFormat::Etc2Rgba8unorm:
+    case ::WebGPU::TextureFormat::Etc2Rgba8unorm:
         return MTLPixelFormatEAC_RGBA8;
-    case WebCore::WebGPU::TextureFormat::Etc2Rgba8unormSRGB:
+    case ::WebGPU::TextureFormat::Etc2Rgba8unormSRGB:
         return MTLPixelFormatEAC_RGBA8_sRGB;
-    case WebCore::WebGPU::TextureFormat::EacR11unorm:
+    case ::WebGPU::TextureFormat::EacR11unorm:
         return MTLPixelFormatEAC_R11Unorm;
-    case WebCore::WebGPU::TextureFormat::EacR11snorm:
+    case ::WebGPU::TextureFormat::EacR11snorm:
         return MTLPixelFormatEAC_R11Snorm;
-    case WebCore::WebGPU::TextureFormat::EacRg11unorm:
+    case ::WebGPU::TextureFormat::EacRg11unorm:
         return MTLPixelFormatEAC_RG11Unorm;
-    case WebCore::WebGPU::TextureFormat::EacRg11snorm:
+    case ::WebGPU::TextureFormat::EacRg11snorm:
         return MTLPixelFormatEAC_RG11Snorm;
-    case WebCore::WebGPU::TextureFormat::Astc4x4Unorm:
+    case ::WebGPU::TextureFormat::Astc4x4Unorm:
         return MTLPixelFormatASTC_4x4_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc4x4UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc4x4UnormSRGB:
         return MTLPixelFormatASTC_4x4_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc5x4Unorm:
+    case ::WebGPU::TextureFormat::Astc5x4Unorm:
         return MTLPixelFormatASTC_5x4_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc5x4UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc5x4UnormSRGB:
         return MTLPixelFormatASTC_5x4_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc5x5Unorm:
+    case ::WebGPU::TextureFormat::Astc5x5Unorm:
         return MTLPixelFormatASTC_5x5_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc5x5UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc5x5UnormSRGB:
         return MTLPixelFormatASTC_5x5_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc6x5Unorm:
+    case ::WebGPU::TextureFormat::Astc6x5Unorm:
         return MTLPixelFormatASTC_6x5_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc6x5UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc6x5UnormSRGB:
         return MTLPixelFormatASTC_6x5_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc6x6Unorm:
+    case ::WebGPU::TextureFormat::Astc6x6Unorm:
         return MTLPixelFormatASTC_6x6_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc6x6UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc6x6UnormSRGB:
         return MTLPixelFormatASTC_6x6_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc8x5Unorm:
+    case ::WebGPU::TextureFormat::Astc8x5Unorm:
         return MTLPixelFormatASTC_8x5_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc8x5UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc8x5UnormSRGB:
         return MTLPixelFormatASTC_8x5_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc8x6Unorm:
+    case ::WebGPU::TextureFormat::Astc8x6Unorm:
         return MTLPixelFormatASTC_8x6_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc8x6UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc8x6UnormSRGB:
         return MTLPixelFormatASTC_8x6_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc8x8Unorm:
+    case ::WebGPU::TextureFormat::Astc8x8Unorm:
         return MTLPixelFormatASTC_8x8_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc8x8UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc8x8UnormSRGB:
         return MTLPixelFormatASTC_8x8_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc10x5Unorm:
+    case ::WebGPU::TextureFormat::Astc10x5Unorm:
         return MTLPixelFormatASTC_10x5_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc10x5UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc10x5UnormSRGB:
         return MTLPixelFormatASTC_10x5_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc10x6Unorm:
+    case ::WebGPU::TextureFormat::Astc10x6Unorm:
         return MTLPixelFormatASTC_10x6_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc10x6UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc10x6UnormSRGB:
         return MTLPixelFormatASTC_10x6_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc10x8Unorm:
+    case ::WebGPU::TextureFormat::Astc10x8Unorm:
         return MTLPixelFormatASTC_10x8_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc10x8UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc10x8UnormSRGB:
         return MTLPixelFormatASTC_10x8_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc10x10Unorm:
+    case ::WebGPU::TextureFormat::Astc10x10Unorm:
         return MTLPixelFormatASTC_10x10_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc10x10UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc10x10UnormSRGB:
         return MTLPixelFormatASTC_10x10_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc12x10Unorm:
+    case ::WebGPU::TextureFormat::Astc12x10Unorm:
         return MTLPixelFormatASTC_12x10_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc12x10UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc12x10UnormSRGB:
         return MTLPixelFormatASTC_12x10_sRGB;
-    case WebCore::WebGPU::TextureFormat::Astc12x12Unorm:
+    case ::WebGPU::TextureFormat::Astc12x12Unorm:
         return MTLPixelFormatASTC_12x12_LDR;
-    case WebCore::WebGPU::TextureFormat::Astc12x12UnormSRGB:
+    case ::WebGPU::TextureFormat::Astc12x12UnormSRGB:
         return MTLPixelFormatASTC_12x12_sRGB;
     }
 }
@@ -549,126 +555,114 @@ static WKBridgeConstant convert(const Constant constant)
 }
 
 
-static WKBridgeMeshPart *convert(const MeshPart& part)
+static RetainPtr<WKBridgeMeshPart> convert(const MeshPart& part)
 {
-    return [WebKit::allocWKBridgeMeshPartInstance() initWithIndexOffset:part.indexOffset indexCount:part.indexCount topology:toMetal(part.topology) materialIndex:part.materialIndex boundsMin:part.boundsMin boundsMax:part.boundsMax];
+    return adoptNS([WebKit::allocWKBridgeMeshPartInstance() initWithIndexOffset:part.indexOffset indexCount:part.indexCount topology:toMetal(part.topology) materialIndex:part.materialIndex boundsMin:part.boundsMin boundsMax:part.boundsMax]);
 }
 
-static NSArray<WKBridgeMeshPart *> *convert(const Vector<MeshPart>& parts)
-{
-    if (!parts.size())
-        return nil;
-
-    NSMutableArray<WKBridgeMeshPart *> *result = [NSMutableArray array];
-    for (const auto& p : parts)
-        [result addObject:convert(p)];
-
-    return result;
-}
-
-static NSArray<WKBridgeTypedResourceId *> *convert(const Vector<TypedResourceId>& parts)
+static RetainPtr<NSArray<WKBridgeMeshPart *>> convert(const Vector<MeshPart>& parts)
 {
     if (!parts.size())
         return nil;
 
-    NSMutableArray<WKBridgeTypedResourceId *> *result = [NSMutableArray array];
-    for (const auto& p : parts)
-        [result addObject:convert(p)];
+    return createNSArray(parts, [](const MeshPart& part) {
+        return convert(part);
+    });
+}
 
-    return result;
+static RetainPtr<NSArray<WKBridgeTypedResourceId *>> convert(const Vector<TypedResourceId>& parts)
+{
+    if (!parts.size())
+        return nil;
+
+    return createNSArray(parts, [](const TypedResourceId& part) {
+        return convert(part);
+    });
 }
 
 template<typename T>
-static NSData *convert(const Vector<T>& data)
+static RetainPtr<NSData> convert(const Vector<T>& data)
 {
     if (!data.size())
         return nil;
 
-    return [[NSData alloc] initWithBytes:data.span().data() length:data.sizeInBytes()];
+    return adoptNS([[NSData alloc] initWithBytes:borrow(data)->span().data() length:data.sizeInBytes()]);
 }
 
 template<typename T>
-static NSArray<NSData*> *convert(const Vector<Vector<T>>& data)
+static RetainPtr<NSArray<NSData *>> convert(const Vector<Vector<T>>& data)
 {
     if (!data.size())
         return nil;
 
-    NSMutableArray<NSData*> *result = [NSMutableArray array];
-    for (const auto& v : data) {
-        if (NSData *d = convert(v))
-            [result addObject:d];
-    }
-
-    return result;
+    return createNSArray(data, [](const Vector<T>& v) {
+        return convert(v);
+    });
 }
 
-static NSArray<WKBridgeVertexAttributeFormat *> *convert(const Vector<VertexAttributeFormat>& formats)
+static RetainPtr<NSArray<WKBridgeVertexAttributeFormat *>> convert(const Vector<VertexAttributeFormat>& formats)
 {
     if (!formats.size())
         return nil;
 
-    NSMutableArray<WKBridgeVertexAttributeFormat *> *result = [NSMutableArray array];
-    for (const auto& format : formats)
-        [result addObject:[WebKit::allocWKBridgeVertexAttributeFormatInstance() initWithSemantic:toMetal(format.semantic) format:toMetal(format.format) layoutIndex:format.layoutIndex offset:format.offset]];
-
-    return result;
+    return createNSArray(formats, [](const VertexAttributeFormat& format) {
+        return adoptNS([WebKit::allocWKBridgeVertexAttributeFormatInstance() initWithSemantic:toMetal(format.semantic) format:toMetal(format.format) layoutIndex:format.layoutIndex offset:format.offset]);
+    });
 }
 
-static NSArray<WKBridgeVertexLayout *> *convert(const Vector<VertexLayout>& layouts)
+static RetainPtr<NSArray<WKBridgeVertexLayout *>> convert(const Vector<VertexLayout>& layouts)
 {
     if (!layouts.size())
         return nil;
 
-    NSMutableArray<WKBridgeVertexLayout *> *result = [NSMutableArray array];
-    for (const auto& layout : layouts)
-        [result addObject:[WebKit::allocWKBridgeVertexLayoutInstance() initWithBufferIndex:layout.bufferIndex bufferOffset:layout.bufferOffset bufferStride:layout.bufferStride stepFunction:toMetal(layout.stepFunction) stepRate:layout.stepRate]];
-
-    return result;
+    return createNSArray(layouts, [](const VertexLayout& layout) {
+        return adoptNS([WebKit::allocWKBridgeVertexLayoutInstance() initWithBufferIndex:layout.bufferIndex bufferOffset:layout.bufferOffset bufferStride:layout.bufferStride stepFunction:toMetal(layout.stepFunction) stepRate:layout.stepRate]);
+    });
 }
 
-static WKBridgeMeshDescriptor *convert(const MeshDescriptor& descriptor)
+static RetainPtr<WKBridgeMeshDescriptor> convert(const MeshDescriptor& descriptor)
 {
     if (!descriptor.vertexBufferCount)
         return nil;
 
-    return [WebKit::allocWKBridgeMeshDescriptorInstance() initWithVertexBufferCount:descriptor.vertexBufferCount
+    return adoptNS([WebKit::allocWKBridgeMeshDescriptorInstance() initWithVertexBufferCount:descriptor.vertexBufferCount
         vertexCapacity:descriptor.vertexCapacity
-        vertexAttributes:convert(descriptor.vertexAttributes)
-        vertexLayouts:convert(descriptor.vertexLayouts)
+        vertexAttributes:convert(descriptor.vertexAttributes).get()
+        vertexLayouts:convert(descriptor.vertexLayouts).get()
         indexCapacity:descriptor.indexCapacity
-        indexType:toMetal(descriptor.indexType)];
+        indexType:toMetal(descriptor.indexType)]);
 }
 
-static WKBridgeSkinningData *convert(const std::optional<SkinningData>& data)
+static RetainPtr<WKBridgeSkinningData> convert(const std::optional<SkinningData>& data)
 {
     if (!data)
         return nil;
 
-    return [WebKit::allocWKBridgeSkinningDataInstance() initWithInfluencePerVertexCount:data->influencePerVertexCount jointTransforms:convert(data->jointTransforms) inverseBindPoses:convert(data->inverseBindPoses) influenceJointIndices:convert(data->influenceJointIndices) influenceWeights:convert(data->influenceWeights) geometryBindTransform:data->geometryBindTransform rootJointIndices:convert(data->rootJointIndices)];
+    return adoptNS([WebKit::allocWKBridgeSkinningDataInstance() initWithInfluencePerVertexCount:data->influencePerVertexCount jointTransforms:convert(data->jointTransforms).get() inverseBindPoses:convert(data->inverseBindPoses).get() influenceJointIndices:convert(data->influenceJointIndices).get() influenceWeights:convert(data->influenceWeights).get() geometryBindTransform:data->geometryBindTransform rootJointIndices:convert(data->rootJointIndices).get()]);
 }
 
-static WKBridgeBlendShapeData *convert(const std::optional<BlendShapeData>& data)
+static RetainPtr<WKBridgeBlendShapeData> convert(const std::optional<BlendShapeData>& data)
 {
     if (!data)
         return nil;
 
-    return [WebKit::allocWKBridgeBlendShapeDataInstance() initWithWeights:convert(data->weights) positionOffsets:convert(data->positionOffsets) normalOffsets:convert(data->normalOffsets)];
+    return adoptNS([WebKit::allocWKBridgeBlendShapeDataInstance() initWithWeights:convert(data->weights).get() positionOffsets:convert(data->positionOffsets).get() normalOffsets:convert(data->normalOffsets).get()]);
 }
 
-static WKBridgeRenormalizationData *convert(const std::optional<RenormalizationData>& data)
+static RetainPtr<WKBridgeRenormalizationData> convert(const std::optional<RenormalizationData>& data)
 {
     if (!data)
         return nil;
 
-    return [WebKit::allocWKBridgeRenormalizationDataInstance() initWithVertexIndicesPerTriangle:convert(data->vertexIndicesPerTriangle) vertexAdjacencies:convert(data->vertexAdjacencies) vertexAdjacencyEndIndices:convert(data->vertexAdjacencyEndIndices)];
+    return adoptNS([WebKit::allocWKBridgeRenormalizationDataInstance() initWithVertexIndicesPerTriangle:convert(data->vertexIndicesPerTriangle).get() vertexAdjacencies:convert(data->vertexAdjacencies).get() vertexAdjacencyEndIndices:convert(data->vertexAdjacencyEndIndices).get()]);
 }
 
-static WKBridgeDeformationData *convert(const std::optional<DeformationData>& data)
+static RetainPtr<WKBridgeDeformationData> convert(const std::optional<DeformationData>& data)
 {
     if (!data)
         return nil;
 
-    return [WebKit::allocWKBridgeDeformationDataInstance() initWithSkinningData:convert(data->skinningData) blendShapeData:convert(data->blendShapeData) renormalizationData:convert(data->renormalizationData)];
+    return adoptNS([WebKit::allocWKBridgeDeformationDataInstance() initWithSkinningData:convert(data->skinningData).get() blendShapeData:convert(data->blendShapeData).get() renormalizationData:convert(data->renormalizationData).get()]);
 }
 
 static MTLTextureSwizzleChannels convert(ImageAssetSwizzle swizzle)
@@ -681,27 +675,27 @@ static MTLTextureSwizzleChannels convert(ImageAssetSwizzle swizzle)
     };
 }
 
-static WKBridgeImageAsset* convert(const ImageAsset& imageAsset)
+static RetainPtr<WKBridgeImageAsset> convert(const ImageAsset& imageAsset)
 {
     auto mtlPixelFormat = WebModel::toMetal(imageAsset.pixelFormat);
 
-    NSData *data = nil;
+    RetainPtr<NSData> data;
     if (imageAsset.dataHandle) {
         if (RefPtr sharedMemory = WebCore::SharedMemory::map(WebCore::SharedMemoryHandle(*imageAsset.dataHandle), WebCore::SharedMemoryProtection::ReadOnly)) {
             auto span = sharedMemory->span();
-            data = [[NSData alloc] initWithBytesNoCopy:const_cast<uint8_t *>(span.data()) length:span.size() deallocator:^(void *, NSUInteger) {
+            data = adoptNS([[NSData alloc] initWithBytesNoCopy:const_cast<uint8_t *>(span.data()) length:span.size() deallocator:^(void *, NSUInteger) {
                 // Capturing the RefPtr keeps the mapping alive for the lifetime of this NSData.
                 UNUSED_PARAM(sharedMemory);
-            }];
+            }]);
         }
     }
 
-    return [WebKit::allocWKBridgeImageAssetInstance() initWithData:data width:imageAsset.width height:imageAsset.height depth:imageAsset.depth textureType:toMetal(imageAsset.textureType) pixelFormat:mtlPixelFormat mipmapLevelCount:imageAsset.mipmapLevelCount arrayLength:imageAsset.arrayLength textureUsage:toMetal(imageAsset.textureUsage) swizzle:convert(imageAsset.swizzle)];
+    return adoptNS([WebKit::allocWKBridgeImageAssetInstance() initWithData:data.get() width:imageAsset.width height:imageAsset.height depth:imageAsset.depth textureType:toMetal(imageAsset.textureType) pixelFormat:mtlPixelFormat mipmapLevelCount:imageAsset.mipmapLevelCount arrayLength:imageAsset.arrayLength textureUsage:toMetal(imageAsset.textureUsage) swizzle:convert(imageAsset.swizzle)]);
 }
 
-static WKBridgeTextureLevelInfo* convert(const TextureLevelInfo& textureLevelInfo)
+static RetainPtr<WKBridgeTextureLevelInfo> convert(const TextureLevelInfo& textureLevelInfo)
 {
-    return [WebKit::allocWKBridgeTextureLevelInfoInstance() initWithDataOffset:textureLevelInfo.dataOffset byteCountPerRow:textureLevelInfo.byteCountPerRow byteCountPerImage:textureLevelInfo.byteCountPerImage];
+    return adoptNS([WebKit::allocWKBridgeTextureLevelInfoInstance() initWithDataOffset:textureLevelInfo.dataOffset byteCountPerRow:textureLevelInfo.byteCountPerRow byteCountPerImage:textureLevelInfo.byteCountPerImage]);
 }
 
 static WKBridgeDataType convert(DataType type)
@@ -776,56 +770,47 @@ static WKBridgeDataType convert(DataType type)
     }
 }
 
-static NSArray<WKBridgeValueString *> *convert(const Vector<Variant<String, double>>& constantValues)
+static RetainPtr<NSArray<WKBridgeValueString *>> convert(const Vector<Variant<String, double>>& constantValues)
 {
-    NSMutableArray<WKBridgeValueString *> *result = [NSMutableArray array];
-    for (const auto& c : constantValues) {
-        [result addObject:WTF::switchOn(c, [&](const String& s) -> WKBridgeValueString * {
-            return [WebKit::allocWKBridgeValueStringInstance() initWithString:s.createNSString().get()];
-        }, [&] (double d) -> WKBridgeValueString * {
-            return [WebKit::allocWKBridgeValueStringInstance() initWithNumber:[[NSNumber alloc] initWithDouble:d]];
-        })];
-    }
-
-    return result;
+    return createNSArray(constantValues, [](const Variant<String, double>& c) {
+        return WTF::switchOn(c, [&](const String& s) -> RetainPtr<WKBridgeValueString> {
+            return adoptNS([WebKit::allocWKBridgeValueStringInstance() initWithString:s.createNSString().get()]);
+        }, [&](double d) -> RetainPtr<WKBridgeValueString> {
+            return adoptNS([WebKit::allocWKBridgeValueStringInstance() initWithNumber:adoptNS([[NSNumber alloc] initWithDouble:d]).get()]);
+        });
+    });
 }
 
-static WKBridgeConstantContainer *convert(const ConstantContainer& constant)
+static RetainPtr<WKBridgeConstantContainer> convert(const ConstantContainer& constant)
 {
-    NSString *colorSpaceName = constant.colorSpaceName ? constant.colorSpaceName->createNSString().get() : nil;
-    return [WebKit::allocWKBridgeConstantContainerInstance() initWithConstant:convert(constant.constant) constantValues:convert(constant.constantValues) name:constant.name.createNSString().get() colorSpaceName:colorSpaceName];
+    RetainPtr<NSString> colorSpaceName = constant.colorSpaceName ? constant.colorSpaceName->createNSString() : nullptr;
+    return adoptNS([WebKit::allocWKBridgeConstantContainerInstance() initWithConstant:convert(constant.constant) constantValues:convert(constant.constantValues).get() name:constant.name.createNSString().get() colorSpaceName:colorSpaceName.get()]);
 }
 
-static NSArray<WKBridgeInputOutput *> *convert(const Vector<InputOutput>& inputOutputs)
+static RetainPtr<NSArray<WKBridgeInputOutput *>> convert(const Vector<InputOutput>& inputOutputs)
 {
-    NSMutableArray<WKBridgeInputOutput *> *result = [NSMutableArray array];
-    for (const auto& io : inputOutputs) {
-        NSString *semanticTypeName = io.semanticTypeName ? io.semanticTypeName->createNSString().get() : nil;
+    return createNSArray(inputOutputs, [](const InputOutput& io) {
+        RetainPtr<NSString> semanticTypeName = io.semanticTypeName ? io.semanticTypeName->createNSString() : nullptr;
 
-        WKBridgeConstantContainer *defaultValue = nil;
+        RetainPtr<WKBridgeConstantContainer> defaultValue;
         if (io.defaultValue)
             defaultValue = convert(*io.defaultValue);
 
-        [result addObject:[WebKit::allocWKBridgeInputOutputInstance() initWithType:convert(io.type)
+        return adoptNS([WebKit::allocWKBridgeInputOutputInstance() initWithType:convert(io.type)
             name:io.name.createNSString().get()
-            semanticTypeName:semanticTypeName
-            defaultValue:defaultValue]];
-    }
-
-    return result;
+            semanticTypeName:semanticTypeName.get()
+            defaultValue:defaultValue.get()]);
+    });
 }
 
-static NSArray<WKBridgeEdge *> *convert(const Vector<Edge>& edges)
+static RetainPtr<NSArray<WKBridgeEdge *>> convert(const Vector<Edge>& edges)
 {
-    NSMutableArray<WKBridgeEdge *> *result = [NSMutableArray array];
-    for (const auto& e : edges) {
-        [result addObject:[WebKit::allocWKBridgeEdgeInstance() initWithOutputNode:e.outputNode.createNSString().get()
+    return createNSArray(edges, [](const Edge& e) {
+        return adoptNS([WebKit::allocWKBridgeEdgeInstance() initWithOutputNode:e.outputNode.createNSString().get()
             outputPort:e.outputPort.createNSString().get()
             inputNode:e.inputNode.createNSString().get()
-            inputPort:e.inputPort.createNSString().get()]];
-    }
-
-    return result;
+            inputPort:e.inputPort.createNSString().get()]);
+    });
 }
 
 static WKBridgeNodeType convert(NodeType bridgeNodeType)
@@ -842,45 +827,43 @@ static WKBridgeNodeType convert(NodeType bridgeNodeType)
     }
 }
 
-static WKBridgeBuiltin *convert(const Builtin& builtin)
+static RetainPtr<WKBridgeBuiltin> convert(const Builtin& builtin)
 {
-    return [WebKit::allocWKBridgeBuiltinInstance() initWithDefinition:builtin.definition.createNSString().get() name:builtin.name.createNSString().get()];
+    return adoptNS([WebKit::allocWKBridgeBuiltinInstance() initWithDefinition:builtin.definition.createNSString().get() name:builtin.name.createNSString().get()]);
 }
 
-static WKBridgeNode *convert(const Node& node)
+static RetainPtr<WKBridgeNode> convert(const Node& node)
 {
-    return [WebKit::allocWKBridgeNodeInstance() initWithBridgeNodeType:convert(node.bridgeNodeType) builtin:convert(node.builtin) constant:convert(node.constant)];
+    return adoptNS([WebKit::allocWKBridgeNodeInstance() initWithBridgeNodeType:convert(node.bridgeNodeType) builtin:convert(node.builtin).get() constant:convert(node.constant).get()]);
 }
 
-static NSArray<WKBridgeNode *> *convert(const Vector<Node>& nodes)
+static RetainPtr<NSArray<WKBridgeNode *>> convert(const Vector<Node>& nodes)
 {
-    NSMutableArray<WKBridgeNode *> *result = [NSMutableArray array];
-    for (const auto& node : nodes)
-        [result addObject:convert(node)];
-    return result;
+    return createNSArray(nodes, [](const Node& node) {
+        return convert(node);
+    });
 }
 
-static NSArray<NSString *> *convertStrings(const Vector<String>& strings)
+static RetainPtr<NSArray<NSString *>> convertStrings(const Vector<String>& strings)
 {
-    NSMutableArray<NSString *> *result = [NSMutableArray arrayWithCapacity:strings.size()];
-    for (const auto& s : strings)
-        [result addObject:s.createNSString().get()];
-    return result;
+    return createNSArray(strings, [](const String& s) {
+        return s.createNSString();
+    });
 }
 
-static WKBridgeMaterialGraph *convert(const MaterialGraph& material)
+static RetainPtr<WKBridgeMaterialGraph> convert(const MaterialGraph& material)
 {
-    return [WebKit::allocWKBridgeMaterialGraphInstance()
+    return adoptNS([WebKit::allocWKBridgeMaterialGraphInstance()
         initWithGraphName:material.graphName.createNSString().get()
-        nodes:convert(material.nodes)
-        edges:convert(material.edges)
-        arguments:convert(material.arguments)
-        results:convert(material.results)
-        inputs:convert(material.inputs)
-        outputs:convert(material.outputs)
-        primvarMappingPrimvarNames:convertStrings(material.primvarMappingPrimvarNames)
-        primvarMappingTexcoordNames:convertStrings(material.primvarMappingTexcoordNames)
-        functionConstantInputNames:convertStrings(material.functionConstantInputNames)];
+        nodes:convert(material.nodes).get()
+        edges:convert(material.edges).get()
+        arguments:convert(material.arguments).get()
+        results:convert(material.results).get()
+        inputs:convert(material.inputs).get()
+        outputs:convert(material.outputs).get()
+        primvarMappingPrimvarNames:convertStrings(material.primvarMappingPrimvarNames).get()
+        primvarMappingTexcoordNames:convertStrings(material.primvarMappingTexcoordNames).get()
+        functionConstantInputNames:convertStrings(material.functionConstantInputNames).get()]);
 }
 
 #endif
@@ -889,34 +872,64 @@ static WKBridgeMaterialGraph *convert(const MaterialGraph& material)
 
 namespace WebKit {
 
-static RetainPtr<NSMutableArray> createMetalTextures(id<MTLDevice> device, const Vector<RetainPtr<IOSurfaceRef>>& ioSurfaces, unsigned width, unsigned height, MTLPixelFormat pixelFormat)
+static RetainPtr<NSMutableArray> createMetalTextures(id<MTLDevice> device, const Vector<RetainPtr<IOSurfaceRef>>& ioSurfaces, unsigned width, unsigned height, MTLPixelFormat pixelFormat, MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)
 {
-    MTLTextureDescriptor *textureDescriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat width:width height:height mipmapped:NO];
     RetainPtr textures = adoptNS([[NSMutableArray alloc] init]);
-    for (auto& ioSurface : ioSurfaces)
-        [textures addObject:[device newTextureWithDescriptor:textureDescriptor iosurface:ioSurface.get() plane:0]];
+    if (ioSurfaces.isEmpty() || !width || !height)
+        return textures;
+    MTLTextureDescriptor *textureDescriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat width:width height:height mipmapped:NO];
+    textureDescriptor.usage = usage;
+    for (auto& ioSurface : borrow(ioSurfaces)) {
+        if (RetainPtr texture = [device newTextureWithDescriptor:textureDescriptor iosurface:ioSurface.get() plane:0])
+            [textures addObject:texture.get()];
+    }
     return textures;
 }
+
+#if ENABLE(SPATIAL_PORTAL) && ENABLE(GPU_PROCESS_MODEL)
+static std::optional<MTLPixelFormat> metalPixelFormatForPortalContent(IOSurfaceRef surface)
+{
+    switch (IOSurfaceGetPixelFormat(surface)) {
+    case kCVPixelFormatType_32BGRA:
+    case kCVPixelFormatType_Lossless_32BGRA:
+        return MTLPixelFormatBGRA8Unorm;
+    default:
+        return std::nullopt;
+    }
+}
+#endif
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(WebMesh);
 
 static MTLPixelFormat pixelFormatForDynamicRange(bool standardRange)
 {
+#if ENABLE(PIXEL_FORMAT_RGBA16F)
     return standardRange ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA16Float;
+#else
+    UNUSED_PARAM(standardRange);
+    return MTLPixelFormatBGRA8Unorm;
+#endif
 }
 
 WebMesh::WebMesh(const WebModelCreateMeshDescriptor& descriptor)
+#if ENABLE(PIXEL_FORMAT_RGBA16F)
     : m_standardDynamicRange(descriptor.standardDynamicRange)
+#else
+    : m_standardDynamicRange(true)
+#endif
 {
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    m_textures = createMetalTextures(device, descriptor.ioSurfaces, descriptor.width, descriptor.height, pixelFormatForDynamicRange(m_standardDynamicRange));
+    RetainPtr device = adoptNS(MTLCreateSystemDefaultDevice());
+    m_textures = createMetalTextures(device.get(), descriptor.ioSurfaces, descriptor.width, descriptor.height, pixelFormatForDynamicRange(m_standardDynamicRange));
+#if ENABLE(SPATIAL_PORTAL) && ENABLE(GPU_PROCESS_MODEL)
+    m_device = device;
+#endif
 
 #if ENABLE(GPU_PROCESS_MODEL)
-    WKBridgeUSDConfiguration *configuration = [WebKit::allocWKBridgeUSDConfigurationInstance() initWithDevice:device memoryOwner:descriptor.processIdentity ? descriptor.processIdentity->taskIdToken() : 0];
-    WKBridgeImageAsset *diffuseAsset = WebModel::convert(descriptor.diffuseTexture);
-    WKBridgeImageAsset *specularAsset = WebModel::convert(descriptor.specularTexture);
+    RetainPtr configuration = adoptNS([WebKit::allocWKBridgeUSDConfigurationInstance() initWithDevice:device.get() memoryOwner:descriptor.processIdentity ? descriptor.processIdentity->taskIdToken() : 0]);
+    RetainPtr diffuseAsset = WebModel::convert(descriptor.diffuseTexture);
+    RetainPtr specularAsset = WebModel::convert(descriptor.specularTexture);
     if (configuration) {
-        configuration.standardDynamicRange = m_standardDynamicRange;
+        [configuration setStandardDynamicRange:m_standardDynamicRange];
         BinarySemaphore standaloneResourcesCompletion;
         [configuration makeStandaloneResourcesWithCompletionHandler:[&standaloneResourcesCompletion] mutable {
             standaloneResourcesCompletion.signal();
@@ -931,12 +944,12 @@ WebMesh::WebMesh(const WebModelCreateMeshDescriptor& descriptor)
         [configuration createRenderer];
     }
 
-    NSError *error;
-    m_receiver = [WebKit::allocWKBridgeReceiverInstance() initWithConfiguration:configuration diffuseAsset:diffuseAsset specularAsset:specularAsset error:&error];
+    NSError *error = nil;
+    m_receiver = adoptNS([WebKit::allocWKBridgeReceiverInstance() initWithConfiguration:configuration.get() diffuseAsset:diffuseAsset.get() specularAsset:specularAsset.get() error:&error]);
     if (error)
-        WTFLogAlways("Could not initialize USD renderer"); // NOLINT
+        WTFLogAlways("Could not initialize USD renderer: %@", error); // NOLINT
 
-    m_meshIdentifier = [[NSUUID alloc] init];
+    lazyInitialize(m_meshIdentifier, adoptNS([[NSUUID alloc] init]));
 #endif
 }
 
@@ -960,33 +973,41 @@ void WebMesh::render(uint32_t textureIndex, Function<void(bool)>&& completionHan
     };
 
     if (id<MTLTexture> modelBacking = texture(textureIndex)) {
+        id<MTLTexture> selectionMaskBacking = nil;
+#if ENABLE(SPATIAL_PORTAL)
+        if (m_hasSelectedPortalContentTextures && [m_selectionMaskTextures count] > textureIndex) {
+            id<MTLTexture> candidateSelectionMask = [m_selectionMaskTextures objectAtIndex:textureIndex];
+            if (candidateSelectionMask.width == modelBacking.width && candidateSelectionMask.height == modelBacking.height)
+                selectionMaskBacking = candidateSelectionMask;
+        }
+#endif
         id<MTLCommandBuffer> commandBuffer = [m_receiver commandBuffer];
         [commandBuffer addCompletedHandler:makeBlockPtr([completionHandler = WTF::move(completionHandler)] (id<MTLCommandBuffer> mtlCommandBuffer) mutable {
             completionHandler(mtlCommandBuffer.status == MTLCommandBufferStatusCompleted);
         }).get()];
-        [m_receiver renderWithTexture:modelBacking commandBuffer:commandBuffer];
+        [m_receiver renderWithTexture:modelBacking selectionMaskTexture:selectionMaskBacking commandBuffer:commandBuffer];
     } else
         completionHandler(false);
 #endif
 }
 
 #if ENABLE(GPU_PROCESS_MODEL)
-static WKBridgeUpdateMesh *convert(const WebModel::UpdateMeshDescriptor& input)
+static RetainPtr<WKBridgeUpdateMesh> convert(const WebModel::UpdateMeshDescriptor& input)
 {
-    return [WebKit::allocWKBridgeUpdateMeshInstance() initWithIdentifier:convert(input.identifier)
+    return adoptNS([WebKit::allocWKBridgeUpdateMeshInstance() initWithIdentifier:convert(input.identifier).get()
         updateType:static_cast<WKBridgeDataUpdateType>(input.updateType)
-        descriptor:WebModel::convert(input.descriptor)
-        parts:WebModel::convert(input.parts)
-        indexData:WebModel::convert(input.indexData)
-        vertexData:WebModel::convert(input.vertexData)
-        instanceTransforms:WebModel::convert(input.instanceTransforms)
+        descriptor:WebModel::convert(input.descriptor).get()
+        parts:WebModel::convert(input.parts).get()
+        indexData:WebModel::convert(input.indexData).get()
+        vertexData:WebModel::convert(input.vertexData).get()
+        instanceTransforms:WebModel::convert(input.instanceTransforms).get()
         instanceTransformsCount:input.instanceTransforms.size()
-        assignedMaterials:WebModel::convert(input.assignedMaterials)
-        deformationData:WebModel::convert(input.deformationData)];
+        assignedMaterials:WebModel::convert(input.assignedMaterials).get()
+        deformationData:WebModel::convert(input.deformationData).get()]);
 }
 #endif
 
-void WebMesh::update(Vector<WebModel::UpdateMeshDescriptor>&& inputArray)
+void WebMesh::updateMesh(WebCore::NodeIdentifier nodeIdentifier, Vector<WebModel::UpdateMeshDescriptor>&& inputArray)
 {
 #if ENABLE(GPU_PROCESS_MODEL)
     if (!inputArray.size())
@@ -995,19 +1016,29 @@ void WebMesh::update(Vector<WebModel::UpdateMeshDescriptor>&& inputArray)
     RELEASE_ASSERT(m_receiver);
     [m_receiver updateMesh:createNSArray(inputArray, [](const WebModel::UpdateMeshDescriptor& desc) {
         return convert(desc);
-    })];
+    }).get() forNode:nodeIdentifier.toUInt64()];
     m_meshDataExists = true;
 #else
+    UNUSED_PARAM(nodeIdentifier);
     UNUSED_PARAM(inputArray);
 #endif
 }
 
-#if ENABLE(GPU_PROCESS_MODEL)
-static WKBridgeUpdateTexture *convert(const WebModel::UpdateTextureDescriptor& input)
+void WebMesh::removeNode(WebCore::NodeIdentifier nodeIdentifier)
 {
-    return [WebKit::allocWKBridgeUpdateTextureInstance() initWithImageAsset:WebModel::convert(input.imageAsset) identifier:convert(input.identifier) hashString:input.hashString.createNSString().get() layout:createNSArray(input.layout, [](const WebModel::TextureLevelInfo& desc) {
+#if ENABLE(GPU_PROCESS_MODEL)
+    [m_receiver removeNode:nodeIdentifier.toUInt64()];
+#else
+    UNUSED_PARAM(nodeIdentifier);
+#endif
+}
+
+#if ENABLE(GPU_PROCESS_MODEL)
+static RetainPtr<WKBridgeUpdateTexture> convert(const WebModel::UpdateTextureDescriptor& input)
+{
+    return adoptNS([WebKit::allocWKBridgeUpdateTextureInstance() initWithImageAsset:WebModel::convert(input.imageAsset).get() identifier:convert(input.identifier).get() hashString:input.hashString.createNSString().get() layout:createNSArray(input.layout, [](const WebModel::TextureLevelInfo& desc) {
         return WebModel::convert(desc);
-    })];
+    }).get()]);
 }
 #endif
 
@@ -1017,16 +1048,120 @@ void WebMesh::updateTexture(Vector<WebModel::UpdateTextureDescriptor>&& inputArr
     RELEASE_ASSERT(m_receiver);
     [m_receiver updateTexture:createNSArray(inputArray, [](const WebModel::UpdateTextureDescriptor& desc) {
         return convert(desc);
-    })];
+    }).get()];
 #else
     UNUSED_PARAM(inputArray);
 #endif
 }
 
 #if ENABLE(GPU_PROCESS_MODEL)
-static WKBridgeUpdateMaterial *convert(const WebModel::UpdateMaterialDescriptor& input)
+static RetainPtr<WKBridgeUpdateMaterial> convert(const WebModel::UpdateMaterialDescriptor& input)
 {
-    return [WebKit::allocWKBridgeUpdateMaterialInstance() initWithMaterialGraph:WebModel::convert(input.materialGraph) identifier:convert(input.identifier)];
+    RetainPtr<WKBridgeTypedResourceId> portalContentTextureIdentifier;
+#if ENABLE(SPATIAL_PORTAL)
+    if (input.portalContentTextureIdentifier)
+        portalContentTextureIdentifier = convert(*input.portalContentTextureIdentifier);
+#endif
+    return adoptNS([WebKit::allocWKBridgeUpdateMaterialInstance() initWithMaterialGraph:WebModel::convert(input.materialGraph).get() identifier:convert(input.identifier).get() portalContentTextureIdentifier:portalContentTextureIdentifier.get()]);
+}
+#endif
+
+#if ENABLE(SPATIAL_PORTAL)
+bool WebMesh::updatePortalContentTexture(const WebModel::TypedResourceId& identifier, IOSurfaceRef surface, bool isOpaque, uint64_t bufferIdentifier)
+{
+#if ENABLE(GPU_PROCESS_MODEL)
+    if (!m_receiver)
+        return false;
+
+    auto it = m_portalContentTextures.find(bufferIdentifier);
+    if (it == m_portalContentTextures.end()) {
+        if (!surface || !m_device)
+            return false;
+
+        size_t width = IOSurfaceGetWidth(surface);
+        size_t height = IOSurfaceGetHeight(surface);
+        if (!width || !height || width > static_cast<size_t>(WKBridgeMaximumTextureDimension) || height > static_cast<size_t>(WKBridgeMaximumTextureDimension))
+            return false;
+
+        auto pixelFormat = metalPixelFormatForPortalContent(surface);
+        if (!pixelFormat)
+            return false;
+
+        MTLTextureDescriptor *textureDescriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:*pixelFormat width:width height:height mipmapped:NO];
+        id<MTLDevice> device = m_device.get();
+        RetainPtr<id> texture = [device newTextureWithDescriptor:textureDescriptor iosurface:surface plane:0];
+        if (!texture)
+            return false;
+
+        it = m_portalContentTextures.set(bufferIdentifier, WTF::move(texture)).iterator;
+    }
+
+    return [m_receiver updatePortalContentTexture:convert(identifier).get() texture:it->value.get() forceOpaque:isOpaque];
+#else
+    UNUSED_PARAM(identifier);
+    UNUSED_PARAM(surface);
+    UNUSED_PARAM(isOpaque);
+    UNUSED_PARAM(bufferIdentifier);
+    return false;
+#endif
+}
+
+void WebMesh::removePortalContentTexture(uint64_t bufferIdentifier)
+{
+#if ENABLE(GPU_PROCESS_MODEL)
+    m_portalContentTextures.remove(bufferIdentifier);
+#else
+    UNUSED_PARAM(bufferIdentifier);
+#endif
+}
+
+void WebMesh::clearPortalContentTextures()
+{
+#if ENABLE(GPU_PROCESS_MODEL)
+    m_portalContentTextures.clear();
+#endif
+}
+
+void WebMesh::setPortalContentOrder(Vector<WebModel::TypedResourceId>&& identifiers)
+{
+#if ENABLE(GPU_PROCESS_MODEL)
+    if (!m_receiver)
+        return;
+    [m_receiver setPortalContentOrder:createNSArray(identifiers, [](const WebModel::TypedResourceId& identifier) {
+        return convert(identifier);
+    })];
+#else
+    UNUSED_PARAM(identifiers);
+#endif
+}
+
+void WebMesh::setSelectedPortalContentTextures(Vector<WebModel::TypedResourceId>&& identifiers)
+{
+    m_hasSelectedPortalContentTextures = !identifiers.isEmpty();
+#if ENABLE(GPU_PROCESS_MODEL)
+    if (!m_receiver)
+        return;
+    [m_receiver setSelectedPortalContentTextures:createNSArray(identifiers, [](const WebModel::TypedResourceId& identifier) {
+        return convert(identifier);
+    }).get()];
+#else
+    UNUSED_PARAM(identifiers);
+#endif
+}
+
+void WebMesh::updateSelectionOcclusionMaskBuffers(const WebModel::ResizeMeshDescriptor& descriptor)
+{
+#if ENABLE(GPU_PROCESS_MODEL)
+    auto ioSurfaces = descriptor.renderBuffers.map([](auto& buffer) -> RetainPtr<IOSurfaceRef> {
+        return buffer->surface();
+    });
+    RetainPtr<id<MTLDevice>> device = static_cast<id<MTLDevice>>(m_device.get());
+    if (!device)
+        device = adoptNS(MTLCreateSystemDefaultDevice());
+    m_selectionMaskTextures = createMetalTextures(device.get(), ioSurfaces, descriptor.width, descriptor.height, MTLPixelFormatBGRA8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
+#else
+    UNUSED_PARAM(descriptor);
+#endif
 }
 #endif
 
@@ -1036,7 +1171,7 @@ void WebMesh::updateMaterial(Vector<WebModel::UpdateMaterialDescriptor>&& inputA
     RELEASE_ASSERT(m_receiver);
     [m_receiver updateMaterial:createNSArray(inputArray, [](const WebModel::UpdateMaterialDescriptor& desc) {
         return convert(desc);
-    })];
+    }).get()];
 #else
     UNUSED_PARAM(inputArray);
 #endif
@@ -1052,6 +1187,16 @@ void WebMesh::setTransform(const simd_float4x4& transform)
 #endif
 }
 
+void WebMesh::setTransform(WebCore::NodeIdentifier nodeIdentifier, const simd_float4x4& transform)
+{
+#if ENABLE(GPU_PROCESS_MODEL)
+    [m_receiver setTransform:transform forNode:nodeIdentifier.toUInt64()];
+#else
+    UNUSED_PARAM(nodeIdentifier);
+    UNUSED_PARAM(transform);
+#endif
+}
+
 void WebMesh::setFOV(float fovY)
 {
 #if ENABLE(GPU_PROCESS_MODEL)
@@ -1061,12 +1206,61 @@ void WebMesh::setFOV(float fovY)
 #endif
 }
 
+#if ENABLE(GPU_PROCESS_MODEL)
+static RetainPtr<NSString> computeEnvironmentMapHash(WKBridgeImageAsset *bridgeAsset, const Vector<WebModel::TextureLevelInfo>& layout)
+{
+    RetainPtr data = [bridgeAsset data];
+    if (!data)
+        return @"";
+
+    SHA1 sha1;
+    auto width = bridgeAsset.width;
+    auto height = bridgeAsset.height;
+    auto depth = bridgeAsset.depth;
+    auto textureType = static_cast<uint64_t>(bridgeAsset.textureType);
+    auto pixelFormat = static_cast<uint64_t>(bridgeAsset.pixelFormat);
+    sha1.addBytes(asByteSpan(width));
+    sha1.addBytes(asByteSpan(height));
+    sha1.addBytes(asByteSpan(depth));
+    sha1.addBytes(asByteSpan(textureType));
+    sha1.addBytes(asByteSpan(pixelFormat));
+    auto layoutCount = layout.size();
+    sha1.addBytes(asByteSpan(layoutCount));
+    for (const auto& level : borrow(layout)) {
+        sha1.addBytes(asByteSpan(level.dataOffset));
+        sha1.addBytes(asByteSpan(level.byteCountPerRow));
+        sha1.addBytes(asByteSpan(level.byteCountPerImage));
+    }
+    sha1.addBytes(span(data.get()));
+    return sha1.computeHexDigest().createNSString();
+}
+#endif
+
 void WebMesh::setEnvironmentMap(WebModel::UpdateTextureDescriptor&& imageAsset)
 {
 #if ENABLE(GPU_PROCESS_MODEL)
-    [m_receiver setEnvironmentMap:convert(imageAsset)];
+    RetainPtr bridgeAsset = WebModel::convert(imageAsset.imageAsset);
+    RetainPtr hashString = computeEnvironmentMapHash(bridgeAsset.get(), imageAsset.layout);
+    RetainPtr updateTexture = adoptNS([WebKit::allocWKBridgeUpdateTextureInstance() initWithImageAsset:bridgeAsset.get() identifier:convert(imageAsset.identifier).get() hashString:hashString.get() layout:createNSArray(imageAsset.layout, [](const WebModel::TextureLevelInfo& desc) {
+        return WebModel::convert(desc);
+    }).get()]);
+    [m_receiver setEnvironmentMap:updateTexture.get()];
 #else
     UNUSED_PARAM(imageAsset);
+#endif
+}
+
+void WebMesh::setDefaultEnvironmentMap()
+{
+#if ENABLE(GPU_PROCESS_MODEL)
+    [m_receiver setDefaultEnvironmentMap];
+#endif
+}
+
+void WebMesh::removeEnvironmentMap()
+{
+#if ENABLE(GPU_PROCESS_MODEL)
+    [m_receiver removeEnvironmentMap];
 #endif
 }
 
@@ -1085,7 +1279,8 @@ void WebMesh::updateRenderBuffers(const WebModel::ResizeMeshDescriptor& descript
     auto ioSurfaces = descriptor.renderBuffers.map([](auto& buffer) -> RetainPtr<IOSurfaceRef> {
         return buffer->surface();
     });
-    m_textures = createMetalTextures(MTLCreateSystemDefaultDevice(), ioSurfaces, descriptor.width, descriptor.height, pixelFormatForDynamicRange(m_standardDynamicRange));
+    RetainPtr device = adoptNS(MTLCreateSystemDefaultDevice());
+    m_textures = createMetalTextures(device.get(), ioSurfaces, descriptor.width, descriptor.height, pixelFormatForDynamicRange(m_standardDynamicRange));
 #else
     UNUSED_PARAM(descriptor);
 #endif
@@ -1094,7 +1289,7 @@ void WebMesh::updateRenderBuffers(const WebModel::ResizeMeshDescriptor& descript
 void WebMesh::processRemovals(Vector<WebModel::TypedResourceId>&& meshRemovals, Vector<WebModel::TypedResourceId>&& materialRemovals, Vector<WebModel::TypedResourceId>&& textureRemovals, CompletionHandler<void(bool)>&& completionHandler)
 {
 #if ENABLE(GPU_PROCESS_MODEL)
-    completionHandler(!![m_receiver processRemovals:WebModel::convert(meshRemovals) materialRemovals:WebModel::convert(materialRemovals) textureRemovals:WebModel::convert(textureRemovals)]);
+    completionHandler(!![m_receiver processRemovals:WebModel::convert(meshRemovals).get() materialRemovals:WebModel::convert(materialRemovals).get() textureRemovals:WebModel::convert(textureRemovals).get()]);
 #else
     UNUSED_PARAM(meshRemovals);
     UNUSED_PARAM(materialRemovals);

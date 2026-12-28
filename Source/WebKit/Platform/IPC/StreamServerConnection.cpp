@@ -26,10 +26,13 @@
 #include "config.h"
 #include "StreamServerConnection.h"
 
+#include "ArgumentCoders.h"
 #include "Connection.h"
+#include "IPCSemaphore.h"
 #include "MessageLog.h"
 #include "StreamConnectionWorkQueue.h"
 #include <mutex>
+#include <wtf/Borrow.h>
 #include <wtf/NeverDestroyed.h>
 
 namespace IPC {
@@ -47,12 +50,13 @@ RefPtr<StreamServerConnection> StreamServerConnection::tryCreate(Handle&& handle
         connection->setIgnoreInvalidMessageForTesting();
 #endif
 
-    return adoptRef(*new StreamServerConnection(WTF::move(connection), WTF::move(*buffer)));
+    return adoptRef(*new StreamServerConnection(WTF::move(connection), WTF::move(*buffer), WTF::move(handle.clientWaitSignal)));
 }
 
-StreamServerConnection::StreamServerConnection(Ref<Connection> connection, StreamServerConnectionBuffer&& stream)
+StreamServerConnection::StreamServerConnection(Ref<Connection> connection, StreamServerConnectionBuffer&& stream, Signal&& clientWaitSignal)
     : m_connection(WTF::move(connection))
     , m_buffer(WTF::move(stream))
+    , m_clientWaitSignal(WTF::move(clientWaitSignal))
 {
 }
 
@@ -70,6 +74,12 @@ void StreamServerConnection::open(Client& client, StreamConnectionWorkQueue& wor
     m_connection->addMessageReceiveQueue(*this, { });
     m_connection->open(*this, workQueue);
     workQueue.addStreamConnection(*this);
+    // Establish the work queue's wake up semaphore. The client's backpressure Event came in with the
+    // handle, so this is all the client still needs from the server. Until it arrives the client just
+    // does not signal a wakeup, so this does not need to be waited for.
+    auto encoder = makeUniqueRef<Encoder>(MessageName::InitializeStreamClientConnection, 0);
+    encoder.get() << workQueue.wakeUpSemaphore();
+    m_connection->sendMessage(WTF::move(encoder), { });
 }
 
 void StreamServerConnection::invalidate()
@@ -90,18 +100,28 @@ void StreamServerConnection::invalidate()
 
 void StreamServerConnection::startReceivingMessages(StreamMessageReceiver& receiver, ReceiverName receiverName, uint64_t destinationID)
 {
-    auto key = std::make_pair(static_cast<uint8_t>(receiverName), destinationID);
-    Locker locker { m_receiversLock };
-    auto result = m_receivers.add(key, receiver);
-    ASSERT_UNUSED(result, result.isNewEntry);
+    bool isNewEntry = tryStartReceivingMessages(receiver, receiverName, destinationID);
+    ASSERT_UNUSED(isNewEntry, isNewEntry);
 }
 
 void StreamServerConnection::stopReceivingMessages(ReceiverName receiverName, uint64_t destinationID)
 {
+    bool didRemove = tryStopReceivingMessages(receiverName, destinationID);
+    ASSERT_UNUSED(didRemove, didRemove);
+}
+
+bool StreamServerConnection::tryStartReceivingMessages(StreamMessageReceiver& receiver, ReceiverName receiverName, uint64_t destinationID)
+{
     auto key = std::make_pair(static_cast<uint8_t>(receiverName), destinationID);
     Locker locker { m_receiversLock };
-    bool didRemove = m_receivers.remove(key);
-    ASSERT_UNUSED(didRemove, didRemove);
+    return m_receivers.add(key, receiver).isNewEntry;
+}
+
+bool StreamServerConnection::tryStopReceivingMessages(ReceiverName receiverName, uint64_t destinationID)
+{
+    auto key = std::make_pair(static_cast<uint8_t>(receiverName), destinationID);
+    Locker locker { m_receiversLock };
+    return m_receivers.remove(key);
 }
 
 void StreamServerConnection::enqueueMessage(Connection&, UniqueRef<Decoder>&& message)
@@ -138,14 +158,22 @@ void StreamServerConnection::didReceiveInvalidMessage(Connection&, MessageName, 
 
 StreamServerConnection::DispatchResult StreamServerConnection::dispatchStreamMessages(size_t messageLimit)
 {
+    // A function on the work queue may have invalidated the connection after the work queue listed it.
+    if (!m_client)
+        return DispatchResult::HasNoMessages;
+
     RefPtr<StreamMessageReceiver> currentReceiver;
+    bool didDispatchMessage = false;
     // FIXME: Implement WTF::isValid(ReceiverName).
     uint8_t currentReceiverName = static_cast<uint8_t>(ReceiverName::Invalid);
 
     for (size_t i = 0; i < messageLimit; ++i) {
         auto span = m_buffer.tryAcquire();
-        if (!span)
+        if (!span) {
+            if (didDispatchMessage)
+                CheckedPtr { m_client }->didRunOutOfMessages();
             return DispatchResult::HasNoMessages;
+        }
         IPC::Decoder decoder { *span, m_currentDestinationID };
         if (!decoder.isValid()) {
             dispatchDidReceiveInvalidMessage(decoder);
@@ -157,8 +185,16 @@ StreamServerConnection::DispatchResult StreamServerConnection::dispatchStreamMes
             continue;
         }
         if (decoder.messageName() == MessageName::ProcessOutOfStreamMessage) {
-            if (!processOutOfStreamMessage(decoder))
+            auto result = processOutOfStreamMessage(decoder);
+            if (result == ProcessResult::Deferred) {
+                // The marker stays in the stream and the message at the front of the out-of-stream messages.
+                if (didDispatchMessage)
+                    CheckedPtr { m_client }->didRunOutOfMessages();
                 return DispatchResult::HasNoMessages;
+            }
+            if (result == ProcessResult::Invalid)
+                return DispatchResult::HasNoMessages;
+            didDispatchMessage = true;
             continue;
         }
         if (currentReceiverName != static_cast<uint8_t>(decoder.messageReceiverName())) {
@@ -167,12 +203,8 @@ StreamServerConnection::DispatchResult StreamServerConnection::dispatchStreamMes
         }
         if (!currentReceiver) {
             auto key = std::make_pair(static_cast<uint8_t>(currentReceiverName), m_currentDestinationID);
-            if (!ReceiversMap::isValidKey(key)) {
-                dispatchDidReceiveInvalidMessage(decoder);
-                return DispatchResult::HasNoMessages;
-            }
             Locker locker { m_receiversLock };
-            currentReceiver = m_receivers.get(key);
+            currentReceiver = borrow(m_receivers)->get(key);
         }
         if (!currentReceiver) {
             // Valid scenario is when receiver has been removed, but there are messages for it in the buffer.
@@ -180,12 +212,27 @@ StreamServerConnection::DispatchResult StreamServerConnection::dispatchStreamMes
             // This means we must timeout every receiver in the stream connection.
             // Currently we assert that the receivers are empty, as we only have up to one receiver in
             // a stream connection until possibility of skipping is implemented properly.
+            sendAsyncReplyCancelIfNeeded(decoder);
             Locker locker { m_receiversLock };
             ASSERT(m_receivers.isEmpty());
             return DispatchResult::HasNoMessages;
         }
-        if (!processStreamMessage(decoder, *currentReceiver))
+        auto result = processStreamMessage(decoder, *currentReceiver);
+        if (result == ProcessResult::Deferred) {
+            // The message stays in the stream and holds back the messages after it. The work queue goes on with
+            // the other connections, and dispatches this one again when woken up.
+            if (didDispatchMessage)
+                CheckedPtr { m_client }->didRunOutOfMessages();
             return DispatchResult::HasNoMessages;
+        }
+        if (result == ProcessResult::Invalid)
+            return DispatchResult::HasNoMessages;
+        didDispatchMessage = true;
+    }
+    if (!m_buffer.tryAcquire()) {
+        if (didDispatchMessage)
+            CheckedPtr { m_client }->didRunOutOfMessages();
+        return DispatchResult::HasNoMessages;
     }
     return DispatchResult::HasMoreMessages;
 }
@@ -203,66 +250,104 @@ bool StreamServerConnection::processSetStreamDestinationID(Decoder& decoder, Ref
     }
     auto result = m_buffer.release(decoder.currentBufferOffset());
     if (result == WakeUpClient::Yes)
-        m_clientWaitSemaphore.signal();
+        m_clientWaitSignal.signal();
     return true;
 }
 
-bool StreamServerConnection::processStreamMessage(Decoder& decoder, StreamMessageReceiver& receiver)
+auto StreamServerConnection::processStreamMessage(Decoder& decoder, StreamMessageReceiver& receiver) -> ProcessResult
 {
     ASSERT(!m_isProcessingStreamMessage);
     m_isProcessingStreamMessage = true;
-    bool didSucceed = dispatchStreamMessage(decoder, receiver);
+    m_canReplyInStream = decoder.isSyncMessage();
+    auto processResult = dispatchDeferrableStreamMessage(decoder, receiver);
+    m_canReplyInStream = false;
     m_isProcessingStreamMessage = false;
-    if (!didSucceed)
-        return false;
+    if (processResult != ProcessResult::Processed) {
+        // A deferred message is not released: it is dispatched again from the same place in the stream.
+        return processResult;
+    }
     WakeUpClient result = WakeUpClient::No;
     if (decoder.isSyncMessage()) {
         result = m_buffer.releaseAll();
         if (m_syncReplyToDispatch)
             protect(connection())->sendSyncReply(makeUniqueRefFromNonNullUniquePtr(WTF::move(m_syncReplyToDispatch)));
-    } else
+    } else {
+        sendAsyncReplyCancelIfNeeded(decoder);
         result = m_buffer.release(decoder.currentBufferOffset());
+    }
     if (result == WakeUpClient::Yes)
-        m_clientWaitSemaphore.signal();
-    return true;
+        m_clientWaitSignal.signal();
+    return ProcessResult::Processed;
 }
 
-bool StreamServerConnection::processOutOfStreamMessage(Decoder& decoder)
+void StreamServerConnection::sendAsyncReplyCancelIfNeeded(const Decoder& decoder)
+{
+    if (!decoder.isAsyncWithReplyMessage() || decoder.wasHandled())
+        return;
+    protect(connection())->sendAsyncReplyCancel(decoder.asyncReplyID());
+}
+
+auto StreamServerConnection::dispatchDeferrableStreamMessage(Decoder& decoder, StreamMessageReceiver& receiver) -> ProcessResult
+{
+    // The handler of a message with a reply takes the reply completion handler, so it cannot defer the message.
+    // A deferred message is decoded again, which the attachments that its arguments take prevent.
+    m_canCurrentlyDispatchedMessageWait = !decoder.isSyncMessage() && !decoder.isAsyncWithReplyMessage() && !decoder.hasAttachments();
+    bool didSucceed = dispatchStreamMessage(decoder, receiver);
+    m_canCurrentlyDispatchedMessageWait = false;
+    bool isDeferred = std::exchange(m_isCurrentlyDispatchedMessageDeferred, false);
+    if (!didSucceed)
+        return ProcessResult::Invalid;
+    if (isDeferred)
+        return ProcessResult::Deferred;
+    return ProcessResult::Processed;
+}
+
+auto StreamServerConnection::processOutOfStreamMessage(Decoder& decoder) -> ProcessResult
 {
     std::unique_ptr<Decoder> message;
     {
         Locker locker { m_outOfStreamMessagesLock };
         if (m_outOfStreamMessages.isEmpty())
-            return false;
+            return ProcessResult::Invalid;
         message = m_outOfStreamMessages.takeFirst().moveToUniquePtr();
     }
 
     auto key = std::make_pair(static_cast<uint8_t>(message->messageReceiverName()), static_cast<uint64_t>(message->destinationID()));
 
-    if (!message->isValid() || !m_receivers.isValidKey(key)) {
+    if (!message->isValid()) {
         // The ignoreInvalidMessageForTesting() path for sync messages that dispatchStreamMessage() has
         //  is not supported here because it is likely we don't have a id to reply to. No clients for this.
+        sendAsyncReplyCancelIfNeeded(*message);
         dispatchDidReceiveInvalidMessage(*message);
-        return false;
+        return ProcessResult::Invalid;
     }
 
     RefPtr<StreamMessageReceiver> receiver;
     {
         Locker locker { m_receiversLock };
-        receiver = m_receivers.get(key);
+        receiver = borrow(m_receivers)->get(key);
     }
     if (receiver) {
-        if (!dispatchStreamMessage(*message, *receiver))
-            return false;
+        auto processResult = dispatchDeferrableStreamMessage(*message, *receiver);
+        if (processResult == ProcessResult::Invalid)
+            return ProcessResult::Invalid;
+        if (processResult == ProcessResult::Deferred) {
+            // Neither the marker nor the message is released: the message is dispatched again when the marker is.
+            message->rewindToArguments();
+            Locker locker { m_outOfStreamMessagesLock };
+            m_outOfStreamMessages.prepend(makeUniqueRefFromNonNullUniquePtr(WTF::move(message)));
+            return ProcessResult::Deferred;
+        }
     }
 
-    // If receiver does not exist if it has been removed but messages are still pending to be
-    // processed. It's ok to skip such messages.
-    // FIXME: Note, corresponding skip is not possible at the moment for stream messages.
+    // If the receiver does not exist it has been removed but messages are still pending to be
+    // processed; it's ok to skip such messages. Either way, if the async reply was not handled,
+    // tell the sender to cancel its pending reply handler so it is not orphaned.
+    sendAsyncReplyCancelIfNeeded(*message);
     auto result = m_buffer.release(decoder.currentBufferOffset());
     if (result == WakeUpClient::Yes)
-        m_clientWaitSemaphore.signal();
-    return true;
+        m_clientWaitSignal.signal();
+    return ProcessResult::Processed;
 }
 
 bool StreamServerConnection::dispatchStreamMessage(Decoder& message, StreamMessageReceiver& receiver)
@@ -299,7 +384,7 @@ bool StreamServerConnection::dispatchStreamMessage(Decoder& message, StreamMessa
 
 void StreamServerConnection::dispatchDidReceiveInvalidMessage(Decoder& message)
 {
-    CheckedPtr { m_client }->didReceiveInvalidMessage(*this, message.messageName(), message.indicesOfObjectsFailingDecoding());
+    CheckedPtr { m_client }->didReceiveInvalidMessage(*this, message.messageName(), borrow(message)->indicesOfObjectsFailingDecoding());
     invalidate();
 }
 
@@ -308,6 +393,68 @@ void StreamServerConnection::markCurrentlyDispatchedMessageAsInvalid(ASCIILitera
     UNUSED_PARAM(error);
     ASSERT(m_isDispatchingMessage);
     m_didReceiveInvalidMessage = true;
+}
+
+void StreamServerConnection::markCurrentlyDispatchedMessageAsInvalid(const String&)
+{
+    markCurrentlyDispatchedMessageAsInvalid(ASCIILiteral { });
+}
+
+void StreamServerConnection::markCurrentlyDispatchedMessageAsDeferred()
+{
+    ASSERT(m_isDispatchingMessage);
+    ASSERT(m_canCurrentlyDispatchedMessageWait);
+    m_isCurrentlyDispatchedMessageDeferred = m_canCurrentlyDispatchedMessageWait;
+}
+
+std::optional<std::span<uint8_t>> StreamServerConnection::beginSyncReplyInStream()
+{
+    if (!m_canReplyInStream)
+        return std::nullopt;
+    auto span = m_buffer.acquireAll();
+    StreamConnectionEncoder header { MessageName::SyncMessageReply, span };
+    return span.subspan(sizeof(MessageName));
+}
+
+void StreamServerConnection::abandonSyncReplyInStream()
+{
+    ASSERT(m_canReplyInStream);
+    if (!m_canReplyInStream)
+        return;
+    StreamConnectionEncoder outOfStreamEncoder { MessageName::ProcessOutOfStreamMessage, m_buffer.acquireAll() };
+    // The marker is the last thing written to the stream for this message.
+    m_canReplyInStream = false;
+}
+
+void StreamServerConnection::sendSyncReplyOutOfStream(UniqueRef<Encoder>&& encoder)
+{
+    if (m_isProcessingStreamMessage) {
+        // Send sync reply only after releasing the buffer. Otherwise client might receive the message before server
+        // releases the buffer. Client would then send a new message, and release would happen only after.
+        m_syncReplyToDispatch = encoder.moveToUniquePtr();
+        return;
+    }
+    // Asynchronously replying from the current thread is supported. Note: This is not thread safe,
+    // as any other thread might execute before the buffer release.
+    m_connection->sendSyncReply(WTF::move(encoder));
+}
+
+bool StreamServerConnection::didReceiveInvalidMessageAfterDispatch(MessageName messageName)
+{
+    ASSERT(!m_isDispatchingMessage);
+    if (RefPtr workQueue = m_workQueue)
+        assertIsCurrent(*workQueue);
+#if ENABLE(IPC_TESTING_API)
+    if (ignoreInvalidMessageForTesting())
+        return true;
+#endif
+    // An earlier invalid message, or the owner, already invalidated the connection.
+    CheckedPtr client = m_client;
+    if (!client)
+        return false;
+    client->didReceiveInvalidMessage(*this, messageName, { });
+    invalidate();
+    return true;
 }
 
 }

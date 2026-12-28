@@ -50,22 +50,39 @@ struct FetchOptions {
 
     FetchOptions() = default;
     FetchOptions(Destination, Mode, Credentials, Cache, Redirect, ReferrerPolicy, bool, String&&, Markable<WTF::UUID>, Markable<WTF::UUID>);
-    FetchOptions isolatedCopy() const & { return { destination, mode, credentials, cache, redirect, referrerPolicy, keepAlive, integrity.isolatedCopy(), clientIdentifier, resultingClientIdentifier }; }
-    FetchOptions isolatedCopy() && { return { destination, mode, credentials, cache, redirect, referrerPolicy, keepAlive, WTF::move(integrity).isolatedCopy(), clientIdentifier, resultingClientIdentifier }; }
 
     template<class Encoder> void encodePersistent(Encoder&) const;
     template<class Decoder> [[nodiscard]] static bool decodePersistent(Decoder&, FetchOptions&);
 
+    // https://fetch.spec.whatwg.org/#concept-request-destination
     Destination destination { Destination::EmptyString };
+
+    // https://fetch.spec.whatwg.org/#concept-request-mode
     Mode mode { Mode::NoCors };
+
+    // https://fetch.spec.whatwg.org/#concept-request-credentials-mode
     Credentials credentials { Credentials::Omit };
+
+    // https://fetch.spec.whatwg.org/#concept-request-cache-mode
     Cache cache { Cache::Default };
+
+    // https://fetch.spec.whatwg.org/#concept-request-redirect-mode
     Redirect redirect { Redirect::Follow };
+
+    // https://fetch.spec.whatwg.org/#concept-request-referrer-policy
     ReferrerPolicy referrerPolicy { ReferrerPolicy::EmptyString };
+
+    // https://fetch.spec.whatwg.org/#request-keepalive-flag
     bool keepAlive { false };
+
+    // https://fetch.spec.whatwg.org/#concept-request-integrity-metadata
     String integrity;
-    Markable<WTF::UUID> clientIdentifier; // Identifier of https://fetch.spec.whatwg.org/#concept-request-client
-    Markable<WTF::UUID> resultingClientIdentifier; // Identifier of https://fetch.spec.whatwg.org/#concept-request-reserved-client
+
+    // Identifier of https://fetch.spec.whatwg.org/#concept-request-client
+    Markable<WTF::UUID> clientIdentifier;
+
+    // Identifier of https://fetch.spec.whatwg.org/#concept-request-reserved-client
+    Markable<WTF::UUID> resultingClientIdentifier;
 };
 
 inline FetchOptions::FetchOptions(Destination destination, Mode mode, Credentials credentials, Cache cache, Redirect redirect, ReferrerPolicy referrerPolicy, bool keepAlive, String&& integrity, Markable<WTF::UUID> clientIdentifier, Markable<WTF::UUID> resultingClientIdentifier)
@@ -81,6 +98,9 @@ inline FetchOptions::FetchOptions(Destination destination, Mode mode, Credential
     , resultingClientIdentifier(resultingClientIdentifier)
 {
 }
+
+// https://fetch.spec.whatwg.org/#http-redirect-fetch step 7: "If request's redirect count is 20, then return a network error."
+constexpr unsigned maxRedirectCount = 20;
 
 inline bool isPotentialNavigationOrSubresourceRequest(FetchOptions::Destination destination)
 {
@@ -139,6 +159,7 @@ template<> struct EnumTraitsForPersistence<WebCore::FetchOptions::Destination> {
         WebCore::FetchOptions::Destination::Font,
         WebCore::FetchOptions::Destination::Image,
         WebCore::FetchOptions::Destination::Iframe,
+        WebCore::FetchOptions::Destination::Json,
         WebCore::FetchOptions::Destination::Manifest,
         WebCore::FetchOptions::Destination::Model,
         WebCore::FetchOptions::Destination::Object,
@@ -152,7 +173,9 @@ template<> struct EnumTraitsForPersistence<WebCore::FetchOptions::Destination> {
         WebCore::FetchOptions::Destination::Track,
         WebCore::FetchOptions::Destination::Video,
         WebCore::FetchOptions::Destination::Worker,
-        WebCore::FetchOptions::Destination::Xslt
+        WebCore::FetchOptions::Destination::Xslt,
+        WebCore::FetchOptions::Destination::Text,
+        WebCore::FetchOptions::Destination::CompressionDictionary
     >;
 };
 
@@ -271,3 +294,5 @@ inline bool FetchOptions::decodePersistent(Decoder& decoder, FetchOptions& optio
 }
 
 } // namespace WebCore
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::FetchOptions> = true;

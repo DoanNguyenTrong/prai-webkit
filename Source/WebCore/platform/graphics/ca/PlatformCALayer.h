@@ -29,6 +29,8 @@
 #include <WebCore/FloatPoint3D.h>
 #include <WebCore/FloatRoundedRect.h>
 #include <WebCore/LayerHostingContextIdentifier.h>
+#include <WebCore/NodeIdentifier.h>
+#include <WebCore/PlatformCALayerClient.h>
 #include <WebCore/PlatformLayer.h>
 #include <WebCore/PlatformLayerIdentifier.h>
 #include <WebCore/ScrollingNodeID.h>
@@ -49,10 +51,8 @@ class EventRegion;
 class FilterOperations;
 class GraphicsContext;
 class GraphicsLayer;
-class LayerPool;
 class PlatformCALayer;
 class PlatformCAAnimation;
-class PlatformCALayerClient;
 class TiledBacking;
 
 struct AppleVisualEffectData;
@@ -60,6 +60,10 @@ struct PlatformCALayerDelegatedContents;
 struct PlatformCALayerDelegatedContentsFinishedEvent;
 struct PlatformCALayerInProcessDelegatedContents;
 struct PlatformCALayerInProcessDelegatedContentsFinishedEvent;
+#if ENABLE(SPATIAL_PORTAL) && ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+struct PortalInteractionLayer;
+using PortalInteractionLayersHost = Variant<PlatformLayerIdentifier, NodeIdentifier>;
+#endif
 
 typedef Vector<RefPtr<PlatformCALayer>> PlatformCALayerList;
 using AcceleratedEffects = Vector<Ref<AcceleratedEffect>>;
@@ -104,6 +108,7 @@ enum class PlatformCALayerLayerType : uint8_t {
 #endif
         LayerTypeShapeLayer,
         LayerTypeScrollContainerLayer,
+        LayerTypePortalLayer,
 #if ENABLE(MODEL_ELEMENT)
         LayerTypeModelLayer,
 #endif
@@ -166,9 +171,9 @@ public:
 
     LayerType layerType() const { return m_layerType; }
     
-    bool NODELETE canHaveBackingStore() const;
+    NODELETE bool canHaveBackingStore() const;
 
-    virtual PlatformCALayer* superlayer() const = 0;
+    virtual RefPtr<PlatformCALayer> superlayer() const = 0;
     virtual void removeFromSuperlayer() = 0;
     virtual void setSublayers(const PlatformCALayerList&) = 0;
     virtual PlatformCALayerList sublayersForLogging() const = 0;
@@ -191,10 +196,13 @@ public:
 #if ENABLE(THREADED_ANIMATIONS)
     virtual void clearAcceleratedEffectsAndBaseValues();
     virtual void setAcceleratedEffectsAndBaseValues(const AcceleratedEffects&, const AcceleratedEffectValues&);
+    // The area, in this layer's coordinate space without its own transform, that the content affected by
+    // the accelerated effects set on this layer, descendants included, may cover over the course of the effects.
+    virtual void setAnimationExtent(std::optional<FloatRect>);
 #endif
 
     virtual void setMaskLayer(RefPtr<PlatformCALayer>&&);
-    PlatformCALayer* NODELETE maskLayer() const;
+    NODELETE PlatformCALayer* maskLayer() const;
 
     virtual bool isOpaque() const = 0;
     virtual void setOpaque(bool) = 0;
@@ -294,6 +302,9 @@ public:
     virtual Path shadowPath() const = 0;
     virtual void setShadowPath(const Path&) = 0;
 
+    virtual void setHidesFromScreenCapture(bool) = 0;
+    virtual void setPortalSourceLayer(PlatformCALayer*) = 0;
+
     virtual void setAntialiasesEdges(bool) = 0;
 
     virtual MediaPlayerVideoGravity videoGravity() const = 0;
@@ -341,6 +352,10 @@ public:
 #endif
 #endif
 
+#if ENABLE(SPATIAL_PORTAL) && ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+    virtual void setPortalInteractionLayers(const Vector<PortalInteractionLayer>&, PortalInteractionLayersHost);
+#endif
+
 #if HAVE(CORE_MATERIAL)
     virtual AppleVisualEffectData appleVisualEffectData() const = 0;
     virtual void setAppleVisualEffectData(AppleVisualEffectData) = 0;
@@ -362,7 +377,7 @@ public:
 #endif
 
     virtual Ref<PlatformCALayer> createCompatibleLayer(LayerType, PlatformCALayerClient*) const = 0;
-    Ref<PlatformCALayer> createCompatibleLayerOrTakeFromPool(LayerType, PlatformCALayerClient*, IntSize);
+    Ref<PlatformCALayer> createCompatibleLayerWithSize(LayerType, PlatformCALayerClient*, IntSize) const;
 
     virtual void enumerateRectsBeingDrawn(GraphicsContext&, void (^block)(FloatRect)) = 0;
 
@@ -380,23 +395,18 @@ public:
     static ContentsFormat contentsFormatForLayer(PlatformCALayerClient* = nullptr);
 
     virtual void markFrontBufferVolatileForTesting() { }
-    void moveToLayerPool();
 
     virtual void dumpAdditionalProperties(TextStream&, OptionSet<PlatformLayerTreeAsTextFlags>);
 
     virtual void purgeFrontBufferForTesting() { }
     virtual void purgeBackBufferForTesting() { }
 
-    bool needsPlatformContext() const;
-
 protected:
     PlatformCALayer(LayerType, PlatformCALayerClient* owner);
 
-    virtual LayerPool* layerPool();
-
     const LayerType m_layerType;
     const PlatformLayerIdentifier m_layerID;
-    RetainPtr<PlatformLayer> m_layer;
+    const RetainPtr<PlatformLayer> m_layer;
     RefPtr<PlatformCALayer> m_maskLayer;
     PlatformCALayerClient* m_owner;
 };

@@ -41,7 +41,8 @@ WebCoreOpaqueRoot StaticCSSRuleList::opaqueRootForGCThread() const
     // and the wrappers it holds are parentless clones, so this only reads.
     if (m_rules.isEmpty())
         return WebCoreOpaqueRoot { nullptr };
-    return m_rules[0]->opaqueRootForGCThread();
+    // This gets called on the GC thread so we cannot protect() to rule.
+    SUPPRESS_UNCOUNTED_ARG return m_rules[0]->opaqueRootForGCThread();
 }
 
 } // namespace WebCore

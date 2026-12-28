@@ -26,7 +26,7 @@
 #include "config.h"
 #include "CredentialStorage.h"
 
-#include "NetworkStorageSession.h"
+#include <wtf/Borrow.h>
 #include <wtf/URL.h>
 #include <wtf/text/MakeString.h>
 
@@ -47,7 +47,7 @@ static String protectionSpaceMapKeyFromURL(const URL& url)
 
     // Remove the last path component that is not a directory to determine the subtree for which credentials will apply.
     // We keep a leading slash, but remove a trailing one.
-    String directoryURL = url.string().left(url.pathEnd());
+    String directoryURL = left(url.string(), url.pathEnd());
     unsigned directoryURLPathStart = url.pathStart();
     ASSERT(directoryURL[directoryURLPathStart] == '/');
     if (directoryURL.length() > directoryURLPathStart + 1) {
@@ -89,24 +89,20 @@ void CredentialStorage::remove(const String& partitionName, const ProtectionSpac
 
 void CredentialStorage::removeCredentialsWithOrigin(const SecurityOriginData& origin)
 {
-    Vector<std::pair<String, ProtectionSpace>> keysToRemove;
-    for (auto& keyValuePair : m_protectionSpaceToCredentialMap) {
+    m_protectionSpaceToCredentialMap.removeIf([&](auto& keyValuePair) {
         auto& protectionSpace = keyValuePair.key.second;
-        if (protectionSpace.host() == origin.host()
-            && ((origin.port() && protectionSpace.port() == *origin.port())
-                || (!origin.port() && protectionSpace.port() == 80))
+        auto expectedPort = origin.port() ? origin.port() : WTF::defaultPortForProtocol(origin.protocol());
+        return protectionSpace.host() == origin.host()
+            && expectedPort && protectionSpace.port() == *expectedPort
             && ((protectionSpace.serverType() == ProtectionSpace::ServerType::HTTP && origin.protocol() == "http"_s)
-                || (protectionSpace.serverType() == ProtectionSpace::ServerType::HTTPS && origin.protocol() == "https"_s)))
-            keysToRemove.append(keyValuePair.key);
-    }
-    for (auto& key : keysToRemove)
-        remove(key.first, key.second);
+                || (protectionSpace.serverType() == ProtectionSpace::ServerType::HTTPS && origin.protocol() == "https"_s));
+    });
 }
 
 HashSet<SecurityOriginData> CredentialStorage::originsWithCredentials() const
 {
     HashSet<SecurityOriginData> origins;
-    for (auto& keyValuePair : m_protectionSpaceToCredentialMap) {
+    for (auto& keyValuePair : borrow(m_protectionSpaceToCredentialMap)) {
         auto& protectionSpace = keyValuePair.key.second;
         if (protectionSpace.isProxy())
             continue;
@@ -135,24 +131,23 @@ HashSet<SecurityOriginData> CredentialStorage::originsWithCredentials() const
     return origins;
 }
 
-HashMap<String, ProtectionSpace>::iterator CredentialStorage::findDefaultProtectionSpaceForURL(const URL& url)
+std::optional<ProtectionSpace> CredentialStorage::findDefaultProtectionSpaceForURL(const URL& url)
 {
     ASSERT(url.protocolIsInHTTPFamily());
     ASSERT(url.isValid());
 
     // Don't spend time iterating the path for origins that don't have any credentials.
     if (!m_originsWithCredentials.contains(originStringFromURL(url)))
-        return m_pathToDefaultProtectionSpaceMap.end();
+        return std::nullopt;
 
     String directoryURL = protectionSpaceMapKeyFromURL(url);
     unsigned directoryURLPathStart = url.pathStart();
     while (true) {
-        PathToDefaultProtectionSpaceMap::iterator iter = m_pathToDefaultProtectionSpaceMap.find(directoryURL);
-        if (iter != m_pathToDefaultProtectionSpaceMap.end())
-            return iter;
+        if (auto protectionSpace = m_pathToDefaultProtectionSpaceMap.getOptional(directoryURL))
+            return protectionSpace;
 
         if (directoryURL.length() == directoryURLPathStart + 1)  // path is "/" already, cannot shorten it any more
-            return m_pathToDefaultProtectionSpaceMap.end();
+            return std::nullopt;
 
         size_t index = directoryURL.reverseFind('/', directoryURL.length() - 2);
         ASSERT(index != notFound);
@@ -165,20 +160,20 @@ bool CredentialStorage::set(const String& partitionName, const Credential& crede
 {
     ASSERT(url.protocolIsInHTTPFamily());
     ASSERT(url.isValid());
-    PathToDefaultProtectionSpaceMap::iterator iter = findDefaultProtectionSpaceForURL(url);
-    if (iter == m_pathToDefaultProtectionSpaceMap.end())
+    auto protectionSpace = findDefaultProtectionSpaceForURL(url);
+    if (!protectionSpace)
         return false;
     ASSERT(m_originsWithCredentials.contains(originStringFromURL(url)));
-    m_protectionSpaceToCredentialMap.set(std::make_pair(partitionName, iter->value), credential);
+    m_protectionSpaceToCredentialMap.set(std::make_pair(partitionName, WTF::move(*protectionSpace)), credential);
     return true;
 }
 
 Credential CredentialStorage::get(const String& partitionName, const URL& url)
 {
-    PathToDefaultProtectionSpaceMap::iterator iter = findDefaultProtectionSpaceForURL(url);
-    if (iter == m_pathToDefaultProtectionSpaceMap.end())
+    auto protectionSpace = findDefaultProtectionSpaceForURL(url);
+    if (!protectionSpace)
         return Credential();
-    return m_protectionSpaceToCredentialMap.get(std::make_pair(partitionName, iter->value));
+    return m_protectionSpaceToCredentialMap.get(std::make_pair(partitionName, WTF::move(*protectionSpace)));
 }
 
 void CredentialStorage::clearCredentials()

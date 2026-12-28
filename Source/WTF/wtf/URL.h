@@ -63,13 +63,17 @@ public:
     // Resolves the relative URL with the given base URL. If provided, the
     // URLTextEncoding is used to encode non-ASCII characters. The base URL can be
     // null or empty, in which case the relative URL will be interpreted as absolute.
-    WTF_EXPORT_PRIVATE URL(const URL& base, const String& relative, const URLTextEncoding* = nullptr);
+    WTF_EXPORT_PRIVATE URL(const URL& base, StringImpl* relative, const URLTextEncoding* = nullptr);
+    URL(const URL& base, ASCIILiteral relative, const URLTextEncoding* encoding = nullptr)
+        : URL(base, StringImpl::create(relative).ptr(), encoding)
+    {
+    }
 
     // Parses the input string as an absolute URL. If you need to parse a relative URL, call the constructor above
     // taking a base URL and a relative URL string.
-    WTF_EXPORT_PRIVATE explicit URL(String&& absoluteURL, const URLTextEncoding* = nullptr);
-    explicit URL(const String& absoluteURL, const URLTextEncoding* encoding = nullptr)
-        : URL(String { absoluteURL }, encoding)
+    WTF_EXPORT_PRIVATE explicit URL(RefPtr<StringImpl>&& absoluteURL, const URLTextEncoding* = nullptr);
+    explicit URL(StringImpl* absoluteURL, const URLTextEncoding* encoding = nullptr)
+        : URL(RefPtr<StringImpl> { absoluteURL }, encoding)
     {
     }
 
@@ -118,20 +122,14 @@ public:
     WTF_EXPORT_PRIVATE static URL fileURLWithFileSystemPath(StringView);
 
     struct StripResult {
-        String string;
+        RefPtr<StringImpl> string;
         bool stripped { false };
     };
     WTF_EXPORT_PRIVATE StripResult strippedForUseAsReferrer() const;
     WTF_EXPORT_PRIVATE StripResult strippedForUseAsReferrerWithExplicitPort() const;
 
     // Similar to strippedForUseAsReferrer except we also remove the query component.
-    WTF_EXPORT_PRIVATE String strippedForUseAsReport() const;
-
-    // Makes a deep copy. Helpful only if you need to use a URL on another
-    // thread. Since the underlying StringImpl objects are immutable, there's
-    // no other reason to ever prefer isolatedCopy() over plain old assignment.
-    WTF_EXPORT_PRIVATE URL isolatedCopy() const &;
-    WTF_EXPORT_PRIVATE URL isolatedCopy() &&;
+    WTF_EXPORT_PRIVATE RefPtr<StringImpl> strippedForUseAsReport() const;
 
     bool isNull() const;
     bool isEmpty() const;
@@ -141,33 +139,33 @@ public:
     // when placing a URL in an if statement.
     operator bool() const = delete;
 
-    const String& string() const LIFETIME_BOUND { return m_string; }
-    WTF_EXPORT_PRIVATE String stringCenterEllipsizedToLength(unsigned length = 1024) const;
+    StringImpl* string() const & LIFETIME_BOUND { return m_string.get(); }
+    RefPtr<StringImpl> string() && { m_isValid = false; return WTF::move(m_string); }
+    // FIXME: (rdar://193738426) Remove once Swift can call string(), which returns a reference, without unsafe.
+    RefPtr<StringImpl> stringCopy() const { return m_string; }
+    WTF_EXPORT_PRIVATE RefPtr<StringImpl> stringCenterEllipsizedToLength(unsigned length = 1024) const;
 
-    // Unlike user() and password(), encodedUser() and encodedPassword() don't decode escape sequences.
-    // This is necessary for accurate round-tripping, because encoding doesn't encode '%' characters.
-
-    WTF_EXPORT_PRIVATE StringView NODELETE protocol() const LIFETIME_BOUND;
-    WTF_EXPORT_PRIVATE StringView NODELETE encodedUser() const LIFETIME_BOUND;
-    WTF_EXPORT_PRIVATE StringView NODELETE encodedPassword() const LIFETIME_BOUND;
-    WTF_EXPORT_PRIVATE StringView NODELETE host() const LIFETIME_BOUND;
+    NODELETE WTF_EXPORT_PRIVATE StringView protocol() const LIFETIME_BOUND;
+    NODELETE WTF_EXPORT_PRIVATE StringView username() const LIFETIME_BOUND;
+    NODELETE WTF_EXPORT_PRIVATE StringView password() const LIFETIME_BOUND;
+    NODELETE WTF_EXPORT_PRIVATE StringView host() const LIFETIME_BOUND;
     WTF_EXPORT_PRIVATE std::optional<uint16_t> port() const;
-    WTF_EXPORT_PRIVATE StringView NODELETE path() const LIFETIME_BOUND;
-    WTF_EXPORT_PRIVATE StringView NODELETE lastPathComponent() const LIFETIME_BOUND;
-    WTF_EXPORT_PRIVATE StringView NODELETE query() const LIFETIME_BOUND;
-    WTF_EXPORT_PRIVATE StringView NODELETE fragmentIdentifier() const LIFETIME_BOUND;
+    NODELETE WTF_EXPORT_PRIVATE StringView path() const LIFETIME_BOUND;
+    NODELETE WTF_EXPORT_PRIVATE StringView lastPathComponent() const LIFETIME_BOUND;
+    NODELETE WTF_EXPORT_PRIVATE StringView query() const LIFETIME_BOUND;
+    NODELETE WTF_EXPORT_PRIVATE StringView fragmentIdentifier() const LIFETIME_BOUND;
 
-    WTF_EXPORT_PRIVATE StringView NODELETE queryWithLeadingQuestionMark() const LIFETIME_BOUND;
-    WTF_EXPORT_PRIVATE StringView NODELETE fragmentIdentifierWithLeadingNumberSign() const LIFETIME_BOUND;
-    WTF_EXPORT_PRIVATE StringView NODELETE viewWithoutQueryOrFragmentIdentifier() const LIFETIME_BOUND;
-    WTF_EXPORT_PRIVATE StringView NODELETE viewWithoutFragmentIdentifier() const LIFETIME_BOUND;
-    WTF_EXPORT_PRIVATE String stringWithoutFragmentIdentifier() const;
+    NODELETE WTF_EXPORT_PRIVATE StringView queryWithLeadingQuestionMark() const LIFETIME_BOUND;
+    NODELETE WTF_EXPORT_PRIVATE StringView fragmentIdentifierWithLeadingNumberSign() const LIFETIME_BOUND;
+    NODELETE WTF_EXPORT_PRIVATE StringView viewWithoutQueryOrFragmentIdentifier() const LIFETIME_BOUND;
+    NODELETE WTF_EXPORT_PRIVATE StringView viewWithoutFragmentIdentifier() const LIFETIME_BOUND;
+    WTF_EXPORT_PRIVATE RefPtr<StringImpl> stringWithoutFragmentIdentifier() const;
 
-    WTF_EXPORT_PRIVATE String protocolHostAndPort() const;
-    WTF_EXPORT_PRIVATE String hostAndPort() const;
-    WTF_EXPORT_PRIVATE String user() const;
-    WTF_EXPORT_PRIVATE String password() const;
-    WTF_EXPORT_PRIVATE String fileSystemPath() const;
+    WTF_EXPORT_PRIVATE RefPtr<StringImpl> protocolHostAndPort() const;
+    WTF_EXPORT_PRIVATE RefPtr<StringImpl> hostAndPort() const;
+    WTF_EXPORT_PRIVATE RefPtr<StringImpl> decodedUsername() const;
+    WTF_EXPORT_PRIVATE RefPtr<StringImpl> decodedPassword() const;
+    WTF_EXPORT_PRIVATE RefPtr<StringImpl> fileSystemPath() const;
 
     WTF_EXPORT_PRIVATE URL truncatedForUseAsBase() const;
 
@@ -179,7 +177,7 @@ public:
 
     // Returns true if the current URL's protocol is the same as the null-
     // terminated ASCII argument. The argument must be lower-case.
-    WTF_EXPORT_PRIVATE bool NODELETE protocolIs(StringView) const;
+    NODELETE WTF_EXPORT_PRIVATE bool protocolIs(StringView) const;
     bool protocolIsAbout() const { return protocolIs("about"_s); }
     bool protocolIsBlob() const { return protocolIs("blob"_s); }
     bool protocolIsData() const { return protocolIs("data"_s); }
@@ -187,13 +185,14 @@ public:
     WTF_EXPORT_PRIVATE bool protocolIsJavaScript() const;
     bool protocolIsInFTPFamily() const { return protocolIs("ftp"_s) || protocolIs("ftps"_s); }
     bool protocolIsInHTTPFamily() const { return m_protocolIsInHTTPFamily; }
+    bool protocolIsInHTTPFamilyOrBlob() const { return protocolIsInHTTPFamily() || protocolIsBlob(); }
     WTF_EXPORT_PRIVATE bool protocolIsSecure() const;
     bool hasOpaquePath() const { return m_hasOpaquePath; }
 
     WTF_EXPORT_PRIVATE bool isAboutBlank() const;
     WTF_EXPORT_PRIVATE bool isAboutSrcDoc() const;
 
-    WTF_EXPORT_PRIVATE bool NODELETE isMatchingDomain(StringView) const;
+    NODELETE WTF_EXPORT_PRIVATE bool isMatchingDomain(StringView) const;
 
     WTF_EXPORT_PRIVATE bool setProtocol(StringView);
     WTF_EXPORT_PRIVATE bool setHost(StringView);
@@ -218,20 +217,20 @@ public:
 
     WTF_EXPORT_PRIVATE void setFragmentIdentifier(StringView);
     WTF_EXPORT_PRIVATE void removeFragmentIdentifier();
-    WTF_EXPORT_PRIVATE String consumeFragmentDirective();
+    WTF_EXPORT_PRIVATE RefPtr<StringImpl> consumeFragmentDirective();
     WTF_EXPORT_PRIVATE void removeQueryAndFragmentIdentifier();
 
     WTF_EXPORT_PRIVATE static bool hostIsIPAddress(StringView);
-    WTF_EXPORT_PRIVATE static bool NODELETE isIPv6Address(StringView);
+    NODELETE WTF_EXPORT_PRIVATE static bool isIPv6Address(StringView);
 
-    WTF_EXPORT_PRIVATE unsigned NODELETE pathStart() const;
+    NODELETE WTF_EXPORT_PRIVATE unsigned pathStart() const;
     unsigned pathEnd() const;
     unsigned pathAfterLastSlash() const;
 
 #if USE(CF)
     WTF_EXPORT_PRIVATE URL(CFURLRef);
     WTF_EXPORT_PRIVATE RetainPtr<CFURLRef> createCFURL() const;
-    WTF_EXPORT_PRIVATE static RetainPtr<CFURLRef> createCFURL(const String&);
+    WTF_EXPORT_PRIVATE static RetainPtr<CFURLRef> createCFURL(StringImpl*);
 #endif
 
 #if USE(FOUNDATION)
@@ -245,10 +244,6 @@ public:
     WTF_EXPORT_PRIVATE GRefPtr<GUri> createGUri() const;
 #endif
 
-#ifndef NDEBUG
-    void print() const;
-#endif
-
     WTF_EXPORT_PRIVATE void dump(PrintStream&) const;
 
     WTF_EXPORT_PRIVATE bool hasSpecialScheme() const;
@@ -258,9 +253,9 @@ public:
 private:
     friend class URLParser;
 
-    WTF_EXPORT_PRIVATE void NODELETE invalidate();
-    unsigned NODELETE hostStart() const;
-    unsigned NODELETE credentialsEnd() const;
+    NODELETE WTF_EXPORT_PRIVATE void invalidate();
+    NODELETE unsigned hostStart() const;
+    NODELETE unsigned credentialsEnd() const;
     void remove(unsigned start, unsigned length);
     void parse(String&&);
     void parseAllowingC0AtEnd(String&&);
@@ -271,7 +266,7 @@ private:
     static CFURLRef emptyCFURL();
 #endif
 
-    String m_string;
+    RefPtr<StringImpl> m_string;
 
     unsigned m_isValid : 1;
     unsigned m_protocolIsInHTTPFamily : 1;
@@ -292,23 +287,23 @@ private:
     unsigned m_queryEnd;
 };
 
-static_assert(sizeof(URL) == sizeof(String) + 8 * sizeof(unsigned), "URL should stay small");
+static_assert(sizeof(URL) == sizeof(RefPtr<StringImpl>) + 8 * sizeof(unsigned), "URL should stay small");
 
 bool operator==(const URL&, const URL&);
-bool operator==(const URL&, const String&);
+bool operator==(const URL&, StringImpl*);
 
-WTF_EXPORT_PRIVATE bool NODELETE equalIgnoringFragmentIdentifier(const URL&, const URL&);
+NODELETE WTF_EXPORT_PRIVATE bool equalIgnoringFragmentIdentifier(const URL&, const URL&);
 WTF_EXPORT_PRIVATE bool protocolHostAndPortAreEqual(const URL&, const URL&);
-WTF_EXPORT_PRIVATE Vector<KeyValuePair<String, String>> differingQueryParameters(const URL&, const URL&);
-WTF_EXPORT_PRIVATE Vector<KeyValuePair<String, String>> queryParameters(const URL&);
-WTF_EXPORT_PRIVATE bool NODELETE isEqualIgnoringQueryAndFragments(const URL&, const URL&);
+WTF_EXPORT_PRIVATE Vector<KeyValuePair<RefPtr<StringImpl>, RefPtr<StringImpl>>> differingQueryParameters(const URL&, const URL&);
+WTF_EXPORT_PRIVATE Vector<KeyValuePair<RefPtr<StringImpl>, RefPtr<StringImpl>>> queryParameters(const URL&);
+NODELETE WTF_EXPORT_PRIVATE bool isEqualIgnoringQueryAndFragments(const URL&, const URL&);
 
 // Returns the parameters that were removed (including duplicates), in the order that they appear in the URL.
-WTF_EXPORT_PRIVATE Vector<String> removeQueryParameters(URL&, const HashSet<String>&);
-WTF_EXPORT_PRIVATE Vector<String> removeQueryParameters(URL&, NOESCAPE const Function<bool(const String&, const String&)>&);
+WTF_EXPORT_PRIVATE Vector<RefPtr<StringImpl>> removeQueryParameters(URL&, const HashSet<RefPtr<StringImpl>>&);
+WTF_EXPORT_PRIVATE Vector<RefPtr<StringImpl>> removeQueryParameters(URL&, NOESCAPE const Function<bool(StringImpl* key, StringImpl* value, StringView rawParameter)>&);
 
-WTF_EXPORT_PRIVATE const URL& NODELETE aboutBlankURL();
-WTF_EXPORT_PRIVATE const URL& NODELETE aboutSrcDocURL();
+NODELETE WTF_EXPORT_PRIVATE const URL& aboutBlankURL();
+NODELETE WTF_EXPORT_PRIVATE const URL& aboutSrcDocURL();
 
 WTF_EXPORT_PRIVATE bool isValidJavaScriptURL(StringView url);
 
@@ -316,21 +311,21 @@ WTF_EXPORT_PRIVATE bool isValidJavaScriptURL(StringView url);
 // These are operations that aren't faster on a parsed URL.
 // These are also different from the WTF::URL functions in that they don't require the string to be a valid and parsable URL.
 
-WTF_EXPORT_PRIVATE bool protocolIs(StringView url, ASCIILiteral protocol);
-WTF_EXPORT_PRIVATE bool NODELETE protocolIsInHTTPFamily(StringView url);
+NODELETE WTF_EXPORT_PRIVATE bool protocolIs(StringView url, ASCIILiteral protocol);
+NODELETE WTF_EXPORT_PRIVATE bool protocolIsInHTTPFamily(StringView url);
 
 WTF_EXPORT_PRIVATE std::optional<uint16_t> defaultPortForProtocol(StringView protocol);
 WTF_EXPORT_PRIVATE bool isDefaultPortForProtocol(uint16_t port, StringView protocol);
 WTF_EXPORT_PRIVATE bool portAllowed(const URL&); // Disallow ports that should never be used for Web resources.
 
-WTF_EXPORT_PRIVATE void registerDefaultPortForProtocolForTesting(uint16_t port, const String& protocol);
+WTF_EXPORT_PRIVATE void registerDefaultPortForProtocolForTesting(uint16_t port, StringImpl* protocol);
 WTF_EXPORT_PRIVATE void clearDefaultPortForProtocolMapForTesting();
 
-WTF_EXPORT_PRIVATE String mimeTypeFromDataURL(StringView dataURL);
+WTF_EXPORT_PRIVATE RefPtr<StringImpl> mimeTypeFromDataURL(StringView dataURL);
 
 // FIXME: This needs a new, more specific name. The general thing named here can't be implemented correctly, since different parts of a URL need different escaping.
-WTF_EXPORT_PRIVATE String encodeWithURLEscapeSequences(const String&);
-WTF_EXPORT_PRIVATE String percentEncodeFragmentDirectiveSpecialCharacters(const String&);
+WTF_EXPORT_PRIVATE RefPtr<StringImpl> encodeWithURLEscapeSequences(StringImpl*);
+WTF_EXPORT_PRIVATE RefPtr<StringImpl> percentEncodeFragmentDirectiveSpecialCharacters(StringImpl*);
 
 #ifdef __OBJC__
 
@@ -346,12 +341,18 @@ template<> struct HashTraits<URL>;
 
 inline bool operator==(const URL& a, const URL& b)
 {
-    return a.string() == b.string();
+    return equal(a.string(), b.string());
 }
 
-inline bool operator==(const URL& a, const String& b)
+inline bool operator==(const URL& a, StringImpl* b)
 {
-    return a.string() == b;
+    return equal(a.string(), b);
+}
+
+// The conversion that printf-style logging and formatting macros apply to a URL. See wtf/Assertions.h.
+inline UTF8CString printfStorage(const URL& url)
+{
+    return makeUTF8CString(url.string());
 }
 
 inline URL::URL(HashTableDeletedValueType)
@@ -361,12 +362,12 @@ inline URL::URL(HashTableDeletedValueType)
 
 inline bool URL::isNull() const
 {
-    return m_string.isNull();
+    return !m_string;
 }
 
 inline bool URL::isEmpty() const
 {
-    return m_string.isEmpty();
+    return WTF::isEmpty(m_string);
 }
 
 inline bool URL::isValid() const
@@ -391,7 +392,7 @@ inline bool URL::hasQuery() const
 
 inline bool URL::hasFragmentIdentifier() const
 {
-    return m_isValid && m_string.length() > m_queryEnd;
+    return m_isValid && length(m_string) > m_queryEnd;
 }
 
 inline unsigned URL::pathEnd() const

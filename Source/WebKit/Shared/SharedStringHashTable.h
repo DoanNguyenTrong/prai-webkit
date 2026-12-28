@@ -26,16 +26,17 @@
 #pragma once
 
 #include "SharedStringHashTableReadOnly.h"
+#include "WebKitSharedExportMacros.h"
 
 namespace WebKit {
 
 class SharedStringHashTable : public SharedStringHashTableReadOnly {
 public:
     SharedStringHashTable();
-    ~SharedStringHashTable();
+    WEBKIT_SHARED_EXPORT ~SharedStringHashTable();
 
-    bool NODELETE add(WebCore::SharedStringHash);
-    bool NODELETE remove(WebCore::SharedStringHash);
+    NODELETE bool add(WebCore::SharedStringHash);
+    NODELETE bool remove(WebCore::SharedStringHash);
     void clear();
 };
 

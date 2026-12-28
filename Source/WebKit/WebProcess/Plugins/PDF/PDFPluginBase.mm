@@ -33,6 +33,7 @@
 #import "GestureTypes.h"
 #import "Logging.h"
 #import "MessageSenderInlines.h"
+#import "PDFAccessibilityDisplayModeState.h"
 #import "PDFIncrementalLoader.h"
 #import "PDFKitSPI.h"
 #import "PDFPluginAnnotation.h"
@@ -66,12 +67,14 @@
 #import <WebCore/Frame.h>
 #import <WebCore/FrameDestructionObserverInlines.h>
 #import <WebCore/FrameLoader.h>
+#import <WebCore/FrameView.h>
 #import <WebCore/GraphicsContext.h>
 #import <WebCore/GraphicsLayer.h>
 #import <WebCore/HTMLPlugInElement.h>
 #import <WebCore/LegacyNSPasteboardTypes.h>
 #import <WebCore/LoaderNSURLExtras.h>
 #import <WebCore/LocalFrameInlines.h>
+#import <WebCore/LocalFrameView.h>
 #import <WebCore/LocalizedStrings.h>
 #import <WebCore/MouseEvent.h>
 #import <WebCore/PageIdentifier.h>
@@ -90,7 +93,9 @@
 #import <WebCore/SharedBuffer.h>
 #import <WebCore/StyleColorOptions.h>
 #import <WebCore/VoidCallback.h>
+#import <wtf/Borrow.h>
 #import <wtf/CheckedArithmetic.h>
+#import <wtf/HexNumber.h>
 #import <wtf/StdLibExtras.h>
 #import <wtf/TZoneMallocInlines.h>
 #import <wtf/cf/VectorCF.h>
@@ -99,7 +104,7 @@
 #import <wtf/text/MakeString.h>
 #import <wtf/text/TextStream.h>
 
-#import "PDFKitSoftLink.h"
+#import <pal/cocoa/PDFKitSoftLink.h>
 
 namespace WebKit {
 using namespace WebCore;
@@ -241,7 +246,7 @@ void PDFPluginBase::destroy()
 
 void PDFPluginBase::createPDFDocument()
 {
-    m_pdfDocument = adoptNS([allocPDFDocumentInstance() initWithData:RetainPtr { originalData() }.get()]);
+    m_pdfDocument = adoptNS([PAL::allocPDFDocumentInstance() initWithData:RetainPtr { originalData() }.get()]);
 }
 
 bool PDFPluginBase::isFullFramePlugin() const
@@ -620,7 +625,7 @@ void PDFPluginBase::startByteRangeRequest(NetscapePlugInStreamLoaderClient& stre
     resourceRequest.setHTTPHeaderField(HTTPHeaderName::Range, makeString("bytes="_s, position, '-', position + count - 1));
     resourceRequest.setCachePolicy(ResourceRequestCachePolicy::DoNotUseAnyCache);
 
-    protect(WebProcess::singleton().webLoaderStrategy())->schedulePluginStreamLoad(*coreFrame, streamLoaderClient, WTF::move(resourceRequest), [incrementalLoader = Ref { *m_incrementalLoader }, requestIdentifier] (RefPtr<NetscapePlugInStreamLoader>&& streamLoader) {
+    protect(WebProcess::singleton().webLoaderStrategy())->schedulePluginStreamLoad(*coreFrame, streamLoaderClient, WTF::move(resourceRequest), protect(m_view)->fetchDestination(), [incrementalLoader = Ref { *m_incrementalLoader }, requestIdentifier] (RefPtr<NetscapePlugInStreamLoader>&& streamLoader) {
         incrementalLoader->streamLoaderDidStart(requestIdentifier, WTF::move(streamLoader));
     });
 }
@@ -719,6 +724,40 @@ bool PDFPluginBase::geometryDidChange(const IntSize& pluginSize, const AffineTra
     return true;
 }
 
+RefPtr<LocalFrameView> PDFPluginBase::rootView() const
+{
+    RefPtr view = m_view.get();
+    return view ? dynamicDowncast<LocalFrameView>(view->root()) : nullptr;
+}
+
+FloatPoint PDFPluginBase::convertFromRootViewToMainFrameView(FloatPoint point) const
+{
+    // Without a root view, the plugin is not in a view hierarchy, so there is nothing to convert through.
+    RefPtr rootView = this->rootView();
+    if (!rootView)
+        return point;
+
+    return rootView->convertToRootViewAcrossIsolatedFrames(point);
+}
+
+FloatRect PDFPluginBase::convertFromRootViewToMainFrameView(FloatRect rect) const
+{
+    RefPtr rootView = this->rootView();
+    if (!rootView)
+        return rect;
+
+    return rootView->convertToRootViewAcrossIsolatedFrames(rect);
+}
+
+FloatPoint PDFPluginBase::convertFromMainFrameViewToRootView(FloatPoint point) const
+{
+    RefPtr view = rootView();
+    if (!view)
+        return point;
+
+    return view->convertFromRootViewAcrossIsolatedFrames(point);
+}
+
 #if ENABLE(PDF_HUD)
 bool PDFPluginBase::shouldShowHUD() const
 {
@@ -746,7 +785,7 @@ void PDFPluginBase::updateHUDVisibility()
         return;
 
     if (shouldShowHUD())
-        page->createPDFHUD(*this, frame->frameID(), frameForHUDInRootViewCoordinates());
+        page->createPDFHUD(*this, frame->frameID(), frameForHUDInMainFrameViewCoordinates());
     else
         page->removePDFHUD(*this);
 }
@@ -781,7 +820,7 @@ IntRect PDFPluginBase::boundsOnScreen() const
         RefPtr page = protectedThis->page();
         if (!page)
             return { };
-        return page->chrome().rootViewToScreen(enclosingIntRect(rectInRootViewCoordinates));
+        return page->chrome().rootViewToScreen(enclosingIntRect(protectedThis->convertFromRootViewToMainFrameView(rectInRootViewCoordinates)));
     });
 }
 
@@ -932,6 +971,13 @@ void PDFPluginBase::scrollbarStyleChanged(ScrollbarStyle style, bool forceUpdate
     ScrollableArea::scrollbarStyleChanged(style, forceUpdate);
     // As size of the content area changes, scrollbars may need to appear or to disappear.
     updateScrollbars();
+}
+
+std::optional<ScrollbarStyle> PDFPluginBase::scrollbarStyleOverride() const
+{
+    if (RefPtr page = this->page())
+        return page->scrollbarStyleOverride();
+    return std::nullopt;
 }
 
 IntRect PDFPluginBase::convertFromScrollbarToContainingView(const Scrollbar& scrollbar, const IntRect& scrollbarRect) const
@@ -1111,8 +1157,8 @@ void PDFPluginBase::destroyScrollbar(ScrollbarOrientation orientation)
     if (!scrollbar)
         return;
 
-    willRemoveScrollbar(*scrollbar, orientation);
-    scrollbar->removeFromParent();
+    willRemoveScrollbar(*protect(scrollbar), orientation);
+    protect(scrollbar)->removeFromParent();
     scrollbar = nullptr;
 }
 
@@ -1184,8 +1230,9 @@ SUPPRESS_NODELETE NSString *PDFPluginBase::rtfPasteboardType()
 #endif
 }
 
-void PDFPluginBase::writeItemsToGeneralPasteboard(Vector<PasteboardItem>&& pasteboardItems) const
+void PDFPluginBase::writeItemsToGeneralPasteboard(Vector<PasteboardItem>&& pasteboardItemsMoveIn) const
 {
+    const auto pasteboardItems = WTF::move(pasteboardItemsMoveIn);
     auto originIdentifier = [frame = m_frame] -> String {
         if (!frame || !frame->coreLocalFrame())
             return { };
@@ -1216,7 +1263,7 @@ void PDFPluginBase::writeItemsToGeneralPasteboard(Vector<PasteboardItem>&& paste
         return content;
     };
 
-    for (auto&& [data, type] : WTF::move(pasteboardItems)) {
+    for (auto&& [data, type] : pasteboardItems) {
         if (![data length]) {
             ASSERT_NOT_REACHED();
             continue;
@@ -1257,18 +1304,23 @@ void PDFPluginBase::writeStringToFindPasteboard(const String& string) const
 }
 #endif
 
+PDFAccessibilityDisplayModeState PDFPluginBase::accessibilityDisplayModeState() const
+{
+    return PDFAccessibilityDisplayModeState::Ineligible;
+}
+
 #if ENABLE(PDF_HUD)
 
 void PDFPluginBase::updateHUDLocation()
 {
     if (!shouldShowHUD())
         return;
-    protect(protect(m_frame.get())->page())->updatePDFHUDLocation(*this, frameForHUDInRootViewCoordinates());
+    protect(protect(m_frame.get())->page())->updatePDFHUDLocation(*this, frameForHUDInMainFrameViewCoordinates());
 }
 
-IntRect PDFPluginBase::frameForHUDInRootViewCoordinates() const
+IntRect PDFPluginBase::frameForHUDInMainFrameViewCoordinates() const
 {
-    return convertFromPluginToRootView(IntRect(IntPoint(), size()));
+    return enclosingIntRect(convertFromRootViewToMainFrameView(convertFromPluginToRootView(FloatRect { { }, size() })));
 }
 
 bool PDFPluginBase::hudEnabled() const
@@ -1338,7 +1390,15 @@ bool PDFPluginBase::showContextMenuAtPoint(const IntPoint& point)
     if (!frameView)
         return false;
     IntPoint contentsPoint = frameView->contentsToRootView(point);
-    WebMouseEvent event({ WebEventType::MouseDown, OptionSet<WebEventModifier> { }, MonotonicTime::now() }, WebMouseEventButton::Right, 0, contentsPoint, contentsPoint, 0, 0, 0, 1, WebCore::ForceAtClick, WebEventInputSource::UserDriven);
+    Ref event = WebMouseEvent::create({ WebEventType::MouseDown, OptionSet<WebEventModifier> { }, MonotonicTime::now() }, {
+        .button = WebMouseEventButton::Right,
+        .buttons = 0,
+        .position = contentsPoint,
+        .globalPosition = contentsPoint,
+        .clickCount = 1,
+        .force = WebCore::ForceAtClick,
+        .inputSource = WebEventInputSource::Default,
+    });
     return handleContextMenuEvent(event);
 }
 
@@ -1357,7 +1417,7 @@ bool PDFPluginBase::performImmediateActionHitTestAtLocation(const WebCore::Float
 
 WebCore::AXObjectCache* PDFPluginBase::axObjectCache() const
 {
-    ASSERT(isMainRunLoop());
+    RELEASE_ASSERT(isMainRunLoop());
     RefPtr frame = m_frame.get();
     if (!frame)
         return nullptr;
@@ -1439,7 +1499,7 @@ SelectionWasFlipped PDFPluginBase::moveSelectionEndpoint(FloatPoint, SelectionEn
     return SelectionWasFlipped::No;
 }
 
-SelectionEndpoint PDFPluginBase::extendInitialSelection(FloatPoint pointInRootView, TextGranularity)
+SelectionEndpoint PDFPluginBase::extendInitialSelection(FloatPoint pointInRootView, TextGranularity, SelectionExtentAnchor)
 {
     return SelectionEndpoint::Start;
 }
@@ -1479,14 +1539,14 @@ static void verboseLog(PDFIncrementalLoader* incrementalLoader, std::optional<ui
         stream << " not";
     stream << " complete";
 
-    LOG(IncrementalPDFVerbose, "%s", stream.release().utf8().data());
+    LOG(IncrementalPDFVerbose, "%s", stream.release());
 }
 #endif
 
 void PDFPluginBase::incrementalLoaderLog(const String& message)
 {
 #if HAVE(INCREMENTAL_PDF_APIS)
-    ensureOnMainRunLoop([this, protectedThis = Ref { *this }, message = message.isolatedCopy(), byteCount = streamedBytesForDebugLogging()] mutable {
+    ensureOnMainRunLoop([this, protectedThis = Ref { *this }, message, byteCount = streamedBytesForDebugLogging()] mutable {
         // If we failed to acquire the data lock, try again post main thread hop.
         byteCount = byteCount.or_else([&protectedThis] {
             return protectedThis->streamedBytesForDebugLogging();
@@ -1629,8 +1689,8 @@ Color PDFPluginBase::pluginBackgroundColor() const
     RefPtr element = m_element.get();
     OptionSet<WebCore::StyleColorOptions> options;
     if (RefPtr element = m_element.get())
-        options = protect(element->renderer())->styleColorOptions();
-    return WebCore::RenderTheme::singleton().systemColor(CSSValueAppleSystemBackground, WTF::move(options));
+        options = protect(element->renderer())->styleColorOptions(WebCore::StyleColorOptionsPurpose::Rendering);
+    return WebCore::RenderTheme::singleton().systemColor(CSSValueID::AppleSystemBackground, WTF::move(options));
 #else
     static NeverDestroyed color = roundAndClampToSRGBALossy(RetainPtr { [CocoaColor grayColor].CGColor }.get());
     return color.get();
@@ -1648,7 +1708,7 @@ void PDFPluginBase::updateFullFramePluginBackgroundColor()
 
     Ref document = element->document();
     if (RefPtr body = document->bodyOrFrameset())
-        body->setInlineStyleProperty(CSSPropertyBackgroundColor, serializationForHTML(pluginBackgroundColor()));
+        body->setInlineStyleProperty(CSSPropertyID::BackgroundColor, serializationForHTML(pluginBackgroundColor()));
 }
 
 unsigned PDFPluginBase::countFindMatches(const String& target, WebCore::FindOptions options, unsigned maxMatchCount)

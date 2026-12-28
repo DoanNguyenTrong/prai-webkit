@@ -28,10 +28,9 @@
 #include <WebCore/ServiceWorkerTypes.h>
 
 #import "AccessibilitySupportSPI.h"
-#import "CodeSigning.h"
 #import "CoreIPCAuditToken.h"
-#import "DefaultWebBrowserChecks.h"
 #import "Logging.h"
+#import "MemoryFootprintMonitor.h"
 #import "SandboxUtilities.h"
 #import "SharedBufferReference.h"
 #import "WKAPICast.h"
@@ -42,9 +41,11 @@
 #import "WebProcessMessages.h"
 #import "WebProcessPool.h"
 #import <WebCore/ActivityState.h>
+#import <mach/mach_traps.h>
 #import <pal/Logging.h>
 #import <pal/spi/ios/MobileGestaltSPI.h>
 #import <sys/sysctl.h>
+#import <wtf/Borrow.h>
 #import <wtf/NeverDestroyed.h>
 #import <wtf/RuntimeApplicationChecks.h>
 #import <wtf/Scope.h>
@@ -87,6 +88,10 @@
 #import "TCCSoftLink.h"
 #endif
 
+#if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/WebProcessProxyCocoaAdditionsBefore.mm>)
+#import <WebKitAdditions/WebProcessProxyCocoaAdditionsBefore.mm>
+#endif
+
 #define MESSAGE_CHECK(assertion) MESSAGE_CHECK_BASE(assertion, connection())
 #define MESSAGE_CHECK_URL(url) MESSAGE_CHECK_BASE(checkURLReceivedFromWebProcess(url), connection())
 
@@ -110,9 +115,9 @@ const MemoryCompactLookupOnlyRobinHoodHashSet<String>& WebProcessProxy::platform
     return platformPathsWithAssumedReadAccess;
 }
 
-static Vector<String>& NODELETE mediaTypeCache()
+NODELETE static Vector<String>& mediaTypeCache()
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
     static NeverDestroyed<Vector<String>> typeCache;
     return typeCache;
 }
@@ -125,17 +130,8 @@ void WebProcessProxy::cacheMediaMIMETypes(const Vector<String>& types)
     mediaTypeCache() = types;
     for (Ref process : processPool().processes()) {
         if (process.ptr() != this)
-            cacheMediaMIMETypesInternal(types);
+            process->send(Messages::WebProcess::SetMediaMIMETypes(types), 0);
     }
-}
-
-void WebProcessProxy::cacheMediaMIMETypesInternal(const Vector<String>& types)
-{
-    if (!mediaTypeCache().isEmpty())
-        return;
-
-    mediaTypeCache() = types;
-    send(Messages::WebProcess::SetMediaMIMETypes(types), 0);
 }
 
 const Vector<String>& WebProcessProxy::mediaMIMETypes()
@@ -145,8 +141,34 @@ const Vector<String>& WebProcessProxy::mediaMIMETypes()
 
 void WebProcessProxy::cacheMediaSourceTypeSupported(const String& type, bool isSupported)
 {
+    MESSAGE_CHECK(!type.isEmpty());
     protect(processPool())->cacheMediaSourceTypeSupported(type, isSupported);
 }
+
+void WebProcessProxy::setTaskNamePort(MachSendRight&& taskNamePort)
+{
+    MESSAGE_CHECK(!m_taskNamePort);
+
+    pid_t pid = processID();
+    if (!pid)
+        return;
+
+    pid_t pidForTask = 0;
+    if (pid_for_task(taskNamePort.sendRight(), &pidForTask) == KERN_SUCCESS)
+        MESSAGE_CHECK(pid == pidForTask);
+
+    m_taskNamePort = WTF::move(taskNamePort);
+}
+
+#if PLATFORM(IOS_FAMILY) && ENABLE(UIPROCESS_PERIODIC_MEMORY_MONITOR)
+void WebProcessProxy::didComputeAvailableMemory(uint64_t availableMemory)
+{
+    // Since availableMemory is clamped to the jetsam limit, a value this large likely means that
+    // the device doesn't impose a per-process jetsam limit on WebContent.
+    if (availableMemory > 3 * GB)
+        MemoryFootprintMonitor::singleton().didDetectWebProcessWithoutPerProcessJetsamLimit();
+}
+#endif
 
 #if ENABLE(REMOTE_INSPECTOR)
 bool WebProcessProxy::shouldEnableRemoteInspector()
@@ -201,14 +223,47 @@ void WebProcessProxy::unblockAccessibilityServerIfNeeded()
 }
 
 #if PLATFORM(MAC) || PLATFORM(MACCATALYST)
-void WebProcessProxy::isAXAuthenticated(CoreIPCAuditToken&& auditToken, CompletionHandler<void(bool)>&& completionHandler)
+// The decision is opaque to WebKit: web content processes hand it to HIServices, so WebKitAdditions defines its values.
+static uint32_t axAuthenticationDecision(bool allowed)
 {
-    if (processPool().allowAXAuthenticationForTesting()) {
-        completionHandler(true);
+#if ENABLE(AX_ENHANCED_AUTHENTICATION)
+    return axAuthenticationDecisionForAllowedAdditions(allowed);
+#else
+    return allowed;
+#endif
+}
+
+void WebProcessProxy::requestAXAuthenticationDecision(CoreIPCAuditToken&& requester, CompletionHandler<void(uint32_t)>&& completionHandler)
+{
+    switch (processPool().axAuthenticationTestingMode()) {
+    case WebProcessPool::AXAuthenticationTestingMode::Default:
+        break;
+    case WebProcessPool::AXAuthenticationTestingMode::Allow:
+        completionHandler(axAuthenticationDecision(true));
+        return;
+    case WebProcessPool::AXAuthenticationTestingMode::Deny:
+        completionHandler(axAuthenticationDecision(false));
         return;
     }
-    auto authenticated = TCCAccessCheckAuditToken(get_TCC_kTCCServiceAccessibilitySingleton(), auditToken.auditToken(), nullptr);
-    completionHandler(authenticated);
+
+    // The requester's audit token comes from the web content process, which mustn't be able to grant itself access.
+    auto requesterPID = pidFromAuditToken(requester.auditToken());
+    if (!requesterPID || requesterPID == processID()) {
+        completionHandler(axAuthenticationDecision(false));
+        return;
+    }
+
+#if ENABLE(AX_ENHANCED_AUTHENTICATION)
+    if (auto server = auditToken()) {
+        if (auto decision = axAuthenticationDecisionForRequesterAdditions(requester.auditToken(), *server)) {
+            completionHandler(*decision);
+            return;
+        }
+    }
+#endif
+
+    bool authenticated = TCCAccessCheckAuditToken(get_TCC_kTCCServiceAccessibilitySingleton(), requester.auditToken(), nullptr);
+    completionHandler(axAuthenticationDecision(authenticated));
 }
 #endif
 
@@ -216,7 +271,7 @@ void WebProcessProxy::isAXAuthenticated(CoreIPCAuditToken&& auditToken, Completi
 void WebProcessProxy::hardwareConsoleStateChanged()
 {
     m_isConnectedToHardwareConsole = WindowServerConnection::singleton().hardwareConsoleState() == WindowServerConnection::HardwareConsoleState::Connected;
-    for (const auto& page : m_pageMap.values())
+    for (const auto& page : borrow(m_pageMap).values())
         page->activityStateDidChange(WebCore::ActivityState::IsConnectedToHardwareConsole);
 }
 #endif
@@ -231,44 +286,12 @@ void WebProcessProxy::sendAudioComponentRegistrations()
             return;
         
         RunLoop::mainSingleton().dispatch([weakThis = WTF::move(weakThis), registrations = WTF::move(registrations)] () mutable {
-            if (!weakThis)
-                return;
-
-            weakThis->send(Messages::WebProcess::ConsumeAudioComponentRegistrations(IPC::SharedBufferReference(WTF::move(registrations))), 0);
+            if (RefPtr protectedThis = weakThis)
+                protectedThis->send(Messages::WebProcess::ConsumeAudioComponentRegistrations(IPC::SharedBufferReference(WTF::move(registrations))), 0);
         });
     });
 }
 #endif
-
-bool WebProcessProxy::messageSourceIsValidWebContentProcess()
-{
-    if (!hasConnection()) {
-        ASSERT_NOT_REACHED();
-        return false;
-    }
-
-#if USE(APPLE_INTERNAL_SDK)
-#if PLATFORM(IOS) || PLATFORM(VISION)
-    // FIXME(rdar://80908833): On iOS, we can only perform the below checks for platform binaries until rdar://80908833 is fixed.
-    if (!currentProcessIsPlatformBinary())
-        return true;
-#endif
-
-    // WebKitTestRunner does not pass the isPlatformBinary check, we should return early in this case.
-    if (isRunningTest(applicationBundleIdentifier()))
-        return true;
-
-    // Confirm that the connection is from a WebContent process:
-    auto [signingIdentifier, isPlatformBinary] = codeSigningIdentifierAndPlatformBinaryStatus(connection().xpcConnection());
-
-    if (!isPlatformBinary || !signingIdentifier.startsWith("com.apple.WebKit.WebContent"_s)) {
-        RELEASE_LOG_ERROR(Process, "Process is not an entitled WebContent process.");
-        return false;
-    }
-#endif
-
-    return true;
-}
 
 std::optional<audit_token_t> WebProcessProxy::auditToken() const
 {
@@ -287,37 +310,11 @@ std::optional<Vector<SandboxExtension::Handle>> WebProcessProxy::fontdMachExtens
 }
 #endif // !ENABLE(REMOVE_XPC_AND_MACH_SANDBOX_EXTENSIONS_IN_WEBCONTENT)
 
-#if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/WebProcessProxyCocoaAdditions.mm>)
-#import <WebKitAdditions/WebProcessProxyCocoaAdditions.mm>
-#else
-bool WebProcessProxy::shouldDisableJITCage() const
-{
-    return false;
-}
-#endif
-
-#if ENABLE(LOGD_BLOCKING_IN_WEBCONTENT)
-#if ENABLE(STREAMING_IPC_IN_LOG_FORWARDING)
-void WebProcessProxy::createLogStream(IPC::StreamServerConnectionHandle&& serverConnection, LogStreamIdentifier identifier, CompletionHandler<void(IPC::Semaphore& streamWakeUpSemaphore, IPC::Semaphore& streamClientWaitSemaphore)>&& completionHandler)
-{
-    MESSAGE_CHECK(!m_logStream.get());
-    m_logStream = LogStream::create(*this, WTF::move(serverConnection), identifier, WTF::move(completionHandler));
-}
-#else
-void WebProcessProxy::createLogStream(LogStreamIdentifier identifier, CompletionHandler<void()>&& completionHandler)
-{
-    MESSAGE_CHECK(!m_logStream.get());
-    Ref logStream = LogStream::create(*this, protect(connection()), identifier);
-    addMessageReceiver(Messages::LogStream::messageReceiverName(), logStream->identifier(), logStream);
-    m_logStream = WTF::move(logStream);
-    completionHandler();
-}
-#endif
-#endif // ENABLE(LOGD_BLOCKING_IN_WEBCONTENT)
-
 #if ENABLE(REMOTE_INSPECTOR)
-void WebProcessProxy::createServiceWorkerDebuggable(WebCore::ServiceWorkerIdentifier identifier, URL&& url, WebCore::ServiceWorkerIsInspectable isInspectable, CompletionHandler<void(bool shouldWaitForAutoInspection)>&& completionHandler)
+void WebProcessProxy::createServiceWorkerDebuggable(WebCore::ServiceWorkerIdentifier identifier, IPC::Untrusted<URL>&& untrustedURL, WebCore::ServiceWorkerIsInspectable isInspectable, CompletionHandler<void(bool shouldWaitForAutoInspection)>&& completionHandler)
 {
+    auto url = WTF::move(untrustedURL).unsafeExtractWithoutValidation(IPC::UnvalidatedReason::NeedsReview);
+
     MESSAGE_CHECK_URL(url);
     RELEASE_LOG(Inspector, "WebProcessProxy::createServiceWorkerDebuggable");
     if (!shouldEnableRemoteInspector()) {
@@ -330,7 +327,7 @@ void WebProcessProxy::createServiceWorkerDebuggable(WebCore::ServiceWorkerIdenti
 
 #if ENABLE(WK_WEB_EXTENSIONS)
     // Set the nameOverride from the extension context's inspection name so the correct name appears for the debuggable before it gets sent to clients.
-    for (auto& page : m_pageMap.values()) {
+    for (auto& page : borrow(m_pageMap).values()) {
         if (RefPtr webExtensionController = page->webExtensionController()) {
             if (RefPtr extensionContext = webExtensionController->extensionContext(url)) {
                 serviceWorkerDebuggableProxy->setNameOverride(extensionContext->backgroundWebViewInspectionName());
@@ -383,16 +380,6 @@ void WebProcessProxy::platformDestroy()
     [[WKStylusDeviceObserver sharedInstance] stop];
 #endif
 #endif // PLATFORM(IOS_FAMILY)
-
-#if ENABLE(LOGD_BLOCKING_IN_WEBCONTENT)
-    if (m_logStream.get()) {
-#if !ENABLE(STREAMING_IPC_IN_LOG_FORWARDING)
-        removeMessageReceiver(Messages::LogStream::messageReceiverName(), m_logStream->identifier());
-#endif
-        m_logStream.reset();
-    }
-
-#endif
 }
 
 void WebProcessProxy::platformResumeProcess()
@@ -412,46 +399,12 @@ void WebProcessProxy::platformSuspendProcess()
 #if ENABLE(LOGD_BLOCKING_IN_WEBCONTENT)
 RefPtr<XPCEventHandler> WebProcessProxy::xpcEventHandler() const
 {
-    return adoptRef(new WebProcessProxy::WebProcessXPCEventHandler(*this));
+    return adoptRef(new LogXPCEventHandler(*this));
 }
 
-bool WebProcessProxy::WebProcessXPCEventHandler::handleXPCEvent(xpc_object_t event)
+void WebProcessProxy::didReceiveLogsDuringLaunchForTesting()
 {
-    auto messageName = xpcDictionaryGetString(event, XPCEndpoint::xpcMessageNameKey);
-    if (messageName == logMessageName) {
-        RefPtr webProcess = m_webProcess.get();
-        if (!webProcess)
-            return true;
-
-        MESSAGE_CHECK_WITH_RETURN_VALUE_BASE(m_logEndpointEnabled, webProcess->connection(), false);
-
-        auto subsystem = xpcDictionaryGetString(event, subsystemKey);
-        auto category = xpcDictionaryGetString(event, categoryKey);
-        auto messageString = xpcDictionaryGetString(event, messageStringKey);
-        auto logType = xpc_dictionary_get_uint64(event, logTypeKey);
-        auto pid = xpc_connection_get_pid(protect(xpc_dictionary_get_remote_connection(event)));
-
-        OSObjectPtr<os_log_t> osLog;
-        if (!subsystem.isEmpty() && !category.isEmpty())
-            osLog = adoptOSObject(os_log_create(subsystem.utf8().data(), category.utf8().data()));
-
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-        os_log_with_type(osLog ? osLog.get() : OS_LOG_DEFAULT, static_cast<os_log_type_t>(logType), "WebContent[%d] %{public}s", static_cast<int>(pid), messageString.utf8().data());
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
-        webProcess->m_didReceiveLogsDuringLaunchForTesting = true;
-    } else if (messageName == disableLogMessageName) {
-        RefPtr webProcess = m_webProcess.get();
-        if (!webProcess)
-            return true;
-        m_logEndpointEnabled = false;
-        RELEASE_LOG(Process, "Log endpoint is disabled");
-    }
-    return false;
-}
-
-WebProcessProxy::WebProcessXPCEventHandler::WebProcessXPCEventHandler(const WebProcessProxy& webProcess)
-    : m_webProcess(webProcess)
-{
+    m_didReceiveLogsDuringLaunchForTesting = true;
 }
 #endif // ENABLE(LOGD_BLOCKING_IN_WEBCONTENT)
 

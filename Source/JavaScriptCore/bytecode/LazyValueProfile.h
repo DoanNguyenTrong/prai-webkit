@@ -39,12 +39,12 @@ class CompressedLazyValueProfileHolder {
 public:
     CompressedLazyValueProfileHolder() = default;
 
-    void computeUpdatedPredictions(const ConcurrentJSLocker&, CodeBlock*);
+    void computeUpdatedPredictions(CodeBlock*);
 
     LazyOperandValueProfile* addOperandValueProfile(const LazyOperandValueProfileKey&);
     JSValue* addSpeculationFailureValueProfile(BytecodeIndex);
 
-    UncheckedKeyHashMap<BytecodeIndex, JSValue*> speculationFailureValueProfileBucketsMap();
+    HashMap<BytecodeIndex, JSValue*> speculationFailureValueProfileBucketsMap();
 
 private:
     friend class LazyOperandValueProfileParser;
@@ -67,11 +67,11 @@ public:
 
     void initialize(CompressedLazyValueProfileHolder&);
 
-    LazyOperandValueProfile* NODELETE getIfPresent(const LazyOperandValueProfileKey& key) const;
+    NODELETE LazyOperandValueProfile* getIfPresent(const LazyOperandValueProfileKey& key) const;
 
-    SpeculatedType prediction(const ConcurrentJSLocker&, const LazyOperandValueProfileKey&) const;
+    SpeculatedType prediction(const LazyOperandValueProfileKey&) const;
 private:
-    UncheckedKeyHashMap<LazyOperandValueProfileKey, LazyOperandValueProfile*> m_map;
+    HashMap<LazyOperandValueProfileKey, LazyOperandValueProfile*> m_map;
 };
 
 } // namespace JSC

@@ -33,6 +33,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <vector>
+#if !PAS_OS(WINDOWS)
+#include <sys/mman.h>
+#endif
 
 #if PAS_ENABLE_BMALLOC
 
@@ -101,10 +104,9 @@ size_t firstNonZeroByte(const void* ptr, size_t size)
 }
 
 // The two axes varied below, besides size and alignment. HeapVariant selects the
-// zeroed entry point; Compact routes to the separate compact primitive
-// heap and is untagged-only, as the tagged API takes no allocation mode. Plain vs
-// with-alignment takes a different internal path even at the minimum alignment.
-enum class HeapVariant { Untagged, Compact, Tagged };
+// zeroed entry point. Plain vs with-alignment takes a different internal path even
+// at the minimum alignment.
+enum class HeapVariant { Untagged, Tagged };
 enum class AlignmentApi { Plain, WithAlignment };
 
 // Whether reuse goes straight through (WithoutScavenge) or forces a synchronous
@@ -118,8 +120,6 @@ const char* variantName(HeapVariant variant)
     switch (variant) {
     case HeapVariant::Untagged:
         return "untagged";
-    case HeapVariant::Compact:
-        return "compact";
     case HeapVariant::Tagged:
         return "tagged";
     }
@@ -137,12 +137,8 @@ void* allocateZeroed(HeapVariant variant, AlignmentApi api, size_t size, size_t 
     switch (variant) {
     case HeapVariant::Untagged:
         if (api == AlignmentApi::WithAlignment)
-            return bmalloc_try_allocate_zeroed_with_alignment(size, alignment, pas_non_compact_allocation_mode);
-        return bmalloc_try_allocate_zeroed(size, pas_non_compact_allocation_mode);
-    case HeapVariant::Compact:
-        if (api == AlignmentApi::WithAlignment)
-            return bmalloc_try_allocate_zeroed_with_alignment(size, alignment, pas_always_compact_allocation_mode);
-        return bmalloc_try_allocate_zeroed(size, pas_always_compact_allocation_mode);
+            return bmalloc_try_allocate_zeroed_with_alignment(size, alignment);
+        return bmalloc_try_allocate_zeroed(size);
     case HeapVariant::Tagged:
         if (api == AlignmentApi::WithAlignment)
             return tagged_bmalloc_try_allocate_zeroed_with_alignment(size, alignment);
@@ -325,7 +321,7 @@ void runZeroingReuse(const std::vector<size_t>& sizes, Reuse reuse = Reuse::With
 {
     pas_scavenger_suspend();
 
-    static constexpr HeapVariant variants[] = { HeapVariant::Untagged, HeapVariant::Compact, HeapVariant::Tagged };
+    static constexpr HeapVariant variants[] = { HeapVariant::Untagged, HeapVariant::Tagged };
     static constexpr size_t alignments[] = { 16, 512, 4096, 16384 };
 
     for (HeapVariant variant : variants) {
@@ -364,22 +360,47 @@ void runZeroingReuseFaultOrders(const std::vector<size_t>& sizes)
 // hard-coded, so the run keeps hitting the interesting boundaries if a config
 // changes. The subsystem for a given size is chosen by the runtime config, but
 // these ranges are representative: a size at a fraction of a page lands inside
-// that page's subsystem, and one near page/PAS_MIN_OBJECTS_PER_PAGE sits near
+// that page's subsystem, and one at the page config's max_object_size sits at
 // that subsystem's largest object. Segregated and bitfit pages both zero via
 // memset, the large heap zeroes via memset below the virtual-memory threshold,
 // and via the virtual-memory path at and above it.
+
+// The largest object each bmalloc page config actually serves, derived from the heap config so these ranges follow
+// any per-page-config min-objects-per-page tuning instead of assuming a global divisor. The heap rounds each page
+// config's max_object_size down to the config's min align (see max_object_size_for_page_config in
+// pas_segregated_heap.c) and rounds requested sizes up to it, so an unrounded max_object_size would spill into the
+// next subsystem up.
+size_t usableMaxObjectSize(const pas_page_base_config& config)
+{
+    return pas_round_down_to_power_of_2(config.max_object_size, pas_page_base_config_min_align(config));
+}
+
+size_t smallSegregatedMaxObjectSize()
+{
+    return usableMaxObjectSize(bmalloc_heap_config.small_segregated_config.base);
+}
+
+size_t mediumSegregatedMaxObjectSize()
+{
+    return usableMaxObjectSize(bmalloc_heap_config.medium_segregated_config.base);
+}
+
+size_t margeBitfitMaxObjectSize()
+{
+    return usableMaxObjectSize(bmalloc_heap_config.marge_bitfit_config.base);
+}
 
 std::vector<size_t> segregatedRegimeSizes()
 {
     // Small- and medium-segregated pages (memset), starting at the smallest
     // object the heap serves and climbing toward each subsystem's largest object
-    // at page/PAS_MIN_OBJECTS_PER_PAGE.
+    // (the page config's max_object_size).
     return {
         bmallocMinAlign,
         PAS_SMALL_PAGE_DEFAULT_SIZE / pageFractionDivisor + oddSizeDelta,
-        PAS_SMALL_PAGE_DEFAULT_SIZE / PAS_MIN_OBJECTS_PER_PAGE,
+        smallSegregatedMaxObjectSize(),
         PAS_MEDIUM_PAGE_DEFAULT_SIZE / pageFractionDivisor + oddSizeDelta,
-        PAS_MEDIUM_PAGE_DEFAULT_SIZE / PAS_MIN_OBJECTS_PER_PAGE,
+        mediumSegregatedMaxObjectSize(),
     };
 }
 
@@ -466,7 +487,7 @@ void testZeroingReuseWithScavengeLargeVirtualMemorySizes()
 }
 
 // Small objects are batched many-per-page: a segregated page holds at least
-// PAS_MIN_OBJECTS_PER_PAGE objects, so one page's backing serves many
+// at least the page config's min-objects-per-page objects, so one page's backing serves many
 // allocations and those objects are zeroed per object, not per page. Fill
 // several pages so that many objects are co-resident on shared pages, verifying
 // each is independently zero -- both when first carved from a page and when a
@@ -522,12 +543,12 @@ void testSmallZeroingPageBatching()
 {
     // Small sizes bracketing the batching density: the smallest object (the most
     // per page) and the largest small-segregated object (the fewest per page, but
-    // still at least PAS_MIN_OBJECTS_PER_PAGE).
-    static constexpr size_t sizes[] = {
+    // still at least the config's min-objects-per-page).
+    const size_t sizes[] = {
         bmallocMinAlign,
-        PAS_SMALL_PAGE_DEFAULT_SIZE / PAS_MIN_OBJECTS_PER_PAGE,
+        smallSegregatedMaxObjectSize(),
     };
-    static constexpr HeapVariant variants[] = { HeapVariant::Untagged, HeapVariant::Compact, HeapVariant::Tagged };
+    static constexpr HeapVariant variants[] = { HeapVariant::Untagged, HeapVariant::Tagged };
     for (HeapVariant variant : variants) {
         for (size_t size : sizes)
             smallPageBatching(variant, size);
@@ -623,9 +644,9 @@ struct FragmentationRegime {
 
 std::vector<FragmentationRegime> fragmentationRegimes()
 {
-    size_t smallSegMax = PAS_SMALL_PAGE_DEFAULT_SIZE / PAS_MIN_OBJECTS_PER_PAGE;
-    size_t mediumSegMax = PAS_MEDIUM_PAGE_DEFAULT_SIZE / PAS_MIN_OBJECTS_PER_PAGE;
-    size_t bitfitMax = PAS_MARGE_PAGE_DEFAULT_SIZE / PAS_MIN_OBJECTS_PER_PAGE;
+    size_t smallSegMax = smallSegregatedMaxObjectSize();
+    size_t mediumSegMax = mediumSegregatedMaxObjectSize();
+    size_t bitfitMax = margeBitfitMaxObjectSize();
     return {
         { bmallocMinAlign, smallSegMax }, // small-segregated (memset)
         { smallSegMax + 1, mediumSegMax }, // medium-segregated (memset)
@@ -762,7 +783,7 @@ void runFragmentationReuse(Reuse reuse)
 {
     pas_scavenger_suspend();
 
-    static constexpr HeapVariant variants[] = { HeapVariant::Untagged, HeapVariant::Compact, HeapVariant::Tagged };
+    static constexpr HeapVariant variants[] = { HeapVariant::Untagged, HeapVariant::Tagged };
     for (HeapVariant variant : variants)
         fragmentationReuse(variant, reuse);
 }
@@ -779,6 +800,108 @@ void testFragmentationReuse()
 void testFragmentationReuseWithScavenge()
 {
     runFragmentationReuse(Reuse::WithScavenge);
+}
+
+// Evict the page-aligned interior of [begin, end) so the pages must be faulted back
+// in. Returns false where that cannot be done, in which case the rounds degenerate
+// into plain re-reads and the test still checks zeroing, just over a narrower set of
+// page states. MADV_PAGEOUT is unavailable on platforms whose headers do not define
+// it, and on Darwin is additionally compiled out of kernels built without
+// MACH_ASSERT, where madvise() fails at runtime.
+bool evictRange(uintptr_t alignedBegin, uintptr_t alignedEnd)
+{
+    if (alignedEnd <= alignedBegin)
+        return false;
+#if defined(MADV_PAGEOUT)
+    return !madvise(reinterpret_cast<void*>(alignedBegin), alignedEnd - alignedBegin, MADV_PAGEOUT);
+#else
+    return false;
+#endif
+}
+
+void readFaultRange(uintptr_t alignedBegin, uintptr_t alignedEnd, size_t pageSize)
+{
+    volatile uint8_t sink = 0;
+    for (uintptr_t page = alignedBegin; page < alignedEnd; page += pageSize)
+        sink = static_cast<uint8_t>(sink ^ *reinterpret_cast<volatile uint8_t*>(page));
+    (void)sink;
+}
+
+// Zeroing must be correct over backing that has been evicted and read-faulted
+// repeatedly, not just over resident-dirty or decommitted pages -- which is all the
+// other tests here produce. Pages that come back from a read fault can be left in
+// states those tests never reach, and the kernel is free to account for them
+// differently depending on how often that has happened, so vary the round count.
+void zeroingReuseAfterEvictionRounds(size_t size, FaultOrder order, unsigned rounds, bool& evictionWorked)
+{
+    void* first = allocateZeroed(HeapVariant::Untagged, AlignmentApi::Plain, size, bmallocMinAlign);
+    if (!first)
+        reportParameters(HeapVariant::Untagged, AlignmentApi::Plain, size, bmallocMinAlign, "fresh");
+    CHECK(first);
+    checkIsZeroed(first, size, HeapVariant::Untagged, AlignmentApi::Plain, bmallocMinAlign, "fresh");
+
+    dirtyBuffer(first, size);
+
+    // Only the page-aligned interior is eligible; madvise requires page-aligned
+    // bounds, and the zeroed path memsets the unaligned head/tail slivers anyway.
+    size_t pageSize = pas_page_malloc_alignment();
+    uintptr_t begin = reinterpret_cast<uintptr_t>(first);
+    uintptr_t alignedBegin = pas_round_up_to_power_of_2(begin, pageSize);
+    uintptr_t alignedEnd = pas_round_down_to_power_of_2(begin + size, pageSize);
+
+    for (unsigned round = 0; round < rounds; ++round) {
+        if (evictRange(alignedBegin, alignedEnd))
+            evictionWorked = true;
+        readFaultRange(alignedBegin, alignedEnd, pageSize);
+    }
+
+    deallocateVariant(HeapVariant::Untagged, first);
+
+    void* second = allocateZeroed(HeapVariant::Untagged, AlignmentApi::Plain, size, bmallocMinAlign);
+    if (!second)
+        reportParameters(HeapVariant::Untagged, AlignmentApi::Plain, size, bmallocMinAlign, "reused");
+    CHECK(second);
+    if (second != first) {
+        std::cout << "Note: reuse returned a different region for size " << size
+                  << " (rounds=" << rounds << "); evicted-backing reuse not exercised." << std::endl;
+    }
+    checkIsZeroed(second, size, HeapVariant::Untagged, AlignmentApi::Plain, bmallocMinAlign, "reused", order);
+
+    deallocateVariant(HeapVariant::Untagged, second);
+}
+
+// Cross the fault orders with a randomized number of evict/read-fault rounds, at
+// the threshold and a multi-megabyte size. Untagged/plain only, as with the other
+// VA-path runs: the behaviour under test is variant- and alignment-independent.
+void testZeroingReuseAfterEvictionRounds()
+{
+    constexpr unsigned minEvictionRounds = 1;
+    constexpr unsigned maxEvictionRounds = 10;
+
+    constexpr size_t multiMegabyteSize = static_cast<size_t>(4) << 20;
+    static_assert(multiMegabyteSize >= vaZeroThreshold,
+                  "evicted-reuse sample should stay on the VA-zeroing path");
+
+    pas_scavenger_suspend();
+
+    static constexpr FaultOrder orders[] = {
+        FaultOrder::Ascending, FaultOrder::Descending, FaultOrder::Shuffled,
+    };
+    static constexpr size_t sizes[] = { vaZeroThreshold, multiMegabyteSize };
+
+    bool evictionWorked = false;
+    for (size_t size : sizes) {
+        for (FaultOrder order : orders) {
+            unsigned rounds = minEvictionRounds
+                + deterministicRandomNumber(maxEvictionRounds - minEvictionRounds + 1);
+            zeroingReuseAfterEvictionRounds(size, order, rounds, evictionWorked);
+        }
+    }
+
+    if (!evictionWorked) {
+        std::cout << "Note: could not evict; pages were only re-read, so this run covers a "
+                  << "narrower set of page states." << std::endl;
+    }
 }
 
 } // anonymous namespace
@@ -800,5 +923,6 @@ void addAllocationZeroingTests()
     ADD_TEST(testLargeZeroingFaultOrder());
     ADD_TEST(testFragmentationReuse());
     ADD_TEST(testFragmentationReuseWithScavenge());
+    ADD_TEST(testZeroingReuseAfterEvictionRounds());
 #endif // PAS_ENABLE_BMALLOC
 }

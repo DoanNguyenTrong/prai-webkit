@@ -47,13 +47,15 @@ public:
     
     const FloatPoint& start() const LIFETIME_BOUND { return m_start; }
     const FloatPoint& end() const LIFETIME_BOUND { return m_end; }
+
+    friend bool operator==(const FloatLine&, const FloatLine&) = default;
     
     float length() const { return m_length; }
 
-    WEBCORE_EXPORT const FloatPoint NODELETE pointAtAbsoluteDistance(float) const;
-    const FloatPoint NODELETE pointAtRelativeDistance(float) const;
-    const FloatLine extendedToBounds(const FloatRect&) const;
-    const std::optional<FloatPoint> NODELETE intersectionWith(const FloatLine&) const;
+    NODELETE WEBCORE_EXPORT const FloatPoint pointAtAbsoluteDistance(float) const;
+    NODELETE const FloatPoint pointAtRelativeDistance(float) const;
+    NODELETE const FloatLine extendedToBounds(const FloatRect&) const;
+    NODELETE const std::optional<FloatPoint> intersectionWith(const FloatLine&) const;
     
 private:
     FloatPoint m_start { 0, 0 };

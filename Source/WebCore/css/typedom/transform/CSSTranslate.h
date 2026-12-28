@@ -41,12 +41,12 @@ public:
     static ExceptionOr<Ref<CSSTranslate>> create(Ref<CSSNumericValue> x, Ref<CSSNumericValue> y, RefPtr<CSSNumericValue> z);
     static ExceptionOr<Ref<CSSTranslate>> create(Ref<const CSSFunctionValue>, Document&);
 
-    const CSSNumericValue& x() const { return m_x.get(); }
-    const CSSNumericValue& y() const { return m_y.get(); }
-    const CSSNumericValue& z() const { return m_z.get(); }
+    const CSSNumericValue& x() const LIFETIME_BOUND { return m_x.get(); }
+    const CSSNumericValue& y() const LIFETIME_BOUND { return m_y.get(); }
+    const CSSNumericValue& z() const LIFETIME_BOUND { return m_z.get(); }
 
-    void setX(Ref<CSSNumericValue> x) { m_x = WTF::move(x); }
-    void setY(Ref<CSSNumericValue> y) { m_y = WTF::move(y); }
+    ExceptionOr<void> setX(Ref<CSSNumericValue>);
+    ExceptionOr<void> setY(Ref<CSSNumericValue>);
     ExceptionOr<void> setZ(Ref<CSSNumericValue>);
     
     void serialize(StringBuilder&) const final;

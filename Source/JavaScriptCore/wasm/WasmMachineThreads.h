@@ -29,7 +29,6 @@
 
 #include "WasmCalleeGroup.h"
 #include "WasmMemory.h"
-#include <wtf/Expected.h>
 #include <wtf/Lock.h>
 #include <wtf/SharedTask.h>
 #include <wtf/ThreadSafeRefCounted.h>
@@ -38,8 +37,17 @@ namespace JSC { namespace Wasm {
 
 void startTrackingCurrentThread();
 
-void resetInstructionCacheOnAllThreads();
-    
+void barrierInstructionCacheOnAllThreads();
+
+// For a thread about to jump to newly published code through a pointer rather than a patched direct branch.
+// Code publication does not synchronize other threads.
+inline void synchronizeCurrentThreadWithCodePublication()
+{
+#if CPU(ARM64)
+    WTF::crossModifyingCodeFence();
+#endif
+}
+
 } } // namespace JSC::Wasm
 
 #else // not ENABLE(WEBASSEMBLY)
@@ -47,7 +55,7 @@ void resetInstructionCacheOnAllThreads();
 namespace JSC { namespace Wasm {
 
 inline void startTrackingCurrentThread() { }
-inline void resetInstructionCacheOnAllThreads() { }
+inline void barrierInstructionCacheOnAllThreads() { }
 
 } } // namespace JSC::Wasm
 

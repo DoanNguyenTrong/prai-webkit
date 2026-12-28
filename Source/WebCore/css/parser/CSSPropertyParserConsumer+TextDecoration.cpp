@@ -40,8 +40,7 @@
 #include "CSSValueList.h"
 #include "CSSValuePair.h"
 
-namespace WebCore {
-namespace CSSPropertyParserHelpers {
+namespace WebCore::CSSPropertyParserHelpers {
 
 static std::optional<CSS::TextShadow> consumeSingleUnresolvedTextShadow(CSSParserTokenRange& range, CSS::PropertyParserState& state)
 {
@@ -55,9 +54,9 @@ static std::optional<CSS::TextShadow> consumeSingleUnresolvedTextShadow(CSSParse
     auto rangeCopy = range;
 
     std::optional<CSS::Color> color;
-    std::optional<CSS::Length<CSS::AllUnzoomed>> x;
-    std::optional<CSS::Length<CSS::AllUnzoomed>> y;
-    std::optional<CSS::Length<CSS::NonnegativeUnzoomed>> blur;
+    std::optional<CSS::Length<>> x;
+    std::optional<CSS::Length<>> y;
+    std::optional<CSS::Length<CSS::Nonnegative>> blur;
 
     auto consumeOptionalColor = [&] -> bool {
         if (color)
@@ -72,14 +71,14 @@ static std::optional<CSS::TextShadow> consumeSingleUnresolvedTextShadow(CSSParse
     auto consumeLengths = [&] -> bool {
         if (x)
             return false;
-        x = MetaConsumer<CSS::Length<CSS::AllUnzoomed>>::consume(rangeCopy, state);
+        x = MetaConsumer<CSS::Length<>>::consume(rangeCopy, state);
         if (!x)
             return false;
-        y = MetaConsumer<CSS::Length<CSS::AllUnzoomed>>::consume(rangeCopy, state);
+        y = MetaConsumer<CSS::Length<>>::consume(rangeCopy, state);
         if (!y)
             return false;
 
-        blur = MetaConsumer<CSS::Length<CSS::NonnegativeUnzoomed>>::consume(rangeCopy, state);
+        blur = MetaConsumer<CSS::Length<CSS::Nonnegative>>::consume(rangeCopy, state);
         return true;
     };
 
@@ -121,7 +120,7 @@ static std::optional<CSS::TextShadowProperty::List> consumeUnresolvedTextShadowL
 
 static std::optional<CSS::TextShadowProperty> consumeUnresolvedTextShadow(CSSParserTokenRange& range, CSS::PropertyParserState& state)
 {
-    if (range.peek().id() == CSSValueNone) {
+    if (range.peek().id() == CSSValueID::None) {
         range.consumeIncludingWhitespace();
         return CSS::TextShadowProperty { CSS::Keyword::None { } };
     }
@@ -140,5 +139,4 @@ RefPtr<CSSValue> consumeTextShadow(CSSParserTokenRange& range, CSS::PropertyPars
     return nullptr;
 }
 
-} // namespace CSSPropertyParserHelpers
-} // namespace WebCore
+} // namespace WebCore::CSSPropertyParserHelpers

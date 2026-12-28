@@ -30,6 +30,7 @@
 #include "FrameInfoData.h"
 #include "WebFrameProxy.h"
 #include "WebPageProxy.h"
+#include "WebProcessProxy.h"
 #include <utility>
 
 namespace API {
@@ -39,8 +40,23 @@ Ref<FrameInfo> FrameInfo::create(WebKit::FrameInfoData&& frameInfoData)
     return adoptRef(*new FrameInfo(WTF::move(frameInfoData)));
 }
 
+WebKit::FrameStateSnapshot FrameInfo::stateSnapshot(const WebKit::FrameInfoData& data)
+{
+    RefPtr frame = WebKit::WebFrameProxy::webFrame(data.frameID);
+    if (!frame)
+        return { };
+
+    if (data.documentID && data.documentID->processIdentifier() != frame->process().coreProcessIdentifier()) {
+        if (auto* formerDocumentSnapshot = frame->formerDocumentSnapshot(data.documentID->processIdentifier()))
+            return *formerDocumentSnapshot;
+    }
+
+    return frame->stateSnapshot();
+}
+
 FrameInfo::FrameInfo(WebKit::FrameInfoData&& data)
-    : m_data(WTF::move(data)) { }
+    : m_data(WTF::move(data))
+    , m_stateSnapshot(stateSnapshot(m_data)) { }
 
 FrameInfo::~FrameInfo() = default;
 
@@ -51,31 +67,19 @@ Ref<FrameHandle> FrameInfo::handle() const
 
 RefPtr<FrameHandle> FrameInfo::parentFrameHandle() const
 {
-    if (!m_data.parentFrameID)
+    if (!m_stateSnapshot.parentFrameID)
         return nullptr;
-    return FrameHandle::create(*m_data.parentFrameID);
-}
-
-WTF::String FrameInfo::title() const
-{
-    auto* page = this->page();
-    if (!page)
-        return { };
-
-    if (auto* frame = WebKit::WebFrameProxy::webFrame(m_data.frameID); frame && frame->page() == page)
-        return frame->title();
-
-    return { };
+    return FrameHandle::create(*m_stateSnapshot.parentFrameID);
 }
 
 const WebKit::WebPageProxy* FrameInfo::page() const
 {
-    return WebKit::WebPageProxy::fromIdentifier(m_data.webPageProxyID);
+    return m_stateSnapshot.page.get();
 }
 
 WebKit::WebPageProxy* FrameInfo::page()
 {
-    return WebKit::WebPageProxy::fromIdentifier(m_data.webPageProxyID);
+    return m_stateSnapshot.page.get();
 }
 
 } // namespace API

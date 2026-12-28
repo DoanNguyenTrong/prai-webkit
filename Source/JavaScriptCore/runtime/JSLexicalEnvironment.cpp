@@ -31,6 +31,7 @@
 
 #include "HeapAnalyzer.h"
 #include "JSCInlines.h"
+#include <wtf/BitVector.h>
 
 namespace JSC {
 
@@ -52,18 +53,37 @@ void JSLexicalEnvironment::analyzeHeap(JSCell* cell, HeapAnalyzer& analyzer)
     auto* thisObject = uncheckedDowncast<JSLexicalEnvironment>(cell);
     Base::analyzeHeap(cell, analyzer);
 
-    ConcurrentJSLocker locker(thisObject->symbolTable()->m_lock);
-    SymbolTable::Map::iterator end = thisObject->symbolTable()->end(locker);
-    for (SymbolTable::Map::iterator it = thisObject->symbolTable()->begin(locker); it != end; ++it) {
-        SymbolTableEntry::Fast entry = it->value;
-        ASSERT(!entry.isNull());
-        ScopeOffset offset = entry.scopeOffset();
-        if (!thisObject->isValidScopeOffset(offset))
-            continue;
+    unsigned scopeSize = thisObject->symbolTable()->scopeSize();
+    BitVector namedOffsets(scopeSize);
+    {
+        ConcurrentJSLocker locker(thisObject->symbolTable()->m_lock);
+        SymbolTable::Map::iterator end = thisObject->symbolTable()->end(locker);
+        for (SymbolTable::Map::iterator it = thisObject->symbolTable()->begin(locker); it != end; ++it) {
+            SymbolTableEntry::Fast entry = it->value;
+            ASSERT(!entry.isNull());
+            ScopeOffset offset = entry.scopeOffset();
+            if (!thisObject->isValidScopeOffset(offset))
+                continue;
 
-        JSValue toValue = thisObject->variableAt(offset).get();
+            namedOffsets.quickSet(offset.offset());
+            JSValue toValue = thisObject->variableAt(offset).get();
+            // Why required: this can run on a GC marking thread, so it can't take a ref, because the object's refcounting isn't thread-safe.
+            // Why safe: the symbol table's lock is held and guards writes, so the RefPtr can't be destroyed or reassigned.
+            if (toValue && toValue.isCell())
+                SUPPRESS_UNCOUNTED_ARG analyzer.analyzeVariableNameEdge(thisObject, toValue.asCell(), it->key.get());
+        }
+    }
+
+    // JSModuleEnvironment::visitChildren does not hide its variables, so it already reports an edge for each of these slots.
+    if (thisObject->isModuleScope())
+        return;
+
+    for (unsigned i = 0; i < scopeSize; ++i) {
+        if (namedOffsets.quickGet(i))
+            continue;
+        JSValue toValue = thisObject->variableAt(ScopeOffset(i)).get();
         if (toValue && toValue.isCell())
-            analyzer.analyzeVariableNameEdge(thisObject, toValue.asCell(), it->key.get());
+            analyzer.analyzeEdge(thisObject, toValue.asCell(), RootMarkReason::None);
     }
 }
 
@@ -132,8 +152,7 @@ bool JSLexicalEnvironment::put(JSCell* cell, JSGlobalObject* globalObject, Prope
 
 bool JSLexicalEnvironment::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, DeletePropertySlot& slot)
 {
-    VM& vm = globalObject->vm();
-    if (propertyName == vm.propertyNames->arguments)
+    if (propertyName == Identifiers::argumentsAtom())
         return false;
 
     return Base::deleteProperty(cell, globalObject, propertyName, slot);

@@ -41,7 +41,7 @@ public:
         RenderingResourceIdentifier
     >;
 
-    SourceImage(ImageVariant&&);
+    SourceImage(ImageVariant&&, bool renderingTaintsOrigin = false);
 
     SourceImage(const SourceImage&);
     SourceImage(SourceImage&&);
@@ -51,17 +51,21 @@ public:
 
     bool operator==(const SourceImage&) const;
 
-    NativeImage* nativeImageIfExists() const;
+    bool renderingTaintsOrigin() const;
+
+    NODELETE NativeImage* nativeImageIfExists() const;
     NativeImage* nativeImage() const;
 
-    ImageBuffer* imageBufferIfExists() const;
+    NODELETE ImageBuffer* imageBufferIfExists() const;
     ImageBuffer* imageBuffer() const;
 
+    bool isResolved() const;
     RenderingResourceIdentifier imageIdentifier() const;
     IntSize size() const;
 
 private:
     ImageVariant m_imageVariant;
+    bool m_renderingTaintsOrigin { false };
     mutable std::optional<ImageVariant> m_transformedImageVariant;
 };
 

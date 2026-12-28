@@ -20,7 +20,7 @@
 #include "config.h"
 #include "TextureMapperAnimation.h"
 
-#if USE(TEXTURE_MAPPER)
+#if USE(TEXTURE_MAPPER) || USE(COORDINATED_GRAPHICS)
 
 #include "AnimationUtilities.h"
 #include "GraphicsLayerAnimationValue.h"
@@ -55,8 +55,7 @@ static FilterOperations applyFilterAnimation(const FilterOperations& from, const
     size_t toSize = to.size();
     size_t size = std::max(fromSize, toSize);
 
-    Vector<Ref<FilterOperation>> operations;
-    operations.reserveInitialCapacity(size);
+    Vector<Ref<FilterOperation>> operations(ReserveCapacityTag { }, size);
 
     for (size_t i = 0; i < size; i++) {
         RefPtr<FilterOperation> fromOp = (i < fromSize) ? from[i].ptr() : nullptr;
@@ -145,7 +144,7 @@ static TransformationMatrix applyTransformAnimation(const TransformOperations& f
 }
 
 TextureMapperAnimation::TextureMapperAnimation(const String& name, const GraphicsLayerKeyframeValueList& keyframes, const GraphicsLayerAnimation& animation, MonotonicTime startTime, Seconds pauseTime, State state)
-    : m_name(name.isSafeToSendToAnotherThread() ? name : name.isolatedCopy())
+    : m_name(name)
     , m_keyframes(keyframes)
     , m_timingFunction(animation.timingFunction()->clone())
     , m_defaultTimingFunctionForKeyframes(animation.defaultTimingFunctionForKeyframes() ? animation.defaultTimingFunctionForKeyframes()->clone() : RefPtr<TimingFunction> { })
@@ -162,7 +161,7 @@ TextureMapperAnimation::TextureMapperAnimation(const String& name, const Graphic
 }
 
 TextureMapperAnimation::TextureMapperAnimation(const TextureMapperAnimation& other)
-    : m_name(other.m_name.isSafeToSendToAnotherThread() ? other.m_name : other.m_name.isolatedCopy())
+    : m_name(other.m_name)
     , m_keyframes(other.m_keyframes)
     , m_timingFunction(other.m_timingFunction->clone())
     , m_defaultTimingFunctionForKeyframes(other.m_defaultTimingFunctionForKeyframes ? other.m_defaultTimingFunctionForKeyframes->clone() : RefPtr<TimingFunction> { })
@@ -180,7 +179,7 @@ TextureMapperAnimation::TextureMapperAnimation(const TextureMapperAnimation& oth
 
 TextureMapperAnimation& TextureMapperAnimation::operator=(const TextureMapperAnimation& other)
 {
-    m_name = other.m_name.isSafeToSendToAnotherThread() ? other.m_name : other.m_name.isolatedCopy();
+    m_name = other.m_name;
     m_keyframes = other.m_keyframes;
     m_timingFunction = other.m_timingFunction->clone();
     m_defaultTimingFunctionForKeyframes = other.m_defaultTimingFunctionForKeyframes ? other.m_defaultTimingFunctionForKeyframes->clone() : RefPtr<TimingFunction> { };
@@ -350,20 +349,6 @@ void TextureMapperAnimations::pause(const String& name, Seconds offset)
     }
 }
 
-void TextureMapperAnimations::suspend(MonotonicTime time)
-{
-    // FIXME: This seems wrong. `pause` takes time offset (Seconds), not MonotonicTime.
-    // https://bugs.webkit.org/show_bug.cgi?id=183112
-    for (auto& animation : m_animations)
-        animation.pause(time.secondsSinceEpoch());
-}
-
-void TextureMapperAnimations::resume()
-{
-    for (auto& animation : m_animations)
-        animation.resume();
-}
-
 void TextureMapperAnimations::apply(TextureMapperAnimation::ApplicationResult& applicationResults, MonotonicTime time, TextureMapperAnimation::KeepInternalState keepInternalState)
 {
     Vector<TextureMapperAnimation*> translateAnimations;
@@ -466,4 +451,4 @@ bool TextureMapperAnimations::hasRunningTransformAnimations() const
 
 } // namespace WebCore
 
-#endif // USE(TEXTURE_MAPPER)
+#endif // USE(TEXTURE_MAPPER) || USE(COORDINATED_GRAPHICS)

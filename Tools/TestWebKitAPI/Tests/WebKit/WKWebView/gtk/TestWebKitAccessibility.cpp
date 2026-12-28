@@ -21,6 +21,8 @@
 
 #include "WebViewTest.h"
 #include <wtf/MonotonicTime.h>
+#include <wtf/glib/GLibExtras.h>
+#include <wtf/glib/GSpanExtras.h>
 
 // The libatspi headers don't use G_BEGIN_DECLS
 extern "C" {
@@ -59,6 +61,8 @@ public:
         Test::addLogFatalFlag(G_LOG_LEVEL_WARNING);
         for (int i = childCount - 1; i >= 0; --i)  {
             GRefPtr<AtspiAccessible> current = adoptGRef(atspi_accessible_get_child_at_index(desktop.get(), i, nullptr));
+            if (!current)
+                continue;
             GUniquePtr<char> name(atspi_accessible_get_name(current.get(), nullptr));
             if (!g_strcmp0(name.get(), "TestWebKitAccessibility"))
                 return current;
@@ -93,19 +97,24 @@ public:
         return parent ? adoptGRef(atspi_accessible_get_parent(parent.get(), nullptr)) : nullptr;
     }
 
-    void waitUntilChildrenRemoved(AtspiAccessible* accessible)
+    void waitUntilLoadFinished()
     {
-        m_eventSource = accessible;
-        GRefPtr<AtspiEventListener> listener = adoptGRef(atspi_event_listener_new(
-            [](AtspiEvent* event, gpointer userData) {
-                auto* test = static_cast<AccessibilityTest*>(userData);
-                if (event->source == test->m_eventSource)
-                    g_main_loop_quit(test->m_mainLoop);
-        }, this, nullptr));
-        atspi_event_listener_register(listener.get(), "object:children-changed:remove", nullptr);
-        g_main_loop_run(m_mainLoop);
-        atspi_event_listener_deregister(listener.get(), "object:children-changed:remove", nullptr);
-        m_eventSource = nullptr;
+        WebViewTest::waitUntilLoadFinished();
+
+        bool childrenAdded = false;
+        GRefPtr<AtspiEventListener> listener = adoptGRef(atspi_event_listener_new([](AtspiEvent*, gpointer userData) {
+            *static_cast<bool*>(userData) = true;
+        }, &childrenAdded, nullptr));
+        atspi_event_listener_register(listener.get(), "object:children-changed:add", nullptr);
+        while (true) {
+            auto testApp = findTestApplication();
+            if (testApp && findDocumentWeb(testApp.get()))
+                break;
+            while (!childrenAdded)
+                g_main_context_iteration(nullptr, TRUE);
+            childrenAdded = false;
+        }
+        atspi_event_listener_deregister(listener.get(), "object:children-changed:add", nullptr);
     }
 
     static bool accessibleApplicationIsTestProgram(AtspiAccessible* accessible)
@@ -129,7 +138,7 @@ public:
         return m_eventMonitor.source.value() == event->source;
     }
 
-    void startEventMonitor(std::optional<AtspiAccessible*> source, Vector<CString>&& events)
+    void startEventMonitor(std::optional<AtspiAccessible*> source, Vector<ASCIILiteral>&& events)
     {
         m_eventMonitor.source = source;
         m_eventMonitor.eventTypes = WTF::move(events);
@@ -140,7 +149,16 @@ public:
         }, this, nullptr));
 
         for (const auto& event : m_eventMonitor.eventTypes)
-            atspi_event_listener_register(m_eventMonitor.listener.get(), event.data(), nullptr);
+            atspi_event_listener_register(m_eventMonitor.listener.get(), event.characters(), nullptr);
+
+        if (source && source.value()) {
+            // Applications emit events only for listeners the registry told them about. This uncached call
+            // returns after the application has handled that notification, so events triggered from now on
+            // are emitted even when they go through WebKit IPC instead of the a11y bus.
+            GRefPtr<GArray> relations = adoptGRef(atspi_accessible_get_relation_set(source.value(), nullptr));
+            for (auto* relation : span<AtspiRelation*>(relations))
+                g_object_unref(relation);
+        }
     }
 
     Vector<UniqueAtspiEvent> stopEventMonitor(unsigned expectedEvents, std::optional<Seconds> timeout = std::nullopt)
@@ -152,7 +170,7 @@ public:
 
         auto events = WTF::move(m_eventMonitor.events);
         for (const auto& event : m_eventMonitor.eventTypes)
-            atspi_event_listener_deregister(m_eventMonitor.listener.get(), event.data(), nullptr);
+            atspi_event_listener_deregister(m_eventMonitor.listener.get(), event.characters(), nullptr);
         m_eventMonitor = { nullptr, { }, { }, nullptr };
         return events;
     }
@@ -182,11 +200,9 @@ public:
     }
 
 private:
-    AtspiAccessible* m_eventSource { nullptr };
-
     struct {
         GRefPtr<AtspiEventListener> listener;
-        Vector<CString> eventTypes;
+        Vector<ASCIILiteral> eventTypes;
         Vector<UniqueAtspiEvent> events;
         std::optional<AtspiAccessible*> source;
     } m_eventMonitor;
@@ -252,6 +268,9 @@ static void testAccessibleBasicHierarchy(AccessibilityTest* test, gconstpointer)
     name.reset(atspi_accessible_get_localized_role_name(link.get(), nullptr));
     g_assert_cmpstr(name.get(), ==, "link");
 
+    // Check that children-changed::remove is emitted on the root object on navigation,
+    // and the a11y hierarchy is updated.
+    test->startEventMonitor(rootObject.get(), { "object:children-changed:remove"_s });
     test->loadHtml(
         "<html>"
         "  <body>"
@@ -260,9 +279,9 @@ static void testAccessibleBasicHierarchy(AccessibilityTest* test, gconstpointer)
         "  </body>"
         "</html>",
         nullptr);
-    // Check that children-changed::remove is emitted on the root object on navigation,
-    // and the a11y hierarchy is updated.
-    test->waitUntilChildrenRemoved(rootObject.get());
+    test->waitUntilLoadFinished();
+    auto events = test->stopEventMonitor(1);
+    g_assert_false(events.isEmpty());
 
     documentWeb = test->findDocumentWeb(testApp.get());
     g_assert_true(ATSPI_IS_ACCESSIBLE(documentWeb.get()));
@@ -343,7 +362,7 @@ static void testAccessibleChildrenChanged(AccessibilityTest* test, gconstpointer
     g_assert_cmpint(atspi_accessible_get_child_count(bar.get(), nullptr), ==, 0);
 
     // Add a new paragraph.
-    test->startEventMonitor(documentWeb.get(), { "object:children-changed:add", "object:children-changed:remove" });
+    test->startEventMonitor(documentWeb.get(), { "object:children-changed:add"_s, "object:children-changed:remove"_s });
     test->runJavaScriptAndWaitUntilFinished("let p = document.createElement('p'); p.innerText = 'Baz'; document.getElementById('parent').appendChild(p);", nullptr);
     auto events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -365,7 +384,7 @@ static void testAccessibleChildrenChanged(AccessibilityTest* test, gconstpointer
     events = { };
 
     // Remove one of the paragraphs.
-    test->startEventMonitor(documentWeb.get(), { "object:children-changed:add", "object:children-changed:remove" });
+    test->startEventMonitor(documentWeb.get(), { "object:children-changed:add"_s, "object:children-changed:remove"_s });
     test->runJavaScriptAndWaitUntilFinished("let div = document.getElementById('parent'); div.removeChild(div.children[0]);", nullptr);
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -384,7 +403,7 @@ static void testAccessibleChildrenChanged(AccessibilityTest* test, gconstpointer
     events = { };
 
     // Set a role. It causes removing and recreating the node with the new role.
-    test->startEventMonitor(documentWeb.get(), { "object:children-changed:add", "object:children-changed:remove" });
+    test->startEventMonitor(documentWeb.get(), { "object:children-changed:add"_s, "object:children-changed:remove"_s });
     test->runJavaScriptAndWaitUntilFinished("document.getElementById('parent').children[0].role='button'", nullptr);
     events = test->stopEventMonitor(2);
     g_assert_cmpuint(events.size(), ==, 2);
@@ -400,7 +419,7 @@ static void testAccessibleChildrenChanged(AccessibilityTest* test, gconstpointer
     events = { };
 
     // Remove the container.
-    test->startEventMonitor(documentWeb.get(), { "object:children-changed:add", "object:children-changed:remove" });
+    test->startEventMonitor(documentWeb.get(), { "object:children-changed:add"_s, "object:children-changed:remove"_s });
     test->runJavaScriptAndWaitUntilFinished("document.getElementById('grandparent').removeChild(document.getElementById('parent'));", nullptr);
     events = test->stopEventMonitor(2);
     g_assert_cmpuint(events.size(), ==, 2);
@@ -489,6 +508,10 @@ static void testAccessibleState(AccessibilityTest* test, gconstpointer)
         "</html>",
         nullptr);
     test->waitUntilLoadFinished();
+    test->runAsyncJavaScriptFunctionInWorldAndWaitUntilFinished(
+        "while (document.activeElement?.tagName !== 'TEXTAREA')"
+        "    await new Promise(requestAnimationFrame);",
+        nullptr, nullptr, nullptr);
 
     auto testApp = test->findTestApplication();
     g_assert_true(ATSPI_IS_ACCESSIBLE(testApp.get()));
@@ -660,7 +683,7 @@ static void testAccessibleStateChangedFocus(AccessibilityTest* test, gconstpoint
     auto documentWeb = test->findDocumentWeb(testApp.get());
     g_assert_true(ATSPI_IS_ACCESSIBLE(documentWeb.get()));
 
-    test->startEventMonitor(nullptr, { "object:state-changed" });
+    test->startEventMonitor(nullptr, { "object:state-changed:focused"_s });
     test->runJavaScriptAndWaitUntilFinished(
         "container=document.getElementById('container');"
         "var i = document.createElement('div');"
@@ -706,7 +729,7 @@ static void testAccessibleStateChanged(AccessibilityTest* test, gconstpointer)
     unsigned nextChild = 0;
     auto checkbox = adoptGRef(atspi_accessible_get_child_at_index(section.get(), nextChild++, nullptr));
     g_assert_true(ATSPI_IS_ACCESSIBLE(checkbox.get()));
-    test->startEventMonitor(checkbox.get(), { "object:state-changed" });
+    test->startEventMonitor(checkbox.get(), { "object:state-changed"_s });
     test->runJavaScriptAndWaitUntilFinished("document.getElementById('check').checked = true;", nullptr);
     auto events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -716,7 +739,7 @@ static void testAccessibleStateChanged(AccessibilityTest* test, gconstpointer)
 
     auto toggleButton = adoptGRef(atspi_accessible_get_child_at_index(section.get(), nextChild++, nullptr));
     g_assert_true(ATSPI_IS_ACCESSIBLE(toggleButton.get()));
-    test->startEventMonitor(toggleButton.get(), { "object:state-changed" });
+    test->startEventMonitor(toggleButton.get(), { "object:state-changed"_s });
     test->runJavaScriptAndWaitUntilFinished("document.getElementById('toggle').ariaPressed = false;", nullptr);
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -726,7 +749,7 @@ static void testAccessibleStateChanged(AccessibilityTest* test, gconstpointer)
 
     auto entry = adoptGRef(atspi_accessible_get_child_at_index(section.get(), nextChild++, nullptr));
     g_assert_true(ATSPI_IS_ACCESSIBLE(entry.get()));
-    test->startEventMonitor(entry.get(), { "object:state-changed" });
+    test->startEventMonitor(entry.get(), { "object:state-changed"_s });
     test->runJavaScriptAndWaitUntilFinished("let e = document.getElementById('entry'); e.ariaRequired = true; e.focus();", nullptr);
     events = test->stopEventMonitor(2);
     g_assert_cmpuint(events.size(), ==, 2);
@@ -753,7 +776,7 @@ static void testAccessibleStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_true(ATSPI_IS_ACCESSIBLE(option2.get()));
     g_assert_false(AccessibilityTest::isSelected(option1.get()));
     g_assert_false(AccessibilityTest::isSelected(option2.get()));
-    test->startEventMonitor(option1.get(), { "object:state-changed" });
+    test->startEventMonitor(option1.get(), { "object:state-changed"_s });
     test->runJavaScriptAndWaitUntilFinished("document.getElementById('list').selectedIndex = 0;", nullptr);
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -762,7 +785,7 @@ static void testAccessibleStateChanged(AccessibilityTest* test, gconstpointer)
     events = { };
     g_assert_true(AccessibilityTest::isSelected(option1.get()));
     g_assert_false(AccessibilityTest::isSelected(option2.get()));
-    test->startEventMonitor(option1.get(), { "object:state-changed" });
+    test->startEventMonitor(option1.get(), { "object:state-changed"_s });
     test->runJavaScriptAndWaitUntilFinished("document.getElementById('list').selectedIndex = 1;", nullptr);
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -783,7 +806,7 @@ static void testAccessibleStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_true(ATSPI_IS_ACCESSIBLE(option2.get()));
     g_assert_true(AccessibilityTest::isSelected(option1.get()));
     g_assert_false(AccessibilityTest::isSelected(option2.get()));
-    test->startEventMonitor(option2.get(), { "object:state-changed" });
+    test->startEventMonitor(option2.get(), { "object:state-changed"_s });
     test->runJavaScriptAndWaitUntilFinished("document.getElementById('combo').selectedIndex = 1;", nullptr);
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -792,7 +815,7 @@ static void testAccessibleStateChanged(AccessibilityTest* test, gconstpointer)
     events = { };
     g_assert_true(AccessibilityTest::isSelected(option2.get()));
     g_assert_false(AccessibilityTest::isSelected(option1.get()));
-    test->startEventMonitor(option2.get(), { "object:state-changed" });
+    test->startEventMonitor(option2.get(), { "object:state-changed"_s });
     test->runJavaScriptAndWaitUntilFinished("document.getElementById('combo').selectedIndex = 0", nullptr);
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -805,7 +828,7 @@ static void testAccessibleStateChanged(AccessibilityTest* test, gconstpointer)
 
 static void testAccessibleEventListener(AccessibilityTest* test, gconstpointer)
 {
-    test->startEventMonitor(nullptr, { "object:state-changed:focused" });
+    test->startEventMonitor(nullptr, { "object:state-changed:focused"_s });
     test->showInWindow();
     test->loadHtml(
         "<html>"
@@ -825,11 +848,11 @@ static void testAccessibleEventListener(AccessibilityTest* test, gconstpointer)
     g_assert_true(ATSPI_IS_ACCESSIBLE(entry));
     g_assert_cmpint(atspi_accessible_get_role(entry, nullptr), ==, ATSPI_ROLE_ENTRY);
 
-    auto panel = adoptGRef(atspi_accessible_get_parent(entry, nullptr));
-    g_assert_true(ATSPI_IS_ACCESSIBLE(panel.get()));
-    g_assert_cmpint(atspi_accessible_get_role(panel.get(), nullptr), ==, ATSPI_ROLE_PANEL);
+    GRefPtr<AtspiAccessible> section = adoptGRef(atspi_accessible_get_parent(entry, nullptr));
+    g_assert_true(ATSPI_IS_ACCESSIBLE(section.get()));
+    g_assert_cmpint(atspi_accessible_get_role(section.get(), nullptr), ==, ATSPI_ROLE_SECTION);
 
-    auto documentWeb = adoptGRef(atspi_accessible_get_parent(panel.get(), nullptr));
+    GRefPtr<AtspiAccessible> documentWeb = adoptGRef(atspi_accessible_get_parent(section.get(), nullptr));
     g_assert_true(ATSPI_IS_ACCESSIBLE(documentWeb.get()));
     g_assert_cmpint(atspi_accessible_get_role(documentWeb.get(), nullptr), ==, ATSPI_ROLE_DOCUMENT_WEB);
 
@@ -844,7 +867,7 @@ static void testAccessibleEventListener(AccessibilityTest* test, gconstpointer)
 
 static void testAccessibleListMarkers(AccessibilityTest* test, gconstpointer)
 {
-    GUniquePtr<char> baseDir(g_strdup_printf("file://%s/", Test::getResourcesDir().data()));
+    GUniquePtr<char> baseDir(SAFE_G_STRDUP_PRINTF("file://%s/", Test::getResourcesDir()));
     test->showInWindow(800, 600);
     test->loadHtml(
         "<html>"
@@ -914,7 +937,7 @@ static void testAccessibleListMarkers(AccessibilityTest* test, gconstpointer)
 static void testComponentHitTest(AccessibilityTest* test, gconstpointer)
 {
     test->showInWindow();
-    GUniquePtr<char> baseDir(g_strdup_printf("file://%s/", Test::getResourcesDir().data()));
+    GUniquePtr<char> baseDir(SAFE_G_STRDUP_PRINTF("file://%s/", Test::getResourcesDir()));
     test->loadHtml(
         "<html>"
         "  <body>"
@@ -959,7 +982,7 @@ static void testComponentHitTest(AccessibilityTest* test, gconstpointer)
 static void testComponentScrollTo(AccessibilityTest* test, gconstpointer)
 {
     test->showInWindow(640, 480);
-    GUniquePtr<char> baseDir(g_strdup_printf("file://%s/", Test::getResourcesDir().data()));
+    GUniquePtr<char> baseDir(SAFE_G_STRDUP_PRINTF("file://%s/", Test::getResourcesDir()));
     test->loadHtml(
         "<html>"
         "  <body>"
@@ -1569,7 +1592,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     // Text caret moved.
     auto p = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 0, nullptr));
     g_assert_true(ATSPI_IS_TEXT(p.get()));
-    test->startEventMonitor(p.get(), { "object:text-caret-moved" });
+    test->startEventMonitor(p.get(), { "object:text-caret-moved"_s });
     g_assert_true(atspi_text_set_caret_offset(ATSPI_TEXT(p.get()), 10, nullptr));
     auto events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -1581,7 +1604,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_cmpint(atspi_accessible_get_child_count(section.get(), nullptr), ==, 1);
     auto input = adoptGRef(atspi_accessible_get_child_at_index(section.get(), 0, nullptr));
     g_assert_true(ATSPI_IS_TEXT(input.get()));
-    test->startEventMonitor(input.get(), { "object:text-caret-moved" });
+    test->startEventMonitor(input.get(), { "object:text-caret-moved"_s });
     g_assert_true(atspi_text_set_caret_offset(ATSPI_TEXT(input.get()), 5, nullptr));
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -1590,7 +1613,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
 
     auto div = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 2, nullptr));
     g_assert_true(ATSPI_IS_TEXT(div.get()));
-    test->startEventMonitor(div.get(), { "object:text-caret-moved" });
+    test->startEventMonitor(div.get(), { "object:text-caret-moved"_s });
     g_assert_true(atspi_text_set_caret_offset(ATSPI_TEXT(div.get()), 15, nullptr));
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -1602,7 +1625,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_cmpint(atspi_accessible_get_child_count(section.get(), nullptr), ==, 1);
     auto password = adoptGRef(atspi_accessible_get_child_at_index(section.get(), 0, nullptr));
     g_assert_true(ATSPI_IS_TEXT(password.get()));
-    test->startEventMonitor(password.get(), { "object:text-caret-moved" });
+    test->startEventMonitor(password.get(), { "object:text-caret-moved"_s });
     g_assert_true(atspi_text_set_caret_offset(ATSPI_TEXT(password.get()), 2, nullptr));
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -1610,7 +1633,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_cmpuint(events[0]->detail1, ==, 2);
 
     // Selection changed.
-    test->startEventMonitor(p.get(), { "object:text-selection-changed", "object:text-caret-moved" });
+    test->startEventMonitor(p.get(), { "object:text-selection-changed"_s, "object:text-caret-moved"_s });
     g_assert_true(atspi_text_set_selection(ATSPI_TEXT(p.get()), 0, 10, 15, nullptr));
     events = test->stopEventMonitor(2);
     g_assert_cmpuint(events.size(), ==, 2);
@@ -1619,7 +1642,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_cmpuint(event->detail1, ==, 15);
     g_assert_nonnull(AccessibilityTest::findEvent(events, "object:text-selection-changed"));
 
-    test->startEventMonitor(input.get(), { "object:text-selection-changed", "object:text-caret-moved" });
+    test->startEventMonitor(input.get(), { "object:text-selection-changed"_s, "object:text-caret-moved"_s });
     g_assert_true(atspi_text_set_selection(ATSPI_TEXT(input.get()), 0, 5, 10, nullptr));
     events = test->stopEventMonitor(2);
     g_assert_cmpuint(events.size(), ==, 2);
@@ -1628,7 +1651,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_cmpuint(event->detail1, ==, 10);
     g_assert_nonnull(AccessibilityTest::findEvent(events, "object:text-selection-changed"));
 
-    test->startEventMonitor(div.get(), { "object:text-selection-changed", "object:text-caret-moved" });
+    test->startEventMonitor(div.get(), { "object:text-selection-changed"_s, "object:text-caret-moved"_s });
     g_assert_true(atspi_text_set_selection(ATSPI_TEXT(div.get()), 0, 15, 18, nullptr));
     events = test->stopEventMonitor(2);
     g_assert_cmpuint(events.size(), ==, 2);
@@ -1637,7 +1660,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_cmpuint(event->detail1, ==, 18);
     g_assert_nonnull(AccessibilityTest::findEvent(events, "object:text-selection-changed"));
 
-    test->startEventMonitor(password.get(), { "object:text-selection-changed", "object:text-caret-moved" });
+    test->startEventMonitor(password.get(), { "object:text-selection-changed"_s, "object:text-caret-moved"_s });
     g_assert_true(atspi_text_set_selection(ATSPI_TEXT(password.get()), 0, 2, 3, nullptr));
     events = test->stopEventMonitor(2);
     g_assert_cmpuint(events.size(), ==, 2);
@@ -1648,7 +1671,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
 
     // Text changed.
     g_assert_true(atspi_text_set_caret_offset(ATSPI_TEXT(input.get()), 5, nullptr));
-    test->startEventMonitor(input.get(), { "object:text-changed:insert", "object:text-changed:delete" });
+    test->startEventMonitor(input.get(), { "object:text-changed:insert"_s, "object:text-changed:delete"_s });
     test->keyStroke(GDK_KEY_a);
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -1658,7 +1681,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_true(G_VALUE_HOLDS_STRING(&events[0]->any_data));
     g_assert_cmpstr(g_value_get_string(&events[0]->any_data), ==, "a");
     g_assert_true(atspi_text_set_caret_offset(ATSPI_TEXT(input.get()), 0, nullptr));
-    test->startEventMonitor(input.get(), { "object:text-changed:insert", "object:text-changed:delete" });
+    test->startEventMonitor(input.get(), { "object:text-changed:insert"_s, "object:text-changed:delete"_s });
     test->keyStroke(GDK_KEY_Delete);
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -1669,7 +1692,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_cmpstr(g_value_get_string(&events[0]->any_data), ==, "T");
 
     g_assert_true(atspi_text_set_caret_offset(ATSPI_TEXT(div.get()), 10, nullptr));
-    test->startEventMonitor(div.get(), { "object:text-changed:insert", "object:text-changed:delete" });
+    test->startEventMonitor(div.get(), { "object:text-changed:insert"_s, "object:text-changed:delete"_s });
     test->keyStroke(GDK_KEY_b);
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -1679,7 +1702,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_true(G_VALUE_HOLDS_STRING(&events[0]->any_data));
     g_assert_cmpstr(g_value_get_string(&events[0]->any_data), ==, "b");
     g_assert_true(atspi_text_set_caret_offset(ATSPI_TEXT(div.get()), 15, nullptr));
-    test->startEventMonitor(div.get(), { "object:text-changed:insert", "object:text-changed:delete" });
+    test->startEventMonitor(div.get(), { "object:text-changed:insert"_s, "object:text-changed:delete"_s });
     test->keyStroke(GDK_KEY_BackSpace);
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -1690,7 +1713,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_cmpstr(g_value_get_string(&events[0]->any_data), ==, "n");
 
     g_assert_true(atspi_text_set_caret_offset(ATSPI_TEXT(password.get()), 2, nullptr));
-    test->startEventMonitor(password.get(), { "object:text-changed:insert", "object:text-changed:delete" });
+    test->startEventMonitor(password.get(), { "object:text-changed:insert"_s, "object:text-changed:delete"_s });
     test->keyStroke(GDK_KEY_a);
     events = test->stopEventMonitor(1);
     g_assert_cmpstr(events[0]->type, ==, "object:text-changed:insert");
@@ -1698,7 +1721,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_cmpuint(events[0]->detail2, ==, 1);
     g_assert_true(G_VALUE_HOLDS_STRING(&events[0]->any_data));
     g_assert_cmpstr(g_value_get_string(&events[0]->any_data), ==, "•");
-    test->startEventMonitor(password.get(), { "object:text-changed:insert", "object:text-changed:delete" });
+    test->startEventMonitor(password.get(), { "object:text-changed:insert"_s, "object:text-changed:delete"_s });
     test->keyStroke(GDK_KEY_BackSpace);
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -1710,7 +1733,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
 
     // Text replaced.
     g_assert_true(atspi_text_set_selection(ATSPI_TEXT(input.get()), 0, 5, 10, nullptr));
-    test->startEventMonitor(input.get(), { "object:text-changed:insert", "object:text-changed:delete" });
+    test->startEventMonitor(input.get(), { "object:text-changed:insert"_s, "object:text-changed:delete"_s });
     test->keyStroke(GDK_KEY_c);
     events = test->stopEventMonitor(2);
     g_assert_cmpuint(events.size(), ==, 2);
@@ -1726,7 +1749,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_cmpstr(g_value_get_string(&events[1]->any_data), ==, "c");
 
     g_assert_true(atspi_text_set_selection(ATSPI_TEXT(div.get()), 0, 10, 18, nullptr));
-    test->startEventMonitor(div.get(), { "object:text-changed:insert", "object:text-changed:delete" });
+    test->startEventMonitor(div.get(), { "object:text-changed:insert"_s, "object:text-changed:delete"_s });
     test->keyStroke(GDK_KEY_Delete);
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -1737,7 +1760,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_cmpstr(g_value_get_string(&events[0]->any_data), ==, "bntet ed");
 
     g_assert_true(atspi_text_set_selection(ATSPI_TEXT(password.get()), 0, 0, 3, nullptr));
-    test->startEventMonitor(password.get(), { "object:text-changed:insert", "object:text-changed:delete" });
+    test->startEventMonitor(password.get(), { "object:text-changed:insert"_s, "object:text-changed:delete"_s });
     test->keyStroke(GDK_KEY_z);
     events = test->stopEventMonitor(2);
     g_assert_cmpuint(events.size(), ==, 2);
@@ -1753,7 +1776,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_cmpstr(g_value_get_string(&events[1]->any_data), ==, "•");
 
     // Text input value changed.
-    test->startEventMonitor(input.get(), { "object:text-changed:insert", "object:text-changed:delete" });
+    test->startEventMonitor(input.get(), { "object:text-changed:insert"_s, "object:text-changed:delete"_s });
     test->runJavaScriptAndWaitUntilFinished("document.getElementsByTagName('input')[0].value = 'foo';", nullptr);
     events = test->stopEventMonitor(2);
     g_assert_cmpuint(events.size(), ==, 2);
@@ -1768,7 +1791,7 @@ static void testTextStateChanged(AccessibilityTest* test, gconstpointer)
     g_assert_true(G_VALUE_HOLDS_STRING(&events[1]->any_data));
     g_assert_cmpstr(g_value_get_string(&events[1]->any_data), ==, "foo");
 
-    test->startEventMonitor(password.get(), { "object:text-changed:insert", "object:text-changed:delete" });
+    test->startEventMonitor(password.get(), { "object:text-changed:insert"_s, "object:text-changed:delete"_s });
     test->runJavaScriptAndWaitUntilFinished("document.getElementsByTagName('input')[1].value = '7890';", nullptr);
     events = test->stopEventMonitor(2);
     g_assert_cmpuint(events.size(), ==, 2);
@@ -2000,6 +2023,229 @@ static void testTextListMarkers(AccessibilityTest* test, gconstpointer)
     g_assert_cmpstr(text.get(), ==, "1. ");
 }
 
+static void testTextForRangeSimple(AccessibilityTest* test, gconstpointer)
+{
+    test->showInWindow(800, 600);
+    test->loadHtml(
+        "<html>"
+        "  <body>"
+        "    <p id='content'>This is a test.</p>Hello world.<br><font color='#00cc00'>This sentence is green.</font><br>This one is not."
+        "  </body>"
+        "</html>",
+        nullptr);
+    test->waitUntilLoadFinished();
+
+    auto testApp = test->findTestApplication();
+    g_assert_true(ATSPI_IS_ACCESSIBLE(testApp.get()));
+
+    auto documentWeb = test->findDocumentWeb(testApp.get());
+    g_assert_true(ATSPI_IS_ACCESSIBLE(documentWeb.get()));
+    g_assert_cmpint(atspi_accessible_get_child_count(documentWeb.get(), nullptr), ==, 2);
+
+    GRefPtr<AtspiAccessible> p = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 0, nullptr));
+    g_assert_true(ATSPI_IS_TEXT(p.get()));
+    g_assert_cmpint(atspi_accessible_get_role(p.get(), nullptr), ==, ATSPI_ROLE_PARAGRAPH);
+    g_assert_cmpint(atspi_text_get_character_count(ATSPI_TEXT(p.get()), nullptr), ==, 15);
+    GUniquePtr<char> text(atspi_text_get_text(ATSPI_TEXT(p.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "This is a test.");
+    text.reset(atspi_text_get_text(ATSPI_TEXT(p.get()), 0, 4, nullptr));
+    g_assert_cmpstr(text.get(), ==, "This");
+
+    GRefPtr<AtspiAccessible> block = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 1, nullptr));
+    g_assert_true(ATSPI_IS_TEXT(block.get()));
+    g_assert_cmpint(atspi_text_get_character_count(ATSPI_TEXT(block.get()), nullptr), ==, 53);
+    text.reset(atspi_text_get_text(ATSPI_TEXT(block.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "Hello world.\nThis sentence is green.\nThis one is not.");
+    text.reset(atspi_text_get_text(ATSPI_TEXT(block.get()), 0, 12, nullptr));
+    g_assert_cmpstr(text.get(), ==, "Hello world.");
+    text.reset(atspi_text_get_text(ATSPI_TEXT(block.get()), 13, 36, nullptr));
+    g_assert_cmpstr(text.get(), ==, "This sentence is green.");
+}
+
+static void testTextForRangeEmbeddedObjects(AccessibilityTest* test, gconstpointer)
+{
+    test->showInWindow(800, 600);
+    test->loadHtml(
+        "<html>"
+        "  <body>"
+        "    <p>Choose: <input type='checkbox' value='foo'/>foo <input type='checkbox' value='bar'/>bar (pick one)</p>"
+        "    <p>Choose: <select name='foo'><option>bar</option><option>baz</option></select> (pick one)</p>"
+        "    <p><input type='button' name='foobarbutton' value='foobar'/></p>"
+        "  </body>"
+        "</html>",
+        nullptr);
+    test->waitUntilLoadFinished();
+
+    auto testApp = test->findTestApplication();
+    g_assert_true(ATSPI_IS_ACCESSIBLE(testApp.get()));
+
+    auto documentWeb = test->findDocumentWeb(testApp.get());
+    g_assert_true(ATSPI_IS_ACCESSIBLE(documentWeb.get()));
+    g_assert_cmpint(atspi_accessible_get_child_count(documentWeb.get(), nullptr), ==, 3);
+
+    GRefPtr<AtspiAccessible> p = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 0, nullptr));
+    g_assert_true(ATSPI_IS_TEXT(p.get()));
+    g_assert_cmpint(atspi_text_get_character_count(ATSPI_TEXT(p.get()), nullptr), ==, 28);
+    GUniquePtr<char> text(atspi_text_get_text(ATSPI_TEXT(p.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "Choose: \357\277\274foo \357\277\274bar (pick one)");
+    g_assert_cmpint(atspi_accessible_get_child_count(p.get(), nullptr), ==, 2);
+
+    p = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 1, nullptr));
+    g_assert_true(ATSPI_IS_TEXT(p.get()));
+    g_assert_cmpint(atspi_text_get_character_count(ATSPI_TEXT(p.get()), nullptr), ==, 20);
+    text.reset(atspi_text_get_text(ATSPI_TEXT(p.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "Choose: \357\277\274 (pick one)");
+    g_assert_cmpint(atspi_accessible_get_child_count(p.get(), nullptr), ==, 1);
+
+    p = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 2, nullptr));
+    g_assert_true(ATSPI_IS_TEXT(p.get()));
+    g_assert_cmpint(atspi_text_get_character_count(ATSPI_TEXT(p.get()), nullptr), ==, 1);
+    text.reset(atspi_text_get_text(ATSPI_TEXT(p.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "\357\277\274");
+    g_assert_cmpint(atspi_accessible_get_child_count(p.get(), nullptr), ==, 1);
+}
+
+static void testTextForRangeHeading(AccessibilityTest* test, gconstpointer)
+{
+    test->showInWindow(800, 600);
+    test->loadHtml(
+        "<html>"
+        "  <body>"
+        "    <h1>A text header</h1>"
+        "    <h4><span style='display:block;'>Block span in a heading</span><span>Inline span in a heading</span></h4>"
+        "  </body>"
+        "</html>",
+        nullptr);
+    test->waitUntilLoadFinished();
+
+    auto testApp = test->findTestApplication();
+    g_assert_true(ATSPI_IS_ACCESSIBLE(testApp.get()));
+
+    auto documentWeb = test->findDocumentWeb(testApp.get());
+    g_assert_true(ATSPI_IS_ACCESSIBLE(documentWeb.get()));
+    g_assert_cmpint(atspi_accessible_get_child_count(documentWeb.get(), nullptr), ==, 2);
+
+    GRefPtr<AtspiAccessible> heading1 = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 0, nullptr));
+    g_assert_true(ATSPI_IS_TEXT(heading1.get()));
+    g_assert_cmpint(atspi_accessible_get_role(heading1.get(), nullptr), ==, ATSPI_ROLE_HEADING);
+    g_assert_cmpint(atspi_text_get_character_count(ATSPI_TEXT(heading1.get()), nullptr), ==, 13);
+    GUniquePtr<char> text(atspi_text_get_text(ATSPI_TEXT(heading1.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "A text header");
+    text.reset(atspi_text_get_text(ATSPI_TEXT(heading1.get()), 2, 6, nullptr));
+    g_assert_cmpstr(text.get(), ==, "text");
+
+    GRefPtr<AtspiAccessible> heading2 = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 1, nullptr));
+    g_assert_true(ATSPI_IS_TEXT(heading2.get()));
+    g_assert_cmpint(atspi_accessible_get_role(heading2.get(), nullptr), ==, ATSPI_ROLE_HEADING);
+    g_assert_cmpint(atspi_text_get_character_count(ATSPI_TEXT(heading2.get()), nullptr), ==, 48);
+    text.reset(atspi_text_get_text(ATSPI_TEXT(heading2.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "Block span in a heading\nInline span in a heading");
+}
+
+static void testTextForRangeListItem(AccessibilityTest* test, gconstpointer)
+{
+    test->showInWindow(800, 600);
+    test->loadHtml(
+        "<html>"
+        "  <body>"
+        "    <ol>"
+        "      <li>A list item</li>"
+        "      <li><span style='display:block;'>Block span in a list item</span><span>Inline span in a list item</span></li>"
+        "    </ol>"
+        "  </body>"
+        "</html>",
+        nullptr);
+    test->waitUntilLoadFinished();
+
+    auto testApp = test->findTestApplication();
+    g_assert_true(ATSPI_IS_ACCESSIBLE(testApp.get()));
+
+    auto documentWeb = test->findDocumentWeb(testApp.get());
+    g_assert_true(ATSPI_IS_ACCESSIBLE(documentWeb.get()));
+    g_assert_cmpint(atspi_accessible_get_child_count(documentWeb.get(), nullptr), ==, 1);
+
+    GRefPtr<AtspiAccessible> list = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 0, nullptr));
+    g_assert_true(ATSPI_IS_ACCESSIBLE(list.get()));
+    g_assert_cmpint(atspi_accessible_get_role(list.get(), nullptr), ==, ATSPI_ROLE_LIST);
+    g_assert_cmpint(atspi_accessible_get_child_count(list.get(), nullptr), ==, 2);
+
+    GRefPtr<AtspiAccessible> listItem1 = adoptGRef(atspi_accessible_get_child_at_index(list.get(), 0, nullptr));
+    g_assert_true(ATSPI_IS_TEXT(listItem1.get()));
+    g_assert_cmpint(atspi_accessible_get_role(listItem1.get(), nullptr), ==, ATSPI_ROLE_LIST_ITEM);
+    g_assert_cmpint(atspi_text_get_character_count(ATSPI_TEXT(listItem1.get()), nullptr), ==, 12);
+    GUniquePtr<char> text(atspi_text_get_text(ATSPI_TEXT(listItem1.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "\357\277\274A list item");
+
+    GRefPtr<AtspiAccessible> marker = adoptGRef(atspi_accessible_get_child_at_index(listItem1.get(), 0, nullptr));
+    g_assert_true(ATSPI_IS_TEXT(marker.get()));
+    text.reset(atspi_text_get_text(ATSPI_TEXT(marker.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "1. ");
+
+    GRefPtr<AtspiAccessible> listItem2 = adoptGRef(atspi_accessible_get_child_at_index(list.get(), 1, nullptr));
+    g_assert_true(ATSPI_IS_TEXT(listItem2.get()));
+    g_assert_cmpint(atspi_accessible_get_role(listItem2.get(), nullptr), ==, ATSPI_ROLE_LIST_ITEM);
+    g_assert_cmpint(atspi_text_get_character_count(ATSPI_TEXT(listItem2.get()), nullptr), ==, 53);
+    text.reset(atspi_text_get_text(ATSPI_TEXT(listItem2.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "\357\277\274Block span in a list item\nInline span in a list item");
+
+    marker = adoptGRef(atspi_accessible_get_child_at_index(listItem2.get(), 0, nullptr));
+    g_assert_true(ATSPI_IS_TEXT(marker.get()));
+    text.reset(atspi_text_get_text(ATSPI_TEXT(marker.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "2. ");
+}
+
+static void testTextForRangeTableCell(AccessibilityTest* test, gconstpointer)
+{
+    test->showInWindow(800, 600);
+    test->loadHtml(
+        "<html>"
+        "  <body>"
+        "    <table border='1'>"
+        "      <tr>"
+        "        <td>a table cell</td>"
+        "        <td></td>"
+        "        <td><span style='display:block;'>Block span in a table cell</span><span>Inline span in a table cell</span></td>"
+        "      </tr>"
+        "      <tr><td>x</td><td>y</td><td>z</td></tr>"
+        "    </table>"
+        "  </body>"
+        "</html>",
+        nullptr);
+    test->waitUntilLoadFinished();
+
+    auto testApp = test->findTestApplication();
+    g_assert_true(ATSPI_IS_ACCESSIBLE(testApp.get()));
+
+    auto documentWeb = test->findDocumentWeb(testApp.get());
+    g_assert_true(ATSPI_IS_ACCESSIBLE(documentWeb.get()));
+    g_assert_cmpint(atspi_accessible_get_child_count(documentWeb.get(), nullptr), ==, 1);
+
+    GRefPtr<AtspiAccessible> table = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 0, nullptr));
+    g_assert_true(ATSPI_IS_TABLE(table.get()));
+    g_assert_cmpint(atspi_accessible_get_role(table.get(), nullptr), ==, ATSPI_ROLE_TABLE);
+
+    GRefPtr<AtspiAccessible> cell1 = adoptGRef(atspi_table_get_accessible_at(ATSPI_TABLE(table.get()), 0, 0, nullptr));
+    g_assert_true(ATSPI_IS_TABLE_CELL(cell1.get()));
+    g_assert_true(ATSPI_IS_TEXT(cell1.get()));
+    GUniquePtr<char> text(atspi_text_get_text(ATSPI_TEXT(cell1.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "a table cell");
+    g_assert_cmpint(atspi_text_get_character_count(ATSPI_TEXT(cell1.get()), nullptr), ==, 12);
+
+    GRefPtr<AtspiAccessible> cell2 = adoptGRef(atspi_table_get_accessible_at(ATSPI_TABLE(table.get()), 0, 1, nullptr));
+    g_assert_true(ATSPI_IS_TABLE_CELL(cell2.get()));
+    g_assert_true(ATSPI_IS_TEXT(cell2.get()));
+    text.reset(atspi_text_get_text(ATSPI_TEXT(cell2.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "");
+    g_assert_cmpint(atspi_text_get_character_count(ATSPI_TEXT(cell2.get()), nullptr), ==, 0);
+
+    GRefPtr<AtspiAccessible> cell3 = adoptGRef(atspi_table_get_accessible_at(ATSPI_TABLE(table.get()), 0, 2, nullptr));
+    g_assert_true(ATSPI_IS_TABLE_CELL(cell3.get()));
+    g_assert_true(ATSPI_IS_TEXT(cell3.get()));
+    text.reset(atspi_text_get_text(ATSPI_TEXT(cell3.get()), 0, -1, nullptr));
+    g_assert_cmpstr(text.get(), ==, "Block span in a table cell\nInline span in a table cell");
+    g_assert_cmpint(atspi_text_get_character_count(ATSPI_TEXT(cell3.get()), nullptr), ==, 54);
+}
+
 static void testValueBasic(AccessibilityTest* test, gconstpointer)
 {
     test->showInWindow(800, 600);
@@ -2019,31 +2265,31 @@ static void testValueBasic(AccessibilityTest* test, gconstpointer)
     g_assert_true(ATSPI_IS_ACCESSIBLE(documentWeb.get()));
     g_assert_cmpint(atspi_accessible_get_child_count(documentWeb.get(), nullptr), ==, 1);
 
-    auto panel = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 0, nullptr));
-    g_assert_true(ATSPI_IS_ACCESSIBLE(panel.get()));
-    g_assert_cmpint(atspi_accessible_get_role(panel.get(), nullptr), ==, ATSPI_ROLE_PANEL);
+    GRefPtr<AtspiAccessible> section = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 0, nullptr));
+    g_assert_true(ATSPI_IS_ACCESSIBLE(section.get()));
+    g_assert_cmpint(atspi_accessible_get_role(section.get(), nullptr), ==, ATSPI_ROLE_SECTION);
 
-    auto slider = adoptGRef(atspi_accessible_get_child_at_index(panel.get(), 0, nullptr));
+    GRefPtr<AtspiAccessible> slider = adoptGRef(atspi_accessible_get_child_at_index(section.get(), 0, nullptr));
     g_assert_true(ATSPI_IS_VALUE(slider.get()));
     g_assert_cmpfloat(atspi_value_get_current_value(ATSPI_VALUE(slider.get()), nullptr), ==, 50);
     g_assert_cmpfloat(atspi_value_get_minimum_value(ATSPI_VALUE(slider.get()), nullptr), ==, 0);
     g_assert_cmpfloat(atspi_value_get_maximum_value(ATSPI_VALUE(slider.get()), nullptr), ==, 100);
     g_assert_cmpfloat(atspi_value_get_minimum_increment(ATSPI_VALUE(slider.get()), nullptr), ==, 25);
 
-    test->startEventMonitor(slider.get(), { "object:property-change:accessible-value" });
+    test->startEventMonitor(slider.get(), { "object:property-change:accessible-value"_s });
     g_assert_true(atspi_value_set_current_value(ATSPI_VALUE(slider.get()), 75, nullptr));
     auto events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
     g_assert_cmpstr(events[0]->type, ==, "object:property-change:accessible-value");
     g_assert_cmpfloat(atspi_value_get_current_value(ATSPI_VALUE(slider.get()), nullptr), ==, 75);
 
-    test->startEventMonitor(slider.get(), { "object:property-change:accessible-value" });
+    test->startEventMonitor(slider.get(), { "object:property-change:accessible-value"_s });
     g_assert_true(atspi_value_set_current_value(ATSPI_VALUE(slider.get()), 125, nullptr));
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
     g_assert_cmpstr(events[0]->type, ==, "object:property-change:accessible-value");
     g_assert_cmpfloat(atspi_value_get_current_value(ATSPI_VALUE(slider.get()), nullptr), ==, 100);
-    test->startEventMonitor(slider.get(), { "object:property-change:accessible-value" });
+    test->startEventMonitor(slider.get(), { "object:property-change:accessible-value"_s });
     g_assert_true(atspi_value_set_current_value(ATSPI_VALUE(slider.get()), -25, nullptr));
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -2105,7 +2351,7 @@ static void testHyperlinkBasic(AccessibilityTest* test, gconstpointer)
     g_assert_cmpstr(uri.get(), ==, "");
     g_assert_true(atspi_hyperlink_get_object(ATSPI_HYPERLINK(link.get()), 0, nullptr) == div.get());
 
-    auto p = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 2, nullptr));
+    GRefPtr<AtspiAccessible> p = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 2, nullptr));
     g_assert_true(ATSPI_IS_ACCESSIBLE(p.get()));
     g_assert_cmpint(atspi_accessible_get_child_count(p.get(), nullptr), ==, 2);
     auto button1 = adoptGRef(atspi_accessible_get_child_at_index(p.get(), 0, nullptr));
@@ -2373,7 +2619,7 @@ static void testDocumentLoadEvents(AccessibilityTest* test, gconstpointer)
     test->showInWindow();
     test->loadURI("about:blank");
     test->waitUntilLoadFinished();
-    test->startEventMonitor(std::nullopt, { "document:", "object:state-changed:busy" });
+    test->startEventMonitor(std::nullopt, { "document:"_s, "object:state-changed:busy"_s });
     test->loadHtml(
         "<html>"
         "  <body>"
@@ -2382,19 +2628,22 @@ static void testDocumentLoadEvents(AccessibilityTest* test, gconstpointer)
         "</html>",
         nullptr);
     test->waitUntilLoadFinished();
-    auto events = test->stopEventMonitor(2);
-    g_assert_cmpuint(events.size(), ==, 2);
+    auto events = test->stopEventMonitor(3);
+    g_assert_cmpuint(events.size(), ==, 3);
     g_assert_cmpstr(events[0]->type, ==, "object:state-changed:busy");
-    g_assert_cmpuint(events[0]->detail1, ==, 0);
+    g_assert_cmpuint(events[0]->detail1, ==, 1);
     g_assert_true(ATSPI_IS_ACCESSIBLE(events[0]->source));
     g_assert_cmpint(atspi_accessible_get_role(events[0]->source, nullptr), ==, ATSPI_ROLE_DOCUMENT_WEB);
-    g_assert_cmpstr(events[1]->type, ==, "document:load-complete");
-    g_assert_true(events[0]->source == events[1]->source);
+    g_assert_cmpstr(events[1]->type, ==, "object:state-changed:busy");
+    g_assert_cmpuint(events[1]->detail1, ==, 0);
+    g_assert_false(events[0]->source == events[1]->source);
     g_assert_true(ATSPI_IS_ACCESSIBLE(events[1]->source));
     g_assert_cmpint(atspi_accessible_get_role(events[1]->source, nullptr), ==, ATSPI_ROLE_DOCUMENT_WEB);
+    g_assert_cmpstr(events[2]->type, ==, "document:load-complete");
+    g_assert_true(events[1]->source == events[2]->source);
     events = { };
 
-    test->startEventMonitor(std::nullopt, { "document:", "object:state-changed:busy" });
+    test->startEventMonitor(std::nullopt, { "document:"_s, "object:state-changed:busy"_s });
     webkit_web_view_reload(test->webView());
     test->waitUntilLoadFinished();
     events = test->stopEventMonitor(4);
@@ -2418,7 +2667,7 @@ static void testDocumentLoadEvents(AccessibilityTest* test, gconstpointer)
 static void testImageBasic(AccessibilityTest* test, gconstpointer)
 {
     test->showInWindow(800, 600);
-    GUniquePtr<char> baseDir(g_strdup_printf("file://%s/", Test::getResourcesDir().data()));
+    GUniquePtr<char> baseDir(SAFE_G_STRDUP_PRINTF("file://%s/", Test::getResourcesDir()));
     test->loadHtml(
         "<html>"
         "  <body>"
@@ -2486,14 +2735,14 @@ static void testSelectionListBox(AccessibilityTest* test, gconstpointer)
     g_assert_true(ATSPI_IS_ACCESSIBLE(documentWeb.get()));
     g_assert_cmpint(atspi_accessible_get_child_count(documentWeb.get(), nullptr), ==, 1);
 
-    auto panel = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 0, nullptr));
-    g_assert_true(ATSPI_IS_ACCESSIBLE(panel.get()));
-    g_assert_cmpint(atspi_accessible_get_role(panel.get(), nullptr), ==, ATSPI_ROLE_PANEL);
-    g_assert_cmpint(atspi_accessible_get_child_count(panel.get(), nullptr), ==, 2);
+    GRefPtr<AtspiAccessible> section = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 0, nullptr));
+    g_assert_true(ATSPI_IS_ACCESSIBLE(section.get()));
+    g_assert_cmpint(atspi_accessible_get_role(section.get(), nullptr), ==, ATSPI_ROLE_SECTION);
+    g_assert_cmpint(atspi_accessible_get_child_count(section.get(), nullptr), ==, 2);
 
     test->runJavaScriptAndWaitUntilFinished("document.getElementById('single').focus();", nullptr);
 
-    auto listBox = adoptGRef(atspi_accessible_get_child_at_index(panel.get(), 0, nullptr));
+    GRefPtr<AtspiAccessible> listBox = adoptGRef(atspi_accessible_get_child_at_index(section.get(), 0, nullptr));
     g_assert_true(ATSPI_IS_SELECTION(listBox.get()));
     g_assert_cmpint(atspi_accessible_get_role(listBox.get(), nullptr), ==, ATSPI_ROLE_LIST_BOX);
     g_assert_cmpint(atspi_accessible_get_child_count(listBox.get(), nullptr), ==, 3);
@@ -2504,7 +2753,7 @@ static void testSelectionListBox(AccessibilityTest* test, gconstpointer)
     g_assert_false(atspi_selection_select_child(ATSPI_SELECTION(listBox.get()), 1, nullptr));
     g_assert_cmpint(atspi_selection_get_n_selected_children(ATSPI_SELECTION(listBox.get()), nullptr), ==, 0);
     g_assert_false(atspi_selection_is_child_selected(ATSPI_SELECTION(listBox.get()), 1, nullptr));
-    test->startEventMonitor(listBox.get(), { "object:selection-changed" });
+    test->startEventMonitor(listBox.get(), { "object:selection-changed"_s });
     g_assert_true(atspi_selection_select_child(ATSPI_SELECTION(listBox.get()), 0, nullptr));
     auto events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -2517,7 +2766,7 @@ static void testSelectionListBox(AccessibilityTest* test, gconstpointer)
     auto option1 = adoptGRef(atspi_accessible_get_child_at_index(listBox.get(), 0, nullptr));
     g_assert_true(selectedChild.get() == option1.get());
     g_assert_true(AccessibilityTest::isSelected(option1.get()));
-    test->startEventMonitor(listBox.get(), { "object:selection-changed" });
+    test->startEventMonitor(listBox.get(), { "object:selection-changed"_s });
     g_assert_true(atspi_selection_select_child(ATSPI_SELECTION(listBox.get()), 2, nullptr));
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -2533,27 +2782,21 @@ static void testSelectionListBox(AccessibilityTest* test, gconstpointer)
     g_assert_false(AccessibilityTest::isSelected(option1.get()));
     g_assert_false(atspi_selection_deselect_selected_child(ATSPI_SELECTION(listBox.get()), 1, nullptr));
     g_assert_cmpint(atspi_selection_get_n_selected_children(ATSPI_SELECTION(listBox.get()), nullptr), ==, 1);
-    g_assert_true(atspi_selection_deselect_selected_child(ATSPI_SELECTION(listBox.get()), 0, nullptr));
-    g_assert_cmpint(atspi_selection_get_n_selected_children(ATSPI_SELECTION(listBox.get()), nullptr), ==, 0);
-    g_assert_false(atspi_selection_is_child_selected(ATSPI_SELECTION(listBox.get()), 2, nullptr));
+    g_assert_false(atspi_selection_deselect_selected_child(ATSPI_SELECTION(listBox.get()), 0, nullptr));
+    g_assert_cmpint(atspi_selection_get_n_selected_children(ATSPI_SELECTION(listBox.get()), nullptr), ==, 1);
+    g_assert_true(atspi_selection_is_child_selected(ATSPI_SELECTION(listBox.get()), 2, nullptr));
+    g_assert_false(atspi_selection_deselect_child(ATSPI_SELECTION(listBox.get()), 2, nullptr));
+    g_assert_true(atspi_selection_is_child_selected(ATSPI_SELECTION(listBox.get()), 2, nullptr));
     g_assert_false(atspi_selection_select_all(ATSPI_SELECTION(listBox.get()), nullptr));
     g_assert_false(AccessibilityTest::isSelected(option1.get()));
-    g_assert_false(AccessibilityTest::isSelected(option3.get()));
-    g_assert_true(atspi_selection_select_child(ATSPI_SELECTION(listBox.get()), 0, nullptr));
+    g_assert_true(AccessibilityTest::isSelected(option3.get()));
+    g_assert_false(atspi_selection_clear_selection(ATSPI_SELECTION(listBox.get()), nullptr));
     g_assert_cmpint(atspi_selection_get_n_selected_children(ATSPI_SELECTION(listBox.get()), nullptr), ==, 1);
-    g_assert_true(atspi_selection_is_child_selected(ATSPI_SELECTION(listBox.get()), 0, nullptr));
-    test->startEventMonitor(listBox.get(), { "object:selection-changed" });
-    g_assert_true(atspi_selection_clear_selection(ATSPI_SELECTION(listBox.get()), nullptr));
-    events = test->stopEventMonitor(1);
-    g_assert_cmpuint(events.size(), ==, 1);
-    g_assert_cmpstr(events[0]->type, ==, "object:selection-changed");
-    events = { };
-    g_assert_cmpint(atspi_selection_get_n_selected_children(ATSPI_SELECTION(listBox.get()), nullptr), ==, 0);
-    g_assert_false(atspi_selection_is_child_selected(ATSPI_SELECTION(listBox.get()), 0, nullptr));
+    g_assert_true(atspi_selection_is_child_selected(ATSPI_SELECTION(listBox.get()), 2, nullptr));
 
     test->runJavaScriptAndWaitUntilFinished("document.getElementById('multiple').focus();", nullptr);
 
-    listBox = adoptGRef(atspi_accessible_get_child_at_index(panel.get(), 1, nullptr));
+    listBox = adoptGRef(atspi_accessible_get_child_at_index(section.get(), 1, nullptr));
     g_assert_true(ATSPI_IS_SELECTION(listBox.get()));
     g_assert_cmpint(atspi_accessible_get_role(listBox.get(), nullptr), ==, ATSPI_ROLE_LIST_BOX);
     g_assert_cmpint(atspi_accessible_get_child_count(listBox.get(), nullptr), ==, 3);
@@ -2581,7 +2824,7 @@ static void testSelectionListBox(AccessibilityTest* test, gconstpointer)
     g_assert_cmpint(atspi_selection_get_n_selected_children(ATSPI_SELECTION(listBox.get()), nullptr), ==, 1);
     g_assert_true(atspi_selection_is_child_selected(ATSPI_SELECTION(listBox.get()), 0, nullptr));
     g_assert_false(atspi_selection_is_child_selected(ATSPI_SELECTION(listBox.get()), 1, nullptr));
-    test->startEventMonitor(listBox.get(), { "object:selection-changed" });
+    test->startEventMonitor(listBox.get(), { "object:selection-changed"_s });
     g_assert_true(atspi_selection_select_all(ATSPI_SELECTION(listBox.get()), nullptr));
     events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -2623,14 +2866,14 @@ static void testSelectionMenuList(AccessibilityTest* test, gconstpointer)
     g_assert_true(ATSPI_IS_ACCESSIBLE(documentWeb.get()));
     g_assert_cmpint(atspi_accessible_get_child_count(documentWeb.get(), nullptr), ==, 1);
 
-    auto panel = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 0, nullptr));
-    g_assert_true(ATSPI_IS_ACCESSIBLE(panel.get()));
-    g_assert_cmpint(atspi_accessible_get_role(panel.get(), nullptr), ==, ATSPI_ROLE_PANEL);
-    g_assert_cmpint(atspi_accessible_get_child_count(panel.get(), nullptr), ==, 1);
+    GRefPtr<AtspiAccessible> section = adoptGRef(atspi_accessible_get_child_at_index(documentWeb.get(), 0, nullptr));
+    g_assert_true(ATSPI_IS_ACCESSIBLE(section.get()));
+    g_assert_cmpint(atspi_accessible_get_role(section.get(), nullptr), ==, ATSPI_ROLE_SECTION);
+    g_assert_cmpint(atspi_accessible_get_child_count(section.get(), nullptr), ==, 1);
 
     test->runJavaScriptAndWaitUntilFinished("document.getElementById('combo').focus();", nullptr);
 
-    auto combo = adoptGRef(atspi_accessible_get_child_at_index(panel.get(), 0, nullptr));
+    GRefPtr<AtspiAccessible> combo = adoptGRef(atspi_accessible_get_child_at_index(section.get(), 0, nullptr));
     g_assert_true(ATSPI_IS_ACCESSIBLE(combo.get()));
     g_assert_cmpint(atspi_accessible_get_role(combo.get(), nullptr), ==, ATSPI_ROLE_COMBO_BOX);
     g_assert_cmpint(atspi_accessible_get_child_count(combo.get(), nullptr), ==, 1);
@@ -2654,7 +2897,7 @@ static void testSelectionMenuList(AccessibilityTest* test, gconstpointer)
     auto option1 = adoptGRef(atspi_accessible_get_child_at_index(menuList.get(), 0, nullptr));
     g_assert_false(AccessibilityTest::isSelected(option1.get()));
     g_assert_false(atspi_selection_select_child(ATSPI_SELECTION(menuList.get()), 3, nullptr));
-    test->startEventMonitor(menuList.get(), { "object:selection-changed" });
+    test->startEventMonitor(menuList.get(), { "object:selection-changed"_s });
     g_assert_true(atspi_selection_select_child(ATSPI_SELECTION(menuList.get()), 0, nullptr));
     auto events = test->stopEventMonitor(1);
     g_assert_cmpuint(events.size(), ==, 1);
@@ -3424,6 +3667,12 @@ static void testCollectionGetMatches(AccessibilityTest* test, gconstpointer)
 
 void beforeAll()
 {
+#ifdef ATSPI_CHECK_VERSION
+#if ATSPI_CHECK_VERSION(2, 61, 0)
+    // The tests inspect their own process, so GTK must get to answer while libatspi waits.
+    atspi_set_g_main_loop_reentrancy(TRUE);
+#endif
+#endif
     AccessibilityTest::add("WebKitAccessibility", "accessible/basic-hierarchy", testAccessibleBasicHierarchy);
     AccessibilityTest::add("WebKitAccessibility", "accessible/ignored-objects", testAccessibleIgnoredObjects);
     AccessibilityTest::add("WebKitAccessibility", "accessible/children-changed", testAccessibleChildrenChanged);
@@ -3445,6 +3694,11 @@ void beforeAll()
     AccessibilityTest::add("WebKitAccessibility", "text/state-changed", testTextStateChanged);
     AccessibilityTest::add("WebKitAccessibility", "text/replaced-objects", testTextReplacedObjects);
     AccessibilityTest::add("WebKitAccessibility", "text/list-markers", testTextListMarkers);
+    AccessibilityTest::add("WebKitAccessibility", "text/for-range-simple", testTextForRangeSimple);
+    AccessibilityTest::add("WebKitAccessibility", "text/for-range-embedded-objects", testTextForRangeEmbeddedObjects);
+    AccessibilityTest::add("WebKitAccessibility", "text/for-range-heading", testTextForRangeHeading);
+    AccessibilityTest::add("WebKitAccessibility", "text/for-range-list-item", testTextForRangeListItem);
+    AccessibilityTest::add("WebKitAccessibility", "text/for-range-table-cell", testTextForRangeTableCell);
     AccessibilityTest::add("WebKitAccessibility", "value/basic", testValueBasic);
     AccessibilityTest::add("WebKitAccessibility", "hyperlink/basic", testHyperlinkBasic);
     AccessibilityTest::add("WebKitAccessibility", "hypertext/basic", testHypertextBasic);

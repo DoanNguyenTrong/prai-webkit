@@ -30,6 +30,10 @@
 #include "CyclicModuleRecord.h"
 #include "JSCInlines.h"
 #include "JSModuleEnvironment.h"
+#if ENABLE(WEBASSEMBLY)
+#include "JSWebAssemblyGlobal.h"
+#include "WebAssemblyModuleRecord.h"
+#endif
 
 namespace JSC {
 
@@ -65,7 +69,7 @@ void JSModuleNamespaceObject::finishCreation(JSGlobalObject* globalObject)
     auto scope = DECLARE_THROW_SCOPE(vm);
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
-    putDirect(vm, vm.propertyNames->toStringTagSymbol, jsNontrivialString(vm, m_isDeferred ? "Deferred Module"_s : "Module"_s), PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirect(vm, Identifiers::toStringTagSymbol(), jsNontrivialString(vm, m_isDeferred ? "Deferred Module"_s : "Module"_s), PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 
     // http://www.ecma-international.org/ecma-262/6.0/#sec-module-namespace-exotic-objects-getprototypeof
     // http://www.ecma-international.org/ecma-262/6.0/#sec-module-namespace-exotic-objects-setprototypeof-v
@@ -95,9 +99,9 @@ void JSModuleNamespaceObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 DEFINE_VISIT_CHILDREN(JSModuleNamespaceObject);
 
 // https://tc39.es/proposal-defer-import-eval/#sec-IsSymbolLikeNamespaceKey
-ALWAYS_INLINE bool JSModuleNamespaceObject::isSymbolLikeNamespaceKey(VM& vm, PropertyName propertyName)
+ALWAYS_INLINE bool JSModuleNamespaceObject::isSymbolLikeNamespaceKey(PropertyName propertyName)
 {
-    return propertyName.isSymbol() || (m_isDeferred && propertyName == vm.propertyNames->then);
+    return propertyName.isSymbol() || (m_isDeferred && propertyName == Identifiers::thenAtom());
 }
 
 // https://tc39.es/proposal-defer-import-eval/#sec-GetModuleExportsList
@@ -145,7 +149,7 @@ bool JSModuleNamespaceObject::getOwnPropertySlotCommon(JSGlobalObject* globalObj
 
     // 1. If IsSymbolLikeNamespaceKey(P, O) is true, then return ! Ordinary{Get,GetOwnProperty,HasProperty}(O, P, ...).
     // It may return the descriptor with writable: true, but namespace objects does not allow it in [[Set]] / [[DefineOwnProperty]] side.
-    if (isSymbolLikeNamespaceKey(vm, propertyName))
+    if (isSymbolLikeNamespaceKey(propertyName))
         return Base::getOwnPropertySlot(this, globalObject, propertyName, slot);
 
     slot.setIsTaintedByOpaqueObject();
@@ -163,7 +167,7 @@ bool JSModuleNamespaceObject::getOwnPropertySlotCommon(JSGlobalObject* globalObj
     switch (slot.internalMethodType()) {
     case PropertySlot::InternalMethodType::GetOwnProperty:
     case PropertySlot::InternalMethodType::Get: {
-        if (exportEntry.localName == vm.propertyNames->starNamespacePrivateName) {
+        if (exportEntry.localName == Identifiers::starNamespacePrivateName()) {
             // https://tc39.es/ecma262/#sec-module-namespace-exotic-objects-get-p-receiver
             // 10. If binding.[[BindingName]] is "*namespace*", then
             //     a. Return ? GetModuleNamespace(targetModule).
@@ -180,6 +184,17 @@ bool JSModuleNamespaceObject::getOwnPropertySlotCommon(JSGlobalObject* globalObj
             throwVMError(globalObject, scope, createTDZError(globalObject, *uid));
             return false;
         }
+
+#if ENABLE(WEBASSEMBLY)
+        if (is<WebAssemblyModuleRecord>(exportEntry.moduleRecord.get())) {
+            if (auto* wasmGlobal = dynamicDowncast<JSWebAssemblyGlobal>(value); wasmGlobal && wasmGlobal->global()->mutability() == Wasm::Mutability::Mutable) {
+                value = wasmGlobal->global()->get(globalObject);
+                RETURN_IF_EXCEPTION(scope, false);
+                slot.setValue(this, static_cast<unsigned>(PropertyAttribute::DontDelete), value);
+                return true;
+            }
+        }
+#endif
 
         slot.setValueModuleNamespace(this, static_cast<unsigned>(PropertyAttribute::DontDelete), value, environment, scopeOffset);
         return true;
@@ -242,7 +257,7 @@ bool JSModuleNamespaceObject::deleteProperty(JSCell* cell, JSGlobalObject* globa
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSModuleNamespaceObject* thisObject = uncheckedDowncast<JSModuleNamespaceObject>(cell);
-    if (thisObject->isSymbolLikeNamespaceKey(vm, propertyName))
+    if (thisObject->isSymbolLikeNamespaceKey(propertyName))
         RELEASE_AND_RETURN(scope, Base::deleteProperty(thisObject, globalObject, propertyName, slot));
 
     if (thisObject->m_isDeferred) [[unlikely]] {
@@ -276,7 +291,7 @@ void JSModuleNamespaceObject::getOwnPropertyNames(JSObject* cell, JSGlobalObject
         thisObject->ensureDeferredNamespaceEvaluation(globalObject);
         RETURN_IF_EXCEPTION(scope, void());
     }
-    for (const auto& name : thisObject->m_exports.keys()) {
+    for (RefPtr name : thisObject->m_exports.keys()) {
         if (mode == DontEnumPropertiesMode::Exclude) {
             // Perform [[GetOwnProperty]] to throw ReferenceError if binding is uninitialized.
             PropertySlot slot(cell, PropertySlot::InternalMethodType::GetOwnProperty);
@@ -303,7 +318,7 @@ bool JSModuleNamespaceObject::defineOwnProperty(JSObject* cell, JSGlobalObject* 
     JSModuleNamespaceObject* thisObject = uncheckedDowncast<JSModuleNamespaceObject>(cell);
 
     // 1. If IsSymbolLikeNamespaceKey(P, O) is true, return ! OrdinaryDefineOwnProperty(O, P, Desc).
-    if (thisObject->isSymbolLikeNamespaceKey(vm, propertyName))
+    if (thisObject->isSymbolLikeNamespaceKey(propertyName))
         RELEASE_AND_RETURN(scope, Base::defineOwnProperty(thisObject, globalObject, propertyName, descriptor, shouldThrow));
 
     // 2. Let current be ? O.[[GetOwnProperty]](P).

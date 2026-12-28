@@ -40,23 +40,18 @@ public:
     WEBCORE_EXPORT explicit IDBDatabaseInfo(const String& name, uint64_t version, uint64_t maxIndexID, uint64_t maxObjectStoreID = 0, HashMap<IDBObjectStoreIdentifier, IDBObjectStoreInfo>&& objectStoreMap = { });
     IDBDatabaseInfo() = default;
 
-    enum IsolatedCopyTag { IsolatedCopy };
-    IDBDatabaseInfo(const IDBDatabaseInfo&, IsolatedCopyTag);
-
-    IDBDatabaseInfo isolatedCopy() const;
-
     const String& name() const LIFETIME_BOUND { return m_name; }
 
     void setVersion(uint64_t version) { m_version = version; }
     uint64_t version() const { return m_version; }
 
-    bool NODELETE hasObjectStore(const String& name) const;
+    NODELETE bool hasObjectStore(const String& name) const;
     IDBObjectStoreInfo createNewObjectStore(const String& name, std::optional<IDBKeyPath>&&, bool autoIncrement);
     void addExistingObjectStore(const IDBObjectStoreInfo&);
-    IDBObjectStoreInfo* NODELETE infoForExistingObjectStore(IDBObjectStoreIdentifier);
-    IDBObjectStoreInfo* infoForExistingObjectStore(const String& objectStoreName);
-    const IDBObjectStoreInfo* infoForExistingObjectStore(IDBObjectStoreIdentifier) const;
-    const IDBObjectStoreInfo* infoForExistingObjectStore(const String& objectStoreName) const;
+    NODELETE IDBObjectStoreInfo* infoForExistingObjectStore(IDBObjectStoreIdentifier);
+    NODELETE IDBObjectStoreInfo* infoForExistingObjectStore(const String& objectStoreName);
+    NODELETE const IDBObjectStoreInfo* infoForExistingObjectStore(IDBObjectStoreIdentifier) const;
+    NODELETE const IDBObjectStoreInfo* infoForExistingObjectStore(const String& objectStoreName) const;
 
     void renameObjectStore(IDBObjectStoreIdentifier, const String& newName);
 
@@ -66,7 +61,7 @@ public:
     void deleteObjectStore(const String& objectStoreName);
     void deleteObjectStore(IDBObjectStoreIdentifier);
 
-    void NODELETE setMaxIndexID(uint64_t maxIndexID);
+    NODELETE void setMaxIndexID(uint64_t maxIndexID);
     IDBIndexIdentifier generateNextIndexID() { return IDBIndexIdentifier { ++m_maxIndexID }; }
 
 #if !LOG_DISABLED
@@ -75,8 +70,8 @@ public:
 
 private:
     friend struct IPC::ArgumentCoder<IDBDatabaseInfo>;
-    IDBObjectStoreInfo* NODELETE getInfoForExistingObjectStore(const String& objectStoreName);
-    IDBObjectStoreInfo* getInfoForExistingObjectStore(IDBObjectStoreIdentifier);
+    NODELETE IDBObjectStoreInfo* getInfoForExistingObjectStore(const String& objectStoreName);
+    NODELETE IDBObjectStoreInfo* getInfoForExistingObjectStore(IDBObjectStoreIdentifier);
 
     String m_name;
     uint64_t m_version { 0 };
@@ -87,3 +82,5 @@ private:
 };
 
 } // namespace WebCore
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::IDBDatabaseInfo> = true;

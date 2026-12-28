@@ -40,7 +40,7 @@ namespace WebCore {
 using namespace Inspector;
 
 #define ERROR_IF_NO_ACTIVE_AUDIT() \
-    if (!m_auditAgent.hasActiveAudit()) \
+    if (!m_auditAgent->hasActiveAudit()) \
         return Exception { ExceptionCode::NotAllowedError, "Cannot be called outside of a Web Inspector Audit"_s };
 
 InspectorAuditDOMObject::InspectorAuditDOMObject(PageAuditAgent& auditAgent)
@@ -70,11 +70,12 @@ ExceptionOr<bool> InspectorAuditDOMObject::hasEventListeners(Node& node, const S
     return false;
 }
 
-ExceptionOr<void> InspectorAuditDOMObject::simulateUserInteraction(Document& document, Ref<VoidCallback>&& callback)
+ExceptionOr<void> InspectorAuditDOMObject::simulateUserInteraction(Document& document, Ref<VoidCallback>&& callbackMoveIn)
 {
+    const Ref callback = WTF::move(callbackMoveIn);
     ERROR_IF_NO_ACTIVE_AUDIT();
 
-    UserGestureEmulationScope userGestureScope(m_auditAgent.inspectedPage(), true, &document);
+    UserGestureEmulationScope userGestureScope(protect(m_auditAgent->inspectedPage()), true, &document);
     callback->invoke();
 
     return { };

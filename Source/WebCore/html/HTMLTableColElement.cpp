@@ -32,7 +32,6 @@
 #include "HTMLParserIdioms.h"
 #include "HTMLTableElement.h"
 #include "RenderObjectInlines.h"
-#include "RenderTableCol.h"
 #include "Text.h"
 #include <wtf/TZoneMallocInlines.h>
 
@@ -67,9 +66,9 @@ bool HTMLTableColElement::hasPresentationalHintsForAttribute(const QualifiedName
 void HTMLTableColElement::collectPresentationalHintsForAttribute(const QualifiedName& name, const AtomString& value, MutableStyleProperties& style)
 {
     if (name == widthAttr)
-        addHTMLMultiLengthToStyle(style, CSSPropertyWidth, value);
+        addHTMLMultiLengthToStyle(style, CSSPropertyID::Width, value);
     else if (name == heightAttr)
-        addHTMLMultiLengthToStyle(style, CSSPropertyHeight, value);
+        addHTMLMultiLengthToStyle(style, CSSPropertyID::Height, value);
     else
         HTMLTablePartElement::collectPresentationalHintsForAttribute(name, value, style);
 }
@@ -80,20 +79,11 @@ void HTMLTableColElement::attributeChanged(const QualifiedName& name, const Atom
 
     if (name == spanAttr) {
         m_span = clampHTMLNonNegativeIntegerToRange(newValue, minSpan, maxSpan, defaultSpan);
-        if (CheckedPtr col = dynamicDowncast<RenderTableCol>(renderer()))
-            col->updateFromElement();
-    } else if (name == widthAttr) {
-        if (!newValue.isEmpty()) {
-            if (CheckedPtr col = dynamicDowncast<RenderTableCol>(renderer())) {
-                int newWidth = parseHTMLInteger(newValue).value_or(0);
-                if (newWidth != col->borderBoxWidth())
-                    col->setNeedsLayoutAndInvalidateContentLogicalWidths();
-            }
-        }
+        invalidateRendererState();
     }
 }
 
-const MutableStyleProperties* HTMLTableColElement::additionalPresentationalHintStyle() const
+const ImmutableStyleProperties* HTMLTableColElement::additionalPresentationalHintStyle() const
 {
     if (!hasTagName(colgroupTag))
         return nullptr;

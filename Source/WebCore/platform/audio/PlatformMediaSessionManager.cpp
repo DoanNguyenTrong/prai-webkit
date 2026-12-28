@@ -111,15 +111,18 @@ Vector<WeakPtr<PlatformMediaSessionInterface>> PlatformMediaSessionManager::copy
 
 void PlatformMediaSessionManager::forEachMatchingSession(NOESCAPE const Function<bool(const PlatformMediaSessionInterface&)>& predicate, NOESCAPE const Function<void(PlatformMediaSessionInterface&)>& callback)
 {
-    for (auto& session : sessionsMatching(predicate)) {
+    for (RefPtr session : sessionsMatching(predicate)) {
         ASSERT(session);
         if (session)
             callback(*session);
     }
 }
 
+// Keep in sync with MediaSessionManagerInterface::nowPlayingSelectionState(), which site isolation uses to make this choice across processes.
 WeakPtr<PlatformMediaSessionInterface> PlatformMediaSessionManager::bestEligibleSessionForRemoteControls(NOESCAPE const Function<bool(const PlatformMediaSessionInterface&)>& filterFunction, PlatformMediaSession::PlaybackControlsPurpose purpose)
 {
+    auto selectionScope = beginRemoteControlsSelection();
+
     Vector<WeakPtr<PlatformMediaSessionInterface>> eligibleAudioVideoSessions;
     Vector<WeakPtr<PlatformMediaSessionInterface>> eligibleWebAudioSessions;
 

@@ -31,9 +31,13 @@
 #include "FontDescription.h"
 #include "FontInterrogation.h"
 #include "FontMetricsNormalization.h"
+#include "FontPalette.h"
+#include "FontPaletteMix.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <optional>
+#include <pal/cocoa/SPIConstants.h>
 #include <pal/spi/cf/CoreTextSPI.h>
+#include <wtf/cf/VectorCF.h>
 
 namespace WebCore {
 
@@ -77,18 +81,18 @@ UnrealizedCoreTextFont::operator bool() const
     });
 }
 
-void UnrealizedCoreTextFont::addAttributesForOpticalSizing(CFMutableDictionaryRef attributes, VariationsMap& variationsToBeApplied, const OpticalSizingType& opticalSizingType, CGFloat size)
+void UnrealizedCoreTextFont::addAttributesForOpticalSizing(CFMutableDictionaryRef attributes, VariationsMap& variationsToBeApplied, ResolvedOpticalSizing resolvedOpticalSizing, CGFloat size)
 {
-    switch (opticalSizingType) {
-    case OpticalSizingType::None:
+    switch (resolvedOpticalSizing) {
+    case ResolvedOpticalSizing::None:
         CFDictionarySetValue(attributes, kCTFontOpticalSizeAttribute, CFSTR("none"));
         break;
-    case OpticalSizingType::JustVariation:
+    case ResolvedOpticalSizing::JustVariation:
         // FIXME: https://bugs.webkit.org/show_bug.cgi?id=252592 We should never be enabling just the opsz variation without also enabling trak.
-        // We should delete this and use the OpticalSizingType::Everything path instead.
+        // We should delete this and use the ResolvedOpticalSizing::Everything path instead.
         variationsToBeApplied.set(FontVariationAxisTag::opsz, size);
         break;
-    case OpticalSizingType::Everything:
+    case ResolvedOpticalSizing::Everything:
         CFDictionarySetValue(attributes, kCTFontOpticalSizeAttribute, CFSTR("auto"));
         break;
     }
@@ -109,14 +113,14 @@ static void addLightPalette(CFMutableDictionaryRef attributes)
 {
     CFIndex light = kCTFontPaletteLight;
     auto number = adoptCF(CFNumberCreate(kCFAllocatorDefault, kCFNumberCFIndexType, &light));
-    CFDictionarySetValue(attributes, kCTFontPaletteAttribute, number.get());
+    CFDictionarySetValue(attributes, PAL::kCTFontPaletteAttribute, number.get());
 }
 
 static void addDarkPalette(CFMutableDictionaryRef attributes)
 {
     CFIndex dark = kCTFontPaletteDark;
     auto number = adoptCF(CFNumberCreate(kCFAllocatorDefault, kCFNumberCFIndexType, &dark));
-    CFDictionarySetValue(attributes, kCTFontPaletteAttribute, number.get());
+    CFDictionarySetValue(attributes, PAL::kCTFontPaletteAttribute, number.get());
 }
 
 static void addAttributesForCustomFontPalettes(CFMutableDictionaryRef attributes, std::optional<FontPaletteIndex> basePalette, const Vector<FontPaletteValues::OverriddenColor>& overrideColors)
@@ -132,7 +136,7 @@ static void addAttributesForCustomFontPalettes(CFMutableDictionaryRef attributes
         case FontPaletteIndex::Type::Integer: {
             int64_t rawIndex = basePalette->integer; // There is no kCFNumberUIntType.
             auto number = adoptCF(CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &rawIndex));
-            CFDictionarySetValue(attributes, kCTFontPaletteAttribute, number.get());
+            CFDictionarySetValue(attributes, PAL::kCTFontPaletteAttribute, number.get());
             break;
         }
         }
@@ -148,30 +152,70 @@ static void addAttributesForCustomFontPalettes(CFMutableDictionaryRef attributes
             CFDictionarySetValue(overrideDictionary.get(), number.get(), colorObject.get());
         }
         if (CFDictionaryGetCount(overrideDictionary.get()))
-            CFDictionarySetValue(attributes, kCTFontPaletteColorsAttribute, overrideDictionary.get());
+            CFDictionarySetValue(attributes, PAL::kCTFontPaletteColorsAttribute, overrideDictionary.get());
     }
 }
 
-static void addAttributesForFontPalettes(CFMutableDictionaryRef attributes, const FontPalette& fontPalette, const FontPaletteValues* fontPaletteValues)
+RetainPtr<CFDataRef> UnrealizedCoreTextFont::copyColorPaletteTable() const
 {
-    switch (fontPalette.type) {
-    case FontPalette::Type::Normal:
-        break;
-    case FontPalette::Type::Light:
-        addLightPalette(attributes);
-        break;
-    case FontPalette::Type::Dark:
-        addDarkPalette(attributes);
-        break;
-    case FontPalette::Type::Custom: {
-        if (fontPaletteValues)
-            addAttributesForCustomFontPalettes(attributes, fontPaletteValues->basePalette(), fontPaletteValues->overrideColors());
-        break;
-    }
-    }
+    auto font = WTF::switchOn(m_baseFont,
+        [](const RetainPtr<CTFontRef>& font) {
+            return font;
+        },
+        [](const RetainPtr<CTFontDescriptorRef>& fontDescriptor) -> RetainPtr<CTFontRef> {
+            if (!fontDescriptor)
+                return nullptr;
+            return adoptCF(CTFontCreateWithFontDescriptor(fontDescriptor.get(), 0, nullptr));
+        }
+    );
+    if (!font)
+        return nullptr;
+    return adoptCF(CTFontCopyTable(font.get(), kCTFontTableCPAL, kCTFontTableOptionNoOptions));
 }
 
-static void applyFeatures(CFMutableDictionaryRef attributes, const FeaturesMap& featuresToBeApplied)
+void UnrealizedCoreTextFont::addAttributesForFontPalettes(CFMutableDictionaryRef attributes, const FontPalette& fontPalette, const FontPaletteValues* fontPaletteValues) const
+{
+    WTF::switchOn(fontPalette,
+        [&](const FontPalette::Keyword& keyword) {
+            switch (keyword) {
+            case FontPalette::Keyword::Normal:
+                break;
+            case FontPalette::Keyword::Light:
+                addLightPalette(attributes);
+                break;
+            case FontPalette::Keyword::Dark:
+                addDarkPalette(attributes);
+                break;
+            }
+        },
+        [&](const AtomString& ident) {
+            if (auto* customPalette = fontPaletteValues ? fontPaletteValues->customPalette(ident) : nullptr)
+                addAttributesForCustomFontPalettes(attributes, customPalette->basePalette, customPalette->overrideColors);
+        },
+        [&](const FontPaletteMixFunction& mix) {
+            // CoreText doesn't support mixed palettes directly, so we have to compute it
+            // manually using the color palette table (CPAL) from the font.
+
+            auto table = copyColorPaletteTable();
+            if (!table)
+                return;
+
+            auto colorPalettes = OpenTypeCPAL::parse(span(table.get()));
+            if (!colorPalettes)
+                return;
+
+            auto mixedColors = mixedPaletteColors(mix, *colorPalettes, fontPaletteValues);
+
+            Vector<FontPaletteValues::OverriddenColor> overrideColors(mixedColors.size(), [&](size_t index) -> FontPaletteValues::OverriddenColor {
+                return { index, WTF::move(mixedColors[index]) };
+            });
+
+            addAttributesForCustomFontPalettes(attributes, std::nullopt, overrideColors);
+        }
+    );
+}
+
+static void applyFeatures(CFMutableDictionaryRef attributes, const FontFeatureSettings& featuresToBeApplied)
 {
     if (featuresToBeApplied.isEmpty())
         return;
@@ -182,10 +226,8 @@ static void applyFeatures(CFMutableDictionaryRef attributes, const FeaturesMap& 
     else
         featureArray = adoptCF(CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks));
 
-    for (auto& p : featuresToBeApplied) {
-        auto feature = FontFeature(p.key, p.value);
+    for (auto& feature : featuresToBeApplied)
         appendOpenTypeFeature(featureArray.get(), feature);
-    }
 
     CFDictionarySetValue(attributes, kCTFontFeatureSettingsAttribute, featureArray.get());
 }
@@ -211,17 +253,12 @@ void UnrealizedCoreTextFont::applyVariations(CFMutableDictionaryRef attributes, 
     CFDictionarySetValue(attributes, kCTFontVariationAttribute, variationDictionary.get());
 }
 
-void UnrealizedCoreTextFont::modifyFromContext(CFMutableDictionaryRef attributes, const FontDescription& fontDescription, const FontCreationContext& fontCreationContext, ApplyTraitsVariations applyTraitsVariations, float weight, float width, float slope, CGFloat size, const OpticalSizingType& opticalSizingType)
+void UnrealizedCoreTextFont::modifyFromContext(CFMutableDictionaryRef attributes, const FontDescription& fontDescription, const FontCreationContext& fontCreationContext, ApplyTraitsVariations applyTraitsVariations, float weight, float width, float slope, FontStyleAxis fontStyleAxis, CGFloat size, ResolvedOpticalSizing resolvedOpticalSizing) const
 {
-    auto fontStyleAxis = variationStyleAxis(fontDescription, fontCreationContext.fontFaceCapabilities());
     const auto& variations = fontDescription.variationSettings();
-    const auto& features = fontDescription.featureSettings();
-    const auto& variantSettings = fontDescription.variantSettings();
-    auto textRenderingMode = fontDescription.textRenderingMode();
-    auto shouldDisableLigaturesForSpacing = fontDescription.shouldDisableLigaturesForSpacing();
 
-    // This algorithm is described at https://drafts.csswg.org/css-fonts-4/#feature-variation-precedence
-    FeaturesMap featuresToBeApplied;
+    FontFeatureSettings featuresToBeApplied;
+
     VariationsMap variationsToBeApplied;
 
     // The system font is somewhat magical. Don't mess with its variations.
@@ -234,37 +271,12 @@ void UnrealizedCoreTextFont::modifyFromContext(CFMutableDictionaryRef attributes
             variationsToBeApplied.set(FontVariationAxisTag::slnt, -slope);
     }
 
-    // FIXME: Implement font-named-instance
+    if (auto* features = fontCreationContext.features())
+        featuresToBeApplied.insert(*features);
 
-    // FIXME: Implement the font-variation-settings descriptor inside @font-face
+    addAttributesForOpticalSizing(attributes, variationsToBeApplied, resolvedOpticalSizing, size);
 
-    if (fontCreationContext.fontFaceFeatures()) {
-        for (auto& fontFaceFeature : *fontCreationContext.fontFaceFeatures())
-            featuresToBeApplied.set(fontFaceFeature.tag(), fontFaceFeature.value());
-    }
-
-    addAttributesForOpticalSizing(attributes, variationsToBeApplied, opticalSizingType, size);
-
-    for (auto& newFeature : computeFeatureSettingsFromVariants(variantSettings, fontCreationContext.fontFeatureValues()))
-        featuresToBeApplied.set(newFeature.key, newFeature.value);
-
-    if (textRenderingMode == TextRenderingMode::OptimizeSpeed) {
-        featuresToBeApplied.set(fontFeatureTag("liga"), 0);
-        featuresToBeApplied.set(fontFeatureTag("clig"), 0);
-        featuresToBeApplied.set(fontFeatureTag("dlig"), 0);
-        featuresToBeApplied.set(fontFeatureTag("hlig"), 0);
-        featuresToBeApplied.set(fontFeatureTag("calt"), 0);
-    }
-    if (shouldDisableLigaturesForSpacing) {
-        featuresToBeApplied.set(fontFeatureTag("liga"), 0);
-        featuresToBeApplied.set(fontFeatureTag("clig"), 0);
-        featuresToBeApplied.set(fontFeatureTag("dlig"), 0);
-        featuresToBeApplied.set(fontFeatureTag("hlig"), 0);
-        // Core Text doesn't disable calt when letter-spacing is applied, so we won't either.
-    }
-
-    for (auto& newFeature : features)
-        featuresToBeApplied.set(newFeature.tag(), newFeature.value());
+    featuresToBeApplied.insert(fontDescription.features());
 
     for (auto& newVariation : variations)
         variationsToBeApplied.set(newVariation.tag(), newVariation.value());
@@ -282,17 +294,11 @@ void UnrealizedCoreTextFont::modifyFromContext(const FontDescription& fontDescri
     m_applyTraitsVariations = applyTraitsVariations;
 
     if (m_applyTraitsVariations == ApplyTraitsVariations::Yes) {
-        auto fontSelectionRequest = fontDescription.fontSelectionRequest();
-        m_weight = fontSelectionRequest.weight;
-        m_width = fontSelectionRequest.width;
-        m_slope = fontSelectionRequest.slope.value_or(normalItalicValue());
-        m_fontStyleAxis = variationStyleAxis(fontDescription, fontCreationContext.fontFaceCapabilities());
-        if (auto weightValue = fontCreationContext.fontFaceCapabilities().weight)
-            m_weight = std::max(std::min(m_weight, static_cast<float>(weightValue->maximum)), static_cast<float>(weightValue->minimum));
-        if (auto widthValue = fontCreationContext.fontFaceCapabilities().width)
-            m_width = std::max(std::min(m_width, static_cast<float>(widthValue->maximum)), static_cast<float>(widthValue->minimum));
-        if (auto slopeValue = fontCreationContext.fontFaceCapabilities().slope)
-            m_slope = std::max(std::min(m_slope, static_cast<float>(slopeValue->maximum)), static_cast<float>(slopeValue->minimum));
+        auto axisValues = fontCreationContext.axisValues().value_or(fontDescription.axisValues());
+        m_weight = axisValues.weight;
+        m_width = axisValues.width;
+        m_slope = axisValues.slope;
+        m_fontStyleAxis = axisValues.slopeAxis;
         if (shouldEnhanceTextLegibility && fontTypeForPreparation == FontTypeForPreparation::SystemFont) {
             auto ctWeight = denormalizeCTWeight(m_weight);
             ctWeight = CTFontGetAccessibilityBoldWeightOfWeight(ctWeight);
@@ -304,15 +310,10 @@ void UnrealizedCoreTextFont::modifyFromContext(const FontDescription& fontDescri
 
     m_variationSettings = fontDescription.variationSettings();
 
-    if (fontDescription.textRenderingMode() == TextRenderingMode::OptimizeLegibility)
-        m_opticalSizingType = OpticalSizingType::Everything;
-    else if (fontDescription.opticalSizing() == FontOpticalSizing::None)
-        m_opticalSizingType = OpticalSizingType::None;
-    else
-        m_opticalSizingType = OpticalSizingType::JustVariation;
+    m_resolvedOpticalSizing = fontDescription.resolvedOpticalSizing();
 
     modify([&](CFMutableDictionaryRef attributes) {
-        modifyFromContext(attributes, fontDescription, fontCreationContext, m_applyTraitsVariations, m_weight, m_width, m_slope, m_size, m_opticalSizingType);
+        modifyFromContext(attributes, fontDescription, fontCreationContext, m_applyTraitsVariations, m_weight, m_width, m_slope, m_fontStyleAxis, m_size, m_resolvedOpticalSizing);
     });
 }
 
@@ -370,7 +371,7 @@ RetainPtr<CTFontRef> UnrealizedCoreTextFont::realize() const
 
             RetainPtr attributes = adoptCF(CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
 
-            addAttributesForOpticalSizing(attributes.get(), variationsToBeApplied, m_opticalSizingType, m_size);
+            addAttributesForOpticalSizing(attributes.get(), variationsToBeApplied, m_resolvedOpticalSizing, m_size);
 
             for (auto& newVariation : m_variationSettings)
                 variationsToBeApplied.set(newVariation.tag(), newVariation.value());

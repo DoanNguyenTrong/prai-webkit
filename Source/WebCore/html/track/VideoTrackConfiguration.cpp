@@ -46,12 +46,12 @@ auto VideoTrackConfiguration::updateState(const VideoTrackConfigurationInit& sta
     return StateChanged::Yes;
 }
 
-void VideoTrackConfiguration::setCodec(String codec)
+void VideoTrackConfiguration::setCodec(String&& codec)
 {
     if (m_state.codec == codec)
         return;
 
-    m_state.codec = codec;
+    m_state.codec = WTF::move(codec);
     notifyObservers();
 }
 
@@ -128,7 +128,7 @@ void VideoTrackConfiguration::notifyObservers()
 Ref<JSON::Object> VideoTrackConfiguration::toJSON() const
 {
     Ref json = JSON::Object::create();
-    json->setString("codec"_s, codec());
+    json->setString("codec"_s, codec().impl());
     json->setInteger("width"_s, width());
     json->setInteger("height"_s, height());
     json->setObject("colorSpace"_s, colorSpace()->toJSON());

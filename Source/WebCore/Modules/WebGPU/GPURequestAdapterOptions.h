@@ -25,14 +25,17 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUPowerPreference.h"
-#include "WebGPURequestAdapterOptions.h"
+#include <WebCore/WebGPUCppAPI.h>
 #include <optional>
+#include <wtf/text/WTFString.h>
 
 namespace WebCore {
 
 struct GPURequestAdapterOptions {
-    WebGPU::RequestAdapterOptions convertToBacking() const
+    ::WebGPU::RequestAdapterOptions convertToBacking() const
     {
         return {
             .powerPreference = powerPreference ? std::optional { WebCore::convertToBacking(*powerPreference) } : std::nullopt,
@@ -41,9 +44,12 @@ struct GPURequestAdapterOptions {
         };
     }
 
+    String featureLevel;
     std::optional<GPUPowerPreference> powerPreference;
     bool forceFallbackAdapter { false };
     bool xrCompatible { false };
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

@@ -34,6 +34,7 @@
 #include <optional>
 #include <unicode/utypes.h>
 #include <wtf/Forward.h>
+#include <wtf/HashTraits.h>
 
 namespace WebCore {
 
@@ -121,7 +122,7 @@ public:
 
     // Returns the number of months from 1970-01.
     // Do not call this for types other than Month.
-    double NODELETE monthsSinceEpoch() const;
+    NODELETE double monthsSinceEpoch() const;
 
     static inline double invalidMilliseconds() { return std::numeric_limits<double>::quiet_NaN(); }
 
@@ -147,13 +148,13 @@ public:
     static constexpr inline int maximumYear() { return 275760; }
 
 private:
-    template<typename CharacterType> bool NODELETE parseYear(StringParsingBuffer<CharacterType>&);
+    template<typename CharacterType> NODELETE bool parseYear(StringParsingBuffer<CharacterType>&);
     template<typename CharacterType> bool parseTimeZone(StringParsingBuffer<CharacterType>&);
-    template<typename CharacterType> bool NODELETE parseMonth(StringParsingBuffer<CharacterType>&);
-    template<typename CharacterType> bool NODELETE parseDate(StringParsingBuffer<CharacterType>&);
-    template<typename CharacterType> bool NODELETE parseWeek(StringParsingBuffer<CharacterType>&);
-    template<typename CharacterType> bool NODELETE parseTime(StringParsingBuffer<CharacterType>&);
-    template<typename CharacterType> bool parseDateTimeLocal(StringParsingBuffer<CharacterType>&);
+    template<typename CharacterType> NODELETE bool parseMonth(StringParsingBuffer<CharacterType>&);
+    template<typename CharacterType> NODELETE bool parseDate(StringParsingBuffer<CharacterType>&);
+    template<typename CharacterType> NODELETE bool parseWeek(StringParsingBuffer<CharacterType>&);
+    template<typename CharacterType> NODELETE bool parseTime(StringParsingBuffer<CharacterType>&);
+    template<typename CharacterType> NODELETE bool parseDateTimeLocal(StringParsingBuffer<CharacterType>&);
 
     // The following setMillisecondsSinceEpochFor*() functions take
     // the number of milliseconds since 1970-01-01 00:00:00.000 UTC as
@@ -171,13 +172,13 @@ private:
 
     // Returns the maximum week number in this DateComponents's year.
     // The result is either of 52 and 53.
-    int NODELETE maxWeekNumberInYear() const;
+    NODELETE int maxWeekNumberInYear() const;
 
-    bool NODELETE addDay(int);
-    bool NODELETE addMinute(int);
+    NODELETE bool addDay(int);
+    NODELETE bool addMinute(int);
 
     // Helper for millisecondsSinceEpoch().
-    double NODELETE millisecondsSinceEpochForTime() const;
+    NODELETE double millisecondsSinceEpochForTime() const;
 
     // Helper for toString().
     String toStringForTime(SecondFormat) const;
@@ -206,3 +207,10 @@ private:
 };
 
 } // namespace WebCore
+
+namespace WTF {
+
+template<> struct DefaultHash<WebCore::DateComponentsType> : IntHash<WebCore::DateComponentsType> { };
+template<> struct HashTraits<WebCore::DateComponentsType> : StrongEnumHashTraits<WebCore::DateComponentsType> { };
+
+} // namespace WTF

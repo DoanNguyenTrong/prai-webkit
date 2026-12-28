@@ -522,10 +522,16 @@ TEST(MessagePortSecurity, CrossProcessTransferChannelCreationWithForgedProcessId
 // so that we cannot trigger this message check under normal operation.
 TEST(MessagePortSecurity, MessagePortsSurviveNetworkProcessRestart)
 {
+    // port2 is shipped, so that messages for it go through the Networking process.
+    // A channel that never leaves its context keeps working, see LocalMessagePortsKeepWorkingAfterNetworkProcessRestart.
     TestWebKitAPI::HTTPServer server({
         { "/main"_s, { "<!doctype html><script>"
             "window.channel = new MessageChannel();"
-            "window.channel.port2.onmessage = function(e) { alert('received-' + e.data); };"
+            "window.onmessage = function(e) {"
+            "    window.port2 = e.ports[0];"
+            "    window.port2.onmessage = function(e) { alert('received-' + e.data); };"
+            "};"
+            "window.postMessage('port', '*', [window.channel.port2]);"
             "</script>"_s } },
         { "/ping"_s, { "ok"_s } },
     });
@@ -611,9 +617,12 @@ TEST(MessagePortSecurity, MessagePortsSurviveNetworkProcessRestart)
 
 TEST(MessagePortSecurity, MessagePortsSurviveNetworkProcessRestartWithSiteIsolation)
 {
+    // port2 is shipped, so that messages for it go through the Networking process.
     TestWebKitAPI::HTTPServer server({
         { "/main"_s, { "<!doctype html><script>"
             "window.channel = new MessageChannel();"
+            "window.onmessage = function(e) { window.port2 = e.ports[0]; };"
+            "window.postMessage('port', '*', [window.channel.port2]);"
             "</script>"_s } },
         { "/ping"_s, { "ok"_s } },
     });
@@ -635,6 +644,9 @@ TEST(MessagePortSecurity, MessagePortsSurviveNetworkProcessRestartWithSiteIsolat
 
     [webView loadRequest:server.request("/main"_s)];
     [navDelegate waitForDidFinishNavigation];
+    EXPECT_TRUE(TestWebKitAPI::Util::waitFor([&] {
+        return [[webView objectByEvaluatingJavaScript:@"!!window.port2"] boolValue];
+    }));
 
     pid_t initialWebProcessPID = [webView _webProcessIdentifier];
     pid_t initialNetworkProcessPID = [[webView configuration].websiteDataStore _networkProcessIdentifier];
@@ -660,7 +672,7 @@ TEST(MessagePortSecurity, MessagePortsSurviveNetworkProcessRestartWithSiteIsolat
         webContentTerminated = true;
     };
 
-    [webView evaluateJavaScript:@"channel.port2.start();" completionHandler:nil];
+    [webView evaluateJavaScript:@"port2.start();" completionHandler:nil];
 
     TestWebKitAPI::Util::runFor(0.5_s);
 
@@ -734,6 +746,374 @@ TEST(MessagePortSecurity, WorkerMessagePortsSurviveNetworkProcessRestart)
 
     TestWebKitAPI::Util::runFor(0.5_s);
 
+    EXPECT_FALSE(webContentTerminated);
+    EXPECT_EQ(initialWebProcessPID, [webView _webProcessIdentifier]);
+}
+
+template<typename Predicate> static bool messagePortWaitUntilTrue(Predicate&& predicate, unsigned maxTimeout = 100)
+{
+    for (unsigned i = 0; i < maxTimeout; ++i) {
+        if (predicate())
+            return true;
+        TestWebKitAPI::Util::runFor(0.1_s);
+    }
+    return false;
+}
+
+static pid_t sharedWorkerHostProcessIdentifier()
+{
+    for (_WKWebContentProcessInfo *info in [WKProcessPool _webContentProcessInfoForTesting]) {
+        if (info.runningSharedWorkers)
+            return info.pid;
+    }
+    return 0;
+}
+
+static constexpr auto echoSharedWorkerBytes = R"PORTRESOURCE(
+onconnect = function(e) {
+    var port = e.ports[0];
+    port.onmessage = function(event) {
+        port.postMessage('echo:' + event.data);
+    };
+    port.start();
+    port.postMessage('connected');
+};
+)PORTRESOURCE"_s;
+
+static constexpr auto echoClientBytes = R"PORTRESOURCE(
+<!doctype html>
+<script>
+window.replies = [];
+window.worker = new SharedWorker('/echo-worker.js');
+window.worker.port.onmessage = function(e) { window.replies.push(e.data); };
+window.worker.port.start();
+window.worker.port.postMessage('hello');
+</script>
+)PORTRESOURCE"_s;
+
+// When a SharedWorker's context process dies while one of its clients is in the back/forward cache, the
+// cached client keeps the worker alive, so it is relaunched and its connect port is re-entangled using the
+// same MessagePortIdentifier. The client should still be able to talk to it afterwards.
+TEST(MessagePortSecurity, SharedWorkerPortStillWorksAfterContextProcessDiesWithCachedClient)
+{
+    TestWebKitAPI::HTTPServer server({
+        { "/client"_s, { echoClientBytes } },
+        { "/away"_s, { "<!doctype html><body>away</body>"_s } },
+        { "/echo-worker.js"_s, { { { "Content-Type"_s, "application/javascript"_s } }, echoSharedWorkerBytes } },
+    });
+
+    auto repliesContain = [](TestWKWebView *webView, NSString *reply) {
+        return [[webView stringByEvaluatingJavaScript:@"window.replies ? window.replies.join(',') : ''"] containsString:reply];
+    };
+
+    RetainPtr config = adoptNS([[WKWebViewConfiguration alloc] init]);
+
+    // `webViewA` establishes the SharedWorker, so its process is the one the worker is launched into.
+    RetainPtr navDelegateA = adoptNS([TestNavigationDelegate new]);
+    RetainPtr webViewA = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600) configuration:config.get()]);
+    [webViewA setNavigationDelegate:navDelegateA.get()];
+    [webViewA loadRequest:server.request("/client"_s)];
+    [navDelegateA waitForDidFinishNavigation];
+    EXPECT_TRUE(messagePortWaitUntilTrue([&] { return repliesContain(webViewA.get(), @"echo:hello"); }));
+
+    // `webViewB` is a second client of that same SharedWorker, in its own process.
+    RetainPtr navDelegateB = adoptNS([TestNavigationDelegate new]);
+    RetainPtr webViewB = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600) configuration:config.get()]);
+    [webViewB setNavigationDelegate:navDelegateB.get()];
+    [webViewB loadRequest:server.request("/client"_s)];
+    [navDelegateB waitForDidFinishNavigation];
+    EXPECT_TRUE(messagePortWaitUntilTrue([&] { return repliesContain(webViewB.get(), @"echo:hello"); }));
+
+    pid_t webProcessPIDB = [webViewB _webProcessIdentifier];
+    EXPECT_NE([webViewA _webProcessIdentifier], webProcessPIDB);
+
+    __block bool webContentTerminatedB = false;
+    navDelegateB.get().webContentProcessDidTerminate = ^(WKWebView *, _WKProcessTerminationReason) {
+        webContentTerminatedB = true;
+    };
+
+    // The worker must be hosted outside `webViewB`'s process, otherwise killing it below would take the
+    // cached client with it and there would be nothing left to relaunch for.
+    pid_t originalSharedWorkerPID = 0;
+    EXPECT_TRUE(messagePortWaitUntilTrue([&] {
+        originalSharedWorkerPID = sharedWorkerHostProcessIdentifier();
+        return !!originalSharedWorkerPID;
+    }));
+    EXPECT_NE(originalSharedWorkerPID, webProcessPIDB);
+
+    // Lets us tell a back/forward cache restore from a reload.
+    [webViewB evaluateJavaScript:@"window.documentInstanceMarker = 'first-instance';" completionHandler:nil];
+
+    [webViewB loadRequest:server.request("/away"_s)];
+    [navDelegateB waitForDidFinishNavigation];
+
+    // This also takes `webViewA`'s page with it. The relaunch may land in `webViewB`'s own process, since it
+    // is now the only remaining client.
+    kill(originalSharedWorkerPID, SIGKILL);
+
+    pid_t relaunchedSharedWorkerPID = 0;
+    EXPECT_TRUE(messagePortWaitUntilTrue([&] {
+        relaunchedSharedWorkerPID = sharedWorkerHostProcessIdentifier();
+        return relaunchedSharedWorkerPID && relaunchedSharedWorkerPID != originalSharedWorkerPID;
+    }));
+
+    // Re-entangling must not be mistaken for a misbehaving WebContent process.
+    EXPECT_FALSE(webContentTerminatedB);
+    EXPECT_EQ(webProcessPIDB, [webViewB _webProcessIdentifier]);
+
+    [webViewB goBack];
+    [navDelegateB waitForDidFinishNavigation];
+
+    // If this fails the page was reloaded rather than restored, and the rest proves nothing.
+    EXPECT_WK_STREQ([webViewB stringByEvaluatingJavaScript:@"window.documentInstanceMarker || 'reloaded'"], "first-instance");
+
+    EXPECT_TRUE(messagePortWaitUntilTrue([&] { return repliesContain(webViewB.get(), @"connected"); }));
+
+    [webViewB evaluateJavaScript:@"window.replies = []; window.worker.port.postMessage('after-relaunch');" completionHandler:nil];
+    EXPECT_TRUE(messagePortWaitUntilTrue([&] { return repliesContain(webViewB.get(), @"echo:after-relaunch"); }));
+
+    EXPECT_FALSE(webContentTerminatedB);
+    EXPECT_EQ(webProcessPIDB, [webViewB _webProcessIdentifier]);
+}
+
+static void restartNetworkProcess(TestWKWebView *webView, TestWebKitAPI::HTTPServer& server)
+{
+    pid_t initialNetworkProcessPID = [[webView configuration].websiteDataStore _networkProcessIdentifier];
+    EXPECT_TRUE(!!initialNetworkProcessPID);
+
+    [[webView configuration].websiteDataStore _terminateNetworkProcess];
+
+    // Force a new Networking process to fire up and connect.
+    NSString *fetchJS = [NSString stringWithFormat:
+        @"fetch('%@/ping').then(r => r.text()).catch(e => 'err')",
+        server.origin().createNSString().get()];
+    __block bool fetchSettled = false;
+    [webView evaluateJavaScript:fetchJS completionHandler:^(id, NSError *) {
+        fetchSettled = true;
+    }];
+    TestWebKitAPI::Util::run(&fetchSettled);
+
+    EXPECT_NE(initialNetworkProcessPID, [[webView configuration].websiteDataStore _networkProcessIdentifier]);
+}
+
+static RetainPtr<NSString> alertAfterEvaluating(TestWKWebView *webView, TestUIDelegate *uiDelegate, NSString *script)
+{
+    __block bool alertReceived = false;
+    __block RetainPtr<NSString> alertText;
+    uiDelegate.runJavaScriptAlertPanelWithMessage = ^(WKWebView *, NSString *message, WKFrameInfo *, void (^handler)(void)) {
+        alertText = message;
+        alertReceived = true;
+        handler();
+    };
+    [webView evaluateJavaScript:script completionHandler:nil];
+    TestWebKitAPI::Util::runFor(&alertReceived, 5_s);
+    return alertText;
+}
+
+// A MessageChannel whose ports never left their context delivers without the Networking process.
+// Pages use such a channel to schedule their own work, so it has to keep delivering across a restart.
+TEST(MessagePortSecurity, LocalMessagePortsKeepWorkingAfterNetworkProcessRestart)
+{
+    TestWebKitAPI::HTTPServer server({
+        { "/main"_s, { "<!doctype html><script>"
+            "window.channel = new MessageChannel();"
+            "window.channel.port2.onmessage = function(e) { alert('received-' + e.data); };"
+            "</script>"_s } },
+        { "/ping"_s, { "ok"_s } },
+    });
+
+    RetainPtr<TestNavigationDelegate> navDelegate = adoptNS([TestNavigationDelegate new]);
+    RetainPtr<TestUIDelegate> uiDelegate = adoptNS([TestUIDelegate new]);
+    RetainPtr<WKWebViewConfiguration> config = adoptNS([[WKWebViewConfiguration alloc] init]);
+    RetainPtr<TestWKWebView> webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600) configuration:config.get()]);
+    [webView setNavigationDelegate:navDelegate.get()];
+    [webView setUIDelegate:uiDelegate.get()];
+
+    [webView loadRequest:server.request("/main"_s)];
+    [navDelegate waitForDidFinishNavigation];
+
+    pid_t initialWebProcessPID = [webView _webProcessIdentifier];
+    EXPECT_WK_STREQ(alertAfterEvaluating(webView.get(), uiDelegate.get(), @"channel.port1.postMessage('first');").get(), "received-first");
+
+    __block bool webContentTerminated = false;
+    navDelegate.get().webContentProcessDidTerminate = ^(WKWebView *, _WKProcessTerminationReason) {
+        webContentTerminated = true;
+    };
+
+    restartNetworkProcess(webView.get(), server);
+
+    EXPECT_WK_STREQ(alertAfterEvaluating(webView.get(), uiDelegate.get(), @"channel.port1.postMessage('second');").get(), "received-second");
+
+    TestWebKitAPI::Util::runFor(0.5_s);
+    EXPECT_FALSE(webContentTerminated);
+    EXPECT_EQ(initialWebProcessPID, [webView _webProcessIdentifier]);
+}
+
+TEST(MessagePortSecurity, WorkerLocalMessagePortsKeepWorkingAfterNetworkProcessRestart)
+{
+    TestWebKitAPI::HTTPServer server({
+        { "/main"_s, { "<!doctype html><script>"
+            "window.worker = new Worker('/worker.js');"
+            "window.worker.onmessage = function(e) { alert('worker-' + e.data); };"
+            "</script>"_s } },
+        { "/worker.js"_s, { { { "Content-Type"_s, "application/javascript"_s } },
+            "const channel = new MessageChannel();"
+            "channel.port2.onmessage = function(e) { self.postMessage('received-' + e.data); };"
+            "self.onmessage = function(e) { channel.port1.postMessage(e.data); };"_s } },
+        { "/ping"_s, { "ok"_s } },
+    });
+
+    RetainPtr<TestNavigationDelegate> navDelegate = adoptNS([TestNavigationDelegate new]);
+    RetainPtr<TestUIDelegate> uiDelegate = adoptNS([TestUIDelegate new]);
+    RetainPtr<WKWebViewConfiguration> config = adoptNS([[WKWebViewConfiguration alloc] init]);
+    RetainPtr<TestWKWebView> webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600) configuration:config.get()]);
+    [webView setNavigationDelegate:navDelegate.get()];
+    [webView setUIDelegate:uiDelegate.get()];
+
+    [webView loadRequest:server.request("/main"_s)];
+    [navDelegate waitForDidFinishNavigation];
+
+    pid_t initialWebProcessPID = [webView _webProcessIdentifier];
+    EXPECT_WK_STREQ(alertAfterEvaluating(webView.get(), uiDelegate.get(), @"worker.postMessage('first');").get(), "worker-received-first");
+
+    __block bool webContentTerminated = false;
+    navDelegate.get().webContentProcessDidTerminate = ^(WKWebView *, _WKProcessTerminationReason) {
+        webContentTerminated = true;
+    };
+
+    restartNetworkProcess(webView.get(), server);
+
+    EXPECT_WK_STREQ(alertAfterEvaluating(webView.get(), uiDelegate.get(), @"worker.postMessage('second');").get(), "worker-received-second");
+
+    TestWebKitAPI::Util::runFor(0.5_s);
+    EXPECT_FALSE(webContentTerminated);
+    EXPECT_EQ(initialWebProcessPID, [webView _webProcessIdentifier]);
+}
+
+static constexpr auto portEchoSharedWorkerBytes =
+    "onconnect = function(e) {"
+    "    var clientPort = e.ports[0];"
+    "    clientPort.onmessage = function(event) {"
+    "        var port = event.ports[0];"
+    "        port.onmessage = function(message) { port.postMessage('echo-' + message.data); };"
+    "        clientPort.postMessage('port-received');"
+    "    };"
+    "};"_s;
+
+// The new Networking process has never heard of a channel that outlived the old one.
+// Shipping one of its ports to another process has to create the channel there first, or the transfer fails a message check.
+TEST(MessagePortSecurity, LocalMessagePortsCanBeTransferredAfterNetworkProcessRestart)
+{
+    TestWebKitAPI::HTTPServer server({
+        { "/host"_s, { "<!doctype html>"_s } },
+        { "/main"_s, { "<!doctype html><script>"
+            "window.channel = new MessageChannel();"
+            "window.channel.port1.onmessage = function(e) { alert('page-' + e.data); };"
+            "</script>"_s } },
+        { "/shared-worker.js"_s, { { { "Content-Type"_s, "application/javascript"_s } }, portEchoSharedWorkerBytes } },
+        { "/ping"_s, { "ok"_s } },
+    });
+
+    RetainPtr config = adoptNS([[WKWebViewConfiguration alloc] init]);
+
+    // `hostWebView` establishes the SharedWorker below, so its process is the one the worker is launched into.
+    RetainPtr hostNavDelegate = adoptNS([TestNavigationDelegate new]);
+    RetainPtr hostWebView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600) configuration:config.get()]);
+    [hostWebView setNavigationDelegate:hostNavDelegate.get()];
+    [hostWebView loadRequest:server.request("/host"_s)];
+    [hostNavDelegate waitForDidFinishNavigation];
+
+    RetainPtr navDelegate = adoptNS([TestNavigationDelegate new]);
+    RetainPtr uiDelegate = adoptNS([TestUIDelegate new]);
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600) configuration:config.get()]);
+    [webView setNavigationDelegate:navDelegate.get()];
+    [webView setUIDelegate:uiDelegate.get()];
+    [webView loadRequest:server.request("/main"_s)];
+    [navDelegate waitForDidFinishNavigation];
+
+    pid_t initialWebProcessPID = [webView _webProcessIdentifier];
+    EXPECT_NE([hostWebView _webProcessIdentifier], initialWebProcessPID);
+
+    __block bool webContentTerminated = false;
+    navDelegate.get().webContentProcessDidTerminate = ^(WKWebView *, _WKProcessTerminationReason) {
+        webContentTerminated = true;
+    };
+
+    restartNetworkProcess(webView.get(), server);
+
+    [hostWebView evaluateJavaScript:@"window.worker = new SharedWorker('/shared-worker.js');" completionHandler:nil];
+    pid_t sharedWorkerPID = 0;
+    EXPECT_TRUE(messagePortWaitUntilTrue([&] {
+        sharedWorkerPID = sharedWorkerHostProcessIdentifier();
+        return !!sharedWorkerPID;
+    }));
+    EXPECT_NE(sharedWorkerPID, initialWebProcessPID);
+
+    // 'queued' waits in port2 when it is shipped, so it also covers the messages drained on the way.
+    NSString *transferJS = @"channel.port1.postMessage('queued');"
+        "window.worker = new SharedWorker('/shared-worker.js');"
+        "window.worker.port.postMessage('port', [channel.port2]);";
+    EXPECT_WK_STREQ(alertAfterEvaluating(webView.get(), uiDelegate.get(), transferJS).get(), "page-echo-queued");
+    EXPECT_WK_STREQ(alertAfterEvaluating(webView.get(), uiDelegate.get(), @"channel.port1.postMessage('later');").get(), "page-echo-later");
+
+    TestWebKitAPI::Util::runFor(0.5_s);
+    EXPECT_FALSE(webContentTerminated);
+    EXPECT_EQ(initialWebProcessPID, [webView _webProcessIdentifier]);
+}
+
+TEST(MessagePortSecurity, LocalMessagePortCanBeTransferredAfterItsPartnerClosedAndNetworkProcessRestart)
+{
+    TestWebKitAPI::HTTPServer server({
+        { "/host"_s, { "<!doctype html>"_s } },
+        { "/main"_s, { "<!doctype html><script>"
+            "window.channel = new MessageChannel();"
+            "</script>"_s } },
+        { "/shared-worker.js"_s, { { { "Content-Type"_s, "application/javascript"_s } }, portEchoSharedWorkerBytes } },
+        { "/ping"_s, { "ok"_s } },
+    });
+
+    RetainPtr config = adoptNS([[WKWebViewConfiguration alloc] init]);
+
+    // `hostWebView` establishes the SharedWorker below, so its process is the one the worker is launched into.
+    RetainPtr hostNavDelegate = adoptNS([TestNavigationDelegate new]);
+    RetainPtr hostWebView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600) configuration:config.get()]);
+    [hostWebView setNavigationDelegate:hostNavDelegate.get()];
+    [hostWebView loadRequest:server.request("/host"_s)];
+    [hostNavDelegate waitForDidFinishNavigation];
+
+    RetainPtr navDelegate = adoptNS([TestNavigationDelegate new]);
+    RetainPtr uiDelegate = adoptNS([TestUIDelegate new]);
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600) configuration:config.get()]);
+    [webView setNavigationDelegate:navDelegate.get()];
+    [webView setUIDelegate:uiDelegate.get()];
+    [webView loadRequest:server.request("/main"_s)];
+    [navDelegate waitForDidFinishNavigation];
+
+    pid_t initialWebProcessPID = [webView _webProcessIdentifier];
+    EXPECT_NE([hostWebView _webProcessIdentifier], initialWebProcessPID);
+
+    __block bool webContentTerminated = false;
+    navDelegate.get().webContentProcessDidTerminate = ^(WKWebView *, _WKProcessTerminationReason) {
+        webContentTerminated = true;
+    };
+
+    restartNetworkProcess(webView.get(), server);
+
+    [hostWebView evaluateJavaScript:@"window.worker = new SharedWorker('/shared-worker.js');" completionHandler:nil];
+    pid_t sharedWorkerPID = 0;
+    EXPECT_TRUE(messagePortWaitUntilTrue([&] {
+        sharedWorkerPID = sharedWorkerHostProcessIdentifier();
+        return !!sharedWorkerPID;
+    }));
+    EXPECT_NE(sharedWorkerPID, initialWebProcessPID);
+
+    NSString *transferJS = @"channel.port1.close();"
+        "window.worker = new SharedWorker('/shared-worker.js');"
+        "window.worker.port.onmessage = function(e) { alert('worker-' + e.data); };"
+        "window.worker.port.postMessage('port', [channel.port2]);";
+    EXPECT_WK_STREQ(alertAfterEvaluating(webView.get(), uiDelegate.get(), transferJS).get(), "worker-port-received");
+
+    TestWebKitAPI::Util::runFor(0.5_s);
     EXPECT_FALSE(webContentTerminated);
     EXPECT_EQ(initialWebProcessPID, [webView _webProcessIdentifier]);
 }

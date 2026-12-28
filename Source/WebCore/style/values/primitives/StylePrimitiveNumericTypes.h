@@ -28,8 +28,7 @@
 #include <WebCore/StylePrimitiveNumeric.h>
 #include <WebCore/StylePrimitiveNumericOrKeyword.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 // NOTE: This is spelled with an explicit "Or" to distinguish it from types like AnglePercentage/LengthPercentage that have behavior distinctions beyond just being a union of the two types (specifically, calc() has specific behaviors for those types).
 template<CSS::Range nR = CSS::All, CSS::Range pR = nR, typename V = double> struct NumberOrPercentage {
@@ -53,7 +52,7 @@ template<CSS::Range nR = CSS::All, CSS::Range pR = nR, typename V = double> stru
 
     bool operator==(const NumberOrPercentage&) const = default;
 
-    template<typename... F> decltype(auto) switchOn(F&&... f) const
+    template<typename... F> decltype(auto) switchOn(NOESCAPE F&&... f) const
     {
         auto visitor = WTF::makeVisitor(std::forward<F>(f)...);
         using ResultType = decltype(visitor(std::declval<Number>()));
@@ -127,51 +126,6 @@ template<CSS::Range nR = CSS::All, CSS::Range pR = nR, typename V = double> stru
     constexpr auto operator<=>(const NumberOrPercentageResolvedToNumber&) const = default;
 };
 
-// Standard Numbers
-using NumberAll = Number<CSS::All>;
-using NumberNonnegative = Number<CSS::Nonnegative>;
-
-// Standard Angles
-using AngleAllFloat = Angle<CSS::All, float>;
-
-// Standard Lengths
-using LengthAll = Length<CSS::All>;
-using LengthAllUnzoomed = Length<CSS::AllUnzoomed>;
-using LengthNonnegative = Length<CSS::Nonnegative>;
-using LengthNonnegativeUnzoomed = Length<CSS::NonnegativeUnzoomed>;
-
-// Standard LengthPercentages
-using LengthPercentageAll = LengthPercentage<CSS::All>;
-using LengthPercentageAllUnzoomed = LengthPercentage<CSS::AllUnzoomed>;
-using LengthPercentageNonnegative = LengthPercentage<CSS::Nonnegative>;
-using LengthPercentageNonnegativeUnzoomed = LengthPercentage<CSS::NonnegativeUnzoomed>;
-
-// Standard Percentages
-using PercentageAll = Percentage<CSS::All>;
-using PercentageAllUnzoomed = Percentage<CSS::AllUnzoomed>;
-using PercentageNonnegative = Percentage<CSS::Nonnegative>;
-using PercentageNonnegativeUnzoomed = Percentage<CSS::NonnegativeUnzoomed>;
-using PercentageAllFloat = Percentage<CSS::All, float>;
-using PercentageAllUnzoomedFloat = Percentage<CSS::AllUnzoomed, float>;
-using PercentageNonnegativeFloat = Percentage<CSS::Nonnegative, float>;
-using PercentageNonnegativeUnzoomedFloat = Percentage<CSS::NonnegativeUnzoomed, float>;
-
-// Standard Points
-using LengthPercentageSpaceSeparatedPointAll = SpaceSeparatedPoint<LengthPercentageAll>;
-using LengthPercentageSpaceSeparatedPointAllUnzoomed = SpaceSeparatedPoint<LengthPercentageAllUnzoomed>;
-using LengthPercentageSpaceSeparatedPointNonnegative = SpaceSeparatedPoint<LengthPercentageNonnegative>;
-using LengthPercentageSpaceSeparatedPointNonnegativeUnzoomed = SpaceSeparatedPoint<LengthPercentageNonnegativeUnzoomed>;
-
-// Standard Sizes
-using LengthPercentageSpaceSeparatedSizeAll = SpaceSeparatedSize<LengthPercentageAll>;
-using LengthPercentageSpaceSeparatedSizeAllUnzoomed = SpaceSeparatedSize<LengthPercentageAllUnzoomed>;
-using LengthPercentageSpaceSeparatedSizeNonnegative = SpaceSeparatedSize<LengthPercentageNonnegative>;
-using LengthPercentageSpaceSeparatedSizeNonnegativeUnzoomed = SpaceSeparatedSize<LengthPercentageNonnegativeUnzoomed>;
-using LengthPercentageMinimallySerializingSpaceSeparatedSizeAll = MinimallySerializingSpaceSeparatedSize<LengthPercentageAll>;
-using LengthPercentageMinimallySerializingSpaceSeparatedSizeAllUnzoomed = MinimallySerializingSpaceSeparatedSize<LengthPercentageAllUnzoomed>;
-using LengthPercentageMinimallySerializingSpaceSeparatedSizeNonnegative = MinimallySerializingSpaceSeparatedSize<LengthPercentageNonnegative>;
-using LengthPercentageMinimallySerializingSpaceSeparatedSizeNonnegativeUnzoomed = MinimallySerializingSpaceSeparatedSize<LengthPercentageNonnegativeUnzoomed>;
-
 // MARK: CSS -> Style
 
 template<auto nR, auto pR, typename V> struct ToStyleMapping<CSS::NumberOrPercentage<nR, pR, V>> {
@@ -192,8 +146,7 @@ template<auto nR, auto pR, typename V> struct ToCSSMapping<NumberOrPercentageRes
     using type = CSS::NumberOrPercentageResolvedToNumber<nR, pR, V>;
 };
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style
 
 namespace WTF {
 

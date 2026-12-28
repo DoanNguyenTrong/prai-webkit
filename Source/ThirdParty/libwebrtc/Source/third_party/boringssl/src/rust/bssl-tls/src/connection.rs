@@ -16,9 +16,11 @@
 
 use alloc::boxed::Box;
 use core::{
-    ffi::c_int,
     marker::PhantomData,
-    mem::forget,
+    mem::{
+        forget,
+        transmute, //
+    },
     ptr::NonNull,
     task::Waker, //
 };
@@ -28,16 +30,15 @@ use crate::{
         ConnectionMode,
         ProtocolVersion, //
     },
-    connection::methods::waker_data_ref_from_ssl,
-    context::TlsMode,
-    errors::{
-        Error,
-        TlsRetryReason, //
+    connection::{
+        lifecycle::TlsConnectionInHandshake,
+        methods::waker_data_ref_from_ssl, //
     },
-    io::IoStatus,
+    context::TlsMode,
     sessions::TlsSession, //
 };
 
+mod alpn;
 mod credentials;
 pub mod io;
 pub mod lifecycle;
@@ -107,38 +108,48 @@ where
         }
     }
 
-    fn get_connection_methods(&mut self) -> &mut methods::RustConnectionMethods<M> {
-        unsafe {
-            // Safety: the validity of the handle `self.0` is witnessed by
-            // `self`.
-            get_connection_methods(self.ptr())
-        }
-    }
-
     /// Disable session creation.
     pub fn disable_session(&mut self) -> &mut Self {
-        let ptr = self.ptr();
         unsafe {
             // Safety: the validity of the handle `ptr` is witnessed by `self`.
-            bssl_sys::SSL_set_mode(ptr, ConnectionMode::MODE_NO_SESSION_CREATION.bits());
+            bssl_sys::SSL_set_mode(self.ptr(), ConnectionMode::MODE_NO_SESSION_CREATION.bits());
         }
         self
+    }
+
+    fn in_handshake(&mut self) -> TlsConnectionInHandshake<'_, R, M> {
+        unsafe {
+            // Safety:
+            // - the connection is still technically in handshake phase, so it is safe for internal
+            //   use to configure the handshake through the associated methods.
+            // - `TlsConnection` is a transparent wrapper around `NonNull<bssl_sys::SSL>`.
+            // - the `Role` and `Mode` are matching.
+            TlsConnectionInHandshake(transmute(&mut self.ptr))
+        }
     }
 
     /// Set the session for resumption.
     pub fn with_session(&mut self, session: &TlsSession) -> &mut Self {
         unsafe {
             // Safety: self.ptr and session.0 are valid.
-            bssl_sys::SSL_set_session(self.ptr.as_ptr(), session.0.as_ptr());
+            bssl_sys::SSL_set_session(self.ptr(), session.ptr());
         }
         self
+    }
+
+    pub(crate) fn as_in_handshake(&mut self) -> lifecycle::TlsConnectionInHandshake<'_, R, M> {
+        unsafe {
+            // Safety: `TlsConnectionBuilder` and `TlsConnection` have identical memory layout.
+            // Both are wrappers around `NonNull<bssl_sys::SSL>`.
+            lifecycle::TlsConnectionInHandshake(core::mem::transmute(self))
+        }
     }
 }
 
 /// TLS Connection
 ///
-/// `Role` is expected to be either [`Server`] or [`Client`] and
-/// `Mode` is expected to be either [`TlsMode`] or [`QuicMode`].
+/// `Role` is expected to be either [`crate::context::Server`] or [`crate::context::Client`] and
+/// `Mode` is expected to be either [`crate::context::TlsMode`] or [`crate::context::QuicMode`].
 /// These generics will govern the capabilities that respective TLS connection role can access,
 // NOTE: any method that involves I/O must require exclusive access, enforced by requiring `&mut`.
 #[repr(transparent)]
@@ -161,24 +172,6 @@ impl<R, M> Drop for TlsConnection<R, M> {
 }
 
 impl<R, M> TlsConnection<R, M> {
-    /// Call this method whenever I/O is performed on the connection.
-    pub(crate) fn categorise_error_for_io(&self, rc: c_int) -> Result<IoStatus, Error> {
-        let reason = unsafe {
-            // Safety: we only want to extract the last I/O error on an existing valid connection.
-            bssl_sys::SSL_get_error(self.ptr(), rc)
-        };
-        let res = match TlsRetryReason::try_from(reason) {
-            Ok(TlsRetryReason::PeerCloseNotify) => Ok(IoStatus::EndOfStream),
-            Ok(reason) => Ok(IoStatus::Retry(reason)),
-            Err(_) => Err(Error::extract_lib_err()),
-        };
-        unsafe {
-            // Safety: we only clear the error on the current thread.
-            bssl_sys::ERR_clear_error();
-        }
-        res
-    }
-
     /// Get a handle of the connection object.
     ///
     /// # Safety

@@ -36,6 +36,7 @@
 #include <wtf/Lock.h>
 #include <wtf/LoggerHelper.h>
 #include <wtf/RobinHoodHashMap.h>
+#include <wtf/ThreadAssertions.h>
 #include <wtf/ThreadSafeRefCounted.h>
 
 OBJC_CLASS AVSampleBufferDisplayLayer;
@@ -73,12 +74,12 @@ public:
     static void registerMediaEngine(MediaEngineRegistrar);
 
     using NativeImageCreator = RefPtr<NativeImage> (*)(const VideoFrame&);
-    WEBCORE_EXPORT static void NODELETE setNativeImageCreator(NativeImageCreator&&);
+    NODELETE WEBCORE_EXPORT static void setNativeImageCreator(NativeImageCreator&&);
 
     // MediaPlayer Factory Methods
     static bool isAvailable();
     static void getSupportedTypes(HashSet<String>& types);
-    static MediaPlayer::SupportsType NODELETE supportsType(const MediaEngineSupportParameters&);
+    NODELETE static MediaPlayer::SupportsType supportsType(const MediaEngineSupportParameters&);
 
     MediaPlayer::NetworkState networkState() const override;
     void setNetworkState(MediaPlayer::NetworkState);
@@ -113,7 +114,7 @@ private:
     void cancelLoad() override;
 
     void prepareToPlay() override;
-    PlatformLayer* platformLayer() const override;
+    PlatformLayer* platformLayer() override;
     
     bool supportsPictureInPicture() const final { return true; }
     bool supportsFullscreen() const override { return true; }
@@ -157,7 +158,7 @@ private:
     void paint(GraphicsContext&, const FloatRect&) override;
     void paintCurrentFrameInContext(GraphicsContext&, const FloatRect&) override;
     RefPtr<VideoFrame> videoFrameForCurrentTime() override;
-    DestinationColorSpace colorSpace() override;
+    ColorSpace colorSpace() override;
     bool metaDataAvailable() const { return m_mediaStreamPrivate && m_readyState >= MediaPlayer::ReadyState::HaveMetadata; }
 
     void acceleratedRenderingStateChanged() final { updateLayersAsNeeded(); }
@@ -277,11 +278,11 @@ private:
     DisplayMode m_displayMode { None };
     PlaybackState m_playbackState { PlaybackState::None };
 
-    // Used on both main thread and sample thread.
-    RefPtr<SampleBufferDisplayLayer> m_sampleBufferDisplayLayer;
+    // Written on the main thread with the lock held; other threads must lock to read.
+    RefPtr<SampleBufferDisplayLayer> m_sampleBufferDisplayLayer WTF_GUARDED_BY_LOCK(m_sampleBufferDisplayLayerLock);
+    bool m_canEnqueueDisplayLayer WTF_GUARDED_BY_LOCK(m_sampleBufferDisplayLayerLock) { false };
     Lock m_sampleBufferDisplayLayerLock;
-    // Written on main thread, read on sample thread.
-    bool m_canEnqueueDisplayLayer { false };
+    WTF_DECLARE_OWNER_THREAD_ASSERTIONS(m_sampleBufferDisplayLayerLock, mainThreadLike);
     // Used on sample thread.
     VideoFrameRotation m_videoRotation { };
     bool m_videoMirrored { false };
@@ -297,7 +298,7 @@ private:
     bool canShowWhileLocked() const final;
 #endif
 
-    RetainPtr<WebRootSampleBufferBoundsChangeListener> m_boundsChangeListener;
+    const RetainPtr<WebRootSampleBufferBoundsChangeListener> m_boundsChangeListener;
 
     Lock m_currentVideoFrameLock;
     RefPtr<VideoFrame> m_currentVideoFrame WTF_GUARDED_BY_LOCK(m_currentVideoFrameLock);

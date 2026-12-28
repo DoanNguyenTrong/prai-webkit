@@ -34,9 +34,7 @@
 #include <wtf/Deque.h>
 #include <wtf/text/CString.h>
 
-namespace WebCore {
-
-namespace ContentExtensions {
+namespace WebCore::ContentExtensions {
 
 class PatternParser {
 public:
@@ -71,7 +69,7 @@ public:
         combinedURLFilters.addPattern(patternId, m_sunkTerms);
     }
 
-    URLFilterParser::ParseStatus NODELETE parseStatus() const
+    NODELETE URLFilterParser::ParseStatus parseStatus() const
     {
         return m_parseStatus;
     }
@@ -107,7 +105,7 @@ public:
             fail(URLFilterParser::UnsupportedCharacterClass);
     }
 
-    void NODELETE quantifyAtom(unsigned minimum, unsigned maximum, bool)
+    NODELETE void quantifyAtom(unsigned minimum, unsigned maximum, bool)
     {
         if (hasError())
             return;
@@ -124,22 +122,22 @@ public:
             fail(URLFilterParser::InvalidQuantifier);
     }
 
-    void NODELETE atomBackReference(unsigned)
+    NODELETE void atomBackReference(unsigned)
     {
         fail(URLFilterParser::BackReference);
     }
 
-    void NODELETE atomNamedBackReference(const String&)
+    NODELETE void atomNamedBackReference(StringImpl*)
     {
         fail(URLFilterParser::BackReference);
     }
 
-    void NODELETE atomNamedForwardReference(const String&)
+    NODELETE void atomNamedForwardReference(StringImpl*)
     {
         fail(URLFilterParser::ForwardReference);
     }
     
-    void NODELETE assertionBOL()
+    NODELETE void assertionBOL()
     {
         if (hasError())
             return;
@@ -163,7 +161,26 @@ public:
         m_floatingTerm = Term(Term::EndOfLineAssertionTerm);
     }
 
-    void NODELETE assertionWordBoundary(bool)
+    NODELETE void assertionBOI()
+    {
+        if (hasError())
+            return;
+
+        if (m_floatingTerm.isValid() || !m_sunkTerms.isEmpty() || !m_openGroups.isEmpty()) {
+            fail(URLFilterParser::MisplacedStartOfLine);
+            return;
+        }
+
+        m_hasBeginningOfLineAssertion = true;
+    }
+
+    void assertionEOI(bool)
+    {
+        // URLs do not contain newlines, so \z and \Z are equivalent here.
+        assertionEOL();
+    }
+
+    NODELETE void assertionWordBoundary(bool)
     {
         fail(URLFilterParser::WordBoundary);
     }
@@ -179,7 +196,7 @@ public:
         m_floatingTerm = Term(Term::CharacterSetTerm, inverted);
     }
 
-    void NODELETE atomCharacterClassAtom(char16_t character)
+    NODELETE void atomCharacterClassAtom(char16_t character)
     {
         if (hasError())
             return;
@@ -192,7 +209,7 @@ public:
         m_floatingTerm.addCharacter(character, m_patternIsCaseSensitive);
     }
 
-    void NODELETE atomCharacterClassRange(char16_t a, char16_t b)
+    NODELETE void atomCharacterClassRange(char16_t a, char16_t b)
     {
         if (hasError())
             return;
@@ -206,37 +223,37 @@ public:
             m_floatingTerm.addCharacter(static_cast<char16_t>(i), m_patternIsCaseSensitive);
     }
 
-    void NODELETE atomClassStringDisjunction(Vector<Vector<char32_t>>)
+    NODELETE void atomClassStringDisjunction(Vector<Vector<char32_t>>)
     {
         fail(URLFilterParser::AtomCharacter);
     }
 
-    void NODELETE atomCharacterClassSetOp(JSC::Yarr::CharacterClassSetOp)
+    NODELETE void atomCharacterClassSetOp(JSC::Yarr::CharacterClassSetOp)
     {
         // Nothing to do here.
     }
 
-    void NODELETE atomCharacterClassPushNested(bool)
+    NODELETE void atomCharacterClassPushNested(bool)
     {
         // Nothing to do here.
     }
 
-    void NODELETE atomCharacterClassPopNested(bool)
+    NODELETE void atomCharacterClassPopNested(bool)
     {
         // Nothing to do here.
     }
 
-    void NODELETE atomCharacterClassEnd()
+    NODELETE void atomCharacterClassEnd()
     {
         // Nothing to do here. The character set atom may have a quantifier, we sink the atom lazily.
     }
 
-    void NODELETE atomCharacterClassBuiltIn(JSC::Yarr::BuiltInCharacterClassID, bool)
+    NODELETE void atomCharacterClassBuiltIn(JSC::Yarr::BuiltInCharacterClassID, bool)
     {
         fail(URLFilterParser::AtomCharacter);
     }
 
-    void atomParenthesesSubpatternBegin(bool = true, std::optional<String> = std::nullopt)
+    void atomParenthesesSubpatternBegin(bool = true, std::optional<RefPtr<StringImpl>> = std::nullopt)
     {
         if (hasError())
             return;
@@ -246,12 +263,12 @@ public:
         m_openGroups.append(Term(Term::GroupTerm));
     }
 
-    void NODELETE atomParentheticalAssertionBegin(bool, MatchDirection)
+    NODELETE void atomParentheticalAssertionBegin(bool, MatchDirection)
     {
         fail(URLFilterParser::Group);
     }
 
-    void NODELETE atomParentheticalModifierBegin(OptionSet<JSC::Yarr::Flags>, OptionSet<JSC::Yarr::Flags>)
+    NODELETE void atomParentheticalModifierBegin(OptionSet<JSC::Yarr::Flags>, OptionSet<JSC::Yarr::Flags>)
     {
         fail(URLFilterParser::Group);
     }
@@ -267,7 +284,7 @@ public:
         m_floatingTerm = m_openGroups.takeLast();
     }
 
-    void NODELETE disjunction(JSC::Yarr::CreateDisjunctionPurpose)
+    NODELETE void disjunction(JSC::Yarr::CreateDisjunctionPurpose)
     {
         fail(URLFilterParser::Disjunction);
     }
@@ -277,16 +294,16 @@ public:
         RELEASE_ASSERT_NOT_REACHED();
     }
 
-    constexpr static bool NODELETE abortedDueToError() { return false; }
-    constexpr static JSC::Yarr::ErrorCode NODELETE abortErrorCode() { return JSC::Yarr::ErrorCode::NoError; }
+    NODELETE constexpr static bool abortedDueToError() { return false; }
+    NODELETE constexpr static JSC::Yarr::ErrorCode abortErrorCode() { return JSC::Yarr::ErrorCode::NoError; }
 
 private:
-    bool NODELETE hasError() const
+    NODELETE bool hasError() const
     {
         return m_parseStatus != URLFilterParser::Ok;
     }
 
-    void NODELETE fail(URLFilterParser::ParseStatus reason)
+    NODELETE void fail(URLFilterParser::ParseStatus reason)
     {
         if (hasError())
             return;
@@ -389,7 +406,7 @@ URLFilterParser::ParseStatus URLFilterParser::addPattern(StringView pattern, boo
 
     ParseStatus status = Ok;
     PatternParser patternParser(patternIsCaseSensitive);
-    if (!JSC::Yarr::hasError(JSC::Yarr::parse(patternParser, pattern, JSC::Yarr::CompileMode::Legacy, 0, false)))
+    if (!JSC::Yarr::hasError(JSC::Yarr::parse(patternParser, pattern, JSC::Yarr::CompileMode::Legacy, 0, false, false)))
         patternParser.finalize(patternId, m_combinedURLFilters);
     else
         status = YarrError;
@@ -437,8 +454,7 @@ ASCIILiteral URLFilterParser::statusString(ParseStatus status)
 
     RELEASE_ASSERT_NOT_REACHED();
 }
-    
-} // namespace ContentExtensions
-} // namespace WebCore
+
+} // namespace WebCore::ContentExtensions
 
 #endif // ENABLE(CONTENT_EXTENSIONS)

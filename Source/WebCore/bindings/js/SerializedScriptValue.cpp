@@ -45,7 +45,6 @@
 #include "HTMLCanvasElement.h"
 #include "IDBValue.h"
 #include "ImageBuffer.h"
-#include "JSAudioWorkletGlobalScope.h"
 #include "JSBlob.h"
 #include "JSCryptoKey.h"
 #include "JSDOMBinding.h"
@@ -61,6 +60,7 @@
 #include "JSFileList.h"
 #include "JSFileSystemDirectoryHandle.h"
 #include "JSFileSystemFileHandle.h"
+#include "JSFileSystemHandle.h"
 #include "JSIDBSerializationGlobalObject.h"
 #include "JSImageBitmap.h"
 #include "JSImageData.h"
@@ -69,6 +69,7 @@
 #include "JSMediaStreamTrackHandle.h"
 #include "JSMessagePort.h"
 #include "JSNavigator.h"
+#include "JSQuotaExceededError.h"
 #include "JSRTCCertificate.h"
 #include "JSRTCDataChannel.h"
 #include "JSRTCEncodedAudioFrame.h"
@@ -80,6 +81,7 @@
 #include "JSWebCodecsEncodedVideoChunk.h"
 #include "JSWebCodecsVideoFrame.h"
 #include "JSWritableStream.h"
+#include "QuotaExceededError.h"
 #include "ScriptExecutionContext.h"
 #include "SecurityOrigin.h"
 #include "SerializedScriptValueInternals.h"
@@ -106,12 +108,10 @@
 #include <JavaScriptCore/JSArrayBufferView.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSCellInlines.h>
-#include <JavaScriptCore/JSDataView.h>
 #include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/JSMapIterator.h>
 #include <JavaScriptCore/JSSetInlines.h>
 #include <JavaScriptCore/JSSetIterator.h>
-#include <JavaScriptCore/JSTypedArrays.h>
 #include <JavaScriptCore/JSWebAssemblyMemory.h>
 #include <JavaScriptCore/JSWebAssemblyModule.h>
 #include <JavaScriptCore/NumberObject.h>
@@ -124,11 +124,9 @@
 #include <JavaScriptCore/Strong.h>
 #include <JavaScriptCore/StructuredCloneTags.h>
 #include <JavaScriptCore/TopExceptionScope.h>
-#include <JavaScriptCore/TypedArrayInlines.h>
-#include <JavaScriptCore/TypedArrays.h>
 #include <JavaScriptCore/VMManager.h>
-#include <JavaScriptCore/WasmModule.h>
 #include <JavaScriptCore/YarrFlags.h>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <wtf/CheckedArithmetic.h>
@@ -136,6 +134,7 @@
 #include <wtf/DataLog.h>
 #include <wtf/MainThread.h>
 #include <wtf/RunLoop.h>
+#include <wtf/RuntimeApplicationChecks.h>
 #include <wtf/StackCheck.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/Vector.h>
@@ -165,15 +164,25 @@ using namespace JSC;
 
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(SerializedScriptValue);
 
-static constexpr uint64_t autoLengthMarker = UINT64_MAX;
+struct PlatformObjectSerializationTraits {
+    bool (*isExposedInGlobalObject)(JSDOMGlobalObject&);
+    bool isRestrictedToSameAgentCluster;
+};
 
-static bool NODELETE isTypeExposedToGlobalObject(JSC::JSGlobalObject& globalObject, SerializationTag tag)
+template<typename JSWrapper>
+constexpr PlatformObjectSerializationTraits platformObjectSerializationTraits { &JSWrapper::isExposedInGlobalObject, JSWrapper::isRestrictedToSameAgentCluster };
+
+static bool isInterfaceExposedInGlobalObject(JSC::JSGlobalObject& globalObject, const PlatformObjectSerializationTraits& traits)
 {
-#if ENABLE(WEB_AUDIO)
-    if (!is<JSAudioWorkletGlobalScope>(globalObject))
+    auto* domGlobalObject = dynamicDowncast<JSDOMGlobalObject>(globalObject);
+    // JSIDBSerializationGlobalObject is only used for fuzzing, so let every reader run there.
+    if (!domGlobalObject || !domGlobalObject->scriptExecutionContext() || is<JSIDBSerializationGlobalObject>(*domGlobalObject))
         return true;
+    return traits.isExposedInGlobalObject(*domGlobalObject);
+}
 
-    // Only built-in JS types are exposed to audio worklets.
+NODELETE static const PlatformObjectSerializationTraits* platformObjectSerializationTraitsForTag(SerializationTag tag)
+{
     switch (tag) {
     case ArrayTag:
     case ObjectTag:
@@ -214,90 +223,102 @@ static bool NODELETE isTypeExposedToGlobalObject(JSC::JSGlobalObject& globalObje
     case ResizableArrayBufferTag:
     case ErrorInstanceTag:
     case ErrorTag:
-    case MessagePortReferenceTag:
-        return true;
+        return nullptr;
     case FileTag:
+        return &platformObjectSerializationTraits<JSFile>;
     case FileListTag:
+        return &platformObjectSerializationTraits<JSFileList>;
     case ImageDataTag:
+        return &platformObjectSerializationTraits<JSImageData>;
     case BlobTag:
+        return &platformObjectSerializationTraits<JSBlob>;
     case CryptoKeyTag:
+        return &platformObjectSerializationTraits<JSCryptoKey>;
     case DOMPointReadOnlyTag:
+        return &platformObjectSerializationTraits<JSDOMPointReadOnly>;
     case DOMPointTag:
+        return &platformObjectSerializationTraits<JSDOMPoint>;
     case DOMRectReadOnlyTag:
+        return &platformObjectSerializationTraits<JSDOMRectReadOnly>;
     case DOMRectTag:
+        return &platformObjectSerializationTraits<JSDOMRect>;
     case DOMMatrixReadOnlyTag:
+        return &platformObjectSerializationTraits<JSDOMMatrixReadOnly>;
     case DOMMatrixTag:
+        return &platformObjectSerializationTraits<JSDOMMatrix>;
     case DOMQuadTag:
+        return &platformObjectSerializationTraits<JSDOMQuad>;
     case ImageBitmapTransferTag:
+    case ImageBitmapTag:
+        return &platformObjectSerializationTraits<JSImageBitmap>;
 #if ENABLE(WEB_RTC)
     case RTCCertificateTag:
+        return &platformObjectSerializationTraits<JSRTCCertificate>;
 #endif
-    case ImageBitmapTag:
 #if ENABLE(OFFSCREEN_CANVAS_IN_WORKERS)
     case OffscreenCanvasTransferTag:
     case InMemoryOffscreenCanvasTag:
+        return &platformObjectSerializationTraits<JSOffscreenCanvas>;
 #endif
+    case MessagePortReferenceTag:
     case InMemoryMessagePortTag:
+        return &platformObjectSerializationTraits<JSMessagePort>;
 #if ENABLE(WEB_RTC)
     case RTCDataChannelTransferTag:
+        return &platformObjectSerializationTraits<JSRTCDataChannel>;
 #endif
     case DOMExceptionTag:
+        return &platformObjectSerializationTraits<JSDOMException>;
+    case QuotaExceededErrorTag:
+        return &platformObjectSerializationTraits<JSQuotaExceededError>;
 #if ENABLE(WEB_CODECS)
     case WebCodecsEncodedVideoChunkTag:
+        return &platformObjectSerializationTraits<JSWebCodecsEncodedVideoChunk>;
     case WebCodecsVideoFrameTag:
+        return &platformObjectSerializationTraits<JSWebCodecsVideoFrame>;
     case WebCodecsEncodedAudioChunkTag:
+        return &platformObjectSerializationTraits<JSWebCodecsEncodedAudioChunk>;
     case WebCodecsAudioDataTag:
+        return &platformObjectSerializationTraits<JSWebCodecsAudioData>;
 #endif
 #if ENABLE(MEDIA_STREAM)
     case MediaStreamTrackTag:
+        return &platformObjectSerializationTraits<JSMediaStreamTrack>;
     case MediaStreamTrackHandleTag:
+        return &platformObjectSerializationTraits<JSMediaStreamTrackHandle>;
 #endif
 #if ENABLE(MEDIA_SOURCE_IN_WORKERS)
     case MediaSourceHandleTransferTag:
+        return &platformObjectSerializationTraits<JSMediaSourceHandle>;
 #endif
 #if ENABLE(WEB_RTC)
     case RTCEncodedAudioFrameTag:
-#endif
-#if ENABLE(WEB_RTC)
+        return &platformObjectSerializationTraits<JSRTCEncodedAudioFrame>;
     case RTCEncodedVideoFrameTag:
+        return &platformObjectSerializationTraits<JSRTCEncodedVideoFrame>;
 #endif
     case ReadableStreamTag:
+        return &platformObjectSerializationTraits<JSReadableStream>;
     case WritableStreamTag:
+        return &platformObjectSerializationTraits<JSWritableStream>;
     case TransformStreamTag:
+        return &platformObjectSerializationTraits<JSTransformStream>;
     case FileSystemHandleTag:
-        break;
+        return &platformObjectSerializationTraits<JSFileSystemHandle>;
     }
-    return false;
-#else
-    UNUSED_PARAM(globalObject);
-    UNUSED_PARAM(tag);
-    return true;
-#endif
+    return nullptr;
 }
 
-static unsigned NODELETE typedArrayElementSize(ArrayBufferViewSubtag tag)
+static bool isTypeExposedToGlobalObject(JSC::JSGlobalObject& globalObject, SerializationTag tag)
 {
-    switch (tag) {
-    case DataViewTag:
-    case Int8ArrayTag:
-    case Uint8ArrayTag:
-    case Uint8ClampedArrayTag:
-        return 1;
-    case Int16ArrayTag:
-    case Uint16ArrayTag:
-    case Float16ArrayTag:
-        return 2;
-    case Int32ArrayTag:
-    case Uint32ArrayTag:
-    case Float32ArrayTag:
-        return 4;
-    case Float64ArrayTag:
-    case BigInt64ArrayTag:
-    case BigUint64ArrayTag:
-        return 8;
-    default:
-        return 0;
-    }
+    auto* traits = platformObjectSerializationTraitsForTag(tag);
+    return !traits || isInterfaceExposedInGlobalObject(globalObject, *traits);
+}
+
+NODELETE static bool isTagRestrictedToSameAgentCluster(SerializationTag tag)
+{
+    auto* traits = platformObjectSerializationTraitsForTag(tag);
+    return traits && traits->isRestrictedToSameAgentCluster;
 }
 
 enum class PredefinedColorSpaceTag : uint8_t {
@@ -309,20 +330,30 @@ enum class PredefinedColorSpaceTag : uint8_t {
 #if ENABLE(PREDEFINED_COLOR_SPACE_DISPLAY_P3)
     DisplayP3Linear = 3,
 #endif
+#if ENABLE(PREDEFINED_COLOR_SPACE_REC2100)
+    Rec2100HLG = 4,
+    Rec2100PQ = 5,
+    Rec2100Linear = 6,
+#endif
 };
 
-enum DestinationColorSpaceTag {
-    DestinationColorSpaceSRGBTag = 0,
-    DestinationColorSpaceLinearSRGBTag = 1,
+enum class ImageDataPixelFormatTag : uint8_t {
+    RgbaUnorm8 = 0,
+    RgbaFloat16 = 1,
+};
+
+enum ColorSpaceTag {
+    ColorSpaceSRGBTag = 0,
+    ColorSpaceLinearSRGBTag = 1,
 #if ENABLE(DESTINATION_COLOR_SPACE_DISPLAY_P3)
-    DestinationColorSpaceDisplayP3Tag = 2,
+    ColorSpaceDisplayP3Tag = 2,
 #endif
 #if PLATFORM(COCOA)
-    DestinationColorSpaceCGColorSpaceNameTag = 3,
-    DestinationColorSpaceCGColorSpacePropertyListTag = 4,
+    ColorSpaceCGColorSpaceNameTag = 3,
+    ColorSpaceCGColorSpacePropertyListTag = 4,
 #endif
 #if ENABLE(DESTINATION_COLOR_SPACE_DISPLAY_P3)
-    DestinationColorSpaceLinearDisplayP3Tag = 5,
+    ColorSpaceLinearDisplayP3Tag = 5,
 #endif
 };
 
@@ -331,7 +362,8 @@ namespace {
 enum class ImageBitmapSerializationFlags : uint8_t {
     OriginClean              = 1 << 0, // ImageBitmap is always clean if serialized. However, at some point non-clean bitmaps were serialized. Can be removed once version is increased.
     PremultiplyAlpha         = 1 << 1,
-    ForciblyPremultiplyAlpha = 1 << 2
+    ForciblyPremultiplyAlpha = 1 << 2,
+    BufferAlphaUnpremultiplied = 1 << 3
 };
 
 }
@@ -383,9 +415,13 @@ enum class CryptoKeyUsageTag : uint8_t {
     DeriveKey = 4,
     DeriveBits = 5,
     WrapKey = 6,
-    UnwrapKey = 7
+    UnwrapKey = 7,
+    EncapsulateKey = 8,
+    EncapsulateBits = 9,
+    DecapsulateKey = 10,
+    DecapsulateBits = 11
 };
-const uint8_t cryptoKeyUsageTagMaximumValue = 7;
+const uint8_t cryptoKeyUsageTagMaximumValue = 11;
 
 enum class CryptoAlgorithmIdentifierTag {
     RSAES_PKCS1_v1_5 = 0,
@@ -413,7 +449,7 @@ enum class CryptoAlgorithmIdentifierTag {
 
 const uint8_t cryptoAlgorithmIdentifierTagMaximumValue = 23;
 
-static unsigned NODELETE countUsages(CryptoKeyUsageBitmap usages)
+NODELETE static unsigned countUsages(CryptoKeyUsageBitmap usages)
 {
     // Fast bit count algorithm for sparse bit maps.
     unsigned count = 0;
@@ -459,7 +495,7 @@ Ref<SerializedScriptValue> SerializedScriptValue::createFromWireBytes(Vector<uin
 
 class CloneSerializer;
 #if ASSERT_ENABLED
-static void validateSerializedResult(CloneSerializer&, SerializationReturnCode, Vector<uint8_t>& result, JSGlobalObject*, Vector<Ref<MessagePort>>&, ArrayBufferContentsArray&, ArrayBufferContentsArray& sharedBuffers, Vector<Ref<MessagePort>>&);
+static void validateSerializedResult(CloneSerializer&, SerializationReturnCode, Vector<uint8_t>& result, JSGlobalObject*, Vector<Ref<MessagePort>>&, ArrayBufferContentsArray&, ArrayBufferContentsArray& sharedBuffers, Vector<Ref<MessagePort>>&, const Vector<AtomString>* sharedStrings);
 #endif
 
 class CloneSerializer : public JSC::CloneSerializerBase<CloneSerializer> {
@@ -487,11 +523,6 @@ public:
         Vector<Ref<MediaStreamTrack>> dummyMediaStreamTracks;
         Vector<Ref<MediaStreamTrackHandle>> dummyMediaStreamTrackHandles;
 #endif
-#if ENABLE(WEBASSEMBLY)
-        WasmModuleArray dummyModules;
-        WasmMemoryHandleArray dummyMemoryHandles;
-#endif
-        ArrayBufferContentsArray dummySharedBuffers;
 #if ENABLE(OFFSCREEN_CANVAS_IN_WORKERS)
         Vector<Ref<OffscreenCanvas>> dummyInMemoryOffscreenCanvases;
 #endif
@@ -521,11 +552,7 @@ public:
             dummyMediaStreamTracks,
             dummyMediaStreamTrackHandles,
 #endif
-#if ENABLE(WEBASSEMBLY)
-            dummyModules,
-            dummyMemoryHandles,
-#endif
-            dummyBlobHandles, serializedKey, SerializationContext::Default, dummySharedBuffers, SerializationForStorage::No);
+            dummyBlobHandles, serializedKey, SerializationContext::Default, SerializationForStorage::No);
         rawKeySerializer.write(&key);
         return serializedKey;
     }
@@ -563,7 +590,7 @@ public:
 #endif
         Vector<URLKeepingBlobAlive>& blobHandles, Vector<uint8_t>& out, SerializationContext context, ArrayBufferContentsArray& sharedBuffers,
         SerializationForStorage forStorage,
-        Vector<FileSystemHandleKeepAlive>& fileSystemHandleKeepAlives)
+        Vector<FileSystemHandleKeepAlive>& fileSystemHandleKeepAlives, Vector<AtomString>* sharedStrings)
     {
 #if ASSERT_ENABLED
         auto& vm = lexicalGlobalObject->vm();
@@ -597,12 +624,18 @@ public:
             detachedMediaStreamTracks,
             detachedMediaStreamTrackHandles,
 #endif
-#if ENABLE(WEBASSEMBLY)
-            wasmModules,
-            wasmMemoryHandles,
-#endif
-            blobHandles, out, context, sharedBuffers, forStorage);
+            blobHandles, out, context, forStorage);
+        if (sharedStrings)
+            serializer.enableStringSharing();
         auto code = serializer.serialize(value);
+        auto sideChannels = serializer.takeSideChannels();
+        sharedBuffers = WTF::move(sideChannels.sharedBuffers);
+        if (sharedStrings)
+            *sharedStrings = WTF::move(sideChannels.sharedStrings);
+#if ENABLE(WEBASSEMBLY)
+        wasmModules = WTF::move(sideChannels.wasmModules);
+        wasmMemoryHandles = WTF::move(sideChannels.wasmMemoryHandles);
+#endif
         fileSystemHandleKeepAlives = WTF::move(serializer.m_fileSystemHandleKeepAlives);
 #if ENABLE(MEDIA_STREAM)
         for (auto& track : std::exchange(serializer.m_serializedMediaStreamTracks , { }))
@@ -610,7 +643,7 @@ public:
 #endif
 #if ASSERT_ENABLED
         RETURN_IF_EXCEPTION(scope, code);
-        validateSerializedResult(serializer, code, out, lexicalGlobalObject, messagePorts, sharedBuffers, sharedBuffers, inMemoryMessagePorts);
+        validateSerializedResult(serializer, code, out, lexicalGlobalObject, messagePorts, sharedBuffers, sharedBuffers, inMemoryMessagePorts, sharedStrings);
 #endif
         return code;
     }
@@ -668,11 +701,7 @@ private:
             const Vector<Ref<MediaStreamTrack>>& mediaStreamTracks,
             const Vector<Ref<MediaStreamTrackHandle>>& mediaStreamTrackHandles,
 #endif
-#if ENABLE(WEBASSEMBLY)
-            WasmModuleArray& wasmModules,
-            WasmMemoryHandleArray& wasmMemoryHandles,
-#endif
-        Vector<URLKeepingBlobAlive>& blobHandles, Vector<uint8_t>& out, SerializationContext context, ArrayBufferContentsArray& sharedBuffers, SerializationForStorage forStorage)
+        Vector<URLKeepingBlobAlive>& blobHandles, Vector<uint8_t>& out, SerializationContext context, SerializationForStorage forStorage)
         : Base(lexicalGlobalObject, out)
         , m_blobHandles(blobHandles)
 #if ENABLE(WEB_RTC)
@@ -680,15 +709,10 @@ private:
         , m_serializedRTCEncodedVideoFrames(serializedRTCEncodedVideoFrames)
 #endif
         , m_context(context)
-        , m_sharedBuffers(sharedBuffers)
 #if ENABLE(OFFSCREEN_CANVAS_IN_WORKERS)
         , m_inMemoryOffscreenCanvases(inMemoryOffscreenCanvases)
 #endif
         , m_inMemoryMessagePorts(inMemoryMessagePorts)
-#if ENABLE(WEBASSEMBLY)
-        , m_wasmModules(wasmModules)
-        , m_wasmMemoryHandles(wasmMemoryHandles)
-#endif
 #if ENABLE(WEB_CODECS)
         , m_serializedVideoChunks(serializedVideoChunks)
         , m_serializedVideoFrames(serializedVideoFrames)
@@ -747,84 +771,6 @@ private:
     }
 
     SerializationReturnCode serialize(JSValue in) { return Base::serialize(in); }
-
-    JSC::JSValue toJSArrayBuffer(ArrayBuffer& arrayBuffer)
-    {
-        auto& vm = m_lexicalGlobalObject->vm();
-        auto* globalObject = m_lexicalGlobalObject;
-        if (auto* domGlobalObject = dynamicDowncast<JSDOMGlobalObject>(*globalObject))
-            return toJS(globalObject, domGlobalObject, arrayBuffer);
-
-        if (auto* buffer = arrayBuffer.m_wrapper.get())
-            return buffer;
-
-        return JSC::JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(arrayBuffer.sharingMode()), &arrayBuffer);
-    }
-
-    bool dumpArrayBufferView(JSObject* obj, SerializationReturnCode& code)
-    {
-        VM& vm = m_lexicalGlobalObject->vm();
-        write(ArrayBufferViewTag);
-        if (obj->inherits<JSDataView>())
-            write(DataViewTag);
-        else if (obj->inherits<JSUint8ClampedArray>())
-            write(Uint8ClampedArrayTag);
-        else if (obj->inherits<JSInt8Array>())
-            write(Int8ArrayTag);
-        else if (obj->inherits<JSUint8Array>())
-            write(Uint8ArrayTag);
-        else if (obj->inherits<JSInt16Array>())
-            write(Int16ArrayTag);
-        else if (obj->inherits<JSUint16Array>())
-            write(Uint16ArrayTag);
-        else if (obj->inherits<JSInt32Array>())
-            write(Int32ArrayTag);
-        else if (obj->inherits<JSUint32Array>())
-            write(Uint32ArrayTag);
-        else if (obj->inherits<JSFloat16Array>())
-            write(Float16ArrayTag);
-        else if (obj->inherits<JSFloat32Array>())
-            write(Float32ArrayTag);
-        else if (obj->inherits<JSFloat64Array>())
-            write(Float64ArrayTag);
-        else if (obj->inherits<JSBigInt64Array>())
-            write(BigInt64ArrayTag);
-        else if (obj->inherits<JSBigUint64Array>())
-            write(BigUint64ArrayTag);
-        else {
-            // We need to return true here because the client only checks for the error condition if
-            // the return value is true (same as all the error cases below).
-            code = SerializationReturnCode::DataCloneError;
-            return true;
-        }
-
-        if (uncheckedDowncast<JSArrayBufferView>(obj)->isOutOfBounds()) [[unlikely]] {
-            code = SerializationReturnCode::DataCloneError;
-            return true;
-        }
-
-        RefPtr<ArrayBufferView> arrayBufferView = toPossiblySharedArrayBufferView(vm, obj);
-        if (arrayBufferView->isResizableOrGrowableShared()) {
-            uint64_t byteOffset = arrayBufferView->byteOffsetRaw();
-            write(byteOffset);
-            uint64_t byteLength = arrayBufferView->byteLengthRaw();
-            if (arrayBufferView->isAutoLength())
-                byteLength = autoLengthMarker;
-            write(byteLength);
-        } else {
-            uint64_t byteOffset = arrayBufferView->byteOffset();
-            write(byteOffset);
-            uint64_t byteLength = arrayBufferView->byteLength();
-            write(byteLength);
-        }
-        RefPtr<ArrayBuffer> arrayBuffer = arrayBufferView->possiblySharedBuffer();
-        if (!arrayBuffer) {
-            code = SerializationReturnCode::ValidationError;
-            return true;
-        }
-
-        return dumpIfTerminal(toJSArrayBuffer(*arrayBuffer), code);
-    }
 
     void dumpDOMPoint(const DOMPointReadOnly& point)
     {
@@ -949,6 +895,8 @@ private:
             flags.add(ImageBitmapSerializationFlags::PremultiplyAlpha);
         if (imageBitmap->forciblyPremultiplyAlpha())
             flags.add(ImageBitmapSerializationFlags::ForciblyPremultiplyAlpha);
+        if (imageBitmap->bufferAlphaFormat() == AlphaPremultiplication::Unpremultiplied)
+            flags.add(ImageBitmapSerializationFlags::BufferAlphaUnpremultiplied);
         write(ImageBitmapTag);
         write(static_cast<uint8_t>(flags.toRaw()));
         write(static_cast<int32_t>(logicalSize.width()));
@@ -1170,17 +1118,65 @@ private:
 
     void dumpDOMException(JSObject* obj, SerializationReturnCode& code)
     {
-        if (RefPtr exception = JSDOMException::toWrapped(m_lexicalGlobalObject->vm(), obj)) {
-            write(DOMExceptionTag);
-            write(exception->message());
-            write(exception->name());
+        RefPtr exception = JSDOMException::toWrapped(m_lexicalGlobalObject->vm(), obj);
+        if (!exception) {
+            code = SerializationReturnCode::DataCloneError;
             return;
         }
 
-        code = SerializationReturnCode::DataCloneError;
+        // A DOMException's wrapper is a JSC::ErrorInstance, so it carries the same non-standard
+        // line/column/sourceURL/stack own properties a plain Error does. Serialize them too, so a
+        // clone reports the same stack as the original.
+        auto errorInformation = JSC::extractErrorInformationFromErrorInstance(m_lexicalGlobalObject, downcast<JSC::ErrorInstance>(*obj));
+        if (!errorInformation) {
+            code = SerializationReturnCode::DataCloneError;
+            return;
+        }
+
+        RefPtr quotaExceededError = dynamicDowncast<QuotaExceededError>(exception);
+        write(quotaExceededError ? QuotaExceededErrorTag : DOMExceptionTag);
+        write(exception->message());
+        write(exception->name());
+        write(errorInformation->line);
+        write(errorInformation->column);
+        writeNullableString(errorInformation->sourceURL);
+        writeNullableString(errorInformation->stack);
+
+        if (quotaExceededError) {
+            write(quotaExceededError->quota().value_or(std::numeric_limits<double>::quiet_NaN()));
+            write(quotaExceededError->requested().value_or(std::numeric_limits<double>::quiet_NaN()));
+        }
     }
 
 public:
+    String agentClusterID()
+    {
+        return agentClusterIDFromGlobalObject(*m_lexicalGlobalObject);
+    }
+
+    bool allowsSharedMemorySerialization()
+    {
+        return m_forStorage == SerializationForStorage::No && (isCrossOriginIsolatedContext(m_lexicalGlobalObject) || JSC::Options::alwaysUseSharedArrayBuffer());
+    }
+
+    NODELETE bool allowsWasmModuleSerialization()
+    {
+        return m_forStorage == SerializationForStorage::No;
+    }
+
+    JSC::JSValue toJSArrayBuffer(ArrayBuffer& arrayBuffer)
+    {
+        auto& vm = m_lexicalGlobalObject->vm();
+        auto* globalObject = m_lexicalGlobalObject;
+        if (auto* domGlobalObject = dynamicDowncast<JSDOMGlobalObject>(*globalObject))
+            return toJS(globalObject, domGlobalObject, arrayBuffer);
+
+        if (auto* buffer = arrayBuffer.m_wrapper.get())
+            return buffer;
+
+        return JSC::JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(arrayBuffer.sharingMode()), &arrayBuffer);
+    }
+
     bool dumpDerivedTerminal(JSObject* obj, SerializationReturnCode& code)
     {
         VM& vm = m_lexicalGlobalObject->vm();
@@ -1193,14 +1189,14 @@ public:
         if (RefPtr list = JSFileList::toWrapped(vm, obj)) {
             write(FileListTag);
             write(list->length());
-            for (auto& file : list->files())
+            for (Ref file : list->files())
                 write(file.get());
             return true;
         }
         if (RefPtr blob = JSBlob::toWrapped(vm, obj)) {
             write(BlobTag);
-            m_blobHandles.append(blob->handle().isolatedCopy());
-            write(blob->url().string());
+            m_blobHandles.append(blob->handle());
+            write(String { blob->url().string() });
             write(blob->type());
             static_assert(sizeof(uint64_t) == sizeof(decltype(blob->size())));
             uint64_t size = blob->size();
@@ -1227,6 +1223,7 @@ public:
             write(dataLength);
             write(protect(data->data().arrayBufferView())->span());
             write(data->colorSpace());
+            write(data->pixelFormat());
             return true;
         }
         if (obj->inherits<JSMessagePort>()) {
@@ -1245,67 +1242,6 @@ public:
             // MessagePort object could not be found in transferred message ports
             code = SerializationReturnCode::ValidationError;
             return true;
-        }
-        if (RefPtr arrayBuffer = toPossiblySharedArrayBuffer(vm, obj)) {
-            if (arrayBuffer->isDetached()) {
-                code = SerializationReturnCode::DataCloneError;
-                return true;
-            }
-            auto index = m_transferredArrayBuffers.find(obj);
-            if (index != m_transferredArrayBuffers.end()) {
-                write(ArrayBufferTransferTag);
-                write(index->value);
-                return true;
-            }
-            if (!addToObjectPoolIfNotDupe<ArrayBufferTag, ResizableArrayBufferTag, SharedArrayBufferTag>(obj))
-                return true;
-
-            if (arrayBuffer->isShared()) {
-                // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
-                if (m_forStorage == SerializationForStorage::Yes) {
-                    code = SerializationReturnCode::DataCloneError;
-                    return true;
-                }
-                if (isCrossOriginIsolatedContext(m_lexicalGlobalObject) || JSC::Options::useSharedArrayBuffer()) {
-                    uint32_t index = m_sharedBuffers.size();
-                    ArrayBufferContents contents;
-                    if (arrayBuffer->shareWith(contents)) {
-                        appendObjectPoolTag(SharedArrayBufferTag);
-                        write(SharedArrayBufferTag);
-                        write(agentClusterIDFromGlobalObject(*m_lexicalGlobalObject));
-                        m_sharedBuffers.append(WTF::move(contents));
-                        write(index);
-                        return true;
-                    }
-                }
-                code = SerializationReturnCode::DataCloneError;
-                return true;
-            }
-
-            if (arrayBuffer->isResizableOrGrowableShared()) {
-                appendObjectPoolTag(ResizableArrayBufferTag);
-                write(ResizableArrayBufferTag);
-                writeResizableArrayBuffer(arrayBuffer->span(), arrayBuffer->maxByteLength().value_or(0));
-                return true;
-            }
-
-            appendObjectPoolTag(ArrayBufferTag);
-            write(ArrayBufferTag);
-            uint64_t byteLength = arrayBuffer->byteLength();
-            write(byteLength);
-            write(arrayBuffer->span());
-            return true;
-        }
-        if (obj->inherits<JSArrayBufferView>()) {
-            // Note: we can't just use addToObjectPoolIfNotDupe() here because the deserializer
-            // expects to deserialize the children before it deserializes the JSArrayBufferView.
-            // We need to make the serializer follow the same serialization order here by doing
-            // this dance with writeObjectReferenceIfDupe() and addToObjectPool().
-            if (writeObjectReferenceIfDupe<ArrayBufferViewTag>(obj))
-                return true;
-            bool success = dumpArrayBufferView(obj, code);
-            addToObjectPool<ArrayBufferViewTag>(obj);
-            return success;
         }
         if (RefPtr key = JSCryptoKey::toWrapped(vm, obj)) {
             write(CryptoKeyTag);
@@ -1330,37 +1266,6 @@ public:
                 write(fingerprint.algorithm);
                 write(fingerprint.value);
             }
-            return true;
-        }
-#endif
-#if ENABLE(WEBASSEMBLY)
-        if (JSWebAssemblyModule* module = dynamicDowncast<JSWebAssemblyModule>(obj)) {
-            if (m_forStorage == SerializationForStorage::Yes) {
-                code = SerializationReturnCode::DataCloneError;
-                return true;
-            }
-
-            uint32_t index = m_wasmModules.size();
-            m_wasmModules.append(Ref { module->module() });
-            write(WasmModuleTag);
-            write(agentClusterIDFromGlobalObject(*m_lexicalGlobalObject));
-            write(index);
-            return true;
-        }
-        if (JSWebAssemblyMemory* memory = dynamicDowncast<JSWebAssemblyMemory>(obj)) {
-            if (m_forStorage == SerializationForStorage::Yes || memory->memory().sharingMode() != JSC::MemorySharingMode::Shared) {
-                code = SerializationReturnCode::DataCloneError;
-                return true;
-            }
-            if (!isCrossOriginIsolatedContext(m_lexicalGlobalObject) && !JSC::Options::useSharedArrayBuffer()) {
-                code = SerializationReturnCode::DataCloneError;
-                return true;
-            }
-            uint32_t index = m_wasmMemoryHandles.size();
-            m_wasmMemoryHandles.append(memory->memory().shared());
-            write(WasmMemoryTag);
-            write(agentClusterIDFromGlobalObject(*m_lexicalGlobalObject));
-            write(index);
             return true;
         }
 #endif
@@ -1478,9 +1383,9 @@ public:
             write(FileSystemHandleTag);
             write(std::to_underlying(handle.kind()));
             write(handle.name());
-            write(std::span<const uint8_t> { handle.globalIdentifier().toRawValue().span() });
+            write(std::span<const uint8_t> { handle.globalIdentifier().span() });
             ASSERT(!context->securityOrigin()->isOpaque());
-            write(context->securityOrigin()->toString());
+            write(protect(context->securityOrigin())->toString());
             if (RefPtr connection = fileSystemStorageConnectionForContext(*context)) {
                 auto origin = clientOriginForContext(*context);
                 m_fileSystemHandleKeepAlives.append({ WTF::move(origin), handle.globalIdentifier(), connection.releaseNonNull() });
@@ -1488,9 +1393,9 @@ public:
             return true;
         };
         if (auto* fileHandle = dynamicDowncast<JSFileSystemFileHandle>(obj))
-            return serializeFileSystemHandle(fileHandle->wrapped());
+            return serializeFileSystemHandle(protect(fileHandle->wrapped()));
         if (auto* dirHandle = dynamicDowncast<JSFileSystemDirectoryHandle>(obj))
-            return serializeFileSystemHandle(dirHandle->wrapped());
+            return serializeFileSystemHandle(protect(dirHandle->wrapped()));
 
         return false;
     }
@@ -1498,7 +1403,16 @@ public:
 private:
     using Base::write;
 
-    void write(DestinationColorSpaceTag tag)
+    void write(SerializationTag tag)
+    {
+        Base::write(tag);
+        if (!isTagRestrictedToSameAgentCluster(tag))
+            return;
+        ASSERT(m_forStorage == SerializationForStorage::No);
+        write(agentClusterID());
+    }
+
+    void write(ColorSpaceTag tag)
     {
         JSC::StructuredCloneInternal::writeLittleEndian<uint8_t>(m_buffer, static_cast<uint8_t>(tag));
     }
@@ -1542,9 +1456,9 @@ private:
 
     void write(const File& file)
     {
-        m_blobHandles.append(file.handle().isolatedCopy());
+        m_blobHandles.append(file.handle());
         write(file.path());
-        write(file.url().string());
+        write(String { file.url().string() });
         write(file.type());
         write(file.name());
         if (m_forStorage == SerializationForStorage::No)
@@ -1574,6 +1488,31 @@ private:
             JSC::StructuredCloneInternal::writeLittleEndian<uint8_t>(m_buffer, static_cast<uint8_t>(PredefinedColorSpaceTag::DisplayP3Linear));
             break;
 #endif
+#if ENABLE(PREDEFINED_COLOR_SPACE_REC2100)
+        case PredefinedColorSpace::Rec2100HLG:
+            JSC::StructuredCloneInternal::writeLittleEndian<uint8_t>(m_buffer, static_cast<uint8_t>(PredefinedColorSpaceTag::Rec2100HLG));
+            break;
+        case PredefinedColorSpace::Rec2100PQ:
+            JSC::StructuredCloneInternal::writeLittleEndian<uint8_t>(m_buffer, static_cast<uint8_t>(PredefinedColorSpaceTag::Rec2100PQ));
+            break;
+        case PredefinedColorSpace::Rec2100Linear:
+            JSC::StructuredCloneInternal::writeLittleEndian<uint8_t>(m_buffer, static_cast<uint8_t>(PredefinedColorSpaceTag::Rec2100Linear));
+            break;
+#endif
+        }
+    }
+
+    void write(ImageDataPixelFormat pixelFormat)
+    {
+        switch (pixelFormat) {
+        case ImageDataPixelFormat::RgbaUnorm8:
+            JSC::StructuredCloneInternal::writeLittleEndian<uint8_t>(m_buffer, static_cast<uint8_t>(ImageDataPixelFormatTag::RgbaUnorm8));
+            break;
+#if ENABLE(PIXEL_FORMAT_RGBA16F)
+        case ImageDataPixelFormat::RgbaFloat16:
+            JSC::StructuredCloneInternal::writeLittleEndian<uint8_t>(m_buffer, static_cast<uint8_t>(ImageDataPixelFormatTag::RgbaFloat16));
+            break;
+#endif
         }
     }
 
@@ -1586,26 +1525,26 @@ private:
     }
 #endif
 
-    void write(DestinationColorSpace destinationColorSpace)
+    void write(ColorSpace destinationColorSpace)
     {
-        if (destinationColorSpace == DestinationColorSpace::SRGB()) {
-            write(DestinationColorSpaceSRGBTag);
+        if (destinationColorSpace == ColorSpace::SRGB()) {
+            write(ColorSpaceSRGBTag);
             return;
         }
 
-        if (destinationColorSpace == DestinationColorSpace::LinearSRGB()) {
-            write(DestinationColorSpaceLinearSRGBTag);
+        if (destinationColorSpace == ColorSpace::LinearSRGB()) {
+            write(ColorSpaceLinearSRGBTag);
             return;
         }
 
 #if ENABLE(DESTINATION_COLOR_SPACE_DISPLAY_P3)
-        if (destinationColorSpace == DestinationColorSpace::DisplayP3()) {
-            write(DestinationColorSpaceDisplayP3Tag);
+        if (destinationColorSpace == ColorSpace::DisplayP3()) {
+            write(ColorSpaceDisplayP3Tag);
             return;
         }
 
-        if (destinationColorSpace == DestinationColorSpace::LinearDisplayP3()) {
-            write(DestinationColorSpaceLinearDisplayP3Tag);
+        if (destinationColorSpace == ColorSpace::LinearDisplayP3()) {
+            write(ColorSpaceLinearDisplayP3Tag);
             return;
         }
 #endif
@@ -1616,11 +1555,11 @@ private:
         if (RetainPtr name = CGColorSpaceGetName(colorSpace.get())) {
             auto data = adoptCF(CFStringCreateExternalRepresentation(nullptr, name.get(), kCFStringEncodingUTF8, 0));
             if (!data) {
-                write(DestinationColorSpaceSRGBTag);
+                write(ColorSpaceSRGBTag);
                 return;
             }
 
-            write(DestinationColorSpaceCGColorSpaceNameTag);
+            write(ColorSpaceCGColorSpaceNameTag);
             write(data);
             return;
         }
@@ -1628,18 +1567,18 @@ private:
         if (auto propertyList = adoptCF(CGColorSpaceCopyPropertyList(colorSpace.get()))) {
             auto data = adoptCF(CFPropertyListCreateData(nullptr, propertyList.get(), kCFPropertyListBinaryFormat_v1_0, 0, nullptr));
             if (!data) {
-                write(DestinationColorSpaceSRGBTag);
+                write(ColorSpaceSRGBTag);
                 return;
             }
 
-            write(DestinationColorSpaceCGColorSpacePropertyListTag);
+            write(ColorSpaceCGColorSpacePropertyListTag);
             write(data);
             return;
         }
 #endif
 
         ASSERT_NOT_REACHED();
-        write(DestinationColorSpaceSRGBTag);
+        write(ColorSpaceSRGBTag);
     }
 
     void write(CryptoKeyOKP::NamedCurve curve)
@@ -1786,6 +1725,14 @@ private:
             write(CryptoKeyUsageTag::WrapKey);
         if (usages & CryptoKeyUsageUnwrapKey)
             write(CryptoKeyUsageTag::UnwrapKey);
+        if (usages & CryptoKeyUsageEncapsulateKey)
+            write(CryptoKeyUsageTag::EncapsulateKey);
+        if (usages & CryptoKeyUsageEncapsulateBits)
+            write(CryptoKeyUsageTag::EncapsulateBits);
+        if (usages & CryptoKeyUsageDecapsulateKey)
+            write(CryptoKeyUsageTag::DecapsulateKey);
+        if (usages & CryptoKeyUsageDecapsulateBits)
+            write(CryptoKeyUsageTag::DecapsulateBits);
 
         switch (key->keyClass()) {
         case CryptoKeyClass::HMAC:
@@ -1847,22 +1794,9 @@ private:
         }
     }
 
-    void write(std::span<const uint8_t> data)
-    {
-        m_buffer.append(data);
-    }
-
-    void writeResizableArrayBuffer(std::span<const uint8_t> data, size_t maxByteLength)
-    {
-        write(static_cast<uint64_t>(data.size()));
-        write(static_cast<uint64_t>(maxByteLength));
-        write(data);
-    }
-
     // m_buffer lives in the JSC::CloneSerializerBase template.
     Vector<URLKeepingBlobAlive>& m_blobHandles;
     ObjectPoolMap m_transferredMessagePorts;
-    ObjectPoolMap m_transferredArrayBuffers;
     ObjectPoolMap m_transferredImageBitmaps;
 #if ENABLE(OFFSCREEN_CANVAS_IN_WORKERS)
     ObjectPoolMap m_transferredOffscreenCanvases;
@@ -1881,15 +1815,10 @@ private:
     using ImageDataPool = HashMap<Ref<ImageData>, uint32_t>;
     ImageDataPool m_imageDataPool;
     SerializationContext m_context;
-    ArrayBufferContentsArray& m_sharedBuffers;
 #if ENABLE(OFFSCREEN_CANVAS_IN_WORKERS)
     Vector<Ref<OffscreenCanvas>>& m_inMemoryOffscreenCanvases;
 #endif
     Vector<Ref<MessagePort>>& m_inMemoryMessagePorts;
-#if ENABLE(WEBASSEMBLY)
-    WasmModuleArray& m_wasmModules;
-    WasmMemoryHandleArray& m_wasmMemoryHandles;
-#endif
 #if ENABLE(WEB_CODECS)
     Vector<Ref<WebCodecsEncodedVideoChunkStorage>>& m_serializedVideoChunks;
     Vector<RefPtr<WebCodecsVideoFrame>>& m_serializedVideoFrames;
@@ -1966,8 +1895,10 @@ public:
         , Vector<std::unique_ptr<MediaStreamTrackHandle::DataHolder>>&& detachedMediaStreamTrackHandles
 #endif
         , uint64_t exposedMessagePortCount
+        , const Vector<AtomString>* sharedStrings
         )
     {
+        ASSERT_WITH_SECURITY_IMPLICATION(!isInAuxiliaryProcess() || isInWebProcess()); // NOLINT
         if (!buffer.size())
             return { jsNull(), SerializationReturnCode::UnspecifiedError };
         CloneDeserializer deserializer(lexicalGlobalObject, globalObject, messagePorts, arrayBufferContentsArray, buffer, blobURLs, blobFilePaths, sharedBuffers, WTF::move(detachedImageBitmaps)
@@ -1998,6 +1929,7 @@ public:
             , WTF::move(detachedMediaStreamTracks)
             , WTF::move(detachedMediaStreamTrackHandles)
 #endif
+            , sharedStrings
             );
         if (!deserializer.isValid())
             return { JSValue(), SerializationReturnCode::ValidationError };
@@ -2033,6 +1965,7 @@ public:
             , deserializer.takeDetachedMediaStreamTracks()
             , deserializer.takeDetachedMediaStreamTrackHandles()
 #endif
+            , sharedStrings
             );
             newDeserializer.upgradeVersion();
             result = newDeserializer.deserialize();
@@ -2074,12 +2007,14 @@ private:
         , Vector<std::unique_ptr<MediaStreamTrackHandle::DataHolder>>&& detachedMediaStreamTrackHandles = { }
 #endif
         )
-        : Base(lexicalGlobalObject, globalObject, buffer.span())
+        : Base(lexicalGlobalObject, globalObject, buffer.span(), { arrayBufferContents, nullptr
+#if ENABLE(WEBASSEMBLY)
+            , wasmModules, wasmMemoryHandles
+#endif
+            })
         , m_isDOMGlobalObject(globalObject->inherits<JSDOMGlobalObject>())
         , m_canCreateDOMObject(m_isDOMGlobalObject && !globalObject->inherits<JSIDBSerializationGlobalObject>())
         , m_messagePorts(messagePorts)
-        , m_arrayBufferContents(arrayBufferContents)
-        , m_arrayBuffers(arrayBufferContents ? arrayBufferContents->size() : 0)
         , m_detachedImageBitmaps(WTF::move(detachedImageBitmaps))
         , m_imageBitmaps(m_detachedImageBitmaps.size())
 #if ENABLE(OFFSCREEN_CANVAS_IN_WORKERS)
@@ -2099,10 +2034,6 @@ private:
 #if ENABLE(MEDIA_SOURCE_IN_WORKERS)
         , m_detachedMediaSourceHandles(WTF::move(detachedMediaSourceHandles))
         , m_mediaSourceHandles(m_detachedMediaSourceHandles.size())
-#endif
-#if ENABLE(WEBASSEMBLY)
-        , m_wasmModules(wasmModules)
-        , m_wasmMemoryHandles(wasmMemoryHandles)
 #endif
 #if ENABLE(WEB_CODECS)
         , m_serializedVideoChunks(WTF::move(serializedVideoChunks))
@@ -2152,16 +2083,19 @@ private:
         , Vector<std::unique_ptr<MediaStreamTrackDataHolder>>&& detachedMediaStreamTracks = { }
         , Vector<std::unique_ptr<MediaStreamTrackHandle::DataHolder>>&& detachedMediaStreamTrackHandles = { }
 #endif
+        , const Vector<AtomString>* sharedStrings = nullptr
         )
-        : JSC::CloneDeserializerBase<CloneDeserializer>(lexicalGlobalObject, globalObject, buffer.span())
+        : JSC::CloneDeserializerBase<CloneDeserializer>(lexicalGlobalObject, globalObject, buffer.span(), { arrayBufferContents, sharedBuffers
+#if ENABLE(WEBASSEMBLY)
+            , wasmModules, wasmMemoryHandles
+#endif
+            , sharedStrings
+            })
         , m_isDOMGlobalObject(globalObject->inherits<JSDOMGlobalObject>())
         , m_canCreateDOMObject(m_isDOMGlobalObject && !globalObject->inherits<JSIDBSerializationGlobalObject>())
         , m_messagePorts(messagePorts)
-        , m_arrayBufferContents(arrayBufferContents)
-        , m_arrayBuffers(arrayBufferContents ? arrayBufferContents->size() : 0)
         , m_blobURLs(blobURLs)
         , m_blobFilePaths(blobFilePaths)
-        , m_sharedBuffers(sharedBuffers)
         , m_detachedImageBitmaps(WTF::move(detachedImageBitmaps))
         , m_imageBitmaps(m_detachedImageBitmaps.size())
 #if ENABLE(OFFSCREEN_CANVAS_IN_WORKERS)
@@ -2181,10 +2115,6 @@ private:
 #if ENABLE(MEDIA_SOURCE_IN_WORKERS)
         , m_detachedMediaSourceHandles(WTF::move(detachedMediaSourceHandles))
         , m_mediaSourceHandles(m_detachedMediaSourceHandles.size())
-#endif
-#if ENABLE(WEBASSEMBLY)
-        , m_wasmModules(wasmModules)
-        , m_wasmMemoryHandles(wasmMemoryHandles)
 #endif
 #if ENABLE(WEB_CODECS)
         , m_serializedVideoChunks(WTF::move(serializedVideoChunks))
@@ -2233,17 +2163,9 @@ private:
 
     using Base::read;
 
-    std::optional<uint32_t> NODELETE readImageDataIndex()
+    NODELETE std::optional<uint32_t> readImageDataIndex()
     {
         return readConstantPoolIndex(m_imageDataPool);
-    }
-
-    bool NODELETE readArrayBufferViewSubtag(ArrayBufferViewSubtag& tag)
-    {
-        if (m_data.empty())
-            return false;
-        tag = static_cast<ArrayBufferViewSubtag>(consume(m_data));
-        return true;
     }
 
     bool readFile(RefPtr<File>& file)
@@ -2277,139 +2199,8 @@ private:
         if (!m_canCreateDOMObject)
             return true;
 
-        file = File::deserialize(protect(executionContext(m_lexicalGlobalObject)).get(), filePath, URL { url->string() }, type->string(), name->string(), optionalLastModified);
+        file = File::deserialize(protect(executionContext(m_lexicalGlobalObject)).get(), filePath, URL { url->string().impl() }, type->string(), name->string(), optionalLastModified);
         return true;
-    }
-
-    template<typename LengthType>
-    bool readArrayBufferImpl(RefPtr<ArrayBuffer>& arrayBuffer)
-    {
-        LengthType length;
-        if (!read(length))
-            return false;
-        if (m_data.size() < length)
-            return false;
-        arrayBuffer = ArrayBuffer::tryCreate(m_data.first(length));
-        if (!arrayBuffer)
-            return false;
-        skip(m_data, length);
-        return true;
-    }
-
-    bool readArrayBuffer(RefPtr<ArrayBuffer>& arrayBuffer)
-    {
-        if (m_majorVersion < 10)
-            return readArrayBufferImpl<uint32_t>(arrayBuffer);
-        return readArrayBufferImpl<uint64_t>(arrayBuffer);
-    }
-
-    bool readResizableNonSharedArrayBuffer(RefPtr<ArrayBuffer>& arrayBuffer)
-    {
-        uint64_t byteLength;
-        if (!read(byteLength))
-            return false;
-        uint64_t maxByteLength;
-        if (!read(maxByteLength))
-            return false;
-        if (m_data.size() < byteLength)
-            return false;
-        arrayBuffer = ArrayBuffer::tryCreate(byteLength, 1, maxByteLength);
-        if (!arrayBuffer)
-            return false;
-        ASSERT(arrayBuffer->isResizableNonShared());
-        memcpySpan(arrayBuffer->mutableSpan(), consumeSpan(m_data, byteLength));
-        return true;
-    }
-
-    template <typename LengthType>
-    bool readArrayBufferViewImpl(VM& vm, JSValue& arrayBufferView)
-    {
-        if (!isSafeToRecurse())
-            return false;
-        ArrayBufferViewSubtag arrayBufferViewSubtag;
-        if (!readArrayBufferViewSubtag(arrayBufferViewSubtag))
-            return false;
-        LengthType byteOffset;
-        if (!read(byteOffset))
-            return false;
-        LengthType byteLength;
-        if (!read(byteLength))
-            return false;
-        JSValue arrayBufferValue = readTerminal();
-        if (!arrayBufferValue || !arrayBufferValue.inherits<JSArrayBuffer>())
-            return false;
-        JSObject* arrayBufferObj = asObject(arrayBufferValue);
-
-        unsigned elementSize = typedArrayElementSize(arrayBufferViewSubtag);
-        if (!elementSize)
-            return false;
-
-        RefPtr<ArrayBuffer> arrayBuffer = toPossiblySharedArrayBuffer(vm, arrayBufferObj);
-        if (!arrayBuffer) {
-            arrayBufferView = jsNull();
-            return true;
-        }
-
-        std::optional<size_t> length;
-        if (byteLength != autoLengthMarker) {
-            LengthType computedLength = byteLength / elementSize;
-            if (computedLength * elementSize != byteLength)
-                return false;
-            length = computedLength;
-        } else {
-            if (!arrayBuffer->isResizableOrGrowableShared())
-                return false;
-        }
-
-        if (!ArrayBufferView::verifySubRangeLength(arrayBuffer->byteLength(), byteOffset, length.value_or(0), 1))
-            return false;
-
-        auto makeArrayBufferView = [&](auto&& view) -> bool {
-            if (!view)
-                return false;
-            arrayBufferView = toJS(m_lexicalGlobalObject, downcast<JSDOMGlobalObject>(m_globalObject), view.releaseNonNull());
-            return true;
-        };
-
-        switch (arrayBufferViewSubtag) {
-        case DataViewTag:
-            return makeArrayBufferView(DataView::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        case Int8ArrayTag:
-            return makeArrayBufferView(Int8Array::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        case Uint8ArrayTag:
-            return makeArrayBufferView(Uint8Array::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        case Uint8ClampedArrayTag:
-            return makeArrayBufferView(Uint8ClampedArray::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        case Int16ArrayTag:
-            return makeArrayBufferView(Int16Array::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        case Uint16ArrayTag:
-            return makeArrayBufferView(Uint16Array::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        case Int32ArrayTag:
-            return makeArrayBufferView(Int32Array::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        case Uint32ArrayTag:
-            return makeArrayBufferView(Uint32Array::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        case Float16ArrayTag:
-            return makeArrayBufferView(Float16Array::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        case Float32ArrayTag:
-            return makeArrayBufferView(Float32Array::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        case Float64ArrayTag:
-            return makeArrayBufferView(Float64Array::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        case BigInt64ArrayTag:
-            return makeArrayBufferView(BigInt64Array::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        case BigUint64ArrayTag:
-            return makeArrayBufferView(BigUint64Array::wrappedAs(arrayBuffer.releaseNonNull(), byteOffset, length));
-        default:
-            return false;
-        }
-    }
-
-    bool readArrayBufferView(VM& vm, JSValue& arrayBufferView)
-    {
-        if (!isSafeToRecurse())
-            return false;
-        if (m_majorVersion < 10)
-            return readArrayBufferViewImpl<uint32_t>(vm, arrayBufferView);
-        return readArrayBufferViewImpl<uint64_t>(vm, arrayBufferView);
     }
 
     bool read(Vector<uint8_t>& result)
@@ -2424,7 +2215,7 @@ private:
         return true;
     }
 
-    bool NODELETE read(PredefinedColorSpace& result)
+    NODELETE bool read(PredefinedColorSpace& result)
     {
         uint8_t tag;
         if (!read(tag))
@@ -2445,16 +2236,49 @@ private:
             result = PredefinedColorSpace::DisplayP3Linear;
             return true;
 #endif
+#if ENABLE(PREDEFINED_COLOR_SPACE_REC2100)
+        case PredefinedColorSpaceTag::Rec2100HLG:
+            result = PredefinedColorSpace::Rec2100HLG;
+            return true;
+        case PredefinedColorSpaceTag::Rec2100PQ:
+            result = PredefinedColorSpace::Rec2100PQ;
+            return true;
+        case PredefinedColorSpaceTag::Rec2100Linear:
+            result = PredefinedColorSpace::Rec2100Linear;
+            return true;
+#endif
         default:
             return false;
         }
     }
 
-    bool NODELETE read(DestinationColorSpaceTag& tag)
+    NODELETE bool read(ImageDataPixelFormat& result)
+    {
+        uint8_t tag;
+        if (!read(tag))
+            return false;
+
+        switch (static_cast<ImageDataPixelFormatTag>(tag)) {
+        case ImageDataPixelFormatTag::RgbaUnorm8:
+            result = ImageDataPixelFormat::RgbaUnorm8;
+            return true;
+        case ImageDataPixelFormatTag::RgbaFloat16:
+#if ENABLE(PIXEL_FORMAT_RGBA16F)
+            result = ImageDataPixelFormat::RgbaFloat16;
+            return true;
+#else
+            return false;
+#endif
+        default:
+            return false;
+        }
+    }
+
+    NODELETE bool read(ColorSpaceTag& tag)
     {
         if (m_data.empty())
             return false;
-        tag = static_cast<DestinationColorSpaceTag>(consume(m_data));
+        tag = static_cast<ColorSpaceTag>(consume(m_data));
         return true;
     }
 
@@ -2474,29 +2298,29 @@ private:
     }
 #endif
 
-    bool read(DestinationColorSpace& destinationColorSpace)
+    bool read(ColorSpace& destinationColorSpace)
     {
-        DestinationColorSpaceTag tag;
+        ColorSpaceTag tag;
         if (!read(tag))
             return false;
 
         switch (tag) {
-        case DestinationColorSpaceSRGBTag:
-            destinationColorSpace = DestinationColorSpace::SRGB();
+        case ColorSpaceSRGBTag:
+            destinationColorSpace = ColorSpace::SRGB();
             return true;
-        case DestinationColorSpaceLinearSRGBTag:
-            destinationColorSpace = DestinationColorSpace::LinearSRGB();
+        case ColorSpaceLinearSRGBTag:
+            destinationColorSpace = ColorSpace::LinearSRGB();
             return true;
 #if ENABLE(DESTINATION_COLOR_SPACE_DISPLAY_P3)
-        case DestinationColorSpaceDisplayP3Tag:
-            destinationColorSpace = DestinationColorSpace::DisplayP3();
+        case ColorSpaceDisplayP3Tag:
+            destinationColorSpace = ColorSpace::DisplayP3();
             return true;
-        case DestinationColorSpaceLinearDisplayP3Tag:
-            destinationColorSpace = DestinationColorSpace::LinearDisplayP3();
+        case ColorSpaceLinearDisplayP3Tag:
+            destinationColorSpace = ColorSpace::LinearDisplayP3();
             return true;
 #endif
 #if PLATFORM(COCOA)
-        case DestinationColorSpaceCGColorSpaceNameTag: {
+        case ColorSpaceCGColorSpaceNameTag: {
             RetainPtr<CFDataRef> data;
             if (!read(data))
                 return false;
@@ -2509,10 +2333,10 @@ private:
             if (!colorSpace)
                 return false;
 
-            destinationColorSpace = DestinationColorSpace(colorSpace.get());
+            destinationColorSpace = ColorSpace(colorSpace.get());
             return true;
         }
-        case DestinationColorSpaceCGColorSpacePropertyListTag: {
+        case ColorSpaceCGColorSpacePropertyListTag: {
             RetainPtr<CFDataRef> data;
             if (!read(data))
                 return false;
@@ -2525,7 +2349,7 @@ private:
             if (!colorSpace)
                 return false;
 
-            destinationColorSpace = DestinationColorSpace(colorSpace.get());
+            destinationColorSpace = ColorSpace(colorSpace.get());
             return true;
         }
 #endif
@@ -2535,7 +2359,7 @@ private:
         return false;
     }
 
-    bool NODELETE read(CryptoKeyOKP::NamedCurve& result)
+    NODELETE bool read(CryptoKeyOKP::NamedCurve& result)
     {
         uint8_t nameTag;
         if (!read(nameTag))
@@ -2555,7 +2379,7 @@ private:
         return true;
     }
 
-    bool NODELETE read(CryptoAlgorithmIdentifier& result)
+    NODELETE bool read(CryptoAlgorithmIdentifier& result)
     {
         uint8_t algorithmTag;
         if (!read(algorithmTag))
@@ -2630,7 +2454,7 @@ private:
         return true;
     }
 
-    bool NODELETE read(CryptoKeyClassSubtag& result)
+    NODELETE bool read(CryptoKeyClassSubtag& result)
     {
         uint8_t tag;
         if (!read(tag))
@@ -2641,7 +2465,7 @@ private:
         return true;
     }
 
-    bool NODELETE read(CryptoKeyUsageTag& result)
+    NODELETE bool read(CryptoKeyUsageTag& result)
     {
         uint8_t tag;
         if (!read(tag))
@@ -2652,7 +2476,7 @@ private:
         return true;
     }
 
-    bool NODELETE read(CryptoKeyAsymmetricTypeSubtag& result)
+    NODELETE bool read(CryptoKeyAsymmetricTypeSubtag& result)
     {
         uint8_t tag;
         if (!read(tag))
@@ -2871,6 +2695,18 @@ private:
             case CryptoKeyUsageTag::UnwrapKey:
                 usages |= CryptoKeyUsageUnwrapKey;
                 break;
+            case CryptoKeyUsageTag::EncapsulateKey:
+                usages |= CryptoKeyUsageEncapsulateKey;
+                break;
+            case CryptoKeyUsageTag::EncapsulateBits:
+                usages |= CryptoKeyUsageEncapsulateBits;
+                break;
+            case CryptoKeyUsageTag::DecapsulateKey:
+                usages |= CryptoKeyUsageDecapsulateKey;
+                break;
+            case CryptoKeyUsageTag::DecapsulateBits:
+                usages |= CryptoKeyUsageDecapsulateBits;
+                break;
             }
         }
 
@@ -3050,7 +2886,7 @@ private:
         return toJSNewlyCreated(m_lexicalGlobalObject, downcast<JSDOMGlobalObject>(m_globalObject), T::create(x, y, width, height));
     }
 
-    std::optional<DOMPointInit> NODELETE readDOMPointInit()
+    NODELETE std::optional<DOMPointInit> readDOMPointInit()
     {
         DOMPointInit point;
         if (!read(point.x))
@@ -3426,7 +3262,7 @@ private:
         int32_t logicalWidth;
         int32_t logicalHeight;
         double resolutionScale;
-        auto colorSpace = DestinationColorSpace::SRGB();
+        auto colorSpace = ColorSpace::SRGB();
         RefPtr<ArrayBuffer> arrayBuffer;
 
         if (!read(rawFlags) || !read(logicalWidth) || !read(logicalHeight) || !read(resolutionScale) || (m_majorVersion > 8 && !read(colorSpace)) || !readArrayBufferImpl<uint32_t>(arrayBuffer)) {
@@ -3461,20 +3297,54 @@ private:
 
         buffer->putPixelBuffer(*pixelBuffer, { IntPoint::zero(), logicalSize });
         const bool originClean = true;
-        Ref bitmap = ImageBitmap::create(buffer.releaseNonNull(), originClean, flags.contains(ImageBitmapSerializationFlags::PremultiplyAlpha), flags.contains(ImageBitmapSerializationFlags::ForciblyPremultiplyAlpha));
+        auto bufferAlphaFormat = flags.contains(ImageBitmapSerializationFlags::BufferAlphaUnpremultiplied) ? AlphaPremultiplication::Unpremultiplied : AlphaPremultiplication::Premultiplied;
+        Ref bitmap = ImageBitmap::create(buffer.releaseNonNull(), originClean, flags.contains(ImageBitmapSerializationFlags::PremultiplyAlpha), flags.contains(ImageBitmapSerializationFlags::ForciblyPremultiplyAlpha), bufferAlphaFormat);
         return getJSValue(WTF::move(bitmap));
     }
 
-    JSValue readDOMException()
+    JSValue readDOMException(SerializationTag tag)
     {
+        ASSERT(tag == DOMExceptionTag || tag == QuotaExceededErrorTag);
+        bool isQuotaExceededError = tag == QuotaExceededErrorTag;
+
         CachedStringRef message;
         if (!readStringData(message))
             return JSValue();
         CachedStringRef name;
         if (!readStringData(name))
             return JSValue();
-        auto exception = DOMException::create(message->string(), name->string());
-        return getJSValue(exception);
+
+        uint32_t line = 0;
+        uint32_t column = 0;
+        String sourceURL;
+        String stack;
+        bool hasErrorInformation = m_majorVersion >= 16;
+        if (hasErrorInformation) {
+            if (!read(line) || !read(column) || !readNullableString(sourceURL) || !readNullableString(stack))
+                return JSValue();
+        }
+
+        double quota = std::numeric_limits<double>::quiet_NaN();
+        double requested = std::numeric_limits<double>::quiet_NaN();
+        if (isQuotaExceededError && (!read(quota) || !read(requested)))
+            return JSValue();
+
+        auto toOptional = [](double value) -> std::optional<double> {
+            if (std::isnan(value))
+                return std::nullopt;
+            return value;
+        };
+        Ref<DOMException> exception = isQuotaExceededError
+            ? Ref<DOMException> { QuotaExceededError::create(message->string(), { toOptional(quota), toOptional(requested) }) }
+            : DOMException::create(message->string(), name->string());
+        JSValue result = getJSValue(exception);
+        // Creating the wrapper captured a stack trace of the frame doing the deserializing; replace
+        // it with the serialized one so the clone reports the same stack as the original did.
+        if (hasErrorInformation) {
+            if (auto* errorInstance = dynamicDowncast<JSC::ErrorInstance>(result.getObject()))
+                errorInstance->setErrorInfoForEmbedderError(JSC::LineColumn { line, column }, sourceURL.releaseImpl(), stack.releaseImpl());
+        }
+        return result;
     }
 
     JSValue readFileSystemHandle()
@@ -3500,14 +3370,14 @@ private:
             fail();
             return JSValue();
         }
-        auto uuid = WTF::UUID(m_data.first(uuidSize));
+        auto uuid = WTF::UUID::tryCreate(m_data.first(uuidSize));
         skip(m_data, uuidSize);
         if (!uuid) {
             SERIALIZE_TRACE("FAIL readFileSystemHandle: invalid UUID");
             fail();
             return JSValue();
         }
-        auto globalIdentifier = FileSystemHandleGlobalIdentifier(uuid);
+        auto globalIdentifier = FileSystemHandleGlobalIdentifier(*uuid);
 
         CachedStringRef origin;
         if (!readStringData(origin)) {
@@ -3521,7 +3391,7 @@ private:
             return JSValue();
         }
 
-        if (context->securityOrigin()->toString() != origin->string()) {
+        if (protect(context->securityOrigin())->toString() != origin->string()) {
             fail();
             return JSValue();
         }
@@ -3544,6 +3414,18 @@ private:
     }
 
 public:
+    String agentClusterID()
+    {
+        return agentClusterIDFromGlobalObject(*m_globalObject);
+    }
+
+    JSValue toJSArrayBuffer(Ref<ArrayBuffer>&& arrayBuffer)
+    {
+        if (!m_isDOMGlobalObject)
+            return { };
+        return getJSValue(WTF::move(arrayBuffer));
+    }
+
     bool isTagExposed(SerializationTag tag) const
     {
         return isTypeExposedToGlobalObject(*m_globalObject, tag);
@@ -3551,6 +3433,15 @@ public:
 
     JSValue readDerivedTerminal(SerializationTag tag)
     {
+        if (isTagRestrictedToSameAgentCluster(tag)) {
+            CachedStringRef restrictedAgentClusterID;
+            if (!readStringData(restrictedAgentClusterID) || !m_isDOMGlobalObject || restrictedAgentClusterID->string() != agentClusterID()) {
+                SERIALIZE_TRACE("FAIL deserialize");
+                fail();
+                return JSValue();
+            }
+        }
+
         switch (tag) {
         case FileTag: {
             RefPtr<File> file;
@@ -3609,8 +3500,14 @@ public:
                     return JSValue();
             }
 
+            auto resultPixelFormat = ImageDataPixelFormat::RgbaUnorm8;
+            if (m_majorVersion >= 17) {
+                if (!read(resultPixelFormat))
+                    return JSValue();
+            }
+
             if (length) {
-                auto area = IntSize(width, height).area<RecordOverflow>() * 4;
+                auto area = IntSize(width, height).area<RecordOverflow>() * static_cast<int>(PixelBuffer::bytesPerPixel(toPixelFormat(resultPixelFormat)));
                 if (area.hasOverflowed() || area.value() != length) {
                     SERIALIZE_TRACE("FAIL deserialize");
                     fail();
@@ -3621,7 +3518,7 @@ public:
             if (!m_isDOMGlobalObject)
                 return jsNull();
 
-            auto result = ImageData::create(width, height, resultColorSpace, { }, bufferStart.first(length));
+            auto result = ImageData::create(width, height, resultColorSpace, ImageDataSettings { .colorSpace = std::nullopt, .pixelFormat = resultPixelFormat }, bufferStart.first(length));
             if (result.hasException()) {
                 SERIALIZE_TRACE("FAIL deserialize");
                 fail();
@@ -3645,16 +3542,7 @@ public:
                 return JSValue();
             if (!m_canCreateDOMObject)
                 return jsNull();
-            return getJSValue(Blob::deserialize(protect(executionContext(m_lexicalGlobalObject)).get(), URL { url->string() }, type->string(), size, memoryCost, blobFilePathForBlobURL(url->string())).get());
-        }
-        case ObjectReferenceTag: {
-            auto index = readConstantPoolIndex(m_objectPool);
-            if (!index) {
-                SERIALIZE_TRACE("FAIL deserialize");
-                fail();
-                return JSValue();
-            }
-            return m_objectPool.at(*index);
+            return getJSValue(Blob::deserialize(protect(executionContext(m_lexicalGlobalObject)).get(), URL { url->string().impl() }, type->string(), size, memoryCost, blobFilePathForBlobURL(url->string())).get());
         }
         case MessagePortReferenceTag: {
             uint32_t index;
@@ -3664,7 +3552,7 @@ public:
                 fail();
                 return JSValue();
             }
-            return getJSValue(m_messagePorts[index].get());
+            return getJSValue(protect(m_messagePorts[index]).get());
         }
         case InMemoryMessagePortTag: {
             uint32_t index;
@@ -3674,153 +3562,9 @@ public:
                 fail();
                 return JSValue();
             }
-            return getJSValue(m_inMemoryMessagePorts[index].get());
-        }
-#if ENABLE(WEBASSEMBLY)
-        case WasmModuleTag: {
-            // https://webassembly.github.io/spec/web-api/index.html#serialization
-            CachedStringRef agentClusterID;
-            bool agentClusterIDSuccessfullyRead = readStringData(agentClusterID);
-            if (!agentClusterIDSuccessfullyRead || agentClusterID->string() != agentClusterIDFromGlobalObject(*m_globalObject)) {
-                SERIALIZE_TRACE("FAIL deserialize");
-                fail();
-                return JSValue();
-            }
-            uint32_t index;
-            bool indexSuccessfullyRead = read(index);
-            if (!indexSuccessfullyRead || !m_wasmModules || index >= m_wasmModules->size()) {
-                SERIALIZE_TRACE("FAIL deserialize");
-                fail();
-                return JSValue();
-            }
-            return JSC::JSWebAssemblyModule::create(m_lexicalGlobalObject->vm(), m_globalObject->webAssemblyModuleStructure(), m_wasmModules->at(index).copyRef());
-        }
-        case WasmMemoryTag: {
-            CachedStringRef agentClusterID;
-            bool agentClusterIDSuccessfullyRead = readStringData(agentClusterID);
-            if (!agentClusterIDSuccessfullyRead || agentClusterID->string() != agentClusterIDFromGlobalObject(*m_globalObject)) {
-                SERIALIZE_TRACE("FAIL deserialize");
-                fail();
-                return JSValue();
-            }
-            uint32_t index;
-            bool indexSuccessfullyRead = read(index);
-            if (!indexSuccessfullyRead || !m_wasmMemoryHandles || index >= m_wasmMemoryHandles->size()) {
-                SERIALIZE_TRACE("FAIL deserialize");
-                fail();
-                return JSValue();
-            }
-
-            auto& vm = m_lexicalGlobalObject->vm();
-            JSWebAssemblyMemory* result = JSC::JSWebAssemblyMemory::create(vm, m_globalObject->webAssemblyMemoryStructure());
-            RefPtr<Wasm::Memory> memory;
-            auto handler = [&vm, result] (Wasm::Memory::GrowSuccess, PageCount oldPageCount, PageCount newPageCount) { result->growSuccessCallback(vm, oldPageCount, newPageCount); };
-            if (RefPtr<SharedArrayBufferContents> contents = m_wasmMemoryHandles->at(index)) {
-                if (!contents->memoryHandle()) {
-                    SERIALIZE_TRACE("FAIL deserialize");
-                    fail();
-                    return JSValue();
-                }
-                memory = Wasm::Memory::create(contents.releaseNonNull(), result->memory().addressType(), WTF::move(handler));
-            } else {
-                // zero size & max-size.
-                memory = Wasm::Memory::createZeroSized(JSC::MemorySharingMode::Shared, result->memory().addressType(), WTF::move(handler));
-            }
-
-            result->adopt(memory.releaseNonNull());
-            return result;
-        }
-#endif
-        case ArrayBufferTag: {
-            RefPtr<ArrayBuffer> arrayBuffer;
-            if (!readArrayBuffer(arrayBuffer)) {
-                SERIALIZE_TRACE("FAIL deserialize");
-                fail();
-                return JSValue();
-            }
-            Structure* structure = m_globalObject->arrayBufferStructure(arrayBuffer->sharingMode());
-            // A crazy RuntimeFlags mismatch could mean that we are not equipped to handle shared
-            // array buffers while the sender is. In that case, we would see a null structure here.
-            if (!structure) [[unlikely]] {
-                SERIALIZE_TRACE("FAIL deserialize");
-                fail();
-                return JSValue();
-            }
-            JSValue result = JSArrayBuffer::create(m_lexicalGlobalObject->vm(), structure, WTF::move(arrayBuffer));
-            addToObjectPool<ArrayBufferTag>(result);
-            return result;
-        }
-        case ResizableArrayBufferTag: {
-            RefPtr<ArrayBuffer> arrayBuffer;
-            if (!readResizableNonSharedArrayBuffer(arrayBuffer)) {
-                SERIALIZE_TRACE("FAIL deserialize");
-                fail();
-                return JSValue();
-            }
-            Structure* structure = m_globalObject->arrayBufferStructure(arrayBuffer->sharingMode());
-            // A crazy RuntimeFlags mismatch could mean that we are not equipped to handle shared
-            // array buffers while the sender is. In that case, we would see a null structure here.
-            if (!structure) [[unlikely]] {
-                SERIALIZE_TRACE("FAIL deserialize");
-                fail();
-                return JSValue();
-            }
-            JSValue result = JSArrayBuffer::create(m_lexicalGlobalObject->vm(), structure, WTF::move(arrayBuffer));
-            addToObjectPool<ResizableArrayBufferTag>(result);
-            return result;
-        }
-        case ArrayBufferTransferTag: {
-            uint32_t index;
-            bool indexSuccessfullyRead = read(index);
-            if (!indexSuccessfullyRead || index >= m_arrayBuffers.size()) {
-                SERIALIZE_TRACE("FAIL deserialize ArrayBufferTransferTag: indexSuccessfullyRead ", indexSuccessfullyRead, " index ", index, " m_arrayBuffers.size() ", m_arrayBuffers.size());
-                fail();
-                return JSValue();
-            }
-
-            if (!m_arrayBuffers[index])
-                m_arrayBuffers[index] = ArrayBuffer::create(WTF::move(m_arrayBufferContents->at(index)));
-            return getJSValue(protect(*m_arrayBuffers[index]));
-        }
-        case SharedArrayBufferTag: {
-            // https://html.spec.whatwg.org/multipage/structured-data.html#structureddeserialize
-            CachedStringRef agentClusterID;
-            bool agentClusterIDSuccessfullyRead = readStringData(agentClusterID);
-            uint32_t index = UINT_MAX;
-            bool indexSuccessfullyRead = read(index);
-            if (!agentClusterIDSuccessfullyRead || agentClusterID->string() != agentClusterIDFromGlobalObject(*m_globalObject)
-                || !indexSuccessfullyRead || !m_sharedBuffers || index >= m_sharedBuffers->size()) {
-                SERIALIZE_TRACE("FAIL deserialize");
-                fail();
-                return JSValue();
-            }
-            
-            RELEASE_ASSERT(m_sharedBuffers->at(index));
-            ArrayBufferContents arrayBufferContents;
-            m_sharedBuffers->at(index).shareWith(arrayBufferContents);
-            auto buffer = ArrayBuffer::create(WTF::move(arrayBufferContents));
-            JSValue result = getJSValue(buffer.get());
-            addToObjectPool<SharedArrayBufferTag>(result);
-            return result;
-        }
-        case ArrayBufferViewTag: {
-            JSValue arrayBufferView;
-            if (!readArrayBufferView(m_lexicalGlobalObject->vm(), arrayBufferView)) {
-                SERIALIZE_TRACE("FAIL deserialize");
-                fail();
-                return JSValue();
-            }
-            addToObjectPool<ArrayBufferViewTag>(arrayBufferView);
-            return arrayBufferView;
+            return getJSValue(protect(m_inMemoryMessagePorts[index]).get());
         }
         case CryptoKeyTag: {
-            if (auto* globalObject = dynamicDowncast<JSDOMGlobalObject>(m_globalObject)) {
-                if (RefPtr context = globalObject->scriptExecutionContext(); context && !context->isSecureContext()) {
-                    SERIALIZE_TRACE("FAIL deserialize");
-                    fail();
-                    return JSValue();
-                }
-            }
             Vector<uint8_t> wrappedKey;
             if (!read(wrappedKey)) {
                 SERIALIZE_TRACE("FAIL deserialize");
@@ -3908,7 +3652,8 @@ public:
             return readMediaSourceHandle();
 #endif
         case DOMExceptionTag:
-            return readDOMException();
+        case QuotaExceededErrorTag:
+            return readDOMException(tag);
 
         case FileSystemHandleTag:
             return readFileSystemHandle();
@@ -3926,11 +3671,8 @@ private:
     const bool m_canCreateDOMObject;
     Vector<Ref<ImageData>> m_imageDataPool;
     const Vector<Ref<MessagePort>>& m_messagePorts;
-    ArrayBufferContentsArray* m_arrayBufferContents;
-    Vector<RefPtr<JSC::ArrayBuffer>> m_arrayBuffers;
     Vector<String> m_blobURLs;
     Vector<String> m_blobFilePaths;
-    ArrayBufferContentsArray* m_sharedBuffers;
     Vector<std::optional<DetachedImageBitmap>> m_detachedImageBitmaps;
     Vector<RefPtr<ImageBitmap>> m_imageBitmaps;
 #if ENABLE(OFFSCREEN_CANVAS_IN_WORKERS)
@@ -3954,10 +3696,6 @@ private:
     Vector<RefPtr<DetachedMediaSourceHandle>> m_detachedMediaSourceHandles;
     Vector<RefPtr<MediaSourceHandle>> m_mediaSourceHandles;
 #endif
-#if ENABLE(WEBASSEMBLY)
-    WasmModuleArray* const m_wasmModules;
-    WasmMemoryHandleArray* const m_wasmMemoryHandles;
-#endif
 #if ENABLE(WEB_CODECS)
     Vector<Ref<WebCodecsEncodedVideoChunkStorage>> m_serializedVideoChunks;
     Vector<RefPtr<WebCodecsEncodedVideoChunk>> m_videoChunks;
@@ -3975,7 +3713,7 @@ private:
     Vector<RefPtr<MediaStreamTrackHandle>> m_mediaStreamTrackHandles;
 #endif
 
-    String NODELETE blobFilePathForBlobURL(const String& blobURL)
+    NODELETE String blobFilePathForBlobURL(const String& blobURL)
     {
         size_t i = 0;
         for (; i < m_blobURLs.size(); ++i) {
@@ -3987,13 +3725,13 @@ private:
     }
 
 #if ASSERT_ENABLED
-    friend void validateSerializedResult(CloneSerializer&, SerializationReturnCode, Vector<uint8_t>&, JSGlobalObject*, Vector<Ref<MessagePort>>&, ArrayBufferContentsArray&, ArrayBufferContentsArray&, Vector<Ref<MessagePort>>&);
+    friend void validateSerializedResult(CloneSerializer&, SerializationReturnCode, Vector<uint8_t>&, JSGlobalObject*, Vector<Ref<MessagePort>>&, ArrayBufferContentsArray&, ArrayBufferContentsArray&, Vector<Ref<MessagePort>>&, const Vector<AtomString>*);
 #endif
 };
 static_assert(JSC::StructuredCloneDeserializerHandler<CloneDeserializer>);
 
 #if ASSERT_ENABLED
-void validateSerializedResult(CloneSerializer& serializer, SerializationReturnCode code, Vector<uint8_t>& result, JSGlobalObject* lexicalGlobalObject, Vector<Ref<MessagePort>>& messagePorts, ArrayBufferContentsArray& arrayBufferContentsArray, ArrayBufferContentsArray& sharedBuffers, Vector<Ref<MessagePort>>& inMemoryMessagePorts)
+void validateSerializedResult(CloneSerializer& serializer, SerializationReturnCode code, Vector<uint8_t>& result, JSGlobalObject* lexicalGlobalObject, Vector<Ref<MessagePort>>& messagePorts, ArrayBufferContentsArray& arrayBufferContentsArray, ArrayBufferContentsArray& sharedBuffers, Vector<Ref<MessagePort>>& inMemoryMessagePorts, const Vector<AtomString>* sharedStrings)
 {
     if (!JSC::Options::validateSerializedValue())
         return;
@@ -4057,6 +3795,11 @@ void validateSerializedResult(CloneSerializer& serializer, SerializationReturnCo
         , WTF::move(serializedAudioChunks)
         , WTF::move(serializedAudioData)
 #endif
+#if ENABLE(MEDIA_STREAM)
+        , { }
+        , { }
+#endif
+        , sharedStrings
         );
     RELEASE_ASSERT(deserializer.isValid());
     auto deserializationResult = deserializer.deserialize();
@@ -4138,7 +3881,7 @@ SerializedScriptValueInternals SerializedScriptValueInternals::clone() const
         .arrayBufferContentsArray = copyArrayBufferContentsArray(arrayBufferContentsArray),
 #if ENABLE(WEB_RTC)
         .detachedRTCDataChannels = detachedRTCDataChannels.map([](const auto& channel) {
-            return makeUnique<DetachedRTCDataChannel>(channel->identifier, channel->label.isolatedCopy(), channel->options.isolatedCopy(), channel->state);
+            return makeUnique<DetachedRTCDataChannel>(channel->identifier, String { channel->label }, RTCDataChannelInit { channel->options }, channel->state);
         }),
 #endif
 #if ENABLE(WEB_CODECS)
@@ -4147,6 +3890,7 @@ SerializedScriptValueInternals SerializedScriptValueInternals::clone() const
 #endif
         .exposedMessagePortCount = exposedMessagePortCount,
         .nonSerializedDataToken = nonSerializedDataToken,
+        .detachedImageBitmaps = detachedImageBitmaps,
         .fileSystemHandleKeepAlives = fileSystemHandleKeepAlives.map([](const auto& alive) { return alive.copy(); }),
 #if ENABLE(WEB_CODECS)
         .serializedVideoFrames = serializedVideoFrames,
@@ -4168,10 +3912,9 @@ SerializedScriptValueInternals SerializedScriptValueInternals::clone() const
         }),
 #endif
         .sharedBufferContentsArray = copyArrayBufferContentsArray(sharedBufferContentsArray),
-        .detachedImageBitmaps = detachedImageBitmaps,
 #if ENABLE(OFFSCREEN_CANVAS_IN_WORKERS)
         .detachedOffscreenCanvases = detachedOffscreenCanvases.map([](const auto& canvas) {
-            return makeUnique<DetachedOffscreenCanvas>(canvas->size(), canvas->originClean(), RefPtr { canvas->placeholderSource() });
+            return canvas->clone();
         }),
         .inMemoryOffscreenCanvases = inMemoryOffscreenCanvases,
 #endif
@@ -4180,7 +3923,8 @@ SerializedScriptValueInternals SerializedScriptValueInternals::clone() const
         .wasmModulesArray = wasmModulesArray ? makeUnique<WasmModuleArray>(*wasmModulesArray) : nullptr,
         .wasmMemoryHandlesArray = wasmMemoryHandlesArray ? makeUnique<WasmMemoryHandleArray>(*wasmMemoryHandlesArray) : nullptr,
 #endif
-        .blobHandles = blobHandles.map([](const auto& handle) { return handle.isolatedCopy(); }),
+        .blobHandles = blobHandles.map([](const auto& handle) { return handle.clone(); }),
+        .sharedStrings = sharedStrings,
         .memoryCost = memoryCost
     };
 }
@@ -4198,11 +3942,14 @@ bool SerializedScriptValue::hasBlobURLs() const
 
 Vector<URLKeepingBlobAlive> SerializedScriptValue::blobHandles() const
 {
-    return crossThreadCopy(m_internals->blobHandles);
+    return m_internals->blobHandles.map([](auto& handle) {
+        return handle.clone();
+    });
 }
 
 const Vector<uint8_t>& SerializedScriptValue::wireBytes() const
 {
+    ASSERT(m_internals->sharedStrings.isEmpty());
     return m_internals->data;
 }
 
@@ -4226,6 +3973,27 @@ void SerializedScriptValue::setNonSerializedDataToken(std::optional<NonSerialize
     m_internals->nonSerializedDataToken = token;
 }
 
+Vector<ImageBufferTransferIdentifier> SerializedScriptValue::sinkBuffersIntoTransferHandles()
+{
+    Vector<ImageBufferTransferIdentifier> identifiers;
+    for (auto& bitmap : m_internals->detachedImageBitmaps) {
+        if (!bitmap)
+            continue;
+        if (auto handle = bitmap->sinkBufferIntoTransferHandle())
+            identifiers.append(handle->identifier);
+    }
+    return identifiers;
+}
+
+Vector<ImageBufferTransferIdentifier> SerializedScriptValue::transferredImageBufferIdentifiers() const
+{
+    return WTF::compactMap(m_internals->detachedImageBitmaps, [](auto& bitmap) -> std::optional<ImageBufferTransferIdentifier> {
+        if (!bitmap || !bitmap->transferHandle())
+            return std::nullopt;
+        return bitmap->transferHandle()->identifier;
+    });
+}
+
 RefPtr<SerializedScriptValue> SerializedScriptValue::convert(JSGlobalObject& globalObject, JSValue value)
 {
     return create(globalObject, value, SerializationForStorage::Yes);
@@ -4234,6 +4002,9 @@ RefPtr<SerializedScriptValue> SerializedScriptValue::convert(JSGlobalObject& glo
 size_t SerializedScriptValue::computeMemoryCost() const
 {
     size_t cost = m_internals->data.size();
+
+    for (auto& string : m_internals->sharedStrings)
+        cost += string.string().sizeInBytes();
 
     if (m_internals->arrayBufferContentsArray) {
         for (auto& content : *m_internals->arrayBufferContentsArray)
@@ -4259,8 +4030,11 @@ size_t SerializedScriptValue::computeMemoryCost() const
 #if ENABLE(WEBASSEMBLY)
     // We are not supporting WebAssembly Module memory estimation yet.
     if (m_internals->wasmMemoryHandlesArray) {
-        for (auto& content : *m_internals->wasmMemoryHandlesArray)
-            cost += content->sizeInBytes(std::memory_order_relaxed);
+        // A shared memory declared with a maximum of zero has no contents at all.
+        for (auto& content : *m_internals->wasmMemoryHandlesArray) {
+            if (content)
+                cost += content->sizeInBytes(std::memory_order_relaxed);
+        }
     }
 #endif
 #if ENABLE(WEB_CODECS)
@@ -4275,7 +4049,7 @@ size_t SerializedScriptValue::computeMemoryCost() const
 #endif
 
     for (auto& handle : m_internals->blobHandles)
-        cost += handle.url().string().sizeInBytes();
+        cost += sizeInBytes(handle.url().string());
 
     return cost;
 }
@@ -4380,7 +4154,7 @@ template<typename Transferable>
 static std::optional<HashSet<Ref<Transferable>>> canTransfer(const Vector<Ref<Transferable>>& transferables)
 {
     HashSet<Ref<Transferable>> visited;
-    for (auto& transferable : transferables) {
+    for (Ref transferable : transferables) {
         if (!transferable->canTransfer())
             return { };
         // Check the return value of add, we should not encounter duplicates.
@@ -4436,21 +4210,21 @@ static bool canDetachMediaSourceHandles(const Vector<Ref<MediaSourceHandle>>& ha
 }
 #endif
 
-RefPtr<SerializedScriptValue> SerializedScriptValue::create(JSC::JSGlobalObject& globalObject, JSC::JSValue value, SerializationForStorage forStorage, SerializationErrorMode throwExceptions, SerializationContext serializationContext)
+RefPtr<SerializedScriptValue> SerializedScriptValue::create(JSC::JSGlobalObject& globalObject, JSC::JSValue value, SerializationForStorage forStorage, SerializationErrorMode throwExceptions, SerializationContext serializationContext, SerializationStringSharing stringSharing)
 {
     Vector<Ref<MessagePort>> dummyPorts;
-    auto result = create(globalObject, value, { }, dummyPorts, forStorage, throwExceptions, serializationContext);
+    auto result = create(globalObject, value, { }, dummyPorts, forStorage, throwExceptions, serializationContext, stringSharing);
     if (result.hasException())
         return nullptr;
     return result.releaseReturnValue();
 }
 
-ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalObject& globalObject, JSValue value, Vector<JSC::Strong<JSC::JSObject>>&& transferList, Vector<Ref<MessagePort>>& messagePorts, SerializationForStorage forStorage, SerializationContext serializationContext)
+ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalObject& globalObject, JSValue value, Vector<JSC::Strong<JSC::JSObject>>&& transferList, Vector<Ref<MessagePort>>& messagePorts, SerializationForStorage forStorage, SerializationContext serializationContext, SerializationStringSharing stringSharing)
 {
-    return create(globalObject, value, WTF::move(transferList), messagePorts, forStorage, SerializationErrorMode::NonThrowing, serializationContext);
+    return create(globalObject, value, WTF::move(transferList), messagePorts, forStorage, SerializationErrorMode::NonThrowing, serializationContext, stringSharing);
 }
 
-ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalObject& lexicalGlobalObject, JSValue value, Vector<JSC::Strong<JSC::JSObject>>&& transferList, Vector<Ref<MessagePort>>& messagePorts, SerializationForStorage forStorage, SerializationErrorMode throwExceptions, SerializationContext context)
+ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalObject& lexicalGlobalObject, JSValue value, Vector<JSC::Strong<JSC::JSObject>>&& transferList, Vector<Ref<MessagePort>>& messagePorts, SerializationForStorage forStorage, SerializationErrorMode throwExceptions, SerializationContext context, SerializationStringSharing stringSharing)
 {
     VM& vm = lexicalGlobalObject.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -4573,6 +4347,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
 #endif
 
     Vector<FileSystemHandleKeepAlive> fileSystemHandleKeepAlives;
+    Vector<AtomString> sharedStrings;
     auto exposedMessagePortsCount = messagePorts.size();
     auto code = CloneSerializer::serialize(&lexicalGlobalObject, value, messagePorts, arrayBuffers, imageBitmaps,
 #if ENABLE(OFFSCREEN_CANVAS_IN_WORKERS)
@@ -4606,7 +4381,8 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
         wasmMemoryHandles,
 #endif
         blobHandles, buffer, context, *sharedBuffers, forStorage,
-        fileSystemHandleKeepAlives);
+        fileSystemHandleKeepAlives,
+        stringSharing == SerializationStringSharing::Yes ? &sharedStrings : nullptr);
 
     // Serialization may throw an exception. If we see one, we should exit early. To satisfy
     // exception checks, we need to check the exception here. When we throw an exception, we
@@ -4768,6 +4544,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
         , .serializedAudioChunks = WTF::move(serializedAudioChunks)
 #endif
         , .exposedMessagePortCount = exposedMessagePortsCount
+        , .detachedImageBitmaps = WTF::move(detachedImageBitmaps)
         , .fileSystemHandleKeepAlives = WTF::move(fileSystemHandleKeepAlives)
 #if ENABLE(WEB_CODECS)
         , .serializedVideoFrames = WTF::move(serializedVideoFrameData)
@@ -4785,7 +4562,6 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
         , .detachedMediaStreamTrackHandles = WTF::move(detachedMediaStreamTrackHandleStorages)
 #endif
         , .sharedBufferContentsArray = WTF::move(sharedBuffers)
-        , .detachedImageBitmaps = WTF::move(detachedImageBitmaps)
 #if ENABLE(OFFSCREEN_CANVAS_IN_WORKERS)
         , .detachedOffscreenCanvases = WTF::move(detachedCanvases)
         , .inMemoryOffscreenCanvases = WTF::move(inMemoryOffscreenCanvases)
@@ -4795,7 +4571,8 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
         , .wasmModulesArray = wasmModules.isEmpty() ? nullptr : makeUnique<WasmModuleArray>(WTF::move(wasmModules))
         , .wasmMemoryHandlesArray = makeUnique<WasmMemoryHandleArray>(WTF::move(wasmMemoryHandles))
 #endif
-        , .blobHandles = crossThreadCopy(WTF::move(blobHandles))
+        , .blobHandles = WTF::move(blobHandles)
+        , .sharedStrings = WTF::move(sharedStrings)
     }));
 }
 
@@ -4836,6 +4613,7 @@ Vector<uint8_t> SerializedScriptValue::serializeCryptoKey(const WebCore::CryptoK
 
 String SerializedScriptValue::toString() const
 {
+    ASSERT(m_internals->sharedStrings.isEmpty());
     return CloneDeserializer::deserializeString(m_internals->data);
 }
 
@@ -4887,6 +4665,7 @@ JSValue SerializedScriptValue::deserialize(JSGlobalObject& lexicalGlobalObject, 
         , WTF::move(m_internals->detachedMediaStreamTrackHandles)
 #endif
         , m_internals->exposedMessagePortCount
+        , m_internals->sharedStrings.isEmpty() ? nullptr : &m_internals->sharedStrings
         );
     if (didFail)
         *didFail = result.code != SerializationReturnCode::SuccessfullyCompleted;
@@ -4931,15 +4710,14 @@ Ref<SerializedScriptValue> SerializedScriptValue::nullValue()
 
 Vector<String> SerializedScriptValue::blobURLs() const
 {
-    return m_internals->blobHandles.map([](auto& handle) {
-        return handle.url().string().isolatedCopy();
+    return m_internals->blobHandles.map([](auto& handle) -> String {
+        return handle.url().string();
     });
 }
 
 Vector<FileSystemHandleGlobalIdentifier> SerializedScriptValue::fileSystemHandleGlobalIdentifiers() const
 {
-    Vector<FileSystemHandleGlobalIdentifier> result;
-    result.reserveInitialCapacity(m_internals->fileSystemHandleKeepAlives.size());
+    Vector<FileSystemHandleGlobalIdentifier> result(ReserveCapacityTag { }, m_internals->fileSystemHandleKeepAlives.size());
     for (auto& keepAlive : m_internals->fileSystemHandleKeepAlives) {
         if (auto identifier = keepAlive.globalIdentifier())
             result.append(*identifier);
@@ -4982,7 +4760,7 @@ IDBValue SerializedScriptValue::writeBlobsToDiskForIndexedDBSynchronously(bool i
     callOnMainThread([&protectedThis, &semaphore, &value, isEphemeral] {
         protectedThis->writeBlobsToDiskForIndexedDB(isEphemeral, [&semaphore, &value](IDBValue&& result) {
             ASSERT(isMainThread());
-            value.setAsIsolatedCopy(result);
+            value = WTF::move(result);
 
             semaphore.signal();
         });

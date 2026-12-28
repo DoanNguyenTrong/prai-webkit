@@ -32,7 +32,7 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderSVGResourceGradient);
 
-RenderSVGResourceGradient::RenderSVGResourceGradient(Type type, SVGElement& element, Style::ComputedStyle&& style)
+RenderSVGResourceGradient::RenderSVGResourceGradient(Type type, SVGElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderSVGResourcePaintServer(type, element, WTF::move(style))
 {
 }
@@ -80,14 +80,25 @@ ColorInterpolationMethod RenderSVGResourceGradient::gradientColorInterpolationMe
     return { ColorInterpolationMethod::SRGB { }, AlphaPremultiplication::Unpremultiplied };
 }
 
-bool RenderSVGResourceGradient::buildGradientIfNeeded(const RenderLayerModelObject& targetRenderer, const Style::ComputedStyle& style, AffineTransform& userspaceTransform)
+void RenderSVGResourceGradient::invalidateGradientOnLayoutSizeChange()
 {
-    if (!m_gradient) {
+    if (gradientUnits() == SVGUnitTypes::SVG_UNIT_TYPE_OBJECTBOUNDINGBOX) {
+        repaintAllClients();
+        return;
+    }
+    invalidateGradient();
+}
+
+bool RenderSVGResourceGradient::buildGradientIfNeeded(const RenderLayerModelObject& targetRenderer, const Style::ComputedStyle& style, AffineTransform& gradientToUserSpaceTransform)
+{
+    if (!m_gradient || m_gradientColorFilter != style.appleColorFilter()) {
         collectGradientAttributesIfNeeded();
         m_gradient = createGradient(style);
 
         if (!m_gradient)
             return false;
+
+        m_gradientColorFilter = style.appleColorFilter();
     }
 
     auto objectBoundingBox = targetRenderer.objectBoundingBox();
@@ -96,45 +107,45 @@ bool RenderSVGResourceGradient::buildGradientIfNeeded(const RenderLayerModelObje
         if (objectBoundingBox.isEmpty())
             return false;
 
-        userspaceTransform.translate(objectBoundingBox.location());
-        userspaceTransform.scale(objectBoundingBox.size());
+        gradientToUserSpaceTransform.translate(objectBoundingBox.location());
+        gradientToUserSpaceTransform.scale(objectBoundingBox.size());
     }
 
     auto gradientTransform = this->gradientTransform();
     if (!gradientTransform.isInvertible())
         return false;
     if (!gradientTransform.isIdentity())
-        userspaceTransform.multiply(gradientTransform);
+        gradientToUserSpaceTransform.multiply(gradientTransform);
 
     return true;
 }
 
 bool RenderSVGResourceGradient::prepareFillOperation(GraphicsContext& context, const RenderLayerModelObject& targetRenderer, const Style::ComputedStyle& style)
 {
-    AffineTransform userspaceTransform;
-    if (!buildGradientIfNeeded(targetRenderer, style, userspaceTransform))
+    AffineTransform gradientToUserSpaceTransform;
+    if (!buildGradientIfNeeded(targetRenderer, style, gradientToUserSpaceTransform))
         return false;
 
     context.setAlpha(Style::evaluate<float>(style.fillOpacity()));
     context.setFillRule(style.fillRule());
-    context.setFillGradient(m_gradient.copyRef().releaseNonNull(), userspaceTransform);
+    context.setFillGradient(m_gradient.copyRef().releaseNonNull(), gradientToUserSpaceTransform);
     return true;
 }
 
 bool RenderSVGResourceGradient::prepareStrokeOperation(GraphicsContext& context, const RenderLayerModelObject& targetRenderer, const Style::ComputedStyle& style)
 {
-    AffineTransform userspaceTransform;
-    if (!buildGradientIfNeeded(targetRenderer, style, userspaceTransform))
+    AffineTransform gradientToUserSpaceTransform;
+    if (!buildGradientIfNeeded(targetRenderer, style, gradientToUserSpaceTransform))
         return false;
 
     if (style.vectorEffect() == VectorEffect::NonScalingStroke) {
         if (CheckedPtr shape = dynamicDowncast<RenderSVGShape>(targetRenderer))
-            userspaceTransform = shape->nonScalingStrokeTransform() * userspaceTransform;
+            gradientToUserSpaceTransform = shape->computeNonScalingStrokeTransform() * gradientToUserSpaceTransform;
     }
 
     context.setAlpha(Style::evaluate<float>(style.strokeOpacity()));
     SVGRenderSupport::applyStrokeStyleToContext(context, style, targetRenderer);
-    context.setStrokeGradient(m_gradient.copyRef().releaseNonNull(), userspaceTransform);
+    context.setStrokeGradient(m_gradient.copyRef().releaseNonNull(), gradientToUserSpaceTransform);
     return true;
 }
 

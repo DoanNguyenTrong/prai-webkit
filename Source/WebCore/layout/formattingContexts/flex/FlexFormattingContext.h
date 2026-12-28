@@ -26,6 +26,7 @@
 #pragma once
 
 #include <WebCore/FlexFormattingUtils.h>
+#include <WebCore/FlexLayoutState.h>
 #include <WebCore/RenderBlock.h>
 #include <wtf/Range.h>
 
@@ -38,21 +39,39 @@ struct MinimumSize;
 
 class RenderFlexibleBox;
 
+namespace LayoutIntegration { class FlexIntegrationUtils; }
+
 class FlexLayoutItem {
 public:
-    FlexLayoutItem(RenderBox&, bool everHadLayout, bool shouldInvalidateChildContent);
+    FlexLayoutItem(RenderBox&, bool flexContainerIsHorizontalFlow, const LayoutBoxExtent& margins, bool everHadLayout, bool shouldInvalidateChildContent);
 
-    LayoutUnit NODELETE hypotheticalMainAxisMarginBoxSize(LayoutUnit hypotheticalMainContentSize) const;
-    LayoutUnit NODELETE flexBaseMarginBoxSize(LayoutUnit flexBaseContentSize) const;
-    LayoutUnit NODELETE flexedMarginBoxSize(LayoutUnit mainSize) const;
-    const Style::ComputedStyle& NODELETE style() const LIFETIME_BOUND;
+    // The item's content-box main size plus its main-axis border, padding and margin.
+    NODELETE LayoutUnit outerMainSize(LayoutUnit mainSize) const;
+    NODELETE LayoutUnit mainAxisMarginExtent() const;
+    NODELETE LayoutUnit crossAxisMarginExtent() const;
+    NODELETE const Style::ComputedStyle& style() const LIFETIME_BOUND;
+
+    // The item's current, laid-out geometry.
+    NODELETE LayoutUnit logicalWidth() const;
+    NODELETE LayoutUnit logicalHeight() const;
+    LayoutUnit borderAndPaddingLogicalHeight() const;
+    LayoutSize naturalSizeWithDefaultObjectSizeFallback() const;
+#if ASSERT_ENABLED
+    bool needsLayout() const;
+#endif
+
+    NODELETE bool isTable() const;
+    NODELETE bool isReplaced() const;
 
     CheckedRef<RenderBox> renderer;
     const LayoutUnit mainAxisBorderAndPadding;
     const LayoutUnit crossAxisBorderAndPadding;
+    const bool flexContainerIsHorizontalFlow;
     // True when the flex container's main axis is this item's inline axis (i.e. the item is not orthogonal to the container).
     const bool mainAxisIsInlineAxis;
-    LayoutUnit mainAxisMargin;
+    // The margins the flex algorithm works with: resolved from style before it runs, with 'auto' as 0, then with the
+    // auto margins it resolves. The renderer gets them along with the item's position.
+    LayoutBoxExtent margins;
     bool everHadLayout { false };
     // Whether the container is relaying out all its items this pass (RelayoutChildren::Yes); layoutFlexItemWithMainSize
     // combines it with !hasFlexItemCompletedLayout to decide whether to invalidate this child's content.
@@ -63,21 +82,22 @@ using FlexLayoutItems = Vector<FlexLayoutItem, 4>;
 
 struct FlexLayoutConstraints {
     // The formatting-context root's computed style (the flex container's own style).
-    const Style::ComputedStyle& style;
+    CheckedRef<const Style::ComputedStyle> style;
+    size_t minimumLineCount { 1 };
     bool isHorizontalFlow { false };
     bool isColumnFlow { false };
     bool isMultiline { false };
     bool isWrapReverse { false };
+    bool isBalance { false };
     bool isColumnOrRowReverse { false };
     bool isLeftToRightFlow { false };
     FlowDirection crossAxisDirection { };
-    // Flow-relative border/padding, each as an inline {start, end} pair and a block {before, after} pair.
-    std::pair<LayoutUnit, LayoutUnit> flowAwareBorderInline;
-    std::pair<LayoutUnit, LayoutUnit> flowAwareBorderBlock;
-    std::pair<LayoutUnit, LayoutUnit> flowAwarePaddingInline;
-    std::pair<LayoutUnit, LayoutUnit> flowAwarePaddingBlock;
+    // The border and padding at the edges the items are laid out forwards between (start, end) and the lines are
+    // stacked from (before). These ignore column-reverse and wrap-reverse, which computeFlexItemRects flips afterwards.
+    LayoutUnit flowAwareBorderAndPaddingStart;
+    LayoutUnit flowAwareBorderAndPaddingEnd;
+    LayoutUnit flowAwareBorderAndPaddingBefore;
     LayoutUnit mainAxisAvailableSpace;
-    LayoutUnit mainAxisSizeForLengthResolution;
     LayoutUnit mainAxisBorderBoxExtent;
     LayoutUnit crossAxisSizeForLengthResolution;
     LayoutUnit mainAxisScrollbarExtent;
@@ -93,31 +113,44 @@ struct FlexContainerUsedExtents {
 
 class FlexFormattingContext {
 public:
-    FlexFormattingContext(RenderFlexibleBox&);
+    FlexFormattingContext(RenderFlexibleBox&, LayoutIntegration::FlexIntegrationUtils&, const FlexLayoutConstraints&, FlexLayoutState&);
 
     struct Result {
         std::optional<LayoutUnit> alignContentStartOverflow;
         LayoutUnit justifyContentStartOverflow;
+        // In the order the flex item list is in, i.e. not flipped for wrap-reverse.
         size_t numberOfFlexItemsOnFirstLine { 0 };
         size_t numberOfFlexItemsOnLastLine { 0 };
     };
     Result layout(FlexLayoutItems&);
 
+    // An in-flow item's min-content and max-content contributions to the container's inline size, margins included.
+    struct IntrinsicWidthContribution {
+        LayoutUnit minimum;
+        LayoutUnit maximum;
+    };
+    static std::pair<LayoutUnit, LayoutUnit> minimumMaximumContentSize(const RenderFlexibleBox&, const Vector<IntrinsicWidthContribution>&);
+
+    using SizeList = Vector<LayoutUnit>;
+    // CSS Flexbox 9.9.2. Lays out the items.
+    LayoutUnit maximumContentSizeForMultilineColumn(FlexLayoutItems&, const SizeList& flexItemsMaxContentWidths);
+
 private:
-    static FlexLayoutConstraints flexLayoutConstraints(RenderFlexibleBox&);
-    static LayoutUnit mainAxisAvailableSpace(RenderFlexibleBox&);
+    struct MinMaxMainSizes {
+        // std::nullopt when a content-based minimum is deferred (known to be <= hypotheticalMainSize).
+        std::optional<LayoutUnit> minimum;
+        LayoutUnit maximum;
+    };
 
     struct FlexBaseAndHypotheticalMainSize {
         LayoutUnit flexBase;
         LayoutUnit hypotheticalMainSize;
-        std::pair<LayoutUnit, LayoutUnit> minMaxMainSizes;
+        MinMaxMainSizes minMaxMainSizes;
     };
 
     using FlexBaseAndHypotheticalMainSizeList = Vector<FlexBaseAndHypotheticalMainSize, 4>;
-    struct FlexLines;
 
     using LineRanges = Vector<WTF::Range<size_t>>;
-    using SizeList = Vector<LayoutUnit>;
     using PositionList = Vector<LayoutPoint>;
     using LinesCrossSizeList = Vector<LayoutUnit>;
     using LinesCrossPositionList = Vector<LayoutUnit>;
@@ -127,86 +160,70 @@ private:
     };
 
     struct BaselineSharingGroup {
+        // A member of the group. shouldAdjustTowardsCrossAxisEnd is filled in while the group's baselines are aligned,
+        // for positioning the group per its fallback alignment.
+        struct Item {
+            size_t index { 0 };
+            ItemPosition alignment { };
+            LayoutUnit marginBoxAscent;
+            bool shouldAdjustTowardsCrossAxisEnd { false };
+        };
         LayoutUnit maxAscent;
-        Vector<size_t> items;
+        Vector<Item> items;
     };
     // A line almost always has a single baseline-sharing group (at most 3 can exist), so keep one inline.
     using BaselineSharingGroups = Vector<BaselineSharingGroup, 1>;
 
-    FlexLines computeFlexLines(FlexLayoutItems& flexItems, std::span<const FlexBaseAndHypotheticalMainSize> flexBaseAndHypotheticalMainSizeList);
-    // Resolves each flex item's flexed main size (spec 9.7) for every line, and returns the used main size of each item.
+    FlexLines computeFlexLines(const FlexLayoutItems& flexItems, std::span<const FlexBaseAndHypotheticalMainSize> flexBaseAndHypotheticalMainSizeList);
     SizeList computeMainSizeForFlexItems(FlexLayoutItems& flexItems, const FlexLines&, std::span<const FlexBaseAndHypotheticalMainSize> flexBaseAndHypotheticalMainSizeList);
     void resolveFlexibleLengthsForLineItems(std::span<FlexLayoutItem> lineItems, std::span<const FlexBaseAndHypotheticalMainSize> lineFlexBaseAndHypotheticalMainSizeList, std::span<LayoutUnit> flexItemsMainSizeList, LayoutUnit flexContainerInnerMainSize);
     void distributeMainAxisFreeSpaceForMultilineColumnIfNeeded(const FlexLines&, FlexLayoutItems&, std::span<const FlexBaseAndHypotheticalMainSize> flexBaseAndHypotheticalMainSizeList, SizeList& flexItemsMainSizeList, PositionList& flexItemsPositionList, const LinesCrossPositionList& flexLinesCrossPositionList, LayoutUnit containerMainBlockContentExtent);
-    // CSS Flexbox 9.7/9.6: the space available to distribute among a line's items (respectively among the lines
-    // within the container) is the container's inner main (cross) size minus the gaps between them.
-    LayoutUnit mainAxisAvailableSpaceForItemAlignment(LayoutUnit mainAxisAvailableSpace, size_t numberOfFlexItems) const;
-    LayoutUnit crossAxisAvailableSpaceForLineSizingAndAlignment(LayoutUnit crossAxisAvailableSpace, size_t numberOfFlexLines) const;
-    // Trims the cross-axis margins of the items on the first and last flex line (must run before laying the items out).
-    void trimCrossAxisMarginsForFlexItems(FlexLayoutItems& flexItems, const FlexLines&);
-    // Lays out each flex item at its resolved main size.
-    void layoutFlexItems(std::span<FlexLayoutItem>, std::span<const LayoutUnit> flexItemsMainSizeList);
+    LayoutUnit availableSpaceExcludingGaps(LayoutUnit availableSpace, size_t numberOfItemsOrLines, FlexFormattingUtils::GapType) const;
+    LayoutUnit remainingFreeSpaceForLine(std::span<const FlexLayoutItem> lineItems, std::span<const LayoutUnit> lineFlexItemsMainSizeList, LayoutUnit containerMainInnerSize) const;
+    void layoutFlexItems(FlexLayoutItems&, std::span<const LayoutUnit> flexItemsMainSizeList);
+    void layoutFlexItemsWithMainSizes(std::span<FlexLayoutItem>, std::span<const LayoutUnit> flexItemsMainSizeList);
     SizeList hypotheticalCrossSizeForFlexItems(const FlexLayoutItems&);
     LinesCrossSizeList crossSizeForFlexLines(const FlexLines&, const FlexLayoutItems&, const SizeList& flexItemsHypotheticalCrossSizeList);
-    // What 9.5 (#12) main-axis alignment produces: each item's in-container position, and (column flow only) the
-    // largest line's main-axis content extent, which the 9.6 finalize turns into the container's logical height.
-    struct MainAxisAlignment {
-        PositionList positions;
-        LayoutUnit columnMainContentExtent;
-    };
-    MainAxisAlignment handleMainAxisAlignment(const FlexLines&, FlexLayoutItems&, const SizeList& flexItemsMainSizeList, const LinesCrossPositionList& flexLinesCrossPositionList);
+    LinesCrossPositionList computeFlexLineCrossPositions(const FlexLines&, const LinesCrossSizeList&, LayoutUnit& flexContentBlockExtent);
+    PositionList handleMainAxisAlignment(const FlexLines&, FlexLayoutItems&, const SizeList& flexItemsMainSizeList, const LinesCrossPositionList& flexLinesCrossPositionList, LayoutUnit& columnMainContentExtent);
     SizeList computeCrossSizeForFlexItems(const FlexLines&, FlexLayoutItems&, const LinesCrossSizeList& flexLinesCrossSizeList, LayoutUnit crossContentExtent);
     void handleCrossAxisAlignmentForFlexLines(const FlexLines&, PositionList& flexItemsPositionList, LinesCrossPositionList& flexLinesCrossPositionList, LinesCrossSizeList& flexLinesCrossSizeList, LayoutUnit crossContentExtent);
     void handleCrossAxisAlignmentForFlexItems(const FlexLines&, FlexLayoutItems&, const SizeList& flexItemsCrossSizeList, const LinesCrossSizeList& flexLinesCrossSizeList, PositionList& flexItemsPositionList);
     void performBaselineAlignment(WTF::Range<size_t> lineRange, FlexLayoutItems&, Vector<LayoutUnit>& flexItemsCrossOffsetList, const SizeList& flexItemsCrossSizeList, LayoutUnit lineCrossAxisExtent);
-    void computeFlexItemRects(const FlexLines&, FlexLayoutItems&, const PositionList& flexItemsPositionList, const LinesCrossPositionList& flexLinesCrossPositionList, const LinesCrossSizeList& flexLinesCrossSizeList, const SizeList& flexItemsCrossSizeList, LayoutUnit crossAxisStartEdge, LayoutUnit crossContentExtent, LayoutUnit crossExtent);
+    void computeFlexItemRects(const FlexLines&, FlexLayoutItems&, const PositionList& flexItemsPositionList, const LinesCrossPositionList& flexLinesCrossPositionList, const LinesCrossSizeList& flexLinesCrossSizeList, const SizeList& flexItemsCrossSizeList, LayoutUnit crossContentExtent, LayoutUnit crossExtent, LayoutUnit mainBorderBoxExtent);
 
-    // Places a flex line's items along the main axis and writes their positions; returns the line's main-axis content
-    // extent for column flow (0 for row flow, which builds its block extent elsewhere).
     LayoutUnit placeFlexItems(LayoutUnit crossAxisOffset, std::span<FlexLayoutItem>, std::span<LayoutPoint> positions, LayoutUnit availableFreeSpace);
-    void reverseColumnLinesFromContainerMainEndIfNeeded(const FlexLines&, FlexLayoutItems&, const SizeList& flexItemsMainSizeList, PositionList& flexItemsPositionList, const LinesCrossPositionList& flexLinesCrossPositionList, LayoutUnit containerMainBlockContentExtent, LayoutUnit containerMainBorderBoxExtent);
-    void layoutColumnReverse(std::span<FlexLayoutItem>, std::span<LayoutPoint> positions, LayoutUnit crossAxisOffset, LayoutUnit availableFreeSpace, LayoutUnit columnMainBorderBoxExtent);
-    void setFlexItemCountsForFirstAndLastLine(const FlexLines&);
+    NODELETE LayoutUnit mainAxisFlippedOffsetForRow(const FlexLayoutItem&, LayoutUnit flowRelativeOffset) const;
+    NODELETE void setFlexItemCountsForFirstAndLastLine(const FlexLines&);
 
-    FlexBaseAndHypotheticalMainSize flexBaseAndHypotheticalMainSize(const FlexLayoutItem&);
+    FlexBaseAndHypotheticalMainSizeList computeFlexBaseAndHypotheticalMainSizes(FlexLayoutItems&);
     LayoutUnit flexBaseSizeForFlexItem(const FlexLayoutItem&);
-    bool flexBaseSizeNeedsBlockAxisContentSize(const FlexLayoutItem&);
+    LayoutUnit computeFlexBaseSize(const FlexLayoutItem&, const Style::FlexBasis&);
     std::optional<LayoutUnit> ensureBlockAxisContentSizeForFlexItemIfNeeded(const FlexLayoutItem&);
-    std::pair<LayoutUnit, LayoutUnit> computeFlexItemMinMaxMainSizes(const FlexLayoutItem&);
+    MinMaxMainSizes minMaxMainSizesForFlexItem(const FlexLayoutItem&, LayoutUnit flexBase);
+    bool contentBasedMinMainSizeIsBoundedByFlexBase(const FlexLayoutItem&, LayoutUnit flexBase, std::optional<LayoutUnit> maxExtent);
     std::optional<LayoutUnit> computeUsedMaxMainSize(const FlexLayoutItem&);
     LayoutUnit computeUsedNonAutoMinMainSize(const FlexLayoutItem&, const Style::MinimumSize&);
     LayoutUnit computeContentBasedMinMainSize(const FlexLayoutItem&, std::optional<LayoutUnit> maxExtent);
-    template<typename SizeType> std::optional<LayoutUnit> computeMainAxisExtentForFlexItem(const FlexLayoutItem&, const SizeType&);
     template<typename SizeType> LayoutUnit computeMainSizeFromAspectRatioUsing(const FlexLayoutItem&, const SizeType& crossSizeLength) const;
     LayoutUnit adjustFlexItemSizeForAspectRatioCrossAxisMinAndMax(const FlexLayoutItem&, LayoutUnit flexItemSize);
-
-    LayoutUnit crossAxisIntrinsicExtentForFlexItem(const FlexLayoutItem&);
-    LayoutUnit flexItemIntrinsicLogicalHeight(const FlexLayoutItem&) const;
-    LayoutUnit flexItemIntrinsicLogicalWidth(const FlexLayoutItem&);
     template<typename SizeType> bool flexItemCrossSizeIsDefinite(const FlexLayoutItem&, const SizeType&);
 
     bool flexItemHasComputableAspectRatioAndCrossSizeIsConsideredDefinite(const FlexLayoutItem&);
 
-    void trimMainAxisMarginStart(FlexLayoutItem&);
-    void trimMainAxisMarginEnd(FlexLayoutItem&);
-    void trimCrossAxisMarginStart(const FlexLayoutItem&);
-    void trimCrossAxisMarginEnd(const FlexLayoutItem&);
-    bool canFitItemWithTrimmedMarginEnd(const FlexLayoutItem&, LayoutUnit hypotheticalMainContentSize, LayoutUnit sumHypotheticalMainSize, LayoutUnit mainAxisAvailableSpace) const;
-    void removeMarginEndFromFlexSizes(FlexLayoutItem&, LayoutUnit& sumFlexBaseSize, LayoutUnit& sumHypotheticalMainSize) const;
+    NODELETE unsigned numberOfAutoMarginsInMainAxis(std::span<const FlexLayoutItem>, LayoutUnit availableFreeSpace);
 
-    LayoutUnit NODELETE autoMarginOffsetInMainAxis(std::span<const FlexLayoutItem>, LayoutUnit& availableFreeSpace);
-    void NODELETE updateAutoMarginsInMainAxis(RenderBox& flexItem, LayoutUnit autoMarginOffset);
-
-    bool NODELETE updateAutoMarginsInCrossAxis(FlexLayoutItem&, LayoutUnit& crossOffset, LayoutUnit availableAlignmentSpace);
     LayoutUnit applyStretchAlignmentToFlexItem(const FlexLayoutItem&, LayoutUnit lineCrossAxisExtent, LayoutUnit crossContentExtent);
     LayoutUnit applyStretchMinMaxCrossSize(const FlexLayoutItem&, LayoutUnit lineCrossAxisExtent, LogicalBoxAxis, LayoutUnit crossContentExtent);
 
-    void NODELETE setFlowAwareLocationForFlexItem(RenderBox& flexItem, const LayoutPoint&);
-    void setFlexItemGeometry(FlexLayoutItem&, const LayoutPoint& location);
+    NODELETE const FlexFormattingUtils& flexFormattingUtils() const LIFETIME_BOUND;
+    NODELETE FlexLayoutState& layoutState() const;
+    const LayoutIntegration::FlexIntegrationUtils& integrationUtils() const LIFETIME_BOUND { return m_integrationUtils; }
+    LayoutIntegration::FlexIntegrationUtils& integrationUtils() LIFETIME_BOUND { return m_integrationUtils; }
 
-    const FlexFormattingUtils& flexFormattingUtils() const;
-
-    RenderFlexibleBox& m_flexBox;
+    const CheckedRef<const RenderFlexibleBox> m_flexBox;
+    FlexLayoutState& m_layoutState;
+    LayoutIntegration::FlexIntegrationUtils& m_integrationUtils;
     FlexFormattingUtils m_flexFormattingUtils;
     const FlexLayoutConstraints m_constraints;
     Result m_result;

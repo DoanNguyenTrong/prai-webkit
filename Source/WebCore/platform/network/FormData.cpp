@@ -30,6 +30,7 @@
 #include "FormDataBuilder.h"
 #include "MIMETypeRegistry.h"
 #include "Page.h"
+#include "PendingStreamState.h"
 #include "SharedBuffer.h"
 #include <pal/text/TextEncoding.h>
 #include "ThreadableBlobRegistry.h"
@@ -62,9 +63,9 @@ Ref<FormData> FormData::create(std::span<const uint8_t> data)
     return result;
 }
 
-Ref<FormData> FormData::create(const CString& string)
+Ref<FormData> FormData::create(std::span<const char8_t> data)
 {
-    return create(byteCast<uint8_t>(string.span()));
+    return create(byteCast<uint8_t>(data));
 }
 
 Ref<FormData> FormData::create(Vector<uint8_t>&& vector)
@@ -72,11 +73,6 @@ Ref<FormData> FormData::create(Vector<uint8_t>&& vector)
     auto data = create();
     data->m_elements.append(WTF::move(vector));
     return data;
-}
-
-Ref<FormData> FormData::create(const Vector<uint8_t>& vector)
-{
-    return create(vector.span());
 }
 
 Ref<FormData> FormData::create(const DOMFormData& formData, EncodingType encodingType)
@@ -94,6 +90,21 @@ Ref<FormData> FormData::create(Vector<WebCore::FormDataElement>&& elements, uint
     result->m_elements = WTF::move(elements);
     result->setIdentifier(identifier);
     return result;
+}
+
+Ref<FormData> FormData::create(PendingStreamIdentifier identifier, RefPtr<WebCore::PendingStreamState>&& state)
+{
+    auto result = create();
+    result->m_elements.append(FormDataElement { FormDataElement::PendingStreamData { identifier } });
+    result->m_pendingStreamState = WTF::move(state);
+    return result;
+}
+
+void FormData::setPendingStreamState(Ref<PendingStreamState>&& state)
+{
+    ASSERT(isPendingStream());
+    ASSERT(!m_pendingStreamState);
+    m_pendingStreamState = WTF::move(state);
 }
 
 Ref<FormData> FormData::createMultiPart(const DOMFormData& formData)
@@ -114,7 +125,9 @@ Ref<FormData> FormData::isolatedCopy() const
     // Is all of that correct and intentional?
     auto formData = create();
     formData->m_alwaysStream = m_alwaysStream;
-    formData->m_elements = crossThreadCopy(m_elements);
+    formData->m_elements = m_elements;
+    // We copy m_pendingStreamState as it is thread-safe, but only one consumer of data per PendingStreamState is possible.
+    formData->m_pendingStreamState = m_pendingStreamState;
     return formData;
 }
 
@@ -141,9 +154,11 @@ uint64_t FormDataElement::lengthInBytes(NOESCAPE const Function<uint64_t(const U
         }, [] (const FormDataElement::EncodedFileData& fileData) {
             if (fileData.fileLength != BlobDataItem::toEndOfFile)
                 return static_cast<uint64_t>(fileData.fileLength);
-            return FileSystem::fileSize(fileData.filename).value_or(0);
+            return FileSystem::fileSize(fileData.filename.impl()).value_or(0);
         }, [&blobSize] (const FormDataElement::EncodedBlobData& blobData) {
             return blobSize(blobData.url);
+        }, [] (const FormDataElement::PendingStreamData&) -> uint64_t {
+            return 0;
         }
     );
 }
@@ -153,19 +168,6 @@ uint64_t FormDataElement::lengthInBytes() const
     return lengthInBytes([](auto& url) {
         return ThreadableBlobRegistry::blobSize(url);
     });
-}
-
-FormDataElement FormDataElement::isolatedCopy() const
-{
-    return WTF::switchOn(data,
-        [] (const Vector<uint8_t>& bytes) {
-            return FormDataElement(Vector<uint8_t> { bytes });
-        }, [] (const FormDataElement::EncodedFileData& fileData) {
-            return FormDataElement(fileData.isolatedCopy());
-        }, [] (const FormDataElement::EncodedBlobData& blobData) {
-            return FormDataElement(blobData.url.isolatedCopy());
-        }
-    );
 }
 
 void FormData::appendData(std::span<const uint8_t> data)
@@ -216,15 +218,15 @@ void FormData::appendMultiPartFileValue(const File& file, Vector<uint8_t>& heade
         contentType = "application/octet-stream"_s;
     ASSERT(Blob::isNormalizedContentType(contentType));
 
-    FormDataBuilder::addContentTypeToMultiPartHeader(header, contentType.ascii());
+    FormDataBuilder::addContentTypeToMultiPartHeader(header, makeASCIICString(contentType));
 
     FormDataBuilder::finishMultiPartHeader(header);
     appendData(header.span());
 
-    if (!file.path().isEmpty())
-        appendFile(file.path());
-    else if (file.size())
+    if (file.size())
         appendBlob(file.url());
+    else if (!file.path().isEmpty())
+        appendFile(file.path());
 }
 
 void FormData::appendMultiPartStringValue(const String& string, Vector<uint8_t>& header, PAL::TextEncoding& encoding)
@@ -340,6 +342,13 @@ bool FormData::containsBlobElement() const
     return false;
 }
 
+bool FormData::isPendingStream() const
+{
+    return m_elements.containsIf([](auto& element) {
+        return std::holds_alternative<FormDataElement::PendingStreamData>(element.data);
+    });
+}
+
 Ref<FormData> FormData::resolveBlobReferences(BlobRegistryImpl* blobRegistryImpl)
 {
     // First check if any blobs needs to be resolved, or we can take the fast path.
@@ -359,6 +368,8 @@ Ref<FormData> FormData::resolveBlobReferences(BlobRegistryImpl* blobRegistryImpl
                 newFormData->appendFileRange(fileData.filename, fileData.fileStart, fileData.fileLength, fileData.expectedFileModificationTime);
             }, [&] (const FormDataElement::EncodedBlobData& blobData) {
                 appendBlobResolved(blobRegistryImpl ? blobRegistryImpl : blobRegistry()->blobRegistryImpl(), newFormData.get(), blobData.url);
+            }, [&] (const FormDataElement::PendingStreamData& pendingStream) {
+                newFormData->m_elements.append(FormDataElement { FormDataElement::PendingStreamData { pendingStream } });
             }
         );
     }
@@ -372,14 +383,14 @@ FormDataForUpload FormData::prepareForUpload()
         auto* fileData = std::get_if<FormDataElement::EncodedFileData>(&element.data);
         if (!fileData)
             continue;
-        if (FileSystem::fileTypeFollowingSymlinks(fileData->filename) != FileSystem::FileType::Directory)
+        if (FileSystem::fileTypeFollowingSymlinks(fileData->filename.impl()) != FileSystem::FileType::Directory)
             continue;
         if (fileData->fileStart || fileData->fileLength != BlobDataItem::toEndOfFile)
             continue;
         if (!fileData->fileModificationTimeMatchesExpectation())
             continue;
 
-        auto generatedFilename = FileSystem::createTemporaryZipArchive(fileData->filename);
+        String generatedFilename = FileSystem::createTemporaryZipArchive(fileData->filename.impl());
         if (!generatedFilename)
             continue;
         fileData->filename = generatedFilename;
@@ -399,7 +410,7 @@ FormDataForUpload::~FormDataForUpload()
 {
     ASSERT(isMainThread());
     for (auto& file : m_temporaryZipFiles)
-        FileSystem::deleteFile(file);
+        FileSystem::deleteFile(file.impl());
 }
 
 uint64_t FormData::lengthInBytes() const
@@ -437,7 +448,7 @@ bool FormDataElement::EncodedFileData::fileModificationTimeMatchesExpectation() 
     if (!expectedFileModificationTime)
         return true;
 
-    auto fileModificationTime = FileSystem::fileModificationTime(filename);
+    auto fileModificationTime = FileSystem::fileModificationTime(filename.impl());
     if (!fileModificationTime)
         return false;
 

@@ -54,7 +54,7 @@ public:
         executable->finishCreation(vm);
         return executable;
     }
-    static FunctionExecutable* fromGlobalCode(const Identifier& name, JSGlobalObject*, String&& program, const SourceOrigin&, SourceTaintedOrigin, const String& sourceURL, const TextPosition&, LexicallyScopedFeatures, JSObject*& exception, int overrideLineNumber, std::optional<int> functionConstructorParametersEndPosition, FunctionConstructionMode);
+    static FunctionExecutable* fromGlobalCode(const Identifier& name, JSGlobalObject*, String&& program, const SourceOrigin&, SourceTaintedness, const String& sourceURL, const TextPosition&, LexicallyScopedFeatures, JSObject*& exception, int overrideLineNumber, std::optional<int> functionConstructorParametersEndPosition, FunctionConstructionMode);
 
     static void destroy(JSCell*);
         
@@ -122,7 +122,7 @@ public:
     {
         RareData& rareData = ensureRareData();
         if (!rareData.m_returnStatementTypeSet)
-            rareData.m_returnStatementTypeSet = TypeSet::create();
+            lazyInitialize(rareData.m_returnStatementTypeSet, TypeSet::create());
         return rareData.m_returnStatementTypeSet;
     }
         
@@ -154,6 +154,7 @@ public:
     bool isClassConstructorFunction() const { return m_unlinkedExecutable->isClassConstructorFunction(); }
     const Identifier& name() { return m_unlinkedExecutable->name(); }
     const Identifier& ecmaName() { return m_unlinkedExecutable->ecmaName(); }
+    const Identifier& ecmaOrInferredName() const { return m_unlinkedExecutable->ecmaOrInferredName(); }
     unsigned parameterCount() const { return m_unlinkedExecutable->parameterCount(); } // Excluding 'this'!
     SourceParseMode parseMode() const { return m_unlinkedExecutable->parseMode(); }
     JSParserScriptMode scriptMode() const { return m_unlinkedExecutable->scriptMode(); }
@@ -181,18 +182,31 @@ public:
         return std::nullopt;
     }
 
+    LineStartTable::PositionInfo sourceStartInfo() const
+    {
+        SUPPRESS_UNCOUNTED_ARG // m_source holds the owning ref for the whole call
+        return m_source.provider()->positionInfoForOffset(m_source.startOffset());
+    }
+
+    // endOffset() is one past the closing brace, but a reported end column names the brace itself.
+    LineStartTable::PositionInfo sourceEndInfo() const
+    {
+        SUPPRESS_UNCOUNTED_ARG // m_source holds the owning ref for the whole call
+        return m_source.provider()->positionInfoForOffset(m_source.endOffset() - 1);
+    }
+
+    // Deliberately not cached in RareData: the only callers are the debugger and a debug assertion,
+    // whereas deriving whenever rare data appears would build the line-start table on the
+    // web-reachable Function.prototype.toString path.
     int lineCount() const
     {
-        if (m_rareData) [[unlikely]]
-            return m_rareData->m_lineCount;
-        return m_unlinkedExecutable->lineCount();
+        return static_cast<int>(sourceEndInfo().line0Based) - static_cast<int>(sourceStartInfo().line0Based);
     }
 
     int endColumn() const
     {
-        if (m_rareData) [[unlikely]]
-            return m_rareData->m_endColumn;
-        return m_unlinkedExecutable->linkedEndColumn(m_source.startColumn().oneBasedInt());
+        SUPPRESS_UNCOUNTED_ARG // m_source holds the owning ref for the whole call
+        return m_source.provider()->documentLineColumnForOffset(m_source.endOffset() - 1).column;
     }
 
     int firstLine() const
@@ -230,7 +244,7 @@ public:
 
     DECLARE_EXPORT_INFO;
 
-    InferredValue<JSFunction>& singleton()
+    InferredValue<JSFunction>& singleton() LIFETIME_BOUND
     {
         return m_singleton;
     }
@@ -262,7 +276,8 @@ public:
 
     TemplateObjectMap& ensureTemplateObjectMap(VM&);
 
-    void finalizeUnconditionally(VM&, CollectionScope);
+    void reconcileWeakReferencesAtGCEnd(VM&, CollectionScope);
+    bool hasDeadWeakReferenceAtGCEnd(VM&);
 
     JSString* toString(JSGlobalObject*);
     JSString* asStringConcurrently() const
@@ -293,9 +308,7 @@ public:
 
         static constexpr ptrdiff_t offsetOfAsString() { return OBJECT_OFFSETOF(RareData, m_asString); }
 
-        RefPtr<TypeSet> m_returnStatementTypeSet;
-        unsigned m_lineCount;
-        unsigned m_endColumn;
+        const RefPtr<TypeSet> m_returnStatementTypeSet;
         Markable<int> m_overrideLineNumber;
         unsigned m_parametersStartOffset { 0 };
         WriteBarrierStructureID m_cachedPolyProtoStructureID;

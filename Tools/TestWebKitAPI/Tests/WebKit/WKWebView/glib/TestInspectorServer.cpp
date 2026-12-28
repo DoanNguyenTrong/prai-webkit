@@ -221,7 +221,7 @@ public:
 
     void setupInspectorClientAndWaitForTarget()
     {
-        m_clientConnection->sendMessage("SetupInspectorClient", g_variant_new("(@ay)", g_variant_new_bytestring("")));
+        m_clientConnection->sendMessage("SetupInspectorClient"_s, g_variant_new("(@ay)", g_variant_new_bytestring("")));
         while (!m_targetID)
             g_main_loop_run(m_mainLoop);
     }
@@ -245,7 +245,7 @@ public:
     void connectObserverAndWaitForAutomationSession()
     {
         m_observerConnection = connectToServer(s_observerMessageHandlers);
-        m_observerConnection->sendMessage("StartAutomationSession", g_variant_new("(s@a{sv})", "observer", g_variant_new_array(G_VARIANT_TYPE("{sv}"), nullptr, 0)));
+        m_observerConnection->sendMessage("StartAutomationSession"_s, g_variant_new("(s@a{sv})", "observer", g_variant_new_array(G_VARIANT_TYPE("{sv}"), nullptr, 0)));
         while (!m_automationSessionStarted)
             g_main_loop_run(m_mainLoop);
     }
@@ -284,13 +284,13 @@ public:
 bool InspectorServerTest::shouldStartHTTPServer = false;
 
 const SocketConnection::MessageHandlers InspectorServerTest::s_clientMessageHandlers = {
-    { "DidClose", std::pair<CString, SocketConnection::MessageCallback> { { },
+    { "DidClose"_s, std::pair<ASCIICString, SocketConnection::MessageCallback> { { },
         [](SocketConnection&, GVariant*, gpointer) {
             g_printerr("Inspector server closed the connection\n");
             g_assert_not_reached();
         } }
     },
-    { "SetTargetList", std::pair<CString, SocketConnection::MessageCallback> { "(ta(tsssb))",
+    { "SetTargetList"_s, std::pair<ASCIICString, SocketConnection::MessageCallback> { "(ta(tsssb))"_s,
         [](SocketConnection&, GVariant* parameters, gpointer userData) {
             auto* test = static_cast<InspectorServerTest*>(userData);
             guint64 connectionID;
@@ -321,7 +321,7 @@ const SocketConnection::MessageHandlers InspectorServerTest::s_clientMessageHand
             g_main_loop_quit(test->m_mainLoop);
         } }
     },
-    { "SendMessageToFrontend", std::pair<CString, SocketConnection::MessageCallback> { "(tts)",
+    { "SendMessageToFrontend"_s, std::pair<ASCIICString, SocketConnection::MessageCallback> { "(tts)"_s,
         [](SocketConnection&, GVariant* parameters, gpointer userData) {
             auto* test = static_cast<InspectorServerTest*>(userData);
             const char* message;
@@ -406,20 +406,20 @@ static void testInspectorHTTPServerPageList(InspectorHTTPServerTest* test, gcons
 }
 
 const SocketConnection::MessageHandlers InspectorServerTest::s_observerMessageHandlers = {
-    { "DidClose", std::pair<CString, SocketConnection::MessageCallback> { { },
+    { "DidClose"_s, std::pair<ASCIICString, SocketConnection::MessageCallback> { { },
         [](SocketConnection&, GVariant*, gpointer) {
             g_printerr("Inspector server closed the connection\n");
             g_assert_not_reached();
         } }
     },
-    { "DidStartAutomationSession", std::pair<CString, SocketConnection::MessageCallback> { "(ss)",
+    { "DidStartAutomationSession"_s, std::pair<ASCIICString, SocketConnection::MessageCallback> { "(ss)"_s,
         [](SocketConnection&, GVariant*, gpointer userData) {
             auto* test = static_cast<InspectorServerTest*>(userData);
             test->m_automationSessionStarted = true;
             g_main_loop_quit(test->m_mainLoop);
         } }
     },
-    { "SetTargetList", std::pair<CString, SocketConnection::MessageCallback> { "(ta(tsssb))",
+    { "SetTargetList"_s, std::pair<ASCIICString, SocketConnection::MessageCallback> { "(ta(tsssb))"_s,
         [](SocketConnection&, GVariant* parameters, gpointer userData) {
             auto* test = static_cast<InspectorServerTest*>(userData);
             guint64 connectionID;
@@ -445,17 +445,17 @@ static void testInspectorServerInvalidMessages(InspectorServerTest* test, gconst
     static const uint64_t invalidConnectionID = 0xdeadbeef;
 
     test->connectAsInspectorClient();
-    test->m_clientConnection->sendMessage("Setup", g_variant_new("(tt)", invalidConnectionID, static_cast<uint64_t>(1)));
-    test->m_clientConnection->sendMessage("SendMessageToBackend", g_variant_new("(tts)", invalidConnectionID, static_cast<uint64_t>(1), "{}"));
-    test->m_clientConnection->sendMessage("FrontendDidClose", g_variant_new("(tt)", invalidConnectionID, static_cast<uint64_t>(1)));
+    test->m_clientConnection->sendMessage("Setup"_s, g_variant_new("(tt)", invalidConnectionID, static_cast<uint64_t>(1)));
+    test->m_clientConnection->sendMessage("SendMessageToBackend"_s, g_variant_new("(tts)", invalidConnectionID, static_cast<uint64_t>(1), "{}"));
+    test->m_clientConnection->sendMessage("FrontendDidClose"_s, g_variant_new("(tt)", invalidConnectionID, static_cast<uint64_t>(1)));
 
     test->setupInspectorClientAndWaitForTarget();
-    test->m_clientConnection->sendMessage("Setup", g_variant_new("(tt)", invalidConnectionID, test->m_targetID));
-    test->m_clientConnection->sendMessage("SendMessageToBackend", g_variant_new("(tts)", invalidConnectionID, test->m_targetID, "{}"));
-    test->m_clientConnection->sendMessage("FrontendDidClose", g_variant_new("(tt)", invalidConnectionID, test->m_targetID));
+    test->m_clientConnection->sendMessage("Setup"_s, g_variant_new("(tt)", invalidConnectionID, test->m_targetID));
+    test->m_clientConnection->sendMessage("SendMessageToBackend"_s, g_variant_new("(tts)", invalidConnectionID, test->m_targetID, "{}"));
+    test->m_clientConnection->sendMessage("FrontendDidClose"_s, g_variant_new("(tt)", invalidConnectionID, test->m_targetID));
 
-    test->m_clientConnection->sendMessage("Setup", g_variant_new("(tt)", test->m_connectionID, test->m_targetID));
-    test->m_clientConnection->sendMessage("SendMessageToBackend", g_variant_new("(tts)", test->m_connectionID, test->m_targetID, "{\"id\":4242,\"method\":\"Test.invalidMethod\"}"));
+    test->m_clientConnection->sendMessage("Setup"_s, g_variant_new("(tt)", test->m_connectionID, test->m_targetID));
+    test->m_clientConnection->sendMessage("SendMessageToBackend"_s, g_variant_new("(tts)", test->m_connectionID, test->m_targetID, "{\"id\":4242,\"method\":\"Test.invalidMethod\"}"));
     test->waitForFrontendMessage("\"id\":4242");
 }
 
@@ -469,14 +469,14 @@ static void testInspectorServerConnectionWithMultipleRoles(InspectorServerTest* 
     GVariantBuilder builder;
     g_variant_builder_init(&builder, G_VARIANT_TYPE("a(tsssb)"));
     g_variant_builder_add(&builder, "(tsssb)", fakeTargetID, "WebPage", "Fake", "about:blank", FALSE);
-    test->m_clientConnection->sendMessage("SetTargetList", g_variant_new("(@a(tsssb)b)", g_variant_builder_end(&builder), FALSE));
+    test->m_clientConnection->sendMessage("SetTargetList"_s, g_variant_new("(@a(tsssb)b)", g_variant_builder_end(&builder), FALSE));
     test->waitForTargetList(fakeTargetID);
     uint64_t ownConnectionID = test->m_expectedTargetConnectionID;
     g_assert_cmpuint(ownConnectionID, !=, test->m_connectionID);
 
-    test->m_clientConnection->sendMessage("Setup", g_variant_new("(tt)", ownConnectionID, fakeTargetID));
-    test->m_clientConnection->sendMessage("Setup", g_variant_new("(tt)", test->m_connectionID, test->m_targetID));
-    test->m_clientConnection->sendMessage("SendMessageToBackend", g_variant_new("(tts)", test->m_connectionID, test->m_targetID, "{\"id\":4343,\"method\":\"Test.invalidMethod\"}"));
+    test->m_clientConnection->sendMessage("Setup"_s, g_variant_new("(tt)", ownConnectionID, fakeTargetID));
+    test->m_clientConnection->sendMessage("Setup"_s, g_variant_new("(tt)", test->m_connectionID, test->m_targetID));
+    test->m_clientConnection->sendMessage("SendMessageToBackend"_s, g_variant_new("(tts)", test->m_connectionID, test->m_targetID, "{\"id\":4343,\"method\":\"Test.invalidMethod\"}"));
     test->waitForFrontendMessage("\"id\":4343");
 
     test->connectObserverAndWaitForAutomationSession();
@@ -489,27 +489,27 @@ static void testInspectorServerConnectionWithMultipleRoles(InspectorServerTest* 
     test->setupInspectorClientAndWaitForTarget();
     g_assert_cmpuint(test->m_connectionID, !=, ownConnectionID);
 
-    test->m_clientConnection->sendMessage("Setup", g_variant_new("(tt)", ownConnectionID, fakeTargetID));
-    test->m_clientConnection->sendMessage("SendMessageToBackend", g_variant_new("(tts)", ownConnectionID, fakeTargetID, "{}"));
-    test->m_clientConnection->sendMessage("FrontendDidClose", g_variant_new("(tt)", ownConnectionID, fakeTargetID));
+    test->m_clientConnection->sendMessage("Setup"_s, g_variant_new("(tt)", ownConnectionID, fakeTargetID));
+    test->m_clientConnection->sendMessage("SendMessageToBackend"_s, g_variant_new("(tts)", ownConnectionID, fakeTargetID, "{}"));
+    test->m_clientConnection->sendMessage("FrontendDidClose"_s, g_variant_new("(tt)", ownConnectionID, fakeTargetID));
 
-    test->m_clientConnection->sendMessage("Setup", g_variant_new("(tt)", test->m_connectionID, test->m_targetID));
-    test->m_clientConnection->sendMessage("SendMessageToBackend", g_variant_new("(tts)", test->m_connectionID, test->m_targetID, "{\"id\":4444,\"method\":\"Test.invalidMethod\"}"));
+    test->m_clientConnection->sendMessage("Setup"_s, g_variant_new("(tt)", test->m_connectionID, test->m_targetID));
+    test->m_clientConnection->sendMessage("SendMessageToBackend"_s, g_variant_new("(tts)", test->m_connectionID, test->m_targetID, "{\"id\":4444,\"method\":\"Test.invalidMethod\"}"));
     test->waitForFrontendMessage("\"id\":4444");
 }
 
 const SocketConnection::MessageHandlers InspectorServerTest::s_secondClientMessageHandlers = {
-    { "DidClose", std::pair<CString, SocketConnection::MessageCallback> { { },
+    { "DidClose"_s, std::pair<ASCIICString, SocketConnection::MessageCallback> { { },
         [](SocketConnection&, GVariant*, gpointer) { } }
     },
-    { "DidSetupInspectorClient", std::pair<CString, SocketConnection::MessageCallback> { "(ay)",
+    { "DidSetupInspectorClient"_s, std::pair<ASCIICString, SocketConnection::MessageCallback> { "(ay)"_s,
         [](SocketConnection&, GVariant*, gpointer userData) {
             auto* test = static_cast<InspectorServerTest*>(userData);
             test->m_secondClientWasAccepted = true;
             g_main_loop_quit(test->m_mainLoop);
         } }
     },
-    { "DidStartAutomationSession", std::pair<CString, SocketConnection::MessageCallback> { "(ss)",
+    { "DidStartAutomationSession"_s, std::pair<ASCIICString, SocketConnection::MessageCallback> { "(ss)"_s,
         [](SocketConnection&, GVariant*, gpointer userData) {
             auto* test = static_cast<InspectorServerTest*>(userData);
             test->m_secondClientWasAccepted = true;
@@ -530,15 +530,15 @@ static void testInspectorServerSecondClient(InspectorServerTest* test, gconstpoi
 {
     test->connectAsInspectorClient();
     test->setupInspectorClientAndWaitForTarget();
-    test->m_clientConnection->sendMessage("Setup", g_variant_new("(tt)", test->m_connectionID, test->m_targetID));
-    test->m_clientConnection->sendMessage("SendMessageToBackend", g_variant_new("(tts)", test->m_connectionID, test->m_targetID, "{\"id\":4242,\"method\":\"Test.invalidMethod\"}"));
+    test->m_clientConnection->sendMessage("Setup"_s, g_variant_new("(tt)", test->m_connectionID, test->m_targetID));
+    test->m_clientConnection->sendMessage("SendMessageToBackend"_s, g_variant_new("(tts)", test->m_connectionID, test->m_targetID, "{\"id\":4242,\"method\":\"Test.invalidMethod\"}"));
     test->waitForFrontendMessage("\"id\":4242");
 
     auto secondClient = test->connectToServer(InspectorServerTest::s_secondClientMessageHandlers);
-    secondClient->sendMessage("SetupInspectorClient", g_variant_new("(@ay)", g_variant_new_bytestring("")));
-    secondClient->sendMessage("SendMessageToBackend", g_variant_new("(tts)", test->m_connectionID, test->m_targetID, "{\"id\":4141,\"method\":\"Test.invalidMethod\"}"));
-    secondClient->sendMessage("FrontendDidClose", g_variant_new("(tt)", test->m_connectionID, test->m_targetID));
-    secondClient->sendMessage("SetTargetList", fakeTargetList(FALSE));
+    secondClient->sendMessage("SetupInspectorClient"_s, g_variant_new("(@ay)", g_variant_new_bytestring("")));
+    secondClient->sendMessage("SendMessageToBackend"_s, g_variant_new("(tts)", test->m_connectionID, test->m_targetID, "{\"id\":4141,\"method\":\"Test.invalidMethod\"}"));
+    secondClient->sendMessage("FrontendDidClose"_s, g_variant_new("(tt)", test->m_connectionID, test->m_targetID));
+    secondClient->sendMessage("SetTargetList"_s, fakeTargetList(FALSE));
 
     while (!test->m_otherConnectionID && !test->m_secondClientWasAccepted)
         g_main_loop_run(test->m_mainLoop);
@@ -546,7 +546,7 @@ static void testInspectorServerSecondClient(InspectorServerTest* test, gconstpoi
     g_assert_false(test->m_secondClientWasAccepted);
 
     test->m_unexpectedFrontendMessage = "\"id\":4141";
-    test->m_clientConnection->sendMessage("SendMessageToBackend", g_variant_new("(tts)", test->m_connectionID, test->m_targetID, "{\"id\":4343,\"method\":\"Test.invalidMethod\"}"));
+    test->m_clientConnection->sendMessage("SendMessageToBackend"_s, g_variant_new("(tts)", test->m_connectionID, test->m_targetID, "{\"id\":4343,\"method\":\"Test.invalidMethod\"}"));
     test->waitForFrontendMessage("\"id\":4343");
     g_assert_false(test->m_receivedUnexpectedFrontendMessage);
 }
@@ -556,8 +556,8 @@ static void testInspectorServerSecondAutomationConnection(InspectorServerTest* t
     test->connectObserverAndWaitForAutomationSession();
 
     auto secondConnection = test->connectToServer(InspectorServerTest::s_secondClientMessageHandlers);
-    secondConnection->sendMessage("StartAutomationSession", g_variant_new("(s@a{sv})", "second", g_variant_new_array(G_VARIANT_TYPE("{sv}"), nullptr, 0)));
-    secondConnection->sendMessage("SetTargetList", fakeTargetList(TRUE));
+    secondConnection->sendMessage("StartAutomationSession"_s, g_variant_new("(s@a{sv})", "second", g_variant_new_array(G_VARIANT_TYPE("{sv}"), nullptr, 0)));
+    secondConnection->sendMessage("SetTargetList"_s, fakeTargetList(TRUE));
 
     while (!test->m_observedTargetListConnectionID && !test->m_secondClientWasAccepted)
         g_main_loop_run(test->m_mainLoop);

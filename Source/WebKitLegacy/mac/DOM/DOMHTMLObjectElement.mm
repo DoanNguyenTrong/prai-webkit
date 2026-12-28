@@ -43,7 +43,7 @@
 #import <wtf/GetPtr.h>
 #import <wtf/URL.h>
 
-#define IMPL static_cast<WebCore::HTMLObjectElement*>(reinterpret_cast<WebCore::Node*>(_internal))
+#define IMPL protect(downcast<WebCore::HTMLObjectElement>(reinterpret_cast<WebCore::Node*>(_internal)))
 
 @implementation DOMHTMLObjectElement
 
@@ -128,7 +128,7 @@
 - (NSString *)data
 {
     WebCore::JSMainThreadNullState state;
-    return IMPL->getURLAttribute(WebCore::HTMLNames::dataAttr).string().createNSString().autorelease();
+    return createNSString(IMPL->getURLAttribute(WebCore::HTMLNames::dataAttr).string()).autorelease();
 }
 
 - (void)setData:(NSString *)newData
@@ -254,7 +254,8 @@
 - (NSURL *)absoluteImageURL
 {
     WebCore::JSMainThreadNullState state;
-    if (!IMPL->renderer() || !IMPL->renderer()->isImage())
+    CheckedPtr renderer = IMPL->renderer();
+    if (!renderer || !renderer->isImage())
         return nil;
     return [self _getURLAttribute:@"data"];
 }

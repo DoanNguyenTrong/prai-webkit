@@ -67,8 +67,8 @@ void PageOverlayController::createRootLayersIfNeeded()
     ASSERT(!m_documentOverlayRootLayer);
     ASSERT(!m_viewOverlayRootLayer);
 
-    m_documentOverlayRootLayer = GraphicsLayer::create(m_page->chrome().client().graphicsLayerFactory(), *this);
-    m_viewOverlayRootLayer = GraphicsLayer::create(m_page->chrome().client().graphicsLayerFactory(), *this);
+    lazyInitialize(m_documentOverlayRootLayer, GraphicsLayer::create(m_page->chrome().client().graphicsLayerFactory(), *this));
+    lazyInitialize(m_viewOverlayRootLayer, GraphicsLayer::create(m_page->chrome().client().graphicsLayerFactory(), *this));
     protect(documentOverlayRootLayer())->setName(MAKE_STATIC_STRING_IMPL("Document overlay Container"));
     protect(viewOverlayRootLayer())->setName(MAKE_STATIC_STRING_IMPL("View overlay container"));
 }
@@ -80,8 +80,19 @@ void PageOverlayController::installedPageOverlaysChanged()
     else
         detachViewOverlayLayers();
 
-    if (RefPtr localMainFrame = m_page->localMainFrame()) {
-        if (RefPtr frameView = localMainFrame->view())
+    if (RefPtr localFrame = m_page->localMainOrRootFrame()) {
+        if (RefPtr frameView = localFrame->view())
+            frameView->setNeedsCompositingConfigurationUpdate();
+    }
+
+    // Frame-associated overlays are hosted in their own local root's compositing tree, which
+    // localMainOrRootFrame() above doesn't cover; schedule an update for each so its
+    // RenderLayerCompositor re-runs appendDocumentOverlayLayers and picks up its overlay container.
+    for (auto& overlay : borrow(m_pageOverlays)) {
+        RefPtr associatedFrame = overlay->associatedFrame();
+        if (!associatedFrame)
+            continue;
+        if (RefPtr frameView = associatedFrame->view())
             frameView->setNeedsCompositingConfigurationUpdate();
     }
 
@@ -106,6 +117,12 @@ bool PageOverlayController::hasViewOverlays() const
     return false;
 }
 
+void PageOverlayController::mainFrameDidBecomeLocal()
+{
+    // View overlays installed while the main frame was remote could not be attached, so attach them now.
+    attachViewOverlayLayers();
+}
+
 void PageOverlayController::attachViewOverlayLayers()
 {
     if (hasViewOverlays())
@@ -120,6 +137,30 @@ void PageOverlayController::detachViewOverlayLayers()
 GraphicsLayer* PageOverlayController::documentOverlayRootLayer() const
 {
     return m_documentOverlayRootLayer.get();
+}
+
+GraphicsLayer& PageOverlayController::documentOverlayRootLayerForFrame(LocalFrame* rootFrame)
+{
+    createRootLayersIfNeeded();
+
+    // Page-level overlays (and the nullptr/main-frame path) share m_documentOverlayRootLayer.
+    // Each associated local root gets its own container: a GraphicsLayer has a single parent, so a
+    // shared one would only appear under whichever root composited last.
+    RefPtr localMainFrame = m_page->localMainFrame();
+    if (!rootFrame || rootFrame == localMainFrame.get())
+        return *m_documentOverlayRootLayer;
+
+    auto& layer = m_frameDocumentOverlayRootLayers.ensure(*rootFrame, [&] {
+        Ref newLayer = GraphicsLayer::create(m_page->chrome().client().graphicsLayerFactory(), *this);
+        newLayer->setName(MAKE_STATIC_STRING_IMPL("Document overlay Container (frame)"));
+        return newLayer;
+    }).iterator->value;
+    return layer.get();
+}
+
+GraphicsLayer* PageOverlayController::documentOverlayRootLayerIfExistsForFrame(const LocalFrame& rootFrame) const
+{
+    return m_frameDocumentOverlayRootLayers.get(rootFrame);
 }
 
 GraphicsLayer* PageOverlayController::viewOverlayRootLayer() const
@@ -138,9 +179,13 @@ static void updateOverlayGeometry(PageOverlay& overlay, GraphicsLayer& graphicsL
     graphicsLayer.setSize(overlayFrame.size());
 }
 
-GraphicsLayer& PageOverlayController::layerWithDocumentOverlays()
+// Return the document-overlay root layer hosted in `rootFrame`'s compositing tree, containing only
+// the overlays scoped to `rootFrame`, plus the page-level ones when `rootFrame` is the local main frame.
+GraphicsLayer& PageOverlayController::layerWithDocumentOverlaysForFrame(LocalFrame* rootFrame)
 {
     createRootLayersIfNeeded();
+
+    Ref rootLayer = documentOverlayRootLayerForFrame(rootFrame);
 
     bool inWindow = m_page->isInWindow();
 
@@ -149,17 +194,34 @@ GraphicsLayer& PageOverlayController::layerWithDocumentOverlays()
         if (overlay->overlayType() != PageOverlay::OverlayType::Document)
             continue;
 
-        auto& layer = overlayAndLayer.value;
+        RefPtr hostFrame { overlay->frameForGeometry() };
+        bool belongsToThisRoot { hostFrame && hostFrame == rootFrame };
+        Ref layer = overlayAndLayer.value;
+        if (!belongsToThisRoot) {
+            if (layer->parent() == rootLayer.ptr())
+                layer->removeFromParent();
+            continue;
+        }
+
         GraphicsLayer::traverse(layer.get(), [inWindow](GraphicsLayer& layer) {
             layer.setIsInWindow(inWindow);
         });
         updateOverlayGeometry(overlay, layer.get());
-        
-        if (!layer->parent())
-            protect(documentOverlayRootLayer())->addChild(layer.copyRef());
+
+        if (layer->parent() != rootLayer.ptr())
+            rootLayer->addChild(layer.copyRef());
     }
 
-    return *m_documentOverlayRootLayer;
+    // documentOverlayRootLayerForFrame() returns a reference into a controller-owned member, so
+    // returning it directly (rather than through the Ref local, whose get() is LIFETIME_BOUND) is
+    // both lifetime-safe and free of -Wreturn-stack-address.
+    return documentOverlayRootLayerForFrame(rootFrame);
+}
+
+void PageOverlayController::willDestroyRootFrameOverlayContainer(LocalFrame& rootFrame)
+{
+    if (auto container = m_frameDocumentOverlayRootLayers.take(rootFrame))
+        container->removeFromParent();
 }
 
 GraphicsLayer& PageOverlayController::layerWithViewOverlays()
@@ -173,7 +235,7 @@ GraphicsLayer& PageOverlayController::layerWithViewOverlays()
         if (overlay->overlayType() != PageOverlay::OverlayType::View)
             continue;
 
-        auto& layer = overlayAndLayer.value;
+        Ref layer = overlayAndLayer.value;
         GraphicsLayer::traverse(layer.get(), [inWindow](GraphicsLayer& layer) {
             layer.setIsInWindow(inWindow);
         });
@@ -207,17 +269,26 @@ void PageOverlayController::installPageOverlay(PageOverlay& overlay, PageOverlay
     case PageOverlay::OverlayType::View:
         protect(viewOverlayRootLayer())->addChild(layer.get());
         break;
-    case PageOverlay::OverlayType::Document:
-        protect(documentOverlayRootLayer())->addChild(layer.get());
+    case PageOverlay::OverlayType::Document: {
+        // Parent under the root scoped to the overlay's associated frame (or the shared main-frame root).
+        RefPtr associatedFrame = overlay.associatedFrame();
+        if (associatedFrame || !overlay.isScopedToFrame())
+            Ref { documentOverlayRootLayerForFrame(associatedFrame) }->addChild(layer.get());
         break;
+    }
     }
 
     m_overlayGraphicsLayers.set(overlay, layer.copyRef());
 
     overlay.setPage(protect(m_page).ptr());
 
-    if (RefPtr localMainFrame = m_page->localMainFrame()) {
-        if (RefPtr frameView = localMainFrame->view())
+    // Put the hosting frame in compositing mode so its RenderLayerCompositor picks up the overlay
+    // root: the associated frame for an associated overlay, else the local main-or-root frame.
+    RefPtr hostFrame = overlay.associatedFrame();
+    if (!hostFrame && !overlay.isScopedToFrame())
+        hostFrame = m_page->localMainOrRootFrame();
+    if (hostFrame) {
+        if (RefPtr frameView = hostFrame->view())
             frameView->enterCompositingMode();
     }
 
@@ -245,6 +316,15 @@ void PageOverlayController::uninstallPageOverlay(PageOverlay& overlay, PageOverl
     ASSERT_UNUSED(removed, removed);
 
     installedPageOverlaysChanged();
+}
+
+RefPtr<PageOverlay> PageOverlayController::documentOverlayForRootFrame(const PageOverlayClient& client, const LocalFrame& rootFrame) const
+{
+    for (auto& overlay : m_pageOverlays) {
+        if (&overlay->client() == &client && overlay->associatedFrame() == &rootFrame)
+            return overlay.ptr();
+    }
+    return nullptr;
 }
 
 void PageOverlayController::updateForceSynchronousScrollLayerPositionUpdates()
@@ -297,7 +377,7 @@ void PageOverlayController::didChangeViewSize()
 {
     for (auto overlayAndLayer : m_overlayGraphicsLayers) {
         if (overlayAndLayer.key.overlayType() == PageOverlay::OverlayType::View)
-            updateOverlayGeometry(Ref { overlayAndLayer.key }, overlayAndLayer.value.get());
+            updateOverlayGeometry(Ref { overlayAndLayer.key }, protect(overlayAndLayer.value).get());
     }
 }
 
@@ -305,7 +385,7 @@ void PageOverlayController::didChangeDocumentSize()
 {
     for (auto overlayAndLayer : m_overlayGraphicsLayers) {
         if (overlayAndLayer.key.overlayType() == PageOverlay::OverlayType::Document)
-            updateOverlayGeometry(Ref { overlayAndLayer.key }, overlayAndLayer.value.get());
+            updateOverlayGeometry(Ref { overlayAndLayer.key }, protect(overlayAndLayer.value).get());
     }
 }
 
@@ -350,12 +430,15 @@ void PageOverlayController::updateSettingsForLayer(GraphicsLayer& layer)
     layer.setShowRepaintCounter(settings->showRepaintCounter());
 }
 
-bool PageOverlayController::handleMouseEvent(const PlatformMouseEvent& mouseEvent)
+bool PageOverlayController::handleMouseEvent(const PlatformMouseEvent& mouseEvent, LocalFrame& handlingFrame)
 {
     if (m_pageOverlays.isEmpty())
         return false;
 
+    Ref rootFrame { handlingFrame.rootFrame() };
     for (Ref overlay : borrow(m_pageOverlays).get() | std::views::reverse) {
+        if (overlay->isScopedToFrame() && overlay->associatedFrame() != rootFrame.ptr())
+            continue;
         if (overlay->mouseEvent(mouseEvent))
             return true;
     }
@@ -363,7 +446,7 @@ bool PageOverlayController::handleMouseEvent(const PlatformMouseEvent& mouseEven
     return false;
 }
 
-bool PageOverlayController::copyAccessibilityAttributeStringValueForPoint(String attribute, FloatPoint parameter, String& value)
+bool PageOverlayController::copyAccessibilityAttributeStringValueForPoint(const String& attribute, FloatPoint parameter, String& value)
 {
     if (m_pageOverlays.isEmpty())
         return false;
@@ -376,7 +459,7 @@ bool PageOverlayController::copyAccessibilityAttributeStringValueForPoint(String
     return false;
 }
 
-bool PageOverlayController::copyAccessibilityAttributeBoolValueForPoint(String attribute, FloatPoint parameter, bool& value)
+bool PageOverlayController::copyAccessibilityAttributeBoolValueForPoint(const String& attribute, FloatPoint parameter, bool& value)
 {
     if (m_pageOverlays.isEmpty())
         return false;
@@ -394,8 +477,8 @@ Vector<String> PageOverlayController::copyAccessibilityAttributesNames(bool para
     if (m_pageOverlays.isEmpty())
         return { };
 
-    for (auto it = m_pageOverlays.rbegin(), end = m_pageOverlays.rend(); it != end; ++it) {
-        auto names = Ref { *it }->copyAccessibilityAttributeNames(parameterizedNames);
+    for (Ref overlay : borrow(m_pageOverlays).get() | std::views::reverse) {
+        auto names = overlay->copyAccessibilityAttributeNames(parameterizedNames);
         if (!names.isEmpty())
             return names;
     }

@@ -33,7 +33,8 @@
 #if ENABLE(MEDIA_STREAM)
 
 #include <WebCore/DashArray.h>
-#include <WebCore/FontCascade.h>
+#include <WebCore/Font.h>
+#include <WebCore/FontDescription.h>
 #include <WebCore/ImageBuffer.h>
 #include <WebCore/MockMediaDevice.h>
 #include <WebCore/RealtimeMediaSourceFactory.h>
@@ -57,7 +58,7 @@ public:
     static void setIsInterrupted(bool);
     static void triggerCameraConfigurationChange();
 
-    ImageBuffer* imageBuffer();
+    RefPtr<ImageBuffer> imageBuffer();
 
 protected:
     MockRealtimeVideoSource(String&& deviceID, AtomString&& name, MediaDeviceHashSalts&&, std::optional<PageIdentifier>);
@@ -72,6 +73,8 @@ protected:
     IntSize captureSize() const;
 
     ImageBuffer* imageBufferInternal();
+
+    RunLoop& runLoop() const LIFETIME_BOUND { return m_runLoop.get(); }
 
 private:
     friend class MockDisplayCaptureSourceGStreamer;
@@ -115,6 +118,7 @@ private:
     bool mockDisplay() const { return std::holds_alternative<MockDisplayProperties>(m_device.properties); }
     bool mockScreen() const { return mockDisplayType(CaptureDevice::DeviceType::Screen); }
     bool mockWindow() const { return mockDisplayType(CaptureDevice::DeviceType::Window); }
+    CaptureDevice::DeviceType mockDisplayDeviceType() const { return std::get<MockDisplayProperties>(m_device.properties).type; }
     bool mockDisplayType(CaptureDevice::DeviceType) const;
 
     void startApplyingConstraints() final;
@@ -132,33 +136,35 @@ private:
         float baseFontSize() const { return m_baseFontSize; }
         float statsFontSize() const { return m_statsFontSize; }
 
-        const FontCascade& timeFont();
-        const FontCascade& bipBopFont();
-        const FontCascade& statsFont();
+        const Font& timeFont();
+        const Font& bipBopFont();
+        const Font& statsFont();
 
     private:
-        FontCascadeDescription& fontDescription();
+        Ref<Font> makeFont(float size);
 
         float m_baseFontSize { 0 };
         float m_bipBopFontSize { 0 };
         float m_statsFontSize { 0 };
-        std::optional<FontCascade> m_timeFont;
-        std::optional<FontCascade> m_bipBopFont;
-        std::optional<FontCascade> m_statsFont;
-        std::optional<FontCascadeDescription> m_fontDescription;
+        RefPtr<Font> m_timeFont;
+        RefPtr<Font> m_bipBopFont;
+        RefPtr<Font> m_statsFont;
     };
 
     DrawingState& drawingState();
     void invalidateDrawingState();
 
-    std::optional<DrawingState> m_drawingState WTF_GUARDED_BY_LOCK(m_imageBufferLock);
-    mutable RefPtr<ImageBuffer> m_imageBuffer WTF_GUARDED_BY_LOCK(m_imageBufferLock);
+    std::optional<DrawingState> m_drawingState WTF_GUARDED_BY_LOCK(m_frameGenerationLock);
+    mutable RefPtr<ImageBuffer> m_imageBuffer WTF_GUARDED_BY_LOCK(m_frameGenerationLock);
 
     Path m_path;
     DashArray m_dashWidths;
 
-    MonotonicTime m_startTime { MonotonicTime::nan() };
-    Seconds m_elapsedTime { 0_s };
+    // Written on the caller's thread and read on m_runLoop's thread by drawText() and
+    // updateSampleBuffer(), both of which run under the lock.
+    MonotonicTime m_startTime WTF_GUARDED_BY_LOCK(m_frameGenerationLock) { MonotonicTime::nan() };
+    Seconds m_elapsedTime WTF_GUARDED_BY_LOCK(m_frameGenerationLock) { 0_s };
+    // Only used by generateFrame() and delaySamples(), both on m_runLoop's thread.
     MonotonicTime m_delayUntil;
 
     unsigned m_frameNumber { 0 };
@@ -170,22 +176,25 @@ private:
     Color m_fillColor { Color::black };
     Color m_fillColorWithZoom { Color::red };
     MockMediaDevice m_device;
-    std::optional<VideoPreset> m_preset;
-    VideoFrameRotation m_deviceOrientation;
+    std::optional<VideoPreset> m_preset WTF_GUARDED_BY_LOCK(m_frameGenerationLock);
+    // Read on both the caller's thread by settings() and m_runLoop's thread by
+    // videoFrameRotation(), which is virtual and so may be called from anywhere.
+    std::atomic<VideoFrameRotation> m_deviceOrientation;
 
-    Lock m_imageBufferLock;
+    Lock m_frameGenerationLock;
     std::optional<PhotoCapabilities> m_photoCapabilities;
     std::optional<PhotoSettings> m_photoSettings;
     bool m_beingConfigured { false };
     bool m_isUsingRotationAngleForHorizonLevelDisplayChanged { false };
-    bool m_isTakingPhoto { false };
+    // Set on the caller's thread by takePhotoInternal() and cleared on m_runLoop's thread, like m_captureWasInterrupted.
+    std::atomic<bool> m_isTakingPhoto { false };
     std::atomic<bool> m_captureWasInterrupted { false };
 };
 
 } // namespace WebCore
 
 SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::MockRealtimeVideoSource)
-    static bool isType(const WebCore::RealtimeMediaSource& source) { return source.isCaptureSource() && source.isMockSource() && (source.deviceType() == WebCore::CaptureDevice::DeviceType::Camera || source.deviceType() == WebCore::CaptureDevice::DeviceType::Screen || source.deviceType() == WebCore::CaptureDevice::DeviceType::Window); }
+    static bool isType(const WebCore::RealtimeMediaSource& source) { return source.isCaptureSource() && source.isMockSource() && (source.deviceType() == WebCore::CaptureDevice::DeviceType::Camera || WebCore::CaptureDevice::isVideoScreenShare(source.deviceType())); }
 SPECIALIZE_TYPE_TRAITS_END()
 
 #endif // ENABLE(MEDIA_STREAM)

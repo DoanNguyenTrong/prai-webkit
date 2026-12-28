@@ -65,7 +65,7 @@ GroupActivitiesSessionNotifier::GroupActivitiesSessionNotifier()
         auto session = GroupActivitiesSession::create(groupSession);
         session->addStateChangeObserver(protectedThis->m_stateChangeObserver);
 
-        for (auto& page : copyToVector(protectedThis->m_webPages)) {
+        for (RefPtr page : copyToVector(protectedThis->m_webPages)) {
             if (page->mainFrame() && page->mainFrame()->url() == session->fallbackURL()) {
                 auto coordinator = GroupActivitiesCoordinator::create(session);
                 page->createMediaSessionCoordinator(WTF::move(coordinator), [] (bool) { });
@@ -73,8 +73,8 @@ GroupActivitiesSessionNotifier::GroupActivitiesSessionNotifier()
             }
         }
 
-        auto result = protectedThis->m_sessions.add(session->fallbackURL(), session.copyRef());
-        ASSERT_UNUSED(result, result.isNewEntry);
+        bool isNewEntry = protectedThis->m_sessions.add(session->fallbackURL(), session.copyRef()).isNewEntry;
+        ASSERT_UNUSED(isNewEntry, isNewEntry);
 
         [[NSWorkspace sharedWorkspace] openURL:session->fallbackURL().createNSURL().get()];
     };

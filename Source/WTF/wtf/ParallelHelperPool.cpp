@@ -146,7 +146,7 @@ ParallelHelperPool::~ParallelHelperPool()
         m_workAvailableCondition->notifyAll(locker);
     }
 
-    for (RefPtr<AutomaticThread>& thread : m_threads)
+    for (RefPtr thread : m_threads)
         thread->join();
 }
 
@@ -186,7 +186,7 @@ public:
     {
     }
     
-    ASCIILiteral NODELETE name() const final
+    NODELETE ASCIILiteral name() const final
     {
         return m_pool->m_threadName;
     }

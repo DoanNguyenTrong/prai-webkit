@@ -100,6 +100,7 @@ public:
         VariableFrameDuration,
         ReaderFailed,
         ParserShutdown,
+        NonMonotonicTimecode,
     };
 
     enum class State : uint8_t {
@@ -167,6 +168,19 @@ public:
 
         virtual void consumeAdditionalBlockData(const webm::BlockAdditions&) { }
 
+        // Tracks the highest absolute timecode seen in the current cluster. Equal timecodes are
+        // allowed: frames sharing a presentation time are to be decoded but not displayed.
+        // Returns false if the timecode goes backwards.
+        bool updateLastAbsoluteTimecode(const MediaTime& presentationTime)
+        {
+            if (m_lastAbsoluteTimecode && presentationTime < *m_lastAbsoluteTimecode)
+                return false;
+            m_lastAbsoluteTimecode = presentationTime;
+            return true;
+        }
+
+        void resetLastAbsoluteTimecode() { m_lastAbsoluteTimecode.reset(); }
+
         virtual void resetCompletedFramesState()
         {
             m_completeBlockBuffer = nullptr;
@@ -209,6 +223,7 @@ public:
         std::optional<size_t> m_completePacketSize;
         // Size of the currently incomplete parsed packet.
         size_t m_partialBytesRead { 0 };
+        std::optional<MediaTime> m_lastAbsoluteTimecode;
     };
 
     class VideoTrackData : public TrackData {
@@ -225,6 +240,7 @@ public:
         }
 
         void flushPendingSamples();
+        void discardPendingSamples();
 
     private:
         ASCIILiteral logClassName() const { return "VideoTrackData"_s; }
@@ -272,10 +288,11 @@ public:
 
     void allowLimitedMatroska() { m_allowLimitedMatroska = true; }
 private:
-    TrackData* NODELETE trackDataForTrackNumber(uint64_t);
+    NODELETE TrackData* trackDataForTrackNumber(uint64_t);
     bool isSupportedVideoCodec(StringView);
     bool isSupportedAudioCodec(StringView);
     void flushPendingVideoSamples();
+    void discardPendingVideoSamples();
 
     // webm::Callback
     webm::Status OnElementBegin(const webm::ElementMetadata&, webm::Action*) final;
@@ -293,7 +310,7 @@ private:
     webm::Status OnBlockGroupEnd(const webm::ElementMetadata&, const webm::BlockGroup&);
     webm::Status OnFrame(const webm::FrameMetadata&, webm::Reader*, uint64_t* bytesRemaining) final;
 
-    const Logger* loggerPtr() const { return m_logger.get(); }
+    const Logger* loggerPtr() const LIFETIME_BOUND { return m_logger.get(); }
     const Logger& logger() const final { ASSERT(m_logger); return *m_logger.get(); }
     uint64_t logIdentifier() const final { return m_logIdentifier; }
     ASCIILiteral logClassName() const final { return "WebMParser"_s; }
@@ -330,16 +347,16 @@ class SourceBufferParserWebM
     , private LoggerHelper {
     WTF_MAKE_TZONE_ALLOCATED(SourceBufferParserWebM);
 public:
-    static MediaPlayerEnums::SupportsType isContentTypeSupported(const ContentType&, bool supportsLimitedMatroska = false);
+    static MediaPlayerEnums::SupportsType isMIMETypeSupported(const MIMEType&, bool supportsLimitedMatroska = false);
     static std::span<const ASCIILiteral> supportedMIMETypes();
     WEBCORE_EXPORT static RefPtr<SourceBufferParserWebM> create();
 
     ~SourceBufferParserWebM();
 
-    static bool NODELETE isAvailable();
+    NODELETE static bool isAvailable();
 
     Type type() const { return Type::WebM; }
-    WEBCORE_EXPORT Expected<void, PlatformMediaError> appendData(Ref<const SharedBuffer>&&, AppendFlags = AppendFlags::None) final;
+    WEBCORE_EXPORT std::expected<void, PlatformMediaError> appendData(Ref<const SharedBuffer>&&, AppendFlags = AppendFlags::None) final;
     void flushPendingMediaData() final;
     void resetParserState() final { m_parser.resetState(); }
     void invalidate() final;
@@ -369,7 +386,7 @@ private:
 
     void returnSamples(MediaSamplesBlock&&, CMFormatDescriptionRef);
 
-    const Logger* loggerPtr() const { return m_logger.get(); }
+    const Logger* loggerPtr() const LIFETIME_BOUND { return m_logger.get(); }
     const Logger& logger() const final { ASSERT(m_logger); return *m_logger.get(); }
     uint64_t logIdentifier() const final { return m_logIdentifier; }
     ASCIILiteral logClassName() const final { return "SourceBufferParserWebM"_s; }

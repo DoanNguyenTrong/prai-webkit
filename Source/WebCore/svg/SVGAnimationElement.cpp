@@ -53,7 +53,7 @@ namespace WebCore {
 WTF_MAKE_TZONE_ALLOCATED_IMPL(SVGAnimationElement);
 
 SVGAnimationElement::SVGAnimationElement(const QualifiedName& tagName, Document& document)
-    : SVGSMILElement(tagName, document, makeUniqueRef<PropertyRegistry>(*this))
+    : SVGSMILElement(tagName, document, PropertyRegistry::singleton())
     , SVGTests(this)
 {
 }
@@ -232,7 +232,7 @@ void SVGAnimationElement::animationAttributeChanged()
 {
     // Assumptions may not hold after an attribute change.
     m_animationValid = false;
-    setInactive();
+    setNeedsAnimationRevalidation();
 }
 
 ExceptionOr<float> SVGAnimationElement::getStartTime() const
@@ -285,10 +285,10 @@ void SVGAnimationElement::updateAnimationMode()
 
 void SVGAnimationElement::setCalcMode(const AtomString& calcMode)
 {
-    static MainThreadNeverDestroyed<const AtomString> discrete("discrete"_s);
-    static MainThreadNeverDestroyed<const AtomString> linear("linear"_s);
-    static MainThreadNeverDestroyed<const AtomString> paced("paced"_s);
-    static MainThreadNeverDestroyed<const AtomString> spline("spline"_s);
+    static NeverDestroyed<const AtomString> discrete("discrete"_s);
+    static NeverDestroyed<const AtomString> linear("linear"_s);
+    static NeverDestroyed<const AtomString> paced("paced"_s);
+    static NeverDestroyed<const AtomString> spline("spline"_s);
     if (calcMode == discrete)
         setCalcMode(CalcMode::Discrete);
     else if (calcMode == linear)
@@ -303,8 +303,8 @@ void SVGAnimationElement::setCalcMode(const AtomString& calcMode)
 
 void SVGAnimationElement::setAttributeType(const AtomString& attributeType)
 {
-    static MainThreadNeverDestroyed<const AtomString> css("CSS"_s);
-    static MainThreadNeverDestroyed<const AtomString> xml("XML"_s);
+    static NeverDestroyed<const AtomString> css("CSS"_s);
+    static NeverDestroyed<const AtomString> xml("XML"_s);
     if (attributeType == css)
         m_attributeType = AttributeType::CSS;
     else if (attributeType == xml)
@@ -330,7 +330,7 @@ String SVGAnimationElement::fromValue() const
 
 static const AtomString& sumAtom()
 {
-    static MainThreadNeverDestroyed<const AtomString> sum("sum"_s);
+    static NeverDestroyed<const AtomString> sum("sum"_s);
     return sum;
 }
 
@@ -385,7 +385,7 @@ void SVGAnimationElement::calculateKeyTimesForCalcModePaced()
     m_keyTimesForPaced = WTF::move(keyTimesForPaced);
 }
 
-static inline double NODELETE solveEpsilon(double duration) { return 1 / (200 * duration); }
+NODELETE static inline double solveEpsilon(double duration) { return 1 / (200 * duration); }
 
 const Vector<float>& SVGAnimationElement::keyTimes() const
 {

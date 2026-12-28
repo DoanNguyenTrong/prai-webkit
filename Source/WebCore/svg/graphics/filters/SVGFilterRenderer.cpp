@@ -27,7 +27,10 @@
 #include "FilterImage.h"
 #include "FilterResults.h"
 #include "GeometryUtilities.h"
+#include "GraphicsContext.h"
 #include "Logging.h"
+#include "SVGElementTypeHelpers.h"
+#include "SVGFEImageElement.h"
 #include "SVGFilterEffectGraph.h"
 #include "SVGFilterElement.h"
 #include "SVGFilterPrimitiveGraph.h"
@@ -89,9 +92,9 @@ static std::optional<std::tuple<SVGFilterEffectGraph, FilterEffectGeometryMap>> 
         return std::nullopt;
 
 #if USE(CAIRO)
-    const auto colorSpace = filterElement.colorInterpolation() == ColorInterpolation::LinearRGB ? DestinationColorSpace::LinearSRGB() : DestinationColorSpace::SRGB();
+    const auto colorSpace = filterElement.colorInterpolation() == ColorInterpolation::LinearRGB ? ColorSpace::LinearSRGB() : ColorSpace::SRGB();
 #else
-    const auto colorSpace = DestinationColorSpace::SRGB();
+    const auto colorSpace = ColorSpace::SRGB();
 #endif
 
     SVGFilterEffectGraph graph(SourceGraphic::create(colorSpace), SourceAlpha::create(colorSpace));
@@ -102,17 +105,33 @@ static std::optional<std::tuple<SVGFilterEffectGraph, FilterEffectGeometryMap>> 
         if (!inputs)
             return std::nullopt;
 
-        auto effect = effectElement->filterEffect(*inputs, destinationContext);
+        std::optional<FilterEffectGeometry> effectGeometry;
+        if (auto flags = effectElement->effectGeometryFlags()) {
+            auto effectBoundaries = SVGLengthContext::resolveRectangle(contextElement, effectElement.get(), filter.primitiveUnits(), filter.referenceBox());
+            // For primitiveUnits=userSpaceOnUse, resolveRectangle ignores viewport.location and
+            // returns coordinates in raw user space. Translate into the inner filter's
+            // coordinate system. Zero for SVG-element-applied filters (rendering happens in
+            // user space); equals the box origin for CSS-referenced filters on HTML elements.
+            if (filter.primitiveUnits() == SVGUnitTypes::SVG_UNIT_TYPE_USERSPACEONUSE)
+                effectBoundaries.move(toFloatSize(filter.userSpaceOffset()));
+            effectGeometry = FilterEffectGeometry(effectBoundaries, flags);
+        }
+
+        FilterEffectPlacement placement;
+        if (effectElement->effectDependsOnPlacement()) {
+            ASSERT(inputs->isEmpty());
+            placement = { effectGeometry ? effectGeometry->primitiveSubregion(filter.filterRegion()) : filter.filterRegion(), filter.filterRegion(), filter.filterScale() };
+        }
+
+        auto effect = effectElement->filterEffect(*inputs, destinationContext, placement);
         if (!effect)
             return std::nullopt;
 
-        if (auto flags = effectElement->effectGeometryFlags()) {
-            auto effectBoundaries = SVGLengthContext::resolveRectangle(contextElement, effectElement.get(), filter.primitiveUnits(), filter.referenceBox());
-            effectGeometryMap.add(*effect, FilterEffectGeometry(effectBoundaries, flags));
-        }
+        if (effectGeometry)
+            effectGeometryMap.add(*effect, *effectGeometry);
 
         if (effectElement->colorInterpolation() == ColorInterpolation::LinearRGB)
-            effect->setOperatingColorSpace(DestinationColorSpace::LinearSRGB());
+            effect->setOperatingColorSpace(ColorSpace::LinearSRGB());
 
         graph.addNamedNode(AtomString { effectElement->result() }, { *effect });
         graph.setNodeInputs(*effect, WTF::move(*inputs));
@@ -189,6 +208,23 @@ bool SVGFilterRenderer::isIdentity(SVGFilterElement& filterElement)
     return isIdentity;
 }
 
+bool SVGFilterRenderer::hasFEImageTaintingOrigin(SVGFilterElement& filterElement, SecurityOrigin& origin)
+{
+    auto graph = buildFilterPrimitiveGraph(filterElement);
+    if (!graph)
+        return false;
+
+    bool hasFEImageTaintingOrigin = false;
+    graph->visit([&](SVGFilterPrimitiveStandardAttributes& primitive, unsigned) {
+        if (RefPtr feImage = dynamicDowncast<SVGFEImageElement>(primitive)) {
+            if (!feImage->isOriginClean(origin))
+                hasFEImageTaintingOrigin = true;
+        }
+    });
+
+    return hasFEImageTaintingOrigin;
+}
+
 IntOutsets SVGFilterRenderer::calculateOutsets(SVGFilterElement& filterElement, const FloatRect& targetBoundingBox)
 {
     auto graph = buildFilterPrimitiveGraph(filterElement);
@@ -244,8 +280,11 @@ FloatSize SVGFilterRenderer::resolvedSize(const FloatSize& size) const
 
 FloatPoint3D SVGFilterRenderer::resolvedPoint3D(const FloatPoint3D& point) const
 {
-    if (m_primitiveUnits != SVGUnitTypes::SVG_UNIT_TYPE_OBJECTBOUNDINGBOX)
-        return point;
+    if (m_primitiveUnits != SVGUnitTypes::SVG_UNIT_TYPE_OBJECTBOUNDINGBOX) {
+        // User space coordinates are relative to the origin of the reference box for CSS boxes (see FilterGeometry::userSpaceOffset).
+        auto offset = userSpaceOffset();
+        return { point.x() + offset.x(), point.y() + offset.y(), point.z() };
+    }
 
     auto referenceBox = this->referenceBox();
     FloatPoint3D resolvedPoint;
@@ -260,19 +299,45 @@ FloatPoint3D SVGFilterRenderer::resolvedPoint3D(const FloatPoint3D& point) const
 
 OptionSet<FilterRenderingMode> SVGFilterRenderer::supportedFilterRenderingModes(OptionSet<FilterRenderingMode> preferredFilterRenderingModes) const
 {
-    OptionSet<FilterRenderingMode> modes = allFilterRenderingModes;
+    ASSERT(!m_expression.isEmpty());
+    ASSERT(isValidSVGFilterExpression(m_expression, m_effects));
 
-    for (auto& effect : m_effects) {
-        auto effectModes = effect->supportedFilterRenderingModes(preferredFilterRenderingModes);
+    Vector<OptionSet<FilterRenderingMode>> stack;
+
+    for (auto& term : m_expression) {
+        Ref effect = m_effects[term.index];
+
+        OptionSet<FilterRenderingMode> effectModes = preferredFilterRenderingModes;
+
+        // FIXME: rdar://193025821 CoreGraphics filters should be able to operate in the linearSRGB color space.
+        if (effect->operatingColorSpace() != ColorSpace::SRGB())
+            effectModes.remove(FilterRenderingMode::GraphicsContext);
+
+        for (unsigned i = 0; i < effect->numberOfEffectInputs(); ++i)
+            effectModes = effectModes & stack.takeLast();
+
+        effectModes = effect->supportedFilterRenderingModes(effectModes);
+
 #if !LOG_DISABLED
         if (preferredFilterRenderingModes.contains(FilterRenderingMode::Accelerated) && !effectModes.contains(FilterRenderingMode::Accelerated))
             LOG_WITH_STREAM(Filters, stream << "SVGFilterRenderer::supportedFilterRenderingModes: accelerated rendering not supported by " << effect.get());
 #endif
-        modes = modes & effectModes;
+
+        stack.append(effectModes);
     }
 
-    ASSERT(modes);
-    return modes;
+    ASSERT(stack.size() == 1);
+    ASSERT(stack.last());
+    return stack.takeLast();
+}
+
+bool SVGFilterRenderer::renderingTaintsOrigin() const
+{
+    for (auto& effect : m_effects) {
+        if (effect->renderingTaintsOrigin())
+            return true;
+    }
+    return false;
 }
 
 FilterEffectVector SVGFilterRenderer::effectsOfType(FilterFunction::Type filterType) const
@@ -290,7 +355,7 @@ FilterEffectVector SVGFilterRenderer::effectsOfType(FilterFunction::Type filterT
 FilterResults& SVGFilterRenderer::ensureResults(NOESCAPE const FilterResultsCreator& resultsCreator)
 {
     if (!m_results)
-        m_results = resultsCreator();
+        lazyInitialize(m_results, resultsCreator());
     return *m_results;
 }
 
@@ -308,7 +373,7 @@ void SVGFilterRenderer::mergeEffects(const FilterEffectVector& effects)
         if (arePointingToEqualData(m_effects[index], effects[index]))
             continue;
 
-        clearEffectResult(m_effects[index]);
+        clearEffectResult(protect(m_effects[index]));
         m_effects[index] = effects[index];
     }
 }
@@ -320,10 +385,9 @@ RefPtr<FilterImage> SVGFilterRenderer::apply(const Filter&, FilterImage& sourceI
 
     // Per the SVG spec, standard inputs (SourceGraphic, SourceAlpha, etc.) use
     // the filter region as their default primitive subregion. The source image
-    // may come from an outer CSSFilterRenderer whose filter region is the
-    // element's bounding box, which is smaller than this SVG filter's region.
-    // Adjust the primitive subregion to match the SVG filter region so that
-    // downstream effects (e.g., feOffset) are not incorrectly clipped.
+    // may come from an outer CSSFilterRenderer whose filter region differs from
+    // this SVG filter's region. Re-tag the source's primitive subregion to
+    // match the SVG filter region so downstream effects aren't incorrectly clipped.
     if (RefPtr input = FilterImage::create(filterRegion(), sourceImage, results.allocator()))
         return apply(input.get(), results);
 
@@ -341,7 +405,7 @@ RefPtr<FilterImage> SVGFilterRenderer::apply(FilterImage* sourceImage, FilterRes
     FilterImageVector stack;
 
     for (auto& term : m_expression) {
-        auto& effect = m_effects[term.index];
+        Ref effect = m_effects[term.index];
         auto& geometry = term.geometry;
 
         if (effect->filterType() == FilterEffect::Type::SourceGraphic) {
@@ -376,12 +440,25 @@ bool SVGFilterRenderer::isValidSVGFilterExpression(const SVGFilterExpression& ex
     if (expression.isEmpty() || effects.isEmpty())
         return false;
 
-    for (const auto& term : expression) {
+    unsigned depth = 0;
+
+    for (auto& term : expression) {
         if (term.index >= effects.size())
             return false;
+
+        auto& effect = effects[term.index];
+        auto numberOfEffectInputs = protect(effect)->numberOfEffectInputs();
+
+        // This stimulates popping the inputs from the stack.
+        if (depth < numberOfEffectInputs)
+            return false;
+        depth -= numberOfEffectInputs;
+
+        // This simulates pushing the result into the stack.
+        ++depth;
     }
 
-    return true;
+    return depth == 1;
 }
 
 FilterStyleVector SVGFilterRenderer::createFilterStyles(GraphicsContext& context, const Filter&, const FilterStyle& sourceStyle) const
@@ -405,7 +482,7 @@ FilterStyleVector SVGFilterRenderer::createFilterStyles(GraphicsContext& context
             continue;
 
         ASSERT(effect->numberOfImageInputs() == 1);
-        auto style = effect->createFilterStyle(context, *this, lastStyle, geometry);
+        auto style = protect(effect)->createFilterStyle(context, *this, lastStyle, geometry);
 
         lastStyle = style;
         styles.append(style);
@@ -425,7 +502,7 @@ TextStream& SVGFilterRenderer::externalRepresentation(TextStream& ts, FilterRepr
             ++it;
 
         TextStream::IndentScope indentScope(ts, term.level);
-        effect->externalRepresentation(ts, representation);
+        protect(effect)->externalRepresentation(ts, representation);
     }
 
     return ts;

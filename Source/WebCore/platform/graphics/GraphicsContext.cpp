@@ -26,18 +26,19 @@
 #include "config.h"
 #include "GraphicsContext.h"
 
-#include "BidiResolver.h"
 #include "DisplayList.h"
 #include "Filter.h"
 #include "FilterImage.h"
 #include "FloatRoundedRect.h"
+#include "FreeformGradientRendererCPU.h"
 #include "Gradient.h"
 #include "ImageBuffer.h"
 #include "ImageOrientation.h"
 #include "IntRect.h"
 #include "LayoutRoundedRect.h"
+#include "MeshGradientRendererCPU.h"
+#include "SourceImage.h"
 #include "SystemImage.h"
-#include "TextRunIterator.h"
 #include "VideoFrame.h"
 #include <wtf/MathExtras.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -67,28 +68,48 @@ GraphicsContext::~GraphicsContext()
 
 void GraphicsContext::save(GraphicsContextState::Purpose purpose)
 {
-    ASSERT(purpose == GraphicsContextState::Purpose::SaveRestore || purpose == GraphicsContextState::Purpose::TransparencyLayer);
+    ASSERT(purpose == GraphicsContextState::Purpose::SaveRestore || purpose == GraphicsContextState::Purpose::TransparencyLayer || purpose == GraphicsContextState::Purpose::Transform);
     m_stack.append(m_state);
+    // For the contexts that do not keep the CTM in m_state.
+    if (purpose == GraphicsContextState::Purpose::Transform)
+        m_stack.last().setCTM(getCTM());
     m_state.repurpose(purpose);
 }
 
-void GraphicsContext::restore(GraphicsContextState::Purpose purpose)
+bool GraphicsContext::restore(GraphicsContextState::Purpose purpose)
 {
-    if (m_stack.isEmpty()) {
-        LOG_ERROR("ERROR void GraphicsContext::restore() stack is empty");
-        return;
+    if (!canRestore(purpose)) {
+        LOG_ERROR("ERROR bool GraphicsContext::restore() no matching save()");
+        return false;
     }
 
-    ASSERT_UNUSED(purpose, purpose == m_state.purpose());
-    ASSERT_UNUSED(purpose, purpose == GraphicsContextState::Purpose::SaveRestore || purpose == GraphicsContextState::Purpose::TransparencyLayer);
-
-    m_state = m_stack.last();
-    m_stack.removeLast();
+    if (purpose == GraphicsContextState::Purpose::Transform)
+        m_state.restoreTransform(m_stack.takeLast());
+    else
+        m_state = m_stack.takeLast();
 
     // Make sure we deallocate the state stack buffer when it goes empty.
     // Canvas elements will immediately save() again, but that goes into inline capacity.
     if (m_stack.isEmpty())
         m_stack.clear();
+    return true;
+}
+
+void GraphicsContext::saveTransform()
+{
+    GraphicsContext::save(GraphicsContextState::Purpose::Transform);
+}
+
+bool GraphicsContext::restoreTransform()
+{
+    if (!canRestore(GraphicsContextState::Purpose::Transform)) {
+        LOG_ERROR("ERROR bool GraphicsContext::restoreTransform() no matching saveTransform()");
+        return false;
+    }
+    GraphicsContext::restore(GraphicsContextState::Purpose::Transform);
+    // Apply the restored CTM to the contexts that do not keep the CTM in m_state.
+    setCTM(m_state.ctm());
+    return true;
 }
 
 void GraphicsContext::unwindStateStack(unsigned count)
@@ -101,6 +122,9 @@ void GraphicsContext::unwindStateStack(unsigned count)
             break;
         case GraphicsContextState::Purpose::TransparencyLayer:
             endTransparencyLayer();
+            break;
+        case GraphicsContextState::Purpose::Transform:
+            restoreTransform();
             break;
         default:
             ASSERT_NOT_REACHED();
@@ -122,9 +146,9 @@ FloatSize GraphicsContext::platformShadowOffset(const FloatSize& shadowOffset) c
     return shadowOffset;
 }
 
-void GraphicsContext::mergeLastChanges(const GraphicsContextState& state, const std::optional<GraphicsContextState>& lastDrawingState)
+void GraphicsContext::mergeLastChanges(const GraphicsContextState& state)
 {
-    m_state.mergeLastChanges(state, lastDrawingState);
+    m_state.mergeLastChanges(state);
     didUpdateState(m_state);
 }
 
@@ -167,57 +191,15 @@ void GraphicsContext::endTransparencyLayer()
     --m_transparencyLayerCount;
 }
 
-FloatSize GraphicsContext::drawText(const FontCascade& font, const TextRun& run, const FloatPoint& point, unsigned from, std::optional<unsigned> to)
-{
-    // Display list recording for text content is done at glyphs level. See GraphicsContext::drawGlyphs.
-    return font.drawText(*this, run, point, from, to);
-}
-
 void GraphicsContext::drawGlyphs(const Font& font, std::span<const GlyphBufferGlyph> glyphs, std::span<const GlyphBufferAdvance> advances, const FloatPoint& point, FontSmoothingMode fontSmoothingMode)
 {
-    FontCascade::drawGlyphs(*this, font, glyphs, advances, point, fontSmoothingMode);
+    drawGlyphsImmediate(font, glyphs, advances, point, fontSmoothingMode);
 }
 
-void GraphicsContext::drawGlyphsImmediate(const Font& font, std::span<const GlyphBufferGlyph> glyphs, std::span<const GlyphBufferAdvance> advances, const FloatPoint& point, FontSmoothingMode fontSmoothingMode)
+void GraphicsContext::drawGlyphsImmediate(const FontBase& font, std::span<const GlyphBufferGlyph> glyphs, std::span<const GlyphBufferAdvance> advances, const FloatPoint& point, FontSmoothingMode fontSmoothingMode)
 {
     // Called by implementations that transform drawGlyphs into drawGlyphsImmediate, drawImageBuffer, etc calls.
-    drawGlyphs(font, glyphs, advances, point, fontSmoothingMode);
-}
-
-void GraphicsContext::drawEmphasisMarks(const FontCascade& font, const TextRun& run, const AtomString& mark, const FloatPoint& point, unsigned from, std::optional<unsigned> to)
-{
-    font.drawEmphasisMarks(*this, run, mark, point, from, to);
-}
-
-void GraphicsContext::drawBidiText(const FontCascade& font, const TextRun& run, const FloatPoint& point, FontCascade::CustomFontNotReadyAction customFontNotReadyAction)
-{
-    BidiResolver<TextRunIterator, SimpleBidiCharacterRun> bidiResolver;
-    bidiResolver.setStatus(BidiStatus(run.direction(), run.directionalOverride()));
-    bidiResolver.setPositionIgnoringNestedIsolates(TextRunIterator(&run, 0));
-
-    // FIXME: This ownership should be reversed. We should pass BidiRunList
-    // to BidiResolver in createBidiRunsForLine.
-    auto& bidiRuns = bidiResolver.runs();
-    bidiResolver.createBidiRunsForLine(TextRunIterator(&run, run.length()));
-
-    if (!bidiRuns.runCount())
-        return;
-
-    FloatPoint currPoint = point;
-    auto* bidiRun = bidiRuns.firstRun();
-    while (bidiRun) {
-        TextRun subrun = run.subRun(bidiRun->start(), bidiRun->stop() - bidiRun->start());
-        bool isRTL = bidiRun->level() % 2;
-        subrun.setDirection(isRTL ? TextDirection::RTL : TextDirection::LTR);
-        subrun.setDirectionalOverride(bidiRun->dirOverride(false));
-
-        auto advance = font.drawText(*this, subrun, currPoint, 0, std::nullopt, customFontNotReadyAction);
-        currPoint.move(advance);
-
-        bidiRun = bidiRun->next();
-    }
-
-    bidiRuns.clear();
+    font.drawGlyphs(*this, glyphs, advances, point, fontSmoothingMode);
 }
 
 static IntSize scaledImageBufferSize(const FloatSize& size, const FloatSize& scale)
@@ -227,7 +209,7 @@ static IntSize scaledImageBufferSize(const FloatSize& size, const FloatSize& sca
     return expandedIntSize(size * scale);
 }
 
-static IntRect scaledImageBufferRect(const FloatRect& rect, const FloatSize& scale)
+IntRect GraphicsContext::scaledImageBufferRect(const FloatRect& rect, const FloatSize& scale)
 {
     auto scaledRect = rect;
     scaledRect.scale(scale);
@@ -251,21 +233,27 @@ RenderingMode GraphicsContext::renderingModeForCompatibleBuffer() const
     switch (renderingMode()) {
     case RenderingMode::Accelerated:
     case RenderingMode::Unaccelerated:
-    case RenderingMode::DisplayList:
         return renderingMode();
     case RenderingMode::PDFDocument:
+    case RenderingMode::DisplayList:
+        // Compatible buffers are drawn into and then read back, masked or filtered, which needs pixels.
         return RenderingMode::Unaccelerated;
     }
 
     return RenderingMode::Unaccelerated;
 }
 
-RefPtr<ImageBuffer> GraphicsContext::createImageBuffer(const FloatSize& size, float resolutionScale, const DestinationColorSpace& colorSpace, std::optional<RenderingMode> renderingMode, std::optional<RenderingMethod>, ImageBufferFormat pixelFormat) const
+RefPtr<ImageBuffer> GraphicsContext::createImageBuffer(const FloatSize& size, float resolutionScale, const ColorSpace& colorSpace, std::optional<RenderingMode> renderingMode, std::optional<RenderingMethod>, ImageBufferFormat pixelFormat) const
 {
     return ImageBuffer::create(size, renderingMode.value_or(this->renderingModeForCompatibleBuffer()), RenderingPurpose::Unspecified, resolutionScale, colorSpace, pixelFormat);
 }
 
-RefPtr<ImageBuffer> GraphicsContext::createScaledImageBuffer(const FloatSize& size, const FloatSize& scale, const DestinationColorSpace& colorSpace, std::optional<RenderingMode> renderingMode, std::optional<RenderingMethod> renderingMethod) const
+RefPtr<ImageBuffer> GraphicsContext::createImageBuffer(const FloatSize& size, const ColorSpace& colorSpace, PixelFormat pixelFormat) const
+{
+    return createImageBuffer(size, 1, colorSpace, std::nullopt, std::nullopt, { pixelFormat });
+}
+
+RefPtr<ImageBuffer> GraphicsContext::createScaledImageBuffer(const FloatSize& size, const FloatSize& scale, const ColorSpace& colorSpace, std::optional<RenderingMode> renderingMode, std::optional<RenderingMethod> renderingMethod) const
 {
     auto expandedScaledSize = scaledImageBufferSize(size, scale);
     if (expandedScaledSize.isEmpty())
@@ -285,77 +273,51 @@ RefPtr<ImageBuffer> GraphicsContext::createScaledImageBuffer(const FloatSize& si
     return imageBuffer;
 }
 
-RefPtr<ImageBuffer> GraphicsContext::createScaledImageBuffer(const FloatRect& rect, const FloatSize& scale, const DestinationColorSpace& colorSpace, std::optional<RenderingMode> renderingMode, std::optional<RenderingMethod> renderingMethod) const
+RefPtr<ImageBuffer> GraphicsContext::createScaledImageBuffer(const FloatRect& rect, const FloatSize& scale, const ColorSpace& colorSpace, std::optional<RenderingMode> renderingMode, std::optional<RenderingMethod> renderingMethod) const
 {
-    auto expandedScaledRect = scaledImageBufferRect(rect, scale);
-    if (expandedScaledRect.isEmpty())
+    return createImageBufferForScaledRect(scaledImageBufferRect(rect, scale), scale, colorSpace, renderingMode, renderingMethod);
+}
+
+RefPtr<ImageBuffer> GraphicsContext::createImageBufferForScaledRect(const IntRect& scaledRect, const FloatSize& scale, const ColorSpace& colorSpace, std::optional<RenderingMode> renderingMode, std::optional<RenderingMethod> renderingMethod) const
+{
+    if (scaledRect.isEmpty())
         return nullptr;
 
-    auto clampingScale = clampingScaleForImageBufferSize(expandedScaledRect.size());
+    auto clampingScale = clampingScaleForImageBufferSize(scaledRect.size());
 
-    auto imageBuffer = createImageBuffer(expandedScaledRect.size() * clampingScale, 1, colorSpace, renderingMode, renderingMethod);
+    auto imageBuffer = createImageBuffer(scaledRect.size() * clampingScale, 1, colorSpace, renderingMode, renderingMethod);
     if (!imageBuffer)
         return nullptr;
 
     imageBuffer->context().scale(clampingScale);
-    
-    // 'rect' is mapped to a rectangle inside expandedScaledRect.
-    imageBuffer->context().translate(-expandedScaledRect.location());
-    
-    // The size of this rectangle is not necessarily equal to expandedScaledRect.size().
-    // So use 'scale' not 'expandedScaledRect.size() / rect.size()'.
+    imageBuffer->context().translate(-scaledRect.location());
     imageBuffer->context().scale(scale);
     return imageBuffer;
 }
 
-RefPtr<ImageBuffer> GraphicsContext::createAlignedImageBuffer(const FloatSize& size, const DestinationColorSpace& colorSpace, std::optional<RenderingMethod> renderingMethod) const
+RefPtr<ImageBuffer> GraphicsContext::createAlignedImageBuffer(const FloatSize& size, const ColorSpace& colorSpace, std::optional<RenderingMethod> renderingMethod) const
 {
     return createScaledImageBuffer(size, scaleFactor(), colorSpace, renderingModeForCompatibleBuffer(), renderingMethod);
 }
 
-RefPtr<ImageBuffer> GraphicsContext::createAlignedImageBuffer(const FloatRect& rect, const DestinationColorSpace& colorSpace, std::optional<RenderingMethod> renderingMethod) const
+RefPtr<ImageBuffer> GraphicsContext::createAlignedImageBuffer(const FloatRect& rect, const ColorSpace& colorSpace, std::optional<RenderingMethod> renderingMethod) const
 {
     return createScaledImageBuffer(rect, scaleFactor(), colorSpace, renderingModeForCompatibleBuffer(), renderingMethod);
+}
+
+void GraphicsContext::drawNativeImage(const NativeImage& image, FloatPoint destination, RasterDrawingOptions options)
+{
+    drawNativeImage(image, FloatRect(destination, image.size()), FloatRect({ }, image.size()), options);
+}
+
+void GraphicsContext::drawNativeImage(const NativeImage& image, const FloatRect& destination, RasterDrawingOptions options)
+{
+    drawNativeImage(image, destination, FloatRect({ }, image.size()), options);
 }
 
 void GraphicsContext::drawSystemImage(SystemImage& systemImage, const FloatRect& destinationRect)
 {
     systemImage.draw(*this, destinationRect);
-}
-
-ImageDrawResult GraphicsContext::drawImage(Image& image, const FloatPoint& destination, ImagePaintingOptions imagePaintingOptions)
-{
-    return drawImage(image, FloatRect(destination, image.size()), FloatRect(FloatPoint(), image.size()), imagePaintingOptions);
-}
-
-ImageDrawResult GraphicsContext::drawImage(Image& image, const FloatRect& destination, ImagePaintingOptions imagePaintingOptions)
-{
-    FloatRect srcRect(FloatPoint(), image.size(imagePaintingOptions.orientation()));
-    return drawImage(image, destination, srcRect, imagePaintingOptions);
-}
-
-ImageDrawResult GraphicsContext::drawImage(Image& image, const FloatRect& destination, const FloatRect& source, ImagePaintingOptions options)
-{
-    InterpolationQualityMaintainer interpolationQualityForThisScope(*this, options.interpolationQuality());
-    return image.draw(*this, destination, source, options);
-}
-
-ImageDrawResult GraphicsContext::drawTiledImage(Image& image, const FloatRect& destination, const FloatPoint& source, const FloatSize& tileSize, const FloatSize& spacing, ImagePaintingOptions options)
-{
-    InterpolationQualityMaintainer interpolationQualityForThisScope(*this, options.interpolationQuality());
-    return image.drawTiled(*this, destination, source, tileSize, spacing, options);
-}
-
-ImageDrawResult GraphicsContext::drawTiledImage(Image& image, const FloatRect& destination, const FloatRect& source, const FloatSize& tileScaleFactor,
-    Image::TileRule hRule, Image::TileRule vRule, ImagePaintingOptions options)
-{
-    if (hRule == Image::StretchTile && vRule == Image::StretchTile) {
-        // Just do a scale.
-        return drawImage(image, destination, source, options);
-    }
-
-    InterpolationQualityMaintainer interpolationQualityForThisScope(*this, options.interpolationQuality());
-    return image.drawTiled(*this, destination, source, tileScaleFactor, hRule, vRule, { options.compositeOperator() });
 }
 
 RefPtr<NativeImage> GraphicsContext::nativeImageForDrawing(ImageBuffer& imageBuffer)
@@ -365,47 +327,45 @@ RefPtr<NativeImage> GraphicsContext::nativeImageForDrawing(ImageBuffer& imageBuf
     return imageBuffer.createNativeImageReference();
 }
 
-void GraphicsContext::drawImageBuffer(ImageBuffer& image, const FloatPoint& destination, ImagePaintingOptions imagePaintingOptions)
+void GraphicsContext::drawImageBuffer(ImageBuffer& image, const FloatPoint& destination, RasterDrawingOptions imageDrawingOptions)
 {
-    drawImageBuffer(image, FloatRect(destination, image.logicalSize()), FloatRect({ }, image.logicalSize()), imagePaintingOptions);
+    drawImageBuffer(image, FloatRect(destination, image.logicalSize()), FloatRect({ }, image.logicalSize()), imageDrawingOptions);
 }
 
-void GraphicsContext::drawImageBuffer(ImageBuffer& image, const FloatRect& destination, ImagePaintingOptions imagePaintingOptions)
+void GraphicsContext::drawImageBuffer(ImageBuffer& image, const FloatRect& destination, RasterDrawingOptions imageDrawingOptions)
 {
-    drawImageBuffer(image, destination, FloatRect({ }, image.logicalSize()), imagePaintingOptions);
+    drawImageBuffer(image, destination, FloatRect({ }, image.logicalSize()), imageDrawingOptions);
 }
 
-void GraphicsContext::drawImageBuffer(ImageBuffer& image, const FloatRect& destination, const FloatRect& source, ImagePaintingOptions options)
+void GraphicsContext::drawImageBuffer(ImageBuffer& image, const FloatRect& destination, const FloatRect& source, RasterDrawingOptions options)
 {
-    InterpolationQualityMaintainer interpolationQualityForThisScope(*this, options.interpolationQuality());
     FloatRect sourceScaled = source;
     sourceScaled.scale(image.resolutionScale());
     if (auto nativeImage = nativeImageForDrawing(image))
         drawNativeImage(*nativeImage, destination, sourceScaled, options);
 }
 
-void GraphicsContext::drawConsumingImageBuffer(RefPtr<ImageBuffer> image, const FloatPoint& destination, ImagePaintingOptions imagePaintingOptions)
+void GraphicsContext::drawConsumingImageBuffer(RefPtr<ImageBuffer> image, const FloatPoint& destination, RasterDrawingOptions imageDrawingOptions)
 {
     if (!image)
         return;
     auto imageLogicalSize = image->logicalSize();
-    drawConsumingImageBuffer(WTF::move(image), FloatRect(destination, imageLogicalSize), FloatRect({ }, imageLogicalSize), imagePaintingOptions);
+    drawConsumingImageBuffer(WTF::move(image), FloatRect(destination, imageLogicalSize), FloatRect({ }, imageLogicalSize), imageDrawingOptions);
 }
 
-void GraphicsContext::drawConsumingImageBuffer(RefPtr<ImageBuffer> image, const FloatRect& destination, ImagePaintingOptions imagePaintingOptions)
+void GraphicsContext::drawConsumingImageBuffer(RefPtr<ImageBuffer> image, const FloatRect& destination, RasterDrawingOptions imageDrawingOptions)
 {
     if (!image)
         return;
     auto imageLogicalSize = image->logicalSize();
-    drawConsumingImageBuffer(WTF::move(image), destination, FloatRect({ }, imageLogicalSize), imagePaintingOptions);
+    drawConsumingImageBuffer(WTF::move(image), destination, FloatRect({ }, imageLogicalSize), imageDrawingOptions);
 }
 
-void GraphicsContext::drawConsumingImageBuffer(RefPtr<ImageBuffer> image, const FloatRect& destination, const FloatRect& source, ImagePaintingOptions options)
+void GraphicsContext::drawConsumingImageBuffer(RefPtr<ImageBuffer> image, const FloatRect& destination, const FloatRect& source, RasterDrawingOptions options)
 {
     if (!image)
         return;
     ASSERT(this != &image->context());
-    InterpolationQualityMaintainer interpolationQualityForThisScope(*this, options.interpolationQuality());
     FloatRect scaledSource = source;
     scaledSource.scale(image->resolutionScale());
     if (auto nativeImage = ImageBuffer::sinkIntoNativeImage(WTF::move(image)))
@@ -427,12 +387,20 @@ void GraphicsContext::drawFilteredImageBuffer(ImageBuffer* sourceImage, const Fl
     scale(filter.filterScale());
 }
 
-void GraphicsContext::drawPattern(ImageBuffer& image, const FloatRect& destRect, const FloatRect& source, const AffineTransform& patternTransform, const FloatPoint& phase, const FloatSize& spacing, ImagePaintingOptions options)
+void GraphicsContext::drawPattern(const SourceImage& image, const FloatRect& destRect, const FloatRect& tileRect, const AffineTransform& patternTransform, const FloatPoint& phase, const FloatSize& spacing, RasterDrawingOptions options)
+{
+    if (RefPtr nativeImage = image.nativeImageIfExists())
+        drawPattern(*nativeImage, destRect, tileRect, patternTransform, phase, spacing, options);
+    else if (RefPtr imageBuffer = image.imageBufferIfExists())
+        drawPattern(*imageBuffer, destRect, tileRect, patternTransform, phase, spacing, options);
+}
+
+void GraphicsContext::drawPattern(ImageBuffer& image, const FloatRect& destRect, const FloatRect& source, const AffineTransform& patternTransform, const FloatPoint& phase, const FloatSize& spacing, RasterDrawingOptions options)
 {
     FloatRect scaledSource = source;
     scaledSource.scale(image.resolutionScale());
     if (auto nativeImage = nativeImageForDrawing(image))
-        drawPattern(*nativeImage, destRect, source, patternTransform, phase, spacing, options);
+        drawPattern(*nativeImage, destRect, scaledSource, patternTransform, phase, spacing, options);
 }
 
 void GraphicsContext::drawControlPart(ControlPart& part, const FloatRoundedRect& borderRect, float deviceScaleFactor, const ControlStyle& style)
@@ -440,17 +408,30 @@ void GraphicsContext::drawControlPart(ControlPart& part, const FloatRoundedRect&
     part.draw(*this, borderRect, deviceScaleFactor, style);
 }
 
+void GraphicsContext::drawFreeformGradient(FreeformGradient& gradient, const FloatRect& destination)
+{
+    FreeformGradientRendererCPU { }.draw(*this, gradient, destination);
+}
+
+void GraphicsContext::drawMeshGradient(MeshGradient& gradient, const FloatRect& destination)
+{
+    MeshGradientRendererCPU { }.draw(*this, gradient, destination);
+}
+
 #if ENABLE(VIDEO)
-void GraphicsContext::drawVideoFrame(const VideoFrame& frame, const FloatRect& destination, ImageOrientation orientation, bool shouldDiscardAlpha)
+void GraphicsContext::drawVideoFrame(const VideoFrame& frame, const FloatRect& destination, ShouldDiscardAlpha shouldDiscardAlpha, RasterDrawingOptions options)
 {
     RefPtr image = frame.copyNativeImage();
     if (!image)
         return;
     IntSize size = image->size();
-    if (orientation.usesWidthAsHeight())
+    if (options.orientation().usesWidthAsHeight())
         size = size.transposedSize();
-    auto compositeOperator = !shouldDiscardAlpha && image->hasAlpha() ? CompositeOperator::SourceOver : CompositeOperator::Copy;
-    drawNativeImage(*image, destination, { { }, size }, { compositeOperator, orientation });
+    // Copy is equivalent to SourceOver when the frame's alpha is not used, and cheaper.
+    auto compositeOperator = options.compositeOperator();
+    if (compositeOperator == CompositeOperator::SourceOver && (shouldDiscardAlpha == ShouldDiscardAlpha::Yes || !image->hasAlpha()))
+        compositeOperator = CompositeOperator::Copy;
+    drawNativeImage(*image, destination, { { }, size }, { options, compositeOperator });
 }
 #endif
 
@@ -459,6 +440,13 @@ void GraphicsContext::clipRoundedRect(const FloatRoundedRect& rect)
     Path path;
     path.addRoundedRect(rect);
     clipPath(path);
+}
+
+void GraphicsContext::clipTransformedPath(const AffineTransform& pathTransform, const Path& path, WindRule windRule)
+{
+    auto transformedPath = path;
+    transformedPath.transform(pathTransform);
+    clipPath(transformedPath, windRule);
 }
 
 void GraphicsContext::clipOutRoundedRect(const FloatRoundedRect& rect)
@@ -479,7 +467,7 @@ IntRect GraphicsContext::clipBounds() const
     return IntRect();
 }
 
-void GraphicsContext::fillRect(const FloatRect& rect, Gradient& gradient)
+void GraphicsContext::fillRect(const FloatRect& rect, const Gradient& gradient)
 {
     gradient.fill(*this, rect);
 }
@@ -533,6 +521,8 @@ FloatSize GraphicsContext::scaleFactor() const
 
 FloatSize GraphicsContext::scaleFactorForDrawing(const FloatRect& destRect, const FloatRect& srcRect) const
 {
+    if (srcRect.isEmpty())
+        return scaleFactor();
     AffineTransform transform = getCTM(GraphicsContext::DefinitelyIncludeDeviceScale);
     auto transformedDestRect = transform.mapRect(destRect);
     return transformedDestRect.size() / srcRect.size();

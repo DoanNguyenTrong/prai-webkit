@@ -40,8 +40,10 @@
 #include <WebCore/NotificationData.h>
 #include <WebCore/SecurityOriginData.h>
 #include <ranges>
+#include <wtf/Borrow.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Ref.h>
+#include <wtf/text/TextStream.h>
 
 namespace WebKit {
 using namespace WebCore;
@@ -58,7 +60,7 @@ Ref<WebNotificationManagerProxy> WebNotificationManagerProxy::create(WebProcessP
 
 WebNotificationManagerProxy& WebNotificationManagerProxy::serviceWorkerManagerSingleton()
 {
-    ASSERT(isMainRunLoop());
+    RELEASE_ASSERT(isMainRunLoop());
     static NeverDestroyed<Ref<WebNotificationManagerProxy>> sharedManager = adoptRef(*new WebNotificationManagerProxy(nullptr));
     return sharedManager->get();
 }
@@ -94,14 +96,14 @@ HashMap<String, bool> WebNotificationManagerProxy::notificationPermissions()
     return m_provider->notificationPermissions();
 }
 
-static std::optional<WebPageProxyIdentifier> NODELETE identifierForPagePointer(WebPageProxy* webPage)
+NODELETE static std::optional<WebPageProxyIdentifier> identifierForPagePointer(WebPageProxy* webPage)
 {
     return webPage ? std::optional { webPage->identifier() } : std::nullopt;
 }
 
 void WebNotificationManagerProxy::show(WebPageProxy* webPage, IPC::Connection& connection, const WebCore::NotificationData& notificationData, RefPtr<WebCore::NotificationResources>&& notificationResources)
 {
-    LOG(Notifications, "WebPageProxy (%p) asking to show notification (%s)", webPage, notificationData.notificationID.toString().utf8().data());
+    LOG_WITH_STREAM(Notifications, stream << "WebPageProxy ("_s << webPage << ") asking to show notification ("_s << notificationData.notificationID.toString() << ")"_s);
 
     auto notification = WebNotification::createNonPersistent(notificationData, identifierForPagePointer(webPage), connection);
     showImpl(webPage, WTF::move(notification), WTF::move(notificationResources));
@@ -109,14 +111,15 @@ void WebNotificationManagerProxy::show(WebPageProxy* webPage, IPC::Connection& c
 
 bool WebNotificationManagerProxy::showPersistent(const WebsiteDataStore& dataStore, IPC::Connection* connection, const WebCore::NotificationData& notificationData, RefPtr<WebCore::NotificationResources>&& notificationResources)
 {
-    LOG(Notifications, "WebsiteDataStore (%p) asking to show notification (%s)", &dataStore, notificationData.notificationID.toString().utf8().data());
+    LOG_WITH_STREAM(Notifications, stream << "WebsiteDataStore ("_s << &dataStore << ") asking to show notification ("_s << notificationData.notificationID.toString() << ")"_s);
 
     auto notification = WebNotification::createPersistent(notificationData, dataStore.configuration().identifier(), connection);
     return showImpl(nullptr, WTF::move(notification), WTF::move(notificationResources));
 }
 
-bool WebNotificationManagerProxy::showImpl(WebPageProxy* webPage, Ref<WebNotification>&& notification, RefPtr<WebCore::NotificationResources>&& notificationResources)
+bool WebNotificationManagerProxy::showImpl(WebPageProxy* webPage, Ref<WebNotification>&& notificationMoveIn, RefPtr<WebCore::NotificationResources>&& notificationResources)
 {
+    const Ref notification = WTF::move(notificationMoveIn);
     m_globalNotificationMap.set(notification->identifier(), notification->coreNotificationID());
     m_notifications.set(notification->coreNotificationID(), notification);
     return m_provider->show(webPage, notification.get(), WTF::move(notificationResources));
@@ -146,8 +149,7 @@ void WebNotificationManagerProxy::clearNotifications(WebPageProxy* webPage)
 
 void WebNotificationManagerProxy::clearNotifications(WebPageProxy* webPage, const Vector<WTF::UUID>& pageNotificationIDs)
 {
-    Vector<WebNotificationIdentifier> globalNotificationIDs;
-    globalNotificationIDs.reserveInitialCapacity(m_globalNotificationMap.size());
+    Vector<WebNotificationIdentifier> globalNotificationIDs(ReserveCapacityTag { }, m_globalNotificationMap.size());
 
     // We always check page identity.
     // If the set of notification IDs is non-empty, we also check that.
@@ -174,28 +176,28 @@ void WebNotificationManagerProxy::clearNotifications(WebPageProxy* webPage, cons
 
 void WebNotificationManagerProxy::providerDidShowNotification(WebNotificationIdentifier globalNotificationID)
 {
-    auto it = m_globalNotificationMap.find(globalNotificationID);
-    if (it == m_globalNotificationMap.end())
+    auto coreNotificationID = m_globalNotificationMap.getOptional(globalNotificationID);
+    if (!coreNotificationID)
         return;
 
-    RefPtr notification = m_notifications.get(it->value);
+    RefPtr notification = m_notifications.get(*coreNotificationID);
     if (!notification) {
         ASSERT_NOT_REACHED();
         return;
     }
 
-    LOG(Notifications, "Provider did show notification (%s)", notification->coreNotificationID().toString().utf8().data());
+    LOG_WITH_STREAM(Notifications, stream << "Provider did show notification ("_s << notification->coreNotificationID().toString() << ")"_s);
 
     auto connection = notification->sourceConnection();
     if (!connection)
         return;
 
-    connection->send(Messages::WebNotificationManager::DidShowNotification(it->value), 0);
+    connection->send(Messages::WebNotificationManager::DidShowNotification(*coreNotificationID), 0);
 }
 
 static void dispatchDidClickNotification(WebNotification* notification)
 {
-    LOG(Notifications, "Provider did click notification (%s)", notification->coreNotificationID().toString().utf8().data());
+    LOG_WITH_STREAM(Notifications, stream << "Provider did click notification ("_s << notification->coreNotificationID().toString() << ")"_s);
 
     if (!notification)
         return;
@@ -214,11 +216,11 @@ static void dispatchDidClickNotification(WebNotification* notification)
 
 void WebNotificationManagerProxy::providerDidClickNotification(WebNotificationIdentifier globalNotificationID)
 {
-    auto it = m_globalNotificationMap.find(globalNotificationID);
-    if (it == m_globalNotificationMap.end())
+    auto coreNotificationID = m_globalNotificationMap.getOptional(globalNotificationID);
+    if (!coreNotificationID)
         return;
 
-    providerDidClickNotification(it->value);
+    providerDidClickNotification(*coreNotificationID);
 }
 
 void WebNotificationManagerProxy::providerDidClickNotification(const WTF::UUID& coreNotificationID)
@@ -248,11 +250,9 @@ void WebNotificationManagerProxy::providerDidCloseNotifications(API::Array* glob
             if (!dataValue)
                 continue;
 
-            auto span = dataValue->span();
-            if (span.size() != 16)
+            coreNotificationID = WTF::UUID::tryCreate(dataValue->span());
+            if (!coreNotificationID)
                 continue;
-
-            coreNotificationID = WTF::UUID { std::span<const uint8_t, 16> { span } };
         }
 
         ASSERT(coreNotificationID);
@@ -266,16 +266,16 @@ void WebNotificationManagerProxy::providerDidCloseNotifications(API::Array* glob
                 protect(dataStore->networkProcess())->processNotificationEvent(notification->data(), NotificationEventType::Close, [](bool) { });
             else
                 RELEASE_LOG_ERROR(Notifications, "WebsiteDataStore not found from sessionID %" PRIu64 ", dropping notification close", notification->sessionID().toUInt64());
-            return;
+            continue;
         }
 
         m_globalNotificationMap.remove(notification->identifier());
         closedNotifications.append(notification.releaseNonNull());
     }
 
-    for (auto& notification : closedNotifications) {
+    for (auto& notification : borrow(closedNotifications)) {
         if (auto connection = notification->sourceConnection()) {
-            LOG(Notifications, "Provider did close notification (%s)", notification->coreNotificationID().toString().utf8().data());
+            LOG_WITH_STREAM(Notifications, stream << "Provider did close notification ("_s << notification->coreNotificationID().toString() << ")"_s);
             Vector<WTF::UUID> notificationIDs = { notification->coreNotificationID() };
             connection->send(Messages::WebNotificationManager::DidCloseNotifications(notificationIDs), 0);
         }
@@ -294,7 +294,7 @@ static void removePushSubscriptionsForOrigins(const Vector<WebCore::SecurityOrig
 {
     WebsiteDataStore::forEachWebsiteDataStore([&origins](WebsiteDataStore& dataStore) {
         if (dataStore.isPersistent()) {
-            for (auto& origin : origins)
+            for (auto& origin : borrow(origins))
                 protect(dataStore.networkProcess())->removePushSubscriptionsForOrigin(dataStore.sessionID(), origin, [originString = origin.toString()](auto&&) { });
         }
     });
@@ -322,7 +322,7 @@ static Vector<String> apiArrayToSecurityOriginStrings(API::Array* origins)
 
 void WebNotificationManagerProxy::providerDidUpdateNotificationPolicy(const API::SecurityOrigin* origin, bool enabled)
 {
-    RELEASE_LOG(Notifications, "Provider did update notification policy for origin %" SENSITIVE_LOG_STRING " to %d", origin->securityOrigin().toString().utf8().data(), enabled);
+    RELEASE_LOG(Notifications, "Provider did update notification policy for origin %" SENSITIVE_LOG_STRING " to %d", origin->securityOrigin().toString(), enabled);
 
     auto originString = origin->securityOrigin().toString();
     if (originString.isEmpty())
@@ -357,7 +357,7 @@ void WebNotificationManagerProxy::providerDidRemoveNotificationPolicies(API::Arr
 void WebNotificationManagerProxy::getNotifications(const URL& url, const String& tag, PAL::SessionID sessionID, CompletionHandler<void(Vector<NotificationData>&&)>&& callback)
 {
     Vector<Ref<WebNotification>> notifications;
-    for (auto& notification : m_notifications.values()) {
+    for (auto& notification : borrow(m_notifications).values()) {
         auto& data = notification->data();
         if (data.serviceWorkerRegistrationURL != url || data.sourceSession != sessionID)
             continue;

@@ -31,6 +31,7 @@
 #include "InstrumentingAgents.h"
 #include "ResourceUsageThread.h"
 #include <JavaScriptCore/InspectorEnvironment.h>
+#include <wtf/Borrow.h>
 #include <wtf/Stopwatch.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -40,10 +41,10 @@ using namespace Inspector;
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(InspectorCPUProfilerAgent);
 
-InspectorCPUProfilerAgent::InspectorCPUProfilerAgent(PageAgentContext& context)
+InspectorCPUProfilerAgent::InspectorCPUProfilerAgent(WebAgentContext& context)
     : InspectorAgentBase("CPUProfiler"_s, context)
     , m_frontendDispatcher(makeUniqueRef<Inspector::CPUProfilerFrontendDispatcher>(context.frontendRouter))
-    , m_backendDispatcher(Inspector::CPUProfilerBackendDispatcher::create(context.backendDispatcher, this))
+    , m_backendDispatcher(Inspector::CPUProfilerBackendDispatcher::create(protect(context.backendDispatcher), this))
 {
 }
 
@@ -66,13 +67,14 @@ Inspector::Protocol::ErrorStringOr<void> InspectorCPUProfilerAgent::startTrackin
     if (m_tracking)
         return { };
 
-    ResourceUsageThread::addObserver(this, CPU, [this] (const ResourceUsageData& data) {
-        collectSample(data);
+    ResourceUsageThread::addObserver(this, CPU, [weakThis = WeakPtr { *this }] (const ResourceUsageData& data) {
+        if (CheckedPtr agent = weakThis.get())
+            agent->collectSample(data);
     });
 
     m_tracking = true;
 
-    m_frontendDispatcher->trackingStart(protect(environment())->executionStopwatch().elapsedTime().seconds());
+    m_frontendDispatcher->trackingStart(protect(protect(environment())->executionStopwatch())->elapsedTime().seconds());
 
     return { };
 }
@@ -86,7 +88,7 @@ Inspector::Protocol::ErrorStringOr<void> InspectorCPUProfilerAgent::stopTracking
 
     m_tracking = false;
 
-    m_frontendDispatcher->trackingComplete(protect(environment())->executionStopwatch().elapsedTime().seconds());
+    m_frontendDispatcher->trackingComplete(protect(protect(environment())->executionStopwatch())->elapsedTime().seconds());
 
     return { };
 }
@@ -120,7 +122,7 @@ void InspectorCPUProfilerAgent::collectSample(const ResourceUsageData& data)
 
     if (!data.cpuThreads.isEmpty()) {
         auto threads = JSON::ArrayOf<Inspector::Protocol::CPUProfiler::ThreadInfo>::create();
-        for (auto& threadInfo : data.cpuThreads)
+        for (auto& threadInfo : borrow(data.cpuThreads))
             threads->addItem(buildThreadInfo(threadInfo));
         event->setThreads(WTF::move(threads));
     }

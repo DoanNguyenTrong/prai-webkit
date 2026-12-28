@@ -39,10 +39,11 @@ class Navigator;
 class NavigatorAudioSession final : public Supplement<Navigator> {
     WTF_MAKE_TZONE_ALLOCATED(NavigatorAudioSession);
 public:
-    NavigatorAudioSession();
+    NODELETE NavigatorAudioSession();
     ~NavigatorAudioSession();
 
     static Ref<DOMAudioSession> audioSession(Navigator&);
+    static RefPtr<DOMAudioSession> audioSessionIfExists(Navigator&);
 
 private:
     static NavigatorAudioSession* from(Navigator&);

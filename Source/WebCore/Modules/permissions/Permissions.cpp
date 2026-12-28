@@ -55,7 +55,7 @@
 #include "WorkerThread.h"
 #include <JavaScriptCore/HeapCellInlines.h>
 #include <optional>
-#include <wtf/Expected.h>
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/TypeCasts.h>
 #include <wtf/text/WTFString.h>
@@ -110,7 +110,7 @@ NavigatorBase* Permissions::navigator()
 Permissions::~Permissions()
 {
     auto queryPromises = std::exchange(m_queryPromises, { });
-    for (auto& promise : queryPromises.values())
+    for (auto& promise : borrow(queryPromises).values())
         promise->reject(ExceptionCode::AbortError, "Promise was rejected because the browsing context is going away"_s);
 }
 
@@ -125,6 +125,10 @@ static bool isAllowedByPermissionsPolicy(const Document& document, PermissionNam
         return PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::Microphone, document, PermissionsPolicy::ShouldReportViolation::No);
     case PermissionName::StorageAccess:
         return PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::StorageAccess, document, PermissionsPolicy::ShouldReportViolation::No);
+    case PermissionName::LocalNetwork:
+        return PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::LocalNetwork, document, PermissionsPolicy::ShouldReportViolation::No);
+    case PermissionName::LoopbackNetwork:
+        return PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::LoopbackNetwork, document, PermissionsPolicy::ShouldReportViolation::No);
     default:
         return true;
     }
@@ -150,6 +154,12 @@ std::optional<PermissionName> Permissions::toPermissionName(const String& name)
         return PermissionName::Camera;
     if (name == "geolocation"_s)
         return PermissionName::Geolocation;
+    // No "local-network-access" alias: Chromium's pre-split name spans both of these, whose states are
+    // tracked independently, so there is no one state to report.
+    if (name == "local-network"_s)
+        return PermissionName::LocalNetwork;
+    if (name == "loopback-network"_s)
+        return PermissionName::LoopbackNetwork;
     if (name == "microphone"_s)
         return PermissionName::Microphone;
     if (name == "notifications"_s)
@@ -161,7 +171,7 @@ std::optional<PermissionName> Permissions::toPermissionName(const String& name)
     return std::nullopt;
 }
 
-static Expected<PermissionState, Exception> processPermissionQueryResult(std::optional<PermissionState> permissionState, const PermissionDescriptor& permissionDescriptor, const Document& document)
+static std::expected<PermissionState, Exception> processPermissionQueryResult(std::optional<PermissionState> permissionState, const PermissionDescriptor& permissionDescriptor, const Document& document)
 {
     if (!permissionState)
         return makeUnexpected(Exception { ExceptionCode::NotSupportedError, "Permissions::query does not support this API"_s });
@@ -188,8 +198,9 @@ static Expected<PermissionState, Exception> processPermissionQueryResult(std::op
     return *permissionState;
 }
 
-void Permissions::query(JSC::Strong<JSC::JSObject> permissionDescriptorValue, Ref<DeferredPromise>&& promise)
+void Permissions::query(JSC::Strong<JSC::JSObject> permissionDescriptorValue, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     RefPtr context = m_navigator ? m_navigator->scriptExecutionContext() : nullptr;
     if (!context || !context->globalObject()) {
         promise->reject(Exception { ExceptionCode::InvalidStateError, "The context is invalid"_s });
@@ -221,17 +232,18 @@ void Permissions::query(JSC::Strong<JSC::JSObject> permissionDescriptorValue, Re
 
     RefPtr origin = context->securityOrigin();
     auto originData = origin ? origin->data() : SecurityOriginData { };
+    auto topOriginData = context->topOrigin().data();
 
     auto contextIdentifier = context->identifier();
 
     auto promiseIdentifier = PromiseIdentifier::generate();
     m_queryPromises.add(promiseIdentifier, WTF::move(promise));
 
-    auto queryPermissionOnMainThread = [originData = WTF::move(originData).isolatedCopy(), permissionDescriptor, contextIdentifier, source = *source, promiseIdentifier, weakThis = WeakPtr { *this }] (ScriptExecutionContext& mainThreadContext) mutable {
-        ASSERT(isMainThread());
+    auto queryPermissionOnMainThread = [originData = WTF::move(originData), topOriginData = WTF::move(topOriginData), permissionDescriptor, contextIdentifier, source = *source, promiseIdentifier, weakThis = WeakPtr { *this }](ScriptExecutionContext& mainThreadContext) mutable {
+        RELEASE_ASSERT(isMainThread());
 
-        auto& document = downcast<Document>(mainThreadContext);
-        if (!document.page()) {
+        Ref document = downcast<Document>(mainThreadContext);
+        if (!document->page()) {
             ScriptExecutionContext::ensureOnContextThread(contextIdentifier, [weakThis = WTF::move(weakThis), promiseIdentifier](auto&) mutable {
                 RefPtr protectedThis = weakThis;
                 if (!protectedThis)
@@ -243,7 +255,7 @@ void Permissions::query(JSC::Strong<JSC::JSObject> permissionDescriptorValue, Re
         }
 
         if (source == PermissionQuerySource::Window && !isAllowedByPermissionsPolicy(document, permissionDescriptor.name)) {
-            ScriptExecutionContext::ensureOnContextThread(contextIdentifier, [weakThis = WTF::move(weakThis), promiseIdentifier, permissionDescriptor, page = WeakPtr { *document.page() }](auto& context) mutable {
+            ScriptExecutionContext::ensureOnContextThread(contextIdentifier, [weakThis = WTF::move(weakThis), promiseIdentifier, permissionDescriptor, page = WeakPtr { *document->page() }](auto& context) mutable {
                 RefPtr protectedThis = weakThis;
                 if (!protectedThis)
                     return;
@@ -253,10 +265,10 @@ void Permissions::query(JSC::Strong<JSC::JSObject> permissionDescriptorValue, Re
             return;
         }
 
-        auto page = source == PermissionQuerySource::DedicatedWorker || source == PermissionQuerySource::Window ? WeakPtr { *document.page() } : nullptr;
+        RefPtr page = source == PermissionQuerySource::DedicatedWorker || source == PermissionQuerySource::Window ? document->page() : nullptr;
 
-        PermissionController::singleton().query(ClientOrigin { document.topOrigin().data(), WTF::move(originData) }, permissionDescriptor, page, source, [contextIdentifier, permissionDescriptor, weakThis = WTF::move(weakThis), promiseIdentifier, source, page, document = Ref { document }](auto permissionState) mutable {
-            ASSERT(isMainThread());
+        PermissionController::singleton().query(ClientOrigin { WTF::move(topOriginData), WTF::move(originData) }, permissionDescriptor, page, source, [contextIdentifier, permissionDescriptor, weakThis = WTF::move(weakThis), promiseIdentifier, source, weakPage = WeakPtr { page.get() }, document = document.copyRef()](auto permissionState) mutable {
+            RELEASE_ASSERT(isMainThread());
 
             auto result = processPermissionQueryResult(permissionState, permissionDescriptor, document);
             if (!result) {
@@ -270,12 +282,12 @@ void Permissions::query(JSC::Strong<JSC::JSObject> permissionDescriptorValue, Re
                 return;
             }
 
-            ScriptExecutionContext::ensureOnContextThread(contextIdentifier, [weakThis = WTF::move(weakThis), promiseIdentifier, permissionState = *result, permissionDescriptor, source, page = WTF::move(page)](auto& context) mutable {
+            ScriptExecutionContext::ensureOnContextThread(contextIdentifier, [weakThis = WTF::move(weakThis), promiseIdentifier, permissionState = *result, permissionDescriptor, source, weakPage = WTF::move(weakPage)](auto& context) mutable {
                 RefPtr protectedThis = weakThis;
                 if (!protectedThis)
                     return;
                 if (RefPtr promise = protectedThis->m_queryPromises.take(promiseIdentifier))
-                    promise->resolve<IDLInterface<PermissionStatus>>(PermissionStatus::create(context, permissionState, permissionDescriptor, source, WTF::move(page)));
+                    promise->resolve<IDLInterface<PermissionStatus>>(PermissionStatus::create(context, permissionState, permissionDescriptor, source, WTF::move(weakPage)));
             });
         });
     };

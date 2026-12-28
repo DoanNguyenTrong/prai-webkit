@@ -24,15 +24,12 @@
 
 #pragma once
 
+#include <WebCore/CSSCoordinatePair.h>
 #include <WebCore/CSSFillRule.h>
 #include <WebCore/CSSPosition.h>
 #include <WebCore/CSSPrimitiveNumericTypes.h>
 
-namespace WebCore {
-namespace CSS {
-
-// <coordinate-pair> = <length-percentage>{2}
-using CoordinatePair = SpaceSeparatedPoint<LengthPercentage<AllUnzoomed>>;
+namespace WebCore::CSS {
 
 // <by-to> = by | to
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-by-to
@@ -83,7 +80,7 @@ struct RelativeControlPoint {
 
     bool operator==(const RelativeControlPoint&) const = default;
 };
-template<size_t I> const auto& get(const RelativeControlPoint& value)
+template<size_t I> const auto& get(const RelativeControlPoint& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.offset;
@@ -103,7 +100,7 @@ struct AbsoluteControlPoint {
 
     bool operator==(const AbsoluteControlPoint&) const = default;
 };
-template<size_t I> const auto& get(const AbsoluteControlPoint& value)
+template<size_t I> const auto& get(const AbsoluteControlPoint& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.offset;
@@ -116,7 +113,7 @@ template<> struct Serialize<AbsoluteControlPoint> { void operator()(StringBuilde
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-move-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2412816773
 struct MoveCommand {
-    static constexpr auto name = CSSValueMove;
+    static constexpr auto name = CSSValueID::Move;
     using To = ToPosition;
     using By = ByCoordinatePair;
     Variant<To, By> toBy;
@@ -131,7 +128,7 @@ template<> struct Serialize<MoveCommand> { void operator()(StringBuilder&, const
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-line-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2412816773
 struct LineCommand {
-    static constexpr auto name = CSSValueLine;
+    static constexpr auto name = CSSValueID::Line;
     using To = ToPosition;
     using By = ByCoordinatePair;
     Variant<To, By> toBy;
@@ -146,7 +143,7 @@ template<> struct Serialize<LineCommand> { void operator()(StringBuilder&, const
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-hv-line-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2426552611
 struct HLineCommand {
-    static constexpr auto name = CSSValueHline;
+    static constexpr auto name = CSSValueID::Hline;
 
     struct To {
         static constexpr auto affinity = Keyword::To { };
@@ -158,7 +155,7 @@ struct HLineCommand {
     struct By {
         static constexpr auto affinity = Keyword::By { };
 
-        LengthPercentage<AllUnzoomed> offset;
+        LengthPercentage<> offset;
 
         bool operator==(const By&) const = default;
     };
@@ -178,7 +175,7 @@ template<> struct Serialize<HLineCommand> { void operator()(StringBuilder&, cons
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-hv-line-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2426552611
 struct VLineCommand {
-    static constexpr auto name = CSSValueVline;
+    static constexpr auto name = CSSValueID::Vline;
     struct To {
         static constexpr auto affinity = Keyword::To { };
 
@@ -189,7 +186,7 @@ struct VLineCommand {
     struct By {
         static constexpr auto affinity = Keyword::By { };
 
-        LengthPercentage<AllUnzoomed> offset;
+        LengthPercentage<> offset;
 
         bool operator==(const By&) const = default;
     };
@@ -210,7 +207,7 @@ template<> struct Serialize<VLineCommand> { void operator()(StringBuilder&, cons
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-curve-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2412816773
 struct CurveCommand {
-    static constexpr auto name = CSSValueCurve;
+    static constexpr auto name = CSSValueID::Curve;
     struct To {
         static constexpr auto affinity = Keyword::To { };
 
@@ -233,7 +230,7 @@ struct CurveCommand {
 
     bool operator==(const CurveCommand&) const = default;
 };
-template<size_t I> const auto& get(const CurveCommand::To& value)
+template<size_t I> const auto& get(const CurveCommand::To& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.offset;
@@ -242,7 +239,7 @@ template<size_t I> const auto& get(const CurveCommand::To& value)
     if constexpr (I == 2)
         return value.controlPoint2;
 }
-template<size_t I> const auto& get(const CurveCommand::By& value)
+template<size_t I> const auto& get(const CurveCommand::By& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.offset;
@@ -262,7 +259,7 @@ template<> struct Serialize<CurveCommand> { void operator()(StringBuilder&, cons
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-smooth-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2412816773
 struct SmoothCommand {
-    static constexpr auto name = CSSValueSmooth;
+    static constexpr auto name = CSSValueID::Smooth;
     struct To {
         static constexpr auto affinity = Keyword::To { };
 
@@ -283,14 +280,14 @@ struct SmoothCommand {
 
     bool operator==(const SmoothCommand&) const = default;
 };
-template<size_t I> const auto& get(const SmoothCommand::To& value)
+template<size_t I> const auto& get(const SmoothCommand::To& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.offset;
     if constexpr (I == 1)
         return value.controlPoint;
 }
-template<size_t I> const auto& get(const SmoothCommand::By& value)
+template<size_t I> const auto& get(const SmoothCommand::By& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.offset;
@@ -307,12 +304,12 @@ template<> struct Serialize<SmoothCommand> { void operator()(StringBuilder&, con
 // https://drafts.csswg.org/css-shapes-2/#typedef-shape-arc-command
 // Modified by https://github.com/w3c/csswg-drafts/issues/10649#issuecomment-2412816773
 struct ArcCommand {
-    static constexpr auto name = CSSValueArc;
+    static constexpr auto name = CSSValueID::Arc;
     using To = ToPosition;
     using By = ByCoordinatePair;
     Variant<To, By> toBy;
 
-    using SizeOfEllipse = MinimallySerializingSpaceSeparatedSize<LengthPercentage<AllUnzoomed>>;
+    using SizeOfEllipse = MinimallySerializingSpaceSeparatedSize<LengthPercentage<>>;
     SizeOfEllipse size;
 
     ArcSweep arcSweep;
@@ -321,7 +318,7 @@ struct ArcCommand {
 
     bool operator==(const ArcCommand&) const = default;
 };
-template<size_t I> const auto& get(const ArcCommand& value)
+template<size_t I> const auto& get(const ArcCommand& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.toBy;
@@ -356,9 +353,9 @@ struct Shape {
 
     bool operator==(const Shape&) const = default;
 };
-using ShapeFunction = FunctionNotation<CSSValueShape, Shape>;
+using ShapeFunction = FunctionNotation<CSSValueID::Shape, Shape>;
 
-template<size_t I> const auto& get(const Shape& value)
+template<size_t I> const auto& get(const Shape& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.fillRule;
@@ -370,8 +367,7 @@ template<size_t I> const auto& get(const Shape& value)
 
 template<> struct Serialize<Shape> { void operator()(StringBuilder&, const SerializationContext&, const Shape&); };
 
-} // namespace CSS
-} // namespace WebCore
+} // namespace WebCore::CSS
 
 DEFINE_TUPLE_LIKE_CONFORMANCE(WebCore::CSS::ToPosition, 1)
 DEFINE_TUPLE_LIKE_CONFORMANCE(WebCore::CSS::ByCoordinatePair, 1)

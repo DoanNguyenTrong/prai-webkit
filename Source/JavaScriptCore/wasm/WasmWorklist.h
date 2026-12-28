@@ -29,13 +29,13 @@
 
 #if ENABLE(WEBASSEMBLY)
 
-#include <queue>
-
-#include <wtf/AutomaticThread.h>
+#include "HelperThreadPool.h"
+#include <wtf/Condition.h>
+#include <wtf/FixedVector.h>
+#include <wtf/Lock.h>
 #include <wtf/PrintStream.h>
 #include <wtf/PriorityQueue.h>
 #include <wtf/TZoneMalloc.h>
-#include <wtf/Vector.h>
 
 namespace JSC {
 
@@ -45,7 +45,7 @@ namespace Wasm {
 
 class Plan;
 
-class Worklist {
+class Worklist final : public HelperThreadClient {
     WTF_MAKE_TZONE_ALLOCATED(Worklist);
 public:
     Worklist();
@@ -56,19 +56,16 @@ public:
 
     JS_EXPORT_PRIVATE void completePlanSynchronously(Plan&);
 
+    // The queue serves its greatest element, so a greater Priority is more urgent.
     enum class Priority {
-        Shutdown,
-        Synchronous,
+        Preparation,
         Compilation,
-        Preparation
+        Synchronous
     };
 
     void dump(PrintStream&) const;
 
 private:
-    class Thread;
-    friend class Thread;
-
     typedef uint64_t Ticket;
     Ticket nextTicket() { return m_lastGrantedTicket++; }
 
@@ -77,26 +74,41 @@ private:
         Ticket ticket;
         RefPtr<Plan> plan;
 
-        void NODELETE setToNextPriority();
+        NODELETE void setToNextPriority();
     };
 
-    static bool isHigherPriority(const QueueElement& left, const QueueElement& right)
-    {
-        if (left.priority == right.priority)
-            return left.ticket > right.ticket;
-        return left.priority > right.priority;
-    }
+    struct WorkerSlot {
+        // Only modified while holding m_lock.
+        QueueElement element;
+        Condition synchronize;
+    };
 
-    Box<Lock> m_lock;
-    const Ref<AutomaticThreadCondition> m_planEnqueued;
+    bool dequeuePlan(const AbstractLocker&, WorkerSlot&);
+    void runOnSlot(WorkerSlot&);
+
+    TaskResult runOneTask() final;
+    void publishDemand(const AbstractLocker&);
+
+    struct QueueElementIsLowerPriority {
+        NODELETE bool operator()(const QueueElement& left, const QueueElement& right) const
+        {
+            // Within one Priority, the earliest ticket is served first.
+            if (left.priority == right.priority)
+                return left.ticket > right.ticket;
+
+            return left.priority < right.priority;
+        }
+    };
+
+    FixedVector<WorkerSlot> m_slots;
+    Lock m_lock;
     // Technically, this could overflow but that's unlikely. Even if it did, we will just compile things of the same
-    // Priority it the wrong order, which isn't wrong, just suboptimal.
+    // Priority in the wrong order, which isn't wrong, just suboptimal.
     Ticket m_lastGrantedTicket { 0 };
-    PriorityQueue<QueueElement, isHigherPriority, 10> m_queue;
-    Vector<Ref<Thread>> m_threads;
+    PriorityQueue<QueueElement, QueueElementIsLowerPriority, 10> m_queue;
 };
 
-Worklist* NODELETE existingWorklistOrNull();
+NODELETE Worklist* existingWorklistOrNull();
 JS_EXPORT_PRIVATE Worklist& ensureWorklist();
 
 } } // namespace JSC::Wasm

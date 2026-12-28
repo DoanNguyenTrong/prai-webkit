@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010-2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2010-2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -32,6 +32,7 @@
 #include "DisplayListRecorderImpl.h"
 #include "FloatConversion.h"
 #include "FloatRect.h"
+#include "FrameProcessIndicators.h"
 #include "GraphicsLayerAnimation.h"
 #include "GraphicsLayerAnimationValue.h"
 #include "GraphicsLayerAsyncContentsDisplayDelegateCocoa.h"
@@ -43,7 +44,6 @@
 #include "GraphicsLayerTransformAnimationValue.h"
 #include "HTMLVideoElement.h"
 #include "HostingContext.h"
-#include "Image.h"
 #include "Logging.h"
 #include "Model.h"
 #include "PlatformCAAnimationCocoa.h"
@@ -118,7 +118,7 @@ static const unsigned cMaxScaledTiledLayerMemorySize = 1024 * 1024 * 156;
 // of 250ms. So send a very small value instead.
 static const float cAnimationAlmostZeroDuration = 1e-3f;
 
-static bool NODELETE isTransformTypeTransformationMatrix(TransformOperation::Type transformType)
+NODELETE static bool isTransformTypeTransformationMatrix(TransformOperation::Type transformType)
 {
     switch (transformType) {
     case TransformOperation::Type::SkewX:
@@ -136,7 +136,7 @@ static bool NODELETE isTransformTypeTransformationMatrix(TransformOperation::Typ
     }
 }
 
-static bool NODELETE isTransformTypeFloatPoint3D(TransformOperation::Type transformType)
+NODELETE static bool isTransformTypeFloatPoint3D(TransformOperation::Type transformType)
 {
     switch (transformType) {
     case TransformOperation::Type::Scale:
@@ -149,12 +149,12 @@ static bool NODELETE isTransformTypeFloatPoint3D(TransformOperation::Type transf
     }
 }
 
-static bool NODELETE isTransformTypeNumber(TransformOperation::Type transformType)
+NODELETE static bool isTransformTypeNumber(TransformOperation::Type transformType)
 {
     return !isTransformTypeTransformationMatrix(transformType) && !isTransformTypeFloatPoint3D(transformType);
 }
 
-static void NODELETE getTransformFunctionValue(const TransformOperation* transformOp, TransformOperation::Type transformType, float& value)
+NODELETE static void getTransformFunctionValue(const TransformOperation* transformOp, TransformOperation::Type transformType, float& value)
 {
     switch (transformType) {
     case TransformOperation::Type::Rotate:
@@ -185,7 +185,7 @@ static void NODELETE getTransformFunctionValue(const TransformOperation* transfo
     }
 }
 
-static void NODELETE getTransformFunctionValue(const TransformOperation* transformOp, TransformOperation::Type transformType, FloatPoint3D& value)
+NODELETE static void getTransformFunctionValue(const TransformOperation* transformOp, TransformOperation::Type transformType, FloatPoint3D& value)
 {
     switch (transformType) {
     case TransformOperation::Type::Scale:
@@ -231,7 +231,7 @@ static void getTransformFunctionValue(const TransformOperation* transformOp, Tra
     }
 }
 
-static PlatformCAAnimation::ValueFunctionType NODELETE getValueFunctionNameForTransformOperation(TransformOperation::Type transformType)
+NODELETE static PlatformCAAnimation::ValueFunctionType getValueFunctionNameForTransformOperation(TransformOperation::Type transformType)
 {
     // Use literal strings to avoid link-time dependency on those symbols.
     switch (transformType) {
@@ -264,7 +264,7 @@ static PlatformCAAnimation::ValueFunctionType NODELETE getValueFunctionNameForTr
     }
 }
 
-static bool NODELETE animatedPropertyIsTransformOrRelated(AnimatedProperty property)
+NODELETE static bool animatedPropertyIsTransformOrRelated(AnimatedProperty property)
 {
     return property == AnimatedProperty::Transform || property == AnimatedProperty::Translate || property == AnimatedProperty::Scale || property == AnimatedProperty::Rotate;
 }
@@ -286,12 +286,12 @@ static bool animationHasStepsTimingFunction(const GraphicsLayerKeyframeValueList
     return false;
 }
 
-static inline bool NODELETE supportsAcceleratedFilterAnimations()
+NODELETE static inline bool supportsAcceleratedFilterAnimations()
 {
     return true;
 }
 
-static PlatformCALayer::FilterType NODELETE toPlatformCALayerFilterType(GraphicsLayer::ScalingFilter filter)
+NODELETE static PlatformCALayer::FilterType toPlatformCALayerFilterType(GraphicsLayer::ScalingFilter filter)
 {
     switch (filter) {
     case GraphicsLayer::ScalingFilter::Linear:
@@ -314,9 +314,14 @@ bool GraphicsLayer::supportsLayerType(Type type)
     case Type::ScrollContainer:
     case Type::ScrolledContents:
     case Type::TiledBacking:
-        return true;
     case Type::Shape:
         return true;
+    case Type::LayerPortal:
+#if HAVE(CORE_ANIMATION_RELIABLE_PORTAL_SOURCE)
+        return true;
+#else
+        return false;
+#endif
     }
     ASSERT_NOT_REACHED();
     return false;
@@ -392,7 +397,7 @@ Ref<PlatformCAAnimation> GraphicsLayerCA::createPlatformCAAnimation(PlatformCAAn
 
 using LayerDisplayListHashMap = HashMap<const GraphicsLayerCA*, std::pair<FloatRect, Ref<const DisplayList::DisplayList>>>;
 
-static LayerDisplayListHashMap& NODELETE layerDisplayListMap()
+NODELETE static LayerDisplayListHashMap& layerDisplayListMap()
 {
     static NeverDestroyed<LayerDisplayListHashMap> sharedHashMap;
     return sharedHashMap;
@@ -400,6 +405,7 @@ static LayerDisplayListHashMap& NODELETE layerDisplayListMap()
 
 GraphicsLayerCA::GraphicsLayerCA(Type layerType, GraphicsLayerClient& client)
     : GraphicsLayer(layerType, client)
+    , m_tileCoverage(TiledBacking::CoverageForVisibleArea)
     , m_needsFullRepaint(false)
     , m_allowsBackingStoreDetaching(true)
     , m_intersectsCoverageRect(false)
@@ -430,6 +436,9 @@ void GraphicsLayerCA::initialize(Type layerType)
         break;
     case Type::Shape:
         platformLayerType = PlatformCALayer::LayerType::LayerTypeShapeLayer;
+        break;
+    case Type::LayerPortal:
+        platformLayerType = PlatformCALayer::LayerType::LayerTypePortalLayer;
         break;
     case Type::TiledBacking:
         platformLayerType = PlatformCALayer::LayerType::LayerTypeTiledBackingLayer;
@@ -465,7 +474,7 @@ GraphicsLayerCA::~GraphicsLayerCA()
         protect(m_contentsShapeMaskLayer)->setOwner(nullptr);
 
     if (m_shapeMaskLayer)
-        protect(m_shapeMaskLayer)->setOwner(nullptr);
+        m_shapeMaskLayer->setOwner(nullptr);
 
     if (m_structuralLayer)
         protect(m_structuralLayer)->setOwner(nullptr);
@@ -475,6 +484,8 @@ GraphicsLayerCA::~GraphicsLayerCA()
 
     if (m_backdropClippingLayer)
         protect(m_backdropClippingLayer)->setOwner(nullptr);
+
+    m_frameProcessIndicators = nullptr;
 
     removeCloneLayers();
 
@@ -508,6 +519,13 @@ String GraphicsLayerCA::debugName() const
 std::optional<PlatformLayerIdentifier> GraphicsLayerCA::primaryLayerID() const
 {
     return primaryLayer()->layerID();
+}
+
+std::optional<PlatformLayerIdentifier> GraphicsLayerCA::backdropLayerID() const
+{
+    if (m_backdropLayer)
+        return m_backdropLayer->layerID();
+    return std::nullopt;
 }
 
 std::optional<PlatformLayerIdentifier> GraphicsLayerCA::layerIDIgnoringStructuralLayer() const
@@ -777,10 +795,14 @@ void GraphicsLayerCA::setTonemappingEnabled(bool tonemappingEnabled)
 
 void GraphicsLayerCA::setNeedsDisplayIfEDRHeadroomExceeds(float headroom)
 {
-    if (protect(m_layer)->setNeedsDisplayIfEDRHeadroomExceeds(headroom)) {
-        if (!!m_uncommittedChanges)
-            client().notifyFlushRequired(this);
-    }
+    if (beingDestroyed())
+        return;
+
+    if (!protect(m_layer)->setNeedsDisplayIfEDRHeadroomExceeds(headroom))
+        return;
+
+    if (!m_uncommittedChanges)
+        client().notifyFlushRequired(this);
 }
 #endif
 
@@ -944,6 +966,15 @@ bool GraphicsLayerCA::setFilters(const FilterOperations& filterOperations)
     return canCompositeFilters;
 }
 
+void GraphicsLayerCA::setFilterSamplingOutsets(const IntOutsets& outsets)
+{
+    if (outsets == filterSamplingOutsets())
+        return;
+
+    GraphicsLayer::setFilterSamplingOutsets(outsets);
+    noteLayerPropertyChanged(CoverageRectChanged);
+}
+
 bool GraphicsLayerCA::setBackdropFilters(const FilterOperations& filterOperations)
 {
     bool canCompositeFilters = filtersCanBeComposited(filterOperations);
@@ -969,6 +1000,89 @@ void GraphicsLayerCA::setIsBackdropRoot(bool isBackdropRoot)
 {
     GraphicsLayer::setIsBackdropRoot(isBackdropRoot);
     noteLayerPropertyChanged(BackdropRootChanged);
+}
+
+void GraphicsLayerCA::setHidesFromScreenCapture(bool hides)
+{
+    if (hides == hidesFromScreenCapture())
+        return;
+
+    GraphicsLayer::setHidesFromScreenCapture(hides);
+    noteLayerPropertyChanged(HidesFromScreenCaptureChanged);
+}
+
+#if ENABLE(SPATIAL_PORTAL)
+void GraphicsLayerCA::setIsHostedInSpatialPortalScene(bool hosted)
+{
+    if (hosted == isHostedInSpatialPortalScene())
+        return;
+
+    GraphicsLayer::setIsHostedInSpatialPortalScene(hosted);
+    noteLayerPropertyChanged(HostedInSpatialPortalSceneChanged);
+#if ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+    noteEventRegionChangedInSubtree();
+#endif
+}
+
+#if ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+void GraphicsLayerCA::setPortalInteractionLayers(const Vector<PortalInteractionLayer>& layers, Markable<NodeIdentifier> volumetricSceneNodeID)
+{
+    if (layers == m_portalInteractionLayers && volumetricSceneNodeID == m_portalVolumetricSceneNodeID)
+        return;
+
+    m_portalInteractionLayers = layers;
+    m_portalVolumetricSceneNodeID = volumetricSceneNodeID;
+    noteLayerPropertyChanged(PortalInteractionLayersChanged);
+}
+
+void GraphicsLayerCA::noteEventRegionChangedInSubtree()
+{
+    noteLayerPropertyChanged(EventRegionChanged);
+    for (auto& child : children())
+        downcast<GraphicsLayerCA>(child).noteEventRegionChangedInSubtree();
+}
+
+static bool isInHostedSpatialPortalScene(const GraphicsLayer& layer)
+{
+    for (auto* ancestor = &layer; ancestor; ancestor = ancestor->parent()) {
+        if (ancestor->isHostedInSpatialPortalScene())
+            return true;
+    }
+    return false;
+}
+
+void GraphicsLayerCA::updatePortalInteractionLayers()
+{
+    if (m_portalVolumetricSceneNodeID)
+        protect(m_layer)->setPortalInteractionLayers(m_portalInteractionLayers, *m_portalVolumetricSceneNodeID);
+    else if (m_contentsLayerPurpose == ContentsLayerPurpose::HostedModel && m_contentsLayer)
+        protect(m_layer)->setPortalInteractionLayers(m_portalInteractionLayers, m_contentsLayer->layerID());
+}
+#endif
+#endif
+
+void GraphicsLayerCA::setPortalSourceLayer(GraphicsLayer* layer)
+{
+    if (layer == portalSourceLayer())
+        return;
+
+    GraphicsLayer::setPortalSourceLayer(layer);
+    noteLayerPropertyChanged(PortalLayerSourceChanged);
+}
+
+void GraphicsLayerCA::portalSourcePlatformLayerDidChange()
+{
+    noteLayerPropertyChanged(PortalLayerSourceChanged, DontScheduleFlush);
+    client().notifySubsequentFlushRequired(this);
+}
+
+void GraphicsLayerCA::setIsPortalSourceLayer(bool isPortalSourceLayer)
+{
+    if (isPortalSourceLayer == this->isPortalSourceLayer())
+        return;
+
+    GraphicsLayer::setIsPortalSourceLayer(isPortalSourceLayer);
+    noteLayerPropertyChanged(NeedsComputeVisibleAndCoverageRect);
 }
 
 void GraphicsLayerCA::setBackdropFiltersRect(const FloatRoundedRect& backdropFiltersRect)
@@ -1068,6 +1182,34 @@ void GraphicsLayerCA::setContentsClippingRect(const FloatRoundedRect& rect)
     noteLayerPropertyChanged(ContentsRectsChanged);
 }
 
+static bool shapePathsAreEqual(const Path& a, const Path& b)
+{
+    if (a.isEmpty() || b.isEmpty())
+        return a.isEmpty() && b.isEmpty();
+
+    auto* aSegments = a.segmentsIfExists();
+    auto* bSegments = b.segmentsIfExists();
+    return aSegments && bSegments && *aSegments == *bSegments;
+}
+
+void GraphicsLayerCA::setContentsClipShapePath(const Path& path)
+{
+    if (shapePathsAreEqual(contentsClipShapePath(), path))
+        return;
+
+    GraphicsLayer::setContentsClipShapePath(path);
+    noteLayerPropertyChanged(ContentsRectsChanged);
+}
+
+void GraphicsLayerCA::setBackdropFiltersShapePath(const Path& path)
+{
+    if (shapePathsAreEqual(backdropFiltersShapePath(), path))
+        return;
+
+    GraphicsLayer::setBackdropFiltersShapePath(path);
+    noteLayerPropertyChanged(BackdropFiltersRectChanged);
+}
+
 void GraphicsLayerCA::setContentsRectClipsDescendants(bool contentsRectClipsDescendants)
 {
     if (contentsRectClipsDescendants == m_contentsRectClipsDescendants)
@@ -1088,7 +1230,9 @@ void GraphicsLayerCA::setVideoGravity(MediaPlayerVideoGravity gravity)
 
 void GraphicsLayerCA::setShapeLayerPath(const Path& path)
 {
-    // FIXME: need to check for path equality. No bool Path::operator==(const Path&)!.
+    if (!path.isEmpty() && shapeLayerPath().definitelyEqual(path))
+        return;
+
     GraphicsLayer::setShapeLayerPath(path);
     noteLayerPropertyChanged(ShapeChanged);
 }
@@ -1313,17 +1457,13 @@ void GraphicsLayerCA::setContentsToSolidColor(const Color& color)
     noteLayerPropertyChanged(ContentsColorLayerChanged);
 }
 
-void GraphicsLayerCA::setContentsToImage(Image* image)
+void GraphicsLayerCA::setContentsToNativeImage(NativeImage* image)
 {
     if (image) {
-        auto newImage = image->currentNativeImage();
-        if (!newImage)
+        if (m_pendingContentsImage == image)
             return;
 
-        if (m_pendingContentsImage == newImage)
-            return;
-
-        m_pendingContentsImage = WTF::move(newImage);
+        m_pendingContentsImage = image;
         m_contentsLayerPurpose = ContentsLayerPurpose::Image;
         if (!m_contentsLayer)
             noteSublayersChanged();
@@ -1404,9 +1544,20 @@ std::optional<PlatformLayerIdentifier> GraphicsLayerCA::contentsLayerIDForModel(
 
 #endif
 
+std::optional<PlatformLayerIdentifier> GraphicsLayerCA::contentsLayerIDForCanvas() const
+{
+    if (m_contentsLayerPurpose != ContentsLayerPurpose::Canvas || !m_contentsLayer)
+        return std::nullopt;
+    return m_contentsLayer->layerID();
+}
+
 void GraphicsLayerCA::setContentsToPlatformLayer(PlatformLayer* platformLayer, ContentsLayerPurpose purpose)
 {
-    if (m_contentsLayer && platformLayer == protect(m_contentsLayer)->platformLayer())
+    // When platformLayer is non-null, skip if the same layer is already set.
+    // When platformLayer is null, always proceed: a PlatformCALayerRemote also
+    // returns null from platformLayer(), so the naive check would incorrectly
+    // treat a clear request as a no-op, leaving the hardware video sublayer alive.
+    if (platformLayer && m_contentsLayer && platformLayer == protect(m_contentsLayer)->platformLayer())
         return;
 
     // FIXME: The passed in layer might be a raw layer or an externally created
@@ -1454,10 +1605,14 @@ void GraphicsLayerCA::setContentsToModelContext(Ref<ModelContext> modelContext, 
     m_contentsDisplayDelegate = nullptr;
     noteSublayersChanged();
     noteLayerPropertyChanged(ContentsPlatformLayerChanged);
+#if ENABLE(SPATIAL_PORTAL) && ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+    if (!m_portalInteractionLayers.isEmpty() || m_portalVolumetricSceneNodeID)
+        noteLayerPropertyChanged(PortalInteractionLayersChanged);
+#endif
 }
 #endif
 
-#if ENABLE(MODEL_ELEMENT_IMMERSIVE)
+#if ENABLE(MODEL_ELEMENT_IMMERSIVE) || ENABLE(SPATIAL_PORTAL)
 void GraphicsLayerCA::removeModelContents()
 {
     if (!m_contentsLayer)
@@ -1466,6 +1621,10 @@ void GraphicsLayerCA::removeModelContents()
     m_contentsLayer = nullptr;
     noteSublayersChanged();
     noteLayerPropertyChanged(ContentsPlatformLayerChanged);
+#if ENABLE(SPATIAL_PORTAL) && ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+    if (!m_portalInteractionLayers.isEmpty() || m_portalVolumetricSceneNodeID)
+        noteLayerPropertyChanged(PortalInteractionLayersChanged);
+#endif
 }
 #endif
 
@@ -1563,7 +1722,7 @@ void GraphicsLayerCA::layerDidDisplay(PlatformCALayer* layer)
         layerCloneMap = &m_layerClones->contentsLayerClones;
 
     if (layerCloneMap) {
-        for (auto& platformLayerClone : layerCloneMap->values())
+        for (Ref platformLayerClone : layerCloneMap->values())
             platformLayerClone->copyContentsFromLayer(layer);
     }
 }
@@ -1597,6 +1756,9 @@ void GraphicsLayerCA::flushCompositingState(const FloatRect& visibleRect)
     // will be opaque. RenderLayerBacking will force an explicit backdrop root outside
     // of any filters if needed.
     commitState.backdropRootIsOpaque = client().backdropRootIsOpaque(this);
+#if ENABLE(THREADED_ANIMATIONS)
+    commitState.renderingUpdateTimestamp = client().renderingUpdateTimestamp();
+#endif
     m_previousCommittedVisibleRect = visibleRect;
 
 #if PLATFORM(IOS_FAMILY)
@@ -1625,7 +1787,7 @@ void GraphicsLayerCA::flushCompositingStateForThisLayerOnly()
         client().didChangePlatformLayerForLayer(this);
 }
 
-static inline bool NODELETE accumulatesTransform(const GraphicsLayerCA& layer)
+NODELETE static inline bool accumulatesTransform(const GraphicsLayerCA& layer)
 {
     return !layer.masksToBounds() && (layer.preserves3D() || (layer.parent() && layer.parent()->preserves3D()));
 }
@@ -1650,7 +1812,7 @@ bool GraphicsLayerCA::recursiveVisibleRectChangeRequiresFlush(const CommitState&
         return true;
 
     if (rects.coverageRect != m_coverageRect) {
-        if (TiledBacking* tiledBacking = this->tiledBacking()) {
+        if (CheckedPtr tiledBacking = this->tiledBacking()) {
             if (tiledBacking->tilesWouldChangeForCoverageRect(rects.coverageRect))
                 return true;
         }
@@ -1776,13 +1938,18 @@ void GraphicsLayerCA::setContentsScaleLimitingFactor(float factor)
     noteLayerPropertyChanged(ContentsScaleChanged);
 }
 
-GraphicsLayerCA::VisibleAndCoverageRects GraphicsLayerCA::computeVisibleAndCoverageRect(TransformState& state, bool preserves3D, ComputeVisibleRectFlags flags) const
+GraphicsLayerCA::VisibleAndCoverageRects GraphicsLayerCA::computeVisibleAndCoverageRect(TransformState& state, bool preserves3D, ComputeVisibleRectFlags flags, const TransformationMatrix* animatingTransform) const
 {
     FloatPoint position = approximatePosition();
     client().customPositionForVisibleRectComputation(this, position);
 
     TransformationMatrix currentTransform;
     auto transform = [&]() {
+        if (animatingTransform) {
+            currentTransform = *animatingTransform;
+            return layerTransform(position, &currentTransform);
+        }
+
         if ((flags & RespectAnimatingTransforms) && client().getCurrentTransform(this, currentTransform))
             return layerTransform(position, &currentTransform);
 
@@ -1800,16 +1967,54 @@ GraphicsLayerCA::VisibleAndCoverageRects GraphicsLayerCA::computeVisibleAndCover
     if (CheckedPtr backing = this->tiledBacking())
         clipRectForSelf = backing->adjustedTileClipRectForObscuredInsets(clipRectForSelf);
 
-    if (!applyWasClamped && !mapWasClamped)
+    if (isPortalSourceLayer()) {
+        // A portal draws this layer outside of its ancestors' clips, so they don't limit what needs to be painted.
+        if (accumulation == TransformState::FlattenTransform)
+            state.reset(clipRectForSelf, state.isMappingSecondaryQuad() ? std::optional<FloatQuad> { clipRectForSelf } : std::nullopt);
+    } else if (!applyWasClamped && !mapWasClamped)
         clipRectForSelf.intersect(clipRectFromParent);
 
     if (masksToBounds()) {
         ASSERT(accumulation == TransformState::FlattenTransform);
         // Flatten, and replace the quad in the TransformState with one that is clipped to this layer's bounds.
-        if (state.isMappingSecondaryQuad())
+        if (state.isMappingSecondaryQuad()) {
+#if PLATFORM(MAC)
+            bool secondaryMapWasClamped = false;
+            auto secondaryQuad = state.mappedSecondaryQuad(&secondaryMapWasClamped);
+            auto coverageRectForSelf = clipRectForSelf;
+            if (secondaryQuad && !secondaryMapWasClamped && !applyWasClamped)
+                coverageRectForSelf = intersection(secondaryQuad->boundingBox(), FloatRect { { }, m_size });
+            state.reset(clipRectForSelf, coverageRectForSelf);
+#else
             state.reset(clipRectForSelf, clipRectForSelf);
-        else
+#endif
+        } else
             state.reset(clipRectForSelf);
+    }
+
+    // A pixel-moving filter reads pixels beyond the visible rects of this layer, so descendents need backing store there too.
+    // Filters flatten, so this applies even if the parent preserves 3D and the visible rect state is still acumulating.
+    if (auto& samplingOutsets = filterSamplingOutsets(); !samplingOutsets.isZero() && !this->preserves3D()) {
+        bool quadWasClamped = false;
+        bool secondaryQuadWasClamped = false;
+        auto quad = state.mappedQuad(&quadWasClamped);
+        auto secondaryQuad = state.mappedSecondaryQuad(&secondaryQuadWasClamped);
+        if (!quadWasClamped && !secondaryQuadWasClamped) {
+            auto samplingExtent = toFloatBoxExtent(samplingOutsets);
+            auto expandBySamplingExtent = [&](const FloatQuad& mappedQuad) {
+                auto rect = mappedQuad.boundingBox();
+                if (rect.isEmpty())
+                    return FloatQuad { rect };
+                rect.expand(samplingExtent);
+                if (masksToBounds())
+                    rect.intersect({ { }, m_size });
+                return FloatQuad { rect };
+            };
+            if (secondaryQuad)
+                state.reset(expandBySamplingExtent(quad), expandBySamplingExtent(*secondaryQuad));
+            else
+                state.reset(expandBySamplingExtent(quad));
+        }
     }
 
     auto boundsOrigin = m_boundsOrigin;
@@ -1839,11 +2044,11 @@ bool GraphicsLayerCA::adjustCoverageRect(VisibleAndCoverageRects& rects, const F
 
     switch (type()) {
     case Type::PageTiledBacking:
-        coverageRect = tiledBacking()->adjustTileCoverageRectForScrolling(coverageRect, size(), oldVisibleRect, rects.visibleRect, pageScaleFactor() * deviceScaleFactor());
+        coverageRect = protect(tiledBacking())->adjustTileCoverageRectForScrolling(coverageRect, size(), oldVisibleRect, rects.visibleRect, pageScaleFactor() * deviceScaleFactor());
         break;
     case Type::ScrolledContents:
         if (m_layer->usesTiledBackingLayer())
-            coverageRect = tiledBacking()->adjustTileCoverageRectForScrolling(coverageRect, size(), oldVisibleRect, rects.visibleRect, pageScaleFactor() * deviceScaleFactor());
+            coverageRect = protect(tiledBacking())->adjustTileCoverageRectForScrolling(coverageRect, size(), oldVisibleRect, rects.visibleRect, pageScaleFactor() * deviceScaleFactor());
         else {
             // Even if we don't have tiled backing, we want to expand coverage so that contained layers get attached backing store.
             coverageRect = adjustCoverageRectForMovement(coverageRect, oldVisibleRect, rects.visibleRect);
@@ -1852,7 +2057,7 @@ bool GraphicsLayerCA::adjustCoverageRect(VisibleAndCoverageRects& rects, const F
     case Type::Normal:
     case Type::TiledBacking:
         if (m_layer->usesTiledBackingLayer())
-            coverageRect = tiledBacking()->adjustTileCoverageRect(coverageRect, oldVisibleRect, rects.visibleRect, size() != m_sizeAtLastCoverageRectUpdate);
+            coverageRect = protect(tiledBacking())->adjustTileCoverageRect(coverageRect, oldVisibleRect, rects.visibleRect, size() != m_sizeAtLastCoverageRectUpdate);
         break;
     default:
         break;
@@ -1866,6 +2071,90 @@ bool GraphicsLayerCA::adjustCoverageRect(VisibleAndCoverageRects& rects, const F
     rects.coverageRect = coverageRect;
     return true;
 }
+
+#if ENABLE(THREADED_ANIMATIONS)
+bool GraphicsLayerCA::adjustCoverageRectForTransformAnimations(VisibleAndCoverageRects& rects, const TransformState& state, bool accumulateTransform, const CommitState& commitState)
+{
+    // Tile coverage is updated in the Web process while threaded animations for a GraphicsLayerCA
+    // run in the remote layer tree hosted in the UI process. To cater for the immediate needs of those
+    // animations, we compute a set of rects to use to pre-populate tiles happening in the next 100ms.
+    static constexpr auto samplingDuration = 100_ms;
+
+    m_rectsForTransformAnimationTileCoverage.clear();
+
+    if (!m_layer->usesTiledBackingLayer() || !commitState.renderingUpdateTimestamp)
+        return false;
+
+    RefPtr effectStack = acceleratedEffectStack();
+    if (!effectStack)
+        return false;
+
+    Vector<std::pair<Ref<AcceleratedEffect>, Seconds>> transformEffectsAndOriginTimes;
+    for (auto& effect : effectStack->primaryLayerEffects()) {
+        if (!effect->animatesTransformRelatedProperty())
+            continue;
+        // Progress-based timelines don't advance with time, so the effects associated with them can't be anticipated.
+        RefPtr timeline = effect->timeline();
+        auto originTime = timeline ? timeline->originTime() : std::nullopt;
+        if (!originTime)
+            return false;
+        transformEffectsAndOriginTimes.append({ effect, *originTime });
+    }
+
+    if (transformEffectsAndOriginTimes.isEmpty())
+        return false;
+
+    // Evaluate the transform at the start of the rendering update, which precedes the time the current transform
+    // was computed for, and then right after each step the animations will reach over the next few frames.
+    static constexpr auto delayAfterStep = 1_ms;
+    static constexpr unsigned maximumEvaluationCount = 12;
+
+    auto coverageRect = rects.coverageRect;
+    auto startTime = *commitState.renderingUpdateTimestamp;
+    auto anticipationEndTime = startTime + samplingDuration;
+    FloatRect bounds { m_boundsOrigin, size() };
+    std::optional<MonotonicTime> evaluationTime = startTime;
+    for (unsigned i = 0; evaluationTime && i < maximumEvaluationCount; ++i) {
+        auto values = effectStack->baseValues().clone();
+        for (auto& [effect, originTime] : transformEffectsAndOriginTimes)
+            effect->apply(values, evaluationTime->secondsSinceEpoch() - originTime, std::nullopt);
+        auto anticipatedTransform = values.computedTransformationMatrix(bounds);
+        auto anticipatedState = state;
+        auto anticipatedCoverageRect = computeVisibleAndCoverageRect(anticipatedState, accumulateTransform, RespectAnimatingTransforms, &anticipatedTransform).coverageRect;
+
+        if (!anticipatedCoverageRect.isEmpty()) {
+            if (unionRect(coverageRect, anticipatedCoverageRect).area() <= coverageRect.area() + anticipatedCoverageRect.area())
+                coverageRect.unite(anticipatedCoverageRect);
+            else
+                m_rectsForTransformAnimationTileCoverage.append(anticipatedCoverageRect);
+        }
+
+        std::optional<MonotonicTime> nextStepTime;
+        for (auto& [effect, originTime] : transformEffectsAndOriginTimes) {
+            if (auto timeUntilNextStep = effect->timeUntilNextTransformRelatedStep(evaluationTime->secondsSinceEpoch() - originTime, std::nullopt)) {
+                auto effectNextStepTime = *evaluationTime + *timeUntilNextStep;
+                if (!nextStepTime || effectNextStepTime < *nextStepTime)
+                    nextStepTime = effectNextStepTime;
+            }
+        }
+        if (nextStepTime && *nextStepTime <= anticipationEndTime)
+            evaluationTime = *nextStepTime + delayAfterStep;
+        else
+            evaluationTime = std::nullopt;
+    }
+
+    if (!m_rectsForTransformAnimationTileCoverage.isEmpty())
+        addUncommittedChanges(CoverageRectChanged);
+
+    if (rects.coverageRect == coverageRect)
+        return false;
+
+    LOG_WITH_STREAM(Layers, stream << "GraphicsLayerCA " << this << " id " << primaryLayerID() << " adjustCoverageRectForTransformAnimations: coverage rect adjusted from " << rects.coverageRect << " to  " << coverageRect);
+
+    rects.coverageRect = coverageRect;
+    return true;
+}
+#endif
 
 void GraphicsLayerCA::setVisibleAndCoverageRects(const VisibleAndCoverageRects& rects)
 {
@@ -1943,10 +2232,13 @@ void GraphicsLayerCA::recursiveCommitChanges(CommitState& commitState, const Tra
 
     bool accumulateTransform = accumulatesTransform(*this);
     VisibleAndCoverageRects rects = computeVisibleAndCoverageRect(localState, accumulateTransform);
-    if (adjustCoverageRect(rects, m_visibleRect)) {
-        if (state.isMappingSecondaryQuad())
-            localState.setSecondaryQuadInMappedSpace(FloatQuad { rects.coverageRect });
-    }
+    bool coverageRectWasAdjusted = adjustCoverageRect(rects, m_visibleRect);
+#if ENABLE(THREADED_ANIMATIONS)
+    if (adjustCoverageRectForTransformAnimations(rects, state, accumulateTransform, commitState))
+        coverageRectWasAdjusted = true;
+#endif
+    if (coverageRectWasAdjusted && state.isMappingSecondaryQuad())
+        localState.setSecondaryQuadInMappedSpace(FloatQuad { rects.coverageRect });
     setVisibleAndCoverageRects(rects);
 
     if (commitState.ancestorStartedOrEndedTransformAnimation)
@@ -1959,7 +2251,7 @@ void GraphicsLayerCA::recursiveCommitChanges(CommitState& commitState, const Tra
         constexpr auto washFillColor = Color::red.colorWithAlphaByte(50);
         constexpr auto washBorderColor = Color::red.colorWithAlphaByte(100);
         
-        m_visibleTileWashLayer = createPlatformCALayer(PlatformCALayer::LayerTypeLayer, this);
+        lazyInitialize(m_visibleTileWashLayer, createPlatformCALayer(PlatformCALayer::LayerTypeLayer, this));
         m_visibleTileWashLayer->setName(makeString("Visible Tile Wash Layer 0x"_s, hex(reinterpret_cast<uintptr_t>(m_visibleTileWashLayer->platformLayer()), Lowercase)));
         m_visibleTileWashLayer->setAnchorPoint(FloatPoint3D(0, 0, 0));
         m_visibleTileWashLayer->setBorderColor(washBorderColor);
@@ -2031,8 +2323,13 @@ void GraphicsLayerCA::recursiveCommitChanges(CommitState& commitState, const Tra
 
     commitState.totalBackdropFilterArea = childCommitState.totalBackdropFilterArea;
 
-    if (RefPtr replicaLayer = downcast<GraphicsLayerCA>(m_replicaLayer.get()))
+    if (RefPtr replicaLayer = downcast<GraphicsLayerCA>(m_replicaLayer))
         replicaLayer->recursiveCommitChanges(childCommitState, localState, pageScaleFactor, baseRelativePosition, affectedByPageScale);
+
+#if ENABLE(THREADED_ANIMATIONS)
+    if (acceleratedEffectStack())
+        protect(primaryLayer())->setAnimationExtent(animationExtent());
+#endif
 
     if (RefPtr maskLayer = downcast<GraphicsLayerCA>(m_maskLayer.get()))
         maskLayer->commitLayerChangesAfterSublayers(childCommitState);
@@ -2053,9 +2350,9 @@ void GraphicsLayerCA::recursiveCommitChanges(CommitState& commitState, const Tra
         TraceScope tracingScope(DisplayListRecordStart, DisplayListRecordEnd);
         m_displayList = nullptr;
         FloatRect initialClip(boundsOrigin(), size());
-        DisplayList::RecorderImpl context(GraphicsContextState(), initialClip, AffineTransform());
+        Ref context = DisplayList::RecorderImpl::create(initialClip);
         paintGraphicsLayerContents(context, FloatRect(FloatPoint(), size()));
-        m_displayList = context.takeDisplayList();
+        m_displayList = context->takeDisplayList();
     }
 }
 
@@ -2145,16 +2442,16 @@ void GraphicsLayerCA::platformCALayerLayerDisplay(PlatformCALayer* layer)
         delegate->display(*layer);
 }
 
-bool GraphicsLayerCA::platformCALayerNeedsPlatformContext(const PlatformCALayer*) const
-{
-    return client().layerNeedsPlatformContext(*this);
-}
-
 void GraphicsLayerCA::commitLayerTypeChangesBeforeSublayers(CommitState&, float pageScaleFactor, bool& layerTypeChanged)
 {
     SetForScope committingChangesChange(m_isCommittingChanges, true);
 
     bool needTiledLayer = requiresTiledLayer(pageScaleFactor);
+
+#if ENABLE(SPATIAL_SCENE_SELECTION) && HAVE(CORE_ANIMATION_SEPARATED_LAYERS)
+    if (m_isSeparatedImage && client().prefersSpatialSceneLayer())
+        needTiledLayer = false;
+#endif
 
     PlatformCALayer::LayerType currentLayerType = m_layer->layerType();
     PlatformCALayer::LayerType neededLayerType = currentLayerType;
@@ -2266,6 +2563,20 @@ void GraphicsLayerCA::commitLayerChangesBeforeSublayers(CommitState& commitState
     if (m_uncommittedChanges & BackdropRootChanged)
         updateBackdropRoot();
 
+    if (m_uncommittedChanges & HidesFromScreenCaptureChanged)
+        updateHidesFromScreenCapture();
+
+#if ENABLE(SPATIAL_PORTAL)
+    if (m_uncommittedChanges & HostedInSpatialPortalSceneChanged)
+        updatePrimaryLayerHidden();
+#if ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+    if (m_uncommittedChanges & PortalInteractionLayersChanged)
+        updatePortalInteractionLayers();
+#endif
+#endif
+    if (m_uncommittedChanges & PortalLayerSourceChanged)
+        updatePortalLayerSource();
+
     if (m_uncommittedChanges & BackdropFiltersRectChanged)
         updateBackdropFiltersRect();
 
@@ -2305,6 +2616,8 @@ void GraphicsLayerCA::commitLayerChangesBeforeSublayers(CommitState& commitState
     
     if (m_uncommittedChanges & ContentsRectsChanged) // Needs to happen before ChildrenChanged
         updateContentsRects();
+
+    updateAntialiasesEdges(commitState, pageScaleFactor);
 
     if (m_uncommittedChanges & EventRegionChanged)
         updateEventRegion();
@@ -2449,9 +2762,9 @@ void GraphicsLayerCA::updateSublayerList(bool maxLayerDepthReached)
 #ifdef VISIBLE_TILE_WASH
         if (m_visibleTileWashLayer)
             list.append(m_visibleTileWashLayer);
-#else
-        UNUSED_PARAM(list);
 #endif
+        if (m_frameProcessIndicators)
+            m_frameProcessIndicators->appendLayers(list);
     };
 
     auto buildChildLayerList = [&](PlatformCALayerList& list) {
@@ -2497,7 +2810,7 @@ void GraphicsLayerCA::updateGeometry(float pageScaleFactor, const FloatPoint& po
 
     // FIXME: figure out if we really need to pixel align the graphics layer here.
     if (client().needsPixelAligment() && !WTF::isIntegral(pageScaleFactor) && m_drawsContent && !m_masksToBounds)
-        computePixelAlignment(pageScaleFactor, positionRelativeToBase, scaledPosition, scaledAnchorPoint, pixelAlignmentOffset);
+        computePixelAlignment(pageScaleFactor, positionRelativeToBase, scaledPosition, scaledSize, scaledAnchorPoint, pixelAlignmentOffset);
 
     // Update position.
     // Position is offset on the layer by the layer anchor point.
@@ -2538,9 +2851,12 @@ void GraphicsLayerCA::updateGeometry(float pageScaleFactor, const FloatPoint& po
     // Push the layer to device pixel boundary (setPosition()), but move the content back to its original position (setBounds())
     RefPtr layer = m_layer;
     layer->setPosition(adjustedPosition);
-    FloatRect adjustedBounds = FloatRect(FloatPoint(m_boundsOrigin - pixelAlignmentOffset), m_size);
+    FloatRect adjustedBounds = FloatRect(FloatPoint(m_boundsOrigin - pixelAlignmentOffset), scaledSize);
     layer->setBounds(adjustedBounds);
     layer->setAnchorPoint(scaledAnchorPoint);
+
+    if (m_frameProcessIndicators)
+        m_frameProcessIndicators->updateGeometry(adjustedBounds);
 
     if (m_layerClones) {
         for (auto& clone : m_layerClones->primaryLayerClones) {
@@ -2582,7 +2898,7 @@ void GraphicsLayerCA::updateChildrenTransform()
     protect(primaryLayer())->setSublayerTransform(childrenTransform());
 
     if (LayerMap* layerCloneMap = primaryLayerClones()) {
-        for (auto& layer : layerCloneMap->values())
+        for (Ref layer : layerCloneMap->values())
             layer->setSublayerTransform(childrenTransform());
     }
 }
@@ -2592,7 +2908,7 @@ void GraphicsLayerCA::updateMasksToBounds()
     protect(m_layer)->setMasksToBounds(m_masksToBounds);
 
     if (m_layerClones) {
-        for (auto& layer : m_layerClones->primaryLayerClones.values())
+        for (Ref layer : m_layerClones->primaryLayerClones.values())
             layer->setMasksToBounds(m_masksToBounds);
     }
 }
@@ -2608,7 +2924,7 @@ void GraphicsLayerCA::updateContentsVisibility()
         layer->clearContents();
 
         if (m_layerClones) {
-            for (auto& layer : m_layerClones->primaryLayerClones.values())
+            for (Ref layer : m_layerClones->primaryLayerClones.values())
                 layer->setContents(nullptr);
         }
     }
@@ -2616,12 +2932,22 @@ void GraphicsLayerCA::updateContentsVisibility()
     if (RefPtr backdropLayer = m_backdropLayer)
         backdropLayer->setHidden(!m_contentsVisible);
 
-#if HAVE(MATERIAL_HOSTING)
-    if (RefPtr structuralLayer = m_structuralLayer; structuralLayer && structuralLayerPurpose() == StructuralLayerForMaterial)
-        structuralLayer->setHidden(!m_contentsVisible);
-#endif
+    updatePrimaryLayerHidden();
 
     layer->setContentsHidden(!m_contentsVisible);
+}
+
+void GraphicsLayerCA::updatePrimaryLayerHidden()
+{
+    bool hidden = false;
+#if HAVE(MATERIAL_HOSTING)
+    if (m_structuralLayer && structuralLayerPurpose() == StructuralLayerForMaterial)
+        hidden = !m_contentsVisible;
+#endif
+#if ENABLE(SPATIAL_PORTAL)
+    hidden = hidden || isHostedInSpatialPortalScene();
+#endif
+    protect(primaryLayer())->setHidden(hidden);
 }
 
 void GraphicsLayerCA::updateUserInteractionEnabled()
@@ -2641,7 +2967,7 @@ void GraphicsLayerCA::updateContentsOpaque(float pageScaleFactor)
     protect(m_layer)->setOpaque(contentsOpaque);
 
     if (m_layerClones) {
-        for (auto& layer : m_layerClones->primaryLayerClones.values())
+        for (Ref layer : m_layerClones->primaryLayerClones.values())
             layer->setOpaque(contentsOpaque);
     }
 }
@@ -2652,7 +2978,7 @@ void GraphicsLayerCA::updateBackfaceVisibility()
         structuralLayer->setDoubleSided(m_backfaceVisibility);
 
         if (m_layerClones) {
-            for (auto& layer : m_layerClones->structuralLayerClones.values())
+            for (Ref layer : m_layerClones->structuralLayerClones.values())
                 layer->setDoubleSided(m_backfaceVisibility);
         }
     }
@@ -2660,7 +2986,7 @@ void GraphicsLayerCA::updateBackfaceVisibility()
     protect(m_layer)->setDoubleSided(m_backfaceVisibility);
 
     if (m_layerClones) {
-        for (auto& layer : m_layerClones->primaryLayerClones.values())
+        for (Ref layer : m_layerClones->primaryLayerClones.values())
             layer->setDoubleSided(m_backfaceVisibility);
     }
 }
@@ -2729,6 +3055,12 @@ void GraphicsLayerCA::updateBackdropFilters(CommitState& commitState)
         else
 #endif
             backdropLayer->setName(MAKE_STATIC_STRING_IMPL("backdrop"));
+#if ENABLE(THREADED_ANIMATIONS)
+        if (RefPtr effectsStack = acceleratedEffectStack()) {
+            if (!effectsStack->backdropLayerEffects().isEmpty())
+                backdropLayer->setAcceleratedEffectsAndBaseValues(effectsStack->backdropLayerEffects(), effectsStack->baseValues());
+        }
+#endif
     }
 
     Ref backdropLayer = *m_backdropLayer;
@@ -2747,7 +3079,7 @@ void GraphicsLayerCA::updateBackdropFilters(CommitState& commitState)
         backdropLayer->setFilters(m_backdropFilters);
 
     if (m_layerClones) {
-        for (auto& clone : m_layerClones->backdropLayerClones.values()) {
+        for (Ref clone : m_layerClones->backdropLayerClones.values()) {
             clone->setHidden(!m_contentsVisible);
             clone->setBackdropRootIsOpaque(commitState.backdropRootIsOpaque);
             if (shouldSetFilters)
@@ -2773,7 +3105,7 @@ void GraphicsLayerCA::updateBackdropFiltersRect()
 
     auto backdropRectRelativeToBackdropLayer = m_backdropFiltersRect;
     backdropRectRelativeToBackdropLayer.setLocation({ });
-    updateClippingStrategy(*backdropLayer, m_backdropClippingLayer, backdropRectRelativeToBackdropLayer);
+    updateClippingStrategy(*backdropLayer, m_backdropClippingLayer, backdropRectRelativeToBackdropLayer, m_backdropFiltersShapePath);
 
     if (m_layerClones) {
         for (auto& clone : m_layerClones->backdropLayerClones) {
@@ -2785,7 +3117,7 @@ void GraphicsLayerCA::updateBackdropFiltersRect()
             RefPtr<PlatformCALayer> backdropClippingLayerClone = m_layerClones->backdropClippingLayerClones.get(cloneID);
 
             bool hadBackdropClippingLayer = backdropClippingLayerClone;
-            updateClippingStrategy(backdropCloneLayer, backdropClippingLayerClone, backdropRectRelativeToBackdropLayer);
+            updateClippingStrategy(backdropCloneLayer, backdropClippingLayerClone, backdropRectRelativeToBackdropLayer, m_backdropFiltersShapePath);
 
             if (!backdropClippingLayerClone)
                 m_layerClones->backdropClippingLayerClones.remove(cloneID);
@@ -2798,6 +3130,21 @@ void GraphicsLayerCA::updateBackdropFiltersRect()
 void GraphicsLayerCA::updateBackdropRoot()
 {
     protect(m_layer)->setIsBackdropRoot(isBackdropRoot());
+}
+
+void GraphicsLayerCA::updateHidesFromScreenCapture()
+{
+    protect(m_layer)->setHidesFromScreenCapture(hidesFromScreenCapture());
+}
+
+void GraphicsLayerCA::updatePortalLayerSource()
+{
+    if (type() != Type::LayerPortal)
+        return;
+
+    RefPtr source = downcast<GraphicsLayerCA>(portalSourceLayer());
+    RefPtr sourcePlatformLayer = source ? source->layerForSuperlayer() : nullptr;
+    protect(m_layer)->setPortalSourceLayer(sourcePlatformLayer.get());
 }
 
 void GraphicsLayerCA::updateBlendMode()
@@ -2824,7 +3171,7 @@ void GraphicsLayerCA::updateShape()
     protect(m_layer)->setShapePath(m_shapeLayerPath);
 
     if (LayerMap* layerCloneMap = primaryLayerClones()) {
-        for (auto& layer : layerCloneMap->values())
+        for (Ref layer : layerCloneMap->values())
             layer->setShapePath(m_shapeLayerPath);
     }
 }
@@ -2887,7 +3234,7 @@ bool GraphicsLayerCA::updateStructuralLayer()
 
 bool GraphicsLayerCA::ensureStructuralLayer(StructuralLayerPurpose purpose)
 {
-    const LayerChangeFlags structuralLayerChangeFlags = NameChanged
+    LayerChangeFlags structuralLayerChangeFlags = NameChanged
         | GeometryChanged
         | TransformChanged
         | ChildrenTransformChanged
@@ -2899,6 +3246,9 @@ bool GraphicsLayerCA::ensureStructuralLayer(StructuralLayerPurpose purpose)
         | BackdropRootChanged
         | MaskLayerChanged
         | OpacityChanged;
+#if ENABLE(SPATIAL_PORTAL)
+    structuralLayerChangeFlags |= HostedInSpatialPortalSceneChanged;
+#endif
 
     bool structuralLayerChanged = false;
 
@@ -2911,7 +3261,7 @@ bool GraphicsLayerCA::ensureStructuralLayer(StructuralLayerPurpose purpose)
             // If m_layer doesn't have a parent, it means it's the root layer and
             // is likely hosted by something that is not expecting to be changed
             ASSERT(structuralLayer->superlayer());
-            protect(structuralLayer->superlayer())->replaceSublayer(*structuralLayer, *layer);
+            structuralLayer->superlayer()->replaceSublayer(*structuralLayer, *layer);
 
             moveAnimations(structuralLayer.get(), layer.get());
 
@@ -2973,8 +3323,9 @@ bool GraphicsLayerCA::ensureStructuralLayer(StructuralLayerPurpose purpose)
     layer->setTransform(TransformationMatrix());
     layer->setOpacity(1);
     layer->setBlendMode(BlendMode::Normal);
+    layer->setHidden(false);
     if (m_layerClones) {
-        for (auto& cloneLayer : m_layerClones->primaryLayerClones.values()) {
+        for (Ref cloneLayer : m_layerClones->primaryLayerClones.values()) {
             cloneLayer->setPosition(point);
             cloneLayer->setAnchorPoint(anchorPoint);
             cloneLayer->setTransform(TransformationMatrix());
@@ -2982,7 +3333,7 @@ bool GraphicsLayerCA::ensureStructuralLayer(StructuralLayerPurpose purpose)
         }
     }
 
-    moveAnimations(layer.get(), m_structuralLayer.get());
+    moveAnimations(layer.get(), protect(m_structuralLayer).get());
     return true;
 }
 
@@ -3014,7 +3365,7 @@ void GraphicsLayerCA::updateDrawsContent()
     } else {
         layer->clearContents();
         if (m_layerClones) {
-            for (auto& cloneLayer : m_layerClones->primaryLayerClones.values())
+            for (Ref cloneLayer : m_layerClones->primaryLayerClones.values())
                 cloneLayer->setContents(nullptr);
         }
     }
@@ -3023,9 +3374,16 @@ void GraphicsLayerCA::updateDrawsContent()
 void GraphicsLayerCA::updateCoverage(const CommitState& commitState)
 {
     // FIXME: Need to set coverage on clone layers too.
-    if (TiledBacking* backing = tiledBacking()) {
+    if (CheckedPtr backing = tiledBacking()) {
         backing->setVisibleRect(m_visibleRect);
         backing->setCoverageRect(m_coverageRect);
+#if ENABLE(THREADED_ANIMATIONS)
+        // Tiles are revalidated after the coverage is updated, in the same commit.
+        for (auto rect : std::exchange(m_rectsForTransformAnimationTileCoverage, { })) {
+            rect.scale(backing->tilingScaleFactor());
+            backing->prepopulateRect(rect);
+        }
+#endif
     }
 
     RefPtr layer = m_layer;
@@ -3059,7 +3417,7 @@ void GraphicsLayerCA::updateCoverage(const CommitState& commitState)
 
     layer->setBackingStoreAttached(requiresBacking);
     if (m_layerClones) {
-        for (auto& layer : m_layerClones->primaryLayerClones.values())
+        for (Ref layer : m_layerClones->primaryLayerClones.values())
             layer->setBackingStoreAttached(requiresBacking);
     }
 
@@ -3089,33 +3447,44 @@ static Color cloneLayerDebugBorderColor(bool showingBorders)
     return showingBorders ? SRGBA<uint8_t> { 255, 122, 251 } : Color { };
 }
 
+void GraphicsLayerCA::updateFrameProcessIndicators()
+{
+    if (isShowingFrameProcessBorders() && !m_frameProcessIndicators)
+        m_frameProcessIndicators = makeUnique<FrameProcessIndicators>(*this);
+    else if (!isShowingFrameProcessBorders() && m_frameProcessIndicators)
+        m_frameProcessIndicators = nullptr;
+    noteSublayersChanged(DontScheduleFlush);
+}
+
 void GraphicsLayerCA::updateDebugIndicators()
 {
+    updateFrameProcessIndicators();
+
     Color borderColor;
     float width = 0;
 
-    bool showDebugBorders = isShowingDebugBorder() || isShowingFrameProcessBorders();
+    bool showDebugBorders = isShowingDebugBorder();
     if (showDebugBorders)
         getDebugBorderInfo(borderColor, width);
 
-    // Paint repaint counter.
     RefPtr layer = m_layer;
-    layer->setNeedsDisplay();
+    if (isShowingRepaintCounter())
+        layer->setNeedsDisplay();
 
     setLayerDebugBorder(*layer, borderColor, width);
     if (RefPtr contentsLayer = m_contentsLayer)
         setLayerDebugBorder(*contentsLayer, contentsLayerDebugBorderColor(showDebugBorders), contentsLayerBorderWidth);
 
     if (m_layerClones) {
-        for (auto& layer : m_layerClones->primaryLayerClones.values())
+        for (Ref layer : m_layerClones->primaryLayerClones.values())
             setLayerDebugBorder(layer, borderColor, width);
 
         Color cloneLayerBorderColor = cloneLayerDebugBorderColor(showDebugBorders);
-        for (auto& layer : m_layerClones->structuralLayerClones.values())
+        for (Ref layer : m_layerClones->structuralLayerClones.values())
             setLayerDebugBorder(layer, cloneLayerBorderColor, cloneLayerBorderWidth);
 
         Color contentsLayerBorderColor = contentsLayerDebugBorderColor(showDebugBorders);
-        for (auto& layer : m_layerClones->contentsLayerClones.values())
+        for (Ref layer : m_layerClones->contentsLayerClones.values())
             setLayerDebugBorder(layer, contentsLayerBorderColor, contentsLayerBorderWidth);
     }
 }
@@ -3125,7 +3494,7 @@ void GraphicsLayerCA::updateTiles()
     if (!m_layer->usesTiledBackingLayer())
         return;
 
-    tiledBacking()->revalidateTiles();
+    protect(tiledBacking())->revalidateTiles();
 }
 
 void GraphicsLayerCA::updateBackgroundColor()
@@ -3153,17 +3522,18 @@ void GraphicsLayerCA::updateContentsImage()
         Ref contentsLayer = *m_contentsLayer;
         contentsLayer->setMinificationFilter(PlatformCALayer::FilterType::Trilinear);
 
-        if (RefPtr pendingContentsImage = std::exchange(m_pendingContentsImage, nullptr))
-            contentsLayer->setContents(pendingContentsImage->platformImage().get());
+        RefPtr pendingContentsImage = std::exchange(m_pendingContentsImage, nullptr);
+        if (pendingContentsImage)
+            setLayerContentsToNativeImage(contentsLayer, *pendingContentsImage);
         else
-            setLayerContentsToImageBuffer(contentsLayer, m_pendingContentsImageBuffer.get());
+            setLayerContentsToImageBuffer(contentsLayer, protect(m_pendingContentsImageBuffer).get());
 
         if (m_layerClones) {
-            for (auto& layer : m_layerClones->contentsLayerClones.values()) {
-                if (m_pendingContentsImageBuffer)
-                    setLayerContentsToImageBuffer(layer, m_pendingContentsImageBuffer.get());
+            for (Ref layer : m_layerClones->contentsLayerClones.values()) {
+                if (pendingContentsImage)
+                    setLayerContentsToNativeImage(layer, *pendingContentsImage);
                 else
-                    layer->setContents(contentsLayer->contents());
+                    setLayerContentsToImageBuffer(layer, protect(m_pendingContentsImageBuffer).get());
             }
         }
 
@@ -3175,6 +3545,11 @@ void GraphicsLayerCA::updateContentsImage()
         // m_contentsLayer will be removed via updateSublayerList.
         m_contentsLayer = nullptr;
     }
+}
+
+void GraphicsLayerCA::setLayerContentsToNativeImage(PlatformCALayer& layer, NativeImage& image)
+{
+    layer.setContents(image.platformImage().get());
 }
 
 void GraphicsLayerCA::updateContentsPlatformLayer()
@@ -3208,24 +3583,26 @@ void GraphicsLayerCA::updateContentsColorLayer()
     contentsLayer->setBackgroundColor(m_contentsSolidColor);
 
     if (m_layerClones) {
-        for (auto& layer : m_layerClones->contentsLayerClones.values())
+        for (Ref layer : m_layerClones->contentsLayerClones.values())
             layer->setBackgroundColor(m_contentsSolidColor);
     }
 }
 
 // The clipping strategy depends on whether the rounded rect has equal corner radii.
 // roundedRect is in the coordinate space of clippingLayer.
-void GraphicsLayerCA::updateClippingStrategy(PlatformCALayer& clippingLayer, RefPtr<PlatformCALayer>& shapeMaskLayer, const FloatRoundedRect& roundedRect)
+void GraphicsLayerCA::updateClippingStrategy(PlatformCALayer& clippingLayer, RefPtr<PlatformCALayer>& shapeMaskLayer, const FloatRoundedRect& roundedRect, const Path& shapePath)
 {
+    bool hasShapePath = !shapePath.isEmpty();
+
 #if HAVE(CORE_ANIMATION_SEPARATED_LAYERS)
-    if (m_isSeparated && roundedRect.radii().hasEvenCorners() && clippingLayer.bounds() == roundedRect.rect()) {
+    if (!hasShapePath && m_isSeparated && roundedRect.radii().hasEvenCorners() && clippingLayer.bounds() == roundedRect.rect()) {
         m_layer->setCornerRadius(roundedRect.radii().topLeft().width());
         return;
     }
     m_layer->setCornerRadius(0);
 #endif
 
-    if (roundedRect.radii().isUniformCornerRadius() && clippingLayer.bounds() == roundedRect.rect()) {
+    if (!hasShapePath && roundedRect.radii().isUniformCornerRadius() && clippingLayer.bounds() == roundedRect.rect()) {
         clippingLayer.setMaskLayer(nullptr);
         if (shapeMaskLayer) {
             shapeMaskLayer->setOwner(nullptr);
@@ -3251,9 +3628,15 @@ void GraphicsLayerCA::updateClippingStrategy(PlatformCALayer& clippingLayer, Ref
     auto shapeBounds = FloatRect { { }, roundedRect.rect().size() };
     shapeMaskLayer->setBounds(shapeBounds);
     
-    auto localRoundedRect = roundedRect;
-    localRoundedRect.setLocation({ });
-    shapeMaskLayer->setShapeRoundedRect(localRoundedRect);
+    if (hasShapePath) {
+        auto localPath = shapePath;
+        localPath.translate(-toFloatSize(rectLocation));
+        shapeMaskLayer->setShapePath(localPath);
+    } else {
+        auto localRoundedRect = roundedRect;
+        localRoundedRect.setLocation({ });
+        shapeMaskLayer->setShapeRoundedRect(localRoundedRect);
+    }
 
     clippingLayer.setCornerRadius(0);
     RefPtr maskLayer = shapeMaskLayer;
@@ -3268,7 +3651,8 @@ void GraphicsLayerCA::updateContentsRects()
     auto contentBounds = FloatRect { { }, m_contentsRect.size() };
     
     bool gainedOrLostClippingLayer = false;
-    if (m_contentsClippingRect.hasNonZeroRadii() || !m_contentsClippingRect.rect().contains(m_contentsRect)) {
+    if (m_contentsClippingRect.hasNonZeroRadii() || !contentsClipShapePath().isEmpty()
+        || !m_contentsClippingRect.rect().contains(m_contentsRect)) {
         if (!m_contentsClippingLayer) {
             Ref contentsClippingLayer = createPlatformCALayer(PlatformCALayer::LayerType::LayerTypeLayer, this);
             m_contentsClippingLayer = contentsClippingLayer.copyRef();
@@ -3285,7 +3669,7 @@ void GraphicsLayerCA::updateContentsRects()
         contentsClippingLayer->setPosition(m_contentsClippingRect.rect().location());
         contentsClippingLayer->setBounds(m_contentsClippingRect.rect());
         
-        updateClippingStrategy(contentsClippingLayer, m_contentsShapeMaskLayer, m_contentsClippingRect);
+        updateClippingStrategy(contentsClippingLayer, m_contentsShapeMaskLayer, m_contentsClippingRect, contentsClipShapePath());
 
         if (RefPtr contentsLayer = m_contentsLayer; contentsLayer && gainedOrLostClippingLayer) {
             contentsLayer->removeFromSuperlayer();
@@ -3318,7 +3702,7 @@ void GraphicsLayerCA::updateContentsRects()
     }
 
     if (m_layerClones) {
-        for (auto& layer : m_layerClones->contentsLayerClones.values()) {
+        for (Ref layer : m_layerClones->contentsLayerClones.values()) {
             layer->setPosition(m_contentsRect.location());
             layer->setBounds(contentBounds);
         }
@@ -3328,7 +3712,7 @@ void GraphicsLayerCA::updateContentsRects()
             RefPtr<PlatformCALayer> shapeMaskLayerClone = m_layerClones->contentsShapeMaskLayerClones.get(cloneID);
 
             bool hadShapeMask = shapeMaskLayerClone;
-            updateClippingStrategy(Ref { clone.value }, shapeMaskLayerClone, m_contentsClippingRect);
+            updateClippingStrategy(Ref { clone.value }, shapeMaskLayerClone, m_contentsClippingRect, contentsClipShapePath());
 
             if (!shapeMaskLayerClone)
                 m_layerClones->contentsShapeMaskLayerClones.remove(cloneID);
@@ -3340,13 +3724,21 @@ void GraphicsLayerCA::updateContentsRects()
 
 void GraphicsLayerCA::updateEventRegion()
 {
+#if ENABLE(SPATIAL_PORTAL) && ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+    if (!eventRegion().interactionRegions().isEmpty() && isInHostedSpatialPortalScene(*this)) {
+        auto eventRegionWithoutInteractionRegions = eventRegion();
+        eventRegionWithoutInteractionRegions.clearInteractionRegions();
+        protect(m_layer)->setEventRegion(eventRegionWithoutInteractionRegions);
+        return;
+    }
+#endif
     protect(m_layer)->setEventRegion(eventRegion());
 }
 
 #if ENABLE(SCROLLING_THREAD)
 void GraphicsLayerCA::updateScrollingNode()
 {
-    m_layer->setScrollingNodeID(scrollingNodeID());
+    protect(m_layer)->setScrollingNodeID(scrollingNodeID());
 }
 #endif
 
@@ -3723,7 +4115,7 @@ bool GraphicsLayerCA::removeCAAnimationFromLayer(LayerPropertyAnimation& animati
         return false;
     
     layer->removeAnimationForKey(animationID);
-    bug7311367Workaround(m_structuralLayer.get(), transform());
+    bug7311367Workaround(protect(m_structuralLayer).get(), transform());
 
     if (LayerMap* layerCloneMap = animatedLayerClones(animation.m_property)) {
         for (auto& clone : *layerCloneMap) {
@@ -3788,7 +4180,7 @@ void GraphicsLayerCA::updateContentsNeedsDisplay()
         contentsLayer->setNeedsDisplay();
 }
 
-static bool NODELETE isKeyframe(const GraphicsLayerKeyframeValueList& list)
+NODELETE static bool isKeyframe(const GraphicsLayerKeyframeValueList& list)
 {
     return list.size() > 1;
 }
@@ -3845,12 +4237,12 @@ bool GraphicsLayerCA::appendToUncommittedAnimations(const GraphicsLayerKeyframeV
     return true;
 }
 
-static const TransformOperations& NODELETE transformationAnimationValueAt(const GraphicsLayerKeyframeValueList& valueList, unsigned i)
+NODELETE static const TransformOperations& transformationAnimationValueAt(const GraphicsLayerKeyframeValueList& valueList, unsigned i)
 {
     return downcast<GraphicsLayerTransformAnimationValue>(valueList.at(i)).value();
 }
 
-static bool NODELETE hasBig3DRotation(const GraphicsLayerKeyframeValueList& valueList, const TransformOperationsSharedPrimitivesPrefix<TransformOperation::Type>& prefix)
+NODELETE static bool hasBig3DRotation(const GraphicsLayerKeyframeValueList& valueList, const TransformOperationsSharedPrimitivesPrefix<TransformOperation::Type>& prefix)
 {
     // Hardware non-matrix animations are used for every function in the shared primitives prefix.
     // These kind of animations have issues with large rotation angles, so for every function that
@@ -3965,7 +4357,7 @@ bool GraphicsLayerCA::createFilterAnimationsFromKeyframes(const GraphicsLayerKey
 
     int numberOfAnimations = operations.size();
     for (int animationIndex = 0; animationIndex < numberOfAnimations; ++animationIndex) {
-        if (!appendToUncommittedAnimations(valueList, operations[animationIndex], animation, animationName, animationIndex, timeOffset, keyframesShouldUseAnimationWideTimingFunction))
+        if (!appendToUncommittedAnimations(valueList, protect(operations[animationIndex]), animation, animationName, animationIndex, timeOffset, keyframesShouldUseAnimationWideTimingFunction))
             return false;
     }
 
@@ -4036,20 +4428,21 @@ void GraphicsLayerCA::setupAnimation(PlatformCAAnimation* propertyAnim, const Gr
         propertyAnim->setTimingFunction(anim->timingFunction().get());
 }
 
-const TimingFunction& GraphicsLayerCA::timingFunctionForAnimationValue(const GraphicsLayerAnimationValue& animValue, const GraphicsLayerAnimation& anim, bool keyframesShouldUseAnimationWideTimingFunction)
+Ref<const TimingFunction> GraphicsLayerCA::timingFunctionForAnimationValue(const GraphicsLayerAnimationValue& animValue, const GraphicsLayerAnimation& anim, bool keyframesShouldUseAnimationWideTimingFunction)
 {
-    if (keyframesShouldUseAnimationWideTimingFunction && anim.timingFunction()) {
+    if (keyframesShouldUseAnimationWideTimingFunction) {
         // FIXME: https://bugs.webkit.org/show_bug.cgi?id=215918
         // A CSS Transition is the only scenario where Animation::property() will have
         // its mode set to SingleProperty. In this case, we chose not to set set the
         // animation-wide timing function, so we set it on the single keyframe interval
         // to work around a Core Animation limitation.
-        return *anim.timingFunction().unsafeGet();
+        if (RefPtr timingFunction = anim.timingFunction())
+            return timingFunction.releaseNonNull();
     }
-    if (animValue.timingFunction())
-        return *animValue.timingFunction();
-    if (anim.defaultTimingFunctionForKeyframes())
-        return *anim.defaultTimingFunctionForKeyframes().unsafeGet();
+    if (auto* timingFunction = animValue.timingFunction())
+        return *timingFunction;
+    if (RefPtr timingFunction = anim.defaultTimingFunctionForKeyframes())
+        return timingFunction.releaseNonNull();
     return LinearTimingFunction::identity();
 }
 
@@ -4099,7 +4492,7 @@ bool GraphicsLayerCA::setAnimationKeyframes(const GraphicsLayerKeyframeValueList
         }
 
         if (i < (valueList.size() - 1))
-            timingFunctions.append(Ref { timingFunctionForAnimationValue(forwards ? curValue : valueList.at(index - 1), *animation, keyframesShouldUseAnimationWideTimingFunction) });
+            timingFunctions.append(timingFunctionForAnimationValue(forwards ? curValue : valueList.at(index - 1), *animation, keyframesShouldUseAnimationWideTimingFunction));
     }
 
     keyframeAnim->setKeyTimes(keyTimes);
@@ -4209,7 +4602,7 @@ bool GraphicsLayerCA::setTransformAnimationKeyframes(const GraphicsLayerKeyframe
         }
 
         if (i < (valueList.size() - 1))
-            timingFunctions.append(Ref { timingFunctionForAnimationValue(forwards ? curValue : valueList.at(index - 1), *animation, keyframesShouldUseAnimationWideTimingFunction) });
+            timingFunctions.append(timingFunctionForAnimationValue(forwards ? curValue : valueList.at(index - 1), *animation, keyframesShouldUseAnimationWideTimingFunction));
     }
     
     keyframeAnim->setKeyTimes(keyTimes);
@@ -4289,7 +4682,7 @@ bool GraphicsLayerCA::setFilterAnimationKeyframes(const GraphicsLayerKeyframeVal
         }
 
         if (i < (valueList.size() - 1))
-            timingFunctions.append(Ref { timingFunctionForAnimationValue(forwards ? curValue : valueList.at(index - 1), *animation, keyframesShouldUseAnimationWideTimingFunction) });
+            timingFunctions.append(timingFunctionForAnimationValue(forwards ? curValue : valueList.at(index - 1), *animation, keyframesShouldUseAnimationWideTimingFunction));
     }
     
     keyframeAnim->setKeyTimes(keyTimes);
@@ -4297,37 +4690,6 @@ bool GraphicsLayerCA::setFilterAnimationKeyframes(const GraphicsLayerKeyframeVal
     keyframeAnim->setTimingFunctions(timingFunctions, !forwards);
 
     return true;
-}
-
-void GraphicsLayerCA::suspendAnimations(MonotonicTime time)
-{
-    double t = PlatformCALayer::currentTimeToMediaTime(time ? time : MonotonicTime::now());
-    RefPtr primaryLayer = this->primaryLayer();
-    primaryLayer->setSpeed(0);
-    primaryLayer->setTimeOffset(t);
-
-    // Suspend the animations on the clones too.
-    if (LayerMap* layerCloneMap = primaryLayerClones()) {
-        for (auto& layer : layerCloneMap->values()) {
-            layer->setSpeed(0);
-            layer->setTimeOffset(t);
-        }
-    }
-}
-
-void GraphicsLayerCA::resumeAnimations()
-{
-    RefPtr primaryLayer = this->primaryLayer();
-    primaryLayer->setSpeed(1);
-    primaryLayer->setTimeOffset(0);
-
-    // Resume the animations on the clones too.
-    if (LayerMap* layerCloneMap = primaryLayerClones()) {
-        for (auto& layer : layerCloneMap->values()) {
-            layer->setSpeed(1);
-            layer->setTimeOffset(0);
-        }
-    }
 }
 
 PlatformCALayer* GraphicsLayerCA::hostLayerForSublayers() const
@@ -4410,15 +4772,18 @@ void GraphicsLayerCA::updateRootRelativeScale()
 
 void GraphicsLayerCA::updateContentsScale(float pageScaleFactor)
 {
-    float contentsScale = pageScaleFactor * deviceScaleFactor() * m_contentsScaleLimitingFactor;
+    float contentsScale = effectivePageScaleFactorForContentsScale(pageScaleFactor) * deviceScaleFactor() * m_contentsScaleLimitingFactor;
 
     if (isPageTiledBackingLayer() && tiledBacking()) {
         float zoomedOutScale = client().zoomedOutPageScaleFactor() * deviceScaleFactor();
-        tiledBacking()->setZoomedOutContentsScale(zoomedOutScale);
+        protect(tiledBacking())->setZoomedOutContentsScale(zoomedOutScale);
     }
 
     if (auto customScale = client().customContentsScale(*this))
         contentsScale = *customScale;
+
+    if (m_frameProcessIndicators)
+        m_frameProcessIndicators->updateContentsScale(contentsScale);
 
     RefPtr layer = m_layer;
     if (contentsScale == layer->contentsScale())
@@ -4436,6 +4801,26 @@ void GraphicsLayerCA::updateContentsScale(float pageScaleFactor)
 
     if (drawsContent())
         layer->setNeedsDisplay();
+}
+
+void GraphicsLayerCA::updateAntialiasesEdges(CommitState& commitState, float pageScaleFactor)
+{
+    bool isAxisAligned = !commitState.ancestorIsNonAxisAligned && !isRunningTransformAnimation()
+        && (!hasNonIdentityTransform() || (transform().isAffine() && transform().toAffineTransform().preservesAxisAlignment()));
+    if (!isAxisAligned || hasNonIdentityChildrenTransform())
+        commitState.ancestorIsNonAxisAligned = true;
+
+    bool antialiasesEdges = !isAxisAligned || pageScaleFactor == 1 || !client().delegatesScaling();
+
+    auto updateLayer = [&](PlatformCALayer& layer) {
+        layer.setAntialiasesEdges(antialiasesEdges || layer.cornerRadius() || layer.layerType() == PlatformCALayer::LayerType::LayerTypeShapeLayer);
+    };
+
+    updateLayer(*protect(m_layer));
+    if (RefPtr contentsLayer = m_contentsLayer)
+        updateLayer(*contentsLayer);
+    if (RefPtr contentsClippingLayer = m_contentsClippingLayer)
+        updateLayer(*contentsClippingLayer);
 }
 
 void GraphicsLayerCA::updateCustomAppearance()
@@ -4458,15 +4843,19 @@ void GraphicsLayerCA::setShowRepaintCounter(bool showCounter)
         return;
 
     GraphicsLayer::setShowRepaintCounter(showCounter);
+
+    if (RefPtr layer = m_layer)
+        layer->setNeedsDisplay();
+
     noteLayerPropertyChanged(DebugIndicatorsChanged);
 }
 
-void GraphicsLayerCA::setShowFrameProcessBorders(bool showBorders)
+void GraphicsLayerCA::setShowFrameProcessBorders(bool showBorders, unsigned frameDepth, FrameIdentifier frameID)
 {
-    if (showBorders == m_showFrameProcessBorders)
+    if (showBorders == m_showFrameProcessBorders && frameDepth == m_frameProcessIndicatorDepth)
         return;
 
-    GraphicsLayer::setShowFrameProcessBorders(showBorders);
+    GraphicsLayer::setShowFrameProcessBorders(showBorders, frameDepth, frameID);
     noteLayerPropertyChanged(DebugIndicatorsChanged);
 }
 
@@ -4484,6 +4873,17 @@ void GraphicsLayerCA::setAllowsBackingStoreDetaching(bool allowDetaching)
         return;
 
     m_allowsBackingStoreDetaching = allowDetaching;
+    noteLayerPropertyChanged(CoverageRectChanged);
+}
+
+void GraphicsLayerCA::setAnimationExtent(std::optional<FloatRect> animationExtent)
+{
+    auto oldAnimationExtent = this->animationExtent();
+    GraphicsLayer::setAnimationExtent(animationExtent);
+    if (this->animationExtent() == oldAnimationExtent)
+        return;
+
+    // Whether the layer needs backing store depends on the extent, so re-evaluate it at the next flush.
     noteLayerPropertyChanged(CoverageRectChanged);
 }
 
@@ -4505,7 +4905,7 @@ String GraphicsLayerCA::replayDisplayListAsText(OptionSet<DisplayList::AsTextFla
         
         TextStream::GroupScope scope(stream);
         stream.dumpProperty("clip"_s, it->value.first);
-        stream << it->value.second->asText(flags);
+        stream << protect(it->value.second)->asText(flags);
         return stream.release();
         
     }
@@ -4735,6 +5135,14 @@ ASCIILiteral GraphicsLayerCA::layerChangeAsString(LayerChange layerChange)
     case LayerChange::TonemappingEnabledChanged: return "TonemappingEnabledChanged"_s;
 #endif
     case LayerChange::ShadowPathChanged: return "ShadowPathChanged"_s;
+    case LayerChange::HidesFromScreenCaptureChanged: return "HidesFromScreenCaptureChanged"_s;
+#if ENABLE(SPATIAL_PORTAL)
+    case LayerChange::HostedInSpatialPortalSceneChanged: return "HostedInSpatialPortalSceneChanged"_s;
+#endif
+    case LayerChange::PortalLayerSourceChanged: return "PortalLayerSourceChanged"_s;
+#if ENABLE(SPATIAL_PORTAL) && ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+    case LayerChange::PortalInteractionLayersChanged: return "PortalInteractionLayersChanged"_s;
+#endif
     }
     ASSERT_NOT_REACHED();
     return ""_s;
@@ -4768,20 +5176,23 @@ void GraphicsLayerCA::dumpAdditionalProperties(TextStream& textStream, OptionSet
             textStream << indent << "(contentsScale limiting factor " << m_contentsScaleLimitingFactor << ")\n";
     }
 
-    if (tiledBacking() && (options & LayerTreeAsTextOptions::IncludeTileCaches)) {
+    if (CheckedPtr tiledBacking = this->tiledBacking(); tiledBacking && (options & LayerTreeAsTextOptions::IncludeTileCaches)) {
         if (options & LayerTreeAsTextOptions::Debug)
-            textStream << indent << "(tiled backing " << tiledBacking() << ")\n";
+            textStream << indent << "(tiled backing " << tiledBacking.get() << ")\n";
 
-        IntRect tileCoverageRect = tiledBacking()->tileCoverageRect();
+        IntRect tileCoverageRect = tiledBacking->tileCoverageRect();
         textStream << indent << "(tile cache coverage " << tileCoverageRect.x() << ", " << tileCoverageRect.y() << " " << tileCoverageRect.width() << " x " << tileCoverageRect.height() << ")\n";
 
-        IntSize tileSize = tiledBacking()->tileSize();
+        IntSize tileSize = tiledBacking->tileSize();
         textStream << indent << "(tile size " << tileSize.width() << " x " << tileSize.height() << ")\n";
         
-        IntRect gridExtent = tiledBacking()->tileGridExtent();
+        IntRect gridExtent = tiledBacking->tileGridExtent();
         textStream << indent << "(top left tile " << gridExtent.x() << ", " << gridExtent.y() << " tiles grid " << gridExtent.width() << " x " << gridExtent.height() << ")\n";
 
-        textStream << indent << "(in window " << tiledBacking()->isInWindow() << ")\n";
+        textStream << indent << "(in window " << tiledBacking->isInWindow() << ")\n";
+
+        if (tiledBacking->secondaryGridIdentifier())
+            textStream << indent << "(has zoomed-out tile grid 1)\n";
     }
 
     if (options & LayerTreeAsTextOptions::IncludeDeviceScale)
@@ -4794,13 +5205,13 @@ void GraphicsLayerCA::dumpAdditionalProperties(TextStream& textStream, OptionSet
         OptionSet<PlatformLayerTreeAsTextFlags> platformFlags = { PlatformLayerTreeAsTextFlags::IgnoreChildren };
         if (options & LayerTreeAsTextOptions::Debug)
             platformFlags.add(PlatformLayerTreeAsTextFlags::Debug);
-        dumpInnerLayer(textStream, m_structuralLayer.get(), platformFlags);
-        dumpInnerLayer(textStream, m_contentsClippingLayer.get(), platformFlags);
+        dumpInnerLayer(textStream, protect(m_structuralLayer).get(), platformFlags);
+        dumpInnerLayer(textStream, protect(m_contentsClippingLayer).get(), platformFlags);
         dumpInnerLayer(textStream, m_shapeMaskLayer.get(), platformFlags);
-        dumpInnerLayer(textStream, m_backdropClippingLayer.get(), platformFlags);
-        dumpInnerLayer(textStream, m_contentsLayer.get(), platformFlags);
-        dumpInnerLayer(textStream, m_contentsShapeMaskLayer.get(), platformFlags);
-        dumpInnerLayer(textStream, m_backdropLayer.get(), platformFlags);
+        dumpInnerLayer(textStream, protect(m_backdropClippingLayer).get(), platformFlags);
+        dumpInnerLayer(textStream, protect(m_contentsLayer).get(), platformFlags);
+        dumpInnerLayer(textStream, protect(m_contentsShapeMaskLayer).get(), platformFlags);
+        dumpInnerLayer(textStream, protect(m_backdropLayer).get(), platformFlags);
     }
 
     if (options & LayerTreeAsTextOptions::Debug) {
@@ -4812,6 +5223,11 @@ void GraphicsLayerCA::dumpAdditionalProperties(TextStream& textStream, OptionSet
             dumpLayerChangeFlags(textStream, m_uncommittedChanges);
             textStream << ")\n";
         }
+
+#if ENABLE(THREADED_ANIMATIONS)
+        if (RefPtr effectStack = acceleratedEffectStack())
+            textStream << *effectStack;
+#endif
 
         dumpAnimations(textStream, "animations"_s, m_animations);
         dumpAnimations(textStream, "base value animations"_s, m_baseValueTransformAnimations);
@@ -4840,6 +5256,26 @@ void GraphicsLayerCA::setCustomAppearance(CustomAppearance customAppearance)
     noteLayerPropertyChanged(CustomAppearanceChanged);
 }
 
+float GraphicsLayerCA::effectivePageScaleFactorForContentsScale(float pageScaleFactor) const
+{
+#if ENABLE(SPATIAL_SCENE_SELECTION) && HAVE(CORE_ANIMATION_SEPARATED_LAYERS)
+    // Zooming in would otherwise rebuild the separated image's layer, and everything the UI process made from it.
+    if (m_isSeparatedImage && client().prefersSpatialSceneLayer())
+        return std::min(pageScaleFactor, 1.0f);
+#endif
+    return pageScaleFactor;
+}
+
+bool GraphicsLayerCA::sizeRequiresTiledLayer(const FloatSize& size, float pageScaleFactor)
+{
+#if PLATFORM(IOS_FAMILY)
+    int maxPixelDimension { systemMemoryLevel() < cMemoryLevelToUseSmallerPixelDimension ? cMaxPixelDimensionLowMemory : cMaxPixelDimension };
+#else
+    int maxPixelDimension { cMaxPixelDimension };
+#endif
+    return size.width() * pageScaleFactor > maxPixelDimension || size.height() * pageScaleFactor > maxPixelDimension;
+}
+
 bool GraphicsLayerCA::requiresTiledLayer(float pageScaleFactor) const
 {
     if (isTiledBackingLayer())
@@ -4849,12 +5285,7 @@ bool GraphicsLayerCA::requiresTiledLayer(float pageScaleFactor) const
         return false;
 
     // FIXME: catch zero-size height or width here (or earlier)?
-#if PLATFORM(IOS_FAMILY)
-    int maxPixelDimension = systemMemoryLevel() < cMemoryLevelToUseSmallerPixelDimension ? cMaxPixelDimensionLowMemory : cMaxPixelDimension;
-    return m_size.width() * pageScaleFactor > maxPixelDimension || m_size.height() * pageScaleFactor > maxPixelDimension;
-#else
-    return m_size.width() * pageScaleFactor > cMaxPixelDimension || m_size.height() * pageScaleFactor > cMaxPixelDimension;
-#endif
+    return sizeRequiresTiledLayer(m_size, pageScaleFactor);
 }
 
 void GraphicsLayerCA::setTileCoverage(TileCoverage coverage)
@@ -4876,7 +5307,7 @@ void GraphicsLayerCA::changeLayerTypeTo(PlatformCALayer::LayerType newLayerType)
     Ref newLayer = createPlatformCALayer(newLayerType, this);
     m_layer = newLayer.copyRef();
 
-    if (auto* backing = tiledBacking())
+    if (CheckedPtr backing = tiledBacking())
         backing->setTileCoverage(m_tileCoverage);
 
     newLayer->adoptSublayers(*oldLayer);
@@ -4895,7 +5326,7 @@ void GraphicsLayerCA::changeLayerTypeTo(PlatformCALayer::LayerType newLayerType)
         // Skip this step if we don't have a superlayer. This is probably a benign
         // case that happens while restructuring the layer tree, and also occurs with
         // WebKit2 page overlays, which can become tiled but are out-of-tree.
-        protect(oldLayer->superlayer())->replaceSublayer(*oldLayer, newLayer);
+        oldLayer->superlayer()->replaceSublayer(*oldLayer, newLayer);
     }
 
     addUncommittedChanges(ChildrenChanged
@@ -4925,6 +5356,7 @@ void GraphicsLayerCA::changeLayerTypeTo(PlatformCALayer::LayerType newLayerType)
         | SeparatedChanged
 #endif
         | ShadowPathChanged
+        | HidesFromScreenCaptureChanged
 #if ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION) || HAVE(CORE_ANIMATION_SEPARATED_LAYERS)
         | CoverageRectChanged);
 #else
@@ -4932,6 +5364,14 @@ void GraphicsLayerCA::changeLayerTypeTo(PlatformCALayer::LayerType newLayerType)
 
         if (isTiledLayer)
             addUncommittedChanges(CoverageRectChanged);
+#endif
+
+#if ENABLE(SPATIAL_PORTAL)
+    addUncommittedChanges(HostedInSpatialPortalSceneChanged);
+#if ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+    if (!m_portalInteractionLayers.isEmpty())
+        addUncommittedChanges(PortalInteractionLayersChanged);
+#endif
 #endif
 
     adjustContentsScaleLimitingFactor();
@@ -4994,19 +5434,19 @@ void GraphicsLayerCA::ensureCloneLayers(CloneID cloneID, RefPtr<PlatformCALayer>
     if (!m_layerClones)
         m_layerClones = makeUnique<LayerClones>();
 
-    primaryLayer = findOrMakeClone(cloneID, m_layer.get(), m_layerClones->primaryLayerClones, cloneLevel);
-    structuralLayer = findOrMakeClone(cloneID, m_structuralLayer.get(), m_layerClones->structuralLayerClones, cloneLevel);
-    contentsLayer = findOrMakeClone(cloneID, m_contentsLayer.get(), m_layerClones->contentsLayerClones, cloneLevel);
-    contentsClippingLayer = findOrMakeClone(cloneID, m_contentsClippingLayer.get(), m_layerClones->contentsClippingLayerClones, cloneLevel);
-    contentsShapeMaskLayer = findOrMakeClone(cloneID, m_contentsShapeMaskLayer.get(), m_layerClones->contentsShapeMaskLayerClones, cloneLevel);
+    primaryLayer = findOrMakeClone(cloneID, protect(m_layer).get(), m_layerClones->primaryLayerClones, cloneLevel);
+    structuralLayer = findOrMakeClone(cloneID, protect(m_structuralLayer).get(), m_layerClones->structuralLayerClones, cloneLevel);
+    contentsLayer = findOrMakeClone(cloneID, protect(m_contentsLayer).get(), m_layerClones->contentsLayerClones, cloneLevel);
+    contentsClippingLayer = findOrMakeClone(cloneID, protect(m_contentsClippingLayer).get(), m_layerClones->contentsClippingLayerClones, cloneLevel);
+    contentsShapeMaskLayer = findOrMakeClone(cloneID, protect(m_contentsShapeMaskLayer).get(), m_layerClones->contentsShapeMaskLayerClones, cloneLevel);
     shapeMaskLayer = findOrMakeClone(cloneID, m_shapeMaskLayer.get(), m_layerClones->shapeMaskLayerClones, cloneLevel);
-    backdropLayer = findOrMakeClone(cloneID, m_backdropLayer.get(), m_layerClones->backdropLayerClones, cloneLevel);
-    backdropClippingLayer = findOrMakeClone(cloneID, m_backdropClippingLayer.get(), m_layerClones->backdropClippingLayerClones, cloneLevel);
+    backdropLayer = findOrMakeClone(cloneID, protect(m_backdropLayer).get(), m_layerClones->backdropLayerClones, cloneLevel);
+    backdropClippingLayer = findOrMakeClone(cloneID, protect(m_backdropClippingLayer).get(), m_layerClones->backdropClippingLayerClones, cloneLevel);
 }
 
 void GraphicsLayerCA::clearClones(LayerMap& layerMap)
 {
-    for (auto& layer : layerMap.values())
+    for (Ref layer : layerMap.values())
         layer->setOwner(nullptr);
 }
 
@@ -5205,22 +5645,34 @@ void GraphicsLayerCA::noteChangesForScaleSensitiveProperties()
     noteLayerPropertyChanged(GeometryChanged | ContentsScaleChanged | ContentsOpaqueChanged);
 }
 
+static float boundsLengthForStorePixels(float pixels, float contentsScale)
+{
+    float length = pixels / contentsScale;
+    while (length > 0 && std::ceil(contentsScale * length) > pixels)
+        length = std::nextafterf(length, 0);
+    return length;
+}
+
 void GraphicsLayerCA::computePixelAlignment(float pageScale, const FloatPoint& positionRelativeToBase,
-    FloatPoint& position, FloatPoint3D& anchorPoint, FloatSize& alignmentOffset) const
+    FloatPoint& position, FloatSize& size, FloatPoint3D& anchorPoint, FloatSize& alignmentOffset) const
 {
     FloatRect baseRelativeBounds(positionRelativeToBase, m_size);
     FloatRect scaledBounds = baseRelativeBounds;
     float contentsScale = pageScale * deviceScaleFactor();
     // Scale by the page scale factor to compute the screen-relative bounds.
     scaledBounds.scale(contentsScale);
-    // Round to integer boundaries.
-    FloatRect alignedBounds = encloseRectToDevicePixels(LayoutRect(scaledBounds), deviceScaleFactor());
-    
+
+    FloatPoint alignedLocationInPixels { std::round(scaledBounds.x()), std::round(scaledBounds.y()) };
+
+    FloatSize alignedSizeInPixels { std::ceil(scaledBounds.maxX()) - std::floor(scaledBounds.x()), std::ceil(scaledBounds.maxY()) - std::floor(scaledBounds.y()) };
+
     // Convert back to layer coordinates.
-    alignedBounds.scale(1 / contentsScale);
+    FloatRect alignedBounds { alignedLocationInPixels.scaled(1 / contentsScale),
+        FloatSize { boundsLengthForStorePixels(alignedSizeInPixels.width(), contentsScale), boundsLengthForStorePixels(alignedSizeInPixels.height(), contentsScale) } };
 
     alignmentOffset = baseRelativeBounds.location() - alignedBounds.location();
     position = m_position - alignmentOffset;
+    size = alignedBounds.size();
 
     // Now we have to compute a new anchor point which compensates for rounding.
     float anchorPointX = m_anchorPoint.x();
@@ -5286,7 +5738,7 @@ double GraphicsLayerCA::backingStoreMemoryEstimate() const
     // contentsLayer is given to us, so we don't really know anything about its contents.
     // FIXME: ignores layer clones.
     
-    if (TiledBacking* tiledBacking = this->tiledBacking())
+    if (CheckedPtr tiledBacking = this->tiledBacking())
         return tiledBacking->retainedTileBackingStoreMemory();
 
     if (!backingStoreAttached())
@@ -5306,16 +5758,15 @@ Vector<GraphicsLayer::AcceleratedAnimationForTesting> GraphicsLayerCA::accelerat
             animations.append({
                 .property = acceleratedEffectPropertyIDAsString(property),
                 .speed = effect.playbackRate(),
-                .isThreaded = true,
-                .hasHighImpact = effect.hasHighImpact()
+                .isThreaded = true
             });
         }
     };
 
     if (RefPtr effectsStack = acceleratedEffectStack()) {
-        for (auto& effect : effectsStack->primaryLayerEffects())
+        for (Ref effect : effectsStack->primaryLayerEffects())
             addAcceleratedEffect(effect.get());
-        for (auto& effect : effectsStack->backdropLayerEffects())
+        for (Ref effect : effectsStack->backdropLayerEffects())
             addAcceleratedEffect(effect.get());
     }
 #endif
@@ -5327,15 +5778,13 @@ Vector<GraphicsLayer::AcceleratedAnimationForTesting> GraphicsLayerCA::accelerat
             animations.append({
                 .property = animatedPropertyIDAsString(animation.m_property),
                 .speed = caAnimation->speed(),
-                .isThreaded = false,
-                .hasHighImpact = false
+                .isThreaded = false
             });
         } else {
             animations.append({
                 .property = animatedPropertyIDAsString(animation.m_property),
                 .speed = (animation.m_playState == PlayState::Playing || animation.m_playState == PlayState::PlayPending) ? 1.0 : 0.0,
-                .isThreaded = false,
-                .hasHighImpact = false
+                .isThreaded = false
             });
         }
     }

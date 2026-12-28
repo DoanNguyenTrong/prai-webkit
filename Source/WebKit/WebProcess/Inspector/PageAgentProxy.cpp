@@ -32,20 +32,32 @@
 #include "config.h"
 #include "PageAgentProxy.h"
 
+#include "EmulationManager.h"
 #include "ProxyingPageAgentMessages.h"
+#include "WebInspectorBackend.h"
 #include "WebPage.h"
 #include "WebProcess.h"
+#include <WebCore/DOMWrapperWorld.h>
 #include <WebCore/Document.h>
+#include <WebCore/DocumentLoader.h>
+#include <WebCore/DocumentView.h>
 #include <WebCore/ElementInlines.h>
+#include <WebCore/FloatRect.h>
 #include <WebCore/FrameDestructionObserverInlines.h>
 #include <WebCore/FrameInlines.h>
+#include <WebCore/FrameLoader.h>
 #include <WebCore/FrameTree.h>
 #include <WebCore/HTMLFrameOwnerElement.h>
 #include <WebCore/HTMLNames.h>
+#include <WebCore/InspectorBackendClient.h>
 #include <WebCore/InspectorIdentifierRegistry.h>
+#include <WebCore/InstrumentingAgents.h>
+#include <WebCore/LayoutRect.h>
 #include <WebCore/LocalFrameInlines.h>
+#include <WebCore/LocalFrameView.h>
 #include <WebCore/Page.h>
 #include <WebCore/PageInspectorController.h>
+#include <WebCore/RenderObjectInlines.h>
 #include <WebCore/SecurityOrigin.h>
 #include <WebCore/SecurityOriginData.h>
 #include <wtf/Stopwatch.h>
@@ -70,7 +82,7 @@ PageAgentProxy::~PageAgentProxy()
     // Clear the enabledPageProxy slot on our InstrumentingAgents so a later frame commit
     // doesn't dereference this freed proxy from InspectorInstrumentation. Mirrors
     // FrameNetworkAgentProxy::~FrameNetworkAgentProxy().
-    disable();
+    std::ignore = disable();
 }
 
 void PageAgentProxy::didCreateFrontendAndBackend()
@@ -79,7 +91,7 @@ void PageAgentProxy::didCreateFrontendAndBackend()
 
 void PageAgentProxy::willDestroyFrontendAndBackend(Inspector::DisconnectReason)
 {
-    disable();
+    std::ignore = disable();
 }
 
 CommandResult<void> PageAgentProxy::enable()
@@ -102,7 +114,7 @@ CommandResult<void> PageAgentProxy::disable()
     return { };
 }
 
-void PageAgentProxy::domContentEventFired()
+void PageAgentProxy::domContentEventFired(LocalFrame& frame)
 {
     Ref inspectedPage = m_inspectedPage.get();
 
@@ -110,11 +122,11 @@ void PageAgentProxy::domContentEventFired()
     double timestamp = stopwatch->elapsedTime().seconds();
 
     protect(WebProcess::singleton().parentProcessConnection())->send(
-        Messages::ProxyingPageAgent::DomContentEventFired(timestamp),
+        Messages::ProxyingPageAgent::DomContentEventFired(timestamp, frame.frameID()),
         m_page->identifier());
 }
 
-void PageAgentProxy::loadEventFired()
+void PageAgentProxy::loadEventFired(LocalFrame& frame)
 {
     Ref inspectedPage = m_inspectedPage.get();
 
@@ -122,7 +134,7 @@ void PageAgentProxy::loadEventFired()
     double timestamp = stopwatch->elapsedTime().seconds();
 
     protect(WebProcess::singleton().parentProcessConnection())->send(
-        Messages::ProxyingPageAgent::LoadEventFired(timestamp),
+        Messages::ProxyingPageAgent::LoadEventFired(timestamp, frame.frameID()),
         m_page->identifier());
 }
 
@@ -148,11 +160,18 @@ void PageAgentProxy::frameNavigated(LocalFrame& frame)
             name = ownerElement->attributeWithoutSynchronization(WebCore::HTMLNames::idAttr);
     }
 
-    // Send the committed document's ScriptExecutionContextIdentifier as the loaderId; the
-    // UIProcess derives the deterministic, hosting-process-qualified protocol loaderId string
-    // from it (consistent across processes, unlike the per-process IdentifierRegistry loaderId).
-    // See webkit.org/b/308895.
-    auto loaderId = document->identifier();
+    // Send the loaderId for the just-committed DocumentLoader. The registry memoizes one string
+    // per loader, so this matches the id the network path already reported for the same loader.
+    Ref inspectedPage = m_inspectedPage.get();
+    Ref registry = inspectedPage->inspectorController().identifierRegistry();
+    RefPtr documentLoader = frame.loader().documentLoader();
+    auto loaderId = registry->loaderId(documentLoader.get());
+
+    // The frameId reported to the frontend is computed in the UIProcess from the FrameIdentifier
+    // below, so nothing in this process assigns one. Register the frame here so that commands the
+    // in-process agents still serve (Page.getResourceContent, Page.searchInResource, and the CSS and
+    // DOM commands that take a frameId) can resolve it through frameForId() / assertFrame().
+    registry->registerFrame(frame);
 
     RefPtr connection = WebProcess::singleton().parentProcessConnection();
     if (!connection)
@@ -169,6 +188,20 @@ void PageAgentProxy::frameDetached(LocalFrame& frame)
         return;
     connection->send(
         Messages::ProxyingPageAgent::FrameDetached(frame.frameID()),
+        m_page->identifier());
+}
+
+void PageAgentProxy::navigatedWithinDocument(LocalFrame& frame)
+{
+    RefPtr document = frame.document();
+    if (!document)
+        return;
+
+    RefPtr connection = WebProcess::singleton().parentProcessConnection();
+    if (!connection)
+        return;
+    connection->send(
+        Messages::ProxyingPageAgent::NavigatedWithinDocument(frame.frameID(), document->url(), document->baseURL()),
         m_page->identifier());
 }
 
@@ -194,28 +227,96 @@ void PageAgentProxy::applyUserAgentOverride(String&)
 {
 }
 
-void PageAgentProxy::applyEmulatedMedia(AtomString&)
+void PageAgentProxy::applyEmulatedMedia(AtomString& media)
 {
+    // Surface the emulated media type forwarded from the UIProcess so this process's media query
+    // evaluation matches the non-Site-Isolation InspectorPageAgent. Read the override straight from
+    // the WebProcess-side EmulationManager the backend owns, rather than caching a per-proxy copy.
+    RefPtr page = m_page.get();
+    if (!page)
+        return;
+
+    RefPtr backend = page->inspector(WebPage::LazyCreationPolicy::UseExistingOnly);
+    if (!backend)
+        return;
+
+    if (const auto& emulatedMedia = backend->emulationManager().overrides().emulatedMedia)
+        media = AtomString { *emulatedMedia };
 }
 
-void PageAgentProxy::didClearWindowObjectInWorld(LocalFrame&, DOMWrapperWorld&)
+String PageAgentProxy::bootstrapScriptToEvaluate(DOMWrapperWorld& world)
 {
+    if (&world != &mainThreadNormalWorldSingleton())
+        return { };
+
+    if (m_bootstrapScript.isEmpty())
+        return { };
+
+    // The main-frame process's enabled InspectorPageAgent evaluates its own copy, received through the page target.
+    if (Ref { m_instrumentingAgents.get() }->enabledPageAgent())
+        return { };
+
+    return m_bootstrapScript;
 }
 
-void PageAgentProxy::didPaint(RenderObject&, const LayoutRect&)
+void PageAgentProxy::didPaint(RenderObject& renderer, const LayoutRect& rect)
 {
+    if (!m_showPaintRects)
+        return;
+
+    // The main-frame process has a real, enabled InspectorPageAgent that already drew this paint via
+    // the enabledPageAgent() branch in didPaintImpl; drawing again here would double-flash it. This
+    // proxy only draws where no real page agent is enabled -- the cross-origin subframe processes.
+    Ref agents = m_instrumentingAgents.get();
+    if (agents->enabledPageAgent())
+        return;
+
+    Ref inspectedPage = m_inspectedPage.get();
+    auto* client = inspectedPage->inspectorController().inspectorBackendClient();
+    if (!client)
+        return;
+
+    RefPtr view = renderer.document().view();
+    if (!view)
+        return;
+
+    // Scope to this frame's local root: the overlay for that root is attached to its own compositing
+    // tree, so sibling local roots in one process each flash independently.
+    Ref rootFrame = view->frame().rootFrame();
+    RefPtr rootView = rootFrame->view();
+    if (!rootView)
+        return;
+
+    // Draw in the local root's contents coordinate space. The overlay's layer lives inside the local
+    // root's scrolled-contents layer, which the compositor already offsets by -scrollPosition.
+    // contentsToRootView() maps out of the painting frame through its same-process ancestors and stops
+    // at the local root, so mapping back with the local root's rootViewToContents() applies each frame's
+    // offset and scroll position exactly once. Do NOT remap through the main frame (it is a RemoteFrame here).
+    auto absoluteQuad = renderer.localToAbsoluteQuad(FloatQuad { rect });
+    auto rootContentsQuad = rootView->rootViewToContents(view->contentsToRootView(absoluteQuad));
+    client->showPaintRect(rootFrame.get(), snappedIntRect(LayoutRect(rootContentsQuad.boundingBox())));
 }
 
 void PageAgentProxy::didLayout()
 {
+    setFrameHighlightsNeedDisplay();
 }
 
 void PageAgentProxy::didScroll()
 {
+    setFrameHighlightsNeedDisplay();
 }
 
 void PageAgentProxy::didRecalculateStyle()
 {
+    setFrameHighlightsNeedDisplay();
+}
+
+void PageAgentProxy::setFrameHighlightsNeedDisplay()
+{
+    Ref inspectedPage = m_inspectedPage;
+    if (auto* client = inspectedPage->inspectorController().inspectorBackendClient())
+        client->setFrameHighlightsNeedDisplay();
 }
 
 } // namespace WebKit

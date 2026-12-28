@@ -56,20 +56,18 @@ JSString* jsTypeStringForValue(JSGlobalObject*, JSValue);
 bool jsTypeofIsObject(JSGlobalObject*, JSValue);
 bool jsTypeofIsFunction(JSGlobalObject*, JSValue);
 
-JSString* jsString(JSGlobalObject*, const String&, JSString*);
-JSString* jsString(JSGlobalObject*, JSString*, const String&);
+JSString* jsString(JSGlobalObject*, StringImpl*, JSString*);
+JSString* jsString(JSGlobalObject*, JSString*, StringImpl*);
 JSString* jsString(JSGlobalObject*, JSString*, JSString*);
 JSString* jsString(JSGlobalObject*, JSString*, JSString*, JSString*);
-JSString* jsString(JSGlobalObject*, const String&, const String&);
-JSString* jsString(JSGlobalObject*, const String&, const String&, const String&);
+JSString* jsString(JSGlobalObject*, StringImpl*, StringImpl*);
+JSString* jsString(JSGlobalObject*, StringImpl*, StringImpl*, StringImpl*);
 JSValue jsStringFromRegisterArray(JSGlobalObject*, Register*, unsigned count);
 
 JSBigIntComparisonResult compareBigInt(JSValue, JSValue);
 JSBigIntComparisonResult compareBigIntToOtherPrimitive(JSGlobalObject*, JSBigInt*, JSValue);
-JSBigIntComparisonResult compareBigInt32ToOtherPrimitive(JSGlobalObject*, int32_t, JSValue);
 bool bigIntCompareResult(JSBigIntComparisonResult, JSBigIntComparisonMode);
 bool bigIntCompare(JSGlobalObject*, JSValue, JSValue, JSBigIntComparisonMode);
-bool toPrimitiveNumeric(JSGlobalObject*, JSValue, JSValue&, double&);
 
 template<bool leftFirst>
 bool jsLess(JSGlobalObject*, JSValue, JSValue);
@@ -80,7 +78,7 @@ JSValue jsAddNonNumber(JSGlobalObject*, JSValue, JSValue);
 JSValue jsAdd(JSGlobalObject*, JSValue, JSValue);
 
 template<typename DoubleOperation, typename BigIntOp>
-JSValue arithmeticBinaryOp(JSGlobalObject*, JSValue, JSValue, DoubleOperation&&, BigIntOp&&, ASCIILiteral);
+JSValue arithmeticBinaryOp(JSGlobalObject*, JSValue, JSValue, NOESCAPE const DoubleOperation&, NOESCAPE const BigIntOp&, ASCIILiteral);
 
 JSValue jsSub(JSGlobalObject*, JSValue, JSValue);
 JSValue jsMul(JSGlobalObject*, JSValue, JSValue);
@@ -98,7 +96,7 @@ JSValue jsRShift(JSGlobalObject*, JSValue, JSValue);
 JSValue jsURShift(JSGlobalObject*, JSValue, JSValue);
 
 template<typename Int32Operation, typename BigIntOp>
-JSValue bitwiseBinaryOp(JSGlobalObject*, JSValue, JSValue, Int32Operation&&, BigIntOp&&, ASCIILiteral);
+JSValue bitwiseBinaryOp(JSGlobalObject*, JSValue, JSValue, NOESCAPE const Int32Operation&, NOESCAPE const BigIntOp&, ASCIILiteral);
 JSValue jsBitwiseAnd(JSGlobalObject*, JSValue, JSValue);
 JSValue jsBitwiseOr(JSGlobalObject*, JSValue, JSValue);
 JSValue jsBitwiseXor(JSGlobalObject*, JSValue, JSValue);

@@ -36,7 +36,7 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(GraphicsContextSwitcher);
 
-std::unique_ptr<GraphicsContextSwitcher> GraphicsContextSwitcher::create(GraphicsContext& destinationContext, const FloatRect& sourceImageRect, const DestinationColorSpace& colorSpace, RefPtr<Filter>&& filter, FilterResults* results)
+std::unique_ptr<GraphicsContextSwitcher> GraphicsContextSwitcher::create(GraphicsContext& destinationContext, const FloatRect& sourceImageRect, const ColorSpace& colorSpace, RefPtr<Filter>&& filter, FilterResults* results)
 {
     if (filter && filter->filterRenderingModes().contains(FilterRenderingMode::GraphicsContext))
         return makeUnique<TransparencyLayerContextSwitcher>(destinationContext, sourceImageRect, WTF::move(filter));
@@ -47,6 +47,11 @@ std::unique_ptr<GraphicsContextSwitcher> GraphicsContextSwitcher::create(Graphic
 GraphicsContextSwitcher::GraphicsContextSwitcher(RefPtr<Filter>&& filter)
     : m_filter(WTF::move(filter))
 {
+}
+
+const Filter* GraphicsContextSwitcher::filter() const
+{
+    return m_filter.get();
 }
 
 } // namespace WebCore

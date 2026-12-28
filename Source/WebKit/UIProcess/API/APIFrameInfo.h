@@ -27,7 +27,11 @@
 
 #include "APIObject.h"
 #include "FrameInfoData.h"
+#include "FrameStateSnapshot.h"
 #include <WebCore/ResourceRequest.h>
+#include <WebCore/SecurityOriginData.h>
+#include <wtf/URL.h>
+#include <wtf/WeakPtr.h>
 
 namespace WebCore {
 class SecurityOriginData;
@@ -47,30 +51,47 @@ class SecurityOrigin;
 class FrameInfo final : public ObjectImpl<Object::Type::FrameInfo> {
 public:
     static Ref<FrameInfo> create(WebKit::FrameInfoData&&);
+
     virtual ~FrameInfo();
 
-    bool isMainFrame() const { return m_data.isMainFrame; }
-    bool isLocalFrame() const { return m_data.frameType == WebKit::FrameType::Local; }
-    const WebCore::ResourceRequest& request() const LIFETIME_BOUND { return m_data.request; }
-    const WebCore::SecurityOriginData& securityOrigin() const LIFETIME_BOUND { return m_data.securityOrigin; }
+    bool isMainFrame() const { return m_stateSnapshot.isMainFrame; }
+    const WTF::URL& url() const LIFETIME_BOUND { return m_stateSnapshot.url; }
+    const WebCore::SecurityOriginData& securityOrigin() const LIFETIME_BOUND { return m_stateSnapshot.securityOrigin; }
+    const WebCore::SecurityOriginData& topOrigin() const LIFETIME_BOUND { return m_stateSnapshot.topOrigin; }
     Ref<FrameHandle> handle() const;
     WebKit::WebPageProxy* page();
     const WebKit::WebPageProxy* page() const;
     RefPtr<FrameHandle> parentFrameHandle() const;
     Markable<WebCore::ScriptExecutionContextIdentifier> documentID() const { return m_data.documentID; }
-    ProcessID processID() const { return m_data.processID; }
+    ProcessID processID() const { return m_stateSnapshot.processID; }
     bool isFocused() const { return m_data.isFocused; }
     bool errorOccurred() const { return m_data.errorOccurred; }
-    WTF::String title() const;
+    WTF::String title() const { return m_stateSnapshot.title; }
+    const WebCore::CertificateInfo& certificateInfo() const LIFETIME_BOUND { return m_stateSnapshot.certificateInfo; }
 
     const WebKit::FrameInfoData& frameInfoData() const LIFETIME_BOUND { return m_data; }
 
 private:
     FrameInfo(WebKit::FrameInfoData&&);
 
+    static WebKit::FrameStateSnapshot stateSnapshot(const WebKit::FrameInfoData&);
+
     const WebKit::FrameInfoData m_data;
-};
+    const WebKit::FrameStateSnapshot m_stateSnapshot;
+} DERIVED_CLASS_SWIFT_SHARED_REFERENCE(refFrameInfo, derefFrameInfo);
 
 } // namespace API
+
+#if !ENABLE(SWIFT_BASE_CLASS_ANNOTATIONS)
+inline void refFrameInfo(API::FrameInfo* WTF_NONNULL obj)
+{
+    obj->ref();
+}
+
+inline void derefFrameInfo(API::FrameInfo* WTF_NONNULL obj)
+{
+    obj->deref();
+}
+#endif
 
 SPECIALIZE_TYPE_TRAITS_API_OBJECT(FrameInfo);

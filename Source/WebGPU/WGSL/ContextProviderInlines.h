@@ -31,26 +31,38 @@
 namespace WGSL {
 
 template<typename Value>
-ContextProvider<Value>::Context::Context(const Context *const parent)
+ContextProvider<Value>::Context::Context(const Context* parent, const ContextMap* fallbackMap)
     : m_parent(parent)
+    , m_fallbackMap(fallbackMap)
 {
 }
 
+inline StringImpl* contextLookupKey(StringImpl* name) { return name; }
+inline StringImpl* contextLookupKey(const AST::Identifier& name) { return name.id(); }
+
 template<typename Value>
-const Value* ContextProvider<Value>::Context::lookup(const String& name) const
+template<typename Name>
+const Value* ContextProvider<Value>::Context::lookup(const Name& name) const
 {
-    auto it = m_map.find(name);
-    if (it != m_map.end())
-        return &it->value;
+    if (!m_map.isEmpty()) {
+        auto it = m_map.find(contextLookupKey(name));
+        if (it != m_map.end())
+            return &it->value;
+    }
     if (m_parent)
         return m_parent->lookup(name);
+    if (m_fallbackMap) {
+        auto it = m_fallbackMap->find(contextLookupKey(name));
+        if (it != m_fallbackMap->end())
+            return &it->value;
+    }
     return nullptr;
 }
 
 template<typename Value>
-const Value* ContextProvider<Value>::Context::add(const String& name, const Value& value)
+const Value* ContextProvider<Value>::Context::add(RefPtr<StringImpl>&& name, const Value& value)
 {
-    auto result = m_map.add(name, value);
+    auto result = m_map.add(WTF::move(name), value);
     if (!result.isNewEntry) [[unlikely]]
         return nullptr;
     return &result.iterator->value;
@@ -60,34 +72,47 @@ template<typename Value>
 ContextProvider<Value>::ContextScope::ContextScope(ContextProvider<Value>* provider)
     : m_provider(*provider)
     , m_previousContext(provider->m_context)
+    , m_scopeContext(m_previousContext)
 {
-    m_provider.m_contexts.append(std::unique_ptr<Context>(new Context { m_previousContext }));
-    m_provider.m_context = m_provider.m_contexts.last().get();
+    m_provider.m_context = &m_scopeContext;
+}
+
+template<typename Value>
+ContextProvider<Value>::ContextScope::ContextScope(ContextProvider<Value>* provider, const ContextMap* fallbackMap)
+    : m_provider(*provider)
+    , m_previousContext(provider->m_context)
+    , m_scopeContext(m_previousContext, fallbackMap)
+{
+    m_provider.m_context = &m_scopeContext;
 }
 
 template<typename Value>
 ContextProvider<Value>::ContextScope::~ContextScope()
 {
     m_provider.m_context = m_previousContext;
-    m_provider.m_contexts.removeLast();
 }
 
 template<typename Value>
-ContextProvider<Value>::ContextProvider()
+ContextProvider<Value>::ContextProvider(const ContextMap* fallbackMap)
     : m_context(nullptr)
-    , m_contexts()
-    , m_globalScope(this)
+    , m_globalScope(this, fallbackMap)
 {
 }
 
 template<typename Value>
-auto ContextProvider<Value>::introduceVariable(const String& name, const Value& value) -> const Value*
+const Value* ContextProvider<Value>::introduceVariable(RefPtr<StringImpl>&& name, const Value& value)
 {
-    return m_context->add(name, value);
+    return m_context->add(WTF::move(name), value);
 }
 
 template<typename Value>
-auto ContextProvider<Value>::readVariable(const String& name) const -> const Value*
+auto ContextProvider<Value>::readVariable(StringImpl* name) const -> const Value*
+{
+    return m_context->lookup(name);
+}
+
+template<typename Value>
+auto ContextProvider<Value>::readVariable(const AST::Identifier& name) const -> const Value*
 {
     return m_context->lookup(name);
 }

@@ -32,7 +32,6 @@
 #include "DocumentLoader.h"
 #include "DocumentPage.h"
 #include "DocumentQuirks.h"
-#include "EventLoop.h"
 #include "EventNames.h"
 #include "HTMLMediaElement.h"
 #include "JSDOMPromiseDeferred.h"
@@ -49,7 +48,9 @@
 #include "PageGroup.h"
 #include "PlatformMediaSessionManager.h"
 #include "Settings.h"
+#include "TaskSource.h"
 #include "UserMediaController.h"
+#include <wtf/Borrow.h>
 #include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/JSONValues.h>
 #include <wtf/SortedArrayMap.h>
@@ -64,7 +65,7 @@ static uint64_t nextLogIdentifier()
 }
 
 #if !RELEASE_LOG_DISABLED
-static WTFLogChannel& NODELETE logChannel()
+NODELETE static WTFLogChannel& logChannel()
 {
     return LogMedia;
 }
@@ -93,7 +94,7 @@ static PlatformMediaSession::RemoteControlCommandType platformCommandForMediaSes
     return map.get(action, PlatformMediaSession::RemoteControlCommandType::NoCommand);
 }
 
-static std::optional<std::pair<PlatformMediaSession::RemoteControlCommandType, PlatformMediaSession::RemoteCommandArgument>> NODELETE platformCommandForMediaSessionAction(const MediaSessionActionDetails& actionDetails)
+NODELETE static std::optional<std::pair<PlatformMediaSession::RemoteControlCommandType, PlatformMediaSession::RemoteCommandArgument>> platformCommandForMediaSessionAction(const MediaSessionActionDetails& actionDetails)
 {
     PlatformMediaSession::RemoteControlCommandType command = PlatformMediaSession::RemoteControlCommandType::NoCommand;
     PlatformMediaSession::RemoteCommandArgument argument;
@@ -137,6 +138,9 @@ static std::optional<std::pair<PlatformMediaSession::RemoteControlCommandType, P
         command = PlatformMediaSession::RemoteControlCommandType::NextTrackCommand;
         break;
     case MediaSessionAction::Settrack:
+#if ENABLE(MEDIA_SESSION_CALL_TO_ACTION)
+    case MediaSessionAction::CallToAction:
+#endif
     case MediaSessionAction::Hangup:
     case MediaSessionAction::Enterpictureinpicture:
         // Not supported at present.
@@ -174,9 +178,10 @@ Ref<MediaSession> MediaSession::create(Navigator& navigator)
 }
 
 MediaSession::MediaSession(Navigator& navigator)
-    : ActiveDOMObject(navigator.scriptExecutionContext())
+    : ActiveDOMObject(protect(navigator.scriptExecutionContext()))
     , m_navigator(navigator)
     , m_platformSession { PlatformMediaSession::create(*this) }
+    , m_logger(Document::sharedLogger())
 #if ENABLE(MEDIA_SESSION_COORDINATOR)
     , m_coordinator(MediaSessionCoordinator::create(protect(navigator.scriptExecutionContext()).get()))
 #endif
@@ -184,7 +189,6 @@ MediaSession::MediaSession(Navigator& navigator)
     if (RefPtr document = this->document())
         m_needsYouTubeCaptionsQuirk = document->quirks().needsYouTubeCaptionsQuirk();
 
-    m_logger = Document::sharedLogger();
     m_logIdentifier = nextLogIdentifier();
 #if PLATFORM(COCOA)
     if (RefPtr document = navigator.document())
@@ -201,7 +205,7 @@ MediaSession::~MediaSession()
     if (m_metadata)
         protect(m_metadata)->resetMediaSession();
     if (m_defaultMetadata)
-        protect(m_defaultMetadata)->resetMediaSession();
+        m_defaultMetadata->resetMediaSession();
 }
 
 void MediaSession::suspend(ReasonForSuspension reason)
@@ -251,12 +255,12 @@ void MediaSession::setReadyState(MediaSessionReadyState state)
 #endif
 
 #if ENABLE(MEDIA_SESSION_PLAYLIST)
-ExceptionOr<void> MediaSession::setPlaylist(ScriptExecutionContext& context, Vector<Ref<MediaMetadata>>&& playlist)
+ExceptionOr<void> MediaSession::setPlaylist(ScriptExecutionContext& context, Vector<Ref<MediaMetadata>>&& playlistMoveIn)
 {
+    const auto playlist = WTF::move(playlistMoveIn);
     ALWAYS_LOG(LOGIDENTIFIER);
 
-    Vector<Ref<MediaMetadata>> resolvedPlaylist;
-    resolvedPlaylist.reserveInitialCapacity(playlist.size());
+    Vector<Ref<MediaMetadata>> resolvedPlaylist(ReserveCapacityTag { }, playlist.size());
 
     for (auto& entry : playlist) {
         auto resolvedEntry = MediaMetadata::create(context, { entry->metadata() });
@@ -281,19 +285,28 @@ void MediaSession::setPlaybackState(MediaSessionPlaybackState state)
 
     updateReportedPosition();
 
-    if (state == MediaSessionPlaybackState::Playing)
-        m_platformSession->clientWillBeginPlayback([] (bool) { });
-    else if (m_playbackState == MediaSessionPlaybackState::Playing)
+    if (state == MediaSessionPlaybackState::Playing) {
+        // Registers this session in the manager's sessions() set synchronously, the same way
+        // HTMLMediaElement::playInternal() already does — independent of whether the admission below
+        // ever completes, so beginInterruption()'s forEachSession() can find this session immediately,
+        // not just once its (now always asynchronous) admission settles.
+        m_platformSession->setActive(true);
+        m_platformSession->clientWillBeginPlayback();
+    } else if (m_playbackState == MediaSessionPlaybackState::Playing)
         m_platformSession->clientWillPausePlayback();
 
     m_playbackState = state;
     notifyPlaybackStateObservers();
 }
 
+#if ENABLE(MEDIA_SESSION_CALL_TO_ACTION)
+ExceptionOr<void> MediaSession::setActionHandler(MediaSessionAction action, RefPtr<MediaSessionActionHandler>&& handler, MediaSessionActionHandlerOptions&& options)
+#else
 ExceptionOr<void> MediaSession::setActionHandler(MediaSessionAction action, RefPtr<MediaSessionActionHandler>&& handler)
+#endif
 {
-#if ENABLE(MEDIA_STREAM)
     RefPtr document = this->document();
+#if ENABLE(MEDIA_STREAM)
     if (document && !document->settings().mediaSessionCaptureToggleAPIEnabled() && (action == MediaSessionAction::Togglecamera || action == MediaSessionAction::Togglemicrophone || action == MediaSessionAction::Togglescreenshare || action == MediaSessionAction::Voiceactivity))
         return Exception { ExceptionCode::TypeError, makeString("Argument 1 ('action') to MediaSession.setActionHandler must be a value other than '"_s, convertEnumerationToString(action), "'"_s) };
 
@@ -306,14 +319,25 @@ ExceptionOr<void> MediaSession::setActionHandler(MediaSessionAction action, RefP
         document->setShouldListenToVoiceActivity(!!handler);
 #endif
 
-    if (RefPtr document = this->document(); document && !document->settings().mediaSessionExtendedActionsEnabled() && (action == MediaSessionAction::Hangup || action == MediaSessionAction::Previousslide || action == MediaSessionAction::Nextslide || action == MediaSessionAction::Enterpictureinpicture))
+    if (document && !document->settings().mediaSessionExtendedActionsEnabled() && (action == MediaSessionAction::Hangup || action == MediaSessionAction::Previousslide || action == MediaSessionAction::Nextslide || action == MediaSessionAction::Enterpictureinpicture))
         return Exception { ExceptionCode::TypeError, makeString("Argument 1 ('action') to MediaSession.setActionHandler must be a value other than '"_s, convertEnumerationToString(action), "'"_s) };
+
+#if ENABLE(MEDIA_SESSION_CALL_TO_ACTION)
+    if (document && !document->settings().mediaSessionCallToActionEnabled() && action == MediaSessionAction::CallToAction)
+        return Exception { ExceptionCode::TypeError, makeString("Argument 1 ('action') to MediaSession.setActionHandler must be a value other than '"_s, convertEnumerationToString(action), "'"_s) };
+#endif
 
     RefPtr sessionManager = this->sessionManager();
     if (!sessionManager)
         ERROR_LOG(LOGIDENTIFIER, "NULL session manager");
     if (handler) {
         ALWAYS_LOG(LOGIDENTIFIER, "adding ", action);
+#if ENABLE(MEDIA_SESSION_CALL_TO_ACTION)
+        if (action == MediaSessionAction::CallToAction) {
+            m_callToActionLabel = options.label;
+            ALWAYS_LOG(LOGIDENTIFIER, "call to action label ", m_callToActionLabel);
+        }
+#endif
         {
             Locker lock { m_actionHandlersLock };
             m_actionHandlers.set(action, handler.releaseNonNull());
@@ -384,14 +408,14 @@ bool MediaSession::callActionHandler(const MediaSessionActionDetails& actionDeta
     MediaSessionActionDetails effectiveActionDetails = actionDetails;
     {
         Locker lock { m_actionHandlersLock };
-        handler = m_actionHandlers.get(actionDetails.action);
+        handler = copy(m_actionHandlers.get(actionDetails.action));
         if (!handler) {
             if (actionDetails.action == MediaSessionAction::Nexttrack) {
-                handler = m_actionHandlers.get(MediaSessionAction::Nextslide);
+                handler = copy(m_actionHandlers.get(MediaSessionAction::Nextslide));
                 if (handler)
                     effectiveActionDetails.action = MediaSessionAction::Nextslide;
             } else if (actionDetails.action == MediaSessionAction::Previoustrack) {
-                handler = m_actionHandlers.get(MediaSessionAction::Previousslide);
+                handler = copy(m_actionHandlers.get(MediaSessionAction::Previousslide));
                 if (handler)
                     effectiveActionDetails.action = MediaSessionAction::Previousslide;
             }
@@ -483,25 +507,25 @@ void MediaSession::metadataUpdated(const MediaMetadata& metadata)
 
 bool MediaSession::hasObserver(MediaSessionObserver& observer) const
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     return m_observers.contains(observer);
 }
 
 void MediaSession::addObserver(MediaSessionObserver& observer)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     m_observers.add(observer);
 }
 
 void MediaSession::removeObserver(MediaSessionObserver& observer)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     m_observers.remove(observer);
 }
 
 void MediaSession::forEachObserver(NOESCAPE const Function<void(MediaSessionObserver&)>& apply)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     Ref protectedThis { *this };
     m_observers.forEach(apply);
 }
@@ -544,7 +568,21 @@ RefPtr<HTMLMediaElement> MediaSession::activeMediaElement() const
     if (!page)
         return nullptr;
 
-    return page->bestMediaElementForRemoteControls(MediaElementSession::PlaybackControlsPurpose::MediaSession, document.get());
+    // Each Now Playing eligibility check during one remote controls selection asks for this, and the answer cannot change
+    // until the selection ends, so search the page once per selection instead of once per media element.
+    RefPtr manager = page->mediaSessionManagerIfExists();
+    auto selectionIdentifier = manager ? manager->remoteControlsSelectionIdentifier() : 0;
+    if (selectionIdentifier && selectionIdentifier == m_activeMediaElementSelectionIdentifier)
+        return m_activeMediaElementForSelection.get();
+
+    if (manager)
+        manager->didSearchPageForActiveMediaElement();
+    RefPtr element = page->bestMediaElementForRemoteControls(MediaElementSession::PlaybackControlsPurpose::MediaSession, document.get());
+    if (selectionIdentifier) {
+        m_activeMediaElementSelectionIdentifier = selectionIdentifier;
+        m_activeMediaElementForSelection = element.get();
+    }
+    return element;
 }
 
 void MediaSession::updateReportedPosition()
@@ -582,8 +620,7 @@ static Vector<URL> fallbackArtwork(DocumentLoader* loader)
     if (!size)
         return { };
 
-    Vector<URL> images;
-    images.reserveInitialCapacity(size);
+    Vector<URL> images(ReserveCapacityTag { }, size);
     for (const auto& icon : loader->linkIcons()) {
         if (icon.url.protocolIsInHTTPFamily())
             images.append(icon.url);
@@ -603,12 +640,18 @@ void MediaSession::updateNowPlayingInfo(NowPlayingInfo& info)
     if (!m_defaultArtworkAttempted && (!m_metadata || m_metadata->artwork().isEmpty())) {
         m_defaultArtworkAttempted = true;
         if (auto images = fallbackArtwork(document() ? protect(document()->loader()) : nullptr); images.size())
-            m_defaultMetadata = MediaMetadata::create(*this, WTF::move(images));
+            lazyInitialize(m_defaultMetadata, MediaMetadata::create(*this, WTF::move(images)));
     }
 
     if (RefPtr metadataWithImage = m_metadata && m_metadata->artworkImage() ? m_metadata : (m_defaultMetadata && m_defaultMetadata->artworkImage() ? m_defaultMetadata : nullptr)) {
-        ASSERT(metadataWithImage->artworkImage()->data(), "An image must always have associated data");
-        info.metadata.artwork = { { metadataWithImage->artworkSrc(), protect(metadataWithImage->artworkImage())->mimeType(), metadataWithImage->artworkImage() } };
+        auto& artworkImage = *metadataWithImage->artworkImage();
+        Ref image = artworkImage.image;
+        ASSERT(image->data(), "An image must always have associated data");
+        info.metadata.artwork = { {
+            .src = metadataWithImage->artworkSrc(),
+            .mimeType = image->mimeType(),
+            .image = image->nativeImage(artworkImage.descriptor),
+        } };
     }
     if (m_metadata) {
         info.metadata.title = m_metadata->title();
@@ -643,14 +686,15 @@ void MediaSession::updateCaptureState(bool isActive, DOMPromiseDeferred<void>&& 
     }
 
     controller->updateCaptureState(*document, isActive, kind, [weakDocument = WeakPtr { document.get() }, promise = WTF::move(promise)] (auto&& exception) mutable {
-        RefPtr protectedDocument = weakDocument.get();
-        if (!protectedDocument)
+        RefPtr document = weakDocument;
+        if (!document)
             return;
-        protectedDocument->eventLoop().queueTask(TaskSource::MediaElement, [promise = WTF::move(promise), exception = WTF::move(exception)] () mutable {
+        document->queueTask(TaskSource::MediaElement, [promise = WTF::move(promise), exception = WTF::move(exception)] mutable {
             if (exception) {
                 promise.reject(WTF::move(*exception));
                 return;
             }
+
             promise.resolve();
         });
     });
@@ -666,7 +710,7 @@ void MediaSession::notifyReadyStateObservers()
 }
 #endif
 
-String MediaPositionState::toJSONString() const
+RefPtr<StringImpl> MediaPositionState::toJSONString() const
 {
     auto object = JSON::Object::create();
 
@@ -674,7 +718,7 @@ String MediaPositionState::toJSONString() const
     object->setDouble("playbackRate"_s, playbackRate);
     object->setDouble("position"_s, position);
 
-    return object->toJSONString();
+    return object->toJSONString().releaseImpl();
 }
 
 void MediaSession::mayResumePlayback(bool shouldResume)

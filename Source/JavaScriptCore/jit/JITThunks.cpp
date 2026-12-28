@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2012-2023 Apple Inc. All rights reserved.
+ * Copyright (C) 2012-2023, 2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -37,6 +37,8 @@
 #include "ThunkGenerators.h"
 #include "VM.h"
 #include "YarrJIT.h"
+#include <array>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
@@ -49,16 +51,60 @@ JITThunks::JITThunks() = default;
 
 JITThunks::~JITThunks() = default;
 
+using SharedCommonThunks = std::array<MacroAssemblerCodeRef<JITThunkPtrTag>, numberOfVMIndependentEagerCommonThunkIDs>;
+
+static const SharedCommonThunks& sharedCommonThunks()
+{
+    static NeverDestroyed<SharedCommonThunks> thunks = [] {
+        SharedCommonThunks result;
+        unsigned index = 0;
+#define JSC_DEFINE_SHARED_JIT_THUNK(name, func) result[index++] = func();
+JSC_FOR_EACH_VM_INDEPENDENT_EAGER_COMMON_THUNK(JSC_DEFINE_SHARED_JIT_THUNK)
+#undef JSC_DEFINE_SHARED_JIT_THUNK
+        return result;
+    }();
+    return thunks.get();
+}
+
+using VMIndependentThunkGenerator = MacroAssemblerCodeRef<JITThunkPtrTag> (*)();
+
+static VMIndependentThunkGenerator generatorForSharedLazyCommonThunk(CommonJITThunkID thunkID)
+{
+    switch (thunkID) {
+#define JSC_CASE_COMMON_JIT_THUNK(name, func) \
+    case CommonJITThunkID::name: return func;
+        JSC_FOR_EACH_VM_INDEPENDENT_LAZY_COMMON_THUNK(JSC_CASE_COMMON_JIT_THUNK)
+#undef JSC_CASE_COMMON_JIT_THUNK
+    default:
+        break;
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+static ThunkGenerator generatorForLazyCommonThunk(CommonJITThunkID thunkID)
+{
+    switch (thunkID) {
+#define JSC_CASE_COMMON_JIT_THUNK(name, func) \
+    case CommonJITThunkID::name: return func;
+JSC_FOR_EACH_VM_DEPENDENT_LAZY_COMMON_THUNK(JSC_CASE_COMMON_JIT_THUNK)
+#undef JSC_CASE_COMMON_JIT_THUNK
+    default:
+        break;
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
 void JITThunks::initialize(VM& vm)
 {
     ASSERT(!isCompilationThread());
+    sharedCommonThunks();
 #define JSC_DEFINE_COMMON_JIT_THUNK(name, func) \
-    m_commonThunks[static_cast<unsigned>(CommonJITThunkID::name)] = func(vm);
-JSC_FOR_EACH_COMMON_THUNK(JSC_DEFINE_COMMON_JIT_THUNK)
+    m_eagerCommonThunks[static_cast<unsigned>(CommonJITThunkID::name) - numberOfVMIndependentCommonThunkIDs] = func(vm);
+JSC_FOR_EACH_VM_DEPENDENT_EAGER_COMMON_THUNK(JSC_DEFINE_COMMON_JIT_THUNK)
 #undef JSC_DEFINE_COMMON_JIT_THUNK
 }
 
-static inline NativeExecutable& NODELETE getMayBeDyingNativeExecutable(const Weak<NativeExecutable>& weak)
+NODELETE static inline NativeExecutable& getMayBeDyingNativeExecutable(const Weak<NativeExecutable>& weak)
 {
     // This never gets Deleted / Empty slots.
     WeakImpl* impl = weak.unsafeImpl();
@@ -105,10 +151,10 @@ inline bool JITThunks::WeakNativeExecutableHash::equal(const Weak<NativeExecutab
     return aExecutable.function() == std::get<0>(b) && aExecutable.constructor() == std::get<1>(b) && aExecutable.implementationVisibility() == std::get<2>(b) && aExecutable.length() == std::get<3>(b) && aExecutable.name() == std::get<4>(b);
 }
 
-CodePtr<JITThunkPtrTag> JITThunks::ctiNativeCall(VM&)
+CodePtr<JITThunkPtrTag> JITThunks::ctiNativeCall(VM& vm)
 {
     ASSERT(Options::useJIT());
-    return ctiStub(CommonJITThunkID::NativeCall).code();
+    return ctiStub(vm, CommonJITThunkID::NativeCall).code();
 }
 
 CodePtr<JITThunkPtrTag> JITThunks::ctiNativeCallWithDebuggerHook(VM& vm)
@@ -117,10 +163,10 @@ CodePtr<JITThunkPtrTag> JITThunks::ctiNativeCallWithDebuggerHook(VM& vm)
     return ctiStub(vm, nativeCallWithDebuggerHookGenerator).code();
 }
 
-CodePtr<JITThunkPtrTag> JITThunks::ctiNativeConstruct(VM&)
+CodePtr<JITThunkPtrTag> JITThunks::ctiNativeConstruct(VM& vm)
 {
     ASSERT(Options::useJIT());
-    return ctiStub(CommonJITThunkID::NativeConstruct).code();
+    return ctiStub(vm, CommonJITThunkID::NativeConstruct).code();
 }
 
 CodePtr<JITThunkPtrTag> JITThunks::ctiNativeConstructWithDebuggerHook(VM& vm)
@@ -129,28 +175,28 @@ CodePtr<JITThunkPtrTag> JITThunks::ctiNativeConstructWithDebuggerHook(VM& vm)
     return ctiStub(vm, nativeConstructWithDebuggerHookGenerator).code();
 }
 
-CodePtr<JITThunkPtrTag> JITThunks::ctiNativeTailCall(VM&)
+CodePtr<JITThunkPtrTag> JITThunks::ctiNativeTailCall(VM& vm)
 {
     ASSERT(Options::useJIT());
-    return ctiStub(CommonJITThunkID::NativeTailCall).code();
+    return ctiStub(vm, CommonJITThunkID::NativeTailCall).code();
 }
 
-CodePtr<JITThunkPtrTag> JITThunks::ctiNativeTailCallWithoutSavedTags(VM&)
+CodePtr<JITThunkPtrTag> JITThunks::ctiNativeTailCallWithoutSavedTags(VM& vm)
 {
     ASSERT(Options::useJIT());
-    return ctiStub(CommonJITThunkID::NativeTailCallWithoutSavedTags).code();
+    return ctiStub(vm, CommonJITThunkID::NativeTailCallWithoutSavedTags).code();
 }
 
-CodePtr<JITThunkPtrTag> JITThunks::ctiInternalFunctionCall(VM&)
+CodePtr<JITThunkPtrTag> JITThunks::ctiInternalFunctionCall(VM& vm)
 {
     ASSERT(Options::useJIT());
-    return ctiStub(CommonJITThunkID::InternalFunctionCall).code();
+    return ctiStub(vm, CommonJITThunkID::InternalFunctionCall).code();
 }
 
-CodePtr<JITThunkPtrTag> JITThunks::ctiInternalFunctionConstruct(VM&)
+CodePtr<JITThunkPtrTag> JITThunks::ctiInternalFunctionConstruct(VM& vm)
 {
     ASSERT(Options::useJIT());
-    return ctiStub(CommonJITThunkID::InternalFunctionConstruct).code();
+    return ctiStub(vm, CommonJITThunkID::InternalFunctionConstruct).code();
 }
 
 template <typename GenerateThunk>
@@ -195,11 +241,71 @@ MacroAssemblerCodeRef<JITThunkPtrTag> JITThunks::ctiStub(VM& vm, ThunkGenerator 
     });
 }
 
-MacroAssemblerCodeRef<JITThunkPtrTag> JITThunks::ctiStub(CommonJITThunkID thunkID)
+MacroAssemblerCodeRef<JITThunkPtrTag> JITThunks::ctiStub(VM& vm, CommonJITThunkID thunkID)
 {
-    auto result = m_commonThunks[static_cast<unsigned>(thunkID)];
-    ASSERT(result);
-    return result;
+    unsigned index = static_cast<unsigned>(thunkID);
+    if (index < numberOfVMIndependentEagerCommonThunkIDs)
+        return sharedCommonThunks()[index];
+    if (index < numberOfVMIndependentCommonThunkIDs)
+        return sharedLazyCommonThunk(thunkID);
+    unsigned vmDependentIndex = index - numberOfVMIndependentCommonThunkIDs;
+    if (vmDependentIndex < numberOfVMDependentEagerCommonThunkIDs) {
+        auto result = m_eagerCommonThunks[vmDependentIndex];
+        ASSERT(result);
+        return result;
+    }
+    return lazyCommonThunk(vm, thunkID);
+}
+
+MacroAssemblerCodeRef<JITThunkPtrTag> JITThunks::sharedLazyCommonThunk(CommonJITThunkID thunkID)
+{
+    static NeverDestroyed<std::array<LazyThunk, numberOfVMIndependentLazyCommonThunkIDs>> thunks;
+    auto& thunk = thunks.get()[static_cast<unsigned>(thunkID) - numberOfVMIndependentEagerCommonThunkIDs];
+
+    if (thunk.state.load<MemoryOrder::Acquire>() == LazyThunkState::NotGenerated) {
+        Locker locker { thunk.lock };
+        if (thunk.state.loadRelaxed() == LazyThunkState::NotGenerated) {
+            thunk.codeRef = generatorForSharedLazyCommonThunk(thunkID)();
+            ASSERT(thunk.codeRef);
+            thunk.state.store<MemoryOrder::Release>(LazyThunkState::Generated);
+            return thunk.codeRef;
+        }
+    }
+
+    // Any thread of any VM may have generated it, so we cannot tell whether this thread has
+    // already fenced for it.
+    WTF::crossModifyingCodeFence();
+    return thunk.codeRef;
+}
+
+MacroAssemblerCodeRef<JITThunkPtrTag> JITThunks::lazyCommonThunk(VM& vm, CommonJITThunkID thunkID)
+{
+    auto& thunk = m_lazyCommonThunks[static_cast<unsigned>(thunkID) - numberOfVMIndependentCommonThunkIDs - numberOfVMDependentEagerCommonThunkIDs];
+
+    auto state = thunk.state.load<MemoryOrder::Acquire>();
+    if (state == LazyThunkState::NotGenerated) {
+        Locker locker { thunk.lock };
+        state = thunk.state.loadRelaxed();
+        if (state == LazyThunkState::NotGenerated) {
+            thunk.codeRef = generatorForLazyCommonThunk(thunkID)(vm);
+            ASSERT(thunk.codeRef);
+            state = isCompilationThread() ? LazyThunkState::GeneratedOnCompilationThread : LazyThunkState::Generated;
+            thunk.state.store<MemoryOrder::Release>(state);
+        }
+    }
+
+    if (state == LazyThunkState::GeneratedOnCompilationThread && !isCompilationThread()) {
+        // The main thread will issue a crossModifyingCodeFence before running
+        // any code the compiler thread generates, including any thunks that they
+        // generate. However, the main thread may grab the thunk a compiler thread
+        // generated before we've issued that crossModifyingCodeFence. Hence, we
+        // conservatively say that when the main thread grabs a thunk generated
+        // from a compiler thread for the first time, it issues a crossModifyingCodeFence.
+        WTF::crossModifyingCodeFence();
+        thunk.state.store<MemoryOrder::Release>(LazyThunkState::Generated);
+    }
+
+    return thunk.codeRef;
 }
 
 MacroAssemblerCodeRef<JITThunkPtrTag> JITThunks::ctiSlowPathFunctionStub(VM& vm, SlowPathFunction slowPathFunction)
@@ -211,20 +317,20 @@ MacroAssemblerCodeRef<JITThunkPtrTag> JITThunks::ctiSlowPathFunctionStub(VM& vm,
 }
 
 struct JITThunks::HostKeySearcher {
-    static unsigned NODELETE hash(const HostFunctionKey& key) { return WeakNativeExecutableHash::hash(key); }
-    static bool NODELETE equal(const Weak<NativeExecutable>& a, const HostFunctionKey& b) { return WeakNativeExecutableHash::equal(a, b); }
+    NODELETE static unsigned hash(const HostFunctionKey& key) { return WeakNativeExecutableHash::hash(key); }
+    NODELETE static bool equal(const Weak<NativeExecutable>& a, const HostFunctionKey& b) { return WeakNativeExecutableHash::equal(a, b); }
 };
 
 struct JITThunks::NativeExecutableTranslator {
-    static unsigned NODELETE hash(const NativeExecutable* key) { return WeakNativeExecutableHash::hash(key); }
-    static bool NODELETE equal(const Weak<NativeExecutable>& a, const NativeExecutable* b) { return WeakNativeExecutableHash::equal(a, b); }
-    static void translate(Weak<NativeExecutable>& location, NativeExecutable* executable, unsigned)
+    NODELETE static unsigned hash(const NativeExecutable* key) { return WeakNativeExecutableHash::hash(key); }
+    NODELETE static bool equal(const Weak<NativeExecutable>& a, const NativeExecutable* b) { return WeakNativeExecutableHash::equal(a, b); }
+    static void translate(Weak<NativeExecutable>* location, NativeExecutable* executable, unsigned)
     {
-        location = Weak<NativeExecutable>(executable, executable->vm().jitStubs.get());
+        new (NotNull, location) Weak<NativeExecutable>(executable, executable->vm().jitStubs.get());
     }
 };
 
-void JITThunks::finalize(Handle<Unknown> handle, void*)
+WeakHandleOwner::FinalizeResult JITThunks::finalize(Handle<Unknown> handle, void*)
 {
     auto* nativeExecutable = static_cast<NativeExecutable*>(handle.get().asCell());
     auto hostFunctionKey = std::make_tuple(nativeExecutable->function(), nativeExecutable->constructor(), nativeExecutable->implementationVisibility(), nativeExecutable->length(), nativeExecutable->name());
@@ -236,6 +342,7 @@ void JITThunks::finalize(Handle<Unknown> handle, void*)
         ASSERT(iterator->unsafeImpl()->state() == WeakImpl::State::Finalized);
         m_nativeExecutableSet.remove(iterator);
     }
+    return FinalizeResult::KeepImpl;
 }
 
 NativeExecutable* JITThunks::hostFunctionStub(VM& vm, TaggedNativeFunction function, TaggedNativeFunction constructor, ImplementationVisibility implementationVisibility, unsigned length, const String& name)

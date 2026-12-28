@@ -37,21 +37,21 @@ namespace WebKit {
 namespace NetworkCache {
 
 Key::Key(const Key& o)
-    : m_partition(o.m_partition.isolatedCopy())
-    , m_type(o.m_type.isolatedCopy())
-    , m_identifier(o.m_identifier.isolatedCopy())
-    , m_range(o.m_range.isolatedCopy())
+    : m_partition(o.m_partition)
+    , m_type(o.m_type)
+    , m_identifier(o.m_identifier)
+    , m_range(o.m_range)
     , m_hash(o.m_hash)
     , m_partitionHash(o.m_partitionHash)
 {
 }
 
-Key::Key(const String& partition, const String& type, const String& range, const String& identifier, const Salt& salt)
+Key::Key(const String& partition, const String& type, const String& range, const String& identifier, const Salt& salt, WebCore::IncludesCredentials includesCredentials)
     : m_partition(partition)
     , m_type(type)
     , m_identifier(identifier)
     , m_range(range)
-    , m_hash(computeHash(salt))
+    , m_hash(computeHash(salt, includesCredentials))
     , m_partitionHash(computePartitionHash(salt))
 {
 }
@@ -65,17 +65,17 @@ Key::Key(const DataKey& dataKey, const Salt& salt)
     : m_partition(dataKey.partition)
     , m_type(dataKey.type)
     , m_identifier(hashAsString(dataKey.identifier))
-    , m_hash(computeHash(salt))
+    , m_hash(computeHash(salt, WebCore::IncludesCredentials::Yes))
     , m_partitionHash(computePartitionHash(salt))
 {
 }
 
 Key& Key::operator=(const Key& other)
 {
-    m_partition = other.m_partition.isolatedCopy();
-    m_type = other.m_type.isolatedCopy();
-    m_identifier = other.m_identifier.isolatedCopy();
-    m_range = other.m_range.isolatedCopy();
+    m_partition = other.m_partition;
+    m_type = other.m_type;
+    m_identifier = other.m_identifier;
+    m_range = other.m_range;
     m_hash = other.m_hash;
     m_partitionHash = other.m_partitionHash;
     return *this;
@@ -89,7 +89,7 @@ static void hashString(SHA1& sha1, const String& string)
     sha1.addUTF8Bytes(string);
 }
 
-Key::HashType Key::computeHash(const Salt& salt) const
+Key::HashType Key::computeHash(const Salt& salt, WebCore::IncludesCredentials includesCredentials) const
 {
     // We don't really need a cryptographic hash. The key is always verified against the entry header.
     // SHA1 just happens to be suitably sized, fast and available.
@@ -100,6 +100,11 @@ Key::HashType Key::computeHash(const Salt& salt) const
     hashString(sha1, m_type);
     hashString(sha1, m_identifier);
     hashString(sha1, m_range);
+
+    if (includesCredentials == WebCore::IncludesCredentials::No) {
+        static constexpr std::array<uint8_t, 1> withoutCredentials { 0 };
+        sha1.addBytes(std::span { withoutCredentials });
+    }
 
     SHA1::Digest hash;
     sha1.computeHash(hash);
@@ -139,7 +144,7 @@ String Key::hashAsString(const HashType& hash)
     return builder.toString();
 }
 
-template <typename CharType> bool NODELETE hexDigitsToHash(std::span<const CharType> characters, Key::HashType& hash)
+template <typename CharType> NODELETE bool hexDigitsToHash(std::span<const CharType> characters, Key::HashType& hash)
 {
     for (unsigned i = 0; i < sizeof(hash); ++i) {
         auto high = characters[2 * i];

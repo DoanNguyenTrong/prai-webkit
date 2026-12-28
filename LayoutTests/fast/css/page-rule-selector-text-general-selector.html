@@ -11,7 +11,7 @@ description("Setting CSSPageRule.selectorText should only accept page selectors.
 const sheet = document.styleSheets[0];
 const rule = sheet.cssRules[1];
 
-for (const selectorText of ["ns|* .cls", "ns|* :hover", "ns|* [b]", "div.cls", "a, b", ":hover"]) {
+for (const selectorText of ["ns|* .cls", "ns|* :hover", "ns|* [b]", "div.cls", ":hover"]) {
     rule.selectorText = selectorText;
     shouldBeEqualToString("rule.selectorText", "");
 }
@@ -25,6 +25,8 @@ rule.selectorText = "named";
 shouldBeEqualToString("rule.selectorText", "named");
 rule.selectorText = "named:left";
 shouldBeEqualToString("rule.selectorText", "named:left");
+rule.selectorText = "a, b";
+shouldBeEqualToString("rule.selectorText", "a, b");
 rule.selectorText = "";
 shouldBeEqualToString("rule.selectorText", "");
 </script>

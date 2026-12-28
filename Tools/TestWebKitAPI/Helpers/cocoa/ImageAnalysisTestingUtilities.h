@@ -34,7 +34,9 @@
 #import "InstanceMethodSwizzler.h"
 #import <pal/spi/cocoa/VisionKitCoreSPI.h>
 #import <wtf/RetainPtr.h>
+#import <wtf/Vector.h>
 
+@class TestWKWebView;
 @class VKImageAnalysis;
 @class VKQuad;
 @class VKWKTextInfo;
@@ -50,13 +52,32 @@ RetainPtr<VKWKLineInfo> createLineInfo(NSString *text, VKQuad *, NSArray<VKWKTex
 RetainPtr<VKImageAnalysis> createImageAnalysis(NSArray<VKWKLineInfo *> *);
 RetainPtr<VKImageAnalyzerRequest> createRequest(CGImageRef, VKImageOrientation, VKAnalysisTypes);
 
+class ImageAnalysisRequestSwizzler {
+public:
+    enum class Result : bool { Analysis, Error };
+    explicit ImageAnalysisRequestSwizzler(Result = Result::Analysis);
+
+    size_t processedRequestCount() const { return m_processedRequests.size(); }
+    const Vector<RetainPtr<VKImageAnalyzerRequest>>& processedRequests() const { return m_processedRequests; }
+
+private:
+    Vector<RetainPtr<VKImageAnalyzerRequest>> m_processedRequests;
+    InstanceMethodSwizzler m_processRequestSwizzler;
+    InstanceMethodSwizzler m_makeRequestSwizzler;
+};
+
+void waitForImageAnalysisRequests(TestWKWebView *, const ImageAnalysisRequestSwizzler&, unsigned numberOfRequests);
+
 #if ENABLE(IMAGE_ANALYSIS)
 
 class RemoveBackgroundSwizzler {
 public:
     RemoveBackgroundSwizzler(CGImageRef, CGRect);
 
+    std::optional<CGSize> lastRequestImageSize() const { return m_lastRequestImageSize; }
+
 private:
+    std::optional<CGSize> m_lastRequestImageSize;
     InstanceMethodSwizzler m_removeBackgroundRequestSwizzler;
 };
 

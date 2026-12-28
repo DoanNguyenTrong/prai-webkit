@@ -83,7 +83,7 @@ struct MaskBorderSlice {
 
     bool operator==(const MaskBorderSlice&) const = default;
 };
-template<size_t I> const auto& get(const MaskBorderSlice& value)
+template<size_t I> const auto& get(const MaskBorderSlice& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.values;
@@ -102,8 +102,8 @@ template<> struct CSSValueCreation<MaskBorderSlice> { auto operator()(CSSValuePo
 // MARK: - Blending
 
 template<> struct Blending<MaskBorderSlice> {
-    auto canBlend(const MaskBorderSlice&, const MaskBorderSlice&) -> bool;
-    auto requiresInterpolationForAccumulativeIteration(const MaskBorderSlice&, const MaskBorderSlice&) -> bool;
+    NODELETE bool canBlend(const MaskBorderSlice&, const MaskBorderSlice&);
+    NODELETE bool requiresInterpolationForAccumulativeIteration(const MaskBorderSlice&, const MaskBorderSlice&);
     auto blend(const MaskBorderSlice&, const MaskBorderSlice&, const BlendingContext&) -> MaskBorderSlice;
 };
 

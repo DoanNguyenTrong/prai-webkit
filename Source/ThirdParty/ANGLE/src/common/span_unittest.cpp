@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -36,54 +37,96 @@ class FakeRange
     const unsigned int *data() { return kSpanData; }
 };
 
+// Detects whether `Dst::copy_from(Src)` is a viable call.
+template <typename Dst, typename Src, typename = void>
+struct CanCopyFrom : std::false_type
+{};
+
+template <typename Dst, typename Src>
+struct CanCopyFrom<Dst,
+                   Src,
+                   std::void_t<decltype(std::declval<Dst>().copy_from(std::declval<Src>()))>>
+    : std::true_type
+{};
+
+// Spans of every extent are spans; containers are not.
+static_assert(internal::IsSpan<Span<int>>::value);
+static_assert(internal::IsSpan<Span<int, 4>>::value);
+static_assert(!internal::IsSpan<std::vector<int>>::value);
+// Spans with a custom pointer type (e.g. raw_ptr) are recognized too.
+static_assert(internal::IsSpan<Span<int, dynamic_extent, int *const>>::value);
+
+// Detects whether `S::take_first(size_t)` is a viable call.
+template <typename S, typename = void>
+struct CanTakeFirst : std::false_type
+{};
+
+template <typename S>
+struct CanTakeFirst<S, std::void_t<decltype(std::declval<S &>().take_first(size_t{0}))>>
+    : std::true_type
+{};
+
+// take_first() shrinks the span, so it needs a non-const, dynamic-extent span.
+static_assert(CanTakeFirst<Span<int>>::value);
+static_assert(!CanTakeFirst<const Span<int>>::value);
+static_assert(!CanTakeFirst<Span<int, 4>>::value);
+
+// take_first() works in constant expressions.
+constexpr size_t SizeAfterTakeFirst(size_t count)
+{
+    Span<const unsigned int> sp(kSpanData);
+    sp.take_first(count);
+    return sp.size();
+}
+static_assert(SizeAfterTakeFirst(4) == kSpanDataSize - 4);
+
 // Test that comparing spans work
 TEST(SpanTest, Comparison)
 {
     // Duplicate data to make sure comparison is being done on values (and not addresses).
-    static constexpr unsigned int kSpanDataDup[kSpanDataSize] = {0, 1, 2,  3,  4,  5,  6,  7,
-                                                                 8, 9, 10, 11, 12, 13, 14, 15};
+    static constexpr std::array<unsigned int, kSpanDataSize> kSpanDataDup = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+
+    constexpr Span<const unsigned int> data(kSpanData);
+    constexpr Span<const unsigned int> dataDup(kSpanDataDup);
 
     // Don't use ASSERT_EQ at first because the == is more hidden
-    ANGLE_UNSAFE_TODO({
-        ASSERT_TRUE(Span<const unsigned int>() == Span(kSpanData, 0));
-        ASSERT_TRUE(Span(kSpanData + 3, 4) != Span(kSpanDataDup + 5, 4));
-    })
+    ASSERT_TRUE(Span<const unsigned int>() == data.first(0));
+    ASSERT_TRUE(data.subspan(3, 4) != dataDup.subspan(5, 4));
 
     // Check ASSERT_EQ and ASSERT_NE work correctly
-    ANGLE_UNSAFE_TODO({
-        ASSERT_EQ(Span(kSpanData, kSpanDataSize), Span(kSpanDataDup, kSpanDataSize));
-        ASSERT_NE(Span(kSpanData, kSpanDataSize - 1), Span(kSpanDataDup + 1, kSpanDataSize - 1));
-        ASSERT_NE(Span(kSpanData, kSpanDataSize), Span(kSpanDataDup, kSpanDataSize - 1));
-        ASSERT_NE(Span(kSpanData, kSpanDataSize - 1), Span(kSpanDataDup, kSpanDataSize));
-        ASSERT_NE(Span(kSpanData, 0), Span(kSpanDataDup, 1));
-        ASSERT_NE(Span(kSpanData, 1), Span(kSpanDataDup, 0));
-    })
+    ASSERT_EQ(data, dataDup);
+    ASSERT_NE(data.first(kSpanDataSize - 1), dataDup.subspan(1, kSpanDataSize - 1));
+    ASSERT_NE(data, dataDup.first(kSpanDataSize - 1));
+    ASSERT_NE(data.first(kSpanDataSize - 1), dataDup);
+    ASSERT_NE(data.first(0), dataDup.first(1));
+    ASSERT_NE(data.first(1), dataDup.first(0));
 }
 
 // Test indexing
 TEST(SpanTest, Indexing)
 {
-    constexpr auto sp = ANGLE_UNSAFE_TODO(Span(kSpanData, kSpanDataSize));
+    constexpr Span sp(kSpanData);
 
-    for (size_t i = 0; i < kSpanDataSize; ++i)
+    for (size_t i = 0; i < sp.size(); ++i)
     {
         ASSERT_EQ(sp[i], i);
     }
 
-    unsigned int storage[kSpanDataSize] = {};
-    auto writableSpan = ANGLE_UNSAFE_TODO(angle::Span<unsigned int>(storage, kSpanDataSize));
+    std::array<unsigned int, kSpanDataSize> storage = {};
+    Span<unsigned int> writableSpan(storage);
 
-    for (size_t i = 0; i < kSpanDataSize; ++i)
+    for (size_t i = 0; i < writableSpan.size(); ++i)
     {
         writableSpan[i] = i;
     }
-    for (size_t i = 0; i < kSpanDataSize; ++i)
+    for (size_t i = 0; i < writableSpan.size(); ++i)
     {
         ASSERT_EQ(writableSpan[i], i);
     }
-    for (size_t i = 0; i < kSpanDataSize; ++i)
+    for (size_t i = 0; i < storage.size(); ++i)
     {
-        ANGLE_UNSAFE_TODO(ASSERT_EQ(storage[i], i));
+        ASSERT_EQ(storage[i], i);
     }
 }
 
@@ -233,22 +276,18 @@ TEST(SpanTest, Constructors)
     }
 }
 
-// Test accessing the data directly
+// Test that data() points to the viewed array.
 TEST(SpanTest, DataAccess)
 {
-    constexpr auto sp        = ANGLE_UNSAFE_TODO(Span(kSpanData, kSpanDataSize));
-    const unsigned int *data = sp.data();
-
-    for (size_t i = 0; i < kSpanDataSize; ++i)
-    {
-        ANGLE_UNSAFE_TODO(ASSERT_EQ(data[i], i));
-    }
+    constexpr Span sp(kSpanData);
+    ASSERT_EQ(sp.data(), kSpanData);
+    ASSERT_EQ(sp.size(), kSpanDataSize);
 }
 
 // Test front and back
 TEST(SpanTest, FrontAndBack)
 {
-    constexpr auto sp = ANGLE_UNSAFE_TODO(Span(kSpanData, kSpanDataSize));
+    constexpr Span sp(kSpanData);
     ASSERT_TRUE(sp.front() == 0);
     ASSERT_EQ(sp.back(), kSpanDataSize - 1);
 }
@@ -256,7 +295,7 @@ TEST(SpanTest, FrontAndBack)
 // Test begin and end
 TEST(SpanTest, BeginAndEnd)
 {
-    constexpr auto sp = ANGLE_UNSAFE_TODO(Span(kSpanData, kSpanDataSize));
+    constexpr Span sp(kSpanData);
 
     size_t currentIndex = 0;
     for (unsigned int value : sp)
@@ -269,7 +308,7 @@ TEST(SpanTest, BeginAndEnd)
 // Test reverse begin and end
 TEST(SpanTest, RbeginAndRend)
 {
-    constexpr auto sp = ANGLE_UNSAFE_TODO(Span(kSpanData, kSpanDataSize));
+    constexpr Span sp(kSpanData);
 
     size_t currentIndex = 0;
     for (unsigned int value : Reversed(sp))
@@ -282,7 +321,7 @@ TEST(SpanTest, RbeginAndRend)
 // Test first and last
 TEST(SpanTest, FirstAndLast)
 {
-    constexpr auto sp           = ANGLE_UNSAFE_TODO(Span(kSpanData, kSpanDataSize));
+    constexpr Span sp(kSpanData);
     constexpr size_t kSplitSize = kSpanDataSize / 4;
     {
         constexpr Span first = sp.first(kSplitSize);
@@ -324,7 +363,7 @@ TEST(SpanTest, FirstAndLast)
 // Test subspan
 TEST(SpanTest, Subspan)
 {
-    constexpr auto sp             = ANGLE_UNSAFE_TODO(Span(kSpanData, kSpanDataSize));
+    constexpr Span sp(kSpanData);
     constexpr size_t kSplitOffset = kSpanDataSize / 4;
     constexpr size_t kSplitSize   = kSpanDataSize / 2;
 
@@ -377,19 +416,50 @@ TEST(SpanTest, Subspan)
     }
 }
 
+// Test take_first
+TEST(SpanTest, TakeFirst)
+{
+    std::array<unsigned int, 5> data = {1, 2, 3, 4, 5};
+    Span<unsigned int> sp(data);
+
+    Span<unsigned int> front = sp.take_first(2);
+    EXPECT_EQ(front, Span(data).first(2));
+    EXPECT_EQ(front.data(), data.data());
+    EXPECT_EQ(sp, Span(data).subspan(2));
+    EXPECT_EQ(sp.data(), &data[2]);
+
+    // Taking no elements leaves the span unchanged.
+    EXPECT_TRUE(sp.take_first(0).empty());
+    EXPECT_EQ(sp, Span(data).subspan(2));
+
+    // Taking all the remaining elements empties the span.
+    Span<unsigned int> rest = sp.take_first(sp.size());
+    EXPECT_EQ(rest, Span(data).subspan(2));
+    EXPECT_TRUE(sp.empty());
+
+    // Peel a span in fixed-size chunks.
+    const std::array<unsigned int, 6> chunks = {7, 8, 7, 8, 7, 8};
+    const std::array<unsigned int, 2> chunk  = {7, 8};
+    Span<const unsigned int> remaining(chunks);
+    size_t chunkCount = 0;
+    while (!remaining.empty())
+    {
+        EXPECT_EQ(remaining.take_first(chunk.size()), Span(chunk));
+        ++chunkCount;
+        ASSERT_LE(chunkCount, 3u);
+    }
+    EXPECT_EQ(chunkCount, 3u);
+}
+
 // Test conversions from non-const to const spans.
 TEST(SpanTest, ConstConversions)
 {
-    const unsigned int kStorage[kSpanDataSize] = {0, 1, 2,  3,  4,  5,  6,  7,
-                                                  8, 9, 10, 11, 12, 13, 14, 15};
-    unsigned int storage[kSpanDataSize] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-    auto readable_span = ANGLE_UNSAFE_TODO(angle::Span(kStorage, kSpanDataSize));
-    auto writable_span = ANGLE_UNSAFE_TODO(angle::Span(storage, kSpanDataSize));
-
-    static_assert(
-        std::is_same_v<decltype(readable_span), Span<const unsigned int, dynamic_extent>>);
-
-    static_assert(std::is_same_v<decltype(writable_span), Span<unsigned int, dynamic_extent>>);
+    const std::array<unsigned int, kSpanDataSize> kStorage = {0, 1, 2,  3,  4,  5,  6,  7,
+                                                              8, 9, 10, 11, 12, 13, 14, 15};
+    std::array<unsigned int, kSpanDataSize> storage        = {0, 1, 2,  3,  4,  5,  6,  7,
+                                                              8, 9, 10, 11, 12, 13, 14, 15};
+    Span<const unsigned int> readable_span(kStorage);
+    Span<unsigned int> writable_span(storage);
 
     // Direct comparisons allowed.
     EXPECT_TRUE(readable_span == writable_span);
@@ -504,17 +574,14 @@ TEST(SpanTest, Helpers)
 
     // Test copy_from.
     {
-        unsigned int data1[4] = {1, 2, 3, 4};
-        unsigned int data2[4] = {0, 0, 0, 0};
+        std::array<unsigned int, 4> data1 = {1, 2, 3, 4};
+        std::array<unsigned int, 4> data2 = {5, 6, 7, 8};
 
         Span<unsigned int> sp1(data1);
         Span<unsigned int> sp2(data2);
 
         sp2.copy_from(sp1);
-        for (size_t i = 0; i < 4; ++i)
-        {
-            ANGLE_UNSAFE_TODO(EXPECT_EQ(data2[i], data1[i]));
-        }
+        EXPECT_EQ(data2, data1);
     }
 
     // Test copy_from with container.
@@ -580,6 +647,8 @@ TEST(SpanTest, Helpers)
         // Containers are allowed.
         static_assert(std::is_invocable_v<decltype(&FixedSpan::copy_from<std::vector<int>>),
                                           FixedSpan, const std::vector<int> &>);
+        // Fixed sources of a different extent are rejected.
+        static_assert(!CanCopyFrom<FixedSpan, const Span<int, 3> &>::value);
     }
 
     // Test to_fixed_extent.
@@ -587,12 +656,12 @@ TEST(SpanTest, Helpers)
         unsigned int data[4] = {1, 2, 3, 4};
         Span<unsigned int> sp(data);
 
-        auto fixed_sp = sp.to_fixed_extent<4>();
+        std::optional<Span<unsigned int, 4>> fixed_sp = sp.to_fixed_extent<4>();
         ASSERT_TRUE(fixed_sp.has_value());
         EXPECT_EQ(fixed_sp->size(), 4u);
         EXPECT_EQ((*fixed_sp)[0], 1u);
 
-        auto fixed_sp_wrong = sp.to_fixed_extent<5>();
+        std::optional<Span<unsigned int, 5>> fixed_sp_wrong = sp.to_fixed_extent<5>();
         ASSERT_FALSE(fixed_sp_wrong.has_value());
     }
 
@@ -621,20 +690,71 @@ TEST(SpanTest, Helpers)
 
     // Test copy_from on a const Span handle.
     {
-        unsigned int data1[4] = {1, 2, 3, 4};
-        unsigned int data2[4] = {0, 0, 0, 0};
+        std::array<unsigned int, 4> data1 = {1, 2, 3, 4};
+        std::array<unsigned int, 4> data2 = {5, 6, 7, 8};
 
         const Span<unsigned int> sp1(data1);
         const Span<unsigned int> sp2(data2);
 
         sp2.copy_from(sp1);
 
-        for (size_t i = 0; i < 4; ++i)
-        {
-            ANGLE_UNSAFE_TODO(EXPECT_EQ(data2[i], data1[i]));
-        }
+        EXPECT_EQ(data2, data1);
+    }
+
+    // Test copy_prefix_from with a smaller fixed-extent source: the rest is left
+    // unwritten.
+    {
+        std::array<unsigned int, 4> dst            = {9, 9, 9, 9};
+        constexpr std::array<unsigned int, 2> kSrc = {1, 2};
+
+        Span(dst).copy_prefix_from(Span(kSrc));
+        EXPECT_EQ(dst, (std::array<unsigned int, 4>{1, 2, 9, 9}));
+    }
+
+    // Test copy_prefix_from with a same-size dynamic-extent source.
+    {
+        std::array<unsigned int, 3> dst = {0, 0, 0};
+        std::vector<unsigned int> src   = {4, 5, 6};
+
+        Span(dst).copy_prefix_from(Span(src));
+        EXPECT_EQ(dst, (std::array<unsigned int, 3>{4, 5, 6}));
+    }
+
+    // Test copy_prefix_from with an empty source: nothing is written.
+    {
+        std::array<unsigned int, 3> dst = {4, 5, 6};
+
+        Span(dst).copy_prefix_from(Span<const unsigned int>());
+        EXPECT_EQ(dst, (std::array<unsigned int, 3>{4, 5, 6}));
+    }
+
+    // Test copy_prefix_from into a subspan, as used for offset writes.
+    {
+        std::array<unsigned int, 4> dst = {0, 0, 0, 0};
+        std::array<unsigned int, 2> src = {7, 8};
+
+        Span(dst).subspan(1).copy_prefix_from(Span(src));
+        EXPECT_EQ(dst, (std::array<unsigned int, 4>{0, 7, 8, 0}));
     }
 }
+
+#if __cplusplus >= 202002L
+template <typename Dst, typename Src>
+concept CanCopyPrefixFrom = requires(Dst dst, Src src) { dst.copy_prefix_from(src); };
+
+// A fixed-extent source that is larger than a fixed-extent destination is rejected at compile
+// time. (With a dynamic extent, the size is CHECKed at runtime instead.)
+static_assert(CanCopyPrefixFrom<Span<int, 4>, Span<int, 2>>);
+static_assert(CanCopyPrefixFrom<Span<int, 4>, Span<int, 4>>);
+static_assert(!CanCopyPrefixFrom<Span<int, 2>, Span<int, 4>>);
+
+// A const destination is rejected.
+static_assert(!CanCopyPrefixFrom<Span<const int, 4>, Span<int, 2>>);
+
+// A dynamic extent on either side is accepted.
+static_assert(CanCopyPrefixFrom<Span<int, 2>, Span<int>>);
+static_assert(CanCopyPrefixFrom<Span<int>, Span<const int, 4>>);
+#endif  // __cplusplus >= 202002L
 
 }  // anonymous namespace
 }  // namespace angle

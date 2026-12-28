@@ -26,6 +26,7 @@
 #include "JSCInlines.h"
 #include "NumberPrototype.h"
 #include "ParseInt.h"
+#include "RegExpCache.h"
 #include "RegExpConstructorInlines.h"
 #include "RegExpGlobalDataInlines.h"
 #include "RegExpPrototype.h"
@@ -75,6 +76,7 @@ const ClassInfo RegExpConstructor::s_info = { "Function"_s, &InternalFunction::s
     $7              regExpConstructorDollar         CustomAccessor|ReadOnly|DontEnum
     $8              regExpConstructorDollar         CustomAccessor|ReadOnly|DontEnum
     $9              regExpConstructorDollar         CustomAccessor|ReadOnly|DontEnum
+    escape          regExpConstructorEscape         DontEnum|Function 1
 @end
 */
 
@@ -89,17 +91,15 @@ RegExpConstructor::RegExpConstructor(VM& vm, Structure* structure)
 
 void RegExpConstructor::finishCreation(VM& vm, RegExpPrototype* regExpPrototype)
 {
-    Base::finishCreation(vm, 2, vm.propertyNames->RegExp.string(), PropertyAdditionMode::WithoutStructureTransition);
+    Base::finishCreation(vm, 2, Identifiers::RegExpAtom().string(), PropertyAdditionMode::WithoutStructureTransition);
     ASSERT(inherits(info()));
 
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, regExpPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), regExpPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 
     JSGlobalObject* globalObject = regExpPrototype->realm();
 
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("escape"_s, regExpConstructorEscape, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-
     GetterSetter* speciesGetterSetter = GetterSetter::create(vm, globalObject, JSFunction::create(vm, globalObject, 0, "get [Symbol.species]"_s, globalFuncSpeciesGetter, ImplementationVisibility::Public, SpeciesGetterIntrinsic), nullptr);
-    putDirectNonIndexAccessorWithoutTransition(vm, vm.propertyNames->speciesSymbol, speciesGetterSetter, PropertyAttribute::Accessor | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+    putDirectNonIndexAccessorWithoutTransition(vm, Identifiers::speciesSymbol(), speciesGetterSetter, PropertyAttribute::Accessor | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
 }
 
 JSC_DEFINE_HOST_FUNCTION(regExpConstructorEscape, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -131,8 +131,10 @@ JSC_DEFINE_HOST_FUNCTION(regExpConstructorEscape, (JSGlobalObject* globalObject,
             continue;
         }
 
-        if (StringView("^$\\.*+?()[]{}|/"_s).contains(codePoint)) {
-            builder.append('\\', codePoint);
+        bool isASCIICodePoint = isASCII(codePoint);
+
+        if (isASCIICodePoint && StringView("^$\\.*+?()[]{}|/"_s).contains(static_cast<char16_t>(codePoint))) {
+            builder.append('\\', static_cast<char16_t>(codePoint));
             continue;
         }
 
@@ -156,15 +158,12 @@ JSC_DEFINE_HOST_FUNCTION(regExpConstructorEscape, (JSGlobalObject* globalObject,
             break;
         }
 
-        if (StringView(",-=<>#&!%:;@~'`\""_s).contains(codePoint) || isStrWhiteSpace(codePoint) || U16_IS_SURROGATE(codePoint)) {
+        if ((isASCIICodePoint && StringView(",-=<>#&!%:;@~'`\""_s).contains(static_cast<char16_t>(codePoint)))
+            || (U_IS_BMP(codePoint) && (isStrWhiteSpace(static_cast<char16_t>(codePoint)) || U16_IS_SURROGATE(codePoint)))) {
             if (isLatin1(codePoint))
                 builder.append('\\', 'x', pad('0', 2, toStringWithRadix(codePoint, 16)));
-            else if (U_IS_BMP(codePoint))
+            else
                 builder.append('\\', 'u', pad('0', 4, toStringWithRadix(codePoint, 16)));
-            else {
-                builder.append('\\', 'u', pad('0', 4, toStringWithRadix(U16_LEAD(codePoint), 16)));
-                builder.append('\\', 'u', pad('0', 4, toStringWithRadix(U16_TRAIL(codePoint), 16)));
-            }
             continue;
         }
 
@@ -178,7 +177,7 @@ JSC_DEFINE_HOST_FUNCTION(regExpConstructorEscape, (JSGlobalObject* globalObject,
         throwOutOfMemoryError(globalObject, scope);
         return { };
     }
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, builder.toString())));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTF::move(builder).toString().releaseImpl())));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(regExpConstructorDollar, (JSGlobalObject* globalObject, EncodedJSValue thisValue, PropertyName propertyName))
@@ -276,7 +275,7 @@ JSC_DEFINE_CUSTOM_SETTER(setRegExpConstructorMultiline, (JSGlobalObject* globalO
     return true;
 }
 
-static inline bool NODELETE areLegacyFeaturesEnabled(JSGlobalObject* globalObject, JSValue newTarget)
+NODELETE static inline bool areLegacyFeaturesEnabled(JSGlobalObject* globalObject, JSValue newTarget)
 {
     if (!newTarget)
         return true;
@@ -299,8 +298,11 @@ inline OptionSet<Yarr::Flags> toFlags(JSGlobalObject* globalObject, JSValue flag
     if (flags.isUndefined())
         return { };
     
-    auto result = Yarr::parseFlags(flags.toWTFString(globalObject));
+    auto* string = flags.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
+    auto view = string->view(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+    auto result = Yarr::parseFlags(view);
     if (!result) {
         throwSyntaxError(globalObject, scope, "Invalid flags supplied to RegExp constructor."_s);
         return { };
@@ -309,12 +311,11 @@ inline OptionSet<Yarr::Flags> toFlags(JSGlobalObject* globalObject, JSValue flag
     return result.value();
 }
 
-RegExpObject* regExpCreate(JSGlobalObject* globalObject, JSValue newTarget, const String& pattern, OptionSet<Yarr::Flags> flags)
+static inline RegExpObject* createRegExpObject(JSGlobalObject* globalObject, JSValue newTarget, RegExp* regExp)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    RegExp* regExp = RegExp::create(vm, pattern, flags);
     if (!regExp->isValid()) [[unlikely]] {
         throwException(globalObject, scope, regExp->errorToThrow(globalObject));
         return nullptr;
@@ -325,17 +326,64 @@ RegExpObject* regExpCreate(JSGlobalObject* globalObject, JSValue newTarget, cons
     return RegExpObject::create(vm, structure, regExp, areLegacyFeaturesEnabled(globalObject, newTarget));
 }
 
+RegExpObject* regExpCreate(JSGlobalObject* globalObject, JSValue newTarget, StringImpl* pattern, OptionSet<Yarr::Flags> flags)
+{
+    VM& vm = globalObject->vm();
+    RegExp* regExp = RegExp::create(vm, pattern, flags);
+    return createRegExpObject(globalObject, newTarget, regExp);
+}
+
+template<typename CharacterType>
+static NEVER_INLINE RegExp* lookUpRegExpForRopeOnStack(VM& vm, JSString* rope, OptionSet<Yarr::Flags> flags)
+{
+    std::array<CharacterType, JSString::maxLengthForOnStackResolve> buffer;
+    auto characters = std::span { buffer }.first(rope->length());
+    rope->resolveToBuffer(characters);
+    return vm.regExpCache()->lookup(StringView { std::span<const CharacterType> { characters } }, flags);
+}
+
 RegExpObject* regExpCreate(JSGlobalObject* globalObject, JSValue newTarget, JSValue patternArg, JSValue flagsArg)
 {
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
 
-    String pattern = patternArg.isUndefined() ? emptyString() : patternArg.toWTFString(globalObject);
+    // A pattern built by concatenation or slicing is usually garbage right after this, so look up a cached RegExp
+    // from the rope's characters without flattening it. Converting a string pattern has no side effects, so
+    // converting the flags first is not observable.
+    if (patternArg.isString()) {
+        JSString* patternString = asString(patternArg);
+        if (patternString->isRope() && (patternString->isSubstring() || patternString->length() <= JSString::maxLengthForOnStackResolve)) {
+            auto flags = toFlags(globalObject, flagsArg);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            // Converting the flags can run code that resolves the pattern.
+            if (patternString->isRope()) {
+                auto* rope = uncheckedDowncast<JSRopeString>(patternString);
+                RegExp* regExp = nullptr;
+                if (rope->isSubstring())
+                    regExp = vm.regExpCache()->lookup(rope->tryGetView(), flags);
+                else if (rope->is8Bit())
+                    regExp = lookUpRegExpForRopeOnStack<Latin1Character>(vm, rope, flags);
+                else
+                    regExp = lookUpRegExpForRopeOnStack<char16_t>(vm, rope, flags);
+                if (regExp) {
+                    // Share the cached pattern, so a pattern string that is used again is not copied again.
+                    rope->convertToNonRope(regExp->pattern());
+                    RELEASE_AND_RETURN(scope, createRegExpObject(globalObject, newTarget, regExp));
+                }
+            }
+            RefPtr<StringImpl> pattern = patternArg.toWTFString(globalObject);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            RELEASE_AND_RETURN(scope, regExpCreate(globalObject, newTarget, pattern.get(), flags));
+        }
+    }
+
+    RefPtr<StringImpl> pattern = patternArg.isUndefined() ? RefPtr { StringImpl::empty() } : patternArg.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     auto flags = toFlags(globalObject, flagsArg);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    RELEASE_AND_RETURN(scope, regExpCreate(globalObject, newTarget, pattern, flags));
+    RELEASE_AND_RETURN(scope, regExpCreate(globalObject, newTarget, pattern.get(), flags));
 }
 
 JSObject* constructRegExp(JSGlobalObject* globalObject, const ArgList& args,  JSObject* callee, JSValue newTarget)
@@ -350,7 +398,7 @@ JSObject* constructRegExp(JSGlobalObject* globalObject, const ArgList& args,  JS
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     if (!newTarget && constructAsRegExp && flagsArg.isUndefined()) {
-        JSValue constructor = patternArg.get(globalObject, vm.propertyNames->constructor);
+        JSValue constructor = patternArg.get(globalObject, Identifiers::constructorAtom());
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (callee == constructor) {
             // We know that patternArg is a object otherwise constructAsRegExp would be false.
@@ -367,7 +415,7 @@ JSObject* constructRegExp(JSGlobalObject* globalObject, const ArgList& args,  JS
             auto flags = toFlags(globalObject, flagsArg);
             RETURN_IF_EXCEPTION(scope, nullptr);
 
-            regExp = RegExp::create(vm, regExp->pattern(), flags);
+            regExp = RegExp::create(vm, protect(regExp->pattern()), flags);
             if (!regExp->isValid()) [[unlikely]] {
                 throwException(globalObject, scope, regExp->errorToThrow(globalObject));
                 return nullptr;
@@ -378,10 +426,10 @@ JSObject* constructRegExp(JSGlobalObject* globalObject, const ArgList& args,  JS
     }
 
     if (constructAsRegExp) {
-        JSValue pattern = patternArg.get(globalObject, vm.propertyNames->source);
+        JSValue pattern = patternArg.get(globalObject, Identifiers::sourceAtom());
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (flagsArg.isUndefined()) {
-            flagsArg = patternArg.get(globalObject, vm.propertyNames->flags);
+            flagsArg = patternArg.get(globalObject, Identifiers::flagsAtom());
             RETURN_IF_EXCEPTION(scope, nullptr);
         }
         patternArg = pattern;

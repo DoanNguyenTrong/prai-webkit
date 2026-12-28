@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019 Apple Inc. All rights reserved.
+ * Copyright (C) 2019-2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -27,9 +27,11 @@
 #import "ImageRotationSessionVT.h"
 
 #import "AffineTransform.h"
+#import "CVPixelBufferUtilities.h"
 #import "CVUtilities.h"
 #import "Logging.h"
 #import "VideoFrameCV.h"
+#import <pal/cocoa/SPIConstants.h>
 
 #import "CoreVideoSoftLink.h"
 #import "VideoToolboxSoftLink.h"
@@ -50,8 +52,9 @@ static ImageRotationSessionVT::RotationProperties transformToRotationProperties(
     if (!inTransform.decompose(decomposed))
         return rotation;
 
-    rotation.flipY = WTF::areEssentiallyEqual(decomposed.scaleX, -1.);
-    rotation.flipX = WTF::areEssentiallyEqual(decomposed.scaleY, -1.);
+    // Negating an axis mirrors across the perpendicular one, so a -1 scaleX is a horizontal flip.
+    rotation.flipX = WTF::areEssentiallyEqual(decomposed.scaleX, -1.);
+    rotation.flipY = WTF::areEssentiallyEqual(decomposed.scaleY, -1.);
     auto degrees = rad2deg(decomposed.angle);
     while (degrees < 0)
         degrees += 360;
@@ -62,6 +65,26 @@ static ImageRotationSessionVT::RotationProperties transformToRotationProperties(
 
     return rotation;
 }
+
+#if HAVE(VT_PIXEL_ROTATION_SESSION)
+// RotationProperties::angle is a clockwise rotation in degrees.
+static CFStringRef pixelRotationForAngle(unsigned angle)
+{
+    switch (angle % 360) {
+    case 0:
+        return kVTRotation_0;
+    case 90:
+        return kVTRotation_CW90;
+    case 180:
+        return kVTRotation_180;
+    case 270:
+        return kVTRotation_CCW90;
+    default:
+        ASSERT_NOT_REACHED();
+        return kVTRotation_0;
+    }
+}
+#endif
 
 ImageRotationSessionVT::ImageRotationSessionVT(AffineTransform&& transform, FloatSize size, IsCGImageCompatible isCGImageCompatible, ShouldUseIOSurface shouldUseIOSurface)
     : ImageRotationSessionVT(transformToRotationProperties(transform), size, isCGImageCompatible, shouldUseIOSurface)
@@ -92,15 +115,30 @@ void ImageRotationSessionVT::initialize(const RotationProperties& rotation, Floa
     m_rotatedSize = expandedIntSize(size);
     m_rotationPool = nullptr;
 
+#if HAVE(VT_PIXEL_ROTATION_SESSION)
+    VTPixelRotationSessionRef rawRotationSession = nullptr;
+    VTPixelRotationSessionCreate(kCFAllocatorDefault, &rawRotationSession);
+    m_rotationSession = adoptCF(rawRotationSession);
+    VTSessionSetProperty(m_rotationSession.get(), kVTPixelRotationPropertyKey_Rotation, protect(pixelRotationForAngle(m_rotationProperties.angle)));
+    // There is no public high-speed transfer property for VTPixelRotationSession. Its private one has the
+    // same value as kVTImageRotationPropertyKey_EnableHighSpeedTransfer.
+    VTSessionSetProperty(m_rotationSession.get(), PAL::kVTImageRotationPropertyKey_EnableHighSpeedTransfer, kCFBooleanTrue);
+
+    if (m_rotationProperties.flipY)
+        VTSessionSetProperty(m_rotationSession.get(), kVTPixelRotationPropertyKey_FlipVerticalOrientation, kCFBooleanTrue);
+    if (m_rotationProperties.flipX)
+        VTSessionSetProperty(m_rotationSession.get(), kVTPixelRotationPropertyKey_FlipHorizontalOrientation, kCFBooleanTrue);
+#else
     VTImageRotationSessionRef rawRotationSession = nullptr;
     VTImageRotationSessionCreate(kCFAllocatorDefault, m_rotationProperties.angle, &rawRotationSession);
     m_rotationSession = adoptCF(rawRotationSession);
-    VTImageRotationSessionSetProperty(m_rotationSession.get(), kVTImageRotationPropertyKey_EnableHighSpeedTransfer, kCFBooleanTrue);
+    VTImageRotationSessionSetProperty(m_rotationSession.get(), PAL::kVTImageRotationPropertyKey_EnableHighSpeedTransfer, kCFBooleanTrue);
 
     if (m_rotationProperties.flipY)
         VTImageRotationSessionSetProperty(m_rotationSession.get(), kVTImageRotationPropertyKey_FlipVerticalOrientation, kCFBooleanTrue);
     if (m_rotationProperties.flipX)
         VTImageRotationSessionSetProperty(m_rotationSession.get(), kVTImageRotationPropertyKey_FlipHorizontalOrientation, kCFBooleanTrue);
+#endif
 }
 
 RetainPtr<CVPixelBufferRef> ImageRotationSessionVT::rotate(CVPixelBufferRef pixelBuffer)
@@ -127,7 +165,11 @@ RetainPtr<CVPixelBufferRef> ImageRotationSessionVT::rotate(CVPixelBufferRef pixe
     }
     result = adoptCF(rawRotatedBuffer);
 
+#if HAVE(VT_PIXEL_ROTATION_SESSION)
+    status = VTPixelRotationSessionRotateImage(m_rotationSession.get(), pixelBuffer, rawRotatedBuffer);
+#else
     status = VTImageRotationSessionTransferImage(m_rotationSession.get(), pixelBuffer, rawRotatedBuffer);
+#endif
     if (status != noErr) {
         RELEASE_LOG_ERROR(WebRTC, "ImageRotationSessionVT failed rotating buffer with error %d", status);
         return nullptr;
@@ -136,25 +178,41 @@ RetainPtr<CVPixelBufferRef> ImageRotationSessionVT::rotate(CVPixelBufferRef pixe
     return result;
 }
 
-RetainPtr<CVPixelBufferRef> ImageRotationSessionVT::rotate(VideoFrame& videoFrame, const RotationProperties& rotation, IsCGImageCompatible cgImageCompatible)
+RetainPtr<CVPixelBufferRef> ImageRotationSessionVT::rotate(CVPixelBufferRef buffer, const RotationProperties& rotation, IsCGImageCompatible cgImageCompatible)
 {
-    RetainPtr pixelBuffer = videoFrame.pixelBuffer();
-    ASSERT(pixelBuffer);
+    RetainPtr pixelBuffer = pixelBufferForVideoToolbox(buffer);
     if (!pixelBuffer)
         return nullptr;
 
-    m_pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer.get());
-    IntSize size { static_cast<int>(CVPixelBufferGetWidth(pixelBuffer.get())), static_cast<int>(CVPixelBufferGetHeight(pixelBuffer.get())) };
+    m_pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer);
+
+    IntSize size { static_cast<int>(CVPixelBufferGetWidth(pixelBuffer)), static_cast<int>(CVPixelBufferGetHeight(pixelBuffer)) };
     if (rotation != m_rotationProperties || m_size != size)
         initialize(rotation, size, cgImageCompatible);
 
-    return rotate(pixelBuffer.get());
+    return rotate(pixelBuffer);
+}
+
+RetainPtr<CVPixelBufferRef> ImageRotationSessionVT::rotate(VideoFrame& videoFrame, const RotationProperties& rotation, IsCGImageCompatible cgImageCompatible)
+{
+    if (RetainPtr pixelBuffer = videoFrame.pixelBuffer())
+        return rotate(pixelBuffer, rotation, cgImageCompatible);
+    ASSERT_NOT_REACHED();
+    return nullptr;
+}
+
+RetainPtr<CVPixelBufferRef> ImageRotationSessionVT::rotate(NativeImage& image, const RotationProperties& rotation, IsCGImageCompatible cgImageCompatible)
+{
+    if (RetainPtr pixelBuffer = createCVPixelBufferFromImage(image.platformImage()))
+        return rotate(pixelBuffer, rotation, cgImageCompatible);
+    ASSERT_NOT_REACHED();
+    return nullptr;
 }
 
 RefPtr<VideoFrame> ImageRotationSessionVT::applyRotation(VideoFrame& videoFrame, IsCGImageCompatible cgImageCompatible)
 {
     RotationProperties rotation {
-        .flipY = videoFrame.isMirrored(),
+        .flipX = videoFrame.isMirrored(),
         .angle = static_cast<uint16_t>(videoFrame.rotation())
     };
 
@@ -162,7 +220,55 @@ RefPtr<VideoFrame> ImageRotationSessionVT::applyRotation(VideoFrame& videoFrame,
     if (!pixelBuffer)
         return nullptr;
 
-    return VideoFrameCV::create(videoFrame.presentationTime(), false, VideoFrameRotation::None, WTF::move(pixelBuffer), PlatformVideoColorSpace { videoFrame.colorSpace() });
+    return VideoFrameCV::create(videoFrame.presentationTime(), false, VideoFrameRotation::None, WTF::move(pixelBuffer), PlatformVideoColorSpace { videoFrame.colorSpace() }, videoFrame.shouldIgnoreAlpha() ? VideoFrameCV::ShouldIgnoreAlpha::Yes : VideoFrameCV::ShouldIgnoreAlpha::No);
 }
 
+RefPtr<NativeImage> ImageRotationSessionVT::applyRotation(NativeImage& nativeImage, ImageOrientation orientation, IsCGImageCompatible cgImageCompatible)
+{
+    if (!canLoad_VideoToolbox_VTCreateCGImageFromCVPixelBuffer())
+        return nullptr;
+
+    RotationProperties rotation;
+
+    switch (orientation.orientation()) {
+    case ImageOrientation::Orientation::FromImage:
+        ASSERT_NOT_REACHED();
+        return nullptr;
+    case ImageOrientation::Orientation::OriginTopLeft:
+        break;
+    case ImageOrientation::Orientation::OriginTopRight:
+        rotation.flipX = true;
+        break;
+    case ImageOrientation::Orientation::OriginBottomRight:
+        rotation.angle = 180;
+        break;
+    case ImageOrientation::Orientation::OriginBottomLeft:
+        rotation.flipY = true;
+        break;
+    case ImageOrientation::Orientation::OriginLeftTop:
+        rotation.angle = 90;
+        rotation.flipX = true;
+        break;
+    case ImageOrientation::Orientation::OriginRightTop:
+        rotation.angle = 90;
+        break;
+    case ImageOrientation::Orientation::OriginRightBottom:
+        rotation.angle = 270;
+        rotation.flipX = true;
+        break;
+    case ImageOrientation::Orientation::OriginLeftBottom:
+        rotation.angle = 270;
+        break;
+    }
+
+    RetainPtr pixelBuffer = rotate(nativeImage, rotation, cgImageCompatible);
+    if (!pixelBuffer)
+        return nullptr;
+
+    // This is an out-parameter which is immediately adopted below.
+    SUPPRESS_UNRETAINED_LOCAL CGImageRef cgImage;
+    VTCreateCGImageFromCVPixelBuffer(pixelBuffer, nullptr, &cgImage);
+    return NativeImage::create(adoptCF(cgImage));
 }
+
+} // namespace WebCore

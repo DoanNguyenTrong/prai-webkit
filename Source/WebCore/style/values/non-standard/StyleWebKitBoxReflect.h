@@ -39,7 +39,7 @@ namespace Style {
 
 struct WebkitBoxReflection {
     using Direction = ReflectionDirection;
-    using Offset = LengthPercentage<CSS::AllUnzoomed>;
+    using Offset = LengthPercentage<>;
     using Mask = MaskBorder;
 
     Direction direction { Direction::Below };
@@ -48,7 +48,7 @@ struct WebkitBoxReflection {
 
     bool operator==(const WebkitBoxReflection&) const = default;
 };
-template<size_t I> const auto& get(const WebkitBoxReflection& value)
+template<size_t I> const auto& get(const WebkitBoxReflection& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.direction;
@@ -74,7 +74,7 @@ struct WebkitBoxReflect {
     bool isReflection() const { return !!m_reflection; }
     std::optional<WebkitBoxReflection> tryReflection() const { return m_reflection; }
 
-    template<typename... F> decltype(auto) switchOn(F&&... f) const
+    template<typename... F> decltype(auto) switchOn(NOESCAPE F&&... f) const
     {
         auto visitor = WTF::makeVisitor(std::forward<F>(f)...);
 

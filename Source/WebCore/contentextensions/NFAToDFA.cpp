@@ -34,15 +34,14 @@
 #include "MutableRangeList.h"
 #include "NFA.h"
 #include "SerializedNFA.h"
+#include <wtf/Borrow.h>
 #include <wtf/DataLog.h>
 #include <wtf/HashSet.h>
 #include <wtf/IndexedRange.h>
 
-namespace WebCore {
+namespace WebCore::ContentExtensions {
 
-namespace ContentExtensions {
-
-typedef HashSet<unsigned, DefaultHash<unsigned>, WTF::UnsignedWithZeroKeyHashTraits<unsigned>> NFANodeIndexSet;
+using NFANodeIndexSet = HashSet<unsigned>;
 typedef MutableRange<signed char, NFANodeIndexSet> NFANodeRange;
 typedef MutableRangeList<signed char, NFANodeIndexSet> NFANodeRangeList;
 typedef MutableRangeList<signed char, NFANodeIndexSet, 128> PreallocatedNFANodeRangeList;
@@ -80,8 +79,11 @@ static NFANodeClosures resolveEpsilonClosures(const SerializedNFA& nfa)
     unsigned nfaGraphSize = nfa.nodes().size();
     NFANodeClosures nfaNodeClosures(nfaGraphSize);
 
-    for (unsigned nodeId = 0; nodeId < nfaGraphSize; ++nodeId)
-        epsilonClosureExcludingSelf(nfa, nodeId, nfaNodeClosures[nodeId]);
+    {
+        Borrow borrowedNFANodeClosures { nfaNodeClosures };
+        for (unsigned nodeId = 0; nodeId < nfaGraphSize; ++nodeId)
+            epsilonClosureExcludingSelf(nfa, nodeId, borrowedNFANodeClosures[nodeId]);
+    }
 
     return nfaNodeClosures;
 }
@@ -89,18 +91,19 @@ static NFANodeClosures resolveEpsilonClosures(const SerializedNFA& nfa)
 static ALWAYS_INLINE void extendSetWithClosure(const NFANodeClosures& nfaNodeClosures, unsigned nodeId, NodeIdSet& set)
 {
     ASSERT(set.contains(nodeId));
-    const UniqueNodeList& nodeClosure = nfaNodeClosures[nodeId];
+    Borrow borrowedNFANodeClosures { nfaNodeClosures };
+    const UniqueNodeList& nodeClosure = borrowedNFANodeClosures[nodeId];
     if (!nodeClosure.isEmpty())
         set.addAll(nodeClosure);
 }
 
 struct UniqueNodeIdSetImpl {
-    std::span<unsigned> NODELETE buffer()
+    NODELETE std::span<unsigned> buffer()
     {
         return unsafeMakeSpan(m_buffer, m_size);
     }
 
-    std::span<const unsigned> NODELETE buffer() const
+    NODELETE std::span<const unsigned> buffer() const
     {
         return unsafeMakeSpan(m_buffer, m_size);
     }
@@ -150,7 +153,7 @@ public:
         other.m_uniqueNodeIdSetBuffer = nullptr;
     }
 
-    UniqueNodeIdSet& NODELETE operator=(UniqueNodeIdSet&& other)
+    NODELETE UniqueNodeIdSet& operator=(UniqueNodeIdSet&& other)
     {
         m_uniqueNodeIdSetBuffer = other.m_uniqueNodeIdSetBuffer;
         other.m_uniqueNodeIdSetBuffer = nullptr;
@@ -162,9 +165,9 @@ public:
         fastFree(m_uniqueNodeIdSetBuffer);
     }
 
-    friend bool NODELETE operator==(const UniqueNodeIdSet&, const UniqueNodeIdSet&) = default;
+    NODELETE friend bool operator==(const UniqueNodeIdSet&, const UniqueNodeIdSet&) = default;
 
-    bool NODELETE operator==(const NodeIdSet& other) const
+    NODELETE bool operator==(const NodeIdSet& other) const
     {
         if (m_uniqueNodeIdSetBuffer->m_size != static_cast<unsigned>(other.size()))
             return false;
@@ -176,23 +179,23 @@ public:
         return true;
     }
 
-    UniqueNodeIdSetImpl* NODELETE impl() const { return m_uniqueNodeIdSetBuffer; }
+    NODELETE UniqueNodeIdSetImpl* impl() const { return m_uniqueNodeIdSetBuffer; }
 
-    unsigned NODELETE hash() const { return m_uniqueNodeIdSetBuffer->m_hash; }
-    bool NODELETE isEmptyValue() const { return !m_uniqueNodeIdSetBuffer; }
-    bool NODELETE isDeletedValue() const { return m_uniqueNodeIdSetBuffer == reinterpret_cast<UniqueNodeIdSetImpl*>(-1); }
+    NODELETE unsigned hash() const { return m_uniqueNodeIdSetBuffer->m_hash; }
+    NODELETE bool isEmptyValue() const { return !m_uniqueNodeIdSetBuffer; }
+    NODELETE bool isDeletedValue() const { return m_uniqueNodeIdSetBuffer == reinterpret_cast<UniqueNodeIdSetImpl*>(-1); }
 
 private:
     UniqueNodeIdSetImpl* m_uniqueNodeIdSetBuffer = nullptr;
 };
 
 struct UniqueNodeIdSetHash {
-    static unsigned NODELETE hash(const UniqueNodeIdSet& p)
+    NODELETE static unsigned hash(const UniqueNodeIdSet& p)
     {
         return p.hash();
     }
 
-    static bool NODELETE equal(const UniqueNodeIdSet& a, const UniqueNodeIdSet& b)
+    NODELETE static bool equal(const UniqueNodeIdSet& a, const UniqueNodeIdSet& b)
     {
         return a == b;
     }
@@ -228,21 +231,21 @@ struct NodeIdSetToUniqueNodeIdSetSource {
 };
 
 struct NodeIdSetToUniqueNodeIdSetTranslator {
-    static unsigned NODELETE hash(const NodeIdSetToUniqueNodeIdSetSource& source)
+    NODELETE static unsigned hash(const NodeIdSetToUniqueNodeIdSetSource& source)
     {
         return source.hash;
     }
 
-    static inline bool NODELETE equal(const UniqueNodeIdSet& a, const NodeIdSetToUniqueNodeIdSetSource& b)
+    NODELETE static inline bool equal(const UniqueNodeIdSet& a, const NodeIdSetToUniqueNodeIdSetSource& b)
     {
         return a == b.nodeIdSet;
     }
 
-    static void translate(UniqueNodeIdSet& location, const NodeIdSetToUniqueNodeIdSetSource& source, unsigned hash)
+    static void translate(UniqueNodeIdSet* location, const NodeIdSetToUniqueNodeIdSetSource& source, unsigned hash)
     {
         DFANode newDFANode;
 
-        HashSet<uint64_t, DefaultHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>> actions;
+        HashSet<uint64_t> actions;
 
         for (unsigned nfaNodeId : source.nodeIdSet) {
             const auto* nfaNode = source.nfa.nodes().pointerAt(nfaNodeId);
@@ -260,9 +263,9 @@ struct NodeIdSetToUniqueNodeIdSetTranslator {
 
         unsigned dfaNodeId = source.dfa.nodes.size();
         source.dfa.nodes.append(newDFANode);
-        new (NotNull, &location) UniqueNodeIdSet(source.nodeIdSet, hash, dfaNodeId);
+        new (NotNull, location) UniqueNodeIdSet(source.nodeIdSet, hash, dfaNodeId);
 
-        ASSERT(location.impl());
+        ASSERT(location->impl());
     }
 };
 
@@ -273,9 +276,10 @@ struct DataConverterWithEpsilonClosure {
     NFANodeIndexSet convert(const Iterable& iterable)
     {
         NFANodeIndexSet result;
+        Borrow closures { nfaNodeclosures };
         for (unsigned nodeId : iterable) {
             result.add(nodeId);
-            result.addAll(nfaNodeclosures[nodeId]);
+            result.addAll(closures[nodeId]);
         }
         return result;
     }
@@ -283,10 +287,11 @@ struct DataConverterWithEpsilonClosure {
     template<typename Iterable>
     void extend(NFANodeIndexSet& destination, const Iterable& iterable)
     {
+        Borrow closures { nfaNodeclosures };
         for (unsigned nodeId : iterable) {
             auto addResult = destination.add(nodeId);
             if (addResult.isNewEntry)
-                destination.addAll(nfaNodeclosures[nodeId]);
+                destination.addAll(closures[nodeId]);
         }
     }
 };
@@ -350,15 +355,12 @@ std::optional<DFA> NFAToDFA::convert(NFA&& nfa)
         unsigned transitionsLength = transitionsEnd - transitionsStart;
 
         unsigned dfaNodeId = uniqueNodeIdSetImpl->m_dfaNodeId;
-        DFANode& dfaSourceNode = dfa.nodes[dfaNodeId];
-        dfaSourceNode.setTransitions(transitionsStart, static_cast<uint8_t>(transitionsLength));
+        borrow(dfa.nodes)[dfaNodeId].setTransitions(transitionsStart, static_cast<uint8_t>(transitionsLength));
     } while (!unprocessedNodes.isEmpty());
 
     return dfa;
 }
 
-} // namespace ContentExtensions
-
-} // namespace WebCore
+} // namespace WebCore::ContentExtensions
 
 #endif // ENABLE(CONTENT_EXTENSIONS)

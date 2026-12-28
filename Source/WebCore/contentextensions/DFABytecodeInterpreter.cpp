@@ -27,6 +27,7 @@
 #include "DFABytecodeInterpreter.h"
 
 #include "ContentExtensionsDebugging.h"
+#include <wtf/Borrow.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/CString.h>
@@ -38,12 +39,12 @@ namespace WebCore::ContentExtensions {
 WTF_MAKE_TZONE_ALLOCATED_IMPL(DFABytecodeInterpreter);
 
 template <typename IntType>
-static IntType NODELETE getBits(std::span<const uint8_t> bytecode, uint32_t index)
+NODELETE static IntType getBits(std::span<const uint8_t> bytecode, uint32_t index)
 {
     return reinterpretCastSpanStartTo<const IntType>(bytecode.subspan(index));
 }
 
-static uint32_t NODELETE get24BitsUnsigned(std::span<const uint8_t> bytecode, uint32_t index)
+NODELETE static uint32_t get24BitsUnsigned(std::span<const uint8_t> bytecode, uint32_t index)
 {
     ASSERT(index + UInt24Size <= bytecode.size());
     uint32_t highBits = getBits<uint8_t>(bytecode, index + sizeof(uint16_t));
@@ -51,12 +52,12 @@ static uint32_t NODELETE get24BitsUnsigned(std::span<const uint8_t> bytecode, ui
     return (highBits << 16) | lowBits;
 }
 
-static DFABytecodeInstruction NODELETE getInstruction(std::span<const uint8_t> bytecode, uint32_t index)
+NODELETE static DFABytecodeInstruction getInstruction(std::span<const uint8_t> bytecode, uint32_t index)
 {
     return static_cast<DFABytecodeInstruction>(getBits<uint8_t>(bytecode, index) & DFABytecodeInstructionMask);
 }
 
-static size_t NODELETE jumpSizeInBytes(DFABytecodeJumpSize jumpSize)
+NODELETE static size_t jumpSizeInBytes(DFABytecodeJumpSize jumpSize)
 {
     switch (jumpSize) {
     case DFABytecodeJumpSize::Int8:
@@ -71,18 +72,18 @@ static size_t NODELETE jumpSizeInBytes(DFABytecodeJumpSize jumpSize)
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-template<typename T> uint32_t NODELETE consumeInteger(std::span<const uint8_t> bytecode, uint32_t& programCounter)
+template<typename T> NODELETE uint32_t consumeInteger(std::span<const uint8_t> bytecode, uint32_t& programCounter)
 {
     programCounter += sizeof(T);
     return getBits<T>(bytecode, programCounter - sizeof(T));
 }
-static uint32_t NODELETE consume24BitUnsignedInteger(std::span<const uint8_t> bytecode, uint32_t& programCounter)
+NODELETE static uint32_t consume24BitUnsignedInteger(std::span<const uint8_t> bytecode, uint32_t& programCounter)
 {
     programCounter += UInt24Size;
     return get24BitsUnsigned(bytecode, programCounter - UInt24Size);
 }
 
-static constexpr bool NODELETE hasFlags(DFABytecodeInstruction instruction)
+NODELETE static constexpr bool hasFlags(DFABytecodeInstruction instruction)
 {
     switch (instruction) {
     case DFABytecodeInstruction::TestFlagsAndAppendAction:
@@ -101,7 +102,7 @@ static constexpr bool NODELETE hasFlags(DFABytecodeInstruction instruction)
     return false;
 }
 
-static constexpr bool NODELETE hasAction(DFABytecodeInstruction instruction)
+NODELETE static constexpr bool hasAction(DFABytecodeInstruction instruction)
 {
     switch (instruction) {
     case DFABytecodeInstruction::TestFlagsAndAppendAction:
@@ -120,7 +121,7 @@ static constexpr bool NODELETE hasAction(DFABytecodeInstruction instruction)
     return false;
 }
 
-static ResourceFlags NODELETE consumeResourceFlagsAndInstruction(std::span<const uint8_t> bytecode, uint32_t& programCounter)
+NODELETE static ResourceFlags consumeResourceFlagsAndInstruction(std::span<const uint8_t> bytecode, uint32_t& programCounter)
 {
     ASSERT_UNUSED(hasFlags, hasFlags(getInstruction(bytecode, programCounter)));
     switch (static_cast<DFABytecodeFlagsSize>(bytecode[programCounter++] & DFABytecodeFlagsSizeMask)) {
@@ -137,7 +138,7 @@ static ResourceFlags NODELETE consumeResourceFlagsAndInstruction(std::span<const
     return 0;
 }
 
-static uint32_t NODELETE consumeAction(std::span<const uint8_t> bytecode, uint32_t& programCounter, uint32_t instructionLocation)
+NODELETE static uint32_t consumeAction(std::span<const uint8_t> bytecode, uint32_t& programCounter, uint32_t instructionLocation)
 {
     ASSERT_UNUSED(hasAction, hasAction(getInstruction(bytecode, instructionLocation)));
     ASSERT(programCounter > instructionLocation);
@@ -155,7 +156,7 @@ static uint32_t NODELETE consumeAction(std::span<const uint8_t> bytecode, uint32
     return 0;
 }
 
-static DFABytecodeJumpSize NODELETE getJumpSize(std::span<const uint8_t> bytecode, uint32_t index)
+NODELETE static DFABytecodeJumpSize getJumpSize(std::span<const uint8_t> bytecode, uint32_t index)
 {
     auto jumpSize = static_cast<DFABytecodeJumpSize>(getBits<uint8_t>(bytecode, index) & DFABytecodeJumpSizeMask);
     ASSERT(jumpSize == DFABytecodeJumpSize::Int32
@@ -165,7 +166,7 @@ static DFABytecodeJumpSize NODELETE getJumpSize(std::span<const uint8_t> bytecod
     return jumpSize;
 }
 
-static int32_t NODELETE getJumpDistance(std::span<const uint8_t> bytecode, uint32_t index, DFABytecodeJumpSize jumpSize)
+NODELETE static int32_t getJumpDistance(std::span<const uint8_t> bytecode, uint32_t index, DFABytecodeJumpSize jumpSize)
 {
     switch (jumpSize) {
     case DFABytecodeJumpSize::Int8:
@@ -200,7 +201,8 @@ void DFABytecodeInterpreter::interpretTestFlagsAndAppendAction(uint32_t& program
     bool loadTypeMatches = loadTypeFlags ? (loadTypeFlags & flags) : true;
     bool loadContextMatches = loadContextFlags ? (loadContextFlags & flags) : true;
     bool resourceTypeMatches = resourceTypeFlags ? (resourceTypeFlags & flags) : true;
-    bool requestMethodMatches = requestMethodFlags ? (requestMethodFlags == (flags & RequestMethodMask)) : true;
+    ResourceFlags requestMethod = flags & RequestMethodMask;
+    bool requestMethodMatches = requestMethodFlags ? (requestMethodFlags == requestMethod || requestMethod == RequestMethodMask) : true;
 
     auto actionWithoutFlags = consumeAction(m_bytecode, programCounter, instructionLocation);
     if (loadTypeMatches && loadContextMatches && resourceTypeMatches && requestMethodMatches) {
@@ -210,7 +212,7 @@ void DFABytecodeInterpreter::interpretTestFlagsAndAppendAction(uint32_t& program
 }
 
 template<bool caseSensitive>
-inline void DFABytecodeInterpreter::interpretJumpTable(std::span<const Latin1Character> url, uint32_t& urlIndex, uint32_t& programCounter)
+NODELETE inline void DFABytecodeInterpreter::interpretJumpTable(std::span<const Latin1Character> url, uint32_t& urlIndex, uint32_t& programCounter)
 {
     DFABytecodeJumpSize jumpSize = getJumpSize(m_bytecode, programCounter);
 
@@ -251,20 +253,19 @@ auto DFABytecodeInterpreter::actionsMatchingEverything() -> Actions
 
 DFABytecodeInterpreter::DFABytecodeInterpreter(std::span<const uint8_t> bytecode, EnableResumeCache enableCache)
     : m_bytecode(bytecode)
+    , m_resumeCache(enableCache == EnableResumeCache::Yes ? makeUnique<ResumeSlots>() : nullptr)
 {
-    if (enableCache == EnableResumeCache::Yes)
-        m_resumeCache = makeUnique<ResumeSlots>();
 }
 
 auto DFABytecodeInterpreter::interpret(const String& urlString, ResourceFlags flags) -> Actions
 {
-    CString urlCString;
+    UTF8CString urlCString;
     std::span<const Latin1Character> url;
     if (urlString.is8Bit()) [[likely]]
         url = urlString.span8();
     else {
         // FIXME: Stuffing a UTF-8 string into a Latin1 buffer seems wrong.
-        urlCString = urlString.utf8();
+        urlCString = makeUTF8CString(urlString);
         url = byteCast<Latin1Character>(urlCString.span());
     }
     ASSERT(url.data());
@@ -282,19 +283,20 @@ auto DFABytecodeInterpreter::interpret(const String& urlString, ResourceFlags fl
         if (cache.isEmpty())
             cache.grow(4);
         auto urlPrefix = urlView.left(checkpointURLIndex + 1);
+        Borrow borrowedCache { cache };
         for (size_t i = 0; i < cache.size(); ++i) {
-            auto& slot = cache[i];
+            auto& slot = borrowedCache[i];
             if (slot.flags == flags && !slot.perDFA.isEmpty() && StringView(slot.url).startsWith(urlPrefix)) {
                 if (i)
-                    std::swap(cache[0], slot);
+                    std::swap(borrowedCache[0], slot);
                 canResume = true;
                 break;
             }
         }
         if (!canResume) {
             for (size_t i = cache.size() - 1; i > 0; --i)
-                cache[i] = WTF::move(cache[i - 1]);
-            cache[0] = { urlString, flags, { } };
+                borrowedCache[i] = WTF::move(borrowedCache[i - 1]);
+            borrowedCache[0] = { urlString, flags, { } };
         }
     }
 
@@ -320,7 +322,8 @@ auto DFABytecodeInterpreter::interpret(const String& urlString, ResourceFlags fl
         dfaDelta.clear();
 
         if (canResume && dfaIndex < (*m_resumeCache)[0].perDFA.size()) {
-            const auto& checkpoint = (*m_resumeCache)[0].perDFA[dfaIndex];
+            Borrow perDFA { (*m_resumeCache)[0].perDFA };
+            const auto& checkpoint = perDFA[dfaIndex];
             actions.addAll(checkpoint.actions);
             if (checkpoint.programCounter == DFACheckpoint::terminatedBeforeCheckpoint)
                 goto nextDFA;

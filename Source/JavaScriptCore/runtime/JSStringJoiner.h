@@ -58,7 +58,7 @@ public:
 private:
     bool appendWithoutSideEffects(JSGlobalObject*, JSValue);
     void append(JSString*, StringViewWithUnderlyingString&&);
-    void append8Bit(const String&);
+    void append8Bit(StringImpl*);
     unsigned joinedLength(JSGlobalObject*) const;
     JSString* joinImpl(JSGlobalObject*);
 
@@ -93,7 +93,7 @@ inline JSString* JSStringJoiner::join(JSGlobalObject* globalObject)
         ASSERT(!m_hasOverflowed);
         if (m_lastString)
             return m_lastString;
-        return jsString(globalObject->vm(), m_strings[0].m_view.toString());
+        return jsString(globalObject->vm(), m_strings[0].m_view.toString().releaseImpl());
     }
     return joinImpl(globalObject);
 }
@@ -115,11 +115,11 @@ ALWAYS_INLINE void JSStringJoiner::append(JSString* jsString, StringViewWithUnde
     m_lastString = jsString;
 }
 
-ALWAYS_INLINE void JSStringJoiner::append8Bit(const String& string)
+ALWAYS_INLINE void JSStringJoiner::append8Bit(StringImpl* string)
 {
-    ASSERT(string.is8Bit());
+    ASSERT(is8Bit(string));
     ++m_stringsCount;
-    m_accumulatedStringsLength += string.length();
+    m_accumulatedStringsLength += length(string);
     m_hasOverflowed |= !m_strings.tryAppend({ { string, string }, 0 });
     m_lastString = nullptr;
 }
@@ -153,7 +153,7 @@ ALWAYS_INLINE bool JSStringJoiner::appendWithoutSideEffects(JSGlobalObject* glob
             // Since getting the view didn't OOM, we know that the underlying String exists and isn't
             // a rope. Thus, `tryGetValue` on the owner JSString will succeed. Since jsString could be
             // a substring we make sure to get the owner's String not jsString's.
-            append(jsString, StringViewWithUnderlyingString(view, uncheckedDowncast<JSString>(view.owner)->tryGetValue()));
+            append(jsString, StringViewWithUnderlyingString(view, uncheckedDowncast<JSString>(view.owner)->tryGetValue()->get()));
             return true;
         }
         return false;
@@ -168,20 +168,13 @@ ALWAYS_INLINE bool JSStringJoiner::appendWithoutSideEffects(JSGlobalObject* glob
         return true;
     }
     if (value.isTrue()) {
-        append8Bit(globalObject->vm().propertyNames->trueKeyword.string());
+        append8Bit(Identifiers::trueAtom().string().impl());
         return true;
     }
     if (value.isFalse()) {
-        append8Bit(globalObject->vm().propertyNames->falseKeyword.string());
+        append8Bit(Identifiers::falseAtom().string().impl());
         return true;
     }
-
-#if USE(BIGINT32)
-    if (value.isBigInt32()) {
-        appendNumber(globalObject->vm(), value.bigInt32AsInt32());
-        return true;
-    }
-#endif
 
     ASSERT(value.isUndefinedOrNull());
     appendEmptyString();
@@ -203,7 +196,7 @@ ALWAYS_INLINE bool JSStringJoiner::append(JSGlobalObject* globalObject, JSValue 
         auto view = jsString->view(globalObject);
         RETURN_IF_EXCEPTION(scope, false);
         scope.release();
-        append(jsString, StringViewWithUnderlyingString(view, uncheckedDowncast<JSString>(view.owner)->tryGetValue()));
+        append(jsString, StringViewWithUnderlyingString(view, uncheckedDowncast<JSString>(view.owner)->tryGetValue()->get()));
         return false;
     }
     return true;
@@ -211,7 +204,7 @@ ALWAYS_INLINE bool JSStringJoiner::append(JSGlobalObject* globalObject, JSValue 
 
 ALWAYS_INLINE void JSStringJoiner::appendNumber(VM& vm, int32_t value)
 {
-    append8Bit(vm.numericStrings.add(value));
+    append8Bit(protect(vm.numericStrings.add(value)).get());
 }
 
 ALWAYS_INLINE void JSStringJoiner::appendNumber(VM& vm, double value)
@@ -219,66 +212,101 @@ ALWAYS_INLINE void JSStringJoiner::appendNumber(VM& vm, double value)
     if (auto int32Value = tryConvertToStrictInt32(value))
         appendNumber(vm, int32Value.value());
     else
-        append8Bit(vm.numericStrings.add(value));
+        append8Bit(protect(vm.numericStrings.add(value)).get());
 }
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-// Avoids the overhead of accumulating intermediate vectors of values when
-// we're only joining existing strings.
-class JSOnlyStringsAndInt32sJoiner {
+// Joins straight from array storage, without accumulating an intermediate vector of values, when
+// every element's string length is known without converting it: a string, an int32, a boolean,
+// undefined, or null. The result is allocated once at its exact length.
+class JSExactLengthJoiner {
 public:
-    JSOnlyStringsAndInt32sJoiner(StringView separator)
+    JSExactLengthJoiner(StringView separator)
         : m_separator(separator)
         , m_isAll8Bit(m_separator.is8Bit())
     {
     }
 
+    template<IndexingType indexingShape>
     JSString* tryJoin(JSGlobalObject* globalObject, const WriteBarrier<Unknown>* data, unsigned length)
     {
+        static_assert(indexingShape == Int32Shape || indexingShape == ContiguousShape);
+
         if (length == 1) {
             JSValue value = data[0].get();
             if (!value)
                 return nullptr;
-            if (value.isString())
-                return asString(value);
-            if (value.isInt32()) {
-                m_accumulatedStringsLength = WTF::StringTypeAdapter<int32_t> { value.asInt32() }.length();
-                return joinImpl(globalObject, data, length);
+            if constexpr (indexingShape == ContiguousShape) {
+                if (value.isString())
+                    return asString(value);
+                if (value.isBoolean()) {
+                    VM& vm = globalObject->vm();
+                    return value.isTrue() ? vm.smallStrings.trueString() : vm.smallStrings.falseString();
+                }
+                if (value.isUndefinedOrNull())
+                    return jsEmptyString(globalObject->vm());
+                if (!value.isInt32())
+                    return nullptr;
             }
-            return nullptr;
+            ASSERT(value.isInt32());
+            m_accumulatedStringsLength = WTF::StringTypeAdapter<int32_t> { value.asInt32() }.length();
+            return joinImpl<indexingShape>(globalObject, data, length);
         }
 
+        // Every length is below 2^32 and there are fewer than 2^32 elements, so the sum fits in
+        // 64 bits and only needs to be checked once.
+        uint64_t accumulatedStringsLength = 0;
+        bool isAll8Bit = m_isAll8Bit;
         for (size_t i = 0; i < length; ++i) {
             JSValue value = data[i].get();
             if (!value)
                 return nullptr;
 
-            if (value.isString()) {
-                JSString* string = asString(value);
-                m_accumulatedStringsLength += string->length();
-                m_isAll8Bit &= string->is8Bit();
-                continue;
+            if constexpr (indexingShape == ContiguousShape) {
+                if (value.isString()) {
+                    JSString* string = asString(value);
+                    if (auto* impl = string->tryGetValueImpl()) [[likely]] {
+                        accumulatedStringsLength += impl->length();
+                        isAll8Bit &= impl->is8Bit();
+                    } else {
+                        accumulatedStringsLength += string->length();
+                        isAll8Bit &= string->is8Bit();
+                    }
+                    continue;
+                }
+                if (value.isBoolean()) {
+                    accumulatedStringsLength += value.isTrue() ? "true"_s.length() : "false"_s.length();
+                    continue;
+                }
+                if (value.isUndefinedOrNull())
+                    continue;
+                if (!value.isInt32())
+                    return nullptr;
             }
-
-            if (value.isInt32()) {
-                m_accumulatedStringsLength += WTF::StringTypeAdapter<int32_t> { value.asInt32() }.length();
-                continue;
-            }
-
-            return nullptr;
+            ASSERT(value.isInt32());
+            accumulatedStringsLength += WTF::StringTypeAdapter<int32_t> { value.asInt32() }.length();
         }
+        m_accumulatedStringsLength = accumulatedStringsLength;
+        m_isAll8Bit = isAll8Bit;
 
-        return joinImpl(globalObject, data, length);
+        return joinImpl<indexingShape>(globalObject, data, length);
     }
 
 private:
+    template<IndexingType indexingShape>
     JSString* joinImpl(JSGlobalObject*, const WriteBarrier<Unknown>*, unsigned);
 
     StringView m_separator;
     CheckedUint32 m_accumulatedStringsLength;
     bool m_isAll8Bit { true };
 };
+
+template<std::integral ElementType>
+JSString* joinIntegerTypedArray(JSGlobalObject*, std::span<const ElementType> elements, size_t length, StringView separator);
+
+template<typename ElementType>
+JSString* joinTypedArray(JSGlobalObject*, std::span<const ElementType> elements, size_t length, StringView separator);
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 

@@ -27,8 +27,6 @@
 
 namespace WebCore {
 
-class RenderButton;
-
 class HTMLButtonElement final : public HTMLFormControlElement {
     WTF_MAKE_TZONE_ALLOCATED(HTMLButtonElement);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(HTMLButtonElement);
@@ -36,15 +34,14 @@ public:
     static Ref<HTMLButtonElement> create(const QualifiedName&, Document&);
     static Ref<HTMLButtonElement> create(Document&);
     
-    const AtomString& NODELETE value() const;
+    NODELETE const AtomString& value() const;
     const AtomString& command() const;
 
     RefPtr<Element> commandForElement() const;
     CommandType commandType() const;
 
     bool willRespondToMouseClickEventsWithEditability(Editability) const final;
-
-    RenderButton* renderer() const;
+    bool hasActivationBehavior() const final;
 
     bool isExplicitlySetSubmitButton() const;
 
@@ -57,11 +54,13 @@ private:
 
     const AtomString& formControlType() const final;
 
-    RenderPtr<RenderElement> createElementRenderer(Style::ComputedStyle&&, const RenderTreePosition&) final;
+    NODELETE bool supportsBaseAppearance(StyleAppearance) const final;
+    RenderPtr<RenderElement> createElementRenderer(UniqueRef<Style::ComputedStyle>&&, const RenderTreePosition&) final;
 
     int defaultTabIndex() const final;
 
     void attributeChanged(const QualifiedName&, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason) final;
+    void descendantsChanged() final;
     NeedsPostConnectionSteps insertionSteps(InsertionType, ContainerNode& parentOfInsertedTree) final;
     void removingSteps(RemovalType, ContainerNode& oldParentOfRemovedTree) final;
     bool hasPresentationalHintsForAttribute(const QualifiedName&) const final;
@@ -71,7 +70,7 @@ private:
 
     bool appendFormData(DOMFormData&) final;
 
-    bool NODELETE isEnumeratable() const final { return true; }
+    NODELETE bool isEnumeratable() const final { return true; }
     bool isLabelable() const final { return true; }
     bool isInteractiveContent() const final { return true; }
 
@@ -80,11 +79,11 @@ private:
     bool isActivatedSubmit() const final;
     void setActivatedSubmit(bool flag) final;
 
-    bool NODELETE isURLAttribute(const Attribute&) const final;
+    NODELETE bool isURLAttribute(const Attribute&) const final;
 
     bool canStartSelection() const final { return false; }
 
-    bool NODELETE isOptionalFormControl() const final { return true; }
+    NODELETE bool isOptionalFormControl() const final { return true; }
     bool computeWillValidate() const final;
 
     bool isSubmitButton() const final;

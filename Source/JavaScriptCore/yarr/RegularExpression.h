@@ -30,7 +30,7 @@
 #include <wtf/TZoneMalloc.h>
 #include <wtf/text/WTFString.h>
 
-namespace JSC { namespace Yarr {
+namespace JSC::Yarr {
 
 enum class MatchMode : uint8_t {
     Partial, // Default: match anywhere in the string.
@@ -51,14 +51,14 @@ public:
     int match(StringView, unsigned startFrom = 0, int* matchLength = nullptr) const;
     int searchRev(StringView) const;
 
-    int NODELETE matchedLength() const;
-    bool NODELETE isValid() const;
+    NODELETE int matchedLength() const;
+    NODELETE bool isValid() const;
 
 private:
     class Private;
     RefPtr<Private> d;
 };
 
-void JS_EXPORT_PRIVATE replace(String&, const RegularExpression&, StringView);
+void JS_EXPORT_PRIVATE replace(RefPtr<StringImpl>&, const RegularExpression&, StringView);
 
-} } // namespace JSC::Yarr
+} // namespace JSC::Yarr

@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/memory/memory.h"
@@ -66,6 +67,9 @@ class TransformableVideoReceiverFrame
   uint8_t GetPayloadType() const override { return frame_->PayloadType(); }
   uint32_t GetSsrc() const override { return Metadata().GetSsrc(); }
   uint32_t GetTimestamp() const override { return frame_->RtpTimestamp(); }
+  RtpTimestampInfo GetRtpTimestampInfo() const override {
+    return RtpTimestampWithOffset(frame_->RtpTimestamp());
+  }
   void SetRTPTimestamp(uint32_t timestamp) override {
     frame_->SetRtpTimestamp(timestamp);
   }
@@ -179,16 +183,20 @@ void RtpVideoStreamReceiverFrameTransformerDelegate::OnTransformedFrame(
 }
 
 void RtpVideoStreamReceiverFrameTransformerDelegate::StartShortCircuiting() {
-  scoped_refptr<RtpVideoStreamReceiverFrameTransformerDelegate> delegate(this);
-  network_thread_->PostTask([delegate = std::move(delegate)]() mutable {
-    delegate->StartShortCircuitingOnNetworkSequence();
-  });
+  SetShortCircuiting(/*short_circuit=*/true);
 }
 
-void RtpVideoStreamReceiverFrameTransformerDelegate::
-    StartShortCircuitingOnNetworkSequence() {
-  RTC_DCHECK_RUN_ON(&network_sequence_checker_);
-  short_circuit_ = true;
+void RtpVideoStreamReceiverFrameTransformerDelegate::StopShortCircuiting() {
+  SetShortCircuiting(/*short_circuit=*/false);
+}
+
+void RtpVideoStreamReceiverFrameTransformerDelegate::SetShortCircuiting(
+    bool short_circuit) {
+  scoped_refptr<RtpVideoStreamReceiverFrameTransformerDelegate> delegate(this);
+  network_thread_->PostTask([delegate = std::move(delegate), short_circuit]() {
+    RTC_DCHECK_RUN_ON(&delegate->network_sequence_checker_);
+    delegate->short_circuit_ = short_circuit;
+  });
 }
 
 void RtpVideoStreamReceiverFrameTransformerDelegate::ManageFrame(
@@ -234,6 +242,8 @@ void RtpVideoStreamReceiverFrameTransformerDelegate::ManageFrame(
     VideoSendTiming timing;
     std::span<const uint8_t> data = transformed_frame->GetData();
     Timestamp receive_time = clock_->CurrentTime();
+    RTC_CHECK(std::holds_alternative<RtpTimestampWithOffset>(
+        transformed_frame->GetRtpTimestampInfo()));
     receiver_->ManageFrame(std::make_unique<RtpFrameObject>(
         /*first_seq_num=*/metadata.GetFrameId().value_or(0),
         /*last_seq_num=*/metadata.GetFrameId().value_or(0),
@@ -241,7 +251,9 @@ void RtpVideoStreamReceiverFrameTransformerDelegate::ManageFrame(
         /*times_nacked=*/0,
         /*first_packet_received_time=*/receive_time,
         /*last_packet_received_time=*/receive_time,
-        /*rtp_timestamp=*/transformed_frame->GetTimestamp(),
+        /*rtp_timestamp=*/
+        std::get<RtpTimestampWithOffset>(
+            transformed_frame->GetRtpTimestampInfo()),
         /*ntp_time_ms=*/0, timing, transformed_frame->GetPayloadType(),
         metadata.GetCodec(), metadata.GetRotation(), metadata.GetContentType(),
         video_header, video_header.color_space,

@@ -36,6 +36,7 @@
 #include "ScriptSourceCode.h"
 #include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/JSPromise.h>
+#include <wtf/Borrow.h>
 #include <wtf/RunLoop.h>
 #include <wtf/text/MakeString.h>
 
@@ -113,14 +114,14 @@ JSDOMGlobalObject* InspectorFrontendAPIDispatcher::frontendGlobalObject()
     if (!localMainFrame)
         return nullptr;
     
-    return localMainFrame->script().globalObject(mainThreadNormalWorldSingleton());
+    return protect(localMainFrame->script())->globalObject(mainThreadNormalWorldSingleton());
 }
 
 static String expressionForEvaluatingCommand(const String& command, Vector<Ref<JSON::Value>>&& arguments)
 {
     StringBuilder expression;
     expression.append("InspectorFrontendAPI.dispatch([\""_s, command, '"');
-    for (auto& argument : arguments) {
+    for (Ref argument : arguments) {
         expression.append(", "_s);
         argument->writeJSON(expression);
     }
@@ -224,7 +225,7 @@ void InspectorFrontendAPIDispatcher::evaluateOrQueueExpression(const String& exp
 void InspectorFrontendAPIDispatcher::invalidateQueuedExpressions()
 {
     auto queuedEvaluations = std::exchange(m_queuedEvaluations, { });
-    for (auto& pair : queuedEvaluations) {
+    for (auto& pair : borrow(queuedEvaluations)) {
         auto resultHandler = WTF::move(pair.second);
         if (resultHandler)
             resultHandler(makeUnexpected(EvaluationError::ContextDestroyed));
@@ -251,7 +252,7 @@ void InspectorFrontendAPIDispatcher::evaluateQueuedExpressions()
         return;
 
     auto queuedEvaluations = std::exchange(m_queuedEvaluations, { });
-    for (auto& pair : queuedEvaluations) {
+    for (auto& pair : borrow(queuedEvaluations)) {
         auto result = evaluateExpression(pair.first);
         if (auto resultHandler = WTF::move(pair.second))
             resultHandler(result);
@@ -264,10 +265,10 @@ ValueOrException InspectorFrontendAPIDispatcher::evaluateExpression(const String
     ASSERT(!m_suspended);
     ASSERT(m_queuedEvaluations.isEmpty());
 
-    JSC::SuspendExceptionScope scope(m_frontendPage->inspectorController().vm());
+    JSC::SuspendExceptionScope scope(protect(m_frontendPage->inspectorController())->vm());
 
     RefPtr localMainFrame = m_frontendPage->localMainFrame();
-    return localMainFrame->script().evaluateInWorld(ScriptSourceCode(expression, JSC::SourceTaintedOrigin::Untainted), mainThreadNormalWorldSingleton());
+    return protect(localMainFrame->script())->evaluateInWorld(ScriptSourceCode(expression, JSC::SourceTaintedOrigin::Untainted), mainThreadNormalWorldSingleton());
 }
 
 void InspectorFrontendAPIDispatcher::evaluateExpressionForTesting(const String& expression)

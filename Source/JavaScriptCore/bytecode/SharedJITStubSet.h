@@ -98,7 +98,7 @@ public:
                         return false;
                     const auto& aCase = a.m_wrapped->cases()[0];
                     const auto& bCase = b.m_accessCase;
-                    if (!AccessCase::canBeShared(aCase.get(), bCase.get()))
+                    if (!AccessCase::canBeShared(protect(aCase).get(), bCase.get()))
                         return false;
                     return true;
                 }
@@ -150,19 +150,19 @@ public:
         return nullptr;
     }
 
-    RefPtr<PolymorphicAccessJITStubRoutine> getStatelessStub(StatelessCacheKey) const;
-    void setStatelessStub(StatelessCacheKey, Ref<PolymorphicAccessJITStubRoutine>);
+    MacroAssemblerCodeRef<JITStubRoutinePtrTag> getStatelessCode(StatelessCacheKey) const;
+    void setStatelessCode(StatelessCacheKey, MacroAssemblerCodeRef<JITStubRoutinePtrTag>);
 
     MacroAssemblerCodeRef<JITStubRoutinePtrTag> getDOMJITCode(DOMJITCacheKey) const;
     void setDOMJITCode(DOMJITCacheKey, MacroAssemblerCodeRef<JITStubRoutinePtrTag>);
 
-    RefPtr<InlineCacheHandler> NODELETE getSlowPathHandler(AccessType) const;
+    NODELETE RefPtr<InlineCacheHandler> getSlowPathHandler(AccessType) const;
     void setSlowPathHandler(AccessType, Ref<InlineCacheHandler>);
 
 private:
-    UncheckedKeyHashSet<Hash::Key, Hash, Hash::KeyTraits> m_stubs;
-    UncheckedKeyHashMap<StatelessCacheKey, Ref<PolymorphicAccessJITStubRoutine>> m_statelessStubs;
-    UncheckedKeyHashMap<DOMJITCacheKey, MacroAssemblerCodeRef<JITStubRoutinePtrTag>> m_domJITCodes;
+    HashSet<Hash::Key, Hash, Hash::KeyTraits> m_stubs;
+    HashMap<StatelessCacheKey, MacroAssemblerCodeRef<JITStubRoutinePtrTag>> m_statelessCodes;
+    HashMap<DOMJITCacheKey, MacroAssemblerCodeRef<JITStubRoutinePtrTag>> m_domJITCodes;
     std::array<RefPtr<InlineCacheHandler>, numberOfAccessTypes> m_slowPathHandlers { };
 };
 

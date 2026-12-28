@@ -34,7 +34,7 @@
 #import <wtf/PageBlock.h>
 #import <wtf/StdLibExtras.h>
 
-namespace WebGPU {
+namespace WebGPU::Metal {
 
 // FIXME: these two limits should be 30 and 30, but they fail the tests
 // due to https://github.com/gpuweb/cts/issues/3376
@@ -43,9 +43,8 @@ static constexpr uint32_t maxBindGroups = 11;
 
 static constexpr auto tier2LimitForBuffersAndTextures = 4;
 static constexpr auto tier2LimitForSamplers = 2;
-static constexpr uint64_t defaultMaxBufferSize = 268435456;
 
-static constexpr auto NODELETE multipleOf4(auto input)
+NODELETE static constexpr auto multipleOf4(auto input)
 {
     return input & (~3);
 }
@@ -55,17 +54,17 @@ static uint64_t maxBufferSize(id<MTLDevice> device)
 #if PLATFORM(MAC) || PLATFORM(MACCATALYST)
     auto result = std::max<uint64_t>(std::min<uint64_t>(device.maxBufferLength, GB), std::min<uint64_t>(INT_MAX, device.maxBufferLength / maxBuffersToAllow));
 #else
-    auto result = std::max<uint64_t>(defaultMaxBufferSize, std::min<uint64_t>(GB, device.maxBufferLength / maxBuffersToAllow));
+    auto result = std::max<uint64_t>(WebGPU::defaultLimits().maxBufferSize, std::min<uint64_t>(GB, device.maxBufferLength / maxBuffersToAllow));
 #endif
     return multipleOf4(result);
 }
 
-static constexpr uint32_t NODELETE largeReasonableLimit()
+NODELETE static constexpr uint32_t largeReasonableLimit()
 {
     return USHRT_MAX;
 }
 
-static constexpr auto NODELETE workaroundCTSBindGroupLimit(auto valueToClamp)
+NODELETE static constexpr auto workaroundCTSBindGroupLimit(auto valueToClamp)
 {
     return valueToClamp > 1000 ? 1000 : valueToClamp;
 }
@@ -76,6 +75,27 @@ static bool isIntel(id<MTLDevice> device)
     return [device.name localizedCaseInsensitiveContainsString:@"intel"];
 }
 #endif
+
+bool supportsFamily(id<MTLDevice> device, MTLGPUFamily family)
+{
+#if PLATFORM(IOS_FAMILY_SIMULATOR) && CPU(ARM64)
+    // iOS-family simulators on Apple Silicon advertise Apple2 support, but their Metal capabilities
+    // are closer to Apple7.
+    switch (family) {
+    case MTLGPUFamilyApple1:
+    case MTLGPUFamilyApple2:
+    case MTLGPUFamilyApple3:
+    case MTLGPUFamilyApple4:
+    case MTLGPUFamilyApple5:
+    case MTLGPUFamilyApple6:
+    case MTLGPUFamilyApple7:
+        return true;
+    default:
+        break;
+    }
+#endif
+    return [device supportsFamily:family];
+}
 
 // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
 
@@ -105,60 +125,70 @@ static HardwareCapabilities::BaseCapabilities baseCapabilities(id<MTLDevice> dev
         .statisticCounterSet = statisticCounterSet,
         .memoryBarrierLimit = std::numeric_limits<decltype(HardwareCapabilities::BaseCapabilities::memoryBarrierLimit)>::max(),
         .supportsNonPrivateDepthStencilTextures = false, // To be filled in by the caller.
+        // MTLStorageModeMemoryless needs tile memory, which only Apple-family GPUs have, so a
+        // transient attachment has to fall back to a private texture on an Intel or AMD GPU.
+        .supportsMemorylessTextures = supportsFamily(device, MTLGPUFamilyApple1),
         .canPresentRGB10A2PixelFormats = false, // To be filled in by the caller.
         .supportsResidencySets = false,
     };
 }
 
-static Vector<WGPUFeatureName> baseFeatures(id<MTLDevice> device, const HardwareCapabilities::BaseCapabilities& baseCapabilities)
+static Vector<WebGPU::FeatureName> baseFeatures(id<MTLDevice> device, const HardwareCapabilities::BaseCapabilities& baseCapabilities)
 {
-    Vector<WGPUFeatureName> features;
+    Vector<WebGPU::FeatureName> features;
 
-    features.append(WGPUFeatureName_CoreFeaturesAndLimits);
-    features.append(WGPUFeatureName_Float16Renderable);
-    features.append(WGPUFeatureName_Float32Renderable);
-    features.append(WGPUFeatureName_Float32Blendable);
+    features.append(WebGPU::FeatureName::CoreFeaturesAndLimits);
+    features.append(WebGPU::FeatureName::Float16Renderable);
+    features.append(WebGPU::FeatureName::Float32Renderable);
+    features.append(WebGPU::FeatureName::Float32Blendable);
 
-    features.append(WGPUFeatureName_ClipDistances);
-    features.append(WGPUFeatureName_PrimitiveIndex);
-    features.append(WGPUFeatureName_DepthClipControl);
-    features.append(WGPUFeatureName_Depth32FloatStencil8);
+    features.append(WebGPU::FeatureName::ClipDistances);
+    features.append(WebGPU::FeatureName::DualSourceBlending);
+    features.append(WebGPU::FeatureName::DepthClipControl);
+    features.append(WebGPU::FeatureName::Depth32floatStencil8);
 
     UNUSED_PARAM(baseCapabilities);
 
 #if !PLATFORM(WATCHOS)
     if (device.supportsBCTextureCompression) {
-        features.append(WGPUFeatureName_TextureCompressionBC);
-        features.append(WGPUFeatureName_TextureCompressionBCSliced3D);
+        features.append(WebGPU::FeatureName::TextureCompressionBc);
+        features.append(WebGPU::FeatureName::TextureCompressionBcSliced3d);
     }
 #else
     UNUSED_PARAM(device);
 #endif
 
-    // WGPUFeatureName_TextureCompressionETC2 and WGPUFeatureName_TextureCompressionASTC are to be filled in by the caller.
+    // WebGPU::FeatureName::TextureCompressionEtc2 and WebGPU::FeatureName::TextureCompressionAstc are to be filled in by the caller.
 
-    features.append(WGPUFeatureName_IndirectFirstInstance);
-    features.append(WGPUFeatureName_RG11B10UfloatRenderable);
-    features.append(WGPUFeatureName_ShaderF16);
-    features.append(WGPUFeatureName_BGRA8UnormStorage);
+    features.append(WebGPU::FeatureName::IndirectFirstInstance);
+    features.append(WebGPU::FeatureName::Rg11b10ufloatRenderable);
+    features.append(WebGPU::FeatureName::ShaderF16);
+    features.append(WebGPU::FeatureName::Bgra8unormStorage);
+    features.append(WebGPU::FeatureName::TextureComponentSwizzle);
 #if CPU(ARM64)
-    features.append(WGPUFeatureName_TextureFormatsTier1);
-    features.append(WGPUFeatureName_TextureFormatsTier2);
+    features.append(WebGPU::FeatureName::TextureFormatsTier1);
+    features.append(WebGPU::FeatureName::TextureFormatsTier2);
 #endif
+    if (device.supportsShaderBarycentricCoordinates)
+        features.append(WebGPU::FeatureName::PrimitiveIndex);
 
     // Subgroup (SIMD-group) built-in functions are guaranteed across GPU vendors by the
     // Metal 3 feature set, which provides the full reduction, prefix-scan, shuffle, ballot,
     // and quad operation set that the WGSL 'subgroups' extension requires.
-    if ([device supportsFamily:MTLGPUFamilyMetal3])
-        features.append(WGPUFeatureName_Subgroups);
+    if (supportsFamily(device, MTLGPUFamilyMetal3))
+        features.append(WebGPU::FeatureName::Subgroups);
 
 #if !PLATFORM(WATCHOS)
     if (device.supports32BitFloatFiltering)
-        features.append(WGPUFeatureName_Float32Filterable);
+        features.append(WebGPU::FeatureName::Float32Filterable);
 #endif
 
+#if PLATFORM(IOS_FAMILY_SIMULATOR) && CPU(ARM64)
+    features.append(WebGPU::FeatureName::TimestampQuery);
+#else
     if (baseCapabilities.timestampCounterSet)
-        features.append(WGPUFeatureName_TimestampQuery);
+        features.append(WebGPU::FeatureName::TimestampQuery);
+#endif
 
     return features;
 }
@@ -176,98 +206,19 @@ bool isShaderValidationEnabled(id<MTLDevice> device)
     return result;
 }
 
-#if ENABLE(WEBGPU_SWIFT)
-static std::optional<std::array<int, 4>> extractClangVersion()
-{
-    NSString* input = @(__clang_version__);
-    NSError *error = nil;
-    NSRegularExpression *regex = [NSRegularExpression
-        regularExpressionWithPattern:@"clang-([0-9]+)\\.([0-9]+)\\.([0-9]+)\\.([0-9]+)"
-        options:0
-        error:&error];
-
-    if (error)
-        return std::nullopt;
-
-    NSTextCheckingResult *match = [regex firstMatchInString:input options:0 range:NSMakeRange(0, input.length)];
-
-    if (match && match.numberOfRanges > 1) {
-        std::array<int, 4> result;
-        for (int i = 0; i < 4; ++i) {
-            NSRange clangRange = [match rangeAtIndex:i + 1];
-            NSString* substring = [input substringWithRange:clangRange];
-            result[i] = substring.intValue;
-        }
-        return result;
-    }
-
-    return std::nullopt;
-}
-
-static bool swiftCompilerSupportsWebGPU()
-{
-    auto maybeClangVersion = extractClangVersion();
-    if (!maybeClangVersion)
-        return false;
-
-    auto clangVersion = *maybeClangVersion;
-    if (clangVersion[0] == 1700
-        && clangVersion[1] >= 6
-        && (clangVersion[1] > 6 || clangVersion[2] >= 1)
-        && (clangVersion[1] > 6 || clangVersion[2] > 1 || clangVersion[3] >= 1))
-        return true;
-
-    if (clangVersion[0] == 2100
-        && clangVersion[1] >= 0
-        && (clangVersion[1] > 0 || clangVersion[2] >= 101)
-        && (clangVersion[1] > 0 || clangVersion[2] > 101 || clangVersion[3] >= 15))
-        return true;
-
-    if (clangVersion[0] > 2100)
-        return true;
-
-    return false;
-}
-#endif
-
-bool isWebGPUSwiftEnabled()
-{
-#if defined(ENABLE_LIBFUZZER) && ENABLE_LIBFUZZER && defined(ASAN_ENABLED) && ASAN_ENABLED
-    return true;
-#elif !ENABLE(WEBGPU_SWIFT)
-    return false;
-#else
-    static bool isWebGPUSwiftEnabled = [&] {
-        NSNumber* object = [[NSUserDefaults standardUserDefaults] objectForKey:@"WebKitWebGPUSwiftEnabled"];
-        bool isWebGPUSwiftEnabled;
-        if (object)
-            isWebGPUSwiftEnabled = object.boolValue;
-        else
-            isWebGPUSwiftEnabled = swiftCompilerSupportsWebGPU();
-
-        if (isWebGPUSwiftEnabled)
-            WTFLogAlways("WebGPU: using SWIFT backend"); // NOLINT
-        else
-            WTFLogAlways("WebGPU: using C++ backend"); // NOLINT
-        return isWebGPUSwiftEnabled;
-    }();
-    return isWebGPUSwiftEnabled;
-#endif
-}
-
 static HardwareCapabilities apple4(id<MTLDevice> device)
 {
-    auto baseCapabilities = WebGPU::baseCapabilities(device);
+    auto baseCapabilities = WebGPU::Metal::baseCapabilities(device);
 
     baseCapabilities.supportsNonPrivateDepthStencilTextures = true;
     baseCapabilities.canPresentRGB10A2PixelFormats = false;
     baseCapabilities.memoryBarrierLimit = isShaderValidationEnabled(device) ? 0u : std::numeric_limits<decltype(baseCapabilities.memoryBarrierLimit)>::max();
 
-    auto features = WebGPU::baseFeatures(device, baseCapabilities);
+    auto features = WebGPU::Metal::baseFeatures(device, baseCapabilities);
 
-    features.append(WGPUFeatureName_TextureCompressionETC2);
-    features.append(WGPUFeatureName_TextureCompressionASTC);
-    features.append(WGPUFeatureName_TextureCompressionASTCSliced3D);
+    features.append(WebGPU::FeatureName::TextureCompressionEtc2);
+    features.append(WebGPU::FeatureName::TextureCompressionAstc);
+    features.append(WebGPU::FeatureName::TextureCompressionAstcSliced3d);
 
     std::ranges::sort(features);
 
@@ -280,16 +231,16 @@ static HardwareCapabilities apple4(id<MTLDevice> device)
 
 static HardwareCapabilities apple5(id<MTLDevice> device)
 {
-    auto baseCapabilities = WebGPU::baseCapabilities(device);
+    auto baseCapabilities = WebGPU::Metal::baseCapabilities(device);
 
     baseCapabilities.supportsNonPrivateDepthStencilTextures = true;
     baseCapabilities.canPresentRGB10A2PixelFormats = false;
 
-    auto features = WebGPU::baseFeatures(device, baseCapabilities);
+    auto features = WebGPU::Metal::baseFeatures(device, baseCapabilities);
 
-    features.append(WGPUFeatureName_TextureCompressionETC2);
-    features.append(WGPUFeatureName_TextureCompressionASTC);
-    features.append(WGPUFeatureName_TextureCompressionASTCSliced3D);
+    features.append(WebGPU::FeatureName::TextureCompressionEtc2);
+    features.append(WebGPU::FeatureName::TextureCompressionAstc);
+    features.append(WebGPU::FeatureName::TextureCompressionAstcSliced3d);
 
     std::ranges::sort(features);
 
@@ -303,17 +254,17 @@ static HardwareCapabilities apple5(id<MTLDevice> device)
 #if !PLATFORM(WATCHOS) && !PLATFORM(APPLETV)
 static HardwareCapabilities apple6(id<MTLDevice> device)
 {
-    auto baseCapabilities = WebGPU::baseCapabilities(device);
+    auto baseCapabilities = WebGPU::Metal::baseCapabilities(device);
 
     baseCapabilities.supportsNonPrivateDepthStencilTextures = true;
     baseCapabilities.canPresentRGB10A2PixelFormats = false;
     baseCapabilities.supportsResidencySets = false;
 
-    auto features = WebGPU::baseFeatures(device, baseCapabilities);
+    auto features = WebGPU::Metal::baseFeatures(device, baseCapabilities);
 
-    features.append(WGPUFeatureName_TextureCompressionETC2);
-    features.append(WGPUFeatureName_TextureCompressionASTC);
-    features.append(WGPUFeatureName_TextureCompressionASTCSliced3D);
+    features.append(WebGPU::FeatureName::TextureCompressionEtc2);
+    features.append(WebGPU::FeatureName::TextureCompressionAstc);
+    features.append(WebGPU::FeatureName::TextureCompressionAstcSliced3d);
 
     std::ranges::sort(features);
 
@@ -324,9 +275,11 @@ static HardwareCapabilities apple6(id<MTLDevice> device)
             .maxTextureDimension3D =    2048,
             .maxTextureArrayLayers =    2048,
             .maxBindGroups =    maxBindGroups,
-            .maxBindGroupsPlusVertexBuffers = 30,
+            .maxBindGroupsPlusVertexBuffers = 29,
             .maxBindingsPerBindGroup =    largeReasonableLimit(),
-            .maxDynamicUniformBuffersPerPipelineLayout =    largeReasonableLimit(),
+            // A dynamic uniform buffer is still a uniform buffer binding, so advertising more of them
+            // than a single stage can hold would let the two limits contradict each other.
+            .maxDynamicUniformBuffersPerPipelineLayout =    maxBindGroups * tier2LimitForBuffersAndTextures,
             .maxDynamicStorageBuffersPerPipelineLayout =    largeReasonableLimit(),
             .maxSampledTexturesPerShaderStage =    maxBindGroups * tier2LimitForBuffersAndTextures,
             .maxSamplersPerShaderStage =    maxBindGroups * tier2LimitForSamplers,
@@ -354,6 +307,7 @@ static HardwareCapabilities apple6(id<MTLDevice> device)
             .maxStorageTexturesInFragmentStage = maxBindGroups * tier2LimitForBuffersAndTextures,
             .maxStorageBuffersInVertexStage = maxBindGroups * tier2LimitForBuffersAndTextures,
             .maxStorageTexturesInVertexStage = maxBindGroups * tier2LimitForBuffersAndTextures,
+            .maxImmediateSize = maxSupportedImmediateSize,
         },
         WTF::move(features),
         baseCapabilities,
@@ -362,17 +316,17 @@ static HardwareCapabilities apple6(id<MTLDevice> device)
 
 static HardwareCapabilities apple7(id<MTLDevice> device)
 {
-    auto baseCapabilities = WebGPU::baseCapabilities(device);
+    auto baseCapabilities = WebGPU::Metal::baseCapabilities(device);
 
     baseCapabilities.supportsNonPrivateDepthStencilTextures = true;
     baseCapabilities.canPresentRGB10A2PixelFormats = false;
     baseCapabilities.supportsResidencySets = false;
 
-    auto features = WebGPU::baseFeatures(device, baseCapabilities);
+    auto features = WebGPU::Metal::baseFeatures(device, baseCapabilities);
 
-    features.append(WGPUFeatureName_TextureCompressionETC2);
-    features.append(WGPUFeatureName_TextureCompressionASTC);
-    features.append(WGPUFeatureName_TextureCompressionASTCSliced3D);
+    features.append(WebGPU::FeatureName::TextureCompressionEtc2);
+    features.append(WebGPU::FeatureName::TextureCompressionAstc);
+    features.append(WebGPU::FeatureName::TextureCompressionAstcSliced3d);
 
     std::ranges::sort(features);
 
@@ -383,9 +337,11 @@ static HardwareCapabilities apple7(id<MTLDevice> device)
             .maxTextureDimension3D =    2048,
             .maxTextureArrayLayers =    2048,
             .maxBindGroups =    maxBindGroups,
-            .maxBindGroupsPlusVertexBuffers = 30,
+            .maxBindGroupsPlusVertexBuffers = 29,
             .maxBindingsPerBindGroup =    largeReasonableLimit(),
-            .maxDynamicUniformBuffersPerPipelineLayout =    largeReasonableLimit(),
+            // A dynamic uniform buffer is still a uniform buffer binding, so advertising more of them
+            // than a single stage can hold would let the two limits contradict each other.
+            .maxDynamicUniformBuffersPerPipelineLayout =    maxBindGroups * tier2LimitForBuffersAndTextures,
             .maxDynamicStorageBuffersPerPipelineLayout =    largeReasonableLimit(),
             .maxSampledTexturesPerShaderStage =    maxBindGroups * tier2LimitForBuffersAndTextures,
             .maxSamplersPerShaderStage =    maxBindGroups * tier2LimitForSamplers,
@@ -413,6 +369,7 @@ static HardwareCapabilities apple7(id<MTLDevice> device)
             .maxStorageTexturesInFragmentStage = maxBindGroups * tier2LimitForBuffersAndTextures,
             .maxStorageBuffersInVertexStage = maxBindGroups * tier2LimitForBuffersAndTextures,
             .maxStorageTexturesInVertexStage = maxBindGroups * tier2LimitForBuffersAndTextures,
+            .maxImmediateSize = maxSupportedImmediateSize,
         },
         WTF::move(features),
         baseCapabilities,
@@ -422,16 +379,16 @@ static HardwareCapabilities apple7(id<MTLDevice> device)
 
 static HardwareCapabilities mac2(id<MTLDevice> device)
 {
-    auto baseCapabilities = WebGPU::baseCapabilities(device);
+    auto baseCapabilities = WebGPU::Metal::baseCapabilities(device);
 
     baseCapabilities.supportsNonPrivateDepthStencilTextures = false;
     baseCapabilities.canPresentRGB10A2PixelFormats = true;
-    if (![device supportsFamily:MTLGPUFamilyApple4])
+    if (!supportsFamily(device, MTLGPUFamilyApple4))
         baseCapabilities.memoryBarrierLimit = 0;
-    else if (![device supportsFamily:MTLGPUFamilyApple8])
+    else if (!supportsFamily(device, MTLGPUFamilyApple8))
         baseCapabilities.memoryBarrierLimit = 512;
 
-    auto features = WebGPU::baseFeatures(device, baseCapabilities);
+    auto features = WebGPU::Metal::baseFeatures(device, baseCapabilities);
 
     std::ranges::sort(features);
 
@@ -442,9 +399,11 @@ static HardwareCapabilities mac2(id<MTLDevice> device)
             .maxTextureDimension3D =    2048,
             .maxTextureArrayLayers =    2048,
             .maxBindGroups =    maxBindGroups,
-            .maxBindGroupsPlusVertexBuffers = 30,
+            .maxBindGroupsPlusVertexBuffers = 29,
             .maxBindingsPerBindGroup =  1000,
-            .maxDynamicUniformBuffersPerPipelineLayout =    largeReasonableLimit(),
+            // A dynamic uniform buffer is still a uniform buffer binding, so advertising more of them
+            // than a single stage can hold would let the two limits contradict each other.
+            .maxDynamicUniformBuffersPerPipelineLayout =    maxBindGroups * tier2LimitForBuffersAndTextures,
             .maxDynamicStorageBuffersPerPipelineLayout =    largeReasonableLimit(),
             .maxSampledTexturesPerShaderStage =    maxBindGroups * tier2LimitForBuffersAndTextures,
             .maxSamplersPerShaderStage =    maxBindGroups * tier2LimitForSamplers,
@@ -472,6 +431,7 @@ static HardwareCapabilities mac2(id<MTLDevice> device)
             .maxStorageTexturesInFragmentStage = maxBindGroups * tier2LimitForBuffersAndTextures,
             .maxStorageBuffersInVertexStage = maxBindGroups * tier2LimitForBuffersAndTextures,
             .maxStorageTexturesInVertexStage = maxBindGroups * tier2LimitForBuffersAndTextures,
+            .maxImmediateSize = maxSupportedImmediateSize,
         },
         WTF::move(features),
         baseCapabilities,
@@ -492,7 +452,7 @@ static T mergeAlignment(T previous, T next)
     return std::min(roundUpToPowerOfTwo(previous), roundUpToPowerOfTwo(next));
 };
 
-static WGPULimits mergeLimits(const WGPULimits& previous, const WGPULimits& next)
+static Limits mergeLimits(const Limits& previous, const Limits& next)
 {
     return {
         .maxTextureDimension1D = mergeMaximum(previous.maxTextureDimension1D, next.maxTextureDimension1D),
@@ -530,15 +490,16 @@ static WGPULimits mergeLimits(const WGPULimits& previous, const WGPULimits& next
         .maxStorageTexturesInFragmentStage = mergeMaximum(previous.maxStorageTexturesInFragmentStage, next.maxStorageTexturesInFragmentStage),
         .maxStorageBuffersInVertexStage = mergeMaximum(previous.maxStorageBuffersInVertexStage, next.maxStorageBuffersInVertexStage),
         .maxStorageTexturesInVertexStage = mergeMaximum(previous.maxStorageTexturesInVertexStage, next.maxStorageTexturesInVertexStage),
+        .maxImmediateSize = mergeMaximum(previous.maxImmediateSize, next.maxImmediateSize),
     };
 };
 
-static Vector<WGPUFeatureName> mergeFeatures(const Vector<WGPUFeatureName>& previous, const Vector<WGPUFeatureName>& next)
+static Vector<WebGPU::FeatureName> mergeFeatures(const Vector<WebGPU::FeatureName>& previous, const Vector<WebGPU::FeatureName>& next)
 {
     ASSERT(std::ranges::is_sorted(previous));
     ASSERT(std::ranges::is_sorted(next));
 
-    Vector<WGPUFeatureName> result(previous.size() + next.size());
+    Vector<WebGPU::FeatureName> result(previous.size() + next.size());
     auto end = mergeDeduplicatedSorted(previous.begin(), previous.end(), next.begin(), next.end(), result.begin());
     result.shrink(end - result.begin());
     return result;
@@ -555,23 +516,25 @@ static HardwareCapabilities::BaseCapabilities mergeBaseCapabilities(const Hardwa
         .statisticCounterSet = previous.statisticCounterSet,
         .memoryBarrierLimit = std::min(previous.memoryBarrierLimit, next.memoryBarrierLimit),
         .supportsNonPrivateDepthStencilTextures = previous.supportsNonPrivateDepthStencilTextures || next.supportsNonPrivateDepthStencilTextures,
+        .supportsMemorylessTextures = previous.supportsMemorylessTextures || next.supportsMemorylessTextures,
         .canPresentRGB10A2PixelFormats = previous.canPresentRGB10A2PixelFormats || next.canPresentRGB10A2PixelFormats,
         .supportsResidencySets = previous.supportsResidencySets || next.supportsResidencySets,
     };
 }
 
-static bool isPhysicalHardware()
+static bool isSupportedEnvironment(id<MTLDevice> device)
 {
-#if PLATFORM(IOS_FAMILY_SIMULATOR)
+#if PLATFORM(IOS_FAMILY_SIMULATOR) && !CPU(ARM64)
+    UNUSED_PARAM(device);
     return false;
 #else
-    static bool result = [] {
+    static bool result = [device] {
         uint32_t isVM = 0;
         size_t size = sizeof(isVM);
         if (!sysctlbyname("kern.hv_vmm_present", &isVM, &size, NULL, 0)) {
             if (isVM) {
                 id value = [[NSUserDefaults standardUserDefaults] objectForKey:@"WebKitAllowWebGPUOnVMs"];
-                return value ? static_cast<bool>([value boolValue]) : true;
+                return value ? static_cast<bool>([value boolValue]) : !isShaderValidationEnabled(device);
             }
             return true;
         }
@@ -583,7 +546,7 @@ static bool isPhysicalHardware()
 
 static std::optional<HardwareCapabilities> rawHardwareCapabilities(id<MTLDevice> device)
 {
-    if (!isPhysicalHardware())
+    if (!isSupportedEnvironment(device))
         return std::nullopt;
 
     std::optional<HardwareCapabilities> result;
@@ -599,31 +562,38 @@ static std::optional<HardwareCapabilities> rawHardwareCapabilities(id<MTLDevice>
         result->baseCapabilities = mergeBaseCapabilities(result->baseCapabilities, capabilities.baseCapabilities);
     };
 
-    if ([device supportsFamily:MTLGPUFamilyApple4])
+    if (supportsFamily(device, MTLGPUFamilyApple4))
         merge(apple4(device));
-    if ([device supportsFamily:MTLGPUFamilyApple5])
+    if (supportsFamily(device, MTLGPUFamilyApple5))
         merge(apple5(device));
 #if !PLATFORM(WATCHOS) && !PLATFORM(APPLETV)
-    if ([device supportsFamily:MTLGPUFamilyApple6])
+    if (supportsFamily(device, MTLGPUFamilyApple6))
         merge(apple6(device));
-    if ([device supportsFamily:MTLGPUFamilyApple7])
+    if (supportsFamily(device, MTLGPUFamilyApple7))
         merge(apple7(device));
 #endif
     // MTLGPUFamilyMac1 is not supported (yet?).
 ALLOW_DEPRECATED_DECLARATIONS_BEGIN
-    if ([device supportsFamily:MTLGPUFamilyMac2])
+    if (supportsFamily(device, MTLGPUFamilyMac2))
         merge(mac2(device));
 ALLOW_DEPRECATED_DECLARATIONS_END
     if (result) {
         auto maxBufferLength = maxBufferSize(device);
         result->limits.maxUniformBufferBindingSize = maxBufferLength;
         result->limits.maxStorageBufferBindingSize = maxBufferLength;
+#if PLATFORM(IOS_FAMILY_SIMULATOR) && CPU(ARM64)
+        // MTLSimDevice requires MTLStorageModePrivate for depth/stencil and MSAA textures,
+        // and enforces 256-byte buffer offset alignment.
+        result->baseCapabilities.supportsNonPrivateDepthStencilTextures = false;
+        result->limits.minUniformBufferOffsetAlignment = 256;
+        result->limits.minStorageBufferOffsetAlignment = 256;
+#endif
     }
 
     return result;
 }
 
-bool anyLimitIsBetterThan(const WGPULimits& target, const WGPULimits& reference)
+bool anyLimitIsBetterThan(const Limits& target, const Limits& reference)
 {
     if (target.maxTextureDimension1D > reference.maxTextureDimension1D)
         return true;
@@ -634,6 +604,8 @@ bool anyLimitIsBetterThan(const WGPULimits& target, const WGPULimits& reference)
     if (target.maxTextureArrayLayers > reference.maxTextureArrayLayers)
         return true;
     if (target.maxBindGroups > reference.maxBindGroups)
+        return true;
+    if (target.maxBindGroupsPlusVertexBuffers > reference.maxBindGroupsPlusVertexBuffers)
         return true;
     if (target.maxBindingsPerBindGroup > reference.maxBindingsPerBindGroup)
         return true;
@@ -693,11 +665,13 @@ bool anyLimitIsBetterThan(const WGPULimits& target, const WGPULimits& reference)
         return true;
     if (target.maxStorageTexturesInVertexStage > reference.maxStorageTexturesInVertexStage)
         return true;
+    if (target.maxImmediateSize > reference.maxImmediateSize)
+        return true;
 
     return false;
 }
 
-bool includesUnsupportedFeatures(const Vector<WGPUFeatureName>& target, const Vector<WGPUFeatureName>& reference)
+bool includesUnsupportedFeatures(const Vector<WebGPU::FeatureName>& target, const Vector<WebGPU::FeatureName>& reference)
 {
     ASSERT(std::ranges::is_sorted(reference));
     for (auto feature : target) {
@@ -707,47 +681,9 @@ bool includesUnsupportedFeatures(const Vector<WGPUFeatureName>& target, const Ve
     return false;
 }
 
-WGPULimits defaultLimits()
+Limits defaultLimits()
 {
-    // https://gpuweb.github.io/gpuweb/#limit-default
-
-    return {
-        .maxTextureDimension1D =    8192,
-        .maxTextureDimension2D =    8192,
-        .maxTextureDimension3D =    2048,
-        .maxTextureArrayLayers =    256,
-        .maxBindGroups =    4,
-        .maxBindGroupsPlusVertexBuffers = 24,
-        .maxBindingsPerBindGroup = 1000,
-        .maxDynamicUniformBuffersPerPipelineLayout =    8,
-        .maxDynamicStorageBuffersPerPipelineLayout =    4,
-        .maxSampledTexturesPerShaderStage =    16,
-        .maxSamplersPerShaderStage =    16,
-        .maxStorageBuffersPerShaderStage =    8,
-        .maxStorageTexturesPerShaderStage =    4,
-        .maxUniformBuffersPerShaderStage =    12,
-        .maxUniformBufferBindingSize =    65536,
-        .maxStorageBufferBindingSize =    134217728,
-        .minUniformBufferOffsetAlignment =    256,
-        .minStorageBufferOffsetAlignment =    256,
-        .maxVertexBuffers =    8,
-        .maxBufferSize = defaultMaxBufferSize,
-        .maxVertexAttributes =    16,
-        .maxVertexBufferArrayStride =    2048,
-        .maxInterStageShaderVariables = 16,
-        .maxColorAttachments = 8,
-        .maxColorAttachmentBytesPerSample = 32,
-        .maxComputeWorkgroupStorageSize =    16384,
-        .maxComputeInvocationsPerWorkgroup =    256,
-        .maxComputeWorkgroupSizeX =    256,
-        .maxComputeWorkgroupSizeY =    256,
-        .maxComputeWorkgroupSizeZ =    64,
-        .maxComputeWorkgroupsPerDimension =    65535,
-        .maxStorageBuffersInFragmentStage = 8,
-        .maxStorageTexturesInFragmentStage = 4,
-        .maxStorageBuffersInVertexStage = 8,
-        .maxStorageTexturesInVertexStage = 4,
-    };
+    return WebGPU::defaultLimits();
 }
 
 std::optional<HardwareCapabilities> hardwareCapabilities(id<MTLDevice> device)
@@ -763,14 +699,11 @@ std::optional<HardwareCapabilities> hardwareCapabilities(id<MTLDevice> device)
     return result;
 }
 
-bool isValid(const WGPULimits& limits)
+bool isValid(const Limits& limits)
 {
     return isPowerOfTwo(limits.minUniformBufferOffsetAlignment) && isPowerOfTwo(limits.minStorageBufferOffsetAlignment);
 }
 
-} // namespace WebGPU
+} // namespace WebGPU::Metal
 
-WGPULimits NODELETE wgpuDefaultLimits()
-{
-    return WebGPU::defaultLimits();
-}
+#pragma mark WGPU Stubs

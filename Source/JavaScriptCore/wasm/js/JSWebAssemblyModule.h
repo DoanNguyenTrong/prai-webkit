@@ -35,7 +35,7 @@
 #include <JavaScriptCore/MemoryMode.h>
 #include <JavaScriptCore/WasmFormat.h>
 #include <wtf/Bag.h>
-#include <wtf/Expected.h>
+#include <wtf/FixedVector.h>
 #include <wtf/Forward.h>
 #include <wtf/Ref.h>
 #include <wtf/text/WTFString.h>
@@ -70,11 +70,11 @@ public:
     JS_EXPORT_PRIVATE static JSWebAssemblyModule* create(VM&, Structure*, Ref<Wasm::Module>&&);
     static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
 
-    const Wasm::ModuleInformation& NODELETE moduleInformation() const;
-    SymbolTable* NODELETE exportSymbolTable() const;
+    NODELETE const Wasm::ModuleInformation& moduleInformation() const LIFETIME_BOUND;
+    NODELETE SymbolTable* exportSymbolTable() const;
     const Wasm::RTT& rttFromFunctionIndexSpace(Wasm::FunctionSpaceIndex functionIndexSpace) const;
 
-    JS_EXPORT_PRIVATE Wasm::Module& NODELETE module();
+    NODELETE JS_EXPORT_PRIVATE Wasm::Module& module() LIFETIME_BOUND;
 
 private:
     JSWebAssemblyModule(VM&, Structure*, Ref<Wasm::Module>&&);

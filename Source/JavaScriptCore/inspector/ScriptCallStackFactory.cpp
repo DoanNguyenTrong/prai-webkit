@@ -70,7 +70,7 @@ public:
 
         if (m_remainingCapacityForFrameCapture) {
             auto lineColumn = visitor->computeLineAndColumn();
-            m_frames.append(ScriptCallFrame(visitor->functionName(), visitor->sourceURL(), visitor->preRedirectURL(), visitor->sourceID(), lineColumn));
+            m_frames.append(ScriptCallFrame(visitor->functionName().releaseImpl(), visitor->sourceURL().releaseImpl(), visitor->preRedirectURL().releaseImpl(), visitor->sourceID(), lineColumn));
 
             m_remainingCapacityForFrameCapture--;
             return IterationStatus::Continue;
@@ -84,7 +84,7 @@ public:
     {
         AsyncStackTrace* parentStackTrace = nullptr;
         if (auto* debugger = m_globalObject->debugger()) {
-            if (auto* debuggerAgent = dynamicDowncast<InspectorDebuggerAgent>(debugger->client()))
+            if (CheckedPtr debuggerAgent = dynamicDowncast<InspectorDebuggerAgent>(debugger->client()))
                 parentStackTrace = debuggerAgent->currentParentStackTrace();
         }
 
@@ -142,15 +142,15 @@ Ref<ScriptCallStack> createScriptCallStackForConsole(JSC::JSGlobalObject* global
     return stack;
 }
 
-static bool extractSourceInformationFromException(JSC::JSGlobalObject* globalObject, JSObject* exceptionObject, LineColumn* lineColumn, String* sourceURL)
+static bool extractSourceInformationFromException(JSC::JSGlobalObject* globalObject, JSObject* exceptionObject, LineColumn* lineColumn, RefPtr<StringImpl>* sourceURL)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
     // FIXME: <http://webkit.org/b/115087> Web Inspector: Should not need to evaluate JavaScript handling exceptions
-    JSValue lineValue = exceptionObject->getDirect(vm, Identifier::fromString(vm, "line"_s));
-    JSValue columnValue = exceptionObject->getDirect(vm, Identifier::fromString(vm, "column"_s));
-    JSValue sourceURLValue = exceptionObject->getDirect(vm, Identifier::fromString(vm, "sourceURL"_s));
+    JSValue lineValue = exceptionObject->getDirect(vm, Identifiers::lineAtom());
+    JSValue columnValue = exceptionObject->getDirect(vm, Identifiers::columnAtom());
+    JSValue sourceURLValue = exceptionObject->getDirect(vm, Identifiers::sourceURLAtom());
 
     bool result = false;
     if (lineValue && lineValue.isNumber()
@@ -159,10 +159,13 @@ static bool extractSourceInformationFromException(JSC::JSGlobalObject* globalObj
         lineColumn->column = columnValue && columnValue.isNumber() ? int(columnValue.toNumber(globalObject)) : 0;
         *sourceURL = sourceURLValue.toWTFString(globalObject);
         result = true;
-    } else if (ErrorInstance* error = dynamicDowncast<ErrorInstance>(exceptionObject))
-        result = getLineColumnAndSource(vm, error->stackTrace(), *lineColumn, *sourceURL);
+    } else if (ErrorInstance* error = dynamicDowncast<ErrorInstance>(exceptionObject)) {
+        RefPtr<StringImpl> errorSourceURL;
+        result = getLineColumnAndSource(vm, error->stackTrace(), *lineColumn, errorSourceURL);
+        *sourceURL = WTF::move(errorSourceURL);
+    }
 
-    if (sourceURL->isEmpty())
+    if (isEmpty(*sourceURL))
         *sourceURL = "undefined"_s;
 
     scope.clearException();
@@ -172,12 +175,12 @@ static bool extractSourceInformationFromException(JSC::JSGlobalObject* globalObj
 Ref<ScriptCallStack> createScriptCallStackFromException(JSC::JSGlobalObject* globalObject, JSC::Exception* exception, size_t maxStackSize)
 {
     Vector<ScriptCallFrame> frames;
-    auto& stackTrace = exception->stack();
+    auto& stackTrace = exception->stackForReporting(globalObject->vm());
     VM& vm = globalObject->vm();
     for (size_t i = 0; i < stackTrace.size() && i < maxStackSize; i++) {
         auto lineColumn = stackTrace[i].computeLineAndColumn();
         String functionName = stackTrace[i].functionName(vm);
-        frames.append(ScriptCallFrame(functionName, stackTrace[i].sourceURL(vm), stackTrace[i].sourceID(), lineColumn));
+        frames.append(ScriptCallFrame(functionName.releaseImpl(), stackTrace[i].sourceURL(vm).releaseImpl(), stackTrace[i].sourceID(), lineColumn));
     }
 
     // Fallback to getting at least the line and sourceURL from the exception object if it has values and the exceptionStack doesn't.
@@ -185,10 +188,10 @@ Ref<ScriptCallStack> createScriptCallStackFromException(JSC::JSGlobalObject* glo
         JSObject* exceptionObject = exception->value().toObject(globalObject);
         ASSERT(exceptionObject);
         LineColumn lineColumn;
-        String exceptionSourceURL;
+        RefPtr<StringImpl> exceptionSourceURL;
         if (!frames.size()) {
             if (extractSourceInformationFromException(globalObject, exceptionObject, &lineColumn, &exceptionSourceURL))
-                frames.append(ScriptCallFrame(String(), exceptionSourceURL, noSourceID, lineColumn));
+                frames.append(ScriptCallFrame(nullptr, exceptionSourceURL.get(), noSourceID, lineColumn));
         } else {
             // FIXME: The typical stack trace will have a native frame at the top, and consumers of
             // this code already know this (see JSDOMExceptionHandling.cpp's reportException, for
@@ -198,14 +201,14 @@ Ref<ScriptCallStack> createScriptCallStackFromException(JSC::JSGlobalObject* glo
             if (!stackTrace[0].hasLineAndColumnInfo() || stackTrace[0].sourceURL(vm).isEmpty()) {
                 const ScriptCallFrame& firstCallFrame = frames.first();
                 if (extractSourceInformationFromException(globalObject, exceptionObject, &lineColumn, &exceptionSourceURL))
-                    frames[0] = ScriptCallFrame(firstCallFrame.functionName(), exceptionSourceURL, stackTrace[0].sourceID(), lineColumn);
+                    frames[0] = ScriptCallFrame(protect(firstCallFrame.functionName()), exceptionSourceURL.get(), stackTrace[0].sourceID(), lineColumn);
             }
         }
     }
 
     AsyncStackTrace* parentStackTrace = nullptr;
     if (auto* debugger = globalObject->debugger()) {
-        if (auto* debuggerAgent = dynamicDowncast<InspectorDebuggerAgent>(debugger->client()))
+        if (CheckedPtr debuggerAgent = dynamicDowncast<InspectorDebuggerAgent>(debugger->client()))
             parentStackTrace = debuggerAgent->currentParentStackTrace();
     }
     return ScriptCallStack::create(WTF::move(frames), stackTrace.size() > maxStackSize, parentStackTrace);

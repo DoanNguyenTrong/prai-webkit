@@ -63,20 +63,18 @@ class RTCRtpSender final : public RefCounted<RTCRtpSender>
     WTF_MAKE_TZONE_ALLOCATED(RTCRtpSender);
 public:
     static Ref<RTCRtpSender> create(RTCPeerConnection&, Ref<MediaStreamTrack>&&, Ref<RTCRtpSenderBackend>&&);
-    static Ref<RTCRtpSender> create(RTCPeerConnection&, String&& trackKind, Ref<RTCRtpSenderBackend>&&);
+    NODELETE static Ref<RTCRtpSender> create(RTCPeerConnection&, String&& trackKind, Ref<RTCRtpSenderBackend>&&);
     ~RTCRtpSender();
 
     static std::optional<RTCRtpCapabilities> getCapabilities(ScriptExecutionContext&, const String& kind);
 
-    MediaStreamTrack* track() { return m_track.get(); }
+    MediaStreamTrack* track() LIFETIME_BOUND { return m_track.get(); }
 
-    RTCDtlsTransport* transport() { return m_transport.get(); }
+    RTCDtlsTransport* transport() LIFETIME_BOUND { return m_transport.get(); }
     void setTransport(RefPtr<RTCDtlsTransport>&& transport) { m_transport = WTF::move(transport); }
 
     const String& trackId() const LIFETIME_BOUND { return m_trackId; }
     const String& trackKind() const LIFETIME_BOUND { return m_trackKind; }
-
-    RTCRtpSenderBackend& backend() { return m_backend.get(); }
 
     ExceptionOr<void> setMediaStreamIds(const FixedVector<String>&);
     ExceptionOr<void> setStreams(const FixedVector<std::reference_wrapper<MediaStream>>&);
@@ -90,17 +88,19 @@ public:
 
     RTCRtpSendParameters getParameters();
     void setParameters(RTCRtpSendParameters&&, DOMPromiseDeferred<void>&&);
+
+    RTCRtpSenderBackend& backend() LIFETIME_BOUND { return m_backend.get(); }
     std::unique_ptr<RTCDtlsTransportBackend> dtlsTransportBackend();
     Ref<RTCRtpTransformBackend> rtcRtpTransformBackend();
 
     void getStats(Ref<DeferredPromise>&&);
 
-    bool NODELETE isCreatedBy(const RTCPeerConnection&) const;
+    NODELETE bool isCreatedBy(const RTCPeerConnection&) const;
 
     RTCDTMFSender* dtmf();
     std::optional<RTCRtpTransceiverDirection> currentTransceiverDirection() const;
 
-    RefPtr<RTCRtpScriptTransform> transform();
+    NODELETE RefPtr<RTCRtpScriptTransform> transform();
     ExceptionOr<void> setTransform(std::unique_ptr<RTCRtpTransform>&&);
 
     ExceptionOr<RTCEncodedStreams> createEncodedStreams(ScriptExecutionContext&);
@@ -109,11 +109,11 @@ private:
     RTCRtpSender(RTCPeerConnection&, String&& trackKind, Ref<RTCRtpSenderBackend>&&);
 
 #if !RELEASE_LOG_DISABLED
-        const Logger& logger() const final { return m_logger.get(); }
-        uint64_t logIdentifier() const final { return m_logIdentifier; }
-        ASCIILiteral logClassName() const final { return "RTCRtpSender"_s; }
-        WTFLogChannel& NODELETE logChannel() const final;
-    #endif
+    const Logger& logger() const final { return m_logger.get(); }
+    uint64_t logIdentifier() const final { return m_logIdentifier; }
+    ASCIILiteral logClassName() const final { return "RTCRtpSender"_s; }
+    NODELETE WTFLogChannel& logChannel() const final;
+#endif
 
     bool m_isStopped { false };
     RefPtr<MediaStreamTrack> m_track;
@@ -122,13 +122,13 @@ private:
     String m_trackKind;
     const Ref<RTCRtpSenderBackend> m_backend;
     WeakPtr<RTCPeerConnection, WeakPtrImplWithEventTargetData> m_connection;
-    RefPtr<RTCDTMFSender> m_dtmfSender;
+    const RefPtr<RTCDTMFSender> m_dtmfSender;
     std::unique_ptr<RTCRtpTransform> m_transform;
     const RefPtr<RTCEncodedStreamProducer> m_encodedStreamProducer;
 #if !RELEASE_LOG_DISABLED
-        const Ref<const Logger> m_logger;
-        uint64_t m_logIdentifier { 0 };
-    #endif
+    const Ref<const Logger> m_logger;
+    uint64_t m_logIdentifier { 0 };
+#endif
 };
 
 } // namespace WebCore

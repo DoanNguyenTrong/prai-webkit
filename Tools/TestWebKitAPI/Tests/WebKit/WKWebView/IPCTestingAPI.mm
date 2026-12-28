@@ -28,18 +28,22 @@
 #import "HTTPServer.h"
 #import "Helpers/DeprecatedGlobalValues.h"
 #import "Helpers/PlatformUtilities.h"
+#import "Helpers/cocoa/SiteIsolationTestUtilities.h"
 #import "RemoteObjectRegistry.h"
 #import "Helpers/cocoa/TestWKWebView.h"
 #import "Helpers/Utilities.h"
 #import "TestNavigationDelegate.h"
 #import "TestUIDelegate.h"
+#import <WebKit/WKFrameInfoPrivate.h>
 #import <WebKit/WKNavigationDelegatePrivate.h>
+#import <WebKit/WKPagePrivate.h>
 #import <WebKit/WKPreferencesPrivate.h>
 #import <WebKit/WKProcessPoolPrivate.h>
 #import <WebKit/WKWebView.h>
 #import <WebKit/WKWebViewPrivate.h>
 #import <WebKit/WKWebsiteDataStorePrivate.h>
 #import <WebKit/_WKFeature.h>
+#import <WebKit/_WKFrameTreeNode.h>
 #import <WebKit/_WKRemoteObjectInterface.h>
 #import <WebKit/_WKRemoteObjectRegistry.h>
 #import <WebKit/_WKWebsiteDataStoreConfiguration.h>
@@ -50,6 +54,10 @@ static bool didCrash = false;
 static RetainPtr<NSString> alertMessage;
 static RetainPtr<NSString> promptDefault;
 static RetainPtr<NSString> promptResult;
+
+@interface WKWebView (IPCTestingAPIDetails)
+- (WKPageRef)_pageForTesting;
+@end
 
 @interface IPCTestingAPIDelegate : NSObject <WKUIDelegate, WKNavigationDelegate>
 - (BOOL)sayHelloWasCalled;
@@ -266,6 +274,117 @@ TEST(IPCTestingAPI, CanSendInvalidSyncMessageToUIProcessWithoutTermination)
     EXPECT_STREQ([alertMessage UTF8String], "Receiver cancelled the reply due to invalid destination or deserialization error");
 }
 
+TEST(IPCTestingAPI, InvalidMessageToUIProcessTerminationReportsItsProcessIdentifier)
+{
+    RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    for (_WKFeature *feature in [WKPreferences _features]) {
+        if ([feature.key isEqualToString:@"IPCTestingAPIEnabled"])
+            [[configuration preferences] _setEnabled:YES forFeature:feature];
+        else if ([feature.key isEqualToString:@"IgnoreInvalidMessageWhenIPCTestingAPIEnabled"])
+            [[configuration preferences] _setEnabled:NO forFeature:feature];
+    }
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 300, 300) configuration:configuration.get()]);
+    [webView synchronouslyLoadHTMLString:@"<!DOCTYPE html>"];
+
+    pid_t webProcessIdentifier = [webView _webProcessIdentifier];
+    EXPECT_NE(0, webProcessIdentifier);
+
+    __block bool terminationReported = false;
+    __block pid_t terminatedProcessIdentifier = 0;
+    RetainPtr processPool = retainPtr([webView configuration].processPool);
+    [processPool _setWebProcessTerminationHandlerForTesting:^(pid_t processIdentifier, NSString *) {
+        if (processIdentifier && processIdentifier != webProcessIdentifier)
+            return;
+        terminatedProcessIdentifier = processIdentifier;
+        terminationReported = true;
+    }];
+
+    [webView evaluateJavaScript:@"IPC.sendMessage('UI', IPC.webPageProxyID, IPC.messages.WebPageProxy_DidChangeProgress.name, [])" completionHandler:nil];
+    TestWebKitAPI::Util::run(&terminationReported);
+    EXPECT_EQ(webProcessIdentifier, terminatedProcessIdentifier);
+
+    [processPool _setWebProcessTerminationHandlerForTesting:nil];
+}
+
+struct NavigationClientTerminationReport {
+    bool reported { false };
+    WKProcessID processIdentifier { 0 };
+    WKProcessTerminationReason reason { kWKProcessTerminationReasonCrash };
+};
+
+static RetainPtr<WKWebViewConfiguration> configurationTerminatingProcessesForInvalidMessages(RetainPtr<WKWebViewConfiguration> configuration)
+{
+    TestWebKitAPI::setFeatureEnabled(configuration.get(), @"IPCTestingAPIEnabled", true);
+    TestWebKitAPI::setFeatureEnabled(configuration.get(), @"IgnoreInvalidMessageWhenIPCTestingAPIEnabled", false);
+    return configuration;
+}
+
+static NavigationClientTerminationReport terminationReportedToNavigationClientAfterSending(TestWKWebView *webView, NSString *script, WKFrameInfo *frame)
+{
+    NavigationClientTerminationReport terminationReport;
+    WKPageNavigationClientV4 navigationClient { };
+    navigationClient.base = { 4, &terminationReport };
+    navigationClient.webProcessDidTerminateWithProcessID = [](WKPageRef, WKProcessID processIdentifier, WKProcessTerminationReason reason, const void* clientInfo) {
+        auto& report = *static_cast<NavigationClientTerminationReport*>(const_cast<void*>(clientInfo));
+        report.processIdentifier = processIdentifier;
+        report.reason = reason;
+        report.reported = true;
+    };
+    WKPageSetPageNavigationClient([webView _pageForTesting], &navigationClient.base);
+
+    [webView evaluateJavaScript:script inFrame:frame inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    TestWebKitAPI::Util::run(&terminationReport.reported);
+
+    WKPageSetPageNavigationClient([webView _pageForTesting], nullptr);
+    return terminationReport;
+}
+
+static NavigationClientTerminationReport terminationReportedToNavigationClientAfterSending(NSString *script)
+{
+    RetainPtr configuration = configurationTerminatingProcessesForInvalidMessages(adoptNS([[WKWebViewConfiguration alloc] init]));
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 300, 300) configuration:configuration.get()]);
+    [webView synchronouslyLoadHTMLString:@"<!DOCTYPE html>"];
+
+    pid_t webProcessIdentifier = [webView _webProcessIdentifier];
+    EXPECT_NE(0, webProcessIdentifier);
+
+    auto terminationReport = terminationReportedToNavigationClientAfterSending(webView.get(), script, nil);
+    EXPECT_EQ(webProcessIdentifier, terminationReport.processIdentifier);
+    return terminationReport;
+}
+
+TEST(IPCTestingAPI, InvalidMessageToUIProcessTerminationReportsItsProcessIdentifierToNavigationClient)
+{
+    auto terminationReport = terminationReportedToNavigationClientAfterSending(@"IPC.sendMessage('UI', IPC.webPageProxyID, IPC.messages.WebPageProxy_DidChangeProgress.name, [])");
+    EXPECT_EQ(kWKProcessTerminationReasonInvalidMessage, terminationReport.reason);
+}
+
+TEST(IPCTestingAPI, InvalidMessageToUIProcessFromCrossSiteIframeTerminationReportsInvalidMessageToNavigationClient)
+{
+    using namespace TestWebKitAPI;
+    HTTPServer server({
+        { "/mainframe"_s, { mainFrameTextWithCrossOriginIframe } },
+        { "/iframe"_s, { "iframe text"_s } }
+    }, HTTPServer::Protocol::HttpsProxy);
+    auto [webView, navigationDelegate] = siteIsolatedViewAndDelegate(configurationTerminatingProcessesForInvalidMessages(server.httpsProxyConfiguration()));
+    [webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://example.com/mainframe"]]];
+    [navigationDelegate waitForDidFinishNavigation];
+
+    RetainPtr iframe = [webView firstChildFrame];
+    pid_t iframeProcessIdentifier = iframe.get()._processIdentifier;
+    EXPECT_NE([webView mainFrame].info._processIdentifier, iframeProcessIdentifier);
+
+    auto terminationReport = terminationReportedToNavigationClientAfterSending(webView.get(), @"IPC.sendMessage('UI', IPC.webPageProxyID, IPC.messages.WebPageProxy_DidChangeProgress.name, [])", iframe.get());
+    EXPECT_EQ(iframeProcessIdentifier, terminationReport.processIdentifier);
+    EXPECT_EQ(kWKProcessTerminationReasonInvalidMessage, terminationReport.reason);
+}
+
+TEST(IPCTestingAPI, InvalidMessageToNetworkProcessTerminationReportsInvalidMessageToNavigationClient)
+{
+    auto terminationReport = terminationReportedToNavigationClientAfterSending(@"IPC.sendMessage('Networking', 0, IPC.messages.NetworkResourceLoader_ContinueDidReceiveResponse.name, [])");
+    EXPECT_EQ(kWKProcessTerminationReasonInvalidMessage, terminationReport.reason);
+}
+
 #if ENABLE(GPU_PROCESS)
 
 TEST(IPCTestingAPI, CanSendSyncMessageToGPUProcess)
@@ -476,7 +595,7 @@ TEST(IPCTestingAPI, InvalidURLsDeleteCookie)
     EXPECT_STREQ([alertMessage UTF8String], "[]");
 }
 
-TEST(IPCTestingAPI, EmptyFirstPartyForCookiesCookieRequestHeaderFieldValue)
+TEST(IPCTestingAPI, EmptyFirstPartyForCookiesCookieRequestHeaderFieldValueDigest)
 {
     RetainPtr webView = createWebViewWithIPCTestingAPI();
     RetainPtr delegate = adoptNS([[IPCTestingAPIDelegate alloc] init]);
@@ -486,29 +605,25 @@ TEST(IPCTestingAPI, EmptyFirstPartyForCookiesCookieRequestHeaderFieldValue)
     auto sendMessage = @"const connection = IPC.connectionForProcessTarget('Networking');"
         "const result = connection.sendSyncMessage("
         "    0,"
-        "    IPC.messages.NetworkConnectionToWebProcess_CookieRequestHeaderFieldValue.name,"
+        "    IPC.messages.NetworkConnectionToWebProcess_CookieRequestHeaderFieldValueDigest.name,"
         "    1000,"
         "    ["
         "        {type: 'String', value: null},"
         "        {type: 'uint8_t', value: 1},"
         "        {type: 'uint8_t', value: 1},"
         "        {type: 'uint8_t', value: 1},"
-        "        {type: 'String', value: location.href},"
+        "        {type: 'URL', value: location.href},"
         "        {type: 'uint8_t', value: 1},"
-        "        {type: 'FrameID', value: IPC.frameID},"
-        "        {type: 'uint8_t', value: 1},"
-        "        {type: 'uint64_t', value: IPC.pageID},"
-        "        {type: 'uint8_t', value: 1},"
-        "        {type: 'uint64_t', value: IPC.webPageProxyID},"
         "    ]"
         ");";
     [webView evaluateJavaScript:sendMessage completionHandler:nil];
     while (![webView objectByEvaluatingJavaScript:@"result"])
         TestWebKitAPI::Util::spinRunLoop();
-    EXPECT_STREQ([[webView stringByEvaluatingJavaScript:@"result.arguments[0].value"] UTF8String], "<null>");
+    // std::nullopt decodes to undefined.
+    EXPECT_STREQ([[webView stringByEvaluatingJavaScript:@"typeof result.arguments[0]"] UTF8String], "undefined");
 }
 
-TEST(IPCTestingAPI, InvalidSameSiteInfoCookieRequestHeaderFieldValue)
+TEST(IPCTestingAPI, InvalidSameSiteInfoCookieRequestHeaderFieldValueDigest)
 {
     RetainPtr webView = createWebViewWithIPCTestingAPI();
     [webView synchronouslyLoadHTMLString:@"<!DOCTYPE html><script>document.cookie='a=b';</script>" baseURL:[NSURL URLWithString:@"https://webkit.org/"]];
@@ -516,26 +631,22 @@ TEST(IPCTestingAPI, InvalidSameSiteInfoCookieRequestHeaderFieldValue)
     auto sendMessage = @"const connection = IPC.connectionForProcessTarget('Networking');"
         "const result = connection.sendSyncMessage("
         "    0,"
-        "    IPC.messages.NetworkConnectionToWebProcess_CookieRequestHeaderFieldValue.name,"
+        "    IPC.messages.NetworkConnectionToWebProcess_CookieRequestHeaderFieldValueDigest.name,"
         "    1000,"
         "    ["
-        "        {type: 'String', value: location.href},"
+        "        {type: 'URL', value: location.href},"
         "        {type: 'uint8_t', value: 1},"
         "        {type: 'uint8_t', value: 1},"
         "        {type: 'uint8_t', value: 1},"
-        "        {type: 'String', value: 'https://webkit.org'},"
+        "        {type: 'URL', value: 'https://webkit.org'},"
         "        {type: 'uint8_t', value: 1},"
-        "        {type: 'FrameID', value: IPC.frameID},"
-        "        {type: 'uint8_t', value: 1},"
-        "        {type: 'uint64_t', value: IPC.pageID},"
-        "        {type: 'uint8_t', value: 1},"
-        "        {type: 'uint64_t', value: IPC.webPageProxyID},"
         "    ]"
         ");";
     [webView evaluateJavaScript:sendMessage completionHandler:nil];
     while (![webView objectByEvaluatingJavaScript:@"result"])
         TestWebKitAPI::Util::spinRunLoop();
-    EXPECT_STREQ([[webView stringByEvaluatingJavaScript:@"result.arguments[0].value"] UTF8String], "<null>");
+    // std::nullopt decodes to undefined.
+    EXPECT_STREQ([[webView stringByEvaluatingJavaScript:@"typeof result.arguments[0]"] UTF8String], "undefined");
 }
 
 TEST(IPCTestingAPI, DescribesArguments)
@@ -1049,7 +1160,7 @@ IPC.addOutgoingMessageListener('Networking', function(msg) {
     }
 });
 
-async function run() {
+var run = async() => {
     var root = await navigator.storage.getDirectory();
     await root.getFileHandle('test.txt', { create: true });
     for await (var entry of root.entries()) { }
@@ -1057,28 +1168,25 @@ async function run() {
         alert('id:' + capturedIdentifier.toString());
     else
         alert('error:no-identifier-captured');
-}
+};
 run();
 </script>
 )TESTRESOURCE"_s;
 
 static constexpr auto fileSystemBadPageHTML = R"TESTRESOURCE(
 <script>
-function attack(stolenId) {
+var attack = (stolenId) => {
     var net = IPC.connectionForProcessTarget('Networking');
-    net.sendWithAsyncReply(0,
-        IPC.messages.NetworkStorageManager_GetHandleNames.name,
-        [{ type: 'uint64_t', value: BigInt(stolenId) }],
-        function(reply) {
-            var buf = new DataView(reply.buffer);
-            var hasValue = !!buf.getUint8(16);
-            if (hasValue)
-                alert('FAIL:access-granted');
-            else
-                alert('PASS:access-denied');
-        }
-    );
-}
+    var onReply = (reply) => {
+        var buf = new DataView(reply.buffer);
+        var hasValue = !!buf.getUint8(16);
+        if (hasValue)
+            alert('FAIL:access-granted');
+        else
+            alert('PASS:access-denied');
+    };
+    net.sendWithAsyncReply(0, IPC.messages.NetworkStorageManager_GetHandleNames.name, [ { type: 'uint64_t', value: BigInt(stolenId) } ], onReply);
+};
 </script>
 )TESTRESOURCE"_s;
 
@@ -1086,13 +1194,13 @@ TEST(IPCTestingAPI, FileSystemForgedHandleIdentifierRejected)
 {
     using namespace TestWebKitAPI;
 
-    auto tempDir = retainPtr([[NSFileManager defaultManager] URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask appropriateForURL:[NSURL fileURLWithPath:NSTemporaryDirectory()] create:YES error:nil]);
-    auto dataStoreConfiguration = adoptNS([[_WKWebsiteDataStoreConfiguration alloc] init]);
+    RetainPtr tempDir = retainPtr([[NSFileManager defaultManager] URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask appropriateForURL:[NSURL fileURLWithPath:NSTemporaryDirectory()] create:YES error:nil]);
+    RetainPtr dataStoreConfiguration = adoptNS([[_WKWebsiteDataStoreConfiguration alloc] init]);
     [dataStoreConfiguration setGeneralStorageDirectory:[tempDir URLByAppendingPathComponent:@"Storage"]];
-    auto dataStore = adoptNS([[WKWebsiteDataStore alloc] _initWithConfiguration:dataStoreConfiguration.get()]);
+    RetainPtr dataStore = adoptNS([[WKWebsiteDataStore alloc] _initWithConfiguration:dataStoreConfiguration.get()]);
     [dataStore _setStorageSiteValidationEnabled:YES];
 
-    auto configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
     for (_WKFeature *feature in [WKPreferences _features]) {
         if ([feature.key isEqualToString:@"IPCTestingAPIEnabled"]) {
             [[configuration preferences] _setEnabled:YES forFeature:feature];
@@ -1101,8 +1209,8 @@ TEST(IPCTestingAPI, FileSystemForgedHandleIdentifierRejected)
     }
     [configuration setWebsiteDataStore:dataStore.get()];
 
-    auto goodUIDelegate = adoptNS([TestUIDelegate new]);
-    auto goodView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+    RetainPtr goodUIDelegate = adoptNS([TestUIDelegate new]);
+    RetainPtr goodView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
     [goodView setUIDelegate:goodUIDelegate.get()];
     [goodView synchronouslyLoadHTMLString:[NSString stringWithUTF8String:fileSystemGoodPageHTML.characters()] baseURL:[NSURL URLWithString:@"https://good.example/"]];
 
@@ -1112,8 +1220,8 @@ TEST(IPCTestingAPI, FileSystemForgedHandleIdentifierRejected)
 
     auto goodPID = [goodView _webProcessIdentifier];
 
-    auto badUIDelegate = adoptNS([TestUIDelegate new]);
-    auto badView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+    RetainPtr badUIDelegate = adoptNS([TestUIDelegate new]);
+    RetainPtr badView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
     [badView setUIDelegate:badUIDelegate.get()];
     [badView synchronouslyLoadHTMLString:[NSString stringWithUTF8String:fileSystemBadPageHTML.characters()] baseURL:[NSURL URLWithString:@"https://bad.example/"]];
 
@@ -1125,91 +1233,3 @@ TEST(IPCTestingAPI, FileSystemForgedHandleIdentifierRejected)
 }
 
 #endif
-
-#if !HAVE(WK_SECURE_CODING_NSURLREQUEST)
-TEST(IPCTestingAPI, CGColorInNSSecureCoding)
-{
-    RetainPtr archiver = adoptNS([[NSKeyedArchiver alloc] initRequiringSecureCoding:YES]);
-
-    RetainPtr<id<NSKeyedArchiverDelegate, NSKeyedUnarchiverDelegate>> delegate = adoptNS([[NSClassFromString(@"WKSecureCodingArchivingDelegate") alloc] init]);
-    archiver.get().delegate = delegate.get();
-
-    NSString *key = @"SomeString";
-    RetainPtr value = adoptCF(CGColorCreateSRGB(0.2, 0.3, 0.4, 0.5));
-    auto payload = @{ key : static_cast<id>(value.get()) };
-    [archiver encodeObject:payload forKey:NSKeyedArchiveRootObjectKey];
-    [archiver finishEncoding];
-    [archiver setDelegate:nil];
-
-    auto data = [archiver encodedData];
-
-    RetainPtr unarchiver = adoptNS([[NSKeyedUnarchiver alloc] initForReadingFromData:data error:nullptr]);
-    unarchiver.get().decodingFailurePolicy = NSDecodingFailurePolicyRaiseException;
-    unarchiver.get().delegate = delegate.get();
-
-    RetainPtr allowedClassSet = adoptNS([NSMutableSet new]);
-    [allowedClassSet addObject:NSDictionary.class];
-    [allowedClassSet addObject:NSString.class];
-    [allowedClassSet addObject:NSClassFromString(@"WKSecureCodingCGColorWrapper")];
-
-    NSDictionary *result = [unarchiver decodeObjectOfClasses:allowedClassSet.get() forKey:NSKeyedArchiveRootObjectKey];
-    // Round-tripping the color can slightly change the representation, causing [payload isEqual:result] to report NO.
-    EXPECT_EQ(result.count, static_cast<NSUInteger>(1));
-    NSString *resultKey = result.allKeys[0];
-    EXPECT_TRUE([key isEqual:resultKey]);
-    CGColorRef resultValue = static_cast<CGColorRef>(result.allValues[0]);
-    ASSERT_EQ(CFGetTypeID(resultValue), CGColorGetTypeID());
-    RetainPtr resultValueColorSpace = CGColorGetColorSpace(resultValue);
-    RetainPtr resultValueColorSpaceName = adoptCF(CGColorSpaceCopyName(resultValueColorSpace.get()));
-    EXPECT_NE(CFStringFind(resultValueColorSpaceName.get(), CFSTR("SRGB"), 0).location, kCFNotFound);
-    ASSERT_EQ(CGColorGetNumberOfComponents(resultValue), CGColorGetNumberOfComponents(value.get()));
-    for (size_t i = 0; i < CGColorGetNumberOfComponents(resultValue); ++i)
-        EXPECT_EQ(CGColorGetComponents(resultValue)[i], CGColorGetComponents(value.get())[i]);
-    [unarchiver finishDecoding];
-    unarchiver.get().delegate = nil;
-}
-
-TEST(IPCTestingAPI, NSURLWithBaseURLInNSSecureCoding)
-{
-    RetainPtr archiver = adoptNS([[NSKeyedArchiver alloc] initRequiringSecureCoding:YES]);
-
-    RetainPtr<id<NSKeyedArchiverDelegate, NSKeyedUnarchiverDelegate>> delegate = adoptNS([[NSClassFromString(@"WKSecureCodingArchivingDelegate") alloc] init]);
-    archiver.get().delegate = delegate.get();
-
-    NSString *key = @"SomeString";
-    NSURL *value = [NSURL URLWithString:@"/garden_home.html" relativeToURL:[NSURL URLWithString:@"amcomponent://com.xunmeng.pinduoduo/"]];
-    EXPECT_WK_STREQ(value.baseURL.absoluteString, @"amcomponent://com.xunmeng.pinduoduo/");
-    EXPECT_WK_STREQ(value.relativeString, @"/garden_home.html");
-    EXPECT_WK_STREQ(value.absoluteString, @"amcomponent://com.xunmeng.pinduoduo/garden_home.html");
-
-    auto payload = @{ key : static_cast<id>(value) };
-    [archiver encodeObject:payload forKey:NSKeyedArchiveRootObjectKey];
-    [archiver finishEncoding];
-    [archiver setDelegate:nil];
-
-    auto data = [archiver encodedData];
-
-    RetainPtr unarchiver = adoptNS([[NSKeyedUnarchiver alloc] initForReadingFromData:data error:nullptr]);
-    unarchiver.get().decodingFailurePolicy = NSDecodingFailurePolicyRaiseException;
-    unarchiver.get().delegate = delegate.get();
-
-    RetainPtr allowedClassSet = adoptNS([NSMutableSet new]);
-    [allowedClassSet addObject:NSDictionary.class];
-    [allowedClassSet addObject:NSString.class];
-    [allowedClassSet addObject:NSClassFromString(@"WKSecureCodingURLWrapper")];
-
-    NSDictionary *result = [unarchiver decodeObjectOfClasses:allowedClassSet.get() forKey:NSKeyedArchiveRootObjectKey];
-
-    EXPECT_EQ(result.count, static_cast<NSUInteger>(1));
-    NSString *resultKey = result.allKeys[0];
-    EXPECT_TRUE([key isEqual:resultKey]);
-    RetainPtr resultValue = checked_objc_cast<NSURL>(result.allValues[0]);
-
-    // Our coder resolves the URL so we end up with an absolute URL instead of base URL + relative string.
-    EXPECT_WK_STREQ(resultValue.get().baseURL.absoluteString, @"");
-    EXPECT_WK_STREQ(resultValue.get().baseURL.relativeString, @"");
-    EXPECT_WK_STREQ(resultValue.get().absoluteString, @"amcomponent://com.xunmeng.pinduoduo/garden_home.html");
-    [unarchiver finishDecoding];
-    unarchiver.get().delegate = nil;
-}
-#endif // !HAVE(WK_SECURE_CODING_NSURLREQUEST)

@@ -28,6 +28,7 @@
 
 #include "CachedImage.h"
 #include "ContainerNodeInlines.h"
+#include "DefaultSizing.h"
 #include "DocumentView.h"
 #include "ElementInlines.h"
 #include "FloatQuad.h"
@@ -41,7 +42,6 @@
 #include "RenderBlockFlow.h"
 #include "RenderBox.h"
 #include "RenderElementInlines.h"
-#include "RenderInline.h"
 #include "RenderLayer.h"
 #include "RenderLayerInlines.h"
 #include "RenderLineBreak.h"
@@ -50,7 +50,8 @@
 #include "RenderSVGImage.h"
 #include "RenderText.h"
 #include "RenderView.h"
-#include "VisibleRectContext.h"
+#include "StyleImage.h"
+#include <wtf/Borrow.h>
 #include <wtf/CheckedRef.h>
 #include <wtf/Ref.h>
 #include <wtf/text/TextStream.h>
@@ -109,7 +110,7 @@ bool LargestContentfulPaintData::canCompareWithLargestPaintArea(const Element& e
 }
 
 // https://w3c.github.io/largest-contentful-paint/#sec-effective-visual-size
-std::optional<float> LargestContentfulPaintData::effectiveVisualArea(const Element& element, CachedImage* image, FloatRect imageLocalRect, FloatRect intersectionRect, FloatSize viewportSize)
+std::optional<float> LargestContentfulPaintData::effectiveVisualArea(const Element& element, const Style::Image* image, FloatRect imageLocalRect, FloatRect intersectionRect, FloatSize viewportSize)
 {
     RefPtr frameView = element.document().view();
     if (!frameView)
@@ -129,11 +130,12 @@ std::optional<float> LargestContentfulPaintData::effectiveVisualArea(const Eleme
         auto intersectingContentRect = intersection(absoluteContentRect, intersectionRect);
         area = intersectingContentRect.area();
 
-        auto naturalSize = image->imageSizeForRenderer(renderer.get(), 1);
-        if (naturalSize.isEmpty())
+        auto naturalDimensions = image->naturalDimensions(*renderer, DefaultSizing { });
+        auto naturalArea = naturalDimensions.width.value_or(0) * naturalDimensions.height.value_or(0);
+        if (!naturalArea)
             return { };
 
-        auto scaleFactor = absoluteContentRect.area() / FloatSize { naturalSize }.area();
+        auto scaleFactor = absoluteContentRect.area() / naturalArea;
         if (scaleFactor > 1)
             area /= scaleFactor;
 
@@ -144,7 +146,7 @@ std::optional<float> LargestContentfulPaintData::effectiveVisualArea(const Eleme
 }
 
 // https://w3c.github.io/largest-contentful-paint/#sec-add-lcp-entry
-void LargestContentfulPaintData::potentiallyAddLargestContentfulPaintEntry(Element& element, CachedImage* image, FloatRect imageLocalRect, FloatRect intersectionRect, MonotonicTime loadTime, DOMHighResTimeStamp paintTimestamp, std::optional<FloatSize>& viewportSize)
+void LargestContentfulPaintData::potentiallyAddLargestContentfulPaintEntry(Element& element, const Style::Image* image, FloatRect imageLocalRect, FloatRect intersectionRect, MonotonicTime loadTime, DOMHighResTimeStamp paintTimestamp, std::optional<FloatSize>& viewportSize)
 {
     if (!image) {
         // For text we have to accumulate rectangles for a single element from possibly multiple text boxes, so we can only mark an element as being in the content set after all the painting is done.
@@ -152,7 +154,8 @@ void LargestContentfulPaintData::potentiallyAddLargestContentfulPaintEntry(Eleme
         element.setInLargestContentfulPaintTextContentSet();
     }
 
-    LOG_WITH_STREAM(LargestContentfulPaint, stream << "LargestContentfulPaintData " << this << " potentiallyAddLargestContentfulPaintEntry() " << element << " image " << (image ? image->url().string() : emptyString()) << " rect " << intersectionRect);
+    auto imageURL = image ? protect(image->cachedImage())->url().string() : emptyString();
+    LOG_WITH_STREAM(LargestContentfulPaint, stream << "LargestContentfulPaintData " << this << " potentiallyAddLargestContentfulPaintEntry() " << element << " image " << imageURL << " rect " << intersectionRect);
 
     if (intersectionRect.isEmpty())
         return;
@@ -195,7 +198,7 @@ void LargestContentfulPaintData::potentiallyAddLargestContentfulPaintEntry(Eleme
     pendingEntry->setSize(std::round<unsigned>(m_largestPaintArea));
 
     if (image) {
-        pendingEntry->setURLString(image->url().string());
+        pendingEntry->setURLString(imageURL);
         auto loadTimestamp = protect(window->performance())->relativeTimeFromTimeOriginInReducedResolution(loadTime);
         pendingEntry->setLoadTime(loadTimestamp);
 
@@ -206,14 +209,15 @@ void LargestContentfulPaintData::potentiallyAddLargestContentfulPaintEntry(Eleme
 
         // https://w3c.github.io/largest-contentful-paint/#sec-report-largest-contentful-paint coarsens renderTime to 4ms for images.
         static constexpr auto renderTimeSecondsResolution = 4_ms;
-        pendingEntry->setRenderTime(reduceResolution(Seconds::fromMilliseconds(paintTimestamp), renderTimeSecondsResolution).milliseconds());
+        auto coarsenedRenderTime = reduceResolution(Seconds::fromMilliseconds(paintTimestamp), renderTimeSecondsResolution).milliseconds();
+        pendingEntry->setRenderTime(std::max(coarsenedRenderTime, loadTimestamp));
     } else
         pendingEntry->setRenderTime(paintTimestamp);
 
     if (element.hasID())
         pendingEntry->setID(element.getIdAttribute().string());
 
-    LOG_WITH_STREAM(LargestContentfulPaint, stream << " making new entry for " << element << " image " << (image ? image->url().string() : emptyString()) << " id " << pendingEntry->id() <<
+    LOG_WITH_STREAM(LargestContentfulPaint, stream << " making new entry for " << element << " image " << imageURL << " id " << pendingEntry->id() <<
         ": entry size " << pendingEntry->size() << ", loadTime " << pendingEntry->loadTime() << ", renderTime " << pendingEntry->renderTime());
 
     m_pendingEntry = RefPtr { WTF::move(pendingEntry) };
@@ -233,23 +237,24 @@ RefPtr<LargestContentfulPaint> LargestContentfulPaintData::generateLargestConten
         auto& lcpData = element->ensureLargestContentfulPaintData();
 
         // FIXME: This is doing multiple localToAbsolute on the same element, but multiple images per element is rare.
-        for (auto weakImage : imageList) {
-            RefPtr image = weakImage;
-            if (!image)
+        for (auto& image : borrow(imageList)) {
+            RefPtr cachedImage = image->cachedImage();
+            if (!cachedImage)
                 continue;
             auto findIndex = lcpData.imageData.findIf([&](auto& value) {
-                return image == value.image;
+                return cachedImage == value.image;
             });
             if (findIndex == notFound)
                 continue;
 
-            auto& imageData = lcpData.imageData[findIndex];
+            Borrow borrowedImageData = lcpData.imageData;
+            auto& imageData = borrowedImageData[findIndex];
             if (imageData.rect.isEmpty())
                 continue;
 
             auto intersectionRect = computeViewportIntersectionRect(*element, imageData.rect);
             auto loadTimeSeconds = imageData.loadTime ? *imageData.loadTime : MonotonicTime::now();
-            potentiallyAddLargestContentfulPaintEntry(*element, image.get(), imageData.rect, intersectionRect, loadTimeSeconds, paintTimestamp, viewportSize);
+            potentiallyAddLargestContentfulPaintEntry(*element, image.ptr(), imageData.rect, intersectionRect, loadTimeSeconds, paintTimestamp, viewportSize);
         }
     }
 
@@ -270,7 +275,6 @@ RefPtr<LargestContentfulPaint> LargestContentfulPaintData::generateLargestConten
     return std::exchange(m_pendingEntry, nullptr);
 }
 
-// This is a simplified version of IntersectionObserver::computeIntersectionState(). Some code should be shared.
 FloatRect LargestContentfulPaintData::computeViewportIntersectionRect(Element& element, FloatRect localRect)
 {
     RefPtr frameView = element.document().view();
@@ -281,32 +285,12 @@ FloatRect LargestContentfulPaintData::computeViewportIntersectionRect(Element& e
     if (!targetRenderer)
         return { };
 
-    if (targetRenderer->isSkippedContent())
+    auto clippedBounds = targetRenderer->computeClippedRectInContentCoordinates(LayoutRect { localRect });
+    if (!clippedBounds)
         return { };
 
-    CheckedPtr rootRenderer = frameView->renderView();
-    auto layoutViewport = frameView->layoutViewportRect();
-
-    auto localTargetBounds = LayoutRect { localRect };
-    auto absoluteRects = targetRenderer->computeVisibleRectsInContainer(
-        { localTargetBounds },
-        &protect(targetRenderer->view()).get(),
-        {
-            .hasPositionFixedDescendant = false,
-            .dirtyRectIsFlipped = false,
-            .options = {
-                VisibleRectContext::Option::UseEdgeInclusiveIntersection,
-                VisibleRectContext::Option::ApplyCompositedClips,
-                VisibleRectContext::Option::ApplyCompositedContainerScrolls
-            },
-        }
-    );
-
-    if (!absoluteRects)
-        return { };
-
-    auto intersectionRect = layoutViewport;
-    intersectionRect.edgeInclusiveIntersect(absoluteRects->clippedOverflowRect);
+    auto intersectionRect = frameView->layoutViewportRect();
+    intersectionRect.edgeInclusiveIntersect(*clippedBounds);
     return intersectionRect;
 }
 
@@ -342,20 +326,21 @@ FloatRect LargestContentfulPaintData::computeViewportIntersectionRectForTextCont
     return intersectionRect;
 }
 
-void LargestContentfulPaintData::didLoadImage(Element& element, CachedImage* image)
+void LargestContentfulPaintData::didLoadImage(Element& element, const Style::Image* image)
 {
-    if (!image)
+    RefPtr cachedImage = image ? image->cachedImage() : nullptr;
+    if (!cachedImage)
         return;
 
     // `loadTime` isn't interesting for a data URI, so let's avoid the overhead of tracking it.
-    if (image->url().protocolIsData())
+    if (cachedImage->url().protocolIsData())
         return;
 
-    LOG_WITH_STREAM(LargestContentfulPaint, stream << "LargestContentfulPaintData " << this << " didLoadImage() " << element << " image " << (image ? image->url().string() : emptyString()));
+    LOG_WITH_STREAM(LargestContentfulPaint, stream << "LargestContentfulPaintData " << this << " didLoadImage() " << element << " image " << cachedImage->url().string());
 
     auto& lcpData = element.ensureLargestContentfulPaintData();
     auto findIndex = lcpData.imageData.findIf([&](auto& value) {
-        return image == value.image;
+        return cachedImage == value.image;
     });
 
     if (findIndex != notFound && lcpData.imageData[findIndex].inContentSet)
@@ -366,31 +351,33 @@ void LargestContentfulPaintData::didLoadImage(Element& element, CachedImage* ima
 
     auto now = MonotonicTime::now();
     if (findIndex == notFound) {
-        auto imageData = PerElementImageData { *image, { }, now };
+        auto imageData = PerElementImageData { *cachedImage, { }, now };
         lcpData.imageData.append(WTF::move(imageData));
     } else
         lcpData.imageData[findIndex].loadTime = now;
 }
 
-void LargestContentfulPaintData::didPaintImage(Element& element, CachedImage* image, FloatRect localRect)
+void LargestContentfulPaintData::didPaintImage(Element& element, const Style::Image* image, FloatRect localRect)
 {
-    LOG_WITH_STREAM(LargestContentfulPaint, stream << "LargestContentfulPaintData " << this << " didPaintImage() " << element << " image " << (image ? image->url().string() : emptyString()) << " localRect " << localRect);
+    RefPtr cachedImage = image ? image->cachedImage() : nullptr;
+    LOG_WITH_STREAM(LargestContentfulPaint, stream << "LargestContentfulPaintData " << this << " didPaintImage() " << element << " image " << (cachedImage ? cachedImage->url().string() : emptyString()) << " localRect " << localRect);
 
-    if (!image)
+    if (!cachedImage)
         return;
 
     auto& lcpData = element.ensureLargestContentfulPaintData();
     auto findIndex = lcpData.imageData.findIf([&](auto& value) {
-        return image == value.image;
+        return cachedImage == value.image;
     });
 
     if (findIndex == notFound) {
         findIndex = lcpData.imageData.size();
-        auto imageData = PerElementImageData { *image, { }, MonotonicTime::now() };
+        auto imageData = PerElementImageData { *cachedImage, { }, MonotonicTime::now() };
         lcpData.imageData.append(WTF::move(imageData));
     }
 
-    auto& imageData = lcpData.imageData[findIndex];
+    Borrow borrowedImageData = lcpData.imageData;
+    auto& imageData = borrowedImageData[findIndex];
     if (imageData.inContentSet)
         return;
 
@@ -412,7 +399,7 @@ void LargestContentfulPaintData::didPaintImage(Element& element, CachedImage* im
         imageData.rect = localRect;
 
     m_pendingImageRecords.ensure(element, [] {
-        return Vector<WeakPtr<CachedImage>> { };
+        return Vector<Ref<const Style::Image>> { };
     }).iterator->value.append(*image);
 
     scheduleRenderingUpdateIfNecessary(element);
@@ -425,7 +412,7 @@ void LargestContentfulPaintData::didPaintText(const RenderBlockFlow& formattingC
 
     auto& renderBlockFlow = const_cast<RenderBlockFlow&>(formattingContextRoot);
     // https://w3c.github.io/paint-timing/#sec-modifications-dom says to get the containing block.
-    CheckedPtr<RenderBlock> containingBlock = &renderBlockFlow;
+    CheckedPtr<RenderBoxModelObject> containingBlock = &renderBlockFlow;
     if (containingBlock->isAnonymous()) {
         CheckedPtr ancestor = containingBlock->firstNonAnonymousAncestor();
         if (CheckedPtr ancestorBlock = dynamicDowncast<RenderBlock>(ancestor.get()))

@@ -28,44 +28,78 @@
 
 #include "InlineIteratorBoxInlines.h"
 #include "InlineIteratorLineBox.h"
-#include "InlineIteratorTextBoxInlines.h"
 #include "LayoutIntegrationLineLayout.h"
-#include "RenderCombineText.h"
-#include "SVGInlineTextBox.h"
+#include "RenderBoxInlines.h"
 #include "StyleComputedStyle+GettersInlines.h"
+#include "StyleTabSize.h"
 
-namespace WebCore {
-namespace InlineIterator {
+namespace WebCore::InlineIterator {
+
+static_assert(std::ranges::bidirectional_range<TextBoxRange> && std::ranges::common_range<TextBoxRange> && std::ranges::view<TextBoxRange> && std::ranges::borrowed_range<TextBoxRange>);
+
+TextRun TextBox::textRun(TextRunMode mode) const
+{
+    CheckedRef style = displayBox().style();
+    auto expansion = displayBox().expansion();
+    auto logicalLeft = [&] {
+        // Offset from the formatting context's content box, with the text-align offset removed.
+        // text-align shifts the root inline box within the line (contentLogicalLeft), but tab stops
+        // are measured from the containing block's content box edge regardless of alignment.
+        //
+        //   containing block's content box
+        //   |                                                  |
+        //   |               text-align: center                 |
+        //   |               |<- content ->|                    |
+        //   |               |X         X  |                    |
+        //   |                                                  |
+        //   logicalLeft = 0 (not the visual position)
+        CheckedRef root = formattingContextRoot();
+        auto positionRelativeToContentBox = [&] {
+            if (style->writingMode().isBidiLTR())
+                return blockStartRelativePhysicalRect().x() - root->borderAndPaddingStart();
+            return root->contentBoxWidth() - blockStartRelativePhysicalRect().maxX();
+        }();
+        return positionRelativeToContentBox - line().contentLogicalLeft();
+    };
+    return TextRun { mode == TextRunMode::Editing ? originalText() : displayBox().text().renderedContent(), {
+        .direction = direction(),
+        .directionalOverride = style->rtlOrdering() == Order::Visual,
+        .spacing = {
+            .xPos = logicalLeft(),
+            .tabSize = style->collapseWhiteSpace() ? std::nullopt : std::make_optional(Style::toPlatform(style->tabSize(), style->usedZoomForLength())),
+            .expansion = expansion.horizontalExpansion,
+            .expansionBehavior = expansion.behavior,
+        },
+    } };
+}
+
+auto TextBox::visibleContent(TextRunMode mode) const -> VisibleContent
+{
+    auto& textContent = displayBox().text();
+    auto logicalRect = logicalRectIgnoringInlineDirection();
+    if (!textContent.isPartiallyVisible())
+        return { textRun(mode), selectableRange(), logicalRect };
+
+    // The visible part of truncated text, which has no hyphen, is at the line-start edge of the box (see InlineDisplayLineBuilder's truncateOverflowingDisplayBoxes()).
+    // The line starts at the bottom in left-to-right sideways-lr.
+    auto visibleWidth = textContent.visibleContentWidth();
+    if (line().isLeftToRightInlineDirection() != writingMode().isLogicalLeftLineLeft())
+        logicalRect.shiftXEdgeTo(logicalRect.maxX() - visibleWidth);
+    logicalRect.setWidth(visibleWidth);
+    return { textRun(TextRunMode::Painting), selectableRange(), logicalRect };
+}
 
 TextBoxIterator TextBox::nextTextBox() const
 {
-    return TextBoxIterator(*this).traverseNextTextBox();
+    return std::ranges::next(TextBoxIterator { *this });
 }
 
 const FontCascade& TextBox::fontCascade() const
 {
-    if (CheckedPtr renderer = dynamicDowncast<RenderCombineText>(this->renderer()); renderer && renderer->isCombined())
-        return renderer->textCombineFont();
+    if (auto& inlineTextBox = downcast<Layout::InlineTextBox>(displayBox().layoutBox()); inlineTextBox.isCombined())
+        return inlineTextBox.combinedText().font;
 
     return style()->fontCascade();
-}
-
-TextBoxIterator::TextBoxIterator(Box::PathVariant&& pathVariant)
-    : LeafBoxIterator(WTF::move(pathVariant))
-{
-}
-
-TextBoxIterator::TextBoxIterator(const Box& box)
-    : LeafBoxIterator(box)
-{
-}
-
-TextBoxIterator& TextBoxIterator::traverseNextTextBox()
-{
-    WTF::switchOn(m_box.m_pathVariant, [](auto& path) {
-        path.traverseNextTextBox();
-    });
-    return *this;
 }
 
 TextBoxIterator lineLeftmostTextBoxFor(const RenderText& text)
@@ -73,33 +107,24 @@ TextBoxIterator lineLeftmostTextBoxFor(const RenderText& text)
     if (CheckedPtr lineLayout = LayoutIntegration::LineLayout::containing(text))
         return lineLayout->textBoxesFor(text);
 
-    if (CheckedPtr svgText = dynamicDowncast<RenderSVGInlineText>(text))
-        return { BoxLegacyPath { svgText->firstLegacyTextBox() } };
-
     // During teardown we may hit this codepath _after_ the display content is destroyed (e.g. calling repaint on RenderText).
-    return { BoxLegacyPath { nullptr } };
+    return { };
 }
 
-TextBoxIterator textBoxFor(const LegacyInlineTextBox* legacyInlineTextBox)
-{
-    return { BoxLegacyPath { legacyInlineTextBox } };
-}
-
-TextBoxIterator textBoxFor(const LayoutIntegration::InlineContent& content, const InlineDisplay::Box& box)
+TextBox textBoxFor(const LayoutIntegration::InlineContent& content, const InlineDisplay::Box& box)
 {
     return textBoxFor(content, content.indexForBox(box));
 }
 
-TextBoxIterator textBoxFor(const LayoutIntegration::InlineContent& content, size_t boxIndex)
+TextBox textBoxFor(const LayoutIntegration::InlineContent& content, size_t boxIndex)
 {
     ASSERT(content.displayContent().boxes[boxIndex].isTextOrSoftLineBreak());
-    return { BoxModernPath { content, boxIndex } };
+    return { content, boxIndex };
 }
 
-BoxRange<TextBoxIterator> textBoxesFor(const RenderText& text)
+TextBoxRange textBoxesFor(const RenderText& text)
 {
     return { lineLeftmostTextBoxFor(text) };
 }
 
-}
 }

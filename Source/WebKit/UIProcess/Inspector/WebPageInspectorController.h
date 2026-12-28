@@ -30,14 +30,21 @@
 #include "UIProcess/WebFrameProxy.h"
 #include <JavaScriptCore/InspectorAgentRegistry.h>
 #include <JavaScriptCore/InspectorTargetAgent.h>
+#include <WebCore/DebuggerPauseSessionIdentifier.h>
+#include <WebCore/EmulationOverrides.h>
 #include <WebCore/FrameIdentifier.h>
 #include <WebCore/PageIdentifier.h>
 #include <WebCore/ProcessIdentifier.h>
 #include <wtf/CheckedRef.h>
+#include <wtf/CompletionHandler.h>
 #include <wtf/Forward.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/text/WTFString.h>
+
+#if PLATFORM(MAC)
+#include <WebCore/InspectorOverlay.h>
+#endif
 
 namespace Inspector {
 class BackendDispatcher;
@@ -49,8 +56,12 @@ class ProxyingPageAgent;
 
 namespace WebKit {
 
+class BrowsingContextGroup;
+class DebuggerPauseCoordinator;
 class InspectorBrowserAgent;
 class ProvisionalPageProxy;
+enum class ProvisionalLoadIsReplaced : bool;
+enum class ShouldNotifyWebProcess : bool;
 struct WebPageAgentContext;
 
 class WebPageInspectorController {
@@ -64,6 +75,17 @@ public:
     void pageClosed();
 
     bool hasLocalFrontend() const;
+    bool hasFrontends() const;
+
+    void frameDidPauseForDebugger(WebProcessProxy&, WebCore::FrameIdentifier);
+    void frameDidContinueForDebugger(WebProcessProxy&, WebCore::FrameIdentifier);
+    static void pageWasAddedToProcess(BrowsingContextGroup&, WebProcessProxy&, WebCore::PageIdentifier);
+    void frameDidChangeProcess(WebCore::FrameIdentifier, WebCore::ProcessIdentifier newProcessID);
+    void mainFrameDidStartProvisionalLoad();
+    void mainFrameDidCommitLoad();
+    void mainFrameProvisionalLoadDidEnd(ProvisionalLoadIsReplaced);
+    bool isMainFrameNavigating() const { return m_isMainFrameNavigating; }
+    void processDidTerminate(WebProcessProxy&);
 
     void connectFrontend(Inspector::FrontendChannel&, bool isAutomaticInspection = false, bool immediatelyPause = false);
     void disconnectFrontend(Inspector::FrontendChannel&);
@@ -84,14 +106,17 @@ public:
 
     void didCreateProvisionalPage(ProvisionalPageProxy&, WebCore::FrameIdentifier mainFrameID, WebProcessProxy& mainFrameProcess);
     void willDestroyProvisionalPage(const ProvisionalPageProxy&, WebCore::FrameIdentifier mainFrameID, WebCore::ProcessIdentifier mainFrameProcessID);
-    void didCommitProvisionalPage(std::optional<WebCore::FrameIdentifier> oldMainFrameID, WebCore::ProcessIdentifier oldProcessID, WebCore::PageIdentifier oldWebPageID, WebCore::PageIdentifier newWebPageID);
+    void didCommitProvisionalPage(std::optional<WebCore::FrameIdentifier> oldMainFrameID, WebCore::ProcessIdentifier oldProcessID, WebCore::PageIdentifier oldWebPageID, WebCore::PageIdentifier newWebPageID, ShouldNotifyWebProcess);
     void didCreateFrame(WebFrameProxy&);
     void willDestroyFrame(const WebFrameProxy&);
     void didCreateProvisionalFrame(ProvisionalFrameProxy&);
     void willDestroyProvisionalFrame(const ProvisionalFrameProxy&);
-    void didCommitProvisionalFrame(WebFrameProxy&, WebCore::ProcessIdentifier oldProcessID, std::optional<WebCore::PageIdentifier> oldPageID, WebCore::ProcessIdentifier newProcessID);
+    void didCommitProvisionalFrame(WebFrameProxy&, WebCore::ProcessIdentifier oldProcessID, WebCore::ProcessIdentifier newProcessID);
+    // Each Vector holds the roots of the subtrees; the hooks cover every frame in them.
+    void framesWillDetachForBackForwardCache(const Vector<Ref<WebFrameProxy>>&);
+    void framesDidAttachFromBackForwardCache(const Vector<Ref<WebFrameProxy>>&);
 
-    InspectorBrowserAgent* NODELETE enabledBrowserAgent() const;
+    NODELETE InspectorBrowserAgent* enabledBrowserAgent() const;
     void setEnabledBrowserAgent(InspectorBrowserAgent*);
 
     void browserExtensionsEnabled(HashMap<String, String>&&);
@@ -99,15 +124,76 @@ public:
 
     bool isNetworkInstrumentationEnabled() const;
     bool isPageInstrumentationEnabled() const;
+    Inspector::EmulationOverrides emulationOverrides() const;
+
+    void setShowPaintRects(bool);
+    // Owned by the UI process under Site Isolation, so it survives main-frame process swaps.
+    void setShowRulers(bool);
+    bool showRulers() const { return m_showRulers; }
+    void pageTargetEmulatedMediaChanged(const String&, WebCore::ProcessIdentifier relayingProcess);
+
+    void timelineRecordingChanged(bool active);
+    void takeTimelineScreenshot(const WebCore::IntRect&, double timestamp, CompletionHandler<void()>&&);
+#if PLATFORM(COCOA)
+    void takeConsoleScreenshot(WebCore::FrameIdentifier, WebCore::ProcessIdentifier, String&& identifier, std::optional<WebCore::IntRect>&&);
+    void discardConsoleScreenshot(WebCore::ProcessIdentifier, const String& identifier);
+#endif
+
+    void disconnectFrameTargetForTesting(WebCore::FrameIdentifier);
+
+    void debuggerPauseSessionDidChange(WebCore::DebuggerPauseSessionIdentifier, bool isPaused, const Vector<String>& stoppingTargetIDs);
+#if PLATFORM(MAC)
+    struct FrameHighlight {
+        WebCore::ProcessIdentifier processID;
+        UniqueRef<WebCore::InspectorOverlayHighlight> highlight;
+    };
+    using FrameHighlights = HashMap<WebCore::FrameIdentifier, FrameHighlight>;
+    void setFrameHighlight(WebCore::FrameIdentifier, WebCore::ProcessIdentifier, WebCore::InspectorOverlayHighlight&&);
+    void clearFrameHighlight(WebCore::FrameIdentifier);
+    const FrameHighlights& frameHighlights() const LIFETIME_BOUND { return m_frameHighlights; }
+    Vector<std::reference_wrapper<const WebCore::InspectorOverlayHighlight>> frameHighlightsForDrawing() const LIFETIME_BOUND;
+    WebCore::InspectorOverlay::PageGeometry frameHighlightPageGeometry() const;
+
+    // The page geometry the view last drew frame highlights against, so it can tell when to redraw, and tests can check it.
+    const std::optional<WebCore::InspectorOverlay::PageGeometry>& drawnFrameHighlightPageGeometry() const LIFETIME_BOUND { return m_drawnFrameHighlightPageGeometry; }
+    void setDrawnFrameHighlightPageGeometry(std::optional<WebCore::InspectorOverlay::PageGeometry>&& pageGeometry) { m_drawnFrameHighlightPageGeometry = WTF::move(pageGeometry); }
+#endif
 
 private:
-    WebPageAgentContext NODELETE webPageAgentContext();
+    void browsingContextGroupPageWasAddedToProcess(WebProcessProxy&, WebCore::PageIdentifier);
+
+    NODELETE WebPageAgentContext webPageAgentContext();
     void createLazyAgents();
 
     void addTarget(std::unique_ptr<InspectorTargetProxy>&&);
     void removeTarget(const String& targetId);
 
     bool shouldManageFrameTargets() const;
+
+    static Vector<Ref<WebFrameProxy>> framesInSubtrees(const Vector<Ref<WebFrameProxy>>&);
+    bool isInAttachedFrameTree(const WebFrameProxy&) const;
+    void attachFrame(WebFrameProxy&);
+    void detachFrame(WebFrameProxy&);
+
+    void finishTimelineScreenshot();
+    void sendTimelineScreenshotRecord(double timestamp, const String& imageData);
+#if PLATFORM(COCOA)
+    // The image of a console message that a frame's console keeps, so that a later frontend can get it.
+    struct ConsoleScreenshot {
+        String targetID;
+        String identifier;
+        std::optional<String> imageData; // Without a value while being taken. A null string if it could not be taken.
+    };
+    void didTakeConsoleScreenshot(WebCore::ProcessIdentifier, const String& identifier, const String& imageData);
+    void sendConsoleScreenshot(const ConsoleScreenshot&);
+    void discardConsoleScreenshotsForTarget(const String& targetId);
+#endif
+#if PLATFORM(MAC)
+    void clearFrameHighlightNotFromProcess(WebCore::FrameIdentifier, WebCore::ProcessIdentifier);
+    void clearAllFrameHighlights();
+    void frameHighlightsDidChange();
+    void updateMainFrameRulerBars();
+#endif
 
     const Ref<Inspector::FrontendRouter> m_frontendRouter;
     const Ref<Inspector::BackendDispatcher> m_backendDispatcher;
@@ -119,10 +205,25 @@ private:
     HashMap<String, std::unique_ptr<InspectorTargetProxy>> m_targets;
 
     CheckedPtr<InspectorBrowserAgent> m_enabledBrowserAgent;
-    RefPtr<Inspector::ProxyingNetworkAgent> m_networkAgent;
-    RefPtr<Inspector::ProxyingPageAgent> m_pageAgent;
+    const RefPtr<Inspector::ProxyingNetworkAgent> m_networkAgent;
+    const RefPtr<Inspector::ProxyingPageAgent> m_pageAgent;
 
     bool m_didCreateLazyAgents { false };
+    std::unique_ptr<DebuggerPauseCoordinator> m_debuggerPauseCoordinator;
+    bool m_isMainFrameNavigating { false };
+
+    bool m_isTimelineRecording { false };
+#if PLATFORM(COCOA)
+    uint64_t m_timelineScreenshotID { 0 };
+    HashMap<WebCore::ProcessIdentifier, Vector<ConsoleScreenshot>> m_consoleScreenshots;
+#endif
+    CompletionHandler<void()> m_timelineScreenshotCompletionHandler;
+    bool m_showRulers { false };
+#if PLATFORM(MAC)
+    FrameHighlights m_frameHighlights;
+    std::optional<WebCore::InspectorOverlay::PageGeometry> m_drawnFrameHighlightPageGeometry;
+    bool m_mainFrameRulerBarsSuppressed { false };
+#endif
 };
 
 } // namespace WebKit

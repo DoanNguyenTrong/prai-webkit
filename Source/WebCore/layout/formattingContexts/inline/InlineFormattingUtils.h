@@ -26,53 +26,71 @@
 #pragma once
 
 #include "BlockLayoutState.h"
-#include "InlineLine.h"
-#include "InlineLineBuilder.h"
+#include "FloatingContext.h"
+#include "InlineLineRun.h"
+#include "LineLayoutResult.h"
 #include <WebCore/InlineLineTypes.h>
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
-class FloatingContext;
 class InlineFormattingContext;
 class InlineLevelBox;
+class LineBox;
+enum class IntrinsicWidthMode;
 
 class InlineFormattingUtils {
 public:
-    InlineFormattingUtils(const InlineFormattingContext&);
+    NODELETE InlineFormattingUtils(const InlineFormattingContext&);
 
     InlineLayoutUnit logicalTopForNextLine(const LineLayoutResult&, const InlineRect& lineLogicalRect, const FloatingContext&) const;
 
     enum class IsIntrinsicWidthMode : bool { No, Yes };
-    enum class LineEndsWithLineBreak : bool { No, Yes };
-    InlineLayoutUnit computedTextIndent(IsIntrinsicWidthMode, IsFirstFormattedLine, std::optional<LineEndsWithLineBreak> previousLineEndsWithLineBreak, InlineLayoutUnit availableWidth) const;
+    enum class PreviousLineEndsParagraph : bool { No, Yes };
+    InlineLayoutUnit computedTextIndent(IsIntrinsicWidthMode, IsFirstFormattedLine, std::optional<PreviousLineEndsParagraph>, InlineLayoutUnit availableWidth) const;
+    static InlineLayoutUnit computedTextIndentForFirstLine(const ElementBox& root, InlineLayoutUnit availableWidth);
 
-    bool inlineLevelBoxAffectsLineBox(const InlineLevelBox&) const;
+    bool inlineLevelBoxAffectsLineBox(const InlineLevelBox&, const LineBox&) const;
 
     InlineLayoutUnit initialLineHeight(bool isFirstLine) const;
 
     FloatingContext::Constraints floatConstraintsForLine(InlineLayoutUnit lineLogicalTop, InlineLayoutUnit contentLogicalHeight, const FloatingContext&) const;
 
-    static InlineRect NODELETE flipVisualRectToLogicalForWritingMode(const InlineRect& visualRect, WritingMode);
+    NODELETE static InlineRect flipPhysicalRectToLogicalForWritingMode(const InlineRect& physicalRect, WritingMode);
 
     static InlineLayoutUnit horizontalAlignmentOffset(const Style::ComputedStyle& rootStyle, InlineLayoutUnit contentLogicalRight, InlineLayoutUnit lineLogicalRight, InlineLayoutUnit hangingTrailingWidth, bool isLastLineOrLineEndsWithForcedLineBreak, std::optional<TextDirection> inlineBaseDirectionOverride = std::nullopt);
 
-    static InlineItemPosition leadingInlineItemPositionForNextLine(InlineItemPosition lineContentEnd, std::optional<InlineItemPosition> previousLineContentEnd, bool lineHasIntrusiveOrNewlyPlacedFloat, InlineItemPosition layoutRangeEnd);
+    NODELETE static InlineItemPosition leadingInlineItemPositionForNextLine(const LineLayoutResult&, std::optional<InlineItemPosition> previousLineContentEnd, InlineItemPosition layoutRangeEnd);
 
     InlineLayoutUnit inlineItemWidth(const InlineItem&, InlineLayoutUnit contentLogicalLeft, bool useFirstLineStyle) const;
+    InlineLayoutUnit intrinsicMarginBoxWidth(const ElementBox&, IntrinsicWidthMode) const;
 
-    size_t nextWrapOpportunity(size_t startIndex, const InlineItemRange& layoutRange, std::span<const InlineItem>) const;
+    size_t nextWrapOpportunity(size_t startIndex, const InlineItemRange& layoutRange, std::span<const InlineItem>, std::optional<IntrinsicWidthMode> = { }) const;
 
     static std::pair<InlineLayoutUnit, InlineLayoutUnit> textEmphasisForInlineBox(const Box&, const ElementBox& rootBox);
 
-    static LineEndingTruncationPolicy NODELETE lineEndingTruncationPolicy(const Style::ComputedStyle& rootStyle, size_t numberOfContentfulLines, std::optional<size_t> numberOfVisibleLinesAllowed, bool currentLineIsContentful);
+    // Appending a large amount of content would otherwise grow the vector in many steps that each copy it.
+    // Smaller estimates are left to normal growth, so frequent small appends keep amortized growth.
+    static constexpr double estimatedSizeMargin = 1.1;
+    template<typename VectorType>
+    static void reserveCapacityForEstimatedSize(VectorType& vector, size_t estimatedSize)
+    {
+        auto capacity = vector.capacity();
+        if (estimatedSize > capacity + capacity / 2)
+            vector.reserveCapacity(estimatedSize);
+    }
 
-    static std::optional<LineLayoutResult::InlineContentEnding> inlineContentEnding(const Line::Result&);
+    NODELETE static LineEndingTruncationPolicy lineEndingTruncationPolicy(const Style::ComputedStyle& rootStyle, size_t numberOfContentfulLines, std::optional<size_t> numberOfVisibleLinesAllowed, bool currentLineIsContentful);
 
-    bool NODELETE shouldDiscardRemainingContentInBlockDirection() const;
+    NODELETE static std::optional<LineLayoutResult::InlineContentEnding> inlineContentEnding(const LineResult&);
+
+    NODELETE bool shouldDiscardRemainingContentInBlockDirection() const;
+
+    // numberOfPrecedingLines: the lines before this one in a layout that does not go through the layout state's line count
+    // (the content constrainer lays out the whole content on its own). By default the lines laid out so far are used.
+    std::optional<BlockOverflowEllipsis> blockEllipsisForLine(std::optional<size_t> numberOfPrecedingLines = { }) const;
 
 private:
-    bool isAtSoftWrapOpportunity(const InlineItem& previous, const InlineItem& next) const;
+    bool isAtSoftWrapOpportunity(const InlineItem& previous, const InlineItem& next, std::optional<IntrinsicWidthMode>) const;
 
     const InlineFormattingContext& formattingContext() const LIFETIME_BOUND { return m_inlineFormattingContext; }
 
@@ -81,5 +99,3 @@ private:
 };
 
 }
-}
-

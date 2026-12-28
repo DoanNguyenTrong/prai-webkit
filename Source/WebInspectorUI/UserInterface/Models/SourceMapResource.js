@@ -35,6 +35,7 @@ WI.SourceMapResource = class SourceMapResource extends WI.Resource
         this._sourceMap = sourceMap;
         this._inlineContent = inlineContent || null;
         this._ignored = ignored || false;
+        this._statementBoundaryPositions = null;
 
         var inheritedMIMEType = this._sourceMap.originalSourceCode instanceof WI.Resource ? this._sourceMap.originalSourceCode.syntheticMIMEType : null;
 
@@ -114,7 +115,7 @@ WI.SourceMapResource = class SourceMapResource extends WI.Resource
             // Force inline content to be asynchronous to match the expected load pattern.
             // FIXME: We don't know the MIME-type for inline content. Guess by analyzing the content?
             // Returns a promise.
-            return Promise.resolve().then(sourceMapResourceLoaded.bind(this, {content: this._inlineContent, mimeType: this.mimeType, statusCode: 200}));
+            return Promise.resolve().then(sourceMapResourceLoaded.bind(this, {content: this._inlineContent, mimeType: this.mimeType, status: 200}));
         }
 
         function sourceMapResourceNotAvailable(error, content, mimeType, statusCode)
@@ -130,19 +131,19 @@ WI.SourceMapResource = class SourceMapResource extends WI.Resource
 
         function sourceMapResourceLoadError(error)
         {
-            console.error(error || "There was an unknown error calling Network.loadResource.");
+            WI.reportInternalError(error || "There was an unknown error calling Network.loadResource.");
             this.markAsFailed();
             return Promise.resolve({error: WI.UIString("An error occurred trying to load the resource.")});
         }
 
         function sourceMapResourceLoaded(parameters)
         {
-            var {error, content, mimeType, statusCode} = parameters;
+            let {error, content, mimeType, status: statusCode} = parameters;
 
             var base64encoded = false;
 
             if (statusCode >= 400 || error)
-                return sourceMapResourceNotAvailable(error, content, mimeType, statusCode);
+                return sourceMapResourceNotAvailable.call(this, error, content, mimeType, statusCode);
 
             // FIXME: Add support for picking the best MIME-type. Right now the file extension is the best bet.
             // The constructor set MIME-type based on the file extension and we ignore mimeType here.
@@ -157,7 +158,8 @@ WI.SourceMapResource = class SourceMapResource extends WI.Resource
             });
         }
 
-        if (!this._target.hasCommand("Network.loadResource"))
+        let target = WI.networkManager.networkTargetForCommand(this._target, "Network.loadResource");
+        if (!target.hasCommand("Network.loadResource"))
             return sourceMapResourceLoadError.call(this);
 
         var frameIdentifier = null;
@@ -167,15 +169,18 @@ WI.SourceMapResource = class SourceMapResource extends WI.Resource
         if (!frameIdentifier)
             frameIdentifier = WI.networkManager.mainFrame ? WI.networkManager.mainFrame.id : "";
 
-        return this._target.NetworkAgent.loadResource(frameIdentifier, this.url).then(sourceMapResourceLoaded.bind(this)).catch(sourceMapResourceLoadError.bind(this));
+        return target.NetworkAgent.loadResource(frameIdentifier, this.url).then(sourceMapResourceLoaded.bind(this)).catch(sourceMapResourceLoadError.bind(this));
     }
 
     createSourceCodeLocation(lineNumber, columnNumber)
     {
         // SourceCodeLocations are always constructed with raw resources and raw locations. Lookup the raw location.
-        let [generatedLine, generatedColumn] = this._sourceMap.findGeneratedPosition(this.url, lineNumber);
+        let generatedPosition = this._sourceMap.findGeneratedPosition(this.url, lineNumber, columnNumber);
+        if (!generatedPosition)
+            return null;
+        let [generatedLine, generatedColumn] = generatedPosition;
 
-        // If the raw location is an inline script we need to include that offset.
+        // Keep in sync with `WI.SourceCodeLocation.prototype.resolveMappedLocation`.
         var originalSourceCode = this._sourceMap.originalSourceCode;
         if (originalSourceCode instanceof WI.Script) {
             if (!generatedLine)
@@ -184,7 +189,7 @@ WI.SourceMapResource = class SourceMapResource extends WI.Resource
         }
 
         // Create the SourceCodeLocation and since we already know the the mapped location set it directly.
-        let location = originalSourceCode.createSourceCodeLocation(generatedLine, generatedColumn);
+        let location = originalSourceCode.createSourceMapSourceCodeLocation(generatedLine, generatedColumn);
         location._setMappedLocation(this, lineNumber, columnNumber);
         return location;
     }
@@ -195,6 +200,74 @@ WI.SourceMapResource = class SourceMapResource extends WI.Resource
         // However, we can provide the most accurate mapped locations in construction.
         var startSourceCodeLocation = this.createSourceCodeLocation(textRange.startLine, textRange.startColumn);
         var endSourceCodeLocation = this.createSourceCodeLocation(textRange.endLine, textRange.endColumn);
+        // An end past the last mapping has no generated location, so use the other end.
+        startSourceCodeLocation ??= this.createSourceCodeLocation(textRange.endLine, textRange.endColumn);
+        endSourceCodeLocation ??= this.createSourceCodeLocation(textRange.startLine, textRange.startColumn);
+        if (!startSourceCodeLocation || !endSourceCodeLocation)
+            return null;
         return new WI.SourceCodeTextRange(this._sourceMap.originalSourceCode, startSourceCodeLocation, endSourceCodeLocation);
+    }
+
+    get statementBoundaryPositions()
+    {
+        return this._statementBoundaryPositions;
+    }
+
+    updateStatementBoundaryPositionsIfNeeded()
+    {
+        if (this._statementBoundaryPositions)
+            return;
+
+        this._statementBoundaryPositions = [];
+
+        let fileExtensionForMIMEType = WI.fileExtensionForMIMEType(this.mimeTypeComponents.type);
+        if (!this.isScript && fileExtensionForMIMEType !== "js" && fileExtensionForMIMEType !== "jsx")
+            return;
+
+        this.requestScriptSyntaxTree((syntaxTree) => {
+            if (!syntaxTree?.parsedSuccessfully)
+                return;
+
+            let boundaries = [];
+            function addBoundary(position) {
+                if (!position)
+                    return;
+
+                let index = insertionIndexForObjectInListSortedByFunction(position, boundaries, WI.SourceCodePosition.compare);
+                if (index >= boundaries.length || !position.equals(boundaries[index]))
+                    boundaries.splice(index, 0, position);
+            }
+
+            syntaxTree.forEachNode((node) => {
+                if (WI.ScriptSyntaxTree.BoundaryNodeTypes.has(node.type))
+                    addBoundary(node.startPosition);
+
+                if (node.type === WI.ScriptSyntaxTree.NodeType.VariableDeclaration) {
+                    for (let declaration of node.declarations.slice(1))
+                        addBoundary(declaration.startPosition);
+                } else if (node.type === WI.ScriptSyntaxTree.NodeType.DoWhileStatement)
+                    addBoundary(node.test.startPosition);
+
+                if (node.type === WI.ScriptSyntaxTree.NodeType.FunctionDeclaration || node.type === WI.ScriptSyntaxTree.NodeType.FunctionExpression || node.type === WI.ScriptSyntaxTree.NodeType.ArrowFunctionExpression) {
+                    if (node.body?.type === WI.ScriptSyntaxTree.NodeType.BlockStatement) {
+                        if (node.body.endPosition.columnNumber)
+                            addBoundary(node.body.endPosition.offsetColumn(-1));
+                        else
+                            addBoundary(node.body.endPosition);
+                    }
+                }
+            });
+            this._statementBoundaryPositions = boundaries;
+        });
+    }
+
+    // Protected
+
+    sourceTypeForScriptSyntaxTree()
+    {
+        // Most tools that produce source maps almost always use modules,
+        // which are (mostly) a superset of classic-script parsing,
+        // so maximize the chance the original content parses successfully.
+        return WI.Script.SourceType.Module;
     }
 };

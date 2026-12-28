@@ -33,11 +33,11 @@
 #include "gluContextInfo.hpp"
 #include "glwFunctions.hpp"
 #include "glwEnums.hpp"
-#include "deMemory.h"
 #include "rrFragmentOperations.hpp"
 #include "rrRenderer.hpp"
 
 #include <cstdint>
+#include <cstring>
 
 namespace sglr
 {
@@ -2775,7 +2775,7 @@ void ReferenceContext::bufferData(uint32_t target, intptr_t size, const void *da
     DE_ASSERT((intptr_t)(int)size == size);
     buffer->setStorage((int)size);
     if (data)
-        deMemcpy(buffer->getData(), data, (int)size);
+        std::memcpy(buffer->getData(), data, static_cast<size_t>(size));
 }
 
 void ReferenceContext::bufferSubData(uint32_t target, intptr_t offset, intptr_t size, const void *data)
@@ -2788,7 +2788,7 @@ void ReferenceContext::bufferSubData(uint32_t target, intptr_t offset, intptr_t 
     RC_IF_ERROR(!buffer, GL_INVALID_OPERATION, RC_RET_VOID);
     RC_IF_ERROR((int)(offset + size) > buffer->getSize(), GL_INVALID_VALUE, RC_RET_VOID);
 
-    deMemcpy(buffer->getData() + offset, data, (int)size);
+    std::memcpy(buffer->getData() + offset, data, static_cast<size_t>(size));
 }
 
 void ReferenceContext::clearColor(float red, float green, float blue, float alpha)
@@ -3659,8 +3659,9 @@ void ReferenceContext::clear(uint32_t buffers)
             rr::getSubregion(stencilBuf, stencilArea.x(), stencilArea.y(), stencilArea.z(), stencilArea.w()));
         int stencilBits = getNumStencilBits(stencilBuf.raw().getFormat());
         int stencil     = maskStencil(stencilBits, m_clearStencil);
+        uint32_t mask   = deBitMask32(0, stencilBits);
 
-        if ((m_stencil[rr::FACETYPE_FRONT].writeMask & ((1u << stencilBits) - 1u)) != ((1u << stencilBits) - 1u))
+        if ((m_stencil[rr::FACETYPE_FRONT].writeMask & mask) != mask)
         {
             // Slow path where depth or stencil is masked out in write.
             for (int y = 0; y < access.raw().getDepth(); y++)
@@ -4042,7 +4043,7 @@ void ReferenceContext::uniformv(int32_t location, glu::DataType type, int32_t co
     {
         const int scalarSize = glu::getDataTypeScalarSize(type);
         DE_ASSERT(scalarSize * sizeof(uint32_t) <= sizeof(uniforms[location].value));
-        deMemcpy(&uniforms[location].value, v, scalarSize * (int)sizeof(uint32_t));
+        std::memcpy(&uniforms[location].value, v, scalarSize * sizeof(uint32_t));
     }
 }
 
@@ -5323,7 +5324,7 @@ void TextureCube::updateView(tcu::Sampler::DepthStencilMode mode)
     const int baseLevel = getBaseLevel();
     const tcu::ConstPixelBufferAccess *faces[tcu::CUBEFACE_LAST];
 
-    deMemset(&faces[0], 0, sizeof(faces));
+    std::memset(&faces[0], 0, sizeof(faces));
 
     if (isComplete())
     {

@@ -27,6 +27,7 @@
 #include "SVGStringList.h"
 
 #include "SVGParserUtilities.h"
+#include <wtf/Borrow.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringParsingBuffer.h>
 
@@ -36,10 +37,13 @@ void SVGStringList::setFromCommaSeparatedTokens(StringView string)
 {
     m_delimiter = ',';
     clearItems();
-    parseCommaSeparatedTokens(string);
 
-    if (m_items.isEmpty())
-        m_items.append(emptyString());
+    // A null string means the attribute was removed, so the list stays empty. An empty string
+    // parses as one empty token.
+    if (string.isNull())
+        return;
+
+    parseCommaSeparatedTokens(string);
 }
 
 void SVGStringList::setFromSpaceSeparatedTokens(StringView string)
@@ -47,9 +51,6 @@ void SVGStringList::setFromSpaceSeparatedTokens(StringView string)
     m_delimiter = ' ';
     clearItems();
     parseSpaceSeparatedTokens(string);
-
-    if (m_items.isEmpty())
-        m_items.append(emptyString());
 }
 
 // FIXME: This should use a general-purpose WTF space-separated token parser. https://webkit.org/b/312153
@@ -87,7 +88,7 @@ void SVGStringList::parseSpaceSeparatedTokens(StringView data)
 String SVGStringList::valueAsString() const
 {
     auto delimiter = m_delimiter == ',' ? ", "_s : " "_s;
-    return makeString(interleave(m_items, delimiter));
+    return makeString(interleave(borrow(m_items), delimiter));
 }
 
 }

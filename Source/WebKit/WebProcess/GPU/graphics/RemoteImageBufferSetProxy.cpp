@@ -42,7 +42,7 @@ class RemoteImageBufferSetProxyFlushFence : public ThreadSafeRefCounted<RemoteIm
     WTF_MAKE_NONCOPYABLE(RemoteImageBufferSetProxyFlushFence);
     WTF_MAKE_TZONE_ALLOCATED_INLINE(RemoteImageBufferSetProxyFlushFence);
 public:
-    static Ref<RemoteImageBufferSetProxyFlushFence> NODELETE create(RenderingUpdateID renderingUpdateID, Seconds timeoutDuration)
+    NODELETE static Ref<RemoteImageBufferSetProxyFlushFence> create(RenderingUpdateID renderingUpdateID, Seconds timeoutDuration)
     {
         return adoptRef(*new RemoteImageBufferSetProxyFlushFence { renderingUpdateID, timeoutDuration });
     }
@@ -69,7 +69,7 @@ public:
         return std::exchange(m_handles, std::nullopt);
     }
 
-    RenderingUpdateID NODELETE renderingUpdateID() const { return m_renderingUpdateID; }
+    NODELETE RenderingUpdateID renderingUpdateID() const { return m_renderingUpdateID; }
 
 private:
     RemoteImageBufferSetProxyFlushFence(RenderingUpdateID renderingUpdateID, Seconds timeoutDuration)
@@ -122,7 +122,7 @@ ALWAYS_INLINE auto RemoteImageBufferSetProxy::send(T&& message)
     auto result = connection->send(std::forward<T>(message), identifier());
     if (result != IPC::Error::NoError) [[unlikely]] {
         RELEASE_LOG(RemoteLayerBuffers, "RemoteImageBufferSetProxy::send - failed, name:%" PUBLIC_LOG_STRING ", error:%" PUBLIC_LOG_STRING,
-            IPC::description(T::name()).characters(), IPC::errorAsString(result).characters());
+            IPC::description(T::name()), IPC::errorAsString(result));
         didBecomeUnresponsive();
     }
     return result;
@@ -142,12 +142,12 @@ ALWAYS_INLINE auto RemoteImageBufferSetProxy::sendSync(T&& message)
     RefPtr remoteRenderingBackendProxy = m_remoteRenderingBackendProxy.get();
     if (!remoteRenderingBackendProxy) [[unlikely]] {
         RELEASE_LOG(RemoteLayerBuffers, "[renderingBackend was deleted] Proxy::sendSync - failed, name:%" PUBLIC_LOG_STRING ", error:%" PUBLIC_LOG_STRING,
-            IPC::description(T::name()).characters(), IPC::errorAsString(result.error()).characters());
+            IPC::description(T::name()), IPC::errorAsString(result.error()));
         return result;
     }
 
     RELEASE_LOG(RemoteLayerBuffers, "[renderingBackend=%" PRIu64 "] Proxy::sendSync - failed, name:%" PUBLIC_LOG_STRING ", error:%" PUBLIC_LOG_STRING,
-        remoteRenderingBackendProxy->renderingBackendIdentifier().toUInt64(), IPC::description(T::name()).characters(), IPC::errorAsString(result.error()).characters());
+        remoteRenderingBackendProxy->renderingBackendIdentifier().toUInt64(), IPC::description(T::name()), IPC::errorAsString(result.error()));
     didBecomeUnresponsive();
 
     return result;
@@ -253,8 +253,13 @@ std::unique_ptr<ThreadSafeImageBufferSetFlusher> RemoteImageBufferSetProxy::flus
         return nullptr;
     Ref pendingFlush = RemoteImageBufferSetProxyFlushFence::create(m_remoteRenderingBackendProxy->renderingUpdateID(), connection->defaultTimeoutDuration());
 
-    sendWithAsyncReply(Messages::RemoteImageBufferSet::EndPrepareForDisplay(m_remoteRenderingBackendProxy->renderingUpdateID()), [pendingFlush, generation = m_generation](ImageBufferSetPrepareBufferForDisplayOutputData outputData, RenderingUpdateID renderingUpdateID) {
+    sendWithAsyncReply(Messages::RemoteImageBufferSet::EndPrepareForDisplay(m_remoteRenderingBackendProxy->renderingUpdateID()), [protectedThis = Ref { *this }, pendingFlush, generation = m_generation](ImageBufferSetPrepareBufferForDisplayOutputData outputData, RenderingUpdateID renderingUpdateID) {
         RELEASE_ASSERT(!isMainRunLoop());
+
+        if (outputData.displayRequirement == SwapBuffersDisplayRequirement::NeedsFullDisplay) {
+            Locker locker { protectedThis->m_lock };
+            protectedThis->m_remoteFrontBufferIsMissing = true;
+        }
 
         BufferSetBackendHandle handle;
         handle.bufferHandle = WTF::move(outputData.backendHandle);
@@ -287,14 +292,18 @@ void RemoteImageBufferSetProxy::willPrepareForDisplay()
     if (m_remoteNeedsConfigurationUpdate) {
         send(Messages::RemoteImageBufferSet::UpdateConfiguration(m_configuration));
         ImageBufferParameters parameters { m_configuration.logicalSize, m_configuration.resolutionScale, m_configuration.colorSpace, m_configuration.bufferFormat, m_configuration.renderingPurpose };
-        auto transform = ImageBufferBackend::calculateBaseTransform(ImageBuffer::backendParameters(parameters));
-        m_context.emplace(m_configuration.colorSpace, m_configuration.contentsFormat, m_configuration.renderingMode, FloatRect { { }, m_configuration.logicalSize }, transform, m_contextIdentifier, *renderingBackend);
+        auto transform = ImageBufferBackend::calculateBaseTransform(parameters);
+        m_context.emplace(FloatRect { { }, m_configuration.logicalSize }, transform, m_configuration.colorSpace, m_configuration.contentsFormat, m_configuration.renderingMode, m_contextIdentifier, *renderingBackend);
     }
     m_remoteNeedsConfigurationUpdate = false;
+#if ENABLE(MODEL_PROCESS) && ENABLE(SPATIAL_PORTAL)
+    sendExternalReadTokenIfNeeded();
+#endif
 
     Locker locker { m_lock };
 
     m_prepareForDisplayIsPending = true;
+    m_remoteFrontBufferIsMissing = false;
 }
 
 void RemoteImageBufferSetProxy::setNeedsDisplay()
@@ -303,16 +312,29 @@ void RemoteImageBufferSetProxy::setNeedsDisplay()
         client->setNeedsDisplay();
 }
 
+bool RemoteImageBufferSetProxy::remoteFrontBufferIsMissing()
+{
+    Locker locker { m_lock };
+    return m_remoteFrontBufferIsMissing;
+}
+
 void RemoteImageBufferSetProxy::disconnect()
 {
     Locker locker { m_lock };
     m_prepareForDisplayIsPending = false;
+    // The remote buffers went away with the connection. Mark the front buffer missing so that the first
+    // prepare on the new connection repaints the whole layer, even if the dirty region from
+    // gpuProcessConnectionWasDestroyed() was already consumed by a rendering update on the old connection.
+    m_remoteFrontBufferIsMissing = true;
     m_generation++;
     m_remoteNeedsConfigurationUpdate = true;
+#if ENABLE(MODEL_PROCESS) && ENABLE(SPATIAL_PORTAL)
+    m_remoteNeedsExternalReadTokenUpdate = !!m_externalReadToken;
+#endif
     m_context = std::nullopt;
 }
 
-GraphicsContext& RemoteImageBufferSetProxy::context()
+GraphicsContext& RemoteImageBufferSetProxy::context() LIFETIME_BOUND
 {
     RELEASE_ASSERT(m_context);
     return *m_context;
@@ -333,6 +355,59 @@ std::optional<WebCore::DynamicContentScalingDisplayList> RemoteImageBufferSetPro
 }
 #endif
 
+std::optional<RemoteRenderingBackendIdentifier> RemoteImageBufferSetProxy::renderingBackendIdentifier() const
+{
+    if (RefPtr renderingBackend = m_remoteRenderingBackendProxy)
+        return renderingBackend->renderingBackendIdentifier();
+    return std::nullopt;
+}
+
+#if ENABLE(MODEL_PROCESS) && ENABLE(SPATIAL_PORTAL)
+bool RemoteImageBufferSetProxy::isClosed()
+{
+    Locker locker { m_lock };
+    return m_closed;
+}
+
+void RemoteImageBufferSetProxy::sendExternalReadTokenIfNeeded()
+{
+    if (!m_remoteNeedsExternalReadTokenUpdate || !m_externalReadToken || isClosed() || !connection())
+        return;
+
+    if (send(Messages::RemoteImageBufferSet::SetExternalReadToken(m_externalReadToken.asOptional())) == IPC::Error::NoError)
+        m_remoteNeedsExternalReadTokenUpdate = false;
+}
+
+void RemoteImageBufferSetProxy::retainExternalReadToken()
+{
+    if (!m_externalReadUseCount++) {
+        m_externalReadToken = WTF::UUID::createVersion4();
+        m_remoteNeedsExternalReadTokenUpdate = true;
+    }
+    sendExternalReadTokenIfNeeded();
+}
+
+void RemoteImageBufferSetProxy::releaseExternalReadToken()
+{
+    ASSERT(m_externalReadUseCount);
+    if (--m_externalReadUseCount)
+        return;
+
+    m_externalReadToken.reset();
+    m_remoteNeedsExternalReadTokenUpdate = false;
+    if (!isClosed() && connection())
+        send(Messages::RemoteImageBufferSet::SetExternalReadToken(std::nullopt));
+}
+
+std::optional<WTF::UUID> RemoteImageBufferSetProxy::externalReadToken()
+{
+    if (isClosed())
+        return std::nullopt;
+
+    sendExternalReadTokenIfNeeded();
+    return m_externalReadToken.asOptional();
+}
+#endif
 
 } // namespace WebKit
 

@@ -41,9 +41,6 @@ class ResourceRequest;
 struct FetchOptions;
 
 struct ServiceWorkerRoutePattern {
-    ServiceWorkerRoutePattern isolatedCopy() &&;
-    ServiceWorkerRoutePattern isolatedCopy() const &;
-
     using Component = String;
 
     bool shouldIgnoreCase { false };
@@ -60,8 +57,6 @@ struct ServiceWorkerRoutePattern {
 struct ServiceWorkerRouteCondition {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(ServiceWorkerRouteCondition);
 
-    ServiceWorkerRouteCondition isolatedCopy() &&;
-    ServiceWorkerRouteCondition isolatedCopy() const &;
     ServiceWorkerRouteCondition copy() const;
 
     std::optional<ServiceWorkerRoutePattern> urlPattern;
@@ -81,17 +76,13 @@ struct ServiceWorkerRoute {
     RouterSource source;
 
     ServiceWorkerRoute copy() const { return { condition.copy(), source }; }
-    ServiceWorkerRoute isolatedCopy() &&;
-    ServiceWorkerRoute isolatedCopy() const &;
 };
 
-std::optional<size_t> NODELETE countRouterInnerConditions(const ServiceWorkerRouteCondition&, size_t result, size_t depth);
+NODELETE std::optional<size_t> countRouterInnerConditions(const ServiceWorkerRouteCondition&, size_t result, size_t depth);
 std::optional<ExceptionData> validateServiceWorkerRoute(ServiceWorkerRoute&);
-
-#if PLATFORM(COCOA)
-bool isRegexpMatching(const String& pattern, StringView value, bool shouldIgnoreCase);
-#endif
 
 bool matchRouterCondition(const ServiceWorkerRouteCondition&, const FetchOptions&, const ResourceRequest&, bool isServiceWorkerRunning);
 
 } // namespace WebCore
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::ServiceWorkerRoutePattern> = true;

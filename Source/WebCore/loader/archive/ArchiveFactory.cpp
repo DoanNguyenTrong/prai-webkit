@@ -38,6 +38,7 @@
 #include "MHTMLArchive.h"
 #endif
 
+#include <wtf/Borrow.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
 #include <wtf/NeverDestroyed.h>
@@ -46,8 +47,8 @@
 
 namespace WebCore {
 
-typedef RefPtr<Archive> RawDataCreationFunction(const URL&, FragmentedSharedBuffer&);
-typedef HashMap<String, RawDataCreationFunction*, ASCIICaseInsensitiveHash> ArchiveMIMETypesMap;
+using RawDataCreationFunction = RefPtr<Archive>(const URL&, FragmentedSharedBuffer&);
+using ArchiveMIMETypesMap = HashMap<String, RawDataCreationFunction*, ASCIICaseInsensitiveHash>;
 
 // The create functions in the archive classes return RefPtr to concrete subclasses
 // of Archive. This adaptor makes the functions have a uniform return type.
@@ -97,7 +98,7 @@ RefPtr<Archive> ArchiveFactory::create(const URL& url, FragmentedSharedBuffer* d
 
 void ArchiveFactory::registerKnownArchiveMIMETypes(HashSet<String, ASCIICaseInsensitiveHash>& mimeTypes)
 {
-    for (auto& mimeType : archiveMIMETypes().keys())
+    for (auto& mimeType : borrow(archiveMIMETypes()).keys())
         mimeTypes.add(mimeType);
 }
 

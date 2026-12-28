@@ -11,7 +11,7 @@ background-image: none
 background-origin: padding-box
 background-repeat: repeat
 background-size: auto
-baseline-shift: baseline
+baseline-shift: 0px
 border-bottom-color: rgb(0, 0, 0)
 border-bottom-left-radius: 0px
 border-bottom-right-radius: 0px
@@ -104,6 +104,7 @@ grid-template-rows: none
 hanging-punctuation: none
 height: 100px
 hyphenate-character: auto
+hyphenate-limit-lines: no-limit
 image-rendering: auto
 justify-content: normal
 justify-items: normal
@@ -197,7 +198,6 @@ transition-property: all
 transition-timing-function: ease
 unicode-bidi: normal
 vector-effect: none
-vertical-align: baseline
 visibility: visible
 widows: 2
 width: 50%
@@ -223,10 +223,8 @@ zoom: 1
 -webkit-font-smoothing: auto
 -webkit-hyphenate-limit-after: auto
 -webkit-hyphenate-limit-before: auto
--webkit-hyphenate-limit-lines: no-limit
 -webkit-line-align: none
 -webkit-line-box-contain: block inline replaced
--webkit-line-clamp: none
 -webkit-line-grid: none
 -webkit-line-snap: none
 -webkit-locale: auto

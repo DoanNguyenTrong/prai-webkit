@@ -1,144 +1,36 @@
 ================
-WebKitGTK 2.54.5
+WebKitGTK 2.55.2
 ================
 
-What's new in WebKitGTK 2.54.5?
+What's new in WebKitGTK 2.55.2?
 
-  - Add missing PGO instrumentation for the Skia graphics library.
-  - Fix font optical sizing not being applied.
-  - Fix jitter in WebXR experiences caused by incorrect repeated calls to
-    xrLocateViews().
-  - Fix collapsed table borders not being painted when CSS zoom makes them
-    thinner than half a pixel.
-  - Fix loading of media content over custom URI schemes.
-  - Fix video playback on rts.ch.
-  - Fix emission of the PropertyChanged AT-SPI accessibility signal.
-  - Fix the build on BSD.
+  - Enable GPU process by default for WebGL.
+  - Make it possible to start a rendering update when the previous one is still being
+    composited.
+  - Add User-Agent quirk for PrimeVideo.
+  - Fix rendering glitches when running in fullscreen mode.
+  - Use the actual monitor refresh rate when available for the timer based vblank
+    monitor.
   - Fix several crashes and rendering issues.
 
 ================
-WebKitGTK 2.54.4
+WebKitGTK 2.55.1
 ================
 
-What's new in WebKitGTK 2.54.4?
+What's new in WebKitGTK 2.55.1?
 
-  - Handle setting the GTK_INPUT_HINT_NO_SPELLCHECK when the spell checking
-    input hint is not set for input elements.
-  - Ensure that the on-screen keyboard is correctly requested when using
-    GTK 4.14 and newer.
-  - Improve memory usage when reading WebSocket incoming data blobs into
-    ArrayBuffer.
-  - Improve handling of critical memory pressure conditions.
-  - Workaround GL/EGL fence file descriptor leak in certain versions of the
-    Nvidia proprietary GPU driver.
-  - Fix fullscreen video playback in Reddit and potentially other video sites.
-  - Fix gamepad input not delivered when web views are mapped and visible,
-    but not focused.
-  - Fix the build with release logging disabled.
-  - Fix the build when using the bundled libsysprof-capture library.
+  - Remove texture mapper support.
+  - Send OffscreenCanvas buffers to the compositor thread without going through the
+    main thread.
+  - Avoid LCD text on transparent tiles.
+  - Paint the areas of the layer not covered due to tiles not yet ready, with the layer
+    background color.
+  - Improve tile coverage computation taking into account the scroll direction.
+  - Improve scrolling by reducing locks held by layers.
+  - Add a setting to show the on-screen keyboard again when the view gets the focus back.
+  - Add API to support Global Privacy Control (GPC) signalling.
+  - Fix reddit.com videos when fullscreened.
   - Fix several crashes and rendering issues.
-
-================
-WebKitGTK 2.54.3
-================
-
-What's new in WebKitGTK 2.54.3?
-
-  - Add User-Agent quirk for XBox Play.
-  - Fix usage of pre-warmed Web content processes.
-  - Reduce video format conversions when using the DMA-BUF video sink.
-  - Improve handling of text input methods focus handling.
-  - Improve handling of surrounding text for input methods.
-  - Fix CSS SVG image cursor scaling.
-  - Fix north and west face gamepad buttons that were swapped.
-  - Improve gamepad input latency.
-  - Support usage of GStreamer 1.28.
-  - Fix build issues with GCC 16.
-  - Fix several crashes and rendering issues.
-
-================
-WebKitGTK 2.54.2
-================
-
-What's new in WebKitGTK 2.54.2?
-
-  - Fix performance when compositing layers with backdrop filters.
-  - Fix prewarmed web process leak when they are rejected due to sandboxing.
-  - Release suspended pages and idle processes on memory pressure.
-  - Bind /dev/dxg in the bubblewrap sandbox.
-  - Notify input method about cursor area or surrounding text after a re-focus.
-  - Clear input method composition underlines before adding new ones.
-  - Do not enable input method for read-only text fields.
-  - Update the input method state when readonly changes on the focused element.
-  - Add User-Agent quirk for OrangeTV.
-  - Fix several crashes and rendering issues.
-
-================
-WebKitGTK 2.54.1
-================
-
-What's new in WebKitGTK 2.54.1?
-
-  - Allow pasting in-memory image data from clipboard.
-  - Add User-Agent quirk for Amazon Luna.
-  - Align the filter surface with the device pixel grid.
-  - Fix rendering of scaled or transformed no-repeat background images.
-  - Fix rendering of preserve-3d layers when a layer crosses the camera plane.
-  - Fix SkiaCompositingLayer filter rendering under transforms.
-  - Do not rasterize the part of a tile that the clip drops.
-  - Skip non-composited frames when damage is empty.
-  - Fix text deleted by input method delete-surrounding in contenteditable.
-  - Fix several crashes and rendering issues.
-
-================
-WebKitGTK 2.54.0
-================
-
-What's new in WebKitGTK 2.54.0?
-
-  - Fix contents being y-flipped on GTK3 when using SHM or GBM mapped buffers.
-  - Take into account the layer transform when deciding the sampling options of compositing tiles.
-  - Fix clipping of single child layer which has filter outsets.
-  - Fix several crashes and rendering issues.
-
-=================
-WebKitGTK 2.53.92
-=================
-
-What's new in WebKitGTK 2.53.92?
-
-  - Fix opacity animation not damaging descendant layers.
-  - Fix expiration date of favicons in the icon database.
-  - Fix webkit_web_view_get_tls_info() that sometimes returned FALSE for valid HTTPS connections.
-  - Fix documentation of webkit_web_view_call_async_javascript_function.
-  - Use a Chrome user agent for PrimeVideo.
-  - Fix the build with USE_SPIEL=ON.
-  - Fix several crashes and rendering issues.
-
-=================
-WebKitGTK 2.53.91
-=================
-
-What's new in WebKitGTK 2.53.91?
-
-  - Handle video orientation in skia compositor.
-  - Do not use cached credentials when Authorization header is present.
-  - Fix scrollbar rendering issues due to incorrect damage.
-  - Add log fallback when journald is not reachable
-  - Fix several crashes and rendering issues.
-
-=================
-WebKitGTK 2.53.90
-=================
-
-What's new in WebKitGTK 2.53.90?
-
-  - Do not support rendering tiles in the main thread in accelerated compositing mode.
-  - Add magnification property to WebKitWebView to handle visual scaling.
-  - Add new API to allow setting a per-navigation custom User-Agent to WebKitWebsitePolicies.
-  - Improved platform media queries to handle prefers reduced motion, high contrast and dark theme.
-  - Fix several crashes and rendering issues.
-  - Translation updates: Brazilian Portuguese, Slovenian.
 
 ================
 WebKitGTK 2.53.4

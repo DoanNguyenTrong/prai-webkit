@@ -39,7 +39,6 @@
 #include "ModelProcessProxyMessages.h"
 #include "WebPageProxyMessages.h"
 #include "WebProcessPoolMessages.h"
-#include <WebCore/CommonAtomStrings.h>
 #include <WebCore/LogInitialization.h>
 #include <WebCore/MemoryRelease.h>
 #include <wtf/CallbackAggregator.h>
@@ -82,6 +81,11 @@ ModelProcess::ModelProcess(AuxiliaryProcessInitializationParameters&& parameters
 }
 
 ModelProcess::~ModelProcess() = default;
+
+const IPC::MessageTable& ModelProcess::messageTable() const
+{
+    return IPC::modelProcessMessageTable();
+}
 
 void ModelProcess::createModelConnectionToWebProcess(
     WebCore::ProcessIdentifier identifier,
@@ -129,6 +133,11 @@ void ModelProcess::sharedPreferencesForWebProcessDidChange(WebCore::ProcessIdent
     completionHandler();
 }
 
+void ModelProcess::securityFlagsDidChange(SecurityFlags::Storage&& securityFlags)
+{
+    SecurityFlags::Storage::update(WTF::move(securityFlags));
+}
+
 void ModelProcess::removeModelConnectionToWebProcess(ModelConnectionToWebProcess& connection)
 {
     RELEASE_LOG(Process, "%p - ModelProcess::removeModelConnectionToWebProcess: processIdentifier=%" PRIu64, this, connection.webProcessIdentifier().toUInt64());
@@ -148,7 +157,7 @@ bool ModelProcess::shouldTerminate()
 
 bool ModelProcess::canExitUnderMemoryPressure() const
 {
-    ASSERT(isMainRunLoop());
+    RELEASE_ASSERT(isMainRunLoop());
     for (auto& webProcessConnection : m_webProcessConnections.values()) {
         if (!webProcessConnection->allowsExitUnderMemoryPressure())
             return false;
@@ -167,7 +176,7 @@ void ModelProcess::tryExitIfUnusedAndUnderMemoryPressure()
 
 void ModelProcess::tryExitIfUnused()
 {
-    ASSERT(isMainRunLoop());
+    RELEASE_ASSERT(isMainRunLoop());
     if (!canExitUnderMemoryPressure()) {
         m_idleExitTimer.stop();
         return;
@@ -206,6 +215,7 @@ void ModelProcess::initializeModelProcess(ModelProcessCreationParameters&& param
 {
     CompletionHandlerCallingScope callCompletionHandler(WTF::move(completionHandler));
 
+    SecurityFlags::Storage::update(WTF::move(parameters.securityFlags));
     m_debugEntityMemoryLimit = parameters.debugEntityMemoryLimit;
     m_debugImmersiveEntityMemoryLimit = parameters.debugImmersiveEntityMemoryLimit;
 #if HAVE(CORE_RE)
@@ -214,8 +224,12 @@ void ModelProcess::initializeModelProcess(ModelProcessCreationParameters&& param
 
     applyProcessCreationParameters(WTF::move(parameters.auxiliaryProcessParameters));
     RELEASE_LOG(Process, "%p - ModelProcess::initializeModelProcess:", this);
+
+#if ENABLE(LOGD_BLOCKING_IN_WEBCONTENT)
+    initializeLogForwarding(parameters.isDebugLoggingEnabled);
+#endif
+
     WTF::Thread::setCurrentThreadIsUserInitiated();
-    WebCore::initializeCommonAtomStrings();
 
     auto& memoryPressureHandler = MemoryPressureHandler::singleton();
     memoryPressureHandler.setLowMemoryHandler([this] (Critical critical, Synchronous synchronous) {

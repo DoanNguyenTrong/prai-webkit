@@ -1,0 +1,3 @@
+
+PASS Draw order trumps z-index in hit testing.
+

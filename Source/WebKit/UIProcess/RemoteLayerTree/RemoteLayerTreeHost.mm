@@ -29,6 +29,7 @@
 #import "AuxiliaryProcessProxy.h"
 #import "LayerProperties.h"
 #import "Logging.h"
+#import "RemoteLayerBackingStorePropertiesUIProcess.h"
 #import "RemoteLayerTreeCommitBundle.h"
 #import "RemoteLayerTreeDrawingAreaProxy.h"
 #import "RemoteLayerTreePropertyApplier.h"
@@ -39,13 +40,15 @@
 #import "WebProcessProxy.h"
 #import "WindowKind.h"
 #import <QuartzCore/QuartzCore.h>
-#import <WebCore/DestinationColorSpace.h>
+#import <WebCore/ColorSpace.h>
 #import <WebCore/GraphicsContextCG.h>
 #import <WebCore/IOSurface.h>
+#import <WebCore/PlatformCALayerCocoa.h>
 #import <WebCore/PlatformLayer.h>
 #import <WebCore/ShareableBitmap.h>
 #import <WebCore/WebCoreCALayerExtras.h>
 #import <pal/spi/cocoa/QuartzCoreSPI.h>
+#import <wtf/Borrow.h>
 #import <wtf/TZoneMallocInlines.h>
 #import <wtf/cocoa/TypeCastsCocoa.h>
 
@@ -57,6 +60,12 @@
 #import <UIKit/UIView.h>
 #if ENABLE(MODEL_PROCESS)
 #import "PortalPresentationManagerProxy.h"
+#endif
+#if ENABLE(GAZE_GLOW_FOR_INTERACTION_REGIONS)
+#import "RemoteLayerTreeInteractionRegionLayers.h"
+#import "RemoteScrollingCoordinatorProxyIOS.h"
+#import "UIKitUtilities.h"
+#import "WKWebView.h"
 #endif
 #endif
 
@@ -70,14 +79,18 @@ using namespace WebCore;
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RemoteLayerTreeHost);
 
-RemoteLayerTreeHost::RemoteLayerTreeHost(RemoteLayerTreeDrawingAreaProxy& drawingArea)
+RemoteLayerTreeHost::RemoteLayerTreeHost(RemoteLayerTreeDrawingAreaProxy& drawingArea, Role role)
     : m_drawingArea(drawingArea)
+    , m_role(role)
 {
+#if PLATFORM(IOS_FAMILY)
+    ASSERT(role != Role::Mirror);
+#endif
 }
 
 RemoteLayerTreeHost::~RemoteLayerTreeHost()
 {
-    for (auto& delegate : m_animationDelegates.values())
+    for (auto& delegate : borrow(m_animationDelegates).values())
         [delegate.get() invalidate];
 
     clearLayers();
@@ -112,6 +125,71 @@ bool RemoteLayerTreeHost::cssUnprefixedBackdropFilterEnabled() const
     RefPtr page = drawingArea().page();
     return page && protect(page->preferences())->cssUnprefixedBackdropFilterEnabled();
 }
+
+#if ENABLE(GAZE_GLOW_FOR_INTERACTION_REGIONS)
+void RemoteLayerTreeHost::updateScrollViewsHidingInteractionRegions()
+{
+    m_mainScrollViewHidesInteractionRegions = false;
+    m_scrollViewsHidingInteractionRegions.clear();
+
+    RefPtr page = drawingArea().page();
+    if (!isPrimary() || !page)
+        return;
+
+    RetainPtr mainScrollView = [page->cocoaView() scrollView];
+    if ([mainScrollView _wk_isHidingInteractionRegions]) {
+        m_mainScrollViewHidesInteractionRegions = true;
+        return;
+    }
+
+    if (RefPtr scrollingCoordinator = dynamicDowncast<RemoteScrollingCoordinatorProxyIOS>(page->scrollingCoordinatorProxy()))
+        m_scrollViewsHidingInteractionRegions = scrollingCoordinator->scrollViewsHidingInteractionRegions();
+}
+
+bool RemoteLayerTreeHost::shouldDeferInteractionRegionUpdate(const RemoteLayerTreeNode& node) const
+{
+    if (m_mainScrollViewHidesInteractionRegions)
+        return true;
+
+    RetainPtr view = node.uiView();
+    return std::ranges::any_of(m_scrollViewsHidingInteractionRegions, [&](auto& scrollView) {
+        return view.get() == scrollView.get() || [scrollView _wk_isAncestorOf:view.get()];
+    });
+}
+
+void RemoteLayerTreeHost::updateOrDeferInteractionRegions(RemoteLayerTreeNode& node)
+{
+    if (shouldDeferInteractionRegionUpdate(node)) {
+        m_layersWithDeferredInteractionRegionUpdates.add(node.layerID());
+        return;
+    }
+
+    updateLayersForInteractionRegions(node, this);
+}
+
+void RemoteLayerTreeHost::updateDeferredInteractionRegions()
+{
+    for (auto layerID : std::exchange(m_layersWithDeferredInteractionRegionUpdates, { })) {
+        if (RefPtr node = nodeForID(layerID))
+            updateLayersForInteractionRegions(*node, this);
+    }
+}
+
+static constexpr size_t interactionRegionGlowLayerPoolCapacity = 128;
+
+RetainPtr<CALayer> RemoteLayerTreeHost::takeInteractionRegionGlowLayer()
+{
+    if (m_interactionRegionGlowLayerPool.isEmpty())
+        return nil;
+    return m_interactionRegionGlowLayerPool.takeLast();
+}
+
+void RemoteLayerTreeHost::reclaimInteractionRegionGlowLayer(RetainPtr<CALayer>&& layer)
+{
+    if (m_interactionRegionGlowLayerPool.size() < interactionRegionGlowLayerPoolCapacity)
+        m_interactionRegionGlowLayerPool.append(WTF::move(layer));
+}
+#endif
 
 #if PLATFORM(MAC)
 bool RemoteLayerTreeHost::updateBannerLayers(const std::optional<MainFrameData>& mainFrameData)
@@ -157,7 +235,7 @@ bool RemoteLayerTreeHost::updateLayerTree(const IPC::Connection& connection, con
     auto processIdentifier = sender->coreProcessIdentifier();
 
     for (const auto& createdLayer : transaction.createdLayers())
-        createLayer(createdLayer);
+        createLayer(connection, createdLayer);
 
     bool rootLayerChanged = false;
     RefPtr rootNode = nodeForID(transaction.rootLayerID());
@@ -176,6 +254,12 @@ bool RemoteLayerTreeHost::updateLayerTree(const IPC::Connection& connection, con
     };
     Vector<LayerAndClone> clonesToUpdate;
 
+    struct PortalAndSource {
+        PlatformLayerIdentifier portalLayerID;
+        Markable<PlatformLayerIdentifier> sourceLayerID;
+    };
+    Vector<PortalAndSource> portalsToUpdate;
+
     for (auto& [layerID, properties] : transaction.changedLayerProperties()) {
         RefPtr node = nodeForID(layerID);
         ASSERT(node);
@@ -190,6 +274,13 @@ bool RemoteLayerTreeHost::updateLayerTree(const IPC::Connection& connection, con
     }
 
     if (auto contextHostedID = transaction.remoteContextHostedIdentifier(); contextHostedID && rootNode) {
+        // The hosting context identifier is reused across a cross-process navigation, so the
+        // outgoing process's root layer is still parented here. Detach it before hosting the
+        // incoming one, or it stays visible until that process exits.
+        if (auto previousLayerID = m_hostedLayers.getOptional(*contextHostedID); previousLayerID && *previousLayerID != rootNode->layerID()) {
+            if (RefPtr previousNode = nodeForID(*previousLayerID))
+                previousNode->removeFromHostingNode();
+        }
         m_hostedLayers.set(*contextHostedID, rootNode->layerID());
         m_hostedLayersInProcess.ensure(processIdentifier, [] {
             return HashSet<WebCore::PlatformLayerIdentifier>();
@@ -202,8 +293,12 @@ bool RemoteLayerTreeHost::updateLayerTree(const IPC::Connection& connection, con
 #if ENABLE(THREADED_ANIMATIONS)
     // FIXME: with site isolation, a single process can send multiple transactions.
     // https://bugs.webkit.org/show_bug.cgi?id=301261
-    if (threadedAnimationsEnabled() && !transaction.timelinesUpdate().isEmpty())
+    if (isPrimary() && threadedAnimationsEnabled() && !transaction.timelinesUpdate().isEmpty())
         protect(*m_drawingArea)->updateTimelinesRegistration(processIdentifier, transaction.timelinesUpdate(), MonotonicTime::now());
+#endif
+
+#if ENABLE(GAZE_GLOW_FOR_INTERACTION_REGIONS)
+    updateScrollViewsHidingInteractionRegions();
 #endif
 
     for (auto& changedLayer : transaction.changedLayerProperties()) {
@@ -224,7 +319,25 @@ bool RemoteLayerTreeHost::updateLayerTree(const IPC::Connection& connection, con
 
         RemoteLayerTreePropertyApplier::applyProperties(*node, this, properties, m_nodes);
 
-        if (m_isDebugLayerTreeHost) {
+#if PLATFORM(IOS_FAMILY) && ENABLE(MODEL_PROCESS) && ENABLE(CONNECTED_VOLUMETRIC_SCENE) && ENABLE(SPATIAL_PORTAL) && ENABLE(GAZE_GLOW_FOR_INTERACTION_REGIONS)
+        if (properties.changedProperties.contains(LayerChange::PortalInteractionLayersChanged) && properties.portalInteractionLayers) {
+            auto& portalInteractionLayers = *properties.portalInteractionLayers;
+            auto* volumetricSceneNodeID = std::get_if<WebCore::NodeIdentifier>(&portalInteractionLayers.host);
+            RefPtr page = volumetricSceneNodeID ? drawingArea().page() : nullptr;
+            if (page && page->legacyMainFrameProcess().coreProcessIdentifier() == processIdentifier) {
+                if (RefPtr portalPresentationManager = page->portalPresentationManagerProxy())
+                    portalPresentationManager->updateVolumetricSceneInteractionLayers(*volumetricSceneNodeID, portalInteractionLayers.layers);
+            }
+        }
+#endif
+
+        if (properties.changedProperties.contains(LayerChange::PortalLayerSourceChanged))
+            portalsToUpdate.append({ layerID, properties.portalSourceLayerID });
+
+        if (properties.changedProperties.contains(LayerChange::DisplayOnlyImageChanged))
+            applyDisplayOnlyImage(*node, processIdentifier, properties.displayOnlyImage);
+
+        if (m_role == Role::DebugIndicator) {
             RetainPtr layer = node->layer();
             if (properties.changedProperties.contains(LayerChange::BorderWidthChanged))
                 layer.get().borderWidth = properties.borderWidth / indicatorScaleFactor;
@@ -232,8 +345,12 @@ bool RemoteLayerTreeHost::updateLayerTree(const IPC::Connection& connection, con
         }
     }
     
-    for (const auto& layerAndClone : clonesToUpdate)
+    for (const auto& layerAndClone : borrow(clonesToUpdate))
         [layerForID(layerAndClone.layerID) setContents:[layerForID(layerAndClone.cloneLayerID) contents]];
+
+    // Sources are resolved after all layers in the transaction exist.
+    for (const auto& portalAndSource : borrow(portalsToUpdate))
+        updatePortalLayerSource(portalAndSource.portalLayerID, portalAndSource.sourceLayerID);
 
     for (auto& destroyedLayer : transaction.destroyedLayers())
         layerWillBeRemoved(processIdentifier, destroyedLayer);
@@ -249,12 +366,40 @@ bool RemoteLayerTreeHost::updateLayerTree(const IPC::Connection& connection, con
         }
     }
 
+#if ENABLE(GAZE_GLOW_FOR_INTERACTION_REGIONS)
+    if (!m_mainScrollViewHidesInteractionRegions && m_scrollViewsHidingInteractionRegions.isEmpty())
+        updateDeferredInteractionRegions();
+    m_mainScrollViewHidesInteractionRegions = false;
+    m_scrollViewsHidingInteractionRegions.clear();
+#endif
+
 #if PLATFORM(MAC)
-    if (updateBannerLayers(mainFrameData))
+    if (isPrimary() && updateBannerLayers(mainFrameData))
         rootLayerChanged = true;
 #endif
 
+    if (mainFrameData && isPrimary())
+        protect(*m_drawingArea)->didUpdateLayerTreeWithMainFrameData(*mainFrameData);
+
     return rootLayerChanged;
+}
+
+void RemoteLayerTreeHost::updatePortalLayerSource(PlatformLayerIdentifier portalLayerID, std::optional<PlatformLayerIdentifier> sourceLayerID)
+{
+    RetainPtr portalLayer = dynamic_objc_cast<CAPortalLayer>(layerForID(portalLayerID).get());
+    if (!portalLayer) {
+        RELEASE_LOG_FAULT(RemoteLayerTree, "RemoteLayerTreeHost::updatePortalLayerSource - layer %llu is not a portal", portalLayerID.object().toUInt64());
+        return;
+    }
+
+    // A portal may only draw a layer of the web process that owns it.
+    if (sourceLayerID && sourceLayerID->processIdentifier() != portalLayerID.processIdentifier()) {
+        RELEASE_LOG_FAULT(RemoteLayerTree, "RemoteLayerTreeHost::updatePortalLayerSource - portal %llu has a source from another process", portalLayerID.object().toUInt64());
+        [portalLayer setSourceLayer:nil];
+        return;
+    }
+
+    [portalLayer setSourceLayer:sourceLayerID ? layerForID(sourceLayerID).get() : nil];
 }
 
 void RemoteLayerTreeHost::asyncSetLayerContents(PlatformLayerIdentifier layerID, WebKit::RemoteLayerBackingStoreProperties&& properties)
@@ -264,6 +409,52 @@ void RemoteLayerTreeHost::asyncSetLayerContents(PlatformLayerIdentifier layerID,
         return;
 
     node->applyBackingStore(this, properties);
+}
+
+bool RemoteLayerTreeHost::startDisplayOnlyImage(RemoteSnapshotIdentifier image)
+{
+    return m_displayOnlyImages.add(image, nullptr).isNewEntry;
+}
+
+bool RemoteLayerTreeHost::completeDisplayOnlyImage(RemoteSnapshotIdentifier image, ImageBufferBackendHandle&& handle)
+{
+    Borrow displayOnlyImages { m_displayOnlyImages };
+    auto iterator = displayOnlyImages->find(image);
+    if (iterator == displayOnlyImages->end())
+        return false;
+    auto contents = layerContentsBufferFromBackendHandle(WTF::move(handle), true);
+    if (!contents.buffer)
+        return false;
+    iterator->value = WTF::move(contents.buffer);
+    return true;
+}
+
+void RemoteLayerTreeHost::releaseDisplayOnlyImage(RemoteSnapshotIdentifier image)
+{
+    m_displayOnlyImages.remove(image);
+}
+
+void RemoteLayerTreeHost::removeDisplayOnlyImagesForProcess(WebCore::ProcessIdentifier processIdentifier)
+{
+    // Only the minting process can release or display one, so nothing else would drop them.
+    m_displayOnlyImages.removeIf([&](auto& entry) {
+        return entry.key.processIdentifier() == processIdentifier;
+    });
+}
+
+void RemoteLayerTreeHost::applyDisplayOnlyImage(RemoteLayerTreeNode& node, WebCore::ProcessIdentifier sender, Markable<RemoteSnapshotIdentifier> image)
+{
+    // Only the process that minted an image may display it, and only on its own layers. Both
+    // identifiers are chosen by the sender, so both are checked against it.
+    RetainPtr<id> contents;
+    if (image && image->processIdentifier() == sender && node.layerID().processIdentifier() == sender)
+        contents = m_displayOnlyImages.get(*image);
+
+    RetainPtr layer = node.layer();
+    if (contents)
+        [layer setContents:contents.get()];
+    else
+        [layer _web_clearContents];
 }
 
 RemoteLayerTreeNode* RemoteLayerTreeHost::nodeForID(std::optional<PlatformLayerIdentifier> layerID) const
@@ -276,37 +467,42 @@ RemoteLayerTreeNode* RemoteLayerTreeHost::nodeForID(std::optional<PlatformLayerI
 
 void RemoteLayerTreeHost::layerWillBeRemoved(WebCore::ProcessIdentifier processIdentifier, WebCore::PlatformLayerIdentifier layerID)
 {
-    auto animationDelegateIter = m_animationDelegates.find(layerID);
-    if (animationDelegateIter != m_animationDelegates.end()) {
-        [animationDelegateIter->value invalidate];
-        m_animationDelegates.remove(animationDelegateIter);
-    }
+    if (RetainPtr animationDelegate = m_animationDelegates.take(layerID))
+        [animationDelegate invalidate];
 
     if (auto node = m_nodes.take(layerID)) {
 #if ENABLE(THREADED_ANIMATIONS)
         animationsWereRemovedFromNode(*node);
 #endif
-        if (auto hostingIdentifier = node->remoteContextHostingIdentifier())
-            m_hostingLayers.remove(*hostingIdentifier);
+        // A hosting context identifier outlives the layers on both of its sides, so its entry may
+        // already have been reassigned to a layer that is still in use. Only clear an entry that
+        // still refers to the layer going away.
+        if (auto hostingIdentifier = node->remoteContextHostingIdentifier()) {
+            if (m_hostingLayers.getOptional(*hostingIdentifier) == layerID)
+                m_hostingLayers.remove(*hostingIdentifier);
+        }
         if (auto hostedIdentifier = node->remoteContextHostedIdentifier()) {
-            if (auto layerID = m_hostedLayers.takeOptional(*hostedIdentifier)) {
-                auto it = m_hostedLayersInProcess.find(processIdentifier);
-                if (it != m_hostedLayersInProcess.end()) {
-                    it->value.remove(*layerID);
-                    if (it->value.isEmpty())
-                        m_hostedLayersInProcess.remove(it);
-                }
+            // The hosting node retains this layer, so dropping the node does not stop it being
+            // drawn.
+            node->removeFromHostingNode();
+
+            if (m_hostedLayers.getOptional(*hostedIdentifier) == layerID)
+                m_hostedLayers.remove(*hostedIdentifier);
+
+            auto it = m_hostedLayersInProcess.find(processIdentifier);
+            if (it != m_hostedLayersInProcess.end()) {
+                it->value.remove(layerID);
+                if (it->value.isEmpty())
+                    m_hostedLayersInProcess.remove(it);
             }
         }
     }
 
 #if HAVE(AVKIT)
-    auto videoLayerIter = m_videoLayers.find(layerID);
-    if (videoLayerIter != m_videoLayers.end()) {
+    if (auto videoLayerContextID = m_videoLayers.takeOptional(layerID)) {
         RefPtr page = drawingArea().page();
         if (RefPtr videoManager = page ? page->videoPresentationManager() : nullptr)
-            videoManager->willRemoveLayerForID(videoLayerIter->value);
-        m_videoLayers.remove(videoLayerIter);
+            videoManager->willRemoveLayerForID(*videoLayerContextID);
     }
 #endif
 
@@ -318,11 +514,15 @@ void RemoteLayerTreeHost::layerWillBeRemoved(WebCore::ProcessIdentifier processI
         m_modelLayers.remove(layerID);
     }
 #endif
+
+#if ENABLE(GAZE_GLOW_FOR_INTERACTION_REGIONS)
+    m_layersWithDeferredInteractionRegionUpdates.remove(layerID);
+#endif
 }
 
 void RemoteLayerTreeHost::animationDidStart(std::optional<WebCore::PlatformLayerIdentifier> layerID, CAAnimation *animation, MonotonicTime startTime)
 {
-    if (!m_drawingArea)
+    if (!m_drawingArea || !isPrimary())
         return;
 
     RetainPtr layer = layerForID(layerID);
@@ -343,7 +543,7 @@ void RemoteLayerTreeHost::animationDidStart(std::optional<WebCore::PlatformLayer
 
 void RemoteLayerTreeHost::animationDidEnd(std::optional<WebCore::PlatformLayerIdentifier> layerID, CAAnimation *animation)
 {
-    if (!m_drawingArea)
+    if (!m_drawingArea || !isPrimary())
         return;
 
     RetainPtr layer = layerForID(layerID);
@@ -369,13 +569,17 @@ void RemoteLayerTreeHost::detachFromDrawingArea()
 
 void RemoteLayerTreeHost::clearLayers()
 {
-    for (auto& keyAndNode : m_nodes) {
+    for (auto& keyAndNode : borrow(m_nodes)) {
         m_animationDelegates.remove(keyAndNode.key);
         protect(keyAndNode.value)->detachFromParent();
     }
 
     m_nodes.clear();
     m_rootNode = nullptr;
+#if ENABLE(GAZE_GLOW_FOR_INTERACTION_REGIONS)
+    m_layersWithDeferredInteractionRegionUpdates.clear();
+    m_interactionRegionGlowLayerPool.clear();
+#endif
 }
 
 RetainPtr<CALayer> RemoteLayerTreeHost::layerWithIDForTesting(WebCore::PlatformLayerIdentifier layerID) const
@@ -397,11 +601,11 @@ RetainPtr<CALayer> RemoteLayerTreeHost::rootLayer() const
     return rootNode ? rootNode->layer() : nil;
 }
 
-void RemoteLayerTreeHost::createLayer(const RemoteLayerTreeTransaction::LayerCreationProperties& properties)
+void RemoteLayerTreeHost::createLayer(const IPC::Connection& connection, const RemoteLayerTreeTransaction::LayerCreationProperties& properties)
 {
     ASSERT(!m_nodes.contains(*properties.layerID));
 
-    auto node = makeNode(properties);
+    auto node = makeNode(connection, properties);
     RetainPtr layer = node->layer();
     if ([layer respondsToSelector:@selector(setUsesWebKitBehavior:)]) {
         [layer setUsesWebKitBehavior:YES];
@@ -421,7 +625,7 @@ void RemoteLayerTreeHost::createLayer(const RemoteLayerTreeTransaction::LayerCre
 }
 
 #if !PLATFORM(IOS_FAMILY)
-RefPtr<RemoteLayerTreeNode> RemoteLayerTreeHost::makeNode(const RemoteLayerTreeTransaction::LayerCreationProperties& properties)
+RefPtr<RemoteLayerTreeNode> RemoteLayerTreeHost::makeNode(const IPC::Connection& connection, const RemoteLayerTreeTransaction::LayerCreationProperties& properties)
 {
     auto makeWithLayer = [&] (RetainPtr<CALayer>&& layer) {
         return RemoteLayerTreeNode::create(*properties.layerID, properties.hostIdentifier(), WTF::move(layer));
@@ -473,15 +677,16 @@ RefPtr<RemoteLayerTreeNode> RemoteLayerTreeHost::makeNode(const RemoteLayerTreeT
 
     case PlatformCALayer::LayerType::LayerTypeCustom:
     case PlatformCALayer::LayerType::LayerTypeAVPlayerLayer:
-        if (m_isDebugLayerTreeHost)
+        if (m_role == Role::DebugIndicator)
             return RemoteLayerTreeNode::createWithPlainLayer(*properties.layerID);
 
 #if HAVE(AVKIT)
-        if (properties.videoElementData) {
+        if (properties.videoElementData && isPrimary()) {
             RefPtr page = drawingArea().page();
             if (RefPtr videoManager = page ? page->videoPresentationManager() : nullptr) {
-                m_videoLayers.add(*properties.layerID, properties.videoElementData->playerIdentifier);
-                return makeWithLayer(videoManager->createLayerWithID(properties.videoElementData->playerIdentifier, { properties.hostingContextID() }, properties.videoElementData->initialSize, properties.videoElementData->naturalSize, properties.hostingDeviceScaleFactor()));
+                auto playerIdentifier = PlaybackSessionContextIdentifier { properties.videoElementData->playerIdentifier, WebProcessProxy::fromConnection(connection)->coreProcessIdentifier() };
+                m_videoLayers.add(*properties.layerID, playerIdentifier);
+                return makeWithLayer(videoManager->createLayerWithID(playerIdentifier, { properties.hostingContextID() }, properties.videoElementData->initialSize, properties.videoElementData->naturalSize, properties.hostingDeviceScaleFactor()));
             }
         }
 #endif
@@ -490,6 +695,12 @@ RefPtr<RemoteLayerTreeNode> RemoteLayerTreeHost::makeNode(const RemoteLayerTreeT
 
     case PlatformCALayer::LayerType::LayerTypeShapeLayer:
         return makeWithLayer(adoptNS([[CAShapeLayer alloc] init]));
+
+    case PlatformCALayer::LayerType::LayerTypePortalLayer: {
+        RetainPtr portalLayer = adoptNS([[CAPortalLayer alloc] init]);
+        PlatformCALayerCocoa::configurePortalLayer(portalLayer.get());
+        return makeWithLayer(WTF::move(portalLayer));
+    }
     }
     ASSERT_NOT_REACHED();
     return nullptr;
@@ -505,11 +716,15 @@ void RemoteLayerTreeHost::detachRootLayer()
 #if ENABLE(THREADED_ANIMATIONS)
 void RemoteLayerTreeHost::animationsWereAddedToNode(RemoteLayerTreeNode& node)
 {
+    if (!isPrimary())
+        return;
     protect(drawingArea())->animationsWereAddedToNode(node);
 }
 
 void RemoteLayerTreeHost::animationsWereRemovedFromNode(RemoteLayerTreeNode& node)
 {
+    if (!isPrimary())
+        return;
     protect(drawingArea())->animationsWereRemovedFromNode(node);
 }
 
@@ -526,13 +741,28 @@ RefPtr<const RemoteAnimationStack> RemoteLayerTreeHost::animationStackForNodeWit
 }
 #endif
 
+void RemoteLayerTreeHost::removeLayersFromProcess(WebCore::ProcessIdentifier processIdentifier)
+{
+    Vector<WebCore::PlatformLayerIdentifier> layerIDs;
+    for (auto layerID : m_nodes.keys()) {
+        if (layerID.processIdentifier() == processIdentifier)
+            layerIDs.append(layerID);
+    }
+    for (auto layerID : layerIDs)
+        layerWillBeRemoved(processIdentifier, layerID);
+}
+
 void RemoteLayerTreeHost::remotePageProcessDidTerminate(WebCore::ProcessIdentifier processIdentifier)
 {
-    for (auto layerID : m_hostedLayersInProcess.take(processIdentifier)) {
-        if (RefPtr node = nodeForID(layerID))
-            node->removeFromHostingNode();
+    for (auto layerID : m_hostedLayersInProcess.take(processIdentifier))
         layerWillBeRemoved(processIdentifier, layerID);
+
+#if ENABLE(THREADED_ANIMATIONS)
+    for (auto& [layerID, node] : borrow(m_nodes)) {
+        if (layerID.processIdentifier() == processIdentifier)
+            protect(node)->setAcceleratedEffectsAndBaseValues({ }, { }, *this);
     }
+#endif
 }
 
 } // namespace WebKit

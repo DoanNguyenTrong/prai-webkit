@@ -66,31 +66,25 @@ public:
     const CSSParserContext& parserContext() const LIFETIME_BOUND { return m_parserContext; }
     
     const AtomString& defaultNamespace() LIFETIME_BOUND { return m_defaultNamespace; }
-    const CSSNamespacePrefixMap& namespacePrefixMap() const { return m_namespacePrefixMap; }
+    NODELETE const AtomString& namespaceURIFromPrefix(const AtomString& prefix);
+    const CSSNamespacePrefixMap& namespacePrefixMap() const LIFETIME_BOUND { return m_namespacePrefixMap; }
 
-    const Vector<Ref<StyleRuleLayer>>& layerRulesBeforeImportRules() const LIFETIME_BOUND { return m_layerRulesBeforeImportRules; }
-    const Vector<Ref<StyleRuleImport>>& importRules() const LIFETIME_BOUND { return m_importRules; }
-    const Vector<Ref<StyleRuleNamespace>>& namespaceRules() const LIFETIME_BOUND { return m_namespaceRules; }
-    const Vector<Ref<StyleRuleBase>>& childRules() const LIFETIME_BOUND { return m_childRules; }
-    const URL& baseURL() const LIFETIME_BOUND { return m_parserContext.baseURL; }
-    const AtomString& NODELETE namespaceURIFromPrefix(const AtomString& prefix);
-
-    bool parseAuthorStyleSheet(const CachedCSSStyleSheet*, const SecurityOrigin*);
+    bool parseAuthorStyleSheet(const CachedCSSStyleSheet&, const SecurityOrigin*);
     WEBCORE_EXPORT bool parseString(const String&);
 
     bool isCacheable() const;
     bool isCacheableWithNoBaseURLDependency() const;
 
-    bool NODELETE isLoading() const;
+    NODELETE bool isLoading() const;
     bool subresourcesAllowReuse(CachePolicy, FrameLoader&) const;
     WEBCORE_EXPORT bool isLoadingSubresources() const;
 
     void checkLoaded();
     void startLoadingDynamicSheet();
 
-    StyleSheetContents* NODELETE rootStyleSheet() const;
-    Node* NODELETE singleOwnerNode() const;
-    Document* NODELETE singleOwnerDocument() const;
+    NODELETE StyleSheetContents* rootStyleSheet() const;
+    NODELETE Node* singleOwnerNode() const;
+    NODELETE Document* singleOwnerDocument() const;
 
     ASCIILiteral charset() const { return m_parserContext.charset; }
 
@@ -104,37 +98,40 @@ public:
     void setIsUserStyleSheet(bool b) { m_isUserStyleSheet = b; }
     bool isUserStyleSheet() const { return m_isUserStyleSheet; }
     void setHasSyntacticallyValidCSSHeader(bool b) { m_hasSyntacticallyValidCSSHeader = b; }
-    bool hasSyntacticallyValidCSSHeader() const { return m_hasSyntacticallyValidCSSHeader; }
 
     void parserAddNamespace(const AtomString& prefix, const AtomString& uri);
     void parserAppendRule(Ref<StyleRuleBase>&&);
-    void parserSetEncodingFromCharsetRule(const String& encoding);
     void parserSetUsesStyleBasedEditability() { m_usesStyleBasedEditability = true; }
 
     void clearRules();
 
-    String encodingFromCharsetRule() const { return m_encodingFromCharsetRule; }
+    const Vector<Ref<StyleRuleLayer>>& layerRulesBeforeImportRules() const LIFETIME_BOUND { return m_layerRulesBeforeImportRules; }
+    const Vector<Ref<StyleRuleImport>>& importRules() const LIFETIME_BOUND { return m_importRules; }
+    const Vector<Ref<StyleRuleNamespace>>& namespaceRules() const LIFETIME_BOUND { return m_namespaceRules; }
+    const Vector<Ref<StyleRuleBase>>& childRules() const LIFETIME_BOUND { return m_childRules; }
 
     void notifyLoadedSheet(const CachedCSSStyleSheet*);
     
-    StyleSheetContents* NODELETE parentStyleSheet() const;
-    StyleRuleImport* ownerRule() const { return m_ownerRule; }
+    NODELETE StyleSheetContents* parentStyleSheet() const;
+    NODELETE StyleRuleImport* ownerRule() const;
     void clearOwnerRule() { m_ownerRule = nullptr; }
     
     // Note that href is the URL that started the redirect chain that led to
     // this style sheet. This property probably isn't useful for much except
     // the JavaScript binding (which needs to use this value for security).
     String originalURL() const { return m_originalURL; }
+    const URL& baseURL() const LIFETIME_BOUND { return m_parserContext.baseURL; }
 
     bool isEmpty() const { return !ruleCount(); }
-    unsigned NODELETE ruleCount() const;
-    StyleRuleBase* NODELETE ruleAt(unsigned index) const;
+    NODELETE unsigned ruleCount() const;
+    NODELETE StyleRuleBase* ruleAt(unsigned index) const;
 
     bool usesStyleBasedEditability() const { return m_usesStyleBasedEditability; }
 
-    unsigned NODELETE estimatedSizeInBytes() const;
+    NODELETE unsigned estimatedSizeInBytes() const;
     
     bool wrapperInsertRule(Ref<StyleRuleBase>&&, unsigned index);
+    void adoptScopeRules(StyleRuleBase&) const;
     bool wrapperDeleteRule(unsigned index);
 
     Ref<StyleSheetContents> copy() const { return adoptRef(*new StyleSheetContents(*this)); }
@@ -151,8 +148,8 @@ public:
     void clearHasNestingRulesCache() { m_hasNestingRulesCache = { }; }
 
     bool isInMemoryCache() const { return m_inMemoryCacheCount; }
-    void NODELETE addedToMemoryCache();
-    void NODELETE removedFromMemoryCache();
+    NODELETE void addedToMemoryCache();
+    NODELETE void removedFromMemoryCache();
 
     void shrinkToFit();
 
@@ -163,20 +160,14 @@ public:
 
     friend class CSSStyleSheet;
 
-    bool hasResolvedNesting() const { return m_hasResolvedNesting; }
-    void setHasResolvedNesting(bool value) const { m_hasResolvedNesting = value; }
-
 private:
     WEBCORE_EXPORT StyleSheetContents(StyleRuleImport* ownerRule, const String& originalURL, const CSSParserContext&);
     StyleSheetContents(const StyleSheetContents&);
 
-    void clearCharsetRule();
-
-    StyleRuleImport* m_ownerRule { nullptr };
+    WeakPtr<StyleRuleImport> m_ownerRule;
 
     String m_originalURL;
 
-    String m_encodingFromCharsetRule;
     Vector<Ref<StyleRuleLayer>> m_layerRulesBeforeImportRules;
     Vector<Ref<StyleRuleImport>> m_importRules;
     Vector<Ref<StyleRuleNamespace>> m_namespaceRules;
@@ -190,7 +181,6 @@ private:
     bool m_didLoadErrorOccur { false };
     bool m_usesStyleBasedEditability { false };
     bool m_isMutable { false };
-    mutable bool m_hasResolvedNesting { false };
     mutable std::optional<bool> m_hasNestingRulesCache;
     unsigned m_inMemoryCacheCount { 0 };
 

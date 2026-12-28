@@ -26,11 +26,10 @@
 
 #include "CSSPrimitiveNumericTypes.h"
 
-namespace WebCore {
-namespace CSS {
+namespace WebCore::CSS {
 
 struct BorderImageWidthValue {
-    using LengthPercentage = CSS::LengthPercentage<NonnegativeUnzoomed, float>;
+    using LengthPercentage = CSS::LengthPercentage<Nonnegative>;
     using Number = CSS::Number<Nonnegative, float>;
 
     BorderImageWidthValue(Keyword::Auto value) : m_value { value } { }
@@ -39,7 +38,7 @@ struct BorderImageWidthValue {
 
     bool isLength() const;
 
-    template<typename... F> decltype(auto) switchOn(F&&... f) const
+    template<typename... F> decltype(auto) switchOn(NOESCAPE F&&... f) const
     {
         return WTF::switchOn(m_value, std::forward<F>(f)...);
     }
@@ -101,8 +100,7 @@ template<> struct CSSValueCreation<BorderImageWidth> { auto operator()(CSSValueP
 
 template<> struct Serialize<BorderImageWidth> { void operator()(StringBuilder&, const SerializationContext&, const BorderImageWidth&); };
 
-} // namespace CSS
-} // namespace WebCore
+} // namespace WebCore::CSS
 
 DEFINE_TUPLE_LIKE_CONFORMANCE_FOR_TYPE_WRAPPER(WebCore::CSS::BorderImageWidth)
 DEFINE_VARIANT_LIKE_CONFORMANCE(WebCore::CSS::BorderImageWidth::Value)

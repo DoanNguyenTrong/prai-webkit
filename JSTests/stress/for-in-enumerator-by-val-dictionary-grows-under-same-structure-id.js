@@ -1,3 +1,4 @@
+
 // Checks that for-in reads and writes in DFG and FTL code reach the right slot when the object was
 // already a dictionary at compile time and gains out-of-line properties afterwards. A dictionary
 // keeps its StructureID when it grows or is flattened.

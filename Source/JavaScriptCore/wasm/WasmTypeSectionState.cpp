@@ -31,7 +31,7 @@
 #include "WasmFormat.h"
 #include "WasmTypeDefinitionInlines.h"
 
-namespace JSC { namespace Wasm {
+namespace JSC::Wasm {
 
 static unsigned computeProjectionHash(const RecursionGroup* recursionGroup, ProjectionIndex projectionIndex)
 {
@@ -81,15 +81,11 @@ Ref<const RTT> ParsedDef::canonicalRTT() const
 
 const RecursionGroup* RecursionGroup::emptySingleton()
 {
-    static LazyNeverDestroyed<RecursionGroup> result;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        result.construct();
-    });
+    static NeverDestroyed<RecursionGroup> result;
     return &result.get();
 }
 
-String RecursionGroup::toString() const
+RefPtr<StringImpl> RecursionGroup::toString() const
 {
     return WTF::toString(*this);
 }
@@ -109,7 +105,7 @@ void RecursionGroup::dump(PrintStream& out) const
     out.print(")"_s);
 }
 
-String Projection::toString() const
+RefPtr<StringImpl> Projection::toString() const
 {
     return WTF::toString(*this);
 }
@@ -126,7 +122,7 @@ void Projection::dump(PrintStream& out) const
     out.print(")"_s);
 }
 
-String Subtype::toString() const
+RefPtr<StringImpl> Subtype::toString() const
 {
     return WTF::toString(*this);
 }
@@ -201,8 +197,8 @@ const Projection* TypeSectionState::createPlaceholderProjection(ProjectionIndex 
 
 Type TypeSectionState::substitute(Type type, const RecursionGroup* projectee)
 {
-    if (isRefWithTypeIndex(type) && isPlaceholderRef(type.index)) {
-        const Projection* projection = untagProjection(type.index);
+    if (isRefWithTypeIndex(type) && isPlaceholderRef(type.index())) {
+        const Projection* projection = untagProjection(type.index());
         if (projection->isPlaceholder()) {
             auto* newProjection = createProjection(projectee, projection->projectionIndex());
             TypeKind kind = type.isNullable() ? TypeKind::RefNull : TypeKind::Ref;
@@ -354,6 +350,6 @@ Ref<const RTT> TypeSectionState::createCanonicalRTT(const Projection& projection
     return rtt.releaseNonNull();
 }
 
-} } // namespace JSC::Wasm
+} // namespace JSC::Wasm
 
 #endif // ENABLE(WEBASSEMBLY)

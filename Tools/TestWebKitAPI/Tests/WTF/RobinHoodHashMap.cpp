@@ -32,6 +32,7 @@
 #include "RefLogger.h"
 #include "Helpers/Test.h"
 #include <string>
+#include <wtf/Borrow.h>
 #include <wtf/Function.h>
 #include <wtf/Ref.h>
 #include <wtf/RobinHoodHashMap.h>
@@ -1125,7 +1126,7 @@ TEST(WTF_RobinHoodHashMap, ReserveInitialCapacity)
     EXPECT_EQ(9999u, map.size());
     EXPECT_EQ(16384u, map.capacity());
     EXPECT_TRUE(map.contains("foo3"_str));
-    EXPECT_STREQ("bar3", map.get("foo3"_str).utf8().data());
+    EXPECT_EQ("bar3"_s, map.get("foo3"_str));
 
     for (int i = 0; i < 9999; ++i)
         map.add(makeString("excess"_s, i), makeString("baz"_s, i));
@@ -1136,7 +1137,7 @@ TEST(WTF_RobinHoodHashMap, ReserveInitialCapacity)
         EXPECT_TRUE(map.remove(makeString("foo"_s, i)));
     EXPECT_EQ(9999u, map.size());
     EXPECT_EQ(32768u, map.capacity());
-    EXPECT_STREQ("baz3", map.get("excess3"_str).utf8().data());
+    EXPECT_EQ("baz3"_s, map.get("excess3"_str));
 
     for (int i = 0; i < 9999; ++i)
         EXPECT_TRUE(map.remove(makeString("excess"_s, i)));
@@ -1225,14 +1226,14 @@ TEST(WTF_RobinHoodHashMap, AddAndIdentity)
         auto string = String::number(index);
         auto result = map.set(string.impl(), index);
         EXPECT_TRUE(result.isNewEntry);
-        EXPECT_EQ(result.iterator->key, string.impl());
+        EXPECT_EQ(result.iterator->key.get(), string.impl());
     }
     for (unsigned index = 0; index < 1e3; ++index) {
         auto string = String::number(index);
         auto result = map.add(string.impl(), index + 1);
         EXPECT_FALSE(result.isNewEntry);
         EXPECT_EQ(result.iterator->value, index);
-        EXPECT_NE(result.iterator->key, string.impl());
+        EXPECT_NE(result.iterator->key.get(), string.impl());
     }
 }
 
@@ -1271,6 +1272,163 @@ TEST(WTF_RobinHoodHashMap, LargeRemoval)
     }
     EXPECT_EQ(map.size(), 0u);
     EXPECT_EQ(map.capacity(), 8u);
+}
+
+TEST(WTF_RobinHoodHashMap, RemoveIf)
+{
+    MemoryCompactLookupOnlyRobinHoodHashMap<unsigned, unsigned, RobinHoodHash<unsigned>> map;
+
+    // Removing from an empty map removes nothing and returns false.
+    EXPECT_FALSE(map.removeIf([](auto&) {
+        return true;
+    }));
+    EXPECT_TRUE(map.isEmpty());
+
+    for (unsigned i = 1; i <= 100; ++i)
+        map.add(i, i * 10);
+
+    // A predicate that never matches removes nothing and returns false.
+    EXPECT_FALSE(map.removeIf([](auto&) {
+        return false;
+    }));
+    EXPECT_EQ(100u, map.size());
+
+    // The predicate receives the key/value pair (not just the mapped value),
+    // and may carry a side effect before returning true.
+    unsigned removedCount = 0;
+    bool removed = map.removeIf([&](auto& entry) {
+        if (entry.key % 3)
+            return false;
+        EXPECT_EQ(entry.key * 10, entry.value);
+        ++removedCount;
+        return true;
+    });
+    EXPECT_TRUE(removed);
+    EXPECT_EQ(33u, removedCount); // 3, 6, ..., 99
+    EXPECT_EQ(100u - 33u, map.size());
+    for (unsigned i = 1; i <= 100; ++i) {
+        if (i % 3)
+            EXPECT_EQ(i * 10, map.get(i)) << i;
+        else
+            EXPECT_FALSE(map.contains(i)) << i;
+    }
+}
+
+TEST(WTF_RobinHoodHashMap, RemoveIfLarge)
+{
+    MemoryCompactRobinHoodHashMap<unsigned, unsigned, RobinHoodHash<unsigned>> map;
+    for (unsigned i = 1; i <= 10000; ++i)
+        map.add(i, i);
+    EXPECT_EQ(10000u, map.size());
+
+    // Remove every odd key. This drives heavy backward-shift deletion across
+    // many probe clusters (including clusters that wrap past the end of the
+    // table), with a single deferred shrink rather than a shrink per removal.
+    EXPECT_TRUE(map.removeIf([](auto& entry) {
+        return entry.key & 0x1u;
+    }));
+    EXPECT_EQ(5000u, map.size());
+
+    // The RobinHood probe-distance invariant must survive the sweep: every
+    // surviving key remains findable, and every removed key is gone.
+    for (unsigned i = 1; i <= 10000; ++i)
+        EXPECT_EQ(!(i & 0x1u), map.contains(i)) << i;
+
+    // Removing the remainder empties the map and shrinks it to the minimum.
+    EXPECT_TRUE(map.removeIf([](auto&) {
+        return true;
+    }));
+    EXPECT_TRUE(map.isEmpty());
+    EXPECT_EQ(8u, map.capacity());
+}
+
+TEST(WTF_RobinHoodHashMapBorrow, ReadWhileBorrowedThenMutateAfter)
+{
+    IntHashMap map;
+    map.add(1, 1);
+    {
+        auto borrowed = borrow(map);
+        EXPECT_EQ(borrowed->get(1), 1);
+    }
+    map.add(2, 2);
+    EXPECT_EQ(map.size(), 2u);
+}
+
+TEST(WTF_RobinHoodHashMapBorrowDeathTest, AddWhileBorrowedCrashes)
+{
+    auto shouldCrash = [] {
+        IntHashMap map;
+        map.add(1, 1);
+        auto borrowed = borrow(map);
+        map.add(2, 2);
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_RobinHoodHashMapDeathTest, DereferenceFindMissCrashes)
+{
+    auto shouldCrash = [] {
+        MemoryCompactRobinHoodHashMap<String, int> map { { "a"_s, 10 } };
+        [[maybe_unused]] int value = map.find("b"_s)->value;
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_RobinHoodHashMapDeathTest, DereferenceFindOnEmptyMapCrashes)
+{
+    auto shouldCrash = [] {
+        MemoryCompactRobinHoodHashMap<String, int> map;
+        [[maybe_unused]] int value = map.find("a"_s)->value;
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_RobinHoodHashMapDeathTest, DereferenceEndCrashes)
+{
+    auto shouldCrash = [] {
+        IntHashMap map { { 1, 10 } };
+        [[maybe_unused]] int key = (*map.end()).key;
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_RobinHoodHashMapDeathTest, DereferenceConstFindMissCrashes)
+{
+    auto shouldCrash = [] {
+        const IntHashMap map { { 1, 10 } };
+        [[maybe_unused]] int value = map.find(2)->value;
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_RobinHoodHashMapDeathTest, DereferenceKeysEndCrashes)
+{
+    auto shouldCrash = [] {
+        IntHashMap map { { 1, 10 } };
+        [[maybe_unused]] int key = *map.keys().end();
+    };
+    ASSERT_DEATH_IF_SUPPORTED(shouldCrash(), "");
+}
+
+TEST(WTF_RobinHoodHashMap, DereferenceValidIterators)
+{
+    IntHashMap map;
+    map.add(1, 10).iterator->value = 11;
+    map.set(2, 20);
+    EXPECT_EQ(map.find(1)->value, 11);
+    EXPECT_EQ(map.find(2)->value, 20);
+    EXPECT_EQ(map.ensure(3, [] { return 30; }).iterator->value, 30);
+
+    int sum = 0;
+    for (auto& entry : map)
+        sum += entry.value;
+    EXPECT_EQ(sum, 61);
+
+    auto it = map.find(2);
+    map.remove(it);
+    EXPECT_FALSE(map.contains(2));
+    map.remove(map.find(42));
+    EXPECT_EQ(map.size(), 2u);
 }
 
 } // namespace TestWebKitAPI

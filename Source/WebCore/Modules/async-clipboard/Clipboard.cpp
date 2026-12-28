@@ -33,7 +33,6 @@
 #include "Document.h"
 #include "DocumentPage.h"
 #include "Editor.h"
-#include "EventLoop.h"
 #include "EventTargetInterfaces.h"
 #include "FrameInlines.h"
 #include "JSBlob.h"
@@ -51,6 +50,7 @@
 #include "SharedBuffer.h"
 #include "TaskSource.h"
 #include "WebContentReader.h"
+#include <wtf/Borrow.h>
 #include <wtf/CompletionHandler.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -124,8 +124,9 @@ ScriptExecutionContext* Clipboard::scriptExecutionContext() const
     return m_navigator ? m_navigator->scriptExecutionContext() : nullptr;
 }
 
-void Clipboard::readText(Ref<DeferredPromise>&& promise)
+void Clipboard::readText(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     RefPtr frame = this->frame();
     RefPtr document = frame ? frame->document() : nullptr;
     if (!document || !documentHasTransientActivation(*document)) {
@@ -134,7 +135,7 @@ void Clipboard::readText(Ref<DeferredPromise>&& promise)
     }
 
     auto reject = [&] {
-        protect(document->eventLoop())->queueTask(TaskSource::Clipboard,
+        document->queueTask(TaskSource::Clipboard,
             [promise = WTF::move(promise)] mutable {
                 promise->reject(ExceptionCode::NotAllowedError);
             });
@@ -168,14 +169,15 @@ void Clipboard::readText(Ref<DeferredPromise>&& promise)
         return;
     }
 
-    protect(document->eventLoop())->queueTask(TaskSource::Clipboard,
+    document->queueTask(TaskSource::Clipboard,
         [promise = WTF::move(promise), text = WTF::move(text)] mutable {
             promise->resolve<IDLDOMString>(WTF::move(text));
         });
 }
 
-void Clipboard::writeText(const String& data, Ref<DeferredPromise>&& promise)
+void Clipboard::writeText(const String& data, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    const Ref promise = WTF::move(promiseMoveIn);
     RefPtr frame = this->frame();
     RefPtr document = frame ? frame->document() : nullptr;
     if (!document || !shouldProceedWithClipboardWrite(*frame)) {
@@ -186,12 +188,13 @@ void Clipboard::writeText(const String& data, Ref<DeferredPromise>&& promise)
     PasteboardCustomData customData;
     customData.writeString(textPlainContentTypeAtom(), data);
     customData.setOrigin(document->originIdentifierForPasteboard());
-    Pasteboard::createForCopyAndPaste(PagePasteboardContext::create(frame->pageID()))->writeCustomData({ WTF::move(customData) });
+    Pasteboard::createForCopyAndPaste(PagePasteboardContext::create(frame->pageID()))->writeCustomData({ WTF::move(customData) }, PasteboardWriteType::AsyncClipboard);
     promise->resolve();
 }
 
-void Clipboard::read(Ref<DeferredPromise>&& promise)
+void Clipboard::read(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     RefPtr frame = this->frame();
     RefPtr document = frame ? frame->document() : nullptr;
     if (!document || !documentHasTransientActivation(*document)) {
@@ -202,7 +205,7 @@ void Clipboard::read(Ref<DeferredPromise>&& promise)
 
     auto reject = [&] {
         m_activeSession = std::nullopt;
-        protect(document->eventLoop())->queueTask(TaskSource::Clipboard,
+        document->queueTask(TaskSource::Clipboard,
             [promise = WTF::move(promise)] mutable {
                 promise->reject(ExceptionCode::NotAllowedError);
             });
@@ -229,14 +232,15 @@ void Clipboard::read(Ref<DeferredPromise>&& promise)
         m_activeSession = {{ WTF::move(pasteboard), WTF::move(clipboardItems), changeCountAtStart }};
     }
 
-    protect(document->eventLoop())->queueTask(TaskSource::Clipboard,
+    document->queueTask(TaskSource::Clipboard,
         [promise = WTF::move(promise), items = m_activeSession->items] mutable {
             promise->resolve<IDLSequence<IDLInterface<ClipboardItem>>>(items);
         });
 }
 
-void Clipboard::getType(ClipboardItem& item, const String& type, Ref<DeferredPromise>&& promise)
+void Clipboard::getType(ClipboardItem& item, const String& type, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    const Ref promise = WTF::move(promiseMoveIn);
     if (!m_activeSession) {
         promise->reject(ExceptionCode::NotAllowedError);
         return;
@@ -263,7 +267,7 @@ void Clipboard::getType(ClipboardItem& item, const String& type, Ref<DeferredPro
         return;
     }
 
-    if (type == "image/png"_s) {
+    if (type == "image/png"_s || type == imageSVGContentTypeAtom()) {
         ClipboardImageReader imageReader { frame->document(), type };
         activePasteboard().read(imageReader, itemIndex);
         auto imageBlob = imageReader.takeResult();
@@ -293,17 +297,6 @@ void Clipboard::getType(ClipboardItem& item, const String& type, Ref<DeferredPro
         resultAsString = markupReader.takeMarkup();
     }
 
-    if (type == imageSVGContentTypeAtom()) {
-        ClipboardImageReader imageReader { frame->document(), type };
-        activePasteboard().read(imageReader, itemIndex);
-        auto imageBlob = imageReader.takeResult();
-        if (updateSessionValidity() == SessionIsValid::Yes && imageBlob)
-            promise->resolve<IDLInterface<Blob>>(imageBlob.releaseNonNull());
-        else
-            promise->reject(ExceptionCode::NotAllowedError);
-        return;
-    }
-
     // FIXME: Support reading custom data.
     if (updateSessionValidity() == SessionIsValid::No || resultAsString.isNull()) {
         promise->reject(ExceptionCode::NotAllowedError);
@@ -329,8 +322,9 @@ Clipboard::SessionIsValid Clipboard::updateSessionValidity()
     return SessionIsValid::Yes;
 }
 
-void Clipboard::write(const Vector<Ref<ClipboardItem>>& items, Ref<DeferredPromise>&& promise)
+void Clipboard::write(const Vector<Ref<ClipboardItem>>& items, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     RefPtr frame = this->frame();
     if (!frame || !shouldProceedWithClipboardWrite(*frame)) {
         promise->reject(ExceptionCode::NotAllowedError);
@@ -402,7 +396,7 @@ void Clipboard::ItemWriter::setData(std::optional<PasteboardCustomData>&& data, 
         return;
     }
 
-    m_dataToWrite[index] = WTF::move(data);
+    borrow(m_dataToWrite)[index] = WTF::move(data);
 }
 
 void Clipboard::ItemWriter::didSetAllData()
@@ -420,21 +414,49 @@ void Clipboard::ItemWriter::didSetAllData()
     }
 
     auto dataToWrite = std::exchange(m_dataToWrite, { });
-    Vector<PasteboardCustomData> customData;
-    customData.reserveInitialCapacity(dataToWrite.size());
-    for (auto data : dataToWrite) {
+    RefPtr context = m_clipboard ? m_clipboard->scriptExecutionContext() : nullptr;
+    if (!context) {
+        reject();
+        return;
+    }
+
+    bool supportsRichContent = context->settingsValues().asyncClipboardRichContentEnabled;
+    if (!supportsRichContent && dataToWrite.size() != 1) {
+        reject();
+        return;
+    }
+
+    Vector<PasteboardCustomData> customData(ReserveCapacityTag { }, dataToWrite.size());
+    for (auto&& data : borrow(dataToWrite)) {
         if (!data) {
             reject();
             return;
         }
-        customData.append(*data);
+
+        if (!supportsRichContent) {
+            bool hasPlainText = false;
+            bool hasUnsupportedData = false;
+            data->forEachPlatformStringOrBuffer([&](auto& type, auto& value) {
+                if (type != textPlainContentTypeAtom() || !std::holds_alternative<String>(value)) {
+                    hasUnsupportedData = true;
+                    return;
+                }
+                hasPlainText = true;
+            });
+            if (!hasPlainText || hasUnsupportedData) {
+                reject();
+                return;
+            }
+        }
+
+        customData.append(WTF::move(*data));
     }
 
-    m_pasteboard->writeCustomData(WTF::move(customData));
+    m_pasteboard->writeCustomData(WTF::move(customData), PasteboardWriteType::AsyncClipboard);
     promise->resolve();
     m_promise = nullptr;
 
-    if (auto clipboard = std::exchange(m_clipboard, nullptr))
+    if (RefPtr clipboard = std::exchange(m_clipboard, nullptr))
         clipboard->didResolveOrReject(*this);
 }
 
@@ -443,7 +465,7 @@ void Clipboard::ItemWriter::reject()
     if (RefPtr promise = std::exchange(m_promise, nullptr))
         promise->reject(ExceptionCode::NotAllowedError);
 
-    if (auto clipboard = std::exchange(m_clipboard, nullptr))
+    if (RefPtr clipboard = std::exchange(m_clipboard, nullptr))
         clipboard->didResolveOrReject(*this);
 }
 

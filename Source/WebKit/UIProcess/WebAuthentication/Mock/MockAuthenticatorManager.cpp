@@ -70,6 +70,7 @@ void MockAuthenticatorManager::respondReceivedInternal(Respond&& respond, bool s
 
 void MockAuthenticatorManager::filterTransports(TransportSet& transports) const
 {
+#if PLATFORM(COCOA)
     if (!m_testConfiguration.nfc)
         transports.remove(WebCore::AuthenticatorTransport::Nfc);
     if (!m_testConfiguration.local)
@@ -77,11 +78,15 @@ void MockAuthenticatorManager::filterTransports(TransportSet& transports) const
     if (!m_testConfiguration.ccid)
         transports.remove(WebCore::AuthenticatorTransport::SmartCard);
     transports.remove(WebCore::AuthenticatorTransport::Ble);
+#else
+    // There are no mock services for this platform yet.
+    transports.clear();
+#endif
 }
 
 void MockAuthenticatorManager::validateHidExpectedCommands()
 {
-    for (auto& service : services())
+    for (Ref service : services())
         service->validateExpectedCommandsCompleted();
 
     RELEASE_LOG(WebAuthn, "MockAuthenticatorManager: validateHidExpectedCommandscompleted");

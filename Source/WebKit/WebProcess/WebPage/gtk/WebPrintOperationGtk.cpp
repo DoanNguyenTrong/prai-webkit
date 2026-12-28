@@ -40,6 +40,7 @@
 #include <WebCore/NotImplemented.h>
 #include <WebCore/PrintContext.h>
 #include <WebCore/ResourceError.h>
+#include <WebCore/SharedBuffer.h>
 #include <gtk/gtk.h>
 #include <memory>
 #include <wtf/TZoneMallocInlines.h>
@@ -184,8 +185,8 @@ void WebPrintOperationGtk::PrintPagesData::incrementPageSequence()
 }
 
 WebPrintOperationGtk::WebPrintOperationGtk(const PrintInfo& printInfo)
-    : m_printSettings(printInfo.printSettings.get())
-    , m_pageSetup(printInfo.pageSetup.get())
+    : m_printSettings(printInfo.printSettings ? printInfo.printSettings : adoptGRef(gtk_print_settings_new()))
+    , m_pageSetup(printInfo.pageSetup ? printInfo.pageSetup : adoptGRef(gtk_page_setup_new()))
     , m_printMode(printInfo.printMode)
 {
 }
@@ -286,8 +287,9 @@ void WebPrintOperationGtk::endPrint()
     metadata.jpegEncoder = SkPDF::JPEG::Encode;
     if (m_printContext) {
         if (auto* document = m_printContext->frame()->document()) {
-            auto title = document->title().utf8();
-            metadata.fTitle = SkString(title.data(), title.length());
+            auto title = makeUTF8CString(document->title());
+            auto titleCharacters = byteCast<char>(title.span());
+            metadata.fTitle = SkString(titleCharacters.data(), titleCharacters.size());
         }
     }
 

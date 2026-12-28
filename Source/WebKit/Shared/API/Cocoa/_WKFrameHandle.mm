@@ -26,17 +26,19 @@
 #import "config.h"
 #import "_WKFrameHandleInternal.h"
 
+#import "WKObject.h"
 #import <WebCore/FrameIdentifier.h>
-#import <WebCore/WebCoreObjCExtras.h>
+#import <wtf/AlignedStorage.h>
 #import <wtf/cocoa/TypeCastsCocoa.h>
 
-@implementation _WKFrameHandle
+@implementation _WKFrameHandle {
+    AlignedStorage<API::FrameHandle> _frameHandle;
+}
+
+WK_OBJECT_DEALLOC_ON_MAIN_THREAD(_WKFrameHandle);
 
 - (void)dealloc
 {
-    if (WebCoreObjCScheduleDeallocateOnMainRunLoop(_WKFrameHandle.class, self))
-        return;
-
     SUPPRESS_UNCOUNTED_ARG _frameHandle->~FrameHandle();
 
     [super dealloc];
@@ -64,11 +66,16 @@
     return _frameHandle->frameID() ? _frameHandle->frameID()->toUInt64() : 0;
 }
 
+- (API::FrameHandle&)_frameHandle
+{
+    return *_frameHandle;
+}
+
 #pragma mark NSCopying protocol implementation
 
 - (id)copyWithZone:(NSZone *)zone
 {
-    return [self retain];
+    return retainPtr(self).leakRef();
 }
 
 #pragma mark NSSecureCoding protocol implementation

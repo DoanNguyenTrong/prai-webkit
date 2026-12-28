@@ -19,16 +19,9 @@ layer at (0,0) size 800x600
                 RenderText {#text} at (180,10) size 5x19
                   text run at (180,1) width 5: " "
                 RenderMenuList {SELECT} at (184,11) size 82x19 [bgcolor=#FFFFFF]
-                  RenderBlock {DIV} at (0,0) size 81x18
-                    RenderText {#text} at (8,2) size 50x13
-                      text run at (8,2) width 50: "Netscape"
                 RenderTextControl {INPUT} at (265,10) size 219x20 [bgcolor=#FFFFFF] [border: (2px inset #808080)]
                 RenderText {#text} at (483,10) size 5x19
                   text run at (483,1) width 5: " "
-                RenderButton {INPUT} at (487,11) size 54x19 [color=#000000D8] [bgcolor=#C0C0C0] [border: none (2px outset #C0C0C0) none (2px outset #C0C0C0)]
-                  RenderBlock (anonymous) at (8,2) size 37x13
-                    RenderText at (0,0) size 37x13
-                      text run at (0,0) width 37: "Search"
                 RenderBR {BR} at (540,10) size 1x19
                 RenderInline {SMALL} at (13,29) size 568x16
                   RenderInline {A} at (13,29) size 100x16 [color=#0000EE]
@@ -137,5 +130,13 @@ layer at (0,0) size 800x600
                       RenderTableCell {TD} at (0,0) size 0x0 [r=0 c=0 rs=1 cs=1]
 layer at (8,8) size 602x2 clip at (0,0) size 0x0
   RenderBlock {HR} at (0,0) size 602x2 [color=#808080] [border: (1px inset #808080)]
+layer at (195,78) size 81x18
+  RenderBlock {DIV} at (0,0) size 81x18
+    RenderText {#text} at (8,2) size 50x13
+      text run at (8,2) width 50: "Netscape"
 layer at (279,80) size 212x13
   RenderBlock {DIV} at (3,3) size 212x13
+layer at (498,78) size 52x18 clip at (500,78) size 48x18
+  RenderButton {INPUT} at (487,11) size 54x19 [color=#000000D8] [bgcolor=#C0C0C0] [border: none (2px outset #C0C0C0) none (2px outset #C0C0C0)]
+    RenderText {#text} at (8,2) size 37x13
+      text run at (8,2) width 37: "Search"

@@ -32,8 +32,7 @@
 #include <wtf/Ref.h>
 #include <wtf/RefCounted.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 class FontData;
 
@@ -51,17 +50,15 @@ public:
     void dumpDifferences(TextStream&, const InheritedData&) const;
 #endif
 
-    bool NODELETE fastPathInheritedEqual(const InheritedData&) const;
+    NODELETE bool fastPathInheritedEqual(const InheritedData&) const;
     bool nonFastPathInheritedEqual(const InheritedData&) const;
-    void NODELETE fastPathInheritFrom(const InheritedData&);
+    void fastPathInheritFrom(const InheritedData&);
 
     WebkitBorderSpacing borderHorizontalSpacing;
     WebkitBorderSpacing borderVerticalSpacing;
 
     LineHeight lineHeight;
-#if ENABLE(TEXT_AUTOSIZING)
-    LineHeight specifiedLineHeight;
-#endif
+    LineHeight textAutosizingAdjustedLineHeight;
 
     DataRef<FontData> fontData;
     WebCore::Color color;
@@ -73,5 +70,4 @@ private:
     void operator=(const InheritedData&) = delete;
 };
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

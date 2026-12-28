@@ -1,0 +1,25 @@
+The tests in this directory were imported from the W3C repository.
+Do NOT modify these tests directly in WebKit.
+Instead, create a pull request on the WPT github:
+	https://github.com/web-platform-tests/wpt
+
+Then run the Tools/Scripts/import-w3c-tests in WebKit to reimport
+
+Do NOT modify or remove this file.
+
+------------------------------------------------------------------------
+Properties requiring vendor prefixes:
+None
+------------------------------------------------------------------------
+List of files:
+/LayoutTests/imported/w3c/web-platform-tests/css/css-mixins/private/css-private-invalidation.tentative.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-mixins/private/css-private-lexical-scope.tentative.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-mixins/private/css-private-mixins-cssom.tentative.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-mixins/private/css-private-mixins-nesting.tentative.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-mixins/private/css-private-mixins.tentative.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-mixins/private/css-private-per-source-block.tentative.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-mixins/private/css-private-rule-types.tentative.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-mixins/private/private-cssom-insert-rule.tentative.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-mixins/private/private-cssom-serialization.tentative.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-mixins/private/private-cssom-style-api.tentative.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-mixins/private/private-shared-stylesheet.tentative.html

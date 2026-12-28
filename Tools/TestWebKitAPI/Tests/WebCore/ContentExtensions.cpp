@@ -31,7 +31,6 @@
 #include <JavaScriptCore/InitializeThreading.h>
 #include <WebCore/CSSParserContext.h>
 #include <WebCore/CombinedURLFilters.h>
-#include <WebCore/CommonAtomStrings.h>
 #include <WebCore/ContentExtensionActions.h>
 #include <WebCore/ContentExtensionCompiler.h>
 #include <WebCore/ContentExtensionError.h>
@@ -44,6 +43,7 @@
 #include <WebCore/NFAToDFA.h>
 #include <WebCore/ResourceLoadInfo.h>
 #include <WebCore/URLFilterParser.h>
+#include <algorithm>
 #include <wtf/MainThread.h>
 #include <wtf/RunLoop.h>
 #include <wtf/URL.h>
@@ -215,7 +215,6 @@ static ResourceLoadInfo requestInTopAndFrameURLs(ASCIILiteral url, ASCIILiteral 
 
 ContentExtensions::ContentExtensionsBackend makeBackend(String&& json)
 {
-    WebCore::initializeCommonAtomStrings();
     auto extension = InMemoryCompiledContentExtension::create(WTF::move(json));
     ContentExtensions::ContentExtensionsBackend backend;
     backend.addContentExtension("testFilter"_s, WTF::move(extension), { });
@@ -435,6 +434,19 @@ TEST_F(ContentExtensionTest, DotDoesNotIncludeEndOfLine)
     testRequest(backend, mainDocumentRequest("https://webkit.org/"_s), { });
     testRequest(backend, mainDocumentRequest("https://webkit.org/A"_s), { variantIndex<ContentExtensions::BlockLoadAction> });
     testRequest(backend, mainDocumentRequest("https://webkit.org/z"_s), { variantIndex<ContentExtensions::BlockLoadAction> });
+}
+
+TEST_F(ContentExtensionTest, RequestDomainWithStartAnchoredURLFilter)
+{
+    // The two url-filters that a requestDomains entry of example.com with the urlFilter "|https://" converts to.
+    auto backend = makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\"^https://example\\\\.com\"}},{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\"^https://.*\\\\.example\\\\.com\"}}]"_s);
+
+    testRequest(backend, mainDocumentRequest("https://example.com/"_s), { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(backend, mainDocumentRequest("https://example.com:8080/"_s), { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(backend, mainDocumentRequest("https://www.example.com/ads.js"_s), { variantIndex<ContentExtensions::BlockLoadAction> });
+
+    testRequest(backend, mainDocumentRequest("http://example.com/"_s), { });
+    testRequest(backend, mainDocumentRequest("https://notexample.com/"_s), { });
 }
 
 TEST_F(ContentExtensionTest, PrefixInfixSuffixExactMatch)
@@ -1142,13 +1154,13 @@ TEST_F(ContentExtensionTest, LoadType)
         "{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\"alwaysblock.pdf\"}}]"_s);
     
     testRequest(backend, mainDocumentRequest("http://webkit.org"_s), { });
-    testRequest(backend, { URL { "http://webkit.org"_str }, URL { "http://not_webkit.org"_str }, URL { "http://not_webkit.org"_str }, ResourceType::TopDocument }, { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(backend, { URL { "http://webkit.org"_s }, URL { "http://not_webkit.org"_s }, URL { "http://not_webkit.org"_s }, ResourceType::TopDocument }, { variantIndex<ContentExtensions::BlockLoadAction> });
         
     testRequest(backend, mainDocumentRequest("http://whatwg.org"_s), { variantIndex<ContentExtensions::BlockLoadAction> });
-    testRequest(backend, { URL { "http://whatwg.org"_str }, URL { "http://not_whatwg.org"_str }, URL { "http://not_whatwg.org"_str }, ResourceType::TopDocument }, { });
+    testRequest(backend, { URL { "http://whatwg.org"_s }, URL { "http://not_whatwg.org"_s }, URL { "http://not_whatwg.org"_s }, ResourceType::TopDocument }, { });
     
     testRequest(backend, mainDocumentRequest("http://foobar.org/alwaysblock.pdf"_s), { variantIndex<ContentExtensions::BlockLoadAction> });
-    testRequest(backend, { URL { "http://foobar.org/alwaysblock.pdf"_str }, URL { "http://not_foobar.org/alwaysblock.pdf"_str }, URL { "http://not_foobar.org/alwaysblock.pdf"_str }, ResourceType::TopDocument }, { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(backend, { URL { "http://foobar.org/alwaysblock.pdf"_s }, URL { "http://not_foobar.org/alwaysblock.pdf"_s }, URL { "http://not_foobar.org/alwaysblock.pdf"_s }, ResourceType::TopDocument }, { variantIndex<ContentExtensions::BlockLoadAction> });
 }
 
 TEST_F(ContentExtensionTest, ResourceType)
@@ -1172,18 +1184,48 @@ TEST_F(ContentExtensionTest, ResourceType)
 TEST_F(ContentExtensionTest, RequestMethod)
 {
     // Positive cases
-    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"get\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_str }, URL { "http://block_all_request_methods.org"_str }, ResourceType::TopDocument, false, RequestMethod::Get }, { variantIndex<ContentExtensions::BlockLoadAction> });
-    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"post\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_str }, URL { "http://block_all_request_methods.org"_str }, ResourceType::TopDocument, false, RequestMethod::Post }, { variantIndex<ContentExtensions::BlockLoadAction> });
-    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"head\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_str }, URL { "http://block_all_request_methods.org"_str }, ResourceType::TopDocument, false, RequestMethod::Head }, { variantIndex<ContentExtensions::BlockLoadAction> });
-    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"options\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_str }, URL { "http://block_all_request_methods.org"_str }, ResourceType::TopDocument, false, RequestMethod::Options }, { variantIndex<ContentExtensions::BlockLoadAction> });
-    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"trace\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_str }, URL { "http://block_all_request_methods.org"_str }, ResourceType::TopDocument, false, RequestMethod::Trace }, { variantIndex<ContentExtensions::BlockLoadAction> });
-    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"put\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_str }, URL { "http://block_all_request_methods.org"_str }, ResourceType::TopDocument, false, RequestMethod::Put }, { variantIndex<ContentExtensions::BlockLoadAction> });
-    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"delete\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_str }, URL { "http://block_all_request_methods.org"_str }, ResourceType::TopDocument, false, RequestMethod::Delete }, { variantIndex<ContentExtensions::BlockLoadAction> });
-    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"patch\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_str }, URL { "http://block_all_request_methods.org"_str }, ResourceType::TopDocument, false, RequestMethod::Patch }, { variantIndex<ContentExtensions::BlockLoadAction> });
-    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"connect\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_str }, URL { "http://block_all_request_methods.org"_str }, ResourceType::TopDocument, false, RequestMethod::Connect }, { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"get\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, ResourceType::TopDocument, false, RequestMethod::Get }, { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"post\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, ResourceType::TopDocument, false, RequestMethod::Post }, { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"head\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, ResourceType::TopDocument, false, RequestMethod::Head }, { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"options\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, ResourceType::TopDocument, false, RequestMethod::Options }, { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"trace\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, ResourceType::TopDocument, false, RequestMethod::Trace }, { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"put\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, ResourceType::TopDocument, false, RequestMethod::Put }, { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"delete\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, ResourceType::TopDocument, false, RequestMethod::Delete }, { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"patch\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, ResourceType::TopDocument, false, RequestMethod::Patch }, { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"connect\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, ResourceType::TopDocument, false, RequestMethod::Connect }, { variantIndex<ContentExtensions::BlockLoadAction> });
 
     // Negative case
-    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"get\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_str }, URL { "http://block_all_request_methods.org"_str }, ResourceType::TopDocument, false, RequestMethod::Post }, { });
+    testRequest(makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\", \"request-method\": \"get\"}}]"_s), { URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, URL { "http://block_all_request_methods.org"_s }, ResourceType::TopDocument, false, RequestMethod::Post }, { });
+}
+
+TEST_F(ContentExtensionTest, RequestMethodWithConditions)
+{
+    auto load = [](ASCIILiteral topURL, RequestMethod method) -> ResourceLoadInfo {
+        URL top { topURL };
+        return { URL { "https://cdn.test/tracker.js"_s }, top, top, ResourceType::Script, false, method };
+    };
+
+    auto ifTopURL = makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\"tracker\",\"request-method\":\"get\",\"if-top-url\":[\"example\\\\.com\"]}}]"_s);
+    testRequest(ifTopURL, load("https://example.com/"_s, RequestMethod::Get), { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(ifTopURL, load("https://example.com/"_s, RequestMethod::Post), { });
+    testRequest(ifTopURL, load("https://webkit.org/"_s, RequestMethod::Get), { });
+
+    auto unlessTopURL = makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\"tracker\",\"request-method\":\"get\",\"unless-top-url\":[\"example\\\\.com\"]}}]"_s);
+    testRequest(unlessTopURL, load("https://example.com/"_s, RequestMethod::Get), { });
+    testRequest(unlessTopURL, load("https://webkit.org/"_s, RequestMethod::Get), { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(unlessTopURL, load("https://webkit.org/"_s, RequestMethod::Post), { });
+
+    auto ifDomain = makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\"tracker\",\"request-method\":\"post\",\"if-domain\":[\"example.com\"]}}]"_s);
+    testRequest(ifDomain, load("https://example.com/"_s, RequestMethod::Post), { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(ifDomain, load("https://webkit.org/"_s, RequestMethod::Post), { });
+
+    auto ifFrameURL = makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\"tracker\",\"request-method\":\"get\",\"if-frame-url\":[\"example\\\\.com\"]}}]"_s);
+    testRequest(ifFrameURL, load("https://example.com/"_s, RequestMethod::Get), { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(ifFrameURL, load("https://webkit.org/"_s, RequestMethod::Get), { });
+
+    auto unlessFrameURL = makeBackend("[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\"tracker\",\"request-method\":\"get\",\"unless-frame-url\":[\"example\\\\.com\"]}}]"_s);
+    testRequest(unlessFrameURL, load("https://example.com/"_s, RequestMethod::Get), { });
+    testRequest(unlessFrameURL, load("https://webkit.org/"_s, RequestMethod::Get), { variantIndex<ContentExtensions::BlockLoadAction> });
 }
 
 TEST_F(ContentExtensionTest, ResourceAndLoadType)
@@ -1202,8 +1244,8 @@ TEST_F(ContentExtensionTest, ResourceOrLoadTypeMatchingEverything)
         "{\"action\":{\"type\":\"ignore-previous-rules\"},\"trigger\":{\"url-filter\":\".*\",\"load-type\":[\"first-party\"]}}]"_s);
     
     testRequest(backend, mainDocumentRequest("http://webkit.org"_s), { }, 0);
-    testRequest(backend, { URL { "http://webkit.org"_str }, URL { "http://not_webkit.org"_str }, URL { "http://not_webkit.org"_str }, ResourceType::TopDocument }, { variantIndex<ContentExtensions::BlockCookiesAction> });
-    testRequest(backend, { URL { "http://webkit.org"_str }, URL { "http://not_webkit.org"_str }, URL { "http://not_webkit.org"_str }, ResourceType::Image }, { variantIndex<ContentExtensions::BlockLoadAction>, variantIndex<ContentExtensions::BlockCookiesAction> });
+    testRequest(backend, { URL { "http://webkit.org"_s }, URL { "http://not_webkit.org"_s }, URL { "http://not_webkit.org"_s }, ResourceType::TopDocument }, { variantIndex<ContentExtensions::BlockCookiesAction> });
+    testRequest(backend, { URL { "http://webkit.org"_s }, URL { "http://not_webkit.org"_s }, URL { "http://not_webkit.org"_s }, ResourceType::Image }, { variantIndex<ContentExtensions::BlockLoadAction>, variantIndex<ContentExtensions::BlockCookiesAction> });
 }
     
 TEST_F(ContentExtensionTest, WideNFA)
@@ -1603,10 +1645,6 @@ TEST_F(ContentExtensionTest, InvalidJSON)
     checkCompilerError("[{\"action\":{\"type\":\"redirect\",\"redirect\":{\"transform\":{\"query-transform\":{\"add-or-replace-parameters\":[{\"key\":\"k\",\"value\":5}]}}}},\"trigger\":{\"url-filter\":\"webkit.org\"}}]"_s, ContentExtensionError::JSONAddOrReplaceParametersKeyValueMissingValueString);
     checkCompilerError("[{\"action\":{\"type\":\"redirect\",\"redirect\":{\"url\":\"https://127..1/\"}},\"trigger\":{\"url-filter\":\"webkit.org\"}}]"_s, ContentExtensionError::JSONRedirectURLInvalid);
     checkCompilerError("[{\"action\":{\"type\":\"redirect\",\"redirect\":{\"url\":\"JaVaScRiPt:dostuff\"}},\"trigger\":{\"url-filter\":\"webkit.org\"}}]"_s, ContentExtensionError::JSONRedirectToJavaScriptURL);
-    checkCompilerError("[{\"action\":{\"type\":\"redirect\",\"redirect\":{\"regex-substitution\":\"JaVaScRiPt:dostuff\"}},\"trigger\":{\"url-filter\":\"webkit.org\"}}]"_s, ContentExtensionError::JSONRedirectToJavaScriptURL);
-    checkCompilerError("[{\"action\":{\"type\":\"redirect\",\"redirect\":{\"regex-substitution\":\" javascript:dostuff\"}},\"trigger\":{\"url-filter\":\"webkit.org\"}}]"_s, ContentExtensionError::JSONRedirectToJavaScriptURL);
-    checkCompilerError("[{\"action\":{\"type\":\"redirect\",\"redirect\":{\"regex-substitution\":\"java\\tscript:dostuff\"}},\"trigger\":{\"url-filter\":\"webkit.org\"}}]"_s, ContentExtensionError::JSONRedirectToJavaScriptURL);
-    checkCompilerError("[{\"action\":{\"type\":\"redirect\",\"redirect\":{\"regex-substitution\":\"https://example.com/\\\\1\"}},\"trigger\":{\"url-filter\":\"webkit.org\"}}]"_s, { });
     checkCompilerError("[{\"action\":{\"type\":\"redirect\",\"redirect\":{\"transform\":{\"port\":\"not a number\"}}},\"trigger\":{\"url-filter\":\"webkit.org\"}}]"_s, ContentExtensionError::JSONRedirectInvalidPort);
     checkCompilerError("[{\"action\":{\"type\":\"redirect\",\"redirect\":{\"transform\":{\"port\":\"65536\"}}},\"trigger\":{\"url-filter\":\"webkit.org\"}}]"_s, ContentExtensionError::JSONRedirectInvalidPort);
     checkCompilerError("[{\"action\":{\"type\":\"redirect\",\"redirect\":{\"transform\":{\"query\":\"no-question-mark\"}}},\"trigger\":{\"url-filter\":\"webkit.org\"}}]"_s, ContentExtensionError::JSONRedirectInvalidQuery);
@@ -1772,6 +1810,37 @@ TEST_F(ContentExtensionTest, SplittingLargeNFAs)
         EXPECT_EQ(interpreter.interpret("ACCX"_s, 0).size(), 0ull);
         EXPECT_EQ(interpreter.interpret("ADDX"_s, 0).size(), 0ull);
     }
+}
+
+TEST_F(ContentExtensionTest, SmallAndLargeNFAs)
+{
+    ContentExtensions::CombinedURLFilters combinedURLFilters;
+    ContentExtensions::URLFilterParser parser(combinedURLFilters);
+    StringBuilder ruleList;
+    auto addBlockRule = [&](const String& urlFilter) {
+        ruleList.append(ruleList.isEmpty() ? '[' : ',', "{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\""_s, urlFilter, "\"}}"_s);
+        EXPECT_EQ(ContentExtensions::URLFilterParser::ParseStatus::Ok, parser.addPattern(urlFilter, false, 0));
+    };
+    for (unsigned i = 0; i < 1000; ++i)
+        addBlockRule(makeString("^https://domain"_s, i, "[.]test/path"_s, i, "/file"_s, i));
+    for (unsigned i = 0; i < 100; ++i)
+        addBlockRule(makeString("^https://wildcard"_s, i, "[.]test/.*ad[.]js"_s));
+    ruleList.append(']');
+
+    // SerializedNFA writes a large NFA to a file and keeps a small one in memory.
+    auto nfas = createNFAs(combinedURLFilters);
+    auto [smallest, largest] = std::ranges::minmax_element(nfas, { }, &ContentExtensions::NFA::memoryUsed);
+    EXPECT_LT(smallest->memoryUsed(), 64 * KB);
+    EXPECT_GT(largest->memoryUsed(), MB);
+
+    auto backend = makeBackend(String { ruleList.toString() });
+    testRequest(backend, mainDocumentRequest("https://domain0.test/path0/file0"_s), { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(backend, mainDocumentRequest("https://domain999.test/path999/file999"_s), { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(backend, mainDocumentRequest("https://domain1.test/path2/file1"_s), { });
+    testRequest(backend, mainDocumentRequest("https://wildcard0.test/ad.js"_s), { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(backend, mainDocumentRequest("https://wildcard99.test/scripts/ad.js"_s), { variantIndex<ContentExtensions::BlockLoadAction> });
+    testRequest(backend, mainDocumentRequest("https://wildcard99.test/scripts/app.js"_s), { });
+    testRequest(backend, mainDocumentRequest("https://wildcard100.test/ad.js"_s), { });
 }
     
 TEST_F(ContentExtensionTest, QuantifierInGroup)
@@ -3078,9 +3147,10 @@ TEST_F(ContentExtensionTest, Serialization)
         auto deserialized = RedirectAction::deserialize(buffer.span());
         EXPECT_EQ(deserialized, action);
     };
-    checkRedirectActionSerialization({ { RedirectAction::ExtensionPathAction { "extensionPath"_s } } }, 18);
-    checkRedirectActionSerialization({ { RedirectAction::RegexSubstitutionAction { "regexSubstitution"_s, "regexFilter"_s } } }, 41);
-    checkRedirectActionSerialization({ { RedirectAction::URLAction { "url"_s } } }, 8);
+    checkRedirectActionSerialization({ { RedirectAction::ExtensionPathAction { "extensionPath"_s } } }, 22);
+    checkRedirectActionSerialization({ { RedirectAction::RegexSubstitutionAction { "regexSubstitution"_s, "regexFilter"_s } } }, 45);
+    checkRedirectActionSerialization({ { RedirectAction::URLAction { "url"_s } } }, 12);
+    checkRedirectActionSerialization({ { RedirectAction::URLAction { "url"_s } }, 7 }, 12);
     checkRedirectActionSerialization({ { RedirectAction::URLTransformAction {
         String::fromUTF8("frägment"),
         "host"_s,
@@ -3090,11 +3160,11 @@ TEST_F(ContentExtensionTest, Serialization)
         { /* query */ },
         "scheme"_s,
         "username"_s
-    } } }, 68);
-    checkRedirectActionSerialization({ { RedirectAction::URLTransformAction { { }, { }, { }, { }, { }, { "query"_s }, { }, { } } } }, 20);
+    } } }, 72);
+    checkRedirectActionSerialization({ { RedirectAction::URLTransformAction { { }, { }, { }, { }, { }, { "query"_s }, { }, { } } } }, 24);
     checkRedirectActionSerialization({ { RedirectAction::URLTransformAction { { }, { }, { }, { }, { },
         { RedirectAction::URLTransformAction::QueryTransform { { { "key1"_s, false, "value1"_s }, { String::fromUTF8("key💩"), false, "value2"_s } }, { "testString1"_s, "testString2"_s } } }, { }, { },
-    } } }, 90);
+    } } }, 94);
 
     ModifyHeadersAction modifyHeaders { {
         { { ModifyHeadersAction::ModifyHeaderInfo::AppendOperation { "key1"_s, "value1"_s } } },
@@ -3118,7 +3188,7 @@ TEST_F(ContentExtensionTest, QueryTransformActions)
 
     URL testURL { "https://webkit.org/?foo=garply&baz=test&x+y=z&h%20llo=w%20rld"_s };
     action.applyToURL(testURL);
-    EXPECT_STREQ("https://webkit.org/?foo=bar&x+y=z&h%20llo=w%20rld&one=two", testURL.string().utf8().data());
+    EXPECT_EQ("https://webkit.org/?foo=bar&x+y=z&h%20llo=w%20rld&one=two"_s, String { testURL.string() });
 }
 
 TEST_F(ContentExtensionTest, IfFrameURL)
@@ -3182,11 +3252,11 @@ TEST_F(ContentExtensionTest, UnlessFrameURL)
 
 TEST_F(ContentExtensionTest, RegexSubstitution)
 {
-    auto transformURL = [] (String&& regexSubstitution, String&& regexFilter, String&& originalURL, const char* expectedTransformedURL) {
+    auto transformURL = [] (String&& regexSubstitution, String&& regexFilter, String&& originalURL, ASCIILiteral expectedTransformedURL) {
         WebCore::ContentExtensions::RedirectAction::RegexSubstitutionAction action { WTF::move(regexSubstitution), WTF::move(regexFilter) };
-        URL url(WTF::move(originalURL));
+        URL url(WTF::move(originalURL).releaseImpl());
         action.applyToURL(url);
-        EXPECT_STREQ(url.string().utf8().data(), expectedTransformedURL);
+        EXPECT_EQ(String { url.string() }, expectedTransformedURL);
     };
     transformURL("https://\\1.xyz.com/"_s, "^https://www\\.(abc?)\\.xyz\\.com/"_s, "https://www.abc.xyz.com"_s, "https://abc.xyz.com/"_s);
     transformURL("https://\\1.\\1.xyz.com/"_s, "^https://www\\.(abc?)\\.xyz\\.com/"_s, "https://www.ab.xyz.com"_s, "https://ab.ab.xyz.com/"_s);
@@ -3194,8 +3264,6 @@ TEST_F(ContentExtensionTest, RegexSubstitution)
     transformURL("https://example.com/\\0\\1"_s, "^https://www\\.(abc?)\\.xyz\\.com/"_s, "https://www.ab.xyz.com"_s, "https://example.com/https://www.ab.xyz.com/ab"_s);
     transformURL("https://example.com/\\1\\2\\3\\4\\5\\6\\7\\8\\9\\10\\11\\12\\13\\14"_s, "^https://(e)(x)(a)(m)(p)(l)(e)(w)(e)(b)(s)(i)(t)(e)/"_s, "https://examplewebsite/"_s, "https://example.com/examplewee0e1e2e3e4"_s);
     transformURL("https://!@#$%^&*invalidURL\\1/"_s, "^https://www\\.(abc?)\\.xyz\\.com/"_s, "https://www.abc.xyz.com"_s, "https://www.abc.xyz.com/"_s);
-    transformURL("\\1:alert(1)"_s, "^http://example\\.org/(javascript)$"_s, "http://example.org/javascript"_s, "http://example.org/javascript"_s);
-    transformURL("\\1://example.com/"_s, "^http://example\\.org/(https)$"_s, "http://example.org/https"_s, "https://example.com/"_s);
 }
 
 TEST_F(ContentExtensionTest, IgnoreFollowingRules)

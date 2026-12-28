@@ -27,6 +27,8 @@
 #include "ElementTargetingTypes.h"
 
 #include "SharedBuffer.h"
+#include "TextExtraction.h"
+#include <ranges>
 #include <wtf/JSONValues.h>
 
 namespace WebCore {
@@ -40,13 +42,13 @@ Ref<SharedBuffer> serializeTargetedElementSelectors(const TargetedElementSelecto
     for (auto selectorSet : selectors) {
         Ref selectorSetArray = JSON::Array::create();
         for (auto selector : selectorSet)
-            selectorSetArray->pushString(selector);
+            selectorSetArray->pushString(selector.impl());
         selectorsArray->pushArray(WTF::move(selectorSetArray));
     }
     rootObject->setArray("selectors"_s, WTF::move(selectorsArray));
 
     auto jsonString = rootObject->toJSONString();
-    return SharedBuffer::create(jsonString.utf8().span());
+    return SharedBuffer::create(utf8Bytes(jsonString));
 }
 
 std::optional<TargetedElementSelectors> deserializeTargetedElementSelectors(std::span<const uint8_t> data)
@@ -76,7 +78,7 @@ std::optional<TargetedElementSelectors> deserializeTargetedElementSelectors(std:
 
         HashSet<String> selectorSet;
         for (size_t j = 0; j < selectorSetArray->length(); ++j) {
-            auto selectorString = selectorSetArray->get(j)->asString();
+            String selectorString = selectorSetArray->get(j)->asString();
             if (selectorString.isNull())
                 return { };
             selectorSet.add(selectorString);
@@ -85,6 +87,21 @@ std::optional<TargetedElementSelectors> deserializeTargetedElementSelectors(std:
     }
 
     return result;
+}
+
+void mergeRemoteFrameContent(TargetedElementInfo& info, const TargetedFrameContent& content)
+{
+    info.hasAudibleMedia |= content.hasAudibleMedia;
+    info.mediaAndLinkURLs.addAll(content.mediaAndLinkURLs);
+
+    info.renderedText = makeString(info.renderedText, ' ', content.renderedText).trim(isASCIIWhitespace);
+    info.screenReaderText = makeString(info.screenReaderText, ' ', content.screenReaderText).trim(isASCIIWhitespace);
+
+    if (!info.hasLargeReplacedDescendant) {
+        info.hasLargeReplacedDescendant = std::ranges::any_of(content.largestReplacedContentSizes, [&](auto& size) {
+            return TextExtraction::isLargeReplacedContent(size, info.sizeInDocument);
+        });
+    }
 }
 
 } // namespace WebCore

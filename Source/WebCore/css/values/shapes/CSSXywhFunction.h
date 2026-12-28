@@ -27,14 +27,13 @@
 #include <WebCore/CSSBorderRadius.h>
 #include <WebCore/CSSPrimitiveNumericTypes.h>
 
-namespace WebCore {
-namespace CSS {
+namespace WebCore::CSS {
 
 // <xywh()> = xywh( <length-percentage>{2} <length-percentage [0,∞]>{2} [ round <'border-radius'> ]? )
 // https://drafts.csswg.org/css-shapes-1/#funcdef-basic-shape-xywh
 struct Xywh {
-    using Location = SpaceSeparatedPoint<LengthPercentage<AllUnzoomed>>;
-    using Size = SpaceSeparatedSize<LengthPercentage<NonnegativeUnzoomed>>;
+    using Location = SpaceSeparatedPoint<LengthPercentage<>>;
+    using Size = SpaceSeparatedSize<LengthPercentage<Nonnegative>>;
 
     Location location;
     Size size;
@@ -42,9 +41,9 @@ struct Xywh {
 
     bool operator==(const Xywh&) const = default;
 };
-using XywhFunction = FunctionNotation<CSSValueXywh, Xywh>;
+using XywhFunction = FunctionNotation<CSSValueID::Xywh, Xywh>;
 
-template<size_t I> const auto& get(const Xywh& value)
+template<size_t I> const auto& get(const Xywh& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.location;
@@ -56,7 +55,6 @@ template<size_t I> const auto& get(const Xywh& value)
 
 template<> struct Serialize<Xywh> { void operator()(StringBuilder&, const SerializationContext&, const Xywh&); };
 
-} // namespace CSS
-} // namespace WebCore
+} // namespace WebCore::CSS
 
 DEFINE_TUPLE_LIKE_CONFORMANCE(WebCore::CSS::Xywh, 3)

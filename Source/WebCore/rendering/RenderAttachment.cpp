@@ -29,25 +29,24 @@
 #if ENABLE(ATTACHMENT_ELEMENT)
 
 #include "ContainerNodeInlines.h"
+#include "DisplayIteratorBox.h"
 #include "FloatRect.h"
 #include "FloatRoundedRect.h"
 #include "FrameSelection.h"
 #include "HTMLAttachmentElement.h"
+#include "NaturalDimensions.h"
+#include "PaintDispatcher.h"
 #include "RenderBoxInlines.h"
-#include "RenderChildIterator.h"
 #include "RenderObjectInlines.h"
 #include "RenderTheme.h"
-#include "StyleComputedStyle+SettersInlines.h"
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/URL.h>
 
 namespace WebCore {
 
-using namespace HTMLNames;
-
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderAttachment);
 
-RenderAttachment::RenderAttachment(HTMLAttachmentElement& element, Style::ComputedStyle&& style)
+RenderAttachment::RenderAttachment(HTMLAttachmentElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderReplaced(Type::Attachment, element, WTF::move(style), LayoutSize())
     , m_isWideLayout(element.isWideLayout())
 {
@@ -59,7 +58,7 @@ RenderAttachment::RenderAttachment(HTMLAttachmentElement& element, Style::Comput
 
 RenderAttachment::~RenderAttachment() = default;
 
-HTMLAttachmentElement& NODELETE RenderAttachment::attachmentElement() const
+NODELETE HTMLAttachmentElement& RenderAttachment::attachmentElement() const
 {
     return downcast<HTMLAttachmentElement>(nodeForNonAnonymous());
 }
@@ -67,7 +66,7 @@ HTMLAttachmentElement& NODELETE RenderAttachment::attachmentElement() const
 LayoutSize RenderAttachment::layoutWideLayoutAttachmentOnly()
 {
     if (auto* wideLayoutShadowElement = attachmentElement().wideLayoutShadowContainer()) {
-        if (auto* wideLayoutShadowRenderer = downcast<RenderBox>(wideLayoutShadowElement->renderer())) {
+        if (CheckedPtr wideLayoutShadowRenderer = downcast<RenderBox>(wideLayoutShadowElement->renderer())) {
             if (wideLayoutShadowRenderer->needsLayout())
                 wideLayoutShadowRenderer->layout();
             ASSERT(!wideLayoutShadowRenderer->needsLayout());
@@ -79,27 +78,29 @@ LayoutSize RenderAttachment::layoutWideLayoutAttachmentOnly()
 
 void RenderAttachment::layout()
 {
+    auto oldSize = contentBoxRect().size();
+
     if (auto size = layoutWideLayoutAttachmentOnly(); !size.isEmpty()) {
-        setIntrinsicSize(size);
+        setNaturalSize(size);
         RenderReplaced::layout();
         if (hasShadowContent())
-            layoutShadowContent(intrinsicSize());
+            layoutShadowContent(oldSize);
         return;
     }
 
-    LayoutSize newIntrinsicSize = theme().attachmentIntrinsicSize(*this);
+    LayoutSize newNaturalSize = theme().attachmentIntrinsicSize(*this);
 
     if (!theme().attachmentShouldAllowWidthToShrink(*this)) {
-        m_minimumIntrinsicWidth = std::max(m_minimumIntrinsicWidth, newIntrinsicSize.width());
-        newIntrinsicSize.setWidth(m_minimumIntrinsicWidth);
+        m_minimumIntrinsicWidth = std::max(m_minimumIntrinsicWidth, newNaturalSize.width());
+        newNaturalSize.setWidth(m_minimumIntrinsicWidth);
     }
 
-    setIntrinsicSize(newIntrinsicSize);
+    setNaturalSize(newNaturalSize);
 
     RenderReplaced::layout();
     
     if (hasShadowContent())
-        layoutShadowContent(newIntrinsicSize);
+        layoutShadowContent(oldSize);
 }
 
 bool RenderAttachment::shouldDrawBorder() const
@@ -122,7 +123,7 @@ void RenderAttachment::setSelectionState(HighlightState state)
     protect(attachmentElement())->addSelectionClasses(HTMLAttachmentElement::HighlightState(uint8_t(state)));
 }
 
-void RenderAttachment::paintReplaced(PaintInfo& paintInfo, const LayoutPoint& offset)
+void RenderAttachment::paintReplaced(PaintInfo& paintInfo, const LayoutPoint& offset) const
 {
     ASSERT(!isSkippedContentRoot(*this));
 
@@ -135,14 +136,10 @@ void RenderAttachment::paintReplaced(PaintInfo& paintInfo, const LayoutPoint& of
     theme().paint(*this, paintInfo, paintRect);
 }
 
-void RenderAttachment::layoutShadowContent(const LayoutSize& size)
+bool RenderAttachment::shadowContentSizesItself(const RenderBox& renderBox) const
 {
-    for (auto& renderBox : childrenOfType<RenderBox>(*this)) {
-        renderBox.mutableStyle().setHeight(Style::PreferredSize::Fixed { size.height() });
-        renderBox.mutableStyle().setWidth(Style::PreferredSize::Fixed { size.width() });
-        renderBox.setNeedsLayout(MarkingBehavior::MarkOnlyThis);
-        renderBox.layout();
-    }
+    // The natural size of the attachment comes from the size of this container.
+    return renderBox.element() && renderBox.element() == attachmentElement().wideLayoutShadowContainer();
 }
 
 bool RenderAttachment::paintWideLayoutAttachmentOnly(const PaintInfo& paintInfo, const LayoutPoint& offset) const
@@ -151,11 +148,13 @@ bool RenderAttachment::paintWideLayoutAttachmentOnly(const PaintInfo& paintInfo,
         return false;
 
     if (auto* wideLayoutShadowElement = attachmentElement().wideLayoutShadowContainer()) {
-        if (auto* wideLayoutShadowRenderer = wideLayoutShadowElement->renderer()) {
+        if (CheckedPtr wideLayoutShadowRenderer = wideLayoutShadowElement->renderer()) {
+            auto shadowBox = DisplayIterator::boxFor(downcast<RenderBox>(*wideLayoutShadowRenderer));
             auto shadowPaintInfo = paintInfo;
+            shadowPaintInfo.updateSubtreePaintRootForChildren(this);
             for (PaintPhase phase : { PaintPhase::BlockBackground, PaintPhase::ChildBlockBackgrounds, PaintPhase::Float, PaintPhase::Foreground, PaintPhase::Outline }) {
                 shadowPaintInfo.phase = phase;
-                wideLayoutShadowRenderer->paint(shadowPaintInfo, offset);
+                Paint::paint(*shadowBox, shadowPaintInfo, offset + shadowBox->offsetInParent());
             }
         }
 
@@ -163,6 +162,11 @@ bool RenderAttachment::paintWideLayoutAttachmentOnly(const PaintInfo& paintInfo,
         return true;
     }
     return false;
+}
+
+NaturalDimensions RenderAttachment::zoomedNaturalDimensions() const
+{
+    return NaturalDimensions::fixed(FloatSize { naturalSizeWithDefaultObjectSizeFallback() });
 }
 
 } // namespace WebCore

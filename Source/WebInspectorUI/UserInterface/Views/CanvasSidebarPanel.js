@@ -349,7 +349,7 @@ WI.CanvasSidebarPanel = class CanvasSidebarPanel extends WI.NavigationSidebarPan
         if (!(treeElement instanceof WI.RecordingActionTreeElement))
             return;
 
-        console.assert(this._recording, "Missing recording for action tree element.", treeElement);
+        console.assert(this._recording, treeElement);
         this._recording[WI.CanvasSidebarPanel.SelectedActionSymbol] = treeElement.representedObject;
 
         const onlyExisting = true;
@@ -381,8 +381,7 @@ WI.CanvasSidebarPanel = class CanvasSidebarPanel extends WI.NavigationSidebarPan
         const selectedByUser = false;
         canvasTreeElement.revealAndSelect(omitFocus, selectedByUser);
 
-        if (this._canvas.supportsRecording)
-            this._recordButtonNavigationItem.enabled = true;
+        this._recordButtonNavigationItem.enabled = true;
 
         this.recording = null;
     }
@@ -446,13 +445,13 @@ WI.CanvasSidebarPanel = class CanvasSidebarPanel extends WI.NavigationSidebarPan
 
         if (this._scopeBar) {
             let scopeBarItem = this._scopeBar.item(this._recording.displayName);
-            console.assert(scopeBarItem, "Missing scopeBarItem for recording.", this._recording);
+            console.assert(scopeBarItem, this._recording);
             scopeBarItem.selected = true;
         }
 
         let initialStateAction = this._recording.actions[0];
         if (initialStateAction.ready && !this._recordingTreeOutline.getCachedTreeElement(initialStateAction)) {
-            this._recordingTreeOutline.appendChild(new WI.RecordingActionTreeElement(initialStateAction, 0, this._recording.type));
+            this._recordingTreeOutline.appendChild(new WI.RecordingActionTreeElement(initialStateAction, 0, this._recording));
 
             if (!this._recording[WI.CanvasSidebarPanel.SelectedActionSymbol])
                 this.action = initialStateAction;
@@ -480,7 +479,7 @@ WI.CanvasSidebarPanel = class CanvasSidebarPanel extends WI.NavigationSidebarPan
 
     _updateRecordNavigationItem()
     {
-        if (!this._canvas?.supportsRecording) {
+        if (!this._canvas) {
             this._recordButtonNavigationItem.enabled = false;
             return;
         }
@@ -557,7 +556,7 @@ WI.CanvasSidebarPanel = class CanvasSidebarPanel extends WI.NavigationSidebarPan
 
     _createRecordingActionTreeElement(action, index, parent)
     {
-        let treeElement = new WI.RecordingActionTreeElement(action, index, this._recording.type);
+        let treeElement = new WI.RecordingActionTreeElement(action, index, this._recording);
 
         parent.appendChild(treeElement);
 

@@ -30,16 +30,17 @@
 #import "Buffer.h"
 #import "CommandEncoder.h"
 #import "Device.h"
+#import <time.h>
 #import <wtf/StdLibExtras.h>
 #import <wtf/TZoneMallocInlines.h>
 
-namespace WebGPU {
+namespace WebGPU::Metal {
 
 Lock QuerySet::querySetLock;
 __attribute__((no_destroy)) std::unique_ptr<Vector<id<MTLCounterSampleBuffer>>> QuerySet::m_counterSampleBuffers;
 __attribute__((no_destroy)) std::unique_ptr<Vector<RangeSet<Range<uint32_t>>>> QuerySet::m_counterSampleBufferFreeRanges;
 
-Ref<QuerySet> Device::createQuerySet(const WGPUQuerySetDescriptor& descriptor)
+RefPtr<WebGPU::QuerySet> Device::createQuerySet(const WebGPU::QuerySetDescriptor& descriptor)
 {
     QuerySet::createContainersIfNeeded();
 
@@ -50,53 +51,50 @@ Ref<QuerySet> Device::createQuerySet(const WGPUQuerySetDescriptor& descriptor)
         return QuerySet::createInvalid(*this);
     }
 
-    const char* label = descriptor.label;
-    auto type = descriptor.type;
-
-    switch (type) {
-    case WGPUQueryType_Timestamp: {
-#if !PLATFORM(WATCHOS)
+    switch (descriptor.type) {
+    case WebGPU::QueryType::Timestamp: {
+        ensureTimestampCoarseningParameters();
+#if PLATFORM(IOS_FAMILY_SIMULATOR) && CPU(ARM64)
+        if (!baseCapabilities().timestampCounterSet) {
+            auto buffer = safeCreateBuffer(sizeof(uint64_t) * count, MTLStorageModeShared);
+            buffer.label = descriptor.label.createNSString().get();
+            return QuerySet::create(buffer, count, WebGPU::QueryType::Timestamp, *this);
+        }
+#endif
         auto querySetWithOffset = QuerySet::counterSampleBufferWithOffsetForDevice(count, *this);
         if (!querySetWithOffset.buffer)
             return QuerySet::createInvalid(*this);
 
-        return QuerySet::create(WTF::move(querySetWithOffset), count, type, *this);
-#else
-        return QuerySet::createInvalid(*this);
-#endif
-    } case WGPUQueryType_Occlusion: {
+        return QuerySet::create(WTF::move(querySetWithOffset), count, WebGPU::QueryType::Timestamp, *this);
+    } case WebGPU::QueryType::Occlusion: {
         auto buffer = safeCreateBuffer(sizeof(uint64_t) * count, MTLStorageModePrivate);
-        buffer.label = fromAPI(label).createNSString().get();
-        return QuerySet::create(buffer, count, type, *this);
+        buffer.label = descriptor.label.createNSString().get();
+        return QuerySet::create(buffer, count, WebGPU::QueryType::Occlusion, *this);
     }
-    case WGPUQueryType_Force32:
-        return QuerySet::createInvalid(*this);
     }
+    RELEASE_ASSERT_NOT_REACHED();
 }
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(QuerySet);
 
-QuerySet::QuerySet(id<MTLBuffer> buffer, uint32_t count, WGPUQueryType type, Device& device)
+QuerySet::QuerySet(id<MTLBuffer> buffer, uint32_t count, WebGPU::QueryType type, Device& device)
     : m_device(device)
     , m_visibilityBuffer(buffer)
     , m_count(count)
     , m_type(type)
 {
-    RELEASE_ASSERT(m_type != WGPUQueryType_Force32);
 }
 
-QuerySet::QuerySet(CounterSampleBuffer&& buffer, uint32_t count, WGPUQueryType type, Device& device)
+QuerySet::QuerySet(CounterSampleBuffer&& buffer, uint32_t count, WebGPU::QueryType type, Device& device)
     : m_device(device)
     , m_timestampBufferWithOffset(WTF::move(buffer))
     , m_count(count)
     , m_type(type)
 {
-    RELEASE_ASSERT(m_type != WGPUQueryType_Force32);
 }
 
 QuerySet::QuerySet(Device& device)
     : m_device(device)
-    , m_type(WGPUQueryType_Force32)
 {
 }
 
@@ -137,7 +135,7 @@ void QuerySet::setOverrideLocation(QuerySet&, uint32_t, uint32_t)
 
 void QuerySet::setCommandEncoder(CommandEncoder& commandEncoder) const
 {
-    CommandEncoder::trackEncoder(commandEncoder, m_commandEncoders);
+    commandEncoder.trackEncoderForQuerySet(*this, m_commandEncoders);
     commandEncoder.addBuffer(m_visibilityBuffer);
     commandEncoder.addBuffer(m_timestampBufferWithOffset.buffer);
     if (isDestroyed())
@@ -147,6 +145,15 @@ void QuerySet::setCommandEncoder(CommandEncoder& commandEncoder) const
 QuerySet::CounterSampleBuffer QuerySet::counterSampleBufferWithOffset() const
 {
     return m_timestampBufferWithOffset;
+}
+
+void QuerySet::writeCPUTimestamp(uint32_t queryIndex) const
+{
+    if (!m_visibilityBuffer || queryIndex >= m_count || m_type != WebGPU::QueryType::Timestamp)
+        return;
+    auto timestamps = unsafeMakeSpan(static_cast<uint64_t*>(m_visibilityBuffer.contents), m_visibilityBuffer.length / sizeof(uint64_t));
+    if (queryIndex < timestamps.size())
+        timestamps[queryIndex] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
 void QuerySet::destroyQuerySet(const QuerySet& querySet)
@@ -227,36 +234,4 @@ void QuerySet::createContainersIfNeeded()
     }
 }
 
-} // namespace WebGPU
-
-#pragma mark WGPU Stubs
-
-void NODELETE wgpuQuerySetReference(WGPUQuerySet querySet)
-{
-    WebGPU::fromAPI(querySet).ref();
-}
-
-void wgpuQuerySetRelease(WGPUQuerySet querySet)
-{
-    WebGPU::fromAPI(querySet).deref();
-}
-
-void wgpuQuerySetDestroy(WGPUQuerySet querySet)
-{
-    protect(WebGPU::fromAPI(querySet))->destroy();
-}
-
-void wgpuQuerySetSetLabel(WGPUQuerySet querySet, const char* label)
-{
-    protect(WebGPU::fromAPI(querySet))->setLabel(WebGPU::fromAPI(label));
-}
-
-uint32_t wgpuQuerySetGetCount(WGPUQuerySet querySet)
-{
-    return WebGPU::fromAPI(querySet).count();
-}
-
-WGPUQueryType wgpuQuerySetGetType(WGPUQuerySet querySet)
-{
-    return WebGPU::fromAPI(querySet).type();
-}
+} // namespace WebGPU::Metal

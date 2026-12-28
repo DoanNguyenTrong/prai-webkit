@@ -31,6 +31,7 @@
 #include "StringFunctions.h"
 #include "TestController.h"
 #include "UIScriptContext.h"
+#include <JavaScriptCore/JSStringRefCPP.h>
 #include <JavaScriptCore/JavaScript.h>
 #include <JavaScriptCore/OpaqueJSString.h>
 #include <WebKit/WKTextCheckerGLib.h>
@@ -86,11 +87,12 @@ void UIScriptControllerGtk::setContinuousSpellCheckingEnabled(bool enabled)
 
 void UIScriptControllerGtk::copyText(JSStringRef text)
 {
-    auto string = text->string().utf8();
+    auto string = makeUTF8CString(text->string());
 #if USE(GTK4)
-    gdk_clipboard_set_text(gdk_display_get_clipboard(gdk_display_get_default()), string.data());
+    gdk_clipboard_set_text(gdk_display_get_clipboard(gdk_display_get_default()), string.legacyCStringPointer());
 #else
-    gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), string.data(), string.length());
+    auto characters = byteCast<char>(string.span());
+    gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), characters.data(), characters.size());
 #endif
 }
 
@@ -192,11 +194,11 @@ static Ref<JSON::Object> toJSONObject(GVariant* variant)
     while (g_variant_iter_loop(&iter, "{&sv}", &key, &value)) {
         const GVariantType* type = g_variant_get_type(value);
         if (type && g_variant_type_equal(type, G_VARIANT_TYPE_VARDICT))
-            jsonObject->setObject(String::fromLatin1(key), toJSONObject(value));
+            jsonObject->setObject(String::fromLatin1(key).releaseImpl(), toJSONObject(value));
         else if (type && g_variant_type_equal(type, G_VARIANT_TYPE_STRING))
-            jsonObject->setString(String::fromLatin1(key), String::fromLatin1(g_variant_get_string(value, nullptr)));
+            jsonObject->setString(String::fromLatin1(key).releaseImpl(), String::fromLatin1(g_variant_get_string(value, nullptr)).releaseImpl());
         else if (type && g_variant_type_equal(type, G_VARIANT_TYPE_DOUBLE))
-            jsonObject->setDouble(String::fromLatin1(key), g_variant_get_double(value));
+            jsonObject->setDouble(String::fromLatin1(key).releaseImpl(), g_variant_get_double(value));
     }
     return jsonObject;
 }
@@ -204,10 +206,10 @@ static Ref<JSON::Object> toJSONObject(GVariant* variant)
 JSObjectRef UIScriptControllerGtk::contentsOfUserInterfaceItem(JSStringRef interfaceItem) const
 {
     auto* webView = TestController::singleton().mainWebView()->platformView();
-    GRefPtr<GVariant> contentDictionary = WKViewContentsOfUserInterfaceItem(webView, toWTFString(interfaceItem).utf8().data());
+    GRefPtr<GVariant> contentDictionary = WKViewContentsOfUserInterfaceItem(webView, makeUTF8CString(toWTFString(interfaceItem)).legacyCStringPointer());
     auto jsonObject = toJSONObject(contentDictionary.get());
 
-    return JSValueToObject(m_context->jsContext(), contentDictionary ? JSValueMakeFromJSONString(m_context->jsContext(), createJSString(jsonObject->toJSONString().utf8().data()).get()) : JSValueMakeUndefined(m_context->jsContext()), nullptr);
+    return JSValueToObject(m_context->jsContext(), contentDictionary ? JSValueMakeFromJSONString(m_context->jsContext(), ::createJSString(jsonObject->toJSONString().releaseImpl()).get()) : JSValueMakeUndefined(m_context->jsContext()), nullptr);
 }
 
 void UIScriptControllerGtk::setWebViewEditable(bool editable)
@@ -274,9 +276,9 @@ void UIScriptControllerGtk::sendEventStream(JSStringRef eventsJSON, JSValueRef c
             break;
         }
 
-        auto eventTypeString = eventObject->getString("type"_s);
+        String eventTypeString = eventObject->getString("type"_s);
         if (!eventTypeString) {
-            WTFLogAlways("Failed to find type key in %s", eventTypeString.utf8().data());
+            SAFE_WTFLOGALWAYS("Failed to find type key in %s", eventTypeString);
             break;
         }
 
@@ -284,15 +286,15 @@ void UIScriptControllerGtk::sendEventStream(JSStringRef eventsJSON, JSValueRef c
             auto phase = WheelEventPhase::NoPhase;
             auto momentumPhase = WheelEventPhase::NoPhase;
 
-            auto phaseString = eventObject->getString("phase"_s);
+            String phaseString = eventObject->getString("phase"_s);
             if (!phaseString.isNull())
                 phase = wheelEventPhaseFromString(phaseString);
 
-            auto momentumPhaseString = eventObject->getString("momentumPhase"_s);
+            String momentumPhaseString = eventObject->getString("momentumPhase"_s);
             if (!momentumPhaseString.isNull()) {
                 momentumPhase = wheelEventPhaseFromString(momentumPhaseString);
                 if (momentumPhase == WheelEventPhase::Cancelled || momentumPhase == WheelEventPhase::MayBegin) {
-                    WTFLogAlways("Invalid value %s for momentumPhase", momentumPhaseString.utf8().data());
+                    SAFE_WTFLOGALWAYS("Invalid value %s for momentumPhase", momentumPhaseString);
                     break;
                 }
             }

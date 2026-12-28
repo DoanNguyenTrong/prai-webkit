@@ -25,41 +25,78 @@
 
 #pragma once
 
+#if !__has_feature(objc_arc)
+#error This header requires ARC. Include it only from files compiled with -fobjc-arc.
+#endif
+
 #import "Pipeline.h"
 #import "PipelineLayout.h"
 
+#import <WebGPU/WebGPUCpp.h>
+#import <atomic>
+#import <memory>
+#import <mutex>
 #import <wtf/FastMalloc.h>
 #import <wtf/HashMap.h>
 #import <wtf/HashTraits.h>
+#import <wtf/Lock.h>
 #import <wtf/Ref.h>
-#import <wtf/RefCountedAndCanMakeWeakPtr.h>
+#import <wtf/RetainPtr.h>
 #import <wtf/TZoneMalloc.h>
 #import <wtf/WeakPtr.h>
+#import <wtf/threads/BinarySemaphore.h>
 
-struct WGPURenderPipelineImpl {
-};
 
-namespace WebGPU {
+namespace WebGPU::Metal {
 
 class BindGroupLayout;
 class Device;
 class TextureOrTextureView;
 class TextureView;
+struct PendingPipelineErrorState;
+
+struct PendingRenderPipelineCompilation {
+    BinarySemaphore semaphore;
+    WTF::Lock resolveLock;
+    std::atomic<bool> isReady { false };
+    RetainPtr<id<MTLFunction>> vertexFunction;
+    RetainPtr<id<MTLFunction>> fragmentFunction;
+    RetainPtr<id<MTLRenderPipelineState>> renderPipelineState;
+    RetainPtr<NSString> errorMessage;
+    bool hadLibraryError { false };
+    bool didWait WTF_GUARDED_BY_LOCK(resolveLock) { false };
+
+    void complete()
+    {
+        isReady.store(true, std::memory_order_release);
+        semaphore.signal();
+    }
+
+    id<MTLRenderPipelineState> wait()
+    {
+        Locker locker { resolveLock };
+        if (!didWait) {
+            semaphore.wait();
+            didWait = true;
+        }
+        return renderPipelineState.get();
+    }
+};
 
 // https://gpuweb.github.io/gpuweb/#gpurenderpipeline
-class RenderPipeline : public RefCountedAndCanMakeWeakPtr<RenderPipeline>, public WGPURenderPipelineImpl {
+class RenderPipeline final : public WebGPU::RenderPipeline {
     WTF_MAKE_TZONE_ALLOCATED(RenderPipeline);
 public:
     struct BufferData {
         uint64_t stride { 0 };
         uint64_t lastStride { 0 };
-        WGPUVertexStepMode stepMode { WGPUVertexStepMode_Vertex };
+        WebGPU::VertexStepMode stepMode { WebGPU::VertexStepMode::Vertex };
     };
-    using RequiredBufferIndicesContainer = HashMap<uint32_t, BufferData, DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>>;
+    using RequiredBufferIndicesContainer = HashMap<uint32_t, BufferData>;
 
-    static Ref<RenderPipeline> create(MTLPrimitiveType primitiveType, std::optional<MTLIndexType> indexType, MTLWinding frontFace, MTLCullMode cullMode, MTLDepthClipMode depthClipMode, MTLDepthStencilDescriptor *depthStencilDescriptor, Ref<PipelineLayout>&& pipelineLayout, float depthBias, float depthBiasSlopeScale, float depthBiasClamp, uint32_t sampleMask, MTLRenderPipelineDescriptor* renderPipelineDescriptor, uint32_t colorAttachmentCount, const WGPURenderPipelineDescriptor& descriptor, RequiredBufferIndicesContainer&& requiredBufferIndices, BufferBindingSizesForPipeline&& minimumBufferSizes, uint64_t uniqueId, uint32_t vertexShaderBindingCount, Device& device)
+    static Ref<RenderPipeline> create(MTLPrimitiveType primitiveType, std::optional<MTLIndexType> indexType, MTLWinding frontFace, MTLCullMode cullMode, MTLDepthClipMode depthClipMode, MTLDepthStencilDescriptor *depthStencilDescriptor, Ref<PipelineLayout>&& pipelineLayout, float depthBias, float depthBiasSlopeScale, float depthBiasClamp, uint32_t sampleMask, MTLRenderPipelineDescriptor* renderPipelineDescriptor, uint32_t colorAttachmentCount, WebGPU::PrimitiveTopology primitiveTopology, std::optional<WebGPU::IndexFormat> stripIndexFormat, uint32_t sampleCount, bool hasFragment, Vector<std::optional<WebGPU::TextureFormat>>&& colorTargetFormats, std::optional<WebGPU::TextureFormat> depthStencilFormat, bool writesStencil, RequiredBufferIndicesContainer&& requiredBufferIndices, BufferBindingSizesForPipeline&& minimumBufferSizes, uint64_t uniqueId, uint32_t vertexShaderBindingCount, Device& device)
     {
-        return adoptRef(*new RenderPipeline(primitiveType, indexType, frontFace, cullMode, depthClipMode, depthStencilDescriptor, WTF::move(pipelineLayout), depthBias, depthBiasSlopeScale, depthBiasClamp, sampleMask, renderPipelineDescriptor, colorAttachmentCount, descriptor, WTF::move(requiredBufferIndices), WTF::move(minimumBufferSizes), uniqueId, vertexShaderBindingCount, device));
+        return adoptRef(*new RenderPipeline(primitiveType, indexType, frontFace, cullMode, depthClipMode, depthStencilDescriptor, WTF::move(pipelineLayout), depthBias, depthBiasSlopeScale, depthBiasClamp, sampleMask, renderPipelineDescriptor, colorAttachmentCount, primitiveTopology, stripIndexFormat, sampleCount, hasFragment, WTF::move(colorTargetFormats), depthStencilFormat, writesStencil, WTF::move(requiredBufferIndices), WTF::move(minimumBufferSizes), uniqueId, vertexShaderBindingCount, device));
     }
 
     static Ref<RenderPipeline> createInvalid(Device& device)
@@ -69,16 +106,23 @@ public:
 
     ~RenderPipeline();
 
-    Ref<BindGroupLayout> getBindGroupLayout(uint32_t groupIndex);
-    void NODELETE setLabel(String&&);
+    Ref<WebGPU::BindGroupLayout> getBindGroupLayout(uint32_t groupIndex) final;
+    NODELETE void setLabel(String&&) final;
 
-    bool isValid() const { return m_renderPipelineDescriptor && m_pipelineLayout->isValid(); }
+    bool isValid() const final { return m_isValid && m_renderPipelineDescriptor && m_pipelineLayout->isValid(); }
+    void ensureCompiled() const { waitForPendingCompilation(); }
 
-    MTLRenderPipelineDescriptor* renderPipelineDescriptor() const { return m_renderPipelineDescriptor; }
+    MTLRenderPipelineDescriptor* renderPipelineDescriptor() const;
+    bool isPipelineStateReady() const { return m_renderPipelineState || !m_pendingCompilation || m_pendingCompilation->isReady.load(std::memory_order_acquire); }
+    id<MTLRenderPipelineState> precompiledPipelineState() const { return m_renderPipelineState; }
+    std::shared_ptr<PendingRenderPipelineCompilation> pendingCompilation() const { return m_pendingCompilation; }
     id<MTLRenderPipelineState> renderPipelineState() const;
     id<MTLRenderPipelineState> icbRenderPipelineState() const;
 
-    id<MTLDepthStencilState> NODELETE depthStencilState() const;
+    void setPrecompiledRenderPipelineState(id<MTLRenderPipelineState>);
+    void setPendingCompilation(std::shared_ptr<PendingRenderPipelineCompilation>&&, std::unique_ptr<PendingPipelineErrorState>&&);
+
+    NODELETE id<MTLDepthStencilState> depthStencilState() const;
     bool validateDepthStencilState(bool depthReadOnly, bool stencilReadOnly) const;
     MTLPrimitiveType primitiveType() const { return m_primitiveType; }
     MTLWinding frontFace() const { return m_frontFace; }
@@ -92,29 +136,45 @@ public:
 
     Device& device() const { return m_device; }
     PipelineLayout& pipelineLayout() const { return m_pipelineLayout; }
-    NSString* errorValidatingColorDepthStencilTargets(const WGPURenderPassDescriptor&, const Vector<TextureOrTextureView>&, const std::optional<TextureOrTextureView>&) const;
-    bool validateRenderBundle(const WGPURenderBundleEncoderDescriptor&) const;
+    NSString* errorValidatingColorDepthStencilTargets(const Vector<TextureOrTextureView>&, const std::optional<TextureOrTextureView>&) const;
+    bool validateRenderBundle(bool depthReadOnly, bool stencilReadOnly, uint32_t sampleCount, std::span<const std::optional<WebGPU::TextureFormat>> colorFormats, std::optional<WebGPU::TextureFormat> depthStencilFormat) const;
     bool writesDepth() const;
-    bool NODELETE writesStencil() const;
+    NODELETE bool writesStencil() const;
 
     const RequiredBufferIndicesContainer& requiredBufferIndices() const LIFETIME_BOUND { return m_requiredBufferIndices; }
-    WGPUPrimitiveTopology primitiveTopology() const { return m_descriptor.primitive.topology; }
+    WebGPU::PrimitiveTopology primitiveTopology() const { return m_primitiveTopology; }
 
-    MTLIndexType stripIndexFormat() const { return m_descriptor.primitive.stripIndexFormat == WGPUIndexFormat_Uint16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32; }
+    // Nullopt when the pipeline did not specify a stripIndexFormat, which no index buffer format
+    // can ever match.
+    std::optional<MTLIndexType> stripIndexFormat() const { return m_indexType; }
 
-    const BufferBindingSizesForBindGroup* NODELETE minimumBufferSizes(uint32_t) const;
+    NODELETE const BufferBindingSizesForBindGroup* minimumBufferSizes(uint32_t) const;
     RefPtr<RenderPipeline> recomputeLastStrideAsStride() const;
     uint64_t uniqueId() const { return m_uniqueId; }
     uint32_t vertexShaderBindingCount() const { return m_vertexShaderBindingCount; }
+    uint64_t requiredImmediateSlots() const { return m_requiredImmediateSlots; }
+    bool usesVertexImmediates() const { return m_usesVertexImmediates; }
+    bool usesFragmentImmediates() const { return m_usesFragmentImmediates; }
+    void setImmediateInfo(uint64_t requiredImmediateSlots, bool usesVertexImmediates, bool usesFragmentImmediates)
+    {
+        m_requiredImmediateSlots = requiredImmediateSlots;
+        m_usesVertexImmediates = usesVertexImmediates;
+        m_usesFragmentImmediates = usesFragmentImmediates;
+    }
 
 private:
-    RenderPipeline(MTLPrimitiveType, std::optional<MTLIndexType>, MTLWinding, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor *, Ref<PipelineLayout>&&, float depthBias, float depthBiasSlopeScale, float depthBiasClamp, uint32_t sampleMask, MTLRenderPipelineDescriptor*, uint32_t colorAttachmentCount, const WGPURenderPipelineDescriptor&, RequiredBufferIndicesContainer&&, BufferBindingSizesForPipeline&&, uint64_t uniqueId, uint32_t vertexShaderBindingCount, Device&);
+    RenderPipeline(MTLPrimitiveType, std::optional<MTLIndexType>, MTLWinding, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor *, Ref<PipelineLayout>&&, float depthBias, float depthBiasSlopeScale, float depthBiasClamp, uint32_t sampleMask, MTLRenderPipelineDescriptor*, uint32_t colorAttachmentCount, WebGPU::PrimitiveTopology, std::optional<WebGPU::IndexFormat> stripIndexFormat, uint32_t sampleCount, bool hasFragment, Vector<std::optional<WebGPU::TextureFormat>>&& colorTargetFormats, std::optional<WebGPU::TextureFormat> depthStencilFormat, bool writesStencil, RequiredBufferIndicesContainer&&, BufferBindingSizesForPipeline&&, uint64_t uniqueId, uint32_t vertexShaderBindingCount, Device&);
     RenderPipeline(Device&);
+    void waitForPendingCompilation() const;
     bool colorTargetsMatch(MTLRenderPassDescriptor*, uint32_t) const;
     bool depthAttachmentMatches(MTLRenderPassDepthAttachmentDescriptor*) const;
     bool stencilAttachmentMatches(MTLRenderPassStencilAttachmentDescriptor*) const;
 
     mutable id<MTLRenderPipelineState> m_renderPipelineState { nil };
+    mutable std::shared_ptr<PendingRenderPipelineCompilation> m_pendingCompilation;
+    mutable std::unique_ptr<PendingPipelineErrorState> m_pendingErrorState;
+    mutable bool m_isValid { true };
+    mutable bool m_psoCompilationFailed { false };
 
     const Ref<Device> m_device;
     MTLPrimitiveType m_primitiveType;
@@ -133,14 +193,19 @@ private:
     RequiredBufferIndicesContainer m_requiredBufferIndices;
     const Ref<PipelineLayout> m_pipelineLayout;
     mutable RefPtr<RenderPipeline> m_lastStrideAsStridePipeline;
-    WGPURenderPipelineDescriptor m_descriptor;
-    WGPUDepthStencilState m_descriptorDepthStencil;
-    WGPUFragmentState m_descriptorFragment;
-    Vector<WGPUColorTargetState> m_descriptorTargets;
+    const WebGPU::PrimitiveTopology m_primitiveTopology { WebGPU::PrimitiveTopology::TriangleList };
+    const std::optional<WebGPU::IndexFormat> m_stripIndexFormat;
+    const uint32_t m_sampleCount { 0 };
+    const bool m_hasFragment { false };
+    const Vector<std::optional<WebGPU::TextureFormat>> m_colorTargetFormats;
+    const std::optional<WebGPU::TextureFormat> m_depthStencilFormat;
     const BufferBindingSizesForPipeline m_minimumBufferSizes;
     const uint64_t m_uniqueId { 0 };
     const uint32_t m_vertexShaderBindingCount { 0 };
-    bool m_writesStencil { false };
+    uint64_t m_requiredImmediateSlots { 0 };
+    bool m_usesVertexImmediates { false };
+    bool m_usesFragmentImmediates { false };
+    const bool m_writesStencil { false };
 };
 
-} // namespace WebGPU
+} // namespace WebGPU::Metal

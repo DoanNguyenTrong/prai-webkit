@@ -27,9 +27,9 @@
 #include "FontRanges.h"
 
 #include "Font.h"
-#include "FontSelector.h"
 #include "GlyphPage.h"
 #include <wtf/Assertions.h>
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/CharacterProperties.h>
 #include <wtf/text/WTFString.h>
@@ -43,10 +43,9 @@ const Font* FontRanges::Range::font(ExternalResourceDownloadPolicy policy) const
     return protect(m_fontAccessor)->font(policy);
 }
 
-FontRanges::FontRanges(FontRanges&& other, IsGenericFontFamily isGenericFontFamily)
-    : m_ranges { WTF::move(other.m_ranges) }
-    , m_isGenericFontFamily { isGenericFontFamily }
+const Font* FontRanges::Range::fontIfRealized() const
 {
+    return protect(m_fontAccessor)->fontIfRealized();
 }
 
 class TrivialFontAccessor final : public FontAccessor {
@@ -67,12 +66,17 @@ private:
         return m_font.get();
     }
 
+    const Font* fontIfRealized() const final
+    {
+        return m_font.get();
+    }
+
     bool isLoading() const final
     {
         return m_font->isInterstitial();
     }
 
-    RefPtr<Font> m_font;
+    const RefPtr<Font> m_font;
 };
 
 FontRanges::FontRanges(RefPtr<Font>&& font)
@@ -89,7 +93,7 @@ GlyphData FontRanges::glyphDataForCharacter(char32_t character, ExternalResource
     if (isGenericFontFamily() && isPrivateUseAreaCharacter(character))
         return GlyphData();
 
-    for (auto& range : m_ranges) {
+    for (auto& range : borrow(m_ranges)) {
         if (range.from() <= character && character <= range.to()) {
             if (RefPtr font = range.font(policy)) {
                 if (font->isInterstitial()) {
@@ -135,7 +139,7 @@ const Font& FontRanges::fontForFirstRange() const
 
 bool FontRanges::isLoading() const
 {
-    for (auto& range : m_ranges) {
+    for (auto& range : borrow(m_ranges)) {
         if (protect(range.fontAccessor())->isLoading())
             return true;
     }

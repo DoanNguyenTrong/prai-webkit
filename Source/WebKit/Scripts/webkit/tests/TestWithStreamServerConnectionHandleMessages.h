@@ -45,14 +45,14 @@ class SendStreamServerConnection {
 public:
     using Arguments = std::tuple<IPC::StreamServerConnectionHandle>;
 
-    static IPC::MessageName name() { return IPC::MessageName::TestWithStreamServerConnectionHandle_SendStreamServerConnection; }
+    static constexpr IPC::MessageName name() { return IPC::MessageName::TestWithStreamServerConnectionHandle_SendStreamServerConnection; }
     static constexpr bool isSync = false;
     static constexpr bool canDispatchOutOfOrder = false;
     static constexpr bool replyCanDispatchOutOfOrder = false;
     static constexpr bool deferSendingIfSuspended = false;
 
-    explicit SendStreamServerConnection(IPC::StreamServerConnectionHandle&& handle)
-        : m_handle(WTF::move(handle))
+    explicit SendStreamServerConnection(IPC::StreamServerConnectionHandle&& handleMoveIn)
+        : m_handle(WTF::move(handleMoveIn))
     {
     }
 
@@ -63,7 +63,7 @@ public:
     }
 
 private:
-    IPC::StreamServerConnectionHandle&& m_handle;
+    IPC::StreamServerConnectionHandle m_handle;
 };
 
 } // namespace TestWithStreamServerConnectionHandle

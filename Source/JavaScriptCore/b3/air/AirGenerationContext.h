@@ -34,7 +34,7 @@
 #include <wtf/SharedTask.h>
 #include <wtf/Vector.h>
 
-namespace JSC { namespace B3 { namespace Air {
+namespace JSC::B3::Air {
 
 class Code;
 
@@ -47,13 +47,27 @@ public:
     typedef void LatePathFunction(CCallHelpers&, GenerationContext&);
     typedef SharedTask<LatePathFunction> LatePath;
 
+    template<typename Functor>
+    void addLatePath(Origin origin, const Functor& functor)
+    {
+        latePaths.append(std::tuple {
+            origin,
+            createSharedTask<LatePathFunction>(
+                [=](CCallHelpers& jit, GenerationContext&) {
+                    functor(jit);
+                })
+            });
+    }
+
     Vector<std::tuple<Origin, Ref<LatePath>>> latePaths;
     IndexMap<BasicBlock*, Box<MacroAssembler::Label>> blockLabels;
+    IndexMap<BasicBlock*, MacroAssembler::JumpList> blockJumps;
     BasicBlock* currentBlock { nullptr };
+    BasicBlock* nextBlock { nullptr };
     unsigned indexInBlock { UINT_MAX };
     Code* code { nullptr };
 };
 
-} } } // namespace JSC::B3::Air
+} // namespace JSC::B3::Air
 
 #endif // ENABLE(B3_JIT)

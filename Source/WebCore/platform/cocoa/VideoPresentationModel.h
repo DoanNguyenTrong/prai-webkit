@@ -70,6 +70,7 @@ public:
     virtual FloatSize videoDimensions() const = 0;
     virtual bool hasVideo() const = 0;
     virtual bool isChildOfElementFullscreen() const = 0;
+    virtual bool hasObjectViewBox() const { return false; }
 
     virtual void willEnterPictureInPicture() = 0;
     virtual void didEnterPictureInPicture() = 0;
@@ -82,6 +83,7 @@ public:
     virtual void returnVideoContentLayer() { };
     virtual void returnVideoView() { };
     virtual void didSetupFullscreen() { };
+    virtual void didCreateFullscreenPlayerLayer() { };
     virtual void didEnterFullscreen(const FloatSize&) { };
     virtual void failedToEnterFullscreen() { };
     virtual void willExitFullscreen() { };
@@ -100,7 +102,7 @@ public:
     virtual void requestHideCaptionDisplaySettingsPreview() { }
 #endif
 
-    virtual void requestRouteSharingPolicyAndContextUID(CompletionHandler<void(RouteSharingPolicy, String)>&& completionHandler) { completionHandler(RouteSharingPolicy::Default, emptyString()); }
+    virtual void requestRouteSharingPolicyAndContextUID(CompletionHandler<void(RouteSharingPolicy, String&&)>&& completionHandler) { completionHandler(RouteSharingPolicy::Default, String { emptyString() }); }
 
 #if PLATFORM(IOS_FAMILY)
     virtual UIViewController *presentingViewController() { return nullptr; }
@@ -119,6 +121,7 @@ public:
     virtual ~VideoPresentationModelClient() = default;
 
     virtual void hasVideoChanged(bool) { }
+    virtual void hasObjectViewBoxChanged(bool) { }
     virtual void videoDimensionsChanged(const FloatSize&) { }
     virtual void willEnterPictureInPicture() { }
     virtual void didEnterPictureInPicture() { }

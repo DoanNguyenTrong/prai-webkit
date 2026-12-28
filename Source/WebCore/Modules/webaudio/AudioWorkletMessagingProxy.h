@@ -54,10 +54,13 @@ public:
 
     void detachFromThread() final;
 
-    AudioWorkletThread& workletThread() { return m_workletThread.get(); }
+    AudioWorkletThread& workletThread() LIFETIME_BOUND { return m_workletThread.get(); }
+
+    enum class StopThread : bool { ReleaseProcessors, ThreadOnly };
+    void stopThread(StopThread = StopThread::ReleaseProcessors);
 
     void postTaskToAudioWorklet(Function<void(AudioWorklet&)>&&);
-    ScriptExecutionContextIdentifier NODELETE loaderContextIdentifier() const final;
+    NODELETE ScriptExecutionContextIdentifier loaderContextIdentifier() const final;
 
     uint32_t checkedPtrCount() const final { return CanMakeThreadSafeCheckedPtr<AudioWorkletMessagingProxy>::checkedPtrCount(); }
     uint32_t checkedPtrCountWithoutThreadCheck() const final { return CanMakeThreadSafeCheckedPtr<AudioWorkletMessagingProxy>::checkedPtrCountWithoutThreadCheck(); }
@@ -80,6 +83,7 @@ private:
     WeakPtr<AudioWorklet> m_worklet;
     const ScriptExecutionContextIdentifier m_documentIdentifier;
     const Ref<AudioWorkletThread> m_workletThread;
+    bool m_wasAskedToTerminate { false };
 };
 
 } // namespace WebCore

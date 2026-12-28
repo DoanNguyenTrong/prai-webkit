@@ -55,7 +55,7 @@ class Table : public ThreadSafeRefCounted<Table> {
     WTF_MAKE_NONCOPYABLE(Table);
     WTF_MAKE_TZONE_ALLOCATED(Table);
 public:
-    static RefPtr<Table> tryCreate(VM&, uint32_t initial, std::optional<uint64_t> maximum, TableElementType, Type, Wasm::AddressType);
+    static RefPtr<Table> tryCreate(VM&, uint64_t initial, std::optional<uint64_t> maximum, TableElementType, Type, Wasm::AddressType);
 
     JS_EXPORT_PRIVATE ~Table() = default;
 
@@ -64,7 +64,7 @@ public:
 
     static constexpr ptrdiff_t offsetOfLength() { return OBJECT_OFFSETOF(Table, m_length); }
 
-    static uint32_t NODELETE allocatedLength(uint32_t length);
+    NODELETE static uint32_t allocatedLength(uint32_t length);
 
     JSWebAssemblyTable* owner() const { return m_owner; }
     void setOwner(JSWebAssemblyTable* owner)
@@ -79,15 +79,16 @@ public:
     bool isFuncrefTable() const { return m_type == TableElementType::Funcref; }
     Type wasmType() const { return m_wasmType; }
     Wasm::AddressType addressType() const { return m_addressType; }
-    FuncRefTable* NODELETE asFuncrefTable();
+    NODELETE FuncRefTable* asFuncrefTable();
 
-    static bool isValidLength(uint32_t length) { return length < maxTableEntries; }
+    static bool isValidLength(uint64_t length) { return length <= maxTableEntries; }
 
     void clear(uint32_t);
     void set(uint32_t, JSValue);
+    void fill(VM&, JSValue);
     JSValue get(uint32_t);
 
-    std::optional<uint32_t> grow(uint32_t delta, JSValue defaultValue);
+    std::optional<uint32_t> grow(uint64_t delta, JSValue defaultValue);
     void copy(Table* srcTable, uint32_t dstIndex, uint32_t srcIndex);
 
     DECLARE_VISIT_AGGREGATE;
@@ -97,10 +98,10 @@ public:
 protected:
     Table(uint32_t initial, std::optional<uint64_t> maximum, Type, Wasm::AddressType, TableElementType = TableElementType::Externref);
 
-    template<typename Visitor> constexpr decltype(auto) NODELETE visitDerived(Visitor&&);
+    template<typename Visitor> constexpr decltype(auto) visitDerived(Visitor&&);
     template<typename Visitor> constexpr decltype(auto) visitDerived(Visitor&&) const;
 
-    void NODELETE setLength(uint32_t);
+    NODELETE void setLength(uint32_t);
 
     bool isFixedSized() const { return m_isFixedSized; }
 
@@ -110,7 +111,7 @@ protected:
     Type m_wasmType;
     // For concrete (RTT-bearing) heap types, retain the canonical RTT so the
     // pointer embedded in m_wasmType does not dangle.
-    RefPtr<const RTT> m_wasmTypeRTT;
+    const RefPtr<const RTT> m_wasmTypeRTT;
     bool m_isFixedSized { false };
     Wasm::AddressType m_addressType;
     JSWebAssemblyTable* m_owner;
@@ -123,7 +124,10 @@ public:
 
     void clear(uint32_t);
     void set(uint32_t, JSValue);
+    void fill(VM&, JSValue);
     JSValue get(uint32_t index) const { return m_jsValues.get()[index].get(); }
+
+    static constexpr ptrdiff_t offsetOfJSValues() { return OBJECT_OFFSETOF(ExternOrAnyRefTable, m_jsValues); }
 
 private:
     ExternOrAnyRefTable(uint32_t initial, std::optional<uint64_t> maximum, Type wasmType, Wasm::AddressType);
@@ -143,10 +147,11 @@ public:
 
     void setFunction(uint32_t, WebAssemblyFunctionBase*);
     void setLazy(uint32_t, JSWebAssemblyInstance* targetInstance, FunctionSpaceIndex);
-    const Function& NODELETE function(uint32_t) const;
+    NODELETE const Function& function(uint32_t) const;
     void copyFunction(FuncRefTable* srcTable, uint32_t dstIndex, uint32_t srcIndex);
 
     static constexpr ptrdiff_t offsetOfFunctions() { return OBJECT_OFFSETOF(FuncRefTable, m_importableFunctions); }
+    static constexpr ptrdiff_t offsetOfWrappers() { return OBJECT_OFFSETOF(FuncRefTable, m_wrappers); }
     static constexpr ptrdiff_t offsetOfTail() { return WTF::roundUpToMultipleOf<alignof(Function)>(sizeof(FuncRefTable)); }
     static constexpr ptrdiff_t offsetOfFunctionsForFixedSizedTable() { return offsetOfTail(); }
 
@@ -164,6 +169,7 @@ public:
 
     void clear(uint32_t);
     void set(uint32_t, JSValue);
+    void fill(VM&, JSValue);
     WebAssemblyFunctionBase* get(uint32_t index);
 
     void registerInstance(JSWebAssemblyInstance&);

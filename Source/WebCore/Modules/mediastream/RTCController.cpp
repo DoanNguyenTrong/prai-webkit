@@ -37,10 +37,6 @@
 #include "LibWebRTCUtils.h"
 #endif
 
-#if USE(GSTREAMER_WEBRTC)
-#include "GStreamerWebRTCLogSink.h"
-#endif
-
 #endif
 
 namespace WebCore {
@@ -72,8 +68,8 @@ void RTCController::remove(RTCPeerConnection& connection)
 
 static inline bool matchDocumentOrigin(Document& document, SecurityOrigin& topOrigin, SecurityOrigin& clientOrigin)
 {
-    if (topOrigin.isSameOriginAs(protect(document.securityOrigin())))
-        return true;
+    // Only share the disablement between documents with the exact same top origin and origin,
+    // never with other documents (e.g. the top frame) from a third-party iframe's capture.
     return topOrigin.isSameOriginAs(protect(document.topOrigin())) && clientOrigin.isSameOriginAs(protect(document.securityOrigin()));
 }
 
@@ -82,7 +78,7 @@ bool RTCController::shouldDisableICECandidateFiltering(Document& document)
     if (!m_shouldFilterICECandidates)
         return true;
     return notFound != m_filteringDisabledOrigins.findIf([&] (const auto& origin) {
-        return matchDocumentOrigin(document, origin.topOrigin, origin.clientOrigin);
+        return matchDocumentOrigin(document, protect(origin.topOrigin), protect(origin.clientOrigin));
     });
 }
 
@@ -187,21 +183,9 @@ void RTCController::startGatheringLogs(Document& document, LogCallback&& callbac
 #if USE(LIBWEBRTC)
     if (!m_logSink) {
         m_logSink = makeUnique<LibWebRTCLogSink>([weakThis = WeakPtr { *this }](auto&& logLevel, auto&& logMessage) {
-            ensureOnMainThread([weakThis, logMessage = fromStdString(logMessage).isolatedCopy(), logLevel] mutable {
+            ensureOnMainThread([weakThis, logMessage = fromStdString(logMessage), logLevel] mutable {
                 if (RefPtr protectedThis = weakThis.get())
                     protectedThis->m_callback("backend-logs"_s, WTF::move(logMessage), toWebRTCLogLevel(logLevel), nullptr);
-            });
-        });
-        m_logSink->start();
-    }
-#endif
-
-#if USE(GSTREAMER_WEBRTC)
-    if (!m_logSink) {
-        m_logSink = makeUnique<GStreamerWebRTCLogSink>([weakThis = WeakPtr { *this }](const auto& logLevel, const auto& logMessage) {
-            ensureOnMainThread([weakThis, logMessage = logMessage.isolatedCopy(), logLevel = logLevel.isolatedCopy()] mutable {
-                if (RefPtr protectedThis = weakThis.get())
-                    protectedThis->m_callback("backend-logs"_s, WTF::move(logMessage), WTF::move(logLevel), nullptr);
             });
         });
         m_logSink->start();
@@ -234,7 +218,7 @@ void RTCController::startGatheringStatLogs(RTCPeerConnection& connection)
 
 void RTCController::stopLoggingWebRTCLogs()
 {
-#if USE(LIBWEBRTC) || USE(GSTREAMER_WEBRTC)
+#if USE(LIBWEBRTC)
     if (!m_logSink)
         return;
 

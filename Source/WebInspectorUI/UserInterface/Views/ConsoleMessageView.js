@@ -219,6 +219,8 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
             if (!this._extraParameters || this._extraParameters.length <= 1)
                 this._objectTree.expand();
         }
+
+        this.dispatchEventToListeners(WI.ConsoleMessageView.Event.DisclosureChanged);
     }
 
     collapse()
@@ -231,6 +233,8 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
             if (!this._extraParameters || this._extraParameters.length <= 1)
                 this._objectTree.collapse();
         }
+
+        this.dispatchEventToListeners(WI.ConsoleMessageView.Event.DisclosureChanged);
     }
 
     toggle()
@@ -338,9 +342,9 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
 
             case WI.ConsoleMessage.MessageType.StartGroup:
             case WI.ConsoleMessage.MessageType.StartGroupCollapsed:
-                var args = this._message.parameters || [this._message.messageText || WI.UIString("Group")];
-                this._formatWithSubstitutionString(args, element);
-                this._extraParameters = null;
+                var args = this._message.parameters?.slice() || [this._message.messageText || WI.UIString("Group")];
+                // Clicking the title toggles the group, so it cannot expand to show extra parameters.
+                this._appendFormattedArguments(element, args, {inline: true});
                 return;
 
             case WI.ConsoleMessage.MessageType.Timing: {
@@ -355,44 +359,32 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
                 if (this._message.level === WI.ConsoleMessage.MessageLevel.Log) {
                     let divider = null;
 
-                    if (this._message.parameters.length > 1) {
+                    if (this._message.parameters?.length > 1) {
                         this._appendFormattedArguments(element, this._message.parameters.slice(1));
 
                         divider = element.appendChild(document.createElement("hr"));
                     }
 
-                    let target = this._message.parameters[0];
-                    if (target === "Viewport")
-                        target = WI.UIString("Viewport");
-                    this._appendFormattedArguments(element, [target]);
+                    let target = this._message.parameters?.[0];
+                    if (target) {
+                        if (target === "Viewport")
+                            target = WI.UIString("Viewport");
+                        this._appendFormattedArguments(element, [target]);
+                    }
 
-                    if (this._message.messageText) {
-                        let img = document.createElement("img");
-                        img.classList.add("show-grid");
-                        img.src = this._message.messageText;
-                        img.setAttribute("filename", WI.FileUtilities.screenshotString() + ".png");
-                        img.addEventListener("load", (event) => {
-                            if (img.width >= img.height)
-                                img.width = img.width / window.devicePixelRatio;
-                            else
-                                img.height = img.height / window.devicePixelRatio;
-                            element.appendChild(img);
-                        });
-                        img.addEventListener("error", (event) => {
-                            this._element.setAttribute("data-labelprefix", WI.UIString("Error: "));
-                            this._element.classList.add("console-error-level");
-                            this._element.classList.remove("console-log-level");
+                    if (this._message.messageText)
+                        this._appendScreenshotImage(element, divider);
+                    else if (this._message.screenshotId) {
+                        let placeholder = element.appendChild(document.createElement("div"));
+                        placeholder.className = "screenshot-placeholder";
+                        placeholder.textContent = WI.UIString("Screenshot unavailable");
 
-                            if (divider) {
-                                while (divider.nextSibling)
-                                    divider.nextSibling.remove();
-                            } else
-                                element.removeChildren();
-
-                            let args = [WI.UIString("Could not capture screenshot"), this._message.messageText];
-                            if (this._extraParameters)
-                                args.pushAll(this._extraParameters);
-                            this._appendFormattedArguments(element, args);
+                        this._message.screenshotPromise.then((imageData) => {
+                            if (imageData) {
+                                this._appendScreenshotImage(element, divider, placeholder);
+                                return;
+                            }
+                            this._showScreenshotFailure(element, divider);
                         });
                     }
                     return;
@@ -410,7 +402,7 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
                     return;
                 }
 
-                console.assert();
+                console.assert(false, this._message);
                 break;
             }
             }
@@ -420,6 +412,49 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
 
         var args = this._message.parameters || [this._message.messageText];
         this._appendFormattedArguments(element, args);
+    }
+
+    _appendScreenshotImage(element, divider, placeholder)
+    {
+        let img = document.createElement("img");
+        img.classList.add("show-grid");
+        img.src = this._message.messageText;
+        img.setAttribute("filename", WI.FileUtilities.screenshotString() + ".png");
+        img.addEventListener("load", (event) => {
+            if (img.width >= img.height)
+                img.width = img.width / window.devicePixelRatio;
+            else
+                img.height = img.height / window.devicePixelRatio;
+            placeholder?.remove();
+            element.appendChild(img);
+
+            this.dispatchEventToListeners(WI.ConsoleMessageView.Event.ImageLoaded);
+        });
+        img.addEventListener("error", (event) => {
+            this._showScreenshotFailure(element, divider, this._message.messageText);
+        });
+    }
+
+    _showScreenshotFailure(element, divider, imageData)
+    {
+        this._element.setAttribute("data-labelprefix", WI.UIString("Error: "));
+        this._element.classList.add("console-error-level");
+        this._element.classList.remove("console-log-level");
+
+        if (divider) {
+            while (divider.nextSibling)
+                divider.nextSibling.remove();
+        } else
+            element.removeChildren();
+
+        let args = [WI.UIString("Could not capture screenshot")];
+        if (imageData)
+            args.push(imageData);
+        if (this._extraParameters)
+            args.pushAll(this._extraParameters);
+        this._appendFormattedArguments(element, args);
+
+        this.dispatchEventToListeners(WI.ConsoleMessageView.Event.ImageFailed);
     }
 
     _appendSavedResultIndex(element)
@@ -476,7 +511,10 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
         if (callFrame && (!callFrame.isConsoleEvaluation || WI.settings.debugShowConsoleEvaluations.value)) {
             let existingCallFrameView = this._callFrameView;
 
-            this._callFrameView = new WI.CallFrameView(callFrame, {showFunctionName: !!callFrame.functionName});
+            this._callFrameView = new WI.CallFrameView(callFrame, {
+                showFunctionName: !!callFrame.functionName,
+                stackTrace: this._message.stackTrace,
+            });
             this._callFrameView.classList.add("console-message-location");
 
             if (existingCallFrameView)
@@ -490,7 +528,7 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
             var parameter = this._createRemoteObjectIfNeeded(this._message.parameters[0]);
 
             parameter.findFunctionSourceCodeLocation().then((result) => {
-                if (result === WI.RemoteObject.SourceCodeLocationPromise.NoSourceFound || result === WI.RemoteObject.SourceCodeLocationPromise.MissingObjectId)
+                if (!result)
                     return;
 
                 let link = WI.linkifySourceCode(result.sourceCode, new WI.SourceCodePosition(result.lineNumber, result.columnNumber), {
@@ -504,6 +542,8 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
                     this._element.insertBefore(link, this._element.firstChild);
                 else
                     this._element.appendChild(link);
+
+                this.dispatchEventToListeners(WI.ConsoleMessageView.Event.LocationChanged);
             });
         }
     }
@@ -559,7 +599,7 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
         return WI.RemoteObject.fromPrimitiveValue(parameter);
     }
 
-    _appendFormattedArguments(element, parameters)
+    _appendFormattedArguments(element, parameters, {inline} = {})
     {
         if (!parameters.length)
             return;
@@ -571,7 +611,7 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
         let shouldFormatWithStringSubstitution = parameters[0].type === "string" && this._message.type !== WI.ConsoleMessage.MessageType.Result;
 
         // Single object (e.g. console result or logging a non-string object).
-        if (parameters.length === 1 && !shouldFormatWithStringSubstitution) {
+        if (parameters.length === 1 && !shouldFormatWithStringSubstitution && !inline) {
             this._extraParameters = null;
             builderElement.appendChild(this._formatParameter(parameters[0], false));
             return;
@@ -579,7 +619,7 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
 
         console.assert(this._message.type !== WI.ConsoleMessage.MessageType.Result);
 
-        if (shouldFormatWithStringSubstitution && this._isStackTrace(parameters[0]))
+        if (shouldFormatWithStringSubstitution && !inline && this._isStackTrace(parameters[0]))
             shouldFormatWithStringSubstitution = false;
 
         let needsDivider = false;
@@ -598,6 +638,30 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
             parameters = result.unusedSubstitutions;
             this._extraParameters = parameters;
             needsDivider = true;
+        }
+
+        if (inline) {
+            this._extraParameters = null;
+
+            for (let parameter of parameters) {
+                appendDividerIfNeeded();
+
+                let previewContainer = builderElement.appendChild(document.createElement("span"));
+                previewContainer.classList.add("console-message-preview");
+
+                let preview = WI.FormattedValue.createObjectPreviewOrFormattedValueForRemoteObject(parameter, {
+                    objectPreviewViewMode: WI.ObjectPreviewView.Mode.Brief,
+                });
+                let isPreviewView = preview instanceof WI.ObjectPreviewView;
+
+                if (isPreviewView)
+                    preview.setOriginatingObjectInfo(parameter, null);
+
+                previewContainer.appendChild(isPreviewView ? preview.element : preview);
+
+                needsDivider = true;
+            }
+            return;
         }
 
         // Trailing inline parameters.
@@ -931,8 +995,9 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
     _formatParameterAsTable(parameters)
     {
         var element = document.createElement("span");
-        var table = parameters[0];
-        if (!table || !table.preview)
+
+        let table = parameters?.[0];
+        if (!table?.preview)
             return element;
 
         var rows = [];
@@ -964,7 +1029,6 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
                     if (!columnRendered) {
                         if (userProvidedColumnNames || columnNames.length === maxColumnsToRender)
                             continue;
-                        columnRendered = true;
                         columnNames.push(cellProperty.name);
                     }
 
@@ -1091,7 +1155,19 @@ WI.ConsoleMessageView = class ConsoleMessageView extends WI.Object
 
     _handleDebuggerBlackboxChanged(event)
     {
-        if (this._callFrameView)
-            this._appendLocationLink();
+        if (!this._callFrameView)
+            return;
+
+        this._appendLocationLink();
+        this.dispatchEventToListeners(WI.ConsoleMessageView.Event.LocationChanged);
     }
 };
+
+WI.ConsoleMessageView.MinimumHeight = 21; /* Keep in sync with `.console-message, .console-user-command`. */
+
+WI.ConsoleMessageView.Event = {
+    DisclosureChanged: "console-message-view-disclosure-changed",
+    ImageFailed: "console-message-view-image-failed",
+    ImageLoaded: "console-message-view-image-loaded",
+    LocationChanged: "console-message-view-location-changed",
+}

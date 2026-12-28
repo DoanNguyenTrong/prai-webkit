@@ -31,7 +31,7 @@
 #include "ProfilerDumper.h"
 #include <wtf/StringPrintStream.h>
 
-namespace JSC { namespace Profiler {
+namespace JSC::Profiler {
 
 BytecodeSequence::BytecodeSequence(CodeBlock* codeBlock)
 {
@@ -39,14 +39,13 @@ BytecodeSequence::BytecodeSequence(CodeBlock* codeBlock)
 
     {
         unsigned index = 0;
-        ConcurrentJSLocker locker(codeBlock->valueProfileLock());
         for (auto& profile : codeBlock->argumentValueProfiles()) {
-            CString description = profile.briefDescription(locker);
+            auto description = profile.briefDescription();
             if (!description.length())
                 continue;
             out.reset();
             out.print("arg", index++, ": ", description);
-            m_header.append(out.toCString());
+            m_header.append(out.toUTF8CString());
         }
     }
     
@@ -58,7 +57,7 @@ BytecodeSequence::BytecodeSequence(CodeBlock* codeBlock)
         codeBlock->dumpBytecode(out, bytecodeIndex, statusMap);
         auto instruction = codeBlock->instructions().at(bytecodeIndex);
         OpcodeID opcodeID = instruction->opcodeID();
-        m_sequence.append(Bytecode(bytecodeIndex, opcodeID, out.toCString()));
+        m_sequence.append(Bytecode(bytecodeIndex, opcodeID, out.toUTF8CString()));
         bytecodeIndex += instruction->size();
     }
 }
@@ -79,14 +78,13 @@ void BytecodeSequence::addSequenceProperties(Dumper& dumper, JSON::Object& resul
 {
     Ref jsonHeader = JSON::Array::create();
     for (auto& header : m_header)
-        jsonHeader->pushString(String::fromUTF8(header.span()));
-    result.setValue(dumper.keys().m_header, WTF::move(jsonHeader));
+        jsonHeader->pushString(String::fromUTF8(header.span()).releaseImpl());
+    result.setValue(dumper.keys().m_header.get(), WTF::move(jsonHeader));
 
     Ref jsonSequence = JSON::Array::create();
     for (auto& sequence : m_sequence)
         jsonSequence->pushValue(sequence.toJSON(dumper));
-    result.setValue(dumper.keys().m_bytecode, WTF::move(jsonSequence));
+    result.setValue(dumper.keys().m_bytecode.get(), WTF::move(jsonSequence));
 }
 
-} } // namespace JSC::Profiler
-
+} // namespace JSC::Profiler

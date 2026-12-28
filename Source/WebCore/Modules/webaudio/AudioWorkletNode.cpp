@@ -48,6 +48,7 @@
 #include "ContextDestructionObserverInlines.h"
 #include "ErrorEvent.h"
 #include "EventNames.h"
+#include "ExceptionDetails.h"
 #include "JSAudioWorkletNodeOptions.h"
 #include "JSDOMGlobalObject.h"
 #include "MessageChannel.h"
@@ -56,6 +57,7 @@
 #include "WorkerRunLoop.h"
 #include <JavaScriptCore/JSLock.h>
 #include <algorithm>
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
@@ -77,7 +79,7 @@ ExceptionOr<Ref<AudioWorkletNode>> AudioWorkletNode::create(JSC::JSGlobalObject&
         if (options.numberOfOutputs != options.outputChannelCount->size())
             return Exception { ExceptionCode::IndexSizeError, "Length of specified outputChannelCount does not match the given number of outputs"_s };
 
-        for (auto& channelCount : *options.outputChannelCount) {
+        for (auto& channelCount : borrow(*options.outputChannelCount)) {
             if (channelCount < 1 || channelCount > AudioContext::maxNumberOfChannels)
                 return Exception { ExceptionCode::NotSupportedError, "Provided number of channels for output is outside supported range"_s };
         }
@@ -92,20 +94,20 @@ ExceptionOr<Ref<AudioWorkletNode>> AudioWorkletNode::create(JSC::JSGlobalObject&
         return Exception { ExceptionCode::InvalidStateError, "Audio context's frame is detached"_s };
 
     auto messageChannel = MessageChannel::create(*protect(context.scriptExecutionContext()));
-    auto& nodeMessagePort = messageChannel->port1();
-    auto& processorMessagePort = messageChannel->port2();
+    Ref nodeMessagePort = messageChannel->port1();
+    Ref processorMessagePort = messageChannel->port2();
 
     RefPtr<SerializedScriptValue> serializedOptions;
     {
         auto lock = JSC::JSLockHolder { &globalObject };
         auto* jsOptions = convertDictionaryToJS(globalObject, downcast<JSDOMGlobalObject>(globalObject), options);
-        serializedOptions = SerializedScriptValue::create(globalObject, jsOptions, SerializationForStorage::No, SerializationErrorMode::NonThrowing);
+        serializedOptions = SerializedScriptValue::create(globalObject, jsOptions, SerializationForStorage::No, SerializationErrorMode::NonThrowing, SerializationContext::Default, SerializationStringSharing::Yes);
         if (!serializedOptions)
             serializedOptions = SerializedScriptValue::nullValue();
     }
 
     auto parameterData = WTF::move(options.parameterData);
-    auto node = adoptRef(*new AudioWorkletNode(context, name, WTF::move(options), nodeMessagePort));
+    Ref node = adoptRef(*new AudioWorkletNode(context, name, WTF::move(options), WTF::move(nodeMessagePort)));
     node->suspendIfNeeded();
 
     auto result = node->handleAudioNodeOptions(options, { 2, ChannelCountMode::Max, ChannelInterpretation::Speakers });
@@ -119,7 +121,7 @@ ExceptionOr<Ref<AudioWorkletNode>> AudioWorkletNode::create(JSC::JSGlobalObject&
     if (node->numberOfOutputs() > 0)
         context.sourceNodeWillBeginPlayback(node);
 
-    context.audioWorklet().createProcessor(name, processorMessagePort.lenientDisentangle(), serializedOptions.releaseNonNull(), node);
+    context.audioWorklet().createProcessor(name, processorMessagePort->lenientDisentangle(), serializedOptions.releaseNonNull(), node);
 
     {
         // The node should be manually added to the automatic pull node list, even without a connect() call.
@@ -132,7 +134,7 @@ ExceptionOr<Ref<AudioWorkletNode>> AudioWorkletNode::create(JSC::JSGlobalObject&
 
 AudioWorkletNode::AudioWorkletNode(BaseAudioContext& context, const String& name, AudioWorkletNodeOptions&& options, Ref<MessagePort>&& port)
     : AudioNode(context, NodeTypeWorklet)
-    , ActiveDOMObject(context.scriptExecutionContext())
+    , ActiveDOMObject(protect(context.scriptExecutionContext()))
     , m_name(name)
     , m_parameters(AudioParamMap::create())
     , m_port(WTF::move(port))
@@ -147,11 +149,13 @@ AudioWorkletNode::AudioWorkletNode(BaseAudioContext& context, const String& name
         addOutput(options.outputChannelCount ? options.outputChannelCount->at(i): 1);
 
     initialize();
+    context.audioWorklet().addNode(*this);
 }
 
 AudioWorkletNode::~AudioWorkletNode()
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
+    protect(context().audioWorklet())->removeNode(*this);
     {
         Locker locker { m_processLock };
         if (m_processor) {
@@ -162,6 +166,9 @@ AudioWorkletNode::~AudioWorkletNode()
             }
         }
     }
+    // The node is destroyed on the main thread, so release the rendering-thread assertion to avoid
+    // tripping its destructor check.
+    m_renderingThread = anyThreadLike;
     uninitialize();
 }
 
@@ -172,13 +179,14 @@ void AudioWorkletNode::initializeAudioParameters(const Vector<AudioParamDescript
 
     Locker locker { m_processLock };
 
-    for (auto& descriptor : descriptors) {
-        auto parameter = AudioParam::create(context(), descriptor.name, descriptor.defaultValue, descriptor.minValue, descriptor.maxValue, descriptor.automationRate);
+    Ref context = this->context();
+    for (auto& descriptor : borrow(descriptors)) {
+        auto parameter = AudioParam::create(context, descriptor.name, descriptor.defaultValue, descriptor.minValue, descriptor.maxValue, descriptor.automationRate);
         m_parameters->add(descriptor.name, WTF::move(parameter));
     }
 
     if (paramValues) {
-        for (auto& paramValue : *paramValues) {
+        for (auto& paramValue : borrow(*paramValues)) {
             if (RefPtr audioParam = m_parameters->map().get(paramValue.key))
                 audioParam->setValue(paramValue.value);
         }
@@ -188,6 +196,13 @@ void AudioWorkletNode::initializeAudioParameters(const Vector<AudioParamDescript
         m_paramValuesMap.add(parameterName, makeUnique<AudioFloatArray>(AudioUtilities::renderQuantumSize));
 }
 
+RefPtr<AudioWorkletProcessor> AudioWorkletNode::takeProcessorForThreadShutdown()
+{
+    ASSERT(isMainThread());
+    Locker locker { m_processLock };
+    return std::exchange(m_processor, nullptr);
+}
+
 void AudioWorkletNode::setProcessor(RefPtr<AudioWorkletProcessor>&& processor)
 {
     ASSERT(!isMainThread());
@@ -195,6 +210,7 @@ void AudioWorkletNode::setProcessor(RefPtr<AudioWorkletProcessor>&& processor)
         Locker locker { m_processLock };
         m_processor = WTF::move(processor);
         m_workletThread = Thread::currentSingleton();
+        m_renderingThread.reset();
     } else
         fireProcessorErrorOnMainThread(ProcessorError::ConstructorError);
 }
@@ -205,7 +221,7 @@ void AudioWorkletNode::process(size_t framesToProcess)
 
     auto zeroOutput = [&] {
         for (unsigned i = 0; i < numberOfOutputs(); ++i)
-            output(i)->bus().zero();
+            protect(output(i)->bus())->zero();
     };
 
     if (!m_processLock.tryLock()) {
@@ -218,18 +234,35 @@ void AudioWorkletNode::process(size_t framesToProcess)
         zeroOutput();
         return;
     }
+    assertIsCurrent(m_renderingThread);
 
-    // If the input is not connected, pass nullptr to the processor.
+    // If the input is not connected, pass nullptr to the processor. An input is considered active
+    // as long as it is connected to a node that is still producing audio (i.e. its bus is not
+    // silent); once a source finishes playback it outputs silence.
+    bool hasActiveInputs = false;
     for (unsigned i = 0; i < numberOfInputs(); ++i) {
         CheckedPtr currentInput = input(i);
-        m_inputs[i] = currentInput->isConnected() ? &currentInput->bus() : nullptr;
+        bool connected = currentInput->isConnected();
+        borrow(m_inputs)[i] = connected ? &currentInput->bus() : nullptr;
+        if (connected && !hasActiveInputs && !currentInput->bus().isSilent())
+            hasActiveInputs = true;
     }
+
+    // Once process() has returned false and the node no longer has any active inputs, the processor
+    // is done and we stop calling process().
+    if (!m_isActiveSource && !hasActiveInputs) {
+        didFinishProcessingOnRenderingThread(std::nullopt);
+        zeroOutput();
+        return;
+    }
+
     for (unsigned i = 0; i < numberOfOutputs(); ++i)
-        m_outputs[i] = output(i)->bus();
+        borrow(m_outputs)[i] = output(i)->bus();
 
     if (noiseInjectionPolicies().contains(NoiseInjectionPolicy::Minimal)) {
+        Borrow inputs { m_inputs };
         for (unsigned inputIndex = 0; inputIndex < numberOfInputs(); ++inputIndex) {
-            if (auto& input = m_inputs[inputIndex]) {
+            if (auto& input = inputs[inputIndex]) {
                 for (unsigned channelIndex = 0; channelIndex < input->numberOfChannels(); ++channelIndex) {
                     auto* channel = input->channel(channelIndex);
                     AudioUtilities::applyNoise(channel->mutableSpan(), 0.01);
@@ -238,8 +271,9 @@ void AudioWorkletNode::process(size_t framesToProcess)
         }
     }
 
-    for (auto& audioParam : m_parameters->map().values()) {
-        auto* paramValues = m_paramValuesMap.get(audioParam->name());
+    for (Ref audioParam : m_parameters->map().values()) {
+        Borrow paramValuesMap { m_paramValuesMap };
+        auto* paramValues = paramValuesMap->get(audioParam->name());
         ASSERT(paramValues);
         RELEASE_ASSERT(paramValues->size() >= framesToProcess);
         if (audioParam->hasSampleAccurateValues() && audioParam->automationRate() == AutomationRate::ARate)
@@ -248,15 +282,16 @@ void AudioWorkletNode::process(size_t framesToProcess)
             std::ranges::fill(paramValues->span().first(framesToProcess), audioParam->finalValue());
     }
 
-    bool threwException = false;
-    if (!m_processor->process(m_inputs, m_outputs, m_paramValuesMap, threwException))
-        didFinishProcessingOnRenderingThread(threwException);
+    std::optional<ExceptionDetails> exceptionDetails;
+    m_isActiveSource = protect(m_processor)->process(m_inputs, m_outputs, m_paramValuesMap, exceptionDetails);
+    if ((!m_isActiveSource && !hasActiveInputs) || exceptionDetails)
+        didFinishProcessingOnRenderingThread(WTF::move(exceptionDetails));
 }
 
-void AudioWorkletNode::didFinishProcessingOnRenderingThread(bool threwException)
+void AudioWorkletNode::didFinishProcessingOnRenderingThread(std::optional<ExceptionDetails>&& exceptionDetails)
 {
-    if (threwException)
-        fireProcessorErrorOnMainThread(ProcessorError::ProcessError);
+    if (exceptionDetails)
+        fireProcessorErrorOnMainThread(ProcessorError::ProcessError, WTF::move(exceptionDetails));
 
     m_processor = nullptr;
     m_tailTime = 0;
@@ -267,7 +302,7 @@ void AudioWorkletNode::didFinishProcessingOnRenderingThread(bool threwException)
 
 void AudioWorkletNode::updatePullStatus()
 {
-    ASSERT(context().isGraphOwner());
+    RELEASE_ASSERT(protect(context())->isGraphOwner());
 
     bool hasConnectedOutput = false;
     for (unsigned i = 0; i < numberOfOutputs(); ++i) {
@@ -280,14 +315,14 @@ void AudioWorkletNode::updatePullStatus()
     // If no output is connected, add the node to the automatic pull list.
     // Otherwise, remove it out of the list.
     if (!hasConnectedOutput)
-        context().addAutomaticPullNode(*this);
+        protect(context())->addAutomaticPullNode(*this);
     else
-        context().removeAutomaticPullNode(*this);
+        protect(context())->removeAutomaticPullNode(*this);
 }
 
 void AudioWorkletNode::checkNumberOfChannelsForInput(AudioNodeInput* input)
 {
-    ASSERT(context().isAudioThread() && context().isGraphOwner());
+    RELEASE_ASSERT(protect(context())->isAudioThread() && protect(context())->isGraphOwner());
 
     // Dynamic channel count only works when the node has 1 input, 1 output and |outputChannelCount|
     // is not given. Otherwise the channel count(s) should not be dynamically changed.
@@ -305,14 +340,17 @@ void AudioWorkletNode::checkNumberOfChannelsForInput(AudioNodeInput* input)
     updatePullStatus();
 }
 
-void AudioWorkletNode::fireProcessorErrorOnMainThread(ProcessorError error)
+void AudioWorkletNode::fireProcessorErrorOnMainThread(ProcessorError error, std::optional<ExceptionDetails>&& exceptionDetails)
 {
     ASSERT(!isMainThread());
 
     // Heap allocations are forbidden on the audio thread for performance reasons so we need to
     // explicitly allow the following allocation(s).
     DisableMallocRestrictionsForCurrentThreadScope disableMallocRestrictions;
-    callOnMainThread([this, protectedThis = Ref { *this }, error]() mutable {
+    String sourceURL = exceptionDetails ? exceptionDetails->sourceURL : String { };
+    unsigned lineNumber = exceptionDetails ? exceptionDetails->lineNumber : 0;
+    unsigned columnNumber = exceptionDetails ? exceptionDetails->columnNumber : 0;
+    callOnMainThread([this, protectedThis = Ref { *this }, error, sourceURL = WTF::move(sourceURL), lineNumber, columnNumber]() mutable {
         String errorMessage;
         switch (error) {
         case ProcessorError::ConstructorError:
@@ -322,7 +360,7 @@ void AudioWorkletNode::fireProcessorErrorOnMainThread(ProcessorError error)
             errorMessage = "An error was thrown from AudioWorkletProcessor::process() method"_s;
             break;
         }
-        queueTaskToDispatchEvent(*this, TaskSource::MediaElement, ErrorEvent::create(eventNames().processorerrorEvent, errorMessage, { }, 0, 0));
+        queueTaskToDispatchEvent(*this, TaskSource::MediaElement, ErrorEvent::create(eventNames().processorerrorEvent, errorMessage, sourceURL, lineNumber, columnNumber));
     });
 }
 

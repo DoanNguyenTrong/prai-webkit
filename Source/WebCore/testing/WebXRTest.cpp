@@ -37,6 +37,7 @@
 #include "UserGestureIndicator.h"
 #include "WebXRSystem.h"
 #include "XRSessionMode.h"
+#include <wtf/Borrow.h>
 
 namespace WebCore {
 
@@ -50,7 +51,7 @@ WebXRTest::~WebXRTest() = default;
 static PlatformXR::Device::FeatureList parseFeatures(const Vector<String>& featureList)
 {
     PlatformXR::Device::FeatureList features;
-    for (auto& feature : featureList) {
+    for (auto& feature : borrow(featureList)) {
         if (auto sessionFeature = PlatformXR::parseSessionFeatureDescriptor(feature))
             features.append(*sessionFeature);
     }
@@ -60,7 +61,7 @@ static PlatformXR::Device::FeatureList parseFeatures(const Vector<String>& featu
 void WebXRTest::simulateDeviceConnection(ScriptExecutionContext& context, const FakeXRDeviceInit& init, WebFakeXRDevicePromise&& promise)
 {
     // https://immersive-web.github.io/webxr-test-api/#dom-xrtest-simulatedeviceconnection
-    context.postTask([this, protectedThis = protect(*this), init, promise = WTF::move(promise)](auto&) mutable {
+    context.postTask([protectedThis = protect(*this), init, promise = WTF::move(promise)](auto&) mutable {
         auto device = WebFakeXRDevice::create();
         auto& simulatedDevice = device->simulatedXRDevice();
 
@@ -83,7 +84,7 @@ void WebXRTest::simulateDeviceConnection(ScriptExecutionContext& context, const 
         if (init.floorOrigin)
             device->setFloorOrigin(init.floorOrigin.value());
 
-#if ENABLE(WEBXR_HIT_TEST)
+#if ENABLE(WEBXR_HIT_TEST) || ENABLE(WEBXR_PLANE_DETECTION)
         if (init.world)
             device->setWorld(init.world.value());
 #endif
@@ -99,15 +100,15 @@ void WebXRTest::simulateDeviceConnection(ScriptExecutionContext& context, const 
                 supportedModes.append(XRSessionMode::ImmersiveVr);
         }
 
-        for (auto& mode : supportedModes) {
+        for (auto& mode : borrow(supportedModes)) {
             simulatedDevice.setSupportedFeatures(mode, supportedFeatures);
             simulatedDevice.setEnabledFeatures(mode, enabledFeatures);
         }
 
-        m_context->registerSimulatedXRDeviceForTesting(simulatedDevice);
+        protect(protectedThis->m_context)->registerSimulatedXRDeviceForTesting(protect(simulatedDevice));
 
         promise.resolve(device.get());
-        m_devices.append(WTF::move(device));
+        protectedThis->m_devices.append(WTF::move(device));
     });
 }
 
@@ -121,8 +122,8 @@ void WebXRTest::simulateUserActivation(Document& document, XRSimulateUserActivat
 
 void WebXRTest::disconnectAllDevices(DOMPromiseDeferred<void>&& promise)
 {
-    for (auto& device : m_devices)
-        m_context->unregisterSimulatedXRDeviceForTesting(device->simulatedXRDevice());
+    for (auto& device : borrow(m_devices))
+        protect(m_context)->unregisterSimulatedXRDeviceForTesting(protect(device->simulatedXRDevice()));
     m_devices.clear();
     promise.resolve();
 }

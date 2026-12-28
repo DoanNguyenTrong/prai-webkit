@@ -43,7 +43,7 @@
 #include <WebKit/WKGeolocationManager.h>
 #include <WebKit/WKGeolocationPermissionRequest.h>
 #include <WebKit/WKGeolocationPosition.h>
-#include <WebKit/WKHitTestResult.h>
+#include <WebKit/WKHitTestResultRef.h>
 #include <WebKit/WKMutableArray.h>
 #include <WebKit/WKMutableDictionary.h>
 #include <WebKit/WKNavigationDataRef.h>
@@ -52,7 +52,6 @@
 #include <WebKit/WKOpenPanelResultListener.h>
 #include <WebKit/WKPage.h>
 #include <WebKit/WKPageConfigurationRef.h>
-#include <WebKit/WKPageGroup.h>
 #include <WebKit/WKPreferencesRef.h>
 #include <WebKit/WKString.h>
 #include <WebKit/WKURL.h>

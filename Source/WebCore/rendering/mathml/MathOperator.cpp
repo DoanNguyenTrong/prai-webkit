@@ -32,6 +32,7 @@
 #include "FontCascadeInlines.h"
 #include "FontInlines.h"
 #include "StyleComputedStyle+GettersInlines.h"
+#include "UsedStyle.h"
 #include <wtf/StdLibExtras.h>
 
 static const unsigned kRadicalOperator = 0x221A;
@@ -147,14 +148,16 @@ bool MathOperator::getGlyph(const Style::ComputedStyle& style, char32_t characte
     return glyph.font == &style.fontCascade().primaryFont();
 }
 
-bool MathOperator::getBaseGlyph(const Style::ComputedStyle& style, GlyphData& glyph)
+bool MathOperator::getBaseGlyph(const Style::ComputedStyle& style, GlyphData& glyph) const
 {
     bool isPrimary = getGlyph(style, m_baseCharacter, glyph);
-    if (isPrimary && style.writingMode().isBidiRTL() && glyph.font->mathData()) {
-        Glyph mirroredGlyph = glyph.font->mathData()->getMirroredGlyph(m_baseCharacter);
-        if (mirroredGlyph && mirroredGlyph != glyph.glyph) {
-            glyph.glyph = mirroredGlyph;
-            this->m_baseGlyphMirroredByRTLM = true;
+    if (isPrimary && style.writingMode().isBidiRTL()) {
+        if (RefPtr mathData = protect(glyph.font.get())->mathData()) {
+            Glyph mirroredGlyph = mathData->getMirroredGlyph(m_baseCharacter);
+            if (mirroredGlyph && mirroredGlyph != glyph.glyph) {
+                glyph.glyph = mirroredGlyph;
+                this->m_baseGlyphMirroredByRTLM = true;
+            }
         }
     }
     return isPrimary;
@@ -237,9 +240,12 @@ void MathOperator::getMathVariantsWithFallback(const Style::ComputedStyle& style
 {
     // In general, we first try and find contruction for the base glyph.
     GlyphData baseGlyph;
-    if (!getBaseGlyph(style, baseGlyph) || !protect(baseGlyph.font.get())->mathData())
+    if (!getBaseGlyph(style, baseGlyph))
         return;
-    protect(baseGlyph.font.get())->mathData()->getMathVariants(baseGlyph.glyph, isVertical, sizeVariants, assemblyParts);
+    RefPtr mathData = protect(baseGlyph.font.get())->mathData();
+    if (!mathData)
+        return;
+    mathData->getMathVariants(baseGlyph.glyph, isVertical, sizeVariants, assemblyParts);
     if (!sizeVariants.isEmpty() || !assemblyParts.isEmpty())
         return;
 
@@ -251,7 +257,7 @@ void MathOperator::getMathVariantsWithFallback(const Style::ComputedStyle& style
                 GlyphData glyphData;
                 if (!getGlyph(style, fallbacks[j], glyphData))
                     continue;
-                protect(glyphData.font.get())->mathData()->getMathVariants(glyphData.glyph, isVertical, sizeVariants, assemblyParts);
+                protect(protect(glyphData.font.get())->mathData())->getMathVariants(glyphData.glyph, isVertical, sizeVariants, assemblyParts);
                 if (!sizeVariants.isEmpty() || !assemblyParts.isEmpty())
                     return;
             }
@@ -265,21 +271,24 @@ void MathOperator::calculateDisplayStyleLargeOperator(const Style::ComputedStyle
     ASSERT(m_operatorType == Type::DisplayOperator);
 
     GlyphData baseGlyph;
-    if (!getBaseGlyph(style, baseGlyph) || !protect(baseGlyph.font.get())->mathData())
+    if (!getBaseGlyph(style, baseGlyph))
+        return;
+    RefPtr mathData = protect(baseGlyph.font.get())->mathData();
+    if (!mathData)
         return;
 
-    float displayOperatorMinHeight = protect(baseGlyph.font.get())->mathData()->getMathConstant(protect(*baseGlyph.font), OpenTypeMathData::MathConstant::DisplayOperatorMinHeight);
+    float displayOperatorMinHeight = mathData->getMathConstant(protect(*baseGlyph.font), OpenTypeMathData::MathConstant::DisplayOperatorMinHeight);
 
     Vector<Glyph> sizeVariants;
     Vector<OpenTypeMathData::AssemblyPart> assemblyParts;
-    protect(baseGlyph.font.get())->mathData()->getMathVariants(baseGlyph.glyph, true, sizeVariants, assemblyParts);
+    mathData->getMathVariants(baseGlyph.glyph, true, sizeVariants, assemblyParts);
 
     // We choose the first size variant that is larger than the expected displayOperatorMinHeight and otherwise fallback to the largest variant.
     for (auto& sizeVariant : sizeVariants) {
         GlyphData glyphData(sizeVariant, baseGlyph.font.get());
         setSizeVariant(glyphData);
         m_maxPreferredWidth = m_width;
-        m_italicCorrection = protect(glyphData.font.get())->mathData()->getItalicCorrection(protect(*glyphData.font), glyphData.glyph);
+        m_italicCorrection = mathData->getItalicCorrection(protect(*glyphData.font), glyphData.glyph);
         if (heightForGlyph(glyphData) >= displayOperatorMinHeight)
             break;
     }
@@ -498,7 +507,7 @@ void MathOperator::stretchTo(const Style::ComputedStyle& style, LayoutUnit targe
     }
 }
 
-LayoutRect MathOperator::paintGlyph(const Style::ComputedStyle& style, PaintInfo& info, const GlyphData& data, const LayoutPoint& origin, GlyphPaintTrimming trim)
+LayoutRect MathOperator::paintGlyph(const Style::ComputedStyle& style, PaintInfo& info, const GlyphData& data, const LayoutPoint& origin, GlyphPaintTrimming trim) const
 {
     FloatRect glyphBounds = boundsForGlyph(data);
 
@@ -550,7 +559,7 @@ LayoutRect MathOperator::paintGlyph(const Style::ComputedStyle& style, PaintInfo
     return glyphPaintRect;
 }
 
-void MathOperator::fillWithVerticalExtensionGlyph(const Style::ComputedStyle& style, PaintInfo& info, const LayoutPoint& from, const LayoutPoint& to)
+void MathOperator::fillWithVerticalExtensionGlyph(const Style::ComputedStyle& style, PaintInfo& info, const LayoutPoint& from, const LayoutPoint& to) const
 {
     ASSERT(m_operatorType == Type::VerticalOperator);
     ASSERT(m_stretchType == StretchType::GlyphAssembly);
@@ -592,7 +601,7 @@ void MathOperator::fillWithVerticalExtensionGlyph(const Style::ComputedStyle& st
     }
 }
 
-void MathOperator::fillWithHorizontalExtensionGlyph(const Style::ComputedStyle& style, PaintInfo& info, const LayoutPoint& from, const LayoutPoint& to)
+void MathOperator::fillWithHorizontalExtensionGlyph(const Style::ComputedStyle& style, PaintInfo& info, const LayoutPoint& from, const LayoutPoint& to) const
 {
     ASSERT(m_operatorType == Type::HorizontalOperator);
     ASSERT(m_stretchType == StretchType::GlyphAssembly);
@@ -633,7 +642,7 @@ void MathOperator::fillWithHorizontalExtensionGlyph(const Style::ComputedStyle& 
     }
 }
 
-void MathOperator::paintVerticalGlyphAssembly(const Style::ComputedStyle& style, PaintInfo& info, const LayoutPoint& paintOffset)
+void MathOperator::paintVerticalGlyphAssembly(const Style::ComputedStyle& style, PaintInfo& info, const LayoutPoint& paintOffset) const
 {
     ASSERT(m_operatorType == Type::VerticalOperator);
     ASSERT(m_stretchType == StretchType::GlyphAssembly);
@@ -674,7 +683,7 @@ void MathOperator::paintVerticalGlyphAssembly(const Style::ComputedStyle& style,
         fillWithVerticalExtensionGlyph(style, info, topGlyphPaintRect.minXMaxYCorner(), bottomGlyphPaintRect.minXMinYCorner());
 }
 
-void MathOperator::paintHorizontalGlyphAssembly(const Style::ComputedStyle& style, PaintInfo& info, const LayoutPoint& paintOffset)
+void MathOperator::paintHorizontalGlyphAssembly(const Style::ComputedStyle& style, PaintInfo& info, const LayoutPoint& paintOffset) const
 {
     ASSERT(m_operatorType == Type::HorizontalOperator);
     ASSERT(m_stretchType == StretchType::GlyphAssembly);
@@ -712,10 +721,12 @@ void MathOperator::paintHorizontalGlyphAssembly(const Style::ComputedStyle& styl
         fillWithHorizontalExtensionGlyph(style, info, LayoutPoint(leftGlyphPaintRect.maxX(), baselineY), LayoutPoint(rightGlyphPaintRect.x(), baselineY));
 }
 
-void MathOperator::paint(const Style::ComputedStyle& style, PaintInfo& info, const LayoutPoint& paintOffset, float deviceScaleFactor)
+void MathOperator::paint(const UsedStyle& usedStyle, PaintInfo& info, const LayoutPoint& paintOffset, float deviceScaleFactor) const
 {
-    if (info.context().paintingDisabled() || info.phase != PaintPhase::Foreground || style.usedVisibility() != Visibility::Visible)
+    if (info.context().paintingDisabled() || info.phase != PaintPhase::Foreground || usedStyle.visibility() != UsedVisibility::Visible)
         return;
+
+    auto& style = usedStyle.computedStyle();
 
     // Make a copy of the PaintInfo because applyTransform will modify its rect.
     PaintInfo paintInfo(info);

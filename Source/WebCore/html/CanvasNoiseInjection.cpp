@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023 Apple Inc. All rights reserved.
+ * Copyright (c) 2023-2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -44,7 +44,7 @@ void CanvasNoiseInjection::clearDirtyRect()
     m_postProcessDirtyRect = { };
 }
 
-static inline bool NODELETE isIndexInBounds(int size, int index)
+NODELETE static inline bool isIndexInBounds(int size, int index)
 {
     ASSERT(index <= size);
     return index < size;
@@ -96,7 +96,7 @@ static std::pair<std::array<int, 4>, std::array<int, 4>> boundingNeighbors(int i
     auto bufferSize = bytes.size_bytes();
     auto pixelIndex = index / bytesPerPixel;
     bool isInTopRow = pixelIndex < static_cast<size_t>(size.width());
-    bool isInBottomRow = pixelIndex > static_cast<size_t>((size.height() - 1) * size.width());
+    bool isInBottomRow = pixelIndex >= static_cast<size_t>((size.height() - 1) * size.width());
     bool isInLeftColumn = !(pixelIndex % size.width());
     bool isInRightColumn = (pixelIndex % size.width()) == static_cast<unsigned>(size.width()) - 1;
     bool isInTopLeftCorner = isInTopRow && isInLeftColumn;
@@ -202,13 +202,13 @@ void CanvasNoiseInjection::postProcessDirtyCanvasBuffer(ImageBuffer* imageBuffer
     if (!is<ByteArrayPixelBuffer>(pixelBuffer))
         return;
 
-    if (postProcessPixelBufferResults(*pixelBuffer, salt)) {
+    if (postProcessPixelBufferResults(*pixelBuffer, salt))
         imageBuffer->putPixelBuffer(*pixelBuffer, { IntPoint::zero(), dirtyRect.size() }, dirtyRect.location());
-        m_postProcessDirtyRect = { };
-    }
+
+    m_postProcessDirtyRect = { };
 }
 
-static std::pair<int, int> NODELETE lowerAndUpperBound(int component1, int component2, int component3)
+NODELETE static std::pair<int, int> lowerAndUpperBound(int component1, int component2, int component3)
 {
     if (component1 <= component3) {
         if (component1 == component2 || component2 == component3)
@@ -220,7 +220,7 @@ static std::pair<int, int> NODELETE lowerAndUpperBound(int component1, int compo
         if (component1 <= component2 && component2 >= component3)
             return { component3, component2 };
     } else if (component1 > component3) {
-        if (component1 < component2 && component2 > component3)
+        if (component1 >= component2 && component2 >= component3)
             return { component3, component1 };
         if (component1 > component2 && component2 < component3)
             return { component2, component3 };
@@ -230,7 +230,7 @@ static std::pair<int, int> NODELETE lowerAndUpperBound(int component1, int compo
     return { component2, component2 };
 }
 
-static void NODELETE adjustNeighborColorBounds(std::array<int, 4>& neighborColor1, const std::array<int, 4>& color, std::array<int, 4>& neighborColor2)
+NODELETE static void adjustNeighborColorBounds(std::array<int, 4>& neighborColor1, const std::array<int, 4>& color, std::array<int, 4>& neighborColor2)
 {
     auto [redLowerBound, redUpperBound] = lowerAndUpperBound(neighborColor1[0], color[0], neighborColor2[0]);
     auto [greenLowerBound, greenUpperBound] = lowerAndUpperBound(neighborColor1[1], color[1], neighborColor2[1]);
@@ -257,7 +257,7 @@ bool CanvasNoiseInjection::postProcessPixelBufferResults(PixelBuffer& pixelBuffe
 
     // Salt value 0 is used for testing.
     if (!salt)
-        return true;
+        return false;
 
     for (size_t i = 0; i < bytes.size_bytes(); i += bytesPerPixel) {
         auto& redChannel = bytes[i];
@@ -299,17 +299,23 @@ bool CanvasNoiseInjection::postProcessPixelBufferResults(PixelBuffer& pixelBuffe
         const uint64_t pixelHash = computeHash(salt, redChannel, greenChannel, blueChannel, alphaChannel);
         auto noiseValue = static_cast<int8_t>(((pixelHash * 2 * maxNoiseValue) / std::numeric_limits<uint32_t>::max()) - maxNoiseValue);
 
+        const auto applyOffset = [&](uint8_t& channel, int lowerBound, int upperBound) {
+            if (auto offset = clampedColorComponentOffset(noiseValue, channel, lowerBound, upperBound)) {
+                channel += offset;
+                wasPixelBufferModified = true;
+            }
+        };
+
         // If alpha is non-zero and the color channels are zero, then only tweak the alpha channel's value;
         if (isBlack)
-            alphaChannel += clampedColorComponentOffset(noiseValue, alphaChannel, lowerBoundColor[3], upperBoundColor[3]);
+            applyOffset(alphaChannel, lowerBoundColor[3], upperBoundColor[3]);
         else {
             // If alpha and any of the color channels are non-zero, then tweak all of the channels;
-            redChannel += clampedColorComponentOffset(noiseValue, redChannel, lowerBoundColor[0], upperBoundColor[0]);
-            greenChannel += clampedColorComponentOffset(noiseValue, greenChannel, lowerBoundColor[1], upperBoundColor[1]);
-            blueChannel += clampedColorComponentOffset(noiseValue, blueChannel, lowerBoundColor[2], upperBoundColor[2]);
-            alphaChannel += clampedColorComponentOffset(noiseValue, alphaChannel, lowerBoundColor[3], upperBoundColor[3]);
+            applyOffset(redChannel, lowerBoundColor[0], upperBoundColor[0]);
+            applyOffset(greenChannel, lowerBoundColor[1], upperBoundColor[1]);
+            applyOffset(blueChannel, lowerBoundColor[2], upperBoundColor[2]);
+            applyOffset(alphaChannel, lowerBoundColor[3], upperBoundColor[3]);
         }
-        wasPixelBufferModified = true;
     }
     return wasPixelBufferModified;
 }

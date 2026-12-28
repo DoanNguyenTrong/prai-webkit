@@ -76,7 +76,7 @@ public:
     }
 
     template<typename U, typename Mapper>
-    static RectEdges<T> map(U&& other, NOESCAPE Mapper&& mapper)
+    static RectEdges<T> map(U&& other, NOESCAPE const Mapper& mapper)
     {
         return RectEdges<T> {
             mapper(other.top()),
@@ -86,12 +86,12 @@ public:
         };
     }
 
-    T& at(BoxSide side) { return m_sides[static_cast<size_t>(side)]; }
-    T& operator[](BoxSide side) { return m_sides[static_cast<size_t>(side)]; }
-    T& top() { return at(BoxSide::Top); }
-    T& right() { return at(BoxSide::Right); }
-    T& bottom() { return at(BoxSide::Bottom); }
-    T& left() { return at(BoxSide::Left); }
+    T& at(BoxSide side) LIFETIME_BOUND { return m_sides[static_cast<size_t>(side)]; }
+    T& operator[](BoxSide side) LIFETIME_BOUND { return m_sides[static_cast<size_t>(side)]; }
+    T& top() LIFETIME_BOUND { return at(BoxSide::Top); }
+    T& right() LIFETIME_BOUND { return at(BoxSide::Right); }
+    T& bottom() LIFETIME_BOUND { return at(BoxSide::Bottom); }
+    T& left() LIFETIME_BOUND { return at(BoxSide::Left); }
 
     const T& at(BoxSide side) const LIFETIME_BOUND { return m_sides[static_cast<size_t>(side)]; }
     const T& operator[](BoxSide side) const LIFETIME_BOUND { return m_sides[static_cast<size_t>(side)]; }
@@ -113,6 +113,7 @@ public:
         copy.right() = left();
         return copy;
     }
+
     RectEdges<T> yFlippedCopy() const
     {
         RectEdges<T> copy { *this };
@@ -121,17 +122,27 @@ public:
         return copy;
     }
 
-    T& before(WritingMode writingMode) { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::BlockStart)); }
-    T& after(WritingMode writingMode) { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::BlockEnd)); }
-    T& start(WritingMode writingMode) { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::InlineStart)); }
-    T& end(WritingMode writingMode) { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::InlineEnd)); }
+    RectEdges<T> xyFlippedCopy() const
+    {
+        RectEdges<T> copy { *this };
+        copy.left() = right();
+        copy.right() = left();
+        copy.top() = bottom();
+        copy.bottom() = top();
+        return copy;
+    }
+
+    T& before(WritingMode writingMode) LIFETIME_BOUND { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::BlockStart)); }
+    T& after(WritingMode writingMode) LIFETIME_BOUND { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::BlockEnd)); }
+    T& start(WritingMode writingMode) LIFETIME_BOUND { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::InlineStart)); }
+    T& end(WritingMode writingMode) LIFETIME_BOUND { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::InlineEnd)); }
     T& logicalLeft(WritingMode writingMode) { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::LogicalLeft)); }
     T& logicalRight(WritingMode writingMode) { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::LogicalRight)); }
 
-    const T& before(WritingMode writingMode) const { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::BlockStart)); }
-    const T& after(WritingMode writingMode) const { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::BlockEnd)); }
-    const T& start(WritingMode writingMode) const { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::InlineStart)); }
-    const T& end(WritingMode writingMode) const { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::InlineEnd)); }
+    const T& before(WritingMode writingMode) const LIFETIME_BOUND { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::BlockStart)); }
+    const T& after(WritingMode writingMode) const LIFETIME_BOUND { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::BlockEnd)); }
+    const T& start(WritingMode writingMode) const LIFETIME_BOUND { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::InlineStart)); }
+    const T& end(WritingMode writingMode) const LIFETIME_BOUND { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::InlineEnd)); }
     const T& logicalLeft(WritingMode writingMode) const { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::LogicalLeft)); }
     const T& logicalRight(WritingMode writingMode) const { return at(mapSideLogicalToPhysical(writingMode, LogicalBoxSide::LogicalRight)); }
 
@@ -167,19 +178,19 @@ public:
         return { left(), top(), right(), bottom() };
     }
 
-    template<typename F> bool anyOf(F&& functor) const
+    template<typename F> bool anyOf(NOESCAPE const F& functor) const
     {
-        return std::ranges::any_of(m_sides, std::forward<F>(functor));
+        return std::ranges::any_of(m_sides, functor);
     }
 
-    template<typename F> bool allOf(F&& functor) const
+    template<typename F> bool allOf(NOESCAPE const F& functor) const
     {
-        return std::ranges::all_of(m_sides, std::forward<F>(functor));
+        return std::ranges::all_of(m_sides, functor);
     }
 
-    template<typename F> bool noneOf(F&& functor) const
+    template<typename F> bool noneOf(NOESCAPE const F& functor) const
     {
-        return std::ranges::none_of(m_sides, std::forward<F>(functor));
+        return std::ranges::none_of(m_sides, functor);
     }
 
     bool isZero() const
@@ -231,7 +242,7 @@ inline RectEdges<T>& operator-=(RectEdges<T>& a, const RectEdges<T>& b)
 }
 
 template<typename T, typename F>
-inline RectEdges<T> blend(const RectEdges<T>& a, const RectEdges<T>& b, F&& functor)
+inline RectEdges<T> blend(const RectEdges<T>& a, const RectEdges<T>& b, NOESCAPE const F& functor)
 {
     return {
         functor(a.top(), b.top(), BoxSide::Top),

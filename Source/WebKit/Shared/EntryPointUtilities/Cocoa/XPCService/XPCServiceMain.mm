@@ -33,6 +33,7 @@
 #import "XPCServiceEntryPoint.h"
 #import "XPCUtilities.h"
 #import <CoreFoundation/CoreFoundation.h>
+#import <dlfcn.h>
 #import <mach/mach.h>
 #import <pal/spi/cf/CFUtilitiesSPI.h>
 #import <pal/spi/cocoa/CoreServicesSPI.h>
@@ -44,7 +45,6 @@
 #import <wtf/RetainPtr.h>
 #import <wtf/StdLibExtras.h>
 #import <wtf/WTFProcess.h>
-#import <wtf/cocoa/TypeCastsCocoa.h>
 #import <wtf/darwin/DispatchExtras.h>
 #import <wtf/darwin/XPCExtras.h>
 #import <wtf/spi/cocoa/OSLogSPI.h>
@@ -52,19 +52,15 @@
 #import <wtf/text/MakeString.h>
 #import <wtf/text/TextStream.h>
 
-#if __has_include(<WebKitAdditions/DyldCallbackAdditions.h>)
-#import <WebKitAdditions/DyldCallbackAdditions.h>
-#endif
-
 namespace WebKit {
 
-static Vector<String>& NODELETE overrideLanguagesFromBootstrap()
+NODELETE static Vector<String>& overrideLanguagesFromBootstrap()
 {
     static NeverDestroyed<Vector<String>> languages;
     return languages;
 }
 
-static void NODELETE stageOverrideLanguagesForMainThread(Vector<String>&& languages)
+NODELETE static void stageOverrideLanguagesForMainThread(Vector<String>&& languages)
 {
     RELEASE_ASSERT(overrideLanguagesFromBootstrap().isEmpty());
     overrideLanguagesFromBootstrap().swap(languages);
@@ -75,7 +71,9 @@ static void setAppleLanguagesPreference()
     if (overrideLanguagesFromBootstrap().isEmpty())
         return;
     LOG_WITH_STREAM(Language, stream << "Overriding user prefered language: " << overrideLanguagesFromBootstrap());
-    overrideUserPreferredLanguages(overrideLanguagesFromBootstrap());
+    overrideUserPreferredLanguages(WTF::map(overrideLanguagesFromBootstrap(), [](auto& language) -> RefPtr<StringImpl> {
+        return language.impl();
+    }));
 }
 
 static void initializeCFPrefs()
@@ -117,21 +115,23 @@ NEVER_INLINE NO_RETURN_DUE_TO_CRASH static void crashDueWebKitFrameworkVersionMi
 static void checkFrameworkVersion(xpc_object_t message)
 {
     auto uiProcessWebKitBundleVersion = xpcDictionaryGetString(message, "WebKitBundleVersion"_s);
-    auto webkitBundleVersion = ASCIILiteral::fromLiteralUnsafe(WEBKIT_BUNDLE_VERSION);
-    if (!uiProcessWebKitBundleVersion.isNull() && uiProcessWebKitBundleVersion != webkitBundleVersion) {
+    auto webkitBundleVersion = ASCIILiteral { WEBKIT_BUNDLE_VERSION };
+    if (uiProcessWebKitBundleVersion && uiProcessWebKitBundleVersion != webkitBundleVersion) {
         auto errorMessage = makeString("WebKit framework version mismatch: "_s, uiProcessWebKitBundleVersion, " != "_s, webkitBundleVersion);
-        logAndSetCrashLogMessage(errorMessage.utf8().data());
+        logAndSetCrashLogMessage(makeUTF8CString(errorMessage));
         crashDueWebKitFrameworkVersionMismatch();
     }
 }
 #endif // PLATFORM(MAC)
 
+#if ENABLE(CLOSE_WEBCONTENT_XPC_CONNECTION_POST_LAUNCH)
 static bool s_isWebProcess = false;
+#endif
 
 static void setUserDirSuffix(String&& suffix)
 {
-#if PLATFORM(IOS_FAMILY)
-    if (_set_user_dir_suffix(suffix.utf8().data())) {
+#if PLATFORM(IOS_FAMILY) && !PLATFORM(MACCATALYST)
+    if (_set_user_dir_suffix(makeUTF8CString(suffix).legacyCStringPointer())) {
         RELEASE_LOG(IPC, "Successfully set temp dir");
         confstr(_CS_DARWIN_USER_TEMP_DIR, nullptr, 0);
         return;
@@ -191,10 +191,6 @@ void XPCServiceEventHandler(xpc_connection_t peer)
             } else
                 LOG(Language, "Bootstrap message does not contain OverrideLanguages");
 
-#if __has_include(<WebKitAdditions/DyldCallbackAdditions.h>) && PLATFORM(IOS)
-            register_for_dlsym_callbacks();
-#endif
-
 #if PLATFORM(IOS_FAMILY)
             if (RetainPtr containerEnvironmentVariables = xpc_dictionary_get_value(event, "ContainerEnvironmentVariables")) {
                 xpc_dictionary_apply(containerEnvironmentVariables.get(), ^(const char *key, xpc_object_t value) {
@@ -211,49 +207,46 @@ void XPCServiceEventHandler(xpc_connection_t peer)
 
             String uiProcessName = xpcDictionaryGetString(event, "ui-process-name"_s);
 
-            CFStringRef entryPointFunctionName = nullptr;
+            const char* entryPointFunctionName = nullptr;
             if (serviceName.startsWith(webContentServiceName)) {
+#if ENABLE(CLOSE_WEBCONTENT_XPC_CONNECTION_POST_LAUNCH)
                 s_isWebProcess = true;
+#endif
 #if USE(EXTENSIONKIT)
                 setUserDirSuffix(WTF::move(uiProcessName));
 #else
                 setUserDirSuffix(webContentServiceName);
 #endif
-                entryPointFunctionName = CFSTR(STRINGIZE_VALUE_OF(WEBCONTENT_SERVICE_INITIALIZER));
+                entryPointFunctionName = STRINGIZE_VALUE_OF(WEBCONTENT_SERVICE_INITIALIZER);
             } else if (serviceName == networkingServiceName) {
                 setUserDirSuffix(networkingServiceName);
-                entryPointFunctionName = CFSTR(STRINGIZE_VALUE_OF(NETWORK_SERVICE_INITIALIZER));
+                entryPointFunctionName = STRINGIZE_VALUE_OF(NETWORK_SERVICE_INITIALIZER);
             } else if (serviceName == gpuServiceName) {
 #if USE(EXTENSIONKIT)
                 setUserDirSuffix(WTF::move(uiProcessName));
 #else
                 setUserDirSuffix(gpuServiceName);
 #endif
-                entryPointFunctionName = CFSTR(STRINGIZE_VALUE_OF(GPU_SERVICE_INITIALIZER));
+                entryPointFunctionName = STRINGIZE_VALUE_OF(GPU_SERVICE_INITIALIZER);
             } else if (serviceName == modelServiceName)
-                entryPointFunctionName = CFSTR(STRINGIZE_VALUE_OF(MODEL_SERVICE_INITIALIZER));
+                entryPointFunctionName = STRINGIZE_VALUE_OF(MODEL_SERVICE_INITIALIZER);
             else {
-                RELEASE_LOG_ERROR(IPC, "XPCServiceEventHandler: Unexpected 'service-name': %{public}s", serviceName.utf8().data());
+                RELEASE_LOG_ERROR(IPC, "XPCServiceEventHandler: Unexpected 'service-name': %{public}s", serviceName);
                 return;
             }
 
-            RetainPtr webKitBundle = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.WebKit"));
-            if (!webKitBundle) {
-                RetainPtr webKitFrameworkURL = adoptCF(CFURLCreateWithFileSystemPath(nullptr, CFSTR("/System/Library/Frameworks/WebKit.framework"), kCFURLPOSIXPathStyle, true));
-                webKitBundle = adoptCF(CFBundleCreate(nullptr, webKitFrameworkURL.get()));
-            }
+            // Use the image the service linked rather than loading a bundle by identifier.
             typedef void (*InitializerFunction)(xpc_connection_t, xpc_object_t);
-            InitializerFunction initializerFunctionPtr = reinterpret_cast<InitializerFunction>(CFBundleGetFunctionPointerForName(webKitBundle.get(), entryPointFunctionName));
+            InitializerFunction initializerFunctionPtr = reinterpret_cast<InitializerFunction>(dlsym(RTLD_DEFAULT, entryPointFunctionName));
             if (!initializerFunctionPtr) {
-                RELEASE_LOG_FAULT(IPC, "Exiting: Unable to find entry point in WebKit.framework with name: %s", [bridge_cast(entryPointFunctionName) UTF8String]);
+                RELEASE_LOG_FAULT(IPC, "Exiting: Unable to find entry point in WebKit.framework with name: %s", entryPointFunctionName);
                 [[NSRunLoop mainRunLoop] performBlock:^{
                     exitProcess(EXIT_FAILURE);
                 }];
                 return;
             }
 
-            // FIXME: This is a false positive. <rdar://164843889>
-            SUPPRESS_RETAINPTR_CTOR_ADOPT auto reply = adoptOSObject(xpc_dictionary_create_reply(event));
+            SUPPRESS_RETAINPTR_CTOR_ADOPT OSObjectPtr reply = adoptOSObject(xpc_dictionary_create_reply(event));
             xpc_dictionary_set_string(reply.get(), "message-name", "process-finished-launching");
             xpc_connection_send_message(OSObjectPtr<xpc_connection_t> { xpc_dictionary_get_remote_connection(event) }.get(), reply.get());
 
@@ -288,12 +281,10 @@ void XPCServiceEventHandler(xpc_connection_t peer)
 
 int XPCServiceMain(int, const char**)
 {
-    // FIXME: This is a false positive. <rdar://164843889>
-    SUPPRESS_RETAINPTR_CTOR_ADOPT auto bootstrap = adoptOSObject(xpc_copy_bootstrap());
+#if (PLATFORM(MAC) || PLATFORM(MACCATALYST)) && ASAN_ENABLED
+    SUPPRESS_RETAINPTR_CTOR_ADOPT OSObjectPtr bootstrap = adoptOSObject(xpc_copy_bootstrap());
 
     if (bootstrap) {
-#if PLATFORM(MAC) || PLATFORM(MACCATALYST)
-#if ASAN_ENABLED
         // EXC_RESOURCE on ASAN builds freezes the process for several minutes: rdar://65027596
         if (auto* disableFreezingOnExcResource = getenv("DISABLE_FREEZING_ON_EXC_RESOURCE")) {
             if (equalIgnoringASCIICase(disableFreezingOnExcResource, "yes"_s) || equalIgnoringASCIICase(disableFreezingOnExcResource, "true"_s) || equalIgnoringASCIICase(disableFreezingOnExcResource, "1"_s)) {
@@ -305,9 +296,8 @@ int XPCServiceMain(int, const char**)
                     WTFLogAlways("debug.toggle_address_reuse is now 1.\n");
             }
         }
-#endif
-#endif
     }
+#endif
 
     xpc_main(XPCServiceEventHandler);
     return 0;

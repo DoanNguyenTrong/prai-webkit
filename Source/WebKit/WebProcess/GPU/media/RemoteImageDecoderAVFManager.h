@@ -30,6 +30,7 @@
 #include "Connection.h"
 #include "GPUProcessConnection.h"
 #include "MessageReceiver.h"
+#include <WebCore/ImageDecoder.h>
 #include <WebCore/ImageDecoderIdentifier.h>
 #include <WebCore/ImageTypes.h>
 #include <WebCore/IntSize.h>
@@ -55,12 +56,14 @@ public:
     void deleteRemoteImageDecoder(const WebCore::ImageDecoderIdentifier&);
 
     void setUseGPUProcess(bool);
-    GPUProcessConnection& ensureGPUProcessConnection();
+    Ref<GPUProcessConnection> ensureGPUProcessConnection();
 
     WTF_ABSTRACT_THREAD_SAFE_REF_COUNTED_AND_CAN_MAKE_WEAK_PTR_IMPL;
 
 private:
     RemoteImageDecoderAVFManager();
+
+    std::optional<WebCore::ImageDecoderIdentifier> createRemoteImageDecoder(WebCore::FragmentedSharedBuffer&, const String& mimeType);
     RefPtr<RemoteImageDecoderAVF> createImageDecoder(WebCore::FragmentedSharedBuffer& data, const String& mimeType, WebCore::AlphaOption, WebCore::GammaAndColorProfileOption);
 
     // GPUProcessConnection::Client.
@@ -69,7 +72,7 @@ private:
     void didReceiveMessage(IPC::Connection&, IPC::Decoder&) final;
     void encodedDataStatusChanged(const WebCore::ImageDecoderIdentifier&, uint64_t frameCount, const WebCore::IntSize&, bool hasTrack);
 
-    HashMap<WebCore::ImageDecoderIdentifier, WeakPtr<RemoteImageDecoderAVF>> m_remoteImageDecoders WTF_GUARDED_BY_CAPABILITY(mainRunLoop);
+    HashMap<WebCore::ImageDecoderIdentifier, ThreadSafeWeakPtr<RemoteImageDecoderAVF>> m_remoteImageDecoders WTF_GUARDED_BY_CAPABILITY(mainRunLoop);
 
     ThreadSafeWeakPtr<GPUProcessConnection> m_gpuProcessConnection;
 };

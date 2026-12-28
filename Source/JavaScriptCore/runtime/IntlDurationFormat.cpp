@@ -33,19 +33,15 @@
 #include "IteratorOperations.h"
 #include "JSCInlines.h"
 #include "ObjectConstructor.h"
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/MakeString.h>
 
-// While UListFormatter APIs are draft in ICU 67, they are stable in ICU 68 with the same function signatures.
-// So we can assume that these signatures of draft APIs are stable.
-// If UListFormatter is available, UNumberFormatter is also available.
 #ifdef U_HIDE_DRAFT_API
 #undef U_HIDE_DRAFT_API
 #endif
-#include <unicode/ulistformatter.h>
 #include <unicode/unumberformatter.h>
 #include <unicode/ures.h>
 #define U_HIDE_DRAFT_API 1
-#include <unicode/uformattedvalue.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
@@ -122,6 +118,8 @@ static IntlDurationFormat::UnitData intlDurationUnitOptions(JSGlobalObject* glob
     }
     }
 
+    bool prevStyleIsNumeric = prevStyle && (prevStyle.value() == IntlDurationFormat::UnitStyle::Numeric || prevStyle.value() == IntlDurationFormat::UnitStyle::TwoDigit);
+
     IntlDurationFormat::Display displayDefault = IntlDurationFormat::Display::Always;
     IntlDurationFormat::UnitStyle style = IntlDurationFormat::UnitStyle::Short;
     if (styleValue)
@@ -131,19 +129,20 @@ static IntlDurationFormat::UnitData intlDurationUnitOptions(JSGlobalObject* glob
             if (unit != TemporalUnit::Hour && unit != TemporalUnit::Minute && unit != TemporalUnit::Second)
                 displayDefault = IntlDurationFormat::Display::Auto;
             style = digitalBase;
+        } else if (prevStyleIsNumeric) {
+            if (unit != TemporalUnit::Minute && unit != TemporalUnit::Second)
+                displayDefault = IntlDurationFormat::Display::Auto;
+            style = IntlDurationFormat::UnitStyle::Numeric;
         } else {
             displayDefault = IntlDurationFormat::Display::Auto;
-            if (prevStyle && (prevStyle.value() == IntlDurationFormat::UnitStyle::Numeric || prevStyle.value() == IntlDurationFormat::UnitStyle::TwoDigit))
-                style = IntlDurationFormat::UnitStyle::Numeric;
-            else
-                style = static_cast<IntlDurationFormat::UnitStyle>(baseStyle);
+            style = static_cast<IntlDurationFormat::UnitStyle>(baseStyle);
         }
     }
 
     IntlDurationFormat::Display display = intlOption<IntlDurationFormat::Display>(globalObject, options, displayName, { { "auto"_s, IntlDurationFormat::Display::Auto }, { "always"_s, IntlDurationFormat::Display::Always } }, "display name must be either \"auto\" or \"always\""_s, displayDefault);
     RETURN_IF_EXCEPTION(scope, { });
 
-    if (prevStyle && (prevStyle.value() == IntlDurationFormat::UnitStyle::Numeric || prevStyle.value() == IntlDurationFormat::UnitStyle::TwoDigit)) {
+    if (prevStyleIsNumeric) {
         if (style != IntlDurationFormat::UnitStyle::Numeric && style != IntlDurationFormat::UnitStyle::TwoDigit) {
             throwRangeError(globalObject, scope, "style option is inconsistent"_s);
             return { };
@@ -182,10 +181,10 @@ static constexpr StyleListKind styleLists[numberOfTemporalUnits] = {
     StyleListKind::LongShortNarrowNumeric,
 };
 
-static PropertyName NODELETE displayName(VM& vm, TemporalUnit unit)
+NODELETE static PropertyName displayName(TemporalUnit unit)
 {
     switch (unit) {
-#define JSC_TEMPORAL_UNIT_PLURAL_PROPERTY_NAME(name, capitalizedName) case TemporalUnit::capitalizedName: return vm.propertyNames->name##sDisplay;
+#define JSC_TEMPORAL_UNIT_PLURAL_PROPERTY_NAME(name, capitalizedName) case TemporalUnit::capitalizedName: return Identifiers::name##sDisplayAtom();
         JSC_TEMPORAL_UNITS(JSC_TEMPORAL_UNIT_PLURAL_PROPERTY_NAME)
 #undef JSC_TEMPORAL_UNIT_PLURAL_PROPERTY_NAME
     }
@@ -207,12 +206,12 @@ void IntlDurationFormat::initializeDurationFormat(JSGlobalObject* globalObject, 
 
     ResolveLocaleOptions localeOptions;
 
-    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, vm.propertyNames->localeMatcher, { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
+    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, Identifiers::localeMatcherAtom(), { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
     RETURN_IF_EXCEPTION(scope, void());
 
-    String numberingSystem = intlStringOption(globalObject, options, vm.propertyNames->numberingSystem, { }, { }, { });
+    RefPtr<StringImpl> numberingSystem = intlStringOption(globalObject, options, Identifiers::numberingSystemAtom(), { }, { }, { });
     RETURN_IF_EXCEPTION(scope, void());
-    if (!numberingSystem.isNull()) {
+    if (numberingSystem) {
         if (!isUnicodeLocaleIdentifierType(numberingSystem)) {
             throwRangeError(globalObject, scope, "numberingSystem is not a well-formed numbering system value"_s);
             return;
@@ -220,7 +219,7 @@ void IntlDurationFormat::initializeDurationFormat(JSGlobalObject* globalObject, 
         localeOptions[static_cast<unsigned>(RelevantExtensionKey::Nu)] = numberingSystem;
     }
 
-    auto localeData = [](const String& locale, RelevantExtensionKey key) -> Vector<String> {
+    auto localeData = [](StringImpl* locale, RelevantExtensionKey key) -> Vector<RefPtr<StringImpl>> {
         ASSERT_UNUSED(key, key == RelevantExtensionKey::Nu);
         return numberingSystemsForLocale(locale);
     };
@@ -229,22 +228,22 @@ void IntlDurationFormat::initializeDurationFormat(JSGlobalObject* globalObject, 
     auto resolved = resolveLocale(globalObject, availableLocales, requestedLocales, localeMatcher, localeOptions, { RelevantExtensionKey::Nu }, localeData);
 
     m_locale = resolved.locale;
-    if (m_locale.isEmpty()) {
+    if (isEmpty(m_locale)) {
         throwTypeError(globalObject, scope, "failed to initialize DurationFormat due to invalid locale"_s);
         return;
     }
 
     m_numberingSystem = resolved.extensions[static_cast<unsigned>(RelevantExtensionKey::Nu)];
     m_dataLocale = resolved.dataLocale;
-    m_dataLocaleWithExtensions = m_numberingSystem.isNull() ? m_dataLocale.utf8() : makeString(m_dataLocale, "-u-nu-"_s, m_numberingSystem).utf8();
+    m_dataLocaleWithExtensions = !m_numberingSystem ? makeASCIICString(m_dataLocale) : makeASCIICString(makeString(m_dataLocale, "-u-nu-"_s, m_numberingSystem));
 
-    m_style = intlOption<Style>(globalObject, options, vm.propertyNames->style, { { "long"_s, Style::Long }, { "short"_s, Style::Short }, { "narrow"_s, Style::Narrow }, { "digital"_s, Style::Digital } }, "style must be either \"long\", \"short\", \"narrow\", or \"digital\""_s, Style::Short);
+    m_style = intlOption<Style>(globalObject, options, Identifiers::styleAtom(), { { "long"_s, Style::Long }, { "short"_s, Style::Short }, { "narrow"_s, Style::Narrow }, { "digital"_s, Style::Digital } }, "style must be either \"long\", \"short\", \"narrow\", or \"digital\""_s, Style::Short);
     RETURN_IF_EXCEPTION(scope, void());
 
     std::optional<UnitStyle> prevStyle;
     for (unsigned index = 0; index < numberOfTemporalUnits; ++index) {
         TemporalUnit unit = static_cast<TemporalUnit>(index);
-        auto unitData = intlDurationUnitOptions(globalObject, options, unit, temporalUnitPluralPropertyName(vm, unit), displayName(vm, unit), m_style, styleLists[index], digitalDefaults[index], prevStyle);
+        auto unitData = intlDurationUnitOptions(globalObject, options, unit, temporalUnitPluralPropertyName(unit), displayName(unit), m_style, styleLists[index], digitalDefaults[index], prevStyle);
         RETURN_IF_EXCEPTION(scope, void());
         m_units[index] = unitData;
         switch (unit) {
@@ -260,45 +259,44 @@ void IntlDurationFormat::initializeDurationFormat(JSGlobalObject* globalObject, 
         }
     }
 
-    m_fractionalDigits = intlNumberOption(globalObject, options, vm.propertyNames->fractionalDigits, 0, 9, fractionalDigitsUndefinedValue);
+    m_fractionalDigits = intlNumberOption(globalObject, options, Identifiers::fractionalDigitsAtom(), 0, 9, fractionalDigitsUndefinedValue);
     RETURN_IF_EXCEPTION(scope, void());
 
     {
-        auto toUListFormatterWidth = [](Style style) {
+        auto toListStyle = [](Style style) {
             // 6. Let listStyle be durationFormat.[[Style]].
             // 7. If listStyle is "digital", then
             //     a. Set listStyle to "short".
             // 8. Perform ! CreateDataPropertyOrThrow(lfOpts, "style", listStyle).
             switch (style) {
             case Style::Long:
-                return ULISTFMT_WIDTH_WIDE;
+                return ListFormatter::Style::Long;
             case Style::Short:
             case Style::Digital:
-                return ULISTFMT_WIDTH_SHORT;
+                return ListFormatter::Style::Short;
             case Style::Narrow:
-                return ULISTFMT_WIDTH_NARROW;
+                return ListFormatter::Style::Narrow;
             }
-            return ULISTFMT_WIDTH_WIDE;
+            return ListFormatter::Style::Long;
         };
 
         // 5. Perform ! CreateDataPropertyOrThrow(lfOpts, "type", "unit").
-        UErrorCode status = U_ZERO_ERROR;
-        m_listFormat = std::unique_ptr<UListFormatter, UListFormatterDeleter>(ulistfmt_openForType(m_locale.utf8().data(), ULISTFMT_TYPE_UNITS, toUListFormatterWidth(m_style), &status));
-        if (U_FAILURE(status)) {
+        m_listFormat = ListFormatter { makeASCIICString(m_locale), ListFormatter::Type::Unit, toListStyle(m_style) };
+        if (!m_listFormat) {
             throwTypeError(globalObject, scope, "failed to initialize DurationFormat"_s);
             return;
         }
     }
 }
 
-const String& IntlDurationFormat::numberingSystem() const
+StringImpl* IntlDurationFormat::numberingSystem() const
 {
-    if (m_numberingSystem.isNull())
-        m_numberingSystem = defaultNumberingSystemForLocale(m_dataLocale);
-    return m_numberingSystem;
+    if (!m_numberingSystem)
+        m_numberingSystem = defaultNumberingSystemForLocale(protect(m_dataLocale));
+    return m_numberingSystem.get();
 }
 
-static String retrieveSeparator(const CString& locale, const String& numberingSystem)
+static RefPtr<StringImpl> retrieveSeparator(const ASCIICString& locale, StringImpl* numberingSystem)
 {
     ASCIILiteral fallbackTimeSeparator = ":"_s;
     UErrorCode status = U_ZERO_ERROR;
@@ -311,7 +309,7 @@ static String retrieveSeparator(const CString& locale, const String& numberingSy
     if (U_FAILURE(status))
         return fallbackTimeSeparator;
 
-    auto numberingSystemBundle = std::unique_ptr<UResourceBundle, ICUDeleter<ures_close>>(ures_getByKey(numberElementsBundle.get(), numberingSystem.utf8().data(), nullptr, &status));
+    auto numberingSystemBundle = std::unique_ptr<UResourceBundle, ICUDeleter<ures_close>>(ures_getByKey(numberElementsBundle.get(), makeASCIICString(numberingSystem).data(), nullptr, &status));
     if (U_FAILURE(status))
         return fallbackTimeSeparator;
 
@@ -324,7 +322,14 @@ static String retrieveSeparator(const CString& locale, const String& numberingSy
     if (U_FAILURE(status))
         return fallbackTimeSeparator;
 
-    return String({ data, static_cast<size_t>(length) });
+    return StringImpl::create({ data, static_cast<size_t>(length) });
+}
+
+StringImpl* IntlDurationFormat::timeSeparator() const
+{
+    if (!m_timeSeparator)
+        m_timeSeparator = retrieveSeparator(m_dataLocaleWithExtensions, protect(numberingSystem()));
+    return m_timeSeparator.get();
 }
 
 enum class ElementType : uint8_t {
@@ -336,8 +341,8 @@ struct Element {
     ElementType m_type;
     bool m_valueSignBit;
     TemporalUnit m_unit;
-    String m_string;
-    std::unique_ptr<UFormattedNumber, ICUDeleter<unumf_closeResult>> m_formattedNumber;
+    RefPtr<StringImpl> m_string;
+    std::unique_ptr<UFieldPositionIterator, UFieldPositionIteratorDeleter> m_fieldIterator;
 };
 
 enum class DurationSignType : uint8_t {
@@ -347,7 +352,7 @@ enum class DurationSignType : uint8_t {
 };
 
 // https://tc39.es/proposal-intl-duration-format/#sec-durationsign
-static DurationSignType NODELETE getDurationSign(ISO8601::Duration duration)
+NODELETE static DurationSignType getDurationSign(ISO8601::Duration duration)
 {
     for (size_t i = 0; i < numberOfTemporalUnits; ++i) {
         auto value = duration[i];
@@ -359,18 +364,18 @@ static DurationSignType NODELETE getDurationSign(ISO8601::Duration duration)
     return DurationSignType::Zero;
 }
 
-static String int128ToString(Int128 value)
+static RefPtr<StringImpl> int128ToString(Int128 value)
 {
     Vector<Latin1Character> resultString;
     bool isNegative = value < 0;
     if (isNegative)
         value = -value;
 
-    while (value) {
+    do {
         Int128 digit = value % 10;
         resultString.append(static_cast<char>('0' + digit));
         value /= 10;
-    }
+    } while (value);
 
     if (isNegative)
         resultString.append('-');
@@ -380,43 +385,20 @@ static String int128ToString(Int128 value)
     return StringImpl::adopt(WTF::move(resultString));
 }
 
-static String buildDecimalFormat(TemporalUnit unit, Int128 ns)
+static RefPtr<StringImpl> buildDecimalFormat(TemporalUnit unit, Int128 ns)
 {
     ASSERT(unit == TemporalUnit::Second || unit == TemporalUnit::Millisecond || unit == TemporalUnit::Microsecond);
 
-    int flactionalDigits = 0;
-    Int128 exponent = 0;
-    if (unit == TemporalUnit::Second) {
-        flactionalDigits = 9;
-        exponent = Int128(1000000000);
-    } else if (unit == TemporalUnit::Millisecond) {
-        flactionalDigits = 6;
-        exponent = Int128(1000000);
-    } else {
-        ASSERT(unit == TemporalUnit::Microsecond);
-        flactionalDigits = 3;
-        exponent = Int128(1000);
-    }
+    ASCIILiteral exponent = "E-3"_s;
+    if (unit == TemporalUnit::Second)
+        exponent = "E-9"_s;
+    else if (unit == TemporalUnit::Millisecond)
+        exponent = "E-6"_s;
 
-    Int128 integerPart = ns / exponent;
-    ASSERT(ns % exponent >= std::numeric_limits<int64_t>::min() && ns % exponent <= std::numeric_limits<int64_t>::max());
-    int64_t fractionalPart = std::abs(static_cast<int64_t>(ns % exponent));
-
-    StringBuilder builder;
-
-    builder.append(int128ToString(integerPart));
-    builder.append("."_s);
-
-    String fractionalString = String::number(fractionalPart);
-    int zeroLength = flactionalDigits - fractionalString.length();
-    for (int i = 0; i < zeroLength; ++i)
-        builder.append("0"_s);
-    builder.append(fractionalString);
-
-    return builder.toString();
+    return makeString(int128ToString(ns), exponent).releaseImpl();
 }
 
-static Vector<Element> collectElements(JSGlobalObject* globalObject, const IntlDurationFormat* durationFormat, ISO8601::Duration duration)
+static void partitionDurationFormatPattern(JSGlobalObject* globalObject, const IntlDurationFormat* durationFormat, ISO8601::Duration duration, NOESCAPE const Invocable<void(bool, TemporalUnit, StringView, UFormattedNumber*)> auto& elementFunctor, NOESCAPE const Invocable<void(bool, TemporalUnit, StringImpl*)> auto& literalFunctor)
 {
     // https://tc39.es/proposal-intl-duration-format/#sec-partitiondurationformatpattern
 
@@ -425,10 +407,16 @@ static Vector<Element> collectElements(JSGlobalObject* globalObject, const IntlD
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
+    UErrorCode status = U_ZERO_ERROR;
+    auto formattedNumber = std::unique_ptr<UFormattedNumber, ICUDeleter<unumf_closeResult>>(unumf_openResult(&status));
+    if (U_FAILURE(status)) {
+        throwTypeError(globalObject, scope, "Failed to format a number."_s);
+        return;
+    }
+
+    Vector<char16_t, 32> buffer;
     bool done = false;
     bool needsSignDisplay = false;
-    String separator;
-    Vector<Element> elements;
     std::optional<DurationSignType> durationSign;
     for (unsigned index = 0; index < numberOfTemporalUnits && !done; ++index) {
         TemporalUnit unit = static_cast<TemporalUnit>(index);
@@ -436,24 +424,12 @@ static Vector<Element> collectElements(JSGlobalObject* globalObject, const IntlD
         double value = duration[unit];
         std::optional<Int128> totalNanosecondsValue;
 
-        StringBuilder skeletonBuilder;
-
         switch (unit) {
         // 3.j. If unit is "seconds", "milliseconds", or "microseconds", then
         case TemporalUnit::Second:
         case TemporalUnit::Millisecond:
         case TemporalUnit::Microsecond: {
-            skeletonBuilder.append("rounding-mode-down"_s);
-            IntlDurationFormat::UnitStyle nextStyle = IntlDurationFormat::UnitStyle::Long;
-            if (unit == TemporalUnit::Second)
-                nextStyle = durationFormat->units()[static_cast<unsigned>(TemporalUnit::Millisecond)].style();
-            else if (unit == TemporalUnit::Millisecond)
-                nextStyle = durationFormat->units()[static_cast<unsigned>(TemporalUnit::Microsecond)].style();
-            else {
-                ASSERT(unit == TemporalUnit::Microsecond);
-                nextStyle = durationFormat->units()[static_cast<unsigned>(TemporalUnit::Nanosecond)].style();
-            }
-            if (nextStyle == IntlDurationFormat::UnitStyle::Numeric) {
+            if (durationFormat->units()[index + 1].style() == IntlDurationFormat::UnitStyle::Numeric) {
                 if (unit == TemporalUnit::Second)
                     totalNanosecondsValue = duration.totalNanoseconds<TemporalUnit::Second>();
                 else if (unit == TemporalUnit::Millisecond)
@@ -463,56 +439,30 @@ static Vector<Element> collectElements(JSGlobalObject* globalObject, const IntlD
                     totalNanosecondsValue = duration.totalNanoseconds<TemporalUnit::Microsecond>();
                 }
                 ASSERT(totalNanosecondsValue);
-
-                // https://github.com/unicode-org/icu/blob/master/docs/userguide/format_parse/numbers/skeletons.md#fraction-precision
-                skeletonBuilder.append(" ."_s);
-
-                unsigned fractionalDigits = durationFormat->fractionalDigits();
-                if (fractionalDigits == fractionalDigitsUndefinedValue)
-                    skeletonBuilder.append("#########"_s);
-                else {
-                    for (unsigned i = 0; i < fractionalDigits; ++i)
-                        skeletonBuilder.append('0');
-                }
                 done = true;
             }
             break;
         }
-        default: {
-            skeletonBuilder.append("rounding-mode-half-up"_s);
+        default:
             break;
-        }
         }
 
         auto style = unitData.style();
 
-        // 3.k. If style is "2-digit", then
-        //     i. Perform ! CreateDataPropertyOrThrow(nfOpts, "minimumIntegerDigits", 2F).
-        skeletonBuilder.append(" integer-width/*"_s);
-        if (style == IntlDurationFormat::UnitStyle::TwoDigit)
-            skeletonBuilder.append("00"_s);
-        else
-            skeletonBuilder.append('0');
-
-        // 9. Perform ! CreateDataPropertyOrThrow(nfOpts, "useGrouping", false).
-        if (style == IntlDurationFormat::UnitStyle::TwoDigit || style ==  IntlDurationFormat::UnitStyle::Numeric)
-            skeletonBuilder.append(" group-off"_s);
-
         // 3.l. If value is not 0 or display is not "auto", then
         value = purifyNaN(value);
-        if (value || unitData.display() != IntlDurationFormat::Display::Auto || style == IntlDurationFormat::UnitStyle::TwoDigit || style ==  IntlDurationFormat::UnitStyle::Numeric) {
-            auto formatToString = [&](UFormattedNumber* formattedNumber) -> String {
+        bool isZero = totalNanosecondsValue ? !totalNanosecondsValue.value() : !value;
+        if (!isZero || unitData.display() != IntlDurationFormat::Display::Auto || style == IntlDurationFormat::UnitStyle::TwoDigit || style ==  IntlDurationFormat::UnitStyle::Numeric) {
+            auto formatToString = [&] -> StringView {
                 auto scope = DECLARE_THROW_SCOPE(vm);
 
-                UErrorCode status = U_ZERO_ERROR;
-                Vector<char16_t, 32> buffer;
-                status = callBufferProducingFunction(unumf_resultToString, formattedNumber, buffer);
+                auto status = callBufferProducingFunction(unumf_resultToString, formattedNumber.get(), buffer);
                 if (U_FAILURE(status)) {
                     throwTypeError(globalObject, scope, "Failed to format a number."_s);
                     return { };
                 }
 
-                return String(WTF::move(buffer));
+                return buffer.span();
             };
 
             // Only the first displayed unit shows the sign. Rather than building a sign-never (" +_") skeleton
@@ -530,60 +480,45 @@ static Vector<Element> collectElements(JSGlobalObject* globalObject, const IntlD
                 }
             };
 
-            auto formatDouble = [&](const String& skeleton) -> std::unique_ptr<UFormattedNumber, ICUDeleter<unumf_closeResult>> {
+            auto formatDouble = [&] -> StringView {
                 auto scope = DECLARE_THROW_SCOPE(vm);
 
-                dataLogLnIf(IntlDurationFormatInternal::verbose, skeleton);
-
-                auto* numberFormatter = durationFormat->createNumberFormatterIfNecessary(globalObject, unit, skeleton);
+                auto* numberFormatter = durationFormat->createNumberFormatterIfNecessary(globalObject, unit);
                 RETURN_IF_EXCEPTION(scope, { });
 
                 UErrorCode status = U_ZERO_ERROR;
-                auto formattedNumber = std::unique_ptr<UFormattedNumber, ICUDeleter<unumf_closeResult>>(unumf_openResult(&status));
-                if (U_FAILURE(status)) {
-                    throwTypeError(globalObject, scope, "Failed to format a number."_s);
-                    return { };
-                }
                 unumf_formatDouble(numberFormatter, suppressSign ? std::abs(value) : value, formattedNumber.get(), &status);
                 if (U_FAILURE(status)) {
                     throwTypeError(globalObject, scope, "Failed to format a number."_s);
                     return { };
                 }
 
-                return formattedNumber;
+                RELEASE_AND_RETURN(scope, formatToString());
             };
 
-            auto formatIntl128AsDecimal = [&](const String& skeleton) -> std::unique_ptr<UFormattedNumber, ICUDeleter<unumf_closeResult>> {
+            auto formatIntl128AsDecimal = [&] -> StringView {
                 ASSERT(totalNanosecondsValue);
                 ASSERT(unit == TemporalUnit::Second || unit == TemporalUnit::Millisecond || unit == TemporalUnit::Microsecond);
 
                 auto scope = DECLARE_THROW_SCOPE(vm);
 
-                dataLogLnIf(IntlDurationFormatInternal::verbose, skeleton);
-
-                auto* numberFormatter = durationFormat->createNumberFormatterIfNecessary(globalObject, unit, skeleton);
+                auto* numberFormatter = durationFormat->createNumberFormatterIfNecessary(globalObject, unit);
                 RETURN_IF_EXCEPTION(scope, { });
 
                 UErrorCode status = U_ZERO_ERROR;
-                auto formattedNumber = std::unique_ptr<UFormattedNumber, ICUDeleter<unumf_closeResult>>(unumf_openResult(&status));
-                if (U_FAILURE(status)) {
-                    throwTypeError(globalObject, scope, "Failed to format a number."_s);
-                    return { };
-                }
-
                 Int128 decimalValue = totalNanosecondsValue.value();
                 if (suppressSign && decimalValue < 0)
                     decimalValue = -decimalValue;
                 // We need to keep string alive while strSpan is in use.
                 auto string = buildDecimalFormat(unit, decimalValue);
-                auto strSpan = string.impl()->span8();
+                auto strSpan = string.get()->span8();
                 unumf_formatDecimal(numberFormatter, reinterpret_cast<const char*>(strSpan.data()), strSpan.size(), formattedNumber.get(), &status);
                 if (U_FAILURE(status)) {
                     throwTypeError(globalObject, scope, "Failed to format a number."_s);
                     return { };
                 }
 
-                return formattedNumber;
+                RELEASE_AND_RETURN(scope, formatToString());
             };
 
             switch (style) {
@@ -602,25 +537,20 @@ static Vector<Element> collectElements(JSGlobalObject* globalObject, const IntlD
                 bool needsFormatMinutes = (needsFormatHours && needsFormatSeconds) || duration[TemporalUnit::Minute] || durationFormat->units()[static_cast<unsigned>(TemporalUnit::Minute)].display() != IntlDurationFormat::Display::Auto;
 
                 bool needsFormat = (unit == TemporalUnit::Hour && needsFormatHours) || (unit == TemporalUnit::Minute && needsFormatMinutes) || (unit == TemporalUnit::Second && needsFormatSeconds);
-                bool needsSeparator = (unit == TemporalUnit::Hour && needsFormatHours && needsFormatMinutes) || (unit == TemporalUnit::Minute && needsFormatSeconds);
+                bool needsSeparator = (unit == TemporalUnit::Hour && needsFormatHours && needsFormatMinutes) || (unit == TemporalUnit::Minute && needsFormatMinutes && needsFormatSeconds);
 
                 if (needsFormat) {
                     adjustSignDisplay();
 
-                    auto formattedNumber = totalNanosecondsValue ? formatIntl128AsDecimal(skeletonBuilder.toString()) : formatDouble(skeletonBuilder.toString());
-                    RETURN_IF_EXCEPTION(scope, { });
+                    auto formatted = totalNanosecondsValue ? formatIntl128AsDecimal() : formatDouble();
+                    RETURN_IF_EXCEPTION(scope, void());
 
-                    auto formatted = formatToString(formattedNumber.get());
-                    RETURN_IF_EXCEPTION(scope, { });
-
-                    elements.append({ ElementType::Element, std::signbit(value), unit, WTF::move(formatted), WTF::move(formattedNumber) });
+                    elementFunctor(std::signbit(value), unit, formatted, formattedNumber.get());
+                    RETURN_IF_EXCEPTION(scope, void());
                 }
 
-                if (needsSeparator) {
-                    if (separator.isNull())
-                        separator = retrieveSeparator(durationFormat->dataLocaleWithExtensions(), durationFormat->numberingSystem());
-                    elements.append({ ElementType::Literal, std::signbit(value), unit, separator, nullptr });
-                }
+                if (needsSeparator)
+                    literalFunctor(std::signbit(value), unit, protect(durationFormat->timeSeparator()));
 
                 break;
             }
@@ -630,24 +560,11 @@ static Vector<Element> collectElements(JSGlobalObject* globalObject, const IntlD
             case IntlDurationFormat::UnitStyle::Narrow: {
                 adjustSignDisplay();
 
-                skeletonBuilder.append(" measure-unit/duration-"_s);
-                skeletonBuilder.append(String(temporalUnitSingularPropertyName(vm, unit).uid()));
-                if (style == IntlDurationFormat::UnitStyle::Long)
-                    skeletonBuilder.append(" unit-width-full-name"_s);
-                else if (style == IntlDurationFormat::UnitStyle::Short)
-                    skeletonBuilder.append(" unit-width-short"_s);
-                else {
-                    ASSERT(style == IntlDurationFormat::UnitStyle::Narrow);
-                    skeletonBuilder.append(" unit-width-narrow"_s);
-                }
+                auto formatted = totalNanosecondsValue ? formatIntl128AsDecimal() : formatDouble();
+                RETURN_IF_EXCEPTION(scope, void());
 
-                auto formattedNumber = totalNanosecondsValue ? formatIntl128AsDecimal(skeletonBuilder.toString()) : formatDouble(skeletonBuilder.toString());
-                RETURN_IF_EXCEPTION(scope, { });
-
-                auto formatted = formatToString(formattedNumber.get());
-                RETURN_IF_EXCEPTION(scope, { });
-
-                elements.append({ ElementType::Element, std::signbit(value), unit, WTF::move(formatted), WTF::move(formattedNumber) });
+                elementFunctor(std::signbit(value), unit, formatted, formattedNumber.get());
+                RETURN_IF_EXCEPTION(scope, void());
                 break;
             }
             }
@@ -655,11 +572,9 @@ static Vector<Element> collectElements(JSGlobalObject* globalObject, const IntlD
                 needsSignDisplay = true;
         }
     }
-
-    return elements;
 }
 
-UNumberFormatter* IntlDurationFormat::createNumberFormatterIfNecessary(JSGlobalObject* globalObject, TemporalUnit unit, const String& skeleton) const
+UNumberFormatter* IntlDurationFormat::createNumberFormatterIfNecessary(JSGlobalObject* globalObject, TemporalUnit unit) const
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -674,7 +589,58 @@ UNumberFormatter* IntlDurationFormat::createNumberFormatterIfNecessary(JSGlobalO
     if (formatter)
         return formatter.get();
 
-    StringView skeletonView(skeleton);
+    StringBuilder skeletonBuilder;
+
+    switch (unit) {
+    case TemporalUnit::Second:
+    case TemporalUnit::Millisecond:
+    case TemporalUnit::Microsecond:
+        skeletonBuilder.append("rounding-mode-down"_s);
+        if (m_units[static_cast<unsigned>(unit) + 1].style() == UnitStyle::Numeric) {
+            // https://github.com/unicode-org/icu/blob/master/docs/userguide/format_parse/numbers/skeletons.md#fraction-precision
+            skeletonBuilder.append(" ."_s);
+
+            if (m_fractionalDigits == fractionalDigitsUndefinedValue)
+                skeletonBuilder.append("#########"_s);
+            else {
+                for (unsigned i = 0; i < m_fractionalDigits; ++i)
+                    skeletonBuilder.append('0');
+            }
+        }
+        break;
+    default:
+        skeletonBuilder.append("rounding-mode-half-up"_s);
+        break;
+    }
+
+    auto style = m_units[static_cast<unsigned>(unit)].style();
+
+    // 3.k. If style is "2-digit", then
+    //     i. Perform ! CreateDataPropertyOrThrow(nfOpts, "minimumIntegerDigits", 2F).
+    skeletonBuilder.append(" integer-width/*"_s);
+    if (style == UnitStyle::TwoDigit)
+        skeletonBuilder.append("00"_s);
+    else
+        skeletonBuilder.append('0');
+
+    // 9. Perform ! CreateDataPropertyOrThrow(nfOpts, "useGrouping", false).
+    if (style == UnitStyle::TwoDigit || style == UnitStyle::Numeric)
+        skeletonBuilder.append(" group-off"_s);
+    else {
+        skeletonBuilder.append(" measure-unit/duration-"_s);
+        skeletonBuilder.append(RefPtr<StringImpl>(temporalUnitSingularPropertyName(unit).uid()));
+        if (style == UnitStyle::Long)
+            skeletonBuilder.append(" unit-width-full-name"_s);
+        else if (style == UnitStyle::Short)
+            skeletonBuilder.append(" unit-width-short"_s);
+        else {
+            ASSERT(style == UnitStyle::Narrow);
+            skeletonBuilder.append(" unit-width-narrow"_s);
+        }
+    }
+
+    StringView skeletonView(skeletonBuilder);
+    dataLogLnIf(IntlDurationFormatInternal::verbose, skeletonView);
     auto upconverted = skeletonView.upconvertedCharacters();
     UErrorCode status = U_ZERO_ERROR;
     formatter = std::unique_ptr<UNumberFormatter, UNumberFormatterDeleter>(unumf_openForSkeletonAndLocale(upconverted.get(), skeletonView.length(), m_dataLocaleWithExtensions.data(), &status));
@@ -693,41 +659,40 @@ JSValue IntlDurationFormat::format(JSGlobalObject* globalObject, ISO8601::Durati
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto elements = collectElements(globalObject, this, WTF::move(duration));
+    Vector<char16_t, 128> buffer;
+    Vector<int32_t, numberOfTemporalUnits> stringLengths;
+    bool followsLiteral = false;
+    auto appendElement = [&](bool, TemporalUnit, StringView string, UFormattedNumber*) {
+        append(buffer, string);
+        if (followsLiteral)
+            stringLengths.last() += string.length();
+        else
+            stringLengths.append(string.length());
+        followsLiteral = false;
+    };
+    auto appendLiteral = [&](bool, TemporalUnit, StringImpl* separator) {
+        append(buffer, separator);
+        stringLengths.last() += length(separator);
+        followsLiteral = true;
+    };
+    partitionDurationFormatPattern(globalObject, this, WTF::move(duration), appendElement, appendLiteral);
     RETURN_IF_EXCEPTION(scope, { });
 
-    Vector<String, 4> stringList;
-    for (unsigned index = 0; index < elements.size(); ++index) {
-        StringBuilder builder;
-        builder.append(elements[index].m_string);
-        do {
-            unsigned nextIndex = index + 1;
-            if (!(nextIndex < elements.size()))
-                break;
-            if (elements[nextIndex].m_type != ElementType::Literal)
-                break;
-            builder.append(elements[nextIndex].m_string);
-            ++index;
-            ++nextIndex;
-            if (!(nextIndex < elements.size()))
-                break;
-            if (elements[nextIndex].m_type != ElementType::Element)
-                break;
-            builder.append(elements[nextIndex].m_string);
-            ++index;
-        } while (true);
+    if (stringLengths.size() <= 1)
+        return jsString(vm, StringImpl::create8BitIfPossible(buffer.span()));
 
-        stringList.append(builder.toString());
+    Vector<std::span<const char16_t>, numberOfTemporalUnits> strings;
+    size_t offset = 0;
+    for (int32_t stringLength : stringLengths) {
+        strings.append(buffer.subspan(offset, stringLength));
+        offset += stringLength;
     }
 
-    ListFormatInput input(WTF::move(stringList));
-
-    Vector<char16_t, 32> result;
-    auto status = callBufferProducingFunction(ulistfmt_format, m_listFormat.get(), input.stringPointers(), input.stringLengths(), input.size(), result);
-    if (U_FAILURE(status))
+    auto result = m_listFormat.format(strings.span());
+    if (!result)
         return throwTypeError(globalObject, scope, "failed to format list of strings"_s);
 
-    return jsString(vm, String(WTF::move(result)));
+    return jsString(vm, String { WTF::move(*result) }.releaseImpl());
 }
 
 // https://tc39.es/proposal-intl-duration-format/#sec-Intl.DurationFormat.prototype.formatToParts
@@ -736,77 +701,53 @@ JSValue IntlDurationFormat::formatToParts(JSGlobalObject* globalObject, ISO8601:
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto elements = collectElements(globalObject, this, WTF::move(duration));
+    Vector<Vector<Element, 1>, 4> groupedElements;
+    bool followsLiteral = false;
+    auto appendElement = [&](bool valueSignBit, TemporalUnit unit, StringView string, UFormattedNumber* formattedNumber) {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+
+        UErrorCode status = U_ZERO_ERROR;
+        auto fieldIterator = std::unique_ptr<UFieldPositionIterator, UFieldPositionIteratorDeleter>(ufieldpositer_open(&status));
+        if (U_FAILURE(status)) {
+            throwTypeError(globalObject, scope, "failed to open field position iterator"_s);
+            return;
+        }
+        unumf_resultGetAllFieldPositions(formattedNumber, fieldIterator.get(), &status);
+        if (U_FAILURE(status)) {
+            throwTypeError(globalObject, scope, "Failed to format a number."_s);
+            return;
+        }
+        if (!followsLiteral)
+            groupedElements.constructAndAppend();
+        groupedElements.last().append({ ElementType::Element, valueSignBit, unit, string.toString().releaseImpl(), WTF::move(fieldIterator) });
+        followsLiteral = false;
+    };
+    auto appendLiteral = [&](bool valueSignBit, TemporalUnit unit, StringImpl* separator) {
+        groupedElements.last().append({ ElementType::Literal, valueSignBit, unit, separator, nullptr });
+        followsLiteral = true;
+    };
+    partitionDurationFormatPattern(globalObject, this, WTF::move(duration), appendElement, appendLiteral);
     RETURN_IF_EXCEPTION(scope, { });
 
-    Vector<String, 4> stringList;
-    Vector<Vector<Element, 1>, 4> groupedElements;
-    for (unsigned index = 0; index < elements.size(); ++index) {
-        Vector<Element, 1> group;
-        group.append(WTF::move(elements[index]));
-        do {
-            unsigned nextIndex = index + 1;
-            if (!(nextIndex < elements.size()))
-                break;
-            if (elements[nextIndex].m_type != ElementType::Literal)
-                break;
-            group.append(WTF::move(elements[nextIndex]));
-            ++index;
-            ++nextIndex;
-            if (!(nextIndex < elements.size()))
-                break;
-            if (elements[nextIndex].m_type != ElementType::Element)
-                break;
-            group.append(WTF::move(elements[nextIndex]));
-            ++index;
-        } while (true);
-
+    const auto stringList = WTF::map<4>(groupedElements, [](const auto& group) -> RefPtr<StringImpl> {
         if (group.size() == 1)
-            stringList.append(group[0].m_string);
-        else {
-            StringBuilder builder;
-            for (auto& element : group)
-                builder.append(element.m_string);
-            stringList.append(builder.toString());
-        }
-        groupedElements.append(WTF::move(group));
-    }
+            return group[0].m_string;
+        StringBuilder builder;
+        for (auto& element : group)
+            builder.append(element.m_string);
+        return builder.releaseStringImpl();
+    });
     ASSERT(stringList.size() == groupedElements.size());
 
-    ListFormatInput input(WTF::move(stringList));
-
-    UErrorCode status = U_ZERO_ERROR;
-
-    auto result = std::unique_ptr<UFormattedList, ICUDeleter<ulistfmt_closeResult>>(ulistfmt_openResult(&status));
-    if (U_FAILURE(status))
-        return throwTypeError(globalObject, scope, "failed to format list of strings"_s);
-
-    ulistfmt_formatStringsToResult(m_listFormat.get(), input.stringPointers(), input.stringLengths(), input.size(), result.get(), &status);
-    if (U_FAILURE(status))
-        return throwTypeError(globalObject, scope, "failed to format list of strings"_s);
-
-    // UFormattedValue is owned by UFormattedList. We do not need to close it.
-    auto formattedValue = ulistfmt_resultAsValue(result.get(), &status);
-    if (U_FAILURE(status))
+    auto formattedList = m_listFormat.formatToParts(stringList.span());
+    if (!formattedList)
         return throwTypeError(globalObject, scope, "failed to format list of strings"_s);
 
     JSArray* parts = JSArray::tryCreate(vm, globalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous), 0);
     if (!parts)
         return throwOutOfMemoryError(globalObject, scope);
 
-    int32_t formattedStringLength = 0;
-    const char16_t* formattedStringPointer = ufmtval_getString(formattedValue, &formattedStringLength, &status);
-    if (U_FAILURE(status))
-        return throwTypeError(globalObject, scope, "failed to format list of strings"_s);
-    StringView resultStringView(std::span(formattedStringPointer, formattedStringLength));
-
-    auto iterator = std::unique_ptr<UConstrainedFieldPosition, ICUDeleter<ucfpos_close>>(ucfpos_open(&status));
-    if (U_FAILURE(status))
-        return throwTypeError(globalObject, scope, "failed to format list of strings"_s);
-
-    ucfpos_constrainField(iterator.get(), UFIELD_CATEGORY_LIST, ULISTFMT_ELEMENT_FIELD, &status);
-    if (U_FAILURE(status))
-        return throwTypeError(globalObject, scope, "failed to format list of strings"_s);
+    StringView resultStringView = formattedList->string.get();
 
     auto literalString = jsNontrivialString(vm, "literal"_s);
 
@@ -821,25 +762,14 @@ JSValue IntlDurationFormat::formatToParts(JSGlobalObject* globalObject, ISO8601:
             for (auto& element : elements) {
                 switch (element.m_type) {
                 case ElementType::Element: {
-                    UErrorCode status = U_ZERO_ERROR;
-                    auto fieldItr = std::unique_ptr<UFieldPositionIterator, UFieldPositionIteratorDeleter>(ufieldpositer_open(&status));
-                    if (U_FAILURE(status)) {
-                        throwTypeError(globalObject, scope, "failed to open field position iterator"_s);
-                        return;
-                    }
-                    unumf_resultGetAllFieldPositions(element.m_formattedNumber.get(), fieldItr.get(), &status);
-                    if (U_FAILURE(status)) {
-                        throwTypeError(globalObject, scope, "Failed to format a number."_s);
-                        return;
-                    }
-                    IntlFieldIterator iterator(*fieldItr.get());
-                    JSString* type = jsString(vm, String(temporalUnitSingularPropertyName(vm, element.m_unit).uid()));
+                    IntlFieldIterator iterator(*element.m_fieldIterator);
+                    JSString* type = jsString(vm, String(temporalUnitSingularPropertyName(element.m_unit).uid()).releaseImpl());
                     IntlNumberFormat::formatToPartsInternal(globalObject, IntlNumberFormat::Style::Unit, element.m_valueSignBit, IntlMathematicalValue::NumberType::Integer, element.m_string, iterator, parts, nullptr, type);
                     RETURN_IF_EXCEPTION(scope, void());
                     break;
                 }
                 case ElementType::Literal: {
-                    JSString* value = jsString(vm, element.m_string);
+                    JSString* value = jsString(vm, element.m_string.get());
                     JSObject* part = createPart(literalString, value);
                     parts->putDirectIndex(globalObject, parts->length(), part);
                     RETURN_IF_EXCEPTION(scope, void());
@@ -850,22 +780,12 @@ JSValue IntlDurationFormat::formatToParts(JSGlobalObject* globalObject, ISO8601:
         }
     };
 
-    int32_t resultLength = resultStringView.length();
-    int32_t previousEndIndex = 0;
+    unsigned resultLength = resultStringView.length();
+    unsigned previousEndIndex = 0;
     unsigned elementIndex = 0;
-    while (true) {
-        bool next = ufmtval_nextPosition(formattedValue, iterator.get(), &status);
-        if (U_FAILURE(status))
-            return throwTypeError(globalObject, scope, "failed to format list of strings"_s);
-        if (!next)
-            break;
-
-        int32_t beginIndex = 0;
-        int32_t endIndex = 0;
-        ucfpos_getIndexes(iterator.get(), &beginIndex, &endIndex, &status);
-        if (U_FAILURE(status))
-            return throwTypeError(globalObject, scope, "failed to format list of strings"_s);
-
+    for (auto range : formattedList->elementRanges) {
+        auto beginIndex = range.begin();
+        auto endIndex = range.end();
         if (previousEndIndex < beginIndex) {
             auto value = jsString(vm, resultStringView.substring(previousEndIndex, beginIndex - previousEndIndex));
             JSObject* part = createPart(literalString, value);
@@ -893,19 +813,19 @@ JSObject* IntlDurationFormat::resolvedOptions(JSGlobalObject* globalObject) cons
 {
     VM& vm = globalObject->vm();
     JSObject* options = constructEmptyObject(globalObject);
-    options->putDirect(vm, vm.propertyNames->locale, jsString(vm, m_locale));
-    options->putDirect(vm, vm.propertyNames->numberingSystem, jsString(vm, numberingSystem()));
-    options->putDirect(vm, vm.propertyNames->style, jsNontrivialString(vm, styleString(m_style)));
+    options->putDirect(vm, Identifiers::localeAtom(), jsString(vm, protect(m_locale)));
+    options->putDirect(vm, Identifiers::numberingSystemAtom(), jsString(vm, protect(numberingSystem())));
+    options->putDirect(vm, Identifiers::styleAtom(), jsNontrivialString(vm, styleString(m_style)));
 
     for (unsigned index = 0; index < numberOfTemporalUnits; ++index) {
         TemporalUnit unit = static_cast<TemporalUnit>(index);
         UnitData unitData = m_units[index];
-        options->putDirect(vm, temporalUnitPluralPropertyName(vm, unit), jsNontrivialString(vm, unitStyleString(unitData.style())));
-        options->putDirect(vm, displayName(vm, unit), jsNontrivialString(vm, displayString(unitData.display())));
+        options->putDirect(vm, temporalUnitPluralPropertyName(unit), jsNontrivialString(vm, unitStyleString(unitData.style())));
+        options->putDirect(vm, displayName(unit), jsNontrivialString(vm, displayString(unitData.display())));
     }
 
     if (m_fractionalDigits != fractionalDigitsUndefinedValue)
-        options->putDirect(vm, vm.propertyNames->fractionalDigits, jsNumber(m_fractionalDigits));
+        options->putDirect(vm, Identifiers::fractionalDigitsAtom(), jsNumber(m_fractionalDigits));
     return options;
 }
 

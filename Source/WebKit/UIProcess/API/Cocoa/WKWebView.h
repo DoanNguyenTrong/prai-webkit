@@ -49,6 +49,7 @@ NS_ASSUME_NONNULL_BEGIN
 @class WKFindConfiguration;
 @class WKFindResult;
 @class WKFrameInfo;
+@class WKHitTestResult;
 @class WKImmersiveEnvironment;
 @class WKNavigation;
 @class WKPDFConfiguration;
@@ -89,6 +90,20 @@ typedef NS_ENUM(NSInteger, WKMediaCaptureState) {
     WKMediaCaptureStateActive,
     WKMediaCaptureStateMuted,
 } WK_API_AVAILABLE(macos(12.0), ios(15.0));
+
+/*! @enum WKGeolocationUsageState
+ @abstract Describes how a web page is using geolocation.
+ @constant WKGeolocationUsageStateNone The web page either doesn't have permission to use geolocation, or
+ it has permission but hasn't used it recently.
+ @constant WKGeolocationUsageStateActive The web page has permission to use geolocation, and either has a
+ <code>watchPosition()</code> watch or a pending <code>getCurrentPosition()</code> request.
+ @constant WKGeolocationUsageStateRecent The web page is no longer actively using geolocation but did recently.
+ */
+typedef NS_ENUM(NSInteger, WKGeolocationUsageState) {
+    WKGeolocationUsageStateNone,
+    WKGeolocationUsageStateActive,
+    WKGeolocationUsageStateRecent,
+} WK_API_AVAILABLE(macos(WK_MAC_TBA), ios(WK_IOS_TBA), visionos(WK_XROS_TBA));
 
 typedef NS_ENUM(NSInteger, WKFullscreenState) {
     WKFullscreenStateNotInFullscreen,
@@ -216,6 +231,13 @@ typedef NS_ENUM(NSInteger, WKFullscreenState) {
  for this property.
  */
 @property (nonatomic, readonly, nullable) SecTrustRef serverTrust WK_API_AVAILABLE(macos(10.12), ios(10.0));
+
+/*! @abstract A SecTrustRef with a 2-QWAC for the currently committed navigation.
+ @discussion Since a separate fetch is needed to get the 2-QWAC data, this becomes available
+ after the serverTrust.  It will only become available if the server has a valid 2-QWAC.
+ This property is key-value observing (KVO) compliant.
+ */
+@property (nonatomic, readonly, nullable) SecTrustRef qualifiedServerTrust WK_API_AVAILABLE(macos(27.3), ios(27.3), visionos(27.3));
 
 /*! @abstract A Boolean value indicating whether there is a back item in
  the back-forward list that can be navigated to.
@@ -364,6 +386,26 @@ typedef NS_ENUM(NSInteger, WKFullscreenState) {
 */
 - (void)callAsyncJavaScript:(NSString *)functionBody arguments:(nullable NSDictionary<NSString *, id> *)arguments inFrame:(nullable WKFrameInfo *)frame inContentWorld:(WKContentWorld *)contentWorld completionHandler:(WK_SWIFT_UI_ACTOR void (^ _Nullable)(id WK_NULLABLE_RESULT result, NSError * _Nullable error))completionHandler NS_REFINED_FOR_SWIFT WK_API_AVAILABLE(macos(11.0), ios(14.0));
 
+/*! @abstract Finds the content at the given point in the webpage.
+ @param point The point to hit test, in the coordinate space of the given frame.
+ @param frame A WKFrameInfo identifying the frame whose coordinate space the point is in.
+ @param contentWorld The WKContentWorld in which the resulting WKHitTestResult's domNodeHandle can be used.
+ @param completionHandler A block to invoke when the hit test completes or fails.
+ @discussion Passing nil for the frame is equivalent to targeting the main frame.
+ Passing nil for the content world is equivalent to using the page's content world.
+ If the point is over a child frame, including a child frame from a different origin, the hit test continues into that child frame.
+
+ The completionHandler is passed a WKHitTestResult describing the content at the point, or an error if the hit test could not be performed.
+ The result's domNodeHandle refers to the DOM node that was hit and can be used as an argument to JavaScript run via
+ `callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:` in the handle's sourceFrame and the given contentWorld.
+ If no DOM node is at the point, the completionHandler is passed neither a result nor an error.
+
+ If the frame argument does not represent a valid frame in this web view, the completionHandler is passed a WKErrorJavaScriptInvalidFrameTarget error.
+ If the web view is closed or its web content process terminates before the hit test completes, the completionHandler is passed a
+ WKErrorWebViewInvalidated or WKErrorWebContentProcessTerminated error.
+*/
+- (void)hitTestAtPoint:(CGPoint)point inCoordinateSpaceOfFrame:(nullable WKFrameInfo *)frame inContentWorld:(nullable WKContentWorld *)contentWorld completionHandler:(NS_SWIFT_UI_ACTOR void (^)(WKHitTestResult * _Nullable_result result, NSError * _Nullable error))completionHandler NS_SWIFT_NAME(hitTest(at:inCoordinateSpaceOf:contentWorld:completionHandler:)) WK_API_AVAILABLE(macos(WK_MAC_TBA), ios(WK_IOS_TBA), visionos(WK_XROS_TBA));
+
 /*! @abstract Closes all out-of-window media presentations in a WKWebView.
  @discussion Includes picture-in-picture and fullscreen.
  */
@@ -411,6 +453,20 @@ typedef NS_ENUM(NSInteger, WKFullscreenState) {
  for this property.
  */
 @property (nonatomic, readonly) WKMediaCaptureState microphoneCaptureState WK_API_AVAILABLE(macos(12.0), ios(15.0));
+
+/*! @abstract The state of geolocation usage on a web page.
+ @discussion The value is @link WKGeolocationUsageStateActive @/link while any frame in the web view
+ has a <code>watchPosition()</code> watch, or a pending <code>getCurrentPosition()</code> request.
+ Solely being granted permission to use geolocation doesn't make the web page active.
+ A <code>getCurrentPosition()</code> request answered with a cached position makes it briefly active.
+ When the last watch is cleared and the last request is answered, the value becomes
+ @link WKGeolocationUsageStateRecent @/link, then @link WKGeolocationUsageStateNone @/link after a
+ further brief delay unless the web page uses geolocation again first. A navigation that replaces the main
+ frame's document makes the value @link WKGeolocationUsageStateNone @/link right away.
+
+ @link WKWebView @/link is key-value observing (KVO) compliant for this property.
+ */
+@property (nonatomic, readonly) WKGeolocationUsageState geolocationUsageState WK_API_AVAILABLE(macos(WK_MAC_TBA), ios(WK_IOS_TBA), visionos(WK_XROS_TBA));
 
 /*! @abstract Set camera capture state of a WKWebView.
  @param state State to apply for capture.
@@ -748,6 +804,10 @@ typedef NS_OPTIONS(NSUInteger, WKWebViewDataType) {
  content when scrolling past the top of the page.
  */
 @property (strong, nullable) NSRefreshController *refreshController WK_API_AVAILABLE(macos(27.0));
+#endif
+
+#if 0 // API_WEBKIT_ADDITIONS_REPLACEMENT
+#import <WebKitAdditions/WKWebViewAdditions.h>
 #endif
 
 @end

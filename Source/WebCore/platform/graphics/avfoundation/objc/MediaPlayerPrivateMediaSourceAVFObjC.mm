@@ -35,10 +35,10 @@
 #import "AudioVideoRendererAVFObjC.h"
 #import "CDMInstance.h"
 #import "CDMSessionAVContentKeySession.h"
-#import "ContentTypeUtilities.h"
 #import "GraphicsContext.h"
 #import "IOSurface.h"
 #import "Logging.h"
+#import "MIMETypeUtilities.h"
 #import "MediaPlayerIdentifier.h"
 #import "MediaSessionManagerCocoa.h"
 #import "MediaSourcePrivate.h"
@@ -143,7 +143,7 @@ MediaPlayerPrivateMediaSourceAVFObjC::~MediaPlayerPrivateMediaSourceAVFObjC()
     cancelPendingSeek();
     m_seekTimer.stop();
     dispatchToRendererQueue([](auto& renderer) {
-        renderer.pause();
+        renderer.shutdown();
     });
 }
 
@@ -216,15 +216,18 @@ MediaPlayer::SupportsType MediaPlayerPrivateMediaSourceAVFObjC::supportsTypeAndC
         return MediaPlayer::SupportsType::IsNotSupported;
 #endif
 
-    if (!contentTypeMeetsContainerAndCodecTypeRequirements(parameters.type, parameters.allowedMediaContainerTypes, parameters.allowedMediaCodecTypes))
+    if (!parameters.type)
         return MediaPlayer::SupportsType::IsNotSupported;
 
-    auto supported = SourceBufferParser::isContentTypeSupported(parameters.type);
+    if (!mimeTypeMeetsContainerAndCodecTypeRequirements(*parameters.type, parameters.allowedMediaContainerTypes, parameters.allowedMediaCodecTypes))
+        return MediaPlayer::SupportsType::IsNotSupported;
+
+    auto supported = SourceBufferParser::isMIMETypeSupported(*parameters.type);
 
     if (supported != MediaPlayer::SupportsType::IsSupported)
         return supported;
 
-    if (!contentTypeMeetsHardwareDecodeRequirements(parameters.type, parameters.contentTypesRequiringHardwareSupport))
+    if (!mimeTypeMeetsHardwareDecodeRequirements(*parameters.type, parameters.contentTypesRequiringHardwareSupport))
         return MediaPlayer::SupportsType::IsNotSupported;
 
     return MediaPlayer::SupportsType::IsSupported;
@@ -314,9 +317,9 @@ void MediaPlayerPrivateMediaSourceAVFObjC::load(const URL&, const LoadOptions& o
 #if HAVE(AUDIO_OUTPUT_DEVICE_UNIQUE_ID)
         m_renderer->setOutputDeviceId(player->audioOutputDeviceIdOverride());
 #endif
-#if ENABLE(LINEAR_MEDIA_PLAYER)
-        if (RetainPtr videoTarget = player->videoTarget())
-            m_renderer->setVideoTarget(videoTarget.get());
+#if ENABLE(VIDEO_TARGET)
+        if (RefPtr videoTarget = player->videoTarget())
+            m_renderer->setVideoTarget(videoTarget);
 #endif
     }
 
@@ -348,7 +351,7 @@ void MediaPlayerPrivateMediaSourceAVFObjC::prepareToPlay()
 {
 }
 
-PlatformLayer* MediaPlayerPrivateMediaSourceAVFObjC::platformLayer() const
+PlatformLayer* MediaPlayerPrivateMediaSourceAVFObjC::platformLayer()
 {
     return m_renderer->platformVideoLayer();
 }
@@ -374,6 +377,7 @@ void MediaPlayerPrivateMediaSourceAVFObjC::playInternal(std::optional<MonotonicT
     ALWAYS_LOG(LOGIDENTIFIER);
     flushVideoIfNeeded();
 
+    m_isPlaying = true;
     dispatchToRendererQueue([hostTime](auto& renderer) {
         renderer.play(hostTime);
     });
@@ -387,7 +391,9 @@ void MediaPlayerPrivateMediaSourceAVFObjC::pause()
 
 void MediaPlayerPrivateMediaSourceAVFObjC::pauseInternal(std::optional<MonotonicTime>&& hostTime)
 {
+    assertIsMainThread();
     ALWAYS_LOG(LOGIDENTIFIER);
+    m_isPlaying = false;
     dispatchToRendererQueue([hostTime](auto& renderer) {
         renderer.pause(hostTime);
     });
@@ -395,7 +401,8 @@ void MediaPlayerPrivateMediaSourceAVFObjC::pauseInternal(std::optional<Monotonic
 
 bool MediaPlayerPrivateMediaSourceAVFObjC::paused() const
 {
-    return m_renderer->paused();
+    assertIsMainThread();
+    return !m_isPlaying;
 }
 
 void MediaPlayerPrivateMediaSourceAVFObjC::setVolume(float volume)
@@ -432,6 +439,16 @@ bool MediaPlayerPrivateMediaSourceAVFObjC::hasAudio() const
     return mediaSourcePrivate && mediaSourcePrivate->hasAudio();
 }
 
+bool MediaPlayerPrivateMediaSourceAVFObjC::shouldTeardownOnVisibilityChange() const
+{
+    assertIsMainThread();
+    // Some clients continue to display the video layer they host after hiding their web view.
+    // For those, neither the page's visibility nor the element's position in the viewport
+    // indicate whether the video is on screen, and tearing the layer down would leave the
+    // client displaying a black frame.
+    return !m_loadOptions.disableTeardownOnVisibilityChange;
+}
+
 void MediaPlayerPrivateMediaSourceAVFObjC::setPageIsVisible(bool visible)
 {
     assertIsMainThread();
@@ -459,7 +476,11 @@ void MediaPlayerPrivateMediaSourceAVFObjC::updateRendererVisibility()
     assertIsMainThread();
     bool visible = m_pageIsVisible && m_viewportVisibility != ViewportVisibility::NotVisible;
     m_renderer->setIsVisible(visible);
-    acceleratedRenderingStateChanged();
+    // 311380@main started letting the page's and the element's visibility release the video
+    // renderer. Some clients keep displaying the video layer they host after hiding their web
+    // view, so for those restore the previous behaviour where visibility had no such effect.
+    if (shouldTeardownOnVisibilityChange())
+        acceleratedRenderingStateChanged();
 }
 
 MediaTime MediaPlayerPrivateMediaSourceAVFObjC::duration() const
@@ -679,9 +700,12 @@ void MediaPlayerPrivateMediaSourceAVFObjC::completeSeek(const MediaTime& seekedT
         setHasAvailableVideoFrame(true);
     m_seeking = false;
 
-    // Propagate readyState/playback; this also resolves the seek promise (the target position is
-    // buffered and, for video, its frame is available by this point).
+    // Apply the playback state and deliver any pending readyState change before resolving the seek,
+    // so that 'seeked' follows the resulting readyState events.
     updateStateFromReadyState();
+
+    if (auto promise = std::exchange(m_seekPromise, std::nullopt))
+        promise->resolve(m_lastSeekTime);
 }
 
 bool MediaPlayerPrivateMediaSourceAVFObjC::seeking() const
@@ -816,7 +840,7 @@ void MediaPlayerPrivateMediaSourceAVFObjC::resetStallForTime(const MediaTime& ti
 
     auto stallAtTime = protect(m_mediaSourcePrivate)->nextStallTime(time);
     ALWAYS_LOG(LOGIDENTIFIER, "will stall playback at time: ", stallAtTime);
-    m_renderer->notifyTimeReachedAndStall(stallAtTime)->whenSettled(RunLoop::mainSingleton(), WTF::move(onStallReached))->track(m_stallRequest);
+    m_renderer->notifyTimeReachedAndStall(stallAtTime)->whenSettled(RunLoop::mainSingleton(), WTF::move(onStallReached))->track(protect(m_stallRequest));
 }
 
 void MediaPlayerPrivateMediaSourceAVFObjC::setLayerRequiresFlush()
@@ -925,12 +949,12 @@ RefPtr<VideoFrame> MediaPlayerPrivateMediaSourceAVFObjC::videoFrameForCurrentTim
     return m_lastVideoFrame;
 }
 
-DestinationColorSpace MediaPlayerPrivateMediaSourceAVFObjC::colorSpace()
+ColorSpace MediaPlayerPrivateMediaSourceAVFObjC::colorSpace()
 {
     assertIsMainThread();
     updateLastImage();
     RefPtr lastImage = m_lastImage;
-    return lastImage ? lastImage->colorSpace() : DestinationColorSpace::SRGB();
+    return lastImage ? lastImage->colorSpace() : ColorSpace::SRGB();
 }
 
 bool MediaPlayerPrivateMediaSourceAVFObjC::hasAvailableVideoFrame() const
@@ -972,11 +996,11 @@ void MediaPlayerPrivateMediaSourceAVFObjC::acceleratedRenderingStateChanged()
 
     RefPtr player = m_player.get();
 
+    bool canBeAccelerated = player && player->renderingCanBeAccelerated();
+
     // Don't create a layer if the player is not visible:
-    bool canBeAccelerated = m_pageIsVisible
-        && m_viewportVisibility != ViewportVisibility::NotVisible
-        && player
-        && player->renderingCanBeAccelerated();
+    if (shouldTeardownOnVisibilityChange() && !m_isInFullscreenOrPictureInPicture)
+        canBeAccelerated = canBeAccelerated && m_pageIsVisible && m_viewportVisibility != ViewportVisibility::NotVisible;
     m_renderer->renderingCanBeAcceleratedChanged(canBeAccelerated);
 }
 
@@ -1020,7 +1044,7 @@ std::optional<VideoPlaybackQualityMetrics> MediaPlayerPrivateMediaSourceAVFObjC:
 bool MediaPlayerPrivateMediaSourceAVFObjC::shouldBePlaying() const
 {
     assertIsMainThread();
-    return !m_renderer->paused() && !seeking() && readyState() >= MediaPlayer::ReadyState::HaveFutureData;
+    return !paused() && !seeking() && readyState() >= MediaPlayer::ReadyState::HaveFutureData;
 }
 
 void MediaPlayerPrivateMediaSourceAVFObjC::setHasAvailableVideoFrame(bool flag)
@@ -1175,7 +1199,7 @@ void MediaPlayerPrivateMediaSourceAVFObjC::initializationDataEncountered(const S
 }
 #endif
 
-const Vector<ContentType>& MediaPlayerPrivateMediaSourceAVFObjC::mediaContentTypesRequiringHardwareSupport() const
+const Vector<MIMEType>& MediaPlayerPrivateMediaSourceAVFObjC::mediaContentTypesRequiringHardwareSupport() const
 {
     return m_player.get()->mediaContentTypesRequiringHardwareSupport();
 }
@@ -1202,16 +1226,15 @@ void MediaPlayerPrivateMediaSourceAVFObjC::setReadyState(MediaPlayer::ReadyState
 void MediaPlayerPrivateMediaSourceAVFObjC::updateStateFromReadyState()
 {
     assertIsMainThread();
-    // Seek owns renderer rate and event sequencing from prepareToSeek through completeSeek.
-    if (seeking())
-        return;
-
-    if (shouldBePlaying()) {
-        dispatchToRendererQueue([](auto& renderer) {
-            renderer.play();
-        });
-    } else
-        stall();
+    // Seek owns the renderer rate from prepareToSeek through completeSeek.
+    if (!seeking()) {
+        if (shouldBePlaying()) {
+            dispatchToRendererQueue([](auto& renderer) {
+                renderer.play();
+            });
+        } else
+            stall();
+    }
 
     if (readyState() >= MediaPlayer::ReadyState::HaveCurrentData && hasVideo() && !m_hasAvailableVideoFrame) {
         m_readyStateIsWaitingForAvailableFrame = true;
@@ -1220,13 +1243,6 @@ void MediaPlayerPrivateMediaSourceAVFObjC::updateStateFromReadyState()
 
     if (RefPtr player = m_player.get())
         player->readyStateChanged();
-
-    // Complete any pending seek now that readyState has been propagated, so
-    // loadeddata/canplay/canplaythrough are queued before the 'seeked' event. Reaching here means
-    // the renderer seek finished (!m_seeking) with the target data buffered and, for video, a
-    // frame available.
-    if (auto promise = std::exchange(m_seekPromise, std::nullopt))
-        promise->resolve(m_lastSeekTime);
 }
 
 void MediaPlayerPrivateMediaSourceAVFObjC::setNetworkState(MediaPlayer::NetworkState networkState)
@@ -1265,8 +1281,7 @@ void MediaPlayerPrivateMediaSourceAVFObjC::removeAudioTrack(TrackIdentifier audi
 ALLOW_NEW_API_WITHOUT_GUARDS_END
 {
     assertIsMainThread();
-    if (auto iter = m_audioTracksMap.find(audioTrack); iter != m_audioTracksMap.end())
-        m_audioTracksMap.remove(iter);
+    m_audioTracksMap.remove(audioTrack);
 }
 
 void MediaPlayerPrivateMediaSourceAVFObjC::removeAudioTrack(AudioTrackPrivate& track)
@@ -1295,6 +1310,13 @@ void MediaPlayerPrivateMediaSourceAVFObjC::characteristicsFromMediaSourceChanged
     assertIsMainThread();
     if (RefPtr player = m_player.get())
         player->characteristicChanged();
+}
+
+void MediaPlayerPrivateMediaSourceAVFObjC::seekableRangesFromMediaSourceChanged()
+{
+    assertIsMainThread();
+    if (RefPtr player = m_player.get())
+        player->seekableTimeRangesChanged();
 }
 
 RetainPtr<PlatformLayer> MediaPlayerPrivateMediaSourceAVFObjC::createVideoFullscreenLayer()
@@ -1505,7 +1527,7 @@ void MediaPlayerPrivateMediaSourceAVFObjC::updateSpatialTrackingLabel()
 }
 #endif
 
-#if ENABLE(LINEAR_MEDIA_PLAYER)
+#if ENABLE(VIDEO_TARGET)
 void MediaPlayerPrivateMediaSourceAVFObjC::setVideoTarget(const PlatformVideoTarget& videoTarget)
 {
     ALWAYS_LOG(LOGIDENTIFIER, !!videoTarget);
@@ -1547,8 +1569,12 @@ bool MediaPlayerPrivateMediaSourceAVFObjC::supportsLimitedMatroska() const
 void MediaPlayerPrivateMediaSourceAVFObjC::isInFullscreenOrPictureInPictureChanged(bool isInFullscreenOrPictureInPicture)
 {
     assertIsMainThread();
+    if (m_isInFullscreenOrPictureInPicture == isInFullscreenOrPictureInPicture)
+        return;
+
     m_isInFullscreenOrPictureInPicture = isInFullscreenOrPictureInPicture;
     m_renderer->isInFullscreenOrPictureInPictureChanged(isInFullscreenOrPictureInPicture);
+    acceleratedRenderingStateChanged();
 }
 
 WebCore::HostingContext MediaPlayerPrivateMediaSourceAVFObjC::hostingContext() const

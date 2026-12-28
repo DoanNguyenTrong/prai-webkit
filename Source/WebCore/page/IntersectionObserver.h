@@ -74,10 +74,10 @@ class IntersectionObserver : public RefCountedAndCanMakeWeakPtr<IntersectionObse
     WTF_MAKE_TZONE_ALLOCATED(IntersectionObserver);
 public:
     struct Init {
-        std::optional<Variant<Ref<Element>, Ref<Document>>> root;
-        String rootMargin;
+        std::optional<Variant<Ref<Element>, Ref<Document>>> root { };
+        String rootMargin { };
         String scrollMargin;
-        Variant<double, Vector<double>> threshold;
+        Variant<double, Vector<double>> threshold { };
     };
 
     static ExceptionOr<Ref<IntersectionObserver>> create(Document&, Ref<IntersectionObserverCallback>&&, Init&&, IncludeObscuredInsets = IncludeObscuredInsets::No);
@@ -91,7 +91,7 @@ public:
     enum class Type : bool { Local, Remote };
     Type type() const { return m_type; }
 
-    Document* NODELETE trackingDocument() const;
+    NODELETE Document* trackingDocument() const;
 
     ContainerNode* root() const { return m_root.get(); }
     String rootMargin() const;
@@ -103,9 +103,11 @@ public:
     bool hasObservationTargets() const
     {
         Locker locker { m_observationTargetsLock };
-        return !m_observationTargets.isEmptyIgnoringNullReferences();
+        return !m_observationTargets.computeIsEmpty();
     }
-    bool NODELETE isObserving(const Element&) const;
+    NODELETE bool isObserving(const Element&) const;
+
+    NODELETE void resetPreviousThresholdIndexForTarget(const Element&);
 
     void observe(Element&);
     void unobserve(Element&);
@@ -128,7 +130,7 @@ public:
     void appendQueuedEntry(Ref<IntersectionObserverEntry>&&);
     void notify();
 
-    IntersectionObserverCallback& callbackConcurrently() { return m_callback; }
+    IntersectionObserverCallback& callbackConcurrently() LIFETIME_BOUND { return m_callback; }
     bool isReachableFromOpaqueRoots(JSC::AbstractSlotVisitor&) const;
 
 private:

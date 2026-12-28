@@ -38,6 +38,7 @@
 #include "StreamPipeOptions.h"
 #include "StreamPipeToUtilities.h"
 #include "StreamTransferUtilities.h"
+#include "WritableStreamDefaultWriter.h"
 #include <JavaScriptCore/CallFrameInlines.h>
 
 namespace WebCore {
@@ -164,7 +165,7 @@ ExceptionOr<DetachedWritableStream> WritableStream::runTransferSteps(JSDOMGlobal
 
 ExceptionOr<Ref<WritableStream>> WritableStream::runTransferReceivingSteps(JSDOMGlobalObject& globalObject, DetachedWritableStream&& detachedWritableStream)
 {
-    return setupCrossRealmTransformWritable(globalObject, detachedWritableStream.writableStreamPort.get());
+    return setupCrossRealmTransformWritable(globalObject, protect(detachedWritableStream.writableStreamPort).get());
 }
 
 JSC::JSValue JSWritableStream::abort(JSC::JSGlobalObject& globalObject, JSC::CallFrame& callFrame)
@@ -177,9 +178,9 @@ JSC::JSValue JSWritableStream::close(JSC::JSGlobalObject& globalObject, JSC::Cal
     return wrapped().internalWritableStream().closeForBindings(globalObject);
 }
 
-JSC::JSValue JSWritableStream::getWriter(JSC::JSGlobalObject& globalObject, JSC::CallFrame&)
+ExceptionOr<Ref<WritableStreamDefaultWriter>> WritableStream::getWriter(JSDOMGlobalObject& globalObject)
 {
-    return wrapped().internalWritableStream().getWriter(globalObject);
+    return WritableStreamDefaultWriter::create(globalObject, *this);
 }
 
 } // namespace WebCore

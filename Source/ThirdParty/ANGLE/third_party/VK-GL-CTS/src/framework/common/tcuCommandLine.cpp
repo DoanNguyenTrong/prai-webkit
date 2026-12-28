@@ -274,7 +274,9 @@ void registerOptions(de::cmdline::Parser &parser)
         << Option<EGLWindowType>(nullptr, "deqp-egl-window-type", "EGL native window type")
         << Option<EGLPixmapType>(nullptr, "deqp-egl-pixmap-type", "EGL native pixmap type")
         << Option<VKDeviceID>(nullptr, "deqp-vk-device-id", "Vulkan device ID (IDs start from 1)", "1")
-        << Option<MaxCustomDevices>(nullptr, "deqp-max-custom-vk-devices", "Maximum number of custom devices", "5")
+        << Option<MaxCustomDevices>(
+               nullptr, "deqp-max-custom-vk-devices",
+               "Maximum number of custom devices (ignored on Vulkan SC where this is always forced to 1)", "5")
         << Option<VKDeviceGroupID>(nullptr, "deqp-vk-device-group-id", "Vulkan device Group ID (IDs start from 1)", "1")
         << Option<LogImages>(nullptr, "deqp-log-images",
                              "When disabled, prevent any image from being logged into the test results file",
@@ -309,8 +311,10 @@ void registerOptions(de::cmdline::Parser &parser)
         << Option<OptimizeSpirv>(nullptr, "deqp-optimize-spirv", "Apply optimization to spir-v shaders as well",
                                  s_enableNames, "disable")
         << Option<ShaderCache>(nullptr, "deqp-shadercache", "Enable or disable shader cache", s_enableNames, "enable")
-        << Option<ShaderCacheFilename>(nullptr, "deqp-shadercache-filename", "Write shader cache to given file",
-                                       "shadercache.bin")
+        << Option<ShaderCacheFilename>(nullptr, "deqp-shadercache-filename",
+                                       "Write shader cache to given file (if not given: shadercache.bin, or "
+                                       "shadercache-<I>.bin with --deqp-fraction=I,N)",
+                                       "")
         << Option<ShaderCacheTruncate>(nullptr, "deqp-shadercache-truncate",
                                        "Truncate shader cache before running tests", s_enableNames, "enable")
         << Option<ShaderCacheIPC>(nullptr, "deqp-shadercache-ipc", "Should shader cache use inter process comms",
@@ -1122,6 +1126,7 @@ void CommandLine::clear(void)
 {
     m_cmdLine.clear();
     m_logFlags = 0;
+    m_shaderCacheFilename.clear();
 }
 
 const de::cmdline::CommandLine &CommandLine::getCommandLine(void) const
@@ -1194,6 +1199,15 @@ bool CommandLine::parse(int argc, const char *const *argv)
 
     if (m_cmdLine.getOption<opt::SubProcess>())
         m_logFlags |= QP_TEST_LOG_NO_INITIAL_OUTPUT;
+
+    // Fractions are often run in parallel from one directory, and must not share a shader cache file.
+    m_shaderCacheFilename = m_cmdLine.getOption<opt::ShaderCacheFilename>();
+    if (m_shaderCacheFilename.empty())
+    {
+        const std::vector<int> &fraction = m_cmdLine.getOption<opt::CaseFraction>();
+        m_shaderCacheFilename =
+            fraction.empty() ? "shadercache.bin" : "shadercache-" + std::to_string(fraction[0]) + ".bin";
+    }
 
     if ((m_cmdLine.hasOption<opt::CasePath>() ? 1 : 0) + (m_cmdLine.hasOption<opt::CaseList>() ? 1 : 0) +
             (m_cmdLine.hasOption<opt::CaseListFile>() ? 1 : 0) +
@@ -1331,6 +1345,14 @@ int CommandLine::getVKDeviceId(void) const
 {
     return m_cmdLine.getOption<opt::VKDeviceID>();
 }
+uint32_t CommandLine::getVKDeviceIndex(void) const
+{
+    const int deviceId = getVKDeviceId();
+    if (deviceId <= 0)
+        throw Exception("--deqp-vk-device-id must be a positive, explicit device id (1-based) here; "
+                        "0 (auto-select) is not supported by this code path");
+    return static_cast<uint32_t>(deviceId) - 1u;
+}
 int CommandLine::getMaxCustomDevices(void) const
 {
     return m_cmdLine.getOption<opt::MaxCustomDevices>();
@@ -1369,7 +1391,7 @@ bool CommandLine::isShadercacheEnabled(void) const
 }
 const char *CommandLine::getShaderCacheFilename(void) const
 {
-    return m_cmdLine.getOption<opt::ShaderCacheFilename>().c_str();
+    return m_shaderCacheFilename.c_str();
 }
 bool CommandLine::isShaderCacheTruncateEnabled(void) const
 {
@@ -1702,6 +1724,12 @@ CaseListFilter::CaseListFilter(void) : m_caseTree(nullptr), m_runnerType(tcu::RU
 {
 }
 
+bool isDeviceFaultSubprocessMarker(const std::string &deviceFaultSubprocessCount)
+{
+    // The marker is "@<stamp>@<cases>@<count>@", see SubprocessTestExecutor; user values start with a digit.
+    return de::beginsWith(deviceFaultSubprocessCount, "@");
+}
+
 CaseListFilter::CaseListFilter(const de::cmdline::CommandLine &cmdLine, const tcu::Archive &archive)
     : m_caseTree(nullptr)
 {
@@ -1764,7 +1792,11 @@ CaseListFilter::CaseListFilter(const de::cmdline::CommandLine &cmdLine, const tc
     if (cmdLine.hasOption<opt::ExcludeCasePath>())
         m_excludePaths = de::MovePtr<const CasePaths>(new CasePaths(cmdLine.getOption<opt::ExcludeCasePath>()));
 
-    if (!cmdLine.getOption<opt::SubProcess>())
+    // Subprocesses run the case list the parent gives them, which is already fractioned.
+    const bool isDeviceFaultSubprocess =
+        cmdLine.hasOption<opt::DeviceFaultSubprocessCount>() &&
+        isDeviceFaultSubprocessMarker(cmdLine.getOption<opt::DeviceFaultSubprocessCount>());
+    if (!cmdLine.getOption<opt::SubProcess>() && !isDeviceFaultSubprocess)
         m_caseFraction = cmdLine.getOption<opt::CaseFraction>();
 
     if (m_caseFraction.size() == 2 &&

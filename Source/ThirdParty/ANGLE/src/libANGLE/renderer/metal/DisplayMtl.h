@@ -46,7 +46,13 @@ class ThreadSafeDisplayMtl : public ThreadSafeDisplayImpl
     ThreadSafeDisplayMtl()           = default;
     ~ThreadSafeDisplayMtl() override = default;
 
+    egl::Error makeCurrent(egl::Surface *drawSurface,
+                           egl::Surface *readSurface,
+                           gl::Context *context) override;
+
     EGLSyncImpl *createSync() override;
+
+    egl::Error waitUntilWorkScheduled(egl::ThreadSafeDisplay *display) override;
 
   private:
 };
@@ -65,6 +71,14 @@ class DisplayMtl : public DisplayImpl, public ThreadSafeDisplayMtl
     bool testDeviceLost() override;
     egl::Error restoreLostDevice(const egl::ThreadSafeDisplay *display) override;
 
+    egl::Error loseDevice() override;
+
+    // If the command queue has lost the device, marks the display and every context of it lost,
+    // as DisplayVk does, so that EGL reports EGL_CONTEXT_LOST. Returns whether the device is lost.
+    // Called on the thread of a current context of the display: marking a context lost resets the
+    // valid context of the calling thread.
+    bool checkDeviceLost() const;
+
     std::string getRendererDescription() override;
     std::string getVendorString() override;
     std::string getVersionString(bool includeFullVersion) override;
@@ -73,8 +87,6 @@ class DisplayMtl : public DisplayImpl, public ThreadSafeDisplayMtl
 
     egl::Error waitClient(const gl::Context *context) override;
     egl::Error waitNative(const gl::Context *context, EGLint engine) override;
-
-    egl::Error waitUntilWorkScheduled() override;
 
     SurfaceImpl *createWindowSurface(const egl::SurfaceState &state,
                                      EGLNativeWindowType window,
@@ -100,9 +112,6 @@ class DisplayMtl : public DisplayImpl, public ThreadSafeDisplayMtl
                                const gl::Context *shareContext,
                                const egl::AttributeMap &attribs) override;
 
-    StreamProducerImpl *createStreamProducerD3DTexture(egl::Stream::ConsumerType consumerType,
-                                                       const egl::AttributeMap &attribs) override;
-
     ShareGroupImpl *createShareGroup(const egl::ShareGroupState &state) override;
 
     ExternalImageSiblingImpl *createExternalImageSibling(const gl::Context *context,
@@ -111,11 +120,6 @@ class DisplayMtl : public DisplayImpl, public ThreadSafeDisplayMtl
                                                          const egl::AttributeMap &attribs) override;
     gl::Version getMaxSupportedESVersion() const override;
     gl::Version getMaxConformantESVersion() const override;
-
-    egl::Error makeCurrent(egl::Display *display,
-                           egl::Surface *drawSurface,
-                           egl::Surface *readSurface,
-                           gl::Context *context) override;
 
     void initializeFrontendFeatures(angle::FrontendFeatures *features) const override;
 

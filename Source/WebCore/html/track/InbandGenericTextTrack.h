@@ -43,7 +43,7 @@ public:
     TextTrackCueGeneric* find(InbandGenericCueIdentifier);
 
 private:
-    using CueToDataMap = HashMap<TextTrackCue*, InbandGenericCueIdentifier>;
+    using CueToDataMap = HashMap<Ref<TextTrackCue>, InbandGenericCueIdentifier>;
     using CueDataToCueMap = HashMap<InbandGenericCueIdentifier, Ref<TextTrackCueGeneric>>;
 
     CueToDataMap m_cueToDataMap;
@@ -85,7 +85,7 @@ private:
 #endif
 
     GenericTextTrackCueMap m_cueMap;
-    std::unique_ptr<WebVTTParser> m_webVTTParser;
+    const std::unique_ptr<WebVTTParser> m_webVTTParser;
 };
 
 } // namespace WebCore

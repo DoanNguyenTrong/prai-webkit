@@ -35,7 +35,9 @@
 #include "MediaList.h"
 #include "NodeDocument.h"
 #include "NodeRenderStyle.h"
+#include "RenderBoxInlines.h"
 #include "RenderView.h"
+#include "StyleBuilderState.h"
 #include "StyleComputedStyle+GettersInlines.h"
 #include "StyleRule.h"
 #include "StyleScope.h"
@@ -51,30 +53,44 @@ ContainerQueryEvaluator::ContainerQueryEvaluator(const Element& element, Selecti
 {
 }
 
+ContainerQueryEvaluator::~ContainerQueryEvaluator() = default;
+
 bool ContainerQueryEvaluator::evaluate(const CQ::ContainerQuery& containerQuery) const
 {
-    auto context = featureEvaluationContextForQuery(containerQuery);
-    if (!context)
-        return false;
+    for (const auto& condition : containerQuery) {
+        auto context = featureEvaluationContextForCondition(condition);
+        if (!context)
+            continue;
 
-    if (containerQuery.condition.queries.isEmpty() && !containerQuery.name.isEmpty())
-        return true;
+        if (condition.condition.queries.isEmpty() && !condition.name.isEmpty())
+            return true;
 
-    return evaluateCondition(containerQuery.condition, *context) == MQ::EvaluationResult::True;
+        if (evaluateCondition(condition.condition, *context) == MQ::EvaluationResult::True)
+            return true;
+    };
+
+    return false;
 }
 
-static const Style::ComputedStyle* styleForContainer(const Element& container, CQ::ContainerRequirements requirements, const ContainerQueryEvaluationState* evaluationState)
+NODELETE static const Style::ComputedStyle* styleForContainer(const Element& container, CQ::ContainerRequirements requirements, const ContainerQueryEvaluationState* evaluationState)
 {
     // Queries that don't need a size container (style and scroll-state queries) resolve
     // against the container's style, which may not be committed to the render tree yet.
     // Look it up from the currently computed style update instead.
-    if (!requirements.needsSizeContainer() && evaluationState && evaluationState->styleUpdate)
-        return evaluationState->styleUpdate->elementStyle(container);
+    if (!requirements.needsSizeContainer() && evaluationState) {
+        if (evaluationState->hostElementStyle && evaluationState->hostElementStyle->element.ptr() == &container)
+            return evaluationState->hostElementStyle->style.ptr();
+
+        if (evaluationState->styleUpdate)
+            return evaluationState->styleUpdate->elementStyle(container);
+
+        return nullptr;
+    }
 
     return container.existingComputedStyle();
 }
 
-auto ContainerQueryEvaluator::featureEvaluationContextForQuery(const CQ::ContainerQuery& containerQuery) const -> std::optional<MQ::FeatureEvaluationContext>
+auto ContainerQueryEvaluator::featureEvaluationContextForCondition(const CQ::ContainerCondition& condition) const -> std::optional<MQ::FeatureEvaluationContext>
 {
     // "For each element, the query container to be queried is selected from among the element’s
     // ancestor query containers that have a valid container-type for all the container features
@@ -83,28 +99,44 @@ auto ContainerQueryEvaluator::featureEvaluationContextForQuery(const CQ::Contain
     // https://drafts.csswg.org/css-contain-3/#container-rule
 
     // "If the <container-query> contains unknown or unsupported container features, no query container will be selected."
-    if (containerQuery.containsUnknownFeature == CQ::ContainsUnknownFeature::Yes)
+    if (condition.containsUnknownFeature == CQ::ContainsUnknownFeature::Yes)
         return { };
 
     Ref element = m_element;
-    RefPtr container = selectContainer(containerQuery.requirements, containerQuery.name, element.get(), m_selectionMode, m_scopeOrdinal, m_evaluationState);
+    RefPtr container = selectContainer(condition.requirements, condition.name, element.get(), m_selectionMode, m_scopeOrdinal, m_evaluationState);
     if (!container)
         return { };
 
-    CheckedPtr containerStyle = styleForContainer(*container.get(), containerQuery.requirements, m_evaluationState);
+    CheckedPtr containerStyle = styleForContainer(*container.get(), condition.requirements, m_evaluationState);
     if (!containerStyle)
         return { };
 
     RefPtr containerParent = container->parentElementInComposedTree();
-    CheckedPtr containerParentStyle = containerParent ? CheckedPtr { styleForContainer(*containerParent, containerQuery.requirements, m_evaluationState) } : containerStyle;
+    CheckedPtr containerParentStyle = containerParent ? CheckedPtr { styleForContainer(*containerParent, condition.requirements, m_evaluationState) } : containerStyle;
 
     Ref document = element->document();
-    CheckedPtr rootStyle = document->documentElement()->renderStyle();
+
+    CheckedPtr rootStyle = [&] () -> const Style::ComputedStyle* {
+        RefPtr rootElement = document->documentElement();
+        if (!rootElement)
+            return nullptr;
+
+        return styleForContainer(*rootElement, condition.requirements, m_evaluationState);
+    }();
+
+    // Give the condition an element context, which is what the functions that resolve against the
+    // query container need.
+    m_builderState = BuilderState::create(const_cast<ComputedStyle&>(*containerStyle), BuilderContext {
+        .document = document.get(),
+        .parentStyle = containerParentStyle.get(),
+        .rootElementStyle = rootStyle.get(),
+        .element = container.get(),
+    }).moveToUniquePtr();
 
     return MQ::FeatureEvaluationContext {
-        document.get(),
-        CSSToLengthConversionData { *containerStyle, rootStyle.get(), containerParentStyle.get(), document->renderView(), container.get() },
-        container->renderer()
+        .document = document.get(),
+        .conversionData = m_builderState->cssToLengthConversionData(),
+        .renderer = container->renderer(),
     };
 }
 
@@ -155,14 +187,12 @@ RefPtr<const Element> ContainerQueryEvaluator::selectContainer(CQ::ContainerRequ
         return style->containerNames().containsIf([&](auto& scopedName) {
             auto isNameFromAllowedScope = [&](auto& scopedName) {
                 // Names from :host rules are allowed when the candidate is the host element.
-                RefPtr host = originatingElement ? originatingElement->shadowHost() : element.shadowHost();
-                auto isHost = host == &candidateElement;
-                if (scopedName.scopeOrdinal == ScopeOrdinal::Shadow && isHost)
+                if (scopedName.scopeOrdinal == ScopeOrdinal::Shadow && &candidateElement != (originatingElement ? originatingElement : &element))
                     return true;
                 // Otherwise names from the inner scopes are ignored.
                 return scopedName.scopeOrdinal <= ScopeOrdinal::Element;
             };
-            return isNameFromAllowedScope(scopedName) && scopedName.name == name;
+            return scopedName.name == name && isNameFromAllowedScope(scopedName);
         });
     };
 
@@ -172,13 +202,15 @@ RefPtr<const Element> ContainerQueryEvaluator::selectContainer(CQ::ContainerRequ
 
         // ::part() selectors query the composed tree
         if (selectionMode == SelectionMode::PartPseudoElement)
-            return element.assignedSlot();
+            return element;
 
         // ::slotted() selectors can query containers inside the shadow tree, including the slot itself.
         if (scopeOrdinal >= ScopeOrdinal::FirstSlot && scopeOrdinal <= ScopeOrdinal::SlotLimit)
             return assignedSlotForScopeOrdinal(element, scopeOrdinal);
 
-        if (scopeOrdinal == ScopeOrdinal::Element && element.assignedSlot())
+        // A slotted element, whether queried from its own tree or from its own shadow tree (:host rules),
+        // has the slot's tree as the context for resolving container names.
+        if ((scopeOrdinal == ScopeOrdinal::Element || scopeOrdinal == ScopeOrdinal::Shadow) && element.assignedSlot())
             return element.assignedSlot();
 
         return nullptr;
@@ -197,7 +229,7 @@ RefPtr<const Element> ContainerQueryEvaluator::selectContainer(CQ::ContainerRequ
     }
 
     if (evaluationState && requirements.needsSizeContainer()) {
-        for (auto& container : evaluationState->sizeQueryContainers | std::views::reverse) {
+        for (Ref container : evaluationState->sizeQueryContainers | std::views::reverse) {
             if (isContainerForQuery(container))
                 return container.ptr();
         }
@@ -209,6 +241,26 @@ RefPtr<const Element> ContainerQueryEvaluator::selectContainer(CQ::ContainerRequ
             return ancestor.ptr();
     }
     return { };
+}
+
+LayoutSize ContainerQueryEvaluator::queryContainerSize(const RenderBox& queryContainer)
+{
+    // Only scrollbars whose space is known up front (overflow: scroll or a stable scrollbar gutter) reduce the
+    // query container size, auto scrollbars that depend on the content don't (https://github.com/w3c/csswg-drafts/issues/10043).
+    // The gutter is reserved in the inline axis only.
+    auto size = queryContainer.contentBoxSize();
+    auto hasGutter = !queryContainer.style().scrollbarGutter().isAuto();
+    if (queryContainer.hasAutoScrollbar(ScrollbarOrientation::Vertical) && !(hasGutter && queryContainer.isHorizontalWritingMode()))
+        size.expand(queryContainer.verticalScrollbarWidth(), 0);
+    if (queryContainer.hasAutoScrollbar(ScrollbarOrientation::Horizontal) && !(hasGutter && !queryContainer.isHorizontalWritingMode()))
+        size.expand(0, queryContainer.horizontalScrollbarHeight());
+    return size;
+}
+
+LayoutSize ContainerQueryEvaluator::queryContainerLogicalSize(const RenderBox& queryContainer)
+{
+    auto size = queryContainerSize(queryContainer);
+    return queryContainer.isHorizontalWritingMode() ? size : size.transposedSize();
 }
 
 }

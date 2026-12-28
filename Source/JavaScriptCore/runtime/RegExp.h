@@ -21,12 +21,18 @@
 
 #pragma once
 
+#include <JavaScriptCore/JSCPtrTag.h>
 #include <JavaScriptCore/MatchResult.h>
 #include <JavaScriptCore/RegExpKey.h>
 #include <JavaScriptCore/Structure.h>
 #include <JavaScriptCore/Yarr.h>
 #include <JavaScriptCore/YarrErrorCode.h>
+#include <wtf/Atomics.h>
+#include <wtf/BitSet.h>
+#include <wtf/CodePtr.h>
+#include <wtf/FixedVector.h>
 #include <wtf/Forward.h>
+#include <wtf/ThreadSafeLazyUniquePtr.h>
 #include <wtf/text/WTFString.h>
 
 #if ENABLE(YARR_JIT)
@@ -42,6 +48,14 @@ struct YarrPattern;
 struct RegExpRepresentation;
 class VM;
 
+// Where a first-character fast-fail filter reads the byte it tests.
+enum class FirstCharacterFilterPosition : uint8_t {
+    // Reads input[0]. Sound only when every match must begin at index 0.
+    AtStart,
+    // Reads input[lastIndex]. Sound only for a sticky pattern.
+    AtLastIndex,
+};
+
 class RegExp final : public JSCell {
     friend class CachedRegExp;
 
@@ -53,7 +67,7 @@ public:
     template<typename CellType, SubspaceAccess mode>
     static GCClient::IsoSubspace* subspaceFor(VM&); // Defined in RegExpInlines.h
 
-    JS_EXPORT_PRIVATE static RegExp* create(VM&, const String& pattern, OptionSet<Yarr::Flags>);
+    JS_EXPORT_PRIVATE static RegExp* create(VM&, StringImpl* pattern, OptionSet<Yarr::Flags>);
     static void destroy(JSCell*);
     static size_t estimatedSize(JSCell*, VM&);
     DECLARE_VISIT_CHILDREN;
@@ -61,15 +75,19 @@ public:
     void dumpSimpleName(PrintStream&) const;
 
     static constexpr ptrdiff_t offsetOfFlags() { return OBJECT_OFFSETOF(RegExp, m_flags); }
+    static constexpr ptrdiff_t offsetOfMinimumSize() { return OBJECT_OFFSETOF(RegExp, m_minimumSize); }
+    static constexpr ptrdiff_t offsetOfDirectMatchOnly8BitJITCode() { return OBJECT_OFFSETOF(RegExp, m_directMatchOnly8BitJITCode); }
+    static constexpr uint16_t globalOrStickyFlagsMask = OptionSet<Yarr::Flags> { Yarr::Flags::Global, Yarr::Flags::Sticky }.toRaw();
 
     OptionSet<Yarr::Flags> flags() const { return m_flags; }
+    unsigned minimumSize() const { return m_minimumSize; }
 #define JSC_DEFINE_REGEXP_FLAG_ACCESSOR(key, name, lowerCaseName, index) bool lowerCaseName() const { return m_flags.contains(Yarr::Flags::name); }
     JSC_REGEXP_FLAGS(JSC_DEFINE_REGEXP_FLAG_ACCESSOR)
 #undef JSC_DEFINE_REGEXP_FLAG_ACCESSOR
     bool globalOrSticky() const { return global() || sticky(); }
     bool eitherUnicode() const { return unicode() || unicodeSets(); }
 
-    const String& pattern() const LIFETIME_BOUND { return m_patternString; }
+    StringImpl* pattern() const LIFETIME_BOUND { return m_patternString.get(); }
 
     bool isValid() const { return !Yarr::hasError(m_constructionErrorCode); }
     ASCIILiteral errorMessage() const { return Yarr::errorMessage(m_constructionErrorCode); }
@@ -77,7 +95,9 @@ public:
     void reset()
     {
         m_state = NotCompiled;
+        m_minimumSize = 0;
         m_constructionErrorCode = Yarr::ErrorCode::NoError;
+        updateDirectMatchOnly8BitJITCode();
     }
 
     JS_EXPORT_PRIVATE int match(JSGlobalObject*, StringView, unsigned startOffset, std::span<int> ovector);
@@ -116,12 +136,17 @@ public:
         return m_rareData && m_rareData->m_numDuplicateNamedCaptureGroups;
     }
 
-    const AtomString& getCaptureGroupNameForSubpatternId(unsigned i) const
+    AtomStringImpl* getCaptureGroupNameForSubpatternId(unsigned i) const
     {
         if (!i || !m_rareData || m_rareData->m_captureGroupNames.isEmpty())
-            return nullAtom();
+            return nullptr;
         ASSERT(m_rareData);
-        return m_rareData->m_captureGroupNames[i];
+        return m_rareData->m_captureGroupNames[i].get();
+    }
+
+    bool hasCaptureGroupNameForSubpatternId(unsigned i) const
+    {
+        return !isEmpty(getCaptureGroupNameForSubpatternId(i));
     }
 
     Structure* ensureGroupsStructure(VM&, JSGlobalObject*);
@@ -164,9 +189,9 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
     RegExpKey key() { return RegExpKey(m_flags, m_patternString); }
 
-    String escapedPattern() const;
+    RefPtr<StringImpl> escapedPattern() const;
 
-    String toSourceString() const;
+    RefPtr<StringImpl> toSourceString() const;
 
 #if ENABLE(YARR_JIT)
     Yarr::YarrCodeBlock* getRegExpJITCodeBlock()
@@ -176,20 +201,30 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
         return m_regExpJITCode.get();
     }
+
+    Yarr::YarrCodeBlock* getRegExpJITCodeBlockConcurrently()
+    {
+        return m_regExpJITCode.get();
+    }
 #endif
 
-    bool hasValidAtom() const { return !m_atom.isNull(); }
-    const String& atom() const LIFETIME_BOUND { return m_atom; }
+    bool hasValidAtom() const { return !!m_atom; }
+    StringImpl* atom() const LIFETIME_BOUND { return m_atom.get(); }
     Yarr::SpecificPattern specificPattern() const { return m_specificPattern; }
+
+    void setIsComingFromLiteral() { m_isComingFromLiteral = true; }
+
+    const WTF::BitSet<256>* firstCharacterBitmap(FirstCharacterFilterPosition);
 
 private:
     friend class RegExpCache;
-    RegExp(VM&, const String&, OptionSet<Yarr::Flags>);
+    RegExp(VM&, StringImpl*, OptionSet<Yarr::Flags>);
     void finishCreation(VM&);
 
     void updateMetadataFromPattern(Yarr::YarrPattern&);
+    void updateDirectMatchOnly8BitJITCode();
 
-    static RegExp* createWithoutCaching(VM&, const String&, OptionSet<Yarr::Flags>);
+    static RegExp* createWithoutCaching(VM&, StringImpl*, OptionSet<Yarr::Flags>);
 
     enum RegExpState : uint8_t {
         ParseError,
@@ -211,39 +246,40 @@ private:
 #endif
 
 #if ENABLE(YARR_JIT)
-    Yarr::YarrCodeBlock& ensureRegExpJITCode()
-    {
-        if (!m_regExpJITCode)
-            m_regExpJITCode = makeUnique<Yarr::YarrCodeBlock>(this);
-        return *m_regExpJITCode.get();
-    }
+    Yarr::YarrCodeBlock& ensureRegExpJITCode();
 #endif
 
     struct RareData {
         WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(RareData);
         unsigned m_numDuplicateNamedCaptureGroups;
-        Vector<AtomString> m_captureGroupNames;
+        FixedVector<RefPtr<AtomStringImpl>> m_captureGroupNames;
 
         // This first element of the RHS vector is the subpatternId in the non-duplicate case.
         // For the duplicate case, the first element is the namedCaptureGroupId.
         // The remaining elements are the subpatternIds for each of the duplicate groups.
-        UncheckedKeyHashMap<String, Vector<unsigned>> m_namedGroupToParenIndices;
+        HashMap<RefPtr<StringImpl>, Vector<unsigned>> m_namedGroupToParenIndices;
         WriteBarrierStructureID m_cachedGroupsStructureID;
     };
 
-    String m_patternString;
-    String m_atom;
+    const RefPtr<StringImpl> m_patternString;
+    RefPtr<StringImpl> m_atom;
+    OptionSet<Yarr::Flags> m_flags;
     RegExpState m_state { NotCompiled };
     Yarr::SpecificPattern m_specificPattern { Yarr::SpecificPattern::None };
-    OptionSet<Yarr::Flags> m_flags;
     Yarr::ErrorCode m_constructionErrorCode { Yarr::ErrorCode::NoError };
+    bool m_isComingFromLiteral : 1 { false };
+    mutable bool m_sourceIsKnownToBePattern : 1 { false };
+    bool m_hasMetadata : 1 { false };
     unsigned m_numSubpatterns { 0 };
+    unsigned m_minimumSize { 0 };
     std::unique_ptr<Yarr::BytecodePattern> m_regExpBytecode;
 #if ENABLE(YARR_JIT)
     std::unique_ptr<Yarr::YarrCodeBlock> m_regExpJITCode;
 #endif
+    CodePtr<YarrMatchOnly8BitPtrTag> m_directMatchOnly8BitJITCode;
     std::unique_ptr<RareData> m_rareData;
-    Vector<int> m_ovector;
+    FixedVector<int> m_ovector;
+    mutable ThreadSafeLazyUniquePtr<const WTF::BitSet<256>> m_firstCharacterBitmap;
 #if ENABLE(REGEXP_TRACING)
     double m_rtMatchOnlyTotalSubjectStringLen { 0.0 };
     double m_rtMatchTotalSubjectStringLen { 0.0 };

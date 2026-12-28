@@ -100,8 +100,8 @@ public:
     // Usually you use this via OriginDump, though it's cool to use it directly.
     void printOrigin(PrintStream& out, Origin origin) const;
 
-    void setName(String name) { m_name = WTF::move(name); }
-    const String& name() const { return m_name; }
+    void setName(RefPtr<StringImpl>&& name) { m_name = WTF::move(name); }
+    StringImpl* name() const LIFETIME_BOUND { return m_name.get(); }
 
     // This is a debugging hack. Sometimes while debugging B3 you need to break the abstraction
     // and get at the DFG Graph, or whatever data structure the frontend used to describe the
@@ -128,9 +128,9 @@ public:
 
     JS_EXPORT_PRIVATE Type addTuple(Vector<Type>&& types);
     const Vector<Vector<Type>>& tuples() const { return m_tuples; };
-    bool NODELETE isValidTuple(Type tuple) const;
+    NODELETE bool isValidTuple(Type tuple) const;
     Type extractFromTuple(Type tuple, unsigned index) const;
-    JS_EXPORT_PRIVATE const Vector<Type>& NODELETE tupleForType(Type tuple) const;
+    NODELETE JS_EXPORT_PRIVATE const Vector<Type>& tupleForType(Type tuple) const;
 
     unsigned resultCount(Type type) const { return type.isTuple() ? tupleForType(type).size() : type.isNumeric(); }
     Type typeAtOffset(Type type, unsigned index) const { ASSERT(index < resultCount(type)); return type.isTuple() ? extractFromTuple(type, index) : type; }
@@ -154,7 +154,7 @@ public:
     // Returns null for TriState::Indeterminate.
     Value* addBoolConstant(Origin, TriState);
 
-    void NODELETE resetValueOwners();
+    NODELETE void resetValueOwners();
     JS_EXPORT_PRIVATE void resetReachability();
 
     // This destroys CFG analyses. If we ask for them again, we will recompute them. Usually you
@@ -183,6 +183,7 @@ public:
 
     // Short for variables().remove(). It's better to call this method since it's out of line.
     void deleteVariable(Variable*);
+    void deleteAllVariables();
 
     SparseCollection<Value>& values() LIFETIME_BOUND { return m_values; }
     const SparseCollection<Value>& values() const LIFETIME_BOUND { return m_values; }
@@ -204,7 +205,7 @@ public:
     JS_EXPORT_PRIVATE BackwardsDominators& backwardsDominators();
 
     void addFastConstant(const ValueKey&);
-    bool NODELETE isFastConstant(const ValueKey&);
+    NODELETE bool isFastConstant(const ValueKey&);
     
     unsigned numEntrypoints() const { return m_numEntrypoints; }
     JS_EXPORT_PRIVATE void setNumEntrypoints(unsigned);
@@ -249,13 +250,13 @@ public:
     const Air::Code& code() const { return *m_code; }
     Air::Code& code() { return *m_code; }
 
-    unsigned NODELETE callArgAreaSizeInBytes() const;
+    NODELETE unsigned callArgAreaSizeInBytes() const;
     void requestCallArgAreaSizeInBytes(unsigned size);
 
     // This tells the register allocators to stay away from this register.
     JS_EXPORT_PRIVATE void pinRegister(Reg);
     
-    JS_EXPORT_PRIVATE void NODELETE setOptLevel(unsigned value);
+    NODELETE JS_EXPORT_PRIVATE void setOptLevel(unsigned value);
     unsigned optLevel() const { return m_optLevel; }
     
     // You can turn off used registers calculation. This may speed up compilation a bit. But if
@@ -264,7 +265,7 @@ public:
     void setNeedsUsedRegisters(bool value) { m_needsUsedRegisters = value; }
     bool needsUsedRegisters() const { return m_needsUsedRegisters; }
 
-    JS_EXPORT_PRIVATE unsigned NODELETE frameSize() const;
+    NODELETE JS_EXPORT_PRIVATE unsigned frameSize() const;
     JS_EXPORT_PRIVATE RegisterAtOffsetList calleeSaveRegisterAtOffsetList() const;
 
     PCToOriginMap& pcToOriginMap() LIFETIME_BOUND { return m_pcToOriginMap; }
@@ -284,13 +285,13 @@ public:
 
     JS_EXPORT_PRIVATE RegisterSet mutableGPRs();
 
-    void NODELETE setNeedsPCToOriginMap();
+    NODELETE void setNeedsPCToOriginMap();
     bool needsPCToOriginMap() { return m_needsPCToOriginMap; }
 
     JS_EXPORT_PRIVATE void freeUnneededB3ValuesAfterLowering();
 
     bool shouldDumpIR() const { return m_shouldDumpIR; }
-    JS_EXPORT_PRIVATE void NODELETE setShouldDumpIR();
+    NODELETE JS_EXPORT_PRIVATE void setShouldDumpIR();
 
     void setUsesSIMD()
     { 
@@ -322,6 +323,8 @@ public:
     bool usesWasmGCStructAllocations() const { return m_usesWasmGCStructAllocations; }
     void setUsesWasmGCArrayAllocations(bool flag = true) { m_usesWasmGCArrayAllocations = flag; }
     bool usesWasmGCArrayAllocations() const { return m_usesWasmGCArrayAllocations; }
+    void setUsesWasmGCAccesses(bool flag = true) { m_usesWasmGCAccesses = flag; }
+    bool usesWasmGCAccesses() const { return m_usesWasmGCAccesses; }
 
     void setUsesColdCCall(bool flag) { m_usesColdCCall = flag; }
     bool usesColdCCall() const { return m_usesColdCCall; }
@@ -329,6 +332,8 @@ public:
     bool usesShuffle() const { return m_usesShuffle; }
     void setUsesEntrySwitch(bool flag) { m_usesEntrySwitch = flag; }
     bool usesEntrySwitch() const { return m_usesEntrySwitch; }
+
+    bool usesSelect() const { return m_usesSelect; }
 
 private:
     friend class BlockInsertionSet;
@@ -345,14 +350,14 @@ private:
     std::unique_ptr<NaturalLoops> m_naturalLoops;
     std::unique_ptr<BackwardsCFG> m_backwardsCFG;
     std::unique_ptr<BackwardsDominators> m_backwardsDominators;
-    UncheckedKeyHashSet<ValueKey> m_fastConstants;
+    HashSet<ValueKey> m_fastConstants;
     const char* m_lastPhaseName;
     std::unique_ptr<OpaqueByproducts> m_byproducts;
     std::unique_ptr<Air::Code> m_code;
     UniqueRef<AbstractHeapRepository> m_heaps;
     RefPtr<SharedTask<void(PrintStream&, Origin)>> m_originPrinter;
     const void* m_frontendData;
-    String m_name;
+    RefPtr<StringImpl> m_name { StringImpl::empty() };
     PCToOriginMap m_pcToOriginMap;
     RefPtr<JSON::Array> m_ionGraphPasses;
     unsigned m_numEntrypoints { 1 };
@@ -365,9 +370,11 @@ private:
     bool m_isWasm : 1 { false };
     bool m_usesWasmGCStructAllocations : 1 { false };
     bool m_usesWasmGCArrayAllocations : 1 { false };
+    bool m_usesWasmGCAccesses : 1 { false };
     bool m_usesColdCCall : 1 { false };
     bool m_usesShuffle : 1 { false };
     bool m_usesEntrySwitch : 1 { false };
+    bool m_usesSelect : 1 { false };
 };
     
 } } // namespace JSC::B3

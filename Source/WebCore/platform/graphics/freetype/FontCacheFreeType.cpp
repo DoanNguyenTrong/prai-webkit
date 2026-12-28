@@ -34,7 +34,6 @@
 #include FT_TRUETYPE_IDS_H
 #include "RefPtrCairo.h"
 #include "RefPtrFontconfig.h"
-#include "StyleFontSizeFunctions.h"
 #include <cairo-ft.h>
 #include <cairo.h>
 #include <fontconfig/fcfreetype.h>
@@ -42,6 +41,7 @@
 #include <wtf/HashFunctions.h>
 #include <wtf/HashMap.h>
 #include <wtf/text/CString.h>
+#include <wtf/text/MakeString.h>
 
 #if PLATFORM(GTK) || (PLATFORM(WPE) && ENABLE(WPE_PLATFORM))
 #include "SystemSettings.h"
@@ -87,7 +87,7 @@ bool FontCache::configurePatternForFontDescription(FcPattern* pattern, const Fon
         return false;
     if (!FcPatternAddInteger(pattern, FC_WEIGHT, fontWeightToFontconfigWeight(fontDescription.weight())))
         return false;
-    if (!FcPatternAddDouble(pattern, FC_PIXEL_SIZE, fontDescription.computedSize()))
+    if (!FcPatternAddDouble(pattern, FC_PIXEL_SIZE, fontDescription.usedSize()))
         return false;
     return true;
 }
@@ -135,7 +135,7 @@ RefPtr<Font> FontCache::systemFallbackForCharacterCluster(const FontDescription&
     getFontPropertiesFromPattern(resultPattern.get(), description, { }, fixedWidth, syntheticBold, syntheticOblique);
 
     RefPtr<cairo_font_face_t> fontFace = adoptRef(cairo_ft_font_face_create_for_pattern(resultPattern.get()));
-    FontPlatformData alternateFontData(fontFace.get(), WTF::move(resultPattern), description.computedSize(), fixedWidth, syntheticBold, syntheticOblique, description.orientation());
+    FontPlatformData alternateFontData(fontFace.get(), WTF::move(resultPattern), description.usedSize(), fixedWidth, syntheticBold, syntheticOblique, description.orientation());
     return fontForPlatformData(alternateFontData);
 }
 
@@ -201,21 +201,21 @@ static String getFamilyNameStringFromFamily(const String& family)
     if (family.length() && !family.startsWith("-webkit-"_s))
         return family;
 
-    if (family == *familyNamesData->at(FamilyNamesIndex::StandardFamily) || family == *familyNamesData->at(FamilyNamesIndex::SerifFamily))
+    if (family == standardFamily.get() || family == serifFamily.get())
         return "serif"_s;
-    if (family == *familyNamesData->at(FamilyNamesIndex::SansSerifFamily))
+    if (family == sansSerifFamily.get())
         return "sans-serif"_s;
-    if (family == *familyNamesData->at(FamilyNamesIndex::MonospaceFamily))
+    if (family == monospaceFamily.get())
         return "monospace"_s;
-    if (family == *familyNamesData->at(FamilyNamesIndex::CursiveFamily))
+    if (family == cursiveFamily.get())
         return "cursive"_s;
-    if (family == *familyNamesData->at(FamilyNamesIndex::FantasyFamily))
+    if (family == fantasyFamily.get())
         return "fantasy"_s;
-    if (family == *familyNamesData->at(FamilyNamesIndex::MathFamily))
+    if (family == mathFamily.get())
         return "math"_s;
 
 #if PLATFORM(GTK) || (PLATFORM(WPE) && ENABLE(WPE_PLATFORM))
-    if (family == *familyNamesData->at(FamilyNamesIndex::SystemUiFamily) || family == "-webkit-system-font"_s)
+    if (family == systemUiFamily.get() || family == "-webkit-system-font"_s)
         return SystemSettings::singleton().defaultSystemFont();
 #endif
 
@@ -294,7 +294,7 @@ static AliasStrength strengthOfFirstAlias(const FcPattern& original)
 static Vector<String> strongAliasesForFamily(const String& family)
 {
     RefPtr<FcPattern> pattern = adoptRef(FcPatternCreate());
-    if (!FcPatternAddString(pattern.get(), FC_FAMILY, reinterpret_cast<const FcChar8*>(family.utf8().data())))
+    if (!FcPatternAddString(pattern.get(), FC_FAMILY, reinterpret_cast<const FcChar8*>(makeUTF8CString(family).legacyCStringPointer())))
         return Vector<String>();
 
     FcConfigSubstitute(nullptr, pattern.get(), FcMatchPattern);
@@ -364,6 +364,18 @@ static inline bool isCommonlyUsedGenericFamily(const String& familyNameString)
         || equalLettersIgnoringASCIICase(familyNameString, "cursive"_s);
 }
 
+void addFontFeatures(FcPattern& pattern, const FontCreationContext& fontCreationContext)
+{
+    if (!fontCreationContext.features())
+        return;
+
+    for (auto& feature : *fontCreationContext.features()) {
+        auto tag = feature.tag();
+        auto string = makeUTF8CString(makeString(tag[0], tag[1], tag[2], tag[3], '=', feature.value()));
+        FcPatternAddString(&pattern, FC_FONT_FEATURES, byteCast<FcChar8>(string.data()));
+    }
+}
+
 std::unique_ptr<FontPlatformData> FontCache::createFontPlatformData(const FontDescription& fontDescription, const AtomString& family, const FontCreationContext& fontCreationContext, OptionSet<FontLookupOptions> options)
 {
     // The CSS font matching algorithm (http://www.w3.org/TR/css3-fonts/#font-matching-algorithm)
@@ -376,7 +388,7 @@ std::unique_ptr<FontPlatformData> FontCache::createFontPlatformData(const FontDe
     FcPatternAddBool(pattern.get(), FC_VARIABLE, FcDontCare);
 #endif
     String familyNameString(getFamilyNameStringFromFamily(family));
-    if (!FcPatternAddString(pattern.get(), FC_FAMILY, reinterpret_cast<const FcChar8*>(familyNameString.utf8().data())))
+    if (!FcPatternAddString(pattern.get(), FC_FAMILY, reinterpret_cast<const FcChar8*>(makeUTF8CString(familyNameString).legacyCStringPointer())))
         return nullptr;
 
     if (!configurePatternForFontDescription(pattern.get(), fontDescription))
@@ -439,15 +451,7 @@ std::unique_ptr<FontPlatformData> FontCache::createFontPlatformData(const FontDe
     bool fixedWidth, syntheticBold, syntheticOblique;
     getFontPropertiesFromPattern(resultPattern.get(), fontDescription, options, fixedWidth, syntheticBold, syntheticOblique);
 
-    if (fontCreationContext.fontFaceFeatures() && !fontCreationContext.fontFaceFeatures()->isEmpty()) {
-        for (auto& fontFaceFeature : *fontCreationContext.fontFaceFeatures()) {
-            if (fontFaceFeature.enabled()) {
-                const auto& tag = fontFaceFeature.tag();
-                const char buffer[] = { tag[0], tag[1], tag[2], tag[3], '\0' };
-                FcPatternAddString(resultPattern.get(), FC_FONT_FEATURES, reinterpret_cast<const FcChar8*>(buffer));
-            }
-        }
-    }
+    addFontFeatures(*resultPattern, fontCreationContext);
 
     RefPtr<cairo_font_face_t> fontFace = adoptRef(cairo_ft_font_face_create_for_pattern(resultPattern.get()));
 #if ENABLE(VARIATION_FONTS)
@@ -461,14 +465,14 @@ std::unique_ptr<FontPlatformData> FontCache::createFontPlatformData(const FontDe
     if (FT_Face freeTypeFace = cairoFtFaceLocker.ftFace()) {
         auto variants = buildVariationSettings(freeTypeFace, fontDescription, fontCreationContext);
         if (!variants.isEmpty())
-            FcPatternAddString(resultPattern.get(), FC_FONT_VARIATIONS, reinterpret_cast<const FcChar8*>(variants.utf8().data()));
+            FcPatternAddString(resultPattern.get(), FC_FONT_VARIATIONS, reinterpret_cast<const FcChar8*>(makeUTF8CString(variants).legacyCStringPointer()));
     }
 #endif
 
     auto size = fontDescription.adjustedSizeForFontFace(fontCreationContext.sizeAdjust());
-    FontPlatformData platformData(fontFace.get(), WTF::move(resultPattern), size, fixedWidth, syntheticBold, syntheticOblique, fontDescription.orientation());
+    FontPlatformData platformData(fontFace.get(), WTF::move(resultPattern), size, fixedWidth, syntheticBold, syntheticOblique, fontDescription.orientation(), fontCreationContext.metricsOverrides());
 
-    platformData.updateSizeWithFontSizeAdjust(fontDescription.fontSizeAdjust(), fontDescription.computedSize());
+    platformData.updateSizeWithFontSizeAdjust(fontDescription.fontSizeAdjust(), fontDescription.usedSize());
     auto platformDataUniquePtr = makeUnique<FontPlatformData>(platformData);
 
     // Verify that this font has an encoding compatible with Fontconfig. Fontconfig currently
@@ -558,25 +562,13 @@ String buildVariationSettings(FT_Face face, const FontDescription& fontDescripti
 
     VariationsMap variationsToBeApplied;
 
-    auto fontSelectionRequest = fontDescription.fontSelectionRequest();
-    float weight = fontSelectionRequest.weight;
-    float width = fontSelectionRequest.width;
-    float slope = fontSelectionRequest.slope.value_or(normalItalicValue());
-    auto fontStyleAxis = fontDescription.fontStyleAxis();
-    
-    if (auto weightValue = fontCreationContext.fontFaceCapabilities().weight)
-        weight = std::max(std::min(weight, static_cast<float>(weightValue->maximum)), static_cast<float>(weightValue->minimum));
-    if (auto widthValue = fontCreationContext.fontFaceCapabilities().width)
-        width = std::max(std::min(width, static_cast<float>(widthValue->maximum)), static_cast<float>(widthValue->minimum));
-    if (auto slopeValue = fontCreationContext.fontFaceCapabilities().slope)
-        slope = std::max(std::min(slope, static_cast<float>(slopeValue->maximum)), static_cast<float>(slopeValue->minimum));
-
-    variationsToBeApplied.set(FontVariationAxisTag::wght, weight);
-    variationsToBeApplied.set(FontVariationAxisTag::wdth, width);
-    if (fontStyleAxis == FontStyleAxis::ital)
+    auto axisValues = fontCreationContext.axisValues().value_or(fontDescription.axisValues());
+    variationsToBeApplied.set(FontVariationAxisTag::wght, axisValues.weight);
+    variationsToBeApplied.set(FontVariationAxisTag::wdth, axisValues.width);
+    if (axisValues.slopeAxis == FontStyleAxis::ital)
         variationsToBeApplied.set(FontVariationAxisTag::ital, 1);
     else
-        variationsToBeApplied.set(FontVariationAxisTag::slnt, slope);
+        variationsToBeApplied.set(FontVariationAxisTag::slnt, -axisValues.slope); // The 'slnt' axis is positive counter-clockwise; a CSS oblique angle is positive clockwise.
 
     auto applyVariation = [&](const FontTag& tag, float value) {
         auto iterator = defaultValues.find(tag);

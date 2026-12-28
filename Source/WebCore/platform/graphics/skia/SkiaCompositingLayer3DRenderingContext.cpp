@@ -43,8 +43,7 @@ using PolygonZY = Vector<FloatPoint, 5>;
 
 static inline PolygonZY projectPolygonToZYPlane(const Polygon4D& polygon)
 {
-    PolygonZY projected;
-    projected.reserveInitialCapacity(polygon.numberOfVertices());
+    PolygonZY projected(ReserveCapacityTag { }, polygon.numberOfVertices());
     for (unsigned i = 0; i < polygon.numberOfVertices(); ++i) {
         const auto& vertex = polygon.vertexAt(i);
         projected.append({ static_cast<float>(vertex.z), static_cast<float>(vertex.y) });
@@ -101,7 +100,7 @@ static inline bool polygonsIntersect(const PolygonZY& polygonA, const PolygonZY&
 
 WTF_MAKE_STRUCT_TZONE_ALLOCATED_IMPL(SkiaCompositingLayer3DRenderingContext::LayerNode);
 
-void SkiaCompositingLayer3DRenderingContext::paint(Vector<Layer>&& layers, const std::function<void(SkiaCompositingLayer&, std::optional<SkPath>)>& paintLayerFunction)
+void SkiaCompositingLayer3DRenderingContext::paint(Vector<Layer>&& layers, NOESCAPE const std::function<void(SkiaCompositingLayer&, std::optional<SkPath>)>& paintLayerFunction)
 {
     if (layers.isEmpty())
         return;
@@ -293,7 +292,7 @@ void SkiaCompositingLayer3DRenderingContext::buildTree(LayerNode& root, Deque<La
     }
 }
 
-void SkiaCompositingLayer3DRenderingContext::traverseTree(LayerNode& node, const std::function<void(LayerNode&)>& processNode)
+void SkiaCompositingLayer3DRenderingContext::traverseTree(LayerNode& node, NOESCAPE const std::function<void(LayerNode&)>& processNode)
 {
     const auto& plane = node.firstLayer().geometry.plane();
 

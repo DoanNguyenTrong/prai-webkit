@@ -31,6 +31,7 @@
 #import "ArgumentCodersCocoa.h"
 #import "Logging.h"
 #import "WKKeyedCoder.h"
+#import <wtf/Borrow.h>
 #import <wtf/cocoa/TypeCastsCocoa.h>
 #import <pal/cocoa/PassKitSoftLink.h>
 
@@ -88,8 +89,7 @@ CoreIPCPKPaymentMerchantSession::CoreIPCPKPaymentMerchantSession(PKPaymentMercha
         data.operationalAnalyticsIdentifier = WTF::move(operationalAnalyticsIdentifier);
 
     if (RetainPtr signedFields = dynamic_objc_cast<NSArray>([dictionary.get() objectForKey:@"signedFields"])) {
-        Vector<RetainPtr<NSString>> result;
-        result.reserveInitialCapacity([signedFields.get() count]);
+        Vector<RetainPtr<NSString>> result(ReserveCapacityTag { }, [signedFields.get() count]);
         for (id item in signedFields.get()) {
             if ([item isKindOfClass:NSString.class])
                 result.append(item);
@@ -149,7 +149,7 @@ RetainPtr<id> CoreIPCPKPaymentMerchantSession::toID() const
 
     if (m_data->signedFields) {
         RetainPtr arr = [NSMutableArray arrayWithCapacity:m_data->signedFields->size()];
-        for (auto& element : *m_data->signedFields)
+        for (auto& element : borrow(*m_data->signedFields))
             [arr addObject:element.get()];
         [dictionary setObject:arr.get() forKey:@"signedFields"];
     }

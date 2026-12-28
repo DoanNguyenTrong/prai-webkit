@@ -34,7 +34,7 @@
 namespace JSC {
 
 template<typename Func>
-inline JSString* ConcatKeyAtomStringCache::getOrInsert(VM& vm, JSString* s0, JSString* s1, JSString* s2, const Func& func)
+inline JSString* ConcatKeyAtomStringCache::getOrInsert(VM& vm, JSString* s0, JSString* s1, JSString* s2, NOESCAPE const Func& func)
 {
     JSString* variable = nullptr;
     switch (m_mode) {
@@ -56,7 +56,7 @@ inline JSString* ConcatKeyAtomStringCache::getOrInsert(VM& vm, JSString* s0, JSS
     }
 
     auto value = variable->tryGetValue();
-    SUPPRESS_UNCOUNTED_LOCAL auto* impl = value->impl();
+    SUPPRESS_UNCOUNTED_LOCAL auto* impl = value->get();
 
     if (!impl)
         return nullptr;

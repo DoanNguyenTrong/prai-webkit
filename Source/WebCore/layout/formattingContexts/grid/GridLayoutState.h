@@ -25,20 +25,22 @@
 
 #pragma once
 
+#include "BaselineSharingGroups.h"
 #include "GridLayoutConstraints.h"
 #include "StyleContentAlignmentData.h"
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
 struct GridLayoutState {
     const GridLayoutConstraints gridLayoutConstraints;
-    const GridDefinition gridDefinition;
     const StyleContentAlignmentData usedJustifyContent;
     const StyleContentAlignmentData usedAlignContent;
     const LayoutUnit usedColumnGap;
     const LayoutUnit usedRowGap;
+    const BitVector collapsedColumnTracksList;
+    const BitVector collapsedRowTracksList;
+    const BaselineSharingGroups baselineSharingGroups;
+    const NeedsGridIntrinsicMinimumsToUseMinimumContributionQuirk needsGridIntrinsicMinimumsToUseMinimumContributionQuirk;
 };
 
-} // namespace Layout
-} // namespace WebCore
+} // namespace WebCore::Layout

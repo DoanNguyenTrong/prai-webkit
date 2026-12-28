@@ -69,8 +69,9 @@ CoreAudioCaptureSourceFactory& CoreAudioCaptureSourceFactory::singleton()
 }
 #endif
 
-static CaptureSourceOrError initializeCoreAudioCaptureSource(Ref<CoreAudioCaptureSource>&& source, const MediaConstraints* constraints)
+static CaptureSourceOrError initializeCoreAudioCaptureSource(Ref<CoreAudioCaptureSource>&& sourceMoveIn, const MediaConstraints* constraints)
 {
+    Ref source = WTF::move(sourceMoveIn);
     if (constraints) {
         if (auto result = source->applyConstraints(*constraints))
             return CaptureSourceOrError(CaptureSourceError { result->invalidConstraint });
@@ -88,8 +89,10 @@ CaptureSourceOrError CoreAudioCaptureSource::create(const CaptureDevice& device,
     auto source = adoptRef(*new CoreAudioCaptureSource(device, coreAudioDevice->deviceID(), WTF::move(hashSalts), pageIdentifier));
 #elif PLATFORM(IOS_FAMILY)
     auto coreAudioDevice = AVAudioSessionCaptureDeviceManager::singleton().audioSessionDeviceWithUID(device.persistentId());
-    if (!coreAudioDevice)
+    if (!coreAudioDevice && !device.isDefault()) {
+        AVAudioSessionCaptureDeviceManager::singleton().scheduleUpdateCaptureDevices();
         return CaptureSourceOrError({ "No AVAudioSessionCaptureDevice device"_s, MediaAccessDenialReason::PermissionDenied });
+    }
 
     auto source = adoptRef(*new CoreAudioCaptureSource(device, 0, WTF::move(hashSalts), pageIdentifier));
 #endif
@@ -134,6 +137,21 @@ void CoreAudioCaptureSourceFactory::endInterruption()
         });
     });
 }
+
+#if PLATFORM(IOS_FAMILY)
+void CoreAudioCaptureSourceFactory::audioSessionActiveStateChanged()
+{
+    // iOS stops the I/O unit when the audio session is deactivated.
+    ensureOnMainThread([] {
+        if (AudioSession::singleton().isActive())
+            return;
+
+        CoreAudioCaptureUnit::forEach([](auto& unit) {
+            unit.audioSessionWasDeactivated();
+        });
+    });
+}
+#endif
 
 void CoreAudioCaptureSourceFactory::scheduleReconfiguration()
 {
@@ -386,7 +404,7 @@ void CoreAudioCaptureSource::handleNewCurrentMicrophoneDevice(const CaptureDevic
     if (!isProducingData() || persistentID() == device.persistentId())
         return;
 
-    RELEASE_LOG_INFO(WebRTC, "CoreAudioCaptureSource switching from '%s' to '%s'", name().utf8().data(), device.label().utf8().data());
+    RELEASE_LOG_INFO(WebRTC, "CoreAudioCaptureSource switching from '%s' to '%s'", name(), device.label());
 
     setName(AtomString { device.label() });
     setPersistentId(device.persistentId());

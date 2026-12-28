@@ -63,6 +63,7 @@ enum class MediaProducerMediaState : uint32_t {
     HasStreamingActivity = 1 << 27,
     IsPromptingForWindowCapture = 1 << 28,
     IsPromptingForScreenCapture = 1 << 29,
+    HasProtectedMedia = 1 << 30,
 };
 using MediaProducerMediaStateFlags = OptionSet<MediaProducerMediaState>;
 
@@ -131,7 +132,7 @@ public:
 
     static bool isCapturing(MediaStateFlags state) { return state.containsAny(ActiveCaptureMask) || state.containsAny(MutedCaptureMask); }
 
-#if ENABLE(EXTENSION_CAPABILITIES)
+#if ENABLE(EXTENSION_MEDIA_CAPABILITIES)
     static bool needsMediaCapability(MediaStateFlags state)
     {
         if (state.contains(MediaProducerMediaState::IsPlayingAudio))

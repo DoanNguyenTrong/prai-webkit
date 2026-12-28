@@ -43,7 +43,7 @@ void TestWithValidator::didReceiveMessage(IPC::Connection& connection, IPC::Deco
     auto sharedPreferences = sharedPreferencesForWebProcess();
     UNUSED_VARIABLE(sharedPreferences);
     if (!sharedPreferences || !sharedPreferences->someOtherFeature) {
-        RELEASE_LOG_ERROR(IPC, "Message %s received by a disabled message receiver TestWithValidator", IPC::description(decoder.messageName()).characters());
+        RELEASE_LOG_ERROR(IPC, "Message %s received by a disabled message receiver TestWithValidator", IPC::description(decoder.messageName()));
         decoder.markInvalid();
         return;
     }
@@ -53,7 +53,7 @@ void TestWithValidator::didReceiveMessage(IPC::Connection& connection, IPC::Deco
     }
     if (decoder.messageName() == Messages::TestWithValidator::EnabledIfPassValidation::name()) {
         if (!ValidateFunction(decoder)) {
-            RELEASE_LOG_ERROR(IPC, "Message %s fails validation", IPC::description(decoder.messageName()).characters());
+            RELEASE_LOG_ERROR(IPC, "Message %s fails validation", IPC::description(decoder.messageName()));
             decoder.markInvalid();
             return;
         }
@@ -62,12 +62,12 @@ void TestWithValidator::didReceiveMessage(IPC::Connection& connection, IPC::Deco
     }
     if (decoder.messageName() == Messages::TestWithValidator::EnabledIfSomeFeatureEnabledAndPassValidation::name()) {
         if (!(sharedPreferences && sharedPreferences->someFeature)) {
-            RELEASE_LOG_ERROR(IPC, "Message %s received by a disabled message endpoint", IPC::description(decoder.messageName()).characters());
+            RELEASE_LOG_ERROR(IPC, "Message %s received by a disabled message endpoint", IPC::description(decoder.messageName()));
             decoder.markInvalid();
             return;
         }
         if (!ValidateFunction(decoder)) {
-            RELEASE_LOG_ERROR(IPC, "Message %s fails validation", IPC::description(decoder.messageName()).characters());
+            RELEASE_LOG_ERROR(IPC, "Message %s fails validation", IPC::description(decoder.messageName()));
             decoder.markInvalid();
             return;
         }
@@ -79,31 +79,8 @@ void TestWithValidator::didReceiveMessage(IPC::Connection& connection, IPC::Deco
         return;
     }
     UNUSED_PARAM(connection);
-    RELEASE_LOG_ERROR(IPC, "Unhandled message %s to %" PRIu64, IPC::description(decoder.messageName()).characters(), decoder.destinationID());
+    RELEASE_LOG_ERROR(IPC, "Unhandled message %s (%u) to %" PRIu64, IPC::description(decoder.messageName()), static_cast<unsigned>(decoder.messageName()), decoder.destinationID());
     decoder.markInvalid();
-}
-
-void TestWithValidator::sendCancelReply(IPC::Connection& connection, IPC::Decoder& decoder)
-{
-    ASSERT(decoder.messageReceiverName() == IPC::ReceiverName::TestWithValidator);
-    switch (decoder.messageName()) {
-    case IPC::MessageName::TestWithValidator_MessageWithReply: {
-        auto arguments = decoder.decode<typename Messages::TestWithValidator::MessageWithReply::Arguments>();
-        if (!arguments) [[unlikely]]
-            return;
-        auto replyID = decoder.decode<IPC::AsyncReplyID>();
-        if (!replyID) [[unlikely]]
-            return;
-        connection.sendAsyncReply<Messages::TestWithValidator::MessageWithReply>(*replyID
-            , IPC::AsyncReplyError<String>::create()
-            , IPC::AsyncReplyError<double>::create()
-        );
-        return;
-    }
-    default:
-        // No reply to send.
-        return;
-    }
 }
 
 } // namespace WebKit

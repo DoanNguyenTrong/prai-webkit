@@ -30,6 +30,7 @@
 
 #include "WebProcessMessages.h"
 #include "WebProcessPool.h"
+#include <WebCore/LegacySchemeRegistry.h>
 #include <WebCore/LocalizedStrings.h>
 #include <WebCore/PublicSuffixStore.h>
 #include <wtf/HashMap.h>
@@ -67,7 +68,7 @@ WebExtensionMatchPattern::URLSchemeSet& WebExtensionMatchPattern::supportedSchem
 
 bool WebExtensionMatchPattern::patternsMatchURL(const MatchPatternSet& matchPatterns, const URL& url)
 {
-    for (auto& matchPattern : matchPatterns) {
+    for (Ref matchPattern : matchPatterns) {
         if (matchPattern->matchesURL(url))
             return true;
     }
@@ -77,7 +78,7 @@ bool WebExtensionMatchPattern::patternsMatchURL(const MatchPatternSet& matchPatt
 
 bool WebExtensionMatchPattern::patternsMatchPattern(const MatchPatternSet& matchPatterns, const WebExtensionMatchPattern& otherPattern)
 {
-    for (auto& matchPattern : matchPatterns) {
+    for (Ref matchPattern : matchPatterns) {
         if (matchPattern->matchesPattern(otherPattern))
             return true;
     }
@@ -85,20 +86,22 @@ bool WebExtensionMatchPattern::patternsMatchPattern(const MatchPatternSet& match
     return false;
 }
 
-static HashMap<String, RefPtr<WebExtensionMatchPattern>>& NODELETE patternCache()
+NODELETE static HashMap<String, RefPtr<WebExtensionMatchPattern>>& patternCache()
 {
     static MainRunLoopNeverDestroyed<HashMap<String, RefPtr<WebExtensionMatchPattern>>> cache;
     return cache;
 }
 
-void WebExtensionMatchPattern::registerCustomURLScheme(String urlScheme)
+void WebExtensionMatchPattern::registerCustomURLScheme(const String& urlScheme)
 {
-    auto canonicalScheme = URLParser::maybeCanonicalizeScheme(String(urlScheme));
+    std::optional<String> canonicalScheme = URLParser::maybeCanonicalizeScheme(urlScheme);
     ASSERT(canonicalScheme);
 
     extensionSchemes().addVoid(canonicalScheme.value());
     validSchemes().addVoid(canonicalScheme.value());
     supportedSchemes().addVoid(canonicalScheme.value());
+
+    LegacySchemeRegistry::registerURLSchemeAsAllowingServiceWorkerClients(canonicalScheme.value());
 
     for (auto& pool : WebProcessPool::allProcessPools())
         pool->sendToAllProcesses(Messages::WebProcess::RegisterURLSchemeAsWebExtension(urlScheme));
@@ -198,7 +201,7 @@ WebExtensionMatchPattern::WebExtensionMatchPattern(const String& patternString, 
     UserContentURLPattern pattern { patternString };
 
     if (!pattern.scheme().isEmpty() && !isValidScheme(pattern.scheme())) {
-        outError = createError(Error::InvalidScheme, WEB_UI_FORMAT_STRING("\"%s\" cannot be parsed because the scheme \"%s\" is invalid.", "WKWebExtensionMatchPatternErrorInvalidScheme description for invalid scheme in the pattern", patternString.utf8().data(), pattern.scheme().utf8().data()));
+        outError = createError(Error::InvalidScheme, WEB_UI_FORMAT_STRING("\"%s\" cannot be parsed because the scheme \"%s\" is invalid.", "WKWebExtensionMatchPatternErrorInvalidScheme description for invalid scheme in the pattern", makeUTF8CString(patternString), makeUTF8CString(pattern.scheme())));
         return;
     }
 
@@ -210,19 +213,19 @@ WebExtensionMatchPattern::WebExtensionMatchPattern(const String& patternString, 
             break;
 
         case UserContentURLPattern::Error::MissingScheme:
-            outError = createError(Error::InvalidScheme, WEB_UI_FORMAT_STRING("\"%s\" cannot be parsed because it doesn't have a scheme.", "WKWebExtensionMatchPatternErrorInvalidScheme description for missing scheme in the pattern", patternString.utf8().data()));
+            outError = createError(Error::InvalidScheme, WEB_UI_FORMAT_STRING("\"%s\" cannot be parsed because it doesn't have a scheme.", "WKWebExtensionMatchPatternErrorInvalidScheme description for missing scheme in the pattern", makeUTF8CString(patternString)));
             break;
 
         case UserContentURLPattern::Error::MissingHost:
-            outError = createError(Error::InvalidHost, WEB_UI_FORMAT_STRING("\"%s\" cannot be parsed because it doesn't have a host.", "WKWebExtensionMatchPatternErrorInvalidHost description for missing host in the pattern", patternString.utf8().data()));
+            outError = createError(Error::InvalidHost, WEB_UI_FORMAT_STRING("\"%s\" cannot be parsed because it doesn't have a host.", "WKWebExtensionMatchPatternErrorInvalidHost description for missing host in the pattern", makeUTF8CString(patternString)));
             break;
 
         case UserContentURLPattern::Error::InvalidHost:
-            outError = createError(Error::InvalidHost, WEB_UI_FORMAT_STRING("\"%s\" cannot be parsed because the host \"%s\" is invalid.", "WKWebExtensionMatchPatternErrorInvalidHost description for invalid host in the pattern", patternString.utf8().data(), pattern.host().utf8().data()));
+            outError = createError(Error::InvalidHost, WEB_UI_FORMAT_STRING("\"%s\" cannot be parsed because the host \"%s\" is invalid.", "WKWebExtensionMatchPatternErrorInvalidHost description for invalid host in the pattern", makeUTF8CString(patternString), makeUTF8CString(pattern.host())));
             break;
 
         case UserContentURLPattern::Error::MissingPath:
-            outError = createError(Error::InvalidPath, WEB_UI_FORMAT_STRING("\"%s\" cannot be parsed because it doesn't have a path.", "WKWebExtensionMatchPatternErrorInvalidPath description for missing path in the pattern", patternString.utf8().data()));
+            outError = createError(Error::InvalidPath, WEB_UI_FORMAT_STRING("\"%s\" cannot be parsed because it doesn't have a path.", "WKWebExtensionMatchPatternErrorInvalidPath description for missing path in the pattern", makeUTF8CString(patternString)));
             break;
         }
 
@@ -247,7 +250,7 @@ WebExtensionMatchPattern::WebExtensionMatchPattern(const String& scheme, const S
     outError = nullptr;
 
     if (!isValidScheme(scheme)) {
-        outError = createError(Error::InvalidScheme, WEB_UI_FORMAT_STRING("Scheme \"%s\" is invalid.", "WKWebExtensionMatchPatternErrorInvalidScheme description for invalid scheme", scheme.utf8().data()));
+        outError = createError(Error::InvalidScheme, WEB_UI_FORMAT_STRING("Scheme \"%s\" is invalid.", "WKWebExtensionMatchPatternErrorInvalidScheme description for invalid scheme", makeUTF8CString(scheme)));
         return;
     }
 
@@ -261,16 +264,16 @@ WebExtensionMatchPattern::WebExtensionMatchPattern(const String& scheme, const S
             break;
 
         case UserContentURLPattern::Error::MissingScheme:
-            outError = createError(Error::InvalidScheme, WEB_UI_FORMAT_STRING("Scheme \"%s\" is invalid.", "WKWebExtensionMatchPatternErrorInvalidScheme description for missing scheme", scheme.utf8().data()));
+            outError = createError(Error::InvalidScheme, WEB_UI_FORMAT_STRING("Scheme \"%s\" is invalid.", "WKWebExtensionMatchPatternErrorInvalidScheme description for missing scheme", makeUTF8CString(scheme)));
             break;
 
         case UserContentURLPattern::Error::MissingHost:
         case UserContentURLPattern::Error::InvalidHost:
-            outError = createError(Error::InvalidHost, WEB_UI_FORMAT_STRING("Host \"%s\" is invalid.", "WKWebExtensionMatchPatternErrorInvalidHost description for invalid or missing host", host.utf8().data()));
+            outError = createError(Error::InvalidHost, WEB_UI_FORMAT_STRING("Host \"%s\" is invalid.", "WKWebExtensionMatchPatternErrorInvalidHost description for invalid or missing host", makeUTF8CString(host)));
             break;
 
         case UserContentURLPattern::Error::MissingPath:
-            outError = createError(Error::InvalidPath, WEB_UI_FORMAT_STRING("Path \"%s\" is invalid.", "WKWebExtensionMatchPatternErrorInvalidPath description for missing path", path.utf8().data()));
+            outError = createError(Error::InvalidPath, WEB_UI_FORMAT_STRING("Path \"%s\" is invalid.", "WKWebExtensionMatchPatternErrorInvalidPath description for missing path", makeUTF8CString(path)));
             break;
         }
 
@@ -360,7 +363,7 @@ bool WebExtensionMatchPattern::matchesAllHosts() const
     return isValid() && (m_matchesAllURLs || pattern().matchAllHosts());
 }
 
-bool WebExtensionMatchPattern::isValidScheme(String scheme)
+bool WebExtensionMatchPattern::isValidScheme(const String& scheme)
 {
     return !scheme.isEmpty() && validSchemes().contains(scheme);
 }
@@ -465,7 +468,7 @@ HashSet<String> toStrings(const WebExtensionMatchPattern::MatchPatternSet& match
     HashSet<String> stringsToReturn;
     stringsToReturn.reserveInitialCapacity(matchPatterns.size());
 
-    for (auto& pattern : matchPatterns)
+    for (Ref pattern : matchPatterns)
         stringsToReturn.add(pattern.get().string());
 
     return stringsToReturn;

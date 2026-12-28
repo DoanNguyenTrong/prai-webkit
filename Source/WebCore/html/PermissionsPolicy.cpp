@@ -35,6 +35,7 @@
 #include "OwnerPermissionsPolicyData.h"
 #include "Quirks.h"
 #include "SecurityOrigin.h"
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/text/MakeString.h>
 
@@ -55,6 +56,10 @@ static ASCIILiteral toFeatureNameForLogging(PermissionsPolicy::Feature feature)
         return "SpeakerSelection"_s;
     case PermissionsPolicy::Feature::DisplayCapture:
         return "DisplayCapture"_s;
+    case PermissionsPolicy::Feature::DeferredFetch:
+        return "DeferredFetch"_s;
+    case PermissionsPolicy::Feature::DeferredFetchMinimal:
+        return "DeferredFetchMinimal"_s;
     case PermissionsPolicy::Feature::Gamepad:
         return "Gamepad"_s;
     case PermissionsPolicy::Feature::Geolocation:
@@ -91,6 +96,12 @@ static ASCIILiteral toFeatureNameForLogging(PermissionsPolicy::Feature feature)
         return "PrivateToken"_s;
     case PermissionsPolicy::Feature::StorageAccess:
         return "StorageAccess"_s;
+    case PermissionsPolicy::Feature::LocalNetwork:
+        return "LocalNetwork"_s;
+    case PermissionsPolicy::Feature::LoopbackNetwork:
+        return "LoopbackNetwork"_s;
+    case PermissionsPolicy::Feature::CrossOriginIsolated:
+        return "CrossOriginIsolated"_s;
     case PermissionsPolicy::Feature::Invalid:
         return "Invalid"_s;
     }
@@ -98,99 +109,138 @@ static ASCIILiteral toFeatureNameForLogging(PermissionsPolicy::Feature feature)
     return ""_s;
 }
 
-static const HashMap<String, PermissionsPolicy::Feature>& featureTokenMap()
-{
-    static NeverDestroyed<HashMap<String, PermissionsPolicy::Feature>> featureTokenMap = HashMap<String, PermissionsPolicy::Feature> {
-        { "camera"_s, PermissionsPolicy::Feature::Camera },
-        { "microphone"_s, PermissionsPolicy::Feature::Microphone },
-        { "speaker-selection"_s, PermissionsPolicy::Feature::SpeakerSelection },
-        { "display-capture"_s, PermissionsPolicy::Feature::DisplayCapture },
-        { "gamepad"_s, PermissionsPolicy::Feature::Gamepad },
-        { "geolocation"_s, PermissionsPolicy::Feature::Geolocation },
-        { "payment"_s, PermissionsPolicy::Feature::Payment },
-        { "screen-wake-lock"_s, PermissionsPolicy::Feature::ScreenWakeLock },
-        { "sync-xhr"_s, PermissionsPolicy::Feature::SyncXHR },
-        { "fullscreen"_s, PermissionsPolicy::Feature::Fullscreen },
-        { "web-share"_s, PermissionsPolicy::Feature::WebShare },
-#if ENABLE(DEVICE_ORIENTATION)
-        { "gyroscope"_s, PermissionsPolicy::Feature::Gyroscope },
-        { "accelerometer"_s, PermissionsPolicy::Feature::Accelerometer },
-        { "magnetometer"_s, PermissionsPolicy::Feature::Magnetometer },
-#endif
-#if ENABLE(WEB_AUTHN)
-        { "publickey-credentials-get"_s, PermissionsPolicy::Feature::PublickeyCredentialsGetRule },
-        { "digital-credentials-get"_s, PermissionsPolicy::Feature::DigitalCredentialsGetRule },
-#endif
-#if ENABLE(WEBXR)
-        { "xr-spatial-tracking"_s, PermissionsPolicy::Feature::XRSpatialTracking },
-#endif
-        { "private-token"_s, PermissionsPolicy::Feature::PrivateToken },
-        { "storage-access"_s, PermissionsPolicy::Feature::StorageAccess },
-    };
-    return featureTokenMap;
-}
-
-template<WTF::Character CharacterType> constexpr bool isFeatureIdentifierCharacter(CharacterType c)
-{
-    return isASCIIAlphanumeric(c) || c == '-';
-}
-
 // https://w3c.github.io/webappsec-permissions-policy/#serialized-policy-directive
 static std::pair<PermissionsPolicy::Feature, StringView> readFeatureIdentifier(StringView value)
 {
     value = value.trim(isASCIIWhitespace<char16_t>);
 
-    // Consume the feature-identifier: 1*(ALPHA / DIGIT / "-")
-    size_t featureEnd = 0;
-    while (featureEnd < value.length() && isFeatureIdentifierCharacter(value[featureEnd]))
-        ++featureEnd;
+    PermissionsPolicy::Feature feature = PermissionsPolicy::Feature::Invalid;
+    StringView remainingValue;
 
-    if (!featureEnd)
-        return { PermissionsPolicy::Feature::Invalid, { } };
+    constexpr auto cameraToken { "camera"_s };
+    constexpr auto microphoneToken { "microphone"_s };
+    constexpr auto speakerSelectionToken { "speaker-selection"_s };
+    constexpr auto displayCaptureToken { "display-capture"_s };
+    constexpr auto deferredFetchToken { "deferred-fetch"_s };
+    constexpr auto deferredFetchMinimalToken { "deferred-fetch-minimal"_s };
+    constexpr auto gamepadToken { "gamepad"_s };
+    constexpr auto geolocationToken { "geolocation"_s };
+    constexpr auto paymentToken { "payment"_s };
+    constexpr auto screenWakeLockToken { "screen-wake-lock"_s };
+    constexpr auto syncXHRToken { "sync-xhr"_s };
+    constexpr auto fullscreenToken { "fullscreen"_s };
+    constexpr auto webShareToken { "web-share"_s };
+#if ENABLE(DEVICE_ORIENTATION)
+    constexpr auto gyroscopeToken { "gyroscope"_s };
+    constexpr auto accelerometerToken { "accelerometer"_s };
+    constexpr auto magnetometerToken { "magnetometer"_s };
+#endif
+#if ENABLE(WEB_AUTHN)
+    constexpr auto publickeyCredentialsGetRuleToken { "publickey-credentials-get"_s };
+    constexpr auto digitalCredentialsGetRuleToken { "digital-credentials-get"_s };
+#endif
+#if ENABLE(WEBXR)
+    constexpr auto xrSpatialTrackingToken { "xr-spatial-tracking"_s };
+#endif
+    constexpr auto privateTokenToken { "private-token"_s };
+    constexpr auto storageAccessToken { "storage-access"_s };
+    constexpr auto localNetworkToken { "local-network"_s };
+    constexpr auto loopbackNetworkToken { "loopback-network"_s };
+    constexpr auto crossOriginIsolatedToken { "cross-origin-isolated"_s };
 
-    auto featureToken = value.left(featureEnd);
-    auto feature = featureTokenMap().getOptional(featureToken.toStringWithoutCopying());
-    if (!feature)
-        return { PermissionsPolicy::Feature::Invalid, { } };
+    if (value.startsWith(cameraToken)) {
+        feature = PermissionsPolicy::Feature::Camera;
+        remainingValue = value.substring(cameraToken.length());
+    } else if (value.startsWith(microphoneToken)) {
+        feature = PermissionsPolicy::Feature::Microphone;
+        remainingValue = value.substring(microphoneToken.length());
+    } else if (value.startsWith(speakerSelectionToken)) {
+        feature = PermissionsPolicy::Feature::SpeakerSelection;
+        remainingValue = value.substring(speakerSelectionToken.length());
+    } else if (value.startsWith(displayCaptureToken)) {
+        feature = PermissionsPolicy::Feature::DisplayCapture;
+        remainingValue = value.substring(displayCaptureToken.length());
+    } else if (value.startsWith(deferredFetchMinimalToken)) {
+        feature = PermissionsPolicy::Feature::DeferredFetchMinimal;
+        remainingValue = value.substring(deferredFetchMinimalToken.length());
+    } else if (value.startsWith(deferredFetchToken)) {
+        feature = PermissionsPolicy::Feature::DeferredFetch;
+        remainingValue = value.substring(deferredFetchToken.length());
+    } else if (value.startsWith(gamepadToken)) {
+        feature = PermissionsPolicy::Feature::Gamepad;
+        remainingValue = value.substring(gamepadToken.length());
+    } else if (value.startsWith(geolocationToken)) {
+        feature = PermissionsPolicy::Feature::Geolocation;
+        remainingValue = value.substring(geolocationToken.length());
+    } else if (value.startsWith(paymentToken)) {
+        feature = PermissionsPolicy::Feature::Payment;
+        remainingValue = value.substring(paymentToken.length());
+    } else if (value.startsWith(screenWakeLockToken)) {
+        feature = PermissionsPolicy::Feature::ScreenWakeLock;
+        remainingValue = value.substring(screenWakeLockToken.length());
+    } else if (value.startsWith(syncXHRToken)) {
+        feature = PermissionsPolicy::Feature::SyncXHR;
+        remainingValue = value.substring(syncXHRToken.length());
+    } else if (value.startsWith(fullscreenToken)) {
+        feature = PermissionsPolicy::Feature::Fullscreen;
+        remainingValue = value.substring(fullscreenToken.length());
+    } else if (value.startsWith(webShareToken)) {
+        feature = PermissionsPolicy::Feature::WebShare;
+        remainingValue = value.substring(webShareToken.length());
+#if ENABLE(DEVICE_ORIENTATION)
+    } else if (value.startsWith(gyroscopeToken)) {
+        feature = PermissionsPolicy::Feature::Gyroscope;
+        remainingValue = value.substring(gyroscopeToken.length());
+    } else if (value.startsWith(accelerometerToken)) {
+        feature = PermissionsPolicy::Feature::Accelerometer;
+        remainingValue = value.substring(accelerometerToken.length());
+    } else if (value.startsWith(magnetometerToken)) {
+        feature = PermissionsPolicy::Feature::Magnetometer;
+        remainingValue = value.substring(magnetometerToken.length());
+#endif
+#if ENABLE(WEB_AUTHN)
+    } else if (value.startsWith(publickeyCredentialsGetRuleToken)) {
+        feature = PermissionsPolicy::Feature::PublickeyCredentialsGetRule;
+        remainingValue = value.substring(publickeyCredentialsGetRuleToken.length());
+    } else if (value.startsWith(digitalCredentialsGetRuleToken)) {
+        feature = PermissionsPolicy::Feature::DigitalCredentialsGetRule;
+        remainingValue = value.substring(digitalCredentialsGetRuleToken.length());
+#endif
+#if ENABLE(WEBXR)
+    } else if (value.startsWith(xrSpatialTrackingToken)) {
+        feature = PermissionsPolicy::Feature::XRSpatialTracking;
+        remainingValue = value.substring(xrSpatialTrackingToken.length());
+#endif
+    } else if (value.startsWith(privateTokenToken)) {
+        feature = PermissionsPolicy::Feature::PrivateToken;
+        remainingValue = value.substring(privateTokenToken.length());
+    } else if (value.startsWith(storageAccessToken)) {
+        feature = PermissionsPolicy::Feature::StorageAccess;
+        remainingValue = value.substring(storageAccessToken.length());
+    } else if (value.startsWith(loopbackNetworkToken)) {
+        feature = PermissionsPolicy::Feature::LoopbackNetwork;
+        remainingValue = value.substring(loopbackNetworkToken.length());
+    } else if (value.startsWith(localNetworkToken)) {
+        feature = PermissionsPolicy::Feature::LocalNetwork;
+        remainingValue = value.substring(localNetworkToken.length());
+    } else if (value.startsWith(crossOriginIsolatedToken)) {
+        feature = PermissionsPolicy::Feature::CrossOriginIsolated;
+        remainingValue = value.substring(crossOriginIsolatedToken.length());
+    }
 
-    // NOTE: The spec ABNF requires a whitespace (`RWS`) between `feature-identifier` and
-    // a required `allow-list`. Issue #146 of the  webappsec-permissions-policy spec points
-    // out that the ABNF does not match the definition of the "allow" attribute; the latter
-    // specifies that the allowlist may be empty, while the former does not.
-    if (featureEnd == value.length())
-        return { *feature,  { } };
-
-    // NOTE, ctd: However, if there is any non-whitespace character after `feature-identifier`,
-    // it must be separated from `feature-identifier` by a whitespace. E.g., "feature-name*"
-    // is not a valid `serialized-policy-directive`.
     // FIXME: webkit.org/b/274159.
     // Using colon as delimiter is no longer standard behavior. We should drop this,
     // update tests and use splitOnAsciiWhiteSpace to read feature identifier.
-    size_t whitespaceEnd;
-    bool sawColon = false;
-    for (whitespaceEnd = featureEnd; whitespaceEnd < value.length(); ++whitespaceEnd) {
-        if (isASCIIWhitespace(value[whitespaceEnd]))
-            continue;
+    if (remainingValue.startsWith(":"_s))
+        remainingValue = remainingValue.substring(1);
 
-        if (value[whitespaceEnd] == ':' && !sawColon) {
-            sawColon = true;
-            continue;
-        }
-
-        break;
-    }
-
-    if (whitespaceEnd == featureEnd)
-        return { PermissionsPolicy::Feature::Invalid, { } };
-
-    auto allowListToken = value.substring(whitespaceEnd);
-
-    return { *feature, allowListToken };
+    return { feature, remainingValue };
 }
 
 static ASCIILiteral defaultAllowlistValue(PermissionsPolicy::Feature feature)
 {
     switch (feature) {
+    case PermissionsPolicy::Feature::DeferredFetchMinimal:
     case PermissionsPolicy::Feature::Gamepad:
     case PermissionsPolicy::Feature::SyncXHR:
     case PermissionsPolicy::Feature::StorageAccess:
@@ -199,6 +249,7 @@ static ASCIILiteral defaultAllowlistValue(PermissionsPolicy::Feature feature)
     case PermissionsPolicy::Feature::Microphone:
     case PermissionsPolicy::Feature::SpeakerSelection:
     case PermissionsPolicy::Feature::DisplayCapture:
+    case PermissionsPolicy::Feature::DeferredFetch:
     case PermissionsPolicy::Feature::Geolocation:
     case PermissionsPolicy::Feature::Payment:
     case PermissionsPolicy::Feature::ScreenWakeLock:
@@ -217,6 +268,9 @@ static ASCIILiteral defaultAllowlistValue(PermissionsPolicy::Feature feature)
     case PermissionsPolicy::Feature::XRSpatialTracking:
 #endif
     case PermissionsPolicy::Feature::PrivateToken:
+    case PermissionsPolicy::Feature::LocalNetwork:
+    case PermissionsPolicy::Feature::LoopbackNetwork:
+    case PermissionsPolicy::Feature::CrossOriginIsolated:
         return "'self'"_s;
     case PermissionsPolicy::Feature::Invalid:
         return "'none'"_s;
@@ -294,7 +348,7 @@ static bool computeFeatureEnabled(PermissionsPolicy::Feature feature, const Docu
     // FIXME: Spec suggests generating violation report for Reporting API but we only add log now.
     if (!enabled && shouldReportViolation == PermissionsPolicy::ShouldReportViolation::Yes) {
         if (RefPtr window = document.window())
-            window->printErrorMessage(makeString("Permission policy '"_s, toFeatureNameForLogging(feature), "' check failed for document with origin '"_s, origin.toString(), "'."_s));
+            window->printErrorMessage(makeString("Permission policy '"_s, toFeatureNameForLogging(feature), "' check failed for document with origin '"_s, origin.toString(), "'."_s), MessageSource::Security);
     }
 
     return enabled;
@@ -320,7 +374,7 @@ static Allowlist parseAllowlist(StringView value, const SecurityOriginData& cont
             else if (equalIgnoringASCIICase(token, "'src'"_s))
                 allowedOrigins.add(targetOrigin);
             else {
-                URL url { { }, token.toString() };
+                URL url { { }, token.toString().impl() };
                 if (url.isValid()) {
                     auto origin = SecurityOriginData::fromURL(url);
                     if (!origin.isOpaque())
@@ -362,7 +416,7 @@ PermissionsPolicy::PolicyDirective PermissionsPolicy::processPermissionsPolicyAt
 }
 
 // https://w3c.github.io/webappsec-permissions-policy/#algo-get-feature-value-for-origin
-static bool NODELETE featureValueForOrigin(PermissionsPolicy::Feature feature, const PermissionsPolicy& documentPermissionsPolicy, const SecurityOriginData&)
+NODELETE static bool featureValueForOrigin(PermissionsPolicy::Feature feature, const PermissionsPolicy& documentPermissionsPolicy, const SecurityOriginData&)
 {
     // Declared policy is not implemented yet, so origin is unused.
     return documentPermissionsPolicy.inheritedPolicyValueForFeature(feature);
@@ -383,7 +437,8 @@ bool PermissionsPolicy::computeInheritedPolicyValueInContainer(Feature feature, 
         return false;
 
     auto containerPolicy = ownerPermissionsPolicy->containerPolicy;
-    if (auto iterator = containerPolicy.find(feature); iterator != containerPolicy.end())
+    Borrow borrowedContainerPolicy { containerPolicy };
+    if (auto iterator = borrowedContainerPolicy->find(feature); iterator != borrowedContainerPolicy->end())
         return iterator->value.matches(origin);
 
     return isFeatureAllowedByDefaultAllowlist(feature, origin, documentOrigin);
@@ -393,7 +448,7 @@ bool PermissionsPolicy::inheritedPolicyValueForFeature(Feature feature) const
 {
     ASSERT(feature != Feature::Invalid);
 
-    return m_inheritedPolicy.contains(feature);
+    return m_inheritedPolicy.get(static_cast<size_t>(feature));
 }
 
 // https://w3c.github.io/webappsec-permissions-policy/#algo-create-for-navigable
@@ -402,7 +457,7 @@ PermissionsPolicy::PermissionsPolicy(const Document& document)
     auto ownerPermissionsPolicy = document.ownerPermissionsPolicy();
     forEachFeature([&](auto feature) {
         if (computeInheritedPolicyValueInContainer(feature, ownerPermissionsPolicy, document.securityOrigin().data()))
-            m_inheritedPolicy.add(feature);
+            m_inheritedPolicy.set(static_cast<size_t>(feature));
     });
 }
 
@@ -410,8 +465,30 @@ PermissionsPolicy::PermissionsPolicy(const Document& document)
 PermissionsPolicy::PermissionsPolicy()
 {
     forEachFeature([&](auto feature) {
-        m_inheritedPolicy.add(feature);
+        m_inheritedPolicy.set(static_cast<size_t>(feature));
     });
+}
+
+std::array<uint64_t, PermissionsPolicy::ipcWordCount> PermissionsPolicy::enabledFeaturesForIPC() const
+{
+    std::array<uint64_t, ipcWordCount> words { };
+    for (size_t index : m_inheritedPolicy)
+        words[index / 64] |= 1ULL << (index % 64);
+    return words;
+}
+
+std::optional<PermissionsPolicy> PermissionsPolicy::fromEnabledFeaturesForIPC(std::array<uint64_t, ipcWordCount> words)
+{
+    InheritedPolicy inheritedPolicy;
+    for (size_t index = 0; index < ipcWordCount * 64; ++index) {
+        if (!(words[index / 64] & (1ULL << (index % 64))))
+            continue;
+        // A bit belonging to no feature can only be a sender bug.
+        if (index >= InheritedPolicy::size())
+            return std::nullopt;
+        inheritedPolicy.set(index);
+    }
+    return PermissionsPolicy { inheritedPolicy };
 }
 
 bool PermissionsPolicy::isFeatureEnabled(Feature feature, const Document& document, ShouldReportViolation shouldReportViolation)

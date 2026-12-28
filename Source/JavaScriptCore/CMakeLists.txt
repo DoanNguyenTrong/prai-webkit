@@ -110,8 +110,6 @@ set(JavaScriptCore_OBJECT_LUT_SOURCES
     runtime/RegExpPrototype.cpp
     runtime/RegExpStringIteratorPrototype.cpp
     runtime/SetPrototype.cpp
-    runtime/ShadowRealmObject.cpp
-    runtime/ShadowRealmPrototype.cpp
     runtime/StringConstructor.cpp
     runtime/StringPrototype.cpp
     runtime/SymbolConstructor.cpp
@@ -186,19 +184,69 @@ endif ()
 
 set(JavaScriptCore_SCRIPTS_SOURCES_DIR "${JAVASCRIPTCORE_DIR}/Scripts")
 
-# Globbing relies on the fact that generator-specific file names are prefixed with their directory.
 # Top-level scripts should have a file extension, since they are invoked during the build.
 
-set(JavaScriptCore_SCRIPTS_SOURCES_PATHS
-    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/*.pl
-    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/*.py
-    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/builtins*.py
+set(JavaScriptCore_SCRIPTS_SOURCES
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/UpdateContents.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/cssmin.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/generate-combined-inspector-json.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/generate-js-builtins.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/inline-and-minify-stylesheets-and-scripts.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/jsmin.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/lazywriter.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/make-js-file-arrays.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/xxd.pl
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/builtins_generate_combined_header.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/builtins_generate_combined_implementation.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/builtins_generate_internals_wrapper_header.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/builtins_generate_internals_wrapper_implementation.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/builtins_generate_separate_header.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/builtins_generate_separate_implementation.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/builtins_generate_wrapper_header.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/builtins_generate_wrapper_implementation.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/builtins_generator.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/builtins_model.py
+    ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/builtins_templates.py
     ${JavaScriptCore_SCRIPTS_SOURCES_DIR}/wkbuiltins/wkbuiltins.py
 )
 
-# The directory flattening performed below mirrors what the Mac port does with private headers.
+# JavaScriptCore_SCRIPTS_DIR is the framework's PrivateHeaders here, which is where
+# clients above WebKit look for the inspector protocol generator.
+if (USE_FRAMEWORK_BUNDLES)
+    list(APPEND JavaScriptCore_SCRIPTS_SOURCES
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/generate-inspector-protocol-bindings.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/cpp_generator.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/cpp_generator_templates.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_cpp_alternate_backend_dispatcher_header.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_cpp_backend_dispatcher_header.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_cpp_backend_dispatcher_implementation.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_cpp_frontend_dispatcher_header.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_cpp_frontend_dispatcher_implementation.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_cpp_protocol_types_header.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_cpp_protocol_types_implementation.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_js_backend_commands.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_objc_backend_dispatcher_header.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_objc_backend_dispatcher_implementation.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_objc_configuration_header.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_objc_configuration_implementation.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_objc_frontend_dispatcher_implementation.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_objc_header.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_objc_internal_header.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_objc_protocol_type_conversions_header.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_objc_protocol_type_conversions_implementation.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generate_objc_protocol_types_implementation.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generator.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/generator_templates.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/models.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/objc_generator.py
+        ${JAVASCRIPTCORE_DIR}/inspector/scripts/codegen/objc_generator_templates.py
+    )
+endif ()
 
-file(GLOB JavaScriptCore_SCRIPTS_SOURCES ${JavaScriptCore_SCRIPTS_SOURCES_PATHS})
+# WebInspectorUI reads InspectorBackendCommands.js from JavaScriptCore_SCRIPTS_DIR.
+list(APPEND JavaScriptCore_SCRIPTS_SOURCES ${JavaScriptCore_DERIVED_SOURCES_DIR}/inspector/InspectorBackendCommands.js)
+
+# The directory flattening performed below mirrors what the Mac port does with private headers.
 
 foreach (_file ${JavaScriptCore_SCRIPTS_SOURCES})
     get_filename_component(_script "${_file}" NAME)
@@ -235,12 +283,10 @@ set(LLINT_ASM
     llint/InPlaceInterpreter.asm
     llint/InPlaceInterpreter64.asm
     llint/LowLevelInterpreter.asm
-    llint/LowLevelInterpreter32_64.asm
     llint/LowLevelInterpreter64.asm
 )
 
 set(OFFLINE_ASM
-    offlineasm/arm.rb
     offlineasm/arm64.rb
     offlineasm/arm64e.rb
     offlineasm/asm.rb
@@ -290,8 +336,8 @@ add_custom_target(Bytecodes DEPENDS "${JavaScriptCore_DERIVED_SOURCES_DIR}/Bytec
 add_custom_command(
     OUTPUT ${JavaScriptCore_DERIVED_SOURCES_DIR}/JSCWebPreferenceOptions.h
     MAIN_DEPENDENCY ${JAVASCRIPTCORE_DIR}/Scripts/PreferencesTemplates/JSCWebPreferenceOptions.h.erb
-    DEPENDS ${WTF_SCRIPTS_DIR}/GeneratePreferences.rb ${WTF_SCRIPTS_DIR}/Preferences/UnifiedWebPreferences.yaml WTF_CopyPreferences
-    COMMAND ${Ruby_EXECUTABLE} ${WTF_SCRIPTS_DIR}/GeneratePreferences.rb --frontend JavaScriptCore --outputDir "${JavaScriptCore_DERIVED_SOURCES_DIR}" --template ${JAVASCRIPTCORE_DIR}/Scripts/PreferencesTemplates/JSCWebPreferenceOptions.h.erb ${WTF_SCRIPTS_DIR}/Preferences/UnifiedWebPreferences.yaml
+    DEPENDS ${WTF_SCRIPTS_DIR}/GeneratePreferences.rb ${WTF_SCRIPTS_DIR}/Preferences/UnifiedWebPreferences.yaml WTF_CopyPreferences ${WEB_PREFERENCES_ADDITIONS} ${WEBKITADDITIONS_HEADERS_DEPENDENCIES}
+    COMMAND ${Ruby_EXECUTABLE} ${WTF_SCRIPTS_DIR}/GeneratePreferences.rb --frontend JavaScriptCore --outputDir "${JavaScriptCore_DERIVED_SOURCES_DIR}" --template ${JAVASCRIPTCORE_DIR}/Scripts/PreferencesTemplates/JSCWebPreferenceOptions.h.erb ${WTF_SCRIPTS_DIR}/Preferences/UnifiedWebPreferences.yaml ${WEB_PREFERENCES_ADDITIONS}
     VERBATIM)
 add_custom_target(JSCWebPreferenceOptions DEPENDS "${JavaScriptCore_DERIVED_SOURCES_DIR}/JSCWebPreferenceOptions.h")
 
@@ -311,8 +357,6 @@ elseif (WTF_CPU_ARM64)
     else ()
         set(OFFLINE_ASM_BACKEND "ARM64")
     endif ()
-elseif (ARM_THUMB2_DETECTED)
-    set(OFFLINE_ASM_BACKEND "ARMv7")
 elseif (WTF_CPU_RISCV64)
     set(OFFLINE_ASM_BACKEND "RISCV64")
 endif ()
@@ -324,7 +368,7 @@ if (NOT ENABLE_JIT)
 endif ()
 
 add_custom_command(
-    OUTPUT ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcode.h ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcodeGenerated.h
+    OUTPUT ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcode.h ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcodeGenerated.h ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcodeUtils.h
     MAIN_DEPENDENCY ${JAVASCRIPTCORE_DIR}/b3/air/AirOpcode.opcodes
     DEPENDS ${JAVASCRIPTCORE_DIR}/b3/air/opcode_generator.rb
     COMMAND ${Ruby_EXECUTABLE} ${JAVASCRIPTCORE_DIR}/b3/air/opcode_generator.rb ${JAVASCRIPTCORE_DIR}/b3/air/AirOpcode.opcodes VERBATIM
@@ -334,6 +378,7 @@ add_custom_command(
 list(APPEND JavaScriptCore_HEADERS
     ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcode.h
     ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcodeGenerated.h
+    ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcodeUtils.h
 )
 
 add_custom_command(
@@ -386,11 +431,9 @@ set(JavaScriptCore_BUILTINS_SOURCES
     ${JAVASCRIPTCORE_DIR}/builtins/MapPrototype.js
     ${JAVASCRIPTCORE_DIR}/builtins/ObjectConstructor.js
     ${JAVASCRIPTCORE_DIR}/builtins/PromiseConstructor.js
-    ${JAVASCRIPTCORE_DIR}/builtins/PromiseOperations.js
     ${JAVASCRIPTCORE_DIR}/builtins/ProxyHelpers.js
     ${JAVASCRIPTCORE_DIR}/builtins/ReflectObject.js
     ${JAVASCRIPTCORE_DIR}/builtins/SetPrototype.js
-    ${JAVASCRIPTCORE_DIR}/builtins/ShadowRealmPrototype.js
     ${JAVASCRIPTCORE_DIR}/builtins/TypedArrayConstructor.js
     ${JAVASCRIPTCORE_DIR}/builtins/TypedArrayPrototype.js
     ${JAVASCRIPTCORE_DIR}/builtins/WrapForValidIteratorPrototype.js
@@ -433,7 +476,9 @@ set(LLIntSettingsExtractor_DEPENDENCIES
     WTF_CopyHeaders
     bmalloc_CopyHeaders
 )
+# Only used for local analysis; skip the normal post-link steps.
 set_property(TARGET LLIntSettingsExtractor PROPERTY SKIP_CODESIGN YES)
+set_property(TARGET LLIntSettingsExtractor PROPERTY SKIP_DSYM YES)
 WEBKIT_EXECUTABLE(LLIntSettingsExtractor)
 
 # LLIntSettingsExtractor target needs to have a direct or indirect
@@ -461,7 +506,9 @@ set(LLIntOffsetsExtractor_DEPENDENCIES
     WTF_CopyHeaders
     bmalloc_CopyHeaders
 )
+# Only used for local analysis; skip the normal post-link steps.
 set_property(TARGET LLIntOffsetsExtractor PROPERTY SKIP_CODESIGN YES)
+set_property(TARGET LLIntOffsetsExtractor PROPERTY SKIP_DSYM YES)
 WEBKIT_EXECUTABLE(LLIntOffsetsExtractor)
 
 # The build system will execute asm.rb every time LLIntOffsetsExtractor's mtime is newer than
@@ -587,7 +634,9 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     API/JSScriptRefPrivate.h
     API/JSStringRef.h
     API/JSStringRefCF.h
+    API/JSStringRefCPP.h
     API/JSStringRefPrivate.h
+    API/JSStringRefPtr.h
     API/JSTypedArray.h
     API/JSValue.h
     API/JSValueInternal.h
@@ -599,7 +648,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     API/JSWeakObjectMapRefInternal.h
     API/JSWeakObjectMapRefPrivate.h
     API/JSWeakPrivate.h
-    API/JSWeakValue.h
     API/OpaqueJSString.h
 
     API/glib/JSAPIWrapperGlobalObject.h
@@ -618,8 +666,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     assembler/ARM64Assembler.h
     assembler/ARM64EAssembler.h
     assembler/ARM64Registers.h
-    assembler/ARMv7Assembler.h
-    assembler/ARMv7Registers.h
     assembler/AbortReason.h
     assembler/AbstractMacroAssembler.h
     assembler/AllowMacroScratchRegisterUsage.h
@@ -636,11 +682,9 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     assembler/MacroAssembler.h
     assembler/MacroAssemblerARM64.h
     assembler/MacroAssemblerARM64E.h
-    assembler/MacroAssemblerARMv7.h
     assembler/MacroAssemblerCodeRef.h
     assembler/MacroAssemblerHelpers.h
     assembler/MacroAssemblerX86_64.h
-    assembler/MaxFrameExtentForSlowPathCall.h
     assembler/OSCheck.h
     assembler/Printer.h
     assembler/ProbeContext.h
@@ -652,16 +696,11 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     assembler/X86Assembler.h
     assembler/X86_64Registers.h
 
-    b3/air/AirAllocateRegistersByGraphColoring.h
-    b3/air/AirDisassembler.h
-    b3/B3CanonicalizePrePostIncrements.h
     b3/B3Common.h
-    b3/B3Compile.h
     b3/B3Type.h
     b3/B3ValueRep.h
     b3/testb3.h
 
-    builtins/BuiltinExecutables.h
     builtins/BuiltinNames.h
     builtins/BuiltinUtils.h
 
@@ -670,7 +709,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     bytecode/ArrayProfile.h
     bytecode/BytecodeBasicBlock.h
     bytecode/BytecodeConventions.h
-    bytecode/BytecodeGeneratorification.h
     bytecode/BytecodeIndex.h
     bytecode/BytecodeIntrinsicRegistry.h
     bytecode/CallEdge.h
@@ -682,11 +720,8 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     bytecode/CodeBlock.h
     bytecode/CodeBlockHash.h
     bytecode/CodeBlockInlines.h
-    bytecode/CodeBlockJettisoningWatchpoint.h
-    bytecode/CodeBlockWithJITType.h
     bytecode/CodeOrigin.h
     bytecode/CodeType.h
-    bytecode/ComplexGetStatus.h
     bytecode/DataFormat.h
     bytecode/DeferredCompilationCallback.h
     bytecode/DeferredSourceDump.h
@@ -698,17 +733,14 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     bytecode/ExitingJITType.h
     bytecode/ExitKind.h
     bytecode/ExpressionInfo.h
-    bytecode/ExpressionInfoInlines.h
     bytecode/HandlerInfo.h
     bytecode/ICStatusMap.h
     bytecode/InlineAccess.h
     bytecode/InlineCallFrame.h
-    bytecode/InlineCallFrameSet.h
     bytecode/Instruction.h
     bytecode/InstructionStream.h
     bytecode/InternalFunctionAllocationProfile.h
     bytecode/IterationModeMetadata.h
-    bytecode/JumpTable.h
     bytecode/LazyOperandValueProfile.h
     bytecode/LazyValueProfile.h
     bytecode/LineColumn.h
@@ -721,37 +753,24 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     bytecode/Opcode.h
     bytecode/OpcodeSize.h
     bytecode/Operands.h
-    bytecode/OperandsInlines.h
-    bytecode/ParseHash.h
-    bytecode/PolyProtoAccessChain.h
-    bytecode/PreciseJumpTargets.h
     bytecode/PropertyCondition.h
-    bytecode/PutByIdFlags.h
-    bytecode/ReduceWhitespace.h
     bytecode/SourceID.h
     bytecode/SpeculatedType.h
     bytecode/StructureSet.h
     bytecode/SuperSampler.h
-    bytecode/ToThisStatus.h
     bytecode/TrackedReferences.h
     bytecode/TypeLocation.h
-    bytecode/TypeLocationInlines.h
     bytecode/UnlinkedCodeBlock.h
     bytecode/UnlinkedEvalCodeBlock.h
-    bytecode/UnlinkedFunctionCodeBlock.h
     bytecode/UnlinkedFunctionExecutable.h
     bytecode/UnlinkedGlobalCodeBlock.h
     bytecode/UnlinkedMetadataTable.h
-    bytecode/UnlinkedModuleProgramCodeBlock.h
-    bytecode/UnlinkedProgramCodeBlock.h
     bytecode/ValueProfile.h
     bytecode/ValueRecovery.h
     bytecode/VariableWriteFireDetail.h
     bytecode/VariableWriteFireDetailInlines.h
     bytecode/VirtualRegister.h
     bytecode/Watchpoint.h
-
-    bytecompiler/StaticPropertyAnalysis.h
 
     debugger/Breakpoint.h
     debugger/Debugger.h
@@ -771,7 +790,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     dfg/DFGRegisteredStructure.h
     dfg/DFGRegisteredStructureSet.h
 
-    domjit/DOMJITAbstractHeap.h
     domjit/DOMJITCallDOMGetterSnippet.h
     domjit/DOMJITEffect.h
     domjit/DOMJITGetterSetter.h
@@ -787,7 +805,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     ftl/FTLLocation.h
     ftl/FTLOSREntry.h
     ftl/FTLRecoveryOpcode.h
-    ftl/FTLSaveRestore.h
     ftl/FTLSlowPathCallKey.h
     ftl/FTLStackmapArgumentList.h
     ftl/FTLThunks.h
@@ -809,6 +826,7 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     heap/CellContainerInlines.h
     heap/CellState.h
     heap/CollectionScope.h
+    heap/Collector.h
     heap/CollectorPhase.h
     heap/CompleteSubspace.h
     heap/CompleteSubspaceInlines.h
@@ -826,6 +844,7 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     heap/FullGCActivityCallback.h
     heap/GCActivityCallback.h
     heap/GCAssertions.h
+    heap/GCCompletionCallback.h
     heap/GCConductor.h
     heap/GCDeferralContext.h
     heap/GCIncomingRefCounted.h
@@ -838,21 +857,18 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     heap/GCSegmentedArray.h
     heap/GCSegmentedArrayInlines.h
     heap/Handle.h
-    heap/HandleBlock.h
     heap/HandleForward.h
-    heap/HandleSet.h
     heap/HandleTypes.h
     heap/Heap.h
     heap/HeapAnalyzer.h
     heap/HeapCell.h
     heap/HeapCellInlines.h
     heap/HeapCellType.h
-    heap/HeapFinalizerCallback.h
     heap/HeapInlines.h
     heap/HeapIterationScope.h
     heap/HeapObserver.h
+    heap/HeapProfiler.h
     heap/HeapSnapshotBuilder.h
-    heap/IncrementalSweeper.h
     heap/IsoCellSet.h
     heap/IsoHeapCellType.h
     heap/IsoInlinedHeapCellType.h
@@ -874,13 +890,14 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     heap/PreciseSubspace.h
     heap/RegisterState.h
     heap/RootMarkReason.h
-    heap/RunningScope.h
     heap/SlotVisitor.h
     heap/SlotVisitorInlines.h
     heap/SlotVisitorMacros.h
     heap/Strong.h
+    heap/StrongBlock.h
     heap/StrongForward.h
     heap/StrongInlines.h
+    heap/StrongSet.h
     heap/Subspace.h
     heap/SubspaceInlines.h
     heap/Synchronousness.h
@@ -942,26 +959,21 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     interpreter/CalleeBits.h
     interpreter/CallFrame.h
     interpreter/CallFrameInlines.h
-    interpreter/CheckpointOSRExitSideState.h
     interpreter/CLoopStack.h
     interpreter/CLoopStackInlines.h
     interpreter/EntryFrame.h
     interpreter/FrameTracers.h
     interpreter/Interpreter.h
     interpreter/MicrotaskCall.h
-    interpreter/MicrotaskCallInlines.h
     interpreter/ProtoCallFrame.h
     interpreter/ProtoCallFrameInlines.h
     interpreter/Register.h
     interpreter/RegisterInlines.h
     interpreter/ShadowChicken.h
-    interpreter/ShadowChickenInlines.h
     interpreter/StackVisitor.h
     interpreter/VMEntryRecord.h
 
     jit/AssemblyHelpers.h
-    jit/AssemblyHelpersSpoolers.h
-    jit/BaselineJITRegisters.h
     jit/CallFrameShuffleData.h
     jit/CCallHelpers.h
     jit/ExecutableAllocator.h
@@ -971,7 +983,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     jit/GPRInfo.h
     jit/JITAllocator.h
     jit/JITCode.h
-    jit/JITCodeMap.h
     jit/JITCompilation.h
     jit/JITCompilationEffort.h
     jit/JITCompilationMode.h
@@ -989,11 +1000,9 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     jit/RegisterSet.h
     jit/SIMDInfo.h
     jit/SIMDShuffle.h
-    jit/SimpleRegisterAllocator.h
     jit/ScratchRegisterAllocator.h
     jit/Snippet.h
     jit/SnippetParams.h
-    jit/SnippetReg.h
     jit/SnippetSlowPathCalls.h
     jit/SpillRegistersMode.h
     jit/TagRegistersMode.h
@@ -1003,8 +1012,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     llint/InPlaceInterpreter.h
     llint/LLIntCLoop.h
     llint/LLIntCommon.h
-    llint/LLIntEntrypoint.h
-    llint/LLIntExceptions.h
     llint/LLIntOfflineAsmConfig.h
     llint/LLIntOpcode.h
     llint/LLIntPCRanges.h
@@ -1020,14 +1027,13 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     parser/ParserModes.h
     parser/ParserTokens.h
     parser/ResultType.h
+    parser/SourceCharacters.h
     parser/SourceCode.h
     parser/SourceProvider.h
-    parser/SourceProviderCache.h
     parser/SourceProviderCacheItem.h
-    parser/SourceTaintedOrigin.h
+    parser/SourceTaintedness.h
     parser/UnlinkedSourceCode.h
     parser/VariableEnvironment.h
-    parser/VariableEnvironmentInlines.h
 
     profiler/ProfilerBytecode.h
     profiler/ProfilerBytecodeSequence.h
@@ -1057,6 +1063,7 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/ArrayConstructor.h
     runtime/ArrayConventions.h
     runtime/ArrayIteratorPrototype.h
+    runtime/ArrayIteratorPrototypeInlines.h
     runtime/ArrayPrototype.h
     runtime/ArrayStorage.h
     runtime/ArrayStorageInlines.h
@@ -1065,20 +1072,15 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/AuxiliaryBarrierInlines.h
     runtime/BasicBlockLocation.h
     runtime/BatchedTransitionOptimizer.h
-    runtime/BigInt64Array.h
-    runtime/BigIntConstructor.h
     runtime/BigInteger.h
     runtime/BigIntObject.h
     runtime/BigIntPrototype.h
-    runtime/BigUint64Array.h
     runtime/BooleanObject.h
-    runtime/BooleanPrototype.h
     runtime/BrandedStructure.h
     runtime/BufferMemoryHandle.h
     runtime/Butterfly.h
     runtime/ButterflyInlines.h
     runtime/ButterflyInlinesLight.h
-    runtime/BytecodeCacheError.h
     runtime/CachePayload.h
     runtime/CacheableIdentifier.h
     runtime/CacheableIdentifierInlines.h
@@ -1094,7 +1096,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/CloneSerializerBase.h
     runtime/ClonedArguments.h
     runtime/CodeSpecializationKind.h
-    runtime/CommonIdentifiers.h
     runtime/CompilationResult.h
     runtime/Completion.h
     runtime/Concurrency.h
@@ -1106,21 +1107,18 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/ConstructAbility.h
     runtime/ConstructData.h
     runtime/ConstructorKind.h
-    runtime/ControlFlowProfiler.h
     runtime/CrossTaskToken.h
     runtime/CustomGetterSetter.h
     runtime/CyclicModuleRecord.h
     runtime/DOMAnnotation.h
     runtime/DataView.h
     runtime/DateInstance.h
-    runtime/DateInstanceCache.h
     runtime/DeferredWorkTimer.h
     runtime/DeferTermination.h
     runtime/DefinePropertyAttributes.h
     runtime/DeletePropertySlot.h
     runtime/DirectArguments.h
     runtime/DirectArgumentsOffset.h
-    runtime/DirectEvalExecutable.h
     runtime/DisallowScope.h
     runtime/DisallowVMEntry.h
     runtime/DOMAttributeGetterSetter.h
@@ -1140,26 +1138,20 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/Exception.h
     runtime/ExceptionEventLocation.h
     runtime/ExceptionExpectation.h
-    runtime/ExceptionFuzz.h
     runtime/ExceptionHelpers.h
     runtime/ExceptionScope.h
     runtime/ExecutableBase.h
     runtime/ExecutableBaseInlines.h
     runtime/Float16Array.h
     runtime/Float32Array.h
-    runtime/Float64Array.h
     runtime/Forward.h
     runtime/FunctionConstructor.h
     runtime/FunctionExecutable.h
-    runtime/FunctionExecutableDump.h
     runtime/FunctionHasExecutedCache.h
     runtime/FunctionPrototype.h
     runtime/FunctionRareData.h
     runtime/FuzzerAgent.h
     runtime/Gate.h
-    runtime/GeneratorFunctionConstructor.h
-    runtime/GeneratorFunctionPrototype.h
-    runtime/GeneratorPrototype.h
     runtime/GenericArgumentsImpl.h
     runtime/GenericArgumentsImplInlines.h
     runtime/GenericOffset.h
@@ -1175,16 +1167,15 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/ISO8601.h
     runtime/Identifier.h
     runtime/IdentifierInlines.h
+    runtime/Identifiers.h
     runtime/ImplementationVisibility.h
     runtime/ImportMap.h
     runtime/IndexingHeader.h
     runtime/IndexingType.h
     runtime/IndexingTypeInlines.h
-    runtime/IndirectEvalExecutable.h
     runtime/InferredValue.h
     runtime/InitializeThreading.h
     runtime/InlineAttribute.h
-    runtime/Int16Array.h
     runtime/Int32Array.h
     runtime/Int8Array.h
     runtime/InternalFunction.h
@@ -1193,18 +1184,16 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/IterationKind.h
     runtime/IteratorOperations.h
     runtime/JSArray.h
-    runtime/JSArrayBufferConstructor.h
-    runtime/JSArrayBufferPrototype.h
     runtime/JSArrayBufferView.h
     runtime/JSArrayBufferViewInlines.h
     runtime/JSArrayBufferViewInlinesLight.h
     runtime/JSArrayInlines.h
     runtime/JSArrayIterator.h
+    runtime/JSArrayIteratorInlines.h
     runtime/JSArrayBuffer.h
     runtime/JSBigInt.h
     runtime/JSBigIntInlines.h
     runtime/JSBoundFunction.h
-    runtime/JSCBytecodeCacheVersion.h
     runtime/JSCConfig.h
     runtime/JSCInlines.h
     runtime/JSCJSValue.h
@@ -1220,26 +1209,20 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/JSCellButterfly.h
     runtime/JSCellInlines.h
     runtime/JSPIContext.h
-    runtime/JSPIContextInlines.h
     runtime/JSCPtrTag.h
     runtime/JSCTimeZone.h
     runtime/JSCustomGetterFunction.h
     runtime/JSCustomSetterFunction.h
     runtime/JSDataView.h
-    runtime/JSDataViewPrototype.h
     runtime/JSDateMath.h
     runtime/JSDestructibleObject.h
     runtime/JSDestructibleObjectHeapCellType.h
     runtime/JSEmbedderArrayLike.h
     runtime/JSExportMacros.h
-    runtime/JSFloat16Array.h
-    runtime/JSFloat32Array.h
-    runtime/JSFloat64Array.h
     runtime/JSFunction.h
     runtime/JSFunctionInlines.h
     runtime/JSFunctionWithFields.h
     runtime/JSGenerator.h
-    runtime/JSGeneratorFunction.h
     runtime/JSGenericTypedArrayView.h
     runtime/JSGenericTypedArrayViewConstructor.h
     runtime/JSGenericTypedArrayViewInlines.h
@@ -1252,9 +1235,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/JSGlobalObjectInlines.h
     runtime/JSGlobalProxy.h
     runtime/JSGlobalProxyInlines.h
-    runtime/JSInt16Array.h
-    runtime/JSInt32Array.h
-    runtime/JSInt8Array.h
     runtime/JSInternalFieldObjectImpl.h
     runtime/JSIteratorPrototype.h
     runtime/JSLexicalEnvironment.h
@@ -1266,11 +1246,9 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/MapIteratorPrototype.h
     runtime/MapIteratorPrototypeInlines.h
     runtime/JSMicrotask.h
-    runtime/JSModuleEnvironment.h
-    runtime/JSModuleNamespaceObject.h
     runtime/JSModuleRecord.h
     runtime/JSNativeStdFunction.h
-    runtime/JSONAtomStringCache.h
+    runtime/JSONCache.h
     runtime/JSObject.h
     runtime/JSObjectInlines.h
     runtime/JSONObject.h
@@ -1279,10 +1257,8 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/JSPromise.h
     runtime/JSPromiseConstructor.h
     runtime/JSPropertyNameEnumerator.h
-    runtime/JSRemoteFunction.h
     runtime/JSRunLoopTimer.h
     runtime/JSScope.h
-    runtime/JSScopeInlines.h
     runtime/JSSegmentedVariableObject.h
     runtime/JSSentinel.h
     runtime/JSSentinelInlines.h
@@ -1296,21 +1272,12 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/JSSourceCodeInlines.h
     runtime/JSString.h
     runtime/JSStringInlines.h
-    runtime/JSStringIterator.h
     runtime/JSStringIteratorInlines.h
     runtime/JSStringJoiner.h
     runtime/JSSymbolTableObject.h
-    runtime/JSTemplateObjectDescriptor.h
     runtime/JSType.h
     runtime/JSTypeInfo.h
-    runtime/JSTypedArrayConstructors.h
-    runtime/JSTypedArrayPrototypes.h
-    runtime/JSTypedArrayViewPrototype.h
     runtime/JSTypedArrays.h
-    runtime/JSUint16Array.h
-    runtime/JSUint32Array.h
-    runtime/JSUint8Array.h
-    runtime/JSUint8ClampedArray.h
     runtime/JSWithScope.h
     runtime/JSWrapperObject.h
     runtime/KeyAtomStringCache.h
@@ -1325,7 +1292,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/MarkedVector.h
     runtime/MatchResult.h
     runtime/MathCommon.h
-    runtime/MathObject.h
     runtime/MegamorphicCache.h
     runtime/MemoryMode.h
     runtime/MemoryStatistics.h
@@ -1336,18 +1302,15 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/ModuleLoaderPayload.h
     runtime/ModuleLoadingContext.h
     runtime/ModuleMap.h
-    runtime/ModuleProgramExecutable.h
     runtime/ModuleRegistryEntry.h
     runtime/NativeCallee.h
-    runtime/NativeCalleeRegistry.h
     runtime/NativeExecutable.h
     runtime/NativeFunction.h
+    runtime/NonLatin1SingleCharacterStringCache.h
     runtime/NullGetterFunction.h
     runtime/NullSetterFunction.h
     runtime/NumberObject.h
-    runtime/NumberPrototype.h
     runtime/NumericStrings.h
-    runtime/ObjectAdaptiveStructureWatchpoint.h
     runtime/ObjectConstructor.h
     runtime/ObjectInitializationScope.h
     runtime/ObjectPrototype.h
@@ -1356,31 +1319,24 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/Options.h
     runtime/OptionsList.h
     runtime/PageCount.h
-    runtime/ParseInt.h
     runtime/PinballCompletion.h
     runtime/PrivateFieldPutKind.h
     runtime/PrivateName.h
     runtime/ProfilerSupport.h
-    runtime/ProgramExecutable.h
     runtime/PropertyDescriptor.h
     runtime/PropertyName.h
     runtime/PropertyNameArray.h
-    runtime/PropertyNameInlines.h
     runtime/PropertyOffset.h
     runtime/PropertySlot.h
     runtime/PropertyStorage.h
     runtime/PropertyTable.h
     runtime/Protect.h
     runtime/PrototypeKey.h
-    runtime/ProxyConstructor.h
     runtime/ProxyObject.h
-    runtime/ProxyRevoke.h
     runtime/PureNaN.h
     runtime/PutDirectIndexMode.h
     runtime/PutPropertySlot.h
-    runtime/ReflectObject.h
     runtime/RegExp.h
-    runtime/RegExpCache.h
     runtime/RegExpCachedResult.h
     runtime/RegExpGlobalData.h
     runtime/RegExpInlines.h
@@ -1400,22 +1356,16 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/ScriptExecutable.h
     runtime/ScriptFetchParameters.h
     runtime/ScriptFetcher.h
-    runtime/ShadowRealmConstructor.h
-    runtime/ShadowRealmObject.h
-    runtime/ShadowRealmPrototype.h
     runtime/SideDataRepository.h
-    runtime/SimpleTypedArrayController.h
     runtime/SlowPathFunction.h
     runtime/SmallStrings.h
     runtime/SourceOrigin.h
     runtime/SparseArrayValueMap.h
-    runtime/StableSort.h
     runtime/StackAlignment.h
     runtime/StackFrame.h
     runtime/StackManager.h
     runtime/StackManagerInlines.h
     runtime/StopTheWorldCallback.h
-    runtime/StringIteratorPrototype.h
     runtime/StringObject.h
     runtime/StringPrototype.h
     runtime/StringReplaceCache.h
@@ -1434,48 +1384,20 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/StructuredCloneTags.h
     runtime/SubspaceAccess.h
     runtime/Symbol.h
-    runtime/SymbolConstructor.h
-    runtime/SymbolObject.h
     runtime/SymbolPrototype.h
     runtime/SymbolTable.h
-    runtime/SymbolTableOrScopeDepth.h
     runtime/SyntheticModuleRecord.h
     runtime/TemplateObjectDescriptor.h
     runtime/TemporalCalendar.h
     runtime/TemporalDuration.h
-    runtime/TemporalDurationConstructor.h
-    runtime/TemporalDurationPrototype.h
-    runtime/TemporalInstant.h
-    runtime/TemporalInstantConstructor.h
-    runtime/TemporalInstantPrototype.h
     runtime/TemporalNow.h
     runtime/TemporalObject.h
-    runtime/TemporalPlainDate.h
-    runtime/TemporalPlainDateConstructor.h
-    runtime/TemporalPlainDatePrototype.h
-    runtime/TemporalPlainDateTime.h
-    runtime/TemporalPlainDateTimeConstructor.h
-    runtime/TemporalPlainDateTimePrototype.h
-    runtime/TemporalPlainMonthDay.h
-    runtime/TemporalPlainMonthDayConstructor.h
-    runtime/TemporalPlainMonthDayPrototype.h
-    runtime/TemporalPlainTime.h
-    runtime/TemporalPlainTimeConstructor.h
-    runtime/TemporalPlainTimePrototype.h
-    runtime/TemporalPlainYearMonth.h
-    runtime/TemporalPlainYearMonthConstructor.h
-    runtime/TemporalPlainYearMonthPrototype.h
-    runtime/TemporalZonedDateTime.h
-    runtime/TemporalZonedDateTimeConstructor.h
-    runtime/TemporalZonedDateTimePrototype.h
     runtime/TestRunnerUtils.h
     runtime/ThrowScope.h
     runtime/ToNativeFromValue.h
     runtime/TypeError.h
     runtime/TypeInfoBlob.h
     runtime/TypeLocationCache.h
-    runtime/TypeProfiler.h
-    runtime/TypeProfilerLog.h
     runtime/TypedArrayAdaptersForwardDeclarations.h
     runtime/TypedArrayAdaptors.h
     runtime/TypedArrayController.h
@@ -1498,15 +1420,12 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/VMThreadContext.h
     runtime/VMTraps.h
     runtime/VMTrapsInlines.h
-    runtime/WaiterListManager.h
     runtime/Watchdog.h
     runtime/WeakGCHashTable.h
     runtime/WeakGCMap.h
     runtime/WeakGCMapInlines.h
     runtime/WeakGCSet.h
     runtime/WeakGCSetInlines.h
-    runtime/WeakSetConstructor.h
-    runtime/WeakSetPrototype.h
     runtime/WriteBarrier.h
     runtime/WriteBarrierInlines.h
 
@@ -1516,17 +1435,14 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/temporal/core/DurationArithmetic.h
     runtime/temporal/core/ISOArithmetic.h
     runtime/temporal/core/InstantCore.h
-    runtime/temporal/core/PlainDateTimeCore.h
-    runtime/temporal/core/Rounding.h
     runtime/temporal/core/TemporalCoreTypes.h
     runtime/temporal/core/TemporalEnums.h
-    runtime/temporal/core/TimeZoneICUBridge.h
-    runtime/temporal/core/ZonedDateTimeCore.h
 
     tools/Integrity.h
     tools/IntegrityInlines.h
     tools/LLVMProfiling.h
     tools/SourceProfiler.h
+    tools/SourceProfilerTypes.h
 
     wasm/WasmAddressType.h
     wasm/WasmBaselineData.h
@@ -1535,7 +1451,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     wasm/WasmCallee.h
     wasm/WasmCalleeGroup.h
     wasm/WasmCallingConvention.h
-    wasm/WasmCapabilities.h
     wasm/WasmCompilationMode.h
     wasm/WasmContext.h
     wasm/WasmCreationMode.h
@@ -1555,7 +1470,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     wasm/WasmMemoryInformation.h
     wasm/WasmModule.h
     wasm/WasmModuleInformation.h
-    wasm/WasmName.h
     wasm/WasmNameSection.h
     wasm/WasmOSREntryData.h
     wasm/WasmOpcodeOrigin.h
@@ -1567,7 +1481,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     wasm/WasmStreamingCompiler.h
     wasm/WasmStreamingParser.h
     wasm/WasmTable.h
-    wasm/WasmThunks.h
     wasm/WasmTierUpCount.h
     wasm/WasmTypeDefinition.h
     wasm/WasmTypeDefinitionInlines.h
@@ -1587,7 +1500,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     wasm/js/JSWebAssembly.h
     wasm/js/JSWebAssemblyGlobal.h
     wasm/js/JSWebAssemblyInstance.h
-    wasm/js/JSWebAssemblyLinkError.h
     wasm/js/JSWebAssemblyMemory.h
     wasm/js/JSWebAssemblyModule.h
     wasm/js/JSWebAssemblyStreamingContext.h
@@ -1600,8 +1512,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     wasm/js/WebAssemblyFunction.h
     wasm/js/WebAssemblyFunctionBase.h
     wasm/js/WebAssemblyGCStructure.h
-    wasm/js/WebAssemblyLinkErrorConstructor.h
-    wasm/js/WebAssemblyLinkErrorPrototype.h
     wasm/js/WebAssemblyModuleRecord.h
     wasm/js/WebAssemblySuspendingConstructor.h
     wasm/js/WebAssemblySuspendingPrototype.h
@@ -1613,7 +1523,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     yarr/YarrFlags.h
     yarr/YarrInterpreter.h
     yarr/YarrJIT.h
-    yarr/YarrMatchingContextHolder.h
     yarr/YarrParser.h
     yarr/YarrPattern.h
     yarr/YarrUnicodeProperties.h
@@ -1622,6 +1531,28 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
 if (USE_INSPECTOR_SOCKET_SERVER)
     list(APPEND JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
         API/JSRemoteInspectorServer.h
+    )
+endif ()
+
+if (ENABLE_JAVASCRIPTCORE_TOOLS)
+    list(APPEND JavaScriptCore_PRIVATE_INCLUDE_DIRECTORIES
+        "${JAVASCRIPTCORE_DIR}/corpse"
+    )
+    list(APPEND JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
+        corpse/CorpseAddress.h
+        corpse/CorpseByteParser.h
+        corpse/CorpseClient.h
+        corpse/CorpseError.h
+        corpse/CorpseExportsTrie.h
+        corpse/CorpseMemory.h
+        corpse/CorpseMemoryPtr.h
+        corpse/CorpseMemorySpan.h
+        corpse/CorpseProcess.h
+        corpse/CorpseRegion.h
+        corpse/CorpseSnapshot.h
+        corpse/CorpseSymbol.h
+        corpse/CorpseTaskHandle.h
+        corpse/CorpseThread.h
     )
 endif ()
 
@@ -1727,11 +1658,16 @@ set(JavaScriptCore_INSPECTOR_DOMAINS
     ${JAVASCRIPTCORE_DIR}/inspector/protocol/Worker.json
 )
 
+set(_platform_defines_file_arg)
+if (WEBKIT_PLATFORM_FEATURE_DEFINES_FILE)
+    set(_platform_defines_file_arg --defines-file ${WEBKIT_PLATFORM_FEATURE_DEFINES_FILE})
+endif ()
+
 add_custom_command(
-    OUTPUT ${JavaScriptCore_DERIVED_SOURCES_DIR}/CombinedDomains.json
+    OUTPUT ${JavaScriptCore_SCRIPTS_DIR}/CombinedDomains.json
     MAIN_DEPENDENCY ${JavaScriptCore_SCRIPTS_DIR}/generate-combined-inspector-json.py
-    DEPENDS ${JavaScriptCore_INSPECTOR_DOMAINS}
-    COMMAND ${PYTHON_EXECUTABLE} ${JavaScriptCore_SCRIPTS_DIR}/generate-combined-inspector-json.py ${JavaScriptCore_INSPECTOR_DOMAINS} "${FEATURE_DEFINES_WITH_SPACE_SEPARATOR}" > ${JavaScriptCore_DERIVED_SOURCES_DIR}/CombinedDomains.json
+    DEPENDS ${JavaScriptCore_INSPECTOR_DOMAINS} ${WEBKIT_PLATFORM_FEATURE_DEFINES_FILE}
+    COMMAND ${PYTHON_EXECUTABLE} ${JavaScriptCore_SCRIPTS_DIR}/generate-combined-inspector-json.py ${_platform_defines_file_arg} ${JavaScriptCore_INSPECTOR_DOMAINS} "${FEATURE_DEFINES_WITH_SPACE_SEPARATOR}" > ${JavaScriptCore_SCRIPTS_DIR}/CombinedDomains.json
     VERBATIM)
 
 # Inspector Backend Dispatchers, Frontend Dispatchers, Type Builders
@@ -1745,9 +1681,9 @@ add_custom_command(
            ${JavaScriptCore_DERIVED_SOURCES_DIR}/inspector/InspectorProtocolObjects.cpp
            ${JavaScriptCore_DERIVED_SOURCES_DIR}/inspector/InspectorProtocolObjects.h
            ${JavaScriptCore_DERIVED_SOURCES_DIR}/inspector/InspectorBackendCommands.js
-    MAIN_DEPENDENCY ${JavaScriptCore_DERIVED_SOURCES_DIR}/CombinedDomains.json
+    MAIN_DEPENDENCY ${JavaScriptCore_SCRIPTS_DIR}/CombinedDomains.json
     DEPENDS ${JavaScriptCore_INSPECTOR_PROTOCOL_SCRIPTS}
-    COMMAND ${PYTHON_EXECUTABLE} ${JavaScriptCore_INSPECTOR_SCRIPTS_DIR}/generate-inspector-protocol-bindings.py --outputDir "${JavaScriptCore_DERIVED_SOURCES_DIR}/inspector" --framework JavaScriptCore ${JavaScriptCore_DERIVED_SOURCES_DIR}/CombinedDomains.json
+    COMMAND ${PYTHON_EXECUTABLE} ${JavaScriptCore_INSPECTOR_SCRIPTS_DIR}/generate-inspector-protocol-bindings.py --outputDir "${JavaScriptCore_DERIVED_SOURCES_DIR}/inspector" --framework JavaScriptCore ${JavaScriptCore_SCRIPTS_DIR}/CombinedDomains.json
     VERBATIM)
 
 set(JavaScriptCore_INTERFACE_LIBRARIES JavaScriptCore)
@@ -1783,17 +1719,22 @@ if (COMPILER_IS_GCC_OR_CLANG)
 endif ()
 
 WEBKIT_COPY_FILES(JavaScriptCore_CopyHeaders
-    PRUNE_STALE
     DESTINATION ${JavaScriptCore_HEADERS_DIR}
     FILES ${JavaScriptCore_PUBLIC_FRAMEWORK_HEADERS}
     FLATTENED
 )
 WEBKIT_SYMLINK_FILES(JavaScriptCore_CopyPrivateHeaders
-    PRUNE_STALE
     DESTINATION ${JavaScriptCore_PRIVATE_HEADERS_DIR}
     FILES ${JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS}
     FLATTENED
 )
+if (APPLE)
+    # JavaScriptCore_Private.modulemap's umbrella is PrivateHeaders.
+    WEBKIT_ADD_UMBRELLA_INVALIDATION_HEADER(JavaScriptCore_CopyPrivateHeaders
+        DESTINATION ${JavaScriptCore_PRIVATE_HEADERS_DIR}
+        FILES ${JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS}
+    )
+endif ()
 
 add_dependencies(JavaScriptCore_CopyPrivateHeaders Bytecodes JSCBuiltins JSCWebPreferenceOptions)
 
@@ -1865,7 +1806,7 @@ endif ()
 
 WEBKIT_ADD_PREFIX_HEADER(JavaScriptCore JavaScriptCorePrefix.h PREFIX_LANGUAGES CXX)
 
-if (NOT "${PORT}" STREQUAL "Mac")
+if (NOT "${PORT}" STREQUAL "Cocoa")
     if (${JavaScriptCore_LIBRARY_TYPE} STREQUAL "SHARED")
         WEBKIT_POPULATE_LIBRARY_VERSION(JAVASCRIPTCORE)
         set_target_properties(JavaScriptCore PROPERTIES VERSION ${JAVASCRIPTCORE_VERSION} SOVERSION ${JAVASCRIPTCORE_VERSION_MAJOR})
@@ -1879,6 +1820,13 @@ add_custom_target(JavaScriptCoreSharedScripts DEPENDS ${JavaScriptCore_SCRIPTS})
 add_dependencies(JavaScriptCore JavaScriptCoreSharedScripts ${JavaScriptCore_EXTRA_DEPENDENCIES})
 add_dependencies(JavaScriptCoreSharedScripts JSCBuiltins)
 
+if (ENABLE_JAVASCRIPTCORE_TOOLS)
+    # The corpse code is part of JavaScriptCoreTools, which ships as a static library used
+    # only by tools for assisting in the development of JavaScriptCore and WebKit. This code
+    # is not needed for JavaScriptCore and WebKit functionality as a browser engine.
+    add_subdirectory(corpse)
+endif ()
+
 if (ENABLE_JAVASCRIPT_SHELL)
-  add_subdirectory(shell)
+    add_subdirectory(shell)
 endif ()

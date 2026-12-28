@@ -32,13 +32,13 @@
 #include "Download.h"
 #include "NetworkProcess.h"
 #include "NetworkSessionCurl.h"
+#include "NetworkStorageSession.h"
 #include "PrivateRelayed.h"
 #include "WebErrors.h"
 #include <WebCore/AuthenticationChallenge.h>
 #include <WebCore/CookieJar.h>
 #include <WebCore/CurlRequest.h>
 #include <WebCore/NetworkLoadMetrics.h>
-#include <WebCore/NetworkStorageSession.h>
 #include <WebCore/NotImplemented.h>
 #include <WebCore/OriginAccessPatterns.h>
 #include <WebCore/ResourceError.h>
@@ -46,25 +46,24 @@
 #include <WebCore/SharedBuffer.h>
 #include <WebCore/ShouldRelaxThirdPartyCookieBlocking.h>
 #include <WebCore/TimingAllowOrigin.h>
-#include <pal/text/TextEncoding.h>
 #include <wtf/FileSystem.h>
+#include <wtf/URLEscapeSequences.h>
 
 namespace WebKit {
 
 using namespace WebCore;
 
 NetworkDataTaskCurl::NetworkDataTaskCurl(NetworkSession& session, NetworkDataTaskClient& client, const NetworkLoadParameters& parameters)
-    : NetworkDataTask(session, client, parameters.request, parameters.storedCredentialsPolicy, parameters.shouldClearReferrerOnHTTPSToHTTPRedirect, parameters.isMainFrameNavigation, parameters.isInitiatedByDedicatedWorker)
+    : NetworkDataTask(session, client, parameters.request, parameters.storedCredentialsPolicy, parameters.shouldClearReferrerOnHTTPSToHTTPRedirect, parameters.isMainFrameNavigation, parameters.isInitiatedByWorker)
     , m_frameID(parameters.webFrameID)
-    , m_pageID(parameters.webPageID)
     , m_webPageProxyID(parameters.webPageProxyID)
     , m_sourceOrigin(parameters.sourceOrigin)
 {
     auto request = parameters.request;
     auto url = request.url();
     if (m_storedCredentialsPolicy == StoredCredentialsPolicy::Use && url.protocolIsInHTTPFamily()) {
-        m_user = url.user();
-        m_password = url.password();
+        m_user = url.decodedUsername();
+        m_password = url.decodedPassword();
         request.removeCredentials();
         url = request.url();
 
@@ -141,7 +140,7 @@ Ref<CurlRequest> NetworkDataTaskCurl::createCurlRequest(ResourceRequest&& reques
     const auto captureMetrics = shouldCaptureExtraNetworkLoadMetrics() ? CurlRequest::CaptureNetworkLoadMetrics::Extended : CurlRequest::CaptureNetworkLoadMetrics::Basic;
     auto curlRequest = CurlRequest::create(request, *this, captureMetrics);
 
-    if (m_session->networkProcess().localhostAliasesForTesting().contains<StringViewHashTranslator>(curlRequest->resourceRequest().url().host()))
+    if (protect(NetworkProcess::singleton())->localhostAliasesForTesting().contains<StringViewHashTranslator>(curlRequest->resourceRequest().url().host()))
         curlRequest->enableLocalhostAlias();
 
     return curlRequest;
@@ -195,7 +194,7 @@ void NetworkDataTaskCurl::curlDidReceiveData(CurlRequest&, Ref<SharedBuffer>&& b
         return;
 
     if (isDownload()) {
-        auto* download = m_session->networkProcess().downloadManager().download(*m_pendingDownloadID);
+        auto* download = protect(NetworkProcess::singleton())->downloadManager().download(*m_pendingDownloadID);
         RELEASE_ASSERT(download);
         uint64_t bytesWritten = 0;
         for (auto& segment : buffer.get()) {
@@ -220,7 +219,7 @@ void NetworkDataTaskCurl::curlDidComplete(CurlRequest&, NetworkLoadMetrics&& net
         return;
 
     if (isDownload()) {
-        auto* download = m_session->networkProcess().downloadManager().download(*m_pendingDownloadID);
+        auto* download = protect(NetworkProcess::singleton())->downloadManager().download(*m_pendingDownloadID);
         RELEASE_ASSERT(download);
         m_downloadDestinationFile = { };
         download->didFinish();
@@ -247,7 +246,7 @@ void NetworkDataTaskCurl::curlDidFailWithError(CurlRequest& request, ResourceErr
         if (m_client)
             m_client->didCompleteWithError(resourceError);
         else {
-            auto* download = m_session->networkProcess().downloadManager().download(*m_pendingDownloadID);
+            auto* download = protect(NetworkProcess::singleton())->downloadManager().download(*m_pendingDownloadID);
             RELEASE_ASSERT(download);
             download->didFail(resourceError, { });
         }
@@ -308,7 +307,7 @@ void NetworkDataTaskCurl::invokeDidReceiveResponse()
             invalidateAndCancel();
             break;
         case PolicyAction::Download: {
-            m_downloadDestinationFile = FileSystem::openFile(m_pendingDownloadLocation, FileSystem::FileOpenMode::Truncate, FileSystem::FileAccessPermission::All, { }, !m_allowOverwriteDownload);
+            m_downloadDestinationFile = FileSystem::openFile(m_pendingDownloadLocation.impl(), FileSystem::FileOpenMode::Truncate, FileSystem::FileAccessPermission::All, { }, !m_allowOverwriteDownload);
             if (!m_downloadDestinationFile) {
                 if (m_client)
                     m_client->didCompleteWithError(ResourceError(CURLE_WRITE_ERROR, m_response.url()));
@@ -316,9 +315,9 @@ void NetworkDataTaskCurl::invokeDidReceiveResponse()
                 return;
             }
 
-            auto& downloadManager = m_session->networkProcess().downloadManager();
+            CheckedRef downloadManager = NetworkProcess::singleton().downloadManager();
             Ref download = Download::create(downloadManager, *m_pendingDownloadID, *this, *m_session, suggestedFilename());
-            downloadManager.dataTaskBecameDownloadTask(*m_pendingDownloadID, download.copyRef());
+            downloadManager->dataTaskBecameDownloadTask(*m_pendingDownloadID, download.copyRef());
             download->didCreateDestination(m_pendingDownloadLocation);
             if (m_curlRequest)
                 m_curlRequest->completeDidReceiveResponse();
@@ -340,7 +339,7 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
         return;
     }
 
-    URL redirectedURL = URL(m_response.url(), m_response.httpHeaderField(HTTPHeaderName::Location));
+    URL redirectedURL = URL(m_response.url(), m_response.httpHeaderField(HTTPHeaderName::Location).impl());
     if (redirectedURL.protocolIsFile()) {
         m_client->didCompleteWithError(ResourceError(CURLE_FILE_COULDNT_READ_FILE, m_response.url()));
         return;
@@ -369,8 +368,8 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
 
     bool didChangeCredential = false;
     const auto& url = request.url();
-    m_user = url.user();
-    m_password = url.password();
+    m_user = url.decodedUsername();
+    m_password = url.decodedPassword();
     m_lastHTTPMethod = request.httpMethod();
     request.removeCredentials();
 
@@ -578,7 +577,7 @@ bool NetworkDataTaskCurl::shouldBlockCookies(const WebCore::ResourceRequest& req
     bool shouldBlockCookies = m_storedCredentialsPolicy == WebCore::StoredCredentialsPolicy::EphemeralStateless;
 
     if (!shouldBlockCookies && m_session->networkStorageSession())
-        shouldBlockCookies = protect(m_session->networkStorageSession())->shouldBlockCookies(request, m_frameID, m_pageID, m_session->networkProcess().shouldRelaxThirdPartyCookieBlockingForPage(m_webPageProxyID), WebCore::IsKnownCrossSiteTracker::No);
+        shouldBlockCookies = protect(m_session->networkStorageSession())->shouldBlockCookies(request, m_frameID, m_webPageProxyID, protect(NetworkProcess::singleton())->shouldRelaxThirdPartyCookieBlockingForPage(m_webPageProxyID), WebCore::IsKnownCrossSiteTracker::No);
 
     if (shouldBlockCookies)
         return true;
@@ -621,14 +620,14 @@ String NetworkDataTaskCurl::suggestedFilename() const
     if (!suggestedFilename.isEmpty())
         return suggestedFilename;
 
-    return PAL::decodeURLEscapeSequences(m_response.url().lastPathComponent());
+    return decodeURLEscapeSequences(m_response.url().lastPathComponent());
 }
 
 void NetworkDataTaskCurl::deleteDownloadFile()
 {
     if (m_downloadDestinationFile) {
         m_downloadDestinationFile = { };
-        FileSystem::deleteFile(m_pendingDownloadLocation);
+        FileSystem::deleteFile(m_pendingDownloadLocation.impl());
     }
 }
 

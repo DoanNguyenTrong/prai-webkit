@@ -22,6 +22,8 @@ if (NOT "$ENV{WK_USE_CCACHE}" STREQUAL "NO" AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
 export CCACHE_BASEDIR='${CMAKE_SOURCE_DIR}'
 export CCACHE_NOHASHDIR=true
 export CCACHE_PCH_EXTSUM=true
+# Hash the -MD depfile rather than preprocessing, so a cache miss is cheap.
+export CCACHE_DEPEND=true
 export CCACHE_SLOPPINESS='pch_defines,time_macros,include_file_mtime,include_file_ctime'
 for arg; do
     if [ \"$arg\" = \"-emit-pch\" ]; then
@@ -38,6 +40,29 @@ exec '${CCACHE_FOUND}' \"$@\"
             set(CMAKE_ASM_COMPILER_LAUNCHER "${_ccache_launcher}")
             set(CMAKE_OBJC_COMPILER_LAUNCHER "${_ccache_launcher}")
             set(CMAKE_OBJCXX_COMPILER_LAUNCHER "${_ccache_launcher}")
+        elseif (WIN32)
+            # Pass the ccache configuration inline as "KEY=VALUE ... compiler" arguments (a core
+            # ccache feature), so it is baked into every ninja compile command and applied per
+            # invocation. This avoids relying on environment set at configure time -- which does not
+            # survive to the ninja-spawned compile -- and avoids a launcher script: a .cmd wrapper
+            # would hit cmd.exe's 8191-char command-line limit on WebCore's long compile lines.
+            set(_ccache_config
+                base_dir=${CMAKE_SOURCE_DIR}
+                hash_dir=false
+                sloppiness=time_macros,include_file_mtime,include_file_ctime
+            )
+            message(STATUS "Enabling ccache: ${CCACHE_FOUND} with inline config (base_dir=${CMAKE_SOURCE_DIR}).")
+            set(CMAKE_C_COMPILER_LAUNCHER   ${CCACHE_FOUND} ${_ccache_config})
+            set(CMAKE_CXX_COMPILER_LAUNCHER ${CCACHE_FOUND} ${_ccache_config})
+            set(CMAKE_ASM_COMPILER_LAUNCHER ${CCACHE_FOUND} ${_ccache_config})
+            # Disable precompiled headers when ccache is in use, matching the GTK/WPE developer-mode
+            # ports (OptionsGTK.cmake / OptionsWPE.cmake set CMAKE_DISABLE_PRECOMPILE_HEADERS ON).
+            # Caching a PCH under clang-cl is fragile: ccache can restore a PCH built against a
+            # different-sized generated header (e.g. PlatformEnable.h drifts as feature flags change),
+            # which clang then rejects ("... has been modified since the precompiled header was built").
+            # Dropping PCH removes that whole failure class; ccache still serves unchanged objects as
+            # hits, so the clean-rebuild speedup is retained (PCH only accelerates ccache misses).
+            set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON)
         else ()
             if (NOT DEFINED ENV{CCACHE_SLOPPINESS})
                 set(ENV{CCACHE_SLOPPINESS} time_macros)
@@ -61,8 +86,31 @@ if (("$ENV{WEBKIT_USE_SCCACHE}" STREQUAL "1") OR DEFINED ENV{SCCACHE_REDIS} OR D
     endif ()
 endif ()
 
-if (APPLE AND CMAKE_GENERATOR STREQUAL "Ninja")
+# Adaptive unified sources (314224@main): ninja-wrapper decides per build whether
+# dirty unified bundles are compiled whole or split into their members by
+# clang-wrapper. Needs CMAKE_MAKE_PROGRAM=Source/cmake/ninja-wrapper, which
+# build-webkit and the presets set for the ports below. The member merge is
+# "ld -r", which does not compose with LTO bitcode objects.
+if (APPLE)
+    set(_adaptive_unified_sources_default ON)
+elseif ((PORT STREQUAL "GTK" OR PORT STREQUAL "WPE") AND DEVELOPER_MODE AND NOT LTO_MODE)
+    set(_adaptive_unified_sources_default ON)
+else ()
+    set(_adaptive_unified_sources_default OFF)
+endif ()
+option(USE_ADAPTIVE_UNIFIED_SOURCES "Split dirty unified source bundles into their members in small builds" ${_adaptive_unified_sources_default})
+
+if (USE_ADAPTIVE_UNIFIED_SOURCES AND CMAKE_GENERATOR STREQUAL "Ninja")
     set(_clang_wrapper "${CMAKE_SOURCE_DIR}/Source/cmake/clang-wrapper")
-    list(INSERT CMAKE_CXX_COMPILER_LAUNCHER 0 "${_clang_wrapper}")
-    list(INSERT CMAKE_OBJCXX_COMPILER_LAUNCHER 0 "${_clang_wrapper}")
+    # Flags for the member merge step, which reuses the compile flags as a link
+    # command line. Only clang complains about compile-only flags when linking.
+    set(_merge_flags "")
+    if (COMPILER_IS_CLANG)
+        set(_merge_flags "-Qunused-arguments")
+    endif ()
+    if (APPLE)
+        string(APPEND _merge_flags " -Wl,-keep_private_externs")
+    endif ()
+    list(INSERT CMAKE_CXX_COMPILER_LAUNCHER 0 "${_clang_wrapper}" "--wk-merge-flags=${_merge_flags}")
+    list(INSERT CMAKE_OBJCXX_COMPILER_LAUNCHER 0 "${_clang_wrapper}" "--wk-merge-flags=${_merge_flags}")
 endif ()

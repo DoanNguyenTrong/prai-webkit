@@ -44,10 +44,17 @@
 #include "InstrumentingAgents.h"
 #include "LocalFrame.h"
 #include "NodeDocument.h"
+#include "Page.h"
+#include "Settings.h"
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 
 #if ENABLE(OFFSCREEN_CANVAS)
 #include "OffscreenCanvas.h"
+#endif
+
+#if ENABLE(WEBGPU)
+#include "GPUDevice.h"
 #endif
 
 namespace WebCore {
@@ -64,13 +71,28 @@ PageCanvasAgent::PageCanvasAgent(PageAgentContext& context)
 
 PageCanvasAgent::~PageCanvasAgent() = default;
 
+bool PageCanvasAgent::isSiteIsolationEnabled() const
+{
+    return m_inspectedPage->settings().siteIsolationEnabled();
+}
+
 bool PageCanvasAgent::enabled() const
 {
+    if (isSiteIsolationEnabled())
+        return m_enabledUnderSiteIsolation;
+
     return Ref { m_instrumentingAgents.get() }->enabledPageCanvasAgent() == this && InspectorCanvasAgent::enabled();
 }
 
 void PageCanvasAgent::internalEnable()
 {
+    // Under site isolation, each frame's FrameCanvasAgent reports that frame's canvases, so this agent
+    // stays out of the page's InstrumentingAgents and does not bind any canvases.
+    if (isSiteIsolationEnabled()) {
+        m_enabledUnderSiteIsolation = true;
+        return;
+    }
+
     Ref { m_instrumentingAgents.get() }->setEnabledPageCanvasAgent(this);
 
     InspectorCanvasAgent::internalEnable();
@@ -78,33 +100,17 @@ void PageCanvasAgent::internalEnable()
 
 void PageCanvasAgent::internalDisable()
 {
+    if (isSiteIsolationEnabled()) {
+        m_enabledUnderSiteIsolation = false;
+        return;
+    }
+
     Ref { m_instrumentingAgents.get() }->setEnabledPageCanvasAgent(nullptr);
 
     InspectorCanvasAgent::internalDisable();
 }
 
-Inspector::Protocol::ErrorStringOr<Inspector::Protocol::DOM::NodeId> PageCanvasAgent::requestNode(const Inspector::Protocol::Canvas::CanvasId& canvasId)
-{
-    Inspector::Protocol::ErrorString errorString;
-
-    auto inspectorCanvas = assertInspectorCanvas(errorString, canvasId);
-    if (!inspectorCanvas)
-        return makeUnexpected(errorString);
-
-    RefPtr node = inspectorCanvas->canvasElement();
-    if (!node)
-        return makeUnexpected("Missing element of canvas for given canvasId"_s);
-
-    // FIXME: <https://webkit.org/b/213499> Web Inspector: allow DOM nodes to be instrumented at any point, regardless of whether the main document has also been instrumented
-    Ref agents = m_instrumentingAgents.get();
-    int documentNodeId = agents->persistentDOMAgent()->boundNodeId(protect(node->document()).ptr());
-    if (!documentNodeId)
-        return makeUnexpected("Document must have been requested"_s);
-
-    return agents->persistentDOMAgent()->pushNodeToFrontend(errorString, documentNodeId, node);
-}
-
-Inspector::Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Inspector::Protocol::DOM::NodeId>>> PageCanvasAgent::requestClientNodes(const Inspector::Protocol::Canvas::CanvasId& canvasId)
+Inspector::Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Inspector::Protocol::DOM::NodeId>>> PageCanvasAgent::requestNodes(const Inspector::Protocol::Canvas::CanvasId& canvasId)
 {
     Inspector::Protocol::ErrorString errorString;
 
@@ -116,13 +122,47 @@ Inspector::Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Inspector::Protocol::DOM::N
     if (!inspectorCanvas)
         return makeUnexpected(errorString);
 
-    auto clientNodeIds = JSON::ArrayOf<Inspector::Protocol::DOM::NodeId>::create();
-    for (auto& clientNode : inspectorCanvas->clientNodes()) {
+    auto nodeIds = JSON::ArrayOf<Inspector::Protocol::DOM::NodeId>::create();
+    for (Ref canvasElement : inspectorCanvas->canvasElements()) {
         // FIXME: <https://webkit.org/b/213499> Web Inspector: allow DOM nodes to be instrumented at any point, regardless of whether the main document has also been instrumented
-        if (auto documentNodeId = domAgent->boundNodeId(protect(clientNode->document()).ptr()))
-            clientNodeIds->addItem(domAgent->pushNodeToFrontend(errorString, documentNodeId, clientNode));
+        auto documentNodeId = domAgent->boundNodeId(protect(canvasElement->document()).ptr());
+        if (!documentNodeId)
+            return makeUnexpected("Document must have been requested"_s);
+
+        auto currentNodeId = domAgent->pushNodeToFrontend(errorString, documentNodeId, canvasElement.ptr());
+        if (!currentNodeId)
+            return makeUnexpected(errorString);
+
+        nodeIds->addItem(currentNodeId);
     }
-    return clientNodeIds;
+
+    m_pendingNodesChange.remove(*inspectorCanvas);
+
+    return nodeIds;
+}
+
+Inspector::Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Inspector::Protocol::DOM::NodeId>>> PageCanvasAgent::requestCSSCanvasClientNodes(const Inspector::Protocol::Canvas::CanvasId& canvasId)
+{
+    Inspector::Protocol::ErrorString errorString;
+
+    CheckedPtr domAgent = Ref { m_instrumentingAgents.get() }->persistentDOMAgent();
+    if (!domAgent)
+        return makeUnexpected("DOM domain must be enabled"_s);
+
+    auto inspectorCanvas = assertInspectorCanvas(errorString, canvasId);
+    if (!inspectorCanvas)
+        return makeUnexpected(errorString);
+
+    auto nodeIds = JSON::ArrayOf<Inspector::Protocol::DOM::NodeId>::create();
+    for (Ref cssCanvasClientNode : inspectorCanvas->cssCanvasClientNodes()) {
+        // FIXME: <https://webkit.org/b/213499> Web Inspector: allow DOM nodes to be instrumented at any point, regardless of whether the main document has also been instrumented
+        if (auto documentNodeId = domAgent->boundNodeId(protect(cssCanvasClientNode->document()).ptr()))
+            nodeIds->addItem(domAgent->pushNodeToFrontend(errorString, documentNodeId, cssCanvasClientNode.ptr()));
+    }
+
+    m_pendingCSSCanvasClientNodesChange.remove(*inspectorCanvas);
+
+    return nodeIds;
 }
 
 void PageCanvasAgent::frameNavigated(LocalFrame& frame)
@@ -133,31 +173,34 @@ void PageCanvasAgent::frameNavigated(LocalFrame& frame)
     }
 
     Vector<InspectorCanvas*> inspectorCanvases;
-    for (auto& inspectorCanvas : m_identifierToInspectorCanvas.values()) {
-        if (RefPtr canvasElement = inspectorCanvas->canvasElement()) {
-            if (canvasElement->document().frame() == &frame)
+    for (auto& inspectorCanvas : borrow(m_identifierToInspectorCanvas).values()) {
+        if (!inspectorCanvas->canvasContext())
+            continue;
+        for (Ref canvasElement : protect(inspectorCanvas)->canvasElements()) {
+            if (canvasElement->document().frame() == &frame) {
                 inspectorCanvases.append(inspectorCanvas.ptr());
+                break;
+            }
         }
     }
     for (RefPtr inspectorCanvas : inspectorCanvases)
         unbindCanvas(*inspectorCanvas);
 }
 
-void PageCanvasAgent::didChangeCSSCanvasClientNodes(CanvasBase& canvasBase)
+#if ENABLE(WEBGPU)
+void PageCanvasAgent::didChangeGPUDeviceClientNodes(GPUDevice& device)
 {
-    RefPtr context = canvasBase.renderingContext();
-    if (!context) {
-        ASSERT_NOT_REACHED();
-        return;
-    }
+    InspectorCanvasAgent::didChangeGPUDeviceClientNodes(device);
 
-    auto inspectorCanvas = findInspectorCanvas(*context);
-    ASSERT(inspectorCanvas);
+    RefPtr inspectorCanvas = findInspectorCanvas(device);
     if (!inspectorCanvas)
         return;
 
-    m_frontendDispatcher->clientNodesChanged(inspectorCanvas->identifier());
+    dispatchCSSCanvasNamesChanged(*inspectorCanvas);
+    dispatchCSSCanvasClientNodesChanged(*inspectorCanvas);
+    dispatchNodesChanged(*inspectorCanvas);
 }
+#endif // ENABLE(WEBGPU)
 
 bool PageCanvasAgent::matchesCurrentContext(ScriptExecutionContext* scriptExecutionContext) const
 {

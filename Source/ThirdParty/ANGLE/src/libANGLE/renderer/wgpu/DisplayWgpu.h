@@ -12,6 +12,8 @@
 
 #include <webgpu/webgpu.h>
 
+#include <atomic>
+
 #include "libANGLE/renderer/DisplayImpl.h"
 #include "libANGLE/renderer/ShareGroupImpl.h"
 #include "libANGLE/renderer/wgpu/wgpu_format_utils.h"
@@ -34,8 +36,9 @@ class ThreadSafeDisplayWgpu : public ThreadSafeDisplayImpl
     ThreadSafeDisplayWgpu()           = default;
     ~ThreadSafeDisplayWgpu() override = default;
 
-    bool testDeviceLost() override final;
-    egl::Error restoreLostDevice(const egl::ThreadSafeDisplay *display) override final;
+    egl::Error makeCurrent(egl::Surface *drawSurface,
+                           egl::Surface *readSurface,
+                           gl::Context *context) override;
 
   private:
 };
@@ -48,11 +51,6 @@ class DisplayWgpu : public DisplayImpl, public ThreadSafeDisplayWgpu
 
     egl::Error initialize(egl::Display *display) override;
     void terminate() override;
-
-    egl::Error makeCurrent(egl::Display *display,
-                           egl::Surface *drawSurface,
-                           egl::Surface *readSurface,
-                           gl::Context *context) override;
 
     egl::ConfigSet generateConfigs() override;
 
@@ -106,9 +104,6 @@ class DisplayWgpu : public DisplayImpl, public ThreadSafeDisplayWgpu
                                const gl::Context *shareContext,
                                const egl::AttributeMap &attribs) override;
 
-    StreamProducerImpl *createStreamProducerD3DTexture(egl::Stream::ConsumerType consumerType,
-                                                       const egl::AttributeMap &attribs) override;
-
     ShareGroupImpl *createShareGroup(const egl::ShareGroupState &state) override;
 
     void populateFeatureList(angle::FeatureList *features) override;
@@ -123,6 +118,9 @@ class DisplayWgpu : public DisplayImpl, public ThreadSafeDisplayWgpu
     webgpu::InstanceHandle getInstance() { return mInstance; }
 
     const WGPULimits &getLimitsWgpu() const { return mLimitsWgpu; }
+
+    // Whether the device has one of the optional WebGPU features that the backend can use.
+    bool hasWgpuFeature(WGPUFeatureName feature) const;
 
     const gl::Caps &getGLCaps() const { return mGLCaps; }
     const gl::TextureCapsMap &getGLTextureCaps() const { return mGLTextureCaps; }
@@ -139,6 +137,16 @@ class DisplayWgpu : public DisplayImpl, public ThreadSafeDisplayWgpu
                                                       WGPUTextureFormat wgpuFormat) const;
 
     ThreadSafeDisplayImpl *getThreadSafeDisplayImpl() override { return this; }
+
+    bool testDeviceLost() override;
+    egl::Error restoreLostDevice(const egl::ThreadSafeDisplay *display) override;
+
+    egl::Error loseDevice() override;
+
+    // Polls the lost future of the device without blocking. Returns whether the device is lost.
+    bool checkDeviceLost();
+    // Whether checkDeviceLost() has found the device lost. Only reads a flag.
+    bool isDeviceLostDetected() const { return mDeviceLost.load(std::memory_order_acquire); }
 
   private:
     egl::Error validateExternalWebGPUTexture(EGLClientBuffer buffer,
@@ -157,6 +165,11 @@ class DisplayWgpu : public DisplayImpl, public ThreadSafeDisplayWgpu
     webgpu::InstanceHandle mInstance;
     webgpu::DeviceHandle mDevice;
     webgpu::QueueHandle mQueue;
+
+    // Completes when the device is lost, for a device that ANGLE created as well as for one that
+    // the embedder gave it.
+    WGPUFuture mLostFuture = {};
+    std::atomic<bool> mDeviceLost{false};
 
     WGPULimits mLimitsWgpu;
 

@@ -26,6 +26,7 @@
 #include <libsoup/soup.h>
 #include <wtf/glib/GSpanExtras.h>
 #include <wtf/glib/GUniquePtr.h>
+#include <wtf/text/UTF8CStringView.h>
 
 #if PLATFORM(GTK)
 #include <WebKit/GtkVersioning.h>
@@ -55,6 +56,8 @@ typedef struct _WebKitInputMethodContextMock {
     // Offset of the input method caret inside the preedit, or -1 for the end of the preedit.
     // Counted in bytes, like GString::len, which matches the ASCII preedits used here.
     int preeditCursorOffset;
+    // End of the underline under the preedit, or -1 for the end of the preedit. Counted in bytes too.
+    int preeditUnderlineEnd;
     char* surroundingText;
     unsigned surroundingCursorIndex;
     unsigned surroundingSelectionIndex;
@@ -102,7 +105,7 @@ static void webkitInputMethodContextMockGetPreedit(WebKitInputMethodContext* con
     if (text)
         *text = mock->preedit ? g_strdup(mock->preedit->str) : g_strdup("");
     if (underlines)
-        *underlines = mock->preedit ? g_list_prepend(*underlines, webkit_input_method_underline_new(0, mock->preedit->len)) : nullptr;
+        *underlines = mock->preedit ? g_list_prepend(*underlines, webkit_input_method_underline_new(0, mock->preeditUnderlineEnd < 0 ? mock->preedit->len : std::min<unsigned>(mock->preeditUnderlineEnd, mock->preedit->len))) : nullptr;
     if (cursorOffset) {
         if (!mock->preedit)
             *cursorOffset = 0;
@@ -312,6 +315,7 @@ static void webkit_input_method_context_mock_class_init(WebKitInputMethodContext
 static void webkit_input_method_context_mock_init(WebKitInputMethodContextMock* mock)
 {
     mock->preeditCursorOffset = -1;
+    mock->preeditUnderlineEnd = -1;
 }
 
 class InputMethodTest: public WebViewTest {
@@ -327,9 +331,9 @@ public:
         }
 
         Type type;
-        CString data;
+        UTF8CString data;
         unsigned keyCode;
-        CString key;
+        UTF8CString key;
         bool isComposing;
     };
 
@@ -414,7 +418,7 @@ public:
             value = adoptGRef(jsc_value_object_get_property(jsEvent, "key"));
             g_assert_true(jsc_value_is_string(value.get()));
             strValue.reset(jsc_value_to_string(value.get()));
-            event.key = strValue.get();
+            event.key = UTF8CString::unsafeFromUTF8(strValue.get());
             value = adoptGRef(jsc_value_object_get_property(jsEvent, "isComposing"));
             g_assert_true(jsc_value_is_boolean(value.get()));
             event.isComposing = jsc_value_to_boolean(value.get());
@@ -433,7 +437,7 @@ public:
             value = adoptGRef(jsc_value_object_get_property(jsEvent, "key"));
             g_assert_true(jsc_value_is_string(value.get()));
             strValue.reset(jsc_value_to_string(value.get()));
-            event.key = strValue.get();
+            event.key = UTF8CString::unsafeFromUTF8(strValue.get());
             value = adoptGRef(jsc_value_object_get_property(jsEvent, "isComposing"));
             g_assert_true(jsc_value_is_boolean(value.get()));
             event.isComposing = jsc_value_to_boolean(value.get());
@@ -443,21 +447,21 @@ public:
             value = adoptGRef(jsc_value_object_get_property(jsEvent, "data"));
             g_assert_true(jsc_value_is_string(value.get()));
             strValue.reset(jsc_value_to_string(value.get()));
-            event.data = strValue.get();
+            event.data = UTF8CString::unsafeFromUTF8(strValue.get());
             m_events.append(WTF::move(event));
         } else if (!g_strcmp0(strValue.get(), "compositionupdate")) {
             InputMethodTest::Event event(InputMethodTest::Event::Type::CompositionUpdate);
             value = adoptGRef(jsc_value_object_get_property(jsEvent, "data"));
             g_assert_true(jsc_value_is_string(value.get()));
             strValue.reset(jsc_value_to_string(value.get()));
-            event.data = strValue.get();
+            event.data = UTF8CString::unsafeFromUTF8(strValue.get());
             m_events.append(WTF::move(event));
         } else if (!g_strcmp0(strValue.get(), "compositionend")) {
             InputMethodTest::Event event(InputMethodTest::Event::Type::CompositionEnd);
             value = adoptGRef(jsc_value_object_get_property(jsEvent, "data"));
             g_assert_true(jsc_value_is_string(value.get()));
             strValue.reset(jsc_value_to_string(value.get()));
-            event.data = strValue.get();
+            event.data = UTF8CString::unsafeFromUTF8(strValue.get());
             m_events.append(WTF::move(event));
         }
 
@@ -606,6 +610,11 @@ public:
         return webkit_input_method_context_get_input_hints(WEBKIT_INPUT_METHOD_CONTEXT(m_context.get()));
     }
 
+    WebKitInputEnterKeyHint enterKeyHint() const
+    {
+        return webkit_input_method_context_get_enter_key_hint(WEBKIT_INPUT_METHOD_CONTEXT(m_context.get()));
+    }
+
     const char* surroundingText() const
     {
         return m_context->surroundingText;
@@ -666,6 +675,7 @@ public:
     }
 
     void setPreeditCursorOffset(int offset) { m_context->preeditCursorOffset = offset; }
+    void setPreeditUnderlineEnd(int end) { m_context->preeditUnderlineEnd = end; }
 
     void waitForCursorAreaCount(unsigned count, unsigned timeoutMilliseconds = 0)
     {
@@ -750,10 +760,10 @@ public:
 
     void waitForSurroundingText(const char* text)
     {
-        m_expectedSurroundingText = text;
+        m_expectedSurroundingText = UTF8CString::unsafeFromUTF8(text);
         g_idle_add([](gpointer userData) -> gboolean {
             auto* test = static_cast<InputMethodTest*>(userData);
-            if (!g_strcmp0(test->m_context->surroundingText, test->m_expectedSurroundingText.data())) {
+            if (UTF8CStringView::unsafeFromUTF8(test->m_context->surroundingText) == test->m_expectedSurroundingText) {
                 test->quitMainLoop();
                 return FALSE;
             }
@@ -801,7 +811,7 @@ public:
     GRefPtr<WebKitInputMethodContextMock> m_context;
     Vector<Event> m_events;
     unsigned m_eventsExpected { 0 };
-    CString m_expectedSurroundingText;
+    UTF8CString m_expectedSurroundingText;
     unsigned m_contentTypeNotificationCount { 0 };
     unsigned m_expectedCursorAreaCount { 0 };
     unsigned m_cursorAreaSourceID { 0 };
@@ -825,13 +835,13 @@ static void testWebKitInputMethodContextSimple(InputMethodTest* test, gconstpoin
     g_assert_cmpuint(test->m_events.size(), ==, 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 65);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "a");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "a");
     g_assert_false(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::KeyPress);
     g_assert_cmpuint(test->m_events[1].keyCode, ==, 97);
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 65);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, "a");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, "a");
     g_assert_false(test->m_events[2].isComposing);
     {
         auto editableValue = test->editableValue();
@@ -844,13 +854,13 @@ static void testWebKitInputMethodContextSimple(InputMethodTest* test, gconstpoin
     g_assert_cmpuint(test->m_events.size(), ==, 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 65);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "a");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "a");
     g_assert_false(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::KeyPress);
     g_assert_cmpuint(test->m_events[1].keyCode, ==, 97);
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 65);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, "a");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, "a");
     g_assert_false(test->m_events[2].isComposing);
     {
         auto editableValue = test->editableValue();
@@ -870,63 +880,63 @@ static void testWebKitInputMethodContextSequence(InputMethodTest* test, gconstpo
     test->keyStrokeAndWaitForEvents(KEY(w), 4, { WebViewTest::Modifiers::Control, WebViewTest::Modifiers::Shift });
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_false(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionStart);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::CompositionUpdate);
-    g_assert_cmpstr(test->m_events[2].data.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[2].data, ==, "w");
     g_assert_true(test->m_events[3].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[3].keyCode, ==, 87);
-    g_assert_cmpstr(test->m_events[3].key.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[3].key, ==, "w");
     g_assert_true(test->m_events[3].isComposing);
     test->m_events.clear();
     test->keyStrokeAndWaitForEvents(KEY(g), 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_true(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionUpdate);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "wg");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "wg");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 71);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, "g");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, "g");
     g_assert_true(test->m_events[2].isComposing);
     test->m_events.clear();
     test->keyStrokeAndWaitForEvents(KEY(t), 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_true(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionUpdate);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "wgt");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "wgt");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 84);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, "t");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, "t");
     g_assert_true(test->m_events[2].isComposing);
     test->m_events.clear();
     test->keyStrokeAndWaitForEvents(KEY(k), 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_true(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionUpdate);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "wgtk");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "wgtk");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 75);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, "k");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, "k");
     g_assert_true(test->m_events[2].isComposing);
     test->m_events.clear();
     test->keyStrokeAndWaitForEvents(KEY(ISO_Enter), 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_true(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionEnd);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "WebKitGTK");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "WebKitGTK");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 13);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, "Enter");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, "Enter");
     g_assert_false(test->m_events[2].isComposing);
     {
         auto editableValue = test->editableValue();
@@ -938,63 +948,63 @@ static void testWebKitInputMethodContextSequence(InputMethodTest* test, gconstpo
     test->keyStrokeAndWaitForEvents(KEY(w), 4, { WebViewTest::Modifiers::Control, WebViewTest::Modifiers::Shift });
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_false(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionStart);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::CompositionUpdate);
-    g_assert_cmpstr(test->m_events[2].data.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[2].data, ==, "w");
     g_assert_true(test->m_events[3].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[3].keyCode, ==, 87);
-    g_assert_cmpstr(test->m_events[3].key.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[3].key, ==, "w");
     g_assert_true(test->m_events[3].isComposing);
     test->m_events.clear();
     test->keyStrokeAndWaitForEvents(KEY(w), 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_true(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionUpdate);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "ww");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "ww");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 87);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, "w");
     g_assert_true(test->m_events[2].isComposing);
     test->m_events.clear();
     test->keyStrokeAndWaitForEvents(KEY(p), 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_true(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionUpdate);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "wwp");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "wwp");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 80);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, "p");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, "p");
     g_assert_true(test->m_events[2].isComposing);
     test->m_events.clear();
     test->keyStrokeAndWaitForEvents(KEY(e), 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_true(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionUpdate);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "wwpe");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "wwpe");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 69);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, "e");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, "e");
     g_assert_true(test->m_events[2].isComposing);
     test->m_events.clear();
     test->keyStrokeAndWaitForEvents(KEY(space), 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_true(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionEnd);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "WPEWebKit");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "WPEWebKit");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 32);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, " ");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, " ");
     g_assert_false(test->m_events[2].isComposing);
     {
         auto editableValue = test->editableValue();
@@ -1014,39 +1024,39 @@ static void testWebKitInputMethodContextInvalidSequence(InputMethodTest* test, g
     test->keyStrokeAndWaitForEvents(KEY(w), 4, { WebViewTest::Modifiers::Control, WebViewTest::Modifiers::Shift });
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_false(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionStart);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::CompositionUpdate);
-    g_assert_cmpstr(test->m_events[2].data.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[2].data, ==, "w");
     g_assert_true(test->m_events[3].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[3].keyCode, ==, 87);
-    g_assert_cmpstr(test->m_events[3].key.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[3].key, ==, "w");
     g_assert_true(test->m_events[3].isComposing);
     test->m_events.clear();
     test->keyStrokeAndWaitForEvents(KEY(w), 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_true(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionUpdate);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "ww");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "ww");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 87);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, "w");
     g_assert_true(test->m_events[2].isComposing);
     test->m_events.clear();
     test->keyStrokeAndWaitForEvents(KEY(space), 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_true(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionEnd);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "w");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 32);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, " ");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, " ");
     g_assert_false(test->m_events[2].isComposing);
     {
         auto editableValue = test->editableValue();
@@ -1066,27 +1076,27 @@ static void testWebKitInputMethodContextCancelSequence(InputMethodTest* test, gc
     test->keyStrokeAndWaitForEvents(KEY(w), 4, { WebViewTest::Modifiers::Control, WebViewTest::Modifiers::Shift });
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_false(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionStart);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::CompositionUpdate);
-    g_assert_cmpstr(test->m_events[2].data.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[2].data, ==, "w");
     g_assert_true(test->m_events[3].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[3].keyCode, ==, 87);
-    g_assert_cmpstr(test->m_events[3].key.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[3].key, ==, "w");
     g_assert_true(test->m_events[3].isComposing);
     test->m_events.clear();
     test->keyStrokeAndWaitForEvents(KEY(Escape), 3);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_true(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionEnd);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[2].keyCode, ==, 27);
-    g_assert_cmpstr(test->m_events[2].key.data(), ==, "Escape");
+    ASSERT_CMP_CSTRING(test->m_events[2].key, ==, "Escape");
     g_assert_false(test->m_events[2].isComposing);
     {
         auto editableValue = test->editableValue();
@@ -1562,20 +1572,20 @@ static void testWebKitInputMethodContextReset(InputMethodTest* test, gconstpoint
     test->keyStrokeAndWaitForEvents(KEY(w), 4, { WebViewTest::Modifiers::Control, WebViewTest::Modifiers::Shift });
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
     g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
-    g_assert_cmpstr(test->m_events[0].key.data(), ==, "Unidentified");
+    ASSERT_CMP_CSTRING(test->m_events[0].key, ==, "Unidentified");
     g_assert_false(test->m_events[0].isComposing);
     g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionStart);
-    g_assert_cmpstr(test->m_events[1].data.data(), ==, "");
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "");
     g_assert_true(test->m_events[2].type == InputMethodTest::Event::Type::CompositionUpdate);
-    g_assert_cmpstr(test->m_events[2].data.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[2].data, ==, "w");
     g_assert_true(test->m_events[3].type == InputMethodTest::Event::Type::KeyUp);
     g_assert_cmpuint(test->m_events[3].keyCode, ==, 87);
-    g_assert_cmpstr(test->m_events[3].key.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[3].key, ==, "w");
     g_assert_true(test->m_events[3].isComposing);
     test->m_events.clear();
     test->clickAndWaitForEvents(1);
     g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::CompositionEnd);
-    g_assert_cmpstr(test->m_events[0].data.data(), ==, "w");
+    ASSERT_CMP_CSTRING(test->m_events[0].data, ==, "w");
     {
         auto editableValue = test->editableValue();
         g_assert_cmpstr(editableValue.get(), ==, "w");
@@ -1686,6 +1696,65 @@ static void testWebKitInputMethodContextPreeditCursor(InputMethodTest* test, gco
     // caret left at the end of the preedit this would be 3.
     g_assert_cmpuint(test->editableSelectionStart(), ==, 1);
     g_assert_cmpuint(test->editableSelectionEnd(), ==, 1);
+
+    test->keyStrokeAndWaitForEvents(KEY(Escape), 3);
+}
+
+static void testWebKitInputMethodContextPreeditCursorMove(InputMethodTest* test, gconstpointer)
+{
+    test->loadHtml(testHTML, nullptr);
+    test->waitUntilLoadFinished();
+
+    test->focusEditableAndWaitUntilInputMethodEnabled();
+
+    test->keyStrokeAndWaitForEvents(KEY(w), 4, { WebViewTest::Modifiers::Control, WebViewTest::Modifiers::Shift });
+    test->keyStrokeAndWaitForEvents(KEY(g), 7);
+    test->keyStrokeAndWaitForEvents(KEY(t), 10);
+    test->m_events.clear();
+    g_assert_cmpuint(test->editableSelectionStart(), ==, 3);
+    test->runJavaScriptAndWaitUntilFinished("window.inputTypes = []; input.addEventListener('beforeinput', event => inputTypes.push(event.inputType))", nullptr);
+
+    // The input method moves its caret inside the preedit without changing the text.
+    test->setPreeditCursorOffset(1);
+    g_signal_emit_by_name(test->m_context.get(), "preedit-changed", nullptr);
+    {
+        auto editableValue = test->editableValue();
+        g_assert_cmpstr(editableValue.get(), ==, "wgt");
+    }
+    g_assert_cmpuint(test->editableSelectionStart(), ==, 1);
+    g_assert_cmpuint(test->editableSelectionEnd(), ==, 1);
+    g_assert_cmpuint(test->m_events.size(), ==, 2);
+    g_assert_true(test->m_events[0].type == InputMethodTest::Event::Type::KeyDown);
+    g_assert_cmpuint(test->m_events[0].keyCode, ==, 229);
+    g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionUpdate);
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "wgt");
+    test->m_events.clear();
+    {
+        auto* jsResult = test->runJavaScriptAndWaitUntilFinished("JSON.stringify(inputTypes)", nullptr);
+        GUniquePtr<char> inputTypes(WebViewTest::javascriptResultToCString(jsResult));
+        g_assert_cmpstr(inputTypes.get(), ==, "[\"insertCompositionText\"]");
+    }
+
+    // And back to the end.
+    test->setPreeditCursorOffset(3);
+    g_signal_emit_by_name(test->m_context.get(), "preedit-changed", nullptr);
+    g_assert_cmpuint(test->editableSelectionStart(), ==, 3);
+    g_assert_cmpuint(test->editableSelectionEnd(), ==, 3);
+    test->m_events.clear();
+
+    // An update with nothing changed is still ignored.
+    g_signal_emit_by_name(test->m_context.get(), "preedit-changed", nullptr);
+    g_assert_cmpuint(test->editableSelectionStart(), ==, 3);
+    g_assert_true(test->m_events.isEmpty());
+
+    // An update that only changes the underlines, as when a Japanese input method moves to another clause.
+    test->setPreeditUnderlineEnd(1);
+    g_signal_emit_by_name(test->m_context.get(), "preedit-changed", nullptr);
+    g_assert_cmpuint(test->editableSelectionStart(), ==, 3);
+    g_assert_cmpuint(test->m_events.size(), ==, 2);
+    g_assert_true(test->m_events[1].type == InputMethodTest::Event::Type::CompositionUpdate);
+    ASSERT_CMP_CSTRING(test->m_events[1].data, ==, "wgt");
+    test->m_events.clear();
 
     test->keyStrokeAndWaitForEvents(KEY(Escape), 3);
 }
@@ -1987,8 +2056,8 @@ static void testWebKitInputMethodContextViewFocusOutAndIn(InputMethodTest* test,
         return;
 
     // A field focused by a user interaction gets the input method back, with the cursor area and the surrounding text.
-    // The page getting the focus back is not a user interaction, so the on-screen keyboard is inhibited until the user
-    // taps the field again.
+    // The page getting the focus back is not a user interaction, so by default the on-screen keyboard is inhibited
+    // until the user taps the field again.
     clickFieldAndWaitUntilInputMethodEnabled(test);
     test->runJavaScriptAndWaitUntilFinished("editable.value = 'abc'; editable.setSelectionRange(3, 3)", nullptr);
     hideViewAndWaitUntilPageUnfocused(test);
@@ -2067,6 +2136,27 @@ static void testWebKitInputMethodContextViewFocusOutAndInVisibleContentEditable(
     g_assert_true(test->isInputMethodEnabled());
     g_assert_cmpuint(test->focusInCount(), ==, 1);
     waitForCursorAreaAndSurroundingText(test);
+}
+
+static void testWebKitInputMethodContextViewFocusOutAndInShowOnScreenKeyboard(InputMethodTest* test, gconstpointer)
+{
+    webkit_settings_set_show_on_screen_keyboard_on_view_focus(webkit_web_view_get_settings(test->webView()), TRUE);
+    if (!loadFieldForViewFocusTest(test))
+        return;
+
+    // With show-on-screen-keyboard-on-view-focus, the field gets the on-screen keyboard back, even if a script
+    // focused it.
+    test->focusEditableAndWaitUntilInputMethodEnabled();
+    g_assert_cmpuint(test->hints(), ==, WEBKIT_INPUT_HINT_INHIBIT_OSK);
+    hideViewAndWaitUntilPageUnfocused(test);
+    g_assert_false(test->isInputMethodEnabled());
+
+    test->clearInputMethodCounters();
+    showViewAndWaitUntilPageFocused(test);
+    test->assertJavaScriptBecomesTrue("document.activeElement.id === 'editable'");
+    g_assert_true(test->isInputMethodEnabled());
+    g_assert_cmpuint(test->focusInCount(), ==, 1);
+    g_assert_cmpuint(test->hints(), ==, WEBKIT_INPUT_HINT_NONE);
 }
 
 static void testWebKitInputMethodContextViewFocusOutRefocus(InputMethodTest* test, gconstpointer)
@@ -2275,11 +2365,11 @@ static void serverCallback(SoupServer*, SoupServerMessage* message, const char*,
 
 static void testWebKitInputMethodContextFocusBackForwardCache(InputMethodTest* test, gconstpointer)
 {
-    test->loadURI(kServer->getURIForPath("/one").data());
+    test->loadURI(kServer->getURIForPath("/one"));
     test->waitUntilLoadFinished();
     test->focusEditableAndWaitUntilInputMethodEnabled();
 
-    test->loadURI(kServer->getURIForPath("/two").data());
+    test->loadURI(kServer->getURIForPath("/two"));
     test->waitUntilLoadFinished();
     test->waitUntilInputMethodDisabled();
 
@@ -2328,9 +2418,9 @@ static void testWebKitInputMethodContextClickAfterScriptFocus(InputMethodTest* t
 
 static void testWebKitInputMethodContextBackForwardCacheWithoutFocus(InputMethodTest* test, gconstpointer)
 {
-    test->loadURI(kServer->getURIForPath("/one").data());
+    test->loadURI(kServer->getURIForPath("/one"));
     test->waitUntilLoadFinished();
-    test->loadURI(kServer->getURIForPath("/two").data());
+    test->loadURI(kServer->getURIForPath("/two"));
     test->waitUntilLoadFinished();
 
     test->clearInputMethodCounters();
@@ -2342,6 +2432,52 @@ static void testWebKitInputMethodContextBackForwardCacheWithoutFocus(InputMethod
 
     g_assert_cmpuint(test->focusInCount(), ==, 0);
     g_assert_false(test->isInputMethodEnabled());
+}
+
+static void testWebKitInputMethodContextFocusProcessSwap(InputMethodTest* test, gconstpointer)
+{
+    test->loadURI(kServer->getURIForPath("/one"));
+    test->waitUntilLoadFinished();
+    test->focusEditableAndWaitUntilInputMethodEnabled();
+
+    // The server's pages are on 127.0.0.1, so a page on localhost is of another site and loads in another web process.
+    test->clearInputMethodCounters();
+    GUniquePtr<char> otherSiteURI(g_strdup_printf("http://localhost:%u/two", kServer->port()));
+    test->loadURI(otherSiteURI.get());
+    test->waitUntilLoadFinished();
+    test->assertJavaScriptBecomesTrue("document.activeElement === document.body");
+    g_assert_false(test->isInputMethodEnabled());
+    g_assert_cmpuint(test->focusOutCount(), ==, 1);
+    g_assert_cmpuint(test->focusInCount(), ==, 0);
+
+    // Back swaps to the suspended web process of the first page, which has to send its state again.
+    g_assert_true(webkit_web_view_can_go_back(test->webView()));
+    test->goBack();
+    test->waitUntilLoadFinished();
+    test->assertJavaScriptBecomesTrue("window.shownFromCache");
+    test->assertJavaScriptBecomesTrue("document.activeElement.id === 'editable'");
+    test->waitUntilInputMethodEnabled();
+    g_assert_cmpuint(test->focusInCount(), ==, 1);
+    g_assert_cmpuint(test->hints() & WEBKIT_INPUT_HINT_INHIBIT_OSK, ==, WEBKIT_INPUT_HINT_INHIBIT_OSK);
+}
+
+static void testWebKitInputMethodContextFocusWebProcessTerminated(InputMethodTest* test, gconstpointer)
+{
+    test->loadURI(kServer->getURIForPath("/one"));
+    test->waitUntilLoadFinished();
+    test->focusEditableAndWaitUntilInputMethodEnabled();
+
+    test->clearInputMethodCounters();
+    test->m_expectedWebProcessCrash = true;
+    webkit_web_view_terminate_web_process(test->webView());
+    g_assert_false(test->isInputMethodEnabled());
+    g_assert_cmpuint(test->focusOutCount(), ==, 1);
+
+    test->loadURI(kServer->getURIForPath("/one"));
+    test->waitUntilLoadFinished();
+    test->assertJavaScriptBecomesTrue("document.activeElement === document.body");
+    g_assert_false(test->isInputMethodEnabled());
+    g_assert_cmpuint(test->focusInCount(), ==, 0);
 }
 
 static void testWebKitInputMethodContextFocusInteraction(InputMethodTest* test, gconstpointer)
@@ -2419,7 +2555,7 @@ static void testWebKitInputMethodContextContentType(InputMethodTest* test, gcons
     test->waitUntilLoadFinished();
     test->focusEditableAndWaitUntilInputMethodEnabled();
     g_assert_cmpuint(test->purpose(), ==, WEBKIT_INPUT_PURPOSE_PASSWORD);
-    g_assert_cmpuint(test->hints(), ==, WEBKIT_INPUT_HINT_INHIBIT_OSK);
+    g_assert_cmpuint(test->hints(), ==, WEBKIT_INPUT_HINT_PRIVATE | WEBKIT_INPUT_HINT_INHIBIT_OSK);
     test->unfocusEditableAndWaitUntilInputMethodDisabled();
 
     test->loadHtml("<input id='editable' type='search' spellcheck='false'>", nullptr);
@@ -2584,8 +2720,8 @@ static void testWebKitInputMethodContextInputMode(InputMethodTest* test, gconstp
     checkInput("type='tel' inputmode='invalid'", WEBKIT_INPUT_PURPOSE_PHONE, 0);
 
     // A password field keeps its purpose, but inputmode="none" still inhibits the keyboard.
-    checkInput("type='password' inputmode='numeric'", WEBKIT_INPUT_PURPOSE_PASSWORD, 0);
-    checkInput("type='password' inputmode='none'", WEBKIT_INPUT_PURPOSE_PASSWORD, WEBKIT_INPUT_HINT_INHIBIT_OSK);
+    checkInput("type='password' inputmode='numeric'", WEBKIT_INPUT_PURPOSE_PASSWORD, WEBKIT_INPUT_HINT_PRIVATE);
+    checkInput("type='password' inputmode='none'", WEBKIT_INPUT_PURPOSE_PASSWORD, WEBKIT_INPUT_HINT_PRIVATE | WEBKIT_INPUT_HINT_INHIBIT_OSK);
 }
 
 static void testWebKitInputMethodContextReadOnly(InputMethodTest* test, gconstpointer)
@@ -2650,6 +2786,57 @@ static void testWebKitInputMethodContextReadOnlyChange(InputMethodTest* test, gc
     }
 }
 
+static void testWebKitInputMethodContextEnterKeyHint(InputMethodTest* test, gconstpointer)
+{
+    auto checkElement = [&](const char* element, WebKitInputEnterKeyHint enterKeyHint) {
+        test->loadHtml(element, nullptr);
+        test->waitUntilLoadFinished();
+        test->focusEditableAndWaitUntilInputMethodEnabled();
+        g_assert_cmpuint(test->enterKeyHint(), ==, enterKeyHint);
+        test->unfocusEditableAndWaitUntilInputMethodDisabled();
+    };
+
+    checkElement("<input id='editable' spellcheck='false'>", WEBKIT_INPUT_ENTER_KEY_HINT_UNSPECIFIED);
+    checkElement("<input id='editable' spellcheck='false' enterkeyhint='enter'>", WEBKIT_INPUT_ENTER_KEY_HINT_ENTER);
+    checkElement("<input id='editable' spellcheck='false' enterkeyhint='done'>", WEBKIT_INPUT_ENTER_KEY_HINT_DONE);
+    checkElement("<input id='editable' spellcheck='false' enterkeyhint='go'>", WEBKIT_INPUT_ENTER_KEY_HINT_GO);
+    checkElement("<input id='editable' spellcheck='false' enterkeyhint='next'>", WEBKIT_INPUT_ENTER_KEY_HINT_NEXT);
+    checkElement("<input id='editable' spellcheck='false' enterkeyhint='previous'>", WEBKIT_INPUT_ENTER_KEY_HINT_PREVIOUS);
+    checkElement("<input id='editable' spellcheck='false' enterkeyhint='search'>", WEBKIT_INPUT_ENTER_KEY_HINT_SEARCH);
+    checkElement("<input id='editable' spellcheck='false' enterkeyhint='send'>", WEBKIT_INPUT_ENTER_KEY_HINT_SEND);
+
+    // The attribute value is case-insensitive, and an invalid value is the same as a missing attribute.
+    checkElement("<input id='editable' spellcheck='false' enterkeyhint='SEARCH'>", WEBKIT_INPUT_ENTER_KEY_HINT_SEARCH);
+    checkElement("<input id='editable' spellcheck='false' enterkeyhint='invalid'>", WEBKIT_INPUT_ENTER_KEY_HINT_UNSPECIFIED);
+
+    // The hint is independent of the purpose.
+    checkElement("<input id='editable' type='search' spellcheck='false'>", WEBKIT_INPUT_ENTER_KEY_HINT_UNSPECIFIED);
+    checkElement("<input id='editable' type='email' spellcheck='false' enterkeyhint='send'>", WEBKIT_INPUT_ENTER_KEY_HINT_SEND);
+
+    checkElement("<textarea id='editable' spellcheck='false' enterkeyhint='send'></textarea>", WEBKIT_INPUT_ENTER_KEY_HINT_SEND);
+    checkElement("<div id='editable' contenteditable spellcheck='false' enterkeyhint='next'></div>", WEBKIT_INPUT_ENTER_KEY_HINT_NEXT);
+}
+
+static void testWebKitInputMethodContextEnterKeyHintFocusChange(InputMethodTest* test, gconstpointer)
+{
+    // The fields differ only in their enterkeyhint, so the embedder gets no focus out when the focus
+    // moves between them, but it should still get the hint of the new field.
+    test->loadHtml("<style>*{position:absolute;left:0;width:200px;height:30px;margin:0;padding:0;border:0}</style>"
+        "<input id='first' style='top:0' spellcheck='false' enterkeyhint='next'>"
+        "<input id='second' style='top:50px' spellcheck='false' enterkeyhint='search'>", nullptr);
+    test->waitUntilLoadFinished();
+
+    test->clickMouseButton(20, 15);
+    test->assertJavaScriptBecomesTrue("document.activeElement.id === 'first'");
+    test->waitUntilInputMethodEnabled();
+    g_assert_cmpuint(test->enterKeyHint(), ==, WEBKIT_INPUT_ENTER_KEY_HINT_NEXT);
+
+    test->clickMouseButton(20, 65);
+    test->assertJavaScriptBecomesTrue("document.activeElement.id === 'second'");
+    test->waitUntilInputMethodEnabled();
+    g_assert_cmpuint(test->enterKeyHint(), ==, WEBKIT_INPUT_ENTER_KEY_HINT_SEARCH);
+}
+
 static void testWebKitInputMethodContextInputModeChange(InputMethodTest* test, gconstpointer)
 {
     // The button changes the inputmode of the field from its click handler. It does not take the focus.
@@ -2711,6 +2898,114 @@ static void testWebKitInputMethodContextInputModeChange(InputMethodTest* test, g
     }
 }
 
+static void testWebKitInputMethodContextTypeChange(InputMethodTest* test, gconstpointer)
+{
+    // The button toggles the type of the field between password and text from its click handler, like a
+    // "show password" button. It does not take the focus.
+    for (auto* type : { "password", "text" }) {
+        GUniquePtr<char> html(g_strdup_printf("<style>*{position:absolute;left:0;width:200px;height:30px;margin:0;padding:0;border:0}</style>"
+            "<input id='editable' type='%s' spellcheck='false'>"
+            "<button style='top:50px' onmousedown='event.preventDefault()' onclick=\"editable.type = editable.type == 'password' ? 'text' : 'password'\"></button>"
+            "<script>var editable = document.getElementById('editable')</script>", type));
+        test->loadHtml(html.get(), nullptr);
+        test->waitUntilLoadFinished();
+        test->clickMouseButton(20, 15);
+        test->assertJavaScriptBecomesTrue("document.activeElement.id === 'editable'");
+        test->waitUntilInputMethodEnabled();
+        bool isPassword = !g_strcmp0(type, "password");
+        g_assert_cmpuint(test->purpose(), ==, isPassword ? WEBKIT_INPUT_PURPOSE_PASSWORD : WEBKIT_INPUT_PURPOSE_FREE_FORM);
+        g_assert_cmpuint(test->hints(), ==, isPassword ? WEBKIT_INPUT_HINT_PRIVATE : 0);
+        test->clearInputMethodCounters();
+
+        // Once the field has been a password field, the input method is asked not to learn from it,
+        // even after its password is revealed.
+        test->clickMouseButton(20, 65);
+        test->waitForContentType(isPassword ? WEBKIT_INPUT_PURPOSE_FREE_FORM : WEBKIT_INPUT_PURPOSE_PASSWORD, WEBKIT_INPUT_HINT_PRIVATE);
+        test->clickMouseButton(20, 65);
+        test->waitForContentType(isPassword ? WEBKIT_INPUT_PURPOSE_PASSWORD : WEBKIT_INPUT_PURPOSE_FREE_FORM, WEBKIT_INPUT_HINT_PRIVATE);
+
+        // The embedder is told about the change of content type only, not about a new focus.
+        g_assert_cmpuint(test->focusInCount(), ==, 0);
+        g_assert_cmpuint(test->focusOutCount(), ==, 0);
+        g_assert_true(test->isInputMethodEnabled());
+        test->assertJavaScriptBecomesTrue("document.activeElement.id === 'editable'");
+        test->unfocusEditableAndWaitUntilInputMethodDisabled();
+    }
+
+    // The button runs the given script from its click handler. It does not take the focus.
+    auto changeByClick = [&](const char* script) {
+        GUniquePtr<char> action(g_strdup_printf("action = () => { %s }", script));
+        test->runJavaScriptAndWaitUntilFinished(action.get(), nullptr);
+        test->clickMouseButton(20, 65);
+    };
+    auto loadAndFocus = [&](const char* type) {
+        GUniquePtr<char> html(g_strdup_printf("<style>*{position:absolute;left:0;width:200px;height:30px;margin:0;padding:0;border:0}</style>"
+            "<input id='editable' type='%s' spellcheck='false'>"
+            "<button style='top:50px' onmousedown='event.preventDefault()' onclick='action()'></button>"
+            "<script>var action, editable = document.getElementById('editable')</script>", type));
+        test->loadHtml(html.get(), nullptr);
+        test->waitUntilLoadFinished();
+        test->clickMouseButton(20, 15);
+        test->assertJavaScriptBecomesTrue("document.activeElement.id === 'editable'");
+        test->waitUntilInputMethodEnabled();
+        test->clearInputMethodCounters();
+    };
+
+    // inputmode is ignored for a password field, but applies again once the password is revealed.
+    loadAndFocus("password");
+    changeByClick("editable.setAttribute('inputmode', 'numeric')");
+    test->assertJavaScriptBecomesTrue("editable.inputMode === 'numeric'");
+    g_assert_cmpuint(test->purpose(), ==, WEBKIT_INPUT_PURPOSE_PASSWORD);
+    g_assert_cmpuint(test->hints(), ==, WEBKIT_INPUT_HINT_PRIVATE);
+    changeByClick("editable.type = 'text'");
+    test->waitForContentType(WEBKIT_INPUT_PURPOSE_DIGITS, WEBKIT_INPUT_HINT_PRIVATE);
+    changeByClick("editable.removeAttribute('inputmode')");
+    test->waitForContentType(WEBKIT_INPUT_PURPOSE_FREE_FORM, WEBKIT_INPUT_HINT_PRIVATE);
+    g_assert_cmpuint(test->focusInCount(), ==, 0);
+    g_assert_cmpuint(test->focusOutCount(), ==, 0);
+
+    // A revealed password field is still private when it gets the focus again.
+    test->unfocusEditableAndWaitUntilInputMethodDisabled();
+    test->clickMouseButton(20, 15);
+    test->assertJavaScriptBecomesTrue("document.activeElement.id === 'editable'");
+    test->waitUntilInputMethodEnabled();
+    g_assert_cmpuint(test->purpose(), ==, WEBKIT_INPUT_PURPOSE_FREE_FORM);
+    g_assert_cmpuint(test->hints(), ==, WEBKIT_INPUT_HINT_PRIVATE);
+    test->unfocusEditableAndWaitUntilInputMethodDisabled();
+
+    // The purpose follows the other text types, and a field that has never been a password field is not private.
+    loadAndFocus("text");
+    changeByClick("editable.type = 'email'");
+    test->waitForContentType(WEBKIT_INPUT_PURPOSE_EMAIL, 0);
+    changeByClick("editable.type = 'tel'");
+    test->waitForContentType(WEBKIT_INPUT_PURPOSE_PHONE, 0);
+    changeByClick("editable.type = 'number'");
+    test->waitForContentType(WEBKIT_INPUT_PURPOSE_NUMBER, 0);
+    changeByClick("editable.type = 'url'");
+    test->waitForContentType(WEBKIT_INPUT_PURPOSE_URL, 0);
+    changeByClick("editable.type = 'search'");
+    test->waitForContentType(WEBKIT_INPUT_PURPOSE_SEARCH, 0);
+    changeByClick("editable.type = 'text'");
+    test->waitForContentType(WEBKIT_INPUT_PURPOSE_FREE_FORM, 0);
+    g_assert_cmpuint(test->focusInCount(), ==, 0);
+    g_assert_cmpuint(test->focusOutCount(), ==, 0);
+
+    // A field that stops being a text field loses the input method, which the embedder sees as a focus out,
+    // and gets it again when it becomes a text field again.
+    changeByClick("editable.type = 'checkbox'");
+    test->waitUntilInputMethodDisabled();
+    g_assert_cmpuint(test->focusInCount(), ==, 0);
+    g_assert_cmpuint(test->focusOutCount(), ==, 1);
+    changeByClick("editable.type = 'text'");
+    test->waitUntilInputMethodEnabled();
+    g_assert_cmpuint(test->focusInCount(), ==, 1);
+    g_assert_cmpuint(test->focusOutCount(), ==, 1);
+    g_assert_cmpuint(test->purpose(), ==, WEBKIT_INPUT_PURPOSE_FREE_FORM);
+    g_assert_cmpuint(test->hints(), ==, 0);
+    test->assertJavaScriptBecomesTrue("document.activeElement.id === 'editable'");
+    test->unfocusEditableAndWaitUntilInputMethodDisabled();
+}
+
 void beforeAll()
 {
     kServer = new WebKitTestServer();
@@ -2736,6 +3031,7 @@ void beforeAll()
     InputMethodTest::add("WebKitInputMethodContext", "reset", testWebKitInputMethodContextReset);
     InputMethodTest::add("WebKitInputMethodContext", "cursor-area", testWebKitInputMethodContextCursorArea);
     InputMethodTest::add("WebKitInputMethodContext", "preedit-cursor", testWebKitInputMethodContextPreeditCursor);
+    InputMethodTest::add("WebKitInputMethodContext", "preedit-cursor-move", testWebKitInputMethodContextPreeditCursorMove);
     InputMethodTest::add("WebKitInputMethodContext", "preedit-over-selection", testWebKitInputMethodContextPreeditOverSelection);
     InputMethodTest::add("WebKitInputMethodContext", "commit-without-preedit", testWebKitInputMethodContextCommitWithoutPreedit);
 #if ENABLE(WPE_PLATFORM)
@@ -2753,6 +3049,7 @@ void beforeAll()
     InputMethodTest::add("WebKitInputMethodContext", "view-focus-out-and-in-script-focus", testWebKitInputMethodContextViewFocusOutAndInScriptFocus);
     InputMethodTest::add("WebKitInputMethodContext", "view-focus-out-and-in-visible", testWebKitInputMethodContextViewFocusOutAndInVisible);
     InputMethodTest::add("WebKitInputMethodContext", "view-focus-out-and-in-visible-contenteditable", testWebKitInputMethodContextViewFocusOutAndInVisibleContentEditable);
+    InputMethodTest::add("WebKitInputMethodContext", "view-focus-out-and-in-show-on-screen-keyboard", testWebKitInputMethodContextViewFocusOutAndInShowOnScreenKeyboard);
     InputMethodTest::add("WebKitInputMethodContext", "view-focus-out-refocus", testWebKitInputMethodContextViewFocusOutRefocus);
     InputMethodTest::add("WebKitInputMethodContext", "view-focus-out-focus-change", testWebKitInputMethodContextViewFocusOutFocusChange);
     InputMethodTest::add("WebKitInputMethodContext", "view-focus-out-window-focus-handler", testWebKitInputMethodContextViewFocusOutWindowFocusHandler);
@@ -2764,6 +3061,8 @@ void beforeAll()
 #endif
     InputMethodTest::add("WebKitInputMethodContext", "focus-back-forward-cache", testWebKitInputMethodContextFocusBackForwardCache);
     InputMethodTest::add("WebKitInputMethodContext", "back-forward-cache-without-focus", testWebKitInputMethodContextBackForwardCacheWithoutFocus);
+    InputMethodTest::add("WebKitInputMethodContext", "focus-process-swap", testWebKitInputMethodContextFocusProcessSwap);
+    InputMethodTest::add("WebKitInputMethodContext", "focus-web-process-terminated", testWebKitInputMethodContextFocusWebProcessTerminated);
     InputMethodTest::add("WebKitInputMethodContext", "click-after-script-focus", testWebKitInputMethodContextClickAfterScriptFocus);
     InputMethodTest::add("WebKitInputMethodContext", "focus-interaction", testWebKitInputMethodContextFocusInteraction);
     InputMethodTest::add("WebKitInputMethodContext", "content-type", testWebKitInputMethodContextContentType);
@@ -2774,6 +3073,9 @@ void beforeAll()
     InputMethodTest::add("WebKitInputMethodContext", "read-only-change", testWebKitInputMethodContextReadOnlyChange);
     InputMethodTest::add("WebKitInputMethodContext", "input-mode", testWebKitInputMethodContextInputMode);
     InputMethodTest::add("WebKitInputMethodContext", "input-mode-change", testWebKitInputMethodContextInputModeChange);
+    InputMethodTest::add("WebKitInputMethodContext", "enter-key-hint", testWebKitInputMethodContextEnterKeyHint);
+    InputMethodTest::add("WebKitInputMethodContext", "enter-key-hint-focus-change", testWebKitInputMethodContextEnterKeyHintFocusChange);
+    InputMethodTest::add("WebKitInputMethodContext", "type-change", testWebKitInputMethodContextTypeChange);
 }
 
 void afterAll()

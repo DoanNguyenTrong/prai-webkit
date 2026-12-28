@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2011, 2012 Google Inc. All rights reserved.
- * Copyright (C) 2011-2025 Apple Inc. All rights reserved.
+ * Copyright (C) 2011-2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions are
@@ -124,16 +124,14 @@ DocumentThreadableLoader::DocumentThreadableLoader(Document& document, Threadabl
     , m_options(options)
     , m_origin(WTF::move(origin))
     , m_referrer(WTF::move(referrer))
+    , m_contentSecurityPolicy(WTF::move(contentSecurityPolicy))
+    , m_crossOriginEmbedderPolicy(WTF::move(crossOriginEmbedderPolicy))
     , m_sameOriginRequest(protect(securityOrigin())->canRequest(request.url(), OriginAccessPatternsForWebProcess::singleton()))
     , m_simpleRequest(true)
     , m_async(blockingBehavior == LoadAsynchronously)
     , m_delayCallbacksForIntegrityCheck(!m_options.integrity.isEmpty())
-    , m_contentSecurityPolicy(WTF::move(contentSecurityPolicy))
-    , m_crossOriginEmbedderPolicy(WTF::move(crossOriginEmbedderPolicy))
     , m_shouldLogError(shouldLogError)
 {
-    relaxAdoptionRequirement();
-
     // Setting a referrer header is only supported in the async code path.
     ASSERT(m_async || m_referrer.isEmpty());
 
@@ -316,7 +314,7 @@ void DocumentThreadableLoader::redirectReceived(CachedResource& resource, Resour
     ASSERT_UNUSED(resource, &resource == m_resource);
 
     Ref protectedThis { *this };
-    --m_options.maxRedirectCount;
+    --m_options.remainingRedirectCount;
 
     m_responseURL = request.url();
 
@@ -615,7 +613,7 @@ void DocumentThreadableLoader::loadRequest(ResourceRequest&& request, SecurityCh
 
         request.setAllowCookies(m_options.storedCredentialsPolicy == StoredCredentialsPolicy::Use);
         CachedResourceRequest newRequest(WTF::move(request), options);
-        newRequest.setInitiatorType(AtomString { m_options.initiatorType });
+        newRequest.setInitiatorType(m_options.initiatorType);
         newRequest.setOrigin(protect(securityOrigin()));
 
         ASSERT(!m_resource);
@@ -645,14 +643,14 @@ void DocumentThreadableLoader::loadRequest(ResourceRequest&& request, SecurityCh
     if (!frame)
         return;
 
-    if (MixedContentChecker::shouldBlockRequest(*frame, requestURL))
+    if (MixedContentChecker::shouldBlockRequest(*frame, requestURL, MixedContentChecker::IsUpgradable::No, request.targetAddressSpace()))
         return;
 
     RefPtr<SharedBuffer> data;
     ResourceError error;
     ResourceResponse response;
     Ref frameLoader = frame->loader();
-    auto identifier = frameLoader->loadResourceSynchronously(request, m_options.clientCredentialPolicy, m_options, *m_originalHeaders, error, response, data);
+    auto identifier = frameLoader->loadResourceSynchronously(request, m_options.clientCredentialPolicy, m_options, *m_originalHeaders, error, response, data, m_options.initiatorType);
 
     loadTiming.markEndTime();
 

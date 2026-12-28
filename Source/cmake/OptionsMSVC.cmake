@@ -54,6 +54,18 @@ if (CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_NAME STREQUAL "Wind
     message(STATUS "Cross-compile RC: ${CMAKE_RC_COMPILER}")
 endif ()
 
+# Swift only ships a release-CRT swiftrt.obj: https://github.com/swiftlang/swift/issues/87468
+set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
+
+# applocal looks in debug/bin for Debug builds, which release-only vcpkg doesn't have.
+if (DEFINED VCPKG_TARGET_TRIPLET AND DEFINED _VCPKG_INSTALLED_DIR)
+    set(VCPKG_APPLOCAL_DEPS OFF)
+    file(GLOB _vcpkg_dlls "${_VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin/*.dll") # NOLINT
+    if (_vcpkg_dlls)
+        file(COPY ${_vcpkg_dlls} DESTINATION "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+    endif ()
+endif ()
+
 function(MSVC_ADD_COMPILE_OPTIONS)
     foreach (_option ${ARGV})
         add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:${_option}>)
@@ -64,14 +76,18 @@ endfunction()
 MSVC_ADD_COMPILE_OPTIONS(/clang:-masm=att)
 
 # Create pdb files for debugging purposes, also for Release builds
-MSVC_ADD_COMPILE_OPTIONS(/Zi /GS)
+if (DEBUG_LINE_TABLES_ONLY)
+    MSVC_ADD_COMPILE_OPTIONS(-gline-tables-only /GS)
+else ()
+    MSVC_ADD_COMPILE_OPTIONS(/Zi /GS)
+endif ()
 
 # Disable ICF (identical code folding) optimization,
 # as it makes it unsafe to pointer-compare functions with identical definitions.
 add_link_options(/DEBUG /OPT:NOICF /OPT:REF)
 
 # We do not use exceptions
-add_definitions(-D_HAS_EXCEPTIONS=0)
+webkit_add_compile_definitions(_HAS_EXCEPTIONS=0)
 string(REGEX REPLACE "/EH[-a-z]+" "" CMAKE_CXX_FLAGS ${CMAKE_CXX_FLAGS})
 MSVC_ADD_COMPILE_OPTIONS(/EHa- /EHc- /EHs- /fp:except-)
 

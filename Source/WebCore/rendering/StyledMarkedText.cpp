@@ -28,17 +28,23 @@
 
 #include "ColorBlending.h"
 #include "ElementRuleCollector.h"
+#include "IntSize.h"
+#include "LocalFrameView.h"
+#include "LocalFrameViewInlines.h"
 #include "RenderElement.h"
+#include "RenderObjectDocument.h"
 #include "RenderText.h"
 #include "RenderTheme.h"
+#include "RenderView.h"
 #include "RenderedDocumentMarker.h"
 #include "StyleComputedStyle+GettersInlines.h"
+#include <algorithm>
 
 namespace WebCore {
 
 static void computeDecorationStylesForPseudoElementStyle(StyledMarkedText::Style& style, const Style::ComputedStyle& pseudoElementStyle, const PaintInfo& paintInfo)
 {
-    auto color = TextDecorationPainter::decorationColor(pseudoElementStyle, paintInfo.paintBehavior);
+    auto color = Paint::TextDecorationPainter::decorationColor(pseudoElementStyle, paintInfo.paintBehavior);
     auto decorationStyle = pseudoElementStyle.textDecorationStyle();
     auto thickness = pseudoElementStyle.textDecorationThickness();
     auto decorations = pseudoElementStyle.textDecorationLine();
@@ -61,15 +67,20 @@ static void computeDecorationStylesForPseudoElementStyle(StyledMarkedText::Style
     }
 }
 
-static void computeStyleForPseudoElementStyle(StyledMarkedText::Style& style, const Style::ComputedStyle* pseudoElementStyle, const PaintInfo& paintInfo)
+static void computeStyleForPseudoElementStyle(StyledMarkedText::Style& style, const Style::ComputedStyle* pseudoElementStyle, IntSize viewportSize, const PaintInfo& paintInfo)
 {
     if (!pseudoElementStyle)
         return;
 
     CheckedRef checkedPseudoElementStyle = *pseudoElementStyle;
-    style.backgroundColor = checkedPseudoElementStyle->visitedDependentBackgroundColorApplyingColorFilter(paintInfo.paintBehavior);
+    style.backgroundColor = checkedPseudoElementStyle->visitedDependentUsedBackgroundColorApplyingColorFilter(paintInfo.paintBehavior);
     style.textStyles.fillColor = checkedPseudoElementStyle->visitedDependentTextFillColorApplyingColorFilter(paintInfo.paintBehavior);
-    style.textStyles.strokeColor = checkedPseudoElementStyle->usedStrokeColor();
+    // Highlight pseudos apply only the unprefixed stroke properties; the legacy -webkit-text-stroke pair does not apply, so don't inherit the originating element's text stroke.
+    if (checkedPseudoElementStyle->hasExplicitlySetStrokeColor()) {
+        style.textStyles.strokeColor = checkedPseudoElementStyle->usedStrokeColor();
+        style.textStyles.strokeWidth = checkedPseudoElementStyle->usedStrokeWidth(viewportSize);
+    } else
+        style.textStyles.strokeWidth = 0;
     style.textStyles.hasExplicitlySetFillColor = checkedPseudoElementStyle->hasExplicitlySetColor();
 
     computeDecorationStylesForPseudoElementStyle(style, checkedPseudoElementStyle.get(), paintInfo);
@@ -77,7 +88,7 @@ static void computeStyleForPseudoElementStyle(StyledMarkedText::Style& style, co
     style.textShadow = checkedPseudoElementStyle->textShadow();
 }
 
-static StyledMarkedText resolveStyleForMarkedText(const MarkedText& markedText, const StyledMarkedText::Style& baseStyle, const RenderText& renderer, const Style::ComputedStyle& lineStyle, const PaintInfo& paintInfo)
+static StyledMarkedText resolveStyleForMarkedText(const MarkedText& markedText, const StyledMarkedText::Style& baseStyle, const RenderText& renderer, const Style::ComputedStyle& lineStyle, IntSize viewportSize, const PaintInfo& paintInfo)
 {
     static constexpr OptionSet systemAppearanceOptions { StyleColorOptions::UseSystemAppearance };
 
@@ -95,24 +106,25 @@ static StyledMarkedText resolveStyleForMarkedText(const MarkedText& markedText, 
     case MarkedText::Type::Unmarked:
         break;
     case MarkedText::Type::GrammarError: {
-        auto* renderStyle = renderer.grammarErrorPseudoStyle();
-        computeStyleForPseudoElementStyle(style, renderStyle, paintInfo);
+        CheckedPtr renderStyle = renderer.grammarErrorPseudoStyle();
+        computeStyleForPseudoElementStyle(style, renderStyle.get(), viewportSize, paintInfo);
         break;
     }
     case MarkedText::Type::Highlight: {
-        auto renderStyle = renderer.parent()->resolvePseudoElementStyle({ PseudoElementType::Highlight, markedText.highlightName }, &renderer.style());
-        computeStyleForPseudoElementStyle(style, renderStyle.get(), paintInfo);
+        CheckedPtr renderStyle = renderer.lazyPseudoElementStyle({ PseudoElementType::Highlight, markedText.highlightName });
+        computeStyleForPseudoElementStyle(style, renderStyle.get(), viewportSize, paintInfo);
         break;
     }
     case MarkedText::Type::SpellingError: {
-        auto* renderStyle = renderer.spellingErrorPseudoStyle();
-        computeStyleForPseudoElementStyle(style, renderStyle, paintInfo);
+        CheckedPtr renderStyle = renderer.spellingErrorPseudoStyle();
+        computeStyleForPseudoElementStyle(style, renderStyle.get(), viewportSize, paintInfo);
         break;
     }
     case MarkedText::Type::FragmentHighlight: {
         if (CheckedPtr renderStyle = renderer.targetTextPseudoStyle()) {
-            computeStyleForPseudoElementStyle(style, renderStyle.get(), paintInfo);
-            break;
+            computeStyleForPseudoElementStyle(style, renderStyle.get(), viewportSize, paintInfo);
+            if (renderStyle->hasAuthorHighlightColors())
+                break;
         }
 
         style.backgroundColor = renderer.theme().annotationHighlightBackgroundColor(systemAppearanceOptions);
@@ -139,13 +151,13 @@ static StyledMarkedText resolveStyleForMarkedText(const MarkedText& markedText, 
         style.alpha = 0.0;
         break;
     case MarkedText::Type::DictationStreamingOpacity:
-        if (auto* marker = markedText.marker)
+        if (CheckedPtr marker = markedText.marker)
             style.alpha = std::get<DocumentMarker::DictationStreamingOpacityData>(marker->data()).opacity;
         break;
     case MarkedText::Type::Selection: {
-        style.textStyles = computeTextSelectionPaintStyle(style.textStyles, renderer, lineStyle, paintInfo, style.textShadow);
+        style.textStyles = Paint::computeTextSelectionStyle(style.textStyles, renderer, lineStyle, paintInfo, style.textShadow);
 
-        if (auto selectionStyle = renderer.selectionPseudoStyle())
+        if (CheckedPtr selectionStyle = renderer.selectionPseudoStyle())
             computeDecorationStylesForPseudoElementStyle(style, *selectionStyle, paintInfo);
 
         Color selectionBackgroundColor = renderer.selectionBackgroundColor();
@@ -158,7 +170,7 @@ static StyledMarkedText resolveStyleForMarkedText(const MarkedText& markedText, 
     case MarkedText::Type::TextMatch: {
         // Text matches always use the light system appearance.
 #if PLATFORM(MAC)
-        style.textStyles.fillColor = renderer.theme().systemColor(CSSValueAppleSystemLabel, systemAppearanceOptions);
+        style.textStyles.fillColor = renderer.theme().systemColor(CSSValueID::AppleSystemLabel, systemAppearanceOptions);
 #endif
         style.backgroundColor = renderer.theme().textSearchHighlightColor(systemAppearanceOptions);
         break;
@@ -172,15 +184,15 @@ static StyledMarkedText resolveStyleForMarkedText(const MarkedText& markedText, 
 StyledMarkedText::Style StyledMarkedText::computeStyleForUnmarkedMarkedText(const RenderText& renderer, const WebCore::Style::ComputedStyle& lineStyle, bool isFirstLine, const PaintInfo& paintInfo)
 {
     StyledMarkedText::Style style;
-    style.textDecorationStyles = TextDecorationPainter::stylesForRenderer(renderer, lineStyle.textDecorationLineInEffect(), isFirstLine, paintInfo.paintBehavior);
-    style.textStyles = computeTextPaintStyle(renderer, lineStyle, paintInfo);
+    style.textDecorationStyles = Paint::TextDecorationPainter::stylesForRenderer(renderer, lineStyle.textDecorationLineInEffect(), isFirstLine, paintInfo.paintBehavior);
+    style.textStyles = Paint::computeTextStyle(renderer, lineStyle, paintInfo);
     style.textShadow = paintInfo.forceTextColor() ? WebCore::Style::TextShadows { CSS::Keyword::None { } } : lineStyle.textShadow();
     return style;
 }
 
-static TextDecorationPainter::Styles NODELETE computeStylesForTextDecorations(const TextDecorationPainter::Styles& previousTextDecorationStyles, const TextDecorationPainter::Styles& currentTextDecorationStyles)
+static Paint::TextDecorationPainter::Styles computeStylesForTextDecorations(const Paint::TextDecorationPainter::Styles& previousTextDecorationStyles, const Paint::TextDecorationPainter::Styles& currentTextDecorationStyles)
 {
-    auto textDecorations = TextDecorationPainter::textDecorationsInEffectForStyle(currentTextDecorationStyles);
+    auto textDecorations = Paint::TextDecorationPainter::textDecorationsInEffectForStyle(currentTextDecorationStyles);
 
     if (textDecorations.isNone())
         return previousTextDecorationStyles;
@@ -225,9 +237,12 @@ static Vector<StyledMarkedText> coalesceAdjacentWithSameRanges(Vector<StyledMark
             // Take text color of StyledMarkedText, maintaining insertion and priority order.
             if (text.type != MarkedText::Type::Unmarked && text.style.textStyles.hasExplicitlySetFillColor)
                 previousStyledMarkedText.style.textStyles.fillColor = text.style.textStyles.fillColor;
-            // Take the text-shadow of the frontmost highlight.
-            if (!text.highlightName.isNull())
+            // Take the text-shadow and stroke of the frontmost highlight.
+            if (!text.highlightName.isNull()) {
                 previousStyledMarkedText.style.textShadow = text.style.textShadow;
+                previousStyledMarkedText.style.textStyles.strokeColor = text.style.textStyles.strokeColor;
+                previousStyledMarkedText.style.textStyles.strokeWidth = text.style.textStyles.strokeWidth;
+            }
             // Take the highlightName of the latest StyledMarkedText, regardless of priority.
             if (!text.highlightName.isNull())
                 previousStyledMarkedText.highlightName = text.highlightName;
@@ -261,18 +276,19 @@ static void orderHighlights(const OrderedHashSet<AtomString>& markedTextsNames, 
         index++;
     }
 
-    index = 0;
-    while (index < static_cast<int>(markedTexts.size() - 1)) {
-        // If two adjacent highlights with same ranges are not in correct priority order, swap them and move on.
-        if (!markedTexts[index].highlightName.isNull()
-            && !markedTexts[index + 1].highlightName.isNull()
-            && markedTextsNamesPriority.get(markedTexts[index].highlightName) > markedTextsNamesPriority.get(markedTexts[index + 1].highlightName)
-            && markedTexts[index].startOffset == markedTexts[index + 1].startOffset
-            && markedTexts[index].endOffset == markedTexts[index + 1].endOffset) {
-            std::swap(markedTexts[index], markedTexts[index + 1]);
-        }
-        ++index;
-    }
+    auto highlightOrder = [&](const MarkedText& markedText) {
+        return markedText.highlightName.isNull() ? -1 : markedTextsNamesPriority.get(markedText.highlightName);
+    };
+
+    // MarkedText::subdivide() sorts by (startOffset, type) with an unstable sort, so highlights sharing a range
+    // may be in any order. Re-sort, breaking ties by highlight priority, then registration order.
+    std::ranges::stable_sort(markedTexts, [&](const MarkedText& a, const MarkedText& b) {
+        if (a.startOffset != b.startOffset)
+            return a.startOffset < b.startOffset;
+        if (a.type != b.type)
+            return a.type < b.type;
+        return highlightOrder(a) < highlightOrder(b);
+    });
 }
 
 Vector<StyledMarkedText> StyledMarkedText::subdivideAndResolve(const Vector<MarkedText>& textsToSubdivide, const RenderText& renderer, bool isFirstLine, const PaintInfo& paintInfo)
@@ -287,7 +303,7 @@ Vector<StyledMarkedText> StyledMarkedText::subdivideAndResolve(const Vector<Mark
             markedTextsNames.add(markedText.highlightName);
     }
 
-    auto& lineStyle = isFirstLine ? renderer.firstLineStyle() : renderer.style();
+    CheckedRef lineStyle = isFirstLine ? renderer.firstLineStyle() : renderer.style();
     auto baseStyle = computeStyleForUnmarkedMarkedText(renderer, lineStyle, isFirstLine, paintInfo);
 
     if (textsToSubdivide.size() == 1 && textsToSubdivide[0].type == MarkedText::Type::Unmarked) {
@@ -295,6 +311,8 @@ Vector<StyledMarkedText> StyledMarkedText::subdivideAndResolve(const Vector<Mark
         styledMarkedText.style = WTF::move(baseStyle);
         return { styledMarkedText };
     }
+
+    auto viewportSize = protect(renderer.view().frameView())->size();
 
     auto markedTexts = MarkedText::subdivide(textsToSubdivide, OverlapStrategy::None);
     ASSERT(!markedTexts.isEmpty());
@@ -312,7 +330,7 @@ Vector<StyledMarkedText> StyledMarkedText::subdivideAndResolve(const Vector<Mark
             orderHighlights(markedTextsNames, markedTexts);
 
             auto frontmostMarkedTexts = WTF::map(markedTexts, [&](auto& markedText) {
-                return resolveStyleForMarkedText(markedText, baseStyle, renderer, lineStyle, paintInfo);
+                return resolveStyleForMarkedText(markedText, baseStyle, renderer, lineStyle, viewportSize, paintInfo);
             });
 
             return coalesceAdjacentWithSameRanges(WTF::move(frontmostMarkedTexts));
@@ -320,25 +338,24 @@ Vector<StyledMarkedText> StyledMarkedText::subdivideAndResolve(const Vector<Mark
     }
 
     // Compute frontmost overlapping styled marked texts.
-    Vector<StyledMarkedText> frontmostMarkedTexts;
-    frontmostMarkedTexts.reserveInitialCapacity(markedTexts.size());
-    frontmostMarkedTexts.append(resolveStyleForMarkedText(markedTexts[0], baseStyle, renderer, lineStyle, paintInfo));
+    Vector<StyledMarkedText> frontmostMarkedTexts(ReserveCapacityTag { }, markedTexts.size());
+    frontmostMarkedTexts.append(resolveStyleForMarkedText(markedTexts[0], baseStyle, renderer, lineStyle, viewportSize, paintInfo));
     for (size_t i = 1; i < markedTexts.size(); ++i) {
         auto& text = markedTexts[i];
         auto& previousStyledMarkedText = frontmostMarkedTexts.last();
         // Marked texts completely cover each other.
         if (previousStyledMarkedText.startOffset == text.startOffset && previousStyledMarkedText.endOffset == text.endOffset) {
-            previousStyledMarkedText = resolveStyleForMarkedText(text, previousStyledMarkedText.style, renderer, lineStyle, paintInfo);
+            previousStyledMarkedText = resolveStyleForMarkedText(text, previousStyledMarkedText.style, renderer, lineStyle, viewportSize, paintInfo);
             continue;
         }
-        frontmostMarkedTexts.append(resolveStyleForMarkedText(text, baseStyle, renderer, lineStyle, paintInfo));
+        frontmostMarkedTexts.append(resolveStyleForMarkedText(text, baseStyle, renderer, lineStyle, viewportSize, paintInfo));
     }
 
     return frontmostMarkedTexts;
 }
 
 template<typename EqualityFunction>
-static Vector<StyledMarkedText> coalesceAdjacent(const Vector<StyledMarkedText>& textsToCoalesce, EqualityFunction&& equalityFunction)
+static Vector<StyledMarkedText> coalesceAdjacent(const Vector<StyledMarkedText>& textsToCoalesce, NOESCAPE const EqualityFunction& equalityFunction)
 {
     if (textsToCoalesce.size() <= 1)
         return textsToCoalesce;
@@ -347,8 +364,7 @@ static Vector<StyledMarkedText> coalesceAdjacent(const Vector<StyledMarkedText>&
         return a.endOffset == b.startOffset && equalityFunction(a.style, b.style);
     };
 
-    Vector<StyledMarkedText> styledMarkedTexts;
-    styledMarkedTexts.reserveInitialCapacity(textsToCoalesce.size());
+    Vector<StyledMarkedText> styledMarkedTexts(ReserveCapacityTag { }, textsToCoalesce.size());
     styledMarkedTexts.append(textsToCoalesce[0]);
     for (size_t i = 1; i < textsToCoalesce.size(); ++i) {
         auto& text = textsToCoalesce[i];

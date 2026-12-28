@@ -28,6 +28,7 @@
 #if ENABLE(GPU_PROCESS)
 
 #include "MessageReceiver.h"
+#include "RemoteNativeImageIdentifier.h"
 #include "RemoteSerializedImageBufferIdentifier.h"
 #include "ThreadSafeObjectHeap.h"
 #include <WebCore/ImageBuffer.h>
@@ -36,14 +37,14 @@
 #include <WebCore/RenderingResourceIdentifier.h>
 #include <wtf/FastMalloc.h>
 #include <wtf/Ref.h>
+#include <wtf/Seconds.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/ThreadSafeRefCounted.h>
 
-#if USE(IOSURFACE)
-#include <WebCore/IOSurfacePool.h>
-#endif
-
 namespace WebKit {
+
+// Timeout for waiting on a resource to be published in the shared cache from another work queue.
+constexpr Seconds defaultRemoteSharedResourceCacheTimeout = 15_s;
 
 class GPUConnectionToWebProcess;
 // Class holding GPU process resources per Web Content process.
@@ -60,22 +61,24 @@ public:
     bool addSerializedImageBuffer(RemoteSerializedImageBufferIdentifier, Ref<WebCore::ImageBuffer>);
     RefPtr<WebCore::ImageBuffer> takeSerializedImageBuffer(RemoteSerializedImageBufferIdentifier);
 
-    bool addNativeImage(WebCore::RenderingResourceIdentifier, Ref<WebCore::NativeImage>);
-    RefPtr<WebCore::NativeImage> takeNativeImage(WebCore::RenderingResourceIdentifier);
+    bool addNativeImage(RemoteNativeImageReference, Ref<WebCore::NativeImage>);
+    RefPtr<WebCore::NativeImage> readNativeImage(RemoteNativeImageReadReference&&, Seconds timeout);
+    // For stream message handlers: std::nullopt means that the handler should defer the message.
+    std::optional<RefPtr<WebCore::NativeImage>> readNativeImage(IPC::StreamServerConnection&, RemoteNativeImageReadReference&&);
 
     // IPC::MessageReceiver
     void didReceiveMessage(IPC::Connection&, IPC::Decoder&) final;
 
     const WebCore::ProcessIdentity& resourceOwner() const LIFETIME_BOUND { return m_resourceOwner; }
 #if HAVE(IOSURFACE)
-    WebCore::IOSurfacePool& ioSurfacePool() const { return m_ioSurfacePool; }
+    WebCore::IOSurfacePool& ioSurfacePool() const LIFETIME_BOUND { return m_ioSurfacePool; }
 #endif
 
-    void NODELETE didCreateImageBuffer(WebCore::RenderingPurpose, WebCore::RenderingMode);
-    void NODELETE didReleaseImageBuffer(WebCore::RenderingPurpose, WebCore::RenderingMode);
-    bool NODELETE reachedAcceleratedImageBufferLimit(WebCore::RenderingPurpose) const;
-    bool NODELETE reachedImageBufferForCanvasLimit() const;
-    WebCore::ImageBufferResourceLimits NODELETE getResourceLimitsForTesting() const;
+    NODELETE void didCreateImageBuffer(WebCore::RenderingPurpose, WebCore::RenderingMode);
+    NODELETE void didReleaseImageBuffer(WebCore::RenderingPurpose, WebCore::RenderingMode);
+    NODELETE bool reachedAcceleratedImageBufferLimit(WebCore::RenderingPurpose, size_t globalAcceleratedImageBufferLimit) const;
+    NODELETE bool reachedImageBufferForCanvasLimit() const;
+    NODELETE WebCore::ImageBufferResourceLimits getResourceLimitsForTesting(size_t globalAcceleratedImageBufferLimit) const;
 
     void lowMemoryHandler();
 
@@ -84,6 +87,7 @@ private:
 
     // Messages
     void releaseSerializedImageBuffer(RemoteSerializedImageBufferIdentifier);
+    void releaseNativeImage(RemoteNativeImageWriteReference&&);
 
     IPC::ThreadSafeObjectHeap<RemoteSerializedImageBufferIdentifier, RefPtr<WebCore::ImageBuffer>> m_serializedImageBuffers;
     IPC::ThreadSafeObjectHeap<WebCore::RenderingResourceIdentifier, RefPtr<WebCore::NativeImage>> m_nativeImages;

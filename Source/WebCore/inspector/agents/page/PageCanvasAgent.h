@@ -42,12 +42,15 @@ public:
     ~PageCanvasAgent();
 
     // CanvasBackendDispatcherHandler
-    Inspector::Protocol::ErrorStringOr<Inspector::Protocol::DOM::NodeId> requestNode(const Inspector::Protocol::Canvas::CanvasId&) override;
-    Inspector::Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Inspector::Protocol::DOM::NodeId>>> requestClientNodes(const Inspector::Protocol::Canvas::CanvasId&) override;
+    Inspector::Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Inspector::Protocol::DOM::NodeId>>> requestNodes(const Inspector::Protocol::Canvas::CanvasId&) override;
+    Inspector::Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Inspector::Protocol::DOM::NodeId>>> requestCSSCanvasClientNodes(const Inspector::Protocol::Canvas::CanvasId&) override;
 
     // InspectorInstrumentation
     void frameNavigated(LocalFrame&);
-    void didChangeCSSCanvasClientNodes(CanvasBase&);
+#if ENABLE(WEBGPU)
+    void didChangeGPUDeviceClientNodes(GPUDevice&) override;
+#endif
+
 
 private:
     bool enabled() const override;
@@ -57,7 +60,10 @@ private:
 
     bool matchesCurrentContext(ScriptExecutionContext*) const override;
 
+    NODELETE bool isSiteIsolationEnabled() const;
+
     WeakRef<Page> m_inspectedPage;
+    bool m_enabledUnderSiteIsolation { false };
 };
 
 } // namespace WebCore

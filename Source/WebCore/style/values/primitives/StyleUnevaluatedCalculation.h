@@ -28,17 +28,15 @@
 #include <wtf/Forward.h>
 #include <wtf/Ref.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 namespace Calculation {
 class Value;
 struct Child;
-Ref<Value> CLANG_POINTER_CONVERSION protect(Value&);
+NODELETE Ref<Value> CLANG_POINTER_CONVERSION protect(Value&);
 }
 
 struct ZoomFactor;
-struct ZoomNeeded;
 
 // Non-generic base type to allow code sharing and out-of-line definitions.
 class UnevaluatedCalculationBase {
@@ -55,13 +53,13 @@ public:
     WEBCORE_EXPORT ~UnevaluatedCalculationBase();
 
     Calculation::Value& calculation() const { return m_calc; }
-    [[nodiscard]] Calculation::Value& NODELETE leakRef();
+    NODELETE [[nodiscard]] Calculation::Value& leakRef();
 
     bool equal(const UnevaluatedCalculationBase&) const;
 
 protected:
     double evaluateBase(CSS::Range, double percentageBasis, const ZoomFactor&) const;
-    double evaluateBase(CSS::Range, double percentageBasis, const ZoomNeeded&) const;
+    double evaluateBase(CSS::Range, double percentageBasis) const;
 
 private:
     Ref<Calculation::Value> m_calc;
@@ -102,20 +100,21 @@ template<CSS::Numeric CSSType> struct UnevaluatedCalculation : UnevaluatedCalcul
     }
 
     double evaluate(double percentageBasis, const ZoomFactor& zoom) const
+        requires (category == WebCore::CSS::Category::Length || category == WebCore::CSS::Category::LengthPercentage)
     {
         return UnevaluatedCalculationBase::evaluateBase(range, percentageBasis, zoom);
     }
 
-    double evaluate(double percentageBasis, const ZoomNeeded& zoomNeeded) const
+    double evaluate(double percentageBasis) const
+        requires (category != WebCore::CSS::Category::Length && category != WebCore::CSS::Category::LengthPercentage)
     {
-        return UnevaluatedCalculationBase::evaluateBase(range, percentageBasis, zoomNeeded);
+        return UnevaluatedCalculationBase::evaluateBase(range, percentageBasis);
     }
 };
 
 WTF::TextStream& operator<<(WTF::TextStream&, const UnevaluatedCalculationBase&);
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style
 
 namespace WTF {
 template<WebCore::CSS::Numeric CSSType> struct IsSmartPtr<WebCore::Style::UnevaluatedCalculation<CSSType>> {

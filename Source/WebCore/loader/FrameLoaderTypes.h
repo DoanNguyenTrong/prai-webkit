@@ -84,6 +84,8 @@ enum class FrameLoadType : uint8_t {
 };
 
 enum class IsMetaRefresh : bool { No, Yes };
+enum class AllowFragmentNavigationToCurrentURL : bool { No, Yes };
+enum class IsNavigationToCurrentFragment : bool { No, Yes };
 enum class WillContinueLoading : bool { No, Yes };
 enum class WillInternallyHandleFailure : bool { No, Yes };
 enum class IsInitialAboutBlank : bool { No, Yes };
@@ -107,13 +109,6 @@ enum class NavigationType : uint8_t {
     Other
 };
 
-enum class NavigationHistoryBehavior : uint8_t {
-    Auto,
-    Push,
-    Replace,
-    Reload // Internal, not part of the specification
-};
-
 enum class NavigationUpgradeToHTTPSBehavior : uint8_t {
     Disabled,
     HTTPFallback,
@@ -132,6 +127,8 @@ enum class InitiatedByMainFrame : uint8_t {
 };
 
 enum class ClearProvisionalItem : bool { No, Yes };
+
+enum class NotifyRemoteChildren : bool { No, Yes };
 
 enum class StopLoadingPolicy {
     PreventDuringUnloadEvents,
@@ -160,6 +157,7 @@ enum class BrowsingContextGroupSwitchDecision : uint8_t {
 enum class NavigationResponseProcessSwapReason : uint8_t {
     COOP,
     EnhancedSecurity,
+    DocumentIsolationPolicy,
 };
 
 // Passed to FrameLoader::urlSelected() and ScriptController::executeIfJavaScriptURL()
@@ -172,8 +170,12 @@ enum ShouldReplaceDocumentIfJavaScriptURL {
 };
 
 enum class IsMainResourceLoad : bool { No, Yes };
+enum class DocumentWasOpenedByScript : bool { No, Yes };
 enum class LockHistory : bool { No, Yes };
+enum class AbortOngoingNavigation : bool { No, Yes };
+enum class DeferCheckLoadComplete : bool { No, Yes };
 enum class LockBackForwardList : bool { No, Yes };
+enum class ReplaceIfNotCompletelyLoaded : bool { No, Yes };
 enum class AllowNavigationToInvalidURL : bool { No, Yes };
 enum class HasInsecureContent : bool { No, Yes };
 enum class LoadWillContinueInAnotherProcess : bool { No, Yes };

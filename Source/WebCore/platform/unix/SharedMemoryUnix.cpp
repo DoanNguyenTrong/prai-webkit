@@ -41,6 +41,7 @@
 #include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/SafeStrerror.h>
 #include <wtf/UniStdExtras.h>
+#include <wtf/posix/POSIXExtras.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/WTFString.h>
@@ -102,18 +103,18 @@ static UnixFileDescriptor createSharedMemory()
         fileDescriptor = shm_open(SHM_ANON, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
     } while (fileDescriptor == -1 && errno == EINTR);
 #else
-    CString tempName;
+    UTF8CString tempName;
     for (int tries = 0; fileDescriptor == -1 && tries < 10; ++tries) {
         auto name = makeString("/WK2SharedMemory."_s, cryptographicallyRandomNumber<unsigned>());
-        tempName = name.utf8();
+        tempName = makeUTF8CString(name);
 
         do {
-            fileDescriptor = shm_open(tempName.data(), O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
+            fileDescriptor = posixShmOpen(tempName, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
         } while (fileDescriptor == -1 && errno == EINTR);
     }
 
     if (fileDescriptor != -1)
-        shm_unlink(tempName.data());
+        posixShmUnlink(tempName);
 #endif
 
     return UnixFileDescriptor { fileDescriptor, UnixFileDescriptor::Adopt };
@@ -123,7 +124,7 @@ RefPtr<SharedMemory> SharedMemory::allocate(size_t size)
 {
     auto fileDescriptor = createSharedMemory();
     if (!fileDescriptor) {
-        WTFLogAlways("Failed to create shared memory: %s", safeStrerror(errno).data());
+        SAFE_WTFLOGALWAYS("Failed to create shared memory: %s", safeStrerror(errno));
         return nullptr;
     }
 

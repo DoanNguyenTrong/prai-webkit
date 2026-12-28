@@ -29,6 +29,8 @@
 #include "Decoder.h" // NOLINT
 #include "HandleMessage.h" // NOLINT
 #include "TestWithDispatchedFromAndToMessages.h" // NOLINT
+#include "Untrusted.h" // NOLINT
+#include <WebCore/SecurityOriginData.h> // NOLINT
 #include <wtf/text/WTFString.h> // NOLINT
 
 #if ENABLE(IPC_TESTING_API)
@@ -43,8 +45,12 @@ void TestWithDispatchedFromAndTo::didReceiveMessage(IPC::Connection& connection,
         IPC::handleMessage<Messages::TestWithDispatchedFromAndTo::AlwaysEnabled>(connection, decoder, this, &TestWithDispatchedFromAndTo::alwaysEnabled);
         return;
     }
+    if (decoder.messageName() == Messages::TestWithDispatchedFromAndTo::UntrustedOrigin::name()) {
+        IPC::handleMessage<Messages::TestWithDispatchedFromAndTo::UntrustedOrigin>(connection, decoder, this, &TestWithDispatchedFromAndTo::untrustedOrigin);
+        return;
+    }
     UNUSED_PARAM(connection);
-    RELEASE_LOG_ERROR(IPC, "Unhandled message %s to %" PRIu64, IPC::description(decoder.messageName()).characters(), decoder.destinationID());
+    RELEASE_LOG_ERROR(IPC, "Unhandled message %s (%u) to %" PRIu64, IPC::description(decoder.messageName()), static_cast<unsigned>(decoder.messageName()), decoder.destinationID());
     decoder.markInvalid();
 }
 
@@ -57,6 +63,10 @@ namespace IPC {
 template<> std::optional<JSC::JSValue> jsValueForDecodedMessage<MessageName::TestWithDispatchedFromAndTo_AlwaysEnabled>(JSC::JSGlobalObject* globalObject, Decoder& decoder)
 {
     return jsValueForDecodedArguments<Messages::TestWithDispatchedFromAndTo::AlwaysEnabled::Arguments>(globalObject, decoder);
+}
+template<> std::optional<JSC::JSValue> jsValueForDecodedMessage<MessageName::TestWithDispatchedFromAndTo_UntrustedOrigin>(JSC::JSGlobalObject* globalObject, Decoder& decoder)
+{
+    return jsValueForDecodedArguments<Messages::TestWithDispatchedFromAndTo::UntrustedOrigin::Arguments>(globalObject, decoder);
 }
 
 }

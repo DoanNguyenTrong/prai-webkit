@@ -28,6 +28,7 @@
 #include "absl/algorithm/algorithm.h"
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/bind_front.h"
 #include "absl/strings/match.h"
@@ -54,7 +55,9 @@
 #include "api/payload_type.h"
 #include "api/priority.h"
 #include "api/rtc_error.h"
+#include "api/rtp_header_extension_id.h"
 #include "api/rtp_headers.h"
+#include "api/rtp_packet_infos.h"
 #include "api/rtp_parameters.h"
 #include "api/rtp_sender_interface.h"
 #include "api/rtp_transceiver_direction.h"
@@ -62,7 +65,6 @@
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/transport/bitrate_settings.h"
-#include "api/transport/rtp/rtp_source.h"
 #include "api/units/data_rate.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
@@ -74,6 +76,7 @@
 #include "call/payload_type_picker.h"
 #include "call/rtp_config.h"
 #include "call/rtp_transport_controller_send_interface.h"
+#include "call/sframe_options.h"
 #include "media/base/audio_source.h"
 #include "media/base/codec.h"
 #include "media/base/media_channel.h"
@@ -88,6 +91,7 @@
 #include "modules/audio_mixer/audio_mixer_impl.h"
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
+#include "modules/sframe/sframe_encryption_config.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/dscp.h"
 #include "rtc_base/experiments/struct_parameters_parser.h"
@@ -129,6 +133,21 @@ const int kMaxTelephoneEventCode = 255;
 const int kMinPayloadType = 0;
 const int kMaxPayloadType = 127;
 
+AudioOptions CreateDefaultAudioOptions() {
+  AudioOptions options;
+  options.echo_cancellation = true;
+  options.auto_gain_control = true;
+#if defined(WEBRTC_IOS)
+  // On iOS, VPIO provides built-in NS.
+  options.noise_suppression = false;
+#else
+  options.noise_suppression = true;
+#endif
+  options.highpass_filter = true;
+  options.stereo_swapping = false;
+  return options;
+}
+
 class ProxySink : public AudioSinkInterface {
  public:
   explicit ProxySink(AudioSinkInterface* sink) : sink_(sink) {
@@ -169,7 +188,7 @@ std::string ToString(const Codec& codec) {
   return ss.Release();
 }
 
-bool IsCodec(const Codec& codec, const char* ref_name) {
+bool IsCodec(const Codec& codec, absl::string_view ref_name) {
   return absl::EqualsIgnoreCase(codec.name, ref_name);
 }
 
@@ -332,7 +351,8 @@ bool CheckRedParameters(
 
   // Check the FMTP line for the empty parameter which should match
   // <primary codec>/<primary codec>[/...]
-  auto red_parameters = red_codec.params.find(kCodecParamNotInNameValueFormat);
+  auto red_parameters =
+      red_codec.params.find(std::string(kCodecParamNotInNameValueFormat));
   if (red_parameters == red_codec.params.end()) {
     RTC_LOG(LS_WARNING) << "audio/RED missing fmtp parameters.";
     return false;
@@ -375,7 +395,7 @@ std::vector<Codec> LegacyCollectCodecs(const std::vector<AudioCodecSpec>& specs,
   for (const auto& spec : specs) {
     Codec codec = CreateAudioCodec(spec.format);
     if (allocate_pt) {
-      auto pt_or_error = pt_mapper.SuggestMapping(codec, nullptr);
+      auto pt_or_error = pt_mapper.SuggestMapping(codec);
       // We need to do some extra stuff before adding the main codecs to out.
       if (!pt_or_error.ok()) {
         continue;
@@ -412,7 +432,7 @@ std::vector<Codec> LegacyCollectCodecs(const std::vector<AudioCodecSpec>& specs,
             absl::StrCat(codec.id) + "/" + absl::StrCat(codec.id);
         Codec red_codec = CreateAudioCodec(
             {kRedCodecName, codec.clockrate, codec.channels, {{"", red_fmtp}}});
-        red_codec.id = pt_mapper.SuggestMapping(red_codec, nullptr).value();
+        red_codec.id = pt_mapper.SuggestMapping(red_codec).value();
         out.push_back(red_codec);
       } else {
         // We don't know the PT to put into the RED fmtp parameter yet.
@@ -428,7 +448,7 @@ std::vector<Codec> LegacyCollectCodecs(const std::vector<AudioCodecSpec>& specs,
     if (cn.second) {
       Codec cn_codec = CreateAudioCodec({kCnCodecName, cn.first, 1});
       if (allocate_pt) {
-        cn_codec.id = pt_mapper.SuggestMapping(cn_codec, nullptr).value();
+        cn_codec.id = pt_mapper.SuggestMapping(cn_codec).value();
       }
       out.push_back(cn_codec);
     }
@@ -439,7 +459,7 @@ std::vector<Codec> LegacyCollectCodecs(const std::vector<AudioCodecSpec>& specs,
     if (dtmf.second) {
       Codec dtmf_codec = CreateAudioCodec({kDtmfCodecName, dtmf.first, 1});
       if (allocate_pt) {
-        dtmf_codec.id = pt_mapper.SuggestMapping(dtmf_codec, nullptr).value();
+        dtmf_codec.id = pt_mapper.SuggestMapping(dtmf_codec).value();
       }
       out.push_back(dtmf_codec);
     }
@@ -458,6 +478,28 @@ scoped_refptr<AudioDeviceModule> EnsureAudioDeviceModule(
   }
 #endif  // WEBRTC_INCLUDE_INTERNAL_AUDIO_DEVICE
   return std::move(adm);
+}
+
+scoped_refptr<AudioState> CreateAudioState(
+    const Environment& env,
+    scoped_refptr<AudioMixer> audio_mixer,
+    AudioProcessing* apm,
+    AudioDeviceModule* adm,
+    std::unique_ptr<AudioFrameProcessor> audio_frame_processor) {
+  AudioState::Config config;
+  if (audio_mixer) {
+    config.audio_mixer = std::move(audio_mixer);
+  } else {
+    config.audio_mixer = AudioMixerImpl::Create();
+  }
+  config.audio_processing = apm;
+  config.audio_device_module = adm;
+  if (audio_frame_processor) {
+    config.async_audio_processing_factory =
+        make_ref_counted<AsyncAudioProcessing::Factory>(
+            std::move(audio_frame_processor), env.task_queue_factory());
+  }
+  return AudioState::Create(config);
 }
 
 }  // namespace
@@ -480,6 +522,11 @@ WebRtcVoiceEngine::WebRtcVoiceEngine(
       encoder_factory_(std::move(encoder_factory)),
       decoder_factory_(std::move(decoder_factory)),
       apm_(std::move(audio_processing)),
+      audio_state_(CreateAudioState(env,
+                                    std::move(audio_mixer),
+                                    apm_.get(),
+                                    adm_.get(),
+                                    std::move(audio_frame_processor))),
       legacy_send_codecs_(
           LegacyCollectCodecs(encoder_factory_->GetSupportedEncoders(),
                               !payload_types_in_transport_trial_enabled_)),
@@ -491,35 +538,18 @@ WebRtcVoiceEngine::WebRtcVoiceEngine(
   RTC_DCHECK(decoder_factory_);
   RTC_DCHECK(encoder_factory_);
 
-  // Set up AudioState.
-  {
-    AudioState::Config config;
-    if (audio_mixer) {
-      config.audio_mixer = std::move(audio_mixer);
-    } else {
-      config.audio_mixer = AudioMixerImpl::Create();
-    }
-    config.audio_processing = apm_;
-    config.audio_device_module = adm_;
-    if (audio_frame_processor) {
-      config.async_audio_processing_factory =
-          make_ref_counted<AsyncAudioProcessing::Factory>(
-              std::move(audio_frame_processor), env_.task_queue_factory());
-    }
-    audio_state_ = AudioState::Create(config);
-  }
-
   // The rest of our initialization will happen in Init.
 }
 
 WebRtcVoiceEngine::~WebRtcVoiceEngine() {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   RTC_LOG(LS_INFO) << "WebRtcVoiceEngine::~WebRtcVoiceEngine";
+  RTC_DCHECK(send_channels_.empty());
   RTC_DCHECK(!initialized_);
 }
 
 void WebRtcVoiceEngine::Init() {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   RTC_LOG(LS_INFO) << "WebRtcVoiceEngine::Init";
 
   // TaskQueue expects to be created/destroyed on the same thread.
@@ -530,23 +560,8 @@ void WebRtcVoiceEngine::Init() {
   adm_helpers::Init(adm());
 
   // Set default engine options.
-  {
-    AudioOptions options;
-    options.echo_cancellation = true;
-    options.auto_gain_control = true;
-#if defined(WEBRTC_IOS)
-    // On iOS, VPIO provides built-in NS.
-    options.noise_suppression = false;
-#else
-    options.noise_suppression = true;
-#endif
-    options.highpass_filter = true;
-    options.stereo_swapping = false;
-    options.audio_jitter_buffer_max_packets = 200;
-    options.audio_jitter_buffer_fast_accelerate = false;
-    options.audio_jitter_buffer_min_delay_ms = 0;
-    ApplyOptions(options);
-  }
+  AudioOptions options = CreateDefaultAudioOptions();
+  ApplyOptions(options);
 
   // Connect the ADM to our audio path. It's important to do this after applying
   // the configuration so that the audio callback receives calls with the
@@ -557,7 +572,7 @@ void WebRtcVoiceEngine::Init() {
 }
 
 void WebRtcVoiceEngine::Terminate() {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   RTC_LOG(LS_INFO) << "WebRtcVoiceEngine::Terminate";
 
   if (!initialized_)
@@ -576,7 +591,6 @@ void WebRtcVoiceEngine::Terminate() {
 }
 
 scoped_refptr<AudioState> WebRtcVoiceEngine::GetAudioState() const {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
   return audio_state_;
 }
 
@@ -594,17 +608,27 @@ WebRtcVoiceEngine::CreateSendChannel(
 }
 
 std::unique_ptr<VoiceMediaReceiveChannelInterface>
-WebRtcVoiceEngine::CreateReceiveChannel(const Environment& env,
-                                        Call* call,
-                                        const MediaConfig& config,
-                                        const AudioOptions& options,
-                                        const CryptoOptions& crypto_options) {
-  return std::make_unique<WebRtcVoiceReceiveChannel>(env, this, config, options,
-                                                     crypto_options, call);
+WebRtcVoiceEngine::CreateReceiveChannel(
+    const Environment& env,
+    Call* call,
+    const MediaConfig& config,
+    const AudioOptions& options,
+    const CryptoOptions& crypto_options,
+    absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet,
+    absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
+                           const> on_frame_delivered_callback) {
+  return std::make_unique<WebRtcVoiceReceiveChannel>(
+      env, this, config, options, crypto_options, call,
+      std::move(on_first_packet), std::move(on_frame_delivered_callback));
+}
+
+void WebRtcVoiceEngine::ApplyGlobalOptions(const AudioOptions& options) {
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
+  ApplyOptions(options);
 }
 
 void WebRtcVoiceEngine::ApplyOptions(const AudioOptions& options_in) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   RTC_LOG(LS_INFO) << "WebRtcVoiceEngine::ApplyOptions: "
                    << options_in.ToString();
   AudioOptions options = options_in;  // The options are modified below.
@@ -705,12 +729,11 @@ void WebRtcVoiceEngine::ApplyOptions(const AudioOptions& options_in) {
     audio_state()->SetStereoChannelSwapping(*options.stereo_swapping);
   }
 
-  AudioProcessing* ap = apm();
-  if (!ap) {
+  if (!apm_) {
     return;
   }
 
-  AudioProcessing::Config apm_config = ap->GetConfig();
+  AudioProcessing::Config apm_config = apm_->GetConfig();
 
   if (options.echo_cancellation) {
     apm_config.echo_canceller.enabled = *options.echo_cancellation;
@@ -739,7 +762,7 @@ void WebRtcVoiceEngine::ApplyOptions(const AudioOptions& options_in) {
         AudioProcessing::Config::NoiseSuppression::Level::kHigh;
   }
 
-  ap->ApplyConfig(apm_config);
+  apm_->ApplyConfig(apm_config);
 }
 
 const std::vector<Codec>& WebRtcVoiceEngine::LegacySendCodecs() const {
@@ -759,11 +782,12 @@ WebRtcVoiceEngine::GetRtpHeaderExtensions(
   std::vector<RtpHeaderExtensionCapability> result;
   // id is *not* incremented for non-default extensions. Conflicting IDs
   // need to be resolved.
-  int id = 1;
+  RtpHeaderExtensionId id(1);
   for (const auto& uri :
        {RtpExtension::kAudioLevelUri, RtpExtension::kAbsSendTimeUri,
         RtpExtension::kTransportSequenceNumberUri, RtpExtension::kMidUri}) {
-    result.emplace_back(uri, id++, RtpTransceiverDirection::kSendRecv);
+    result.emplace_back(uri, id, RtpTransceiverDirection::kSendRecv);
+    id = RtpHeaderExtensionId(id.value() + 1);
   }
   for (const auto& uri : {RtpExtension::kAbsoluteCaptureTimeUri}) {
     result.emplace_back(uri, id, RtpTransceiverDirection::kStopped);
@@ -772,26 +796,24 @@ WebRtcVoiceEngine::GetRtpHeaderExtensions(
 }
 
 bool WebRtcVoiceEngine::StartAecDump(FileWrapper file, int64_t max_size_bytes) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   RTC_DCHECK(file.is_open());
 
-  AudioProcessing* ap = apm();
-  if (!ap) {
+  if (!apm_) {
     RTC_LOG(LS_WARNING)
         << "Attempting to start aecdump when no audio processing module is "
            "present, hence no aecdump is started.";
     return false;
   }
 
-  return ap->CreateAndAttachAecDump(file.Release(), max_size_bytes,
-                                    low_priority_worker_queue_.get());
+  return apm_->CreateAndAttachAecDump(file.Release(), max_size_bytes,
+                                      low_priority_worker_queue_.get());
 }
 
 void WebRtcVoiceEngine::StopAecDump() {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-  AudioProcessing* ap = apm();
-  if (ap) {
-    ap->DetachAecDump();
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
+  if (apm_) {
+    apm_->DetachAecDump();
   } else {
     RTC_LOG(LS_WARNING) << "Attempting to stop aecdump when no audio "
                            "processing module is present";
@@ -800,25 +822,55 @@ void WebRtcVoiceEngine::StopAecDump() {
 
 std::optional<AudioDeviceModule::Stats>
 WebRtcVoiceEngine::GetAudioDeviceStats() {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   return adm()->GetStats();
 }
 
 AudioDeviceModule* WebRtcVoiceEngine::adm() {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   RTC_DCHECK(adm_);
   return adm_.get();
 }
 
-AudioProcessing* WebRtcVoiceEngine::apm() const {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-  return apm_.get();
-}
-
 AudioState* WebRtcVoiceEngine::audio_state() {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   RTC_DCHECK(audio_state_);
   return audio_state_.get();
+}
+
+void WebRtcVoiceEngine::RegisterSendChannel(WebRtcVoiceSendChannel* channel) {
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
+  RTC_DCHECK(channel);
+  send_channels_.insert(channel);
+}
+
+void WebRtcVoiceEngine::UnregisterSendChannel(WebRtcVoiceSendChannel* channel) {
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
+  if (send_channels_.erase(channel) > 0) {
+    OnChannelMuteStateChange();
+  }
+}
+
+void WebRtcVoiceEngine::OnChannelMuteStateChange() {
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
+  if (!apm_) {
+    return;
+  }
+  std::optional<bool> muted;
+  for (const WebRtcVoiceSendChannel* channel : send_channels_) {
+    std::optional<bool> channel_muted = channel->muted();
+    if (channel_muted == false) {
+      muted = false;
+      break;
+    }
+    if (channel_muted == true) {
+      muted = true;
+    }
+  }
+  if (muted.has_value() && output_will_be_muted_ != muted) {
+    output_will_be_muted_ = muted;
+    apm_->set_output_will_be_muted(*muted);
+  }
 }
 
 // --------------------------------- WebRtcVoiceSendChannel ------------------
@@ -830,7 +882,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
       uint32_t ssrc,
       const std::string& mid,
       const std::string& c_name,
-      const std::string track_id,
+      const std::string& track_id,
       const std::optional<AudioSendStream::Config::SendCodecSpec>&
           send_codec_spec,
       bool extmap_allow_mixed,
@@ -842,7 +894,8 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
       Call* call,
       Transport* send_transport,
       const scoped_refptr<AudioEncoderFactory>& encoder_factory,
-      const CryptoOptions& crypto_options)
+      const CryptoOptions& crypto_options,
+      const SframeSendOptions& sframe_options)
       : env_(env),
         adaptive_ptime_config_(env_.field_trials()),
         call_(call),
@@ -863,6 +916,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
     config_.encoder_factory = encoder_factory;
     config_.track_id = track_id;
     config_.crypto_options = crypto_options;
+    config_.sframe_options = sframe_options;
     config_.rtcp_report_interval_ms = rtcp_report_interval_ms;
     rtp_parameters_.encodings[0].ssrc = ssrc;
     rtp_parameters_.rtcp.cname = c_name;
@@ -883,7 +937,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
   WebRtcAudioSendStream& operator=(const WebRtcAudioSendStream&) = delete;
 
   ~WebRtcAudioSendStream() override {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     ClearSource();
     call_->DestroyAudioSendStream(stream_);
   }
@@ -895,29 +949,20 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
   }
 
   void SetRtpExtensions(const std::vector<RtpExtension>& extensions) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     config_.rtp.extensions = extensions;
     rtp_parameters_.header_extensions = extensions;
     ReconfigureAudioSendStream(nullptr);
   }
 
   void SetIncludeInCongestionControlAllocation() {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     config_.include_in_congestion_control_allocation = true;
     ReconfigureAudioSendStream(nullptr);
   }
 
   void SetExtmapAllowMixed(bool extmap_allow_mixed) {
     config_.rtp.extmap_allow_mixed = extmap_allow_mixed;
-    ReconfigureAudioSendStream(nullptr);
-  }
-
-  void SetMid(const std::string& mid) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-    if (config_.rtp.mid == mid) {
-      return;
-    }
-    config_.rtp.mid = mid;
     ReconfigureAudioSendStream(nullptr);
   }
 
@@ -934,14 +979,20 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
 
   void SetFrameEncryptor(
       scoped_refptr<FrameEncryptorInterface> frame_encryptor) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-    config_.frame_encryptor = frame_encryptor;
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
+    config_.frame_encryptor = std::move(frame_encryptor);
+    ReconfigureAudioSendStream(nullptr);
+  }
+
+  void UpdateSframeOptions(const SframeSendOptions& options) {
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
+    config_.sframe_options = options;
     ReconfigureAudioSendStream(nullptr);
   }
 
   void SetAudioNetworkAdaptorConfig(
       const std::optional<std::string>& audio_network_adaptor_config) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     if (audio_network_adaptor_config_from_options_ ==
         audio_network_adaptor_config) {
       return;
@@ -953,7 +1004,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
   }
 
   bool SetMaxSendBitrate(int bps) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     RTC_DCHECK(config_.send_codec_spec);
     RTC_DCHECK(audio_codec_spec_);
     auto send_rate = ComputeSendBitrate(
@@ -976,32 +1027,32 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
                           int payload_freq,
                           int event,
                           int duration_ms) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     RTC_DCHECK(stream_);
     return stream_->SendTelephoneEvent(payload_type, payload_freq, event,
                                        duration_ms);
   }
 
   void SetSend(bool send) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     send_ = send;
     UpdateSendState();
   }
 
   void SetMuted(bool muted) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     RTC_DCHECK(stream_);
     stream_->SetMuted(muted);
     muted_ = muted;
   }
 
-  bool muted() const {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  std::optional<bool> muted() const {
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     return muted_;
   }
 
   AudioSendStream::Stats GetStats(bool has_remote_tracks) const {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     RTC_DCHECK(stream_);
     return stream_->GetStats(has_remote_tracks);
   }
@@ -1011,7 +1062,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
   // This method is called on the libjingle worker thread.
   // TODO(xians): Make sure Start() is called only once.
   void SetSource(AudioSource* source) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     RTC_DCHECK(source);
     if (source_) {
       RTC_DCHECK(source_ == source);
@@ -1026,7 +1077,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
   // callback will be received after this method.
   // This method is called on the libjingle worker thread.
   void ClearSource() {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     if (source_) {
       source_->SetSink(nullptr);
       source_ = nullptr;
@@ -1066,7 +1117,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
   // Callback from the `source_` when it is going away. In case Start() has
   // never been called, this callback won't be triggered.
   void OnClose() override {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     // Set `source_` to nullptr to make sure no more callback will get into
     // the source.
     source_ = nullptr;
@@ -1144,14 +1195,31 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
 
   void SetEncoderToPacketizerFrameTransformer(
       scoped_refptr<FrameTransformerInterface> frame_transformer) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     config_.frame_transformer = std::move(frame_transformer);
+    ReconfigureAudioSendStream(nullptr);
+  }
+
+  void SetEncoderFactoryOverride(
+      absl_nonnull scoped_refptr<AudioEncoderFactory> encoder_factory) {
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
+    RTC_DCHECK(!default_encoder_factory_);
+    default_encoder_factory_ = config_.encoder_factory;
+    config_.encoder_factory = std::move(encoder_factory);
+    ReconfigureAudioSendStream(nullptr);
+  }
+
+  void ResetEncoderFactoryOverride() {
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
+    RTC_DCHECK(default_encoder_factory_);
+    config_.encoder_factory = std::move(default_encoder_factory_);
+    default_encoder_factory_ = nullptr;
     ReconfigureAudioSendStream(nullptr);
   }
 
  private:
   void UpdateSendState() {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     RTC_DCHECK(stream_);
     RTC_DCHECK_EQ(1UL, rtp_parameters_.encodings.size());
     // Stream can be started without |source_| being set.
@@ -1163,7 +1231,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
   }
 
   void UpdateAllowedBitrateRange() {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     // The order of precedence, from lowest to highest is:
     // - a reasonable default of 32kbps min/max
     // - fixed target bitrate from codec spec
@@ -1187,7 +1255,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
 
   void UpdateSendCodecSpec(
       const AudioSendStream::Config::SendCodecSpec& send_codec_spec) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     config_.send_codec_spec = send_codec_spec;
     auto info =
         config_.encoder_factory->QueryAudioEncoder(send_codec_spec.format);
@@ -1230,7 +1298,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
   }
 
   void ReconfigureAudioSendStream(SetParametersCallback callback) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     RTC_DCHECK(stream_);
     stream_->Reconfigure(config_, std::move(callback));
   }
@@ -1239,7 +1307,7 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
 
   const Environment env_;
   const AdaptivePtimeConfig adaptive_ptime_config_;
-  SequenceChecker worker_thread_checker_;
+  SequenceChecker network_thread_checker_;
   RaceChecker audio_capture_race_checker_;
   Call* call_ = nullptr;
   AudioSendStream::Config config_;
@@ -1252,7 +1320,8 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
   // goes away.
   AudioSource* source_ = nullptr;
   bool send_ = false;
-  bool muted_ = false;
+  // True if muted, false if unmuted, or std::nullopt if unset.
+  std::optional<bool> muted_;
   int max_send_bitrate_bps_;
   RtpParameters rtp_parameters_;
   std::optional<AudioCodecSpec> audio_codec_spec_;
@@ -1260,6 +1329,9 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
   // has been removed.
   std::optional<std::string> audio_network_adaptor_config_from_options_;
   std::atomic<int> num_encoded_channels_{-1};
+  // reference to the default encoder factory, stored here if an override is
+  // set.
+  scoped_refptr<AudioEncoderFactory> default_encoder_factory_;
 };
 
 WebRtcVoiceSendChannel::WebRtcVoiceSendChannel(
@@ -1272,7 +1344,7 @@ WebRtcVoiceSendChannel::WebRtcVoiceSendChannel(
     absl::AnyInvocable<void()> parameters_changed_callback)
     : MediaChannelUtil(call->network_thread(), config.enable_dscp),
       env_(env),
-      worker_thread_(call->worker_thread()),
+      network_thread_(call->network_thread()),
       engine_(engine),
       options_(options),
       call_(call),
@@ -1284,25 +1356,25 @@ WebRtcVoiceSendChannel::WebRtcVoiceSendChannel(
 }
 
 WebRtcVoiceSendChannel::~WebRtcVoiceSendChannel() {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_DLOG(LS_VERBOSE) << "WebRtcVoiceSendChannel::~WebRtcVoiceSendChannel";
-  // TODO(solenberg): Should be able to delete the streams directly, without
-  //                  going through RemoveNnStream(), once stream objects handle
-  //                  all (de)configuration.
-  while (!send_streams_.empty()) {
-    RemoveSendStream(send_streams_.begin()->first);
+  for (const auto& [ssrc, stream] : send_streams_) {
+    stream->SetSend(false);
+    delete stream;
   }
+  send_streams_.clear();
+  engine_->UnregisterSendChannel(this);
+  SetSend(false);
 }
 
 bool WebRtcVoiceSendChannel::SetOptions(const AudioOptions& options) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_INFO) << "Setting voice channel options: " << options.ToString();
 
   // We retain all of the existing options, and apply the given ones
   // on top.  This means there is no way to "clear" options such that
   // they go back to the engine default.
   options_.SetAll(options);
-  engine()->ApplyOptions(options_);
 
   std::optional<std::string> audio_network_adaptor_config =
       GetAudioNetworkAdaptorConfig(options_);
@@ -1318,7 +1390,7 @@ bool WebRtcVoiceSendChannel::SetOptions(const AudioOptions& options) {
 bool WebRtcVoiceSendChannel::SetSenderParameters(
     const AudioSenderParameter& params) {
   TRACE_EVENT0("webrtc", "WebRtcVoiceMediaChannel::SetSenderParameters");
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_INFO) << "WebRtcVoiceMediaChannel::SetSenderParameters: "
                    << params.ToString();
   // TODO(pthatcher): Refactor this to be more clean now that we have
@@ -1335,7 +1407,7 @@ bool WebRtcVoiceSendChannel::SetSenderParameters(
     auto rtp_parameters = send_stream->rtp_parameters();
     if (rtp_parameters.encodings[0].codec) {
       auto matched_codec =
-          absl::c_find_if(params.codecs, [&](auto negotiated_codec) {
+          absl::c_find_if(params.codecs, [&](const auto& negotiated_codec) {
             return negotiated_codec.MatchesRtpCodec(
                 *rtp_parameters.encodings[0].codec);
           });
@@ -1395,10 +1467,7 @@ bool WebRtcVoiceSendChannel::SetSenderParameters(
   }
 
   if (!params.mid.empty()) {
-    mid_ = params.mid;
-    for (auto& it : send_streams_) {
-      it.second->SetMid(params.mid);
-    }
+    SetMid(params.mid);
   }
 
   if (send_codec_spec_ && !SetMaxSendBitrate(params.max_bandwidth_bps)) {
@@ -1412,8 +1481,19 @@ bool WebRtcVoiceSendChannel::SetSenderParameters(
   return SetOptions(params.options);
 }
 
+void WebRtcVoiceSendChannel::SetMid(absl::string_view mid) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (mid_ == mid) {
+    return;
+  }
+  // Send streams pass the MID to their RTP module at creation, after which it
+  // can't change.
+  RTC_DCHECK(send_streams_.empty());
+  mid_ = std::string(mid);
+}
+
 std::optional<Codec> WebRtcVoiceSendChannel::GetSendCodec() const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   if (send_codec_spec_) {
     return CreateAudioCodec(send_codec_spec_->format);
   }
@@ -1426,7 +1506,7 @@ std::optional<Codec> WebRtcVoiceSendChannel::GetSendCodec() const {
 bool WebRtcVoiceSendChannel::SetSendCodecs(
     const std::vector<Codec>& codecs,
     std::optional<Codec> preferred_codec) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   dtmf_payload_type_ = PayloadType::NotSet();
   dtmf_payload_freq_ = -1;
 
@@ -1470,7 +1550,7 @@ bool WebRtcVoiceSendChannel::SetSendCodecs(
       SdpAudioFormat format(voice_codec.name, voice_codec.clockrate,
                             voice_codec.channels, voice_codec.params);
 
-      voice_codec_info = engine()->encoder_factory()->QueryAudioEncoder(format);
+      voice_codec_info = engine_->encoder_factory()->QueryAudioEncoder(format);
       if (!voice_codec_info) {
         RTC_LOG(LS_WARNING) << "Unknown codec " << ToString(voice_codec);
         send_codec_position++;
@@ -1558,7 +1638,7 @@ bool WebRtcVoiceSendChannel::SetSendCodecs(
 }
 
 bool WebRtcVoiceSendChannel::SetSend(bool send) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   TRACE_EVENT0("webrtc", "WebRtcVoiceMediaChannel::SetSend");
   if (send_ == send) {
     return true;
@@ -1566,15 +1646,13 @@ bool WebRtcVoiceSendChannel::SetSend(bool send) {
 
   // Apply channel specific options.
   if (send) {
-    engine()->ApplyOptions(options_);
-
     // Initialize the ADM for recording (this may take time on some platforms,
     // e.g. Android).
     if (options_.init_recording_on_send.value_or(true) &&
         // InitRecording() may return an error if the ADM is already recording.
-        !engine()->adm()->RecordingIsInitialized() &&
-        !engine()->adm()->Recording()) {
-      if (engine()->adm()->InitRecording() != 0) {
+        !engine_->adm()->RecordingIsInitialized() &&
+        !engine_->adm()->Recording()) {
+      if (engine_->adm()->InitRecording() != 0) {
         RTC_LOG(LS_WARNING) << "Failed to initialize recording";
       }
     }
@@ -1593,7 +1671,7 @@ bool WebRtcVoiceSendChannel::SetAudioSend(uint32_t ssrc,
                                           bool enable,
                                           const AudioOptions* options,
                                           AudioSource* source) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   // TODO(solenberg): The state change should be fully rolled back if any one of
   //                  these calls fail.
   if (!SetLocalSource(ssrc, source)) {
@@ -1610,7 +1688,7 @@ bool WebRtcVoiceSendChannel::SetAudioSend(uint32_t ssrc,
 
 bool WebRtcVoiceSendChannel::AddSendStream(const StreamParams& sp) {
   TRACE_EVENT0("webrtc", "WebRtcVoiceMediaChannel::AddSendStream");
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_INFO) << "AddSendStream: " << sp.ToString();
 
   uint32_t ssrc = sp.first_ssrc();
@@ -1627,7 +1705,11 @@ bool WebRtcVoiceSendChannel::AddSendStream(const StreamParams& sp) {
       env_, ssrc, mid_, sp.cname, sp.id, send_codec_spec_, ExtmapAllowMixed(),
       send_rtp_extensions_, rtcp_cc_ack_type_, max_send_bitrate_bps_,
       audio_config_.rtcp_report_interval_ms, audio_network_adaptor_config,
-      call_, transport(), engine()->encoder_factory(), crypto_options_);
+      call_, transport(), engine_->encoder_factory(), crypto_options_,
+      sframe_options_);
+  if (send_streams_.empty()) {
+    engine_->RegisterSendChannel(this);
+  }
   send_streams_.insert(std::make_pair(ssrc, stream));
   if (ssrc_list_changed_callback_) {
     std::set<uint32_t> ssrcs_in_use;
@@ -1643,7 +1725,7 @@ bool WebRtcVoiceSendChannel::AddSendStream(const StreamParams& sp) {
 
 bool WebRtcVoiceSendChannel::RemoveSendStream(uint32_t ssrc) {
   TRACE_EVENT0("webrtc", "WebRtcVoiceMediaChannel::RemoveSendStream");
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_INFO) << "RemoveSendStream: " << ssrc;
 
   auto it = send_streams_.find(ssrc);
@@ -1660,19 +1742,20 @@ bool WebRtcVoiceSendChannel::RemoveSendStream(uint32_t ssrc) {
   if (send_streams_.empty()) {
     SetSend(false);
   }
+  engine_->OnChannelMuteStateChange();
   return true;
 }
 
 void WebRtcVoiceSendChannel::SetSsrcListChangedCallback(
     absl::AnyInvocable<void(const std::set<uint32_t>&)> callback) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_DCHECK(!ssrc_list_changed_callback_);
   ssrc_list_changed_callback_ = std::move(callback);
 }
 
 bool WebRtcVoiceSendChannel::SetLocalSource(uint32_t ssrc,
                                             AudioSource* source) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   auto it = send_streams_.find(ssrc);
   if (it == send_streams_.end()) {
     if (source) {
@@ -1695,24 +1778,47 @@ bool WebRtcVoiceSendChannel::SetLocalSource(uint32_t ssrc,
 }
 
 bool WebRtcVoiceSendChannel::CanInsertDtmf() {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   return (dtmf_payload_type_ != PayloadType::NotSet()) && send_;
 }
 
 void WebRtcVoiceSendChannel::SetFrameEncryptor(
     uint32_t ssrc,
     scoped_refptr<FrameEncryptorInterface> frame_encryptor) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   auto matching_stream = send_streams_.find(ssrc);
   if (matching_stream != send_streams_.end()) {
     matching_stream->second->SetFrameEncryptor(frame_encryptor);
   }
 }
 
+void WebRtcVoiceSendChannel::EnableSframe() {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (sframe_options_.required) {
+    return;
+  }
+
+  sframe_options_.required = true;
+
+  for (auto& [ssrc, stream] : send_streams_) {
+    stream->UpdateSframeOptions(sframe_options_);
+  }
+}
+
+void WebRtcVoiceSendChannel::SetSframeEncryptionConfig(
+    SframeEncryptionConfig sframe_encryption_config) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  sframe_options_.encryption_config = std::move(sframe_encryption_config);
+
+  for (auto& [ssrc, stream] : send_streams_) {
+    stream->UpdateSframeOptions(sframe_options_);
+  }
+}
+
 bool WebRtcVoiceSendChannel::InsertDtmf(uint32_t ssrc,
                                         int event,
                                         int duration) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_INFO) << "WebRtcVoiceMediaChannel::InsertDtmf";
   if (!CanInsertDtmf()) {
     return false;
@@ -1749,18 +1855,26 @@ void WebRtcVoiceSendChannel::OnNetworkRouteChanged(
     const NetworkRoute& network_route) {
   RTC_DCHECK_RUN_ON(&network_thread_checker_);
 
-  call_->OnAudioTransportOverheadChanged(network_route.packet_overhead);
+  call_->GetTransportControllerSend()->OnNetworkRouteChanged(transport_name,
+                                                             network_route);
+}
 
-  worker_thread_->PostTask(SafeTask(
-      task_safety_.flag(),
-      [this, name = std::string(transport_name), route = network_route] {
-        RTC_DCHECK_RUN_ON(worker_thread_);
-        call_->GetTransportControllerSend()->OnNetworkRouteChanged(name, route);
-      }));
+std::optional<bool> WebRtcVoiceSendChannel::muted() const {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  std::optional<bool> muted;
+  for (const auto& [ssrc, stream] : send_streams_) {
+    if (stream->muted() == false) {
+      return false;
+    }
+    if (stream->muted() == true) {
+      muted = true;
+    }
+  }
+  return muted;
 }
 
 bool WebRtcVoiceSendChannel::MuteStream(uint32_t ssrc, bool muted) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   const auto it = send_streams_.find(ssrc);
   if (it == send_streams_.end()) {
     RTC_LOG(LS_WARNING) << "The specified ssrc " << ssrc << " is not in use.";
@@ -1768,25 +1882,13 @@ bool WebRtcVoiceSendChannel::MuteStream(uint32_t ssrc, bool muted) {
   }
   it->second->SetMuted(muted);
 
-  // TODO(solenberg):
-  // We set the AGC to mute state only when all the channels are muted.
-  // This implementation is not ideal, instead we should signal the AGC when
-  // the mic channel is muted/unmuted. We can't do it today because there
-  // is no good way to know which stream is mapping to the mic channel.
-  bool all_muted = muted;
-  for (const auto& kv : send_streams_) {
-    all_muted = all_muted && kv.second->muted();
-  }
-  AudioProcessing* ap = engine()->apm();
-  if (ap) {
-    ap->set_output_will_be_muted(all_muted);
-  }
+  engine_->OnChannelMuteStateChange();
 
   return true;
 }
 
 bool WebRtcVoiceSendChannel::SetMaxSendBitrate(int bps) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_INFO) << "WebRtcVoiceMediaChannel::SetMaxSendBitrate.";
   max_send_bitrate_bps_ = bps;
   bool success = true;
@@ -1807,7 +1909,7 @@ void WebRtcVoiceSendChannel::OnReadyToSend(bool ready) {
 
 bool WebRtcVoiceSendChannel::GetStats(VoiceMediaSendInfo* info) {
   TRACE_EVENT0("webrtc", "WebRtcVoiceMediaChannel::GetSendStats");
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_DCHECK(info);
 
   // Get SSRC and stats for each sender.
@@ -1873,7 +1975,7 @@ WebRtcVoiceSendChannel::GetStatsTask() {
 }
 
 bool WebRtcVoiceSendChannel::SenderNackEnabled() const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   if (!send_codec_spec_) {
     return false;
   }
@@ -1881,7 +1983,7 @@ bool WebRtcVoiceSendChannel::SenderNackEnabled() const {
 }
 
 bool WebRtcVoiceSendChannel::SenderNonSenderRttEnabled() const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   if (!send_codec_spec_) {
     return false;
   }
@@ -1890,7 +1992,7 @@ bool WebRtcVoiceSendChannel::SenderNonSenderRttEnabled() const {
 
 void WebRtcVoiceSendChannel::FillSendCodecStats(
     VoiceMediaSendInfo* voice_media_info) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   for (const auto& sender : voice_media_info->senders) {
     auto codec = absl::c_find_if(send_codecs_, [&sender](const Codec& c) {
       return sender.codec_payload_type && *sender.codec_payload_type == c.id;
@@ -1905,7 +2007,7 @@ void WebRtcVoiceSendChannel::FillSendCodecStats(
 void WebRtcVoiceSendChannel::SetEncoderToPacketizerFrameTransformer(
     uint32_t ssrc,
     scoped_refptr<FrameTransformerInterface> frame_transformer) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   auto matching_stream = send_streams_.find(ssrc);
   if (matching_stream == send_streams_.end()) {
     RTC_LOG(LS_INFO) << "Attempting to set frame transformer for SSRC:" << ssrc
@@ -1916,9 +2018,35 @@ void WebRtcVoiceSendChannel::SetEncoderToPacketizerFrameTransformer(
       std::move(frame_transformer));
 }
 
+bool WebRtcVoiceSendChannel::SetEncoderFactoryOverride(
+    uint32_t ssrc,
+    absl_nonnull scoped_refptr<AudioEncoderFactory> encoder_factory) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  auto matching_stream = send_streams_.find(ssrc);
+  if (matching_stream == send_streams_.end()) {
+    RTC_LOG(LS_ERROR)
+        << "No stream found to set audio encoder factory override";
+    return false;
+  }
+  matching_stream->second->SetEncoderFactoryOverride(
+      std::move(encoder_factory));
+  return true;
+}
+
+void WebRtcVoiceSendChannel::ResetEncoderFactoryOverride(uint32_t ssrc) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  auto matching_stream = send_streams_.find(ssrc);
+  if (matching_stream != send_streams_.end()) {
+    matching_stream->second->ResetEncoderFactoryOverride();
+  } else {
+    RTC_LOG(LS_ERROR)
+        << "No stream found to reset audio encoder factory override";
+  }
+}
+
 RtpParameters WebRtcVoiceSendChannel::GetRtpSendParameters(
     uint32_t ssrc) const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   auto it = send_streams_.find(ssrc);
   if (it == send_streams_.end()) {
     RTC_LOG(LS_WARNING) << "Attempting to get RTP send parameters for stream "
@@ -1950,7 +2078,7 @@ RTCError WebRtcVoiceSendChannel::SetRtpSendParameters(
     uint32_t ssrc,
     const RtpParameters& parameters,
     SetParametersCallback callback) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   auto it = send_streams_.find(ssrc);
   if (it == send_streams_.end()) {
     RTC_LOG(LS_WARNING) << "Attempting to set RTP send parameters for stream "
@@ -1999,7 +2127,7 @@ RTCError WebRtcVoiceSendChannel::SetRtpSendParameters(
       RTC_LOG(LS_VERBOSE) << "Trying to change codec to "
                           << parameters.encodings[0].codec->name;
       auto matched_codec =
-          absl::c_find_if(send_codecs_, [&](auto negotiated_codec) {
+          absl::c_find_if(send_codecs_, [&](const auto& negotiated_codec) {
             return negotiated_codec.MatchesRtpCodec(
                 *parameters.encodings[0].codec);
           });
@@ -2035,9 +2163,10 @@ class WebRtcVoiceReceiveChannel::WebRtcAudioReceiveStream {
  public:
   WebRtcAudioReceiveStream(AudioReceiveStreamInterface::Config config,
                            Call* call)
-      : call_(call), stream_(call_->CreateAudioReceiveStream(config)) {
-    RTC_DCHECK(call);
-    RTC_DCHECK(stream_);
+      : call_(call),
+        stream_(call_->CreateAudioReceiveStream(std::move(config))) {
+    RTC_DCHECK(call != nullptr);
+    RTC_DCHECK(stream_ != nullptr);
   }
 
   WebRtcAudioReceiveStream() = delete;
@@ -2045,7 +2174,7 @@ class WebRtcVoiceReceiveChannel::WebRtcAudioReceiveStream {
   WebRtcAudioReceiveStream& operator=(const WebRtcAudioReceiveStream&) = delete;
 
   ~WebRtcAudioReceiveStream() {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     call_->DestroyAudioReceiveStream(stream_);
   }
 
@@ -2056,39 +2185,39 @@ class WebRtcVoiceReceiveChannel::WebRtcAudioReceiveStream {
 
   void SetFrameDecryptor(
       scoped_refptr<FrameDecryptorInterface> frame_decryptor) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     stream_->SetFrameDecryptor(std::move(frame_decryptor));
   }
 
   void SetUseNack(bool use_nack) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     stream_->SetNackHistory(use_nack ? kNackRtpHistoryMs : 0);
   }
 
   void SetRtcpMode(webrtc::RtcpMode mode) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     stream_->SetRtcpMode(mode);
   }
 
   void SetNonSenderRttMeasurement(bool enabled) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     stream_->SetNonSenderRttMeasurement(enabled);
   }
 
   // Set a new payload type -> decoder map.
   void SetDecoderMap(const std::map<int, SdpAudioFormat>& decoder_map) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     stream_->SetDecoderMap(decoder_map);
   }
 
   AudioReceiveStreamInterface::Stats GetStats(
       bool get_and_clear_legacy_stats) const {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     return stream_->GetStats(get_and_clear_legacy_stats);
   }
 
   void SetRawAudioSink(std::unique_ptr<AudioSinkInterface> sink) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     // Need to update the stream's sink first; once raw_audio_sink_ is
     // reassigned, whatever was in there before is destroyed.
     stream_->SetSink(sink.get());
@@ -2096,12 +2225,12 @@ class WebRtcVoiceReceiveChannel::WebRtcAudioReceiveStream {
   }
 
   void SetOutputVolume(double volume) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     stream_->SetGain(volume);
   }
 
   void SetPlayout(bool playout) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     if (playout) {
       stream_->Start();
     } else {
@@ -2110,7 +2239,7 @@ class WebRtcVoiceReceiveChannel::WebRtcAudioReceiveStream {
   }
 
   bool SetBaseMinimumPlayoutDelayMs(int delay_ms) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     if (stream_->SetBaseMinimumPlayoutDelayMs(delay_ms))
       return true;
 
@@ -2122,37 +2251,33 @@ class WebRtcVoiceReceiveChannel::WebRtcAudioReceiveStream {
   }
 
   int GetBaseMinimumPlayoutDelayMs() const {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     return stream_->GetBaseMinimumPlayoutDelayMs();
   }
 
   void SetJitterBufferMaxPackets(size_t max_packets) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     stream_->SetJitterBufferMaxPackets(max_packets);
   }
 
   void SetJitterBufferFastAccelerate(bool fast_accelerate) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
     stream_->SetJitterBufferFastAccelerate(fast_accelerate);
-  }
-
-  std::vector<RtpSource> GetSources() {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-    return stream_->GetSources();
   }
 
   void SetDepacketizerToDecoderFrameTransformer(
       scoped_refptr<FrameTransformerInterface> frame_transformer) {
-    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-    stream_->SetDepacketizerToDecoderFrameTransformer(frame_transformer);
+    RTC_DCHECK_RUN_ON(&network_thread_checker_);
+    stream_->SetDepacketizerToDecoderFrameTransformer(
+        std::move(frame_transformer));
   }
 
  private:
-  SequenceChecker worker_thread_checker_;
+  SequenceChecker network_thread_checker_;
   Call* call_ = nullptr;
   AudioReceiveStreamInterface* const stream_ = nullptr;
   std::unique_ptr<AudioSinkInterface> raw_audio_sink_
-      RTC_GUARDED_BY(worker_thread_checker_);
+      RTC_GUARDED_BY(network_thread_checker_);
 };
 
 WebRtcVoiceReceiveChannel::WebRtcVoiceReceiveChannel(
@@ -2161,10 +2286,13 @@ WebRtcVoiceReceiveChannel::WebRtcVoiceReceiveChannel(
     const MediaConfig& config,
     const AudioOptions& options,
     const CryptoOptions& crypto_options,
-    Call* absl_nonnull call)
+    Call* absl_nonnull call,
+    absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet,
+    absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
+                           const> on_frame_delivered_callback)
     : MediaChannelUtil(call->network_thread(), config.enable_dscp),
       env_(env),
-      worker_thread_(call->worker_thread()),
+      network_thread_(call->network_thread()),
       network_thread_safety_(PendingTaskSafetyFlag::CreateAttachedToTaskQueue(
           /*alive=*/true,
           call->network_thread())),
@@ -2172,13 +2300,24 @@ WebRtcVoiceReceiveChannel::WebRtcVoiceReceiveChannel(
       options_(options),
       call_(call),
       audio_config_(config.audio),
-      crypto_options_(crypto_options) {
+      crypto_options_(crypto_options),
+      on_first_packet_(std::move(on_first_packet)),
+      on_frame_delivered_callback_(std::move(on_frame_delivered_callback)) {
   RTC_LOG(LS_VERBOSE) << "WebRtcVoiceReceiveChannel::WebRtcVoiceReceiveChannel";
   RTC_DCHECK(call);
+  RTC_DCHECK(on_frame_delivered_callback_ != nullptr);
+  if (options.audio_jitter_buffer_max_packets.has_value()) {
+    audio_config_.audio_jitter_buffer_max_packets =
+        std::max(20, *options.audio_jitter_buffer_max_packets);
+  }
+  if (options.audio_jitter_buffer_fast_accelerate.has_value()) {
+    audio_config_.audio_jitter_buffer_fast_accelerate =
+        *options.audio_jitter_buffer_fast_accelerate;
+  }
 }
 
 WebRtcVoiceReceiveChannel::~WebRtcVoiceReceiveChannel() {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_DLOG(LS_VERBOSE)
       << "WebRtcVoiceReceiveChannel::~WebRtcVoiceReceiveChannel";
   // TODO(solenberg): Should be able to delete the streams directly, without
@@ -2192,7 +2331,7 @@ WebRtcVoiceReceiveChannel::~WebRtcVoiceReceiveChannel() {
 bool WebRtcVoiceReceiveChannel::SetReceiverParameters(
     const AudioReceiverParameters& params) {
   TRACE_EVENT0("webrtc", "WebRtcVoiceMediaChannel::SetReceiverParameters");
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_INFO) << "WebRtcVoiceMediaChannel::SetReceiverParameters: "
                    << params.ToString();
   // TODO(pthatcher): Refactor this to be more clean now that we have
@@ -2213,7 +2352,7 @@ bool WebRtcVoiceReceiveChannel::SetReceiverParameters(
 
 RtpParameters WebRtcVoiceReceiveChannel::GetRtpReceiverParameters(
     uint32_t ssrc) const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RtpParameters rtp_params;
   auto it = recv_streams_.find(ssrc);
   if (it == recv_streams_.end()) {
@@ -2239,7 +2378,7 @@ RtpParameters WebRtcVoiceReceiveChannel::GetRtpReceiverParameters(
 
 RtpParameters WebRtcVoiceReceiveChannel::GetDefaultRtpReceiveParameters()
     const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RtpParameters rtp_params;
   if (!default_sink_) {
     // Getting parameters on a default, unsignaled audio receive stream but
@@ -2255,46 +2394,9 @@ RtpParameters WebRtcVoiceReceiveChannel::GetDefaultRtpReceiveParameters()
   return rtp_params;
 }
 
-bool WebRtcVoiceReceiveChannel::SetOptions(const AudioOptions& options) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
-  RTC_LOG(LS_INFO) << "Setting voice channel options: " << options.ToString();
-
-  // We retain all of the existing options, and apply the given ones
-  // on top.  This means there is no way to "clear" options such that
-  // they go back to the engine default.
-  options_.SetAll(options);
-  engine()->ApplyOptions(options_);
-
-  // Check if any options changed that should apply to receive streams.
-  if (options.audio_jitter_buffer_max_packets &&
-      std::max(20, *options.audio_jitter_buffer_max_packets) !=
-          audio_config_.audio_jitter_buffer_max_packets) {
-    audio_config_.audio_jitter_buffer_max_packets =
-        std::max(20, *options.audio_jitter_buffer_max_packets);
-    for (auto& [unused, stream] : recv_streams_) {
-      stream->SetJitterBufferMaxPackets(
-          audio_config_.audio_jitter_buffer_max_packets);
-    }
-  }
-  if (options.audio_jitter_buffer_fast_accelerate &&
-      *options.audio_jitter_buffer_fast_accelerate !=
-          audio_config_.audio_jitter_buffer_fast_accelerate) {
-    audio_config_.audio_jitter_buffer_fast_accelerate =
-        *options.audio_jitter_buffer_fast_accelerate;
-    for (auto& [unused, stream] : recv_streams_) {
-      stream->SetJitterBufferFastAccelerate(
-          audio_config_.audio_jitter_buffer_fast_accelerate);
-    }
-  }
-
-  RTC_LOG(LS_INFO) << "Set voice receive channel options. Current options: "
-                   << options_.ToString();
-  return true;
-}
-
 bool WebRtcVoiceReceiveChannel::SetRecvCodecs(
     const std::vector<Codec>& codecs_in) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
 
   auto codecs = codecs_in;
 
@@ -2318,7 +2420,7 @@ bool WebRtcVoiceReceiveChannel::SetRecvCodecs(
     auto format = AudioCodecToSdpAudioFormat(codec);
     if (!IsCodec(codec, kCnCodecName) && !IsCodec(codec, kDtmfCodecName) &&
         !IsCodec(codec, kRedCodecName) &&
-        !engine()->decoder_factory()->IsSupportedDecoder(format)) {
+        !engine_->decoder_factory()->IsSupportedDecoder(format)) {
       RTC_LOG(LS_ERROR) << "Unsupported codec: " << absl::StrCat(format);
       return false;
     }
@@ -2341,7 +2443,7 @@ bool WebRtcVoiceReceiveChannel::SetRecvCodecs(
                         << existing->second.name;
       return false;
     }
-    decoder_map.insert({codec.id, std::move(format)});
+    decoder_map.emplace(codec.id, std::move(format));
   }
 
   if (decoder_map == decoder_map_) {
@@ -2367,7 +2469,7 @@ bool WebRtcVoiceReceiveChannel::SetRecvCodecs(
 }
 
 void WebRtcVoiceReceiveChannel::SetRtcpMode(webrtc::RtcpMode mode) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   // Check if the reduced size RTCP status changed on the
   // preferred send codec, and in that case reconfigure all receive streams.
   if (recv_rtcp_mode_ != mode) {
@@ -2380,7 +2482,7 @@ void WebRtcVoiceReceiveChannel::SetRtcpMode(webrtc::RtcpMode mode) {
 }
 
 void WebRtcVoiceReceiveChannel::SetReceiveNackEnabled(bool enabled) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   // Check if the NACK status has changed on the
   // preferred send codec, and in that case reconfigure all receive streams.
   if (recv_nack_enabled_ != enabled) {
@@ -2393,7 +2495,7 @@ void WebRtcVoiceReceiveChannel::SetReceiveNackEnabled(bool enabled) {
 }
 
 void WebRtcVoiceReceiveChannel::SetReceiveNonSenderRttEnabled(bool enabled) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   // Check if the receive-side RTT status has changed on the preferred send
   // codec, in that case reconfigure all receive streams.
   if (enable_non_sender_rtt_ != enabled) {
@@ -2407,7 +2509,7 @@ void WebRtcVoiceReceiveChannel::SetReceiveNonSenderRttEnabled(bool enabled) {
 
 void WebRtcVoiceReceiveChannel::SetReceive(bool receive) {
   TRACE_EVENT0("webrtc", "WebRtcVoiceMediaChannel::SetReceive");
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   if (playout_ == receive) {
     return;
   }
@@ -2420,7 +2522,7 @@ void WebRtcVoiceReceiveChannel::SetReceive(bool receive) {
 
 bool WebRtcVoiceReceiveChannel::AddRecvStream(const StreamParams& sp) {
   TRACE_EVENT0("webrtc", "WebRtcVoiceMediaChannel::AddRecvStream");
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_INFO) << "AddRecvStream: " << sp.ToString();
 
   if (!sp.has_ssrcs()) {
@@ -2454,12 +2556,24 @@ bool WebRtcVoiceReceiveChannel::AddRecvStream(const StreamParams& sp) {
   // Create a new channel for receiving audio data.
   AudioReceiveStreamInterface::Config config = BuildReceiveStreamConfig(
       ssrc, recv_nack_enabled_, enable_non_sender_rtt_, recv_rtcp_mode_,
-      sp.stream_ids(), transport(), engine()->decoder_factory(), decoder_map_,
+      sp.stream_ids(), transport(), engine_->decoder_factory(), decoder_map_,
       audio_config_.audio_jitter_buffer_max_packets,
       audio_config_.audio_jitter_buffer_fast_accelerate,
       options_.audio_jitter_buffer_min_delay_ms.value_or(0),
       unsignaled_frame_decryptor_, crypto_options_,
       unsignaled_frame_transformer_);
+  RTC_DCHECK(on_frame_delivered_callback_ != nullptr);
+  config.on_frame_delivered_callback = [this, ssrc](const RtpPacketInfos& infos,
+                                                    Timestamp timestamp) {
+    on_frame_delivered_callback_(ssrc, infos, timestamp);
+  };
+
+  config.on_first_packet = [this](uint32_t ssrc) {
+    RTC_DCHECK_RUN_ON(network_thread_);
+    if (on_first_packet_) {
+      on_first_packet_(ssrc);
+    }
+  };
 
   recv_streams_.insert(std::make_pair(
       ssrc, new WebRtcAudioReceiveStream(std::move(config), call_)));
@@ -2470,7 +2584,7 @@ bool WebRtcVoiceReceiveChannel::AddRecvStream(const StreamParams& sp) {
 
 bool WebRtcVoiceReceiveChannel::RemoveRecvStream(uint32_t ssrc) {
   TRACE_EVENT0("webrtc", "WebRtcVoiceMediaChannel::RemoveRecvStream");
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_INFO) << "RemoveRecvStream: " << ssrc;
 
   const auto it = recv_streams_.find(ssrc);
@@ -2489,7 +2603,7 @@ bool WebRtcVoiceReceiveChannel::RemoveRecvStream(uint32_t ssrc) {
 }
 
 void WebRtcVoiceReceiveChannel::ResetUnsignaledRecvStream() {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_INFO) << "ResetUnsignaledRecvStream.";
   unsignaled_stream_params_ = StreamParams();
   // Create a copy since RemoveRecvStream will modify `unsignaled_recv_ssrcs_`.
@@ -2506,7 +2620,7 @@ WebRtcVoiceReceiveChannel::GetResetUnsignaledRecvStreamTask() {
 }
 
 std::optional<uint32_t> WebRtcVoiceReceiveChannel::GetUnsignaledSsrc() const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   if (unsignaled_recv_ssrcs_.empty()) {
     return std::nullopt;
   }
@@ -2516,7 +2630,7 @@ std::optional<uint32_t> WebRtcVoiceReceiveChannel::GetUnsignaledSsrc() const {
 }
 
 std::vector<uint32_t> WebRtcVoiceReceiveChannel::GetUnsignaledSsrcs() const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   return unsignaled_recv_ssrcs_;
 }
 
@@ -2528,7 +2642,7 @@ void WebRtcVoiceReceiveChannel::OnDemuxerCriteriaUpdatePending() {}
 void WebRtcVoiceReceiveChannel::OnDemuxerCriteriaUpdateComplete() {}
 
 bool WebRtcVoiceReceiveChannel::SetOutputVolume(uint32_t ssrc, double volume) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_INFO) << StringFormat("WRVMC::%s({ssrc=%u}, {volume=%.2f})",
                                    __func__, ssrc, volume);
   const auto it = recv_streams_.find(ssrc);
@@ -2546,7 +2660,7 @@ bool WebRtcVoiceReceiveChannel::SetOutputVolume(uint32_t ssrc, double volume) {
 }
 
 bool WebRtcVoiceReceiveChannel::SetDefaultOutputVolume(double volume) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   default_recv_volume_ = volume;
   for (uint32_t ssrc : unsignaled_recv_ssrcs_) {
     const auto it = recv_streams_.find(ssrc);
@@ -2563,7 +2677,7 @@ bool WebRtcVoiceReceiveChannel::SetDefaultOutputVolume(double volume) {
 
 bool WebRtcVoiceReceiveChannel::SetBaseMinimumPlayoutDelayMs(uint32_t ssrc,
                                                              int delay_ms) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   std::vector<uint32_t> ssrcs(1, ssrc);
   // SSRC of 0 represents the default receive stream.
   if (ssrc == 0) {
@@ -2586,7 +2700,7 @@ bool WebRtcVoiceReceiveChannel::SetBaseMinimumPlayoutDelayMs(uint32_t ssrc,
 
 std::optional<int> WebRtcVoiceReceiveChannel::GetBaseMinimumPlayoutDelayMs(
     uint32_t ssrc) const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   // SSRC of 0 represents the default receive stream.
   if (ssrc == 0) {
     return default_recv_base_minimum_delay_ms_;
@@ -2603,15 +2717,21 @@ std::optional<int> WebRtcVoiceReceiveChannel::GetBaseMinimumPlayoutDelayMs(
 void WebRtcVoiceReceiveChannel::SetFrameDecryptor(
     uint32_t ssrc,
     scoped_refptr<FrameDecryptorInterface> frame_decryptor) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   auto matching_stream = recv_streams_.find(ssrc);
   if (matching_stream != recv_streams_.end()) {
     matching_stream->second->SetFrameDecryptor(frame_decryptor);
   }
   // Handle unsignaled frame decryptors.
   if (ssrc == 0) {
-    unsignaled_frame_decryptor_ = frame_decryptor;
+    unsignaled_frame_decryptor_ = std::move(frame_decryptor);
   }
+}
+
+void WebRtcVoiceReceiveChannel::EnableSframe() {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  sframe_options_.required = true;
+  // TODO(bugs.webrtc.org/479862368): Propagate Sframe options to the streams.
 }
 
 void WebRtcVoiceReceiveChannel::OnPacketReceived(RtpPacketReceived packet) {
@@ -2623,13 +2743,22 @@ void WebRtcVoiceReceiveChannel::OnPacketReceived(RtpPacketReceived packet) {
 
   call_->Receiver()->DeliverRtpPacket(
       MediaType::AUDIO, std::move(packet),
+#if defined(WEBRTC_WEBKIT_BUILD)
+      [this, safety = task_safety_.flag()](const RtpPacketReceived& packet) {
+        if (!safety->alive())
+          return false;
+        RTC_DCHECK_RUN_ON(network_thread_);
+        return MaybeCreateDefaultReceiveStream(packet);
+      });
+#else
       absl::bind_front(
           &WebRtcVoiceReceiveChannel::MaybeCreateDefaultReceiveStream, this));
+#endif
 }
 
 bool WebRtcVoiceReceiveChannel::MaybeCreateDefaultReceiveStream(
     const RtpPacketReceived& packet) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   uint32_t ssrc = packet.Ssrc();
 
   if (absl::c_linear_search(unsignaled_recv_ssrcs_, ssrc)) {
@@ -2688,7 +2817,7 @@ bool WebRtcVoiceReceiveChannel::MaybeCreateDefaultReceiveStream(
 bool WebRtcVoiceReceiveChannel::GetStats(VoiceMediaReceiveInfo* info,
                                          bool get_and_clear_legacy_stats) {
   TRACE_EVENT0("webrtc", "WebRtcVoiceMediaChannel::GetReceiveStats");
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_DCHECK(info);
 
   // Get SSRC and stats for each receiver.
@@ -2801,7 +2930,7 @@ bool WebRtcVoiceReceiveChannel::GetStats(VoiceMediaReceiveInfo* info,
 
 void WebRtcVoiceReceiveChannel::FillReceiveCodecStats(
     VoiceMediaReceiveInfo* voice_media_info) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   for (const auto& receiver : voice_media_info->receivers) {
     std::vector<Codec>::const_iterator codec =
         absl::c_find_if(recv_params_.codecs, [&receiver](const Codec& c) {
@@ -2833,7 +2962,7 @@ WebRtcVoiceReceiveChannel::GetStatsTask(bool reset_legacy) {
 void WebRtcVoiceReceiveChannel::SetRawAudioSink(
     uint32_t ssrc,
     std::unique_ptr<AudioSinkInterface> sink) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_VERBOSE) << "WebRtcVoiceMediaChannel::SetRawAudioSink: ssrc:"
                       << ssrc << " " << (sink ? "(ptr)" : "NULL");
   const auto it = recv_streams_.find(ssrc);
@@ -2846,7 +2975,7 @@ void WebRtcVoiceReceiveChannel::SetRawAudioSink(
 
 void WebRtcVoiceReceiveChannel::SetDefaultRawAudioSink(
     std::unique_ptr<AudioSinkInterface> sink) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_LOG(LS_VERBOSE) << "WebRtcVoiceMediaChannel::SetDefaultRawAudioSink:";
   if (!unsignaled_recv_ssrcs_.empty()) {
     std::unique_ptr<AudioSinkInterface> proxy_sink(
@@ -2856,22 +2985,10 @@ void WebRtcVoiceReceiveChannel::SetDefaultRawAudioSink(
   default_sink_ = std::move(sink);
 }
 
-std::vector<RtpSource> WebRtcVoiceReceiveChannel::GetSources(
-    uint32_t ssrc) const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
-  auto it = recv_streams_.find(ssrc);
-  if (it == recv_streams_.end()) {
-    RTC_LOG(LS_ERROR) << "Attempting to get contributing sources for SSRC:"
-                      << ssrc << " which doesn't exist.";
-    return std::vector<RtpSource>();
-  }
-  return it->second->GetSources();
-}
-
 void WebRtcVoiceReceiveChannel::SetDepacketizerToDecoderFrameTransformer(
     uint32_t ssrc,
     scoped_refptr<FrameTransformerInterface> frame_transformer) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   if (ssrc == 0) {
     // If the receiver is unsignaled, save the frame transformer and set it when
     // the stream is associated with an ssrc.
@@ -2889,14 +3006,9 @@ void WebRtcVoiceReceiveChannel::SetDepacketizerToDecoderFrameTransformer(
       std::move(frame_transformer));
 }
 
-RtcpMode WebRtcVoiceReceiveChannel::RtcpMode() const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
-  return recv_rtcp_mode_;
-}
-
 bool WebRtcVoiceReceiveChannel::MaybeDeregisterUnsignaledRecvStream(
     uint32_t ssrc) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   auto it = absl::c_find(unsignaled_recv_ssrcs_, ssrc);
   if (it != unsignaled_recv_ssrcs_.end()) {
     bool is_latest_unsignaled = (it == unsignaled_recv_ssrcs_.end() - 1);

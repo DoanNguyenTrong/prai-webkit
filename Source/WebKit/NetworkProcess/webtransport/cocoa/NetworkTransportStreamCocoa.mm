@@ -26,6 +26,8 @@
 #import "config.h"
 #import "NetworkTransportStream.h"
 
+#if HAVE(WEBTRANSPORT)
+
 #import "NetworkTransportSession.h"
 #import <WebCore/Exception.h>
 #import <WebCore/ExceptionCode.h>
@@ -61,7 +63,12 @@ void NetworkTransportStream::start(NetworkTransportStreamReadyHandler&& readyHan
         case nw_connection_state_invalid:
         case nw_connection_state_waiting:
         case nw_connection_state_preparing:
+            return;
         case nw_connection_state_cancelled:
+            // A connection cancelled before it became ready must still resolve the ready
+            // handler, otherwise the captured one-shot CompletionHandler is destroyed uncalled.
+            if (readyHandler)
+                readyHandler(std::nullopt);
             return;
         case nw_connection_state_ready: {
             if (!protectedThis)
@@ -77,32 +84,11 @@ void NetworkTransportStream::start(NetworkTransportStreamReadyHandler&& readyHan
                 return readyHandler(std::nullopt);
             if (!protectedThis)
                 return;
-            RefPtr session = protectedThis->m_session.get();
-            if (!session)
+            if (protectedThis->m_receiveState == ReceiveState::Pending) {
+                protectedThis->m_receiveState = ReceiveState::PendingAfterConnectionFailure;
                 return;
-
-            if (!session->isSessionClosed()) {
-                const auto defaultErrorCode = 0;
-                switch (protectedThis->m_streamState) {
-                case NetworkTransportStreamState::Ready: {
-                    session->streamSendError(protectedThis->m_identifier, defaultErrorCode);
-                    session->streamReceiveError(protectedThis->m_identifier, defaultErrorCode);
-                    break;
-                }
-                case NetworkTransportStreamState::ReadClosed: {
-                    session->streamSendError(protectedThis->m_identifier, defaultErrorCode);
-                    break;
-                }
-                case NetworkTransportStreamState::WriteClosed: {
-                    session->streamReceiveError(protectedThis->m_identifier, defaultErrorCode);
-                    break;
-                }
-                case NetworkTransportStreamState::Complete:
-                    break;
-                }
             }
-            protectedThis->m_streamState = NetworkTransportStreamState::Complete;
-            session->destroyStream(protectedThis->m_identifier, std::nullopt);
+            protectedThis->handleConnectionFailure();
             return;
         }
         }
@@ -111,12 +97,42 @@ void NetworkTransportStream::start(NetworkTransportStreamReadyHandler&& readyHan
     nw_connection_start(m_connection.get());
 }
 
+void NetworkTransportStream::handleConnectionFailure()
+{
+    RefPtr session = m_session;
+    if (!session)
+        return;
+
+    if (!session->isSessionClosed()) {
+        const auto defaultErrorCode = 0;
+        switch (m_streamState) {
+        case NetworkTransportStreamState::Ready: {
+            session->streamSendError(m_identifier, defaultErrorCode);
+            session->streamReceiveError(m_identifier, defaultErrorCode);
+            break;
+        }
+        case NetworkTransportStreamState::ReadClosed: {
+            session->streamSendError(m_identifier, defaultErrorCode);
+            break;
+        }
+        case NetworkTransportStreamState::WriteClosed: {
+            session->streamReceiveError(m_identifier, defaultErrorCode);
+            break;
+        }
+        case NetworkTransportStreamState::Complete:
+            break;
+        }
+    }
+    m_streamState = NetworkTransportStreamState::Complete;
+    session->destroyStream(m_identifier, std::nullopt);
+}
+
 void NetworkTransportStream::initializeReadyConnection()
 {
-    RetainPtr metadata = adoptNS(nw_connection_copy_protocol_metadata(m_connection.get(), adoptNS(softLink_Network_nw_protocol_copy_webtransport_definition()).get()));
+    SUPPRESS_RETAINPTR_CTOR_ADOPT RetainPtr metadata = adoptNS(nw_connection_copy_protocol_metadata(m_connection.get(), adoptNS(MAYBE_SOFT_LINK(nw_protocol_copy_webtransport_definition)()).get()));
 
-    bool isPeerInitiated = canLoad_Network_nw_webtransport_metadata_get_is_peer_initiated() && softLink_Network_nw_webtransport_metadata_get_is_peer_initiated(metadata.get());
-    bool isUnidirectional = canLoad_Network_nw_webtransport_metadata_get_is_unidirectional() && softLink_Network_nw_webtransport_metadata_get_is_unidirectional(metadata.get());
+    bool isPeerInitiated = MAYBE_SOFT_LINK(nw_webtransport_metadata_get_is_peer_initiated)(metadata.get());
+    bool isUnidirectional = MAYBE_SOFT_LINK(nw_webtransport_metadata_get_is_unidirectional)(metadata.get());
 
     if (!isUnidirectional)
         m_streamType = NetworkTransportStreamType::Bidirectional;
@@ -137,8 +153,8 @@ void NetworkTransportStream::initializeReadyConnection()
         break;
     }
 
-    if (m_streamType != NetworkTransportStreamType::IncomingUnidirectional && canLoad_Network_nw_webtransport_metadata_set_remote_receive_error_handler()) {
-        softLink_Network_nw_webtransport_metadata_set_remote_receive_error_handler(metadata.get(), makeBlockPtr([weakThis = WeakPtr { *this }] (uint64_t errorCode) mutable {
+    if (m_streamType != NetworkTransportStreamType::IncomingUnidirectional) {
+        MAYBE_SOFT_LINK(nw_webtransport_metadata_set_remote_receive_error_handler)(metadata.get(), makeBlockPtr([weakThis = WeakPtr { *this }] (uint64_t errorCode) mutable {
             RefPtr protectedThis = weakThis.get();
             if (!protectedThis)
                 return;
@@ -164,8 +180,8 @@ void NetworkTransportStream::initializeReadyConnection()
         }).get(), mainDispatchQueueSingleton());
     }
 
-    if (m_streamType != NetworkTransportStreamType::OutgoingUnidirectional && canLoad_Network_nw_webtransport_metadata_set_remote_send_error_handler()) {
-        softLink_Network_nw_webtransport_metadata_set_remote_send_error_handler(metadata.get(), makeBlockPtr([weakThis = WeakPtr { *this }] (uint64_t errorCode) mutable {
+    if (m_streamType != NetworkTransportStreamType::OutgoingUnidirectional) {
+        MAYBE_SOFT_LINK(nw_webtransport_metadata_set_remote_send_error_handler)(metadata.get(), makeBlockPtr([weakThis = WeakPtr { *this }] (uint64_t errorCode) mutable {
             RefPtr protectedThis = weakThis.get();
             if (!protectedThis)
                 return;
@@ -237,15 +253,18 @@ void NetworkTransportStream::receiveLoop()
     if (m_streamState == NetworkTransportStreamState::ReadClosed || m_streamState == NetworkTransportStreamState::Complete)
         return;
 
+    m_receiveState = ReceiveState::Pending;
     nw_connection_receive(m_connection.get(), 0, std::numeric_limits<uint32_t>::max(), makeBlockPtr([weakThis = WeakPtr { *this }] (dispatch_data_t content, nw_content_context_t, bool withFin, nw_error_t error) {
         RefPtr protectedThis = weakThis.get();
         if (!protectedThis)
             return;
+        bool connectionFailed = std::exchange(protectedThis->m_receiveState, ReceiveState::Idle) == ReceiveState::PendingAfterConnectionFailure;
         RefPtr session = protectedThis->m_session.get();
         if (!session)
             return;
         if (error) {
-            // Receive stream is errored only on incoming RESET_STREAM_AT or session error.
+            if (connectionFailed)
+                protectedThis->handleConnectionFailure();
             return;
         }
 
@@ -263,7 +282,7 @@ void NetworkTransportStream::receiveLoop()
             return request;
         };
 
-        auto vector = vectorFromData(content);
+        const auto vector = vectorFromData(content);
         protectedThis->m_bytesReceived += vector.size();
         session->streamReceiveBytes(protectedThis->m_identifier, vector.span(), withFin, std::nullopt);
 
@@ -279,7 +298,11 @@ void NetworkTransportStream::receiveLoop()
             case NetworkTransportStreamState::Complete:
                 break;
             }
-        } else
+        }
+
+        if (connectionFailed)
+            protectedThis->handleConnectionFailure();
+        else if (!withFin)
             protectedThis->receiveLoop();
     }).get());
 }
@@ -294,14 +317,12 @@ void NetworkTransportStream::cancelReceive(std::optional<WebCore::WebTransportSt
     switch (m_streamState) {
     case NetworkTransportStreamState::Ready: {
         m_streamState = NetworkTransportStreamState::ReadClosed;
-        if (canLoad_Network_nw_connection_abort_reads())
-            softLink_Network_nw_connection_abort_reads(m_connection.get(), errorCode.value_or(0));
+        MAYBE_SOFT_LINK(nw_connection_abort_reads)(m_connection.get(), errorCode.value_or(0));
         break;
     }
     case NetworkTransportStreamState::WriteClosed: {
         m_streamState = NetworkTransportStreamState::Complete;
-        if (canLoad_Network_nw_connection_abort_reads())
-            softLink_Network_nw_connection_abort_reads(m_connection.get(), errorCode.value_or(0));
+        MAYBE_SOFT_LINK(nw_connection_abort_reads)(m_connection.get(), errorCode.value_or(0));
         break;
     }
     case NetworkTransportStreamState::ReadClosed:
@@ -315,14 +336,12 @@ void NetworkTransportStream::cancelSend(std::optional<WebCore::WebTransportStrea
     switch (m_streamState) {
     case NetworkTransportStreamState::Ready: {
         m_streamState = NetworkTransportStreamState::WriteClosed;
-        if (canLoad_Network_nw_connection_abort_writes())
-            softLink_Network_nw_connection_abort_writes(m_connection.get(), errorCode.value_or(0));
+        MAYBE_SOFT_LINK(nw_connection_abort_writes)(m_connection.get(), errorCode.value_or(0));
         break;
     }
     case NetworkTransportStreamState::ReadClosed: {
         m_streamState = NetworkTransportStreamState::Complete;
-        if (canLoad_Network_nw_connection_abort_writes())
-            softLink_Network_nw_connection_abort_writes(m_connection.get(), errorCode.value_or(0));
+        MAYBE_SOFT_LINK(nw_connection_abort_writes)(m_connection.get(), errorCode.value_or(0));
         break;
     }
     case NetworkTransportStreamState::WriteClosed:
@@ -351,3 +370,5 @@ WebCore::WebTransportReceiveStreamStats NetworkTransportStream::getReceiveStream
 }
 
 }
+
+#endif

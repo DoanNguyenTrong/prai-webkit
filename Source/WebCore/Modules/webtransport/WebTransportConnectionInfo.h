@@ -33,9 +33,9 @@ namespace WebCore {
 struct WebTransportConnectionInfo {
     String protocol;
     WebTransportReliabilityMode reliabilityMode;
-
-    WebTransportConnectionInfo isolatedCopy() const & { return { protocol.isolatedCopy(), reliabilityMode }; }
-    WebTransportConnectionInfo isolatedCopy() && { return { WTF::move(protocol).isolatedCopy(), reliabilityMode }; }
+    Vector<KeyValuePair<String, String>> responseHeaders;
 };
 
 }
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::WebTransportConnectionInfo> = true;

@@ -32,6 +32,7 @@
 #include <gst/gst.h>
 #include <wtf/PrintStream.h>
 #include <wtf/Scope.h>
+#include <wtf/glib/GMallocString.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/glib/RunLoopSourcePriority.h>
 #include <wtf/text/MakeString.h>
@@ -155,7 +156,7 @@ void AudioDestinationGStreamer::initializePipeline()
         return;
 
     static Atomic<uint32_t> pipelineId;
-    m_pipeline = gst_pipeline_new(makeString("audio-destination-"_s, pipelineId.exchangeAdd(1)).ascii().data());
+    m_pipeline = gst_pipeline_new(makeUTF8CString("audio-destination-"_s, pipelineId.exchangeAdd(1)).legacyCStringPointer());
     registerActivePipeline(m_pipeline);
     connectSimpleBusMessageCallback(m_pipeline.get(), [weakThis = ThreadSafeWeakPtr { *this }](GstMessage* message) {
         RefPtr destination = weakThis.get();
@@ -166,22 +167,51 @@ void AudioDestinationGStreamer::initializePipeline()
 
     m_src = GST_ELEMENT_CAST(g_object_new(WEBKIT_TYPE_WEB_AUDIO_SRC, nullptr));
     webkitWebAudioSourceSetDestination(WEBKIT_WEB_AUDIO_SRC(m_src.get()), this);
+    webkitWebAudioSourceSetSilent(WEBKIT_WEB_AUDIO_SRC(m_src.get()), isSilent());
 
     auto& quirksManager = GStreamerQuirksManager::singleton();
-    GRefPtr<GstElement> audioSink = quirksManager.createWebAudioSink();
-    m_audioSinkAvailable = audioSink;
-    if (!audioSink) {
+    if (quirksManager.isEnabled()) {
+#if ENABLE(MEDIA_STREAM)
+        if (!m_audioSink && !outputDeviceId().isEmpty()) {
+            auto [resolvedId, device] = gstResolveAudioOutputDevice(outputDeviceId());
+            if (device)
+                m_audioSink = quirksManager.createWebAudioSink(resolvedId, device);
+
+            if (!m_audioSink)
+                GST_WARNING_OBJECT(m_pipeline.get(), "Failed to create a GStreamer audio sink for device '%s'. Falling back to the default device.", outputDeviceId());
+        }
+#endif
+
+        if (!m_audioSink)
+            m_audioSink = quirksManager.createWebAudioSink();
+    }
+
+#if ENABLE(MEDIA_STREAM)
+    if (!m_audioSink && !outputDeviceId().isEmpty()) {
+        auto [resolvedId, device] = gstResolveAudioOutputDevice(outputDeviceId());
+        if (device)
+            m_audioSink = createPlatformAudioSink("webaudio"_s, resolvedId, device);
+
+        if (!m_audioSink)
+            GST_WARNING_OBJECT(m_pipeline.get(), "Failed to create a GStreamer audio sink for device '%s'. Falling back to the default device.", outputDeviceId());
+    }
+#endif
+
+    if (!m_audioSink)
+        m_audioSink = createPlatformAudioSink("webaudio"_s);
+
+    if (!m_audioSink) {
         GST_ERROR("Failed to create GStreamer audio sink element");
         return;
     }
 
-    if (GST_IS_AUDIO_BASE_SINK(audioSink.get()))
-        g_object_set(audioSink.get(), "buffer-time", audioSinkBufferTime, "slave-method", GST_AUDIO_BASE_SINK_SLAVE_NONE, nullptr);
+    if (GST_IS_AUDIO_BASE_SINK(m_audioSink.get()))
+        g_object_set(m_audioSink.get(), "buffer-time", audioSinkBufferTime, "slave-method", GST_AUDIO_BASE_SINK_SLAVE_NONE, nullptr);
     else {
         // Probe platform early on for a working audio output device in autoaudiosink.
-        auto nameView = StringView::fromLatin1(GST_OBJECT_NAME(audioSink.get()));
+        auto nameView = StringView::fromLatin1(GST_OBJECT_NAME(m_audioSink.get()));
         if (nameView.startsWith("autoaudiosink"_s)) {
-            g_signal_connect(audioSink.get(), "child-added", G_CALLBACK(+[](GstChildProxy*, GObject* object, gchar*, gpointer) {
+            g_signal_connect(m_audioSink.get(), "child-added", G_CALLBACK(+[](GstChildProxy*, GObject* object, gchar*, gpointer) {
                 if (GST_IS_AUDIO_BASE_SINK(object))
                     g_object_set(object, "buffer-time", audioSinkBufferTime, "slave-method", GST_AUDIO_BASE_SINK_SLAVE_NONE, nullptr);
             }), nullptr);
@@ -189,27 +219,80 @@ void AudioDestinationGStreamer::initializePipeline()
             // Autoaudiosink does the real sink detection in the GST_STATE_NULL->READY transition
             // so it's best to roll it to READY as soon as possible to ensure the underlying platform
             // audiosink was loaded correctly.
-            GstStateChangeReturn stateChangeReturn = gst_element_set_state(audioSink.get(), GST_STATE_READY);
+            GstStateChangeReturn stateChangeReturn = gst_element_set_state(m_audioSink.get(), GST_STATE_READY);
             if (stateChangeReturn == GST_STATE_CHANGE_FAILURE) {
                 GST_ERROR("Failed to change autoaudiosink element state");
-                gst_element_set_state(audioSink.get(), GST_STATE_NULL);
-                m_audioSinkAvailable = false;
+                gst_element_set_state(m_audioSink.get(), GST_STATE_NULL);
+                m_audioSink = nullptr;
                 return;
             }
         }
     }
 
+    GstElement* clockSync = gst_element_factory_make("clocksync", nullptr);
     GstElement* audioConvert = makeGStreamerElement("audioconvert"_s);
     GstElement* audioResample = makeGStreamerElement("audioresample"_s);
-    GstElement* clockSync = gst_element_factory_make("clocksync", nullptr);
 
-    gst_bin_add_many(GST_BIN_CAST(m_pipeline.get()), m_src.get(), audioConvert, audioResample, clockSync, audioSink.get(), nullptr);
+    gst_bin_add_many(GST_BIN_CAST(m_pipeline.get()), m_src.get(), clockSync, audioConvert, audioResample, m_audioSink.get(), nullptr);
 
     // Link src pads from webkitAudioSrc to clocksync ! audioConvert ! audioResample ! audiosink.
     gst_element_link_pads_full(m_src.get(), "src", clockSync, "sink", GST_PAD_LINK_CHECK_NOTHING);
     gst_element_link_pads_full(clockSync, "src", audioConvert, "sink", GST_PAD_LINK_CHECK_NOTHING);
     gst_element_link_pads_full(audioConvert, "src", audioResample, "sink", GST_PAD_LINK_CHECK_NOTHING);
-    gst_element_link_pads_full(audioResample, "src", audioSink.get(), "sink", GST_PAD_LINK_CHECK_NOTHING);
+    gst_element_link_pads_full(audioResample, "src", m_audioSink.get(), "sink", GST_PAD_LINK_CHECK_NOTHING);
+}
+
+void AudioDestinationGStreamer::setSinkId(const String& persistentDeviceId, bool isSilent, CompletionHandler<void(bool)>&& completionHandler)
+{
+    if (outputDeviceId() == persistentDeviceId && this->isSilent() == isSilent) {
+        completionHandler(true);
+        return;
+    }
+
+    auto previousDeviceId = outputDeviceId();
+    bool previousIsSilent = this->isSilent();
+    setSinkSelection(persistentDeviceId, isSilent);
+
+    // If pipeline is not created yet, the selection will be applied during its initialization.
+    if (!m_pipeline || !m_audioSink) {
+        completionHandler(true);
+        return;
+    }
+
+    if (previousIsSilent != isSilent)
+        webkitWebAudioSourceSetSilent(WEBKIT_WEB_AUDIO_SRC(m_src.get()), isSilent);
+
+    if (isSilent) {
+        completionHandler(true);
+        return;
+    }
+
+#if ENABLE(MEDIA_STREAM)
+    bool changed = false;
+    if (persistentDeviceId.isEmpty()) {
+        // No device set, route back to the default output.
+        changed = gstApplyAudioSinkDevice(m_audioSink.get(), { }, { });
+    } else {
+        auto [resolvedId, device] = gstResolveAudioOutputDevice(persistentDeviceId);
+        if (device) {
+            auto deviceName = GMallocString::unsafeAdoptFromUTF8(gst_device_get_display_name(device.get()));
+            GST_DEBUG_OBJECT(m_pipeline.get(), "Switching to %s<%p>, output '%s'.", GST_OBJECT_NAME(device.get()), device.get(), deviceName.utf8());
+            changed = gstApplyAudioSinkDevice(m_audioSink.get(), device, resolvedId);
+        } else
+            GST_WARNING_OBJECT(m_pipeline.get(), "Could not obtain GstDevice for '%s'.", resolvedId);
+    }
+
+    if (!changed) {
+        setSinkSelection(previousDeviceId, previousIsSilent);
+        if (previousIsSilent)
+            webkitWebAudioSourceSetSilent(WEBKIT_WEB_AUDIO_SRC(m_src.get()), true);
+
+        completionHandler(false);
+        return;
+    }
+#endif
+
+    completionHandler(true);
 }
 
 unsigned AudioDestinationGStreamer::framesPerBuffer() const
@@ -253,17 +336,17 @@ void AudioDestinationGStreamer::start(Function<void(Function<void()>&&)>&& dispa
 
 void AudioDestinationGStreamer::startRendering(CompletionHandler<void(bool)>&& completionHandler)
 {
-    ASSERT(m_audioSinkAvailable);
+    ASSERT(m_audioSink);
     ASSERT(m_pipeline);
     m_startupCompletionHandler = WTF::move(completionHandler);
-    GST_DEBUG_OBJECT(m_pipeline.get(), "Starting audio rendering, sink %s", m_audioSinkAvailable ? "available" : "not available");
+    GST_DEBUG_OBJECT(m_pipeline.get(), "Starting audio rendering, sink %s", m_audioSink ? "available" : "not available");
 
     if (m_isPlaying) {
         notifyStartupResult(true);
         return;
     }
 
-    if (!m_audioSinkAvailable) {
+    if (!m_audioSink) {
         notifyStartupResult(false);
         return;
     }
@@ -291,8 +374,8 @@ void AudioDestinationGStreamer::stopRendering(CompletionHandler<void(bool)>&& co
         return;
     }
 
-    ASSERT(m_audioSinkAvailable);
-    GST_DEBUG_OBJECT(m_pipeline.get(), "Stopping audio rendering, sink %s", m_audioSinkAvailable ? "available" : "not available");
+    ASSERT(m_audioSink);
+    GST_DEBUG_OBJECT(m_pipeline.get(), "Stopping audio rendering, sink %s", m_audioSink ? "available" : "not available");
 
     if (!m_isPlaying) {
         GST_DEBUG_OBJECT(m_pipeline.get(), "Already stopped");
@@ -300,7 +383,7 @@ void AudioDestinationGStreamer::stopRendering(CompletionHandler<void(bool)>&& co
         return;
     }
 
-    if (!m_audioSinkAvailable) {
+    if (!m_audioSink) {
         notifyStopResult(false);
         return;
     }

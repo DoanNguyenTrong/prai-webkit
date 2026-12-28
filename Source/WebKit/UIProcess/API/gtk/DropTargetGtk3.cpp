@@ -188,7 +188,7 @@ void DropTarget::dataReceived(IntPoint&& position, GtkSelectionData* data, unsig
         const auto* markupData = gtk_selection_data_get_data_with_length(data, &length);
         if (length > 0) {
             // A byte order mark selects UTF-16 or UTF-8, otherwise the data is UTF-8. Decode as plain text to skip charset sniffing.
-            m_selectionData->setMarkup(TextResourceDecoder::create("text/plain"_s, PAL::UTF8Encoding())->decodeAndFlush(unsafeMakeSpan(markupData, length)));
+            m_selectionData->setMarkup(TextResourceDecoder::create(TextResourceDecoder::ContentType::PlainText, PAL::UTF8Encoding())->decodeAndFlush(unsafeMakeSpan(markupData, length)));
         }
         break;
     }
@@ -204,7 +204,7 @@ void DropTarget::dataReceived(IntPoint&& position, GtkSelectionData* data, unsig
         const auto* urlData = gtk_selection_data_get_data_with_length(data, &length);
         if (length > 0) {
             Vector<String> tokens = String::fromUTF8(unsafeMakeSpan(urlData, length)).split('\n');
-            URL url({ }, tokens[0]);
+            URL url({ }, tokens[0].impl());
             if (url.isValid())
                 m_selectionData->setURL(url, tokens.size() > 1 ? tokens[1] : String());
         }

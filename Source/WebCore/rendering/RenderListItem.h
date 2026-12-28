@@ -23,55 +23,126 @@
 #pragma once
 
 #include "RenderBlockFlow.h"
-#include "RenderListMarker.h"
 
 namespace WebCore {
 
 class HTMLOListElement;
+class RenderListMarkerImage;
+
+enum class ListMarkerIncludeSuffix : bool { No, Yes };
+
+struct ListMarkerTextContent {
+    String textWithSuffix;
+    uint32_t textWithoutSuffixLength { 0 };
+    bool isEmpty() const
+    {
+        return textWithSuffix.isEmpty();
+    }
+
+    StringView textWithoutSuffix() const LIFETIME_BOUND
+    {
+        return StringView { textWithSuffix }.left(textWithoutSuffixLength);
+    }
+};
 
 class RenderListItem final : public RenderBlockFlow {
     WTF_MAKE_TZONE_ALLOCATED(RenderListItem);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(RenderListItem);
 public:
-    RenderListItem(Element&, Style::ComputedStyle&&);
+    RenderListItem(Element&, UniqueRef<Style::ComputedStyle>&&);
     virtual ~RenderListItem();
 
     int value() const;
     void updateValue();
+    void invalidateOutsideMarkerContainer();
+    void usedCounterDirectivesChanged();
 
-    WEBCORE_EXPORT String markerTextWithoutSuffix() const;
-    String NODELETE markerTextWithSuffix() const;
+    WEBCORE_EXPORT String markerText(ListMarkerIncludeSuffix = ListMarkerIncludeSuffix::Yes) const;
+    static String markerText(const RenderObject& marker, ListMarkerIncludeSuffix = ListMarkerIncludeSuffix::Yes);
 
-    void updateListMarkerNumbers();
+    Vector<CheckedRef<RenderListItem>> updateListMarkerNumbers();
 
     static void updateItemValuesForOrderedList(const HTMLOListElement&);
     static unsigned itemCountForOrderedList(const HTMLOListElement&);
     static int startForReversedOrderedList(const HTMLOListElement&);
 
-    Style::ComputedStyle computeMarkerStyle() const;
+    UniqueRef<Style::ComputedStyle> computeMarkerStyle() const;
 
-    RenderListMarker* markerRenderer() const { return m_marker.get(); }
-    void setMarkerRenderer(RenderListMarker& marker) { m_marker = marker; }
+    static RefPtr<Style::Image> outsideMarkerImage(const Style::ComputedStyle&);
+
+    RenderBoxModelObject* markerRenderer() const { return m_marker.get(); }
+    void setMarkerRenderer(RenderBoxModelObject& marker)
+    {
+        m_marker = marker;
+        m_outsideMarkerPosition = { };
+    }
+    NODELETE RenderBlockFlow* outsideMarker() const;
+    static RenderListItem* listItemForMarker(const RenderObject&);
+
+    // Fills in what the marker shows, in whichever shape it was built.
+    void updateMarkerContent();
+    // The image an image marker shows.
+    RenderListMarkerImage* markerImage() const;
 
     bool isInReversedOrderedList() const;
 
+    struct FirstFormattedLineCandidate {
+        CheckedPtr<RenderBlock> parent;
+        CheckedPtr<RenderBlock> fallbackParent;
+    };
+    static FirstFormattedLineCandidate firstFormattedLineRootFor(RenderBlock& blockContainer, const RenderBoxModelObject& marker);
+    static Vector<CheckedPtr<RenderListItem>> listItemsWithOutsideMarkerFor(const RenderBlockFlow& inlineRoot, const Vector<SingleThreadWeakPtr<RenderListItem>>&);
+
+    // Where the line our outside marker is aligned with put it.
+    struct OutsideMarkerPosition {
+        SingleThreadWeakPtr<RenderBlockFlow> firstFormattedLineRoot;
+        FloatPoint topLeft;
+        bool isLineStartConstrainedByFloat { false };
+    };
+    void setOutsideMarkerPosition(OutsideMarkerPosition&&);
+    const std::optional<OutsideMarkerPosition>& outsideMarkerPosition() const LIFETIME_BOUND { return m_outsideMarkerPosition; }
+    // The layout bounds of our outside marker on its line, computed when the marker is laid out.
+    std::pair<float, float> markerLayoutBounds() const { return m_markerLayoutBounds; }
+
 private:
     ASCIILiteral renderName() const final { return "RenderListItem"_s; }
-    
-    void paint(PaintInfo&, const LayoutPoint&) final;
 
-    void styleDidChange(Style::Difference, const Style::ComputedStyle* oldStyle) final;
+    bool hasLineIfEmpty() const final;
 
-    void computeIntrinsicLogicalWidthContributions() final;
+    void layoutBlock(RelayoutChildren, LayoutUnit pageLogicalHeight = 0_lu) final;
+    void layoutExcludedChildren(RelayoutChildren) final;
 
+    void placeOutsideMarker(RenderBlockFlow&);
+
+    void willBeDestroyed() final;
+    void imageChanged(const Style::Image&, const IntRect* = nullptr) override final;
+    void forEachStyleImage(NOESCAPE const ScopedLambda<void(Style::Image&)>&) final;
+
+    std::pair<LayoutUnit, LayoutUnit> computeIntrinsicLogicalWidths() const final;
+
+    void updateValueAndMarkerContent();
     void updateValueNow() const;
-    void usedCounterDirectivesChanged();
 
-    SingleThreadWeakPtr<RenderListMarker> m_marker;
+    SingleThreadWeakPtr<RenderBoxModelObject> m_marker;
+    std::optional<OutsideMarkerPosition> m_outsideMarkerPosition;
+    std::pair<float, float> m_markerLayoutBounds;
     mutable std::optional<int> m_value;
 };
 
-bool NODELETE isHTMLListElement(const Node&);
+NODELETE bool isHTMLListElement(const Node&);
+
+// The room an image marker keeps between itself and the content it labels.
+constexpr int listMarkerImagePadding = 7;
+ListMarkerTextContent listMarkerTextContent(const Style::ComputedStyle& markerStyle, RenderListItem&);
+NODELETE bool listMarkerUsesContentProperty(const Style::ComputedStyle& markerStyle, const RenderTreePageSettings&);
+bool listMarkerSynthesizesGlyph(const Style::ComputedStyle& markerStyle, const RenderTreePageSettings&);
+RefPtr<Style::Image> listMarkerImage(const Style::ComputedStyle& markerStyle);
+bool listMarkerIsDisclosure(const Style::ComputedStyle& markerStyle, Document&);
+bool listMarkerIsDisclosure(const RenderElement*);
+void setListMarkerInlineMargins(Style::ComputedStyle& markerStyle, WritingMode listItemWritingMode, LayoutUnit marginStart, LayoutUnit marginEnd);
+
+// How far an outside marker's start edge is from the start edge of the line it goes on, in its list item's inline direction. It is negative: the marker hangs off the start of the line.
+LayoutUnit outsideMarkerOffsetFromLineStart(const RenderBlockFlow&);
 
 inline int RenderListItem::value() const
 {

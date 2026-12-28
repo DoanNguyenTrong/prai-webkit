@@ -67,7 +67,7 @@ public:
         virtual void startDisplayDidRefreshCallbacks(WebCore::PlatformDisplayID) = 0;
         virtual void stopDisplayDidRefreshCallbacks(WebCore::PlatformDisplayID) = 0;
 
-        virtual void didEndSyntheticMomentumScrolling() = 0;
+        virtual void didEndSyntheticMomentumScrolling() { }
 
 #if ENABLE(MOMENTUM_EVENT_DISPATCHER_TEMPORARY_LOGGING)
         virtual void flushMomentumEventLoggingSoon() = 0;
@@ -91,7 +91,7 @@ public:
 
 private:
     void didStartMomentumPhase(WebCore::PageIdentifier, const WebWheelEvent&);
-    void didEndMomentumPhase();
+    void didEndMomentumPhase(WebWheelEvent::MomentumEndType);
 
     bool eventShouldStartSyntheticMomentumPhase(WebCore::PageIdentifier, const WebWheelEvent&) const;
 
@@ -104,9 +104,9 @@ private:
         WebCore::PlatformDisplayID displayID;
         WebCore::FramesPerSecond nominalFrameRate;
     };
-    std::optional<DisplayProperties> NODELETE displayProperties(WebCore::PageIdentifier) const;
+    NODELETE std::optional<DisplayProperties> displayProperties(WebCore::PageIdentifier) const;
 
-    void dispatchSyntheticMomentumEvent(WebWheelEvent::Phase, WebCore::FloatSize delta);
+    void dispatchSyntheticMomentumEvent(WebWheelEvent::Phase, WebCore::FloatSize delta, WebWheelEvent::MomentumEndType = WebWheelEvent::MomentumEndType::Unknown);
 
     void buildOffsetTableWithInitialDelta(WebCore::FloatSize);
     void equalizeTailGaps();
@@ -153,7 +153,7 @@ private:
     HistoricalDeltas m_deltaHistoryY;
 
     Markable<MonotonicTime> m_lastScrollTimestamp;
-    std::optional<WebWheelEvent> m_lastIncomingEvent;
+    RefPtr<const WebWheelEvent> m_lastIncomingEvent;
     WebCore::RectEdges<WebCore::RubberBandingBehavior> m_lastRubberBandableEdges;
     bool m_isInOverriddenPlatformMomentumGesture { false };
 
@@ -164,7 +164,7 @@ private:
 
         Markable<WebCore::PageIdentifier> pageIdentifier;
         std::optional<ScrollingAccelerationCurve> accelerationCurve;
-        std::optional<WebWheelEvent> initiatingEvent;
+        RefPtr<const WebWheelEvent> initiatingEvent;
 
         WebCore::FloatSize currentOffset;
         MonotonicTime startTime;

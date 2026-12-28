@@ -2,7 +2,6 @@ API/JSCallbackObjectFunctions.h
 API/JSTypedArray.cpp
 API/JSValue.mm
 API/JSWrapperMap.mm
-API/tests/testapi.cpp
 builtins/BuiltinNames.cpp
 bytecode/AccessCase.cpp
 bytecode/AdaptiveInferredPropertyValueWatchpointBase.cpp
@@ -21,7 +20,7 @@ bytecode/Repatch.cpp
 bytecode/SetPrivateBrandStatus.cpp
 bytecode/Watchpoint.cpp
 bytecompiler/BytecodeGenerator.cpp
-bytecompiler/BytecodeGeneratorBaseInlines.h
+bytecompiler/BytecodeGeneratorInlines.h
 bytecompiler/NodesCodegen.cpp
 bytecompiler/StaticPropertyAnalyzer.h
 debugger/Debugger.cpp
@@ -35,7 +34,6 @@ dfg/DFGDesiredIdentifiers.cpp
 dfg/DFGDesiredWatchpoints.cpp
 dfg/DFGFixupPhase.cpp
 dfg/DFGGraph.cpp
-dfg/DFGLazyJSValue.cpp
 dfg/DFGOSREntry.cpp
 dfg/DFGOSRExit.cpp
 dfg/DFGOSRExitCompilerCommon.cpp
@@ -58,6 +56,7 @@ ftl/FTLPatchpointExceptionHandle.cpp
 heap/ConservativeRoots.cpp
 heap/JITStubRoutineSet.cpp
 inspector/AsyncStackTrace.cpp
+inspector/JSJavaScriptCallFrame.cpp
 inspector/ScriptCallStackFactory.cpp
 inspector/agents/InspectorDebuggerAgent.cpp
 inspector/agents/InspectorScriptProfilerAgent.cpp
@@ -66,13 +65,11 @@ interpreter/Interpreter.cpp
 interpreter/StackVisitor.cpp
 jit/JITOperations.cpp
 jit/JITWorklist.cpp
-jsc.cpp
 llint/LLIntEntrypoint.cpp
 parser/Lexer.h
 parser/Parser.cpp
 parser/Parser.h
-parser/SourceProviderCacheItem.h
-parser/SourceTaintedOrigin.cpp
+parser/SourceTaintedness.cpp
 profiler/ProfilerDatabase.cpp
 runtime/CachedTypes.cpp
 runtime/FileBasedFuzzerAgent.cpp
@@ -82,21 +79,17 @@ runtime/InferredValue.h
 runtime/JSArrayBufferView.cpp
 runtime/JSCJSValue.cpp
 runtime/JSGlobalObject.cpp
+runtime/JSONObject.cpp
 runtime/JSObject.cpp
 runtime/JSString.cpp
-runtime/JSSymbolTableObject.h
 runtime/KeyAtomStringCacheInlines.h
-runtime/LiteralParser.cpp
 runtime/Lookup.h
 runtime/ProgramExecutable.cpp
 runtime/ProxyObject.cpp
 runtime/SamplingProfiler.cpp
-runtime/ScopedArguments.h
 runtime/StringPrototype.cpp
 runtime/Structure.cpp
 runtime/StructureInlines.h
-runtime/SymbolTable.h
-runtime/SymbolTableInlines.h
 runtime/TypeSet.cpp
 runtime/VMTraps.cpp
 runtime/WaiterListManager.h
@@ -111,6 +104,7 @@ wasm/WasmIPIntGenerator.cpp
 wasm/WasmIPIntPlan.cpp
 wasm/WasmIPIntSlowPaths.cpp
 wasm/WasmIRGeneratorHelpers.h
+wasm/WasmInliningDecision.cpp
 wasm/WasmModule.cpp
 wasm/WasmOMGIRGenerator.cpp
 wasm/WasmOMGPlan.cpp
@@ -125,4 +119,5 @@ wasm/js/JSWebAssemblyHelpers.h
 wasm/js/JSWebAssemblyInstance.cpp
 wasm/js/WasmToJS.cpp
 wasm/js/WebAssemblyFunction.cpp
+wasm/js/WebAssemblyGCStructure.cpp
 wasm/js/WebAssemblyModuleRecord.cpp

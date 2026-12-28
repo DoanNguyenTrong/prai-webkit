@@ -35,6 +35,7 @@
 #include "CoordinatedTileBuffer.h"
 #include "FilterOperations.h"
 #include "FontCache.h"
+#include "GeometryUtilities.h"
 #include "PlatformDisplay.h"
 #include "Region.h"
 #include "SkiaBackingStore.h"
@@ -46,6 +47,7 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/core/SkFont.h>
 #include <skia/core/SkPathBuilder.h>
 #include <skia/core/SkRRect.h>
+#include <skia/core/SkRegion.h>
 #include <skia/effects/SkImageFilters.h>
 #include <skia/gpu/ganesh/GrBackendSurface.h>
 #include <skia/gpu/ganesh/SkImageGanesh.h>
@@ -97,6 +99,7 @@ void SkiaCompositingLayer::setSize(const FloatSize& size)
 
     m_rect.setSize(size);
     damageWholeLayer();
+    m_clipGeometryChanged = true;
 }
 
 void SkiaCompositingLayer::setOpacity(float opacity)
@@ -163,7 +166,7 @@ void SkiaCompositingLayer::setUseBackingStore(bool useBackingStore, CoordinatedA
 
 void SkiaCompositingLayer::updateBackingStore(CoordinatedBackingStoreProxy::Update&& update, float scale)
 {
-    if (m_maskImage && !update.isEmpty())
+    if (m_maskImage)
         m_maskImage = nullptr;
 
     ASSERT(m_backingStore);
@@ -177,8 +180,24 @@ bool SkiaCompositingLayer::hasPendingBackingStoreTileUpdates() const
 
 void SkiaCompositingLayer::processPendingTileUpdates()
 {
-    if (m_backingStore)
-        m_backingStore->processPendingTileUpdates();
+    if (!m_backingStore)
+        return;
+
+    if (damagePropagationEnabled() && !m_layerDamage && !m_rect.isEmpty())
+        m_layerDamage.emplace(m_rect.size(), Damage::Mode::Rectangles, Damage::MaxRectanglesForHighResolution);
+
+    m_backingStore->processPendingTileUpdates(SkiaBackingStore::ProcessHiddenTiles::No, m_layerDamage);
+}
+
+bool SkiaCompositingLayer::processPendingTileUpdatesIncludingPreRendered(const Function<bool()>& shouldStopProcessingTiles)
+{
+    if (!m_backingStore)
+        return false;
+
+    if (damagePropagationEnabled() && !m_layerDamage && !m_rect.isEmpty())
+        m_layerDamage.emplace(m_rect.size(), Damage::Mode::Rectangles, Damage::MaxRectanglesForHighResolution);
+
+    return m_backingStore->processPendingTileUpdates(SkiaBackingStore::ProcessHiddenTiles::Yes, m_layerDamage, shouldStopProcessingTiles);
 }
 
 void SkiaCompositingLayer::setImageBackingStore(CoordinatedImageBackingStore* imageBackingStore)
@@ -186,22 +205,22 @@ void SkiaCompositingLayer::setImageBackingStore(CoordinatedImageBackingStore* im
     m_imageBackingStore = imageBackingStore;
 }
 
-void SkiaCompositingLayer::setContentsBuffer(std::unique_ptr<CoordinatedPlatformLayerBuffer>&& contentsBuffer)
+void SkiaCompositingLayer::setContentsBuffer(RefPtr<CoordinatedPlatformLayerBuffer>&& contentsBuffer)
 {
     m_contentsBuffer = WTF::move(contentsBuffer);
 }
 
-std::unique_ptr<CoordinatedPlatformLayerBuffer> SkiaCompositingLayer::takeContentsBuffer()
+RefPtr<CoordinatedPlatformLayerBuffer> SkiaCompositingLayer::takeContentsBuffer()
 {
     return WTF::move(m_contentsBuffer);
 }
 
-void SkiaCompositingLayer::setContentsSolidColor(const Color& color)
+void SkiaCompositingLayer::setContentsSolidColor(Color&& color)
 {
     if (m_contentsSolidColor == color)
         return;
 
-    m_contentsSolidColor = color;
+    m_contentsSolidColor = WTF::move(color);
     damageWholeLayer();
 }
 
@@ -229,7 +248,7 @@ void SkiaCompositingLayer::setReplica(RefPtr<SkiaCompositingLayer>&& replica)
     groupPropertyChanged();
 }
 
-void SkiaCompositingLayer::setFilters(const FilterOperations& filterOperations)
+void SkiaCompositingLayer::setFilters(FilterOperations&& filterOperations)
 {
     if (filterOperations.isEmpty()) {
         if (!m_filter)
@@ -241,9 +260,10 @@ void SkiaCompositingLayer::setFilters(const FilterOperations& filterOperations)
     groupPropertyChanged();
 }
 
-void SkiaCompositingLayer::setBackdropFilters(const FilterOperations& filterOperations)
+void SkiaCompositingLayer::setBackdropFilters(FilterOperations&& filterOperations)
 {
     m_backdrop.filter = SkiaCompositingLayerFilters::create(filterOperations, SkTileMode::kClamp);
+    m_backdrop.filterOperations = WTF::move(filterOperations);
 }
 
 void SkiaCompositingLayer::setBackdropFiltersRect(const FloatRoundedRect& clipRect)
@@ -292,7 +312,6 @@ Ref<SkiaCompositingLayer> SkiaCompositingLayer::backdropRoot()
     return *this;
 }
 
-#if ENABLE(DAMAGE_TRACKING)
 void SkiaCompositingLayer::addDamage(Damage&& damage)
 {
     // The damage is added not to override the damage that could be inferred from other set* operations.
@@ -302,7 +321,26 @@ void SkiaCompositingLayer::addDamage(Damage&& damage)
         m_layerDamage = WTF::move(damage);
 }
 
-void SkiaCompositingLayer::LayerRectTracker::recordVisit(uint64_t id, const FloatRect& rectInFrame)
+void SkiaCompositingLayer::addContentsDamage(const IntRect& rect, const IntSize& bufferSize)
+{
+    if (!damagePropagationEnabled() || m_rect.isEmpty() || rect.isEmpty())
+        return;
+
+    // When the buffer is scaled, bilinear filtering lets a changed texel affect the pixels up to one texel away therefore damage one more texel around the rect.
+    IntRect bufferRect { { }, bufferSize };
+    auto rectInBuffer = rect;
+    rectInBuffer.inflate(1);
+    rectInBuffer.intersect(bufferRect);
+    if (rectInBuffer.isEmpty())
+        return;
+    auto rectInLayer = mapRect(rectInBuffer, bufferRect, m_contentsRect);
+
+    if (!m_layerDamage)
+        m_layerDamage.emplace(m_rect.size(), Damage::Mode::Rectangles, Damage::MaxRectanglesForHighResolution);
+    m_layerDamage->add(rectInLayer);
+}
+
+void SkiaCompositingLayer::LayerRectTracker::recordVisit(uint64_t id, const FloatRect& rectInFrame, Coverage coverage, FullyDamaged fullyDamaged)
 {
     auto& entry = m_entries.add(id, Entry { }).iterator->value;
 
@@ -311,8 +349,14 @@ void SkiaCompositingLayer::LayerRectTracker::recordVisit(uint64_t id, const Floa
     if (!wasVisitedThisFrame(entry)) {
         entry.lastVisitedFrameID = m_currentFrameID;
         entry.currentRect = rectInFrame;
-    } else
+        entry.currentRectCoverage = coverage;
+        entry.currentRectFullyDamaged = fullyDamaged;
+    } else {
         entry.currentRect.unite(rectInFrame);
+        entry.currentRectCoverage = Coverage::Bounds;
+        if (fullyDamaged == FullyDamaged::Yes)
+            entry.currentRectFullyDamaged = FullyDamaged::Yes;
+    }
 }
 
 void SkiaCompositingLayer::LayerRectTracker::damageStaleLayerRectsAndAdvanceEntries(Damage& frameDamage)
@@ -328,17 +372,24 @@ void SkiaCompositingLayer::LayerRectTracker::damageStaleLayerRectsAndAdvanceEntr
             return true;
         }
 
-        // The layer moved, so repaint both where it was and where it now is.
         if (entry.previousRect != entry.currentRect) {
-            frameDamage.add(std::exchange(entry.previousRect, entry.currentRect));
-            frameDamage.add(entry.currentRect);
+            // With exact rects, only the difference changed: changes to the layer itself are in its own
+            // damage. A clip sliding over static content only repaints the strips it uncovered or covered.
+            if (entry.previousRectCoverage == Coverage::Exact && entry.currentRectCoverage == Coverage::Exact && entry.currentRectFullyDamaged == FullyDamaged::No)
+                frameDamage.addChangedArea(entry.previousRect, entry.currentRect);
+            else {
+                frameDamage.add(entry.previousRect);
+                frameDamage.add(entry.currentRect);
+            }
         }
+        entry.previousRect = entry.currentRect;
+        entry.previousRectCoverage = entry.currentRectCoverage;
 
         return false;
     });
 }
 
-void SkiaCompositingLayer::trackLayerRect(PaintContext& context, const FloatRect& layerRectInFrame)
+void SkiaCompositingLayer::trackLayerRect(PaintContext& context, const FloatRect& layerRectInFrame, LayerRectTracker::Coverage coverage, LayerRectTracker::FullyDamaged fullyDamaged)
 {
     auto& layerRectTracker = context.collectState->layerRectTracker;
 
@@ -346,7 +397,7 @@ void SkiaCompositingLayer::trackLayerRect(PaintContext& context, const FloatRect
     if (!m_layerRectID)
         m_layerRectID = layerRectTracker.generateLayerRectID();
 
-    layerRectTracker.recordVisit(m_layerRectID, layerRectInFrame);
+    layerRectTracker.recordVisit(m_layerRectID, layerRectInFrame, coverage, fullyDamaged);
 }
 
 void SkiaCompositingLayer::resolveBackdropDamage(const Vector<FloatRect>& backdropRectsInFrame, Damage& frameDamage)
@@ -370,7 +421,6 @@ void SkiaCompositingLayer::resolveBackdropDamage(const Vector<FloatRect>& backdr
             frameDamage.add(backdropRect);
     }
 }
-#endif
 
 void SkiaCompositingLayer::setDebugIndicators(Color&& debugBorderColor, std::optional<float> debugBorderWidth, std::optional<unsigned> repaintCount)
 {
@@ -423,6 +473,12 @@ const std::optional<SkiaCompositingLayer::Filter> SkiaCompositingLayer::filter()
     return m_animationsState->filter ? m_animationsState->filter : m_filter;
 }
 
+bool SkiaCompositingLayer::hasFilter() const
+{
+    auto filter = this->filter();
+    return filter && filter->filter;
+}
+
 std::optional<SkiaCompositingLayer::AnimationsState> SkiaCompositingLayer::syncAnimations(MonotonicTime time)
 {
     auto damageIfOpacityChanged = [&](const AnimationsState* newState) {
@@ -457,23 +513,23 @@ std::optional<SkiaCompositingLayer::AnimationsState> SkiaCompositingLayer::syncA
         return std::nullopt;
     }
 
-    TextureMapperAnimation::ApplicationResult applicationResults;
-    m_animations.apply(applicationResults, time);
+    AcceleratedAnimation::ApplyResult applyResult;
+    m_animations.apply(applyResult, time);
 
     AnimationsState state;
-    state.transform = applicationResults.transform;
+    state.transform = applyResult.transform;
     if (state.transform) {
         // Calculate localTransform 50ms in the future.
-        TextureMapperAnimation::ApplicationResult futureResults;
-        m_animations.apply(futureResults, time + 50_ms, TextureMapperAnimation::KeepInternalState::Yes);
-        state.futureTransform = futureResults.transform;
+        AcceleratedAnimation::ApplyResult futureApplyResult;
+        m_animations.apply(futureApplyResult, time + 50_ms);
+        state.futureTransform = futureApplyResult.transform;
     }
-    state.opacity = applicationResults.opacity;
-    if (applicationResults.filters) {
-        state.filter = { SkiaCompositingLayerFilters::create(*applicationResults.filters), applicationResults.filters->outsets() };
-        state.filterOperations = applicationResults.filters;
+    state.opacity = applyResult.opacity;
+    if (applyResult.filters) {
+        state.filter = { SkiaCompositingLayerFilters::create(*applyResult.filters), applyResult.filters->outsets() };
+        state.filterOperations = applyResult.filters;
     }
-    state.isRunning = applicationResults.hasRunningAnimations;
+    state.isRunning = applyResult.hasRunningAnimations;
 
     damageIfOpacityChanged(&state);
     damageIfFilterChanged(&state);
@@ -489,10 +545,6 @@ bool SkiaCompositingLayer::computeTransformsAndAnimations(const TransformationMa
     TransformationMatrix futureCombinedForChildren;
 
     if (!m_rect.isEmpty() || !m_masksToBounds) {
-#if ENABLE(DAMAGE_TRACKING)
-        TransformationMatrix previousTransform = m_transforms.combined;
-#endif
-
         FloatPoint origin(m_anchorPoint.x(), m_anchorPoint.y());
         origin.scale(m_rect.size().width(), m_rect.size().height());
         m_transforms.combined = parentTransform;
@@ -527,10 +579,15 @@ bool SkiaCompositingLayer::computeTransformsAndAnimations(const TransformationMa
         futureCombinedForChildren.multiply(m_childrenTransform);
         futureCombinedForChildren.translate3d(-origin.x(), -origin.y(), -m_anchorPoint.z());
 
-#if ENABLE(DAMAGE_TRACKING)
-        if (previousTransform != m_transforms.combined)
+        // A new layer has no previous area, so the layer rect tracker damages it already. A move is
+        // recorded even if the layer paints nothing itself, since it can still clip its descendants.
+        if (!m_transformAtLastDamage)
+            m_transformAtLastDamage = m_transforms.combined;
+        else if (combinedTransformMovedOnScreen()) {
+            m_movedOnScreen = true;
             damageWholeLayer();
-#endif
+            m_transformAtLastDamage = m_transforms.combined;
+        }
 
         m_visible = m_backfaceVisibility || !m_transforms.combined.isBackFaceVisible();
 
@@ -564,13 +621,12 @@ bool SkiaCompositingLayer::paint(SkCanvas& canvas, std::optional<Damage>& frameD
     // Both walks below assume the animations have been applied and the transforms computed.
     bool hasRunningAnimations = computeTransformsAndAnimations({ }, { }, MonotonicTime::now());
 
-#if ENABLE(DAMAGE_TRACKING)
     // Collect the damage in a walk of its own first, so it is complete before the walk that draws. Each
     // layer's damage stays until recursiveCleanUpAfterPaint() clears it at the end of the frame.
     if (frameDamage) {
         // Only the layer paint() is called on needs the table, so only the root ever allocates one.
         if (!m_layerRectTracker)
-            m_layerRectTracker = makeUnique<LayerRectTracker>();
+            lazyInitialize(m_layerRectTracker, makeUnique<LayerRectTracker>());
         m_layerRectTracker->advanceToNextFrame();
 
         PaintContext collectContext;
@@ -586,14 +642,10 @@ bool SkiaCompositingLayer::paint(SkCanvas& canvas, std::optional<Damage>& frameD
         m_layerRectTracker->damageStaleLayerRectsAndAdvanceEntries(*frameDamage);
         resolveBackdropDamage(collectContext.collectState->backdropRectsInFrame, *frameDamage);
     }
-#else
-    UNUSED_PARAM(frameDamage);
-#endif
 
     // The region this target must redraw is the damage still on its record from before combined with
     // this frame's. No prior damage means the target cannot be trusted, so repaint the whole of it.
     std::optional<SkiaDamageRegion> damageRegion;
-#if ENABLE(DAMAGE_TRACKING)
     if (priorTargetDamage) {
         // The damage is in device space, so the surface size the region is tested against must be too.
         // m_rect is in layer coordinates, which the root transform scales to the device by the device
@@ -607,9 +659,6 @@ bool SkiaCompositingLayer::paint(SkCanvas& canvas, std::optional<Damage>& frameD
         } else
             damageRegion = SkiaDamageRegion::create(*priorTargetDamage, surfaceSize);
     }
-#else
-    UNUSED_PARAM(priorTargetDamage);
-#endif
 
     // An empty region means the target already holds the frame, so draw nothing and skip the clear.
     const bool skipDraw = damageRegion && damageRegion->isEmpty();
@@ -657,15 +706,34 @@ void SkiaCompositingLayer::clipRect(SkCanvas& canvas, const FloatRoundedRect& re
         canvas.clipPath(SkPath::Rect(SkRect(rect.rect())).makeTransform(matrix));
 }
 
+// Clip to the rect rounded to device pixels, so that what is drawn under
+// the clip is what is damaged. Ganesh can draw up to fractional edges,
+// which leaves a pixel on an edge to the GPU.
+SkiaCompositingLayer::ClipAlignment SkiaCompositingLayer::clipRectToDevicePixels(SkCanvas& canvas, const FloatRoundedRect& rect, const TransformationMatrix& transform)
+{
+    if (rect.hasNonZeroRadii()) {
+        clipRect(canvas, rect, transform);
+        return ClipAlignment::NotPixelAligned;
+    }
+
+    auto matrix = SkM44(transform).asM33();
+    const auto localToDevice = canvas.getLocalToDeviceAs3x3();
+    if (!matrix.rectStaysRect() || !localToDevice.rectStaysRect()) {
+        clipRect(canvas, rect, transform);
+        return ClipAlignment::NotPixelAligned;
+    }
+
+    canvas.clipRegion(SkRegion(localToDevice.mapRect(matrix.mapRect(SkRect(rect.rect()))).round()));
+    return ClipAlignment::PixelAligned;
+}
+
 void SkiaCompositingLayer::paintSelf(SkCanvas& canvas, PaintContext& context)
 {
-#if ENABLE(DAMAGE_TRACKING)
     // Collected before the content check, because a backdrop filter paints without content of its own.
     if (!context.shouldDraw()) {
         collectFrameDamage(canvas, context);
         return;
     }
-#endif
 
     if (!hasVisiblePaintableContent())
         return;
@@ -685,7 +753,7 @@ TransformationMatrix SkiaCompositingLayer::combinedTransform(const PaintContext&
     return transform;
 }
 
-static std::optional<SkMatrix> rotateContentsIfNeeded(OptionSet<TextureMapperFlags> flags, const FloatRect& contentsRect)
+static std::optional<SkMatrix> rotateContentsIfNeeded(CoordinatedPlatformLayerBuffer::Rotation rotation, const FloatRect& contentsRect)
 {
     auto rotate = [](float degrees, float x, float y) {
         auto matrix = SkMatrix::Translate(x, y);
@@ -693,15 +761,16 @@ static std::optional<SkMatrix> rotateContentsIfNeeded(OptionSet<TextureMapperFla
         return matrix;
     };
 
-    if (flags.contains(TextureMapperFlags::ShouldRotateTexture90))
+    switch (rotation) {
+    case CoordinatedPlatformLayerBuffer::Rotation::None:
+        return std::nullopt;
+    case CoordinatedPlatformLayerBuffer::Rotation::Right:
         return rotate(90, contentsRect.maxX(), contentsRect.y());
-
-    if (flags.contains(TextureMapperFlags::ShouldRotateTexture180))
+    case CoordinatedPlatformLayerBuffer::Rotation::UpsideDown:
         return rotate(180, contentsRect.maxX(), contentsRect.maxY());
-
-    if (flags.contains(TextureMapperFlags::ShouldRotateTexture270))
+    case CoordinatedPlatformLayerBuffer::Rotation::Left:
         return rotate(270, contentsRect.x(), contentsRect.maxY());
-
+    }
     return std::nullopt;
 }
 
@@ -727,11 +796,11 @@ void SkiaCompositingLayer::paintContents(SkCanvas& canvas, PaintContext& context
             return true;
 
         if (m_contentsBuffer)
-            return m_contentsBuffer->flags().contains(TextureMapperFlags::ShouldBlend);
+            return !m_contentsBuffer->isOpaque();
 
         if (m_imageBackingStore) {
             if (const auto* buffer = m_imageBackingStore->buffer())
-                return buffer->flags().contains(TextureMapperFlags::ShouldBlend);
+                return !buffer->isOpaque();
         }
 
         return true;
@@ -765,8 +834,28 @@ void SkiaCompositingLayer::paintContents(SkCanvas& canvas, PaintContext& context
         return paint;
     };
 
-    if (m_backingStore)
+    if (m_backingStore) {
+        if (m_backgroundColor.isValid() && m_backgroundColor.isVisible()) {
+            auto uncoveredArea = m_backingStore->uncoveredArea(canvas, SkM44(transform).asM33());
+            if (!uncoveredArea.isEmpty()) {
+                ScopedFlush autoFlush(canvas, context.imageSetBatch, ScopedFlush::Mode::FlushBefore);
+                canvas.concat(transform);
+                canvas.scale(1 / m_backingStore->scale(), 1 / m_backingStore->scale());
+                SkPaint paint = setupPaint();
+                paint.setColor(SkColor(m_backgroundColor.colorWithAlphaMultipliedBy(context.opacity)));
+                for (SkRegion::Iterator it(uncoveredArea); !it.done(); it.next())
+                    drawRectRestricted(canvas, context.damageRegionOrNull(), SkRect::Make(it.rect()), paint);
+            }
+        }
+
         context.imageSetBatch.addImageSet(canvas, *m_backingStore, transform, context.opacity, enableAntialias, context.damageRegionOrNull(), setupPaint());
+    } else if (m_backgroundColor.isValid() && m_backgroundColor.isVisible()) {
+        ScopedFlush autoFlush(canvas, context.imageSetBatch, ScopedFlush::Mode::FlushBefore);
+        canvas.concat(transform);
+        SkPaint paint = setupPaint();
+        paint.setColor(SkColor(m_backgroundColor.colorWithAlphaMultipliedBy(context.opacity)));
+        drawRectRestricted(canvas, context.damageRegionOrNull(), SkRect(m_rect), paint);
+    }
 
     if (m_contentsSolidColor.isValid() && m_contentsSolidColor.isVisible()) {
         ScopedFlush autoFlush(canvas, context.imageSetBatch, ScopedFlush::Mode::FlushBefore);
@@ -776,6 +865,9 @@ void SkiaCompositingLayer::paintContents(SkCanvas& canvas, PaintContext& context
         drawRectRestricted(canvas, context.damageRegionOrNull(), SkRect(m_contentsRect), paint);
     } else if (m_contentsBuffer || m_imageBackingStore) {
         bool shouldPaintNow = [&] {
+            if (m_contentsClipPath)
+                return true;
+
             if (m_contentsClippingRect.hasNonZeroRadii())
                 return true;
 
@@ -798,7 +890,9 @@ void SkiaCompositingLayer::paintContents(SkCanvas& canvas, PaintContext& context
         if (shouldPaintNow) {
             canvas.concat(transform);
 
-            if (m_contentsClippingRect.hasNonZeroRadii() || !m_contentsClippingRect.rect().contains(m_contentsRect))
+            if (m_contentsClipPath)
+                canvas.clipPath(*m_contentsClipPath, true);
+            else if (m_contentsClippingRect.hasNonZeroRadii() || !m_contentsClippingRect.rect().contains(m_contentsRect))
                 clipRect(canvas, m_contentsClippingRect);
         }
 
@@ -820,11 +914,11 @@ void SkiaCompositingLayer::paintContents(SkCanvas& canvas, PaintContext& context
 #endif // ENABLE(VIDEO)
                 image = m_contentsBuffer->skiaImage();
 
-            auto flags = m_contentsBuffer->flags();
-            rotationMatrix = rotateContentsIfNeeded(flags, m_contentsRect);
+            auto rotation = m_contentsBuffer->rotation();
+            rotationMatrix = rotateContentsIfNeeded(rotation, m_contentsRect);
             if (rotationMatrix) {
                 imageRect.setLocation({ });
-                if (flags.containsAny({ TextureMapperFlags::ShouldRotateTexture90, TextureMapperFlags::ShouldRotateTexture270 }))
+                if (rotation == CoordinatedPlatformLayerBuffer::Rotation::Right || rotation == CoordinatedPlatformLayerBuffer::Rotation::Left)
                     imageRect.setSize(m_contentsRect.size().transposedSize());
             }
         } else if (auto* buffer = m_imageBackingStore->buffer()) {
@@ -872,7 +966,6 @@ void SkiaCompositingLayer::paintContents(SkCanvas& canvas, PaintContext& context
     }
 }
 
-#if ENABLE(DAMAGE_TRACKING)
 void SkiaCompositingLayer::collectFrameDamage(SkCanvas& canvas, PaintContext& context)
 {
     if (!damagePropagationEnabled() || !contributesToFrame())
@@ -882,7 +975,10 @@ void SkiaCompositingLayer::collectFrameDamage(SkCanvas& canvas, PaintContext& co
     const IntRect clipBounds = canvas.getDeviceClipBounds();
     auto layerRectInFrame = FloatRect(projectedBoundingBox(transform, paintedLayerRect(), clipBounds));
 
-    trackLayerRect(context, layerRectInFrame);
+    // The bounding box is exact when both the layer and its clip are plain rectangles on screen.
+    const auto coverage = canvas.isClipRect() && SkM44(transform).asM33().rectStaysRect() ? LayerRectTracker::Coverage::Exact : LayerRectTracker::Coverage::Bounds;
+    const auto fullyDamaged = m_layerDamage && m_layerDamage->mode() == Damage::Mode::Full ? LayerRectTracker::FullyDamaged::Yes : LayerRectTracker::FullyDamaged::No;
+    trackLayerRect(context, layerRectInFrame, coverage, fullyDamaged);
 
     if (!m_layerDamage)
         return;
@@ -896,6 +992,48 @@ void SkiaCompositingLayer::collectFrameDamage(SkCanvas& canvas, PaintContext& co
 
     for (const auto& rect : *m_layerDamage)
         context.collectState->frameDamage.add(projectedBoundingBox(transform, FloatRect(rect), clipBounds));
+}
+
+// The layers under a clip only damage what changes in their bounding boxes, and a clip can change pixels
+// inside those without changing them: when it is not a rect aligned to device pixels, like a rounded or a
+// rotated one, and moves, or when its shape changes. Then damage what it covered before and covers now.
+void SkiaCompositingLayer::collectDescendantClipDamage(const SkCanvas& canvas, PaintContext& context, std::optional<ClipAlignment> clipAlignment)
+{
+    std::optional<IntRect> clipRectInFrame;
+    if (clipAlignment)
+        clipRectInFrame = canvas.getDeviceClipBounds();
+
+    const bool movedUnalignedClip = m_movedOnScreen && clipAlignment == ClipAlignment::NotPixelAligned;
+    if (m_clipGeometryChanged || movedUnalignedClip) {
+        if (m_descendantClipRectInFrame)
+            context.collectState->frameDamage.add(*m_descendantClipRectInFrame);
+        if (clipRectInFrame)
+            context.collectState->frameDamage.add(*clipRectInFrame);
+    }
+    m_descendantClipRectInFrame = clipRectInFrame;
+}
+
+bool SkiaCompositingLayer::combinedTransformMovedOnScreen() const
+{
+    ASSERT(m_transformAtLastDamage);
+    const auto& reference = *m_transformAtLastDamage;
+    if (reference == m_transforms.combined)
+        return false;
+    if (!reference.isAffine() || !m_transforms.combined.isAffine())
+        return true;
+
+    // Moved if any corner shifts by more than 1e-3 device pixels, as GrClip::kBoundsTolerance in Skia.
+    static constexpr double maximumIgnoredShift = 1e-3;
+    const auto rect = paintedLayerRect();
+    for (const auto& corner : { rect.minXMinYCorner(), rect.maxXMinYCorner(), rect.minXMaxYCorner(), rect.maxXMaxYCorner() }) {
+        // In double, since float precision is coarser than the tolerance far from the origin.
+        double beforeX, beforeY, afterX, afterY;
+        reference.map(corner.x(), corner.y(), beforeX, beforeY);
+        m_transforms.combined.map(corner.x(), corner.y(), afterX, afterY);
+        if (std::abs(beforeX - afterX) > maximumIgnoredShift || std::abs(beforeY - afterY) > maximumIgnoredShift)
+            return true;
+    }
+    return false;
 }
 
 void SkiaCompositingLayer::collectBackdropDamage(SkCanvas& canvas, PaintContext& context)
@@ -965,8 +1103,6 @@ void SkiaCompositingLayer::collectGroupDamage(SkCanvas& canvas, PaintContext& co
     addGroupDamage(canvas, context, computeConsolidatedOverlapRegionRects(canvas, context, ComputeOverlapRegionMode::Union));
 }
 
-#endif
-
 void SkiaCompositingLayer::paintDebugBorder(SkCanvas& canvas, PaintContext& context)
 {
     ASSERT(m_debugBorder);
@@ -1015,7 +1151,7 @@ void SkiaCompositingLayer::paintRepaintCounter(SkCanvas& canvas, PaintContext& c
 
     if (m_repaintCountOverlay.count != m_repaintCount) {
         m_repaintCountOverlay.count = m_repaintCount;
-        m_repaintCountOverlay.string = String::number(*m_repaintCount).ascii();
+        m_repaintCountOverlay.string = makeASCIICString(String::number(*m_repaintCount));
         SkRect textBounds;
         font.measureText(m_repaintCountOverlay.string.data(), m_repaintCountOverlay.string.length(), SkTextEncoding::kUTF8, &textBounds);
         m_repaintCountOverlay.backgroundWidth = textBounds.width() + padding * 2;
@@ -1094,7 +1230,7 @@ void SkiaCompositingLayer::paintSelfAndChildren(SkCanvas& canvas, PaintContext& 
         return matrix.mapRect(SkRect(rect.rect())).contains(childMatrix.mapRect(SkRect(childBounds)));
     };
 
-    const bool contentsRectClipsDescendants = !m_preserves3D && m_contentsRectClipsDescendants && (m_contentsClippingRect.hasNonZeroRadii() || !m_contentsClippingRect.rect().contains(m_contentsRect));
+    const bool contentsRectClipsDescendants = !m_preserves3D && m_contentsRectClipsDescendants && (m_contentsClipPath || m_contentsClippingRect.hasNonZeroRadii() || !m_contentsClippingRect.rect().contains(m_contentsRect));
     const bool masksToBounds = !m_preserves3D && m_masksToBounds;
     TransformationMatrix clipTransform;
     FloatRoundedRect clippingRect;
@@ -1109,9 +1245,18 @@ void SkiaCompositingLayer::paintSelfAndChildren(SkCanvas& canvas, PaintContext& 
             clippingRect = rect;
     }
 
-    ScopedFlush autoFlush(canvas, context.imageSetBatch, clippingRect.isEmpty() ? ScopedFlush::Mode::DoNothing : ScopedFlush::Mode::FlushBeforeAndAfter);
-    if (!clippingRect.isEmpty())
-        clipRect(canvas, clippingRect, clipTransform);
+    const bool clipsDescendantsToPath = contentsRectClipsDescendants && m_contentsClipPath;
+
+    ScopedFlush autoFlush(canvas, context.imageSetBatch, (clippingRect.isEmpty() && !clipsDescendantsToPath) ? ScopedFlush::Mode::DoNothing : ScopedFlush::Mode::FlushBeforeAndAfter);
+    std::optional<ClipAlignment> clipAlignment;
+    if (clipsDescendantsToPath) {
+        canvas.clipPath(m_contentsClipPath->makeTransform(SkM44(clipTransform).asM33()), true);
+        clipAlignment = ClipAlignment::NotPixelAligned;
+    } else if (!clippingRect.isEmpty())
+        clipAlignment = clipRectToDevicePixels(canvas, clippingRect, clipTransform);
+
+    if (context.collectState && damagePropagationEnabled())
+        collectDescendantClipDamage(canvas, context, clipAlignment);
 
     for (auto& child : m_children)
         child->recursivePaint(canvas, context);
@@ -1178,7 +1323,7 @@ sk_sp<SkImage> SkiaCompositingLayer::maskImage()
     return m_maskImage;
 }
 
-void SkiaCompositingLayer::paintWithIntermediateSurface(SkCanvas& canvas, PaintContext& context, const IntRect& contentsRect, SkPaint* paint, PaintFunction&& paintFunction)
+void SkiaCompositingLayer::paintWithIntermediateSurface(SkCanvas& canvas, PaintContext& context, const IntRect& contentsRect, SkPaint* paint, NOESCAPE const PaintFunction& paintFunction)
 {
     auto bounds = canvas.getDeviceClipBounds();
     if (bounds.isEmpty())
@@ -1188,12 +1333,10 @@ void SkiaCompositingLayer::paintWithIntermediateSurface(SkCanvas& canvas, PaintC
     if (surfaceRect.isEmpty())
         return;
 
-#if ENABLE(DAMAGE_TRACKING)
     if (!context.shouldDraw()) {
         paintFunction(canvas, context);
         return;
     }
-#endif
 
     auto* grContext = PlatformDisplay::sharedDisplay().skiaGrContext();
     auto imageInfo = SkImageInfo::Make(surfaceRect.width(), surfaceRect.height(), kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
@@ -1235,20 +1378,62 @@ static std::optional<TransformationMatrix> inverseLayerPlaneTransform(const Tran
     return layerTransform.to2dTransform().inverse();
 }
 
+static int maxFilterSurfaceSize()
+{
+    return PlatformDisplay::sharedDisplay().skiaGrContext()->maxTextureSize() / 2;
+}
+
+template<typename BoundsFunction>
+static FloatRect filterSourceBounds(const SkCanvas& canvas, const TransformationMatrix& layerTransform, const FloatSize& scale, const SkImageFilter& filter, NOESCAPE const BoundsFunction& boundsWithinClip)
+{
+    const auto deviceToLayer = inverseLayerPlaneTransform(TransformationMatrix(canvas.getLocalToDevice()).multiply(layerTransform));
+    if (!deviceToLayer)
+        return { };
+
+    const auto deviceClip = FloatRect(canvas.getDeviceClipBounds());
+    const auto clipBounds = layerPlaneClipBounds(*deviceToLayer, deviceClip);
+    if (clipBounds.isEmpty())
+        return { };
+
+    const int maxSurfaceSize = maxFilterSurfaceSize();
+    auto fitsSurface = [&](const FloatRect& bounds) {
+        return bounds.width() * scale.width() <= maxSurfaceSize && bounds.height() * scale.height() <= maxSurfaceSize;
+    };
+
+    // Like Chromium, also include the content outside the visible part that the filter reads, for example
+    // content whose drop shadow falls into the visible part. If that is too large, use the visible part only.
+    const auto reach = filter.filterBounds(clipBounds, SkMatrix::I(), SkImageFilter::kReverse_MapDirection);
+    if (reach.width64() <= std::numeric_limits<int>::max() && reach.height64() <= std::numeric_limits<int>::max()) {
+        const FloatRect bounds = boundsWithinClip(IntRect(reach));
+        if (fitsSurface(bounds))
+            return bounds;
+    }
+
+    const FloatRect bounds = boundsWithinClip(clipBounds);
+    if (fitsSurface(bounds))
+        return bounds;
+
+    // Within a smaller clip the source covers at most its intersection with the bounds above.
+    return boundsWithinClip(layerPlaneClipBounds(*deviceToLayer, deviceClip, [&](const IntRect& clipBounds) {
+        return fitsSurface(intersection(bounds, FloatRect(clipBounds)));
+    }));
+}
+
 void SkiaCompositingLayer::paintBackdrop(SkCanvas& canvas, PaintContext& context)
 {
-#if ENABLE(DAMAGE_TRACKING)
     if (!context.shouldDraw()) {
         collectBackdropDamage(canvas, context);
         return;
     }
-#endif
 
     context.imageSetBatch.flushIfNeeded(canvas);
 
     SkAutoCanvasRestore autoRestore(&canvas, true);
     const auto clipTransform = combinedTransform(context);
-    clipRect(canvas, m_backdrop.clipRect, clipTransform);
+    if (m_backdrop.clipPath)
+        canvas.clipPath(m_backdrop.clipPath->makeTransform(SkM44(clipTransform).asM33()), true);
+    else
+        clipRect(canvas, m_backdrop.clipRect, clipTransform);
 
     // Paint the backdrop root's subtree into a fresh surface (spec step 1),
     // apply the backdrop filter (step 2), and composite via SrcOver so the
@@ -1263,6 +1448,7 @@ void SkiaCompositingLayer::paintBackdrop(SkCanvas& canvas, PaintContext& context
         SetForScope scopedBlendMode(context.blendMode, std::nullopt);
         SetForScope scopedReplicaTransform(context.accumulatedReplicaTransform, TransformationMatrix());
         SetForScope scopedSkipAfterBackdrop(context.skipAfterBackdrop, false);
+        SetForScope scopedColorFilter(context.colorFilter, nullptr);
         backdropRoot()->paintSelfAndChildren(canvas, context);
     };
 
@@ -1271,14 +1457,20 @@ void SkiaCompositingLayer::paintBackdrop(SkCanvas& canvas, PaintContext& context
     if (!inverseTransform)
         return;
 
+    // The backdrop covers what the filter reads for the visible part, within the border box.
+    const auto localBounds = filterSourceBounds(canvas, clipTransform, filterSurfaceScale(context), *m_backdrop.filter, [&](const IntRect& clipBounds) {
+        return intersection(m_backdrop.clipRect.rect(), FloatRect(clipBounds));
+    });
+
     SkPaint paint;
     paint.setAlphaf(context.opacity);
-    paint.setImageFilter(m_backdrop.filter);
+    paint.setImageFilter(SkiaCompositingLayerFilters::create(m_backdrop.filterOperations, SkTileMode::kMirror, SkRect(localBounds)));
+    paint.setColorFilter(context.colorFilter);
     if (context.blendMode)
         paint.setBlendMode(*context.blendMode);
     // Per spec, a backdrop blur mirrors the image at the border box, and an aligned surface could include pixels from outside it.
     // https://drafts.csswg.org/filter-effects-2/#BackdropFilterProperty
-    paintWithFilter(canvas, context, clipTransform, *inverseTransform, m_backdrop.clipRect.rect(), paint, FilterSurfaceAlignment::LocalCoordinates, WTF::move(paintBackdropRootSubtree), ShouldReuseFilteredBackdrop::Yes);
+    paintWithFilter(canvas, context, clipTransform, *inverseTransform, localBounds, paint, FilterSurfaceAlignment::LocalCoordinates, WTF::move(paintBackdropRootSubtree), ShouldReuseFilteredBackdrop::Yes);
 }
 
 void SkiaCompositingLayer::paintWithMaskAndBackdrop(SkCanvas& canvas, PaintContext& context)
@@ -1287,19 +1479,17 @@ void SkiaCompositingLayer::paintWithMaskAndBackdrop(SkCanvas& canvas, PaintConte
     if (m_mask && m_mask->m_clipPath && m_mask->m_clipPath->isEmpty())
         return;
 
-#if ENABLE(DAMAGE_TRACKING)
     // The mask only affects the drawn result, so apply it in the draw pass only. Damage collection
     // and debug indicators walk the tree unmasked.
     if (!context.shouldDraw()) {
         collectGroupDamage(canvas, context);
 
-        if (m_backdrop.filter && context.paintingBackdropForLayer != this)
+        if (m_backdrop.filter && !hasFilter())
             paintBackdrop(canvas, context);
 
         paintWithBlendMode(canvas, context);
         return;
     }
-#endif
 
     bool shouldClipPath = false;
     sk_sp<SkImage> maskImage;
@@ -1323,16 +1513,11 @@ void SkiaCompositingLayer::paintWithMaskAndBackdrop(SkCanvas& canvas, PaintConte
             canvas.clipShader(maskShader);
     }
 
-    if (m_backdrop.filter && context.paintingBackdropForLayer != this)
+    // A filter of the layer applies to its backdrop too, so paintWithFilterAndMask() paints the backdrop then.
+    if (m_backdrop.filter && !hasFilter())
         paintBackdrop(canvas, context);
 
     paintWithBlendMode(canvas, context);
-}
-
-static int maxFilterSurfaceSize()
-{
-    // Skia pads the intermediate images of a filter, so leave room below the maximum texture size.
-    return PlatformDisplay::sharedDisplay().skiaGrContext()->maxTextureSize() / 2;
 }
 
 static std::optional<SkMatrix> computeDeviceAlignedSurfaceTransform(const TransformationMatrix& layerToDevice, const FloatRect& localBounds)
@@ -1350,7 +1535,7 @@ static std::optional<SkMatrix> computeDeviceAlignedSurfaceTransform(const Transf
     return matrix;
 }
 
-void SkiaCompositingLayer::paintWithFilter(SkCanvas& canvas, PaintContext& context, const TransformationMatrix& layerTransform, const TransformationMatrix& inverseLayerTransform, const FloatRect& localBounds, const SkPaint& layerPaint, FilterSurfaceAlignment alignment, PaintFunction&& paintFunction, ShouldReuseFilteredBackdrop shouldReuseFilteredBackdrop)
+void SkiaCompositingLayer::paintWithFilter(SkCanvas& canvas, PaintContext& context, const TransformationMatrix& layerTransform, const TransformationMatrix& inverseLayerTransform, const FloatRect& localBounds, const SkPaint& layerPaint, FilterSurfaceAlignment alignment, NOESCAPE const PaintFunction& paintFunction, ShouldReuseFilteredBackdrop shouldReuseFilteredBackdrop)
 {
     // Like Chromium, paint the subtree into a surface in the layer plane at a fixed scale, filter it there and
     // draw the result with the layer transform. SkCanvas::saveLayer() would pick the layer resolution at the
@@ -1495,50 +1680,26 @@ void SkiaCompositingLayer::paintWithFilterAndMask(SkCanvas& canvas, PaintContext
         return;
     }
 
+    auto paintBackdropSelfAndChildren = [&](SkCanvas& canvas, PaintContext& context) {
+        if (m_backdrop.filter)
+            paintBackdrop(canvas, context);
+        paintSelfAndChildren(canvas, context);
+    };
+
     // If we have a filter that can be simplified as a color filter
     // we don't need to create an intermediate surface.
     SkColorFilter* colorFilterPtr = nullptr;
     if (filter->filter->asAColorFilter(&colorFilterPtr)) {
         sk_sp<SkColorFilter> colorFilter(colorFilterPtr);
         SetForScope scopedColorFilter(context.colorFilter, colorFilter);
-        paintSelfAndChildren(canvas, context);
-        return;
-    }
-
-#if ENABLE(DAMAGE_TRACKING)
-    if (!context.shouldDraw()) {
-        // A filter also reads pixels from outside the layer. So if anything in the subtree has changed,
-        // the whole overlap region has changed, not only the part that has been changed. If nothing has
-        // changed, the region still matches the last frame and no damage is needed. Changes to this
-        // layer's own group properties are left to collectGroupDamage().
-        if (!hasGroupPropertyDamage() && hasDamageInSubtree()) {
-            auto mode = m_mask ? ComputeOverlapRegionMode::Mask : ComputeOverlapRegionMode::Union;
-            addGroupDamage(canvas, context, computeConsolidatedOverlapRegionRects(canvas, context, mode));
-        }
-
-        paintSelfAndChildren(canvas, context);
-        return;
-    }
-#endif
-
-    const auto layerTransform = combinedTransform(context);
-    const auto inverseTransform = inverseLayerPlaneTransform(layerTransform);
-    if (!inverseTransform) {
-        stopPaintingIntoBackdropIfNeeded(context);
-        return;
-    }
-
-    // The canvas may already carry a transform of its own, when painting into an intermediate surface, so the
-    // device clip maps into the layer plane through both.
-    const auto deviceToLayer = inverseLayerPlaneTransform(TransformationMatrix(canvas.getLocalToDevice()).multiply(layerTransform));
-    if (!deviceToLayer) {
-        stopPaintingIntoBackdropIfNeeded(context);
+        paintBackdropSelfAndChildren(canvas, context);
         return;
     }
 
     // We re-use the logic for the overlap region computation to compute the local bounds of the
     // whole subtree, which size the surface the filter is applied in. It has to cover the visible area.
-    const auto deviceClip = FloatRect(canvas.getDeviceClipBounds());
+    const auto layerTransform = combinedTransform(context);
+    const auto inverseTransform = inverseLayerPlaneTransform(layerTransform);
     auto computeLocalBounds = [&](const IntRect& clipBounds) {
         ComputeOverlapRegionData data {
             .mode = ComputeOverlapRegionMode::Union,
@@ -1551,26 +1712,41 @@ void SkiaCompositingLayer::paintWithFilterAndMask(SkCanvas& canvas, PaintContext
         return FloatRect(data.overlapRegion.bounds());
     };
 
-    const auto scale = filterSurfaceScale(context);
-    const int maxSurfaceSize = maxFilterSurfaceSize();
-    auto fitsSurface = [&](const FloatRect& bounds) {
-        return bounds.width() * scale.width() <= maxSurfaceSize && bounds.height() * scale.height() <= maxSurfaceSize;
-    };
+    if (!context.shouldDraw()) {
+        // A filter also reads pixels from outside the layer. So if anything in the subtree has changed,
+        // the whole overlap region has changed, not only the part that has been changed. If nothing has
+        // changed, the region still matches the last frame and no damage is needed. Changes to this
+        // layer's own group properties are left to collectGroupDamage().
+        if (!hasGroupPropertyDamage() && hasDamageInSubtree()) {
+            auto mode = m_mask ? ComputeOverlapRegionMode::Mask : ComputeOverlapRegionMode::Union;
+            auto overlapRects = computeConsolidatedOverlapRegionRects(canvas, context, mode);
 
-    auto localBounds = computeLocalBounds(layerPlaneClipBounds(*deviceToLayer, deviceClip));
-    if (!fitsSurface(localBounds)) {
-        // Within a smaller clip the subtree covers at most its intersection with the bounds above.
-        localBounds = computeLocalBounds(layerPlaneClipBounds(*deviceToLayer, deviceClip, [&](const IntRect& clipBounds) {
-            return fitsSurface(intersection(localBounds, FloatRect(clipBounds)));
-        }));
+            if (inverseTransform) {
+                auto outputBounds = filterSourceBounds(canvas, layerTransform, filterSurfaceScale(context), *filter->filter, computeLocalBounds);
+                if (!outputBounds.isEmpty()) {
+                    outputBounds.expand(toFloatBoxExtent(filter->outsets));
+                    overlapRects.append(projectedBoundingBox(TransformationMatrix(canvas.getLocalToDevice()).multiply(layerTransform), outputBounds, canvas.getDeviceClipBounds()));
+                }
+            }
+
+            addGroupDamage(canvas, context, overlapRects);
+        }
+
+        paintBackdropSelfAndChildren(canvas, context);
+        return;
     }
+
+    if (!inverseTransform)
+        return;
+
+    const auto localBounds = filterSourceBounds(canvas, layerTransform, filterSurfaceScale(context), *filter->filter, computeLocalBounds);
 
     SkPaint layerPaint;
     layerPaint.setImageFilter(filter->filter);
 
     auto paintFilteredSubtree = [&](SkCanvas& canvas, PaintContext& context) {
         paintWithFilter(canvas, context, layerTransform, *inverseTransform, localBounds, layerPaint, FilterSurfaceAlignment::DevicePixels, [&](SkCanvas& canvas, PaintContext& context) {
-            paintSelfAndChildren(canvas, context);
+            paintBackdropSelfAndChildren(canvas, context);
         });
     };
 
@@ -1621,6 +1797,8 @@ void SkiaCompositingLayer::recursivePaint(SkCanvas& canvas, PaintContext& contex
 {
     if (context.skipAfterBackdrop)
         return;
+    if (stopPaintingIntoBackdropIfNeeded(context))
+        return;
     if (!isVisible())
         return;
 
@@ -1631,10 +1809,8 @@ void SkiaCompositingLayer::recursivePaint(SkCanvas& canvas, PaintContext& contex
     else
         paintWithOpacity(canvas, context);
 
-#if ENABLE(DAMAGE_TRACKING)
     if (!context.shouldDraw())
         return;
-#endif
 
     if (m_repaintCount)
         paintRepaintCounter(canvas, context);
@@ -1690,7 +1866,6 @@ void SkiaCompositingLayer::paintWithOpacity(SkCanvas& canvas, PaintContext& cont
         return;
     }
 
-#if ENABLE(DAMAGE_TRACKING)
     // The overlap regions below only exist to composite the group correctly, and the collecting walk
     // composites nothing. Splitting there would narrow the clip, shrink the damage each sub-walk collects
     // and walk the subtree once per region rect. One unsplit walk collects a superset of the same rects.
@@ -1698,7 +1873,6 @@ void SkiaCompositingLayer::paintWithOpacity(SkCanvas& canvas, PaintContext& cont
         paintWithReplica(canvas, context);
         return;
     }
-#endif
 
     ComputeOverlapRegionData data {
         .mode = ComputeOverlapRegionMode::Intersection,
@@ -1751,14 +1925,12 @@ void SkiaCompositingLayer::paintWithBlendMode(SkCanvas& canvas, PaintContext& co
         return;
     }
 
-#if ENABLE(DAMAGE_TRACKING)
     // See paintWithOpacity(): the collecting walk composites nothing, so it needs neither the blend mode
     // nor the overlap regions.
     if (!context.shouldDraw()) {
         paintWithFilterAndMask(canvas, context);
         return;
     }
-#endif
 
     auto blendMode = m_blendMode;
     if (!blendMode && m_shouldBlend)
@@ -1871,9 +2043,10 @@ void SkiaCompositingLayer::paintWith3DRenderingContext(SkCanvas& canvas, PaintCo
 
 void SkiaCompositingLayer::recursiveCleanUpAfterPaint()
 {
-#if ENABLE(DAMAGE_TRACKING)
     m_layerDamage = std::nullopt;
     m_groupPropertyChanged = false;
+    m_clipGeometryChanged = false;
+    m_movedOnScreen = false;
 
     // A mask and a replica are not children, and the walk does not reach them, so their damage would
     // otherwise pile up forever.
@@ -1884,7 +2057,6 @@ void SkiaCompositingLayer::recursiveCleanUpAfterPaint()
 
     for (auto& child : m_children)
         child->recursiveCleanUpAfterPaint();
-#endif
 }
 
 } // namespace WebCore

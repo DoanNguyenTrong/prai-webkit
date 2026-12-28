@@ -27,12 +27,13 @@
 
 #if ENABLE(WK_WEB_EXTENSIONS)
 
+#include "WebKitSharedExportMacros.h"
 #include <wtf/text/WTFString.h>
 
 namespace WebKit {
 
 /* Constants for specifying permission in a WebExtensionContext. */
-class WebExtensionPermission {
+class WEBKIT_SHARED_EXPORT WebExtensionPermission {
 public:
     static String activeTab();
     static String alarms();
@@ -48,6 +49,9 @@ public:
     static String menus();
     static String nativeMessaging();
     static String notifications();
+#if ENABLE(WK_WEB_EXTENSIONS_OFFSCREEN)
+    static String offscreen();
+#endif
     static String scripting();
 #if ENABLE(WK_WEB_EXTENSIONS_SIDEBAR)
     static String sidePanel();
@@ -57,6 +61,10 @@ public:
     static String unlimitedStorage();
     static String webNavigation();
     static String webRequest();
+
+#if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/WebExtensionPermissionAdditions.h>)
+#include <WebKitAdditions/WebExtensionPermissionAdditions.h>
+#endif
 };
 
 } // namespace WebKit

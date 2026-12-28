@@ -37,6 +37,7 @@
 
 #include "WebProcessDataStoreParameters.h"
 #include <WebCore/CrossOriginMode.h>
+#include <WebCore/QuirkTable.h>
 #include <wtf/HashMap.h>
 #include <wtf/Markable.h>
 #include <wtf/OptionSet.h>
@@ -198,13 +199,18 @@ struct WebProcessCreationParameters {
     bool useOverlayScrollbars { true };
 #endif
 
+#if HAVE(TEXT_SCALE_FACTOR)
+    std::optional<float> textScaleFactor;
+#endif
+
 #if USE(WPE_RENDERER)
     bool isServiceWorkerProcess { false };
     UnixFileDescriptor hostClientFileDescriptor;
-    CString implementationLibraryName;
+    UTF8CString implementationLibraryName;
 #endif
 
     std::optional<WebProcessDataStoreParameters> websiteDataStoreParameters;
+    bool isPrintProcess { false };
 
 #if (PLATFORM(MAC) || PLATFORM(MACCATALYST)) && !ENABLE(LAUNCHSERVICES_SANDBOX_EXTENSION_BLOCKING)
     std::optional<SandboxExtension::Handle> launchServicesExtensionHandle;
@@ -225,7 +231,9 @@ struct WebProcessCreationParameters {
 
 #if PLATFORM(COCOA)
     bool systemHasBattery { false };
+#if PLATFORM(MAC)
     bool systemHasAC { false };
+#endif
 #endif
 
 #if PLATFORM(IOS_FAMILY)
@@ -271,7 +279,7 @@ struct WebProcessCreationParameters {
     String applicationID;
     String applicationName;
 #if ENABLE(REMOTE_INSPECTOR)
-    CString inspectorServerAddress;
+    UTF8CString inspectorServerAddress;
 #endif
 #endif
 
@@ -285,7 +293,9 @@ struct WebProcessCreationParameters {
     HashMap<WebCore::RegistrableDomain, String> storageAccessUserAgentStringQuirksData;
     HashSet<WebCore::RegistrableDomain> storageAccessPromptQuirksDomains;
     ScriptTrackingPrivacyRules scriptTrackingPrivacyRules;
+    WebCore::QuirkTable quirkTable;
 
+    Seconds hiddenPageDOMTimerThrottlingIncreaseLimit;
     Seconds memoryFootprintPollIntervalForTesting;
     Vector<uint64_t> memoryFootprintNotificationThresholds;
 
@@ -309,6 +319,10 @@ struct WebProcessCreationParameters {
 
 #if ENABLE(WEBASSEMBLY_DEBUGGER) && ENABLE(REMOTE_INSPECTOR)
     bool shouldEnableWebAssemblyDebugger { false };
+#endif
+
+#if ENABLE(SCRIPT_SOURCE_PROFILING)
+    bool isScriptSourceProfilingEnabled { false };
 #endif
 };
 

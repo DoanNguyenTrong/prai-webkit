@@ -44,6 +44,7 @@
 
 #if ENABLE(THREADED_ANIMATIONS)
 #include "RemoteAnimationStack.h"
+#include "RemoteAnimationVisibility.h"
 #include "RemoteMonotonicTimelineRegistry.h"
 #endif
 
@@ -53,8 +54,10 @@ class AcceleratedTimeline;
 #endif
 class PlatformWheelEvent;
 class WheelEventDeltaFilter;
+struct FrameIdentifierType;
 struct WheelEventHandlingResult;
 struct ScrollingNodeIDType;
+using FrameIdentifier = ObjectIdentifier<FrameIdentifierType>;
 using ScrollingNodeID = ProcessQualified<ObjectIdentifier<ScrollingNodeIDType>>;
 enum class WheelScrollGestureState : uint8_t;
 enum class WheelEventProcessingSteps : uint8_t;
@@ -93,8 +96,8 @@ public:
     
     void cacheWheelEventScrollingAccelerationCurve(const NativeWebWheelEvent&);
 
-    void handleWheelEvent(const WebWheelEvent&, WebCore::RectEdges<WebCore::RubberBandingBehavior> rubberBandableEdges);
-    void wheelEventHandlingCompleted(const WebCore::PlatformWheelEvent&, std::optional<WebCore::ScrollingNodeID>, std::optional<WebCore::WheelScrollGestureState>, bool wasHandled);
+    void handleWheelEvent(Ref<WebWheelEvent>&&, WebCore::RectEdges<WebCore::RubberBandingBehavior> rubberBandableEdges);
+    void wheelEventHandlingCompleted(const WebCore::PlatformWheelEvent&, std::optional<WebCore::FrameIdentifier> defaultHandlingFrameID, std::optional<WebCore::ScrollingNodeID>, std::optional<WebCore::WheelScrollGestureState>, bool wasHandled);
 
     void setScrollingTree(RefPtr<RemoteScrollingTree>&&);
 
@@ -107,6 +110,7 @@ public:
     void windowScreenDidChange(WebCore::PlatformDisplayID, std::optional<WebCore::FramesPerSecond>);
 
     void renderingUpdateComplete();
+    void flushMainThreadTransactionIfNeeded();
 
 #if ENABLE(THREADED_ANIMATIONS)
     void lockForAnimationChanges() WTF_ACQUIRES_LOCK(m_animationLock);
@@ -114,9 +118,14 @@ public:
     void animationsWereAddedToNode(RemoteLayerTreeNode&);
     void animationsWereRemovedFromNode(RemoteLayerTreeNode&);
     void updateTimelinesRegistration(WebCore::ProcessIdentifier, const WebCore::AcceleratedTimelinesUpdate&, MonotonicTime);
+    void removeTimelines(WebCore::ProcessIdentifier);
     RefPtr<const RemoteAnimationTimeline> timeline(const TimelineID&);
     RefPtr<const RemoteAnimationStack> animationStackForNodeWithIDForTesting(WebCore::PlatformLayerIdentifier) const;
     HashSet<Ref<RemoteProgressBasedTimeline>> timelinesForScrollingNodeIDForTesting(WebCore::ScrollingNodeID);
+    HashSet<Ref<RemoteMonotonicTimeline>> monotonicTimelinesForProcessForTesting(WebCore::ProcessIdentifier) const;
+    void updateAnimatedContentVisibilityAfterCommit();
+    bool hasVisibleMonotonicAnimations();
+    bool visibleMonotonicAnimationsWantHighFrameRate();
 #endif
 
 private:
@@ -129,15 +138,15 @@ private:
 
     void wheelEventHysteresisUpdated(PAL::HysteresisState);
 
-    void willHandleWheelEvent(const WebWheelEvent&);
+    void willHandleWheelEvent(Ref<WebWheelEvent>&&);
     void continueWheelEventHandling(WebCore::WheelEventHandlingResult);
     void wheelEventWasHandledByScrollingThread(WebCore::WheelEventHandlingResult);
 
     DisplayLink* displayLink() const;
     DisplayLink* existingDisplayLink() const;
-    RemoteLayerTreeDrawingAreaProxyMac& NODELETE drawingAreaMac() const;
+    NODELETE RemoteLayerTreeDrawingAreaProxyMac& drawingAreaMac() const;
 
-    void startDisplayLinkObserver();
+    void startDisplayLinkObserver(WebCore::FramesPerSecond);
     void stopDisplayLinkObserver();
 
     void startOrStopDisplayLink();
@@ -157,20 +166,23 @@ private:
     void endFingerDownSignpostInterval();
     void startMomentumSignpostInterval();
     void endMomentumSignpostInterval();
+    void endMomentumSignpostIntervalBecauseMomentumIsIgnored();
 
     void didStartRubberbanding();
 
     void updateLayerPositionsAndAnimations();
 #if ENABLE(THREADED_ANIMATIONS)
     enum class AnimationStacksToUpdate : bool { All, ProgressBasedOnly };
-    void updateAnimations(AnimationStacksToUpdate = AnimationStacksToUpdate::All);
+    bool updateAnimations(AnimationStacksToUpdate = AnimationStacksToUpdate::All);
+    enum class ApplyEffectsToAnimationsThatBecameVisible : bool { No, Yes };
+    bool updateAnimatedContentVisibilityIfNeeded(ApplyEffectsToAnimationsThatBecameVisible) WTF_REQUIRES_LOCK(m_animationLock);
+    bool monotonicAnimationsWantHighFrameRate() const WTF_REQUIRES_LOCK(m_animationLock);
 #endif
 
 #if ENABLE(MOMENTUM_EVENT_DISPATCHER)
     void handleSyntheticWheelEvent(WebCore::PageIdentifier, const WebWheelEvent&, WebCore::RectEdges<WebCore::RubberBandingBehavior> rubberBandableEdges);
     void startDisplayDidRefreshCallbacks(WebCore::PlatformDisplayID);
     void stopDisplayDidRefreshCallbacks(WebCore::PlatformDisplayID);
-    void didEndSyntheticMomentumScrolling();
 #if ENABLE(MOMENTUM_EVENT_DISPATCHER_TEMPORARY_LOGGING)
     void flushMomentumEventLoggingSoon();
 #endif
@@ -181,19 +193,21 @@ private:
     Lock m_scrollingTreeLock;
     RefPtr<RemoteScrollingTree> m_scrollingTree WTF_GUARDED_BY_LOCK(m_scrollingTreeLock);
 
-    Deque<WebWheelEvent, 2> m_wheelEventsBeingProcessed; // FIXME: Remove
+    Deque<Ref<WebWheelEvent>, 2> m_wheelEventsBeingProcessed; // FIXME: Remove
 
     const WeakPtr<RemoteScrollingCoordinatorProxyMac> m_scrollingCoordinator;
     WebCore::PageIdentifier m_pageIdentifier;
     const WeakPtr<WebProcessPool> m_processPool;
 
-    std::unique_ptr<WebCore::WheelEventDeltaFilter> m_wheelEventDeltaFilter;
+    const std::unique_ptr<WebCore::WheelEventDeltaFilter> m_wheelEventDeltaFilter;
     std::unique_ptr<RemoteLayerTreeEventDispatcherDisplayLinkClient> m_displayLinkClient;
     std::optional<DisplayLinkObserverID> m_displayRefreshObserverID;
+    std::optional<WebCore::FramesPerSecond> m_displayRefreshObserverFramesPerSecond;
     PAL::HysteresisActivity m_wheelEventActivityHysteresis;
 
     std::atomic<bool> m_fingerDownIntervalIsActive = false;
     std::atomic<bool> m_momentumIntervalIsActive = false;
+    std::atomic<bool> m_momentumIntervalHasSeenNonZeroDeltaEvent = false;
 
     enum class SynchronizationState : uint8_t {
         Idle,
@@ -205,7 +219,11 @@ private:
     SynchronizationState m_state WTF_GUARDED_BY_LOCK(m_scrollingTreeLock) { SynchronizationState::Idle };
     Condition m_stateCondition;
 
-    MonotonicTime m_lastDisplayDidRefreshTime;
+    MonotonicTime m_lastDisplayDidRefreshTime WTF_GUARDED_BY_LOCK(m_scrollingTreeLock);
+    bool m_needsMainThreadFlush WTF_GUARDED_BY_LOCK(m_scrollingTreeLock) { false };
+#if ENABLE(THREADED_ANIMATIONS)
+    bool m_timeBasedAnimationsUpdateDeferredToRenderingUpdate WTF_GUARDED_BY_LOCK(m_scrollingTreeLock) { false };
+#endif
 
     std::unique_ptr<RunLoop::Timer> m_delayedRenderingUpdateDetectionTimer;
 
@@ -214,12 +232,16 @@ private:
     friend class RemoteScrollingCoordinatorProxyMac;
     Lock m_animationLock;
     HashMap<WebCore::PlatformLayerIdentifier, Ref<RemoteAnimationStack>> m_animationStacks WTF_GUARDED_BY_LOCK(m_animationLock);
+    HashMap<WebCore::PlatformLayerIdentifier, RetainPtr<CALayer>> m_animatedLayers WTF_GUARDED_BY_LOCK(m_animationLock);
+    RetainPtr<CALayer> m_rootLayer WTF_GUARDED_BY_LOCK(m_animationLock);
+    RemoteAnimationVisibility m_animationVisibility WTF_GUARDED_BY_LOCK(m_animationLock);
     std::unique_ptr<RemoteMonotonicTimelineRegistry> m_monotonicTimelineRegistry WTF_GUARDED_BY_LOCK(m_animationLock);
 #endif
 
 #if ENABLE(MOMENTUM_EVENT_DISPATCHER)
-    std::unique_ptr<MomentumEventDispatcher> m_momentumEventDispatcher;
     bool m_momentumEventDispatcherNeedsDisplayLink { false };
+    Lock m_momentumEventDispatcherLock;
+    std::unique_ptr<MomentumEventDispatcher> m_momentumEventDispatcher WTF_GUARDED_BY_LOCK(m_momentumEventDispatcherLock);
 #endif
 };
 

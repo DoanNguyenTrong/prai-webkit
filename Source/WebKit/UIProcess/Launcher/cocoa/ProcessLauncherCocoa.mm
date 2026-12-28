@@ -43,6 +43,7 @@
 #import <sys/param.h>
 #import <sys/stat.h>
 #import <wtf/BlockPtr.h>
+#import <wtf/Borrow.h>
 #import <wtf/FileSystem.h>
 #import <wtf/MachSendRight.h>
 #import <wtf/RunLoop.h>
@@ -80,12 +81,24 @@ static std::pair<ASCIILiteral, RetainPtr<NSString>> serviceNameAndIdentifier(Pro
         bool useEnhancedSecurity = client && client->shouldEnableEnhancedSecurity();
         if (!hasExtensionsInAppBundle) {
             if (!useCaptivePortal && !useEnhancedSecurity)
+#if PLATFORM(MAC)
+                return { "com.apple.WebKit.WebContent"_s, @"com.apple.WebKit.WebContent.Extension" };
+#else
                 return { "com.apple.WebKit.WebContent"_s, @"com.apple.WebKit.WebContent" };
+#endif
 
-            if (useEnhancedSecurity)
-                return { "com.apple.WebKit.WebContent"_s, @"com.apple.WebKit.WebContent.EnhancedSecurity" };
+            if (useCaptivePortal)
+#if PLATFORM(MAC)
+                return { "com.apple.WebKit.WebContent"_s, @"com.apple.WebKit.WebContent.CaptivePortal.Extension" };
+#else
+                return { "com.apple.WebKit.WebContent"_s, @"com.apple.WebKit.WebContent.CaptivePortal" };
+#endif
 
-            return { "com.apple.WebKit.WebContent"_s, @"com.apple.WebKit.WebContent.CaptivePortal" };
+#if PLATFORM(MAC)
+            return { "com.apple.WebKit.WebContent"_s, @"com.apple.WebKit.WebContent.EnhancedSecurity.Extension" };
+#else
+            return { "com.apple.WebKit.WebContent"_s, @"com.apple.WebKit.WebContent.EnhancedSecurity" };
+#endif
         }
         NSString *webContentAppex = nil;
 
@@ -100,12 +113,20 @@ static std::pair<ASCIILiteral, RetainPtr<NSString>> serviceNameAndIdentifier(Pro
     }
     case ProcessLauncher::ProcessType::Network:
         if (!hasExtensionsInAppBundle)
+#if PLATFORM(MAC)
+            return { "com.apple.WebKit.Networking"_s, @"com.apple.WebKit.Networking.Extension" };
+#else
             return { "com.apple.WebKit.Networking"_s, @"com.apple.WebKit.Networking" };
+#endif
         return { "com.apple.WebKit.Networking"_s, [NSString stringWithFormat:@"%@.NetworkingExtension", [[NSBundle mainBundle] bundleIdentifier]] };
 #if ENABLE(GPU_PROCESS)
     case ProcessLauncher::ProcessType::GPU:
         if (!hasExtensionsInAppBundle)
+#if PLATFORM(MAC)
+            return { "com.apple.WebKit.GPU"_s, @"com.apple.WebKit.GPU.Extension" };
+#else
             return { "com.apple.WebKit.GPU"_s, @"com.apple.WebKit.GPU" };
+#endif
         return { "com.apple.WebKit.GPU"_s, [NSString stringWithFormat:@"%@.GPUExtension", [[NSBundle mainBundle] bundleIdentifier]] };
 #endif
     }
@@ -151,6 +172,19 @@ static void launchWithExtensionKit(ProcessLauncher& processLauncher, ProcessLaun
     }
     }
 }
+
+#if PLATFORM(MAC)
+static bool shouldLaunchWithExtensionKit()
+{
+    static bool shouldLaunch = [] {
+        if (!AuxiliaryProcess::isSystemWebKit())
+            return false;
+
+        return !!NSClassFromString(@"BEWebContentProcess");
+    }();
+    return shouldLaunch;
+}
+#endif
 #endif // USE(EXTENSIONKIT)
 
 #if !USE(EXTENSIONKIT) || !PLATFORM(IOS)
@@ -195,7 +229,7 @@ Ref<LaunchGrant> LaunchGrant::create(ExtensionProcess& process)
 
 LaunchGrant::LaunchGrant(ExtensionProcess& process)
 {
-    AssertionCapability capability(emptyString(), "com.apple.webkit"_s, "Foreground"_s);
+    AssertionCapability capability(String { emptyString() }, "com.apple.webkit"_s, "Foreground"_s);
     auto grant = process.grantCapability(capability.platformCapability());
     m_grant.setPlatformGrant(WTF::move(grant));
 }
@@ -222,7 +256,7 @@ void ProcessLauncher::launchProcess()
     auto handler = [](ThreadSafeWeakPtr<ProcessLauncher> weakProcessLauncher, ExtensionProcess&& process, ASCIILiteral name, NSError *error)
     {
         if (error) {
-            RELEASE_LOG_FAULT(Process, "Error launching process, description '%s', reason '%s'", String([error localizedDescription]).utf8().data(), String([error localizedFailureReason]).utf8().data());
+            RELEASE_LOG_FAULT(Process, "Error launching process, description '%s', reason '%s'", UTF8CString { error.localizedDescription }, UTF8CString { error.localizedFailureReason ?: @"" });
 #if PLATFORM(IOS)
             // Fallback to legacy extension identifiers
             // FIXME: this fallback is temporary and should be removed when possible. See rdar://120793705.
@@ -240,8 +274,7 @@ void ProcessLauncher::launchProcess()
                 if (!launcher)
                     return;
                 auto name = serviceName(launcher->m_launchOptions, launcher->m_client);
-                // FIXME: This is a false positive. <rdar://164843889>
-                SUPPRESS_RETAINPTR_CTOR_ADOPT launcher->m_xpcConnection = adoptOSObject(xpc_connection_create(name, nullptr));
+                launcher->m_xpcConnection = adoptOSObject(xpc_connection_create(name, nullptr));
                 launcher->finishLaunchingProcess(name);
             });
 #endif
@@ -275,10 +308,17 @@ void ProcessLauncher::launchProcess()
         });
     };
 
+#if PLATFORM(MAC)
+    if (!shouldLaunchWithExtensionKit()) {
+        auto name = serviceName(m_launchOptions, protect(m_client));
+        SUPPRESS_RETAINPTR_CTOR_ADOPT m_xpcConnection = adoptOSObject(xpc_connection_create(name, nullptr));
+        finishLaunchingProcess(name);
+        return;
+    }
+#endif
     launchWithExtensionKit(*this, m_launchOptions.processType, m_client.get(), WTF::move(handler));
 #else
-    auto name = serviceName(m_launchOptions, m_client.get());
-    // FIXME: This is a false positive. <rdar://164843889>
+    auto name = serviceName(m_launchOptions, protect(m_client));
     SUPPRESS_RETAINPTR_CTOR_ADOPT m_xpcConnection = adoptOSObject(xpc_connection_create(name, nullptr));
     finishLaunchingProcess(name);
 #endif
@@ -287,18 +327,17 @@ void ProcessLauncher::launchProcess()
 void ProcessLauncher::finishLaunchingProcess(ASCIILiteral name, int retriesRemaining)
 {
     tryFinishLaunchingProcess(name, [weakThis = ThreadSafeWeakPtr { *this }, name, retriesRemaining]() mutable {
+        RefPtr processLauncher = weakThis;
+        if (!processLauncher)
+            return;
         // FIXME(rdar://173715411): optional workaround for intermittent launch failures
         // if binaries are huge (for example if code coverage has been enabled)
-#if !USE(EXTENSIONKIT) && ENABLE(RETRY_LAUNCHES)
-        if (retriesRemaining > 0) {
-            RefPtr processLauncher = weakThis.get();
-            if (!processLauncher)
-                return;
-            LOG_ERROR("Retrying launch of %s (%d retries remaining)", name.characters(), retriesRemaining - 1);
+#if ENABLE(RETRY_LAUNCHES) && (!USE(EXTENSIONKIT) || !PLATFORM(IOS))
+        if (retriesRemaining > 0 && processLauncher->isLaunchedAsXPCService()) {
+            LOG_ERROR("Retrying launch of %s (%d retries remaining)", name, retriesRemaining - 1);
             // Each new launch requires a new XPC connection. tryFinishLaunchingProcess destroyed
             // the previous one.
-            // FIXME: This is a false positive. <rdar://164843889>
-            SUPPRESS_RETAINPTR_CTOR_ADOPT processLauncher->m_xpcConnection = adoptOSObject(xpc_connection_create(name, nullptr));
+            processLauncher->m_xpcConnection = adoptOSObject(xpc_connection_create(name, nullptr));
             processLauncher->finishLaunchingProcess(name, retriesRemaining - 1);
             return;
         }
@@ -306,29 +345,27 @@ void ProcessLauncher::finishLaunchingProcess(ASCIILiteral name, int retriesRemai
         UNUSED_PARAM(retriesRemaining);
         UNUSED_PARAM(name);
 #endif
-        RefPtr processLauncher = weakThis.get();
-        if (!processLauncher)
-            return;
         processLauncher->didFinishLaunchingProcess(0, IPC::Connection::Identifier());
     });
 }
 
 void ProcessLauncher::tryFinishLaunchingProcess(ASCIILiteral name, Function<void()>&& onFailure)
 {
-    uuid_t uuid;
-    uuid_generate(uuid);
+#if !USE(EXTENSIONKIT) || !PLATFORM(IOS)
+    if (isLaunchedAsXPCService()) {
+        uuid_t uuid;
+        uuid_generate(uuid);
 
-    xpc_connection_set_oneshot_instance(m_xpcConnection.get(), uuid);
+        xpc_connection_set_oneshot_instance(m_xpcConnection.get(), uuid);
 
-    // Inherit UI process localization. It can be different from child process default localization:
-    // 1. When the application and system frameworks simply have different localized resources available, we should match the application.
-    // 1.1. An important case is WebKitTestRunner, where we should use English localizations for all system frameworks.
-    // 2. When AppleLanguages is passed as command line argument for UI process, or set in its preferences, we should respect it in child processes.
-#if !USE(EXTENSIONKIT)
-    // FIXME: This is a false positive. <rdar://164843889>
-    SUPPRESS_RETAINPTR_CTOR_ADOPT auto initializationMessage = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
-    _CFBundleSetupXPCBootstrap(initializationMessage.get());
-    xpc_connection_set_bootstrap(m_xpcConnection.get(), initializationMessage.get());
+        // Inherit UI process localization. It can be different from child process default localization:
+        // 1. When the application and system frameworks simply have different localized resources available, we should match the application.
+        // 1.1. An important case is WebKitTestRunner, where we should use English localizations for all system frameworks.
+        // 2. When AppleLanguages is passed as command line argument for UI process, or set in its preferences, we should respect it in child processes.
+        SUPPRESS_RETAINPTR_CTOR_ADOPT OSObjectPtr initializationMessage = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
+        _CFBundleSetupXPCBootstrap(initializationMessage.get());
+        xpc_connection_set_bootstrap(m_xpcConnection.get(), initializationMessage.get());
+    }
 #endif
 
     // Create the listening port.
@@ -359,21 +396,22 @@ void ProcessLauncher::tryFinishLaunchingProcess(ASCIILiteral name, Function<void
         clientIdentifier = [[NSBundle mainBundle] bundleIdentifier];
 
     // FIXME: Switch to xpc_connection_set_bootstrap once it's available everywhere we need.
-    // FIXME: This is a false positive. <rdar://164843889>
-    SUPPRESS_RETAINPTR_CTOR_ADOPT auto bootstrapMessage = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
+    SUPPRESS_RETAINPTR_CTOR_ADOPT OSObjectPtr bootstrapMessage = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
 
 #if PLATFORM(MAC) || PLATFORM(MACCATALYST)
     xpc_dictionary_set_string(bootstrapMessage.get(), "WebKitBundleVersion", WEBKIT_BUNDLE_VERSION);
 #endif
 
-    auto languagesIterator = m_launchOptions.extraInitializationData.find<HashTranslatorASCIILiteral>("OverrideLanguages"_s);
-    if (languagesIterator != m_launchOptions.extraInitializationData.end()) {
-        LOG_WITH_STREAM(Language, stream << "Process Launcher is copying OverrideLanguages into initialization message: " << languagesIterator->value);
-        // FIXME: This is a false positive. <rdar://164843889>
-        SUPPRESS_RETAINPTR_CTOR_ADOPT auto languages = adoptOSObject(xpc_array_create(nullptr, 0));
-        for (auto language : StringView(languagesIterator->value).split(','))
-            xpc_array_set_string(languages.get(), XPC_ARRAY_APPEND, language.utf8().data());
-        xpc_dictionary_set_value(bootstrapMessage.get(), "OverrideLanguages", languages.get());
+    {
+        Borrow initializationData { m_launchOptions.extraInitializationData };
+        auto languagesIterator = initializationData->find<HashTranslatorASCIILiteral>("OverrideLanguages"_s);
+        if (languagesIterator != initializationData->end()) {
+            LOG_WITH_STREAM(Language, stream << "Process Launcher is copying OverrideLanguages into initialization message: " << languagesIterator->value);
+            SUPPRESS_RETAINPTR_CTOR_ADOPT OSObjectPtr languages = adoptOSObject(xpc_array_create(nullptr, 0));
+            for (auto language : StringView(languagesIterator->value).split(','))
+                xpcArraySetString(languages.get(), XPC_ARRAY_APPEND, makeUTF8CString(language));
+            xpc_dictionary_set_value(bootstrapMessage.get(), "OverrideLanguages", languages.get());
+        }
     }
 
 #if PLATFORM(IOS_FAMILY)
@@ -383,7 +421,7 @@ void ProcessLauncher::tryFinishLaunchingProcess(ASCIILiteral name, Function<void
 #endif
     if (!isWebContentOrGPUExtension) {
         // Clients that set these environment variables explicitly do not have the values automatically forwarded by libxpc.
-        auto containerEnvironmentVariables = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
+        SUPPRESS_RETAINPTR_CTOR_ADOPT OSObjectPtr containerEnvironmentVariables = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
         if (const char* environmentHOME = getenv("HOME"))
             xpc_dictionary_set_string(containerEnvironmentVariables.get(), "HOME", environmentHOME);
         if (const char* environmentCFFIXED_USER_HOME = getenv("CFFIXED_USER_HOME"))
@@ -400,19 +438,16 @@ void ProcessLauncher::tryFinishLaunchingProcess(ASCIILiteral name, Function<void
             xpc_dictionary_set_bool(bootstrapMessage.get(), "configure-jsc-for-testing", true);
         if (!client->isJITEnabled())
             xpc_dictionary_set_bool(bootstrapMessage.get(), "disable-jit", true);
-        if (client->shouldEnableSharedArrayBuffer())
-            xpc_dictionary_set_bool(bootstrapMessage.get(), "enable-shared-array-buffer", true);
-        if (client->shouldDisableJITCage())
-            xpc_dictionary_set_bool(bootstrapMessage.get(), "disable-jit-cage", true);
     }
 
     xpc_dictionary_set_string(bootstrapMessage.get(), "message-name", "bootstrap");
 
     xpc_dictionary_set_mach_send(bootstrapMessage.get(), "server-port", listeningPort);
 
-    xpc_dictionary_set_string(bootstrapMessage.get(), "client-identifier", !clientIdentifier.isEmpty() ? clientIdentifier.utf8().data() : *_NSGetProgname());
-    xpc_dictionary_set_string(bootstrapMessage.get(), "client-bundle-identifier", applicationBundleIdentifier().utf8().data());
-    xpc_dictionary_set_string(bootstrapMessage.get(), "process-identifier", String::number(m_launchOptions.processIdentifier.toUInt64()).utf8().data());
+    auto clientIdentifierUTF8 = makeUTF8CString(clientIdentifier);
+    xpcDictionarySetString(bootstrapMessage.get(), "client-identifier"_s, !clientIdentifier.isEmpty() ? UTF8CStringView { clientIdentifierUTF8 } : UTF8CStringView::unsafeFromUTF8(*_NSGetProgname()));
+    xpcDictionarySetString(bootstrapMessage.get(), "client-bundle-identifier"_s, makeUTF8CString(applicationBundleIdentifierForProcessLaunch()));
+    xpcDictionarySetString(bootstrapMessage.get(), "process-identifier"_s, makeUTF8CString(String::number(m_launchOptions.processIdentifier.toUInt64())));
     RetainPtr processName = [&]() -> RetainPtr<NSString> {
 #if PLATFORM(MAC)
         if (RetainPtr<NSString> name = NSRunningApplication.currentApplication.localizedName; name.get().length)
@@ -423,7 +458,18 @@ void ProcessLauncher::tryFinishLaunchingProcess(ASCIILiteral name, Function<void
     xpc_dictionary_set_string(bootstrapMessage.get(), "ui-process-name", [processName UTF8String]);
     xpc_dictionary_set_string(bootstrapMessage.get(), "service-name", name);
 
-    if (m_launchOptions.processType == ProcessLauncher::ProcessType::Web) {
+    bool shouldForwardLogsToUIProcess = false;
+    switch (m_launchOptions.processType) {
+    case ProcessLauncher::ProcessType::Web:
+#if ENABLE(MODEL_PROCESS)
+    case ProcessLauncher::ProcessType::Model:
+#endif
+        shouldForwardLogsToUIProcess = true;
+        break;
+    default:
+        break;
+    }
+    if (shouldForwardLogsToUIProcess) {
 #if ENABLE(LOGD_BLOCKING_IN_WEBCONTENT)
         bool disableLogging = true;
 #else
@@ -441,15 +487,14 @@ void ProcessLauncher::tryFinishLaunchingProcess(ASCIILiteral name, Function<void
     auto sdkBehaviorBytes = sdkBehaviors.storageBytes();
     xpc_dictionary_set_data(bootstrapMessage.get(), "client-sdk-aligned-behaviors", sdkBehaviorBytes.data(), sdkBehaviorBytes.size());
 
-    // FIXME: This is a false positive. <rdar://164843889>
-    SUPPRESS_RETAINPTR_CTOR_ADOPT auto extraInitializationData = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
+    SUPPRESS_RETAINPTR_CTOR_ADOPT OSObjectPtr extraInitializationData = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
 
-    for (const auto& keyValuePair : m_launchOptions.extraInitializationData)
-        xpc_dictionary_set_string(extraInitializationData.get(), keyValuePair.key.utf8().data(), keyValuePair.value.utf8().data());
+    for (const auto& keyValuePair : borrow(m_launchOptions.extraInitializationData))
+        xpcDictionarySetString(extraInitializationData.get(), makeUTF8CString(keyValuePair.key), makeUTF8CString(keyValuePair.value));
 
     xpc_dictionary_set_value(bootstrapMessage.get(), "extra-initialization-data", extraInitializationData.get());
 
-    Function<void(xpc_object_t)> errorHandlerImpl = [weakProcessLauncher = ThreadSafeWeakPtr { *this }, listeningPort, logName = CString(name), onFailure = WTF::move(onFailure)] (xpc_object_t event) mutable {
+    Function<void(xpc_object_t)> errorHandlerImpl = [weakProcessLauncher = ThreadSafeWeakPtr { *this }, listeningPort, name, onFailure = WTF::move(onFailure)] (xpc_object_t event) mutable {
         ASSERT(!event || xpc_get_type(event) == XPC_TYPE_ERROR);
 
         auto processLauncher = weakProcessLauncher.get();
@@ -460,13 +505,13 @@ void ProcessLauncher::tryFinishLaunchingProcess(ASCIILiteral name, Function<void
             return;
 
 #if ERROR_DISABLED
-        UNUSED_PARAM(logName);
+        UNUSED_PARAM(name);
 #endif
 
         if (event)
-            LOG_ERROR("Error while launching %s: %s", logName.data(), xpcDictionaryGetString(event, xpcErrorDescriptionKey).utf8().data());
+            LOG_ERROR("Error while launching %s: %s", name, xpcDictionaryGetString(event, xpcErrorDescriptionKey));
         else
-            LOG_ERROR("Error while launching %s: No xpc_object_t event available.", logName.data());
+            LOG_ERROR("Error while launching %s: No xpc_object_t event available.", name);
 
 #if ASSERT_ENABLED
         mach_port_urefs_t sendRightCount = 0;
@@ -550,11 +595,15 @@ void ProcessLauncher::tryFinishLaunchingProcess(ASCIILiteral name, Function<void
     });
 }
 
-void ProcessLauncher::terminateProcess()
+void ProcessLauncher::terminateProcess([[maybe_unused]] const String& reason)
 {
 #if USE(EXTENSIONKIT)
-    if (m_process)
-        m_process->invalidate();
+    if (m_process) {
+        if (reason.isEmpty())
+            m_process->invalidate();
+        else
+            m_process->invalidate(reason);
+    }
 #endif
 
     terminateXPCConnection();
@@ -579,8 +628,9 @@ void ProcessLauncher::terminateXPCConnection()
         return;
 
     xpc_connection_cancel(m_xpcConnection.get());
-#if !USE(EXTENSIONKIT)
-    terminateWithReason(m_xpcConnection.get(), WebKit::ReasonCode::Invalidation, "ProcessLauncher::platformInvalidate");
+#if !USE(EXTENSIONKIT_PROCESS_TERMINATION)
+    if (isLaunchedAsXPCService())
+        terminateWithReason(m_xpcConnection.get(), WebKitReasonCode::Invalidation, "ProcessLauncher::platformInvalidate");
 #endif
     m_xpcConnection = nullptr;
 }

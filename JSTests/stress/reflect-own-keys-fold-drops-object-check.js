@@ -1,3 +1,4 @@
+
 let argumentSink;
 let attack = false;
 const goodQ = { marker: 0x4141 };

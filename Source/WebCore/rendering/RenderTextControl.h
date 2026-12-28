@@ -27,8 +27,8 @@
 
 namespace WebCore {
 
-class TextControlInnerTextElement;
 class HTMLTextFormControlElement;
+class RenderTextControlInnerBlock;
 
 class RenderTextControl : public RenderBlockFlow {
     WTF_MAKE_TZONE_ALLOCATED(RenderTextControl);
@@ -36,7 +36,12 @@ class RenderTextControl : public RenderBlockFlow {
 public:
     virtual ~RenderTextControl();
 
-    WEBCORE_EXPORT HTMLTextFormControlElement& NODELETE textFormControlElement() const;
+    NODELETE WEBCORE_EXPORT HTMLTextFormControlElement& textFormControlElement() const;
+
+    RenderTextControlInnerBlock* innerTextRenderer() const;
+    RenderBox* placeholderRenderer() const;
+    void setInnerTextRenderer(RenderTextControlInnerBlock&);
+    void setPlaceholderRenderer(RenderBox&);
 
 #if PLATFORM(IOS_FAMILY)
     bool canScroll() const;
@@ -44,16 +49,11 @@ public:
 #endif
 
 protected:
-    RenderTextControl(Type, HTMLTextFormControlElement&, Style::ComputedStyle&&);
-
-    // This convenience function should not be made public because innerTextElement may outlive the render tree.
-    RefPtr<TextControlInnerTextElement> innerTextElement() const;
+    RenderTextControl(Type, HTMLTextFormControlElement&, UniqueRef<Style::ComputedStyle>&&);
 
     int scrollbarThickness() const;
 
-    void styleDidChange(Style::Difference, const Style::ComputedStyle* oldStyle) override;
-
-    void hitInnerTextElement(HitTestResult&, const LayoutPoint& pointInContainer, const LayoutPoint& accumulatedOffset);
+    void hitInnerTextElement(HitTestResult&, const LayoutPoint& pointInContainer, const LayoutPoint& origin) const;
 
     float scaleEmToUnits(int x) const;
 
@@ -69,9 +69,12 @@ private:
 
     ASCIILiteral renderName() const override { return "RenderTextControl"_s; }
     std::pair<LayoutUnit, LayoutUnit> computeIntrinsicLogicalWidths() const override;
-    void computeIntrinsicLogicalWidthContributions() override;
+    std::pair<LayoutUnit, LayoutUnit> computeIntrinsicLogicalWidthContributions() override;
     bool canHaveGeneratedChildren() const override { return false; }
     bool canBeProgramaticallyScrolled() const override { return true; }
+
+    SingleThreadWeakPtr<RenderTextControlInnerBlock> m_innerTextRenderer;
+    SingleThreadWeakPtr<RenderBox> m_placeholderRenderer;
 };
 
 // Renderer for our inner container, for <search> and others.
@@ -82,7 +85,7 @@ class RenderTextControlInnerContainer final : public RenderFlexibleBox {
     WTF_MAKE_TZONE_ALLOCATED(RenderTextControlInnerContainer);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(RenderTextControlInnerContainer);
 public:
-    RenderTextControlInnerContainer(Element&, Style::ComputedStyle&&);
+    RenderTextControlInnerContainer(Element&, UniqueRef<Style::ComputedStyle>&&);
     virtual ~RenderTextControlInnerContainer();
 
     std::optional<LayoutUnit> firstLineBaseline() const override { return RenderBlock::firstLineBaseline(); }

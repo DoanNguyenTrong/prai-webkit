@@ -43,10 +43,10 @@ public:
     virtual ~ConvolverNode();
     
     ExceptionOr<void> setBufferForBindings(RefPtr<AudioBuffer>&&);
-    AudioBuffer* NODELETE bufferForBindings(); // Only safe to call on the main thread.
+    NODELETE AudioBuffer* bufferForBindings(); // Only safe to call on the main thread.
 
-    bool normalizeForBindings() const WTF_IGNORES_THREAD_SAFETY_ANALYSIS { ASSERT(isMainThread()); return m_normalize; }
-    void NODELETE setNormalizeForBindings(bool);
+    bool normalizeForBindings() const { assertIsMainThread(); return m_normalize; }
+    NODELETE void setNormalizeForBindings(bool);
 
     ExceptionOr<void> setChannelCount(unsigned) final;
     ExceptionOr<void> setChannelCountMode(ChannelCountMode) final;
@@ -56,7 +56,7 @@ private:
 
     double tailTime() const final;
     double latencyTime() const final;
-    bool NODELETE requiresTailProcessing() const final;
+    NODELETE bool requiresTailProcessing() const final;
 
     void process(size_t framesToProcess) final;
     void checkNumberOfChannelsForInput(AudioNodeInput*) final;
@@ -68,7 +68,7 @@ private:
     mutable Lock m_processLock;
 
     // Normalize the impulse response or not.
-    bool m_normalize { true }; // Only used on the main thread.
+    bool m_normalize WTF_GUARDED_BY_CAPABILITY(mainThread) { true };
 };
 
 } // namespace WebCore

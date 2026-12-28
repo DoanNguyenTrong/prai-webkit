@@ -29,6 +29,7 @@
 
 #include "AXIsolatedTree.h"
 #include "AXObjectCache.h"
+#include <wtf/Borrow.h>
 
 namespace WebCore {
 
@@ -40,20 +41,20 @@ WEBCORE_EXPORT void AXTreeStore<AXIsolatedTree>::applyPendingChangesForAllIsolat
 
     // Snapshot all live trees while holding the lock, then release it before
     // calling applyPendingChangesOrTearDown. This is necessary because
-    // applyPendingChangesLocked can call attachPlatformWrapper ->
+    // applyCommittedChanges can call attachPlatformWrapper ->
     // crossFrameChildObject -> treeForFrameID, which needs to acquire
     // s_storeLock. Holding s_storeLock across that call would self-deadlock.
     Vector<std::pair<AXTreeID, Ref<AXIsolatedTree>>> trees;
     {
         Locker locker { AXTreeStore<AXIsolatedTree>::s_storeLock };
-        for (auto& entry : AXTreeStore<AXIsolatedTree>::isolatedTreeMap()) {
+        for (auto& entry : borrow(AXTreeStore<AXIsolatedTree>::isolatedTreeMap())) {
             if (RefPtr tree = entry.value.get())
                 trees.append({ entry.key, tree.releaseNonNull() });
         }
     }
 
     Vector<AXTreeID> treesToRemove;
-    for (auto& [treeID, tree] : trees) {
+    for (auto& [treeID, tree] : borrow(trees)) {
         if (tree->applyPendingChangesOrTearDown() == DidTearDown::Yes)
             treesToRemove.append(treeID);
     }
@@ -61,7 +62,7 @@ WEBCORE_EXPORT void AXTreeStore<AXIsolatedTree>::applyPendingChangesForAllIsolat
     if (!treesToRemove.isEmpty()) {
         Locker locker { AXTreeStore<AXIsolatedTree>::s_storeLock };
         auto& map = AXTreeStore<AXIsolatedTree>::isolatedTreeMap();
-        for (auto& treeID : treesToRemove)
+        for (auto& treeID : borrow(treesToRemove))
             map.remove(treeID);
     }
 

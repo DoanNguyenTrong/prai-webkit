@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "WebKitSharedExportMacros.h"
 #include <WebCore/PlatformLocale.h>
 #include <wtf/Forward.h>
 #include <wtf/JSONValues.h>
@@ -35,9 +36,8 @@ class RegularExpression;
 } }
 
 namespace WebKit {
-class WebExtension;
 
-class WebExtensionLocalization : public RefCounted<WebExtensionLocalization> {
+class WEBKIT_SHARED_EXPORT WebExtensionLocalization : public RefCounted<WebExtensionLocalization> {
     WTF_MAKE_NONCOPYABLE(WebExtensionLocalization)
 
 public:
@@ -51,22 +51,20 @@ public:
     RefPtr<JSON::Object> localizationJSON() { return m_localizationJSON; };
 
     RefPtr<JSON::Object> localizedJSONforJSON(RefPtr<JSON::Object>);
-    String localizedStringForKey(String key, Vector<String> placeholders = { });
-    String localizedStringForString(String);
+    String localizedStringForKey(const String& key, const Vector<String>& placeholders = { });
+    String localizedStringForString(const String&);
 
 private:
-    explicit WebExtensionLocalization(WebKit::WebExtension&);
     explicit WebExtensionLocalization(RefPtr<JSON::Object> localizedJSON, const String& uniqueIdentifier);
     explicit WebExtensionLocalization(RefPtr<JSON::Object> regionalLocalization, RefPtr<JSON::Object> languageLocalization, RefPtr<JSON::Object> defaultLocalization, const String& withBestLocale, const String& uniqueIdentifier);
 
     void loadRegionalLocalization(RefPtr<JSON::Object> regionalLocalization, RefPtr<JSON::Object> languageLocalization, RefPtr<JSON::Object> defaultLocalization, const String& withBestLocale = { }, const String& uniqueIdentifier = { });
 
-    RefPtr<JSON::Object> localizationJSONForWebExtension(WebKit::WebExtension&, const String& withLocale);
     RefPtr<JSON::Array> localizedArrayForArray(RefPtr<JSON::Array>);
     Ref<JSON::Object> predefinedMessages();
 
-    String stringByReplacingNamedPlaceholdersInString(String sourceString, RefPtr<JSON::Object> placeholders);
-    String stringByReplacingPositionalPlaceholdersInString(String sourceString, Vector<String> placeholders = { });
+    String stringByReplacingNamedPlaceholdersInString(String&& sourceString, RefPtr<JSON::Object> placeholders);
+    String stringByReplacingPositionalPlaceholdersInString(String&& sourceString, const Vector<String>& placeholders = { });
 
     std::unique_ptr<WebCore::Locale> m_locale;
     String m_localeString;

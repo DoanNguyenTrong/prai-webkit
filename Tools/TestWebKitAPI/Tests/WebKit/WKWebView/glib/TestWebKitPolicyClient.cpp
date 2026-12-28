@@ -23,6 +23,8 @@
 #include "LoadTrackingTest.h"
 #include "WebKitTestServer.h"
 #include "WebKitWebsitePolicies.h"
+#include <algorithm>
+#include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/text/CString.h>
@@ -30,6 +32,7 @@
 static WebKitTestServer* kServer;
 
 static GUniquePtr<char> gLastRequestUserAgent;
+static bool gLastRequestReceivedGPCHeader;
 
 class PolicyClientTest: public LoadTrackingTest {
 public:
@@ -138,7 +141,7 @@ public:
 
     bool runJSAndWaitForAutoPlayed(const char* script)
     {
-        runJavaScriptWithoutForcedUserGesturesAndWaitUntilFinished(script, nullptr);
+        runJavaScriptWithoutUserGestureAndWaitUntilFinished(script, nullptr);
 
         // Spin until autoplay status is reported, the run JS API can
         // complete its main loop before the promises in autoplay-check fire.
@@ -151,12 +154,12 @@ public:
     // Load a URI (responding to the navigation policy decision with whatever
     // m_policyDecisionResponse/m_websitePolicies are currently set to) and return
     // the User-Agent the server received for the main resource request.
-    CString loadAndGetServerUserAgent(const char* uri)
+    UTF8CString loadAndGetServerUserAgent(const UTF8CString& uri)
     {
         gLastRequestUserAgent = nullptr;
         loadURI(uri);
         waitUntilLoadFinished();
-        return CString(gLastRequestUserAgent ? gLastRequestUserAgent.get() : "");
+        return UTF8CString::unsafeFromUTF8(gLastRequestUserAgent ? gLastRequestUserAgent.get() : "");
     }
 
     PolicyDecisionResponse m_policyDecisionResponse { None };
@@ -186,6 +189,12 @@ static void testNavigationPolicy(PolicyClientTest* test, gconstpointer)
     g_assert_cmpint(webkit_navigation_action_get_modifiers(navigationAction), ==, 0);
     g_assert_false(webkit_navigation_action_is_redirect(navigationAction));
     g_assert_null(webkit_navigation_action_get_frame_name(navigationAction));
+    WebKitFrameInfo* sourceFrameInfo = webkit_navigation_action_get_source_frame_info(navigationAction);
+    g_assert_nonnull(sourceFrameInfo);
+    g_assert_true(webkit_frame_info_is_main_frame(sourceFrameInfo));
+    WebKitFrameInfo* targetFrameInfo = webkit_navigation_action_get_target_frame_info(navigationAction);
+    g_assert_nonnull(targetFrameInfo);
+    g_assert_true(webkit_frame_info_is_main_frame(targetFrameInfo));
     WebKitURIRequest* request = webkit_navigation_action_get_request(navigationAction);
     g_assert_cmpstr(webkit_uri_request_get_uri(request), ==, "http://webkitgtk.org/");
 
@@ -197,7 +206,7 @@ static void testNavigationPolicy(PolicyClientTest* test, gconstpointer)
 
     test->m_policyDecisionResponse = PolicyClientTest::Use;
     test->m_respondToPolicyDecisionAsynchronously = false;
-    test->loadURI(kServer->getURIForPath("/redirect").data());
+    test->loadURI(kServer->getURIForPath("/redirect"));
     test->waitUntilLoadFinished();
     g_assert_cmpint(test->m_loadEvents.size(), ==, 4);
 
@@ -223,12 +232,45 @@ static void testNavigationPolicy(PolicyClientTest* test, gconstpointer)
     g_assert_cmpint(test->m_loadEvents.size(), ==, 0);
 }
 
+static void testNavigationPolicyWithIframe(PolicyClientTest* test, gconstpointer)
+{
+    test->m_policyDecisionTypeFilter = WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION;
+
+    test->m_policyDecisionResponse = PolicyClientTest::Use;
+    test->loadURI(kServer->getURIForPath("/iframe"));
+    test->waitUntilLoadFinished();
+    g_assert_cmpint(test->m_loadEvents.size(), ==, 3);
+
+    WebKitNavigationPolicyDecision* decision = WEBKIT_NAVIGATION_POLICY_DECISION(test->m_previousPolicyDecision.get());
+    WebKitNavigationAction* navigationAction = webkit_navigation_policy_decision_get_navigation_action(decision);
+    WebKitFrameInfo* sourceFrameInfo = webkit_navigation_action_get_source_frame_info(navigationAction);
+    g_assert_nonnull(sourceFrameInfo);
+    g_assert_true(webkit_frame_info_is_main_frame(sourceFrameInfo));
+    WebKitFrameInfo* targetFrameInfo = webkit_navigation_action_get_target_frame_info(navigationAction);
+    g_assert_nonnull(targetFrameInfo);
+    g_assert_false(webkit_frame_info_is_main_frame(targetFrameInfo));
+
+    test->m_policyDecisionResponse = PolicyClientTest::Use;
+    test->loadHtml("<html><body><iframe src='/iframe'></iframe></body></html>", kServer->getURIForPath("/").legacyCStringPointer());
+    test->waitUntilLoadFinished();
+    g_assert_cmpint(test->m_loadEvents.size(), ==, 3);
+
+    decision = WEBKIT_NAVIGATION_POLICY_DECISION(test->m_previousPolicyDecision.get());
+    navigationAction = webkit_navigation_policy_decision_get_navigation_action(decision);
+    sourceFrameInfo = webkit_navigation_action_get_source_frame_info(navigationAction);
+    g_assert_nonnull(sourceFrameInfo);
+    g_assert_false(webkit_frame_info_is_main_frame(sourceFrameInfo));
+    targetFrameInfo = webkit_navigation_action_get_target_frame_info(navigationAction);
+    g_assert_nonnull(targetFrameInfo);
+    g_assert_false(webkit_frame_info_is_main_frame(targetFrameInfo));
+}
+
 static void testResponsePolicy(PolicyClientTest* test, gconstpointer)
 {
     test->m_policyDecisionTypeFilter = WEBKIT_POLICY_DECISION_TYPE_RESPONSE;
 
     test->m_policyDecisionResponse = PolicyClientTest::Use;
-    test->loadURI(kServer->getURIForPath("/").data());
+    test->loadURI(kServer->getURIForPath("/"));
     test->waitUntilLoadFinished();
     g_assert_cmpint(test->m_loadEvents.size(), ==, 3);
     g_assert_cmpint(test->m_loadEvents[0], ==, LoadTrackingTest::ProvisionalLoadStarted);
@@ -247,7 +289,7 @@ static void testResponsePolicy(PolicyClientTest* test, gconstpointer)
     g_assert_true(webkit_response_policy_decision_is_main_frame_main_resource(decision));
 
     test->m_respondToPolicyDecisionAsynchronously = true;
-    test->loadURI(kServer->getURIForPath("/").data());
+    test->loadURI(kServer->getURIForPath("/"));
     test->waitUntilLoadFinished();
     g_assert_cmpint(test->m_loadEvents.size(), ==, 3);
     g_assert_cmpint(test->m_loadEvents[0], ==, LoadTrackingTest::ProvisionalLoadStarted);
@@ -256,7 +298,7 @@ static void testResponsePolicy(PolicyClientTest* test, gconstpointer)
 
     test->m_respondToPolicyDecisionAsynchronously = false;
     test->m_policyDecisionResponse = PolicyClientTest::Ignore;
-    test->loadURI(kServer->getURIForPath("/").data());
+    test->loadURI(kServer->getURIForPath("/"));
     test->waitUntilLoadFinished();
 
     g_assert_cmpint(test->m_loadEvents.size(), ==, 3);
@@ -304,6 +346,8 @@ static void testNewWindowPolicy(PolicyClientTest* test, gconstpointer)
     WebKitNavigationPolicyDecision* decision = WEBKIT_NAVIGATION_POLICY_DECISION(test->m_previousPolicyDecision.get());
     WebKitNavigationAction* navigationAction = webkit_navigation_policy_decision_get_navigation_action(decision);
     g_assert_cmpstr(webkit_navigation_action_get_frame_name(navigationAction), ==, "_blank");
+    WebKitFrameInfo* targetFrameInfo = webkit_navigation_action_get_target_frame_info(navigationAction);
+    g_assert_null(targetFrameInfo);
 
     // Using a short timeout is a bit ugly here, but it's hard to get around because if we block
     // the new window signal we cannot halt the main loop in the create callback. If we
@@ -322,8 +366,17 @@ static void serverCallback(SoupServer* server, SoupServerMessage* message, const
         return;
     }
 
+    gLastRequestReceivedGPCHeader = !g_strcmp0(soup_message_headers_get_one(soup_server_message_get_request_headers(message), "Sec-GPC"), "1");
+
     if (g_str_equal(path, "/")) {
         static const char* responseString = "<html><body>Testing!</body></html>";
+        soup_server_message_set_status(message, SOUP_STATUS_OK, nullptr);
+        auto* responseBody = soup_server_message_get_response_body(message);
+        soup_message_body_append(responseBody, SOUP_MEMORY_STATIC, responseString, strlen(responseString));
+        soup_message_body_complete(responseBody);
+    }
+    if (g_str_equal(path, "/iframe")) {
+        static const char* responseString = "<html><body><iframe src='/'></iframe></body></html>";
         soup_server_message_set_status(message, SOUP_STATUS_OK, nullptr);
         auto* responseBody = soup_server_message_get_response_body(message);
         soup_message_body_append(responseBody, SOUP_MEMORY_STATIC, responseString, strlen(responseString));
@@ -352,8 +405,8 @@ static void testAutoplayPolicy(PolicyClientTest* test, gconstpointer)
     test->m_policyDecisionTypeFilter = WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION;
 
     const char* resourceName = "autoplay-check.html";
-    GUniquePtr<char> resourcePath(g_build_filename(Test::getResourcesDir(Test::WebKit2Resources).data(), resourceName, nullptr));
-    GUniquePtr<char> resourceURL(g_filename_to_uri(resourcePath.get(), nullptr, nullptr));
+    auto resourcePath = gBuildFilename(Test::getResourcesDir(Test::WebKit2Resources), resourceName);
+    GUniquePtr<char> resourceURL(g_filename_to_uri(resourcePath.utf8(), nullptr, nullptr));
 
     g_assert_false(test->loadURIAndWaitForAutoPlayed(resourceURL.get(), WEBKIT_AUTOPLAY_DENY));
 
@@ -371,8 +424,8 @@ static void testAutoplayPolicy(PolicyClientTest* test, gconstpointer)
 
     // Silent audio track tests
     resourceName = "autoplay-no-audio-check.html";
-    resourcePath.reset(g_build_filename(Test::getResourcesDir(Test::WebKit2Resources).data(), resourceName, nullptr));
-    resourceURL.reset(g_filename_to_uri(resourcePath.get(), nullptr, nullptr));
+    resourcePath = gBuildFilename(Test::getResourcesDir(Test::WebKit2Resources), resourceName);
+    resourceURL.reset(g_filename_to_uri(resourcePath.utf8(), nullptr, nullptr));
 
     g_assert_false(test->loadURIAndWaitForAutoPlayed(resourceURL.get(), WEBKIT_AUTOPLAY_DENY));
     g_assert_true(test->loadURIAndWaitForAutoPlayed(resourceURL.get(), WEBKIT_AUTOPLAY_ALLOW));
@@ -397,9 +450,9 @@ static void testCustomUserAgentPolicy(PolicyClientTest* test, gconstpointer)
     g_assert_true(webkit_website_policies_get_custom_user_agent(test->m_websitePolicies.get()) == customUserAgent);
 
     test->m_policyDecisionResponse = PolicyClientTest::UseWithPolicy;
-    CString seenUserAgent = test->loadAndGetServerUserAgent(kServer->getURIForPath("/echo-user-agent").data());
+    UTF8CString seenUserAgent = test->loadAndGetServerUserAgent(kServer->getURIForPath("/echo-user-agent"));
 
-    g_assert_cmpstr(seenUserAgent.data(), ==, kSiteYUserAgent);
+    ASSERT_CMP_CSTRING(seenUserAgent, ==, kSiteYUserAgent);
 
     GUniquePtr<char> navigatorUserAgent(WebViewTest::javascriptResultToCString(test->runJavaScriptAndWaitUntilFinished("navigator.userAgent", nullptr)));
     g_assert_cmpstr(navigatorUserAgent.get(), ==, kSiteYUserAgent);
@@ -408,15 +461,186 @@ static void testCustomUserAgentPolicy(PolicyClientTest* test, gconstpointer)
     //     must not persist (the UA is bound to the navigation, not to the view).
     test->m_websitePolicies = nullptr;
     test->m_policyDecisionResponse = PolicyClientTest::Use;
-    CString defaultUserAgent = test->loadAndGetServerUserAgent(kServer->getURIForPath("/echo-user-agent").data());
-    g_assert_cmpstr(defaultUserAgent.data(), !=, kSiteYUserAgent);
-    g_assert_nonnull(g_strstr_len(defaultUserAgent.data(), -1, "AppleWebKit"));
+    UTF8CString defaultUserAgent = test->loadAndGetServerUserAgent(kServer->getURIForPath("/echo-user-agent"));
+    ASSERT_CMP_CSTRING(defaultUserAgent, !=, kSiteYUserAgent);
+    g_assert_nonnull(g_strstr_len(defaultUserAgent.legacyCStringPointer(), -1, "AppleWebKit"));
 
     // (3) Navigate once more with a DIFFERENT custom UA: the new value is used.
     test->m_websitePolicies = adoptGRef(webkit_website_policies_new_with_policies("custom-user-agent", kSiteZUserAgent, nullptr));
     test->m_policyDecisionResponse = PolicyClientTest::UseWithPolicy;
-    CString secondSeenUserAgent = test->loadAndGetServerUserAgent(kServer->getURIForPath("/echo-user-agent").data());
-    g_assert_cmpstr(secondSeenUserAgent.data(), ==, kSiteZUserAgent);
+    UTF8CString secondSeenUserAgent = test->loadAndGetServerUserAgent(kServer->getURIForPath("/echo-user-agent"));
+    ASSERT_CMP_CSTRING(secondSeenUserAgent, ==, kSiteZUserAgent);
+}
+
+static void setProxySettings(PolicyClientTest* test, WebKitNetworkProxyMode mode, WebKitNetworkProxySettings* proxySettings)
+{
+#if ENABLE(2022_GLIB_API)
+    webkit_network_session_set_proxy_settings(test->m_networkSession.get(), mode, proxySettings);
+#else
+    auto* websiteDataManager = webkit_web_context_get_website_data_manager(test->m_webContext.get());
+    webkit_website_data_manager_set_network_proxy_settings(websiteDataManager, mode, proxySettings);
+#endif
+}
+
+static void testUpgradeToHTTPSPolicy(PolicyClientTest* test, gconstpointer)
+{
+    test->m_policyDecisionTypeFilter = WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION;
+
+    GRefPtr<WebKitWebsitePolicies> defaultPolicies = adoptGRef(webkit_website_policies_new());
+    g_assert_cmpint(webkit_website_policies_get_upgrade_to_https_policy(defaultPolicies.get()), ==, WEBKIT_UPGRADE_TO_HTTPS_POLICY_KEEP_AS_REQUESTED);
+
+    test->m_websitePolicies = adoptGRef(webkit_website_policies_new_with_policies("upgrade-to-https-policy", WEBKIT_UPGRADE_TO_HTTPS_POLICY_AUTOMATIC_FALLBACK_TO_HTTP, nullptr));
+    g_assert_cmpint(webkit_website_policies_get_upgrade_to_https_policy(test->m_websitePolicies.get()), ==, WEBKIT_UPGRADE_TO_HTTPS_POLICY_AUTOMATIC_FALLBACK_TO_HTTP);
+
+    // Server listens on an IP address, which is never upgraded, so the load is
+    // unaffected by the policy.
+    auto serverURI = kServer->getURIForPath("/");
+    test->m_policyDecisionResponse = PolicyClientTest::UseWithPolicy;
+    test->loadURI(serverURI);
+    test->waitUntilLoadFinished();
+    g_assert_false(test->m_loadFailed);
+    ASSERT_CMP_CSTRING(webkit_web_view_get_uri(test->m_webView.get()), ==, serverURI);
+    g_assert_cmpint(std::ranges::count(test->m_loadEvents, LoadTrackingTest::ProvisionalLoadStarted), ==, 1);
+
+    // Route http through server and https to a port nothing listens on, so that
+    // the upgraded navigation fails and falls back to http.
+    WebKitNetworkProxySettings* proxySettings = webkit_network_proxy_settings_new(nullptr, nullptr);
+    webkit_network_proxy_settings_add_proxy_for_scheme(proxySettings, "http", makeUTF8CString(kServer->baseURL().string()).legacyCStringPointer());
+    webkit_network_proxy_settings_add_proxy_for_scheme(proxySettings, "https", "http://127.0.0.1:1/");
+    setProxySettings(test, WEBKIT_NETWORK_PROXY_MODE_CUSTOM, proxySettings);
+
+    test->m_policyDecisionResponse = PolicyClientTest::UseWithPolicy;
+    test->loadURI("http://site.example/");
+    test->waitUntilLoadFinished();
+    g_assert_false(test->m_loadFailed);
+    g_assert_cmpstr(webkit_web_view_get_uri(test->m_webView.get()), ==, "http://site.example/");
+    // The HTTPS attempt and the HTTP fallback are two separate provisional loads.
+    g_assert_cmpint(std::ranges::count(test->m_loadEvents, LoadTrackingTest::ProvisionalLoadStarted), ==, 2);
+
+    setProxySettings(test, WEBKIT_NETWORK_PROXY_MODE_NO_PROXY, nullptr);
+    webkit_network_proxy_settings_free(proxySettings);
+
+    // With ERROR_ON_FAILURE an HTTP navigation that cannot be upgraded fails
+    // instead of loading over cleartext.
+    test->m_websitePolicies = adoptGRef(webkit_website_policies_new_with_policies("upgrade-to-https-policy", WEBKIT_UPGRADE_TO_HTTPS_POLICY_ERROR_ON_FAILURE, nullptr));
+    g_assert_cmpint(webkit_website_policies_get_upgrade_to_https_policy(test->m_websitePolicies.get()), ==, WEBKIT_UPGRADE_TO_HTTPS_POLICY_ERROR_ON_FAILURE);
+
+    test->m_policyDecisionResponse = PolicyClientTest::UseWithPolicy;
+    test->loadURI(serverURI);
+    test->waitUntilLoadFinished();
+    g_assert_true(test->m_loadFailed);
+    g_assert_error(test->m_error.get(), WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_HTTP_NAVIGATION_WITH_HTTPS_ONLY);
+}
+
+static void policySchemeRequestCallback(WebKitURISchemeRequest* request, gpointer)
+{
+    auto replyHTML = "<html><body>custom scheme</body></html>"_span;
+    GRefPtr stream = gMemoryInputStreamNewFromStaticData(replyHTML);
+    webkit_uri_scheme_request_finish(request, stream.get(), replyHTML.size(), "text/html");
+}
+
+static void testUpgradeToHTTPSPolicySecureSchemes(PolicyClientTest* test, gconstpointer)
+{
+    // ERROR_ON_FAILURE rejects any scheme that is not registered as secure, not
+    // just cleartext HTTP.
+    test->m_policyDecisionTypeFilter = WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION;
+    test->m_websitePolicies = adoptGRef(webkit_website_policies_new_with_policies("upgrade-to-https-policy", WEBKIT_UPGRADE_TO_HTTPS_POLICY_ERROR_ON_FAILURE, nullptr));
+
+    webkit_web_context_register_uri_scheme(test->m_webContext.get(), "policyscheme", policySchemeRequestCallback, nullptr, nullptr);
+
+    test->m_policyDecisionResponse = PolicyClientTest::UseWithPolicy;
+    test->loadURI("policyscheme:index.html");
+    test->waitUntilLoadFinished();
+    g_assert_true(test->m_loadFailed);
+    g_assert_error(test->m_error.get(), WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_HTTP_NAVIGATION_WITH_HTTPS_ONLY);
+
+    // Once registered as secure the same navigation is allowed.
+    webkit_security_manager_register_uri_scheme_as_secure(webkit_web_context_get_security_manager(test->m_webContext.get()), "policyscheme");
+
+    test->m_policyDecisionResponse = PolicyClientTest::UseWithPolicy;
+    test->loadURI("policyscheme:index.html");
+    test->waitUntilLoadFinished();
+    g_assert_false(test->m_loadFailed);
+    g_assert_cmpstr(webkit_web_view_get_uri(test->m_webView.get()), ==, "policyscheme:index.html");
+}
+
+static void testHTTPSByDefaultSetting(PolicyClientTest* test, gconstpointer)
+{
+    // The global HTTPS-by-default feature upgrades every navigation, independently
+    // of any website policies.
+    WebKitFeatureList* features = webkit_settings_get_experimental_features();
+    WebKitFeature* httpsByDefault = webkit_feature_list_find(features, "HTTPSByDefault");
+    g_assert_nonnull(httpsByDefault);
+    webkit_settings_set_feature_enabled(webkit_web_view_get_settings(test->m_webView.get()), httpsByDefault, TRUE);
+
+    WebKitNetworkProxySettings* proxySettings = webkit_network_proxy_settings_new(nullptr, nullptr);
+    webkit_network_proxy_settings_add_proxy_for_scheme(proxySettings, "http", makeUTF8CString(kServer->baseURL().string()).legacyCStringPointer());
+    webkit_network_proxy_settings_add_proxy_for_scheme(proxySettings, "https", "http://127.0.0.1:1/");
+    setProxySettings(test, WEBKIT_NETWORK_PROXY_MODE_CUSTOM, proxySettings);
+
+    test->m_policyDecisionResponse = PolicyClientTest::Use;
+    test->loadURI("http://site.example/");
+    test->waitUntilLoadFinished();
+    g_assert_false(test->m_loadFailed);
+    g_assert_cmpstr(webkit_web_view_get_uri(test->m_webView.get()), ==, "http://site.example/");
+    g_assert_cmpint(std::ranges::count(test->m_loadEvents, LoadTrackingTest::ProvisionalLoadStarted), ==, 2);
+
+    setProxySettings(test, WEBKIT_NETWORK_PROXY_MODE_NO_PROXY, nullptr);
+    webkit_network_proxy_settings_free(proxySettings);
+    webkit_settings_set_feature_enabled(webkit_web_view_get_settings(test->m_webView.get()), httpsByDefault, FALSE);
+    webkit_feature_list_unref(features);
+}
+
+static void testGPCDefaultPolicy(PolicyClientTest* test, gconstpointer)
+{
+    GRefPtr defaultPolicies = adoptGRef(webkit_website_policies_new());
+    g_assert_cmpint(WEBKIT_GLOBAL_PRIVACY_CONTROL_POLICY_UNSET, ==, webkit_website_policies_get_global_privacy_control(defaultPolicies.get()));
+
+    // No custom policies.
+    test->loadURI(kServer->getURIForPath("/"));
+    test->waitUntilLoadFinished();
+    GRefPtr value = test->runJavaScriptAndWaitUntilFinished("String(navigator.globalPrivacyControl)", -1, nullptr);
+    GUniquePtr<char> valueString(WebViewTest::javascriptResultToCString(value.get()));
+    g_assert_cmpstr(valueString.get(), ==, "undefined");
+    g_assert_false(gLastRequestReceivedGPCHeader);
+}
+
+static void testGPCCustomPolicies(PolicyClientTest* test, gconstpointer)
+{
+    test->m_policyDecisionResponse = PolicyClientTest::UseWithPolicy;
+
+    // Custom policies with default settings.
+    test->m_websitePolicies = adoptGRef(webkit_website_policies_new());
+    g_assert_cmpint(WEBKIT_GLOBAL_PRIVACY_CONTROL_POLICY_UNSET, ==, webkit_website_policies_get_global_privacy_control(test->m_websitePolicies.get()));
+
+    test->loadURI(kServer->getURIForPath("/"));
+    test->waitUntilLoadFinished();
+    GRefPtr value = test->runJavaScriptAndWaitUntilFinished("String(navigator.globalPrivacyControl)", -1, nullptr);
+    GUniquePtr<char> valueString(WebViewTest::javascriptResultToCString(value.get()));
+    g_assert_cmpstr(valueString.get(), ==, "undefined");
+    g_assert_false(gLastRequestReceivedGPCHeader);
+
+    // Custom policies with GPC enabled.
+    test->m_websitePolicies = adoptGRef(webkit_website_policies_new_with_policies("global-privacy-control", WEBKIT_GLOBAL_PRIVACY_CONTROL_POLICY_ENABLED, nullptr));
+    g_assert_cmpint(WEBKIT_GLOBAL_PRIVACY_CONTROL_POLICY_ENABLED, ==, webkit_website_policies_get_global_privacy_control(test->m_websitePolicies.get()));
+
+    test->loadURI(kServer->getURIForPath("/"));
+    test->waitUntilLoadFinished();
+    value = test->runJavaScriptAndWaitUntilFinished("String(navigator.globalPrivacyControl)", -1, nullptr);
+    valueString.reset(WebViewTest::javascriptResultToCString(value.get()));
+    g_assert_cmpstr(valueString.get(), ==, "true");
+    g_assert_true(gLastRequestReceivedGPCHeader);
+
+    // Custom policies with GPC explicitly disabled.
+    test->m_websitePolicies = adoptGRef(webkit_website_policies_new_with_policies("global-privacy-control", WEBKIT_GLOBAL_PRIVACY_CONTROL_POLICY_DISABLED, nullptr));
+    g_assert_cmpint(WEBKIT_GLOBAL_PRIVACY_CONTROL_POLICY_DISABLED, ==, webkit_website_policies_get_global_privacy_control(test->m_websitePolicies.get()));
+
+    test->loadURI(kServer->getURIForPath("/"));
+    test->waitUntilLoadFinished();
+    value = test->runJavaScriptAndWaitUntilFinished("String(navigator.globalPrivacyControl)", -1, nullptr);
+    valueString.reset(WebViewTest::javascriptResultToCString(value.get()));
+    g_assert_cmpstr(valueString.get(), ==, "false");
+    g_assert_false(gLastRequestReceivedGPCHeader);
 }
 
 void beforeAll()
@@ -425,9 +649,15 @@ void beforeAll()
     kServer->run(serverCallback);
 
     PolicyClientTest::add("WebKitPolicyClient", "navigation-policy", testNavigationPolicy);
+    PolicyClientTest::add("WebKitPolicyClient", "navigation-policy-iframe", testNavigationPolicyWithIframe);
     PolicyClientTest::add("WebKitPolicyClient", "response-policy", testResponsePolicy);
     PolicyClientTest::add("WebKitPolicyClient", "autoplay-policy", testAutoplayPolicy);
     PolicyClientTest::add("WebKitPolicyClient", "custom-user-agent-policy", testCustomUserAgentPolicy);
+    PolicyClientTest::add("WebKitPolicyClient", "upgrade-to-https-policy", testUpgradeToHTTPSPolicy);
+    PolicyClientTest::add("WebKitPolicyClient", "upgrade-to-https-policy-secure-schemes", testUpgradeToHTTPSPolicySecureSchemes);
+    PolicyClientTest::add("WebKitPolicyClient", "https-by-default-setting", testHTTPSByDefaultSetting);
+    PolicyClientTest::add("WebKitPolicyClient", "gpc-default-policy", testGPCDefaultPolicy);
+    PolicyClientTest::add("WebKitPolicyClient", "gpc-custom-policies", testGPCCustomPolicies);
     // WARNING: This test must come last, it uses racey constructs that
     // interfere nondeterminisically with any test running after it.
     // https://bugs.webkit.org/show_bug.cgi?id=213190

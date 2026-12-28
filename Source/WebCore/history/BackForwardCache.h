@@ -29,16 +29,20 @@
 #include <WebCore/BackForwardItemIdentifier.h>
 #include <WebCore/HistoryItem.h>
 #include <wtf/Forward.h>
+#include <wtf/HashSet.h>
 #include <wtf/ListHashSet.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/TZoneMalloc.h>
+#include <wtf/WeakRef.h>
 
 namespace WebCore {
 
 class CachedPage;
+class Frame;
 class LocalFrame;
 class Page;
 
+enum class LoadWillContinueInAnotherProcess : bool;
 enum class PruningReason { None, ProcessSuspended, MemoryPressure, ReachedMaxSize };
 
 class BackForwardCache {
@@ -48,7 +52,7 @@ public:
     // Function to obtain the global back/forward cache.
     WEBCORE_EXPORT static BackForwardCache& singleton();
 
-    bool canCache(Page&) const;
+    bool canCache(Page&, LoadWillContinueInAnotherProcess) const;
 
     // Used when memory is low to prune some cached pages.
     WEBCORE_EXPORT void pruneToSizeNow(unsigned maxSize, PruningReason);
@@ -57,7 +61,7 @@ public:
 
     WEBCORE_EXPORT std::unique_ptr<CachedPage> suspendPage(Page&);
     WEBCORE_EXPORT bool addIfCacheable(HistoryItem&, Page*); // Prunes if maxSize() is exceeded.
-    WEBCORE_EXPORT bool addIfCacheable(BackForwardFrameItemIdentifier, Page&, std::optional<BackForwardItemIdentifier> = std::nullopt);
+    WEBCORE_EXPORT bool addIfCacheable(BackForwardFrameItemIdentifier, Page&, LoadWillContinueInAnotherProcess, std::optional<BackForwardItemIdentifier> = std::nullopt);
     enum class ShouldNotifyClient : bool { No, Yes };
     WEBCORE_EXPORT void remove(BackForwardFrameItemIdentifier, ShouldNotifyClient = ShouldNotifyClient::Yes);
     WEBCORE_EXPORT void remove(HistoryItem&);
@@ -67,19 +71,22 @@ public:
     WEBCORE_EXPORT std::unique_ptr<CachedPage> take(BackForwardFrameItemIdentifier, Page*);
 
     WEBCORE_EXPORT void removeAllItemsForPage(Page&);
+    WEBCORE_EXPORT void removeAllItemsForMainFrame(LocalFrame&);
+    // Does not notify the client of eviction.
+    WEBCORE_EXPORT Vector<BackForwardFrameItemIdentifier> removeItemsContainingFrame(const Frame&);
 
     WEBCORE_EXPORT void clearEntriesForOrigins(const HashSet<Ref<SecurityOrigin>>&);
 
     unsigned pageCount() const { return m_items.size(); }
-    WEBCORE_EXPORT unsigned frameCount() const;
+    NODELETE WEBCORE_EXPORT unsigned frameCount() const;
 
     void markPagesForDeviceOrPageScaleChanged(Page&);
     void markPagesForContentsSizeChanged(Page&);
 #if ENABLE(VIDEO)
-    void markPagesForCaptionPreferencesChanged();
+    NODELETE void markPagesForCaptionPreferencesChanged();
 #endif
 
-    WEBCORE_EXPORT bool NODELETE isInBackForwardCache(BackForwardFrameItemIdentifier) const;
+    NODELETE WEBCORE_EXPORT bool isInBackForwardCache(BackForwardFrameItemIdentifier) const;
     bool hasCachedPageExpired(BackForwardFrameItemIdentifier) const;
 
 private:
@@ -87,7 +94,7 @@ private:
     ~BackForwardCache() = delete; // Make sure nobody accidentally calls delete -- WebCore does not delete singletons.
 
     enum class ForceSuspension : bool { No, Yes };
-    std::unique_ptr<CachedPage> trySuspendPage(Page&, ForceSuspension);
+    std::unique_ptr<CachedPage> trySuspendPage(Page&, ForceSuspension, LoadWillContinueInAnotherProcess);
     void prune(PruningReason);
     void dump() const;
 

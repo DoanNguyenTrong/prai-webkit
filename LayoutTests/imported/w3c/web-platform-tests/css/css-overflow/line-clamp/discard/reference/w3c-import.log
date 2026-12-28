@@ -10,11 +10,15 @@ Do NOT modify or remove this file.
 ------------------------------------------------------------------------
 Properties requiring vendor prefixes:
 None
-Property values requiring vendor prefixes:
-None
 ------------------------------------------------------------------------
 List of files:
 /LayoutTests/imported/w3c/web-platform-tests/css/css-overflow/line-clamp/discard/reference/discard-multicol-001-ref.html
 /LayoutTests/imported/w3c/web-platform-tests/css/css-overflow/line-clamp/discard/reference/discard-multicol-002-ref.html
 /LayoutTests/imported/w3c/web-platform-tests/css/css-overflow/line-clamp/discard/reference/discard-multicol-003-ref.html
 /LayoutTests/imported/w3c/web-platform-tests/css/css-overflow/line-clamp/discard/reference/discard-multicol-004-ref.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-overflow/line-clamp/discard/reference/discard-multicol-013-ref.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-overflow/line-clamp/discard/reference/discard-multicol-014-ref.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-overflow/line-clamp/discard/reference/discard-multicol-015-ref.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-overflow/line-clamp/discard/reference/discard-multicol-016-ref.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-overflow/line-clamp/discard/reference/discard-multicol-017-ref.html
+/LayoutTests/imported/w3c/web-platform-tests/css/css-overflow/line-clamp/discard/reference/discard-multicol-dynamic-002-ref.html

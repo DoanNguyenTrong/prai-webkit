@@ -33,6 +33,13 @@
 - (IBAction)toggleContinuousSpellChecking:(id)sender;
 @end
 
+#if PLATFORM(MAC)
+@interface WKWebView (Internal_RubberBandingBehavior)
+@property (nonatomic, setter=_setAlwaysBounceVertical:) BOOL _alwaysBounceVertical;
+@property (nonatomic, setter=_setAlwaysBounceHorizontal:) BOOL _alwaysBounceHorizontal;
+@end
+#endif
+
 @interface TestRunnerWKWebView : WKWebView
 
 #if PLATFORM(IOS_FAMILY)
@@ -101,6 +108,10 @@
 #if ENABLE(MODEL_ELEMENT_IMMERSIVE)
 @property (nonatomic, assign) BOOL shouldAcceptImmersiveEnvironmentRequests;
 #endif
+
+// Drives this view's fake _WKTranslationDelegate. One of "immediate", "async", "reverse", "fail",
+// "delayed", "hang", or "drop". Anything else, including the default, translates immediately.
+@property (nonatomic, copy) NSString *announcementTranslationMode;
 
 - (void)dismissActiveMenu;
 - (void)resetInteractionCallbacks;

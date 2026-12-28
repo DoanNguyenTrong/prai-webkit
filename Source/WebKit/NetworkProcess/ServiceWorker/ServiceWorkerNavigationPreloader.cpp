@@ -51,10 +51,10 @@ ServiceWorkerNavigationPreloader::ServiceWorkerNavigationPreloader(NetworkSessio
     : m_session(session)
     , m_parameters(WTF::move(parameters))
     , m_state(state)
+    , m_requestIncludesCredentials(m_parameters.storedCredentialsPolicy == StoredCredentialsPolicy::Use ? IncludesCredentials::Yes : IncludesCredentials::No)
     , m_shouldCaptureExtraNetworkLoadMetrics(shouldCaptureExtraNetworkLoadMetrics)
     , m_startTime(MonotonicTime::now())
 {
-    relaxAdoptionRequirement();
     RELEASE_LOG(ServiceWorker, "ServiceWorkerNavigationPreloader::ServiceWorkerNavigationPreloader %p", this);
     start();
 }
@@ -73,7 +73,7 @@ void ServiceWorkerNavigationPreloader::start()
 
     if (RefPtr cache = session->cache()) {
         NetworkCache::GlobalFrameID globalID { *m_parameters.webPageProxyID, *m_parameters.webPageID, *m_parameters.webFrameID };
-        cache->retrieve(m_parameters.request, globalID, m_parameters.isNavigatingToAppBoundDomain, m_parameters.allowPrivacyProxy, m_parameters.advancedPrivacyProtections, [weakThis = WeakPtr { *this }](auto&& entry, auto&&) mutable {
+        cache->retrieve(m_parameters.request, m_parameters.storedCredentialsPolicy, globalID, m_parameters.isNavigatingToAppBoundDomain, m_parameters.allowPrivacyProxy, m_parameters.advancedPrivacyProtections, [weakThis = WeakPtr { *this }](auto&& entry, auto&&) mutable {
             RefPtr protectedThis = weakThis.get();
             if (!protectedThis || protectedThis->m_isCancelled)
                 return;
@@ -121,27 +121,25 @@ void ServiceWorkerNavigationPreloader::cancel()
 void ServiceWorkerNavigationPreloader::loadWithCacheEntry(NetworkCache::Entry& entry)
 {
     didReceiveResponse(ResourceResponse { entry.response() }, PrivateRelayed::No, [body = RefPtr { entry.buffer() }, weakThis = WeakPtr { *this }](auto) mutable {
-        if (!weakThis || weakThis->m_isCancelled)
+        RefPtr protectedThis = weakThis;
+        if (!protectedThis || protectedThis->m_isCancelled)
             return;
 
-        if (body) {
-            weakThis->didReceiveBuffer(body.releaseNonNull());
-            if (!weakThis)
-                return;
-        }
+        if (body)
+            protectedThis->didReceiveBuffer(body.releaseNonNull());
 
         NetworkLoadMetrics networkLoadMetrics;
         networkLoadMetrics.markComplete();
         networkLoadMetrics.responseBodyBytesReceived = 0;
         networkLoadMetrics.responseBodyDecodedSize = 0;
-        if (weakThis->shouldCaptureExtraNetworkLoadMetrics()) {
+        if (protectedThis->shouldCaptureExtraNetworkLoadMetrics()) {
             auto additionalMetrics = WebCore::AdditionalNetworkLoadMetricsForWebInspector::create();
             additionalMetrics->requestHeaderBytesSent = 0;
             additionalMetrics->requestBodyBytesSent = 0;
             additionalMetrics->responseHeaderBytesReceived = 0;
             networkLoadMetrics.additionalNetworkLoadMetricsForWebInspector = WTF::move(additionalMetrics);
         }
-        weakThis->didFinishLoading(networkLoadMetrics);
+        protectedThis->didFinishLoading(networkLoadMetrics);
     });
     didComplete();
 }
@@ -163,8 +161,8 @@ void ServiceWorkerNavigationPreloader::willSendRedirectedRequest(ResourceRequest
 {
     didReceiveResponse(WTF::move(response), PrivateRelayed::No, [weakThis = WeakPtr { *this }, completionHandler = WTF::move(completionHandler)](auto) mutable {
         completionHandler({ });
-        if (weakThis)
-            weakThis->didComplete();
+        if (RefPtr protectedThis = weakThis)
+            protectedThis->didComplete();
     });
 }
 
@@ -186,6 +184,7 @@ void ServiceWorkerNavigationPreloader::didReceiveResponse(ResourceResponse&& res
 
     m_response = WTF::move(response);
     m_response.setRedirected(false);
+    m_response.setRequestIncludesCredentials(m_requestIncludesCredentials);
     m_responseCompletionHandler = WTF::move(completionHandler);
 
     if (auto callback = std::exchange(m_responseCallback, { }))

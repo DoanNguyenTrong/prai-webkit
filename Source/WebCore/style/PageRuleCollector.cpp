@@ -35,13 +35,12 @@
 #include "UserAgentStyle.h"
 #include <ranges>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
-static inline bool NODELETE comparePageRules(const StyleRulePage& r1, const StyleRulePage& r2)
-{
-    return r1.selector().specificityForPage() < r2.selector().specificityForPage();
-}
+struct MatchedPageRule {
+    Ref<StyleRulePage> rule;
+    unsigned specificity;
+};
 
 bool PageRuleCollector::isLeftPage(int pageIndex) const
 {
@@ -67,31 +66,14 @@ void PageRuleCollector::matchAllPageRules(int pageIndex)
     auto isFirst = isFirstPage(pageIndex);
     auto page = pageName(pageIndex);
 
-    matchPageRules(protect(UserAgentStyle::defaultPrintStyle), isLeft, isFirst, page);
+    matchPageRules(UserAgentStyle::sheets().defaultPrintStyle.get(), isLeft, isFirst, page);
     matchPageRules(protect(m_ruleSets.userStyle()), isLeft, isFirst, page);
     // Only consider the global author RuleSet for @page rules, as per the HTML5 spec.
     if (m_ruleSets.isAuthorStyleDefined())
         matchPageRules(protect(&m_ruleSets.authorStyle()), isLeft, isFirst, page);
 }
 
-void PageRuleCollector::matchPageRules(RuleSet* rules, bool isLeftPage, bool isFirstPage, const WTF::String& pageName)
-{
-    if (!rules)
-        return;
-
-    Vector<Ref<StyleRulePage>> matchedPageRules;
-    matchPageRulesForList(matchedPageRules, rules->pageRules(), isLeftPage, isFirstPage, pageName);
-    if (matchedPageRules.isEmpty())
-        return;
-
-    std::ranges::stable_sort(matchedPageRules, comparePageRules);
-
-    m_result->authorDeclarations.appendContainerWithMapping(matchedPageRules, [](auto& pageRule) {
-        return MatchedProperties { pageRule->properties() };
-    });
-}
-
-static bool NODELETE checkPageSelectorComponents(const CSSSelector& selector, bool isLeftPage, bool isFirstPage, const WTF::String& pageName)
+NODELETE static bool checkPageSelectorComponents(const CSSSelector& selector, bool isLeftPage, bool isFirstPage, const WTF::String& pageName)
 {
     for (const CSSSelector* component = &selector; component; component = component->precedingInComplexSelector()) {
         if (component->match() == CSSSelector::Match::Tag) {
@@ -111,10 +93,21 @@ static bool NODELETE checkPageSelectorComponents(const CSSSelector& selector, bo
     return true;
 }
 
-void PageRuleCollector::matchPageRulesForList(Vector<Ref<StyleRulePage>>& matchedRules, const Vector<Ref<StyleRulePage>>& rules, bool isLeftPage, bool isFirstPage, const WTF::String& pageName)
+static std::optional<unsigned> matchingSpecificity(const StyleRulePage& rule, bool isLeftPage, bool isFirstPage, const WTF::String& pageName)
+{
+    std::optional<unsigned> specificity;
+    for (auto& selector : rule.selectorList()) {
+        if (checkPageSelectorComponents(selector, isLeftPage, isFirstPage, pageName))
+            specificity = std::max(specificity.value_or(0), selector.specificityForPage());
+    }
+    return specificity;
+}
+
+static void matchPageRulesForList(Vector<MatchedPageRule>& matchedRules, const Vector<Ref<StyleRulePage>>& rules, bool isLeftPage, bool isFirstPage, const WTF::String& pageName)
 {
     for (auto& rule : rules) {
-        if (!checkPageSelectorComponents(rule->selector(), isLeftPage, isFirstPage, pageName))
+        auto specificity = matchingSpecificity(rule, isLeftPage, isFirstPage, pageName);
+        if (!specificity)
             continue;
 
         // If the rule has no properties to apply, then ignore it.
@@ -123,9 +116,25 @@ void PageRuleCollector::matchPageRulesForList(Vector<Ref<StyleRulePage>>& matche
             continue;
 
         // Add this rule to our list of matched rules.
-        matchedRules.append(rule);
+        matchedRules.append({ rule, *specificity });
     }
 }
 
-} // namespace Style
-} // namespace WebCore
+void PageRuleCollector::matchPageRules(RuleSet* rules, bool isLeftPage, bool isFirstPage, const WTF::String& pageName)
+{
+    if (!rules)
+        return;
+
+    Vector<MatchedPageRule> matchedPageRules;
+    matchPageRulesForList(matchedPageRules, rules->pageRules(), isLeftPage, isFirstPage, pageName);
+    if (matchedPageRules.isEmpty())
+        return;
+
+    std::ranges::stable_sort(matchedPageRules, { }, &MatchedPageRule::specificity);
+
+    m_result->authorDeclarations.appendContainerWithMapping(matchedPageRules, [](auto& matchedRule) {
+        return MatchedProperties { matchedRule.rule->properties() };
+    });
+}
+
+} // namespace WebCore::Style

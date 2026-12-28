@@ -30,16 +30,16 @@
 #include <optional>
 #include <wtf/Forward.h>
 
-namespace JSC { namespace Yarr {
+namespace JSC::Yarr {
 
 struct CharacterClass;
 struct ClassSet;
 enum class CompileMode : uint8_t;
 
-JS_EXPORT_PRIVATE std::optional<BuiltInCharacterClassID> unicodeMatchPropertyValue(WTF::String, WTF::String);
-JS_EXPORT_PRIVATE std::optional<BuiltInCharacterClassID> unicodeMatchProperty(WTF::String, CompileMode);
+JS_EXPORT_PRIVATE std::optional<BuiltInCharacterClassID> unicodeMatchPropertyValue(StringImpl*, StringImpl*);
+JS_EXPORT_PRIVATE std::optional<BuiltInCharacterClassID> unicodeMatchProperty(StringImpl*, CompileMode);
 
 std::unique_ptr<CharacterClass> createUnicodeCharacterClassFor(BuiltInCharacterClassID);
-JS_EXPORT_PRIVATE bool NODELETE characterClassMayContainStrings(BuiltInCharacterClassID unicodeClassID);
+NODELETE JS_EXPORT_PRIVATE bool characterClassMayContainStrings(BuiltInCharacterClassID unicodeClassID);
 
-} } // namespace JSC::Yarr
+} // namespace JSC::Yarr

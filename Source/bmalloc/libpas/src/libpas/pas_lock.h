@@ -163,9 +163,15 @@ static inline void pas_lock_testing_assert_held(pas_lock* lock)
         os_unfair_lock_assert_owner(&lock->lock);
 }
 
+static inline void pas_lock_testing_assert_not_held(pas_lock* lock)
+{
+    if (PAS_ENABLE_TESTING)
+        os_unfair_lock_assert_not_owner(&lock->lock);
+}
+
 PAS_END_EXTERN_C;
 
-#elif PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD)
+#else /* !PAS_OS(DARWIN) */
 
 PAS_BEGIN_EXTERN_C;
 
@@ -188,8 +194,8 @@ static inline void pas_lock_construct_disabled(pas_lock* lock)
     pas_zero_memory(lock, sizeof(pas_lock));
 }
 
-PAS_API PAS_NEVER_INLINE void pas_lock_lock_slow(pas_lock* lock, unsigned expected);
-PAS_API PAS_NEVER_INLINE void pas_lock_unlock_slow(pas_lock* lock);
+PAS_BEXPORT PAS_NEVER_INLINE void pas_lock_lock_slow(pas_lock* lock, unsigned expected);
+PAS_BEXPORT PAS_NEVER_INLINE void pas_lock_unlock_slow(pas_lock* lock);
 
 static inline void pas_lock_lock(pas_lock* lock)
 {
@@ -200,7 +206,6 @@ static inline void pas_lock_lock(pas_lock* lock)
 
     pas_race_test_will_lock(lock);
 
-    /* Fast path: Try to acquire 0 -> 1 */
     if (PAS_UNLIKELY(!__atomic_compare_exchange_n(&lock->futex, &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)))
         pas_lock_lock_slow(lock, expected);
 
@@ -230,7 +235,6 @@ static inline void pas_lock_unlock(pas_lock* lock)
 
     pas_race_test_will_unlock(lock);
 
-    /* If we had no waiters (state was 1), just unlock to 0 */
     if (PAS_UNLIKELY(__atomic_fetch_sub(&lock->futex, 1, __ATOMIC_RELEASE) != 1))
         pas_lock_unlock_slow(lock);
 }
@@ -246,11 +250,15 @@ static inline void pas_lock_testing_assert_held(pas_lock* lock)
         PAS_TESTING_ASSERT(__atomic_load_n(&lock->futex, __ATOMIC_RELAXED) != 0);
 }
 
+/* The futex does not record its owner, so a lock some other thread holds looks the same. */
+static inline void pas_lock_testing_assert_not_held(pas_lock* lock)
+{
+    PAS_UNUSED_PARAM(lock);
+}
+
 PAS_END_EXTERN_C;
 
-#else
-#error "No pas_lock implementation found"
-#endif
+#endif /* PAS_OS(DARWIN) */
 
 PAS_BEGIN_EXTERN_C;
 
@@ -285,6 +293,11 @@ PAS_BEGIN_EXTERN_C;
     PAS_UNUSED static inline void name##_lock_testing_assert_held(void) \
     { \
         pas_lock_testing_assert_held(&name##_lock); \
+    } \
+    \
+    PAS_UNUSED static inline void name##_lock_testing_assert_not_held(void) \
+    { \
+        pas_lock_testing_assert_not_held(&name##_lock); \
     } \
     \
     PAS_UNUSED static inline void name##_lock_lock_conditionally(pas_lock_hold_mode hold_mode) \

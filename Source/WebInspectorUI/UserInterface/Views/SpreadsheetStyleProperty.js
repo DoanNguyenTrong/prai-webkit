@@ -82,6 +82,20 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
         }
     }
 
+    // Static
+
+    static calculateDuplicateProperties(enabledProperties)
+    {
+        let duplicateProperties = new Set;
+        let lastPropertyForName = new Map;
+        for (let property of enabledProperties) {
+            if (lastPropertyForName.has(property.name))
+                duplicateProperties.add(lastPropertyForName.get(property.name));
+            lastPropertyForName.set(property.name, property);
+        }
+        return duplicateProperties;
+    }
+
     // Public
 
     get element() { return this._element; }
@@ -262,27 +276,14 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
         this.updateStatus();
     }
 
-    updateStatus()
+    updateStatus({duplicateProperties} = {})
     {
-        let duplicatePropertyExistsBelow = (cssProperty) => {
-            let propertyFound = false;
-
-            for (let property of this._property.ownerStyle.enabledProperties) {
-                if (property === cssProperty)
-                    propertyFound = true;
-                else if (property.name === cssProperty.name && propertyFound)
-                    return true;
-            }
-
-            return false;
-        };
-
         let classNames = [WI.SpreadsheetStyleProperty.StyleClassName];
         let elementTitle = "";
 
         if (this._property.overridden) {
             if (!this._jumpToEffectivePropertyButton && this._delegate && this._delegate.spreadsheetStylePropertySelectByProperty && WI.settings.experimentalEnableStylesJumpToEffective.value) {
-                console.assert(this._property.overridingProperty, `Overridden property is missing overridingProperty: ${this._property.formattedText}`);
+                console.assert(this._property.overridingProperty, this._property);
                 if (this._property.overridingProperty) {
                     this._jumpToEffectivePropertyButton = WI.createGoToArrowButton();
                     this._jumpToEffectivePropertyButton.classList.add("select-effective-property");
@@ -298,7 +299,9 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
             }
 
             classNames.push("overridden");
-            if (duplicatePropertyExistsBelow(this._property)) {
+
+            duplicateProperties ||= WI.SpreadsheetStyleProperty.calculateDuplicateProperties(this._property.ownerStyle.enabledProperties);
+            if (duplicateProperties.has(this._property)) {
                 classNames.push("has-warning");
                 elementTitle = WI.UIString("Duplicate property");
             }
@@ -322,6 +325,9 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
                 classNames.push("invalid-value");
                 elementTitle = WI.UIString("Unsupported property value");
             }
+        } else if (this._property.name === "flow-tolerance") {
+            classNames.push("has-warning", "deprecated-name");
+            elementTitle = WI.UIString("\u0022%s\u0022 is deprecated. Use \u0022%s\u0022 instead.").format("flow-tolerance", "fit-tolerance");
         }
 
         if (!this._property.enabled)
@@ -398,11 +404,12 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
 
     spreadsheetTextFieldDidCommit(textField, {direction})
     {
-        let willRemoveProperty = false;
         let isEditingName = textField === this._nameTextField;
+        let willMoveToName = direction === "backward" && !isEditingName;
+        let willMoveToValue = direction === "forward" && isEditingName && !!this._property.name;
+        let willRemoveProperty = !willMoveToName && !willMoveToValue && (!this._property.name || !this._property.rawValue);
 
-        if (!this._property.name || (!this._property.rawValue && !isEditingName && direction === "forward"))
-            willRemoveProperty = true;
+        this._addCSSDocumentationButton();
 
         if (!isEditingName && !willRemoveProperty)
             this._renderValue(this._property.rawValue);
@@ -410,39 +417,48 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
         this._cssDocumentationPopover?.dismiss();
         this._cssDocumentationPopover = null;
 
-        if (direction === "forward") {
-            if (isEditingName && !willRemoveProperty) {
-                // Move focus from the name to the value.
-                this._valueTextField.startEditing();
-                return;
-            }
-        } else {
-            if (!isEditingName) {
-                // Move focus from the value to the name.
-                this._nameTextField.startEditing();
-                return;
-            }
+        if (willMoveToValue) {
+            this._markUndoableStateIfEditingExistingProperty();
+            // Move focus from the name to the value.
+            this._valueTextField.startEditing();
+            return;
         }
+
+        if (willMoveToName) {
+            this._markUndoableStateIfEditingExistingProperty();
+            // Move focus from the value to the name.
+            this._nameTextField.startEditing();
+            return;
+        }
+
+        if (willRemoveProperty) {
+            if (typeof this._delegate.spreadsheetStylePropertyFocusMoved === "function")
+                this._delegate.spreadsheetStylePropertyFocusMoved(this, {direction, willRemoveProperty});
+
+            this._removeAndMarkUndoableState();
+            return;
+        }
+
+        this._property.isNewProperty = false;
+        this._markUndoableState();
 
         if (typeof this._delegate.spreadsheetStylePropertyFocusMoved === "function") {
             // Move focus away from the current property, to the next or previous one, if exists, or to the next or previous rule, if exists.
             this._delegate.spreadsheetStylePropertyFocusMoved(this, {direction, willRemoveProperty});
         }
-
-        if (willRemoveProperty)
-            this.remove();
     }
 
-    spreadsheetTextFieldDidBlur(textField, event, changed)
+    spreadsheetTextFieldDidBlur(textField, event)
     {
         this._addCSSDocumentationButton();
 
         let focusedOutsideThisProperty = event.relatedTarget !== this._nameElement && event.relatedTarget !== this._valueElement;
         if (focusedOutsideThisProperty) {
             if (!this._nameTextField.value.trim() || !this._valueTextField.value.trim()) {
-                this.remove();
+                this._removeAndMarkUndoableState();
                 return;
             }
+
             this._property.isNewProperty = false;
         }
 
@@ -452,10 +468,10 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
         if (typeof this._delegate.spreadsheetStylePropertyFocusMoved === "function")
             this._delegate.spreadsheetStylePropertyFocusMoved(this, {direction: null});
 
-        if (changed) {
-            let target = WI.assumingMainTarget();
-            WI.domUndoCoordinator.markUndoableState(target);
-        }
+        if (focusedOutsideThisProperty)
+            this._markUndoableState();
+        else
+            this._markUndoableStateIfEditingExistingProperty();
     }
 
     spreadsheetTextFieldDidBackspace(textField)
@@ -469,9 +485,14 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
     spreadsheetTextFieldDidPressEsc(textField, textBeforeEditing)
     {
         let isNewProperty = !textBeforeEditing;
-        if (isNewProperty)
-            this.remove();
-        else if (this._delegate.spreadsheetStylePropertyDidPressEsc)
+        if (isNewProperty) {
+            this._removeAndMarkUndoableState();
+            return;
+        }
+
+        this._markUndoableState();
+
+        if (this._delegate.spreadsheetStylePropertyDidPressEsc)
             this._delegate.spreadsheetStylePropertyDidPressEsc(this);
     }
 
@@ -483,6 +504,15 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
     }
 
     // InlineSwatch delegate
+
+    inlineSwatchWillDeactivate(inlineSwatch)
+    {
+        if (this._activeInlineSwatch !== inlineSwatch)
+            return;
+
+        this._activeInlineSwatch = null;
+        this._markUndoableState();
+    }
 
     inlineSwatchGetColorVariables(inlineSwatch)
     {
@@ -525,7 +555,25 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
     _toggle()
     {
         this._property.commentOut(this.property.enabled);
+        this._markUndoableState();
         this.update();
+    }
+
+    _markUndoableState()
+    {
+        this._property.ownerStyle?.markUndoableState();
+    }
+
+    _markUndoableStateIfEditingExistingProperty()
+    {
+        if (!this._property.isNewProperty && this._property.name && this._property.rawValue)
+            this._markUndoableState();
+    }
+
+    _removeAndMarkUndoableState(replacement = null)
+    {
+        this.remove(replacement);
+        this._markUndoableState();
     }
 
     _select()
@@ -674,6 +722,9 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
 
             innerElement.textContent = value;
             this._handleValueChange();
+
+            if (this._activeInlineSwatch !== swatch)
+                this._markUndoableState();
         }, this);
 
         swatch.addEventListener(WI.InlineSwatch.Event.Activated, function(event) {
@@ -708,7 +759,7 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
             tokens = this._addColorTokens(tokens);
         }
 
-        if (this._property.isVariable || WI.CSSKeywordCompletions.isTimingFunctionAwareProperty(this._property.name)) {
+        if (this._property.isVariable || WI.CSSKeywordCompletions.isEasingAwareProperty(this._property.name)) {
             tokens = this._addTimingFunctionTokens(tokens, "cubic-bezier");
             tokens = this._addTimingFunctionTokens(tokens, "linear");
             tokens = this._addTimingFunctionTokens(tokens, "spring");
@@ -1063,7 +1114,7 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
 
     _resolveVariables(cssText)
     {
-        return cssText.replace(/var\(--[^\)]+\)/g, (match) => this._property.ownerStyle.nodeStyles.computedStyle.resolveVariableValue(match) || match);
+        return cssText.replace(/var\(--[^)]+\)/g, (match) => this._property.ownerStyle.nodeStyles.computedStyle.resolveVariableValue(match) || match);
     }
 
     _handleNameChange()
@@ -1098,7 +1149,8 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
 
         event.preventDefault();
 
-        this.remove(text);
+        this._nameTextField.stopEditing();
+        this._removeAndMarkUndoableState(text);
 
         if (this._delegate.spreadsheetStylePropertyAddBlankPropertySoon) {
             this._delegate.spreadsheetStylePropertyAddBlankPropertySoon(this, {
@@ -1182,14 +1234,6 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
                 if (ownerRule)
                     ownerStyleSheet = ownerRule.ownerStyleSheet;
             }
-            if (ownerStyleSheet) {
-                if (ownerStyleSheet.url)
-                    return absoluteURL(url, ownerStyleSheet.url);
-
-                let parentFrame = ownerStyleSheet.parentFrame;
-                if (parentFrame)
-                    return absoluteURL(url, parentFrame.url);
-            }
 
             let node = ownerStyle.node;
             if (!node) {
@@ -1202,6 +1246,11 @@ WI.SpreadsheetStyleProperty = class SpreadsheetStyleProperty extends WI.Object
                 if (nodeStyles)
                     node = nodeStyles.node;
             }
+
+            let baseURL = ownerStyleSheet?.baseURLForNode(node);
+            if (baseURL)
+                return absoluteURL(url, baseURL);
+
             if (node) {
                 let ownerDocument = node.ownerDocument;
                 if (ownerDocument)

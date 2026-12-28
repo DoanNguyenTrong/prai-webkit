@@ -48,7 +48,7 @@
 #include <cstdlib>
 #include <wtf/text/StringBuilder.h>
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 class StrengthReductionPhase : public Phase {
     static constexpr bool verbose = false;
@@ -81,7 +81,7 @@ public:
     }
 
 private:
-    static bool NODELETE foldPurifyNaN(Edge& edge)
+    NODELETE static bool foldPurifyNaN(Edge& edge)
     {
         if (edge->op() == PurifyNaN) {
             edge = edge->child1();
@@ -90,7 +90,7 @@ private:
         return false;
     }
 
-    static bool NODELETE foldPurifyNaNOnBinary(Node* node)
+    NODELETE static bool foldPurifyNaNOnBinary(Node* node)
     {
         bool result = false;
         if (node->isBinaryUseKind(DoubleRepUse)) {
@@ -100,11 +100,48 @@ private:
         return result;
     }
 
-    static bool NODELETE foldPurifyNaNOnUnary(Node* node)
+    NODELETE static bool foldPurifyNaNOnUnary(Node* node)
     {
         if (node->child1().useKind() == DoubleRepUse)
             return foldPurifyNaN(node->child1());
         return false;
+    }
+
+    // Only the CPS run, which directly follows BackwardsPropagation, can trust use flags. Later phases,
+    // starting with ConstantFolding, insert arithmetic without them, which would look truncatable.
+    bool hasBytecodeUseFlags() const
+    {
+        return m_graph.m_form != SSA;
+    }
+
+    bool relaxArithMode(Arith::Mode relaxedMode)
+    {
+        ASSERT(relaxedMode == Arith::Unchecked || relaxedMode == Arith::CheckOverflow);
+        Arith::Mode mode = m_node->arithMode();
+        if (mode != Arith::CheckOverflowAndNegativeZero && !(mode == Arith::CheckOverflow && relaxedMode == Arith::Unchecked))
+            return false;
+        m_node->setArithMode(relaxedMode);
+        m_changed = true;
+        return true;
+    }
+
+    void relaxDivOrModArithMode()
+    {
+        if (!hasBytecodeUseFlags())
+            return;
+        bool isInt32Operation = m_node->isBinaryInt32UseKind();
+        bool isInt52Operation = m_node->isBinaryUseKind(Int52RepUse);
+        if (!isInt32Operation && !isInt52Operation)
+            return;
+
+        // Even on integer operands, div and mod can produce fractions, NaN, and -0, so truncation
+        // alone does not make an unchecked result correct.
+        NodeFlags flags = m_node->arithNodeFlags();
+        if ((isInt52Operation || bytecodeCanTruncateInteger(flags)) && bytecodeCanIgnoreNaNAndInfinity(flags) && bytecodeCanIgnoreNegativeZero(flags)) {
+            if (relaxArithMode(Arith::Unchecked))
+                m_node->clearFlags(NodeMustGenerate);
+        } else if (bytecodeCanIgnoreNegativeZero(flags))
+            relaxArithMode(Arith::CheckOverflow);
     }
 
     void handleNode()
@@ -112,7 +149,6 @@ private:
         switch (m_node->op()) {
         case Branch:
         case PurifyNaN:
-        case DoubleAsInt32:
         case ValueToInt32:
         case GlobalIsNaN:
         case NumberIsNaN:
@@ -128,10 +164,42 @@ private:
         case ArithFloor:
         case ArithCeil:
         case ArithTrunc:
+        case ArithSign:
         case ArithSqrt:
-        case ArithAbs:
-        case ArithNegate:
         case ArithUnary: {
+            if (foldPurifyNaNOnUnary(m_node))
+                m_changed = true;
+            break;
+        }
+
+        case DoubleAsInt32: {
+            if (hasBytecodeUseFlags() && bytecodeCanIgnoreNegativeZero(m_node->arithNodeFlags()))
+                relaxArithMode(Arith::CheckOverflow);
+            if (foldPurifyNaNOnUnary(m_node))
+                m_changed = true;
+            break;
+        }
+
+        case ArithAbs: {
+            if (hasBytecodeUseFlags() && isInt32(m_node->child1().useKind()) && bytecodeCanTruncateInteger(m_node->arithNodeFlags())) {
+                if (relaxArithMode(Arith::Unchecked))
+                    m_node->clearFlags(NodeMustGenerate);
+            }
+            if (foldPurifyNaNOnUnary(m_node))
+                m_changed = true;
+            break;
+        }
+
+        case ArithNegate: {
+            if (hasBytecodeUseFlags()) {
+                NodeFlags flags = m_node->arithNodeFlags();
+                UseKind useKind = m_node->child1().useKind();
+                if (isInt32(useKind) && bytecodeCanTruncateInteger(flags)) {
+                    if (relaxArithMode(Arith::Unchecked))
+                        m_node->clearFlags(NodeMustGenerate);
+                } else if ((isInt32(useKind) || useKind == Int52RepUse) && bytecodeCanIgnoreNegativeZero(flags))
+                    relaxArithMode(Arith::CheckOverflow);
+            }
             if (foldPurifyNaNOnUnary(m_node))
                 m_changed = true;
             break;
@@ -185,10 +253,14 @@ private:
             break;
             
         case ArithAdd:
+            if (hasBytecodeUseFlags() && m_node->isBinaryInt32UseKind() && bytecodeCanTruncateInteger(m_node->arithNodeFlags())) {
+                if (relaxArithMode(Arith::Unchecked))
+                    m_node->clearFlags(NodeMustGenerate);
+            }
             handleCommutativity();
             if (foldPurifyNaNOnBinary(m_node))
                 m_changed = true;
-            
+
             if (m_node->child2()->isInt32Constant() && !m_node->child2()->asInt32()) {
                 convertToIdentityOverChild1();
                 break;
@@ -199,13 +271,23 @@ private:
         case ValueBitOr:
         case ValueBitAnd:
         case ValueBitXor: {
-            // FIXME: we should maybe support the case where one operand is always HeapBigInt and the other is always BigInt32?
-            if (m_node->binaryUseKind() == AnyBigIntUse || m_node->binaryUseKind() == BigInt32Use || m_node->binaryUseKind() == HeapBigIntUse)
+            if (m_node->binaryUseKind() == HeapBigIntUse)
                 handleCommutativity();
             break;
         }
 
         case ArithMul: {
+            if (hasBytecodeUseFlags()) {
+                NodeFlags flags = m_node->arithNodeFlags();
+                bool canTruncate = bytecodeCanTruncateInteger(flags) && m_graph.mulProductIsExact(m_node);
+                if (m_node->isBinaryInt32UseKind() && canTruncate) {
+                    if (relaxArithMode(Arith::Unchecked))
+                        m_node->clearFlags(NodeMustGenerate);
+                } else if ((m_node->isBinaryInt32UseKind() || m_node->isBinaryUseKind(Int52RepUse))
+                    && (bytecodeCanIgnoreNegativeZero(flags) || m_node->child1().node() == m_node->child2().node()))
+                    relaxArithMode(Arith::CheckOverflow);
+            }
+
             handleCommutativity();
             if (foldPurifyNaNOnBinary(m_node))
                 m_changed = true;
@@ -221,9 +303,7 @@ private:
                     child2.setNode(m_node->child1().node());
                     m_changed = true;
                     break;
-#if USE(JSVALUE64)
                 case Int52RepUse:
-#endif
                 case Int32Use:
                     // For integers, we can only convert compatible modes.
                     // ArithAdd does handle do negative zero check for example.
@@ -241,6 +321,11 @@ private:
             break;
         }
         case ArithSub: {
+            if (hasBytecodeUseFlags() && m_node->isBinaryInt32UseKind() && bytecodeCanTruncateInteger(m_node->arithNodeFlags())) {
+                if (relaxArithMode(Arith::Unchecked))
+                    m_node->clearFlags(NodeMustGenerate);
+            }
+
             if (foldPurifyNaNOnBinary(m_node))
                 m_changed = true;
 
@@ -281,6 +366,8 @@ private:
             break;
 
         case ArithMod: {
+            relaxDivOrModArithMode();
+
             if (foldPurifyNaNOnBinary(m_node))
                 m_changed = true;
 
@@ -317,6 +404,8 @@ private:
         }
 
         case ArithDiv: {
+            relaxDivOrModArithMode();
+
             if (foldPurifyNaNOnBinary(m_node))
                 m_changed = true;
 
@@ -336,6 +425,28 @@ private:
                     break;
                 }
             }
+            break;
+        }
+
+        case NewTypedArray:
+        case NewTypedArrayBuffer: {
+            if (!(m_node->flags() & NodeMustGenerate))
+                break;
+            if (m_node->child1().useKind() != Int32Use && m_node->child1().useKind() != Int52RepUse)
+                break;
+            if (!m_node->child1()->isAnyIntConstant())
+                break;
+
+            // Only a length that cannot throw a RangeError lets an unused allocation be removed.
+            int64_t length = m_node->child1()->asAnyInt();
+            if (length < 0)
+                break;
+            size_t elementByteSize = m_node->op() == NewTypedArray ? elementSize(m_node->typedArrayType()) : 1;
+            if (static_cast<uint64_t>(length) > MAX_ARRAY_BUFFER_SIZE / elementByteSize)
+                break;
+
+            m_node->clearFlags(NodeMustGenerate);
+            m_changed = true;
             break;
         }
 
@@ -370,6 +481,8 @@ private:
             if (m_node->op() == ValueRep) {
                 if (foldPurifyNaNOnUnary(m_node))
                     m_changed = true;
+                if (m_node->valueRepBoxesIntegralDoubleAsInt32())
+                    break;
             }
             
             // The only speculation that we would do beyond validating that we have a type that
@@ -482,13 +595,15 @@ private:
         // https://bugs.webkit.org/show_bug.cgi?id=155204
 
         case ValueAdd: {
-            if (m_node->child1()->isConstant()
-                && m_node->child2()->isConstant()
-                && (!!m_node->child1()->tryGetString(m_graph) || !!m_node->child2()->tryGetString(m_graph))) {
+            if ((m_node->child1()->isConstant() || m_node->child1()->hasLazyJSValue())
+                && (m_node->child2()->isConstant() || m_node->child2()->hasLazyJSValue())
+                && (!!m_node->child1()->tryGetString() || !!m_node->child2()->tryGetString())) {
                 auto tryGetConstantString = [&] (Node* node) -> String {
-                    String string = node->tryGetString(m_graph);
-                    if (!string.isEmpty())
+                    String string = node->tryGetString();
+                    if (!string.isNull())
                         return string;
+                    if (!node->isConstant())
+                        return String();
                     JSValue value = node->constant()->value();
                     if (!value)
                         return String();
@@ -511,6 +626,8 @@ private:
                 String rightString = tryGetConstantString(m_node->child2().node());
                 if (!rightString)
                     break;
+                if (leftString.length() + rightString.length() > LazyJSValue::ginormousStringLength)
+                    break;
 
                 StringBuilder builder;
                 builder.append(leftString);
@@ -520,7 +637,7 @@ private:
                 break;
             }
 
-            if (m_node->binaryUseKind() == BigInt32Use || m_node->binaryUseKind() == HeapBigIntUse || m_node->binaryUseKind() == AnyBigIntUse)
+            if (m_node->binaryUseKind() == HeapBigIntUse)
                 handleCommutativity();
 
             break;
@@ -530,22 +647,23 @@ private:
         case MakeAtomString:
         case StrCat: {
             // Constant folding.
-            String string0 = m_node->child1()->tryGetString(m_graph);
+            String string0 = m_node->child1()->tryGetString();
             if (!string0) {
                 if (m_node->child2() && m_node->child3()) {
-                    String string1 = m_node->child2()->tryGetString(m_graph);
+                    String string1 = m_node->child2()->tryGetString();
                     if (!string1)
                         break;
-                    String string2 = m_node->child3()->tryGetString(m_graph);
+                    String string2 = m_node->child3()->tryGetString();
                     if (!string2)
                         break;
+                    if (string1.length() + string2.length() > LazyJSValue::ginormousStringLength)
+                        break;
 
-                    StringBuilder builder;
+                    StringBuilder builder(OverflowPolicy::RecordOverflow);
                     builder.append(string1);
                     builder.append(string2);
-                    if (!builder.hasOverflowed()) {
-                        LazyJSValue value = LazyJSValue::newString(m_graph, builder.toString());
-                        auto* constant = m_insertionSet.insertNode(m_nodeIndex, SpecNone, LazyJSConstant, m_node->origin, OpInfo(m_graph.m_lazyJSValues.add(value)));
+                    if (!builder.hasOverflowed()) [[likely]] {
+                        auto* constant = insertLazyJSConstant(m_node->origin, LazyJSValue::newString(m_graph, builder.toString()));
                         m_node->child2().setNode(constant);
                         m_node->child3() = Edge();
                         m_changed = true;
@@ -556,31 +674,36 @@ private:
 
             if (!m_node->child2()) {
                 ASSERT(!m_node->child3());
-                convertToLazyJSValue(m_node, LazyJSValue::newString(m_graph, string0));
+                if (m_node->op() != MakeAtomString || string0.impl()->isAtom()) {
+                    m_insertionSet.insertCheck(m_graph, m_nodeIndex, m_node);
+                    m_node->convertToIdentityOn(m_node->child1().node());
+                } else
+                    convertToLazyJSValue(m_node, LazyJSValue::newString(m_graph, string0));
                 m_changed = true;
                 break;
             }
 
-            String string1 = m_node->child2()->tryGetString(m_graph);
+            String string1 = m_node->child2()->tryGetString();
             if (!string1)
                 break;
+            if (string0.length() + string1.length() > LazyJSValue::ginormousStringLength)
+                break;
 
-            StringBuilder builder;
+            StringBuilder builder(OverflowPolicy::RecordOverflow);
             builder.append(string0);
             builder.append(string1);
             if (!m_node->child3()) {
-                if (!builder.hasOverflowed()) {
+                if (!builder.hasOverflowed()) [[likely]] {
                     convertToLazyJSValue(m_node, LazyJSValue::newString(m_graph, builder.toString()));
                     m_changed = true;
                 }
                 break;
             }
 
-            String string2 = m_node->child3()->tryGetString(m_graph);
-            if (!string2) {
-                if (!builder.hasOverflowed()) {
-                    LazyJSValue value = LazyJSValue::newString(m_graph, builder.toString());
-                    auto* constant = m_insertionSet.insertNode(m_nodeIndex, SpecNone, LazyJSConstant, m_node->origin, OpInfo(m_graph.m_lazyJSValues.add(value)));
+            String string2 = m_node->child3()->tryGetString();
+            if (!string2 || builder.length() + string2.length() > LazyJSValue::ginormousStringLength) {
+                if (!builder.hasOverflowed()) [[likely]] {
+                    auto* constant = insertLazyJSConstant(m_node->origin, LazyJSValue::newString(m_graph, builder.toString()));
                     m_node->child1().setNode(constant);
                     m_node->child2() = m_node->child3();
                     m_node->child3() = Edge();
@@ -590,7 +713,7 @@ private:
             }
 
             builder.append(string2);
-            if (!builder.hasOverflowed()) {
+            if (!builder.hasOverflowed()) [[likely]] {
                 convertToLazyJSValue(m_node, LazyJSValue::newString(m_graph, builder.toString()));
                 m_changed = true;
             }
@@ -635,6 +758,10 @@ private:
                             break;
                         }
                     }
+                } else if (child1->hasLazyJSValue()) {
+                    m_node->convertToIdentityOn(child1.node());
+                    m_changed = true;
+                    break;
                 }
                 break;
             }
@@ -672,7 +799,7 @@ private:
 
         case GetArrayLength: {
             if (m_node->arrayMode().type() == Array::Generic || m_node->arrayMode().type() == Array::String) {
-                String string = m_node->child1()->tryGetString(m_graph);
+                String string = m_node->child1()->tryGetString(StringImpl::MaxLength);
                 if (!!string) {
                     m_graph.convertToConstant(m_node, jsNumber(string.length()));
                     m_changed = true;
@@ -686,12 +813,10 @@ private:
                 }
             }
             if (m_node->arrayMode().type() == Array::String) {
-                bool changed = false;
                 while (m_node->child1()->op() == ResolveRope) {
-                    m_node->child1() = m_node->child1()->child1();
-                    changed = true;
+                    m_node->child1().setNode(m_node->child1()->child1().node());
+                    m_changed = true;
                 }
-                m_changed = changed;
                 break;
             }
             break;
@@ -712,11 +837,11 @@ private:
             if (m_node->child1().useKind() != StringUse || m_node->child2().useKind() != StringUse)
                 break;
 
-            String pattern = m_node->child1()->tryGetString(m_graph);
+            String pattern = m_node->child1()->tryGetString();
             if (!pattern)
                 break;
 
-            String flagsString = m_node->child2()->tryGetString(m_graph);
+            String flagsString = m_node->child2()->tryGetString();
             if (!flagsString)
                 break;
 
@@ -728,7 +853,7 @@ private:
             if (m_node->structure().get() != m_graph.globalObjectFor(m_node->origin.semantic)->regExpStructure())
                 break;
 
-            auto* regExp = vm().regExpCache()->lookup(vm(), pattern, flags.value());
+            auto* regExp = vm().regExpCache()->lookup(vm(), pattern.impl(), flags.value());
             if (!regExp)
                 break;
 
@@ -909,7 +1034,7 @@ private:
                 // NOTE: This mostly already protects us from having the compiler execute a regexp
                 // operation on a ginormous string by preventing us from getting our hands on ginormous
                 // strings in the first place.
-                String string = stringNode->tryGetString(m_graph);
+                String string = stringNode->tryGetString();
                 if (!string) {
                     dataLogLnIf(verbose, "Giving up because the string is unknown.");
                     return false;
@@ -1003,9 +1128,9 @@ private:
                         unsigned vectorLength =
                             Butterfly::optimalContiguousVectorLength(structure, publicLength);
 
-                        UniquedStringImpl* indexUID = vm().propertyNames->index.impl();
-                        UniquedStringImpl* inputUID = vm().propertyNames->input.impl();
-                        UniquedStringImpl* groupsUID = vm().propertyNames->groups.impl();
+                        UniquedStringImpl* indexUID = Identifiers::indexAtom().impl();
+                        UniquedStringImpl* inputUID = Identifiers::inputAtom().impl();
+                        UniquedStringImpl* groupsUID = Identifiers::groupsAtom().impl();
                         unsigned indexIndex = m_graph.identifiers().ensure(indexUID);
                         unsigned inputIndex = m_graph.identifiers().ensure(inputUID);
                         unsigned groupsIndex = m_graph.identifiers().ensure(groupsUID);
@@ -1049,14 +1174,7 @@ private:
                                 return m_insertionSet.insertConstant(
                                     m_nodeIndex, origin, jsUndefined());
                             }
-                            if (string.isEmpty()) {
-                                return m_insertionSet.insertConstant(
-                                    m_nodeIndex, origin, vm().smallStrings.emptyString());
-                            }
-                            LazyJSValue value = LazyJSValue::newString(m_graph, string);
-                            return m_insertionSet.insertNode(
-                                m_nodeIndex, SpecNone, LazyJSConstant, origin,
-                                OpInfo(m_graph.m_lazyJSValues.add(value)));
+                            return insertLazyJSConstant(origin, LazyJSValue::newString(m_graph, string));
                         };
 
                         for (unsigned i = 0; i < resultArray.size(); ++i) {
@@ -1145,15 +1263,11 @@ private:
                 return true;
             };
 
-#if ENABLE(YARR_JIT_REGEXP_TEST_INLINE)
             auto convertTestToTestInline = [&] {
                 if (m_node->op() != RegExpTest)
                     return false;
 
                 if (regExp->globalOrSticky())
-                    return false;
-
-                if (regExp->eitherUnicode())
                     return false;
 
                 auto jitCodeBlock = regExp->getRegExpJITCodeBlock();
@@ -1173,7 +1287,7 @@ private:
                 unsigned alignedFrameSize = WTF::roundUpToMultipleOf<stackAlignmentBytes()>(inlineCodeStats8Bit.stackSize());
 
                 if (alignedFrameSize)
-                    m_graph.m_parameterSlots = std::max(m_graph.m_parameterSlots, argumentCountForStackSize(alignedFrameSize));
+                    m_graph.m_parameterSlots = std::max<unsigned>(m_graph.m_parameterSlots, alignedFrameSize / sizeof(Register));
 
                 NodeOrigin origin = m_node->origin;
                 m_insertionSet.insertNode(m_nodeIndex, SpecNone, Check, origin, m_node->children.justChecks());
@@ -1182,7 +1296,6 @@ private:
                 m_changed = true;
                 return true;
             };
-#endif
 
             auto convertToStatic = [&] {
                 if (m_node->op() != RegExpExec)
@@ -1221,10 +1334,8 @@ private:
                     break;
             }
 
-#if ENABLE(YARR_JIT_REGEXP_TEST_INLINE)
             if (convertTestToTestInline())
                 break;
-#endif
 
             if (convertToStatic())
                 break;
@@ -1239,11 +1350,11 @@ private:
         case StringReplaceAll:
         case StringReplaceRegExp: {
             Node* stringNode = m_node->child1().node();
-            String string = stringNode->tryGetString(m_graph);
+            String string = stringNode->tryGetString();
             if (!string)
                 break;
 
-            String replace = m_node->child3()->tryGetString(m_graph);
+            String replace = m_node->child3()->tryGetString();
             if (!replace)
                 break;
 
@@ -1278,7 +1389,7 @@ private:
                 break;
             }
 
-            StringBuilder builder;
+            StringBuilder builder(OverflowPolicy::RecordOverflow);
 
             unsigned lastIndex = 0;
             unsigned startPosition = 0;
@@ -1309,11 +1420,8 @@ private:
                 unsigned replLen = replace.length();
                 if (lastIndex < result.start || replLen) {
                     builder.appendSubstring(string, lastIndex, result.start - lastIndex);
-                    if (replLen) {
-                        StringBuilder replacement;
-                        substituteBackreferences(replacement, replace, string, ovector.span().data(), regExp);
-                        builder.append(replacement);
-                    }
+                    if (replLen)
+                        substituteBackreferences(builder, replace.impl(), string, ovector.span().data(), regExp);
                 }
 
                 lastIndex = result.end;
@@ -1324,10 +1432,22 @@ private:
                     startPosition++;
                     if (startPosition > string.length())
                         break;
+                    if (regExp->eitherUnicode() && U16_IS_LEAD(string[startPosition - 1]) && U16_IS_TRAIL(string[startPosition])) {
+                        startPosition++;
+                        if (startPosition > string.length())
+                            break;
+                    }
                 }
             } while (regExp->global());
             if (!ok)
                 break;
+
+            bool isUnchanged = !lastIndex && builder.isEmpty();
+            if (!isUnchanged) {
+                builder.appendSubstring(string, lastIndex);
+                if (builder.hasOverflowed() || builder.length() > LazyJSValue::ginormousStringLength) [[unlikely]]
+                    break;
+            }
 
             // We are committed at this point.
             m_changed = true;
@@ -1348,12 +1468,10 @@ private:
                 origin = origin.withInvalidExit();
             }
 
-            if (!lastIndex && builder.isEmpty())
+            if (isUnchanged)
                 m_node->convertToIdentityOn(stringNode);
-            else {
-                builder.appendSubstring(string, lastIndex);
+            else
                 m_node->convertToLazyJSConstant(m_graph, LazyJSValue::newString(m_graph, builder.toString()));
-            }
 
             m_node->origin = origin;
             break;
@@ -1361,15 +1479,15 @@ private:
 
         case StringReplaceString: {
             Node* stringNode = m_node->child1().node();
-            String string = stringNode->tryGetString(m_graph);
+            String string = stringNode->tryGetString();
             if (!string)
                 break;
 
-            String searchString = m_node->child2()->tryGetString(m_graph);
+            String searchString = m_node->child2()->tryGetString();
             if (!searchString)
                 break;
 
-            String replace = m_node->child3()->tryGetString(m_graph);
+            String replace = m_node->child3()->tryGetString();
             if (!replace)
                 break;
 
@@ -1383,8 +1501,8 @@ private:
 
             size_t searchStringLength = searchString.length();
             size_t matchEnd = matchStart + searchStringLength;
-            String result = tryMakeReplacedString<StringReplaceSubstitutions::Yes>(string, replace, matchStart, matchEnd);
-            if (!result) [[unlikely]]
+            String result = tryMakeReplacedString<StringReplaceSubstitutions::Yes>(string.impl(), replace.impl(), matchStart, matchEnd);
+            if (!result || result.length() > LazyJSValue::ginormousStringLength) [[unlikely]]
                 break;
 
             m_changed = true;
@@ -1415,7 +1533,7 @@ private:
                 }
             }
 
-            String string = stringNode->tryGetString(m_graph);
+            String string = stringNode->tryGetString();
             if (!string)
                 break;
 
@@ -1458,7 +1576,7 @@ private:
                 }
             }
 
-            String string = stringNode->tryGetString(m_graph);
+            String string = stringNode->tryGetString();
             if (!string)
                 break;
 
@@ -1475,6 +1593,27 @@ private:
             break;
         }
 
+        case ToLowerCase:
+        case ToUpperCase: {
+            Node* stringNode = m_node->child1().node();
+            String string = stringNode->tryGetString();
+            // We only fold ASCII strings. Converting a non-ASCII string can change its length (e.g. "\u00df".toUpperCase()
+            // is "SS"), so allocating the result has a chance of OOM, and that would crash in the compiler.
+            if (!string || !string.containsOnlyASCII())
+                break;
+
+            String result = m_node->op() == ToLowerCase ? string.convertToASCIILowercase() : string.convertToASCIIUppercase();
+
+            m_changed = true;
+            m_insertionSet.insertNode(m_nodeIndex, SpecNone, Check, m_node->origin, m_node->children.justChecks());
+            if (result.impl() == string.impl()) {
+                m_node->convertToIdentityOn(stringNode);
+                break;
+            }
+            m_node->convertToLazyJSConstant(m_graph, LazyJSValue::newString(m_graph, WTF::move(result)));
+            break;
+        }
+
         case ArrayJoin: {
             Edge& separatorEdge = m_graph.varArgChild(m_node, 1);
             Node* separator = separatorEdge.node();
@@ -1488,11 +1627,11 @@ private:
 
         case StringIndexOf: {
             Node* stringNode = m_node->child1().node();
-            String string = stringNode->tryGetString(m_graph);
+            String string = stringNode->tryGetString();
             if (!string)
                 break;
 
-            String searchString = m_node->child2()->tryGetString(m_graph);
+            String searchString = m_node->child2()->tryGetString();
             if (!searchString)
                 break;
 
@@ -1518,11 +1657,11 @@ private:
 
         case StringLastIndexOf: {
             Node* stringNode = m_node->child1().node();
-            String string = stringNode->tryGetString(m_graph);
+            String string = stringNode->tryGetString();
             if (!string)
                 break;
 
-            String searchString = m_node->child2()->tryGetString(m_graph);
+            String searchString = m_node->child2()->tryGetString();
             if (!searchString)
                 break;
 
@@ -1558,11 +1697,11 @@ private:
             bool isStartsWith = m_node->op() == StringStartsWith;
 
             Node* stringNode = m_node->child1().node();
-            String string = stringNode->tryGetString(m_graph);
+            String string = stringNode->tryGetString();
             if (!string)
                 break;
 
-            String searchString = m_node->child2()->tryGetString(m_graph);
+            String searchString = m_node->child2()->tryGetString();
             if (!searchString)
                 break;
 
@@ -1600,7 +1739,7 @@ private:
         case GetByValMegamorphic: {
             Edge& baseEdge = m_graph.child(m_node, 0);
             Edge& keyEdge = m_graph.child(m_node, 1);
-            if (baseEdge.useKind() == ObjectUse && m_node->arrayMode().type() == Array::Generic) {
+            if ((baseEdge.useKind() == ObjectUse || (m_node->op() == GetByValMegamorphic && baseEdge.useKind() == CellUse)) && m_node->arrayMode().type() == Array::Generic) {
                 if (keyEdge->op() == MakeRope) {
                     keyEdge->setOp(MakeAtomString);
                     m_changed = true;
@@ -1809,6 +1948,17 @@ private:
         case Construct:
         case TailCallInlinedCaller:
         case TailCall: {
+            if (m_node->op() != Construct) {
+                while (true) {
+                    Node* boundFunction = m_graph.varArgChild(m_node, 0).node();
+                    if (!boundFunction->hasNumberOfBoundArguments() || boundFunction->numberOfBoundArguments())
+                        break;
+                    m_graph.varArgChild(m_node, 0) = Edge(m_graph.child(boundFunction, 0).node());
+                    m_graph.varArgChild(m_node, 1) = Edge(m_graph.child(boundFunction, 1).node());
+                    m_changed = true;
+                }
+            }
+
             ExecutableBase* executable = nullptr;
             Edge callee = m_graph.varArgChild(m_node, 0);
             CallVariant callVariant;
@@ -1826,11 +1976,6 @@ private:
 
             if (m_graph.m_plan.isUnlinked())
                 break;
-
-            if (m_graph.m_plan.isFTL()) {
-                if (Options::useHandlerICInFTL())
-                    break;
-            }
 
 #if ENABLE(WEBASSEMBLY)
             // FIXME: Support wasm IC.
@@ -1859,7 +2004,7 @@ private:
                 for (unsigned index = 0; index < signature->argumentCount(); ++index) {
                     auto type = signature->argumentType(index);
                     Edge argument = m_graph.varArgChild(m_node, 2 + index);
-                    switch (type.kind) {
+                    switch (type.kind()) {
                     case Wasm::TypeKind::I32: {
                         if (!argument->shouldSpeculateInt32())
                             success = false;
@@ -1895,7 +2040,7 @@ private:
                 if (!signature->returnsVoid()) {
                     ASSERT(signature->returnCount() == 1);
                     auto type = signature->returnType(0);
-                    switch (type.kind) {
+                    switch (type.kind()) {
                     case Wasm::TypeKind::I32:
                     case Wasm::TypeKind::I64:
                     case Wasm::TypeKind::Ref:
@@ -1928,7 +2073,7 @@ private:
                 if (!checkIndexValue)
                     break;
 
-                if (!success || !is64Bit() || !m_graph.m_plan.isFTL())
+                if (!success || !m_graph.m_plan.isFTL())
                     break;
 
                 unsigned numAllocatedArgs = static_cast<unsigned>(signature->argumentCount()) + /* |this| for wasm */ 1;
@@ -1939,7 +2084,7 @@ private:
                     auto type = signature->argumentType(index);
                     Edge argument = m_graph.varArgChild(m_node, 2 + index);
                     Node* argumentNode = argument.node();
-                    switch (type.kind) {
+                    switch (type.kind()) {
                     case Wasm::TypeKind::I32: {
                         m_insertionSet.insertCheck(checkIndex, m_node->origin, Edge(argumentNode, Int32Use));
                         m_graph.varArgChild(m_node, 2 + index) = Edge(argumentNode, KnownInt32Use);
@@ -1977,7 +2122,7 @@ private:
 
                 if (!signature->returnsVoid()) {
                     auto type = signature->returnType(0);
-                    switch (type.kind) {
+                    switch (type.kind()) {
                     case Wasm::TypeKind::I32: {
                         m_node->setResult(NodeResultInt32);
                         break;
@@ -2093,6 +2238,15 @@ private:
         convertToIdentityOverChild(1);
     }
 
+    Node* insertLazyJSConstant(NodeOrigin origin, LazyJSValue value)
+    {
+        if (value.kind() == LazyJSValue::KnownValue)
+            return m_insertionSet.insertConstant(m_nodeIndex, origin, value.value());
+        return m_insertionSet.insertNode(
+            m_nodeIndex, value.speculatedType(), LazyJSConstant, origin,
+            OpInfo(m_graph.m_lazyJSValues.add(value)));
+    }
+
     void convertToLazyJSValue(Node* node, LazyJSValue value)
     {
         m_insertionSet.insertCheck(m_graph, m_nodeIndex, node);
@@ -2143,6 +2297,6 @@ bool performStrengthReduction(Graph& graph)
     return runPhase<StrengthReductionPhase>(graph);
 }
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 #endif // ENABLE(DFG_JIT)

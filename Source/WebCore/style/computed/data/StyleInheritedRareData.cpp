@@ -28,23 +28,24 @@
 #include "StyleKeyword+Logging.h"
 #include "StylePrimitiveNumericTypes+Logging.h"
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(InheritedRareData);
 
 InheritedRareData::InheritedRareData()
     : usedZoom(1.0f)
-    , deviceScaleFactor(2.0f)
     , textStrokeWidth(ComputedStyle::initialTextStrokeWidth())
     , textStrokeColor(ComputedStyle::initialTextStrokeColor())
     , textFillColor(ComputedStyle::initialTextFillColor())
     , textEmphasisColor(ComputedStyle::initialTextEmphasisColor())
+    , colorForHighlight(Color::currentColor())
     , visitedLinkTextStrokeColor(ComputedStyle::initialTextStrokeColor())
     , visitedLinkTextFillColor(ComputedStyle::initialTextFillColor())
     , visitedLinkTextEmphasisColor(ComputedStyle::initialTextEmphasisColor())
     , caretColor(ComputedStyle::initialCaretColor())
     , visitedLinkCaretColor(ComputedStyle::initialCaretColor())
+    , overrideColor()
+    , overrideVisitedLinkColor()
     , accentColor(ComputedStyle::initialAccentColor())
     , scrollbarColor(ComputedStyle::initialScrollbarColor())
     , textEmphasisStyle(ComputedStyle::initialTextEmphasisStyle())
@@ -73,14 +74,13 @@ InheritedRareData::InheritedRareData()
     , lineGrid(ComputedStyle::initialLineGrid())
     , tabSize(ComputedStyle::initialTabSize())
     , strokeMiterLimit(ComputedStyle::initialStrokeMiterLimit())
-#if ENABLE(TEXT_AUTOSIZING)
     , textSizeAdjust(ComputedStyle::initialTextSizeAdjust())
-#endif
     , mathDepth(ComputedStyle::initialMathDepth())
     , textBoxEdge(ComputedStyle::initialTextBoxEdge())
     , lineFitEdge(ComputedStyle::initialLineFitEdge())
     , widows(ComputedStyle::initialWidows())
     , orphans(ComputedStyle::initialOrphans())
+    , internalHyphenateLimitCharsWord(ComputedStyle::initialInternalHyphenateLimitCharsWord())
     , hyphenateLimitBefore(ComputedStyle::initialHyphenateLimitBefore())
     , hyphenateLimitAfter(ComputedStyle::initialHyphenateLimitAfter())
     , hyphenateLimitLines(ComputedStyle::initialHyphenateLimitLines())
@@ -91,7 +91,8 @@ InheritedRareData::InheritedRareData()
     , overflowWrap(static_cast<unsigned>(ComputedStyle::initialOverflowWrap()))
     , nbspMode(static_cast<unsigned>(NBSPMode::Normal))
     , lineBreak(static_cast<unsigned>(LineBreak::Auto))
-    , userSelect(static_cast<unsigned>(ComputedStyle::initialUserSelect()))
+    , webkitUserSelect(static_cast<unsigned>(ComputedStyle::initialWebkitUserSelect()))
+    , usedUserSelect(static_cast<unsigned>(UserSelect::Text))
     , speakAs(ComputedStyle::initialSpeakAs().toRaw())
     , hyphens(static_cast<unsigned>(Hyphens::Manual))
     , textCombine(static_cast<unsigned>(ComputedStyle::initialTextCombine()))
@@ -114,6 +115,7 @@ InheritedRareData::InheritedRareData()
     , rubyAlign(static_cast<unsigned>(ComputedStyle::initialRubyAlign()))
     , rubyOverhang(static_cast<unsigned>(ComputedStyle::initialRubyOverhang()))
     , textZoom(static_cast<unsigned>(ComputedStyle::initialTextZoom()))
+    , interpolateSize(static_cast<unsigned>(ComputedStyle::initialInterpolateSize()))
 #if ENABLE(WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY)
     , touchCallout(static_cast<unsigned>(ComputedStyle::initialTouchCallout()))
 #endif
@@ -126,13 +128,22 @@ InheritedRareData::InheritedRareData()
     , effectiveInert(false)
     , effectivelyTransparent(false)
     , effectiveWrapInsideAvoid(false)
+#if ENABLE(SPATIAL_PORTAL)
+    , isInSpatialPortalScope(false)
+    , hasSpatialPortalAncestor(false)
+#endif
     , isInSubtreeWithBlendMode(false)
-    , isForceHidden(false)
+    , isForceHiddenByPositionVisibility(false)
+    , isHiddenByVisibilityAdjustment(false)
     , usedContentVisibility(static_cast<unsigned>(ContentVisibility::Visible))
     , autoRevealsWhenFound(false)
     , insideDefaultButton(false)
     , insideSubmitButton(false)
-    , evaluationTimeZoomEnabled(true)
+    , inBaseAppearanceSubtree(false)
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    , isAffectedBySmartImageResizer(false)
+    , appleColorFilterOverride(static_cast<unsigned>(AppleColorFilterOverride::None))
+#endif
 #if HAVE(CORE_MATERIAL)
     , usedAppleVisualEffectForSubtree(static_cast<unsigned>(AppleVisualEffect::None))
 #endif
@@ -142,16 +153,18 @@ InheritedRareData::InheritedRareData()
 inline InheritedRareData::InheritedRareData(const InheritedRareData& o)
     : RefCounted<InheritedRareData>()
     , usedZoom(o.usedZoom)
-    , deviceScaleFactor(o.deviceScaleFactor)
     , textStrokeWidth(o.textStrokeWidth)
     , textStrokeColor(o.textStrokeColor)
     , textFillColor(o.textFillColor)
     , textEmphasisColor(o.textEmphasisColor)
+    , colorForHighlight(o.colorForHighlight)
     , visitedLinkTextStrokeColor(o.visitedLinkTextStrokeColor)
     , visitedLinkTextFillColor(o.visitedLinkTextFillColor)
     , visitedLinkTextEmphasisColor(o.visitedLinkTextEmphasisColor)
     , caretColor(o.caretColor)
     , visitedLinkCaretColor(o.visitedLinkCaretColor)
+    , overrideColor(o.overrideColor)
+    , overrideVisitedLinkColor(o.overrideVisitedLinkColor)
     , accentColor(o.accentColor)
     , scrollbarColor(o.scrollbarColor)
     , textEmphasisStyle(o.textEmphasisStyle)
@@ -180,14 +193,13 @@ inline InheritedRareData::InheritedRareData(const InheritedRareData& o)
     , lineGrid(o.lineGrid)
     , tabSize(o.tabSize)
     , strokeMiterLimit(o.strokeMiterLimit)
-#if ENABLE(TEXT_AUTOSIZING)
     , textSizeAdjust(o.textSizeAdjust)
-#endif
     , mathDepth(o.mathDepth)
     , textBoxEdge(o.textBoxEdge)
     , lineFitEdge(o.lineFitEdge)
     , widows(o.widows)
     , orphans(o.orphans)
+    , internalHyphenateLimitCharsWord(o.internalHyphenateLimitCharsWord)
     , hyphenateLimitBefore(o.hyphenateLimitBefore)
     , hyphenateLimitAfter(o.hyphenateLimitAfter)
     , hyphenateLimitLines(o.hyphenateLimitLines)
@@ -198,7 +210,8 @@ inline InheritedRareData::InheritedRareData(const InheritedRareData& o)
     , overflowWrap(o.overflowWrap)
     , nbspMode(o.nbspMode)
     , lineBreak(o.lineBreak)
-    , userSelect(o.userSelect)
+    , webkitUserSelect(o.webkitUserSelect)
+    , usedUserSelect(o.usedUserSelect)
     , speakAs(o.speakAs)
     , hyphens(o.hyphens)
     , textCombine(o.textCombine)
@@ -221,6 +234,7 @@ inline InheritedRareData::InheritedRareData(const InheritedRareData& o)
     , rubyAlign(o.rubyAlign)
     , rubyOverhang(o.rubyOverhang)
     , textZoom(o.textZoom)
+    , interpolateSize(o.interpolateSize)
 #if ENABLE(WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY)
     , touchCallout(o.touchCallout)
 #endif
@@ -233,13 +247,22 @@ inline InheritedRareData::InheritedRareData(const InheritedRareData& o)
     , effectiveInert(o.effectiveInert)
     , effectivelyTransparent(o.effectivelyTransparent)
     , effectiveWrapInsideAvoid(o.effectiveWrapInsideAvoid)
+#if ENABLE(SPATIAL_PORTAL)
+    , isInSpatialPortalScope(o.isInSpatialPortalScope)
+    , hasSpatialPortalAncestor(o.hasSpatialPortalAncestor)
+#endif
     , isInSubtreeWithBlendMode(o.isInSubtreeWithBlendMode)
-    , isForceHidden(o.isForceHidden)
+    , isForceHiddenByPositionVisibility(o.isForceHiddenByPositionVisibility)
+    , isHiddenByVisibilityAdjustment(o.isHiddenByVisibilityAdjustment)
     , usedContentVisibility(o.usedContentVisibility)
     , autoRevealsWhenFound(o.autoRevealsWhenFound)
     , insideDefaultButton(o.insideDefaultButton)
     , insideSubmitButton(o.insideSubmitButton)
-    , evaluationTimeZoomEnabled(o.evaluationTimeZoomEnabled)
+    , inBaseAppearanceSubtree(o.inBaseAppearanceSubtree)
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    , isAffectedBySmartImageResizer(o.isAffectedBySmartImageResizer)
+    , appleColorFilterOverride(o.appleColorFilterOverride)
+#endif
 #if HAVE(CORE_MATERIAL)
     , usedAppleVisualEffectForSubtree(o.usedAppleVisualEffectForSubtree)
 #endif
@@ -257,16 +280,18 @@ InheritedRareData::~InheritedRareData() = default;
 bool InheritedRareData::operator==(const InheritedRareData& o) const
 {
     return usedZoom == o.usedZoom
-        && deviceScaleFactor == o.deviceScaleFactor
         && textStrokeWidth == o.textStrokeWidth
         && textStrokeColor == o.textStrokeColor
         && textFillColor == o.textFillColor
         && textEmphasisColor == o.textEmphasisColor
+        && colorForHighlight == o.colorForHighlight
         && visitedLinkTextStrokeColor == o.visitedLinkTextStrokeColor
         && visitedLinkTextFillColor == o.visitedLinkTextFillColor
         && visitedLinkTextEmphasisColor == o.visitedLinkTextEmphasisColor
         && caretColor == o.caretColor
         && visitedLinkCaretColor == o.visitedLinkCaretColor
+        && overrideColor == o.overrideColor
+        && overrideVisitedLinkColor == o.overrideVisitedLinkColor
         && accentColor == o.accentColor
         && scrollbarColor == o.scrollbarColor
         && dynamicRangeLimit == o.dynamicRangeLimit
@@ -292,15 +317,15 @@ bool InheritedRareData::operator==(const InheritedRareData& o) const
 #if ENABLE(WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY)
         && overflowScrolling == o.overflowScrolling
 #endif
-#if ENABLE(TEXT_AUTOSIZING)
         && textSizeAdjust == o.textSizeAdjust
-#endif
-        && userSelect == o.userSelect
+        && webkitUserSelect == o.webkitUserSelect
+        && usedUserSelect == o.usedUserSelect
         && speakAs == o.speakAs
         && hyphens == o.hyphens
         && hyphenateLimitBefore == o.hyphenateLimitBefore
         && hyphenateLimitAfter == o.hyphenateLimitAfter
         && hyphenateLimitLines == o.hyphenateLimitLines
+        && internalHyphenateLimitCharsWord == o.internalHyphenateLimitCharsWord
 #if ENABLE(DARK_MODE_CSS)
         && colorScheme == o.colorScheme
 #endif
@@ -325,6 +350,7 @@ bool InheritedRareData::operator==(const InheritedRareData& o) const
         && rubyAlign == o.rubyAlign
         && rubyOverhang == o.rubyOverhang
         && textZoom == o.textZoom
+        && interpolateSize == o.interpolateSize
         && lineSnap == o.lineSnap
         && lineAlign == o.lineAlign
         && hangingPunctuation == o.hangingPunctuation
@@ -336,16 +362,26 @@ bool InheritedRareData::operator==(const InheritedRareData& o) const
         && mathShift == o.mathShift
         && mathStyle == o.mathStyle
         && isInSubtreeWithBlendMode == o.isInSubtreeWithBlendMode
-        && isForceHidden == o.isForceHidden
+        && isForceHiddenByPositionVisibility == o.isForceHiddenByPositionVisibility
+        && isHiddenByVisibilityAdjustment == o.isHiddenByVisibilityAdjustment
         && autoRevealsWhenFound == o.autoRevealsWhenFound
         && usedTouchAction == o.usedTouchAction
         && eventListenerRegionTypes == o.eventListenerRegionTypes
         && effectiveInert == o.effectiveInert
         && effectivelyTransparent == o.effectivelyTransparent
         && effectiveWrapInsideAvoid == o.effectiveWrapInsideAvoid
+#if ENABLE(SPATIAL_PORTAL)
+        && isInSpatialPortalScope == o.isInSpatialPortalScope
+        && hasSpatialPortalAncestor == o.hasSpatialPortalAncestor
+#endif
         && usedContentVisibility == o.usedContentVisibility
         && insideDefaultButton == o.insideDefaultButton
         && insideSubmitButton == o.insideSubmitButton
+        && inBaseAppearanceSubtree == o.inBaseAppearanceSubtree
+#if ENABLE(ADAPTIVE_DARK_MODE)
+        && isAffectedBySmartImageResizer == o.isAffectedBySmartImageResizer
+        && appleColorFilterOverride == o.appleColorFilterOverride
+#endif
 #if HAVE(CORE_MATERIAL)
         && usedAppleVisualEffectForSubtree == o.usedAppleVisualEffectForSubtree
 #endif
@@ -356,7 +392,6 @@ bool InheritedRareData::operator==(const InheritedRareData& o) const
         && listStyleImage == o.listStyleImage
         && listStyleType == o.listStyleType
         && blockEllipsis == o.blockEllipsis
-        && evaluationTimeZoomEnabled == o.evaluationTimeZoomEnabled
         && mathDepth == o.mathDepth;
 }
 
@@ -366,7 +401,6 @@ void InheritedRareData::dumpDifferences(TextStream& ts, const InheritedRareData&
     customProperties->dumpDifferences(ts, other.customProperties);
 
     LOG_IF_DIFFERENT(usedZoom);
-    LOG_IF_DIFFERENT(deviceScaleFactor);
 
     LOG_IF_DIFFERENT(listStyleImage);
 
@@ -375,6 +409,7 @@ void InheritedRareData::dumpDifferences(TextStream& ts, const InheritedRareData&
     LOG_IF_DIFFERENT(textStrokeColor);
     LOG_IF_DIFFERENT(textFillColor);
     LOG_IF_DIFFERENT(textEmphasisColor);
+    LOG_IF_DIFFERENT(colorForHighlight);
 
     LOG_IF_DIFFERENT(visitedLinkTextStrokeColor);
     LOG_IF_DIFFERENT(visitedLinkTextFillColor);
@@ -382,6 +417,9 @@ void InheritedRareData::dumpDifferences(TextStream& ts, const InheritedRareData&
 
     LOG_IF_DIFFERENT(caretColor);
     LOG_IF_DIFFERENT(visitedLinkCaretColor);
+
+    LOG_IF_DIFFERENT(overrideColor);
+    LOG_IF_DIFFERENT(overrideVisitedLinkColor);
 
     LOG_IF_DIFFERENT(accentColor);
 
@@ -412,7 +450,8 @@ void InheritedRareData::dumpDifferences(TextStream& ts, const InheritedRareData&
     LOG_IF_DIFFERENT_WITH_CAST(OverflowWrap, overflowWrap);
     LOG_IF_DIFFERENT_WITH_CAST(NBSPMode, nbspMode);
     LOG_IF_DIFFERENT_WITH_CAST(LineBreak, lineBreak);
-    LOG_IF_DIFFERENT_WITH_CAST(UserSelect, userSelect);
+    LOG_IF_DIFFERENT_WITH_CAST(UserSelect, webkitUserSelect);
+    LOG_IF_DIFFERENT_WITH_CAST(UserSelect, usedUserSelect);
 
     LOG_IF_DIFFERENT_WITH_FROM_RAW(SpeakAs, speakAs);
 
@@ -441,6 +480,7 @@ void InheritedRareData::dumpDifferences(TextStream& ts, const InheritedRareData&
     LOG_IF_DIFFERENT_WITH_CAST(RubyOverhang, rubyOverhang);
 
     LOG_IF_DIFFERENT_WITH_CAST(TextZoom, textZoom);
+    LOG_IF_DIFFERENT_WITH_CAST(InterpolateSize, interpolateSize);
 
 #if ENABLE(WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY)
     LOG_IF_DIFFERENT_WITH_CAST(WebkitTouchCallout, touchCallout);
@@ -461,15 +501,25 @@ void InheritedRareData::dumpDifferences(TextStream& ts, const InheritedRareData&
     LOG_IF_DIFFERENT_WITH_CAST(bool, effectiveInert);
     LOG_IF_DIFFERENT_WITH_CAST(bool, effectivelyTransparent);
     LOG_IF_DIFFERENT_WITH_CAST(bool, effectiveWrapInsideAvoid);
+#if ENABLE(SPATIAL_PORTAL)
+    LOG_IF_DIFFERENT_WITH_CAST(bool, isInSpatialPortalScope);
+    LOG_IF_DIFFERENT_WITH_CAST(bool, hasSpatialPortalAncestor);
+#endif
 
     LOG_IF_DIFFERENT_WITH_CAST(bool, isInSubtreeWithBlendMode);
-    LOG_IF_DIFFERENT_WITH_CAST(bool, isForceHidden);
+    LOG_IF_DIFFERENT_WITH_CAST(bool, isForceHiddenByPositionVisibility);
+    LOG_IF_DIFFERENT_WITH_CAST(bool, isHiddenByVisibilityAdjustment);
     LOG_IF_DIFFERENT_WITH_CAST(bool, autoRevealsWhenFound);
 
     LOG_IF_DIFFERENT_WITH_CAST(ContentVisibility, usedContentVisibility);
 
     LOG_IF_DIFFERENT_WITH_CAST(bool, insideDefaultButton);
     LOG_IF_DIFFERENT_WITH_CAST(bool, insideSubmitButton);
+    LOG_IF_DIFFERENT_WITH_CAST(bool, inBaseAppearanceSubtree);
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    LOG_IF_DIFFERENT_WITH_CAST(bool, isAffectedBySmartImageResizer);
+    LOG_IF_DIFFERENT_WITH_CAST(AppleColorFilterOverride, appleColorFilterOverride);
+#endif
 
 #if HAVE(CORE_MATERIAL)
     LOG_IF_DIFFERENT_WITH_CAST(AppleVisualEffect, usedAppleVisualEffectForSubtree);
@@ -483,6 +533,7 @@ void InheritedRareData::dumpDifferences(TextStream& ts, const InheritedRareData&
     LOG_IF_DIFFERENT(visitedLinkStrokeColor);
 
     LOG_IF_DIFFERENT(hyphenateCharacter);
+    LOG_IF_DIFFERENT(internalHyphenateLimitCharsWord);
     LOG_IF_DIFFERENT(hyphenateLimitBefore);
     LOG_IF_DIFFERENT(hyphenateLimitAfter);
     LOG_IF_DIFFERENT(hyphenateLimitLines);
@@ -498,9 +549,8 @@ void InheritedRareData::dumpDifferences(TextStream& ts, const InheritedRareData&
     LOG_IF_DIFFERENT(lineGrid);
     LOG_IF_DIFFERENT(tabSize);
 
-#if ENABLE(TEXT_AUTOSIZING)
     LOG_IF_DIFFERENT(textSizeAdjust);
-#endif
+
 #if ENABLE(CSS_TAP_HIGHLIGHT_COLOR)
     LOG_IF_DIFFERENT(tapHighlightColor);
 #endif
@@ -508,11 +558,8 @@ void InheritedRareData::dumpDifferences(TextStream& ts, const InheritedRareData&
     LOG_IF_DIFFERENT(listStyleType);
     LOG_IF_DIFFERENT(blockEllipsis);
 
-    LOG_IF_DIFFERENT(evaluationTimeZoomEnabled);
-
     LOG_IF_DIFFERENT(mathDepth);
 }
 #endif
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

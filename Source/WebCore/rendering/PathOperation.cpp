@@ -27,6 +27,7 @@
 #include "PathOperation.h"
 
 #include "AnimationUtilities.h"
+#include "BorderShapePainter.h"
 #include "CSSRayValue.h"
 #include "SVGElement.h"
 #include "SVGElementTypeHelpers.h"
@@ -138,6 +139,9 @@ Ref<PathOperation> BoxPathOperation::clone() const
 std::optional<Path> BoxPathOperation::getPath(const TransformOperationData& data, Style::ZoomFactor) const
 {
     if (auto motionPathData = data.motionPathData) {
+        if (auto shaped = Paint::BorderShapePainter::pathForShapedRect(motionPathData->offsetRect(), motionPathData->cornerCurvatures))
+            return shaped;
+
         Path path;
         path.addRoundedRect(motionPathData->offsetRect(), PathRoundedRect::Strategy::PreferBezier);
         return path;
@@ -181,7 +185,8 @@ std::optional<Path> RayPathOperation::getPath(const TransformOperationData& data
 
 bool RayPathOperation::operator==(const RayPathOperation& other) const
 {
-    return m_ray == other.m_ray;
+    return m_ray == other.m_ray
+        && m_referenceBox == other.m_referenceBox;
 }
 
 bool RayPathOperation::operator==(const PathOperation& other) const

@@ -26,7 +26,9 @@ mod ffi {
     #[repr(u32)]
     enum OutputLanguage {
         Null,
-        Essl,
+        Essl300,
+        Essl310,
+        Essl320,
         Glsl150Core,
         Glsl330Core,
         Glsl400Core,
@@ -220,6 +222,10 @@ mod ffi {
         expand_fragment_outputs_to_vec4: bool,
         // Generate support code for emulating transform feedback in Vulkan transform feedback.
         add_vulkan_xfb_emulation_support_code: bool,
+        // Add texelFetchOffset offsets to coordinates before fetching.
+        rewrite_texel_fetch_offset: bool,
+        // Emulate imageAtomicExchange on r32f images using r32ui images and bit casts.
+        emulate_r32f_image_atomic_exchange: bool,
 
         // Whether the ANGLE_pixel_local_storage extension has been used and there are PLS uniforms
         // to rewrite.
@@ -228,6 +234,15 @@ mod ffi {
 
         // MSL: Ensure all loops execute side-effects or terminate.
         ensure_loop_forward_progress: bool,
+
+        // ESSL workaround options:
+
+        // Whether fragment outputs with implicit location should explicitly emit `location = 0`.
+        always_specify_frag_out_location: bool,
+        // Whether vertex shaders should scale `gl_Position.y` by `angle_ClipOrigin`.
+        emulate_clip_origin: bool,
+        // Whether 2-argument `atan(y, x)` calls should use an emulated helper function.
+        emulate_atan2_float_function: bool,
     }
 
     // Matching sh::InterpolationType
@@ -265,12 +280,12 @@ mod ffi {
     struct ShaderVariable {
         gl_type: u32,
         gl_precision: u32,
-        name: String,
-        mapped_name: String,
+        name: Vec<u8>,
+        mapped_name: Vec<u8>,
 
         // Used by varyings of struct type, or I/O blocks.
-        struct_or_block_name: String,
-        mapped_struct_or_block_name: String,
+        struct_or_block_name: Vec<u8>,
+        mapped_struct_or_block_name: Vec<u8>,
         fields: Vec<ShaderVariable>,
 
         // Outermost array size is stored at the end of the vector.
@@ -320,9 +335,9 @@ mod ffi {
 
     // Corresponding to sh::InterfaceBlock
     struct InterfaceBlock {
-        name: String,
-        mapped_name: String,
-        instance_name: String,
+        name: Vec<u8>,
+        mapped_name: Vec<u8>,
+        instance_name: Vec<u8>,
 
         fields: Vec<ShaderVariable>,
 
@@ -345,9 +360,12 @@ mod ffi {
     }
 
     struct Output {
-        // Note: For now, generate always results in an AST. Eventually either text or binary
-        // should be returned.
+        // CXX does not support Rust enums with data payloads (tagged unions) across the FFI
+        // boundary, so AST and text outputs are represented as separate fields. When generating
+        // text source directly from IR (e.g. WGSL), `ast` is null and `output_source` is
+        // populated; otherwise `ast` is non-null and `output_source` is empty.
         ast: *mut TIntermBlock,
+        output_source: Vec<u8>,
 
         // Reflection info
         inputs: Vec<ShaderVariable>,
@@ -377,8 +395,8 @@ mod ffi {
         type IR = crate::ir::IR;
 
         include!("compiler/translator/ir/src/pool_alloc.h");
-        fn initialize_global_pool_index();
-        fn free_global_pool_index();
+        fn initialize_global_pool_index(caller_id: usize) -> bool;
+        fn free_global_pool_index(caller_id: usize);
         // SAFETY: Pointer must be obtained from C++ and passed back unmodified.
         unsafe fn set_global_pool_allocator(allocator: *mut PoolAllocator);
     }
@@ -391,8 +409,8 @@ mod ffi {
             options: &CompileOptions,
         ) -> Output;
 
-        fn initialize_global_pool_index_workaround();
-        fn free_global_pool_index_workaround();
+        fn initialize_global_pool_index_workaround(caller_id: usize) -> bool;
+        fn free_global_pool_index_workaround(caller_id: usize);
     }
 }
 
@@ -409,7 +427,7 @@ pub use ffi::ShaderSpec;
 pub use ffi::ShaderVariable;
 
 unsafe fn generate_ast(
-    mut ir: Box<IR>,
+    ir: Box<IR>,
     compiler: *mut ffi::TCompiler,
     allocator: *mut ffi::PoolAllocator,
     options: &Options,
@@ -417,19 +435,15 @@ unsafe fn generate_ast(
     // SAFETY: Pointer is obtained from C++ and passed back to it.
     unsafe { ffi::set_global_pool_allocator(allocator) };
 
-    // Apply transforms shared by multiple generators:
-    common_pre_variable_collection_transforms(&mut ir, options);
-    collect_reflection_info(&mut ir, options);
-    common_post_variable_collection_transforms(&mut ir, options);
-
-    // Generator-specific transformations and codegen.  Note that currently no codegen is actually
-    // implemented from IR, so these would only do transformations and the common IR->AST generator
-    // is used for all.
+    // Generator-specific transformations and codegen. WGSL generates source code directly from IR,
+    // while other backends currently run IR transformations and use the common IR->AST generator.
     match options.output {
-        OutputLanguage::Null => output::null::generate(&mut ir, options),
-        OutputLanguage::Essl => {
+        OutputLanguage::Null => generate_null(ir, compiler, options),
+        OutputLanguage::Essl300 | OutputLanguage::Essl310 | OutputLanguage::Essl320 => {
             #[cfg(angle_enable_essl)]
-            output::essl::generate(&mut ir, options);
+            {
+                generate_essl(ir, compiler, options)
+            }
             #[cfg(not(angle_enable_essl))]
             panic!("Internal error: ESSL generator is not built");
         }
@@ -442,37 +456,115 @@ unsafe fn generate_ast(
         | OutputLanguage::Glsl440Core
         | OutputLanguage::Glsl450Core => {
             #[cfg(angle_enable_glsl)]
-            output::glsl::generate(&mut ir, options);
+            {
+                generate_glsl(ir, compiler, options)
+            }
             #[cfg(not(angle_enable_glsl))]
             panic!("Internal error: GLSL generator is not built");
         }
         OutputLanguage::Hlsl41 => {
             #[cfg(angle_enable_hlsl)]
-            output::hlsl::generate(&mut ir, options);
+            {
+                generate_hlsl(ir, compiler, options)
+            }
             #[cfg(not(angle_enable_hlsl))]
             panic!("Internal error: HLSL generator is not built");
         }
         OutputLanguage::Spirv => {
             #[cfg(angle_enable_spirv)]
-            output::spirv::generate(&mut ir, options);
+            {
+                generate_spirv(ir, compiler, options)
+            }
             #[cfg(not(angle_enable_spirv))]
             panic!("Internal error: SPIR-V generator is not built");
         }
         OutputLanguage::Msl => {
             #[cfg(angle_enable_msl)]
-            output::msl::generate(&mut ir, options);
+            {
+                generate_msl(ir, compiler, options)
+            }
             #[cfg(not(angle_enable_msl))]
             panic!("Internal error: MSL generator is not built");
         }
         OutputLanguage::Wgsl => {
             #[cfg(angle_enable_wgsl)]
-            output::wgsl::generate(&mut ir, options);
+            {
+                generate_wgsl(ir, options)
+            }
             #[cfg(not(angle_enable_wgsl))]
             panic!("Internal error: WGSL generator is not built");
         }
         _ => panic!("Internal error: Invalid generator"),
-    };
+    }
+}
 
+fn generate_null(mut ir: Box<IR>, compiler: *mut ffi::TCompiler, options: &Options) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::null::generate(&mut ir, options);
+    generate_legacy_ast(ir, compiler, options)
+}
+
+#[cfg(angle_enable_essl)]
+fn generate_essl(mut ir: Box<IR>, compiler: *mut ffi::TCompiler, options: &Options) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::essl::generate(&mut ir, options);
+    generate_legacy_ast(ir, compiler, options)
+}
+
+#[cfg(angle_enable_glsl)]
+fn generate_glsl(mut ir: Box<IR>, compiler: *mut ffi::TCompiler, options: &Options) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::glsl::generate(&mut ir, options);
+    generate_legacy_ast(ir, compiler, options)
+}
+
+#[cfg(angle_enable_hlsl)]
+fn generate_hlsl(mut ir: Box<IR>, compiler: *mut ffi::TCompiler, options: &Options) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::hlsl::generate(&mut ir, options);
+    generate_legacy_ast(ir, compiler, options)
+}
+
+#[cfg(angle_enable_spirv)]
+fn generate_spirv(
+    mut ir: Box<IR>,
+    compiler: *mut ffi::TCompiler,
+    options: &Options,
+) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::spirv::generate(&mut ir, options);
+    generate_legacy_ast(ir, compiler, options)
+}
+
+#[cfg(angle_enable_msl)]
+fn generate_msl(mut ir: Box<IR>, compiler: *mut ffi::TCompiler, options: &Options) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::msl::generate(&mut ir, options);
+    generate_legacy_ast(ir, compiler, options)
+}
+
+#[cfg(angle_enable_wgsl)]
+fn generate_wgsl(mut ir: Box<IR>, options: &Options) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::wgsl::generate(&mut ir, options);
+
+    let mut wgsl_gen = output::wgsl::Generator::new();
+    let (output_source, reflection_info) = generate_from_ast_target(ir, options, &mut wgsl_gen);
+    build_output(reflection_info, std::ptr::null_mut(), output_source.into_bytes())
+}
+
+fn pre_codegen_transforms(ir: &mut IR, options: &Options) {
+    // Apply transforms shared by multiple generators:
+    common_pre_variable_collection_transforms(ir, options);
+    collect_reflection_info(ir, options);
+    common_post_variable_collection_transforms(ir, options);
+}
+
+fn generate_from_ast_target<T: ast::Target>(
+    mut ir: Box<IR>,
+    options: &Options,
+    target: &mut T,
+) -> (T::BlockResult, reflection::Info) {
     // Run dead-code elimination again before generating output, so that any stray instructions the
     // transformations might have left around are removed.
     transform::run!(dead_code_eliminate, &mut ir);
@@ -486,12 +578,28 @@ unsafe fn generate_ast(
     };
     let uncached_registers_with_side_effect = transform::run!(astify, &mut ir, &astify_options);
 
-    let mut ast_gen = output::legacy::Generator::new(compiler, options);
     let mut generator = ast::Generator::new(*ir, uncached_registers_with_side_effect);
-    let ast = generator.generate(&mut ast_gen);
+    (generator.generate(target), reflection_info)
+}
 
+fn generate_legacy_ast(
+    ir: Box<IR>,
+    compiler: *mut ffi::TCompiler,
+    options: &Options,
+) -> ffi::Output {
+    let mut ast_gen = output::legacy::Generator::new(compiler, options);
+    let (ast, reflection_info) = generate_from_ast_target(ir, options, &mut ast_gen);
+    build_output(reflection_info, ast, IrString::new())
+}
+
+fn build_output(
+    reflection_info: reflection::Info,
+    ast: *mut ffi::TIntermBlock,
+    output_source: IrString,
+) -> ffi::Output {
     ffi::Output {
         ast,
+        output_source,
         inputs: reflection_info.inputs,
         outputs: reflection_info.outputs,
         uniforms: reflection_info.uniforms,
@@ -527,6 +635,7 @@ fn common_pre_variable_collection_transforms(ir: &mut IR, options: &Options) {
             atomic_counter: false,
             array_of_array_of_sampler_or_image: false,
             pixel_local_storage: true,
+            sampler: false,
         };
         transform::run!(monomorphize_unsupported_functions, ir, &transform_options);
 
@@ -681,9 +790,9 @@ fn common_post_variable_collection_transforms(ir: &mut IR, options: &Options) {
     }
 }
 
-fn initialize_global_pool_index_workaround() {
-    ffi::initialize_global_pool_index();
+fn initialize_global_pool_index_workaround(caller_id: usize) -> bool {
+    ffi::initialize_global_pool_index(caller_id)
 }
-fn free_global_pool_index_workaround() {
-    ffi::free_global_pool_index();
+fn free_global_pool_index_workaround(caller_id: usize) {
+    ffi::free_global_pool_index(caller_id);
 }

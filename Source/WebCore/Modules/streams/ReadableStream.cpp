@@ -78,7 +78,7 @@ static ExceptionOr<bool> isReadableByteSource(JSC::ThrowScope& throwScope, JSDOM
         return false;
 
     Ref vm = globalObject.vm();
-    auto typeValue = object->get(&globalObject, JSC::Identifier::fromString(vm, "type"_s));
+    auto typeValue = object->get(&globalObject, JSC::Identifiers::typeAtom());
     RETURN_IF_EXCEPTION(throwScope, Exception { ExceptionCode::ExistingExceptionError });
 
     if (typeValue.isUndefined())
@@ -178,7 +178,7 @@ class AsyncIteratorSource : public ReadableStreamSource, public RefCountedAndCan
 public:
     static Ref<AsyncIteratorSource> create(Ref<DOMAsyncIterator>&& iterator) { return adoptRef(*new AsyncIteratorSource(WTF::move(iterator))); }
 
-    void NODELETE ref() const { return RefCounted::ref(); }
+    NODELETE void ref() const { return RefCounted::ref(); }
     void deref() const { return RefCounted::deref(); }
 
 private:
@@ -187,8 +187,8 @@ private:
     {
     }
 
-    void NODELETE setActive() final { }
-    void NODELETE setInactive() final { }
+    NODELETE void setActive() final { }
+    NODELETE void setInactive() final { }
 
     void doStart() final { startFinished(); }
 
@@ -470,7 +470,7 @@ ExceptionOr<void> ReadableStream::setupReadableByteStreamControllerFromUnderlyin
     ASSERT(!m_controller);
     lazyInitialize(m_controller, std::unique_ptr<ReadableByteStreamController>(new ReadableByteStreamController(globalObject, *this, underlyingSource, WTF::move(underlyingSourceDict.pull), WTF::move(underlyingSourceDict.cancel), highWaterMark, underlyingSourceDict.autoAllocateChunkSize.value_or(0))));
 
-    return m_controller->start(globalObject, underlyingSourceDict.start.get());
+    return m_controller->start(globalObject, protect(underlyingSourceDict.start).get());
 }
 
 void ReadableStream::setupReadableByteStreamController(JSDOMGlobalObject& globalObject, ReadableByteStreamController::PullAlgorithm&& pullAlgorithm, ReadableByteStreamController::CancelAlgorithm&& cancelAlgorithm, double highWaterMark, StartSynchronously startSynchronously)
@@ -605,8 +605,9 @@ void ReadableStream::addReadRequest(Ref<ReadableStreamReadRequest>&& readRequest
 }
 
 // https://streams.spec.whatwg.org/#rs-pipe-to
-void ReadableStream::pipeTo(JSDOMGlobalObject& globalObject, WritableStream& destination, StreamPipeOptions&& options, Ref<DeferredPromise>&& promise)
+void ReadableStream::pipeTo(JSDOMGlobalObject& globalObject, WritableStream& destination, StreamPipeOptions&& options, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (isLocked()) {
         promise->reject(Exception { ExceptionCode::TypeError, "stream is locked"_s }, RejectAsHandled::Yes);
         return;
@@ -621,7 +622,7 @@ void ReadableStream::pipeTo(JSDOMGlobalObject& globalObject, WritableStream& des
 }
 
 // https://streams.spec.whatwg.org/#rs-pipe-through
-ExceptionOr<Ref<ReadableStream>> ReadableStream::pipeThrough(JSDOMGlobalObject& globalObject, WritablePair&& transform, StreamPipeOptions&& options)
+ExceptionOr<Ref<ReadableStream>> ReadableStream::pipeThrough(JSDOMGlobalObject& globalObject, WritablePair transform, StreamPipeOptions&& options)
 {
     if (isLocked())
         return Exception { ExceptionCode::TypeError, "stream is locked"_s };
@@ -718,7 +719,7 @@ ReadableStream::Iterator::~Iterator() = default;
 
 class ReadableStreamIteratorReadRequest : public ReadableStreamReadRequest {
 public:
-    static Ref<ReadableStreamIteratorReadRequest> create(ReadableStreamDefaultReader& reader, Ref<DeferredPromise>&& promise) { return adoptRef(*new ReadableStreamIteratorReadRequest(reader,  WTF::move(promise))); }
+    NODELETE static Ref<ReadableStreamIteratorReadRequest> create(ReadableStreamDefaultReader& reader, Ref<DeferredPromise>&& promise) { return adoptRef(*new ReadableStreamIteratorReadRequest(reader,  WTF::move(promise))); }
 
     ~ReadableStreamIteratorReadRequest() = default;
 
@@ -850,7 +851,7 @@ ExceptionOr<DetachedReadableStream> ReadableStream::runTransferSteps(JSDOMGlobal
 
 ExceptionOr<Ref<ReadableStream>> ReadableStream::runTransferReceivingSteps(JSDOMGlobalObject& globalObject, DetachedReadableStream&& detachedReadableStream)
 {
-    return setupCrossRealmTransformReadable(globalObject, detachedReadableStream.readableStreamPort.get());
+    return setupCrossRealmTransformReadable(globalObject, protect(detachedReadableStream.readableStreamPort).get());
 }
 
 template<typename Visitor>

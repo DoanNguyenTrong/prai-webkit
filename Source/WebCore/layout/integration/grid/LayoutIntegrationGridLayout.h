@@ -25,6 +25,8 @@
 
 #pragma once
 
+#include "GridTypeAliases.h"
+#include "LayoutIntegrationGridContent.h"
 #include "LayoutState.h"
 #include <wtf/CheckedPtr.h>
 
@@ -38,13 +40,17 @@ class RenderGrid;
 
 namespace Layout {
 class ElementBox;
+struct GridContainerBaselines;
 struct GridLayoutConstraints;
-struct UsedTrackSizes;
+struct UsedTrackPositions;
 }
 
 namespace LayoutIntegration {
 
+DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER(LayoutIntegration_GridLayout);
+
 class GridLayout {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(GridLayout, LayoutIntegration_GridLayout);
 public:
     GridLayout(RenderGrid&);
     ~GridLayout();
@@ -53,24 +59,40 @@ public:
 
     void layout();
 
-    // A GFC layout marks the legacy grid as placed without populating it, since the GFC path does not
-    // rely on the legacy grid state. Reverts that stale state so a subsequent legacy (non-GFC) layout
-    // treats the grid as needing a fresh layout, for example re-placing items to rebuild its tracks.
     static void invalidateFormattingContextRootRenderer(RenderGrid&);
 
     std::pair<LayoutUnit, LayoutUnit> computeIntrinsicWidths();
 
+    std::optional<LayoutUnit> firstLineBaseline() const
+    {
+        ASSERT(m_hasUpdatedGridContent);
+        return m_gridContent.firstBaseline;
+    }
+    std::optional<LayoutUnit> lastLineBaseline() const
+    {
+        ASSERT(m_hasUpdatedGridContent);
+        return m_gridContent.lastBaseline;
+    }
+
     friend WTF::TextStream& operator<<(WTF::TextStream&, const GridLayout&);
 
 private:
-    void updateGridItemRenderers();
-    void updateFormattingContextRootRenderer(const Layout::GridLayoutConstraints&, const Layout::UsedTrackSizes&);
-    void layoutOutOfFlowBoxes(const Layout::UsedTrackSizes&);
-    void updateOverflow(RenderGrid&);
-    void populateGridPositionsForOutOfFlowLayout(const Layout::UsedTrackSizes&);
+    using GridItemBorderBoxRects = Vector<LayoutRect, 4>;
+    GridItemBorderBoxRects gridItemBorderBoxRects() const;
 
-    const Layout::ElementBox& gridBox() const { return *m_gridBox; }
-    Layout::ElementBox& gridBox() { return *m_gridBox; }
+    void updateGridContent(const Layout::GridContainerBaselines&);
+    void updateGridItemRenderers(const GridItemBorderBoxRects& previousGridItemRects);
+    void updateFormattingContextRootRendererBeforeLayout();
+    void clearGridItemGridAreas();
+    void updateGridItemGridAreas(const Layout::UsedTrackPositions&, const Layout::GridItemRects&);
+    void updateOverridingSizesForStretchedGridItems(const Layout::GridItemRects&);
+    void updateFormattingContextRootRenderer(LayoutUnit usedBlockContentSize, const Layout::GridItemRects&, size_t autoRepeatColumnsCount, size_t autoRepeatRowsCount, size_t leadingImplicitColumnsCount, size_t leadingImplicitRowsCount, const BitVector& collapsedColumnTracks, const BitVector& collapsedRowTracks);
+    void layoutOutOfFlowBoxes(const Layout::UsedTrackPositions&);
+    void updateOverflow(RenderGrid&);
+    void populateGridPositionsForOutOfFlowLayout(const Layout::UsedTrackPositions&);
+
+    const Layout::ElementBox& gridBox() const LIFETIME_BOUND { return *m_gridBox; }
+    Layout::ElementBox& gridBox() LIFETIME_BOUND { return *m_gridBox; }
 
     const RenderGrid& gridBoxRenderer() const { return downcast<RenderGrid>(*m_gridBox->rendererForIntegration()); }
     RenderGrid& gridBoxRenderer() { return downcast<RenderGrid>(*m_gridBox->rendererForIntegration()); }
@@ -80,6 +102,10 @@ private:
 
     const CheckedPtr<Layout::ElementBox> m_gridBox;
     CheckedRef<Layout::LayoutState> m_layoutState;
+    GridContent m_gridContent;
+#if ASSERT_ENABLED
+    bool m_hasUpdatedGridContent { false };
+#endif
 };
 
 WTF::TextStream& operator<<(WTF::TextStream&, const GridLayout&);

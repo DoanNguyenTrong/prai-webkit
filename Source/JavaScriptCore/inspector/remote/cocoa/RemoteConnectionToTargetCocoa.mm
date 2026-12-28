@@ -45,7 +45,7 @@ namespace Inspector {
 static Lock rwiQueueMutex;
 static RemoteTargetQueue* rwiQueue;
 
-static RetainPtr<CFRunLoopSourceRef>& NODELETE rwiRunLoopSource()
+NODELETE static RetainPtr<CFRunLoopSourceRef>& rwiRunLoopSource()
 {
     static NeverDestroyed<RetainPtr<CFRunLoopSourceRef>> source;
     return source.get();
@@ -242,7 +242,7 @@ void RemoteConnectionToTarget::sendMessageToTarget(NSString *message)
             target = m_target.get();
         }
         if (target)
-            target->dispatchMessageFromRemote(strongMessage.get());
+            target->dispatchMessageFromRemote(String { strongMessage.get() }.releaseImpl());
     });
 }
 

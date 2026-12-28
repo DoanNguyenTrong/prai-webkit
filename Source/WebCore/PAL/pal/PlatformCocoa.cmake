@@ -20,6 +20,7 @@ list(APPEND PAL_PUBLIC_HEADERS
     cocoa/AVKitSoftLink.h
     cocoa/AccessibilitySoftLink.h
     cocoa/AppSSOSoftLink.h
+    cocoa/CompositorServicesSoftLink.h
     cocoa/ContactsSoftLink.h
     cocoa/CoreMLSoftLink.h
     cocoa/CoreMaterialSoftLink.h
@@ -32,15 +33,18 @@ list(APPEND PAL_PUBLIC_HEADERS
     cocoa/MediaToolboxSoftLink.h
     cocoa/NaturalLanguageSoftLink.h
     cocoa/OpenGLSoftLinkCocoa.h
+    cocoa/PDFKitSoftLink.h
     cocoa/PassKitSoftLink.h
     cocoa/QuartzCoreSoftLink.h
     cocoa/RevealSoftLink.h
+    cocoa/SPIConstants.h
     cocoa/ScreenTimeSoftLink.h
     cocoa/SpeechSoftLink.h
     cocoa/TranslationUIServicesSoftLink.h
     cocoa/UsageTrackingSoftLink.h
     cocoa/VisionKitCoreSoftLink.h
     cocoa/VisionSoftLink.h
+    cocoa/WebContentAnalysisSoftLink.h
     cocoa/WebContentRestrictionsSoftLink.h
     cocoa/WebPrivacySoftLink.h
     cocoa/WritingToolsUISoftLink.h
@@ -78,6 +82,7 @@ list(APPEND PAL_PUBLIC_HEADERS
     spi/cg/CoreGraphicsSPI.h
     spi/cg/ImageIOSPI.h
 
+    spi/cocoa/ARKitSPI.h
     spi/cocoa/AVAssetWriterSPI.h
     spi/cocoa/AVFoundationSPI.h
     spi/cocoa/AVKitSPI.h
@@ -89,12 +94,15 @@ list(APPEND PAL_PUBLIC_HEADERS
     spi/cocoa/AudioToolboxSPI.h
     spi/cocoa/AuthKitSPI.h
     spi/cocoa/CommonCryptoSPI.h
+    spi/cocoa/CompositorServicesSPI.h
     spi/cocoa/ContactsSPI.h
     spi/cocoa/CoreCryptoSPI.h
     spi/cocoa/CoreMaterialSPI.h
+    spi/cocoa/CoreMotionSPI.h
     spi/cocoa/CoreServicesSPI.h
     spi/cocoa/CoreTelephonySPI.h
     spi/cocoa/CryptoKitPrivateSPI.h
+    spi/cocoa/DataDetectorsCoreDFASPI.h
     spi/cocoa/DataDetectorsCoreSPI.h
     spi/cocoa/FeatureFlagsSPI.h
     spi/cocoa/FilePortSPI.h
@@ -113,10 +121,8 @@ list(APPEND PAL_PUBLIC_HEADERS
     spi/cocoa/NSCalendarDateSPI.h
     spi/cocoa/NSExtensionSPI.h
     spi/cocoa/NSFileManagerSPI.h
-    spi/cocoa/NSFileSizeFormatterSPI.h
     spi/cocoa/NSKeyedUnarchiverSPI.h
     spi/cocoa/NSProgressSPI.h
-    spi/cocoa/NSStringSPI.h
     spi/cocoa/NSTouchBarSPI.h
     spi/cocoa/NSURLConnectionSPI.h
     spi/cocoa/NSURLDownloadSPI.h
@@ -155,10 +161,46 @@ list(APPEND PAL_PUBLIC_HEADERS
 
     spi/mac/CoreUISPI.h
     spi/mac/DataDetectorsSPI.h
+    spi/mac/HIServicesSPI.h
+    spi/mac/HIToolboxSPI.h
     spi/mac/IOKitSPIMac.h
+    spi/mac/LookupSPI.h
     spi/mac/MediaRemoteSPI.h
+    spi/mac/NSAppearanceSPI.h
+    spi/mac/NSApplicationSPI.h
+    spi/mac/NSCellSPI.h
+    spi/mac/NSColorSPI.h
+    spi/mac/NSColorWellSPI.h
+    spi/mac/NSEventSPI.h
+    spi/mac/NSGraphicsSPI.h
+    spi/mac/NSImageSPI.h
+    spi/mac/NSImmediateActionGestureRecognizerSPI.h
+    spi/mac/NSMenuSPI.h
+    spi/mac/NSPasteboardSPI.h
+    spi/mac/NSPopoverColorWellSPI.h
+    spi/mac/NSPopoverSPI.h
+    spi/mac/NSResponderSPI.h
+    spi/mac/NSScrollViewSPI.h
+    spi/mac/NSScrollerImpSPI.h
+    spi/mac/NSScrollingInputFilterSPI.h
+    spi/mac/NSScrollingMomentumCalculatorSPI.h
+    spi/mac/NSSearchFieldCellSPI.h
+    spi/mac/NSServicesRolloverButtonCellSPI.h
+    spi/mac/NSSharingServicePickerSPI.h
+    spi/mac/NSSharingServiceSPI.h
+    spi/mac/NSSpellCheckerSPI.h
+    spi/mac/NSTextFieldCellSPI.h
+    spi/mac/NSTextFinderSPI.h
+    spi/mac/NSTextInputContextSPI.h
+    spi/mac/NSTextTableSPI.h
+    spi/mac/NSUndoManagerSPI.h
+    spi/mac/NSViewSPI.h
+    spi/mac/NSWindowSPI.h
+    spi/mac/PIPSPI.h
     spi/mac/PowerLogSPI.h
+    spi/mac/QuarantineSPI.h
     spi/mac/QuickLookMacSPI.h
+    spi/mac/TelephonyUtilitiesSPI.h
 
     system/cocoa/RegexHelper.h
     system/cocoa/SleepDisablerCocoa.h
@@ -168,7 +210,6 @@ list(APPEND PAL_PUBLIC_HEADERS
     system/mac/DefaultSearchProvider.h
     system/mac/PopupMenu.h
     system/mac/SystemSleepListenerMac.h
-    system/mac/WebPanel.h
 )
 
 list(APPEND PAL_UNIFIED_SOURCE_LIST_FILES
@@ -185,3 +226,65 @@ list(APPEND PAL_PRIVATE_INCLUDE_DIRECTORIES
     "${PAL_DIR}/pal/spi/cocoa"
     "${PAL_DIR}/pal/spi/mac"
 )
+
+
+if (WEBKIT_SDK_IS_MACOS)
+
+list(APPEND PAL_UNIFIED_SOURCE_LIST_FILES
+    "SourcesMac.txt"
+)
+
+endif ()
+
+if (WEBKIT_SDK_IS_IOS_FAMILY)
+
+
+list(APPEND PAL_PUBLIC_HEADERS
+    ios/AVSystemRoutingSoftLink.h
+    ios/ManagedConfigurationSoftLink.h
+    ios/QuickLookSoftLink.h
+    ios/SystemStatusSoftLink.h
+
+    spi/ios/AXRuntimeSPI.h
+    spi/ios/BarcodeSupportSPI.h
+    spi/ios/CelestialSPI.h
+    spi/ios/CoreUISPI.h
+    spi/ios/IOKitSPIIOS.h
+    spi/ios/ManagedConfigurationSPI.h
+    spi/ios/MediaPlayerSPI.h
+    spi/ios/MobileKeyBagSPI.h
+    spi/ios/OpenGLESSPI.h
+    spi/ios/QuickLookSPI.h
+    spi/ios/SBSStatusBarSPI.h
+    spi/ios/SystemPreviewSPI.h
+
+    system/ios/Device.h
+)
+
+list(APPEND PAL_SOURCES
+    ios/AVSystemRoutingSoftLink.mm
+    ios/ManagedConfigurationSoftLink.mm
+    ios/QuickLookSoftLink.mm
+    ios/SystemStatusSoftLink.mm
+    ios/UIKitSoftLink.mm
+
+    spi/ios/DataDetectorsUISoftLink.mm
+
+    system/Sound.cpp
+
+    system/ios/Device.cpp
+    system/ios/SleepDisablerIOS.mm
+    system/ios/UserInterfaceIdiom.mm
+
+    text/KillRing.cpp
+)
+
+list(APPEND PAL_PRIVATE_INCLUDE_DIRECTORIES
+    "${PAL_DIR}/pal/spi/ios"
+    "${PAL_DIR}/pal/system/cocoa"
+    "${PAL_DIR}/pal/system/ios"
+)
+
+target_compile_options(PAL PRIVATE ${WEBKIT_PRIVATE_FRAMEWORKS_COMPILE_FLAG})
+
+endif ()

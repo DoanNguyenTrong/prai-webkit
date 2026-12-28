@@ -27,7 +27,6 @@
 #include "CSSCalcSymbolTable.h"
 #include "CSSPrimitiveNumericRange.h"
 #include "CSSToLengthConversionData.h"
-#include "StyleComputedStyle.h"
 
 namespace WebCore {
 
@@ -39,8 +38,7 @@ namespace CSSCalc {
 struct Tree;
 }
 
-namespace Style {
-namespace Calculation {
+namespace Style::Calculation {
 
 struct Tree;
 
@@ -50,9 +48,6 @@ struct ToCSSOptions {
 
     // `range` represents the allowed numeric range for the calculated result.
     CSS::Range range;
-
-    // `style` represents the ComputedStyle the Tree is from for zoom calculations.
-    const ComputedStyle& style;
 };
 
 struct ToStyleOptions {
@@ -75,6 +70,5 @@ CSSCalc::Tree toCSS(const Tree&, const ToCSSOptions&);
 // Converts from CSSCalc::Tree to Style::Calculation::Tree.
 Tree toStyle(const CSSCalc::Tree&, const ToStyleOptions&);
 
-} // namespace Calculation
-} // namespace Style
+} // namespace Style::Calculation
 } // namespace WebCore

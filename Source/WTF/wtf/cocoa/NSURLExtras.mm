@@ -26,6 +26,10 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#if !__has_feature(objc_arc)
+#error This file requires ARC. Add the "-fobjc-arc" compiler flag for this file.
+#endif
+
 #import "config.h"
 #import "NSURLExtras.h"
 
@@ -91,32 +95,32 @@ void loadIDNAllowedScriptList()
 
 } // namespace URLHelpers
     
-static String decodePercentEscapes(const String& string)
+static RefPtr<StringImpl> decodePercentEscapes(StringImpl* string)
 {
-    auto substring = adoptCF(CFURLCreateStringByReplacingPercentEscapes(nullptr, string.createCFString().get(), CFSTR("")));
+    RetainPtr substring = adoptCF(CFURLCreateStringByReplacingPercentEscapes(nullptr, createCFString(string).get(), CFSTR("")));
     if (!substring)
         return string;
-    return substring.get();
+    return StringImpl::create(substring.get());
 }
 
 NSString *decodeHostName(NSString *string)
 {
-    std::optional<String> host = URLHelpers::mapHostName(string, nullptr);
+    auto host = URLHelpers::mapHostName(StringImpl::create(string).get(), nullptr);
     if (!host)
         return nil;
     if (!*host)
         return string;
-    return host->createNSString().autorelease();
+    return createNSString(*host).autorelease();
 }
 
 NSString *encodeHostName(NSString *string)
 {
-    std::optional<String> host = URLHelpers::mapHostName(string, decodePercentEscapes);
+    auto host = URLHelpers::mapHostName(StringImpl::create(string).get(), decodePercentEscapes);
     if (!host)
         return nil;
     if (!*host)
         return string;
-    return host->createNSString().autorelease();
+    return createNSString(*host).autorelease();
 }
 
 static RetainPtr<NSString> stringByTrimmingWhitespace(NSString *string)
@@ -186,8 +190,7 @@ static RetainPtr<NSData> dataWithUserTypedString(NSString *string)
     if (outBytesCapacity.hasOverflowed())
         return nil;
     
-    Vector<char> outBytes;
-    outBytes.reserveInitialCapacity(outBytesCapacity);
+    Vector<char> outBytes(ReserveCapacityTag { }, outBytesCapacity);
     for (auto c : inBytes) {
         if (c <= 0x20 || c >= 0x7f)
             outBytes.appendList({ '%', upperNibbleToASCIIHexDigit(c), lowerNibbleToASCIIHexDigit(c) });
@@ -206,18 +209,18 @@ NSURL *URLWithUserTypedString(NSString *string, NSURL *)
     if (!string)
         return nil;
 
-    auto mappedString = URLHelpers::mapHostNames(stringByTrimmingWhitespace(string).get(), decodePercentEscapes);
+    auto mappedString = URLHelpers::mapHostNames(StringImpl::create(stringByTrimmingWhitespace(string).get()).get(), decodePercentEscapes);
     if (!mappedString)
         return nil;
 
     // Let's check whether the URL is bogus.
-    URL url { URL { }, mappedString };
+    URL url { URL { }, mappedString.get() };
     if (!url.createCFURL())
         return nil;
 
     // FIXME: https://bugs.webkit.org/show_bug.cgi?id=186057
     // We should be able to use url.createCFURL instead of using directly CFURL parsing routines.
-    RetainPtr data = dataWithUserTypedString(mappedString.createNSString().get());
+    RetainPtr data = dataWithUserTypedString(createNSString(mappedString).get());
     if (!data)
         return [NSURL URLWithString:@""];
 
@@ -321,7 +324,7 @@ NSData *originalURLData(NSURL *URL)
 
 NSString *userVisibleString(NSURL *URL)
 {
-    return URLHelpers::userVisibleURL(byteCast<Latin1Character>(span(originalURLData(URL)))).createNSString().autorelease();
+    return createNSString(URLHelpers::userVisibleURL(byteCast<char8_t>(span(originalURLData(URL))))).autorelease();
 }
 
 BOOL isUserVisibleURL(NSString *string)

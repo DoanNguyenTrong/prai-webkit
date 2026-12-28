@@ -40,6 +40,7 @@
 #include "HRTFPanner.h"
 #include <algorithm>
 #include <math.h>
+#include <wtf/Borrow.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/MakeString.h>
@@ -68,7 +69,7 @@ constexpr size_t ResponseFrameSize = 256;
 constexpr float ResponseSampleRate = 44100;
 
 static Lock audioBusMapLock;
-static HashMap<String, Ref<AudioBus>>& NODELETE concatenatedImpulseResponsesMap() WTF_REQUIRES_LOCK(audioBusMapLock)
+NODELETE static HashMap<String, Ref<AudioBus>>& concatenatedImpulseResponsesMap() WTF_REQUIRES_LOCK(audioBusMapLock)
 {
     static NeverDestroyed<HashMap<String, Ref<AudioBus>>> audioBusMap;
     return audioBusMap;
@@ -82,13 +83,13 @@ static RefPtr<AudioBus> getConcatenatedImpulseResponsesForSubject(const String& 
     {
         Locker locker { audioBusMapLock };
         auto& cache = concatenatedImpulseResponsesMap();
-        bus = cache.get(subjectName);
+        bus = borrow(cache)->get(subjectName);
         if (!bus) {
-            bus = AudioBus::loadPlatformResource(subjectName.utf8().data(), ResponseSampleRate);
+            bus = AudioBus::loadPlatformResource(subjectName, ResponseSampleRate);
             ASSERT(bus);
             if (!bus)
                 return nullptr;
-            cache.add(subjectName.isolatedCopy(), *bus);
+            cache.add(subjectName, *bus);
         }
     }
 
@@ -182,9 +183,9 @@ bool HRTFElevation::calculateKernelsForAzimuthElevation(int azimuth, int elevati
     AudioChannel* leftEarImpulseResponse = response->channel(AudioBus::ChannelLeft);
     AudioChannel* rightEarImpulseResponse = response->channel(AudioBus::ChannelRight);
 #else
-    auto resourceName = makeString("IRC_"_s, subjectName, "_C_R0195_T"_s, pad('0', 3, azimuth), "_P"_s, pad('0', 3, positiveElevation)).utf8();
+    auto resourceName = makeString("IRC_"_s, subjectName, "_C_R0195_T"_s, pad('0', 3, azimuth), "_P"_s, pad('0', 3, positiveElevation));
 
-    RefPtr<AudioBus> impulseResponse(AudioBus::loadPlatformResource(resourceName.data(), sampleRate));
+    RefPtr<AudioBus> impulseResponse(AudioBus::loadPlatformResource(resourceName, sampleRate));
 
     ASSERT(impulseResponse.get());
     if (!impulseResponse.get())
@@ -301,8 +302,8 @@ std::unique_ptr<HRTFElevation> HRTFElevation::createByInterpolatingSlices(HRTFEl
     
     // Interpolate kernels of corresponding azimuths of the two elevations.
     for (unsigned i = 0; i < NumberOfTotalAzimuths; ++i) {
-        (*kernelListL)[i] = HRTFKernel::createInterpolatedKernel(kernelListL1->at(i).get(), kernelListL2->at(i).get(), x);
-        (*kernelListR)[i] = HRTFKernel::createInterpolatedKernel(kernelListR1->at(i).get(), kernelListR2->at(i).get(), x);
+        (*kernelListL)[i] = HRTFKernel::createInterpolatedKernel(protect(kernelListL1->at(i)).get(), protect(kernelListL2->at(i)).get(), x);
+        (*kernelListR)[i] = HRTFKernel::createInterpolatedKernel(protect(kernelListR1->at(i)).get(), protect(kernelListR2->at(i)).get(), x);
     }
 
     // Interpolate elevation angle.

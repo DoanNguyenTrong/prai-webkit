@@ -1,0 +1,5 @@
+One
+Two
+
+PASS drawElementImage does not draw cross-origin images for ::marker
+

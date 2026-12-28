@@ -28,7 +28,9 @@
 
 #include "URLSchemeTaskParameters.h"
 #include "WebPageProxy.h"
+#include "WebProcessProxy.h"
 #include "WebURLSchemeTask.h"
+#include <wtf/Borrow.h>
 
 namespace WebKit {
 using namespace WebCore;
@@ -42,79 +44,73 @@ WebURLSchemeHandler::~WebURLSchemeHandler()
 
 void WebURLSchemeHandler::startTask(WebPageProxy& page, WebProcessProxy& process, PageIdentifier webPageID, URLSchemeTaskParameters&& parameters, SyncLoadCompletionHandler&& completionHandler)
 {
-    auto taskIdentifier = parameters.taskIdentifier;
-    auto result = m_tasks.add({ taskIdentifier, page.identifier() }, WebURLSchemeTask::create(*this, page, process, webPageID, WTF::move(parameters), WTF::move(completionHandler)));
-    ASSERT(result.isNewEntry);
+    ScopedResourceLoaderIdentifier taskIdentifier { parameters.taskIdentifier, process.coreProcessIdentifier() };
+    Ref task = WebURLSchemeTask::create(*this, page, process, webPageID, WTF::move(parameters), WTF::move(completionHandler));
+    bool isNewTask = m_tasks.add({ taskIdentifier, page.identifier() }, task.copyRef()).isNewEntry;
+    ASSERT_UNUSED(isNewTask, isNewTask);
 
-    auto pageEntry = m_tasksByPageIdentifier.add(page.identifier(), HashSet<WebCore::ResourceLoaderIdentifier>());
+    auto pageEntry = m_tasksByPageIdentifier.add(page.identifier(), HashSet<WebCore::ScopedResourceLoaderIdentifier>());
     ASSERT(!pageEntry.iterator->value.contains(taskIdentifier));
     pageEntry.iterator->value.add(taskIdentifier);
 
-    platformStartTask(page, result.iterator->value);
+    platformStartTask(page, task);
 }
 
-WebProcessProxy* WebURLSchemeHandler::processForTaskIdentifier(WebPageProxy& page, WebCore::ResourceLoaderIdentifier taskIdentifier) const
+void WebURLSchemeHandler::stopAllTasksForPage(WebPageProxy& page, WebProcessProxy* process, std::optional<PageIdentifier> webPageID)
 {
-    auto key = std::make_pair(taskIdentifier, page.identifier());
-    if (!decltype(m_tasks)::isValidKey(key))
-        return nullptr;
-    auto iterator = m_tasks.find(key);
-    if (iterator == m_tasks.end())
-        return nullptr;
-    return &iterator->value->process();
-}
+    Vector<WebCore::ScopedResourceLoaderIdentifier> taskIdentifiersToStop;
+    {
+        auto pageIdentifier = page.identifier();
+        Borrow tasksByPageIdentifier { m_tasksByPageIdentifier };
+        auto iterator = tasksByPageIdentifier->find(pageIdentifier);
+        if (iterator == tasksByPageIdentifier->end())
+            return;
 
-void WebURLSchemeHandler::stopAllTasksForPage(WebPageProxy& page, WebProcessProxy* process)
-{
-    auto iterator = m_tasksByPageIdentifier.find(page.identifier());
-    if (iterator == m_tasksByPageIdentifier.end())
-        return;
-
-    auto& tasksByPage = iterator->value;
-    auto taskIdentifiersToStop = WTF::compactMap(tasksByPage, [&](auto& taskIdentifier) -> std::optional<WebCore::ResourceLoaderIdentifier> {
-        if (!process || processForTaskIdentifier(page, taskIdentifier) == process)
+        auto& tasksByPage = iterator->value;
+        taskIdentifiersToStop = WTF::compactMap(tasksByPage, [&](auto& taskIdentifier) -> std::optional<WebCore::ScopedResourceLoaderIdentifier> {
+            if (process && taskIdentifier.processIdentifier() != process->coreProcessIdentifier())
+                return std::nullopt;
+            if (webPageID) {
+                RefPtr task = m_tasks.get({ taskIdentifier, pageIdentifier });
+                if (!task || task->webPageID() != webPageID)
+                    return std::nullopt;
+            }
             return taskIdentifier;
-        return std::nullopt;
-    });
+        });
+    }
 
-    for (auto& taskIdentifier : taskIdentifiersToStop)
+    for (auto& taskIdentifier : borrow(taskIdentifiersToStop))
         stopTask(page, taskIdentifier);
-
 }
 
-void WebURLSchemeHandler::stopTask(WebPageProxy& page, WebCore::ResourceLoaderIdentifier taskIdentifier)
+void WebURLSchemeHandler::stopTask(WebPageProxy& page, WebCore::ScopedResourceLoaderIdentifier taskIdentifier)
 {
     auto key = std::make_pair(taskIdentifier, page.identifier());
-    if (!decltype(m_tasks)::isValidKey(key))
-        return;
-    auto iterator = m_tasks.find(key);
-    if (iterator == m_tasks.end())
+    RefPtr task = m_tasks.take(key);
+    if (!task)
         return;
 
-    Ref task = iterator->value;
     task->stop();
-    platformStopTask(page, task);
+    platformStopTask(page, *task);
 
     removeTaskFromPageMap(page.identifier(), taskIdentifier);
-    m_tasks.remove(iterator);
 }
 
 void WebURLSchemeHandler::taskCompleted(WebPageProxyIdentifier pageID, WebURLSchemeTask& task)
 {
-    auto takenTask = m_tasks.take({ task.resourceLoaderID(), pageID });
+    ScopedResourceLoaderIdentifier taskIdentifier { task.resourceLoaderID(), task.process().coreProcessIdentifier() };
+    auto takenTask = m_tasks.take({ taskIdentifier, pageID });
     ASSERT_UNUSED(takenTask, takenTask == &task);
-    removeTaskFromPageMap(*task.pageProxyID(), task.resourceLoaderID());
+    removeTaskFromPageMap(*task.pageProxyID(), taskIdentifier);
 
     platformTaskCompleted(task);
 }
 
-void WebURLSchemeHandler::removeTaskFromPageMap(WebPageProxyIdentifier pageID, WebCore::ResourceLoaderIdentifier taskID)
+void WebURLSchemeHandler::removeTaskFromPageMap(WebPageProxyIdentifier pageID, WebCore::ScopedResourceLoaderIdentifier taskID)
 {
     auto iterator = m_tasksByPageIdentifier.find(pageID);
-    ASSERT(iterator != m_tasksByPageIdentifier.end());
+    RELEASE_ASSERT(iterator != m_tasksByPageIdentifier.end());
     ASSERT(iterator->value.contains(taskID));
-    if (!decltype(iterator->value)::isValidValue(taskID))
-        return;
     iterator->value.remove(taskID);
     if (iterator->value.isEmpty())
         m_tasksByPageIdentifier.remove(iterator);

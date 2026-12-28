@@ -62,7 +62,7 @@ public:
     using KeyType = Key;
     using ValueType = Value;
 
-    struct AddResult {
+    struct WTF_VIEW_TYPE AddResult {
         using IteratorType = OrderedHashTableIterator<OrderedHashTable, ValueType>;
         IteratorType iterator;
         bool isNewEntry;
@@ -100,6 +100,7 @@ public:
         , m_entriesLength(std::exchange(other.m_entriesLength, 0))
         , m_liveCount(std::exchange(other.m_liveCount, 0))
     {
+        other.crashIfBorrowed();
     }
 
     OrderedHashTable& operator=(const OrderedHashTable& other)
@@ -120,11 +121,14 @@ public:
 
     ~OrderedHashTable()
     {
+        crashIfBorrowed();
         deallocateAll();
     }
 
     void swap(OrderedHashTable& other)
     {
+        crashIfBorrowed();
+        other.crashIfBorrowed();
         std::swap(m_buckets, other.m_buckets);
         std::swap(m_entries, other.m_entries);
         std::swap(m_bucketCount, other.m_bucketCount);
@@ -177,7 +181,7 @@ public:
         return const_reverse_iterator(this, 0);
     }
 
-    ValueType* lookup(const KeyType& key)
+    ValueType* lookup(const KeyType& key) LIFETIME_BOUND
     {
         if (!m_buckets)
             return nullptr;
@@ -195,13 +199,13 @@ public:
         }
     }
 
-    const ValueType* lookup(const KeyType& key) const
+    const ValueType* lookup(const KeyType& key) const LIFETIME_BOUND
     {
         return const_cast<OrderedHashTable*>(this)->lookup(key);
     }
 
     template<typename HashTranslator, typename T>
-    ValueType* lookup(const T& key)
+    ValueType* lookup(const T& key) LIFETIME_BOUND
     {
         if (!m_buckets)
             return nullptr;
@@ -220,7 +224,7 @@ public:
     }
 
     template<typename HashTranslator, typename T>
-    const ValueType* lookup(const T& key) const
+    const ValueType* lookup(const T& key) const LIFETIME_BOUND
     {
         return const_cast<OrderedHashTable*>(this)->template lookup<HashTranslator>(key);
     }
@@ -297,19 +301,20 @@ public:
         return const_cast<OrderedHashTable*>(this)->template lookup<HashTranslator>(key) != nullptr;
     }
 
-    AddResult add(const KeyType& key, NOESCAPE const auto& valueFunctor)
+    AddResult add(const KeyType& key, NOESCAPE const auto& valueFunctor) LIFETIME_BOUND
     {
         return internalAdd(key, valueFunctor);
     }
 
-    AddResult add(KeyType&& key, NOESCAPE const auto& valueFunctor)
+    AddResult add(KeyType&& key, NOESCAPE const auto& valueFunctor) LIFETIME_BOUND
     {
         return internalAdd(std::forward<KeyType>(key), valueFunctor);
     }
 
     template<typename HashTranslator, typename K>
-    AddResult add(K&& key, NOESCAPE const auto& valueFunctor)
+    AddResult add(K&& key, NOESCAPE const auto& valueFunctor) LIFETIME_BOUND
     {
+        crashIfBorrowed();
         if (!m_buckets) {
             initializeBuckets(initialBucketCount);
             allocateEntries(entriesCapacityFromBucketCount(initialBucketCount));
@@ -358,20 +363,23 @@ public:
 
     void remove(iterator it)
     {
+        crashIfBorrowed();
         ASSERT(it.m_table == this);
-        ASSERT(it.m_index < m_entriesLength);
+        ASSERT_WITH_SECURITY_IMPLICATION(it.m_index < m_entriesLength);
         removeEntryAtIndex(it.m_index);
     }
 
     void remove(const_iterator it)
     {
+        crashIfBorrowed();
         ASSERT(it.m_table == this);
-        ASSERT(it.m_index < m_entriesLength);
+        ASSERT_WITH_SECURITY_IMPLICATION(it.m_index < m_entriesLength);
         removeEntryAtIndex(it.m_index);
     }
 
     void remove(const KeyType& key)
     {
+        crashIfBorrowed();
         auto it = find(key);
         if (it != end())
             remove(it);
@@ -379,6 +387,7 @@ public:
 
     bool removeIf(NOESCAPE const auto& functor)
     {
+        crashIfBorrowed();
         // Defer shrinkIfNeeded until after the loop. Shrinking reallocates m_entries
         // and resets m_entriesLength, which would invalidate iteration.
         bool changed = false;
@@ -396,6 +405,7 @@ public:
 
     void clear()
     {
+        crashIfBorrowed();
         deallocateAll();
         m_buckets = nullptr;
         m_entries = nullptr;
@@ -407,6 +417,7 @@ public:
 
     void reserveInitialCapacity(unsigned keyCount)
     {
+        crashIfBorrowed();
         ASSERT(isEmpty());
         ASSERT(!m_entriesLength);
         if (!keyCount)
@@ -432,6 +443,12 @@ public:
     }
 
 private:
+    template<typename, typename, typename, typename, typename, typename> friend class OrderedHashMap;
+    template<typename, typename, typename, typename> friend class OrderedHashSet;
+
+    bool setIsBorrowed(bool isBorrowed) const { return std::exchange(m_isBorrowed, isBorrowed); }
+    void crashIfBorrowed() const { RELEASE_ASSERT(!m_isBorrowed); }
+
     static constexpr uint32_t emptyBucket = UINT32_MAX;
     static constexpr unsigned initialBucketCount = 8;
 
@@ -505,6 +522,7 @@ private:
     template<typename K>
     AddResult internalAdd(K&& key, NOESCAPE const auto& valueFunctor)
     {
+        crashIfBorrowed();
         if (!m_buckets) {
             initializeBuckets(initialBucketCount);
             allocateEntries(entriesCapacityFromBucketCount(initialBucketCount));
@@ -548,8 +566,8 @@ private:
 
     void removeEntryAtIndex(uint32_t index)
     {
-        ASSERT(index < m_entriesLength);
-        ASSERT(!isDeletedEntry(m_entries[index]));
+        ASSERT_WITH_SECURITY_IMPLICATION(index < m_entriesLength);
+        ASSERT_WITH_SECURITY_IMPLICATION(!isDeletedEntry(m_entries[index]));
 
         // The bucket slot keeps pointing at this entry; probes skip it via
         // isDeletedEntry, so no second probe is needed here.
@@ -632,10 +650,11 @@ private:
     uint32_t m_entriesCapacity { 0 };
     uint32_t m_entriesLength { 0 };
     uint32_t m_liveCount { 0 };
+    mutable bool m_isBorrowed { false };
 };
 
 template<typename TableType, typename ValueType>
-class OrderedHashTableIterator {
+class WTF_VIEW_TYPE OrderedHashTableIterator {
 public:
     using iterator_category = std::bidirectional_iterator_tag;
     using value_type = ValueType;
@@ -648,7 +667,7 @@ public:
     ValueType* get() const
     {
         ASSERT(m_table);
-        ASSERT(m_index < m_table->entriesLength());
+        ASSERT_WITH_SECURITY_IMPLICATION(m_index < m_table->entriesLength());
         return &m_table->entries()[m_index];
     }
 
@@ -674,7 +693,7 @@ public:
     OrderedHashTableIterator& operator--()
     {
         ASSERT(m_table);
-        ASSERT(m_index > 0);
+        ASSERT_WITH_SECURITY_IMPLICATION(m_index > 0);
         --m_index;
         while (m_index > 0 && m_table->isDeletedEntry(m_table->entries()[m_index]))
             --m_index;
@@ -718,7 +737,7 @@ private:
 };
 
 template<typename TableType, typename ValueType>
-class OrderedHashTableConstIterator {
+class WTF_VIEW_TYPE OrderedHashTableConstIterator {
 public:
     using iterator_category = std::bidirectional_iterator_tag;
     using value_type = ValueType;
@@ -737,7 +756,7 @@ public:
     const ValueType* get() const
     {
         ASSERT(m_table);
-        ASSERT(m_index < m_table->entriesLength());
+        ASSERT_WITH_SECURITY_IMPLICATION(m_index < m_table->entriesLength());
         return &m_table->entries()[m_index];
     }
 
@@ -763,7 +782,7 @@ public:
     OrderedHashTableConstIterator& operator--()
     {
         ASSERT(m_table);
-        ASSERT(m_index > 0);
+        ASSERT_WITH_SECURITY_IMPLICATION(m_index > 0);
         --m_index;
         while (m_index > 0 && m_table->isDeletedEntry(m_table->entries()[m_index]))
             --m_index;
@@ -805,7 +824,7 @@ private:
 };
 
 template<typename TableType, typename ValueType>
-class OrderedHashTableReverseIterator {
+class WTF_VIEW_TYPE OrderedHashTableReverseIterator {
 public:
     using iterator_category = std::forward_iterator_tag;
     using value_type = ValueType;
@@ -818,8 +837,8 @@ public:
     ValueType* get() const
     {
         ASSERT(m_table);
-        ASSERT(m_index > 0);
-        ASSERT(m_index <= m_table->entriesLength());
+        ASSERT_WITH_SECURITY_IMPLICATION(m_index > 0);
+        ASSERT_WITH_SECURITY_IMPLICATION(m_index <= m_table->entriesLength());
         return &m_table->entries()[m_index - 1];
     }
 
@@ -829,7 +848,7 @@ public:
     OrderedHashTableReverseIterator& operator++()
     {
         ASSERT(m_table);
-        ASSERT(m_index > 0);
+        ASSERT_WITH_SECURITY_IMPLICATION(m_index > 0);
         --m_index;
         skipDeleted();
         return *this;
@@ -869,7 +888,7 @@ private:
 };
 
 template<typename TableType, typename ValueType>
-class OrderedHashTableConstReverseIterator {
+class WTF_VIEW_TYPE OrderedHashTableConstReverseIterator {
 public:
     using iterator_category = std::forward_iterator_tag;
     using value_type = ValueType;
@@ -888,8 +907,8 @@ public:
     const ValueType* get() const
     {
         ASSERT(m_table);
-        ASSERT(m_index > 0);
-        ASSERT(m_index <= m_table->entriesLength());
+        ASSERT_WITH_SECURITY_IMPLICATION(m_index > 0);
+        ASSERT_WITH_SECURITY_IMPLICATION(m_index <= m_table->entriesLength());
         return &m_table->entries()[m_index - 1];
     }
 
@@ -899,7 +918,7 @@ public:
     OrderedHashTableConstReverseIterator& operator++()
     {
         ASSERT(m_table);
-        ASSERT(m_index > 0);
+        ASSERT_WITH_SECURITY_IMPLICATION(m_index > 0);
         --m_index;
         skipDeleted();
         return *this;

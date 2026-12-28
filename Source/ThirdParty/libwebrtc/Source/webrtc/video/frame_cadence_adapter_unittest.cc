@@ -50,7 +50,6 @@ namespace {
 using ::testing::_;
 using ::testing::ElementsAre;
 using ::testing::InSequence;
-using ::testing::InvokeWithoutArgs;
 using ::testing::Mock;
 using ::testing::NiceMock;
 using ::testing::Pair;
@@ -250,10 +249,10 @@ TEST(FrameCadenceAdapterTest, DelayedProcessingUnderSlightContention) {
   // Expect frame delivery at 1 sec despite target sequence not running
   // callbacks for the time skipped.
   constexpr TimeDelta time_skipped = TimeDelta::Millis(999);
-  EXPECT_CALL(callback, OnFrame).WillOnce(InvokeWithoutArgs([&] {
+  EXPECT_CALL(callback, OnFrame).WillOnce([&] {
     EXPECT_EQ(time_controller.GetClock()->CurrentTime(),
               Timestamp::Zero() + TimeDelta::Seconds(1));
-  }));
+  });
   adapter->OnFrame(CreateFrame());
   time_controller.SkipForwardBy(time_skipped);
   time_controller.AdvanceTime(TimeDelta::Seconds(1) - time_skipped);
@@ -274,10 +273,10 @@ TEST(FrameCadenceAdapterTest, DelayedProcessingUnderHeavyContention) {
   // is not running callbacks for the initial 1+ sec.
   constexpr TimeDelta time_skipped =
       TimeDelta::Seconds(1) + TimeDelta::Micros(1);
-  EXPECT_CALL(callback, OnFrame).WillOnce(InvokeWithoutArgs([&] {
+  EXPECT_CALL(callback, OnFrame).WillOnce([&] {
     EXPECT_EQ(time_controller.GetClock()->CurrentTime(),
               Timestamp::Zero() + time_skipped);
-  }));
+  });
   adapter->OnFrame(CreateFrame());
   time_controller.SkipForwardBy(time_skipped);
   time_controller.AdvanceTime(TimeDelta::Zero());
@@ -336,40 +335,59 @@ TEST(FrameCadenceAdapterTest, RepeatsFramesDelayed) {
   time_controller.AdvanceTime(TimeDelta::Seconds(1));
 }
 
-TEST(FrameCadenceAdapterTest, SetsIsRepeatFrameFlag) {
+TEST(FrameCadenceAdapterTest, SetsRepeatMode) {
   MockCallback callback;
   GlobalSimulatedTimeController time_controller(Timestamp::Millis(47892223));
   FieldTrials no_field_trials = CreateTestFieldTrials();
   auto adapter = CreateAdapter(no_field_trials, time_controller.GetClock());
   adapter->Initialize(&callback);
   adapter->SetZeroHertzModeEnabled(
-      FrameCadenceAdapterInterface::ZeroHertzModeParams{});
+      FrameCadenceAdapterInterface::ZeroHertzModeParams{.num_simulcast_layers =
+                                                            1});
+  adapter->UpdateLayerStatus(0, /*enabled=*/true);
   adapter->OnConstraintsChanged(
       VideoTrackSourceConstraints{.min_fps = 0, .max_fps = 1});
 
-  // Send one frame, expect is_repeat_frame to be false.
+  // Send one frame, expect repeat_mode to be kNone.
   auto frame = CreateFrameWithTimestamps(&time_controller);
   adapter->OnFrame(frame);
   EXPECT_CALL(callback, OnFrame)
       .WillOnce([&](Timestamp, bool, const VideoFrame& frame) {
+        EXPECT_EQ(frame.repeat_mode(), VideoFrame::RepeatMode::kNone);
         EXPECT_FALSE(frame.is_repeat_frame());
       });
   time_controller.AdvanceTime(TimeDelta::Seconds(1));
   Mock::VerifyAndClearExpectations(&callback);
 
-  // Expect the repeated frame to have is_repeat_frame set to true.
+  // Expect the unconverged repeated frame to have kQualityConvergence.
   EXPECT_CALL(callback, OnFrame)
       .WillOnce([&](Timestamp, bool, const VideoFrame& frame) {
+        EXPECT_EQ(frame.repeat_mode(),
+                  VideoFrame::RepeatMode::kQualityConvergence);
+        EXPECT_TRUE(frame.is_repeat_frame());
+      });
+  // The already scheduled repeat fires as a quality-convergence repeat.
+  // Marking quality as converged before it fires makes it schedule the
+  // following repeat as an idle keep-alive.
+  adapter->UpdateLayerQualityConvergence(0, /*converged=*/true);
+  time_controller.AdvanceTime(TimeDelta::Seconds(1));
+  Mock::VerifyAndClearExpectations(&callback);
+
+  // Expect the converged idle repeated frame to have kKeepAlive.
+  EXPECT_CALL(callback, OnFrame)
+      .WillOnce([&](Timestamp, bool, const VideoFrame& frame) {
+        EXPECT_EQ(frame.repeat_mode(), VideoFrame::RepeatMode::kKeepAlive);
         EXPECT_TRUE(frame.is_repeat_frame());
       });
   time_controller.AdvanceTime(TimeDelta::Seconds(1));
   Mock::VerifyAndClearExpectations(&callback);
 
-  // Send a new frame, expect is_repeat_frame to be false again.
+  // Send a new frame, expect repeat_mode to be kNone again.
   auto new_frame = CreateFrameWithTimestamps(&time_controller);
   adapter->OnFrame(new_frame);
   EXPECT_CALL(callback, OnFrame)
       .WillOnce([&](Timestamp, bool, const VideoFrame& frame) {
+        EXPECT_EQ(frame.repeat_mode(), VideoFrame::RepeatMode::kNone);
         EXPECT_FALSE(frame.is_repeat_frame());
       });
   time_controller.AdvanceTime(TimeDelta::Seconds(1));
@@ -1151,22 +1169,21 @@ TEST(FrameCadenceAdapterRealTimeTest, ScheduledRepeatAllowsForSlowEncode) {
     auto frame = CreateFrame();
     constexpr int kSleepMs = 400;
     constexpr TimeDelta kAllowedBelate = TimeDelta::Millis(151);
-    EXPECT_CALL(callback, OnFrame)
-        .WillRepeatedly(InvokeWithoutArgs([&, kAllowedBelate] {
-          ++frame_counter;
-          // Avoid the first OnFrame and sleep on the second.
-          if (frame_counter == 2) {
-            start_time = clock->CurrentTime();
-            Thread::SleepMs(kSleepMs);
-          } else if (frame_counter == 3) {
-            TimeDelta diff =
-                clock->CurrentTime() - (*start_time + TimeDelta::Millis(500));
-            RTC_LOG(LS_ERROR)
-                << "Difference in when frame should vs is appearing: " << diff;
-            EXPECT_LT(diff, kAllowedBelate);
-            event.Set();
-          }
-        }));
+    EXPECT_CALL(callback, OnFrame).WillRepeatedly([&, kAllowedBelate] {
+      ++frame_counter;
+      // Avoid the first OnFrame and sleep on the second.
+      if (frame_counter == 2) {
+        start_time = clock->CurrentTime();
+        Thread::SleepMs(kSleepMs);
+      } else if (frame_counter == 3) {
+        TimeDelta diff =
+            clock->CurrentTime() - (*start_time + TimeDelta::Millis(500));
+        RTC_LOG(LS_ERROR) << "Difference in when frame should vs is appearing: "
+                          << diff;
+        EXPECT_LT(diff, kAllowedBelate);
+        event.Set();
+      }
+    });
     adapter->OnFrame(frame);
   });
   event.Wait(Event::kForever);

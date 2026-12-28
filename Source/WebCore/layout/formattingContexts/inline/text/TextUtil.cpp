@@ -28,41 +28,59 @@
 #include "TextUtil.h"
 
 #include "BreakablePositions.h"
-#include "ComplexTextController.h"
+#include "FontCascade.h"
 #include "FontCascadeFonts.h"
 #include "FontCascadeInlines.h"
 #include "FontInlines.h"
+#include "Hyphenation.h"
 #include "InlineLineTypes.h"
 #include "InlineTextItem.h"
 #include "Latin1TextIterator.h"
+#include "LayoutElementBox.h"
 #include "LayoutInlineTextBox.h"
-#include "RenderBox.h"
 #include "StyleComputedStyle+GettersInlines.h"
+#include "StyleTabSize.h"
 #include "SurrogatePairAwareTextIterator.h"
 #include "TextRun.h"
 #include "TextSpacing.h"
 #include "UnicodeHelpers.h"
-#include "WidthIterator.h"
 #include <numeric>
 #include <wtf/text/CharacterProperties.h>
 #include <wtf/text/ParsingUtilities.h>
+#include <wtf/text/StringBuilder.h>
 #include <wtf/text/TextBreakIterator.h>
 
-namespace WebCore {
-namespace Layout {
+namespace WebCore::Layout {
 
-InlineLayoutUnit TextUtil::singleSpaceWidth(const FontCascade& fontCascade, bool canUseSimplifiedContentMeasuring)
+InlineLayoutUnit TextUtil::singleSpaceWidth(const FontCascade& fontCascade, TextAnalysis analysis)
 {
-    auto width = canUseSimplifiedContentMeasuring ? fontCascade.primaryFont().spaceWidth() : fontCascade.widthOfSpaceString();
+    auto width = fontCascade.widthOfSpaceString(analysis);
     if (std::isnan(width) || std::isinf(width)) [[unlikely]]
         return std::isnan(width) ? 0.0f : maxInlineLayoutUnit();
     return width;
+}
+
+std::optional<TextDirection> TextUtil::overridingDirection(const InlineTextBox& inlineTextBox)
+{
+    // Mirrors InlineItemsBuilder::buildBidiParagraph(): visual ordering, or else the closest ancestor with a unicode-bidi other than normal, decides.
+    for (CheckedPtr ancestor = &inlineTextBox.parent();; ancestor = &ancestor->parent()) {
+        CheckedRef style = ancestor->style();
+        if (ancestor->isInlineBox() && (style->rtlOrdering() == Order::Visual || style->unicodeBidi() == UnicodeBidi::Normal))
+            continue;
+        return isOverride(style->unicodeBidi()) || style->rtlOrdering() == Order::Visual ? std::optional { style->writingMode().bidiDirection() } : std::nullopt;
+    }
 }
 
 InlineLayoutUnit TextUtil::width(const InlineTextBox& inlineTextBox, const FontCascade& fontCascade, unsigned from, unsigned to, InlineLayoutUnit contentLogicalLeft, UseTrailingWhitespaceMeasuringOptimization useTrailingWhitespaceMeasuringOptimization, TextSpacing::SpacingState spacingState, GlyphOverflow* glyphOverflow)
 {
     if (from == to)
         return 0;
+
+    if (inlineTextBox.hasSynthesizedGlyph()) {
+        if (inlineTextBox.contentGlyph())
+            return InlineTextBox::contentGlyphAdvanceRatio * fontCascade.size();
+        return std::floor(InlineTextBox::listBulletSize(fontCascade.metricsOfPrimaryFont().intAscent())) + 2;
+    }
 
     if (inlineTextBox.isCombined())
         return fontCascade.size();
@@ -76,27 +94,21 @@ InlineLayoutUnit TextUtil::width(const InlineTextBox& inlineTextBox, const FontC
     auto extendedMeasuring = useTrailingWhitespaceMeasuringOptimization == UseTrailingWhitespaceMeasuringOptimization::Yes && hasKerningOrLigatures && to < text.length() && text[to] == space;
     if (extendedMeasuring)
         ++to;
-    auto width = 0.f;
-    auto useSimplifiedContentMeasuring = inlineTextBox.canUseSimplifiedContentMeasuring();
-    if (useSimplifiedContentMeasuring) {
-        auto view = StringView(text).substring(from, to - from);
-        if (fontCascade.canTakeFixedPitchFastContentMeasuring())
-            width = fontCascade.widthForSimpleTextWithFixedPitch(view, inlineTextBox.style().collapseWhiteSpace());
-        else
-            width = fontCascade.widthForTextUsingSimplifiedMeasuring(view);
-    } else {
-        CheckedRef style = inlineTextBox.style();
-        auto directionalOverride = isOverride(style->unicodeBidi());
-        auto run = WebCore::TextRun { StringView(text).substring(from, to - from), contentLogicalLeft, { }, ExpansionBehavior::defaultBehavior(), directionalOverride ? style->writingMode().bidiDirection() : TextDirection::LTR, directionalOverride };
-        if (!style->collapseWhiteSpace() && !style->tabSize().isZero())
-            run.setTabSize(true, Style::toPlatform(style->tabSize(), style->usedZoomForLength()));
-        // FIXME: consider moving this to TextRun ctor
-        run.setTextSpacingState(spacingState);
-        width = fontCascade.width(run, { }, glyphOverflow);
-    }
+
+    auto forcedDirection = overridingDirection(inlineTextBox);
+    CheckedRef style = inlineTextBox.style();
+    auto width = fontCascade.width(StringView(text).substring(from, to - from), {
+        .direction = forcedDirection.value_or(TextDirection::LTR),
+        .directionalOverride = !!forcedDirection,
+        .spacing = {
+            .xPos = contentLogicalLeft,
+            .tabSize = style->collapseWhiteSpace() ? std::nullopt : std::make_optional(Style::toPlatform(style->tabSize(), style->usedZoomForLength())),
+            .textSpacingState = spacingState,
+        },
+    }, inlineTextBox.textAnalysis(), glyphOverflow);
 
     if (extendedMeasuring)
-        width -= (singleSpaceWidth(fontCascade, useSimplifiedContentMeasuring) + fontCascade.wordSpacing());
+        width -= singleSpaceWidth(fontCascade, inlineTextBox.textAnalysis()) + fontCascade.wordSpacing();
 
     if (std::isnan(width) || std::isinf(width)) [[unlikely]]
         return std::isnan(width) ? 0.0f : maxInlineLayoutUnit();
@@ -116,7 +128,7 @@ InlineLayoutUnit TextUtil::width(const InlineTextItem& inlineTextItem, const Fon
     if (inlineTextItem.isWhitespace()) {
         CheckedRef inlineTextBox = inlineTextItem.inlineTextBox();
         if (!TextUtil::shouldPreserveSpacesAndTabs(inlineTextBox) || (to - from == 1 && inlineTextBox->content()[from] == space))
-            return std::max(0.f, singleSpaceWidth(fontCascade, inlineTextBox->canUseSimplifiedContentMeasuring()));
+            return std::max(0.0f, singleSpaceWidth(fontCascade, inlineTextBox->textAnalysis()));
     }
     return width(protect(inlineTextItem.inlineTextBox()), fontCascade, from, to, contentLogicalLeft, useTrailingWhitespaceMeasuringOptimization, spacingState, glyphOverflow);
 }
@@ -133,7 +145,6 @@ template <typename TextIterator>
 static void fallbackFontsForRunWithIterator(SingleThreadWeakHashSet<const Font>& fallbackFonts, const FontCascade& fontCascade, const TextRun& run, TextIterator& textIterator)
 {
     auto isRTL = run.rtl();
-    auto isSmallCaps = fontCascade.isSmallCaps();
     Ref primaryFont = fontCascade.primaryFont();
 
     char32_t currentCharacter = 0;
@@ -141,10 +152,7 @@ static void fallbackFontsForRunWithIterator(SingleThreadWeakHashSet<const Font>&
     while (textIterator.consume(currentCharacter, clusterLength)) {
 
         auto addFallbackFontForCharacterIfApplicable = [&](auto character) {
-            if (isSmallCaps)
-                character = u_toupper(character);
-
-            auto glyphData = fontCascade.glyphDataForCharacter(character, isRTL);
+            auto glyphData = fontCascade.glyphDataForCharacter(character, isRTL, FontVariant::Normal);
             if (glyphData.glyph && glyphData.font && glyphData.font != primaryFont.ptr()) {
                 auto isNonSpacingMark = U_MASK(u_charType(character)) & U_GC_MN_MASK;
 
@@ -152,10 +160,11 @@ static void fallbackFontsForRunWithIterator(SingleThreadWeakHashSet<const Font>&
                 // "Unsupported Default_ignorable characters must be ignored for text rendering."
                 auto isIgnored = isDefaultIgnorableCodePoint(character);
 
-                // If we include the synthetic bold expansion, then even zero-width glyphs will have their fonts added.
-                if (isNonSpacingMark || glyphData.font->widthForGlyph(glyphData.glyph, Font::SyntheticBoldInclusion::Exclude))
+                Ref font = *glyphData.font;
+                if (isNonSpacingMark || font->widthForGlyph(glyphData.glyph)) {
                     if (!isIgnored)
-                        fallbackFonts.add(*glyphData.font);
+                        fallbackFonts.add(font);
+                }
             }
         };
         addFallbackFontForCharacterIfApplicable(currentCharacter);
@@ -181,57 +190,15 @@ TextUtil::FallbackFontList TextUtil::fallbackFontsForText(StringView textContent
     };
 
     if (includeHyphen == IncludeHyphen::Yes)
-        collectFallbackFonts(TextRun { StringView(style.hyphenString()), { }, { }, ExpansionBehavior::defaultBehavior(), style.writingMode().bidiDirection() });
-    collectFallbackFonts(TextRun { textContent, { }, { }, ExpansionBehavior::defaultBehavior(), style.writingMode().bidiDirection() });
+        collectFallbackFonts(TextRun { StringView(style.hyphenString()), { .direction = style.writingMode().bidiDirection() } });
+    collectFallbackFonts(TextRun { textContent, { .direction = style.writingMode().bidiDirection() } });
     return fallbackFonts;
 }
 
-template <typename TextIterator>
-static TextUtil::EnclosingAscentDescent enclosingGlyphBoundsForRunWithIterator(const FontCascade& fontCascade, bool isRTL, TextIterator& textIterator)
+TextUtil::EnclosingAscentDescent TextUtil::enclosingGlyphBoundsForText(StringView textContent, const Style::ComputedStyle& style, TextAnalysis analysis)
 {
-    auto enclosingAscent = std::optional<InlineLayoutUnit> { };
-    auto enclosingDescent = std::optional<InlineLayoutUnit> { };
-    auto isSmallCaps = fontCascade.isSmallCaps();
-    Ref primaryFont = fontCascade.primaryFont();
-
-    char32_t currentCharacter = 0;
-    unsigned clusterLength = 0;
-    while (textIterator.consume(currentCharacter, clusterLength)) {
-
-        auto computeTopAndBottomForCharacter = [&](auto character) {
-            if (isSmallCaps)
-                character = u_toupper(character);
-
-            auto glyphData = fontCascade.glyphDataForCharacter(character, isRTL);
-            Ref font = glyphData.font ? Ref { *glyphData.font } : primaryFont;
-            auto bounds = font->boundsForGlyph(glyphData.glyph);
-
-            enclosingAscent = std::min(enclosingAscent.value_or(bounds.y()), bounds.y());
-            enclosingDescent = std::max(enclosingDescent.value_or(bounds.maxY()), bounds.maxY());
-        };
-        computeTopAndBottomForCharacter(currentCharacter);
-        textIterator.advance(clusterLength);
-    }
-    return { enclosingAscent.value_or(0.f), enclosingDescent.value_or(0.f) };
-}
-
-TextUtil::EnclosingAscentDescent TextUtil::enclosingGlyphBoundsForText(StringView textContent, const Style::ComputedStyle& style, ShouldUseSimpleGlyphOverflowCodePath shouldUseSimpleGlyphOverflowCodePath)
-{
-    if (textContent.isEmpty())
-        return { };
-
-    if (shouldUseSimpleGlyphOverflowCodePath == ShouldUseSimpleGlyphOverflowCodePath::No) {
-        auto overflow = ComplexTextController::enclosingGlyphBoundsForTextRun(protect(style.fontCascade()), TextRun { textContent });
-        return { overflow.first, overflow.second };
-    }
-
-    if (textContent.is8Bit()) {
-        Latin1TextIterator textIterator { textContent.span8(), 0, textContent.length() };
-        return enclosingGlyphBoundsForRunWithIterator(protect(style.fontCascade()), style.writingMode().isBidiRTL(), textIterator);
-    }
-
-    SurrogatePairAwareTextIterator textIterator { textContent.span16(), 0, textContent.length() };
-    return enclosingGlyphBoundsForRunWithIterator(protect(style.fontCascade()), style.writingMode().isBidiRTL(), textIterator);
+    auto [ascent, descent] = style.fontCascade().verticalGlyphBounds(TextRun { textContent, { .direction = style.writingMode().bidiDirection() } }, analysis);
+    return { ascent, descent };
 }
 
 TextUtil::WordBreakLeft TextUtil::breakWord(const InlineTextItem& inlineTextItem, const FontCascade& fontCascade, InlineLayoutUnit textWidth, InlineLayoutUnit availableWidth, InlineLayoutUnit contentLogicalLeft)
@@ -239,22 +206,23 @@ TextUtil::WordBreakLeft TextUtil::breakWord(const InlineTextItem& inlineTextItem
     return breakWord(protect(inlineTextItem.inlineTextBox()), inlineTextItem.start(), inlineTextItem.length(), textWidth, availableWidth, contentLogicalLeft, fontCascade);
 }
 
-TextUtil::WordBreakLeft TextUtil::breakWord(const InlineTextBox& inlineTextBox, size_t startPosition, size_t length, InlineLayoutUnit textWidth, InlineLayoutUnit availableWidth, InlineLayoutUnit contentLogicalLeft, const FontCascade& fontCascade)
+// Measures the text with widthOfRange(from, to), where from and to are positions in the text.
+template<typename WidthOfRange>
+static TextUtil::WordBreakLeft breakWord(StringView text, size_t startPosition, size_t length, InlineLayoutUnit textWidth, InlineLayoutUnit availableWidth, TextAnalysis analysis, const FontCascade& fontCascade, NOESCAPE const WidthOfRange& widthOfRange)
 {
     ASSERT(availableWidth >= 0);
     ASSERT(length);
-    auto& text = inlineTextBox.content();
 
     if (!textWidth) [[unlikely]] {
         ASSERT_NOT_REACHED();
         return { };
     }
 
-    if (inlineTextBox.canUseSimpleFontCodePath()) {
-
+    if (!analysis.mayHaveMultiCodePointClusters()) {
         auto findBreakingPositionInSimpleText = [&] {
             auto userPerceivedCharacterBoundaryAlignedIndex = [&] (auto index) -> size_t {
-                if (text.is8Bit())
+                // The end of the text is a boundary.
+                if (text.is8Bit() || index >= text.length())
                     return index;
                 auto alignedStartIndex = index;
                 U16_SET_CP_START(text, startPosition, alignedStartIndex);
@@ -262,50 +230,50 @@ TextUtil::WordBreakLeft TextUtil::breakWord(const InlineTextBox& inlineTextBox, 
                 return alignedStartIndex;
             };
 
-            auto trySimplifiedBreakingPosition = [&] (auto start) -> std::optional<WordBreakLeft> {
-                auto mayUseSimplifiedBreakingPositionForFixedPitch = fontCascade.isFixedPitch() && inlineTextBox.canUseSimplifiedContentMeasuring();
+            auto trySimplifiedBreakingPosition = [&](auto start) -> std::optional<TextUtil::WordBreakLeft> {
+                auto mayUseSimplifiedBreakingPositionForFixedPitch = fontCascade.isFixedPitch() && !analysis.mayUseFallbackFonts();
                 if (!mayUseSimplifiedBreakingPositionForFixedPitch)
                     return { };
                 // FIXME: Check if we could bring webkit.org/b/221581 back for system monospace fonts.
                 auto monospaceCharacterWidth = fontCascade.widthOfSpaceString();
                 size_t estimatedCharacterCount = floorf(availableWidth / monospaceCharacterWidth);
                 auto end = userPerceivedCharacterBoundaryAlignedIndex(std::min(start + estimatedCharacterCount, start + length - 1));
-                auto underflowWidth = TextUtil::width(inlineTextBox, fontCascade, start, end, contentLogicalLeft);
+                auto underflowWidth = widthOfRange(start, end);
                 if (underflowWidth > availableWidth || underflowWidth + monospaceCharacterWidth < availableWidth) {
                     // This does not look like a real fixed pitch font. Let's just fall back to regular bisect.
                     // In some edge cases (float precision) using monospaceCharacterWidth here may produce an incorrect off-by-one visual overflow.
                     return { };
                 }
-                return { WordBreakLeft { end - start, underflowWidth } };
+                return { TextUtil::WordBreakLeft { end - start, underflowWidth } };
             };
             if (auto leftSide = trySimplifiedBreakingPosition(startPosition))
                 return *leftSide;
 
-            auto tryEstimateBreakingPosition = [&] (auto start) -> std::optional<WordBreakLeft> {
+            auto tryEstimateBreakingPosition = [&](auto start) -> std::optional<TextUtil::WordBreakLeft> {
                 // Determine if the breaking position can be found within the range of [-1, 1] by using the average width of the characters.
                 auto averageCharacterWidth = InlineLayoutUnit { textWidth / length };
                 size_t candidateLength = availableWidth / averageCharacterWidth;
                 auto candidateEnd = userPerceivedCharacterBoundaryAlignedIndex(start + candidateLength);
                 if (candidateEnd <= start || candidateEnd >= start + length)
                     return { };
-                auto contentWidthAtCandidatePosition = TextUtil::width(inlineTextBox, fontCascade, start, candidateEnd, contentLogicalLeft);
+                auto contentWidthAtCandidatePosition = widthOfRange(start, candidateEnd);
                 if (contentWidthAtCandidatePosition == availableWidth)
-                    return { WordBreakLeft { candidateEnd - start, contentWidthAtCandidatePosition } };
+                    return { TextUtil::WordBreakLeft { candidateEnd - start, contentWidthAtCandidatePosition } };
 
                 if (contentWidthAtCandidatePosition > availableWidth) {
                     // Overshot.
                     if (auto adjustedCandidateEnd = userPerceivedCharacterBoundaryAlignedIndex(candidateEnd - 1); adjustedCandidateEnd > start) {
-                        auto adjustedContentWidth = TextUtil::width(inlineTextBox, fontCascade, start, adjustedCandidateEnd, contentLogicalLeft);
+                        auto adjustedContentWidth = widthOfRange(start, adjustedCandidateEnd);
                         if (adjustedContentWidth <= availableWidth)
-                            return { WordBreakLeft { adjustedCandidateEnd - start, adjustedContentWidth } };
+                            return { TextUtil::WordBreakLeft { adjustedCandidateEnd - start, adjustedContentWidth } };
                     }
                 } else if (auto adjustedCandidateEnd = userPerceivedCharacterBoundaryAlignedIndex(candidateEnd + 1); adjustedCandidateEnd < start + length) {
                     // Undershot.
-                    auto adjustedContentWidth = TextUtil::width(inlineTextBox, fontCascade, start, adjustedCandidateEnd, contentLogicalLeft);
+                    auto adjustedContentWidth = widthOfRange(start, adjustedCandidateEnd);
                     if (adjustedContentWidth > availableWidth)
-                        return { WordBreakLeft { candidateEnd - start, contentWidthAtCandidatePosition } };
+                        return { TextUtil::WordBreakLeft { candidateEnd - start, contentWidthAtCandidatePosition } };
                     if (adjustedContentWidth == availableWidth)
-                        return { WordBreakLeft { adjustedCandidateEnd - start, adjustedContentWidth } };
+                        return { TextUtil::WordBreakLeft { adjustedCandidateEnd - start, adjustedContentWidth } };
                 }
                 return { };
             };
@@ -333,7 +301,7 @@ TextUtil::WordBreakLeft TextUtil::breakWord(const InlineTextBox& inlineTextBox, 
                 auto middle = userPerceivedCharacterBoundaryAlignedIndex(std::midpoint(left, right));
                 ASSERT(middle >= left && middle < right);
                 auto endOfMiddleCharacter = nextUserPerceivedCharacterIndex(middle);
-                auto width = TextUtil::width(inlineTextBox, fontCascade, startPosition, endOfMiddleCharacter, contentLogicalLeft);
+                auto width = widthOfRange(startPosition, endOfMiddleCharacter);
                 if (width < availableWidth) {
                     left = endOfMiddleCharacter;
                     leftSideWidth = width;
@@ -346,15 +314,15 @@ TextUtil::WordBreakLeft TextUtil::breakWord(const InlineTextBox& inlineTextBox, 
                 }
             }
             RELEASE_ASSERT(right >= startPosition);
-            return WordBreakLeft { right - startPosition, leftSideWidth };
+            return TextUtil::WordBreakLeft { right - startPosition, leftSideWidth };
         };
         return findBreakingPositionInSimpleText();
     }
 
-    auto graphemeClusterIterator = NonSharedCharacterBreakIterator { StringView { text }.substring(startPosition, length) };
+    auto graphemeClusterIterator = NonSharedCharacterBreakIterator { text.substring(startPosition, length) };
     auto leftSide = TextUtil::WordBreakLeft { };
     for (auto clusterStartPosition = ubrk_next(graphemeClusterIterator); clusterStartPosition != UBRK_DONE; clusterStartPosition = ubrk_next(graphemeClusterIterator)) {
-        auto width = TextUtil::width(inlineTextBox, fontCascade, startPosition, startPosition + clusterStartPosition, contentLogicalLeft);
+        auto width = widthOfRange(startPosition, startPosition + clusterStartPosition);
         if (width > availableWidth)
             return leftSide;
         leftSide = { static_cast<size_t>(clusterStartPosition), width };
@@ -362,6 +330,22 @@ TextUtil::WordBreakLeft TextUtil::breakWord(const InlineTextBox& inlineTextBox, 
     // This content is not supposed to fit availableWidth.
     ASSERT_NOT_REACHED();
     return leftSide;
+}
+
+TextUtil::WordBreakLeft TextUtil::breakWord(const InlineTextBox& inlineTextBox, size_t startPosition, size_t length, InlineLayoutUnit textWidth, InlineLayoutUnit availableWidth, InlineLayoutUnit contentLogicalLeft, const FontCascade& fontCascade)
+{
+    return Layout::breakWord(inlineTextBox.content(), startPosition, length, textWidth, availableWidth, inlineTextBox.textAnalysis(), fontCascade, [&](size_t from, size_t to) {
+        return TextUtil::width(inlineTextBox, fontCascade, from, to, contentLogicalLeft);
+    });
+}
+
+TextUtil::WordBreakLeft TextUtil::breakWord(StringView text, InlineLayoutUnit textWidth, InlineLayoutUnit availableWidth, const FontCascade& fontCascade)
+{
+    return Layout::breakWord(text, 0, text.length(), textWidth, availableWidth, FontCascade::analyzeExcludingFontSpecificChecks(text), fontCascade, [&](size_t from, size_t to) -> InlineLayoutUnit {
+        if (from == to)
+            return { };
+        return fontCascade.width(TextRun { text.substring(from, to - from) });
+    });
 }
 
 bool TextUtil::mayBreakInBetween(const InlineTextItem& previousInlineItem, const InlineTextItem& nextInlineItem)
@@ -372,11 +356,10 @@ bool TextUtil::mayBreakInBetween(const InlineTextItem& previousInlineItem, const
     // its text box we can pass the box content directly. Only when leading content was dropped (e.g.
     // white-space-trim moves start() past 0) do we take the item's substring and pay for the allocation.
     String nextContent = nextInlineItem.start() ? nextInlineItem.content() : nextInlineItem.inlineTextBox().content();
-    return mayBreakInBetween(previousInlineItem.inlineTextBox().content(), protect(previousInlineItem.style()), nextContent, protect(nextInlineItem.style()));
-}
+    String previousContent = previousInlineItem.inlineTextBox().content();
+    CheckedRef previousContentStyle = previousInlineItem.style();
+    CheckedRef nextContentStyle = nextInlineItem.style();
 
-bool TextUtil::mayBreakInBetween(String previousContent, const Style::ComputedStyle& previousContentStyle, String nextContent, const Style::ComputedStyle& nextContentStyle)
-{
     // Now we need to collect at least 3 adjacent characters to be able to make a decision whether the previous text item ends with breaking opportunity.
     // [ex-][ample] <- second to last[x] last[-] current[a]
     // We need at least 1 character in the current inline text item and 2 more from previous inline items.
@@ -385,11 +368,11 @@ bool TextUtil::mayBreakInBetween(String previousContent, const Style::ComputedSt
         // See the templated CharacterType in nextBreakablePosition for last and lastlast characters.
         nextContent.convertTo16Bit();
     }
-    auto lineBreakIteratorFactory = CachedLineBreakIteratorFactory { nextContent, Style::toPlatform(nextContentStyle.computedLocale()), TextUtil::lineBreakIteratorMode(nextContentStyle.lineBreak()), TextUtil::contentAnalysis(nextContentStyle.wordBreak()) };
+    auto lineBreakIteratorFactory = CachedLineBreakIteratorFactory { nextContent, Style::toPlatform(nextContentStyle->usedLocale()).impl(), TextUtil::lineBreakIteratorMode(nextContentStyle->lineBreak()), TextUtil::contentAnalysis(nextContentStyle->wordBreak()) };
     auto previousContentLength = previousContent.length();
     // FIXME: We should look into the entire uncommitted content for more text context.
     char16_t lastCharacter = previousContentLength ? previousContent[previousContentLength - 1] : 0;
-    if (lastCharacter == softHyphen && previousContentStyle.hyphens() == Hyphens::None)
+    if (lastCharacter == softHyphen && previousContentStyle->hyphens() == Hyphens::None)
         return false;
     char16_t secondToLastCharacter = previousContentLength > 1 ? previousContent[previousContentLength - 2] : 0;
     lineBreakIteratorFactory.priorContext().set({ secondToLastCharacter, lastCharacter });
@@ -445,6 +428,46 @@ bool TextUtil::isWrappingAllowed(const Style::ComputedStyle& style)
     return style.textWrapMode() != TextWrapMode::NoWrap;
 }
 
+EnumSet<TextUtil::WordBreakRule> TextUtil::wordBreakBehavior(const Style::ComputedStyle& style, bool hasWrapOpportunityAtPreviousPosition, IsMinimumInIntrinsicWidthMode isMinimumInIntrinsicWidthMode, HyphenationIsDisabled hyphenationIsDisabled)
+{
+    // Disregard any prohibition against line breaks mandated by the word-break property.
+    // The different wrapping opportunities must not be prioritized.
+    // Note hyphenation is not applied.
+    if (style.lineBreak() == LineBreak::Anywhere)
+        return { WordBreakRule::AtArbitraryPosition };
+
+    // Breaking is allowed within “words”.
+    if (style.wordBreak() == WordBreak::BreakAll)
+        return { WordBreakRule::AtArbitraryPositionWithinWords };
+
+    auto includeHyphenationIfAllowed = [&](std::optional<WordBreakRule> wordBreakRule) -> EnumSet<WordBreakRule> {
+        auto hyphenationIsAllowed = hyphenationIsDisabled == HyphenationIsDisabled::No && style.hyphens() == Hyphens::Auto && canHyphenate(Style::toPlatform(style.usedLocale()));
+        if (hyphenationIsAllowed) {
+            if (wordBreakRule)
+                return { *wordBreakRule, WordBreakRule::AtHyphenationOpportunities };
+            return { WordBreakRule::AtHyphenationOpportunities };
+        }
+        if (wordBreakRule)
+            return *wordBreakRule;
+        return { };
+    };
+
+    // For compatibility with legacy content, the word-break property also supports a deprecated break-word keyword.
+    // When specified, this has the same effect as word-break: normal and overflow-wrap: anywhere, regardless of the actual value of the overflow-wrap property.
+    if (style.wordBreak() == WordBreak::BreakWord && !hasWrapOpportunityAtPreviousPosition)
+        return includeHyphenationIfAllowed(WordBreakRule::AtArbitraryPosition);
+    // OverflowWrap::BreakWord/Anywhere An otherwise unbreakable sequence of characters may be broken at an arbitrary point if there are no otherwise-acceptable break points in the line.
+    // Note that this applies to content where CSS properties (e.g. WordBreak::KeepAll) make it unbreakable.
+    // Soft wrap opportunities introduced by overflow-wrap/word-wrap: break-word are not considered when calculating min-content intrinsic sizes.
+    auto overflowWrapBreakWordIsApplicable = isMinimumInIntrinsicWidthMode == IsMinimumInIntrinsicWidthMode::No;
+    if (((overflowWrapBreakWordIsApplicable && style.overflowWrap() == OverflowWrap::BreakWord) || style.overflowWrap() == OverflowWrap::Anywhere) && !hasWrapOpportunityAtPreviousPosition)
+        return includeHyphenationIfAllowed(WordBreakRule::AtArbitraryPosition);
+    // Breaking is forbidden within “words”.
+    if (style.wordBreak() == WordBreak::KeepAll)
+        return { };
+    return includeHyphenationIfAllowed({ });
+}
+
 bool TextUtil::shouldTrailingWhitespaceHang(const Style::ComputedStyle& style)
 {
     // https://www.w3.org/TR/css-text-4/#white-space-phase-2
@@ -487,7 +510,7 @@ TextBreakIterator::ContentAnalysis TextUtil::contentAnalysis(WordBreak wordBreak
 // `Bidi_Class` of `ch` isn't `R`, `AL`, nor Bidi controls.
 // https://util.unicode.org/UnicodeJsps/list-unicodeset.jsp?a=%5B%5B%3Abc%3DR%3A%5D%5B%3Abc%3DAL%3A%5D%5D&g=bc
 // https://util.unicode.org/UnicodeJsps/list-unicodeset.jsp?a=[:Bidi_C:]
-static ALWAYS_INLINE bool NODELETE mayBeBidiRTL(char32_t ch)
+NODELETE static ALWAYS_INLINE bool mayBeBidiRTL(char32_t ch)
 {
     if (ch < 0x0590)
         return false;
@@ -586,7 +609,7 @@ size_t TextUtil::firstUserPerceivedCharacterLength(const InlineTextBox& inlineTe
 
     if (textContent.is8Bit())
         return 1;
-    if (inlineTextBox.canUseSimpleFontCodePath()) {
+    if (!inlineTextBox.textAnalysis().mayHaveMultiCodePointClusters()) {
         char32_t character;
         size_t endOfCodePoint = startPosition;
         auto characters = textContent.span16();
@@ -601,6 +624,26 @@ size_t TextUtil::firstUserPerceivedCharacterLength(const InlineTextBox& inlineTe
     return nextPosition - startPosition;
 }
 
+size_t TextUtil::firstUserPerceivedCharacterLength(StringView text)
+{
+    RELEASE_ASSERT(!text.isEmpty());
+    auto graphemeClustersIterator = NonSharedCharacterBreakIterator { text };
+    auto nextPosition = ubrk_following(graphemeClustersIterator, 0);
+    if (nextPosition == UBRK_DONE)
+        return text.length();
+    return nextPosition;
+}
+
+size_t TextUtil::lastUserPerceivedCharacterLength(StringView text)
+{
+    RELEASE_ASSERT(!text.isEmpty());
+    auto graphemeClustersIterator = NonSharedCharacterBreakIterator { text };
+    auto previousPosition = ubrk_preceding(graphemeClustersIterator, text.length());
+    if (previousPosition == UBRK_DONE)
+        return text.length();
+    return text.length() - previousPosition;
+}
+
 size_t TextUtil::firstUserPerceivedCharacterLength(const InlineTextItem& inlineTextItem)
 {
     auto length = firstUserPerceivedCharacterLength(protect(inlineTextItem.inlineTextBox()), inlineTextItem.start(), inlineTextItem.length());
@@ -612,22 +655,132 @@ TextDirection TextUtil::directionForTextContent(StringView content)
     return baseTextDirection(content).value_or(TextDirection::LTR);
 }
 
-AtomString TextUtil::ellipsisTextInInlineDirection(bool isHorizontal)
+AtomString TextUtil::ellipsisText()
 {
-    if (isHorizontal) {
-        static MainThreadNeverDestroyed<const AtomString> horizontalEllipsisStr(span(horizontalEllipsis));
-        return horizontalEllipsisStr;
+    static NeverDestroyed<const AtomString> ellipsisStr(span(horizontalEllipsis));
+    return ellipsisStr;
+}
+
+// "Preserved segment breaks, and—regardless of the white-space value—any Unicode character with the BK and NL line breaking
+// class, must be treated as forced line breaks."
+// https://drafts.csswg.org/css-text-3/#forced-line-break
+static bool isForcedLineBreak(char16_t character)
+{
+    constexpr char16_t nextLine = 0x0085;
+    return character == newlineCharacter || character == verticalTabulation || character == formFeed || character == nextLine
+        || character == lineSeparator || character == paragraphSeparator;
+}
+
+AtomString TextUtil::ellipsisStringWithCollapsedForcedLineBreaks(const String& string)
+{
+    // "All forced line breaks inside the specified string (regardless of white-space value) must be collapsed, as defined for
+    // collapsible segment breaks in CSS Text 3 § 4.1.3 Segment Break Transformation Rules."
+    // https://drafts.csswg.org/css-overflow-4/#overflow-string
+    // FIXME: Segment breaks between East Asian characters are converted to a space too, rather than removed.
+    if (string.find(isForcedLineBreak) == notFound)
+        return AtomString { string };
+
+    StringBuilder builder;
+    builder.reserveCapacity(string.length());
+    auto followsForcedLineBreak = false;
+    for (auto character : StringView { string }.codeUnits()) {
+        auto isBreak = isForcedLineBreak(character);
+        if (!isBreak)
+            builder.append(character);
+        else if (!followsForcedLineBreak)
+            builder.append(space);
+        followsForcedLineBreak = isBreak;
     }
-    static MainThreadNeverDestroyed<const AtomString> verticalEllipsisStr(span(verticalEllipsis));
-    return verticalEllipsisStr;
+    return builder.toAtomString();
 }
 
 InlineLayoutUnit TextUtil::hyphenWidth(const Style::ComputedStyle& style)
 {
-    return std::max(0.f, protect(style.fontCascade())->width(StringView { style.hyphenString() }));
+    return std::max(0.f, style.fontCascade().width(StringView { style.hyphenString() }));
 }
 
-static bool NODELETE isASCIIHangableQuote(char32_t character)
+TextRun TextUtil::textRunForShapingAcrossInlineBoxes(StringView text LIFETIME_BOUND, const Style::ComputedStyle& style)
+{
+    return TextRun { text, {
+        .direction = TextDirection::RTL,
+        .directionalOverride = style.rtlOrdering() == Order::Visual,
+        .spacing = {
+            // In scripts like Arabic, letters connect to their neighbors, and letter-spacing would put gaps in those connections.
+            // FIXME: Letters don't connect in every script that gets here (e.g. Hebrew with vowel points), so this should depend on the script.
+            .ignoresLetterSpacing = true,
+            // FIXME: This should be false. The text has no ordinary spaces, but it can have no-break spaces, which word-spacing applies to.
+            .ignoresWordSpacing = true,
+        },
+    } };
+}
+
+std::optional<char16_t> TextUtil::maskingCharacter(TextSecurity textSecurity)
+{
+    switch (textSecurity) {
+    case TextSecurity::None:
+        return std::nullopt;
+#if ENABLE(TEXT_SECURITY_ALWAYS_BLACK_CIRCLE)
+    // FIXME: Why this quirk on iOS?
+    case TextSecurity::Circle:
+    case TextSecurity::Disc:
+    case TextSecurity::Square:
+        return blackCircle;
+#else
+    // These match the list markers in counterStyles.css.
+    case TextSecurity::Circle:
+        return whiteBullet;
+    case TextSecurity::Disc:
+        return bullet;
+    case TextSecurity::Square:
+        return blackSquare;
+#endif
+    }
+    ASSERT_NOT_REACHED();
+    return std::nullopt;
+}
+
+String TextUtil::updateSecurityDiscCharacters(const Style::ComputedStyle& style, String&& string)
+{
+#if HAVE(SYSTEM_FONT_TEXT_SECURITY_DISC)
+    if (style.textSecurity() == TextSecurity::None)
+        return WTF::move(string);
+    // This PUA character in the system font is used to render password field dots.
+    constexpr char16_t textSecurityDiscPUACodePoint = 0xF79A;
+    GlyphData glyphData = style.fontCascade().glyphDataForCharacter(textSecurityDiscPUACodePoint, false);
+    RefPtr font = glyphData.font;
+    if (!glyphData.glyph || !font || !font->platformData().isSystemFont())
+        return WTF::move(string);
+
+    return makeStringByReplacingAll(string, *maskingCharacter(TextSecurity::Disc), textSecurityDiscPUACodePoint);
+#else
+    UNUSED_PARAM(style);
+    return WTF::move(string);
+#endif
+}
+
+static TextRun makeTextRun(StringView text LIFETIME_BOUND, const Style::ComputedStyle& style, TextDirection direction, bool directionalOverride)
+{
+    // This replacement doesn't affect string indices. We're replacing a single Unicode code unit with another Unicode code unit.
+    return TextRun { TextUtil::updateSecurityDiscCharacters(style, text.toStringWithoutCopying()), {
+        .direction = direction,
+        .directionalOverride = directionalOverride,
+        .spacing = {
+            .tabSize = style.collapseWhiteSpace() ? std::nullopt : std::make_optional(Style::toPlatform(style.tabSize(), style.usedZoomForLength())),
+        },
+    } };
+}
+
+TextRun TextUtil::textRunForMeasuring(StringView text LIFETIME_BOUND, const Style::ComputedStyle& style)
+{
+    return makeTextRun(text, style, TextDirection::LTR, style.rtlOrdering() == Order::Visual);
+}
+
+TextRun TextUtil::textRunForPainting(StringView text LIFETIME_BOUND, const Style::ComputedStyle& style)
+{
+    return makeTextRun(text, style, style.writingMode().bidiDirection(), style.rtlOrdering() == Order::Visual || isOverride(style.unicodeBidi()));
+}
+
+NODELETE static bool isASCIIHangableQuote(char32_t character)
 {
     return character == quotationMark || character == apostrophe;
 }
@@ -662,7 +815,7 @@ float TextUtil::hangablePunctuationStartWidth(const InlineTextItem& inlineTextIt
         return { };
     ASSERT(inlineTextItem.length());
     auto leadingPosition = inlineTextItem.start();
-    return width(inlineTextItem, protect(style.fontCascade()), leadingPosition, leadingPosition + 1, { });
+    return width(inlineTextItem, style.fontCascade(), leadingPosition, leadingPosition + 1, { });
 }
 
 bool TextUtil::hasHangablePunctuationEnd(const InlineTextItem& inlineTextItem, const Style::ComputedStyle& style)
@@ -679,7 +832,16 @@ float TextUtil::hangablePunctuationEndWidth(const InlineTextItem& inlineTextItem
         return { };
     ASSERT(inlineTextItem.length());
     auto trailingPosition = inlineTextItem.end() - 1;
-    return width(inlineTextItem, protect(style.fontCascade()), trailingPosition, trailingPosition + 1, { });
+    return width(inlineTextItem, style.fontCascade(), trailingPosition, trailingPosition + 1, { });
+}
+
+float TextUtil::hangablePunctuationEndWidth(const String& text, const Style::ComputedStyle& style)
+{
+    if (text.isEmpty() || !style.hangingPunctuation().contains(Style::HangingPunctuationValue::Last))
+        return { };
+    if (!isHangableClosePunctuation(text[text.length() - 1]))
+        return { };
+    return style.fontCascade().width(text.right(1));
 }
 
 bool TextUtil::hasHangableStopOrCommaEnd(const InlineTextItem& inlineTextItem, const Style::ComputedStyle& style)
@@ -704,55 +866,7 @@ float TextUtil::hangableStopOrCommaEndWidth(const InlineTextItem& inlineTextItem
         return { };
     ASSERT(inlineTextItem.length());
     auto trailingPosition = inlineTextItem.end() - 1;
-    return width(inlineTextItem, protect(style.fontCascade()), trailingPosition, trailingPosition + 1, { });
-}
-
-template<typename CharacterType>
-static bool canUseSimplifiedTextMeasuringForCharacters(std::span<const CharacterType> characters, const FontCascade& fontCascade, const Font& primaryFont, bool whitespaceIsCollapsed)
-{
-    for (auto character : characters) {
-        if (!fontCascade.canUseSimplifiedTextMeasuring(character, FontVariant::Auto, whitespaceIsCollapsed, primaryFont))
-            return false;
-    }
-    return true;
-}
-
-bool TextUtil::canUseSimplifiedTextMeasuring(StringView textContent, const FontCascade& fontCascade, bool whitespaceIsCollapsed, const Style::ComputedStyle* firstLineStyle)
-{
-    ASSERT(textContent.is8Bit() || FontCascade::characterRangeCodePath(textContent.span16()) == FontCascade::CodePath::Simple);
-    // FIXME: All these checks should be more fine-grained at the inline item level.
-    if (fontCascade.wordSpacing() || fontCascade.letterSpacing())
-        return false;
-
-#if USE(FONT_VARIANT_VIA_FEATURES)
-    auto fontVariantCaps = fontCascade.fontDescription().variantCaps();
-    if (fontVariantCaps == FontVariantCaps::Small || fontVariantCaps == FontVariantCaps::AllSmall || fontVariantCaps ==  FontVariantCaps::Petite || fontVariantCaps == FontVariantCaps::AllPetite)
-        return false;
-#endif
-
-    // Additional check on the font codepath.
-    auto run = TextRun { textContent };
-    run.setCharacterScanForCodePath(false);
-    if (fontCascade.codePath(run) != FontCascade::CodePath::Simple)
-        return false;
-
-    if (firstLineStyle && fontCascade != firstLineStyle->fontCascade())
-        return false;
-
-    Ref primaryFont = fontCascade.primaryFont();
-    if (primaryFont->syntheticBoldOffset())
-        return false;
-
-    if (textContent.is8Bit())
-        return canUseSimplifiedTextMeasuringForCharacters(textContent.span8(), fontCascade, primaryFont, whitespaceIsCollapsed);
-    return canUseSimplifiedTextMeasuringForCharacters(textContent.span16(), fontCascade, primaryFont, whitespaceIsCollapsed);
-}
-
-bool TextUtil::hasPositionDependentContentWidth(StringView textContent)
-{
-    if (textContent.is8Bit())
-        return charactersContain<Latin1Character, tabCharacter>(textContent.span8());
-    return charactersContain<char16_t, tabCharacter>(textContent.span16());
+    return width(inlineTextItem, style.fontCascade(), trailingPosition, trailingPosition + 1, { });
 }
 
 SUPPRESS_NODELETE char32_t TextUtil::lastBaseCharacterFromText(StringView string)
@@ -764,5 +878,4 @@ SUPPRESS_NODELETE char32_t TextUtil::lastBaseCharacterFromText(StringView string
     return 0;
 }
 
-}
 }

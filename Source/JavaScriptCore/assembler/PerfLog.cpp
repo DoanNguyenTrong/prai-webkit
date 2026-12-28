@@ -33,7 +33,6 @@
 #include "ProfilerSupport.h"
 #include "SourceProvider.h"
 #include <fcntl.h>
-#include <mutex>
 #include <wtf/DataLog.h>
 #include <wtf/FileSystem.h>
 #include <wtf/PageBlock.h>
@@ -80,11 +79,7 @@ namespace Constants {
 // The latest version 2, but it is too new at that time.
 static constexpr uint32_t version = 1;
 
-#if CPU(LITTLE_ENDIAN)
 static constexpr uint32_t magic = 0x4a695444;
-#else
-static constexpr uint32_t magic = 0x4454694a;
-#endif
 
 // https://en.wikipedia.org/wiki/Executable_and_Linkable_Format
 #if CPU(X86)
@@ -93,8 +88,6 @@ static constexpr uint32_t elfMachine = 0x03;
 static constexpr uint32_t elfMachine = 0x3E;
 #elif CPU(ARM64)
 static constexpr uint32_t elfMachine = 0xB7;
-#elif CPU(ARM)
-static constexpr uint32_t elfMachine = 0x28;
 #elif CPU(RISCV64)
 static constexpr uint32_t elfMachine = 0xF3;
 #endif
@@ -162,25 +155,21 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(PerfLog);
 
 PerfLog& PerfLog::singleton()
 {
-    static LazyNeverDestroyed<PerfLog> logger;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [] {
-        logger.construct();
-    });
+    static NeverDestroyed<PerfLog> logger;
     return logger.get();
 }
 
 PerfLog::PerfLog()
 {
     {
-        m_file = FileSystem::createDumpFile(makeString("jit-"_s, ProfilerSupport::getCurrentThreadID(), "-"_s, WTF::getCurrentProcessID()), ".dump"_s, String::fromUTF8(Options::jitDumpDirectory()));
+        m_file = FileSystem::createDumpFile(makeString("jit-"_s, ProfilerSupport::getCurrentThreadID(), "-"_s, WTF::getCurrentProcessID()), ".dump"_s, String { Options::jitDumpDirectory() });
         RELEASE_ASSERT(m_file);
 
         if (Options::useIRDump())
-            m_irDumpDirectory = Options::irDumpDirectory();
+            m_irDumpDirectory = UTF8CString { Options::irDumpDirectory() };
 
         if (Options::useSourceCodeDump())
-            m_sourceCodeDumpDirectory = Options::sourceCodeDumpDirectory();
+            m_sourceCodeDumpDirectory = UTF8CString { Options::sourceCodeDumpDirectory() };
 
 #if OS(LINUX)
         // Linux perf command records this mmap operation in perf.data as a metadata to the JIT perf annotations.
@@ -210,7 +199,7 @@ void PerfLog::flush(const AbstractLocker&)
     m_file.flush();
 }
 
-void PerfLog::log(const CString& name, MacroAssemblerCodeRef<LinkBufferPtrTag> code, std::unique_ptr<IRDumpDebugInfo>&& irDebugInfo, std::unique_ptr<SourceCodeDumpDebugInfo>&& sourceCodeDebugInfo)
+void PerfLog::log(const UTF8CString& name, MacroAssemblerCodeRef<LinkBufferPtrTag> code, std::unique_ptr<IRDumpDebugInfo>&& irDebugInfo, std::unique_ptr<SourceCodeDumpDebugInfo>&& sourceCodeDebugInfo)
 {
     auto timestamp = ProfilerSupport::generateTimestamp();
     auto tid = ProfilerSupport::getCurrentThreadID();
@@ -223,13 +212,13 @@ void PerfLog::log(const CString& name, MacroAssemblerCodeRef<LinkBufferPtrTag> c
             return;
         }
 
-        CString irFilePath;
+        UTF8CString irFilePath;
         Vector<std::pair<uint32_t, uint32_t>> lineEntries;
         struct SourceEntry {
             uint32_t codeOffset;
             uint32_t line;
             uint32_t column;
-            CString filePath;
+            UTF8CString filePath;
         };
         Vector<SourceEntry> sourceEntries;
 
@@ -238,28 +227,28 @@ void PerfLog::log(const CString& name, MacroAssemblerCodeRef<LinkBufferPtrTag> c
 
             String filePath;
             FileSystem::FileHandle handle;
-            const CString& irDumpDir = logger.m_irDumpDirectory;
+            auto& irDumpDir = logger.m_irDumpDirectory;
             if (irDumpDir.isNull()) {
                 auto result = FileSystem::openTemporaryFile(baseName, ".txt"_s);
-                filePath = result.first;
+                filePath = WTF::move(result.first);
                 handle = WTF::move(result.second);
             } else {
-                filePath = makeString(String::fromUTF8(irDumpDir.span()), FileSystem::pathSeparator, baseName, ".txt"_s);
-                handle = FileSystem::openFile(filePath, FileSystem::FileOpenMode::Truncate);
+                filePath = makeString(irDumpDir, FileSystem::pathSeparator, baseName, ".txt"_s);
+                handle = FileSystem::openFile(filePath.impl(), FileSystem::FileOpenMode::Truncate);
             }
 
             if (handle) {
                 // Write sequential IR dump file from irLines.
                 for (auto& irLine : irDebugInfo->irLines) {
-                    CString line;
+                    UTF8CString line;
                     if (irLine.opName)
-                        line = toCString("  ", irLine.opName, "\n");
+                        line = toUTF8CString("  ", irLine.opName, "\n");
                     else
-                        line = toCString("BB#", irLine.blockIndex, "\n");
-                    handle.write(WTF::asByteSpan(line.span()));
+                        line = toUTF8CString("BB#", irLine.blockIndex, "\n");
+                    handle.write(asByteSpan(line.span()));
                 }
                 handle.flush();
-                irFilePath = FileSystem::fileSystemRepresentation(filePath);
+                irFilePath = FileSystem::fileSystemRepresentation(filePath.impl());
 
                 // Convert code entries to (codeOffset, 1-based lineNumber) pairs.
                 for (auto& codeEntry : irDebugInfo->codeEntries)
@@ -268,9 +257,9 @@ void PerfLog::log(const CString& name, MacroAssemblerCodeRef<LinkBufferPtrTag> c
         }
 
         if (sourceCodeDebugInfo) {
-            const CString& sourceCodeDumpDir = logger.m_sourceCodeDumpDirectory;
+            auto& sourceCodeDumpDir = logger.m_sourceCodeDumpDirectory;
             for (auto& entry : sourceCodeDebugInfo->codeEntries) {
-                CString filePath = protect(entry.sourceProvider)->sourceCodeDumpFilePath(sourceCodeDumpDir);
+                auto filePath = protect(entry.sourceProvider)->sourceCodeDumpFilePath(sourceCodeDumpDir);
                 if (!filePath.isNull())
                     sourceEntries.append({ entry.codeOffset, entry.lineColumn.line, entry.lineColumn.column, WTF::move(filePath) });
             }

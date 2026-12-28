@@ -29,6 +29,8 @@
 
 import logging
 
+from unittest.mock import patch
+
 from webkitcorepy import Version, OutputCapture
 
 from webkitpy.port.mac import MacPort
@@ -85,11 +87,10 @@ class MacTest(darwin_testcase.DarwinTest):
         self.assertRaises(AssertionError, self.assert_name, 'mac-tiger', 'leopard', 'mac-leopard-wk2')
 
     def test_setup_environ_for_server(self):
-        port = self.make_port(options=MockOptions(leaks=True, guard_malloc=True))
-        env = port.setup_environ_for_server(port.driver_name())
-        self.assertEqual(env['MallocStackLogging'], '1')
-        self.assertEqual(env['MallocScribble'], '1')
-        self.assertEqual(env['DYLD_INSERT_LIBRARIES'], '/usr/lib/libgmalloc.dylib')
+        for leaks in [False, True]:
+            for guard_malloc in [False, True]:
+                with self.subTest(leaks=leaks, guard_malloc=guard_malloc):
+                    self.assert_leaks_and_guard_malloc_environment(self.make_port(options=MockOptions(leaks=leaks, guard_malloc=guard_malloc)))
 
     def test_show_results_html_file(self):
         port = self.make_port()
@@ -129,6 +130,20 @@ class MacTest(darwin_testcase.DarwinTest):
             "This machine could support 2 child processes, but only has enough memory for 1.\n"
         )
         self.assertEqual(child_processes, 1)
+
+    def test_setup_test_run_warms_up_with_multiple_workers(self):
+        port = self.make_port()
+        port.set_option('child_processes', 2)
+        with patch.object(port, '_warm_up_runner') as warm_up_runner:
+            port.setup_test_run()
+        warm_up_runner.assert_called_once_with()
+
+    def test_setup_test_run_with_one_worker_does_not_warm_up(self):
+        port = self.make_port()
+        port.set_option('child_processes', 1)
+        with patch.object(port, '_warm_up_runner') as warm_up_runner:
+            port.setup_test_run()
+        warm_up_runner.assert_not_called()
 
     def test_32bit(self):
         port = self.make_port(options=MockOptions(architecture='x86'))
@@ -283,6 +298,42 @@ class MacTest(darwin_testcase.DarwinTest):
         self.assertEqual('siteisolation', port.api_test_current_configuration().get('flavor'))
         self.assertIn('siteisolation', APITestExpectations(port).get_current_configuration())
 
+    def test_api_test_current_configuration_adds_no_site_isolation_flavor(self):
+        port = self.make_port(options=MockOptions(configuration='Release', site_isolation_disabled_by_default=True))
+        self.assertEqual('nositeisolation', port.api_test_current_configuration().get('flavor'))
+        self.assertIn('nositeisolation', APITestExpectations(port).get_current_configuration())
+
+    def test_api_test_expectations_files_with_apple_additions(self):
+        # Both 'mac' and 'mac-lion' map to the internal 'mac-add-lion', which should only be listed once.
+        with port_testcase.bind_mock_apple_additions():
+            files = self.make_port().api_test_expectations_files()
+        self.assertEqual(files, [
+            '/mock-checkout/TestExpectations/apitests',
+            '/mock-checkout/TestExpectations/platform/mac/apitests',
+            '/additional_testing_path/APITestExpectationsForUnreleasedSoftware/mac-add-lion/apitests',
+            '/mock-checkout/TestExpectations/platform/mac-lion/apitests',
+        ])
+
+    def test_api_test_expectations_files_without_apple_additions(self):
+        files = self.make_port().api_test_expectations_files()
+        self.assertEqual(files, [
+            '/mock-checkout/TestExpectations/apitests',
+            '/mock-checkout/TestExpectations/platform/mac/apitests',
+            '/mock-checkout/TestExpectations/platform/mac-lion/apitests',
+        ])
+
+    def test_api_test_expectations_in_apple_additions_are_not_duplicates(self):
+        with port_testcase.bind_mock_apple_additions():
+            port = self.make_port()
+            port.host.filesystem.write_text_file(
+                '/additional_testing_path/APITestExpectationsForUnreleasedSoftware/mac-add-lion/apitests',
+                'TestWTF.Foo.Bar [ Skip ]\n',
+            )
+            expectations = APITestExpectations(port)
+            expectations.parse_all_expectations()
+        self.assertEqual([str(warning) for warning in expectations.lint() if 'Duplicate' in str(warning)], [])
+        self.assertTrue(expectations.get_expectation('TestWTF.Foo.Bar').skip)
+
     def test_rosetta_expectations(self):
         mock_host = MockSystemHost()
         mock_host.platform = MockPlatformInfo(architecture='arm64')
@@ -298,3 +349,38 @@ class MacTest(darwin_testcase.DarwinTest):
             list(port.expectations_dict().keys())[-1],
             '/mock-checkout/LayoutTests/platform/mac/TestExpectationsRosetta',
         )
+
+    def test_merge_crash_logs_service_worker_process(self):
+        # A ServiceWorkerProcess crash is recorded on disk under a WebContent procName, so
+        # look_for_new_crash_logs() collects it in its first pass keyed by the layout-test
+        # name, while find_all_logs() re-keys the same report as
+        # "com.apple.WebKit.WebContent[.Development]-<pid>".  _merge_crash_logs() must treat
+        # that WebContent procName as the same ServiceWorkerProcess crash (via
+        # CrashLogs.PROCESS_NAME_ALIASES) and not append it a second time.
+        port = self.make_port()
+        crashed_processes = [('http/tests/workers/service/basic.https', 'ServiceWorkerProcess', 4242)]
+        for procname in ('com.apple.WebKit.WebContent', 'com.apple.WebKit.WebContent.Development'):
+            merged = port._merge_crash_logs(
+                {'http/tests/workers/service/basic.https': 'first-pass-log'},
+                {'{}-4242'.format(procname): 'all-logs-log', 'FooProcess-4243': 'unrelated-log'},
+                crashed_processes,
+            )
+            # The aliased WebContent crash duplicates the ServiceWorkerProcess crash: not re-added.
+            self.assertNotIn('{}-4242'.format(procname), merged)
+            # The first-pass ServiceWorkerProcess log is preserved.
+            self.assertEqual('first-pass-log', merged['http/tests/workers/service/basic.https'])
+            # An unrelated crash is still appended.
+            self.assertEqual('unrelated-log', merged['FooProcess-4243'])
+
+        # A WebContent crash whose PID does not match the ServiceWorkerProcess PID is a
+        # genuinely new crash and is still appended.
+        merged = port._merge_crash_logs({}, {'com.apple.WebKit.WebContent-9999': 'other-pid-log'}, crashed_processes)
+        self.assertEqual('other-pid-log', merged['com.apple.WebKit.WebContent-9999'])
+
+    def test_sharding_groups_api_tests(self):
+        super(MacTest, self).test_sharding_groups_api_tests()
+        port = self.make_port()
+        self.assertEqual(sorted(port.sharding_groups(suite='api-tests').keys()), ['mac-touch-support', 'media'])
+        self.assertEqual('mac-touch-support', port.group_for_shard('TestWebKitAPI.MacTouchSupportTests/DragLift', suite='api-tests'))
+        self.assertEqual('mac-touch-support', port.group_for_shard('TestWebKitAPI.MacTouchSupportTests/DragLift/holdingImageInsideSelectionLiftsTheSelection().0', suite='api-tests'))
+        self.assertEqual('mac-touch-support', port.group_for_shard('TestWebKitAPI.MacTouchSupportTests/Media', suite='api-tests'))

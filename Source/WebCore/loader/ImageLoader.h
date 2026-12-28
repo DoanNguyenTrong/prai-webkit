@@ -38,8 +38,13 @@ class DeferredPromise;
 class Document;
 class ImageLoader;
 class Page;
-class RenderImageResource;
 struct ImageCandidate;
+
+namespace Style {
+class Image;
+}
+
+enum class ImageRequestState : uint8_t;
 
 template<typename T, typename Counter> class EventSender;
 using ImageEventSender = EventSender<ImageLoader, SingleThreadWeakPtrImpl>;
@@ -53,7 +58,7 @@ public:
     virtual ~ImageLoader();
 
     // CachedResourceClient.
-    void NODELETE ref() const final;
+    NODELETE void ref() const final;
     void deref() const final;
 
     // This function should be called when the element is attached to a document; starts
@@ -75,9 +80,14 @@ public:
 
     bool imageComplete() const { return m_imageComplete; }
 
-    CachedImage* image() const { return m_image.get(); }
+    // https://html.spec.whatwg.org/multipage/images.html#img-req-state
+    ImageRequestState currentRequestState() const;
+
+    CachedImage* image() const LIFETIME_BOUND { return m_image.get(); }
+    RefPtr<Style::Image> styleImage();
+
     void clearImage(); // Cancels pending load events, and doesn't dispatch new ones.
-    
+
     size_t pendingDecodePromisesCountForTesting() const { return m_decodingPromises.size(); }
     void decode(Ref<DeferredPromise>&&);
 
@@ -94,6 +104,8 @@ public:
 
     void loadDeferredImage();
 
+    // True while a lazy image has not yet been asked to load; it must not expose data from a shared resource loaded on behalf of another element.
+    bool isAwaitingLazyLoad() const { return m_lazyImageLoadState == LazyImageLoadState::Deferred; }
     bool isDeferred() const { return m_lazyImageLoadState == LazyImageLoadState::Deferred || m_lazyImageLoadState == LazyImageLoadState::LoadImmediately; }
 
     Document& document() { return m_element->document(); }
@@ -114,7 +126,7 @@ private:
     void dispatchPendingLoadEvent();
     void dispatchPendingErrorEvent();
 
-    RenderImageResource* NODELETE renderImageResource();
+    template<typename Function> void withImageRenderer(NOESCAPE Function&&);
     void updateRenderer();
 
     void clearImageWithoutConsideringPendingLoadEvent();
@@ -130,9 +142,12 @@ private:
     void setImageCompleteAndMaybeUpdateRenderer();
 
     VisibleInViewportState imageVisibleInViewport(const Document&) const override;
+    void scheduleRenderingUpdateForImage(CachedImage&) final;
 
     WeakRef<Element, WeakPtrImplWithEventTargetData> m_element;
     CachedResourceHandle<CachedImage> m_image;
+    RefPtr<Style::Image> m_styleImage;
+    float m_pixelDensity { 1 };
     Timer m_derefElementTimer;
     RefPtr<Element> m_protectedElement;
     String m_failedLoadURL;

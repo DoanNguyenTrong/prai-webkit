@@ -26,17 +26,20 @@ use bssl_crypto::FfiSlice;
 use crate::{
     check_lib_error,
     config::{
-        CompliancePolicy,
         ConfigurationError,
         KeyExchangeGroupFlag,
         KeyExchangeGroups,
-        ProtocolVersion, //
+        ProtocolVersion,
+        SrtpProtectionProfile, //
     },
     connection::{
         TlsConnectionBuilder,
         methods::HasTlsConnectionMethod, //
     },
-    context::methods::HasTlsContextMethod,
+    context::methods::{
+        HasPrivateKeyMethods,
+        HasTlsContextMethod, //
+    },
     errors::Error,
     has_duplicates, //
 };
@@ -46,6 +49,7 @@ pub use crate::connection::{
     Server, //
 };
 
+mod alpn;
 mod credentials;
 mod methods;
 mod sessions;
@@ -59,22 +63,59 @@ pub enum DtlsMode {}
 /// QUIC mode
 pub enum QuicMode {}
 
-pub(crate) trait HasBasicIo {}
+/// TLS mode without built-in X.509 support.
+///
+/// This mode uses `TLS_with_buffers_method`, which avoids all use of crypto/x509.
+/// All client connections will fail unless a certificate verifier is installed with
+/// [`TlsContextBuilder::with_certificate_verifier`].
+pub enum TlsExternalVerifierMode {}
+
+/// DTLS mode without built-in X.509 support.
+///
+/// This mode uses `DTLS_with_buffers_method`, which avoids all use of crypto/x509.
+/// All client connections will fail unless a certificate verifier is installed with
+/// [`TlsContextBuilder::with_certificate_verifier`].
+pub enum DtlsExternalVerifierMode {}
+
+/// A marker trait for modes that have built-in X.509 support.
+pub(crate) trait UseBuiltinX509: SupportedMode {}
+
+impl UseBuiltinX509 for TlsMode {}
+impl UseBuiltinX509 for DtlsMode {}
 
 /// A collection of supported mode of operations.
-pub trait SupportedMode: HasTlsContextMethod + HasTlsConnectionMethod {}
+pub(crate) trait SupportedMode:
+    HasTlsContextMethod + HasTlsConnectionMethod + HasPrivateKeyMethods
+{
+}
 
 impl SupportedMode for TlsMode {}
 impl SupportedMode for DtlsMode {}
 impl SupportedMode for QuicMode {}
+impl SupportedMode for TlsExternalVerifierMode {}
+impl SupportedMode for DtlsExternalVerifierMode {}
 
-impl HasBasicIo for TlsMode {}
-impl HasBasicIo for DtlsMode {}
+pub(crate) trait HasStreamIo: SupportedMode {}
+
+impl HasStreamIo for TlsMode {}
+impl HasStreamIo for TlsExternalVerifierMode {}
+
+pub(crate) trait HasDatagramIo: SupportedMode {}
+
+impl HasDatagramIo for DtlsMode {}
+impl HasDatagramIo for DtlsExternalVerifierMode {}
+
+pub(crate) trait HasShutdown: SupportedMode {}
+
+impl HasShutdown for TlsMode {}
+impl HasShutdown for DtlsMode {}
+impl HasShutdown for TlsExternalVerifierMode {}
+impl HasShutdown for DtlsExternalVerifierMode {}
 
 /// General TLS configuration
 ///
 /// The `Mode` generic can be either [`TlsMode`] or [`QuicMode`].
-/// This generic governs the kind of [`TlsConnection`] that can be constructed.
+/// This generic governs the kind of [`crate::connection::TlsConnection`] that can be constructed.
 pub struct TlsContextBuilder<Mode = TlsMode> {
     ptr: NonNull<bssl_sys::SSL_CTX>,
     _p: PhantomData<fn() -> Mode>,
@@ -136,6 +177,34 @@ impl TlsContextBuilder<DtlsMode> {
     }
 }
 
+/// # Make a TLS context builder without built-in X.509 support
+impl TlsContextBuilder<TlsExternalVerifierMode> {
+    /// Creates a new TLS context builder without X.509 support.
+    ///
+    /// All client connections will fail unless a certificate verifier is installed
+    /// with [`TlsContextBuilder::with_certificate_verifier`].
+    pub fn new_tls_no_x509() -> Self {
+        Self::new_inner(unsafe {
+            // Safety: this call returns a static immutable data
+            bssl_sys::TLS_with_buffers_method()
+        })
+    }
+}
+
+/// # Make a DTLS context builder without built-in X.509 support
+impl TlsContextBuilder<DtlsExternalVerifierMode> {
+    /// Creates a new DTLS context builder without X.509 support.
+    ///
+    /// All client connections will fail unless a certificate verifier is installed
+    /// with [`TlsContextBuilder::with_certificate_verifier`].
+    pub fn new_dtls_no_x509() -> Self {
+        Self::new_inner(unsafe {
+            // Safety: this call returns a static immutable data
+            bssl_sys::DTLS_with_buffers_method()
+        })
+    }
+}
+
 /// # Configure the context through a context builder
 impl<M> TlsContextBuilder<M>
 where
@@ -183,6 +252,42 @@ where
         check_lib_error!(unsafe {
             // Safety: the validity of the handle `self.0` is witnessed by `self`
             bssl_sys::SSL_CTX_set_min_proto_version(self.ptr(), version)
+        });
+        Ok(self)
+    }
+
+    /// Configure the `use_srtp` extension profiles for DTLS-SRTP per [RFC 5764], in the order of
+    /// descending preference.
+    ///
+    /// This method returns [`ConfigurationError::InvalidParameters`] if `profiles` is empty, or
+    /// [`ConfigurationError::DuplicatedParameters`] if `profiles` contains duplicates.
+    ///
+    /// [RFC 5764]: <https://datatracker.ietf.org/doc/html/rfc5764>
+    pub fn with_srtp_profiles(
+        &mut self,
+        profiles: &[SrtpProtectionProfile],
+    ) -> Result<&mut Self, Error> {
+        if profiles.is_empty() {
+            return Err(Error::Configuration(ConfigurationError::InvalidParameters));
+        }
+        if has_duplicates(profiles) {
+            return Err(Error::Configuration(
+                ConfigurationError::DuplicatedParameters,
+            ));
+        }
+        let mut names = alloc::vec::Vec::new();
+        for (i, profile) in profiles.iter().enumerate() {
+            if i > 0 {
+                names.push(b':');
+            }
+            names.extend_from_slice(profile.bssl_name().as_bytes());
+        }
+        names.push(b'\0');
+        check_lib_error!(unsafe {
+            // Safety:
+            // - the validity of the handle `self.ptr` is witnessed by `self`;
+            // - `names` is a valid NUL-terminated ASCII string of profile names.
+            bssl_sys::SSL_CTX_set_srtp_profiles(self.ptr(), names.as_ptr() as *const _)
         });
         Ok(self)
     }
@@ -295,7 +400,7 @@ where
     /// - `FIPS` is an alias for `HIGH`.
     ///
     /// - `SSLv3` and `TLSv1` match ciphers available in TLS 1.1 or earlier.
-    ///   `TLSv1_2` matches ciphers new in TLS 1.2. This is confusing and should not
+    ///   `TLSv1.2` matches ciphers new in TLS 1.2. This is confusing and should not
     ///   be used.
     ///
     /// [cipher suite configuration]: <https://docs.openssl.org/3.0/man1/openssl-ciphers/#cipher-list-format>
@@ -358,6 +463,19 @@ where
     }
 }
 
+#[cfg(feature = "std")]
+impl TlsContextBuilder<TlsMode> {
+    /// Builds and returns a synchronous `TlsConnector` using the configured context.
+    pub fn build_connector(self) -> crate::sync_io::TlsConnector {
+        crate::sync_io::TlsConnector::new(self.build())
+    }
+
+    /// Builds and returns a synchronous `TlsAcceptor` using the configured context.
+    pub fn build_acceptor(self) -> crate::sync_io::TlsAcceptor {
+        crate::sync_io::TlsAcceptor::new(self.build())
+    }
+}
+
 impl<M> Drop for TlsContextBuilder<M> {
     fn drop(&mut self) {
         unsafe {
@@ -385,21 +503,12 @@ impl<M> TlsContext<M>
 where
     M: HasTlsContextMethod + HasTlsConnectionMethod,
 {
-    fn new_connection(
-        &self,
-        compliance_policy: Option<CompliancePolicy>,
-    ) -> NonNull<bssl_sys::SSL> {
+    fn new_connection(&self) -> NonNull<bssl_sys::SSL> {
         let conn = unsafe {
             // Safety: in this type-state, our SSL_CTX is effectively immutable,
             // so we can freely alias.
             bssl_sys::SSL_new(self.ptr())
         };
-        if let Some(policy) = compliance_policy {
-            unsafe {
-                // Safety: `policy` is a valid enum value per construction.
-                bssl_sys::SSL_set_compliance_policy(conn, policy as _);
-            }
-        }
         NonNull::new(conn).expect("allocation failure")
     }
 
@@ -409,11 +518,8 @@ where
     /// from the server.
     /// To override this default, use
     /// [`TlsConnectionBuilder::with_certificate_verification_mode`].
-    pub fn new_client_connection(
-        &self,
-        compliance_policy: Option<CompliancePolicy>,
-    ) -> Result<TlsConnectionBuilder<Client, M>, Error> {
-        let conn = self.new_connection(compliance_policy);
+    pub fn new_client_connection(&self) -> TlsConnectionBuilder<Client, M> {
+        let conn = self.new_connection();
         unsafe {
             // Safety: the connection is still valid here
             bssl_sys::SSL_set_connect_state(conn.as_ptr());
@@ -424,20 +530,17 @@ where
         builder.with_certificate_verification_mode(
             crate::credentials::CertificateVerificationMode::PeerCertRequested,
         );
-        Ok(builder)
+        builder
     }
 
     /// Make a new server-half connection inheriting the configuration of this context
-    pub fn new_server_connection(
-        &self,
-        compliance_policy: Option<CompliancePolicy>,
-    ) -> Result<TlsConnectionBuilder<Server, M>, Error> {
-        let conn = self.new_connection(compliance_policy);
+    pub fn new_server_connection(&self) -> TlsConnectionBuilder<Server, M> {
+        let conn = self.new_connection();
         unsafe {
             // Safety: the connection is still valid here
             bssl_sys::SSL_set_accept_state(conn.as_ptr());
         }
-        Ok(TlsConnectionBuilder::from_ssl(conn))
+        TlsConnectionBuilder::from_ssl(conn)
     }
 
     /// Expose the fully built BoringSSL's `SSL_CTX` pointer.

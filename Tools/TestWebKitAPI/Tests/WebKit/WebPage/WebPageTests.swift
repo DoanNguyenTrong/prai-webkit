@@ -25,11 +25,18 @@
 
 import SwiftUI
 import Observation
+import Security
 import Testing
+import struct Swift.String
 @_spi(CrossImportOverlay) @_spi(Private) @_spi(Testing) import WebKit
 import WebKit_Private.WKWebViewPrivate
 @_spi(Private) import _WebKit_SwiftUI
 private import TestWebKitAPILibrary
+private import WebKit_Private.WKPreferencesPrivate
+private import WebKit_Private._WKWebsiteDataStoreConfiguration
+private import WebKit_Private.WKWebsiteDataStorePrivate
+
+import struct Swift.String
 
 // MARK: Supporting test types
 
@@ -64,6 +71,32 @@ private class TestNavigationDecider: WebPage.NavigationDeciding {
     }
 }
 
+extension WebPage.Configuration {
+    fileprivate init(_ serverConfiguration: HTTPServer.Configuration, qualifiedServerTrustDebugEnabled: Bool = false) {
+        self.init()
+
+        let storeConfiguration = _WKWebsiteDataStoreConfiguration(nonPersistentConfiguration: ())
+        storeConfiguration.httpsProxy = serverConfiguration.httpsProxy
+        storeConfiguration.qualifiedServerTrustDebugEnabledForTesting = qualifiedServerTrustDebugEnabled
+        self.websiteDataStore = WKWebsiteDataStore._store(with: storeConfiguration)
+    }
+}
+
+@MainActor
+private final class BeforeUnloadPromptPresenter: WebPage.DialogPresenting {
+    let result: WebPage.BeforeUnloadPromptResult
+    private(set) var messages: [String] = []
+
+    init(result: WebPage.BeforeUnloadPromptResult) {
+        self.result = result
+    }
+
+    func handleBeforeUnloadPrompt(message: String, initiatedBy frame: WebPage.FrameInfo) async -> WebPage.BeforeUnloadPromptResult {
+        messages.append(message)
+        return result
+    }
+}
+
 // MARK: Tests
 
 @MainActor
@@ -77,10 +110,73 @@ struct WebPageTests {
         #expect(!page.isLoading)
         #expect(page.estimatedProgress == 0.0)
         #expect(page.serverTrust == nil)
+        #expect(page.qualifiedServerTrust == nil)
         #expect(!page.hasOnlySecureContent)
+        #if WTF_PLATFORM_MAC || WTF_PLATFORM_IOS
         #expect(page.themeColor == nil)
+        #endif
 
         // FIXME: (283456) Make this test more comprehensive once Observation supports observing a stream of changes to properties.
+    }
+
+    @Test
+    func qualifiedServerTrust() async throws {
+        var server = try HTTPServer(protocol: .httpsProxy) {
+            Route("/binding-link", headerFields: ["Link": "<https://webkit.org/2qwac>; rel=\"tls-certificate-binding\""]) {
+                "hi"
+            }
+
+            Route("/2qwac") {
+                "This is where the 2QWAC bytes will go."
+            }
+
+            Route("/no-link") {
+                "hi"
+            }
+        }
+
+        try await server.run { serverConfiguration in
+            let configuration = WebPage.Configuration(serverConfiguration, qualifiedServerTrustDebugEnabled: true)
+            let page = WebPage(configuration: configuration, navigationDecider: NavigationDeciderAllowingAnyTLSCertificate())
+
+            #expect(page.qualifiedServerTrust == nil)
+
+            let changes = Observations { page.qualifiedServerTrust != nil }
+
+            let bindingLinkURL = try #require(URL(string: "https://webkit.org/binding-link"))
+            try await page.load(bindingLinkURL).wait()
+
+            // The 2-QWAC is fetched after the navigation commits, so waiting for the navigation to finish
+            // is not enough; this waits for the property to be observed changing.
+            for try await change in changes where change {
+                break
+            }
+
+            let qualifiedServerTrust = try #require(page.qualifiedServerTrust)
+            let serverTrust = try #require(page.serverTrust)
+
+            // With debugging enabled the 2-QWAC is the TLS trust of the 2-QWAC fetch, which was served by
+            // the same identity as the page itself.
+            let qualifiedServerTrustKey = try #require(SecTrustCopyKey(qualifiedServerTrust))
+            let serverKey = try #require(SecTrustCopyKey(serverTrust))
+            #if compiler(>=6.4)
+            // Called outside of `#require`, whose expansion turns the `nil` error argument into an unsafe closure parameter.
+            let qualifiedServerTrustKeyRepresentation = SecKeyCopyExternalRepresentation(qualifiedServerTrustKey, nil)
+            let serverKeyRepresentation = SecKeyCopyExternalRepresentation(serverKey, nil)
+            #else
+            let qualifiedServerTrustKeyRepresentation = unsafe SecKeyCopyExternalRepresentation(qualifiedServerTrustKey, nil)
+            let serverKeyRepresentation = unsafe SecKeyCopyExternalRepresentation(serverKey, nil)
+            #endif
+            let qualifiedServerTrustKeyData = try #require(qualifiedServerTrustKeyRepresentation)
+            let serverKeyData = try #require(serverKeyRepresentation)
+            #expect(CFEqual(qualifiedServerTrustKeyData, serverKeyData))
+
+            // Committing a response without a tls-certificate-binding link clears the 2-QWAC.
+            let noLinkURL = try #require(URL(string: "https://webkit.org/no-link"))
+            try await page.load(noLinkURL).wait()
+
+            #expect(page.qualifiedServerTrust == nil)
+        }
     }
 
     @Test
@@ -134,6 +230,35 @@ struct WebPageTests {
         #expect(result == enabled)
     }
 
+    @Test(arguments: [WebPage.BeforeUnloadPromptResult.leave, .stay])
+    func beforeUnloadPrompt(result: WebPage.BeforeUnloadPromptResult) async throws {
+        let presenter = BeforeUnloadPromptPresenter(result: result)
+        let page = WebPage(dialogPresenter: presenter)
+        let originalURL = try #require(URL(string: "https://webkit.org/beforeunload"))
+        try await page.load(html: "<script>onbeforeunload = () => 'foo';</script>", baseURL: originalURL).wait()
+
+        // Script the app evaluates runs as a user gesture, which the page needs before it can ask for confirmation.
+        try await page.callJavaScript("location.href = 'about:blank';")
+
+        try await waitForCondition("the beforeunload prompt") {
+            !presenter.messages.isEmpty
+        }
+        #expect(presenter.messages == ["foo"])
+
+        switch result {
+        case .leave:
+            try await waitForCondition("the navigation away from the page") {
+                page.url?.absoluteString == "about:blank"
+            }
+        case .stay:
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(page.url == originalURL)
+        @unknown default:
+            Issue.record("Unexpected result \(result)")
+        }
+        #expect(presenter.messages.count == 1)
+    }
+
     @Test
     func javaScriptEvaluation() async throws {
         let page = WebPage()
@@ -184,6 +309,64 @@ struct WebPageTests {
         let afterClear = try await page.callJavaScript("return document.body.foo", contentWorld: world)
         #expect(afterClear == nil)
     }
+
+    @Test
+    func siteIsolationDefault() {
+        let configuration = WebPage.Configuration()
+        #expect(configuration.isSiteIsolationEnabled == WKWebViewConfiguration().isSiteIsolationEnabled)
+
+        let page = WebPage(configuration: configuration)
+        #expect(page.backingWebView.configuration.isSiteIsolationEnabled == configuration.isSiteIsolationEnabled)
+    }
+
+    @Test
+    func enableSiteIsolation() throws {
+        let siteIsolationFeature = try #require(WKPreferences._features().first { $0.key == "SiteIsolationEnabled" })
+
+        // Site isolation might be enabled by default, so check whether a page's configuration remembers that it was
+        // enabled: if so, it carries over to new preferences that have it disabled.
+        func carriesOverToNewPreferences(_ configuration: WebPage.Configuration) -> Bool {
+            let webViewConfiguration = WebPage(configuration: configuration).backingWebView.configuration
+            let preferences = WKPreferences()
+            preferences._setEnabled(false, for: siteIsolationFeature)
+            webViewConfiguration.preferences = preferences
+            return webViewConfiguration.isSiteIsolationEnabled
+        }
+
+        var configuration = WebPage.Configuration()
+        #expect(!carriesOverToNewPreferences(configuration))
+
+        configuration.enableSiteIsolation()
+        #expect(configuration.isSiteIsolationEnabled)
+
+        let page = WebPage(configuration: configuration)
+        let preferences = page.backingWebView.configuration.preferences
+        #expect(page.backingWebView.configuration.isSiteIsolationEnabled)
+        #expect(preferences._isEnabled(for: siteIsolationFeature))
+
+        #expect(carriesOverToNewPreferences(configuration))
+    }
+
+    #if ENABLE_DATA_DETECTION
+    @Test
+    func dataDetectorTypes() async throws {
+        var configuration = WebPage.Configuration()
+        configuration.dataDetectorTypes = [.phoneNumber, .link]
+        #expect(configuration.dataDetectorTypes == [.phoneNumber, .link])
+
+        let page = WebPage(configuration: configuration)
+        try await page.load(html: "<body><p>Call (555) 867-5309</p><p>Visit webkit.org</p></body>").wait()
+
+        let linkURLsScript = "return [...document.querySelectorAll('a[x-apple-data-detectors=true]')].map(a => a.href)"
+        try await waitForCondition("data detectors to add links") {
+            (try await page.callJavaScript(linkURLsScript) as? [String])?.count == 2
+        }
+        let urls = try await page.callJavaScript(linkURLsScript) as? [String] ?? []
+        #expect(urls.contains("tel:(555)%20867-5309"))
+        // Whether a bare domain becomes an http: or https: link is up to the system data detectors.
+        #expect(urls.contains("https://webkit.org/") || urls.contains("http://webkit.org/"))
+    }
+    #endif // ENABLE_DATA_DETECTION
 }
 
 #endif // ENABLE_SWIFTUI

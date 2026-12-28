@@ -35,7 +35,6 @@
 
 #if ENABLE(VIDEO)
 
-#include "CSSSerializationContext.h"
 #include "CommonAtomStrings.h"
 #include "Document.h"
 #include "ISOVTTCue.h"
@@ -47,6 +46,7 @@
 #include "VTTScanner.h"
 #include "WebVTTElement.h"
 #include "WebVTTTokenizer.h"
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
@@ -98,10 +98,12 @@ bool WebVTTParser::parseFloatPercentageValuePair(VTTScanner& valueScanner, char 
 
 WebVTTParser::WebVTTParser(WebVTTParserClient& client, Document& document)
     : m_document(document)
-    , m_decoder(TextResourceDecoder::create(textPlainContentTypeAtom(), PAL::UTF8Encoding()))
+    , m_decoder(TextResourceDecoder::create(TextResourceDecoder::ContentType::PlainText, PAL::UTF8Encoding()))
     , m_client(client)
 {
 }
+
+WebVTTParser::~WebVTTParser() = default;
 
 Vector<Ref<WebVTTCueData>> WebVTTParser::takeCues()
 {
@@ -113,7 +115,7 @@ Vector<Ref<VTTRegion>> WebVTTParser::takeRegions()
     return WTF::move(m_regionList);
 }
 
-Vector<String> WebVTTParser::takeStyleSheets()
+Vector<Ref<StyleSheetContents>> WebVTTParser::takeStyleSheets()
 {
     return WTF::move(m_styleSheets);
 }
@@ -274,11 +276,17 @@ WebVTTParser::ParseState WebVTTParser::collectWebVTTBlock(const String& line)
 {
     // collect a WebVTT block parsing. (WebVTT parser algorithm step 14)
     
-    if (checkAndCreateRegion(line))
+    if (checkAndCreateRegion(line)) {
+        // Starting a region block supersedes any buffered line, so it must not
+        // linger and get applied as the id of a later cue that has no id line.
+        m_previousLine = emptyString();
         return Region;
-    
-    if (checkStyleSheet(line))
+    }
+
+    if (checkStyleSheet(line)) {
+        m_previousLine = emptyString();
         return Style;
+    }
 
     // Handle cue block.
     ParseState state = checkAndRecoverCue(line);
@@ -391,10 +399,9 @@ bool WebVTTParser::checkAndStoreStyleSheet(StringView line)
     if (!childRules.size())
         return true;
 
-    StringBuilder sanitizedStyleSheetBuilder;
-
-    for (const auto& rule : childRules) {
-        auto styleRule = dynamicDowncast<StyleRule>(rule);
+    bool hasProperties = false;
+    for (const auto& rule : borrow(childRules)) {
+        RefPtr styleRule = dynamicDowncast<StyleRule>(rule);
         if (!styleRule)
             return true;
 
@@ -408,15 +415,12 @@ bool WebVTTParser::checkAndStoreStyleSheet(StringView line)
         if (!isCue)
             return true;
 
-        if (styleRule->properties().isEmpty())
-            continue;
-
-        sanitizedStyleSheetBuilder.append(selectorText, " { "_s, protect(styleRule->properties())->asText(CSS::defaultSerializationContext()), "  }\n"_s);
+        if (!styleRule->properties().isEmpty())
+            hasProperties = true;
     }
 
-    // It would be more stylish to parse the stylesheet only once instead of serializing a sanitized version.
-    if (!sanitizedStyleSheetBuilder.isEmpty())
-        m_styleSheets.append(sanitizedStyleSheetBuilder.toString());
+    if (hasProperties)
+        m_styleSheets.append(WTF::move(contents));
 
     return true;
 }
@@ -514,7 +518,7 @@ public:
 private:
     void constructTreeFromToken(Document&);
 
-    WebVTTNodeType NODELETE currentType() const { return m_typeStack.isEmpty() ? WebVTTNodeType::None : m_typeStack.last(); }
+    NODELETE WebVTTNodeType currentType() const { return m_typeStack.isEmpty() ? WebVTTNodeType::None : m_typeStack.last(); }
 
     WebVTTToken m_token;
     Vector<WebVTTNodeType> m_typeStack;
@@ -627,7 +631,7 @@ bool WebVTTParser::collectTimeStamp(VTTScanner& input, MediaTime& timeStamp)
     return true;
 }
 
-static WebVTTNodeType NODELETE tokenToNodeType(WebVTTToken& token)
+NODELETE static WebVTTNodeType tokenToNodeType(WebVTTToken& token)
 {
     switch (token.name().length()) {
     case 1:
@@ -707,7 +711,7 @@ void WebVTTTreeBuilder::constructTreeFromToken(Document& document)
             break;
 
         auto language = !m_languageStack.isEmpty() ? m_languageStack.last() : emptyAtom();
-        auto child = WebVTTElement::create(nodeType, language, document);
+        auto child = WebVTTElement::create(nodeType, WTF::move(language), document);
         if (!m_token.classes().isEmpty())
             child->setAttributeWithoutSynchronization(classAttr, m_token.classes());
 
@@ -715,7 +719,7 @@ void WebVTTTreeBuilder::constructTreeFromToken(Document& document)
             child->setAttributeWithoutSynchronization(WebVTTElement::voiceAttributeName(), m_token.annotation());
         else if (nodeType == WebVTTNodeType::Language) {
             m_languageStack.append(m_token.annotation());
-            child->setAttributeWithoutSynchronization(WebVTTElement::langAttributeName(), m_languageStack.last());
+            child->setAttributeWithoutSynchronization(WebVTTElement::langAttributeName(), copy(m_languageStack.last()));
         }
         protect(m_currentNode)->parserAppendChild(child);
         m_currentNode = WTF::move(child);
@@ -754,7 +758,7 @@ void WebVTTTreeBuilder::constructTreeFromToken(Document& document)
     case WebVTTTokenTypes::TimestampTag: {
         MediaTime parsedTimeStamp;
         if (WebVTTParser::collectTimeStamp(m_token.characters(), parsedTimeStamp))
-            protect(m_currentNode)->parserAppendChild(ProcessingInstruction::create(document, "timestamp"_s, serializeTimestamp(parsedTimeStamp.toDouble())));
+            protect(m_currentNode)->parserAppendChild(ProcessingInstruction::createWithoutValidation(document, "timestamp"_s, serializeTimestamp(parsedTimeStamp.toDouble())));
         break;
     }
     default:

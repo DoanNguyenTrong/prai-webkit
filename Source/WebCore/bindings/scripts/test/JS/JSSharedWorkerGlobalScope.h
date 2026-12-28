@@ -47,9 +47,10 @@ public:
     }
     static JSC::GCClient::IsoSubspace* subspaceForImpl(JSC::VM& vm);
     static void analyzeHeap(JSCell*, JSC::HeapAnalyzer&);
-    SharedWorkerGlobalScope& wrapped() const
+    SharedWorkerGlobalScope& wrapped() const LIFETIME_BOUND
     {
-        return static_cast<SharedWorkerGlobalScope&>(Base::wrapped());
+        // JSSharedWorkerGlobalScope wrappers always wrap SharedWorkerGlobalScope objects.
+        SUPPRESS_MEMORY_UNSAFE_CAST return static_cast<SharedWorkerGlobalScope&>(Base::wrapped());
     }
 
 public:

@@ -32,6 +32,7 @@
 #import <CryptoTokenKit/TKSmartCard.h>
 #import <WebCore/FidoConstants.h>
 #import <wtf/BlockPtr.h>
+#import <wtf/Borrow.h>
 #import <wtf/Function.h>
 #import <wtf/StdLibExtras.h>
 #import <wtf/cocoa/VectorCocoa.h>
@@ -58,20 +59,20 @@
         return nil;
     _card = card;
     _invalidationHandler = WTF::move(handler);
-    [_card addObserver:self forKeyPath:@"valid" options:NSKeyValueObservingOptionNew context:nil];
+    [protect(_card) addObserver:self forKeyPath:@"valid" options:NSKeyValueObservingOptionNew context:nil];
     return self;
 }
 
 - (void)dealloc
 {
-    [_card removeObserver:self forKeyPath:@"valid"];
+    [protect(_card) removeObserver:self forKeyPath:@"valid"];
     [super dealloc];
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context
 {
     if ([keyPath isEqualToString:@"valid"]) {
-        BOOL valid = [[change objectForKey:NSKeyValueChangeNewKey] boolValue];
+        BOOL valid = [protect([change objectForKey:NSKeyValueChangeNewKey]) boolValue];
         if (!valid) {
             @synchronized(self) {
                 if (_invalidationHandler) {
@@ -100,19 +101,16 @@ CcidConnection::CcidConnection(RetainPtr<TKSmartCard>&& smartCard, RetainPtr<TKS
 {
     CCID_RELEASE_LOG("created, smartCard=%p, slot=%p", m_smartCard.get(), m_slot.get());
 
-    m_observer = adoptNS([[WKSmartCardObserver alloc]
+    lazyInitialize(m_observer, adoptNS([[WKSmartCardObserver alloc]
         initWithCard:m_smartCard.get()
         invalidationHandler:[weakThis = ThreadSafeWeakPtr { *this }] {
             if (RefPtr protectedThis = weakThis.get()) {
                 RELEASE_LOG(WebAuthn, "%p - CcidConnection::invalidationHandler fired, m_hasSession=%d, m_sessionPending=%d", protectedThis.get(), protectedThis->m_hasSession, protectedThis->m_sessionPending);
                 protectedThis->m_sessionPending = false;
                 protectedThis->m_pendingRequests.clear();
-                if (protectedThis->m_hasSession) {
-                    [protectedThis->m_smartCard endSession];
-                    protectedThis->m_hasSession = false;
-                }
+                protectedThis->endSession();
             }
-        }]);
+        }]));
 
     startPolling();
 }
@@ -130,7 +128,7 @@ const uint8_t kGetUidCommand[] = {
 void CcidConnection::detectContactless()
 {
     transact(Vector(std::span { kGetUidCommand }), [weakThis = ThreadSafeWeakPtr { *this }] (Vector<uint8_t>&& response) mutable {
-        ASSERT(RunLoop::isMain());
+        RELEASE_ASSERT(RunLoop::isMain());
         RefPtr protectedThis = weakThis.get();
         if (!protectedThis)
             return;
@@ -143,8 +141,9 @@ void CcidConnection::detectContactless()
 
 void CcidConnection::trySelectFidoApplet()
 {
-    transact(Vector(std::span { kCtapNfcAppletSelectionCommand }), [weakThis = ThreadSafeWeakPtr { *this }] (Vector<uint8_t>&& response) mutable {
-        ASSERT(RunLoop::isMain());
+    transact(Vector(std::span { kCtapNfcAppletSelectionCommand }), [weakThis = ThreadSafeWeakPtr { *this }](Vector<uint8_t>&& responseMoveIn) mutable {
+        const auto response = WTF::move(responseMoveIn);
+        RELEASE_ASSERT(RunLoop::isMain());
         RefPtr protectedThis = weakThis.get();
         if (!protectedThis)
             return;
@@ -157,15 +156,18 @@ void CcidConnection::trySelectFidoApplet()
         // Some legacy U2F keys don't understand the FIDO applet selection command and are configured to
         // only have the FIDO applet. When applet selection fails, use the U2F_VERSION command to check
         // whether the connected tag can speak U2F, indicating one of these legacy keys.
-        protectedThis->transact(Vector(std::span { kCtapNfcU2fVersionCommand }), [weakThis = WTF::move(weakThis)] (Vector<uint8_t>&& response) mutable {
-            ASSERT(RunLoop::isMain());
+        protectedThis->transact(Vector(std::span { kCtapNfcU2fVersionCommand }), [weakThis = WTF::move(weakThis)](Vector<uint8_t>&& responseMoveIn) mutable {
+            const auto response = WTF::move(responseMoveIn);
+            RELEASE_ASSERT(RunLoop::isMain());
             RefPtr protectedThis = weakThis.get();
             if (!protectedThis)
                 return;
             if (equalSpans(response.span(), std::span { kCtapNfcAppletSelectionU2f })) {
                 if (RefPtr service = protectedThis->m_service.get())
                     service->didConnectTag();
+                return;
             }
+            protectedThis->stop();
         });
     });
 }
@@ -173,6 +175,12 @@ void CcidConnection::trySelectFidoApplet()
 void CcidConnection::transact(Vector<uint8_t>&& data, DataReceivedCallback&& callback)
 {
     CCID_RELEASE_LOG("transact, m_hasSession=%d, m_sessionPending=%d", m_hasSession, m_sessionPending);
+    if (m_stopped) {
+        callOnMainRunLoop([callback = WTF::move(callback)] mutable {
+            callback({ });
+        });
+        return;
+    }
     if (m_sessionPending) {
         CCID_RELEASE_LOG("session pending, queuing request");
         m_pendingRequests.append({ WTF::move(data), WTF::move(callback) });
@@ -180,14 +188,12 @@ void CcidConnection::transact(Vector<uint8_t>&& data, DataReceivedCallback&& cal
     }
     if (m_hasSession) {
         CCID_RELEASE_LOG("reusing session, calling transmitRequest");
-        [m_smartCard transmitRequest:toNSData(data).get() reply:makeBlockPtr([protectedThis = Ref { *this }, callback = WTF::move(callback)](NSData * _Nullable nsResponse, NSError * _Nullable error) mutable {
+        [m_smartCard transmitRequest:toNSData(borrow(data)->span()).get() reply:makeBlockPtr([protectedThis = Ref { *this }, callback = WTF::move(callback)](NSData * _Nullable nsResponse, NSError * _Nullable error) mutable {
             RELEASE_LOG(WebAuthn, "%p - CcidConnection::transmitRequest reply, error=%p", protectedThis.ptr(), error);
             bool hasError = !!error;
             callOnMainRunLoop([protectedThis = WTF::move(protectedThis), response = makeVector(nsResponse), callback = WTF::move(callback), hasError] () mutable {
-                if (hasError) {
-                    [protectedThis->m_smartCard endSession];
-                    protectedThis->m_hasSession = false;
-                }
+                if (hasError)
+                    protectedThis->endSession();
                 callback(WTF::move(response));
             });
         }).get()];
@@ -210,16 +216,19 @@ void CcidConnection::transact(Vector<uint8_t>&& data, DataReceivedCallback&& cal
             }
             callOnMainRunLoop([protectedThis = WTF::move(protectedThis), data = WTF::move(data), callback = WTF::move(callback)] () mutable {
                 protectedThis->m_sessionPending = false;
+                if (protectedThis->m_stopped) {
+                    [protectedThis->m_smartCard endSession];
+                    callback({ });
+                    return;
+                }
                 protectedThis->m_hasSession = true;
                 RELEASE_LOG(WebAuthn, "%p - CcidConnection::session started", protectedThis.ptr());
-                [protectedThis->m_smartCard transmitRequest:toNSData(data).get() reply:makeBlockPtr([protectedThis = WTF::move(protectedThis), callback = WTF::move(callback)](NSData * _Nullable nsResponse, NSError * _Nullable error) mutable {
+                [protectedThis->m_smartCard transmitRequest:toNSData(borrow(data)->span()).get() reply:makeBlockPtr([protectedThis = WTF::move(protectedThis), callback = WTF::move(callback)](NSData * _Nullable nsResponse, NSError * _Nullable error) mutable {
                     RELEASE_LOG(WebAuthn, "%p - CcidConnection::transmitRequest reply, error=%p", protectedThis.ptr(), error);
                     bool hasError = !!error;
                     callOnMainRunLoop([protectedThis = WTF::move(protectedThis), response = makeVector(nsResponse), callback = WTF::move(callback), hasError] () mutable {
-                        if (hasError) {
-                            [protectedThis->m_smartCard endSession];
-                            protectedThis->m_hasSession = false;
-                        }
+                        if (hasError)
+                            protectedThis->endSession();
                         callback(WTF::move(response));
                         protectedThis->processPendingRequests();
                     });
@@ -242,13 +251,19 @@ void CcidConnection::processPendingRequests()
 void CcidConnection::stop()
 {
     CCID_RELEASE_LOG("stop, m_hasSession=%d, m_sessionPending=%d", m_hasSession, m_sessionPending);
+    m_stopped = true;
     m_sessionPending = false;
     m_pendingRequests.clear();
-    if (m_hasSession) {
-        CCID_RELEASE_LOG("ending session");
-        [m_smartCard endSession];
-        m_hasSession = false;
-    }
+    endSession();
+}
+
+void CcidConnection::endSession()
+{
+    if (!m_hasSession)
+        return;
+    CCID_RELEASE_LOG("ending session");
+    [m_smartCard endSession];
+    m_hasSession = false;
 }
 
 void CcidConnection::startPolling()

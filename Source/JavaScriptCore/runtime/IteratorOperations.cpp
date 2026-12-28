@@ -54,11 +54,10 @@ static JSValue iteratorNextImpl(JSGlobalObject* globalObject, IterationRecord it
     if (nextFunctionCallData.type == CallData::Type::None)
         return throwTypeError(globalObject, scope);
 
-    MarkedArgumentBuffer nextFunctionArguments;
-    if (!argument.isEmpty())
-        nextFunctionArguments.append(argument);
-    ASSERT(!nextFunctionArguments.hasOverflowed());
-    JSValue result = call(globalObject, nextFunction, nextFunctionCallData, iterator, nextFunctionArguments);
+    auto nextFunctionArguments = WTF::toArray<EncodedJSValue>({
+        JSValue::encode(argument),
+    });
+    JSValue result = call(globalObject, nextFunction, nextFunctionCallData, iterator, ArgList { nextFunctionArguments.data(), argument.isEmpty() ? 0u : 1u });
     RETURN_IF_EXCEPTION(scope, JSValue());
 
     if (!result.isObject())
@@ -101,14 +100,30 @@ JSValue iteratorNextExported(JSGlobalObject* globalObject, IterationRecord itera
 
 JSValue iteratorValue(JSGlobalObject* globalObject, JSValue iterResult)
 {
-    return iterResult.get(globalObject, globalObject->vm().propertyNames->value);
+    ASSERT(iterResult.isObject());
+
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSObject* resultObject = asObject(iterResult);
+    if (resultObject->structure() == globalObject->iteratorResultObjectStructure()) [[likely]]
+        return resultObject->getDirect(iteratorResultObjectValuePropertyOffset);
+
+    RELEASE_AND_RETURN(scope, resultObject->get(globalObject, Identifiers::valueAtom()));
 }
 
 static bool iteratorCompleteImpl(JSGlobalObject* globalObject, JSValue iterResult)
 {
+    ASSERT(iterResult.isObject());
+
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue done = iterResult.get(globalObject, globalObject->vm().propertyNames->done);
+
+    JSObject* resultObject = asObject(iterResult);
+    if (resultObject->structure() == globalObject->iteratorResultObjectStructure()) [[likely]]
+        return resultObject->getDirect(iteratorResultObjectDonePropertyOffset).toBoolean(globalObject);
+
+    JSValue done = resultObject->get(globalObject, Identifiers::doneAtom());
     RETURN_IF_EXCEPTION(scope, true);
     RELEASE_AND_RETURN(scope, done.toBoolean(globalObject));
 }
@@ -159,7 +174,7 @@ void iteratorClose(JSGlobalObject* globalObject, JSValue iterator)
     Exception* exception = scope.exception();
     TRY_CLEAR_EXCEPTION(scope, void());
 
-    JSValue returnFunction = iterator.get(globalObject, vm.propertyNames->returnKeyword);
+    JSValue returnFunction = iterator.get(globalObject, Identifiers::returnAtom());
     if (scope.exception()) [[unlikely]] {
         if (exception)
             throwException(globalObject, scope, exception);
@@ -181,9 +196,7 @@ void iteratorClose(JSGlobalObject* globalObject, JSValue iterator)
         return;
     }
 
-    MarkedArgumentBuffer returnFunctionArguments;
-    ASSERT(!returnFunctionArguments.hasOverflowed());
-    JSValue innerResult = call(globalObject, returnFunction, returnFunctionCallData, iterator, returnFunctionArguments);
+    JSValue innerResult = call(globalObject, returnFunction, returnFunctionCallData, iterator, ArgList { });
 
     if (exception) {
         throwException(globalObject, scope, exception);
@@ -203,9 +216,9 @@ Structure* createIteratorResultObjectStructure(VM& vm, JSGlobalObject& globalObj
     constexpr unsigned inlineCapacity = 2;
     Structure* iteratorResultStructure = globalObject.structureCache().emptyObjectStructureForPrototype(&globalObject, globalObject.objectPrototype(), inlineCapacity);
     PropertyOffset offset;
-    iteratorResultStructure = Structure::addPropertyTransition(vm, iteratorResultStructure, vm.propertyNames->value, 0, offset);
+    iteratorResultStructure = Structure::addPropertyTransition(vm, iteratorResultStructure, Identifiers::valueAtom(), 0, offset);
     RELEASE_ASSERT(offset == iteratorResultObjectValuePropertyOffset);
-    iteratorResultStructure = Structure::addPropertyTransition(vm, iteratorResultStructure, vm.propertyNames->done, 0, offset);
+    iteratorResultStructure = Structure::addPropertyTransition(vm, iteratorResultStructure, Identifiers::doneAtom(), 0, offset);
     RELEASE_ASSERT(offset == iteratorResultObjectDonePropertyOffset);
     return iteratorResultStructure;
 }
@@ -229,7 +242,7 @@ bool hasIteratorMethod(JSGlobalObject* globalObject, JSValue value)
 
     JSObject* object = asObject(value);
     CallData callData;
-    JSValue applyMethod = object->getMethod(globalObject, callData, vm.propertyNames->iteratorSymbol, "Symbol.iterator property should be callable"_s);
+    JSValue applyMethod = object->getMethod(globalObject, callData, Identifiers::iteratorSymbol(), "Symbol.iterator property should be callable"_s);
     RETURN_IF_EXCEPTION(scope, false);
 
     return !applyMethod.isUndefined();
@@ -241,7 +254,7 @@ JSValue iteratorMethod(JSGlobalObject* globalObject, JSObject* object)
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     CallData callData;
-    JSValue method = object->getMethod(globalObject, callData, vm.propertyNames->iteratorSymbol, "Symbol.iterator property should be callable"_s);
+    JSValue method = object->getMethod(globalObject, callData, Identifiers::iteratorSymbol(), "Symbol.iterator property should be callable"_s);
     RETURN_IF_EXCEPTION(scope, jsUndefined());
 
     return method;
@@ -267,7 +280,7 @@ IterationRecord iteratorForIterable(JSGlobalObject* globalObject, JSObject* obje
         return { };
     }
 
-    JSValue nextMethod = iterator.getObject()->get(globalObject, vm.propertyNames->next);
+    JSValue nextMethod = iterator.getObject()->get(globalObject, Identifiers::nextAtom());
     RETURN_IF_EXCEPTION(scope, { });
 
     return { iterator, nextMethod };
@@ -278,7 +291,7 @@ IterationRecord iteratorForIterable(JSGlobalObject* globalObject, JSValue iterab
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     
-    JSValue iteratorFunction = iterable.get(globalObject, vm.propertyNames->iteratorSymbol);
+    JSValue iteratorFunction = iterable.get(globalObject, Identifiers::iteratorSymbol());
     RETURN_IF_EXCEPTION(scope, { });
     
     auto iteratorFunctionCallData = JSC::getCallDataInline(iteratorFunction);
@@ -296,7 +309,7 @@ IterationRecord iteratorForIterable(JSGlobalObject* globalObject, JSValue iterab
         return { };
     }
 
-    JSValue nextMethod = iterator.getObject()->get(globalObject, vm.propertyNames->next);
+    JSValue nextMethod = iterator.getObject()->get(globalObject, Identifiers::nextAtom());
     RETURN_IF_EXCEPTION(scope, { });
 
     return { iterator, nextMethod };
@@ -304,7 +317,7 @@ IterationRecord iteratorForIterable(JSGlobalObject* globalObject, JSValue iterab
 
 IterationRecord iteratorDirect(JSGlobalObject* globalObject, JSValue object)
 {
-    return { object, object.get(globalObject, globalObject->vm().propertyNames->next) };
+    return { object, object.get(globalObject, Identifiers::nextAtom()) };
 }
 
 JSAsyncFromSyncIterator* createAsyncFromSyncIterator(JSGlobalObject* globalObject, JSObject* syncIterator, std::optional<IterationMode> knownMode)
@@ -317,7 +330,7 @@ JSAsyncFromSyncIterator* createAsyncFromSyncIterator(JSGlobalObject* globalObjec
     // Fast* modes drive the iterator directly, never calling its `next`, so only fetch `next` for Generic mode.
     JSValue nextMethod = jsUndefined();
     if (iterationMode == IterationMode::Generic) {
-        nextMethod = syncIterator->get(globalObject, vm.propertyNames->next);
+        nextMethod = syncIterator->get(globalObject, Identifiers::nextAtom());
         RETURN_IF_EXCEPTION(throwScope, { });
     }
 
@@ -363,7 +376,7 @@ JSAsyncFromSyncIterator* createAsyncFromSyncIteratorForIterable(JSGlobalObject* 
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     // iterable may be a primitive (e.g. a string); get()/call() box it per spec.
-    JSValue syncMethod = iterable.get(globalObject, vm.propertyNames->iteratorSymbol);
+    JSValue syncMethod = iterable.get(globalObject, Identifiers::iteratorSymbol());
     RETURN_IF_EXCEPTION(scope, { });
 
     std::optional<IterationMode> reuseMode;
@@ -410,7 +423,7 @@ static IterationRecord getAsyncIteratorImpl(JSGlobalObject& globalObject, JSValu
     }
 
     CallData callData;
-    auto method = iterableObject->getMethod(&globalObject, callData, vm.propertyNames->asyncIteratorSymbol, "asyncIteratorSymbol property should be callable"_s);
+    auto method = iterableObject->getMethod(&globalObject, callData, Identifiers::asyncIteratorSymbol(), "asyncIteratorSymbol property should be callable"_s);
     RETURN_IF_EXCEPTION(scope, { });
 
     if (method.isUndefined())

@@ -36,7 +36,19 @@ HTTPBasicAuth = CallByNeed(lambda: __import__('requests.auth', fromlist=['HTTPBa
 
 def _fetch(path, remote):
     log.info('    Fetching {}...'.format(remote))
-    return run([local.Git.executable(), 'fetch', '--prune', remote], cwd=path, capture_output=True).returncode
+    result = run(
+        [local.Git.executable(), 'fetch', '--prune', '--quiet', remote],
+        cwd=path, capture_output=True, encoding='utf-8', errors='replace',
+    )
+    if result.returncode:
+        if result.stderr:
+            log.warning("    Failed to fetch '{}':\n        {}".format(
+                remote,
+                '\n        '.join(result.stderr.rstrip().splitlines()),
+            ))
+        else:
+            log.warning("    Failed to fetch '{}'".format(remote))
+    return result.returncode
 
 
 class Setup(Command):
@@ -566,8 +578,7 @@ Automation may create pull requests and forks in unexpected locations
                 info_url = 'https://github.com/WebKit/WebKit/wiki/Git-Config#Configuration-Options'
                 print('For detailed information about the options configured by this script, please see:\n{}'.format(info_url))
                 if not args.defaults and Terminal.choose("Would you like to open this URL in your browser?", default='Yes') == 'Yes':
-                    if not Terminal.open_url(info_url):
-                        sys.stderr.write("Failed to open '{}' in the browser, continuing\n".format(info_url))
+                    Terminal.open_url(info_url)
                 print('\n')
 
             if repository.branch not in repository.DEFAULT_BRANCHES:

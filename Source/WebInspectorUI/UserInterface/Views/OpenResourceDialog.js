@@ -161,6 +161,7 @@ WI.OpenResourceDialog = class OpenResourceDialog extends WI.Dialog
 
     didDismissDialog()
     {
+        WI.Script.removeEventListener(WI.Script.Event.ResourceChanged, this._handleScriptResourceChanged, this);
         WI.Frame.removeEventListener(WI.Frame.Event.MainResourceDidChange, this._mainResourceDidChange, this);
         WI.Frame.removeEventListener(WI.Frame.Event.ResourceWasAdded, this._resourceWasAdded, this);
         WI.Frame.removeEventListener(WI.Frame.Event.ResourceWasRemoved, this._resourceWasRemoved, this);
@@ -178,6 +179,7 @@ WI.OpenResourceDialog = class OpenResourceDialog extends WI.Dialog
 
     didPresentDialog()
     {
+        WI.Script.addEventListener(WI.Script.Event.ResourceChanged, this._handleScriptResourceChanged, this);
         WI.Frame.addEventListener(WI.Frame.Event.MainResourceDidChange, this._mainResourceDidChange, this);
         WI.Frame.addEventListener(WI.Frame.Event.ResourceWasAdded, this._resourceWasAdded, this);
         WI.Frame.addEventListener(WI.Frame.Event.ResourceWasRemoved, this._resourceWasRemoved, this);
@@ -196,8 +198,10 @@ WI.OpenResourceDialog = class OpenResourceDialog extends WI.Dialog
 
         for (let target of WI.targets) {
             if (target !== WI.mainTarget) {
-                // FIXME <https://webkit.org/b/298909> Add Debugger support for frame targets.
-                if (!(target instanceof WI.FrameTarget))
+                // The resources of a frame target are in the frame tree.
+                if (target instanceof WI.FrameTarget)
+                    this._addScriptsForTarget(target);
+                else
                     this._addResourcesForTarget(target);
             }
         }
@@ -205,8 +209,7 @@ WI.OpenResourceDialog = class OpenResourceDialog extends WI.Dialog
         this._addLocalResourceOverrides();
 
         if (WI.NetworkManager.supportsBootstrapScript()) {
-            let bootstrapScript = WI.networkManager.bootstrapScript;
-            if (bootstrapScript) {
+            for (let bootstrapScript of WI.networkManager.bootstrapScripts) {
                 const suppressFilterUpdate = true;
                 this._addResource(bootstrapScript, suppressFilterUpdate);
             }
@@ -431,6 +434,15 @@ WI.OpenResourceDialog = class OpenResourceDialog extends WI.Dialog
             this._addResource(localResourceOverride.localResource, suppressFilterUpdate);
     }
 
+    _handleScriptResourceChanged(event)
+    {
+        let script = event.target;
+
+        const suppressFilterUpdate = true;
+        this._addResource(script.resource, suppressFilterUpdate);
+        this._removeResource(script);
+    }
+
     _mainResourceDidChange(event)
     {
         if (event.target.isMainFrame())
@@ -452,7 +464,7 @@ WI.OpenResourceDialog = class OpenResourceDialog extends WI.Dialog
     _scriptAdded(event)
     {
         let {script} = event.data;
-        if (script.resource || script.target === WI.mainTarget)
+        if (script.resource || script.dynamicallyAddedScriptElement)
             return;
 
         this._addResource(script);
@@ -461,7 +473,7 @@ WI.OpenResourceDialog = class OpenResourceDialog extends WI.Dialog
     _scriptRemoved(event)
     {
         let {script} = event.data;
-        if (script.resource || script.target === WI.mainTarget)
+        if (script.resource || script.dynamicallyAddedScriptElement)
             return;
 
         this._removeResource(script);

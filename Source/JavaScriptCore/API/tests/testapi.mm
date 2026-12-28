@@ -30,6 +30,7 @@
 #import "CurrentThisInsideBlockGetterTest.h"
 #import "DateTests.h"
 #import "JSCast.h"
+#import "JSContextInternal.h"
 #import "JSContextPrivate.h"
 #import "JSExportTests.h"
 #import "JSScript.h"
@@ -2250,6 +2251,34 @@ static void testBytecodeCachedFunctionsDontJITImmediately()
     }
 }
 
+static void testBytecodeCachedClassConstructorsDontReparse()
+{
+    @autoreleasepool {
+        NSString *fooSource = @"class Base { constructor(x) { this.x = x; } }; class Derived extends Base { constructor(x) { super(x); this.y = x + 1; } }; class Implicit extends Base { }; var before = $vm.parseCount(); var result = new Derived(20).y + new Implicit(21).x; [$vm.parseCount() - before, result];";
+        NSURL *fooCachePath = cacheFileInDataVault(@"foo.js.cache");
+        JSC::Options::useDollarVM() = true;
+        JSC::Options::countParseTimes() = true;
+        JSContext *context = [[JSContext alloc] init];
+        JSScript *script = [JSScript scriptOfType:kJSScriptTypeProgram withSource:fooSource andSourceURL:[NSURL URLWithString:@"my-path"] andBytecodeCache:fooCachePath inVirtualMachine:context.virtualMachine error:nil];
+        RELEASE_ASSERT(script);
+        if (![script cacheBytecodeWithError:nil])
+            CRASH();
+
+        JSC::Options::forceDiskCache() = true;
+        JSValue *result = [context evaluateJSScript:script];
+        RELEASE_ASSERT(result);
+        RELEASE_ASSERT([result isArray]);
+        checkResult(@"constructing cached classes does not parse", ![[result[0] toNumber] intValue]);
+        checkResult(@"result of cached class constructors is 21+21", [[result[1] toNumber] intValue] == 21 + 21);
+        JSC::Options::forceDiskCache() = false;
+        JSC::Options::countParseTimes() = false;
+
+        NSFileManager* fileManager = [NSFileManager defaultManager];
+        BOOL removedAll = [fileManager removeItemAtURL:fooCachePath error:nil];
+        checkResult(@"Removed all temp files created", removedAll);
+    }
+}
+
 static void testBytecodeCacheWithSyntaxError(JSScriptType type)
 {
     @autoreleasepool {
@@ -2515,7 +2544,7 @@ static NSURL *resolvePathToScripts()
         const size_t maxLength = 10000;
         char cwd[maxLength];
         if (!getcwd(cwd, maxLength)) {
-            NSLog(@"getcwd errored with code: %s", safeStrerror(errno).data());
+            SAFE_WTFLOGALWAYS("getcwd errored with code: %s", safeStrerror(errno));
             exitProcess(1);
         }
         NSURL *cwdURL = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%s", cwd]];
@@ -2883,6 +2912,22 @@ static void testToString()
     }
 }
 
+static void testWrapperMapOutlivesVirtualMachine()
+{
+    JSWrapperMap *wrapperMap = nil;
+    __weak JSVirtualMachine *weakVirtualMachine = nil;
+    @autoreleasepool {
+        JSContext *context = [[JSContext alloc] init];
+        weakVirtualMachine = context.virtualMachine;
+        context[@"toStringValue"] = [[ToStringClass alloc] init];
+        checkResult(@"Wrapping an exported object should fill the wrapper map", [[context evaluateScript:@"toStringValue.toString()"] isEqualToObject:@"foo"]);
+        wrapperMap = [context wrapperMap];
+    }
+    checkResult(@"The virtual machine should be destroyed before the wrapper map", !weakVirtualMachine);
+    checkResult(@"The wrapper map should outlive the virtual machine", !!wrapperMap);
+    wrapperMap = nil;
+}
+
 static void testBigIntAPI()
 {
     @autoreleasepool {
@@ -3004,6 +3049,7 @@ void testObjectiveCAPI(const char* filter)
     RUN(checkNegativeNSIntegers());
     RUN(runJITThreadLimitTests());
     RUN(testToString());
+    RUN(testWrapperMapOutlivesVirtualMachine());
     RUN(testBigIntAPI());
 
     RUN(testLoaderResolvesAbsoluteScriptURL());
@@ -3016,6 +3062,7 @@ void testObjectiveCAPI(const char* filter)
         RUN(testModuleBytecodeCache());
         RUN(testProgramBytecodeCache());
         RUN(testBytecodeCachedFunctionsDontJITImmediately());
+        RUN(testBytecodeCachedClassConstructorsDontReparse());
         RUN(testBytecodeCacheWithSyntaxError(kJSScriptTypeProgram));
         RUN(testBytecodeCacheWithSyntaxError(kJSScriptTypeModule));
         RUN(testBytecodeCacheWithSameCacheFileAndDifferentScript(false));

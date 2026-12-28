@@ -51,8 +51,10 @@
 #include "WebCoreOpaqueRoot.h"
 #include "WorkerGlobalScope.h"
 #include <JavaScriptCore/HeapCellInlines.h>
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/Vector.h>
+#include <wtf/text/TextStream.h>
 
 #define REGISTRATION_RELEASE_LOG(fmt, ...) RELEASE_LOG(ServiceWorker, "%p - ServiceWorkerRegistration::" fmt, this, ##__VA_ARGS__)
 #define REGISTRATION_RELEASE_LOG_ERROR(fmt, ...) RELEASE_LOG_ERROR(ServiceWorker, "%p - ServiceWorkerRegistration::" fmt, this, ##__VA_ARGS__)
@@ -61,8 +63,9 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(ServiceWorkerRegistration);
 
-Ref<ServiceWorkerRegistration> ServiceWorkerRegistration::getOrCreate(ScriptExecutionContext& context, Ref<ServiceWorkerContainer>&& container, ServiceWorkerRegistrationData&& data)
+Ref<ServiceWorkerRegistration> ServiceWorkerRegistration::getOrCreate(ScriptExecutionContext& context, Ref<ServiceWorkerContainer>&& containerMoveIn, ServiceWorkerRegistrationData&& data)
 {
+    Ref container = WTF::move(containerMoveIn);
     if (RefPtr registration = container->registration(data.identifier)) {
         ASSERT(!registration->isContextStopped());
         return registration.releaseNonNull();
@@ -78,7 +81,7 @@ ServiceWorkerRegistration::ServiceWorkerRegistration(ScriptExecutionContext& con
     , m_registrationData(WTF::move(registrationData))
     , m_container(WTF::move(container))
 {
-    LOG(ServiceWorker, "Creating registration %p for registration key %s", this, m_registrationData.key.loggingString().utf8().data());
+    LOG_WITH_STREAM(ServiceWorker, stream << "Creating registration "_s << this << " for registration key "_s << m_registrationData.key.loggingString());
 
     if (m_registrationData.installingWorker)
         m_installingWorker = ServiceWorker::getOrCreate(context, WTF::move(*m_registrationData.installingWorker));
@@ -90,13 +93,11 @@ ServiceWorkerRegistration::ServiceWorkerRegistration(ScriptExecutionContext& con
     REGISTRATION_RELEASE_LOG("ServiceWorkerRegistration: ID %" PRIu64 ", installing=%" PRIu64 ", waiting=%" PRIu64 ", active=%" PRIu64, identifier().toUInt64(), m_installingWorker ? m_installingWorker->identifier().toUInt64() : 0, m_waitingWorker ? m_waitingWorker->identifier().toUInt64() : 0, m_activeWorker ? m_activeWorker->identifier().toUInt64() : 0);
 
     m_container->addRegistration(*this);
-
-    relaxAdoptionRequirement();
 }
 
 ServiceWorkerRegistration::~ServiceWorkerRegistration()
 {
-    LOG(ServiceWorker, "Deleting registration %p for registration key %s", this, m_registrationData.key.loggingString().utf8().data());
+    LOG_WITH_STREAM(ServiceWorker, stream << "Deleting registration "_s << this << " for registration key "_s << m_registrationData.key.loggingString());
 
     m_container->removeRegistration(*this);
 }
@@ -126,7 +127,7 @@ ServiceWorker* ServiceWorkerRegistration::getNewestWorker() const
     return m_activeWorker.get();
 }
 
-const String& ServiceWorkerRegistration::scope() const
+StringImpl* ServiceWorkerRegistration::scope() const
 {
     return m_registrationData.scopeURL.string();
 }
@@ -151,8 +152,9 @@ void ServiceWorkerRegistration::setUpdateViaCache(ServiceWorkerUpdateViaCache up
     m_registrationData.updateViaCache = updateViaCache;
 }
 
-void ServiceWorkerRegistration::update(Ref<DeferredPromise>&& promise)
+void ServiceWorkerRegistration::update(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (isContextStopped()) {
         promise->reject(Exception(ExceptionCode::InvalidStateError));
         return;
@@ -172,8 +174,9 @@ void ServiceWorkerRegistration::update(Ref<DeferredPromise>&& promise)
     m_container->updateRegistration(m_registrationData.scopeURL, newestWorker->scriptURL(), newestWorker->workerType(), WTF::move(promise));
 }
 
-void ServiceWorkerRegistration::unregister(Ref<DeferredPromise>&& promise)
+void ServiceWorkerRegistration::unregister(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (isContextStopped()) {
         promise->reject(Exception(ExceptionCode::InvalidStateError));
         return;
@@ -273,7 +276,7 @@ bool ServiceWorkerRegistration::virtualHasPendingActivity() const
 NavigationPreloadManager& ServiceWorkerRegistration::navigationPreload()
 {
     if (!m_navigationPreload)
-        m_navigationPreload = std::unique_ptr<NavigationPreloadManager>(new NavigationPreloadManager(*this));
+        lazyInitialize(m_navigationPreload, std::unique_ptr<NavigationPreloadManager>(new NavigationPreloadManager(*this)));
     return *m_navigationPreload;
 }
 
@@ -283,8 +286,9 @@ WebCoreOpaqueRoot root(ServiceWorkerRegistration* registration)
 }
 
 #if ENABLE(NOTIFICATION_EVENT)
-void ServiceWorkerRegistration::showNotification(ScriptExecutionContext& context, String&& title, NotificationOptions&& options, Ref<DeferredPromise>&& promise)
+void ServiceWorkerRegistration::showNotification(ScriptExecutionContext& context, String&& title, NotificationOptions&& options, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (!m_activeWorker) {
         RELEASE_LOG_ERROR(Push, "Cannot show notification from ServiceWorker: No active worker");
         promise->reject(Exception { ExceptionCode::TypeError, "Registration does not have an active worker"_s });
@@ -358,20 +362,20 @@ void ServiceWorkerRegistration::getNotifications(const GetNotificationOptions& f
 CookieStoreManager& ServiceWorkerRegistration::cookies()
 {
     if (!m_cookieStoreManager)
-        m_cookieStoreManager = CookieStoreManager::create(*this);
+        lazyInitialize(m_cookieStoreManager, CookieStoreManager::create(*this));
     return *m_cookieStoreManager;
 }
 
-void ServiceWorkerRegistration::addCookieChangeSubscriptions(Vector<CookieStoreGetOptions>&& subscriptions, Ref<DeferredPromise>&& promise)
+void ServiceWorkerRegistration::addCookieChangeSubscriptions(Vector<CookieStoreGetOptions>&& subscriptions, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (isContextStopped()) {
         promise->reject(Exception { ExceptionCode::InvalidStateError, "The script execution context is not currently running"_s });
         return;
     }
 
-    Vector<CookieChangeSubscription> cookieChangeSubscriptions;
-    cookieChangeSubscriptions.reserveInitialCapacity(subscriptions.size());
-    for (auto& subscription : subscriptions) {
+    Vector<CookieChangeSubscription> cookieChangeSubscriptions(ReserveCapacityTag { }, subscriptions.size());
+    for (auto& subscription : borrow(subscriptions)) {
         // FIXME: Fall back to scope url since spec does not specify an alternative and WPT layout tests expect this behavior (https://github.com/WICG/cookie-store/issues/236).
         String url;
         if (subscription.url.isNull())
@@ -390,16 +394,16 @@ void ServiceWorkerRegistration::addCookieChangeSubscriptions(Vector<CookieStoreG
     m_container->addCookieChangeSubscriptions(identifier(), WTF::move(cookieChangeSubscriptions), WTF::move(promise));
 }
 
-void ServiceWorkerRegistration::removeCookieChangeSubscriptions(Vector<CookieStoreGetOptions>&& subscriptions, Ref<DeferredPromise>&& promise)
+void ServiceWorkerRegistration::removeCookieChangeSubscriptions(Vector<CookieStoreGetOptions>&& subscriptions, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (isContextStopped()) {
         promise->reject(Exception { ExceptionCode::InvalidStateError, "The script execution context is not currently running"_s });
         return;
     }
 
-    Vector<CookieChangeSubscription> cookieChangeSubscriptions;
-    cookieChangeSubscriptions.reserveInitialCapacity(subscriptions.size());
-    for (auto& subscription : subscriptions) {
+    Vector<CookieChangeSubscription> cookieChangeSubscriptions(ReserveCapacityTag { }, subscriptions.size());
+    for (auto& subscription : borrow(subscriptions)) {
         // FIXME: Fall back to scope url since spec does not specify an alternative and WPT layout tests expect this behavior (https://github.com/WICG/cookie-store/issues/236).
         String url;
         if (subscription.url.isNull())
@@ -418,8 +422,9 @@ void ServiceWorkerRegistration::removeCookieChangeSubscriptions(Vector<CookieSto
     m_container->removeCookieChangeSubscriptions(identifier(), WTF::move(cookieChangeSubscriptions), WTF::move(promise));
 }
 
-void ServiceWorkerRegistration::cookieChangeSubscriptions(Ref<DeferredPromise>&& promise)
+void ServiceWorkerRegistration::cookieChangeSubscriptions(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (isContextStopped()) {
         promise->reject(Exception { ExceptionCode::InvalidStateError, "The script execution context is not currently running"_s });
         return;

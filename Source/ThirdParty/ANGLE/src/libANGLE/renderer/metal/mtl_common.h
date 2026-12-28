@@ -105,6 +105,13 @@ constexpr uint32_t kMaxShaderXFBs = gl::IMPLEMENTATION_MAX_TRANSFORM_FEEDBACK_SE
 // for shared memory.
 constexpr size_t kSharedMemBufferMaxBufSizeHint = 256 * 1024;
 
+// Staging copies of texture uploads of up to kStagingBufferPoolMaxAllocationSize bytes come from
+// buffers of kStagingBufferPoolBufferSize bytes, which are reused once the GPU is done with them.
+// The offsets are aligned for every texel size that divides kStagingBufferPoolAlignment.
+constexpr size_t kStagingBufferPoolBufferSize        = 1024 * 1024;
+constexpr size_t kStagingBufferPoolMaxAllocationSize = 256 * 1024;
+constexpr size_t kStagingBufferPoolAlignment         = 16;
+
 constexpr size_t kDefaultAttributeSize = 4 * sizeof(float);
 
 // Metal limits
@@ -114,6 +121,11 @@ constexpr size_t kInlineConstDataMaxSize = 4 * 1024;
 constexpr size_t kDefaultUniformsMaxSize = 16 * 1024;
 constexpr uint32_t kMaxViewports         = 1;
 constexpr uint32_t kMaxShaderImages      = gl::IMPLEMENTATION_MAX_PIXEL_LOCAL_STORAGE_PLANES;
+
+// Apple GPUs silently truncate indexBufferOffset to 32 bits in drawIndexedPrimitives. Cap Metal
+// buffer allocations to 2 GiB (2^31 bytes) so every valid non-empty buffer offset fits in 31 bits
+// (<= INT32_MAX <= UINT32_MAX).
+constexpr uint64_t kMaxBufferLength = uint64_t{1} << 31;
 
 // Restrict in-flight resource usage to 400 MB.
 // A render pass can use more than 400MB, but the command buffer

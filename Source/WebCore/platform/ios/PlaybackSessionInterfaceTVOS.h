@@ -28,20 +28,20 @@
 #include <wtf/Platform.h>
 #if PLATFORM(APPLETV)
 
-#include <WebCore/PlaybackSessionInterfaceIOS.h>
+#include <WebCore/PlaybackSessionInterfaceCocoa.h>
 #include <wtf/TZoneMalloc.h>
+#include <wtf/TypeCasts.h>
 
 namespace WebCore {
 
-class PlaybackSessionInterfaceTVOS final : public PlaybackSessionInterfaceIOS {
+class PlaybackSessionInterfaceTVOS final : public PlaybackSessionInterfaceCocoa {
     WTF_MAKE_TZONE_ALLOCATED(PlaybackSessionInterfaceTVOS);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(PlaybackSessionInterfaceTVOS);
 public:
     WEBCORE_EXPORT static Ref<PlaybackSessionInterfaceTVOS> create(PlaybackSessionModel&);
 
-    // PlaybackSessionInterfaceIOS
-    WebAVPlayerController *playerController() const final { return { }; }
-    WKSLinearMediaPlayer *linearMediaPlayer() const final { return { }; }
+    // PlaybackSessionInterfaceCocoa
+    Type type() const final { return Type::TVOS; }
     void durationChanged(double) final { }
     void currentTimeChanged(double, double) final { }
     void bufferedTimeChanged(double) final { }
@@ -50,7 +50,7 @@ public:
     void canPlayFastReverseChanged(bool) final { }
     void audioMediaSelectionOptionsChanged(const Vector<MediaSelectionOption>&, uint64_t) final { }
     void legibleMediaSelectionOptionsChanged(const Vector<MediaSelectionOption>&, uint64_t) final { }
-    void externalPlaybackChanged(bool, PlaybackSessionModel::ExternalPlaybackTargetType, const String&) final { }
+    void externalPlaybackChanged(bool, PlaybackSessionModel::ExternalPlaybackTargetType, const String&, const String&) final { }
     void wirelessVideoPlaybackDisabledChanged(bool) final { }
     void mutedChanged(bool) final { }
     void volumeChanged(double) final { }
@@ -63,5 +63,9 @@ private:
 };
 
 } // namespace WebCore
+
+SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::PlaybackSessionInterfaceTVOS)
+    static bool isType(const WebCore::PlaybackSessionInterfaceCocoa& interface) { return interface.type() == WebCore::PlaybackSessionInterfaceCocoa::Type::TVOS; }
+SPECIALIZE_TYPE_TRAITS_END()
 
 #endif // PLATFORM(APPLETV)

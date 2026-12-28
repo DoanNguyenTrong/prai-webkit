@@ -75,7 +75,7 @@ class LocalCurrentGraphicsContext {
 public:
     LocalCurrentGraphicsContext(GraphicsContext& context, bool isFlipped = true)
         : m_stateSaver(context)
-        , m_globalSaver(context.platformContext(), isFlipped)
+        , m_globalSaver(protect(context.platformContext()), isFlipped)
     {
     }
 
@@ -84,7 +84,7 @@ public:
     CGContextRef cgContext() { return m_stateSaver.context()->platformContext(); }
 
 private:
-    GraphicsContextStateSaver m_stateSaver;
+    const GraphicsContextStateSaver m_stateSaver;
     LocalCurrentContextSaver m_globalSaver;
 };
 

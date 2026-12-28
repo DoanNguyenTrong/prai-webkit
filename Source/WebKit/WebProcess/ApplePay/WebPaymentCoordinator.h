@@ -34,7 +34,6 @@
 #include <wtf/Forward.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
-#include <wtf/MonotonicTime.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/text/StringHash.h>
 
@@ -82,12 +81,20 @@ private:
 
     void abortPaymentSession() override;
     void cancelPaymentSession() override;
+#if ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+    bool showDelegatedWebCheckoutUI(const URL& originatingURL, const Vector<URL>& linkIconURLs) override;
+    void completeDelegateValidation(const std::optional<String>&) override;
+#endif
 
     bool isWebPaymentCoordinator() const override { return true; }
 
     void getSetupFeatures(const WebCore::ApplePaySetupConfiguration&, const URL&, CompletionHandler<void(Vector<Ref<WebCore::ApplePaySetupFeature>>&&)>&&) final;
     void beginApplePaySetup(const WebCore::ApplePaySetupConfiguration&, const URL&, Vector<Ref<WebCore::ApplePaySetupFeature>>&&, CompletionHandler<void(bool)>&&) final;
     void endApplePaySetup() final;
+
+#if ENABLE(APPLE_PAY_REFERENCE_SESSION)
+    void prepareReferenceSession(const WebCore::ApplePayReferenceRequest&, bool shouldDiscloseCapability, CompletionHandler<void(std::optional<String>&&)>&&) final;
+#endif
 
     // IPC::MessageReceiver.
     void didReceiveMessage(IPC::Connection&, IPC::Decoder&) override;
@@ -96,7 +103,7 @@ private:
     IPC::Connection* messageSenderConnection() const final;
     uint64_t messageSenderDestinationID() const final;
 
-    WebCore::PaymentCoordinator& NODELETE paymentCoordinator() const;
+    NODELETE WebCore::PaymentCoordinator& paymentCoordinator() const;
 
     // Message handlers.
     void validateMerchant(const String& validationURLString);
@@ -108,6 +115,10 @@ private:
     void didChangeCouponCode(String&& couponCode);
 #endif
     void didCancelPaymentSession(WebCore::PaymentSessionError&&);
+#if ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+    void validateDelegate();
+    void didCompleteDelegatedWebCheckoutPayment();
+#endif
 
     using AvailablePaymentNetworksSet = HashSet<String, ASCIICaseInsensitiveHash>;
     static AvailablePaymentNetworksSet platformAvailablePaymentNetworks();
@@ -115,9 +126,6 @@ private:
     WeakPtr<WebPage> m_webPage;
 
     mutable std::optional<AvailablePaymentNetworksSet> m_availablePaymentNetworks;
-
-    MonotonicTime m_timestampOfLastCanMakePaymentsRequest;
-    std::optional<bool> m_lastCanMakePaymentsResult;
 };
 
 } // namespace WebKit

@@ -25,14 +25,13 @@
 
 #pragma once
 
+#include <WebCore/ColorSpace.h>
 #include <WebCore/CopyImageOptions.h>
-#include <WebCore/DestinationColorSpace.h>
 #include <WebCore/FloatRect.h>
 #include <WebCore/GraphicsLayerContentsDisplayDelegate.h>
 #include <WebCore/GraphicsTypesGL.h>
 #include <WebCore/ImageBufferAllocator.h>
-#include <WebCore/ImageBufferBackendParameters.h>
-#include <WebCore/ImagePaintingOptions.h>
+#include <WebCore/ImageBufferParameters.h>
 #include <WebCore/IntRect.h>
 #include <WebCore/PixelBufferFormat.h>
 #include <WebCore/PlatformLayer.h>
@@ -66,7 +65,6 @@ class GraphicsContextGL;
 #if HAVE(IOSURFACE)
 class IOSurfacePool;
 #endif
-class Image;
 class NativeImage;
 class PixelBuffer;
 class PixelBufferSourceView;
@@ -105,19 +103,15 @@ public:
 
 class ImageBufferBackend {
 public:
-    using Parameters = ImageBufferBackendParameters;
-
-    struct Info {
-        RenderingMode renderingMode;
-        AffineTransform baseTransform;
-        size_t memoryCost;
-    };
-
     WEBCORE_EXPORT virtual ~ImageBufferBackend();
 
-    WEBCORE_EXPORT static IntSize NODELETE calculateSafeBackendSize(const Parameters&);
-    WEBCORE_EXPORT static size_t NODELETE calculateMemoryCost(const IntSize& backendSize, unsigned bytesPerRow);
-    WEBCORE_EXPORT static AffineTransform calculateBaseTransform(const Parameters&);
+    WEBCORE_EXPORT static IntSize calculateSafeBackendSize(const ImageBufferParameters&);
+    NODELETE WEBCORE_EXPORT static size_t calculateMemoryCost(const IntSize& backendSize, unsigned bytesPerRow);
+    WEBCORE_EXPORT static AffineTransform calculateBaseTransform(const ImageBufferParameters&);
+
+    virtual RenderingMode renderingMode() const { return RenderingMode::Unaccelerated; }
+    virtual size_t memoryCost() const { return calculateMemoryCost(m_backendSize, bytesPerRow()); }
+    NODELETE WEBCORE_EXPORT AffineTransform baseTransform() const;
 
     virtual GraphicsContext& context() = 0;
     virtual void flushContext() { }
@@ -128,12 +122,10 @@ public:
     WEBCORE_EXPORT virtual RefPtr<NativeImage> sinkIntoNativeImage();
 
     WEBCORE_EXPORT void convertToLuminanceMask();
-    virtual void transformToColorSpace(const DestinationColorSpace&) { }
+    virtual void transformToColorSpace(const ColorSpace&) { }
 
     virtual void getPixelBuffer(const IntRect& srcRect, PixelBuffer& destination) = 0;
     virtual void putPixelBuffer(const PixelBufferSourceView&, const IntRect& srcRect, const IntPoint& destPoint, AlphaPremultiplication destFormat) = 0;
-
-    WEBCORE_EXPORT virtual RefPtr<SharedBuffer> sinkIntoPDFDocument();
 
 #if HAVE(IOSURFACE)
     virtual IOSurface* surface() { return nullptr; }
@@ -167,42 +159,51 @@ public:
 
     virtual std::unique_ptr<ThreadSafeImageBufferFlusher> createFlusher() { return nullptr; }
 
-    static constexpr RenderingMode renderingMode = RenderingMode::Unaccelerated;
-
     virtual bool canMapBackingStore() const = 0;
     virtual void ensureNativeImagesHaveCopiedBackingStore() { }
 
     virtual ImageBufferBackendSharing* toBackendSharing() { return nullptr; }
 
-    virtual RefPtr<GraphicsLayerContentsDisplayDelegate> layerContentsDisplayDelegate() const { return nullptr; }
+    virtual bool isNullImageBufferBackend() const { return false; }
+
+    virtual RefPtr<GraphicsLayerContentsDisplayDelegate> layerContentsDisplayDelegate() { return nullptr; }
+    virtual void releaseLayerContentsDisplayDelegate() { }
 
     virtual void prepareForDisplay() { }
-
-    const Parameters& parameters() const LIFETIME_BOUND { return m_parameters; }
+#if USE(SKIA)
+    virtual void useSpareSurfacesForDisplay() { }
+#endif
 
     WEBCORE_EXPORT virtual String debugDescription() const = 0;
 
 protected:
-    WEBCORE_EXPORT ImageBufferBackend(const Parameters&);
+    WEBCORE_EXPORT ImageBufferBackend(const ImageBufferParameters&);
 
     virtual unsigned bytesPerRow() const = 0;
 
-    IntSize size() const { return m_parameters.backendSize; };
-    float resolutionScale() const { return m_parameters.resolutionScale; }
-    const DestinationColorSpace& colorSpace() const LIFETIME_BOUND { return m_parameters.colorSpace; }
-    PixelFormat pixelFormat() const { return m_parameters.bufferFormat.pixelFormat; }
+    IntSize size() const { return m_backendSize; }
+    float resolutionScale() const { return m_resolutionScale; }
+    const ColorSpace& colorSpace() const LIFETIME_BOUND { return m_colorSpace; }
+    ImageBufferFormat bufferFormat() const { return m_bufferFormat; }
+    PixelFormat pixelFormat() const { return m_bufferFormat.pixelFormat; }
+    RenderingPurpose purpose() const { return m_purpose; }
 
 #if ENABLE(PIXEL_FORMAT_RGBA16F)
-    void NODELETE convertToLuminanceMaskFloat16();
+    NODELETE void convertToLuminanceMaskFloat16();
 #endif
     void convertToLuminanceMaskUint8();
 
     WEBCORE_EXPORT void getPixelBuffer(const IntRect& srcRect, std::span<const uint8_t> data, PixelBuffer& destination);
     WEBCORE_EXPORT void putPixelBuffer(const PixelBufferSourceView&, const IntRect& srcRect, const IntPoint& destPoint, AlphaPremultiplication destFormat, std::span<uint8_t> destination);
 
-    Parameters m_parameters;
+    const IntSize m_backendSize;
+    const float m_resolutionScale;
+    ColorSpace m_colorSpace;
+    const ImageBufferFormat m_bufferFormat;
+    const RenderingPurpose m_purpose;
 };
 
+WEBCORE_EXPORT TextStream& operator<<(TextStream&, SetNonVolatileResult);
 WEBCORE_EXPORT TextStream& operator<<(TextStream&, VolatilityState);
 WEBCORE_EXPORT TextStream& operator<<(TextStream&, const ImageBufferBackend&);
 

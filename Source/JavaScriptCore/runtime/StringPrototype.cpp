@@ -112,21 +112,53 @@ namespace JSC {
 
 const ClassInfo StringPrototype::s_info = { "String"_s, &StringObject::s_info, &stringPrototypeTable, nullptr, CREATE_METHOD_TABLE(StringPrototype) };
 
-/* Source for StringConstructor.lut.h
+/* Source for StringPrototype.lut.h
 @begin stringPrototypeTable
-    anchor        stringProtoFuncAnchor          DontEnum|Function 1
-    big           stringProtoFuncBig             DontEnum|Function 0
-    bold          stringProtoFuncBold            DontEnum|Function 0
-    blink         stringProtoFuncBlink           DontEnum|Function 0
-    fixed         stringProtoFuncFixed           DontEnum|Function 0
-    fontcolor     stringProtoFuncFontcolor       DontEnum|Function 1
-    fontsize      stringProtoFuncFontsize        DontEnum|Function 1
-    italics       stringProtoFuncItalics         DontEnum|Function 0
-    link          stringProtoFuncLink            DontEnum|Function 1
-    small         stringProtoFuncSmall           DontEnum|Function 0
-    strike        stringProtoFuncStrike          DontEnum|Function 0
-    sub           stringProtoFuncSub             DontEnum|Function 0
-    sup           stringProtoFuncSup             DontEnum|Function 0
+    toString          stringProtoFuncToString          DontEnum|Function 0 StringPrototypeValueOfIntrinsic
+    valueOf           stringProtoFuncToString          DontEnum|Function 0 StringPrototypeValueOfIntrinsic
+    charAt            stringProtoFuncCharAt            DontEnum|Function 1 CharAtIntrinsic
+    charCodeAt        stringProtoFuncCharCodeAt        DontEnum|Function 1 CharCodeAtIntrinsic
+    codePointAt       stringProtoFuncCodePointAt       DontEnum|Function 1 StringPrototypeCodePointAtIntrinsic
+    concat            stringProtoFuncConcat            DontEnum|Function 1 StringPrototypeConcatIntrinsic
+    indexOf           stringProtoFuncIndexOf           DontEnum|Function 1 StringPrototypeIndexOfIntrinsic
+    lastIndexOf       stringProtoFuncLastIndexOf       DontEnum|Function 1 StringPrototypeLastIndexOfIntrinsic
+    replace           stringProtoFuncReplace           DontEnum|Function 2 StringPrototypeReplaceIntrinsic
+    replaceAll        stringProtoFuncReplaceAll        DontEnum|Function 2 StringPrototypeReplaceAllIntrinsic
+    repeat            stringProtoFuncRepeat            DontEnum|Function 1
+    padStart          stringProtoFuncPadStart          DontEnum|Function 1
+    padEnd            stringProtoFuncPadEnd            DontEnum|Function 1
+    slice             stringProtoFuncSlice             DontEnum|Function 2 StringPrototypeSliceIntrinsic
+    substr            stringProtoFuncSubstr            DontEnum|Function 2 StringPrototypeSubstrIntrinsic
+    at                stringProtoFuncAt                DontEnum|Function 1 StringPrototypeAtIntrinsic
+    toLowerCase       stringProtoFuncToLowerCase       DontEnum|Function 0 StringPrototypeToLowerCaseIntrinsic
+    toUpperCase       stringProtoFuncToUpperCase       DontEnum|Function 0 StringPrototypeToUpperCaseIntrinsic
+    localeCompare     stringProtoFuncLocaleCompare     DontEnum|Function 1 StringPrototypeLocaleCompareIntrinsic
+    toLocaleLowerCase stringProtoFuncToLocaleLowerCase DontEnum|Function 0
+    toLocaleUpperCase stringProtoFuncToLocaleUpperCase DontEnum|Function 0
+    trim              stringProtoFuncTrim              DontEnum|Function 0 StringPrototypeTrimIntrinsic
+    startsWith        stringProtoFuncStartsWith        DontEnum|Function 1 StringPrototypeStartsWithIntrinsic
+    endsWith          stringProtoFuncEndsWith          DontEnum|Function 1 StringPrototypeEndsWithIntrinsic
+    includes          stringProtoFuncIncludes          DontEnum|Function 1 StringPrototypeIncludesIntrinsic
+    match             stringProtoFuncMatch             DontEnum|Function 1 StringPrototypeMatchIntrinsic
+    search            stringProtoFuncSearch            DontEnum|Function 1 StringPrototypeSearchIntrinsic
+    matchAll          stringProtoFuncMatchAll          DontEnum|Function 1
+    split             stringProtoFuncSplit             DontEnum|Function 2 StringPrototypeSplitIntrinsic
+    normalize         stringProtoFuncNormalize         DontEnum|Function 0
+    isWellFormed      stringProtoFuncIsWellFormed      DontEnum|Function 0
+    toWellFormed      stringProtoFuncToWellFormed      DontEnum|Function 0
+    anchor            stringProtoFuncAnchor            DontEnum|Function 1
+    big               stringProtoFuncBig               DontEnum|Function 0
+    bold              stringProtoFuncBold              DontEnum|Function 0
+    blink             stringProtoFuncBlink             DontEnum|Function 0
+    fixed             stringProtoFuncFixed             DontEnum|Function 0
+    fontcolor         stringProtoFuncFontcolor         DontEnum|Function 1
+    fontsize          stringProtoFuncFontsize          DontEnum|Function 1
+    italics           stringProtoFuncItalics           DontEnum|Function 0
+    link              stringProtoFuncLink              DontEnum|Function 1
+    small             stringProtoFuncSmall             DontEnum|Function 0
+    strike            stringProtoFuncStrike            DontEnum|Function 0
+    sub               stringProtoFuncSub               DontEnum|Function 0
+    sup               stringProtoFuncSup               DontEnum|Function 0
 @end
 */
 
@@ -141,53 +173,21 @@ void StringPrototype::finishCreation(VM& vm, JSGlobalObject* globalObject)
     Base::finishCreation(vm, jsEmptyString(vm));
     ASSERT(inherits(info()));
 
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->toString, stringProtoFuncToString, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, StringPrototypeValueOfIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->valueOf, stringProtoFuncToString, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, StringPrototypeValueOfIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("charAt"_s, stringProtoFuncCharAt, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, CharAtIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("charCodeAt"_s, stringProtoFuncCharCodeAt, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, CharCodeAtIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("codePointAt"_s, stringProtoFuncCodePointAt, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeCodePointAtIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("concat"_s, stringProtoFuncConcat, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeConcatIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().indexOfPublicName(), stringProtoFuncIndexOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeIndexOfIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("lastIndexOf"_s, stringProtoFuncLastIndexOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeLastIndexOfIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("replace"_s, stringProtoFuncReplace, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public, StringPrototypeReplaceIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("replaceAll"_s, stringProtoFuncReplaceAll, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public, StringPrototypeReplaceAllIntrinsic);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("repeat"_s, stringProtoFuncRepeat, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("padStart"_s, stringProtoFuncPadStart, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("padEnd"_s, stringProtoFuncPadEnd, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("slice"_s, stringProtoFuncSlice, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public, StringPrototypeSliceIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("substr"_s, stringProtoFuncSubstr, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public, StringPrototypeSubstrIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("at"_s, stringProtoFuncAt, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeAtIntrinsic);
-    putDirectWithoutTransition(vm, Identifier::fromString(vm, "substring"_s), globalObject->stringProtoSubstringFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("toLowerCase"_s, stringProtoFuncToLowerCase, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, StringPrototypeToLowerCaseIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("toUpperCase"_s, stringProtoFuncToUpperCase, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, StringPrototypeToUpperCaseIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("localeCompare"_s, stringProtoFuncLocaleCompare, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeLocaleCompareIntrinsic);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("toLocaleLowerCase"_s, stringProtoFuncToLocaleLowerCase, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("toLocaleUpperCase"_s, stringProtoFuncToLocaleUpperCase, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("trim"_s, stringProtoFuncTrim, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, StringPrototypeTrimIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("startsWith"_s, stringProtoFuncStartsWith, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeStartsWithIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("endsWith"_s, stringProtoFuncEndsWith, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeEndsWithIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("includes"_s, stringProtoFuncIncludes, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeIncludesIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("match"_s, stringProtoFuncMatch, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeMatchIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("search"_s, stringProtoFuncSearch, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeSearchIntrinsic);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("matchAll"_s, stringProtoFuncMatchAll, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("split"_s, stringProtoFuncSplit, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public, StringPrototypeSplitIntrinsic);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("normalize"_s, stringProtoFuncNormalize, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().charCodeAtPrivateName(), stringProtoFuncCharCodeAt, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, CharCodeAtIntrinsic);
+    putDirectWithoutTransition(vm, Identifiers::substringAtom(), globalObject->stringProtoSubstringFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(Identifiers::charCodeAtPrivateName(), stringProtoFuncCharCodeAt, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, CharCodeAtIntrinsic);
 
     JSFunction* trimStartFunction = JSFunction::create(vm, globalObject, 0, "trimStart"_s, stringProtoFuncTrimStart, ImplementationVisibility::Public, StringPrototypeTrimStartIntrinsic);
     JSFunction* trimEndFunction = JSFunction::create(vm, globalObject, 0, "trimEnd"_s, stringProtoFuncTrimEnd, ImplementationVisibility::Public, StringPrototypeTrimEndIntrinsic);
-    putDirectWithoutTransition(vm, Identifier::fromString(vm, "trimStart"_s), trimStartFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, Identifier::fromString(vm, "trimLeft"_s), trimStartFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, Identifier::fromString(vm, "trimEnd"_s), trimEndFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, Identifier::fromString(vm, "trimRight"_s), trimEndFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::trimStartAtom(), trimStartFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::trimLeftAtom(), trimStartFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::trimEndAtom(), trimEndFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::trimRightAtom(), trimEndFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
     JSFunction* iteratorFunction = globalObject->stringProtoSymbolIteratorFunction();
-    putDirectWithoutTransition(vm, vm.propertyNames->iteratorSymbol, iteratorFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::iteratorSymbol(), iteratorFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().substrPrivateName(), stringProtoFuncSubstr, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public, StringPrototypeSubstrIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().endsWithPrivateName(), stringProtoFuncEndsWith, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public, StringPrototypeEndsWithIntrinsic);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->isWellFormed, stringProtoFuncIsWellFormed, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->toWellFormed, stringProtoFuncToWellFormed, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(Identifiers::substrPrivateName(), stringProtoFuncSubstr, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public, StringPrototypeSubstrIntrinsic);
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(Identifiers::endsWithPrivateName(), stringProtoFuncEndsWith, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public, StringPrototypeEndsWithIntrinsic);
 
     // The constructor will be added later, after StringConstructor has been built
 
@@ -286,16 +286,16 @@ NEVER_INLINE void substituteBackreferencesSlow(StringBuilder& result, StringView
         result.append(replacement.substring(offset));
 }
 
-inline void substituteBackreferencesInline(StringBuilder& result, const String& replacement, StringView source, const int* ovector, RegExp* reg)
+inline void substituteBackreferencesInline(StringBuilder& result, StringImpl* replacement, StringView source, const int* ovector, RegExp* reg)
 {
-    size_t i = replacement.find('$');
+    size_t i = find(replacement, '$');
     if (i != notFound) [[unlikely]]
         return substituteBackreferencesSlow(result, replacement, source, ovector, reg, i);
 
     result.append(replacement);
 }
 
-void substituteBackreferences(StringBuilder& result, const String& replacement, StringView source, const int* ovector, RegExp* reg)
+void substituteBackreferences(StringBuilder& result, StringImpl* replacement, StringView source, const int* ovector, RegExp* reg)
 {
     return substituteBackreferencesInline(result, replacement, source, ovector, reg);
 }
@@ -333,11 +333,11 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncRepeatCharacter, (JSGlobalObject* global
     return JSValue::encode(repeatCharacter(globalObject, character, repeatCount));
 }
 
-JSString* replaceUsingRegExpSearch(VM& vm, JSGlobalObject* globalObject, JSString* string, JSValue searchValue, const CallData& callData, const String& replacementString, JSValue replaceValue)
+JSString* replaceUsingRegExpSearch(VM& vm, JSGlobalObject* globalObject, JSString* string, JSValue searchValue, const CallData& callData, StringImpl* replacementString, JSValue replaceValue)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto source = string->value(globalObject);
+    auto source = string->view(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     unsigned sourceLen = source->length();
@@ -353,33 +353,17 @@ JSString* replaceUsingRegExpSearch(VM& vm, JSGlobalObject* globalObject, JSStrin
         regExpObject->setLastIndex(globalObject, 0);
         RETURN_IF_EXCEPTION(scope, nullptr);
 
-        if (callData.type == CallData::Type::None && !replacementString.length())
+        if (callData.type == CallData::Type::None && !length(replacementString))
             RELEASE_AND_RETURN(scope, removeAllUsingRegExpSearch(vm, globalObject, string, source, regExp));
 
-        if (callData.type == CallData::Type::JS && !hasNamedCaptures && sourceLen >= Options::thresholdForStringReplaceCache())
-            RELEASE_AND_RETURN(scope, replaceAllWithCacheUsingRegExpSearch(vm, globalObject, string, source, regExp, uncheckedDowncast<JSFunction>(replaceValue)));
+        if (callData.type == CallData::Type::JS && !hasNamedCaptures && sourceLen >= Options::thresholdForStringReplaceCache()) {
+            auto resolved = string->value(globalObject);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            RELEASE_AND_RETURN(scope, replaceAllWithCacheUsingRegExpSearch(vm, globalObject, string, resolved->get(), regExp, uncheckedDowncast<JSFunction>(replaceValue)));
+        }
     }
 
     if (callData.type == CallData::Type::None) {
-        switch (regExp->specificPattern()) {
-        case Yarr::SpecificPattern::TrailingSpacesPlus:
-        case Yarr::SpecificPattern::LeadingSpacesPlus:
-        case Yarr::SpecificPattern::TrailingSpacesStar:
-        case Yarr::SpecificPattern::LeadingSpacesStar: {
-            if (!replacementString.isEmpty())
-                break;
-
-            if (auto* result = tryTrimSpaces(vm, globalObject, source, string, regExp))
-                return result;
-
-            break;
-        }
-        case Yarr::SpecificPattern::Atom:
-        case Yarr::SpecificPattern::Newlines:
-        case Yarr::SpecificPattern::None:
-            break;
-        }
-
         if (global) {
             JSString* replacementVal = replaceValue.isString() ? asString(replaceValue) : nullptr;
             RELEASE_AND_RETURN(scope, replaceAllWithStringUsingRegExpSearch(vm, globalObject, string, source, regExp, replacementVal, replacementString));
@@ -391,7 +375,7 @@ JSString* replaceUsingRegExpSearch(VM& vm, JSGlobalObject* globalObject, JSStrin
     unsigned startPosition = 0;
 
     Vector<Range<int32_t>, 16> sourceRanges;
-    Vector<String, 16> replacements;
+    Vector<RefPtr<StringImpl>, 16> replacements;
 
     // This is either a loop (if global is set) or a one-way (if not).
     if (global && callData.type == CallData::Type::JS) {
@@ -490,7 +474,7 @@ JSString* replaceUsingRegExpSearch(VM& vm, JSGlobalObject* globalObject, JSStrin
                 startPosition++;
                 if (startPosition > sourceLen)
                     break;
-                if (regExp->eitherUnicode() && U16_IS_LEAD(source[startPosition - 1]) && U16_IS_TRAIL(source[startPosition])) {
+                if (regExp->eitherUnicode() && startPosition < sourceLen && U16_IS_LEAD(source[startPosition - 1]) && U16_IS_TRAIL(source[startPosition])) {
                     startPosition++;
                     if (startPosition > sourceLen)
                         break;
@@ -569,7 +553,11 @@ JSString* replaceUsingRegExpSearch(VM& vm, JSGlobalObject* globalObject, JSStrin
 
             JSValue replacement = call(globalObject, replaceValue, callData, jsUndefined(), args);
             RETURN_IF_EXCEPTION(scope, nullptr);
-            String replacementString = replacement.toWTFString(globalObject);
+
+            if (!global && !result.start && result.end == sourceLen && replacement.isString())
+                return asString(replacement);
+
+            RefPtr<StringImpl> replacementString = replacement.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, nullptr);
             replacements.append(replacementString);
             RETURN_IF_EXCEPTION(scope, nullptr);
@@ -582,7 +570,7 @@ JSString* replaceUsingRegExpSearch(VM& vm, JSGlobalObject* globalObject, JSStrin
                 startPosition++;
                 if (startPosition > sourceLen)
                     break;
-                if (regExp->eitherUnicode() && U16_IS_LEAD(source[startPosition - 1]) && U16_IS_TRAIL(source[startPosition])) {
+                if (regExp->eitherUnicode() && startPosition < sourceLen && U16_IS_LEAD(source[startPosition - 1]) && U16_IS_TRAIL(source[startPosition])) {
                     startPosition++;
                     if (startPosition > sourceLen)
                         break;
@@ -605,7 +593,7 @@ JSString* replaceUsingRegExpSearch(VM& vm, JSGlobalObject* globalObject, JSStrin
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    String replacementString;
+    RefPtr<StringImpl> replacementString;
     auto callData = JSC::getCallDataInline(replaceValue);
     if (callData.type == CallData::Type::None) {
         replacementString = replaceValue.toWTFString(globalObject);
@@ -630,26 +618,26 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncReplace, (JSGlobalObject* globalObject, 
     JSValue searchValue = callFrame->argument(0);
     if (searchValue.isObject()) {
         RegExpObject* regExpObject = dynamicDowncast<RegExpObject>(searchValue);
-        if (regExpObject && regExpObject->isSymbolReplaceFastAndNonObservable()) [[likely]] {
+        if (regExpObject && regExpObject->isSymbolReplaceFastAndNonObservable(globalObject)) [[likely]] {
             JSString* string = thisValue.toString(globalObject);
             RETURN_IF_EXCEPTION(scope, { });
-            if (regExpObject->isSymbolReplaceFastAndNonObservable()) [[likely]]
+            if (regExpObject->isSymbolReplaceFastAndNonObservable(globalObject)) [[likely]]
                 RELEASE_AND_RETURN(scope, JSValue::encode(replaceUsingRegExpSearch(vm, globalObject, string, regExpObject, callFrame->argument(1))));
             RELEASE_AND_RETURN(scope, JSValue::encode(regExpReplaceGeneric(globalObject, regExpObject, string, callFrame->argument(1))));
         }
 
         JSObject* searchObject = asObject(searchValue);
-        JSValue replacer = searchObject->get(globalObject, vm.propertyNames->replaceSymbol);
+        JSValue replacer = searchObject->get(globalObject, Identifiers::replaceSymbol());
         RETURN_IF_EXCEPTION(scope, { });
 
         if (!replacer.isUndefinedOrNull()) {
             auto callData = JSC::getCallData(replacer);
             if (callData.type == CallData::Type::None) [[unlikely]]
                 return throwVMTypeError(globalObject, scope, "@@replace method is not callable"_s);
-            std::array<EncodedJSValue, 2> args { {
+            auto args = WTF::toArray<EncodedJSValue>({
                 JSValue::encode(thisValue),
                 JSValue::encode(callFrame->argument(1)),
-            } };
+            });
             RELEASE_AND_RETURN(scope, JSValue::encode(call(globalObject, replacer, callData, searchValue, ArgList { args.data(), args.size() })));
         }
     }
@@ -674,7 +662,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncReplace, (JSGlobalObject* globalObject, 
     auto searchString = searchJSString->value(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(replaceUsingStringSearch<StringReplaceMode::Single>(vm, globalObject, string, thisString, searchString, replaceValue)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(replaceUsingStringSearch<StringReplaceMode::Single>(vm, globalObject, string, thisString->get(), searchString->get(), replaceValue)));
 }
 
 // 22.1.3.20 String.prototype.replaceAll ( searchValue, replaceValue )
@@ -691,12 +679,12 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncReplaceAll, (JSGlobalObject* globalObjec
     JSValue searchValue = callFrame->argument(0);
     if (searchValue.isObject()) {
         RegExpObject* regExpObject = dynamicDowncast<RegExpObject>(searchValue);
-        if (regExpObject && regExpObject->isSymbolReplaceFastAndNonObservable()) [[likely]] {
+        if (regExpObject && regExpObject->isSymbolReplaceFastAndNonObservable(globalObject)) [[likely]] {
             if (!regExpObject->regExp()->global()) [[unlikely]]
                 return throwVMTypeError(globalObject, scope, "String.prototype.replaceAll argument must not be a non-global regular expression"_s);
             JSString* string = thisValue.toString(globalObject);
             RETURN_IF_EXCEPTION(scope, { });
-            if (regExpObject->isSymbolReplaceFastAndNonObservable()) [[likely]]
+            if (regExpObject->isSymbolReplaceFastAndNonObservable(globalObject)) [[likely]]
                 RELEASE_AND_RETURN(scope, JSValue::encode(replaceUsingRegExpSearch(vm, globalObject, string, regExpObject, callFrame->argument(1))));
             RELEASE_AND_RETURN(scope, JSValue::encode(regExpReplaceGeneric(globalObject, regExpObject, string, callFrame->argument(1))));
         }
@@ -705,27 +693,27 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncReplaceAll, (JSGlobalObject* globalObjec
         RETURN_IF_EXCEPTION(scope, { });
 
         if (searchValueIsRegExp) {
-            JSValue flagsValue = asObject(searchValue)->get(globalObject, vm.propertyNames->flags);
+            JSValue flagsValue = asObject(searchValue)->get(globalObject, Identifiers::flagsAtom());
             RETURN_IF_EXCEPTION(scope, { });
 
-            String flags = flagsValue.toWTFString(globalObject);
+            RefPtr<StringImpl> flags = flagsValue.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, { });
-            if (!flags.contains('g')) [[unlikely]]
+            if (!contains(flags, 'g')) [[unlikely]]
                 return throwVMTypeError(globalObject, scope, "String.prototype.replaceAll argument must not be a non-global regular expression"_s);
         }
 
         JSObject* searchObject = asObject(searchValue);
-        JSValue replacer = searchObject->get(globalObject, vm.propertyNames->replaceSymbol);
+        JSValue replacer = searchObject->get(globalObject, Identifiers::replaceSymbol());
         RETURN_IF_EXCEPTION(scope, { });
 
         if (!replacer.isUndefinedOrNull()) {
             auto callData = JSC::getCallData(replacer);
             if (callData.type == CallData::Type::None) [[unlikely]]
                 return throwVMTypeError(globalObject, scope, "@@replace method is not callable"_s);
-            std::array<EncodedJSValue, 2> args { {
+            auto args = WTF::toArray<EncodedJSValue>({
                 JSValue::encode(thisValue),
                 JSValue::encode(callFrame->argument(1)),
-            } };
+            });
             RELEASE_AND_RETURN(scope, JSValue::encode(call(globalObject, replacer, callData, searchValue, ArgList { args.data(), args.size() })));
         }
     }
@@ -736,10 +724,13 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncReplaceAll, (JSGlobalObject* globalObjec
     auto thisString = string->value(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    auto searchString = searchValue.toWTFString(globalObject);
+    JSString* searchJSString = searchValue.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(replaceUsingStringSearch<StringReplaceMode::Global>(vm, globalObject, string, thisString, searchString, callFrame->argument(1))));
+    auto searchString = searchJSString->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+
+    RELEASE_AND_RETURN(scope, JSValue::encode(replaceUsingStringSearch<StringReplaceMode::Global>(vm, globalObject, string, thisString->get(), searchString->get(), callFrame->argument(1))));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncToString, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -824,9 +815,9 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncCodePointAt, (JSGlobalObject* globalObje
     if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
 
-    String string = thisValue.toWTFString(globalObject); // Intentionally resolving as codePointAt requires resolved strings in the higher tiers.
+    RefPtr<StringImpl> string = thisValue.toWTFString(globalObject); // Intentionally resolving as codePointAt requires resolved strings in the higher tiers.
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    unsigned length = string.length();
+    unsigned length = WTF::length(string);
 
     JSValue argument0 = callFrame->argument(0);
     if (argument0.isUInt32()) {
@@ -940,9 +931,6 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncLastIndexOf, (JSGlobalObject* globalObje
     JSString* otherJSString = a0.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    auto otherView = otherJSString->view(globalObject);
-    RETURN_IF_EXCEPTION(scope, { });
-
     // 5. Let numPos be ? ToNumber(position).
     // 6. Assert: If position is undefined, then numPos is NaN.
     // 7. If numPos is NaN, let pos be +∞; else let pos be ! ToIntegerOrInfinity(numPos).
@@ -954,7 +942,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncLastIndexOf, (JSGlobalObject* globalObje
     RETURN_IF_EXCEPTION(scope, { });
 
     unsigned len = thisJSString->length();
-    unsigned otherLen = otherView->length();
+    unsigned otherLen = otherJSString->length();
     if (len < otherLen)
         return JSValue::encode(jsNumber(-1));
 
@@ -966,6 +954,9 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncLastIndexOf, (JSGlobalObject* globalObje
         startPosition = maxStart;
     else
         startPosition = static_cast<unsigned>(numPos);
+
+    auto otherView = otherJSString->view(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
 
     // Now, startPosition is in [0, maxStart(len - otherLen)].
     if (otherLen == 1) {
@@ -1055,11 +1046,6 @@ static ALWAYS_INLINE bool splitStringByOneCharacterImpl(Indice& result, StringIm
     return false;
 }
 
-static bool NODELETE isASCIIIdentifierStart(char16_t ch)
-{
-    return isASCIIAlpha(ch) || ch == '_' || ch == '$';
-}
-
 JSCell* stringSplitFast(JSGlobalObject* globalObject, JSString* thisString, JSString* separatorString, unsigned limit)
 {
     VM& vm = globalObject->vm();
@@ -1067,18 +1053,19 @@ JSCell* stringSplitFast(JSGlobalObject* globalObject, JSString* thisString, JSSt
 
     auto input = thisString->value(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
-    ASSERT(!input->isNull());
+    ASSERT(*input);
 
     auto separator = separatorString->value(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
-    unsigned separatorLength = separator.data.length();
+    unsigned separatorLength = length(separator->get());
 
     // 10. If lim == 0, return A.
     if (!limit)
         RELEASE_AND_RETURN(scope, constructEmptyArray(globalObject, nullptr));
 
     if (limit == 0xFFFFFFFFu && !globalObject->isHavingABadTime()) [[likely]] {
-        if (auto* immutableButterfly = vm.stringSplitCache.get(input, separator)) {
+        auto* cache = vm.stringSplitCache();
+        if (auto* immutableButterfly = cache ? cache->getForString(input->get(), separator->get()) : nullptr) {
             Structure* arrayStructure = globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous);
             return JSArray::createWithButterfly(vm, nullptr, arrayStructure, immutableButterfly->toButterfly());
         }
@@ -1087,6 +1074,7 @@ JSCell* stringSplitFast(JSGlobalObject* globalObject, JSString* thisString, JSSt
     auto& result = vm.stringSplitIndice;
     result.shrink(0);
     constexpr unsigned atomStringsArrayLimit = 100;
+    const bool subjectIsAtom = input.data->isAtom();
 
     auto cacheAndCreateArray = [&]() -> JSArray* {
         if (result.isEmpty())
@@ -1094,7 +1082,7 @@ JSCell* stringSplitFast(JSGlobalObject* globalObject, JSString* thisString, JSSt
 
         unsigned resultSize = result.size();
         if (limit == 0xFFFFFFFFu && !globalObject->isHavingABadTime() && resultSize < MIN_SPARSE_ARRAY_INDEX) [[likely]] {
-            bool makeAtomStringsArray = resultSize < atomStringsArrayLimit;
+            bool makeAtomStringsArray = subjectIsAtom && resultSize < atomStringsArrayLimit;
             Structure* cellButterflyStructure = makeAtomStringsArray ? vm.cellButterflyOnlyAtomStringsStructure.get() : vm.cellButterflyStructure(CopyOnWriteArrayWithContiguous);
 
             auto* newButterfly = JSCellButterfly::tryCreate(vm, cellButterflyStructure, resultSize);
@@ -1113,16 +1101,25 @@ JSCell* stringSplitFast(JSGlobalObject* globalObject, JSString* thisString, JSSt
                 JSString* string = nullptr;
                 const bool isPotentiallyIdentifier = start < end && isASCIIIdentifierStart(view->codeUnitAt(start));
                 if (makeAtomStringsArray && isPotentiallyIdentifier) {
-                    auto subView = view->substring(start, end - start);
-                    auto identifier = subView.is8Bit() ? Identifier::fromString(vm, subView.span8()) : Identifier::fromString(vm, subView.span16());
+                    if (!start && end == view->length()) {
+                        // The whole subject, which already holds an atom.
+                        ASSERT(subjectIsAtom);
+                        if (!thisString->isDefinitelyAtom()) [[unlikely]]
+                            thisString->markAsAtom();
+                        string = vm.atomStringToJSStringMap.ensureValue(input->get(), [&] {
+                            return thisString;
+                        });
+                    } else {
+                        auto subView = view->substring(start, end - start);
+                        auto identifier = subView.is8Bit() ? Identifier::fromString(vm, subView.span8()) : Identifier::fromString(vm, subView.span16());
 
-                    DeferGC defer(vm);
-                    string = vm.atomStringToJSStringMap.ensureValue(identifier.impl(), [&] {
-                        return jsString(vm, identifier.string());
-                    });
+                        DeferGC defer(vm);
+                        string = vm.atomStringToJSStringMap.ensureValue(identifier.impl(), [&] {
+                            return jsString(vm, identifier.string().impl());
+                        });
+                    }
                 } else {
-                    string = jsSubstring(globalObject, thisString, start, end - start);
-                    RETURN_IF_EXCEPTION(scope, { });
+                    string = jsSubstringOfResolved(vm, thisString, start, end - start);
                     encounteredNonAtoms = true;
                 }
                 newButterfly->setIndex(vm, i, string);
@@ -1132,7 +1129,8 @@ JSCell* stringSplitFast(JSGlobalObject* globalObject, JSString* thisString, JSSt
                 Structure* replacementStructure = vm.cellButterflyStructure(CopyOnWriteArrayWithContiguous);
                 newButterfly->setStructure(vm, replacementStructure);
             }
-            vm.stringSplitCache.set(input, separator, newButterfly);
+            if (subjectIsAtom)
+                vm.ensureStringSplitCache().setForString(input->get(), separator->get(), newButterfly);
             Structure* arrayStructure = globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous);
             return JSArray::createWithButterfly(vm, nullptr, arrayStructure, newButterfly->toButterfly());
         }
@@ -1142,8 +1140,7 @@ JSCell* stringSplitFast(JSGlobalObject* globalObject, JSString* thisString, JSSt
         unsigned start = 0;
         for (unsigned i = 0; i < resultSize; ++i) {
             unsigned end = result[i];
-            auto* string = jsSubstring(globalObject, thisString, start, end - start);
-            RETURN_IF_EXCEPTION(scope, { });
+            auto* string = jsSubstringOfResolved(vm, thisString, start, end - start);
             array->putDirectIndex(globalObject, i, string);
             RETURN_IF_EXCEPTION(scope, { });
             start = end + separatorLength;
@@ -1152,25 +1149,25 @@ JSCell* stringSplitFast(JSGlobalObject* globalObject, JSString* thisString, JSSt
     };
 
     // 12. If s == 0, then
-    if (input->isEmpty()) {
+    if (isEmpty(input)) {
         // a. Let z be SplitMatch(S, 0, R) where S is input, R is separator.
         // b. If z is not false, return A.
         // c. Call CreateDataProperty(A, "0", S).
         // d. Return A.
         scope.release();
-        if (!separator.data.isEmpty())
-            result.append(input->length());
+        if (!isEmpty(separator->get()))
+            result.append(length(input));
         return cacheAndCreateArray();
     }
 
     // Optimized case for splitting on the empty string.
     if (!separatorLength) {
-        unsigned resultSize = std::min(limit, input->length());
+        unsigned resultSize = std::min(limit, length(input));
         // Zero limt/input length handled in steps 9/11 respectively, above.
         ASSERT(resultSize);
 
         if (limit == 0xFFFFFFFFu && !globalObject->isHavingABadTime() && resultSize < MIN_SPARSE_ARRAY_INDEX) [[likely]] {
-            bool makeAtomStringsArray = resultSize < atomStringsArrayLimit;
+            bool makeAtomStringsArray = subjectIsAtom && resultSize < atomStringsArrayLimit;
             Structure* cellButterflyStructure = makeAtomStringsArray ? vm.cellButterflyOnlyAtomStringsStructure.get() : vm.cellButterflyStructure(CopyOnWriteArrayWithContiguous);
 
             auto* newButterfly = JSCellButterfly::tryCreate(vm, cellButterflyStructure, resultSize);
@@ -1183,16 +1180,18 @@ JSCell* stringSplitFast(JSGlobalObject* globalObject, JSString* thisString, JSSt
                 char16_t character = input[i];
                 auto* string = jsSingleCharacterString(vm, character);
                 if (makeAtomStringsArray && character > maxSingleCharacterString) [[unlikely]] {
-                    Identifier identifier = string->toIdentifier(globalObject);
+                    auto atom = string->toAtomString(globalObject);
                     RETURN_IF_EXCEPTION(scope, { });
                     DeferGC defer(vm);
-                    string = vm.atomStringToJSStringMap.ensureValue(identifier.impl(), [&] {
-                        return string; // string was already atomized by toIdentifier()
+                    string = vm.atomStringToJSStringMap.ensureValue(atom.data, [&] {
+                        return string;
                     });
+                    ASSERT(string->tryGetValueImpl() == atom.data);
                 }
                 newButterfly->setIndex(vm, i, string);
             }
-            vm.stringSplitCache.set(input, separator, newButterfly);
+            if (subjectIsAtom)
+                vm.ensureStringSplitCache().setForString(input->get(), separator->get(), newButterfly);
             Structure* arrayStructure = globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous);
             return JSArray::createWithButterfly(vm, nullptr, arrayStructure, newButterfly->toButterfly());
         }
@@ -1210,8 +1209,8 @@ JSCell* stringSplitFast(JSGlobalObject* globalObject, JSString* thisString, JSSt
     // -separator length == 1, 8 bits
     // -separator length == 1, 16 bits
     // -separator length > 1
-    StringImpl* stringImpl = input->impl();
-    StringImpl* separatorImpl = separator.data.impl();
+    StringImpl* stringImpl = input->get();
+    StringImpl* separatorImpl = separator->get();
 
     if (separatorLength == 1) {
         char16_t separatorCharacter = separatorImpl->at(0);
@@ -1249,7 +1248,7 @@ JSCell* stringSplitFast(JSGlobalObject* globalObject, JSString* thisString, JSSt
     // 15. Let T be a String value equal to the substring of S consisting of the characters at positions p (inclusive)
     //     through s (exclusive).
     // 16. Call CreateDataProperty(A, ToString(lengthA), T).
-    result.append(input->length());
+    result.append(length(input));
     RELEASE_AND_RETURN(scope, cacheAndCreateArray());
 }
 
@@ -1273,7 +1272,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSplit, (JSGlobalObject* globalObject, Ca
     //    directly — this beats the JS-builtin path on the steady state.
     if (separatorValue.isObject()) {
         JSObject* separatorObject = asObject(separatorValue);
-        if (auto* regExpObject = dynamicDowncast<RegExpObject>(separatorObject); regExpObject && regExpObject->isSymbolSplitFastAndNonObservable() && thisValue.isString() && (limitValue.isUndefined() || limitValue.isNumber())) {
+        if (auto* regExpObject = dynamicDowncast<RegExpObject>(separatorObject); regExpObject && regExpObject->isSymbolSplitFastAndNonObservable(globalObject) && thisValue.isString() && (limitValue.isUndefined() || limitValue.isNumber())) {
             unsigned limit = 0xFFFFFFFFu;
             if (!limitValue.isUndefined()) {
                 limit = limitValue.toUInt32(globalObject);
@@ -1282,17 +1281,17 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSplit, (JSGlobalObject* globalObject, Ca
             RELEASE_AND_RETURN(scope, JSValue::encode(regExpSplitFast(globalObject, regExpObject, asString(thisValue), limit)));
         }
 
-        JSValue splitter = separatorObject->get(globalObject, vm.propertyNames->splitSymbol);
+        JSValue splitter = separatorObject->get(globalObject, Identifiers::splitSymbol());
         RETURN_IF_EXCEPTION(scope, { });
 
         if (!splitter.isUndefinedOrNull()) {
             auto callData = JSC::getCallData(splitter);
             if (callData.type == CallData::Type::None) [[unlikely]]
                 return throwVMTypeError(globalObject, scope, "@@split method is not callable"_s);
-            std::array<EncodedJSValue, 2> args { {
+            auto args = WTF::toArray<EncodedJSValue>({
                 JSValue::encode(thisValue),
                 JSValue::encode(limitValue),
-            } };
+            });
             JSValue result = call(globalObject, splitter, callData, separatorValue, ArgList { args.data(), args.size() });
             RETURN_IF_EXCEPTION(scope, { });
             return JSValue::encode(result);
@@ -1315,9 +1314,9 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSplit, (JSGlobalObject* globalObject, Ca
             RELEASE_AND_RETURN(scope, JSValue::encode(constructEmptyArray(globalObject, nullptr)));
         auto input = thisString->value(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
-        std::array<EncodedJSValue, 1> args { {
-            JSValue::encode(jsStringWithReuse(globalObject, thisString, input))
-        } };
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(jsStringWithReuse(globalObject, thisString, input->get()))
+        });
         RETURN_IF_EXCEPTION(scope, { });
         RELEASE_AND_RETURN(scope, JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), ArgList { args.data(), args.size() })));
     }
@@ -1337,21 +1336,21 @@ JSValue stringMatchSlow(JSGlobalObject* globalObject, JSString* thisString, JSVa
     auto* regExpObject = regExpCreate(globalObject, JSValue(), regexpValue, jsUndefined());
     RETURN_IF_EXCEPTION(scope, { });
 
-    if (regExpObject->isSymbolMatchFastAndNonObservable()) [[likely]]
+    if (regExpObject->isSymbolMatchFastAndNonObservable(globalObject)) [[likely]]
         RELEASE_AND_RETURN(scope, regExpMatchFast(globalObject, regExpObject, thisString));
 
-    JSValue matcher = regExpObject->get(globalObject, vm.propertyNames->matchSymbol);
+    JSValue matcher = regExpObject->get(globalObject, Identifiers::matchSymbol());
     RETURN_IF_EXCEPTION(scope, { });
     auto callData = JSC::getCallData(matcher);
     if (callData.type == CallData::Type::None) [[unlikely]] {
         auto description = errorDescriptionForValue(globalObject, matcher);
         RETURN_IF_EXCEPTION(scope, { });
-        throwTypeError(globalObject, scope, makeString(description, " is not a function"_s));
+        throwTypeError(globalObject, scope, makeString(description, " is not a function"_s).impl());
         return { };
     }
-    std::array<EncodedJSValue, 1> args { {
+    auto args = WTF::toArray<EncodedJSValue>({
         JSValue::encode(thisString),
-    } };
+    });
     RELEASE_AND_RETURN(scope, call(globalObject, matcher, callData, regExpObject, ArgList { args.data(), args.size() }));
 }
 
@@ -1367,21 +1366,21 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncMatch, (JSGlobalObject* globalObject, Ca
     JSValue regexpValue = callFrame->argument(0);
 
     if (regexpValue.isObject()) {
-        if (auto* regExpObject = dynamicDowncast<RegExpObject>(regexpValue); regExpObject && regExpObject->isSymbolMatchFastAndNonObservable()) [[likely]] {
+        if (auto* regExpObject = dynamicDowncast<RegExpObject>(regexpValue); regExpObject && regExpObject->isSymbolMatchFastAndNonObservable(globalObject)) [[likely]] {
             JSString* thisString = thisValue.toString(globalObject);
             RETURN_IF_EXCEPTION(scope, { });
-            if (regExpObject->isSymbolMatchFastAndNonObservable()) [[likely]]
+            if (regExpObject->isSymbolMatchFastAndNonObservable(globalObject)) [[likely]]
                 RELEASE_AND_RETURN(scope, JSValue::encode(regExpMatchFast(globalObject, regExpObject, thisString)));
             JSValue matcher = globalObject->linkTimeConstant(LinkTimeConstant::regExpPrototypeSymbolMatch);
             auto callData = JSC::getCallData(matcher);
             ASSERT(callData.type != CallData::Type::None);
-            std::array<EncodedJSValue, 1> args { {
+            auto args = WTF::toArray<EncodedJSValue>({
                 JSValue::encode(thisString),
-            } };
+            });
             RELEASE_AND_RETURN(scope, JSValue::encode(call(globalObject, matcher, callData, regExpObject, ArgList { args.data(), args.size() })));
         }
 
-        JSValue matcher = asObject(regexpValue)->get(globalObject, vm.propertyNames->matchSymbol);
+        JSValue matcher = asObject(regexpValue)->get(globalObject, Identifiers::matchSymbol());
         RETURN_IF_EXCEPTION(scope, { });
 
         if (!matcher.isUndefinedOrNull()) {
@@ -1389,11 +1388,11 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncMatch, (JSGlobalObject* globalObject, Ca
             if (callData.type == CallData::Type::None) [[unlikely]] {
                 auto description = errorDescriptionForValue(globalObject, matcher);
                 RETURN_IF_EXCEPTION(scope, { });
-                return throwVMTypeError(globalObject, scope, makeString(description, " is not a function"_s));
+                return throwVMTypeError(globalObject, scope, makeString(description, " is not a function"_s).impl());
             }
-            std::array<EncodedJSValue, 1> args { {
+            auto args = WTF::toArray<EncodedJSValue>({
                 JSValue::encode(thisValue),
-            } };
+            });
             RELEASE_AND_RETURN(scope, JSValue::encode(call(globalObject, matcher, callData, regexpValue, ArgList { args.data(), args.size() })));
         }
     }
@@ -1412,21 +1411,21 @@ JSValue stringSearchSlow(JSGlobalObject* globalObject, JSString* thisString, JSV
     JSObject* createdRegExp = regExpCreate(globalObject, JSValue(), regexpValue, jsUndefined());
     RETURN_IF_EXCEPTION(scope, { });
 
-    if (auto* regExpObject = dynamicDowncast<RegExpObject>(createdRegExp); regExpObject && regExpObject->isSymbolSearchFastAndNonObservable()) [[likely]]
+    if (auto* regExpObject = dynamicDowncast<RegExpObject>(createdRegExp); regExpObject && regExpObject->isSymbolSearchFastAndNonObservable(globalObject)) [[likely]]
         RELEASE_AND_RETURN(scope, regExpSearchFast(globalObject, regExpObject, thisString));
 
-    JSValue searcher = createdRegExp->get(globalObject, vm.propertyNames->searchSymbol);
+    JSValue searcher = createdRegExp->get(globalObject, Identifiers::searchSymbol());
     RETURN_IF_EXCEPTION(scope, { });
     auto callData = JSC::getCallData(searcher);
     if (callData.type == CallData::Type::None) [[unlikely]] {
         auto description = errorDescriptionForValue(globalObject, searcher);
         RETURN_IF_EXCEPTION(scope, { });
-        throwTypeError(globalObject, scope, makeString(description, " is not a function"_s));
+        throwTypeError(globalObject, scope, makeString(description, " is not a function"_s).impl());
         return { };
     }
-    std::array<EncodedJSValue, 1> args { {
+    auto args = WTF::toArray<EncodedJSValue>({
         JSValue::encode(thisString),
-    } };
+    });
     RELEASE_AND_RETURN(scope, call(globalObject, searcher, callData, createdRegExp, ArgList { args.data(), args.size() }));
 }
 
@@ -1445,10 +1444,10 @@ JSValue stringMatchAllSlow(JSGlobalObject* globalObject, JSString* thisString, J
     } else
         pattern = emptyString();
 
-    auto* regExpObject = regExpCreate(globalObject, JSValue(), pattern, OptionSet<Yarr::Flags> { Yarr::Flags::Global });
+    auto* regExpObject = regExpCreate(globalObject, JSValue(), pattern.impl(), OptionSet<Yarr::Flags> { Yarr::Flags::Global });
     RETURN_IF_EXCEPTION(scope, { });
 
-    if (regExpObject->isSymbolMatchAllFastAndNonObservable()) [[likely]] {
+    if (regExpObject->isSymbolMatchAllFastAndNonObservable(globalObject)) [[likely]] {
         RegExp* regExp = regExpObject->regExp();
         ASSERT(regExp->global());
         bool fullUnicode = regExp->eitherUnicode();
@@ -1465,18 +1464,18 @@ JSValue stringMatchAllSlow(JSGlobalObject* globalObject, JSString* thisString, J
         return iterator;
     }
 
-    JSValue matchAllMethod = regExpObject->get(globalObject, vm.propertyNames->matchAllSymbol);
+    JSValue matchAllMethod = regExpObject->get(globalObject, Identifiers::matchAllSymbol());
     RETURN_IF_EXCEPTION(scope, { });
     auto callData = JSC::getCallData(matchAllMethod);
     if (callData.type == CallData::Type::None) [[unlikely]] {
         auto description = errorDescriptionForValue(globalObject, matchAllMethod);
         RETURN_IF_EXCEPTION(scope, { });
-        throwTypeError(globalObject, scope, makeString(description, " is not a function"_s));
+        throwTypeError(globalObject, scope, makeString(description, " is not a function"_s).impl());
         return { };
     }
-    std::array<EncodedJSValue, 1> args { {
+    auto args = WTF::toArray<EncodedJSValue>({
         JSValue::encode(thisString),
-    } };
+    });
     RELEASE_AND_RETURN(scope, call(globalObject, matchAllMethod, callData, regExpObject, ArgList { args.data(), args.size() }));
 }
 
@@ -1492,10 +1491,10 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSearch, (JSGlobalObject* globalObject, C
     JSValue regexpValue = callFrame->argument(0);
 
     if (regexpValue.isObject()) {
-        if (auto* regExpObject = dynamicDowncast<RegExpObject>(regexpValue); regExpObject && regExpObject->isSymbolSearchFastAndNonObservable()) [[likely]] {
+        if (auto* regExpObject = dynamicDowncast<RegExpObject>(regexpValue); regExpObject && regExpObject->isSymbolSearchFastAndNonObservable(globalObject)) [[likely]] {
             JSString* thisString = thisValue.toString(globalObject);
             RETURN_IF_EXCEPTION(scope, { });
-            if (regExpObject->isSymbolSearchFastAndNonObservable()) [[likely]]
+            if (regExpObject->isSymbolSearchFastAndNonObservable(globalObject)) [[likely]]
                 RELEASE_AND_RETURN(scope, JSValue::encode(regExpSearchFast(globalObject, regExpObject, thisString)));
             // ToString(this) may have run user code that invalidated the fast path. The searcher
             // observed by GetMethod was still the primordial RegExp.prototype[@@search], so
@@ -1503,7 +1502,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSearch, (JSGlobalObject* globalObject, C
             RELEASE_AND_RETURN(scope, JSValue::encode(regExpSearchGeneric(globalObject, regExpObject, thisString)));
         }
 
-        JSValue searcher = asObject(regexpValue)->get(globalObject, vm.propertyNames->searchSymbol);
+        JSValue searcher = asObject(regexpValue)->get(globalObject, Identifiers::searchSymbol());
         RETURN_IF_EXCEPTION(scope, { });
 
         if (!searcher.isUndefinedOrNull()) {
@@ -1511,11 +1510,11 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSearch, (JSGlobalObject* globalObject, C
             if (callData.type == CallData::Type::None) [[unlikely]] {
                 auto description = errorDescriptionForValue(globalObject, searcher);
                 RETURN_IF_EXCEPTION(scope, { });
-                return throwVMTypeError(globalObject, scope, makeString(description, " is not a function"_s));
+                return throwVMTypeError(globalObject, scope, makeString(description, " is not a function"_s).impl());
             }
-            std::array<EncodedJSValue, 1> args { {
+            auto args = WTF::toArray<EncodedJSValue>({
                 JSValue::encode(thisValue),
-            } };
+            });
             RELEASE_AND_RETURN(scope, JSValue::encode(call(globalObject, searcher, callData, regexpValue, ArgList { args.data(), args.size() })));
         }
     }
@@ -1538,19 +1537,19 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncMatchAll, (JSGlobalObject* globalObject,
     JSValue regexpValue = callFrame->argument(0);
 
     if (regexpValue.isObject()) {
-        if (auto* regExpObject = dynamicDowncast<RegExpObject>(regexpValue); regExpObject && regExpObject->isSymbolMatchAllFastAndNonObservable()) [[likely]] {
+        if (auto* regExpObject = dynamicDowncast<RegExpObject>(regexpValue); regExpObject && regExpObject->isSymbolMatchAllFastAndNonObservable(globalObject)) [[likely]] {
             if (!regExpObject->regExp()->global()) [[unlikely]]
                 return throwVMTypeError(globalObject, scope, "String.prototype.matchAll argument must not be a non-global regular expression"_s);
 
             JSString* thisString = thisValue.toString(globalObject);
             RETURN_IF_EXCEPTION(scope, { });
-            if (regExpObject->isSymbolMatchAllFastAndNonObservable()) [[likely]] {
+            if (regExpObject->isSymbolMatchAllFastAndNonObservable(globalObject)) [[likely]] {
                 RegExp* regExp = regExpObject->regExp();
                 bool global = regExp->global(); // This means that we may end up having a case that global = false if toString user function recompiles RegExp without "g" flag.
                 bool fullUnicode = regExp->eitherUnicode();
 
-                double lastIndexDouble = regExpObject->getLastIndex().asNumber();
-                size_t lastIndex = lastIndexDouble > 0 ? static_cast<size_t>(std::min(lastIndexDouble, maxSafeInteger())) : 0;
+                uint64_t lastIndex = regExpObject->getLastIndex().toLength(globalObject);
+                RETURN_IF_EXCEPTION(scope, { });
 
                 Structure* structure = globalObject->regExpStructure();
                 RegExpObject* matcher = RegExpObject::create(vm, structure, regExp);
@@ -1567,24 +1566,24 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncMatchAll, (JSGlobalObject* globalObject,
             JSValue matcher = globalObject->linkTimeConstant(LinkTimeConstant::regExpPrototypeSymbolMatchAll);
             auto callData = JSC::getCallData(matcher);
             ASSERT(callData.type != CallData::Type::None);
-            std::array<EncodedJSValue, 1> args { {
+            auto args = WTF::toArray<EncodedJSValue>({
                 JSValue::encode(thisString),
-            } };
+            });
             RELEASE_AND_RETURN(scope, JSValue::encode(call(globalObject, matcher, callData, regExpObject, ArgList { args.data(), args.size() })));
         }
 
         bool isArgRegExp = isRegExp(vm, globalObject, regexpValue);
         RETURN_IF_EXCEPTION(scope, { });
         if (isArgRegExp) {
-            JSValue flagsValue = asObject(regexpValue)->get(globalObject, vm.propertyNames->flags);
+            JSValue flagsValue = asObject(regexpValue)->get(globalObject, Identifiers::flagsAtom());
             RETURN_IF_EXCEPTION(scope, { });
-            String flags = flagsValue.toWTFString(globalObject);
+            RefPtr<StringImpl> flags = flagsValue.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, { });
-            if (!flags.contains('g')) [[unlikely]]
+            if (!contains(flags, 'g')) [[unlikely]]
                 return throwVMTypeError(globalObject, scope, "String.prototype.matchAll argument must not be a non-global regular expression"_s);
         }
 
-        JSValue matcher = asObject(regexpValue)->get(globalObject, vm.propertyNames->matchAllSymbol);
+        JSValue matcher = asObject(regexpValue)->get(globalObject, Identifiers::matchAllSymbol());
         RETURN_IF_EXCEPTION(scope, { });
 
         if (!matcher.isUndefinedOrNull()) {
@@ -1592,11 +1591,11 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncMatchAll, (JSGlobalObject* globalObject,
             if (callData.type == CallData::Type::None) [[unlikely]] {
                 auto description = errorDescriptionForValue(globalObject, matcher);
                 RETURN_IF_EXCEPTION(scope, { });
-                return throwVMTypeError(globalObject, scope, makeString(description, " is not a function"_s));
+                return throwVMTypeError(globalObject, scope, makeString(description, " is not a function"_s).impl());
             }
-            std::array<EncodedJSValue, 1> args { {
+            auto args = WTF::toArray<EncodedJSValue>({
                 JSValue::encode(thisValue),
-            } };
+            });
             RELEASE_AND_RETURN(scope, JSValue::encode(call(globalObject, matcher, callData, regexpValue, ArgList { args.data(), args.size() })));
         }
     }
@@ -1617,14 +1616,14 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSubstr, (JSGlobalObject* globalObject, C
         return throwVMTypeError(globalObject, scope);
     unsigned len;
     JSString* jsString = nullptr;
-    String uString;
+    RefPtr<StringImpl> uString;
     if (thisValue.isString()) {
         jsString = asString(thisValue);
         len = jsString->length();
     } else {
         uString = thisValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, encodedJSValue());
-        len = uString.length();
+        len = WTF::length(uString);
     }
 
     JSValue a0 = callFrame->argument(0);
@@ -1700,28 +1699,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncToLowerCase, (JSGlobalObject* globalObje
     JSString* sVal = thisValue.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    if (sVal->isSubstring()) {
-        auto view = sVal->view(globalObject);
-        auto scanQuickly = [&](auto span) ALWAYS_INLINE_LAMBDA {
-            for (auto character : span) {
-                if (!isASCII(character) || isASCIIUpper(character)) [[unlikely]]
-                    return false;
-            }
-            return true;
-        };
-
-        if (view->is8Bit() ? scanQuickly(view->span8()) : scanQuickly(view->span16()))
-            return JSValue::encode(sVal);
-    }
-
-    auto s = sVal->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, { });
-
-    String lowercasedString = s->convertToLowercaseWithoutLocale();
-    if (lowercasedString.impl() == s->impl())
-        return JSValue::encode(sVal);
-
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTF::move(lowercasedString))));
+    RELEASE_AND_RETURN(scope, JSValue::encode(stringConvertCase<CaseConversionMode::Lower>(globalObject, sVal)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncToUpperCase, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -1736,28 +1714,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncToUpperCase, (JSGlobalObject* globalObje
     JSString* sVal = thisValue.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    if (sVal->isSubstring()) {
-        auto view = sVal->view(globalObject);
-        auto scanQuickly = [&](auto span) ALWAYS_INLINE_LAMBDA {
-            for (auto character : span) {
-                if (!isASCII(character) || isASCIILower(character)) [[unlikely]]
-                    return false;
-            }
-            return true;
-        };
-
-        if (view->is8Bit() ? scanQuickly(view->span8()) : scanQuickly(view->span16()))
-            return JSValue::encode(sVal);
-    }
-
-    auto s = sVal->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, { });
-
-    String uppercasedString = s->convertToUppercaseWithoutLocale();
-    if (uppercasedString.impl() == s->impl())
-        return JSValue::encode(sVal);
-
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTF::move(uppercasedString))));
+    RELEASE_AND_RETURN(scope, JSValue::encode(stringConvertCase<CaseConversionMode::Upper>(globalObject, sVal)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncLocaleCompare, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -1795,6 +1752,8 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncLocaleCompare, (JSGlobalObject* globalOb
     IntlCollator* collator = nullptr;
     if (locales.isUndefined() && options.isUndefined())
         collator = globalObject->defaultCollator();
+    else if (locales.isString() && options.isUndefined())
+        collator = globalObject->cachedLocaleCompareCollator(asString(locales));
     else {
         collator = IntlCollator::create(vm, globalObject->collatorStructure());
         collator->initializeCollator(globalObject, locales, options);
@@ -1803,10 +1762,6 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncLocaleCompare, (JSGlobalObject* globalOb
     RELEASE_AND_RETURN(scope, JSValue::encode(jsNumber(collator->compareStrings(globalObject, string, that))));
 }
 
-enum class CaseConversionMode {
-    Upper,
-    Lower,
-};
 template<CaseConversionMode mode>
 static EncodedJSValue toLocaleCase(JSGlobalObject* globalObject, CallFrame* callFrame)
 {
@@ -1819,21 +1774,18 @@ static EncodedJSValue toLocaleCase(JSGlobalObject* globalObject, CallFrame* call
         return throwVMTypeError(globalObject, scope);
 
     // 2. Let S be ToString(O).
-    JSString* sVal = thisValue.toString(globalObject);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    auto s = sVal->value(globalObject);
-
     // 3. ReturnIfAbrupt(S).
+    JSString* sVal = thisValue.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
     JSValue localeValue = callFrame->argument(0);
 
     // Optimization for empty strings.
-    if (s->isEmpty() && localeValue.isUndefined())
+    if (!sVal->length() && localeValue.isUndefined())
         return JSValue::encode(sVal);
 
     // 4. Let requestedLocales be CanonicalizeLocaleList(locales).
-    Vector<String> requestedLocales = canonicalizeLocaleList(globalObject, localeValue);
+    Vector<RefPtr<StringImpl>> requestedLocales = canonicalizeLocaleList(globalObject, localeValue);
 
     // 5. ReturnIfAbrupt(requestedLocales).
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
@@ -1845,16 +1797,16 @@ static EncodedJSValue toLocaleCase(JSGlobalObject* globalObject, CallFrame* call
     // a. Let requestedLocale be the first element of requestedLocales.
     // 8. Else
     // a. Let requestedLocale be DefaultLocale().
-    String requestedLocale = len > 0 ? requestedLocales.first() : defaultLocale(globalObject);
+    RefPtr<StringImpl> requestedLocale = len > 0 ? requestedLocales.first() : defaultLocale(globalObject);
 
     // 9. Let noExtensionsLocale be the String value that is requestedLocale with all Unicode locale extension sequences (6.2.1) removed.
-    String noExtensionsLocale = removeUnicodeLocaleExtension(requestedLocale);
+    RefPtr<StringImpl> noExtensionsLocale = removeUnicodeLocaleExtension(requestedLocale);
 
     // 10. Let availableLocales be a List with the language tags of the languages for which the Unicode character database contains language sensitive case mappings.
     // Note 1: As of Unicode 5.1, the availableLocales list contains the elements "az", "el", "lt", and "tr".
     // 11. Let locale be BestAvailableLocale(availableLocales, noExtensionsLocale).
-    String locale = bestAvailableLocale(noExtensionsLocale, [](const String& candidate) {
-        if (candidate.length() != 2)
+    RefPtr<StringImpl> locale = bestAvailableLocale(noExtensionsLocale.get(), [](StringImpl* candidate) {
+        if (length(candidate) != 2)
             return false;
         switch (computeTwoCharacters16Code(candidate)) {
         case computeTwoCharacters16Code("az"_s):
@@ -1868,13 +1820,14 @@ static EncodedJSValue toLocaleCase(JSGlobalObject* globalObject, CallFrame* call
     });
 
     // 12. If locale is undefined, let locale be "und".
-    if (locale.isNull()) {
-        // Case mapping is locale-independent here, so skip ICU and use the root conversion.
-        String converted = mode == CaseConversionMode::Lower ? s->convertToLowercaseWithoutLocale() : s->convertToUppercaseWithoutLocale();
-        if (converted.impl() == s->impl())
-            return JSValue::encode(sVal);
-        RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTF::move(converted))));
-    }
+    if (!locale)
+        RELEASE_AND_RETURN(scope, JSValue::encode(stringConvertCase<mode>(globalObject, sVal)));
+
+    auto view = sVal->view(globalObject);
+    RETURN_IF_EXCEPTION(scope, encodedJSValue());
+
+    if (!findCaseConversionFailingIndex<mode>(view))
+        return JSValue::encode(sVal);
 
     // Delegate the following steps to icu u_strToLower or u_strToUpper.
     // 13. Let cpList be a List containing in order the code points of S as defined in ES2015, 6.1.4, starting at the first element of S.
@@ -1885,15 +1838,15 @@ static EncodedJSValue toLocaleCase(JSGlobalObject* globalObject, CallFrame* call
 
     // Most strings lower/upper case will be the same size as original, so try that first.
     Vector<char16_t> buffer;
-    if (!StringImpl::isValidLength<char16_t>(s->length()) || !buffer.tryReserveInitialCapacity(s->length())) [[unlikely]]
+    if (!StringImpl::isValidLength<char16_t>(view->length()) || !buffer.tryReserveInitialCapacity(view->length())) [[unlikely]]
         return JSValue::encode(throwOutOfMemoryError(globalObject, scope));
     auto convertCase = mode == CaseConversionMode::Lower ? u_strToLower : u_strToUpper;
-    auto status = callBufferProducingFunction(convertCase, buffer, StringView { s }.upconvertedCharacters().get(), s->length(), locale.utf8().data());
+    auto status = callBufferProducingFunction(convertCase, buffer, view->upconvertedCharacters().get(), view->length(), makeUTF8CString(locale).legacyCStringPointer());
     if (U_FAILURE(status))
-        return throwVMTypeError(globalObject, scope, String::fromLatin1(u_errorName(status)));
+        return throwVMTypeError(globalObject, scope, String::fromLatin1(u_errorName(status)).impl());
 
     // 18. Return L.
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, String { WTF::move(buffer) })));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, String { WTF::move(buffer) }.releaseImpl())));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncToLocaleLowerCase, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -1920,23 +1873,10 @@ static inline JSValue trimString(JSGlobalObject* globalObject, JSValue thisValue
     if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwTypeError(globalObject, scope);
 
-    String str = thisValue.toWTFString(globalObject);
+    JSString* string = thisValue.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    unsigned length = str.length();
-    if (!length) [[unlikely]] {
-        if (thisValue.isString())
-            return thisValue;
-        RELEASE_AND_RETURN(scope, jsEmptyString(vm));
-    }
-
-    auto [left, right] = extractTrimOffsets<trimKind>(StringView { str });
-
-    // Don't gc allocate a new string if we don't have to.
-    if (!left && right == length && thisValue.isString())
-        return thisValue;
-
-    RELEASE_AND_RETURN(scope, jsString(vm, str.substringSharingImpl(left, right - left)));
+    RELEASE_AND_RETURN(scope, stringTrim<trimKind>(globalObject, string));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncTrim, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -1957,7 +1897,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncTrimEnd, (JSGlobalObject* globalObject, 
     return JSValue::encode(trimString<TrimKind::TrimEnd>(globalObject, thisValue));
 }
 
-static inline unsigned NODELETE clampAndTruncateToUnsigned(double value, unsigned min, unsigned max)
+NODELETE static inline unsigned clampAndTruncateToUnsigned(double value, unsigned min, unsigned max)
 {
     if (value < min)
         return min;
@@ -1997,13 +1937,14 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncStartsWith, (JSGlobalObject* globalObjec
         RETURN_IF_EXCEPTION(scope, encodedJSValue());
     }
 
+    auto searchLength = search->length();
+    if (length - start < searchLength)
+        return JSValue::encode(jsBoolean(false));
+
     auto searchString = search->view(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    if (searchString->length() == 1 && string->isRope() && length >= JSString::minLengthForRopeWalk) {
-        if (start >= length)
-            return JSValue::encode(jsBoolean(false));
-
+    if (searchLength == 1 && string->isRope() && length >= JSString::minLengthForRopeWalk) {
         if (auto character = string->tryGetCharAt(globalObject, start))
             return JSValue::encode(jsBoolean(*character == searchString[0]));
     }
@@ -2047,13 +1988,14 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncEndsWith, (JSGlobalObject* globalObject,
         RETURN_IF_EXCEPTION(scope, encodedJSValue());
     }
 
+    auto searchLength = search->length();
+    if (end < searchLength)
+        return JSValue::encode(jsBoolean(false));
+
     auto searchString = search->view(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    if (searchString->length() == 1 && string->isRope() && length >= JSString::minLengthForRopeWalk) {
-        if (!end)
-            return JSValue::encode(jsBoolean(false));
-
+    if (searchLength == 1 && string->isRope() && length >= JSString::minLengthForRopeWalk) {
         if (auto character = string->tryGetCharAt(globalObject, end - 1))
             return JSValue::encode(jsBoolean(*character == searchString[0]));
     }
@@ -2076,7 +2018,11 @@ static EncodedJSValue stringIncludesImpl(JSGlobalObject* globalObject, VM& vm, J
         RETURN_IF_EXCEPTION(scope, encodedJSValue());
     }
 
-    if (search->length() == 1 && string->isRope() && string->length() >= JSString::minLengthForRopeWalk) {
+    auto searchLength = search->length();
+    if (length - start < searchLength)
+        return JSValue::encode(jsBoolean(false));
+
+    if (searchLength == 1 && string->isRope() && string->length() >= JSString::minLengthForRopeWalk) {
         auto searchView = search->view(globalObject);
         RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
@@ -2309,18 +2255,19 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncToWellFormed, (JSGlobalObject* globalObj
     auto string = stringValue->value(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    if (string->is8Bit())
+    if (is8Bit(string))
         return JSValue::encode(stringValue);
 
-    auto characters = string->span16();
+    auto characters = span16(string);
 
     if (WTF::isWellFormedUTF16(characters))
         return JSValue::encode(stringValue);
 
-    Vector<char16_t, 16> buffer(characters.size());
-    WTF::toWellFormedUTF16(characters, buffer.mutableSpan());
+    std::span<char16_t> buffer;
+    RefPtr<StringImpl> result = StringImpl::createUninitialized(characters.size(), buffer);
+    WTF::toWellFormedUTF16(characters, buffer);
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, String::adopt(WTF::move(buffer)))));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTF::move(result))));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncAt, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -2489,13 +2436,13 @@ static JSValue padString(JSGlobalObject* globalObject, CallFrame* callFrame)
         return thisString;
 
     JSValue fillStringValue = callFrame->argument(1);
-    String fillString;
+    JSString* fillJSString;
     if (fillStringValue.isUndefined())
-        fillString = " "_s;
+        fillJSString = vm.smallStrings.singleCharacterString(' ');
     else {
-        fillString = fillStringValue.toWTFString(globalObject);
+        fillJSString = fillStringValue.toString(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
-        if (fillString.isEmpty())
+        if (!fillJSString->length())
             return thisString;
     }
 
@@ -2508,19 +2455,22 @@ static JSValue padString(JSGlobalObject* globalObject, CallFrame* callFrame)
     if (maxLength <= maxResultLengthForFlatRepeat) {
         auto thisView = thisString->view(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
-        StringView fillStringView(fillString);
+        auto fillStringView = fillJSString->view(globalObject);
+        RETURN_IF_EXCEPTION(scope, { });
         scope.release();
-        if (thisView->is8Bit() && fillString.is8Bit())
+        if (thisView->is8Bit() && fillStringView->is8Bit())
             return createPaddedString<Latin1Character, padKind>(globalObject, thisView, fillStringView, maxLength, fillLength);
         return createPaddedString<char16_t, padKind>(globalObject, thisView, fillStringView, maxLength, fillLength);
     }
 
-    unsigned fillStringLength = fillString.length();
+    RefPtr<StringImpl> fillString { fillJSString->value(globalObject)->get() };
+    RETURN_IF_EXCEPTION(scope, { });
+    unsigned fillStringLength = length(fillString);
     JSString* fillerString;
 
     if (fillStringLength == 1) {
         // Single character optimization: use repeatCharacter
-        char16_t character = fillString[0];
+        char16_t character = codeUnitAt(fillString, 0);
         if (isLatin1(character))
             fillerString = repeatCharacter(globalObject, static_cast<Latin1Character>(character), fillLength);
         else
@@ -2538,15 +2488,13 @@ static JSValue padString(JSGlobalObject* globalObject, CallFrame* callFrame)
         if (fillStringLength <= maxPatternLengthForFlatRepeat && fillLength <= maxResultLengthForFlatRepeat) {
             // Short string optimization: build sequential buffer
             StringView fillStringView(fillString);
-            if (fillString.is8Bit())
+            if (is8Bit(fillString))
                 fillerString = createFillerString<Latin1Character>(globalObject, fillStringView, fillLength);
             else
                 fillerString = createFillerString<char16_t>(globalObject, fillStringView, fillLength);
             RETURN_IF_EXCEPTION(scope, { });
         } else {
             // Long string: use rope construction
-            JSString* fillJSString = jsString(vm, fillString);
-
             JSRopeString::RopeBuilder<RecordOverflow> ropeBuilder(vm);
             JSString* operand = fillJSString;
             while (true) {
@@ -2779,7 +2727,7 @@ static JSString* createHTML(JSGlobalObject* globalObject, JSValue thisValue, ASC
         throwOutOfMemoryError(globalObject, scope);
         return nullptr;
     }
-    RELEASE_AND_RETURN(scope, jsString(vm, result.toString()));
+    RELEASE_AND_RETURN(scope, jsString(vm, WTF::move(result).toString().releaseImpl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncAnchor, (JSGlobalObject* globalObject, CallFrame* callFrame))

@@ -30,9 +30,11 @@ typedef [EnforceRange] unsigned long GPUSize32;
 typedef [EnforceRange] unsigned long long GPUSize64;
 
 [
+    Conditional=WEBGPU,
     EnabledBySetting=WebGPUEnabled,
     Exposed=(Window,Worker),
-    SecureContext
+    SecureContext,
+    CallTracer=InspectorCanvasCallTracer,
 ]
 interface GPUComputePassEncoder {
     undefined setPipeline(GPUComputePipeline pipeline);

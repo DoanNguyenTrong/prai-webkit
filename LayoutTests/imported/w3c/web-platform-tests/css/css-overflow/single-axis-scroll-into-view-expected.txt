@@ -1,0 +1,3 @@
+
+PASS scrollIntoView() respects single-axis limits independently on each ancestor
+

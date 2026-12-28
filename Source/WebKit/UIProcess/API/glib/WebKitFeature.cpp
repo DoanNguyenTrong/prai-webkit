@@ -23,7 +23,7 @@
 #include "APIFeature.h"
 #include "WebKitFeaturePrivate.h"
 #include <wtf/RefPtr.h>
-#include <wtf/text/CStringView.h>
+#include <wtf/text/UTF8CStringView.h>
 
 static inline WebKitFeatureStatus toFeatureStatus(API::FeatureStatus status)
 {
@@ -123,16 +123,16 @@ struct _WebKitFeature {
     }
 
     RefPtr<API::Feature> feature;
-    CString identifier { toIdentifier(feature->key()) };
-    CString name { feature->name().utf8() };
-    CString details { feature->details().utf8() };
+    UTF8CString identifier { toIdentifier(feature->key()) };
+    UTF8CString name { makeUTF8CString(feature->name()) };
+    UTF8CString details { makeUTF8CString(feature->details()) };
     int referenceCount { 1 };
 
-    static CString toIdentifier(const String& key)
+    static UTF8CString toIdentifier(const String& key)
     {
         if (key.endsWith("Enabled"_s))
-            return StringView(key).left(key.length() - (sizeof("Enabled") - 1)).utf8();
-        return key.utf8();
+            return makeUTF8CString(StringView(key).left(key.length() - (sizeof("Enabled") - 1)));
+        return makeUTF8CString(key);
     }
 };
 
@@ -204,7 +204,7 @@ void webkit_feature_unref(WebKitFeature* feature)
 const char* webkit_feature_get_identifier(WebKitFeature* feature)
 {
     g_return_val_if_fail(feature, nullptr);
-    return feature->identifier.data();
+    return feature->identifier.legacyCStringPointer();
 }
 
 /**
@@ -226,7 +226,7 @@ const char* webkit_feature_get_identifier(WebKitFeature* feature)
 const char* webkit_feature_get_name(WebKitFeature* feature)
 {
     g_return_val_if_fail(feature, nullptr);
-    return feature->name.length() ? feature->name.data() : nullptr;
+    return feature->name.length() ? feature->name.legacyCStringPointer() : nullptr;
 }
 
 /**
@@ -251,7 +251,7 @@ const char* webkit_feature_get_name(WebKitFeature* feature)
 const char* webkit_feature_get_details(WebKitFeature* feature)
 {
     g_return_val_if_fail(feature, nullptr);
-    return feature->details.length() ? feature->details.data() : nullptr;
+    return feature->details.length() ? feature->details.legacyCStringPointer() : nullptr;
 }
 
 /**
@@ -449,11 +449,10 @@ WebKitFeature* webkit_feature_list_find(WebKitFeatureList* featureList, const ch
     g_return_val_if_fail(featureList, nullptr);
     g_return_val_if_fail(identifier, nullptr);
 
-    const auto identifierView = CStringView::unsafeFromUTF8(identifier);
-    const auto identifierSpan = spanReinterpretCast<const char>(identifierView.span());
+    const auto identifierView = UTF8CStringView::unsafeFromUTF8(identifier);
 
-    auto it = std::ranges::find_if(featureList->items, [&identifierSpan](WebKitFeature* feature) -> bool {
-        return equalSpans(feature->identifier.span(), identifierSpan);
+    auto it = std::ranges::find_if(featureList->items, [&identifierView](WebKitFeature* feature) -> bool {
+        return equalSpans(feature->identifier.span(), identifierView.span());
     });
 
     return (it != featureList->items.end()) ? *it : nullptr;

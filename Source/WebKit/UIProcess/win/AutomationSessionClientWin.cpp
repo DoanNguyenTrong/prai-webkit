@@ -82,10 +82,13 @@ void AutomationSessionClient::requestNewPageWithOptions(WebKit::WebAutomationSes
                 false, /* isInitialFrameSrcLoad */
                 false, /* isContentExtensionRedirect */
                 { }, /* openedMainFrameName */
+                { }, /* openedByScriptDomain */
                 std::nullopt, /* targetBackForwardItemIdentifier */
                 std::nullopt, /* sourceBackForwardItemIdentifier */
                 WebCore::LockHistory::No, /* lockHistory */
                 WebCore::LockBackForwardList::No, /* lockBackForwardList */
+                WebCore::NavigationHistoryBehavior::Auto, /* navigationHistoryBehavior */
+                WebCore::ReplaceIfNotCompletelyLoaded::No, /* replaceIfNotCompletelyLoaded */
                 { }, /* clientRedirectSourceForHistory */
                 { }, /* effectiveSandboxFlags */
                 WebCore::ReferrerPolicy::EmptyString, /* effectiveReferrerPolicy */
@@ -93,14 +96,15 @@ void AutomationSessionClient::requestNewPageWithOptions(WebKit::WebAutomationSes
                 std::nullopt, /* privateClickMeasurement */
                 { }, /* advancedPrivacyProtections */
                 { }, /* originatorAdvancedPrivacyProtections */
-                legacyEmptyFrameInfo(WebCore::ResourceRequest()), /* originatingFrameInfoData */
+                legacyEmptyFrameInfo(), /* originatingFrameInfoData */
                 std::nullopt, /* originatingPageID */
-                legacyEmptyFrameInfo(WebCore::ResourceRequest()), /* frameInfo */
+                legacyEmptyFrameInfo(), /* frameInfo */
                 std::nullopt, /* navigationID */
                 { }, /* originalRequest */
                 { }, /* request */
                 { }, /* invalidURLString */
                 std::nullopt, /* requester */
+                { }, /* pendingNavigateEventID */
             };
 
             auto userInitiatedActivity = API::UserInitiatedAction::create();

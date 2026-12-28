@@ -27,16 +27,21 @@
 #import "WebKit2Initialize.h"
 
 #import <JavaScriptCore/InitializeThreading.h>
-#import <WebCore/CommonAtomStrings.h>
 #import <WebCore/WebCoreJITOperations.h>
 #import <mutex>
 #import <wtf/MainThread.h>
 #import <wtf/RefCounted.h>
+#import <wtf/RuntimeApplicationChecks.h>
 #import <wtf/WorkQueue.h>
 #import <wtf/cocoa/RuntimeApplicationChecksCocoa.h>
 
 #if PLATFORM(IOS_FAMILY)
 #import <WebCore/WebCoreThreadSystemInterface.h>
+#endif
+
+#if PLATFORM(IOS)
+#import <wtf/FastMalloc.h>
+#import <wtf/cocoa/Entitlements.h>
 #endif
 
 #if ENABLE(LLVM_PROFILE_GENERATION)
@@ -58,9 +63,13 @@ static void runInitializationCode(void* = nullptr)
 {
     RELEASE_ASSERT_WITH_MESSAGE([NSThread isMainThread], "InitializeWebKit2 should be called on the main thread");
 
+#if PLATFORM(IOS)
+    if (!isInAuxiliaryProcess() && WTF::processHasEntitlement("com.apple.developer.web-browser"_s))
+        WTF::fastEnableMiniMode(true);
+#endif
+
     WTF::initializeMainThread();
     JSC::initialize();
-    WebCore::initializeCommonAtomStrings();
 #if PLATFORM(IOS_FAMILY)
     InitWebCoreThreadSystemInterface();
 #endif

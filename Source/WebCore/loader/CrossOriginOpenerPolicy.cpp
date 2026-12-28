@@ -88,9 +88,9 @@ static void sendViolationReportWhenNavigatingToCOOPResponse(ReportingClient& rep
     Ref report = Report::createReportFormDataForViolation("coop"_s, coopURL, reportingClient.httpUserAgent(), endpoint, [&](auto& body) {
         body.setString("disposition"_s, disposition == COOPDisposition::Reporting ? "reporting"_s : "enforce"_s);
         body.setString("effectivePolicy"_s, crossOriginOpenerPolicyValueToEffectivePolicyString(disposition == COOPDisposition::Reporting ? coop.reportOnlyValue : coop.value));
-        body.setString("previousResponseURL"_s, coopOrigin.isSameOriginAs(previousResponseOrigin) ? PingLoader::sanitizeURLForReport(previousResponseURL) : String());
+        body.setString("previousResponseURL"_s, (coopOrigin.isSameOriginAs(previousResponseOrigin) ? PingLoader::sanitizeURLForReport(previousResponseURL) : String()).releaseImpl());
         body.setString("type"_s, "navigation-to-response"_s);
-        body.setString("referrer"_s, referrer);
+        body.setString("referrer"_s, referrer.impl());
     });
     reportingClient.sendReportToEndpoints(coopURL, { }, singleElementSpan(endpoint), WTF::move(report), ViolationReportType::CrossOriginOpenerPolicy);
 }
@@ -105,7 +105,7 @@ static void sendViolationReportWhenNavigatingAwayFromCOOPResponse(ReportingClien
     Ref report = Report::createReportFormDataForViolation("coop"_s, coopURL, reportingClient.httpUserAgent(), endpoint, [&](auto& body) {
         body.setString("disposition"_s, disposition == COOPDisposition::Reporting ? "reporting"_s : "enforce"_s);
         body.setString("effectivePolicy"_s, crossOriginOpenerPolicyValueToEffectivePolicyString(disposition == COOPDisposition::Reporting ? coop.reportOnlyValue : coop.value));
-        body.setString("nextResponseURL"_s, coopOrigin.isSameOriginAs(nextResponseOrigin) || isCOOPResponseNavigationSource ? PingLoader::sanitizeURLForReport(nextResponseURL) : String());
+        body.setString("nextResponseURL"_s, (coopOrigin.isSameOriginAs(nextResponseOrigin) || isCOOPResponseNavigationSource ? PingLoader::sanitizeURLForReport(nextResponseURL) : String()).releaseImpl());
         body.setString("type"_s, "navigation-from-response"_s);
     });
 
@@ -168,17 +168,28 @@ static bool checkIfEnforcingReportOnlyCOOPWouldRequireBrowsingContextGroupSwitch
     return false;
 }
 
-static std::pair<Ref<SecurityOrigin>, CrossOriginOpenerPolicy> computeResponseOriginAndCOOP(const ResourceResponse& response, const std::optional<NavigationRequester>& requester, ContentSecurityPolicy* responseCSP)
+// Non-initial empty documents (about:blank) should inherit their cross-origin-opener-policy from the navigation's initiator top level document,
+// if the initiator and its top level document are same-origin, or default (unsafe-none) otherwise.
+// https://github.com/whatwg/html/issues/6913
+CrossOriginOpenerPolicy crossOriginOpenerPolicyForEmptyDocument(const NavigationRequester& requester)
 {
-    // Non-initial empty documents (about:blank) should inherit their cross-origin-opener-policy from the navigation's initiator top level document,
-    // if the initiator and its top level document are same-origin, or default (unsafe-none) otherwise.
-    // https://github.com/whatwg/html/issues/6913
-    if (SecurityPolicy::shouldInheritSecurityOriginFromOwner(response.url()) && requester)
-        return { requester->securityOrigin, Ref { requester->securityOrigin }->isSameOriginAs(requester->topOrigin) ? requester->policyContainer.crossOriginOpenerPolicy : CrossOriginOpenerPolicy { } };
+    if (!protect(requester.securityOrigin)->isSameOriginAs(protect(requester.topOrigin)))
+        return { };
+    return requester.policyContainer.crossOriginOpenerPolicy;
+}
 
-    // If the HTTP response contains a CSP header, it may set sandbox flags, which would cause the origin to become opaque.
-    auto responseOrigin = responseCSP && !responseCSP->sandboxFlags().isEmpty() ? SecurityOrigin::createOpaque() : SecurityOrigin::create(response.url());
-    return { WTF::move(responseOrigin), obtainCrossOriginOpenerPolicy(response) };
+static std::pair<Ref<SecurityOrigin>, CrossOriginOpenerPolicy> computeResponseOriginAndCOOP(const ResourceResponse& response, const std::optional<NavigationRequester>& requester, ContentSecurityPolicy* responseCSP, CredentiallessSupport credentiallessSupport)
+{
+    // FIXME: The flags should include the frame's, and only the sandboxed origin flag should make the origin opaque.
+    SandboxFlags sandboxFlags;
+    if (responseCSP && !responseCSP->sandboxFlags().isEmpty())
+        sandboxFlags.add(SandboxFlag::Origin);
+    Ref responseOrigin = SecurityPolicy::determineOrigin(response.url(), sandboxFlags, requester ? protect(requester->securityOrigin).ptr() : nullptr);
+
+    if (SecurityPolicy::shouldInheritSecurityOriginFromOwner(response.url()) && requester)
+        return { WTF::move(responseOrigin), crossOriginOpenerPolicyForEmptyDocument(*requester) };
+
+    return { WTF::move(responseOrigin), obtainCrossOriginOpenerPolicy(response, credentiallessSupport) };
 }
 
 // https://html.spec.whatwg.org/multipage/origin.html#coop-enforce
@@ -193,28 +204,38 @@ static CrossOriginOpenerPolicyEnforcementResult enforceResponseCrossOriginOpener
         currentCoopEnforcementResult.needsBrowsingContextGroupSwitchDueToReportOnly
     };
 
-    if (coopValuesRequireBrowsingContextGroupSwitch(isDisplayingInitialEmptyDocument ? IsInitialAboutBlank::Yes : IsInitialAboutBlank::No, currentCoopEnforcementResult.crossOriginOpenerPolicy.value, currentCoopEnforcementResult.currentOrigin, responseCOOP.value, responseOrigin)) {
+    if (coopValuesRequireBrowsingContextGroupSwitch(isDisplayingInitialEmptyDocument ? IsInitialAboutBlank::Yes : IsInitialAboutBlank::No, currentCoopEnforcementResult.crossOriginOpenerPolicy.value, protect(currentCoopEnforcementResult.currentOrigin), responseCOOP.value, responseOrigin)) {
         newCOOPEnforcementResult.needsBrowsingContextGroupSwitch = true;
-        sendViolationReportWhenNavigatingToCOOPResponse(reportingClient, responseCOOP, COOPDisposition::Enforce, responseURL, currentCoopEnforcementResult.url, responseOrigin, currentCoopEnforcementResult.currentOrigin, referrer);
-        sendViolationReportWhenNavigatingAwayFromCOOPResponse(reportingClient, currentCoopEnforcementResult.crossOriginOpenerPolicy, COOPDisposition::Enforce, currentCoopEnforcementResult.url, responseURL, currentCoopEnforcementResult.currentOrigin, responseOrigin, currentCoopEnforcementResult.isCurrentContextNavigationSource);
+        sendViolationReportWhenNavigatingToCOOPResponse(reportingClient, responseCOOP, COOPDisposition::Enforce, responseURL, currentCoopEnforcementResult.url, responseOrigin, protect(currentCoopEnforcementResult.currentOrigin), referrer);
+        sendViolationReportWhenNavigatingAwayFromCOOPResponse(reportingClient, currentCoopEnforcementResult.crossOriginOpenerPolicy, COOPDisposition::Enforce, currentCoopEnforcementResult.url, responseURL, protect(currentCoopEnforcementResult.currentOrigin), responseOrigin, currentCoopEnforcementResult.isCurrentContextNavigationSource);
     }
 
-    if (checkIfEnforcingReportOnlyCOOPWouldRequireBrowsingContextGroupSwitch(isDisplayingInitialEmptyDocument ? IsInitialAboutBlank::Yes : IsInitialAboutBlank::No, currentCoopEnforcementResult.crossOriginOpenerPolicy, currentCoopEnforcementResult.currentOrigin, responseCOOP, responseOrigin)) {
+    if (checkIfEnforcingReportOnlyCOOPWouldRequireBrowsingContextGroupSwitch(isDisplayingInitialEmptyDocument ? IsInitialAboutBlank::Yes : IsInitialAboutBlank::No, currentCoopEnforcementResult.crossOriginOpenerPolicy, protect(currentCoopEnforcementResult.currentOrigin), responseCOOP, responseOrigin)) {
         newCOOPEnforcementResult.needsBrowsingContextGroupSwitchDueToReportOnly = true;
-        sendViolationReportWhenNavigatingToCOOPResponse(reportingClient, responseCOOP, COOPDisposition::Reporting, responseURL, currentCoopEnforcementResult.url, responseOrigin, currentCoopEnforcementResult.currentOrigin, referrer);
-        sendViolationReportWhenNavigatingAwayFromCOOPResponse(reportingClient, currentCoopEnforcementResult.crossOriginOpenerPolicy, COOPDisposition::Reporting, currentCoopEnforcementResult.url, responseURL, currentCoopEnforcementResult.currentOrigin, responseOrigin, currentCoopEnforcementResult.isCurrentContextNavigationSource);
+        sendViolationReportWhenNavigatingToCOOPResponse(reportingClient, responseCOOP, COOPDisposition::Reporting, responseURL, currentCoopEnforcementResult.url, responseOrigin, protect(currentCoopEnforcementResult.currentOrigin), referrer);
+        sendViolationReportWhenNavigatingAwayFromCOOPResponse(reportingClient, currentCoopEnforcementResult.crossOriginOpenerPolicy, COOPDisposition::Reporting, currentCoopEnforcementResult.url, responseURL, protect(currentCoopEnforcementResult.currentOrigin), responseOrigin, currentCoopEnforcementResult.isCurrentContextNavigationSource);
     }
 
     return newCOOPEnforcementResult;
 }
 
+static constexpr auto coopUnsafeNoneToken { "unsafe-none"_s };
+static constexpr auto coopSameOriginToken { "same-origin"_s };
+static constexpr auto coopSameOriginAllowPopupsToken { "same-origin-allow-popups"_s };
+static constexpr auto coopNoopenerAllowPopupsToken { "noopener-allow-popups"_s };
+
+bool isRecognizedCrossOriginOpenerPolicyToken(StringView token)
+{
+    return token == coopSameOriginToken || token == coopSameOriginAllowPopupsToken || token == coopNoopenerAllowPopupsToken || token == coopUnsafeNoneToken;
+}
+
 // https://html.spec.whatwg.org/multipage/origin.html#obtain-coop
-CrossOriginOpenerPolicy obtainCrossOriginOpenerPolicy(const ResourceResponse& response)
+CrossOriginOpenerPolicy obtainCrossOriginOpenerPolicy(const ResourceResponse& response, CredentiallessSupport credentiallessSupport)
 {
     std::optional<CrossOriginEmbedderPolicy> coep;
-    auto ensureCOEP = [&coep, &response]() -> CrossOriginEmbedderPolicy& {
+    auto ensureCOEP = [&coep, &response, credentiallessSupport] -> CrossOriginEmbedderPolicy& {
         if (!coep)
-            coep = obtainCrossOriginEmbedderPolicy(response, nullptr);
+            coep = obtainCrossOriginEmbedderPolicy(response, IsSecureContext::Yes, credentiallessSupport, nullptr);
         return *coep;
     };
     auto parseCOOP = [&response, &ensureCOEP](HTTPHeaderName headerName, auto& value, auto& reportingEndpoint) {
@@ -226,15 +247,15 @@ CrossOriginOpenerPolicy obtainCrossOriginOpenerPolicy(const ResourceResponse& re
         if (!policyString)
             return;
 
-        if (policyString->string() == "same-origin"_s) {
+        if (policyString->string() == coopSameOriginToken) {
             auto& coep = ensureCOEP();
-            if (coep.value == CrossOriginEmbedderPolicyValue::RequireCORP || (headerName == HTTPHeaderName::CrossOriginOpenerPolicyReportOnly && coep.reportOnlyValue == CrossOriginEmbedderPolicyValue::RequireCORP))
+            if (isCompatibleWithCrossOriginIsolation(coep.value) || (headerName == HTTPHeaderName::CrossOriginOpenerPolicyReportOnly && isCompatibleWithCrossOriginIsolation(coep.reportOnlyValue)))
                 value = CrossOriginOpenerPolicyValue::SameOriginPlusCOEP;
             else
                 value = CrossOriginOpenerPolicyValue::SameOrigin;
-        } else if (policyString->string() == "same-origin-allow-popups"_s)
+        } else if (policyString->string() == coopSameOriginAllowPopupsToken)
             value = CrossOriginOpenerPolicyValue::SameOriginAllowPopups;
-        else if (policyString->string() == "noopener-allow-popups"_s)
+        else if (policyString->string() == coopNoopenerAllowPopupsToken)
             value = CrossOriginOpenerPolicyValue::NoopenerAllowPopups;
 
         if (auto* reportToString = coopParsingResult->second.getIf<String>("report-to"_s))
@@ -248,16 +269,6 @@ CrossOriginOpenerPolicy obtainCrossOriginOpenerPolicy(const ResourceResponse& re
     parseCOOP(HTTPHeaderName::CrossOriginOpenerPolicy, policy.value, policy.reportingEndpoint);
     parseCOOP(HTTPHeaderName::CrossOriginOpenerPolicyReportOnly, policy.reportOnlyValue, policy.reportOnlyReportingEndpoint);
     return policy;
-}
-
-CrossOriginOpenerPolicy CrossOriginOpenerPolicy::isolatedCopy() const &
-{
-    return { value, reportOnlyValue, reportingEndpoint.isolatedCopy(), reportOnlyReportingEndpoint.isolatedCopy() };
-}
-
-CrossOriginOpenerPolicy CrossOriginOpenerPolicy::isolatedCopy() &&
-{
-    return { value, reportOnlyValue, WTF::move(reportingEndpoint).isolatedCopy(), WTF::move(reportOnlyReportingEndpoint).isolatedCopy() };
 }
 
 void CrossOriginOpenerPolicy::addPolicyHeadersTo(ResourceResponse& response) const
@@ -277,9 +288,9 @@ void CrossOriginOpenerPolicy::addPolicyHeadersTo(ResourceResponse& response) con
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#process-a-navigate-fetch (Step 13.5.6)
-std::optional<CrossOriginOpenerPolicyEnforcementResult> doCrossOriginOpenerHandlingOfResponse(ReportingClient& reportingClient, const ResourceResponse& response, const std::optional<NavigationRequester>& requester, ContentSecurityPolicy* responseCSP, SandboxFlags effectiveSandboxFlags, const String& referrer, bool isDisplayingInitialEmptyDocument, const CrossOriginOpenerPolicyEnforcementResult& currentCoopEnforcementResult)
+std::optional<CrossOriginOpenerPolicyEnforcementResult> doCrossOriginOpenerHandlingOfResponse(ReportingClient& reportingClient, const ResourceResponse& response, const std::optional<NavigationRequester>& requester, ContentSecurityPolicy* responseCSP, SandboxFlags effectiveSandboxFlags, const String& referrer, bool isDisplayingInitialEmptyDocument, const CrossOriginOpenerPolicyEnforcementResult& currentCoopEnforcementResult, CredentiallessSupport credentiallessSupport)
 {
-    auto [responseOrigin, responseCOOP] = computeResponseOriginAndCOOP(response, requester, responseCSP);
+    auto [responseOrigin, responseCOOP] = computeResponseOriginAndCOOP(response, requester, responseCSP, credentiallessSupport);
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#process-a-navigate-fetch (Step 13.5.6.2)
     // If sandboxFlags is not empty and responseCOOP's value is not "unsafe-none", then set response to an appropriate network error and break.

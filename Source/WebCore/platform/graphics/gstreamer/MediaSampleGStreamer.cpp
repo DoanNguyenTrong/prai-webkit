@@ -40,12 +40,13 @@ static void ensureMediaSampleDebugCategoryInitialized()
     });
 }
 
-MediaSampleGStreamer::MediaSampleGStreamer(GRefPtr<GstSample>&& sample, const FloatSize& presentationSize, TrackID trackId)
+MediaSampleGStreamer::MediaSampleGStreamer(GRefPtr<GstSample>&& sample, const FloatSize& presentationSize, TrackID trackId, std::optional<unsigned> appendNumber)
     : m_pts(MediaTime::zeroTime())
     , m_dts(MediaTime::zeroTime())
     , m_duration(MediaTime::zeroTime())
     , m_trackId(trackId)
     , m_presentationSize(presentationSize)
+    , m_appendNumber(appendNumber)
 {
     ensureMediaSampleDebugCategoryInitialized();
     ASSERT(sample);
@@ -97,15 +98,6 @@ MediaSampleGStreamer::MediaSampleGStreamer(const FloatSize& presentationSize, Tr
     ensureMediaSampleDebugCategoryInitialized();
 }
 
-void MediaSampleGStreamer::extendToTheBeginning()
-{
-    // Only to be used with the first sample, as a hack for lack of support for edit lists in old GStreamer versions.
-    // See AppendPipeline::appsinkNewSample()
-    ASSERT(m_dts == MediaTime::zeroTime());
-    m_duration += m_pts;
-    m_pts = MediaTime::zeroTime();
-}
-
 Ref<MediaSampleGStreamer> MediaSampleGStreamer::createFakeSample(GstCaps*, const MediaTime& pts, const MediaTime& dts, const MediaTime& duration, const FloatSize& presentationSize, TrackID trackId)
 {
     MediaSampleGStreamer* gstreamerMediaSample = new MediaSampleGStreamer(presentationSize, trackId);
@@ -126,19 +118,23 @@ void MediaSampleGStreamer::updateSampleTimestamps([[maybe_unused]] const String&
     if (m_pts >= MediaTime::zeroTime())
         newPts = toGstClockTime(m_pts);
     else
-        GST_WARNING("New PTS is negative: %s", m_pts.toString().ascii().data());
+        GST_WARNING("New PTS is negative: %s", m_pts.toString());
 
     GstClockTime newDts = 0;
     if (m_dts >= MediaTime::zeroTime())
         newDts = toGstClockTime(m_dts);
     else
-        GST_WARNING("New DTS is negative: %s", m_dts.toString().ascii().data());
+        GST_WARNING("New DTS is negative: %s", m_dts.toString());
 
-    GST_TRACE("%s, new PTS: %" GST_TIME_FORMAT " (prev: %" GST_TIME_FORMAT "), new DTS: %" GST_TIME_FORMAT " (prev: %" GST_TIME_FORMAT ")", debugMessage.ascii().data(),
+    GST_TRACE("%s, new PTS: %" GST_TIME_FORMAT " (prev: %" GST_TIME_FORMAT "), new DTS: %" GST_TIME_FORMAT " (prev: %" GST_TIME_FORMAT ")", debugMessage,
         GST_TIME_ARGS(newPts), GST_TIME_ARGS(GST_BUFFER_PTS(buffer.get())),
         GST_TIME_ARGS(newDts), GST_TIME_ARGS(GST_BUFFER_DTS(buffer.get())));
 
     GRefPtr writableBuffer = adoptGRef(gst_buffer_make_writable(buffer.leakRef()));
+    if (!writableBuffer) {
+        GST_ERROR("Failed to make buffer writable");
+        return;
+    }
     GST_BUFFER_PTS(writableBuffer.get()) = newPts;
     GST_BUFFER_DTS(writableBuffer.get()) = newDts;
     m_sample = adoptGRef(gst_sample_make_writable(m_sample.leakRef()));
@@ -190,12 +186,16 @@ Ref<MediaSample> MediaSampleGStreamer::createNonDisplayingCopy() const
     GRefPtr buffer = gst_sample_get_buffer(sample.get());
     RELEASE_ASSERT(buffer);
     GRefPtr writableBuffer = adoptGRef(gst_buffer_make_writable(buffer.leakRef()));
+    if (!writableBuffer) {
+        GST_ERROR("Failed to make buffer writable");
+        return createFakeSample(nullptr, m_pts, m_dts, m_duration, m_presentationSize, m_trackId);
+    }
 
     GST_BUFFER_FLAG_SET(writableBuffer.get(), GST_BUFFER_FLAG_DECODE_ONLY);
     sample = adoptGRef(gst_sample_make_writable(sample.leakRef()));
     gst_sample_set_buffer(sample.get(), writableBuffer.get());
 
-    return adoptRef(*new MediaSampleGStreamer(WTF::move(sample), m_presentationSize, m_trackId));
+    return adoptRef(*new MediaSampleGStreamer(WTF::move(sample), m_presentationSize, m_trackId, m_appendNumber));
 }
 
 Ref<MediaSample> MediaSampleGStreamer::createCopyWithAdjustedStartTime(const MediaTime& offset) const
@@ -216,13 +216,18 @@ Ref<MediaSample> MediaSampleGStreamer::createCopyWithAdjustedStartTime(const Med
         return createFakeSample(nullptr, newPresentationTime, newDecodeTime, adjustedDuration, m_presentationSize, m_trackId);
 
     GRefPtr newBuffer = adoptGRef(gst_buffer_make_writable(buffer.leakRef()));
+    if (!newBuffer) {
+        GST_ERROR("Failed to make buffer writable");
+        return createFakeSample(nullptr, newPresentationTime, newDecodeTime, adjustedDuration, m_presentationSize, m_trackId);
+    }
+
     GST_BUFFER_PTS(newBuffer.get()) = toGstClockTime(newPresentationTime);
     GST_BUFFER_DTS(newBuffer.get()) = toGstClockTime(newDecodeTime);
     GST_BUFFER_DURATION(newBuffer.get()) = toGstClockTime(adjustedDuration);
     newSample = adoptGRef(gst_sample_make_writable(newSample.leakRef()));
     gst_sample_set_buffer(newSample.get(), newBuffer.get());
 
-    Ref copy = adoptRef(*new MediaSampleGStreamer(WTF::move(newSample), m_presentationSize, m_trackId));
+    Ref copy = adoptRef(*new MediaSampleGStreamer(WTF::move(newSample), m_presentationSize, m_trackId, std::nullopt));
     copy->m_flags = m_flags;
     return copy;
 }
@@ -248,7 +253,10 @@ void MediaSampleGStreamer::dump(PrintStream& out) const
     if (flags() & ~(MediaSample::IsSync | MediaSample::IsNonDisplaying | MediaSample::HasAlpha))
         appendFlag("unknown-flag"_s);
 
-    out.print("), trackId(", trackID(), "), presentationSize(", presentationSize().width(), "x", presentationSize().height(), ")}");
+    out.print("), trackId(", trackID(), "), ");
+    if (m_appendNumber.has_value())
+        out.print("append(", m_appendNumber.value(), "), ");
+    out.print("presentationSize(", presentationSize().width(), "x", presentationSize().height(), ")}");
 }
 
 } // namespace WebCore.

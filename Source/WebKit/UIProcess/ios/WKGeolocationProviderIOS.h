@@ -27,6 +27,7 @@
 
 #import <Foundation/NSObject.h>
 #import <WebKit/WKBase.h>
+#import <optional>
 #import <wtf/Function.h>
 
 namespace WebKit {
@@ -37,13 +38,15 @@ struct FrameInfoData;
 
 namespace WebCore {
 class SecurityOrigin;
+class SecurityOriginData;
+enum class AccuracyMode : bool;
 }
 
 @class WKWebView;
 
 @interface WKGeolocationProviderIOS : NSObject
 -(id)initWithProcessPool:(WebKit::WebProcessPool&)processPool;
--(void)decidePolicyForGeolocationRequestFromOrigin:(WebKit::FrameInfoData&&)frameInfo completionHandler:(Function<void(bool)>&&)completionHandler view:(WKWebView*)view;
+-(void)decidePolicyForGeolocationRequestFromOrigin:(WebKit::FrameInfoData&&)frameInfo requestedAccuracy:(WebCore::AccuracyMode)requestedAccuracy frameOrigin:(const WebCore::SecurityOriginData&)frameOrigin topOrigin:(const WebCore::SecurityOriginData&)topOrigin completionHandler:(Function<void(std::optional<WebCore::AccuracyMode>)>&&)completionHandler view:(WKWebView*)view;
 @end
 
 #endif // PLATFORM(IOS_FAMILY)

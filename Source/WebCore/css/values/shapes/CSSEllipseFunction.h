@@ -27,14 +27,13 @@
 #include <WebCore/CSSPosition.h>
 #include <WebCore/CSSPrimitiveNumericTypes.h>
 
-namespace WebCore {
-namespace CSS {
+namespace WebCore::CSS {
 
 // <ellipse()> = ellipse( <radial-size>? [ at <position> ]? )
 // https://drafts.csswg.org/css-shapes-1/#funcdef-basic-shape-ellipse
 struct Ellipse {
     using Extent = Variant<Keyword::ClosestCorner, Keyword::ClosestSide, Keyword::FarthestCorner, Keyword::FarthestSide>;
-    using Length = CSS::LengthPercentage<NonnegativeUnzoomed>;
+    using Length = CSS::LengthPercentage<Nonnegative>;
     using RadialSize = Variant<Length, Extent>;
 
     // FIXME: The spec says that this should take only a single RadialSize, not a pair, but this does not match the tests.
@@ -43,9 +42,9 @@ struct Ellipse {
 
     bool operator==(const Ellipse&) const = default;
 };
-using EllipseFunction = FunctionNotation<CSSValueEllipse, Ellipse>;
+using EllipseFunction = FunctionNotation<CSSValueID::Ellipse, Ellipse>;
 
-template<size_t I> const auto& get(const Ellipse& value)
+template<size_t I> const auto& get(const Ellipse& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.radii;
@@ -55,7 +54,6 @@ template<size_t I> const auto& get(const Ellipse& value)
 
 template<> struct Serialize<Ellipse> { void operator()(StringBuilder&, const SerializationContext&, const Ellipse&); };
 
-} // namespace CSS
-} // namespace WebCore
+} // namespace WebCore::CSS
 
 DEFINE_TUPLE_LIKE_CONFORMANCE(WebCore::CSS::Ellipse, 2)

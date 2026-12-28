@@ -55,7 +55,7 @@ ExceptionOr<Ref<RTCRtpScriptTransform>> RTCRtpScriptTransform::create(JSC::JSGlo
         return Exception { ExceptionCode::InvalidStateError, "Invalid context"_s };
 
     Vector<Ref<MessagePort>> transferredPorts;
-    auto serializedOptions = SerializedScriptValue::create(state, options, WTF::move(transfer), transferredPorts, SerializationForStorage::No);
+    auto serializedOptions = SerializedScriptValue::create(state, options, WTF::move(transfer), transferredPorts, SerializationForStorage::No, SerializationContext::Default, SerializationStringSharing::Yes);
     if (serializedOptions.hasException())
         return serializedOptions.releaseException();
 
@@ -127,8 +127,8 @@ bool RTCRtpScriptTransform::setupTransformer(Ref<RTCRtpTransformBackend>&& backe
         return false;
 
     m_worker->postTaskToWorkerGlobalScope([transformer = m_transformer, backend = WTF::move(backend)](auto&) mutable {
-        if (transformer)
-            transformer->start(WTF::move(backend));
+        if (RefPtr protectedTransformer = transformer)
+            protectedTransformer->start(WTF::move(backend));
     });
     return true;
 }
@@ -138,8 +138,8 @@ void RTCRtpScriptTransform::clear(RTCRtpScriptTransformer::ClearCallback clearCa
     Locker locker { m_transformerLock };
     m_isTransformerInitialized = false;
     m_worker->postTaskToWorkerGlobalScope([transformer = WTF::move(m_transformer), clearCallback](auto&) mutable {
-        if (transformer)
-            transformer->clear(clearCallback);
+        if (RefPtr protectedTransformer = transformer)
+            protectedTransformer->clear(clearCallback);
     });
 }
 

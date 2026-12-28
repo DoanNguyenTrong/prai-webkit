@@ -39,7 +39,7 @@ namespace JSC {
 class FunctionAllowlist;
 }
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 class Graph;
 struct Node;
@@ -91,15 +91,6 @@ inline bool validationEnabled()
     return true;
 #else
     return Options::validateGraph() || Options::validateGraphAtEachPhase();
-#endif
-}
-
-inline bool constexpr enableInt52()
-{
-#if USE(JSVALUE64)
-    return true;
-#else
-    return false;
 #endif
 }
 
@@ -262,8 +253,6 @@ enum class PlanStage {
 // when you're forcing a crash with diagnostics.
 void startCrashing();
 
-JS_EXPORT_PRIVATE bool NODELETE isCrashing();
-
 struct NodeAndIndex {
     NodeAndIndex()
         : node(nullptr)
@@ -299,7 +288,7 @@ JSC::FunctionAllowlist& ensureGlobalDFGAllowlist();
 JSC::FunctionAllowlist& ensureGlobalFTLAllowlist();
 #endif
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 namespace WTF {
 
@@ -313,7 +302,7 @@ void printInternal(PrintStream&, JSC::DFG::ProofStatus);
 
 #endif // ENABLE(DFG_JIT)
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 // Put things here that must be defined even if ENABLE(DFG_JIT) is false.
 
@@ -379,7 +368,7 @@ inline bool shouldDumpDisassembly(JITCompilationMode mode = JITCompilationMode::
 #endif
 }
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 namespace WTF {
 

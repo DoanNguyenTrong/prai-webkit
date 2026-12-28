@@ -25,6 +25,8 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUBufferBindingLayout.h"
 #include "GPUExternalTextureBindingLayout.h"
 #include "GPUIntegralTypes.h"
@@ -32,13 +34,14 @@
 #include "GPUShaderStage.h"
 #include "GPUStorageTextureBindingLayout.h"
 #include "GPUTextureBindingLayout.h"
-#include "WebGPUBindGroupLayoutEntry.h"
+#include <WebCore/WebGPUCppAPI.h>
 #include <optional>
+#include <wtf/Forward.h>
 
 namespace WebCore {
 
 struct GPUBindGroupLayoutEntry {
-    WebGPU::BindGroupLayoutEntry convertToBacking() const
+    ::WebGPU::BindGroupLayoutEntry convertToBacking() const
     {
         return {
             binding,
@@ -51,6 +54,8 @@ struct GPUBindGroupLayoutEntry {
         };
     }
 
+    Ref<JSON::Object> toJSON() const;
+
     GPUIndex32 binding { 0 };
     GPUShaderStageFlags visibility { 0 };
 
@@ -62,3 +67,5 @@ struct GPUBindGroupLayoutEntry {
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

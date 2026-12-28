@@ -52,7 +52,7 @@ HTTPCookieStore::HTTPCookieStore(WebKit::WebsiteDataStore& websiteDataStore)
 
 HTTPCookieStore::~HTTPCookieStore()
 {
-    ASSERT(m_observers.isEmptyIgnoringNullReferences());
+    ASSERT(m_observers.computeIsEmpty());
 }
 
 #if ENABLE(APP_BOUND_DOMAINS)
@@ -116,7 +116,7 @@ void HTTPCookieStore::fetchCookies(Message&& message, CompletionHandler<void(Vec
     dataStore->getAppBoundDomains([message = std::forward<Message>(message), completionHandler = WTF::move(completionHandler), replyQueue = WTF::move(replyQueue), networkProcess = WTF::move(networkProcess)] (auto& domains) mutable {
         HashSet<WebCore::RegistrableDomain> appBoundDomains;
         if (!domains.isEmpty() && !isFullWebBrowserOrRunningTest())
-            appBoundDomains = crossThreadCopy(domains);
+            appBoundDomains = domains;
         networkProcess->sendWithAsyncReplyOnDispatcher(WTF::move(message), *replyQueue, [completionHandler = WTF::move(completionHandler), appBoundDomains = WTF::move(appBoundDomains), replyQueue = protect(*replyQueue)] (Vector<WebCore::Cookie>&& cookies) mutable {
             assertIsCurrent(replyQueue);
             completionHandler(filterCookiesByAppBoundDomains(WTF::move(cookies), appBoundDomains));
@@ -207,7 +207,7 @@ void HTTPCookieStore::flushCookies(CompletionHandler<void()>&& completionHandler
 
 void HTTPCookieStore::registerObserver(HTTPCookieStoreObserver& observer)
 {
-    bool wasObserving = !m_observers.isEmptyIgnoringNullReferences();
+    bool wasObserving = !m_observers.computeIsEmpty();
     m_observers.add(observer);
     if (wasObserving)
         return;
@@ -219,7 +219,7 @@ void HTTPCookieStore::registerObserver(HTTPCookieStoreObserver& observer)
 void HTTPCookieStore::unregisterObserver(HTTPCookieStoreObserver& observer)
 {
     m_observers.remove(observer);
-    if (!m_observers.isEmptyIgnoringNullReferences())
+    if (!m_observers.computeIsEmpty())
         return;
 
     if (RefPtr networkProcess = networkProcessIfExists())
@@ -248,10 +248,10 @@ WebKit::NetworkProcessProxy* HTTPCookieStore::networkProcessIfExists()
     return nullptr;
 }
 
-WebKit::NetworkProcessProxy* HTTPCookieStore::networkProcessLaunchingIfNecessary()
+RefPtr<WebKit::NetworkProcessProxy> HTTPCookieStore::networkProcessLaunchingIfNecessary()
 {
     if (RefPtr dataStore = m_owningDataStore.get())
-        return &dataStore->networkProcess();
+        return dataStore->networkProcess();
     return nullptr;
 }
 

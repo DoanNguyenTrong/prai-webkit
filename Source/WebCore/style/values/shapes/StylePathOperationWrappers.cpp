@@ -41,8 +41,7 @@
 #include "StylePrimitiveNumericTypes+Conversions.h"
 #include "StylePrimitiveNumericTypes+Logging.h"
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 // MARK: - Conversion
 
@@ -50,7 +49,7 @@ RefPtr<PathOperation> CSSValueConversion<RefPtr<PathOperation>>::operator()(Buil
 {
     if (auto* keywordValue = dynamicDowncast<CSSKeywordValue>(value)) {
         switch (keywordValue->valueID()) {
-        case CSSValueNone:
+        case CSSValueID::None:
             return nullptr;
         default:
             state.setCurrentPropertyInvalidAtComputedValueTime();
@@ -61,9 +60,7 @@ RefPtr<PathOperation> CSSValueConversion<RefPtr<PathOperation>>::operator()(Buil
     if (RefPtr url = dynamicDowncast<CSSURLValue>(value)) {
         auto styleURL = toStyle(url->url(), state);
 
-        // FIXME: ReferencePathOperation are not hooked up to support remote URLs yet, so only works with document local references. To see an example of how this should work, see Style::FilterReference which supports both document local and remote URLs.
-
-        auto fragment = SVGURIReference::fragmentIdentifierFromIRIString(styleURL, state.document());
+        auto fragment = styleURL.fragment();
 
         Ref treeScope = [&] -> Ref<const TreeScope> {
             if (auto* element = state.element())
@@ -150,7 +147,7 @@ void Serialize<BasicShapePath>::operator()(StringBuilder& builder, const CSS::Se
 
 #if ENABLE(THREADED_ANIMATIONS)
 
-static std::optional<AcceleratedEffectCoordBox> toAcceleratedEffectCoordBox(CSSBoxType boxType)
+NODELETE static std::optional<AcceleratedEffectCoordBox> toAcceleratedEffectCoordBox(CSSBoxType boxType)
 {
     switch (boxType) {
     case CSSBoxType::BoxMissing:
@@ -159,6 +156,8 @@ static std::optional<AcceleratedEffectCoordBox> toAcceleratedEffectCoordBox(CSSB
         return AcceleratedEffectCoordBox::MarginBox;
     case CSSBoxType::BorderBox:
         return AcceleratedEffectCoordBox::BorderBox;
+    case CSSBoxType::HalfBorderBox:
+        return AcceleratedEffectCoordBox::HalfBorderBox;
     case CSSBoxType::PaddingBox:
         return AcceleratedEffectCoordBox::PaddingBox;
     case CSSBoxType::ContentBox:
@@ -231,5 +230,4 @@ WTF::TextStream& operator<<(WTF::TextStream& ts, const BoxPath& value)
     return ts;
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

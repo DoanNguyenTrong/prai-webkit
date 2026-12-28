@@ -62,7 +62,8 @@ class OPENSSL_EXPORT SimplePathBuilderDelegate
                                       CertErrors *errors) override;
 
   // Requires RSA keys be >= `min_rsa_modulus_length_bits_`.
-  bool IsPublicKeyAcceptable(EVP_PKEY *public_key, CertErrors *errors) override;
+  bool IsPublicKeyAcceptable(const EVP_PKEY *public_key,
+                             CertErrors *errors) override;
 
   // No-op implementation.
   void CheckPathAfterVerification(const CertPathBuilder &path_builder,
@@ -82,6 +83,15 @@ class OPENSSL_EXPORT SimplePathBuilderDelegate
 
   // No-op implementation.
   bool AcceptPreCertificates() override;
+
+  // No-op implementation.
+  std::optional<MTCCosigner> GetMTCCosigner(
+      Span<const uint8_t> cosigner_id) override;
+
+  // No-op implementation (does not require any valid additional cosigners).
+  bool IsCosignatureVerificationResultAcceptable(
+      const MTCAnchor *mtc_anchor,
+      std::vector<std::vector<uint8_t>> valid_additional_cosigners) override;
 
  private:
   const size_t min_rsa_modulus_length_bits_;

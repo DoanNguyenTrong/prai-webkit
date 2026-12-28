@@ -37,6 +37,7 @@
 #include "ImageBuffer.h"
 #include "InspectorInstrumentation.h"
 #include "IntRect.h"
+#include "NativeImage.h"
 #include "NoiseInjectionPolicy.h"
 #include "RenderElementInlines.h"
 #include "ScriptTrackingPrivacyCategory.h"
@@ -77,7 +78,7 @@ CanvasBase::CanvasBase(IntSize size, ScriptExecutionContext& context)
 CanvasBase::~CanvasBase()
 {
     ASSERT(m_didNotifyObserversCanvasDestroyed);
-    ASSERT(m_observers.isEmptyIgnoringNullReferences());
+    ASSERT(m_observers.computeIsEmpty());
     m_canvasNoiseHashSalt = std::nullopt;
 }
 
@@ -95,11 +96,27 @@ RefPtr<ImageBuffer> CanvasBase::makeRenderingResultsAvailable(ShouldApplyPostPro
     }
     if (!validateArea())
         return nullptr;
-    // Currently we don't cache transparent black bitmaps of canvases that do not have a context.
-    return ImageBuffer::create(size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8);
+    // Transparent black bitmaps are not cached.
+    return createTransparentBlackImageBuffer();
 }
 
-static inline size_t NODELETE maxCanvasArea()
+RefPtr<ImageBuffer> CanvasBase::createTransparentBlackImageBuffer() const
+{
+    if (!validateArea())
+        return nullptr;
+    return ImageBuffer::create(size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, ColorSpace::SRGB(), PixelFormat::BGRA8);
+}
+
+RefPtr<NativeImage> CanvasBase::copyNativeImage() const
+{
+    if (RefPtr context = renderingContext())
+        return context->surfaceBufferToNativeImage(CanvasRenderingContext::SurfaceBuffer::DrawingBuffer);
+    if (!validateArea())
+        return nullptr;
+    return ImageBuffer::sinkIntoNativeImage(ImageBuffer::create(size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, ColorSpace::SRGB(), PixelFormat::BGRA8));
+}
+
+size_t CanvasBase::maxCanvasArea()
 {
     if (maxCanvasAreaForTesting)
         return *maxCanvasAreaForTesting;
@@ -122,17 +139,21 @@ void CanvasBase::setMaxCanvasAreaForTesting(std::optional<size_t> size)
 void CanvasBase::addObserver(CanvasObserver& observer)
 {
     m_observers.add(observer);
+    clearPendingEntireContentsUpdate();
 
     if (is<Style::CanvasImage>(observer))
         InspectorInstrumentation::didChangeCSSCanvasClientNodes(*this);
+    didChangeObservers();
 }
 
 void CanvasBase::removeObserver(CanvasObserver& observer)
 {
     m_observers.remove(observer);
+    clearPendingEntireContentsUpdate();
 
     if (is<Style::CanvasImage>(observer))
         InspectorInstrumentation::didChangeCSSCanvasClientNodes(*this);
+    didChangeObservers();
 }
 
 bool CanvasBase::hasObserver(CanvasObserver& observer) const
@@ -140,19 +161,19 @@ bool CanvasBase::hasObserver(CanvasObserver& observer) const
     return m_observers.contains(observer);
 }
 
-void CanvasBase::notifyObserversCanvasChanged(const FloatRect& rect)
+void CanvasBase::notifyObserversContentsWillChange(const FloatRect& rect)
 {
     for (CheckedRef observer : m_observers)
-        observer->canvasChanged(*this, rect);
+        observer->canvasContentsWillChange(*this, rect);
 }
 
-void CanvasBase::didDraw(const std::optional<FloatRect>& rect, ShouldApplyPostProcessingToDirtyRect shouldApplyPostProcessingToDirtyRect)
+void CanvasBase::willUpdateContents(const std::optional<FloatRect>& rect, ShouldApplyPostProcessingToDirtyRect shouldApplyPostProcessingToDirtyRect)
 {
     addCanvasNeedingPreparationForDisplayOrFlush();
     IntRect dirtyRect { { }, size() };
     if (rect)
         dirtyRect.intersect(enclosingIntRect(*rect));
-    notifyObserversCanvasChanged(dirtyRect);
+    notifyObserversContentsWillChange(dirtyRect);
 
     // FIXME: We should exclude rects with ShouldApplyPostProcessingToDirtyRect::No
     if (shouldInjectNoiseBeforeReadback()) {
@@ -161,6 +182,16 @@ void CanvasBase::didDraw(const std::optional<FloatRect>& rect, ShouldApplyPostPr
         } else if (!rect)
             m_canvasNoiseInjection.clearDirtyRect();
     }
+}
+
+void CanvasBase::setPendingEntireContentsUpdate(ShouldApplyPostProcessingToDirtyRect option)
+{
+    // Canvas noise injection keeps its per-notification dirty rect accounting, so the notification is never skipped then.
+    if (shouldInjectNoiseBeforeReadback()) {
+        clearPendingEntireContentsUpdate();
+        return;
+    }
+    m_pendingEntireContentsUpdate = option;
 }
 
 void CanvasBase::notifyObserversCanvasResized()
@@ -184,11 +215,13 @@ void CanvasBase::notifyObserversCanvasDestroyed()
 void CanvasBase::addDisplayBufferObserver(CanvasDisplayBufferObserver& observer)
 {
     m_displayBufferObservers.add(observer);
+    didChangeObservers();
 }
 
 void CanvasBase::removeDisplayBufferObserver(CanvasDisplayBufferObserver& observer)
 {
     m_displayBufferObservers.remove(observer);
+    didChangeObservers();
 }
 
 void CanvasBase::notifyObserversCanvasDisplayBufferPrepared()
@@ -197,19 +230,15 @@ void CanvasBase::notifyObserversCanvasDisplayBufferPrepared()
         observer->canvasDisplayBufferPrepared(*this);
 }
 
-HashSet<Element*> CanvasBase::cssCanvasClients() const
+HashSet<Ref<Element>> CanvasBase::cssCanvasClients() const
 {
-    HashSet<Element*> cssCanvasClients;
+    HashSet<Ref<Element>> cssCanvasClients;
     for (CheckedRef observer : m_observers) {
         RefPtr image = dynamicDowncast<Style::CanvasImage>(observer.get());
         if (!image)
             continue;
 
-        for (auto entry : image->clients()) {
-            CheckedRef client = entry.key;
-            if (RefPtr element = client->element())
-                cssCanvasClients.add(element.get());
-        }
+        image->clients().collectElementsShowingImage(*image, cssCanvasClients);
     }
     return cssCanvasClients;
 }
@@ -261,7 +290,7 @@ bool CanvasBase::validateArea() const
         if (!m_hasWarnedExceedsArea) {
             if (RefPtr scriptExecutionContext = this->scriptExecutionContext()) {
                 auto message = makeString("Canvas area exceeds the maximum limit (width * height > "_s, maxCanvasArea(), ")."_s);
-                scriptExecutionContext->addConsoleMessage(MessageSource::JS, MessageLevel::Warning, message);
+                scriptExecutionContext->addConsoleMessage(MessageSource::Rendering, MessageLevel::Warning, message);
             }
             m_hasWarnedExceedsArea = true;
         }
@@ -307,10 +336,10 @@ void CanvasBase::removeCanvasNeedingPreparationForDisplayOrFlush()
     // FIXME: WorkerGlobalContext does not have prepare phase yet.
 }
 
-bool CanvasBase::postProcessPixelBufferResults(Ref<PixelBuffer>&& pixelBuffer) const
+bool CanvasBase::postProcessPixelBufferResults(PixelBuffer& pixelBuffer) const
 {
     if (m_canvasNoiseHashSalt)
-        return m_canvasNoiseInjection.postProcessPixelBufferResults(std::forward<Ref<PixelBuffer>>(pixelBuffer), *m_canvasNoiseHashSalt);
+        return m_canvasNoiseInjection.postProcessPixelBufferResults(pixelBuffer, *m_canvasNoiseHashSalt);
     return false;
 }
 
@@ -321,7 +350,7 @@ RefPtr<ImageBuffer> CanvasBase::createImageForNoiseInjection() const
         return { };
 
     auto seed = static_cast<unsigned>(context->noiseInjectionHashSalt().value_or(0));
-    auto buffer = ImageBuffer::create(size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8);
+    auto buffer = ImageBuffer::create(size(), RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, ColorSpace::SRGB(), PixelFormat::BGRA8);
     if (!buffer)
         return { };
 

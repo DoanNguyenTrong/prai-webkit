@@ -25,11 +25,13 @@
 
 #import "config.h"
 
-#import "Helpers/DeprecatedGlobalValues.h"
 #import "Helpers/PlatformUtilities.h"
 #import "Helpers/Test.h"
 #import "Helpers/cocoa/TestNavigationDelegate.h"
+#import "Helpers/cocoa/TestScriptMessageHandler.h"
+#import "Helpers/cocoa/TestWKWebView.h"
 #import <WebKit/WKWebViewConfigurationPrivate.h>
+#import <WebKit/WKWebViewPrivate.h>
 #import <WebKit/WebKit.h>
 #import <wtf/RetainPtr.h>
 
@@ -37,23 +39,11 @@
 #import <UIKit/UIKit.h>
 #endif
 
-@interface RequiresUserActionForPlaybackMessageHandler : NSObject <WKScriptMessageHandler>
-@end
-
-@implementation RequiresUserActionForPlaybackMessageHandler
-- (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message
-{
-    receivedScriptMessage = true;
-    lastScriptMessage = message;
-}
-@end
-
-
 class RequiresUserActionForPlaybackTest : public testing::Test {
 public:
     virtual void SetUp()
     {
-        handler = adoptNS([[RequiresUserActionForPlaybackMessageHandler alloc] init]);
+        handler = adoptNS([TestScriptMessageHandler new]);
         configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
         [[configuration userContentController] addScriptMessageHandler:handler.get() name:@"testHandler"];
         configuration.get()._mediaDataLoadsAutomatically = YES;
@@ -65,14 +55,8 @@ public:
 
     void createWebView()
     {
-        webView = adoptNS([[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
-#if TARGET_OS_IPHONE
-        window = adoptNS([[UIWindow alloc] initWithFrame:NSMakeRect(0, 0, 800, 600)]);
-        [window addSubview:webView.get()];
-#else
-        window = adoptNS([[NSWindow alloc] initWithContentRect:webView.get().frame styleMask:NSBorderlessWindowMask backing:NSBackingStoreBuffered defer:NO]);
-        [window.get().contentView addSubview:webView.get()];
-#endif
+        webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get() addToWindow:YES]);
+        [webView setVisibility:YES];
     }
 
     void testVideoWithAudio()
@@ -80,9 +64,6 @@ public:
         NSURL *fileURL = [NSBundle.test_resourcesBundle URLForResource:@"video-with-audio" withExtension:@"html"];
         [webView loadFileURL:fileURL allowingReadAccessToURL:fileURL];
         [webView _test_waitForDidFinishNavigation];
-
-        TestWebKitAPI::Util::run(&receivedScriptMessage);
-        receivedScriptMessage = false;
     }
 
     void testVideoWithoutAudio()
@@ -90,9 +71,6 @@ public:
         NSURL *fileURL = [NSBundle.test_resourcesBundle URLForResource:@"video-without-audio" withExtension:@"html"];
         [webView loadFileURL:fileURL allowingReadAccessToURL:fileURL];
         [webView _test_waitForDidFinishNavigation];
-
-        TestWebKitAPI::Util::run(&receivedScriptMessage);
-        receivedScriptMessage = false;
     }
 
     void testAudioOnly()
@@ -100,19 +78,11 @@ public:
         NSURL *fileURL = [NSBundle.test_resourcesBundle URLForResource:@"audio-only" withExtension:@"html"];
         [webView loadFileURL:fileURL allowingReadAccessToURL:fileURL];
         [webView _test_waitForDidFinishNavigation];
-
-        TestWebKitAPI::Util::run(&receivedScriptMessage);
-        receivedScriptMessage = false;
     }
 
-    RetainPtr<RequiresUserActionForPlaybackMessageHandler> handler;
+    RetainPtr<TestScriptMessageHandler> handler;
     RetainPtr<WKWebViewConfiguration> configuration;
-    RetainPtr<WKWebView> webView;
-#if TARGET_OS_IPHONE
-    RetainPtr<UIWindow> window;
-#else
-    RetainPtr<NSWindow> window;
-#endif
+    RetainPtr<TestWKWebView> webView;
 };
 
 #if TARGET_OS_IPHONE
@@ -122,11 +92,11 @@ TEST_F(RequiresUserActionForPlaybackTest, RequiresUserActionForMediaPlayback)
     createWebView();
 
     testVideoWithAudio();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
     testVideoWithoutAudio();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
     testAudioOnly();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
 }
 
 TEST_F(RequiresUserActionForPlaybackTest, DoesNotRequireUserActionForMediaPlayback)
@@ -135,11 +105,11 @@ TEST_F(RequiresUserActionForPlaybackTest, DoesNotRequireUserActionForMediaPlayba
     createWebView();
 
     testVideoWithAudio();
-    EXPECT_WK_STREQ(@"playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"playing", [handler waitForMessage].body);
     testVideoWithoutAudio();
-    EXPECT_WK_STREQ(@"playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"playing", [handler waitForMessage].body);
     testAudioOnly();
-    EXPECT_WK_STREQ(@"playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"playing", [handler waitForMessage].body);
 }
 #endif
 
@@ -149,11 +119,11 @@ TEST_F(RequiresUserActionForPlaybackTest, RequiresUserActionForAudioAndVideoPlay
     createWebView();
 
     testVideoWithAudio();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
     testVideoWithoutAudio();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
     testAudioOnly();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
 }
 
 TEST_F(RequiresUserActionForPlaybackTest, RequiresUserActionForAudioButNotVideoPlayback)
@@ -162,11 +132,11 @@ TEST_F(RequiresUserActionForPlaybackTest, RequiresUserActionForAudioButNotVideoP
     createWebView();
 
     testVideoWithAudio();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
     testVideoWithoutAudio();
-    EXPECT_WK_STREQ(@"playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"playing", [handler waitForMessage].body);
     testAudioOnly();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
 }
 
 TEST_F(RequiresUserActionForPlaybackTest, RequiresUserActionForVideoButNotAudioPlayback)
@@ -175,11 +145,11 @@ TEST_F(RequiresUserActionForPlaybackTest, RequiresUserActionForVideoButNotAudioP
     createWebView();
 
     testVideoWithAudio();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
     testVideoWithoutAudio();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
     testAudioOnly();
-    EXPECT_WK_STREQ(@"playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"playing", [handler waitForMessage].body);
 }
 
 TEST_F(RequiresUserActionForPlaybackTest, DeprecatedRequiresUserActionForAudioAndVideoPlayback)
@@ -189,11 +159,11 @@ TEST_F(RequiresUserActionForPlaybackTest, DeprecatedRequiresUserActionForAudioAn
     createWebView();
 
     testVideoWithAudio();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
     testVideoWithoutAudio();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
     testAudioOnly();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
 }
 
 TEST_F(RequiresUserActionForPlaybackTest, DeprecatedRequiresUserActionForAudioButNotVideoPlayback)
@@ -203,11 +173,11 @@ TEST_F(RequiresUserActionForPlaybackTest, DeprecatedRequiresUserActionForAudioBu
     createWebView();
 
     testVideoWithAudio();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
     testVideoWithoutAudio();
-    EXPECT_WK_STREQ(@"playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"playing", [handler waitForMessage].body);
     testAudioOnly();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
 }
 
 TEST_F(RequiresUserActionForPlaybackTest, DeprecatedRequiresUserActionForVideoButNotAudioPlayback)
@@ -217,9 +187,9 @@ TEST_F(RequiresUserActionForPlaybackTest, DeprecatedRequiresUserActionForVideoBu
     createWebView();
 
     testVideoWithAudio();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
     testVideoWithoutAudio();
-    EXPECT_WK_STREQ(@"not playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"not playing", [handler waitForMessage].body);
     testAudioOnly();
-    EXPECT_WK_STREQ(@"playing", (NSString *)[lastScriptMessage body]);
+    EXPECT_WK_STREQ(@"playing", [handler waitForMessage].body);
 }

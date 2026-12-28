@@ -1,0 +1,3 @@
+
+PASS timeline-trigger-source: none does not trigger animation; auto does
+

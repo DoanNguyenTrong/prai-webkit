@@ -25,7 +25,7 @@
 
 #pragma once
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
 #include "SharedVideoFrame.h"
 #include "WebGPUObjectDescriptorBase.h"
@@ -38,7 +38,9 @@ namespace WebKit::WebGPU {
 
 struct ExternalTextureDescriptor : public ObjectDescriptorBase {
     std::optional<WebCore::MediaPlayerIdentifier> mediaIdentifier;
-    WebCore::WebGPU::PredefinedColorSpace colorSpace { WebCore::WebGPU::PredefinedColorSpace::SRGB };
+    WebCore::PredefinedColorSpace colorSpace { WebCore::PredefinedColorSpace::SRGB };
+    WebCore::IntSize visibleSize;
+    float linearHDRHeadroom { ::WebGPU::unspecifiedLinearHDRHeadroom };
 #if PLATFORM(COCOA) && ENABLE(VIDEO)
     std::optional<WebKit::SharedVideoFrame> sharedFrame;
 #endif
@@ -46,4 +48,4 @@ struct ExternalTextureDescriptor : public ObjectDescriptorBase {
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

@@ -49,6 +49,7 @@ struct SharedPreferencesForWebProcess;
 class RemoteAudioSessionProxy
     : public RefCounted<RemoteAudioSessionProxy>, public IPC::MessageReceiver {
     WTF_MAKE_TZONE_ALLOCATED(RemoteAudioSessionProxy);
+    friend class RemoteAudioSessionProxyManager;
 public:
     static Ref<RemoteAudioSessionProxy> create(GPUConnectionToWebProcess& gpuConnection)
     {
@@ -99,15 +100,18 @@ private:
     void setPreferredBufferSize(uint64_t);
     using SetActiveCompletion = CompletionHandler<void(bool)>;
     void tryToSetActive(bool, SetActiveCompletion&&);
+    void tryToSetActiveSync(bool, SetActiveCompletion&&);
     void setIsPlayingToBluetoothOverride(std::optional<bool>&& value);
+    void systemCategoryForTesting(CompletionHandler<void(WebCore::AudioSessionCategory)>&&);
+    void systemActivationCountForTesting(CompletionHandler<void(uint64_t)>&&);
     void triggerBeginInterruptionForTesting();
     void triggerEndInterruptionForTesting();
 
     void beginInterruptionRemote();
     void endInterruptionRemote(WebCore::AudioSession::MayResume);
 
-    RemoteAudioSessionProxyManager& audioSessionManager();
-    IPC::Connection& connection() const;
+    Ref<RemoteAudioSessionProxyManager> audioSessionManager();
+    Ref<IPC::Connection> connection() const;
 
     ThreadSafeWeakPtr<GPUConnectionToWebProcess> m_gpuConnection;
     WebCore::AudioSession::CategoryType m_category { WebCore::AudioSession::CategoryType::None };

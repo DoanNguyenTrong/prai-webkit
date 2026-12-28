@@ -53,6 +53,7 @@
 #include "MaxFrameExtentForSlowPathCall.h"
 #include "OperandsInlines.h"
 #include "ProfilerSupport.h"
+#include "RegExpObject.h"
 #include "SlotVisitorInlines.h"
 #include "Snippet.h"
 #include "StackAlignment.h"
@@ -64,7 +65,7 @@
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 static constexpr bool dumpOSRAvailabilityData = false;
 
@@ -103,7 +104,7 @@ Graph::Graph(VM& vm, Plan& plan)
         m_ionGraphFunction = JSON::Object::create();
         auto passes = JSON::Array::create();
         m_ionGraphPasses = passes.get();
-        m_ionGraphFunction->setString("name"_s, m_codeBlock->inferredNameWithHash());
+        m_ionGraphFunction->setString("name"_s, m_codeBlock->inferredNameWithHash().impl());
         m_ionGraphFunction->setString("tier"_s, m_plan.isFTL() ? "FTL"_s : "DFG"_s);
         m_ionGraphFunction->setBoolean("osr"_s, m_plan.mode() == JITCompilationMode::FTLForOSREntry);
         m_ionGraphFunction->setArray("passes"_s, WTF::move(passes));
@@ -241,7 +242,7 @@ void Graph::dump(PrintStream& out, const char* prefixStr, Node* node, DumpContex
         });
     }
 
-    if (toCString(NodeFlagsDump(node->flags())) != "<empty>"_s)
+    if (toUTF8CString(NodeFlagsDump(node->flags())) != "<empty>"_s)
         out.print(comma, NodeFlagsDump(node->flags()));
     if (node->prediction())
         out.print(comma, SpeculationDump(node->prediction()));
@@ -259,6 +260,8 @@ void Graph::dump(PrintStream& out, const char* prefixStr, Node* node, DumpContex
         out.print(comma, node->arithMode());
     if (node->hasArithRoundingMode())
         out.print(comma, "Rounding:"_s, node->arithRoundingMode());
+    if (node->op() == ValueRep && node->valueRepBoxesIntegralDoubleAsInt32())
+        out.print(comma, "BoxesIntegralDoubleAsInt32"_s);
     if (node->hasScopeOffset())
         out.print(comma, node->scopeOffset());
     if (node->hasDirectArgumentsOffset())
@@ -285,11 +288,7 @@ void Graph::dump(PrintStream& out, const char* prefixStr, Node* node, DumpContex
         out.print(comma, intrinsicName(node->intrinsic()));
     if (node->hasTransition()) {
         out.print(comma, pointerDumpInContext(node->transition(), context));
-#if USE(JSVALUE64)
         out.print(", ID:"_s, node->transition()->next->id().bits());
-#else
-        out.print(", ID:"_s, RawPointer(node->transition()->next.get()));
-#endif
     }
     if (node->hasCellOperand()) {
         if (!node->cellOperand()->value() || !node->cellOperand()->value().isCell())
@@ -479,8 +478,8 @@ bool Graph::terminalsAreValid()
     return true;
 }
 
-static BasicBlock* NODELETE unboxLoopNode(const CPSCFG::Node& node) { return node.node(); }
-static BasicBlock* NODELETE unboxLoopNode(BasicBlock* block) { return block; }
+NODELETE static BasicBlock* unboxLoopNode(const CPSCFG::Node& node) { return node.node(); }
+NODELETE static BasicBlock* unboxLoopNode(BasicBlock* block LIFETIME_BOUND) { return block; }
 
 void Graph::dumpBlockHeader(PrintStream& out, const char* prefixStr, BasicBlock* block, PhiNodeDumpMode phiNodeDumpMode, DumpContext* context)
 {
@@ -571,7 +570,7 @@ void Graph::dumpBlockHeader(PrintStream& out, const char* prefixStr, BasicBlock*
                 continue;
 
             out.print(" D@", phiNode->index(), "<", phiNode->operand(), ",", phiNode->refCount());
-            if (toCString(NodeFlagsDump(phiNode->flags())) != "<empty>"_s)
+            if (toUTF8CString(NodeFlagsDump(phiNode->flags())) != "<empty>"_s)
                 out.print(", ", NodeFlagsDump(phiNode->flags()));
             out.print(">->(");
             if (phiNode->child1()) {
@@ -632,7 +631,7 @@ void Graph::dump(PrintStream& out, DumpContext* context)
                 out.print("<empty>");
             out.print("\n");
             out.print(prefix, "  Intersected Vars Before: ");
-            if (block->intersectionOfCFAHasVisited)
+            if (block->intersectionOfCFAHasVisited && block->intersectionOfPastValuesAtHead.size())
                 out.print(inContext(block->intersectionOfPastValuesAtHead, context));
             else
                 out.print("<empty>");
@@ -696,7 +695,7 @@ void Graph::dump(PrintStream& out, DumpContext* context)
     if (!myContext.isEmpty()) {
         StringPrintStream prefixStr;
         prefixStr.print(prefix);
-        myContext.dump(out, prefixStr.toCString().data());
+        myContext.dump(out, prefixStr.toUTF8CString());
         out.print("\n");
     }
 }
@@ -748,7 +747,9 @@ void Graph::handleSuccessor(Vector<BasicBlock*, 16>& worklist, BasicBlock* block
         worklist.append(successor);
     }
     
-    if (!successor->predecessors.contains(block))
+    // Each block is visited once, so several edges from one block to the same successor are
+    // appended back to back, and comparing with the last predecessor dedups them.
+    if (successor->predecessors.isEmpty() || successor->predecessors.last() != block)
         successor->predecessors.append(block);
 }
 
@@ -756,6 +757,8 @@ void Graph::determineReachability()
 {
     Vector<BasicBlock*, 16> worklist;
     for (BasicBlock* entrypoint : m_roots) {
+        if (entrypoint->isReachable)
+            continue;
         entrypoint->isReachable = true;
         worklist.append(entrypoint);
     }
@@ -976,8 +979,7 @@ void Graph::substituteGetLocal(BasicBlock& block, unsigned startIndexInBlock, Va
 
 BlockList Graph::blocksInPreOrder()
 {
-    BlockList result;
-    result.reserveInitialCapacity(m_blocks.size());
+    BlockList result(ReserveCapacityTag { }, m_blocks.size());
     CFG cfg(*this);
     appendNodesInOrder(cfg, m_roots, GraphOrder::PreOrder, result);
 
@@ -1007,14 +1009,13 @@ BlockList Graph::blocksInPreOrder()
     return result;
 }
 
-BlockList Graph::blocksInPostOrder(bool isSafeToValidate)
+BlockList Graph::blocksInPostOrder()
 {
-    BlockList result;
-    result.reserveInitialCapacity(m_blocks.size());
+    BlockList result(ReserveCapacityTag { }, m_blocks.size());
     CFG cfg(*this);
     appendNodesInOrder(cfg, m_roots, GraphOrder::PostOrder, result);
 
-    if (isSafeToValidate && validationEnabled()) { // There are users of this where we haven't yet built the CFG enough to be able to run dominators.
+    if (validationEnabled()) {
         auto validateResults = [&] (auto& dominators) {
             // When iterating over reverse post order, we should see dominators
             // before things they dominate.
@@ -1166,7 +1167,7 @@ bool Graph::watchGlobalProperty(JSGlobalObject* globalObject, unsigned identifie
 
 FullBytecodeLiveness& Graph::livenessFor(CodeBlock* codeBlock)
 {
-    UncheckedKeyHashMap<CodeBlock*, std::unique_ptr<FullBytecodeLiveness>>::iterator iter = m_bytecodeLiveness.find(codeBlock);
+    HashMap<CodeBlock*, std::unique_ptr<FullBytecodeLiveness>>::iterator iter = m_bytecodeLiveness.find(codeBlock);
     if (iter != m_bytecodeLiveness.end())
         return *iter->value;
     
@@ -1295,7 +1296,8 @@ unsigned Graph::stackPointerOffset()
 unsigned Graph::requiredRegisterCountForExit()
 {
     unsigned count = JIT::frameRegisterCountFor(m_profiledBlock);
-    for (InlineCallFrameSet::iterator iter = m_plan.inlineCallFrames().unsafeGet()->begin(); !!iter; ++iter) {
+    RefPtr inlineCallFrames = m_plan.inlineCallFrames();
+    for (InlineCallFrameSet::iterator iter = inlineCallFrames->begin(); !!iter; ++iter) {
         InlineCallFrame* inlineCallFrame = *iter;
         CodeBlock* codeBlock = baselineCodeBlockForInlineCallFrame(inlineCallFrame);
         unsigned requiredCount = VirtualRegister(inlineCallFrame->stackOffset).toLocal() + 1 + JIT::frameRegisterCountFor(codeBlock);
@@ -1457,7 +1459,7 @@ JSValue Graph::tryGetConstantClosureVar(JSValue base, ScopeOffset offset)
     
     SymbolTable* symbolTable = activation->symbolTable();
     JSValue value;
-    WatchpointSet* set;
+    InlineWatchpointSet* set;
     {
         ConcurrentJSLocker locker(symbolTable->m_lock);
         
@@ -1587,6 +1589,105 @@ ObjectPropertyConditionSet Graph::tryEnsureAbsence(JSGlobalObject* globalObject,
             return ObjectPropertyConditionSet::invalid();
     }
     return result;
+}
+
+bool Graph::isPropertyAbsentFromNumbers(JSGlobalObject* globalObject, CacheableIdentifier identifier)
+{
+    // A number has no own properties, so a load on one misses exactly when it misses on a fresh Number wrapper.
+    if (parseIndex(*identifier.uid()))
+        return false;
+    Structure* numberObjectStructure = globalObject->numberObjectStructureConcurrently();
+    if (!numberObjectStructure)
+        return false;
+    return watchConditions(tryEnsureAbsence(globalObject, StructureSet(numberObjectStructure), identifier));
+}
+
+static RegExp* constantRegExpFor(Graph& graph, Node* node, JSGlobalObject*& globalObject)
+{
+    if (RegExpObject* regExpObject = node->dynamicCastConstant<RegExpObject*>()) {
+        globalObject = regExpObject->realm();
+        return regExpObject->regExp();
+    }
+    if (node->op() == NewRegExp) {
+        globalObject = graph.globalObjectFor(node->origin.semantic);
+        return node->castOperand<RegExp*>();
+    }
+    return nullptr;
+}
+
+const WTF::BitSet<256>* Graph::tryGetConstantRegExpFirstCharacterBitmap(Node* node, FirstCharacterFilterPosition position)
+{
+    JSGlobalObject* globalObject = nullptr;
+    RegExp* regExp = constantRegExpFor(*this, node, globalObject);
+    if (!regExp)
+        return nullptr;
+
+    // The filter reads one fixed position, so the flags must guarantee a match can only begin there.
+    switch (position) {
+    case FirstCharacterFilterPosition::AtStart:
+        if (regExp->globalOrSticky())
+            return nullptr;
+        break;
+    case FirstCharacterFilterPosition::AtLastIndex:
+        if (!regExp->sticky())
+            return nullptr;
+        break;
+    }
+
+    if (globalObject->isRegExpRecompiled())
+        return nullptr;
+
+    const WTF::BitSet<256>* bitmap = regExpFirstCharacterBitmap(regExp, position);
+    if (!bitmap)
+        return nullptr;
+
+    // Only now that a filter will really be emitted is it worth constraining this compilation to the
+    // realm's RegExp-recompiled watchpoint. Registering it earlier would let any .compile() in the
+    // realm jettison code that baked no bitmap at all.
+    watchpoints().addLazily(globalObject->regExpRecompiledWatchpointSet());
+    return bitmap;
+}
+
+// nullopt: not a constant or not compiled yet, read RegExp::m_minimumSize at runtime. 0: constant, but no input length can be rejected.
+std::optional<unsigned> Graph::tryGetConstantRegExpTestMinimumSize(Node* node)
+{
+    JSGlobalObject* globalObject = nullptr;
+    RegExp* regExp = constantRegExpFor(*this, node, globalObject);
+    if (!regExp || globalObject->isRegExpRecompiled())
+        return std::nullopt;
+
+    unsigned minimumSize = 0;
+    {
+        Locker locker { regExp->cellLock() };
+        if (!regExp->hasCode())
+            return std::nullopt;
+        minimumSize = regExp->minimumSize();
+    }
+
+    if (regExp->globalOrSticky() || !minimumSize)
+        return 0;
+
+    watchpoints().addLazily(globalObject->regExpRecompiledWatchpointSet());
+    return minimumSize;
+}
+
+RegExpTestFilter Graph::regExpTestFilter(Node* regExpObject)
+{
+    for (auto position : { FirstCharacterFilterPosition::AtStart, FirstCharacterFilterPosition::AtLastIndex }) {
+        if (auto* bitmap = tryGetConstantRegExpFirstCharacterBitmap(regExpObject, position))
+            return { bitmap, position, std::nullopt };
+    }
+    return { nullptr, FirstCharacterFilterPosition::AtStart, tryGetConstantRegExpTestMinimumSize(regExpObject) };
+}
+
+const WTF::BitSet<256>* Graph::regExpFirstCharacterBitmap(RegExp* regExp, FirstCharacterFilterPosition position)
+{
+    const WTF::BitSet<256>* bitmap = regExp->firstCharacterBitmap(position);
+    if (!bitmap)
+        return nullptr;
+
+    m_plan.weakReferences().addLazily(regExp);
+    return bitmap;
 }
 
 void Graph::registerFrozenValues()
@@ -1754,12 +1855,12 @@ void Graph::assertIsRegistered(Structure* structure)
     if (m_plan.watchpoints().isRegisteredNotWatched(structure))
         return;
 
-    DFG_CRASH(*this, nullptr, toCString("Structure ", pointerDump(structure), " is watchable but isn't being watched.").data());
+    DFG_CRASH(*this, nullptr, toUTF8CString("Structure ", pointerDump(structure), " is watchable but isn't being watched."));
 }
 
 static void logDFGAssertionFailure(
-    Graph& graph, const CString& whileText, const char* file, int line, const char* function,
-    const char* assertion)
+    Graph& graph, const UTF8CString& whileText, const char* file, int line, const char* function,
+    UTF8CStringView assertion)
 {
     startCrashing();
     graph.dumpAndReleaseIonGraph();
@@ -1777,21 +1878,21 @@ static void logDFGAssertionFailure(
 }
 
 void Graph::logAssertionFailure(
-    std::nullptr_t, const char* file, int line, const char* function, const char* assertion)
+    std::nullptr_t, const char* file, int line, const char* function, UTF8CStringView assertion)
 {
     logDFGAssertionFailure(*this, ""_s, file, line, function, assertion);
 }
 
 void Graph::logAssertionFailure(
-    Node* node, const char* file, int line, const char* function, const char* assertion)
+    Node* node, const char* file, int line, const char* function, UTF8CStringView assertion)
 {
-    logDFGAssertionFailure(*this, toCString("While handling node ", node, "\n\n"), file, line, function, assertion);
+    logDFGAssertionFailure(*this, toUTF8CString("While handling node ", node, "\n\n"), file, line, function, assertion);
 }
 
 void Graph::logAssertionFailure(
-    BasicBlock* block, const char* file, int line, const char* function, const char* assertion)
+    BasicBlock* block, const char* file, int line, const char* function, UTF8CStringView assertion)
 {
-    logDFGAssertionFailure(*this, toCString("While handling block ", pointerDump(block), "\n\n"), file, line, function, assertion);
+    logDFGAssertionFailure(*this, toUTF8CString("While handling block ", pointerDump(block), "\n\n"), file, line, function, assertion);
 }
 
 CPSCFG& Graph::ensureCPSCFG()
@@ -1896,9 +1997,20 @@ MethodOfGettingAValueProfile Graph::methodOfGettingAValueProfileFor(Node* curren
                     if (!inlineCallFrame)
                         return { }; // TailCall in the outermost function.
 
-                    CodeOrigin* codeOrigin = inlineCallFrame->getCallerSkippingTailCalls();
+                    InlineCallFrame::Kind callerCallKind;
+                    CodeOrigin* codeOrigin = inlineCallFrame->getCallerSkippingTailCalls(&callerCallKind);
                     if (!codeOrigin)
                         return { };
+
+                    switch (callerCallKind) {
+                    case InlineCallFrame::SetterCall:
+                    case InlineCallFrame::ProxyObjectStoreCall:
+                    case InlineCallFrame::ProxyObjectInCall:
+                    case InlineCallFrame::ArraySortComparatorCall:
+                        return { };
+                    default:
+                        break;
+                    }
 
                     CodeBlock* callerBlock = baselineCodeBlockFor(*codeOrigin);
                     auto* valueProfile = callerBlock->tryGetValueProfileForBytecodeIndex(codeOrigin->bytecodeIndex());
@@ -1909,6 +2021,8 @@ MethodOfGettingAValueProfile Graph::methodOfGettingAValueProfileFor(Node* curren
                 }
                 case op_call_ignore_result:
                     return { };
+                case op_restore_generator_locals:
+                    return MethodOfGettingAValueProfile::generatorLocalValueProfiles(node->origin.semantic);
                 default: {
                     auto* valueProfile = profiledBlock->tryGetValueProfileForBytecodeIndex(node->origin.semantic.bytecodeIndex());
                     if (!valueProfile)
@@ -2069,7 +2183,7 @@ std::pair<Graph::ProtocolWatchResult, RegisteredStructureSet> Graph::tryWatchArr
                 && structure->storedPrototype() == realm->arrayPrototype()
                 && !structure->isDictionary()
                 && !structure->mayInterceptIndexedAccesses()
-                && structure->getConcurrently(m_vm.propertyNames->iteratorSymbol.impl()) == invalidOffset
+                && structure->getConcurrently(Identifiers::iteratorSymbol().impl()) == invalidOffset
                 && DFG::isWatchingAllArrayIteratorProtocolWatchpointsForAllocation(this, realm);
         });
 
@@ -2101,7 +2215,7 @@ std::pair<Graph::ProtocolWatchResult, RegisteredStructure> Graph::tryWatchSetIte
     if (!setIterable.isType(SpecSetObject))
         return { ProtocolWatchResult::Unwatchable, { } };
 
-    auto isWatchingAllSetIteratorProtocolWatchpoints = [&] (JSGlobalObject* realm) {
+    auto isWatchingAllSetIteratorProtocolWatchpoints = [&](JSGlobalObject* realm) {
         return realm
             && isWatchingGlobalObjectWatchpoint(realm, realm->setIteratorProtocolWatchpointSet(), LinkerIR::Type::SetIteratorProtocolWatchpointSet)
             // FIXME: Is this necessary? Why would set iterator care about indexed getters on a prototype?
@@ -2113,7 +2227,7 @@ std::pair<Graph::ProtocolWatchResult, RegisteredStructure> Graph::tryWatchSetIte
         // FIXME: Express these per-structure conditions as an ObjectPropertyConditionSet and watch it
         // through watchConditions() instead. Rewriting the conditions by hand for every protocol is
         // error prone, especially if the set of conditions ever changes.
-        setIterable.m_structure.forEach([&] (const RegisteredStructure& structure) {
+        setIterable.m_structure.forEach([&](const RegisteredStructure& structure) {
             ASSERT(structure->typeInfo().type() == JSSetType);
             // A set spanning several realms is fine so long as every one of them is watched.
             JSGlobalObject* realm = structure->realm();
@@ -2125,7 +2239,7 @@ std::pair<Graph::ProtocolWatchResult, RegisteredStructure> Graph::tryWatchSetIte
                 && structure->hasMonoProto()
                 && structure->storedPrototype() == originalSetStructure->storedPrototype()
                 && !structure->isDictionary()
-                && structure->getConcurrently(m_vm.propertyNames->iteratorSymbol.impl()) == invalidOffset;
+                && structure->getConcurrently(Identifiers::iteratorSymbol().impl()) == invalidOffset;
         });
 
         if (allGood)
@@ -2189,21 +2303,21 @@ void Graph::freeDFGIRAfterLowering()
     m_controlEquivalenceAnalysis = nullptr;
 }
 
-const BoyerMooreHorspoolTable<uint8_t>* Graph::tryAddStringSearchTable8(const String& string)
+const BoyerMooreHorspoolTable<uint8_t>* Graph::tryAddStringSearchTable8(StringImpl* string)
 {
     constexpr unsigned minPatternLength = 9;
-    if (string.length() > BoyerMooreHorspoolTable<uint8_t>::maxPatternLength)
+    if (length(string) > BoyerMooreHorspoolTable<uint8_t>::maxPatternLength)
         return nullptr;
-    if (string.length() < minPatternLength)
+    if (length(string) < minPatternLength)
         return nullptr;
     return m_stringSearchTable8.ensure(string, [&]() {
         return makeUnique<BoyerMooreHorspoolTable<uint8_t>>(string);
     }).iterator->value.get();
 }
 
-const ConcatKeyAtomStringCache* Graph::tryAddConcatKeyAtomStringCache(const String& s0, const String& s1, ConcatKeyAtomStringCache::Mode mode)
+const ConcatKeyAtomStringCache* Graph::tryAddConcatKeyAtomStringCache(StringImpl* s0, StringImpl* s1, ConcatKeyAtomStringCache::Mode mode)
 {
-    if ((s0.length() + s1.length()) > ConcatKeyAtomStringCache::maxStringLengthForCache)
+    if ((length(s0) + length(s1)) > ConcatKeyAtomStringCache::maxStringLengthForCache)
         return nullptr;
     m_concatKeyAtomStringCaches.append(makeUnique<ConcatKeyAtomStringCache>(m_codeBlock, mode));
     return m_concatKeyAtomStringCaches.last().get();
@@ -2249,7 +2363,7 @@ void Graph::appendIonGraphPass(const String& passName)
         return;
 
     auto pass = JSON::Object::create();
-    pass->setString("name"_s, makeString("DFG: "_s, passName));
+    pass->setString("name"_s, makeString("DFG: "_s, passName).releaseImpl());
     {
         auto ionGraph = JSON::Object::create();
         auto ionBlocks = JSON::Array::create();
@@ -2333,9 +2447,9 @@ void Graph::appendIonGraphPass(const String& passName)
     m_ionGraphPasses->pushObject(pass);
 }
 
-UncheckedKeyHashMap<Node*, uint32_t> Graph::collectIRDumpDebugInfo(IRDumpDebugInfo& debugInfo)
+HashMap<Node*, uint32_t> Graph::collectIRDumpDebugInfo(IRDumpDebugInfo& debugInfo)
 {
-    UncheckedKeyHashMap<Node*, uint32_t> nodeToLineIndex;
+    HashMap<Node*, uint32_t> nodeToLineIndex;
     for (BlockIndex blockIndex = 0; blockIndex < numBlocks(); ++blockIndex) {
         auto* block = this->block(blockIndex);
         if (!block)
@@ -2351,7 +2465,7 @@ UncheckedKeyHashMap<Node*, uint32_t> Graph::collectIRDumpDebugInfo(IRDumpDebugIn
     return nodeToLineIndex;
 }
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 

@@ -33,6 +33,7 @@
 #include "SWServerWorker.h"
 #include "ServiceWorkerTypes.h"
 #include "ServiceWorkerUpdateViaCache.h"
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/Vector.h>
 
@@ -235,6 +236,15 @@ void SWServerRegistration::clear()
 {
     RELEASE_LOG(ServiceWorker, "SWServerRegistration::clear %" PRIu64, identifier().toUInt64());
 
+    terminateWorkersForServiceWorkerPageDisconnect();
+    notifyClientsOfControllerChange();
+
+    // Remove scope to registration map[scopeString].
+    protect(server())->removeRegistration(identifier());
+}
+
+void SWServerRegistration::terminateWorkersForServiceWorkerPageDisconnect()
+{
     if (RefPtr preInstallationWorker = m_preInstallationWorker) {
         ASSERT(preInstallationWorker->state() == ServiceWorkerState::Parsed);
         preInstallationWorker->terminate();
@@ -263,11 +273,6 @@ void SWServerRegistration::clear()
         updateWorkerState(*waitingWorker, ServiceWorkerState::Redundant);
     if (activeWorker)
         updateWorkerState(*activeWorker, ServiceWorkerState::Redundant);
-
-    notifyClientsOfControllerChange();
-
-    // Remove scope to registration map[scopeString].
-    protect(server())->removeRegistration(identifier());
 }
 
 // https://w3c.github.io/ServiceWorker/#try-activate-algorithm
@@ -431,12 +436,14 @@ std::optional<ExceptionData> SWServerRegistration::setNavigationPreloadHeaderVal
 
 void SWServerRegistration::addCookieChangeSubscriptions(Vector<CookieChangeSubscription>&& subscriptions)
 {
-    m_cookieChangeSubscriptions.addAll(WTF::move(subscriptions));
+    for (auto& subscription : borrow(subscriptions))
+        m_cookieChangeSubscriptions.add(WTF::move(subscription));
 }
 
 void SWServerRegistration::removeCookieChangeSubscriptions(Vector<CookieChangeSubscription>&& subscriptions)
 {
-    m_cookieChangeSubscriptions.removeAll(subscriptions);
+    for (auto& subscription : borrow(subscriptions))
+        m_cookieChangeSubscriptions.remove(subscription);
 }
 
 Vector<CookieChangeSubscription> SWServerRegistration::cookieChangeSubscriptions() const

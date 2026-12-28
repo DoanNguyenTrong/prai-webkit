@@ -41,18 +41,17 @@ class WebExtensionAPIWebPageNamespace : public WebExtensionAPIObject, public JSW
     WEB_EXTENSION_DECLARE_JS_WRAPPER_CLASS(WebExtensionAPIWebPageNamespace, webPageNamespace, browser);
 
 public:
-#if PLATFORM(COCOA)
     bool isPropertyAllowed(const ASCIILiteral& propertyName, WebPage*);
-
-    WebExtensionAPIWebPageRuntime& runtime() const;
+#if PLATFORM(COCOA)
+    WebExtensionAPIWebPageRuntime& runtime() LIFETIME_BOUND;
 #endif
-    WebExtensionAPITest& test();
+    WebExtensionAPITest& test() LIFETIME_BOUND;
 
 private:
 #if PLATFORM(COCOA)
     mutable RefPtr<WebExtensionAPIWebPageRuntime> m_runtime;
 #endif
-    RefPtr<WebExtensionAPITest> m_test;
+    const RefPtr<WebExtensionAPITest> m_test;
 };
 
 } // namespace WebKit

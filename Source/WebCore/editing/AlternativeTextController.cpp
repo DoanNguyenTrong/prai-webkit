@@ -29,7 +29,6 @@
 
 #include "BoundaryPointInlines.h"
 #include "Document.h"
-#include "DocumentEventLoop.h"
 #include "DocumentFragment.h"
 #include "DocumentMarkerController.h"
 #include "DocumentMarkers.h"
@@ -39,7 +38,6 @@
 #include "Editor.h"
 #include "EditorClient.h"
 #include "Element.h"
-#include "EventLoop.h"
 #include "FloatQuad.h"
 #include "FrameDestructionObserverInlines.h"
 #include "HTMLElement.h"
@@ -50,12 +48,14 @@
 #include "Range.h"
 #include "RenderedDocumentMarker.h"
 #include "SpellingCorrectionCommand.h"
+#include "TaskSource.h"
 #include "TextCheckerClient.h"
 #include "TextCheckingHelper.h"
 #include "TextEvent.h"
 #include "TextIterator.h"
 #include "VisibleUnits.h"
 #include "markup.h"
+#include <wtf/Borrow.h>
 #include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -65,7 +65,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(AlternativeTextController);
 
 #if USE(DICTATION_ALTERNATIVES) || USE(AUTOCORRECTION_PANEL)
 
-constexpr OptionSet<DocumentMarkerType> NODELETE markerTypesForAppliedDictationAlternative()
+NODELETE constexpr OptionSet<DocumentMarkerType> markerTypesForAppliedDictationAlternative()
 {
     return DocumentMarkerType::SpellCheckingExemption;
 }
@@ -89,9 +89,10 @@ static bool markersHaveIdenticalDescription(const Vector<WeakPtr<RenderedDocumen
     if (markers.isEmpty())
         return true;
 
-    const String& description = markers[0]->description();
+    Borrow borrowedMarkers = markers;
+    const String& description = borrowedMarkers[0]->description();
     for (size_t i = 1; i < markers.size(); ++i) {
-        if (description != markers[i]->description())
+        if (description != borrowedMarkers[i]->description())
             return false;
     }
     return true;
@@ -121,7 +122,7 @@ void AlternativeTextController::startAlternativeTextUITimer(AlternativeTextType 
     if (type == AlternativeTextType::Correction)
         m_rangeWithAlternative = std::nullopt;
     m_type = type;
-    m_timer = protect(protect(m_document)->eventLoop())->scheduleTask(correctionPanelTimerInterval, TaskSource::UserInteraction, [weakThis = WeakPtr { *this }] {
+    m_timer = protect(m_document)->scheduleTask(correctionPanelTimerInterval, TaskSource::UserInteraction, [weakThis = WeakPtr { *this }] {
         if (CheckedPtr checkedThis = weakThis.get())
             checkedThis->timerFired();
     });
@@ -178,7 +179,7 @@ bool AlternativeTextController::isSpellingMarkerAllowed(const SimpleRange& missp
 
 void AlternativeTextController::show(const SimpleRange& rangeToReplace, const String& replacement)
 {
-    auto boundingBox = rootViewRectForRange(rangeToReplace);
+    auto boundingBox = mainFrameViewRectForRange(rangeToReplace);
     if (boundingBox.isEmpty())
         return;
     m_originalText = plainText(rangeToReplace);
@@ -186,12 +187,8 @@ void AlternativeTextController::show(const SimpleRange& rangeToReplace, const St
     m_details = replacement;
     m_isActive = true;
 
-    if (!m_document->frame())
-        return;
-    FrameIdentifier rootFrameID = m_document->frame()->rootFrame().frameID();
-
     if (CheckedPtr client = alternativeTextClient(); client)
-        client->showCorrectionAlternative(m_type, boundingBox, m_originalText, replacement, { }, rootFrameID);
+        client->showCorrectionAlternative(m_type, boundingBox, m_originalText, replacement, { });
 }
 
 void AlternativeTextController::handleCancelOperation()
@@ -273,7 +270,7 @@ void AlternativeTextController::timerFired()
         VisiblePosition p = startOfWord(start, WordSide::LeftWordIfOnBoundary);
         VisibleSelection adjacentWords = VisibleSelection(p, start);
         auto adjacentWordRange = adjacentWords.toNormalizedRange();
-        document->editor().markAllMisspellingsAndBadGrammarInRanges({ TextCheckingType::Spelling, TextCheckingType::Replacement, TextCheckingType::ShowCorrectionPanel }, adjacentWordRange, adjacentWordRange, std::nullopt);
+        protect(document->editor())->markAllMisspellingsAndBadGrammarInRanges({ TextCheckingType::Spelling, TextCheckingType::Replacement, TextCheckingType::ShowCorrectionPanel }, adjacentWordRange, adjacentWordRange, std::nullopt);
     }
         break;
     case AlternativeTextType::Reversion: {
@@ -284,14 +281,11 @@ void AlternativeTextController::timerFired()
             break;
         m_isActive = true;
         m_originalText = plainText(*m_rangeWithAlternative);
-        auto boundingBox = rootViewRectForRange(*m_rangeWithAlternative);
+        auto boundingBox = mainFrameViewRectForRange(*m_rangeWithAlternative);
         if (!boundingBox.isEmpty()) {
-            if (!m_document->frame())
-                return;
-            FrameIdentifier rootFrameID = m_document->frame()->rootFrame().frameID();
             if (CheckedPtr client = alternativeTextClient()) {
                 removeMarkers(*m_rangeWithAlternative, { DocumentMarkerType::CorrectionIndicator });
-                client->showCorrectionAlternative(m_type, boundingBox, m_originalText, replacementString, { }, rootFrameID);
+                client->showCorrectionAlternative(m_type, boundingBox, m_originalText, replacementString, { });
             }
         }
     }
@@ -319,13 +313,10 @@ void AlternativeTextController::timerFired()
         String topSuggestion = suggestions.first();
         suggestions.removeAt(0);
         m_isActive = true;
-        auto boundingBox = rootViewRectForRange(*m_rangeWithAlternative);
+        auto boundingBox = mainFrameViewRectForRange(*m_rangeWithAlternative);
         if (!boundingBox.isEmpty()) {
-            if (!m_document->frame())
-                return;
-            FrameIdentifier rootFrameID = m_document->frame()->rootFrame().frameID();
             if (CheckedPtr client = alternativeTextClient())
-                client->showCorrectionAlternative(m_type, boundingBox, m_originalText, topSuggestion, suggestions, rootFrameID);
+                client->showCorrectionAlternative(m_type, boundingBox, m_originalText, topSuggestion, suggestions);
         }
     }
         break;
@@ -335,7 +326,7 @@ void AlternativeTextController::timerFired()
         if (!m_rangeWithAlternative)
             return;
         auto dictationContext = std::get<DictationContext>(m_details);
-        auto boundingBox = rootViewRectForRange(*m_rangeWithAlternative);
+        auto boundingBox = mainFrameViewRectForRange(*m_rangeWithAlternative);
         m_isActive = true;
         if (!boundingBox.isEmpty()) {
             if (CheckedPtr client = alternativeTextClient())
@@ -409,13 +400,13 @@ bool AlternativeTextController::isAutomaticSpellingCorrectionEnabled()
     return canEnableAutomaticSpellingCorrection();
 }
 
-FloatRect AlternativeTextController::rootViewRectForRange(const SimpleRange& range) const
+FloatRect AlternativeTextController::mainFrameViewRectForRange(const SimpleRange& range) const
 {
     RefPtr view = m_document->view();
     if (!view)
         return { };
-    return view->contentsToRootView(unitedBoundingBoxes(RenderObject::absoluteTextQuads(range)));
-}        
+    return view->contentsToMainFrameView(enclosingIntRect(unitedBoundingBoxes(RenderObject::absoluteTextQuads(range))));
+}
 
 void AlternativeTextController::respondToChangedSelection(const VisibleSelection& oldSelection)
 {
@@ -457,7 +448,7 @@ void AlternativeTextController::respondToChangedSelection(const VisibleSelection
     if (!markers)
         return;
 
-    for (auto& marker : markers->markersFor(*node, DocumentMarkerType::Grammar)) {
+    for (CheckedPtr marker : markers->markersFor(*node, DocumentMarkerType::Grammar)) {
         // Grammar markers take precedence.
         ASSERT(marker);
         if (respondToMarkerAtEndOfWord(*marker, position)) {
@@ -473,7 +464,7 @@ void AlternativeTextController::respondToChangedSelection(const VisibleSelection
     if (!handled) {
         Position selectionDeepPosition = selectionPosition.deepEquivalent();
         if (selectionDeepPosition.anchorType() == Position::PositionIsOffsetInAnchor && selectionDeepPosition.containerNode() == node.get()) {
-            for (auto& marker : markers->markersFor(*node, DocumentMarkerType::Grammar)) {
+            for (CheckedPtr marker : markers->markersFor(*node, DocumentMarkerType::Grammar)) {
                 if (static_cast<int>(marker->startOffset()) < selectionDeepPosition.offsetInContainerNode()
                     && selectionDeepPosition.offsetInContainerNode() < static_cast<int>(marker->endOffset())) {
                     if (respondToMarkerAtEndOfWord(*marker, makeContainerOffsetPosition(node.copyRef(), marker->endOffset())))
@@ -485,7 +476,7 @@ void AlternativeTextController::respondToChangedSelection(const VisibleSelection
     }
 
     if (!handled) {
-        for (auto& marker : markers->markersFor(*node, DocumentMarker::allMarkers() - DocumentMarkerType::Grammar)) {
+        for (CheckedPtr marker : markers->markersFor(*node, DocumentMarker::allMarkers() - DocumentMarkerType::Grammar)) {
             // Now handle all other markers.
             ASSERT(marker);
             if (respondToMarkerAtEndOfWord(*marker, position)) {
@@ -554,7 +545,7 @@ void AlternativeTextController::recordSpellcheckerResponseForModifiedCorrection(
     if (CheckedPtr client = alternativeTextClient()) {
         // Spelling corrected text has been edited. We need to determine whether user has reverted it to original text or
         // edited it to something else, and notify spellchecker accordingly.
-        if (markersHaveIdenticalDescription(correctedOnceMarkers) && correctedOnceMarkers[0]->description() == corrected)
+        if (markersHaveIdenticalDescription(correctedOnceMarkers) && borrow(correctedOnceMarkers)[0]->description() == corrected)
             client->recordAutocorrectionResponse(AutocorrectionResponse::Reverted, corrected, correction);
         else
             client->recordAutocorrectionResponse(AutocorrectionResponse::Edited, corrected, correction);
@@ -637,7 +628,7 @@ bool AlternativeTextController::shouldStartTimerFor(const WebCore::DocumentMarke
     }
 }
 
-bool AlternativeTextController::respondToMarkerAtEndOfWord(DocumentMarker& marker, const Position& endOfWordPosition)
+bool AlternativeTextController::respondToMarkerAtEndOfWord(RenderedDocumentMarker& marker, const Position& endOfWordPosition)
 {
     if (!shouldStartTimerFor(marker, endOfWordPosition.offsetInContainerNode()))
         return false;
@@ -811,7 +802,7 @@ void AlternativeTextController::applyDictationAlternative(const String& alternat
     auto selection = editor->selectedRange();
     if (!selection || !editor->shouldInsertText(alternativeString, *selection, EditorInsertAction::Pasted))
         return;
-    for (auto& marker : protect(selection->startContainer().document().markers())->markersInRange(*selection, DocumentMarkerType::DictationAlternatives))
+    for (auto& marker : protect(protect(protect(selection->startContainer())->document())->markers())->markersInRange(*selection, DocumentMarkerType::DictationAlternatives))
         removeDictationAlternativesForMarker(*marker);
     applyAlternativeTextToRange(*selection, alternativeString, AlternativeTextType::DictationAlternatives, markerTypesForAppliedDictationAlternative());
 #else

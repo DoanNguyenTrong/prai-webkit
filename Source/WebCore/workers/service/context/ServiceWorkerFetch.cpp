@@ -26,13 +26,16 @@
 #include "config.h"
 #include "ServiceWorkerFetch.h"
 
+#include "CachedResourceRequestInitiatorTypes.h"
 #include "CrossOriginAccessControl.h"
 #include "EventNames.h"
 #include "FetchEvent.h"
 #include "FetchRequest.h"
 #include "FetchResponse.h"
+#include "JSDOMConvertInterface.h"
 #include "JSDOMPromise.h"
 #include "JSDOMPromiseDeferred.h"
+#include "JSFetchResponse.h"
 #include "MIMETypeRegistry.h"
 #include "ResourceRequest.h"
 #include "ScriptExecutionContextIdentifier.h"
@@ -41,12 +44,10 @@
 #include "ServiceWorkerThread.h"
 #include "WorkerGlobalScope.h"
 
-namespace WebCore {
+namespace WebCore::ServiceWorkerFetch {
 
-namespace ServiceWorkerFetch {
-
-// https://fetch.spec.whatwg.org/#http-fetch step 5.5
-static inline ResourceError validateResponse(const ResourceResponse& response, FetchOptions::Mode mode, FetchOptions::Redirect redirect)
+// https://fetch.spec.whatwg.org/commit-snapshots/586cd2a44c2a865b37c166dc0740f3fb8bb220d6/#concept-http-fetch step 5.7
+ResourceError validateResponse(const ResourceResponse& response, FetchOptionsMode mode, FetchOptionsRedirect redirect)
 {
     if (response.type() == ResourceResponse::Type::Error)
         return ResourceError { errorDomainWebKitInternal, 0, response.url(), "Response served by service worker is an error"_s, ResourceError::Type::General, ResourceError::IsSanitized::Yes };
@@ -67,8 +68,9 @@ static inline ResourceError validateResponse(const ResourceResponse& response, F
     return { };
 }
 
-static void processResponse(Ref<Client>&& client, Expected<Ref<FetchResponse>, std::optional<ResourceError>>&& result, FetchOptions::Mode mode, FetchOptions::Redirect redirect, const URL& requestURL, CertificateInfo&& certificateInfo, DeferredPromise& promise)
+static void processResponse(Ref<Client>&& clientMoveIn, std::expected<Ref<FetchResponse>, std::optional<ResourceError>>&& result, FetchOptions::Mode mode, FetchOptions::Redirect redirect, const URL& requestURL, CertificateInfo&& certificateInfo, DeferredPromise& promise)
 {
+    Ref client = WTF::move(clientMoveIn);
     if (!result.has_value()) {
         auto& error = result.error();
         if (!error) {
@@ -107,6 +109,8 @@ static void processResponse(Ref<Client>&& client, Expected<Ref<FetchResponse>, s
     // As per https://fetch.spec.whatwg.org/#main-fetch step 9, copy request's url list in response's url list if empty.
     if (resourceResponse.url().isNull())
         resourceResponse.setURL(URL { requestURL });
+    // FIXME: The Cache API only stores the last URL of a response's URL list, so a redirected response from it gets the request's URL.
+    auto& firstResponseURL = response->firstURL().isNull() ? requestURL : response->firstURL();
 
     if (resourceResponse.isRedirection() && resourceResponse.httpHeaderFields().contains(HTTPHeaderName::Location)) {
         client->didReceiveRedirection(resourceResponse);
@@ -125,7 +129,7 @@ static void processResponse(Ref<Client>&& client, Expected<Ref<FetchResponse>, s
             resourceResponse.setCertificateInfo(WTF::move(certificateInfo));
     }
 
-    client->didReceiveResponse(WTF::move(resourceResponse));
+    client->didReceiveResponse(WTF::move(resourceResponse), firstResponseURL);
 
     if (response->isBodyReceivedByChunk()) {
         client->setCancelledCallback([response = WeakPtr { response.get() }] {
@@ -159,8 +163,9 @@ static void processResponse(Ref<Client>&& client, Expected<Ref<FetchResponse>, s
     });
 }
 
-void dispatchFetchEvent(Ref<Client>&& client, ServiceWorkerGlobalScope& globalScope, ResourceRequest&& request, String&& referrer, FetchOptions&& options, SWServerConnectionIdentifier connectionIdentifier, FetchIdentifier fetchIdentifier, bool isServiceWorkerNavigationPreloadEnabled, String&& clientIdentifier, String&& resultingClientIdentifier)
+void dispatchFetchEvent(Ref<Client>&& clientMoveIn, ServiceWorkerGlobalScope& globalScope, ResourceRequest&& request, String&& referrer, FetchOptions&& options, SWServerConnectionIdentifier connectionIdentifier, FetchIdentifier fetchIdentifier, bool isServiceWorkerNavigationPreloadEnabled, String&& clientIdentifier, String&& resultingClientIdentifier)
 {
+    Ref client = WTF::move(clientMoveIn);
     auto requestHeaders = FetchHeaders::create(FetchHeaders::Guard::Immutable, HTTPHeaderMap { request.httpHeaderFields() });
 
     FetchOptions::Mode mode = options.mode;
@@ -175,7 +180,9 @@ void dispatchFetchEvent(Ref<Client>&& client, ServiceWorkerGlobalScope& globalSc
 
     RefPtr formData = request.httpBody();
     std::optional<FetchBody> body;
+    bool isPendingStream = false;
     if (formData && !formData->isEmpty()) {
+        isPendingStream = formData->isPendingStream();
         body = FetchBody::fromFormData(globalScope, formData.releaseNonNull());
         if (!body) {
             client->didNotHandle();
@@ -223,23 +230,42 @@ void dispatchFetchEvent(Ref<Client>&& client, ServiceWorkerGlobalScope& globalSc
     event->onResponse([client, mode, redirect, requestURL, certificateInfo = WTF::move(certificateInfo), deferredPromise]<typename Result> (Result&& result) mutable {
         processResponse(WTF::move(client), std::forward<Result>(result), mode, redirect, requestURL, WTF::move(certificateInfo), deferredPromise.get());
     });
-
     globalScope.dispatchEvent(event);
 
     if (!event->respondWithEntered()) {
-        if (event->defaultPrevented()) {
-            ResourceError error { errorDomainWebKitInternal, 0, requestURL, "Fetch event was canceled"_s, ResourceError::Type::General, ResourceError::IsSanitized::Yes };
+        auto errorCallback = [&](ResourceError&& error) {
             client->didFail(error);
             deferredPromise->reject(Exception { ExceptionCode::NetworkError });
+        };
+        if (event->defaultPrevented()) {
+            errorCallback({ errorDomainWebKitInternal, 0, requestURL, "Fetch event was canceled"_s, ResourceError::Type::General, ResourceError::IsSanitized::Yes });
             return;
         }
-        client->didNotHandle();
-        deferredPromise->resolve();
+
+        Ref eventRequest = event->request();
+        bool isHandled = false;
+        if (isPendingStream) {
+            if (eventRequest->isDisturbed()) {
+                errorCallback({ errorDomainWebKitInternal, 0, requestURL, "Fetch request body is disturbed"_s, ResourceError::Type::General, ResourceError::IsSanitized::Yes });
+                return;
+            }
+            if (eventRequest->hasClonedReadableStream()) {
+                auto [promise, deferred] = createPromiseAndWrapper(jsDOMGlobalObject);
+                FetchResponse::fetch(globalScope, eventRequest.get(), [deferred = DOMPromiseDeferred<IDLInterface<FetchResponse>> { WTF::move(deferred) }](auto&& result) mutable {
+                    deferred.settle(WTF::move(result));
+                }, cachedResourceRequestInitiatorTypes().fetch);
+                event->processRespondWithPromise(WTF::move(promise));
+                isHandled = true;
+            }
+        }
+        if (!isHandled) {
+            eventRequest->markAsUnhandled();
+            client->didNotHandle();
+            deferredPromise->resolve();
+        }
     }
 
     globalScope.updateExtendedEventsSet(event.ptr());
 }
 
-} // namespace ServiceWorkerFetch
-
-} // namespace WebCore
+} // namespace WebCore::ServiceWorkerFetch

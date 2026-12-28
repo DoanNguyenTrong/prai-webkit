@@ -30,6 +30,7 @@
 #include <string.h>
 #include <wtf/Vector.h>
 #include <wtf/WTFProcess.h>
+#include <wtf/posix/POSIXExtras.h>
 #include <wtf/text/StringBuilder.h>
 
 #if OS(WINDOWS)
@@ -78,7 +79,7 @@ void StopWatch::stop()
     m_stopTime = MonotonicTime::now();
 }
 
-long NODELETE StopWatch::getElapsedMS()
+NODELETE long StopWatch::getElapsedMS()
 {
     return (m_stopTime - m_startTime).millisecondsAs<long>();
 }
@@ -299,7 +300,7 @@ static RegExp* parseRegExpLine(VM& vm, char* line, int lineLength, const char** 
         return nullptr;
     }
 
-    RegExp* r = RegExp::create(vm, pattern.toString(), flags.value());
+    RegExp* r = RegExp::create(vm, pattern.toString().impl(), flags.value());
     if (!r->isValid()) {
         *regexpError = r->errorMessage();
         return nullptr;
@@ -393,10 +394,10 @@ static bool runFromFiles(GlobalObject* globalObject, const Vector<String>& files
 
     bool success = true;
     for (size_t i = 0; i < files.size(); i++) {
-        FILE* testCasesFile = fopen(files[i].utf8().data(), "rb");
+        FILE* testCasesFile = posixFopen(makeUTF8CString(files[i]), "rb"_s);
 
         if (!testCasesFile) {
-            printf("Unable to open test data file \"%s\"\n", files[i].utf8().data());
+            SAFE_PRINTF("Unable to open test data file \"%s\"\n", files[i]);
             continue;
         }
             

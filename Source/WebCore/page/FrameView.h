@@ -30,10 +30,10 @@
 
 namespace WebCore {
 
+class FloatQuad;
 class Frame;
 class RenderElement;
 enum class FrameOwnerElementAppearance : uint8_t;
-enum class RenderAsTextFlag : uint16_t;
 
 class FrameView : public ScrollView {
     WTF_MAKE_TZONE_ALLOCATED(FrameView);
@@ -41,7 +41,6 @@ class FrameView : public ScrollView {
 public:
     enum class Type : bool { Local, Remote };
     virtual Type viewType() const = 0;
-    virtual void writeRenderTreeAsText(TextStream&, OptionSet<RenderAsTextFlag>) = 0;
     virtual Frame& frame() const = 0;
 
     WEBCORE_EXPORT int headerHeight() const final;
@@ -118,7 +117,35 @@ public:
     IntRect convertFromContainingView(const IntRect&) const final;
     FloatRect convertFromContainingView(const FloatRect&) const final;
 
+    // Site-isolation-aware coordinate conversions. Unlike Widget::convertFromRootView and
+    // ScrollView::rootViewToContents, these follow the frame tree even across process boundaries
+    // (Widget::m_parent is not populated for a RemoteFrameView when Site Isolation is enabled) and
+    // apply any CSS transforms on the intervening frame-owner elements. "RootView" here is the
+    // coordinate space of the top-level (main) frame's view; for a same-process frame tree these are
+    // equivalent to the plain convertFromRootView / rootViewToContents.
+    WEBCORE_EXPORT FloatPoint convertFromRootViewAcrossIsolatedFrames(FloatPoint) const;
+    WEBCORE_EXPORT FloatRect convertFromRootViewAcrossIsolatedFrames(FloatRect) const;
+
+    WEBCORE_EXPORT FloatPoint convertToRootViewAcrossIsolatedFrames(FloatPoint) const;
+    WEBCORE_EXPORT FloatRect convertToRootViewAcrossIsolatedFrames(FloatRect) const;
+    WEBCORE_EXPORT FloatQuad convertToRootViewAcrossIsolatedFrames(const FloatQuad&) const;
+    WEBCORE_EXPORT IntRect convertToRootViewAcrossIsolatedFrames(IntRect) const;
+    WEBCORE_EXPORT IntPoint convertToRootViewAcrossIsolatedFrames(IntPoint) const;
+
+    WEBCORE_EXPORT FloatPoint rootViewToContentsAcrossIsolatedFrames(FloatPoint) const;
+    WEBCORE_EXPORT FloatRect rootViewToContentsAcrossIsolatedFrames(FloatRect) const;
+
+    // Similar to contentsToRootView, but also works in Site Isolation mode and will
+    // convert all the way to the main frame.
+    WEBCORE_EXPORT IntRect contentsToMainFrameView(const IntRect&) const;
+    WEBCORE_EXPORT FloatRect contentsToMainFrameView(FloatRect) const;
+    WEBCORE_EXPORT IntPoint contentsToMainFrameView(const IntPoint&) const;
+    WEBCORE_EXPORT FloatPoint contentsToMainFrameView(FloatPoint) const;
+    WEBCORE_EXPORT FloatQuad contentsToMainFrameView(const FloatQuad&) const;
+    template<typename RectType> ViewCoordinateSpaceRect<ViewCoordinateSpace::MainFrameView, RectType> contentsToMainFrameView(const ViewCoordinateSpaceRect<ViewCoordinateSpace::Contents, RectType>& rect) const { return inMainFrameViewSpace(contentsToMainFrameView(rect.raw())); }
+
     WEBCORE_EXPORT virtual LayoutRect layoutViewportRect() const = 0;
+    LayoutRect layoutViewportRectIncludingObscuredInsets() const;
 
     // Computes the visible area of a child frame in this frame as a rectangle.
     // std::nullopt is returned if the child frame is entirely invisible, or

@@ -36,11 +36,12 @@
 #include "WasmLimits.h"
 #include "js/JSWebAssemblyInstance.h"
 #include <span>
+#include <wtf/BitVector.h>
 #include <wtf/CheckedArithmetic.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-namespace JSC { namespace Wasm {
+namespace JSC::Wasm {
 
 class IPIntCallee;
 class MergedProfile;
@@ -50,8 +51,8 @@ namespace BBQJITImpl {
 
 class BBQJIT {
 public:
-    using ErrorType = String;
-    using PartialResult = Expected<void, ErrorType>;
+    using ErrorType = RefPtr<StringImpl>;
+    using PartialResult = std::expected<void, ErrorType>;
     using Address = MacroAssembler::Address;
     using BaseIndex = MacroAssembler::BaseIndex;
     using Imm32 = MacroAssembler::Imm32;
@@ -74,11 +75,6 @@ public:
     static_assert(maxFunctionLocals < 1 << LocalIndexBits);
 
     static constexpr GPRReg wasmScratchGPR = GPRInfo::nonPreservedNonArgumentGPR0; // Scratch registers to hold temporaries in operations.
-#if USE(JSVALUE32_64)
-    static constexpr GPRReg wasmScratchGPR2 = GPRInfo::nonPreservedNonArgumentGPR2;
-#else
-    static constexpr GPRReg wasmScratchGPR2 = InvalidGPRReg;
-#endif
     static constexpr FPRReg wasmScratchFPR = FPRInfo::nonPreservedNonArgumentFPR0;
 
 #if CPU(X86_64)
@@ -87,13 +83,8 @@ public:
     static constexpr GPRReg shiftRCX = InvalidGPRReg;
 #endif
 
-#if USE(JSVALUE64)
     static constexpr GPRReg wasmBaseMemoryPointer = GPRInfo::wasmBaseMemoryPointer;
     static constexpr GPRReg wasmBoundsCheckingSizeRegister = GPRInfo::wasmBoundsCheckingSizeRegister;
-#else
-    static constexpr GPRReg wasmBaseMemoryPointer = InvalidGPRReg;
-    static constexpr GPRReg wasmBoundsCheckingSizeRegister = InvalidGPRReg;
-#endif
 
 public:
     struct Location {
@@ -103,77 +94,68 @@ public:
             Gpr = 2,
             Fpr = 3,
             Global = 4,
-            StackArgument = 5,
-            Gpr2 = 6
+            StackArgument = 5
         };
 
         Location()
             : m_kind(None)
         { }
 
-        static Location NODELETE none();
+        NODELETE static Location none();
 
-        static Location NODELETE fromStack(int32_t stackOffset);
+        NODELETE static Location fromStack(int32_t stackOffset);
 
-        static Location NODELETE fromStackArgument(int32_t stackOffset);
+        NODELETE static Location fromStackArgument(int32_t stackOffset);
 
-        static Location NODELETE fromGPR(GPRReg gpr);
+        NODELETE static Location fromGPR(GPRReg gpr);
 
-        static Location fromGPR2(GPRReg hi, GPRReg lo);
+        NODELETE static Location fromFPR(FPRReg fpr);
 
-        static Location NODELETE fromFPR(FPRReg fpr);
+        NODELETE static Location fromGlobal(int32_t globalOffset);
 
-        static Location NODELETE fromGlobal(int32_t globalOffset);
-
-        static Location NODELETE fromArgumentLocation(ArgumentLocation argLocation, TypeKind type);
+        NODELETE static Location fromArgumentLocation(ArgumentLocation argLocation, TypeKind type);
 
         static bool rangesOverlap(Location a, uint32_t aSize, Location b, uint32_t bSize);
 
-        bool NODELETE isNone() const;
+        NODELETE bool isNone() const;
 
-        bool NODELETE isGPR() const;
+        NODELETE bool isGPR() const;
 
-        bool NODELETE isGPR2() const;
+        NODELETE bool isFPR() const;
 
-        bool NODELETE isFPR() const;
+        NODELETE bool isRegister() const;
 
-        bool NODELETE isRegister() const;
+        NODELETE bool isStack() const;
 
-        bool NODELETE isStack() const;
+        NODELETE bool isStackArgument() const;
 
-        bool NODELETE isStackArgument() const;
+        NODELETE bool isGlobal() const;
 
-        bool NODELETE isGlobal() const;
+        NODELETE bool isMemory() const;
 
-        bool NODELETE isMemory() const;
+        NODELETE int32_t asStackOffset() const;
 
-        int32_t NODELETE asStackOffset() const;
+        NODELETE Address asStackAddress() const;
 
-        Address NODELETE asStackAddress() const;
+        NODELETE int32_t asGlobalOffset() const;
 
-        int32_t NODELETE asGlobalOffset() const;
+        NODELETE Address asGlobalAddress() const;
 
-        Address NODELETE asGlobalAddress() const;
+        NODELETE int32_t asStackArgumentOffset() const;
 
-        int32_t NODELETE asStackArgumentOffset() const;
+        NODELETE Address asStackArgumentAddress() const;
 
-        Address NODELETE asStackArgumentAddress() const;
+        NODELETE Address asAddress() const;
 
-        Address NODELETE asAddress() const;
-
-        GPRReg NODELETE asGPR() const;
-        FPRReg NODELETE asFPR() const;
+        NODELETE GPRReg asGPR() const;
+        NODELETE FPRReg asFPR() const;
         Reg asReg() const { return isGPR() ? Reg(asGPR()) : Reg(asFPR()); }
-
-        GPRReg NODELETE asGPRlo() const;
-
-        GPRReg NODELETE asGPRhi() const;
 
         void dump(PrintStream& out) const;
 
-        bool NODELETE operator==(Location other) const;
+        NODELETE bool operator==(Location other) const;
 
-        Kind NODELETE kind() const;
+        NODELETE Kind kind() const;
 
     private:
         union {
@@ -191,27 +173,21 @@ public:
                 Kind m_padFpr;
                 FPRReg m_fpr;
             };
-            struct {
-                Kind m_padGpr2;
-                GPRReg m_gprhi, m_gprlo;
-            };
         };
     };
 
     static_assert(sizeof(Location) == 4);
 
-    static bool NODELETE isValidValueTypeKind(TypeKind kind);
+    NODELETE static bool isValidValueTypeKind(TypeKind kind);
 
-    static TypeKind NODELETE pointerType();
+    NODELETE static TypeKind pointerType();
 
-    static bool NODELETE isFloatingPointType(TypeKind type);
-
-    static bool typeNeedsGPR2(TypeKind type);
+    NODELETE static bool isFloatingPointType(TypeKind type);
 
 public:
     static uint32_t sizeOfType(TypeKind type);
 
-    static TypeKind NODELETE toValueKind(TypeKind kind);
+    NODELETE static TypeKind toValueKind(TypeKind kind);
 
     class Value {
     public:
@@ -340,11 +316,7 @@ public:
 
         ALWAYS_INLINE static Value fromPointer(void* pointer)
         {
-#if USE(JSVALUE64)
             return fromI64(std::bit_cast<uintptr_t>(pointer));
-#else
-            return fromI32(std::bit_cast<uintptr_t>(pointer));
-#endif
         }
 
         ALWAYS_INLINE static Value fromRef(TypeKind refType, EncodedJSValue ref)
@@ -410,18 +382,11 @@ public:
             : m_kind(None)
         { }
 
-        int32_t asI64hi() const;
-
-        int32_t asI64lo() const;
-
         void dump(PrintStream& out) const;
 
     private:
         union {
             int32_t m_i32;
-            struct {
-                int32_t lo, hi;
-            } m_i32_pair;
             int64_t m_i64;
             float m_f32;
             double m_f64;
@@ -444,10 +409,10 @@ public:
         };
 
         static RegisterBinding none() { return RegisterBinding(); }
-        static RegisterBinding NODELETE fromValue(Value);
-        static RegisterBinding NODELETE scratch();
+        NODELETE static RegisterBinding fromValue(Value);
+        NODELETE static RegisterBinding scratch();
 
-        Value NODELETE toValue() const;
+        NODELETE Value toValue() const;
 
         bool isNone() const { return m_kind == None; }
         bool isValid() const { return m_kind != None; }
@@ -457,7 +422,7 @@ public:
 
         void dump(PrintStream& out) const;
 
-        unsigned NODELETE hash() const;
+        NODELETE unsigned hash() const;
 
         TypeKind m_type { 0 };
         unsigned m_kind : 3 { None };
@@ -650,10 +615,6 @@ public:
                 m_preserved.add(location.asGPR(), IgnoreVectors);
             else if (location.isFPR())
                 m_preserved.add(location.asFPR(), Width::Width128);
-            else if (location.isGPR2()) {
-                m_preserved.add(location.asGPRlo(), IgnoreVectors);
-                m_preserved.add(location.asGPRhi(), IgnoreVectors);
-            }
             initializedPreservedSet(args...);
         }
 
@@ -713,22 +674,11 @@ public:
         }
 
         // This function is intentionally not using implicitSlots since arguments and results should not include implicit slot.
-        Location NODELETE allocateArgumentOrResult(BBQJIT& generator, TypeKind type, unsigned i, RegisterSet& remainingGPRs, RegisterSet& remainingFPRs);
+        NODELETE Location allocateArgumentOrResult(BBQJIT& generator, TypeKind type, unsigned i, RegisterSet& remainingGPRs, RegisterSet& remainingFPRs);
 
         template<typename Stack>
         void flushAtBlockBoundary(BBQJIT& generator, unsigned targetArity, Stack& expressionStack, bool endOfWasmBlock)
         {
-            // First, we flush all locals that were allocated outside of their designated slots in this block.
-            for (unsigned i = 0; i < expressionStack.size(); ++i) {
-                if (expressionStack[i].value().isLocal())
-                    m_touchedLocals.add(expressionStack[i].value().asLocal());
-            }
-            for (LocalOrTempIndex touchedLocal : m_touchedLocals) {
-                Value value = Value::fromLocal(generator.m_localTypes[touchedLocal], touchedLocal);
-                if (generator.locationOf(value).isRegister())
-                    generator.flushValue(value);
-            }
-
             // If we are a catch block, we need to flush the exception value, since it's not represented on the expression stack.
             if (isAnyCatch(*this)) {
                 Value value = generator.exception(*this);
@@ -741,6 +691,20 @@ public:
             for (unsigned i = 0; i < expressionStack.size(); ++i) {
                 Value& value = expressionStack[i].value();
                 int resultIndex = static_cast<int>(i) - static_cast<int>(expressionStack.size() - targetArity);
+
+                if (value.isLocal()) {
+                    Value local = value;
+                    value = Value::fromTemp(local.type(), static_cast<LocalOrTempIndex>(enclosedHeight() + implicitSlots() + i));
+                    Location source = generator.locationOf(local);
+                    bool isPinnedInPlace = generator.isPinnedLocalRegister(source);
+                    if (!(endOfWasmBlock && resultIndex >= 0)) {
+                        generator.emitMove(local, generator.locationOf(value));
+                    } else if (source.isRegister() && !isPinnedInPlace) {
+                        generator.unbind(local, source);
+                        generator.bind(value, source);
+                    } else
+                        generator.emitMove(local, generator.allocate(value));
+                }
 
                 // Next, we turn all constants into temporaries, so they can be given persistent slots on the stack.
                 // If this is the end of the enclosing wasm block, we know we won't need them again, so this can be skipped.
@@ -759,6 +723,12 @@ public:
                         generator.consume(value);
                 }
             }
+
+            // Locals go back to their canonical slots so the paths meeting at the successor agree on
+            // where to find them. A pinned local's register is already the same on every path.
+            generator.flushAllLocals();
+            generator.assertPinnedLocalsAreResident();
+            generator.m_localsOnExpressionStack.clearAll();
         }
 
         template<typename Stack, size_t N>
@@ -834,14 +804,14 @@ public:
             for (unsigned i = 0; i < predecessor.resultLocations().size(); ++i) {
                 unsigned offset = expressionStack.size() - predecessor.resultLocations().size();
                 // Intentionally not using implicitSlots since results should not include implicit slot.
-                expressionStack[i + offset].value() = Value::fromTemp(expressionStack[i + offset].type().kind, predecessor.enclosedHeight() + i);
+                expressionStack[i + offset].value() = Value::fromTemp(expressionStack[i + offset].type().kind(), predecessor.enclosedHeight() + i);
                 generator.bind(expressionStack[i + offset].value(), predecessor.resultLocations()[i]);
             }
         }
 
-        void NODELETE convertIfToBlock();
+        NODELETE void convertIfToBlock();
 
-        void NODELETE convertLoopToBlock();
+        NODELETE void convertLoopToBlock();
 
         void addBranch(Jump jump);
 
@@ -855,20 +825,20 @@ public:
 
         void linkIfBranch(MacroAssembler::AbstractMacroAssemblerType* masm);
 
-        void NODELETE dump(PrintStream& out) const;
+        NODELETE void dump(PrintStream& out) const;
 
-        LocalOrTempIndex NODELETE enclosedHeight() const;
+        NODELETE LocalOrTempIndex enclosedHeight() const;
 
-        unsigned NODELETE implicitSlots() const;
+        NODELETE unsigned implicitSlots() const;
 
-        const Vector<Location, 2>& NODELETE targetLocations() const;
+        NODELETE const Vector<Location, 2>& targetLocations() const LIFETIME_BOUND;
 
-        const Vector<Location, 2>& NODELETE argumentLocations() const;
+        NODELETE const Vector<Location, 2>& argumentLocations() const LIFETIME_BOUND;
 
-        const Vector<Location, 2>& NODELETE resultLocations() const;
+        NODELETE const Vector<Location, 2>& resultLocations() const LIFETIME_BOUND;
 
-        BlockType NODELETE blockType() const;
-        const BlockSignature& NODELETE signature() const;
+        NODELETE BlockType blockType() const;
+        NODELETE const BlockSignature& signature() const LIFETIME_BOUND;
 
         FunctionArgCount branchTargetArity() const;
 
@@ -876,17 +846,17 @@ public:
 
         Type argumentType(unsigned i) const;
 
-        CatchKind NODELETE catchKind() const;
+        NODELETE CatchKind catchKind() const;
 
-        void NODELETE setCatchKind(CatchKind catchKind);
+        NODELETE void setCatchKind(CatchKind catchKind);
 
-        unsigned NODELETE tryStart() const;
+        NODELETE unsigned tryStart() const;
 
-        unsigned NODELETE tryEnd() const;
+        NODELETE unsigned tryEnd() const;
 
-        unsigned NODELETE tryCatchDepth() const;
+        NODELETE unsigned tryCatchDepth() const;
 
-        void NODELETE setTryInfo(unsigned tryStart, unsigned tryEnd, unsigned tryCatchDepth);
+        NODELETE void setTryInfo(unsigned tryStart, unsigned tryEnd, unsigned tryCatchDepth);
 
         struct TryTableTarget {
             CatchKind type;
@@ -898,18 +868,16 @@ public:
 
         void setTryTableTargets(TargetList&&);
 
-        void NODELETE setIfBranch(MacroAssembler::Jump branch);
+        NODELETE void setIfBranch(MacroAssembler::Jump branch);
 
-        void NODELETE setLoopLabel(MacroAssembler::Label label);
+        NODELETE void setLoopLabel(MacroAssembler::Label label);
 
-        const MacroAssembler::Label& NODELETE loopLabel() const;
-
-        void touch(LocalOrTempIndex local);
+        NODELETE const MacroAssembler::Label& loopLabel() const LIFETIME_BOUND;
 
     private:
         friend class BBQJIT;
 
-        void NODELETE fillLabels(CCallHelpers::Label label);
+        NODELETE void fillLabels(CCallHelpers::Label label);
 
         BlockSignature m_signature;
         BlockType m_blockType;
@@ -921,7 +889,6 @@ public:
         MacroAssembler::Label m_loopLabel;
         MacroAssembler::Jump m_ifBranch;
         LocalOrTempIndex m_enclosedHeight; // Height of enclosed expression stack, used as the base for all temporary locations.
-        BitVector m_touchedLocals; // Number of locals allocated to registers in this block.
         unsigned m_tryStart { 0 };
         unsigned m_tryEnd { 0 };
         unsigned m_tryCatchDepth { 0 };
@@ -1087,6 +1054,7 @@ private:
 public:
     // Enable fused branch compare for all platforms
     static constexpr bool shouldFuseBranchCompare = true;
+    static constexpr bool allowsInPlaceStackUpdate = false;
 
     static constexpr bool tierSupportsSIMD() { return true; }
     static constexpr bool validateFunctionBodySize = true;
@@ -1098,7 +1066,7 @@ public:
         return Value::none();
     }
 
-    void NODELETE setParser(FunctionParser<BBQJIT>* parser);
+    NODELETE void setParser(FunctionParser<BBQJIT>* parser);
 
     bool addArguments(const RTT& signature);
 
@@ -1108,7 +1076,7 @@ public:
 
     PartialResult addLocal(Type type, uint32_t numberOfLocals);
 
-    Value NODELETE instanceValue();
+    NODELETE Value instanceValue();
 
     // Tables
     [[nodiscard]] PartialResult addTableGet(unsigned tableIndex, Value index, Value& result);
@@ -1137,9 +1105,9 @@ public:
 
     // Globals
 
-    Value NODELETE topValue(TypeKind type, unsigned offset = 0);
+    NODELETE Value topValue(TypeKind type, unsigned offset = 0);
 
-    Value NODELETE exception(const ControlData& control);
+    NODELETE Value exception(const ControlData& control);
 
     [[nodiscard]] PartialResult getGlobal(uint32_t index, Value& result);
 
@@ -1148,13 +1116,16 @@ public:
 
     [[nodiscard]] PartialResult setGlobal(uint32_t index, Value value);
 
+    void emitZeroExtendAddressOperand(bool is64Bit, Value operand);
+
     // Memory
 
     inline Location emitCheckAndPreparePointer(Value pointer, uint64_t uoffset, uint32_t sizeOfOperation, uint8_t memoryIndex)
     {
-        if (WTF::sumOverflows<uint64_t>(static_cast<uint64_t>(sizeOfOperation), uoffset)) {
+        if (m_info.memory(memoryIndex).doesAccessOverflow(uoffset, sizeOfOperation)) {
             recordJumpToThrowException(ExceptionType::OutOfBoundsMemoryAccess, m_jit.jump());
-            return Location::fromGPR(wasmBaseMemoryPointer);
+            consume(pointer);
+            return Location::fromGPR(wasmScratchGPR);
         }
 
         ScratchScope<1, 0> scratches(*this);
@@ -1184,7 +1155,8 @@ public:
 
             if (sumOverflows<uint64_t>(constantPointer, boundary)) {
                 recordJumpToThrowException(ExceptionType::OutOfBoundsMemoryAccess, m_jit.jump());
-                return Location::fromGPR(wasmBaseMemoryPointer);
+                consume(pointer);
+                return Location::fromGPR(wasmScratchGPR);
             }
 
             pointerLocation = Location::fromGPR(scratches.gpr(0));
@@ -1193,15 +1165,7 @@ public:
             pointerLocation = loadIfNecessary(pointer);
         ASSERT(pointerLocation.isGPR());
 
-#if USE(JSVALUE32_64)
-        ScratchScope<2, 0> globals(*this);
-        GPRReg wasmBaseMemoryPointer = globals.gpr(0);
-        GPRReg wasmBoundsCheckingSizeRegister = globals.gpr(1);
-        loadWebAssemblyGlobalState(wasmBaseMemoryPointer, wasmBoundsCheckingSizeRegister);
-#endif
-
-        // conservatively force bounds checking if memoryIndex != 0
-        switch (memoryIndex ? MemoryMode::BoundsChecking : m_mode) {
+        switch (m_info.memoryModeForAccess(memoryIndex, m_mode)) {
         case MemoryMode::BoundsChecking: {
             // We're not using signal handling only when the memory is not shared.
             // Regardless of signaling, we must check that no memory access exceeds the current memory size.
@@ -1224,7 +1188,7 @@ public:
         }
 
         case MemoryMode::Signaling: {
-            RELEASE_ASSERT(!m_info.memory(memoryIndex).isMemory64());
+            RELEASE_ASSERT_WITH_SECURITY_IMPLICATION(!m_info.memory(memoryIndex).isMemory64());
             // We've virtually mapped 4GiB+redzone for this memory. Only the user-allocated pages are addressable, contiguously in range [0, current],
             // and everything above is mapped PROT_NONE. We don't need to perform any explicit bounds check in the 4GiB range because WebAssembly register
             // memory accesses are 32-bit. However WebAssembly register + offset accesses perform the addition in 64-bit which can push an access above
@@ -1235,7 +1199,7 @@ public:
             // PROT_NONE region, but it's better if we use a smaller immediate because it can codegens better. We know that anything equal to or greater
             // than the declared 'maximum' will trap, so we can compare against that number. If there was no declared 'maximum' then we still know that
             // any access equal to or greater than 4GiB will trap, no need to add the redzone.
-            if (uoffset >= Memory::fastMappedRedzoneBytes()) {
+            if (boundary >= Memory::fastMappedRedzoneBytes()) {
                 uint64_t maximum = m_info.memory(memoryIndex).maximum() ? m_info.memory(memoryIndex).maximum().bytes() : std::numeric_limits<uint32_t>::max();
                 m_jit.zeroExtend32ToWord(pointerLocation.asGPR(), wasmScratchGPR);
                 if (boundary)
@@ -1265,7 +1229,7 @@ public:
     }
 
     template<typename Functor>
-    auto emitCheckAndPrepareAndMaterializePointerApply(Value pointer, uint64_t uoffset, uint32_t sizeOfOperation, uint8_t memoryIndex, Functor&&) -> decltype(auto);
+    auto emitCheckAndPrepareAndMaterializePointerApply(Value pointer, uint64_t uoffset, uint32_t sizeOfOperation, uint8_t memoryIndex, NOESCAPE const Functor&) -> decltype(auto);
 
     static inline uint32_t sizeOfLoadOp(LoadOpType op)
     {
@@ -1317,7 +1281,7 @@ public:
         RELEASE_ASSERT_NOT_REACHED();
     }
 
-    Address materializePointer(Location pointerLocation, uint32_t uoffset);
+    Address materializePointer(Location pointerLocation, uint64_t uoffset, Width accessWidth);
 
     constexpr static const char* LOAD_OP_NAMES[14] = {
         "I32Load", "I64Load", "F32Load", "F64Load",
@@ -1387,10 +1351,10 @@ public:
     Location emitMaterializeAtomicOperand(Value value);
 
     template<typename Functor>
-    void emitAtomicOpGeneric(ExtAtomicOpType op, Address address, GPRReg oldGPR, GPRReg scratchGPR, const Functor& functor);
+    void emitAtomicOpGeneric(ExtAtomicOpType, Address, GPRReg oldGPR, GPRReg scratchGPR, NOESCAPE const Functor&);
 
     template<typename Functor>
-    void emitAtomicOpGeneric(ExtAtomicOpType op, Address address, Location old, Location cur, const Functor& functor);
+    void emitAtomicOpGeneric(ExtAtomicOpType, Address, Location old, Location cur, NOESCAPE const Functor&);
 
     [[nodiscard]] Value emitAtomicLoadOp(ExtAtomicOpType loadOp, Type valueType, Location pointer, uint64_t uoffset);
 
@@ -1432,11 +1396,11 @@ public:
         I64TruncF64U
     };
 
-    TruncationKind NODELETE truncationKind(OpType truncationOp);
+    NODELETE TruncationKind truncationKind(OpType truncationOp);
 
-    TruncationKind NODELETE truncationKind(Ext1OpType truncationOp);
+    NODELETE TruncationKind truncationKind(Ext1OpType truncationOp);
 
-    FloatingPointRange NODELETE lookupTruncationRange(TruncationKind truncationKind);
+    NODELETE FloatingPointRange lookupTruncationRange(TruncationKind truncationKind);
 
     void truncInBounds(TruncationKind truncationKind, Location operandLocation, Location resultLocation, FPRReg scratch1FPR, FPRReg scratch2FPR);
 
@@ -1460,8 +1424,7 @@ public:
     // return the element type
     StorageType getArrayElementType(TypeSignatureIndex typeIndex);
 
-    // This will replace the existing value with a new value. Note that if this is an F32 then the top bits may be garbage but that's ok for our current usage.
-    Value marshallToI64(Value value);
+    Value marshallToInt(Value);
 
     void emitAllocateGCArrayUninitialized(GPRReg result, TypeSignatureIndex typeIndex, ExpressionType size, GPRReg scratchGPR, GPRReg scratchGPR2);
     [[nodiscard]] PartialResult addArrayNew(TypeSignatureIndex typeIndex, ExpressionType size, ExpressionType initValue, ExpressionType& result);
@@ -1481,6 +1444,10 @@ public:
     [[nodiscard]] PartialResult addArrayNewFixed(TypeSignatureIndex typeIndex, ArgumentList& args, ExpressionType& result);
 
     void emitArrayGetPayload(StorageType, GPRReg arrayGPR, GPRReg payloadGPR);
+    void emitZeroExtendI32(Value, GPRReg resultGPR);
+    void emitGetArraySizeWithNullCheck(TypedExpression array, GPRReg lengthGPR);
+    void emitArrayRangeCheck(GPRReg lengthGPR, Value offset, Value size, ExceptionType);
+    void emitArrayElementAddress(StorageType elementType, Value array, Value index, GPRReg resultGPR);
 
     [[nodiscard]] PartialResult addArrayGet(ExtGCOpType arrayGetKind, TypeSignatureIndex typeIndex, TypedExpression arrayref, ExpressionType index, ExpressionType& result);
 
@@ -1970,7 +1937,7 @@ public:
 
     [[nodiscard]] PartialResult addRefIsNull(Value operand, Value& result);
 
-    [[nodiscard]] PartialResult addRefAsNonNull(Value value, Value& result);
+    [[nodiscard]] PartialResult addRefAsNonNull(TypedExpression value, Value& result);
 
     [[nodiscard]] PartialResult addRefEq(Value ref0, Value ref1, Value& result);
 
@@ -1981,13 +1948,13 @@ public:
     // Control flow
     [[nodiscard]] ControlData addTopLevel(BlockSignature&&);
 
-    bool NODELETE hasLoops() const;
+    NODELETE bool hasLoops() const;
 
     MacroAssembler::Label addLoopOSREntrypoint();
 
     [[nodiscard]] PartialResult addBlock(BlockSignature&&, std::span<TypedExpression> args, ControlType& result);
 
-    B3::Type NODELETE toB3Type(Type);
+    NODELETE B3::Type toB3Type(Type);
 
     B3::Type toB3Type(TypeKind);
 
@@ -2031,7 +1998,7 @@ public:
 
     [[nodiscard]] PartialResult addRethrow(unsigned, ControlType& data);
 
-    [[nodiscard]] PartialResult addThrowRef(ExpressionType exception, std::span<TypedExpression>);
+    [[nodiscard]] PartialResult addThrowRef(TypedExpression exception, std::span<TypedExpression>);
 
     void prepareForExceptions();
 
@@ -2061,10 +2028,11 @@ public:
         BranchNotFolded
     };
 
-    [[nodiscard]] BranchFoldResult NODELETE tryFoldFusedBranchCompare(OpType, ExpressionType);
-    [[nodiscard]] Jump emitFusedBranchCompareBranch(OpType, ExpressionType, Location);
+    NODELETE [[nodiscard]] BranchFoldResult tryFoldFusedBranchCompare(OpType, ExpressionType);
+    enum class FusedBranchSense : bool { IfFalse, IfTrue };
+    [[nodiscard]] Jump emitFusedBranchCompareBranch(OpType, ExpressionType, Location, FusedBranchSense = FusedBranchSense::IfFalse);
     [[nodiscard]] BranchFoldResult tryFoldFusedBranchCompare(OpType, ExpressionType, ExpressionType);
-    [[nodiscard]] Jump emitFusedBranchCompareBranch(OpType, ExpressionType, Location, ExpressionType, Location);
+    [[nodiscard]] Jump emitFusedBranchCompareBranch(OpType, ExpressionType, Location, ExpressionType, Location, FusedBranchSense = FusedBranchSense::IfFalse);
 
     [[nodiscard]] PartialResult addFusedBranchCompare(OpType, ControlType& target, ExpressionType, std::span<TypedExpression>);
     [[nodiscard]] PartialResult addFusedBranchCompare(OpType, ControlType& target, ExpressionType, ExpressionType, std::span<TypedExpression>);
@@ -2091,7 +2059,7 @@ public:
 
     void slowPathSpillBindings(const RegisterBindings&);
     void slowPathRestoreBindings(const RegisterBindings&);
-    void NODELETE restoreValuesAfterCall(const CallInformation&);
+    NODELETE void restoreValuesAfterCall(const CallInformation&);
 
     template<size_t N>
     void returnValuesFromCall(Vector<Value, N>& results, const RTT& functionType, const CallInformation&);
@@ -2114,7 +2082,12 @@ public:
 
     [[nodiscard]] PartialResult addUnreachable();
 
-    [[nodiscard]] PartialResult addCrash();
+    NODELETE bool needsPerOpcodeHooks() const
+    {
+        if (m_pcToCodeOriginMapBuilder.didBuildMapping() || !!m_disassembler)
+            return true;
+        return shouldRunAssertionOnlyParserHooks();
+    }
 
     ALWAYS_INLINE void willParseOpcode();
 
@@ -2124,13 +2097,13 @@ public:
 
     // SIMD
 
-    bool NODELETE usesSIMD();
+    NODELETE bool usesSIMD();
 
-    void NODELETE notifyFunctionUsesSIMD();
+    NODELETE void notifyFunctionUsesSIMD();
 
-    PartialResult addSIMDLoad(ExpressionType, uint32_t, ExpressionType&, uint8_t);
+    PartialResult addSIMDLoad(ExpressionType, uint64_t, ExpressionType&, uint8_t);
 
-    PartialResult addSIMDStore(ExpressionType, ExpressionType, uint32_t, uint8_t);
+    PartialResult addSIMDStore(ExpressionType, ExpressionType, uint64_t, uint8_t);
 
     PartialResult addSIMDSplat(SIMDLane, ExpressionType, ExpressionType&);
 
@@ -2140,15 +2113,15 @@ public:
 
     PartialResult addSIMDExtmul(SIMDLaneOperation, SIMDInfo, ExpressionType, ExpressionType, ExpressionType&);
 
-    PartialResult addSIMDLoadSplat(SIMDLaneOperation, ExpressionType, uint32_t, ExpressionType&, uint8_t);
+    PartialResult addSIMDLoadSplat(SIMDLaneOperation, ExpressionType, uint64_t, ExpressionType&, uint8_t);
 
-    PartialResult addSIMDLoadLane(SIMDLaneOperation, ExpressionType, ExpressionType, uint32_t, uint8_t, ExpressionType&, uint8_t);
+    PartialResult addSIMDLoadLane(SIMDLaneOperation, ExpressionType, ExpressionType, uint64_t, uint8_t, ExpressionType&, uint8_t);
 
-    PartialResult addSIMDStoreLane(SIMDLaneOperation, ExpressionType, ExpressionType, uint32_t, uint8_t, uint8_t);
+    PartialResult addSIMDStoreLane(SIMDLaneOperation, ExpressionType, ExpressionType, uint64_t, uint8_t, uint8_t);
 
-    PartialResult addSIMDLoadExtend(SIMDLaneOperation, ExpressionType, uint32_t, ExpressionType&, uint8_t);
+    PartialResult addSIMDLoadExtend(SIMDLaneOperation, ExpressionType, uint64_t, ExpressionType&, uint8_t);
 
-    PartialResult addSIMDLoadPad(SIMDLaneOperation, ExpressionType, uint32_t, ExpressionType&, uint8_t);
+    PartialResult addSIMDLoadPad(SIMDLaneOperation, ExpressionType, uint64_t, ExpressionType&, uint8_t);
 
     void materializeVectorConstant(v128_t, Location);
 
@@ -2175,20 +2148,22 @@ public:
     PartialResult addSIMDRelaxedFMA(SIMDLaneOperation, SIMDInfo, ExpressionType, ExpressionType, ExpressionType, ExpressionType&);
 
     void dump(const ControlStack&, const Stack*);
-    void NODELETE didFinishParsingLocals();
-    void NODELETE didPopValueFromStack(ExpressionType, ASCIILiteral);
+    void didFinishParsingLocals();
+    NODELETE void didPopValueFromStack(ExpressionType, ASCIILiteral);
 
     void finalize();
 
-    Vector<UnlinkedHandlerInfo>&& NODELETE takeExceptionHandlers();
-    FixedBitVector&& NODELETE takeDirectCallees();
-    Vector<CCallHelpers::Label>&& NODELETE takeCatchEntrypoints();
+    NODELETE Vector<UnlinkedHandlerInfo>&& takeExceptionHandlers();
+    NODELETE FixedBitVector&& takeDirectCallees();
+    NODELETE Vector<CCallHelpers::Label>&& takeCatchEntrypoints();
     Box<PCToCodeOriginMapBuilder> takePCToCodeOriginMapBuilder();
 
     std::unique_ptr<BBQDisassembler> takeDisassembler();
 
+    NODELETE const RegisterAtOffsetList& calleeSaveRegisters() const LIFETIME_BOUND { return m_calleeSaves; }
+
 private:
-    static bool NODELETE isScratch(Location);
+    NODELETE static bool isScratch(Location);
 
     void emitStoreConst(Value constant, Location dst);
     void emitStoreConst(StorageType, Value constant, BaseIndex dst);
@@ -2225,15 +2200,12 @@ private:
     using ShuffleStatus = CCallHelpers::ShuffleStatus;
 
     template<size_t N, typename OverflowHandler>
-    void emitShuffleMove(Vector<Value, N, OverflowHandler>& srcVector, Vector<Location, N, OverflowHandler>& dstVector, Vector<ShuffleStatus, N, OverflowHandler>& statusVector, unsigned index);
-
-    template<size_t N, typename OverflowHandler>
     void emitShuffle(Vector<Value, N, OverflowHandler>& srcVector, Vector<Location, N, OverflowHandler>& dstVector);
 
-    ControlData& NODELETE currentControlData();
+    NODELETE ControlData& currentControlData();
 
-    void NODELETE setLRUKey(Location, LocalOrTempIndex key);
-    void NODELETE increaseLRUKey(Location);
+    NODELETE void setLRUKey(Location, LocalOrTempIndex key);
+    NODELETE void increaseLRUKey(Location);
     uint32_t nextLRUKey() { return ++m_lastUseTimestamp; }
 
     Location bind(Value);
@@ -2242,14 +2214,17 @@ private:
 
     Location allocateWithHint(Value, Location hint);
 
-    Location NODELETE locationOfWithoutBinding(Value);
+    NODELETE Location locationOfWithoutBinding(Value);
 
     Location locationOf(Value);
 
     Location loadIfNecessary(Value);
 
     // This should generally be avoided if possible but sometimes you just *need* a value in a register.
-    Location materializeToGPR(Value, std::optional<ScratchScope<1, 0>>&);
+    // Pass NeedsWritableGPR::Yes to write to the register that comes back: a local's register is
+    // the local's storage, so one of those is copied rather than handed out.
+    enum class NeedsWritableGPR : bool { No, Yes };
+    Location materializeToGPR(Value, std::optional<ScratchScope<1, 0>>&, NeedsWritableGPR = NeedsWritableGPR::No);
 
     void consume(Value);
 
@@ -2259,16 +2234,65 @@ private:
 
     void unbindAllRegisters();
 
-    const RegisterBinding& bindingFor(JSC::Reg reg) { return reg.isGPR() ? m_gprAllocator.bindingFor(reg.gpr()) : m_fprAllocator.bindingFor(reg.fpr()); }
+    void flushAllLocals();
+    void unbindAllLocals();
+    Location tailCallArgumentSource(Value);
+
+    // A local either lives in its slot and is cached in an allocator register on demand, or is pinned
+    // to a callee-save register for the whole body. Either way its slot is always current: every write
+    // stores there, since unwinding, catch, OSR and tail calls read it. So a cached local's register
+    // can be dropped without a store, while a temp's register is its only copy until spilled.
+    //
+    // Stack entries may name a local rather than copy it. m_localsOnExpressionStack covers every
+    // local named in the current block; evacuateLocal() turns them into temps before a write.
+    struct PinnedLocal {
+        LocalOrTempIndex index;
+        Location location;
+    };
+
+    static unsigned maxPinnedLocals() { return FunctionIPIntMetadataGenerator::numTrackedHotLocals; }
+
+    void assignPinnedLocals();
+    void loadPinnedLocals();
+    bool isPinnedLocalRegister(Location location) const
+    {
+        return location.isRegister() && m_pinnedLocalRegisters.contains(location.asReg(), IgnoreVectors);
+    }
+#if ASSERT_ENABLED
+    void assertPinnedLocalsAreResident();
+#else
+    void assertPinnedLocalsAreResident() { }
+#endif
+
+    void evacuateLocal(uint32_t localIndex);
+    void assignToLocal(Value local, Value);
+
+    const RegisterBinding& bindingFor(JSC::Reg reg) LIFETIME_BOUND { return reg.isGPR() ? m_gprAllocator.bindingFor(reg.gpr()) : m_fprAllocator.bindingFor(reg.fpr()); }
     RegisterSet validGPRs() const { return m_gprAllocator.validRegisters(); }
     RegisterSet validFPRs() const { return m_fprAllocator.validRegisters(); }
 
-    // We use this to free up specific registers that might get clobbered by an instruction.
-    void clobber(GPRReg gpr) { m_gprAllocator.clobber(*this, gpr); }
-    void clobber(FPRReg fpr) { m_fprAllocator.clobber(*this, fpr); }
+    bool ownsRegister(Location location) const
+    {
+        if (location.isGPR())
+            return validGPRs().contains(location.asGPR(), IgnoreVectors);
+        if (location.isFPR())
+            return validFPRs().contains(location.asFPR(), Width::Width128);
+        return false;
+    }
+
+    void clobber(GPRReg gpr)
+    {
+        ASSERT(!m_pinnedLocalRegisters.contains(gpr));
+        m_gprAllocator.clobber(*this, gpr);
+    }
+    void clobber(FPRReg fpr)
+    {
+        ASSERT(!m_pinnedLocalRegisters.contains(JSC::Reg(fpr), IgnoreVectors));
+        m_fprAllocator.clobber(*this, fpr);
+    }
     void clobber(JSC::Reg reg) { reg.isGPR() ? clobber(reg.gpr()) : clobber(reg.fpr()); }
 
-    Location NODELETE canonicalSlot(Value);
+    NODELETE Location canonicalSlot(Value);
 
     Location allocateStack(Value value);
 
@@ -2285,8 +2309,8 @@ private:
     void emitRestoreCalleeSaves();
 
     WasmOrigin origin();
+    void recordOpcodeOrigin();
 
-    CompilationContext& m_context;
     CCallHelpers& m_jit;
     Module& m_module;
     CalleeGroup& m_calleeGroup;
@@ -2309,6 +2333,10 @@ private:
     Vector<Location, 8> m_temps;
     Vector<Location, 8> m_localSlots; // Persistent stack slots for local variables.
     Vector<TypeKind, 8> m_localTypes; // Types of all non-argument locals in this function.
+    BitVector m_localsOnExpressionStack;
+    Vector<PinnedLocal, 4> m_pinnedLocals;
+    RegisterSet m_pinnedLocalRegisters;
+    RegisterAtOffsetList m_calleeSaves;
     GPRAllocator m_gprAllocator; // SimpleRegisterAllocator for GPRs
     FPRAllocator m_fprAllocator; // SimpleRegisterAllocator for FPRs
     SpillHint m_lastUseTimestamp; // Monotonically increasing integer incrementing with each register use.
@@ -2359,9 +2387,9 @@ using MinOrMax = BBQJIT::MinOrMax;
 } // namespace JSC::Wasm::BBQJITImpl
 
 using BBQJIT = BBQJITImpl::BBQJIT;
-Expected<std::unique_ptr<InternalFunction>, String> parseAndCompileBBQ(CompilationContext&, IPIntCallee&, BBQCallee&, const FunctionData&, const RTT&, Vector<UnlinkedWasmToWasmCall>&, Module&, CalleeGroup&, const ModuleInformation&, MemoryMode, FunctionCodeIndex functionIndex);
+std::expected<std::unique_ptr<InternalFunction>, RefPtr<StringImpl>> parseAndCompileBBQ(CompilationContext&, IPIntCallee&, BBQCallee&, const FunctionData&, const RTT&, Vector<UnlinkedWasmToWasmCall>&, Module&, CalleeGroup&, const ModuleInformation&, MemoryMode, FunctionCodeIndex functionIndex);
 
-} } // namespace JSC::Wasm
+} // namespace JSC::Wasm
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 

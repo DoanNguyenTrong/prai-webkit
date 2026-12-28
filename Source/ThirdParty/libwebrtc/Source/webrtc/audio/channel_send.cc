@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/functional/any_invocable.h"
@@ -49,6 +50,7 @@
 #include "audio/channel_send_frame_transformer_delegate.h"
 #include "audio/utility/audio_frame_operations.h"
 #include "call/rtp_transport_controller_send_interface.h"
+#include "call/sframe_options.h"
 #include "modules/audio_coding/include/audio_coding_module.h"
 #include "modules/audio_coding/include/audio_coding_module_typedefs.h"
 #include "modules/audio_processing/rms_level.h"
@@ -60,12 +62,12 @@
 #include "modules/rtp_rtcp/source/rtp_packet_to_send.h"
 #include "modules/rtp_rtcp/source/rtp_rtcp_impl2.h"
 #include "modules/rtp_rtcp/source/rtp_sender_audio.h"
+#include "modules/sframe/sframe_encryption_config.h"
 #include "rtc_base/buffer.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/event.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/race_checker.h"
-#include "rtc_base/rate_limiter.h"
 #include "rtc_base/strings/string_builder.h"
 #include "rtc_base/synchronization/mutex.h"
 #include "rtc_base/system/no_unique_address.h"
@@ -78,11 +80,7 @@ namespace voe {
 
 namespace {
 
-constexpr TimeDelta kMaxRetransmissionWindow = TimeDelta::Seconds(1);
-constexpr TimeDelta kMinRetransmissionWindow = TimeDelta::Millis(30);
-
 class RtpPacketSenderProxy;
-class TransportSequenceNumberProxy;
 
 class AudioBitrateAccountant {
  public:
@@ -139,6 +137,8 @@ class ChannelSend : public ChannelSendInterface,
               bool extmap_allow_mixed,
               int rtcp_report_interval_ms,
               uint32_t ssrc,
+              const std::optional<RtpState>& rtp_state,
+              absl::string_view mid,
               scoped_refptr<FrameTransformerInterface> frame_transformer,
               RtpTransportControllerSendInterface* transport_controller);
 
@@ -207,6 +207,8 @@ class ChannelSend : public ChannelSendInterface,
   void SetFrameEncryptor(
       scoped_refptr<FrameEncryptorInterface> frame_encryptor) override;
 
+  void SetSframeOptions(const SframeSendOptions& options) override;
+
   // Sets a frame transformer between encoder and packetizer, to transform
   // encoded frames before sending them out the network.
   void SetEncoderToPacketizerFrameTransformer(
@@ -233,12 +235,15 @@ class ChannelSend : public ChannelSendInterface,
 
  private:
   // From AudioPacketizationCallback in the ACM
-  int32_t SendData(AudioFrameType frameType,
-                   uint8_t payloadType,
-                   uint32_t rtp_timestamp,
-                   const uint8_t* payloadData,
-                   size_t payloadSize,
-                   int64_t absolute_capture_timestamp_ms) override;
+  int32_t SendData(
+      AudioFrameType frameType,
+      uint8_t payloadType,
+      uint32_t rtp_timestamp,
+      const uint8_t* payloadData,
+      size_t payloadSize,
+      int64_t absolute_capture_timestamp_ms,
+      std::optional<uint8_t> audio_level_dbov_override,
+      std::optional<std::vector<uint32_t>> csrcs_override) override;
 
   bool InputMute() const;
 
@@ -249,7 +254,7 @@ class ChannelSend : public ChannelSendInterface,
                        int64_t absolute_capture_timestamp_ms,
                        std::span<const uint32_t> csrcs,
                        std::optional<uint8_t> audio_level_dbov)
-      RTC_RUN_ON(worker_thread_);
+      RTC_RUN_ON(network_thread_);
 
   void OnReceivedRtt(int64_t rtt_ms);
 
@@ -265,7 +270,7 @@ class ChannelSend : public ChannelSendInterface,
   // specific threads we know about. The goal is to eventually split up
   // voe::Channel into parts with single-threaded semantics, and thereby reduce
   // the need for locks.
-  TaskQueueBase* worker_thread_;
+  TaskQueueBase* const network_thread_;
   const ScopedTaskSafety task_safety_;
   // Methods accessed from audio and video threads are checked for sequential-
   // only access. We don't necessarily own and control these threads, so thread
@@ -276,7 +281,7 @@ class ChannelSend : public ChannelSendInterface,
   mutable Mutex volume_settings_mutex_;
 
   const uint32_t ssrc_;
-  bool sending_ RTC_GUARDED_BY(worker_thread_) = false;
+  bool sending_ RTC_GUARDED_BY(network_thread_) = false;
 
   std::unique_ptr<ModuleRtpRtcpImpl2> rtp_rtcp_;
   std::unique_ptr<RTPSenderAudio> rtp_sender_audio_;
@@ -292,11 +297,8 @@ class ChannelSend : public ChannelSendInterface,
   bool input_mute_ RTC_GUARDED_BY(volume_settings_mutex_) = false;
   bool previous_frame_muted_ RTC_GUARDED_BY(encoder_queue_checker_) = false;
 
-  PacketRouter* packet_router_ RTC_GUARDED_BY(worker_thread_) = nullptr;
+  PacketRouter* packet_router_ RTC_GUARDED_BY(network_thread_) = nullptr;
   const std::unique_ptr<RtpPacketSenderProxy> rtp_packet_pacer_proxy_;
-  const std::unique_ptr<RateLimiter> retransmission_rate_limiter_;
-
-  RTC_NO_UNIQUE_ADDRESS SequenceChecker construction_thread_;
 
   std::atomic<bool> include_audio_level_indication_ = false;
   std::atomic<bool> encoder_queue_is_active_ = false;
@@ -304,9 +306,14 @@ class ChannelSend : public ChannelSendInterface,
 
   // E2EE Audio Frame Encryption
   scoped_refptr<FrameEncryptorInterface> frame_encryptor_
-      RTC_GUARDED_BY(worker_thread_);
+      RTC_GUARDED_BY(network_thread_);
   // E2EE Frame Encryption Options
   const CryptoOptions crypto_options_;
+
+  // Sframe end-to-end encryption settings for this stream.
+  bool sframe_required_by_negotiation_ RTC_GUARDED_BY(network_thread_) = false;
+  std::optional<SframeEncryptionConfig> sframe_encryption_config_
+      RTC_GUARDED_BY(network_thread_);
 
   // Delegates calls to a frame transformer to transform audio, and
   // receives callbacks with the transformed frames; delegates calls to
@@ -375,12 +382,15 @@ class RtpPacketSenderProxy : public RtpPacketSender {
   RtpPacketSender* rtp_packet_pacer_ RTC_GUARDED_BY(&mutex_);
 };
 
-int32_t ChannelSend::SendData(AudioFrameType frameType,
-                              uint8_t payloadType,
-                              uint32_t rtp_timestamp,
-                              const uint8_t* payloadData,
-                              size_t payloadSize,
-                              int64_t absolute_capture_timestamp_ms) {
+int32_t ChannelSend::SendData(
+    AudioFrameType frameType,
+    uint8_t payloadType,
+    uint32_t rtp_timestamp,
+    const uint8_t* payloadData,
+    size_t payloadSize,
+    int64_t absolute_capture_timestamp_ms,
+    std::optional<uint8_t> audio_level_dbov_override,
+    std::optional<std::vector<uint32_t>> csrcs_override) {
   RTC_DCHECK_RUN_ON(&encoder_queue_checker_);
 
   std::optional<uint8_t> audio_level_dbov;
@@ -388,6 +398,9 @@ int32_t ChannelSend::SendData(AudioFrameType frameType,
     // Take the averaged audio levels from rms_level_ and reset it before
     // invoking any async transformer.
     audio_level_dbov = rms_level_.Average();
+    if (audio_level_dbov_override.has_value()) {
+      audio_level_dbov = audio_level_dbov_override;
+    }
   }
 
   if (frame_transformer_delegate_) {
@@ -399,17 +412,18 @@ int32_t ChannelSend::SendData(AudioFrameType frameType,
     frame_transformer_delegate_->Transform(
         frameType, payloadType, rtp_timestamp + rtp_rtcp_->StartTimestamp(),
         payloadData, payloadSize, absolute_capture_timestamp_ms,
-        rtp_rtcp_->SSRC(), mime_type.str(), audio_level_dbov, csrcs_);
+        rtp_rtcp_->SSRC(), mime_type.str(), audio_level_dbov,
+        csrcs_override.has_value() ? *csrcs_override : csrcs_);
     return 0;
   }
   Buffer payload(payloadData, payloadSize);
-  std::vector<uint32_t> csrcs = csrcs_;
-  worker_thread_->PostTask(SafeTask(
+  std::vector<uint32_t> csrcs = csrcs_override.value_or(csrcs_);
+  network_thread_->PostTask(SafeTask(
       task_safety_.flag(),
       [this, frameType, payloadType, rtp_timestamp,
        payload = std::move(payload), absolute_capture_timestamp_ms,
        csrcs = std::move(csrcs), audio_level_dbov] {
-        RTC_DCHECK_RUN_ON(worker_thread_);
+        RTC_DCHECK_RUN_ON(network_thread_);
         SendRtpAudio(frameType, payloadType, rtp_timestamp, payload,
                      absolute_capture_timestamp_ms, csrcs, audio_level_dbov);
       }));
@@ -431,6 +445,13 @@ int32_t ChannelSend::SendRtpAudio(AudioFrameType frameType,
   // TODO(minyue): see whether DTMF packets should be encrypted or not. In
   // current implementation, they are not.
   if (!payload.empty()) {
+    if (sframe_required_by_negotiation_) {
+      // TODO(bugs.webrtc.org/479862368): Wire up the Sframe encryptor
+      RTC_DLOG(LS_ERROR) << "Dropping audio frame: Sframe is required but no "
+                            "Sframe encryptor is set up for this stream.";
+      return -1;
+    }
+
     if (frame_encryptor_ != nullptr) {
       // TODO(benwright@webrtc.org) - Allocate enough to always encrypt inline.
       // Allocate a buffer to hold the maximum possible encrypted payload.
@@ -507,19 +528,19 @@ ChannelSend::ChannelSend(
     bool extmap_allow_mixed,
     int rtcp_report_interval_ms,
     uint32_t ssrc,
+    const std::optional<RtpState>& rtp_state,
+    absl::string_view mid,
     scoped_refptr<FrameTransformerInterface> frame_transformer,
     RtpTransportControllerSendInterface* transport_controller)
     : env_(env),
-      worker_thread_(TaskQueueBase::Current()),
+      network_thread_(TaskQueueBase::Current()),
       ssrc_(ssrc),
       rtp_packet_pacer_proxy_(new RtpPacketSenderProxy()),
-      retransmission_rate_limiter_(
-          new RateLimiter(&env_.clock(), kMaxRetransmissionWindow.ms())),
       frame_encryptor_(frame_encryptor),
       crypto_options_(crypto_options),
       encoder_queue_(env_.task_queue_factory().CreateTaskQueue(
           "AudioEncoderQueue",
-          env_.field_trials().IsEnabled("WebRTC-MediaTaskQueuePriorities")
+          !env_.field_trials().IsDisabled("WebRTC-MediaTaskQueuePriorities")
               ? TaskQueueFactory::Priority::kAudio
               : TaskQueueFactory::Priority::kNormal)),
       encoder_queue_checker_(encoder_queue_.get()),
@@ -535,14 +556,12 @@ ChannelSend::ChannelSend(
 
   configuration.paced_sender = rtp_packet_pacer_proxy_.get();
   configuration.rtt_stats = rtcp_rtt_stats;
-  if (env_.field_trials().IsDisabled("WebRTC-DisableRtxRateLimiter")) {
-    configuration.retransmission_rate_limiter =
-        retransmission_rate_limiter_.get();
-  }
   configuration.extmap_allow_mixed = extmap_allow_mixed;
   configuration.rtcp_report_interval_ms = rtcp_report_interval_ms;
   configuration.rtcp_packet_type_counter_observer = this;
   configuration.local_media_ssrc = ssrc;
+  configuration.rtp_state = rtp_state;
+  configuration.mid = std::string(mid);
   configuration.rtcp_mode = RtcpMode::kCompound;
 
   rtp_rtcp_ = ModuleRtpRtcpImpl2::CreateSendModule(env_, configuration);
@@ -558,7 +577,7 @@ ChannelSend::ChannelSend(
 }
 
 ChannelSend::~ChannelSend() {
-  RTC_DCHECK(construction_thread_.IsCurrent());
+  RTC_DCHECK_RUN_ON(network_thread_);
 
   // Reset and clear the frame_transformer_delegate_ on the encoder queue
   // to avoid race conditions.
@@ -583,7 +602,7 @@ ChannelSend::~ChannelSend() {
 }
 
 void ChannelSend::StartSend() {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_DCHECK(!sending_);
   sending_ = true;
 
@@ -599,7 +618,7 @@ void ChannelSend::StartSend() {
 }
 
 void ChannelSend::StopSend() {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   if (!sending_) {
     return;
   }
@@ -631,7 +650,7 @@ void ChannelSend::StopSend() {
 void ChannelSend::SetEncoder(int payload_type,
                              const SdpAudioFormat& encoder_format,
                              std::unique_ptr<AudioEncoder> encoder) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_DCHECK_GE(payload_type, 0);
   RTC_DCHECK_LE(payload_type, 127);
 
@@ -676,7 +695,6 @@ void ChannelSend::OnBitrateAllocation(BitrateAllocationUpdate update) {
   CallEncoderAsync([update](AudioEncoder* encoder) {
     encoder->OnReceivedUplinkAllocation(update);
   });
-  retransmission_rate_limiter_->SetMaxRate(update.target_bitrate.bps());
 }
 
 int ChannelSend::GetTargetBitrate() const {
@@ -691,7 +709,7 @@ void ChannelSend::OnReportBlockDataUpdated(ReportBlockData report_block) {
 }
 
 void ChannelSend::ReceivedRTCPPacket(const uint8_t* data, size_t length) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
 
   // Deliver RTCP packet to RTP/RTCP module for parsing
   rtp_rtcp_->IncomingRtcpPacket(std::span(data, length));
@@ -702,15 +720,11 @@ void ChannelSend::ReceivedRTCPPacket(const uint8_t* data, size_t length) {
     return;
   }
 
-  retransmission_rate_limiter_->SetWindowSize(
-      std::clamp(*rtt, kMinRetransmissionWindow, kMaxRetransmissionWindow)
-          .ms());
-
   OnReceivedRtt(rtt->ms());
 }
 
 void ChannelSend::SetInputMute(bool enable) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   MutexLock lock(&volume_settings_mutex_);
   input_mute_ = enable;
 }
@@ -721,7 +735,7 @@ bool ChannelSend::InputMute() const {
 }
 
 void ChannelSend::SetCsrcs(std::span<const uint32_t> csrcs) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   std::vector<uint32_t> csrcs_copy(
       csrcs.begin(),
       csrcs.begin() + std::min<size_t>(csrcs.size(), kRtpCsrcSize));
@@ -732,7 +746,7 @@ void ChannelSend::SetCsrcs(std::span<const uint32_t> csrcs) {
 }
 
 bool ChannelSend::SendTelephoneEventOutband(int event, int duration_ms) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_DCHECK_LE(0, event);
   RTC_DCHECK_GE(255, event);
   RTC_DCHECK_LE(0, duration_ms);
@@ -757,7 +771,7 @@ void ChannelSend::RegisterCngPayloadType(int payload_type,
 
 void ChannelSend::SetSendTelephoneEventPayloadType(int payload_type,
                                                    int payload_frequency) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_DCHECK_LE(0, payload_type);
   RTC_DCHECK_GE(127, payload_type);
   rtp_rtcp_->RegisterSendPayloadFrequency(payload_type, payload_frequency);
@@ -766,7 +780,7 @@ void ChannelSend::SetSendTelephoneEventPayloadType(int payload_type,
 }
 
 void ChannelSend::SetSendAudioLevelIndicationStatus(RtpHeaderExtensionId id) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   include_audio_level_indication_.store(id.IsSet());
   if (id.IsSet()) {
     rtp_rtcp_->RegisterRtpHeaderExtension(AudioLevelExtension::Uri(), id);
@@ -777,7 +791,7 @@ void ChannelSend::SetSendAudioLevelIndicationStatus(RtpHeaderExtensionId id) {
 
 void ChannelSend::RegisterSenderCongestionControlObjects(
     RtpTransportControllerSendInterface* transport) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RtpPacketSender* rtp_packet_pacer = transport->packet_sender();
   PacketRouter* packet_router = transport->packet_router();
 
@@ -790,7 +804,7 @@ void ChannelSend::RegisterSenderCongestionControlObjects(
 }
 
 void ChannelSend::ResetSenderCongestionControlObjects() {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   RTC_DCHECK(packet_router_);
   rtp_rtcp_->SetStorePacketsStatus(false, 600);
   packet_router_ = nullptr;
@@ -798,7 +812,7 @@ void ChannelSend::ResetSenderCongestionControlObjects() {
 }
 
 void ChannelSend::SetRTCP_CNAME(absl::string_view c_name) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   // Note: SetCNAME() accepts a c string of length at most 255.
   const std::string c_name_limited(c_name.substr(0, 255));
   int ret = rtp_rtcp_->SetCNAME(c_name_limited.c_str()) != 0;
@@ -806,7 +820,7 @@ void ChannelSend::SetRTCP_CNAME(absl::string_view c_name) {
 }
 
 std::vector<ReportBlockData> ChannelSend::GetRemoteRTCPReportBlocks() const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   // Get the report blocks from the latest received RTCP Sender or Receiver
   // Report. Each element in the vector contains the sender's SSRC and a
   // report block according to RFC 3550.
@@ -814,7 +828,7 @@ std::vector<ReportBlockData> ChannelSend::GetRemoteRTCPReportBlocks() const {
 }
 
 ChannelSendStatistics ChannelSend::GetRTCPStatistics() const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   ChannelSendStatistics stats = {
       .round_trip_time = rtp_rtcp_->LastRtt().value_or(TimeDelta::Zero())};
 
@@ -940,7 +954,7 @@ void ChannelSend::ProcessAndEncodeAudio(
 }
 
 ANAStats ChannelSend::GetANAStatistics() const {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   return audio_coding_->GetANAStats();
 }
 
@@ -950,13 +964,19 @@ RtpRtcpInterface* ChannelSend::GetRtpRtcp() const {
 
 void ChannelSend::SetFrameEncryptor(
     scoped_refptr<FrameEncryptorInterface> frame_encryptor) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   frame_encryptor_ = std::move(frame_encryptor);
+}
+
+void ChannelSend::SetSframeOptions(const SframeSendOptions& options) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  sframe_required_by_negotiation_ = options.required;
+  sframe_encryption_config_ = options.encryption_config;
 }
 
 void ChannelSend::SetEncoderToPacketizerFrameTransformer(
     scoped_refptr<FrameTransformerInterface> frame_transformer) {
-  RTC_DCHECK_RUN_ON(worker_thread_);
+  RTC_DCHECK_RUN_ON(network_thread_);
   if (!frame_transformer)
     return;
 
@@ -976,27 +996,39 @@ void ChannelSend::InitFrameTransformerDelegate(
     scoped_refptr<FrameTransformerInterface> frame_transformer) {
   RTC_DCHECK_RUN_ON(&encoder_queue_checker_);
   RTC_DCHECK(frame_transformer);
-  RTC_DCHECK(!frame_transformer_delegate_);
+  if (frame_transformer_delegate_) {
+    frame_transformer_delegate_->Reset();
+    frame_transformer_delegate_ = nullptr;
+  }
 
   // Pass a callback to ChannelSend::SendRtpAudio, to be called by the delegate
   // to send the transformed audio.
   ChannelSendFrameTransformerDelegate::SendFrameCallback send_audio_callback =
       [this](AudioFrameType frameType, uint8_t payloadType,
-             uint32_t rtp_timestamp_with_offset,
+             RtpTimestampInfo rtp_timestamp_info,
              std::span<const uint8_t> payload,
              int64_t absolute_capture_timestamp_ms,
              std::span<const uint32_t> csrcs,
              std::optional<uint8_t> audio_level_dbov) {
-        RTC_DCHECK_RUN_ON(worker_thread_);
-        return SendRtpAudio(
-            frameType, payloadType,
-            rtp_timestamp_with_offset - rtp_rtcp_->StartTimestamp(), payload,
-            absolute_capture_timestamp_ms, csrcs, audio_level_dbov);
+        RTC_DCHECK_RUN_ON(network_thread_);
+        uint32_t timestamp_without_offset;
+        if (std::holds_alternative<RtpTimestampWithoutOffset>(
+                rtp_timestamp_info)) {
+          timestamp_without_offset =
+              std::get<RtpTimestampWithoutOffset>(rtp_timestamp_info);
+        } else {
+          timestamp_without_offset =
+              std::get<RtpTimestampWithOffset>(rtp_timestamp_info) -
+              rtp_rtcp_->StartTimestamp();
+        }
+        return SendRtpAudio(frameType, payloadType, timestamp_without_offset,
+                            payload, absolute_capture_timestamp_ms, csrcs,
+                            audio_level_dbov);
       };
   frame_transformer_delegate_ =
       make_ref_counted<ChannelSendFrameTransformerDelegate>(
           std::move(send_audio_callback), std::move(frame_transformer),
-          worker_thread_);
+          network_thread_);
   frame_transformer_delegate_->Init();
 }
 
@@ -1011,11 +1043,13 @@ std::unique_ptr<ChannelSendInterface> CreateChannelSend(
     bool extmap_allow_mixed,
     int rtcp_report_interval_ms,
     uint32_t ssrc,
+    const std::optional<RtpState>& rtp_state,
+    absl::string_view mid,
     scoped_refptr<FrameTransformerInterface> frame_transformer,
     RtpTransportControllerSendInterface* transport_controller) {
   return std::make_unique<ChannelSend>(
       env, rtp_transport, rtcp_rtt_stats, frame_encryptor, crypto_options,
-      extmap_allow_mixed, rtcp_report_interval_ms, ssrc,
+      extmap_allow_mixed, rtcp_report_interval_ms, ssrc, rtp_state, mid,
       std::move(frame_transformer), transport_controller);
 }
 

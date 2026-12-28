@@ -25,20 +25,27 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUSamplerBindingType.h"
-#include "WebGPUSamplerBindingLayout.h"
+#include <WebCore/WebGPUCppAPI.h>
+#include <wtf/Forward.h>
 
 namespace WebCore {
 
 struct GPUSamplerBindingLayout {
-    WebGPU::SamplerBindingLayout convertToBacking() const
+    ::WebGPU::SamplerBindingLayout convertToBacking() const
     {
         return {
             WebCore::convertToBacking(type),
         };
     }
 
+    Ref<JSON::Object> toJSON() const;
+
     GPUSamplerBindingType type { GPUSamplerBindingType::Filtering };
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

@@ -40,9 +40,9 @@
 #include "NFA.h"
 #include "NFAToDFA.h"
 #include "URLFilterParser.h"
+#include <wtf/Borrow.h>
 #include <wtf/CrossThreadCopier.h>
 #include <wtf/DataLog.h>
-#include <wtf/text/CString.h>
 #include <wtf/text/StringBuilder.h>
 
 namespace WebCore::ContentExtensions {
@@ -74,10 +74,10 @@ static Vector<unsigned> serializeActions(const Vector<ContentExtensionRule>& rul
     Vector<uint32_t> actionLocations;
 
     using ActionLocation = uint32_t;
-    using ActionMap = HashMap<ResourceFlags, ActionLocation, DefaultHash<ResourceFlags>, WTF::UnsignedWithZeroKeyHashTraits<ResourceFlags>>;
-    using StringActionMap = HashMap<std::pair<String, ResourceFlags>, ActionLocation, DefaultHash<std::pair<String, ResourceFlags>>, PairHashTraits<HashTraits<String>, WTF::UnsignedWithZeroKeyHashTraits<ResourceFlags>>>;
-    using RedirectActionMap = HashMap<std::pair<RedirectAction, ResourceFlags>, ActionLocation, DefaultHash<std::pair<RedirectAction, ResourceFlags>>, PairHashTraits<HashTraits<RedirectAction>, WTF::UnsignedWithZeroKeyHashTraits<ResourceFlags>>>;
-    using ModifyHeadersActionMap = HashMap<std::pair<ModifyHeadersAction, ResourceFlags>, ActionLocation, DefaultHash<std::pair<ModifyHeadersAction, ResourceFlags>>, PairHashTraits<HashTraits<ModifyHeadersAction>, WTF::UnsignedWithZeroKeyHashTraits<ResourceFlags>>>;
+    using ActionMap = HashMap<ResourceFlags, ActionLocation>;
+    using StringActionMap = HashMap<std::pair<String, ResourceFlags>, ActionLocation>;
+    using RedirectActionMap = HashMap<std::pair<RedirectAction, ResourceFlags>, ActionLocation>;
+    using ModifyHeadersActionMap = HashMap<std::pair<ModifyHeadersAction, ResourceFlags>, ActionLocation>;
     ActionMap blockLoadActionsMap;
     ActionMap blockCookiesActionsMap;
     PendingDisplayNoneActionsMap cssDisplayNoneActionsMap;
@@ -87,7 +87,7 @@ static Vector<unsigned> serializeActions(const Vector<ContentExtensionRule>& rul
     RedirectActionMap redirectActionMap;
     ModifyHeadersActionMap modifyHeadersActionMap;
 
-    for (auto& rule : ruleList) {
+    for (auto& rule : borrow(ruleList)) {
         auto& actionData = rule.action().data();
         if (std::holds_alternative<IgnorePreviousRulesAction>(actionData) || std::holds_alternative<IgnoreFollowingRulesAction>(actionData)) {
             resolvePendingDisplayNoneActions(actions, actionLocations, cssDisplayNoneActionsMap);
@@ -186,14 +186,15 @@ static Vector<unsigned> serializeActions(const Vector<ContentExtensionRule>& rul
     return actionLocations;
 }
 
-using UniversalActionSet = HashSet<uint64_t, DefaultHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>>;
+using UniversalActionSet = HashSet<uint64_t>;
 
 static void addUniversalActionsToDFA(DFA& dfa, UniversalActionSet&& universalActions)
 {
     if (universalActions.isEmpty())
         return;
 
-    DFANode& root = dfa.nodes[dfa.root];
+    Borrow nodes { dfa.nodes };
+    auto& root = nodes[dfa.root];
     ASSERT(!root.actionsLength());
     unsigned actionsStart = dfa.actions.size();
     dfa.actions.reserveCapacity(dfa.actions.size() + universalActions.size());
@@ -286,7 +287,7 @@ static bool compileToBytecode(CombinedURLFilters&& filters, UniversalActionSet&&
 std::error_code compileRuleList(ContentExtensionCompilationClient& client, String&& ruleJSON, Vector<ContentExtensionRule>&& parsedRuleList)
 {
 #if ASSERT_ENABLED
-    callOnMainThread([ruleJSON = ruleJSON.isolatedCopy(), parsedRuleList = crossThreadCopy(parsedRuleList)] {
+    callOnMainThread([ruleJSON, parsedRuleList] {
         ASSERT(parseRuleList(ruleJSON, WebCore::ContentExtensions::CSSSelectorsAllowed::Yes).value() == parsedRuleList);
     });
 #endif
@@ -315,14 +316,14 @@ std::error_code compileRuleList(ContentExtensionCompilationClient& client, Strin
     UniversalActionSet frameURLUniversalActions;
     URLFilterParser frameURLFilterParser(frameURLFilters);
 
-    for (unsigned ruleIndex = 0; ruleIndex < parsedRuleList.size(); ++ruleIndex) {
-        const ContentExtensionRule& contentExtensionRule = parsedRuleList[ruleIndex];
+    unsigned ruleIndex = 0;
+    for (auto& contentExtensionRule : borrow(parsedRuleList)) {
         const Trigger& trigger = contentExtensionRule.trigger();
         ASSERT(trigger.urlFilter.length());
 
         // High bits are used for flags. This should match how they are used in DFABytecodeCompiler::compileNode.
         ASSERT(!(~ActionFlagMask & (static_cast<uint64_t>(trigger.flags) << 32)));
-        uint64_t actionLocationAndFlags = (static_cast<uint64_t>(trigger.flags) << 32) | static_cast<uint64_t>(actionLocations[ruleIndex]);
+        uint64_t actionLocationAndFlags = (static_cast<uint64_t>(trigger.flags) << 32) | static_cast<uint64_t>(actionLocations[ruleIndex++]);
         URLFilterParser::ParseStatus status = URLFilterParser::Ok;
         status = urlFilterParser.addPattern(trigger.urlFilter, trigger.urlFilterIsCaseSensitive, actionLocationAndFlags);
         if (status == URLFilterParser::MatchesEverything) {
@@ -330,13 +331,11 @@ std::error_code compileRuleList(ContentExtensionCompilationClient& client, Strin
             status = URLFilterParser::Ok;
         }
         if (status != URLFilterParser::Ok) {
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-            dataLogF("Error while parsing %s: %s\n", trigger.urlFilter.utf8().data(), URLFilterParser::statusString(status).characters());
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+            dataLogLn("Error while parsing "_s, trigger.urlFilter, ": "_s, URLFilterParser::statusString(status));
             return ContentExtensionError::JSONInvalidRegex;
         }
 
-        for (const String& condition : trigger.conditions) {
+        for (const String& condition : borrow(trigger.conditions)) {
             switch (static_cast<ActionCondition>(trigger.flags & ActionConditionMask)) {
             case ActionCondition::None:
                 ASSERT_NOT_REACHED();
@@ -349,9 +348,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
                     status = URLFilterParser::Ok;
                 }
                 if (status != URLFilterParser::Ok) {
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-                    dataLogF("Error while parsing %s: %s\n", condition.utf8().data(), URLFilterParser::statusString(status).characters());
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+                    dataLogLn("Error while parsing "_s, condition, ": "_s, URLFilterParser::statusString(status));
                     return ContentExtensionError::JSONInvalidRegex;
                 }
                 break;
@@ -363,9 +360,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
                     status = URLFilterParser::Ok;
                 }
                 if (status != URLFilterParser::Ok) {
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-                    dataLogF("Error while parsing %s: %s\n", condition.utf8().data(), URLFilterParser::statusString(status).characters());
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+                    dataLogLn("Error while parsing "_s, condition, ": "_s, URLFilterParser::statusString(status));
                     return ContentExtensionError::JSONInvalidRegex;
                 }
                 break;
@@ -380,9 +375,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
 #if CONTENT_EXTENSIONS_PERFORMANCE_REPORTING
     MonotonicTime patternPartitioningEnd = MonotonicTime::now();
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-    dataLogF("    Time spent partitioning the rules into groups: %f\n", (patternPartitioningEnd - patternPartitioningStart).seconds());
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+    dataLogLn("    Time spent partitioning the rules into groups: "_s, (patternPartitioningEnd - patternPartitioningStart).seconds());
 #endif
 
     LOG_LARGE_STRUCTURES(filtersWithoutConditions, filtersWithoutConditions.memoryUsed());
@@ -412,9 +405,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
 #if CONTENT_EXTENSIONS_PERFORMANCE_REPORTING
     MonotonicTime totalNFAToByteCodeBuildTimeEnd = MonotonicTime::now();
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-    dataLogF("    Time spent building and compiling the DFAs: %f\n", (totalNFAToByteCodeBuildTimeEnd - totalNFAToByteCodeBuildTimeStart).seconds());
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+    dataLogLn("    Time spent building and compiling the DFAs: "_s, (totalNFAToByteCodeBuildTimeEnd - totalNFAToByteCodeBuildTimeStart).seconds());
 #endif
 
     client.finalize();

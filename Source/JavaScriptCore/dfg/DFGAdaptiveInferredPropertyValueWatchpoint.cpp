@@ -33,7 +33,7 @@
 #include "DFGCommon.h"
 #include <wtf/TZoneMallocInlines.h>
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 WTF_MAKE_SEQUESTERED_ARENA_ALLOCATED_IMPL(AdaptiveInferredPropertyValueWatchpoint);
 
@@ -53,11 +53,9 @@ void AdaptiveInferredPropertyValueWatchpoint::handleFire(VM&, const FireDetail& 
 {
     dataLogLnIf(DFG::shouldDumpDisassembly(), "Firing watchpoint ", RawPointer(this), " (", key(), ") on ", *m_codeBlock);
 
-
-    auto lambda = scopedLambda<void(PrintStream&)>([&](PrintStream& out) {
+    LazyFireDetail lazyDetail([&](PrintStream& out) {
         out.print("Adaptation of ", key(), " failed: ", detail);
     });
-    LazyFireDetail lazyDetail(lambda);
     m_codeBlock->jettison(Profiler::JettisonDueToUnprofiledWatchpoint, CountReoptimization, &lazyDetail);
 }
 
@@ -67,6 +65,6 @@ bool AdaptiveInferredPropertyValueWatchpoint::isValid() const
     return !m_codeBlock->isPendingDestruction();
 }
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 #endif // ENABLE(DFG_JIT)

@@ -46,18 +46,21 @@
 #include <wtf/RefPtr.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/Vector.h>
+#include <wtf/WeakPtr.h>
 
 namespace Inspector {
 
 class AsyncStackTrace;
 class InjectedScript;
 class InjectedScriptManager;
+class ScriptCallStack;
 
 class JS_EXPORT_PRIVATE InspectorDebuggerAgent
     : public InspectorAgentBase
     , public DebuggerBackendDispatcherHandler
     , public JSC::Debugger::Client
-    , public JSC::Debugger::Observer {
+    , public JSC::Debugger::Observer
+    , public CanMakeWeakPtr<InspectorDebuggerAgent> {
     WTF_MAKE_NONCOPYABLE(InspectorDebuggerAgent);
     WTF_MAKE_TZONE_ALLOCATED(InspectorDebuggerAgent);
 public:
@@ -108,7 +111,7 @@ public:
     JSC::JSObject* debuggerScopeExtensionObject(JSC::Debugger&, JSC::JSGlobalObject*, JSC::DebuggerCallFrame&) final;
 
     // JSC::Debugger::Observer
-    void didParseSource(JSC::SourceID, const JSC::Debugger::Script&) final;
+    void didParseSource(JSC::JSGlobalObject*, JSC::SourceID, const JSC::Debugger::Script&) final;
     void failedToParseSource(const String& url, const String& data, int firstLine, int errorLine, const String& errorMessage) final;
     void didCreateNativeExecutable(JSC::NativeExecutable&) final;
     void willCallNativeExecutable(JSC::CallFrame*) final;
@@ -123,12 +126,13 @@ public:
     void applyBreakpoints(JSC::CodeBlock*) final;
     void breakpointActionSound(JSC::BreakpointActionID) final;
     void breakpointActionProbe(JSC::JSGlobalObject*, JSC::BreakpointActionID, unsigned batchId, unsigned sampleId, JSC::JSValue sample) final;
-    void didDeferBreakpointPause(JSC::BreakpointID) final;
+    void didDropPauseAtNextOpportunity() final;
+    void didStepEndInAnotherDebugger() final;
 
-    bool NODELETE isPaused() const;
-    bool NODELETE breakpointsActive() const;
+    NODELETE bool isPaused() const;
+    NODELETE bool breakpointsActive() const;
 
-    void NODELETE setSuppressAllPauses(bool);
+    NODELETE void setSuppressAllPauses(bool);
 
     void handleConsoleAssert(const String& message);
 
@@ -141,10 +145,12 @@ public:
     };
 
     void didScheduleAsyncCall(JSC::JSGlobalObject*, AsyncCallType, uint64_t callbackId, bool singleShot);
+    void didScheduleAsyncCall(Ref<ScriptCallStack>&&, AsyncCallType, uint64_t callbackId, bool singleShot, RefPtr<AsyncStackTrace>&& parent);
     void didCancelAsyncCall(AsyncCallType, uint64_t callbackId);
     void willDispatchAsyncCall(AsyncCallType, uint64_t callbackId);
     void didDispatchAsyncCall(AsyncCallType, uint64_t callbackId);
     AsyncStackTrace* currentParentStackTrace() const;
+    int asyncStackTraceDepth() const { return m_asyncStackTraceDepth; }
 
     void schedulePauseAtNextOpportunity(DebuggerFrontendDispatcher::Reason, RefPtr<JSON::Object>&& data = nullptr);
     void cancelPauseAtNextOpportunity();
@@ -172,7 +178,7 @@ protected:
 
     Protocol::ErrorStringOr<std::tuple<Ref<Protocol::Runtime::RemoteObject>, std::optional<bool> /* wasThrown */, std::optional<int> /* savedResultIndex */>> evaluateOnCallFrame(InjectedScript&, const Protocol::Debugger::CallFrameId&, const String& expression, const String& objectGroup, std::optional<bool>&& includeCommandLineAPI, std::optional<bool>&& doNotPauseOnExceptionsAndMuteConsole, std::optional<bool>&& returnByValue, std::optional<bool>&& generatePreview, std::optional<bool>&& saveResult, std::optional<bool>&& emulateUserGesture);
 
-    InjectedScriptManager& injectedScriptManager() const { return m_injectedScriptManager; }
+    InjectedScriptManager& injectedScriptManager() const LIFETIME_BOUND { return m_injectedScriptManager; }
     virtual InjectedScript injectedScriptForEval(Protocol::ErrorString&, std::optional<Protocol::Runtime::ExecutionContextId>&&) = 0;
 
     JSC::Debugger& debugger() { return m_debugger; }
@@ -181,6 +187,7 @@ protected:
     virtual void unmuteConsole() = 0;
 
     virtual String sourceMapURLForScript(const JSC::Debugger::Script&);
+    virtual String requestIdForScript(JSC::JSGlobalObject*, const JSC::Debugger::Script&);
 
     void didClearGlobalObject();
     virtual void didClearAsyncStackTraceData();
@@ -235,6 +242,7 @@ private:
     void clearPauseDetails();
     void clearExceptionValue();
     void clearAsyncStackTraceData();
+    void removeActiveAsyncCalls();
 
     enum class ShouldDispatchResumed { No, WhenIdle, WhenContinued };
     void registerIdleHandler();
@@ -247,14 +255,14 @@ private:
     RefPtr<JSON::Object> buildExceptionPauseReason(JSC::JSValue exception, const InjectedScript&);
 
     using AsyncCallIdentifier = std::pair<unsigned, uint64_t>;
-    static AsyncCallIdentifier NODELETE asyncCallIdentifier(AsyncCallType, uint64_t callbackId);
+    NODELETE static AsyncCallIdentifier asyncCallIdentifier(AsyncCallType, uint64_t callbackId);
 
     const UniqueRef<DebuggerFrontendDispatcher> m_frontendDispatcher;
     const Ref<DebuggerBackendDispatcher> m_backendDispatcher;
 
     JSC::Debugger& m_debugger;
     const CheckedRef<InjectedScriptManager> m_injectedScriptManager;
-    UncheckedKeyHashMap<JSC::SourceID, JSC::Debugger::Script> m_scripts;
+    HashMap<JSC::SourceID, JSC::Debugger::Script> m_scripts;
 
     struct BlackboxedScript {
         String url;
@@ -263,9 +271,9 @@ private:
 
         // This is only used to restrict where within the script to ignore pausing.
         // Put another way, it doesn't change whether the script is blackboxed.
-        UncheckedKeyHashSet<JSC::Debugger::BlackboxRange> ranges;
+        HashSet<JSC::Debugger::BlackboxRange> ranges;
 
-        inline bool NODELETE operator==(const BlackboxedScript& other) const
+        NODELETE inline bool operator==(const BlackboxedScript& other) const
         {
             return url == other.url
                 && caseSensitive == other.caseSensitive
@@ -279,13 +287,13 @@ private:
     };
     Vector<BlackboxedScript> m_blackboxedScripts;
 
-    UncheckedKeyHashSet<Listener*> m_listeners;
+    HashSet<Listener*> m_listeners;
 
     JSC::JSGlobalObject* m_pausedGlobalObject { nullptr };
     JSC::Strong<JSC::Unknown> m_currentCallStack;
 
-    UncheckedKeyHashMap<Protocol::Debugger::BreakpointId, ProtocolBreakpoint> m_protocolBreakpointForProtocolBreakpointID;
-    UncheckedKeyHashMap<Protocol::Debugger::BreakpointId, JSC::BreakpointsVector> m_debuggerBreakpointsForProtocolBreakpointID;
+    HashMap<Protocol::Debugger::BreakpointId, ProtocolBreakpoint> m_protocolBreakpointForProtocolBreakpointID;
+    HashMap<Protocol::Debugger::BreakpointId, JSC::BreakpointsVector> m_debuggerBreakpointsForProtocolBreakpointID;
     JSC::BreakpointID m_nextDebuggerBreakpointID { JSC::noBreakpointID + 1 };
 
     RefPtr<JSC::Breakpoint> m_continueToLocationDebuggerBreakpoint;
@@ -298,7 +306,7 @@ private:
     DebuggerFrontendDispatcher::Reason m_lastPauseReason;
     RefPtr<JSON::Object> m_lastPauseData;
 
-    UncheckedKeyHashMap<AsyncCallIdentifier, RefPtr<AsyncStackTrace>> m_pendingAsyncCalls;
+    HashMap<AsyncCallIdentifier, RefPtr<AsyncStackTrace>> m_pendingAsyncCalls;
     Vector<AsyncCallIdentifier> m_currentAsyncCallIdentifierStack;
     int m_asyncStackTraceDepth { 0 };
 
@@ -314,7 +322,7 @@ private:
         RefPtr<JSC::Breakpoint> specialBreakpoint;
 
         // Avoid having to (re)match the searcher each time a function as called.
-        UncheckedKeyHashSet<String> knownMatchingSymbols;
+        HashSet<String> knownMatchingSymbols;
 
         inline bool operator==(const SymbolicBreakpoint& other) const
         {

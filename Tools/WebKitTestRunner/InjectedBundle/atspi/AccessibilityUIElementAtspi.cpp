@@ -101,8 +101,8 @@ unsigned AccessibilityUIElementAtspi::childrenCount()
 RefPtr<AccessibilityUIElement> AccessibilityUIElementAtspi::elementAtPoint(int x, int y)
 {
     m_element->updateBackingStore();
-    auto* element = m_element->hitTest({ x, y }, WebCore::Atspi::CoordinateType::WindowCoordinates);
-    return AccessibilityUIElementAtspi::create(element ? element : m_element.get());
+    RefPtr element = m_element->hitTest({ x, y }, WebCore::Atspi::CoordinateType::WindowCoordinates);
+    return AccessibilityUIElementAtspi::create(element ? element : m_element);
 }
 
 unsigned AccessibilityUIElementAtspi::indexOfChild(AccessibilityUIElement* element)
@@ -113,7 +113,7 @@ unsigned AccessibilityUIElementAtspi::indexOfChild(AccessibilityUIElement* eleme
 RefPtr<AccessibilityUIElement> AccessibilityUIElementAtspi::childAtIndex(unsigned index)
 {
     m_element->updateBackingStore();
-    if (auto* child = m_element->childAt(index))
+    if (RefPtr child = m_element->childAt(index))
         return AccessibilityUIElementAtspi::create(child);
     return nullptr;
 }
@@ -234,7 +234,7 @@ RefPtr<AccessibilityUIElement> AccessibilityUIElementAtspi::selectedChildAtIndex
         return nullptr;
 
     m_element->updateBackingStore();
-    if (auto* selectedChild = m_element->selectedChild(index))
+    if (RefPtr selectedChild = m_element->selectedChild(index))
         return AccessibilityUIElementAtspi::create(selectedChild);
     return nullptr;
 }
@@ -271,14 +271,14 @@ RefPtr<AccessibilityUIElement> AccessibilityUIElementAtspi::disclosedByRow()
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributesOfLinkedUIElements()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributesOfLinkedUIElements()
 {
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributesOfDocumentLinks()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributesOfDocumentLinks()
 {
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
 static String attributesOfElement(AccessibilityUIElement& element)
@@ -289,8 +289,8 @@ static String attributesOfElement(AccessibilityUIElement& element)
 
     builder.append("AXParent: "_s);
     if (auto parent = element.parentElement()) {
-        builder.append(parent->role()->string().substring(8));
-        auto parentName = parent->title()->string().substring(9);
+        builder.append(substring(parent->role()->string(), 8));
+        String parentName = substring(parent->title()->string(), 9);
         if (!parentName.isEmpty())
             builder.append(": "_s, parentName);
     } else
@@ -365,8 +365,7 @@ static String attributesOfElements(Vector<Ref<AccessibilityUIElement>>& elements
 
 static Vector<Ref<AccessibilityUIElement>> elementsVector(const Vector<Ref<WebCore::AccessibilityObjectAtspi>>& wrappers)
 {
-    Vector<Ref<AccessibilityUIElement>> elements;
-    elements.reserveInitialCapacity(wrappers.size());
+    Vector<Ref<AccessibilityUIElement>> elements(ReserveCapacityTag { }, wrappers.size());
     for (auto& wrapper : wrappers)
         elements.append(AccessibilityUIElementAtspi::create(wrapper.ptr()));
     return elements;
@@ -378,20 +377,20 @@ static String attributesOfElements(const Vector<Ref<WebCore::AccessibilityObject
     return attributesOfElements(elements);
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributesOfChildren()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributesOfChildren()
 {
     m_element->updateBackingStore();
-    return OpaqueJSString::tryCreate(attributesOfElements(m_element->children())).leakRef();
+    return OpaqueJSString::tryCreate(attributesOfElements(m_element->children()).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::allAttributes()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::allAttributes()
 {
-    return OpaqueJSString::tryCreate(attributesOfElement(*this)).leakRef();
+    return OpaqueJSString::tryCreate(attributesOfElement(*this).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::stringDescriptionOfAttributeValue(JSStringRef attribute)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::stringDescriptionOfAttributeValue(JSStringRef attribute)
 {
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
 static bool checkElementState(WebCore::AccessibilityObjectAtspi* element, WebCore::Atspi::State state)
@@ -399,46 +398,46 @@ static bool checkElementState(WebCore::AccessibilityObjectAtspi* element, WebCor
     return element->states().contains(state);
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::stringAttributeValue(JSStringRef attribute)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::stringAttributeValue(JSStringRef attribute)
 {
     String attributeName = toWTFString(attribute);
     if (attributeName == "AXSelectedText"_s) {
         if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Text))
-            return JSStringCreateWithCharacters(nullptr, 0);
+            return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
         m_element->updateBackingStore();
         auto text = m_element->text();
         auto offset = m_element->selectedRange();
-        return OpaqueJSString::tryCreate(text.substring(offset.x(), offset.y() - offset.x())).leakRef();
+        return OpaqueJSString::tryCreate(text.substring(offset.x(), offset.y() - offset.x()).releaseImpl());
     }
 
     m_element->updateBackingStore();
     auto attributes = m_element->attributes();
 
     if (attributeName == "AXPlaceholderValue"_s)
-        return OpaqueJSString::tryCreate(attributes.get("placeholder-text"_s)).leakRef();
+        return OpaqueJSString::tryCreate(attributes.get("placeholder-text"_s).releaseImpl());
 
     if (attributeName == "AXInvalid"_s) {
         auto textAttributes = m_element->textAttributes();
         auto value = textAttributes.attributes.get("invalid"_s);
         if (value.isEmpty())
             value = checkElementState(m_element.get(), WebCore::Atspi::State::InvalidEntry) ? "true"_s : "false"_s;
-        return OpaqueJSString::tryCreate(value).leakRef();
+        return OpaqueJSString::tryCreate(value.releaseImpl());
     }
 
     if (attributeName == "AXARIALive"_s)
-        return OpaqueJSString::tryCreate(attributes.get("live"_s)).leakRef();
+        return OpaqueJSString::tryCreate(attributes.get("live"_s).releaseImpl());
 
     if (attributeName == "AXARIARelevant"_s)
-        return OpaqueJSString::tryCreate(attributes.get("relevant"_s)).leakRef();
+        return OpaqueJSString::tryCreate(attributes.get("relevant"_s).releaseImpl());
 
     if (attributeName == "AXAutocompleteValue"_s)
-        return OpaqueJSString::tryCreate(attributes.get("autocomplete"_s)).leakRef();
+        return OpaqueJSString::tryCreate(attributes.get("autocomplete"_s).releaseImpl());
 
     if (attributeName == "AXKeyShortcutsValue"_s)
-        return OpaqueJSString::tryCreate(attributes.get("keyshortcuts"_s)).leakRef();
+        return OpaqueJSString::tryCreate(attributes.get("keyshortcuts"_s).releaseImpl());
 
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
 double AccessibilityUIElementAtspi::numberAttributeValue(JSStringRef attribute)
@@ -466,32 +465,32 @@ double AccessibilityUIElementAtspi::numberAttributeValue(JSStringRef attribute)
     return 0;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::currentStateValue() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::currentStateValue() const
 {
     m_element->updateBackingStore();
     auto value = m_element->attributes().get("current"_s);
-    return OpaqueJSString::tryCreate(!value.isNull() ? value : "false"_s).leakRef();
+    return OpaqueJSString::tryCreate((!value.isNull() ? value : "false"_s).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::sortDirection() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::sortDirection() const
 {
     m_element->updateBackingStore();
     auto sort = m_element->attributes().get("sort"_s);
 
     if (sort == "ascending"_s)
-        return OpaqueJSString::tryCreate("AXAscendingSortDirection"_s).leakRef();
+        return OpaqueJSString::tryCreate("AXAscendingSortDirection"_s);
     if (sort == "descending"_s)
-        return OpaqueJSString::tryCreate("AXDescendingSortDirection"_s).leakRef();
+        return OpaqueJSString::tryCreate("AXDescendingSortDirection"_s);
     if (sort == "other"_s)
-        return OpaqueJSString::tryCreate("AXUnknownSortDirection"_s).leakRef();
+        return OpaqueJSString::tryCreate("AXUnknownSortDirection"_s);
 
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::domIdentifier() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::domIdentifier() const
 {
     m_element->updateBackingStore();
-    return OpaqueJSString::tryCreate(m_element->attributes().get("id"_s)).leakRef();
+    return OpaqueJSString::tryCreate(m_element->attributes().get("id"_s).releaseImpl());
 }
 
 JSValueRef AccessibilityUIElementAtspi::uiElementArrayAttributeValue(JSContextRef, JSStringRef attribute)
@@ -663,9 +662,9 @@ bool AccessibilityUIElementAtspi::isAttributeSupported(JSStringRef attribute)
     return false;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::parameterizedAttributeNames()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::parameterizedAttributeNames()
 {
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
 static String xmlRoleValueString(const String& xmlRoles)
@@ -886,54 +885,54 @@ static String roleValueToString(WebCore::Atspi::Role roleValue)
     return { };
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::role()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::role()
 {
     m_element->updateBackingStore();
     auto roleValue = m_element->role();
     auto roleValueString = roleValue == WebCore::Atspi::Role::Landmark ? xmlRoleValueString(m_element->attributes().get("xml-roles"_s)) : roleValueToString(roleValue);
     if (roleValueString.isEmpty())
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
-    return OpaqueJSString::tryCreate(makeString("AXRole: "_s, roleValueString)).leakRef();
+    return OpaqueJSString::tryCreate(makeString("AXRole: "_s, roleValueString).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::subrole()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::subrole()
 {
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::roleDescription()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::roleDescription()
 {
     m_element->updateBackingStore();
     auto roleDescription = m_element->attributes().get("roledescription"_s);
-    return OpaqueJSString::tryCreate(makeString("AXRoleDescription: "_s, roleDescription)).leakRef();
+    return OpaqueJSString::tryCreate(makeString("AXRoleDescription: "_s, roleDescription).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::computedRoleString()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::computedRoleString()
 {
     m_element->updateBackingStore();
     auto computedRole = m_element->attributes().get("computed-role"_s);
     if (computedRole.isEmpty())
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
-    return OpaqueJSString::tryCreate(computedRole).leakRef();
+    return OpaqueJSString::tryCreate(computedRole.releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::title()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::title()
 {
     m_element->updateBackingStore();
     auto titleValue = makeString("AXTitle: "_s, m_element->name().span());
-    return OpaqueJSString::tryCreate(titleValue).leakRef();
+    return OpaqueJSString::tryCreate(titleValue.releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::description()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::description()
 {
     m_element->updateBackingStore();
     auto descriptionValue = makeString("AXDescription: "_s, m_element->description().span());
-    return OpaqueJSString::tryCreate(descriptionValue).leakRef();
+    return OpaqueJSString::tryCreate(descriptionValue.releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::orientation() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::orientation() const
 {
     m_element->updateBackingStore();
     ASCIILiteral orientation;
@@ -945,7 +944,7 @@ JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::orientation() const
         orientation = "AXUnknownOrientation"_s;
 
     auto orientationValue = makeString("AXOrientation: "_s, orientation);
-    return OpaqueJSString::tryCreate(orientationValue).leakRef();
+    return OpaqueJSString::tryCreate(orientationValue.releaseImpl());
 }
 
 bool AccessibilityUIElementAtspi::isAtomicLiveRegion() const
@@ -953,51 +952,51 @@ bool AccessibilityUIElementAtspi::isAtomicLiveRegion() const
     return false;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::liveRegionRelevant() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::liveRegionRelevant() const
 {
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::liveRegionStatus() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::liveRegionStatus() const
 {
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::stringValue()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::stringValue()
 {
     m_element->updateBackingStore();
     if (m_element->role() == WebCore::Atspi::Role::ComboBox) {
         // Tests expect the combo box to expose the selected element name as the string value.
         if (auto menu = childAtIndex(0)) {
-            if (auto* selectedChild = static_cast<AccessibilityUIElementAtspi*>(menu.get())->m_element->selectedChild(0))
-                return OpaqueJSString::tryCreate(makeString("AXValue: "_s, selectedChild->name().span())).leakRef();
+            if (RefPtr selectedChild = static_cast<AccessibilityUIElementAtspi*>(menu.get())->m_element->selectedChild(0))
+                return OpaqueJSString::tryCreate(makeString("AXValue: "_s, selectedChild->name().span()).releaseImpl());
         }
     }
 
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Text))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     auto value = makeString("AXValue: "_s, makeStringByReplacingAll(makeStringByReplacingAll(m_element->text(), '\n', "<\\n>"_s), objectReplacementCharacter, "<obj>"_s));
-    return OpaqueJSString::tryCreate(value).leakRef();
+    return OpaqueJSString::tryCreate(value.releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::language()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::language()
 {
     m_element->updateBackingStore();
     auto locale = m_element->locale();
     if (locale.isEmpty())
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
-    return OpaqueJSString::tryCreate(makeString("AXLanguage: "_s, locale)).leakRef();
+    return OpaqueJSString::tryCreate(makeString("AXLanguage: "_s, locale).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::helpText() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::helpText() const
 {
     m_element->updateBackingStore();
     auto relationMap = m_element->relationMap();
     auto targets = relationMap.get(WebCore::Atspi::Relation::DescribedBy);
     if (targets.isEmpty())
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     StringBuilder builder;
     builder.append("AXHelp: "_s);
@@ -1011,7 +1010,7 @@ JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::helpText() const
         builder.append(target->text());
     }
 
-    return OpaqueJSString::tryCreate(builder.toString()).leakRef();
+    return OpaqueJSString::tryCreate(builder.releaseStringImpl());
 }
 
 double AccessibilityUIElementAtspi::pageX()
@@ -1093,12 +1092,12 @@ double AccessibilityUIElementAtspi::maxValue()
     return m_element->maximumValue();
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::valueDescription()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::valueDescription()
 {
     m_element->updateBackingStore();
     auto attributes = m_element->attributes();
     auto value = makeString("AXValueDescription: "_s, attributes.get("valuetext"_s));
-    return OpaqueJSString::tryCreate(value).leakRef();
+    return OpaqueJSString::tryCreate(value.releaseImpl());
 }
 
 int AccessibilityUIElementAtspi::insertionPointLineNumber()
@@ -1187,9 +1186,9 @@ int AccessibilityUIElementAtspi::hierarchicalLevel() const
     return parseIntegerAllowingTrailingJunk<int>(level).value_or(0);
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::speakAs()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::speakAs()
 {
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
 bool AccessibilityUIElementAtspi::isGrabbed() const
@@ -1198,13 +1197,13 @@ bool AccessibilityUIElementAtspi::isGrabbed() const
     return m_element->attributes().get("grabbed"_s) == "true"_s;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::ariaDropEffects() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::ariaDropEffects() const
 {
     m_element->updateBackingStore();
     auto dropEffects = m_element->attributes().get("dropeffect"_s);
     if (dropEffects.isEmpty())
-        return JSStringCreateWithCharacters(nullptr, 0);
-    return OpaqueJSString::tryCreate(dropEffects).leakRef();
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
+    return OpaqueJSString::tryCreate(dropEffects.releaseImpl());
 }
 
 int AccessibilityUIElementAtspi::lineForIndex(int index)
@@ -1226,10 +1225,10 @@ int AccessibilityUIElementAtspi::lineForIndex(int index)
     return lineNumber;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::rangeForLine(int line)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::rangeForLine(int line)
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Text))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
     WebCore::IntPoint offset;
@@ -1237,45 +1236,45 @@ JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::rangeForLine(int line)
         offset = m_element->boundaryOffset(offset.y(), WebCore::AccessibilityObjectAtspi::TextGranularity::LineStart);
 
     auto range = makeString('{', offset.x(), ", "_s, offset.y() - offset.x(), '}');
-    return OpaqueJSString::tryCreate(range).leakRef();
+    return OpaqueJSString::tryCreate(range.releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::rangeForPosition(int x, int y)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::rangeForPosition(int x, int y)
 {
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::boundsForRange(unsigned location, unsigned length)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::boundsForRange(unsigned location, unsigned length)
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Text))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
     auto rect = m_element->boundsForRange(location, length, WebCore::Atspi::CoordinateType::WindowCoordinates);
     auto bounds = makeString('{', rect.x(), ", "_s, rect.y(), ", "_s, rect.width(), ", "_s, rect.height(), '}');
-    return OpaqueJSString::tryCreate(bounds).leakRef();
+    return OpaqueJSString::tryCreate(bounds.releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::stringForRange(unsigned location, unsigned length)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::stringForRange(unsigned location, unsigned length)
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Text))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
-    return OpaqueJSString::tryCreate(m_element->text().substring(location, length)).leakRef();
+    return OpaqueJSString::tryCreate(m_element->text().substring(location, length).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributedStringForRange(unsigned location, unsigned length)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributedStringForRange(unsigned location, unsigned length)
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Text))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
     auto text = m_element->text();
     auto limit = location + length;
 
     if (limit > text.length())
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     StringBuilder builder;
 
@@ -1300,7 +1299,7 @@ JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributedStringForRange(u
         endOffset = attributes.endOffset;
     }
 
-    return OpaqueJSString::tryCreate(builder.toString()).leakRef();
+    return OpaqueJSString::tryCreate(builder.releaseStringImpl());
 }
 
 bool AccessibilityUIElementAtspi::attributedStringRangeIsMisspelled(unsigned location, unsigned length)
@@ -1323,55 +1322,55 @@ JSValueRef AccessibilityUIElementAtspi::uiElementsForSearchPredicate(JSContextRe
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::selectTextWithCriteria(JSContextRef context, JSStringRef ambiguityResolution, JSValueRef searchStrings, JSStringRef replacementString, JSStringRef activity)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::selectTextWithCriteria(JSContextRef context, JSStringRef ambiguityResolution, JSValueRef searchStrings, JSStringRef replacementString, JSStringRef activity)
 {
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributesOfColumnHeaders()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributesOfColumnHeaders()
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Table))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
-    return OpaqueJSString::tryCreate(attributesOfElements(m_element->columnHeaders())).leakRef();
+    return OpaqueJSString::tryCreate(attributesOfElements(m_element->columnHeaders()).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributesOfRowHeaders()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributesOfRowHeaders()
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Table))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
-    return OpaqueJSString::tryCreate(attributesOfElements(m_element->rowHeaders())).leakRef();
+    return OpaqueJSString::tryCreate(attributesOfElements(m_element->rowHeaders()).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributesOfColumns()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributesOfColumns()
 {
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributesOfRows()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributesOfRows()
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Table))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
-    return OpaqueJSString::tryCreate(attributesOfElements(m_element->rows())).leakRef();
+    return OpaqueJSString::tryCreate(attributesOfElements(m_element->rows()).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributesOfVisibleCells()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributesOfVisibleCells()
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Table))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
-    return OpaqueJSString::tryCreate(attributesOfElements(m_element->cells())).leakRef();
+    return OpaqueJSString::tryCreate(attributesOfElements(m_element->cells()).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributesOfHeader()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributesOfHeader()
 {
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
 int AccessibilityUIElementAtspi::rowCount()
@@ -1397,32 +1396,32 @@ int AccessibilityUIElementAtspi::indexInTable()
     return -1;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::rowIndexRange()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::rowIndexRange()
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::TableCell))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
     auto position = m_element->cellPosition().first;
     auto span = m_element->rowSpan();
     if (!position || !span)
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
-    return OpaqueJSString::tryCreate(makeString('{', *position, ", "_s, span, '}')).leakRef();
+    return OpaqueJSString::tryCreate(makeString('{', *position, ", "_s, span, '}').releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::columnIndexRange()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::columnIndexRange()
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::TableCell))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
     auto position = m_element->cellPosition().second;
     auto span = m_element->columnSpan();
     if (!position || !span)
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
-    return OpaqueJSString::tryCreate(makeString('{', *position, ", "_s, span, '}')).leakRef();
+    return OpaqueJSString::tryCreate(makeString('{', *position, ", "_s, span, '}').releaseImpl());
 }
 
 RefPtr<AccessibilityUIElement> AccessibilityUIElementAtspi::cellForColumnAndRow(unsigned column, unsigned row)
@@ -1431,7 +1430,7 @@ RefPtr<AccessibilityUIElement> AccessibilityUIElementAtspi::cellForColumnAndRow(
         return nullptr;
 
     m_element->updateBackingStore();
-    if (auto* cell = m_element->cell(row, column))
+    if (RefPtr cell = m_element->cell(row, column))
         return AccessibilityUIElementAtspi::create(cell);
     return nullptr;
 }
@@ -1446,15 +1445,15 @@ RefPtr<AccessibilityUIElement> AccessibilityUIElementAtspi::verticalScrollbar() 
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::selectedTextRange()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::selectedTextRange()
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Text))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
     auto offset = m_element->selectedRange();
     auto range = makeString('{', offset.x(), ", "_s, offset.y() - offset.x(), '}');
-    return OpaqueJSString::tryCreate(range).leakRef();
+    return OpaqueJSString::tryCreate(range.releaseImpl());
 }
 
 RefPtr<AccessibilityTextMarkerRange> AccessibilityUIElementAtspi::intersectionWithSelectionRange()
@@ -1473,7 +1472,7 @@ bool AccessibilityUIElementAtspi::setSelectedTextRange(unsigned location, unsign
     return true;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::textInputMarkedRange() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::textInputMarkedRange() const
 {
     return nullptr;
 }
@@ -1484,7 +1483,7 @@ void AccessibilityUIElementAtspi::increment()
         return;
 
     m_element->updateBackingStore();
-    m_element->setCurrentValue(intValue() + m_element->minimumIncrement());
+    m_element->increment();
 }
 
 void AccessibilityUIElementAtspi::decrement()
@@ -1493,7 +1492,7 @@ void AccessibilityUIElementAtspi::decrement()
         return;
 
     m_element->updateBackingStore();
-    m_element->setCurrentValue(intValue() - m_element->minimumIncrement());
+    m_element->decrement();
 }
 
 void AccessibilityUIElementAtspi::showMenu()
@@ -1504,6 +1503,12 @@ void AccessibilityUIElementAtspi::press()
 {
     m_element->updateBackingStore();
     m_element->doAction();
+}
+
+bool AccessibilityUIElementAtspi::dismiss()
+{
+    m_element->updateBackingStore();
+    return m_element->dismiss();
 }
 
 void AccessibilityUIElementAtspi::setSelectedChild(AccessibilityUIElement* element) const
@@ -1540,7 +1545,7 @@ void AccessibilityUIElementAtspi::clearSelectedChildren() const
 RefPtr<AccessibilityUIElement> AccessibilityUIElementAtspi::activeElement() const
 {
     m_element->updateBackingStore();
-    if (auto* activeDescendant = m_element->activeDescendant())
+    if (RefPtr activeDescendant = m_element->activeDescendant())
         return AccessibilityUIElementAtspi::create(activeDescendant);
     return nullptr;
 }
@@ -1554,29 +1559,29 @@ JSValueRef AccessibilityUIElementAtspi::selectedChildren(JSContextRef context)
     return makeJSArray(context, elementsVector(m_element->selectedChildren()));
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::accessibilityValue() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::accessibilityValue() const
 {
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::url()
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::url()
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Hyperlink))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
     auto axURL = m_element->url();
     if (axURL.isNull())
-        return JSStringCreateWithUTF8CString("AXURL: (null)");
+        return adoptRef(JSStringCreateWithUTF8CString("AXURL: (null)"));
 
-    auto stringURL = axURL.string();
+    String stringURL = axURL.string();
     if (axURL.protocolIsFile()) {
         // Do not expose absolute paths.
         auto index = stringURL.find("LayoutTests"_s);
         if (index != notFound)
             stringURL = stringURL.substring(index);
     }
-    return OpaqueJSString::tryCreate(makeString("AXURL: "_s, stringURL)).leakRef();
+    return OpaqueJSString::tryCreate(makeString("AXURL: "_s, stringURL).releaseImpl());
 }
 
 bool AccessibilityUIElementAtspi::addNotificationListener(JSContextRef, JSValueRef functionCallback)
@@ -1660,6 +1665,8 @@ bool AccessibilityUIElementAtspi::hasPopup() const
 
 void AccessibilityUIElementAtspi::takeFocus()
 {
+    m_element->updateBackingStore();
+    m_element->focus();
 }
 
 void AccessibilityUIElementAtspi::takeSelection()
@@ -1700,14 +1707,14 @@ RefPtr<AccessibilityTextMarker> AccessibilityUIElementAtspi::nextTextMarker(Acce
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::stringForTextMarkerRange(AccessibilityTextMarkerRange* markerRange)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::stringForTextMarkerRange(AccessibilityTextMarkerRange* markerRange)
 {
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::rectsForTextMarkerRange(AccessibilityTextMarkerRange* markerRange, JSStringRef searchText)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::rectsForTextMarkerRange(AccessibilityTextMarkerRange* markerRange, JSStringRef searchText)
 {
-    return JSStringCreateWithCharacters(nullptr, 0);
+    return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 }
 
 RefPtr<AccessibilityTextMarkerRange> AccessibilityUIElementAtspi::textMarkerRangeForMarkers(AccessibilityTextMarker* startMarker, AccessibilityTextMarker* endMarker)
@@ -1745,17 +1752,17 @@ RefPtr<AccessibilityUIElement> AccessibilityUIElementAtspi::accessibilityElement
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributedStringForTextMarkerRange(AccessibilityTextMarkerRange*)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributedStringForTextMarkerRange(AccessibilityTextMarkerRange*)
 {
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributedStringForTextMarkerRangeWithDidSpellCheck(AccessibilityTextMarkerRange*)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributedStringForTextMarkerRangeWithDidSpellCheck(AccessibilityTextMarkerRange*)
 {
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::attributedStringForTextMarkerRangeWithOptions(AccessibilityTextMarkerRange*, bool)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::attributedStringForTextMarkerRangeWithOptions(AccessibilityTextMarkerRange*, bool)
 {
     return nullptr;
 }
@@ -1811,32 +1818,32 @@ void AccessibilityUIElementAtspi::scrollToMakeVisibleWithSubFocus(int x, int y, 
 {
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::supportedActions() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::supportedActions() const
 {
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::pathDescription() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::pathDescription() const
 {
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::pathAsBounds() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::pathAsBounds() const
 {
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::mathPostscriptsDescription() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::mathPostscriptsDescription() const
 {
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::mathPrescriptsDescription() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::mathPrescriptsDescription() const
 {
     return nullptr;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::classList() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::classList() const
 {
     return nullptr;
 }
@@ -1857,33 +1864,58 @@ static String stringAtOffset(WebCore::AccessibilityObjectAtspi* element, int off
     return makeString(text.substring(startOffset, endOffset - startOffset), ", "_s, startOffset, ", "_s, endOffset);
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::characterAtOffset(int offset)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::characterAtOffset(int offset)
 {
     if (!m_element->interfaces().contains(WebCore::AccessibilityObjectAtspi::Interface::Text))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     m_element->updateBackingStore();
     auto text = m_element->text();
     if (offset < 0 || offset > static_cast<int>(text.length()))
-        return JSStringCreateWithCharacters(nullptr, 0);
+        return adoptRef(JSStringCreateWithCharacters(nullptr, 0));
 
     auto string = makeString(text.substring(offset, 1), ", "_s, offset, ", "_s, offset + 1);
-    return OpaqueJSString::tryCreate(string).leakRef();
+    return OpaqueJSString::tryCreate(string.releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::wordAtOffset(int offset)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::wordAtOffset(int offset)
 {
-    return OpaqueJSString::tryCreate(stringAtOffset(m_element.get(), offset, WebCore::AccessibilityObjectAtspi::TextGranularity::WordStart)).leakRef();
+    return OpaqueJSString::tryCreate(stringAtOffset(m_element.get(), offset, WebCore::AccessibilityObjectAtspi::TextGranularity::WordStart).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::lineAtOffset(int offset)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::lineAtOffset(int offset)
 {
-    return OpaqueJSString::tryCreate(stringAtOffset(m_element.get(), offset, WebCore::AccessibilityObjectAtspi::TextGranularity::LineStart)).leakRef();
+    return OpaqueJSString::tryCreate(stringAtOffset(m_element.get(), offset, WebCore::AccessibilityObjectAtspi::TextGranularity::LineStart).releaseImpl());
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::sentenceAtOffset(int offset)
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::sentenceAtOffset(int offset)
 {
-    return OpaqueJSString::tryCreate(stringAtOffset(m_element.get(), offset, WebCore::AccessibilityObjectAtspi::TextGranularity::SentenceStart)).leakRef();
+    return OpaqueJSString::tryCreate(stringAtOffset(m_element.get(), offset, WebCore::AccessibilityObjectAtspi::TextGranularity::SentenceStart).releaseImpl());
+}
+
+
+RefPtr<AccessibilityUIElement> AccessibilityUIElementAtspi::focusableAncestor()
+{
+    m_element->updateBackingStore();
+    if (auto ancestor = m_element->focusableAncestor())
+        return AccessibilityUIElementAtspi::create(ancestor);
+    return nullptr;
+}
+
+RefPtr<AccessibilityUIElement> AccessibilityUIElementAtspi::editableAncestor()
+{
+    m_element->updateBackingStore();
+    if (auto ancestor = m_element->editableAncestor())
+        return AccessibilityUIElementAtspi::create(ancestor);
+    return nullptr;
+}
+
+RefPtr<AccessibilityUIElement> AccessibilityUIElementAtspi::highestEditableAncestor()
+{
+    m_element->updateBackingStore();
+    if (auto ancestor = m_element->highestEditableAncestor())
+        return AccessibilityUIElementAtspi::create(ancestor);
+    return nullptr;
 }
 
 bool AccessibilityUIElementAtspi::replaceTextInRange(JSStringRef, int, int)
@@ -1896,7 +1928,7 @@ bool AccessibilityUIElementAtspi::insertText(JSStringRef)
     return false;
 }
 
-JSRetainPtr<JSStringRef> AccessibilityUIElementAtspi::popupValue() const
+RefPtr<OpaqueJSString> AccessibilityUIElementAtspi::popupValue() const
 {
     return nullptr;
 }

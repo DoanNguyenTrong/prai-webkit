@@ -49,7 +49,7 @@ class WEBCORE_EXPORT MediaSessionManagerCocoa
     WTF_MAKE_TZONE_ALLOCATED(MediaSessionManagerCocoa);
 public:
 #if PLATFORM(MAC)
-    static Ref<MediaSessionManagerCocoa> create(PageIdentifier);
+    NODELETE static Ref<MediaSessionManagerCocoa> create(PageIdentifier);
 #endif
 
     // NowPlayingManagerClient.
@@ -77,21 +77,22 @@ protected:
 
     std::optional<NowPlayingInfo> nowPlayingInfo() const final { return m_nowPlayingInfo; }
 
-    void scheduleSessionStatusUpdate() final;
+    void performSessionStatusUpdate() final;
     void updateNowPlayingInfo() final;
     void setNowPlayingUpdateInterval(double) final;
     double nowPlayingUpdateInterval() final;
     void updateActiveNowPlayingSession(RefPtr<PlatformMediaSessionInterface>);
+    virtual void activeNowPlayingSessionChanged(PlatformMediaSessionInterface*);
     bool shouldUpdateNowPlaying(const NowPlayingInfo&);
 
     void removeSession(PlatformMediaSessionInterface&) override;
     void addSession(PlatformMediaSessionInterface&) override;
     void setCurrentSession(PlatformMediaSessionInterface&) override;
 
-    void sessionWillBeginPlayback(PlatformMediaSessionInterface&, CompletionHandler<void(bool)>&&) override;
+    void sessionDidCompleteAdmission(PlatformMediaSessionInterface&) override;
     void sessionWillEndPlayback(PlatformMediaSessionInterface&, DelayCallingUpdateNowPlaying) override;
     void sessionDidEndRemoteScrubbing(PlatformMediaSessionInterface&) final;
-    void clientCharacteristicsChanged(PlatformMediaSessionInterface&, bool) final;
+    void clientCharacteristicsChanged(PlatformMediaSessionInterface&, bool) override;
     void sessionCanProduceAudioChanged() final;
 
     WeakPtr<PlatformMediaSessionInterface> nowPlayingEligibleSession();
@@ -116,7 +117,7 @@ private:
 
     void possiblyChangeAudioCategory();
 
-#if USE(NOW_PLAYING_ACTIVITY_SUPPRESSION)
+#if PLATFORM(APPLETV)
     static void updateNowPlayingSuppression(const NowPlayingInfo*);
 #endif
 
@@ -137,6 +138,7 @@ private:
     Markable<MediaUniqueIdentifier> m_lastUpdatedNowPlayingInfoUniqueIdentifier;
 
     std::optional<NowPlayingInfo> m_nowPlayingInfo;
+    std::optional<NowPlayingCandidateState> m_lastSentNowPlayingCandidateState;
     const std::unique_ptr<NowPlayingManager> m_nowPlayingManager;
     RunLoop::Timer m_nowPlayingUpdateTimer;
     Seconds m_nowPlayingUpdateInterval { 5_s };

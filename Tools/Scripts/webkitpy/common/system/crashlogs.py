@@ -45,6 +45,12 @@ class CrashLogs(object):
     EXIT_PROCESS_PID_REGEX = re.compile(r'Exit process \d+:(?P<pid>\w+), code')
     DARWIN_PROCESS_REGEX = re.compile(r'^Process:\s+(?P<process_name>.*) \[(?P<pid>\d+)\]$')
 
+    # Reported crash-process name -> exact on-disk procName(s), honored only with a matching PID.
+    # The WebContent names mirror TestController::webProcessName() (device, and internal ".Development").
+    PROCESS_NAME_ALIASES = {
+        'ServiceWorkerProcess': ('com.apple.WebKit.WebContent', 'com.apple.WebKit.WebContent.Development'),
+    }
+
     def __init__(self, host, crash_log_directory, crash_logs_to_skip=[]):
         self._host = host
         if isinstance(crash_log_directory, (list, tuple, set)):
@@ -65,23 +71,61 @@ class CrashLogs(object):
             return self._find_all_logs_darwin(include_errors, newer_than)
         return None
 
+    @staticmethod
+    def _decode_json_report(contents):
+        lines = contents.splitlines()
+        if len(lines) < 2 or not lines[0].startswith('{') or not lines[1].startswith('{'):
+            return None
+        try:
+            json.loads(lines[0])
+            return json.loads('\n'.join(lines[1:]))
+        except ValueError:
+            return None
+
+    @classmethod
+    def crashed_thread(cls, contents):
+        """Returns the exception and the crashed thread's frames of a JSON crash report, or None for any other crash log."""
+        report = cls._decode_json_report(contents)
+        try:
+            index = report['faultingThread']
+            thread = report['threads'][index]
+            images = report.get('usedImages', [])
+            exception = report.get('exception', {})
+            summary = '{}: {} ({})'.format(report.get('procName'), exception.get('type'), exception.get('signal'))
+            if exception.get('subtype'):
+                summary += ', ' + exception['subtype']
+            lines = [summary]
+            for messages in report.get('asi', {}).values():
+                lines.extend(messages)
+            queue = thread.get('queue') or thread.get('name')
+            lines.append('Thread {} crashed{}'.format(index, ': ' + queue if queue else ''))
+            frames = [(images[frame['imageIndex']].get('name', '???'), cls._frame_symbol(frame)) for frame in thread['frames']]
+        except (AttributeError, IndexError, KeyError, TypeError):
+            return None
+        width = max((len(image) for image, _ in frames), default=0)
+        lines.extend('{:<4}{:<{}}  {}'.format(number, image, width, symbol) for number, (image, symbol) in enumerate(frames))
+        return '\n'.join(lines)
+
+    @staticmethod
+    def _frame_symbol(frame):
+        symbol = frame.get('symbol') or '0x{:x}'.format(frame['imageOffset'])
+        if 'sourceFile' in frame:
+            return '{} ({}:{})'.format(symbol, frame['sourceFile'], frame.get('sourceLine'))
+        return symbol
+
     def _parse_darwin_crash_log(self, path):
         contents = self._host.symbolicate_crash_log_if_needed(path)
         if not contents:
             return (None, None, None)
 
-        lines = contents.splitlines()
-        if len(lines) >= 2 and lines[0].startswith('{') and lines[1].startswith('{'):
-            try:
-                json.loads(lines[0])
-                decoded = json.loads('\n'.join(lines[1:]))
-                name = decoded.get('procName')
-                pid = decoded.get('pid')
-                if name and pid:
-                    return (name, pid, contents)
-            except ValueError:
-                pass
+        decoded = self._decode_json_report(contents)
+        if decoded:
+            name = decoded.get('procName')
+            pid = decoded.get('pid')
+            if name and pid:
+                return (name, pid, contents)
 
+        lines = contents.splitlines()
         is_sandbox_violation = False
         for line in lines:
             if line.startswith('Sandbox Violation:'):
@@ -92,11 +136,19 @@ class CrashLogs(object):
         return (None, None, contents)
 
     def _find_newest_log_darwin(self, process_name, pid, include_errors, newer_than):
+        alias_names = CrashLogs.PROCESS_NAME_ALIASES.get(process_name, ()) if pid is not None else ()
+
+        def name_matches(parsed_name):
+            return parsed_name == process_name or parsed_name in alias_names
+
         def is_crash_log(fs, dirpath, basename):
             if self._crash_logs_to_skip and fs.join(dirpath, basename) in self._crash_logs_to_skip:
                 return False
-            return (basename.startswith(process_name + '_') and (basename.endswith('.crash')) or
-                    (process_name in basename and basename.endswith('.ips')))
+            if basename.endswith('.crash'):
+                return basename.startswith(process_name + '_') or any(basename.startswith(name + '_') for name in alias_names)
+            if basename.endswith('.ips'):
+                return process_name in basename or any(name in basename for name in alias_names)
+            return False
 
         logs = []
         for directory in self._crash_log_directories:
@@ -106,7 +158,7 @@ class CrashLogs(object):
             try:
                 if not newer_than or self._host.filesystem.mtime(path) > newer_than:
                     parsed_name, parsed_pid, log_contents = self._parse_darwin_crash_log(path)
-                    if parsed_name == process_name and (pid is None or parsed_pid == pid):
+                    if name_matches(parsed_name) and (pid is None or parsed_pid == pid):
                         return errors + log_contents
             except IOError as e:
                 if include_errors:

@@ -42,6 +42,7 @@
 #include "PictureInPictureWindow.h"
 #include "UserGestureIndicator.h"
 #include "VideoTrackList.h"
+#include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
@@ -52,7 +53,7 @@ HTMLVideoElementPictureInPicture::HTMLVideoElementPictureInPicture(HTMLVideoElem
     : m_videoElement(videoElement)
     , m_pictureInPictureWindow(PictureInPictureWindow::create(protect(videoElement.document())))
 #if !RELEASE_LOG_DISABLED
-    , m_logger(protect(videoElement)->document().logger())
+    , m_logger(protect(protect(videoElement)->document())->logger())
     , m_logIdentifier(uniqueLogIdentifier())
 #endif
 {
@@ -92,8 +93,9 @@ void HTMLVideoElementPictureInPicture::providePictureInPictureTo(HTMLVideoElemen
     provideTo(&videoElement, supplementName(), WTF::move(newSupplement));
 }
 
-void HTMLVideoElementPictureInPicture::requestPictureInPicture(HTMLVideoElement& videoElement, Ref<DeferredPromise>&& promise)
+void HTMLVideoElementPictureInPicture::requestPictureInPicture(HTMLVideoElement& videoElement, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     if (!supportsPictureInPicture()) {
         promise->reject(ExceptionCode::NotSupportedError, "The Picture-in-Picture mode is not supported."_s);
         return;
@@ -115,14 +117,21 @@ void HTMLVideoElementPictureInPicture::requestPictureInPicture(HTMLVideoElement&
         return;
     }
 
-    bool userActivationRequired = !protect(videoElement)->document().pictureInPictureElement();
+    Ref document = protect(videoElement)->document();
+    bool userActivationRequired = !document->pictureInPictureElement();
     if (userActivationRequired && !window->hasTransientActivation()) {
         promise->reject(ExceptionCode::NotAllowedError, "The request is not triggered by a user activation."_s);
         return;
     }
 
+    // Consumed on exit rather than here because MediaElementSession::fullscreenPermitted(), reached through webkitSetPresentationMode() below, accepts this transient activation as the user gesture.
+    auto consumeUserActivation = makeScopeExit([&] {
+        if (userActivationRequired)
+            window->consumeTransientActivation();
+    });
+
     Ref videoElementPictureInPicture = HTMLVideoElementPictureInPicture::from(videoElement);
-    if (protect(videoElement)->document().pictureInPictureElement() == &videoElement) {
+    if (document->pictureInPictureElement() == &videoElement) {
         promise->resolve<IDLInterface<PictureInPictureWindow>>(videoElementPictureInPicture->m_pictureInPictureWindow);
         return;
     }
@@ -139,28 +148,9 @@ void HTMLVideoElementPictureInPicture::requestPictureInPicture(HTMLVideoElement&
         promise->reject(ExceptionCode::NotSupportedError, "The video element does not support the Picture-in-Picture mode."_s);
 }
 
-bool HTMLVideoElementPictureInPicture::autoPictureInPicture(HTMLVideoElement& videoElement)
+void HTMLVideoElementPictureInPicture::exitPictureInPicture(Ref<DeferredPromise>&& promiseMoveIn)
 {
-    return HTMLVideoElementPictureInPicture::from(videoElement).m_autoPictureInPicture;
-}
-
-void HTMLVideoElementPictureInPicture::setAutoPictureInPicture(HTMLVideoElement& videoElement, bool autoPictureInPicture)
-{
-    HTMLVideoElementPictureInPicture::from(videoElement).m_autoPictureInPicture = autoPictureInPicture;
-}
-
-bool HTMLVideoElementPictureInPicture::disablePictureInPicture(HTMLVideoElement& videoElement)
-{
-    return HTMLVideoElementPictureInPicture::from(videoElement).m_disablePictureInPicture;
-}
-
-void HTMLVideoElementPictureInPicture::setDisablePictureInPicture(HTMLVideoElement& videoElement, bool disablePictureInPicture)
-{
-    HTMLVideoElementPictureInPicture::from(videoElement).m_disablePictureInPicture = disablePictureInPicture;
-}
-
-void HTMLVideoElementPictureInPicture::exitPictureInPicture(Ref<DeferredPromise>&& promise)
-{
+    Ref promise = WTF::move(promiseMoveIn);
     INFO_LOG(LOGIDENTIFIER);
     RefPtr videoElement = m_videoElement.ptr();
     if (m_enterPictureInPicturePromise || m_exitPictureInPicturePromise || !videoElement) {
@@ -187,13 +177,13 @@ void HTMLVideoElementPictureInPicture::didEnterPictureInPicture(const IntSize& w
     // 5.1. If pictureInPictureElement is not null, run the exit Picture-in-Picture algorithm.
     //      NOTE: This step is explicitly outside the EventQueue below so that the exit steps
     //      happen both within their own event queue task and before the steps below.
-    if (RefPtr existing = videoElement->document().pictureInPictureElement())
-        HTMLVideoElementPictureInPicture::from(*existing).didExitPictureInPicture();
+    if (RefPtr existing = protect(videoElement->document())->pictureInPictureElement())
+        protect(HTMLVideoElementPictureInPicture::from(*existing))->didExitPictureInPicture();
 
     ActiveDOMObject::queueTaskKeepingObjectAlive(*videoElement, TaskSource::MediaElement, [enterPictureInPicturePromise = std::exchange(m_enterPictureInPicturePromise, nullptr), pictureInPictureWindow = m_pictureInPictureWindow](auto& videoElement) mutable {
 
         // 5.2. Set doc’s Picture-in-Picture element to this.
-        videoElement.document().setPictureInPictureElement(&videoElement);
+        protect(videoElement.document())->setPictureInPictureElement(&videoElement);
 
         // 5.3. Append relevant settings object’s origin to initiators of active Picture-in-Picture sessions.
         // 5.4. If this is fullscreenElement, exit fullscreen.
@@ -220,7 +210,7 @@ void HTMLVideoElementPictureInPicture::didExitPictureInPicture()
 
     INFO_LOG(LOGIDENTIFIER);
     m_pictureInPictureWindow->close();
-    videoElement->document().setPictureInPictureElement(nullptr);
+    protect(videoElement->document())->setPictureInPictureElement(nullptr);
 
     ActiveDOMObject::queueTaskKeepingObjectAlive(*videoElement, TaskSource::MediaElement, [exitPictureInPicturePromise = std::exchange(m_exitPictureInPicturePromise, nullptr), pictureInPictureWindow = m_pictureInPictureWindow](auto& videoElement) mutable {
 

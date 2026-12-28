@@ -38,10 +38,12 @@
 #import <WebCore/EventRegion.h>
 #import <WebCore/GraphicsContext.h>
 #import <WebCore/GraphicsLayerCA.h>
+#import <WebCore/HTMLVideoElement.h>
 #import <WebCore/IOSurface.h>
 #import <WebCore/PlatformCAFilters.h>
 #import <WebCore/PlatformCALayerCocoa.h>
 #import <WebCore/TiledBacking.h>
+#import <wtf/Borrow.h>
 #import <wtf/PointerComparison.h>
 
 #if ENABLE(THREADED_ANIMATIONS)
@@ -144,12 +146,20 @@ PlatformCALayerRemote::~PlatformCALayerRemote()
 
 void PlatformCALayerRemote::moveToContext(RemoteLayerTreeContext& context)
 {
-    if (RefPtr oldContext = m_context.get())
+    RefPtr oldContext = m_context.get();
+
+#if HAVE(AVKIT)
+    RefPtr videoElement = oldContext ? oldContext->videoElementForLayer(layerID()) : nullptr;
+    if (videoElement)
+        context.layerDidEnterContext(*this, layerType(), *videoElement);
+    else
+#endif // HAVE(AVKIT)
+        context.layerDidEnterContext(*this, layerType());
+
+    if (oldContext)
         oldContext->layerWillLeaveContext(*this);
 
     m_context = context;
-
-    context.layerDidEnterContext(*this, layerType());
 
     m_properties.notePropertiesChanged(m_properties.everChangedProperties);
 }
@@ -198,7 +208,7 @@ void PlatformCALayerRemote::updateClonedLayerProperties(PlatformCALayerRemote& c
 
 void PlatformCALayerRemote::recursiveMarkWillBeDisplayedWithRenderingSuppresion()
 {
-    if (CheckedPtr store = m_properties.backingStoreOrProperties.store.get(); store && m_properties.backingStoreAttached)
+    if (CheckedPtr store = backingStore(); store && m_properties.backingStoreAttached)
         store->layerWillBeDisplayedWithRenderingSuppression();
 
     for (size_t i = 0; i < m_children.size(); ++i) {
@@ -227,21 +237,14 @@ void PlatformCALayerRemote::recursiveBuildTransaction(RemoteLayerTreeContext& co
         m_properties.notePropertiesChanged(LayerChange::BackingStoreChanged);
     }
 
-    CheckedPtr store = m_properties.backingStoreOrProperties.store.get();
+    CheckedPtr store = backingStore();
     if (store && m_properties.backingStoreAttached && store->layerWillBeDisplayed())
         m_properties.notePropertiesChanged(LayerChange::BackingStoreChanged);
 
     if (m_properties.changedProperties) {
-        if (m_properties.changedProperties & LayerChange::ChildrenChanged) {
-            m_properties.children = WTF::map(m_children, [](auto& child) {
-                return child->layerID();
-            });
-        }
+        updateChildrenPropertyIfNeeded();
 
-        // FIXME: the below is only necessary when blockMediaLayerRehostingInWebContentProcess() is disabled.
-        // Once that setting is made unnecessary, remove this entire conditional as well.
-        if (type() == PlatformCALayer::Type::RemoteCustom
-            && !downcast<PlatformCALayerRemoteCustom>(*this).hasVideo()) {
+        if (!sendsPropertiesToUIProcess()) {
             RemoteLayerTreePropertyApplier::applyPropertiesToLayer(platformLayer(), nullptr, nullptr, m_properties);
             didCommit();
             return;
@@ -260,6 +263,22 @@ void PlatformCALayerRemote::recursiveBuildTransaction(RemoteLayerTreeContext& co
         maskLayer->recursiveBuildTransaction(context, transaction);
 }
 
+void PlatformCALayerRemote::updateChildrenPropertyIfNeeded()
+{
+    if (m_properties.changedProperties & LayerChange::ChildrenChanged) {
+        m_properties.children = WTF::map(m_children, [](auto& child) {
+            return child->layerID();
+        });
+    }
+}
+
+bool PlatformCALayerRemote::sendsPropertiesToUIProcess() const
+{
+    // FIXME: this is only necessary when blockMediaLayerRehostingInWebContentProcess() is disabled.
+    // Once that setting is made unnecessary, remove this check as well.
+    return type() != PlatformCALayer::Type::RemoteCustom || downcast<PlatformCALayerRemoteCustom>(*this).hasVideo();
+}
+
 void PlatformCALayerRemote::didCommit()
 {
     m_properties.animationChanges.addedAnimations.clear();
@@ -267,42 +286,32 @@ void PlatformCALayerRemote::didCommit()
     m_properties.resetChangedProperties();
 }
 
+RemoteLayerBackingStore* PlatformCALayerRemote::backingStore() const
+{
+    return downcast<RemoteLayerBackingStore>(m_properties.backingStoreOrProperties.store);
+}
+
 void PlatformCALayerRemote::ensureBackingStore()
 {
     ASSERT(owner());
     ASSERT(m_properties.backingStoreAttached);
 
-    bool needsNewBackingStore = [&] {
-        if (!m_context)
-            return false;
-
-        CheckedPtr store = m_properties.backingStoreOrProperties.store.get();
-        if (!store)
-            return true;
-
-        // A layer pulled out of a pool may have existing backing store which we mustn't reuse if it lives in the wrong process.
-        if (store->processModel() != RemoteLayerBackingStore::processModelForLayer(*this))
-            return true;
-
-        return false;
-    }();
-
-    if (needsNewBackingStore)
-        m_properties.backingStoreOrProperties.store = RemoteLayerBackingStore::createForLayer(*this);
+    if (m_context && !m_properties.backingStoreOrProperties.store)
+        m_properties.backingStoreOrProperties.store = makeUnique<RemoteLayerBackingStore>(*this);
 
     updateBackingStore();
 }
 
-DestinationColorSpace PlatformCALayerRemote::displayColorSpace() const
+ColorSpace PlatformCALayerRemote::displayColorSpace(ContentsFormat contentsFormat) const
 {
 #if PLATFORM(IOS_FAMILY)
-    if (auto displayColorSpace = contentsFormatExtendedColorSpace(contentsFormat()))
+    if (auto displayColorSpace = contentsFormatExtendedColorSpace(contentsFormat))
         return displayColorSpace.value();
 #else
     RefPtr context = m_context.get();
     if (auto displayColorSpace = context ? context->displayColorSpace() : std::nullopt) {
 #if ENABLE(PIXEL_FORMAT_RGBA16F)
-        if (contentsFormat() == ContentsFormat::RGBA16F) {
+        if (contentsFormat == ContentsFormat::RGBA16F) {
             if (auto extendedDisplayColorSpace = displayColorSpace->asExtended())
                 return extendedDisplayColorSpace.value();
         }
@@ -311,7 +320,7 @@ DestinationColorSpace PlatformCALayerRemote::displayColorSpace() const
     }
 #endif
 
-    return DestinationColorSpace::SRGB();
+    return ColorSpace::SRGB();
 }
 
 #if ENABLE(RE_DYNAMIC_CONTENT_SCALING)
@@ -330,20 +339,38 @@ IncludeDynamicContentScalingDisplayList PlatformCALayerRemote::shouldIncludeDisp
 }
 #endif
 
+// Bitmap backing stores are drawn with CGBitmapContexts, which can't represent the
+// 10-bit IOSurface formats (RGB10A8 is bi-planar). Use half-float for those instead.
+static ContentsFormat backingStoreContentsFormat(ContentsFormat contentsFormat, RemoteLayerBackingStoreType type)
+{
+#if ENABLE(PIXEL_FORMAT_RGB10)
+    if (type == RemoteLayerBackingStoreType::Bitmap && contentsFormat == ContentsFormat::RGBA10) {
+#if ENABLE(PIXEL_FORMAT_RGBA16F)
+        return ContentsFormat::RGBA16F;
+#else
+        return ContentsFormat::RGBA8;
+#endif
+    }
+#else
+    UNUSED_PARAM(type);
+#endif
+    return contentsFormat;
+}
+
 void PlatformCALayerRemote::updateBackingStore()
 {
-    CheckedPtr store = m_properties.backingStoreOrProperties.store.get();
+    CheckedPtr store = backingStore();
     if (!store)
         return;
 
     ASSERT(m_properties.backingStoreAttached);
 
     RemoteLayerBackingStore::Parameters parameters;
-    parameters.type = m_acceleratesDrawing ? RemoteLayerBackingStore::Type::IOSurface : RemoteLayerBackingStore::Type::Bitmap;
+    parameters.type = m_acceleratesDrawing ? RemoteLayerBackingStoreType::IOSurface : RemoteLayerBackingStoreType::Bitmap;
     parameters.size = m_properties.bounds.size();
 
-    parameters.colorSpace = displayColorSpace();
-    parameters.contentsFormat = contentsFormat();
+    parameters.contentsFormat = backingStoreContentsFormat(contentsFormat(), parameters.type);
+    parameters.colorSpace = displayColorSpace(parameters.contentsFormat);
     parameters.scale = m_properties.contentsScale;
     parameters.isOpaque = m_properties.opaque;
 
@@ -362,7 +389,7 @@ void PlatformCALayerRemote::setNeedsDisplayInRect(const FloatRect& rect)
     ensureBackingStore();
 
     // FIXME: Need to map this through contentsRect/etc.
-    protect(m_properties.backingStoreOrProperties.store)->setNeedsDisplay(enclosingIntRect(rect));
+    protect(backingStore())->setNeedsDisplay(enclosingIntRect(rect));
 }
 
 void PlatformCALayerRemote::setNeedsDisplay()
@@ -372,12 +399,12 @@ void PlatformCALayerRemote::setNeedsDisplay()
 
     ensureBackingStore();
 
-    protect(m_properties.backingStoreOrProperties.store)->setNeedsDisplay();
+    protect(backingStore())->setNeedsDisplay();
 }
 
 bool PlatformCALayerRemote::needsDisplay() const
 {
-    CheckedPtr store = m_properties.backingStoreOrProperties.store.get();
+    CheckedPtr store = backingStore();
     return store && store->needsDisplay();
 }
 
@@ -391,7 +418,7 @@ void PlatformCALayerRemote::copyContentsFromLayer(PlatformCALayer* layer)
     m_properties.notePropertiesChanged(LayerChange::ClonedContentsChanged);
 }
 
-PlatformCALayer* PlatformCALayerRemote::superlayer() const
+RefPtr<PlatformCALayer> PlatformCALayerRemote::superlayer() const
 {
     return m_superlayer.get();
 }
@@ -416,7 +443,7 @@ void PlatformCALayerRemote::setSublayers(const PlatformCALayerList& list)
     removeAllSublayers();
     m_children = list;
 
-    for (const auto& layer : list) {
+    for (RefPtr layer : borrow(list)) {
         layer->removeFromSuperlayer();
         downcast<PlatformCALayerRemote>(*layer).m_superlayer = *this;
     }
@@ -426,7 +453,7 @@ void PlatformCALayerRemote::setSublayers(const PlatformCALayerList& list)
 
 void PlatformCALayerRemote::removeAllSublayers()
 {
-    PlatformCALayerList layersToRemove = m_children;
+    const PlatformCALayerList layersToRemove = m_children;
     for (const auto& layer : layersToRemove)
         layer->removeFromSuperlayer();
     ASSERT(m_children.isEmpty());
@@ -474,7 +501,7 @@ void PlatformCALayerRemote::adoptSublayers(PlatformCALayer& source)
     PlatformCALayerList layersToMove = downcast<PlatformCALayerRemote>(source).m_children;
 
     if (const PlatformCALayerList* customLayers = source.customSublayers()) {
-        for (const auto& layer : *customLayers) {
+        for (const auto& layer : borrow(*customLayers)) {
             size_t layerIndex = layersToMove.find(layer);
             if (layerIndex != notFound)
                 layersToMove.removeAt(layerIndex);
@@ -486,14 +513,14 @@ void PlatformCALayerRemote::adoptSublayers(PlatformCALayer& source)
 
 void PlatformCALayerRemote::addAnimationForKey(const String& key, PlatformCAAnimation& animation)
 {
-    auto addResult = m_animations.set(key, animation);
+    bool isNewEntry = m_animations.set(key, animation).isNewEntry;
     bool appendToAddedAnimations = true;
-    if (!addResult.isNewEntry) {
+    if (!isNewEntry) {
         // There is already an animation for this key. If the animation has not been sent to the UI
         // process yet, we update the key properties before it happens. Otherwise, we just append it
         // to the list of animations to be added: PlatformCAAnimationRemote::updateLayerAnimations
         // will actually take care of replacing the existing animation.
-        for (auto& keyAnimationPair : m_properties.animationChanges.addedAnimations) {
+        for (auto& keyAnimationPair : borrow(m_properties.animationChanges.addedAnimations)) {
             if (keyAnimationPair.first == key) {
                 keyAnimationPair.second = downcast<PlatformCAAnimationRemote>(animation).properties();
                 appendToAddedAnimations = false;
@@ -526,7 +553,7 @@ RefPtr<PlatformCAAnimation> PlatformCALayerRemote::animationForKey(const String&
     return m_animations.get(key);
 }
 
-static inline bool NODELETE isEquivalentLayer(const PlatformCALayer* layer, const std::optional<PlatformLayerIdentifier>& layerID)
+NODELETE static inline bool isEquivalentLayer(const PlatformCALayer* layer, const std::optional<PlatformLayerIdentifier>& layerID)
 {
     auto newLayerID = layer ? std::optional { layer->layerID() } : std::nullopt;
     return layerID == newLayerID;
@@ -534,9 +561,8 @@ static inline bool NODELETE isEquivalentLayer(const PlatformCALayer* layer, cons
 
 void PlatformCALayerRemote::animationStarted(const String& key, MonotonicTime beginTime)
 {
-    auto it = m_animations.find(key);
-    if (it != m_animations.end())
-        downcast<PlatformCAAnimationRemote>(it->value.get()).didStart(currentTimeToMediaTime(beginTime));
+    if (RefPtr animation = m_animations.get(key))
+        downcast<PlatformCAAnimationRemote>(*animation).didStart(currentTimeToMediaTime(beginTime));
 
     if (m_owner)
         m_owner->platformCALayerAnimationStarted(key, beginTime);
@@ -816,20 +842,31 @@ CFTypeRef PlatformCALayerRemote::contents() const
 
 void PlatformCALayerRemote::setContents(CFTypeRef value)
 {
-    if (CheckedPtr store = m_properties.backingStoreOrProperties.store.get(); store && !value)
+    m_properties.displayOnlyImage = { };
+    if (CheckedPtr store = backingStore(); store && !value)
         store->clearBackingStore();
 }
 
 void PlatformCALayerRemote::setDelegatedContents(const PlatformCALayerDelegatedContents& contents)
 {
-    setRemoteDelegatedContents({ ImageBufferBackendHandle { MachSendRight { contents.surface } }, contents.finishedFence, contents.surfaceIdentifier });
+    setRemoteDelegatedContents({ ImageBufferBackendHandle { MachSendRight { contents.surface } }, contents.finishedFence, std::nullopt });
 }
 
 void PlatformCALayerRemote::setRemoteDelegatedContents(const PlatformCALayerRemoteDelegatedContents& contents)
 {
     ASSERT(m_acceleratesDrawing);
+    m_properties.displayOnlyImage = { };
     ensureBackingStore();
-    protect(m_properties.backingStoreOrProperties.store)->setDelegatedContents(contents);
+    protect(backingStore())->setDelegatedContents(contents);
+}
+
+void PlatformCALayerRemote::setDisplayOnlyImage(RemoteSnapshotIdentifier image)
+{
+    if (m_properties.displayOnlyImage == image)
+        return;
+
+    m_properties.displayOnlyImage = image;
+    m_properties.notePropertiesChanged(LayerChange::DisplayOnlyImageChanged);
 }
 
 void PlatformCALayerRemote::setContentsRect(const FloatRect& value)
@@ -982,6 +1019,26 @@ void PlatformCALayerRemote::setShadowPath(const WebCore::Path& path)
     m_properties.notePropertiesChanged(LayerChange::ShadowPathChanged);
 }
 
+void PlatformCALayerRemote::setHidesFromScreenCapture(bool hides)
+{
+    m_properties.hidesFromScreenCapture = hides;
+    m_properties.notePropertiesChanged(LayerChange::HidesFromScreenCaptureChanged);
+}
+
+void PlatformCALayerRemote::setPortalSourceLayer(PlatformCALayer* layer)
+{
+    ASSERT(m_layerType == PlatformCALayer::LayerType::LayerTypePortalLayer);
+    if (isEquivalentLayer(layer, m_properties.portalSourceLayerID))
+        return;
+
+    if (layer)
+        m_properties.portalSourceLayerID = layer->layerID();
+    else
+        m_properties.portalSourceLayerID = { };
+
+    m_properties.notePropertiesChanged(LayerChange::PortalLayerSourceChanged);
+}
+
 void PlatformCALayerRemote::setAntialiasesEdges(bool antialiases)
 {
     if (antialiases == m_properties.antialiasesEdges)
@@ -1092,7 +1149,7 @@ void PlatformCALayerRemote::setScrollingNodeID(std::optional<ScrollingNodeID> no
 #if HAVE(SUPPORT_HDR_DISPLAY)
 bool PlatformCALayerRemote::setNeedsDisplayIfEDRHeadroomExceeds(float headroom)
 {
-    CheckedPtr store = m_properties.backingStoreOrProperties.store.get();
+    CheckedPtr store = backingStore();
     return store && store->setNeedsDisplayIfEDRHeadroomExceeds(headroom);
 }
 
@@ -1157,6 +1214,18 @@ void PlatformCALayerRemote::setIsDescendentOfSeparatedPortal(bool value)
 #endif
 #endif
 
+#if ENABLE(SPATIAL_PORTAL) && ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+void PlatformCALayerRemote::setPortalInteractionLayers(const Vector<WebCore::PortalInteractionLayer>& layers, WebCore::PortalInteractionLayersHost host)
+{
+    PortalInteractionLayers portalInteractionLayers { host, layers };
+    if (m_properties.portalInteractionLayers == portalInteractionLayers)
+        return;
+
+    m_properties.portalInteractionLayers = WTF::move(portalInteractionLayers);
+    m_properties.notePropertiesChanged(LayerChange::PortalInteractionLayersChanged);
+}
+#endif
+
 #if HAVE(CORE_MATERIAL)
 
 WebCore::AppleVisualEffectData PlatformCALayerRemote::appleVisualEffectData() const
@@ -1183,7 +1252,7 @@ Ref<PlatformCALayer> PlatformCALayerRemote::createCompatibleLayer(PlatformCALaye
 
 void PlatformCALayerRemote::enumerateRectsBeingDrawn(WebCore::GraphicsContext& context, void (^block)(WebCore::FloatRect))
 {
-    protect(m_properties.backingStoreOrProperties.store)->enumerateRectsBeingDrawn(context, block);
+    protect(backingStore())->enumerateRectsBeingDrawn(context, block);
 }
 
 uint32_t PlatformCALayerRemote::hostingContextID()
@@ -1194,13 +1263,8 @@ uint32_t PlatformCALayerRemote::hostingContextID()
 
 unsigned PlatformCALayerRemote::backingStoreBytesPerPixel() const
 {
-    auto* store = m_properties.backingStoreOrProperties.store.get();
+    CheckedPtr store = backingStore();
     return store ? store->bytesPerPixel() : 4;
-}
-
-LayerPool* PlatformCALayerRemote::layerPool()
-{
-    return m_context ? &m_context->layerPool() : nullptr;
 }
 
 #if ENABLE(THREADED_ANIMATIONS)
@@ -1219,23 +1283,32 @@ void PlatformCALayerRemote::setAcceleratedEffectsAndBaseValues(const Accelerated
 
     m_properties.notePropertiesChanged(LayerChange::AnimationsChanged);
 }
+
+void PlatformCALayerRemote::setAnimationExtent(std::optional<FloatRect> animationExtent)
+{
+    if (m_properties.animationExtent == animationExtent)
+        return;
+
+    m_properties.animationExtent = animationExtent;
+    m_properties.notePropertiesChanged(LayerChange::AnimationExtentChanged);
+}
 #endif
 
 void PlatformCALayerRemote::purgeFrontBufferForTesting()
 {
-    if (CheckedPtr store = m_properties.backingStoreOrProperties.store.get())
+    if (CheckedPtr store = backingStore())
         return store->purgeFrontBufferForTesting();
 }
 
 void PlatformCALayerRemote::purgeBackBufferForTesting()
 {
-    if (CheckedPtr store = m_properties.backingStoreOrProperties.store.get())
+    if (CheckedPtr store = backingStore())
         return store->purgeBackBufferForTesting();
 }
 
 void PlatformCALayerRemote::markFrontBufferVolatileForTesting()
 {
-    if (CheckedPtr store = m_properties.backingStoreOrProperties.store.get())
+    if (CheckedPtr store = backingStore())
         store->markFrontBufferVolatileForTesting();
 }
 

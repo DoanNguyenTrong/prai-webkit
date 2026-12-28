@@ -27,21 +27,18 @@
 #include "ISOVTTCue.h"
 
 #include "Logging.h"
-#include <JavaScriptCore/DataView.h>
 #include <wtf/CrossThreadCopier.h>
 #include <wtf/JSONValues.h>
 #include <wtf/URL.h>
-
-using JSC::DataView;
 
 namespace WebCore {
 
 class ISOStringBox final : public ISOBox {
 public:
-    const String& NODELETE contents() { return m_contents; }
+    NODELETE const String& contents() LIFETIME_BOUND { return m_contents; }
 
 private:
-    bool parse(JSC::DataView& view, unsigned& offset) override
+    bool parse(const ByteView& view, unsigned& offset) override
     {
         unsigned localOffset = offset;
         if (!ISOBox::parse(view, localOffset))
@@ -53,12 +50,11 @@ private:
             return true;
         }
 
-        auto bytesRemaining = view.byteLength() - localOffset;
+        auto bytesRemaining = view.size() - localOffset;
         if (characterCount > bytesRemaining)
             return false;
 
-        Vector<Latin1Character> characters;
-        characters.reserveInitialCapacity(static_cast<size_t>(characterCount));
+        Vector<Latin1Character> characters(ReserveCapacityTag { }, static_cast<size_t>(characterCount));
         while (characterCount--) {
             int8_t character = 0;
             if (!checkedRead<int8_t>(character, view, localOffset, BigEndian))
@@ -73,20 +69,22 @@ private:
     String m_contents;
 };
 
-static FourCC NODELETE vttIdBoxType() { return std::span { "iden" }; }
-static FourCC NODELETE vttSettingsBoxType() { return std::span { "sttg" }; }
-static FourCC NODELETE vttPayloadBoxType() { return std::span { "payl" }; }
-static FourCC NODELETE vttCurrentTimeBoxType() { return std::span { "ctim" }; }
-static FourCC NODELETE vttCueSourceIDBoxType() { return std::span { "vsid" }; }
+NODELETE static FourCC vttIdBoxType() { return std::span { "iden" }; }
+NODELETE static FourCC vttSettingsBoxType() { return std::span { "sttg" }; }
+NODELETE static FourCC vttPayloadBoxType() { return std::span { "payl" }; }
+NODELETE static FourCC vttCurrentTimeBoxType() { return std::span { "ctim" }; }
+NODELETE static FourCC vttCueSourceIDBoxType() { return std::span { "vsid" }; }
 
 ISOWebVTTCue::ISOWebVTTCue(const MediaTime& presentationTime, const MediaTime& duration)
-    : m_presentationTime(presentationTime)
+    : ISOBox(boxTypeName())
+    , m_presentationTime(presentationTime)
     , m_duration(duration)
 {
 }
 
 ISOWebVTTCue::ISOWebVTTCue(const MediaTime& presentationTime, const MediaTime& duration, String&& cueID, String&& cueText, String&& settings, String&& sourceID, String&& originalStartTime)
-    : m_presentationTime(presentationTime)
+    : ISOBox(boxTypeName())
+    , m_presentationTime(presentationTime)
     , m_duration(duration)
     , m_sourceID(WTF::move(sourceID))
     , m_identifier(WTF::move(cueID))
@@ -96,11 +94,15 @@ ISOWebVTTCue::ISOWebVTTCue(const MediaTime& presentationTime, const MediaTime& d
 {
 }
 
-ISOWebVTTCue::ISOWebVTTCue() = default;
+ISOWebVTTCue::ISOWebVTTCue()
+    : ISOBox(boxTypeName())
+{
+}
+
 ISOWebVTTCue::ISOWebVTTCue(ISOWebVTTCue&&) = default;
 ISOWebVTTCue::~ISOWebVTTCue() = default;
 
-bool ISOWebVTTCue::parse(DataView& view, unsigned& offset)
+bool ISOWebVTTCue::parse(const ByteView& view, unsigned& offset)
 {
     if (!ISOBox::parse(view, offset))
         return false;
@@ -124,31 +126,21 @@ bool ISOWebVTTCue::parse(DataView& view, unsigned& offset)
     return true;
 }
 
-String ISOWebVTTCue::toJSONString() const
+RefPtr<StringImpl> ISOWebVTTCue::toJSONString() const
 {
     auto object = JSON::Object::create();
 
-    object->setString("text"_s, m_cueText);
-    object->setString("sourceId"_s, encodeWithURLEscapeSequences(m_sourceID));
-    object->setString("id"_s, encodeWithURLEscapeSequences(m_identifier));
+    object->setString("text"_s, m_cueText.impl());
+    object->setString("sourceId"_s, encodeWithURLEscapeSequences(m_sourceID.impl()));
+    object->setString("id"_s, encodeWithURLEscapeSequences(m_identifier.impl()));
 
-    object->setString("originalStartTime"_s, encodeWithURLEscapeSequences(m_originalStartTime));
-    object->setString("settings"_s, encodeWithURLEscapeSequences(m_settings));
+    object->setString("originalStartTime"_s, encodeWithURLEscapeSequences(m_originalStartTime.impl()));
+    object->setString("settings"_s, encodeWithURLEscapeSequences(m_settings.impl()));
 
     object->setDouble("presentationTime"_s, m_presentationTime.toDouble());
     object->setDouble("duration"_s, m_duration.toDouble());
 
-    return object->toJSONString();
-}
-
-ISOWebVTTCue ISOWebVTTCue::isolatedCopy() const &
-{
-    return { m_presentationTime, m_duration, crossThreadCopy(m_identifier), crossThreadCopy(m_cueText), crossThreadCopy(m_settings), crossThreadCopy(m_sourceID), crossThreadCopy(m_originalStartTime) };
-}
-
-ISOWebVTTCue ISOWebVTTCue::isolatedCopy() &&
-{
-    return { m_presentationTime, m_duration, crossThreadCopy(WTF::move(m_identifier)), crossThreadCopy(WTF::move(m_cueText)), crossThreadCopy(WTF::move(m_settings)), crossThreadCopy(WTF::move(m_sourceID)), crossThreadCopy(WTF::move(m_originalStartTime)) };
+    return object->toJSONString().releaseImpl();
 }
 
 } // namespace WebCore

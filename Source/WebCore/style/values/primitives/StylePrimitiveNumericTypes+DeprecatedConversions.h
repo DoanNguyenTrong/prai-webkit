@@ -26,8 +26,7 @@
 
 #include "StylePrimitiveNumericTypes+Conversions.h"
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 template<auto R, typename V> struct DeprecatedToStyle<CSS::LengthRaw<R, V>> {
     using From = CSS::LengthRaw<R, V>;
@@ -93,11 +92,11 @@ template<auto R, typename V> struct DeprecatedToStyle<CSS::UnevaluatedCalc<CSS::
 
         auto simplifiedPrimitiveType = simplifiedCalc.primitiveType();
 
-        if (simplifiedPrimitiveType == CSSUnitType::CSS_PX) {
+        if (simplifiedPrimitiveType == CSSUnitType::Px) {
             auto doubleValue = simplifiedCalc.evaluateDeprecated();
             return canonicalize(CSS::LengthRaw<R, V> { To::Dimension::unit, doubleValue }, NoConversionDataRequiredToken { });
         }
-        if (simplifiedPrimitiveType == CSSUnitType::CSS_PERCENTAGE) {
+        if (simplifiedPrimitiveType == CSSUnitType::Percentage) {
             auto doubleValue = simplifiedCalc.evaluateDeprecated();
             return canonicalize(CSS::PercentageRaw<R, V> { doubleValue }, NoConversionDataRequiredToken { });
         }
@@ -115,5 +114,4 @@ template<CSS::Numeric NumericType> struct DeprecatedToStyle<NumericType> {
     }
 };
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

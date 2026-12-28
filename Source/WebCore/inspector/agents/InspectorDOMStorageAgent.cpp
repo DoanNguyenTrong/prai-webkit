@@ -61,7 +61,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(InspectorDOMStorageAgent);
 InspectorDOMStorageAgent::InspectorDOMStorageAgent(PageAgentContext& context)
     : InspectorAgentBase("DOMStorage"_s, context)
     , m_frontendDispatcher(makeUniqueRef<Inspector::DOMStorageFrontendDispatcher>(context.frontendRouter))
-    , m_backendDispatcher(Inspector::DOMStorageBackendDispatcher::create(context.backendDispatcher, this))
+    , m_backendDispatcher(Inspector::DOMStorageBackendDispatcher::create(protect(context.backendDispatcher), this))
     , m_inspectedPage(context.inspectedPage)
 {
 }
@@ -103,7 +103,7 @@ Inspector::Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Inspector::Protocol::DOMSto
 {
     Inspector::Protocol::ErrorString errorString;
 
-    LocalFrame* frame;
+    RefPtr<LocalFrame> frame;
     RefPtr<StorageArea> storageArea = findStorageArea(errorString, WTF::move(storageId), frame);
     if (!storageArea)
         return makeUnexpected(errorString);
@@ -114,8 +114,8 @@ Inspector::Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Inspector::Protocol::DOMSto
         String value = storageArea->item(key);
 
         auto entry = JSON::ArrayOf<String>::create();
-        entry->addItem(key);
-        entry->addItem(value);
+        entry->addItem(key.impl());
+        entry->addItem(value.impl());
         storageItems->addItem(WTF::move(entry));
     }
     return storageItems;
@@ -125,7 +125,7 @@ Inspector::Protocol::ErrorStringOr<void> InspectorDOMStorageAgent::setDOMStorage
 {
     Inspector::Protocol::ErrorString errorString;
 
-    LocalFrame* frame;
+    RefPtr<LocalFrame> frame;
     RefPtr<StorageArea> storageArea = findStorageArea(errorString, WTF::move(storageId), frame);
     if (!storageArea)
         return makeUnexpected(errorString);
@@ -142,7 +142,7 @@ Inspector::Protocol::ErrorStringOr<void> InspectorDOMStorageAgent::removeDOMStor
 {
     Inspector::Protocol::ErrorString errorString;
 
-    LocalFrame* frame;
+    RefPtr<LocalFrame> frame;
     RefPtr<StorageArea> storageArea = findStorageArea(errorString, WTF::move(storageId), frame);
     if (!storageArea)
         return makeUnexpected(errorString);
@@ -156,7 +156,7 @@ Inspector::Protocol::ErrorStringOr<void> InspectorDOMStorageAgent::clearDOMStora
 {
     Inspector::Protocol::ErrorString errorString;
 
-    LocalFrame* frame;
+    RefPtr<LocalFrame> frame;
     auto storageArea = findStorageArea(errorString, WTF::move(storageId), frame);
     if (!storageArea)
         return makeUnexpected(errorString);
@@ -199,9 +199,10 @@ void InspectorDOMStorageAgent::didDispatchDOMStorageEvent(const String& key, con
         m_frontendDispatcher->domStorageItemUpdated(WTF::move(id), key, oldValue, newValue);
 }
 
-RefPtr<StorageArea> InspectorDOMStorageAgent::findStorageArea(Inspector::Protocol::ErrorString& errorString, Ref<JSON::Object>&& storageId, LocalFrame*& targetFrame)
+RefPtr<StorageArea> InspectorDOMStorageAgent::findStorageArea(Inspector::Protocol::ErrorString& errorString, Ref<JSON::Object>&& storageIdMoveIn, RefPtr<LocalFrame>& targetFrame)
 {
-    auto securityOrigin = storageId->getString("securityOrigin"_s);
+    const Ref storageId = WTF::move(storageIdMoveIn);
+    String securityOrigin = storageId->getString("securityOrigin"_s);
     if (!securityOrigin) {
         errorString = "Missing securityOrigin in given storageId"_s;
         return nullptr;
@@ -213,7 +214,7 @@ RefPtr<StorageArea> InspectorDOMStorageAgent::findStorageArea(Inspector::Protoco
         return nullptr;
     }
 
-    targetFrame = ResourceUtilities::findFrameWithSecurityOrigin(m_inspectedPage, securityOrigin);
+    targetFrame = ResourceUtilities::findFrameWithSecurityOrigin(protect(m_inspectedPage), securityOrigin);
     if (!targetFrame) {
         errorString = "Missing frame for given securityOrigin"_s;
         return nullptr;
@@ -221,8 +222,8 @@ RefPtr<StorageArea> InspectorDOMStorageAgent::findStorageArea(Inspector::Protoco
 
     Ref document = *targetFrame->document();
     if (!*isLocalStorage)
-        return m_inspectedPage->storageNamespaceProvider().sessionStorageArea(document);
-    return m_inspectedPage->storageNamespaceProvider().localStorageArea(document);
+        return protect(m_inspectedPage->storageNamespaceProvider())->sessionStorageArea(document);
+    return protect(m_inspectedPage->storageNamespaceProvider())->localStorageArea(document);
 }
 
 } // namespace WebCore

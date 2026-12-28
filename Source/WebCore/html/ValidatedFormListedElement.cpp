@@ -284,7 +284,7 @@ void ValidatedFormListedElement::updateValidity()
             }
         }
 
-        if (CheckedPtr cache = protect(element)->document().existingAXObjectCache())
+        if (CheckedPtr cache = protect(element.document())->existingAXObjectCache())
             cache->onValidityChange(element);
     }
 
@@ -357,7 +357,7 @@ void ValidatedFormListedElement::insertionSteps(Node::InsertionType insertionTyp
     FormListedElement::elementInsertedIntoAncestor(protect(asHTMLElement()), insertionType);
 
     if (!insertionType.connectedToDocument)
-        resetFormOwner();
+        resetFormOwner(FallbackToCurrentForm::Yes);
     // Need to wait for postConnectionSteps to reset form when this element is inserted into a document
     // because we rely on TreeScope::getElementById to return the right element.
 }
@@ -372,7 +372,8 @@ void ValidatedFormListedElement::syncWithFieldsetAncestors(ContainerNode* insert
     Ref element = asHTMLElement();
     if (matchesInvalidPseudoClass())
         addInvalidElementToAncestorFromInsertionPoint(element, insertionPoint);
-    if (element->document().hasDisabledFieldsetElement())
+    bool mayHaveDisabledFieldsetAncestor = element->isConnected() ? element->document().hasConnectedDisabledFieldsetElement() : element->document().hasDisabledFieldsetElement();
+    if (mayHaveDisabledFieldsetAncestor)
         setDisabledInternal(m_disabled, computeIsDisabledByFieldsetAncestor());
 }
 
@@ -446,6 +447,7 @@ void ValidatedFormListedElement::disabledStateChanged()
 void ValidatedFormListedElement::readOnlyStateChanged()
 {
     updateWillValidateAndValidity();
+    protect(asHTMLElement())->invalidateRendererState();
 }
 
 void ValidatedFormListedElement::updateWillValidateAndValidity()
@@ -475,7 +477,7 @@ void ValidatedFormListedElement::updateWillValidateAndValidity()
 
 void ValidatedFormListedElement::postConnectionSteps()
 {
-    resetFormOwner();
+    resetFormOwner(FallbackToCurrentForm::Yes);
 }
 
 void ValidatedFormListedElement::setCustomValidity(const String& error)
@@ -511,7 +513,7 @@ FormControlState ValidatedFormListedElement::saveFormControlState() const
 
 void ValidatedFormListedElement::restoreFormControlStateIfNecessary()
 {
-    asHTMLElement().document().formController().restoreControlStateFor(*this);
+    protect(asHTMLElement().document())->formController().restoreControlStateFor(*this);
 }
 
 bool ValidatedFormListedElement::matchesValidPseudoClass() const
@@ -539,12 +541,18 @@ void ValidatedFormListedElement::setInteractedWithSinceLastFormSubmitEvent(bool 
     if (m_wasInteractedWithSinceLastFormSubmitEvent == interactedWith)
         return;
 
-    Style::PseudoClassChangeInvalidation styleInvalidation(asHTMLElement(), {
+    Style::PseudoClassChangeInvalidation styleInvalidation(protect(asHTMLElement()), {
         { CSSSelector::PseudoClass::UserValid, interactedWith && matchesValidPseudoClass() },
         { CSSSelector::PseudoClass::UserInvalid, interactedWith && matchesInvalidPseudoClass() },
     });
 
     m_wasInteractedWithSinceLastFormSubmitEvent = interactedWith;
+
+    if (willValidate() && valueMissing() && !customError()) {
+        Ref element = asHTMLElement();
+        if (CheckedPtr cache = protect(element->document())->existingAXObjectCache())
+            cache->onValidityChange(element);
+    }
 }
 
 } // namespace WebCore

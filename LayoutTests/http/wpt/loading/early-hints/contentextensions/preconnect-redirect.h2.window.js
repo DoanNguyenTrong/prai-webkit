@@ -7,7 +7,7 @@
 // main-document URL, matching the renderer-side path in
 // ContentExtensionsBackend::processContentRuleListsForLoad -- NOT the loader's original,
 // pre-redirect request URL. The sibling preconnect-redirect.h2.window.json blocks ping loads to the
-// cross-origin host, and the console message EarlyHintsResourceLoader emits names the main-document
+// cross-origin host, and the console message NetworkResourceLoader emits names the main-document
 // URL it used, so the expectations file pins which URL the check consulted.
 test(() => {
     const params = new URLSearchParams();

@@ -35,14 +35,14 @@
 #import <wtf/GetPtr.h>
 #import <wtf/URL.h>
 
-#define IMPL static_cast<WebCore::HTMLModElement*>(reinterpret_cast<WebCore::Node*>(_internal))
+#define IMPL protect(downcast<WebCore::HTMLModElement>(reinterpret_cast<WebCore::Node*>(_internal)))
 
 @implementation DOMHTMLModElement
 
 - (NSString *)cite
 {
     WebCore::JSMainThreadNullState state;
-    return IMPL->getURLAttribute(WebCore::HTMLNames::citeAttr).string().createNSString().autorelease();
+    return createNSString(IMPL->getURLAttribute(WebCore::HTMLNames::citeAttr).string()).autorelease();
 }
 
 - (void)setCite:(NSString *)newCite

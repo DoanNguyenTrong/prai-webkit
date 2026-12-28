@@ -7,7 +7,7 @@
 //   Test EXT_blend_func_extended
 //
 
-#include "common/unsafe_buffers.h"
+#include "common/span.h"
 #include "test_utils/ANGLETest.h"
 #include "test_utils/gl_raii.h"
 
@@ -25,20 +25,20 @@ namespace
 // Partial implementation of weight function for GLES 2 blend equation that
 // is dual-source aware.
 template <int factor, int index>
-float Weight(const float /*dst*/[4], const float src[4], const float src1[4])
+float Weight(Span<const float, 4> /*dst*/, Span<const float, 4> src, Span<const float, 4> src1)
 {
     if (factor == GL_SRC_COLOR)
-        return ANGLE_UNSAFE_TODO(src[index]);
+        return src[index];
     if (factor == GL_SRC_ALPHA)
-        return ANGLE_UNSAFE_TODO(src[3]);
+        return src[3];
     if (factor == GL_SRC1_COLOR_EXT)
-        return ANGLE_UNSAFE_TODO(src1[index]);
+        return src1[index];
     if (factor == GL_SRC1_ALPHA_EXT)
-        return ANGLE_UNSAFE_TODO(src1[3]);
+        return src1[3];
     if (factor == GL_ONE_MINUS_SRC1_COLOR_EXT)
-        return 1.0f - ANGLE_UNSAFE_TODO(src1[index]);
+        return 1.0f - src1[index];
     if (factor == GL_ONE_MINUS_SRC1_ALPHA_EXT)
-        return 1.0f - ANGLE_UNSAFE_TODO(src1[3]);
+        return 1.0f - src1[3];
     return 0.0f;
 }
 
@@ -49,19 +49,16 @@ GLubyte ScaleChannel(float weight)
 
 // Implementation of GLES 2 blend equation that is dual-source aware.
 template <int RGBs, int RGBd, int As, int Ad>
-void BlendEquationFuncAdd(const float dst[4],
-                          const float src[4],
-                          const float src1[4],
+void BlendEquationFuncAdd(Span<const float, 4> dst,
+                          Span<const float, 4> src,
+                          Span<const float, 4> src1,
                           angle::GLColor *result)
 {
     float r[4];
     r[0] = src[0] * Weight<RGBs, 0>(dst, src, src1) + dst[0] * Weight<RGBd, 0>(dst, src, src1);
-    r[1] = ANGLE_UNSAFE_TODO(src[1]) * Weight<RGBs, 1>(dst, src, src1) +
-           ANGLE_UNSAFE_TODO(dst[1]) * Weight<RGBd, 1>(dst, src, src1);
-    r[2] = ANGLE_UNSAFE_TODO(src[2]) * Weight<RGBs, 2>(dst, src, src1) +
-           ANGLE_UNSAFE_TODO(dst[2]) * Weight<RGBd, 2>(dst, src, src1);
-    r[3] = ANGLE_UNSAFE_TODO(src[3]) * Weight<As, 3>(dst, src, src1) +
-           ANGLE_UNSAFE_TODO(dst[3]) * Weight<Ad, 3>(dst, src, src1);
+    r[1] = src[1] * Weight<RGBs, 1>(dst, src, src1) + dst[1] * Weight<RGBd, 1>(dst, src, src1);
+    r[2] = src[2] * Weight<RGBs, 2>(dst, src, src1) + dst[2] * Weight<RGBd, 2>(dst, src, src1);
+    r[3] = src[3] * Weight<As, 3>(dst, src, src1) + dst[3] * Weight<Ad, 3>(dst, src, src1);
 
     result->R = ScaleChannel(r[0]);
     result->G = ScaleChannel(r[1]);
@@ -522,6 +519,163 @@ void main() {
     makeProgram(essl1_shaders::vs::Simple(), kFS);
 
     drawTest();
+}
+
+// Test a shader with EXT_blend_func_extended and gl_FragData.
+// Outputs to a color buffer using primary and secondary frag data.
+// Uses a sub-8-bpp format and an extra unused attachment in the framebuffer.
+TEST_P(EXTBlendFuncExtendedDrawTest, FragDataRGBA4MultiAttachment)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_blend_func_extended"));
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_draw_buffers"));
+
+    constexpr char kFS[] = R"(#extension GL_EXT_blend_func_extended : require
+#extension GL_EXT_draw_buffers : require
+precision mediump float;
+uniform vec4 src0;
+uniform vec4 src1;
+void main() {
+  gl_FragData[0] = src0;
+  gl_SecondaryFragDataEXT[0] = src1;
+})";
+
+    makeProgram(essl1_shaders::vs::Simple(), kFS);
+
+    GLTexture tex;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, getWindowWidth(), getWindowHeight(), 0, GL_RGBA,
+                 GL_UNSIGNED_SHORT_4_4_4_4, nullptr);
+
+    // Add a second attachment, which must be disabled.  Regression test for a bug in the Vulkan
+    // backend, where dither emulation code was generated for this unused attachment.
+    GLTexture tex2;
+    glBindTexture(GL_TEXTURE_2D, tex2);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, getWindowWidth(), getWindowHeight(), 0, GL_RGBA,
+                 GL_UNSIGNED_SHORT_4_4_4_4, nullptr);
+
+    GLFramebuffer fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, tex2, 0);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    constexpr GLenum kEnabledAttachment = GL_COLOR_ATTACHMENT0;
+    glDrawBuffersEXT(1, &kEnabledAttachment);
+
+    glUseProgram(mProgram);
+
+    const GLint position = getVertexAttribLocation(essl1_shaders::PositionAttrib());
+    const GLint src0     = getFragmentUniformLocation("src0");
+    const GLint src1     = getFragmentUniformLocation("src1");
+
+    glBindBuffer(GL_ARRAY_BUFFER, mVBO);
+    glEnableVertexAttribArray(position);
+    glVertexAttribPointer(position, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    ASSERT_GL_NO_ERROR();
+
+    constexpr std::array<float, 4> kDst  = {0.467f, 0.467f, 0.467f, 0.467f};
+    constexpr std::array<float, 4> kSrc0 = {1.0f, 1.0f, 1.0f, 1.0f};
+    constexpr std::array<float, 4> kSrc1 = {0.333f, 0.6f, 0.867f, 0.667f};
+
+    glUniform4fv(src0, 1, kSrc0.data());
+    glUniform4fv(src1, 1, kSrc1.data());
+
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glViewport(0, 0, kWidth, kHeight);
+    glClearColor(kDst[0], kDst[1], kDst[2], kDst[3]);
+    ASSERT_GL_NO_ERROR();
+
+    glBlendFuncSeparate(GL_SRC1_COLOR_EXT, GL_SRC_ALPHA, GL_ONE_MINUS_SRC1_COLOR_EXT,
+                        GL_ONE_MINUS_SRC1_ALPHA_EXT);
+
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    angle::GLColor color;
+    BlendEquationFuncAdd<GL_SRC1_COLOR_EXT, GL_SRC_ALPHA, GL_ONE_MINUS_SRC1_COLOR_EXT,
+                         GL_ONE_MINUS_SRC1_ALPHA_EXT>(kDst, kSrc0, kSrc1, &color);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, color, 8);
+    ASSERT_GL_NO_ERROR();
+
+    // Render again, this time with blend disabled
+    glDisable(GL_BLEND);
+    glUniform4fv(src0, 1, kSrc1.data());
+
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, GLColor(85, 153, 221, 170), 8);
+    ASSERT_GL_NO_ERROR();
+}
+
+// Test a shader with EXT_blend_func_extended and gl_FragData.
+// Outputs to a color buffer using primary and secondary frag data.
+// Uses a sub-8-bpp format and an extra attachment in the framebuffer, but disable blending.
+TEST_P(EXTBlendFuncExtendedDrawTest, FragDataRGBA4MultiAttachmentBlendDisabled)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_blend_func_extended"));
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_draw_buffers"));
+
+    constexpr char kFS[] = R"(#extension GL_EXT_blend_func_extended : require
+#extension GL_EXT_draw_buffers : require
+precision mediump float;
+uniform vec4 src0;
+uniform vec4 src1;
+void main() {
+  gl_FragData[0] = src0;
+  gl_SecondaryFragDataEXT[0] = src1;
+})";
+
+    makeProgram(essl1_shaders::vs::Simple(), kFS);
+
+    GLTexture tex;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, getWindowWidth(), getWindowHeight(), 0, GL_RGBA,
+                 GL_UNSIGNED_SHORT_4_4_4_4, nullptr);
+
+    // Add a second attachment.  As long as blend is disabled, it's allowed for this attachment to
+    // be enabled.
+    GLTexture tex2;
+    glBindTexture(GL_TEXTURE_2D, tex2);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, getWindowWidth(), getWindowHeight(), 0, GL_RGBA,
+                 GL_UNSIGNED_SHORT_4_4_4_4, nullptr);
+
+    GLFramebuffer fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, tex2, 0);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    constexpr std::array<GLenum, 2> kEnabledAttachments = {GL_COLOR_ATTACHMENT0,
+                                                           GL_COLOR_ATTACHMENT1};
+    glDrawBuffersEXT(2, kEnabledAttachments.data());
+
+    glUseProgram(mProgram);
+
+    const GLint position = getVertexAttribLocation(essl1_shaders::PositionAttrib());
+    const GLint src0     = getFragmentUniformLocation("src0");
+    const GLint src1     = getFragmentUniformLocation("src1");
+
+    glBindBuffer(GL_ARRAY_BUFFER, mVBO);
+    glEnableVertexAttribArray(position);
+    glVertexAttribPointer(position, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    ASSERT_GL_NO_ERROR();
+
+    constexpr std::array<float, 4> kDst  = {0.467f, 0.467f, 0.467f, 0.467f};
+    constexpr std::array<float, 4> kSrc0 = {0.333f, 0.6f, 0.867f, 0.667f};
+    constexpr std::array<float, 4> kSrc1 = {1.0f, 1.0f, 1.0f, 1.0f};
+
+    glUniform4fv(src0, 1, kSrc0.data());
+    glUniform4fv(src1, 1, kSrc1.data());
+
+    glViewport(0, 0, kWidth, kHeight);
+    glClearColor(kDst[0], kDst[1], kDst[2], kDst[3]);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    ASSERT_GL_NO_ERROR();
+
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, GLColor(85, 153, 221, 170), 8);
+    ASSERT_GL_NO_ERROR();
 }
 
 // Test that gl_MaxDualSourceDrawBuffersEXT is defined in ESSL 100 shaders.

@@ -29,8 +29,10 @@
 #include "Document.h"
 #include "FrameDestructionObserverInlines.h"
 #include "LocalFrame.h"
+#include "PermissionsPolicy.h"
 #include "ProcessIdentifier.h"
 #include "SecurityOrigin.h"
+#include "Settings.h"
 #include "Site.h"
 
 namespace WebCore {
@@ -54,6 +56,10 @@ NavigationRequester NavigationRequester::from(Document& document)
 {
     RefPtr frame = document.frame();
     RefPtr parentFrame = frame ? frame->tree().parent() : nullptr;
+    // Only adjust document.referrer when document URL mutation is enabled, so that turning it off restores the previous behavior.
+    bool shouldRecordAdjustedURL = document.settings().documentURLMutationByDefaultEnabled() && document.adjustedURLForBindings() != document.url();
+    auto documentURLMutationAudience = shouldRecordAdjustedURL ? document.documentURLMutationAudience() : OptionSet<DocumentURLMutationAudience> { };
+    auto adjustedURL = documentURLMutationAudience.isEmpty() ? URL { } : document.adjustedURLForBindings();
 
     return {
         document.url().isEmpty() ? aboutBlankURL() : document.url(),
@@ -73,7 +79,13 @@ NavigationRequester NavigationRequester::from(Document& document)
             RefPtr parentOrigin = parentFrame ? parentFrame->frameDocumentSecurityOrigin() : nullptr;
             return parentOrigin && parentOrigin->isSameOriginDomain(protect(document.topOrigin()));
         }(),
-        Process::identifier()
+        Process::identifier(),
+        document.isSecureContext(),
+        PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::LocalNetwork, document, PermissionsPolicy::ShouldReportViolation::No),
+        PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::LoopbackNetwork, document, PermissionsPolicy::ShouldReportViolation::No),
+        document.agentClusterIdentifier(),
+        WTF::move(adjustedURL),
+        documentURLMutationAudience,
     };
 }
 

@@ -26,6 +26,7 @@ list(APPEND AOM_AV1_COMMON_SOURCES
             "${AOM_ROOT}/av1/common/av1_inv_txfm1d.h"
             "${AOM_ROOT}/av1/common/av1_inv_txfm1d_cfg.h"
             "${AOM_ROOT}/av1/common/av1_inv_txfm2d.c"
+            "${AOM_ROOT}/av1/common/av1_inv_txfm2d.h"
             "${AOM_ROOT}/av1/common/av1_loopfilter.c"
             "${AOM_ROOT}/av1/common/av1_loopfilter.h"
             "${AOM_ROOT}/av1/common/av1_txfm.c"
@@ -90,7 +91,8 @@ list(APPEND AOM_AV1_COMMON_SOURCES
             "${AOM_ROOT}/av1/common/txb_common.c"
             "${AOM_ROOT}/av1/common/txb_common.h"
             "${AOM_ROOT}/av1/common/warped_motion.c"
-            "${AOM_ROOT}/av1/common/warped_motion.h")
+            "${AOM_ROOT}/av1/common/warped_motion.h"
+            "${AOM_ROOT}/av1/common/wedge_masks_data.inc")
 
 if(CONFIG_HIGHWAY)
   list(APPEND AOM_AV1_COMMON_SOURCES "${AOM_ROOT}/av1/common/selfguided_hwy.h")
@@ -260,8 +262,6 @@ list(APPEND AOM_AV1_ENCODER_SOURCES
             "${AOM_ROOT}/third_party/fastfeat/fast.h"
             "${AOM_ROOT}/third_party/fastfeat/fast_9.c"
             "${AOM_ROOT}/third_party/fastfeat/nonmax.c"
-            "${AOM_ROOT}/third_party/vector/vector.c"
-            "${AOM_ROOT}/third_party/vector/vector.h"
             "${AOM_ROOT}/av1/encoder/dwt.c"
             "${AOM_ROOT}/av1/encoder/dwt.h")
 
@@ -330,7 +330,8 @@ if(CONFIG_HIGHWAY)
               "${AOM_ROOT}/av1/common/x86/warp_plane_hwy_avx2.cc")
   list(APPEND AOM_AV1_COMMON_INTRIN_AVX512
               "${AOM_ROOT}/av1/common/x86/selfguided_hwy_avx512.cc"
-              "${AOM_ROOT}/av1/common/x86/warp_plane_hwy_avx512.cc")
+              "${AOM_ROOT}/av1/common/x86/warp_plane_hwy_avx512.cc"
+              "${AOM_ROOT}/av1/common/x86/convolve_2d_sr_hwy_avx512.cc")
 endif()
 
 list(APPEND AOM_AV1_ENCODER_ASM_SSE2 "${AOM_ROOT}/av1/encoder/x86/dct_sse2.asm"
@@ -739,7 +740,7 @@ function(setup_av1_targets)
     add_intrinsics_object_library("-msse2" "sse2" "aom_av1_common"
                                   "AOM_AV1_COMMON_INTRIN_SSE2")
     if(CONFIG_AV1_DECODER)
-      if(AOM_AV1_DECODER_ASM_SSE2)
+      if(AOM_AV1_DECODER_ASM_SSE2 AND HAVE_X86_ASM)
         add_asm_library("aom_av1_decoder_sse2" "AOM_AV1_DECODER_ASM_SSE2")
       endif()
 
@@ -750,7 +751,9 @@ function(setup_av1_targets)
     endif()
 
     if(CONFIG_AV1_ENCODER)
-      add_asm_library("aom_av1_encoder_sse2" "AOM_AV1_ENCODER_ASM_SSE2")
+      if(HAVE_X86_ASM)
+        add_asm_library("aom_av1_encoder_sse2" "AOM_AV1_ENCODER_ASM_SSE2")
+      endif()
       add_intrinsics_object_library("-msse2" "sse2" "aom_av1_encoder"
                                     "AOM_AV1_ENCODER_INTRIN_SSE2")
     endif()
@@ -787,7 +790,7 @@ function(setup_av1_targets)
                                   "AOM_AV1_COMMON_INTRIN_SSE4_1")
 
     if(CONFIG_AV1_ENCODER)
-      if("${AOM_TARGET_CPU}" STREQUAL "x86_64")
+      if("${AOM_TARGET_CPU}" STREQUAL "x86_64" AND HAVE_X86_ASM)
         add_asm_library("aom_av1_encoder_ssse3"
                         "AOM_AV1_ENCODER_ASM_SSSE3_X86_64")
       endif()

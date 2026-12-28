@@ -29,10 +29,11 @@
 #if ENABLE(ENCRYPTED_MEDIA)
 
 #include "InitDataRegistry.h"
-#include "ParsedContentType.h"
+#include "MIMEType.h"
 #include "SharedBuffer.h"
 #include <JavaScriptCore/ArrayBuffer.h>
 #include <algorithm>
+#include <wtf/Borrow.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/UUID.h>
@@ -44,7 +45,7 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(MockCDM);
 
-static WeakHashSet<MockCDMFactory>& allMockFactories()
+NODELETE static WeakHashSet<MockCDMFactory>& allMockFactories()
 {
     static NeverDestroyed<WeakHashSet<MockCDMFactory>> factories;
     return factories;
@@ -82,7 +83,7 @@ void MockCDMFactory::unregister()
 
 bool MockCDMFactory::supportsKeySystem(const String& keySystem)
 {
-    return equalLettersIgnoringASCIICase(keySystem, "org.webkit.mock"_s);
+    return keySystem == "org.webkit.mock"_s;
 }
 
 bool MockCDMFactory::hasSessionWithID(const String& id)
@@ -95,40 +96,70 @@ bool MockCDMFactory::hasSessionWithID(const String& id)
 
 void MockCDMFactory::removeSessionWithID(const String& id)
 {
-    if (!id.isEmpty())
-        m_sessions.remove(id);
+    if (id.isEmpty())
+        return;
+    m_sessions.remove(id);
+    m_sessionTypes.remove(id);
 }
 
 void MockCDMFactory::addKeysToSessionWithID(const String& id, Vector<Ref<SharedBuffer>>&& keys)
 {
+    if (id.isEmpty())
+        return;
+
     auto addResult = m_sessions.add(id, WTF::move(keys));
     if (addResult.isNewEntry)
         return;
 
     auto& value = addResult.iterator->value;
-    for (auto& key : keys)
+    for (auto& key : borrow(keys))
         value.append(WTF::move(key));
 }
 
 Vector<Ref<SharedBuffer>> MockCDMFactory::removeKeysFromSessionWithID(const String& id)
 {
-    auto it = m_sessions.find(id);
-    if (it == m_sessions.end())
+    if (id.isEmpty())
+        return { };
+
+    Borrow sessions { m_sessions };
+    auto it = sessions->find(id);
+    if (it == sessions->end())
         return { };
 
     return WTF::move(it->value);
 }
 
-const Vector<Ref<SharedBuffer>>* MockCDMFactory::keysForSessionWithID(const String& id) const
+std::optional<Vector<Ref<SharedBuffer>>> MockCDMFactory::keysForSessionWithID(const String& id) const
 {
-    auto it = m_sessions.find(id);
-    if (it == m_sessions.end())
-        return nullptr;
-    return &it->value;
+    if (id.isEmpty())
+        return std::nullopt;
+
+    return m_sessions.getOptional(id);
 }
 
-void MockCDMFactory::setSupportedDataTypes(Vector<String>&& types)
+size_t MockCDMFactory::keyCountForSession(const String& id) const
 {
+    if (id.isEmpty())
+        return 0;
+
+    Borrow sessions { m_sessions };
+    auto it = sessions->find(id);
+    if (it == sessions->end())
+        return 0;
+    return it->value.size();
+}
+
+std::optional<CDMSessionType> MockCDMFactory::sessionType(const String& id) const
+{
+    if (id.isEmpty())
+        return std::nullopt;
+
+    return m_sessionTypes.getOptional(id);
+}
+
+void MockCDMFactory::setSupportedDataTypes(Vector<String>&& typesMoveIn)
+{
+    const auto types = WTF::move(typesMoveIn);
     m_supportedDataTypes.clear();
     for (auto& type : types)
         m_supportedDataTypes.append(type);
@@ -147,23 +178,27 @@ MockCDM::MockCDM(WeakPtr<MockCDMFactory> factory, const String& mediaKeysHashSal
 
 Vector<String> MockCDM::supportedInitDataTypes() const
 {
-    if (m_factory)
-        return m_factory->supportedDataTypes();
+    if (RefPtr factory = this->factory())
+        return factory->supportedDataTypes();
     return { };
 }
 
 Vector<String> MockCDM::supportedRobustnesses() const
 {
-    if (m_factory)
-        return m_factory->supportedRobustness();
+    if (RefPtr factory = this->factory())
+        return factory->supportedRobustness();
     return { };
 }
 
 bool MockCDM::supportsConfiguration(const MediaKeySystemConfiguration& configuration) const
 {
-    auto capabilityHasSupportedEncryptionScheme = [this, checkedThis = CheckedRef { *this }] (auto& capability) {
+    RefPtr factory = this->factory();
+    if (!factory)
+        return false;
+
+    auto capabilityHasSupportedEncryptionScheme = [factory = factory.releaseNonNull()] (auto& capability) {
         if (capability.encryptionScheme)
-            return m_factory->supportedEncryptionSchemes().contains(capability.encryptionScheme.value());
+            return factory->supportedEncryptionSchemes().contains(capability.encryptionScheme.value());
         return true;
     };
 
@@ -179,18 +214,19 @@ bool MockCDM::supportsConfiguration(const MediaKeySystemConfiguration& configura
 
 bool MockCDM::supportsConfigurationWithRestrictions(const MediaKeySystemConfiguration& configuration, const MediaKeysRestrictions&) const
 {
-    if (!m_factory)
+    RefPtr factory = this->factory();
+    if (!factory)
         return true;
 
-    const auto& unsupportedVideoCodecs = m_factory->unsupportedVideoCodecs();
+    const auto& unsupportedVideoCodecs = factory->unsupportedVideoCodecs();
     if (unsupportedVideoCodecs.isEmpty())
         return true;
 
-    for (const auto& capability : configuration.videoCapabilities) {
-        auto contentType = ParsedContentType::create(capability.contentType);
-        if (!contentType)
+    for (const auto& capability : borrow(configuration.videoCapabilities)) {
+        auto mimeType = MIMEType::parse(capability.contentType);
+        if (!mimeType)
             continue;
-        auto codecs = contentType->parameterValueForName("codecs"_s);
+        auto codecs = mimeType->parameter("codecs"_s);
         if (!codecs.isEmpty() && unsupportedVideoCodecs.contains(codecs))
             return false;
     }
@@ -200,7 +236,7 @@ bool MockCDM::supportsConfigurationWithRestrictions(const MediaKeySystemConfigur
 
 bool MockCDM::supportsSessionTypeWithConfiguration(const MediaKeySessionType& sessionType, const MediaKeySystemConfiguration&) const
 {
-    if (!m_factory || !m_factory->supportedSessionTypes().contains(sessionType))
+    if (RefPtr factory = this->factory(); !factory || !factory->supportedSessionTypes().contains(sessionType))
         return false;
 
     // NOTE: Implement configuration checking;
@@ -209,15 +245,15 @@ bool MockCDM::supportsSessionTypeWithConfiguration(const MediaKeySessionType& se
 
 MediaKeysRequirement MockCDM::distinctiveIdentifiersRequirement(const MediaKeySystemConfiguration&, const MediaKeysRestrictions&) const
 {
-    if (m_factory)
-        return m_factory->distinctiveIdentifiersRequirement();
+    if (RefPtr factory = this->factory())
+        return factory->distinctiveIdentifiersRequirement();
     return MediaKeysRequirement::Optional;
 }
 
 MediaKeysRequirement MockCDM::persistentStateRequirement(const MediaKeySystemConfiguration&, const MediaKeysRestrictions&) const
 {
-    if (m_factory)
-        return m_factory->persistentStateRequirement();
+    if (RefPtr factory = this->factory())
+        return factory->persistentStateRequirement();
     return MediaKeysRequirement::Optional;
 }
 
@@ -229,9 +265,9 @@ bool MockCDM::distinctiveIdentifiersAreUniquePerOriginAndClearable(const MediaKe
 
 RefPtr<CDMInstance> MockCDM::createInstance()
 {
-    if (m_factory && !m_factory->canCreateInstances())
-        return nullptr;
-    return MockCDMInstance::create(*this);
+    if (RefPtr factory = this->factory(); factory && factory->canCreateInstances())
+        return MockCDMInstance::create(*this);
+    return nullptr;
 }
 
 void MockCDM::loadAndInitialize()
@@ -241,12 +277,16 @@ void MockCDM::loadAndInitialize()
 
 bool MockCDM::supportsServerCertificates() const
 {
-    return m_factory && m_factory->supportsServerCertificates();
+    if (RefPtr factory = this->factory())
+        return factory->supportsServerCertificates();
+    return false;
 }
 
 bool MockCDM::supportsSessions() const
 {
-    return m_factory && m_factory->supportsSessions();
+    if (RefPtr factory = this->factory())
+        return factory->supportsSessions();
+    return false;
 }
 
 bool MockCDM::supportsInitData(const String& initDataType, const SharedBuffer& initData) const
@@ -275,6 +315,10 @@ RefPtr<SharedBuffer> MockCDM::sanitizeResponse(const SharedBuffer& response) con
 std::optional<String> MockCDM::sanitizeSessionId(const String& sessionId) const
 {
     if (equalLettersIgnoringASCIICase(sessionId, "valid-loaded-session"_s))
+        return sessionId;
+    // Accept session IDs currently tracked by the factory so tests can round-trip
+    // (e.g. close a persistent-license session, then load() it again by the same ID).
+    if (RefPtr factory = this->factory(); factory && factory->hasSessionWithID(sessionId))
         return sessionId;
     return std::nullopt;
 }
@@ -345,14 +389,28 @@ RefPtr<CDMInstanceSession> MockCDMInstance::createSession()
     return adoptRef(new MockCDMInstanceSession(*this));
 }
 
+RefPtr<MockCDMFactory> MockCDMInstance::factory() const
+{
+    if (CheckedPtr cdm = m_cdm.get())
+        return cdm->factory();
+    return nullptr;
+}
+
 MockCDMInstanceSession::MockCDMInstanceSession(WeakPtr<MockCDMInstance>&& instance)
     : m_instance(WTF::move(instance))
 {
 }
 
+RefPtr<MockCDMFactory> MockCDMInstanceSession::factory() const
+{
+    if (RefPtr instance = m_instance.get())
+        return instance->factory();
+    return nullptr;
+}
+
 void MockCDMInstanceSession::requestLicense(LicenseType licenseType, KeyGroupingStrategy, const String& initDataType, Ref<SharedBuffer>&& initData, LicenseCallback&& callback)
 {
-    RefPtr factory = m_instance ? m_instance->factory() : nullptr;
+    RefPtr factory = this->factory();
     if (!factory) {
         callback(SharedBuffer::create(), emptyString(), false, SuccessValue::Failed);
         return;
@@ -371,14 +429,14 @@ void MockCDMInstanceSession::requestLicense(LicenseType licenseType, KeyGrouping
 
     String sessionID = createVersion4UUIDString();
     factory->addKeysToSessionWithID(sessionID, WTF::move(keyIDs.value()));
+    factory->setSessionType(sessionID, licenseType);
 
-    CString license { "license"_s };
-    callback(SharedBuffer::create(license.span()), sessionID, false, SuccessValue::Succeeded);
+    callback(SharedBuffer::create("license"_span8), sessionID, false, SuccessValue::Succeeded);
 }
 
 void MockCDMInstanceSession::updateLicense(const String& sessionID, LicenseType, Ref<SharedBuffer>&& response, LicenseUpdateCallback&& callback)
 {
-    RefPtr factory = m_instance ? m_instance->factory() : nullptr;
+    RefPtr factory = this->factory();
     if (!factory) {
         callback(false, std::nullopt, std::nullopt, std::nullopt, SuccessValue::Failed);
         return;
@@ -393,51 +451,63 @@ void MockCDMInstanceSession::updateLicense(const String& sessionID, LicenseType,
 
     std::optional<KeyStatusVector> changedKeys;
     if (responseVector.contains(String("keys-changed"_s))) {
-        const auto* keys = factory->keysForSessionWithID(sessionID);
-        if (keys) {
+        if (auto keys = factory->keysForSessionWithID(sessionID)) {
             changedKeys = keys->map([](auto& key) {
                 return std::pair { key.copyRef(), KeyStatus::Usable };
             });
         }
     }
 
-    // FIXME: Session closure, expiration and message handling should be implemented
-    // once the relevant algorithms are supported.
+    std::optional<double> changedExpiration;
+    if (double expiration = factory->expirationOnUpdate(); !std::isnan(expiration))
+        changedExpiration = expiration;
 
-    callback(false, WTF::move(changedKeys), std::nullopt, std::nullopt, SuccessValue::Succeeded);
+    callback(false, WTF::move(changedKeys), WTF::move(changedExpiration), std::nullopt, SuccessValue::Succeeded);
 }
 
-void MockCDMInstanceSession::loadSession(LicenseType, const String&, const String&, LoadSessionCallback&& callback)
+void MockCDMInstanceSession::loadSession(LicenseType, const String& sessionID, const String&, LoadSessionCallback&& callback)
 {
-    RefPtr factory = m_instance ? m_instance->factory() : nullptr;
+    RefPtr factory = this->factory();
     if (!factory) {
         callback(std::nullopt, std::nullopt, std::nullopt, SuccessValue::Failed, SessionLoadFailure::Other);
         return;
     }
 
-    // FIXME: Key status and expiration handling should be implemented once the relevant algorithms are supported.
+    // If the factory is currently tracking this session (e.g. it was previously created
+    // as a persistent-license and closed but not removed), restore its key statuses so
+    // the loaded session sees its stored keys. Otherwise fall back to a minimal
+    // "session loaded" stub for tests that call load() with the sentinel ID.
+    std::optional<KeyStatusVector> knownKeys;
+    if (auto keys = factory->keysForSessionWithID(sessionID)) {
+        knownKeys = keys->map([](auto& key) {
+            return std::pair { key.copyRef(), KeyStatus::Usable };
+        });
+    }
 
-    CString messageData { "session loaded"_s };
-    Message message { MessageType::LicenseRenewal, SharedBuffer::create(messageData.span()) };
+    Message message { MessageType::LicenseRenewal, SharedBuffer::create("session loaded"_span8) };
 
-    callback(std::nullopt, std::nullopt, WTF::move(message), SuccessValue::Succeeded, SessionLoadFailure::None);
+    callback(WTF::move(knownKeys), std::nullopt, WTF::move(message), SuccessValue::Succeeded, SessionLoadFailure::None);
 }
 
 void MockCDMInstanceSession::closeSession(const String& sessionID, CloseSessionCallback&& callback)
 {
-    RefPtr factory = m_instance ? m_instance->factory() : nullptr;
+    RefPtr factory = this->factory();
     if (!factory) {
         callback();
         return;
     }
 
-    factory->removeSessionWithID(sessionID);
+    // Per EME "Session Closed" algorithm, keys and licenses associated with a session
+    // MUST be destroyed on close unless the session was persistent-license (in which
+    // case the state is retained so it can be reloaded).
+    if (factory->sessionType(sessionID) != CDMSessionType::PersistentLicense)
+        factory->removeSessionWithID(sessionID);
     callback();
 }
 
 void MockCDMInstanceSession::removeSessionData(const String& id, LicenseType, RemoveSessionDataCallback&& callback)
 {
-    RefPtr factory = m_instance ? m_instance->factory() : nullptr;
+    RefPtr factory = this->factory();
     if (!factory) {
         callback({ }, nullptr, SuccessValue::Failed);
         return;
@@ -448,8 +518,7 @@ void MockCDMInstanceSession::removeSessionData(const String& id, LicenseType, Re
         return std::pair { WTF::move(key), KeyStatus::Released };
     });
 
-    CString message { "remove-message"_s };
-    callback(WTF::move(keyStatusVector), SharedBuffer::create(message.span()), SuccessValue::Succeeded);
+    callback(WTF::move(keyStatusVector), SharedBuffer::create("remove-message"_span8), SuccessValue::Succeeded);
 }
 
 void MockCDMInstanceSession::storeRecordOfKeyUsage(const String&)

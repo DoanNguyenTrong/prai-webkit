@@ -16,16 +16,22 @@ layer at (0,0) size 785x1299
           text run at (0,36) width 110: "a number of bugs"
       RenderBlock {OL} at (0,104) size 769x72
         RenderListItem {LI} at (40,0) size 729x18
-          RenderListMarker at (-16,0) size 16x18: "1"
+          RenderBlock (generated) at (-16,0) size 16x18
+            RenderText at (0,0) size 16x18
+              text run at (0,0) width 16: "1. "
           RenderText {#text} at (0,0) size 456x18
             text run at (0,0) width 456: "If a height is specified for only one row (not both) then it will be ignored"
         RenderListItem {LI} at (40,18) size 729x18
-          RenderListMarker at (-16,0) size 16x18: "2"
+          RenderBlock (generated) at (-16,0) size 16x18
+            RenderText at (0,0) size 16x18
+              text run at (0,0) width 16: "2. "
           RenderText {#text} at (0,0) size 669x18
             text run at (0,0) width 430: "If specified heights are insufficient (because the content is too large) "
             text run at (429,0) width 240: "then the entire table will be expanded."
         RenderListItem {LI} at (40,36) size 729x36
-          RenderListMarker at (-16,0) size 16x18: "3"
+          RenderBlock (generated) at (-16,0) size 16x18
+            RenderText at (0,0) size 16x18
+              text run at (0,0) width 16: "3. "
           RenderText {#text} at (0,0) size 720x36
             text run at (0,0) width 459: "Percentage heights appear to simply be translated into pixel heights prior "
             text run at (459,0) width 261: "to other processing, so offer no additional"
@@ -87,8 +93,8 @@ layer at (0,0) size 785x1299
                 text run at (2,2) width 50: "title line"
           RenderTableRow {TR} at (0,26) size 86x199
             RenderTableCell {TD} at (2,114) size 82x23 [border: (1px inset #000000)] [r=1 c=0 rs=1 cs=1]
-              RenderText {#text} at (2,91) size 78x17
-                text run at (2,3) width 78: "rest of space"
+              RenderText {#text} at (2,90) size 78x19
+                text run at (2,2) width 78: "rest of space"
       RenderBlock {P} at (0,929) size 769x18
         RenderText {#text} at (0,0) size 605x18
           text run at (0,0) width 469: "This appears ok, but close inspection will show that the table is now >200 "

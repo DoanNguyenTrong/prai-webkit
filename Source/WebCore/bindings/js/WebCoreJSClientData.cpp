@@ -33,35 +33,54 @@
 #include "JSAudioWorkletGlobalScope.h"
 #include "JSDOMBinding.h"
 #include "JSDOMBuiltinConstructorBase.h"
+#include "JSDOMException.h"
 #include "JSDOMWindow.h"
 #include "JSDOMWindowProperties.h"
 #include "JSDedicatedWorkerGlobalScope.h"
 #include "JSIDBSerializationGlobalObject.h"
 #include "JSObservableArray.h"
 #include "JSPaintWorkletGlobalScope.h"
+#include "JSQuotaExceededError.h"
 #include "JSServiceWorkerGlobalScope.h"
-#include "JSShadowRealmGlobalScope.h"
 #include "JSSharedWorkerGlobalScope.h"
+#include "JSWebTransportError.h"
 #include "JSWindowProxy.h"
 #include "JSWorkerGlobalScope.h"
 #include "JSWorkletGlobalScope.h"
 #include <JavaScriptCore/CodeBlock.h>
 #include <JavaScriptCore/FastMallocAlignedMemoryAllocator.h>
 #include <JavaScriptCore/HeapInlines.h>
+#include <JavaScriptCore/IdentifierInlines.h>
 #include <JavaScriptCore/IsoHeapCellType.h>
 #include <JavaScriptCore/JSDestructibleObjectHeapCellType.h>
 #include <JavaScriptCore/MarkingConstraint.h>
 #include <JavaScriptCore/SubspaceInlines.h>
 #include <JavaScriptCore/VM.h>
+#include <JavaScriptCore/WeakGCMapInlines.h>
 #include "runtime_array.h"
 #include "runtime_method.h"
 #include "runtime_object.h"
 #include <mutex>
 #include <wtf/MainThread.h>
-#include <wtf/NeverDestroyed.h>
 
 #if PLATFORM(COCOA)
 #include "objc_runtime.h"
+#endif
+
+#if ENABLE(MEDIA_STREAM)
+#include "JSOverconstrainedError.h"
+#endif
+
+#if ENABLE(WEBGPU)
+#include "JSGPUPipelineError.h"
+#endif
+
+#if ENABLE(WEB_AUTHN)
+#include "JSWebAuthnOperationException.h"
+#endif
+
+#if ENABLE(WEB_RTC)
+#include "JSRTCError.h"
 #endif
 
 namespace WebCore {
@@ -81,7 +100,6 @@ JSHeapData::JSHeapData(Heap& heap)
     , m_heapCellTypeForJSDedicatedWorkerGlobalScope(JSC::IsoHeapCellType::Args<JSDedicatedWorkerGlobalScope>())
     , m_heapCellTypeForJSWorkerGlobalScope(JSC::IsoHeapCellType::Args<JSWorkerGlobalScope>())
     , m_heapCellTypeForJSSharedWorkerGlobalScope(JSC::IsoHeapCellType::Args<JSSharedWorkerGlobalScope>())
-    , m_heapCellTypeForJSShadowRealmGlobalScope(JSC::IsoHeapCellType::Args<JSShadowRealmGlobalScope>())
     , m_heapCellTypeForJSServiceWorkerGlobalScope(JSC::IsoHeapCellType::Args<JSServiceWorkerGlobalScope>())
     , m_heapCellTypeForJSWorkletGlobalScope(JSC::IsoHeapCellType::Args<JSWorkletGlobalScope>())
     , m_heapCellTypeForJSPaintWorkletGlobalScope(JSC::IsoHeapCellType::Args<JSPaintWorkletGlobalScope>())
@@ -89,6 +107,21 @@ JSHeapData::JSHeapData(Heap& heap)
     , m_heapCellTypeForJSAudioWorkletGlobalScope(JSC::IsoHeapCellType::Args<JSAudioWorkletGlobalScope>())
 #endif
     , m_heapCellTypeForJSIDBSerializationGlobalObject(JSC::IsoHeapCellType::Args<JSIDBSerializationGlobalObject>())
+    , m_heapCellTypeForJSDOMException(JSC::IsoHeapCellType::Args<JSDOMException>())
+    , m_heapCellTypeForJSQuotaExceededError(JSC::IsoHeapCellType::Args<JSQuotaExceededError>())
+#if ENABLE(WEB_RTC)
+    , m_heapCellTypeForJSRTCError(JSC::IsoHeapCellType::Args<JSRTCError>())
+#endif
+#if ENABLE(MEDIA_STREAM)
+    , m_heapCellTypeForJSOverconstrainedError(JSC::IsoHeapCellType::Args<JSOverconstrainedError>())
+#endif
+#if ENABLE(WEBGPU)
+    , m_heapCellTypeForJSGPUPipelineError(JSC::IsoHeapCellType::Args<JSGPUPipelineError>())
+#endif
+    , m_heapCellTypeForJSWebTransportError(JSC::IsoHeapCellType::Args<JSWebTransportError>())
+#if ENABLE(WEB_AUTHN)
+    , m_heapCellTypeForJSWebAuthnOperationException(JSC::IsoHeapCellType::Args<JSWebAuthnOperationException>())
+#endif
     , m_domBuiltinConstructorSpace ISO_SUBSPACE_INIT(heap, heap.cellHeapCellType, JSDOMBuiltinConstructorBase)
     , m_domConstructorSpace ISO_SUBSPACE_INIT(heap, heap.cellHeapCellType, JSDOMConstructorBase)
     , m_domNamespaceObjectSpace ISO_SUBSPACE_INIT(heap, heap.cellHeapCellType, JSDOMObject)
@@ -106,23 +139,44 @@ JSHeapData::JSHeapData(Heap& heap)
 {
 }
 
-JSHeapData* JSHeapData::ensureHeapData(Heap& heap)
+void JSHeapData::reconcileWeakReferencesAtGCEnd(VM& vm, CollectionScope collectionScope)
 {
-    if (!Options::useGlobalGC())
-        return new JSHeapData(heap);
-
-    static NeverDestroyed<UniqueRef<JSHeapData>> singleton = makeUniqueRef<JSHeapData>(heap);
-    return singleton.get().ptr();
+    for (auto& [space, reconcileCell] : m_weakReconciliationSpaces) {
+        space->forEachMarkedCell(
+            [&] (HeapCell* cell, HeapCell::Kind kind) {
+                RELEASE_ASSERT(kind == HeapCell::Kind::JSCell);
+                reconcileCell(cell, vm, collectionScope);
+            });
+    }
 }
 
 #define CLIENT_ISO_SUBSPACE_INIT(subspace) subspace(m_heapData->subspace)
 
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(JSVMClientData);
 
+// FIXME: Remove the __attribute__((nodebug)) when <rdar://68246686> is fixed.
+#if COMPILER(CLANG)
+__attribute__((nodebug))
+#endif
+WebCoreBuiltinNames::WebCoreBuiltinNames()
+{
+    m_privateNameSet.reserveInitialCapacity(1024);
+    auto& jscBuiltinNames = JSC::BuiltinNames::singleton();
+#define EXPORT_NAME(name) jscBuiltinNames.appendExternalName(m_privateNameSet, name##PublicName(), name##PrivateName());
+    WEBCORE_COMMON_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME(EXPORT_NAME)
+#undef EXPORT_NAME
+    JSBuiltinFunctions::exportNames(jscBuiltinNames, m_privateNameSet);
+}
+
+const WebCoreBuiltinNames& WebCoreBuiltinNames::singleton()
+{
+    static NeverDestroyed<WebCoreBuiltinNames> names;
+    return names;
+}
+
 JSVMClientData::JSVMClientData(VM& vm)
     : m_builtinFunctions(vm)
-    , m_builtinNames(vm)
-    , m_heapData(JSHeapData::ensureHeapData(vm.heap))
+    , m_heapData(makeUniqueRef<JSHeapData>(vm.heap))
     , CLIENT_ISO_SUBSPACE_INIT(m_domBuiltinConstructorSpace)
     , CLIENT_ISO_SUBSPACE_INIT(m_domConstructorSpace)
     , CLIENT_ISO_SUBSPACE_INIT(m_domNamespaceObjectSpace)
@@ -137,7 +191,9 @@ JSVMClientData::JSVMClientData(VM& vm)
     , CLIENT_ISO_SUBSPACE_INIT(m_windowProxySpace)
     , CLIENT_ISO_SUBSPACE_INIT(m_idbSerializationSpace)
     , m_clientSubspaces(makeUniqueRef<ExtendedDOMClientIsoSubspaces>())
+    , m_jsHandleGlobalObjects(vm)
 {
+    vm.setExternalPrivateNameSet(WebCoreBuiltinNames::singleton().privateNameSet());
 }
 
 #undef CLIENT_ISO_SUBSPACE_INIT
@@ -148,11 +204,11 @@ JSVMClientData::~JSVMClientData()
         Ref { client }->willDestroyVM();
     });
 
-    ASSERT(m_worldSet.contains(m_normalWorld.get()));
-    ASSERT(m_worldSet.size() == 1);
-    ASSERT(m_normalWorld->hasOneRef());
+    RELEASE_ASSERT(m_worldSet.contains(m_normalWorld.get()));
+    RELEASE_ASSERT(m_worldSet.size() == 1);
+    RELEASE_ASSERT(m_normalWorld->hasOneRef());
     m_normalWorld = nullptr;
-    ASSERT(m_worldSet.isEmpty());
+    RELEASE_ASSERT(m_worldSet.isEmpty());
 }
 
 void JSVMClientData::getAllWorlds(Vector<Ref<DOMWrapperWorld>>& worlds)
@@ -200,9 +256,9 @@ void JSVMClientData::initNormalWorld(VM* vm, WorkerThreadType type)
     vm->m_typedArrayController = adoptRef(new WebCoreTypedArrayController(type == WorkerThreadType::DedicatedWorker || type == WorkerThreadType::Worklet));
 }
 
-String unmaskedSourceURLFromException(const JSC::Exception& exception, JSC::VM& vm)
+String unmaskedSourceURLFromException(JSC::Exception& exception, JSC::VM& vm)
 {
-    for (auto& frame : exception.stack()) {
+    for (auto& frame : exception.stackForReporting(vm)) {
         String url = frame.sourceURL(vm, JSC::AllowURLOverride::No);
         if (!url.isEmpty() && url != "[native code]"_s)
             return url;
@@ -230,7 +286,7 @@ String JSVMClientData::overrideSourceURL(const JSC::StackFrame& frame, const Str
     if (!document)
         return nullString();
 
-    return document->maskedURLForBindingsIfNeeded(URL(originalSourceURL)).string();
+    return document->maskedURLForBindingsIfNeeded(URL(originalSourceURL.impl())).string();
 }
 
 } // namespace WebCore

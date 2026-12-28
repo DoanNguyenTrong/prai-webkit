@@ -16,7 +16,6 @@
       <dep package="libjxl"/>
       <dep package="libsoup"/>
       <dep package="libvpx"/>
-      <dep package="wpebackend-fdo"/>
     </dependencies>
   </metamodule>
 
@@ -33,12 +32,15 @@
       <dep package="libjxl"/>
       <dep package="libsoup"/>
       <dep package="libvpx"/>
+      <dep package="libwpe"/>
       <dep package="wpebackend-fdo"/>
     </dependencies>
   </metamodule>
 
   <!-- Please use http/https to access repositories to be friendly to users stuck behind firewalls. -->
   <!-- Git repositories. -->
+  <repository type="tarball" name="wpewebkit.org"
+      href="https://wpewebkit.org/releases/"/>
   <repository type="git" name="aomedia.googlesource.com"
       href="https://aomedia.googlesource.com"/>
   <repository type="git" name="chromium.googlesource.com"
@@ -53,11 +55,11 @@
   <repository type="tarball" name="ftp.gnome.org"
       href="http://ftp.gnome.org"/>
 
-  <!-- meson 0.62.2 required to build gstreamer-1.22.7 -->
+  <!-- meson >= 1.4.0 required to build gstreamer-1.28.8 -->
   <if condition-set="require-meson">
     <distutils id="meson" python3="1">
       <branch module="mesonbuild/meson"
-              tag="0.62.2"
+              tag="1.4.2"
               repo="github.com"/>
     </distutils>
   </if>
@@ -66,21 +68,25 @@
 <!-- Its intended to allow building WebKit using as much as libraries from your distribution as possible -->
 <!-- In order to ensure its minimal, all the modules should have a pkg-config declaration line -->
 
-  <cmake id="libwpe" cmakeargs="-DCMAKE_POLICY_VERSION_MINIMUM=3.5">
-    <branch repo="github-tarball"
-            module="WebPlatformForEmbedded/libwpe/releases/download/${version}/libwpe-${version}.tar.xz"
-            version="1.16.0"
-            hash="sha256:c7f3a3c6b3d006790d486dc7cceda2b6d2e329de07f33bc47dfc53f00f334b2a"/>
+  <cmake id="libwpe">
+    <pkg-config>wpe-1.0.pc</pkg-config>
+    <branch repo="wpewebkit.org"
+            checkoutdir="libwpe"
+            module="libwpe-${version}.tar.xz"
+            version="1.16.3"
+            hash="sha256:c880fa8d607b2aa6eadde7d6d6302b1396ebc38368fe2332fa20e193c7ee1420"/>
   </cmake>
 
   <meson id="wpebackend-fdo">
+    <pkg-config>wpebackend-fdo-1.0.pc</pkg-config>
     <dependencies>
       <dep package="libwpe"/>
     </dependencies>
-    <branch repo="github-tarball"
-            module="Igalia/WPEBackend-fdo/releases/download/${version}/wpebackend-fdo-${version}.tar.xz"
-            version="1.14.3"
-            hash="sha256:10121842595a850291db3e82f3db0b9984df079022d386ce42c2b8508159dc6c">
+    <branch repo="wpewebkit.org"
+            checkoutdir="wpebackend-fdo"
+            module="wpebackend-fdo-${version}.tar.xz"
+            version="1.16.1"
+            hash="sha256:544ae14012f8e7e426b8cb522eb0aaaac831ad7c35601d1cf31d37670e0ebb3b">
     </branch>
   </meson>
 
@@ -114,6 +120,9 @@
 
   <meson id="freetype" mesonargs="-Dbrotli=enabled -Dbzip2=enabled -Dharfbuzz=disabled -Dpng=enabled -Dzlib=enabled">
     <pkg-config>freetype2.pc</pkg-config>
+    <dependencies>
+      <dep package="brotli"/>
+    </dependencies>
     <branch module="freetype/freetype"
             repo="git.freedesktop.org"
             tag="VER-2-11-1"
@@ -190,14 +199,15 @@
   <meson id="libsoup" mesonargs="-Dgssapi=disabled -Dvapi=disabled -Dntlm=disabled -Dsysprof=disabled -Dautobahn=disabled -Dpkcs11_tests=disabled">
     <pkg-config>libsoup-3.0.pc</pkg-config>
     <dependencies>
+      <dep package="brotli"/>
       <dep package="glib"/>
       <dep package="glib-networking"/>
       <dep package="libpsl"/>
     </dependencies>
     <branch module="GNOME/libsoup.git"
             repo="github.com"
-            tag="3.6.5"
-            version="3.6.5"
+            tag="3.6.6"
+            version="3.6.6"
             checkoutdir="libsoup-${version}"/>
   </meson>
 
@@ -243,11 +253,21 @@
             checkoutdir="glib-networking-${version}"/>
   </meson>
 
+  <cmake id="brotli" cmakeargs="-DBUILD_SHARED_LIBS=ON -DBROTLI_BUILD_TOOLS=OFF -DBROTLI_DISABLE_TESTS=ON">
+    <pkg-config>libbrotlidec.pc</pkg-config>
+    <branch module="google/brotli"
+            repo="github.com"
+            version="1.2.1"
+            tag="v1.2.1"
+            checkoutdir="brotli-${version}"/>
+  </cmake>
+
   <!-- libjxl required for JPEGXL support -->
   <cmake id="libjxl"
          cmakeargs="-DBUILD_TESTING=OFF
                     -DCMAKE_POLICY_VERSION_MINIMUM=3.5
                     -DPROVISION_DEPENDENCIES=ON
+                    -DJPEGXL_FORCE_SYSTEM_BROTLI=ON
                     -DJPEGXL_ENABLE_FUZZERS=OFF
                     -DJPEGXL_ENABLE_DEVTOOLS=OFF
                     -DJPEGXL_ENABLE_TOOLS=OFF
@@ -265,6 +285,9 @@
                     -DJPEGXL_WARNINGS_AS_ERRORS=OFF
                     -DJPEGXL_ENABLE_SKCMS=ON">
     <pkg-config>libjxl.pc</pkg-config>
+    <dependencies>
+      <dep package="brotli"/>
+    </dependencies>
     <branch module="libjxl/libjxl.git"
             version="0.8.2"
             tag="v0.8.2"

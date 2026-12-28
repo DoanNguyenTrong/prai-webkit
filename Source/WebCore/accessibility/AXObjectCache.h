@@ -35,11 +35,12 @@
 #include <WebCore/StyleChange.h>
 #include <WebCore/Timer.h>
 #include <WebCore/VisibleUnits.h>
+#include <wtf/Borrow.h>
 #include <wtf/CheckedRef.h>
 #include <wtf/Deque.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
-#include <wtf/ListHashSet.h>
+#include <wtf/OrderedHashSet.h>
 #include <wtf/WeakHashMap.h>
 #include <wtf/WeakHashSet.h>
 #include <wtf/WeakListHashSet.h>
@@ -47,6 +48,10 @@
 #if PLATFORM(COCOA)
 #include <WebCore/AttributedString.h>
 #include <wtf/RetainPtr.h>
+#endif
+
+#if USE(ATSPI)
+#include <wtf/ListHashSet.h>
 #endif
 
 OBJC_CLASS NSMutableArray;
@@ -59,6 +64,7 @@ class TextStream;
 namespace WebCore {
 
 class AXComputedObjectAttributeCache;
+class AXFormActivityMonitor;
 class AXGeometryManager;
 class AXIsolatedTree;
 class AXLiveRegionManager;
@@ -67,13 +73,19 @@ class AccessibilityNodeObject;
 class AccessibilityObject;
 class AccessibilityRenderObject;
 class AccessibilitySpinButton;
+class AffineTransform;
 class Document;
+class Event;
 class HTMLAreaElement;
 class HTMLCanvasElement;
 class HTMLDetailsElement;
+class HTMLFormControlElement;
+class HTMLFormElement;
+class HTMLMediaElement;
 class HTMLSelectElement;
 class HTMLTableElement;
 class HTMLTextFormControlElement;
+class LocalFrameView;
 class Node;
 class Page;
 class RemoteFrame;
@@ -93,6 +105,7 @@ class RenderText;
 class RenderWidget;
 class Scrollbar;
 class ScrollView;
+class SelectPopoverElement;
 class SpinButtonElement;
 class VisiblePosition;
 class Widget;
@@ -117,112 +130,45 @@ struct AXTreeData {
 
     void dumpToStderr() const
     {
-        for (const String& warning : warnings)
-            SAFE_FPRINTF(stderr, "WARNING: %s\n", warning.utf8());
-        SAFE_FPRINTF(stderr, "==AX Trees (PID %d)==\n%s\n%s\n", getpid(), liveTree.utf8(), isolatedTree.utf8());
-    }
-};
-
-// When this is updated, WebCoreArgumentCoders.serialization.in must be updated as well.
-struct AXDebugInfo {
-    AccessibilityMode accessibilityMode;
-    String liveTree;
-    String isolatedTree;
-    Vector<String> warnings;
-    uint64_t remoteTokenHash;
-    uint64_t webProcessLocalTokenHash;
-};
-
-// When this is updated, WebCoreArgumentCoders.serialization.in must be updated as well.
-struct AriaNotifyData {
-    String message;
-    NotifyPriority priority { NotifyPriority::Normal };
-    InterruptBehavior interrupt { InterruptBehavior::None };
-    String language;
-
-    String debugDescription() const
-    {
-        auto priorityString = [&] {
-            switch (priority) {
-            case NotifyPriority::Normal:
-                return "normal"_s;
-            case NotifyPriority::High:
-                return "high"_s;
-            }
-            return "unknown"_s;
-        };
-        auto interruptString = [&] {
-            switch (interrupt) {
-            case InterruptBehavior::None:
-                return "none"_s;
-            case InterruptBehavior::All:
-                return "all"_s;
-            case InterruptBehavior::Pending:
-                return "pending"_s;
-            }
-            return "unknown"_s;
-        };
-        return makeString("AriaNotifyData { message: \""_s, message, "\", priority: "_s, priorityString(), ", interrupt: "_s, interruptString(), ", language: \""_s, language, "\" }"_s);
+        for (const String& warning : borrow(warnings))
+            SAFE_FPRINTF(stderr, "WARNING: %s\n", warning);
+        SAFE_FPRINTF(stderr, "==AX Trees (PID %d)==\n%s\n%s\n", getpid(), liveTree, isolatedTree);
     }
 };
 
 #if PLATFORM(COCOA)
-// When this is updated, WebCoreArgumentCoders.serialization.in must be updated as well.
-struct LiveRegionAnnouncementData {
-    AttributedString message;
-    LiveRegionStatus status { LiveRegionStatus::Polite };
-
-    String debugDescription() const
-    {
-        auto statusString = [&] {
-            switch (status) {
-            case LiveRegionStatus::Off:
-                return "off"_s;
-            case LiveRegionStatus::Polite:
-                return "polite"_s;
-            case LiveRegionStatus::Assertive:
-                return "assertive"_s;
-            }
-            return "unknown"_s;
-        };
-        return makeString("LiveRegionAnnouncementData { message: \""_s, message.string, "\", status: "_s, statusString(), " }"_s);
-    }
-};
-
 struct AXTextChangeContext {
     AXTextStateChangeIntent intent;
     String deletedText;
     String insertedText;
     VisibleSelection selection;
 };
-#endif // PLATFORM(COCOA)
 
-#if ENABLE(ACCESSIBILITY_LOCAL_FRAME)
-// When this is updated, WebCoreArgumentCoders.serialization.in must be updated as well.
+// Describes text that appeared after a form submission attempt that did not navigate, and that no
+// live region announced. It is a heuristic signal -- the assistive technology decides what to do with it.
+struct PossibleFormValidationErrorData {
+    Vector<String> unannouncedText;
+    // How many of the form's fields are wrong.
+    unsigned errorFieldCount { 0 };
+    // Whether the notification is posted on the button the user pressed to submit, rather than on the form or a field,
+    // so an assistive technology can offer that button alongside the fields.
+    bool targetIsSubmitter { false };
+    // The form whose submission failed, or the element standing in for one, so its fields can be sent with the notification.
+    WeakPtr<Element, WeakPtrImplWithEventTargetData> container;
 
-// Describes a frame's position and scale on screen for accessibility coordinate conversion.
-// Sent from the UIProcess to the WebProcess via IPC whenever the frame scrolls, moves, or resizes.
-// When this is updated, WebCoreArgumentCoders.serialization.in must be updated as well.
-struct AXFrameGeometry {
-    // The frame's content origin in screen coordinates.
-    //   - Coordinate space: bottom-left on macOS, top-left on other platforms.
-    //   - Points to: the top-left of the frame's document.
-    //   - Units: display pixels.
-    //   - Scroll: document-origin-based, so accounts for the frame's scroll position
-    //     (e.g. scrolling down moves the document origin up on screen).
-    // Element rects in content space compose with this directly to produce screen coordinates.
-    IntPoint screenPosition;
-
-    // Scale accounts for page zoom and device scale factor, among other things.
-    // Applied to the element rect before adding screenPosition.
-    AffineTransform screenTransform;
+    String debugDescription() const
+    {
+        return makeString("PossibleFormValidationErrorData { unannouncedText: ["_s, makeStringByJoining(borrow(unannouncedText).get(), ", "_s),
+            "], errorFieldCount: "_s, errorFieldCount, ", targetIsSubmitter: "_s, targetIsSubmitter, " }"_s);
+    }
 };
-#endif
+#endif // PLATFORM(COCOA)
 
 struct AXNotificationWithData {
     using DataVariant = Variant<std::monostate, AriaNotifyData
 #if PLATFORM(COCOA)
         , LiveRegionAnnouncementData
+        , PossibleFormValidationErrorData
 #endif
     >;
 
@@ -239,6 +185,9 @@ struct AXNotificationWithData {
 #if PLATFORM(COCOA)
     AXNotificationWithData(AXNotification notification, const LiveRegionAnnouncementData& data)
         : notification(notification), data(data) { }
+
+    AXNotificationWithData(AXNotification notification, PossibleFormValidationErrorData&& data)
+        : notification(notification), data(WTF::move(data)) { }
 #endif
 
     String debugDescription() const;
@@ -301,6 +250,10 @@ public:
     // Returns the root object for a specific frame.
     WEBCORE_EXPORT AXCoreObject* rootObjectForFrame(LocalFrame&);
     AccessibilityObject* rootWebArea();
+    // Called when a subframe hosted by another process moves to yet another process.
+    WEBCORE_EXPORT void remoteFrameDidChangeProcess(RemoteFrame&);
+    // Called when this frame's content becomes reachable from its parent process, after focus may already have settled in it.
+    WEBCORE_EXPORT void repostFocusedUIElementChanged();
 #if ENABLE(ACCESSIBILITY_LOCAL_FRAME)
     WEBCORE_EXPORT void setFrameInheritedState(LocalFrame&, const InheritedFrameState&);
     WEBCORE_EXPORT void setFrameGeometry(LocalFrame&, const AXFrameGeometry&);
@@ -369,7 +322,7 @@ public:
     {
         return m_nodeObjectMapping.get(element);
     }
-    std::optional<AXID> getAXID(RenderObject&) const;
+    NODELETE std::optional<AXID> getAXID(RenderObject&) const;
 
     void remove(RenderObject&);
     void remove(Node&);
@@ -398,9 +351,15 @@ private:
 #endif
 
 public:
+    void scheduleCacheUpdate();
+
     void onPageActivityStateChange(OptionSet<ActivityState>);
     void setPageActivityState(OptionSet<ActivityState> state) { m_pageActivityState = state; }
     OptionSet<ActivityState> pageActivityState() const { return m_pageActivityState; }
+
+#if ENABLE(WRITING_TOOLS)
+    WEBCORE_EXPORT void setWritingToolsAvailable(bool);
+#endif // ENABLE(WRITING_TOOLS)
 
     inline void childrenChanged(Node& node)
     {
@@ -429,13 +388,24 @@ public:
     void onFocusChange(Element* oldElement, Element* newElement);
     void onFrameSelectionFocusedOrActiveStateChanged(Document&);
     void onInertOrVisibilityChange(RenderElement&);
+#if ENABLE(VIDEO)
+    void onMediaElementCurrentSrcChanged(HTMLMediaElement&);
+#endif
     void onPopoverToggle(const HTMLElement&);
     void onRadioGroupMembershipChanged(HTMLElement&);
     void onRemoteFrameGainedFocus(RemoteFrame&);
     void onScrollbarFrameRectChange(const Scrollbar&);
     void onSelectedOptionChanged(Element&);
+    void onOptGroupLabelChanged(Element&);
     void onSelectedOptionChanged(HTMLSelectElement&, int optionIndex);
+    void onSelectPickerStyleChange(HTMLSelectElement&);
+    void onSelectButtonContentChanged(HTMLSelectElement&);
     void onSelectedTextChanged(const VisiblePositionRange&, AccessibilityObject* = nullptr);
+#if PLATFORM(MAC)
+    // Posts AXSelectedTextChanged on this cache's root web area for a selection change in a cross-site frame, relayed
+    // from that frame's process. VoiceOver only handles the notification on the top-level web area.
+    WEBCORE_EXPORT void postSelectedTextChangeFromRemoteFrame(const AXRemoteFrameSelectedTextChange&);
+#endif
     void onSlottedContentChange(const HTMLSlotElement&);
     void onStyleChange(Element&, OptionSet<Style::Change>, const Style::ComputedStyle* oldStyle, const Style::ComputedStyle* newStyle);
     void onStyleChange(RenderText&, Style::Difference, const Style::ComputedStyle* oldStyle, const Style::ComputedStyle& newStyle);
@@ -450,6 +420,37 @@ public:
     void onTextSecurityChanged(HTMLInputElement&);
     void onTitleChange(Document&);
     void onValidityChange(Element&);
+
+    // The fields a form-error detection pass may pair with a message the author never associated (i.e. via
+    // aria-errormessage). That is a form's listed elements, or the fields inside an element standing in for a form.
+    Vector<Ref<Element>> fieldsForErrorPairing(Element& container);
+    // The accessibility objects for those fields, in page order, leaving out the ones that are ignored, since the user can't reach them.
+    Vector<Ref<AccessibilityObject>> formFieldObjects(Element& container);
+    struct DetectedFormErrorPairing {
+        Ref<Element> field;
+        Ref<Element> message;
+    };
+    void addDetectedFormErrors(Vector<DetectedFormErrorPairing>&&);
+    void clearDetectedErrorsForField(Element&);
+    void clearDetectedErrorsForContainer(Element&);
+    void updateDetectedFormErrors();
+    bool fieldHasDetectedError(const Element&) const;
+
+    // The form this element belongs to (if there is one).
+    RefPtr<AccessibilityObject> formOwnerObject(Element*);
+
+#if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
+#endif
+#if PLATFORM(COCOA)
+    void onFormSubmissionAttemptWithoutNavigation(HTMLFormElement&, HTMLFormControlElement* submitter);
+    void onFormSubmissionWillNavigate(HTMLFormElement&);
+    NODELETE WEBCORE_EXPORT bool isWatchingForFormErrors() const;
+#endif
+    // Called synchronously for each trusted (user-generated) click or keydown, just before the event is dispatched to the
+    // page's listeners. It must run first, because pages that validate without a real form submission typically write
+    // their error messages from inside those same listeners.
+    void onTrustedUserInputWillDispatch(Node&, Event&);
+
     void onTextCompositionChange(Node&, CompositionState, bool, const String&, size_t, bool);
     void onWidgetVisibilityChanged(RenderWidget&);
     void onPostRenderingUpdate();
@@ -507,8 +508,7 @@ public:
     };
     using DeferredCollection = Variant<HashMap<Element*, String>
         , HashSet<AXID>
-        , ListHashSet<Node*>
-        , ListHashSet<Ref<AccessibilityObject>>
+        , OrderedHashSet<Ref<AccessibilityObject>>
         , Vector<AttributeChange>
         , Vector<CanvasFocusPathBoundsChange>
         , Vector<std::pair<Node*, Node*>>
@@ -523,7 +523,7 @@ public:
     void deferModalChange(Element&);
     void deferMenuListValueChange(Element*);
     void deferElementAddedOrRemoved(Element*);
-    void NODELETE handleScrolledToAnchor(const Node& anchorNode);
+    NODELETE void handleScrolledToAnchor(const Node& anchorNode);
     void onScrollbarUpdate(ScrollView&);
     void onRemoteFrameInitialized(AXRemoteFrame&);
 
@@ -531,17 +531,28 @@ public:
     Node* modalNode();
 
     void deferAttributeChangeIfNeeded(Element&, const QualifiedName&, const AtomString&, const AtomString&);
+    // Called by element reflection setters (e.g. ariaActiveDescendantElement) once the elements are stored.
+    void handleReflectedElementAttributeChange(Element&, const QualifiedName&, const AtomString& oldValue);
 
     // True for the attributes in relationAttributes() (aria-labelledby, aria-owns, etc.).
-    static bool isRelationAttribute(const QualifiedName&);
+    NODELETE static bool isRelationAttribute(const QualifiedName&);
     // Records that an element carries a relation attribute so the next relations rebuild includes it.
     void trackRelationAttributeElement(Element&);
 
     void recomputeIsIgnored(RenderObject&);
     void recomputeIsIgnored(Node*);
 
-    enum class ForceAXThreadMode : bool { No, Yes };
-    static void enableAccessibility(ForceAXThreadMode = ForceAXThreadMode::No);
+    // What must hold before this process will reach AXThread mode.
+    enum class AXThreadModePreconditions : uint8_t {
+        // A current accessibility client that we support isolated trees for, and this process's
+        // isolated-tree setting.
+        RequireClientAndSetting,
+        // Only the setting. For transitions driven by IPC rather than by an accessibility request,
+        // where there is no current client to ask about.
+        RequireSettingOnly,
+        None
+    };
+    static void enableAccessibility(AXThreadModePreconditions = AXThreadModePreconditions::RequireClientAndSetting);
     // Resets mode to Off without notifying the UI process, so the change
     // stays local to this web process. Used by Internals::resetToConsistentState
     // to avoid interfering with other web content processes running tests.
@@ -550,14 +561,14 @@ public:
     WEBCORE_EXPORT static std::atomic<AccessibilityMode> gAccessibilityMode;
     static AccessibilityMode accessibilityMode() { return gAccessibilityMode.load(std::memory_order_relaxed); }
 #if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
-    WEBCORE_EXPORT static std::optional<AccessibilityMode> transitionToAXThreadModeIfNeeded(ForceAXThreadMode = ForceAXThreadMode::No);
+    WEBCORE_EXPORT static std::optional<AccessibilityMode> transitionToAXThreadModeIfNeeded(AXThreadModePreconditions = AXThreadModePreconditions::RequireClientAndSetting);
     WEBCORE_EXPORT static bool shouldForceAccessibilityEnabled();
 #endif // ENABLE(ACCESSIBILITY_ISOLATED_TREE)
 
     using SyncModeToOtherProcessesCallback = Function<void(AccessibilityMode)>;
     WEBCORE_EXPORT static void setSyncModeToOtherProcessesCallback(SyncModeToOtherProcessesCallback&&);
 
-#if PLATFORM(MAC)
+#if PLATFORM(COCOA)
     WEBCORE_EXPORT static bool isAppleInternalInstall();
 #endif
     static bool forceDeferredSpellChecking();
@@ -568,20 +579,20 @@ public:
     static bool shouldSpellCheck() { return true; }
 #endif
 
-    WEBCORE_EXPORT AccessibilityObject* focusedObjectForPage(const Page*);
-    WEBCORE_EXPORT AccessibilityObject* focusedObjectForLocalFrame();
+    WEBCORE_EXPORT RefPtr<AccessibilityObject> focusedObjectForPage(const Page*);
+    WEBCORE_EXPORT RefPtr<AccessibilityObject> focusedObjectForLocalFrame();
 
     // Enhanced user interface accessibility can be toggled by the assistive technology.
     WEBCORE_EXPORT static void setEnhancedUserInterfaceAccessibility(bool flag);
 
     static bool accessibilityEnabled();
-    WEBCORE_EXPORT static bool NODELETE accessibilityEnhancedUserInterfaceEnabled();
+    NODELETE WEBCORE_EXPORT static bool accessibilityEnhancedUserInterfaceEnabled();
 #if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
     static bool useAXThreadTextApis() { return !isMainThread(); }
     static bool shouldCreateAXThreadCompatibleMarkers() { return isIsolatedTreeEnabled(); }
 #endif
     static bool isAXTextStitchingEnabled() { return gAccessibilityTextStitchingEnabled; }
-    WEBCORE_EXPORT static bool NODELETE isAXThreadHitTestingEnabled();
+    NODELETE WEBCORE_EXPORT static bool isAXThreadHitTestingEnabled();
 
 #if PLATFORM(COCOA)
     static bool shouldRepostNotificationsForTests() { return gShouldRepostNotificationsForTests; }
@@ -591,12 +602,12 @@ public:
 #endif
 
     static bool forceInitialFrameCaching() { return gForceInitialFrameCaching; }
-    WEBCORE_EXPORT static void NODELETE setForceInitialFrameCaching(bool);
+    NODELETE WEBCORE_EXPORT static void setForceInitialFrameCaching(bool);
 #if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
     static bool shouldServeInitialCachedFrame();
 #endif
 
-    const Element* rootAXEditableElement(const Node*);
+    RefPtr<Element> rootAXEditableElement(const Node*);
     bool elementIsTextControl(const Element&);
 
     AccessibilityObject* objectForID(const AXID id) const { return m_objects.get(id); }
@@ -604,17 +615,19 @@ public:
     Node* nodeForID(std::optional<AXID>) const;
 
 #if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
-    void onPaint(const RenderObject&, IntRect&&) const;
+    // localToPaintRect, when given, maps the renderer's local coordinates to those of paintRect,
+    // including any transforms, so that paths computed in local coordinates can be mapped exactly.
+    void onPaint(const RenderObject&, IntRect&& paintRect, const AffineTransform* localToPaintRect = nullptr) const;
     void onPaint(const Widget&, IntRect&&) const;
     void onPaint(const RenderText&, size_t lineIndex);
 #else
-    NO_RETURN_DUE_TO_ASSERT void onPaint(const RenderObject&, IntRect&&) const { ASSERT_NOT_REACHED(); }
+    NO_RETURN_DUE_TO_ASSERT void onPaint(const RenderObject&, IntRect&&, const AffineTransform* = nullptr) const { ASSERT_NOT_REACHED(); }
     NO_RETURN_DUE_TO_ASSERT void onPaint(const Widget&, IntRect&&) const { ASSERT_NOT_REACHED(); }
     NO_RETURN_DUE_TO_ASSERT void onPaint(const RenderText&, size_t) { ASSERT_NOT_REACHED(); }
 #endif
 
     void deferCanvasFocusPathBoundsUpdate(Element& canvasFallbackElement, HTMLCanvasElement&, FloatRect bounds);
-    std::optional<IntRect> cachedBoundsForID(AXID) const;
+    NODELETE std::optional<IntRect> cachedBoundsForID(AXID) const;
 
     // Text marker utilities.
     std::optional<TextMarkerData> textMarkerDataForVisiblePosition(const VisiblePosition&, TextMarkerOrigin = static_cast<TextMarkerOrigin>(0));
@@ -674,14 +687,39 @@ public:
     void postNotification(AccessibilityObject&, AXNotification);
     void postDeferredNotification(RenderObject&, AXNotification);
     void postARIANotifyNotification(Node&, const String&, const AriaNotifyOptions&);
+#if PLATFORM(IOS_FAMILY)
+    // Tells assistive technology which captions or subtitles are currently displayed for a media element.
+    void postCaptionsDisplayedNotification(const Vector<String>&);
+    void onValidationMessageShown(Element&, const String& message);
+#endif
 #if PLATFORM(COCOA)
     void postLiveRegionNotification(AccessibilityObject&, LiveRegionStatus, const AttributedString&);
+    void postPossibleFormValidationErrorNotification(AccessibilityObject&, Vector<String>&& unannouncedText, unsigned errorFieldCount, bool targetIsSubmitter, Element* container);
+    // Records text an announcement carried, so the form-activity monitor does not report it as unannounced.
+    void onAnnouncedText(const String&);
+#else
+    void onAnnouncedText(const String&) { }
 #endif
     // Requests clients to announce to the user the given message in the way they deem appropriate.
     WEBCORE_EXPORT void announce(const String&);
 
-    void NODELETE setTextSelectionIntent(const AXTextStateChangeIntent&);
-    void NODELETE setIsSynchronizingSelection(bool);
+    // Invokes `assemble` exactly once, either synchronously if the page is not translated and no
+    // other announcements are queued ahead, or when the translated text arrives (or times out).
+    // The `language` argument is the target language when the text was translated and empty otherwise.
+    void translateAnnouncementThenAssemble(Ref<AccessibilityObject>&&, Vector<String>&& segments, Function<void(Vector<String>&&, const String& language)>&& assemble);
+
+    // Records a node whose descendant text is about to be swapped out for a re-rendering of the same
+    // content, e.g. when page-level translation replaces text.
+    //
+    // The resulting children-changed is not a content change the user should hear about again, so the
+    // live region announcement for it is skipped. Forgotten once that change has been processed, so
+    // it never suppresses a later, genuine mutation of the same node.
+    WEBCORE_EXPORT void deferReRenderedContent(Node&);
+
+    NODELETE WEBCORE_EXPORT static void setAnnouncementTranslationTimeoutForTesting(std::optional<Seconds>);
+
+    NODELETE void setTextSelectionIntent(const AXTextStateChangeIntent&);
+    NODELETE void setIsSynchronizingSelection(bool);
 
     // While non-std::nullopt, a focus change onto the given element will not be surfaced to assistive
     // technology. A null target suppresses a *clearing* of focus instead.
@@ -696,8 +734,8 @@ public:
     void postLiveRegionChangeNotification(AccessibilityObject&);
 
     // Testing-only: number of times a live region snapshot has been (re)computed since the last reset.
-    WEBCORE_EXPORT unsigned liveRegionSnapshotBuildCount() const;
-    WEBCORE_EXPORT void resetLiveRegionSnapshotBuildCount();
+    NODELETE WEBCORE_EXPORT unsigned liveRegionSnapshotBuildCount() const;
+    NODELETE WEBCORE_EXPORT void resetLiveRegionSnapshotBuildCount();
 
     void frameLoadingEventNotification(LocalFrame*, AXLoadingEvent);
 
@@ -708,11 +746,19 @@ public:
 
     AXComputedObjectAttributeCache* computedObjectAttributeCache() LIFETIME_BOUND { return m_computedObjectAttributeCache.get(); }
 
-    Document* document() const;
+    NODELETE Document* document() const;
     FrameIdentifier frameID() const { return m_frameID; }
 
-    RefPtr<Page> NODELETE page() const;
-    IntPoint mapScreenPointToPagePoint(const IntPoint&) const;
+    NODELETE RefPtr<Page> page() const;
+    WEBCORE_EXPORT IntPoint mapScreenPointToPagePoint(const IntPoint&) const;
+    // Converts a screen point to the contents coordinates of a frame in this process.
+    static IntPoint mapScreenPointToContentsPoint(LocalFrameView&, const IntPoint&);
+#if PLATFORM(MAC)
+    static IntRect mapScreenRectToContentsRect(LocalFrameView&, const IntRect&);
+#endif
+#if ENABLE(ACCESSIBILITY_LOCAL_FRAME)
+    std::optional<IntPoint> mapScreenPointToContentPointUsingFrameGeometry(const IntPoint&) const;
+#endif
 
     void objectBecameIgnored(const AccessibilityObject&);
     void objectBecameUnignored(const AccessibilityObject&);
@@ -736,22 +782,26 @@ public:
             return false;
         }
     }
-    void incrementUnignoredContentObjectCount(AccessibilityRole role)
+    bool isCounted(const AccessibilityObject&) const;
+    // Evaluates membership assuming the given role rather than the object's current one.
+    bool isCounted(const AccessibilityObject&, AccessibilityRole) const;
+    void count(const AccessibilityObject& object)
     {
-        if (!isMockObjectOrWebAreaRole(role))
-            ++m_unignoredContentObjectCount;
+        AX_ASSERT(isCounted(object));
+        UNUSED_PARAM(object);
+        ++m_unignoredContentObjectCount;
     }
-    void decrementUnignoredContentObjectCount(AccessibilityRole role)
+    void uncount(const AccessibilityObject&)
     {
-        if (isMockObjectOrWebAreaRole(role))
-            return;
         AX_ASSERT(m_unignoredContentObjectCount);
         if (m_unignoredContentObjectCount)
             --m_unignoredContentObjectCount;
     }
+    // Pass what isCounted() returned *before* the mutation being reconciled.
+    void reconcileCount(const AccessibilityObject&, bool wasCounted);
 
 #if PLATFORM(COCOA)
-    static void NODELETE setShouldRepostNotificationsForTests(bool);
+    NODELETE static void setShouldRepostNotificationsForTests(bool);
 #endif
 
     void deferRecomputeIsIgnoredIfNeeded(Element*);
@@ -759,9 +809,10 @@ public:
     void deferRecomputeTableIsExposed(Element*);
     void deferRecomputeTableCellSlots(AccessibilityNodeObject&);
     void deferTextChangedIfNeeded(Node*);
-    void deferSelectedChildrenChangedIfNeeded(Element&);
+    void deferSelectedChildrenChanged(Element&);
     WEBCORE_EXPORT void performDeferredCacheUpdate(ForceLayout);
     void deferTextReplacementNotificationForTextControl(HTMLTextFormControlElement&, const String& previousValue);
+    void deferTypingNotificationForEditableTextReplacement(Element&, const String& previousText);
 
     std::optional<SimpleRange> rangeMatchesTextNearRange(const SimpleRange&, const String&);
 
@@ -771,12 +822,16 @@ public:
 
     enum class UpdateRelations : bool { No, Yes };
     // Returns the IDs of the objects that relate to the given object with the specified relationship.
-    std::optional<ListHashSet<AXID>> relatedObjectIDsFor(const AXCoreObject&, AXRelation, UpdateRelations = UpdateRelations::Yes);
+    std::optional<OrderedHashSet<AXID>> relatedObjectIDsFor(const AXCoreObject&, AXRelation, UpdateRelations = UpdateRelations::Yes);
+    // Returns the aria-owns owner of the given object, if any. Unlike relatedObjectIDsFor, this does not copy
+    // the relation set, making it suitable for hot paths like parentObject().
+    AccessibilityObject* ownerForObject(const AXCoreObject&);
     void updateRelations(Element&, const QualifiedName&);
     bool hasAriaOwnsRelations() const { return m_relationsNeedUpdate || m_hasAriaOwnsRelations; }
 
 #if PLATFORM(IOS_FAMILY)
     void relayNotification(String&&, RetainPtr<NSData>&&);
+    void announceFocusedElementNameChangeIfNeeded(AccessibilityObject&);
 
     void setWillPresentDatePopover(bool willPresent) { m_willPresentDatePopover = willPresent; }
     bool willPresentDatePopover() const { return m_willPresentDatePopover; }
@@ -799,7 +854,7 @@ public:
     inline void willUpdateObjectRegions();
     static bool isIsolatedTreeEnabled() { return accessibilityMode() == AccessibilityMode::AXThread; }
     WEBCORE_EXPORT static void initializeAXThreadIfNeeded();
-    WEBCORE_EXPORT static bool NODELETE isAXThreadInitialized();
+    NODELETE WEBCORE_EXPORT static bool isAXThreadInitialized();
     WEBCORE_EXPORT RefPtr<AXIsolatedTree> getOrCreateIsolatedTree();
     void initializeIsolatedTreeGeometry();
 
@@ -808,7 +863,7 @@ private:
     static bool clientSupportsIsolatedTree();
 
     enum class PlatformAXThreadSupport : bool { NotSupported, Supported };
-    static PlatformAXThreadSupport platformAXThreadSupport(ForceAXThreadMode);
+    static PlatformAXThreadSupport platformAXThreadSupport(AXThreadModePreconditions);
     enum class DidStartThread : bool { No, Yes };
     static DidStartThread platformStartSecondaryThread();
 
@@ -856,21 +911,25 @@ protected:
     WEBCORE_EXPORT void postPlatformAnnouncementNotification(const String&);
     WEBCORE_EXPORT void postPlatformARIANotifyNotification(AccessibilityObject&, const AriaNotifyData&);
     WEBCORE_EXPORT void postPlatformLiveRegionNotification(AccessibilityObject&, const LiveRegionAnnouncementData&);
+    WEBCORE_EXPORT void postPlatformPossibleFormValidationErrorNotification(AccessibilityObject&, const PossibleFormValidationErrorData&);
 #else
     void postPlatformAnnouncementNotification(const String&) { }
     void postPlatformARIANotifyNotification(AccessibilityObject&, const AriaNotifyData&) { }
 #endif
 
     void frameLoadingEventPlatformNotification(RenderView*, AXLoadingEvent);
-    void handleLabelChanged(AccessibilityObject*);
+    enum class UpdateLabelRelations : bool { No, Yes };
+    void handleLabelChanged(AccessibilityObject*, UpdateLabelRelations = UpdateLabelRelations::Yes);
+    // Notifies the objects that this object labels or describes that their name or description may have changed.
+    void handleNameOrDescriptionSourceChanged(AccessibilityObject&, UpdateLabelRelations);
 
     // CharacterOffset functions.
     enum TraverseOption { TraverseOptionDefault = 1 << 0, TraverseOptionToNodeEnd = 1 << 1, TraverseOptionIncludeStart = 1 << 2, TraverseOptionValidateOffset = 1 << 3, TraverseOptionDoNotEnterTextControls = 1 << 4 };
-    Node* NODELETE nextNode(Node*) const;
-    Node* NODELETE previousNode(Node*) const;
+    NODELETE Node* nextNode(Node*) const;
+    NODELETE Node* previousNode(Node*) const;
     CharacterOffset traverseToOffsetInRange(const SimpleRange&, int, TraverseOption = TraverseOptionDefault, bool stayWithinRange = false);
 public:
-    VisiblePosition visiblePositionFromCharacterOffset(const CharacterOffset&);
+    VisiblePosition visiblePositionFromCharacterOffset(const CharacterOffset&, AllowUserSelectNone = AllowUserSelectNone::No);
 protected:
     CharacterOffset characterOffsetFromVisiblePosition(const VisiblePosition&);
     char32_t characterAfter(const CharacterOffset&);
@@ -882,8 +941,8 @@ protected:
     CharacterOffset nextBoundary(const CharacterOffset&, BoundarySearchFunction);
     CharacterOffset startCharacterOffsetOfWord(const CharacterOffset&, WordSide = WordSide::RightWordIfOnBoundary);
     CharacterOffset endCharacterOffsetOfWord(const CharacterOffset&, WordSide = WordSide::RightWordIfOnBoundary);
-    CharacterOffset startCharacterOffsetOfParagraph(const CharacterOffset&, EditingBoundaryCrossingRule = CannotCrossEditingBoundary);
-    CharacterOffset endCharacterOffsetOfParagraph(const CharacterOffset&, EditingBoundaryCrossingRule = CannotCrossEditingBoundary);
+    CharacterOffset startCharacterOffsetOfParagraph(const CharacterOffset&, EditingBoundaryCrossingRule = EditingBoundaryCrossingRule::CannotCross);
+    CharacterOffset endCharacterOffsetOfParagraph(const CharacterOffset&, EditingBoundaryCrossingRule = EditingBoundaryCrossingRule::CannotCross);
     CharacterOffset startCharacterOffsetOfSentence(const CharacterOffset&);
     CharacterOffset endCharacterOffsetOfSentence(const CharacterOffset&);
     CharacterOffset characterOffsetForPoint(const IntPoint&);
@@ -895,13 +954,21 @@ private:
     AccessibilityObject* getIncludingAncestors(RenderObject&) const;
 
     // The AX focus is more finegrained than the notion of focused Node. This method handles those cases where the focused AX object is a descendant or a sub-part of the focused Node.
-    AccessibilityObject* focusedObjectForNode(Node*);
+    RefPtr<AccessibilityObject> focusedObjectForNode(Node*);
     static AccessibilityObject* focusedImageMapUIElement(HTMLAreaElement&);
 
     void notificationPostTimerFired();
     void enqueueNotificationToPost(Ref<AccessibilityObject>&&, AXNotificationWithData&&);
 
+    void announcementTranslationDidComplete(uint64_t requestID, Vector<String>&& translatedSegments);
+    bool isReRenderedContent(const AccessibilityObject&) const;
+    void flushPendingAnnouncements();
+    void pendingAnnouncementTimeoutTimerFired();
+    void scheduleAnnouncementTimeoutTimerIfNeeded();
+    NODELETE static Seconds announcementTranslationTimeout();
+
     void liveRegionChangedNotificationPostTimerFired();
+    void processChangedLiveRegions();
 
     void performCacheUpdateTimerFired() { performDeferredCacheUpdate(ForceLayout::No); }
 
@@ -914,8 +981,8 @@ private:
 
 #if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
     void selectedTextRangeTimerFired();
-    Seconds NODELETE platformSelectedTextRangeDebounceInterval() const;
-    void updateTreeSnapshotTimerFired();
+    NODELETE Seconds platformSelectedTextRangeDebounceInterval() const;
+    void updateTreeSnapshotTimerFired() { processQueuedIsolatedNodeUpdates(); }
     void processQueuedIsolatedNodeUpdates();
 
     void deferAddUnconnectedNode(AccessibilityObject&);
@@ -955,9 +1022,10 @@ private:
     // Returns the AXLocalFrame in this cache's tree that proxies the direct child frame leading toward
     // the focused subframe, or nullptr if focus is not in a descendant local frame. Resolves the frame
     // owner element via TreeScope::focusedElementInScope() (as Document::activeElement() does).
-    AccessibilityObject* localFrameLeadingToFocusedFrame();
+    RefPtr<AccessibilityObject> localFrameLeadingToFocusedFrame();
 #endif
     void handleMenuListValueChanged(Element&);
+    void handleSelectButtonContentChange(Element&);
     void handleTextChanged(AccessibilityObject*);
     void handleRecomputeCellSlots(AccessibilityNodeObject&);
 #if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
@@ -965,6 +1033,9 @@ private:
 #endif
     void handleDeferredNotification(const DeferredNotificationData&);
     void handleDeferredPopoverToggle(AccessibilityObject&);
+    void handleSelectPickerToggle(SelectPopoverElement&);
+    void removeSelectPickerObjects(SelectPopoverElement&);
+    void handleDeferredSelectPickerToggle(AccessibilityObject&);
 
     // aria-modal or modal <dialog> related
     bool isModalElement(Element&) const;
@@ -976,13 +1047,16 @@ private:
 
     // Relationships between objects.
     static Vector<QualifiedName>& relationAttributes();
-    AXRelation NODELETE attributeToRelationType(const QualifiedName&);
+    NODELETE AXRelation attributeToRelationType(const QualifiedName&);
     enum class AddSymmetricRelation : bool { No, Yes };
-    static AXRelation NODELETE symmetricRelation(AXRelation);
+    NODELETE static AXRelation symmetricRelation(AXRelation);
     bool addRelation(Element&, Element&, AXRelation);
     bool addRelation(AccessibilityObject*, AccessibilityObject*, AXRelation, AddSymmetricRelation = AddSymmetricRelation::Yes);
     bool addRelation(Element&, const QualifiedName&);
+    bool addRelationForAttribute(Element&, const QualifiedName&);
+    bool addImplicitPopoverDetailsRelation(Element&);
     void addLabelForRelation(Element&);
+    void addDetectedFormErrorRelations();
     bool removeRelation(Element&, AXRelation);
     void removeAllRelations(AXID);
     void removeRelationByID(AXID originID, AXID targetID, AXRelation);
@@ -1036,7 +1110,8 @@ private:
 
     std::unique_ptr<AXComputedObjectAttributeCache> m_computedObjectAttributeCache;
 #if PLATFORM(COCOA)
-    std::unique_ptr<AXLiveRegionManager> m_liveRegionManager;
+    const std::unique_ptr<AXLiveRegionManager> m_liveRegionManager;
+    const std::unique_ptr<AXFormActivityMonitor> m_formActivityMonitor;
 #endif
 
     static bool gAccessibilityEnhancedUserInterfaceEnabled;
@@ -1058,13 +1133,36 @@ private:
     Vector<std::pair<Ref<AccessibilityObject>, AXNotificationWithData>> m_notificationsToPost;
     HashSet<AXID> m_pendingLayoutCompleteObjectIDs;
 
+    // Core-AAM requires announcements to be translated before they reach the platform when the page
+    // is presented as a machine translation.
+    struct PendingAnnouncement {
+        Ref<AccessibilityObject> object;
+        Vector<String> segments;
+        String targetLocale;
+        // Zero once this entry is no longer awaiting a reply, whether it succeeded, failed, or timed out.
+        uint64_t translationRequestID { 0 };
+        MonotonicTime deadline;
+        // Rebuilds the payload from the (possibly translated) segments and enqueues it to post. The
+        // language argument is empty when the segments were left untranslated.
+        Function<void(Vector<String>&&, const String& language)> assembleAndEnqueue;
+    };
+
+    Deque<PendingAnnouncement> m_pendingAnnouncements;
+    Timer m_pendingAnnouncementTimeoutTimer;
+    uint64_t m_nextAnnouncementTranslationRequestID { 0 };
+    // Nodes whose pending children-changed is a re-rendering of content already announced.
+    WeakListHashSet<Node, WeakPtrImplWithEventTargetData> m_deferredReRenderedContent;
+    // The nodes above plus all their ancestors, so isReRenderedContent() is a lookup instead of a
+    // walk. Built on first query and discarded whenever m_deferredReRenderedContent changes.
+    mutable std::optional<WeakHashSet<Node, WeakPtrImplWithEventTargetData>> m_reRenderedContentAndAncestors;
+
 #if PLATFORM(COCOA)
     Timer m_passwordNotificationTimer;
     Deque<std::pair<Ref<AccessibilityObject>, AXTextChangeContext>> m_passwordNotifications;
 #endif
 
     Timer m_liveRegionChangedPostTimer;
-    ListHashSet<Ref<AccessibilityObject>> m_changedLiveRegions;
+    OrderedHashSet<Ref<AccessibilityObject>> m_changedLiveRegions;
 
 #if PLATFORM(MAC)
     // This block is PLATFORM(MAC) because the remote search API is currently only used on macOS.
@@ -1105,12 +1203,13 @@ private:
     WeakHashSet<AccessibilityNodeObject> m_deferredRowspanChanges;
     WeakListHashSet<Node, WeakPtrImplWithEventTargetData> m_deferredTextChangedList;
     WeakHashSet<Element, WeakPtrImplWithEventTargetData> m_deferredSelectedChildredChangedList;
-    ListHashSet<Ref<AccessibilityObject>> m_deferredChildrenChangedList;
+    OrderedHashSet<Ref<AccessibilityObject>> m_deferredChildrenChangedList;
     WeakListHashSet<Element, WeakPtrImplWithEventTargetData> m_deferredElementAddedOrRemovedList;
     WeakHashSet<Element, WeakPtrImplWithEventTargetData> m_deferredModalChangedList;
     WeakHashSet<Element, WeakPtrImplWithEventTargetData> m_deferredMenuListChange;
     SingleThreadWeakHashSet<ScrollView> m_deferredScrollbarUpdateChangeList;
     WeakHashMap<Element, String, WeakPtrImplWithEventTargetData> m_deferredTextFormControlValue;
+    WeakHashMap<Element, String, WeakPtrImplWithEventTargetData> m_deferredEditableTextReplacements;
     Vector<AttributeChange> m_deferredAttributeChange;
     Vector<CanvasFocusPathBoundsChange> m_deferredCanvasFocusPathBoundsChanges;
     std::optional<std::pair<WeakPtr<Element, WeakPtrImplWithEventTargetData>, WeakPtr<Element, WeakPtrImplWithEventTargetData>>> m_deferredFocusedNodeChange;
@@ -1124,11 +1223,13 @@ private:
     std::optional<WeakPtr<Element, WeakPtrImplWithEventTargetData>> m_suppressedFocusChange;
     WeakHashSet<AccessibilityObject> m_deferredUnconnectedObjects;
 #if PLATFORM(MAC)
-    HashMap<PreSortedObjectType, Vector<Ref<AccessibilityObject>>, IntHash<PreSortedObjectType>, WTF::StrongEnumHashTraits<PreSortedObjectType>> m_deferredUnsortedObjects;
+    HashMap<PreSortedObjectType, Vector<Ref<AccessibilityObject>>, IntHash<PreSortedObjectType>> m_deferredUnsortedObjects;
     Vector<WeakPtr<Document, WeakPtrImplWithEventTargetData>> m_deferredDocumentsWithNewRenderTrees;
 #endif
     Vector<DeferredNotificationData> m_deferredNotifications;
     Vector<Ref<AccessibilityObject>> m_deferredToggledPopovers;
+    // The objects of the selects whose base-appearance picker toggled. The picker has no object while it's closed.
+    Vector<Ref<AccessibilityObject>> m_deferredToggledSelectPickers;
 
     const Ref<AXGeometryManager> m_geometryManager;
 #if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
@@ -1159,6 +1260,8 @@ private:
 
 #if PLATFORM(IOS_FAMILY)
     bool m_willPresentDatePopover;
+    Markable<AXID> m_focusedObjectIDForNameChanges;
+    String m_focusedObjectName;
 #endif
 
     // Relationships between objects.
@@ -1167,8 +1270,21 @@ private:
     bool m_hasAriaOwnsRelations { false };
     bool m_doneInitialRelationsBuild { false };
     HashSet<AXID> m_relationTargets;
-    HashMap<AXID, AXRelations> m_recentlyRemovedRelations;
     WeakHashSet<Element, WeakPtrImplWithEventTargetData> m_elementsWithRelationAttributes;
+    // The message paired with each field, kept because relations are rebuilt from scratch and this pairing
+    // is not written anywhere in the markup to rebuild it from.
+    struct DetectedFormError {
+        WeakPtr<Element, WeakPtrImplWithEventTargetData> message;
+        // Lets us detect whether an error's message was empty or not last time we checked.
+        // This matters because some pages implement the addition and removal of error messages
+        // by emptying / re-adding text to some container, or by hiding / showing it (vs. outright
+        // adding / deleting element(s)).
+        bool messageWasEmpty { false };
+    };
+    WeakHashMap<Element, DetectedFormError, WeakPtrImplWithEventTargetData> m_detectedFormErrors;
+#if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
+    // Forms whose field list, and controls whose owning form, the isolated tree needs told about.
+#endif
     // Ids referenced by a relation attribute (e.g. aria-labelledby) whose target didn't exist when
     // relations were last built. If an element with one of these ids is later inserted, we must
     // re-resolve relations.
@@ -1194,7 +1310,7 @@ inline bool AXObjectCache::accessibilityEnabled()
     return !isAccessibilityModeOff(accessibilityMode());
 }
 
-inline void AXObjectCache::enableAccessibility([[maybe_unused]] ForceAXThreadMode forceAXThread)
+inline void AXObjectCache::enableAccessibility([[maybe_unused]] AXThreadModePreconditions preconditions)
 {
     if (accessibilityMode() == AccessibilityMode::AXThread) {
         // If we're in AXThread mode, there's nothing more to do.
@@ -1205,7 +1321,7 @@ inline void AXObjectCache::enableAccessibility([[maybe_unused]] ForceAXThreadMod
     }
 
 #if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
-    if (transitionToAXThreadModeIfNeeded(forceAXThread))
+    if (transitionToAXThreadModeIfNeeded(preconditions))
         return;
 #endif
     // We may not always be allowed to transition to AXThread-mode based on

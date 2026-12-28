@@ -27,6 +27,7 @@
 #include "FilePathWatcher.h"
 
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/text/WTFString.h>
 
@@ -34,18 +35,18 @@ namespace WTF {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(FilePathWatcher);
 
-FilePathWatcher::FilePathWatcher(const String& path, Function<void()>&& handler)
+FilePathWatcher::FilePathWatcher(StringImpl* path, Function<void()>&& handler)
     : m_handler(WTF::move(handler))
 {
-    if (path.isEmpty() || !m_handler)
+    if (isEmpty(path) || !m_handler)
         return;
 
-    auto pathUtf8 = path.utf8();
-    GRefPtr file = adoptGRef(g_file_new_for_path(pathUtf8.data()));
+    auto pathUtf8 = makeUTF8CString(path);
+    GRefPtr file = gFileNewForPath(pathUtf8);
     GUniqueOutPtr<GError> error;
     m_monitor = adoptGRef(g_file_monitor_file(file.get(), G_FILE_MONITOR_WATCH_HARD_LINKS, nullptr, &error.outPtr()));
     if (!m_monitor) {
-        LOG_ERROR("FilePathWatcher: failed to monitor %s: %s", pathUtf8.data(), error.get() ? error->message : "unknown error");
+        LOG_ERROR("FilePathWatcher: failed to monitor %s: %s", pathUtf8, error.get() ? error->message : "unknown error");
         return;
     }
     // GFileMonitor coalesces events within a rate-limit window that defaults to

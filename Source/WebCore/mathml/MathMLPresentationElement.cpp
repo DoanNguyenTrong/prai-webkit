@@ -63,7 +63,7 @@ Ref<MathMLPresentationElement> MathMLPresentationElement::create(const Qualified
     return adoptRef(*new MathMLPresentationElement(tagName, document));
 }
 
-RenderPtr<RenderElement> MathMLPresentationElement::createElementRenderer(Style::ComputedStyle&& style, const RenderTreePosition& insertionPosition)
+RenderPtr<RenderElement> MathMLPresentationElement::createElementRenderer(UniqueRef<Style::ComputedStyle>&& style, const RenderTreePosition& insertionPosition)
 {
     if (hasTagName(mtableTag))
         return createRenderer<RenderMathMLTable>(*this, WTF::move(style));
@@ -75,18 +75,20 @@ const MathMLElement::BooleanValue& MathMLPresentationElement::cachedBooleanAttri
 {
     if (attribute)
         return attribute.value();
+    attribute = booleanAttribute(name);
+    return attribute.value();
+}
 
+MathMLElement::BooleanValue MathMLPresentationElement::booleanAttribute(const QualifiedName& name) const
+{
     // In MathML Core, attribute values are ASCII case-insensitive.
     // https://w3c.github.io/mathml-core/#dfn-boolean
     const AtomString& value = attributeWithoutSynchronization(name);
     if (equalIgnoringASCIICase(value, trueAtom()))
-        attribute = BooleanValue::True;
-    else if (equalIgnoringASCIICase(value, falseAtom()))
-        attribute = BooleanValue::False;
-    else
-        attribute = BooleanValue::Default;
-
-    return attribute.value();
+        return BooleanValue::True;
+    if (equalIgnoringASCIICase(value, falseAtom()))
+        return BooleanValue::False;
+    return BooleanValue::Default;
 }
 
 MathMLElement::Length MathMLPresentationElement::parseNumberAndUnit(StringView string, bool acceptLegacyMathMLLengths)
@@ -175,7 +177,7 @@ MathMLElement::Length MathMLPresentationElement::parseNamedSpace(StringView stri
     return length;
 }
 
-MathMLElement::Length MathMLPresentationElement::parseMathMLLength(const String& string, bool acceptLegacyMathMLLengths)
+MathMLElement::Length MathMLPresentationElement::parseMathMLLength(StringView string, bool acceptLegacyMathMLLengths)
 {
     // The regular expression from the MathML Relax NG schema is as follows:
     //
@@ -185,8 +187,7 @@ MathMLElement::Length MathMLPresentationElement::parseMathMLLength(const String&
     // Instead, we just use isASCIIWhitespace and toFloat to parse these parts.
 
     // We first skip whitespace from both ends of the string.
-    StringView stringView = string;
-    StringView trimmedLength = stringView.trim(isASCIIWhitespaceWithoutFF<char16_t>);
+    StringView trimmedLength = string.trim(isASCIIWhitespaceWithoutFF<char16_t>);
 
     if (trimmedLength.isEmpty())
         return Length();
@@ -206,8 +207,13 @@ const MathMLElement::Length& MathMLPresentationElement::cachedMathMLLength(const
 {
     if (length)
         return length.value();
-    length = parseMathMLLength(attributeWithoutSynchronization(name), !document().settings().coreMathMLEnabled());
+    length = mathMLLengthAttribute(name);
     return length.value();
+}
+
+MathMLElement::Length MathMLPresentationElement::mathMLLengthAttribute(const QualifiedName& name) const
+{
+    return parseMathMLLength(attributeWithoutSynchronization(name), !document().settings().coreMathMLEnabled());
 }
 
 MathVariant MathMLPresentationElement::parseMathVariantAttribute(const AtomString& attributeValue)
@@ -249,8 +255,8 @@ void MathMLPresentationElement::attributeChanged(const QualifiedName& name, cons
 {
     if (name == mathvariantAttr && acceptsLegacyMathVariantAttribute()) {
         m_mathVariant = std::nullopt;
-        if (renderer())
-            MathMLStyle::resolveMathMLStyleTree(renderer());
+        if (CheckedPtr renderer = this->renderer())
+            MathMLStyle::resolveMathMLStyleTree(renderer);
     }
 
     MathMLElement::attributeChanged(name, oldValue, newValue, attributeModificationReason);

@@ -80,16 +80,25 @@ void ThreadedScrollingTreeScrollingNodeDelegate::updateUserScrollInProgressForEv
         scrollingNode()->setUserScrollInProgress(isInUserScroll);
 }
 
-bool ThreadedScrollingTreeScrollingNodeDelegate::startAnimatedScrollToPosition(FloatPoint destinationPosition)
+bool ThreadedScrollingTreeScrollingNodeDelegate::startAnimatedScrollToPosition(FloatPoint destinationPosition, ScrollAnimationCurve curve)
 {
     auto currentOffset = ScrollableArea::scrollOffsetFromPosition(currentScrollPosition(), scrollOrigin());
     auto destinationOffset = ScrollableArea::scrollOffsetFromPosition(destinationPosition, scrollOrigin());
-    return m_scrollController.startAnimatedScrollToDestination(currentOffset, destinationOffset);
+    // Retarget a running smooth scroll rather than replacing it, which would end the scroll and fire scrollend at the
+    // intermediate position.
+    if (m_scrollController.animatedScrollDestinationOffset() && m_scrollController.retargetAnimatedScroll(destinationOffset, curve))
+        return true;
+    return m_scrollController.startAnimatedScrollToDestination(currentOffset, destinationOffset, curve);
 }
 
 void ThreadedScrollingTreeScrollingNodeDelegate::stopAnimatedScroll(EnumSet<AnimatedScrollType>)
 {
     m_scrollController.stopAnimatedScroll();
+}
+
+void ThreadedScrollingTreeScrollingNodeDelegate::stopSpringAnimation()
+{
+    m_scrollController.stopSpringAnimation();
 }
 
 void ThreadedScrollingTreeScrollingNodeDelegate::serviceScrollAnimation(MonotonicTime currentTime)
@@ -201,9 +210,16 @@ void ThreadedScrollingTreeScrollingNodeDelegate::didStopScrollSnapAnimation()
 ScrollExtents ThreadedScrollingTreeScrollingNodeDelegate::scrollExtents() const
 {
     Ref scrollingNode = this->scrollingNode();
+    // scrollableAreaSize() is the frame view's visibleSize(), which has the delegated page scale divided out
+    // of it. Put it back to get the snapport the snap offsets were computed in.
+    auto snapportSize = scrollingNode->scrollableAreaSize();
+    if (RefPtr frameNode = dynamicDowncast<ScrollingTreeFrameScrollingNode>(scrollingNode.get()))
+        snapportSize.scale(frameNode->delegatedPageScaleFactor());
+
     return {
         scrollingNode->totalContentsSize(),
-        scrollingNode->scrollableAreaSize()
+        scrollingNode->scrollableAreaSize(),
+        snapportSize
     };
 }
 

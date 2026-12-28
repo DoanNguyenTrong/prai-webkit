@@ -28,6 +28,7 @@
 
 import atexit
 import logging
+import statistics
 import threading
 import time
 
@@ -41,6 +42,7 @@ from webkitpy.layout_tests.models.test_run_results import TestRunResults
 from webkitpy.layout_tests.models import test_expectations
 from webkitpy.layout_tests.models import test_failures
 from webkitpy.layout_tests.models import test_results
+from webkitpy.layout_tests.servers import server_lock
 
 
 _log = logging.getLogger(__name__)
@@ -98,8 +100,9 @@ class TestRunInterruptedException(Exception):
 class LayoutTestRunner(object):
     instance = None
 
-    def __init__(self, options, port, printer, results_directory, needs_http=False, needs_websockets=False, needs_web_platform_test_server=False):
+    def __init__(self, options, port, printer, results_directory, needs_http=False, needs_websockets=False, needs_web_platform_test_server=False, test_times=None):
         self._options = options
+        self._test_times = test_times
         self._port = port
         self.printer = printer
         self._results_directory = results_directory
@@ -117,6 +120,8 @@ class LayoutTestRunner(object):
         self._did_start_http_server = False
         self._did_start_websocket_server = False
         self._did_start_wpt_server = False
+        self._http_server_lock = server_lock.ServerLock(self._port, server_lock.ServerLock.HTTP, report=self.printer.write_update)
+        self._wpt_server_lock = server_lock.ServerLock(self._port, server_lock.ServerLock.WPT, report=self.printer.write_update)
 
         if ((self._needs_http and self._options.http) or self._needs_web_platform_test_server) and self._port.get_option("start_http_servers_if_needed"):
             self.start_servers()
@@ -135,14 +140,14 @@ class LayoutTestRunner(object):
         # FIXME: rename all variables to test_run_results or some such ...
         run_results = TestRunResults(self._expectations, len(test_inputs))
         self._current_run_results = run_results
-        self.printer.num_tests = len(test_inputs)
-        self.printer.num_started = 0
+        self.printer.begin_tests(len(test_inputs), retrying)
 
         if not retrying:
             self.printer.print_expected(run_results, self._expectations.model().get_tests_with_result_type)
 
         self.printer.write_update('Sharding tests ...')
         all_shards = self._sharder.shard_tests(test_inputs, int(self._options.child_processes), self._options.fully_parallel)
+        all_shards = self._sharder.sort_by_duration(all_shards, self._test_times)
 
         num_workers = min(num_workers, len(all_shards))
         self.printer.print_workers_and_shards(num_workers, len(all_shards))
@@ -286,6 +291,22 @@ class LayoutTestRunner(object):
         return {"root": "."}
 
     def start_servers(self):
+        try:
+            self._lock_and_start_servers()
+        except BaseException:
+            # Called from __init__ before atexit.register(), so nothing else would stop what was already started or release the locks.
+            try:
+                self.stop_servers()
+            except Exception:
+                _log.exception('Failed to clean up after the servers failed to start')
+            raise
+
+    def _lock_and_start_servers(self):
+        # Always in this order, as run-webkit-httpd does, so two processes cannot each hold one lock and wait for the other.
+        if self._needs_http or self._needs_websockets:
+            self._http_server_lock.acquire()
+        if self._needs_web_platform_test_server:
+            self._wpt_server_lock.acquire()
         if self._needs_http and not self._did_start_http_server and not self._port.is_http_server_running():
             self.printer.write_update('Starting HTTP server ...')
             self._port.start_http_server(self._additional_dirs_for_http_server())
@@ -298,20 +319,37 @@ class LayoutTestRunner(object):
             self.printer.write_update('Starting Web Platform Test server ...')
             self._port.start_web_platform_test_server()
             self._did_start_wpt_server = True
+        # Only a group this run started stays locked; reusing a running server (e.g. from run-webkit-httpd) must not make other runs wait.
+        if not (self._did_start_http_server or self._did_start_websocket_server):
+            self._http_server_lock.release()
+        if not self._did_start_wpt_server:
+            self._wpt_server_lock.release()
 
     def stop_servers(self):
-        if self._did_start_http_server:
-            self.printer.write_update('Stopping HTTP server ...')
-            self._port.stop_http_server()
-            self._did_start_http_server = False
-        if self._did_start_websocket_server:
-            self.printer.write_update('Stopping WebSocket server ...')
-            self._port.stop_websocket_server()
-            self._did_start_websocket_server = False
-        if self._did_start_wpt_server:
-            self.printer.write_update('Stopping Web Platform Test server ...')
-            self._port.stop_web_platform_test_server()
-            self._did_start_wpt_server = False
+        errors = []
+        try:
+            # Flags are cleared first so that the atexit call after a failed stop does not stop a server again without the locks.
+            if self._did_start_http_server:
+                self._did_start_http_server = False
+                self._stop_server('Stopping HTTP server ...', self._port.stop_http_server, errors)
+            if self._did_start_websocket_server:
+                self._did_start_websocket_server = False
+                self._stop_server('Stopping WebSocket server ...', self._port.stop_websocket_server, errors)
+            if self._did_start_wpt_server:
+                self._did_start_wpt_server = False
+                self._stop_server('Stopping Web Platform Test server ...', self._port.stop_web_platform_test_server, errors)
+        finally:
+            self._wpt_server_lock.release()
+            self._http_server_lock.release()
+        if errors:
+            raise errors[0]
+
+    def _stop_server(self, message, stop, errors):
+        self.printer.write_update(message)
+        try:
+            stop()
+        except Exception as e:
+            errors.append(e)
 
 
 class Worker(object):
@@ -334,6 +372,7 @@ class Worker(object):
         self._num_tests = 0
         self._batch_count = 0
         self._driver = None
+        self._killed_driver_post_test_results = []
         self._batch_size = self._port.get_option('batch_size') or 0
 
     def run_tests(self, shard):
@@ -383,15 +422,16 @@ class Worker(object):
         self._clean_up_after_test(test_input, result)
 
     def _do_post_tests_work(self, driver):
-        additional_results = []
-        if not driver:
-            return additional_results
-
-        post_test_output = driver.do_post_tests_work()
-        if post_test_output:
-            for test_name, doc_list in iteritems(post_test_output.world_leaks_dict):
-                additional_results.append(test_results.TestResult(test_name, [test_failures.FailureDocumentLeak(doc_list)]))
+        additional_results, self._killed_driver_post_test_results = self._killed_driver_post_test_results, []
+        if driver:
+            additional_results += self._post_test_results(driver.do_post_tests_work())
         return additional_results
+
+    @staticmethod
+    def _post_test_results(post_test_output):
+        if not post_test_output:
+            return []
+        return [test_results.TestResult(test_name, [test_failures.FailureDocumentLeak(doc_list)]) for test_name, doc_list in iteritems(post_test_output.world_leaks_dict)]
 
     def stop(self):
         _log.debug('cleaning up')
@@ -420,6 +460,7 @@ class Worker(object):
         self._driver = None
         if driver:
             _log.debug('killing driver')
+            self._killed_driver_post_test_results += self._post_test_results(driver.take_saved_post_test_output())
             driver.stop()
 
     def _run_test_with_or_without_timeout(self, test_input, timeout, stop_when_done):
@@ -557,6 +598,22 @@ class Sharder(object):
         elif fully_parallel:
             return self._shard_every_file(test_inputs)
         return self._shard_by_directory(test_inputs, num_workers)
+
+    def sort_by_duration(self, shards, test_times):
+        if not test_times:
+            return shards
+        times_by_directory = {}
+        for test_name, test_time in test_times.items():
+            times_by_directory.setdefault(self._split(test_name)[0], []).append(test_time)
+        mean_time = statistics.mean(test_times.values())
+        mean_time_by_directory = {directory: statistics.mean(times) for directory, times in times_by_directory.items()}
+
+        def estimate(test_input):
+            if test_input.test_name in test_times:
+                return test_times[test_input.test_name]
+            return mean_time_by_directory.get(self._split(test_input.test_name)[0], mean_time)
+
+        return sorted(shards, key=lambda shard: sum(estimate(test_input) for test_input in shard.test_inputs), reverse=True)
 
     def _shard_every_file(self, test_inputs):
         """Returns a list of shards, each shard containing a single test file.

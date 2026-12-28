@@ -21,15 +21,14 @@
 #include "config.h"
 #include "FontCustomPlatformData.h"
 
-#include "CSSFontFaceSrcValue.h"
 #include "Font.h"
 #include "FontCache.h"
 #include "FontCacheCoreText.h"
 #include "FontCreationContext.h"
 #include "FontDescription.h"
 #include "FontPlatformData.h"
+#include "FontTechnology.h"
 #include "SharedBuffer.h"
-#include "StyleFontSizeFunctions.h"
 #include "UnrealizedCoreTextFont.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -58,11 +57,11 @@ FontPlatformData FontCustomPlatformData::fontPlatformData(const FontDescription&
     auto variationAxes = defaultVariationValues(font.get(), ShouldLocalizeAxisNames::No);
     bool hasWeightVariationAxis = variationAxes.contains(FontVariationAxisTag::wght);
     bool hasSlopeVariationAxis = variationAxes.contains(FontVariationAxisTag::slnt) || variationAxes.contains(FontVariationAxisTag::ital);
-    bool syntheticBold = computeSyntheticBold(hasWeightVariationAxis, fontDescription, fontCreationContext);
-    bool syntheticItalic = computeSyntheticItalic(hasSlopeVariationAxis, fontDescription, fontCreationContext);
-    FontPlatformData platformData(font.get(), size, syntheticBold, syntheticItalic, orientation, widthVariant, fontDescription.textRenderingMode(), this);
+    bool syntheticBold = shouldSynthesize(fontCreationContext.synthesisValues().bold, hasWeightVariationAxis);
+    bool syntheticItalic = shouldSynthesize(fontCreationContext.synthesisValues().italic, hasSlopeVariationAxis);
+    FontPlatformData platformData(font.get(), size, syntheticBold, syntheticItalic, orientation, widthVariant, fontCreationContext.metricsOverrides(), this);
 
-    platformData.updateSizeWithFontSizeAdjust(fontDescription.fontSizeAdjust(), fontDescription.computedSize());
+    platformData.updateSizeWithFontSizeAdjust(fontDescription.fontSizeAdjust(), fontDescription.usedSize());
     return platformData;
 }
 
@@ -155,7 +154,7 @@ RefPtr<FontCustomPlatformData> FontCustomPlatformData::createMemorySafe(SharedBu
 #endif
 }
 
-std::optional<Ref<FontCustomPlatformData>> FontCustomPlatformData::tryMakeFromSerializationData(FontCustomPlatformSerializedData&& data, bool shouldUseLockdownFontParser )
+std::optional<Ref<FontCustomPlatformData>> FontCustomPlatformData::tryMakeFromSerializationData(FontCustomPlatformSerializedData data, bool shouldUseLockdownFontParser )
 {
     RefPtr fontCustomPlatformData = shouldUseLockdownFontParser ? FontCustomPlatformData::createMemorySafe(WTF::move(data.fontFaceData), data.itemInCollection) : FontCustomPlatformData::create(WTF::move(data.fontFaceData), data.itemInCollection);
     if (!fontCustomPlatformData)

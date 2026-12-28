@@ -54,17 +54,17 @@ WEBCORE_EXPORT JSC::EncodedJSValue throwArgumentTypeError(JSC::JSGlobalObject&, 
 WEBCORE_EXPORT JSC::EncodedJSValue throwRequiredMemberTypeError(JSC::JSGlobalObject&, JSC::ThrowScope&, ASCIILiteral memberName, ASCIILiteral dictionaryName, ASCIILiteral expectedType);
 JSC::EncodedJSValue throwConstructorScriptExecutionContextUnavailableError(JSC::JSGlobalObject&, JSC::ThrowScope&, ASCIILiteral interfaceName);
 
-String makeThisTypeErrorMessage(const char* interfaceName, const char* attributeName);
-String makeUnsupportedIndexedSetterErrorMessage(ASCIILiteral interfaceName);
+String makeThisTypeErrorMessage(StringView interfaceName, StringView functionName);
+RefPtr<StringImpl> makeUnsupportedIndexedSetterErrorMessage(ASCIILiteral interfaceName);
 
-WEBCORE_EXPORT JSC::EncodedJSValue throwThisTypeError(JSC::JSGlobalObject&, JSC::ThrowScope&, const char* interfaceName, const char* functionName);
+WEBCORE_EXPORT JSC::EncodedJSValue throwThisTypeError(JSC::JSGlobalObject&, JSC::ThrowScope&, ASCIILiteral interfaceName, ASCIILiteral functionName);
 
 WEBCORE_EXPORT JSC::EncodedJSValue rejectPromiseWithGetterTypeError(JSC::JSGlobalObject&, const JSC::ClassInfo*, JSC::PropertyName attributeName);
-WEBCORE_EXPORT JSC::EncodedJSValue rejectPromiseWithThisTypeError(DeferredPromise&, const char* interfaceName, const char* operationName);
-WEBCORE_EXPORT JSC::EncodedJSValue rejectPromiseWithThisTypeError(JSC::JSGlobalObject&, const char* interfaceName, const char* operationName);
+WEBCORE_EXPORT JSC::EncodedJSValue rejectPromiseWithThisTypeError(DeferredPromise&, ASCIILiteral interfaceName, ASCIILiteral operationName);
+WEBCORE_EXPORT JSC::EncodedJSValue rejectPromiseWithThisTypeError(JSC::JSGlobalObject&, ASCIILiteral interfaceName, ASCIILiteral operationName);
 
 String retrieveErrorMessageWithoutName(JSC::JSGlobalObject&, JSC::VM&, JSC::JSValue exception, JSC::TopExceptionScope&);
-String retrieveErrorMessage(JSC::JSGlobalObject&, JSC::VM&, JSC::JSValue exception, JSC::TopExceptionScope&);
+WEBCORE_EXPORT String retrieveErrorMessage(JSC::JSGlobalObject&, JSC::VM&, JSC::JSValue exception, JSC::TopExceptionScope&);
 WEBCORE_EXPORT void reportException(JSC::JSGlobalObject*, JSC::JSValue exception, CachedScript* = nullptr, bool = false);
 WEBCORE_EXPORT void reportException(JSC::JSGlobalObject*, JSC::Exception*, CachedScript* = nullptr, bool = false, ExceptionDetails* = nullptr);
 WEBCORE_EXPORT void reportExceptionIfJSDOMWindow(JSC::JSGlobalObject*, JSC::JSValue exception);
@@ -89,9 +89,9 @@ inline void propagateException(JSC::JSGlobalObject& lexicalGlobalObject, JSC::Th
         propagateException(lexicalGlobalObject, throwScope, value.releaseException());
 }
 
-template<typename Functor> void invokeFunctorPropagatingExceptionIfNecessary(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& throwScope, NOESCAPE Functor&& functor)
+template<typename Functor> void invokeFunctorPropagatingExceptionIfNecessary(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& throwScope, NOESCAPE const Functor& functor)
 {
-    using ReturnType = std::invoke_result_t<Functor>;
+    using ReturnType = std::invoke_result_t<const Functor&>;
 
     if constexpr (IsExceptionOr<ReturnType>) {
         auto result = functor();
@@ -99,6 +99,18 @@ template<typename Functor> void invokeFunctorPropagatingExceptionIfNecessary(JSC
             propagateException(lexicalGlobalObject, throwScope, result.releaseException());
     } else
         functor();
+}
+
+// The empty JSValue is JSC's engine-internal sentinel for a pending exception and must never be
+// handed to script. A binding return value may legitimately be empty only when an exception is
+// pending; empty with no pending exception is a bindings bug (e.g. a converter forwarding a cleared
+// DOMGuardedObject weak as JSValue(static_cast<JSCell*>(nullptr))), which would corrupt script
+// (storing it into an ArrayStorage array desyncs its length from its holes). Substitute undefined.
+inline JSC::JSValue sanitizeBindingReturnValue(JSC::ThrowScope& throwScope, JSC::JSValue value)
+{
+    if (value.isEmpty() && !throwScope.exception()) [[unlikely]]
+        return JSC::jsUndefined();
+    return value;
 }
 
 } // namespace WebCore

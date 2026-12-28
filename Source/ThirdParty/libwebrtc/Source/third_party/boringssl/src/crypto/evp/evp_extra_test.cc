@@ -31,9 +31,12 @@
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
 #include <openssl/err.h>
+#include <openssl/hpke.h>
 #include <openssl/params.h>
 #include <openssl/pkcs8.h>
 #include <openssl/rsa.h>
+#include <openssl/sha.h>
+#include <openssl/slhdsa.h>
 #include <openssl/span.h>
 
 #include "../internal.h"
@@ -857,10 +860,14 @@ TEST(EVPExtraTest, BadECKey) {
 
   UniquePtr<EVP_PKEY> pkey(EVP_PKCS82PKEY(p8inf.get()));
   ASSERT_FALSE(pkey) << "Imported invalid EC key";
-  ERR_clear_error();
+  EXPECT_TRUE(ErrorsAreAndClear({
+      {ERR_LIB_EC, EC_R_INVALID_SCALAR},
+      {ERR_LIB_EC, EC_R_INVALID_PRIVATE_KEY},
+      {ERR_LIB_EVP, EVP_R_DECODE_ERROR},
+  }));
 }
 
-// Tests |EVP_marshal_public_key| on an empty key.
+// Tests `EVP_marshal_public_key` on an empty key.
 TEST(EVPExtraTest, MarshalEmptyPublicKey) {
   UniquePtr<EVP_PKEY> empty(EVP_PKEY_new());
   ASSERT_TRUE(empty);
@@ -881,18 +888,22 @@ TEST(EVPExtraTest, d2i_PrivateKey) {
   EXPECT_TRUE(ParsePrivateKey(EVP_PKEY_EC, kExampleECKeyDER));
 
   EXPECT_FALSE(ParsePrivateKey(EVP_PKEY_EC, kExampleBadECKeyDER));
-  ERR_clear_error();
+  EXPECT_TRUE(ErrorsAreAndClear({
+      {ERR_LIB_EC, EC_R_INVALID_SCALAR},
+      {ERR_LIB_EC, EC_R_INVALID_PRIVATE_KEY},
+      {ERR_LIB_EVP, EVP_R_DECODE_ERROR},
+  }));
 
-  // Copy the input into a |malloc|'d vector to flag memory errors.
+  // Copy the input into a `malloc`'d vector to flag memory errors.
   std::vector<uint8_t> copy(
       kExampleBadECKeyDER2,
       kExampleBadECKeyDER2 + sizeof(kExampleBadECKeyDER2));
   EXPECT_FALSE(ParsePrivateKey(EVP_PKEY_EC, copy));
-  ERR_clear_error();
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_DECODE_ERROR}}));
 
   // Test that an RSA key may not be imported as an EC key.
   EXPECT_FALSE(ParsePrivateKey(EVP_PKEY_EC, kExampleRSAKeyPKCS8));
-  ERR_clear_error();
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_DIFFERENT_KEY_TYPES}}));
 }
 
 TEST(EVPExtraTest, Ed25519) {
@@ -1039,7 +1050,7 @@ TEST(EVPExtraTest, Ed25519) {
   EXPECT_FALSE(EVP_DigestVerifyFinal(ctx.get(), nullptr, 0));
   ERR_clear_error();
 
-  // The buffer length to |EVP_DigestSign| is an input/output parameter and
+  // The buffer length to `EVP_DigestSign` is an input/output parameter and
   // should be checked before signing.
   ctx.Reset();
   ASSERT_TRUE(
@@ -1140,8 +1151,8 @@ TEST(EVPExtraTest, ECKeygen) {
       return *ctx != nullptr;
     };
 
-    // |EVP_PKEY_paramgen| may be used as an extremely roundabout way to get an
-    // |EC_GROUP|.
+    // `EVP_PKEY_paramgen` may be used as an extremely roundabout way to get an
+    // `EC_GROUP`.
     UniquePtr<EVP_PKEY_CTX> ctx(EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr));
     ASSERT_TRUE(ctx);
     ASSERT_TRUE(maybe_copy(&ctx));
@@ -1155,7 +1166,7 @@ TEST(EVPExtraTest, ECKeygen) {
     UniquePtr<EVP_PKEY> pkey(raw);
     ExpectECGroupOnly(pkey.get(), NID_X9_62_prime256v1);
 
-    // That resulting |EVP_PKEY| may be used as a template for key generation.
+    // That resulting `EVP_PKEY` may be used as a template for key generation.
     ctx.reset(EVP_PKEY_CTX_new(pkey.get(), nullptr));
     ASSERT_TRUE(ctx);
     ASSERT_TRUE(maybe_copy(&ctx));
@@ -1166,7 +1177,7 @@ TEST(EVPExtraTest, ECKeygen) {
     pkey.reset(raw);
     ExpectECGroupAndKey(pkey.get(), NID_X9_62_prime256v1);
 
-    // |EVP_PKEY_paramgen| may also be skipped.
+    // `EVP_PKEY_paramgen` may also be skipped.
     ctx.reset(EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr));
     ASSERT_TRUE(ctx);
     ASSERT_TRUE(maybe_copy(&ctx));
@@ -1210,7 +1221,7 @@ TEST(EVPExtraTest, ECKeygen) {
 }
 
 TEST(EVPExtraTest, DHKeygen) {
-  // Set up some DH params in an |EVP_PKEY|. There is currently no API to do
+  // Set up some DH params in an `EVP_PKEY`. There is currently no API to do
   // this from EVP directly.
   UniquePtr<BIGNUM> p(BN_get_rfc3526_prime_1536(nullptr));
   ASSERT_TRUE(p);
@@ -1235,7 +1246,7 @@ TEST(EVPExtraTest, DHKeygen) {
       return *ctx != nullptr;
     };
 
-    // |params| may be used as a template for key generation.
+    // `params` may be used as a template for key generation.
     UniquePtr<EVP_PKEY_CTX> ctx(EVP_PKEY_CTX_new(params.get(), nullptr));
     ASSERT_TRUE(ctx);
     ASSERT_TRUE(maybe_copy(&ctx));
@@ -1288,7 +1299,7 @@ static void CheckSignAndVerify(EVP_PKEY *pkey) {
                                msg.size()));
 }
 
-// Test that |EVP_PKEY_keygen| works for Ed25519.
+// Test that `EVP_PKEY_keygen` works for Ed25519.
 TEST(EVPExtraTest, Ed25519Keygen) {
   UniquePtr<EVP_PKEY_CTX> pctx(EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr));
   ASSERT_TRUE(pctx);
@@ -1346,9 +1357,247 @@ TEST(EVPExtraTest, MLDSAKeyGen) {
   }
 }
 
+TEST(EVPExtraTest, SLHDSA) {
+  // Key generation for pure SLH-DSA via single-shot and `EVP_PKEY_CTX_new_id`.
+  UniquePtr<EVP_PKEY> pkey(
+      EVP_PKEY_generate_from_alg(EVP_pkey_slh_dsa_sha2_128s()));
+  ASSERT_TRUE(pkey);
+  EXPECT_EQ(EVP_PKEY_id(pkey.get()), EVP_PKEY_SLH_DSA_SHA2_128S);
+
+  UniquePtr<EVP_PKEY_CTX> keygen_ctx(
+      EVP_PKEY_CTX_new_id(EVP_PKEY_SLH_DSA_SHA2_128S, nullptr));
+  ASSERT_TRUE(keygen_ctx);
+  ASSERT_TRUE(EVP_PKEY_keygen_init(keygen_ctx.get()));
+  EVP_PKEY *raw_new_key = nullptr;
+  ASSERT_TRUE(EVP_PKEY_keygen(keygen_ctx.get(), &raw_new_key));
+  UniquePtr<EVP_PKEY> keygen_pkey(raw_new_key);
+  EXPECT_EQ(EVP_PKEY_id(keygen_pkey.get()), EVP_PKEY_SLH_DSA_SHA2_128S);
+
+  // Key generation for pre-hashed SLH-DSA.
+  UniquePtr<EVP_PKEY> prehash_gen_pkey(
+      EVP_PKEY_generate_from_alg(EVP_pkey_slh_dsa_sha2_128s_with_sha256()));
+  ASSERT_TRUE(prehash_gen_pkey);
+  EXPECT_EQ(EVP_PKEY_id(prehash_gen_pkey.get()),
+            EVP_PKEY_SLH_DSA_SHA2_128S_WITH_SHA256);
+
+  UniquePtr<EVP_PKEY_CTX> prehash_keygen_ctx(
+      EVP_PKEY_CTX_new_id(EVP_PKEY_SLH_DSA_SHA2_128S_WITH_SHA256, nullptr));
+  ASSERT_TRUE(prehash_keygen_ctx);
+  ASSERT_TRUE(EVP_PKEY_keygen_init(prehash_keygen_ctx.get()));
+  raw_new_key = nullptr;
+  ASSERT_TRUE(EVP_PKEY_keygen(prehash_keygen_ctx.get(), &raw_new_key));
+  UniquePtr<EVP_PKEY> prehash_keygen_pkey(raw_new_key);
+  EXPECT_EQ(EVP_PKEY_id(prehash_keygen_pkey.get()),
+            EVP_PKEY_SLH_DSA_SHA2_128S_WITH_SHA256);
+
+  // Private seed APIs are not supported for SLH-DSA.
+  uint8_t dummy_seed[SLHDSA_SHA2_128S_SEED_BYTES] = {0};
+  EXPECT_FALSE(EVP_PKEY_from_private_seed(EVP_pkey_slh_dsa_sha2_128s(),
+                                          dummy_seed, sizeof(dummy_seed)));
+  EXPECT_TRUE(
+      ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
+
+  const uint8_t msg[] = "Hello world, post-quantum SLH-DSA!";
+  const size_t msg_len = sizeof(msg) - 1;
+
+  // Pure SLH-DSA single-shot sign & verify.
+  ScopedEVP_MD_CTX sign_ctx;
+  ASSERT_TRUE(EVP_DigestSignInit(sign_ctx.get(), nullptr, nullptr, nullptr,
+                                 pkey.get()));
+  // Streaming updates are not supported for pure SLH-DSA.
+  EXPECT_FALSE(EVP_DigestSignUpdate(sign_ctx.get(), msg, msg_len));
+  EXPECT_TRUE(ErrorsAreAndClear(
+      {{ERR_LIB_EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE}}));
+
+  // Passing a non-null EVP_MD to pure SLH-DSA is rejected.
+  ScopedEVP_MD_CTX bad_md_ctx;
+  EXPECT_FALSE(EVP_DigestSignInit(bad_md_ctx.get(), nullptr, EVP_sha256(),
+                                  nullptr, pkey.get()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_COMMAND_NOT_SUPPORTED}}));
+
+  // Signing a pre-hash with `EVP_PKEY_sign` is rejected for pure SLH-DSA.
+  uint8_t digest[SHA256_DIGEST_LENGTH];
+  SHA256(msg, msg_len, digest);
+  UniquePtr<EVP_PKEY_CTX> pure_pctx(
+      EVP_PKEY_CTX_new(pkey.get(), nullptr));
+  ASSERT_TRUE(pure_pctx);
+  ASSERT_TRUE(EVP_PKEY_sign_init(pure_pctx.get()));
+  size_t dummy_sig_len = 0;
+  EXPECT_FALSE(EVP_PKEY_sign(pure_pctx.get(), nullptr, &dummy_sig_len, digest,
+                             sizeof(digest)));
+  EXPECT_TRUE(ErrorsAreAndClear(
+      {{ERR_LIB_EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE}}));
+
+  size_t sig_len = 0;
+  ASSERT_TRUE(
+      EVP_DigestSign(sign_ctx.get(), nullptr, &sig_len, msg, msg_len));
+  std::vector<uint8_t> sig(sig_len);
+  ASSERT_TRUE(
+      EVP_DigestSign(sign_ctx.get(), sig.data(), &sig_len, msg, msg_len));
+  sig.resize(sig_len);
+
+  ScopedEVP_MD_CTX verify_ctx;
+  ASSERT_TRUE(EVP_DigestVerifyInit(verify_ctx.get(), nullptr, nullptr,
+                                   nullptr, pkey.get()));
+  EXPECT_TRUE(EVP_DigestVerify(verify_ctx.get(), sig.data(), sig.size(),
+                               msg, msg_len));
+
+  // Corrupted signature fails pure verification.
+  sig[0] ^= 0x01;
+  ASSERT_TRUE(EVP_DigestVerifyInit(verify_ctx.get(), nullptr, nullptr,
+                                   nullptr, pkey.get()));
+  EXPECT_FALSE(EVP_DigestVerify(verify_ctx.get(), sig.data(), sig.size(),
+                                msg, msg_len));
+  ERR_clear_error();
+  sig[0] ^= 0x01;
+
+  // Context string support.
+  const uint8_t ctx_str[] = "my-application-context";
+  EVP_PKEY_CTX *pctx = nullptr;
+  ASSERT_TRUE(EVP_DigestSignInit(sign_ctx.get(), &pctx, nullptr, nullptr,
+                                 pkey.get()));
+  ASSERT_TRUE(pctx != nullptr);
+  ASSERT_TRUE(EVP_PKEY_CTX_set1_signature_context_string(
+      pctx, ctx_str, sizeof(ctx_str)));
+  std::vector<uint8_t> ctx_sig(sig_len);
+  size_t ctx_sig_len = ctx_sig.size();
+  ASSERT_TRUE(EVP_DigestSign(sign_ctx.get(), ctx_sig.data(), &ctx_sig_len, msg,
+                             msg_len));
+  ctx_sig.resize(ctx_sig_len);
+
+  // Verifying with same context string succeeds.
+  ASSERT_TRUE(EVP_DigestVerifyInit(verify_ctx.get(), &pctx, nullptr,
+                                   nullptr, pkey.get()));
+  ASSERT_TRUE(pctx != nullptr);
+  ASSERT_TRUE(EVP_PKEY_CTX_set1_signature_context_string(
+      pctx, ctx_str, sizeof(ctx_str)));
+  EXPECT_TRUE(EVP_DigestVerify(verify_ctx.get(), ctx_sig.data(), ctx_sig.size(),
+                               msg, msg_len));
+
+  // Verifying with different context string fails.
+  const uint8_t wrong_ctx[] = "wrong-context";
+  ASSERT_TRUE(EVP_DigestVerifyInit(verify_ctx.get(), &pctx, nullptr,
+                                   nullptr, pkey.get()));
+  ASSERT_TRUE(pctx != nullptr);
+  ASSERT_TRUE(EVP_PKEY_CTX_set1_signature_context_string(
+      pctx, wrong_ctx, sizeof(wrong_ctx)));
+  EXPECT_FALSE(EVP_DigestVerify(verify_ctx.get(), ctx_sig.data(),
+                                ctx_sig.size(), msg, msg_len));
+  ERR_clear_error();
+
+  // Context string > 255 bytes is rejected.
+  std::vector<uint8_t> long_ctx(256, 'A');
+  EXPECT_FALSE(EVP_PKEY_CTX_set1_signature_context_string(
+      pctx, long_ctx.data(), long_ctx.size()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_INVALID_PARAMETERS}}));
+
+  // Pre-hashed HashSLH-DSA-SHA2-128s-with-SHA256 using the same raw key
+  // material imported as a distinct key type.
+  uint8_t raw_priv[SLHDSA_SHA2_128S_PRIVATE_KEY_BYTES];
+  size_t raw_priv_len = sizeof(raw_priv);
+  ASSERT_TRUE(
+      EVP_PKEY_get_raw_private_key(pkey.get(), raw_priv, &raw_priv_len));
+  ASSERT_EQ(raw_priv_len, sizeof(raw_priv));
+
+  UniquePtr<EVP_PKEY> prehash_pkey(EVP_PKEY_from_raw_private_key(
+      EVP_pkey_slh_dsa_sha2_128s_with_sha256(), raw_priv, sizeof(raw_priv)));
+  ASSERT_TRUE(prehash_pkey);
+  EXPECT_EQ(EVP_PKEY_id(prehash_pkey.get()),
+            EVP_PKEY_SLH_DSA_SHA2_128S_WITH_SHA256);
+
+  // Calling EVP_DigestSignInit with type = nullptr on pre-hashed key fails
+  // with EVP_R_NO_DEFAULT_DIGEST.
+  EXPECT_FALSE(EVP_DigestSignInit(sign_ctx.get(), nullptr, nullptr, nullptr,
+                                  prehash_pkey.get()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_NO_DEFAULT_DIGEST}}));
+
+  // Calling EVP_DigestSignInit with wrong digest (e.g. SHA-512) fails with
+  // EVP_R_INVALID_DIGEST_TYPE.
+  EXPECT_FALSE(EVP_DigestSignInit(sign_ctx.get(), nullptr, EVP_sha512(),
+                                  nullptr, prehash_pkey.get()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_INVALID_DIGEST_TYPE}}));
+
+  // Streaming sign & verify on pre-hashed key.
+  std::vector<uint8_t> hash_sig(EVP_PKEY_size(prehash_pkey.get()));
+  size_t hash_sig_len = hash_sig.size();
+  ASSERT_TRUE(EVP_DigestSignInit(sign_ctx.get(), nullptr, EVP_sha256(),
+                                 nullptr, prehash_pkey.get()));
+  ASSERT_TRUE(EVP_DigestSignUpdate(sign_ctx.get(), msg, 10));
+  ASSERT_TRUE(EVP_DigestSignUpdate(sign_ctx.get(), msg + 10, msg_len - 10));
+  ASSERT_TRUE(EVP_DigestSignFinal(sign_ctx.get(), hash_sig.data(),
+                                  &hash_sig_len));
+  hash_sig.resize(hash_sig_len);
+
+  ASSERT_TRUE(EVP_DigestVerifyInit(verify_ctx.get(), nullptr, EVP_sha256(),
+                                   nullptr, prehash_pkey.get()));
+  ASSERT_TRUE(EVP_DigestVerifyUpdate(verify_ctx.get(), msg, 5));
+  ASSERT_TRUE(
+      EVP_DigestVerifyUpdate(verify_ctx.get(), msg + 5, msg_len - 5));
+  EXPECT_TRUE(EVP_DigestVerifyFinal(verify_ctx.get(), hash_sig.data(),
+                                    hash_sig.size()));
+
+  // Single-shot EVP_DigestSign & EVP_DigestVerify on pre-hashed key.
+  std::vector<uint8_t> single_shot_hash_sig(EVP_PKEY_size(prehash_pkey.get()));
+  size_t single_shot_hash_sig_len = single_shot_hash_sig.size();
+  ASSERT_TRUE(EVP_DigestSignInit(sign_ctx.get(), nullptr, EVP_sha256(),
+                                 nullptr, prehash_pkey.get()));
+  ASSERT_TRUE(EVP_DigestSign(sign_ctx.get(), single_shot_hash_sig.data(),
+                             &single_shot_hash_sig_len, msg, msg_len));
+  single_shot_hash_sig.resize(single_shot_hash_sig_len);
+
+  ASSERT_TRUE(EVP_DigestVerifyInit(verify_ctx.get(), nullptr, EVP_sha256(),
+                                   nullptr, prehash_pkey.get()));
+  EXPECT_TRUE(EVP_DigestVerify(verify_ctx.get(),
+                               single_shot_hash_sig.data(),
+                               single_shot_hash_sig.size(), msg, msg_len));
+
+  // Cross-algorithm isolation (RFC 9909 Section 8.1):
+  // Pure signature fails verification under pre-hashed key, and vice-versa.
+  ASSERT_TRUE(EVP_DigestVerifyInit(verify_ctx.get(), nullptr, EVP_sha256(),
+                                   nullptr, prehash_pkey.get()));
+  EXPECT_FALSE(EVP_DigestVerify(verify_ctx.get(), sig.data(), sig.size(), msg,
+                                msg_len));
+  ERR_clear_error();
+
+  ASSERT_TRUE(EVP_DigestVerifyInit(verify_ctx.get(), nullptr, nullptr,
+                                   nullptr, pkey.get()));
+  EXPECT_FALSE(EVP_DigestVerify(verify_ctx.get(), hash_sig.data(),
+                                hash_sig.size(), msg, msg_len));
+  ERR_clear_error();
+
+  // `EVP_PKEY_sign` and `EVP_PKEY_verify` can sign a pre-hashed digest, with or
+  // without `EVP_PKEY_CTX_set_signature_md`. (The default hash is correct.)
+  UniquePtr<EVP_PKEY_CTX> prehash_pctx(
+      EVP_PKEY_CTX_new(prehash_pkey.get(), nullptr));
+  ASSERT_TRUE(prehash_pctx);
+  ASSERT_TRUE(EVP_PKEY_sign_init(prehash_pctx.get()));
+
+  std::vector<uint8_t> prehash_sig(EVP_PKEY_size(prehash_pkey.get()));
+  size_t prehash_sig_len = prehash_sig.size();
+  ASSERT_TRUE(EVP_PKEY_sign(prehash_pctx.get(), prehash_sig.data(),
+                            &prehash_sig_len, digest, sizeof(digest)));
+  prehash_sig.resize(prehash_sig_len);
+
+  ASSERT_TRUE(EVP_PKEY_verify_init(prehash_pctx.get()));
+  ASSERT_TRUE(EVP_PKEY_CTX_set_signature_md(prehash_pctx.get(), EVP_sha256()));
+  EXPECT_TRUE(EVP_PKEY_verify(prehash_pctx.get(), prehash_sig.data(),
+                              prehash_sig.size(), digest, sizeof(digest)));
+
+  // Signing or verifying a pre-hash with the wrong digest size fails with
+  // `EVP_R_INVALID_DIGEST_LENGTH`.
+  EXPECT_FALSE(EVP_PKEY_verify(prehash_pctx.get(), prehash_sig.data(),
+                               prehash_sig.size(), digest, sizeof(digest) - 1));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_INVALID_DIGEST_LENGTH}}));
+
+  ASSERT_TRUE(EVP_PKEY_sign_init(prehash_pctx.get()));
+  EXPECT_FALSE(EVP_PKEY_sign(prehash_pctx.get(), prehash_sig.data(),
+                             &prehash_sig_len, digest, sizeof(digest) - 1));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_INVALID_DIGEST_LENGTH}}));
+}
+
 // Test that OpenSSL's legacy TLS-specific APIs in EVP work correctly. When we
 // target OpenSSL 3.0, these should be renamed to
-// |EVP_PKEY_get1_encoded_public_key|.
+// `EVP_PKEY_get1_encoded_public_key`.
 TEST(EVPExtraTest, TLSEncodedPoint) {
   const struct {
     int pkey_type;
@@ -1395,7 +1644,7 @@ TEST(EVPExtraTest, TLSEncodedPoint) {
     UniquePtr<EVP_PKEY> from_encoded_point(EVP_PKEY_new());
     ASSERT_TRUE(from_encoded_point);
     if (test.pkey_type == EVP_PKEY_EC) {
-      // |EVP_PKEY_EC| should have been |EVP_PKEY_EC_P256|, etc., but instead
+      // `EVP_PKEY_EC` should have been `EVP_PKEY_EC_P256`, etc., but instead
       // part of the type is buried inside parameters.
       ASSERT_TRUE(
           EVP_PKEY_copy_parameters(from_encoded_point.get(), from_spki.get()));
@@ -1452,6 +1701,7 @@ TEST(EVPExtraTest, Parameters) {
   // RSA-PSS keys' parameters are not compatible with RSA keys.
   EXPECT_FALSE(EVP_PKEY_parameters_eq(rsa_pss_sha256.get(), rsa.get()));
   EXPECT_FALSE(EVP_PKEY_copy_parameters(rsa_pss_sha256.get(), rsa.get()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_DIFFERENT_KEY_TYPES}}));
 
   // Different RSA-PSS key types are not compatible.
   alg = EVP_pkey_rsa_pss_sha384();
@@ -1463,9 +1713,10 @@ TEST(EVPExtraTest, Parameters) {
       EVP_PKEY_parameters_eq(rsa_pss_sha256.get(), rsa_pss_sha384.get()));
   EXPECT_FALSE(
       EVP_PKEY_copy_parameters(rsa_pss_sha256.get(), rsa_pss_sha384.get()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_DIFFERENT_PARAMETERS}}));
 
-  // EC keys have parameters, but it is possible to initialize an |EVP_PKEY|
-  // with a completely empty |EC_KEY|.
+  // EC keys have parameters, but it is possible to initialize an `EVP_PKEY`
+  // with a completely empty `EC_KEY`.
   UniquePtr<EVP_PKEY> ec_no_params(EVP_PKEY_new());
   ASSERT_TRUE(ec_no_params);
   ASSERT_TRUE(EVP_PKEY_assign_EC_KEY(ec_no_params.get(), EC_KEY_new()));
@@ -1501,10 +1752,12 @@ TEST(EVPExtraTest, Parameters) {
   EXPECT_EQ(EVP_PKEY_EC, EVP_PKEY_id(pkey.get()));
   EXPECT_EQ(1, EVP_PKEY_parameters_eq(p256.get(), pkey.get()));
 
-  // |EVP_PKEY_copy_parameters| cannot change a key's type or curve.
+  // `EVP_PKEY_copy_parameters` cannot change a key's type or curve.
   EXPECT_FALSE(EVP_PKEY_copy_parameters(rsa.get(), p256.get()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_DIFFERENT_KEY_TYPES}}));
   EXPECT_EQ(EVP_PKEY_RSA, EVP_PKEY_id(rsa.get()));
   EXPECT_FALSE(EVP_PKEY_copy_parameters(rsa.get(), p256.get()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_DIFFERENT_KEY_TYPES}}));
   EXPECT_EQ(EVP_PKEY_RSA, EVP_PKEY_id(rsa.get()));
 }
 
@@ -1552,15 +1805,19 @@ TEST(EVPExtraTest, RawKeyUnsupported) {
   static const uint8_t kKey[] = {1, 2, 3, 4};
   EXPECT_FALSE(
       EVP_PKEY_new_raw_public_key(EVP_PKEY_RSA, nullptr, kKey, sizeof(kKey)));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
   EXPECT_FALSE(
       EVP_PKEY_new_raw_private_key(EVP_PKEY_RSA, nullptr, kKey, sizeof(kKey)));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
   EXPECT_FALSE(
       EVP_PKEY_from_raw_public_key(EVP_pkey_rsa(), kKey, sizeof(kKey)));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
   EXPECT_FALSE(
       EVP_PKEY_from_raw_private_key(EVP_pkey_rsa(), kKey, sizeof(kKey)));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
 }
 
-// The default salt length for PSS should be |RSA_PSS_SALTLEN_DIGEST|.
+// The default salt length for PSS should be `RSA_PSS_SALTLEN_DIGEST`.
 TEST(EVPExtraTest, PSSDefaultSaltLen) {
   UniquePtr<EVP_PKEY> key = LoadExampleRSAKey();
   ASSERT_TRUE(key);
@@ -1576,7 +1833,7 @@ TEST(EVPExtraTest, PSSDefaultSaltLen) {
 
 // Test that setting a key to type none will clear it. Some calling code has
 // unit tests that rely on this, usually as part of a roundabout way to get a
-// key of the "wrong" type to test with. (In reality, |EVP_PKEY_new| will
+// key of the "wrong" type to test with. (In reality, `EVP_PKEY_new` will
 // produce the same object.)
 TEST(EVPExtraTest, SetNoneClearsKey) {
   UniquePtr<EVP_PKEY> pkey = LoadExampleRSAKey();
@@ -1585,11 +1842,11 @@ TEST(EVPExtraTest, SetNoneClearsKey) {
   EXPECT_FALSE(EVP_PKEY_set_type(pkey.get(), EVP_PKEY_NONE));
   // However, it still resets the key to the initial state.
   EXPECT_EQ(EVP_PKEY_id(pkey.get()), EVP_PKEY_NONE);
-  // Calling operations on the |EVP_PKEY| should cleanly fail.
+  // Calling operations on the `EVP_PKEY` should cleanly fail.
   EXPECT_EQ(EVP_PKEY_bits(pkey.get()), 0);
 }
 
-// Test that |EC_KEY|s using custom curves can be wrapped in |EVP_PKEY|. Callers
+// Test that `EC_KEY`s using custom curves can be wrapped in `EVP_PKEY`. Callers
 // should not follow this code. This is maintained and tested only for
 // compatibility with one legacy application, and supported in only a limited
 // form. (E.g. such keys cannot be serialized.)
@@ -1637,7 +1894,7 @@ TEST(EVPExtraTest, CustomCurve) {
   ASSERT_TRUE(EC_KEY_set_group(ec_key.get(), group.get()));
   ASSERT_TRUE(EC_KEY_generate_key(ec_key.get()));
 
-  // Wrap it in an |EVP_PKEY|.
+  // Wrap it in an `EVP_PKEY`.
   UniquePtr<EVP_PKEY> pkey(EVP_PKEY_new());
   ASSERT_TRUE(pkey);
   ASSERT_TRUE(EVP_PKEY_set1_EC_KEY(pkey.get(), ec_key.get()));
@@ -1664,12 +1921,14 @@ TEST(EVPExtraTest, CustomCurve) {
   ScopedCBB cbb;
   ASSERT_TRUE(CBB_init(cbb.get(), 0));
   EXPECT_FALSE(EVP_marshal_public_key(cbb.get(), pkey.get()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EC, EC_R_UNKNOWN_GROUP}}));
   cbb.Reset();
   ASSERT_TRUE(CBB_init(cbb.get(), 0));
   EXPECT_FALSE(EVP_marshal_private_key(cbb.get(), pkey.get()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EC, EC_R_UNKNOWN_GROUP}}));
 }
 
-// APIs should avoid creating an |EVP_PKEY| that is missing its underlying data.
+// APIs should avoid creating an `EVP_PKEY` that is missing its underlying data.
 // In some cases, we are stuck with this due to OpenSSL compatibility, but it is
 // preferable to reduce the number of kinds of half-empty states.
 TEST(EVPExtraTest, NoHalfEmptyKeys) {
@@ -1677,21 +1936,25 @@ TEST(EVPExtraTest, NoHalfEmptyKeys) {
   ASSERT_TRUE(pkey);
 
   EXPECT_FALSE(EVP_PKEY_set_type(pkey.get(), EVP_PKEY_RSA));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
   EXPECT_EQ(EVP_PKEY_id(pkey.get()), EVP_PKEY_NONE);
   EXPECT_FALSE(EVP_PKEY_set1_RSA(pkey.get(), nullptr));
   EXPECT_EQ(EVP_PKEY_id(pkey.get()), EVP_PKEY_NONE);
 
   EXPECT_FALSE(EVP_PKEY_set_type(pkey.get(), EVP_PKEY_EC));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
   EXPECT_EQ(EVP_PKEY_id(pkey.get()), EVP_PKEY_NONE);
   EXPECT_FALSE(EVP_PKEY_set1_EC_KEY(pkey.get(), nullptr));
   EXPECT_EQ(EVP_PKEY_id(pkey.get()), EVP_PKEY_NONE);
 
   EXPECT_FALSE(EVP_PKEY_set_type(pkey.get(), EVP_PKEY_DH));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
   EXPECT_EQ(EVP_PKEY_id(pkey.get()), EVP_PKEY_NONE);
   EXPECT_FALSE(EVP_PKEY_set1_DH(pkey.get(), nullptr));
   EXPECT_EQ(EVP_PKEY_id(pkey.get()), EVP_PKEY_NONE);
 
   EXPECT_FALSE(EVP_PKEY_set_type(pkey.get(), EVP_PKEY_DSA));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
   EXPECT_EQ(EVP_PKEY_id(pkey.get()), EVP_PKEY_NONE);
   EXPECT_FALSE(EVP_PKEY_set1_DSA(pkey.get(), nullptr));
   EXPECT_EQ(EVP_PKEY_id(pkey.get()), EVP_PKEY_NONE);
@@ -1711,21 +1974,21 @@ TEST(EVPExtraTest, EmptyKey) {
   EXPECT_EQ(EVP_PKEY_id(empty.get()), EVP_PKEY_NONE);
 
   EXPECT_EQ(EVP_PKEY_get_raw_private_key(empty.get(), nullptr, nullptr), 0);
-  EXPECT_TRUE(ErrorEquals(ERR_peek_last_error(), ERR_LIB_EVP,
-                          EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE));
+  EXPECT_TRUE(ErrorsAreAndClear(
+      {{ERR_LIB_EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE}}));
   EXPECT_EQ(EVP_PKEY_get_private_seed(empty.get(), nullptr, nullptr), 0);
-  EXPECT_TRUE(ErrorEquals(ERR_peek_last_error(), ERR_LIB_EVP,
-                          EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE));
+  EXPECT_TRUE(ErrorsAreAndClear(
+      {{ERR_LIB_EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE}}));
   EXPECT_EQ(EVP_PKEY_get_raw_public_key(empty.get(), nullptr, nullptr), 0);
-  EXPECT_TRUE(ErrorEquals(ERR_peek_last_error(), ERR_LIB_EVP,
-                          EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE));
+  EXPECT_TRUE(ErrorsAreAndClear(
+      {{ERR_LIB_EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE}}));
 
   EXPECT_EQ(EVP_PKEY_get1_tls_encodedpoint(empty.get(), nullptr), 0u);
-  EXPECT_TRUE(ErrorEquals(ERR_peek_last_error(), ERR_LIB_EVP,
-                          EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE));
+  EXPECT_TRUE(ErrorsAreAndClear(
+      {{ERR_LIB_EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE}}));
   EXPECT_EQ(EVP_PKEY_set1_tls_encodedpoint(empty.get(), nullptr, 0u), 0);
-  EXPECT_TRUE(ErrorEquals(ERR_peek_last_error(), ERR_LIB_EVP,
-                          EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE));
+  EXPECT_TRUE(ErrorsAreAndClear(
+      {{ERR_LIB_EVP, EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE}}));
 }
 
 // Due to an OpenSSL API flaw, it is possible to make a half-empty X25519 key.
@@ -1784,14 +2047,14 @@ TEST(EVPExtraTest, TrailingData) {
                             CBB_data(cbb.get()) + CBB_len(cbb.get()));
   spki.push_back('a');
 
-  // |EVP_parse_public_key| should accept trailing data and return the
+  // `EVP_parse_public_key` should accept trailing data and return the
   // remainder.
   CBS cbs(spki);
   pkey.reset(EVP_parse_public_key(&cbs));
   EXPECT_TRUE(pkey);
   EXPECT_EQ(Bytes(cbs), Bytes("a"));
 
-  // |EVP_PKEY_from_subject_public_key_info| should not.
+  // `EVP_PKEY_from_subject_public_key_info` should not.
   const EVP_PKEY_ALG *alg = EVP_pkey_rsa();
   pkey.reset(EVP_PKEY_from_subject_public_key_info(spki.data(), spki.size(),
                                                    &alg, 1u));
@@ -1870,7 +2133,7 @@ TEST(EVPExtraTest, NewRawKey) {
   }
 }
 
-// Test that an |EVP_MD_CTX| can be reconfigured across operations of the same
+// Test that an `EVP_MD_CTX` can be reconfigured across operations of the same
 // and different type.
 TEST(EVPExtraTest, ReconfigureMDContext) {
   UniquePtr<EVP_PKEY> rsa = LoadExampleRSAKey();
@@ -1944,7 +2207,7 @@ TEST(EVPExtraTest, ReconfigureMDContext) {
       for (bool finish_first_op : {false, true}) {
         SCOPED_TRACE(finish_first_op);
 
-        // Configure |ctx| for |first_op|.
+        // Configure `ctx` for `first_op`.
         ScopedEVP_MD_CTX ctx;
         ASSERT_NO_FATAL_FAILURE(first_op.init(ctx.get()));
         if (finish_first_op) {
@@ -1953,7 +2216,7 @@ TEST(EVPExtraTest, ReconfigureMDContext) {
           EXPECT_EQ(Bytes(first_op.expected), Bytes(out));
         }
 
-        // Reconfigure it for |second_op|.
+        // Reconfigure it for `second_op`.
         ASSERT_NO_FATAL_FAILURE(second_op.init(ctx.get()));
         std::vector<uint8_t> out;
         ASSERT_NO_FATAL_FAILURE(second_op.finish(ctx.get(), &out));
@@ -1961,6 +2224,54 @@ TEST(EVPExtraTest, ReconfigureMDContext) {
       }
     }
   }
+}
+
+TEST(EVPExtraTest, DhkemWrongKeyType) {
+  UniquePtr<EVP_PKEY> x25519_key(EVP_PKEY_generate_from_alg(EVP_pkey_x25519()));
+  ASSERT_TRUE(x25519_key);
+  UniquePtr<EVP_PKEY> p256_key(EVP_PKEY_generate_from_alg(EVP_pkey_ec_p256()));
+  ASSERT_TRUE(p256_key);
+
+  // An X25519 key is not usable with DHKEM(P-256) and vice versa.
+  const struct {
+    const EVP_KEM *kem;
+    EVP_PKEY *key;
+  } kTests[] = {
+      {EVP_kem_dhkem_p256_hkdf_sha256(), x25519_key.get()},
+      {EVP_kem_dhkem_x25519_hkdf_sha256(), p256_key.get()},
+  };
+  for (const auto &test : kTests) {
+    std::vector<uint8_t> ciphertext(EVP_KEM_ciphertext_len(test.kem));
+    std::vector<uint8_t> secret(EVP_KEM_secret_len(test.kem));
+    EXPECT_FALSE(EVP_KEM_encap(test.kem, ciphertext.data(), ciphertext.size(),
+                               secret.data(), secret.size(), test.key));
+    EXPECT_TRUE(
+        ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
+
+    EXPECT_FALSE(EVP_KEM_decap(test.kem, secret.data(), secret.size(),
+                               ciphertext.data(), ciphertext.size(), test.key));
+    EXPECT_TRUE(
+        ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
+  }
+}
+
+TEST(EVPExtraTest, DhkemWrongCurve) {
+  // `EVP_KEM` matches on the key type, which does not distinguish EC curves,
+  // so DHKEM(P-256) must itself reject a key on another curve.
+  const EVP_KEM *kem = EVP_kem_dhkem_p256_hkdf_sha256();
+  UniquePtr<EVP_PKEY> p384_key(EVP_PKEY_generate_from_alg(EVP_pkey_ec_p384()));
+  ASSERT_TRUE(p384_key);
+
+  std::vector<uint8_t> ciphertext(EVP_KEM_ciphertext_len(kem));
+  std::vector<uint8_t> secret(EVP_KEM_secret_len(kem));
+  EXPECT_FALSE(EVP_KEM_encap(kem, ciphertext.data(), ciphertext.size(),
+                             secret.data(), secret.size(), p384_key.get()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
+
+  EXPECT_FALSE(EVP_KEM_decap(kem, secret.data(), secret.size(),
+                             ciphertext.data(), ciphertext.size(),
+                             p384_key.get()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
 }
 
 }  // namespace

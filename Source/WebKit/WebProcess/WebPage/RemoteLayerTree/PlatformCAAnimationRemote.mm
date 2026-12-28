@@ -37,9 +37,9 @@
 #import <WebCore/TimingFunction.h>
 #import <pal/spi/cocoa/QuartzCoreSPI.h>
 #import <wtf/BlockObjCExceptions.h>
+#import <wtf/Borrow.h>
 #import <wtf/RetainPtr.h>
 #import <wtf/cocoa/VectorCocoa.h>
-#import <wtf/text/TextStream.h>
 
 static MonotonicTime mediaTimeToCurrentTime(CFTimeInterval t)
 {
@@ -281,7 +281,7 @@ void PlatformCAAnimationRemote::setFromValue(float value)
         return;
 
     m_properties.keyValues.resize(2);
-    m_properties.keyValues[0] = KeyframeValue(value);
+    borrow(m_properties.keyValues)[0] = KeyframeValue(value);
 }
 
 void PlatformCAAnimationRemote::setFromValue(const TransformationMatrix& value)
@@ -290,7 +290,7 @@ void PlatformCAAnimationRemote::setFromValue(const TransformationMatrix& value)
         return;
 
     m_properties.keyValues.resize(2);
-    m_properties.keyValues[0] = KeyframeValue(value);
+    borrow(m_properties.keyValues)[0] = KeyframeValue(value);
 }
 
 void PlatformCAAnimationRemote::setFromValue(const FloatPoint3D& value)
@@ -299,7 +299,7 @@ void PlatformCAAnimationRemote::setFromValue(const FloatPoint3D& value)
         return;
 
     m_properties.keyValues.resize(2);
-    m_properties.keyValues[0] = KeyframeValue(value);
+    borrow(m_properties.keyValues)[0] = KeyframeValue(value);
 }
 
 void PlatformCAAnimationRemote::setFromValue(const Color& value)
@@ -308,7 +308,7 @@ void PlatformCAAnimationRemote::setFromValue(const Color& value)
         return;
 
     m_properties.keyValues.resize(2);
-    m_properties.keyValues[0] = KeyframeValue(value);
+    borrow(m_properties.keyValues)[0] = KeyframeValue(value);
 }
 
 void PlatformCAAnimationRemote::setFromValue(const FilterOperation& operation)
@@ -317,7 +317,7 @@ void PlatformCAAnimationRemote::setFromValue(const FilterOperation& operation)
         return;
 
     m_properties.keyValues.resize(2);
-    m_properties.keyValues[0] = KeyframeValue(operation.clone());
+    borrow(m_properties.keyValues)[0] = KeyframeValue(operation.clone());
 }
 
 void PlatformCAAnimationRemote::copyFromValueFrom(const PlatformCAAnimation& value)
@@ -328,7 +328,7 @@ void PlatformCAAnimationRemote::copyFromValueFrom(const PlatformCAAnimation& val
         return;
     
     m_properties.keyValues.resize(2);
-    m_properties.keyValues[0] = other.m_properties.keyValues[0];
+    borrow(m_properties.keyValues)[0] = borrow(other.m_properties.keyValues)[0];
 }
 
 void PlatformCAAnimationRemote::setToValue(float value)
@@ -337,7 +337,7 @@ void PlatformCAAnimationRemote::setToValue(float value)
         return;
 
     m_properties.keyValues.resize(2);
-    m_properties.keyValues[1] = KeyframeValue(value);
+    borrow(m_properties.keyValues)[1] = KeyframeValue(value);
 }
 
 void PlatformCAAnimationRemote::setToValue(const TransformationMatrix& value)
@@ -346,7 +346,7 @@ void PlatformCAAnimationRemote::setToValue(const TransformationMatrix& value)
         return;
 
     m_properties.keyValues.resize(2);
-    m_properties.keyValues[1] = KeyframeValue(value);
+    borrow(m_properties.keyValues)[1] = KeyframeValue(value);
 }
 
 void PlatformCAAnimationRemote::setToValue(const FloatPoint3D& value)
@@ -355,7 +355,7 @@ void PlatformCAAnimationRemote::setToValue(const FloatPoint3D& value)
         return;
 
     m_properties.keyValues.resize(2);
-    m_properties.keyValues[1] = KeyframeValue(value);
+    borrow(m_properties.keyValues)[1] = KeyframeValue(value);
 }
 
 void PlatformCAAnimationRemote::setToValue(const Color& value)
@@ -364,7 +364,7 @@ void PlatformCAAnimationRemote::setToValue(const Color& value)
         return;
 
     m_properties.keyValues.resize(2);
-    m_properties.keyValues[1] = KeyframeValue(value);
+    borrow(m_properties.keyValues)[1] = KeyframeValue(value);
 }
 
 void PlatformCAAnimationRemote::setToValue(const FilterOperation& operation)
@@ -373,7 +373,7 @@ void PlatformCAAnimationRemote::setToValue(const FilterOperation& operation)
         return;
     
     m_properties.keyValues.resize(2);
-    m_properties.keyValues[1] = KeyframeValue(operation.clone());
+    borrow(m_properties.keyValues)[1] = KeyframeValue(operation.clone());
 }
 
 void PlatformCAAnimationRemote::copyToValueFrom(const PlatformCAAnimation& value)
@@ -383,7 +383,7 @@ void PlatformCAAnimationRemote::copyToValueFrom(const PlatformCAAnimation& value
     if (other.m_properties.keyValues.size() < 2)
         return;
     m_properties.keyValues.resize(2);
-    m_properties.keyValues[1] = other.m_properties.keyValues[1];
+    borrow(m_properties.keyValues)[1] = borrow(other.m_properties.keyValues)[1];
 }
 
 // Keyframe-animation properties.
@@ -461,7 +461,7 @@ void PlatformCAAnimationRemote::copyTimingFunctionsFrom(const PlatformCAAnimatio
 void PlatformCAAnimationRemote::setAnimations(const Vector<Ref<PlatformCAAnimation>>& values)
 {
     m_properties.animations = values.map([](auto& value) {
-        return downcast<PlatformCAAnimationRemote>(value)->properties();
+        return downcast<PlatformCAAnimationRemote>(value).properties();
     });
 }
 
@@ -501,12 +501,13 @@ static RetainPtr<CAAnimation> createAnimation(CALayer *layer, RemoteLayerTreeHos
         RetainPtr basicAnimation = [CABasicAnimation animationWithKeyPath:properties.keyPath.createNSString().get()];
 
         if (properties.keyValues.size() > 1) {
-            [basicAnimation setFromValue:animationValueFromKeyframeValue(properties.keyValues[0]).get()];
-            [basicAnimation setToValue:animationValueFromKeyframeValue(properties.keyValues[1]).get()];
+            Borrow borrowedKeyValues = properties.keyValues;
+            [basicAnimation setFromValue:animationValueFromKeyframeValue(borrowedKeyValues[0]).get()];
+            [basicAnimation setToValue:animationValueFromKeyframeValue(borrowedKeyValues[1]).get()];
         }
 
         if (properties.timingFunctions.size())
-            [basicAnimation setTimingFunction:toCAMediaTimingFunction(properties.timingFunctions[0].get(), properties.reverseTimingFunctions).get()];
+            [basicAnimation setTimingFunction:toCAMediaTimingFunction(protect(properties.timingFunctions[0]), properties.reverseTimingFunctions).get()];
 
         caAnimation = WTF::move(basicAnimation);
         break;
@@ -557,12 +558,14 @@ static RetainPtr<CAAnimation> createAnimation(CALayer *layer, RemoteLayerTreeHos
         RetainPtr springAnimation = [CASpringAnimation animationWithKeyPath:properties.keyPath.createNSString().get()];
 
         if (properties.keyValues.size() > 1) {
-            [springAnimation setFromValue:animationValueFromKeyframeValue(properties.keyValues[0]).get()];
-            [springAnimation setToValue:animationValueFromKeyframeValue(properties.keyValues[1]).get()];
+            Borrow borrowedKeyValues = properties.keyValues;
+            [springAnimation setFromValue:animationValueFromKeyframeValue(borrowedKeyValues[0]).get()];
+            [springAnimation setToValue:animationValueFromKeyframeValue(borrowedKeyValues[1]).get()];
         }
 
         if (properties.timingFunctions.size()) {
-            auto& timingFunction = properties.timingFunctions[0];
+            Borrow borrowedTimingFunctions = properties.timingFunctions;
+            Ref timingFunction = borrowedTimingFunctions[0];
             if (timingFunction->isSpringTimingFunction()) {
                 Ref function = downcast<SpringTimingFunction>(timingFunction.get());
                 [springAnimation setMass:function->mass()];
@@ -633,109 +636,10 @@ void PlatformCAAnimationRemote::updateLayerAnimations(CALayer *layer, RemoteLaye
     for (const auto& value : animationsToRemove)
         [layer removeAnimationForKey:value.createNSString().get()];
 
-    for (const auto& keyAnimationPair : animationsToAdd)
+    for (const auto& keyAnimationPair : borrow(animationsToAdd))
         addAnimationToLayer(layer, layerTreeHost, keyAnimationPair.first, keyAnimationPair.second);
 
     END_BLOCK_OBJC_EXCEPTIONS
-}
-
-TextStream& operator<<(TextStream& ts, const PlatformCAAnimationRemote::Properties& animation)
-{
-    ts << "type="_s;
-    ts << animation.animationType;
-    ts << " keyPath="_s;
-    ts << animation.keyPath;
-
-    if (animation.beginTime)
-        ts.dumpProperty("beginTime"_s, animation.beginTime);
-
-    if (animation.duration)
-        ts.dumpProperty("duration"_s, animation.duration);
-
-    if (animation.timeOffset)
-        ts.dumpProperty("timeOffset"_s, animation.timeOffset);
-
-    ts.dumpProperty("repeatCount"_s, animation.repeatCount);
-
-    if (animation.speed != 1)
-        ts.dumpProperty("speed"_s, animation.speed);
-
-    ts.dumpProperty("fillMode"_s, animation.fillMode);
-    ts.dumpProperty("valueFunction"_s, animation.valueFunction);
-    if (animation.timingFunction)
-        ts.dumpProperty<const TimingFunction&>("timing function"_s, Ref { *animation.timingFunction });
-
-    if (animation.autoReverses)
-        ts.dumpProperty("autoReverses"_s, animation.autoReverses);
-
-    if (!animation.removedOnCompletion)
-        ts.dumpProperty("removedOnCompletion"_s, animation.removedOnCompletion);
-
-    if (animation.additive)
-        ts.dumpProperty("additive"_s, animation.additive);
-
-    if (animation.reverseTimingFunctions)
-        ts.dumpProperty("reverseTimingFunctions"_s, animation.reverseTimingFunctions);
-
-    if (animation.hasExplicitBeginTime)
-        ts.dumpProperty("hasExplicitBeginTime"_s, animation.hasExplicitBeginTime);
-
-    ts << '\n';
-    ts.increaseIndent();
-    ts.writeIndent();
-    ts << '(' << "keyframes"_s;
-    ts.increaseIndent();
-
-    size_t maxFrames = std::max(animation.keyValues.size(), animation.keyTimes.size());
-    maxFrames = std::max(maxFrames, animation.timingFunctions.size());
-
-    for (size_t i = 0; i < maxFrames; ++i) {
-        ts << '\n';
-        ts.writeIndent();
-        ts << "(keyframe "_s << unsigned(i);
-        if (i < animation.keyTimes.size())
-            ts.dumpProperty("time"_s, animation.keyTimes[i]);
-
-        if (i < animation.timingFunctions.size())
-            ts.dumpProperty<const TimingFunction&>("timing function"_s, animation.timingFunctions[i]);
-
-        if (i < animation.keyValues.size()) {
-            ts.startGroup();
-            ts << "value "_s;
-            WTF::switchOn(animation.keyValues[i],
-                [&](const float number) { ts << "number="_s << number; },
-                [&](const WebCore::Color color) { ts << "color="_s << color; },
-                [&](const WebCore::FloatPoint3D point) { ts << "point="_s << point; },
-                [&](const WebCore::TransformationMatrix matrix) { ts << "transform="_s << matrix; },
-                [&](const Ref<WebCore::FilterOperation> filter) { ts << "filter="_s << filter; }
-            );
-            ts.endGroup();
-        }
-        ts << ')';
-    }
-
-    ts.decreaseIndent();
-    ts.decreaseIndent();
-
-    if (!animation.animations.isEmpty()) {
-        ts << '\n';
-        ts.increaseIndent();
-        ts.writeIndent();
-        ts << '(' << "animations"_s;
-        ts.increaseIndent();
-
-        for (auto& childAnimation : animation.animations) {
-            ts << '\n';
-            ts.writeIndent();
-            ts << "(animation "_s << childAnimation;
-            ts << ')';
-        }
-
-        ts.decreaseIndent();
-        ts.decreaseIndent();
-    }
-
-    return ts;
 }
 
 } // namespace WebKit

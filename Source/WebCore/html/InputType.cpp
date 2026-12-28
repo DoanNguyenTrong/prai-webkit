@@ -34,6 +34,7 @@
 #include "CheckboxInputType.h"
 #include "ColorInputType.h"
 #include "DOMFormData.h"
+#include "DataTransfer.h"
 #include "DateComponents.h"
 #include "DateInputType.h"
 #include "DateTimeLocalInputType.h"
@@ -46,12 +47,14 @@
 #include "FileInputType.h"
 #include "FileList.h"
 #include "FormController.h"
+#include "FrameDestructionObserverInlines.h"
 #include "HTMLFormElement.h"
 #include "HTMLInputElement.h"
 #include "HTMLNames.h"
 #include "HTMLParserIdioms.h"
 #include "HiddenInputType.h"
 #include "ImageInputType.h"
+#include "InputEvent.h"
 #include "InputTypeNames.h"
 #include "KeyboardEvent.h"
 #include "LocalizedStrings.h"
@@ -78,8 +81,10 @@
 #include "TimeInputType.h"
 #include "URLInputType.h"
 #include "WeekInputType.h"
+#include "WindowProxy.h"
 #include <limits>
 #include <wtf/Assertions.h>
+#include <wtf/Borrow.h>
 #include <wtf/RobinHoodHashMap.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/StringHash.h>
@@ -158,11 +163,11 @@ static InputTypeFactoryMap createInputTypeFactoryMap()
 static inline std::pair<const AtomString&, InputTypeFactory*> findFactory(const AtomString& typeName)
 {
     static NeverDestroyed factoryMap = createInputTypeFactoryMap();
-    auto& map = factoryMap.get();
-    auto it = map.find(typeName);
-    if (it == map.end()) [[unlikely]] {
-        it = map.find(typeName.convertToASCIILowercase());
-        if (it == map.end())
+    Borrow map { factoryMap.get() };
+    auto it = map->find(typeName);
+    if (it == map->end()) [[unlikely]] {
+        it = map->find(typeName.convertToASCIILowercase());
+        if (it == map->end())
             return { nullAtom(), nullptr };
     }
     return { it->key, &it->value };
@@ -177,7 +182,7 @@ RefPtr<InputType> InputType::createIfDifferent(HTMLInputElement& element, const 
         if (auto factory = findFactory(typeName); factory.second) [[likely]] {
             if (factory.first == currentTypeName)
                 return nullptr;
-            if (!factory.second->conditionalFunction || std::invoke(factory.second->conditionalFunction, element.document().settings()))
+            if (!factory.second->conditionalFunction || std::invoke(factory.second->conditionalFunction, protect(element.document().settings()).get()))
                 return factory.second->factoryFunction(element);
         }
     }
@@ -436,11 +441,6 @@ bool InputType::sizeShouldIncludeDecoration(int, int& preferredSize) const
     return false;
 }
 
-float InputType::decorationWidth(float) const
-{
-    return 0;
-}
-
 bool InputType::isInRange(StringView value) const
 {
     if (!isSteppable())
@@ -617,11 +617,10 @@ bool InputType::shouldSubmitImplicitly(Event& event)
     return keyboardEvent && event.type() == eventNames().keypressEvent && keyboardEvent->charCode() == '\r';
 }
 
-RenderPtr<RenderElement> InputType::createInputRenderer(Style::ComputedStyle&& style)
+RenderPtr<RenderElement> InputType::createInputRenderer(UniqueRef<Style::ComputedStyle>&& style)
 {
     ASSERT(element());
-    // FIXME: https://github.com/llvm/llvm-project/pull/142471 Moving style is not unsafe.
-    SUPPRESS_UNCOUNTED_ARG return RenderPtr<RenderElement>(RenderElement::createFor(*protect(element()), WTF::move(style)));
+    return RenderPtr<RenderElement>(RenderElement::createFor(*protect(element()), WTF::move(style)));
 }
 
 void InputType::blur()
@@ -770,12 +769,12 @@ bool InputType::rendererIsNeeded()
     return true;
 }
 
-ValueOrReference<String> NODELETE InputType::fallbackValue() const
+NODELETE ValueOrReference<String> InputType::fallbackValue() const
 {
     return String();
 }
 
-String NODELETE InputType::defaultValue() const
+NODELETE String InputType::defaultValue() const
 {
     return String();
 }
@@ -1073,7 +1072,7 @@ ExceptionOr<void> InputType::stepUp(int n)
     return applyStep(n, AnyStepHandling::Reject, DispatchNoEvent);
 }
 
-void InputType::stepUpFromRenderer(int n)
+void InputType::stepUpOrDown(StepDirection direction)
 {
     // The differences from stepUp()/stepDown():
     //
@@ -1113,9 +1112,7 @@ void InputType::stepUpFromRenderer(int n)
     ASSERT(isSteppable());
     if (!isSteppable())
         return;
-    ASSERT(n);
-    if (!n)
-        return;
+    const auto n = direction == StepDirection::Up ? 1 : -1;
 
     StepRange stepRange(createStepRange(AnyStepHandling::Default));
 
@@ -1137,6 +1134,13 @@ void InputType::stepUpFromRenderer(int n)
 
     ASSERT(element());
     Ref element = *this->element();
+
+    Ref beforeInputEvent = InputEvent::create(eventNames().beforeinputEvent, emptyString(), Event::IsCancelable::Yes,
+        element->document().windowProxy(), { }, nullptr, { }, 0, IsInputMethodComposing::No);
+    element->dispatchEvent(beforeInputEvent);
+    if (beforeInputEvent->defaultPrevented() || !element->document().frame())
+        return;
+
     String currentStringValue = element->value();
     Decimal current = parseToNumberOrNaN(currentStringValue);
     if (!current.isFinite()) {
@@ -1167,11 +1171,7 @@ void InputType::stepUpFromRenderer(int n)
             if (newValue > stepRange.maximum())
                 newValue = stepRange.maximum();
 
-            setValueAsDecimal(newValue, n == 1 || n == -1 ? DispatchInputAndChangeEvent : DispatchNoEvent);
-            if (n > 1)
-                applyStep(n - 1, AnyStepHandling::Default, DispatchInputAndChangeEvent);
-            else if (n < -1)
-                applyStep(n + 1, AnyStepHandling::Default, DispatchInputAndChangeEvent);
+            setValueAsDecimal(newValue, DispatchInputAndChangeEvent);
         } else
             applyStep(n, AnyStepHandling::Default, DispatchInputAndChangeEvent);
     }

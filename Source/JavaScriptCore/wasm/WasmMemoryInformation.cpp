@@ -25,13 +25,15 @@
 
 #include "config.h"
 #include "WasmMemoryInformation.h"
+#include <limits>
 
 #if ENABLE(WEBASSEMBLY)
 
 #include "WasmContext.h"
+#include <wtf/CheckedArithmetic.h>
 #include <wtf/NeverDestroyed.h>
 
-namespace JSC { namespace Wasm {
+namespace JSC::Wasm {
 
 MemoryInformation::MemoryInformation(PageCount initial, PageCount maximum, bool isShared, bool isImport, bool isMemory64)
     : m_initial(initial)
@@ -45,6 +47,14 @@ MemoryInformation::MemoryInformation(PageCount initial, PageCount maximum, bool 
     ASSERT(!!*this);
 }
 
-} } // namespace JSC::Wasm
+
+bool MemoryInformation::doesAccessOverflow(uint64_t first, uint64_t second) const
+{
+    if (isMemory64())
+        return WTF::sumOverflows<uint64_t>(first, second);
+    return WTF::sumOverflows<uint32_t>(first, second);
+}
+
+} // namespace JSC::Wasm
 
 #endif // ENABLE(WEBASSEMBLY)

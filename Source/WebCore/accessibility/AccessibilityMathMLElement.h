@@ -51,6 +51,7 @@ private:
     void addChildren() final;
     String textUnderElement(TextUnderElementMode = TextUnderElementMode()) const final;
     String stringValue() const final;
+    URL url() const final;
     bool isIgnoredElementWithinMathTree() const final;
 
     bool isMathElement() const final { return true; }
@@ -59,6 +60,7 @@ private:
     bool isMathFenced() const final;
     bool isMathSubscriptSuperscript() const final;
     bool isMathRow() const final;
+    bool isMathEmpty() const;
     bool isMathUnderOver() const final;
     bool isMathRoot() const final;
     bool isMathSquareRoot() const final;
@@ -77,27 +79,28 @@ private:
     bool isMathMultiscriptObject(AccessibilityMathMultiscriptObjectType) const final;
 
     // Generic components.
-    AXCoreObject* mathBaseObject() final;
+    RefPtr<AXCoreObject> mathBaseObject() final;
 
     // Root components.
     std::optional<AccessibilityChildrenVector> mathRadicand() final;
-    AXCoreObject* mathRootIndexObject() final;
+    RefPtr<AXCoreObject> mathRootIndexObject() final;
 
     // Fraction components.
-    AXCoreObject* mathNumeratorObject() final;
-    AXCoreObject* mathDenominatorObject() final;
+    RefPtr<AXCoreObject> mathNumeratorObject() final;
+    RefPtr<AXCoreObject> mathDenominatorObject() final;
 
     // Under over components.
-    AXCoreObject* mathUnderObject() final;
-    AXCoreObject* mathOverObject() final;
+    RefPtr<AXCoreObject> mathUnderObject() final;
+    RefPtr<AXCoreObject> mathOverObject() final;
 
     // Subscript/superscript components.
-    AXCoreObject* mathSubscriptObject() final;
-    AXCoreObject* mathSuperscriptObject() final;
+    RefPtr<AXCoreObject> mathSubscriptObject() final;
+    RefPtr<AXCoreObject> mathSuperscriptObject() final;
 
     // Fenced components.
     String mathFencedOpenString() const final;
     String mathFencedCloseString() const final;
+    String mathEncloseNotation() const final;
     int mathLineThickness() const final;
     bool isAnonymousMathOperator() const final { return m_isAnonymousOperator; }
 

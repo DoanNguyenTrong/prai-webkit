@@ -33,7 +33,10 @@
 #include "CSSFontSelector.h"
 #include "DocumentInlines.h"
 #include "FontCascade.h"
+#include "HTMLSelectElement.h"
 #include "NodeDocument.h"
+#include "PseudoElementIdentifier.h"
+#include "StyleBuilderState.h"
 #include "StyleComputedStyle+GettersInlines.h"
 #include "StyleComputedStyle+InitialInlines.h"
 #include "StyleLengthResolution.h"
@@ -42,8 +45,7 @@
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/StringHash.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(MatchedDeclarationsCache);
 
@@ -76,17 +78,18 @@ bool MatchedDeclarationsCache::isCacheable(const Element& element, const Style::
     // PseudoElementIdentifier-aware might be a possible solution.
     if (!style.pseudoElementNameArgument().isNull())
         return false;
-    // content:attr() value depends on the element it is being applied to.
-    if (style.hasAttrContent() || (style.pseudoElementType() && parentStyle.hasAttrContent()))
+    auto pseudoElementType = style.pseudoElementType();
+    // Highlight pseudo-element styles inherit from the parent element's highlight pseudo-element
+    // style, which is not part of the cache key.
+    if (pseudoElementType && isHighlightPseudoElement(*pseudoElementType))
+        return false;
+    // -internal-auto-base() depends on the element when a select's attributes rule out base appearance.
+    if (auto* select = dynamicDowncast<HTMLSelectElement>(element); select && !select->canHaveBaseAppearance())
         return false;
     if (style.zoom() != Style::ComputedStyle::initialZoom())
         return false;
     if (style.writingMode().computedWritingMode() != Style::ComputedStyle::initialWritingMode()
         || style.writingMode().computedTextDirection() != Style::ComputedStyle::initialDirection())
-        return false;
-    if (style.isContainerDependent())
-        return false;
-    if (style.useTreeCountingFunctions())
         return false;
     if (style.usesAnchorFunctions())
         return false;
@@ -102,8 +105,23 @@ bool MatchedDeclarationsCache::isCacheable(const Element& element, const Style::
     if (element.hasRandomCachingKeyMap())
         return false;
 
+    // AccentColor CSS keyword keyword in the child resolves differently depending on the accent color of the parent.
+    if (!parentStyle.accentColor().isAuto())
+        return false;
+
     // FIXME: counter-style: we might need to resolve cache like for fontSelector here (rdar://103018993).
 
+    return true;
+}
+
+bool MatchedDeclarationsCache::isCacheable(const BuilderState& builderState)
+{
+    if (builderState.usesAttrFunction())
+        return false;
+    if (builderState.dependsOnContainer())
+        return false;
+    if (builderState.usesTreeCountingFunctions())
+        return false;
     return true;
 }
 
@@ -117,7 +135,7 @@ bool MatchedDeclarationsCache::Entry::isUsableAfterHighPriorityProperties(const 
         return false;
 #endif
 
-    return Style::equalForLengthResolution(style, *renderStyle);
+    return Style::equalForLengthResolution(style, protect(*renderStyle));
 }
 
 unsigned MatchedDeclarationsCache::computeHash(const MatchResult& matchResult, const Style::CustomPropertyData& inheritedCustomProperties)
@@ -125,7 +143,7 @@ unsigned MatchedDeclarationsCache::computeHash(const MatchResult& matchResult, c
     if (matchResult.isCompletelyNonCacheable)
         return 0;
 
-    if (matchResult.userAgentDeclarations.isEmpty() && matchResult.userDeclarations.isEmpty()) {
+    if (matchResult.userAgentDeclarations.isEmpty() && matchResult.userDeclarations.isEmpty() && matchResult.quirkDeclarations.isEmpty()) {
         bool allNonCacheable = std::ranges::all_of(matchResult.authorDeclarations, [](auto& matchedProperties) {
             return matchedProperties.isCacheable != IsCacheable::Yes;
         });
@@ -153,7 +171,10 @@ std::optional<MatchedDeclarationsCache::Result> MatchedDeclarationsCache::find(u
         if (&entry.parentRenderStyle->inheritedCustomProperties() != &inheritedCustomProperties)
             continue;
 
-        if (parentStyle.inheritedEqual(*entry.parentRenderStyle))
+        if (entry.parentRenderStyle->inBaseAppearanceSubtree() != parentStyle.inBaseAppearanceSubtree())
+            continue;
+
+        if (parentStyle.inheritedEqual(protect(*entry.parentRenderStyle)))
             return std::make_optional(Result { .entry = entry, .inheritedEqual = true });
         partiallyMatchingEntry = &entry;
     }
@@ -162,7 +183,7 @@ std::optional<MatchedDeclarationsCache::Result> MatchedDeclarationsCache::find(u
     return std::nullopt;
 }
 
-void MatchedDeclarationsCache::add(const Style::ComputedStyle& style, const Style::ComputedStyle& parentStyle, unsigned hash, const MatchResult& matchResult)
+void MatchedDeclarationsCache::add(const Style::ComputedStyle& style, const Style::ComputedStyle& parentStyle, unsigned hash, const MatchResult& matchResult, OptionSet<ElementResolutionFlag> elementResolutionFlags)
 {
     constexpr unsigned additionsBetweenSweeps = 100;
     if (++m_additionsSinceLastSweep >= additionsBetweenSweeps && !m_sweepTimer.isActive()) {
@@ -180,7 +201,7 @@ void MatchedDeclarationsCache::add(const Style::ComputedStyle& style, const Styl
         return newBucket;
     });
     if (addResult.iterator->value.size() < maxEntriesPerHash)
-        addResult.iterator->value.append(Entry { &matchResult, Style::ComputedStyle::clonePtr(style), Style::ComputedStyle::clonePtr(parentStyle) });
+        addResult.iterator->value.append(Entry { &matchResult, Style::ComputedStyle::clonePtr(style), Style::ComputedStyle::clonePtr(parentStyle), elementResolutionFlags });
 
     // Protect against unlimited growth.
 #if PLATFORM(WPE)
@@ -203,7 +224,7 @@ void MatchedDeclarationsCache::invalidate()
 }
 
 template<typename Callback>
-void MatchedDeclarationsCache::removeAllMatching(const Callback& matches)
+void MatchedDeclarationsCache::removeAllMatching(NOESCAPE const Callback& matches)
 {
     m_entries.removeIf([&](auto& keyValue) {
         keyValue.value.removeAllMatching(matches);
@@ -216,7 +237,7 @@ void MatchedDeclarationsCache::clearEntriesAffectedByViewportUnits()
     Ref protectedThis { *this };
 
     removeAllMatching([&] (const Entry& entry) -> bool {
-        return entry.renderStyle->usesViewportUnits();
+        return entry.elementResolutionFlags.contains(ElementResolutionFlag::UsesViewportUnits);
     });
 }
 
@@ -237,11 +258,10 @@ void MatchedDeclarationsCache::sweep()
 
     removeAllMatching([&] (const Entry& entry) -> bool {
         auto& matchResult = entry.matchResult;
-        return hasOneRef(matchResult->userAgentDeclarations) || hasOneRef(matchResult->userDeclarations) || hasOneRef(matchResult->authorDeclarations);
+        return hasOneRef(matchResult->userAgentDeclarations) || hasOneRef(matchResult->userDeclarations) || hasOneRef(matchResult->authorDeclarations) || hasOneRef(matchResult->quirkDeclarations);
     });
 
     m_additionsSinceLastSweep = 0;
 }
 
-}
 }

@@ -59,6 +59,7 @@
 #import <wtf/Lock.h>
 #import <wtf/MachSendRight.h>
 #import <wtf/RetainPtr.h>
+#import <wtf/cocoa/TypeCastsCocoa.h>
 #import <wtf/cocoa/VectorCocoa.h>
 
 #if PLATFORM(IOS_FAMILY)
@@ -76,7 +77,7 @@ namespace WebCore {
 using LayerToPlatformCALayerMap = HashMap<void*, PlatformCALayer*>;
 
 static Lock layerToPlatformLayerMapLock;
-static LayerToPlatformCALayerMap& NODELETE layerToPlatformLayerMap() WTF_REQUIRES_LOCK(layerToPlatformLayerMapLock)
+NODELETE static LayerToPlatformCALayerMap& layerToPlatformLayerMap() WTF_REQUIRES_LOCK(layerToPlatformLayerMapLock)
 {
     static NeverDestroyed<LayerToPlatformCALayerMap> layerMap;
     return layerMap;
@@ -196,7 +197,7 @@ void PlatformCALayerCocoa::setOwner(PlatformCALayerClient* owner)
         [static_cast<WebAnimationDelegate*>(m_delegate.get()) setOwner:this];        
 }
 
-static NSString *NODELETE toCAFilterType(PlatformCALayer::FilterType type)
+NODELETE static NSString *toCAFilterType(PlatformCALayer::FilterType type)
 {
     switch (type) {
     case PlatformCALayer::FilterType::Linear: return kCAFilterLinear;
@@ -204,6 +205,15 @@ static NSString *NODELETE toCAFilterType(PlatformCALayer::FilterType type)
     case PlatformCALayer::FilterType::Trilinear: return kCAFilterTrilinear;
     default: return 0;
     }
+}
+
+void PlatformCALayerCocoa::configurePortalLayer(CAPortalLayer *portalLayer)
+{
+    // The portal draws the source at the source's position on screen, and the source is not drawn in place.
+    portalLayer.hidesSourceLayer = YES;
+    portalLayer.matchesPosition = YES;
+    portalLayer.matchesTransform = YES;
+    portalLayer.matchesOpacity = YES;
 }
 
 PlatformCALayer::LayerType PlatformCALayerCocoa::layerTypeForPlatformLayer(PlatformLayer* layer)
@@ -279,12 +289,15 @@ PlatformCALayerCocoa::PlatformCALayerCocoa(LayerType layerType, PlatformCALayerC
         layerClass = [CAShapeLayer class];
         // fillColor defaults to opaque black.
         break;
+    case LayerType::LayerTypePortalLayer:
+        layerClass = [CAPortalLayer class];
+        break;
     case LayerType::LayerTypeCustom:
         break;
     }
 
     if (layerClass)
-        m_layer = adoptNS([(CALayer *)[layerClass alloc] init]);
+        lazyInitialize(m_layer, adoptNS([(CALayer *)[layerClass alloc] init]));
 
 #if PLATFORM(MAC)
     bool isBackdropLayer = layerType == LayerType::LayerTypeBackdropLayer;
@@ -295,13 +308,16 @@ PlatformCALayerCocoa::PlatformCALayerCocoa(LayerType layerType, PlatformCALayerC
         [(CABackdropLayer *)m_layer.get() setWindowServerAware:NO];
 #endif
 
+    if (layerType == LayerType::LayerTypePortalLayer)
+        configurePortalLayer((CAPortalLayer *)m_layer.get());
+
     commonInit();
 }
 
 PlatformCALayerCocoa::PlatformCALayerCocoa(PlatformLayer* layer, PlatformCALayerClient* owner)
     : PlatformCALayer(layerTypeForPlatformLayer(layer), owner)
 {
-    m_layer = layer;
+    lazyInitialize(m_layer, retainPtr(layer));
     commonInit();
 }
 
@@ -326,9 +342,7 @@ void PlatformCALayerCocoa::commonInit()
 
     if (usesTiledBackingLayer()) {
         RetainPtr tiledBackingLayer = static_cast<WebTiledBackingLayer*>(m_layer.get());
-        CheckedPtr tileController = [tiledBackingLayer.get() createTileController:this];
-
-        m_customSublayers = makeUnique<PlatformCALayerList>(tileController->containerLayers());
+        [tiledBackingLayer createTileController:this];
     }
 
     if ([m_layer respondsToSelector:@selector(setUsesWebKitBehavior:)]) {
@@ -375,7 +389,7 @@ Ref<PlatformCALayer> PlatformCALayerCocoa::clone(PlatformCALayerClient* owner) c
     newLayer->setAnchorPoint(anchorPoint());
     newLayer->setTransform(transform());
     newLayer->setSublayerTransform(sublayerTransform());
-    newLayer->setContents(contents());
+    newLayer->setContents(protect(contents()));
     newLayer->setMasksToBounds(masksToBounds());
     newLayer->setDoubleSided(isDoubleSided());
     newLayer->setOpaque(isOpaque());
@@ -473,9 +487,14 @@ void PlatformCALayerCocoa::copyContentsFromLayer(PlatformCALayer* layer)
     END_BLOCK_OBJC_EXCEPTIONS
 }
 
-PlatformCALayer* PlatformCALayerCocoa::superlayer() const
+RefPtr<PlatformCALayer> PlatformCALayerCocoa::superlayer() const
 {
-    return platformCALayerForLayer((__bridge void*)[m_layer superlayer]).unsafeGet();
+    void* superlayer = (__bridge void*)[m_layer superlayer];
+    if (!superlayer)
+        return nullptr;
+
+    Locker locker { layerToPlatformLayerMapLock };
+    return layerToPlatformLayerMap().get(superlayer);
 }
 
 void PlatformCALayerCocoa::removeFromSuperlayer()
@@ -559,7 +578,7 @@ void PlatformCALayerCocoa::addAnimationForKey(const String& key, PlatformCAAnima
     if (!m_delegate) {
         auto webAnimationDelegate = adoptNS([[WebAnimationDelegate alloc] init]);
         [webAnimationDelegate setOwner:this];
-        m_delegate = WTF::move(webAnimationDelegate);
+        lazyInitialize(m_delegate, WTF::move(webAnimationDelegate));
     }
 
     RetainPtr propertyAnimation = static_cast<CAAnimation *>(downcast<PlatformCAAnimationCocoa>(animation).platformAnimation());
@@ -586,8 +605,9 @@ RefPtr<PlatformCAAnimation> PlatformCALayerCocoa::animationForKey(const String& 
     return PlatformCAAnimationCocoa::create(propertyAnimation.get());
 }
 
-void PlatformCALayerCocoa::setMaskLayer(RefPtr<WebCore::PlatformCALayer>&& layer)
+void PlatformCALayerCocoa::setMaskLayer(RefPtr<WebCore::PlatformCALayer>&& layerMoveIn)
 {
+    RefPtr layer = WTF::move(layerMoveIn);
     RetainPtr caLayer = layer ? layer->platformLayer() : nil;
     PlatformCALayer::setMaskLayer(WTF::move(layer));
 
@@ -846,7 +866,7 @@ void PlatformCALayerCocoa::setContents(CFTypeRef value)
 void PlatformCALayerCocoa::setDelegatedContents(const PlatformCALayerInProcessDelegatedContents& contents)
 {
     if (!contents.finishedFence || protect(contents.finishedFence)->waitFor(delegatedContentsFinishedTimeout))
-        setContents(contents.surface.asLayerContents());
+        setContents(protect(contents.surface.asLayerContents()));
 }
 
 void PlatformCALayerCocoa::setContentsRect(const FloatRect& value)
@@ -859,20 +879,20 @@ void PlatformCALayerCocoa::setContentsRect(const FloatRect& value)
 void PlatformCALayerCocoa::setMinificationFilter(FilterType value)
 {
     BEGIN_BLOCK_OBJC_EXCEPTIONS
-    [m_layer setMinificationFilter:toCAFilterType(value)];
+    [m_layer setMinificationFilter:protect(toCAFilterType(value))];
     END_BLOCK_OBJC_EXCEPTIONS
 }
 
 void PlatformCALayerCocoa::setMagnificationFilter(FilterType value)
 {
     BEGIN_BLOCK_OBJC_EXCEPTIONS
-    [m_layer setMagnificationFilter:toCAFilterType(value)];
+    [m_layer setMagnificationFilter:protect(toCAFilterType(value))];
     END_BLOCK_OBJC_EXCEPTIONS
 }
 
 Color PlatformCALayerCocoa::backgroundColor() const
 {
-    return roundAndClampToSRGBALossy([m_layer backgroundColor]);
+    return roundAndClampToSRGBALossy(protect([m_layer backgroundColor]));
 }
 
 void PlatformCALayerCocoa::setBackgroundColor(const Color& value)
@@ -916,13 +936,13 @@ void PlatformCALayerCocoa::setOpacity(float value)
 
 void PlatformCALayerCocoa::setFilters(const FilterOperations& filters)
 {
-    PlatformCAFilters::setFiltersOnLayer(platformLayer(), filters, m_backdropRootIsOpaque);
+    PlatformCAFilters::setFiltersOnLayer(protect(platformLayer()), filters, m_backdropRootIsOpaque);
 }
 
 void PlatformCALayerCocoa::copyFiltersFrom(const PlatformCALayer& sourceLayer)
 {
     BEGIN_BLOCK_OBJC_EXCEPTIONS
-    [m_layer setFilters:[sourceLayer.platformLayer() filters]];
+    [m_layer setFilters:[protect(sourceLayer.platformLayer()) filters]];
     END_BLOCK_OBJC_EXCEPTIONS
 }
 
@@ -950,7 +970,7 @@ bool PlatformCALayerCocoa::filtersCanBeComposited(const FilterOperations& filter
 
 void PlatformCALayerCocoa::setBlendMode(BlendMode blendMode)
 {
-    PlatformCAFilters::setBlendingFiltersOnLayer(platformLayer(), blendMode);
+    PlatformCAFilters::setBlendingFiltersOnLayer(protect(platformLayer()), blendMode);
 }
 
 void PlatformCALayerCocoa::setName(const String& value)
@@ -1007,14 +1027,30 @@ void PlatformCALayerCocoa::setCornerRadius(float value)
 Path PlatformCALayerCocoa::shadowPath() const
 {
     BEGIN_BLOCK_OBJC_EXCEPTIONS
-    return { PathCG::create(adoptCF(CGPathCreateMutableCopy([m_layer shadowPath]))) };
+    return { PathCG::create(adoptCF(CGPathCreateMutableCopy(protect([m_layer shadowPath])))) };
     END_BLOCK_OBJC_EXCEPTIONS
 }
 
 void PlatformCALayerCocoa::setShadowPath(const Path& path)
 {
     BEGIN_BLOCK_OBJC_EXCEPTIONS
-    [m_layer setShadowPath:path.platformPath()];
+    [m_layer setShadowPath:protect(path.platformPath())];
+    END_BLOCK_OBJC_EXCEPTIONS
+}
+
+void PlatformCALayerCocoa::setHidesFromScreenCapture(bool hides)
+{
+    BEGIN_BLOCK_OBJC_EXCEPTIONS
+    [m_layer _web_setHidesFromScreenCapture:hides];
+    END_BLOCK_OBJC_EXCEPTIONS
+}
+
+void PlatformCALayerCocoa::setPortalSourceLayer(PlatformCALayer* sourceLayer)
+{
+    ASSERT(m_layerType == LayerType::LayerTypePortalLayer);
+    BEGIN_BLOCK_OBJC_EXCEPTIONS
+    RetainPtr<CALayer> sourcePlatformLayer = sourceLayer ? sourceLayer->platformLayer() : nil;
+    [(CAPortalLayer *)m_layer.get() setSourceLayer:sourcePlatformLayer.get()];
     END_BLOCK_OBJC_EXCEPTIONS
 }
 
@@ -1059,7 +1095,7 @@ void PlatformCALayerCocoa::setShapeRoundedRect(const FloatRoundedRect& roundedRe
     BEGIN_BLOCK_OBJC_EXCEPTIONS
     Path shapePath;
     shapePath.addRoundedRect(roundedRect);
-    [(CAShapeLayer *)m_layer setPath:shapePath.platformPath()];
+    [(CAShapeLayer *)m_layer setPath:protect(shapePath.platformPath())];
     END_BLOCK_OBJC_EXCEPTIONS
 }
 
@@ -1093,7 +1129,7 @@ Path PlatformCALayerCocoa::shapePath() const
     ASSERT(m_layerType == PlatformCALayer::LayerType::LayerTypeShapeLayer);
 
     BEGIN_BLOCK_OBJC_EXCEPTIONS
-    return { PathCG::create(adoptCF(CGPathCreateMutableCopy([(CAShapeLayer *)m_layer path]))) };
+    return { PathCG::create(adoptCF(CGPathCreateMutableCopy(protect([(CAShapeLayer *)m_layer path])))) };
     END_BLOCK_OBJC_EXCEPTIONS
 }
 
@@ -1102,7 +1138,7 @@ void PlatformCALayerCocoa::setShapePath(const Path& path)
     ASSERT(m_layerType == PlatformCALayer::LayerType::LayerTypeShapeLayer);
 
     BEGIN_BLOCK_OBJC_EXCEPTIONS
-    [(CAShapeLayer *)m_layer setPath:path.platformPath()];
+    [(CAShapeLayer *)m_layer setPath:protect(path.platformPath())];
     END_BLOCK_OBJC_EXCEPTIONS
 }
 
@@ -1121,10 +1157,10 @@ void PlatformCALayerCocoa::updateCustomAppearance(GraphicsLayer::CustomAppearanc
 #if HAVE(RUBBER_BANDING)
     switch (appearance) {
     case GraphicsLayer::CustomAppearance::None:
-        ScrollbarThemeMac::removeOverhangAreaShadow(platformLayer());
+        ScrollbarThemeMac::removeOverhangAreaShadow(protect(platformLayer()));
         break;
     case GraphicsLayer::CustomAppearance::ScrollingShadow:
-        ScrollbarThemeMac::setUpOverhangAreaShadow(platformLayer());
+        ScrollbarThemeMac::setUpOverhangAreaShadow(protect(platformLayer()));
         break;
     }
 #endif
@@ -1206,6 +1242,18 @@ void PlatformCALayerCocoa::updateContentsFormat()
 #endif
         END_BLOCK_OBJC_EXCEPTIONS
     }
+}
+
+// The tile controller swaps its grids, so read its container layers on every call.
+const PlatformCALayerList* PlatformCALayerCocoa::customSublayers() const
+{
+    if (!usesTiledBackingLayer())
+        return nullptr;
+
+    RetainPtr tiledBackingLayer { checked_objc_cast<WebTiledBackingLayer>(m_layer.get()) };
+    CheckedPtr tiledBacking { [tiledBackingLayer tiledBacking] };
+    m_customSublayers = tiledBacking->containerLayers();
+    return &m_customSublayers;
 }
 
 TiledBacking* PlatformCALayerCocoa::tiledBacking()
@@ -1304,9 +1352,9 @@ void PlatformCALayer::drawLayerContents(GraphicsContext& graphicsContext, WebCor
         if (graphicsContext.hasPlatformContext()) {
             platformContextSaver.emplace(graphicsContext);
 #if PLATFORM(IOS_FAMILY)
-            CGContextRef context = graphicsContext.platformContext();
+            RetainPtr context = graphicsContext.platformContext();
             WKSetCurrentGraphicsContext(context);
-            fontAntialiasingState.emplace(context, !![platformCALayer->platformLayer() isOpaque]);
+            fontAntialiasingState.emplace(context, !![protect(platformCALayer->platformLayer()) isOpaque]);
             fontAntialiasingState->setup([WAKWindow hasLandscapeOrientation]);
 #endif
         }
@@ -1381,7 +1429,7 @@ AVPlayerLayer *PlatformCALayerCocoa::avPlayerLayer() const
     if (layerType() != PlatformCALayer::LayerType::LayerTypeAVPlayerLayer)
         return nil;
 
-    if ([platformLayer() isKindOfClass:PAL::getAVPlayerLayerClassSingleton()])
+    if ([protect(platformLayer()) isKindOfClass:PAL::getAVPlayerLayerClassSingleton()])
         return static_cast<AVPlayerLayer *>(platformLayer());
 
     if (RetainPtr layer = dynamic_objc_cast<WebVideoContainerLayer>(platformLayer()))

@@ -12,9 +12,11 @@
 #define LIBANGLE_RENDERER_METAL_MTL_RENDER_UTILS_H_
 
 #import <Metal/Metal.h>
+#include <array>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "common/SimpleMutex.h"
 #include "libANGLE/angletypes.h"
 #include "libANGLE/renderer/metal/RenderTargetMtl.h"
 #include "libANGLE/renderer/metal/mtl_command_buffer.h"
@@ -98,6 +100,21 @@ struct ColorBlitParams : public BlitParams
     bool unpackUnmultiplyAlpha  = false;
     bool transformLinearToSrgb  = false;
     bool dstLuminance           = false;
+
+    // Multiplanar NV12 source: `src` is the luma (R8) plane, `srcYUVChroma` the chroma (RG8) plane,
+    // and `yuvMatrix` the row-major YCbCr->RGB matrix applied in the shader.
+    bool srcIsYUV = false;
+    TextureRef srcYUVChroma;
+    std::array<float, 12> yuvMatrix{};
+    // Scale from the normalized luma texture coordinates to the normalized chroma texture
+    // coordinates, in the axes of the source textures: luma size / (2 * chroma size).
+    std::array<float, 2> yuvChromaTexCoordScale = {1.0f, 1.0f};
+
+    // Source orientation, applied to the normalized source texture coordinates after the source
+    // rectangle and unpackFlipY: invert y, then invert x, then swap x and y.
+    bool srcInvertX = false;
+    bool srcInvertY = false;
+    bool srcSwapXY  = false;
 };
 
 struct DepthStencilBlitParams : public BlitParams
@@ -242,26 +259,30 @@ class ColorBlitUtils final : angle::NonCopyable
     struct ShaderKey
     {
         int sourceTextureType        = 0;
-        uint32_t numColorAttachments : 29;
+        uint32_t numColorAttachments : 28;
         uint32_t unmultiplyAlpha : 1;
         uint32_t premultiplyAlpha : 1;
         uint32_t transformLinearToSrgb : 1;
+        uint32_t srcIsYUV : 1;
         ShaderKey()
             : numColorAttachments(0),
               unmultiplyAlpha(false),
               premultiplyAlpha(false),
-              transformLinearToSrgb(false)
+              transformLinearToSrgb(false),
+              srcIsYUV(false)
         {}
         ShaderKey(int sourceTextureType,
                   uint32_t numColorAttachments,
                   bool unmultiplyAlpha,
                   bool premultiplyAlpha,
-                  bool transformLinearToSrgb)
+                  bool transformLinearToSrgb,
+                  bool srcIsYUV)
             : sourceTextureType(sourceTextureType),
               numColorAttachments(numColorAttachments),
               unmultiplyAlpha(unmultiplyAlpha != premultiplyAlpha ? unmultiplyAlpha : false),
               premultiplyAlpha(unmultiplyAlpha != premultiplyAlpha ? premultiplyAlpha : false),
-              transformLinearToSrgb(transformLinearToSrgb)
+              transformLinearToSrgb(transformLinearToSrgb),
+              srcIsYUV(srcIsYUV)
         {}
         bool operator==(const ShaderKey &other) const
         {
@@ -269,7 +290,8 @@ class ColorBlitUtils final : angle::NonCopyable
                    numColorAttachments == other.numColorAttachments &&
                    unmultiplyAlpha == other.unmultiplyAlpha &&
                    premultiplyAlpha == other.premultiplyAlpha &&
-                   transformLinearToSrgb == other.transformLinearToSrgb;
+                   transformLinearToSrgb == other.transformLinearToSrgb &&
+                   srcIsYUV == other.srcIsYUV;
         }
         struct Hash
         {
@@ -277,7 +299,7 @@ class ColorBlitUtils final : angle::NonCopyable
             {
                 return angle::HashMultiple(k.sourceTextureType, k.numColorAttachments,
                                            k.unmultiplyAlpha, k.premultiplyAlpha,
-                                           k.transformLinearToSrgb);
+                                           k.transformLinearToSrgb, k.srcIsYUV);
             }
         };
     };
@@ -474,14 +496,30 @@ class VisibilityResultUtils final : angle::NonCopyable
                                           const BufferRef &finalResultBuf);
 
   private:
+    class ShaderCache final : angle::NonCopyable
+    {
+      public:
+        ShaderCache()  = default;
+        ~ShaderCache() = default;
+
+        angle::Result getShader(ContextMtl *contextMtl,
+                                bool keepOldValue,
+                                angle::ObjCPtr<id<MTLFunction>> *outShader);
+
+      private:
+        // Visibility combination compute shaders:
+        // - 0: This compute shader only combines the new values and discard old value.
+        // - 1: This compute shader keep the old value and combines with new values.
+        angle::SimpleMutex mMutex;
+        std::array<angle::ObjCPtr<id<MTLFunction>>, 2> mVisibilityResultCombineComputeShaders;
+    };
+
     angle::Result getVisibilityResultCombinePipeline(
         ContextMtl *contextMtl,
         bool keepOldValue,
         angle::ObjCPtr<id<MTLComputePipelineState>> *outComputePipeline);
-    // Visibility combination compute shaders:
-    // - 0: This compute shader only combines the new values and discard old value.
-    // - 1: This compute shader keep the old value and combines with new values.
-    std::array<angle::ObjCPtr<id<MTLFunction>>, 2> mVisibilityResultCombineComputeShaders;
+
+    ShaderCache mShaderCache;
 };
 
 // Util class for handling mipmap generation

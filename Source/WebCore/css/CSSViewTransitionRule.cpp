@@ -34,6 +34,7 @@
 #include "CSSTokenizer.h"
 #include "CSSValueList.h"
 #include "CSSValuePair.h"
+#include "CommonAtomStrings.h"
 #include "MutableStyleProperties.h"
 #include "StyleProperties.h"
 #include "StylePropertiesInlines.h"
@@ -41,32 +42,29 @@
 
 namespace WebCore {
 
-static std::optional<ViewTransitionNavigation> NODELETE toViewTransitionNavigationEnum(RefPtr<CSSValue> navigation)
+static std::optional<ViewTransitionNavigation> toViewTransitionNavigationEnum(RefPtr<CSSValue> navigation)
 {
     RefPtr keywordValue = dynamicDowncast<CSSKeywordValue>(navigation);
     if (!keywordValue)
         return std::nullopt;
 
-    if (keywordValue->valueID() == CSSValueAuto)
+    if (keywordValue->valueID() == CSSValueID::Auto)
         return ViewTransitionNavigation::Auto;
     return ViewTransitionNavigation::None;
 }
 
-StyleRuleViewTransition::StyleRuleViewTransition(Ref<StyleProperties>&& properties)
+StyleRuleViewTransition::StyleRuleViewTransition(Ref<StyleProperties>&& propertiesMoveIn)
     : StyleRuleBase(StyleRuleType::ViewTransition)
 {
-    m_navigation = toViewTransitionNavigationEnum(properties->getPropertyCSSValue(CSSPropertyNavigation));
+    const Ref properties = WTF::move(propertiesMoveIn);
+    m_navigation = toViewTransitionNavigationEnum(properties->getPropertyCSSValue(CSSPropertyID::Navigation));
 
-    if (auto value = properties->getPropertyCSSValue(CSSPropertyTypes)) {
+    if (auto value = properties->getPropertyCSSValue(CSSPropertyID::Types)) {
         m_explicitlySetTypes = true;
 
         auto processSingleValue = [&](const CSSValue& currentValue) {
-            if (RefPtr customIdentValue = dynamicDowncast<CSSCustomIdentValue>(currentValue)) {
-                // ident() is invalid in descriptors (https://github.com/w3c/csswg-drafts/issues/12219),
-                // so only plain identifiers apply.
-                if (auto* resolved = std::get_if<AtomString>(&customIdentValue->customIdent().value))
-                    m_types.append(*resolved);
-            }
+            if (RefPtr customIdentValue = dynamicDowncast<CSSCustomIdentValue>(currentValue))
+                m_types.append(customIdentValue->customIdent().value);
         };
         if (auto* list = dynamicDowncast<CSSValueList>(*value)) {
             for (Ref currentValue : *list)
@@ -136,8 +134,8 @@ AtomString CSSViewTransitionRule::navigation() const
     if (!m_viewTransitionRule->navigation())
         return emptyAtom();
     if (*m_viewTransitionRule->navigation() == ViewTransitionNavigation::Auto)
-        return "auto"_s;
-    return "none"_s;
+        return autoAtom();
+    return noneAtom();
 }
 
 void CSSViewTransitionRule::reattach(StyleRuleBase& rule)

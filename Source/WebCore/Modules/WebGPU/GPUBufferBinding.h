@@ -25,21 +25,23 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUBuffer.h"
 #include "GPUIntegralTypes.h"
-#include "WebGPUBufferBinding.h"
+#include <WebCore/WebGPUCppAPI.h>
 #include <optional>
 #include <wtf/Ref.h>
 
 namespace WebCore {
 
 struct GPUBufferBinding {
-    WebGPU::BufferBinding convertToBacking() const
+    ::WebGPU::BufferBinding convertToBacking() const
     {
         return {
-            buffer->backing(),
-            offset,
-            size,
+            .buffer = buffer->backing(),
+            .offset = offset,
+            .size = size,
         };
     }
 
@@ -49,3 +51,5 @@ struct GPUBufferBinding {
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

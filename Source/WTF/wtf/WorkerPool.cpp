@@ -77,7 +77,7 @@ public:
     }
 
     // Called with the lock held.
-    void NODELETE threadIsStopping(const AbstractLocker&) final
+    NODELETE void threadIsStopping(const AbstractLocker&) final
     {
         ASSERT(m_pool);
         m_pool->m_numberOfActiveWorkers--;
@@ -90,7 +90,7 @@ public:
         return Ref { *m_pool }->shouldSleep(locker);
     }
 
-    ASCIILiteral NODELETE name() const final
+    NODELETE ASCIILiteral name() const final
     {
         ASSERT(m_pool);
         return m_pool->name();
@@ -120,7 +120,7 @@ WorkerPool::~WorkerPool()
             m_tasks.append(nullptr); // Use null task to indicate that we want the thread to terminate.
         m_condition->notifyAll(locker);
     }
-    for (auto& worker : m_workers)
+    for (Ref worker : m_workers)
         worker->finalize();
     ASSERT(!m_numberOfActiveWorkers);
 }

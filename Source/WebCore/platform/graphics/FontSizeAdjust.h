@@ -43,7 +43,7 @@ struct FontSizeAdjust {
         IcHeight
     };
 
-    std::optional<float> resolve(float computedSize, const FontMetrics& fontMetrics) const
+    std::optional<float> aspectValue(float computedSize, const FontMetrics& fontMetrics) const
     {
         std::optional<float> metricValue;
         switch (metric) {
@@ -56,7 +56,8 @@ struct FontSizeAdjust {
         // FIXME: Are ic-height and ic-width the same? Gecko treats them the same.
         case FontSizeAdjust::Metric::IcWidth:
         case FontSizeAdjust::Metric::IcHeight:
-            metricValue = fontMetrics.ideogramWidth();
+            // Like the ic unit, use 1em (the computed size) when the font has no U+6C34 glyph to measure.
+            metricValue = fontMetrics.ideogramWidth().value_or(computedSize);
             break;
         case FontSizeAdjust::Metric::ExHeight:
         default:
@@ -68,9 +69,24 @@ struct FontSizeAdjust {
             : std::nullopt;
     }
 
+    float adjustedFontSize(float size, const FontMetrics& fontMetrics) const
+    {
+        ASSERT(value && *value > 0);
+        // FIXME: The behavior for missing metrics has yet to be defined.
+        // https://github.com/w3c/csswg-drafts/issues/6384
+        auto fontAspectValue = aspectValue(size, fontMetrics);
+        return fontAspectValue ? size * (*value / *fontAspectValue) : size;
+    }
+
     bool isNone() const { return !value && type != ValueType::FromFont; }
     bool isFromFont() const { return type == ValueType::FromFont; }
     bool shouldResolveFromFont() const { return isFromFont() && !value; }
+
+    void resolveFromFontIfNeeded(float computedSize, const FontMetrics& fontMetrics)
+    {
+        if (shouldResolveFromFont())
+            value = aspectValue(computedSize, fontMetrics);
+    }
 
     Metric metric { Metric::ExHeight };
     ValueType type { ValueType::Number };

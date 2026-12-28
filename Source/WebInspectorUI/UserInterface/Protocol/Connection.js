@@ -69,14 +69,40 @@ InspectorBackend.Connection = class InspectorBackendConnection
         this._provisionalMessages = [];
     }
 
+    dispatchProvisionalMessagesOfDestroyedTarget(filter)
+    {
+        console.assert(this.target && this.target.isProvisional);
+        let messages = this._provisionalMessages;
+        this._provisionalMessages = [];
+        for (let message of messages) {
+            let messageObject = typeof message === "string" ? JSON.parse(message) : message;
+            if (filter(messageObject))
+                this.dispatch(messageObject);
+        }
+    }
+
     dispatch(message)
     {
+        if (this.target?.isDestroyed)
+            return;
+
         let messageObject = typeof message === "string" ? JSON.parse(message) : message;
 
         if ("id" in messageObject)
             this._dispatchResponse(messageObject);
         else
             this._dispatchEvent(messageObject);
+    }
+
+    close()
+    {
+        if (this._pendingResponses.size) {
+            let pendingSequenceIds = Array.from(this._pendingResponses.keys());
+            setTimeout(() => {
+                for (let sequenceId of pendingSequenceIds)
+                    this._dispatchTargetDestroyedResponse(sequenceId);
+            });
+        }
     }
 
     runAfterPendingDispatches(callback)
@@ -100,10 +126,7 @@ InspectorBackend.Connection = class InspectorBackendConnection
 
     _dispatchResponse(messageObject)
     {
-        console.assert(this._pendingResponses.size >= 0);
-
-        if (messageObject.error && messageObject.error.code !== -32_000)
-            console.error("Request with id = " + messageObject["id"] + " failed. " + JSON.stringify(messageObject.error));
+        console.assert(!messageObject.error || messageObject.error.code === -32_000, "Request with id = " + messageObject["id"] + " failed. " + JSON.stringify(messageObject.error));
 
         let sequenceId = messageObject["id"];
         console.assert(this._pendingResponses.has(sequenceId), sequenceId, this._target ? this._target.identifier : "(unknown)", this._pendingResponses);
@@ -111,31 +134,27 @@ InspectorBackend.Connection = class InspectorBackendConnection
         let responseData = this._pendingResponses.take(sequenceId) || {};
         let {request, command, callback, promise} = responseData;
 
-        let processingStartTimestamp = performance.now();
-        for (let tracer of InspectorBackend.activeTracers)
-            tracer.logWillHandleResponse(this, messageObject);
+        InspectorBackend.logProtocolMessage(this, InspectorBackend.ProtocolMessageType.Response, messageObject);
 
         InspectorBackend.currentDispatchState.request = request;
         InspectorBackend.currentDispatchState.response = messageObject;
+        using clearCurrentDispatchStateAndFlush = new ScopeExit(() => {
+            InspectorBackend.currentDispatchState.request = null;
+            InspectorBackend.currentDispatchState.response = null;
 
-        if (typeof callback === "function")
+            if (this._deferredCallbacks.length && !this._pendingResponses.size)
+                this._flushPendingScripts();
+        });
+
+        if (typeof callback === "function") {
             this._dispatchResponseToCallback(command, request, messageObject, callback);
-        else if (typeof promise === "object")
+            return;
+        }
+        if (typeof promise === "object") {
             this._dispatchResponseToPromise(command, messageObject, promise);
-        else
-            console.error("Received a command response without a corresponding callback or promise.", messageObject, command);
-
-        InspectorBackend.currentDispatchState.request = null;
-        InspectorBackend.currentDispatchState.response = null;
-
-        let processingTime = (performance.now() - processingStartTimestamp).toFixed(3);
-        let roundTripTime = (processingStartTimestamp - responseData.sendRequestTimestamp).toFixed(3);
-
-        for (let tracer of InspectorBackend.activeTracers)
-            tracer.logDidHandleResponse(this, messageObject, {rtt: roundTripTime, dispatch: processingTime});
-
-        if (this._deferredCallbacks.length && !this._pendingResponses.size)
-            this._flushPendingScripts();
+            return;
+        }
+        console.assert(false, "Received a command response without a corresponding callback or promise.", messageObject, command);
     }
 
     _dispatchResponseToCallback(command, requestObject, responseObject, callback)
@@ -164,6 +183,21 @@ InspectorBackend.Connection = class InspectorBackendConnection
             resolve(messageObject["result"]);
     }
 
+    _dispatchTargetDestroyedResponse(sequenceId)
+    {
+        // Commands may be sent without awaiting a response. Mark the rejection as handled
+        // without changing what callers awaiting the original promise receive.
+        this._pendingResponses.get(sequenceId)?.promise?.promise.catch(() => {});
+
+        this._dispatchResponse({
+            id: sequenceId,
+            error: {
+                code: -32_000,
+                message: "Target was destroyed.",
+            },
+        });
+    }
+
     _dispatchEvent(messageObject)
     {
         let qualifiedName = messageObject.method;
@@ -177,31 +211,29 @@ InspectorBackend.Connection = class InspectorBackendConnection
 
         let agent = this._target._agents[domainName];
         if (!agent) {
-            console.error(`Protocol Error: Attempted to dispatch method '${qualifiedName}' for non-existing domain '${domainName}'`, messageObject);
+            console.assert(false, qualifiedName, domainName, messageObject);
             return;
         }
 
         let dispatcher = agent._dispatcher;
         if (!dispatcher) {
-            console.error(`Protocol Error: Missing dispatcher for domain '${domainName}', for event '${qualifiedName}'`, messageObject);
+            console.assert(false, domainName, qualifiedName, messageObject);
             return;
         }
 
         let event = agent._events[eventName];
         if (!event) {
-            console.error(`Protocol Error: Attempted to dispatch an unspecified method '${qualifiedName}'`, messageObject);
+            console.assert(false, qualifiedName, messageObject);
             return;
         }
 
         let handler = dispatcher[eventName];
         if (!handler) {
-            console.error(`Protocol Error: Attempted to dispatch an unimplemented method '${qualifiedName}'`, messageObject);
+            console.assert(false, qualifiedName, messageObject);
             return;
         }
 
-        let processingStartTimestamp = performance.now();
-        for (let tracer of InspectorBackend.activeTracers)
-            tracer.logWillHandleEvent(this, messageObject);
+        InspectorBackend.logProtocolMessage(this, InspectorBackend.ProtocolMessageType.Event, messageObject);
 
         InspectorBackend.currentDispatchState.event = messageObject;
 
@@ -209,17 +241,12 @@ InspectorBackend.Connection = class InspectorBackendConnection
             let params = messageObject.params || {};
             handler.apply(dispatcher, event._parameterNames.map((name) => params[name]));
         } catch (e) {
-            for (let tracer of InspectorBackend.activeTracers)
-                tracer.logFrontendException(this, messageObject, e);
+            InspectorBackend.logProtocolMessage(this, InspectorBackend.ProtocolMessageType.Exception, messageObject, e);
 
             WI.reportInternalError(e, {"cause": `An uncaught exception was thrown while handling event: ${qualifiedName}`});
         }
 
         InspectorBackend.currentDispatchState.event = null;
-
-        let processingDuration = (performance.now() - processingStartTimestamp).toFixed(3);
-        for (let tracer of InspectorBackend.activeTracers)
-            tracer.logDidHandleEvent(this, messageObject, {dispatch: processingDuration});
     }
 
     _sendCommandToBackendWithCallback(command, parameters, callback)
@@ -235,9 +262,6 @@ InspectorBackend.Connection = class InspectorBackendConnection
             messageObject["params"] = parameters;
 
         let responseData = {command, request: messageObject, callback};
-
-        if (InspectorBackend.activeTracer)
-            responseData.sendRequestTimestamp = performance.now();
 
         this._pendingResponses.set(sequenceId, responseData);
         this._sendMessageToBackend(messageObject);
@@ -255,25 +279,25 @@ InspectorBackend.Connection = class InspectorBackendConnection
         if (!isEmptyObject(parameters))
             messageObject["params"] = parameters;
 
-        let responseData = {command, request: messageObject};
-
-        if (InspectorBackend.activeTracer)
-            responseData.sendRequestTimestamp = performance.now();
-
-        let responsePromise = new Promise(function(resolve, reject) {
-            responseData.promise = {resolve, reject};
-        });
+        let response = Promise.withResolvers();
+        let responseData = {command, request: messageObject, promise: response};
 
         this._pendingResponses.set(sequenceId, responseData);
         this._sendMessageToBackend(messageObject);
 
-        return responsePromise;
+        return response.promise;
     }
 
     _sendMessageToBackend(messageObject)
     {
-        for (let tracer of InspectorBackend.activeTracers)
-            tracer.logFrontendRequest(this, messageObject);
+        InspectorBackend.logProtocolMessage(this, InspectorBackend.ProtocolMessageType.Request, messageObject);
+
+        if (this.target?.isDestroyed) {
+            setTimeout(() => {
+                this._dispatchTargetDestroyedResponse(messageObject.id);
+            });
+            return;
+        }
 
         this.sendMessageToBackend(JSON.stringify(messageObject));
     }

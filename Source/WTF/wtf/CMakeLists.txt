@@ -30,7 +30,6 @@ set(WTF_PUBLIC_HEADERS
     BloomFilter.h
     BooleanLattice.h
     Borrow.h
-    BorrowedBytes.h
     Box.h
     BoxPtr.h
     Brigand.h
@@ -91,7 +90,7 @@ set(WTF_PUBLIC_HEADERS
     EnumSet.h
     EnumTraits.h
     EnumeratedArray.h
-    Expected.h
+    EscapableByteSpan.h
     ExperimentalFeatureNames.h
     ExportMacros.h
     FailureAction.h
@@ -117,13 +116,11 @@ set(WTF_PUBLIC_HEADERS
     FunctionPtr.h
     FunctionTraits.h
     GenerationalSet.h
-    GenericHashKey.h
     GenericTimeMixin.h
     GetPtr.h
     GlobalVersion.h
     GraphNodeWorklist.h
     GraphOrdering.h
-    GregorianDateTime.h
     HashCountedSet.h
     HashFunctions.h
     HashIterators.h
@@ -158,8 +155,10 @@ set(WTF_PUBLIC_HEADERS
     JSValueMalloc.h
     KeyValuePair.h
     LEBDecoder.h
+    LEBEncoder.h
     LLVMProfilingUtils.h
     Language.h
+    LayeredHashMap.h
     LazyRef.h
     LazyUniqueRef.h
     LikelyDenseUnsignedIntegerSet.h
@@ -197,9 +196,8 @@ set(WTF_PUBLIC_HEADERS
     MemoryFootprint.h
     MemoryPressureHandler.h
     MessageQueue.h
-    MetaAllocator.h
-    MetaAllocatorHandle.h
     MmapSpan.h
+    MonotonicObjectIdentifier.h
     MonotonicTime.h
     module.modulemap
     NakedPtr.h
@@ -209,6 +207,7 @@ set(WTF_PUBLIC_HEADERS
     NoLock.h
     NoTailCalls.h
     NoVirtualDestructorBase.h
+    NonEscapableBorrow.h
     Nonallocatable.h
     Noncopyable.h
     Nonmovable.h
@@ -243,6 +242,7 @@ set(WTF_PUBLIC_HEADERS
     ParallelJobsOpenMP.h
     ParallelVectorIterator.h
     ParkingLot.h
+    PlainGregorianDateTime.h
     Platform.h
     PlatformCallingConventions.h
     PlatformCPU.h
@@ -305,7 +305,6 @@ set(WTF_PUBLIC_HEADERS
     SchedulePair.h
     Scope.h
     ScopedLambda.h
-    ScopedLeakSanitizerDisabler.h
     ScopedPrintStream.h
     Seconds.h
     SegmentedVector.h
@@ -358,7 +357,7 @@ set(WTF_PUBLIC_HEADERS
     StructDump.h
     SuspendableWorkQueue.h
     SwiftBridging.h
-    SwiftCXXThunk.h
+    SwiftClosureSupport.h
     SynchronizedFixedQueue.h
     SystemFree.h
     SystemMalloc.h
@@ -390,8 +389,10 @@ set(WTF_PUBLIC_HEADERS
     TranslatedProcess.h
     TriState.h
     TypeCasts.h
+    TypeSwitch.h
     TypeTraits.h
     URL.h
+    URLEscapeSequences.h
     URLHelpers.h
     URLHash.h
     URLParser.h
@@ -413,6 +414,7 @@ set(WTF_PUBLIC_HEADERS
     VariantListOperations.h
     Vector.h
     VectorTraits.h
+    VersionedField.h
     WTFConfig.h
     WTFProcess.h
     WTFSemaphore.h
@@ -436,20 +438,6 @@ set(WTF_PUBLIC_HEADERS
     ZippedRange.h
     dtoa.h
 
-    dragonbox/dragonbox.h
-    dragonbox/dragonbox_to_chars.h
-    dragonbox/ieee754_format.h
-
-    dragonbox/detail/bits.h
-    dragonbox/detail/cache_holder.h
-    dragonbox/detail/decimal_fp.h
-    dragonbox/detail/div.h
-    dragonbox/detail/log.h
-    dragonbox/detail/policy.h
-    dragonbox/detail/policy_holder.h
-    dragonbox/detail/util.h
-    dragonbox/detail/wuint.h
-
     dtoa/bignum-dtoa.h
     dtoa/bignum.h
     dtoa/cached-powers.h
@@ -467,6 +455,8 @@ set(WTF_PUBLIC_HEADERS
     persistence/PersistentDecoder.h
     persistence/PersistentEncoder.h
 
+    posix/POSIXExtras.h
+
     simde/simde.h
     simde/arm/neon.h
     simde/arm/sve.h
@@ -483,7 +473,6 @@ set(WTF_PUBLIC_HEADERS
     text/AtomStringTable.h
     text/Base64.h
     text/CString.h
-    text/CStringView.h
     text/CharacterProperties.h
     text/CodePointIterator.h
     text/ConversionMode.h
@@ -510,6 +499,8 @@ set(WTF_PUBLIC_HEADERS
     text/StringHasherInlines.h
     text/SuperFastHash.h
     text/StringImpl.h
+    text/StringImplFunctions.h
+    text/StringImplMallocWithBackgroundPrefault.h
     text/StringParsingBuffer.h
     text/StringSearch.h
     text/StringToIntegerConversion.h
@@ -520,8 +511,10 @@ set(WTF_PUBLIC_HEADERS
     text/TextBreakIteratorInternalICU.h
     text/TextPosition.h
     text/TextStream.h
+    text/UTF8CStringView.h
     text/UTF8ConversionError.h
     text/UniquedStringImpl.h
+    text/UniquedStringTable.h
     text/WTFString.h
 
     text/icu/TextBreakIteratorICU.h
@@ -535,6 +528,7 @@ set(WTF_PUBLIC_HEADERS
 
     unicode/CharacterNames.h
     unicode/Collator.h
+    unicode/ListFormatter.h
     unicode/UTF8Conversion.h
 
     unicode/icu/ICUHelpers.h
@@ -576,7 +570,6 @@ set(WTF_SOURCES
     FileSystem.cpp
     FunctionDispatcher.cpp
     GlobalVersion.cpp
-    GregorianDateTime.cpp
     HashTable.cpp
     HexNumber.cpp
     Int128.cpp
@@ -594,7 +587,6 @@ set(WTF_SOURCES
     MallocCommon.cpp
     MediaTime.cpp
     MemoryPressureHandler.cpp
-    MetaAllocator.cpp
     MonotonicTime.cpp
     NativePromise.cpp
     NumberOfCores.cpp
@@ -604,6 +596,7 @@ set(WTF_SOURCES
     ParallelHelperPool.cpp
     ParallelJobsGeneric.cpp
     ParkingLot.cpp
+    PlainGregorianDateTime.cpp
     PreciseSum.cpp
     PrintStream.cpp
     ProcessPrivilege.cpp
@@ -639,6 +632,7 @@ set(WTF_SOURCES
     TimeZone.cpp
     TimingScope.cpp
     URL.cpp
+    URLEscapeSequences.cpp
     URLHelpers.cpp
     URLParser.cpp
     UUID.cpp
@@ -654,9 +648,8 @@ set(WTF_SOURCES
     WordLock.cpp
     WorkQueue.cpp
     WorkerPool.cpp
+    Zmij.cpp
     dtoa.cpp
-
-    dragonbox/dragonbox_to_chars.cpp
 
     dtoa/bignum-dtoa.cc
     dtoa/bignum.cc
@@ -674,10 +667,10 @@ set(WTF_SOURCES
     text/ASCIILiteral.cpp
     text/AtomString.cpp
     text/AtomStringImpl.cpp
-    text/AtomStringTable.cpp
+    text/AtomStrings.cpp
     text/Base64.cpp
     text/CString.cpp
-    text/CStringView.cpp
+    text/CharacterProperties.cpp
     text/ExternalStringImpl.cpp
     text/LineEnding.cpp
     text/StringBuffer.cpp
@@ -685,11 +678,13 @@ set(WTF_SOURCES
     text/StringBuilderJSON.cpp
     text/StringCommon.cpp
     text/StringImpl.cpp
+    text/StringImplFunctions.cpp
     text/StringView.cpp
     text/SymbolImpl.cpp
     text/SymbolRegistry.cpp
     text/TextBreakIterator.cpp
     text/TextStream.cpp
+    text/UTF8CStringView.cpp
     text/UniquedStringImpl.cpp
     text/WTFString.cpp
 
@@ -706,6 +701,7 @@ set(WTF_SOURCES
 
     unicode/icu/CollatorICU.cpp
     unicode/icu/ICUHelpers.cpp
+    unicode/icu/ListFormatterICU.cpp
 )
 
 if (WIN32)
@@ -741,18 +737,20 @@ elseif (APPLE)
         cocoa/TypeCastsCocoa.h
         cocoa/VectorCocoa.h
 
+        darwin/DarwinExtras.h
         darwin/DispatchExtras.h
         darwin/DispatchOSObject.h
         darwin/LibraryPathDiagnostics.h
+        darwin/MachOExtras.h
         darwin/NetworkOSObject.h
         darwin/OSLogPrintStream.h
         darwin/TypeCastsOSObject.h
         darwin/WeakLinking.h
+        darwin/WebKitReasonCode.h
         darwin/XPCExtras.h
         darwin/XPCObjectPtr.h
 
         spi/cf/CFBundleSPI.h
-        spi/cf/CFPrivSPI.h
         spi/cf/CFRunLoopSPI.h
         spi/cf/CFStringSPI.h
 
@@ -793,6 +791,7 @@ elseif (APPLE)
 elseif (CMAKE_SYSTEM_NAME MATCHES "Linux")
     list(APPEND WTF_PUBLIC_HEADERS
         linux/CurrentProcessMemoryStatus.h
+        linux/HighPriorityThreads.h
         linux/ProcessMemoryFootprint.h
     )
 endif ()
@@ -800,8 +799,8 @@ endif ()
 set(WTF_PRIVATE_INCLUDE_DIRECTORIES
     "${CMAKE_BINARY_DIR}"
     "${WTF_DERIVED_SOURCES_DIR}"
-    "${WTF_DIR}"
-    "${WTF_DIR}/wtf"
+    "$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:${WTF_DIR}>"
+    "$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:${WTF_DIR}/wtf>"
     "${WTF_DIR}/wtf/dtoa"
     "${WTF_DIR}/wtf/fast_float"
     "${WTF_DIR}/wtf/persistence"
@@ -828,6 +827,10 @@ if (ATOMICS_REQUIRE_LIBATOMIC)
     list(APPEND WTF_LIBRARIES atomic)
 endif ()
 
+if (USE_OPENSSL)
+    list(APPEND WTF_LIBRARIES OpenSSL::Crypto)
+endif ()
+
 if (COMPILER_IS_GCC_OR_CLANG)
     if (HAVE_STD_EXPERIMENTAL_FILESYSTEM)
         list(APPEND WTF_LIBRARIES stdc++fs)
@@ -836,14 +839,34 @@ endif ()
 
 set(WTF_INTERFACE_LIBRARIES WTF)
 set(WTF_INTERFACE_INCLUDE_DIRECTORIES ${WTF_FRAMEWORK_HEADERS_DIR})
-set(WTF_INTERFACE_DEPENDENCIES WTF_CopyHeaders)
+
+add_custom_command(
+    OUTPUT ${WTF_DERIVED_SOURCES_DIR}/wtf/text/AtomStrings.h ${WTF_HEADERS_DIR}/text/AtomStrings.h ${WTF_DERIVED_SOURCES_DIR}/AtomStringsData.h
+    MAIN_DEPENDENCY ${WTF_DIR}/wtf/text/AtomStrings.yaml
+    DEPENDS ${WTF_DIR}/Scripts/GenerateAtomStrings.rb
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${WTF_DERIVED_SOURCES_DIR}/wtf/text ${WTF_HEADERS_DIR}/text
+    COMMAND ${Ruby_EXECUTABLE} ${WTF_DIR}/Scripts/GenerateAtomStrings.rb --input ${WTF_DIR}/wtf/text/AtomStrings.yaml --header ${WTF_DERIVED_SOURCES_DIR}/wtf/text/AtomStrings.h --data ${WTF_DERIVED_SOURCES_DIR}/AtomStringsData.h
+    COMMAND ${CMAKE_COMMAND} -E copy ${WTF_DERIVED_SOURCES_DIR}/wtf/text/AtomStrings.h ${WTF_HEADERS_DIR}/text/AtomStrings.h
+    VERBATIM)
+add_custom_target(WTF_GenerateAtomStrings DEPENDS ${WTF_DERIVED_SOURCES_DIR}/wtf/text/AtomStrings.h ${WTF_HEADERS_DIR}/text/AtomStrings.h ${WTF_DERIVED_SOURCES_DIR}/AtomStringsData.h)
+set(WTF_INTERFACE_DEPENDENCIES WTF_CopyHeaders WTF_GenerateAtomStrings)
+set(WTF_DEPENDENCIES WTF_GenerateAtomStrings)
 
 WEBKIT_FRAMEWORK_DECLARE(WTF)
 WEBKIT_INCLUDE_CONFIG_FILES_IF_EXISTS()
 WEBKIT_ADD_TARGET_UNSAFE_BUFFER_WARNINGS(WTF)
 
 WEBKIT_COPY_FILES(WTF_CopyHeaders
-    PRUNE_STALE
+    DESTINATION ${WTF_HEADERS_DIR}
+    FILES ${WTF_PUBLIC_HEADERS}
+)
+
+# Targets that only depend on WTF_CopyHeaders (e.g. LLIntSettingsExtractor) include the generated AtomStrings.h too.
+add_dependencies(WTF_CopyHeaders WTF_GenerateAtomStrings)
+
+# module.modulemap's Core submodule has `umbrella "."`, and Swift imports the module on every
+# platform that builds Swift.
+WEBKIT_ADD_UMBRELLA_INVALIDATION_HEADER(WTF_CopyHeaders
     DESTINATION ${WTF_HEADERS_DIR}
     FILES ${WTF_PUBLIC_HEADERS}
 )
@@ -861,6 +884,81 @@ if (NOT APPLE AND SWIFT_REQUIRED)
     # an empty stub.
     file(MAKE_DIRECTORY "${WTF_HEADERS_DIR}/ios")
     file(WRITE "${WTF_HEADERS_DIR}/ios/WebCoreThread.h" "")
+endif ()
+
+if (SWIFT_REQUIRED)
+    target_sources(WTF PRIVATE
+        ${WTF_DIR}/wtf/Isolated.swift
+        ${WTF_DIR}/wtf/WTFCompletionHandler+Extras.swift
+        ${WTF_DIR}/wtf/WTFFunction+Extras.swift
+        ${WTF_DIR}/wtf/WTFVector+Extras.swift
+        ${WTF_DIR}/wtf/wtf.swift
+        ${WTF_DIR}/wtf/text/WTFString+Extras.swift
+    )
+    if (APPLE)
+        target_sources(WTF PRIVATE
+            ${WTF_DIR}/wtf/WTFMainThread+Extras.swift
+            ${WTF_DIR}/wtf/cocoa/SoftLinking.swift
+        )
+    endif ()
+
+    # WTF's Swift exposes nothing to C++, so there is no interop header to generate.
+    set(WTF_SWIFT_TYPECHECK_SOURCES "")
+    WEBKIT_SETUP_SWIFT_AND_GENERATE_SWIFT_CPP_INTEROP_HEADER(WTF wtf
+        "${WTF_HEADERS_DIR}"
+        "WTFSwift-Generated.h")
+
+    webkit_target_add_swift_options(WTF
+        "-Xcc -I${WTF_FRAMEWORK_HEADERS_DIR}"
+        "-Xcc -I${bmalloc_FRAMEWORK_HEADERS_DIR}"
+        "-Xcc -I${CMAKE_BINARY_DIR}"
+    )
+
+    if (APPLE)
+        # Match the Swift flags WTF.xcconfig sets.
+        webkit_target_add_swift_options(WTF
+            "-enable-library-evolution"
+            "-library-level spi"
+        )
+    else ()
+        # On Apple platforms the interop macro already adds this; elsewhere WTF's
+        # Swift still extends its underlying module and needs it explicitly.
+        webkit_target_add_swift_options(WTF -import-underlying-module)
+    endif ()
+    if (NOT APPLE)
+        string(JSON _wtf_swift_arch GET "${WEBKIT_SWIFT_TARGET_INFO}" "target" "arch")
+        if (WIN32)
+            # The runtime library path has only the runtime's DLLs; the import and static libraries, and
+            # swiftrt.obj, are in the SDK. JavaScriptCore, which WTF's objects are linked into, has no Swift of
+            # its own, so the C++ linker links it and adds neither.
+            cmake_path(CONVERT "$ENV{SDKROOT}" TO_CMAKE_PATH_LIST _wtf_swift_sdkroot)
+            cmake_path(APPEND _wtf_swift_sdkroot usr lib swift windows ${_wtf_swift_arch} OUTPUT_VARIABLE _wtf_swift_library_dir)
+            set(_wtf_swiftrt_dir "${_wtf_swift_library_dir}")
+            set(_wtf_swiftrt swiftrt.obj)
+            # WTF's Swift imports headers that include <windows.h>, so its objects autolink the WinSDK overlay.
+            set(_wtf_swift_platform_libraries swiftWinSDK)
+        else ()
+            string(JSON _wtf_swift_library_dir GET "${WEBKIT_SWIFT_TARGET_INFO}" "paths" "runtimeLibraryPaths" 0)
+            set(_wtf_swiftrt_dir "${_wtf_swift_library_dir}/${_wtf_swift_arch}")
+            set(_wtf_swiftrt swiftrt.o)
+            set(_wtf_swift_platform_libraries)
+        endif ()
+        foreach (_wtf_swift_library IN ITEMS swiftCxxStdlib swiftCxx swift_Concurrency swiftCore ${_wtf_swift_platform_libraries})
+            find_library(WTF_${_wtf_swift_library}_LIBRARY ${_wtf_swift_library} PATHS "${_wtf_swift_library_dir}" NO_DEFAULT_PATH REQUIRED)
+            list(APPEND WTF_LIBRARIES "${WTF_${_wtf_swift_library}_LIBRARY}")
+        endforeach ()
+        # Unoptimized (-Onone) Swift code also uses the generic specializations in SwiftOnoneSupport.
+        find_library(WTF_swiftSwiftOnoneSupport_LIBRARY swiftSwiftOnoneSupport PATHS "${_wtf_swift_library_dir}" NO_DEFAULT_PATH REQUIRED)
+        list(APPEND WTF_LIBRARIES "$<$<CONFIG:Debug>:${WTF_swiftSwiftOnoneSupport_LIBRARY}>")
+        find_file(WTF_SWIFTRT_OBJECT ${_wtf_swiftrt} PATHS "${_wtf_swiftrt_dir}" NO_DEFAULT_PATH REQUIRED)
+        list(APPEND WTF_LIBRARIES "$<$<NOT:$<LINK_LANGUAGE:Swift>>:${WTF_SWIFTRT_OBJECT}>")
+    endif ()
+endif ()
+
+if (NOT MSVC)
+    set_source_files_properties(FastMalloc.cpp PROPERTIES
+        COMPILE_OPTIONS $<$<CONFIG:Debug>:-O3>
+        SKIP_PRECOMPILE_HEADERS ON)
 endif ()
 
 WEBKIT_FRAMEWORK(WTF)
@@ -897,6 +995,9 @@ file(COPY
 
 set(WTF_PREFERENCES
     ../Scripts/GeneratePreferences.rb
+    ../Scripts/GenerateSecurityFlags.rb
+
+    ../Scripts/Preferences/SecurityFlags.yaml
     ../Scripts/Preferences/UnifiedWebPreferences.yaml
 )
 

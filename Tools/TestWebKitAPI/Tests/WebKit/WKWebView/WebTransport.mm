@@ -23,38 +23,31 @@
  * THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#if PLATFORM(COCOA)
-
 #import "config.h"
 
-#import "Helpers/cocoa/HTTPServer.h"
+#if HAVE(WEBTRANSPORT)
+
 #import "Helpers/PlatformUtilities.h"
-#import "Helpers/cocoa/SiteIsolationUtilities.h"
 #import "Helpers/Test.h"
+#import "Helpers/Utilities.h"
+#import "Helpers/cocoa/HTTPServer.h"
+#import "Helpers/cocoa/HTTPServer/TestCertificates.h"
+#import "Helpers/cocoa/SiteIsolationUtilities.h"
 #import "Helpers/cocoa/TestNavigationDelegate.h"
 #import "Helpers/cocoa/TestUIDelegate.h"
 #import "Helpers/cocoa/TestWKWebView.h"
-#import "Helpers/Utilities.h"
 #import "Helpers/cocoa/WebTransportServer.h"
 #import <CommonCrypto/CommonDigest.h>
+#import <Network/Network.h>
 #import <WebKit/WKPreferencesPrivate.h>
+#import <WebKit/WKWebViewConfigurationPrivate.h>
 #import <WebKit/WKWebsiteDataStorePrivate.h>
 #import <WebKit/_WKInternalDebugFeature.h>
 #import <pal/spi/cocoa/NetworkSPI.h>
-#import <wtf/SoftLinking.h>
 #import <wtf/cocoa/TypeCastsCocoa.h>
 #import <wtf/spi/cocoa/SecuritySPI.h>
 #import <wtf/text/MakeString.h>
 #import <wtf/text/StringBuilder.h>
-
-SOFT_LINK_FRAMEWORK(Network)
-SOFT_LINK_MAY_FAIL(Network, nw_webtransport_metadata_set_local_draining, void, (nw_protocol_metadata_t metadata), (metadata))
-SOFT_LINK_MAY_FAIL(Network, nw_webtransport_metadata_get_session_closed, bool, (nw_protocol_metadata_t metadata), (metadata))
-SOFT_LINK_MAY_FAIL(Network, nw_webtransport_metadata_get_transport_mode, nw_webtransport_transport_mode_t, (nw_protocol_metadata_t metadata), (metadata))
-SOFT_LINK_MAY_FAIL(Network, nw_connection_abort_reads, void, (nw_connection_t connection, uint64_t error_code), (connection, error_code))
-SOFT_LINK_MAY_FAIL(Network, nw_connection_abort_writes, void, (nw_connection_t connection, uint64_t error_code), (connection, error_code))
-SOFT_LINK_MAY_FAIL(Network, nw_webtransport_metadata_set_remote_receive_error_handler, void, (nw_protocol_metadata_t metadata, nw_webtransport_receive_error_handler_t handler, dispatch_queue_t queue), (metadata, handler, queue))
-SOFT_LINK_MAY_FAIL(Network, nw_webtransport_metadata_set_remote_send_error_handler, void, (nw_protocol_metadata_t metadata, nw_webtransport_send_error_handler_t handler, dispatch_queue_t queue), (metadata, handler, queue))
 
 namespace TestWebKitAPI {
 
@@ -67,6 +60,8 @@ static void enableWebTransport(WKWebViewConfiguration *configuration)
             break;
         }
     }
+    preferences.fraudulentWebsiteWarningEnabled = NO;
+    configuration.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
 }
 
 static void validateChallenge(NSURLAuthenticationChallenge *challenge, uint16_t port)
@@ -75,14 +70,11 @@ static void validateChallenge(NSURLAuthenticationChallenge *challenge, uint16_t 
     EXPECT_NOT_NULL(challenge.protectionSpace.serverTrust);
     EXPECT_EQ(challenge.protectionSpace.port, port);
     EXPECT_WK_STREQ(challenge.protectionSpace.host, "127.0.0.1");
-    verifyCertificateAndPublicKey(challenge.protectionSpace.serverTrust);
+    EXPECT_TRUE([TestCertificates verifyCertificateAndPublicKeyOfTrust:challenge.protectionSpace.serverTrust]);
 }
 
 TEST(WebTransport, ClientBidirectional)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     WebTransportServer echoServer([](ConnectionGroup group) -> ConnectionTask {
         auto connection = co_await group.receiveIncomingConnection();
         auto request = co_await connection.awaitableReceiveBytes();
@@ -149,9 +141,6 @@ TEST(WebTransport, ClientBidirectional)
 
 TEST(WebTransport, ClientBidirectionalBYOB)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     WebTransportServer echoServer([](ConnectionGroup group) -> ConnectionTask {
         auto connection = co_await group.receiveIncomingConnection();
         auto request = co_await connection.awaitableReceiveBytes();
@@ -199,13 +188,12 @@ TEST(WebTransport, ClientBidirectionalBYOB)
 
 TEST(WebTransport, Datagram)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     WebTransportServer echoServer([](ConnectionGroup group) -> ConnectionTask {
         auto datagramConnection = group.createWebTransportConnection(ConnectionGroup::ConnectionType::Datagram);
-        auto request = co_await datagramConnection.awaitableReceiveBytes();
-        co_await datagramConnection.awaitableSend(WTF::move(request));
+        for (size_t i = 0; i < 5; ++i) {
+            auto request = co_await datagramConnection.awaitableReceiveBytes();
+            co_await datagramConnection.awaitableSend(WTF::move(request));
+        }
     });
 
     RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
@@ -235,31 +223,63 @@ TEST(WebTransport, Datagram)
         "    let g = t.createSendGroup();"
         "    await t.ready;"
         "    let w = t.datagrams.createWritable({ sendGroup : g }).getWriter();"
-        "    await w.write(new TextEncoder().encode(s));"
+        "    for (let i = 0; i < 5; ++i)"
+        "      await w.write(new TextEncoder().encode(s));"
         "    let r = t.datagrams.readable.getReader();"
         "    const { value, done } = await r.read();"
         "    await r.cancel();"
         "    const groupStats = await g.getStats();"
         "    t.close();"
         "    await w.closed;"
-        "    alert('successfully read ' + new TextDecoder().decode(value) + ', group sent ' + groupStats.bytesWritten + ' bytes, maxDatagramSize ' + t.datagrams.maxDatagramSize + ', reliability ' + t.reliability);"
+        "    alert('successfully read ' + new TextDecoder().decode(value) + ', group sent ' + groupStats.bytesWritten + ' bytes, reliability ' + t.reliability);"
         "  } catch (e) { alert('caught ' + e); }"
         "}; test();"
         "</script>",
         port];
     [webView loadHTMLString:html baseURL:[NSURL URLWithString:@"https://webkit.org/"]];
-    if (!canLoadnw_webtransport_metadata_get_transport_mode())
-        EXPECT_WK_STREQ([webView _test_waitForAlert], "successfully read abc, group sent 3 bytes, maxDatagramSize 65535, reliability pending");
-    else
-        EXPECT_WK_STREQ([webView _test_waitForAlert], "successfully read abc, group sent 3 bytes, maxDatagramSize 65535, reliability supports-unreliable");
+    EXPECT_WK_STREQ([webView _test_waitForAlert], "successfully read abc, group sent 15 bytes, reliability supports-unreliable");
     EXPECT_TRUE(challenged);
 }
 
+#if HAVE(WEBTRANSPORT_DATAGRAM_MAX_SIZE_HANDLER)
+TEST(WebTransport, MaxDatagramSize)
+{
+    WebTransportServer server([](ConnectionGroup group) -> ConnectionTask {
+        co_return;
+    });
+
+    RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
+    enableWebTransport(configuration.get());
+    RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration.get()]);
+    RetainPtr delegate = adoptNS([TestNavigationDelegate new]);
+    [webView setNavigationDelegate:delegate.get()];
+    __block uint16_t port = server.port();
+    delegate.get().didReceiveAuthenticationChallenge = ^(WKWebView *, NSURLAuthenticationChallenge *challenge, void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
+        validateChallenge(challenge, port);
+        completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust]);
+    };
+
+    NSString *html = [NSString stringWithFormat:@""
+        "<script>async function test() {"
+        "  try {"
+        "    let t = new WebTransport('https://127.0.0.1:%d/');"
+        "    const initialMaxDatagramSize = t.datagrams.maxDatagramSize;"
+        "    await t.ready;"
+        "    while (t.datagrams.maxDatagramSize <= 1024)"
+        "      await new Promise(resolve => setTimeout(resolve, 10));"
+        "    t.close();"
+        "    alert('initial ' + initialMaxDatagramSize + ', updated ' + (t.datagrams.maxDatagramSize > 1024));"
+        "  } catch (e) { alert('caught ' + e); }"
+        "}; test();"
+        "</script>",
+        port];
+    [webView loadHTMLString:html baseURL:[NSURL URLWithString:@"https://webkit.org/"]];
+    EXPECT_WK_STREQ([webView _test_waitForAlert], "initial 1024, updated true");
+}
+#endif // HAVE(WEBTRANSPORT_DATAGRAM_MAX_SIZE_HANDLER)
+
 TEST(WebTransport, Unidirectional)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     WebTransportServer echoServer([](ConnectionGroup group) -> ConnectionTask {
         auto connection = co_await group.receiveIncomingConnection();
         auto request = co_await connection.awaitableReceiveBytes();
@@ -305,11 +325,100 @@ TEST(WebTransport, Unidirectional)
     EXPECT_TRUE(challenged);
 }
 
+TEST(WebTransport, ServerStreamsWithSeparateFin)
+{
+    constexpr unsigned streamCount = 8;
+
+    WebTransportServer server([&](ConnectionGroup group) -> ConnectionTask {
+        auto connection = co_await group.receiveIncomingConnection();
+        co_await connection.awaitableReceiveBytes();
+        Vector<Connection> streams;
+        for (unsigned i = 0; i < streamCount; i++) {
+            auto stream = group.createWebTransportConnection(ConnectionGroup::ConnectionType::Unidirectional);
+            co_await stream.awaitableSend("abc"_str, false);
+            co_await stream.awaitableSend(Vector<uint8_t> { }, true);
+            streams.append(WTF::move(stream));
+        }
+    }, nullptr, WebTransportServer::Protocol::H2);
+
+    RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
+    enableWebTransport(configuration.get());
+    RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration.get()]);
+    RetainPtr delegate = adoptNS([TestNavigationDelegate new]);
+    [delegate allowAnyTLSCertificate];
+    [webView setNavigationDelegate:delegate.get()];
+
+    NSString *html = [NSString stringWithFormat:@""
+        "<script>async function test() {"
+        "  try {"
+        "    let t = new WebTransport('https://127.0.0.1:%d/');"
+        "    await t.ready;"
+        "    let c = await t.createUnidirectionalStream();"
+        "    let w = c.getWriter();"
+        "    await w.write(new TextEncoder().encode('go'));"
+        "    await w.close();"
+        "    let closed = 0, errors = 0, firstError = '';"
+        "    async function readToEnd(s) {"
+        "      let r = s.getReader();"
+        "      try {"
+        "        while (!(await r.read()).done) { }"
+        "        closed++;"
+        "      } catch (e) {"
+        "        errors++;"
+        "        if (!firstError) firstError = String(e);"
+        "      }"
+        "    }"
+        "    let sr = t.incomingUnidirectionalStreams.getReader();"
+        "    let reads = [];"
+        "    for (let i = 0; i < %u; i++) {"
+        "      let { value: s } = await sr.read();"
+        "      reads.push(readToEnd(s));"
+        "    }"
+        "    await Promise.all(reads);"
+        "    t.close();"
+        "    alert('closed ' + closed + ', errors ' + errors + (firstError ? ', first error ' + firstError : ''));"
+        "  } catch (e) { alert('caught ' + e); }"
+        "}; test();"
+        "</script>",
+        server.port(), streamCount];
+    [webView loadHTMLString:html baseURL:[NSURL URLWithString:@"https://webkit.org/"]];
+    EXPECT_WK_STREQ([webView _test_waitForAlert], "closed 8, errors 0");
+}
+
+TEST(WebTransport, WebContentProcessCrashClosesSession)
+{
+    bool serverSawSessionEnd { false };
+    WebTransportServer server([&](ConnectionGroup group) -> ConnectionTask {
+        co_await group.awaitableFailure();
+        serverSawSessionEnd = true;
+    });
+
+    RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
+    enableWebTransport(configuration.get());
+    RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration.get()]);
+    RetainPtr delegate = adoptNS([TestNavigationDelegate new]);
+    [delegate allowAnyTLSCertificate];
+    [webView setNavigationDelegate:delegate.get()];
+
+    NSString *html = [NSString stringWithFormat:@""
+        "<script>async function test() {"
+        "  try {"
+        "    let t = new WebTransport('https://127.0.0.1:%d/');"
+        "    await t.ready;"
+        "    alert('connected');"
+        "  } catch (e) { alert('caught ' + e); }"
+        "}; test();"
+        "</script>",
+        server.port()];
+    [webView loadHTMLString:html baseURL:[NSURL URLWithString:@"https://webkit.org/"]];
+    EXPECT_WK_STREQ([webView _test_waitForAlert], "connected");
+
+    [webView _killWebContentProcessAndResetState];
+    EXPECT_TRUE(Util::runFor(&serverSawSessionEnd, 5_s));
+}
+
 TEST(WebTransport, ServerBidirectional)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     WebTransportServer echoServer([](ConnectionGroup group) -> ConnectionTask {
         auto connection = co_await group.receiveIncomingConnection();
         auto request = co_await connection.awaitableReceiveBytes();
@@ -357,9 +466,6 @@ TEST(WebTransport, ServerBidirectional)
 
 TEST(WebTransport, NetworkProcessCrash)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     WebTransportServer echoServer([](ConnectionGroup group) -> ConnectionTask {
         auto datagramConnection = group.createWebTransportConnection(ConnectionGroup::ConnectionType::Datagram);
         co_await datagramConnection.awaitableSend(@"abc");
@@ -529,7 +635,7 @@ TEST(WebTransport, NetworkProcessCrash)
 
     obj = [webView objectByCallingAsyncFunction:@"return await writeDatagram()" withArguments:@{ } error:&error];
     EXPECT_EQ(obj, nil);
-    EXPECT_NOT_NULL(error);
+    EXPECT_NULL(error);
     error = nil;
 
     obj = [webView objectByEvaluatingJavaScript:@"session.close()"];
@@ -538,9 +644,6 @@ TEST(WebTransport, NetworkProcessCrash)
 
 TEST(WebTransport, Worker)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     WebTransportServer transportServer([](ConnectionGroup group) -> ConnectionTask {
         auto connection = co_await group.receiveIncomingConnection();
         auto request = co_await connection.awaitableReceiveBytes();
@@ -585,11 +688,51 @@ TEST(WebTransport, Worker)
     EXPECT_WK_STREQ([webView _test_waitForAlert], "message from worker: successfully read abc");
 }
 
+#if HAVE(WEBTRANSPORT_DATAGRAM_MAX_SIZE_HANDLER)
+TEST(WebTransport, WorkerMaxDatagramSize)
+{
+    WebTransportServer transportServer([](ConnectionGroup group) -> ConnectionTask {
+        co_return;
+    });
+
+    auto mainHTML = "<script>"
+    "const worker = new Worker('worker.js');"
+    "worker.onmessage = (event) => {"
+    "  alert('message from worker: ' + event.data);"
+    "};"
+    "</script>"_s;
+
+    NSString *workerJS = [NSString stringWithFormat:@""
+        "async function test() {"
+        "  try {"
+        "    let t = new WebTransport('https://127.0.0.1:%d/');"
+        "    const initialMaxDatagramSize = t.datagrams.maxDatagramSize;"
+        "    await t.ready;"
+        "    while (t.datagrams.maxDatagramSize <= 1024)"
+        "      await new Promise(resolve => setTimeout(resolve, 10));"
+        "    t.close();"
+        "    self.postMessage('initial ' + initialMaxDatagramSize + ', updated ' + (t.datagrams.maxDatagramSize > 1024));"
+        "  } catch (e) { self.postMessage('caught ' + e); }"
+        "}; test();", transportServer.port()];
+
+    HTTPServer loadingServer({
+        { "/"_s, { mainHTML } },
+        { "/worker.js"_s, { { { "Content-Type"_s, "text/javascript"_s } }, workerJS } }
+    });
+
+    RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
+    enableWebTransport(configuration.get());
+    RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration.get()]);
+    RetainPtr delegate = adoptNS([TestNavigationDelegate new]);
+    [delegate allowAnyTLSCertificate];
+    [webView setNavigationDelegate:delegate.get()];
+    [webView loadRequest:loadingServer.request()];
+    EXPECT_WK_STREQ([webView _test_waitForAlert], "message from worker: initial 1024, updated true");
+}
+#endif // HAVE(WEBTRANSPORT_DATAGRAM_MAX_SIZE_HANDLER)
+
 TEST(WebTransport, WorkerAfterNetworkProcessCrash)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     WebTransportServer transportServer([](ConnectionGroup group) -> ConnectionTask {
         auto connection = co_await group.receiveIncomingConnection();
         auto request = co_await connection.awaitableReceiveBytes();
@@ -646,9 +789,6 @@ TEST(WebTransport, WorkerAfterNetworkProcessCrash)
 
 TEST(WebTransport, ServiceWorker)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     WebTransportServer datagramServer([](ConnectionGroup group) -> ConnectionTask {
         auto datagramConnection = group.createWebTransportConnection(ConnectionGroup::ConnectionType::Datagram);
         auto request = co_await datagramConnection.awaitableReceiveBytes();
@@ -718,9 +858,6 @@ TEST(WebTransport, ServiceWorker)
 
 TEST(WebTransport, CreateStreamsBeforeReady)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     WebTransportServer datagramServer([](ConnectionGroup group) -> ConnectionTask {
         auto datagramConnection = group.createWebTransportConnection(ConnectionGroup::ConnectionType::Datagram);
         auto request = co_await datagramConnection.awaitableReceiveBytes();
@@ -772,16 +909,8 @@ TEST(WebTransport, CreateStreamsBeforeReady)
     EXPECT_WK_STREQ([webView _test_waitForAlert], "successfully read abc");
 }
 
-// FIXME: Re-enable this test on iOS when rdar://161858543 is resolved.
-#if PLATFORM(MAC)
 TEST(WebTransport, CSP)
-#else
-TEST(WebTransport, DISABLED_CSP)
-#endif
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     WebTransportServer server([](ConnectionGroup group) -> ConnectionTask {
         co_return;
     });
@@ -817,17 +946,72 @@ TEST(WebTransport, DISABLED_CSP)
     EXPECT_WK_STREQ(runTest([NSString stringWithFormat:@"https://localhost:%d", server.port()].UTF8String), "ready");
 }
 
+TEST(WebTransport, AllowedNetworkHosts)
+{
+    WebTransportServer transportServer([](ConnectionGroup group) -> ConnectionTask {
+        co_return;
+    });
+
+    NSString *transportURL = [NSString stringWithFormat:@"https://127.0.0.1:%d/", transportServer.port()];
+
+    NSString *workerJS = [NSString stringWithFormat:@""
+        "async function test() {"
+        "  try {"
+        "    let t = new WebTransport('%@');"
+        "    await t.ready;"
+        "    self.postMessage('ready');"
+        "  } catch (e) { self.postMessage('caught ' + e.name); }"
+        "}; test();", transportURL];
+
+    NSString *mainHTML = [NSString stringWithFormat:@"<script>"
+        "async function connectFromDocument() {"
+        "  try {"
+        "    let t = new WebTransport('%@');"
+        "    await t.ready;"
+        "    return 'ready';"
+        "  } catch (e) { return 'caught ' + e.name; }"
+        "}"
+        "async function test() {"
+        "  const documentResult = await connectFromDocument();"
+        "  const worker = new Worker('worker.js');"
+        "  worker.onmessage = (event) => {"
+        "    alert('document: ' + documentResult + ', worker: ' + event.data);"
+        "  };"
+        "}; test();"
+        "</script>", transportURL];
+
+    HTTPServer loadingServer({
+        { "/"_s, { mainHTML } },
+        { "/worker.js"_s, { { { "Content-Type"_s, "text/javascript"_s } }, workerJS } }
+    });
+
+    auto runTest = [&] (NSSet<NSString *> *allowedNetworkHosts) {
+        RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
+        enableWebTransport(configuration.get());
+        configuration.get()._allowedNetworkHosts = allowedNetworkHosts;
+        RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration.get()]);
+        RetainPtr delegate = adoptNS([TestNavigationDelegate new]);
+        [delegate allowAnyTLSCertificate];
+        [webView setNavigationDelegate:delegate.get()];
+        [webView loadRequest:loadingServer.requestWithLocalhost()];
+        return [webView _test_waitForAlert];
+    };
+
+    EXPECT_WK_STREQ(runTest([NSSet setWithObject:@"localhost"]), "document: caught WebTransportError, worker: caught WebTransportError");
+    EXPECT_WK_STREQ(runTest(([NSSet setWithObjects:@"localhost", @"127.0.0.1", nil])), "document: ready, worker: ready");
+}
+
 TEST(WebTransport, ServerCertificateHashes)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     auto runTest = [] (uint64_t certLifetime, bool matchHash = true) {
+        // FIXME: rdar://195715455 Stop using the deprecated kSecAttrKeySizeInBits.
+ALLOW_DEPRECATED_DECLARATIONS_BEGIN
         NSDictionary* options = @{
             (id)kSecAttrKeyType: (id)kSecAttrKeyTypeECSECPrimeRandom,
             (id)kSecAttrKeyClass: (id)kSecAttrKeyClassPrivate,
             (id)kSecAttrKeySizeInBits: @256,
         };
+ALLOW_DEPRECATED_DECLARATIONS_END
         RetainPtr<SecKeyRef> privateKey;
         RetainPtr<CFErrorRef> keyError;
         {
@@ -880,7 +1064,7 @@ TEST(WebTransport, ServerCertificateHashes)
             "    alert('successfully read ' + new TextDecoder().decode(value));"
             "  } catch (e) { alert('caught ' + e); }"
             "}; test();"
-            "</script>", certificateBytes.toString().utf8().data(), echoServer.port()];
+            "</script>", makeUTF8CString(certificateBytes.toString()).legacyCStringPointer(), echoServer.port()];
 
         RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
         enableWebTransport(configuration.get());
@@ -907,9 +1091,6 @@ TEST(WebTransport, ServerCertificateHashes)
 
 TEST(WebTransport, ServerConnectionTermination)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     WebTransportServer echoServer([](ConnectionGroup group) -> ConnectionTask {
         auto connection = co_await group.receiveIncomingConnection();
         auto request = co_await connection.awaitableReceiveBytes();
@@ -938,14 +1119,51 @@ TEST(WebTransport, ServerConnectionTermination)
         "}; test();"
         "</script>", echoServer.port()];
     [webView loadHTMLString:html baseURL:[NSURL URLWithString:@"https://webkit.org/"]];
-    EXPECT_WK_STREQ([webView _test_waitForAlert], canLoadnw_webtransport_metadata_get_session_closed() ? "successfully read closeInfo (0, )" : "caught WebTransportError");
+    EXPECT_WK_STREQ([webView _test_waitForAlert], "successfully read closeInfo (0, )");
+}
+
+TEST(WebTransport, ServerConnectionTerminationClosesReadables)
+{
+    WebTransportServer echoServer([](ConnectionGroup group) -> ConnectionTask {
+        auto datagramConnection = group.createWebTransportConnection(ConnectionGroup::ConnectionType::Datagram);
+        co_await datagramConnection.awaitableSend(@"abc");
+        auto connection = co_await group.receiveIncomingConnection();
+        auto request = co_await connection.awaitableReceiveBytes();
+        EXPECT_EQ(request.size(), 3u);
+        group.cancel();
+    });
+
+    RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
+    enableWebTransport(configuration.get());
+    RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration.get()]);
+    RetainPtr delegate = adoptNS([TestNavigationDelegate new]);
+    [delegate allowAnyTLSCertificate];
+    [webView setNavigationDelegate:delegate.get()];
+
+    NSString *html = [NSString stringWithFormat:@""
+        "<script>async function test() {"
+        "  try {"
+        "    let t = new WebTransport('https://127.0.0.1:%d/');"
+        "    await t.ready;"
+        "    let incomingUnidirectionalRead = t.incomingUnidirectionalStreams.getReader().read();"
+        "    let incomingBidirectionalRead = t.incomingBidirectionalStreams.getReader().read();"
+        "    let c = await t.createUnidirectionalStream();"
+        "    let w = c.getWriter();"
+        "    await w.write(new TextEncoder().encode('abc'));"
+        "    let closeInfo = await t.closed;"
+        "    let incomingUnidirectionalDone = (await incomingUnidirectionalRead).done;"
+        "    let incomingBidirectionalDone = (await incomingBidirectionalRead).done;"
+        "    let datagramsDone = (await t.datagrams.readable.getReader().read()).done;"
+        "    alert('successfully read closeInfo (' + closeInfo.closeCode + ', ' + closeInfo.reason + '), done ' + datagramsDone + ' ' + incomingUnidirectionalDone + ' ' + incomingBidirectionalDone);"
+        "  } catch (e) { alert('caught ' + e); }"
+        "}; test();"
+        "</script>", echoServer.port()];
+    [webView loadHTMLString:html baseURL:[NSURL URLWithString:@"https://webkit.org/"]];
+    EXPECT_WK_STREQ([webView _test_waitForAlert], "successfully read closeInfo (0, ), done true true true");
 }
 
 TEST(WebTransport, BackForwardCache)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-
     bool serverConnectionTerminatedByClient { false };
     WebTransportServer echoServer([&](ConnectionGroup group) -> ConnectionTask {
         auto datagramConnection = group.createWebTransportConnection(ConnectionGroup::ConnectionType::Datagram);
@@ -981,12 +1199,6 @@ TEST(WebTransport, BackForwardCache)
     [delegate allowAnyTLSCertificate];
     [webView setNavigationDelegate:delegate.get()];
 
-    // FIXME: Remove once the back-forward cache is enabled for site isolation: rdar://161762363.
-    if (!isUsingBackForwardCache(webView.get())) {
-        NSLog(@"WebTransport.BackForwardCache: Test is skipped as back-forward cache is disabled");
-        return;
-    }
-
     [webView loadRequest:loadingServer.request()];
     EXPECT_WK_STREQ([webView _test_waitForAlert], "successfully read abc");
     [webView loadRequest:loadingServer.request("/other"_s)];
@@ -996,11 +1208,6 @@ TEST(WebTransport, BackForwardCache)
 
 TEST(WebTransport, ServerDrain)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-    if (!canLoadnw_webtransport_metadata_set_local_draining())
-        return;
-
     WebTransportServer echoServer([](ConnectionGroup group) -> ConnectionTask {
         auto connection = co_await group.receiveIncomingConnection();
         auto request = co_await connection.awaitableReceiveBytes();
@@ -1035,11 +1242,6 @@ TEST(WebTransport, ServerDrain)
 // FIXME: Re-enable this test once rdar://157795985 is widely available.
 TEST(WebTransport, DISABLED_ClientStreamAborts)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-    if (!canLoadnw_webtransport_metadata_set_remote_receive_error_handler() || !canLoadnw_webtransport_metadata_set_remote_send_error_handler())
-        return;
-
     bool receivedReadError = false;
     bool receivedWriteError = false;
     uint64_t readErrorCode = 0;
@@ -1097,11 +1299,6 @@ TEST(WebTransport, DISABLED_ClientStreamAborts)
 // FIXME: Re-enable this test once rdar://157795985 is widely available.
 TEST(WebTransport, DISABLED_ServerStreamAborts)
 {
-    if (!WebTransportServer::isAvailable())
-        return;
-    if (!canLoadnw_connection_abort_reads() || !canLoadnw_connection_abort_writes())
-        return;
-
     WebTransportServer server([](ConnectionGroup group) -> ConnectionTask {
         auto stream = group.createWebTransportConnection(ConnectionGroup::ConnectionType::Bidirectional);
         co_await stream.awaitableSend(@"abc", false);
@@ -1153,6 +1350,145 @@ TEST(WebTransport, DISABLED_ServerStreamAborts)
     EXPECT_WK_STREQ([webView _test_waitForAlert], "received abc, read error: 789, write error: 456");
 }
 
+TEST(WebTransport, ExportKeyingMaterial)
+{
+    auto runTest = [] (auto protocol) {
+        constexpr auto label = "EXPORTER-webtransport"_s;
+        constexpr auto context = "context"_s;
+        constexpr uint32_t keyingMaterialLength = 32;
+
+        WebTransportServer server([&](ConnectionGroup group) -> ConnectionTask {
+            auto connection = co_await group.receiveIncomingConnection();
+            Vector<uint8_t> clientKeyingMaterial;
+            while (clientKeyingMaterial.size() < keyingMaterialLength)
+                clientKeyingMaterial.appendVector(co_await connection.awaitableReceiveBytes());
+            auto serverKeyingMaterial = group.exportKeyingMaterial(byteCast<uint8_t>(label.span8()), byteCast<uint8_t>(context.span8()), keyingMaterialLength);
+            EXPECT_EQ(serverKeyingMaterial.size(), keyingMaterialLength);
+            co_await connection.awaitableSend(clientKeyingMaterial == serverKeyingMaterial ? "matches"_str : "differs"_str);
+        }, nullptr, protocol);
+
+        RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
+        enableWebTransport(configuration.get());
+        RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration.get()]);
+        RetainPtr delegate = adoptNS([TestNavigationDelegate new]);
+        [delegate allowAnyTLSCertificate];
+        [webView setNavigationDelegate:delegate.get()];
+
+        NSString *html = [NSString stringWithFormat:@""
+            "<script>"
+            "function equal(a, b) { return a.length === b.length && a.every((v, i) => v === b[i]); }"
+            "async function test() {"
+            "  try {"
+            "    let t = new WebTransport('https://127.0.0.1:%d/');"
+            "    await t.ready;"
+            "    let reliability = t.reliability;"
+            "    let encoder = new TextEncoder();"
+            "    let label = encoder.encode('%s');"
+            "    let context = encoder.encode('%s');"
+            "    let keyingMaterial = await t.exportKeyingMaterial(label, context, %u);"
+            "    let otherLabel = await t.exportKeyingMaterial(encoder.encode('EXPORTER-other'), context, %u);"
+            "    let s = await t.createBidirectionalStream();"
+            "    let w = s.writable.getWriter();"
+            "    await w.write(keyingMaterial);"
+            "    let r = s.readable.getReader();"
+            "    const { value, done } = await r.read();"
+            "    await r.cancel();"
+            "    t.close();"
+            "    alert('reliability ' + reliability"
+            "        + ', length ' + keyingMaterial.byteLength"
+            "        + ', label changes material ' + !equal(keyingMaterial, otherLabel)"
+            "        + ', server ' + new TextDecoder().decode(value)"
+            "    );"
+            "  } catch (e) { alert('caught ' + e); }"
+            "}; test();"
+            "</script>",
+            server.port(),
+            label.characters(),
+            context.characters(),
+            keyingMaterialLength,
+            keyingMaterialLength];
+        [webView loadHTMLString:html baseURL:[NSURL URLWithString:@"https://webkit.org/"]];
+        const char* expected = protocol == WebTransportServer::Protocol::H2 ?
+        "reliability reliable-only"
+        ", length 32"
+        ", label changes material true"
+        ", server matches" :
+        "reliability supports-unreliable"
+        ", length 32"
+        ", label changes material true"
+        ", server matches";
+        EXPECT_WK_STREQ([webView _test_waitForAlert], expected);
+    };
+    runTest(WebTransportServer::Protocol::H2);
+    runTest(WebTransportServer::Protocol::H3);
+}
+
+static NSString *datagramEchoHTML(uint16_t port)
+{
+    return [NSString stringWithFormat:@""
+        "<script>async function test() {"
+        "  try {"
+        "    let t = new WebTransport('https://127.0.0.1:%d/');"
+        "    await t.ready;"
+        "    let w = t.datagrams.createWritable().getWriter();"
+        "    await w.write(new TextEncoder().encode('abc'));"
+        "    let r = t.datagrams.readable.getReader();"
+        "    const { value, done } = await r.read();"
+        "    alert('successfully read ' + new TextDecoder().decode(value));"
+        "  } catch (e) { alert('caught'); }"
+        "}; test();"
+        "</script>", port];
+}
+
+static RetainPtr<WKWebView> webTransportWebView(nw_proxy_config_t proxyConfig, RetainPtr<TestNavigationDelegate>& delegate)
+{
+    RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
+    enableWebTransport(configuration.get());
+    if (proxyConfig)
+        configuration.get().websiteDataStore.proxyConfigurations = @[ proxyConfig ];
+
+    RetainPtr webView = adoptNS([[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration.get()]);
+    delegate = adoptNS([TestNavigationDelegate new]);
+    [delegate allowAnyTLSCertificate];
+    [webView setNavigationDelegate:delegate.get()];
+    return webView;
+}
+
+TEST(WebTransport, Proxies)
+{
+    WebTransportServer echoServer([](ConnectionGroup group) -> ConnectionTask {
+        auto datagramConnection = group.createWebTransportConnection(ConnectionGroup::ConnectionType::Datagram);
+        auto request = co_await datagramConnection.awaitableReceiveBytes();
+        co_await datagramConnection.awaitableSend(WTF::move(request));
+    });
+
+    {
+        RetainPtr<TestNavigationDelegate> delegate;
+        RetainPtr webView = webTransportWebView(nullptr, delegate);
+        [webView loadHTMLString:datagramEchoHTML(echoServer.port()) baseURL:[NSURL URLWithString:@"https://webkit.org/"]];
+        EXPECT_WK_STREQ([webView _test_waitForAlert], "successfully read abc");
+    }
+
+    {
+        RetainPtr endpoint = adoptNS(nw_endpoint_create_host("127.0.0.1", "9000"));
+        RetainPtr proxyConfig = adoptNS(nw_proxy_config_create_socksv5(endpoint.get()));
+
+        RetainPtr<TestNavigationDelegate> delegate;
+        RetainPtr webView = webTransportWebView(proxyConfig.get(), delegate);
+        [webView loadHTMLString:datagramEchoHTML(echoServer.port()) baseURL:[NSURL URLWithString:@"https://webkit.org/"]];
+        EXPECT_WK_STREQ([webView _test_waitForAlert], "caught");
+    }
+
+    {
+        RetainPtr endpoint = adoptNS(nw_endpoint_create_host("127.0.0.1", "9000"));
+        RetainPtr proxyConfig = adoptNS(nw_proxy_config_create_http_connect(endpoint.get(), nil));
+
+        RetainPtr<TestNavigationDelegate> delegate;
+        RetainPtr webView = webTransportWebView(proxyConfig.get(), delegate);
+        [webView loadHTMLString:datagramEchoHTML(echoServer.port()) baseURL:[NSURL URLWithString:@"https://webkit.org/"]];
+        EXPECT_WK_STREQ([webView _test_waitForAlert], "caught");
+    }
+}
 } // namespace TestWebKitAPI
 
-#endif // PLATFORM(COCOA)
+#endif // HAVE(WEBTRANSPORT)

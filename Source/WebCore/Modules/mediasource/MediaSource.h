@@ -52,9 +52,9 @@ namespace WebCore {
 
 class AudioTrack;
 class AudioTrackPrivate;
-class ContentType;
 class InbandTextTrackPrivate;
 class HTMLMediaElement;
+class MIMEType;
 class MediaSourceClientImpl;
 class MediaSourceHandle;
 class SourceBuffer;
@@ -78,7 +78,7 @@ class MediaSource
 {
     WTF_MAKE_TZONE_ALLOCATED(MediaSource);
 public:
-    static void NODELETE setRegistry(URLRegistry*);
+    NODELETE static void setRegistry(URLRegistry*);
     static MediaSource* lookup(const String& url) { return s_registry ? downcast<MediaSource>(s_registry->lookup(url)) : nullptr; }
 
     static Ref<MediaSource> create(ScriptExecutionContext&, MediaSourceInit&&);
@@ -106,7 +106,7 @@ public:
     enum class EndOfStreamError { Network, Decode };
     void streamEndedWithError(std::optional<EndOfStreamError>);
 
-    bool NODELETE attachToElement(WeakPtr<HTMLMediaElement>&&);
+    NODELETE bool attachToElement(WeakPtr<HTMLMediaElement>&&);
     void elementIsShuttingDown();
     void detachFromElement();
     PlatformTimeRanges seekable();
@@ -121,8 +121,8 @@ public:
     ReadyState readyState() const;
     ExceptionOr<void> endOfStream(std::optional<EndOfStreamError>);
 
-    Ref<SourceBufferList> NODELETE sourceBuffers() const;
-    Ref<SourceBufferList> NODELETE activeSourceBuffers() const;
+    NODELETE Ref<SourceBufferList> sourceBuffers() const;
+    NODELETE Ref<SourceBufferList> activeSourceBuffers() const;
     ExceptionOr<Ref<SourceBuffer>> addSourceBuffer(const String& type);
     ExceptionOr<void> removeSourceBuffer(SourceBuffer&);
     static bool isTypeSupported(ScriptExecutionContext&, const String& type);
@@ -134,26 +134,26 @@ public:
 #endif
     bool detachable() const { return m_detachable; }
 
-    ScriptExecutionContext* NODELETE scriptExecutionContext() const final;
+    NODELETE ScriptExecutionContext* scriptExecutionContext() const final;
 
-    static bool contentTypeShouldGenerateTimestamps(const ContentType&);
+    static bool mimeTypeShouldGenerateTimestamps(const MIMEType&);
 
 #if !RELEASE_LOG_DISABLED
     const Logger& logger() const final { return m_logger.get(); }
     uint64_t logIdentifier() const final { return m_logIdentifier; }
     ASCIILiteral logClassName() const final { return "MediaSource"_s; }
-    WTFLogChannel& NODELETE logChannel() const final;
+    NODELETE WTFLogChannel& logChannel() const final;
     void setLogIdentifier(uint64_t);
 
     Ref<Logger> logger(ScriptExecutionContext&);
-    void NODELETE didLogMessage(const WTFLogChannel&, WTFLogLevel, std::optional<WTFLogLocation>, Vector<JSONLogValue>&&) final;
+    NODELETE void didLogMessage(const WTFLogChannel&, WTFLogLevel, std::optional<WTFLogLocation>, Vector<JSONLogValue>&&) final;
 #endif
 
     virtual bool isManaged() const { return false; }
     virtual bool streaming() const { return false; }
     void memoryPressure();
 
-    void NODELETE setAsSrcObject(bool);
+    NODELETE void setAsSrcObject(bool);
 
     // Called by SourceBuffer.
     void sourceBufferBufferedChanged();
@@ -168,7 +168,7 @@ public:
     void addTextTrackMirrorToElement(Ref<InbandTextTrackPrivate>&&);
     void addVideoTrackMirrorToElement(Ref<VideoTrackPrivate>&&, bool selected);
 
-    Ref<MediaSourcePrivateClient> NODELETE client() const;
+    NODELETE Ref<MediaSourcePrivateClient> client() const;
 
 protected:
     MediaSource(ScriptExecutionContext&, MediaSourceInit&&);
@@ -179,7 +179,7 @@ protected:
 
     virtual void elementDetached() { }
 
-    MediaSourcePrivate* mediaSourcePrivate() const { return m_private; }
+    MediaSourcePrivate* mediaSourcePrivate() const LIFETIME_BOUND { return m_private; }
 
     WeakPtr<HTMLMediaElement> m_mediaElement;
     bool m_detachable { false };
@@ -189,9 +189,9 @@ private:
 
     // ActiveDOMObject.
     void stop() final;
-    bool NODELETE virtualHasPendingActivity() const final;
+    NODELETE bool virtualHasPendingActivity() const final;
 
-    static bool isTypeSupported(ScriptExecutionContext&, const String& type, Vector<ContentType>&& contentTypesRequiringHardwareSupport);
+    static bool isTypeSupported(ScriptExecutionContext&, const String& type, Vector<MIMEType>&& contentTypesRequiringHardwareSupport);
 
     void setPrivate(RefPtr<MediaSourcePrivate>&&);
     void setPrivateAndOpen(Ref<MediaSourcePrivate>&&);
@@ -217,7 +217,7 @@ private:
 
     Vector<PlatformTimeRanges> activeRanges() const;
 
-    ExceptionOr<Ref<SourceBufferPrivate>> createSourceBufferPrivate(const ContentType&);
+    ExceptionOr<Ref<SourceBufferPrivate>> createSourceBufferPrivate(const MIMEType&);
 
     void regenerateActiveSourceBuffers();
     void updateBufferedIfNeeded(bool forced = false);
@@ -233,7 +233,7 @@ private:
 
     std::optional<ReadyState> m_readyStateBeforeDetached;
 #if ENABLE(MEDIA_SOURCE_IN_WORKERS)
-    RefPtr<MediaSourceHandle> m_handle;
+    const RefPtr<MediaSourceHandle> m_handle;
 #endif
 
 #if !RELEASE_LOG_DISABLED
@@ -257,17 +257,17 @@ struct LogArgument;
 
 template <>
 struct LogArgument<WebCore::MediaSource::EndOfStreamError> {
-    static String toString(const WebCore::MediaSource::EndOfStreamError error)
+    static RefPtr<StringImpl> toString(const WebCore::MediaSource::EndOfStreamError error)
     {
-        return convertEnumerationToString(error);
+        return convertEnumerationToString(error).releaseImpl();
     }
 };
 
 template <>
 struct LogArgument<WebCore::MediaSource::ReadyState> {
-    static String toString(const WebCore::MediaSource::ReadyState state)
+    static RefPtr<StringImpl> toString(const WebCore::MediaSource::ReadyState state)
     {
-        return convertEnumerationToString(state);
+        return convertEnumerationToString(state).releaseImpl();
     }
 };
 

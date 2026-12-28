@@ -107,11 +107,12 @@ struct MultiDeleteByOffsetData {
     Vector<DeleteByVariant, 2> variants;
 
     bool writesStructures() const;
-    bool NODELETE allVariantsStoreEmpty() const;
+    NODELETE bool allVariantsStoreEmpty() const;
 };
 
 struct MultiGetByValData {
     ArrayModes m_arrayModes { };
+    ArrayModes m_observedArrayModes { };
     DFG::ArrayMode m_arrayMode { };
 };
 
@@ -272,6 +273,9 @@ struct EntrySwitchData {
 
 struct CallVarargsData {
     int firstVarArgOffset;
+    // Only for CallVarargsWithSpread, whose children are [callee, thisValue, elem0, ...]: bitVector
+    // marks which of the interleaved arguments (elem i is child 2 + i) are spreads.
+    BitVector* bitVector { nullptr };
 };
 
 struct LoadVarargsData {
@@ -282,6 +286,8 @@ struct LoadVarargsData {
     unsigned offset; // Which array element to start with. Usually this is 0.
     unsigned mandatoryMinimum; // The number of elements on the stack that must be initialized; if the array is too short then the missing elements must get undefined. Does not include "this".
     unsigned limit; // Maximum number of elements to load. Includes "this".
+    // Only for VarargsLengthWithSpread / LoadVarargsWithSpread: marks which operands are spreads.
+    BitVector* bitVector { nullptr };
 };
 
 struct StackAccessData {
@@ -342,7 +348,7 @@ public:
     Node(const Node&) = default;
 
     Node(NodeType op, NodeOrigin nodeOrigin, const AdjacencyList& children)
-        : origin(nodeOrigin)
+        : origin(WTF::move(nodeOrigin))
         , children(children)
         , m_virtualRegister(VirtualRegister())
         , m_refCount(1)
@@ -355,7 +361,7 @@ public:
     
     // Construct a node with up to 3 children, no immediate value.
     Node(NodeType op, NodeOrigin nodeOrigin, Edge child1 = Edge(), Edge child2 = Edge(), Edge child3 = Edge())
-        : origin(nodeOrigin)
+        : origin(WTF::move(nodeOrigin))
         , children(AdjacencyList::Fixed, child1, child2, child3)
         , m_virtualRegister(VirtualRegister())
         , m_refCount(1)
@@ -369,7 +375,7 @@ public:
 
     // Construct a node with up to 3 children, no immediate value.
     Node(NodeFlags result, NodeType op, NodeOrigin nodeOrigin, Edge child1 = Edge(), Edge child2 = Edge(), Edge child3 = Edge())
-        : origin(nodeOrigin)
+        : origin(WTF::move(nodeOrigin))
         , children(AdjacencyList::Fixed, child1, child2, child3)
         , m_virtualRegister(VirtualRegister())
         , m_refCount(1)
@@ -384,7 +390,7 @@ public:
 
     // Construct a node with up to 3 children and an immediate value.
     Node(NodeType op, NodeOrigin nodeOrigin, OpInfo imm, Edge child1 = Edge(), Edge child2 = Edge(), Edge child3 = Edge())
-        : origin(nodeOrigin)
+        : origin(WTF::move(nodeOrigin))
         , children(AdjacencyList::Fixed, child1, child2, child3)
         , m_virtualRegister(VirtualRegister())
         , m_refCount(1)
@@ -399,7 +405,7 @@ public:
 
     // Construct a node with up to 3 children and an immediate value.
     Node(NodeFlags result, NodeType op, NodeOrigin nodeOrigin, OpInfo imm, Edge child1 = Edge(), Edge child2 = Edge(), Edge child3 = Edge())
-        : origin(nodeOrigin)
+        : origin(WTF::move(nodeOrigin))
         , children(AdjacencyList::Fixed, child1, child2, child3)
         , m_virtualRegister(VirtualRegister())
         , m_refCount(1)
@@ -415,7 +421,7 @@ public:
 
     // Construct a node with up to 3 children and two immediate values.
     Node(NodeType op, NodeOrigin nodeOrigin, OpInfo imm1, OpInfo imm2, Edge child1 = Edge(), Edge child2 = Edge(), Edge child3 = Edge())
-        : origin(nodeOrigin)
+        : origin(WTF::move(nodeOrigin))
         , children(AdjacencyList::Fixed, child1, child2, child3)
         , m_virtualRegister(VirtualRegister())
         , m_refCount(1)
@@ -431,7 +437,7 @@ public:
     
     // Construct a node with a variable number of children and two immediate values.
     Node(VarArgTag, NodeType op, NodeOrigin nodeOrigin, OpInfo imm1, OpInfo imm2, unsigned firstChild, unsigned numChildren)
-        : origin(nodeOrigin)
+        : origin(WTF::move(nodeOrigin))
         , children(AdjacencyList::Variable, firstChild, numChildren)
         , m_virtualRegister(VirtualRegister())
         , m_refCount(1)
@@ -502,7 +508,7 @@ public:
     }
 
     void remove(Graph&);
-    void NODELETE removeWithoutChecks();
+    NODELETE void removeWithoutChecks();
 
     void convertToCheckStructure(RegisteredStructureSet* set)
     {
@@ -539,14 +545,15 @@ public:
     }
     
     void replaceWith(Graph&, Node* other);
-    void NODELETE replaceWithWithoutChecks(Node* other);
+    NODELETE void replaceWithWithoutChecks(Node* other);
 
-    void NODELETE convertToIdentity();
-    void NODELETE convertToIdentityOn(Node*);
+    NODELETE void convertToIdentity();
+    NODELETE void convertToIdentityOn(Node*);
 
     void convertToGetByIdMaybeMegamorphic(Graph&, CacheableIdentifier);
-    void NODELETE convertToPutByIdMaybeMegamorphic(Graph&, CacheableIdentifier);
-    void NODELETE convertToInByIdMaybeMegamorphic(Graph&, CacheableIdentifier);
+    NODELETE void convertToPutByIdMaybeMegamorphic(Graph&, CacheableIdentifier);
+    NODELETE void convertToInByIdMaybeMegamorphic(Graph&, CacheableIdentifier);
+    NODELETE void convertToDeleteById(CacheableIdentifier);
 
     bool mustGenerate() const
     {
@@ -913,10 +920,11 @@ public:
     void convertToNewInternalFieldObject(RegisteredStructure structure)
     {
         ASSERT(m_op == CreatePromise || m_op == CreateAsyncGenerator || m_op == CreateGenerator);
+        uint32_t numberOfFrameSlots = m_op == CreatePromise ? 0 : m_opInfo.as<uint32_t>();
         setOpAndDefaultFlags(NewInternalFieldObject);
         children.reset();
         m_opInfo = structure;
-        m_opInfo2 = OpInfoWrapper();
+        m_opInfo2 = numberOfFrameSlots;
     }
 
     void convertToNewPromise(RegisteredStructure structure)
@@ -958,25 +966,43 @@ public:
         m_opInfo = static_cast<uint32_t>(true);
     }
 
-    void NODELETE convertToNewArrayBuffer(FrozenValue* immutableButterfly);
-    void NODELETE convertToNewArrayWithSize();
-    void NODELETE convertToNewArrayWithButterfly(Graph&, Node* butterfly);
-    void NODELETE convertToNewArrayWithSizeAndStructure(Graph&, RegisteredStructure);
+    bool nodeOperationBoxesIntegralResultAsInt32()
+    {
+        ASSERT(hasDoubleResult());
+        return m_op == ArithMin || m_op == ArithMax;
+    }
 
-    void NODELETE convertToNewBoundFunction(FrozenValue*);
+    bool valueRepBoxesIntegralDoubleAsInt32() const
+    {
+        ASSERT(op() == ValueRep);
+        return m_opInfo.as<bool>();
+    }
 
-    void NODELETE convertToDirectCall(FrozenValue*);
+    void setValueRepBoxesIntegralDoubleAsInt32(bool value)
+    {
+        ASSERT(op() == ValueRep);
+        m_opInfo = static_cast<uint32_t>(value);
+    }
 
-    void NODELETE convertToCallWasm(FrozenValue*);
+    NODELETE void convertToNewArrayBuffer(FrozenValue* immutableButterfly);
+    NODELETE void convertToNewArrayWithSize();
+    NODELETE void convertToNewArrayWithButterfly(Edge size, Node* butterfly);
+    NODELETE void convertToNewArrayWithSizeAndStructure(Graph&, RegisteredStructure);
 
-    void NODELETE convertToCallDOM(Graph&);
+    NODELETE void convertToNewBoundFunction(FrozenValue*);
 
-    void NODELETE convertToRegExpExecNonGlobalOrStickyWithoutChecks(FrozenValue* regExp);
-    void NODELETE convertToRegExpExecStickyWithoutChecks(FrozenValue* regExp);
-    void NODELETE convertToRegExpMatchFastGlobalWithoutChecks(FrozenValue* regExp);
-    void NODELETE convertToRegExpMatchFast(Node* globalObjectNode);
-    void NODELETE convertToRegExpSearch(Node* globalObjectNode);
-    void NODELETE convertToRegExpTestInline(FrozenValue* globalObject, FrozenValue* regExp);
+    NODELETE void convertToDirectCall(FrozenValue*);
+
+    NODELETE void convertToCallWasm(FrozenValue*);
+
+    NODELETE void convertToCallDOM(Graph&);
+
+    NODELETE void convertToRegExpExecNonGlobalOrStickyWithoutChecks(FrozenValue* regExp);
+    NODELETE void convertToRegExpExecStickyWithoutChecks(FrozenValue* regExp);
+    NODELETE void convertToRegExpMatchFastGlobalWithoutChecks(FrozenValue* regExp);
+    NODELETE void convertToRegExpMatchFast(Node* globalObjectNode);
+    NODELETE void convertToRegExpSearch(Node* globalObjectNode);
+    NODELETE void convertToRegExpTestInline(FrozenValue* globalObject, FrozenValue* regExp);
 
     enum DescriptorSlot : unsigned {
         EnumerableSlot = 0,
@@ -1056,11 +1082,6 @@ public:
         return isConstant() && constant()->value().isBoolean();
     }
      
-    bool asBoolean()
-    {
-        return constant()->value().asBoolean();
-    }
-
     bool isUndefinedOrNullConstant()
     {
         return isConstant() && constant()->value().isUndefinedOrNull();
@@ -1070,6 +1091,8 @@ public:
     {
         return isConstant() && constant()->value() && constant()->value().isCell();
     }
+
+    bool isHeapBigIntZeroConstant(Graph&);
      
     JSCell* asCell()
     {
@@ -1095,7 +1118,7 @@ public:
         return *m_opInfo.as<LazyJSValue*>();
     }
 
-    String tryGetString(Graph&);
+    RefPtr<StringImpl> tryGetString(unsigned maxLength = LazyJSValue::ginormousStringLength);
 
     JSValue initializationValueForActivation() const
     {
@@ -1161,7 +1184,7 @@ public:
         }
     }
     
-    bool NODELETE hasVariableAccessData(Graph&);
+    NODELETE bool hasVariableAccessData(Graph&);
     bool accessesStack(Graph& graph)
     {
         return hasVariableAccessData(graph);
@@ -1420,7 +1443,7 @@ public:
         return op() == PutHint;
     }
     
-    PromotedLocationDescriptor NODELETE promotedLocationDescriptor();
+    NODELETE PromotedLocationDescriptor promotedLocationDescriptor();
     
     // This corrects the arithmetic node flags, so that irrelevant bits are
     // ignored. In particular, anything other than ArithMul or ValueMul does not need
@@ -1467,11 +1490,6 @@ public:
         return m_flags & NodeMayHaveNonNumericResult;
     }
 
-    bool mayHaveBigInt32Result()
-    {
-        return m_flags & NodeMayHaveBigInt32Result;
-    }
-
     bool mayHaveHeapBigIntResult()
     {
         return m_flags & NodeMayHaveHeapBigIntResult;
@@ -1479,7 +1497,7 @@ public:
 
     bool mayHaveBigIntResult()
     {
-        return mayHaveBigInt32Result() || mayHaveHeapBigIntResult();
+        return mayHaveHeapBigIntResult();
     }
 
     bool hasNewArrayBufferData()
@@ -1557,7 +1575,12 @@ public:
 
     BitVector* bitVector()
     {
-        ASSERT(op() == NewArrayWithSpread || op() == PhantomNewArrayWithSpread);
+        ASSERT(op() == NewArrayWithSpread || op() == PhantomNewArrayWithSpread || op() == CallVarargsWithSpread || op() == VarargsLengthWithSpread || op() == LoadVarargsWithSpread);
+        // The spread nodes carry their BitVector inside CallVarargsData / LoadVarargsData.
+        if (op() == CallVarargsWithSpread)
+            return m_opInfo.as<CallVarargsData*>()->bitVector;
+        if (op() == VarargsLengthWithSpread || op() == LoadVarargsWithSpread)
+            return m_opInfo.as<LoadVarargsData*>()->bitVector;
         return m_opInfo.as<BitVector*>();
     }
 
@@ -1593,6 +1616,7 @@ public:
     {
         switch (op()) {
         case NewTypedArray:
+        case TypedArraySet:
             return true;
         default:
             return false;
@@ -1633,6 +1657,26 @@ public:
     {
         ASSERT(hasScopeOffset());
         return ScopeOffset(m_opInfo.as<uint32_t>());
+    }
+
+    bool hasNumberOfFrameSlots()
+    {
+        switch (op()) {
+        case CreateGenerator:
+        case CreateAsyncGenerator:
+        case NewInternalFieldObject:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    unsigned numberOfFrameSlots()
+    {
+        ASSERT(hasNumberOfFrameSlots());
+        if (op() == NewInternalFieldObject)
+            return m_opInfo2.as<uint32_t>();
+        return m_opInfo.as<uint32_t>();
     }
 
     unsigned hasInternalFieldIndex()
@@ -1677,6 +1721,7 @@ public:
     {
         switch (op()) {
         case CallVarargs:
+        case CallVarargsWithSpread:
         case CallForwardVarargs:
         case TailCallVarargs:
         case TailCallForwardVarargs:
@@ -1689,16 +1734,16 @@ public:
             return false;
         }
     }
-    
+
     CallVarargsData* callVarargsData()
     {
         ASSERT(hasCallVarargsData());
         return m_opInfo.as<CallVarargsData*>();
     }
-    
+
     bool hasLoadVarargsData()
     {
-        return op() == LoadVarargs || op() == ForwardVarargs || op() == VarargsLength;
+        return op() == LoadVarargs || op() == ForwardVarargs || op() == VarargsLength || op() == VarargsLengthWithSpread || op() == LoadVarargsWithSpread;
     }
     
     LoadVarargsData* loadVarargsData()
@@ -1833,11 +1878,14 @@ public:
         }
     }
 
+private:
+    friend class Graph;
     void setTupleOffset(unsigned tupleOffset)
     {
         m_virtualRegister = virtualRegisterForLocal(tupleOffset);
     }
 
+public:
     // This is the start of the tuple in the graph's/phases' various tuple buffers.
     unsigned tupleOffset() const
     {
@@ -1981,6 +2029,17 @@ public:
     {
         ASSERT(hasRegExpFlag());
         return m_opInfo.as<Yarr::Flags>();
+    }
+
+    bool hasUTC()
+    {
+        return op() == DateGetStorage;
+    }
+
+    bool isUTC()
+    {
+        ASSERT(hasUTC());
+        return m_opInfo.as<bool>();
     }
 
     bool hasIntrinsic()
@@ -2147,6 +2206,7 @@ public:
         case Construct:
         case DirectConstruct:
         case CallVarargs:
+        case CallVarargsWithSpread:
         case CallDirectEval:
         case TailCallVarargsInlinedCaller:
         case ConstructVarargs:
@@ -2211,6 +2271,7 @@ public:
         case DataViewGetInt:
         case DataViewGetFloat:
         case DateGetInt32OrNaN:
+        case DateGetMilliseconds:
         case NewArrayWithSpecies:
             return true;
         default:
@@ -2299,6 +2360,14 @@ public:
         return m_opInfo.as<FrozenValue*>();
     }
 
+    // CheckIsConstant can carry the exit kind to use in opInfo2. It defaults to BadConstantValue.
+    ExitKind checkIsConstantExitKind()
+    {
+        ASSERT(op() == CheckIsConstant);
+        auto kind = static_cast<ExitKind>(m_opInfo2.as<unsigned>());
+        return kind == ExitKindUnset ? BadConstantValue : kind;
+    }
+
     FrozenValue* cellOperand2()
     {
         ASSERT(hasCellOperand2());
@@ -2322,10 +2391,10 @@ public:
         return op() == NotifyWrite;
     }
     
-    WatchpointSet* watchpointSet()
+    InlineWatchpointSet* watchpointSet()
     {
         ASSERT(hasWatchpointSet());
-        return m_opInfo.as<WatchpointSet*>();
+        return m_opInfo.as<InlineWatchpointSet*>();
     }
     
     bool hasStoragePointer()
@@ -2498,6 +2567,7 @@ public:
         case NewSet:
         case NewWeakMap:
         case NewWeakSet:
+        case NewProxyObject:
         case NewArrayWithSizeAndStructure:
         case NewTypedArrayBuffer:
         case RegExpStringIteratorNext:
@@ -2741,6 +2811,20 @@ public:
         switch (op()) {
         case MultiGetByVal:
             return multiGetByValData().m_arrayModes;
+        case MultiPutByVal:
+            return multiPutByValData().m_arrayModes;
+        default:
+            return { };
+        }
+    }
+
+    // Unlike arrayModes(), copy-on-write array modes are kept distinct from their writable counterparts.
+    ArrayModes observedArrayModes()
+    {
+        ASSERT(hasArrayModes());
+        switch (op()) {
+        case MultiGetByVal:
+            return multiGetByValData().m_observedArrayModes;
         case MultiPutByVal:
             return multiPutByValData().m_arrayModes;
         default:
@@ -3066,7 +3150,7 @@ public:
         m_refCount = refCount;
     }
     
-    Edge& child1()
+    Edge& child1() LIFETIME_BOUND
     {
         ASSERT(!(m_flags & NodeHasVarArgs));
         return children.child1();
@@ -3080,13 +3164,13 @@ public:
         return children.child1Unchecked();
     }
 
-    Edge& child2()
+    Edge& child2() LIFETIME_BOUND
     {
         ASSERT(!(m_flags & NodeHasVarArgs));
         return children.child2();
     }
 
-    Edge& child3()
+    Edge& child3() LIFETIME_BOUND
     {
         ASSERT(!(m_flags & NodeHasVarArgs));
         return children.child3();
@@ -3223,12 +3307,12 @@ public:
         // However, we only emit such an add if both inputs can be Int52, and Int32
         // can trivially become Int52.
         //
-        return enableInt52() && isInt32OrInt52Speculation(prediction());
+        return isInt32OrInt52Speculation(prediction());
     }
 
     bool shouldSpeculateInt52OrOther()
     {
-        return enableInt52() && isInt32OrInt52OrOtherSpeculation(prediction());
+        return isInt32OrInt52OrOtherSpeculation(prediction());
     }
 
     bool shouldSpeculateDouble()
@@ -3320,13 +3404,6 @@ public:
     {
         return isSymbolSpeculation(prediction());
     }
-
-#if USE(BIGINT32)
-    bool shouldSpeculateBigInt32()
-    {
-        return isBigInt32Speculation(prediction());
-    }
-#endif
 
     bool shouldSpeculateHeapBigInt()
     {
@@ -3532,7 +3609,7 @@ public:
     
     static bool shouldSpeculateInt52(Node* op1, Node* op2)
     {
-        return enableInt52() && op1->shouldSpeculateInt52() && op2->shouldSpeculateInt52();
+        return op1->shouldSpeculateInt52() && op2->shouldSpeculateInt52();
     }
     
     static bool shouldSpeculateNumber(Node* op1, Node* op2)
@@ -3562,13 +3639,6 @@ public:
         return op1->shouldSpeculateBigInt() && op2->shouldSpeculateBigInt();
     }
 
-#if USE(BIGINT32)
-    static bool shouldSpeculateBigInt32(Node* op1, Node* op2)
-    {
-        return op1->shouldSpeculateBigInt32() && op2->shouldSpeculateBigInt32();
-    }
-#endif
-
     static bool shouldSpeculateHeapBigInt(Node* op1, Node* op2)
     {
         return op1->shouldSpeculateHeapBigInt() && op2->shouldSpeculateHeapBigInt();
@@ -3593,11 +3663,6 @@ public:
     {
         return nodeCanSpeculateInt52(arithNodeFlags(), source);
     }
-
-    bool canSpeculateBigInt32(RareCaseProfilingSource source)
-    {
-        return nodeCanSpeculateBigInt32(arithNodeFlags(), source);
-    }
     
     RareCaseProfilingSource sourceFor(PredictionPass pass)
     {
@@ -3614,11 +3679,6 @@ public:
     bool canSpeculateInt52(PredictionPass pass)
     {
         return canSpeculateInt52(sourceFor(pass));
-    }
-
-    bool canSpeculateBigInt32(PredictionPass pass)
-    {
-        return canSpeculateBigInt32(sourceFor(pass));
     }
 
     bool hasTypeLocation()
@@ -4127,9 +4187,40 @@ public:
     BasicBlock* owner;
 };
 
+// The spread operands of CallVarargsWithSpread / VarargsLengthWithSpread / LoadVarargsWithSpread (the ones
+// bitVector() marks) reach the FTL in one of three shapes. An eliminated spread survived arguments
+// elimination as a PhantomSpread over either a PhantomCreateRest (a forwarded segment: it has no value of
+// its own, so CallVarargsWithSpread passes it to the frame-setup operations as an empty-JSValue sentinel plus
+// a VarargsSpreadForwardDescriptor) or a PhantomNewArrayBuffer (a constant butterfly cell). Any other operand
+// has a value: a materialized spread butterfly cell, or, at a position bitVector() does not mark, a plain
+// argument. Only the FTL sees the phantom shapes, since arguments elimination requires SSA form; in the DFG
+// every operand has a value.
+
+// Returns the PhantomCreateRest of an eliminated forwarded rest, or nullptr.
+inline Node* eliminatedSpreadForwardedRest(Node* spreadOperand)
+{
+    if (spreadOperand->op() != PhantomSpread)
+        return nullptr;
+    Node* inner = spreadOperand->child1().node();
+    if (inner->op() != PhantomCreateRest)
+        return nullptr;
+    return inner;
+}
+
+// Returns the PhantomNewArrayBuffer of an eliminated constant-buffer spread, or nullptr.
+inline Node* eliminatedSpreadConstantButterfly(Node* spreadOperand)
+{
+    if (spreadOperand->op() != PhantomSpread)
+        return nullptr;
+    Node* inner = spreadOperand->child1().node();
+    if (inner->op() != PhantomNewArrayBuffer)
+        return nullptr;
+    return inner;
+}
+
 // Uncomment this to log NodeSet operations.
 // typedef LoggingHashSet<Node::HashSetTemplateInstantiationString, Node*> NodeSet;
-typedef UncheckedKeyHashSet<Node*> NodeSet;
+typedef HashSet<Node*> NodeSet;
 
 struct NodeComparator {
     template<typename NodePtrType>
@@ -4140,13 +4231,13 @@ struct NodeComparator {
 };
 
 template<typename T>
-CString nodeListDump(const T& nodeList)
+UTF8CString nodeListDump(const T& nodeList)
 {
     return sortedListDump(nodeList, NodeComparator());
 }
 
 template<typename T>
-CString nodeMapDump(const T& nodeMap, DumpContext* context = nullptr)
+UTF8CString nodeMapDump(const T& nodeMap, DumpContext* context = nullptr)
 {
     Vector<typename T::KeyType> keys;
     for (
@@ -4158,11 +4249,11 @@ CString nodeMapDump(const T& nodeMap, DumpContext* context = nullptr)
     CommaPrinter comma;
     for(unsigned i = 0; i < keys.size(); ++i)
         out.print(comma, keys[i], "=>"_s, inContext(nodeMap.get(keys[i]), context));
-    return out.toCString();
+    return out.toUTF8CString();
 }
 
 template<typename T>
-CString nodeValuePairListDump(const T& nodeValuePairList, DumpContext* context = nullptr)
+UTF8CString nodeValuePairListDump(const T& nodeValuePairList, DumpContext* context = nullptr)
 {
     T sortedList = nodeValuePairList;
     std::ranges::sort(sortedList, [](const auto& a, const auto& b) {
@@ -4173,7 +4264,7 @@ CString nodeValuePairListDump(const T& nodeValuePairList, DumpContext* context =
     CommaPrinter comma;
     for (const auto& pair : sortedList)
         out.print(comma, pair.node, "=>"_s, inContext(pair.value, context));
-    return out.toCString();
+    return out.toUTF8CString();
 }
 
 } } // namespace JSC::DFG

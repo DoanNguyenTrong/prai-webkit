@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include <JavaScriptCore/GCConductor.h>
 #include <JavaScriptCore/VM.h>
 #include <wtf/CheckedArithmetic.h>
 #include <wtf/ForbidHeapAllocation.h>
@@ -79,7 +80,7 @@ class alignas(alignof(EncodedJSValue)) MarkedVectorBase {
 protected:
     enum class Status { Success, Overflowed };
 public:
-    typedef UncheckedKeyHashSet<MarkedVectorBase*> ListSet;
+    typedef HashSet<MarkedVectorBase*> ListSet;
 
     ~MarkedVectorBase()
     {
@@ -95,7 +96,13 @@ public:
         m_size--;
     }
 
-    template<typename Visitor> static void markLists(Visitor&, ListSet&);
+    void shrink(size_t newSize)
+    {
+        ASSERT(newSize <= m_size);
+        m_size = newSize;
+    }
+
+    template<typename Visitor> static void markLists(Visitor&, ListSet&) WTF_REQUIRES_SHARED_CAPABILITY(markerWithWorldStoppedRole);
 
     void overflowCheckNotNeeded() { clearNeedsOverflowCheck(); }
 
@@ -377,11 +384,15 @@ public:
         m_size = 0;
     }
 
-    void append(T v)
+    ALWAYS_INLINE void append(T v)
     {
         ASSERT(m_size <= m_capacity);
-        if (m_size == m_capacity || mallocBase()) {
-            if (slowAppend<T>(v) == Status::Overflowed)
+        // Only a value that refers to a cell needs this out of line storage to be marked.
+        bool needsMarking = true;
+        if constexpr (std::is_same_v<T, JSValue>)
+            needsMarking = v.isCell();
+        if (m_size == m_capacity || (!m_markSet && needsMarking && mallocBase())) [[unlikely]] {
+            if (slowAppend<T>(v) == Status::Overflowed) [[unlikely]]
                 this->overflowed();
             return;
         }
@@ -441,7 +452,7 @@ public:
     }
 
     template<typename Functor>
-    void fill(VM& vm, size_t count, const Functor& func)
+    void fill(VM& vm, size_t count, NOESCAPE const Functor& func)
     {
         ASSERT(!m_size);
         ensureCapacity(count);
@@ -461,16 +472,12 @@ public:
         // This clearing does not need to consider about concurrent marking from GC since MarkedVector
         // gets marked only while mutator is stopping. So, while clearing in the mutator, concurrent
         // marker will not see the buffer.
-#if USE(JSVALUE64)
         zeroSpan(unsafeMakeSpan(std::bit_cast<uint8_t*>(buffer), sizeof(T) * count));
-#else
-        clearBuffer(buffer, count);
-#endif
 
         func(buffer);
     }
 
-    void fillWith(VM& vm, MarkedVectorHelper::Iterable auto const& iterable, auto&& mapValue)
+    void fillWith(VM& vm, MarkedVectorHelper::Iterable auto const& iterable, NOESCAPE const auto& mapValue)
     {
         ensureCapacity(iterable.size());
         if constexpr (!WTF::shouldCrashOnOverflow(OverflowHandler::policy)) {
@@ -494,23 +501,6 @@ public:
 
 private:
     bool isUsingInlineBuffer() const { return m_buffer == m_inlineBuffer; }
-
-#if USE(JSVALUE32_64)
-    template<typename U>
-    requires std::is_pointer_v<U>
-    static void clearBuffer(U* buffer, size_t count)
-    {
-        zeroSpan(unsafeMakeSpan(buffer, count));
-    }
-
-    template<typename U>
-    requires std::is_same_v<U, JSValue>
-    static void clearBuffer(U* buffer, size_t count)
-    {
-        for (unsigned i = 0; i < count; ++i)
-            buffer[i] = JSValue();
-    }
-#endif
 
     template<typename U>
     requires std::is_pointer_v<U>

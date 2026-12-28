@@ -29,15 +29,18 @@
 #if PLATFORM(IOS_FAMILY)
 
 #import "APIFindClient.h"
+#import "ContentInversion.h"
 #import "DataDetectionResult.h"
 #import "FrontBoardServicesSPI.h"
 #import "ImageOptions.h"
 #import "LayerProperties.h"
 #import "NativeWebWheelEvent.h"
 #import "NavigationState.h"
+#import "PDFDisplayMode.h"
 #import "PointerTouchCompatibilitySimulator.h"
 #import "RemoteLayerTreeCommitBundle.h"
 #import "RemoteLayerTreeDrawingAreaProxy.h"
+#import "RemoteLayerTreeDrawingAreaProxyIOS.h"
 #import "RemoteLayerTreeScrollingPerformanceData.h"
 #import "RemoteLayerTreeViews.h"
 #import "RemoteScrollingCoordinatorProxyIOS.h"
@@ -54,6 +57,7 @@
 #import "WKContentViewInteraction.h"
 #import "WKDataDetectorTypesInternal.h"
 #import "WKErrorInternal.h"
+#import "WKFormInputSession.h"
 #import "WKPasswordView.h"
 #import "WKProcessPoolPrivate.h"
 #import "WKScrollView.h"
@@ -70,6 +74,7 @@
 #import "WebPreferences.h"
 #import "WebProcessPool.h"
 #import "_WKActivatedElementInfoInternal.h"
+#import "_WKViewportFitEdgesInternal.h"
 #import "_WKWarningView.h"
 #import <CoreGraphics/CGColor.h>
 #import <WebCore/BoxSides.h>
@@ -84,6 +89,7 @@
 #import <WebCore/UserInterfaceLayoutDirection.h>
 #import <WebCore/VelocityData.h>
 #import <notify.h>
+#import <pal/cocoa/SPIConstants.h>
 #import <pal/spi/cocoa/QuartzCoreSPI.h>
 #import <pal/spi/ios/GraphicsServicesSPI.h>
 #import <ranges>
@@ -104,7 +110,6 @@
 #if ENABLE(LOCKDOWN_MODE_API)
 #import "_WKSystemPreferencesInternal.h"
 #import <WebCore/LocalizedStrings.h>
-#import <wtf/spi/cf/CFBundleSPI.h>
 #endif
 
 #if HAVE(UI_EVENT_ATTRIBUTION)
@@ -141,7 +146,10 @@
 static const Seconds delayBeforeNoVisibleContentsRectsLogging = 1_s;
 static const Seconds delayBeforeNoCommitsLogging = 5_s;
 static constexpr Seconds delayBeforeUpdatingVisibleContentRectsWhenChangingObscuredInsetsInteractively = 100_ms;
+static constexpr Seconds animatedResizeRemoteFramePresentationTimeout = 500_ms;
+#if ENABLE(APP_HIGHLIGHTS)
 static const unsigned highlightMargin = 5;
+#endif
 
 static WebCore::IntDegrees deviceOrientationForUIInterfaceOrientation(UIInterfaceOrientation orientation)
 {
@@ -212,6 +220,10 @@ static WebCore::IntDegrees deviceOrientationForUIInterfaceOrientation(UIInterfac
     [_warningView setFrame:self.bounds];
     [super layoutSubviews];
     [self _frameOrBoundsMayHaveChanged];
+
+#if ENABLE(UNIFIED_PDF) && HAVE(UIVIEW_RESERVED_REGION)
+    [self _updatePDFDisplayModeIfNeeded];
+#endif
 }
 
 #pragma mark - iOS implementation methods
@@ -312,7 +324,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     [center addObserver:self selector:@selector(_keyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
     [center addObserver:self selector:@selector(_keyboardDidShow:) name:UIKeyboardDidShowNotification object:nil];
     [center addObserver:self selector:@selector(_keyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
-    [center addObserver:self selector:@selector(_windowDidRotate:) name:UIWindowDidRotateNotification object:nil];
+    [center addObserver:self selector:@selector(_windowDidRotate:) name:PAL::UIWindowDidRotateNotification object:nil];
     [center addObserver:self selector:@selector(_contentSizeCategoryDidChange:) name:UIContentSizeCategoryDidChangeNotification object:nil];
 
     [center addObserver:self selector:@selector(_accessibilitySettingsDidChange:) name:UIAccessibilityGrayscaleStatusDidChangeNotification object:nil];
@@ -320,13 +332,17 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     [center addObserver:self selector:@selector(_accessibilitySettingsDidChange:) name:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
 
 #if HAVE(UIKIT_RESIZABLE_WINDOWS)
-    [center addObserver:self selector:@selector(_enhancedWindowingToggled:) name:_UIWindowSceneEnhancedWindowingModeChanged object:nil];
+    [center addObserver:self selector:@selector(_enhancedWindowingToggled:) name:PAL::_UIWindowSceneEnhancedWindowingModeChanged object:nil];
 #endif
 
 #if HAVE(SUPPORT_HDR_DISPLAY_APIS)
     [self registerForTraitChanges:@[[UITraitHDRHeadroomUsageLimit class]] withAction:@selector(_hdrHeadroomUsageLimitDidChange)];
     [self _hdrHeadroomUsageLimitDidChange];
 #endif // HAVE(SUPPORT_HDR_DISPLAY_APIS)
+
+#if ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS)
+    [self registerForTraitChanges:@[[UITraitUserInterfaceStyle class], [UITraitUserInterfaceLevel class]] withAction:@selector(_updateAppearanceForSystemBackgroundColorExtensionViews)];
+#endif
 }
 
 - (BOOL)_isShowingVideoPictureInPicture
@@ -608,7 +624,8 @@ static CGSize roundScrollViewContentSize(const WebKit::WebPageProxy& page, CGSiz
         [_scrollView panGestureRecognizer].allowedTouchTypes = _scrollViewDefaultAllowedTouchTypes.get();
         [_scrollView _setScrollEnabledInternal:YES];
 
-        [self _setAvoidsUnsafeArea:NO];
+        constexpr auto implicitCover = WebCore::ViewportFitEdge::ImplicitCover;
+        [self _setViewportFitEdges:WebCore::ViewportFitEdges { implicitCover, implicitCover, implicitCover, implicitCover }];
     } else if (_customContentView) {
         [_customContentView removeFromSuperview];
         _customContentView = nullptr;
@@ -634,6 +651,9 @@ static CGSize roundScrollViewContentSize(const WebKit::WebPageProxy& page, CGSiz
 - (void)_didFinishLoadingDataForCustomContentProviderWithSuggestedFilename:(const String&)suggestedFilename data:(NSData *)data
 {
     ASSERT(_customContentView);
+    if (!_customContentView)
+        return;
+
     [_customContentView web_setContentProviderData:data suggestedFilename:suggestedFilename.createNSString().get() completionHandler:^{
         _page->didLayoutForCustomContentProvider();
     }];
@@ -787,12 +807,33 @@ static WebCore::Color scrollViewBackgroundColor(WKWebView *webView, AllowPageBac
     return _obscuredInsetEdgesAffectedBySafeArea;
 }
 
+static UIRectEdge edgesWithinSafeArea(const WebCore::ViewportFitEdges& edges)
+{
+    UIRectEdge result = UIRectEdgeNone;
+    if (edges.top == WebCore::ViewportFitEdge::Contain)
+        result |= UIRectEdgeTop;
+    if (edges.left == WebCore::ViewportFitEdge::Contain)
+        result |= UIRectEdgeLeft;
+    if (edges.bottom == WebCore::ViewportFitEdge::Contain)
+        result |= UIRectEdgeBottom;
+    if (edges.right == WebCore::ViewportFitEdge::Contain)
+        result |= UIRectEdgeRight;
+    return result;
+}
+
+- (UIRectEdge)_edgesWithinSafeArea
+{
+    if (![self usesStandardContentView])
+        return UIRectEdgeNone;
+    return edgesWithinSafeArea(_viewportFitEdges);
+}
+
 - (UIEdgeInsets)_computedObscuredInsetForWarningView
 {
     if (_haveSetObscuredInsets)
         return _obscuredInsets;
 
-    return UIEdgeInsetsAdd(UIEdgeInsetsZero, self._scrollViewSystemContentInset, self._effectiveObscuredInsetEdgesAffectedBySafeArea);
+    return WebKit::addEdgeInsets(UIEdgeInsetsZero, self._scrollViewSystemContentInset, self._effectiveObscuredInsetEdgesAffectedBySafeArea);
 }
 
 - (UIEdgeInsets)_contentInsetsFromSystemMinimumLayoutMargins
@@ -832,8 +873,8 @@ static WebCore::Color scrollViewBackgroundColor(WKWebView *webView, AllowPageBac
     if (_haveSetObscuredInsets)
         return _obscuredInsets;
 
-    if (self._safeAreaShouldAffectObscuredInsets)
-        return UIEdgeInsetsAdd(UIEdgeInsetsZero, self._scrollViewSystemContentInset, self._effectiveObscuredInsetEdgesAffectedBySafeArea);
+    if (auto edges = self._effectiveObscuredInsetEdgesAffectedBySafeArea & self._edgesWithinSafeArea)
+        return WebKit::addEdgeInsets(UIEdgeInsetsZero, self._scrollViewSystemContentInset, edges);
 
     return UIEdgeInsetsZero;
 }
@@ -844,7 +885,7 @@ static WebCore::Color scrollViewBackgroundColor(WKWebView *webView, AllowPageBac
         return _obscuredInsets;
 
     UIEdgeInsets insets = [_scrollView contentInset];
-    if (self._safeAreaShouldAffectObscuredInsets) {
+    if (auto edges = self._effectiveObscuredInsetEdgesAffectedBySafeArea & self._edgesWithinSafeArea) {
 #if PLATFORM(WATCHOS)
         // On watchOS, PepperUICore swizzles -[UIScrollView contentInset], such that it includes -_contentScrollInset as well.
         // To avoid double-counting -_contentScrollInset when determining the total content inset, we only apply safe area insets here.
@@ -852,7 +893,7 @@ static WebCore::Color scrollViewBackgroundColor(WKWebView *webView, AllowPageBac
 #else
         auto additionalScrollViewContentInset = self._scrollViewSystemContentInset;
 #endif
-        insets = UIEdgeInsetsAdd(insets, additionalScrollViewContentInset, self._effectiveObscuredInsetEdgesAffectedBySafeArea);
+        insets = WebKit::addEdgeInsets(insets, additionalScrollViewContentInset, edges);
     }
 
     return insets;
@@ -863,22 +904,69 @@ static WebCore::Color scrollViewBackgroundColor(WKWebView *webView, AllowPageBac
     if (_haveSetUnobscuredSafeAreaInsets)
         return _unobscuredSafeAreaInsets;
 
-    if (!self._safeAreaShouldAffectObscuredInsets) {
-        auto safeAreaInsets = self.safeAreaInsets;
-#if PLATFORM(WATCHOS)
-        safeAreaInsets = UIEdgeInsetsAdd(safeAreaInsets, self._contentInsetsFromSystemMinimumLayoutMargins, self._effectiveObscuredInsetEdgesAffectedBySafeArea);
-#endif
-        if (_haveSetObscuredInsets) {
-            safeAreaInsets.top = std::max<CGFloat>(0., safeAreaInsets.top - _obscuredInsets.top);
-            safeAreaInsets.left = std::max<CGFloat>(0., safeAreaInsets.left - _obscuredInsets.left);
-            safeAreaInsets.bottom = std::max<CGFloat>(0., safeAreaInsets.bottom - _obscuredInsets.bottom);
-            safeAreaInsets.right = std::max<CGFloat>(0., safeAreaInsets.right - _obscuredInsets.right);
-        }
-        return safeAreaInsets;
-    }
+    auto edgesBeyondSafeArea = UIRectEdgeAll & ~self._edgesWithinSafeArea;
+    if (edgesBeyondSafeArea == UIRectEdgeNone)
+        return UIEdgeInsetsZero;
 
-    return UIEdgeInsetsZero;
+    auto safeAreaInsets = self.safeAreaInsets;
+#if PLATFORM(WATCHOS)
+    safeAreaInsets = WebKit::addEdgeInsets(safeAreaInsets, self._contentInsetsFromSystemMinimumLayoutMargins, self._effectiveObscuredInsetEdgesAffectedBySafeArea);
+#endif
+    if (_haveSetObscuredInsets) {
+        safeAreaInsets.top = std::max<CGFloat>(0., safeAreaInsets.top - _obscuredInsets.top);
+        safeAreaInsets.left = std::max<CGFloat>(0., safeAreaInsets.left - _obscuredInsets.left);
+        safeAreaInsets.bottom = std::max<CGFloat>(0., safeAreaInsets.bottom - _obscuredInsets.bottom);
+        safeAreaInsets.right = std::max<CGFloat>(0., safeAreaInsets.right - _obscuredInsets.right);
+    }
+    return WebKit::addEdgeInsets(UIEdgeInsetsZero, safeAreaInsets, edgesBeyondSafeArea);
 }
+
+#if ENABLE(UNIFIED_PDF) && HAVE(UIVIEW_RESERVED_REGION)
+
+- (void)_updatePDFDisplayModeIfNeeded
+{
+    RefPtr page = _page;
+    if (!page)
+        return;
+
+    if (!protect(page->preferences())->twoUpPDFDisplayModeSupportEnabled())
+        return;
+
+    BOOL shouldUseTwoUp = [&] {
+        RetainPtr regions = [self reservedRegionsOfKind:[UIViewReservedRegionKind divisionRegionKind]];
+        if ([regions count] != 1)
+            return NO;
+
+        CGRect unobscuredBounds = UIEdgeInsetsInsetRect(self.bounds, [self _computedObscuredInset]);
+        CGRect divisionFrame = [regions firstObject].frame;
+
+        if (CGRectGetMinX(divisionFrame) <= CGRectGetMinX(unobscuredBounds) || CGRectGetMaxX(divisionFrame) >= CGRectGetMaxX(unobscuredBounds))
+            return NO;
+
+        if (!WTF::areEssentiallyEqual<CGFloat>(CGRectGetMidX(divisionFrame), CGRectGetMidX(unobscuredBounds)))
+            return NO;
+
+        return YES;
+    }();
+
+    page->setInitialPDFDisplayMode(shouldUseTwoUp ? WebKit::PDFPluginDisplayMode::TwoUpContinuous : WebKit::PDFPluginDisplayMode::SinglePageContinuous);
+
+    if (shouldUseTwoUp == _shouldUseTwoUpPDFDisplayModeWithDivisionRegion)
+        return;
+
+    _shouldUseTwoUpPDFDisplayModeWithDivisionRegion = shouldUseTwoUp;
+
+    if (![self _isDisplayingPDF])
+        return;
+
+    BOOL isSinglePage = WebKit::isSinglePagePDFDisplayMode(page->pdfDisplayMode());
+    if (shouldUseTwoUp && isSinglePage)
+        page->requestPDFDisplayMode(WebKit::PDFPluginDisplayMode::TwoUpContinuous);
+    else if (!shouldUseTwoUp && !isSinglePage)
+        page->requestPDFDisplayMode(WebKit::PDFPluginDisplayMode::SinglePageContinuous);
+}
+
+#endif
 
 - (void)_processWillSwapOrDidExit
 {
@@ -943,6 +1031,7 @@ static WebCore::Color scrollViewBackgroundColor(WKWebView *webView, AllowPageBac
     _perProcessState.resetViewStateAfterTransactionID = protect(downcast<WebKit::RemoteLayerTreeDrawingAreaProxy>(*_page->drawingArea()))->nextMainFrameLayerTreeTransactionID();
 
     _perProcessState.hasCommittedLoadForMainFrame = YES;
+    _perProcessState.zoomToRevealFocusedElementState = std::nullopt;
 
     if (![self _scrollViewIsRubberBandingForRefreshControl])
         [_scrollView _wk_stopScrollingAndZooming];
@@ -957,9 +1046,9 @@ static WebCore::Color scrollViewBackgroundColor(WKWebView *webView, AllowPageBac
 #endif
 
 #if ENABLE(PAGE_LOAD_OBSERVER)
-    URL url { _page->currentURL() };
+    URL url { _page->currentURL().impl() };
     if (url.isValid() && url.protocolIsInHTTPFamily()) {
-        _pendingPageLoadObserverHost = url.hostAndPort().createNSString();
+        _pendingPageLoadObserverHost = createNSString(url.hostAndPort());
         [self _updatePageLoadObserverState];
     }
 #endif
@@ -997,11 +1086,33 @@ static void changeContentOffsetBoundedInValidRange(UIScrollView *scrollView, Web
     return bounds;
 }
 
+- (BOOL)_isWaitingForCommitAfterAnimatedResize:(WebKit::DynamicViewportSizeUpdateID)updateID
+{
+    return _perProcessState.dynamicViewportUpdateMode != WebKit::DynamicViewportUpdateMode::NotResizing
+        && _perProcessState.waitingForCommitAfterAnimatedResize
+        && _currentDynamicViewportSizeUpdateID == updateID;
+}
+
+- (void)_didFinishWaitingForCommitAfterAnimatedResize:(WebKit::DynamicViewportSizeUpdateID)updateID
+{
+    if (![self _isWaitingForCommitAfterAnimatedResize:updateID])
+        return;
+
+    _perProcessState.animatedResizeRemoteFramePresentationTimeoutTimer = nullptr;
+
+    // If we've already passed endAnimatedResize, immediately complete
+    // the resize when we have an up-to-date layer tree. Otherwise,
+    // we will defer completion until endAnimatedResize.
+    _perProcessState.waitingForCommitAfterAnimatedResize = NO;
+    if (!_perProcessState.waitingForEndAnimatedResize)
+        [self _didCompleteAnimatedResize];
+}
+
 - (void)_didCommitLayerTreeDuringAnimatedResize:(const WebKit::RemoteLayerTreeTransaction&)layerTreeTransaction mainFrameData:(const WebKit::MainFrameData&)mainFrameData
 {
-    auto updateID = mainFrameData.dynamicViewportSizeUpdateID;
-    if (updateID != _currentDynamicViewportSizeUpdateID)
+    if (!mainFrameData.dynamicViewportSizeUpdateID || *mainFrameData.dynamicViewportSizeUpdateID != _currentDynamicViewportSizeUpdateID)
         return;
+    auto updateID = *mainFrameData.dynamicViewportSizeUpdateID;
 
     double pageScale = mainFrameData.pageScaleFactor;
     auto scrollOffset = WebCore::ScrollableArea::scrollOffsetFromPosition(layerTreeTransaction.scrollPosition(), layerTreeTransaction.scrollOrigin());
@@ -1019,12 +1130,30 @@ static void changeContentOffsetBoundedInValidRange(UIScrollView *scrollView, Web
 
     [_resizeAnimationView layer].sublayerTransform = _resizeAnimationTransformAdjustments;
 
-    // If we've already passed endAnimatedResize, immediately complete
-    // the resize when we have an up-to-date layer tree. Otherwise,
-    // we will defer completion until endAnimatedResize.
-    _perProcessState.waitingForCommitAfterAnimatedResize = NO;
-    if (!_perProcessState.waitingForEndAnimatedResize)
-        [self _didCompleteAnimatedResize];
+    // Remote iframe processes lay out at their new size only after the UI process relays their parent frame's
+    // updated geometry, which happens before the parent commits. Wait wave-by-wave across cross-process frame
+    // depths before revealing the resized view so cross-site and nested iframes don't briefly show their old layout.
+    _page->callAfterRemoteFrameProcessesPresentForAnimatedResize([weakSelf = WeakObjCPtr<WKWebView>(self), updateID] {
+        RetainPtr strongSelf = weakSelf.get();
+        return strongSelf && [strongSelf _isWaitingForCommitAfterAnimatedResize:updateID];
+    }, [weakSelf = WeakObjCPtr<WKWebView>(self), updateID] {
+        RetainPtr strongSelf = weakSelf.get();
+        if (!strongSelf)
+            return;
+        [strongSelf _didFinishWaitingForCommitAfterAnimatedResize:updateID];
+    });
+
+    if ([self _isWaitingForCommitAfterAnimatedResize:updateID]) {
+        _perProcessState.animatedResizeRemoteFramePresentationTimeoutTimer = makeUnique<RunLoop::Timer>(RunLoop::mainSingleton(), "WKWebView::AnimatedResizeRemoteFramePresentationTimeoutTimer"_s, [weakSelf = WeakObjCPtr<WKWebView>(self), updateID] {
+            RetainPtr strongSelf = weakSelf.get();
+            if (!strongSelf || ![strongSelf _isWaitingForCommitAfterAnimatedResize:updateID])
+                return;
+            auto timer = std::exchange(strongSelf->_perProcessState.animatedResizeRemoteFramePresentationTimeoutTimer, nullptr);
+            WKWEBVIEW_RELEASE_LOG("%p (pageProxyID=%llu) -[WKWebView _didCommitLayerTreeDuringAnimatedResize:mainFrameData:] - timed out waiting for remote frame processes to present", strongSelf.get(), strongSelf->_page->identifier().toUInt64());
+            [strongSelf _didFinishWaitingForCommitAfterAnimatedResize:updateID];
+        });
+        _perProcessState.animatedResizeRemoteFramePresentationTimeoutTimer->startOneShot(animatedResizeRemoteFramePresentationTimeout);
+    }
 }
 
 - (void)_trackTransactionCommit:(const WebKit::TransactionID&)transactionID
@@ -1064,7 +1193,7 @@ static void changeContentOffsetBoundedInValidRange(UIScrollView *scrollView, Web
     [_scrollView setMaximumZoomScale:maximumScaleFactor];
     [_scrollView _setZoomEnabledInternal:allowsUserScaling && self._allowsMagnification];
 
-    CheckedPtr scrollingCoordinator = _page->scrollingCoordinatorProxy();
+    RefPtr scrollingCoordinator = _page->scrollingCoordinatorProxy();
     if ([_scrollView showsHorizontalScrollIndicator] && [_scrollView showsVerticalScrollIndicator]) {
         [_scrollView setShowsHorizontalScrollIndicator:(scrollingCoordinator->mainFrameScrollbarWidth() != WebCore::ScrollbarWidth::None)];
         [_scrollView setShowsVerticalScrollIndicator:(scrollingCoordinator->mainFrameScrollbarWidth() != WebCore::ScrollbarWidth::None)];
@@ -1153,7 +1282,12 @@ static void changeContentOffsetBoundedInValidRange(UIScrollView *scrollView, Web
 
         if (WebKit::scalesAreEssentiallyEqual(contentZoomScale(self), _scaleToRestore)) {
             scaledScrollOffset.scale(_scaleToRestore);
-            WebCore::FloatPoint contentOffsetInScrollViewCoordinates = [self _contentOffsetAdjustedForObscuredInset:scaledScrollOffset];
+
+            WebCore::FloatPoint contentOffsetInScrollViewCoordinates;
+            if (_gestureController && _gestureController->isShowingSwipeSnapshotImage())
+                contentOffsetInScrollViewCoordinates = scaledScrollOffset - WebCore::FloatSize(_obscuredInsetsWhenSaved.left(), _obscuredInsetsWhenSaved.top());
+            else
+                contentOffsetInScrollViewCoordinates = [self _contentOffsetAdjustedForObscuredInset:scaledScrollOffset];
 
             changeContentOffsetBoundedInValidRange(_scrollView.get(), contentOffsetInScrollViewCoordinates);
             _perProcessState.commitDidRestoreScrollPosition = YES;
@@ -1246,9 +1380,9 @@ static void changeContentOffsetBoundedInValidRange(UIScrollView *scrollView, Web
 
             if (needsOverrideLayoutSizeUpdate) {
                 [self _dispatchSetViewLayoutSize:WebCore::FloatSize(_overriddenLayoutParameters->viewLayoutSize)];
-                _page->setMinimumUnobscuredSize(WebCore::FloatSize(_overriddenLayoutParameters->minimumUnobscuredSize));
-                _page->setDefaultUnobscuredSize(WebCore::FloatSize(_overriddenLayoutParameters->maximumUnobscuredSize));
-                _page->setMaximumUnobscuredSize(WebCore::FloatSize(_overriddenLayoutParameters->maximumUnobscuredSize));
+                [self _dispatchSetMinimumUnobscuredSize:WebCore::FloatSize(_overriddenLayoutParameters->minimumUnobscuredSize)];
+                [self _dispatchSetDefaultUnobscuredSize:WebCore::FloatSize(_overriddenLayoutParameters->maximumUnobscuredSize)];
+                [self _dispatchSetMaximumUnobscuredSize:WebCore::FloatSize(_overriddenLayoutParameters->maximumUnobscuredSize)];
                 needUpdateVisibleContentRects = true;
             }
         }
@@ -1276,7 +1410,16 @@ static void changeContentOffsetBoundedInValidRange(UIScrollView *scrollView, Web
         [self _updateNeedsTopScrollPocketDueToVisibleContentInset];
 #endif
 
+        bool interactiveWidgetValueChanged = mainFrameCommitData.viewportMetaTagInteractiveWidget != _perProcessState.viewportMetaTagInteractiveWidget;
+
         _perProcessState.viewportMetaTagInteractiveWidget = mainFrameCommitData.viewportMetaTagInteractiveWidget;
+
+        if (interactiveWidgetValueChanged) {
+            [self _dispatchSetViewLayoutSize:[self activeViewLayoutSize:self.bounds]];
+            [self _dispatchSetActiveUnobscuredSizes];
+            needUpdateVisibleContentRects = true;
+        }
+
         _perProcessState.viewportMetaTagWidth = mainFrameCommitData.viewportMetaTagWidth;
         _perProcessState.viewportMetaTagWidthWasExplicit = mainFrameCommitData.viewportMetaTagWidthWasExplicit;
         _perProcessState.viewportMetaTagCameFromImageDocument = mainFrameCommitData.viewportMetaTagCameFromImageDocument;
@@ -1294,7 +1437,7 @@ static void changeContentOffsetBoundedInValidRange(UIScrollView *scrollView, Web
             [_contentView _setDoubleTapGesturesEnabled:self._allowsDoubleTapGestures];
 
         [self _updateScrollViewBackground];
-        [self _setAvoidsUnsafeArea:mainFrameCommitData.avoidsUnsafeArea];
+        [self _setViewportFitEdges:mainFrameCommitData.viewportFitEdges];
 
         if (_gestureController)
             protect(_gestureController)->setRenderTreeSize(pageData.renderTreeSize);
@@ -1408,11 +1551,15 @@ static void changeContentOffsetBoundedInValidRange(UIScrollView *scrollView, Web
     auto transform = CATransform3DMakeScale(deviceScale, deviceScale, 1);
 
     auto snapshotFormat = WebCore::convertToIOSurfaceFormat(WebCore::PlatformCALayer::contentsFormatForLayer());
-    auto surface = WebCore::IOSurface::create(nullptr, WebCore::expandedIntSize(snapshotSize), WebCore::DestinationColorSpace::SRGB(), WebCore::IOSurface::Name::Snapshot, snapshotFormat);
+    auto surface = WebCore::IOSurface::create(nullptr, WebCore::expandedIntSize(snapshotSize), WebCore::ColorSpace::SRGB(), WebCore::IOSurface::Name::Snapshot, snapshotFormat);
     if (!surface)
         return nullptr;
 
     RetainPtr<NSString> displayName = self.window.screen.displayConfiguration.name;
+    // FIXME: WebAutomationSession::takeScreenshot() calls this from a presentation update callback, before Core Animation
+    // has committed the update's layer changes, so WebDriver screenshots can show the previous frame. On macOS,
+    // WebAutomationSession::platformCallAfterWindowServerDrawsView() waits until the changes are drawn. Here, that could be
+    // committing them and calling +[CATransaction synchronize], as -_snapshotRectAfterScreenUpdates:... does.
     CARenderServerSnapshot(MACH_PORT_NULL, @{
         kCASnapshotMode: kCASnapshotModeLayer,
         kCASnapshotDisplayName: displayName.get() ?: kCARenderServerDefaultDisplay,
@@ -1512,13 +1659,14 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
     return contentOffset.constrainedBetween(minimumContentOffset, WebCore::FloatPoint(maximumContentOffset));
 }
 
-- (void)_scrollToContentScrollPosition:(WebCore::FloatPoint)scrollPosition scrollOrigin:(WebCore::IntPoint)scrollOrigin animated:(BOOL)animated interruptAnimation:(BOOL)interruptAnimation
+- (void)_scrollToContentScrollPosition:(WebCore::FloatPoint)scrollPosition scrollOrigin:(WebCore::IntPoint)scrollOrigin animated:(BOOL)animated interruptAnimation:(WebCore::InterruptScrollAnimation)interruptAnimation
 {
     if (_perProcessState.commitDidRestoreScrollPosition || self._shouldDeferGeometryUpdates)
         return;
 
     // Don't allow content to do programmatic scrolls for non-scrollable pages when zoomed.
-    if (!protect(_page->scrollingCoordinatorProxy())->hasScrollableMainFrame() && !WebKit::scalesAreEssentiallyEqual([_scrollView zoomScale], [_scrollView minimumZoomScale])) {
+    RefPtr scrollingCoordinatorProxy = _page->scrollingCoordinatorProxy();
+    if (scrollingCoordinatorProxy && !scrollingCoordinatorProxy->hasScrollableMainFrame() && !WebKit::scalesAreEssentiallyEqual([_scrollView zoomScale], [_scrollView minimumZoomScale])) {
         [self _scheduleForcedVisibleContentRectUpdate];
         return;
     }
@@ -1532,15 +1680,19 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
     CGPoint contentOffsetInScrollViewCoordinates = [self _contentOffsetAdjustedForObscuredInset:scaledOffset];
     contentOffsetInScrollViewCoordinates = contentOffsetBoundedInValidRange(_scrollView.get(), contentOffsetInScrollViewCoordinates);
 
-    if (interruptAnimation)
+    bool didInterruptAnimation = interruptAnimation == WebCore::InterruptScrollAnimation::Yes || (interruptAnimation == WebCore::InterruptScrollAnimation::ProgrammaticAnimationsOnly && [_scrollView _wk_isScrollAnimating]);
+    if (didInterruptAnimation)
         [_scrollView _wk_stopScrollingAndZooming];
 
     CGPoint scrollViewContentOffset = [_scrollView contentOffset];
 
     if (!CGPointEqualToPoint(contentOffsetInScrollViewCoordinates, scrollViewContentOffset)) {
-        if (interruptAnimation || animated)
+        if (didInterruptAnimation || animated) {
+            // A running animation is replaced, not stopped, so that scrollend fires only once the new one has finished.
+            _isReplacingScrollAnimation = animated && [_scrollView _wk_isScrollAnimating];
             [_scrollView setContentOffset:contentOffsetInScrollViewCoordinates animated:animated];
-        else
+            _isReplacingScrollAnimation = NO;
+        } else
             [_scrollView setContentOffset:contentOffsetInScrollViewCoordinates];
 
         if (!animated)
@@ -1650,12 +1802,14 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
 
 - (void)_zoomOutWithOrigin:(WebCore::FloatPoint)origin animated:(BOOL)animated
 {
+    _perProcessState.zoomToRevealFocusedElementState = std::nullopt;
     [self _zoomToCenter:origin atScale:[_scrollView minimumZoomScale] animated:animated honorScrollability:YES];
 }
 
 - (void)_zoomToInitialScaleWithOrigin:(WebCore::FloatPoint)origin animated:(BOOL)animated
 {
     ASSERT(_perProcessState.initialScaleFactor > 0);
+    _perProcessState.zoomToRevealFocusedElementState = std::nullopt;
     [self _zoomToCenter:origin atScale:_perProcessState.initialScaleFactor animated:animated honorScrollability:YES];
 }
 
@@ -1751,6 +1905,12 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
 #else
         const double webViewStandardFontSize = 16;
         scale = clampTo<double>(webViewStandardFontSize / fontSize, minimumScale, maximumScale);
+
+        // Don't bother zooming if the change would be too subtle to meaningfully improve legibility,
+        // since even a slight zoom causes horizontal overflow on responsive pages.
+        const double minimumRelativeScaleChangeToRevealFocusedElement = 0.1;
+        if (std::abs(scale / currentScale - 1) < minimumRelativeScaleChangeToRevealFocusedElement)
+            scale = currentScale;
 #endif
     }
 
@@ -1859,8 +2019,14 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
 
     WebCore::FloatPoint newCenter = CGPointMake(topLeft.x + CGRectGetWidth(self.bounds) / 2, topLeft.y + CGRectGetHeight(self.bounds) / 2);
 
-    if (scale != currentScale)
+    if (scale != currentScale) {
         _page->willStartUserTriggeredZooming();
+
+        // Copy the original scale forward when moving between fields.
+        auto& zoomState = _perProcessState.zoomToRevealFocusedElementState;
+        double scaleBeforeZooming = zoomState && WebKit::scalesAreEssentiallyEqual(zoomState->zoomedScale, currentScale) ? zoomState->scaleBeforeZooming : currentScale;
+        zoomState = ZoomToRevealFocusedElementState { scaleBeforeZooming, scale };
+    }
 
     LOG_WITH_STREAM(VisibleRects, stream << "_zoomToFocusRect: zooming to " << newCenter << " scale:" << scale);
 
@@ -1872,6 +2038,34 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
 - (double)_initialScaleFactor
 {
     return _perProcessState.initialScaleFactor;
+}
+
+// If the page performs a same-document navigation and the focused element is blurred (in either order, e.g. after submitting a
+// login form in a single-page app), the zoom from revealing the focused element should be reset like it would for a real navigation.
+- (void)_zoomOutAfterNavigatingAwayFromFocusedElementIfNeeded
+{
+    auto& zoomState = _perProcessState.zoomToRevealFocusedElementState;
+    if (!zoomState || !zoomState->didSameDocumentNavigationSinceZooming || [_contentView isFocusingElement])
+        return;
+
+    auto state = *std::exchange(zoomState, std::nullopt);
+
+    // If the zoom has changed since revealing focus, don't reset it.
+    if (!WebKit::scalesAreEssentiallyEqual(contentZoomScale(self), state.zoomedScale))
+        return;
+
+    double targetScale = clampTo<double>(state.scaleBeforeZooming, [_scrollView minimumZoomScale], [_scrollView maximumZoomScale]);
+    auto bounds = [_scrollView bounds];
+    WebCore::FloatPoint center = [_scrollView convertPoint:CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds)) toView:_contentView.get()];
+
+    LOG_WITH_STREAM(VisibleRects, stream << "_zoomOutAfterNavigatingAwayFromFocusedElementIfNeeded: zooming from " << state.zoomedScale << " to " << targetScale);
+
+    [self _zoomToCenter:center atScale:targetScale animated:YES honorScrollability:YES];
+}
+
+- (void)_didBlurFocusedElement
+{
+    [self _zoomOutAfterNavigatingAwayFromFocusedElementIfNeeded];
 }
 
 - (double)_contentZoomScale
@@ -1894,6 +2088,8 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
 - (BOOL)_zoomToRect:(WebCore::FloatRect)targetRect withOrigin:(WebCore::FloatPoint)origin fitEntireRect:(BOOL)fitEntireRect minimumScale:(double)minimumScale maximumScale:(double)maximumScale minimumScrollDistance:(float)minimumScrollDistance
 {
     const float maximumScaleFactorDeltaForPanScroll = 0.02;
+
+    _perProcessState.zoomToRevealFocusedElementState = std::nullopt;
 
     double currentScale = contentZoomScale(self);
     double targetScale = [self _targetContentZoomScaleForRect:targetRect currentScale:currentScale fitEntireRect:fitEntireRect minimumScale:minimumScale maximumScale:maximumScale];
@@ -2056,6 +2252,7 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
 
     if (scrollView.pinchGestureRecognizer.state == UIGestureRecognizerStateBegan) {
         _page->willStartUserTriggeredZooming();
+        _perProcessState.zoomToRevealFocusedElementState = std::nullopt;
 
         [_contentView scrollViewWillStartPanOrPinchGesture];
     }
@@ -2076,12 +2273,12 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
 
     // FIXME: We will want to detect whether snapping will occur before beginning to drag. See WebPageProxy::didCommitLayerTree.
     ASSERT(scrollView == _scrollView.get());
-    if (CheckedPtr coordinator = downcast<WebKit::RemoteScrollingCoordinatorProxyIOS>(_page->scrollingCoordinatorProxy())) {
+    if (RefPtr coordinator = downcast<WebKit::RemoteScrollingCoordinatorProxyIOS>(_page->scrollingCoordinatorProxy())) {
         [_scrollView _setDecelerationRateInternal:(coordinator->shouldSetScrollViewDecelerationRateFast()) ? UIScrollViewDecelerationRateFast : UIScrollViewDecelerationRateNormal];
         coordinator->setRootNodeIsInUserScroll(true);
 
         if (coordinator->scrollingPerformanceTestingEnabled() && _scrollPerfIntervalState == ScrollPerfIntervalState::Inactive) {
-            WTFBeginSignpostAlways(nullptr, ScrollingPerformanceTestFingerDownInterval, "isAnimation=YES; currentURL=%s", _page->currentURL().utf8().data());
+            WTFBeginSignpostAlways(nullptr, ScrollingPerformanceTestFingerDownInterval, "isAnimation=YES; currentURL=%" PRIVATE_LOG_STRING, makeUTF8CString(_page->currentURL()));
             _scrollPerfIntervalState = ScrollPerfIntervalState::FingerDown;
             _scrollPerfRubberbandingNotified = NO;
         }
@@ -2100,6 +2297,11 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
     _isScrollingWithOverlayRegion = NO;
 #endif
 
+#if ENABLE(GAZE_GLOW_FOR_INTERACTION_REGIONS)
+    if (RefPtr drawingArea = dynamicDowncast<WebKit::RemoteLayerTreeDrawingAreaProxy>(_page->drawingArea()))
+        drawingArea->updateDeferredInteractionRegions();
+#endif
+
     [self _scheduleVisibleContentRectUpdate];
     [_contentView didFinishScrolling];
 
@@ -2109,7 +2311,7 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
     _page->scheduleAccessibilityFrameGeometryUpdate();
 #endif
 
-    if (CheckedPtr coordinator = downcast<WebKit::RemoteScrollingCoordinatorProxyIOS>(_page->scrollingCoordinatorProxy())) {
+    if (RefPtr coordinator = downcast<WebKit::RemoteScrollingCoordinatorProxyIOS>(_page->scrollingCoordinatorProxy())) {
         coordinator->setRootNodeIsInUserScroll(false);
 
         auto scrollOffset = [self _scrollOffsetAdjustedForObscuredInset:scrollView.contentOffset];
@@ -2131,7 +2333,7 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
             targetContentOffset->y = scrollView.contentOffset.y;
     }
 
-    if (CheckedPtr coordinator = downcast<WebKit::RemoteScrollingCoordinatorProxyIOS>(_page->scrollingCoordinatorProxy())) {
+    if (RefPtr coordinator = downcast<WebKit::RemoteScrollingCoordinatorProxyIOS>(_page->scrollingCoordinatorProxy())) {
         UIEdgeInsets obscuredInsets;
         id<WKUIDelegatePrivate> uiDelegatePrivate = static_cast<id <WKUIDelegatePrivate>>([self UIDelegate]);
         if ([uiDelegatePrivate respondsToSelector:@selector(_webView:finalObscuredInsetsForScrollView:withVelocity:targetContentOffset:)])
@@ -2157,14 +2359,14 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
 
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate
 {
-    if (CheckedPtr coordinator = downcast<WebKit::RemoteScrollingCoordinatorProxyIOS>(_page->scrollingCoordinatorProxy())) {
+    if (RefPtr coordinator = downcast<WebKit::RemoteScrollingCoordinatorProxyIOS>(_page->scrollingCoordinatorProxy())) {
         if (coordinator->scrollingPerformanceTestingEnabled()) {
             if (_scrollPerfIntervalState == ScrollPerfIntervalState::FingerDown) {
                 WTFEndSignpostAlways(nullptr, ScrollingPerformanceTestFingerDownInterval, "isAnimation=YES;");
                 _scrollPerfIntervalState = ScrollPerfIntervalState::Inactive;
             }
             if (decelerate && _scrollPerfIntervalState == ScrollPerfIntervalState::Inactive) {
-                WTFBeginSignpostAlways(nullptr, ScrollingPerformanceTestMomentumInterval, "isAnimation=YES; currentURL=%s", _page->currentURL().utf8().data());
+                WTFBeginSignpostAlways(nullptr, ScrollingPerformanceTestMomentumInterval, "isAnimation=YES; currentURL=%" PRIVATE_LOG_STRING, makeUTF8CString(_page->currentURL()));
                 _scrollPerfIntervalState = ScrollPerfIntervalState::Momentum;
             }
         }
@@ -2177,7 +2379,7 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
 
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView
 {
-    if (CheckedPtr coordinator = downcast<WebKit::RemoteScrollingCoordinatorProxyIOS>(_page->scrollingCoordinatorProxy())) {
+    if (RefPtr coordinator = downcast<WebKit::RemoteScrollingCoordinatorProxyIOS>(_page->scrollingCoordinatorProxy())) {
         if (coordinator->scrollingPerformanceTestingEnabled()) {
             if (_scrollPerfIntervalState == ScrollPerfIntervalState::Momentum) {
                 WTFEndSignpostAlways(nullptr, ScrollingPerformanceTestMomentumInterval, "isAnimation=YES;");
@@ -2264,10 +2466,10 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
     // this may not be a WKBEScrollViewScrollUpdatePhaseBegin event, nor even necessarily the first WKBEScrollViewScrollUpdatePhaseChanged event.
     if (!_wheelEventCountInCurrentScrollGesture)
         overridePhase = WebKit::WebWheelEvent::Phase::Began;
-    auto event = WebKit::WebIOSEventFactory::createWebWheelEvent(update, _contentView.get(), overridePhase);
+    Ref event = WebKit::WebWheelEvent::create(WebKit::WebIOSEventFactory::createWebWheelEvent(update, _contentView.get(), overridePhase));
 
     _wheelEventCountInCurrentScrollGesture++;
-    _page->handleWheelEventWithoutScrolling(event, [weakSelf = WeakObjCPtr<WKWebView>(self), strongCompletion = makeBlockPtr(completion), isCancelable, isHandledByDefault](bool defaultPrevented) {
+    _page->handleWheelEventWithoutScrolling(WTF::move(event), [weakSelf = WeakObjCPtr<WKWebView>(self), strongCompletion = makeBlockPtr(completion), isCancelable, isHandledByDefault](bool defaultPrevented) {
         RetainPtr strongSelf = weakSelf.get();
         if (!strongSelf) {
             if (isCancelable)
@@ -2296,21 +2498,17 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
     if (!topColorExtensionView || [topColorExtensionView isHidden])
         return;
 
-    std::optional<NSInteger> refreshControlIndex;
     std::optional<NSInteger> topColorExtensionViewIndex;
     std::optional<NSInteger> contentViewIndex;
 
     NSInteger index = 0;
-    RetainPtr refreshControl = [_scrollView refreshControl];
     for (UIView *subview in [_scrollView subviews]) {
-        if (subview == refreshControl)
-            refreshControlIndex = index;
-        else if (subview == topColorExtensionView)
+        if (subview == topColorExtensionView)
             topColorExtensionViewIndex = index;
         else if (subview == _contentView)
             contentViewIndex = index;
 
-        if (refreshControlIndex && topColorExtensionViewIndex && contentViewIndex)
+        if (topColorExtensionViewIndex && contentViewIndex)
             break;
 
         index++;
@@ -2319,11 +2517,17 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
     if (!topColorExtensionViewIndex)
         return;
 
-    BOOL scrolledBeyondTopExtent = [_scrollView _wk_isScrolledBeyondTopExtent];
-    if (scrolledBeyondTopExtent && refreshControlIndex && *refreshControlIndex < *topColorExtensionViewIndex)
-        [_scrollView insertSubview:topColorExtensionView.get() belowSubview:refreshControl.get()];
-    else if (!scrolledBeyondTopExtent && contentViewIndex && *topColorExtensionViewIndex < *contentViewIndex)
+    if (contentViewIndex && *topColorExtensionViewIndex < *contentViewIndex)
         [_scrollView insertSubview:topColorExtensionView.get() aboveSubview:_contentView.get()];
+
+    if (RetainPtr refreshControl = [_scrollView refreshControl]; refreshControl && [_scrollView _wk_isScrolledBeyondTopExtent])
+        [_scrollView insertSubview:refreshControl aboveSubview:topColorExtensionView];
+
+    for (auto side : { WebCore::BoxSide::Left, WebCore::BoxSide::Right }) {
+        RetainPtr sideColorExtensionView = _fixedColorExtensionViews.at(side);
+        if (sideColorExtensionView && [sideColorExtensionView superview] == [topColorExtensionView superview])
+            [_scrollView insertSubview:sideColorExtensionView belowSubview:topColorExtensionView];
+    }
 }
 
 - (void)_updateNeedsTopScrollPocketDueToVisibleContentInset
@@ -2427,6 +2631,11 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
     [self _updateScrollViewBackground];
     [self _scheduleVisibleContentRectUpdateAfterScrollInView:scrollView];
 
+#if ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS)
+    if ([self _shouldAdjustColorExtensionsForHorizontalBannerViewOverlays])
+        [self _updateFixedColorExtensionViewFrames];
+#endif
+
 #if ENABLE(MODEL_PROCESS)
     [_contentView _setTransform3DForModelViews:[scrollView zoomScale]];
 #endif
@@ -2449,6 +2658,10 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
 
 - (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView
 {
+    // Replacing a running scroll animation ends it, but scrolling goes on with the new animation.
+    if (_isReplacingScrollAnimation)
+        return;
+
     [self _didFinishScrolling:scrollView];
 }
 
@@ -2525,7 +2738,7 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
     // inside our layoutSubviews implementation, because they aren't updated until afterwards.
     // Instead, depend on the fact that the UIScrollView and WKWebView are in the same coordinate
     // space, and map the WKWebView's own insets into the scroll view manually.
-    return UIEdgeInsetsAdd([_scrollView _contentScrollInset], self.safeAreaInsets, [_scrollView _edgesApplyingSafeAreaInsetsToContentInset]);
+    return WebKit::addEdgeInsets([_scrollView _contentScrollInset], self.safeAreaInsets, [_scrollView _edgesApplyingSafeAreaInsetsToContentInset]);
 }
 
 - (WebCore::FloatSize)activeViewLayoutSize:(const CGRect&)bounds
@@ -2540,10 +2753,26 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
     return WebCore::FloatSize { UIEdgeInsetsInsetRect(bounds, layoutInsets).size };
 }
 
+- (WebCore::FloatSize)_sizeResizedByInteractiveWidget:(WebCore::FloatSize)size
+{
+    if (_perProcessState.viewportMetaTagInteractiveWidget != WebCore::InteractiveWidgetValue::ResizesContent)
+        return size;
+
+    CGRect keyboardInView = [self convertRect:[self _inputViewBoundsForViewportCalculations] fromView:nil];
+    if (CGRectIsEmpty(keyboardInView))
+        return size;
+
+    CGFloat maxHeight = CGRectGetMinY(keyboardInView) - [self _computedObscuredInset].top;
+    size.setHeight(std::max<float>(0, std::min<float>(size.height(), maxHeight)));
+    return size;
+}
+
 - (void)_dispatchSetViewLayoutSize:(WebCore::FloatSize)viewLayoutSize
 {
     if (!_page)
         return;
+
+    viewLayoutSize = [self _sizeResizedByInteractiveWidget:viewLayoutSize];
 
     auto newMinimumEffectiveDeviceWidth = _page->minimumEffectiveDeviceWidth();
     if (_perProcessState.lastSentViewLayoutSize && CGSizeEqualToSize(_perProcessState.lastSentViewLayoutSize.value(), viewLayoutSize) && _perProcessState.lastSentMinimumEffectiveDeviceWidth && _perProcessState.lastSentMinimumEffectiveDeviceWidth == newMinimumEffectiveDeviceWidth)
@@ -2553,6 +2782,43 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
     _page->setViewportConfigurationViewLayoutSize(viewLayoutSize, _page->layoutSizeScaleFactorFromClient(), newMinimumEffectiveDeviceWidth);
     _perProcessState.lastSentViewLayoutSize = viewLayoutSize;
     _perProcessState.lastSentMinimumEffectiveDeviceWidth = newMinimumEffectiveDeviceWidth;
+}
+
+- (void)_dispatchSetMinimumUnobscuredSize:(WebCore::FloatSize)minimumUnobscuredSize
+{
+    if (!_page)
+        return;
+
+    _page->setMinimumUnobscuredSize([self _sizeResizedByInteractiveWidget:minimumUnobscuredSize]);
+}
+
+- (void)_dispatchSetMaximumUnobscuredSize:(WebCore::FloatSize)maximumUnobscuredSize
+{
+    if (!_page)
+        return;
+
+    _page->setMaximumUnobscuredSize([self _sizeResizedByInteractiveWidget:maximumUnobscuredSize]);
+}
+
+- (void)_dispatchSetDefaultUnobscuredSize:(WebCore::FloatSize)defaultUnobscuredSize
+{
+    if (!_page)
+        return;
+
+    _page->setDefaultUnobscuredSize([self _sizeResizedByInteractiveWidget:defaultUnobscuredSize]);
+}
+
+- (void)_dispatchSetActiveUnobscuredSizes
+{
+    if (_overriddenLayoutParameters) {
+        [self _dispatchSetMinimumUnobscuredSize:WebCore::FloatSize(_overriddenLayoutParameters->minimumUnobscuredSize)];
+        [self _dispatchSetDefaultUnobscuredSize:WebCore::FloatSize(_overriddenLayoutParameters->maximumUnobscuredSize)];
+        [self _dispatchSetMaximumUnobscuredSize:WebCore::FloatSize(_overriddenLayoutParameters->maximumUnobscuredSize)];
+        return;
+    }
+
+    [self _dispatchSetDefaultUnobscuredSize:WebCore::FloatSize(self.bounds.size)];
+    [self _recalculateViewportSizesWithMinimumViewportInset:_minimumViewportInset maximumViewportInset:_maximumViewportInset throwOnInvalidInput:NO];
 }
 
 - (void)_dispatchSetDeviceOrientation:(WebCore::IntDegrees)deviceOrientation
@@ -2584,9 +2850,14 @@ static WebCore::FloatPoint constrainContentOffset(WebCore::FloatPoint contentOff
 - (BOOL)_updateScrollViewContentInsetsIfNecessary
 {
 #if PLATFORM(WATCHOS)
-    return [_scrollView _setContentScrollInsetInternal:self._safeAreaShouldAffectObscuredInsets ? self._contentInsetsFromSystemMinimumLayoutMargins : UIEdgeInsetsZero];
+    return [_scrollView _setContentScrollInsetInternal:WebKit::addEdgeInsets(UIEdgeInsetsZero, self._contentInsetsFromSystemMinimumLayoutMargins, self._edgesWithinSafeArea)];
 #else
-    return NO;
+    // The scroll view can only apply the safe area to all of its edges or to none of them, so when only some of the
+    // edges are within the safe area, apply it to those edges here instead.
+    auto edges = self._edgesWithinSafeArea;
+    if (edges == UIRectEdgeAll || [_scrollView _contentInsetAdjustmentBehaviorWasExternallyOverridden])
+        edges = UIRectEdgeNone;
+    return [_scrollView _setContentScrollInsetInternal:WebKit::addEdgeInsets(UIEdgeInsetsZero, self.safeAreaInsets, edges)];
 #endif
 }
 
@@ -2839,7 +3110,7 @@ static CGFloat liveResizeMinimumWidthDifference()
     ) {
         if (!_overriddenLayoutParameters) {
             [self _dispatchSetViewLayoutSize:[self activeViewLayoutSize:self.bounds]];
-            _page->setDefaultUnobscuredSize(WebCore::FloatSize(bounds.size));
+            [self _dispatchSetDefaultUnobscuredSize:WebCore::FloatSize(bounds.size)];
         }
 
         [self _recalculateViewportSizesWithMinimumViewportInset:_minimumViewportInset maximumViewportInset:_maximumViewportInset throwOnInvalidInput:NO];
@@ -2910,9 +3181,14 @@ static CGFloat liveResizeMinimumWidthDifference()
 
 - (CGRect)_inputViewBoundsForViewportCalculations
 {
-    if (_perProcessState.viewportMetaTagInteractiveWidget == WebCore::InteractiveWidget::OverlaysContent)
+    if (_perProcessState.viewportMetaTagInteractiveWidget == WebCore::InteractiveWidgetValue::OverlaysContent)
         return CGRectZero;
     return _inputViewBoundsInWindow;
+}
+
+- (WebCore::InteractiveWidgetValue)_viewportMetaTagInteractiveWidget
+{
+    return _perProcessState.viewportMetaTagInteractiveWidget;
 }
 
 // Unobscured content rect where the user can interact. When the keyboard is up, this should be the area above or below the keyboard, wherever there is enough space.
@@ -2956,6 +3232,7 @@ static CGFloat liveResizeMinimumWidthDifference()
 {
     [super safeAreaInsetsDidChange];
 
+    [self _updateScrollViewContentInsetsIfNecessary];
     [self _scheduleVisibleContentRectUpdate];
     [_warningView setContentInset:[self _computedObscuredInsetForWarningView]];
 }
@@ -2989,7 +3266,7 @@ static CGFloat liveResizeMinimumWidthDifference()
         return;
 
     _perProcessState.didDeferUpdateVisibleContentRectsForAnyReason = YES;
-    _pendingInteractiveObscuredInsetsChangeTimer = RunLoop::mainSingleton().dispatchAfter(delay, [retainedSelf = retainPtr(self)] {
+    _pendingInteractiveObscuredInsetsChangeTimer = RunLoop::mainSingleton().scheduleTimer(delay, [retainedSelf = retainPtr(self)] {
         retainedSelf->_pendingInteractiveObscuredInsetsChangeTimer = nullptr;
         [retainedSelf _scheduleVisibleContentRectUpdate];
     });
@@ -3148,6 +3425,11 @@ static bool scrollViewCanScroll(UIScrollView *scrollView)
     return _perProcessState.liveResizeParameters || _perProcessState.dynamicViewportUpdateMode != WebKit::DynamicViewportUpdateMode::NotResizing || _perProcessState.isAnimatingFullScreenExit;
 }
 
+- (BOOL)_isChangingPageScale
+{
+    return [_scrollView isZooming] || [_scrollView isZoomBouncing] || [_scrollView _wk_isZoomAnimating];
+}
+
 - (std::optional<WebKit::VisibleContentRectUpdateInfo>)_createVisibleContentRectUpdate
 {
     RefPtr drawingArea = _page->drawingArea();
@@ -3174,7 +3456,7 @@ static bool scrollViewCanScroll(UIScrollView *scrollView)
     auto contentInsets = [self currentlyVisibleContentInsetsWithScale:scaleFactor obscuredInsets:computedContentInsetUnadjustedForKeyboard];
 
     if (viewStability.isEmpty()) {
-        CheckedPtr coordinator = downcast<WebKit::RemoteScrollingCoordinatorProxyIOS>(_page->scrollingCoordinatorProxy());
+        RefPtr coordinator = downcast<WebKit::RemoteScrollingCoordinatorProxyIOS>(_page->scrollingCoordinatorProxy());
         if (coordinator && coordinator->hasActiveSnapPoint()) {
             CGPoint currentScrollOffset = [self _scrollOffsetAdjustedForObscuredInset:[_scrollView contentOffset]];
             CGPoint snappedScrollOffset = coordinator->scrollOffsetSnappedToNearestSnapPoint(currentScrollOffset, scaleFactor);
@@ -3290,6 +3572,7 @@ static bool scrollViewCanScroll(UIScrollView *scrollView)
     _perProcessState.didDeferUpdateVisibleContentRectsForAnyReason = NO;
 
     [_contentView didUpdateVisibleRect:*visibleContentRectUpdateInfo sendEvenIfUnchanged:_alwaysSendNextVisibleContentRectUpdate];
+    [self _drawingAreaVisibleRectDidChange];
 
     while (!_visibleContentRectUpdateCallbacks.isEmpty()) {
         auto callback = _visibleContentRectUpdateCallbacks.takeLast();
@@ -3318,6 +3601,7 @@ static bool scrollViewCanScroll(UIScrollView *scrollView)
         auto layoutViewport = _page->unconstrainedLayoutViewportRect();
         _page->adjustLayersForLayoutViewport(_page->unobscuredContentRect().location(), layoutViewport, _page->displayedContentScale());
         [_contentView updateFixedClippingView:layoutViewport];
+        [self _drawingAreaVisibleRectDidChange];
     }
 }
 
@@ -3382,6 +3666,8 @@ static WebCore::IntDegrees activeOrientation(WKWebView *webView)
 {
     WKWEBVIEW_RELEASE_LOG("%p (pageProxyID=%llu) -[WKWebView _cancelAnimatedResize] dynamicViewportUpdateMode %d", self, _page->identifier().toUInt64(), std::to_underlying(_perProcessState.dynamicViewportUpdateMode));
 
+    _perProcessState.animatedResizeRemoteFramePresentationTimeoutTimer = nullptr;
+
     if (_perProcessState.dynamicViewportUpdateMode == WebKit::DynamicViewportUpdateMode::NotResizing)
         return;
 
@@ -3394,6 +3680,9 @@ static WebCore::IntDegrees activeOrientation(WKWebView *webView)
 
     _perProcessState.dynamicViewportUpdateMode = WebKit::DynamicViewportUpdateMode::NotResizing;
     _perProcessState.animatedResizeOldBounds = { };
+    _perProcessState.waitingForCommitAfterAnimatedResize = NO;
+    _perProcessState.waitingForEndAnimatedResize = NO;
+    ++_currentDynamicViewportSizeUpdateID;
     [self _scheduleVisibleContentRectUpdate];
 }
 
@@ -3470,9 +3759,9 @@ static WebCore::IntDegrees activeOrientation(WKWebView *webView)
         [self _dispatchSetViewLayoutSize:newViewLayoutSize];
 
     if (_overriddenLayoutParameters) {
-        _page->setMinimumUnobscuredSize(WebCore::FloatSize(newMinimumUnobscuredSize));
-        _page->setDefaultUnobscuredSize(WebCore::FloatSize(newMaximumUnobscuredSize));
-        _page->setMaximumUnobscuredSize(WebCore::FloatSize(newMaximumUnobscuredSize));
+        [self _dispatchSetMinimumUnobscuredSize:WebCore::FloatSize(newMinimumUnobscuredSize)];
+        [self _dispatchSetDefaultUnobscuredSize:WebCore::FloatSize(newMaximumUnobscuredSize)];
+        [self _dispatchSetMaximumUnobscuredSize:WebCore::FloatSize(newMaximumUnobscuredSize)];
     }
     [self _recalculateViewportSizesWithMinimumViewportInset:_minimumViewportInset maximumViewportInset:_maximumViewportInset throwOnInvalidInput:NO];
 
@@ -3503,6 +3792,64 @@ static WebCore::IntDegrees activeOrientation(WKWebView *webView)
 
     if (_gestureController)
         protect(_gestureController)->didSameDocumentNavigationForMainFrame(navigationType);
+
+    if (auto& zoomState = _perProcessState.zoomToRevealFocusedElementState)
+        zoomState->didSameDocumentNavigationSinceZooming = true;
+    [self _zoomOutAfterNavigatingAwayFromFocusedElementIfNeeded];
+}
+
+- (void)_adjustScrollViewForKeyboardCoalescingAdjustmentsIfNeeded:(NSDictionary *)keyboardInfo
+{
+    auto adjustScrollViewForKeyboardInfo = [](WKWebView *webView, NSDictionary *info) {
+        CGFloat bottomInsetBeforeAdjustment = [webView->_scrollView contentInset].bottom;
+        SetForScope insetAdjustmentGuard(webView->_perProcessState.currentlyAdjustingScrollViewInsetsForKeyboard, YES);
+        [webView->_scrollView _adjustForAutomaticKeyboardInfo:info animated:YES lastAdjustment:&webView->_lastAdjustmentForScroller];
+        CGFloat bottomInsetAfterAdjustment = [webView->_scrollView contentInset].bottom;
+        // FIXME: This "total bottom content inset adjustment" mechanism hasn't worked since iOS 11, since -_adjustForAutomaticKeyboardInfo:animated:lastAdjustment:
+        // no longer sets -[UIScrollView contentInset] for apps linked on or after iOS 11. We should consider removing this logic, since the original bug this was
+        // intended to fix, <rdar://problem/23202254>, remains fixed through other means.
+        if (bottomInsetBeforeAdjustment != bottomInsetAfterAdjustment)
+            webView->_totalScrollViewBottomInsetAdjustmentForKeyboard += bottomInsetAfterAdjustment - bottomInsetBeforeAdjustment;
+    };
+
+    bool shouldCoalesceAdjustments = [&] {
+        // FIXME: Remove this once rdar://189235007 is addressed.
+        if (!WTF::IOSApplication::isNews() || !UIKeyboard.isInHardwareKeyboardMode)
+            return false;
+
+        RetainPtr accessoryView = [self inputAccessoryView];
+        if (!accessoryView)
+            return false;
+
+        return [_contentView _formInputSession].customInputAccessoryView || accessoryView != [_contentView inputAccessoryViewForWebView];
+    }();
+
+    if (!shouldCoalesceAdjustments) {
+        _pendingKeyboardInfoForScrollViewAdjustment = nullptr;
+        adjustScrollViewForKeyboardInfo(self, keyboardInfo);
+        return;
+    }
+
+    if (_didAdjustScrollViewForKeyboardInCurrentRunLoopIteration) {
+        _pendingKeyboardInfoForScrollViewAdjustment = keyboardInfo;
+        return;
+    }
+
+    _didAdjustScrollViewForKeyboardInCurrentRunLoopIteration = YES;
+    RunLoop::mainSingleton().dispatch([weakSelf = WeakObjCPtr<WKWebView>(self), adjustScrollViewForKeyboardInfo] {
+        RetainPtr strongSelf = weakSelf.get();
+        if (!strongSelf)
+            return;
+
+        strongSelf->_didAdjustScrollViewForKeyboardInCurrentRunLoopIteration = NO;
+        RetainPtr pendingInfo = std::exchange(strongSelf->_pendingKeyboardInfoForScrollViewAdjustment, nullptr);
+        if (!pendingInfo)
+            return;
+
+        adjustScrollViewForKeyboardInfo(strongSelf, pendingInfo);
+        [strongSelf _scheduleVisibleContentRectUpdate];
+    });
+    adjustScrollViewForKeyboardInfo(self, keyboardInfo);
 }
 
 - (void)_keyboardChangedWithInfo:(NSDictionary *)keyboardInfo adjustScrollView:(BOOL)adjustScrollView
@@ -3528,22 +3875,19 @@ static WebCore::IntDegrees activeOrientation(WKWebView *webView)
         return [self.window convertRect:keyboardFrameInScreen fromCoordinateSpace:self.window.screen.coordinateSpace];
     })();
 
-    BOOL keyboardShouldOverlayContent = _perProcessState.viewportMetaTagInteractiveWidget == WebCore::InteractiveWidget::OverlaysContent;
+    BOOL keyboardShouldOverlayContent = _perProcessState.viewportMetaTagInteractiveWidget == WebCore::InteractiveWidgetValue::OverlaysContent;
+    BOOL keyboardShouldResizeContent = _perProcessState.viewportMetaTagInteractiveWidget == WebCore::InteractiveWidgetValue::ResizesContent;
 
-    if (adjustScrollView && !keyboardShouldOverlayContent) {
-        CGFloat bottomInsetBeforeAdjustment = [_scrollView contentInset].bottom;
-        SetForScope insetAdjustmentGuard(_perProcessState.currentlyAdjustingScrollViewInsetsForKeyboard, YES);
-        [_scrollView _adjustForAutomaticKeyboardInfo:keyboardInfo animated:YES lastAdjustment:&_lastAdjustmentForScroller];
-        CGFloat bottomInsetAfterAdjustment = [_scrollView contentInset].bottom;
-        // FIXME: This "total bottom content inset adjustment" mechanism hasn't worked since iOS 11, since -_adjustForAutomaticKeyboardInfo:animated:lastAdjustment:
-        // no longer sets -[UIScrollView contentInset] for apps linked on or after iOS 11. We should consider removing this logic, since the original bug this was
-        // intended to fix, <rdar://problem/23202254>, remains fixed through other means.
-        if (bottomInsetBeforeAdjustment != bottomInsetAfterAdjustment)
-            _totalScrollViewBottomInsetAdjustmentForKeyboard += bottomInsetAfterAdjustment - bottomInsetBeforeAdjustment;
-    }
+    if (adjustScrollView && !keyboardShouldOverlayContent)
+        [self _adjustScrollViewForKeyboardCoalescingAdjustmentsIfNeeded:keyboardInfo];
 
     if (selectionWasVisible && [_contentView _hasFocusedElement] && !CGRectIsEmpty(previousInputViewBounds) && !CGRectIsEmpty(_inputViewBoundsInWindow) && !CGRectEqualToRect(previousInputViewBounds, _inputViewBoundsInWindow))
         [self _scrollToAndRevealSelectionIfNeeded];
+
+    if (keyboardShouldResizeContent) {
+        [self _dispatchSetViewLayoutSize:[self activeViewLayoutSize:self.bounds]];
+        [self _dispatchSetActiveUnobscuredSizes];
+    }
 
     [self _scheduleVisibleContentRectUpdate];
 }
@@ -3654,6 +3998,11 @@ static WebCore::IntDegrees activeOrientation(WKWebView *webView)
 
 - (void)_showPasswordViewWithDocumentName:(NSString *)documentName passwordHandler:(void (^)(NSString *))passwordHandler
 {
+    if (_quickLookPasswordForTesting) {
+        passwordHandler(_quickLookPasswordForTesting);
+        [self _didRequestPasswordForDocument];
+        return;
+    }
     ASSERT(!_passwordView);
     _passwordView = adoptNS([[WKPasswordView alloc] initWithFrame:self.bounds documentName:documentName]);
     [_passwordView setUserDidEnterPassword:passwordHandler];
@@ -3695,7 +4044,7 @@ static WebCore::IntDegrees activeOrientation(WKWebView *webView)
 // FIXME: Likely we can remove this special case for watchOS.
 #if !PLATFORM(WATCHOS)
     if (![_scrollView _contentInsetAdjustmentBehaviorWasExternallyOverridden])
-        [_scrollView _setContentInsetAdjustmentBehaviorInternal:self._safeAreaShouldAffectObscuredInsets ? UIScrollViewContentInsetAdjustmentAlways : UIScrollViewContentInsetAdjustmentNever];
+        [_scrollView _setContentInsetAdjustmentBehaviorInternal:self._edgesWithinSafeArea == UIRectEdgeAll ? UIScrollViewContentInsetAdjustmentAlways : UIScrollViewContentInsetAdjustmentNever];
 #endif
 }
 
@@ -3707,22 +4056,44 @@ static WebCore::IntDegrees activeOrientation(WKWebView *webView)
 #endif
 }
 
-- (void)_setAvoidsUnsafeArea:(BOOL)avoidsUnsafeArea
+- (void)_setViewportFitEdges:(const WebCore::ViewportFitEdges&)viewportFitEdges
 {
-    if (_avoidsUnsafeArea == avoidsUnsafeArea)
+    if (_viewportFitEdges == viewportFitEdges)
         return;
 
-    _avoidsUnsafeArea = avoidsUnsafeArea;
+    auto previousEdgesWithinSafeArea = edgesWithinSafeArea(_viewportFitEdges);
 
-    if ([self _updateScrollViewContentInsetsIfNecessary] && !self._shouldDeferGeometryUpdates && !_overriddenLayoutParameters)
-        [self _dispatchSetViewLayoutSize:[self activeViewLayoutSize:self.bounds]];
+    [self willChangeValueForKey:@"_viewportFitEdges"];
+    _viewportFitEdges = viewportFitEdges;
 
-    [self _updateScrollViewInsetAdjustmentBehavior];
-    [self _scheduleVisibleContentRectUpdate];
+    auto newEdgesWithinSafeArea = edgesWithinSafeArea(_viewportFitEdges);
+    if (newEdgesWithinSafeArea != previousEdgesWithinSafeArea) {
+        // The scroll view applies the safe area when every edge is within it, and we
+        // apply it ourselves to some of the edges otherwise. Stop one before starting
+        // the other, so that it's never applied twice.
+        bool scrollViewAppliesSafeArea = newEdgesWithinSafeArea == UIRectEdgeAll;
+        if (!scrollViewAppliesSafeArea)
+            [self _updateScrollViewInsetAdjustmentBehavior];
 
-    id <WKUIDelegatePrivate> uiDelegate = (id <WKUIDelegatePrivate>)[self UIDelegate];
+        if ([self _updateScrollViewContentInsetsIfNecessary] && !self._shouldDeferGeometryUpdates && !_overriddenLayoutParameters)
+            [self _dispatchSetViewLayoutSize:[self activeViewLayoutSize:self.bounds]];
+
+        if (scrollViewAppliesSafeArea)
+            [self _updateScrollViewInsetAdjustmentBehavior];
+
+        [self _scheduleVisibleContentRectUpdate];
+    }
+
+    [self didChangeValueForKey:@"_viewportFitEdges"];
+
+    bool safeAreaAffectedObscuredInsets = previousEdgesWithinSafeArea != UIRectEdgeNone;
+    bool safeAreaShouldAffectObscuredInsets = newEdgesWithinSafeArea != UIRectEdgeNone;
+    if (safeAreaShouldAffectObscuredInsets == safeAreaAffectedObscuredInsets)
+        return;
+
+    id<WKUIDelegatePrivate> uiDelegate = (id<WKUIDelegatePrivate>)[self UIDelegate];
     if ([uiDelegate respondsToSelector:@selector(_webView:didChangeSafeAreaShouldAffectObscuredInsets:)])
-        [uiDelegate _webView:self didChangeSafeAreaShouldAffectObscuredInsets:avoidsUnsafeArea];
+        [uiDelegate _webView:self didChangeSafeAreaShouldAffectObscuredInsets:safeAreaShouldAffectObscuredInsets];
 }
 
 - (BOOL)_haveSetObscuredInsets
@@ -3797,6 +4168,12 @@ static WebCore::UserInterfaceLayoutDirection toUserInterfaceLayoutDirection(UISe
 - (BOOL)_shouldAvoidSecurityHeuristicScoreUpdates
 {
     return [_contentView _shouldAvoidSecurityHeuristicScoreUpdates];
+}
+
+- (void)_drawingAreaVisibleRectDidChange
+{
+    if (RefPtr drawingArea = dynamicDowncast<WebKit::RemoteLayerTreeDrawingAreaProxyIOS>(_page->drawingArea()))
+        drawingArea->visibleRectDidChange();
 }
 
 #if HAVE(UI_WINDOW_SCENE_LIVE_RESIZE)
@@ -3947,6 +4324,24 @@ static WebCore::UserInterfaceLayoutDirection toUserInterfaceLayoutDirection(UISe
     return animation;
 }
 
+- (void)_fadeInLayerForFindOverlay:(CALayer *)layer
+{
+    if (layer != [self _layerForFindOverlay])
+        return;
+
+    RetainPtr animation { [self _animationForFindOverlay:YES] };
+
+    [layer addAnimation:animation forKey:@"findOverlayFadeIn"];
+
+    [self _updateFindOverlaysOutsideContentView:^(UIView *view) {
+        RetainPtr overlayLayer { [view layer] };
+        [overlayLayer addAnimation:animation forKey:@"findOverlayFadeIn"];
+        [overlayLayer setOpacity:1];
+    }];
+
+    layer.opacity = 1;
+}
+
 - (void)_updateFindOverlayPosition
 {
     if (!_findOverlaysOutsideContentView)
@@ -4001,6 +4396,9 @@ static WebCore::UserInterfaceLayoutDirection toUserInterfaceLayoutDirection(UISe
     [self _updateFindOverlayPosition];
 
     if (CALayer *contentViewFindOverlayLayer = [self _layerForFindOverlay]) {
+        if (RefPtr drawingArea = dynamicDowncast<WebKit::RemoteLayerTreeDrawingAreaProxyIOS>(_page->drawingArea()))
+            drawingArea->layerForFindOverlayWillShow();
+
         [self _updateFindOverlaysOutsideContentView:^(UIView *view) {
             [[view layer] removeAllAnimations];
             [view setAlpha:1];
@@ -4026,6 +4424,9 @@ static WebCore::UserInterfaceLayoutDirection toUserInterfaceLayoutDirection(UISe
 
     if ([findOverlayLayer animationForKey:@"findOverlayFadeOut"])
         return;
+
+    if (RefPtr drawingArea = _page ? dynamicDowncast<WebKit::RemoteLayerTreeDrawingAreaProxyIOS>(_page->drawingArea()) : nullptr)
+        drawingArea->layerForFindOverlayWillHide();
 
     [contentViewFindOverlayLayer removeAllAnimations];
     [self _updateFindOverlaysOutsideContentView:^(UIView *view) {
@@ -4146,7 +4547,7 @@ static bool isLockdownModeWarningNeeded()
         }
 
         RunLoop::mainSingleton().dispatch([message = WTF::move(message), protectedSelf = WTF::move(protectedSelf)] {
-            NSString *appDisplayName = [[NSBundle mainBundle] objectForInfoDictionaryKey:(__bridge NSString *)_kCFBundleDisplayNameKey];
+            NSString *appDisplayName = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleDisplayName"];
             if (!appDisplayName)
                 appDisplayName = [[NSBundle mainBundle] objectForInfoDictionaryKey:(__bridge NSString *)kCFBundleNameKey];
 
@@ -4234,17 +4635,17 @@ static bool isLockdownModeWarningNeeded()
     _page->findClient().didAddLayerForFindOverlay(_page.get(), layer);
 
 #if HAVE(UIFINDINTERACTION)
-    CABasicAnimation *animation = [self _animationForFindOverlay:YES];
+    // The find client can remove the layer.
+    if (!_perProcessState.committedFindLayerID)
+        return;
 
-    [layer addAnimation:animation forKey:@"findOverlayFadeIn"];
+    RefPtr drawingArea { dynamicDowncast<WebKit::RemoteLayerTreeDrawingAreaProxyIOS>(_page->drawingArea()) };
+    if (!drawingArea)
+        return;
 
-    [self _updateFindOverlaysOutsideContentView:^(UIView *view) {
-        CALayer *overlayLayer = [view layer];
-        [overlayLayer addAnimation:animation forKey:@"findOverlayFadeIn"];
-        overlayLayer.opacity = 1;
-    }];
-
-    layer.opacity = 1;
+    drawingArea->didAddLayerForFindOverlay(*_perProcessState.committedFindLayerID, [weakSelf = WeakObjCPtr<WKWebView>(self), layer = RetainPtr { layer }] {
+        [weakSelf.get() _fadeInLayerForFindOverlay:layer];
+    });
 #endif
 }
 
@@ -4392,7 +4793,7 @@ static bool isLockdownModeWarningNeeded()
     if (!attribution)
         return nil;
 
-    URL destinationURL { makeString("https://"_s, attribution->destinationDomain) };
+    URL destinationURL { makeString("https://"_s, attribution->destinationDomain).releaseImpl() };
     return adoptNS([[UIEventAttribution alloc] initWithSourceIdentifier:attribution->sourceID destinationURL:destinationURL.createNSURL().get() sourceDescription:attribution->sourceDescription.createNSString().get() purchaser:attribution->purchaser.createNSString().get()]).autorelease();
 #else
     return nil;
@@ -4515,9 +4916,26 @@ static bool isLockdownModeWarningNeeded()
 
 - (BOOL)_safeAreaShouldAffectObscuredInsets
 {
-    if (![self usesStandardContentView])
-        return NO;
-    return _avoidsUnsafeArea;
+    return self._edgesWithinSafeArea != UIRectEdgeNone;
+}
+
+static _WKViewportFitEdge wkViewportFitEdge(WebCore::ViewportFitEdge edge)
+{
+    switch (edge) {
+    case WebCore::ViewportFitEdge::Contain:
+        return _WKViewportFitEdgeContain;
+    case WebCore::ViewportFitEdge::ImplicitCover:
+        return _WKViewportFitEdgeImplicitCover;
+    case WebCore::ViewportFitEdge::ExplicitCover:
+        return _WKViewportFitEdgeExplicitCover;
+    }
+    ASSERT_NOT_REACHED();
+    return _WKViewportFitEdgeContain;
+}
+
+- (_WKViewportFitEdges *)_viewportFitEdges
+{
+    return adoptNS([[_WKViewportFitEdges alloc] initWithTop:wkViewportFitEdge(_viewportFitEdges.top) left:wkViewportFitEdge(_viewportFitEdges.left) bottom:wkViewportFitEdge(_viewportFitEdges.bottom) right:wkViewportFitEdge(_viewportFitEdges.right)]).autorelease();
 }
 
 - (BOOL)_allowsTouchPanningAtPoint:(CGPoint)point
@@ -4574,10 +4992,12 @@ static bool isLockdownModeWarningNeeded()
     return nil;
 }
 
+#if HAVE(UIKIT_PRINTING)
 - (_WKWebViewPrintFormatter *)_webViewPrintFormatter
 {
     return checked_objc_cast<_WKWebViewPrintFormatter>(self.viewPrintFormatter);
 }
+#endif
 
 - (_WKDragInteractionPolicy)_dragInteractionPolicy
 {
@@ -4666,8 +5086,8 @@ static bool isLockdownModeWarningNeeded()
 - (void)_detectDataWithTypes:(WKDataDetectorTypes)types completionHandler:(dispatch_block_t)completion
 {
 #if ENABLE(DATA_DETECTION)
-    _page->detectDataInAllFrames(fromWKDataDetectorTypes(types), [completion = makeBlockPtr(completion), page = WeakPtr { _page.get() }] (auto&& result) {
-        if (page)
+    _page->detectDataInAllFrames(fromWKDataDetectorTypes(types), [completion = makeBlockPtr(completion), weakPage = WeakPtr { _page.get() }](auto&& result) {
+        if (RefPtr page = weakPage)
             page->setDataDetectionResult(WTF::move(result));
         if (completion)
             completion();
@@ -4805,6 +5225,8 @@ static bool isLockdownModeWarningNeeded()
         if (!CGRectIsEmpty(newBounds))
             [self _cancelAnimatedResize];
         else {
+            _perProcessState.animatedResizeRemoteFramePresentationTimeoutTimer = nullptr;
+            ++_currentDynamicViewportSizeUpdateID;
             _perProcessState.animatedResizeOldBounds = oldBounds;
             _animatedResizeOldMinimumEffectiveDeviceWidth = oldMinimumEffectiveDeviceWidth;
             _animatedResizeOldOrientation = oldOrientation;
@@ -4816,9 +5238,9 @@ static bool isLockdownModeWarningNeeded()
         [self _frameOrBoundsMayHaveChanged];
         if (_overriddenLayoutParameters) {
             [self _dispatchSetViewLayoutSize:newViewLayoutSize];
-            _page->setMinimumUnobscuredSize(WebCore::FloatSize(newMinimumUnobscuredSize));
-            _page->setDefaultUnobscuredSize(WebCore::FloatSize(newMaximumUnobscuredSize));
-            _page->setMaximumUnobscuredSize(WebCore::FloatSize(newMaximumUnobscuredSize));
+            [self _dispatchSetMinimumUnobscuredSize:WebCore::FloatSize(newMinimumUnobscuredSize)];
+            [self _dispatchSetDefaultUnobscuredSize:WebCore::FloatSize(newMaximumUnobscuredSize)];
+            [self _dispatchSetMaximumUnobscuredSize:WebCore::FloatSize(newMaximumUnobscuredSize)];
         }
         if (_overridesInterfaceOrientation)
             [self _dispatchSetDeviceOrientation:newOrientation];
@@ -4899,7 +5321,10 @@ static bool isLockdownModeWarningNeeded()
     _perProcessState.lastSentDeviceOrientation = newOrientation;
     _perProcessState.lastSentMinimumEffectiveDeviceWidth = newMinimumEffectiveDeviceWidth;
 
-    _page->dynamicViewportSizeUpdate({ newViewLayoutSize, newMinimumUnobscuredSize, newMaximumUnobscuredSize, visibleRectInContentCoordinates, unobscuredRectInContentCoordinates, futureUnobscuredRectInSelfCoordinates, unobscuredSafeAreaInsetsExtent, targetScale, newOrientation, newMinimumEffectiveDeviceWidth, ++_currentDynamicViewportSizeUpdateID });
+    _perProcessState.animatedResizeRemoteFramePresentationTimeoutTimer = nullptr;
+
+    _page->dynamicViewportSizeUpdate({ newViewLayoutSize, [self _sizeResizedByInteractiveWidget:WebCore::FloatSize(newMinimumUnobscuredSize)], [self _sizeResizedByInteractiveWidget:WebCore::FloatSize(newMaximumUnobscuredSize)], visibleRectInContentCoordinates, unobscuredRectInContentCoordinates, futureUnobscuredRectInSelfCoordinates, unobscuredSafeAreaInsetsExtent, targetScale, newOrientation, newMinimumEffectiveDeviceWidth, ++_currentDynamicViewportSizeUpdateID });
+
     if (RefPtr drawingArea = _page->drawingArea())
         drawingArea->setSize(WebCore::IntSize(newBounds.size));
 
@@ -4964,35 +5389,40 @@ static bool isLockdownModeWarningNeeded()
     CGSize imageSize = CGSizeMake(imageWidth, imageHeight);
 
 #if HAVE(CORE_ANIMATION_RENDER_SERVER)
-    // If we are parented and not hidden, and thus won't incur a significant penalty from paging in tiles, snapshot the view hierarchy directly.
-    NSString *displayName = self.window.screen.displayConfiguration.name;
+    // If we are hosted in a render server context and not hidden, and thus won't incur a significant penalty from paging in tiles, snapshot the view hierarchy directly.
+    RetainPtr<NSString> displayName = self.window.screen.displayConfiguration.name;
     if (displayName && !self.window.hidden) {
-        TraceScope snapshotScope(RenderServerSnapshotStart, RenderServerSnapshotEnd);
-        auto surface = WebCore::IOSurface::create(nullptr, WebCore::expandedIntSize(WebCore::FloatSize(imageSize)), WebCore::DestinationColorSpace::SRGB(), WebCore::IOSurface::Name::Snapshot);
-        if (!surface) {
-            completionHandler(nullptr);
-            return;
-        }
-        if (afterScreenUpdates)
-            [CATransaction synchronize];
-        CGFloat imageScaleInViewCoordinates = imageWidth / rectInViewCoordinates.size.width;
-        CATransform3D transform = CATransform3DMakeScale(imageScaleInViewCoordinates, imageScaleInViewCoordinates, 1);
-        transform = CATransform3DTranslate(transform, -rectInViewCoordinates.origin.x, -rectInViewCoordinates.origin.y, 0);
+        if (uint32_t contextID = self.layer.context.contextId) {
+            TraceScope snapshotScope(RenderServerSnapshotStart, RenderServerSnapshotEnd);
+            auto surface = WebCore::IOSurface::create(nullptr, WebCore::expandedIntSize(WebCore::FloatSize(imageSize)), WebCore::ColorSpace::SRGB(), WebCore::IOSurface::Name::Snapshot);
+            if (!surface) {
+                completionHandler(nullptr);
+                return;
+            }
+            if (afterScreenUpdates)
+                [CATransaction synchronize];
+            CGFloat imageScaleInViewCoordinates = imageWidth / rectInViewCoordinates.size.width;
+            CATransform3D transform = CATransform3DMakeScale(imageScaleInViewCoordinates, imageScaleInViewCoordinates, 1);
+            transform = CATransform3DTranslate(transform, -rectInViewCoordinates.origin.x, -rectInViewCoordinates.origin.y, 0);
 
-        CARenderServerSnapshot(MACH_PORT_NULL, @{
-            kCASnapshotMode: kCASnapshotModeLayer,
-            kCASnapshotDisplayName: displayName,
-            kCASnapshotContextId: @(self.layer.context.contextId),
-            kCASnapshotLayerId: @(reinterpret_cast<uint64_t>(self.layer)),
-            kCASnapshotDestination: (__bridge id)surface->surface(),
-            kCASnapshotOriginX: @(0),
-            kCASnapshotOriginY: @(0),
-            kCASnapshotTransform: @(transform),
-            kCASnapshotTimeOffset: @(0),
-        });
+            if (CARenderServerSnapshot(MACH_PORT_NULL, @{
+                kCASnapshotMode: kCASnapshotModeLayer,
+                kCASnapshotDisplayName: displayName.get(),
+                kCASnapshotContextId: @(contextID),
+                kCASnapshotLayerId: @(reinterpret_cast<uint64_t>(self.layer)),
+                kCASnapshotDestination: (__bridge id)surface->surface(),
+                kCASnapshotOriginX: @(0),
+                kCASnapshotOriginY: @(0),
+                kCASnapshotTransform: @(transform),
+                kCASnapshotTimeOffset: @(0),
+            })) {
+                completionHandler(WebCore::IOSurface::sinkIntoImage(WTF::move(surface)).get());
+                return;
+            }
 
-        completionHandler(WebCore::IOSurface::sinkIntoImage(WTF::move(surface)).get());
-        return;
+            WKWEBVIEW_RELEASE_LOG("%p (pageProxyID=%llu) -[WKWebView _snapshotRectAfterScreenUpdates:rectInViewCoordinates:intoImageOfWidth:completionHandler:] - CARenderServerSnapshot failed (contextID=%u), falling back", self, _page->identifier().toUInt64(), contextID);
+        } else
+            WKWEBVIEW_RELEASE_LOG("%p (pageProxyID=%llu) -[WKWebView _snapshotRectAfterScreenUpdates:rectInViewCoordinates:intoImageOfWidth:completionHandler:] - skipping render server snapshot because contextID is 0, falling back", self, _page->identifier().toUInt64());
     }
 #endif
 
@@ -5008,7 +5438,7 @@ static bool isLockdownModeWarningNeeded()
         CGContextScaleCTM(context.get(), imageScale, imageScale);
         [customContentView.get().layer renderInContext:context.get()];
 
-        completionHandler([protect(UIGraphicsGetImageFromCurrentImageContext()) CGImage]);
+        completionHandler(protect([protect(UIGraphicsGetImageFromCurrentImageContext()) CGImage]));
 
         UIGraphicsEndImageContext();
         return;
@@ -5050,9 +5480,9 @@ static bool isLockdownModeWarningNeeded()
 
     if (self._shouldDispatchOverridenLayoutParametersImmediately) {
         [self _dispatchSetViewLayoutSize:WebCore::FloatSize(overriddenLayoutParameters.viewLayoutSize)];
-        _page->setMinimumUnobscuredSize(WebCore::FloatSize(overriddenLayoutParameters.minimumUnobscuredSize));
-        _page->setDefaultUnobscuredSize(WebCore::FloatSize(overriddenLayoutParameters.maximumUnobscuredSize));
-        _page->setMaximumUnobscuredSize(WebCore::FloatSize(overriddenLayoutParameters.maximumUnobscuredSize));
+        [self _dispatchSetMinimumUnobscuredSize:WebCore::FloatSize(overriddenLayoutParameters.minimumUnobscuredSize)];
+        [self _dispatchSetDefaultUnobscuredSize:WebCore::FloatSize(overriddenLayoutParameters.maximumUnobscuredSize)];
+        [self _dispatchSetMaximumUnobscuredSize:WebCore::FloatSize(overriddenLayoutParameters.maximumUnobscuredSize)];
     }
 }
 
@@ -5070,7 +5500,7 @@ static bool isLockdownModeWarningNeeded()
     _page->setMaximumUnobscuredSize({ });
 }
 
-static std::optional<WebCore::ViewportArguments> viewportArgumentsFromDictionary(NSDictionary<NSString *, NSString *> *viewportArgumentPairs, bool metaViewportInteractiveWidgetEnabled)
+static std::optional<WebCore::ViewportArguments> viewportArgumentsFromDictionary(NSDictionary<NSString *, NSString *> *viewportArgumentPairs, bool metaViewportInteractiveWidgetEnabled, bool perEdgeViewportFitEnabled)
 {
     if (!viewportArgumentPairs)
         return std::nullopt;
@@ -5082,8 +5512,8 @@ static std::optional<WebCore::ViewportArguments> viewportArgumentsFromDictionary
             [NSException raise:NSInvalidArgumentException format:@"-[WKWebView _overrideViewportWithArguments:]: Keys and values must all be NSStrings."];
         String keyString = key;
         String valueString = value;
-        WebCore::setViewportFeature(viewportArguments, keyString, valueString, metaViewportInteractiveWidgetEnabled, [] (WebCore::ViewportErrorCode, const String& errorMessage) {
-            NSLog(@"-[WKWebView _overrideViewportWithArguments:]: Error parsing viewport argument: %s", errorMessage.utf8().data());
+        WebCore::setViewportFeature(viewportArguments, keyString, valueString, metaViewportInteractiveWidgetEnabled, perEdgeViewportFitEnabled, [](WebCore::ViewportErrorCode, const String& errorMessage) {
+            SAFE_WTFLOGALWAYS("-[WKWebView _overrideViewportWithArguments:]: Error parsing viewport argument: %s", errorMessage);
         });
     }).get()];
 
@@ -5095,7 +5525,8 @@ static std::optional<WebCore::ViewportArguments> viewportArgumentsFromDictionary
     if (!_page)
         return;
 
-    _page->setOverrideViewportArguments(viewportArgumentsFromDictionary(arguments, protect(_page->preferences())->metaViewportInteractiveWidgetEnabled()));
+    Ref preferences = _page->preferences();
+    _page->setOverrideViewportArguments(viewportArgumentsFromDictionary(arguments, preferences->metaViewportInteractiveWidgetEnabled(), preferences->perEdgeViewportFitEnabled()));
 }
 
 - (UIView *)_viewForFindUI
@@ -5123,23 +5554,16 @@ static std::optional<WebCore::ViewportArguments> viewportArgumentsFromDictionary
 
 - (void)_becomeFirstResponderWithSelectionMovingForward:(BOOL)selectingForward completionHandler:(void (^)(BOOL didBecomeFirstResponder))completionHandler
 {
-    decltype(completionHandler) completionHandlerCopy = nil;
-    if (completionHandler)
-        completionHandlerCopy = Block_copy(completionHandler);
-
-    [_contentView _becomeFirstResponderWithSelectionMovingForward:selectingForward completionHandler:[completionHandlerCopy](BOOL didBecomeFirstResponder) {
-        if (!completionHandlerCopy)
-            return;
-
-        completionHandlerCopy(didBecomeFirstResponder);
-        Block_release(completionHandlerCopy);
+    [_contentView _becomeFirstResponderWithSelectionMovingForward:selectingForward completionHandler:[completionHandler = makeBlockPtr(completionHandler)](BOOL didBecomeFirstResponder) {
+        if (completionHandler)
+            completionHandler(didBecomeFirstResponder);
     }];
 }
 
 - (id)_snapshotLayerContentsForBackForwardListItem:(WKBackForwardListItem *)item
 {
     if (_page->backForwardList().currentItem() == &item._item)
-        _page->recordNavigationSnapshot(*protect(_page->backForwardList().currentItem()));
+        _page->recordNavigationSnapshot(*_page->backForwardList().currentItem());
 
     if (RefPtr viewSnapshot = item._item.snapshot())
         return viewSnapshot->asLayerContents();
@@ -5186,6 +5610,50 @@ static std::optional<WebCore::ViewportArguments> viewportArgumentsFromDictionary
 // Currently it's only in TestRunnerWKWebView.
 - (void)_accessibilityDidGetSpeakSelectionContent:(NSString *)content
 {
+}
+
+- (_WKEffectivePageAppearance)_effectivePageAppearance
+{
+    switch (_page->effectivePageAppearance()) {
+    case WebKit::WebPageProxy::EffectivePageAppearance::Unknown:
+        return _WKEffectivePageAppearanceUnknown;
+    case WebKit::WebPageProxy::EffectivePageAppearance::Light:
+        return _WKEffectivePageAppearanceLight;
+    case WebKit::WebPageProxy::EffectivePageAppearance::Dark:
+        return _WKEffectivePageAppearanceDark;
+    }
+    ASSERT_NOT_REACHED();
+    return _WKEffectivePageAppearanceUnknown;
+}
+
+- (_WKContentInversion)_contentInversionForAccessibility
+{
+    switch (_page->contentInversion()) {
+    case WebKit::ContentInversion::System:
+        return _WKContentInversionSystem;
+    case WebKit::ContentInversion::Inverted:
+        return _WKContentInversionInverted;
+    case WebKit::ContentInversion::NotInverted:
+        return _WKContentInversionNotInverted;
+    }
+    ASSERT_NOT_REACHED();
+    return _WKContentInversionSystem;
+}
+
+- (void)_setContentInversionForAccessibility:(_WKContentInversion)contentInversion
+{
+    _page->setContentInversion([&] {
+        switch (contentInversion) {
+        case _WKContentInversionSystem:
+            return WebKit::ContentInversion::System;
+        case _WKContentInversionInverted:
+            return WebKit::ContentInversion::Inverted;
+        case _WKContentInversionNotInverted:
+            return WebKit::ContentInversion::NotInverted;
+        }
+        ASSERT_NOT_REACHED();
+        return WebKit::ContentInversion::System;
+    }());
 }
 
 - (UIView *)_fullScreenPlaceholderView
@@ -5331,7 +5799,12 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
     _perProcessState.pendingFindLayerID = std::nullopt;
     _perProcessState.committedFindLayerID = std::nullopt;
 
-    _page->removeLayerForFindOverlay([weakSelf = WeakObjCPtr<WKWebView>(self)] {
+    // A reply after a main frame process swap must not detach the find overlay of the new drawing area.
+    WeakPtr drawingArea { dynamicDowncast<WebKit::RemoteLayerTreeDrawingAreaProxyIOS>(_page->drawingArea()) };
+    _page->removeLayerForFindOverlay([weakSelf = WeakObjCPtr<WKWebView>(self), drawingArea = WTF::move(drawingArea)] {
+        if (RefPtr protectedDrawingArea = drawingArea)
+            protectedDrawingArea->didRemoveLayerForFindOverlay();
+
         auto strongSelf = weakSelf.get();
         if (!strongSelf)
             return;
@@ -5483,6 +5956,8 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
 
 #endif // ENABLE(FULLSCREEN_API)
 
+#if HAVE(UIKIT_PRINTING)
+
 @implementation WKWebView (_WKWebViewPrintFormatter)
 
 - (Class)_printFormatterClass
@@ -5490,15 +5965,9 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
     return [_WKWebViewPrintFormatter class];
 }
 
-- (id <_WKWebViewPrintProvider>)_printProvider
-{
-    RetainPtr printProvider = _customContentView ? _customContentView.get() : _contentView.get();
-    if ([printProvider conformsToProtocol:@protocol(_WKWebViewPrintProvider)])
-        return (id<_WKWebViewPrintProvider>)printProvider.autorelease();
-    return nil;
-}
-
 @end
+
+#endif // HAVE(UIKIT_PRINTING)
 
 #if ENABLE(TWO_PHASE_CLICKS)
 
@@ -5524,9 +5993,9 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
     [_contentView _commitPotentialTapFailed];
 }
 
-- (void)_didGetTapHighlightGeometries:(WebKit::TapIdentifier)requestID color:(const WebCore::Color&)color quads:(const Vector<WebCore::FloatQuad>&)highlightedQuads topLeftRadius:(const WebCore::IntSize&)topLeftRadius topRightRadius:(const WebCore::IntSize&)topRightRadius bottomLeftRadius:(const WebCore::IntSize&)bottomLeftRadius bottomRightRadius:(const WebCore::IntSize&)bottomRightRadius nodeHasBuiltInClickHandling:(BOOL)nodeHasBuiltInClickHandling
+- (void)_didGetTapHighlightGeometries:(WebKit::TapIdentifier)requestID color:(const WebCore::Color&)color quads:(const Vector<WebCore::FloatQuad>&)highlightedQuads cornerRadii:(WebCore::CornerRadii&&)cornerRadii nodeHasBuiltInClickHandling:(BOOL)nodeHasBuiltInClickHandling
 {
-    [_contentView _didGetTapHighlightForRequest:requestID color:color quads:highlightedQuads topLeftRadius:topLeftRadius topRightRadius:topRightRadius bottomLeftRadius:bottomLeftRadius bottomRightRadius:bottomRightRadius nodeHasBuiltInClickHandling:nodeHasBuiltInClickHandling];
+    [_contentView _didGetTapHighlightForRequest:requestID color:color quads:highlightedQuads cornerRadii:WTF::move(cornerRadii) nodeHasBuiltInClickHandling:nodeHasBuiltInClickHandling];
 }
 
 - (BOOL)_isPotentialTapInProgress

@@ -63,6 +63,7 @@ typedef (
     const unsigned short NETWORK_NO_SOURCE = 3;
     readonly attribute unsigned short networkState;
     [CEReactions=NotNeeded] attribute [AtomString] DOMString preload;
+    [CEReactions=NotNeeded, EnabledBySetting=LazyMediaLoadingEnabled, Reflect, Enumerated=HTMLMediaElementLoadingValues] attribute DOMString loading;
 
     readonly attribute TimeRanges buffered;
     undefined load();
@@ -120,6 +121,7 @@ typedef (
 
     // tracks
     TextTrack addTextTrack([AtomString] DOMString kind, optional [AtomString] DOMString label = "", optional [AtomString] DOMString language = "");
+    undefined removeTextTrack(TextTrack track);
     [SameObject, ImplementedAs=ensureAudioTracks] readonly attribute AudioTrackList audioTracks;
     [SameObject, ImplementedAs=ensureTextTracks] readonly attribute TextTrackList textTracks;
     [SameObject, ImplementedAs=ensureVideoTracks] readonly attribute VideoTrackList videoTracks;
@@ -136,3 +138,5 @@ typedef (
     // Internal
     [EnabledForWorld=isMediaControls, ImplementedAs=mediaControlsHost] readonly attribute MediaControlsHost? controlsHost;
 };
+
+[MissingValueDefault="eager", InvalidValueDefault="eager"] enum HTMLMediaElementLoadingValues { "lazy", "eager" };

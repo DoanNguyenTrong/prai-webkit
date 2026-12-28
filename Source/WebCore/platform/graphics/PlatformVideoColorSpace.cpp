@@ -169,6 +169,37 @@ WTF::TextStream& operator<<(WTF::TextStream& ts, PlatformVideoTransferCharacteri
     return ts;
 }
 
+WTF::TextStream& operator<<(WTF::TextStream& ts, PlatformVideoChromaLocation chromaLocation)
+{
+    switch (chromaLocation) {
+    case PlatformVideoChromaLocation::Left:
+        ts << "left"_s;
+        break;
+    case PlatformVideoChromaLocation::Center:
+        ts << "center"_s;
+        break;
+    case PlatformVideoChromaLocation::TopLeft:
+        ts << "top-left"_s;
+        break;
+    case PlatformVideoChromaLocation::Top:
+        ts << "top"_s;
+        break;
+    case PlatformVideoChromaLocation::BottomLeft:
+        ts << "bottom-left"_s;
+        break;
+    case PlatformVideoChromaLocation::Bottom:
+        ts << "bottom"_s;
+        break;
+    case PlatformVideoChromaLocation::Dv420:
+        ts << "dv420"_s;
+        break;
+    case PlatformVideoChromaLocation::Unspecified:
+        ts << "unspecified"_s;
+        break;
+    }
+    return ts;
+}
+
 WTF::TextStream& operator<<(WTF::TextStream& ts, PlatformVideoColorSpace colorSpace)
 {
     ts.dumpProperty("primaries"_s, colorSpace.primaries);
@@ -176,9 +207,12 @@ WTF::TextStream& operator<<(WTF::TextStream& ts, PlatformVideoColorSpace colorSp
     ts.dumpProperty("matrix"_s, colorSpace.matrix);
     if (colorSpace.fullRange)
         ts.dumpProperty("full-range"_s, *colorSpace.fullRange);
+    if (colorSpace.chromaLocation)
+        ts.dumpProperty("chroma-location"_s, *colorSpace.chromaLocation);
     return ts;
 }
 
+// FIXME: Per https://github.com/w3c/webcodecs/pull/998, decoded frames should expose the WebCodecs config colour space as is when any member is set, not merged with the bitstream's.
 void overrideVideoColorSpaceAsNeeded(PlatformVideoColorSpace& colorSpace, const std::optional<PlatformVideoColorSpace>& colorSpaceOverride)
 {
     if (!colorSpaceOverride)
@@ -191,6 +225,14 @@ void overrideVideoColorSpaceAsNeeded(PlatformVideoColorSpace& colorSpace, const 
         colorSpace.matrix = colorSpaceOverride->matrix;
     if (colorSpaceOverride->fullRange)
         colorSpace.fullRange = colorSpaceOverride->fullRange;
+    if (colorSpaceOverride->chromaLocation)
+        colorSpace.chromaLocation = colorSpaceOverride->chromaLocation;
+}
+
+bool usesITUR2100TF(const PlatformVideoColorSpace& colorSpace)
+{
+    return colorSpace.transfer == PlatformVideoTransferCharacteristics::PQ
+        || colorSpace.transfer == PlatformVideoTransferCharacteristics::HLG;
 }
 
 }

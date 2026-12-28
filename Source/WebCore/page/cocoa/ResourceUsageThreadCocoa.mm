@@ -35,13 +35,14 @@
 #import <JavaScriptCore/VM.h>
 #import <mach/mach.h>
 #import <mach/vm_statistics.h>
+#import <wtf/Borrow.h>
 #import <wtf/MachSendRight.h>
 #import <wtf/ResourceUsage.h>
 #import <wtf/spi/cocoa/MachVMSPI.h>
 
 namespace WebCore {
 
-static unsigned NODELETE categoryForVMTag(unsigned tag)
+NODELETE static unsigned categoryForVMTag(unsigned tag)
 {
     switch (tag) {
     case VM_MEMORY_IOKIT:
@@ -153,7 +154,7 @@ void ResourceUsageThread::platformCollectCPUData(JSC::VM*, ResourceUsageData& da
         return;
     }
 
-    mach_port_t resourceUsageMachThread = mach_thread_self();
+    auto resourceUsageMachThread = MachSendRight::adopt(mach_thread_self());
 
     // Main thread is always first.
     mach_port_t mainThreadMachThread = threads[0].sendRight.sendRight();
@@ -175,13 +176,13 @@ void ResourceUsageThread::platformCollectCPUData(JSC::VM*, ResourceUsageData& da
                 continue;
             mach_port_t machThread = thread->thread()->machThread();
             if (MACH_PORT_VALID(machThread))
-                knownWorkerThreads.set(machThread, thread->inspectorIdentifier().isolatedCopy());
+                knownWorkerThreads.set(machThread, thread->inspectorIdentifier());
         }
     }
 
     auto isDebuggerThread = [&](const ThreadInfo& thread) -> bool {
         mach_port_t machThread = thread.sendRight.sendRight();
-        if (machThread == resourceUsageMachThread)
+        if (machThread == resourceUsageMachThread.sendRight())
             return true;
 #if ENABLE(SAMPLING_PROFILER)
         if (machThread == m_samplingProfilerMachThread)
@@ -202,7 +203,7 @@ void ResourceUsageThread::platformCollectCPUData(JSC::VM*, ResourceUsageData& da
         return false;
     };
 
-    for (auto& thread : threads) {
+    for (auto& thread : borrow(threads)) {
         data.cpu += thread.usage;
         if (isDebuggerThread(thread))
             continue;

@@ -39,6 +39,7 @@
 #include "CryptoKeyData.h"
 #include "DOMTimer.h"
 #include "Document.h"
+#include "EventNames.h"
 #include "FontCustomPlatformData.h"
 #include "FontFaceSet.h"
 #include "FrameConsoleClient.h"
@@ -53,14 +54,17 @@
 #include "RTCDataChannelRemoteHandlerConnection.h"
 #include "ReportingScope.h"
 #include "ScheduledAction.h"
+#include "Scheduler.h"
 #include "ScriptExecutionContextInlines.h"
 #include "ScriptSourceCode.h"
 #include "SecurityOrigin.h"
 #include "SecurityOriginPolicy.h"
+#include "SecurityPolicyViolationEvent.h"
 #include "ServiceWorker.h"
 #include "ServiceWorkerClientData.h"
 #include "ServiceWorkerGlobalScope.h"
 #include "SocketProvider.h"
+#include "TaskSource.h"
 #include "TrustedType.h"
 #include "URLKeepingBlobAlive.h"
 #include "ViolationReportType.h"
@@ -82,23 +86,20 @@
 #include <JavaScriptCore/ScriptArguments.h>
 #include <JavaScriptCore/ScriptCallStack.h>
 #include <JavaScriptCore/VMManager.h>
+#include <wtf/Borrow.h>
 #include <wtf/Lock.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/WorkQueue.h>
 #include <wtf/threads/BinarySemaphore.h>
 
-#if ENABLE(WEBDRIVER_BIDI)
-#include "AutomationInstrumentation.h"
-#endif
-
 namespace WebCore {
 using namespace Inspector;
 
 static Lock allWorkerGlobalScopeIdentifiersLock;
-static HashSet<ScriptExecutionContextIdentifier>& NODELETE allWorkerGlobalScopeIdentifiers() WTF_REQUIRES_LOCK(allWorkerGlobalScopeIdentifiersLock)
+NODELETE static HashSet<ScriptExecutionContextIdentifier>& allWorkerGlobalScopeIdentifiers() WTF_REQUIRES_LOCK(allWorkerGlobalScopeIdentifiersLock)
 {
     static NeverDestroyed<HashSet<ScriptExecutionContextIdentifier>> identifiers;
-    ASSERT(allWorkerGlobalScopeIdentifiersLock.isLocked());
+    RELEASE_ASSERT(allWorkerGlobalScopeIdentifiersLock.isLocked());
     return identifiers;
 }
 
@@ -116,8 +117,11 @@ WorkerGlobalScope::WorkerGlobalScope(WorkerThreadType type, const WorkerParamete
     , m_ownerURL(params.ownerURL)
     , m_inspectorIdentifier(params.inspectorIdentifier)
     , m_userAgent(params.userAgent)
+    , m_navigatorPlatform(params.navigatorPlatform)
     , m_isOnline(params.isOnline)
     , m_shouldBypassMainWorldContentSecurityPolicy(params.shouldBypassMainWorldContentSecurityPolicy)
+    , m_isSecureContext(params.isSecureContext == IsSecureContext::Yes)
+    , m_hasUnpartitionedStorageAccess(params.hasUnpartitionedStorageAccess)
     , m_topOrigin(WTF::move(topOrigin))
     , m_connectionProxy(connectionProxy)
     , m_socketProvider(socketProvider)
@@ -128,6 +132,7 @@ WorkerGlobalScope::WorkerGlobalScope(WorkerThreadType type, const WorkerParamete
     , m_workerType(params.workerType)
     , m_credentials(params.credentials)
     , m_agentClusterID(params.agentClusterID)
+    , m_networkLoadPolicy(params.networkLoadPolicy)
     , m_canBeCrossOriginIsolated(params.canBeCrossOriginIsolated)
 {
     {
@@ -144,11 +149,13 @@ WorkerGlobalScope::WorkerGlobalScope(WorkerThreadType type, const WorkerParamete
     setSecurityOriginPolicy(SecurityOriginPolicy::create(WTF::move(origin)));
     setContentSecurityPolicy(makeUnique<ContentSecurityPolicy>(URL { m_url }, *this));
     setCrossOriginEmbedderPolicy(params.crossOriginEmbedderPolicy);
+    setDocumentIsolationPolicy(params.documentIsolationPolicy);
+    setIPAddressSpace(params.ipAddressSpace);
 }
 
 WorkerGlobalScope::~WorkerGlobalScope()
 {
-    ASSERT(thread()->thread() == &Thread::currentSingleton());
+    RELEASE_ASSERT(thread()->thread() == &Thread::currentSingleton());
 
     {
         Locker locker { allWorkerGlobalScopeIdentifiersLock };
@@ -157,9 +164,11 @@ WorkerGlobalScope::~WorkerGlobalScope()
 
     m_performance = nullptr;
     m_crypto = nullptr;
+    m_scheduler = nullptr;
 
-    // Notify proxy that we are going away. This can free the WorkerThread object, so do not access it after this.
-    if (auto* workerReportingProxy = thread()->workerReportingProxy())
+    // Notify proxy that we are going away. This can free the WorkerThread object and the proxy, so do not access them after this.
+    // FIXME: A CheckedPtr cannot be used here since the proxy may get destroyed on the main thread before it goes out of scope.
+    if (SUPPRESS_UNCHECKED_LOCAL auto* workerReportingProxy = thread()->workerReportingProxy())
         workerReportingProxy->workerGlobalScopeDestroyed();
 }
 
@@ -203,7 +212,7 @@ bool WorkerGlobalScope::isSecureContext() const
     if (!settingsValues().secureContextChecksEnabled)
         return true;
 
-    return m_topOrigin->isPotentiallyTrustworthy();
+    return m_isSecureContext;
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#parse-a-url
@@ -214,7 +223,7 @@ URL WorkerGlobalScope::parseURL(const String& url) const
     if (url.isNull())
         return URL();
     // Always use UTF-8 in Workers.
-    return URL(m_url, url);
+    return URL(m_url, url.impl());
 }
 
 String WorkerGlobalScope::userAgent(const URL&) const
@@ -343,7 +352,7 @@ void WorkerGlobalScope::close()
         ASSERT_WITH_SECURITY_IMPLICATION(is<WorkerGlobalScope>(context));
         WorkerGlobalScope& workerGlobalScope = downcast<WorkerGlobalScope>(context);
         // Notify parent that this context is closed. Parent is responsible for calling WorkerThread::stop().
-        if (auto* workerReportingProxy = workerGlobalScope.thread()->workerReportingProxy())
+        if (CheckedPtr workerReportingProxy = workerGlobalScope.thread()->workerReportingProxy())
             workerReportingProxy->workerGlobalScopeClosed();
     } });
 }
@@ -351,7 +360,7 @@ void WorkerGlobalScope::close()
 WorkerNavigator& WorkerGlobalScope::navigator()
 {
     if (!m_navigator)
-        lazyInitialize(m_navigator, WorkerNavigator::create(*this, m_userAgent, m_isOnline));
+        lazyInitialize(m_navigator, WorkerNavigator::create(*this, m_userAgent, m_navigatorPlatform, m_isOnline));
     return *m_navigator;
 }
 
@@ -402,8 +411,7 @@ ExceptionOr<void> WorkerGlobalScope::importScripts(const FixedVector<Variant<Ref
 {
     ASSERT(contentSecurityPolicy());
 
-    Vector<String> urlStrings;
-    urlStrings.reserveInitialCapacity(urls.size());
+    Vector<String> urlStrings(ReserveCapacityTag { }, urls.size());
     for (auto&& entry : urls) {
         auto stringValueHolder = WTF::switchOn(entry,
             [this](const String& str) -> ExceptionOr<String> {
@@ -425,9 +433,8 @@ ExceptionOr<void> WorkerGlobalScope::importScripts(const FixedVector<Variant<Ref
     if (m_workerType == WorkerType::Module)
         return Exception { ExceptionCode::TypeError, "importScripts cannot be used if worker type is \"module\""_s };
 
-    Vector<URLKeepingBlobAlive> completedURLs;
-    completedURLs.reserveInitialCapacity(urls.size());
-    for (auto& entry : urlStrings) {
+    Vector<URLKeepingBlobAlive> completedURLs(ReserveCapacityTag { }, urls.size());
+    for (auto& entry : borrow(urlStrings)) {
         URL url = parseURL(entry);
         if (!url.isValid())
             return Exception { ExceptionCode::SyntaxError };
@@ -444,7 +451,7 @@ ExceptionOr<void> WorkerGlobalScope::importScripts(const FixedVector<Variant<Ref
             cachePolicy = FetchOptions::Cache::NoCache;
     }
 
-    for (auto& url : completedURLs) {
+    for (auto& url : borrow(completedURLs)) {
         // FIXME: Convert this to check the isolated world's Content Security Policy once webkit.org/b/104520 is solved.
         bool shouldBypassMainWorldContentSecurityPolicy = this->shouldBypassMainWorldContentSecurityPolicy();
         // FIXME: Provide a source location for the blocked script URL load request.
@@ -464,16 +471,16 @@ ExceptionOr<void> WorkerGlobalScope::importScripts(const FixedVector<Variant<Ref
             NakedPtr<JSC::Exception> exception;
             ScriptSourceCode sourceCode(scriptLoader->script(), URL(scriptLoader->responseURL()), scriptLoader->isRedirected() ? URL(scriptLoader->url()) : URL());
             sourceProvider = downcast<ScriptBufferSourceProvider>(sourceCode.provider());
-            script()->evaluate(sourceCode, exception);
+            protect(script())->evaluate(sourceCode, exception);
             if (exception) {
                 if (mutedErrors)
                     return Exception { ExceptionCode::NetworkError, "Network response is CORS-cross-origin"_s };
-                script()->setException(exception);
+                protect(script())->setException(exception);
                 return { };
             }
         }
-        if (sourceProvider)
-            addImportedScriptSourceProvider(url, *sourceProvider);
+        if (RefPtr provider = sourceProvider)
+            addImportedScriptSourceProvider(url, *provider);
     }
 
     return { };
@@ -486,7 +493,7 @@ EventTarget* WorkerGlobalScope::errorEventTarget()
 
 void WorkerGlobalScope::logExceptionToConsole(const String& errorMessage, const String& sourceURL, int lineNumber, int columnNumber, RefPtr<ScriptCallStack>&&)
 {
-    if (auto* workerReportingProxy = thread()->workerReportingProxy())
+    if (CheckedPtr workerReportingProxy = thread()->workerReportingProxy())
         workerReportingProxy->postExceptionToWorkerObject(errorMessage, lineNumber, columnNumber, sourceURL);
 }
 
@@ -501,9 +508,6 @@ void WorkerGlobalScope::addConsoleMessage(std::unique_ptr<Inspector::ConsoleMess
     if (settingsValues().logsPageMessagesToSystemConsoleEnabled && sessionID && !sessionID->isEphemeral()) [[unlikely]]
         FrameConsoleClient::logMessageToSystemConsole(*message);
 
-#if ENABLE(WEBDRIVER_BIDI)
-    AutomationInstrumentation::addMessageToConsole(message);
-#endif
     InspectorInstrumentation::addMessageToConsole(*this, WTF::move(message));
 }
 
@@ -521,26 +525,23 @@ void WorkerGlobalScope::addMessage(MessageSource source, MessageLevel level, con
 
     std::unique_ptr<Inspector::ConsoleMessage> message;
     if (callStack)
-        message = makeUnique<Inspector::ConsoleMessage>(source, MessageType::Log, level, messageText, callStack.releaseNonNull(), requestIdentifier);
+        message = makeUnique<Inspector::ConsoleMessage>(source, MessageType::Log, level, messageText.impl(), callStack.releaseNonNull(), requestIdentifier);
     else
-        message = makeUnique<Inspector::ConsoleMessage>(source, MessageType::Log, level, messageText, sourceURL, lineNumber, columnNumber, state, requestIdentifier);
+        message = makeUnique<Inspector::ConsoleMessage>(source, MessageType::Log, level, messageText.impl(), sourceURL.impl(), lineNumber, columnNumber, state, requestIdentifier);
 
-#if ENABLE(WEBDRIVER_BIDI)
-    AutomationInstrumentation::addMessageToConsole(message);
-#endif
     InspectorInstrumentation::addMessageToConsole(*this, WTF::move(message));
 }
 
 std::optional<Vector<uint8_t>> WorkerGlobalScope::serializeAndWrapCryptoKey(CryptoKeyData&& keyData)
 {
     Ref protectedThis { *this };
-    auto* workerLoaderProxy = thread()->workerLoaderProxy();
+    CheckedPtr workerLoaderProxy = thread()->workerLoaderProxy();
     if (!workerLoaderProxy)
         return std::nullopt;
 
     BinarySemaphore semaphore;
     std::optional<Vector<uint8_t>> wrappedKey;
-    workerLoaderProxy->postTaskToLoader([&semaphore, &wrappedKey, keyData = crossThreadCopy(WTF::move(keyData))](auto& context) mutable  {
+    workerLoaderProxy->postTaskToLoader([&semaphore, &wrappedKey, keyData = WTF::move(keyData)](auto& context) mutable  {
         wrappedKey = context.serializeAndWrapCryptoKey(WTF::move(keyData));
         semaphore.signal();
     });
@@ -554,7 +555,7 @@ std::optional<Vector<uint8_t>> WorkerGlobalScope::serializeAndWrapCryptoKey(Cryp
 std::optional<Vector<uint8_t>> WorkerGlobalScope::unwrapCryptoKey(const Vector<uint8_t>& wrappedKey)
 {
     Ref protectedThis { *this };
-    auto* workerLoaderProxy = thread()->workerLoaderProxy();
+    CheckedPtr workerLoaderProxy = thread()->workerLoaderProxy();
     if (!workerLoaderProxy)
         return std::nullopt;
 
@@ -581,6 +582,13 @@ Crypto& WorkerGlobalScope::crypto()
 Performance& WorkerGlobalScope::performance() const
 {
     return *m_performance;
+}
+
+Scheduler& WorkerGlobalScope::scheduler()
+{
+    if (!m_scheduler)
+        m_scheduler = Scheduler::create(this);
+    return *m_scheduler;
 }
 
 CacheStorageConnection& WorkerGlobalScope::cacheStorageConnection()
@@ -646,9 +654,9 @@ Ref<FontFaceSet> WorkerGlobalScope::fonts()
     return cssFontSelector()->fontFaceSet();
 }
 
-RefPtr<FontLoadRequest> WorkerGlobalScope::fontLoadRequest(const String& url, bool, bool, LoadedFromOpaqueSource loadedFromOpaqueSource)
+RefPtr<FontLoadRequest> WorkerGlobalScope::fontLoadRequest(const CSS::URL& location, bool, bool)
 {
-    return WorkerFontLoadRequest::create(parseURL(url), loadedFromOpaqueSource);
+    return WorkerFontLoadRequest::create(parseURL(location.resolved.string()), location.modifiers, location.provenance);
 }
 
 void WorkerGlobalScope::beginLoadingFontSoon(FontLoadRequest& request)
@@ -663,7 +671,7 @@ Ref<WorkerThread> WorkerGlobalScope::thread() const
 
 void WorkerGlobalScope::releaseMemory(Synchronous synchronous)
 {
-    ASSERT(isContextThread());
+    RELEASE_ASSERT(isContextThread());
     deleteJSCodeAndGC(synchronous);
     clearDecodedScriptData();
 }
@@ -726,13 +734,13 @@ void WorkerGlobalScope::addImportedScriptSourceProvider(const URL& url, ScriptBu
 
 void WorkerGlobalScope::reportErrorToWorkerObject(const String& errorMessage)
 {
-    if (auto* workerReportingProxy = thread()->workerReportingProxy())
+    if (CheckedPtr workerReportingProxy = thread()->workerReportingProxy())
         workerReportingProxy->reportErrorToWorkerObject(errorMessage);
 }
 
 void WorkerGlobalScope::clearDecodedScriptData()
 {
-    ASSERT(isContextThread());
+    RELEASE_ASSERT(isContextThread());
 
     if (RefPtr provider = m_mainScriptSourceProvider.get())
         provider->clearDecodedData();
@@ -745,12 +753,14 @@ void WorkerGlobalScope::clearDecodedScriptData()
 
 bool WorkerGlobalScope::crossOriginIsolated() const
 {
-    return m_canBeCrossOriginIsolated == CanBeCrossOriginIsolated::Yes && crossOriginEmbedderPolicy().value == CrossOriginEmbedderPolicyValue::RequireCORP;
+    if (documentIsolationPolicy().value != DocumentIsolationPolicyValue::None || isCompatibleWithCrossOriginIsolation(crossOriginEmbedderPolicy().value))
+        return m_canBeCrossOriginIsolated == CanBeCrossOriginIsolated::Yes;
+    return false;
 }
 
 void WorkerGlobalScope::updateSourceProviderBuffers(const ScriptBuffer& mainScript, const HashMap<URL, ScriptBuffer>& importedScripts)
 {
-    ASSERT(isContextThread());
+    RELEASE_ASSERT(isContextThread());
 
     if (mainScript) {
         if (RefPtr provider = m_mainScriptSourceProvider.get())
@@ -773,7 +783,14 @@ void WorkerGlobalScope::updateServiceWorkerClientData()
 
     ASSERT(type() == WebCore::WorkerGlobalScope::Type::DedicatedWorker || type() == WebCore::WorkerGlobalScope::Type::SharedWorker);
     auto controllingServiceWorkerRegistrationIdentifier = activeServiceWorker() ? std::make_optional<ServiceWorkerRegistrationIdentifier>(activeServiceWorker()->registrationIdentifier()) : std::nullopt;
-    swClientConnection().registerServiceWorkerClient(clientOrigin(), ServiceWorkerClientData::from(*this), controllingServiceWorkerRegistrationIdentifier, String { m_userAgent });
+    swClientConnection().registerServiceWorkerClient(storageClientOrigin(), ServiceWorkerClientData::from(*this), controllingServiceWorkerRegistrationIdentifier, String { m_userAgent });
+}
+
+void WorkerGlobalScope::enqueueSecurityPolicyViolationEvent(SecurityPolicyViolationEventInit&& eventInit)
+{
+    queueTask(TaskSource::DOMManipulation, [protectedThis = Ref { *this }, event = SecurityPolicyViolationEvent::create(eventNames().securitypolicyviolationEvent, WTF::move(eventInit), Event::IsTrusted::Yes)] {
+        protectedThis->dispatchEvent(event);
+    });
 }
 
 void WorkerGlobalScope::notifyReportObservers(Ref<Report>&& reports)
@@ -788,6 +805,8 @@ String WorkerGlobalScope::endpointURIForToken(const String& token) const
 
 void WorkerGlobalScope::sendReportToEndpoints(const URL&, std::span<const String> /*endpointURIs*/, std::span<const String> /*endpointTokens*/, Ref<FormData>&&, ViolationReportType)
 {
+    // FIXME: Parse Reporting-Endpoints for workers. A policy a worker inherits, such as Document-Isolation-Policy, names its owner's endpoints,
+    // which might need specification changes.
     notImplemented();
 }
 

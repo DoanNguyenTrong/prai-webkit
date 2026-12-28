@@ -46,6 +46,15 @@ class IterableWeakSet
         return size;
     }
 
+    isEmpty()
+    {
+        for (let wrapper of this._wrappers) {
+            if (wrapper.deref())
+                return false;
+        }
+        return true;
+    }
+
     has(item)
     {
         let result = this._wrapperForItem.has(item);
@@ -93,11 +102,18 @@ class IterableWeakSet
     clear()
     {
         for (let wrapper of this._wrappers) {
-            this._wrapperForItem.delete(wrapper);
+            let item = wrapper.deref();
+            if (item)
+                this._wrapperForItem.delete(item);
             this._finalizationRegistry.unregister(wrapper);
         }
 
         this._wrappers.clear();
+    }
+
+    get firstValue()
+    {
+        return this.values().next().value;
     }
 
     keys()
@@ -134,8 +150,8 @@ class IterableWeakSet
 
     get _finalizationRegistry()
     {
-        return IterableWeakSet._finalizationRegistry ??= new FinalizationRegistry(function(heldValue) {
+        return (IterableWeakSet._finalizationRegistry ??= new FinalizationRegistry(function(heldValue) {
             heldValue.weakThis.deref()?._wrappers.delete(heldValue.wrapper);
-        });
+        }));
     }
 }

@@ -35,11 +35,14 @@
 #import "UIKitSPI.h"
 #import "WKColorExtensionView.h"
 #import "WKContentViewInteraction.h"
+#import "WKFrameInfoInternal.h"
 #import "WKFullScreenWindowController.h"
 #import "WKWebViewIOS.h"
 #import "WebPageProxy.h"
+#import "WebPageProxyTesting.h"
 #import "WebProcessProxy.h"
 #import "_WKActivatedElementInfoInternal.h"
+#import "_WKFrameHandleInternal.h"
 #import "_WKTextInputContextInternal.h"
 #import <WebCore/ColorCocoa.h>
 #import <WebCore/ColorSerialization.h>
@@ -242,7 +245,7 @@ static void dumpUIView(TextStream& ts, UIView *view, bool traverse)
     };
 
     auto pointToString = [] (auto point) {
-        return makeString("[x: "_s, point.x, " y: "_s, point.x, ']');
+        return makeString("[x: "_s, point.x, " y: "_s, point.y, ']');
     };
 
 
@@ -368,7 +371,8 @@ static void dumpUIView(TextStream& ts, UIView *view, bool traverse)
     if (ObjectIdentifier<WebCore::ProcessIdentifierType>::isValidIdentifier(processID) && ObjectIdentifier<WebCore::ScrollingNodeIDType>::isValidIdentifier(rawScrollingNodeID))
         scrollingNodeID = WebCore::ScrollingNodeID(ObjectIdentifier<WebCore::ScrollingNodeIDType>(rawScrollingNodeID), ObjectIdentifier<WebCore::ProcessIdentifierType>(processID));
 
-    if (protect(_page->scrollingCoordinatorProxy())->rootScrollingNodeID() == scrollingNodeID) {
+    RefPtr scrollingCoordinatorProxy = _page->scrollingCoordinatorProxy();
+    if (scrollingCoordinatorProxy && scrollingCoordinatorProxy->rootScrollingNodeID() == scrollingNodeID) {
         TextStream ts(TextStream::LineMode::MultipleLine);
         {
             TextStream::GroupScope scope(ts);
@@ -445,9 +449,23 @@ static void dumpUIView(TextStream& ts, UIView *view, bool traverse)
 
 - (void)_selectionBoundingRectInMainFrameCoordinatesForTesting:(void (^)(CGRect))completionHandler
 {
-    _page->convertEditorStateSelectionRectToMainFrameCoordinates(_page->selectionBoundingRectInRootViewCoordinates(), [completionHandler = makeBlockPtr(completionHandler)](WebCore::FloatRect rect) {
-        completionHandler(rect);
-    });
+    // The editor state's selection rects are already in main-frame coordinates.
+    completionHandler(_page->selectionBoundingRectInRootViewCoordinates());
+}
+
+- (void)_linkIndicatorBoundingRectAtPointForTesting:(CGPoint)point completionHandler:(void (^)(CGRect))completionHandler
+{
+    WebKit::InteractionInformationRequest request { WebCore::roundedIntPoint(point) };
+    request.includeLinkIndicator = true;
+    [_contentView doAfterPositionInformationUpdate:[completionHandler = makeBlockPtr(completionHandler)](WebKit::InteractionInformationAtPosition information) {
+        RefPtr textIndicator = information.textIndicator;
+        completionHandler(textIndicator ? textIndicator->textBoundingRectInRootViewCoordinates() : WebCore::FloatRect { });
+    } forRequest:request];
+}
+
+- (CGRect)_rectToRevealWhenZoomingToFocusedElementForTesting
+{
+    return [_contentView rectToRevealWhenZoomingToFocusedElement];
 }
 
 - (UIGestureRecognizer *)_imageAnalysisGestureRecognizer
@@ -475,6 +493,11 @@ static void dumpUIView(TextStream& ts, UIView *view, bool traverse)
     [_contentView _simulateLongPressActionAtLocation:location];
 }
 
+- (void)_simulateDoubleClickAtLocation:(CGPoint)location
+{
+    [_contentView _simulateDoubleClickAtLocation:location];
+}
+
 - (void)_simulateTextEntered:(NSString *)text
 {
     [_contentView _simulateTextEntered:text];
@@ -486,6 +509,16 @@ static void dumpUIView(TextStream& ts, UIView *view, bool traverse)
     if (_page) {
         if (RefPtr previewController = _page->systemPreviewController())
             previewController->triggerSystemPreviewActionWithTargetForTesting(elementID, documentID, pageID);
+    }
+#endif
+}
+
+- (void)_triggerSystemPreviewActionForTesting
+{
+#if USE(SYSTEM_PREVIEW)
+    if (_page) {
+        if (RefPtr previewController = _page->systemPreviewController())
+            previewController->triggerSystemPreviewAction();
     }
 #endif
 }
@@ -564,6 +597,49 @@ static void dumpUIView(TextStream& ts, UIView *view, bool traverse)
 {
     return [_contentView _fixedClippingViewBoundsForTesting];
 }
+
+- (void)_setQuickLookPasswordForTesting:(NSString *)password
+{
+    _quickLookPasswordForTesting = password;
+}
+
+- (void)_screenIsBeingCapturedForFrame:(_WKFrameHandle *)frameHandle completionHandler:(void (^)(BOOL))completionHandler
+{
+    RefPtr pageForTesting = _page->pageForTesting();
+    auto frameID = frameHandle._frameHandle.frameID();
+    if (!pageForTesting || !frameID)
+        return completionHandler(NO);
+
+    pageForTesting->screenIsBeingCaptured(*frameID, [completionHandler = makeBlockPtr(completionHandler)](bool captured) {
+        completionHandler(captured);
+    });
+}
+
+- (void)_hasActiveContextMenuInteractionInFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))completionHandler
+{
+#if USE(UICONTEXTMENU)
+    RefPtr pageForTesting = _page->pageForTesting();
+    if (!pageForTesting || !frame)
+        return completionHandler(NO);
+
+    pageForTesting->hasActiveContextMenuInteraction(frame->_frameInfo->frameInfoData().frameID, [completionHandler = makeBlockPtr(completionHandler)](bool active) {
+        completionHandler(active);
+    });
+#else
+    completionHandler(NO);
+#endif
+}
+
+- (NSArray<NSNumber *> *)_processIdentifiersWithVisibilityPropagationForTesting
+{
+    return [_contentView _processIdentifiersWithVisibilityPropagationForTesting];
+}
+
+- (NSString *)_quickLookPasswordForTesting
+{
+    return _quickLookPasswordForTesting;
+}
+
 
 @end
 

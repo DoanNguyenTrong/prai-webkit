@@ -25,14 +25,17 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUTextureSampleType.h"
 #include "GPUTextureViewDimension.h"
-#include "WebGPUTextureBindingLayout.h"
+#include <WebCore/WebGPUCppAPI.h>
+#include <wtf/Forward.h>
 
 namespace WebCore {
 
 struct GPUTextureBindingLayout {
-    WebGPU::TextureBindingLayout convertToBacking() const
+    ::WebGPU::TextureBindingLayout convertToBacking() const
     {
         return {
             WebCore::convertToBacking(sampleType),
@@ -41,9 +44,13 @@ struct GPUTextureBindingLayout {
         };
     }
 
+    Ref<JSON::Object> toJSON() const;
+
     GPUTextureSampleType sampleType { GPUTextureSampleType::Float };
     GPUTextureViewDimension viewDimension { GPUTextureViewDimension::_2d };
     bool multisampled { false };
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

@@ -23,6 +23,10 @@
  * THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#if !__has_feature(objc_arc)
+#error This file requires ARC. Add the "-fobjc-arc" compiler flag for this file.
+#endif
+
 #import "config.h"
 #import <wtf/LogInitialization.h>
 
@@ -30,12 +34,12 @@
 
 namespace WTF {
 
-String logLevelString()
+RefPtr<StringImpl> logLevelString()
 {
 #if !LOG_DISABLED
-    return [[NSUserDefaults standardUserDefaults] stringForKey:@"WTFLogging"];
+    return StringImpl::create([[NSUserDefaults standardUserDefaults] stringForKey:@"WTFLogging"]);
 #else
-    return String();
+    return nullptr;
 #endif
 }
 

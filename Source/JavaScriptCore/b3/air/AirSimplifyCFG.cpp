@@ -31,7 +31,7 @@
 #include "AirCode.h"
 #include "AirPhaseScope.h"
 
-namespace JSC { namespace B3 { namespace Air {
+namespace JSC::B3::Air {
 
 bool simplifyCFG(Code& code)
 {
@@ -58,9 +58,10 @@ bool simplifyCFG(Code& code)
     }
 
     bool changed = false;
+    bool validateAtEachPhase = shouldValidateIRAtEachPhase();
     for (BasicBlock* block : code) {
         // We rely on predecessors being conservatively correct. Verify this here.
-        if (shouldValidateIRAtEachPhase()) {
+        if (validateAtEachPhase) [[unlikely]] {
             for (BasicBlock* block : code) {
                 for (BasicBlock* successor : block->successorBlocks())
                     RELEASE_ASSERT(successor->containsPredecessor(block));
@@ -184,7 +185,7 @@ bool simplifyCFG(Code& code)
     return changed;
 }
 
-} } } // namespace JSC::B3::Air
+} // namespace JSC::B3::Air
 
 #endif // ENABLE(B3_JIT)
 

@@ -33,7 +33,7 @@ WI.QuickConsole = class QuickConsole extends WI.View
         this._toggleOrFocusKeyboardShortcut.implicitlyPreventsDefault = false;
         this._keyboardShortcutDisabled = false;
 
-        this._useExecutionContextOfInspectedNode = this._canUseExecutionContextOfInspectedNode();
+        this._automaticallyPickExecutionContext = true;
         this._restoreSelectedExecutionContextForFrame = null;
 
         this.element.classList.add("quick-console");
@@ -70,8 +70,10 @@ WI.QuickConsole = class QuickConsole extends WI.View
         WI.Frame.addEventListener(WI.Frame.Event.PageExecutionContextChanged, this._handleFramePageExecutionContextChanged, this);
         WI.Frame.addEventListener(WI.Frame.Event.ExecutionContextsCleared, this._handleFrameExecutionContextsCleared, this);
         WI.Frame.addEventListener(WI.Frame.Event.ExecutionContextAdded, this._handleFrameExecutionContextAdded, this);
+        WI.Frame.addEventListener(WI.Frame.Event.ExecutionContextRemoved, this._handleExecutionContextRemoved, this);
 
         WI.FrameTarget.addEventListener(WI.FrameTarget.Event.ExecutionContextAdded, this._handleFrameTargetExecutionContextAdded, this);
+        WI.FrameTarget.addEventListener(WI.FrameTarget.Event.ExecutionContextRemoved, this._handleExecutionContextRemoved, this);
 
         WI.debuggerManager.addEventListener(WI.DebuggerManager.Event.ActiveCallFrameDidChange, this._handleDebuggerActiveCallFrameDidChange, this);
 
@@ -107,8 +109,11 @@ WI.QuickConsole = class QuickConsole extends WI.View
 
         WI.Frame.removeEventListener(WI.Frame.Event.PageExecutionContextChanged, this._handleFramePageExecutionContextChanged, this);
         WI.Frame.removeEventListener(WI.Frame.Event.ExecutionContextsCleared, this._handleFrameExecutionContextsCleared, this);
+        WI.Frame.removeEventListener(WI.Frame.Event.ExecutionContextAdded, this._handleFrameExecutionContextAdded, this);
+        WI.Frame.removeEventListener(WI.Frame.Event.ExecutionContextRemoved, this._handleExecutionContextRemoved, this);
 
         WI.FrameTarget.removeEventListener(WI.FrameTarget.Event.ExecutionContextAdded, this._handleFrameTargetExecutionContextAdded, this);
+        WI.FrameTarget.removeEventListener(WI.FrameTarget.Event.ExecutionContextRemoved, this._handleExecutionContextRemoved, this);
 
         WI.debuggerManager.removeEventListener(WI.DebuggerManager.Event.ActiveCallFrameDidChange, this._handleDebuggerActiveCallFrameDidChange, this);
 
@@ -131,6 +136,8 @@ WI.QuickConsole = class QuickConsole extends WI.View
 
     _displayNameForExecutionContext(context, maxLength = Infinity)
     {
+        console.assert(context instanceof WI.ExecutionContext, context);
+
         function truncate(string, length) {
             if (!Number.isFinite(maxLength))
                 return string;
@@ -168,33 +175,48 @@ WI.QuickConsole = class QuickConsole extends WI.View
         return truncate(context.name, maxLength);
     }
 
-    _resolveDesiredActiveExecutionContext(forceInspectedNode)
+    _displayNameForCallFrame(callFrame, maxLength = Infinity)
+    {
+        console.assert(callFrame instanceof WI.CallFrame, callFrame);
+
+        let displayName = WI.UIString("%s \u2014 %s").format(callFrame.target.displayName, callFrame.displayName);
+        if (!Number.isFinite(maxLength))
+            return displayName;
+        return displayName.trim().truncateMiddle(maxLength);
+    }
+
+    _resolveDesiredActiveExecutionContext()
     {
         let executionContext = null;
 
-        if (this._useExecutionContextOfInspectedNode || forceInspectedNode) {
-            let inspectedNode = WI.domManager.inspectedNode;
-            if (inspectedNode) {
-                let frame = inspectedNode.frame;
-                if (frame) {
-                    let pageExecutionContext = frame.pageExecutionContext;
-                    if (pageExecutionContext)
-                        executionContext = pageExecutionContext;
-                }
+        let inspectedNode = WI.domManager.inspectedNode;
+        if (inspectedNode) {
+            let frame = inspectedNode.frame;
+            if (frame) {
+                let pageExecutionContext = frame.pageExecutionContext;
+                if (pageExecutionContext)
+                    executionContext = pageExecutionContext;
             }
         }
 
         if (!executionContext && WI.networkManager.mainFrame)
             executionContext = WI.networkManager.mainFrame.pageExecutionContext;
 
-        return executionContext || WI.mainTarget.executionContext;
+        // A multiplexing backend target has no execution context of its own.
+        if (!executionContext && !(WI.mainTarget instanceof WI.MultiplexingBackendTarget))
+            executionContext = WI.mainTarget?.executionContext || null;
+
+        return executionContext;
     }
 
     _setActiveExecutionContext(context)
     {
-        let wasActive = WI.runtimeManager.activeExecutionContext === context;
+        let useActiveCallFrame = this._automaticallyPickExecutionContext;
+
+        let wasActive = WI.runtimeManager.activeExecutionContext === context && WI.runtimeManager.useActiveCallFrame === useActiveCallFrame;
 
         WI.runtimeManager.activeExecutionContext = context;
+        WI.runtimeManager.useActiveCallFrame = useActiveCallFrame;
 
         if (wasActive)
             this._updateActiveExecutionContextDisplay();
@@ -207,20 +229,18 @@ WI.QuickConsole = class QuickConsole extends WI.View
             this._activeExecutionContextNavigationItem.hidden = hidden;
         };
 
-        if (WI.debuggerManager.activeCallFrame) {
-            toggleHidden(true);
-            return;
-        }
-
         if (!WI.runtimeManager.activeExecutionContext || !WI.networkManager.mainFrame) {
             toggleHidden(true);
             return;
         }
 
+        let activeCallFrame = WI.runtimeManager.useActiveCallFrame ? WI.debuggerManager.activeCallFrame : null;
+        let activeContext = activeCallFrame || WI.runtimeManager.activeExecutionContext;
+
         // Check if we should show the picker: multiple frames, workers, or frame targets
         let frameTargets = this._frameTargetsWithExecutionContext();
 
-        if (WI.networkManager.frames.length === 1 && !WI.targetManager.workerTargets.length && !frameTargets.length) {
+        if (!WI.debuggerManager.activeCallFrame && WI.networkManager.frames.length === 1 && !WI.targetManager.workerTargets.length && !frameTargets.length) {
             let mainFrameContexts = WI.networkManager.mainFrame.executionContextList.contexts;
             let contextsToShow = mainFrameContexts.filter((context) => context.type !== WI.ExecutionContext.Type.Internal || WI.settings.engineeringShowInternalExecutionContexts.value);
             if (contextsToShow.length <= 1) {
@@ -230,15 +250,25 @@ WI.QuickConsole = class QuickConsole extends WI.View
         }
 
         const maxLength = 40;
+        let displayName = activeCallFrame ? this._displayNameForCallFrame(activeCallFrame, maxLength) : this._displayNameForExecutionContext(activeContext, maxLength);
 
-        if (this._useExecutionContextOfInspectedNode) {
+        if (this._automaticallyPickExecutionContext) {
             this._activeExecutionContextNavigationItem.element.classList.add("automatic");
-            this._activeExecutionContextNavigationItem.element.textContent = WI.UIString("Auto \u2014 %s").format(this._displayNameForExecutionContext(WI.runtimeManager.activeExecutionContext, maxLength));
-            this._activeExecutionContextNavigationItem.tooltip = WI.UIString("Execution context for %s").format(WI.RuntimeManager.preferredSavedResultPrefix() + "0");
+            this._activeExecutionContextNavigationItem.element.textContent = WI.UIString("Auto \u2014 %s").format(displayName);
+            if (!activeCallFrame)
+                this._activeExecutionContextNavigationItem.tooltip = WI.UIString("Execution context for %s").format(WI.RuntimeManager.preferredSavedResultPrefix() + "0");
         } else {
             this._activeExecutionContextNavigationItem.element.classList.remove("automatic");
-            this._activeExecutionContextNavigationItem.element.textContent = this._displayNameForExecutionContext(WI.runtimeManager.activeExecutionContext, maxLength);
-            this._activeExecutionContextNavigationItem.tooltip = this._displayNameForExecutionContext(WI.runtimeManager.activeExecutionContext);
+            this._activeExecutionContextNavigationItem.element.textContent = displayName;
+            if (!activeCallFrame)
+                this._activeExecutionContextNavigationItem.tooltip = this._displayNameForExecutionContext(activeContext);
+        }
+
+        if (activeCallFrame) {
+            let tooltip = this._displayNameForCallFrame(activeCallFrame);
+            if (activeCallFrame.sourceCodeLocation)
+                tooltip += "\n" + activeCallFrame.sourceCodeLocation.tooltipString();
+            this._activeExecutionContextNavigationItem.tooltip = tooltip;
         }
 
         this._activeExecutionContextNavigationItem.element.appendChild(WI.ImageUtilities.useSVGSymbol("Images/UpDownArrows.svg", "selector-arrows"));
@@ -251,16 +281,17 @@ WI.QuickConsole = class QuickConsole extends WI.View
         const maxLength = 120;
 
         let activeExecutionContext = WI.runtimeManager.activeExecutionContext;
+        let activeCallFrame = WI.debuggerManager.activeCallFrame;
 
-        if (this._canUseExecutionContextOfInspectedNode()) {
-            let executionContextForInspectedNode = this._resolveDesiredActiveExecutionContext(true);
-            contextMenu.appendCheckboxItem(WI.UIString("Auto \u2014 %s").format(this._displayNameForExecutionContext(executionContextForInspectedNode, maxLength)), () => {
-                this._useExecutionContextOfInspectedNode = true;
-                this._setActiveExecutionContext(executionContextForInspectedNode);
-            }, this._useExecutionContextOfInspectedNode);
+        let automaticContext = this._resolveDesiredActiveExecutionContext();
+        let automaticContextDisplayName = activeCallFrame ? this._displayNameForCallFrame(activeCallFrame, maxLength) : this._displayNameForExecutionContext(automaticContext, maxLength);
+        contextMenu.appendCheckboxItem(WI.UIString("Auto \u2014 %s").format(automaticContextDisplayName), () => {
+            this._restoreSelectedExecutionContextForFrame = null;
+            this._automaticallyPickExecutionContext = true;
+            this._setActiveExecutionContext(automaticContext);
+        }, this._automaticallyPickExecutionContext);
 
-            contextMenu.appendSeparator();
-        }
+        contextMenu.appendSeparator();
 
         let addExecutionContext = (context, indent) => {
             if (context.type === WI.ExecutionContext.Type.Internal && !WI.settings.engineeringShowInternalExecutionContexts.value)
@@ -270,15 +301,16 @@ WI.QuickConsole = class QuickConsole extends WI.View
 
             // Mimic macOS `-[NSMenuItem setIndentationLevel]`.
             contextMenu.appendCheckboxItem("   ".repeat(indent + additionalIndent) + this._displayNameForExecutionContext(context, maxLength), () => {
-                this._useExecutionContextOfInspectedNode = false;
+                this._restoreSelectedExecutionContextForFrame = null;
+                this._automaticallyPickExecutionContext = false;
                 this._setActiveExecutionContext(context);
-            }, activeExecutionContext === context);
+            }, activeExecutionContext === context && (!activeCallFrame || !WI.runtimeManager.useActiveCallFrame));
         };
 
         let addExecutionContextsForFrame = (frame, indent) => {
             let pageExecutionContext = frame.executionContextList.pageExecutionContext;
 
-            let contexts = frame.executionContextList.contexts.sort((a, b) => {
+            let contexts = frame.executionContextList.contexts.slice().sort((a, b) => {
                 if (a === pageExecutionContext)
                     return -1;
                 if (b === pageExecutionContext)
@@ -333,7 +365,7 @@ WI.QuickConsole = class QuickConsole extends WI.View
             for (let frameTarget of frameTargets) {
                 let mainExecutionContext = frameTarget.executionContext;
 
-                let contexts = frameTarget.executionContextList.contexts.sort((a, b) => {
+                let contexts = frameTarget.executionContextList.contexts.slice().sort((a, b) => {
                     if (a === mainExecutionContext)
                         return -1;
                     if (b === mainExecutionContext)
@@ -398,10 +430,10 @@ WI.QuickConsole = class QuickConsole extends WI.View
     {
         this._updateActiveExecutionContextDisplay();
 
-        if (WI.runtimeManager.activeExecutionContext.type !== WI.ExecutionContext.Type.Internal)
+        if (WI.runtimeManager.activeExecutionContext?.type !== WI.ExecutionContext.Type.Internal)
             return;
 
-        this._useExecutionContextOfInspectedNode = this._canUseExecutionContextOfInspectedNode();
+        this._automaticallyPickExecutionContext = true;
         this._setActiveExecutionContext(this._resolveDesiredActiveExecutionContext());
     }
 
@@ -414,13 +446,28 @@ WI.QuickConsole = class QuickConsole extends WI.View
 
         this._restoreSelectedExecutionContextForFrame = null;
 
-        this._useExecutionContextOfInspectedNode = false;
+        this._automaticallyPickExecutionContext = false;
         this._setActiveExecutionContext(frame.pageExecutionContext);
     }
 
     _handleFrameExecutionContextAdded(event)
     {
         this._updateActiveExecutionContextDisplay();
+    }
+
+    _handleExecutionContextRemoved(event)
+    {
+        // A context is identified by its target and identifier, not by the object that announced it.
+        let {context} = event.data;
+        let activeExecutionContext = WI.runtimeManager.activeExecutionContext;
+        if (context.target !== activeExecutionContext?.target || context.id !== activeExecutionContext.id) {
+            this._updateActiveExecutionContextDisplay();
+            return;
+        }
+
+        this._restoreSelectedExecutionContextForFrame = null;
+        this._automaticallyPickExecutionContext = true;
+        this._setActiveExecutionContext(this._resolveDesiredActiveExecutionContext());
     }
 
     _handleFrameExecutionContextsCleared(event)
@@ -434,8 +481,8 @@ WI.QuickConsole = class QuickConsole extends WI.View
         }
 
         // If this frame is navigating and it is selected in the UI we want to reselect its new item after navigation,
-        // however when `_useExecutionContextOfInspectedNode` is true, we should keep the execution context set to `Auto`.
-        if (committingProvisionalLoad && !this._restoreSelectedExecutionContextForFrame && !this._useExecutionContextOfInspectedNode) {
+        // however when `_automaticallyPickExecutionContext` is true, we should keep the execution context set to `Auto`.
+        if (!this._restoreSelectedExecutionContextForFrame && !this._automaticallyPickExecutionContext && (committingProvisionalLoad || WI.networkManager.frameForIdentifier(event.target.id) === event.target)) {
             this._restoreSelectedExecutionContextForFrame = event.target;
 
             // As a fail safe, if the frame never gets an execution context, clear the restore value.
@@ -444,13 +491,13 @@ WI.QuickConsole = class QuickConsole extends WI.View
                     return;
                 this._restoreSelectedExecutionContextForFrame = null;
 
-                this._useExecutionContextOfInspectedNode = this._canUseExecutionContextOfInspectedNode();
+                this._automaticallyPickExecutionContext = true;
                 this._setActiveExecutionContext(this._resolveDesiredActiveExecutionContext());
             }, 100);
             return;
         }
 
-        this._useExecutionContextOfInspectedNode = this._canUseExecutionContextOfInspectedNode();
+        this._automaticallyPickExecutionContext = true;
         this._setActiveExecutionContext(this._resolveDesiredActiveExecutionContext());
     }
 
@@ -477,18 +524,18 @@ WI.QuickConsole = class QuickConsole extends WI.View
     _handleTargetRemoved(event)
     {
         let {target} = event.data;
-        if (target !== WI.runtimeManager.activeExecutionContext) {
+        if (target !== WI.runtimeManager.activeExecutionContext?.target) {
             this._updateActiveExecutionContextDisplay();
             return;
         }
 
-        this._useExecutionContextOfInspectedNode = this._canUseExecutionContextOfInspectedNode();
+        this._automaticallyPickExecutionContext = true;
         this._setActiveExecutionContext(this._resolveDesiredActiveExecutionContext());
     }
 
     _handleInspectedNodeChanged(event)
     {
-        if (!this._useExecutionContextOfInspectedNode)
+        if (!this._automaticallyPickExecutionContext)
             return;
 
         this._setActiveExecutionContext(this._resolveDesiredActiveExecutionContext());
@@ -499,14 +546,11 @@ WI.QuickConsole = class QuickConsole extends WI.View
         this._updateActiveExecutionContextDisplay();
     }
 
-    _canUseExecutionContextOfInspectedNode()
-    {
-        return InspectorBackend.hasDomain("DOM");
-    }
-
     _frameTargetsWithExecutionContext()
     {
-        return WI.targetManager.targets.filter((target) => target instanceof WI.FrameTarget && target.executionContext);
+        // A frame target's context is already listed under its frame, so only surface the ones whose
+        // frame is unknown to the frontend.
+        return WI.targetManager.targets.filter((target) => target instanceof WI.FrameTarget && target.executionContext && !target.executionContext.frame);
     }
 
     _toggleOrFocus(event)

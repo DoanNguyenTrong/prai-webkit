@@ -68,7 +68,7 @@ void WebServiceWorkerFetchTaskClient::didReceiveRedirection(const WebCore::Resou
     connection->send(Messages::ServiceWorkerFetchTask::DidReceiveRedirectResponse { response }, m_fetchIdentifier);
 }
 
-void WebServiceWorkerFetchTaskClient::didReceiveResponse(ResourceResponse&& response)
+void WebServiceWorkerFetchTaskClient::didReceiveResponse(ResourceResponse&& response, const URL& firstResponseURL)
 {
     Locker lock(m_connectionLock);
 
@@ -80,7 +80,7 @@ void WebServiceWorkerFetchTaskClient::didReceiveResponse(ResourceResponse&& resp
     if (m_needsContinueDidReceiveResponseMessage)
         m_waitingForContinueDidReceiveResponseMessage = true;
 
-    connection->send(Messages::ServiceWorkerFetchTask::DidReceiveResponse { WTF::move(response), m_needsContinueDidReceiveResponseMessage }, m_fetchIdentifier);
+    connection->send(Messages::ServiceWorkerFetchTask::DidReceiveResponse { WTF::move(response), firstResponseURL, m_needsContinueDidReceiveResponseMessage }, m_fetchIdentifier);
 }
 
 void WebServiceWorkerFetchTaskClient::didReceiveData(const SharedBuffer& buffer)
@@ -114,8 +114,9 @@ void WebServiceWorkerFetchTaskClient::didReceiveFormDataAndFinish(Ref<FormData>&
     didReceiveFormDataAndFinishInternal(WTF::move(formData));
 }
 
-void WebServiceWorkerFetchTaskClient::didReceiveFormDataAndFinishInternal(Ref<FormData>&& formData)
+void WebServiceWorkerFetchTaskClient::didReceiveFormDataAndFinishInternal(Ref<FormData>&& formDataMoveIn)
 {
+    Ref formData = WTF::move(formDataMoveIn);
     if (auto sharedBuffer = formData->asSharedBuffer()) {
         didReceiveDataInternal(sharedBuffer.releaseNonNull());
         didFinishInternal({ });
@@ -142,7 +143,7 @@ void WebServiceWorkerFetchTaskClient::didReceiveFormDataAndFinishInternal(Ref<Fo
         return;
     }
 
-    callOnMainRunLoop([this, protectedThis = Ref { *this }, blobURL = WTF::move(blobURL).isolatedCopy()] () {
+    callOnMainRunLoop([this, protectedThis = Ref { *this }, blobURL = WTF::move(blobURL)] {
         RefPtr serviceWorkerThreadProxy = SWContextManager::singleton().serviceWorkerThreadProxy(m_serviceWorkerIdentifier);
         if (!serviceWorkerThreadProxy) {
             didFail(internalError(blobURL));
@@ -226,7 +227,7 @@ void WebServiceWorkerFetchTaskClient::didFinishInternal(const NetworkLoadMetrics
         RELEASE_LOG(ServiceWorker, "ServiceWorkerFrameLoaderClient::didFinish while waiting, fetch identifier %" PRIu64, m_fetchIdentifier.toUInt64());
 
         m_didFinish = true;
-        m_networkLoadMetrics = metrics.isolatedCopy();
+        m_networkLoadMetrics = metrics;
         return;
     }
 
@@ -270,7 +271,10 @@ void WebServiceWorkerFetchTaskClient::doCancel()
 
 void WebServiceWorkerFetchTaskClient::convertFetchToDownload()
 {
-    m_isDownload = true;
+    {
+        Locker lock { m_connectionLock };
+        m_isDownload = true;
+    }
     continueDidReceiveResponse();
 }
 

@@ -47,7 +47,7 @@ namespace WebCore {
 
 void prefetchDNS(const String& hostname)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     if (hostname.isEmpty())
         return;
 
@@ -56,7 +56,7 @@ void prefetchDNS(const String& hostname)
 
 void resolveDNS(const String& hostname, uint64_t identifier, DNSCompletionHandler&& completionHandler)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     if (hostname.isEmpty())
         return completionHandler(makeUnexpected(DNSError::CannotResolve));
 
@@ -120,31 +120,18 @@ bool IPAddress::isLoopback() const
 
 std::optional<IPAddress> IPAddress::fromString(const String& string)
 {
-#if OS(UNIX)
+#if OS(UNIX) || OS(WINDOWS)
     struct in6_addr addressV6;
-    if (inet_pton(AF_INET6, string.utf8().data(), &addressV6))
+    if (inet_pton(AF_INET6, makeUTF8CString(string).legacyCStringPointer(), &addressV6))
         return IPAddress { addressV6 };
 
     struct in_addr addressV4;
-    if (inet_pton(AF_INET, string.utf8().data(), &addressV4))
+    if (inet_pton(AF_INET, makeUTF8CString(string).legacyCStringPointer(), &addressV4))
         return IPAddress { addressV4 };
 #else
-    // FIXME: Add support for this method on Windows.
     UNUSED_PARAM(string);
 #endif
     return std::nullopt;
-}
-
-IPAddress IPAddress::isolatedCopy() const
-{
-    if (isIPv4())
-        return IPAddress { ipv4Address() };
-
-    if (isIPv6())
-        return IPAddress { ipv6Address() };
-
-    RELEASE_ASSERT_NOT_REACHED();
-    return IPAddress { WTF::HashTableEmptyValue };
 }
 
 unsigned IPAddress::matchingNetMaskLength(const IPAddress& other) const

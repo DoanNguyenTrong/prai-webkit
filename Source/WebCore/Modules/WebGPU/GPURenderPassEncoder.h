@@ -25,45 +25,49 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
+#include "BufferSource.h"
+#include "EventTarget.h"
 #include "GPUColorDict.h"
 #include "GPUIndexFormat.h"
 #include "GPUIntegralTypes.h"
-#include "WebGPURenderPassEncoder.h"
 #include <JavaScriptCore/Uint32Array.h>
+#include <WebCore/WebGPUCppAPI.h>
+#include <cstdint>
 #include <optional>
 #include <wtf/Ref.h>
-#include <wtf/RefCounted.h>
+#include <wtf/RefCountedAndCanMakeWeakPtr.h>
 #include <wtf/RefPtr.h>
 #include <wtf/Vector.h>
+#include <wtf/WeakPtr.h>
 #include <wtf/text/WTFString.h>
 
 namespace WebCore {
 
 class GPUBindGroup;
 class GPUBuffer;
+class GPUCommandEncoder;
+class GPUDevice;
 class GPUQuerySet;
 class GPURenderBundle;
 class GPURenderPipeline;
 template<typename> class ExceptionOr;
 
-namespace WebGPU {
-class Device;
-}
-
-class GPURenderPassEncoder : public RefCounted<GPURenderPassEncoder> {
+class GPURenderPassEncoder : public RefCountedAndCanMakeWeakPtr<GPURenderPassEncoder> {
 public:
-    static Ref<GPURenderPassEncoder> create(Ref<WebGPU::RenderPassEncoder>&& backing, WebGPU::Device& device)
+    static Ref<GPURenderPassEncoder> create(Ref<::WebGPU::RenderPassEncoder>&& backing, String&& label, GPUCommandEncoder& commandEncoder, uint8_t canvasColorAttachmentMask)
     {
-        return adoptRef(*new GPURenderPassEncoder(WTF::move(backing), device));
+        return adoptRef(*new GPURenderPassEncoder(WTF::move(backing), WTF::move(label), commandEncoder, canvasColorAttachmentMask));
     }
 
-    String NODELETE label() const;
+    NODELETE String label() const;
     void setLabel(String&&);
 
     void setPipeline(const GPURenderPipeline&);
 
-    void setIndexBuffer(const GPUBuffer&, GPUIndexFormat, GPUSize64 offset, std::optional<GPUSize64>);
-    void setVertexBuffer(GPUIndex32 slot, const GPUBuffer*, GPUSize64 offset, std::optional<GPUSize64>);
+    void setIndexBuffer(GPUBuffer&, GPUIndexFormat, GPUSize64 offset, std::optional<GPUSize64>);
+    void setVertexBuffer(GPUIndex32 slot, GPUBuffer*, GPUSize64 offset, std::optional<GPUSize64>);
 
     void draw(GPUSize32 vertexCount, GPUSize32 instanceCount,
         GPUSize32 firstVertex, GPUSize32 firstInstance);
@@ -72,8 +76,8 @@ public:
         GPUSignedOffset32 baseVertex,
         GPUSize32 firstInstance);
 
-    void drawIndirect(const GPUBuffer& indirectBuffer, GPUSize64 indirectOffset);
-    void drawIndexedIndirect(const GPUBuffer& indirectBuffer, GPUSize64 indirectOffset);
+    void drawIndirect(GPUBuffer& indirectBuffer, GPUSize64 indirectOffset);
+    void drawIndexedIndirect(GPUBuffer& indirectBuffer, GPUSize64 indirectOffset);
 
     void setBindGroup(GPUIndex32, const GPUBindGroup*,
         std::optional<Vector<GPUBufferDynamicOffset>>&& dynamicOffsets);
@@ -82,6 +86,8 @@ public:
         const Uint32Array& dynamicOffsetsData,
         GPUSize64 dynamicOffsetsDataStart,
         GPUSize32 dynamicOffsetsDataLength);
+
+    ExceptionOr<void> setImmediates(GPUSize32 rangeOffset, BufferSource&& data, GPUSize64 dataOffset, std::optional<GPUSize64>);
 
     void pushDebugGroup(String&& groupLabel);
     void popDebugGroup();
@@ -103,15 +109,27 @@ public:
     void executeBundles(Vector<Ref<GPURenderBundle>>&&);
     void end();
 
-    WebGPU::RenderPassEncoder& backing() { return m_backing; }
-    const WebGPU::RenderPassEncoder& backing() const { return m_backing; }
+    ::WebGPU::RenderPassEncoder& backing() LIFETIME_BOUND { return m_backing; }
+    const ::WebGPU::RenderPassEncoder& backing() const LIFETIME_BOUND { return m_backing; }
+
+    NODELETE GPUDevice* device() const;
+
+    bool hasActiveInspectorCanvasCallTracer() const;
 
 private:
-    GPURenderPassEncoder(Ref<WebGPU::RenderPassEncoder>&& backing, WebGPU::Device&);
+    GPURenderPassEncoder(Ref<::WebGPU::RenderPassEncoder>&&, String&& label, GPUCommandEncoder&, uint8_t canvasColorAttachmentMask);
 
-    Ref<WebGPU::RenderPassEncoder> m_backing;
-    WeakPtr<WebGPU::Device> m_device;
+    Ref<::WebGPU::RenderPassEncoder> m_backing;
+    String m_label;
+    WeakPtr<GPUDevice, WeakPtrImplWithEventTargetData> m_device;
+    WeakPtr<GPURenderPipeline> m_currentPipeline;
+
+    GPUColor m_blendConstant { GPUColorDict { } };
+    const uint8_t m_canvasColorAttachmentMask;
+
     std::optional<String> m_overrideLabel;
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

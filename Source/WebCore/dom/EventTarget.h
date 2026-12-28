@@ -50,6 +50,8 @@ namespace WebCore {
 
 enum class EventTargetInterfaceType : uint8_t;
 class DOMWrapperWorld;
+class Event;
+class EventDispatcher;
 class EventTarget;
 class JSEventListener;
 class WebCoreOpaqueRoot;
@@ -61,9 +63,9 @@ struct EventTargetData {
 public:
     EventTargetData() = default;
 
-    void clear()
+    void clear(const EventTarget& owner)
     {
-        eventListenerMap.clearEntriesForTearDown();
+        eventListenerMap.clearEntriesForTearDown(owner);
     }
 
     EventListenerMap eventListenerMap;
@@ -84,17 +86,17 @@ private:
 class WEBCORE_EXPORT EventTarget : public ScriptWrappable, public CanMakeWeakPtrWithBitField<EventTarget, WeakPtrFactoryInitialization::Lazy, WeakPtrImplWithEventTargetData> {
     WTF_MAKE_TZONE_ALLOCATED(EventTarget);
 public:
-    static Ref<EventTarget> create(ScriptExecutionContext&);
+    NODELETE static Ref<EventTarget> create(ScriptExecutionContext&);
 
     inline void ref(); // Defined in EventTargetInlines.h.
     inline void deref(); // Defined in EventTargetInlines.h.
 
-    virtual enum EventTargetInterfaceType NODELETE eventTargetInterface() const = 0;
+    NODELETE virtual enum EventTargetInterfaceType eventTargetInterface() const = 0;
     virtual ScriptExecutionContext* scriptExecutionContext() const = 0;
 
-    virtual WebCoreOpaqueRoot NODELETE opaqueRoot() const;
+    NODELETE virtual WebCoreOpaqueRoot opaqueRoot() const;
 
-    virtual bool NODELETE isPaymentRequest() const;
+    NODELETE virtual bool isPaymentRequest() const;
 
     using AddEventListenerOptionsOrBoolean = Variant<AddEventListenerOptions, bool>;
     void addEventListenerForBindings(const AtomString& eventType, RefPtr<EventListener>&&, AddEventListenerOptionsOrBoolean&&);
@@ -120,15 +122,14 @@ public:
 
     inline bool hasEventListeners() const; // Defined in EventTargetInlines.h
     inline bool hasEventListeners(const AtomString& eventType) const; // Defined in EventTargetInlines.h
-    bool hasAnyEventListeners(std::span<const AtomString> eventTypes) const;
+    NODELETE bool hasAnyEventListeners(std::span<const AtomString> eventTypes) const;
     inline bool hasCapturingEventListeners(const AtomString& eventType); // Defined in EventTargetInlines.h
-    bool NODELETE hasActiveEventListeners(const AtomString& eventType) const;
+    NODELETE bool hasActiveEventListeners(const AtomString& eventType) const;
 
     Vector<AtomString> eventTypes() const;
-    const EventListenerVector& NODELETE eventListeners(const AtomString& eventType);
+    NODELETE const EventListenerVector& eventListeners(const AtomString& eventType);
 
     enum class EventInvokePhase { Capturing, Bubbling };
-    void fireEventListeners(Event&, EventInvokePhase);
 
     template<typename Visitor>
     inline void visitJSEventListenersInGCThread(Visitor&); // Defined in EventTargetInlines.h
@@ -150,8 +151,8 @@ public:
     bool isInGCReacheableRefMap() const { return hasEventTargetFlag(EventTargetFlag::IsInGCReachableRefMap); }
     void setIsInGCReacheableRefMap(bool flag) { setEventTargetFlag(EventTargetFlag::IsInGCReachableRefMap, flag); }
 
-    bool hasValidQuerySelectorAllResults() const { return hasEventTargetFlag(EventTargetFlag::HasValidQuerySelectorAllResults); }
-    void setHasValidQuerySelectorAllResults(bool flag) { setEventTargetFlag(EventTargetFlag::HasValidQuerySelectorAllResults, flag); }
+    bool hasValidQuerySelectorResults() const { return hasEventTargetFlag(EventTargetFlag::HasValidQuerySelectorResults); }
+    void setHasValidQuerySelectorResults(bool flag) { setEventTargetFlag(EventTargetFlag::HasValidQuerySelectorResults, flag); }
 
     bool hasInternalTouchEventHandling() const { return hasEventTargetFlag(EventTargetFlag::HasInternalTouchEventHandling); }
     void setHasInternalTouchEventHandling(bool flag) { setEventTargetFlag(EventTargetFlag::HasInternalTouchEventHandling, flag); }
@@ -175,7 +176,7 @@ protected:
         IsConnected = 1 << 3,
         IsInShadowTree = 1 << 4,
         HasBeenInUserAgentShadowTree = 1 << 5,
-        HasValidQuerySelectorAllResults = 1 << 6,
+        HasValidQuerySelectorResults = 1 << 6,
         // Element bits
         HasSyntheticAttrChildNodes = 1 << 7,
         HasDuplicateAttribute = 1 << 8,
@@ -198,9 +199,13 @@ protected:
     void clearEventTargetFlag(EventTargetFlag flag) { setEventTargetFlag(flag, false); }
 
 private:
+    friend class EventContext;
+    friend class EventDispatcher;
+
     virtual void refEventTarget() = 0;
     virtual void derefEventTarget() = 0;
 
+    void fireEventListeners(Event&, EventInvokePhase);
     void innerInvokeEventListeners(Event&, EventListenerVector, EventInvokePhase);
 };
 

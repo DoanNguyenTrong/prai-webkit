@@ -62,9 +62,11 @@ public:
     bool hasPendingKeyframesUpdate() const { return m_hasPendingKeyframesUpdate; }
     bool hasPropertiesOverridenAfterAnimation() const { return m_hasPropertiesOverridenAfterAnimation; }
     void setHasPropertiesOverridenAfterAnimation(bool value) { m_hasPropertiesOverridenAfterAnimation = value; }
+    bool hasDisplayAffectedByAnimations() const { return m_hasDisplayAffectedByAnimations; }
+    void setHasDisplayAffectedByAnimations(bool value) { m_hasDisplayAffectedByAnimations = value; }
 
 private:
-    std::unique_ptr<KeyframeEffectStack> m_keyframeEffectStack;
+    const std::unique_ptr<KeyframeEffectStack> m_keyframeEffectStack;
     std::unique_ptr<const Style::ComputedStyle> m_lastStyleChangeEventStyle;
     AnimationCollection m_animations;
     CSSAnimationCollection m_animationsCreatedByMarkup;
@@ -72,6 +74,7 @@ private:
     AnimatableCSSPropertyToTransitionMap m_runningTransitionsByProperty;
     bool m_hasPendingKeyframesUpdate { false };
     bool m_hasPropertiesOverridenAfterAnimation { false };
+    bool m_hasDisplayAffectedByAnimations { false };
 };
 
 } // namespace WebCore

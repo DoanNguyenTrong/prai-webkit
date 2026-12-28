@@ -30,9 +30,11 @@
 #include <WebCore/FloatRect.h>
 #include <WebCore/FloatSize.h>
 #include <WebCore/IntPoint.h>
+#include <WebCore/IntSize.h>
 #include <WebCore/NodeIdentifier.h>
 #include <WebCore/WebKitJSHandle.h>
 #include <wtf/Forward.h>
+#include <wtf/Seconds.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/URL.h>
 #include <wtf/UniqueRef.h>
@@ -66,6 +68,7 @@ struct Interaction {
     std::optional<NodeIdentifier> nodeIdentifier;
     std::optional<JSHandleIdentifier> targetNodeHandleIdentifier;
     FloatSize scrollDelta;
+    Seconds duration;
     bool replaceAll { false };
     bool scrollToVisible { false };
 };
@@ -79,6 +82,7 @@ struct InteractionDescription {
     String description;
     Vector<String> stringsToValidate;
     bool didFindTargetNode { true };
+    bool describesInteractionTarget { true };
 };
 
 enum class EventListenerCategory : uint8_t {
@@ -96,19 +100,28 @@ enum class NodeIdentifierInclusion : uint8_t {
     AllContainers,
 };
 
+enum class TextVisibility : bool {
+    Evident,
+    Uncertain,
+};
+
 struct Request {
     HashMap<String, HashMap<JSHandleIdentifier, String>> clientNodeAttributes;
     std::optional<FloatRect> collectionRectInRootView;
     std::optional<JSHandleIdentifier> targetNodeHandleIdentifier;
     Vector<JSHandleIdentifier> handleIdentifiersOfNodesToSkip;
+    std::optional<NodeIdentifier> contextMenuTargetNodeIdentifier;
     bool mergeParagraphs { false };
     bool skipNearlyTransparentContent { false };
+    bool detectTextWithUncertainVisibility { false };
     NodeIdentifierInclusion nodeIdentifierInclusion { NodeIdentifierInclusion::None };
     OptionSet<EventListenerCategory> eventListenerCategories;
     bool includeAccessibilityAttributes { false };
     bool includeTextInAutoFilledControls { false };
     bool includeOffscreenPasswordFields { false };
     bool includeTagName { false };
+    bool includeSameOriginSubframes { true };
+    bool includeClippedContent { true };
 #if ENABLE(DATA_DETECTION)
     OptionSet<DataDetectorType> dataDetectorTypes;
 #endif
@@ -126,11 +139,16 @@ struct TextItemData {
     std::optional<CharacterRange> selectedRange;
     String content;
     std::optional<Editable> editable;
+    TextVisibility visibility { TextVisibility::Evident };
 };
 
 struct ScrollableItemData {
     FloatSize contentSize;
+    IntSize visibleSize;
     IntPoint scrollPosition;
+    IntPoint scrollOffset;
+    bool canScrollHorizontally { false };
+    bool canScrollVertically { false };
     bool isRoot { false };
     bool hasOverflowItems { false };
 };
@@ -156,6 +174,13 @@ struct IFrameData {
     FrameIdentifier identifier;
 };
 
+enum class MediaType : bool { Video, Audio };
+
+struct MediaItemData {
+    MediaType type { MediaType::Video };
+    bool hasControls { false };
+};
+
 struct ContentEditableData {
     bool isPlainTextOnly { false };
     bool isFocused { false };
@@ -179,6 +204,8 @@ struct TextFormControlData {
     bool isReadonly { false };
     bool isDisabled { false };
     bool isChecked { false };
+    bool isIndeterminate { false };
+    bool isSwitch { false };
     bool isAutofilled { false };
 };
 
@@ -206,10 +233,19 @@ enum class ContainerType : uint8_t {
     Subscript,
     Superscript,
     Strikethrough,
+    Table,
+    TableCaption,
+    TableRow,
     Generic,
 };
 
-using ItemData = Variant<ContainerType, TextItemData, ScrollableItemData, ImageItemData, SelectData, ContentEditableData, TextFormControlData, FormData, LinkItemData, IFrameData>;
+struct TableCellData {
+    unsigned columnSpan { 1 };
+    unsigned rowSpan { 1 };
+    bool isHeader { false };
+};
+
+using ItemData = Variant<ContainerType, TextItemData, ScrollableItemData, ImageItemData, SelectData, ContentEditableData, TextFormControlData, FormData, LinkItemData, IFrameData, MediaItemData, TableCellData>;
 
 struct Item {
     ItemData data;
@@ -229,6 +265,8 @@ struct Item {
     unsigned visualBlockContainerNumber { 0 };
     bool hasLineThrough { false };
     bool isVisuallyClickable { false };
+    bool isDisabled { false };
+    Vector<std::pair<String, String>> dataAttributeCandidates { };
 
     template<typename T> bool hasData() const
     {
@@ -248,7 +286,6 @@ struct Result {
 
     Item rootItem;
     unsigned visibleTextLength { 0 };
-    std::optional<String> pdfMarkdownContent;
 };
 
 struct PageResults {

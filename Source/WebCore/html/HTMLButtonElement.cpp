@@ -28,6 +28,7 @@
 
 #include "CommandEvent.h"
 #include "CommonAtomStrings.h"
+#include "ContainerNodeInlines.h"
 #include "DOMFormData.h"
 #include "ElementInlines.h"
 #include "EventNames.h"
@@ -37,6 +38,7 @@
 #include "KeyboardEvent.h"
 #include "RenderButton.h"
 #include "Settings.h"
+#include "StyleAppearance.h"
 #include "StyleComputedStyle+GettersInlines.h"
 #include <wtf/SetForScope.h>
 #include <wtf/StdLibExtras.h>
@@ -87,10 +89,15 @@ void HTMLButtonElement::removingSteps(RemovalType removalType, ContainerNode& ol
     computeType(attributeWithoutSynchronization(HTMLNames::typeAttr));
 }
 
-RenderPtr<RenderElement> HTMLButtonElement::createElementRenderer(Style::ComputedStyle&& style, const RenderTreePosition& position)
+bool HTMLButtonElement::supportsBaseAppearance(StyleAppearance appearance) const
+{
+    return appearance == StyleAppearance::Base;
+}
+
+RenderPtr<RenderElement> HTMLButtonElement::createElementRenderer(UniqueRef<Style::ComputedStyle>&& style, const RenderTreePosition& position)
 {
     // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
-    if (style.display().isFlexibleOrGridFormattingContextBox())
+    if (style->display().isFlexibleOrGridFormattingContextBox())
         return HTMLFormControlElement::createElementRenderer(WTF::move(style), position);
     return createRenderer<RenderButton>(*this, WTF::move(style));
 }
@@ -128,19 +135,29 @@ bool HTMLButtonElement::hasPresentationalHintsForAttribute(const QualifiedName& 
 
 void HTMLButtonElement::attributeChanged(const QualifiedName& name, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason attributeModificationReason)
 {
+    auto updateType = [&](const AtomString& typeAttrValue, bool wasExplicitlySetSubmitButton) {
+        computeType(typeAttrValue);
+        // The renderer records submit-ness when it is created.
+        if (wasExplicitlySetSubmitButton != isExplicitlySetSubmitButton() && renderer())
+            invalidateStyleAndRenderersForSubtree();
+    };
+
     if (name == typeAttr)
-        computeType(newValue);
-    else if ((name == commandAttr || name == commandforAttr) && document().settings().commandAttributesEnabled())
-        computeType(attributeWithoutSynchronization(HTMLNames::typeAttr));
+        updateType(newValue, isSubmitButton() && !oldValue.isNull());
+    else if (name == commandAttr || name == commandforAttr)
+        updateType(attributeWithoutSynchronization(HTMLNames::typeAttr), isExplicitlySetSubmitButton());
     else
         HTMLFormControlElement::attributeChanged(name, oldValue, newValue, attributeModificationReason);
 }
 
+void HTMLButtonElement::descendantsChanged()
+{
+    if (RefPtr select = dynamicDowncast<HTMLSelectElement>(parentNode()); select && select->buttonElement() == this)
+        select->buttonElementChildrenChanged();
+}
+
 RefPtr<Element> HTMLButtonElement::commandForElement() const
 {
-    if (!document().settings().commandAttributesEnabled())
-        return nullptr;
-
     if (isDisabledFormControl())
         return nullptr;
 
@@ -149,37 +166,37 @@ RefPtr<Element> HTMLButtonElement::commandForElement() const
 
 static const AtomString& togglePopoverAtom()
 {
-    static MainThreadNeverDestroyed<const AtomString> identifier("toggle-popover"_s);
+    static NeverDestroyed<const AtomString> identifier("toggle-popover"_s);
     return identifier;
 }
 
 static const AtomString& showPopoverAtom()
 {
-    static MainThreadNeverDestroyed<const AtomString> identifier("show-popover"_s);
+    static NeverDestroyed<const AtomString> identifier("show-popover"_s);
     return identifier;
 }
 
 static const AtomString& hidePopoverAtom()
 {
-    static MainThreadNeverDestroyed<const AtomString> identifier("hide-popover"_s);
+    static NeverDestroyed<const AtomString> identifier("hide-popover"_s);
     return identifier;
 }
 
 static const AtomString& closeAtom()
 {
-    static MainThreadNeverDestroyed<const AtomString> identifier("close"_s);
+    static NeverDestroyed<const AtomString> identifier("close"_s);
     return identifier;
 }
 
 static const AtomString& requestCloseAtom()
 {
-    static MainThreadNeverDestroyed<const AtomString> identifier("request-close"_s);
+    static NeverDestroyed<const AtomString> identifier("request-close"_s);
     return identifier;
 }
 
 static const AtomString& showModalAtom()
 {
-    static MainThreadNeverDestroyed<const AtomString> identifier("show-modal"_s);
+    static NeverDestroyed<const AtomString> identifier("show-modal"_s);
     return identifier;
 }
 
@@ -308,7 +325,7 @@ void HTMLButtonElement::defaultEventHandler(Event& event)
         handlePopoverTargetAction(protect(event.target()).get());
     }
 
-    if (RefPtr keyboardEvent = dynamicDowncast<KeyboardEvent>(event)) {
+    if (RefPtr keyboardEvent = dynamicDowncast<KeyboardEvent>(event); keyboardEvent && document().focusedElement() == this) {
         if (keyboardEvent->type() == eventNames.keydownEvent && keyboardEvent->keyIdentifier() == "U+0020"_s) {
             setActive(true);
             // No setDefaultHandled() - IE dispatches a keypress in this case.
@@ -340,6 +357,11 @@ void HTMLButtonElement::defaultEventHandler(Event& event)
 bool HTMLButtonElement::willRespondToMouseClickEventsWithEditability(Editability) const
 {
     return !isDisabledFormControl();
+}
+
+bool HTMLButtonElement::hasActivationBehavior() const
+{
+    return true;
 }
 
 bool HTMLButtonElement::isSuccessfulSubmitButton() const
@@ -407,7 +429,7 @@ void HTMLButtonElement::computeType(const AtomString& typeAttrValue)
         m_type = Type::Button;
     else if (equalLettersIgnoringASCIICase(typeAttrValue, "submit"_s))
         m_type = Type::Submit;
-    else if (document().settings().commandAttributesEnabled() && (hasAttributeWithoutSynchronization(HTMLNames::commandAttr) || hasAttributeWithoutSynchronization(HTMLNames::commandforAttr)))
+    else if (hasAttributeWithoutSynchronization(HTMLNames::commandAttr) || hasAttributeWithoutSynchronization(HTMLNames::commandforAttr))
         m_type = Type::Button;
     else if (document().settings().htmlEnhancedSelectEnabled() && is<HTMLSelectElement>(parentNode()))
         m_type = Type::Button;

@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "WebKitSharedExportMacros.h"
 #include <wtf/ArgumentCoder.h>
 #include <wtf/Forward.h>
 #include <wtf/Noncopyable.h>
@@ -57,28 +58,28 @@ enum class SandboxExtensionType : uint8_t {
 class SandboxExtensionImpl {
     WTF_MAKE_TZONE_ALLOCATED_INLINE(SandboxExtensionImpl);
 public:
-    static std::unique_ptr<SandboxExtensionImpl> create(const char* path, SandboxExtensionType, std::optional<audit_token_t> = std::nullopt, OptionSet<SandboxExtensionFlags> = SandboxExtensionFlags::Default);
-    SandboxExtensionImpl(std::span<const uint8_t>);
-    ~SandboxExtensionImpl();
+    static std::unique_ptr<SandboxExtensionImpl> create(const UTF8CString& path, SandboxExtensionType, std::optional<audit_token_t> = std::nullopt, OptionSet<SandboxExtensionFlags> = SandboxExtensionFlags::Default);
+    SandboxExtensionImpl(UTF8CString&&);
+    WEBKIT_SHARED_EXPORT ~SandboxExtensionImpl();
 
     [[nodiscard]] bool consume();
     bool invalidate();
-    [[nodiscard]] std::span<const uint8_t> NODELETE getSerializedFormat();
+    [[nodiscard]] const UTF8CString& getSerializedFormat() LIFETIME_BOUND;
 
     SandboxExtensionImpl(SandboxExtensionImpl&& other)
-        : m_token(std::exchange(other.m_token, CString()))
+        : m_token(std::exchange(other.m_token, UTF8CString()))
         , m_handle(std::exchange(other.m_handle, 0)) { }
 private:
-    CString sandboxExtensionForType(const char* path, SandboxExtensionType, std::optional<audit_token_t>, OptionSet<SandboxExtensionFlags>);
+    UTF8CString sandboxExtensionForType(const UTF8CString& path, SandboxExtensionType, std::optional<audit_token_t>, OptionSet<SandboxExtensionFlags>);
 
-    SandboxExtensionImpl(const char* path, SandboxExtensionType, std::optional<audit_token_t>, OptionSet<SandboxExtensionFlags>);
+    SandboxExtensionImpl(const UTF8CString& path, SandboxExtensionType, std::optional<audit_token_t>, OptionSet<SandboxExtensionFlags>);
 
-    CString m_token;
+    UTF8CString m_token;
     int64_t m_handle { 0 };
 };
 #endif
 
-class SandboxExtensionHandle {
+class WEBKIT_SHARED_EXPORT SandboxExtensionHandle {
 public:
     SandboxExtensionHandle();
     SandboxExtensionHandle(const SandboxExtensionHandle&);
@@ -105,7 +106,7 @@ private:
 #endif
 };
 
-class SandboxExtension : public RefCounted<SandboxExtension> {
+class WEBKIT_SHARED_EXPORT SandboxExtension : public RefCounted<SandboxExtension> {
 public:
     using Handle = SandboxExtensionHandle;
     using Type = SandboxExtensionType;
@@ -153,8 +154,8 @@ private:
 };
 
 String stringByResolvingSymlinksInPath(StringView path);
-String resolvePathForSandboxExtension(StringView path);
-String resolveAndCreateReadWriteDirectoryForSandboxExtension(StringView path);
+WEBKIT_SHARED_EXPORT String resolvePathForSandboxExtension(StringView path);
+WEBKIT_SHARED_EXPORT String resolveAndCreateReadWriteDirectoryForSandboxExtension(StringView path);
 
 #if !ENABLE(SANDBOX_EXTENSIONS)
 

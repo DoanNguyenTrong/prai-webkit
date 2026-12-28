@@ -47,7 +47,7 @@ public:
     void clear();
     void swap(StringBuilder&);
 
-    void NODELETE didOverflow();
+    NODELETE void didOverflow();
     bool hasOverflowed() const { return m_length > String::MaxLength; }
     bool crashesOnOverflow() const { return m_shouldCrashOnOverflow; }
 
@@ -58,12 +58,14 @@ public:
     WTF_EXPORT_PRIVATE void append(std::span<const Latin1Character>);
     void append(const AtomString& string) { append(string.string()); }
     void append(const String&);
+    template<StringImplPointerLike T> requires (!std::is_pointer_v<T>) void append(const T&);
     void append(StringView);
     void append(ASCIILiteral);
     void append(const char*) = delete; // Pass ASCIILiteral or span instead.
     void append(char16_t);
     void append(Latin1Character);
     void append(char character) { append(byteCast<Latin1Character>(character)); }
+    void append(uint8_t) = delete; // Ambiguous: pass Latin1Character for a character or use the variadic append for a number.
 
     template<typename... StringTypeAdapters> void appendFromAdapters(const StringTypeAdapters&...);
 
@@ -73,7 +75,10 @@ public:
     void appendSubstring(const String&, unsigned offset, unsigned length = String::MaxLength);
     WTF_EXPORT_PRIVATE void appendQuotedJSONString(const String&);
 
-    const String& toString() LIFETIME_BOUND;
+    const String& toString() & LIFETIME_BOUND;
+    String toString() && { toString(); auto string = WTF::move(m_string); clear(); return string; }
+    // Moves the built string out, leaving the builder empty.
+    RefPtr<StringImpl> releaseStringImpl() { toString(); auto impl = m_string.releaseImpl(); clear(); return impl; }
     const String& toStringPreserveCapacity() const LIFETIME_BOUND;
     AtomString toAtomString() const;
 
@@ -96,13 +101,13 @@ public:
     WTF_EXPORT_PRIVATE void reserveCapacity(unsigned newCapacity);
 
     WTF_EXPORT_PRIVATE void shrink(unsigned newLength);
-    WTF_EXPORT_PRIVATE bool NODELETE shouldShrinkToFit() const;
+    NODELETE WTF_EXPORT_PRIVATE bool shouldShrinkToFit() const;
     WTF_EXPORT_PRIVATE void shrinkToFit();
 
-    WTF_EXPORT_PRIVATE bool NODELETE containsOnlyASCII() const;
+    NODELETE WTF_EXPORT_PRIVATE bool containsOnlyASCII() const;
 
 private:
-    static unsigned expandedCapacity(unsigned capacity, unsigned requiredCapacity);
+    NODELETE static unsigned expandedCapacity(unsigned capacity, unsigned requiredCapacity);
 
     template<typename AllocationCharacterType, typename CurrentCharacterType> void allocateBuffer(std::span<const CurrentCharacterType> currentCharacters, unsigned requiredCapacity);
     template<typename CharacterType> void reallocateBuffer(unsigned requiredCapacity);
@@ -200,6 +205,20 @@ inline void StringBuilder::append(const String& string)
     append(StringView { string });
 }
 
+template<StringImplPointerLike T> requires (!std::is_pointer_v<T>) inline void StringBuilder::append(const T& string)
+{
+    auto* impl = toStringImplPointer(string);
+    // If we're appending to an empty string, and there is not a buffer (reserveCapacity has not been called)
+    // then just retain the string.
+    if (!m_length && !m_buffer) {
+        m_string = impl;
+        m_length = impl ? impl->length() : 0;
+        return;
+    }
+
+    append(StringView { impl });
+}
+
 inline void StringBuilder::append(const StringBuilder& other)
 {
     // If we're appending to an empty string, and there is not a buffer (reserveCapacity has not been called)
@@ -232,7 +251,7 @@ inline void StringBuilder::appendSubstring(const String& string, unsigned offset
     append(StringView { string }.substring(offset, length));
 }
 
-inline const String& StringBuilder::toString() LIFETIME_BOUND
+inline const String& StringBuilder::toString() & LIFETIME_BOUND
 {
     if (m_string.isNull()) {
         shrinkToFit();

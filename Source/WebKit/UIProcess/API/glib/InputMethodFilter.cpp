@@ -24,6 +24,7 @@
 #include "WebKitWebViewPrivate.h"
 #include "WebPageProxy.h"
 #include <wtf/SetForScope.h>
+#include <wtf/glib/GMallocString.h>
 
 #if PLATFORM(GTK)
 #include "Display.h"
@@ -177,6 +178,30 @@ static WebKitInputPurpose toWebKitPurpose(InputMethodState::Purpose purpose)
     RELEASE_ASSERT_NOT_REACHED();
 }
 
+static WebKitInputEnterKeyHint toWebKitEnterKeyHint(WebCore::EnterKeyHint hint)
+{
+    switch (hint) {
+    case WebCore::EnterKeyHint::Unspecified:
+        return WEBKIT_INPUT_ENTER_KEY_HINT_UNSPECIFIED;
+    case WebCore::EnterKeyHint::Enter:
+        return WEBKIT_INPUT_ENTER_KEY_HINT_ENTER;
+    case WebCore::EnterKeyHint::Done:
+        return WEBKIT_INPUT_ENTER_KEY_HINT_DONE;
+    case WebCore::EnterKeyHint::Go:
+        return WEBKIT_INPUT_ENTER_KEY_HINT_GO;
+    case WebCore::EnterKeyHint::Next:
+        return WEBKIT_INPUT_ENTER_KEY_HINT_NEXT;
+    case WebCore::EnterKeyHint::Previous:
+        return WEBKIT_INPUT_ENTER_KEY_HINT_PREVIOUS;
+    case WebCore::EnterKeyHint::Search:
+        return WEBKIT_INPUT_ENTER_KEY_HINT_SEARCH;
+    case WebCore::EnterKeyHint::Send:
+        return WEBKIT_INPUT_ENTER_KEY_HINT_SEND;
+    }
+
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
 static WebKitInputHints toWebKitHints(const OptionSet<InputMethodState::Hint>& hints)
 {
     unsigned wkHints = 0;
@@ -192,6 +217,8 @@ static WebKitInputHints toWebKitHints(const OptionSet<InputMethodState::Hint>& h
         wkHints |= WEBKIT_INPUT_HINT_UPPERCASE_SENTENCES;
     if (hints.contains(InputMethodState::Hint::InhibitOnScreenKeyboard))
         wkHints |= WEBKIT_INPUT_HINT_INHIBIT_OSK;
+    if (hints.contains(InputMethodState::Hint::Private))
+        wkHints |= WEBKIT_INPUT_HINT_PRIVATE;
     return static_cast<WebKitInputHints>(wkHints);
 }
 
@@ -203,6 +230,7 @@ void InputMethodFilter::notifyContentType()
     g_object_freeze_notify(G_OBJECT(m_context.get()));
     webkit_input_method_context_set_input_purpose(m_context.get(), toWebKitPurpose(m_state->purpose));
     webkit_input_method_context_set_input_hints(m_context.get(), toWebKitHints(m_state->hints));
+    webkit_input_method_context_set_enter_key_hint(m_context.get(), toWebKitEnterKeyHint(m_state->enterKeyHint));
     g_object_thaw_notify(G_OBJECT(m_context.get()));
 }
 
@@ -262,12 +290,13 @@ void InputMethodFilter::notifySurrounding(const String& text, uint64_t cursorPos
     m_surrounding.cursorPosition = cursorPosition;
     m_surrounding.selectionPosition = selectionPosition;
 
-    auto textUTF8 = m_surrounding.text.utf8();
-    auto cursorPositionUTF8 = cursorPosition != text.length() ? StringView(text).left(cursorPosition).utf8().length() : textUTF8.length();
+    auto textUTF8 = makeUTF8CString(m_surrounding.text);
+    auto cursorPositionUTF8 = cursorPosition != text.length() ? utf8Length(StringView(text).left(cursorPosition)) : textUTF8.length();
     auto selectionPositionUTF8 = cursorPositionUTF8;
     if (cursorPosition != selectionPosition)
-        selectionPositionUTF8 = selectionPosition != text.length() ? StringView(text).left(selectionPosition).utf8().length() : textUTF8.length();
-    webkit_input_method_context_notify_surrounding(m_context.get(), textUTF8.data(), textUTF8.length(), cursorPositionUTF8, selectionPositionUTF8);
+        selectionPositionUTF8 = selectionPosition != text.length() ? utf8Length(StringView(text).left(selectionPosition)) : textUTF8.length();
+    auto textCharacters = byteCast<char>(textUTF8.span());
+    webkit_input_method_context_notify_surrounding(m_context.get(), textCharacters.data(), textCharacters.size(), cursorPositionUTF8, selectionPositionUTF8);
 }
 
 void InputMethodFilter::preeditStarted()
@@ -289,27 +318,31 @@ void InputMethodFilter::preeditChanged()
     if (m_filteringContext.isActive)
         m_filteringContext.preeditChanged = true;
 
-    GUniqueOutPtr<gchar> newPreedit;
+    GUniqueOutPtr<gchar> preeditText;
     GList* underlines = nullptr;
     unsigned cursorOffset;
-    webkit_input_method_context_get_preedit(m_context.get(), &newPreedit.outPtr(), &underlines, &cursorOffset);
+    webkit_input_method_context_get_preedit(m_context.get(), &preeditText.outPtr(), &underlines, &cursorOffset);
 
-    if (m_preedit.text.utf8() == newPreedit.get()) {
-        g_list_free_full(underlines, reinterpret_cast<GDestroyNotify>(webkit_input_method_underline_free));
-        return;
-    }
-
-    m_preedit.text = String::fromUTF8(newPreedit.get());
-    m_preedit.cursorOffset = std::min(cursorOffset, m_preedit.text.length());
-    m_preedit.underlines.clear();
+    auto newPreedit = GMallocString::unsafeAdoptFromUTF8(WTF::move(preeditText));
+    auto text = String::fromUTF8(newPreedit.span());
+    auto newCursorOffset = std::min(cursorOffset, text.length());
+    Vector<CompositionUnderline> newUnderlines;
     if (underlines) {
         for (auto* it = underlines; it; it = g_list_next(it)) {
             auto* underline = static_cast<WebKitInputMethodUnderline*>(it->data);
-            m_preedit.underlines.append(webkitInputMethodUnderlineGetCompositionUnderline(underline));
+            newUnderlines.append(webkitInputMethodUnderlineGetCompositionUnderline(underline));
         }
         g_list_free_full(underlines, reinterpret_cast<GDestroyNotify>(webkit_input_method_underline_free));
     } else
-        m_preedit.underlines.append(CompositionUnderline(0, m_preedit.text.length(), CompositionUnderlineColor::TextColor, Color(Color::black), false));
+        newUnderlines.append(CompositionUnderline(0, text.length(), CompositionUnderlineColor::TextColor, Color(Color::black), false));
+
+    // The input method can move its caret or change the underlines without changing the preedit text.
+    if (newPreedit == makeUTF8CString(m_preedit.text) && (text.isEmpty() || (newCursorOffset == m_preedit.cursorOffset && newUnderlines == m_preedit.underlines)))
+        return;
+
+    m_preedit.text = WTF::move(text);
+    m_preedit.cursorOffset = newCursorOffset;
+    m_preedit.underlines = WTF::move(newUnderlines);
 
     auto* webView = webkitInputMethodContextGetWebView(m_context.get());
     ASSERT(webView);

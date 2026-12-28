@@ -63,7 +63,7 @@ class IntSize {
 public:
     constexpr IntSize() = default;
     constexpr IntSize(int width, int height) : m_width(width), m_height(height) { }
-    WEBCORE_EXPORT explicit IntSize(const FloatSize&); // don't do this implicitly since it's lossy
+    NODELETE WEBCORE_EXPORT explicit IntSize(const FloatSize&); // don't do this implicitly since it's lossy
 
     constexpr int width() const { return m_width; }
     constexpr int height() const { return m_height; }
@@ -142,16 +142,16 @@ public:
         m_height = std::min(m_height, maximumSize.height());
     }
 
-    WEBCORE_EXPORT IntSize constrainedBetween(const IntSize& min, const IntSize& max) const;
+    NODELETE WEBCORE_EXPORT IntSize constrainedBetween(const IntSize& min, const IntSize& max) const;
 
     template<typename T = CrashOnOverflow> Checked<unsigned, T> area() const
     {
-        return Checked<unsigned, T>(std::abs(m_width)) * std::abs(m_height);
+        return Checked<unsigned, T>(unclampedArea());
     }
 
     uint64_t unclampedArea() const
     {
-        return static_cast<uint64_t>(std::abs(m_width)) * std::abs(m_height);
+        return static_cast<uint64_t>(std::abs(static_cast<int64_t>(m_width) * m_height));
     }
 
     constexpr int diagonalLengthSquared() const
@@ -167,8 +167,8 @@ public:
     friend constexpr bool operator==(const IntSize&, const IntSize&) = default;
 
 #if USE(CG)
-    WEBCORE_EXPORT explicit IntSize(const CGSize&); // don't do this implicitly since it's lossy
-    WEBCORE_EXPORT operator CGSize() const;
+    NODELETE WEBCORE_EXPORT explicit IntSize(const CGSize&); // don't do this implicitly since it's lossy
+    NODELETE WEBCORE_EXPORT operator CGSize() const;
 #endif
 
 #if PLATFORM(WIN)
@@ -176,7 +176,7 @@ public:
     WEBCORE_EXPORT operator SIZE() const;
 #endif
 
-    WEBCORE_EXPORT String toJSONString() const;
+    WEBCORE_EXPORT RefPtr<StringImpl> toJSONString() const;
     Ref<JSON::Object> toJSONObject() const;
 
 private:
@@ -224,7 +224,7 @@ template<> struct HashTraits<WebCore::IntSize>;
 
 template<typename> struct LogArgument;
 template<> struct LogArgument<WebCore::IntSize> {
-    static String toString(const WebCore::IntSize& size) { return size.toJSONString(); }
+    static RefPtr<StringImpl> toString(const WebCore::IntSize& size) { return size.toJSONString(); }
 };
 
 }

@@ -102,8 +102,7 @@ AudioBuffer::AudioBuffer(unsigned numberOfChannels, size_t length, float sampleR
         return;
     }
 
-    Vector<Ref<Float32Array>> channels;
-    channels.reserveInitialCapacity(numberOfChannels);
+    Vector<Ref<Float32Array>> channels(ReserveCapacityTag { }, numberOfChannels);
 
     for (unsigned i = 0; i < numberOfChannels; ++i) {
         RefPtr channelDataArray = Float32Array::tryCreate(m_originalLength);
@@ -134,8 +133,7 @@ AudioBuffer::AudioBuffer(AudioBus& bus)
     }
 
     // Copy audio data from the bus to the Float32Arrays we manage.
-    Vector<Ref<Float32Array>> channels;
-    channels.reserveInitialCapacity(numberOfChannels);
+    Vector<Ref<Float32Array>> channels(ReserveCapacityTag { }, numberOfChannels);
     for (unsigned i = 0; i < numberOfChannels; ++i) {
         RefPtr channelDataArray = Float32Array::tryCreate(m_originalLength);
         if (!channelDataArray) {
@@ -292,7 +290,7 @@ ExceptionOr<void> AudioBuffer::copyToChannel(Ref<Float32Array>&& source, unsigne
 
 void AudioBuffer::zero()
 {
-    for (auto& channel : m_channels)
+    for (Ref channel : m_channels)
         channel->zeroFill();
 
     m_noiseInjectionMultiplier = 0;

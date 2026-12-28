@@ -41,6 +41,7 @@
 #include "FontSelectionValueInlines.h"
 #include "StylePrimitiveNumericTypes+Conversions.h"
 #include "StyleProperties.h"
+#include "StyleRule.h"
 #include <ranges>
 #include <wtf/Borrow.h>
 
@@ -57,7 +58,7 @@ CSSFontFaceSet::~CSSFontFaceSet()
         face->removeClient(*this);
 
     for (auto& pair : m_locallyInstalledFacesLookupTable) {
-        for (auto& face : pair.value)
+        for (Ref face : pair.value)
             face->removeClient(*this);
     }
 }
@@ -150,21 +151,21 @@ AtomString CSSFontFaceSet::familyName(const CSSValue& value)
     // defining what font to use for those types.
     if (auto* keywordValue = dynamicDowncast<CSSKeywordValue>(value)) {
         switch (keywordValue->valueID()) {
-        case CSSValueSerif:
+        case CSSValueID::Serif:
             return serifFamily.get();
-        case CSSValueSansSerif:
+        case CSSValueID::SansSerif:
             return sansSerifFamily.get();
-        case CSSValueCursive:
+        case CSSValueID::Cursive:
             return cursiveFamily.get();
-        case CSSValueFantasy:
+        case CSSValueID::Fantasy:
             return fantasyFamily.get();
-        case CSSValueMonospace:
+        case CSSValueID::Monospace:
             return monospaceFamily.get();
-        case CSSValueWebkitPictograph:
+        case CSSValueID::WebkitPictograph:
             return pictographFamily.get();
-        case CSSValueSystemUi:
+        case CSSValueID::SystemUi:
             return systemUiFamily.get();
-        case CSSValueMath:
+        case CSSValueID::Math:
             return mathFamily.get();
         default:
             return { };
@@ -209,7 +210,7 @@ void CSSFontFaceSet::add(CSSFontFace& face)
     });
 
     face.addClient(*this);
-    m_cache.clear();
+    emptyCaches();
 
     if (face.cssConnection())
         m_faces.insert(m_facesPartitionIndex++, face);
@@ -221,9 +222,9 @@ void CSSFontFaceSet::add(CSSFontFace& face)
     if (face.status() == CSSFontFace::Status::Loading || face.status() == CSSFontFace::Status::TimedOut)
         incrementActiveCount();
 
-    if (face.cssConnection()) {
-        ASSERT(!m_constituentCSSConnections.contains(face.cssConnection()));
-        m_constituentCSSConnections.add(face.cssConnection(), &face);
+    if (RefPtr connection = face.cssConnection()) {
+        ASSERT(!m_constituentCSSConnections.contains(*connection));
+        m_constituentCSSConnections.add(connection.releaseNonNull(), face);
     }
 }
 
@@ -257,7 +258,7 @@ void CSSFontFaceSet::remove(const CSSFontFace& face)
 {
     Ref protect { face };
 
-    m_cache.clear();
+    emptyCaches();
 
     m_fontModifiedObservers.forEach([](auto& observer) {
         observer();
@@ -266,9 +267,9 @@ void CSSFontFaceSet::remove(const CSSFontFace& face)
     if (auto family = face.familyCSSValue())
         removeFromFacesLookupTable(face, *family);
 
-    if (face.cssConnection()) {
-        ASSERT(m_constituentCSSConnections.get(face.cssConnection()) == &face);
-        m_constituentCSSConnections.remove(face.cssConnection());
+    if (RefPtr connection = face.cssConnection()) {
+        ASSERT(m_constituentCSSConnections.get(*connection) == &face);
+        m_constituentCSSConnections.remove(*connection);
     }
 
     for (size_t i = 0; i < m_faces.size(); ++i) {
@@ -293,28 +294,29 @@ CSSFontFace* CSSFontFaceSet::lookUpByCSSConnection(StyleRuleFontFace& target)
 void CSSFontFaceSet::purge()
 {
     Vector<Ref<CSSFontFace>> toRemove;
-    for (auto& face : m_faces) {
+    for (Ref face : m_faces) {
         if (face->purgeable())
             toRemove.append(face.copyRef());
     }
 
-    for (auto& item : toRemove)
+    for (auto& item : borrow(toRemove))
         remove(item.get());
 }
 
 void CSSFontFaceSet::emptyCaches()
 {
     m_cache.clear();
+    m_smallCapsCache.clear();
 }
 
 void CSSFontFaceSet::clear()
 {
-    for (auto& face : m_faces)
+    for (Ref face : m_faces)
         face->removeClient(*this);
     m_faces.clear();
     m_facesLookupTable.clear();
     m_locallyInstalledFacesLookupTable.clear();
-    m_cache.clear();
+    emptyCaches();
     m_constituentCSSConnections.clear();
     m_facesPartitionIndex = 0;
     m_status = Status::Loaded;
@@ -331,12 +333,12 @@ static FontSelectionRequest computeFontSelectionRequest(CSSPropertyParserHelpers
     auto weightSelectionValue = WTF::switchOn(font.weight,
         [&](CSSValueID keyword) {
             switch (keyword) {
-            case CSSValueNormal:
+            case CSSValueID::Normal:
                 return normalWeightValue();
-            case CSSValueBold:
-            case CSSValueBolder:
+            case CSSValueID::Bold:
+            case CSSValueID::Bolder:
                 return boldWeightValue();
-            case CSSValueLighter:
+            case CSSValueID::Lighter:
                 return lightWeightValue();
             default:
                 ASSERT_NOT_REACHED();
@@ -366,11 +368,11 @@ static FontSelectionRequest computeFontSelectionRequest(CSSPropertyParserHelpers
     auto styleSelectionValue = WTF::switchOn(font.style,
         [&](CSSValueID ident) -> std::optional<FontSelectionValue> {
             switch (ident) {
-            case CSSValueNormal:
+            case CSSValueID::Normal:
                 return std::nullopt;
-            case CSSValueItalic:
+            case CSSValueID::Italic:
                 return italicValue();
-            case CSSValueOblique:
+            case CSSValueID::Oblique:
                 return FontSelectionValue(0.0f); // FIXME: Spec says this should be 14deg.
             default:
                 ASSERT_NOT_REACHED();
@@ -388,7 +390,7 @@ static FontSelectionRequest computeFontSelectionRequest(CSSPropertyParserHelpers
     return { weightSelectionValue, widthSelectionValue, styleSelectionValue };
 }
 
-using CodePointsMap = HashSet<uint32_t, DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>>;
+using CodePointsMap = HashSet<uint32_t>;
 static CodePointsMap codePointsFromString(StringView stringView)
 {
     CodePointsMap result;
@@ -415,12 +417,12 @@ ExceptionOr<Vector<Ref<CSSFontFace>>> CSSFontFaceSet::matchingFacesExcludingPrei
 
     HashSet<AtomString> uniqueFamilies;
     Vector<AtomString> familyOrder;
-    for (auto& familyRaw : font->family) {
+    for (auto& familyRaw : borrow(font->family)) {
         auto familyAtom = WTF::switchOn(familyRaw,
             [&](CSSValueID familyKeyword) -> AtomString {
-                if (familyKeyword == CSSValueWebkitBody)
+                if (familyKeyword == CSSValueID::WebkitBody)
                     return AtomString { context.settingsValues().fontGenericFamilies.standardFontFamily() };
-                return *familyNamesData->at(CSSPropertyParserHelpers::genericFontFamilyIndex(familyKeyword));
+                return AtomString { familyNames->at(CSSPropertyParserHelpers::genericFontFamilyIndex(familyKeyword)) };
             },
             [&](const AtomString& familyString) -> AtomString  {
                 return familyString;
@@ -431,19 +433,20 @@ ExceptionOr<Vector<Ref<CSSFontFace>>> CSSFontFaceSet::matchingFacesExcludingPrei
             familyOrder.append(familyAtom);
     }
 
-    HashSet<CSSFontFace*> resultConstituents;
+    HashSet<Ref<CSSFontFace>> resultConstituents;
     auto request = computeFontSelectionRequest(*font);
+    auto variantCaps = font->variantCaps == CSSValueID::SmallCaps ? FontVariantCaps::Small : FontVariantCaps::Normal;
     for (auto codePoint : codePointsFromString(string)) {
         bool found = false;
-        for (auto& family : familyOrder) {
-            RefPtr faces = fontFace(request, family);
+        for (auto& family : borrow(familyOrder)) {
+            RefPtr faces = fontFace(request, variantCaps, family);
             if (!faces)
                 continue;
             for (auto& constituentFace : faces->constituentFaces()) {
                 if (constituentFace->isLocalFallback())
                     continue;
                 if (constituentFace->rangesMatchCodePoint(codePoint)) {
-                    resultConstituents.add(constituentFace.ptr());
+                    resultConstituents.add(constituentFace);
                     found = true;
                     break;
                 }
@@ -453,33 +456,39 @@ ExceptionOr<Vector<Ref<CSSFontFace>>> CSSFontFaceSet::matchingFacesExcludingPrei
         }
     }
 
-    return WTF::map(resultConstituents, [](auto* constituent) -> Ref<CSSFontFace> {
-        return *constituent;
-    });
+    return copyToVector(resultConstituents);
 }
 
 ExceptionOr<bool> CSSFontFaceSet::check(ScriptExecutionContext& context, const String& font, const String& text)
 {
+    // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-check
+    //
+    // 1. Let font face set be the FontFaceSet object this method was called on.
+    // 2. Find the matching font faces from font face set using the font and text arguments passed to the function,
+    //    and including system fonts, and let font face list be the returned list of font faces, and found faces be
+    //    the returned found faces flag. If a syntax error was returned, throw a SyntaxError exception and terminate
+    //    these steps.
     auto matchingFaces = this->matchingFacesExcludingPreinstalledFonts(context, font, text);
     if (matchingFaces.hasException())
         return matchingFaces.releaseException();
 
+    // 3. If font face list is empty, or all fonts in the font face list either have a status attribute
+    //    of "loaded" or are system fonts, return true. Otherwise, return false.
     for (auto& face : matchingFaces.releaseReturnValue()) {
-        if (face.get().status() == CSSFontFace::Status::Pending
-            || face.get().status() == CSSFontFace::Status::Loading)
+        if (face.get().fontFaceLoadStatus() != FontFaceLoadStatus::Loaded)
             return false;
     }
     return true;
 }
 
-CSSSegmentedFontFace* CSSFontFaceSet::fontFace(FontSelectionRequest request, const AtomString& family)
+CSSSegmentedFontFace* CSSFontFaceSet::fontFace(FontSelectionRequest request, FontVariantCaps variantCaps, const AtomString& family)
 {
     auto iterator = m_facesLookupTable.find(family);
     if (iterator == m_facesLookupTable.end())
         return nullptr;
     auto& familyFontFaces = iterator->value;
 
-    auto& segmentedFontFaceCache = m_cache.add(family, FontSelectionHashMap()).iterator->value;
+    auto& segmentedFontFaceCache = cache(variantCaps).add(family, FontSelectionHashMap()).iterator->value;
 
     return segmentedFontFaceCache.ensure(request, [&] {
         Ref face = CSSSegmentedFontFace::create();
@@ -489,12 +498,14 @@ CSSSegmentedFontFace* CSSFontFaceSet::fontFace(FontSelectionRequest request, con
             Ref candidate = familyFontFaces[i];
             if (candidate->status() == CSSFontFace::Status::Failure)
                 continue;
+            if (!candidate->supportsSVGVariantCaps(variantCaps))
+                continue;
             candidateFontFaces.append(candidate);
         }
 
         auto localIterator = m_locallyInstalledFacesLookupTable.find(family);
         if (localIterator != m_locallyInstalledFacesLookupTable.end()) {
-            for (auto& candidate : localIterator->value) {
+            for (auto& candidate : borrow(localIterator->value)) {
                 if (candidate->status() == CSSFontFace::Status::Failure)
                     continue;
                 candidateFontFaces.append(candidate);
@@ -545,7 +556,7 @@ CSSSegmentedFontFace* CSSFontFaceSet::fontFace(FontSelectionRequest request, con
             return false;
         });
         RefPtr<CSSFontFace> previousCandidate;
-        for (auto& candidate : candidateFontFaces) {
+        for (auto& candidate : borrow(candidateFontFaces)) {
             if (&candidate.get() == previousCandidate.get())
                 continue;
             previousCandidate = &candidate.get();
@@ -574,7 +585,7 @@ void CSSFontFaceSet::fontStateChanged(CSSFontFace& face, CSSFontFace::Status old
 
 void CSSFontFaceSet::fontPropertyChanged(CSSFontFace& face, CSSValue* oldFamily)
 {
-    m_cache.clear();
+    emptyCaches();
 
     if (oldFamily) {
         removeFromFacesLookupTable(face, *oldFamily);

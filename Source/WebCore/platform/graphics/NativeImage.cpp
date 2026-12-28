@@ -29,7 +29,12 @@
 #include "FloatRect.h"
 #include "GraphicsContext.h"
 #include "ImageBuffer.h"
+#include "ImageDecoder.h"
+#include "PlatformResource.h"
 #include "RenderingMode.h"
+#include "ShareableBitmap.h"
+#include "SharedBuffer.h"
+#include <wtf/Locker.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
@@ -72,8 +77,9 @@ NativeImage::~NativeImage()
         observer->willDestroyNativeImage(*this);
 }
 
-const PlatformImagePtr& NativeImage::platformImage() const
+PlatformImagePtr NativeImage::platformImage() const
 {
+    Locker locker { m_lock };
     return m_platformImage;
 }
 
@@ -90,8 +96,9 @@ bool NativeImage::hasHDRContent() const
 void NativeImage::replacePlatformImage(PlatformImagePtr&& platformImage) const
 {
     ASSERT(platformImage);
+    Locker locker { m_lock };
     m_platformImage = WTF::move(platformImage);
-    computeHeadroom();
+    // Intention is that the contents do not change, so properties are not recomputed.
 }
 
 #if !USE(CG)
@@ -103,6 +110,58 @@ size_t NativeImage::sizeInBytes() const
 void NativeImage::computeHeadroom() const
 {
 }
+
+RefPtr<NativeImage> NativeImage::rotatedImage(ImageOrientation orientation)
+{
+    IntSize sizeForRotation = orientation.usesWidthAsHeight() ? size().transposedSize() : size();
+
+    // FIXME: This preserves neither the pixelFormat nor the colorSapace of the original NativeImage.
+    RefPtr buffer = ImageBuffer::create(sizeForRotation, RenderingMode::Unaccelerated, RenderingPurpose::Unspecified, 1, ColorSpace::SRGB(), PixelFormat::BGRA8);
+    if (!buffer)
+        return nullptr;
+
+    GraphicsContext& context = buffer->context();
+    context.drawNativeImage(*this, { { }, sizeForRotation }, { { }, sizeForRotation }, { orientation });
+
+    return ImageBuffer::sinkIntoNativeImage(WTF::move(buffer));
+}
+
 #endif
+
+std::optional<Ref<NativeImage>> NativeImage::create(RefPtr<ShareableBitmap>&& bitmapMoveIn)
+{
+    const RefPtr bitmap = WTF::move(bitmapMoveIn);
+    if (!bitmap)
+        return std::nullopt;
+    RefPtr image = bitmap->createNativeImage();
+    if (!image)
+        return std::nullopt;
+    return image.releaseNonNull();
+}
+
+RefPtr<NativeImage> NativeImage::create(FragmentedSharedBuffer& data, AlphaOption alphaOption, GammaAndColorProfileOption gammaAndColorProfileOption)
+{
+    RefPtr decoder = ImageDecoder::create(data, { }, alphaOption, gammaAndColorProfileOption);
+    if (!decoder)
+        return nullptr;
+
+    decoder->setData(data, true);
+    return create(decoder->createFrameImageAtIndex(decoder->primaryFrameIndex()));
+}
+
+RefPtr<NativeImage> NativeImage::createFromPlatformResource(StringView name)
+{
+    RefPtr data = loadPlatformResource(name, "png"_s);
+    if (!data)
+        return nullptr;
+    return create(*data);
+}
+
+RefPtr<ShareableBitmap> NativeImage::toShareableBitmap() const
+{
+    if (RefPtr bitmap = ShareableBitmap::createFromImageDraw(*this, colorSpace()))
+        return bitmap;
+    return ShareableBitmap::createFromImageDraw(*this, ColorSpace::SRGB());
+}
 
 } // namespace WebCore

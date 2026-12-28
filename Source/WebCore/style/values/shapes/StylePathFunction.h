@@ -52,9 +52,9 @@ struct Path {
 
     bool operator==(const Path&) const = default;
 };
-using PathFunction = FunctionNotation<CSSValuePath, Path>;
+using PathFunction = FunctionNotation<CSSValueID::Path, Path>;
 
-template<size_t I> const auto& get(const Path& value)
+template<size_t I> const auto& get(const Path& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.fillRule;
@@ -86,7 +86,7 @@ template<> struct PathComputation<Path> { WebCore::Path operator()(const Path&, 
 
 // MARK: - Wind Rule
 
-template<> struct WindRuleComputation<Path> { WebCore::WindRule NODELETE operator()(const Path&); };
+template<> struct WindRuleComputation<Path> { NODELETE WebCore::WindRule operator()(const Path&); };
 
 // MARK: - Blending
 

@@ -1,0 +1,9 @@
+
+PASS Canvas descendants are not hit-testable before they are drawn.
+PASS Canvas descendants are hittable after being drawn.
+PASS Canvas descendants are hit in reverse drawing order.
+PASS Re-drawing an element moves it to the top of the hit testing list.
+PASS Pointer-events: none and inert should be excluded from elementsFromPoint
+PASS CSS transform should be used for hit testing
+PASS Canvas transform should be used for hit testing
+

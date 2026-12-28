@@ -22,13 +22,214 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from . import loadConfig
-import json
 import os
 import unittest
 
 class TestExpectedBuildSteps(unittest.TestCase):
 
     expected_steps = {
+        'Apple-Golden-Gate-Release-Build': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'prune-coresymbolicationd-cache-if-too-large',
+            'compile-webkit',
+            'trigger'
+        ],
+        'Apple-Golden-Gate-Release-AppleSilicon-WK2-Tests': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'prune-coresymbolicationd-cache-if-too-large',
+            'download-built-product',
+            'extract-built-product',
+            'wait-for-crash-collection',
+            'layout-test',
+            'dashboard-tests',
+            'archive-test-results',
+            'upload',
+            'extract-test-results',
+            'run-api-tests',
+            'lldb-webkit-test',
+            'webkitpy-test',
+            'webkitperl-test',
+            'bindings-generation-tests',
+            'builtins-generator-tests',
+            'trigger-crash-log-submission'
+        ],
+        'Apple-Golden-Gate-Release-World-Leaks-Tests': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'prune-coresymbolicationd-cache-if-too-large',
+            'download-built-product',
+            'extract-built-product',
+            'wait-for-crash-collection',
+            'world-leaks-tests',
+            'dashboard-tests',
+            'archive-test-results',
+            'upload',
+            'extract-test-results',
+            'lldb-webkit-test',
+            'webkitpy-test',
+            'webkitperl-test',
+            'bindings-generation-tests',
+            'builtins-generator-tests',
+            'trigger-crash-log-submission'
+        ],
+        'Apple-Golden-Gate-Release-AppleSilicon-Test262-Tests': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'prune-coresymbolicationd-cache-if-too-large',
+            'download-built-product',
+            'extract-built-product',
+            'test262-test'
+        ],
+        'Apple-Golden-Gate-Release-WK2-Perf': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'prune-coresymbolicationd-cache-if-too-large',
+            'download-built-product',
+            'extract-built-product',
+            'perf-test'
+        ],
+        'Apple-Golden-Gate-Release-WK2-Accessibility-Isolated-Tree-Tests': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'prune-coresymbolicationd-cache-if-too-large',
+            'download-built-product',
+            'extract-built-product',
+            'layout-test',
+            'dashboard-tests',
+            'archive-test-results',
+            'upload',
+            'extract-test-results',
+        ],
+        'Apple-Golden-Gate-Debug-Build': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'prune-coresymbolicationd-cache-if-too-large',
+            'compile-webkit',
+            'trigger'
+        ],
+        'Apple-Golden-Gate-Debug-AppleSilicon-WK2-Tests': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'prune-coresymbolicationd-cache-if-too-large',
+            'download-built-product',
+            'extract-built-product',
+            'wait-for-crash-collection',
+            'layout-test',
+            'dashboard-tests',
+            'archive-test-results',
+            'upload',
+            'extract-test-results',
+            'run-api-tests',
+            'lldb-webkit-test',
+            'webkitpy-test',
+            'webkitperl-test',
+            'bindings-generation-tests',
+            'builtins-generator-tests',
+            'trigger-crash-log-submission'
+        ],
+        'Apple-Golden-Gate-LLINT-CLoop-BuildAndTest': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'prune-coresymbolicationd-cache-if-too-large',
+            'compile-webkit',
+            'webkit-jsc-cloop-test'
+        ],
+        'Apple-Golden-Gate-AppleSilicon-O3-Debug-JSC-BuildAndTest': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'prune-coresymbolicationd-cache-if-too-large',
+            'set-o3-optimization-level',
+            'compile-jsc',
+            'jscore-test'
+        ],
+        'Apple-Golden-Gate-Debug-WK2-Site-Isolation-Tree-Tests': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'prune-coresymbolicationd-cache-if-too-large',
+            'download-built-product',
+            'extract-built-product',
+            'wait-for-crash-collection',
+            'layout-test',
+            'dashboard-tests',
+            'archive-test-results',
+            'upload',
+            'extract-test-results',
+            'run-api-tests',
+            'lldb-webkit-test',
+            'webkitpy-test',
+            'webkitperl-test',
+            'bindings-generation-tests',
+            'builtins-generator-tests',
+            'trigger-crash-log-submission'
+        ],
         'Apple-Tahoe-Release-Build': [
             'configure-build',
             'configuration',
@@ -60,7 +261,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'lldb-webkit-test',
             'webkitpy-test',
@@ -87,7 +287,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'lldb-webkit-test',
             'webkitpy-test',
@@ -106,6 +305,8 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'delete-WebKitBuild-directory',
             'delete-stale-build-files',
             'prune-coresymbolicationd-cache-if-too-large',
+            'install-cmake',
+            'install-ninja',
             'compile-webkit',
             'trigger'
         ],
@@ -127,7 +328,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'lldb-webkit-test',
             'webkitpy-test',
@@ -154,7 +354,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'lldb-webkit-test',
             'webkitpy-test',
@@ -163,7 +362,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'builtins-generator-tests',
             'trigger-crash-log-submission'
         ],
-        'Apple-Tahoe-Release-WK2-Perf': [
+        'Apple-Tahoe-Debug-WebDriver-Tests': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -175,9 +374,9 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'prune-coresymbolicationd-cache-if-too-large',
             'download-built-product',
             'extract-built-product',
-            'perf-test'
+            'webdriver-test'
         ],
-        'Apple-Tahoe-Release-AppleSilicon-Test262-Tests': [
+        'Apple-Tahoe-Debug-WebDriver-Site-Isolation-Tests': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -189,67 +388,9 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'prune-coresymbolicationd-cache-if-too-large',
             'download-built-product',
             'extract-built-product',
-            'test262-test'
+            'webdriver-test'
         ],
-        'Apple-Tahoe-LLINT-CLoop-BuildAndTest': [
-            'configure-build',
-            'configuration',
-            'clean-and-update-working-directory',
-            'checkout-specific-revision',
-            'show-identifier',
-            'kill-old-processes',
-            'delete-WebKitBuild-directory',
-            'delete-stale-build-files',
-            'prune-coresymbolicationd-cache-if-too-large',
-            'compile-webkit',
-            'webkit-jsc-cloop-test'
-        ],
-        'Apple-Tahoe-Release-WK2-Accessibility-Isolated-Tree-Tests': [
-            'configure-build',
-            'configuration',
-            'clean-and-update-working-directory',
-            'checkout-specific-revision',
-            'show-identifier',
-            'kill-old-processes',
-            'delete-WebKitBuild-directory',
-            'delete-stale-build-files',
-            'prune-coresymbolicationd-cache-if-too-large',
-            'download-built-product',
-            'extract-built-product',
-            'layout-test',
-            'dashboard-tests',
-            'archive-test-results',
-            'upload',
-            'extract-test-results',
-            'set-permissions'
-        ],
-        'Apple-Tahoe-Release-World-Leaks-Tests': [
-            'configure-build',
-            'configuration',
-            'clean-and-update-working-directory',
-            'checkout-specific-revision',
-            'show-identifier',
-            'kill-old-processes',
-            'delete-WebKitBuild-directory',
-            'delete-stale-build-files',
-            'prune-coresymbolicationd-cache-if-too-large',
-            'download-built-product',
-            'extract-built-product',
-            'wait-for-crash-collection',
-            'world-leaks-tests',
-            'dashboard-tests',
-            'archive-test-results',
-            'upload',
-            'extract-test-results',
-            'set-permissions',
-            'lldb-webkit-test',
-            'webkitpy-test',
-            'webkitperl-test',
-            'bindings-generation-tests',
-            'builtins-generator-tests',
-            'trigger-crash-log-submission'
-        ],
-        'Apple-Tahoe-Safer-CPP-Checks': [
+        'Apple-Golden-Gate-Safer-CPP-Checks': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -261,9 +402,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'prune-coresymbolicationd-cache-if-too-large',
             'install-cmake',
             'install-ninja',
-            'get-llvm-version',
-            'print-clang-version',
-            'checkout-llvm-project',
             'get-swift-tag-name',
             'print-swift-version',
             'checkout-swift-project',
@@ -271,33 +409,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'build-swift',
             'install-metal-toolchain',
             'scan-build'
-        ],
-        'Apple-Tahoe-Debug-WK2-Site-Isolation-Tree-Tests': [
-            'configure-build',
-            'configuration',
-            'clean-and-update-working-directory',
-            'checkout-specific-revision',
-            'show-identifier',
-            'kill-old-processes',
-            'delete-WebKitBuild-directory',
-            'delete-stale-build-files',
-            'prune-coresymbolicationd-cache-if-too-large',
-            'download-built-product',
-            'extract-built-product',
-            'wait-for-crash-collection',
-            'layout-test',
-            'dashboard-tests',
-            'archive-test-results',
-            'upload',
-            'extract-test-results',
-            'set-permissions',
-            'run-api-tests',
-            'lldb-webkit-test',
-            'webkitpy-test',
-            'webkitperl-test',
-            'bindings-generation-tests',
-            'builtins-generator-tests',
-            'trigger-crash-log-submission'
         ],
         'Apple-Sequoia-Release-Build': [
             'configure-build',
@@ -329,7 +440,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests'
         ],
         'Apple-Sequoia-Release-AppleSilicon-WK2-Tests': [
@@ -350,7 +460,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'lldb-webkit-test',
             'webkitpy-test',
@@ -377,7 +486,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'lldb-webkit-test',
             'webkitpy-test',
@@ -417,7 +525,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'lldb-webkit-test',
             'webkitpy-test',
@@ -444,7 +551,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'lldb-webkit-test',
             'webkitpy-test',
@@ -480,20 +586,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'download-built-product',
             'extract-built-product',
             'test262-test'
-        ],
-        'Apple-Tahoe-AppleSilicon-O3-Debug-JSC-BuildAndTest': [
-            'configure-build',
-            'configuration',
-            'clean-and-update-working-directory',
-            'checkout-specific-revision',
-            'show-identifier',
-            'kill-old-processes',
-            'delete-WebKitBuild-directory',
-            'delete-stale-build-files',
-            'prune-coresymbolicationd-cache-if-too-large',
-            'set-o3-optimization-level',
-            'compile-jsc',
-            'jscore-test'
         ],
         'Apple-Sequoia-AppleSilicon-Release-JSC-Tests': [
             'configure-build',
@@ -534,7 +626,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'delete-stale-build-files',
             'compile-webkit'
         ],
-        'Apple-iOS-26-Simulator-Release-Build': [
+        'Apple-iOS-27-Simulator-Release-Build': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -546,88 +638,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'compile-webkit',
             'trigger'
         ],
-        'Apple-iOS-26-Simulator-Debug-Build': [
-            'configure-build',
-            'configuration',
-            'clean-and-update-working-directory',
-            'checkout-specific-revision',
-            'show-identifier',
-            'kill-old-processes',
-            'delete-WebKitBuild-directory',
-            'delete-stale-build-files',
-            'compile-webkit',
-            'trigger'
-        ],
-        'Apple-iOS-26-Simulator-Release-WK2-Tests': [
-            'configure-build',
-            'configuration',
-            'clean-and-update-working-directory',
-            'checkout-specific-revision',
-            'show-identifier',
-            'kill-old-processes',
-            'delete-WebKitBuild-directory',
-            'delete-stale-build-files',
-            'download-built-product',
-            'extract-built-product',
-            'wait-for-crash-collection',
-            'layout-test',
-            'dashboard-tests',
-            'archive-test-results',
-            'upload',
-            'extract-test-results',
-            'set-permissions',
-            'run-api-tests',
-            'webkitpy-test',
-            'webkitperl-test',
-            'bindings-generation-tests',
-            'builtins-generator-tests',
-            'trigger-crash-log-submission'
-        ],
-        'Apple-iOS-26-Simulator-Release-WK2-Site-Isolation-Tree-Tests': [
-            'configure-build',
-            'configuration',
-            'clean-and-update-working-directory',
-            'checkout-specific-revision',
-            'show-identifier',
-            'kill-old-processes',
-            'delete-WebKitBuild-directory',
-            'delete-stale-build-files',
-            'download-built-product',
-            'extract-built-product',
-            'layout-test',
-            'dashboard-tests',
-            'archive-test-results',
-            'upload',
-            'extract-test-results',
-            'set-permissions',
-            'run-api-tests'
-        ],
-        'Apple-iOS-26-Simulator-Debug-WK2-Tests': [
-            'configure-build',
-            'configuration',
-            'clean-and-update-working-directory',
-            'checkout-specific-revision',
-            'show-identifier',
-            'kill-old-processes',
-            'delete-WebKitBuild-directory',
-            'delete-stale-build-files',
-            'download-built-product',
-            'extract-built-product',
-            'wait-for-crash-collection',
-            'layout-test',
-            'dashboard-tests',
-            'archive-test-results',
-            'upload',
-            'extract-test-results',
-            'set-permissions',
-            'run-api-tests',
-            'webkitpy-test',
-            'webkitperl-test',
-            'bindings-generation-tests',
-            'builtins-generator-tests',
-            'trigger-crash-log-submission'
-        ],
-        'Apple-iOS-26-Safer-CPP-Checks': [
+        'Apple-iOS-27-Simulator-Debug-Build': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -638,9 +649,86 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'delete-stale-build-files',
             'install-cmake',
             'install-ninja',
-            'get-llvm-version',
-            'print-clang-version',
-            'checkout-llvm-project',
+            'compile-webkit',
+            'trigger'
+        ],
+        'Apple-iOS-27-Simulator-Release-WK2-Tests': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'download-built-product',
+            'extract-built-product',
+            'wait-for-crash-collection',
+            'layout-test',
+            'dashboard-tests',
+            'archive-test-results',
+            'upload',
+            'extract-test-results',
+            'run-api-tests',
+            'webkitpy-test',
+            'webkitperl-test',
+            'bindings-generation-tests',
+            'builtins-generator-tests',
+            'trigger-crash-log-submission'
+        ],
+        'Apple-iOS-27-Simulator-Release-WK2-Site-Isolation-Tree-Tests': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'download-built-product',
+            'extract-built-product',
+            'layout-test',
+            'dashboard-tests',
+            'archive-test-results',
+            'upload',
+            'extract-test-results',
+            'run-api-tests'
+        ],
+        'Apple-iOS-27-Simulator-Debug-WK2-Tests': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'download-built-product',
+            'extract-built-product',
+            'wait-for-crash-collection',
+            'layout-test',
+            'dashboard-tests',
+            'archive-test-results',
+            'upload',
+            'extract-test-results',
+            'run-api-tests',
+            'webkitpy-test',
+            'webkitperl-test',
+            'bindings-generation-tests',
+            'builtins-generator-tests',
+            'trigger-crash-log-submission'
+        ],
+        'Apple-iOS-27-Safer-CPP-Checks': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'install-cmake',
+            'install-ninja',
             'get-swift-tag-name',
             'print-swift-version',
             'checkout-swift-project',
@@ -649,7 +737,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'install-metal-toolchain',
             'scan-build'
         ],
-        'Apple-iPadOS-26-Simulator-Release-WK2-Tests': [
+        'Apple-iPadOS-27-Simulator-Release-WK2-Tests': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -666,7 +754,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'webkitpy-test',
             'webkitperl-test',
@@ -674,7 +761,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'builtins-generator-tests',
             'trigger-crash-log-submission'
         ],
-        'Apple-iPadOS-26-Simulator-Debug-WK2-Tests': [
+        'Apple-iPadOS-27-Simulator-Debug-WK2-Tests': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -691,7 +778,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'webkitpy-test',
             'webkitperl-test',
@@ -699,7 +785,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'builtins-generator-tests',
             'trigger-crash-log-submission'
         ],
-        'Apple-visionOS-26-Release-Build': [
+        'Apple-visionOS-27-Release-Build': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -710,7 +796,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'delete-stale-build-files',
             'compile-webkit'
         ],
-        'Apple-visionOS-26-Simulator-Release-Build': [
+        'Apple-visionOS-27-Simulator-Release-Build': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -722,7 +808,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'compile-webkit',
             'trigger'
         ],
-        'Apple-visionOS-26-Simulator-Debug-Build': [
+        'Apple-visionOS-27-Simulator-Debug-Build': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -734,7 +820,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'compile-webkit',
             'trigger'
         ],
-        'Apple-visionOS-26-Simulator-Release-WK2-Tests': [
+        'Apple-visionOS-27-Simulator-Release-WK2-Tests': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -751,14 +837,13 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'webkitpy-test',
             'webkitperl-test',
             'bindings-generation-tests',
             'builtins-generator-tests',
             'trigger-crash-log-submission'
         ],
-        'Apple-visionOS-26-Simulator-Debug-WK2-Tests': [
+        'Apple-visionOS-27-Simulator-Debug-WK2-Tests': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -775,14 +860,13 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'webkitpy-test',
             'webkitperl-test',
             'bindings-generation-tests',
             'builtins-generator-tests',
             'trigger-crash-log-submission'
         ],
-        'Apple-tvOS-26-Release-Build': [
+        'Apple-tvOS-27-Release-Build': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -793,7 +877,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'delete-stale-build-files',
             'compile-webkit'
         ],
-        'Apple-tvOS-Simulator-26-Release-Build': [
+        'Apple-tvOS-Simulator-27-Release-Build': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -804,7 +888,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'delete-stale-build-files',
             'compile-webkit'
         ],
-        'Apple-watchOS-26-Release-Build': [
+        'Apple-watchOS-27-Release-Build': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -815,7 +899,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'delete-stale-build-files',
             'compile-webkit'
         ],
-        'Apple-watchOS-Simulator-26-Release-Build': [
+        'Apple-watchOS-Simulator-27-Release-Build': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -839,7 +923,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'compile-webkit',
             'trigger'
         ],
-        'GTK-Linux-64-bit-Release-Clang-Build': [
+        'GTK-Linux-64-bit-Release-GCC-Build': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -868,7 +952,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'webkitpy-test',
             'webkitperl-test',
@@ -920,7 +1003,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'webkitpy-test',
             'webkitperl-test',
@@ -1055,7 +1137,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'webkitpy-test',
             'webkitperl-test',
@@ -1089,7 +1170,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'webkitpy-test',
             'webkitperl-test',
@@ -1117,28 +1197,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'delete-WebKitBuild-directory',
             'delete-stale-build-files',
             'compile-webkit'
-        ],
-        'JSCOnly-Linux-AArch64-Release': [
-            'configure-build',
-            'configuration',
-            'clean-and-update-working-directory',
-            'checkout-specific-revision',
-            'show-identifier',
-            'delete-WebKitBuild-directory',
-            'delete-stale-build-files',
-            'compile-jsc',
-            'jscore-test'
-        ],
-        'JSCOnly-Linux-ARMv7-Thumb2-Release': [
-            'configure-build',
-            'configuration',
-            'clean-and-update-working-directory',
-            'checkout-specific-revision',
-            'show-identifier',
-            'delete-WebKitBuild-directory',
-            'delete-stale-build-files',
-            'compile-jsc',
-            'jscore-test'
         ],
         'WPE-Linux-64-bit-Release-Build': [
             'configure-build',
@@ -1170,12 +1228,47 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'webkitpy-test',
             'webkitperl-test',
             'bindings-generation-tests',
             'builtins-generator-tests'
+        ],
+        'WPE-Linux-64-bit-Release-Tests-GPU': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'jhbuild',
+            'download-built-product',
+            'extract-built-product',
+            'layout-test',
+            'dashboard-tests',
+            'archive-test-results',
+            'upload',
+            'extract-test-results',
+        ],
+        'WPE-Linux-64-bit-Release-Tests-Skia-GPU': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'jhbuild',
+            'download-built-product',
+            'extract-built-product',
+            'layout-test',
+            'dashboard-tests',
+            'archive-test-results',
+            'upload',
+            'extract-test-results',
         ],
         'WPE-Linux-64-bit-Release-JS-Tests': [
             'configure-build',
@@ -1222,7 +1315,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'webkitpy-test',
             'webkitperl-test',
@@ -1276,7 +1368,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'delete-stale-build-files',
             'compile-webkit'
         ],
-        'WPE-Linux-64-bit-Release-Clang-Build': [
+        'WPE-Linux-64-bit-Release-GCC-Build': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -1288,7 +1380,20 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'jhbuild',
             'compile-webkit'
         ],
-        'WPE-Linux-RPi4-32bits-Mesa-Release-Perf-Build': [
+        'WPE-Linux-RPi4-64bits-Mesa-Release-v252-Perf-Build': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'compile-webkit',
+            'check-if-deployed-cross-target-image-is-updated',
+            'trigger'
+        ],
+        'WPE-Linux-RPi4-64bits-Mesa-Release-v254-Perf-Build': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -1314,7 +1419,21 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'check-if-deployed-cross-target-image-is-updated',
             'trigger'
         ],
-        'WPE-Linux-RPi4-32bits-Mesa-Release-Perf-Tests': [
+        'WPE-Linux-RPi4-64bits-Mesa-Release-v252-Perf-Tests': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'check-if-running-cross-target-image-is-updated',
+            'download-built-product',
+            'extract-built-product',
+            'benchmark-test'
+        ],
+        'WPE-Linux-RPi4-64bits-Mesa-Release-v254-Perf-Tests': [
             'configure-build',
             'configuration',
             'clean-and-update-working-directory',
@@ -1341,18 +1460,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'download-built-product',
             'extract-built-product',
             'benchmark-test'
-        ],
-        'WPE-Linux-64-bit-Release-LibWebRTC-Build': [
-            'configure-build',
-            'configuration',
-            'clean-and-update-working-directory',
-            'checkout-specific-revision',
-            'show-identifier',
-            'kill-old-processes',
-            'delete-WebKitBuild-directory',
-            'delete-stale-build-files',
-            'jhbuild',
-            'compile-webkit'
         ],
         'WPE-Linux-64-bit-Release-MVT-Tests': [
             'configure-build',
@@ -1385,7 +1492,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests'
         ],
         'WPE-Linux-ARM64-bit-Release-Build': [
@@ -1418,7 +1524,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'webkitpy-test',
             'webkitperl-test',
@@ -1457,7 +1562,6 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'archive-test-results',
             'upload',
             'extract-test-results',
-            'set-permissions',
             'run-api-tests',
             'webkitpy-test',
             'webkitperl-test',
@@ -1466,6 +1570,44 @@ class TestExpectedBuildSteps(unittest.TestCase):
             'test262-test',
             'webdriver-test',
             'MVT-tests'
+        ],
+        'WPE-Linux-ARM64-bit-Release-v254-BuildAndTest': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'jhbuild',
+            'compile-webkit',
+            'jscore-test',
+            'layout-test',
+            'dashboard-tests',
+            'archive-test-results',
+            'upload',
+            'extract-test-results',
+            'run-api-tests',
+            'webkitpy-test',
+            'webkitperl-test',
+            'bindings-generation-tests',
+            'builtins-generator-tests',
+            'test262-test',
+            'webdriver-test',
+            'MVT-tests'
+        ],
+        'WPE-Android-ARM64-bit-Release-Build': [
+            'configure-build',
+            'configuration',
+            'clean-and-update-working-directory',
+            'checkout-specific-revision',
+            'show-identifier',
+            'kill-old-processes',
+            'delete-WebKitBuild-directory',
+            'delete-stale-build-files',
+            'update-android-dependencies',
+            'compile-webkit'
         ]
     }
 
@@ -1529,9 +1671,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
         # This is the complement of test_unique_platform_for_build_product_upload:
         # every bot that gets trigerred should share the same platform keys than the builder,
         # so the download URI for the built-product matches the builder upload.
-        cwd = os.path.dirname(os.path.abspath(__file__))
-        with open(os.path.join(cwd, 'config.json')) as config_json:
-            raw_config = json.load(config_json)
+        raw_config = loadConfig.render_config()
         triggerable_builders = {
             scheduler['name']: scheduler.get('builderNames', [])
             for scheduler in raw_config['schedulers']
@@ -1574,9 +1714,7 @@ class TestExpectedBuildSteps(unittest.TestCase):
     def test_all_builders_are_reachable_by_a_scheduler(self):
         # Every builder must be able to run automatically: either it is attached to an
         # automatic scheduler or it is triggered by other bot.
-        cwd = os.path.dirname(os.path.abspath(__file__))
-        with open(os.path.join(cwd, 'config.json')) as config_json:
-            raw_config = json.load(config_json)
+        raw_config = loadConfig.render_config()
 
         root_scheduler_types = ('AnyBranchScheduler', 'Nightly', 'PlatformSpecificScheduler')
         directly_scheduled = set()

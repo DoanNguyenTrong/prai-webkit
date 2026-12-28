@@ -28,6 +28,7 @@
 #include "TemporalPlainTime.h"
 
 #include "DurationArithmetic.h"
+#include "InternalFunction.h"
 #include "IntlObjectInlines.h"
 #include "JSCInlines.h"
 #include "Rounding.h"
@@ -115,23 +116,24 @@ ISO8601::PlainTime TemporalPlainTime::validateAndCreateTimeRecord(JSGlobalObject
     };
 }
 
-// CreateTemporalTime ( time [ , newTarget ] )
 // https://tc39.es/proposal-temporal/#sec-temporal-createtemporaltime
-TemporalPlainTime* TemporalPlainTime::tryCreateIfValid(JSGlobalObject* globalObject, Structure* structure, ISO8601::Duration&& duration)
+TemporalPlainTime* createTemporalTime(JSGlobalObject* globalObject, ISO8601::PlainTime&& plainTime, TemporalNewTarget newTarget)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    // IsValidTime + materialize the Time Record.
-    auto plainTime = validateAndCreateTimeRecord(globalObject, duration);
+    // Step 1: If newTarget is not present, set newTarget to %Temporal.PlainTime%.
+    // Step 2: Let object be ? OrdinaryCreateFromConstructor(newTarget, "%Temporal.PlainTime.prototype%", « ... »).
+    ASSERT(newTarget.newTarget && newTarget.constructor);
+    Structure* structure = JSC_GET_DERIVED_STRUCTURE(vm, plainTimeStructure, newTarget.newTarget, newTarget.constructor);
     RETURN_IF_EXCEPTION(scope, { });
 
-    // Steps 1-4: OrdinaryCreateFromConstructor + set [[Time]].
+    // Step 3: set [[Time]]. Step 4: Return object.
     return TemporalPlainTime::create(vm, structure, WTF::move(plainTime));
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal-balancetime
-static ISO8601::Duration NODELETE balanceTime(Int128 hour, Int128 minute, Int128 second, Int128 millisecond, Int128 microsecond, Int128 nanosecond)
+NODELETE static ISO8601::Duration balanceTime(Int128 hour, Int128 minute, Int128 second, Int128 millisecond, Int128 microsecond, Int128 nanosecond)
 {
     // Steps 1-2: microsecond += floor(nanosecond/1000); nanosecond %= 1000.
     microsecond += nanosecond / 1000;
@@ -296,7 +298,7 @@ ISO8601::PlainTime TemporalPlainTime::round(JSGlobalObject* globalObject, JSValu
     RETURN_IF_EXCEPTION(scope, { });
     if (!smallest) {
         // Step 9: smallestUnit = ? GetTemporalUnitValuedOption(roundTo, "smallestUnit", ~required~).
-        auto smallestMaybeAuto = temporalUnitValued(globalObject, options, vm.propertyNames->smallestUnit, TemporalUnitDefault::Required);
+        auto smallestMaybeAuto = temporalUnitValued(globalObject, options, Identifiers::smallestUnitAtom(), TemporalUnitDefault::Required);
         RETURN_IF_EXCEPTION(scope, { });
         // Step 10 (object path): ValidateTemporalUnitValue(smallestUnit, ~time~).
         validateTemporalUnitValue(globalObject, smallestMaybeAuto, UnitGroup::Time, AllowedUnit::None, "smallestUnit"_s);
@@ -317,7 +319,7 @@ ISO8601::PlainTime TemporalPlainTime::round(JSGlobalObject* globalObject, JSValu
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal.plaintime.prototype.tostring
-String TemporalPlainTime::toString(JSGlobalObject* globalObject, JSValue optionsValue) const
+RefPtr<StringImpl> TemporalPlainTime::toString(JSGlobalObject* globalObject, JSValue optionsValue) const
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -341,7 +343,7 @@ String TemporalPlainTime::toString(JSGlobalObject* globalObject, JSValue options
     RETURN_IF_EXCEPTION(scope, { });
 
     // Step 7: Let smallestUnit be ?GetTemporalUnitValuedOption(resolvedOptions, "smallestUnit", ~unset~).
-    auto smallestUnitResult = temporalUnitValued(globalObject, options, vm.propertyNames->smallestUnit);
+    auto smallestUnitResult = temporalUnitValued(globalObject, options, Identifiers::smallestUnitAtom());
     RETURN_IF_EXCEPTION(scope, { });
 
     // Step 8: Perform ? ValidateTemporalUnitValue(smallestUnit, ~time~).
@@ -388,7 +390,7 @@ ISO8601::Duration TemporalPlainTime::toTemporalTimeRecord(JSGlobalObject* global
     for (TemporalUnit unit : temporalUnitsInTableOrder) {
         if (unit < TemporalUnit::Hour)
             continue;
-        auto name = temporalUnitSingularPropertyName(vm, unit);
+        auto name = temporalUnitSingularPropertyName(unit);
         JSValue value = temporalTimeLike->get(globalObject, name);
         RETURN_IF_EXCEPTION(scope, { });
 
@@ -429,7 +431,7 @@ std::array<std::optional<double>, numberOfTemporalPlainTimeUnits> TemporalPlainT
     for (TemporalUnit unit : temporalUnitsInTableOrder) {
         if (unit < TemporalUnit::Hour)
             continue;
-        auto name = temporalUnitSingularPropertyName(vm, unit);
+        auto name = temporalUnitSingularPropertyName(unit);
         JSValue value = temporalTimeLike->get(globalObject, name);
         RETURN_IF_EXCEPTION(scope, { });
 
@@ -630,48 +632,6 @@ ISO8601::Duration TemporalPlainTime::addTime(const ISO8601::PlainTime& plainTime
         static_cast<Int128>(plainTime.millisecond()) + static_cast<Int128>(duration.milliseconds()),
         static_cast<Int128>(plainTime.microsecond()) + static_cast<Int128>(duration.microseconds()),
         static_cast<Int128>(plainTime.nanosecond()) + static_cast<Int128>(duration.nanoseconds()));
-}
-
-// https://tc39.es/proposal-temporal/#sec-temporal.plaintime.prototype.with
-ISO8601::PlainTime TemporalPlainTime::with(JSGlobalObject* globalObject, JSObject* temporalTimeLike, JSValue optionsValue) const
-{
-    VM& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    // Steps 1-2: branding done by caller.
-
-    // Step 3: If ? IsPartialTemporalObject(temporalTimeLike) is false, throw TypeError.
-    bool isPartial = isPartialTemporalObject(globalObject, JSValue(temporalTimeLike));
-    RETURN_IF_EXCEPTION(scope, { });
-    if (!isPartial) [[unlikely]] {
-        throwTypeError(globalObject, scope, "argument must be a partial Temporal object"_s);
-        return { };
-    }
-
-    // Step 4: Let partialTime be ? ToTemporalTimeRecord(temporalTimeLike, ~partial~).
-    auto [hourOptional, minuteOptional, secondOptional, millisecondOptional, microsecondOptional, nanosecondOptional] = toPartialTime(globalObject, temporalTimeLike);
-    RETURN_IF_EXCEPTION(scope, { });
-
-    // Step 17: resolvedOptions = ? GetOptionsObject(options).
-    JSObject* options = intlGetOptionsObject(globalObject, optionsValue);
-    RETURN_IF_EXCEPTION(scope, { });
-
-    // Step 18: overflow = ? GetTemporalOverflowOption(resolvedOptions).
-    TemporalOverflow overflow = toTemporalOverflow(globalObject, options);
-    RETURN_IF_EXCEPTION(scope, { });
-
-    // Steps 5-16 (per field): if partialTime.X is not undefined, x = partialTime.X; else x = this.X.
-    ISO8601::Duration duration { };
-    duration.setField(TemporalUnit::Hour, hourOptional.value_or(hour()));
-    duration.setField(TemporalUnit::Minute, minuteOptional.value_or(minute()));
-    duration.setField(TemporalUnit::Second, secondOptional.value_or(second()));
-    duration.setField(TemporalUnit::Millisecond, millisecondOptional.value_or(millisecond()));
-    duration.setField(TemporalUnit::Microsecond, microsecondOptional.value_or(microsecond()));
-    duration.setField(TemporalUnit::Nanosecond, nanosecondOptional.value_or(nanosecond()));
-
-    // Step 19: result = ? RegulateTime(h, m, s, ms, us, ns, overflow).
-    // Step 20: Return ! CreateTemporalTime(result). (Caller wraps.)
-    RELEASE_AND_RETURN(scope, regulateTime(globalObject, WTF::move(duration), overflow));
 }
 
 // DifferenceTime ( time1, time2 ) — returns a time duration (in nanoseconds).

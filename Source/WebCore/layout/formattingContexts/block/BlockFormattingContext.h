@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2018 Apple Inc. All rights reserved.
+ * Copyright (C) 2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -25,87 +25,67 @@
 
 #pragma once
 
-#include "BlockFormattingGeometry.h"
-#include "BlockFormattingQuirks.h"
-#include "BlockFormattingState.h"
-#include "FormattingContext.h"
-#include <wtf/HashMap.h>
+#include "BlockItem.h"
+#include "FormattingConstraints.h"
+#include "LayoutBoxGeometry.h"
+#include "LayoutRange.h"
+#include <wtf/CheckedRef.h>
 #include <wtf/TZoneMalloc.h>
+#include <wtf/Vector.h>
 
 namespace WebCore {
 
-class LayoutUnit;
+class RenderBlockFlow;
+class RenderBox;
 
 namespace Layout {
 
-class Box;
-class BlockMarginCollapse;
-class FloatingContext;
+struct BlockLayoutResult {
+    struct Box {
+        CheckedRef<const RenderBox> renderer;
+        // From the inline-start and block-start edges of the containing block's border box, in its direction. Margins follow the containing
+        // block's direction, border and padding the box's.
+        BoxGeometry geometry;
+        // Of the content box (css-sizing-3 §2.1), which an auto block size resolves to (CSS 2.2 §10.6.3).
+        LayoutUnit maxContentBlockSize;
+    };
+    // Post-order: descendants come before their ancestors.
+    Vector<Box> boxes;
+    LayoutUnit maxContentBlockSize;
+};
 
-// This class implements the layout logic for block formatting contexts.
-// https://www.w3.org/TR/CSS22/visuren.html#block-formatting
-class BlockFormattingContext : public FormattingContext {
+struct ContainingBlockState {
+    CheckedRef<const RenderBox> blockContainer;
+    BoxGeometry geometry;
+    // From the inline-start edge of the block container's border box, in its own direction.
+    LayoutRange inlineRange;
+    // From the block-start edge of the block container's border box.
+    LayoutUnit contentBoxBlockStart;
+    LayoutUnit blockStartForNextChild;
+};
+
+class BlockFormattingContext {
     WTF_MAKE_TZONE_ALLOCATED(BlockFormattingContext);
 public:
-    BlockFormattingContext(const ElementBox& formattingContextRoot, BlockFormattingState&);
+    explicit BlockFormattingContext(const RenderBlockFlow& root);
 
-    void layoutInFlowContent(const ConstraintsForInFlowContent&) override;
-    void layoutOutOfFlowContent(const ConstraintsForOutOfFlowContent&);
-    LayoutUnit usedContentHeight() const override;
-
-    const BlockFormattingState& formattingState() const LIFETIME_BOUND { return m_blockFormattingState; }
-    const BlockFormattingGeometry& formattingGeometry() const LIFETIME_BOUND { return m_blockFormattingGeometry; }
-    const BlockFormattingQuirks& formattingQuirks() const LIFETIME_BOUND { return m_blockFormattingQuirks; }
-
-protected:
-    struct ConstraintsPair {
-        ConstraintsForInFlowContent formattingContextRoot;
-        ConstraintsForInFlowContent containingBlock;
-    };
-    void placeInFlowPositionedChildren(const ElementBox&, const HorizontalConstraints&);
-
-    void computeWidthAndMargin(const FloatingContext&, const ElementBox&, const ConstraintsPair&);
-    void computeHeightAndMargin(const ElementBox&, const ConstraintsForInFlowContent&);
-
-    void computeStaticHorizontalPosition(const ElementBox&, const HorizontalConstraints&);
-    void computeStaticVerticalPosition(const ElementBox&, LayoutUnit containingBlockContentBoxTop);
-    void computePositionToAvoidFloats(const FloatingContext&, const ElementBox&, const ConstraintsPair&);
-    void computeVerticalPositionForFloatClear(const FloatingContext&, const ElementBox&);
-
-    void precomputeVerticalPositionForBoxAndAncestors(const ElementBox&, const ConstraintsPair&);
-
-    IntrinsicWidthConstraints computedIntrinsicWidthConstraints() override;
-
-    LayoutUnit verticalPositionWithMargin(const ElementBox&, const UsedVerticalMargin&, LayoutUnit containingBlockContentBoxTop) const;
-
-    std::optional<LayoutUnit> usedAvailableWidthForFloatAvoider(const FloatingContext&, const ElementBox&, const ConstraintsPair&);
-    void updateMarginAfterForPreviousSibling(const ElementBox&);
-
-    void collectOutOfFlowDescendantsIfNeeded();
-    void computeOutOfFlowVerticalGeometry(const Box&, const ConstraintsForOutOfFlowContent&);
-    void computeOutOfFlowHorizontalGeometry(const Box&, const ConstraintsForOutOfFlowContent&);
-    void computeBorderAndPadding(const Box&, const HorizontalConstraints&);
-
-    BlockFormattingState& formattingState() LIFETIME_BOUND { return m_blockFormattingState; }
-    BlockMarginCollapse marginCollapse() const;
-
-#if ASSERT_ENABLED
-    void setPrecomputedMarginBefore(const ElementBox& layoutBox, const PrecomputedMarginBefore& precomputedMarginBefore) { m_precomputedMarginBeforeList.set(layoutBox, precomputedMarginBefore); }
-    PrecomputedMarginBefore precomputedMarginBefore(const ElementBox& layoutBox) const { return m_precomputedMarginBeforeList.get(layoutBox); }
-    bool hasPrecomputedMarginBefore(const ElementBox& layoutBox) const { return m_precomputedMarginBeforeList.contains(layoutBox); }
-#endif
+    BlockLayoutResult layout(const ConstraintsForInFlowContent&);
 
 private:
-#if ASSERT_ENABLED
-    HashMap<CheckedRef<const ElementBox>, PrecomputedMarginBefore> m_precomputedMarginBeforeList;
-#endif
-    BlockFormattingState& m_blockFormattingState;
-    const BlockFormattingGeometry m_blockFormattingGeometry;
-    const BlockFormattingQuirks m_blockFormattingQuirks;
+    void layoutBlockItems(const BlockItemList&, BlockLayoutResult&);
+    void handleBlockContainerStart(const RenderBox&);
+    void handleBlockContainerEnd(const RenderBox&, BlockLayoutResult&);
+
+    ContainingBlockState computeBlockContainerState(const RenderBox&, const ContainingBlockState&) const;
+    BoxGeometry computeBorderAndPadding(const RenderBox&, LayoutUnit containingBlockInlineSize) const;
+    void computeInlineSizeAndMargins(const RenderBox&, const ContainingBlockState&, BoxGeometry&) const;
+    void computeBlockSize(const RenderBox&, LayoutUnit maxContentBlockSize, BoxGeometry&) const;
+
+    const RenderBlockFlow& root() const { return m_root; }
+
+    const CheckedRef<const RenderBlockFlow> m_root;
+    Vector<ContainingBlockState> m_containingBlockStates;
 };
 
 }
 }
-
-SPECIALIZE_TYPE_TRAITS_LAYOUT_FORMATTING_CONTEXT(BlockFormattingContext, isBlockFormattingContext())
-

@@ -46,6 +46,7 @@ public:
     unsigned rowSpan() const;
 
     virtual bool isMathMLToken() const { return false; }
+    virtual bool isMathMLRowElement() const { return false; }
     virtual bool isSemanticAnnotation() const { return false; }
     virtual bool isPresentationMathML() const { return false; }
 
@@ -58,6 +59,8 @@ public:
     struct Length {
         LengthType type { LengthType::ParsingFailed };
         float value { 0 };
+
+        bool operator==(const Length&) const = default;
     };
 
     enum class BooleanValue { True, False, Default };
@@ -82,8 +85,8 @@ private:
     bool canStartSelection() const final;
     bool isKeyboardFocusable(const FocusEventData&) const final;
     bool isMouseFocusable() const final;
-    bool NODELETE isURLAttribute(const Attribute&) const final;
-    bool NODELETE allowsHref() const;
+    NODELETE bool isURLAttribute(const Attribute&) const final;
+    NODELETE bool allowsHref() const;
     bool supportsFocus() const final;
     int defaultTabIndex() const final;
     Node::NeedsPostConnectionSteps insertionSteps(InsertionType, ContainerNode& parentOfInsertedTree) final;

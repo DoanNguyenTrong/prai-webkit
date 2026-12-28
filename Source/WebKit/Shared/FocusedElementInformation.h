@@ -97,12 +97,13 @@ inline bool isSingleLineInputType(InputType type)
 struct OptionItem {
     OptionItem() = default;
 
-    OptionItem(const String& text, bool isGroup, bool selected, bool disabled, int parentID)
+    OptionItem(const String& text, bool isGroup, bool selected, bool disabled, int parentID, const String& accessibilityLabel = { })
         : text(text)
         , isGroup(isGroup)
         , isSelected(selected)
         , disabled(disabled)
         , parentGroupID(parentID)
+        , accessibilityLabel(accessibilityLabel)
     {
     }
 
@@ -111,6 +112,7 @@ struct OptionItem {
     bool isSelected { false };
     bool disabled { false };
     int parentGroupID { 0 };
+    String accessibilityLabel;
 };
 
 struct FocusedElementInformation {
@@ -130,7 +132,7 @@ struct FocusedElementInformation {
     bool isMultiSelect { false };
     bool isReadOnly {false };
     bool allowsUserScaling { false };
-    bool usesBaseAppearancePicker { false };
+    bool optionsAreRenderedWithBaseAppearance { false };
     bool allowsUserScalingIgnoringAlwaysScalable { false };
     bool insideFixedPosition { false };
     bool hasPlainText { false };
@@ -167,6 +169,7 @@ struct FocusedElementInformation {
     bool shouldHideSoftTopScrollEdgeEffect { false };
     bool isFocusingWithValidationMessage { false };
     bool preventScroll { false };
+    bool preventInputViewPresentation { false };
 
     FocusedElementInformationIdentifier identifier;
     Markable<WebCore::ScrollingNodeID> containerScrollingNodeID;

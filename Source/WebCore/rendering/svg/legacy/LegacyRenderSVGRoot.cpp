@@ -25,13 +25,18 @@
 #include "config.h"
 #include "LegacyRenderSVGRoot.h"
 
+#include "BoxHitTester.h"
+#include "DisplayIteratorBox.h"
 #include "GraphicsContext.h"
 #include "HitTestResult.h"
 #include "LayoutRepainter.h"
 #include "LegacyRenderSVGResource.h"
 #include "LegacyRenderSVGResourceContainer.h"
 #include "LocalFrame.h"
+#include "NaturalDimensions.h"
+#include "ObjectSizeNegotiation.h"
 #include "Page.h"
+#include "PaintDispatcher.h"
 #include "RenderBoxInlines.h"
 #include "RenderChildIterator.h"
 #include "RenderElementStyleInlines.h"
@@ -57,19 +62,10 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(LegacyRenderSVGRoot);
 
-const int legacySVGRootDefaultWidth = 300;
-const int legacySVGRootDefaultHeight = 150;
-
-LegacyRenderSVGRoot::LegacyRenderSVGRoot(SVGSVGElement& element, Style::ComputedStyle&& style)
+LegacyRenderSVGRoot::LegacyRenderSVGRoot(SVGSVGElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderReplaced(Type::LegacySVGRoot, element, WTF::move(style), ReplacedFlag::UsesBoundaryCaching)
 {
     ASSERT(isLegacyRenderSVGRoot());
-    LayoutSize intrinsicSize(computeIntrinsicSize());
-    if (!svgSVGElement().hasIntrinsicWidth())
-        intrinsicSize.setWidth(legacySVGRootDefaultWidth);
-    if (!svgSVGElement().hasIntrinsicHeight())
-        intrinsicSize.setHeight(legacySVGRootDefaultHeight);
-    setIntrinsicSize(intrinsicSize);
 }
 
 LegacyRenderSVGRoot::~LegacyRenderSVGRoot() = default;
@@ -79,56 +75,10 @@ SVGSVGElement& LegacyRenderSVGRoot::svgSVGElement() const
     return downcast<SVGSVGElement>(nodeForNonAnonymous());
 }
 
-bool LegacyRenderSVGRoot::hasIntrinsicAspectRatio() const
+bool LegacyRenderSVGRoot::hasNaturalAspectRatio() const
 {
-    return preferredAspectRatioAsSize().aspectRatioDouble();
-}
-
-FloatSize LegacyRenderSVGRoot::computeIntrinsicSize() const
-{
-    // Size containment suppresses intrinsic dimensions from content.
-    // The base class returns values from the cache / contain-intrinsic-size without querying image data.
-    if (shouldApplySizeOrInlineSizeContainment())
-        return { intrinsicLogicalWidth(), intrinsicLogicalHeight() };
-    FloatSize intrinsicSize = { protect(svgSVGElement())->intrinsicWidth(), protect(svgSVGElement())->intrinsicHeight() };
-    // Transpose for vertical writing mode
-    if (!isHorizontalWritingMode())
-        return intrinsicSize.transposedSize();
-    return intrinsicSize;
-}
-
-FloatSize LegacyRenderSVGRoot::preferredAspectRatioAsSize() const
-{
-    // Size containment suppresses intrinsic dimensions from content, but the
-    // aspect ratio from the CSS aspect-ratio property is still available via the
-    // base class (which doesn't query image data).
-    if (shouldApplySizeOrInlineSizeContainment())
-        return RenderReplaced::preferredAspectRatioAsSize();
-
-    if (style().aspectRatio().isRatio())
-        return FloatSize::narrowPrecision(style().aspectRatioLogicalWidth().value, style().aspectRatioLogicalHeight().value);
-
-    auto intrinsicSize = computeIntrinsicSize();
-    std::optional<FloatSize> intrinsicRatioValue;
-    FloatSize preferredAspectRatio;
-    if (!intrinsicSize.isEmpty())
-        preferredAspectRatio = { intrinsicSize.width(), intrinsicSize.height() };
-    else {
-        FloatSize viewBoxSize = protect(svgSVGElement())->currentViewBoxRect().size();
-        if (!viewBoxSize.isEmpty()) {
-            // The viewBox can only yield an intrinsic ratio, not an intrinsic size.
-            if (isHorizontalWritingMode())
-                intrinsicRatioValue = { viewBoxSize.width(), viewBoxSize.height() };
-            else
-                intrinsicRatioValue = { viewBoxSize.height(), viewBoxSize.width() };
-        }
-    }
-
-    if (intrinsicRatioValue)
-        return *intrinsicRatioValue;
-    if (style().aspectRatio().isAutoAndRatio())
-        return FloatSize::narrowPrecision(style().aspectRatioLogicalWidth().value, style().aspectRatioLogicalHeight().value);
-    return preferredAspectRatio;
+    // Dividing the two components would give NaN for an absent ratio, and NaN converts to true.
+    return !preferredAspectRatioAsSize().isEmpty();
 }
 
 bool LegacyRenderSVGRoot::isEmbeddedThroughSVGImage() const
@@ -142,7 +92,7 @@ bool LegacyRenderSVGRoot::isEmbeddedThroughFrameContainingSVGDocument() const
     // but we only negotiate if we're in an SVG document inside object/embed, not iframe.
     if (!frame().ownerRenderer() || !frame().ownerRenderer()->isRenderEmbeddedObject() || !isDocumentElementRenderer())
         return false;
-    return frame().document()->isSVGDocument();
+    return documentState().isSVGDocument();
 }
 
 LayoutUnit LegacyRenderSVGRoot::computeReplacedLogicalWidth(IsComputingIntrinsicSize isComputingIntrinsicSize) const
@@ -152,20 +102,16 @@ LayoutUnit LegacyRenderSVGRoot::computeReplacedLogicalWidth(IsComputingIntrinsic
         return m_containerSize.width();
 
     if (isEmbeddedThroughFrameContainingSVGDocument())
-        return containingBlock()->contentBoxLogicalWidth();
+        return protect(containingBlock())->contentBoxLogicalWidth();
 
     // For intrinsic sizing keywords (e.g. max-content), when the SVG has no intrinsic width
     // but has an intrinsic ratio (from viewBox), compute the width using the default height
     // and the aspect ratio.
     if (style().logicalWidth().isIntrinsic()) {
-        Ref element = svgSVGElement();
-        if (!element->hasIntrinsicWidth()) {
-            FloatSize viewBoxSize = element->currentViewBoxRect().size();
-            if (!viewBoxSize.isEmpty()) {
-                float height = element->hasIntrinsicHeight() ? element->intrinsicHeight() : legacySVGRootDefaultHeight;
-                double ratio = viewBoxSize.width() / viewBoxSize.height();
-                return computeReplacedLogicalWidthRespectingMinMaxWidth(LayoutUnit(height * ratio), isComputingIntrinsicSize);
-            }
+        auto naturalDimensions = zoomedNaturalDimensions();
+        if (!naturalDimensions.width && naturalDimensions.hasUsableAspectRatio()) {
+            float height = naturalDimensions.height.value_or(ObjectSizeNegotiation::defaultObjectSize.height() * style().usedZoom());
+            return computeReplacedLogicalWidthRespectingMinMaxWidth(LayoutUnit(height * naturalDimensions.aspectRatio->aspectRatioDouble()), isComputingIntrinsicSize);
         }
     }
 
@@ -180,20 +126,16 @@ LayoutUnit LegacyRenderSVGRoot::computeReplacedLogicalHeight(std::optional<Layou
         return m_containerSize.height();
 
     if (isEmbeddedThroughFrameContainingSVGDocument())
-        return containingBlock()->availableLogicalHeight(AvailableLogicalHeightType::IncludeMarginBorderPadding);
+        return protect(containingBlock())->availableLogicalHeight(AvailableLogicalHeightType::IncludeMarginBorderPadding);
 
     // For intrinsic sizing keywords (e.g. max-content), when the SVG has no intrinsic height
     // but has an intrinsic ratio (from viewBox), compute the height from the used width and the
     // aspect ratio.
     if (style().logicalHeight().isIntrinsic()) {
-        Ref element = svgSVGElement();
-        if (!element->hasIntrinsicHeight()) {
-            FloatSize viewBoxSize = element->currentViewBoxRect().size();
-            if (!viewBoxSize.isEmpty()) {
-                float width = element->hasIntrinsicWidth() ? element->intrinsicWidth() : (estimatedUsedWidth ? estimatedUsedWidth.value() : contentBoxLogicalWidth()).toFloat();
-                double ratio = viewBoxSize.height() / viewBoxSize.width();
-                return computeReplacedLogicalHeightRespectingMinMaxHeight(LayoutUnit(width * ratio));
-            }
+        auto naturalDimensions = zoomedNaturalDimensions();
+        if (!naturalDimensions.height && naturalDimensions.hasUsableAspectRatio()) {
+            float width = naturalDimensions.width.value_or(estimatedUsedWidth.value_or(contentBoxLogicalWidth()).toFloat());
+            return computeReplacedLogicalHeightRespectingMinMaxHeight(LayoutUnit(width / naturalDimensions.aspectRatio->aspectRatioDouble()));
         }
     }
 
@@ -224,11 +166,11 @@ void LegacyRenderSVGRoot::layout()
     m_isLayoutSizeChanged = needsLayout || (svgSVGElement().hasRelativeLengths() && oldSize != borderBoxSize());
     SVGRenderSupport::layoutChildren(*this, needsLayout || SVGRenderSupport::filtersForceContainerLayout(*this));
 
-    if (!m_resourcesNeedingToInvalidateClients.isEmptyIgnoringNullReferences()) {
+    if (!m_resourcesNeedingToInvalidateClients.computeIsEmpty()) {
         // Invalidate resource clients, which may mark some nodes for layout.
-        for (auto& resource :  m_resourcesNeedingToInvalidateClients) {
-            resource.removeAllClientsFromCacheAndMarkForInvalidation();
-            SVGResourcesCache::clientStyleChanged(resource, Style::DifferenceResult::Layout, nullptr, resource.style());
+        for (CheckedRef resource : m_resourcesNeedingToInvalidateClients) {
+            resource->removeAllClientsFromCacheAndMarkForInvalidation();
+            SVGResourcesCache::clientStyleChanged(resource, Style::DifferenceResult::Layout, nullptr, protect(resource->style()));
         }
 
         m_isLayoutSizeChanged = false;
@@ -276,7 +218,13 @@ bool LegacyRenderSVGRoot::shouldApplyViewportClip() const
     return isNonVisibleOverflow(effectiveOverflowX()) || style().overflowX() == Overflow::Auto || this->isDocumentElementRenderer();
 }
 
-void LegacyRenderSVGRoot::paintReplaced(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
+void LegacyRenderSVGRoot::paintReplaced(PaintInfo& paintInfo, const LayoutPoint& paintOffset) const
+{
+    // FIXME: SVG painting isn't const.
+    const_cast<LegacyRenderSVGRoot&>(*this).paintContents(paintInfo, paintOffset);
+}
+
+void LegacyRenderSVGRoot::paintContents(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
 {
     ASSERT(!isSkippedContentRoot(*this));
 
@@ -293,9 +241,7 @@ void LegacyRenderSVGRoot::paintReplaced(PaintInfo& paintInfo, const LayoutPoint&
     if (paintInfo.phase == PaintPhase::Outline || paintInfo.phase == PaintPhase::SelfOutline)
         return;
 
-    // An empty viewBox also disables rendering.
-    // (http://www.w3.org/TR/SVG/coords.html#ViewBoxAttribute)
-    if (svgSVGElement().hasEmptyViewBox())
+    if (svgSVGElement().viewBoxDisablesPainting())
         return;
 
     GraphicsContext& context = paintInfo.context();
@@ -328,19 +274,19 @@ void LegacyRenderSVGRoot::paintReplaced(PaintInfo& paintInfo, const LayoutPoint&
 
     // Apply initial viewport clip
     if (clipViewport) {
-        auto clipRect = snapRectToDevicePixels(overflowClipRect(paintOffset), document().deviceScaleFactor());
+        auto clipRect = snapRectToDevicePixels(overflowClipRect(paintOffset), documentState().deviceScaleFactor);
         childPaintInfo.context().clip(clipRect);
         if (paintInfo.phase == PaintPhase::EventRegion && childPaintInfo.eventRegionContext())
-            childPaintInfo.eventRegionContext()->pushClip(enclosingIntRect(clipRect));
+            protect(childPaintInfo.eventRegionContext())->pushClip(enclosingIntRect(clipRect));
     }
 
     // Convert from container offsets (html renderers) to a relative transform (svg renderers).
     // Transform from our paint container's coordinate system to our local coords.
-    FloatPoint adjustedPaintOffset = roundPointToDevicePixels(paintOffset, protect(document())->deviceScaleFactor());
+    FloatPoint adjustedPaintOffset = roundPointToDevicePixels(paintOffset, documentState().deviceScaleFactor);
     auto transform = AffineTransform::makeTranslation(toFloatSize(adjustedPaintOffset)) * localToBorderBoxTransform();
     childPaintInfo.applyTransform(transform);
     if (paintInfo.phase == PaintPhase::EventRegion && childPaintInfo.eventRegionContext())
-        childPaintInfo.eventRegionContext()->pushTransform(transform);
+        protect(childPaintInfo.eventRegionContext())->pushTransform(transform);
 
     // SVGRenderingContext must be destroyed before we restore the childPaintInfo.context(), because a filter may have
     // changed the context and it is only reverted when the SVGRenderingContext destructor finishes applying the filter.
@@ -354,8 +300,8 @@ void LegacyRenderSVGRoot::paintReplaced(PaintInfo& paintInfo, const LayoutPoint&
 
         if (continueRendering) {
             childPaintInfo.updateSubtreePaintRootForChildren(this);
-            for (auto& child : childrenOfType<RenderElement>(*this))
-                child.paint(childPaintInfo, location());
+            for (CheckedRef child : childrenOfType<RenderElement>(*this))
+                Paint::paintSVG(child.get(), childPaintInfo, location());
         }
     }
 
@@ -385,19 +331,6 @@ void LegacyRenderSVGRoot::willBeRemovedFromTree()
 {
     SVGResourcesCache::clientWillBeRemovedFromTree(*this);
     RenderReplaced::willBeRemovedFromTree();
-}
-
-void LegacyRenderSVGRoot::styleDidChange(Style::Difference diff, const Style::ComputedStyle* oldStyle)
-{
-    if (diff == Style::DifferenceResult::Layout)
-        invalidateCachedBoundaries();
-
-    // Box decorations may have appeared/disappeared - recompute status.
-    if (diff == Style::DifferenceResult::Repaint)
-        m_hasBoxDecorations = hasVisibleBoxDecorationStyle();
-
-    RenderReplaced::styleDidChange(diff, oldStyle);
-    SVGResourcesCache::clientStyleChanged(*this, diff, oldStyle, style());
 }
 
 // RenderBox methods will expect coordinates w/o any transforms in coordinates
@@ -436,7 +369,7 @@ LayoutRect LegacyRenderSVGRoot::localClippedOverflowRect(RepaintRectCalculation 
     return enclosingIntRect(repaintRect);
 }
 
-LayoutRect LegacyRenderSVGRoot::clippedOverflowRect(const RenderLayerModelObject* repaintContainer, VisibleRectContext context) const
+LayoutRect LegacyRenderSVGRoot::clippedOverflowRect(const RenderLayerModelObject* repaintContainer, const VisibleRectContext& context) const
 {
     if (isInsideEntirelyHiddenLayer())
         return { };
@@ -457,7 +390,7 @@ auto LegacyRenderSVGRoot::rectsForRepaintingAfterLayout(const RenderLayerModelOb
     return RenderReplaced::computeRects(rects, repaintContainer, visibleRectContextForRepaint());
 }
 
-std::optional<FloatRect> LegacyRenderSVGRoot::computeFloatVisibleRectInContainer(const FloatRect& rect, const RenderLayerModelObject* container, VisibleRectContext context) const
+std::optional<FloatRect> LegacyRenderSVGRoot::computeFloatVisibleRectInContainer(const FloatRect& rect, const RenderLayerModelObject* container, const VisibleRectContext& context, VisibleRectState state) const
 {
     // Apply our local transforms (except for x/y translation) and then call
     // RenderBox's method to handle all the normal CSS Box model bits
@@ -480,7 +413,7 @@ std::optional<FloatRect> LegacyRenderSVGRoot::computeFloatVisibleRectInContainer
     }
 
     auto rects = RepaintRects { LayoutRect(enclosingIntRect(adjustedRect)) };
-    auto rectsInContainer = RenderReplaced::computeVisibleRectsInContainer(rects, container, context);
+    auto rectsInContainer = RenderReplaced::computeVisibleRectsInContainer(rects, container, context, state);
     if (!rectsInContainer)
         return std::nullopt;
 
@@ -495,7 +428,7 @@ void LegacyRenderSVGRoot::mapLocalToContainer(const RenderLayerModelObject* ance
     RenderReplaced::mapLocalToContainer(ancestorContainer, transformState, mode | MapCoordinatesMode::ApplyContainerFlip, wasFixed);
 }
 
-const RenderElement* LegacyRenderSVGRoot::pushMappingToContainer(const RenderLayerModelObject* ancestorToStopAt, RenderGeometryMap& geometryMap) const
+CheckedPtr<const RenderElement> LegacyRenderSVGRoot::pushMappingToContainer(const RenderLayerModelObject* ancestorToStopAt, RenderGeometryMap& geometryMap) const
 {
     return RenderReplaced::pushMappingToContainer(ancestorToStopAt, geometryMap);
 }
@@ -571,7 +504,7 @@ bool LegacyRenderSVGRoot::nodeAtPoint(const HitTestRequest& request, HitTestResu
     if (contentBoxRect().contains(pointInBorderBox) || (!shouldApplyViewportClip() && visualOverflowRect().contains(pointInParent))) {
         FloatPoint localPoint = valueOrDefault(localToParentTransform().inverse()).mapPoint(FloatPoint(pointInParent));
 
-        for (RenderObject* child = lastChild(); child; child = child->previousSibling()) {
+        for (CheckedPtr child = lastChild(); child; child = child->previousSibling()) {
             // FIXME: nodeAtFloatPoint() doesn't handle rect-based hit tests yet.
             if (child->nodeAtFloatPoint(request, result, localPoint, hitTestAction)) {
                 updateHitTestResult(result, pointInBorderBox);
@@ -588,7 +521,7 @@ bool LegacyRenderSVGRoot::nodeAtPoint(const HitTestRequest& request, HitTestResu
         // to be able to detect hits on the background of a <div> element. If we'd return true here in the 'Foreground' phase, we are not able
         // to detect these hits anymore.
         LayoutRect boundsRect(accumulatedOffset + location(), borderBoxSize());
-        if (locationInContainer.intersects(boundsRect)) {
+        if (locationInContainer.intersects(boundsRect) && Paint::BoxHitTester::hitTestBorderContour(*DisplayIterator::rootBoxFor(*this), locationInContainer, boundsRect.location())) {
             updateHitTestResult(result, pointInBorderBox);
             if (result.addNodeToListBasedTestResult(protect(nodeForHitTest()).get(), request, locationInContainer, boundsRect) == HitTestProgress::Stop)
                 return true;
@@ -605,10 +538,15 @@ bool LegacyRenderSVGRoot::hasRelativeDimensions() const
 
 void LegacyRenderSVGRoot::addResourceForClientInvalidation(LegacyRenderSVGResourceContainer* resource)
 {
-    LegacyRenderSVGRoot* svgRoot = SVGRenderSupport::findTreeRootObject(*resource);
+    CheckedPtr svgRoot = SVGRenderSupport::findTreeRootObject(*resource);
     if (!svgRoot)
         return;
     svgRoot->m_resourcesNeedingToInvalidateClients.add(*resource);
 }
 
+NaturalDimensions LegacyRenderSVGRoot::zoomedNaturalDimensions() const
+{
+    return protect(svgSVGElement())->naturalDimensionsInCurrentView().zoomed(style().usedZoom());
 }
+
+} // namespace WebCore

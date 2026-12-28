@@ -34,7 +34,7 @@
 #include "AirRegLiveness.h"
 #include "AirPhaseScope.h"
 
-namespace JSC { namespace B3 { namespace Air {
+namespace JSC::B3::Air {
 
 bool reportUsedRegisters(Code& code)
 {
@@ -42,6 +42,8 @@ bool reportUsedRegisters(Code& code)
 
     static constexpr bool verbose = false;
 
+    // The RegLiveness below reasons about interference at instruction boundaries, so it is only
+    // correct once padding separates a late use or def from a following early def.
     padInterference(code);
 
     if (verbose)
@@ -113,7 +115,7 @@ bool reportUsedRegisters(Code& code)
     return changed;
 }
 
-} } } // namespace JSC::B3::Air
+} // namespace JSC::B3::Air
 
 #endif // ENABLE(B3_JIT)
 

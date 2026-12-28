@@ -25,12 +25,15 @@
 
 #include "AXObjectCache.h"
 #include "BackgroundPainter.h"
+#include "BoxDecorationPainter.h"
 #include "DocumentSecurityOrigin.h"
 #include "DocumentView.h"
 #include "FloatRoundedRect.h"
 #include "HTMLFrameOwnerElement.h"
 #include "HitTestResult.h"
 #include "LocalFrame.h"
+#include "MaskPainter.h"
+#include "NaturalDimensions.h"
 #include "RemoteFrame.h"
 #include "RemoteFrameView.h"
 #include "RenderBox.h"
@@ -45,6 +48,7 @@
 #include "RenderView.h"
 #include "RenderWidgetInlines.h"
 #include "SecurityOrigin.h"
+#include <wtf/Borrow.h>
 #include <wtf/Ref.h>
 #include <wtf/StackStats.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -53,7 +57,7 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RenderWidget);
 
-static HashMap<SingleThreadWeakRef<const Widget>, SingleThreadWeakRef<RenderWidget>>& NODELETE widgetRendererMap()
+NODELETE static HashMap<SingleThreadWeakRef<const Widget>, SingleThreadWeakRef<RenderWidget>>& widgetRendererMap()
 {
     static NeverDestroyed<HashMap<SingleThreadWeakRef<const Widget>, SingleThreadWeakRef<RenderWidget>>> staticWidgetRendererMap;
     return staticWidgetRendererMap;
@@ -73,7 +77,7 @@ void WidgetHierarchyUpdatesSuspensionScope::moveWidgets()
     ASSERT(s_haveScheduledWidgetToMove);
     while (!widgetNewParentMap().isEmpty()) {
         auto map = std::exchange(widgetNewParentMap(), { });
-        for (auto& entry : map) {
+        for (auto& entry : borrow(map)) {
             Ref child = entry.key;
             RefPtr currentParent = child->parent();
             CheckedPtr newParent = entry.value.get();
@@ -100,16 +104,15 @@ static void moveWidgetToParentSoon(Widget& child, LocalFrameView* parent)
     WidgetHierarchyUpdatesSuspensionScope::scheduleWidgetToMove(child, parent);
 }
 
-RenderWidget::RenderWidget(Type type, HTMLFrameOwnerElement& element, Style::ComputedStyle&& style)
+RenderWidget::RenderWidget(Type type, HTMLFrameOwnerElement& element, UniqueRef<Style::ComputedStyle>&& style)
     : RenderReplaced(type, element, WTF::move(style), ReplacedFlag::IsWidget)
 {
-    relaxAdoptionRequirement();
     setInline(false);
 }
 
 void RenderWidget::willBeDestroyed()
 {
-    if (CheckedPtr cache = protect(document())->existingAXObjectCache()) {
+    if (CheckedPtr cache = document().existingAXObjectCache()) {
         if (CheckedPtr parent = this->parent())
             cache->childrenChanged(*parent);
         cache->remove(*this);
@@ -128,18 +131,24 @@ RenderWidget::~RenderWidget() = default;
 // Widgets are always placed on integer boundaries, so rounding the size is actually
 // the desired behavior. This function is here because it's otherwise seldom what we
 // want to do with a LayoutRect.
-static inline IntRect NODELETE roundedIntRect(const LayoutRect& rect)
+NODELETE static inline IntRect roundedIntRect(const LayoutRect& rect)
 {
     return IntRect(roundedIntPoint(rect.location()), roundedIntSize(rect.size()));
 }
 
 bool RenderWidget::setWidgetGeometry(const LayoutRect& frame)
 {
-    IntRect clipRect = roundedIntRect(enclosingLayer()->childrenClipRect());
+    IntRect clipRect = roundedIntRect(protect(enclosingLayer())->childrenClipRect());
     IntRect newFrameRect = roundedIntRect(frame);
     IntRect oldFrameRect = protect(m_widget)->frameRect();
     bool clipChanged = m_clipRect != clipRect;
     bool boundsChanged = oldFrameRect != newFrameRect;
+
+    // The owner's zoom can change without changing the rect.
+    if (!boundsChanged) {
+        if (RefPtr remoteFrameView = dynamicDowncast<RemoteFrameView>(m_widget))
+            protect(remoteFrameView->frame())->updateFrameRectAndZoom();
+    }
 
     if (!boundsChanged && !clipChanged)
         return false;
@@ -156,45 +165,71 @@ bool RenderWidget::setWidgetGeometry(const LayoutRect& frame)
     if (!weakThis)
         return true;
 
-    if (boundsChanged)
-        view().compositor().widgetDidChangeSize(*this);
+    // An embedded SVG document can also move within the content box, which moves its composited layers.
+    bool sizeChanged = oldFrameRect.size() != newFrameRect.size();
+    if (sizeChanged || (boundsChanged && embeddedSVGRoot()))
+        protect(protect(view())->compositor())->widgetDidChangeSize(*this);
 
-    return oldFrameRect.size() != newFrameRect.size();
+    return sizeChanged;
+}
+
+NaturalDimensions RenderWidget::zoomedNaturalDimensions() const
+{
+    return NaturalDimensions::none();
+}
+
+LayoutPoint RenderWidget::widgetContentLocation() const
+{
+    return replacedContentPaintRect().location();
 }
 
 bool RenderWidget::updateWidgetGeometry()
 {
-    if (!protect(m_widget)->transformsAffectFrameRect())
-        return setWidgetGeometry(absoluteContentBox());
+    auto contentRect = replacedContentPaintRect();
 
-    LayoutRect contentBox = contentBoxRect();
-    LayoutRect absoluteContentBox(localToAbsoluteQuad(FloatQuad(contentBox)).boundingBox());
-    if (is<FrameView>(m_widget)) {
-        contentBox.setLocation(absoluteContentBox.location());
-        return setWidgetGeometry(contentBox);
+    if (!protect(m_widget)->transformsAffectFrameRect()) {
+        LayoutRect frame { absoluteContentBox() };
+        frame.move(contentRect.location() - contentBoxRect().location());
+        frame.setSize(contentRect.size());
+        return setWidgetGeometry(frame);
     }
 
-    return setWidgetGeometry(absoluteContentBox);
+    LayoutRect absoluteContentRect(localToAbsoluteQuad(FloatQuad(contentRect)).boundingBox());
+    if (is<FrameView>(m_widget)) {
+        contentRect.setLocation(absoluteContentRect.location());
+        return setWidgetGeometry(contentRect);
+    }
+
+    return setWidgetGeometry(absoluteContentRect);
 }
 
-void RenderWidget::setWidget(RefPtr<Widget>&& widget)
+void RenderWidget::setWidget(RefPtr<Widget>&& widgetMoveIn)
 {
+    const RefPtr widget = WTF::move(widgetMoveIn);
     if (widget == m_widget)
         return;
 
     if (is<RemoteFrameView>(m_widget) != is<RemoteFrameView>(widget))
-        protect(frameOwnerElement())->scheduleInvalidateStyleAndLayerComposition();
+        protect(frameOwnerElement())->contentFrameCompositingChanged();
 
+    // A new document can have different natural dimensions.
+    if (is<RenderEmbeddedObject>(*this) && is<LocalFrameView>(m_widget) && hasInitializedStyle())
+        setNeedsLayoutAndInvalidateContentLogicalWidths();
+
+    Ref frameView = view().frameView();
     if (RefPtr oldWidget = m_widget) {
         moveWidgetToParentSoon(*oldWidget, nullptr);
-        view().frameView().willRemoveWidgetFromRenderTree(*oldWidget);
+        frameView->willRemoveWidgetFromRenderTree(*oldWidget);
         widgetRendererMap().remove(*oldWidget);
         m_widget = nullptr;
     }
     m_widget = widget;
     if (widget) {
         widgetRendererMap().add(*widget, *this);
-        view().frameView().didAddWidgetToRenderTree(*m_widget);
+        frameView->didAddWidgetToRenderTree(*widget);
+        // The content's style may have been resolved without this owner's zoom.
+        if (RefPtr localFrameView = dynamicDowncast<LocalFrameView>(m_widget); localFrameView && hasInitializedStyle())
+            protect(localFrameView->frame())->frameOwnerZoomDidChange();
         // If we've already received a layout, apply the calculated space to the
         // widget immediately, but we have to have really been fully constructed.
         if (hasInitializedStyle()) {
@@ -205,19 +240,19 @@ void RenderWidget::setWidget(RefPtr<Widget>&& widget)
                     return;
             }
 
-            if (style().usedVisibility() != Visibility::Visible)
+            if (usedStyle().visibility() != UsedVisibility::Visible)
                 widget->hide();
             else {
                 widget->show();
                 repaint();
             }
-            if (CheckedPtr cache = protect(document())->existingAXObjectCache())
+            if (CheckedPtr cache = document().existingAXObjectCache())
                 cache->onWidgetVisibilityChanged(*this);
         }
-        moveWidgetToParentSoon(*widget, &view().frameView());
+        moveWidgetToParentSoon(*widget, frameView.ptr());
     }
 
-    if (CheckedPtr cache = protect(document())->existingAXObjectCache())
+    if (CheckedPtr cache = document().existingAXObjectCache())
         cache->childrenChanged(*this);
 }
 
@@ -229,34 +264,13 @@ void RenderWidget::layout()
     clearNeedsLayout();
 }
 
-void RenderWidget::styleDidChange(Style::Difference diff, const Style::ComputedStyle* oldStyle)
-{
-    RenderReplaced::styleDidChange(diff, oldStyle);
-    if (m_widget) {
-        if (style().usedVisibility() != Visibility::Visible)
-            protect(m_widget)->hide();
-        else
-            protect(m_widget)->show();
-
-        if (CheckedPtr cache = protect(document())->existingAXObjectCache())
-            cache->onWidgetVisibilityChanged(*this);
-    }
-
-    // If this is an iframe and the zoom property changed, notify the iframe's content frame
-    // to trigger a resize event since devicePixelRatio will have changed.
-    if (oldStyle && oldStyle->zoom() != style().zoom()) {
-        if (RefPtr frameView = dynamicDowncast<LocalFrameView>(m_widget.get())) {
-            protect(frameView->frame())->deviceOrPageScaleFactorChanged();
-            frameView->scheduleResizeEventIfNeeded();
-        }
-    }
-}
-
-void RenderWidget::paintContents(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
+void RenderWidget::paintContents(PaintInfo& paintInfo, const LayoutPoint& origin) const
 {
     ASSERT(!isSkippedContentRoot(*this));
 
-    if (paintInfo.requireSecurityOriginAccessForWidgets) {
+    bool requireSecurityOriginAccess = paintInfo.requireSecurityOriginAccessForWidgets || paintInfo.paintBehavior.contains(PaintBehavior::RecordCanvasDrawable);
+
+    if (requireSecurityOriginAccess) {
         bool shouldAllow = [&] () {
             RefPtr contentFrame = protect(frameOwnerElement())->contentFrame();
             if (!contentFrame)
@@ -273,8 +287,18 @@ void RenderWidget::paintContents(PaintInfo& paintInfo, const LayoutPoint& paintO
             return;
     }
 
-    auto contentPaintOffset = paintOffset + location() + contentBoxRect().location();
-    auto snappedPaintOffset = roundPointToDevicePixels(contentPaintOffset, protect(document())->deviceScaleFactor());
+    auto contentBoxRect = this->contentBoxRect();
+    auto contentPaintRect = replacedContentPaintRect();
+
+    auto contentPaintOffset = origin + contentPaintRect.location();
+    auto snappedPaintOffset = roundPointToDevicePixels(contentPaintOffset, documentState().deviceScaleFactor);
+
+    bool clip = !contentBoxRect.contains(contentPaintRect);
+    GraphicsContextStateSaver stateSaver(paintInfo.context(), clip);
+    if (clip) {
+        contentBoxRect.moveBy(origin);
+        paintInfo.context().clip(snapRectToDevicePixels(contentBoxRect, documentState().deviceScaleFactor));
+    }
 
     // Tell the widget to paint now. This is the only time the widget is allowed
     // to paint itself. That way it will composite properly with z-indexed layers.
@@ -282,7 +306,7 @@ void RenderWidget::paintContents(PaintInfo& paintInfo, const LayoutPoint& paintO
 
     OptionSet<PaintBehavior> oldBehavior = PaintBehavior::Normal;
     if (paintInfo.paintBehavior & PaintBehavior::DefaultAsynchronousImageDecode) {
-        if (RefPtr frameView = dynamicDowncast<LocalFrameView>(m_widget)) {
+        if (auto* frameView = dynamicDowncast<LocalFrameView>(m_widget)) {
             oldBehavior = frameView->paintBehavior();
             frameView->setPaintBehavior(oldBehavior | PaintBehavior::DefaultAsynchronousImageDecode);
         }
@@ -297,17 +321,18 @@ void RenderWidget::paintContents(PaintInfo& paintInfo, const LayoutPoint& paintO
         paintRect.move(-widgetPaintOffset.width(), -widgetPaintOffset.height());
     }
 
-    if (paintInfo.regionContext) {
+    CheckedPtr regionContext = paintInfo.regionContext;
+    if (regionContext) {
         AffineTransform transform;
         transform.translate(snappedPaintOffset);
-        paintInfo.regionContext->pushTransform(transform);
+        regionContext->pushTransform(transform);
     }
 
     // FIXME: Remove repaintrect enclosing/integral snapping when RenderWidget becomes device pixel snapped.
-    protect(m_widget)->paint(paintInfo.context(), enclosingIntRect(paintRect), paintInfo.requireSecurityOriginAccessForWidgets ? Widget::SecurityOriginPaintPolicy::AccessibleOriginOnly : Widget::SecurityOriginPaintPolicy::AnyOrigin, paintInfo.regionContext);
+    protect(m_widget)->paint(paintInfo.context(), enclosingIntRect(paintRect), requireSecurityOriginAccess ? Widget::SecurityOriginPaintPolicy::AccessibleOriginOnly : Widget::SecurityOriginPaintPolicy::AnyOrigin, regionContext);
 
-    if (paintInfo.regionContext)
-        paintInfo.regionContext->popTransform();
+    if (regionContext)
+        regionContext->popTransform();
 
     if (!widgetPaintOffset.isZero())
         paintInfo.context().translate(-widgetPaintOffset);
@@ -323,70 +348,7 @@ void RenderWidget::paintContents(PaintInfo& paintInfo, const LayoutPoint& paintO
     }
 }
 
-void RenderWidget::paint(PaintInfo& paintInfo, const LayoutPoint& paintOffset)
-{
-    if (!shouldPaint(paintInfo, paintOffset))
-        return;
-
-    if (paintInfo.context().detectingContentfulPaint())
-        return;
-
-    LayoutPoint adjustedPaintOffset = paintOffset + location();
-
-    if (hasVisibleBoxDecorations() && (paintInfo.phase == PaintPhase::Foreground || paintInfo.phase == PaintPhase::Selection))
-        paintBoxDecorations(paintInfo, adjustedPaintOffset);
-
-    if (paintInfo.phase == PaintPhase::Mask) {
-        paintMask(paintInfo, adjustedPaintOffset);
-        return;
-    }
-
-    if ((paintInfo.phase == PaintPhase::Outline || paintInfo.phase == PaintPhase::SelfOutline) && hasOutline())
-        paintOutline(paintInfo, LayoutRect(adjustedPaintOffset, borderBoxSize()));
-
-    // FIXME: Shouldn't check if the frame view needs layout during event region painting. This is a workaround
-    // for the fact that non-composited frames depend on their enclosing compositing layer to perform an event
-    // region update on their behalf. See <https://webkit.org/b/210311> for more details.
-    RefPtr frameView = dynamicDowncast<LocalFrameView>(m_widget.get());
-    bool needsEventRegionContentPaint = paintInfo.phase == PaintPhase::EventRegion && frameView && !frameView->needsLayout();
-    if (paintInfo.phase != PaintPhase::Foreground && !needsEventRegionContentPaint)
-        return;
-
-    if (style().border().hasBorderRadius()) {
-        LayoutRect borderRect = LayoutRect(adjustedPaintOffset, borderBoxSize());
-
-        if (borderRect.isEmpty())
-            return;
-
-        // Push a clip if we have a border radius, since we want to round the foreground content that gets painted.
-        paintInfo.context().save();
-        clipToContentBoxShape(paintInfo.context(), adjustedPaintOffset, protect(document())->deviceScaleFactor());
-    }
-
-    if (m_widget && !isSkippedContentRoot(*this))
-        paintContents(paintInfo, paintOffset);
-
-    if (style().border().hasBorderRadius())
-        paintInfo.context().restore();
-
-    if (paintInfo.phase == PaintPhase::EventRegion || paintInfo.phase == PaintPhase::Accessibility)
-        return;
-
-    // Paint a partially transparent wash over selected widgets.
-    if (isSelected() && !protect(document())->printing()) {
-        LayoutRect rect = localSelectionRect();
-        rect.moveBy(adjustedPaintOffset);
-        paintInfo.context().fillRect(snappedIntRect(rect), selectionBackgroundColor());
-    }
-
-    if (hasLayer() && layer()->canResize()) {
-        ASSERT(layer()->scrollableArea());
-        auto controlsRects = layer()->scrollableArea()->overflowControlsRects();
-        layer()->scrollableArea()->paintResizer(paintInfo.context(), roundedIntPoint(adjustedPaintOffset), controlsRects.resizer, paintInfo.rect);
-    }
-}
-
-void RenderWidget::setOverlapTestResult(bool isOverlapped)
+void RenderWidget::setOverlapTestResult(bool isOverlapped) const
 {
     ASSERT(m_widget);
     downcast<LocalFrameView>(*protect(m_widget)).setIsOverlapped(isOverlapped);
@@ -410,7 +372,7 @@ RenderWidget::ChildWidgetState RenderWidget::updateWidgetPosition()
         if ((widgetSizeChanged || frameView->needsLayout())
             && localFrame->page()
             && localFrame->document())
-            frameView->layoutContext().layout();
+            protect(frameView->layoutContext())->layout();
     }
     return ChildWidgetState::Valid;
 }
@@ -435,40 +397,6 @@ RenderWidget* RenderWidget::find(const Widget& widget)
     return widgetRendererMap().get(&widget);
 }
 
-bool RenderWidget::nodeAtPoint(const HitTestRequest& request, HitTestResult& result, const HitTestLocation& locationInContainer, const LayoutPoint& accumulatedOffset, HitTestAction action)
-{
-    auto shouldHitTestChildFrameContent = request.allowsChildFrameContent() || (request.allowsVisibleChildFrameContent() && visibleToHitTesting(request));
-    RefPtr childFrameView = dynamicDowncast<LocalFrameView>(widget());
-    if (shouldHitTestChildFrameContent && childFrameView && childFrameView->renderView()) {
-        LayoutPoint adjustedLocation = accumulatedOffset + location();
-        LayoutPoint contentOffset = LayoutPoint(borderLeft() + paddingLeft(), borderTop() + paddingTop()) - toIntSize(childFrameView->scrollPosition());
-        HitTestLocation newHitTestLocation(locationInContainer, -adjustedLocation - contentOffset);
-        HitTestRequest newHitTestRequest(request.type() | HitTestRequest::Type::ChildFrameHitTest);
-        HitTestResult childFrameResult(newHitTestLocation);
-
-        RefPtr document = childFrameView->frame().document();
-        if (!document)
-            return false;
-        bool isInsideChildFrame = document->hitTest(newHitTestRequest, newHitTestLocation, childFrameResult);
-
-        if (request.resultIsElementList())
-            result.append(childFrameResult, request);
-        else if (isInsideChildFrame)
-            result = childFrameResult;
-
-        if (isInsideChildFrame)
-            return true;
-    }
-
-    bool hadResult = result.innerNode();
-    bool inside = RenderReplaced::nodeAtPoint(request, result, locationInContainer, accumulatedOffset, action);
-
-    // Check to see if we are really over the widget itself (and not just in the border/padding area).
-    if ((inside || result.isRectBasedTest()) && !hadResult && result.innerNode() == &frameOwnerElement())
-        result.setIsOverWidget(contentBoxRect().contains(result.localPoint()));
-    return inside;
-}
-
 bool RenderWidget::requiresLayer() const
 {
     return RenderReplaced::requiresLayer() || requiresAcceleratedCompositing();
@@ -488,46 +416,17 @@ bool RenderWidget::requiresAcceleratedCompositing() const
     return false;
 }
 
-RemoteFrame* NODELETE RenderWidget::remoteFrame() const
+NODELETE RemoteFrame* RenderWidget::remoteFrame() const
 {
     return dynamicDowncast<RemoteFrame>(frameOwnerElement().contentFrame());
-}
-
-bool RenderWidget::shouldInvalidateContentWidths() const
-{
-    if (RenderReplaced::shouldInvalidateContentWidths())
-        return true;
-    return embeddedSVGRoot();
 }
 
 RenderReplaced* RenderWidget::embeddedSVGRoot() const
 {
     if (!is<RenderEmbeddedObject>(this))
         return nullptr;
-    RefPtr frameView = dynamicDowncast<LocalFrameView>(widget());
+    auto* frameView = dynamicDowncast<LocalFrameView>(widget());
     return frameView ? frameView->embeddedSVGRoot() : nullptr;
-}
-
-FloatSize RenderWidget::preferredAspectRatioAsSize() const
-{
-    // Size containment suppresses intrinsic dimensions from content, but the
-    // aspect ratio from the CSS aspect-ratio property is still available via the
-    // base class (which doesn't query image data).
-    if (shouldApplySizeOrInlineSizeContainment())
-        return RenderReplaced::preferredAspectRatioAsSize();
-
-    CheckedPtr svgRoot = embeddedSVGRoot();
-    if (!svgRoot)
-        return RenderReplaced::preferredAspectRatioAsSize();
-
-    auto ratio = svgRoot->preferredAspectRatioAsSize();
-    if (!isHorizontalWritingMode() && !ratio.isEmpty())
-        ratio = ratio.transposedSize();
-
-    if (style().aspectRatio().isRatio() || (style().aspectRatio().isAutoAndRatio() && ratio.isEmpty()))
-        ratio = FloatSize::narrowPrecision(style().aspectRatioLogicalWidth().value, style().aspectRatioLogicalHeight().value);
-
-    return ratio;
 }
 
 } // namespace WebCore

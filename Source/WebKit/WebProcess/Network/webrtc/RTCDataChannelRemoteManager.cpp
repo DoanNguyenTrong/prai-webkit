@@ -36,6 +36,7 @@
 #include <WebCore/RTCDataChannel.h>
 #include <WebCore/RTCError.h>
 #include <WebCore/ScriptExecutionContext.h>
+#include <wtf/Borrow.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Ref.h>
 
@@ -77,21 +78,20 @@ bool RTCDataChannelRemoteManager::connectToRemoteSource(WebCore::RTCDataChannelI
     Ref source = WebCore::RTCDataChannelRemoteSource::create(localIdentifier, remoteIdentifier, makeUniqueRefFromNonNullUniquePtr(WTF::move(handler)), remoteSourceConnection());
 
     Locker locker { m_mapsLock };
-    auto iterator =  m_sources.add(remoteIdentifier.object(), WTF::move(source));
-    return iterator.isNewEntry;
+    return m_sources.add(remoteIdentifier.object(), WTF::move(source)).isNewEntry;
 }
 
-WebCore::RTCDataChannelRemoteHandlerConnection& RTCDataChannelRemoteManager::remoteHandlerConnection()
+WebCore::RTCDataChannelRemoteHandlerConnection& RTCDataChannelRemoteManager::remoteHandlerConnection() LIFETIME_BOUND
 {
     if (!m_remoteHandlerConnection)
-        m_remoteHandlerConnection = RemoteHandlerConnection::create(m_queue.copyRef());
+        lazyInitialize(m_remoteHandlerConnection, RemoteHandlerConnection::create(m_queue.copyRef()));
     return *m_remoteHandlerConnection;
 }
 
-WebCore::RTCDataChannelRemoteSourceConnection& RTCDataChannelRemoteManager::remoteSourceConnection()
+WebCore::RTCDataChannelRemoteSourceConnection& RTCDataChannelRemoteManager::remoteSourceConnection() LIFETIME_BOUND
 {
     if (!m_remoteSourceConnection)
-        m_remoteSourceConnection = RemoteSourceConnection::create();
+        lazyInitialize(m_remoteSourceConnection, RemoteSourceConnection::create());
     return *m_remoteSourceConnection;
 }
 
@@ -101,22 +101,16 @@ void RTCDataChannelRemoteManager::postTaskToHandler(WebCore::RTCDataChannelIdent
     if (WebCore::Process::identifier() != handlerIdentifier.processIdentifier())
         return;
 
-    WeakPtr<WebCore::RTCDataChannelRemoteHandler> handler;
-    Markable<WebCore::ScriptExecutionContextIdentifier> contextIdentifier;
+    std::optional<RemoteHandler> remoteHandler;
     {
         Locker locker { m_mapsLock };
-        auto iterator = m_handlers.find(handlerIdentifier.object());
-        if (iterator == m_handlers.end())
-            return;
-        handler = iterator->value.handler;
-        contextIdentifier = iterator->value.contextIdentifier;
+        remoteHandler = m_handlers.getOptional(handlerIdentifier.object());
     }
-
-    if (!contextIdentifier)
+    if (!remoteHandler || !remoteHandler->contextIdentifier)
         return;
 
-    WebCore::ScriptExecutionContext::postTaskTo(*contextIdentifier, [handler = WTF::move(handler), function = WTF::move(function)](auto&) mutable {
-        if (handler)
+    WebCore::ScriptExecutionContext::postTaskTo(*remoteHandler->contextIdentifier, [weakHandler = WTF::move(remoteHandler->handler), function = WTF::move(function)](auto&) mutable {
+        if (CheckedPtr handler = weakHandler)
             function(*handler);
     });
 }
@@ -137,7 +131,7 @@ void RTCDataChannelRemoteManager::sendData(WebCore::RTCDataChannelIdentifier sou
         if (isRaw)
             source->sendRawData(data);
         else
-            source->sendStringData(CString(byteCast<Latin1Character>(data)));
+            source->sendStringData(UTF8CString(byteCast<char8_t>(data)));
     }
 }
 
@@ -163,9 +157,9 @@ void RTCDataChannelRemoteManager::receiveData(WebCore::RTCDataChannelIdentifier 
     else
         text = String::fromUTF8(data);
 
-    postTaskToHandler(handlerIdentifier, [isRaw, text = WTF::move(text).isolatedCopy(), buffer = WTF::move(buffer)](auto& handler) mutable {
+    postTaskToHandler(handlerIdentifier, [isRaw, text = WTF::move(text), buffer = WTF::move(buffer)](auto& handler) mutable {
         if (isRaw)
-            handler.didReceiveRawData(buffer.span());
+            handler.didReceiveRawData(borrow(buffer)->span());
         else
             handler.didReceiveStringData(WTF::move(text));
     });
@@ -242,8 +236,8 @@ void RTCDataChannelRemoteManager::RemoteSourceConnection::didChangeReadyState(We
 
 void RTCDataChannelRemoteManager::RemoteSourceConnection::didReceiveStringData(WebCore::RTCDataChannelIdentifier identifier, const String& string)
 {
-    auto text = string.utf8();
-    m_connection->send(Messages::RTCDataChannelRemoteManagerProxy::ReceiveData { identifier, false, byteCast<uint8_t>(text.span()) }, 0);
+    auto text = makeUTF8CString(string);
+    m_connection->send(Messages::RTCDataChannelRemoteManagerProxy::ReceiveData { identifier, false, asByteSpan(text.span()) }, 0);
 }
 
 void RTCDataChannelRemoteManager::RemoteSourceConnection::didReceiveRawData(WebCore::RTCDataChannelIdentifier identifier, std::span<const uint8_t> data)

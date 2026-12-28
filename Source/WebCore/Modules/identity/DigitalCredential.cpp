@@ -41,6 +41,8 @@
 #include "JSDOMConvertDictionary.h"
 #include "JSDOMConvertJSON.h"
 #include "JSDOMPromiseDeferred.h"
+#include "JSOpenID4VPMultisignedRequest.h"
+#include "JSOpenID4VPSignedRequest.h"
 #include "LocalDOMWindow.h"
 #include "LocalFrame.h"
 #include "MediationRequirement.h"
@@ -49,6 +51,7 @@
 #include <JavaScriptCore/ConsoleTypes.h>
 #include <JavaScriptCore/JSONObject.h>
 #include <Logging.h>
+#include <wtf/Borrow.h>
 #include <wtf/JSONValues.h>
 #include <wtf/UUID.h>
 #include <wtf/text/Base64.h>
@@ -72,59 +75,135 @@ DigitalCredential::DigitalCredential(JSC::Strong<JSC::JSObject>&& data, DigitalC
 
 bool DigitalCredential::userAgentAllowsProtocol(const Document& document, const String& protocol)
 {
-    if (protocol == "org-iso-mdoc"_s)
+    auto parsed = digitalCredentialPresentationProtocolFromString(protocol);
+    if (!parsed)
+        return false;
+
+    using enum DigitalCredentialPresentationProtocol;
+    switch (*parsed) {
+    case OrgIsoMdoc:
         return true;
-
-    // The OpenID4VP protocols are gated behind an off-by-default setting while their request
-    // validation and wallet plumbing are still under development, so that the API does not
-    // advertise support for a protocol it cannot yet fulfill.
-    if (document.settings().digitalCredentialsOpenID4VPEnabled()) {
-        return protocol == "openid4vp-v1-unsigned"_s
-            || protocol == "openid4vp-v1-signed"_s
-            || protocol == "openid4vp-v1-multisigned"_s;
+    case Openid4vpV1Unsigned:
+    case Openid4vpV1Signed:
+    case Openid4vpV1Multisigned:
+        return document.settings().digitalCredentialsOpenID4VPEnabled();
     }
-
     return false;
 }
 
-static std::optional<DigitalCredentialPresentationProtocol> convertProtocolString(const String& protocolString)
+static std::optional<DigitalCredentialPresentationProtocol> convertProtocolString(const Document& document, const String& protocolString)
 {
-    if (protocolString == "org-iso-mdoc"_s)
-        return DigitalCredentialPresentationProtocol::OrgIsoMdoc;
+    auto protocol = digitalCredentialPresentationProtocolFromString(protocolString);
+    if (!protocol)
+        return std::nullopt;
+
+    using enum DigitalCredentialPresentationProtocol;
+    switch (*protocol) {
+    case OrgIsoMdoc:
+        return protocol;
+    case Openid4vpV1Unsigned:
+    case Openid4vpV1Signed:
+    case Openid4vpV1Multisigned:
+        return document.settings().digitalCredentialsOpenID4VPEnabled() ? protocol : std::nullopt;
+    }
     return std::nullopt;
+}
+
+// FIXME: Pending a decision on where response_mode validation should live. rdar://193277432
+static bool hasJWTResponseMode(StringView json)
+{
+    RefPtr value = JSON::Value::parseJSON(json);
+    if (!value)
+        return false;
+
+    RefPtr object = value->asObject();
+    return object && object->getString("response_mode"_s) == "dc_api.jwt"_s;
+}
+
+static bool hasJWTResponseModeInBase64URL(StringView encodedJSON)
+{
+    auto decoded = base64URLDecode(encodedJSON);
+    return decoded && hasJWTResponseMode(String::fromUTF8( borrow(*decoded)->span()));
+}
+
+static bool hasJWTResponseModeInCompactJWS(const String& compactJWS)
+{
+    auto parts = compactJWS.splitAllowingEmptyEntries('.');
+    return parts.size() == 3 && hasJWTResponseModeInBase64URL(borrow(parts)[1]);
+}
+
+static Exception invalidResponseModeException()
+{
+    return Exception { ExceptionCode::TypeError, "The request must have a \"response_mode\" of \"dc_api.jwt\"."_s };
 }
 
 static ExceptionOr<std::optional<UnvalidatedDigitalCredentialRequest>> jsToCredentialRequest(const Document& document, const DigitalCredentialGetRequest& request)
 {
-    auto protocol = convertProtocolString(request.protocol);
+    auto protocol = convertProtocolString(document, request.protocol);
     if (!protocol)
         return std::optional<UnvalidatedDigitalCredentialRequest> { std::nullopt }; // Skip requests with an unsupported protocol.
 
-    auto scope = DECLARE_THROW_SCOPE(document.globalObject()->vm());
     auto* globalObject = document.globalObject();
+    if (!globalObject)
+        return Exception { ExceptionCode::AbortError, "The document is no longer active."_s };
+
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
 
     // Check that the object is JSON stringifiable.
-    JSC::JSONStringify(globalObject, request.data.get(), 0);
+    auto jsonString = JSC::JSONStringify(globalObject, request.data.get(), 0);
     if (scope.exception()) [[unlikely]]
         return Exception { ExceptionCode::ExistingExceptionError };
 
+    if (jsonString.isNull())
+        return Exception { ExceptionCode::TypeError, "The request is not JSON-serializable."_s };
+
+    if (isOpenID4VPPresentationProtocol(*protocol) && jsonString.length() > maxOpenID4VPRequestDataLength)
+        return Exception { ExceptionCode::TypeError, "The request is too large."_s };
+
+    auto checkedData = JSC::JSONParse(globalObject, jsonString);
+    if (scope.exception()) [[unlikely]]
+        return Exception { ExceptionCode::ExistingExceptionError };
+    if (!checkedData || !checkedData.isObject()) [[unlikely]]
+        return Exception { ExceptionCode::TypeError, "The request is not a JSON object."_s };
+
+    using enum DigitalCredentialPresentationProtocol;
     switch (*protocol) {
-    case DigitalCredentialPresentationProtocol::OrgIsoMdoc: {
-        auto result = convertDictionary<MobileDocumentRequest>(*globalObject, request.data.get());
+    case OrgIsoMdoc: {
+        auto result = convertDictionary<MobileDocumentRequest>(*globalObject, checkedData);
         if (result.hasException(scope)) [[unlikely]]
             return Exception { ExceptionCode::ExistingExceptionError };
         return std::make_optional<UnvalidatedDigitalCredentialRequest>(result.releaseReturnValue());
     }
-    default:
-        ASSERT_NOT_REACHED();
-        return Exception { ExceptionCode::TypeError, "Unsupported protocol."_s };
+    case Openid4vpV1Signed: {
+        auto result = convertDictionary<OpenID4VPSignedRequest>(*globalObject, checkedData);
+        if (result.hasException(scope)) [[unlikely]]
+            return Exception { ExceptionCode::ExistingExceptionError };
+        auto signedRequest = result.releaseReturnValue();
+        if (!hasJWTResponseModeInCompactJWS(signedRequest.request))
+            return invalidResponseModeException();
+        return std::make_optional<UnvalidatedDigitalCredentialRequest>(WTF::move(signedRequest));
     }
+    case Openid4vpV1Multisigned: {
+        auto result = convertDictionary<OpenID4VPMultisignedRequest>(*globalObject, checkedData);
+        if (result.hasException(scope)) [[unlikely]]
+            return Exception { ExceptionCode::ExistingExceptionError };
+        auto multisignedRequest = result.releaseReturnValue();
+        if (!hasJWTResponseModeInBase64URL(multisignedRequest.payload))
+            return invalidResponseModeException();
+        return std::make_optional<UnvalidatedDigitalCredentialRequest>(WTF::move(multisignedRequest));
+    }
+    case Openid4vpV1Unsigned:
+        if (!hasJWTResponseMode(jsonString))
+            return invalidResponseModeException();
+        return std::make_optional<UnvalidatedDigitalCredentialRequest>(OpenID4VPUnsignedRequest { jsonString });
+    }
+    RELEASE_ASSERT_NOT_REACHED();
 }
 
 ExceptionOr<Vector<UnvalidatedDigitalCredentialRequest>> DigitalCredential::convertObjectsToDigitalPresentationRequests(const Document& document, const Vector<DigitalCredentialGetRequest>& requests)
 {
     Vector<UnvalidatedDigitalCredentialRequest> results;
-    for (auto& request : requests) {
+    for (auto& request : borrow(requests)) {
         auto result = jsToCredentialRequest(document, request);
         if (result.hasException())
             return result.releaseException();
@@ -185,14 +264,29 @@ void DigitalCredential::discoverFromExternalSource(const Document& document, Cre
         return;
     }
 
-    auto presentationRequestsOrException = convertObjectsToDigitalPresentationRequests(document, options.digital->requests);
-    if (presentationRequestsOrException.hasException()) {
-        promise.reject(presentationRequestsOrException.releaseException());
+    options.digital->requests.removeAllMatching([&](auto& request) {
+        if (userAgentAllowsProtocol(document, request.protocol))
+            return false;
+        if (RefPtr context = document.scriptExecutionContext()) {
+            String warning = makeString("Ignoring DigitalCredentialGetRequest with unsupported protocol: \""_s, request.protocol, "\""_s);
+            context->addConsoleMessage(MessageSource::Other, MessageLevel::Warning, warning);
+        }
+        return true;
+    });
+
+    if (options.digital->requests.isEmpty()) {
+        promise.reject(Exception { ExceptionCode::TypeError, "At least one supported DigitalCredentialGetRequest must be present."_s });
         return;
     }
 
     if (!window->consumeTransientActivation()) {
         promise.reject(Exception { ExceptionCode::NotAllowedError, "Calling get() needs to be triggered by an activation triggering user event."_s });
+        return;
+    }
+
+    auto presentationRequestsOrException = convertObjectsToDigitalPresentationRequests(document, options.digital->requests);
+    if (presentationRequestsOrException.hasException()) {
+        promise.reject(presentationRequestsOrException.releaseException());
         return;
     }
 

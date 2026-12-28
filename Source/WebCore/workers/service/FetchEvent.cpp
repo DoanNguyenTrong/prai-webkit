@@ -97,6 +97,14 @@ ExceptionOr<void> FetchEvent::respondWith(Ref<DOMPromise>&& promise)
     if (m_respondWithEntered)
         return Exception { ExceptionCode::InvalidStateError, "Event respondWith flag is set"_s };
 
+    processRespondWithPromise(WTF::move(promise));
+    return { };
+}
+
+void FetchEvent::processRespondWithPromise(Ref<DOMPromise>&& promiseMoveIn)
+{
+    const Ref promise = WTF::move(promiseMoveIn);
+    ASSERT(!m_respondWithEntered);
     m_respondPromise = promise.copyRef();
     addExtendLifetimePromise(promise.get());
 
@@ -112,8 +120,6 @@ ExceptionOr<void> FetchEvent::respondWith(Ref<DOMPromise>&& promise)
 
     if (isRegistered == DOMPromise::IsCallbackRegistered::No)
         respondWithError(createResponseError(m_request->url(), "FetchEvent unable to handle respondWith promise."_s, ResourceError::IsSanitized::Yes));
-
-    return { };
 }
 
 void FetchEvent::onResponse(ResponseCallback&& callback)
@@ -128,7 +134,7 @@ void FetchEvent::respondWithError(ResourceError&& error)
     processResponse(makeUnexpected(WTF::move(error)));
 }
 
-void FetchEvent::processResponse(Expected<Ref<FetchResponse>, std::optional<ResourceError>>&& result)
+void FetchEvent::processResponse(std::expected<Ref<FetchResponse>, std::optional<ResourceError>>&& result)
 {
     m_respondPromise = nullptr;
     m_waitToRespond = false;
@@ -140,7 +146,7 @@ void FetchEvent::promiseIsSettled()
 {
     Ref respondPromise = *m_respondPromise;
     if (respondPromise->status() == DOMPromise::Status::Rejected) {
-        auto reason = respondPromise->result().toWTFString(respondPromise->globalObject());
+        String reason = respondPromise->result().toWTFString(respondPromise->globalObject());
         respondWithError(createResponseError(m_request->url(), reason, ResourceError::IsSanitized::Yes));
         return;
     }

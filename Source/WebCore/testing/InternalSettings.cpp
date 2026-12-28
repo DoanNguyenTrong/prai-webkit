@@ -28,6 +28,7 @@
 #include "InternalSettings.h"
 
 #include "CaptionUserPreferences.h"
+#include "ColorAppearance.h"
 #include "DeprecatedGlobalSettings.h"
 #include "DocumentView.h"
 #include "FontCache.h"
@@ -39,6 +40,7 @@
 #include "PlatformMediaSessionManager.h"
 #include "RenderTheme.h"
 #include "Supplementable.h"
+#include <wtf/Borrow.h>
 #include <wtf/Language.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -75,31 +77,31 @@ InternalSettings::Backup::Backup(Settings& settings)
 
 void InternalSettings::Backup::restoreTo(Settings& settings)
 {
-    for (const auto& standardFont : m_standardFontFamilies)
+    for (const auto& standardFont : borrow(m_standardFontFamilies))
         settings.setStandardFontFamily(standardFont.value, static_cast<UScriptCode>(standardFont.key));
     m_standardFontFamilies.clear();
 
-    for (const auto& fixedFont : m_fixedFontFamilies)
+    for (const auto& fixedFont : borrow(m_fixedFontFamilies))
         settings.setFixedFontFamily(fixedFont.value, static_cast<UScriptCode>(fixedFont.key));
     m_fixedFontFamilies.clear();
 
-    for (const auto& serifFont : m_serifFontFamilies)
+    for (const auto& serifFont : borrow(m_serifFontFamilies))
         settings.setSerifFontFamily(serifFont.value, static_cast<UScriptCode>(serifFont.key));
     m_serifFontFamilies.clear();
 
-    for (const auto& sansSerifFont : m_sansSerifFontFamilies)
+    for (const auto& sansSerifFont : borrow(m_sansSerifFontFamilies))
         settings.setSansSerifFontFamily(sansSerifFont.value, static_cast<UScriptCode>(sansSerifFont.key));
     m_sansSerifFontFamilies.clear();
 
-    for (const auto& cursiveFont : m_cursiveFontFamilies)
+    for (const auto& cursiveFont : borrow(m_cursiveFontFamilies))
         settings.setCursiveFontFamily(cursiveFont.value, static_cast<UScriptCode>(cursiveFont.key));
     m_cursiveFontFamilies.clear();
 
-    for (const auto& fantasyFont : m_fantasyFontFamilies)
+    for (const auto& fantasyFont : borrow(m_fantasyFontFamilies))
         settings.setFantasyFontFamily(fantasyFont.value, static_cast<UScriptCode>(fantasyFont.key));
     m_fantasyFontFamilies.clear();
 
-    for (const auto& pictographFont : m_pictographFontFamilies)
+    for (const auto& pictographFont : borrow(m_pictographFontFamilies))
         settings.setPictographFontFamily(pictographFont.value, static_cast<UScriptCode>(pictographFont.key));
     m_pictographFontFamilies.clear();
 
@@ -141,12 +143,12 @@ public:
 #if ASSERT_ENABLED
     bool isRefCountedWrapper() const override { return true; }
 #endif
-    InternalSettings* NODELETE internalSettings() const { return m_internalSettings.get(); }
+    NODELETE InternalSettings* internalSettings() const { return m_internalSettings.get(); }
 
 private:
     bool isInternalSettingsWrapper() const final { return true; }
 
-    RefPtr<InternalSettings> m_internalSettings;
+    const RefPtr<InternalSettings> m_internalSettings;
 };
 
 ASCIILiteral InternalSettings::supplementName()
@@ -180,16 +182,18 @@ Ref<InternalSettings> InternalSettings::create(Page* page)
 
 void InternalSettings::resetToConsistentState()
 {
-    m_page->setPageScaleFactor(1, { 0, 0 });
-    if (RefPtr localMainFrame = m_page->localMainFrame())
+    RefPtr page = m_page;
+    page->setPageScaleFactor(1, { 0, 0 });
+    if (RefPtr localMainFrame = page->localMainFrame())
         localMainFrame->setPageAndTextZoomFactors(1, 1);
-    m_page->setCanStartMedia(true);
-    m_page->setUseColorAppearance(false, false);
+    page->setCanStartMedia(true);
+    page->setUseColorAppearance(UseDarkAppearance::No, UseElevatedUserInterfaceLevel::No);
 
-    m_backup.restoreTo(settings());
-    m_backup = Backup { settings() };
+    Ref settings = this->settings();
+    m_backup.restoreTo(settings);
+    m_backup = Backup { settings };
 
-    m_page->settings().resetToConsistentState();
+    settings->resetToConsistentState();
 
     InternalSettingsGenerated::resetToConsistentState();
 }
@@ -207,8 +211,9 @@ ExceptionOr<void> InternalSettings::setStandardFontFamily(const String& family, 
     UScriptCode code = scriptNameToCode(script);
     if (code == USCRIPT_INVALID_CODE)
         return { };
-    m_backup.m_standardFontFamilies.add(code, settings().standardFontFamily(code));
-    settings().setStandardFontFamily(family, code);
+    Ref settings = this->settings();
+    m_backup.m_standardFontFamilies.add(code, settings->standardFontFamily(code));
+    settings->setStandardFontFamily(family, code);
     return { };
 }
 
@@ -219,8 +224,9 @@ ExceptionOr<void> InternalSettings::setSerifFontFamily(const String& family, con
     UScriptCode code = scriptNameToCode(script);
     if (code == USCRIPT_INVALID_CODE)
         return { };
-    m_backup.m_serifFontFamilies.add(code, settings().serifFontFamily(code));
-    settings().setSerifFontFamily(family, code);
+    Ref settings = this->settings();
+    m_backup.m_serifFontFamilies.add(code, settings->serifFontFamily(code));
+    settings->setSerifFontFamily(family, code);
     return { };
 }
 
@@ -231,8 +237,9 @@ ExceptionOr<void> InternalSettings::setSansSerifFontFamily(const String& family,
     UScriptCode code = scriptNameToCode(script);
     if (code == USCRIPT_INVALID_CODE)
         return { };
-    m_backup.m_sansSerifFontFamilies.add(code, settings().sansSerifFontFamily(code));
-    settings().setSansSerifFontFamily(family, code);
+    Ref settings = this->settings();
+    m_backup.m_sansSerifFontFamilies.add(code, settings->sansSerifFontFamily(code));
+    settings->setSansSerifFontFamily(family, code);
     return { };
 }
 
@@ -243,8 +250,9 @@ ExceptionOr<void> InternalSettings::setFixedFontFamily(const String& family, con
     UScriptCode code = scriptNameToCode(script);
     if (code == USCRIPT_INVALID_CODE)
         return { };
-    m_backup.m_fixedFontFamilies.add(code, settings().fixedFontFamily(code));
-    settings().setFixedFontFamily(family, code);
+    Ref settings = this->settings();
+    m_backup.m_fixedFontFamilies.add(code, settings->fixedFontFamily(code));
+    settings->setFixedFontFamily(family, code);
     return { };
 }
 
@@ -255,8 +263,9 @@ ExceptionOr<void> InternalSettings::setCursiveFontFamily(const String& family, c
     UScriptCode code = scriptNameToCode(script);
     if (code == USCRIPT_INVALID_CODE)
         return { };
-    m_backup.m_cursiveFontFamilies.add(code, settings().cursiveFontFamily(code));
-    settings().setCursiveFontFamily(family, code);
+    Ref settings = this->settings();
+    m_backup.m_cursiveFontFamilies.add(code, settings->cursiveFontFamily(code));
+    settings->setCursiveFontFamily(family, code);
     return { };
 }
 
@@ -267,8 +276,9 @@ ExceptionOr<void> InternalSettings::setFantasyFontFamily(const String& family, c
     UScriptCode code = scriptNameToCode(script);
     if (code == USCRIPT_INVALID_CODE)
         return { };
-    m_backup.m_fantasyFontFamilies.add(code, settings().fantasyFontFamily(code));
-    settings().setFantasyFontFamily(family, code);
+    Ref settings = this->settings();
+    m_backup.m_fantasyFontFamilies.add(code, settings->fantasyFontFamily(code));
+    settings->setFantasyFontFamily(family, code);
     return { };
 }
 
@@ -279,8 +289,9 @@ ExceptionOr<void> InternalSettings::setPictographFontFamily(const String& family
     UScriptCode code = scriptNameToCode(script);
     if (code == USCRIPT_INVALID_CODE)
         return { };
-    m_backup.m_pictographFontFamilies.add(code, settings().pictographFontFamily(code));
-    settings().setPictographFontFamily(family, code);
+    Ref settings = this->settings();
+    m_backup.m_pictographFontFamilies.add(code, settings->pictographFontFamily(code));
+    settings->setPictographFontFamily(family, code);
     return { };
 }
 
@@ -288,13 +299,11 @@ ExceptionOr<void> InternalSettings::setTextAutosizingWindowSizeOverride(int widt
 {
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
-#if ENABLE(TEXT_AUTOSIZING)
-    settings().setTextAutosizingWindowSizeOverrideWidth(width);
-    settings().setTextAutosizingWindowSizeOverrideHeight(height);
-#else
-    UNUSED_PARAM(width);
-    UNUSED_PARAM(height);
-#endif
+
+    Ref settings = this->settings();
+    settings->setTextAutosizingWindowSizeOverrideWidth(width);
+    settings->setTextAutosizingWindowSizeOverrideHeight(height);
+
     return { };
 }
 
@@ -310,7 +319,7 @@ ExceptionOr<void> InternalSettings::setMinimumTimerInterval(double intervalInSec
 {
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
-    settings().setMinimumDOMTimerInterval(Seconds { intervalInSeconds });
+    protect(settings())->setMinimumDOMTimerInterval(Seconds { intervalInSeconds });
     return { };
 }
 
@@ -401,7 +410,7 @@ InternalSettings::ForcedAccessibilityValue InternalSettings::forcedSupportsHighD
 
 void InternalSettings::setForcedSupportsHighDynamicRangeValue(InternalSettings::ForcedAccessibilityValue value)
 {
-    settings().setForcedSupportsHighDynamicRangeValue(value);
+    protect(settings())->setForcedSupportsHighDynamicRangeValue(value);
 }
 
 bool InternalSettings::vp9DecoderEnabled() const
@@ -437,7 +446,7 @@ ExceptionOr<void> InternalSettings::setShouldDisplayTrackKind(TrackKind kind, bo
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
 #if ENABLE(VIDEO)
-    Ref captionPreferences = protect(m_page->group())->ensureCaptionPreferences();
+    Ref captionPreferences = protect(protect(m_page)->group())->ensureCaptionPreferences();
     switch (kind) {
     case TrackKind::Subtitles:
         captionPreferences->setUserPrefersSubtitles(enabled);
@@ -461,7 +470,7 @@ ExceptionOr<bool> InternalSettings::shouldDisplayTrackKind(TrackKind kind)
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
 #if ENABLE(VIDEO)
-    Ref captionPreferences = protect(m_page->group())->ensureCaptionPreferences();
+    Ref captionPreferences = protect(protect(m_page)->group())->ensureCaptionPreferences();
     switch (kind) {
     case TrackKind::Subtitles:
         return captionPreferences->userPrefersSubtitles();
@@ -478,10 +487,11 @@ ExceptionOr<bool> InternalSettings::shouldDisplayTrackKind(TrackKind kind)
 
 ExceptionOr<void> InternalSettings::setEditableRegionEnabled(bool enabled)
 {
-    if (!m_page)
+    RefPtr page = m_page;
+    if (!page)
         return Exception { ExceptionCode::InvalidAccessError };
 #if ENABLE(EDITABLE_REGION)
-    m_page->setEditableRegionEnabled(enabled);
+    page->setEditableRegionEnabled(enabled);
 #else
     UNUSED_PARAM(enabled);
 #endif
@@ -492,7 +502,7 @@ ExceptionOr<void> InternalSettings::setCanStartMedia(bool enabled)
 {
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
-    m_page->setCanStartMedia(enabled);
+    protect(m_page)->setCanStartMedia(enabled);
     return { };
 }
 
@@ -500,7 +510,8 @@ ExceptionOr<void> InternalSettings::setUseDarkAppearance(bool useDarkAppearance)
 {
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
-    m_page->setUseColorAppearance(useDarkAppearance, m_page->useElevatedUserInterfaceLevel());
+    RefPtr page = m_page;
+    page->setUseColorAppearance(useDarkAppearance ? UseDarkAppearance::Yes : UseDarkAppearance::No, page->useElevatedUserInterfaceLevel() ? UseElevatedUserInterfaceLevel::Yes : UseElevatedUserInterfaceLevel::No);
     return { };
 }
 
@@ -508,7 +519,8 @@ ExceptionOr<void> InternalSettings::setUseElevatedUserInterfaceLevel(bool useEle
 {
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
-    m_page->setUseColorAppearance(m_page->useDarkAppearance(), useElevatedUserInterfaceLevel);
+    RefPtr page = m_page;
+    page->setUseColorAppearance(page->useDarkAppearance() ? UseDarkAppearance::Yes : UseDarkAppearance::No, useElevatedUserInterfaceLevel ? UseElevatedUserInterfaceLevel::Yes : UseElevatedUserInterfaceLevel::No);
     return { };
 }
 
@@ -549,7 +561,7 @@ ExceptionOr<void> InternalSettings::setShouldMockBoldSystemFontForAccessibility(
 {
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
-    FontCache::invalidateAllFontCaches();
+    Page::invalidateAllFontCaches();
 #if PLATFORM(COCOA)
     setOverrideEnhanceTextLegibility(should);
 #else
@@ -574,7 +586,7 @@ ExceptionOr<void> InternalSettings::setAllowedMediaContainerTypes(const String& 
 {
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
-    m_page->settings().setAllowedMediaContainerTypes(types);
+    protect(m_page->settings())->setAllowedMediaContainerTypes(types);
     return { };
 }
 
@@ -582,7 +594,7 @@ ExceptionOr<void> InternalSettings::setAllowedMediaCodecTypes(const String& type
 {
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
-    m_page->settings().setAllowedMediaCodecTypes(types);
+    protect(m_page->settings())->setAllowedMediaCodecTypes(types);
     return { };
 }
 
@@ -590,7 +602,7 @@ ExceptionOr<void> InternalSettings::setAllowedMediaVideoCodecIDs(const String& t
 {
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
-    m_page->settings().setAllowedMediaVideoCodecIDs(types);
+    protect(m_page->settings())->setAllowedMediaVideoCodecIDs(types);
     return { };
 }
 
@@ -598,7 +610,7 @@ ExceptionOr<void> InternalSettings::setAllowedMediaAudioCodecIDs(const String& t
 {
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
-    m_page->settings().setAllowedMediaAudioCodecIDs(types);
+    protect(m_page->settings())->setAllowedMediaAudioCodecIDs(types);
     return { };
 }
 
@@ -606,7 +618,7 @@ ExceptionOr<void> InternalSettings::setAllowedMediaCaptionFormatTypes(const Stri
 {
     if (!m_page)
         return Exception { ExceptionCode::InvalidAccessError };
-    m_page->settings().setAllowedMediaCaptionFormatTypes(types);
+    protect(m_page->settings())->setAllowedMediaCaptionFormatTypes(types);
     return { };
 }
 

@@ -50,6 +50,7 @@
 #include "StorageAreaBase.h"
 #include "StorageAreaMapMessages.h"
 #include "StorageAreaRegistry.h"
+#include "StorageValidationProcedures.h"
 #include "TimeBasedEvictionMode.h"
 #include "UnifiedOriginStorageLevel.h"
 #include "WebsiteDataType.h"
@@ -67,6 +68,7 @@
 #include <algorithm>
 #include <pal/crypto/CryptoDigest.h>
 #include <ranges>
+#include <wtf/Borrow.h>
 #include <wtf/CallbackAggregator.h>
 #include <wtf/FileSystem.h>
 #include <wtf/SuspendableWorkQueue.h>
@@ -91,6 +93,23 @@
     } \
 } while (0)
 
+// EXTRACT_WITH_MESSAGE_CHECK_BASE for STORAGE_MESSAGE_CHECK handlers: logs and drops instead of terminating.
+// Pass (void)0 as the completion when there is no reply.
+#define STORAGE_EXTRACT_WITH_MESSAGE_CHECK(name, untrusted, connection, completion, ...) \
+    auto name##Validated = WTF::move(untrusted).validate(__VA_ARGS__); \
+    STORAGE_MESSAGE_CHECK_COMPLETION(IPC::valueMayBeLegitimate(name##Validated), connection, completion); \
+    if (!name##Validated) { \
+        { completion; } \
+        return; \
+    } \
+    auto name = WTF::move(*name##Validated)
+
+#define EXTRACT_WITH_MESSAGE_CHECK(name, untrusted, connection, ...) \
+    EXTRACT_WITH_MESSAGE_CHECK_BASE(connection, name, untrusted, (void)0, __VA_ARGS__)
+
+#define EXTRACT_WITH_MESSAGE_CHECK_COMPLETION(name, untrusted, connection, completion, ...) \
+    EXTRACT_WITH_MESSAGE_CHECK_BASE(connection, name, untrusted, completion, __VA_ARGS__)
+
 namespace WebKit {
 
 #if PLATFORM(IOS_FAMILY)
@@ -105,7 +124,7 @@ static constexpr auto lastTimeBasedEvictionTimestampFileName = "lastTimeBasedEvi
 static constexpr Seconds defaultTimeBasedEvictionInterval = 7 * 24_h;
 
 // FIXME: Remove this if rdar://104754030 is fixed.
-static HashMap<String, ThreadSafeWeakPtr<NetworkStorageManager>>& NODELETE activePaths()
+NODELETE static HashMap<String, ThreadSafeWeakPtr<NetworkStorageManager>>& activePaths()
 {
     static MainRunLoopNeverDestroyed<HashMap<String, ThreadSafeWeakPtr<NetworkStorageManager>>> pathToManagerMap;
     return pathToManagerMap;
@@ -114,8 +133,8 @@ static HashMap<String, ThreadSafeWeakPtr<NetworkStorageManager>>& NODELETE activ
 static String encode(const String& string, FileSystem::Salt salt)
 {
     auto crypto = PAL::Crypto::CryptoDigest::create(PAL::Crypto::CryptoDigest::Algorithm::SHA_256);
-    auto utf8String = string.utf8();
-    crypto->addBytes(byteCast<uint8_t>(utf8String.span()));
+    auto utf8String = makeUTF8CString(string);
+    crypto->addBytes(std::as_bytes(utf8String.span()));
     crypto->addBytes(salt);
     return base64URLEncodeToString(crypto->computeHash());
 }
@@ -140,7 +159,7 @@ static String originFilePath(const String& directory)
 
 static bool isEmptyOriginDirectory(const String& directory)
 {
-    auto children = FileSystem::listDirectory(directory);
+    auto children = FileSystem::listDirectory(directory.impl());
     if (children.isEmpty())
         return true;
 
@@ -154,7 +173,7 @@ static bool isEmptyOriginDirectory(const String& directory)
 #endif
     };
     return std::ranges::all_of(children, [&](auto& child) {
-        return invalidFileNames.contains(child);
+        return invalidFileNames.contains(child.get());
     });
 }
 
@@ -164,10 +183,10 @@ static void deleteEmptyOriginDirectory(const String& directory)
         return;
 
     if (isEmptyOriginDirectory(directory))
-        FileSystem::deleteNonEmptyDirectory(directory);
+        FileSystem::deleteNonEmptyDirectory(directory.impl());
 
-    FileSystem::deleteEmptyDirectory(directory);
-    FileSystem::deleteEmptyDirectory(FileSystem::parentPath(directory));
+    FileSystem::deleteEmptyDirectory(directory.impl());
+    FileSystem::deleteEmptyDirectory(FileSystem::parentPath(directory.impl()));
 }
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(NetworkStorageManager);
@@ -199,7 +218,7 @@ NetworkStorageManager::NetworkStorageManager(NetworkProcess& process, PAL::Sessi
     , m_queue(SuspendableWorkQueue::create(queueName(sessionID), SuspendableWorkQueue::QOS::Default, SuspendableWorkQueue::ShouldLog::Yes))
     , m_parentConnection(connection)
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
 
     if (!path.isEmpty()) {
         auto addResult = activePaths().add(path, *this);
@@ -210,56 +229,54 @@ NetworkStorageManager::NetworkStorageManager(NetworkProcess& process, PAL::Sessi
                 addResult.iterator->value = *this;
         }
     }
-    m_pathNormalizedMainThread = FileSystem::lexicallyNormal(path);
-    m_customIDBStoragePathNormalizedMainThread = FileSystem::lexicallyNormal(customIDBStoragePath);
+    m_pathNormalizedMainThread = FileSystem::lexicallyNormal(path.impl());
+    m_customIDBStoragePathNormalizedMainThread = FileSystem::lexicallyNormal(customIDBStoragePath.impl());
 
-    workQueue().dispatch([this, weakThis = ThreadSafeWeakPtr { *this }, path = path.isolatedCopy(), customLocalStoragePath = crossThreadCopy(customLocalStoragePath), customIDBStoragePath = crossThreadCopy(customIDBStoragePath), customCacheStoragePath = crossThreadCopy(customCacheStoragePath), customServiceWorkerStoragePath = crossThreadCopy(customServiceWorkerStoragePath), defaultOriginQuota, originQuotaRatio, totalQuotaRatio, standardVolumeCapacity, volumeCapacityOverride, level, storageSiteValidationEnabled, timeBasedEvictionMode, timeBasedEvictionThreshold, lastModificationTimeUpdateIntervalOverride, timeBasedEvictionIntervalOverride]() mutable {
-        assertIsCurrent(workQueue());
-
-        auto protectedThis = weakThis.get();
+    workQueue().dispatch([weakThis = ThreadSafeWeakPtr { *this }, path, customLocalStoragePath, customIDBStoragePath, customCacheStoragePath, customServiceWorkerStoragePath, defaultOriginQuota, originQuotaRatio, totalQuotaRatio, standardVolumeCapacity, volumeCapacityOverride, level, storageSiteValidationEnabled, timeBasedEvictionMode, timeBasedEvictionThreshold, lastModificationTimeUpdateIntervalOverride, timeBasedEvictionIntervalOverride] mutable {
+        RefPtr protectedThis = weakThis;
         if (!protectedThis)
             return;
 
-        m_defaultOriginQuota = defaultOriginQuota;
-        m_originQuotaRatio = originQuotaRatio;
-        m_totalQuotaRatio = totalQuotaRatio;
-        m_standardVolumeCapacity = standardVolumeCapacity;
-        m_volumeCapacityOverride = volumeCapacityOverride;
-        m_lastModificationTimeUpdateIntervalOverride = lastModificationTimeUpdateIntervalOverride;
+        assertIsCurrent(protectedThis->workQueue());
+        protectedThis->m_defaultOriginQuota = defaultOriginQuota;
+        protectedThis->m_originQuotaRatio = originQuotaRatio;
+        protectedThis->m_totalQuotaRatio = totalQuotaRatio;
+        protectedThis->m_standardVolumeCapacity = standardVolumeCapacity;
+        protectedThis->m_volumeCapacityOverride = volumeCapacityOverride;
+        protectedThis->m_lastModificationTimeUpdateIntervalOverride = lastModificationTimeUpdateIntervalOverride;
 #if PLATFORM(IOS_FAMILY)
-        m_backupExclusionPeriod = defaultBackupExclusionPeriod;
+        protectedThis->m_backupExclusionPeriod = defaultBackupExclusionPeriod;
 #endif
-        setStorageSiteValidationEnabledInternal(storageSiteValidationEnabled);
-        m_fileSystemStorageHandleRegistry = FileSystemStorageHandleRegistry::create();
-        lazyInitialize(m_storageAreaRegistry, makeUnique<StorageAreaRegistry>());
-        lazyInitialize(m_idbStorageRegistry, makeUnique<IDBStorageRegistry>(*this));
-        lazyInitialize(m_cacheStorageRegistry, CacheStorageRegistry::create());
-        m_unifiedOriginStorageLevel = level;
-        m_path = path;
-        m_customLocalStoragePath = customLocalStoragePath;
-        m_customIDBStoragePath = customIDBStoragePath;
-        m_customCacheStoragePath = customCacheStoragePath;
-        m_customServiceWorkerStoragePath = customServiceWorkerStoragePath;
-        if (!m_path.isEmpty()) {
-            auto saltPath = FileSystem::pathByAppendingComponent(m_path, "salt"_s);
-            m_salt = valueOrDefault(FileSystem::readOrMakeSalt(saltPath));
+        protectedThis->setStorageSiteValidationEnabledInternal(storageSiteValidationEnabled);
+        protectedThis->m_fileSystemStorageHandleRegistry = FileSystemStorageHandleRegistry::create();
+        lazyInitialize(protectedThis->m_storageAreaRegistry, makeUnique<StorageAreaRegistry>());
+        lazyInitialize(protectedThis->m_idbStorageRegistry, makeUnique<IDBStorageRegistry>(*protectedThis));
+        lazyInitialize(protectedThis->m_cacheStorageRegistry, CacheStorageRegistry::create());
+        protectedThis->m_unifiedOriginStorageLevel = level;
+        protectedThis->m_path = path;
+        protectedThis->m_customLocalStoragePath = customLocalStoragePath;
+        protectedThis->m_customIDBStoragePath = customIDBStoragePath;
+        protectedThis->m_customCacheStoragePath = customCacheStoragePath;
+        protectedThis->m_customServiceWorkerStoragePath = customServiceWorkerStoragePath;
+        if (!protectedThis->m_path.isEmpty()) {
+            auto saltPath = FileSystem::pathByAppendingComponent(protectedThis->m_path, "salt"_s);
+            protectedThis->m_salt = valueOrDefault(FileSystem::readOrMakeSalt(saltPath));
         }
-        if (shouldManageServiceWorkerRegistrationsByOrigin())
-            migrateServiceWorkerRegistrationsToOrigins();
+        if (protectedThis->shouldManageServiceWorkerRegistrationsByOrigin())
+            protectedThis->migrateServiceWorkerRegistrationsToOrigins();
         else
-            m_sharedServiceWorkerStorageManager = makeUnique<ServiceWorkerStorageManager>(m_customServiceWorkerStoragePath);
+            protectedThis->m_sharedServiceWorkerStorageManager = makeUnique<ServiceWorkerStorageManager>(protectedThis->m_customServiceWorkerStoragePath);
 #if PLATFORM(IOS_FAMILY)
         // Exclude LocalStorage directory to reduce backup traffic. See https://webkit.org/b/168388.
-        if (m_unifiedOriginStorageLevel == UnifiedOriginStorageLevel::None  && !m_customLocalStoragePath.isEmpty()) {
-            FileSystem::makeAllDirectories(m_customLocalStoragePath);
-            FileSystem::setExcludedFromBackup(m_customLocalStoragePath, true);
+        if (protectedThis->m_unifiedOriginStorageLevel == UnifiedOriginStorageLevel::None  && !protectedThis->m_customLocalStoragePath.isEmpty()) {
+            FileSystem::makeAllDirectories(protectedThis->m_customLocalStoragePath.impl());
+            FileSystem::setExcludedFromBackup(protectedThis->m_customLocalStoragePath.impl(), true);
         }
 #endif
 
-        IDBStorageManager::createVersionDirectoryIfNeeded(m_customIDBStoragePath);
+        IDBStorageManager::createVersionDirectoryIfNeeded(protectedThis->m_customIDBStoragePath);
         if (timeBasedEvictionMode != TimeBasedEvictionMode::Disabled)
-            performTimeBasedEviction(timeBasedEvictionMode, timeBasedEvictionThreshold, timeBasedEvictionIntervalOverride);
-        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis)] { });
+            protectedThis->performTimeBasedEviction(timeBasedEvictionMode, timeBasedEvictionThreshold, timeBasedEvictionIntervalOverride);
     });
 }
 
@@ -288,7 +305,7 @@ OptionSet<WebsiteDataType> NetworkStorageManager::allManagedTypes()
 
 void NetworkStorageManager::close(CompletionHandler<void()>&& completionHandler)
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
     ASSERT(!m_closed);
 
     m_closed = true;
@@ -313,9 +330,9 @@ void NetworkStorageManager::close(CompletionHandler<void()>&& completionHandler)
 
 void NetworkStorageManager::startReceivingMessageFromConnection(IPC::Connection& connection, std::optional<HashSet<WebCore::RegistrableDomain>>&& allowedSites, const SharedPreferencesForWebProcess& preferences)
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
 
-    workQueue().dispatch([this, protectedThis = Ref { *this }, connection = connection.uniqueID(), allowedSites = crossThreadCopy(WTF::move(allowedSites)), preferences]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, connection = connection.uniqueID(), allowedSites = WTF::move(allowedSites), preferences] mutable {
         assertIsCurrent(workQueue());
 
         updateAllowedSitesForConnectionInternal(connection, WTF::move(allowedSites));
@@ -335,7 +352,7 @@ void NetworkStorageManager::startReceivingMessageFromConnection(IPC::Connection&
 
 void NetworkStorageManager::stopReceivingMessageFromConnection(IPC::Connection& connection)
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
     
     if (!m_connections.remove(connection))
         return;
@@ -397,7 +414,7 @@ void NetworkStorageManager::includeOriginInBackupIfNecessary(OriginStorageManage
     if (WallTime::now() - originFileCreationTimestamp.value() < m_backupExclusionPeriod)
         return;
     
-    FileSystem::setExcludedFromBackup(manager.path(), false);
+    FileSystem::setExcludedFromBackup(manager.path().impl(), false);
     manager.markIncludedInBackup();
 }
 
@@ -431,13 +448,13 @@ void NetworkStorageManager::writeOriginToFileIfNecessary(const WebCore::ClientOr
 
     auto originFile = originFilePath(originDirectory);
     bool didWrite = WebCore::StorageUtilities::writeOriginToFile(originFile, origin);
-    auto timestamp = FileSystem::fileCreationTime(originFile);
+    auto timestamp = FileSystem::fileCreationTime(originFile.impl());
     manager->setOriginFileCreationTimestamp(timestamp);
     if (!didWrite && shouldUpdateOriginAccessTime == ShouldUpdateOriginAccessTime::Yes)
         updateLastModificationTimeForOrigin(origin);
 #if PLATFORM(IOS_FAMILY)
     if (didWrite)
-        FileSystem::setExcludedFromBackup(originDirectory, true);
+        FileSystem::setExcludedFromBackup(originDirectory.impl(), true);
     else
         includeOriginInBackupIfNecessary(*manager);
 #else
@@ -457,7 +474,7 @@ void NetworkStorageManager::spaceGrantedForOrigin(const WebCore::ClientOrigin& o
         std::optional<uint64_t> volumeCapacity;
         if (m_volumeCapacityOverride)
             volumeCapacity = m_volumeCapacityOverride;
-        else if (auto capacity = FileSystem::volumeCapacity(m_path))
+        else if (auto capacity = FileSystem::volumeCapacity(m_path.impl()))
             volumeCapacity = WTF::roundUpToMultipleOf(defaultVolumeCapacityUnit, *capacity);
         if (volumeCapacity)
             m_totalQuota = *m_totalQuotaRatio * *volumeCapacity;
@@ -497,7 +514,7 @@ void NetworkStorageManager::prepareForEviction()
             if (!protectedThis || protectedThis->m_closed)
                 return;
 
-            protectedThis->workQueue().dispatch([weakThis = WTF::move(weakThis), result = crossThreadCopy(WTF::move(result))]() mutable {
+            protectedThis->workQueue().dispatch([weakThis = WTF::move(weakThis), result = WTF::move(result)] mutable {
                 if (auto protectedThis = weakThis.get()) {
                     protectedThis->donePrepareForEviction(WTF::move(result));
                     RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis)] { });
@@ -513,22 +530,22 @@ WallTime NetworkStorageManager::lastModificationTimeForOrigin(const WebCore::Cli
     switch (m_unifiedOriginStorageLevel) {
     case UnifiedOriginStorageLevel::None: {
         auto localStoragePath = LocalStorageManager::localStorageFilePath(m_customLocalStoragePath, origin);
-        auto localStorageModificationTime = valueOrDefault(FileSystem::fileModificationTime(localStoragePath));
+        auto localStorageModificationTime = valueOrDefault(FileSystem::fileModificationTime(localStoragePath.impl()));
         lastModificationTime = std::max(localStorageModificationTime, lastModificationTime);
         auto idbStoragePath = IDBStorageManager::idbStorageOriginDirectory(m_customIDBStoragePath, origin);
-        auto idbStorageModificationTime = valueOrDefault(FileSystem::fileModificationTime(idbStoragePath));
+        auto idbStorageModificationTime = valueOrDefault(FileSystem::fileModificationTime(idbStoragePath.impl()));
         lastModificationTime = std::max(idbStorageModificationTime, lastModificationTime);
         [[fallthrough]];
     }
     case UnifiedOriginStorageLevel::Basic: {
         auto cacheStoragePath = CacheStorageManager::cacheStorageOriginDirectory(m_customCacheStoragePath, origin);
-        auto cacheStorageModificationTime = valueOrDefault(FileSystem::fileModificationTime(cacheStoragePath));
+        auto cacheStorageModificationTime = valueOrDefault(FileSystem::fileModificationTime(cacheStoragePath.impl()));
         lastModificationTime = std::max(cacheStorageModificationTime, lastModificationTime);
         [[fallthrough]];
     }
     case UnifiedOriginStorageLevel::Standard: {
         auto originFile = originFilePath(manager.path());
-        auto originFileModificationTime = valueOrDefault(FileSystem::fileModificationTime(originFile));
+        auto originFileModificationTime = valueOrDefault(FileSystem::fileModificationTime(originFile.impl()));
         lastModificationTime = std::max(originFileModificationTime, lastModificationTime);
     }
     }
@@ -573,10 +590,11 @@ void NetworkStorageManager::donePrepareForEviction(const std::optional<HashMap<W
     performQuotaBasedEviction(WTF::move(originRecords));
 }
 
-void NetworkStorageManager::performEvictionForOrigin(const WebCore::SecurityOriginData& topOrigin, const AccessRecord& record, OptionSet<WebsiteDataType> types)
+void NetworkStorageManager::performEvictionForOrigin(const WebCore::SecurityOriginData& topOrigin, const AccessRecord& record, OptionSet<WebsiteDataType> types, ASCIILiteral reason)
 {
-    for (auto& clientOrigin : record.clientOrigins) {
+    for (auto& clientOrigin : borrow(record.clientOrigins)) {
         auto origin = WebCore::ClientOrigin { topOrigin, clientOrigin };
+        RELEASE_LOG(Storage, "%p - NetworkStorageManager::performEvictionForOrigin sessionID=%" PRIu64 " clears data for origin %" SENSITIVE_LOG_STRING " due to %" PUBLIC_LOG_STRING, this, m_sessionID.toUInt64(), clientOrigin.toString(), reason);
         originStorageManager(origin)->deleteData(types, -WallTime::infinity());
         removeOriginStorageManagerIfPossible(origin);
     }
@@ -595,7 +613,7 @@ void NetworkStorageManager::performQuotaBasedEviction(HashMap<WebCore::SecurityO
         return;
 
     Vector<std::pair<WebCore::SecurityOriginData, AccessRecord>> sortedOriginRecords;
-    for (auto&& [origin, record] : originRecords)
+    for (auto&& [origin, record] : borrow(originRecords))
         sortedOriginRecords.append({ WTF::move(origin), WTF::move(record) });
 
     std::ranges::sort(sortedOriginRecords, [](auto& a, auto& b) {
@@ -608,7 +626,7 @@ void NetworkStorageManager::performQuotaBasedEviction(HashMap<WebCore::SecurityO
         if (record.isActive || valueOrDefault(record.isPersisted))
             continue;
 
-        performEvictionForOrigin(topOrigin, record, allManagedTypes());
+        performEvictionForOrigin(topOrigin, record, allManagedTypes(), "quota-based eviction"_s);
         deletedDomains.append(WebCore::RegistrableDomain { topOrigin });
     }
 
@@ -671,7 +689,7 @@ void NetworkStorageManager::prepareForTimeBasedEviction(TimeBasedEvictionMode mo
             if (!protectedThis || protectedThis->m_closed)
                 return;
 
-            protectedThis->workQueue().dispatch([weakThis = WTF::move(weakThis), mode, threshold, diskCacheAccessTimes = crossThreadCopy(WTF::move(evictionOrigins->diskCacheAccessTimes)), pushSubscriptionOrigins = crossThreadCopy(WTF::move(evictionOrigins->pushSubscriptionOrigins))]() mutable {
+            protectedThis->workQueue().dispatch([weakThis = WTF::move(weakThis), mode, threshold, diskCacheAccessTimes = WTF::move(evictionOrigins->diskCacheAccessTimes), pushSubscriptionOrigins = WTF::move(evictionOrigins->pushSubscriptionOrigins)] mutable {
                 if (RefPtr protectedThis = weakThis)
                     protectedThis->donePrepareForTimeBasedEviction(mode, threshold, WTF::move(diskCacheAccessTimes), WTF::move(pushSubscriptionOrigins));
             });
@@ -720,7 +738,7 @@ void NetworkStorageManager::donePrepareForTimeBasedEviction(TimeBasedEvictionMod
     auto cutoffTime = WallTime::now() - threshold;
 
     Vector<WebCore::RegistrableDomain> deletedDomains;
-    for (auto& [topOrigin, record] : originRecords) {
+    for (auto& [topOrigin, record] : borrow(originRecords)) {
         if (record.isActive || valueOrDefault(record.isPersisted))
             continue;
 
@@ -728,12 +746,12 @@ void NetworkStorageManager::donePrepareForTimeBasedEviction(TimeBasedEvictionMod
             continue;
 
         if (pushSubscriptionOriginSet.contains(topOrigin)) {
-            RELEASE_LOG(Storage, "%p - NetworkStorageManager::performTimeBasedEviction sessionID=%" PRIu64 " skipping origin %" SENSITIVE_LOG_STRING " with active push subscription", this, m_sessionID.toUInt64(), topOrigin.toString().ascii().data());
+            RELEASE_LOG(Storage, "%p - NetworkStorageManager::performTimeBasedEviction sessionID=%" PRIu64 " skipping origin %" SENSITIVE_LOG_STRING " with active push subscription", this, m_sessionID.toUInt64(), topOrigin.toString());
             continue;
         }
 
         auto types = mode == TimeBasedEvictionMode::ServiceWorkerRegistrationsOnly ? OptionSet<WebsiteDataType> { WebsiteDataType::ServiceWorkerRegistrations } : allManagedTypes();
-        performEvictionForOrigin(topOrigin, record, types);
+        performEvictionForOrigin(topOrigin, record, types, "time-based eviction"_s);
         deletedDomains.append(WebCore::RegistrableDomain { topOrigin });
     }
 
@@ -762,7 +780,7 @@ OriginQuotaManager::Parameters NetworkStorageManager::originQuotaManagerParamete
         std::optional<uint64_t> volumeCapacity;
         if (m_volumeCapacityOverride)
             volumeCapacity = m_volumeCapacityOverride;
-        else if (auto capacity = FileSystem::volumeCapacity(m_path))
+        else if (auto capacity = FileSystem::volumeCapacity(m_path.impl()))
             volumeCapacity = WTF::roundUpToMultipleOf(defaultVolumeCapacityUnit, *capacity);
         if (volumeCapacity) {
             quota = m_originQuotaRatio.value() * volumeCapacity.value();
@@ -834,14 +852,9 @@ void NetworkStorageManager::updateLastModificationTimeForOrigin(const WebCore::C
 
     auto currentTime = WallTime::now();
     auto updateInterval = m_lastModificationTimeUpdateIntervalOverride.value_or(originLastModificationTimeUpdateInterval);
-    auto iterator = m_lastModificationTimes.find(origin);
-    if (iterator == m_lastModificationTimes.end())
-        m_lastModificationTimes.set(origin, currentTime);
-    else {
-        if (currentTime - iterator->value <= updateInterval)
-            return;
-        iterator->value = currentTime;
-    }
+    if (auto lastModificationTime = m_lastModificationTimes.getOptional(origin); lastModificationTime && currentTime - *lastModificationTime <= updateInterval)
+        return;
+    m_lastModificationTimes.set(origin, currentTime);
 
     m_lastModificationTimes.removeIf([&currentTime, updateInterval](auto& iterator) {
         return currentTime - iterator.value > updateInterval;
@@ -855,11 +868,11 @@ void NetworkStorageManager::updateLastModificationTimeForOrigin(const WebCore::C
     if (!originDirectory)
         return;
 
-    FileSystem::updateFileModificationTime(originFilePath(originDirectory));
+    FileSystem::updateFileModificationTime(originFilePath(originDirectory).impl());
     if (m_unifiedOriginStorageLevel <= UnifiedOriginStorageLevel::Basic)
-        FileSystem::updateFileModificationTime(manager->resolvedPath(WebsiteDataType::DOMCache));
+        FileSystem::updateFileModificationTime(manager->resolvedPath(WebsiteDataType::DOMCache).impl());
     if (m_unifiedOriginStorageLevel == UnifiedOriginStorageLevel::None)
-        FileSystem::updateFileModificationTime(manager->resolvedPath(WebsiteDataType::IndexedDBDatabases));
+        FileSystem::updateFileModificationTime(manager->resolvedPath(WebsiteDataType::IndexedDBDatabases).impl());
 }
 
 bool NetworkStorageManager::persistedInternal(const WebCore::ClientOrigin& origin)
@@ -868,13 +881,13 @@ bool NetworkStorageManager::persistedInternal(const WebCore::ClientOrigin& origi
     if (persistedFile.isEmpty())
         return false;
 
-    return FileSystem::fileExists(persistedFile);
+    return FileSystem::fileExists(persistedFile.impl());
 }
 
-void NetworkStorageManager::persisted(IPC::Connection& connection, const WebCore::ClientOrigin& origin, CompletionHandler<void(bool)>&& completionHandler)
+void NetworkStorageManager::persisted(IPC::Connection& connection, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin, CompletionHandler<void(bool)>&& completionHandler)
 {
     assertIsCurrent(workQueue());
-    STORAGE_MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, completionHandler(false));
+    STORAGE_EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, completionHandler(false), ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
 
     completionHandler(persistedInternal(origin));
 }
@@ -899,7 +912,7 @@ void NetworkStorageManager::didFetchRegistrableDomainsForPersist(HashSet<WebCore
     if (m_closed)
         return;
 
-    workQueue().dispatch([weakThis = ThreadSafeWeakPtr { *this }, domains = crossThreadCopy(WTF::move(domains))]() mutable {
+    workQueue().dispatch([weakThis = ThreadSafeWeakPtr { *this }, domains = WTF::move(domains)] mutable {
         auto protectedThis = weakThis.get();
         if (!protectedThis)
             return;
@@ -920,17 +933,17 @@ bool NetworkStorageManager::persistOrigin(const WebCore::ClientOrigin& origin)
     if (!m_domainsExemptFromEviction->contains(origin.clientRegistrableDomain())) {
         auto persistedFile = persistedFilePath(origin);
         if (!persistedFile.isEmpty())
-            FileSystem::deleteFile(persistedFile);
+            FileSystem::deleteFile(persistedFile.impl());
         return false;
     }
 
-    return !!FileSystem::overwriteEntireFile(persistedFilePath(origin), std::span<uint8_t> { });
+    return !!FileSystem::overwriteEntireFile(persistedFilePath(origin).impl(), std::span<uint8_t> { });
 }
 
-void NetworkStorageManager::persist(IPC::Connection& connection, const WebCore::ClientOrigin& origin, CompletionHandler<void(bool)>&& completionHandler)
+void NetworkStorageManager::persist(IPC::Connection& connection, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin, CompletionHandler<void(bool)>&& completionHandler)
 {
     assertIsCurrent(workQueue());
-    STORAGE_MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, completionHandler(false));
+    STORAGE_EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, completionHandler(false), ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
 
     if (origin.topOrigin != origin.clientOrigin)
         return completionHandler(false);
@@ -948,10 +961,10 @@ void NetworkStorageManager::persist(IPC::Connection& connection, const WebCore::
     });
 }
 
-void NetworkStorageManager::estimate(IPC::Connection& connection, const WebCore::ClientOrigin& origin, CompletionHandler<void(std::optional<WebCore::StorageEstimate>)>&& completionHandler)
+void NetworkStorageManager::estimate(IPC::Connection& connection, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin, CompletionHandler<void(std::optional<WebCore::StorageEstimate>)>&& completionHandler)
 {
     assertIsCurrent(workQueue());
-    STORAGE_MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, completionHandler(std::nullopt));
+    STORAGE_EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, completionHandler(std::nullopt), ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
 
     completionHandler(originStorageManager(origin)->estimate());
 }
@@ -966,7 +979,7 @@ void NetworkStorageManager::resetStoragePersistedState(CompletionHandler<void()>
         for (auto& origin : getAllOrigins()) {
             auto persistedFile = persistedFilePath(origin);
             if (!persistedFile.isEmpty())
-                FileSystem::deleteFile(persistedFile);
+                FileSystem::deleteFile(persistedFile.impl());
         }
 
         RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler)]() mutable {
@@ -982,7 +995,7 @@ void NetworkStorageManager::clearStorageForWebPage(WebPageProxyIdentifier pageId
 
     workQueue().dispatch([this, protectedThis = Ref { *this }, pageIdentifier]() mutable {
         assertIsCurrent(workQueue());
-        for (auto& manager : m_originStorageManagers.values()) {
+        for (auto& manager : borrow(m_originStorageManagers).values()) {
             if (auto* sessionStorageManager = manager->existingSessionStorageManager())
                 sessionStorageManager->removeNamespace(ObjectIdentifier<StorageNamespaceIdentifierType>(pageIdentifier.toUInt64()));
         }
@@ -1004,7 +1017,7 @@ void NetworkStorageManager::cloneSessionStorageNamespace(StorageNamespaceIdentif
 {
     assertIsCurrent(workQueue());
 
-    for (auto& manager : m_originStorageManagers.values()) {
+    for (auto& manager : borrow(m_originStorageManagers).values()) {
         if (auto* sessionStorageManager = manager->existingSessionStorageManager())
             sessionStorageManager->cloneStorageArea(fromIdentifier, toIdentifier);
     }
@@ -1021,7 +1034,7 @@ void NetworkStorageManager::fetchSessionStorageForWebPage(WebPageProxyIdentifier
         HashMap<WebCore::ClientOrigin, HashMap<String, String>> sessionStorageMap;
         StorageNamespaceIdentifier storageNameSpaceIdentifier { pageIdentifier.toUInt64() };
 
-        for (auto& [origin, rawOriginStorageManager] : m_originStorageManagers) {
+        for (auto& [origin, rawOriginStorageManager] : borrow(m_originStorageManagers)) {
             CheckedRef originStorageManager = *rawOriginStorageManager;
             auto* sessionStorageManager = originStorageManager->existingSessionStorageManager();
             if (!sessionStorageManager)
@@ -1032,7 +1045,7 @@ void NetworkStorageManager::fetchSessionStorageForWebPage(WebPageProxyIdentifier
                 sessionStorageMap.add(origin, WTF::move(storageMap));
         }
 
-        RunLoop::mainSingleton().dispatch([completionHandler = WTF::move(completionHandler), sessionStorageMap = crossThreadCopy(WTF::move(sessionStorageMap))] mutable {
+        RunLoop::mainSingleton().dispatch([completionHandler = WTF::move(completionHandler), sessionStorageMap = WTF::move(sessionStorageMap)] mutable {
             completionHandler(WTF::move(sessionStorageMap));
         });
     });
@@ -1043,13 +1056,13 @@ void NetworkStorageManager::restoreSessionStorageForWebPage(WebPageProxyIdentifi
     ASSERT(RunLoop::isMain());
     ASSERT(!m_closed);
 
-    workQueue().dispatch([this, protectedThis = Ref { *this }, pageIdentifier, sessionStorageMap = crossThreadCopy(WTF::move(sessionStorageMap)), completionHandler = WTF::move(completionHandler)]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, pageIdentifier, sessionStorageMap = WTF::move(sessionStorageMap), completionHandler = WTF::move(completionHandler)] mutable {
         assertIsCurrent(workQueue());
 
         bool succeeded = true;
         StorageNamespaceIdentifier storageNameSpaceIdentifier { pageIdentifier.toUInt64() };
 
-        for (auto& [clientOrigin, storageMap] : sessionStorageMap) {
+        for (auto& [clientOrigin, storageMap] : borrow(sessionStorageMap)) {
             CheckedRef originStorageManager = this->originStorageManager(clientOrigin, ShouldWriteOriginFile::Yes);
             auto& sessionStorageManager = originStorageManager->sessionStorageManager(*m_storageAreaRegistry);
             auto result = sessionStorageManager.setStorageMap(storageNameSpaceIdentifier, clientOrigin, WTF::move(storageMap));
@@ -1069,19 +1082,19 @@ void NetworkStorageManager::didIncreaseQuota(WebCore::ClientOrigin&& origin, Quo
     ASSERT(RunLoop::isMain());
     ASSERT(!m_closed);
 
-    workQueue().dispatch([this, protectedThis = Ref { *this }, origin = crossThreadCopy(WTF::move(origin)), identifier, newQuota]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, origin = WTF::move(origin), identifier, newQuota] mutable {
         assertIsCurrent(workQueue());
         if (CheckedPtr manager = m_originStorageManagers.get(origin))
             protect(manager->quotaManager())->didIncreaseQuota(identifier, newQuota);
     });
 }
 
-void NetworkStorageManager::fileSystemGetDirectory(IPC::Connection& connection, WebCore::ClientOrigin&& origin, CompletionHandler<void(Expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSystemHandleIdentifier>, FileSystemStorageError>)>&& completionHandler)
+void NetworkStorageManager::fileSystemGetDirectory(IPC::Connection& connection, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin, CompletionHandler<void(std::expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSystemHandleIdentifier>, FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
-    STORAGE_MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
+    releaseAssertIsCurrent(workQueue());
+    STORAGE_EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)), ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
 
-    Ref fileSystemStorageManager = originStorageManager(origin, ShouldWriteOriginFile::Yes, ShouldUpdateOriginAccessTime::Yes)->fileSystemStorageManager(*protect(m_fileSystemStorageHandleRegistry), origin);
+    Ref fileSystemStorageManager = originStorageManager(origin, ShouldWriteOriginFile::Yes, ShouldUpdateOriginAccessTime::Yes)->fileSystemStorageManager(workQueue(), *protect(m_fileSystemStorageHandleRegistry), origin);
     auto result = fileSystemStorageManager->getDirectory(connection.uniqueID());
     if (!result)
         return completionHandler(makeUnexpected(result.error()));
@@ -1091,149 +1104,149 @@ void NetworkStorageManager::fileSystemGetDirectory(IPC::Connection& connection, 
 
 void NetworkStorageManager::closeHandle(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return;
 
-    STORAGE_MESSAGE_CHECK(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection);
+    MESSAGE_CHECK(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection);
 
     handle->close();
 }
 
 void NetworkStorageManager::isSameEntry(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, WebCore::FileSystemHandleIdentifier targetIdentifier, CompletionHandler<void(bool)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(false);
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(false));
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(false));
 
     completionHandler(handle->isSameEntry(targetIdentifier));
 }
 
 void NetworkStorageManager::move(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, WebCore::FileSystemHandleIdentifier destinationIdentifier, const String& newName, CompletionHandler<void(std::optional<FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(FileSystemStorageError::Unknown);
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(FileSystemStorageError::Unknown));
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(FileSystemStorageError::Unknown));
 
     completionHandler(handle->move(destinationIdentifier, newName));
 }
 
-void NetworkStorageManager::getFileHandle(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, String&& name, bool createIfNecessary, CompletionHandler<void(Expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSystemHandleIdentifier>, FileSystemStorageError>)>&& completionHandler)
+void NetworkStorageManager::getFileHandle(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, String&& name, bool createIfNecessary, CompletionHandler<void(std::expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSystemHandleIdentifier>, FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(makeUnexpected(FileSystemStorageError::Unknown));
+
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
 
     auto result = handle->getFileHandle(connection.uniqueID(), WTF::move(name), createIfNecessary);
     if (!result)
         return completionHandler(makeUnexpected(result.error()));
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
-
     completionHandler(result.value());
 }
 
-void NetworkStorageManager::getDirectoryHandle(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, String&& name, bool createIfNecessary, CompletionHandler<void(Expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSystemHandleIdentifier>, FileSystemStorageError>)>&& completionHandler)
+void NetworkStorageManager::getDirectoryHandle(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, String&& name, bool createIfNecessary, CompletionHandler<void(std::expected<std::pair<WebCore::FileSystemHandleGlobalIdentifier, WebCore::FileSystemHandleIdentifier>, FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(makeUnexpected(FileSystemStorageError::Unknown));
 
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
+
     auto result = handle->getDirectoryHandle(connection.uniqueID(), WTF::move(name), createIfNecessary);
     if (!result)
         return completionHandler(makeUnexpected(result.error()));
-
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
 
     completionHandler(result.value());
 }
 
 void NetworkStorageManager::removeEntry(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, const String& name, bool deleteRecursively, CompletionHandler<void(std::optional<FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(FileSystemStorageError::Unknown);
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(FileSystemStorageError::Unknown));
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(FileSystemStorageError::Unknown));
 
     completionHandler(handle->removeEntry(name, deleteRecursively));
 }
 
-void NetworkStorageManager::resolve(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, WebCore::FileSystemHandleIdentifier targetIdentifier, CompletionHandler<void(Expected<std::optional<Vector<String>>, FileSystemStorageError>)>&& completionHandler)
+void NetworkStorageManager::resolve(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, WebCore::FileSystemHandleIdentifier targetIdentifier, CompletionHandler<void(std::expected<std::optional<Vector<String>>, FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(makeUnexpected(FileSystemStorageError::Unknown));
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
 
     completionHandler(handle->resolve(targetIdentifier));
 }
 
-void NetworkStorageManager::getFile(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, CompletionHandler<void(Expected<String, FileSystemStorageError>)>&& completionHandler)
+void NetworkStorageManager::getFile(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, CompletionHandler<void(std::expected<String, FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(makeUnexpected(FileSystemStorageError::Unknown));
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
 
-    if (!FileSystem::fileExists(handle->path()))
+    if (!FileSystem::fileExists(handle->path().impl()))
         return completionHandler(makeUnexpected(FileSystemStorageError::FileNotFound));
 
-    RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, connection = Ref { connection }, path = crossThreadCopy(handle->path()), completionHandler = WTF::move(completionHandler)] mutable {
+    RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, connection = Ref { connection }, path = handle->path(), completionHandler = WTF::move(completionHandler)] mutable {
         if (RefPtr process = protectedThis->m_process.get()) {
             if (RefPtr webConnection = process->webProcessConnection(connection.get()))
                 webConnection->allowAccessToFile(path);
         }
-        protectedThis->workQueue().dispatch([path = crossThreadCopy(WTF::move(path)), completionHandler = WTF::move(completionHandler)] mutable {
+        protectedThis->workQueue().dispatch([path = WTF::move(path), completionHandler = WTF::move(completionHandler)] mutable {
             completionHandler(WTF::move(path));
         });
     });
 }
 
-void NetworkStorageManager::createSyncAccessHandle(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, CompletionHandler<void(Expected<FileSystemSyncAccessHandleInfo, FileSystemStorageError>)>&& completionHandler)
+void NetworkStorageManager::createSyncAccessHandle(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, CompletionHandler<void(std::expected<FileSystemSyncAccessHandleInfo, FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(makeUnexpected(FileSystemStorageError::Unknown));
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
 
     completionHandler(handle->createSyncAccessHandle());
 }
 
 void NetworkStorageManager::closeSyncAccessHandle(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, WebCore::FileSystemSyncAccessHandleIdentifier accessHandleIdentifier, CompletionHandler<void()>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler();
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler());
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler());
 
     handle->closeSyncAccessHandle(accessHandleIdentifier);
 
@@ -1242,78 +1255,78 @@ void NetworkStorageManager::closeSyncAccessHandle(IPC::Connection& connection, W
 
 void NetworkStorageManager::requestNewCapacityForSyncAccessHandle(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, WebCore::FileSystemSyncAccessHandleIdentifier accessHandleIdentifier, uint64_t newCapacity, CompletionHandler<void(std::optional<uint64_t>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(std::nullopt);
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(std::nullopt));
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(std::nullopt));
 
     handle->requestNewCapacityForSyncAccessHandle(accessHandleIdentifier, newCapacity, WTF::move(completionHandler));
 }
 
-void NetworkStorageManager::createWritable(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, bool keepExistingData, CompletionHandler<void(Expected<WebCore::FileSystemWritableFileStreamIdentifier, FileSystemStorageError>)>&& completionHandler)
+void NetworkStorageManager::createWritable(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, bool keepExistingData, CompletionHandler<void(std::expected<WebCore::FileSystemWritableFileStreamIdentifier, FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(makeUnexpected(FileSystemStorageError::Unknown));
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
 
     completionHandler(handle->createWritable(keepExistingData));
 }
 
 void NetworkStorageManager::closeWritable(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, WebCore::FileSystemWritableFileStreamIdentifier streamIdentifier, WebCore::FileSystemWriteCloseReason reason, CompletionHandler<void(std::optional<FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(FileSystemStorageError::Unknown);
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(FileSystemStorageError::Unknown));
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(FileSystemStorageError::Unknown));
 
     completionHandler(handle->closeWritable(streamIdentifier, reason));
 }
 
 void NetworkStorageManager::executeCommandForWritable(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, WebCore::FileSystemWritableFileStreamIdentifier streamIdentifier, WebCore::FileSystemWriteCommandType type, std::optional<uint64_t> position, std::optional<uint64_t> size, std::span<const uint8_t> dataBytes, bool hasDataError, CompletionHandler<void(std::optional<FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(FileSystemStorageError::Unknown);
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(FileSystemStorageError::Unknown));
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(FileSystemStorageError::Unknown));
 
     handle->executeCommandForWritable(streamIdentifier, type, position, size, dataBytes, hasDataError, WTF::move(completionHandler));
 }
 
-void NetworkStorageManager::getHandleNames(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, CompletionHandler<void(Expected<Vector<String>, FileSystemStorageError>)>&& completionHandler)
+void NetworkStorageManager::getHandleNames(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, CompletionHandler<void(std::expected<Vector<String>, FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(makeUnexpected(FileSystemStorageError::Unknown));
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
 
     completionHandler(handle->getHandleNames());
 }
 
-void NetworkStorageManager::getHandle(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, String&& name, CompletionHandler<void(Expected<std::optional<WebCore::FileSystemHandleInfo>, FileSystemStorageError>)>&& completionHandler)
+void NetworkStorageManager::getHandle(IPC::Connection& connection, WebCore::FileSystemHandleIdentifier identifier, String&& name, CompletionHandler<void(std::expected<std::optional<WebCore::FileSystemHandleInfo>, FileSystemStorageError>)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr handle = m_fileSystemStorageHandleRegistry->getHandle(identifier);
     if (!handle)
         return completionHandler(makeUnexpected(FileSystemStorageError::Unknown));
 
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
+    MESSAGE_CHECK_COMPLETION(canConnectionAccessFileSystemHandle(connection.uniqueID(), *handle), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
 
     auto result = handle->getHandle(connection.uniqueID(), WTF::move(name));
     if (!result)
@@ -1322,30 +1335,31 @@ void NetworkStorageManager::getHandle(IPC::Connection& connection, WebCore::File
     completionHandler(std::optional { result.value() });
 }
 
-void NetworkStorageManager::addGlobalIdentifierReference(IPC::Connection& connection, WebCore::ClientOrigin&& origin, WebCore::FileSystemHandleGlobalIdentifier globalIdentifier)
+void NetworkStorageManager::addGlobalIdentifierReference(IPC::Connection& connection, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin, WebCore::FileSystemHandleGlobalIdentifier globalIdentifier)
 {
     assertIsCurrent(workQueue());
-    MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
+    EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
 
-    Ref fileSystemStorageManager = originStorageManager(origin)->fileSystemStorageManager(*protect(m_fileSystemStorageHandleRegistry), origin);
+    Ref fileSystemStorageManager = originStorageManager(origin)->fileSystemStorageManager(workQueue(), *protect(m_fileSystemStorageHandleRegistry), origin);
     fileSystemStorageManager->addGlobalIdentifierReference(globalIdentifier);
 }
 
-void NetworkStorageManager::removeGlobalIdentifierReferences(IPC::Connection& connection, WebCore::ClientOrigin&& origin, Vector<WebCore::FileSystemHandleGlobalIdentifier>&& globalIdentifiers)
+void NetworkStorageManager::removeGlobalIdentifierReferences(IPC::Connection& connection, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin, Vector<WebCore::FileSystemHandleGlobalIdentifier>&& globalIdentifiersMoveIn)
 {
+    const auto globalIdentifiers = WTF::move(globalIdentifiersMoveIn);
     assertIsCurrent(workQueue());
-    MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
+    EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
 
-    Ref fileSystemStorageManager = originStorageManager(origin)->fileSystemStorageManager(*protect(m_fileSystemStorageHandleRegistry), origin);
+    Ref fileSystemStorageManager = originStorageManager(origin)->fileSystemStorageManager(workQueue(), *protect(m_fileSystemStorageHandleRegistry), origin);
     fileSystemStorageManager->removeGlobalIdentifierReferences(globalIdentifiers.span());
 }
 
-void NetworkStorageManager::resolveGlobalIdentifier(IPC::Connection& connection, WebCore::ClientOrigin&& origin, WebCore::FileSystemHandleGlobalIdentifier globalIdentifier, CompletionHandler<void(Expected<WebCore::FileSystemHandleIdentifier, FileSystemStorageError>)>&& completionHandler)
+void NetworkStorageManager::resolveGlobalIdentifier(IPC::Connection& connection, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin, WebCore::FileSystemHandleGlobalIdentifier globalIdentifier, CompletionHandler<void(std::expected<WebCore::FileSystemHandleIdentifier, FileSystemStorageError>)>&& completionHandler)
 {
     assertIsCurrent(workQueue());
-    MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)));
+    EXTRACT_WITH_MESSAGE_CHECK_COMPLETION(origin, untrustedOrigin, connection, completionHandler(makeUnexpected(FileSystemStorageError::Unknown)), ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
 
-    Ref fileSystemStorageManager = originStorageManager(origin)->fileSystemStorageManager(*protect(m_fileSystemStorageHandleRegistry), origin);
+    Ref fileSystemStorageManager = originStorageManager(origin)->fileSystemStorageManager(workQueue(), *protect(m_fileSystemStorageHandleRegistry), origin);
     auto result = fileSystemStorageManager->resolveGlobalIdentifier(connection.uniqueID(), globalIdentifier);
     if (!result)
         return completionHandler(makeUnexpected(result.error()));
@@ -1355,25 +1369,25 @@ void NetworkStorageManager::resolveGlobalIdentifier(IPC::Connection& connection,
 void NetworkStorageManager::forEachClientOriginDirectoryUnderTopOrigin(const String& encodedTopOrigin, NOESCAPE const Function<void(const String&)>& apply)
 {
     auto topOriginDirectory = FileSystem::pathByAppendingComponent(m_path, encodedTopOrigin);
-    auto openingOrigins = FileSystem::listDirectory(topOriginDirectory);
+    const auto openingOrigins = FileSystem::listDirectory(topOriginDirectory);
     if (openingOrigins.isEmpty()) {
         FileSystem::deleteEmptyDirectory(topOriginDirectory);
         return;
     }
 
     for (auto& openingOrigin : openingOrigins) {
-        if (openingOrigin.startsWith('.'))
+        if (startsWith(openingOrigin, '.'))
             continue;
 
-        auto openingOriginDirectory = FileSystem::pathByAppendingComponent(topOriginDirectory, openingOrigin);
+        String openingOriginDirectory = FileSystem::pathByAppendingComponent(topOriginDirectory, openingOrigin);
         apply(openingOriginDirectory);
     }
 }
 
 void NetworkStorageManager::forEachOriginDirectory(NOESCAPE const Function<void(const String&)>& apply)
 {
-    for (auto& topOrigin : FileSystem::listDirectory(m_path))
-        forEachClientOriginDirectoryUnderTopOrigin(topOrigin, apply);
+    for (auto& topOrigin : FileSystem::listDirectory(m_path.impl()))
+        forEachClientOriginDirectoryUnderTopOrigin(topOrigin.get(), apply);
 }
 
 HashSet<WebCore::ClientOrigin> NetworkStorageManager::getAllOrigins()
@@ -1381,7 +1395,7 @@ HashSet<WebCore::ClientOrigin> NetworkStorageManager::getAllOrigins()
     assertIsCurrent(workQueue());
 
     HashSet<WebCore::ClientOrigin> allOrigins;
-    for (auto& origin : m_originStorageManagers.keys())
+    for (auto& origin : borrow(m_originStorageManagers).keys())
         allOrigins.add(origin);
 
     forEachOriginDirectory([&](auto directory) {
@@ -1415,7 +1429,7 @@ static void updateOriginData(HashMap<WebCore::SecurityOriginData, OriginStorageM
 
 Vector<WebsiteData::Entry> NetworkStorageManager::fetchDataFromDisk(OptionSet<WebsiteDataType> targetTypes, ShouldComputeSize shouldComputeSize)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     HashMap<WebCore::SecurityOriginData, OriginStorageManager::DataTypeSizeMap> originTypes;
     for (auto& origin : getAllOrigins()) {
@@ -1443,7 +1457,7 @@ void NetworkStorageManager::fetchData(OptionSet<WebsiteDataType> types, ShouldCo
 
     workQueue().dispatch([this, protectedThis = Ref { *this }, types, shouldComputeSize, completionHandler = WTF::move(completionHandler)]() mutable {
         auto entries = fetchDataFromDisk(types, shouldComputeSize);
-        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler), entries = crossThreadCopy(WTF::move(entries))]() mutable {
+        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler), entries = WTF::move(entries)] mutable {
             completionHandler(WTF::move(entries));
         });
     });
@@ -1451,7 +1465,7 @@ void NetworkStorageManager::fetchData(OptionSet<WebsiteDataType> types, ShouldCo
 
 HashSet<WebCore::ClientOrigin> NetworkStorageManager::deleteDataOnDisk(OptionSet<WebsiteDataType> types, WallTime modifiedSinceTime, NOESCAPE const Function<bool(const WebCore::ClientOrigin&)>& filter)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     // ServiceWorkerRegistrations are deleted through SWServer when origins may be active.
     auto typesExcludingServiceWorkerRegistrations = types;
@@ -1474,7 +1488,7 @@ HashSet<WebCore::ClientOrigin> NetworkStorageManager::deleteDataOnDisk(OptionSet
         if (types.containsAll(allManagedTypes())) {
             auto persistedFile = persistedFilePath(origin);
             if (!persistedFile.isEmpty())
-                FileSystem::deleteFile(persistedFile);
+                FileSystem::deleteFile(persistedFile.impl());
         }
 
         removeOriginStorageManagerIfPossible(origin);
@@ -1488,10 +1502,10 @@ void NetworkStorageManager::deleteData(OptionSet<WebsiteDataType> types, const V
     ASSERT(RunLoop::isMain());
     ASSERT(!m_closed);
 
-    workQueue().dispatch([this, protectedThis = Ref { *this }, types, origins = crossThreadCopy(origins), completionHandler = WTF::move(completionHandler)]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, types, origins, completionHandler = WTF::move(completionHandler)] mutable {
         HashSet<WebCore::SecurityOriginData> originSet;
         originSet.reserveInitialCapacity(origins.size());
-        for (auto origin : origins)
+        for (auto origin : borrow(origins))
             originSet.add(WTF::move(origin));
 
         deleteDataOnDisk(types, -WallTime::infinity(), [&originSet](auto origin) {
@@ -1508,7 +1522,7 @@ void NetworkStorageManager::deleteData(OptionSet<WebsiteDataType> types, const W
     ASSERT(RunLoop::isMain());
     ASSERT(!m_closed);
 
-    workQueue().dispatch([this, protectedThis = Ref { *this }, types, originToDelete = origin.isolatedCopy(), completionHandler = WTF::move(completionHandler)]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, types, originToDelete = origin, completionHandler = WTF::move(completionHandler)] mutable {
         deleteDataOnDisk(types, -WallTime::infinity(), [originToDelete = WTF::move(originToDelete)](auto& origin) {
             return origin == originToDelete;
         });
@@ -1539,7 +1553,7 @@ void NetworkStorageManager::deleteDataForRegistrableDomains(OptionSet<WebsiteDat
     ASSERT(RunLoop::isMain());
     ASSERT(!m_closed);
 
-    workQueue().dispatch([this, protectedThis = Ref { *this }, types, domains = crossThreadCopy(domains), completionHandler = WTF::move(completionHandler)]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, types, domains, completionHandler = WTF::move(completionHandler)] mutable {
         auto deletedOrigins = deleteDataOnDisk(types, -WallTime::infinity(), [&domains](auto& origin) {
             auto domain = WebCore::RegistrableDomain::uncheckedCreateFromHost(origin.clientOrigin.host());
             return domains.contains(domain);
@@ -1551,7 +1565,7 @@ void NetworkStorageManager::deleteDataForRegistrableDomains(OptionSet<WebsiteDat
             deletedDomains.add(domain);
         }
 
-        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler), domains = crossThreadCopy(WTF::move(deletedDomains))]() mutable {
+        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler), domains = WTF::move(deletedDomains)] mutable {
             completionHandler(WTF::move(domains));
         });
     });
@@ -1562,7 +1576,7 @@ void NetworkStorageManager::moveData(OptionSet<WebsiteDataType> types, WebCore::
     ASSERT(RunLoop::isMain());
     ASSERT(!m_closed);
 
-    workQueue().dispatch([this, protectedThis = Ref { *this }, types, source = crossThreadCopy(WTF::move(source)), target = crossThreadCopy(WTF::move(target)), completionHandler = WTF::move(completionHandler)]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, types, source = WTF::move(source), target = WTF::move(target), completionHandler = WTF::move(completionHandler)] mutable {
         auto sourceOrigin = WebCore::ClientOrigin { source, source };
         auto targetOrigin = WebCore::ClientOrigin { target, target };
 
@@ -1573,8 +1587,18 @@ void NetworkStorageManager::moveData(OptionSet<WebsiteDataType> types, WebCore::
             targetOriginStorageManager->deleteData(types, -WallTime::infinity());
 
             // Move data from source origin to target origin.
-            originStorageManager(sourceOrigin)->moveData(types, targetOriginStorageManager->resolvedPath(WebsiteDataType::LocalStorage), targetOriginStorageManager->resolvedPath(WebsiteDataType::IndexedDBDatabases));
+            CheckedRef sourceOriginStorageManager = originStorageManager(sourceOrigin);
+            sourceOriginStorageManager->moveData(types, targetOriginStorageManager->resolvedPath(WebsiteDataType::LocalStorage), targetOriginStorageManager->resolvedPath(WebsiteDataType::IndexedDBDatabases));
+
+            // The source origin does not exist after the rename, so nothing using it can be active.
+            // Delete the data that was not moved, including ServiceWorkerRegistrations, which deleteDataOnDisk
+            // has to leave to SWServer for origins that may still be in use. Otherwise the source origin
+            // directory is left behind and every origin traversal keeps paying for it.
+            sourceOriginStorageManager->deleteData(allManagedTypes(), -WallTime::infinity());
         }
+
+        if (auto persistedFile = persistedFilePath(sourceOrigin); !persistedFile.isEmpty())
+            FileSystem::deleteFile(persistedFile.impl());
 
         removeOriginStorageManagerIfPossible(targetOrigin);
         removeOriginStorageManagerIfPossible(sourceOrigin);
@@ -1588,8 +1612,8 @@ void NetworkStorageManager::getOriginDirectory(WebCore::ClientOrigin&& origin, W
     ASSERT(RunLoop::isMain());
     ASSERT(!m_closed);
 
-    workQueue().dispatch([this, protectedThis = Ref { *this }, type, origin = crossThreadCopy(WTF::move(origin)), completionHandler = WTF::move(completionHandler)]() mutable {
-        RunLoop::mainSingleton().dispatch([completionHandler = WTF::move(completionHandler), directory = crossThreadCopy(originStorageManager(origin)->resolvedPath(type))]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, type, origin = WTF::move(origin), completionHandler = WTF::move(completionHandler)] mutable {
+        RunLoop::mainSingleton().dispatch([completionHandler = WTF::move(completionHandler), directory = originStorageManager(origin)->resolvedPath(type)] mutable {
             completionHandler(WTF::move(directory));
         });
         removeOriginStorageManagerIfPossible(origin);
@@ -1606,7 +1630,7 @@ void NetworkStorageManager::suspend(CompletionHandler<void()>&& completionHandle
     RELEASE_LOG(ProcessSuspension, "%p - NetworkStorageManager::suspend()", this);
     workQueue().suspend([this, protectedThis = Ref { *this }] {
         assertIsCurrent(workQueue());
-        for (auto& manager : m_originStorageManagers.values()) {
+        for (auto& manager : borrow(m_originStorageManagers).values()) {
             if (auto localStorageManager = manager->existingLocalStorageManager())
                 localStorageManager->syncLocalStorage();
             if (CheckedPtr idbStorageManager = manager->existingIDBStorageManager())
@@ -1643,7 +1667,7 @@ void NetworkStorageManager::setWebProcessSuspended(WebCore::ProcessIdentifier pr
     workQueue().dispatch([this, protectedThis = Ref { *this }, processIdentifier, isSuspended] {
         assertIsCurrent(workQueue());
         if (RefPtr connectionToClient = m_idbStorageRegistry->existingConnectionToClient(processIdentifier))
-            connectionToClient->setClientProcessSuspended(isSuspended);
+            connectionToClient->setClientSuspended(isSuspended);
     });
 }
 
@@ -1654,7 +1678,7 @@ void NetworkStorageManager::handleLowMemoryWarning()
 
     workQueue().dispatch([this, protectedThis = Ref { *this }] {
         assertIsCurrent(workQueue());
-        for (auto& manager : m_originStorageManagers.values()) {
+        for (auto& manager : borrow(m_originStorageManagers).values()) {
             if (auto localStorageManager = manager->existingLocalStorageManager())
                 localStorageManager->handleLowMemoryWarning();
             if (CheckedPtr idbStorageManager = manager->existingIDBStorageManager())
@@ -1670,7 +1694,7 @@ void NetworkStorageManager::syncLocalStorage(CompletionHandler<void()>&& complet
 
     workQueue().dispatch([this, protectedThis = Ref { *this }, completionHandler = WTF::move(completionHandler)]() mutable {
         assertIsCurrent(workQueue());
-        for (auto& manager : m_originStorageManagers.values()) {
+        for (auto& manager : borrow(m_originStorageManagers).values()) {
             if (auto localStorageManager = manager->existingLocalStorageManager())
                 localStorageManager->syncLocalStorage();
         }
@@ -1698,7 +1722,7 @@ void NetworkStorageManager::fetchLocalStorage(CompletionHandler<void(std::option
                 localStorageMap.add(origin, WTF::move(storageMap));
         }
 
-        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler), localStorageMap = crossThreadCopy(WTF::move(localStorageMap))] mutable {
+        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), completionHandler = WTF::move(completionHandler), localStorageMap = WTF::move(localStorageMap)] mutable {
             completionHandler(WTF::move(localStorageMap));
         });
     });
@@ -1709,12 +1733,12 @@ void NetworkStorageManager::restoreLocalStorage(HashMap<WebCore::ClientOrigin, H
     ASSERT(RunLoop::isMain());
     ASSERT(!m_closed);
 
-    workQueue().dispatch([this, protectedThis = Ref { *this }, localStorageMap = crossThreadCopy(WTF::move(localStorageMap)), completionHandler = WTF::move(completionHandler)]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, localStorageMap = WTF::move(localStorageMap), completionHandler = WTF::move(completionHandler)] mutable {
         assertIsCurrent(workQueue());
 
         bool succeeded = true;
 
-        for (auto& [clientOrigin, storageMap] : localStorageMap) {
+        for (auto& [clientOrigin, storageMap] : borrow(localStorageMap)) {
             CheckedRef originStorageManager = this->originStorageManager(clientOrigin, ShouldWriteOriginFile::Yes);
             auto& localStorageManager = originStorageManager->localStorageManager(*m_storageAreaRegistry);
             auto result = localStorageManager.setStorageMap(clientOrigin, WTF::move(storageMap), workQueue());
@@ -1734,7 +1758,7 @@ void NetworkStorageManager::registerTemporaryBlobFilePaths(IPC::Connection& conn
     ASSERT(RunLoop::isMain());
     ASSERT(!m_closed);
 
-    workQueue().dispatch([this, protectedThis = Ref { *this }, connectionID = connection.uniqueID(), filePaths = crossThreadCopy(filePaths)]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, connectionID = connection.uniqueID(), filePaths = Vector<String> { filePaths }] mutable {
         assertIsCurrent(workQueue());
         auto& temporaryBlobPaths = m_temporaryBlobPathsByConnection.ensure(connectionID, [] {
             return HashSet<String> { };
@@ -1750,7 +1774,7 @@ void NetworkStorageManager::allowAccessToBlobFilesForProcess(WebCore::ProcessIde
     if (filePaths.isEmpty())
         return completionHandler();
 
-    RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, processIdentifier, filePaths = crossThreadCopy(WTF::move(filePaths)), completionHandler = WTF::move(completionHandler)] mutable {
+    RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, processIdentifier, filePaths = WTF::move(filePaths), completionHandler = WTF::move(completionHandler)] mutable {
         RefPtr process = protectedThis->m_process.get();
         if (!process)
             return protectedThis->workQueue().dispatch(WTF::move(completionHandler));
@@ -1765,7 +1789,7 @@ void NetworkStorageManager::requestSpace(const WebCore::ClientOrigin& origin, ui
     ASSERT(RunLoop::isMain());
     ASSERT(!m_closed);
 
-    workQueue().dispatch([this, protectedThis = Ref { *this }, origin = crossThreadCopy(origin), size, completionHandler = WTF::move(completionHandler)]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, origin, size, completionHandler = WTF::move(completionHandler)] mutable {
         protect(originStorageManager(origin)->quotaManager())->requestSpace(size, [completionHandler = WTF::move(completionHandler)](auto decision) mutable {
             RunLoop::mainSingleton().dispatch([completionHandler = WTF::move(completionHandler), decision]() mutable {
                 completionHandler(decision == OriginQuotaManager::Decision::Grant);
@@ -1786,8 +1810,9 @@ void NetworkStorageManager::resetQuotaForTesting(CompletionHandler<void()>&& com
     });
 }
 
-void NetworkStorageManager::resetQuotaUpdatedBasedOnUsageForTesting(WebCore::ClientOrigin&& origin)
+void NetworkStorageManager::resetQuotaUpdatedBasedOnUsageForTesting(IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin)
 {
+    auto origin = WTF::move(untrustedOrigin).unsafeExtractWithoutValidation(IPC::UnvalidatedReason::NotSecuritySensitive);
     assertIsCurrent(workQueue());
 
     if (CheckedPtr manager = m_originStorageManagers.get(origin))
@@ -1802,7 +1827,7 @@ void NetworkStorageManager::setOriginQuotaRatioEnabledForTesting(bool enabled, C
         assertIsCurrent(workQueue());
         if (m_originQuotaRatioEnabled != enabled) {
             m_originQuotaRatioEnabled = enabled;
-            for (auto& [origin, manager] : m_originStorageManagers)
+            for (auto& [origin, manager] : borrow(m_originStorageManagers))
                 protect(manager->quotaManager())->updateParametersForTesting(originQuotaManagerParameters(origin));
         }
 
@@ -1877,7 +1902,7 @@ void NetworkStorageManager::updateAllowedSitesForConnection(IPC::Connection::Uni
     ASSERT(RunLoop::isMain());
     ASSERT(!m_closed);
 
-    workQueue().dispatch([weakThis = ThreadSafeWeakPtr { *this }, connection, allowedSites = crossThreadCopy(WTF::move(allowedSites))]() mutable {
+    workQueue().dispatch([weakThis = ThreadSafeWeakPtr { *this }, connection, allowedSites = WTF::move(allowedSites)] mutable {
         if (RefPtr protectedThis = weakThis.get())
             protectedThis->updateAllowedSitesForConnectionInternal(connection, WTF::move(allowedSites));
     });
@@ -1890,8 +1915,9 @@ bool NetworkStorageManager::isSiteAllowedForConnection(IPC::Connection::UniqueID
     if (!m_allowedSitesForConnections)
         return true;
 
-    auto iter = m_allowedSitesForConnections->find(connection);
-    if (iter == m_allowedSitesForConnections->end())
+    Borrow allowedSitesForConnections { *m_allowedSitesForConnections };
+    auto iter = allowedSitesForConnections->find(connection);
+    if (iter == allowedSitesForConnections->end())
         return false;
 
     return WTF::switchOn(iter->value, [] (const AllSites&) {
@@ -1925,10 +1951,10 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
     return isSiteAllowedForConnection(connection.uniqueID(), site);
 }
 
-void NetworkStorageManager::connectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, StorageAreaMapIdentifier sourceIdentifier, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin, CompletionHandler<void(std::optional<StorageAreaIdentifier>, HashMap<String, String>, uint64_t)>&& completionHandler)
+void NetworkStorageManager::connectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, StorageAreaMapIdentifier sourceIdentifier, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin, CompletionHandler<void(std::optional<StorageAreaIdentifier>, HashMap<String, String>, uint64_t)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
-    STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessSiteForWebStorage(connection, WebCore::RegistrableDomain { origin.topOrigin }), connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()));
+    releaseAssertIsCurrent(workQueue());
+    STORAGE_EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()), ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::WebStorage });
 
     MESSAGE_CHECK_COMPLETION(isStorageTypeEnabled(connection, type), connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()));
 
@@ -1961,22 +1987,21 @@ void NetworkStorageManager::connectToStorageArea(IPC::Connection& connection, We
     return completionHandler(*resultIdentifier, HashMap<String, String> { }, StorageAreaBase::nextMessageIdentifier());
 }
 
-void NetworkStorageManager::connectToStorageAreaSync(IPC::Connection& connection, WebCore::StorageType type, StorageAreaMapIdentifier sourceIdentifier, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin, CompletionHandler<void(std::optional<StorageAreaIdentifier>, HashMap<String, String>, uint64_t)>&& completionHandler)
+void NetworkStorageManager::connectToStorageAreaSync(IPC::Connection& connection, WebCore::StorageType type, StorageAreaMapIdentifier sourceIdentifier, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin, CompletionHandler<void(std::optional<StorageAreaIdentifier>, HashMap<String, String>, uint64_t)>&& completionHandler)
 {
-    connectToStorageArea(connection, type, sourceIdentifier, namespaceIdentifier, origin, WTF::move(completionHandler));
+    connectToStorageArea(connection, type, sourceIdentifier, namespaceIdentifier, WTF::move(untrustedOrigin), WTF::move(completionHandler));
 }
 
-void NetworkStorageManager::cancelConnectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin)
+void NetworkStorageManager::cancelConnectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin)
 {
     assertIsCurrent(workQueue());
-    STORAGE_MESSAGE_CHECK(canConnectionAccessSiteForWebStorage(connection, WebCore::RegistrableDomain { origin.topOrigin }), connection);
+    STORAGE_EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, (void)0, ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::WebStorage });
 
-    auto iterator = m_originStorageManagers.find(origin);
-    if (iterator == m_originStorageManagers.end())
+    CheckedPtr originStorageManager = m_originStorageManagers.get(origin);
+    if (!originStorageManager)
         return;
 
     auto connectionIdentifier = connection.uniqueID();
-    CheckedRef originStorageManager = *(iterator->value);
     switch (type) {
     case WebCore::StorageType::Local:
         if (auto localStorageManager = originStorageManager->existingLocalStorageManager())
@@ -1998,7 +2023,7 @@ void NetworkStorageManager::cancelConnectToStorageArea(IPC::Connection& connecti
 
 void NetworkStorageManager::disconnectFromStorageArea(IPC::Connection& connection, StorageAreaIdentifier identifier)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr storageArea = m_storageAreaRegistry->getStorageArea(identifier);
     if (!storageArea)
@@ -2015,7 +2040,9 @@ void NetworkStorageManager::disconnectFromStorageArea(IPC::Connection& connectio
 
 void NetworkStorageManager::setItem(IPC::Connection& connection, StorageAreaIdentifier identifier, StorageAreaImplIdentifier implIdentifier, String&& key, String&& value, String&& urlString, CompletionHandler<void(bool, HashMap<String, String>&&)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
+
+    MESSAGE_CHECK_COMPLETION(!key.isNull() && !value.isNull(), connection, completionHandler(true, HashMap<String, String> { }));
 
     bool hasError = false;
     HashMap<String, String> allItems;
@@ -2038,7 +2065,9 @@ void NetworkStorageManager::setItem(IPC::Connection& connection, StorageAreaIden
 
 void NetworkStorageManager::removeItem(IPC::Connection& connection, StorageAreaIdentifier identifier, StorageAreaImplIdentifier implIdentifier, String&& key, String&& urlString, CompletionHandler<void(bool, HashMap<String, String>&&)>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
+
+    MESSAGE_CHECK_COMPLETION(!key.isNull(), connection, completionHandler(true, HashMap<String, String> { }));
 
     bool hasError = false;
     HashMap<String, String> allItems;
@@ -2061,7 +2090,7 @@ void NetworkStorageManager::removeItem(IPC::Connection& connection, StorageAreaI
 
 void NetworkStorageManager::clear(IPC::Connection& connection, StorageAreaIdentifier identifier, StorageAreaImplIdentifier implIdentifier, String&& urlString, CompletionHandler<void()>&& completionHandler)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     RefPtr storageArea = m_storageAreaRegistry->getStorageArea(identifier);
     if (!storageArea)
@@ -2079,7 +2108,7 @@ void NetworkStorageManager::clear(IPC::Connection& connection, StorageAreaIdenti
 
 IDBStorageManager& NetworkStorageManager::idbStorageManagerForOrigin(const WebCore::ClientOrigin& origin, ShouldWriteOriginFile shouldWriteOriginFile, ShouldUpdateOriginAccessTime shouldUpdateOriginAccessTime)
 {
-    return originStorageManager(origin, shouldWriteOriginFile, shouldUpdateOriginAccessTime)->idbStorageManager(*m_idbStorageRegistry, useSQLiteMemoryBackingStore());
+    return originStorageManager(origin, shouldWriteOriginFile, shouldUpdateOriginAccessTime)->idbStorageManager(workQueue(), *m_idbStorageRegistry, useSQLiteMemoryBackingStore());
 }
 
 void NetworkStorageManager::registerFileSystemHandleRecordsForOrigin(const WebCore::ClientOrigin& origin, const Vector<WebCore::FileSystemHandleRecord>& records)
@@ -2088,7 +2117,7 @@ void NetworkStorageManager::registerFileSystemHandleRecordsForOrigin(const WebCo
     if (records.isEmpty() || !m_fileSystemStorageHandleRegistry)
         return;
 
-    Ref fileSystemStorageManager = originStorageManager(origin)->fileSystemStorageManager(*protect(m_fileSystemStorageHandleRegistry), origin);
+    Ref fileSystemStorageManager = originStorageManager(origin)->fileSystemStorageManager(workQueue(), *protect(m_fileSystemStorageHandleRegistry), origin);
     fileSystemStorageManager->registerPersistedHandlesAndAddReferences(records);
 }
 
@@ -2108,7 +2137,7 @@ void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebC
 void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
 {
     auto origin = requestData.databaseIdentifier().origin();
-    MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
+    STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
 
     protect(idbStorageManagerForOrigin(origin))->openDBRequestCancelled(requestData);
 }
@@ -2202,7 +2231,7 @@ void NetworkStorageManager::didFinishHandlingVersionChangeTransaction(IPC::Conne
 {
     if (RefPtr databaseConnection = m_idbStorageRegistry->connection(databaseConnectionIdentifier, ipcConnection)) {
         if (!databaseConnection->checkedDatabase()->isVersionChangeTransactionFinishingOrFinished(transactionIdentifier)) {
-            RELEASE_LOG_FAULT(IndexedDB, "NetworkStorageManager::didFinishHandlingVersionChangeTransaction: version change transaction %" PUBLIC_LOG_STRING " is not finishing or finished", transactionIdentifier.loggingString().utf8().data());
+            RELEASE_LOG_FAULT(IndexedDB, "NetworkStorageManager::didFinishHandlingVersionChangeTransaction: version change transaction %" PUBLIC_LOG_STRING " is not finishing or finished", transactionIdentifier.loggingString());
             return;
         }
         databaseConnection->didFinishHandlingVersionChange(transactionIdentifier);
@@ -2303,8 +2332,9 @@ void NetworkStorageManager::putOrAdd(IPC::Connection& connection, const WebCore:
 
     // Validate temporary blob paths in |value| to make sure they belong to the source process.
     if (!value.blobFilePaths().isEmpty()) {
-        auto it = m_temporaryBlobPathsByConnection.find(connection.uniqueID());
-        if (it == m_temporaryBlobPathsByConnection.end()) {
+        Borrow temporaryBlobPathsByConnection { m_temporaryBlobPathsByConnection };
+        auto it = temporaryBlobPathsByConnection->find(connection.uniqueID());
+        if (it == temporaryBlobPathsByConnection->end()) {
             RELEASE_LOG_FAULT(IndexedDB, "NetworkStorageManager::putOrAdd: IDBValue contains blob paths but none are allowed for this process");
             ASSERT_NOT_REACHED();
             return;
@@ -2334,7 +2364,7 @@ void NetworkStorageManager::putOrAdd(IPC::Connection& connection, const WebCore:
         if (!database)
             return;
         auto& origin = database->identifier().origin();
-        Ref fileSystemStorageManager = originStorageManager(origin)->fileSystemStorageManager(*protect(m_fileSystemStorageHandleRegistry), origin);
+        Ref fileSystemStorageManager = originStorageManager(origin)->fileSystemStorageManager(workQueue(), *protect(m_fileSystemStorageHandleRegistry), origin);
         auto records = fileSystemStorageManager->lookupHandles(value.fileSystemHandleGlobalIdentifiers().span());
         if (!records) {
             // Reachable only via a misbehaving WebProcess: a non-malicious caller has a live
@@ -2385,9 +2415,9 @@ void NetworkStorageManager::iterateCursor(IPC::Connection& connection, const Web
         transaction->iterateCursor(requestData, cursorData);
 }
 
-void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& connection, const WebCore::IDBResourceIdentifier& requestIdentifier, const WebCore::ClientOrigin& origin)
+void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& connection, const WebCore::IDBResourceIdentifier& requestIdentifier, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin)
 {
-    STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
+    STORAGE_EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, (void)0, ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
     MESSAGE_CHECK(requestIdentifier.connectionIdentifier(), connection);
 
     RefPtr connectionToClient = m_idbStorageRegistry->ensureConnectionToClient(connection, requestIdentifier, *this);
@@ -2398,9 +2428,9 @@ void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& conn
     connectionToClient->didGetAllDatabaseNamesAndVersions(requestIdentifier, WTF::move(result));
 }
 
-void NetworkStorageManager::cacheStorageOpenCache(IPC::Connection& connection, const WebCore::ClientOrigin& origin, const String& cacheName, WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
+void NetworkStorageManager::cacheStorageOpenCache(IPC::Connection& connection, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin, const String& cacheName, WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
 {
-    MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
+    STORAGE_EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)), ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
 
     protect(originStorageManager(origin, ShouldWriteOriginFile::Yes, ShouldUpdateOriginAccessTime::Yes)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->openCache(cacheName, WTF::move(callback));
 }
@@ -2412,7 +2442,7 @@ void NetworkStorageManager::cacheStorageRemoveCache(IPC::Connection& connection,
         return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
 
     auto origin = cache->origin();
-    MESSAGE_CHECK_COMPLETION(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
+    STORAGE_MESSAGE_CHECK_COMPLETION(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
 
     RefPtr cacheStorageManager = cache->manager();
     if (!cacheStorageManager)
@@ -2421,9 +2451,9 @@ void NetworkStorageManager::cacheStorageRemoveCache(IPC::Connection& connection,
     cacheStorageManager->removeCache(cacheIdentifier, WTF::move(callback));
 }
 
-void NetworkStorageManager::cacheStorageAllCaches(IPC::Connection& connection, const WebCore::ClientOrigin& origin, uint64_t updateCounter, WebCore::DOMCacheEngine::CacheInfosCallback&& callback)
+void NetworkStorageManager::cacheStorageAllCaches(IPC::Connection& connection, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin, uint64_t updateCounter, WebCore::DOMCacheEngine::CacheInfosCallback&& callback)
 {
-    MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
+    STORAGE_EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)), ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
 
     protect(originStorageManager(origin)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->allCaches(updateCounter, WTF::move(callback));
 }
@@ -2435,7 +2465,7 @@ void NetworkStorageManager::cacheStorageReference(IPC::Connection& connection, W
         return;
 
     auto origin = cache->origin();
-    MESSAGE_CHECK(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection);
+    STORAGE_MESSAGE_CHECK(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection);
 
     RefPtr cacheStorageManager = cache->manager();
     if (!cacheStorageManager)
@@ -2451,7 +2481,7 @@ void NetworkStorageManager::cacheStorageDereference(IPC::Connection& connection,
         return;
 
     auto origin = cache->origin();
-    MESSAGE_CHECK(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection);
+    STORAGE_MESSAGE_CHECK(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection);
 
     RefPtr cacheStorageManager = cache->manager();
     if (!cacheStorageManager)
@@ -2460,29 +2490,32 @@ void NetworkStorageManager::cacheStorageDereference(IPC::Connection& connection,
     cacheStorageManager->dereference(connection.uniqueID(), cacheIdentifier);
 }
 
-void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const WebCore::ClientOrigin& origin)
+void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin)
 {
-    STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
+    STORAGE_EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, (void)0, ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
 
     protect(originStorageManager(origin)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->lockStorage(connection.uniqueID());
 }
 
-void NetworkStorageManager::unlockCacheStorage(IPC::Connection& connection, const WebCore::ClientOrigin& origin)
+void NetworkStorageManager::unlockCacheStorage(IPC::Connection& connection, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin)
 {
-    STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
+    STORAGE_EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, (void)0, ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
 
     if (RefPtr cacheStorageManager = originStorageManager(origin)->existingCacheStorageManager())
         cacheStorageManager->unlockStorage(connection.uniqueID());
 }
 
-void NetworkStorageManager::cacheStorageRetrieveRecords(IPC::Connection& connection, WebCore::DOMCacheIdentifier cacheIdentifier, WebCore::RetrieveRecordsOptions&& options, WebCore::DOMCacheEngine::CrossThreadRecordsCallback&& callback)
+void NetworkStorageManager::cacheStorageRetrieveRecords(IPC::Connection& connection, WebCore::DOMCacheIdentifier cacheIdentifier, WebCore::RetrieveRecordsOptions&& options, WebCore::DOMCacheEngine::RetrieveRecordsCallback&& callback)
 {
     RefPtr cache = m_cacheStorageRegistry->cache(cacheIdentifier);
     if (!cache)
-        return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
+        return callback({ makeUnexpected(WebCore::DOMCacheEngine::Error::Internal), { } });
 
     auto origin = cache->origin();
-    MESSAGE_CHECK_COMPLETION(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
+    STORAGE_MESSAGE_CHECK_COMPLETION(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection, callback({ makeUnexpected(WebCore::DOMCacheEngine::Error::Internal), { } }));
+
+    auto& url = options.request.url();
+    MESSAGE_CHECK_COMPLETION(url.isNull() || url.isValid(), connection, callback({ makeUnexpected(WebCore::DOMCacheEngine::Error::Internal), { } }));
 
     cache->retrieveRecords(WTF::move(options), WTF::move(callback));
 }
@@ -2494,7 +2527,9 @@ void NetworkStorageManager::cacheStorageRemoveRecords(IPC::Connection& connectio
         return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
 
     auto origin = cache->origin();
-    MESSAGE_CHECK_COMPLETION(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
+    STORAGE_MESSAGE_CHECK_COMPLETION(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
+
+    MESSAGE_CHECK_COMPLETION(request.url().isValid(), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
 
     cache->removeRecords(WTF::move(request), WTF::move(options), WTF::move(callback));
 }
@@ -2506,22 +2541,23 @@ void NetworkStorageManager::cacheStoragePutRecords(IPC::Connection& connection, 
         return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
 
     auto origin = cache->origin();
-    MESSAGE_CHECK_COMPLETION(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
+    STORAGE_MESSAGE_CHECK_COMPLETION(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
 
-    for (auto& record : records)
+    for (auto& record : borrow(records)) {
+        MESSAGE_CHECK_COMPLETION(record.request.url().isValid(), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
         MESSAGE_CHECK_COMPLETION(record.responseBodySize >= CacheStorageDiskStore::computeRealBodySizeForStorage(record.responseBody), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
+    }
 
     cache->putRecords(WTF::move(records), WTF::move(callback));
 }
 
-void NetworkStorageManager::cacheStorageClearMemoryRepresentation(IPC::Connection& connection, const WebCore::ClientOrigin& origin, CompletionHandler<void()>&& callback)
+void NetworkStorageManager::cacheStorageClearMemoryRepresentation(IPC::Connection& connection, IPC::Untrusted<WebCore::ClientOrigin>&& untrustedOrigin, CompletionHandler<void()>&& callback)
 {
     assertIsCurrent(workQueue());
-    MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback());
+    STORAGE_EXTRACT_WITH_MESSAGE_CHECK(origin, untrustedOrigin, connection, callback(), ProcessMayAccessStorageForSite { *this, connection, StoragePolicyScope::Strict });
 
-    auto iterator = m_originStorageManagers.find(origin);
-    if (iterator != m_originStorageManagers.end())
-        CheckedRef { *(iterator->value) }->closeCacheStorageManager();
+    if (CheckedPtr manager = m_originStorageManagers.get(origin))
+        manager->closeCacheStorageManager();
 
     callback();
 }
@@ -2551,7 +2587,7 @@ void NetworkStorageManager::cacheStorageRepresentation(CompletionHandler<void(co
     StringBuilder builder;
     builder.append("{ \"path\": \""_s, m_customCacheStoragePath, "\", \"origins\": ["_s);
     ASCIILiteral divider = ""_s;
-    for (auto& origin : originStrings) {
+    for (auto& origin : borrow(originStrings)) {
         builder.append(divider, origin);
         divider = ","_s;
     }
@@ -2567,7 +2603,7 @@ void NetworkStorageManager::dispatchTaskToBackgroundFetchManager(const WebCore::
         callback(nullptr);
         return;
     }
-    workQueue().dispatch([this, protectedThis = Ref { *this }, queue = Ref { m_queue }, origin = crossThreadCopy(origin), callback = WTF::move(callback)]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, queue = Ref { m_queue }, origin, callback = WTF::move(callback)] mutable {
         Ref backgroundFetchManager = originStorageManager(origin)->backgroundFetchManager(WTF::move(queue));
         callback(backgroundFetchManager.ptr());
     });
@@ -2592,7 +2628,7 @@ void NetworkStorageManager::closeServiceWorkerRegistrationFiles(CompletionHandle
         if (m_sharedServiceWorkerStorageManager)
             m_sharedServiceWorkerStorageManager->closeFiles();
         else {
-            for (auto& manager : m_originStorageManagers.values())
+            for (auto& manager : borrow(m_originStorageManagers).values())
                 manager->serviceWorkerStorageManager().closeFiles();
         }
 
@@ -2636,7 +2672,7 @@ void NetworkStorageManager::importServiceWorkerRegistrationsForOrigin(const WebC
 
     RELEASE_LOG(Storage, "%p - NetworkStorageManager::importServiceWorkerRegistrationsForOrigin: Starting import", this);
     auto startTime = MonotonicTime::now();
-    workQueue().dispatchWithQOS([this, protectedThis = Ref { *this }, topOrigin = crossThreadCopy(topOrigin), startTime, completionHandler = WTF::move(completionHandler)]() mutable {
+    workQueue().dispatchWithQOS([this, protectedThis = Ref { *this }, topOrigin, startTime, completionHandler = WTF::move(completionHandler)] mutable {
         assertIsCurrent(workQueue());
 
         std::optional<Vector<WebCore::ServiceWorkerContextData>> result;
@@ -2656,7 +2692,7 @@ void NetworkStorageManager::importServiceWorkerRegistrationsForOrigin(const WebC
                 result = WTF::move(registrations);
         }
 
-        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), startTime, result = crossThreadCopy(WTF::move(result)), completionHandler = WTF::move(completionHandler)]() mutable {
+        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), startTime, result = WTF::move(result), completionHandler = WTF::move(completionHandler)] mutable {
 #if !RELEASE_LOG_DISABLED
             auto elapsed = MonotonicTime::now() - startTime;
             RELEASE_LOG(Storage, "%p - NetworkStorageManager::importServiceWorkerRegistrationsForOrigin: Imported %zu registrations in %.0f ms", protectedThis.ptr(), result ? result->size() : 0, elapsed.milliseconds());
@@ -2689,14 +2725,14 @@ void NetworkStorageManager::importServiceWorkerOriginList(CompletionHandler<void
                 if (!origin)
                     return;
                 auto swStoragePath = originStorageManager(*origin)->resolvedPath(WebsiteDataType::ServiceWorkerRegistrations);
-                if (!swStoragePath.isEmpty() && FileSystem::fileExists(WebCore::SWRegistrationDatabase::databaseFilePath(swStoragePath)))
+                if (!swStoragePath.isEmpty() && FileSystem::fileExists(WebCore::SWRegistrationDatabase::databaseFilePath(swStoragePath).impl()))
                     origins.add(*origin);
                 removeOriginStorageManagerIfPossible(*origin);
             });
             result = WTF::move(origins);
         }
 
-        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), startTime, result = crossThreadCopy(WTF::move(result)), completionHandler = WTF::move(completionHandler)]() mutable {
+        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), startTime, result = WTF::move(result), completionHandler = WTF::move(completionHandler)] mutable {
 #if !RELEASE_LOG_DISABLED
             auto elapsed = MonotonicTime::now() - startTime;
             RELEASE_LOG(Storage, "%p - NetworkStorageManager::importServiceWorkerOriginList: Imported %u origins in %.0f ms", protectedThis.ptr(), result ? result->size() : 0, elapsed.milliseconds());
@@ -2715,7 +2751,7 @@ void NetworkStorageManager::updateServiceWorkerRegistrations(Vector<WebCore::Ser
     if (m_closed)
         return completionHandler(std::nullopt);
 
-    workQueue().dispatch([this, protectedThis = Ref { *this }, registrationsToUpdate = crossThreadCopy(WTF::move(registrationsToUpdate)), registrationsToDelete = crossThreadCopy(WTF::move(registrationsToDelete)), completionHandler = WTF::move(completionHandler)]() mutable {
+    workQueue().dispatch([this, protectedThis = Ref { *this }, registrationsToUpdate = WTF::move(registrationsToUpdate), registrationsToDelete = WTF::move(registrationsToDelete), completionHandler = WTF::move(completionHandler)] mutable {
         assertIsCurrent(workQueue());
 
         std::optional<Vector<WebCore::ServiceWorkerScripts>> result;
@@ -2724,7 +2760,7 @@ void NetworkStorageManager::updateServiceWorkerRegistrations(Vector<WebCore::Ser
         else
             result = updateServiceWorkerRegistrationsByOrigin(WTF::move(registrationsToUpdate), WTF::move(registrationsToDelete));
 
-        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), result = crossThreadCopy(WTF::move(result)), completionHandler = WTF::move(completionHandler)]() mutable {
+        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), result = WTF::move(result), completionHandler = WTF::move(completionHandler)] mutable {
             completionHandler(WTF::move(result));
         });
     });
@@ -2737,7 +2773,7 @@ void NetworkStorageManager::retrieveServiceWorkerScripts(WebCore::ServiceWorkerI
     if (m_closed)
         return completionHandler(std::nullopt);
 
-    workQueue().dispatchWithQOS([this, protectedThis = Ref { *this }, identifier, registrationKey = crossThreadCopy(registrationKey), mainScriptURL = crossThreadCopy(mainScriptURL), importedScriptURLs = crossThreadCopy(WTF::move(importedScriptURLs)), completionHandler = WTF::move(completionHandler)]() mutable {
+    workQueue().dispatchWithQOS([this, protectedThis = Ref { *this }, identifier, registrationKey, mainScriptURL, importedScriptURLs = WTF::move(importedScriptURLs), completionHandler = WTF::move(completionHandler)] mutable {
         assertIsCurrent(workQueue());
 
         std::optional<WebCore::ServiceWorkerScripts> result;
@@ -2746,7 +2782,7 @@ void NetworkStorageManager::retrieveServiceWorkerScripts(WebCore::ServiceWorkerI
         else
             result = originStorageManager(registrationKey.clientOrigin())->serviceWorkerStorageManager().retrieveWorkerScripts(identifier, registrationKey, mainScriptURL, importedScriptURLs);
 
-        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), result = crossThreadCopy(WTF::move(result)), completionHandler = WTF::move(completionHandler)]() mutable {
+        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), result = WTF::move(result), completionHandler = WTF::move(completionHandler)] mutable {
             completionHandler(WTF::move(result));
         });
     }, WorkQueue::QOS::UserInitiated);
@@ -2754,7 +2790,7 @@ void NetworkStorageManager::retrieveServiceWorkerScripts(WebCore::ServiceWorkerI
 
 void NetworkStorageManager::migrateServiceWorkerRegistrationsToOrigins()
 {
-    ASSERT(!RunLoop::isMain());
+    assertIsCurrent(workQueue());
 
     auto sharedServiceWorkerStorageManager = makeUnique<ServiceWorkerStorageManager>(m_customServiceWorkerStoragePath);
     auto result = sharedServiceWorkerStorageManager->importRegistrations();
@@ -2767,10 +2803,10 @@ void NetworkStorageManager::migrateServiceWorkerRegistrationsToOrigins()
 
 Vector<WebCore::ServiceWorkerScripts> NetworkStorageManager::updateServiceWorkerRegistrationsByOrigin(Vector<WebCore::ServiceWorkerContextData>&& registrationsToUpdate, Vector<WebCore::ServiceWorkerRegistrationKey>&& registrationsToDelete)
 {
-    ASSERT(!RunLoop::isMain());
+    releaseAssertIsCurrent(workQueue());
 
     HashMap<WebCore::ClientOrigin, std::pair<Vector<WebCore::ServiceWorkerContextData>, Vector<WebCore::ServiceWorkerRegistrationKey>>> originRegistrations;
-    for (auto& registration : registrationsToUpdate) {
+    for (auto& registration : borrow(registrationsToUpdate)) {
         auto origin = registration.registration.key.clientOrigin();
         auto& registrations = originRegistrations.ensure(origin, []() {
             return std::pair<Vector<WebCore::ServiceWorkerContextData>, Vector<WebCore::ServiceWorkerRegistrationKey>> { };
@@ -2779,7 +2815,7 @@ Vector<WebCore::ServiceWorkerScripts> NetworkStorageManager::updateServiceWorker
     }
 
     HashMap<WebCore::ClientOrigin, Vector<WebCore::ServiceWorkerRegistrationKey>> originRegistrationsToDelete;
-    for (auto&& key : registrationsToDelete) {
+    for (auto&& key : borrow(registrationsToDelete)) {
         auto origin = key.clientOrigin();
         auto& keys = originRegistrations.ensure(origin, []() {
             return std::pair<Vector<WebCore::ServiceWorkerContextData>, Vector<WebCore::ServiceWorkerRegistrationKey>> { };
@@ -2788,7 +2824,7 @@ Vector<WebCore::ServiceWorkerScripts> NetworkStorageManager::updateServiceWorker
     }
 
     Vector<WebCore::ServiceWorkerScripts> savedScripts;
-    for (auto& [origin, registrations] : originRegistrations) {
+    for (auto& [origin, registrations] : borrow(originRegistrations)) {
         auto result = originStorageManager(origin)->serviceWorkerStorageManager().updateRegistrations(WTF::move(registrations.first), WTF::move(registrations.second));
         if (result)
             savedScripts.appendVector(WTF::move(*result));
@@ -2799,7 +2835,7 @@ Vector<WebCore::ServiceWorkerScripts> NetworkStorageManager::updateServiceWorker
 
 bool NetworkStorageManager::shouldManageServiceWorkerRegistrationsByOrigin()
 {
-    ASSERT(!RunLoop::isMain());
+    assertIsCurrent(workQueue());
 
     return m_unifiedOriginStorageLevel >= UnifiedOriginStorageLevel::Standard;
 }
@@ -2865,7 +2901,7 @@ void NetworkStorageManager::queryCacheStorage(WebCore::ClientOrigin&& origin, We
             callback(WebCore::DOMCacheEngine::fromCrossThreadRecord(WTF::move(*result)));
         });
     };
-    workQueue().dispatch([weakThis = ThreadSafeWeakPtr { *this }, origin = WTF::move(origin).isolatedCopy(), options = WTF::move(options).isolatedCopy(), cacheName = WTF::move(cacheName).isolatedCopy(), callback = WTF::move(mainThreadCallback)]() mutable {
+    workQueue().dispatch([weakThis = ThreadSafeWeakPtr { *this }, origin = WTF::move(origin), options = WTF::move(options).isolatedCopy(), cacheName = WTF::move(cacheName), callback = WTF::move(mainThreadCallback)] mutable {
         RefPtr protectedThis = weakThis.get();
         if (!protectedThis) {
             callback({ });
@@ -2888,3 +2924,6 @@ void NetworkStorageManager::queryCacheStorage(WebCore::ClientOrigin&& origin, We
 
 #undef MESSAGE_CHECK_COMPLETION
 #undef MESSAGE_CHECK
+#undef STORAGE_EXTRACT_WITH_MESSAGE_CHECK
+#undef EXTRACT_WITH_MESSAGE_CHECK
+#undef EXTRACT_WITH_MESSAGE_CHECK_COMPLETION

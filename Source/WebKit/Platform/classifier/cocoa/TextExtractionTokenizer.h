@@ -27,6 +27,7 @@
 
 #if PLATFORM(COCOA)
 
+#include "WebKitSharedExportMacros.h"
 #include <wtf/Forward.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/RefCounted.h>
@@ -42,12 +43,13 @@ class TextExtractionTokenizer : public RefCounted<TextExtractionTokenizer> {
     WTF_MAKE_TZONE_ALLOCATED(TextExtractionTokenizer);
     WTF_MAKE_NONCOPYABLE(TextExtractionTokenizer);
 public:
-    static TextExtractionTokenizer& singleton();
+    WEBKIT_SHARED_EXPORT static TextExtractionTokenizer& singleton();
     static TextExtractionTokenizer* singletonIfCreated();
 
-    void prewarm();
+    WEBKIT_SHARED_EXPORT void prewarm();
 
     bool isMostlyRecognized(StringView);
+    std::optional<double> recognizedFraction(StringView);
 
 private:
     TextExtractionTokenizer() = default;

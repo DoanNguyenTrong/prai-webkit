@@ -40,7 +40,10 @@
 #include "WebContextMenuProxyWPE.h"
 #include "WebDataListSuggestionsDropdown.h"
 #include "WebDateTimePicker.h"
+#include "WebKitClipboardPermissionRequestPrivate.h"
+#include "WebKitColorChooser.h"
 #include "WebKitPopupMenu.h"
+#include "WebKitWebViewClient.h"
 #include <WebCore/ActivityState.h>
 #include <WebCore/Cursor.h>
 #include <WebCore/DOMPasteAccess.h>
@@ -148,6 +151,8 @@ bool PageClientImpl::isViewInWindow()
 
 void PageClientImpl::processDidExit()
 {
+    // Also called on a process swap. The state is of the process that the page leaves, and the next one may send none.
+    m_view.setInputMethodState(std::nullopt);
 }
 
 void PageClientImpl::didRelaunchProcess()
@@ -237,12 +242,23 @@ WebCore::IntPoint PageClientImpl::accessibilityScreenToRootView(const WebCore::I
 
 WebCore::IntRect PageClientImpl::rootViewToAccessibilityScreen(const WebCore::IntRect& rect)
 {
-    return rootViewToScreen(rect);    
+    return rootViewToScreen(rect);
 }
 
 void PageClientImpl::doneWithKeyEvent(const NativeWebKeyboardEvent&, bool)
 {
 }
+
+#if ENABLE(COORDINATED_TOUCH_EVENTS)
+bool PageClientImpl::isTouchPanInProgress() const
+{
+#if ENABLE(WPE_PLATFORM)
+    if (m_view.wpeView())
+        return static_cast<const WKWPE::ViewPlatform&>(m_view).isTouchPanInProgress();
+#endif
+    return false;
+}
+#endif
 
 #if ENABLE(TOUCH_EVENTS)
 void PageClientImpl::doneWithTouchEvent(const WebTouchEvent& touchEvent, bool wasEventHandled)
@@ -266,8 +282,13 @@ void PageClientImpl::doneWithTouchEvent(const WebTouchEvent& touchEvent, bool wa
 
             // Otherwise interrupt any ongoing gesture detection so that gestures are not
             // detected by the engine itself.
-            wpe_gesture_controller_cancel(gestureController);
+            static_cast<WKWPE::ViewPlatform&>(m_view).cancelGesture();
         }
+
+#if ENABLE(CONTEXT_MENUS)
+        // Cancel timer to open the context menu on long press with touch input.
+        static_cast<WKWPE::ViewPlatform&>(m_view).cancelLongPress();
+#endif // ENABLE(CONTEXT_MENUS)
 #endif
         return;
     }
@@ -297,7 +318,7 @@ void PageClientImpl::doneWithTouchEvent(const WebTouchEvent& touchEvent, bool wa
 
             // Mouse motion towards the point of the click.
             event->type = wpe_input_pointer_event_type_motion;
-            page.handleMouseEvent(NativeWebMouseEvent(event, page.deviceScaleFactor(), WebMouseEventSyntheticClickType::OneFingerTap));
+            page.handleMouseEvent(NativeWebMouseEvent::create(event, page.deviceScaleFactor(), WebMouseEventSyntheticClickType::OneFingerTap));
 
             event->type = wpe_input_pointer_event_type_button;
             event->button = 1;
@@ -305,12 +326,12 @@ void PageClientImpl::doneWithTouchEvent(const WebTouchEvent& touchEvent, bool wa
             // Mouse down on the point of the click.
             event->state = 1;
             event->modifiers |= wpe_input_pointer_modifier_button1;
-            page.handleMouseEvent(NativeWebMouseEvent(event, page.deviceScaleFactor(), WebMouseEventSyntheticClickType::OneFingerTap));
+            page.handleMouseEvent(NativeWebMouseEvent::create(event, page.deviceScaleFactor(), WebMouseEventSyntheticClickType::OneFingerTap));
 
             // Mouse up on the same location.
             event->state = 0;
             event->modifiers &= ~wpe_input_pointer_modifier_button1;
-            page.handleMouseEvent(NativeWebMouseEvent(event, page.deviceScaleFactor(), WebMouseEventSyntheticClickType::OneFingerTap));
+            page.handleMouseEvent(NativeWebMouseEvent::create(event, page.deviceScaleFactor(), WebMouseEventSyntheticClickType::OneFingerTap));
         },
         [&](TouchGestureController::ContextMenuEvent&) {
             // FIXME: Generate contextmenuevent without accidentally generating mouseup/mousedown events
@@ -338,9 +359,11 @@ Ref<WebContextMenuProxy> PageClientImpl::createContextMenuProxy(WebPageProxy& pa
 }
 #endif
 
-RefPtr<WebColorPicker> PageClientImpl::createColorPicker(WebPageProxy&, const WebCore::Color& intialColor, const WebCore::IntRect&, ColorControlSupportsAlpha supportsAlpha, Vector<WebCore::Color>&&, std::optional<WebCore::FrameIdentifier>)
+RefPtr<WebColorPicker> PageClientImpl::createColorPicker(WebPageProxy& page, const WebCore::Color&, ColorControlSupportsAlpha supportsAlpha, Vector<WebCore::Color>&&, std::optional<WebCore::FrameIdentifier> frameID)
 {
-    return nullptr;
+    if (!m_view.client().isGLibBasedAPI())
+        return nullptr;
+    return WebKitColorChooser::create(m_view, page, supportsAlpha, frameID);
 }
 
 RefPtr<WebDataListSuggestionsDropdown> PageClientImpl::createDataListSuggestionsDropdown(WebPageProxy&)
@@ -560,7 +583,12 @@ void PageClientImpl::requestDOMPasteAccess(WebCore::DOMPasteAccessCategory, WebC
                 }
             }
         }
-        // FIXME: add WebKitClipboardPermissionRequest support.
+
+        if (m_view.client().isGLibBasedAPI()) {
+            GRefPtr<WebKitClipboardPermissionRequest> request = adoptGRef(webkitClipboardPermissionRequestCreate(WTF::move(completionHandler)));
+            static_cast<WebKitWebViewClient&>(m_view.client()).requestClipboardPermission(request.get());
+            return;
+        }
     }
 #endif
     completionHandler(WebCore::DOMPasteAccessResponse::DeniedForGesture);

@@ -114,10 +114,10 @@ public:
         return m_hash;
     }
 
-    static unsigned NODELETE computeHash(std::span<const Ref<AccessCase>>);
+    NODELETE static unsigned computeHash(std::span<const Ref<AccessCase>>);
 
     void addGCAwareWatchpoint();
-    void NODELETE addedToSharedJITStubSet();
+    NODELETE void addedToSharedJITStubSet();
 
     Watchpoints& watchpoints() LIFETIME_BOUND { return m_watchpoints; }
     WatchpointSet& watchpointSet() { return *m_watchpointSet.get(); }
@@ -149,7 +149,8 @@ public:
             m_owners.remove(codeBlock);
     }
 
-    bool visitWeakImpl(VM&);
+    bool reconcileWeakReferencesAtGCEndImpl(VM&);
+    bool hasDeadWeakReferenceAtGCEndImpl(VM&) const;
 
 protected:
     void observeZeroRefCountImpl();
@@ -157,7 +158,7 @@ protected:
 
 private:
     VM& m_vm;
-    FixedVector<Ref<AccessCase>> m_cases;
+    const FixedVector<Ref<AccessCase>> m_cases;
     FixedVector<StructureID> m_weakStructures;
     RefPtr<WatchpointSet> m_watchpointSet;
     HashCountedSet<CodeBlock*> m_owners;
@@ -173,8 +174,9 @@ public:
 
     MarkingGCAwareJITStubRoutine(Type, const MacroAssemblerCodeRef<JITStubRoutinePtrTag>&, VM&, FixedVector<Ref<AccessCase>>&&, FixedVector<StructureID>&&, JSCell* owner, const Vector<JSCell*>&, Vector<std::unique_ptr<OptimizingCallLinkInfo>, 16>&&, bool isCodeImmutable);
 
-    bool visitWeakImpl(VM&);
-    CallLinkInfo* NODELETE callLinkInfoAtImpl(const ConcurrentJSLocker&, unsigned);
+    bool reconcileWeakReferencesAtGCEndImpl(VM&);
+    bool hasDeadWeakReferenceAtGCEndImpl(VM&) const;
+    NODELETE CallLinkInfo* callLinkInfoAtImpl(const ConcurrentJSLocker&, unsigned);
 
 protected:
     template<typename Visitor> void markRequiredObjectsInternalImpl(Visitor&);
@@ -207,8 +209,6 @@ private:
         m_codeOriginPool = nullptr;
 #endif
     }
-
-    void observeZeroRefCountImpl();
 
     CodeBlock* m_codeBlockWithExceptionHandler;
 #if ENABLE(DFG_JIT)

@@ -25,27 +25,14 @@
 
 #pragma once
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
-#include <WebCore/WebGPUCullMode.h>
-#include <WebCore/WebGPUFrontFace.h>
-#include <WebCore/WebGPUIndexFormat.h>
-#include <WebCore/WebGPUIntegralTypes.h>
-#include <WebCore/WebGPUPrimitiveTopology.h>
-#include <optional>
+#include <WebCore/WebGPUCppAPI.h>
 
 namespace WebKit::WebGPU {
 
-struct PrimitiveState {
-    WebCore::WebGPU::PrimitiveTopology topology { WebCore::WebGPU::PrimitiveTopology::TriangleList };
-    std::optional<WebCore::WebGPU::IndexFormat> stripIndexFormat;
-    WebCore::WebGPU::FrontFace frontFace { WebCore::WebGPU::FrontFace::CCW };
-    WebCore::WebGPU::CullMode cullMode { WebCore::WebGPU::CullMode::None };
-
-    // Requires "depth-clip-control" feature.
-    bool unclippedDepth;
-};
+using PrimitiveState = ::WebGPU::PrimitiveState;
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

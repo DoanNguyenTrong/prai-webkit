@@ -14,6 +14,7 @@
 
 #include "common/PackedEnums.h"
 #include "common/angleutils.h"
+#include "common/span.h"
 #include "common/unsafe_buffers.h"
 #include "test_utils/MultiThreadSteps.h"
 #include "test_utils/gl_raii.h"
@@ -61,11 +62,15 @@ void GL_APIENTRY SetBlob(const void *key,
 {
     TestUserData *data = reinterpret_cast<TestUserData *>(const_cast<void *>(userParam));
 
-    std::vector<uint8_t> keyVec(keySize);
-    ANGLE_UNSAFE_TODO(memcpy(keyVec.data(), key, keySize));
-
-    std::vector<uint8_t> valueVec(valueSize);
-    ANGLE_UNSAFE_TODO(memcpy(valueVec.data(), value, valueSize));
+    // SAFETY: The signature of this callback is imposed by GL_ANGLE_blob_cache
+    // (GLSETBLOBPROCANGLE) and can't be changed. Its contract guarantees `key`
+    // points to `keySize` bytes and `value` points to `valueSize` bytes.
+    const uint8_t *keyBytes   = static_cast<const uint8_t *>(key);
+    const uint8_t *valueBytes = static_cast<const uint8_t *>(value);
+    std::vector<uint8_t> keyVec =
+        ANGLE_UNSAFE_BUFFERS(std::vector<uint8_t>(keyBytes, keyBytes + keySize));
+    std::vector<uint8_t> valueVec =
+        ANGLE_UNSAFE_BUFFERS(std::vector<uint8_t>(valueBytes, valueBytes + valueSize));
 
     data->cache[keyVec] = valueVec;
 
@@ -80,11 +85,15 @@ void GL_APIENTRY SetCorruptedBlob(const void *key,
 {
     TestUserData *data = reinterpret_cast<TestUserData *>(const_cast<void *>(userParam));
 
-    std::vector<uint8_t> keyVec(keySize);
-    ANGLE_UNSAFE_TODO(memcpy(keyVec.data(), key, keySize));
-
-    std::vector<uint8_t> valueVec(valueSize);
-    ANGLE_UNSAFE_TODO(memcpy(valueVec.data(), value, valueSize));
+    // SAFETY: The signature of this callback is imposed by GL_ANGLE_blob_cache
+    // (GLSETBLOBPROCANGLE) and can't be changed. Its contract guarantees `key`
+    // points to `keySize` bytes and `value` points to `valueSize` bytes.
+    const uint8_t *keyBytes   = static_cast<const uint8_t *>(key);
+    const uint8_t *valueBytes = static_cast<const uint8_t *>(value);
+    std::vector<uint8_t> keyVec =
+        ANGLE_UNSAFE_BUFFERS(std::vector<uint8_t>(keyBytes, keyBytes + keySize));
+    std::vector<uint8_t> valueVec =
+        ANGLE_UNSAFE_BUFFERS(std::vector<uint8_t>(valueBytes, valueBytes + valueSize));
 
     // Corrupt the data
     ++valueVec[valueVec.size() / 2];
@@ -106,8 +115,15 @@ GLsizeiptr GL_APIENTRY GetBlob(const void *key,
 {
     TestUserData *data = reinterpret_cast<TestUserData *>(const_cast<void *>(userParam));
 
-    std::vector<uint8_t> keyVec(keySize);
-    ANGLE_UNSAFE_TODO(memcpy(keyVec.data(), key, keySize));
+    // SAFETY: The signature of this callback is imposed by GL_ANGLE_blob_cache
+    // (GLGETBLOBPROCANGLE) and can't be changed. Its contract guarantees `key`
+    // points to `keySize` bytes and `value` points to a writable buffer of
+    // `valueSize` bytes.
+    const uint8_t *keyBytes = static_cast<const uint8_t *>(key);
+    std::vector<uint8_t> keyVec =
+        ANGLE_UNSAFE_BUFFERS(std::vector<uint8_t>(keyBytes, keyBytes + keySize));
+    const Span<uint8_t> valueBytes =
+        ANGLE_UNSAFE_BUFFERS(Span(static_cast<uint8_t *>(value), static_cast<size_t>(valueSize)));
 
     auto entry = data->cache.find(keyVec);
     if (entry == data->cache.end())
@@ -125,7 +141,7 @@ GLsizeiptr GL_APIENTRY GetBlob(const void *key,
 
     if (entry->second.size() <= static_cast<size_t>(valueSize))
     {
-        ANGLE_UNSAFE_TODO(memcpy(value, entry->second.data(), entry->second.size()));
+        valueBytes.copy_prefix_from(Span(entry->second));
         data->cacheOpResult = CacheOpResult::GetSuccess;
     }
     else
@@ -397,8 +413,7 @@ void main() {
     }
 }
 
-// Checks that the shader cache, which is used when this extension is available, is working
-// properly.
+// Check that cached shaders remain usable after the compiler and its resources are recreated.
 TEST_P(BlobCacheTest, ShaderCacheFunctional)
 {
     ANGLE_SKIP_TEST_IF(!getEGLWindow()->isFeatureEnabled(Feature::CacheCompiledShader));
@@ -448,12 +463,34 @@ void main()
     data.cacheOpResult = CacheOpResult::ValueNotSet;
     glDeleteShader(shaderID);
 
-    // Compile the first shader again, which should still reside in the cache
+    // Release the compiler so the next compilation recreates it and its built-in resources.
+    // All shaders have been deleted, so none retain the old compiler.
+    glReleaseShaderCompiler();
+    ASSERT_GL_NO_ERROR();
+
+    // The same source and configuration must still produce a key that hits the shader cache.
     shaderID = CompileShader(GL_VERTEX_SHADER, kVertexShaderSrc);
     ASSERT_TRUE(shaderID != 0);
     EXPECT_EQ(CacheOpResult::GetSuccess, data.cacheOpResult);
     data.cacheOpResult = CacheOpResult::ValueNotSet;
+
+    GLProgram program;
+    glAttachShader(program, shaderID);
     glDeleteShader(shaderID);
+
+    shaderID = CompileShader(GL_FRAGMENT_SHADER, kFragmentShaderSrc);
+    ASSERT_TRUE(shaderID != 0);
+    EXPECT_EQ(CacheOpResult::GetSuccess, data.cacheOpResult);
+    glAttachShader(program, shaderID);
+    glDeleteShader(shaderID);
+
+    ASSERT_TRUE(LinkAttachedProgram(program));
+    GLint colorLocation = glGetAttribLocation(program, "aTest");
+    ASSERT_NE(-1, colorLocation);
+    glVertexAttrib4f(colorLocation, 1, 0, 0, 1);
+    drawQuad(program, "aPosition", 0.5f);
+    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::red);
+    ASSERT_GL_NO_ERROR();
 }
 
 // Makes sure ANGLE recovers from corrupted cache.
@@ -592,29 +629,31 @@ ANGLE_INSTANTIATE_TEST(BlobCacheTest,
                        ES2_OPENGLES(),
                        ES2_METAL(),
                        ES3_METAL(),
+                       ES2_WEBGPU(),
+                       ES3_WEBGPU(),
                        // Note: For the Vulkan backend, disable reads and writes for the global
                        // pipeline cache, so it does not interfere with the test's expectations of
                        // when the cache should and shouldn't be hit.
                        ES2_VULKAN()
                            .enable(Feature::DisablePipelineCacheLoadForTesting)
-                           .disable(Feature::SyncMonolithicPipelinesToBlobCache),
+                           .disable(Feature::SyncGlobalPipelineCacheToBlobCache),
                        ES3_VULKAN_SWIFTSHADER()
                            .enable(Feature::DisablePipelineCacheLoadForTesting)
-                           .disable(Feature::SyncMonolithicPipelinesToBlobCache),
+                           .disable(Feature::SyncGlobalPipelineCacheToBlobCache),
                        ES3_VULKAN()
                            .enable(Feature::DisablePipelineCacheLoadForTesting)
-                           .disable(Feature::SyncMonolithicPipelinesToBlobCache),
+                           .disable(Feature::SyncGlobalPipelineCacheToBlobCache),
                        ES2_VULKAN_SWIFTSHADER()
                            .enable(Feature::DisablePipelineCacheLoadForTesting)
-                           .disable(Feature::SyncMonolithicPipelinesToBlobCache),
+                           .disable(Feature::SyncGlobalPipelineCacheToBlobCache),
                        ES2_VULKAN_SWIFTSHADER()
                            .enable(Feature::EnableParallelCompileAndLink)
                            .enable(Feature::DisablePipelineCacheLoadForTesting)
-                           .disable(Feature::SyncMonolithicPipelinesToBlobCache),
+                           .disable(Feature::SyncGlobalPipelineCacheToBlobCache),
                        ES3_VULKAN()
                            .enable(Feature::EnableParallelCompileAndLink)
                            .enable(Feature::DisablePipelineCacheLoadForTesting)
-                           .disable(Feature::SyncMonolithicPipelinesToBlobCache));
+                           .disable(Feature::SyncGlobalPipelineCacheToBlobCache));
 
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(BlobCacheInternalRejectionTest);
 ANGLE_INSTANTIATE_TEST(BlobCacheInternalRejectionTest,

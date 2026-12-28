@@ -29,12 +29,11 @@
 #if ENABLE(CONTENT_EXTENSIONS)
 
 #include "MutableRangeList.h"
+#include <wtf/Borrow.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
 
-namespace WebCore {
-
-namespace ContentExtensions {
+namespace WebCore::ContentExtensions {
 
 class DFAMerger {
     typedef MutableRangeList<signed char, uint64_t, 128> CombinedTransitionsMutableRangeList;
@@ -46,19 +45,19 @@ class DFAMerger {
 
     template<WhichDFA whichDFA>
     struct TargetConverter {
-        uint64_t NODELETE convert(uint32_t target)
+        NODELETE uint64_t convert(uint32_t target)
         {
             uint64_t value = 0xffffffffffffffff;
             extend(value, target);
             return value;
         }
 
-        void NODELETE extend(uint64_t& destination, uint32_t target)
+        NODELETE void extend(uint64_t& destination, uint32_t target)
         {
             setHalfSignature(destination, target);
         }
     private:
-        void NODELETE setHalfSignature(uint64_t& signature, uint32_t value)
+        NODELETE void setHalfSignature(uint64_t& signature, uint32_t value)
         {
             unsigned shiftAmount = (whichDFA == WhichDFA::A) ? 32 : 0;
             uint64_t mask = static_cast<uint64_t>(0xffffffff) << (32 - shiftAmount);
@@ -82,6 +81,8 @@ public:
         getOrCreateCombinedNode(rootSignature);
 
         CombinedTransitionsMutableRangeList combinedTransitions;
+        Borrow nodesA { m_dfaA.nodes };
+        Borrow nodesB { m_dfaB.nodes };
         while (!m_unprocessedNodes.isEmpty()) {
             combinedTransitions.clear();
 
@@ -89,7 +90,7 @@ public:
 
             uint32_t indexA = extractIndexA(unprocessedNode);
             if (indexA != invalidNodeIndex) {
-                const DFANode& nodeA = m_dfaA.nodes[indexA];
+                const DFANode& nodeA = nodesA[indexA];
                 auto transitionsA = nodeA.transitions(m_dfaA);
                 TargetConverter<WhichDFA::A> converterA;
                 combinedTransitions.extend(transitionsA.begin(), transitionsA.end(), converterA);
@@ -97,7 +98,7 @@ public:
 
             uint32_t indexB = extractIndexB(unprocessedNode);
             if (indexB != invalidNodeIndex) {
-                const DFANode& nodeB = m_dfaB.nodes[indexB];
+                const DFANode& nodeB = nodesB[indexB];
                 auto transitionsB = nodeB.transitions(m_dfaB);
                 TargetConverter<WhichDFA::B> converterB;
                 combinedTransitions.extend(transitionsB.begin(), transitionsB.end(), converterB);
@@ -113,8 +114,7 @@ public:
             unsigned transitionsLength = transitionsEnd - transitionsStart;
 
             uint32_t sourceNodeId = m_nodeMapping.get(unprocessedNode);
-            DFANode& dfaSourceNode = m_output.nodes[sourceNodeId];
-            dfaSourceNode.setTransitions(transitionsStart, static_cast<uint8_t>(transitionsLength));
+            borrow(m_output.nodes)[sourceNodeId].setTransitions(transitionsStart, static_cast<uint8_t>(transitionsLength));
         }
         return m_output;
     }
@@ -122,17 +122,17 @@ public:
 private:
     uint32_t invalidNodeIndex = 0xffffffff;
 
-    static uint64_t NODELETE signatureForIndices(uint32_t aIndex, uint32_t bIndex)
+    NODELETE static uint64_t signatureForIndices(uint32_t aIndex, uint32_t bIndex)
     {
         return static_cast<uint64_t>(aIndex) << 32 | bIndex;
     }
 
-    static uint32_t NODELETE extractIndexA(uint64_t signature)
+    NODELETE static uint32_t extractIndexA(uint64_t signature)
     {
         return static_cast<uint32_t>(signature >> 32);
     }
 
-    static uint32_t NODELETE extractIndexB(uint64_t signature)
+    NODELETE static uint32_t extractIndexB(uint64_t signature)
     {
         return static_cast<uint32_t>(signature);
     }
@@ -151,20 +151,24 @@ private:
         uint32_t indexA = extractIndexA(newNodeSignature);
         uint32_t indexB = extractIndexB(newNodeSignature);
 
-        HashSet<uint64_t, DefaultHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>> actions;
+        HashSet<uint64_t> actions;
         if (indexA != invalidNodeIndex) {
-            const DFANode& node = m_dfaA.nodes[indexA];
+            Borrow actionsA { m_dfaA.actions };
+            Borrow nodesA { m_dfaA.nodes };
+            const DFANode& node = nodesA[indexA];
             uint32_t actionsStart = node.actionsStart();
             uint32_t actionsEnd = actionsStart + node.actionsLength();
             for (uint32_t i = actionsStart; i < actionsEnd; ++i)
-                actions.add(m_dfaA.actions[i]);
+                actions.add(actionsA[i]);
         }
         if (indexB != invalidNodeIndex) {
-            const DFANode& node = m_dfaB.nodes[indexB];
+            Borrow actionsB { m_dfaB.actions };
+            Borrow nodesB { m_dfaB.nodes };
+            const DFANode& node = nodesB[indexB];
             uint32_t actionsStart = node.actionsStart();
             uint32_t actionsEnd = actionsStart + node.actionsLength();
             for (uint32_t i = actionsStart; i < actionsEnd; ++i)
-                actions.add(m_dfaB.actions[i]);
+                actions.add(actionsB[i]);
         }
 
         uint32_t actionsStart = m_output.actions.size();
@@ -180,7 +184,7 @@ private:
     const DFA& m_dfaA;
     const DFA& m_dfaB;
     DFA m_output;
-    HashMap<uint64_t, uint32_t, DefaultHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>> m_nodeMapping;
+    HashMap<uint64_t, uint32_t> m_nodeMapping;
     Vector<uint64_t, 0, ContentExtensionsOverflowHandler> m_unprocessedNodes;
 };
 
@@ -191,14 +195,14 @@ void DFACombiner::combineDFAs(unsigned minimumSize, NOESCAPE const Function<void
 
     for (unsigned i = m_dfas.size(); i--;) {
         if (m_dfas[i].graphSize() > minimumSize) {
-            handler(WTF::move(m_dfas[i]));
+            handler(WTF::move(borrow(m_dfas)[i]));
             m_dfas.removeAt(i);
         }
     }
 
     while (!m_dfas.isEmpty()) {
         if (m_dfas.size() == 1) {
-            handler(WTF::move(m_dfas.first()));
+            handler(m_dfas.takeLast());
             return;
         }
 
@@ -220,8 +224,6 @@ void DFACombiner::combineDFAs(unsigned minimumSize, NOESCAPE const Function<void
     }
 }
 
-}
-
-} // namespace WebCore
+} // namespace WebCore::ContentExtensions
 
 #endif

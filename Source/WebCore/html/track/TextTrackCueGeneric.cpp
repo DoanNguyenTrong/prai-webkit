@@ -84,11 +84,11 @@ void TextTrackCueGenericBoxElement::applyCSSProperties()
 
     Ref cueElement = cue->element();
     if (cue->foregroundColor().isValid())
-        cueElement->setInlineStyleProperty(CSSPropertyColor, serializationForHTML(cue->foregroundColor()));
+        cueElement->setInlineStyleProperty(CSSPropertyID::Color, serializationForHTML(cue->foregroundColor()));
     if (cue->highlightColor().isValid())
-        cueElement->setInlineStyleProperty(CSSPropertyBackgroundColor, serializationForHTML(cue->highlightColor()));
+        cueElement->setInlineStyleProperty(CSSPropertyID::BackgroundColor, serializationForHTML(cue->highlightColor()));
     if (cue->backgroundColor().isValid())
-        setInlineStyleProperty(CSSPropertyBackgroundColor, serializationForHTML(cue->backgroundColor()));
+        setInlineStyleProperty(CSSPropertyID::BackgroundColor, serializationForHTML(cue->backgroundColor()));
 }
 
 Ref<TextTrackCueGeneric> TextTrackCueGeneric::create(ScriptExecutionContext& context, const MediaTime& start, const MediaTime& end, const String& content)
@@ -185,17 +185,17 @@ void TextTrackCueGeneric::toJSON(JSON::Object& object) const
     VTTCue::toJSON(object);
 
     if (m_foregroundColor.isValid())
-        object.setString("foregroundColor"_s, serializationForHTML(m_foregroundColor));
+        object.setString("foregroundColor"_s, serializationForHTML(m_foregroundColor).impl());
     if (m_backgroundColor.isValid())
-        object.setString("backgroundColor"_s, serializationForHTML(m_backgroundColor));
+        object.setString("backgroundColor"_s, serializationForHTML(m_backgroundColor).impl());
     if (m_highlightColor.isValid())
-        object.setString("highlightColor"_s, serializationForHTML(m_highlightColor));
+        object.setString("highlightColor"_s, serializationForHTML(m_highlightColor).impl());
     if (m_baseFontSizeRelativeToVideoHeight)
         object.setDouble("relativeFontSize"_s, m_baseFontSizeRelativeToVideoHeight);
     if (m_fontSizeMultiplier)
         object.setDouble("fontSizeMultiplier"_s, m_fontSizeMultiplier);
     if (!m_fontName.isEmpty())
-        object.setString("font"_s, m_fontName);
+        object.setString("font"_s, m_fontName.impl());
     object.setString("preventLineWrapping"_s, m_preventLineWrapping ? "true"_s : "false"_s);
 }
 

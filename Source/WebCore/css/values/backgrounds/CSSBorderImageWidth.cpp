@@ -29,8 +29,7 @@
 #include "CSSPrimitiveNumericTypes+Serialization.h"
 #include "CSSUnevaluatedCalc.h"
 
-namespace WebCore {
-namespace CSS {
+namespace WebCore::CSS {
 
 bool BorderImageWidthValue::isLength() const
 {
@@ -40,7 +39,7 @@ bool BorderImageWidthValue::isLength() const
 
     return WTF::switchOn(*lengthPercentage,
         [](const LengthPercentage::Calc& calc) {
-            return calc.primitiveType() == CSSUnitType::CSS_PX;
+            return calc.primitiveType() == CSSUnitType::Px;
         },
         [](const LengthPercentage::Raw& raw) {
             return raw.unit != CSS::PercentageUnit::Percentage;
@@ -68,5 +67,4 @@ void Serialize<BorderImageWidth>::operator()(StringBuilder& builder, const Seria
     CSS::serializationForCSS(builder, context, value.values);
 }
 
-} // namespace CSS
-} // namespace WebCore
+} // namespace WebCore::CSS

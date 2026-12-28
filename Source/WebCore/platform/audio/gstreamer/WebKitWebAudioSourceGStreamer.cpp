@@ -73,6 +73,8 @@ struct _WebKitWebAudioSrcPrivate {
     size_t framesToPull;
     guint bufferSize;
 
+    std::atomic<bool> isSilent { false };
+
     GRefPtr<GstTask> task;
     GRecMutex mutex;
 
@@ -217,7 +219,7 @@ static void webKitWebAudioSrcConstructed(GObject* object)
 
     static Atomic<uint32_t> taskId;
     auto taskName = makeString("webaudioSrcTask"_s, taskId.exchangeAdd(1));
-    gst_object_set_name(GST_OBJECT_CAST(priv->task.get()), taskName.ascii().data());
+    gst_object_set_name(GST_OBJECT_CAST(priv->task.get()), makeUTF8CString(taskName).legacyCStringPointer());
 
     priv->source = makeGStreamerElement("appsrc"_s, "webaudioSrc"_s);
 
@@ -339,6 +341,14 @@ static void webKitWebAudioSrcRenderAndPushFrames(const GRefPtr<GstElement>& elem
 
     GST_BUFFER_TIMESTAMP(buffer.get()) = timestamp;
     GST_BUFFER_DURATION(buffer.get()) = duration;
+
+    // Keep processing the graph the exact same way but output silence if the
+    // sinkId is `{ type: "none" }`.
+    if (priv->isSilent.load()) {
+        GstMappedBuffer mappedBuffer(buffer.get(), GST_MAP_WRITE);
+        if (mappedBuffer)
+            zeroSpan(mappedBuffer.mutableSpan<uint8_t>());
+    }
 
     // Leak the buffer ref, because gst_app_src_push_buffer steals it.
     GstFlowReturn ret = gst_app_src_push_buffer(GST_APP_SRC(priv->source.get()), buffer.leakRef());
@@ -482,6 +492,11 @@ void webkitWebAudioSourceSetDispatchToRenderThreadFunction(WebKitWebAudioSrc* sr
 {
     Locker locker { src->priv->dispatchToRenderThreadLock };
     src->priv->dispatchToRenderThreadFunction = WTF::move(function);
+}
+
+void webkitWebAudioSourceSetSilent(WebKitWebAudioSrc* src, bool isSilent)
+{
+    src->priv->isSilent.store(isSilent);
 }
 
 size_t webkitWebAudioSourceFramesPerBuffer()

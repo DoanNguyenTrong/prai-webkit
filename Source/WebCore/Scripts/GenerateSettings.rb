@@ -31,7 +31,8 @@ require 'yaml'
 options = { 
   :outputDirectory => nil,
   :templates => [],
-  :settingsFiles => []
+  :settingsFiles => [],
+  :writeIfChanged => false
 }
 optparse = OptionParser.new do |opts|
   opts.banner = "Usage: #{File.basename($0)} [--outputDir <output>] --template <input> [--template <file>...] <settings> [<settings>...]"
@@ -40,6 +41,7 @@ optparse = OptionParser.new do |opts|
 
   opts.on("--outputDir output", "directory to generate file in") { |output| options[:outputDirectory] = output }
   opts.on("--template input", "template to use for generation (may be specified multiple times)") { |template| options[:templates] << template }
+  opts.on("--write-if-changed", "do not rewrite output files whose contents did not change") { options[:writeIfChanged] = true }
 end
 
 optparse.parse!
@@ -56,6 +58,47 @@ end
 
 FileUtils.mkdir_p(options[:outputDirectory])
 
+# Keep in sync with GeneratePreferences.rb, which validates this shape.
+FRONTENDS = %w{ WebKitLegacy WebKit WebCore }
+
+# "defaultValue" is the value shared by every frontend the preference is in,
+# either directly or as a map of build conditions ending in "default". A frontend
+# is listed under it only where its value differs.
+def defaultValueFor(name, options, frontend)
+  specification = options["defaultValue"]
+  if specification.nil?
+    puts "ERROR: #{name}: \"defaultValue\" is required and cannot be empty."
+    exit(-1)
+  end
+  return { "default" => specification } if !specification.is_a?(Hash)
+
+  value = specification.fetch(frontend, specification.reject { |key, _| FRONTENDS.include?(key) })
+  value.is_a?(Hash) ? value : { "default" => value }
+end
+
+PREFERENCES_FILE_NAMES = %w{ UnifiedWebPreferences.yaml WebPreferencesAdditions.yaml }
+
+SETTINGS_KEYS = %w{
+  comment condition defaultValue disableInLockdownMode inspectorOverride refinedType
+  status type webcoreExcludeFromInternalSettings webcoreGetter webcoreImplementation
+  webcoreName webcoreOnChange
+}
+
+def validate(path, parsed)
+  failed = false
+  parsed.each do |name, options|
+    (options.keys - SETTINGS_KEYS).each do |key|
+      puts "ERROR: #{path}: #{name}: \"#{key}\" is not a known key."
+      failed = true
+    end
+    if options["defaultValue"].is_a?(Hash) && !(options["defaultValue"].keys & FRONTENDS).empty?
+      puts "ERROR: #{path}: #{name}: \"defaultValue\" must not name frontends, these settings are WebCore only."
+      failed = true
+    end
+  end
+  exit(-1) if failed
+end
+
 def load(path)
   parsed = begin
     YAML.load_file(path)
@@ -63,6 +106,8 @@ def load(path)
     puts "ERROR: Could not parse input file: #{e.message}"
     exit(-1)
   end
+
+  return {} if !parsed
 
   previousName = nil
   parsed.keys.each do |name|
@@ -72,6 +117,8 @@ def load(path)
     end
     previousName = name
   end
+
+  validate(path, parsed) unless PREFERENCES_FILE_NAMES.include?(File.basename(path))
 
   parsed
 end
@@ -96,7 +143,7 @@ class Setting
     @options = options
     @type = options["refinedType"] || options["type"]
     @status = options["status"]
-    @defaultValues = options["defaultValue"]["WebCore"]
+    @defaultValues = defaultValueFor(name, options, "WebCore")
     @excludeFromInternalSettings = options["webcoreExcludeFromInternalSettings"] || false
     @disableInLockdownMode = options["disableInLockdownMode"] || false
     @condition = options["condition"]
@@ -150,11 +197,7 @@ class Setting
   end
 
   def hasComplexSetter?
-    @onChange != nil
-  end
-
-  def hasComplexGetter?
-    hasInspectorOverride?
+    @onChange != nil || hasInspectorOverride?
   end
 
   def setterFunctionName
@@ -194,8 +237,6 @@ class Conditional
   attr_accessor :boolSettingsNeedingImplementation
   attr_accessor :nonBoolSettings
   attr_accessor :nonBoolSettingsNeedingImplementation
-  attr_accessor :settingsWithComplexGetters
-  attr_accessor :settingsWithComplexGettersNeedingImplementation
   attr_accessor :settingsWithComplexSetters
   attr_accessor :settingsWithComplexSettersNeedingImplementation
 
@@ -210,9 +251,6 @@ class Conditional
   
     @nonBoolSettings = @settings.reject { |setting| setting.type == "bool" }
     @nonBoolSettingsNeedingImplementation = @nonBoolSettings.reject { |setting| setting.customImplementation }
-
-    @settingsWithComplexGetters = @settings.select { |setting| setting.hasComplexGetter? }
-    @settingsWithComplexGettersNeedingImplementation = @settingsWithComplexGetters.reject { |setting| setting.customImplementation }
 
     @settingsWithComplexSetters = @settings.select { |setting| setting.hasComplexSetter? }
     @settingsWithComplexSettersNeedingImplementation = @settingsWithComplexSetters.reject { |setting| setting.customImplementation }
@@ -258,13 +296,21 @@ class Settings
     settingsByName = {}
     globalSettingsByName = {}
     settingsFiles.each do |file|
-      parsedSettings = load(file).each do |name, options|
-        # An empty "webcoreBinding" entry indicates this preference uses the default, which is bound to Settings.
-        if !options["webcoreBinding"]
-          settingsByName[name] = Setting.new(name, options)
-        elsif options["webcoreBinding"] == "DeprecatedGlobalSettings"
-          globalSettingsByName[name] = Setting.new(name, options)
+      load(file).each do |name, options|
+        # Preferences excluded from WebCore have no Settings member at all, and the
+        # deprecated globals are declared by hand in DeprecatedGlobalSettings.h.
+        if options["webcoreDeprecatedGlobalSettings"]
+          target = globalSettingsByName
+        elsif !(options["excludeFrom"] || []).include?("WebCore")
+          target = settingsByName
+        else
+          next
         end
+        if target.key?(name)
+          puts "ERROR: #{file}: #{name} is already defined, and the later definition would silently win."
+          exit(-1)
+        end
+        target[name] = Setting.new(name, options)
       end
     end
 
@@ -273,7 +319,7 @@ class Settings
     @unstableGlobalFeatures = globalSettingsByName.values.reject(&:stableFeature?)
   end
 
-  def renderTemplate(template, outputDirectory)
+  def renderTemplate(template, outputDirectory, writeIfChanged)
     file = File.join(outputDirectory, File.basename(template, ".erb"))
 
     if ERB.instance_method(:initialize).parameters.assoc(:key) # Ruby 2.6+
@@ -283,6 +329,7 @@ class Settings
     end
     erb.filename = template
     output = erb.result(binding)
+    return if writeIfChanged && File.exist?(file) && File.read(file) == output
     File.open(file, "w+") do |f|
       f.write(output)
     end
@@ -292,5 +339,5 @@ end
 settings = Settings.new(options[:settingsFiles])
 
 options[:templates].each do |template|
-  settings.renderTemplate(template, options[:outputDirectory])
+  settings.renderTemplate(template, options[:outputDirectory], options[:writeIfChanged])
 end

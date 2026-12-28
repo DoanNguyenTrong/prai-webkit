@@ -34,6 +34,7 @@
 #include "FrameDestructionObserverInlines.h"
 #include "HTMLLinkElement.h"
 #include "HTMLStyleElement.h"
+#include "LocalFrame.h"
 #include "ProcessingInstruction.h"
 #include "SVGStyleElement.h"
 #include "Settings.h"
@@ -63,7 +64,7 @@ ExtensionStyleSheets::ExtensionStyleSheets(Document& document)
 
 ExtensionStyleSheets::~ExtensionStyleSheets() = default;
 
-static Ref<CSSStyleSheet> createExtensionsStyleSheet(Document& document, URL url, const String& text, UserStyleLevel level)
+static Ref<CSSStyleSheet> createExtensionsStyleSheet(Document& document, const URL& url, const String& text, UserStyleLevel level)
 {
     auto contents = StyleSheetContents::create(url.string(), CSSParserContext(document, url));
     auto styleSheet = CSSStyleSheet::create(contents.get(), document, true);
@@ -96,7 +97,7 @@ void ExtensionStyleSheets::clearPageUserSheet()
 {
     if (m_pageUserSheet) {
         m_pageUserSheet = nullptr;
-        m_document->styleScope().didChangeExtensionStyleSheets();
+        protect(m_document->styleScope())->didChangeExtensionStyleSheets();
     }
 }
 
@@ -104,7 +105,7 @@ void ExtensionStyleSheets::updatePageUserSheet()
 {
     clearPageUserSheet();
     if (pageUserSheet())
-        m_document->styleScope().didChangeExtensionStyleSheets();
+        protect(m_document->styleScope())->didChangeExtensionStyleSheets();
 }
 
 const Vector<Ref<CSSStyleSheet>>& ExtensionStyleSheets::injectedUserStyleSheets() const
@@ -134,10 +135,10 @@ void ExtensionStyleSheets::updateInjectedStyleSheetCache() const
     if (!owningPage)
         return;
 
-    auto addStyleSheet = [&](const UserStyleSheet& userStyleSheet) {
-        Ref sheet = createExtensionsStyleSheet(document, userStyleSheet.url(), userStyleSheet.source(), userStyleSheet.level());
+    auto addStyleSheet = [&](const URL& url, const String& source, UserStyleLevel level) {
+        Ref sheet = createExtensionsStyleSheet(document, url, source, level);
 
-        m_injectedStyleSheetToSource.set(sheet.copyRef(), userStyleSheet.source());
+        m_injectedStyleSheetToSource.set(sheet.copyRef(), source);
 
         if (sheet->contents().isUserStyleSheet())
             m_injectedUserStyleSheets.append(WTF::move(sheet));
@@ -145,42 +146,42 @@ void ExtensionStyleSheets::updateInjectedStyleSheetCache() const
             m_injectedAuthorStyleSheets.append(WTF::move(sheet));
     };
 
-    for (const auto& userStyleSheet : m_pageSpecificStyleSheets)
-        addStyleSheet(userStyleSheet);
+    auto shouldInjectStyleSheet = [&](const UserStyleSheet& userStyleSheet) {
+        RefPtr frame = document->frame();
+        if (userStyleSheet.injectedFrames() == UserContentInjectedFrames::InjectInTopFrameOnly && frame && !frame->isMainFrame())
+            return false;
+
+        auto url = UserContentURLPattern::urlForMatching(document, userStyleSheet.matchParentFrame());
+        return UserContentURLPattern::matchesPatterns(url, userStyleSheet.allowlist(), userStyleSheet.blocklist());
+    };
+
+    for (const auto& userStyleSheet : m_pageSpecificStyleSheets) {
+        if (shouldInjectStyleSheet(userStyleSheet))
+            addStyleSheet(userStyleSheet.url(), userStyleSheet.source(), userStyleSheet.level());
+    }
 
     RefPtr frame = document->frame();
     RefPtr userContentProvider = frame ? frame->userContentProvider() : nullptr;
 
+    auto shouldApplyPageScopedStyleSheet = [&](const UserStyleSheet& userStyleSheet) {
+        // A page-scoped sheet is injected once into the page's current documents, so later ones need it applied again.
+        if (!userStyleSheet.persistsAcrossDocuments() || userStyleSheet.pageID() != owningPage->identifier())
+            return false;
+
+        // The document already has it, so skip.
+        return !m_pageSpecificStyleSheets.containsIf([&](auto& pageSpecificStyleSheet) {
+            return pageSpecificStyleSheet.url() == userStyleSheet.url();
+        });
+    };
+
     userContentProvider->forEachUserStyleSheet([&](const UserStyleSheet& userStyleSheet) {
-        if (userStyleSheet.pageID())
+        if (userStyleSheet.pageID() && !shouldApplyPageScopedStyleSheet(userStyleSheet))
             return;
 
-        if (userStyleSheet.injectedFrames() == UserContentInjectedFrames::InjectInTopFrameOnly && document->ownerElement())
+        if (!shouldInjectStyleSheet(userStyleSheet))
             return;
 
-        auto url = document->url();
-
-        if (RefPtr parentDocument = document->parentDocument()) {
-            switch (userStyleSheet.matchParentFrame()) {
-            case UserContentMatchParentFrame::ForOpaqueOrigins:
-                if (url.protocolIsAbout() || url.protocolIsBlob() || url.protocolIsData())
-                    url = parentDocument->url();
-                break;
-
-            case UserContentMatchParentFrame::ForAboutBlank:
-                if (url.isAboutBlank())
-                    url = parentDocument->url();
-                break;
-
-            case UserContentMatchParentFrame::Never:
-                break;
-            }
-        }
-
-        if (!UserContentURLPattern::matchesPatterns(url, userStyleSheet.allowlist(), userStyleSheet.blocklist()))
-            return;
-
-        addStyleSheet(userStyleSheet);
+        addStyleSheet(userStyleSheet.url(), userStyleSheet.source(), userStyleSheet.level());
     });
 }
 
@@ -200,6 +201,22 @@ void ExtensionStyleSheets::removePageSpecificUserStyleSheet(const UserStyleSheet
         invalidateInjectedStyleSheetCache();
 }
 
+void ExtensionStyleSheets::setQuirkStyleSheets(Vector<String>&& sources)
+{
+    if (m_quirkStyleSheetSources == sources)
+        return;
+
+    for (Ref sheet : m_quirkStyleSheets)
+        sheet->detachFromDocument();
+
+    m_quirkStyleSheetSources = WTF::move(sources);
+    m_quirkStyleSheets = m_quirkStyleSheetSources.map([&](auto& source) {
+        return createExtensionsStyleSheet(protect(m_document), { }, source, UserStyleLevel::Author);
+    });
+
+    protect(m_document->styleScope())->didChangeExtensionStyleSheets();
+}
+
 bool ExtensionStyleSheets::hasCachedInjectedStyleSheets() const
 {
     return !m_injectedUserStyleSheets.isEmpty()
@@ -210,7 +227,7 @@ bool ExtensionStyleSheets::hasCachedInjectedStyleSheets() const
 void ExtensionStyleSheets::invalidateInjectedStyleSheetCache()
 {
     m_injectedStyleSheetCacheValid = false;
-    m_document->styleScope().didChangeExtensionStyleSheets();
+    protect(m_document->styleScope())->didChangeExtensionStyleSheets();
 }
 
 void ExtensionStyleSheets::addUserStyleSheet(Ref<StyleSheetContents>&& userSheet)
@@ -237,7 +254,7 @@ void ExtensionStyleSheets::addDisplayNoneSelector(const String& identifier, cons
         return ContentExtensionStyleSheet::create(protect(document));
     });
     if (result.isNewEntry)
-        m_userStyleSheets.append(result.iterator->value->styleSheet());
+        m_userStyleSheets.append(protect(result.iterator->value->styleSheet()));
 
     if (protect(result.iterator->value)->addDisplayNoneSelector(selector, selectorID))
         document->styleScope().didChangeExtensionStyleSheets();
@@ -268,13 +285,15 @@ void ExtensionStyleSheets::detachFromDocument()
 {
     if (m_pageUserSheet)
         protect(m_pageUserSheet)->detachFromDocument();
-    for (auto& sheet : m_injectedUserStyleSheets)
+    for (Ref sheet : m_injectedUserStyleSheets)
         sheet->detachFromDocument();
-    for (auto& sheet :  m_injectedAuthorStyleSheets)
+    for (Ref sheet :  m_injectedAuthorStyleSheets)
         sheet->detachFromDocument();
-    for (auto& sheet : m_userStyleSheets)
+    for (Ref sheet : m_userStyleSheets)
         sheet->detachFromDocument();
-    for (auto& sheet : m_authorStyleSheetsForTesting)
+    for (Ref sheet : m_authorStyleSheetsForTesting)
+        sheet->detachFromDocument();
+    for (Ref sheet : m_quirkStyleSheets)
         sheet->detachFromDocument();
 }
 

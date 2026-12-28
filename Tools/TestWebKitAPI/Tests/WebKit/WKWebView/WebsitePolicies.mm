@@ -26,8 +26,10 @@
 #import "config.h"
 
 #import "Helpers/DeprecatedGlobalValues.h"
+#import "Helpers/cocoa/ContentRuleListTestUtilities.h"
 #import "Helpers/cocoa/HTTPServer.h"
 #import "Helpers/PlatformUtilities.h"
+#import "Helpers/cocoa/SiteIsolationTestUtilities.h"
 #import "Helpers/cocoa/TestCocoa.h"
 #import "Helpers/cocoa/TestNavigationDelegate.h"
 #import "Helpers/cocoa/TestProtocol.h"
@@ -317,8 +319,12 @@ TEST(WebpagePreferences, WebsitePoliciesAutoplayEnabled)
     RetainPtr websitePolicies = adoptNS([[WKWebpagePreferences alloc] init]);
     [websitePolicies _setAutoplayPolicy:_WKWebsiteAutoplayPolicyAllow];
     [webView _updateWebpagePreferences:websitePolicies.get()];
+    bool didAutoplay = false;
+    [webView performAfterReceivingMessage:@"autoplayed" action:[&] {
+        didAutoplay = true;
+    }];
     [webView stringByEvaluatingJavaScript:@"playVideo()"];
-    [webView waitForMessage:@"autoplayed"];
+    TestWebKitAPI::Util::run(&didAutoplay);
 
     [webView loadRequest:requestWithoutAudio];
     [webView waitForMessage:@"did-not-play"];
@@ -765,8 +771,12 @@ TEST(WebpagePreferences, WebsitePoliciesUpdates)
     [webView _updateWebpagePreferences:policies.get()];
 
     // Now that we updated our policies, a script should be able to autoplay media.
+    bool didAutoplay = false;
+    [webView performAfterReceivingMessage:@"autoplayed" action:[&] {
+        didAutoplay = true;
+    }];
     [webView stringByEvaluatingJavaScript:@"playVideo()"];
-    [webView waitForMessage:@"autoplayed"];
+    TestWebKitAPI::Util::run(&didAutoplay);
 
     [webView stringByEvaluatingJavaScript:@"pauseVideo()"];
 
@@ -832,8 +842,12 @@ TEST(WebpagePreferences, WebsitePoliciesAutoplayQuirks)
     [webView mouseDownAtPoint:clickPoint simulatePressure:NO];
     [webView mouseUpAtPoint:clickPoint];
 
+    bool didPlay = false;
+    [webView performAfterReceivingMessage:@"playing" action:[&] {
+        didPlay = true;
+    }];
     [webView stringByEvaluatingJavaScript:@"play()"];
-    [webView waitForMessage:@"playing"];
+    TestWebKitAPI::Util::run(&didPlay);
 }
 
 TEST(WebpagePreferences, WebsitePoliciesSynthesizedPauseEventFiresOnce)
@@ -940,6 +954,43 @@ TEST(WebpagePreferences, WebsitePoliciesPerDocumentAutoplayBehaviorQuirks)
 
     [webView _evaluateJavaScriptWithoutUserGesture:@"playVideo('video3')" completionHandler:nil];
     [webView waitForMessage:@"did-not-play-video3"];
+}
+
+TEST(WebpagePreferences, WebsitePoliciesAutoplayQuirksDoNotStartAudiblePlaybackWhenHidden)
+{
+    for (_WKWebsiteAutoplayQuirk quirk : { _WKWebsiteAutoplayQuirkPerDocumentAutoplayBehavior, _WKWebsiteAutoplayQuirkInheritedUserGestures }) {
+        auto* configuration = [WKWebViewConfiguration _test_configurationWithTestPlugInClassName:@"WebProcessPlugInWithInternals" configureJSCForTesting:YES];
+        configuration.preferences._needsSiteSpecificQuirks = YES;
+        RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration]);
+
+        RetainPtr delegate = adoptNS([[AutoplayPoliciesDelegate alloc] init]);
+        [webView setNavigationDelegate:delegate.get()];
+        [delegate setAllowedAutoplayQuirksForURL:^_WKWebsiteAutoplayQuirk(NSURL *) {
+            return quirk;
+        }];
+        [delegate setAutoplayPolicyForURL:^(NSURL *) {
+            return _WKWebsiteAutoplayPolicyDeny;
+        }];
+
+        [webView loadRequest:[NSURLRequest requestWithURL:[NSBundle.test_resourcesBundle URLForResource:@"autoplaying-multiple-media-elements" withExtension:@"html"]]];
+        [webView waitForMessage:@"loaded"];
+
+        const NSPoint playButtonClickPoint = NSMakePoint(20, 580);
+        [webView mouseDownAtPoint:playButtonClickPoint simulatePressure:NO];
+        [webView mouseUpAtPoint:playButtonClickPoint];
+        [webView waitForMessage:@"did-play-video1"];
+
+        [webView objectByEvaluatingJavaScript:@"for (const id of ['video1', 'video2']) window.internals.setMediaElementGracePeriodForResumingPlaybackInBackground(document.getElementById(id), 0); document.getElementById('video1').pause(); window.internals.consumeTransientActivation();"];
+
+        [webView setVisibility:NO];
+        EXPECT_TRUE([[webView objectByEvaluatingJavaScript:@"document.hidden"] boolValue]);
+
+        [webView _evaluateJavaScriptWithoutUserGesture:@"playVideo('video1')" completionHandler:nil];
+        [webView waitForMessage:@"did-not-play-video1"];
+
+        [webView _evaluateJavaScriptWithoutUserGesture:@"playVideo('video2')" completionHandler:nil];
+        [webView waitForMessage:@"did-not-play-video2"];
+    }
 }
 #endif
 
@@ -1430,6 +1481,34 @@ TEST(WebpagePreferences, WebsitePoliciesCustomNavigatorPlatform)
     finishedNavigation = false;
 
     EXPECT_STREQ("Test Custom Platform", [[webView stringByEvaluatingJavaScript:@"navigator.platform"] UTF8String]);
+}
+
+TEST(WebpagePreferences, WebsitePoliciesCustomNavigatorPlatformInWorkers)
+{
+    TestWebKitAPI::HTTPServer server({
+        { "/index.html"_s, { "hello"_s } },
+        { "/worker.js"_s, { {{ "Content-Type"_s, "text/javascript"_s }}, "postMessage(navigator.platform);"_s } },
+        { "/nested.js"_s, { {{ "Content-Type"_s, "text/javascript"_s }}, "new Worker('worker.js').onmessage = event => postMessage(event.data);"_s } },
+        { "/shared.js"_s, { {{ "Content-Type"_s, "text/javascript"_s }}, "onconnect = event => event.ports[0].postMessage(navigator.platform);"_s } },
+    }, TestWebKitAPI::HTTPServer::Protocol::Http);
+
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600)]);
+    RetainPtr delegate = adoptNS([[CustomNavigatorPlatformDelegate alloc] init]);
+    [webView setNavigationDelegate:delegate];
+    [webView loadRequest:server.request("/index.html"_s)];
+    TestWebKitAPI::Util::run(&finishedNavigation);
+    finishedNavigation = false;
+
+    NSArray<NSString *> *platforms = [webView objectByCallingAsyncFunction:@""
+        "return await Promise.all(["
+        "    new Promise(resolve => new Worker('worker.js').onmessage = event => resolve(event.data)),"
+        "    new Promise(resolve => new Worker('nested.js').onmessage = event => resolve(event.data)),"
+        "    new Promise(resolve => new SharedWorker('shared.js').port.onmessage = event => resolve(event.data)),"
+        "]);" withArguments:@{ }];
+
+    EXPECT_EQ(platforms.count, 3U);
+    for (NSString *platform in platforms)
+        EXPECT_WK_STREQ("Test Custom Platform", platform);
 }
 
 #if PLATFORM(IOS_FAMILY)
@@ -1972,14 +2051,37 @@ TEST(WebpagePreferences, HttpPageContentBlockers)
                     alert();
                 });
             </script>
-            )INDEX"
-            "<script src='test:///script.js'></script>"
-            R"INDEX(
+            <script src='test:///script.js'></script>
             <iframe src='/subframe.html'></iframe>)INDEX"_s } },
         { "/subframe.html"_s, { "<script src='test:///script_subframe.js'></script>"_s } },
     }, TestWebKitAPI::HTTPServer::Protocol::Http);
 
-    auto configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    RetainPtr handler = adoptNS([TestURLSchemeHandler new]);
+    [handler setStartURLSchemeTaskHandler:^(WKWebView *, id<WKURLSchemeTask> task) {
+        NSString *path = task.request.URL.path;
+        NSString *type = nil;
+        NSString *result = nil;
+        if ([path hasSuffix:@"script.js"]) {
+            result = @"window.results.push(window.location.href);";
+            type = @"text/javascript";
+        } else if ([path hasSuffix:@"script_subframe.js"]) {
+            result = @"window.parent.postMessage(window.location.href, '*');";
+            type = @"text/javascript";
+        }
+
+        if (!result) {
+            [task didFailWithError:[NSError errorWithDomain:@"TestWebKitAPI" code:1 userInfo:nil]];
+            return;
+        }
+
+        RetainPtr response = adoptNS([[NSURLResponse alloc] initWithURL:task.request.URL MIMEType:type expectedContentLength:[result length] textEncodingName:nil]);
+        [task didReceiveResponse:response.get()];
+        [task didReceiveData:[result dataUsingEncoding:NSUTF8StringEncoding]];
+        [task didFinish];
+    }];
+
+    RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    [configuration setURLSchemeHandler:handler.get() forURLScheme:@"test"];
 
     doneCompiling = false;
     NSString* contentBlocker = @"[{\"action\":{\"type\":\"block\"},\"trigger\":{\"url-filter\":\".*\",\"resource-type\":[\"script\"]}}]";
@@ -2281,6 +2383,13 @@ TEST(WebpagePreferences, GlobalPrivacyControlNavigatorAPI)
     EXPECT_WK_STREQ([webView _test_waitForAlert], "false");
 }
 
+TEST(WebpagePreferences, GlobalPrivacyControlNavigatorAPINotSet)
+{
+    RetainPtr webView = adoptNS([TestWKWebView new]);
+    [webView loadHTMLString:@"<script>alert(String(navigator.globalPrivacyControl))</script>" baseURL:nil];
+    EXPECT_WK_STREQ([webView _test_waitForAlert], "undefined");
+}
+
 TEST(WebpagePreferences, GlobalPrivacyControlRequestHeader)
 {
     using namespace TestWebKitAPI;
@@ -2398,3 +2507,126 @@ TEST(WebpagePreferences, GlobalPrivacyControlRequestHeaderInSubframe)
     EXPECT_TRUE(sawMainResourceRequest);
     EXPECT_TRUE(sawSubframeMainResourceRequest);
 }
+
+TEST(WebpagePreferences, UpdateContentBlockersEnablementAndRedirectPolicy)
+{
+    using namespace TestWebKitAPI;
+
+    auto pageHTML = makeString("<!DOCTYPE html><script>"_s, loadScriptFunction, "</script>"_s);
+
+    HTTPServer server({
+        { "/main.html"_s, HTTPResponse(pageHTML) },
+        { "/redirect"_s, HTTPResponse(302, { { "Location"_s, "/main.html"_s } }, "redirecting..."_s) },
+        { "/enforced-target.js"_s, HTTPResponse({ { "Content-Type"_s, "text/javascript"_s } }, ";"_s) },
+    }, HTTPServer::Protocol::Http);
+
+    RetainPtr ruleList = compileBlockingContentRuleList(@"EnforcedRuleList", @"enforced-target");
+
+    RetainPtr configuration = adoptNS([WKWebViewConfiguration new]);
+    [[configuration userContentController] addContentRuleList:ruleList.get()];
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:CGRectMake(0, 0, 800, 600) configuration:configuration.get()]);
+    RetainPtr delegate = adoptNS([TestNavigationDelegate new]);
+    [webView setNavigationDelegate:delegate.get()];
+
+    auto loadTargetScript = [&] -> NSString * {
+        return [webView objectByCallingAsyncFunction:@"return await loadScript(path)" withArguments:@{ @"path" : @"/enforced-target.js" } inFrame:nil inContentWorld:WKContentWorld.pageWorld];
+    };
+
+    [webView loadRequest:server.requestWithLocalhost("/main.html"_s)];
+    [delegate waitForDidFinishNavigation];
+    EXPECT_WK_STREQ(loadTargetScript(), "blocked");
+
+    RetainPtr preferences = adoptNS([WKWebpagePreferences new]);
+    [preferences _setContentBlockersEnabled:NO];
+    [webView _updateWebpagePreferences:preferences.get()];
+    EXPECT_WK_STREQ(loadTargetScript(), "loaded");
+
+    [preferences _setContentRuleListsEnabled:NO exceptions:[NSSet setWithObject:@"EnforcedRuleList"]];
+    [webView _updateWebpagePreferences:preferences.get()];
+    EXPECT_WK_STREQ(loadTargetScript(), "blocked");
+
+    [preferences _setContentBlockersEnabled:NO];
+    [webView _updateWebpagePreferences:preferences.get()];
+    EXPECT_WK_STREQ(loadTargetScript(), "loaded");
+
+    [preferences _setContentBlockersEnabled:YES];
+    [webView _updateWebpagePreferences:preferences.get()];
+    EXPECT_WK_STREQ(loadTargetScript(), "blocked");
+
+    [webView _reloadWithoutContentBlockers];
+    [delegate waitForDidFinishNavigation];
+    EXPECT_WK_STREQ(loadTargetScript(), "loaded");
+
+    [preferences _setContentBlockersEnabled:YES];
+    [webView _updateWebpagePreferences:preferences.get()];
+    EXPECT_WK_STREQ(loadTargetScript(), "loaded");
+
+    [webView reload];
+    [delegate waitForDidFinishNavigation];
+    EXPECT_WK_STREQ(loadTargetScript(), "blocked");
+
+    delegate.get().decidePolicyForNavigationActionWithPreferences = ^(WKNavigationAction *action, WKWebpagePreferences *navigationPreferences, void (^completionHandler)(WKNavigationActionPolicy, WKWebpagePreferences *)) {
+        if (action.targetFrame.mainFrame) {
+            if ([action.request.URL.path isEqualToString:@"/redirect"])
+                [navigationPreferences _setContentBlockersEnabled:NO];
+            else
+                [navigationPreferences _setContentBlockersEnabled:YES];
+        }
+        completionHandler(WKNavigationActionPolicyAllow, navigationPreferences);
+    };
+
+    [webView loadRequest:server.requestWithLocalhost("/redirect"_s)];
+    [delegate waitForDidFinishNavigation];
+    EXPECT_WK_STREQ([webView URL].path, "/main.html");
+    EXPECT_WK_STREQ(loadTargetScript(), "blocked");
+}
+
+#if ENABLE(ADAPTIVE_DARK_MODE)
+
+@interface ForceDisableAXCustomColorModeDelegate : TestNavigationDelegate <WKNavigationDelegate, WKUIDelegatePrivate>
+@property BOOL forceDisable;
+@end
+
+@implementation ForceDisableAXCustomColorModeDelegate
+
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction preferences:(WKWebpagePreferences *)preferences decisionHandler:(void (^)(WKNavigationActionPolicy, WKWebpagePreferences *))decisionHandler
+{
+    RetainPtr websitePolicies = adoptNS([[WKWebpagePreferences alloc] init]);
+    [websitePolicies _setForceDisableAXCustomColorMode:_forceDisable];
+    decisionHandler(WKNavigationActionPolicyAllow, websitePolicies.get());
+}
+
+@end
+
+TEST(WebpagePreferences, ForceDisableAXCustomColorMode)
+{
+    TestWebKitAPI::HTTPServer server({
+        { "/index.html"_s, { "<script>alert(internals.isAXCustomColorModeActive())</script>"_s } },
+    });
+
+    RetainPtr configuration = [WKWebViewConfiguration _test_configurationWithTestPlugInClassName:@"WebProcessPlugInWithInternals" configureJSCForTesting:YES];
+    TestWebKitAPI::setFeatureEnabled(configuration, @"AXCustomColorModeEnabled", true);
+
+    RetainPtr delegate = adoptNS([[ForceDisableAXCustomColorModeDelegate alloc] init]);
+    [delegate setForceDisable:NO];
+
+    {
+        RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+        [webView setNavigationDelegate:delegate];
+        [webView loadRequest:server.requestWithLocalhost("/index.html"_s)];
+
+        EXPECT_WK_STREQ("true", [webView _test_waitForAlert]);
+    }
+
+    [delegate setForceDisable:YES];
+
+    {
+        RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+        [webView setNavigationDelegate:delegate];
+        [webView loadRequest:server.requestWithLocalhost("/index.html"_s)];
+
+        EXPECT_WK_STREQ("false", [webView _test_waitForAlert]);
+    }
+}
+
+#endif

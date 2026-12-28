@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "WebKitSharedExportMacros.h"
 #include <wtf/Forward.h>
 
 namespace WebKit {
@@ -41,11 +42,21 @@ enum class ProcessTerminationReason : uint8_t {
     RequestedByNetworkProcess,
     RequestedByGPUProcess,
     RequestedByModelProcess,
+    InvalidMessageToUIProcess,
     GPUProcessCrashedTooManyTimes,
     ModelProcessCrashedTooManyTimes,
     NonMainFrameWebContentProcessCrash,
 };
 
-ASCIILiteral processTerminationReasonToString(ProcessTerminationReason);
+WEBKIT_SHARED_EXPORT ASCIILiteral processTerminationReasonToString(ProcessTerminationReason);
+
+// Which of a page's committed frames were hosted by a terminated WebContent process.
+enum class ProcessTerminationScope : uint8_t {
+    NoFrames,
+    Subframes,
+    MainFrame,
+};
+
+WEBKIT_SHARED_EXPORT ASCIILiteral processTerminationScopeToString(ProcessTerminationScope);
 
 }

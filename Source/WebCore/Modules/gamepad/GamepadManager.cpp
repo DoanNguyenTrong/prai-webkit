@@ -26,6 +26,9 @@
 #include "config.h"
 #include "GamepadManager.h"
 
+#include <wtf/Borrow.h>
+#include <wtf/text/TextStream.h>
+
 #if ENABLE(GAMEPAD)
 
 #include "Document.h"
@@ -79,11 +82,21 @@ void GamepadManager::findUnquarantinedNavigatorsAndWindows(WeakHashSet<Navigator
 
 void GamepadManager::platformGamepadConnected(PlatformGamepad& platformGamepad, EventMakesGamepadsVisible eventVisibility)
 {
-    if (eventVisibility == EventMakesGamepadsVisible::No)
+    if (eventVisibility == EventMakesGamepadsVisible::No) {
+        for (Ref navigator : m_navigators) {
+            if (m_gamepadBlindNavigators.contains(navigator.get()))
+                continue;
+#if PLATFORM(VISION)
+            if (m_gamepadQuarantinedNavigators.contains(navigator.get()))
+                continue;
+#endif
+            NavigatorGamepad::from(navigator).gamepadConnected(platformGamepad);
+        }
         return;
+    }
 
     // Notify blind Navigators and Windows about all gamepads except for this one.
-    for (auto& weakGamepad : GamepadProvider::singleton().platformGamepads()) {
+    for (auto& weakGamepad : borrow(GamepadProvider::singleton().platformGamepads())) {
         CheckedPtr gamepad = weakGamepad.get();
         if (!gamepad || gamepad == &platformGamepad)
             continue;
@@ -111,8 +124,9 @@ void GamepadManager::platformGamepadDisconnected(PlatformGamepad& platformGamepa
     WeakHashSet<Navigator> notifiedNavigators;
 
     // Handle the disconnect for all DOMWindows with event listeners and their Navigators.
-    for (auto& window : copyToVectorOf<WeakPtr<LocalDOMWindow, WeakPtrImplWithEventTargetData>>(m_domWindows)) {
+    for (auto& weakWindow : copyToVectorOf<WeakPtr<LocalDOMWindow, WeakPtrImplWithEventTargetData>>(m_domWindows)) {
         // Event dispatch might have made this window go away.
+        RefPtr window = weakWindow;
         if (!window)
             continue;
 
@@ -135,7 +149,7 @@ void GamepadManager::platformGamepadDisconnected(PlatformGamepad& platformGamepa
         navigatorGamepad.gamepadDisconnected(platformGamepad);
         notifiedNavigators.add(navigator.get());
 
-        window->dispatchEvent(GamepadEvent::create(eventNames().gamepaddisconnectedEvent, WTF::move(gamepad)), protect(window->document()).get());
+        window->dispatchEvent(GamepadEvent::create(eventNames().gamepaddisconnectedEvent, WTF::move(gamepad)));
     }
 
     // Notify all the Navigators that haven't already been notified.
@@ -150,10 +164,10 @@ void GamepadManager::platformGamepadInputActivity(EventMakesGamepadsVisible even
     if (eventVisibility == EventMakesGamepadsVisible::No)
         return;
 
-    if (m_gamepadBlindNavigators.isEmptyIgnoringNullReferences() && m_gamepadBlindDOMWindows.isEmptyIgnoringNullReferences())
+    if (m_gamepadBlindNavigators.computeIsEmpty() && m_gamepadBlindDOMWindows.computeIsEmpty())
         return;
 
-    for (auto& weakGamepad : GamepadProvider::singleton().platformGamepads()) {
+    for (auto& weakGamepad : borrow(GamepadProvider::singleton().platformGamepads())) {
         if (CheckedPtr gamepad = weakGamepad.get())
             makeGamepadVisible(*gamepad, m_gamepadBlindNavigators, m_gamepadBlindDOMWindows);
     }
@@ -164,16 +178,17 @@ void GamepadManager::platformGamepadInputActivity(EventMakesGamepadsVisible even
 
 void GamepadManager::makeGamepadVisible(PlatformGamepad& platformGamepad, WeakHashSet<Navigator>& navigatorSet, WeakHashSet<LocalDOMWindow, WeakPtrImplWithEventTargetData>& domWindowSet)
 {
-    LOG(Gamepad, "(%u) GamepadManager::makeGamepadVisible - New gamepad '%s' is visible", (unsigned)getpid(), platformGamepad.id().utf8().data());
+    LOG_WITH_STREAM(Gamepad, stream << "("_s << (unsigned)getpid() << ") GamepadManager::makeGamepadVisible - New gamepad '"_s << platformGamepad.id() << "' is visible"_s);
 
-    if (navigatorSet.isEmptyIgnoringNullReferences() && domWindowSet.isEmptyIgnoringNullReferences())
+    if (navigatorSet.computeIsEmpty() && domWindowSet.computeIsEmpty())
         return;
 
     for (Ref navigator : navigatorSet)
         NavigatorGamepad::from(navigator).gamepadConnected(platformGamepad);
 
-    for (auto& window : copyToVectorOf<WeakPtr<LocalDOMWindow, WeakPtrImplWithEventTargetData>>(m_domWindows)) {
+    for (auto& weakWindow : copyToVectorOf<WeakPtr<LocalDOMWindow, WeakPtrImplWithEventTargetData>>(m_domWindows)) {
         // Event dispatch might have made this window go away.
+        RefPtr window = weakWindow;
         if (!window)
             continue;
 
@@ -185,9 +200,9 @@ void GamepadManager::makeGamepadVisible(PlatformGamepad& platformGamepad, WeakHa
         Ref gamepad = navigator.gamepadFromPlatformGamepad(platformGamepad);
         RefPtr document = navigator.navigator().document();
 
-        LOG(Gamepad, "(%u) GamepadManager::makeGamepadVisible - Dispatching gamepadconnected event for gamepad '%s'", (unsigned)getpid(), platformGamepad.id().utf8().data());
+        LOG_WITH_STREAM(Gamepad, stream << "("_s << (unsigned)getpid() << ") GamepadManager::makeGamepadVisible - Dispatching gamepadconnected event for gamepad '"_s << platformGamepad.id() << "'"_s);
         UserGestureIndicator gestureIndicator(IsProcessingUserGesture::Yes, document.get());
-        window->dispatchEvent(GamepadEvent::create(eventNames().gamepadconnectedEvent, WTF::move(gamepad)), protect(window->document()).get());
+        window->dispatchEvent(GamepadEvent::create(eventNames().gamepadconnectedEvent, WTF::move(gamepad)));
     }
 }
 
@@ -272,37 +287,27 @@ void GamepadManager::unregisterDOMWindow(LocalDOMWindow& window)
 #if PLATFORM(VISION)
 void GamepadManager::updateQuarantineStatus()
 {
-    if (m_gamepadQuarantinedNavigators.isEmptyIgnoringNullReferences() && m_gamepadQuarantinedDOMWindows.isEmptyIgnoringNullReferences())
+    if (m_gamepadQuarantinedNavigators.computeIsEmpty() && m_gamepadQuarantinedDOMWindows.computeIsEmpty())
         return;
 
-    WeakHashSet<Navigator> navigators;
-    WeakHashSet<LocalDOMWindow, WeakPtrImplWithEventTargetData> windows;
-    for (auto& navigator : m_gamepadQuarantinedNavigators) {
+    m_gamepadQuarantinedNavigators.removeIf([&](auto& navigator) {
         RefPtr page = navigator.page();
         if (page && page->gamepadAccessGranted()) {
             LOG(Gamepad, "(%u) GamepadManager found navigator %p to release from quarantine", (unsigned)getpid(), &navigator);
-            navigators.add(navigator);
+            m_gamepadBlindNavigators.add(navigator);
+            return true;
         }
-    }
-    for (auto& window : m_gamepadQuarantinedDOMWindows) {
+        return false;
+    });
+    m_gamepadQuarantinedDOMWindows.removeIf([&](auto& window) {
         RefPtr page = window.page();
         if (page && page->gamepadAccessGranted()) {
             LOG(Gamepad, "(%u) GamepadManager found window %p to release from quarantine", (unsigned)getpid(), &window);
-            windows.add(window);
+            m_gamepadBlindDOMWindows.add(window);
+            return true;
         }
-    }
-
-    if (navigators.isEmptyIgnoringNullReferences() && windows.isEmptyIgnoringNullReferences())
-        return;
-
-    for (auto& navigator : navigators) {
-        m_gamepadBlindNavigators.add(navigator);
-        m_gamepadQuarantinedNavigators.remove(navigator);
-    }
-    for (auto& window : windows) {
-        m_gamepadBlindDOMWindows.add(window);
-        m_gamepadQuarantinedDOMWindows.remove(window);
-    }
+        return false;
+    });
 }
 #endif // PLATFORM(VISION)
 
@@ -311,7 +316,7 @@ void GamepadManager::maybeStartMonitoringGamepads()
     if (m_isMonitoringGamepads)
         return;
 
-    if (!m_navigators.isEmptyIgnoringNullReferences() || !m_domWindows.isEmptyIgnoringNullReferences()) {
+    if (!m_navigators.computeIsEmpty() || !m_domWindows.computeIsEmpty()) {
         LOG(Gamepad, "(%u) GamepadManager has %i NavigatorGamepads and %i DOMWindows registered, is starting gamepad monitoring", (unsigned)getpid(), m_navigators.computeSize(), m_domWindows.computeSize());
         m_isMonitoringGamepads = true;
         GamepadProvider::singleton().startMonitoringGamepads(*this);
@@ -323,7 +328,7 @@ void GamepadManager::maybeStopMonitoringGamepads()
     if (!m_isMonitoringGamepads)
         return;
 
-    if (m_navigators.isEmptyIgnoringNullReferences() && m_domWindows.isEmptyIgnoringNullReferences()) {
+    if (m_navigators.computeIsEmpty() && m_domWindows.computeIsEmpty()) {
         LOG(Gamepad, "(%u) GamepadManager has no NavigatorGamepads or DOMWindows registered, is stopping gamepad monitoring", (unsigned)getpid());
         m_isMonitoringGamepads = false;
         GamepadProvider::singleton().stopMonitoringGamepads(*this);

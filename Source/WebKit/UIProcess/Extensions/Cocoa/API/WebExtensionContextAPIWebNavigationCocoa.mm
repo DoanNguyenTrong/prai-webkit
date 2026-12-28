@@ -32,6 +32,7 @@
 
 #if ENABLE(WK_WEB_EXTENSIONS)
 
+#import "WKFrameInfoInternal.h"
 #import "WKFrameInfoPrivate.h"
 #import "WKWebViewPrivate.h"
 #import "WebExtensionFrameIdentifier.h"
@@ -40,15 +41,27 @@
 #import "WebExtensionTab.h"
 #import "WebExtensionUtilities.h"
 #import "WebFrame.h"
+#import "WebFrameProxy.h"
 #import "_WKFrameTreeNode.h"
 #import <wtf/BlockPtr.h>
 
 namespace WebKit {
 
+static URL urlForFrame(WKFrameInfo *frameInfo)
+{
+    URL frameURL { frameInfo.request.URL };
+    if (!frameURL.isEmpty() || !frameInfo._errorOccurred)
+        return frameURL;
+
+    // A frame whose provisional load failed never committed, so report the URL that failed to load.
+    RefPtr frame = WebFrameProxy::webFrame(downcast<API::FrameInfo>([frameInfo _apiObject]).frameInfoData().frameID);
+    return frame ? frame->failedProvisionalURL() : frameURL;
+}
+
 static WebExtensionFrameParameters frameParametersForFrame(_WKFrameTreeNode *frame, _WKFrameTreeNode *parentFrame, WebExtensionTab* tab, WebExtensionContext* extensionContext, bool includeFrameIdentifier)
 {
     auto *frameInfo = frame.info;
-    auto frameURL = URL { frameInfo.request.URL };
+    auto frameURL = urlForFrame(frameInfo);
 
     return {
         .errorOccurred = static_cast<bool>(frameInfo._errorOccurred),
@@ -85,7 +98,7 @@ std::optional<WebExtensionFrameParameters> WebExtensionContext::webNavigationFin
     return std::nullopt;
 }
 
-void WebExtensionContext::webNavigationGetFrame(WebExtensionTabIdentifier tabIdentifier, WebExtensionFrameIdentifier frameIdentifier, CompletionHandler<void(Expected<std::optional<WebExtensionFrameParameters>, WebExtensionError>&&)>&& completionHandler)
+void WebExtensionContext::webNavigationGetFrame(WebExtensionTabIdentifier tabIdentifier, WebExtensionFrameIdentifier frameIdentifier, CompletionHandler<void(std::expected<std::optional<WebExtensionFrameParameters>, WebExtensionError>&&)>&& completionHandler)
 {
     RefPtr tab = getTab(tabIdentifier);
     if (!tab) {
@@ -113,7 +126,7 @@ void WebExtensionContext::webNavigationGetFrame(WebExtensionTabIdentifier tabIde
     }).get()];
 }
 
-void WebExtensionContext::webNavigationGetAllFrames(WebExtensionTabIdentifier tabIdentifier, CompletionHandler<void(Expected<Vector<WebExtensionFrameParameters>, WebExtensionError>&&)>&& completionHandler)
+void WebExtensionContext::webNavigationGetAllFrames(WebExtensionTabIdentifier tabIdentifier, CompletionHandler<void(std::expected<Vector<WebExtensionFrameParameters>, WebExtensionError>&&)>&& completionHandler)
 {
     RefPtr tab = getTab(tabIdentifier);
     if (!tab) {

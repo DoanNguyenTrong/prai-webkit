@@ -31,6 +31,7 @@
 #include "TransferString.h"
 #include "UserScriptIdentifier.h"
 #include "UserStyleSheetIdentifier.h"
+#include "WebKitSharedExportMacros.h"
 #include <WebCore/UserScript.h>
 #include <WebCore/UserStyleSheet.h>
 
@@ -49,6 +50,7 @@ struct WebCoreUserScriptData {
     WebCore::UserScriptInjectionTime injectionTime;
     WebCore::UserContentInjectedFrames injectedFrames;
     WebCore::UserContentMatchParentFrame matchParentFrame;
+    std::optional<WebCore::PageIdentifier> pageID;
 };
 
 struct WebUserScriptData {
@@ -66,6 +68,7 @@ struct WebCoreUserStyleSheetData {
     WebCore::UserContentMatchParentFrame matchParentFrame;
     WebCore::UserStyleLevel level;
     std::optional<WebCore::PageIdentifier> pageID;
+    bool persistsAcrossDocuments;
 };
 
 struct WebUserStyleSheetData {
@@ -81,9 +84,9 @@ struct WebScriptMessageHandlerData {
 };
 
 struct WebJSBufferData {
-    WebJSBufferData(const Ref<WebCore::SharedMemory>&, ContentWorldData&&, const String&);
+    WEBKIT_SHARED_EXPORT WebJSBufferData(const Ref<WebCore::SharedMemory>&, ContentWorldData&&, const String&);
     WebJSBufferData(std::optional<WebCore::SharedMemoryHandle>&&, ContentWorldData&&, String&&);
-    ~WebJSBufferData();
+    WEBKIT_SHARED_EXPORT ~WebJSBufferData();
     std::optional<WebCore::SharedMemoryHandle> sharedMemoryHandle() const;
 
     RefPtr<WebCore::SharedMemory> data;

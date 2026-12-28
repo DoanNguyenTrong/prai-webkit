@@ -111,15 +111,16 @@ void SVGAnimateMotionElement::attributeChanged(const QualifiedName& name, const 
     SVGAnimationElement::attributeChanged(name, oldValue, newValue, attributeModificationReason);
 }
     
-SVGAnimateMotionElement::RotateMode SVGAnimateMotionElement::rotateMode() const
+// https://w3c.github.io/svgwg/specs/animations/#RotateAttribute
+Variant<SVGAnimateMotionElement::RotateMode, float> SVGAnimateMotionElement::rotate() const
 {
-    static MainThreadNeverDestroyed<const AtomString> autoReverse("auto-reverse"_s);
+    static NeverDestroyed<const AtomString> autoReverse("auto-reverse"_s);
     auto& rotate = getAttribute(SVGNames::rotateAttr);
     if (rotate == autoAtom())
         return RotateMode::Auto;
     if (rotate == autoReverse)
         return RotateMode::AutoReverse;
-    return RotateMode::Angle;
+    return valueOrDefault(parseNumber(rotate));
 }
 
 void SVGAnimateMotionElement::updateAnimationPath()
@@ -154,11 +155,12 @@ void SVGAnimateMotionElement::startAnimation()
 
 void SVGAnimateMotionElement::stopAnimation(SVGElement* targetElement)
 {
-    if (!targetElement)
+    RefPtr target = targetElement;
+    if (!target)
         return;
-    if (auto* transform = targetElement->ensureSupplementalTransform())
+    if (auto* transform = target->ensureSupplementalTransform())
         transform->makeIdentity();
-    applyResultsToTarget();
+    applyResultsToTarget(*target);
 }
 
 bool SVGAnimateMotionElement::setFromAndToValues(const String& fromString, const String& toString)
@@ -184,19 +186,6 @@ bool SVGAnimateMotionElement::setToAtEndOfDurationValue(const String& toAtEndOfD
 {
     m_toPointAtEndOfDuration = valueOrDefault(parsePoint(toAtEndOfDurationString));
     return true;
-}
-
-void SVGAnimateMotionElement::buildTransformForProgress(AffineTransform* transform, float percentage)
-{
-    ASSERT(!m_animationPath.isEmpty());
-
-    float positionOnPath = m_animationPath.length() * percentage;
-    auto traversalState(m_animationPath.traversalStateAtLength(positionOnPath));
-    if (!traversalState.success())
-        return;
-
-    FloatPoint position = traversalState.current();
-    transform->translate(position);
 }
 
 void SVGAnimateMotionElement::calculateAnimatedValue(float percentage, unsigned repeatCount)
@@ -233,38 +222,39 @@ void SVGAnimateMotionElement::calculateAnimatedValue(float percentage, unsigned 
         angle = rad2deg(delta.slopeAngleRadians());
     } else {
         // Path animation
-        buildTransformForProgress(transform, percentage);
+        ASSERT(!m_animationPath.isEmpty());
+
+        // Path traversal is O(segments), so walk the path once for the position and
+        // its normal angle, and at most once more for the accumulated repeats.
+        float pathLength = m_animationPath.length();
+
+        // A zero-length path never reports success(), but current() is still its initial point.
+        auto traversalState = m_animationPath.traversalStateAtLength(pathLength * percentage);
+        transform->translate(traversalState.current());
 
         if (isAccumulated() && repeatCount) {
-            for (unsigned i = 0; i < repeatCount; ++i)
-                buildTransformForProgress(transform, 1);
+            auto endOfPath = m_animationPath.traversalStateAtLength(pathLength).current();
+            transform->translate(endOfPath.x() * static_cast<double>(repeatCount), endOfPath.y() * static_cast<double>(repeatCount));
         }
 
-        auto traversalState = m_animationPath.traversalStateAtLength(m_animationPath.length() * percentage);
         angle = traversalState.normalAngle();
     }
 
-    switch (rotateMode()) {
-    case RotateMode::Auto:
-        break;
-    case RotateMode::AutoReverse:
-        angle += 180;
-        break;
-    case RotateMode::Angle:
-        angle = 0;
-        break;
-    }
+    WTF::switchOn(rotate(),
+        [&](RotateMode mode) {
+            if (mode == RotateMode::AutoReverse)
+                angle += 180.0f;
+        },
+        [&](float value) {
+            angle = value;
+        }
+    );
 
     transform->rotate(angle);
 }
 
-void SVGAnimateMotionElement::applyResultsToTarget()
+void SVGAnimateMotionElement::applyResultsToTarget(SVGElement& targetElement)
 {
-    // We accumulate to the target element transform list so there is not much to do here.
-    RefPtr targetElement = this->targetElement();
-    if (!targetElement)
-        return;
-
     auto updateTargetElement = [](SVGElement& element) {
         if (element.document().settings().layerBasedSVGEngineEnabled()) {
             element.updateSVGRendererForElementChange(Style::SVGRendererUpdateType::TransformAttributeOnly);
@@ -275,20 +265,27 @@ void SVGAnimateMotionElement::applyResultsToTarget()
         element.updateSVGRendererForElementChange();
     };
 
-    updateTargetElement(*targetElement);
+    updateTargetElement(targetElement);
 
-    auto* targetSupplementalTransform = targetElement->ensureSupplementalTransform();
+    auto* targetSupplementalTransform = targetElement.ensureSupplementalTransform();
     if (!targetSupplementalTransform)
         return;
 
     // ...except in case where we have additional instances in <use> trees.
-    for (auto& instance : copyToVectorOf<Ref<SVGElement>>(targetElement->instances())) {
+    for (auto& instance : copyToVectorOf<Ref<SVGElement>>(targetElement.instances())) {
         auto* transform = instance->ensureSupplementalTransform();
         if (!transform || *transform == *targetSupplementalTransform)
             continue;
         *transform = *targetSupplementalTransform;
         updateTargetElement(instance);
     }
+}
+
+void SVGAnimateMotionElement::applyResultsToTarget()
+{
+    // We accumulate to the target element transform list so there is not much to do here.
+    if (RefPtr targetElement = this->targetElement())
+        applyResultsToTarget(*targetElement);
 }
 
 std::optional<float> SVGAnimateMotionElement::calculateDistance(const String& fromString, const String& toString)
@@ -320,12 +317,18 @@ void SVGAnimateMotionElement::childrenChanged(const ChildChange& change)
         updateAnimationPath();
         break;
     case ChildChange::Type::ElementInserted:
+    case ChildChange::Type::ElementMovedFrom:
+    case ChildChange::Type::ElementMovedInto:
     case ChildChange::Type::ElementAndTextInserted:
     case ChildChange::Type::TextInserted:
     case ChildChange::Type::TextRemoved:
+    case ChildChange::Type::TextMovedFrom:
+    case ChildChange::Type::TextMovedInto:
     case ChildChange::Type::TextChanged:
     case ChildChange::Type::NonContentsChildInserted:
     case ChildChange::Type::NonContentsChildRemoved:
+    case ChildChange::Type::NonContentsChildMovedFrom:
+    case ChildChange::Type::NonContentsChildMovedInto:
         break;
     }
 }

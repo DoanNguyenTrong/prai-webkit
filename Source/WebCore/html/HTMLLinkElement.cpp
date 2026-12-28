@@ -26,6 +26,7 @@
 #include "HTMLLinkElement.h"
 
 #include "Attribute.h"
+#include "CSSParserContext.h"
 #include "CachedCSSStyleSheet.h"
 #include "CachedResource.h"
 #include "CachedResourceRequest.h"
@@ -56,13 +57,12 @@
 #include "LocalFrameLoaderClient.h"
 #include "LocalFrameView.h"
 #include "Logging.h"
+#include "MIMEType.h"
 #include "MediaQueryEvaluator.h"
 #include "MediaQueryParser.h"
-#include "MediaQueryParserContext.h"
 #include "MouseEvent.h"
 #include "NodeName.h"
 #include "Page.h"
-#include "ParsedContentType.h"
 #include "RequestPriority.h"
 #include "SecurityOrigin.h"
 #include "Settings.h"
@@ -70,11 +70,11 @@
 #include "StyleResolveForDocument.h"
 #include "StyleScope.h"
 #include "StyleSheetContents.h"
-#include "SubresourceIntegrity.h"
 #include "TreeScopeInlines.h"
 #include <wtf/Ref.h>
 #include <wtf/Scope.h>
 #include <wtf/StdLibExtras.h>
+#include <wtf/URLEscapeSequences.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/TextStream.h>
 
@@ -105,7 +105,7 @@ private:
 WTF_MAKE_TZONE_ALLOCATED_IMPL(ExpectIdTargetObserver);
 
 ExpectIdTargetObserver::ExpectIdTargetObserver(const AtomString& id, HTMLLinkElement& element)
-    : IdTargetObserver(protect(element)->treeScope().idTargetObserverRegistry(), id)
+    : IdTargetObserver(protect(element.document())->idTargetObserverRegistry(), id)
     , m_element(element)
 {
 }
@@ -198,8 +198,8 @@ void HTMLLinkElement::attributeChanged(const QualifiedName& name, const AtomStri
     switch (name.nodeName()) {
     case AttributeNames::relAttr: {
         if (equalLettersIgnoringASCIICase(newValue, "spatial-backdrop"_s))
-            document().addConsoleMessage(MessageSource::Other, MessageLevel::Error, "The \"spatial-backdrop\" link rel value is no longer supported and was ignored. Use the <model> immersive API instead."_s);
-        auto parsedRel = LinkRelAttribute(document(), newValue);
+            protect(document())->addConsoleMessage(MessageSource::Other, MessageLevel::Error, "The \"spatial-backdrop\" link rel value is no longer supported and was ignored. Use the <model> immersive API instead."_s);
+        auto parsedRel = LinkRelAttribute(protect(document()), newValue);
         auto didMutateRel = parsedRel != m_relAttribute;
         m_relAttribute = WTF::move(parsedRel);
         if (m_relList)
@@ -243,9 +243,16 @@ void HTMLLinkElement::attributeChanged(const QualifiedName& name, const AtomStri
         m_media = WTF::move(media);
         process();
         if (m_sheet && !isDisabled())
-            m_styleScope->didChangeActiveStyleSheetCandidates();
+            protect(m_styleScope)->didChangeActiveStyleSheetCandidates();
         break;
     }
+    case AttributeNames::crossoriginAttr:
+        HTMLElement::attributeChanged(name, oldValue, newValue, attributeModificationReason);
+        // Only compression-dictionary lists crossorigin among its appropriate times to fetch:
+        // https://html.spec.whatwg.org/multipage/links.html#link-type-compression-dictionary
+        if (oldValue != newValue && m_relAttribute.isCompressionDictionary)
+            process();
+        break;
     case AttributeNames::disabledAttr:
         setDisabledState(!newValue.isNull());
         break;
@@ -309,6 +316,7 @@ void HTMLLinkElement::process()
         attributeWithoutSynchronization(imagesrcsetAttr),
         attributeWithoutSynchronization(imagesizesAttr),
         nonce(),
+        attributeWithoutSynchronization(integrityAttr),
         referrerPolicy(),
         fetchPriority(),
     };
@@ -319,8 +327,8 @@ void HTMLLinkElement::process()
     if (m_relAttribute.isStyleSheet) {
         if (m_type.isNull())
             treatAsStyleSheet = true;
-        else if (auto parsedContentType = ParsedContentType::create(m_type))
-            treatAsStyleSheet = equalLettersIgnoringASCIICase(parsedContentType->mimeType(), "text/css"_s);
+        else if (auto mimeType = MIMEType::parse(m_type))
+            treatAsStyleSheet = mimeType->essence() == "text/css"_s;
     }
     if (!treatAsStyleSheet)
         treatAsStyleSheet = document->settings().treatsAnyTextCSSLinkAsStylesheet() && m_type.containsIgnoringASCIICase("text/css"_s);
@@ -362,19 +370,17 @@ void HTMLLinkElement::process()
         if (!isActive)
             priority = DefaultResourceLoadPriority::inactiveStyleSheet;
 
-        m_integrityMetadataForPendingSheetRequest = attributeWithoutSynchronization(HTMLNames::integrityAttr);
-
         ResourceLoaderOptions options = CachedResourceLoader::defaultCachedResourceOptions();
         options.nonce = nonce();
         options.sameOriginDataURLFlag = SameOriginDataURLFlag::Set;
         if (protect(document->contentSecurityPolicy())->allowStyleWithNonce(options.nonce))
             options.contentSecurityPolicyImposition = ContentSecurityPolicyImposition::SkipPolicyCheck;
-        options.integrity = m_integrityMetadataForPendingSheetRequest;
+        options.integrity = attributeWithoutSynchronization(HTMLNames::integrityAttr);
         options.referrerPolicy = params.referrerPolicy;
-        options.fetchPriority = fetchPriority();
+        options.priority = fetchPriority();
 
         auto request = createPotentialAccessControlRequest(URL { m_url }, WTF::move(options), document, crossOrigin());
-        request.setPriority(WTF::move(priority));
+        request.setInternalPriority(WTF::move(priority));
         request.setCharset(WTF::move(charset));
         request.setInitiator(*this);
 
@@ -402,6 +408,11 @@ void HTMLLinkElement::process()
         // we no longer contain a stylesheet, e.g. perhaps rel or type was changed
         clearSheet();
         protect(m_styleScope)->didChangeActiveStyleSheetCandidates();
+        return;
+    }
+
+    if (m_relAttribute.isCompressionDictionary) {
+        m_linkLoader->loadCompressionDictionaryLink(params, document);
         return;
     }
 
@@ -451,12 +462,12 @@ void HTMLLinkElement::processInternalResourceLink(Element* element)
             return false;
         };
 
-        if (element->isConnected() && (elementMatchesLinkId(m_url.fragmentIdentifier()) || elementMatchesLinkId(PAL::decodeURLEscapeSequences(m_url.fragmentIdentifier()))))
+        if (element->isInDocumentTree() && (elementMatchesLinkId(m_url.fragmentIdentifier()) || elementMatchesLinkId(decodeURLEscapeSequences(m_url.fragmentIdentifier()))))
             indicatedElement = element;
     } else {
         indicatedElement = document->findAnchor(m_url.fragmentIdentifier());
         if (!indicatedElement)
-            indicatedElement = document->findAnchor(PAL::decodeURLEscapeSequences(m_url.fragmentIdentifier()));
+            indicatedElement = document->findAnchor(decodeURLEscapeSequences(m_url.fragmentIdentifier()));
     }
 
     // Don't match if indicatedElement "is on a stack of open elements of an HTML parser whose associated Document is doc"
@@ -536,8 +547,6 @@ void HTMLLinkElement::removingSteps(RemovalType removalType, ContainerNode& oldP
         m_styleScope = nullptr;
     }
 
-    // The observer is registered with the tree scope we are being removed from, so it must not
-    // outlive this removal: a shadow tree scope can be destroyed while this element is still alive.
     m_expectIdTargetObserver = nullptr;
 
     processInternalResourceLink();
@@ -550,7 +559,7 @@ void HTMLLinkElement::finishParsingChildren()
     HTMLElement::finishParsingChildren();
 }
 
-void HTMLLinkElement::initializeStyleSheet(Ref<StyleSheetContents>&& styleSheet, const CachedCSSStyleSheet& cachedStyleSheet, MediaQueryParserContext context)
+void HTMLLinkElement::initializeStyleSheet(Ref<StyleSheetContents>&& styleSheet, const CachedCSSStyleSheet& cachedStyleSheet, const CSSParserContext& context)
 {
     if (m_sheet) {
         ASSERT(m_sheet->ownerNode() == this);
@@ -558,18 +567,20 @@ void HTMLLinkElement::initializeStyleSheet(Ref<StyleSheetContents>&& styleSheet,
     }
 
     m_sheet = CSSStyleSheet::create(WTF::move(styleSheet), *this, cachedStyleSheet.isCORSSameOrigin());
-    protect(m_sheet)->setMediaQueries(MQ::MediaQueryParser::parse(m_media, context.context));
+    protect(m_sheet)->setMediaQueries(MQ::MediaQueryParser::parse(m_media, context));
     if (!isInShadowTree())
         protect(m_sheet)->setTitle(title());
 
     if (CheckedPtr styleScope = m_styleScope)
         styleScope->establishPreferredStylesheetSetName(*this, protect(*m_sheet));
 
-    if (!protect(m_sheet)->canAccessRules())
+    if (!protect(m_sheet)->canAccessRules()) {
+        ASSERT(m_sheet->contents().loadedFromOpaqueSource() == LoadedFromOpaqueSource::Yes);
         m_sheet->contents().setAsLoadedFromOpaqueSource();
+    }
 }
 
-void HTMLLinkElement::setCSSStyleSheet(const String& href, const URL& baseURL, ASCIILiteral charset, const CachedCSSStyleSheet* cachedStyleSheet)
+void HTMLLinkElement::setCSSStyleSheet(const String& href, const URL& baseURL, ASCIILiteral charset, const CachedCSSStyleSheet& cachedStyleSheet)
 {
     unblockRendering();
     if (!isConnected()) {
@@ -584,22 +595,13 @@ void HTMLLinkElement::setCSSStyleSheet(const String& href, const URL& baseURL, A
     // Completing the sheet load may cause scripts to execute.
     Ref<HTMLLinkElement> protectedThis(*this);
 
-    if (!cachedStyleSheet->errorOccurred() && !matchIntegrityMetadata(*cachedStyleSheet, m_integrityMetadataForPendingSheetRequest)) {
-        document->addConsoleMessage(MessageSource::Security, MessageLevel::Error, makeString("Cannot load stylesheet "_s, integrityMismatchDescription(*cachedStyleSheet, m_integrityMetadataForPendingSheetRequest)));
-
-        m_loading = false;
-        sheetLoaded();
-        notifyLoadedSheetAndAllCriticalSubresources(true);
-        return;
-    }
-
-    CSSParserContext parserContext(document.get(), baseURL, charset);
+    CSSParserContext parserContext(document.get(), baseURL, charset, IsExternalStyleSheet::Yes, cachedStyleSheet.referrerPolicy(), cachedStyleSheet.isCORSSameOrigin() ? LoadedFromOpaqueSource::No : LoadedFromOpaqueSource::Yes);
     auto cachePolicy = frame->loader().subresourceCachePolicy(baseURL);
 
-    if (auto restoredSheet = const_cast<CachedCSSStyleSheet*>(cachedStyleSheet)->restoreParsedStyleSheet(parserContext, cachePolicy, frame->loader())) {
+    if (auto restoredSheet = const_cast<CachedCSSStyleSheet&>(cachedStyleSheet).restoreParsedStyleSheet(parserContext, cachePolicy, frame->loader())) {
         ASSERT(restoredSheet->isCacheable());
         ASSERT(!restoredSheet->isLoading());
-        initializeStyleSheet(restoredSheet.releaseNonNull(), *cachedStyleSheet, MediaQueryParserContext(parserContext));
+        initializeStyleSheet(restoredSheet.releaseNonNull(), cachedStyleSheet, parserContext);
 
         m_loading = false;
         sheetLoaded();
@@ -608,7 +610,7 @@ void HTMLLinkElement::setCSSStyleSheet(const String& href, const URL& baseURL, A
     }
 
     auto styleSheet = StyleSheetContents::create(href, parserContext);
-    initializeStyleSheet(styleSheet.copyRef(), *cachedStyleSheet, MediaQueryParserContext(parserContext));
+    initializeStyleSheet(styleSheet.copyRef(), cachedStyleSheet, parserContext);
 
     // FIXME: Set the visibility option based on m_sheet being clean or not.
     // Best approach might be to set it on the style sheet content itself or its context parser otherwise.
@@ -620,11 +622,11 @@ void HTMLLinkElement::setCSSStyleSheet(const String& href, const URL& baseURL, A
     }
 
     m_loading = false;
-    styleSheet.get().notifyLoadedSheet(cachedStyleSheet);
+    styleSheet.get().notifyLoadedSheet(&cachedStyleSheet);
     styleSheet.get().checkLoaded();
 
     if (styleSheet.get().isCacheable())
-        const_cast<CachedCSSStyleSheet*>(cachedStyleSheet)->saveParsedStyleSheet(WTF::move(styleSheet));
+        const_cast<CachedCSSStyleSheet&>(cachedStyleSheet).saveParsedStyleSheet(WTF::move(styleSheet));
 }
 
 bool HTMLLinkElement::styleSheetIsLoading() const
@@ -652,7 +654,7 @@ bool HTMLLinkElement::mediaAttributeMatches() const
     auto mediaQueryList = MQ::MediaQueryParser::parse(m_media, document->cssParserContext());
     LOG(MediaQueries, "HTMLLinkElement::mediaAttributeMatches");
 
-    MQ::MediaQueryEvaluator evaluator(protect(document->frame())->view()->mediaType(), document.get());
+    MQ::MediaQueryEvaluator evaluator(protect(document->view())->mediaType(), document.get());
     return evaluator.evaluate(mediaQueryList);
 }
 
@@ -756,7 +758,7 @@ std::optional<LinkIconType> HTMLLinkElement::iconType() const
     return m_relAttribute.iconType;
 }
 
-static bool NODELETE mayFetchResource(LinkRelAttribute relAttribute)
+NODELETE static bool mayFetchResource(LinkRelAttribute relAttribute)
 {
     // https://html.spec.whatwg.org/multipage/links.html#linkTypes
     return relAttribute.isStyleSheet

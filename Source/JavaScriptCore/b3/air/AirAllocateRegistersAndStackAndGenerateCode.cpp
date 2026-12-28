@@ -43,7 +43,7 @@
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
-namespace JSC { namespace B3 { namespace Air {
+namespace JSC::B3::Air {
 
 namespace GenerateAndAllocateRegistersInternal {
 static constexpr bool verbose = false;
@@ -119,7 +119,7 @@ void GenerateAndAllocateRegisters::insertBlocksForFlushAfterTerminalPatchpoints(
         if (inst.kind.opcode != Patch)
             continue;
 
-        UncheckedKeyHashMap<Tmp, Arg*> needToDef;
+        HashMap<Tmp, Arg*> needToDef;
 
         inst.forEachArg([&] (Arg& arg, Arg::Role role, Bank, Width) {
             if (!arg.isTmp())
@@ -435,7 +435,7 @@ void GenerateAndAllocateRegisters::prepareForGeneration()
             auto flushToFreeList = [&] {
                 for (auto* stackSlot : toFree)
                     freeSlots.append(stackSlot);
-                toFree.clear();
+                toFree.shrink(0);
             };
 
             for (Tmp tmp : m_liveness->liveAtHead(block))
@@ -508,8 +508,8 @@ void GenerateAndAllocateRegisters::prepareForGeneration()
         UnifiedTmpLiveness liveness(m_code);
         for (BasicBlock* block : m_code) {
             auto assertLivenessAreEqual = [&] (auto a, auto b) {
-                UncheckedKeyHashSet<Tmp> livenessA;
-                UncheckedKeyHashSet<Tmp> livenessB;
+                HashSet<Tmp> livenessA;
+                HashSet<Tmp> livenessB;
                 for (Tmp tmp : a) {
                     if (tmp.isReg() && isDisallowedRegister(tmp.reg()))
                         continue;
@@ -571,7 +571,7 @@ void GenerateAndAllocateRegisters::generate(CCallHelpers& jit)
     context.blockLabels.resize(m_code.size());
     for (BasicBlock* block : m_code)
         context.blockLabels[block] = Box<CCallHelpers::Label>::create();
-    IndexMap<BasicBlock*, CCallHelpers::JumpList> blockJumps(m_code.size());
+    context.blockJumps.resize(m_code.size());
 
     auto link = [&] (CCallHelpers::Jump jump, BasicBlock* target) {
         if (context.blockLabels[target]->isSet()) {
@@ -579,13 +579,14 @@ void GenerateAndAllocateRegisters::generate(CCallHelpers& jit)
             return;
         }
 
-        blockJumps[target].append(jump);
+        context.blockJumps[target].append(jump);
     };
 
     Disassembler* disassembler = m_code.disassembler();
     PCToOriginMap& pcToOriginMap = m_code.proc().pcToOriginMap();
+    bool shouldPreserveB3Origins = m_code.shouldPreserveB3Origins();
     auto addItem = [&](Inst& inst) {
-        if (!m_code.shouldPreserveB3Origins())
+        if (!shouldPreserveB3Origins)
             return;
         if (inst.origin)
             pcToOriginMap.appendItem(m_jit->labelIgnoringWatchpoints(), inst.origin->origin());
@@ -598,8 +599,9 @@ void GenerateAndAllocateRegisters::generate(CCallHelpers& jit)
 
     for (BasicBlock* block : m_code) {
         context.currentBlock = block;
+        context.nextBlock = m_code.findNextBlock(block);
         context.indexInBlock = UINT_MAX;
-        blockJumps[block].link(m_jit);
+        context.blockJumps[block].link(m_jit);
         CCallHelpers::Label label = m_jit->label();
         *context.blockLabels[block] = label;
 
@@ -611,15 +613,14 @@ void GenerateAndAllocateRegisters::generate(CCallHelpers& jit)
             if (disassembler)
                 disassembler->startEntrypoint(*m_jit); 
 
-            m_code.prologueGeneratorForEntrypoint(*entrypointIndex)->run(*m_jit, m_code);
+            m_code.prologueGeneratorForEntrypoint(*entrypointIndex)->run(*m_jit, m_code, context);
 
             if (disassembler)
                 disassembler->endEntrypoint(*m_jit); 
         } else
             ASSERT(!m_code.isEntrypoint(block));
 
-        auto startLabel = m_jit->labelIgnoringWatchpoints();
-
+        auto startLabel = disassembler ? m_jit->labelIgnoringWatchpoints() : CCallHelpers::Label();
         {
             auto iter = m_blocksAfterTerminalPatchForSpilling.find(block);
             if (iter != m_blocksAfterTerminalPatchForSpilling.end()) {
@@ -664,7 +665,7 @@ void GenerateAndAllocateRegisters::generate(CCallHelpers& jit)
         for (size_t instIndex = 0; instIndex < block->size(); ++instIndex) {
             checkConsistency();
 
-            if (instIndex && !isReplayingSameInst)
+            if (instIndex && !isReplayingSameInst && disassembler)
                 startLabel = m_jit->labelIgnoringWatchpoints();
 
             context.indexInBlock = instIndex;
@@ -682,11 +683,6 @@ void GenerateAndAllocateRegisters::generate(CCallHelpers& jit)
                 if (inst.kind.opcode == Move)
                     return true;
                 if (inst.kind.opcode == MoveDouble)
-                    return true;
-                // on 32 bit, a Move32 doesn't have the same zero-extending
-                // semantics it does on 64-bit, so we can treat it exactly like
-                // a Move
-                if (is32Bit() && inst.kind.opcode == Move32)
                     return true;
                 return false;
             })();
@@ -960,7 +956,7 @@ void GenerateAndAllocateRegisters::generate(CCallHelpers& jit)
                     }
                 }
 
-                if (inst.kind.opcode == Jump && block->successorBlock(0) == m_code.findNextBlock(block))
+                if (inst.kind.opcode == Jump && block->successorBlock(0) == context.nextBlock)
                     needsToGenerate = false;
 
                 if (isReturn(inst.kind.opcode)) {
@@ -985,7 +981,7 @@ void GenerateAndAllocateRegisters::generate(CCallHelpers& jit)
                             break;
                         case 2:
                             link(jump, block->successorBlock(0));
-                            if (block->successorBlock(1) != m_code.findNextBlock(block))
+                            if (block->successorBlock(1) != context.nextBlock)
                                 link(m_jit->jump(), block->successorBlock(1));
                             break;
                         default:
@@ -996,9 +992,8 @@ void GenerateAndAllocateRegisters::generate(CCallHelpers& jit)
                 }
             }
 
-            auto endLabel = m_jit->labelIgnoringWatchpoints();
             if (disassembler)
-                disassembler->addInst(&inst, startLabel, endLabel);
+                disassembler->addInst(&inst, startLabel, m_jit->labelIgnoringWatchpoints());
 
             ++m_globalInstIndex;
         }
@@ -1018,7 +1013,7 @@ void GenerateAndAllocateRegisters::generate(CCallHelpers& jit)
 
     for (auto& entry : m_blocksAfterTerminalPatchForSpilling) {
         entry.value.jump.linkTo(m_jit->label(), m_jit);
-        const UncheckedKeyHashMap<Tmp, Arg*>& spills = entry.value.defdTmps;
+        const HashMap<Tmp, Arg*>& spills = entry.value.defdTmps;
         for (auto& entry : spills) {
             Arg* arg = entry.value;
             if (!arg->isTmp())
@@ -1032,6 +1027,7 @@ void GenerateAndAllocateRegisters::generate(CCallHelpers& jit)
     }
 
     context.currentBlock = nullptr;
+    context.nextBlock = nullptr;
     context.indexInBlock = UINT_MAX;
     
     Vector<CCallHelpers::Label> entrypointLabels(m_code.numEntrypoints());
@@ -1054,7 +1050,7 @@ void GenerateAndAllocateRegisters::generate(CCallHelpers& jit)
     pcToOriginMap.appendItem(m_jit->labelIgnoringWatchpoints(), Origin());
 }
 
-} } } // namespace JSC::B3::Air
+} // namespace JSC::B3::Air
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 

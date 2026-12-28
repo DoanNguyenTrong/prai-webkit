@@ -1,0 +1,4 @@
+Enough test for several lines of content.
+
+PASS drawElementImage does not draw cross-origin background images for first-line
+

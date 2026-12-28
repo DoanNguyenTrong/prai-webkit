@@ -12,12 +12,16 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 
+#include <array>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <string_view>
+
+#include "common/span.h"
 
 namespace angle
 {
@@ -69,18 +73,22 @@ const char *GetSingleArg(const char *flag,
     return nullptr;
 }
 
-using DisplayTypeInfo = std::pair<const char *, EGLint>;
+struct DisplayTypeInfo
+{
+    std::string_view name;
+    EGLint eglEnum;
+};
 
-const DisplayTypeInfo kDisplayTypes[] = {
-    {"d3d11", EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE},
-    {"gl", EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE},
-    {"gles", EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE},
-    {"metal", EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE},
-    {"null", EGL_PLATFORM_ANGLE_TYPE_NULL_ANGLE},
-    {"swiftshader", EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE},
-    {"vulkan", EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE},
-    {"vulkan-null", EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE},
-    {"webgpu", EGL_PLATFORM_ANGLE_TYPE_WEBGPU_ANGLE},
+constexpr std::array kDisplayTypes = {
+    DisplayTypeInfo{"d3d11", EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE},
+    DisplayTypeInfo{"gl", EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE},
+    DisplayTypeInfo{"gles", EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE},
+    DisplayTypeInfo{"metal", EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE},
+    DisplayTypeInfo{"null", EGL_PLATFORM_ANGLE_TYPE_NULL_ANGLE},
+    DisplayTypeInfo{"swiftshader", EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE},
+    DisplayTypeInfo{"vulkan", EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE},
+    DisplayTypeInfo{"vulkan-null", EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE},
+    DisplayTypeInfo{"webgpu", EGL_PLATFORM_ANGLE_TYPE_WEBGPU_ANGLE},
 };
 }  // anonymous namespace
 
@@ -151,6 +159,8 @@ void ProcessHandle::reset()
     }
 }
 
+namespace
+{
 bool ParseIntArgWithHandling(const char *flag,
                              int *argc,
                              char **argv,
@@ -164,38 +174,44 @@ bool ParseIntArgWithHandling(const char *flag,
         return false;
     }
 
-    char *end            = nullptr;
-    const long longValue = ANGLE_UNSAFE_TODO(strtol(value, &end, 10));
+    const std::string_view valueView(value);
+    const Span valueSpan(valueView);
+    int intValue = 0;
+    const std::from_chars_result result =
+        std::from_chars(valueSpan.begin(), valueSpan.end(), intValue);
 
-    if (*end != '\0')
+    if (result.ptr != valueSpan.end() || result.ec == std::errc::invalid_argument)
     {
         printf("Error parsing integer flag value.\n");
         exit(EXIT_FAILURE);
     }
 
-    if (longValue == LONG_MAX || longValue == LONG_MIN || static_cast<int>(longValue) != longValue)
+    if (result.ec == std::errc::result_out_of_range)
     {
         printf("Overflow when parsing integer flag value.\n");
         exit(EXIT_FAILURE);
     }
 
-    *valueOut = static_cast<int>(longValue);
+    *valueOut = intValue;
     // Note: return value is always false with ArgHandling::Preserve handling
     return handling == ArgHandling::Delete;
 }
 
-bool ParseIntArg(const char *flag, int *argc, char **argv, int argIndex, int *valueOut)
-{
-    return ParseIntArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Delete);
-}
-
-bool ParseFlag(const char *flag, int *argc, char **argv, int argIndex, bool *flagOut)
+bool ParseFlagWithHandling(const char *flag,
+                           int *argc,
+                           char **argv,
+                           int argIndex,
+                           bool *flagOut,
+                           ArgHandling handling)
 {
     if (ANGLE_UNSAFE_TODO(strcmp(flag, argv[argIndex])) == 0)
     {
         *flagOut = true;
-        DeleteArg(argc, argv, argIndex);
-        return true;
+        if (handling == ArgHandling::Delete)
+        {
+            DeleteArg(argc, argv, argIndex);
+            return true;
+        }
     }
     return false;
 }
@@ -217,11 +233,6 @@ bool ParseStringArgWithHandling(const char *flag,
     return handling == ArgHandling::Delete;
 }
 
-bool ParseStringArg(const char *flag, int *argc, char **argv, int argIndex, std::string *valueOut)
-{
-    return ParseStringArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Delete);
-}
-
 bool ParseCStringArgWithHandling(const char *flag,
                                  int *argc,
                                  char **argv,
@@ -239,10 +250,62 @@ bool ParseCStringArgWithHandling(const char *flag,
     // Note: return value is always false with ArgHandling::Preserve handling
     return handling == ArgHandling::Delete;
 }
+}  // anonymous namespace
 
-bool ParseCStringArg(const char *flag, int *argc, char **argv, int argIndex, const char **valueOut)
+bool ParseAndDeleteFlag(const char *flag, int *argc, char **argv, int argIndex, bool *flagOut)
+{
+    return ParseFlagWithHandling(flag, argc, argv, argIndex, flagOut, ArgHandling::Delete);
+}
+
+bool ParseAndDeleteIntArg(const char *flag, int *argc, char **argv, int argIndex, int *valueOut)
+{
+    return ParseIntArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Delete);
+}
+
+bool ParseAndDeleteStringArg(const char *flag,
+                             int *argc,
+                             char **argv,
+                             int argIndex,
+                             std::string *valueOut)
+{
+    return ParseStringArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Delete);
+}
+
+bool ParseAndDeleteCStringArg(const char *flag,
+                              int *argc,
+                              char **argv,
+                              int argIndex,
+                              const char **valueOut)
 {
     return ParseCStringArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Delete);
+}
+
+bool ParseAndPreserveFlag(const char *flag, int *argc, char **argv, int argIndex, bool *flagOut)
+{
+    return ParseFlagWithHandling(flag, argc, argv, argIndex, flagOut, ArgHandling::Preserve);
+}
+
+bool ParseAndPreserveIntArg(const char *flag, int *argc, char **argv, int argIndex, int *valueOut)
+{
+    return ParseIntArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Preserve);
+}
+
+bool ParseAndPreserveStringArg(const char *flag,
+                               int *argc,
+                               char **argv,
+                               int argIndex,
+                               std::string *valueOut)
+{
+    return ParseStringArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Preserve);
+}
+
+bool ParseAndPreserveCStringArg(const char *flag,
+                                int *argc,
+                                char **argv,
+                                int argIndex,
+                                const char **valueOut)
+{
+    return ParseCStringArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Preserve);
 }
 
 void AddArg(int *argc, char **argv, const char *arg)
@@ -260,12 +323,13 @@ uint32_t GetPlatformANGLETypeFromArg(const char *useANGLEArg, uint32_t defaultPl
         return defaultPlatformType;
     }
 
+    const std::string_view useANGLEView(useANGLEArg);
     for (const DisplayTypeInfo &displayTypeInfo : kDisplayTypes)
     {
-        if (ANGLE_UNSAFE_TODO(strcmp(displayTypeInfo.first, useANGLEArg)) == 0)
+        if (displayTypeInfo.name == useANGLEView)
         {
-            std::cout << "Using ANGLE back-end API: " << displayTypeInfo.first << std::endl;
-            return displayTypeInfo.second;
+            std::cout << "Using ANGLE back-end API: " << displayTypeInfo.name << std::endl;
+            return displayTypeInfo.eglEnum;
         }
     }
 
@@ -277,11 +341,12 @@ uint32_t GetANGLEDeviceTypeFromArg(const char *useANGLEArg, uint32_t defaultDevi
 {
     if (useANGLEArg)
     {
-        if (ANGLE_UNSAFE_TODO(strcmp(useANGLEArg, "swiftshader")) == 0)
+        const std::string_view useANGLEView(useANGLEArg);
+        if (useANGLEView == "swiftshader")
         {
             return EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE;
         }
-        if (ANGLE_UNSAFE_TODO(strstr(useANGLEArg, "null")) != 0)
+        if (useANGLEView.find("null") != std::string_view::npos)
         {
             return EGL_PLATFORM_ANGLE_DEVICE_TYPE_NULL_ANGLE;
         }

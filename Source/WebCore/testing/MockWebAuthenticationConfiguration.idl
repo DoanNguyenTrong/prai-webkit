@@ -46,7 +46,8 @@
     "wrong-channel-id",
     "malicious-payload",
     "unsupported-options",
-    "wrong-nonce"
+    "wrong-nonce",
+    "short-init-response"
 };
 
 [
@@ -110,6 +111,7 @@
     sequence<octet> pinProtocols = [];
     long maxCredentialCountInList = 1;
     long maxCredentialIdLength = 64;
+    sequence<long long> algorithms = [];
 };
 
 [

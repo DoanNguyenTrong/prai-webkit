@@ -28,12 +28,13 @@
 #include "Decoder.h"
 #include "Encoder.h"
 #include "IPCSemaphore.h"
+#include "WebKitSharedExportMacros.h"
 #include <wtf/TZoneMallocInlines.h>
 
 namespace IPC {
 
 struct EventSignalPair;
-std::optional<EventSignalPair> createEventSignalPair();
+WEBKIT_SHARED_EXPORT std::optional<EventSignalPair> createEventSignalPair();
 
 // A waitable Event object (and corresponding Signal object), where the
 // Signal object can be serialized across IPC.
@@ -49,7 +50,7 @@ public:
     Signal& operator=(Signal&& other) = default;
 
 #if PLATFORM(COCOA)
-    void signal();
+    WEBKIT_SHARED_EXPORT void signal();
 
     MachSendRight takeSendRight() { return WTF::move(m_sendRight); }
 #else
@@ -88,22 +89,24 @@ class Event {
     WTF_MAKE_NONCOPYABLE(Event);
 public:
 #if PLATFORM(COCOA)
-    ~Event();
+    WEBKIT_SHARED_EXPORT ~Event();
     Event(Event&& other)
-        : m_receiveRight(WTF::move(other.m_receiveRight))
+        : m_receiveRight(std::exchange(other.m_receiveRight, MACH_PORT_NULL))
+        , m_peerDied(std::exchange(other.m_peerDied, true))
     {
-        other.m_receiveRight = MACH_PORT_NULL;
     }
 
     Event& operator=(Event&& other)
     {
-        m_receiveRight = WTF::move(other.m_receiveRight);
-        other.m_receiveRight = MACH_PORT_NULL;
+        // Swap instead of overwrite: this instance may still own a receive right that needs to be
+        // deallocated, and its no-senders notification cleared, in ~Event().
+        std::swap(m_receiveRight, other.m_receiveRight);
+        std::swap(m_peerDied, other.m_peerDied);
         return *this;
     }
 
     bool wait();
-    bool waitFor(Timeout);
+    WEBKIT_SHARED_EXPORT bool waitFor(Timeout);
 #else
     Event(Event&& other) = default;
     Event& operator=(Event&& other) = default;
@@ -134,6 +137,7 @@ private:
 
 #if PLATFORM(COCOA)
     mach_port_t m_receiveRight;
+    bool m_peerDied { false };
 #else
     Semaphore m_semaphore;
 #endif
@@ -148,10 +152,18 @@ struct EventSignalPair {
 inline std::optional<EventSignalPair> createEventSignalPair()
 {
     Semaphore event;
+#if OS(LINUX)
+    if (!event)
+        return std::nullopt;
+#endif
 #if PLATFORM(WIN)
     Semaphore signal(Win32Handle { event.m_semaphoreHandle });
 #else
     Semaphore signal(event.m_fd.duplicate());
+#endif
+#if OS(LINUX)
+    if (!signal)
+        return std::nullopt;
 #endif
     return EventSignalPair { Event { WTF::move(event) }, Signal { WTF::move(signal) } };
 }

@@ -27,6 +27,7 @@
 
 #if ENABLE(UI_SIDE_COMPOSITING)
 
+#include "WebKitSharedExportMacros.h"
 #include <WebCore/FrameIdentifier.h>
 #include <wtf/Markable.h>
 #include <wtf/text/WTFString.h>
@@ -37,22 +38,23 @@ class ScrollingStateTree;
 
 namespace WebKit {
 
-class RemoteScrollingCoordinatorTransaction {
+class WEBKIT_SHARED_EXPORT RemoteScrollingCoordinatorTransaction {
 public:
     enum class FromDeserialization : bool { No, Yes };
     RemoteScrollingCoordinatorTransaction();
-    RemoteScrollingCoordinatorTransaction(std::unique_ptr<WebCore::ScrollingStateTree>&&, bool, std::optional<WebCore::FrameIdentifier> = std::nullopt, FromDeserialization = FromDeserialization::Yes);
+    RemoteScrollingCoordinatorTransaction(std::unique_ptr<WebCore::ScrollingStateTree>&&, bool, std::optional<WebCore::FrameIdentifier> = std::nullopt, bool isFullCommit = false, FromDeserialization = FromDeserialization::Yes);
     RemoteScrollingCoordinatorTransaction(RemoteScrollingCoordinatorTransaction&&);
     RemoteScrollingCoordinatorTransaction& operator=(RemoteScrollingCoordinatorTransaction&&);
     ~RemoteScrollingCoordinatorTransaction();
 
-    std::unique_ptr<WebCore::ScrollingStateTree>& scrollingStateTree() { return m_scrollingStateTree; }
-    const std::unique_ptr<WebCore::ScrollingStateTree>& scrollingStateTree() const { return m_scrollingStateTree; }
+    std::unique_ptr<WebCore::ScrollingStateTree>& scrollingStateTree() LIFETIME_BOUND { return m_scrollingStateTree; }
+    const std::unique_ptr<WebCore::ScrollingStateTree>& scrollingStateTree() const LIFETIME_BOUND { return m_scrollingStateTree; }
 
     std::optional<WebCore::FrameIdentifier> rootFrameIdentifier() const { return m_rootFrameID; }
     void setFrameIdentifier(WebCore::FrameIdentifier identifier) { m_rootFrameID = identifier; }
 
     bool clearScrollLatching() const { return m_clearScrollLatching; }
+    bool isFullCommit() const { return m_isFullCommit; }
 
 #if !defined(NDEBUG) || !LOG_DISABLED
     String description() const;
@@ -65,6 +67,7 @@ private:
     // Data encoded here should be "imperative" (valid just for one transaction). Stateful things should live on scrolling tree nodes.
     // Maybe RequestedScrollData should move here.
     bool m_clearScrollLatching { false };
+    bool m_isFullCommit { false };
 
     // Frame Identifier for the root frame of this transaction
     Markable<WebCore::FrameIdentifier> m_rootFrameID;

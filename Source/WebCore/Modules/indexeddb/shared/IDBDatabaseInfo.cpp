@@ -26,6 +26,7 @@
 #include "config.h"
 #include "IDBDatabaseInfo.h"
 
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/StringBuilder.h>
 
@@ -40,21 +41,6 @@ IDBDatabaseInfo::IDBDatabaseInfo(const String& name, uint64_t version, uint64_t 
     , m_maxObjectStoreID(maxObjectStoreID)
     , m_objectStoreMap(WTF::move(objectStoreMap))
 {
-}
-
-IDBDatabaseInfo::IDBDatabaseInfo(const IDBDatabaseInfo& other, IsolatedCopyTag)
-    : m_name(other.m_name.isolatedCopy())
-    , m_version(other.m_version)
-    , m_maxIndexID(other.m_maxIndexID)
-    , m_maxObjectStoreID(other.m_maxObjectStoreID)
-{
-    for (const auto& entry : other.m_objectStoreMap)
-        m_objectStoreMap.set(entry.key, entry.value.isolatedCopy());
-}
-
-IDBDatabaseInfo IDBDatabaseInfo::isolatedCopy() const
-{
-    return { *this, IDBDatabaseInfo::IsolatedCopy };
 }
 
 bool IDBDatabaseInfo::hasObjectStore(const String& name) const

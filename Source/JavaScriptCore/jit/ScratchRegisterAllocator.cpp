@@ -58,16 +58,9 @@ void ScratchRegisterAllocator::lock(FPRReg reg)
     m_lockedRegisters.add(reg, IgnoreVectors);
 }
 
-void ScratchRegisterAllocator::lock(JSValueRegs regs)
-{
-    lock(regs.tagGPR());
-    lock(regs.payloadGPR());
-}
-
 template<typename BankInfo>
-typename BankInfo::RegisterType ScratchRegisterAllocator::allocateScratch()
+std::optional<typename BankInfo::RegisterType> ScratchRegisterAllocator::tryAllocateScratch()
 {
-    // First try to allocate a register that is totally free.
     for (unsigned i = 0; i < BankInfo::numberOfRegisters; ++i) {
         auto reg = BankInfo::toRegister(i);
         if (!m_lockedRegisters.contains(reg, IgnoreVectors)
@@ -77,6 +70,15 @@ typename BankInfo::RegisterType ScratchRegisterAllocator::allocateScratch()
             return reg;
         }
     }
+    return std::nullopt;
+}
+
+template<typename BankInfo>
+typename BankInfo::RegisterType ScratchRegisterAllocator::allocateScratch()
+{
+    // First try to allocate a register that is totally free.
+    if (auto reg = tryAllocateScratch<BankInfo>())
+        return *reg;
     
     // Since that failed, try to allocate a register that is not yet
     // locked or used for scratch.
@@ -97,6 +99,8 @@ typename BankInfo::RegisterType ScratchRegisterAllocator::allocateScratch()
 
 GPRReg ScratchRegisterAllocator::allocateScratchGPR() { return allocateScratch<GPRInfo>(); }
 FPRReg ScratchRegisterAllocator::allocateScratchFPR() { return allocateScratch<FPRInfo>(); }
+GPRReg ScratchRegisterAllocator::tryAllocateScratchGPR() { return tryAllocateScratch<GPRInfo>().value_or(InvalidGPRReg); }
+FPRReg ScratchRegisterAllocator::tryAllocateScratchFPR() { return tryAllocateScratch<FPRInfo>().value_or(InvalidFPRReg); }
 
 ScratchRegisterAllocator::PreservedState ScratchRegisterAllocator::preserveReusedRegistersByPushing(AssemblyHelpers& jit, ExtraStackSpace extraStackSpace)
 {
@@ -182,10 +186,6 @@ unsigned ScratchRegisterAllocator::preserveRegistersToStackForCall(AssemblyHelpe
             offset += conservativeRegisterBytesWithoutVectors(reg);
         }
     }
-#if !CPU(REGISTER64)
-    if (byteSizeOfSetRegisters > offset)
-        offset = WTF::roundUpToMultipleOf<2*bytesForWidth(pointerWidth())>(offset);
-#endif
     spooler.finalizeGPR();
 
     for (FPRReg reg = MacroAssembler::firstFPRegister(); reg <= MacroAssembler::lastFPRegister(); reg = MacroAssembler::nextFPRegister(reg)) {
@@ -226,10 +226,6 @@ void ScratchRegisterAllocator::restoreRegistersFromStackForCall(AssemblyHelpers&
             offset += conservativeRegisterBytesWithoutVectors(reg);
         }
     }
-#if !CPU(REGISTER64)
-    if (byteSizeOfSetRegisters > offset)
-        offset = WTF::roundUpToMultipleOf<2*bytesForWidth(pointerWidth())>(offset);
-#endif
     spooler.finalizeGPR();
 
     for (FPRReg reg = MacroAssembler::firstFPRegister(); reg <= MacroAssembler::lastFPRegister(); reg = MacroAssembler::nextFPRegister(reg)) {

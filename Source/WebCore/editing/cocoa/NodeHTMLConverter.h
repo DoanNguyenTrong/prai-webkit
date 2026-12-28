@@ -26,12 +26,31 @@
 #import <WebCore/AttributedString.h>
 #import <WebCore/FrameIdentifier.h>
 #import <WebCore/SimpleRange.h>
-#import <wtf/HashMap.h>
 
 namespace WebCore {
 
+class Position;
+struct BlockPresentationIntent;
+
 enum class IgnoreUserSelectNone : bool;
 
-WEBCORE_EXPORT AttributedString attributedString(const SimpleRange&, IgnoreUserSelectNone, HashMap<FrameIdentifier, AttributedString>&& remoteFrameContent = { });
+// Marks a placeholder for the contents of a remote frame.
+WEBCORE_EXPORT NSString *remoteFrameIdentifierAttributeName();
+
+enum class MarkRemoteFrameContentPositions : bool { No, Yes };
+
+WEBCORE_EXPORT RetainPtr<NSAttributedString> attributedStringByReplacingRemoteFrameMarkers(RetainPtr<NSAttributedString>&&, const HashMap<FrameIdentifier, AttributedString>& remoteFrameContent);
+
+#if ASSERT_ENABLED
+WEBCORE_EXPORT bool containsRemoteFrameContentMarkers(NSAttributedString *);
+#endif
+
+WEBCORE_EXPORT AttributedString attributedString(const SimpleRange&, IgnoreUserSelectNone, MarkRemoteFrameContentPositions = MarkRemoteFrameContentPositions::No);
+
+// Overrides the __NSPresentationIntentHTMLInterchange default, or stops overriding it if the value is null.
+WEBCORE_EXPORT void setPresentationIntentHTMLInterchangeEnabledForTesting(std::optional<bool>);
+WEBCORE_EXPORT bool presentationIntentHTMLInterchangeEnabled();
+
+Vector<BlockPresentationIntent> blockPresentationIntentsAtPosition(const Position&);
 
 } // namespace WebCore

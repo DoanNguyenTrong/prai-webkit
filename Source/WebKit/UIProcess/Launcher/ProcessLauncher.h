@@ -93,7 +93,7 @@ struct ProcessLaunchOptions {
     bool shouldMakeProcessLaunchFailForTesting { false };
 
 #if PLATFORM(GTK) || PLATFORM(WPE)
-    HashMap<CString, SandboxPermission> extraSandboxPaths { };
+    HashMap<UTF8CString, SandboxPermission> extraSandboxPaths { };
 #if ENABLE(DEVELOPER_MODE)
     String processCmdPrefix { };
 #endif
@@ -132,10 +132,8 @@ public:
         virtual void didFinishLaunching(ProcessLauncher*, IPC::Connection::Identifier&&) = 0;
         virtual bool shouldConfigureJSCForTesting() const { return false; }
         virtual bool isJITEnabled() const { return true; }
-        virtual bool shouldEnableSharedArrayBuffer() const { return false; }
         virtual bool shouldEnableLockdownMode() const { return false; }
         virtual bool shouldEnableEnhancedSecurity() const { return false; }
-        virtual bool shouldDisableJITCage() const { return false; }
 #if PLATFORM(COCOA)
         virtual RefPtr<XPCEventHandler> xpcEventHandler() const { return nullptr; }
 #endif
@@ -151,14 +149,14 @@ public:
     bool isLaunching() const { return m_isLaunching; }
     ProcessID processID() const { return m_processID; }
 
-    void terminateProcess();
+    void terminateProcess(const String& reason = { });
     void invalidate();
 
 #if USE(EXTENSIONKIT)
     const std::optional<ExtensionProcess>& extensionProcess() const LIFETIME_BOUND { return m_process; }
     void setIsRetryingLaunch() { m_isRetryingLaunch = true; }
     bool isRetryingLaunch() const { return m_isRetryingLaunch; }
-    LaunchGrant* launchGrant() const { return m_launchGrant.get(); }
+    LaunchGrant* launchGrant() const LIFETIME_BOUND { return m_launchGrant.get(); }
     void releaseLaunchGrant() { m_launchGrant = nullptr; }
     static bool hasExtensionsInAppBundle();
 #endif
@@ -176,6 +174,15 @@ private:
 
 #if PLATFORM(COCOA)
     void terminateXPCConnection();
+
+    bool isLaunchedAsXPCService() const
+    {
+#if USE(EXTENSIONKIT)
+        return !m_process;
+#else
+        return true;
+#endif
+    }
 #endif
 
     CheckedPtr<Client> m_client;

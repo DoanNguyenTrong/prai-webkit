@@ -33,6 +33,7 @@
 #include "CallGraph.h"
 #include "WGSL.h"
 #include "WGSLShaderModule.h"
+#include <wtf/Borrow.h>
 #include <wtf/DataLog.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashTraits.h>
@@ -57,17 +58,17 @@ public:
     {
     }
 
-    static MemoryLocation NODELETE parameter(unsigned id) { return MemoryLocation { Kind::Parameter, id }; }
-    static MemoryLocation NODELETE global(unsigned id) { return MemoryLocation { Kind::Global, id }; }
-    static MemoryLocation NODELETE local(unsigned id) { return MemoryLocation { Kind::Local, id }; }
+    NODELETE static MemoryLocation parameter(unsigned id) { return MemoryLocation { Kind::Parameter, id }; }
+    NODELETE static MemoryLocation global(unsigned id) { return MemoryLocation { Kind::Global, id }; }
+    NODELETE static MemoryLocation local(unsigned id) { return MemoryLocation { Kind::Local, id }; }
 
-    Kind NODELETE kind() const { return m_kind; }
-    unsigned NODELETE id() const { return m_id; }
+    NODELETE Kind kind() const { return m_kind; }
+    NODELETE unsigned id() const { return m_id; }
 
-    bool NODELETE isParameter() const { return m_kind == Kind::Parameter; }
-    bool NODELETE isGlobal() const { return m_kind == Kind::Global; }
+    NODELETE bool isParameter() const { return m_kind == Kind::Parameter; }
+    NODELETE bool isGlobal() const { return m_kind == Kind::Global; }
 
-    bool NODELETE operator==(const MemoryLocation& other) const
+    NODELETE bool operator==(const MemoryLocation& other) const
     {
         return m_kind == other.m_kind && m_id == other.m_id;
     }
@@ -100,7 +101,7 @@ private:
     {
     }
 
-    static MemoryLocation NODELETE hashTableDeletedValue()
+    NODELETE static MemoryLocation hashTableDeletedValue()
     {
         return MemoryLocation { Kind::Invalid, std::numeric_limits<unsigned>::max() };
     }
@@ -122,8 +123,8 @@ public:
         m_string = valueString.toString();
     }
 
-    unsigned NODELETE length() const { return m_string.length(); }
-    bool NODELETE is8Bit() const { return m_string.is8Bit(); }
+    NODELETE unsigned length() const { return WTF::length(m_string); }
+    NODELETE bool is8Bit() const { return WTF::is8Bit(m_string); }
     template<typename CharacterType>
     void writeTo(std::span<CharacterType> destination) const
     {
@@ -132,14 +133,14 @@ public:
     }
 
 private:
-    String m_string;
+    RefPtr<StringImpl> m_string;
 };
 
 } // namespace WTF
 
 namespace WGSL {
 
-inline void NODELETE add(Hasher& hasher, const MemoryLocation& input)
+NODELETE inline void add(Hasher& hasher, const MemoryLocation& input)
 {
     WTF::add(hasher, input.kind());
     WTF::add(hasher, input.id());
@@ -147,10 +148,10 @@ inline void NODELETE add(Hasher& hasher, const MemoryLocation& input)
 
 struct MemoryLocationHashTraits : SimpleClassHashTraits<MemoryLocation> {
     static const bool emptyValueIsZero = false;
-    static MemoryLocation NODELETE emptyValue() { return MemoryLocation(); }
+    NODELETE static MemoryLocation emptyValue() { return MemoryLocation(); }
 
-    static void NODELETE constructDeletedValue(MemoryLocation& slot) { new (NotNull, &slot) MemoryLocation { MemoryLocation::Kind::Invalid, std::numeric_limits<unsigned>::max() }; }
-    static bool NODELETE isDeletedValue(const MemoryLocation& value)
+    NODELETE static void constructDeletedValue(MemoryLocation& slot) { new (NotNull, &slot) MemoryLocation { MemoryLocation::Kind::Invalid, std::numeric_limits<unsigned>::max() }; }
+    NODELETE static bool isDeletedValue(const MemoryLocation& value)
     {
         MemoryLocation deleted;
         constructDeletedValue(deleted);
@@ -207,7 +208,7 @@ private:
 
     ShaderModule& m_shaderModule;
     HashSet<AST::Function*> m_visitedFunctions;
-    HashMap<String, FunctionInfo> m_functions;
+    HashMap<RefPtr<StringImpl>, FunctionInfo> m_functions;
     FunctionInfo* m_function;
     Vector<MemoryLocation> m_globals;
     unsigned m_globalID { 0 };
@@ -238,7 +239,7 @@ std::optional<Error> AliasAnalysis::run()
     for (auto& declaration : m_shaderModule.declarations()) {
         if (auto* globalVar = dynamicDowncast<AST::Variable>(declaration)) {
             m_globals.append(MemoryLocation::global(m_globalID++));
-            introduceVariable(globalVar->name(), m_globals.last());
+            introduceVariable(globalVar->name(), borrow(m_globals)->last());
         } else if (auto* function = dynamicDowncast<AST::Function>(declaration)) {
             visit(*function);
             if (hasError()) [[unlikely]]
@@ -256,7 +257,7 @@ void AliasAnalysis::visit(AST::Function& function)
 
     dataLogLnIf(shouldLogAliasAnalysis, "visiting function `"_s, function.name(), '`');
     auto parameterCount = function.parameters().size();
-    auto result = m_functions.add(function.name(), FunctionInfo(parameterCount));
+    auto result = m_functions.add(function.name().id(), FunctionInfo(parameterCount));
 
     m_function = &result.iterator->value;
 
@@ -395,18 +396,22 @@ const MemoryLocation* AliasAnalysis::getRootIdentifier(const AST::Expression& ex
         return getRootIdentifier(identityExpression->expression());
     if (auto* unaryExpression = dynamicDowncast<AST::UnaryExpression>(expression))
         return getRootIdentifier(unaryExpression->expression());
+    if (auto* pointerDereference = dynamicDowncast<AST::PointerDereferenceExpression>(expression))
+        return getRootIdentifier(pointerDereference->target());
     if (auto* fieldAccess = dynamicDowncast<AST::FieldAccessExpression>(expression))
         return getRootIdentifier(fieldAccess->base());
     if (auto* indexAccess = dynamicDowncast<AST::IndexAccessExpression>(expression))
         return getRootIdentifier(indexAccess->base());
+    if (auto* call = dynamicDowncast<AST::CallExpression>(expression); call && call->isBufferViewCall() && !call->arguments().isEmpty())
+        return getRootIdentifier(call->arguments()[0]);
     if (auto* identifierExpression = dynamicDowncast<AST::IdentifierExpression>(expression))
-        return readVariable(identifierExpression->identifier().id());
+        return readVariable(identifierExpression->identifier());
     return nullptr;
 }
 
 void AliasAnalysis::visit(AST::IdentifierExpression& expression)
 {
-    auto* rootIdentifier = readVariable(expression.identifier().id());
+    auto* rootIdentifier = readVariable(expression.identifier());
     if (!rootIdentifier)
         return;
 
@@ -437,9 +442,10 @@ void AliasAnalysis::write(MemoryLocation rootIdentifier)
     if (rootIdentifier.isParameter()) {
         dataLogLnIf(shouldLogAliasAnalysis, "writing parameter "_s, rootIdentifier);
         m_function->writtenParameters.add(rootIdentifier);
-    } else if (rootIdentifier.isGlobal())
+    } else if (rootIdentifier.isGlobal()) {
         dataLogLnIf(shouldLogAliasAnalysis, "writing global "_s, rootIdentifier);
         m_function->writtenGlobals.add(rootIdentifier);
+    }
 }
 
 std::optional<FailedCheck> aliasAnalysis(ShaderModule& shaderModule)

@@ -117,9 +117,9 @@ from earlier steps. Ninja automatically calls GN to regenerate the build
 files on any configuration change. `autoninja` automatically specifies a
 thread count to `ninja` based on your system configuration.
 
-### Building with Reclient (Google employees only)
+### Building with Remote Execution (Google employees only)
 
-Reclient is the recommended distributed compiler service to build ANGLE faster.
+Siso with Remote Execution is the recommended distributed compiler service to build ANGLE faster.
 
 Step 1. Follow [Setup remote execution](https://g3doc.corp.google.com/company/teams/chrome/linux_build_instructions.md?cl=head#setup-remote-execution)
 to download the required configuration, and complete the authentication.
@@ -159,7 +159,7 @@ gcloud auth login
 
 If asked for a project ID, enter "0".
 
-Step 2. Enable the usage of reclient by adding below content in GN arg:
+Step 2. Enable remote execution by adding below content in GN arg:
 
 ```
 use_remoteexec = true
@@ -276,11 +276,11 @@ The ANGLE [`shader_translator`](../samples/shader_translator/shader_translator.c
 sample demos basic C++ API usage. To translate a GLSL ES shader, call the following
 functions in the same order:
 
- * `sh::Initialize()` initializes the translator library and must be called only once from each process using the translator.
+ * `sh::Initialize()` initializes the translator library. It is thread-safe and reference-counted; each successful call should be matched by a call to `sh::Finalize()`.
  * `sh::ContructCompiler()` creates a translator object for vertex or fragment shader.
  * `sh::Compile()` translates the given shader.
  * `sh::Destruct()` destroys the given translator.
- * `sh::Finalize()` shuts down the translator library and must be called only once from each process using the translator.
+ * `sh::Finalize()` releases an initialization reference and frees global translator state when the last active reference is released.
 
 ## OpenCL Support
 

@@ -40,7 +40,7 @@
 #include <wtf/Ref.h>
 #include <wtf/Vector.h>
 
-namespace JSC { namespace Wasm {
+namespace JSC::Wasm {
 
 struct PinnedSizeRegisterInfo {
     GPRReg boundsCheckingSizeRegister;
@@ -62,6 +62,7 @@ public:
     bool isImport() const { return m_isImport; }
     AddressType addressType() const { return m_addressType; }
     bool isMemory64() const { return m_addressType.is64Bit(); }
+    bool doesAccessOverflow(uint64_t offset, uint64_t size) const;
 
     explicit operator bool() const { return !!m_initial; }
 
@@ -73,6 +74,6 @@ private:
     AddressType m_addressType;
 };
 
-} } // namespace JSC::Wasm
+} // namespace JSC::Wasm
 
 #endif // ENABLE(WEBASSEMBLY)

@@ -125,11 +125,11 @@ public:
         return @"";
     }
 
-    static String createKeyForStorage(const String& key) { return key.isolatedCopy(); }
+    static String createKeyForStorage(const String& key) { return key; }
 };
 
 static Lock cacheUTIFromMIMETypeLock;
-static TinyLRUCache<String, RetainPtr<NSString>, 16, UTIFromMIMETypeCachePolicy>& NODELETE cacheUTIFromMIMEType() WTF_REQUIRES_LOCK(cacheUTIFromMIMETypeLock)
+NODELETE static TinyLRUCache<String, RetainPtr<NSString>, 16, UTIFromMIMETypeCachePolicy>& cacheUTIFromMIMEType() WTF_REQUIRES_LOCK(cacheUTIFromMIMETypeLock)
 {
     static NeverDestroyed<TinyLRUCache<String, RetainPtr<NSString>, 16, UTIFromMIMETypeCachePolicy>> cache;
     return cache;

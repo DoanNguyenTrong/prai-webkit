@@ -29,6 +29,7 @@
 #include <WebCore/GraphicsLayer.h>
 #include <WebCore/PlatformCALayer.h>
 
+OBJC_CLASS CAPortalLayer;
 OBJC_CLASS NSObject;
 
 namespace WebCore {
@@ -42,6 +43,7 @@ public:
     static Ref<PlatformCALayerCocoa> create(void* platformLayer, PlatformCALayerClient*);
 
     WEBCORE_EXPORT static LayerType layerTypeForPlatformLayer(PlatformLayer*);
+    WEBCORE_EXPORT static void configurePortalLayer(CAPortalLayer *);
 
     ~PlatformCALayerCocoa();
 
@@ -53,7 +55,7 @@ public:
 
     void copyContentsFromLayer(PlatformCALayer*) override;
 
-    PlatformCALayer* superlayer() const override;
+    RefPtr<PlatformCALayer> superlayer() const override;
     void removeFromSuperlayer() override;
     void setSublayers(const PlatformCALayerList&) override;
     PlatformCALayerList sublayersForLogging() const override;
@@ -61,7 +63,7 @@ public:
     void appendSublayer(PlatformCALayer&) override;
     void insertSublayer(PlatformCALayer&, size_t index) override;
     void replaceSublayer(PlatformCALayer& reference, PlatformCALayer&) override;
-    const PlatformCALayerList* customSublayers() const LIFETIME_BOUND override { return m_customSublayers.get(); }
+    const PlatformCALayerList* customSublayers() const LIFETIME_BOUND override;
     void adoptSublayers(PlatformCALayer& source) override;
 
     void addAnimationForKey(const String& key, PlatformCAAnimation&) override;
@@ -146,7 +148,7 @@ public:
     float opacity() const override;
     void setOpacity(float) override;
     void setFilters(const FilterOperations&) override;
-    WEBCORE_EXPORT static bool NODELETE filtersCanBeComposited(const FilterOperations&);
+    NODELETE WEBCORE_EXPORT static bool filtersCanBeComposited(const FilterOperations&);
     void copyFiltersFrom(const PlatformCALayer&) override;
 
     void setBlendMode(BlendMode) override;
@@ -165,6 +167,9 @@ public:
 
     Path shadowPath() const override;
     void setShadowPath(const Path&) override;
+
+    void setHidesFromScreenCapture(bool) override;
+    void setPortalSourceLayer(PlatformCALayer*) override;
 
     void setAntialiasesEdges(bool) override;
 
@@ -227,14 +232,14 @@ private:
 
     Type type() const final { return Type::Cocoa; }
 
-    bool NODELETE requiresCustomAppearanceUpdateOnBoundsChange() const;
+    NODELETE bool requiresCustomAppearanceUpdateOnBoundsChange() const;
 
     void updateContentsFormat();
 
     AVPlayerLayer *avPlayerLayer() const;
 
-    RetainPtr<NSObject> m_delegate;
-    std::unique_ptr<PlatformCALayerList> m_customSublayers;
+    const RetainPtr<NSObject> m_delegate;
+    mutable PlatformCALayerList m_customSublayers;
     GraphicsLayer::CustomAppearance m_customAppearance { GraphicsLayer::CustomAppearance::None };
     std::unique_ptr<FloatRoundedRect> m_shapeRoundedRect;
 #if ENABLE(SCROLLING_THREAD)

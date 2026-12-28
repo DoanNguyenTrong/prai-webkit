@@ -25,15 +25,22 @@
 
 #pragma once
 
-#include "WebGPUExternalTextureBindingLayout.h"
+#if ENABLE(WEBGPU)
+
+#include <WebCore/WebGPUCppAPI.h>
+#include <wtf/Forward.h>
 
 namespace WebCore {
 
 struct GPUExternalTextureBindingLayout {
-    WebGPU::ExternalTextureBindingLayout convertToBacking() const
+    ::WebGPU::ExternalTextureBindingLayout convertToBacking() const
     {
         return { };
     }
+
+    NODELETE Ref<JSON::Object> toJSON() const;
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

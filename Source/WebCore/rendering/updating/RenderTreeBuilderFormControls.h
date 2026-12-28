@@ -30,23 +30,14 @@
 
 namespace WebCore {
 
-class RenderBlock;
-class RenderButton;
-
 class RenderTreeBuilder::FormControls {
     WTF_MAKE_TZONE_ALLOCATED(FormControls);
 public:
-    FormControls(RenderTreeBuilder&);
-
-    void attach(RenderButton& parent, RenderPtr<RenderObject> child, RenderObject* beforeChild);
-
-    [[nodiscard]] RenderPtr<RenderObject> detach(RenderButton& parent, RenderObject& child, RenderTreeBuilder::WillBeDestroyed);
+    NODELETE FormControls(RenderTreeBuilder&);
 
     void updateAfterDescendants(RenderElement&);
 
 private:
-    RenderBlock& findOrCreateParentForChild(RenderButton&);
-
     enum class PseudoElementPosition : bool { FirstChild, LastChild };
     void updatePseudoElement(PseudoElementType, RenderElement&, StyleAppearance, PseudoElementPosition = PseudoElementPosition::LastChild);
 

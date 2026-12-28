@@ -35,8 +35,8 @@
 #include "SVGDocument.h"
 #include "SVGElementTypeHelpers.h"
 #include "ScriptController.h"
+#include "SelfReferenceLimit.h"
 #include "ShadowRoot.h"
-#include "StyleTreeResolver.h"
 #include <wtf/Ref.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -82,8 +82,8 @@ void HTMLFrameOwnerElement::clearContentFrame()
 void HTMLFrameOwnerElement::disconnectContentFrame()
 {
     if (RefPtr frame = m_contentFrame.get()) {
-        if (auto* innerDocument = contentDocument())
-            innerDocument->willBeDisconnectedFromFrame(document());
+        if (RefPtr innerDocument = contentDocument())
+            innerDocument->willBeDisconnectedFromFrame(protect(document()));
         frame->frameDetached();
         if (frame == m_contentFrame.get())
             frame->disconnectOwnerElement();
@@ -142,35 +142,29 @@ Document* HTMLFrameOwnerElement::getSVGDocument() const
     return nullptr;
 }
 
-void HTMLFrameOwnerElement::scheduleInvalidateStyleAndLayerComposition()
+void HTMLFrameOwnerElement::contentFrameCompositingChanged()
 {
-    if (Style::postResolutionCallbacksAreSuspended()) {
-        RefPtr<HTMLFrameOwnerElement> element = this;
-        Style::deprecatedQueuePostResolutionCallback([element] {
-            element->invalidateStyleAndLayerComposition();
-        });
-    } else
-        invalidateStyleAndLayerComposition();
+    invalidateRendererState();
 }
 
 bool HTMLFrameOwnerElement::isProhibitedSelfReference(const URL& completeURL) const
 {
-    if (completeURL.isAboutBlank() || completeURL.isAboutSrcDoc())
-        return false;
-    // We allow one level of self-reference because some websites depend on that, but we don't allow more than one.
-    bool foundOneSelfReference = false;
-    for (RefPtr<Frame> frame = document().frame(); frame; frame = frame->tree().parent()) {
-        RefPtr localFrame = dynamicDowncast<LocalFrame>(frame);
-        if (!localFrame)
-            continue;
-        // Use creationURL() because url() can be changed via History.replaceState() so it's not reliable.
-        if (equalIgnoringFragmentIdentifier(localFrame->document()->creationURL(), completeURL)) {
-            if (foundOneSelfReference)
-                return true;
-            foundOneSelfReference = true;
-        }
+    // The UI process also checks this across processes when deciding the navigation policy, but by then the
+    // subframe has already been created. Check the ancestors in this process here so that no frame is created.
+    URL currentFrameURL;
+    if (RefPtr contentFrame = this->contentFrame()) {
+        RefPtr localContentFrame = dynamicDowncast<LocalFrame>(*contentFrame);
+        if (!localContentFrame)
+            return false;
+        if (RefPtr contentDocument = localContentFrame->document())
+            currentFrameURL = contentDocument->url();
     }
-    return false;
+
+    // Use creationURL() because url() can be changed via History.replaceState() so it's not reliable.
+    return WebCore::isProhibitedSelfReference(completeURL, currentFrameURL, inclusiveAncestorFrames<LocalFrame>(document().frame()), [](const LocalFrame& ancestor) -> URL {
+        RefPtr ancestorDocument = ancestor.document();
+        return ancestorDocument ? ancestorDocument->creationURL() : URL { };
+    });
 }
 
 bool SubframeLoadingDisabler::canLoadFrame(HTMLFrameOwnerElement& owner)

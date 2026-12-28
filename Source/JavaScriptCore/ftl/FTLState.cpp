@@ -40,7 +40,7 @@
 
 #include <wtf/RecursableLambda.h>
 
-namespace JSC { namespace FTL {
+namespace JSC::FTL {
 
 using namespace B3;
 using namespace DFG;
@@ -70,7 +70,7 @@ State::State(Graph& graph)
 
     proc = makeUniqueWithoutFastMallocCheck<Procedure>(/* usesSIMD = */ false);
 
-    proc->setName(graph.m_codeBlock->inferredNameWithHash());
+    proc->setName(graph.m_codeBlock->inferredNameWithHash().releaseImpl());
 
     if (graph.m_vm.shouldBuilderPCToCodeOriginMapping() || Options::useIRDump() || Options::useSourceCodeDump())
         proc->setNeedsPCToOriginMap();
@@ -85,7 +85,7 @@ State::State(Graph& graph)
         proc->setIonGraphPasses(passes.releaseNonNull());
 }
 
-void State::dumpDisassembly(PrintStream& out, LinkBuffer& linkBuffer, const ScopedLambda<void(DFG::Node*)>& perDFGNodeCallback)
+void State::dumpDisassembly(PrintStream& out, LinkBuffer& linkBuffer, NOESCAPE const ScopedLambda<void(DFG::Node*)>& perDFGNodeCallback)
 {
     B3::Air::Disassembler* disassembler = proc->code().disassembler();
 
@@ -95,8 +95,8 @@ void State::dumpDisassembly(PrintStream& out, LinkBuffer& linkBuffer, const Scop
         B3::Value* currentB3Value = nullptr;
         DFG::Node* currentDFGNode = nullptr;
 
-        UncheckedKeyHashSet<B3::Value*> printedValues;
-        UncheckedKeyHashSet<DFG::Node*> printedNodes;
+        HashSet<B3::Value*> printedValues;
+        HashSet<DFG::Node*> printedNodes;
         const char* dfgPrefix = "DFG " "    ";
         const char* b3Prefix  = "b3  " "          ";
         const char* airPrefix = "Air " "              ";
@@ -112,7 +112,7 @@ void State::dumpDisassembly(PrintStream& out, LinkBuffer& linkBuffer, const Scop
 
             perDFGNodeCallback(node);
 
-            UncheckedKeyHashSet<DFG::Node*> localPrintedNodes;
+            HashSet<DFG::Node*> localPrintedNodes;
             WTF::Function<void(DFG::Node*)> printNodeRecursive = [&] (DFG::Node* node) {
                 if (printedNodes.contains(node) || localPrintedNodes.contains(node))
                     return;
@@ -137,7 +137,7 @@ void State::dumpDisassembly(PrintStream& out, LinkBuffer& linkBuffer, const Scop
 
             printDFGNode(value->origin().dfgOrigin());
 
-            UncheckedKeyHashSet<B3::Value*> localPrintedValues;
+            HashSet<B3::Value*> localPrintedValues;
             auto printValueRecursive = recursableLambda([&] (auto self, B3::Value* value) -> void {
                 if (printedValues.contains(value) || localPrintedValues.contains(value))
                     return;
@@ -155,12 +155,12 @@ void State::dumpDisassembly(PrintStream& out, LinkBuffer& linkBuffer, const Scop
         };
 
         B3::Value* prevOrigin = nullptr;
-        auto forEachInst = scopedLambda<void(B3::Air::Inst&)>([&] (B3::Air::Inst& inst) {
+        auto forEachInst = [&] (B3::Air::Inst& inst) {
             if (inst.origin != prevOrigin) {
                 printB3Value(inst.origin);
                 prevOrigin = inst.origin;
             }
-        });
+        };
 
         disassembler->dump(proc->code(), out, linkBuffer, airPrefix, asmPrefix, forEachInst);
     });
@@ -172,8 +172,6 @@ State::~State() = default;
 PropertyInlineCache* State::addPropertyInlineCache()
 {
     ASSERT(!graph.m_plan.isUnlinked());
-    if (Options::useHandlerICInFTL())
-        return jitCode->common.m_handlerPropertyInlineCaches.add();
     return jitCode->common.m_repatchingPropertyInlineCaches.add();
 }
 
@@ -182,7 +180,7 @@ OptimizingCallLinkInfo* State::addCallLinkInfo(CodeOrigin codeOrigin)
     return jitCode->common.m_callLinkInfos.add(codeOrigin, graph.m_codeBlock);
 }
 
-} } // namespace JSC::FTL
+} // namespace JSC::FTL
 
 #endif // ENABLE(FTL_JIT)
 

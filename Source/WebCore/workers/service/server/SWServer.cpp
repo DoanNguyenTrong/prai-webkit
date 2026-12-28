@@ -50,6 +50,7 @@
 #include "Site.h"
 #include "WorkerFetchResult.h"
 #include <ranges>
+#include <wtf/Borrow.h>
 #include <wtf/CallbackAggregator.h>
 #include <wtf/CompletionHandler.h>
 #include <wtf/EnumTraits.h>
@@ -57,6 +58,7 @@
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/text/TextStream.h>
 #include <wtf/text/WTFString.h>
 
 namespace WebCore {
@@ -97,7 +99,7 @@ void SWServer::close()
     auto serviceWorkerRunRequests = std::exchange(m_serviceWorkerRunRequests, { });
     for (auto& runRequestsPerWorker : serviceWorkerRunRequests.values()) {
         for (auto& callbacks : runRequestsPerWorker.values()) {
-            for (auto& callback : callbacks)
+            for (auto& callback : borrow(callbacks))
                 callback(nullptr);
         }
     }
@@ -123,8 +125,14 @@ void SWServer::close()
         if (worker->isRunning())
             runningWorkers.append(worker);
     }
-    for (auto& runningWorker : runningWorkers)
+    for (auto& runningWorker : borrow(runningWorkers))
         runningWorker->terminate();
+
+    auto loadingScriptCallbacks = std::exchange(m_loadingScriptCallbacks, { });
+    for (auto& callbacks : loadingScriptCallbacks.values()) {
+        for (auto& callback : borrow(callbacks))
+            callback(false);
+    }
 
     m_state = State::Closed;
 }
@@ -182,7 +190,7 @@ String SWServer::serviceWorkerClientUserAgent(const ClientOrigin& clientOrigin) 
 SWServerWorker* SWServer::activeWorkerFromRegistrationID(ServiceWorkerRegistrationIdentifier identifier)
 {
     RefPtr registration = m_registrations.get(identifier);
-    return registration ? registration->activeWorker() : nullptr;
+    return registration ? m_registrations.get(identifier)->activeWorker() : nullptr;
 }
 
 SWServerRegistration* SWServer::getRegistration(const ServiceWorkerRegistrationKey& registrationKey)
@@ -206,11 +214,11 @@ void SWServer::originImportComplete(const SecurityOriginData& topOrigin, Monoton
     auto callbacks = m_pendingOriginImportCallbacks.take(topOrigin);
 #if !RELEASE_LOG_DISABLED
     auto elapsed = MonotonicTime::now() - startTime;
-    RELEASE_LOG(ServiceWorker, "SWServer::originImportComplete: Completed import for origin %" SENSITIVE_LOG_STRING " in %.0f ms (%zu pending callbacks)", topOrigin.toString().utf8().data(), elapsed.milliseconds(), callbacks.size());
+    RELEASE_LOG(ServiceWorker, "SWServer::originImportComplete: Completed import for origin %" SENSITIVE_LOG_STRING " in %.0f ms (%zu pending callbacks)", topOrigin.toString(), elapsed.milliseconds(), callbacks.size());
 #else
     UNUSED_PARAM(startTime);
 #endif
-    for (auto& callback : callbacks)
+    for (auto& callback : borrow(callbacks))
         callback();
 }
 
@@ -218,7 +226,7 @@ void SWServer::fireAllOriginImportCallbacks()
 {
     auto pendingCallbacks = std::exchange(m_pendingOriginImportCallbacks, { });
     for (auto& callbacks : pendingCallbacks.values()) {
-        for (auto& callback : callbacks)
+        for (auto& callback : borrow(callbacks))
             callback();
     }
 }
@@ -247,7 +255,7 @@ void SWServer::importRegistrationsForOrigin(const SecurityOriginData& topOrigin,
     if (!result.isNewEntry)
         return;
 
-    RELEASE_LOG(ServiceWorker, "SWServer::importRegistrationsForOrigin: Starting import for origin %" SENSITIVE_LOG_STRING, topOrigin.toString().utf8().data());
+    RELEASE_LOG(ServiceWorker, "SWServer::importRegistrationsForOrigin: Starting import for origin %" SENSITIVE_LOG_STRING, topOrigin.toString());
 
     RefPtr store = m_registrationStore;
     if (!store) {
@@ -261,7 +269,7 @@ void SWServer::importRegistrationsForOrigin(const SecurityOriginData& topOrigin,
         if (!protectedThis)
             return;
 
-        RELEASE_LOG(ServiceWorker, "SWServer::importRegistrationsForOrigin: Loaded %zu registrations for origin %" SENSITIVE_LOG_STRING " in %.0f ms", result ? result->size() : 0, topOrigin.toString().utf8().data(), (MonotonicTime::now() - startTime).milliseconds());
+        RELEASE_LOG(ServiceWorker, "SWServer::importRegistrationsForOrigin: Loaded %zu registrations for origin %" SENSITIVE_LOG_STRING " in %.0f ms", result ? result->size() : 0, topOrigin.toString(), (MonotonicTime::now() - startTime).milliseconds());
 
         // Discard stale results if clearAll() was called after this import was initiated.
         if (clearAllCounter != protectedThis->m_clearAllCounter) {
@@ -279,23 +287,23 @@ void SWServer::importRegistrationsForOrigin(const SecurityOriginData& topOrigin,
                 protectedThis->originImportComplete(topOrigin, startTime);
         });
 
-        for (auto&& data : WTF::move(result.value()))
+        for (auto&& data : borrow(result.value()))
             protectedThis->addRegistrationFromStore(WTF::move(data), [callbackAggregator] { });
     });
 }
 
 void SWServer::addRegistrationFromStore(ServiceWorkerContextData&& data, CompletionHandler<void()>&& completionHandler)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
 
     ASSERT(!m_scopeToRegistrationMap.contains(data.registration.key));
 
-    LOG(ServiceWorker, "Adding registration from store for %s", data.registration.key.loggingString().utf8().data());
+    LOG_WITH_STREAM(ServiceWorker, stream << "Adding registration from store for "_s << data.registration.key.loggingString());
 
     auto registrationKey = data.registration.key;
     auto registrableDomain = WebCore::RegistrableDomain(registrationKey.topOrigin());
     validateRegistrationDomain(registrableDomain, ServiceWorkerJobType::Register, m_scopeToRegistrationMap.contains(registrationKey), [weakThis = WeakPtr { *this }, data = WTF::move(data), completionHandler = WTF::move(completionHandler)] (bool isValid) mutable {
-        ASSERT(isMainThread());
+        RELEASE_ASSERT(isMainThread());
         RefPtr protectedThis = weakThis.get();
         if (!protectedThis)
             return completionHandler();
@@ -304,7 +312,7 @@ void SWServer::addRegistrationFromStore(ServiceWorkerContextData&& data, Complet
             registration->setLastUpdateTime(data.registration.lastUpdateTime);
             protectedThis->addRegistration(registration.copyRef());
 
-            Ref worker = SWServerWorker::create(*protectedThis, registration, data.scriptURL, data.script, data.certificateInfo, data.contentSecurityPolicy, data.crossOriginEmbedderPolicy, WTF::move(data.referrerPolicy), data.workerType, data.serviceWorkerIdentifier, WTF::move(data.scriptResourceMap), WTF::move(data.routes));
+            Ref worker = SWServerWorker::create(*protectedThis, registration, data.scriptURL, data.script, data.certificateInfo, data.contentSecurityPolicy, data.crossOriginEmbedderPolicy, data.ipAddressSpace, WTF::move(data.referrerPolicy), data.workerType, data.serviceWorkerIdentifier, WTF::move(data.scriptResourceMap), WTF::move(data.routes));
             worker->setNeedsScriptLoading();
             registration->updateRegistrationState(ServiceWorkerRegistrationState::Active, worker.ptr());
             worker->setState(ServiceWorkerState::Activated);
@@ -321,15 +329,24 @@ void SWServer::loadWorkerScripts(const SWServerWorker& worker, CompletionHandler
         return;
     }
 
+    auto result = m_loadingScriptCallbacks.ensure(worker.identifier(), [] {
+        return Vector<CompletionHandler<void(bool)>>();
+    });
+    result.iterator->value.append(WTF::move(callback));
+    if (!result.isNewEntry)
+        return;
+
     store->retrieveWorkerScripts(worker.identifier(), worker.registrationKey(), worker.scriptURL(), worker.importedScriptURLs(),
-        [weakThis = WeakPtr { *this }, workerIdentifier = worker.identifier(), callback = WTF::move(callback)](auto&& result) mutable {
+        [weakThis = WeakPtr { *this }, workerIdentifier = worker.identifier()](auto&& result) mutable {
             RefPtr protectedThis = weakThis;
             if (!protectedThis)
-                return callback(false);
+                return;
 
+            auto callbacks = protectedThis->m_loadingScriptCallbacks.take(workerIdentifier);
             bool success = !!result;
             auto scope = makeScopeExit([&] {
-                callback(success);
+                for (auto& callback : borrow(callbacks))
+                    callback(success);
             });
 
             RefPtr worker = protectedThis->workerByID(workerIdentifier);
@@ -357,9 +374,10 @@ void SWServer::didSaveWorkerScriptsToDisk(ServiceWorkerIdentifier serviceWorkerI
         worker->didSaveScriptsToDisk(WTF::move(mainScript), WTF::move(importedScripts));
 }
 
-void SWServer::addRegistration(Ref<SWServerRegistration>&& registration)
+void SWServer::addRegistration(Ref<SWServerRegistration>&& registrationMoveIn)
 {
-    LOG(ServiceWorker, "Adding registration live for %s", registration->key().loggingString().utf8().data());
+    Ref registration = WTF::move(registrationMoveIn);
+    LOG_WITH_STREAM(ServiceWorker, stream << "Adding registration live for "_s << registration->key().loggingString());
 
     if (!m_scopeToRegistrationMap.contains(registration->key()) && !allowLoopbackIPAddress(registration->key().topOrigin().host()))
         m_uniqueRegistrationCount++;
@@ -395,6 +413,41 @@ void SWServer::removeRegistration(ServiceWorkerRegistrationIdentifier registrati
         store->removeRegistration(registration->key());
 
     protect(backgroundFetchEngine())->remove(*registration);
+}
+
+void SWServer::didReconnectServiceWorkerPage(SWServerRegistration& registration, ScriptExecutionContextIdentifier newServiceWorkerPageIdentifier)
+{
+    if (auto previousIdentifier = registration.serviceWorkerPageIdentifier())
+        m_serviceWorkerPageIdentifierToRegistrationMap.remove(*previousIdentifier);
+
+    registration.setServiceWorkerPageIdentifier(newServiceWorkerPageIdentifier);
+    m_serviceWorkerPageIdentifierToRegistrationMap.add(newServiceWorkerPageIdentifier, registration);
+
+    replaceContextConnectionIfNotInServiceWorkerPageProcess(registration, newServiceWorkerPageIdentifier);
+}
+
+void SWServer::replaceContextConnectionIfNotInServiceWorkerPageProcess(SWServerRegistration& registration, ScriptExecutionContextIdentifier serviceWorkerPageIdentifier)
+{
+    // A worker backed by a service worker page only gets that page's bindings (e.g. the Web Extension APIs a
+    // background service worker needs) if it runs in the same process as the page, since the page is found through
+    // a per-process map. The context connection for a domain outlives its service worker page whenever the domain
+    // still has other clients, and the page can come back in a different process than the one that connection is
+    // in, so replace a connection that can no longer reach the page.
+    Site site { registration.key().topOrigin() };
+    auto serviceWorkerPageProcessIdentifier = serviceWorkerPageIdentifier.processIdentifier();
+
+    Vector<Ref<SWServerToContextConnection>> connectionsToReplace;
+    forEachContextConnectionForRegistrableDomain(site.domain(), [&](auto& connection) {
+        if (connection.webProcessIdentifier() != serviceWorkerPageProcessIdentifier)
+            connectionsToReplace.append(Ref { connection });
+    });
+
+    for (Ref connection : connectionsToReplace) {
+        RELEASE_LOG(ServiceWorker, "SWServer::replaceContextConnectionIfNotInServiceWorkerPageProcess: replacing context connection %" PRIu64 " for registration %" PRIu64 " because its process no longer hosts the service worker page", connection->identifier().toUInt64(), registration.identifier().toUInt64());
+
+        removeContextConnection(connection, serviceWorkerPageIdentifier);
+        connection->connectionIsNoLongerNeeded();
+    }
 }
 
 void SWServer::getRegistrations(const SecurityOriginData& topOrigin, const URL& clientURL, CompletionHandler<void(Vector<ServiceWorkerRegistrationData>&&)>&& callback)
@@ -482,7 +535,7 @@ void SWServer::clearInternal(const SecurityOriginData& topOrigin, Function<bool(
         });
 
         Vector<Ref<SWServerRegistration>> registrationsToRemove;
-        for (auto& registration : protectedThis->m_registrations.values()) {
+        for (Ref registration : protectedThis->m_registrations.values()) {
             if (matches(registration->key()))
                 registrationsToRemove.append(registration.get());
         }
@@ -499,7 +552,7 @@ void SWServer::clearInternal(const SecurityOriginData& topOrigin, Function<bool(
         }
 
         // Calling SWServerRegistration::clear() takes care of updating m_registrations, m_originStore and m_registrationStore.
-        for (auto& registration : registrationsToRemove)
+        for (auto& registration : borrow(registrationsToRemove))
             registration->clear(); // Will destroy the registration.
 
         RefPtr store = protectedThis->m_registrationStore;
@@ -577,7 +630,7 @@ SWServer::SWServer(SWServerDelegate& delegate, UniqueRef<SWOriginStore>&& origin
     RELEASE_LOG_IF(registrationDatabaseDirectory.isEmpty(), ServiceWorker, "No path to store the service worker registrations");
 
     if (RefPtr store = delegate.createRegistrationStore(*this)) {
-        m_registrationStore = store;
+        lazyInitialize(m_registrationStore, Ref { *store });
         // Only import the list of origins that have registrations, not the full registration data.
         // This is lightweight and sufficient for getOriginsWithRegistrations() to work immediately.
         // Full registrations are imported lazily per origin on first use (see importRegistrationsForOrigin).
@@ -674,8 +727,7 @@ void SWServer::scheduleJob(ServiceWorkerJobData&& jobData)
                     jobQueue->runNextJob();
                     return;
                 }
-                auto& lastJob = jobQueue->lastJob();
-                if (jobData.isEquivalent(lastJob)) {
+                if (jobData.isEquivalent(jobQueue->lastJob().data())) {
                     // FIXME: Per the spec, check if this job is equivalent to the last job on the queue.
                     // If it is, stack it along with that job. For now, we just make sure to not call soft-update too often.
                     if (jobData.type == ServiceWorkerJobType::Update && jobData.connectionIdentifier() == Process::identifier())
@@ -703,7 +755,7 @@ void SWServer::scheduleUnregisterJob(ServiceWorkerJobDataIdentifier jobDataIdent
 
 void SWServer::rejectJob(const ServiceWorkerJobData& jobData, const ExceptionData& exceptionData)
 {
-    LOG(ServiceWorker, "Rejected ServiceWorker job %s in server", jobData.identifier().loggingString().utf8().data());
+    LOG_WITH_STREAM(ServiceWorker, stream << "Rejected ServiceWorker job "_s << jobData.identifier().loggingString() << " in server"_s);
     RefPtr connection = m_connections.get(jobData.connectionIdentifier());
     if (!connection)
         return;
@@ -713,7 +765,7 @@ void SWServer::rejectJob(const ServiceWorkerJobData& jobData, const ExceptionDat
 
 void SWServer::resolveRegistrationJob(const ServiceWorkerJobData& jobData, const ServiceWorkerRegistrationData& registrationData, ShouldNotifyWhenResolved shouldNotifyWhenResolved)
 {
-    LOG(ServiceWorker, "Resolved ServiceWorker job %s in server with registration %s", jobData.identifier().loggingString().utf8().data(), registrationData.identifier.loggingString().utf8().data());
+    LOG_WITH_STREAM(ServiceWorker, stream << "Resolved ServiceWorker job "_s << jobData.identifier().loggingString() << " in server with registration "_s << registrationData.identifier.loggingString());
     RefPtr connection = m_connections.get(jobData.connectionIdentifier());
     if (!connection) {
         if (shouldNotifyWhenResolved == ShouldNotifyWhenResolved::Yes && jobData.connectionIdentifier() == Process::identifier())
@@ -733,7 +785,25 @@ void SWServer::resolveUnregistrationJob(const ServiceWorkerJobData& jobData, con
     connection->resolveUnregistrationJobInClient(jobData.identifier().jobIdentifier, registrationKey, unregistrationResult);
 }
 
-ResourceRequest SWServer::createScriptRequest(const URL& url, const ServiceWorkerJobData& jobData, SWServerRegistration& registration)
+static void addFetchMetadataHeaders(ResourceRequest& request, const SecurityOrigin& scriptOrigin, ASCIILiteral destination, ASCIILiteral mode)
+{
+    Ref requestOrigin = SecurityOrigin::create(request.url());
+    ASSERT(requestOrigin->isPotentiallyTrustworthy());
+
+    auto site = [&]() -> ASCIILiteral {
+        if (scriptOrigin.isSameOriginAs(requestOrigin))
+            return "same-origin"_s;
+        if (scriptOrigin.isSameSiteAs(requestOrigin))
+            return "same-site"_s;
+        return "cross-site"_s;
+    }();
+
+    request.setHTTPHeaderField(HTTPHeaderName::SecFetchDest, destination);
+    request.setHTTPHeaderField(HTTPHeaderName::SecFetchMode, mode);
+    request.setHTTPHeaderField(HTTPHeaderName::SecFetchSite, site);
+}
+
+ResourceRequest SWServer::createScriptRequest(const URL& url, const ServiceWorkerJobData& jobData, SWServerRegistration& registration, IsMainScript isMainScript)
 {
     ResourceRequest request { URL { url } };
 
@@ -747,15 +817,23 @@ ResourceRequest SWServer::createScriptRequest(const URL& url, const ServiceWorke
     request.setHTTPHeaderField(HTTPHeaderName::Origin, origin->toString());
     request.setHTTPReferrer(SecurityPolicy::referrerToOriginString(jobData.scriptURL));
     request.setHTTPUserAgent(serviceWorkerClientUserAgent(ClientOrigin { jobData.topOrigin, SecurityOrigin::create(jobData.scriptURL)->data() }));
-    request.setPriority(ResourceLoadPriority::Low);
+    request.setInternalPriority(ResourceLoadPriority::Low);
     request.setIsAppInitiated(registration.isAppInitiated());
+
+    if (isMainScript == IsMainScript::Yes) {
+        request.setHTTPHeaderField(HTTPHeaderName::ServiceWorker, "script"_s);
+        addFetchMetadataHeaders(request, origin, "serviceworker"_s, "same-origin"_s);
+    } else if (jobData.workerType == WorkerType::Module)
+        addFetchMetadataHeaders(request, origin, "serviceworker"_s, "cors"_s);
+    else
+        addFetchMetadataHeaders(request, origin, "script"_s, "no-cors"_s);
 
     return request;
 }
 
 void SWServer::startScriptFetch(const ServiceWorkerJobData& jobData, SWServerRegistration& registration)
 {
-    LOG(ServiceWorker, "Server issuing startScriptFetch for current job %s in client", jobData.identifier().loggingString().utf8().data());
+    LOG_WITH_STREAM(ServiceWorker, stream << "Server issuing startScriptFetch for current job "_s << jobData.identifier().loggingString() << " in client"_s);
 
     // Set request's cache mode to "no-cache" if any of the following are true:
     // - registration's update via cache mode is not "all".
@@ -772,8 +850,7 @@ void SWServer::startScriptFetch(const ServiceWorkerJobData& jobData, SWServerReg
     if (jobData.connectionIdentifier() == Process::identifier()) {
         ASSERT(jobData.type == ServiceWorkerJobType::Update);
         // This is a soft-update job, create directly a network load to fetch the script.
-        auto request = createScriptRequest(jobData.scriptURL, jobData, registration);
-        request.setHTTPHeaderField(HTTPHeaderName::ServiceWorker, "script"_s);
+        auto request = createScriptRequest(jobData.scriptURL, jobData, registration, IsMainScript::Yes);
         protect(*m_delegate)->softUpdate(ServiceWorkerJobData { jobData }, shouldRefreshCache, WTF::move(request), [weakThis = WeakPtr { *this }, jobDataIdentifier = jobData.identifier(), registrationKey = jobData.registrationKey()](WorkerFetchResult&& result) {
             std::optional<ProcessIdentifier> requestingProcessIdentifier;
             if (RefPtr protectedThis = weakThis.get())
@@ -812,7 +889,7 @@ private:
 
 void SWServer::scriptFetchFinished(const ServiceWorkerJobDataIdentifier& jobDataIdentifier, const ServiceWorkerRegistrationKey& registrationKey, const std::optional<ProcessIdentifier>& requestingProcessIdentifier, WorkerFetchResult&& result)
 {
-    LOG(ServiceWorker, "Server handling scriptFetchFinished for current job %s in client", jobDataIdentifier.loggingString().utf8().data());
+    LOG_WITH_STREAM(ServiceWorker, stream << "Server handling scriptFetchFinished for current job "_s << jobDataIdentifier.loggingString() << " in client"_s);
 
     ASSERT(m_connections.contains(jobDataIdentifier.connectionIdentifier) || jobDataIdentifier.connectionIdentifier == Process::identifier());
 
@@ -829,8 +906,8 @@ void SWServer::refreshImportedScripts(const ServiceWorkerJobData& jobData, SWSer
     bool shouldRefreshCache = registration.updateViaCache() == ServiceWorkerUpdateViaCache::None || (registration.getNewestWorker() && registration.isStale());
     auto handler = RefreshImportedScriptsHandler::create(urls.size(), WTF::move(callback));
     CheckedRef delegate = *m_delegate;
-    for (auto& url : urls) {
-        delegate->softUpdate(ServiceWorkerJobData { jobData }, shouldRefreshCache, createScriptRequest(url, jobData, registration), [handler, url, size = urls.size()](WorkerFetchResult&& result) {
+    for (auto& url : borrow(urls)) {
+        delegate->softUpdate(ServiceWorkerJobData { jobData }, shouldRefreshCache, createScriptRequest(url, jobData, registration, IsMainScript::No), [handler, url, size = urls.size()](WorkerFetchResult&& result) {
             handler->add(url, WTF::move(result));
         });
     }
@@ -847,7 +924,7 @@ void SWServer::scriptContextFailedToStart(const std::optional<ServiceWorkerJobDa
     if (!jobDataIdentifier)
         return;
 
-    RELEASE_LOG_ERROR(ServiceWorker, "%p - SWServer::scriptContextFailedToStart: Failed to start SW for job %s, error: %s", this, jobDataIdentifier->loggingString().utf8().data(), message.utf8().data());
+    RELEASE_LOG_ERROR(ServiceWorker, "%p - SWServer::scriptContextFailedToStart: Failed to start SW for job %s, error: %s", this, jobDataIdentifier->loggingString(), message);
 
     CheckedPtr jobQueue = m_jobQueues.get(worker.registrationKey());
     if (!jobQueue || !jobQueue->isCurrentlyProcessingJob(*jobDataIdentifier)) {
@@ -927,6 +1004,11 @@ void SWServer::matchAll(SWServerWorker& worker, const ServiceWorkerClientQueryOp
         if (m_clientsToBeCreatedById.contains(clientData.identifier))
             return;
 
+        // The worker's own hosting page (e.g. an extension's service worker page) is an implementation
+        // detail, not a real client, and should not be exposed to matchAll().
+        if (worker.serviceWorkerPageIdentifier() == clientData.identifier)
+            return;
+
         if (!options.includeUncontrolled) {
             auto registrationIdentifier = m_clientToControllingRegistration.get(clientData.identifier);
             if (worker.data().registrationIdentifier != registrationIdentifier)
@@ -944,11 +1026,11 @@ void SWServer::matchAll(SWServerWorker& worker, const ServiceWorkerClientQueryOp
 template<typename ClientDataType, typename ClientsByIDType>
 void forEachClientForOriginImpl(const Vector<ScriptExecutionContextIdentifier>& identifiers, ClientsByIDType& clientsById, NOESCAPE const Function<void(ClientDataType&)>& apply)
 {
-    for (auto& clientIdentifier : identifiers) {
+    for (auto& clientIdentifier : borrow(identifiers)) {
         if (auto clientIterator = clientsById.find(clientIdentifier); clientIterator != clientsById.end())
             apply(clientIterator->value);
         else
-            RELEASE_LOG_ERROR(ServiceWorker, "SWServer::forEachClientForOriginImpl: Unable to find identifier=%" PUBLIC_LOG_STRING " in map", clientIdentifier.toString().utf8().data());
+            RELEASE_LOG_ERROR(ServiceWorker, "SWServer::forEachClientForOriginImpl: Unable to find identifier=%" PUBLIC_LOG_STRING " in map", clientIdentifier.toString());
     }
 }
 
@@ -1034,9 +1116,9 @@ void SWServer::unregisterServiceWorkerConnection(Connection& connection, Service
         worker->unregisterServiceWorkerConnection(connection.identifier());
 }
 
-void SWServer::updateWorker(const ServiceWorkerJobDataIdentifier& jobDataIdentifier, const std::optional<ProcessIdentifier>& requestingProcessIdentifier, SWServerRegistration& registration, const URL& url, const ScriptBuffer& script, const CertificateInfo& certificateInfo, const ContentSecurityPolicyResponseHeaders& contentSecurityPolicy, const CrossOriginEmbedderPolicy& coep, const String& referrerPolicy, WorkerType type, MemoryCompactRobinHoodHashMap<URL, ServiceWorkerContextData::ImportedScript>&& scriptResourceMap, std::optional<ScriptExecutionContextIdentifier> serviceWorkerPageIdentifier)
+void SWServer::updateWorker(const ServiceWorkerJobDataIdentifier& jobDataIdentifier, const std::optional<ProcessIdentifier>& requestingProcessIdentifier, SWServerRegistration& registration, const URL& url, const ScriptBuffer& script, const CertificateInfo& certificateInfo, const ContentSecurityPolicyResponseHeaders& contentSecurityPolicy, const CrossOriginEmbedderPolicy& coep, IPAddressSpace ipAddressSpace, const String& referrerPolicy, WorkerType type, MemoryCompactRobinHoodHashMap<URL, ServiceWorkerContextData::ImportedScript>&& scriptResourceMap, std::optional<ScriptExecutionContextIdentifier> serviceWorkerPageIdentifier)
 {
-    tryInstallContextData(requestingProcessIdentifier, ServiceWorkerContextData { jobDataIdentifier, registration.data(), ServiceWorkerIdentifier::generate(), script, certificateInfo, contentSecurityPolicy, coep, referrerPolicy, url, type, false, clientIsAppInitiatedForRegistrableDomain(RegistrableDomain(url)), WTF::move(scriptResourceMap), serviceWorkerPageIdentifier, { }, { } });
+    tryInstallContextData(requestingProcessIdentifier, ServiceWorkerContextData { jobDataIdentifier, registration.data(), ServiceWorkerIdentifier::generate(), script, certificateInfo, contentSecurityPolicy, coep, ipAddressSpace, referrerPolicy, url, type, false, clientIsAppInitiatedForRegistrableDomain(RegistrableDomain(url)), WTF::move(scriptResourceMap), serviceWorkerPageIdentifier, { }, { }, { } });
 }
 
 LastNavigationWasAppInitiated SWServer::clientIsAppInitiatedForRegistrableDomain(const RegistrableDomain& domain)
@@ -1059,8 +1141,11 @@ LastNavigationWasAppInitiated SWServer::clientIsAppInitiatedForRegistrableDomain
 
 void SWServer::tryInstallContextData(const std::optional<ProcessIdentifier>& requestingProcessIdentifier, ServiceWorkerContextData&& data)
 {
+    if (auto credentiallessSupport = this->credentiallessSupport())
+        data.crossOriginEmbedderPolicy.ignoreUnsupportedValues(*credentiallessSupport);
+
     Site site(data.registration.key.topOrigin());
-    auto workerCOEP = data.crossOriginEmbedderPolicy.value;
+    auto workerCOEP = contextConnectionCrossOriginEmbedderPolicyValue(data.crossOriginEmbedderPolicy.value);
     RefPtr connection = contextConnectionForRegistrableDomain(site.domain(), workerCOEP);
     if (!connection) {
         auto firstPartyForCookies = data.registration.key.firstPartyForCookies();
@@ -1077,6 +1162,13 @@ void SWServer::tryInstallContextData(const std::optional<ProcessIdentifier>& req
     installContextData(data);
 }
 
+std::optional<CredentiallessSupport> SWServer::credentiallessSupport() const
+{
+    if (m_connections.isEmpty())
+        return std::nullopt;
+    return m_connections.begin()->value->credentiallessSupport();
+}
+
 void SWServer::contextConnectionCreated(SWServerToContextConnection& contextConnection)
 {
     CheckedRef delegate = *m_delegate;
@@ -1090,7 +1182,7 @@ void SWServer::contextConnectionCreated(SWServerToContextConnection& contextConn
 
     auto coep = contextConnection.crossOriginEmbedderPolicyValue();
     auto pendingContextDatas = m_pendingContextDatas.take({ contextConnection.registrableDomain(), coep });
-    for (auto& data : pendingContextDatas) {
+    for (auto& data : borrow(pendingContextDatas)) {
         delegate->addAllowedFirstPartyForCookies(contextConnection.webProcessIdentifier(), requestingProcessIdentifier, data.registration.key.firstPartyForCookies());
         installContextData(data);
     }
@@ -1099,7 +1191,7 @@ void SWServer::contextConnectionCreated(SWServerToContextConnection& contextConn
     auto serviceWorkerRunRequests = m_serviceWorkerRunRequests.take(key);
     for (auto& item : serviceWorkerRunRequests) {
         bool success = runServiceWorker(item.key);
-        for (auto& callback : item.value)
+        for (auto& callback : borrow(item.value))
             callback(success ? &contextConnection : nullptr);
     }
 }
@@ -1135,7 +1227,17 @@ OptionSet<AdvancedPrivacyProtections> SWServer::advancedPrivacyProtectionsFromCl
     return result;
 }
 
-void SWServer::addRoutes(ServiceWorkerRegistrationIdentifier identifier, Vector<ServiceWorkerRoute>&& routes, CompletionHandler<void(Expected<void, ExceptionData>&&)>&& callback)
+std::optional<bool> SWServer::globalPrivacyControlEnabledFromClient(const ClientOrigin& origin) const
+{
+    std::optional<bool> result;
+    forEachClientForOrigin(origin, [&result](auto& clientData) {
+        if (clientData.globalPrivacyControlEnabled)
+            result = result.value_or(false) || *clientData.globalPrivacyControlEnabled;
+    });
+    return result;
+}
+
+void SWServer::addRoutes(ServiceWorkerRegistrationIdentifier identifier, Vector<ServiceWorkerRoute>&& routes, CompletionHandler<void(std::expected<void, ExceptionData>&&)>&& callback)
 {
     RefPtr registration = getRegistration(identifier);
     if (!registration) {
@@ -1174,7 +1276,7 @@ void SWServer::installContextData(const ServiceWorkerContextData& data)
         return;
     }
 
-    Ref worker = SWServerWorker::create(*this, *registration, data.scriptURL, data.script, data.certificateInfo, data.contentSecurityPolicy, data.crossOriginEmbedderPolicy, String { data.referrerPolicy }, data.workerType, data.serviceWorkerIdentifier, MemoryCompactRobinHoodHashMap<URL, ServiceWorkerContextData::ImportedScript> { data.scriptResourceMap });
+    Ref worker = SWServerWorker::create(*this, *registration, data.scriptURL, data.script, data.certificateInfo, data.contentSecurityPolicy, data.crossOriginEmbedderPolicy, data.ipAddressSpace, String { data.referrerPolicy }, data.workerType, data.serviceWorkerIdentifier, MemoryCompactRobinHoodHashMap<URL, ServiceWorkerContextData::ImportedScript> { data.scriptResourceMap });
 
     RefPtr connection = worker->contextConnection();
     ASSERT(connection);
@@ -1185,7 +1287,9 @@ void SWServer::installContextData(const ServiceWorkerContextData& data)
     auto result = m_runningOrTerminatingWorkers.add(data.serviceWorkerIdentifier, worker.copyRef());
     ASSERT_UNUSED(result, result.isNewEntry);
 
-    connection->installServiceWorkerContext(data, worker->data(), userAgent, worker->workerThreadMode(), advancedPrivacyProtectionsFromClient(worker->registrationKey().clientOrigin()));
+    auto contextData = data.copy();
+    contextData.globalPrivacyControlEnabled = globalPrivacyControlEnabledFromClient(worker->registrationKey().clientOrigin());
+    connection->installServiceWorkerContext(contextData, worker->data(), userAgent, worker->workerThreadMode(), advancedPrivacyProtectionsFromClient(worker->registrationKey().clientOrigin()));
 }
 
 void SWServer::runServiceWorkerIfNecessary(ServiceWorkerIdentifier identifier, RunServiceWorkerCallback&& callback)
@@ -1238,8 +1342,11 @@ void SWServer::runServiceWorkerIfNecessary(SWServerWorker& worker, RunServiceWor
         return;
     }
 
+    if (auto credentiallessSupport = this->credentiallessSupport(); credentiallessSupport && worker.ignoreUnsupportedCrossOriginEmbedderPolicyValues(*credentiallessSupport))
+        contextConnection = worker.contextConnection();
+
     if (!contextConnection) {
-        auto& serviceWorkerRunRequestsForOrigin = m_serviceWorkerRunRequests.ensure(ContextConnectionKey { worker.topRegistrableDomain(), worker.crossOriginEmbedderPolicy().value }, [] {
+        auto& serviceWorkerRunRequestsForOrigin = m_serviceWorkerRunRequests.ensure(ContextConnectionKey { worker.topRegistrableDomain(), contextConnectionCrossOriginEmbedderPolicyValue(worker.crossOriginEmbedderPolicy().value) }, [] {
             return HashMap<ServiceWorkerIdentifier, Vector<RunServiceWorkerCallback>> { };
         }).iterator->value;
         serviceWorkerRunRequestsForOrigin.ensure(worker.identifier(), [&] {
@@ -1278,7 +1385,9 @@ bool SWServer::runServiceWorker(SWServerWorker& worker)
     RefPtr contextConnection = worker.contextConnection();
     ASSERT(contextConnection);
 
-    contextConnection->installServiceWorkerContext(worker.contextData(), worker.data(), worker.userAgent(), worker.workerThreadMode(), advancedPrivacyProtectionsFromClient(worker.registrationKey().clientOrigin()));
+    auto contextData = worker.contextData();
+    contextData.globalPrivacyControlEnabled = globalPrivacyControlEnabledFromClient(worker.registrationKey().clientOrigin());
+    contextConnection->installServiceWorkerContext(contextData, worker.data(), worker.userAgent(), worker.workerThreadMode(), advancedPrivacyProtectionsFromClient(worker.registrationKey().clientOrigin()));
 
     return true;
 }
@@ -1290,7 +1399,7 @@ void SWServer::markAllWorkersForRegistrableDomainAsTerminated(const RegistrableD
         if (worker->topRegistrableDomain() == registrableDomain)
             terminatedWorkers.append(worker);
     }
-    for (auto& terminatedWorker : terminatedWorkers)
+    for (auto& terminatedWorker : borrow(terminatedWorkers))
         workerContextTerminated(terminatedWorker);
 }
 
@@ -1508,16 +1617,25 @@ void SWServer::unregisterServiceWorkerClientInternal(const ClientOrigin& clientO
 
     bool didUnregister = false;
     if (shouldUpdateRegistrations == ShouldUpdateRegistrations::Yes) {
-        // If the client that's going away is a service worker page then we need to unregister its service worker.
+        // If the client that's going away is a service worker page then we need to unregister its service worker,
+        // unless other clients are still depending on this registration. In that case, only terminate the workers
+        // and leave the registration alive so a subsequent service worker page reconnection can reuse
+        // the same registration, keeping those other clients' association with it valid.
         if (RefPtr registration = m_serviceWorkerPageIdentifierToRegistrationMap.get(clientIdentifier)) {
-            removeFromScopeToRegistrationMap(registration->key());
-            if (RefPtr preinstallingServiceWorker = registration->preInstallationWorker()) {
-                if (CheckedPtr jobQueue = m_jobQueues.get(registration->key()))
-                    jobQueue->cancelJobsFromServiceWorker(preinstallingServiceWorker->identifier());
+            m_serviceWorkerPageIdentifierToRegistrationMap.remove(clientIdentifier);
+            if (registration->hasClientsUsingRegistration()) {
+                registration->setServiceWorkerPageIdentifier(std::nullopt);
+                registration->terminateWorkersForServiceWorkerPageDisconnect();
+            } else {
+                removeFromScopeToRegistrationMap(registration->key());
+                if (RefPtr preinstallingServiceWorker = registration->preInstallationWorker()) {
+                    if (CheckedPtr jobQueue = m_jobQueues.get(registration->key()))
+                        jobQueue->cancelJobsFromServiceWorker(preinstallingServiceWorker->identifier());
+                }
+                registration->clear(); // Will destroy the registration.
+                didUnregister = true;
             }
-            registration->clear(); // Will destroy the registration.
             ASSERT(!m_serviceWorkerPageIdentifierToRegistrationMap.contains(clientIdentifier));
-            didUnregister = true;
         }
     }
 
@@ -1535,11 +1653,11 @@ void SWServer::unregisterServiceWorkerClientInternal(const ClientOrigin& clientO
                     return;
 
                 Vector<Ref<SWServerWorker>> workersToTerminate;
-                for (auto& worker : protectedThis->m_runningOrTerminatingWorkers.values()) {
+                for (Ref worker : protectedThis->m_runningOrTerminatingWorkers.values()) {
                     if (worker->isRunning() && worker->origin() == clientOrigin && !worker->shouldContinue())
                         workersToTerminate.append(worker);
                 }
-                for (auto& worker : workersToTerminate)
+                for (auto& worker : borrow(workersToTerminate))
                     worker->terminate();
 
                 if (protectedThis->removeContextConnectionIfPossible(clientRegistrableDomain) == ShouldDelayRemoval::Yes) {
@@ -1651,7 +1769,12 @@ void SWServer::removeFromScopeToRegistrationMap(const ServiceWorkerRegistrationK
 
 bool SWServer::needsContextConnectionForRegistrableDomain(const RegistrableDomain& registrableDomain) const
 {
-    return m_clientsByRegistrableDomain.contains(registrableDomain);
+    auto iterator = m_clientsByRegistrableDomain.find(registrableDomain);
+    if (iterator == m_clientsByRegistrableDomain.end())
+        return false;
+    return std::ranges::any_of(iterator->value, [&](auto& clientIdentifier) {
+        return m_connections.contains(clientIdentifier.processIdentifier());
+    });
 }
 
 void SWServer::resolveRegistrationReadyRequests(SWServerRegistration& registration)
@@ -1710,7 +1833,7 @@ void SWServer::getOriginsWithRegistrations(CompletionHandler<void(const HashSet<
 
 void SWServer::performGetOriginsWithRegistrationsCallbacks()
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     ASSERT(m_originListImportComplete);
 
     if (m_getOriginsWithRegistrationsCallbacks.isEmpty() && m_getAllOriginsCallbacks.isEmpty())
@@ -1732,7 +1855,7 @@ void SWServer::performGetOriginsWithRegistrationsCallbacks()
 
     if (auto callbacks = std::exchange(m_getAllOriginsCallbacks, { }); !callbacks.isEmpty()) {
         auto clientOrigins = allClientOrigins();
-        for (auto& callback : callbacks)
+        for (auto& callback : borrow(callbacks))
             callback(HashSet<ClientOrigin> { clientOrigins });
     }
 }
@@ -1768,25 +1891,26 @@ void SWServer::addContextConnection(SWServerToContextConnection& connection)
     contextConnectionCreated(connection);
 }
 
-void SWServer::removeContextConnection(SWServerToContextConnection& connection)
+void SWServer::removeContextConnection(SWServerToContextConnection& connection, std::optional<ScriptExecutionContextIdentifier> serviceWorkerPageIdentifierForReplacementConnection, ShouldCreateReplacementConnection shouldCreateReplacementConnection)
 {
     RELEASE_LOG(ServiceWorker, "SWServer::removeContextConnection %" PRIu64, connection.identifier().toUInt64());
 
     auto site = connection.site();
     auto coep = connection.crossOriginEmbedderPolicyValue();
-    auto serviceWorkerPageIdentifier = connection.serviceWorkerPageIdentifier();
+
+    auto serviceWorkerPageIdentifier = serviceWorkerPageIdentifierForReplacementConnection ? serviceWorkerPageIdentifierForReplacementConnection : connection.serviceWorkerPageIdentifier();
 
     ASSERT(m_contextConnections.get({ site.domain(), coep }) == &connection);
 
     m_contextConnections.remove({ site.domain(), coep });
     Vector<Ref<SWServerWorker>> terminatedWorkers;
     for (auto& worker : m_runningOrTerminatingWorkers.values()) {
-        if (worker->topRegistrableDomain() == site.domain() && worker->crossOriginEmbedderPolicy().value == coep)
+        if (worker->topRegistrableDomain() == site.domain() && contextConnectionCrossOriginEmbedderPolicyValue(worker->crossOriginEmbedderPolicy().value) == coep)
             terminatedWorkers.append(worker);
     }
-    for (auto& worker : terminatedWorkers)
+    for (auto& worker : borrow(terminatedWorkers))
         workerContextTerminated(worker);
-    if (needsContextConnectionForRegistrableDomain(site.domain()))
+    if (shouldCreateReplacementConnection == ShouldCreateReplacementConnection::Yes && needsContextConnectionForRegistrableDomain(site.domain()))
         createContextConnection(site, serviceWorkerPageIdentifier, coep);
 }
 
@@ -1799,10 +1923,10 @@ void SWServer::terminateIdleServiceWorkers(SWServerToContextConnection& connecti
 
     Vector<Ref<SWServerWorker>> idleWorkers;
     for (Ref worker : m_runningOrTerminatingWorkers.values()) {
-        if (worker->topRegistrableDomain() == domain && worker->crossOriginEmbedderPolicy().value == coep && worker->isIdle(m_isProcessTerminationDelayEnabled ? defaultTerminationDelay : defaultFunctionalEventDuration))
+        if (worker->topRegistrableDomain() == domain && contextConnectionCrossOriginEmbedderPolicyValue(worker->crossOriginEmbedderPolicy().value) == coep && worker->isIdle(m_isProcessTerminationDelayEnabled ? defaultTerminationDelay : defaultFunctionalEventDuration))
             idleWorkers.append(worker);
     }
-    for (auto& worker : idleWorkers) {
+    for (auto& worker : borrow(idleWorkers)) {
         RELEASE_LOG(ServiceWorker, "SWServer::terminateIdleServiceWorkers terminating worker %" PRIu64, worker->identifier().toUInt64());
         worker->terminate();
     }
@@ -1810,7 +1934,7 @@ void SWServer::terminateIdleServiceWorkers(SWServerToContextConnection& connecti
 
 SWServerToContextConnection* SWServer::contextConnectionForRegistrableDomain(const RegistrableDomain& domain, CrossOriginEmbedderPolicyValue coep)
 {
-    return m_contextConnections.get({ domain, coep });
+    return m_contextConnections.get({ domain, contextConnectionCrossOriginEmbedderPolicyValue(coep) });
 }
 
 // Safe to mutate m_contextConnections during callback — iteration uses individual lookups, not iterators.
@@ -1824,6 +1948,7 @@ void SWServer::forEachContextConnectionForRegistrableDomain(const RegistrableDom
 
 void SWServer::createContextConnection(const Site& site, std::optional<ScriptExecutionContextIdentifier> serviceWorkerPageIdentifier, CrossOriginEmbedderPolicyValue workerCrossOriginEmbedderPolicy)
 {
+    workerCrossOriginEmbedderPolicy = contextConnectionCrossOriginEmbedderPolicyValue(workerCrossOriginEmbedderPolicy);
     ContextConnectionKey key { site.domain(), workerCrossOriginEmbedderPolicy };
     ASSERT(!m_contextConnections.contains(key));
     if (m_pendingConnectionDomains.contains(key))
@@ -1833,8 +1958,12 @@ void SWServer::createContextConnection(const Site& site, std::optional<ScriptExe
 
     std::optional<ProcessIdentifier> requestingProcessIdentifier;
     if (auto it = m_clientsByRegistrableDomain.find(site.domain()); it != m_clientsByRegistrableDomain.end()) {
-        if (!it->value.isEmpty())
-            requestingProcessIdentifier = it->value.begin()->processIdentifier();
+        for (auto& clientIdentifier : it->value) {
+            if (m_connections.contains(clientIdentifier.processIdentifier())) {
+                requestingProcessIdentifier = clientIdentifier.processIdentifier();
+                break;
+            }
+        }
     }
 
     m_pendingConnectionDomains.add(key);
@@ -1901,14 +2030,14 @@ void SWServer::processPushMessage(std::optional<Vector<uint8_t>>&& data, std::op
         ServiceWorkerRegistrationKey registrationKey { WTF::move(origin), WTF::move(registrationURL) };
         RefPtr registration = protectedThis->m_scopeToRegistrationMap.get(registrationKey);
         if (!registration) {
-            RELEASE_LOG_ERROR(Push, "Cannot process push message: Failed to find SW registration for scope %" SENSITIVE_LOG_STRING, registrationKey.scope().string().utf8().data());
+            RELEASE_LOG_ERROR(Push, "Cannot process push message: Failed to find SW registration for scope %" SENSITIVE_LOG_STRING, registrationKey.scope());
             callback(true, WTF::move(notificationPayload));
             return;
         }
 
         RefPtr worker = registration->activeWorker();
         if (!worker) {
-            RELEASE_LOG_ERROR(Push, "Cannot process push message: No active worker for scope %" SENSITIVE_LOG_STRING, registrationKey.scope().string().utf8().data());
+            RELEASE_LOG_ERROR(Push, "Cannot process push message: No active worker for scope %" SENSITIVE_LOG_STRING, registrationKey.scope());
             callback(true, WTF::move(notificationPayload));
             return;
         }
@@ -1928,7 +2057,7 @@ void SWServer::processPushMessage(std::optional<Vector<uint8_t>>&& data, std::op
                 worker->decrementFunctionalEventCounter();
             });
             terminateWorkerTimer->startOneShot(weakThis && weakThis->m_isProcessTerminationDelayEnabled ? defaultTerminationDelay : defaultFunctionalEventDuration);
-            connectionOrStatus.value()->firePushEvent(serviceWorkerIdentifier, data, WTF::move(notificationPayload), [callback = WTF::move(callback), terminateWorkerTimer = WTF::move(terminateWorkerTimer), worker = WTF::move(worker)](bool succeeded, std::optional<NotificationPayload>&& resultPayload) mutable {
+            protect(connectionOrStatus.value())->firePushEvent(serviceWorkerIdentifier, data, WTF::move(notificationPayload), [callback = WTF::move(callback), terminateWorkerTimer = WTF::move(terminateWorkerTimer), worker = WTF::move(worker)](bool succeeded, std::optional<NotificationPayload>&& resultPayload) mutable {
                 if (!succeeded)
                     RELEASE_LOG(Push, "Push event was not successfully handled");
                 if (terminateWorkerTimer->isActive()) {
@@ -1956,14 +2085,14 @@ void SWServer::processNotificationEvent(NotificationData&& data, NotificationEve
         ServiceWorkerRegistrationKey registrationKey { WTF::move(origin), URL { data.serviceWorkerRegistrationURL } };
         RefPtr registration = protectedThis->m_scopeToRegistrationMap.get(registrationKey);
         if (!registration) {
-            RELEASE_LOG_ERROR(Push, "Cannot process notification event: Failed to find SW registration for scope %" SENSITIVE_LOG_STRING, registrationKey.scope().string().utf8().data());
+            RELEASE_LOG_ERROR(Push, "Cannot process notification event: Failed to find SW registration for scope %" SENSITIVE_LOG_STRING, registrationKey.scope());
             callback(true);
             return;
         }
 
         RefPtr worker = registration->activeWorker();
         if (!worker) {
-            RELEASE_LOG_ERROR(Push, "Cannot process notification event: No active worker for scope %" SENSITIVE_LOG_STRING, registrationKey.scope().string().utf8().data());
+            RELEASE_LOG_ERROR(Push, "Cannot process notification event: No active worker for scope %" SENSITIVE_LOG_STRING, registrationKey.scope());
             callback(true);
             return;
         }
@@ -1982,7 +2111,7 @@ void SWServer::processNotificationEvent(NotificationData&& data, NotificationEve
                 worker->decrementFunctionalEventCounter();
             });
             terminateWorkerTimer->startOneShot(weakThis && weakThis->m_isProcessTerminationDelayEnabled ? defaultTerminationDelay : defaultFunctionalEventDuration);
-            connectionOrStatus.value()->fireNotificationEvent(serviceWorkerIdentifier, data, type, [callback = WTF::move(callback), terminateWorkerTimer = WTF::move(terminateWorkerTimer), worker = WTF::move(worker)] (bool succeeded) mutable {
+            protect(connectionOrStatus.value())->fireNotificationEvent(serviceWorkerIdentifier, data, type, [callback = WTF::move(callback), terminateWorkerTimer = WTF::move(terminateWorkerTimer), worker = WTF::move(worker)] (bool succeeded) mutable {
                 RELEASE_LOG_ERROR_IF(!succeeded, ServiceWorker, "Service Worker notification event handler did not succeed");
 
                 // FIXME: if succeeded is false, should we implement a default action like opening a new page?
@@ -2001,7 +2130,7 @@ void SWServer::fireBackgroundFetchEvent(SWServerRegistration& registration, Back
 {
     RefPtr worker = registration.activeWorker();
     if (!worker) {
-        RELEASE_LOG_ERROR(ServiceWorker, "Cannot process background fetch update message: no active worker for scope %" PRIVATE_LOG_STRING, registration.key().scope().string().utf8().data());
+        RELEASE_LOG_ERROR(ServiceWorker, "Cannot process background fetch update message: no active worker for scope %" PRIVATE_LOG_STRING, registration.key().scope());
         callback();
         return;
     }
@@ -2020,7 +2149,7 @@ void SWServer::fireBackgroundFetchEvent(SWServerRegistration& registration, Back
             worker->decrementFunctionalEventCounter();
         });
         terminateWorkerTimer->startOneShot(weakThis && weakThis->m_isProcessTerminationDelayEnabled ? defaultTerminationDelay : defaultFunctionalEventDuration);
-        connectionOrStatus.value()->fireBackgroundFetchEvent(serviceWorkerIdentifier, info, [terminateWorkerTimer = WTF::move(terminateWorkerTimer), worker = WTF::move(worker), callback = WTF::move(callback)](bool succeeded) mutable {
+        protect(connectionOrStatus.value())->fireBackgroundFetchEvent(serviceWorkerIdentifier, info, [terminateWorkerTimer = WTF::move(terminateWorkerTimer), worker = WTF::move(worker), callback = WTF::move(callback)](bool succeeded) mutable {
             RELEASE_LOG_ERROR_IF(!succeeded, ServiceWorker, "Background fetch event was not successfully handled");
             if (terminateWorkerTimer->isActive()) {
                 worker->decrementFunctionalEventCounter();
@@ -2035,7 +2164,7 @@ void SWServer::fireBackgroundFetchClickEvent(SWServerRegistration& registration,
 {
     RefPtr worker = registration.activeWorker();
     if (!worker) {
-        RELEASE_LOG_ERROR(ServiceWorker, "Cannot process background fetch click message: no active worker for scope %" PRIVATE_LOG_STRING, registration.key().scope().string().utf8().data());
+        RELEASE_LOG_ERROR(ServiceWorker, "Cannot process background fetch click message: no active worker for scope %" PRIVATE_LOG_STRING, registration.key().scope());
         return;
     }
 
@@ -2051,7 +2180,7 @@ void SWServer::fireBackgroundFetchClickEvent(SWServerRegistration& registration,
             worker->decrementFunctionalEventCounter();
         });
         terminateWorkerTimer->startOneShot(weakThis && weakThis->m_isProcessTerminationDelayEnabled ? defaultTerminationDelay : defaultFunctionalEventDuration);
-        connectionOrStatus.value()->fireBackgroundFetchClickEvent(serviceWorkerIdentifier, info, [terminateWorkerTimer = WTF::move(terminateWorkerTimer), worker = WTF::move(worker)](bool succeeded) mutable {
+        protect(connectionOrStatus.value())->fireBackgroundFetchClickEvent(serviceWorkerIdentifier, info, [terminateWorkerTimer = WTF::move(terminateWorkerTimer), worker = WTF::move(worker)](bool succeeded) mutable {
             RELEASE_LOG_ERROR_IF(!succeeded, ServiceWorker, "Background fetch clickevent was not successfully handled");
             if (terminateWorkerTimer->isActive()) {
                 worker->decrementFunctionalEventCounter();
@@ -2062,7 +2191,7 @@ void SWServer::fireBackgroundFetchClickEvent(SWServerRegistration& registration,
 }
 
 // https://w3c.github.io/ServiceWorker/#fire-functional-event-algorithm, just for push right now.
-void SWServer::fireFunctionalEvent(SWServerRegistration& registration, CompletionHandler<void(Expected<SWServerToContextConnection*, ShouldSkipEvent>)>&& callback)
+void SWServer::fireFunctionalEvent(SWServerRegistration& registration, CompletionHandler<void(std::expected<SWServerToContextConnection*, ShouldSkipEvent>)>&& callback)
 {
     RefPtr worker = registration.activeWorker();
     if (!worker) {
@@ -2180,7 +2309,7 @@ void SWServer::Connection::startBackgroundFetch(ServiceWorkerRegistrationIdentif
 BackgroundFetchEngine& SWServer::backgroundFetchEngine()
 {
     if (!m_backgroundFetchEngine)
-        m_backgroundFetchEngine = BackgroundFetchEngine::create(*this);
+        lazyInitialize(m_backgroundFetchEngine, BackgroundFetchEngine::create(*this));
     return *m_backgroundFetchEngine;
 }
 
@@ -2286,7 +2415,7 @@ void SWServer::reportNetworkUsageToAllWorkerClients(ServiceWorkerIdentifier iden
         if (RefPtr connection = contextConnectionForRegistrableDomain(worker->topRegistrableDomain(), worker->crossOriginEmbedderPolicy().value)) {
             ServiceWorkerClientQueryOptions options = { true, ServiceWorkerClientType::Window };
             matchAll(*worker, options, [connection = connection.releaseNonNull(), bytesTransferredOverNetworkDelta](auto&& clientDataList) {
-                for (auto& data : clientDataList)
+                for (auto& data : borrow(clientDataList))
                     connection->reportNetworkUsageToWorkerClient(data.identifier, bytesTransferredOverNetworkDelta);
             });
         }

@@ -44,13 +44,19 @@
 #include "XRSessionMode.h"
 #include "XRVisibilityState.h"
 #include <numbers>
+#include <wtf/Function.h>
 #include <wtf/HashMap.h>
+#include <wtf/HashSet.h>
 #include <wtf/MonotonicTime.h>
 #include <wtf/Ref.h>
 #include <wtf/RefCounted.h>
 #include <wtf/RefPtr.h>
 #include <wtf/Vector.h>
 #include <wtf/WeakPtr.h>
+
+#if ENABLE(WEBXR_PLANE_DETECTION)
+#include "WebXRPlane.h"
+#endif
 
 namespace WebCore {
 
@@ -62,6 +68,9 @@ class XRCompositionLayer;
 struct XRCanvasConfiguration;
 struct XRRenderStateInit;
 
+#if ENABLE(WEBXR_ANCHORS)
+class WebXRAnchor;
+#endif
 #if ENABLE(WEBXR_HIT_TEST)
 struct XRHitTestOptionsInit;
 struct XRTransientInputHitTestOptionsInit;
@@ -85,10 +94,8 @@ public:
     XREnvironmentBlendMode environmentBlendMode() const;
     XRInteractionMode interactionMode() const;
     XRVisibilityState visibilityState() const;
-    const WebXRRenderState& NODELETE renderState() const;
+    NODELETE const WebXRRenderState& renderState() const;
     const WebXRInputSourceArray& inputSources() const LIFETIME_BOUND { return m_inputSources; }
-    const PlatformXR::FrameData& frameData() const LIFETIME_BOUND { return m_frameData; }
-    const WebXRReferenceSpace& viewerReferenceSpace() const { return m_viewerReferenceSpace; }
     RefPtr<PlatformXR::Device> device() const { return m_device; }
 
     const Vector<String> enabledFeatures() const;
@@ -124,22 +131,20 @@ public:
     struct View : PlatformXR::Device::ViewData {
         Ref<UnderlyingView> underlyingView;
     };
-
     const Vector<View>& views() const LIFETIME_BOUND { return m_views; }
-
-    struct InitialRenderingDimensions {
-        uint32_t width { 0 };
-        uint32_t height { 0 };
-        uint32_t arrayLength { 0 };
-    };
-
-    enum class InitiatedBySystem : bool { No, Yes };
+    const PlatformXR::FrameData& frameData() const LIFETIME_BOUND { return m_frameData; }
+    const WebXRReferenceSpace& viewerReferenceSpace() const LIFETIME_BOUND { return m_viewerReferenceSpace; }
     bool posesCanBeReported(const Document&) const;
 
 #if ENABLE(WEBXR_HANDS)
     bool isHandTrackingEnabled() const;
 #endif
 
+#if ENABLE(WEBXR_ANCHORS)
+    void addAnchor(Ref<WebXRAnchor>&&);
+    RefPtr<WebXRAnchor> anchor(PlatformXR::AnchorIdentifier) const;
+    void deleteAnchor(PlatformXR::AnchorIdentifier);
+#endif
 #if ENABLE(WEBXR_HIT_TEST)
     using RequestHitTestSourcePromise = DOMPromiseDeferred<IDLInterface<WebXRHitTestSource>>;
     void requestHitTestSource(const XRHitTestOptionsInit&, RequestHitTestSourcePromise&&);
@@ -149,13 +154,26 @@ public:
     ExceptionOr<void> cancelTransientInputHitTestSource(PlatformXR::TransientInputHitTestSource);
 #endif
 
+#if ENABLE(WEBXR_PLANE_DETECTION)
+    void initiateRoomCapture(DOMPromiseDeferred<void>&&);
+    Vector<Ref<WebXRPlane>> detectedPlanes() const;
+#endif
+
 #if ENABLE(WEBXR_LAYERS)
     unsigned maxRenderLayers() const;
     void layerDestroyed(const XRCompositionLayer&);
+    bool areLayersEnabled() const;
 #endif
 
     void initializeTrackingAndRendering(std::optional<XRCanvasConfiguration>&&);
+
+    struct InitialRenderingDimensions {
+        uint32_t width { 0 };
+        uint32_t height { 0 };
+        uint32_t arrayLength { 0 };
+    };
     std::optional<InitialRenderingDimensions> initialRenderingDimensions() const { return m_initialRenderingDimensions; }
+    void whenRenderingInitialized(Function<void(bool)>&&);
 
 private:
     WebXRSession(Document&, XRSessionMode, PlatformXR::Device&, FeatureList&&);
@@ -176,12 +194,15 @@ private:
 
     // VisibilityChangeClient
     void visibilityStateChanged() final;
+
+    enum class InitiatedBySystem : bool { No, Yes };
     void shutdown(InitiatedBySystem);
     void didCompleteShutdown();
 
     bool referenceSpaceIsSupported(XRReferenceSpaceType) const;
 
     bool frameShouldBeRendered() const;
+    DOMHighResTimeStamp relativeTimeFromTimeOrigin(MonotonicTime) const;
     void requestFrameIfNeeded();
     void onFrame(PlatformXR::FrameData&&);
     void applyPendingRenderState();
@@ -189,6 +210,11 @@ private:
 
 #if ENABLE(WEBXR_HIT_TEST)
     void cleanupInactiveHitTestSources();
+#endif
+
+#if ENABLE(WEBXR_PLANE_DETECTION)
+    void updateDetectedPlanes(DOMHighResTimeStamp);
+    void invalidateDetectedPlanes();
 #endif
 
     XRInteractionMode m_interactionMode { XRInteractionMode::WorldSpace };
@@ -205,7 +231,6 @@ private:
     RefPtr<WebXRRenderState> m_activeRenderState;
     RefPtr<WebXRRenderState> m_pendingRenderState;
     const Ref<WebXRReferenceSpace> m_viewerReferenceSpace;
-    MonotonicTime m_timeOrigin;
 
     unsigned m_nextCallbackId { 1 };
     Vector<Ref<XRFrameRequestCallback>> m_callbacks;
@@ -215,6 +240,8 @@ private:
     PlatformXR::FrameData m_frameData;
     std::optional<PlatformXR::RequestData> m_requestData;
     std::optional<InitialRenderingDimensions> m_initialRenderingDimensions;
+    Vector<Function<void(bool)>> m_renderingInitializedCallbacks;
+    bool m_hasInitializedTrackingAndRendering { false };
 
     double m_minimumInlineFOV { 0.0 };
     double m_maximumInlineFOV { std::numbers::pi };
@@ -226,9 +253,17 @@ private:
     // https://immersive-web.github.io/webxr/#xrsession-promise-resolved
     bool m_inputInitialized { false };
 
+#if ENABLE(WEBXR_ANCHORS)
+    HashMap<PlatformXR::AnchorIdentifier, RefPtr<WebXRAnchor>> m_activeAnchors;
+#endif
 #if ENABLE(WEBXR_HIT_TEST)
     HashMap<PlatformXR::HitTestSource, WeakPtr<WebXRHitTestSource>> m_activeHitTestSources;
     HashMap<PlatformXR::HitTestSource, WeakPtr<WebXRTransientInputHitTestSource>> m_activeTransientInputHitTestSources;
+#endif
+
+#if ENABLE(WEBXR_PLANE_DETECTION)
+    HashMap<uint64_t, Ref<WebXRPlane>> m_detectedPlanes;
+    bool m_roomCaptureCompleted { false };
 #endif
 };
 

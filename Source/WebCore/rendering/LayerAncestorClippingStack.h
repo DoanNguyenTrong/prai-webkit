@@ -27,6 +27,7 @@
 
 #include <WebCore/GraphicsLayer.h>
 #include <WebCore/LayoutRect.h>
+#include <WebCore/RectCorners.h>
 #include <WebCore/RenderLayer.h>
 #include <WebCore/ScrollTypes.h>
 #include <wtf/InlineWeakPtr.h>
@@ -40,21 +41,26 @@ class TextStream;
 
 namespace WebCore {
 
+class RenderLayerCompositor;
 class ScrollingCoordinator;
 
 struct CompositedClipData {
-    CompositedClipData(RenderLayer* layer, const LayoutRoundedRect& roundedRect, bool isOverflowScrollEntry)
+    CompositedClipData(RenderLayer* layer, const LayoutRoundedRect& roundedRect, bool isOverflowScrollEntry, const RectCorners<float>& curvatures = { 1.0f, 1.0f, 1.0f, 1.0f }, bool followsBorderShape = false)
         : clippingLayer(layer)
         , clipRect(roundedRect)
         , isOverflowScroll(isOverflowScrollEntry)
+        , cornerCurvatures(curvatures)
+        , clipsToBorderShape(followsBorderShape)
     {
     }
 
     friend bool operator==(const CompositedClipData&, const CompositedClipData&) = default;
-    
+
     InlineWeakPtr<RenderLayer> clippingLayer; // For scroller entries, the scrolling layer. For other entries, the most-descendant layer that has a clip.
     LayoutRoundedRect clipRect; // In the coordinate system of the RenderLayer that owns the stack.
     bool isOverflowScroll { false };
+    RectCorners<float> cornerCurvatures { 1.0f, 1.0f, 1.0f, 1.0f };
+    bool clipsToBorderShape { false }; // True if the clipping layer's renderer has a border-shape, which clips with a path rather than the rounded rect.
 };
 
 
@@ -66,27 +72,27 @@ public:
     LayerAncestorClippingStack(Vector<CompositedClipData>&&);
     ~LayerAncestorClippingStack() = default;
 
-    bool NODELETE hasAnyScrollingLayers() const;
+    NODELETE bool hasAnyScrollingLayers() const;
     
-    bool NODELETE equalToClipData(const Vector<CompositedClipData>&) const;
-    bool updateWithClipData(ScrollingCoordinator*, Vector<CompositedClipData>&&);
+    NODELETE bool equalToClipData(const Vector<CompositedClipData>&) const;
+    bool updateWithClipData(RenderLayerCompositor&, Vector<CompositedClipData>&&);
     
     Vector<CompositedClipData> compositedClipData() const;
 
-    void clear(ScrollingCoordinator*);
-    void detachFromScrollingCoordinator(ScrollingCoordinator&);
+    void clear(RenderLayerCompositor&);
+    void detachFromScrollingCoordinator(RenderLayerCompositor&);
 
     void updateScrollingNodeLayers(ScrollingCoordinator&);
 
-    GraphicsLayer* NODELETE firstLayer() const;
-    GraphicsLayer* NODELETE lastLayer() const;
-    std::optional<ScrollingNodeID> lastOverflowScrollProxyNodeID() const;
+    NODELETE GraphicsLayer* firstLayer() const;
+    NODELETE GraphicsLayer* lastLayer() const;
 
     struct ClippingStackEntry {
         CompositedClipData clipData;
         Markable<ScrollingNodeID> overflowScrollProxyNodeID; // The node for repositioning the scrolling proxy layer.
         RefPtr<GraphicsLayer> clippingLayer;
         RefPtr<GraphicsLayer> scrollingLayer; // Only present for scrolling entries.
+        RefPtr<GraphicsLayer> shapeMaskLayer; // Only present when the clip is not a rounded rect.
 
         GraphicsLayer* parentForSublayers() const
         {

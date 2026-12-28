@@ -81,7 +81,7 @@ public:
     void setLastModificationTimeUpdateIntervalOverride(std::optional<Seconds> interval) { m_lastModificationTimeUpdateIntervalOverride = interval; }
     std::optional<Seconds> timeBasedEvictionIntervalOverride() const { return m_timeBasedEvictionIntervalOverride; }
     void setTimeBasedEvictionIntervalOverride(std::optional<Seconds> interval) { m_timeBasedEvictionIntervalOverride = interval; }
-    const Vector<WebCore::SecurityOriginData>& mockPushSubscriptionOriginsForTesting() const { return m_mockPushSubscriptionOriginsForTesting; }
+    const Vector<WebCore::SecurityOriginData>& mockPushSubscriptionOriginsForTesting() const LIFETIME_BOUND { return m_mockPushSubscriptionOriginsForTesting; }
     void setMockPushSubscriptionOriginsForTesting(Vector<WebCore::SecurityOriginData>&& origins) { m_mockPushSubscriptionOriginsForTesting = WTF::move(origins); }
 
     std::optional<double> totalQuotaRatio() const { return m_totalQuotaRatio; }
@@ -96,6 +96,11 @@ public:
 #if ENABLE(DECLARATIVE_WEB_PUSH)
     bool isDeclarativeWebPushEnabled() const { return m_isDeclarativeWebPushEnabled; }
     void setIsDeclarativeWebPushEnabled(bool enabled) { m_isDeclarativeWebPushEnabled = enabled; }
+#endif
+
+#if ENABLE(WEB_PUSH_NOTIFICATIONS)
+    bool isBuiltInNotificationsEnabled() const { return m_isBuiltInNotificationsEnabled; }
+    void setIsBuiltInNotificationsEnabled(bool enabled) { m_isBuiltInNotificationsEnabled = enabled; }
 #endif
     
     const String& mediaCacheDirectory() const LIFETIME_BOUND { return m_directories.mediaCacheDirectory; }
@@ -136,8 +141,6 @@ public:
     bool allowsCellularAccess() const { return m_allowsCellularAccess; }
     void setAllowsCellularAccess(bool allows) { m_allowsCellularAccess = allows; }
 
-    bool legacyTLSEnabled() const { return m_legacyTLSEnabled; }
-    void setLegacyTLSEnabled(bool enabled) { m_legacyTLSEnabled = enabled; }
 
     bool fastServerTrustEvaluationEnabled() const { return m_fastServerTrustEvaluationEnabled; }
     void setFastServerTrustEvaluationEnabled(bool enabled) { m_fastServerTrustEvaluationEnabled = enabled; }
@@ -223,11 +226,14 @@ public:
     bool allLoadsBlockedByDeviceManagementRestrictionsForTesting() const { return m_allLoadsBlockedByDeviceManagementRestrictionsForTesting; }
     void setAllLoadsBlockedByDeviceManagementRestrictionsForTesting(bool blocked) { m_allLoadsBlockedByDeviceManagementRestrictionsForTesting = blocked; }
 
-    WebPushD::WebPushDaemonConnectionConfiguration NODELETE webPushDaemonConnectionConfiguration() const;
+    NODELETE WebPushD::WebPushDaemonConnectionConfiguration webPushDaemonConnectionConfiguration() const;
 
     const String& dataConnectionServiceType() const LIFETIME_BOUND { return m_dataConnectionServiceType; }
     void setDataConnectionServiceType(String&& type) { m_dataConnectionServiceType = WTF::move(type); }
-    
+
+    const String& ipAddressSpaceOverridesForTesting() const LIFETIME_BOUND { return m_ipAddressSpaceOverridesForTesting; }
+    void setIPAddressSpaceOverridesForTesting(String&& overrides) { m_ipAddressSpaceOverridesForTesting = WTF::move(overrides); }
+
     bool suppressesConnectionTerminationOnSystemChange() const { return m_suppressesConnectionTerminationOnSystemChange; }
     void setSuppressesConnectionTerminationOnSystemChange(bool suppresses) { m_suppressesConnectionTerminationOnSystemChange = suppresses; }
 
@@ -253,6 +259,9 @@ public:
     
     bool allowsHSTSWithUntrustedRootCertificate() const { return m_allowsHSTSWithUntrustedRootCertificate; }
     void setAllowsHSTSWithUntrustedRootCertificate(bool allows) { m_allowsHSTSWithUntrustedRootCertificate = allows; }
+
+    bool qualifiedServerTrustDebugEnabledForTesting() const { return m_qualifiedServerTrustDebugEnabledForTesting; }
+    void setQualifiedServerTrustDebugEnabledForTesting(bool enabled) { m_qualifiedServerTrustDebugEnabledForTesting = enabled; }
     
     void setPCMMachServiceName(String&& name) { m_pcmMachServiceName = WTF::move(name); }
     const String& pcmMachServiceName() const LIFETIME_BOUND { return m_pcmMachServiceName; }
@@ -274,8 +283,14 @@ public:
     const String& enhancedSecurityDirectory() const LIFETIME_BOUND { return m_directories.enhancedSecurityDirectory; }
     void setEnhancedSecurityDirectory(String&& directory) { m_directories.enhancedSecurityDirectory = WTF::move(directory); }
 
-    std::optional<unsigned> overridePersistentNotificationMinimumLifetimeForTesting() const { return m_overrideServiceWorkerRegistrationCountTestingValue; }
-    void setOverridePersistentNotificationMinimumLifetimeForTesting(unsigned count) { m_overrideServiceWorkerRegistrationCountTestingValue = count; }
+    const String& isolatedSitesDirectory() const LIFETIME_BOUND { return m_directories.isolatedSitesDirectory; }
+    void setIsolatedSitesDirectory(String&& directory) { m_directories.isolatedSitesDirectory = WTF::move(directory); }
+
+    bool isolatedSiteStoreUserSignalsEnabled() const { return m_isolatedSiteStoreUserSignalsEnabled; }
+    void setIsolatedSiteStoreUserSignalsEnabled(bool enabled) { m_isolatedSiteStoreUserSignalsEnabled = enabled; }
+
+    std::optional<unsigned> overridePersistentNotificationMinimumLifetimeForTesting() const { return m_overridePersistentNotificationMinimumLifetimeForTesting; }
+    void setOverridePersistentNotificationMinimumLifetimeForTesting(unsigned lifetime) { m_overridePersistentNotificationMinimumLifetimeForTesting = lifetime; }
 
     struct Directories {
         String alternativeServicesDirectory;
@@ -288,6 +303,7 @@ public:
         String generalStorageDirectory;
         String hstsStorageDirectory;
         String indexedDBDatabaseDirectory;
+        String isolatedSitesDirectory;
         String javaScriptConfigurationDirectory;
         String localStorageDirectory;
         String mediaCacheDirectory;
@@ -301,8 +317,6 @@ public:
         String resourceMonitorThrottlerDirectory;
 #endif
         String enhancedSecurityDirectory;
-        Directories isolatedCopy() const&;
-        Directories isolatedCopy() &&;
     };
     const Directories& directories() const LIFETIME_BOUND { return m_directories; }
 
@@ -338,16 +352,12 @@ private:
     String m_sourceApplicationSecondaryIdentifier;
     String m_boundInterfaceIdentifier;
     String m_dataConnectionServiceType;
+    String m_ipAddressSpaceOverridesForTesting;
     URL m_httpProxy;
     URL m_httpsProxy;
     bool m_deviceManagementRestrictionsEnabled { false };
     bool m_allLoadsBlockedByDeviceManagementRestrictionsForTesting { false };
     bool m_allowsCellularAccess { true };
-#if ENABLE(TLS_1_2_DEFAULT_MINIMUM)
-    bool m_legacyTLSEnabled { false };
-#else
-    bool m_legacyTLSEnabled { true };
-#endif
     bool m_fastServerTrustEvaluationEnabled { false };
     bool m_serviceWorkerProcessTerminationDelayEnabled { true };
     bool m_testingSessionEnabled { false };
@@ -357,13 +367,18 @@ private:
     bool m_requiresSecureHTTPSProxyConnection { false };
     bool m_shouldRunServiceWorkersOnMainThreadForTesting { false };
     std::optional<unsigned> m_overrideServiceWorkerRegistrationCountTestingValue;
+    std::optional<unsigned> m_overridePersistentNotificationMinimumLifetimeForTesting;
     unsigned m_testSpeedMultiplier { 1 };
     URL m_standaloneApplicationURL;
     bool m_enableInAppBrowserPrivacyForTesting { false };
     bool m_allowsHSTSWithUntrustedRootCertificate { false };
+    bool m_qualifiedServerTrustDebugEnabledForTesting { false };
     bool m_trackingPreventionDebugModeEnabled { false };
 #if ENABLE(DECLARATIVE_WEB_PUSH)
     bool m_isDeclarativeWebPushEnabled { false };
+#endif
+#if ENABLE(WEB_PUSH_NOTIFICATIONS)
+    bool m_isBuiltInNotificationsEnabled { false };
 #endif
     String m_pcmMachServiceName;
     String m_webPushMachServiceName;
@@ -377,6 +392,7 @@ private:
     String m_webContentRestrictionsConfigurationFile;
 #endif
     String m_additionalDomainsWithUserInteractionForTesting;
+    bool m_isolatedSiteStoreUserSignalsEnabled { false };
 };
 
 }
@@ -384,3 +400,5 @@ private:
 SPECIALIZE_TYPE_TRAITS_BEGIN(WebKit::WebsiteDataStoreConfiguration)
 static bool isType(const API::Object& object) { return object.type() == API::Object::Type::WebsiteDataStoreConfiguration; }
 SPECIALIZE_TYPE_TRAITS_END()
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebKit::WebsiteDataStoreConfiguration::Directories> = true;

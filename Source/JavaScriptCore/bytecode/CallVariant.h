@@ -134,11 +134,11 @@ public:
         return nullptr;
     }
     
-    bool finalize(VM&);
+    bool isStillLive(VM&);
     
-    bool NODELETE merge(const CallVariant&);
+    NODELETE bool merge(const CallVariant&);
     
-    void NODELETE filter(JSValue);
+    NODELETE void filter(JSValue);
     
     void dump(PrintStream& out) const;
     

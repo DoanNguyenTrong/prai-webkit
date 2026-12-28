@@ -36,6 +36,7 @@
 #include "ExceptionOr.h"
 #include "FrameDestructionObserverInlines.h"
 #include "InspectorResourceUtilities.h"
+#include <wtf/Borrow.h>
 #include <wtf/Vector.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/WTFString.h>
@@ -45,7 +46,7 @@ namespace WebCore {
 using namespace Inspector;
 
 #define ERROR_IF_NO_ACTIVE_AUDIT() \
-    if (!m_auditAgent.hasActiveAudit()) \
+    if (!m_auditAgent->hasActiveAudit()) \
         return Exception { ExceptionCode::NotAllowedError, "Cannot be called outside of a Web Inspector Audit"_s };
 
 InspectorAuditResourcesObject::InspectorAuditResourcesObject(InspectorAuditAgent& auditAgent)
@@ -61,8 +62,10 @@ InspectorAuditResourcesObject::InspectorAuditResourcesObject(InspectorAuditAgent
 
 InspectorAuditResourcesObject::~InspectorAuditResourcesObject()
 {
-    for (RefPtr cachedResource : m_resources.values())
-        cachedResource->removeClient(clientForResource(*cachedResource));
+    for (auto& weakResource : borrow(m_resources).values()) {
+        if (RefPtr cachedResource = weakResource.get())
+            cachedResource->removeClient(clientForResource(*cachedResource));
+    }
 }
 
 ExceptionOr<Vector<InspectorAuditResourcesObject::Resource>> InspectorAuditResourcesObject::getResources(Document& document)
@@ -80,19 +83,14 @@ ExceptionOr<Vector<InspectorAuditResourcesObject::Resource>> InspectorAuditResou
         resource.url = cachedResource->url().string();
         resource.mimeType = cachedResource->mimeType();
 
-        bool exists = false;
-        for (const auto& entry : m_resources) {
-            if (entry.value == cachedResource) {
-                resource.id = entry.key;
-                exists = true;
-                break;
-            }
-        }
-        if (!exists) {
+        if (auto identifier = m_resourceIdentifiers.getOptional(*cachedResource))
+            resource.id = WTF::move(*identifier);
+        else {
             cachedResource->addClient(clientForResource(*cachedResource));
 
             resource.id = String::number(m_resources.size() + 1);
             m_resources.add(resource.id, cachedResource);
+            m_resourceIdentifiers.add(*cachedResource, resource.id);
         }
 
         resources.append(WTF::move(resource));
@@ -117,7 +115,7 @@ ExceptionOr<InspectorAuditResourcesObject::ResourceContent> InspectorAuditResour
     ResourceContent resourceContent;
     ResourceUtilities::resourceContent(errorString, frame, cachedResource->url(), &resourceContent.data, &resourceContent.base64Encoded);
     if (!errorString.isEmpty())
-        return Exception { ExceptionCode::NotFoundError, errorString };
+        return Exception { ExceptionCode::NotFoundError, WTF::move(errorString) };
 
     return resourceContent;
 }

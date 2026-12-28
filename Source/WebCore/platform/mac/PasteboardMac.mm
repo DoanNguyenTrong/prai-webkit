@@ -30,8 +30,6 @@
 
 #import "CommonAtomStrings.h"
 #import "DragData.h"
-#import "Image.h"
-#import "ImageAdapter.h"
 #import "LegacyNSPasteboardTypes.h"
 #import "LoaderNSURLExtras.h"
 #import "MIMETypeRegistry.h"
@@ -171,15 +169,15 @@ void Pasteboard::write(const PasteboardWebContent& content)
         didWriteWebArchive = !!m_changeCount;
     }
     if (!didWriteWebArchive && content.dataInWebArchiveFormat) {
-        m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(content.dataInWebArchiveFormat.get(), WebArchivePboardType, m_pasteboardName, context());
+        m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(protect(content.dataInWebArchiveFormat).get(), WebArchivePboardType, m_pasteboardName, context());
 
-        m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(content.dataInWebArchiveFormat.get(), UTTypeWebArchive.identifier, m_pasteboardName, context());
+        m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(protect(content.dataInWebArchiveFormat).get(), UTTypeWebArchive.identifier, m_pasteboardName, context());
     }
 
     if (content.dataInRTFDFormat)
-        m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(content.dataInRTFDFormat.get(), legacyRTFDPasteboardTypeSingleton(), m_pasteboardName, context());
+        m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(protect(content.dataInRTFDFormat).get(), legacyRTFDPasteboardTypeSingleton(), m_pasteboardName, context());
     if (content.dataInRTFFormat)
-        m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(content.dataInRTFFormat.get(), legacyRTFPasteboardTypeSingleton(), m_pasteboardName, context());
+        m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(protect(content.dataInRTFFormat).get(), legacyRTFPasteboardTypeSingleton(), m_pasteboardName, context());
     if (!content.dataInHTMLFormat.isNull())
         m_changeCount = platformStrategies()->pasteboardStrategy()->setStringForType(content.dataInHTMLFormat, legacyHTMLPasteboardTypeSingleton(), m_pasteboardName, context());
     if (!content.dataInStringFormat.isNull())
@@ -273,14 +271,14 @@ static void writeFileWrapperAsRTFDAttachment(NSFileWrapper *wrapper, const Strin
     newChangeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(SharedBuffer::create(RTFDData.get()).ptr(), legacyRTFDPasteboardTypeSingleton(), pasteboardName, context);
 }
 
-void Pasteboard::write(const PasteboardImage& pasteboardImage)
+void Pasteboard::write(PasteboardImage&& pasteboardImage)
 {
-    RetainPtr imageData = Ref { *pasteboardImage.image }->adapter().tiffRepresentation();
-    if (!imageData)
+    RefPtr tiffData = WTF::move(pasteboardImage.dataInTIFFFormat);
+    if (!tiffData)
         return;
 
     // FIXME: Why can we assert this? It doesn't seem like it's guaranteed.
-    ASSERT(MIMETypeRegistry::isSupportedImageMIMEType(pasteboardImage.resourceMIMEType));
+    ASSERT(MIMETypeRegistry::isSupportedImageVideoOrSVGMIMEType(pasteboardImage.resourceMIMEType));
 
     auto types = writableTypesForImage();
     if (pasteboardImage.dataInWebArchiveFormat) {
@@ -288,8 +286,8 @@ void Pasteboard::write(const PasteboardImage& pasteboardImage)
         types.append(UTTypeWebArchive.identifier);
     }
 
-    m_changeCount = writeURLForTypes(types, m_pasteboardName, pasteboardImage.url, context());
-    m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(SharedBuffer::create(imageData.get()).ptr(), legacyTIFFPasteboardTypeSingleton(), m_pasteboardName, context());
+    m_changeCount = platformStrategies()->pasteboardStrategy()->setTypesForImageCopy(types, protect(pasteboardImage.resourceData).get(), pasteboardImage.resourceUTI, m_pasteboardName, context());
+    m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(tiffData.get(), legacyTIFFPasteboardTypeSingleton(), m_pasteboardName, context());
     if (auto archiveData = pasteboardImage.dataInWebArchiveFormat) {
         m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(archiveData.get(), WebArchivePboardType, m_pasteboardName, context());
         m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(archiveData.get(), UTTypeWebArchive.identifier, m_pasteboardName, context());
@@ -306,7 +304,7 @@ void Pasteboard::write(const PasteboardBuffer& pasteboardBuffer)
 
     m_changeCount = platformStrategies()->pasteboardStrategy()->setTypes({ pasteboardBuffer.type, PasteboardCustomData::cocoaType() }, m_pasteboardName, context());
 
-    m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(pasteboardBuffer.data.get(), pasteboardBuffer.type, m_pasteboardName, context());
+    m_changeCount = platformStrategies()->pasteboardStrategy()->setBufferForType(protect(pasteboardBuffer.data).get(), pasteboardBuffer.type, m_pasteboardName, context());
 
     PasteboardCustomData pasteboardCustomData;
     pasteboardCustomData.setOrigin(pasteboardBuffer.contentOrigin);
@@ -533,13 +531,15 @@ void Pasteboard::read(PasteboardWebContentReader& reader, WebContentReadingPolic
         return;
 
     using ImageReadingInfo = std::tuple<String, ASCIILiteral>;
-    const std::array<ImageReadingInfo, 6> imageTypesToRead { {
+    const std::array<ImageReadingInfo, 8> imageTypesToRead { {
         { String(legacyTIFFPasteboardTypeSingleton()), "image/tiff"_s },
         { String(NSPasteboardTypeTIFF), "image/tiff"_s },
         { String(legacyPDFPasteboardTypeSingleton()), "application/pdf"_s },
         { String(NSPasteboardTypePDF), "application/pdf"_s },
         { String(UTTypePNG.identifier), "image/png"_s },
-        { String(UTTypeJPEG.identifier), "image/jpeg"_s }
+        { String(UTTypeJPEG.identifier), "image/jpeg"_s },
+        { String(UTTypeHEIC.identifier), "image/heic"_s },
+        { String(UTTypeHEIF.identifier), "image/heif"_s },
     } };
 
     auto tryToReadImage = [&] (const String& pasteboardType, ASCIILiteral mimeType) {
@@ -556,7 +556,7 @@ void Pasteboard::read(PasteboardWebContentReader& reader, WebContentReadingPolic
         return reader.readImage(buffer.releaseNonNull(), mimeType);
     };
 
-    Vector<ImageReadingInfo, 6> transcodedImageTypesToRead;
+    Vector<ImageReadingInfo, imageTypesToRead.size()> transcodedImageTypesToRead;
     for (auto& [pasteboardType, mimeType] : imageTypesToRead) {
         if (!nonTranscodedTypes.contains(pasteboardType)) {
             transcodedImageTypesToRead.append({ pasteboardType, mimeType });
@@ -788,7 +788,8 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     if (flipImage)
         flipImageSpec(&imageSpec);
 
-    CGSRegionObj imageShape;
+    // This is an out-parameter which is explicitly released below.
+    SUPPRESS_UNRETAINED_LOCAL CGSRegionObj imageShape;
     OSStatus error = CGSNewRegionWithRect(&imageRect, &imageShape);
     ASSERT(error == kCGErrorSuccess);
     if (error != kCGErrorSuccess)
@@ -804,7 +805,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     ASSERT(error == kCGErrorSuccess);
 }
 
-void Pasteboard::setDragImage(DragImage image, const IntPoint& location)
+void Pasteboard::setDragImage(DragImage&& image, const IntPoint& location)
 {
     // Don't allow setting the drag image if someone kept a pasteboard and is trying to set the image too late.
     if (m_changeCount != platformStrategies()->pasteboardStrategy()->changeCount(m_pasteboardName, context()))
@@ -814,7 +815,7 @@ void Pasteboard::setDragImage(DragImage image, const IntPoint& location)
     // Instead we must drop down to the CoreGraphics API.
 
     // FIXME: Do we still need this now Dashboard is gone?
-    setDragImageImpl(image.get().get(), location);
+    setDragImageImpl(image.platformImage().get(), location);
 
     // Hack: We must post an event to wake up the NSDragManager, which is sitting in a nextEvent call
     // up the stack from us because the CoreFoundation drag manager does not use the run loop by itself.

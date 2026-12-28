@@ -42,7 +42,8 @@ public:
 
     String cssText() const final;
     String cssText(const CSS::SerializationContext&) const final;
-    String NODELETE conditionText() const final;
+    NODELETE String conditionText() const final;
+    NODELETE bool matches() const;
 
 private:
     CSSSupportsRule(StyleRuleSupports&, CSSStyleSheet*);

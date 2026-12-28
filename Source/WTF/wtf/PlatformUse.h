@@ -70,7 +70,7 @@
 #define USE_GLIB 1
 #endif
 
-#if PLATFORM(COCOA) || USE(GLIB)
+#if OS(DARWIN) || USE(GLIB)
 #define USE_TIME_ZONE_CHANGE_NOTIFICATIONS 1
 #endif
 
@@ -85,6 +85,10 @@
 
 #if USE(COORDINATED_GRAPHICS) && USE(THEME_ADWAITA) && USE(SKIA)
 #define USE_COORDINATED_GRAPHICS_ASYNC_SCROLLBAR 1
+#endif
+
+#if PLATFORM(GTK) || PLATFORM(WPE)
+#define USE_ACCELERATED_SURFACE 1
 #endif
 
 #if PLATFORM(COCOA)
@@ -103,7 +107,11 @@
 #define USE_APPKIT 1
 #endif
 
-#if PLATFORM(MAC) || PLATFORM(IOS) || PLATFORM(VISION)
+#if !defined(USE_PASSKIT) \
+    && (PLATFORM(MAC) \
+    || PLATFORM(IOS) \
+    || PLATFORM(VISION) \
+    || (PLATFORM(APPLETV) && USE(APPLE_INTERNAL_SDK)))
 #define USE_PASSKIT 1
 #endif
 
@@ -127,12 +135,6 @@
 #define USE_ACCELERATE 1
 #endif
 
-#if CPU(REGISTER64)
-#define USE_JSVALUE64 1
-#else
-#define USE_JSVALUE32_64 1
-#endif
-
 // FIXME: this should instead be based on SIZE_MAX == UINT64_MAX
 // But this requires including <cstdint> and Platform.h is included in all kind of weird places, including non-cpp files
 // And in practice CPU(ADDRESS64) is equivalent on all platforms we support (verified by static_asserts in ArrayBuffer.h)
@@ -140,18 +142,6 @@
 #define USE_LARGE_TYPED_ARRAYS 1
 #else
 #define USE_LARGE_TYPED_ARRAYS 0
-#endif
-
-#if USE(JSVALUE64)
-/* FIXME: Enable BIGINT32 optimization again after we ensure Speedometer2 and JetStream2 regressions are fixed. */
-/* https://bugs.webkit.org/show_bug.cgi?id=214777 */
-#define USE_BIGINT32 0
-#endif
-
-/* FIXME: This name should be more specific if it is only for use with CallFrame* */
-/* Use __builtin_frame_address(1) to get CallFrame* */
-#if CPU(ARM64) || CPU(X86_64)
-#define USE_BUILTIN_FRAME_ADDRESS 1
 #endif
 
 #if OS(DARWIN) && CPU(ARM64) && HAVE(REMAP_JIT)
@@ -248,7 +238,10 @@
 #endif
 
 #if !defined(USE_SYSTEM_MALLOC)
-#if OS(DARWIN) && !CPU(ADDRESS64)
+#if TSAN_ENABLED
+// bmalloc falls back to the system allocator under ThreadSanitizer.
+#define USE_SYSTEM_MALLOC 1
+#elif OS(DARWIN) && !CPU(ADDRESS64)
 #define USE_SYSTEM_MALLOC 1
 #else
 #define USE_SYSTEM_MALLOC 0
@@ -300,7 +293,7 @@
 
 #if PLATFORM(COCOA)
 #define USE_EMPTYXR 1
-#if PLATFORM(VISION) && HAVE(COMPOSITOR_SERVICES)
+#if (PLATFORM(VISION) || PLATFORM(MAC)) && HAVE(COMPOSITOR_SERVICES)
 #undef USE_EMPTYXR
 #define USE_COMPOSITORXR 1
 #endif
@@ -382,8 +375,13 @@
 #define USE_SANDBOX_VERSION_3 1
 #endif
 
-#if !defined(USE_EXTENSIONKIT) && PLATFORM(IOS)
+#if !defined(USE_EXTENSIONKIT) && (PLATFORM(IOS) || (PLATFORM(MAC) && HAVE(MACOS_PROCESS_EXTENSIONS)))
 #define USE_EXTENSIONKIT 1
+#endif
+
+// BrowserEngineKit's layer hosting (BELayerHierarchy) is not available on macOS.
+#if !defined(USE_EXTENSIONKIT_LAYER_HOSTING) && USE(EXTENSIONKIT) && PLATFORM(IOS)
+#define USE_EXTENSIONKIT_LAYER_HOSTING 1
 #endif
 
 #if !defined(USE_BROWSERENGINEKIT) && PLATFORM(IOS) && __has_include(<BrowserEngineKit/BETextInput.h>)

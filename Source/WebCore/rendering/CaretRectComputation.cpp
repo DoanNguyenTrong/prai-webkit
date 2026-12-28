@@ -30,16 +30,14 @@
 #include "InlineIteratorBoxInlines.h"
 #include "InlineIteratorLineBox.h"
 #include "InlineIteratorTextBox.h"
-#include "InlineIteratorTextBoxInlines.h"
 #include "InlineIteratorSVGTextBox.h"
 #include "LayoutIntegrationLineLayout.h"
-#include "LineSelection.h"
 #include "RenderBlockFlow.h"
 #include "RenderBoxInlines.h"
 #include "RenderBoxModelObjectInlines.h"
-#include "RenderInline.h"
 #include "RenderLineBreak.h"
 #include "RenderObjectInlines.h"
+#include "RenderObjectTypeSwitch.h"
 #include "RenderSVGInlineText.h"
 #include "RenderText.h"
 
@@ -118,7 +116,7 @@ static LayoutRect computeCaretRectForEmptyElement(const RenderBoxModelObject& re
     }
     x = std::min(x, std::max<LayoutUnit>(maxX - caretWidth(), 0));
 
-    auto lineHeight = LayoutUnit::fromFloatCeil(currentStyle->computedLineHeight());
+    auto lineHeight = LayoutUnit::fromFloatCeil(currentStyle->usedLineHeight());
     auto height = std::min(lineHeight, LayoutUnit { currentStyle->metricsOfPrimaryFont().height() });
     auto y = renderer.borderAndPaddingBefore() + (lineHeight > height ? (lineHeight - height) / 2 : LayoutUnit { });
 
@@ -134,10 +132,10 @@ static LayoutRect computeCaretRectForLinePosition(const InlineIterator::LineBoxI
 {
     CheckedRef root = lineBox->formattingContextRoot();
     auto writingMode = root->writingMode();
-    auto lineSelectionRect = LineSelection::logicalRect(*lineBox);
+    auto lineRect = lineBox->contentAreaLogicalRectAdjustedForAdjacentLineBoxes();
 
-    int height = lineSelectionRect.height();
-    int top = lineSelectionRect.y();
+    int height = lineRect.height();
+    int top = lineRect.y();
 
     // Distribute the caret's width to either side of the offset.
     float left = logicalLeftPosition;
@@ -146,8 +144,8 @@ static LayoutRect computeCaretRectForLinePosition(const InlineIterator::LineBoxI
     int caretWidthRightOfOffset = caretWidth() - caretWidthLeftOfOffset;
     left = roundf(left);
 
-    float lineLeft = lineSelectionRect.x();
-    float lineRight = lineSelectionRect.maxX();
+    float lineLeft = lineRect.x();
+    float lineRight = lineRect.maxX();
 
     bool rightAligned = false;
     switch (root->style().textAlign()) {
@@ -194,7 +192,7 @@ static LayoutRect computeCaretRectForText(const InlineBoxAndOffset& boxAndOffset
     if (!boxAndOffset.box)
         return { };
 
-    auto& textBox = downcast<InlineIterator::TextBoxIterator>(boxAndOffset.box);
+    auto textBox = InlineIterator::TextBoxIterator { boxAndOffset.box };
 
     auto positionForOffset = [&](auto offset) -> float {
         ASSERT(offset >= textBox->start());
@@ -203,25 +201,25 @@ static LayoutRect computeCaretRectForText(const InlineBoxAndOffset& boxAndOffset
         if (textBox->isLineBreak())
             return 0;
 
+        auto [textRun, selectableRange, textRect] = textBox->visibleContent(InlineIterator::TextRunMode::Editing);
         auto [startOffset, endOffset] = [&] {
             if (textBox->direction() == TextDirection::RTL)
-                return std::pair { textBox->selectableRange().clamp(offset), textBox->length() };
-            return std::pair { 0u, textBox->selectableRange().clamp(offset) };
+                return std::pair { selectableRange.clamp(offset), selectableRange.length };
+            return std::pair { 0u, selectableRange.clamp(offset) };
         }();
 
         LayoutRect selectionRect;
         // Get logical x coordinate relative to text run.
-        auto textRun = textBox->textRun(InlineIterator::TextRunMode::Editing);
-        textBox->fontCascade().adjustSelectionRectForText(textBox->renderer().canUseSimplifiedTextMeasuring().value_or(false), textRun, selectionRect, startOffset, endOffset);
+        textBox->fontCascade().adjustSelectionRectForText(textRun, textBox->renderer().layoutBox().textAnalysis(), selectionRect, startOffset, endOffset);
         selectionRect.shiftXEdgeTo(selectionRect.maxX());
 
         // Convert to box coordinates.
         if (!textBox->writingMode().isLogicalLeftLineLeft())
-            selectionRect.setX(textBox->logicalWidth() - selectionRect.x());
-        selectionRect.move(textBox->logicalLeftIgnoringInlineDirection(), 0);
+            selectionRect.setX(textRect.width() - selectionRect.x());
+        selectionRect.move(textRect.x(), 0);
 
         // Finally, snap.
-        return snapRectToDevicePixelsWithWritingDirection(selectionRect, textBox->renderer().document().deviceScaleFactor(), textRun.ltr()).x();
+        return snapRectToDevicePixelsWithWritingDirection(selectionRect, textBox->renderer().documentState().deviceScaleFactor, textRun.ltr()).x();
     };
 
     return computeCaretRectForLinePosition(textBox->lineBox(), positionForOffset(boxAndOffset.offset), caretRectMode);
@@ -236,8 +234,8 @@ static LayoutRect computeCaretRectForLineBreak(const InlineBoxAndOffset& boxAndO
 
     auto lineBox = boxAndOffset.box->lineBox();
     auto position = boxAndOffset.box->writingMode().isLogicalLeftLineLeft()
-        ? lineBox->contentLogicalLeft()
-        : lineBox->contentLogicalRight();
+        ? lineBox.contentLogicalLeft()
+        : lineBox.contentLogicalRight();
     return computeCaretRectForLinePosition(lineBox, position, caretRectMode);
 }
 
@@ -245,12 +243,10 @@ static LayoutRect computeCaretRectForSVGInlineText(const InlineBoxAndOffset& box
 {
     auto box = boxAndOffset.box;
     auto caretOffset = boxAndOffset.offset;
-    if (!is<InlineIterator::SVGTextBoxIterator>(box))
+    if (!box || !box->isSVGText())
         return { };
 
-    auto textBox = downcast<InlineIterator::SVGTextBoxIterator>(box);
-    if (!textBox)
-        return { };
+    auto textBox = InlineIterator::SVGTextBoxIterator { box };
 
     if (caretOffset < textBox->start() || caretOffset > textBox->start() + textBox->length())
         return { };
@@ -282,9 +278,9 @@ static LayoutRect computeCaretRectForBox(const RenderBox& renderer, const Inline
 
     if (boxAndOffset.box) {
         auto lineBox = boxAndOffset.box->lineBox();
-        auto top = lineBox->contentLogicalTop();
+        auto top = lineBox.contentLogicalTop();
         rect.setY(top);
-        rect.setHeight(lineBox->contentLogicalBottom() - top);
+        rect.setHeight(lineBox.contentLogicalBottom() - top);
     }
 
     // If height of box is smaller than font height, use the latter one,
@@ -295,7 +291,7 @@ static LayoutRect computeCaretRectForBox(const RenderBox& renderer, const Inline
     // <rdar://problem/3777804> Deleting all content in a document can result in giant tall-as-window insertion point
     //
     // FIXME: ignoring :first-line, missing good reason to take care of
-    auto fontHeight = renderer.style().metricsOfPrimaryFont().height();
+    auto fontHeight = protect(renderer.style())->metricsOfPrimaryFont().height();
     if (fontHeight > rect.height() || (!renderer.isBlockLevelReplacedOrAtomicInline() && !renderer.isRenderTable()))
         rect.setHeight(fontHeight);
 
@@ -325,10 +321,10 @@ static LayoutRect computeCaretRectForBlock(const RenderBlock& renderer, const In
     return computeCaretRectForEmptyElement(renderer, renderer.logicalWidth(), renderer.textIndentOffset(), caretRectMode);
 }
 
-static LayoutRect computeCaretRectForInline(const RenderInline& renderer)
+static LayoutRect computeCaretRectForInline(const RenderBoxModelObject& renderer)
 {
     if (renderer.firstChild()) {
-        // This condition is possible if the RenderInline is at an editing boundary,
+        // This condition is possible if the inline box is at an editing boundary,
         // i.e. the VisiblePosition is:
         //   <RenderInline editingBoundary=true>|<RenderText> </RenderText></RenderInline>
         // FIXME: need to figure out how to make this return a valid rect, note that
@@ -339,32 +335,35 @@ static LayoutRect computeCaretRectForInline(const RenderInline& renderer)
     LayoutRect caretRect = computeCaretRectForEmptyElement(renderer, renderer.borderAndPaddingLogicalWidth(), 0, CaretRectMode::Normal);
 
     if (auto firstInlineBox = InlineIterator::lineLeftmostInlineBoxFor(renderer))
-        caretRect.moveBy(LayoutPoint { firstInlineBox->visualRectIgnoringBlockDirection().location() });
+        caretRect.moveBy(LayoutPoint { firstInlineBox->blockStartRelativePhysicalRect().location() });
 
     return caretRect;
 }
 
 LayoutRect computeLocalCaretRect(const RenderObject& renderer, const InlineBoxAndOffset& boxAndOffset, CaretRectMode caretRectMode)
 {
-    if (is<RenderSVGInlineText>(renderer))
-        return computeCaretRectForSVGInlineText(boxAndOffset, caretRectMode);
-
-    if (is<RenderText>(renderer))
-        return computeCaretRectForText(boxAndOffset, caretRectMode);
-
-    if (is<RenderLineBreak>(renderer))
-        return computeCaretRectForLineBreak(boxAndOffset, caretRectMode);
-
-    if (auto* block = dynamicDowncast<RenderBlock>(renderer))
-        return computeCaretRectForBlock(*block, boxAndOffset, caretRectMode);
-
-    if (auto* box = dynamicDowncast<RenderBox>(renderer))
-        return computeCaretRectForBox(*box, boxAndOffset, caretRectMode);
-
-    if (auto* renderInline = dynamicDowncast<RenderInline>(renderer))
-        return computeCaretRectForInline(*renderInline);
-
-    return { };
+    return switchOnType(renderer,
+        [&](const RenderSVGInlineText&) {
+            return computeCaretRectForSVGInlineText(boxAndOffset, caretRectMode);
+        },
+        [&](const RenderText&) {
+            return computeCaretRectForText(boxAndOffset, caretRectMode);
+        },
+        [&](const RenderLineBreak&) {
+            return computeCaretRectForLineBreak(boxAndOffset, caretRectMode);
+        },
+        [&](const RenderBlock& block) {
+            return computeCaretRectForBlock(block, boxAndOffset, caretRectMode);
+        },
+        [&](const RenderBox& box) {
+            return computeCaretRectForBox(box, boxAndOffset, caretRectMode);
+        },
+        [](const RenderObject& renderer) -> LayoutRect {
+            if (renderer.isInlineBox())
+                return computeCaretRectForInline(downcast<RenderBoxModelObject>(renderer));
+            return { };
+        }
+    );
 }
 
 };

@@ -29,7 +29,6 @@
 #if PLATFORM(MAC)
 
 #import "LocalizedStrings.h"
-#import "WebCoreFullScreenWarningView.h"
 #import <wtf/text/WTFString.h>
 
 @implementation WebCoreFullScreenPlaceholderView
@@ -109,4 +108,4 @@
 
 @end
 
-#endif // !PLATFORM(IOS_FAMILY)
+#endif // PLATFORM(MAC)

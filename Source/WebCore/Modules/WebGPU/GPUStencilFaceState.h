@@ -25,14 +25,17 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUCompareFunction.h"
 #include "GPUStencilOperation.h"
-#include "WebGPUStencilFaceState.h"
+#include <WebCore/WebGPUCppAPI.h>
+#include <wtf/Forward.h>
 
 namespace WebCore {
 
 struct GPUStencilFaceState {
-    WebGPU::StencilFaceState convertToBacking() const
+    ::WebGPU::StencilFaceState convertToBacking() const
     {
         return {
             WebCore::convertToBacking(compare),
@@ -42,6 +45,8 @@ struct GPUStencilFaceState {
         };
     }
 
+    Ref<JSON::Object> toJSON() const;
+
     GPUCompareFunction compare { GPUCompareFunction::Always };
     GPUStencilOperation failOp { GPUStencilOperation::Keep };
     GPUStencilOperation depthFailOp { GPUStencilOperation::Keep };
@@ -49,3 +54,5 @@ struct GPUStencilFaceState {
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

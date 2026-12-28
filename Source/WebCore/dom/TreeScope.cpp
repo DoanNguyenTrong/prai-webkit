@@ -40,6 +40,7 @@
 #include "FrameDestructionObserverInlines.h"
 #include "FrameInlines.h"
 #include "HTMLAnchorElement.h"
+#include "HTMLAreaElement.h"
 #include "HTMLFrameOwnerElement.h"
 #include "HTMLImageElement.h"
 #include "HTMLLabelElement.h"
@@ -96,7 +97,7 @@ struct NodesInCommonTreeScope {
     SUPPRESS_UNCOUNTED_MEMBER Node* nodeA { nullptr };
     SUPPRESS_UNCOUNTED_MEMBER Node* nodeB { nullptr };
 };
-static NodesInCommonTreeScope NODELETE findNodesInCommonTreeScope(Node*, Node*);
+NODELETE static NodesInCommonTreeScope findNodesInCommonTreeScope(Node*, Node*);
 
 TreeScope::TreeScope(ShadowRoot& shadowRoot, Document& document, RefPtr<CustomElementRegistry>&& registry)
     : m_rootNode(shadowRoot)
@@ -136,7 +137,7 @@ void TreeScope::deref() const
 IdTargetObserverRegistry& TreeScope::ensureIdTargetObserverRegistry()
 {
     if (!m_idTargetObserverRegistry)
-        m_idTargetObserverRegistry = makeUnique<IdTargetObserverRegistry>();
+        lazyInitialize(m_idTargetObserverRegistry, makeUnique<IdTargetObserverRegistry>());
     return *m_idTargetObserverRegistry;
 }
 
@@ -155,7 +156,7 @@ void TreeScope::setParentTreeScope(TreeScope& newParentScope)
     ASSERT(!m_rootNode->isDocumentNode());
 
     m_parentTreeScope = &newParentScope;
-    setDocumentScope(protect(newParentScope.documentScope()));
+    setDocumentScope(newParentScope.documentScope());
 }
 
 void TreeScope::setCustomElementRegistry(RefPtr<CustomElementRegistry>&& registry)
@@ -290,6 +291,8 @@ void TreeScope::addImageMap(HTMLMapElement& imageMap, const AtomString& name, co
         m_imageMapsByName->add(name, imageMap, *this);
     if (!id.isNull() && id != name)
         m_imageMapsByName->add(id, imageMap, *this);
+
+    invalidateRendererStateOfImagesUsingMap(name, id);
 }
 
 void TreeScope::removeImageMap(HTMLMapElement& imageMap, const AtomString& name, const AtomString& id)
@@ -301,6 +304,8 @@ void TreeScope::removeImageMap(HTMLMapElement& imageMap, const AtomString& name,
         m_imageMapsByName->remove(name, imageMap);
     if (!id.isNull() && id != name)
         m_imageMapsByName->remove(id, imageMap);
+
+    invalidateRendererStateOfImagesUsingMap(name, id);
 }
 
 RefPtr<HTMLMapElement> TreeScope::getImageMap(const AtomString& name) const
@@ -313,22 +318,71 @@ RefPtr<HTMLMapElement> TreeScope::getImageMap(const AtomString& name) const
 void TreeScope::addImageElementByUsemap(const AtomString& name, HTMLImageElement& element)
 {
     if (!m_imagesByUsemap)
-        m_imagesByUsemap = makeUnique<TreeScopeOrderedMap>();
-    return m_imagesByUsemap->add(name, element, *this);
+        m_imagesByUsemap = makeUnique<HashMap<AtomString, WeakHashSet<HTMLImageElement, WeakPtrImplWithEventTargetData>>>();
+    m_imagesByUsemap->ensure(name, [] {
+        return WeakHashSet<HTMLImageElement, WeakPtrImplWithEventTargetData> { };
+    }).iterator->value.add(element);
+
+    invalidateRendererStateOfImagesForFocusRing(name);
 }
 
 void TreeScope::removeImageElementByUsemap(const AtomString& name, HTMLImageElement& element)
 {
     if (!m_imagesByUsemap)
         return;
-    m_imagesByUsemap->remove(name, element);
+    auto it = m_imagesByUsemap->find(name);
+    if (it == m_imagesByUsemap->end())
+        return;
+    it->value.remove(element);
+    if (it->value.isEmptyIgnoringNullReferences())
+        m_imagesByUsemap->remove(it);
+
+    invalidateRendererStateOfImagesForFocusRing(name);
 }
 
 RefPtr<HTMLImageElement> TreeScope::imageElementByUsemap(const AtomString& name) const
 {
-    if (!m_imagesByUsemap)
+    if (!m_imagesByUsemap || name.isNull())
         return nullptr;
-    return m_imagesByUsemap->getElementByUsemap(name, *this);
+    auto it = m_imagesByUsemap->find(name);
+    if (it == m_imagesByUsemap->end())
+        return nullptr;
+    // FIXME: HTML5 specification says we should match both image and object elements.
+    RefPtr<HTMLImageElement> first;
+    for (Ref image : it->value) {
+        if (!first || is_lt(treeOrder<Tree>(image.get(), *first)))
+            first = WTF::move(image);
+    }
+    return first;
+}
+
+void TreeScope::invalidateRendererStateOfImagesUsingMap(const AtomString& name, const AtomString& id) const
+{
+    invalidateRendererStateOfImagesByUsemap(name);
+    if (id != name)
+        invalidateRendererStateOfImagesByUsemap(id);
+}
+
+void TreeScope::invalidateRendererStateOfImagesForFocusRing(const AtomString& name) const
+{
+    // The focus ring of an area is drawn by the first image using its map, which changes when images are added or removed.
+    if (is<HTMLAreaElement>(documentScope().focusedElement()))
+        invalidateRendererStateOfImagesByUsemap(name);
+}
+
+void TreeScope::invalidateRendererStateOfImagesByUsemap(const AtomString& name) const
+{
+    // Image renderers keep a reference to their image map.
+    if (!m_imagesByUsemap || name.isNull())
+        return;
+    auto it = m_imagesByUsemap->find(name);
+    if (it == m_imagesByUsemap->end())
+        return;
+    Vector<Ref<HTMLImageElement>> images;
+    for (Ref image : it->value)
+        images.append(WTF::move(image));
+    for (auto& image : images)
+        image->invalidateRendererState();
 }
 
 void TreeScope::addLabel(const AtomString& forAttributeValue, HTMLLabelElement& element)
@@ -370,7 +424,7 @@ static std::optional<LayoutPoint> absolutePointIfNotClipped(Document& document, 
     const auto& settings = document.frame()->settings();
     if (settings.visualViewportEnabled() && settings.clientCoordinatesRelativeToLayoutViewport()) {
         document.updateLayout();
-        if (!document.view() || !document.hasLivingRenderTree())
+        if (!document.view() || document.renderTreeState() != Document::RenderTreeState::Built)
             return std::nullopt;
         RefPtr view = document.view();
         FloatPoint layoutViewportPoint = view->clientToLayoutViewportPoint(clientPoint);
@@ -415,7 +469,7 @@ RefPtr<Node> TreeScope::nodeFromPoint(const LayoutPoint& clientPoint, LayoutPoin
 
 RefPtr<Element> TreeScope::elementFromPoint(double clientX, double clientY, HitTestSource source)
 {
-    if (!documentScope().hasLivingRenderTree())
+    if (documentScope().renderTreeState() != Document::RenderTreeState::Built)
         return nullptr;
 
     auto node = nodeFromPoint(LayoutPoint { clientX, clientY }, nullptr, source);
@@ -438,7 +492,7 @@ Vector<Ref<Element>> TreeScope::elementsFromPoint(double clientX, double clientY
     Vector<Ref<Element>> elements;
 
     Ref document = documentScope();
-    if (!document->hasLivingRenderTree())
+    if (document->renderTreeState() != Document::RenderTreeState::Built)
         return elements;
 
     auto absolutePoint = absolutePointIfNotClipped(document, LayoutPoint(clientX, clientY));
@@ -525,7 +579,7 @@ bool TreeScope::isMatchingAnchor(HTMLAnchorElement& anchor, StringView name)
     return false;
 }
 
-static Element* NODELETE focusedFrameOwnerElement(Frame* focusedFrame, LocalFrame* currentFrame)
+NODELETE static Element* focusedFrameOwnerElement(Frame* focusedFrame, LocalFrame* currentFrame)
 {
     for (; focusedFrame; focusedFrame = focusedFrame->tree().parent()) {
         if (focusedFrame->tree().parent() == currentFrame)
@@ -561,7 +615,7 @@ Element* TreeScope::pointerLockElement() const
 
 #endif
 
-static ALWAYS_INLINE Node* NODELETE host(TreeScope& treeScope)
+NODELETE static ALWAYS_INLINE Node* host(TreeScope& treeScope)
 {
     if (auto* shadowRoot = dynamicDowncast<ShadowRoot>(treeScope.rootNode()))
         return shadowRoot->host();
@@ -633,14 +687,14 @@ TreeScope* commonTreeScope(Node* nodeA, Node* nodeB)
 RadioButtonGroups& TreeScope::radioButtonGroups()
 {
     if (!m_radioButtonGroups)
-        m_radioButtonGroups = makeUnique<RadioButtonGroups>();
+        lazyInitialize(m_radioButtonGroups, makeUnique<RadioButtonGroups>());
     return *m_radioButtonGroups;
 }
 
 CSSStyleSheetObservableArray& TreeScope::ensureAdoptedStyleSheets()
 {
     if (!m_adoptedStyleSheets) [[unlikely]]
-        m_adoptedStyleSheets = CSSStyleSheetObservableArray::create(m_rootNode.get());
+        lazyInitialize(m_adoptedStyleSheets, CSSStyleSheetObservableArray::create(m_rootNode.get()));
     return *m_adoptedStyleSheets;
 }
 
@@ -664,7 +718,7 @@ ExceptionOr<void> TreeScope::setAdoptedStyleSheets(Vector<Ref<CSSStyleSheet>>&& 
 SVGResourcesMap& TreeScope::svgResourcesMap() const
 {
     if (!m_svgResourcesMap)
-        const_cast<TreeScope&>(*this).m_svgResourcesMap = makeUnique<SVGResourcesMap>();
+        lazyInitialize(m_svgResourcesMap, makeUnique<SVGResourcesMap>());
     return *m_svgResourcesMap;
 }
 
@@ -753,7 +807,7 @@ void TreeScope::removeElementFromPendingSVGResources(SVGElement& element)
         for (auto& resource : svgResourcesMap().pendingResources) {
             auto& elements = resource.value;
             elements.remove(element);
-            if (elements.isEmptyIgnoringNullReferences())
+            if (elements.computeIsEmpty())
                 toBeRemoved.append(resource.key);
         }
 
@@ -765,17 +819,11 @@ void TreeScope::removeElementFromPendingSVGResources(SVGElement& element)
     }
 
     if (!svgResourcesMap().pendingResourcesForRemoval.isEmpty()) {
-        Vector<AtomString> toBeRemoved;
-        for (auto& resource : svgResourcesMap().pendingResourcesForRemoval) {
-            auto& elements = resource.value;
-            elements.remove(element);
-            if (elements.isEmptyIgnoringNullReferences())
-                toBeRemoved.append(resource.key);
-        }
-
-        // We use m_pendingResourcesForRemoval here because it deals with set lifetime correctly.
-        for (auto& resource : toBeRemoved)
-            svgResourcesMap().pendingResourcesForRemoval.remove(resource);
+        // We remove from m_pendingResourcesForRemoval directly here because it deals with set lifetime correctly.
+        svgResourcesMap().pendingResourcesForRemoval.removeIf([&](auto& resource) {
+            resource.value.remove(element);
+            return resource.value.computeIsEmpty();
+        });
     }
 }
 
@@ -792,7 +840,7 @@ void TreeScope::markPendingSVGResourcesForRemoval(const AtomString& id)
     ASSERT(!svgResourcesMap().pendingResourcesForRemoval.contains(id));
 
     auto existing = svgResourcesMap().pendingResources.take(id);
-    if (!existing.isEmptyIgnoringNullReferences())
+    if (!existing.computeIsEmpty())
         svgResourcesMap().pendingResourcesForRemoval.add(id, WTF::move(existing));
 }
 
@@ -812,7 +860,7 @@ RefPtr<SVGElement> TreeScope::takeElementFromPendingSVGResourcesForRemovalMap(co
 
     resourceSet.remove(*firstElement);
 
-    if (resourceSet.isEmptyIgnoringNullReferences())
+    if (resourceSet.computeIsEmpty())
         svgResourcesMap().pendingResourcesForRemoval.remove(id);
 
     return firstElement;

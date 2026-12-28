@@ -31,6 +31,7 @@
 #include "Logging.h"
 #include "SessionHost.h"
 #include <cmath>
+#include <numbers>
 #include <ranges>
 #include <wtf/Compiler.h>
 #include <wtf/FileSystem.h>
@@ -45,6 +46,7 @@
 
 #if ENABLE(WEBDRIVER_BIDI)
 #include "HTTPServer.h"
+#include "WebDriverBidiCommandNames.h"
 #include "WebSocketServer.h"
 #include <algorithm>
 #include <array>
@@ -54,15 +56,11 @@
 #include <wtf/JSONValues.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/UUID.h>
-#include <wtf/glib/GTypedefs.h>
 #endif
 
 namespace WebDriver {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(WebDriverService);
-
-// https://w3c.github.io/webdriver/webdriver-spec.html#dfn-maximum-safe-integer
-static const double maxSafeInteger = 9007199254740991.0; // 2 ^ 53 - 1
 
 WebDriverService::WebDriverService()
     : m_server(*this)
@@ -94,7 +92,7 @@ WebDriverService::~WebDriverService()
 
 static void printUsageStatement(const char* programName)
 {
-    SAFE_PRINTF("Usage: %s options\n", String::fromLatin1(programName).utf8());
+    SAFE_PRINTF("Usage: %s options\n", String::fromLatin1(programName));
     SAFE_PRINTF("  -h,          --help             Prints this help message\n");
     SAFE_PRINTF("  -p <port>,   --port=<port>      Port number the driver will use\n");
     SAFE_PRINTF("               --host=<host>      Host IP the driver will use, or either 'local' or 'all' (default: 'local')\n");
@@ -145,31 +143,31 @@ int WebDriverService::run(int argc, char** argv)
 
         static constexpr auto portArgument = "--port="_span;
         if (spanHasPrefix(arg, portArgument) && portString.isNull()) {
-            portString = arg.subspan(portArgument.size());
+            portString = String::fromLatin1(arg.subspan(portArgument.size()));
             continue;
         }
 
         static constexpr auto hostArgument = "--host="_span;
         if (spanHasPrefix(arg, hostArgument) && !host) {
-            host = arg.subspan(hostArgument.size());
+            host = String::fromLatin1(arg.subspan(hostArgument.size()));
             continue;
         }
 
 #if !PLATFORM(COCOA)
         static constexpr auto allowHostsArgument = "--allow-hosts="_span;
         if (spanHasPrefix(arg, allowHostsArgument)) {
-            allowedHosts.appendVector(String { arg.subspan(allowHostsArgument.size()) }.split(','));
+            allowedHosts.appendVector(String::fromLatin1(arg.subspan(allowHostsArgument.size())).split(','));
             continue;
         }
 
         static constexpr auto allowOriginsArgument = "--allow-origins="_span;
         if (spanHasPrefix(arg, allowOriginsArgument)) {
-            for (auto& originString : String { arg.subspan(allowOriginsArgument.size()) }.split(',')) {
-                URL origin { originString };
+            for (auto& originString : String::fromLatin1(arg.subspan(allowOriginsArgument.size())).split(',')) {
+                URL origin { originString.impl() };
                 bool isOrigin = origin.isValid() && origin.protocolIsInHTTPFamily() && origin.path() == "/"_s
                     && !origin.hasQuery() && !origin.hasFragmentIdentifier() && !origin.hasCredentials();
                 if (!isOrigin) {
-                    SAFE_FPRINTF(stderr, "Invalid origin %s in --allow-origins, expected <scheme>://<host>[:<port>]\n", originString.utf8());
+                    SAFE_FPRINTF(stderr, "Invalid origin %s in --allow-origins, expected <scheme>://<host>[:<port>]\n", originString);
                     return EXIT_FAILURE;
                 }
                 allowedOrigins.append(WTF::move(origin));
@@ -181,7 +179,7 @@ int WebDriverService::run(int argc, char** argv)
 #if ENABLE(WEBDRIVER_BIDI)
         static constexpr auto bidiPortArgument = "--bidi-port="_span;
         if (spanHasPrefix(arg, bidiPortArgument) && bidiPortString.isNull()) {
-            bidiPortString = arg.subspan(bidiPortArgument.size());
+            bidiPortString = String::fromLatin1(arg.subspan(bidiPortArgument.size()));
             continue;
         }
 #endif
@@ -197,7 +195,7 @@ int WebDriverService::run(int argc, char** argv)
 
         static constexpr auto targetArgument = "--target="_span;
         if (spanHasPrefix(arg, targetArgument) && targetString.isNull()) {
-            targetString = arg.subspan(targetArgument.size());
+            targetString = String::fromLatin1(arg.subspan(targetArgument.size()));
             continue;
         }
 
@@ -222,8 +220,8 @@ int WebDriverService::run(int argc, char** argv)
 
     auto port = parseInteger<uint16_t>(portString);
     if (!port) {
-        RELEASE_LOG_ERROR(WebDriverClassic, "Invalid port %s provided", portString.utf8().data());
-        fprintf(stderr, "Invalid port %s provided\n", portString.utf8().data());
+        RELEASE_LOG_ERROR(WebDriverClassic, "Invalid port %s provided", portString);
+        SAFE_FPRINTF(stderr, "Invalid port %s provided\n", portString);
         return EXIT_FAILURE;
     }
 
@@ -232,8 +230,8 @@ int WebDriverService::run(int argc, char** argv)
     if (!bidiPortString.isNull()) {
         bidiPort = parseInteger<uint16_t>(bidiPortString);
         if (!bidiPort) {
-            RELEASE_LOG_ERROR(WebDriverBiDi, "Invalid WebSocket BiDi port %s explicitly provided. Aborting.", bidiPortString.utf8().data());
-            SAFE_FPRINTF(stderr, "Invalid WebSocket BiDi port %s explicitly provided. Aborting.\n", bidiPortString.utf8());
+            RELEASE_LOG_ERROR(WebDriverBiDi, "Invalid WebSocket BiDi port %s explicitly provided. Aborting.", bidiPortString);
+            SAFE_FPRINTF(stderr, "Invalid WebSocket BiDi port %s explicitly provided. Aborting.\n", bidiPortString);
             return EXIT_FAILURE;
         }
     } else {
@@ -244,22 +242,22 @@ int WebDriverService::run(int argc, char** argv)
 
     WTF::initializeMainThread();
 
-    CString hostStr = host && !host->isNull() ? host->utf8() : "local";
-    auto programName = FileSystem::lastComponentOfPathIgnoringTrailingSlash(String::fromLatin1(argv[0]));
+    auto hostStr = host && !host->isNull() ? makeUTF8CString(*host) : "local"_s;
+    String programName = FileSystem::lastComponentOfPathIgnoringTrailingSlash(String::fromLatin1(argv[0]).impl());
     if (programName.isEmpty())
         programName = "WebDriver"_s;
-    auto programNameStr = programName.utf8();
+    auto programNameStr = makeUTF8CString(programName);
 
 #if ENABLE(WEBDRIVER_BIDI)
     if (m_targetAddress.isEmpty())
-        RELEASE_LOG_INFO(WebDriverClassic, "%s starting: http=%s:%d bidi=%d", programNameStr.data(), hostStr.data(), *port, *bidiPort);
+        RELEASE_LOG_INFO(WebDriverClassic, "%s starting: http=%s:%d bidi=%d", programNameStr, hostStr, *port, *bidiPort);
     else
-        RELEASE_LOG_INFO(WebDriverClassic, "%s starting: http=%s:%d bidi=%d target=%s:%d", programNameStr.data(), hostStr.data(), *port, *bidiPort, m_targetAddress.utf8().data(), m_targetPort);
+        RELEASE_LOG_INFO(WebDriverClassic, "%s starting: http=%s:%d bidi=%d target=%s:%d", programNameStr, hostStr, *port, *bidiPort, m_targetAddress, m_targetPort);
 #else
     if (m_targetAddress.isEmpty())
-        RELEASE_LOG_INFO(WebDriverClassic, "%s starting: http=%s:%d", programNameStr.data(), hostStr.data(), *port);
+        RELEASE_LOG_INFO(WebDriverClassic, "%s starting: http=%s:%d", programNameStr, hostStr, *port);
     else
-        RELEASE_LOG_INFO(WebDriverClassic, "%s starting: http=%s:%d target=%s:%d", programNameStr.data(), hostStr.data(), *port, m_targetAddress.utf8().data(), m_targetPort);
+        RELEASE_LOG_INFO(WebDriverClassic, "%s starting: http=%s:%d target=%s:%d", programNameStr, hostStr, *port, m_targetAddress, m_targetPort);
 #endif
 
 #if !PLATFORM(COCOA)
@@ -268,19 +266,19 @@ int WebDriverService::run(int argc, char** argv)
 #endif
 
     if (!m_server.listen(host, *port)) {
-        RELEASE_LOG_ERROR(WebDriverClassic, "Unable to listen for HTTP server at host %s and port %d", hostStr.data(), *port);
-        fprintf(stderr, "FATAL: Unable to listen for HTTP server at host %s and port %d.\n", hostStr.data(), *port);
+        RELEASE_LOG_ERROR(WebDriverClassic, "Unable to listen for HTTP server at host %s and port %d", hostStr, *port);
+        SAFE_FPRINTF(stderr, "FATAL: Unable to listen for HTTP server at host %s and port %d.\n", hostStr, *port);
         return EXIT_FAILURE;
     }
-    RELEASE_LOG_INFO(WebDriverClassic, "Started HTTP server with host %s and port %d", hostStr.data(), *port);
+    RELEASE_LOG_INFO(WebDriverClassic, "Started HTTP server with host %s and port %d", hostStr, *port);
 #if ENABLE(WEBDRIVER_BIDI)
     auto bidiServerURL = m_bidiServer->listen(host ? *host : nullString(), *bidiPort);
     if (!bidiServerURL) {
-        RELEASE_LOG_ERROR(WebDriverBiDi, "Unable to listen for WebSocket BiDi server at host %s and port %d", hostStr.data(), *bidiPort);
-        fprintf(stderr, "FATAL: Unable to listen for WebSocket BiDi server at host %s and port %d.\n", hostStr.data(), *bidiPort);
+        RELEASE_LOG_ERROR(WebDriverBiDi, "Unable to listen for WebSocket BiDi server at host %s and port %d", hostStr, *bidiPort);
+        SAFE_FPRINTF(stderr, "FATAL: Unable to listen for WebSocket BiDi server at host %s and port %d.\n", hostStr, *bidiPort);
         return EXIT_FAILURE;
     }
-    RELEASE_LOG_INFO(WebDriverBiDi, "Started WebSocket BiDi server at %s", bidiServerURL->utf8().data());
+    RELEASE_LOG_INFO(WebDriverBiDi, "Started WebSocket BiDi server at %s", *bidiServerURL);
 #endif // ENABLE(WEBDRIVER_BIDI)
 
     RunLoop::run();
@@ -319,6 +317,7 @@ const WebDriverService::Command WebDriverService::s_commands[] = {
     { HTTPMethod::Post, "/session/$sessionId/window/maximize", &WebDriverService::maximizeWindow },
     { HTTPMethod::Post, "/session/$sessionId/window/minimize", &WebDriverService::minimizeWindow },
     { HTTPMethod::Post, "/session/$sessionId/window/fullscreen", &WebDriverService::fullscreenWindow },
+    { HTTPMethod::Post, "/session/$sessionId/window/consume-user-activation", &WebDriverService::consumeUserActivation },
 
     { HTTPMethod::Post, "/session/$sessionId/element", &WebDriverService::findElement },
     { HTTPMethod::Post, "/session/$sessionId/elements", &WebDriverService::findElements },
@@ -370,8 +369,12 @@ const WebDriverService::Command WebDriverService::s_commands[] = {
 };
 
 #if ENABLE(WEBDRIVER_BIDI)
-const WebDriverService::BidiCommand WebDriverService::s_bidiCommands[] = {
+const WebDriverService::BidiCommand WebDriverService::s_staticBidiCommands[] = {
     { "session.status"_s, &WebDriverService::bidiSessionStatus },
+};
+
+const WebDriverService::BidiCommand WebDriverService::s_sessionBoundBidiCommands[] = {
+    { "session.end"_s, &WebDriverService::bidiSessionEnd },
 };
 #endif
 
@@ -426,7 +429,7 @@ void WebDriverService::handleRequest(HTTPRequestHandler::Request&& request, Func
 
 #if !RELEASE_LOG_DISABLED
     if (LOG_CHANNEL(WebDriverClassic).state != WTFLogChannelState::Off) {
-        RELEASE_LOG_INFO(WebDriverClassic, "HTTP request %s %s (body=%zu bytes)", request.method.utf8().data(), request.path.utf8().data(), request.dataLength);
+        RELEASE_LOG_INFO(WebDriverClassic, "HTTP request %s %s (body=%zu bytes)", request.method, request.path, request.dataLength);
         actualReplyHandler = [startTime = MonotonicTime::now(), replyHandler = WTF::move(actualReplyHandler)](HTTPRequestHandler::Response&& response) mutable {
             RELEASE_LOG_INFO(WebDriverClassic, "HTTP response %u in %.0fms", response.statusCode, (MonotonicTime::now() - startTime).milliseconds());
             replyHandler(WTF::move(response));
@@ -462,7 +465,7 @@ void WebDriverService::handleRequest(HTTPRequestHandler::Request&& request, Func
     } else
         parametersObject = JSON::Object::create();
     for (const auto& parameter : parameters)
-        parametersObject->setString(parameter.key, parameter.value);
+        parametersObject->setString(parameter.key.impl(), parameter.value.impl());
 
     // Session-less commands should not be enqueued
     // https://www.w3.org/TR/webdriver2/#processing-model
@@ -543,9 +546,9 @@ void WebDriverService::sendResponse(Function<void (HTTPRequestHandler::Response&
         // https://w3c.github.io/webdriver/webdriver-spec.html#dfn-send-an-error
         // Let body be a new JSON Object initialised with the following properties: "error", "message", "stacktrace".
         auto errorObject = JSON::Object::create();
-        errorObject->setString("error"_s, result.errorString());
-        errorObject->setString("message"_s, result.errorMessage().value_or(emptyString()));
-        errorObject->setString("stacktrace"_s, emptyString());
+        errorObject->setString("error"_s, result.errorString().impl());
+        errorObject->setString("message"_s, result.errorMessage().value_or(emptyString()).releaseImpl());
+        errorObject->setString("stacktrace"_s, emptyString().impl());
         // If the error data dictionary contains any entries, set the "data" field on body to a new JSON Object populated with the dictionary.
         if (auto& additionalData = result.additionalErrorData())
             errorObject->setObject("data"_s, *additionalData);
@@ -560,7 +563,7 @@ void WebDriverService::sendResponse(Function<void (HTTPRequestHandler::Response&
     // https://w3c.github.io/webdriver/webdriver-spec.html#dfn-send-a-response
     auto responseObject = JSON::Object::create();
     responseObject->setValue("value"_s, resultValue.releaseNonNull());
-    replyHandler({ result.httpStatusCode(), responseObject->toJSONString().utf8(), "application/json; charset=utf-8"_s });
+    replyHandler({ result.httpStatusCode(), makeUTF8CString(responseObject->toJSONString()), "application/json; charset=utf-8"_s });
 }
 
 #if ENABLE(WEBDRIVER_BIDI)
@@ -573,25 +576,30 @@ bool WebDriverService::acceptHandshake(HTTPRequestHandler::Request&& request)
     auto& resources = m_bidiServer->listener()->resources;
     auto foundResource = std::ranges::find(resources, resourceName);
     if (foundResource == resources.end()) {
-        RELEASE_LOG(WebDriverBiDi, "Resource name %s not found in listener's list of WebSocket resources. Rejecting handshake.", resourceName.utf8().data());
+        RELEASE_LOG(WebDriverBiDi, "Resource name %s not found in listener's list of WebSocket resources. Rejecting handshake.", resourceName);
         return false;
     }
 
     if (*foundResource == "/session"_s) {
-        // FIXME Add support for bidi-only sessions
-        RELEASE_LOG(WebDriverBiDi, "BiDi-only sessions are not supported yet. Rejecting handshake.");
-        return false;
+        // The BiDi spec provides this resource for implementations with BiDi-only sessions.
+        // WebKit accepts it early so clients can call session.status without a session.
+        // FIXME: Add support for session.new and BiDi-only sessions.
+        // https://bugs.webkit.org/show_bug.cgi?id=281722
+        // Soup validates Host and Origin through validateHandshakeHeaders(). Minidriver
+        // checks any supplied Origin for loopback and needs equivalent Host and Origin
+        // allow-list validation before it enables session.new.
+        return true;
     }
 
     auto sessionID = m_bidiServer->getSessionID(resourceName);
     if (sessionID.isNull()) {
-        RELEASE_LOG(WebDriverBiDi, "No session ID found for resource name %s. Rejecting handshake.", resourceName.utf8().data());
+        RELEASE_LOG(WebDriverBiDi, "No session ID found for resource name %s. Rejecting handshake.", resourceName);
         return false;
     }
 
     // FIXME Properly support multiple sessions in the future
-    if (sessionID != m_session->id()) {
-        RELEASE_LOG(WebDriverBiDi, "No active session found for session ID %s. Rejecting handshake.", sessionID.utf8().data());
+    if (!m_session || sessionID != m_session->id()) {
+        RELEASE_LOG(WebDriverBiDi, "No active session found for session ID %s. Rejecting handshake.", sessionID);
         return false;
     }
 
@@ -609,18 +617,18 @@ void WebDriverService::handleMessage(WebSocketMessageHandler::Message&& message,
     }
 
     auto connection = message.connection;
-    if (m_bidiServer->sessionID(connection) != m_session->id()) {
-        // FIXME Remove once we support checking static vs non-static methods https://bugs.webkit.org/show_bug.cgi?id=281721
-        completionHandler(WebSocketMessageHandler::Message::fail(CommandResult::ErrorCode::InvalidSessionID, connection));
-        return;
-    }
 
-    auto parsedMessageValue = JSON::Value::parseJSON(String::fromUTF8(message.payload.data()));
+    auto parsedMessageValue = JSON::Value::parseJSON(String { message.payload });
     if (!parsedMessageValue) {
         RELEASE_LOG(WebDriverBiDi, "WebDriverService::handleMessage() Failed to parse incoming message");
         completionHandler(WebSocketMessageHandler::Message::fail(CommandResult::ErrorCode::InvalidArgument, message.connection));
         return;
     }
+
+    auto sessionID = m_bidiServer->sessionID(connection);
+    // Step 5 ignores messages associated with a session that has ended.
+    if (!sessionID.isNull() && (!m_session || sessionID != m_session->id()))
+        return;
 
     const auto& messageObject = parsedMessageValue->asObject();
     if (!messageObject) {
@@ -636,50 +644,72 @@ void WebDriverService::handleMessage(WebSocketMessageHandler::Message&& message,
         return;
     }
 
-    BidiCommandHandler handler;
-    RefPtr<JSON::Object> parameters;
-    // FIXME Maybe replace manual method dispatch with generated dispatchers for static methods, like we do in WebDriverBidiProcessor-related classes in the UIProcess
-    // https://bugs.webkit.org/show_bug.cgi?id=281721
-    if (!findBidiCommand(messageObject, &handler, parameters)) {
-        RELEASE_LOG(WebDriverBiDi, "Failed to find appropriate BiDi command on WebDriver service. Relaying to the browser.");
-        auto sessionID = m_session->id();
-        m_session->relayBidiCommand(makeString(message.payload), *commandId, [completionHandler = WTF::move(completionHandler), sessionID, this](WebSocketMessageHandler::Message&& resultMessage) {
-            auto connection = m_bidiServer->connection(sessionID);
-            if (!connection) {
-                RELEASE_LOG(WebDriverBiDi, "Failed to find connection for session ID %s. Ignoring message.", sessionID.utf8().data());
-                return;
-            }
-            resultMessage.connection = *connection;
+    String method = messageObject->getString("method"_s);
+    if (!method) {
+        RELEASE_LOG_ERROR(WebDriverBiDi, "Missing command method.");
+        completionHandler(WebSocketMessageHandler::Message::fail(CommandResult::ErrorCode::InvalidArgument, connection, "Missing command method"_s, commandId));
+        return;
+    }
+
+    const auto* staticCommand = findBidiCommand(s_staticBidiCommands, method);
+    const auto* localSessionBoundCommand = findBidiCommand(s_sessionBoundBidiCommands, method);
+    bool isRemoteSessionBoundCommand = bidiSessionBoundCommandNames.contains(method);
+    if (!staticCommand && !localSessionBoundCommand && !isRemoteSessionBoundCommand) {
+        RELEASE_LOG_ERROR(WebDriverBiDi, "Unknown BiDi command: %s", method);
+        completionHandler(WebSocketMessageHandler::Message::fail(CommandResult::ErrorCode::UnknownCommand, connection, makeString("Unknown command: "_s, method), commandId));
+        return;
+    }
+
+    auto parameters = messageObject->getObject("params"_s);
+    if (!parameters) {
+        RELEASE_LOG_ERROR(WebDriverBiDi, "Missing command parameters.");
+        completionHandler(WebSocketMessageHandler::Message::fail(CommandResult::ErrorCode::InvalidArgument, connection, "Missing command parameters"_s, commandId));
+        return;
+    }
+
+    if (staticCommand) {
+        ((*this).*staticCommand->handler)(*commandId, WTF::move(parameters), [completionHandler = WTF::move(completionHandler), connection](WebSocketMessageHandler::Message&& resultMessage) mutable {
+            // 6.7.5 If method is "session.new", let session be the entry in the list of active sessions whose session ID is equal to the "sessionId" property of value, append connection to session’s session WebSocket connections, and remove connection from the WebSocket connections not associated with a session.
+            // FIXME https://bugs.webkit.org/show_bug.cgi?id=281722
+            resultMessage.connection = connection;
             completionHandler(WTF::move(resultMessage));
         });
         return;
     }
 
-    ((*this).*handler)(*commandId, WTF::move(parameters), [completionHandler = WTF::move(completionHandler), message](WebSocketMessageHandler::Message&& resultMessage) {
-        // 6.7.5 If method is "session.new", let session be the entry in the list of active sessions whose session ID is equal to the "sessionId" property of value, append connection to session’s session WebSocket connections, and remove connection from the WebSocket connections not associated with a session.
-        // FIXME https://bugs.webkit.org/show_bug.cgi?id=281722
-        resultMessage.connection = message.connection;
+    ASSERT(localSessionBoundCommand || isRemoteSessionBoundCommand);
+    if (sessionID.isNull()) {
+        completionHandler(WebSocketMessageHandler::Message::fail(CommandResult::ErrorCode::InvalidSessionID, connection, "No active session associated with this connection"_s, commandId));
+        return;
+    }
+
+    if (localSessionBoundCommand) {
+        ((*this).*localSessionBoundCommand->handler)(*commandId, WTF::move(parameters), [completionHandler = WTF::move(completionHandler), connection](WebSocketMessageHandler::Message&& resultMessage) mutable {
+            resultMessage.connection = connection;
+            completionHandler(WTF::move(resultMessage));
+        });
+        return;
+    }
+
+    ASSERT(isRemoteSessionBoundCommand);
+    RELEASE_LOG(WebDriverBiDi, "Relaying BiDi command to the browser: %s", method);
+    m_session->relayBidiCommand(makeString(message.payload), *commandId, [completionHandler = WTF::move(completionHandler), connection](WebSocketMessageHandler::Message&& resultMessage) mutable {
+        resultMessage.connection = connection;
         completionHandler(WTF::move(resultMessage));
     });
 }
 
-bool WebDriverService::findBidiCommand(const RefPtr<JSON::Object>& parameters, BidiCommandHandler* handler, RefPtr<JSON::Object>& parsedParams)
+const WebDriverService::BidiCommand* WebDriverService::findBidiCommand(std::span<const BidiCommand> commands, const String& method)
 {
-    const String& method = parameters->getString("method"_s);
-    if (!method)
-        return false;
-
-    auto candidate = std::find_if(std::begin(s_bidiCommands), std::end(s_bidiCommands),
+    auto candidate = std::find_if(commands.begin(), commands.end(),
         [method](const BidiCommand& command) {
             return method == command.method;
     });
 
-    if (candidate == std::end(s_bidiCommands))
-        return false;
+    if (candidate == commands.end())
+        return nullptr;
 
-    parsedParams = parameters->getObject("params"_s);
-    *handler = candidate->handler;
-    return true;
+    return &*candidate;
 }
 
 #endif // ENABLE(WEBDRIVER_BIDI)
@@ -720,15 +750,28 @@ enum class IgnoreUnknownTimeout : bool { No, Yes };
 static std::optional<Timeouts> deserializeTimeouts(JSON::Object& timeoutsObject, IgnoreUnknownTimeout ignoreUnknownTimeout)
 {
     // §8.5 Set Timeouts.
-    // https://w3c.github.io/webdriver/webdriver-spec.html#dfn-deserialize-as-a-timeout
+    // https://w3c.github.io/webdriver/#dfn-deserialize-as-timeouts-configuration
     Timeouts timeouts;
     auto end = timeoutsObject.end();
     for (auto it = timeoutsObject.begin(); it != end; ++it) {
         if (it->key == "sessionId"_s)
             continue;
 
-        if (it->key == "script"_s && it->value->isNull()) {
-            timeouts.script = std::numeric_limits<double>::infinity();
+        std::optional<double>* timeout = nullptr;
+        if (it->key == "script"_s)
+            timeout = &timeouts.script;
+        else if (it->key == "pageLoad"_s)
+            timeout = &timeouts.pageLoad;
+        else if (it->key == "implicit"_s)
+            timeout = &timeouts.implicit;
+        else if (ignoreUnknownTimeout == IgnoreUnknownTimeout::No)
+            return std::nullopt;
+        else
+            continue;
+
+        // If value is null, there is no timeout.
+        if (it->value->isNull()) {
+            *timeout = std::numeric_limits<double>::infinity();
             continue;
         }
 
@@ -737,14 +780,7 @@ static std::optional<Timeouts> deserializeTimeouts(JSON::Object& timeoutsObject,
         if (!timeoutMS)
             return std::nullopt;
 
-        if (it->key == "script"_s)
-            timeouts.script = timeoutMS.value();
-        else if (it->key == "pageLoad"_s)
-            timeouts.pageLoad = timeoutMS.value();
-        else if (it->key == "implicit"_s)
-            timeouts.implicit = timeoutMS.value();
-        else if (ignoreUnknownTimeout == IgnoreUnknownTimeout::No)
-            return std::nullopt;
+        *timeout = timeoutMS.value();
     }
     return timeouts;
 }
@@ -763,11 +799,11 @@ static std::optional<Proxy> deserializeProxy(JSON::Object& proxyObject)
         return proxy;
 
     if (proxy.type == "pac"_s) {
-        auto autoconfigURL = proxyObject.getString("proxyAutoconfigUrl"_s);
+        String autoconfigURL = proxyObject.getString("proxyAutoconfigUrl"_s);
         if (!autoconfigURL)
             return std::nullopt;
 
-        proxy.autoconfigURL = URL({ }, autoconfigURL);
+        proxy.autoconfigURL = URL({ }, autoconfigURL.impl());
         if (!proxy.autoconfigURL->isValid())
             return std::nullopt;
 
@@ -776,38 +812,38 @@ static std::optional<Proxy> deserializeProxy(JSON::Object& proxyObject)
 
     if (proxy.type == "manual"_s) {
         if (auto value = proxyObject.getValue("ftpProxy"_s)) {
-            auto ftpProxy = value->asString();
+            String ftpProxy = value->asString();
             if (!ftpProxy)
                 return std::nullopt;
 
-            proxy.ftpURL = URL({ }, makeString("ftp://"_s, ftpProxy));
+            proxy.ftpURL = URL({ }, makeString("ftp://"_s, ftpProxy).releaseImpl());
             if (!proxy.ftpURL->isValid())
                 return std::nullopt;
         }
         if (auto value = proxyObject.getValue("httpProxy"_s)) {
-            auto httpProxy = value->asString();
+            String httpProxy = value->asString();
             if (!httpProxy)
                 return std::nullopt;
 
-            proxy.httpURL = URL({ }, makeString("http://"_s, httpProxy));
+            proxy.httpURL = URL({ }, makeString("http://"_s, httpProxy).releaseImpl());
             if (!proxy.httpURL->isValid())
                 return std::nullopt;
         }
         if (auto value = proxyObject.getValue("sslProxy"_s)) {
-            auto sslProxy = value->asString();
+            String sslProxy = value->asString();
             if (!sslProxy)
                 return std::nullopt;
 
-            proxy.httpsURL = URL({ }, makeString("https://"_s, sslProxy));
+            proxy.httpsURL = URL({ }, makeString("https://"_s, sslProxy).releaseImpl());
             if (!proxy.httpsURL->isValid())
                 return std::nullopt;
         }
         if (auto value = proxyObject.getValue("socksProxy"_s)) {
-            auto socksProxy = value->asString();
+            String socksProxy = value->asString();
             if (!socksProxy)
                 return std::nullopt;
 
-            proxy.socksURL = URL({ }, makeString("socks://"_s, socksProxy));
+            proxy.socksURL = URL({ }, makeString("socks://"_s, socksProxy).releaseImpl());
             if (!proxy.socksURL->isValid())
                 return std::nullopt;
 
@@ -827,7 +863,7 @@ static std::optional<Proxy> deserializeProxy(JSON::Object& proxyObject)
 
             auto noProxyLength = noProxy->length();
             for (unsigned i = 0; i < noProxyLength; ++i) {
-                auto address = noProxy->get(i)->asString();
+                String address = noProxy->get(i)->asString();
                 if (!address)
                     return std::nullopt;
                 proxy.ignoreAddressList.append(address);
@@ -851,19 +887,102 @@ static std::optional<PageLoadStrategy> deserializePageLoadStrategy(const String&
     return std::nullopt;
 }
 
-static std::optional<UnhandledPromptBehavior> deserializeUnhandledPromptBehavior(const String& unhandledPromptBehavior)
+static std::optional<PromptHandlerConfiguration> deserializePromptHandlerConfiguration(const String& handler)
 {
-    if (unhandledPromptBehavior == "dismiss"_s)
-        return UnhandledPromptBehavior::Dismiss;
-    if (unhandledPromptBehavior == "accept"_s)
-        return UnhandledPromptBehavior::Accept;
-    if (unhandledPromptBehavior == "dismiss and notify"_s)
-        return UnhandledPromptBehavior::DismissAndNotify;
-    if (unhandledPromptBehavior == "accept and notify"_s)
-        return UnhandledPromptBehavior::AcceptAndNotify;
-    if (unhandledPromptBehavior == "ignore"_s)
-        return UnhandledPromptBehavior::Ignore;
+    // https://w3c.github.io/webdriver/#dfn-known-prompt-handlers
+    if (handler == "dismiss"_s)
+        return PromptHandlerConfiguration { PromptHandlerType::Dismiss, false };
+    if (handler == "accept"_s)
+        return PromptHandlerConfiguration { PromptHandlerType::Accept, false };
+    if (handler == "dismiss and notify"_s)
+        return PromptHandlerConfiguration { PromptHandlerType::Dismiss, true };
+    if (handler == "accept and notify"_s)
+        return PromptHandlerConfiguration { PromptHandlerType::Accept, true };
+    if (handler == "ignore"_s)
+        return PromptHandlerConfiguration { PromptHandlerType::Ignore, true };
     return std::nullopt;
+}
+
+static std::optional<UserPromptHandler> deserializeUnhandledPromptBehavior(const JSON::Value& value)
+{
+    // https://w3c.github.io/webdriver/#dfn-deserialize-as-an-unhandled-prompt-behavior
+    UserPromptHandler userPromptHandler;
+
+    if (String handler = value.asString(); !!handler) {
+        userPromptHandler.fallbackDefault = deserializePromptHandlerConfiguration(handler);
+        if (!userPromptHandler.fallbackDefault)
+            return std::nullopt;
+        return userPromptHandler;
+    }
+
+    auto handlers = value.asObject();
+    if (!handlers)
+        return std::nullopt;
+
+    for (auto& [promptType, handlerValue] : *handlers) {
+        String handler = handlerValue->asString();
+        if (!handler)
+            return std::nullopt;
+        auto configuration = deserializePromptHandlerConfiguration(handler);
+        if (!configuration)
+            return std::nullopt;
+
+        if (promptType == "alert"_s)
+            userPromptHandler.alert = configuration;
+        else if (promptType == "beforeUnload"_s)
+            userPromptHandler.beforeUnload = configuration;
+        else if (promptType == "confirm"_s)
+            userPromptHandler.confirm = configuration;
+        else if (promptType == "default"_s)
+            userPromptHandler.defaultHandler = configuration;
+        else if (promptType == "file"_s)
+            userPromptHandler.file = configuration;
+        else if (promptType == "prompt"_s)
+            userPromptHandler.prompt = configuration;
+        else
+            return std::nullopt;
+    }
+
+    return userPromptHandler;
+}
+
+static String serializePromptHandlerConfiguration(const PromptHandlerConfiguration& configuration)
+{
+    // https://w3c.github.io/webdriver/#dfn-serialize-a-prompt-handler-configuration
+    switch (configuration.handler) {
+    case PromptHandlerType::Accept:
+        return configuration.notify ? "accept and notify"_s : "accept"_s;
+    case PromptHandlerType::Dismiss:
+        return configuration.notify ? "dismiss and notify"_s : "dismiss"_s;
+    case PromptHandlerType::Ignore:
+        return "ignore"_s;
+    }
+
+    ASSERT_NOT_REACHED();
+    return "ignore"_s;
+}
+
+static Ref<JSON::Value> serializeUserPromptHandler(const std::optional<UserPromptHandler>& userPromptHandler)
+{
+    // https://w3c.github.io/webdriver/#dfn-serialize-the-user-prompt-handler
+    if (!userPromptHandler)
+        return JSON::Value::create(String("dismiss and notify"_s).releaseImpl());
+
+    if (userPromptHandler->fallbackDefault)
+        return JSON::Value::create(serializePromptHandlerConfiguration(*userPromptHandler->fallbackDefault).impl());
+
+    auto serialized = JSON::Object::create();
+    auto serializeIfPresent = [&](ASCIILiteral promptType, const std::optional<PromptHandlerConfiguration>& configuration) {
+        if (configuration)
+            serialized->setString(promptType, serializePromptHandlerConfiguration(*configuration).impl());
+    };
+    serializeIfPresent("alert"_s, userPromptHandler->alert);
+    serializeIfPresent("beforeUnload"_s, userPromptHandler->beforeUnload);
+    serializeIfPresent("confirm"_s, userPromptHandler->confirm);
+    serializeIfPresent("default"_s, userPromptHandler->defaultHandler);
+    serializeIfPresent("file"_s, userPromptHandler->file);
+    serializeIfPresent("prompt"_s, userPromptHandler->prompt);
+    return serialized;
 }
 
 void WebDriverService::parseCapabilities(const JSON::Object& matchedCapabilities, Capabilities& capabilities) const
@@ -877,15 +996,15 @@ void WebDriverService::parseCapabilities(const JSON::Object& matchedCapabilities
     if (setWindowRect)
         capabilities.setWindowRect = *setWindowRect;
 
-    auto browserName = matchedCapabilities.getString("browserName"_s);
+    String browserName = matchedCapabilities.getString("browserName"_s);
     if (!!browserName)
         capabilities.browserName = browserName;
 
-    auto browserVersion = matchedCapabilities.getString("browserVersion"_s);
+    String browserVersion = matchedCapabilities.getString("browserVersion"_s);
     if (!!browserVersion)
         capabilities.browserVersion = browserVersion;
 
-    auto platformName = matchedCapabilities.getString("platformName"_s);
+    String platformName = matchedCapabilities.getString("platformName"_s);
     if (!!platformName)
         capabilities.platformName = platformName;
 
@@ -901,13 +1020,12 @@ void WebDriverService::parseCapabilities(const JSON::Object& matchedCapabilities
     if (timeouts)
         capabilities.timeouts = deserializeTimeouts(*timeouts, IgnoreUnknownTimeout::No);
 
-    auto pageLoadStrategy = matchedCapabilities.getString("pageLoadStrategy"_s);
+    String pageLoadStrategy = matchedCapabilities.getString("pageLoadStrategy"_s);
     if (!!pageLoadStrategy)
         capabilities.pageLoadStrategy = deserializePageLoadStrategy(pageLoadStrategy);
 
-    auto unhandledPromptBehavior = matchedCapabilities.getString("unhandledPromptBehavior"_s);
-    if (!!unhandledPromptBehavior)
-        capabilities.unhandledPromptBehavior = deserializeUnhandledPromptBehavior(unhandledPromptBehavior);
+    if (auto unhandledPromptBehavior = matchedCapabilities.getValue("unhandledPromptBehavior"_s))
+        capabilities.unhandledPromptBehavior = deserializeUnhandledPromptBehavior(*unhandledPromptBehavior);
 
     if (auto webSocketURL = matchedCapabilities.getBoolean("webSocketUrl"_s))
         capabilities.webSocketURL = *webSocketURL;
@@ -917,7 +1035,7 @@ void WebDriverService::parseCapabilities(const JSON::Object& matchedCapabilities
 
 bool WebDriverService::findSessionOrCompleteWithError(JSON::Object& parameters, Function<void (CommandResult&&)>& completionHandler)
 {
-    auto sessionID = parameters.getString("sessionId"_s);
+    String sessionID = parameters.getString("sessionId"_s);
     if (!sessionID) {
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidArgument, "Missing session ID parameter"_s));
         return false;
@@ -929,12 +1047,33 @@ bool WebDriverService::findSessionOrCompleteWithError(JSON::Object& parameters, 
     }
 
     if (!m_session->isConnected()) {
-        m_session = nullptr;
+        discardSessionIfDisconnected();
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidSessionID, String("session deleted because of page crash or hang."_s)));
         return false;
     }
 
     return true;
+}
+
+RefPtr<Session> WebDriverService::takeSession()
+{
+#if ENABLE(WEBDRIVER_BIDI)
+    // Close the session's BiDi connections first. Ending a session can take several round trips
+    // to the browser, and the connections mustn't outlive it.
+    if (m_session)
+        m_bidiServer->disconnectSession(m_session->id());
+#endif
+    return std::exchange(m_session, nullptr);
+}
+
+void WebDriverService::discardSessionIfDisconnected()
+{
+    // The browser can go away without the session being deleted, for example when it crashes or
+    // when the user quits it. Such a session must not prevent creating a new one.
+    if (!m_session || m_session->isConnected())
+        return;
+
+    takeSession();
 }
 
 RefPtr<JSON::Object> WebDriverService::validatedCapabilities(const JSON::Object& capabilities) const
@@ -952,15 +1091,15 @@ RefPtr<JSON::Object> WebDriverService::validatedCapabilities(const JSON::Object&
                 return nullptr;
             result->setBoolean(it->key, *acceptInsecureCerts);
         } else if (it->key == "browserName"_s || it->key == "browserVersion"_s || it->key == "platformName"_s) {
-            auto stringValue = it->value->asString();
+            String stringValue = it->value->asString();
             if (!stringValue)
                 return nullptr;
-            result->setString(it->key, stringValue);
+            result->setString(it->key, stringValue.impl());
         } else if (it->key == "pageLoadStrategy"_s) {
-            auto pageLoadStrategy = it->value->asString();
+            String pageLoadStrategy = it->value->asString();
             if (!pageLoadStrategy || !deserializePageLoadStrategy(pageLoadStrategy))
                 return nullptr;
-            result->setString(it->key, pageLoadStrategy);
+            result->setString(it->key, pageLoadStrategy.impl());
         } else if (it->key == "proxy"_s) {
             auto proxy = it->value->asObject();
             if (!proxy || !deserializeProxy(*proxy))
@@ -977,12 +1116,11 @@ RefPtr<JSON::Object> WebDriverService::validatedCapabilities(const JSON::Object&
                 return nullptr;
             result->setValue(it->key, *timeouts);
         } else if (it->key == "unhandledPromptBehavior"_s) {
-            auto unhandledPromptBehavior = it->value->asString();
-            if (!unhandledPromptBehavior || !deserializeUnhandledPromptBehavior(unhandledPromptBehavior))
+            if (!deserializeUnhandledPromptBehavior(it->value))
                 return nullptr;
-            result->setString(it->key, unhandledPromptBehavior);
-        } else if (it->key.find(':') != notFound) {
-            if (!platformValidateCapability(it->key, it->value))
+            result->setValue(it->key, it->value.copyRef());
+        } else if (find(it->key, ':') != notFound) {
+            if (!platformValidateCapability(it->key.get(), it->value))
                 return nullptr;
             result->setValue(it->key, it->value.copyRef());
         } else if (it->key == "webSocketUrl"_s) {
@@ -1022,11 +1160,11 @@ RefPtr<JSON::Object> WebDriverService::matchCapabilities(const JSON::Object& mer
     // so we only reject the known capabilities that don't match.
     auto matchedCapabilities = JSON::Object::create();
     if (platformCapabilities.browserName)
-        matchedCapabilities->setString("browserName"_s, platformCapabilities.browserName.value());
+        matchedCapabilities->setString("browserName"_s, platformCapabilities.browserName.value().impl());
     if (platformCapabilities.browserVersion)
-        matchedCapabilities->setString("browserVersion"_s, platformCapabilities.browserVersion.value());
+        matchedCapabilities->setString("browserVersion"_s, platformCapabilities.browserVersion.value().impl());
     if (platformCapabilities.platformName)
-        matchedCapabilities->setString("platformName"_s, platformCapabilities.platformName.value());
+        matchedCapabilities->setString("platformName"_s, platformCapabilities.platformName.value().impl());
     if (platformCapabilities.acceptInsecureCerts)
         matchedCapabilities->setBoolean("acceptInsecureCerts"_s, platformCapabilities.acceptInsecureCerts.value());
     if (platformCapabilities.strictFileInteractability)
@@ -1037,15 +1175,15 @@ RefPtr<JSON::Object> WebDriverService::matchCapabilities(const JSON::Object& mer
     auto end = mergedCapabilities.end();
     for (auto it = mergedCapabilities.begin(); it != end; ++it) {
         if (it->key == "browserName"_s && platformCapabilities.browserName) {
-            auto browserName = it->value->asString();
+            String browserName = it->value->asString();
             if (!equalIgnoringASCIICase(platformCapabilities.browserName.value(), browserName))
                 return nullptr;
         } else if (it->key == "browserVersion"_s && platformCapabilities.browserVersion) {
-            auto browserVersion = it->value->asString();
+            String browserVersion = it->value->asString();
             if (!platformCompareBrowserVersions(browserVersion, platformCapabilities.browserVersion.value()))
                 return nullptr;
         } else if (it->key == "platformName"_s && platformCapabilities.platformName) {
-            auto platformName = it->value->asString();
+            String platformName = it->value->asString();
             if (!equalLettersIgnoringASCIICase(platformName, "any"_s) && platformCapabilities.platformName.value() != platformName)
                 return nullptr;
         } else if (it->key == "acceptInsecureCerts"_s && platformCapabilities.acceptInsecureCerts) {
@@ -1053,14 +1191,14 @@ RefPtr<JSON::Object> WebDriverService::matchCapabilities(const JSON::Object& mer
             if (acceptInsecureCerts && !platformCapabilities.acceptInsecureCerts.value())
                 return nullptr;
         } else if (it->key == "proxy"_s) {
-            auto proxyType = it->value->asObject()->getString("proxyType"_s);
+            String proxyType = it->value->asObject()->getString("proxyType"_s);
             if (!platformSupportProxyType(proxyType))
                 return nullptr;
         } else if (it->key == "webSocketUrl"_s) {
             auto webSocketURL = it->value->asBoolean();
             if (webSocketURL && !platformSupportBidi())
                 return nullptr;
-        } else if (!platformMatchCapability(it->key, it->value))
+        } else if (!platformMatchCapability(it->key.get(), it->value))
             return nullptr;
         matchedCapabilities->setValue(it->key, it->value.copyRef());
     }
@@ -1115,9 +1253,8 @@ Vector<Capabilities> WebDriverService::processCapabilities(const JSON::Object& p
     }
 
     // 4. Let validated first match capabilities be an empty JSON List.
-    Vector<RefPtr<JSON::Object>> validatedFirstMatchCapabilitiesList;
     auto firstMatchCapabilitiesListLength = firstMatchCapabilitiesList->length();
-    validatedFirstMatchCapabilitiesList.reserveInitialCapacity(firstMatchCapabilitiesListLength);
+    Vector<RefPtr<JSON::Object>> validatedFirstMatchCapabilitiesList(ReserveCapacityTag { }, firstMatchCapabilitiesListLength);
     // 5. For each first match capabilities corresponding to an indexed property in all first match capabilities.
     for (unsigned i = 0; i < firstMatchCapabilitiesListLength; ++i) {
         auto firstMatchCapabilities = firstMatchCapabilitiesList->get(i)->asObject();
@@ -1148,8 +1285,7 @@ Vector<Capabilities> WebDriverService::processCapabilities(const JSON::Object& p
     }
 
     // 6. For each first match capabilities corresponding to an indexed property in validated first match capabilities.
-    Vector<Capabilities> matchedCapabilitiesList;
-    matchedCapabilitiesList.reserveInitialCapacity(validatedFirstMatchCapabilitiesList.size());
+    Vector<Capabilities> matchedCapabilitiesList(ReserveCapacityTag { }, validatedFirstMatchCapabilitiesList.size());
     for (auto& validatedFirstMatchCapabilies : validatedFirstMatchCapabilitiesList) {
         // 6.1. Let merged capabilities be the result of trying to merge capabilities with required capabilities and first match capabilities as arguments.
         auto mergedCapabilities = mergeCapabilities(*requiredCapabilities, *validatedFirstMatchCapabilies);
@@ -1171,14 +1307,16 @@ Vector<Capabilities> WebDriverService::processCapabilities(const JSON::Object& p
     return matchedCapabilitiesList;
 }
 
-void WebDriverService::newSession(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::newSession(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §8.1 New Session.
     // https://www.w3.org/TR/webdriver/#new-session
     auto matchedCapabilitiesList = processCapabilities(*parameters, completionHandler);
     if (matchedCapabilitiesList.isEmpty())
         return;
 
+    discardSessionIfDisconnected();
     if (!m_session) {
         // Reverse the vector to always take last item.
         matchedCapabilitiesList.reverse();
@@ -1188,11 +1326,8 @@ void WebDriverService::newSession(RefPtr<JSON::Object>&& parameters, Function<vo
 
     if (m_replaceOnNewSession) {
         RELEASE_LOG(WebDriverClassic, "WebDriverService::newSession: Replacing existing session.");
-        auto session = std::exchange(m_session, nullptr);
+        auto session = takeSession();
         session->close([this, session, matchedCapabilitiesList, completionHandler = WTF::move(completionHandler)](CommandResult&& result) mutable {
-#if ENABLE(WEBDRIVER_BIDI)
-            m_bidiServer->disconnectSession(session->id());
-#endif
             // Ignore unknown errors when closing the session if the session has abeen actually closed.
             if ((!result.isError()) || (result.errorCode() == CommandResult::ErrorCode::UnknownError && !session->isConnected())) {
                 matchedCapabilitiesList.reverse();
@@ -1252,33 +1387,17 @@ void WebDriverService::createSession(Vector<Capabilities>&& capabilitiesList, Re
             m_session = WTF::move(session);
 
             auto resultObject = JSON::Object::create();
-            resultObject->setString("sessionId"_s, m_session->id());
+            resultObject->setString("sessionId"_s, m_session->id().impl());
             auto capabilitiesObject = JSON::Object::create();
             const auto& capabilities = m_session->capabilities();
-            capabilitiesObject->setString("browserName"_s, capabilities.browserName.value_or(emptyString()));
-            capabilitiesObject->setString("browserVersion"_s, capabilities.browserVersion.value_or(emptyString()));
-            capabilitiesObject->setString("platformName"_s, capabilities.platformName.value_or(emptyString()));
+            capabilitiesObject->setString("browserName"_s, capabilities.browserName.value_or(emptyString()).releaseImpl());
+            capabilitiesObject->setString("browserVersion"_s, capabilities.browserVersion.value_or(emptyString()).releaseImpl());
+            capabilitiesObject->setString("platformName"_s, capabilities.platformName.value_or(emptyString()).releaseImpl());
             capabilitiesObject->setBoolean("acceptInsecureCerts"_s, capabilities.acceptInsecureCerts.value_or(false));
             capabilitiesObject->setBoolean("strictFileInteractability"_s, capabilities.strictFileInteractability.value_or(false));
             capabilitiesObject->setBoolean("setWindowRect"_s, capabilities.setWindowRect.value_or(true));
             capabilitiesObject->setInteger("webkit:processID"_s, capabilities.processID.value_or(0));
-            switch (capabilities.unhandledPromptBehavior.value_or(UnhandledPromptBehavior::DismissAndNotify)) {
-            case UnhandledPromptBehavior::Dismiss:
-                capabilitiesObject->setString("unhandledPromptBehavior"_s, "dismiss"_s);
-                break;
-            case UnhandledPromptBehavior::Accept:
-                capabilitiesObject->setString("unhandledPromptBehavior"_s, "accept"_s);
-                break;
-            case UnhandledPromptBehavior::DismissAndNotify:
-                capabilitiesObject->setString("unhandledPromptBehavior"_s, "dismiss and notify"_s);
-                break;
-            case UnhandledPromptBehavior::AcceptAndNotify:
-                capabilitiesObject->setString("unhandledPromptBehavior"_s, "accept and notify"_s);
-                break;
-            case UnhandledPromptBehavior::Ignore:
-                capabilitiesObject->setString("unhandledPromptBehavior"_s, "ignore"_s);
-                break;
-            }
+            capabilitiesObject->setValue("unhandledPromptBehavior"_s, serializeUserPromptHandler(capabilities.unhandledPromptBehavior));
             switch (capabilities.pageLoadStrategy.value_or(PageLoadStrategy::Normal)) {
             case PageLoadStrategy::None:
                 capabilitiesObject->setString("pageLoadStrategy"_s, "none"_s);
@@ -1292,14 +1411,7 @@ void WebDriverService::createSession(Vector<Capabilities>&& capabilitiesList, Re
             }
             if (!capabilities.proxy)
                 capabilitiesObject->setObject("proxy"_s, JSON::Object::create());
-            auto timeoutsObject = JSON::Object::create();
-            if (m_session->scriptTimeout() == std::numeric_limits<double>::infinity())
-                timeoutsObject->setValue("script"_s, JSON::Value::null());
-            else
-                timeoutsObject->setDouble("script"_s, m_session->scriptTimeout());
-            timeoutsObject->setDouble("pageLoad"_s, m_session->pageLoadTimeout());
-            timeoutsObject->setDouble("implicit"_s, m_session->implicitWaitTimeout());
-            capabilitiesObject->setObject("timeouts"_s, WTF::move(timeoutsObject));
+            capabilitiesObject->setObject("timeouts"_s, m_session->timeoutsObject());
 
 #if ENABLE(WEBDRIVER_BIDI)
             // Extension steps defined by BiDi spec: https://w3c.github.io/webdriver-bidi/#establishing
@@ -1309,14 +1421,14 @@ void WebDriverService::createSession(Vector<Capabilities>&& capabilitiesList, Re
                 listener->host = m_server.visibleHost();
 
                 auto webSocketURL = m_bidiServer->getWebSocketURL(listener, m_session->id());
-                capabilitiesObject->setString("webSocketUrl"_s, webSocketURL);
+                capabilitiesObject->setString("webSocketUrl"_s, webSocketURL.impl());
                 m_session->setHasBiDiEnabled(true);
             } else {
-                RELEASE_LOG(WebDriverBiDi, "BiDi support not enabled for session %s", m_session->id().utf8().data());
+                RELEASE_LOG(WebDriverBiDi, "BiDi support not enabled for session %s", m_session->id());
                 if (!m_session->hasBiDiEnabled())
-                    RELEASE_LOG(WebDriverBiDi, "BiDi flag not set for session %s", m_session->id().utf8().data());
+                    RELEASE_LOG(WebDriverBiDi, "BiDi flag not set for session %s", m_session->id());
                 if (!capabilities.webSocketURL || !*capabilities.webSocketURL)
-                    RELEASE_LOG(WebDriverBiDi, "webSocketURL not set for session %s", m_session->id().utf8().data());
+                    RELEASE_LOG(WebDriverBiDi, "webSocketURL not set for session %s", m_session->id());
             }
 #endif
 
@@ -1326,11 +1438,12 @@ void WebDriverService::createSession(Vector<Capabilities>&& capabilitiesList, Re
     });
 }
 
-void WebDriverService::deleteSession(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::deleteSession(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §8.2 Delete Session.
     // https://www.w3.org/TR/webdriver/#delete-session
-    auto sessionID = parameters->getString("sessionId"_s);
+    String sessionID = parameters->getString("sessionId"_s);
     if (!sessionID) {
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidArgument, "Missing session ID parameter"_s));
         return;
@@ -1341,12 +1454,8 @@ void WebDriverService::deleteSession(RefPtr<JSON::Object>&& parameters, Function
         return;
     }
 
-    auto session = std::exchange(m_session, nullptr);
-    session->close([this, session, completionHandler = WTF::move(completionHandler)](CommandResult&& result) mutable {
-        UNUSED_VARIABLE(this); // Conditionally used in ENABLE(WEBDRIVER_BIDI) block.
-#if ENABLE(WEBDRIVER_BIDI)
-        m_bidiServer->disconnectSession(session->id());
-#endif
+    auto session = takeSession();
+    session->close([session, completionHandler = WTF::move(completionHandler)](CommandResult&& result) mutable {
         // Ignore unknown errors when closing the session if the session has abeen actually closed.
         if (result.isError() && result.errorCode() == CommandResult::ErrorCode::UnknownError && !session->isConnected())
             completionHandler(CommandResult::success());
@@ -1359,6 +1468,7 @@ void WebDriverService::status(RefPtr<JSON::Object>&&, Function<void (CommandResu
 {
     // §8.3 Status
     // https://w3c.github.io/webdriver/webdriver-spec.html#status
+    discardSessionIfDisconnected();
     auto body = JSON::Object::create();
     body->setBoolean("ready"_s, !m_session);
     body->setString("message"_s, m_session ? "A session already exists"_s : "No sessions"_s);
@@ -1369,14 +1479,15 @@ void WebDriverService::getTimeouts(RefPtr<JSON::Object>&& parameters, Function<v
 {
     // §8.4 Get Timeouts.
     // https://w3c.github.io/webdriver/webdriver-spec.html#get-timeouts
-    if (!findSessionOrCompleteWithError(*parameters, completionHandler))
+    if (!findSessionOrCompleteWithError(*RefPtr { WTF::move(parameters) }, completionHandler))
         return;
 
     m_session->getTimeouts(WTF::move(completionHandler));
 }
 
-void WebDriverService::setTimeouts(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::setTimeouts(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §8.5 Set Timeouts.
     // https://www.w3.org/TR/webdriver/#set-timeouts
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1391,14 +1502,15 @@ void WebDriverService::setTimeouts(RefPtr<JSON::Object>&& parameters, Function<v
     m_session->setTimeouts(timeouts.value(), WTF::move(completionHandler));
 }
 
-void WebDriverService::go(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::go(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §9.1 Go.
     // https://www.w3.org/TR/webdriver/#go
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
         return;
 
-    auto url = parameters->getString("url"_s);
+    String url = parameters->getString("url"_s);
     if (!url) {
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidArgument, "Missing URL parameter"_s));
         return;
@@ -1414,8 +1526,9 @@ void WebDriverService::go(RefPtr<JSON::Object>&& parameters, Function<void (Comm
     });
 }
 
-void WebDriverService::getCurrentURL(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getCurrentURL(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §9.2 Get Current URL.
     // https://www.w3.org/TR/webdriver/#get-current-url
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1431,8 +1544,9 @@ void WebDriverService::getCurrentURL(RefPtr<JSON::Object>&& parameters, Function
     });
 }
 
-void WebDriverService::back(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::back(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §9.3 Back.
     // https://www.w3.org/TR/webdriver/#back
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1448,8 +1562,9 @@ void WebDriverService::back(RefPtr<JSON::Object>&& parameters, Function<void (Co
     });
 }
 
-void WebDriverService::forward(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::forward(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §9.4 Forward.
     // https://www.w3.org/TR/webdriver/#forward
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1465,8 +1580,9 @@ void WebDriverService::forward(RefPtr<JSON::Object>&& parameters, Function<void 
     });
 }
 
-void WebDriverService::refresh(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::refresh(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §9.5 Refresh.
     // https://www.w3.org/TR/webdriver/#refresh
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1482,8 +1598,9 @@ void WebDriverService::refresh(RefPtr<JSON::Object>&& parameters, Function<void 
     });
 }
 
-void WebDriverService::getTitle(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getTitle(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §9.6 Get Title.
     // https://www.w3.org/TR/webdriver/#get-title
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1503,7 +1620,7 @@ void WebDriverService::getWindowHandle(RefPtr<JSON::Object>&& parameters, Functi
 {
     // §10.1 Get Window Handle.
     // https://www.w3.org/TR/webdriver/#get-window-handle
-    if (findSessionOrCompleteWithError(*parameters, completionHandler))
+    if (findSessionOrCompleteWithError(*RefPtr { WTF::move(parameters) }, completionHandler))
         m_session->getWindowHandle(WTF::move(completionHandler));
 }
 
@@ -1511,12 +1628,13 @@ void WebDriverService::getWindowRect(RefPtr<JSON::Object>&& parameters, Function
 {
     // §10.7.1 Get Window Rect.
     // https://w3c.github.io/webdriver/webdriver-spec.html#get-window-rect
-    if (findSessionOrCompleteWithError(*parameters, completionHandler))
+    if (findSessionOrCompleteWithError(*RefPtr { WTF::move(parameters) }, completionHandler))
         m_session->getWindowRect(WTF::move(completionHandler));
 }
 
-void WebDriverService::setWindowRect(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::setWindowRect(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §10.7.2 Set Window Rect.
     // https://w3c.github.io/webdriver/webdriver-spec.html#set-window-rect
     std::optional<double> width;
@@ -1567,7 +1685,7 @@ void WebDriverService::maximizeWindow(RefPtr<JSON::Object>&& parameters, Functio
 {
     // §10.7.3 Maximize Window
     // https://w3c.github.io/webdriver/#maximize-window
-    if (findSessionOrCompleteWithError(*parameters, completionHandler))
+    if (findSessionOrCompleteWithError(*RefPtr { WTF::move(parameters) }, completionHandler))
         m_session->maximizeWindow(WTF::move(completionHandler));
 }
 
@@ -1575,7 +1693,7 @@ void WebDriverService::minimizeWindow(RefPtr<JSON::Object>&& parameters, Functio
 {
     // §10.7.4 Minimize Window
     // https://w3c.github.io/webdriver/#minimize-window
-    if (findSessionOrCompleteWithError(*parameters, completionHandler))
+    if (findSessionOrCompleteWithError(*RefPtr { WTF::move(parameters) }, completionHandler))
         m_session->minimizeWindow(WTF::move(completionHandler));
 }
 
@@ -1583,12 +1701,13 @@ void WebDriverService::fullscreenWindow(RefPtr<JSON::Object>&& parameters, Funct
 {
     // §10.7.5 Fullscreen Window
     // https://w3c.github.io/webdriver/#fullscreen-window
-    if (findSessionOrCompleteWithError(*parameters, completionHandler))
+    if (findSessionOrCompleteWithError(*RefPtr { WTF::move(parameters) }, completionHandler))
         m_session->fullscreenWindow(WTF::move(completionHandler));
 }
 
-void WebDriverService::closeWindow(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::closeWindow(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §10.2 Close Window.
     // https://www.w3.org/TR/webdriver/#close-window
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1603,20 +1722,21 @@ void WebDriverService::closeWindow(RefPtr<JSON::Object>&& parameters, Function<v
 
         auto handles = result.result()->asArray();
         if (handles && !handles->length() && m_session && protectedSession->id() == m_session->id())
-            m_session = nullptr;
+            takeSession();
 
         completionHandler(WTF::move(result));
     });
 }
 
-void WebDriverService::switchToWindow(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::switchToWindow(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §10.3 Switch To Window.
     // https://www.w3.org/TR/webdriver/#switch-to-window
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
         return;
 
-    auto handle = parameters->getString("handle"_s);
+    String handle = parameters->getString("handle"_s);
     if (!handle) {
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidArgument, "Missing handle parameter"_s));
         return;
@@ -1629,12 +1749,13 @@ void WebDriverService::getWindowHandles(RefPtr<JSON::Object>&& parameters, Funct
 {
     // §10.4 Get Window Handles.
     // https://www.w3.org/TR/webdriver/#get-window-handles
-    if (findSessionOrCompleteWithError(*parameters, completionHandler))
+    if (findSessionOrCompleteWithError(*RefPtr { WTF::move(parameters) }, completionHandler))
         m_session->getWindowHandles(WTF::move(completionHandler));
 }
 
-void WebDriverService::newWindow(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::newWindow(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §11.5 New Window
     // https://w3c.github.io/webdriver/#new-window
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1642,7 +1763,7 @@ void WebDriverService::newWindow(RefPtr<JSON::Object>&& parameters, Function<voi
 
     std::optional<String> typeHint;
     if (auto value = parameters->getValue("type"_s)) {
-        auto valueString = value->asString();
+        String valueString = value->asString();
         if (!!valueString) {
             if (valueString == "window"_s || valueString == "tab"_s)
                 typeHint = valueString;
@@ -1655,8 +1776,9 @@ void WebDriverService::newWindow(RefPtr<JSON::Object>&& parameters, Function<voi
     m_session->newWindow(typeHint, WTF::move(completionHandler));
 }
 
-void WebDriverService::switchToFrame(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::switchToFrame(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §10.5 Switch To Frame.
     // https://www.w3.org/TR/webdriver/#switch-to-frame
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1703,8 +1825,9 @@ void WebDriverService::switchToFrame(RefPtr<JSON::Object>&& parameters, Function
     });
 }
 
-void WebDriverService::switchToParentFrame(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::switchToParentFrame(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §10.6 Switch To Parent Frame.
     // https://www.w3.org/TR/webdriver/#switch-to-parent-frame
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1722,7 +1845,7 @@ void WebDriverService::switchToParentFrame(RefPtr<JSON::Object>&& parameters, Fu
 
 static std::optional<String> findElementOrCompleteWithError(JSON::Object& parameters, Function<void (CommandResult&&)>& completionHandler, Session::ElementIsShadowRoot isShadowRoot = Session::ElementIsShadowRoot::No)
 {
-    auto elementID = parameters.getString(isShadowRoot == Session::ElementIsShadowRoot::Yes ? "shadowId"_s : "elementId"_s);
+    String elementID = parameters.getString(isShadowRoot == Session::ElementIsShadowRoot::Yes ? "shadowId"_s : "elementId"_s);
     if (elementID.isEmpty()) {
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidArgument, "Missing element ID or shadow ID parameter"_s));
         return std::nullopt;
@@ -1767,8 +1890,9 @@ static bool findStrategyAndSelectorOrCompleteWithError(JSON::Object& parameters,
     return true;
 }
 
-void WebDriverService::findElement(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::findElement(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §12.2 Find Element.
     // https://www.w3.org/TR/webdriver/#find-element
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1788,8 +1912,9 @@ void WebDriverService::findElement(RefPtr<JSON::Object>&& parameters, Function<v
     });
 }
 
-void WebDriverService::findElements(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::findElements(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §12.3 Find Elements.
     // https://www.w3.org/TR/webdriver/#find-elements
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1809,8 +1934,9 @@ void WebDriverService::findElements(RefPtr<JSON::Object>&& parameters, Function<
     });
 }
 
-void WebDriverService::findElementFromElement(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::findElementFromElement(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §12.4 Find Element From Element.
     // https://www.w3.org/TR/webdriver/#find-element-from-element
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1826,8 +1952,9 @@ void WebDriverService::findElementFromElement(RefPtr<JSON::Object>&& parameters,
     m_session->findElements(strategy, selector, Session::FindElementsMode::Single, elementID.value(), Session::ElementIsShadowRoot::No, WTF::move(completionHandler));
 }
 
-void WebDriverService::findElementsFromElement(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::findElementsFromElement(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §12.5 Find Elements From Element.
     // https://www.w3.org/TR/webdriver/#find-elements-from-element
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1844,8 +1971,9 @@ void WebDriverService::findElementsFromElement(RefPtr<JSON::Object>&& parameters
     m_session->findElements(strategy, selector, Session::FindElementsMode::Multiple, elementID.value(), Session::ElementIsShadowRoot::No, WTF::move(completionHandler));
 }
 
-void WebDriverService::findElementFromShadowRoot(RefPtr<JSON::Object>&& parameters, Function<void(CommandResult&&)>&& completionHandler)
+void WebDriverService::findElementFromShadowRoot(RefPtr<JSON::Object>&& parametersMoveIn, Function<void(CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
         return;
 
@@ -1860,8 +1988,9 @@ void WebDriverService::findElementFromShadowRoot(RefPtr<JSON::Object>&& paramete
     m_session->findElements(strategy, selector, Session::FindElementsMode::Single, shadowID.value(), Session::ElementIsShadowRoot::Yes, WTF::move(completionHandler));
 }
 
-void WebDriverService::findElementsFromShadowRoot(RefPtr<JSON::Object>&& parameters, Function<void(CommandResult&&)>&& completionHandler)
+void WebDriverService::findElementsFromShadowRoot(RefPtr<JSON::Object>&& parametersMoveIn, Function<void(CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
         return;
 
@@ -1876,8 +2005,9 @@ void WebDriverService::findElementsFromShadowRoot(RefPtr<JSON::Object>&& paramet
     m_session->findElements(strategy, selector, Session::FindElementsMode::Multiple, shadowID.value(), Session::ElementIsShadowRoot::Yes, WTF::move(completionHandler));
 }
 
-void WebDriverService::getActiveElement(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getActiveElement(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §12.6 Get Active Element.
     // https://w3c.github.io/webdriver/webdriver-spec.html#get-active-element
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1893,8 +2023,9 @@ void WebDriverService::getActiveElement(RefPtr<JSON::Object>&& parameters, Funct
     });
 }
 
-void WebDriverService::getElementShadowRoot(RefPtr<JSON::Object>&& parameters, Function<void(CommandResult&&)>&& completionHandler)
+void WebDriverService::getElementShadowRoot(RefPtr<JSON::Object>&& parametersMoveIn, Function<void(CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
         return;
 
@@ -1905,8 +2036,9 @@ void WebDriverService::getElementShadowRoot(RefPtr<JSON::Object>&& parameters, F
     m_session->getElementShadowRoot(elementID.value(), WTF::move(completionHandler));
 }
 
-void WebDriverService::isElementSelected(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::isElementSelected(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §13.1 Is Element Selected.
     // https://www.w3.org/TR/webdriver/#is-element-selected
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1919,8 +2051,9 @@ void WebDriverService::isElementSelected(RefPtr<JSON::Object>&& parameters, Func
     m_session->isElementSelected(elementID.value(), WTF::move(completionHandler));
 }
 
-void WebDriverService::getElementAttribute(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getElementAttribute(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §13.2 Get Element Attribute.
     // https://www.w3.org/TR/webdriver/#get-element-attribute
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1930,7 +2063,7 @@ void WebDriverService::getElementAttribute(RefPtr<JSON::Object>&& parameters, Fu
     if (!elementID)
         return;
 
-    auto attribute = parameters->getString("name"_s);
+    String attribute = parameters->getString("name"_s);
     if (!attribute) {
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidArgument, "Missing attribute name parameter"_s));
         return;
@@ -1939,8 +2072,9 @@ void WebDriverService::getElementAttribute(RefPtr<JSON::Object>&& parameters, Fu
     m_session->getElementAttribute(elementID.value(), attribute, WTF::move(completionHandler));
 }
 
-void WebDriverService::getElementProperty(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getElementProperty(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §13.3 Get Element Property
     // https://w3c.github.io/webdriver/webdriver-spec.html#get-element-property
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1950,7 +2084,7 @@ void WebDriverService::getElementProperty(RefPtr<JSON::Object>&& parameters, Fun
     if (!elementID)
         return;
 
-    auto attribute = parameters->getString("name"_s);
+    String attribute = parameters->getString("name"_s);
     if (!attribute) {
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidArgument, "Missing property name parameter"_s));
         return;
@@ -1959,8 +2093,9 @@ void WebDriverService::getElementProperty(RefPtr<JSON::Object>&& parameters, Fun
     m_session->getElementProperty(elementID.value(), attribute, WTF::move(completionHandler));
 }
 
-void WebDriverService::getElementCSSValue(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getElementCSSValue(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §13.4 Get Element CSS Value
     // https://w3c.github.io/webdriver/webdriver-spec.html#get-element-css-value
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1970,7 +2105,7 @@ void WebDriverService::getElementCSSValue(RefPtr<JSON::Object>&& parameters, Fun
     if (!elementID)
         return;
 
-    auto cssProperty = parameters->getString("name"_s);
+    String cssProperty = parameters->getString("name"_s);
     if (!cssProperty) {
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidArgument, "Missing CSS property name parameter"_s));
         return;
@@ -1979,8 +2114,9 @@ void WebDriverService::getElementCSSValue(RefPtr<JSON::Object>&& parameters, Fun
     m_session->getElementCSSValue(elementID.value(), cssProperty, WTF::move(completionHandler));
 }
 
-void WebDriverService::getElementText(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getElementText(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §13.5 Get Element Text.
     // https://www.w3.org/TR/webdriver/#get-element-text
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -1993,8 +2129,9 @@ void WebDriverService::getElementText(RefPtr<JSON::Object>&& parameters, Functio
     m_session->getElementText(elementID.value(), WTF::move(completionHandler));
 }
 
-void WebDriverService::getElementTagName(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getElementTagName(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §13.6 Get Element Tag Name.
     // https://www.w3.org/TR/webdriver/#get-element-tag-name
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2007,8 +2144,9 @@ void WebDriverService::getElementTagName(RefPtr<JSON::Object>&& parameters, Func
     m_session->getElementTagName(elementID.value(), WTF::move(completionHandler));
 }
 
-void WebDriverService::getElementRect(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getElementRect(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §13.7 Get Element Rect.
     // https://www.w3.org/TR/webdriver/#get-element-rect
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2021,8 +2159,9 @@ void WebDriverService::getElementRect(RefPtr<JSON::Object>&& parameters, Functio
     m_session->getElementRect(elementID.value(), WTF::move(completionHandler));
 }
 
-void WebDriverService::isElementEnabled(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::isElementEnabled(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §13.8 Is Element Enabled.
     // https://www.w3.org/TR/webdriver/#is-element-enabled
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2035,8 +2174,9 @@ void WebDriverService::isElementEnabled(RefPtr<JSON::Object>&& parameters, Funct
     m_session->isElementEnabled(elementID.value(), WTF::move(completionHandler));
 }
 
-void WebDriverService::getComputedRole(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getComputedRole(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §12.4.9 Get Computed Role
     // https://www.w3.org/TR/webdriver/#get-computed-role
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2049,8 +2189,19 @@ void WebDriverService::getComputedRole(RefPtr<JSON::Object>&& parameters, Functi
     m_session->getComputedRole(elementID.value(), WTF::move(completionHandler));
 }
 
-void WebDriverService::getComputedLabel(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::consumeUserActivation(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
 {
+    // consume-user-activation extension command.
+    // https://html.spec.whatwg.org/#user-activation-user-agent-automation
+    if (!findSessionOrCompleteWithError(*RefPtr { WTF::move(parameters) }, completionHandler))
+        return;
+
+    m_session->consumeUserActivation(WTF::move(completionHandler));
+}
+
+void WebDriverService::getComputedLabel(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
+{
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §12.4.10 Get Computed Role
     // https://www.w3.org/TR/webdriver/#get-computed-label
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2063,8 +2214,9 @@ void WebDriverService::getComputedLabel(RefPtr<JSON::Object>&& parameters, Funct
     m_session->getComputedLabel(elementID.value(), WTF::move(completionHandler));
 }
 
-void WebDriverService::isElementDisplayed(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::isElementDisplayed(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §C. Element Displayedness.
     // https://www.w3.org/TR/webdriver/#element-displayedness
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2077,8 +2229,9 @@ void WebDriverService::isElementDisplayed(RefPtr<JSON::Object>&& parameters, Fun
     m_session->isElementDisplayed(elementID.value(), WTF::move(completionHandler));
 }
 
-void WebDriverService::elementClick(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::elementClick(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §14.1 Element Click.
     // https://www.w3.org/TR/webdriver/#element-click
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2091,8 +2244,9 @@ void WebDriverService::elementClick(RefPtr<JSON::Object>&& parameters, Function<
     m_session->elementClick(elementID.value(), WTF::move(completionHandler));
 }
 
-void WebDriverService::elementClear(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::elementClear(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §14.2 Element Clear.
     // https://www.w3.org/TR/webdriver/#element-clear
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2105,8 +2259,9 @@ void WebDriverService::elementClear(RefPtr<JSON::Object>&& parameters, Function<
     m_session->elementClear(elementID.value(), WTF::move(completionHandler));
 }
 
-void WebDriverService::elementSendKeys(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::elementSendKeys(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §14.3 Element Send Keys.
     // https://www.w3.org/TR/webdriver/#element-send-keys
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2116,7 +2271,7 @@ void WebDriverService::elementSendKeys(RefPtr<JSON::Object>&& parameters, Functi
     if (!elementID)
         return;
 
-    auto text = parameters->getString("text"_s);
+    String text = parameters->getString("text"_s);
     if (text.isEmpty()) {
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidArgument, "Missing text parameter"_s));
         return;
@@ -2129,7 +2284,7 @@ void WebDriverService::getPageSource(RefPtr<JSON::Object>&& parameters, Function
 {
     // §15.1 Getting Page Source.
     // https://w3c.github.io/webdriver/webdriver-spec.html#getting-page-source
-    if (!findSessionOrCompleteWithError(*parameters, completionHandler))
+    if (!findSessionOrCompleteWithError(*RefPtr { WTF::move(parameters) }, completionHandler))
         return;
 
     m_session->getPageSource(WTF::move(completionHandler));
@@ -2150,8 +2305,9 @@ static bool findScriptAndArgumentsOrCompleteWithError(JSON::Object& parameters, 
     return true;
 }
 
-void WebDriverService::executeScript(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::executeScript(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §15.2.1 Execute Script.
     // https://www.w3.org/TR/webdriver/#execute-script
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2172,8 +2328,9 @@ void WebDriverService::executeScript(RefPtr<JSON::Object>&& parameters, Function
     });
 }
 
-void WebDriverService::executeAsyncScript(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::executeAsyncScript(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §15.2.2 Execute Async Script.
     // https://www.w3.org/TR/webdriver/#execute-async-script
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2194,8 +2351,9 @@ void WebDriverService::executeAsyncScript(RefPtr<JSON::Object>&& parameters, Fun
     });
 }
 
-void WebDriverService::getAllCookies(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getAllCookies(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §16.1 Get All Cookies.
     // https://w3c.github.io/webdriver/webdriver-spec.html#get-all-cookies
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2211,14 +2369,15 @@ void WebDriverService::getAllCookies(RefPtr<JSON::Object>&& parameters, Function
     });
 }
 
-void WebDriverService::getNamedCookie(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getNamedCookie(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §16.2 Get Named Cookie.
     // https://w3c.github.io/webdriver/webdriver-spec.html#get-named-cookie
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
         return;
 
-    auto name = parameters->getString("name"_s);
+    String name = parameters->getString("name"_s);
     if (!name) {
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidArgument, "Missing cookie name parameter"_s));
         return;
@@ -2247,13 +2406,13 @@ static std::optional<Session::Cookie> deserializeCookie(JSON::Object& cookieObje
         return std::nullopt;
 
     if (auto value = cookieObject.getValue("path"_s)) {
-        auto path = value->asString();
+        String path = value->asString();
         if (!path)
             return std::nullopt;
         cookie.path = path;
     }
     if (auto value = cookieObject.getValue("domain"_s)) {
-        auto domain = value->asString();
+        String domain = value->asString();
         if (!domain)
             return std::nullopt;
         cookie.domain = domain;
@@ -2277,7 +2436,7 @@ static std::optional<Session::Cookie> deserializeCookie(JSON::Object& cookieObje
         cookie.expiry = expiry.value();
     }
     if (auto value = cookieObject.getValue("sameSite"_s)) {
-        auto sameSite = value->asString();
+        String sameSite = value->asString();
         if (sameSite != "None"_s && sameSite != "Lax"_s && sameSite != "Strict"_s)
             return std::nullopt;
         cookie.sameSite = sameSite;
@@ -2286,8 +2445,9 @@ static std::optional<Session::Cookie> deserializeCookie(JSON::Object& cookieObje
     return cookie;
 }
 
-void WebDriverService::addCookie(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::addCookie(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §16.3 Add Cookie.
     // https://w3c.github.io/webdriver/webdriver-spec.html#add-cookie
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2315,14 +2475,15 @@ void WebDriverService::addCookie(RefPtr<JSON::Object>&& parameters, Function<voi
     });
 }
 
-void WebDriverService::deleteCookie(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::deleteCookie(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §16.4 Delete Cookie.
     // https://w3c.github.io/webdriver/webdriver-spec.html#delete-cookie
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
         return;
 
-    auto name = parameters->getString("name"_s);
+    String name = parameters->getString("name"_s);
     if (!name) {
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidArgument, "Missing cookie name parameter"_s));
         return;
@@ -2338,8 +2499,9 @@ void WebDriverService::deleteCookie(RefPtr<JSON::Object>&& parameters, Function<
     });
 }
 
-void WebDriverService::deleteAllCookies(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::deleteAllCookies(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §16.5 Delete All Cookies.
     // https://w3c.github.io/webdriver/webdriver-spec.html#delete-all-cookies
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2415,7 +2577,7 @@ static std::optional<Action> processKeyAction(const String& id, JSON::Object& ac
             errorMessage = String("The 'value' parameter for the key up/down action is missing "_s);
             return std::nullopt;
         }
-        auto key = keyValue->asString();
+        String key = keyValue->asString();
         if (key.isEmpty()) {
             errorMessage = String("The 'value' parameter for the key up/down action is invalid"_s);
             return std::nullopt;
@@ -2466,14 +2628,14 @@ static bool processPointerMoveAction(JSON::Object& actionItem, Action& action, s
 
     if (auto originValue = actionItem.getValue("origin"_s)) {
         if (auto originObject = originValue->asObject()) {
-            auto elementID = originObject->getString(Session::webElementIdentifier());
+            String elementID = originObject->getString(Session::webElementIdentifier());
             if (!elementID) {
                 errorMessage = String("The 'origin' parameter for the action is not a valid web element object"_s);
                 return false;
             }
             action.origin = PointerOrigin { PointerOrigin::Type::Element, elementID };
         } else {
-            auto origin = originValue->asString();
+            String origin = originValue->asString();
             if (origin == "viewport"_s)
                 action.origin = PointerOrigin { PointerOrigin::Type::Viewport, std::nullopt };
             else if (origin == "pointer"_s)
@@ -2508,6 +2670,44 @@ static bool processPointerMoveAction(JSON::Object& actionItem, Action& action, s
     } else {
         errorMessage = String("The 'y' parameter for the action is missing"_s);
         return false;
+    }
+
+    return true;
+}
+
+static bool processPointerProperties(JSON::Object& actionItem, std::optional<String>& errorMessage)
+{
+    // https://www.w3.org/TR/webdriver2/#dfn-process-a-pointer-up-or-pointer-down-action
+    // https://www.w3.org/TR/webdriver2/#dfn-process-a-pointer-move-action
+    // FIXME: Store these in the action and dispatch them with the events, https://bugs.webkit.org/show_bug.cgi?id=270895
+    struct Property {
+        ASCIILiteral name;
+        double minAllowed;
+        double maxAllowed;
+        bool isInteger;
+    };
+    static const std::array properties {
+        Property { "width"_s, 0, std::numeric_limits<double>::max(), false },
+        Property { "height"_s, 0, std::numeric_limits<double>::max(), false },
+        Property { "pressure"_s, 0, 1, false },
+        Property { "tangentialPressure"_s, -1, 1, false },
+        Property { "tiltX"_s, -90, 90, true },
+        Property { "tiltY"_s, -90, 90, true },
+        Property { "twist"_s, 0, 359, true },
+        Property { "altitudeAngle"_s, 0, std::numbers::pi / 2, false },
+        Property { "azimuthAngle"_s, 0, 2 * std::numbers::pi, false },
+    };
+
+    for (auto& property : properties) {
+        auto value = actionItem.getValue(property.name);
+        if (!value)
+            continue;
+
+        auto number = valueAsNumberInRange(*value, property.minAllowed, property.maxAllowed);
+        if (!number || (property.isInteger && number.value() != std::floor(number.value()))) {
+            errorMessage = makeString("The '"_s, property.name, "' parameter for the pointer action is invalid"_s);
+            return false;
+        }
     }
 
     return true;
@@ -2553,10 +2753,14 @@ static std::optional<Action> processPointerAction(const String& id, PointerParam
             return std::nullopt;
         }
         action.button = actionMouseButton(button.value());
+        if (!processPointerProperties(actionItem, errorMessage))
+            return std::nullopt;
         break;
     }
     case Action::Subtype::PointerMove:
         if (!processPointerMoveAction(actionItem, action, errorMessage))
+            return std::nullopt;
+        if (!processPointerProperties(actionItem, errorMessage))
             return std::nullopt;
         break;
     case Action::Subtype::PointerCancel:
@@ -2644,10 +2848,11 @@ static std::optional<PointerParameters> processPointerParameters(JSON::Object& a
         return std::nullopt;
     }
 
-    auto pointerType = parametersData->getString("pointerType"_s);
-    if (!pointerType)
+    auto pointerTypeValue = parametersData->getValue("pointerType"_s);
+    if (!pointerTypeValue)
         return parameters;
 
+    String pointerType = pointerTypeValue->asString();
     if (pointerType == "mouse"_s)
         parameters.pointerType = PointerType::Mouse;
     else if (pointerType == "pen"_s)
@@ -2685,7 +2890,7 @@ static std::optional<Vector<Action>> processInputActionSequence(Session& session
         return std::nullopt;
     }
 
-    auto id = actionSequence->getString("id"_s);
+    String id = actionSequence->getString("id"_s);
     if (!id) {
         errorMessage = String("The 'id' parameter in the action sequence is invalid or missing"_s);
         return std::nullopt;
@@ -2745,8 +2950,9 @@ static std::optional<Vector<Action>> processInputActionSequence(Session& session
     return actions;
 }
 
-void WebDriverService::performActions(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::performActions(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §17.5 Perform Actions.
     // https://w3c.github.io/webdriver/webdriver-spec.html#perform-actions
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2782,14 +2988,15 @@ void WebDriverService::releaseActions(RefPtr<JSON::Object>&& parameters, Functio
 {
     // §17.5 Release Actions.
     // https://w3c.github.io/webdriver/webdriver-spec.html#release-actions
-    if (!findSessionOrCompleteWithError(*parameters, completionHandler))
+    if (!findSessionOrCompleteWithError(*RefPtr { WTF::move(parameters) }, completionHandler))
         return;
 
     m_session->releaseActions(WTF::move(completionHandler));
 }
 
-void WebDriverService::dismissAlert(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::dismissAlert(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §18.1 Dismiss Alert.
     // https://w3c.github.io/webdriver/webdriver-spec.html#dismiss-alert
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2805,8 +3012,9 @@ void WebDriverService::dismissAlert(RefPtr<JSON::Object>&& parameters, Function<
     });
 }
 
-void WebDriverService::acceptAlert(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::acceptAlert(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §18.2 Accept Alert.
     // https://w3c.github.io/webdriver/webdriver-spec.html#accept-alert
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2822,8 +3030,9 @@ void WebDriverService::acceptAlert(RefPtr<JSON::Object>&& parameters, Function<v
     });
 }
 
-void WebDriverService::getAlertText(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::getAlertText(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §18.3 Get Alert Text.
     // https://w3c.github.io/webdriver/webdriver-spec.html#get-alert-text
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2839,14 +3048,15 @@ void WebDriverService::getAlertText(RefPtr<JSON::Object>&& parameters, Function<
     });
 }
 
-void WebDriverService::sendAlertText(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::sendAlertText(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §18.4 Send Alert Text.
     // https://w3c.github.io/webdriver/webdriver-spec.html#send-alert-text
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
         return;
 
-    auto text = parameters->getString("text"_s);
+    String text = parameters->getString("text"_s);
     if (!text) {
         completionHandler(CommandResult::fail(CommandResult::ErrorCode::InvalidArgument, "Missing text parameter"_s));
         return;
@@ -2862,8 +3072,9 @@ void WebDriverService::sendAlertText(RefPtr<JSON::Object>&& parameters, Function
     });
 }
 
-void WebDriverService::takeScreenshot(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::takeScreenshot(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §19.1 Take Screenshot.
     // https://w3c.github.io/webdriver/webdriver-spec.html#take-screenshot
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2879,8 +3090,9 @@ void WebDriverService::takeScreenshot(RefPtr<JSON::Object>&& parameters, Functio
     });
 }
 
-void WebDriverService::takeElementScreenshot(RefPtr<JSON::Object>&& parameters, Function<void (CommandResult&&)>&& completionHandler)
+void WebDriverService::takeElementScreenshot(RefPtr<JSON::Object>&& parametersMoveIn, Function<void (CommandResult&&)>&& completionHandler)
 {
+    const RefPtr parameters = WTF::move(parametersMoveIn);
     // §19.2 Take Element Screenshot.
     // https://w3c.github.io/webdriver/webdriver-spec.html#take-element-screenshot
     if (!findSessionOrCompleteWithError(*parameters, completionHandler))
@@ -2903,6 +3115,7 @@ void WebDriverService::takeElementScreenshot(RefPtr<JSON::Object>&& parameters, 
 #if ENABLE(WEBDRIVER_BIDI)
 void WebDriverService::bidiSessionStatus(unsigned id, RefPtr<JSON::Object>&&, Function<void(WebSocketMessageHandler::Message&&)>&& completionHandler)
 {
+    discardSessionIfDisconnected();
     auto result = JSON::Object::create();
     bool ready = !m_session;
     result->setBoolean("ready"_s, ready);
@@ -2914,24 +3127,38 @@ void WebDriverService::bidiSessionStatus(unsigned id, RefPtr<JSON::Object>&&, Fu
     completionHandler(WebSocketMessageHandler::Message::reply("success"_s, id, WTF::move(result)));
 }
 
+void WebDriverService::bidiSessionEnd(unsigned id, RefPtr<JSON::Object>&&, Function<void(WebSocketMessageHandler::Message&&)>&& completionHandler)
+{
+    if (!m_session) {
+        completionHandler(WebSocketMessageHandler::Message::fail(CommandResult::ErrorCode::InvalidSessionID, std::nullopt, "No active session associated with this connection"_s, id));
+        return;
+    }
+
+    // The reply is queued before the close handshake starts.
+    completionHandler(WebSocketMessageHandler::Message::reply("success"_s, id, JSON::Object::create()));
+
+    auto session = takeSession();
+    session->close([session](CommandResult&& result) {
+        if (result.isError()) {
+            auto errorMessage = result.errorMessage().value_or(emptyString());
+            RELEASE_LOG_ERROR(WebDriverBiDi, "Failed to clean up session %s after session.end: %s (%s)", session->id(), result.errorString(), errorMessage);
+        }
+    });
+}
+
 void WebDriverService::clientDisconnected(const WebSocketMessageHandler::Connection& connection)
 {
     // https://w3c.github.io/webdriver-bidi/#handle-a-connection-closing
-    if (m_bidiServer->sessionID(connection) == m_session->id())
-        m_bidiServer->removeConnection(connection);
-    else if (m_bidiServer->isStaticConnection(connection))
+    if (m_bidiServer->isStaticConnection(connection))
         m_bidiServer->removeStaticConnection(connection);
+    else
+        m_bidiServer->removeConnection(connection);
     // Note from spec: This does not end any session.
 }
 
 void WebDriverService::onBrowserTerminated(const String& sessionID)
 {
-    if (m_session && m_session->id() == sessionID) {
-        auto connection = m_bidiServer->connection(sessionID);
-        m_bidiServer->disconnectSession(sessionID);
-        if (connection)
-            clientDisconnected(*connection);
-    }
+    m_bidiServer->disconnectSession(sessionID);
 }
 
 #endif // ENABLE(WEBDRIVER_BIDI)

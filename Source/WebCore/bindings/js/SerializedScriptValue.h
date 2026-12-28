@@ -30,6 +30,7 @@
 #include <JavaScriptCore/JSCJSValue.h>
 #include <JavaScriptCore/StructuredCloneTags.h>
 #include <WebCore/FileSystemHandleGlobalIdentifier.h>
+#include <WebCore/ImageBufferTransferIdentifier.h>
 #include <wtf/ThreadSafeRefCounted.h>
 #include <wtf/text/WTFString.h>
 
@@ -41,10 +42,10 @@ template<typename> struct ArgumentCoder;
 }
 
 #if ENABLE(WEBASSEMBLY)
-namespace JSC { namespace Wasm {
+namespace JSC::Wasm {
 class Module;
 class MemoryHandle;
-} }
+}
 #endif
 
 namespace JSC {
@@ -74,6 +75,8 @@ template<typename> class ExceptionOr;
 enum class SerializationErrorMode : bool { NonThrowing, Throwing };
 enum class SerializationContext : bool { Default, CloneAcrossWorlds };
 enum class SerializationForStorage : bool { No, Yes };
+// Yes makes the wire bytes refer to a side table of Strings instead of embedding characters, so the result can only be deserialized in the creating process.
+enum class SerializationStringSharing : bool { No, Yes };
 
 using JSC::ErrorInformation;
 using JSC::extractErrorInformationFromErrorInstance;
@@ -82,8 +85,8 @@ DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER(SerializedScriptValue);
 class SerializedScriptValue : public ThreadSafeRefCounted<SerializedScriptValue> {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(SerializedScriptValue, SerializedScriptValue);
 public:
-    WEBCORE_EXPORT static ExceptionOr<Ref<SerializedScriptValue>> create(JSC::JSGlobalObject&, JSC::JSValue, Vector<JSC::Strong<JSC::JSObject>>&& transfer, Vector<Ref<MessagePort>>&, SerializationForStorage, SerializationContext = SerializationContext::Default);
-    WEBCORE_EXPORT static RefPtr<SerializedScriptValue> create(JSC::JSGlobalObject&, JSC::JSValue, SerializationForStorage, SerializationErrorMode = SerializationErrorMode::Throwing, SerializationContext = SerializationContext::Default);
+    WEBCORE_EXPORT static ExceptionOr<Ref<SerializedScriptValue>> create(JSC::JSGlobalObject&, JSC::JSValue, Vector<JSC::Strong<JSC::JSObject>>&& transfer, Vector<Ref<MessagePort>>&, SerializationForStorage, SerializationContext = SerializationContext::Default, SerializationStringSharing = SerializationStringSharing::No);
+    WEBCORE_EXPORT static RefPtr<SerializedScriptValue> create(JSC::JSGlobalObject&, JSC::JSValue, SerializationForStorage, SerializationErrorMode = SerializationErrorMode::Throwing, SerializationContext = SerializationContext::Default, SerializationStringSharing = SerializationStringSharing::No);
     WEBCORE_EXPORT static RefPtr<SerializedScriptValue> convert(JSC::JSGlobalObject&, JSC::JSValue);
 
     WEBCORE_EXPORT static RefPtr<SerializedScriptValue> create(StringView);
@@ -101,35 +104,40 @@ public:
     WEBCORE_EXPORT JSValueRef deserialize(JSContextRef, JSValueRef* exception);
     WEBCORE_EXPORT static Vector<uint8_t> serializeCryptoKey(const WebCore::CryptoKey&);
 
-    WEBCORE_EXPORT bool hasBlobURLs() const;
+    NODELETE WEBCORE_EXPORT bool hasBlobURLs() const;
 
-    Vector<String> blobURLs() const;
+    WEBCORE_EXPORT Vector<String> blobURLs() const;
     WEBCORE_EXPORT Vector<URLKeepingBlobAlive> blobHandles() const;
     Vector<FileSystemHandleGlobalIdentifier> fileSystemHandleGlobalIdentifiers() const;
     void writeBlobsToDiskForIndexedDB(bool isEphemeral, CompletionHandler<void(IDBValue&&)>&&);
     IDBValue writeBlobsToDiskForIndexedDBSynchronously(bool isEphemeral, JSC::VM&);
     WEBCORE_EXPORT static Ref<SerializedScriptValue> createFromWireBytes(Vector<uint8_t>&&);
-    WEBCORE_EXPORT const Vector<uint8_t>& wireBytes() const LIFETIME_BOUND;
+    NODELETE WEBCORE_EXPORT const Vector<uint8_t>& wireBytes() const LIFETIME_BOUND;
 
-    WEBCORE_EXPORT size_t memoryCost() const;
+    NODELETE WEBCORE_EXPORT size_t memoryCost() const;
 
     using NonSerializedDataToken = WebCore::NonSerializedDataToken;
 
-    WEBCORE_EXPORT std::unique_ptr<Vector<JSC::ArrayBufferContents>>& sharedBufferContentsArray();
-    WEBCORE_EXPORT std::optional<NonSerializedDataToken> nonSerializedDataToken() const;
-    WEBCORE_EXPORT void setNonSerializedDataToken(std::optional<NonSerializedDataToken>);
+    // Must be called before encoding for a cross-process send. The returned identifiers let the
+    // process brokering delivery hand ownership to the recipient.
+    WEBCORE_EXPORT Vector<ImageBufferTransferIdentifier> sinkBuffersIntoTransferHandles();
+    WEBCORE_EXPORT Vector<ImageBufferTransferIdentifier> transferredImageBufferIdentifiers() const;
+
+    NODELETE WEBCORE_EXPORT std::unique_ptr<Vector<JSC::ArrayBufferContents>>& sharedBufferContentsArray();
+    NODELETE WEBCORE_EXPORT std::optional<NonSerializedDataToken> nonSerializedDataToken() const;
+    NODELETE WEBCORE_EXPORT void setNonSerializedDataToken(std::optional<NonSerializedDataToken>);
 
     WEBCORE_EXPORT ~SerializedScriptValue();
 
     enum class DeserializationBehavior : uint8_t { Fail, Succeed, LegacyMapToNull, LegacyMapToUndefined, LegacyMapToEmptyObject };
-    WEBCORE_EXPORT static DeserializationBehavior NODELETE deserializationBehavior(JSC::JSObject&);
+    NODELETE WEBCORE_EXPORT static DeserializationBehavior deserializationBehavior(JSC::JSObject&);
 
     WEBCORE_EXPORT Ref<SerializedScriptValue> clone() const;
 
 private:
     friend struct IPC::ArgumentCoder<SerializedScriptValue>;
 
-    static ExceptionOr<Ref<SerializedScriptValue>> create(JSC::JSGlobalObject&, JSC::JSValue, Vector<JSC::Strong<JSC::JSObject>>&& transfer, Vector<Ref<MessagePort>>&, SerializationForStorage, SerializationErrorMode, SerializationContext);
+    static ExceptionOr<Ref<SerializedScriptValue>> create(JSC::JSGlobalObject&, JSC::JSValue, Vector<JSC::Strong<JSC::JSObject>>&& transfer, Vector<Ref<MessagePort>>&, SerializationForStorage, SerializationErrorMode, SerializationContext, SerializationStringSharing);
 
     size_t computeMemoryCost() const;
 
@@ -148,7 +156,7 @@ private:
 
     WEBCORE_EXPORT explicit SerializedScriptValue(Internals&&);
 
-    std::unique_ptr<Internals> m_internals;
+    const std::unique_ptr<Internals> m_internals;
 };
 
 }

@@ -45,8 +45,8 @@ struct ZoomFactor;
 // https://drafts.fxtf.org/filter-effects/#funcdef-filter-drop-shadow
 struct DropShadow {
     Color color;
-    SpaceSeparatedPoint<Length<CSS::AllUnzoomed>> location;
-    Length<CSS::NonnegativeUnzoomed> stdDeviation;
+    SpaceSeparatedPoint<Length<>> location;
+    Length<CSS::Nonnegative> stdDeviation;
 
     static DropShadow passthroughForInterpolation();
 
@@ -60,9 +60,9 @@ struct DropShadow {
 
     bool operator==(const DropShadow&) const = default;
 };
-using DropShadowFunction = FunctionNotation<CSSValueDropShadow, DropShadow>;
+using DropShadowFunction = FunctionNotation<CSSValueID::DropShadow, DropShadow>;
 
-template<size_t I> const auto& get(const DropShadow& value)
+template<size_t I> const auto& get(const DropShadow& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.color;

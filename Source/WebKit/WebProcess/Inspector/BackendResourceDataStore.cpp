@@ -28,9 +28,13 @@
 
 #include <WebCore/CertificateInfo.h>
 #include <WebCore/HTTPHeaderNames.h>
+#include <WebCore/HTTPStatusCodes.h>
 #include <WebCore/InspectorResourceUtilities.h>
 #include <WebCore/ResourceResponse.h>
+#include <WebCore/WebCorePersistentCoders.h>
+#include <utility>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/persistence/PersistentEncoder.h>
 #include <wtf/text/Base64.h>
 
 namespace WebKit {
@@ -141,14 +145,13 @@ BackendResourceDataStore::ResourceData* BackendResourceDataStore::resourceDataFo
 
 void BackendResourceDataStore::ensureNoDataForId(ResourceLoaderIdentifier resourceID)
 {
-    auto it = m_resourceDataMap.find(resourceID);
-    if (it == m_resourceDataMap.end())
+    auto takenResourceData = m_resourceDataMap.takeOptional(resourceID);
+    if (!takenResourceData)
         return;
 
-    ResourceData& resourceData = it->value.get();
+    ResourceData& resourceData = takenResourceData->get();
     if (resourceData.hasContent() || resourceData.hasData())
         m_contentSize -= resourceData.evictContent();
-    m_resourceDataMap.remove(it);
 }
 
 bool BackendResourceDataStore::ensureFreeSpace(size_t size)
@@ -165,11 +168,12 @@ bool BackendResourceDataStore::ensureFreeSpace(size_t size)
     return true;
 }
 
-void BackendResourceDataStore::resourceCreated(ResourceLoaderIdentifier resourceID, FrameIdentifier frameID, Inspector::ResourceType type)
+void BackendResourceDataStore::resourceCreated(ResourceLoaderIdentifier resourceID, FrameIdentifier frameID, const String& loaderID, Inspector::ResourceType type)
 {
     ensureNoDataForId(resourceID);
     auto entry = makeUniqueRef<ResourceData>(resourceID, type);
     entry->setFrameID(frameID);
+    entry->setLoaderID(loaderID);
     m_resourceDataMap.set(resourceID, WTF::move(entry));
 }
 
@@ -255,35 +259,48 @@ BackendResourceDataStore::ResourceData const* BackendResourceDataStore::maybeAdd
     return resourceData;
 }
 
-void BackendResourceDataStore::maybeDecodeDataToContent(ResourceLoaderIdentifier resourceID)
+void BackendResourceDataStore::decodeDataToContent(ResourceLoaderIdentifier resourceID, ResourceData& resourceData)
+{
+    if (!resourceData.hasData())
+        return;
+
+    // Do not evict this entry while its decoded size is not yet accounted for.
+    m_resourceIdsDeque.remove(resourceID);
+    m_contentSize -= resourceData.dataLength();
+
+    resourceData.decodeDataToContent();
+    auto decodedByteCount = resourceData.content().sizeInBytes();
+    if (decodedByteCount > m_settings.maximumSingleResourceContentSize) {
+        resourceData.evictContent();
+        return;
+    }
+
+    if (ensureFreeSpace(decodedByteCount) && !resourceData.isContentEvicted()) {
+        m_resourceIdsDeque.appendOrMoveToLast(resourceID);
+        m_contentSize += decodedByteCount;
+    } else
+        resourceData.evictContent();
+}
+
+void BackendResourceDataStore::loadingFinished(ResourceLoaderIdentifier resourceID)
+{
+    ResourceData* resourceData = resourceDataForId(resourceID);
+    if (!resourceData || resourceData->loadState() != ResourceData::LoadState::Loading)
+        return;
+
+    resourceData->m_loadState = ResourceData::LoadState::Finished;
+    decodeDataToContent(resourceID, *resourceData);
+}
+
+void BackendResourceDataStore::loadingFailed(ResourceLoaderIdentifier resourceID)
 {
     ResourceData* resourceData = resourceDataForId(resourceID);
     if (!resourceData)
         return;
 
-    if (!resourceData->hasData())
-        return;
-
-    auto rawByteCount = resourceData->dataLength();
-    m_contentSize -= rawByteCount;
-
-    resourceData->decodeDataToContent();
-    auto decodedByteCount = resourceData->content().sizeInBytes();
-    if (decodedByteCount > m_settings.maximumSingleResourceContentSize) {
-        resourceData->evictContent();
-        return;
-    }
-
-    // Add the decoded size to m_contentSize before calling ensureFreeSpace so that
-    // if ensureFreeSpace evicts THIS resource, the accounting remains consistent.
-    // ensureFreeSpace(0) triggers eviction when m_contentSize exceeds the limit.
-    m_contentSize += decodedByteCount;
-    ensureFreeSpace(0);
-    // If we were evicted by ensureFreeSpace, m_contentSize was already adjusted.
-    if (resourceData->isContentEvicted())
-        m_contentSize -= decodedByteCount;
-    else
-        m_resourceIdsDeque.appendOrMoveToLast(resourceID);
+    resourceData->m_loadState = ResourceData::LoadState::Failed;
+    // Decode the partial body because the store has no `CachedResource` to read it from later.
+    decodeDataToContent(resourceID, *resourceData);
 }
 
 void BackendResourceDataStore::addResourceSharedBuffer(ResourceLoaderIdentifier resourceID, RefPtr<FragmentedSharedBuffer>&& buffer, const String& textEncodingName)
@@ -300,21 +317,50 @@ BackendResourceDataStore::ResourceData const* BackendResourceDataStore::data(Res
     return resourceDataForId(resourceID);
 }
 
-void BackendResourceDataStore::clear()
+BackendResourceDataStore::ResourceData const* BackendResourceDataStore::dataForURL(const String& url)
 {
-    m_resourceDataMap.clear();
-    m_resourceIdsDeque.clear();
-    m_contentSize = 0;
+    if (url.isNull())
+        return nullptr;
+
+    ResourceData const* mostRecentResourceData = nullptr;
+    for (auto& entry : m_resourceDataMap.values()) {
+        auto& resourceData = entry.get();
+        if (resourceData.loadState() != ResourceData::LoadState::Finished)
+            continue;
+
+        if (resourceData.url() == url && resourceData.httpStatusCode() != httpStatus304NotModified && (!mostRecentResourceData || resourceData.m_responseTimestamp > mostRecentResourceData->m_responseTimestamp))
+            mostRecentResourceData = &resourceData;
+    }
+    return mostRecentResourceData;
 }
 
-Expected<std::tuple<String, bool>, String> BackendResourceDataStore::getResponseBody(ResourceLoaderIdentifier resourceID)
+void BackendResourceDataStore::clear(std::optional<String> preservedLoaderID)
+{
+    if (!preservedLoaderID) {
+        m_resourceDataMap.clear();
+        m_resourceIdsDeque.clear();
+        m_contentSize = 0;
+        return;
+    }
+
+    m_resourceDataMap.removeIf([&](auto& entry) {
+        auto& resourceData = entry.value.get();
+        if (resourceData.loaderID() == *preservedLoaderID)
+            return false;
+        m_contentSize -= resourceData.evictContent();
+        m_resourceIdsDeque.remove(entry.key);
+        return true;
+    });
+}
+
+std::expected<std::pair<String, bool>, String> BackendResourceDataStore::getResponseBody(ResourceLoaderIdentifier resourceID)
 {
     ResourceData const* resourceData = data(resourceID);
     if (!resourceData)
         return makeUnexpected("Missing resource for given requestId"_s);
 
     if (resourceData->hasContent())
-        return std::tuple<String, bool> { resourceData->content(), resourceData->base64Encoded() };
+        return std::pair<String, bool> { resourceData->content(), resourceData->base64Encoded() };
 
     if (resourceData->isContentEvicted())
         return makeUnexpected("Resource content was evicted from inspector cache"_s);
@@ -322,10 +368,25 @@ Expected<std::tuple<String, bool>, String> BackendResourceDataStore::getResponse
     if (resourceData->buffer() && !resourceData->textEncodingName().isNull()) {
         String body;
         if (ResourceUtilities::sharedBufferContent(resourceData->buffer(), resourceData->textEncodingName(), false, &body))
-            return std::tuple<String, bool> { body, false };
+            return std::pair<String, bool> { body, false };
     }
 
     return makeUnexpected("Missing content of resource for given requestId"_s);
+}
+
+std::expected<String, String> BackendResourceDataStore::getSerializedCertificate(ResourceLoaderIdentifier resourceID)
+{
+    ResourceData const* resourceData = data(resourceID);
+    if (!resourceData)
+        return makeUnexpected("Missing resource for given requestId"_s);
+
+    auto* certificateInfo = resourceData->certificateInfo();
+    if (!certificateInfo || certificateInfo->isEmpty())
+        return makeUnexpected("Missing certificate of resource for given requestId"_s);
+
+    WTF::Persistence::Encoder encoder;
+    WTF::Persistence::Coder<CertificateInfo>::encodeForPersistence(encoder, *certificateInfo);
+    return base64EncodeToString(encoder.span());
 }
 
 } // namespace WebKit

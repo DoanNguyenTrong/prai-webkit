@@ -25,19 +25,14 @@
 
 #pragma once
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
-#include <WebCore/WebGPUIntegralTypes.h>
-#include <optional>
+#include <WebCore/WebGPUCppAPI.h>
 
 namespace WebKit::WebGPU {
 
-struct MultisampleState {
-    WebCore::WebGPU::Size32 count { 1 };
-    WebCore::WebGPU::SampleMask mask { 0xFFFFFFFF };
-    bool alphaToCoverageEnabled { false };
-};
+using MultisampleState = ::WebGPU::MultisampleState;
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

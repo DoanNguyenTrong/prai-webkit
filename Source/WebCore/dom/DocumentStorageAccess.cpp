@@ -28,12 +28,10 @@
 
 #include "Chrome.h"
 #include "ChromeClient.h"
-#include "DocumentEventLoop.h"
 #include "DocumentPage.h"
 #include "DocumentQuirks.h"
 #include "DocumentSecurityOrigin.h"
 #include "DocumentView.h"
-#include "EventLoop.h"
 #include "FrameDestructionObserverInlines.h"
 #include "FrameInlines.h"
 #include "FrameLoader.h"
@@ -41,7 +39,6 @@
 #include "JSDOMPromiseDeferred.h"
 #include "LocalFrame.h"
 #include "LocalFrameLoaderClient.h"
-#include "NetworkStorageSession.h"
 #include "Page.h"
 #include "RegistrableDomain.h"
 #include "SecurityOrigin.h"
@@ -75,8 +72,9 @@ DocumentStorageAccess* DocumentStorageAccess::from(Document& document)
     return downcast<DocumentStorageAccess>(Supplement<Document>::from(&document, supplementName()));
 }
 
-void DocumentStorageAccess::hasStorageAccess(Document& document, Ref<DeferredPromise>&& promise)
+void DocumentStorageAccess::hasStorageAccess(Document& document, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     RefPtr storageAccess = DocumentStorageAccess::from(document);
     if (!storageAccess) {
         promise->reject(ExceptionCode::InvalidStateError);
@@ -122,8 +120,9 @@ std::optional<bool> DocumentStorageAccess::hasStorageAccessQuickCheck()
     return std::nullopt;
 }
 
-void DocumentStorageAccess::hasStorageAccess(Ref<DeferredPromise>&& promise)
+void DocumentStorageAccess::hasStorageAccess(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     Ref document = m_document.get();
     if (!document->isFullyActive()) {
         promise->reject(ExceptionCode::InvalidStateError);
@@ -170,8 +169,9 @@ bool DocumentStorageAccess::hasStorageAccessForDocumentQuirk(Document& document)
     return false;
 }
 
-void DocumentStorageAccess::requestStorageAccess(Document& document, Ref<DeferredPromise>&& promise)
+void DocumentStorageAccess::requestStorageAccess(Document& document, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     RefPtr storageAccess = DocumentStorageAccess::from(document);
     if (!storageAccess) {
         promise->reject(ExceptionCode::InvalidStateError);
@@ -207,8 +207,9 @@ std::optional<StorageAccessQuickResult> DocumentStorageAccess::requestStorageAcc
     return std::nullopt;
 }
 
-void DocumentStorageAccess::requestStorageAccess(Ref<DeferredPromise>&& promise)
+void DocumentStorageAccess::requestStorageAccess(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     Ref document = m_document.get();
     if (!document->isFullyActive()) {
         promise->reject(ExceptionCode::InvalidStateError);
@@ -258,7 +259,7 @@ void DocumentStorageAccess::requestStorageAccess(Ref<DeferredPromise>&& promise)
 
         Ref document = protectedThis->m_document.get();
         if (shouldPreserveUserGesture) {
-            protect(document->eventLoop())->queueMicrotask(document->vm(), [weakThis] {
+            document->queueMicrotask([weakThis] {
                 if (RefPtr protectedThis = weakThis.get())
                     protectedThis->enableTemporaryTimeUserGesture();
             });
@@ -283,7 +284,7 @@ void DocumentStorageAccess::requestStorageAccess(Ref<DeferredPromise>&& promise)
         }
 
         if (shouldPreserveUserGesture) {
-            protect(document->eventLoop())->queueMicrotask(document->vm(), [weakThis] {
+            document->queueMicrotask([weakThis] {
                 if (RefPtr protectedThis = weakThis.get())
                     protectedThis->consumeTemporaryTimeUserGesture();
             });
@@ -361,7 +362,7 @@ void DocumentStorageAccess::requestStorageAccessQuirk(RegistrableDomain&& reques
         bool shouldPreserveUserGesture = result.wasGranted == StorageAccessWasGranted::Yes || result.promptWasShown == StorageAccessPromptWasShown::No;
 
         if (shouldPreserveUserGesture) {
-            protect(document->eventLoop())->queueMicrotask(document->vm(), [weakThis] {
+            document->queueMicrotask([weakThis] {
                 if (RefPtr protectedThis = weakThis.get())
                     protectedThis->enableTemporaryTimeUserGesture();
             });
@@ -379,7 +380,7 @@ void DocumentStorageAccess::requestStorageAccessQuirk(RegistrableDomain&& reques
         }
 
         if (shouldPreserveUserGesture) {
-            protect(document->eventLoop())->queueMicrotask(document->vm(), [weakThis] {
+            document->queueMicrotask([weakThis] {
                 if (RefPtr protectedThis = weakThis.get())
                     protectedThis->consumeTemporaryTimeUserGesture();
             });

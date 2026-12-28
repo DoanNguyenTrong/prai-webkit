@@ -67,14 +67,19 @@
 #import "_WKWebAuthenticationPanelInternal.h"
 #import <AVFoundation/AVCaptureDevice.h>
 #import <AVFoundation/AVMediaFormat.h>
+#import <WebCore/AccuracyMode.h>
 #import <WebCore/AutoplayEvent.h>
 #import <WebCore/DataDetection.h>
 #import <WebCore/FontAttributes.h>
+#import <WebCore/IPAddressSpace.h>
 #import <WebCore/SecurityOrigin.h>
+#import <WebCore/StorageAccessQuirks.h>
 #import <WebCore/XRGPUProjectionLayerInit.h>
 #import <wtf/BlockPtr.h>
+#import <wtf/Borrow.h>
 #import <wtf/TZoneMallocInlines.h>
 #import <wtf/URL.h>
+#import <wtf/cf/TypeCastsCF.h>
 #import <wtf/cocoa/VectorCocoa.h>
 
 #if PLATFORM(IOS_FAMILY)
@@ -102,12 +107,12 @@ UIDelegate::~UIDelegate() = default;
 
 void UIDelegate::ref() const
 {
-    SUPPRESS_UNRETAINED_ARG [m_webView retain];
+    safeCFRetain(bridgeCFCast(m_webView.get()));
 }
 
 void UIDelegate::deref() const
 {
-    SUPPRESS_UNRETAINED_ARG [m_webView release];
+    safeCFRelease(bridgeCFCast(m_webView.get()));
 }
 
 #if ENABLE(CONTEXT_MENUS)
@@ -138,7 +143,8 @@ void UIDelegate::setDelegate(id<WKUIDelegate> delegate)
     m_delegateMethods.webViewRunJavaScriptTextInputPanelWithPromptDefaultTextInitiatedByFrameCompletionHandler = [delegate respondsToSelector:@selector(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:)];
     m_delegateMethods.webViewRequestStorageAccessPanelUnderFirstPartyCompletionHandler = [delegate respondsToSelector:@selector(_webView:requestStorageAccessPanelForDomain:underCurrentDomain:completionHandler:)];
     m_delegateMethods.webViewRequestStorageAccessPanelForDomainUnderCurrentDomainForQuirkDomainsCompletionHandler = [delegate respondsToSelector:@selector(_webView:requestStorageAccessPanelForDomain:underCurrentDomain:forQuirkDomains:completionHandler:)];
-    m_delegateMethods.webViewRunBeforeUnloadConfirmPanelWithMessageInitiatedByFrameCompletionHandler = [delegate respondsToSelector:@selector(_webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:completionHandler:)];
+    m_delegateMethods.webViewRunBeforeUnloadConfirmPanelWithMessageInitiatedByFrameCompletionHandler = [delegate respondsToSelector:@selector(webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:completionHandler:)];
+    m_delegateMethods.webViewRunBeforeUnloadConfirmPanelWithMessageInitiatedByFrameCompletionHandlerSPI = [delegate respondsToSelector:@selector(_webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:completionHandler:)];
     m_delegateMethods.webViewRequestGeolocationPermissionForOriginDecisionHandlerSPI = [delegate respondsToSelector:@selector(_webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:)];
     m_delegateMethods.webViewRequestGeolocationPermissionForOriginDecisionHandler = [delegate respondsToSelector:@selector(webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:)];
     m_delegateMethods.webViewRequestGeolocationPermissionForFrameDecisionHandler = [delegate respondsToSelector:@selector(_webView:requestGeolocationPermissionForFrame:decisionHandler:)];
@@ -157,6 +163,8 @@ void UIDelegate::setDelegate(id<WKUIDelegate> delegate)
     m_delegateMethods.showWebView = [delegate respondsToSelector:@selector(_showWebView:)];
     m_delegateMethods.webViewRunModal = [delegate respondsToSelector:@selector(_webViewRunModal:)];
     m_delegateMethods.webViewDidScroll = [delegate respondsToSelector:@selector(_webViewDidScroll:)];
+    m_delegateMethods.webViewWillBeginMagnification = [delegate respondsToSelector:@selector(_webViewWillBeginMagnification:)];
+    m_delegateMethods.webViewDidEndMagnificationWithScaleScrollPositionContentSize = [delegate respondsToSelector:@selector(_webView:didEndMagnificationWithScale:scrollPosition:contentSize:)];
     m_delegateMethods.webViewDidNotHandleWheelEvent = [delegate respondsToSelector:@selector(_webView:didNotHandleWheelEvent:)];
     m_delegateMethods.webViewSetResizable = [delegate respondsToSelector:@selector(_webView:setResizable:)];
     m_delegateMethods.webViewGetWindowFrameWithCompletionHandler = [delegate respondsToSelector:@selector(_webView:getWindowFrameWithCompletionHandler:)];
@@ -223,8 +231,12 @@ void UIDelegate::setDelegate(id<WKUIDelegate> delegate)
 #if ENABLE(WEB_AUTHN)
     m_delegateMethods.webViewRunWebAuthenticationPanelInitiatedByFrameCompletionHandler = [delegate respondsToSelector:@selector(_webView:runWebAuthenticationPanel:initiatedByFrame:completionHandler:)];
     m_delegateMethods.webViewRequestWebAuthenticationConditionalMediationRegistrationForUserCompletionHandler = [delegate respondsToSelector:@selector(_webView:requestWebAuthenticationConditionalMediationRegistrationForUser:completionHandler:)];
+    m_delegateMethods.webViewRequestWebAuthenticationConditionalMediationRegistrationForUserRelatedOriginsCompletionHandler = [delegate respondsToSelector:@selector(_webView:requestWebAuthenticationConditionalMediationRegistrationForUser:relatedOrigins:completionHandler:)];
 #endif
     
+#if ENABLE(APPLE_PAY)
+    m_delegateMethods.webViewDidCompleteApplePayPayment = [delegate respondsToSelector:@selector(_webViewDidCompleteApplePayPayment:)];
+#endif
     m_delegateMethods.webViewDidEnableInspectorBrowserDomain = [delegate respondsToSelector:@selector(_webViewDidEnableInspectorBrowserDomain:)];
     m_delegateMethods.webViewDidDisableInspectorBrowserDomain = [delegate respondsToSelector:@selector(_webViewDidDisableInspectorBrowserDomain:)];
 
@@ -247,6 +259,7 @@ void UIDelegate::setDelegate(id<WKUIDelegate> delegate)
 #endif // ENABLE(WEBXR)
 
     m_delegateMethods.webViewRequestNotificationPermissionForSecurityOriginDecisionHandler = [delegate respondsToSelector:@selector(_webView:requestNotificationPermissionForSecurityOrigin:decisionHandler:)];
+    m_delegateMethods.webViewRequestLocalNetworkAccessPermissionForSecurityOriginTopLevelOriginIsLoopbackDecisionHandler = [delegate respondsToSelector:@selector(_webView:requestLocalNetworkAccessPermissionForSecurityOrigin:topLevelOrigin:isLoopback:decisionHandler:)];
 
     m_delegateMethods.webViewUpdatedAppBadge = [delegate respondsToSelector:@selector(_webView:updatedAppBadge:fromSecurityOrigin:)];
 
@@ -347,8 +360,9 @@ void UIDelegate::UIClient::mouseDidMoveOverElement(WebPageProxy& page, const Web
 }
 #endif
 
-void UIDelegate::UIClient::createNewPage(WebKit::WebPageProxy&, Ref<API::PageConfiguration>&& configuration, Ref<API::NavigationAction>&& navigationAction, CompletionHandler<void(RefPtr<WebPageProxy>&&)>&& completionHandler)
+void UIDelegate::UIClient::createNewPage(WebKit::WebPageProxy&, Ref<API::PageConfiguration>&& configurationMoveIn, Ref<API::NavigationAction>&& navigationAction, CompletionHandler<void(RefPtr<WebPageProxy>&&)>&& completionHandler)
 {
+    const Ref configuration = WTF::move(configurationMoveIn);
     RefPtr uiDelegate = m_uiDelegate.get();
     if (!uiDelegate)
         return completionHandler(nullptr);
@@ -515,16 +529,16 @@ void UIDelegate::UIClient::requestStorageAccessConfirm(WebPageProxy& webPageProx
     }
 
     // Some sites have quirks where multiple login domains require storage access.
-    auto additionalLoginDomain = WebCore::NetworkStorageSession::findAdditionalLoginDomain(currentDomain, requestingDomain);
+    auto additionalLoginDomain = WebCore::findAdditionalLoginDomain(currentDomain, requestingDomain);
 
     if (organizationStorageAccessPromptQuirk || additionalLoginDomain) {
         if (uiDelegate->m_delegateMethods.webViewRequestStorageAccessPanelForDomainUnderCurrentDomainForQuirkDomainsCompletionHandler) {
 
             RetainPtr<NSMutableDictionary<NSString *, NSArray<NSString *> *>> quirkDomains = adoptNS([[NSMutableDictionary alloc] initWithCapacity:1]);
             if (organizationStorageAccessPromptQuirk) {
-                for (auto& [topFrameDomain, subFrameDomains] : organizationStorageAccessPromptQuirk->quirkDomains) {
+                for (auto& [topFrameDomain, subFrameDomains] : borrow(organizationStorageAccessPromptQuirk->quirkDomains)) {
                     RetainPtr<NSMutableArray<NSString *>> mutableSubFrameDomains = adoptNS([[NSMutableArray alloc] initWithCapacity:subFrameDomains.size()]);
-                    for (auto& subFrameDomain : subFrameDomains)
+                    for (auto& subFrameDomain : borrow(subFrameDomains))
                         [mutableSubFrameDomains addObject:subFrameDomain.string().createNSString().get()];
                     [quirkDomains setObject:mutableSubFrameDomains.get() forKey:topFrameDomain.string().createNSString().get()];
                 }
@@ -573,7 +587,8 @@ void UIDelegate::UIClient::requestStorageAccessConfirm(WebPageProxy& webPageProx
     }).get()];
 }
 
-void UIDelegate::UIClient::decidePolicyForGeolocationPermissionRequest(WebKit::WebPageProxy& page, WebKit::WebFrameProxy& frame, const FrameInfoData& frameInfo, Function<void(bool)>& completionHandler)
+// FIXME: Pass the requested accuracy to the delegate and grant the accuracy it chooses (webkit.org/b/312748).
+void UIDelegate::UIClient::decidePolicyForGeolocationPermissionRequest(WebKit::WebPageProxy& page, WebKit::WebFrameProxy& frame, const FrameInfoData& frameInfo, WebCore::AccuracyMode, Function<void(std::optional<WebCore::AccuracyMode>)>& completionHandler)
 {
     RefPtr uiDelegate = m_uiDelegate.get();
     if (!uiDelegate || (!uiDelegate->m_delegateMethods.webViewRequestGeolocationPermissionForFrameDecisionHandler && !uiDelegate->m_delegateMethods.webViewRequestGeolocationPermissionForOriginDecisionHandlerSPI
@@ -586,25 +601,31 @@ void UIDelegate::UIClient::decidePolicyForGeolocationPermissionRequest(WebKit::W
 
     if (uiDelegate->m_delegateMethods.webViewRequestGeolocationPermissionForOriginDecisionHandlerSPI
         || uiDelegate->m_delegateMethods.webViewRequestGeolocationPermissionForOriginDecisionHandler) {
-        Ref securityOrigin = frameInfo.topOrigin.securityOrigin();
+        RefPtr mainFrame = frame.mainFrame();
+        if (!mainFrame)
+            return std::exchange(completionHandler, nullptr)(std::nullopt);
+        Ref securityOrigin = mainFrame->documentSecurityOriginData().securityOrigin();
         auto checker = CompletionHandlerCallChecker::create(delegate.get(), @selector(_webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:));
-        auto decisionHandler = makeBlockPtr([completionHandler = std::exchange(completionHandler, nullptr), securityOrigin = securityOrigin->data(), checker = WTF::move(checker), page = WeakPtr { page }] (WKPermissionDecision decision) mutable {
+        auto decisionHandler = makeBlockPtr([completionHandler = std::exchange(completionHandler, nullptr), securityOrigin = securityOrigin->data(), checker = WTF::move(checker), weakPage = WeakPtr { page }] (WKPermissionDecision decision) mutable {
             if (checker->completionHandlerHasBeenCalled())
                 return;
             checker->didCallCompletionHandler();
+            RefPtr page = weakPage;
             if (!page) {
-                completionHandler(false);
+                completionHandler(std::nullopt);
                 return;
             }
             switch (decision) {
             case WKPermissionDecisionPrompt:
-                alertForPermission(*page, MediaPermissionReason::Geolocation, securityOrigin, WTF::move(completionHandler));
+                alertForPermission(*page, MediaPermissionReason::Geolocation, securityOrigin, [completionHandler = WTF::move(completionHandler)](bool allowed) mutable {
+                    completionHandler(allowed ? std::make_optional(WebCore::AccuracyMode::Precise) : std::nullopt);
+                });
                 break;
             case WKPermissionDecisionGrant:
-                completionHandler(true);
+                completionHandler(WebCore::AccuracyMode::Precise);
                 break;
             case WKPermissionDecisionDeny:
-                completionHandler(false);
+                completionHandler(std::nullopt);
                 break;
             }
         });
@@ -620,7 +641,7 @@ void UIDelegate::UIClient::decidePolicyForGeolocationPermissionRequest(WebKit::W
         if (checker->completionHandlerHasBeenCalled())
             return;
         checker->didCallCompletionHandler();
-        completionHandler(result);
+        completionHandler(result ? std::make_optional(WebCore::AccuracyMode::Precise) : std::nullopt);
     }).get()];
 }
 
@@ -642,7 +663,8 @@ void UIDelegate::UIClient::didResignInputElementStrongPasswordAppearance(WebPage
 bool UIDelegate::UIClient::canRunBeforeUnloadConfirmPanel() const
 {
     auto* uiDelegate = m_uiDelegate.get();
-    return uiDelegate && uiDelegate->m_delegateMethods.webViewRunBeforeUnloadConfirmPanelWithMessageInitiatedByFrameCompletionHandler;
+    return uiDelegate && (uiDelegate->m_delegateMethods.webViewRunBeforeUnloadConfirmPanelWithMessageInitiatedByFrameCompletionHandler
+        || uiDelegate->m_delegateMethods.webViewRunBeforeUnloadConfirmPanelWithMessageInitiatedByFrameCompletionHandlerSPI);
 }
 
 void UIDelegate::UIClient::runBeforeUnloadConfirmPanel(WebPageProxy& page, WTF::String&& message, WebFrameProxy*, FrameInfoData&& frameInfo, Function<void(bool)>&& completionHandler)
@@ -651,7 +673,8 @@ void UIDelegate::UIClient::runBeforeUnloadConfirmPanel(WebPageProxy& page, WTF::
     if (!uiDelegate)
         return completionHandler(false);
 
-    if (!uiDelegate->m_delegateMethods.webViewRunBeforeUnloadConfirmPanelWithMessageInitiatedByFrameCompletionHandler) {
+    bool usesAPI = uiDelegate->m_delegateMethods.webViewRunBeforeUnloadConfirmPanelWithMessageInitiatedByFrameCompletionHandler;
+    if (!usesAPI && !uiDelegate->m_delegateMethods.webViewRunBeforeUnloadConfirmPanelWithMessageInitiatedByFrameCompletionHandlerSPI) {
         completionHandler(false);
         return;
     }
@@ -662,13 +685,20 @@ void UIDelegate::UIClient::runBeforeUnloadConfirmPanel(WebPageProxy& page, WTF::
         return;
     }
 
-    auto checker = CompletionHandlerCallChecker::create(delegate.get(), @selector(_webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:completionHandler:));
-    [delegate _webView:uiDelegate->m_webView.get().get() runBeforeUnloadConfirmPanelWithMessage:message.createNSString().get() initiatedByFrame:wrapper(API::FrameInfo::create(WTF::move(frameInfo))).get() completionHandler:makeBlockPtr([completionHandler = WTF::move(completionHandler), checker = WTF::move(checker)] (BOOL result) mutable {
+    auto checker = CompletionHandlerCallChecker::create(delegate.get(), usesAPI ? @selector(webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:completionHandler:) : @selector(_webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:completionHandler:));
+    auto block = makeBlockPtr([completionHandler = WTF::move(completionHandler), checker = WTF::move(checker)](BOOL result) mutable {
         if (checker->completionHandlerHasBeenCalled())
             return;
         completionHandler(result);
         checker->didCallCompletionHandler();
-    }).get()];
+    });
+    RetainPtr frame = wrapper(API::FrameInfo::create(WTF::move(frameInfo)));
+    if (usesAPI) {
+        [delegate webView:uiDelegate->m_webView.get().get() runBeforeUnloadConfirmPanelWithMessage:message.createNSString().get() initiatedByFrame:frame.get() completionHandler:makeBlockPtr([block = WTF::move(block)](WKBeforeUnloadConfirmResult result) {
+            block(result == WKBeforeUnloadConfirmResultLeave);
+        }).get()];
+    } else
+        [delegate _webView:uiDelegate->m_webView.get().get() runBeforeUnloadConfirmPanelWithMessage:message.createNSString().get() initiatedByFrame:frame.get() completionHandler:block.get()];
 }
 
 void UIDelegate::UIClient::exceededDatabaseQuota(WebPageProxy*, WebFrameProxy*, API::SecurityOrigin* securityOrigin, const WTF::String& databaseName, const WTF::String& displayName, unsigned long long currentQuota, unsigned long long currentOriginUsage, unsigned long long currentUsage, unsigned long long expectedUsage, Function<void (unsigned long long)>&& completionHandler)
@@ -762,7 +792,7 @@ void UIDelegate::UIClient::unlockScreenOrientation(WebPageProxy&)
 #endif
 }
 
-static inline _WKFocusDirection NODELETE toWKFocusDirection(WKFocusDirection direction)
+NODELETE static inline _WKFocusDirection toWKFocusDirection(WKFocusDirection direction)
 {
     switch (direction) {
     case kWKFocusDirectionBackward:
@@ -791,7 +821,7 @@ bool UIDelegate::UIClient::takeFocus(WebPageProxy*, WKFocusDirection direction)
     return true;
 }
 
-static _WKAutoplayEventFlags NODELETE toWKAutoplayEventFlags(OptionSet<WebCore::AutoplayEventFlags> flags)
+NODELETE static _WKAutoplayEventFlags toWKAutoplayEventFlags(OptionSet<WebCore::AutoplayEventFlags> flags)
 {
     _WKAutoplayEventFlags wkFlags = _WKAutoplayEventFlagsNone;
     if (flags.contains(WebCore::AutoplayEventFlags::HasAudio))
@@ -804,7 +834,7 @@ static _WKAutoplayEventFlags NODELETE toWKAutoplayEventFlags(OptionSet<WebCore::
     return wkFlags;
 }
 
-static _WKAutoplayEvent NODELETE toWKAutoplayEvent(WebCore::AutoplayEvent event)
+NODELETE static _WKAutoplayEvent toWKAutoplayEvent(WebCore::AutoplayEvent event)
 {
     switch (event) {
     case WebCore::AutoplayEvent::DidPreventMediaFromPlaying:
@@ -856,6 +886,29 @@ void UIDelegate::UIClient::decidePolicyForNotificationPermissionRequest(WebKit::
         checker->didCallCompletionHandler();
 
         completionHandler(result);
+    }).get()];
+}
+
+void UIDelegate::UIClient::decidePolicyForLocalNetworkAccessPermissionRequest(WebKit::WebPageProxy&, API::SecurityOrigin& requestingOrigin, API::SecurityOrigin& topOrigin, WebCore::IPAddressSpace addressSpace, CompletionHandler<void(bool granted)>&& completionHandler)
+{
+    RefPtr uiDelegate = m_uiDelegate.get();
+    if (!uiDelegate)
+        return completionHandler(false);
+
+    if (!uiDelegate->m_delegateMethods.webViewRequestLocalNetworkAccessPermissionForSecurityOriginTopLevelOriginIsLoopbackDecisionHandler)
+        return completionHandler(false);
+
+    RetainPtr delegate = uiDelegatePrivate();
+    if (!delegate)
+        return completionHandler(false);
+
+    auto checker = CompletionHandlerCallChecker::create(delegate.get(), @selector(_webView:requestLocalNetworkAccessPermissionForSecurityOrigin:topLevelOrigin:isLoopback:decisionHandler:));
+    [delegate _webView:uiDelegate->m_webView.get().get() requestLocalNetworkAccessPermissionForSecurityOrigin:protect(wrapper(requestingOrigin)).get() topLevelOrigin:protect(wrapper(topOrigin)).get() isLoopback:addressSpace == WebCore::IPAddressSpace::Loopback decisionHandler:makeBlockPtr([completionHandler = WTF::move(completionHandler), checker = WTF::move(checker)] (WKPermissionDecision decision) mutable {
+        if (checker->completionHandlerHasBeenCalled())
+            return;
+        checker->didCallCompletionHandler();
+
+        completionHandler(decision == WKPermissionDecisionGrant);
     }).get()];
 }
 
@@ -1060,6 +1113,32 @@ void UIDelegate::UIClient::pageDidScroll(WebPageProxy*)
     [delegate _webViewDidScroll:uiDelegate->m_webView.get().get()];
 }
 
+void UIDelegate::UIClient::willBeginMagnification(WebPageProxy&)
+{
+    RefPtr uiDelegate = m_uiDelegate;
+    if (!uiDelegate || !uiDelegate->m_delegateMethods.webViewWillBeginMagnification)
+        return;
+
+    RetainPtr delegate = uiDelegatePrivate();
+    if (!delegate)
+        return;
+
+    [delegate _webViewWillBeginMagnification:uiDelegate->m_webView.get()];
+}
+
+void UIDelegate::UIClient::didEndMagnification(WebPageProxy&, double scale, WebCore::FloatPoint scrollPosition, WebCore::FloatSize contentSize)
+{
+    RefPtr uiDelegate = m_uiDelegate;
+    if (!uiDelegate || !uiDelegate->m_delegateMethods.webViewDidEndMagnificationWithScaleScrollPositionContentSize)
+        return;
+
+    RetainPtr delegate = uiDelegatePrivate();
+    if (!delegate)
+        return;
+
+    [delegate _webView:uiDelegate->m_webView.get() didEndMagnificationWithScale:scale scrollPosition:scrollPosition contentSize:contentSize];
+}
+
 void UIDelegate::UIClient::didNotHandleWheelEvent(WebPageProxy*, const NativeWebWheelEvent& event)
 {
     RefPtr uiDelegate = m_uiDelegate.get();
@@ -1108,24 +1187,24 @@ void UIDelegate::UIClient::setWindowFrame(WebKit::WebPageProxy&, const WebCore::
     [delegate _webView:uiDelegate->m_webView.get().get() setWindowFrame:frame];
 }
 
-void UIDelegate::UIClient::windowFrame(WebKit::WebPageProxy&, Function<void(WebCore::FloatRect)>&& completionHandler)
+void UIDelegate::UIClient::windowFrame(WebKit::WebPageProxy&, Function<void(std::optional<WebCore::FloatRect>)>&& completionHandler)
 {
     RefPtr uiDelegate = m_uiDelegate.get();
     if (!uiDelegate)
-        return completionHandler({ });
+        return completionHandler(std::nullopt);
 
     if (!uiDelegate->m_delegateMethods.webViewGetWindowFrameWithCompletionHandler)
-        return completionHandler({ });
+        return completionHandler(std::nullopt);
     
     RetainPtr delegate = uiDelegatePrivate();
     if (!delegate)
-        return completionHandler({ });
+        return completionHandler(std::nullopt);
     
     [delegate _webView:uiDelegate->m_webView.get().get() getWindowFrameWithCompletionHandler:makeBlockPtr([completionHandler = WTF::move(completionHandler), checker = CompletionHandlerCallChecker::create(delegate.get(), @selector(_webView:getWindowFrameWithCompletionHandler:))](CGRect frame) {
         if (checker->completionHandlerHasBeenCalled())
             return;
         checker->didCallCompletionHandler();
-        completionHandler(frame);
+        completionHandler(WebCore::FloatRect { frame });
     }).get()];
 }
 
@@ -1230,7 +1309,10 @@ void UIDelegate::UIClient::willCloseLocalInspector(WebPageProxy&, WebInspectorUI
 #if ENABLE(DEVICE_ORIENTATION)
 void UIDelegate::UIClient::shouldAllowDeviceOrientationAndMotionAccess(WebKit::WebPageProxy& page, WebFrameProxy& webFrameProxy, FrameInfoData&& frameInfo, CompletionHandler<void(bool)>&& completionHandler)
 {
-    Ref securityOrigin = frameInfo.topOrigin.securityOrigin();
+    RefPtr mainFrame = webFrameProxy.mainFrame();
+    if (!mainFrame)
+        return completionHandler(false);
+    Ref securityOrigin = mainFrame->documentSecurityOriginData().securityOrigin();
     RefPtr uiDelegate = m_uiDelegate.get();
     if (!uiDelegate || !uiDelegate->m_delegate.get() || !uiDelegate->m_delegateMethods.webViewRequestDeviceOrientationAndMotionPermissionForOriginDecisionHandler) {
         alertForPermission(page, MediaPermissionReason::DeviceOrientation, securityOrigin->data(), WTF::move(completionHandler));
@@ -1239,10 +1321,11 @@ void UIDelegate::UIClient::shouldAllowDeviceOrientationAndMotionAccess(WebKit::W
 
     RetainPtr delegate = uiDelegatePrivate();
     auto checker = CompletionHandlerCallChecker::create(delegate.get(), @selector(webView:requestDeviceOrientationAndMotionPermissionForOrigin:initiatedByFrame:decisionHandler:));
-    auto decisionHandler = makeBlockPtr([completionHandler = WTF::move(completionHandler), securityOrigin = securityOrigin->data(), checker = WTF::move(checker), page = WeakPtr { page }](WKPermissionDecision decision) mutable {
+    auto decisionHandler = makeBlockPtr([completionHandler = WTF::move(completionHandler), securityOrigin = securityOrigin->data(), checker = WTF::move(checker), weakPage = WeakPtr { page }](WKPermissionDecision decision) mutable {
         if (checker->completionHandlerHasBeenCalled())
             return;
         checker->didCallCompletionHandler();
+        RefPtr page = weakPage;
         if (!page) {
             completionHandler(false);
             return;
@@ -1276,6 +1359,25 @@ void UIDelegate::UIClient::didChangeFontAttributes(const WebCore::FontAttributes
     [privateUIDelegate _webView:uiDelegate->m_webView.get().get() didChangeFontAttributes:fontAttributes.createDictionary().get()];
 }
 
+NODELETE static std::optional<UserMediaPermissionRequestProxy::UserMediaDisplayCapturePromptType> toUserMediaDisplayCapturePromptType(WKDisplayCapturePermissionDecision decision)
+{
+    switch (decision) {
+    case WKDisplayCapturePermissionDecisionDeny:
+        return std::nullopt;
+    case WKDisplayCapturePermissionDecisionScreenPrompt:
+        return UserMediaPermissionRequestProxy::UserMediaDisplayCapturePromptType::Screen;
+    case WKDisplayCapturePermissionDecisionWindowPrompt:
+        return UserMediaPermissionRequestProxy::UserMediaDisplayCapturePromptType::Window;
+    case WKDisplayCapturePermissionDecisionWindowOrScreenPrompt:
+        return UserMediaPermissionRequestProxy::UserMediaDisplayCapturePromptType::WindowOrScreen;
+    case WKDisplayCapturePermissionDecisionTabPrompt:
+        return UserMediaPermissionRequestProxy::UserMediaDisplayCapturePromptType::Tab;
+    case WKDisplayCapturePermissionDecisionUserChoosePrompt:
+        return UserMediaPermissionRequestProxy::UserMediaDisplayCapturePromptType::UserChoose;
+    }
+    return std::nullopt;
+}
+
 void UIDelegate::UIClient::callDisplayCapturePermissionDelegate(WebPageProxy& page, WebFrameProxy& frame, FrameInfoData&& frameInfo, API::SecurityOrigin& userMediaOrigin, API::SecurityOrigin& topLevelOrigin, UserMediaPermissionRequestProxy& request)
 {
     RefPtr uiDelegate = m_uiDelegate.get();
@@ -1289,18 +1391,12 @@ void UIDelegate::UIClient::callDisplayCapturePermissionDelegate(WebPageProxy& pa
         checker->didCallCompletionHandler();
 
         ensureOnMainRunLoop([protectedRequest = WTF::move(protectedRequest), decision]() {
-            switch (decision) {
-            case WKDisplayCapturePermissionDecisionScreenPrompt:
-                protectedRequest->promptForGetDisplayMedia(UserMediaPermissionRequestProxy::UserMediaDisplayCapturePromptType::Screen);
-                break;
-            case WKDisplayCapturePermissionDecisionWindowPrompt: {
-                protectedRequest->promptForGetDisplayMedia(UserMediaPermissionRequestProxy::UserMediaDisplayCapturePromptType::Window);
-                break;
-            }
-            case WKDisplayCapturePermissionDecisionDeny:
+            auto promptType = toUserMediaDisplayCapturePromptType(decision);
+            if (!promptType) {
                 protectedRequest->deny(UserMediaPermissionRequestProxy::UserMediaAccessDenialReason::PermissionDenied);
-                break;
+                return;
             }
+            protectedRequest->promptForGetDisplayMedia(*promptType);
         });
     });
 
@@ -1801,7 +1897,7 @@ void UIDelegate::UIClient::confirmPDFOpening(WebPageProxy& page, const WTF::URL&
 
 #if ENABLE(WEB_AUTHN)
 
-static WebAuthenticationPanelResult NODELETE webAuthenticationPanelResult(_WKWebAuthenticationPanelResult result)
+NODELETE static WebAuthenticationPanelResult webAuthenticationPanelResult(_WKWebAuthenticationPanelResult result)
 {
     switch (result) {
     case _WKWebAuthenticationPanelResultUnavailable:
@@ -1841,21 +1937,39 @@ void UIDelegate::UIClient::runWebAuthenticationPanel(WebPageProxy& page, API::We
     }).get()];
 }
 
-void UIDelegate::UIClient::requestWebAuthenticationConditonalMediationRegistration(const WTF::String& username, CompletionHandler<void(std::optional<bool>)>&& completionHandler)
+void UIDelegate::UIClient::requestWebAuthenticationConditonalMediationRegistration(const WTF::String& username, Vector<WTF::String>&& relatedOrigins, CompletionHandler<void(std::optional<bool>)>&& completionHandler)
 {
     RefPtr uiDelegate = m_uiDelegate.get();
     if (!uiDelegate)
         return completionHandler(std::nullopt);
 
-    if (!uiDelegate->m_delegateMethods.webViewRequestWebAuthenticationConditionalMediationRegistrationForUserCompletionHandler)
+    if (!uiDelegate->m_delegateMethods.webViewRequestWebAuthenticationConditionalMediationRegistrationForUserRelatedOriginsCompletionHandler && !uiDelegate->m_delegateMethods.webViewRequestWebAuthenticationConditionalMediationRegistrationForUserCompletionHandler)
         return completionHandler(std::nullopt);
 
     RetainPtr delegate = uiDelegatePrivate();
     if (!delegate)
         return completionHandler(std::nullopt);
 
-    auto checker = CompletionHandlerCallChecker::create(delegate.get(), @selector(_webView:requestWebAuthenticationConditionalMediationRegistrationForUser:completionHandler:));
-    [delegate _webView:uiDelegate->m_webView.get().get() requestWebAuthenticationConditionalMediationRegistrationForUser:username.createNSString().get() completionHandler:makeBlockPtr([completionHandler = WTF::move(completionHandler), checker = WTF::move(checker)] (BOOL result) mutable {
+    if (uiDelegate->m_delegateMethods.webViewRequestWebAuthenticationConditionalMediationRegistrationForUserRelatedOriginsCompletionHandler) {
+        auto nsOrigins = createNSArray(relatedOrigins, [](const String& origin) -> RetainPtr<WKSecurityOrigin> {
+            URL url { origin.impl() };
+            if (!url.isValid())
+                return nil;
+            return wrapper(API::SecurityOrigin::create(WebCore::SecurityOriginData::fromURL(url)));
+        });
+
+        Ref checker = CompletionHandlerCallChecker::create(delegate.get(), @selector(_webView:requestWebAuthenticationConditionalMediationRegistrationForUser:relatedOrigins:completionHandler:));
+        [delegate _webView:uiDelegate->m_webView.get().get() requestWebAuthenticationConditionalMediationRegistrationForUser:username.createNSString().get() relatedOrigins:nsOrigins.get() completionHandler:makeBlockPtr([completionHandler = WTF::move(completionHandler), checker = WTF::move(checker)](BOOL result) mutable {
+            if (checker->completionHandlerHasBeenCalled())
+                return;
+            checker->didCallCompletionHandler();
+            completionHandler(result);
+        }).get()];
+        return;
+    }
+
+    Ref checker = CompletionHandlerCallChecker::create(delegate.get(), @selector(_webView:requestWebAuthenticationConditionalMediationRegistrationForUser:completionHandler:));
+    [delegate _webView:uiDelegate->m_webView.get().get() requestWebAuthenticationConditionalMediationRegistrationForUser:username.createNSString().get() completionHandler:makeBlockPtr([completionHandler = WTF::move(completionHandler), checker = WTF::move(checker)](BOOL result) mutable {
         if (checker->completionHandlerHasBeenCalled())
             return;
         checker->didCallCompletionHandler();
@@ -1933,6 +2047,26 @@ void UIDelegate::UIClient::queryPermission(const String& permissionName, API::Se
         }
     }).get()];
 }
+
+#if ENABLE(APPLE_PAY)
+
+void UIDelegate::UIClient::didCompleteApplePayPayment(WebPageProxy&)
+{
+    RefPtr uiDelegate = m_uiDelegate.get();
+    if (!uiDelegate)
+        return;
+
+    if (!uiDelegate->m_delegateMethods.webViewDidCompleteApplePayPayment)
+        return;
+
+    RetainPtr delegate = uiDelegatePrivate();
+    if (!delegate)
+        return;
+
+    [delegate _webViewDidCompleteApplePayPayment:uiDelegate->m_webView.get()];
+}
+
+#endif // ENABLE(APPLE_PAY)
 
 void UIDelegate::UIClient::didEnableInspectorBrowserDomain(WebPageProxy&)
 {
@@ -2179,30 +2313,40 @@ void UIDelegate::UIClient::supportedXRSessionFeatures(PlatformXR::Device::Featur
 }
 
 #if PLATFORM(IOS_FAMILY)
-static MTLPixelFormat toMetalFormat(WebCore::WebGPU::TextureFormat format)
+static MTLPixelFormat toMetalFormat(::WebGPU::TextureFormat format)
 {
     using namespace WebCore;
     switch (format) {
-    case WebCore::WebGPU::TextureFormat::Bgra8unorm:
+    case ::WebGPU::TextureFormat::Bgra8unorm:
         return MTLPixelFormatBGRA8Unorm_sRGB;
-    case WebCore::WebGPU::TextureFormat::Rgba8unorm:
+    case ::WebGPU::TextureFormat::Rgba8unorm:
         return MTLPixelFormatRGBA8Unorm_sRGB;
-    case WebCore::WebGPU::TextureFormat::Rgba16float:
+    case ::WebGPU::TextureFormat::Rgba16float:
         return MTLPixelFormatRGBA16Float;
-    case WebCore::WebGPU::TextureFormat::Depth32float:
-    case WebCore::WebGPU::TextureFormat::Depth24plus:
+    case ::WebGPU::TextureFormat::Depth32float:
+    case ::WebGPU::TextureFormat::Depth24plus:
         return MTLPixelFormatDepth32Float;
-    case WebCore::WebGPU::TextureFormat::Depth32floatStencil8:
-    case WebCore::WebGPU::TextureFormat::Depth24plusStencil8:
+    case ::WebGPU::TextureFormat::Depth32floatStencil8:
+    case ::WebGPU::TextureFormat::Depth24plusStencil8:
         return MTLPixelFormatDepth32Float_Stencil8;
     default:
         return MTLPixelFormatInvalid;
     }
 }
 
-static MTLPixelFormat toMetalFormat(std::optional<WebCore::WebGPU::TextureFormat> optionalFormat)
+static MTLPixelFormat toMetalFormat(std::optional<::WebGPU::TextureFormat> optionalFormat)
 {
     return optionalFormat ? toMetalFormat(*optionalFormat) : MTLPixelFormatInvalid;
+}
+
+bool UIDelegate::UIClient::canRequestPermissionOnXRSessionFeatures() const
+{
+    return m_uiDelegate && m_uiDelegate->m_delegateMethods.webViewRequestPermissionForXRSessionOriginModeAndFeaturesWithCompletionHandler;
+}
+
+bool UIDelegate::UIClient::canStartXRSession() const
+{
+    return m_uiDelegate && m_uiDelegate->m_delegateMethods.webViewStartXRSessionWithCompletionHandler;
 }
 
 void UIDelegate::UIClient::startXRSession(WebPageProxy&, const PlatformXR::Device::FeatureList& sessionFeatures, std::optional<WebCore::XRCanvasConfiguration>&& init, CompletionHandler<void(RetainPtr<id>, PlatformViewController *)>&& completionHandler)

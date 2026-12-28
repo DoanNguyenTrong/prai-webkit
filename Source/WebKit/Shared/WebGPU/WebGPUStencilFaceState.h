@@ -25,21 +25,14 @@
 
 #pragma once
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
-#include <WebCore/WebGPUCompareFunction.h>
-#include <WebCore/WebGPUStencilOperation.h>
-#include <optional>
+#include <WebCore/WebGPUCppAPI.h>
 
 namespace WebKit::WebGPU {
 
-struct StencilFaceState {
-    WebCore::WebGPU::CompareFunction compare { WebCore::WebGPU::CompareFunction::Always };
-    WebCore::WebGPU::StencilOperation failOp { WebCore::WebGPU::StencilOperation::Keep };
-    WebCore::WebGPU::StencilOperation depthFailOp { WebCore::WebGPU::StencilOperation::Keep };
-    WebCore::WebGPU::StencilOperation passOp { WebCore::WebGPU::StencilOperation::Keep };
-};
+using StencilFaceState = ::WebGPU::StencilFaceState;
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

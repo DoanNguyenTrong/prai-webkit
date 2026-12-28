@@ -11,6 +11,10 @@
 #ifndef MODULES_RTP_RTCP_SOURCE_SFRAME_DESCRIPTOR_H_
 #define MODULES_RTP_RTCP_SOURCE_SFRAME_DESCRIPTOR_H_
 
+#include <bitset>
+#include <cstddef>
+#include <cstdint>
+
 namespace webrtc {
 
 // Encryption granularity signaled by the T bit in the SFrame descriptor.
@@ -36,12 +40,33 @@ enum class SframeEncryptionLevel {
 // E: End bit   — 1 if this is the last fragment of the SFrame frame.
 // T: Type bit  — 0 for raw (per-frame SFrame), 1 for packetized (per-packet).
 // x: Reserved, must be 0.
-struct SFrameDescriptor {
+struct SframeDescriptor {
+  // Wire-format constants for the 1-byte descriptor.
+  static constexpr size_t kSize = 1;
+  static constexpr size_t kNumBits = 8;
+  // Bit indices within the sframe header descriptor byte.
+  static constexpr size_t kSBit = 7;
+  static constexpr size_t kEBit = 6;
+  static constexpr size_t kTBit = 5;
+
   bool start = false;
   bool end = false;
   SframeEncryptionLevel encryption_level =
       SframeEncryptionLevel::kFrame;  // T bit
 };
+
+// Returns the Sframe payload descriptor byte.
+inline uint8_t BuildSframeDescriptorByte(
+    bool start,
+    bool end,
+    SframeEncryptionLevel encryption_level) {
+  std::bitset<SframeDescriptor::kNumBits> bits;
+  bits.set(SframeDescriptor::kSBit, start);
+  bits.set(SframeDescriptor::kEBit, end);
+  bits.set(SframeDescriptor::kTBit,
+           encryption_level == SframeEncryptionLevel::kPacket);
+  return static_cast<uint8_t>(bits.to_ulong());
+}
 
 }  // namespace webrtc
 

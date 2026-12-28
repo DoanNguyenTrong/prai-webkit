@@ -30,21 +30,20 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <wtf/ExportMacros.h>
 #include <wtf/Forward.h>
 #include <wtf/text/WTFString.h>
 
-namespace WTF {
-namespace URLHelpers {
+namespace WTF::URLHelpers {
 
-using URLDecodeFunction = String(*)(const String&);
+using URLDecodeFunction = RefPtr<StringImpl>(*)(StringImpl*);
 
-WTF_EXPORT_PRIVATE String userVisibleURL(const CString& URL);
+WTF_EXPORT_PRIVATE RefPtr<StringImpl> userVisibleURL(std::span<const char8_t> URL);
 void loadIDNAllowedScriptList();
 void addScriptToIDNAllowedScriptList(const char* scriptName);
-void initializeDefaultIDNAllowedScriptList();
-std::optional<String> mapHostName(const String&, URLDecodeFunction);
-String mapHostNames(const String&, URLDecodeFunction);
+NODELETE void initializeDefaultIDNAllowedScriptList();
+std::optional<RefPtr<StringImpl>> mapHostName(StringImpl*, URLDecodeFunction);
+RefPtr<StringImpl> mapHostNames(StringImpl*, URLDecodeFunction);
 
-} // namespace URLHelpers
-} // namespace WTF
+} // namespace WTF::URLHelpers

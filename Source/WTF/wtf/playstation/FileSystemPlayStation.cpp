@@ -33,23 +33,21 @@
 #include <dirent.h>
 #include <sys/statvfs.h>
 #include <wtf/Function.h>
+#include <wtf/posix/POSIXExtras.h>
 #include <wtf/text/MakeString.h>
 
-namespace WTF {
-
-namespace FileSystemImpl {
+namespace WTF::FileSystemImpl {
 
 enum class ShouldFollowSymbolicLinks : bool { No, Yes };
-static std::optional<FileType> fileTypePotentiallyFollowingSymLinks(const String& path, ShouldFollowSymbolicLinks shouldFollowSymbolicLinks)
+static std::optional<FileType> fileTypePotentiallyFollowingSymLinks(StringImpl* path, ShouldFollowSymbolicLinks shouldFollowSymbolicLinks)
 {
-    CString fsRep = fileSystemRepresentation(path);
+    auto fsRep = fileSystemRepresentation(path);
 
-    if (!fsRep.data() || fsRep.data()[0] == '\0')
+    if (fsRep.isEmpty())
         return std::nullopt;
 
-    auto statFunc = shouldFollowSymbolicLinks == ShouldFollowSymbolicLinks::Yes ? stat : lstat;
     struct stat fileInfo;
-    if (statFunc(fsRep.data(), &fileInfo))
+    if (shouldFollowSymbolicLinks == ShouldFollowSymbolicLinks::Yes ? posixStat(fsRep, &fileInfo) : posixLstat(fsRep, &fileInfo))
         return std::nullopt;
 
     if (S_ISDIR(fileInfo.st_mode))
@@ -59,7 +57,7 @@ static std::optional<FileType> fileTypePotentiallyFollowingSymLinks(const String
     return FileType::Regular;
 }
 
-bool moveFile(const String& oldPath, const String& newPath)
+bool moveFile(StringImpl* oldPath, StringImpl* newPath)
 {
     auto oldFilename = fileSystemRepresentation(oldPath);
     if (oldFilename.isNull())
@@ -69,45 +67,45 @@ bool moveFile(const String& oldPath, const String& newPath)
     if (newFilename.isNull())
         return false;
 
-    return rename(oldFilename.data(), newFilename.data()) != -1;
+    return posixRename(oldFilename, newFilename) != -1;
 }
 
-std::optional<uint64_t> volumeFreeSpace(const String& path)
+std::optional<uint64_t> volumeFreeSpace(StringImpl* path)
 {
     struct statvfs fileSystemStat;
-    if (!statvfs(fileSystemRepresentation(path).data(), &fileSystemStat))
+    if (!posixStatvfs(fileSystemRepresentation(path), &fileSystemStat))
         return fileSystemStat.f_bavail * fileSystemStat.f_frsize;
     return std::nullopt;
 }
 
-std::optional<uint64_t> volumeCapacity(const String& path)
+std::optional<uint64_t> volumeCapacity(StringImpl* path)
 {
     struct statvfs fileSystemStat;
-    if (!statvfs(fileSystemRepresentation(path).data(), &fileSystemStat))
+    if (!posixStatvfs(fileSystemRepresentation(path), &fileSystemStat))
         return fileSystemStat.f_blocks * fileSystemStat.f_frsize;
     return std::nullopt;
 }
 
-Vector<String> listDirectorySub(const String& path, bool fullPath)
+Vector<RefPtr<StringImpl>> listDirectorySub(StringImpl* path, bool fullPath)
 {
-    Vector<String> entries;
-    CString cpath = fileSystemRepresentation(path);
-    DIR* dir = opendir(cpath.data());
+    Vector<RefPtr<StringImpl>> entries;
+    auto cpath = fileSystemRepresentation(path);
+    DIR* dir = posixOpendir(cpath);
     if (dir) {
         struct dirent* dp;
         while ((dp = readdir(dir))) {
             const char* name = dp->d_name;
             if (!strcmp(name, ".") || !strcmp(name, ".."))
                 continue;
-            String newEntry;
+            RefPtr<StringImpl> newEntry;
             if (fullPath)
-                newEntry = makeString(path, '/', stringFromFileSystemRepresentation(name));
+                newEntry = makeString(path, '/', stringFromFileSystemRepresentation(name)).releaseImpl();
             else
                 newEntry = stringFromFileSystemRepresentation(name);
 
             // Some file system representations cannot be represented as a UTF-16 string,
             // so this newEntry might be null.
-            if (!newEntry.isNull())
+            if (newEntry)
                 entries.append(WTF::move(newEntry));
         }
         closedir(dir);
@@ -115,41 +113,40 @@ Vector<String> listDirectorySub(const String& path, bool fullPath)
     return entries;
 }
 
-Vector<String> listDirectory(const String& path)
+Vector<RefPtr<StringImpl>> listDirectory(StringImpl* path)
 {
     return listDirectorySub(path, false);
 }
 
-void traverseDirectory(const String& path, NOESCAPE const Function<void(const String&, FileType)>& function)
+void traverseDirectory(StringImpl* path, NOESCAPE const Function<void(StringImpl*, FileType)>& function)
 {
     for (auto& fileName : listDirectory(path)) {
-        auto type = fileTypePotentiallyFollowingSymLinks(pathByAppendingComponent(path, fileName), ShouldFollowSymbolicLinks::No).value_or(FileType::Regular);
-        function(fileName, type);
+        auto type = fileTypePotentiallyFollowingSymLinks(pathByAppendingComponent(path, fileName).get(), ShouldFollowSymbolicLinks::No).value_or(FileType::Regular);
+        function(fileName.get(), type);
     }
 }
 
-bool deleteNonEmptyDirectory(const String& path)
+bool deleteNonEmptyDirectory(StringImpl* path)
 {
     auto entries = listDirectorySub(path, true);
     for (auto& entry : entries) {
-        if (fileTypePotentiallyFollowingSymLinks(entry, ShouldFollowSymbolicLinks::No) == FileType::Directory)
-            deleteNonEmptyDirectory(entry);
+        if (fileTypePotentiallyFollowingSymLinks(entry.get(), ShouldFollowSymbolicLinks::No) == FileType::Directory)
+            deleteNonEmptyDirectory(entry.get());
         else
-            deleteFile(entry);
+            deleteFile(entry.get());
     }
     return deleteEmptyDirectory(path);
 }
 
 
-String realPath(const String& filePath)
+RefPtr<StringImpl> realPath(StringImpl* filePath)
 {
-    CString fsRep = fileSystemRepresentation(filePath);
-    std::unique_ptr<char, decltype(free)*> resolvedPath(realpath(fsRep.data(), nullptr), free);
-    return resolvedPath ? String::fromUTF8(resolvedPath.get()) : filePath;
+    auto fsRep = fileSystemRepresentation(filePath);
+    std::unique_ptr<char, decltype(free)*> resolvedPath(posixRealpath(fsRep, nullptr), free);
+    return resolvedPath ? StringImpl::fromUTF8(resolvedPath.get()) : RefPtr { filePath };
 }
 
 
 
-} // namespace FileSystemImpl
-} // namespace WTF
+} // namespace WTF::FileSystemImpl
 

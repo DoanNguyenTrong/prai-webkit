@@ -34,6 +34,7 @@
 #include "VM.h"
 #include "JITStubRoutineSet.h"
 #include "JSCellInlines.h"
+#include "PropertyInlineCacheClearingWatchpoint.h"
 #include "SharedJITStubSet.h"
 #include <wtf/RefPtr.h>
 
@@ -48,7 +49,7 @@ GCAwareJITStubRoutine::GCAwareJITStubRoutine(Type type, const MacroAssemblerCode
 
 void GCAwareJITStubRoutine::makeGCAware(VM& vm)
 {
-    vm.heap.m_jitStubRoutines->add(this);
+    vm.heap.addGCAwareJITStubRoutine(this);
     m_isGCAware = true;
 }
 
@@ -163,15 +164,22 @@ void PolymorphicAccessJITStubRoutine::addedToSharedJITStubSet()
     m_isInSharedJITStubSet = true;
 }
 
-bool PolymorphicAccessJITStubRoutine::visitWeakImpl(VM& vm)
+bool PolymorphicAccessJITStubRoutine::reconcileWeakReferencesAtGCEndImpl(VM& vm)
 {
-    bool isValid = true;
-    for (StructureID weakReference : m_weakStructures)
-        isValid &= vm.heap.isMarked(weakReference.decode());
-    for (auto& accessCase : m_cases)
-        isValid &= accessCase->visitWeak(vm);
-    isValid &= Base::visitWeakImpl(vm);
-    return isValid;
+    return !hasDeadWeakReferenceAtGCEndImpl(vm);
+}
+
+bool PolymorphicAccessJITStubRoutine::hasDeadWeakReferenceAtGCEndImpl(VM& vm) const
+{
+    for (StructureID weakReference : m_weakStructures) {
+        if (!vm.heap.isMarked(weakReference.decode()))
+            return true;
+    }
+    for (auto& accessCase : m_cases) {
+        if (!accessCase->isStillLive(vm))
+            return true;
+    }
+    return Base::hasDeadWeakReferenceAtGCEndImpl(vm);
 }
 
 MarkingGCAwareJITStubRoutine::MarkingGCAwareJITStubRoutine(
@@ -205,13 +213,22 @@ void MarkingGCAwareJITStubRoutine::markRequiredObjectsImpl(SlotVisitor& visitor)
     markRequiredObjectsInternalImpl(visitor);
 }
 
-bool MarkingGCAwareJITStubRoutine::visitWeakImpl(VM& vm)
+bool MarkingGCAwareJITStubRoutine::reconcileWeakReferencesAtGCEndImpl(VM& vm)
 {
     for (auto& callLinkInfo : m_callLinkInfos) {
         if (callLinkInfo)
-            callLinkInfo->visitWeak(vm);
+            callLinkInfo->reconcileWeakReferencesAtGCEnd(vm);
     }
-    return Base::visitWeakImpl(vm);
+    return Base::reconcileWeakReferencesAtGCEndImpl(vm);
+}
+
+bool MarkingGCAwareJITStubRoutine::hasDeadWeakReferenceAtGCEndImpl(VM& vm) const
+{
+    for (auto& callLinkInfo : m_callLinkInfos) {
+        if (callLinkInfo && callLinkInfo->hasDeadWeakReferenceAtGCEnd(vm))
+            return true;
+    }
+    return Base::hasDeadWeakReferenceAtGCEndImpl(vm);
 }
 
 CallLinkInfo* MarkingGCAwareJITStubRoutine::callLinkInfoAtImpl(const ConcurrentJSLocker&, unsigned index)
@@ -231,6 +248,7 @@ GCAwareJITStubRoutineWithExceptionHandler::GCAwareJITStubRoutineWithExceptionHan
     , m_exceptionHandlerCallSiteIndex(exceptionHandlerCallSiteIndex)
 {
     RELEASE_ASSERT(m_codeBlockWithExceptionHandler);
+    ASSERT(m_codeBlockWithExceptionHandler == owner);
     ASSERT(!!m_codeBlockWithExceptionHandler->handlerForIndex(exceptionHandlerCallSiteIndex.bits()));
 }
 
@@ -240,24 +258,14 @@ GCAwareJITStubRoutineWithExceptionHandler::~GCAwareJITStubRoutineWithExceptionHa
     // We delay deallocation of m_exceptionHandlerCallSiteIndex until GCAwareJITStubRoutineWithExceptionHandler gets destroyed.
     // This means that CallSiteIndex can be reserved correctly so long as the code owned by GCAwareJITStubRoutineWithExceptionHandler is on the stack.
     // This is important since CallSite can be queried so long as this code is on the stack: StackVisitor can retreive CallSiteIndex from the stack.
-    ASSERT((!isCompilationThread() && !Thread::mayBeGCThread()) || vm().heap.isInPhase(CollectorPhase::End));
+    vm().heap.assertIsExclusiveAccessHolderOrConductorWithWorldStopped();
+    // aboutToDie() does not reach a stub that the IC has dropped, so a non-null CodeBlock may already be destroyed.
+    if (m_codeBlockWithExceptionHandler && !ownerIsDead())
+        m_codeBlockWithExceptionHandler->removeExceptionHandlerForCallSite(m_exceptionHandlerCallSiteIndex);
     if (m_codeOriginPool)
         m_codeOriginPool->removeDisposableCallSiteIndex(m_exceptionHandlerCallSiteIndex);
 #endif
 }
-
-void GCAwareJITStubRoutineWithExceptionHandler::observeZeroRefCountImpl()
-{
-#if ENABLE(DFG_JIT)
-    if (m_codeBlockWithExceptionHandler) {
-        m_codeBlockWithExceptionHandler->removeExceptionHandlerForCallSite(m_exceptionHandlerCallSiteIndex);
-        m_codeBlockWithExceptionHandler = nullptr;
-    }
-#endif
-
-    Base::observeZeroRefCountImpl();
-}
-
 
 Ref<PolymorphicAccessJITStubRoutine> createICJITStubRoutine(
     const MacroAssemblerCodeRef<JITStubRoutinePtrTag>& code,

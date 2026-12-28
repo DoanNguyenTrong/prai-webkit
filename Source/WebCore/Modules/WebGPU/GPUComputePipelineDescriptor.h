@@ -25,6 +25,8 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUPipelineDescriptorBase.h"
 #include "GPUProgrammableStage.h"
 #include "WebGPUComputePipelineDescriptor.h"
@@ -32,7 +34,7 @@
 namespace WebCore {
 
 struct GPUComputePipelineDescriptor : public GPUPipelineDescriptorBase {
-    WebGPU::ComputePipelineDescriptor convertToBacking(const Ref<GPUPipelineLayout>& autoLayout) const
+    WebGPUComputePipelineDescriptor convertToBacking(const Ref<GPUPipelineLayout>& autoLayout) const
     {
         return {
             {
@@ -47,3 +49,5 @@ struct GPUComputePipelineDescriptor : public GPUPipelineDescriptorBase {
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

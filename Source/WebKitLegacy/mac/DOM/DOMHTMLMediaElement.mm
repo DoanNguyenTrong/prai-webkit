@@ -44,7 +44,7 @@
 #import <wtf/GetPtr.h>
 #import <wtf/URL.h>
 
-#define IMPL RefPtr { static_cast<WebCore::HTMLMediaElement*>(reinterpret_cast<WebCore::Node*>(_internal)) }
+#define IMPL RefPtr { downcast<WebCore::HTMLMediaElement>(reinterpret_cast<WebCore::Node*>(_internal)) }
 
 @implementation DOMHTMLMediaElement
 
@@ -57,7 +57,7 @@
 - (NSString *)src
 {
     WebCore::JSMainThreadNullState state;
-    return IMPL->getURLAttribute(WebCore::HTMLNames::srcAttr).string().createNSString().autorelease();
+    return createNSString(IMPL->getURLAttribute(WebCore::HTMLNames::srcAttr).string()).autorelease();
 }
 
 - (void)setSrc:(NSString *)newSrc
@@ -69,7 +69,7 @@
 - (NSString *)currentSrc
 {
     WebCore::JSMainThreadNullState state;
-    return IMPL->currentSrc().string().createNSString().autorelease();
+    return createNSString(IMPL->currentSrc().string()).autorelease();
 }
 
 - (NSString *)crossOrigin

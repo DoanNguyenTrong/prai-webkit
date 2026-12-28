@@ -26,14 +26,12 @@
 #pragma once
 
 #include "APIObject.h"
-#include "ImageOptions.h"
 #include <JavaScriptCore/JSBase.h>
 #include <wtf/Forward.h>
 #include <wtf/RefPtr.h>
 #include <wtf/WeakPtr.h>
 
 namespace WebCore {
-class IntRect;
 class Range;
 struct SimpleRange;
 }
@@ -41,8 +39,6 @@ struct SimpleRange;
 namespace WebKit {
 
 class InjectedBundleNodeHandle;
-class InjectedBundleScriptWorld;
-class WebImage;
 
 class InjectedBundleRangeHandle : public API::ObjectImpl<API::Object::Type::BundleRangeHandle>, public CanMakeWeakPtr<InjectedBundleRangeHandle> {
 public:
@@ -53,11 +49,9 @@ public:
 
     Ref<InjectedBundleNodeHandle> document();
 
-    WebCore::IntRect boundingRectInWindowCoordinates() const;
-    RefPtr<WebImage> renderedImage(SnapshotOptions);
     String text() const;
 
-    WebCore::Range& coreRange() const { return m_range; }
+    WebCore::Range& coreRange() const LIFETIME_BOUND { return m_range; }
 
 private:
     InjectedBundleRangeHandle(WebCore::Range&);

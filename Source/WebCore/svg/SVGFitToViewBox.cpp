@@ -31,6 +31,7 @@
 #include "SVGNames.h"
 #include "SVGParserUtilities.h"
 #include "SVGPreserveAspectRatioValue.h"
+#include <expected>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringParsingBuffer.h>
 #include <wtf/text/StringView.h>
@@ -73,7 +74,7 @@ bool SVGFitToViewBox::parseAttribute(const QualifiedName& name, const AtomString
 {
     if (name == SVGNames::viewBoxAttr) {
         if (!value.isNull()) {
-            if (auto result = parseViewBox(value)) {
+            if (auto result = parseViewBoxAttribute(value)) {
                 setViewBox(WTF::move(*result));
                 return true;
             }
@@ -90,27 +91,10 @@ bool SVGFitToViewBox::parseAttribute(const QualifiedName& name, const AtomString
     return false;
 }
 
-std::optional<FloatRect> SVGFitToViewBox::parseViewBox(StringView value)
-{
-    return readCharactersForParsing(value, [&](auto buffer) {
-        return parseViewBoxGeneric(buffer);
-    });
-}
+enum class ViewBoxProblem : uint8_t { ExpectedFourNumbers, NegativeWidth, NegativeHeight };
 
-std::optional<FloatRect> SVGFitToViewBox::parseViewBox(StringParsingBuffer<Latin1Character>& buffer, bool validate)
+template<typename CharacterType> static std::expected<FloatRect, ViewBoxProblem> parseViewBoxNumbers(StringParsingBuffer<CharacterType>& buffer)
 {
-    return parseViewBoxGeneric(buffer, validate);
-}
-
-std::optional<FloatRect> SVGFitToViewBox::parseViewBox(StringParsingBuffer<char16_t>& buffer, bool validate)
-{
-    return parseViewBoxGeneric(buffer, validate);
-}
-
-template<typename CharacterType> std::optional<FloatRect> SVGFitToViewBox::parseViewBoxGeneric(StringParsingBuffer<CharacterType>& buffer, bool validate)
-{
-    StringView stringToParse = buffer.stringViewOfCharactersRemaining();
-
     skipOptionalSVGSpaces(buffer);
 
     auto x = parseNumber(buffer);
@@ -118,35 +102,69 @@ template<typename CharacterType> std::optional<FloatRect> SVGFitToViewBox::parse
     auto width = parseNumber(buffer);
     auto height = parseNumber(buffer, SuffixSkippingPolicy::DontSkip);
 
-    if (validate) {
-        Ref document = m_viewBox->contextElement()->document();
+    if (!x || !y || !width || !height)
+        return makeUnexpected(ViewBoxProblem::ExpectedFourNumbers);
+    if (*width < 0.0)
+        return makeUnexpected(ViewBoxProblem::NegativeWidth);
+    if (*height < 0.0)
+        return makeUnexpected(ViewBoxProblem::NegativeHeight);
 
-        if (!x || !y || !width || !height) {
-            protect(document->svgExtensions())->reportWarning(makeString("Problem parsing viewBox=\""_s, stringToParse, "\""_s));
+    return FloatRect { *x, *y, *width, *height };
+}
+
+template<typename CharacterType> static std::optional<FloatRect> parseViewBoxPrefixGeneric(StringParsingBuffer<CharacterType>& buffer)
+{
+    auto viewBox = parseViewBoxNumbers(buffer);
+    return viewBox ? std::optional { *viewBox } : std::nullopt;
+}
+
+std::optional<FloatRect> SVGFitToViewBox::parseViewBoxPrefix(StringParsingBuffer<Latin1Character>& buffer)
+{
+    return parseViewBoxPrefixGeneric(buffer);
+}
+
+std::optional<FloatRect> SVGFitToViewBox::parseViewBoxPrefix(StringParsingBuffer<char16_t>& buffer)
+{
+    return parseViewBoxPrefixGeneric(buffer);
+}
+
+std::optional<FloatRect> SVGFitToViewBox::parseViewBoxAttribute(StringView value)
+{
+    auto message = [&](ASCIILiteral problem) {
+        return makeString("Invalid viewBox=\""_s, value, "\": "_s, problem);
+    };
+    auto reportWarning = [&](ASCIILiteral problem) {
+        protect(protect(m_viewBox->contextElement()->document())->svgExtensions())->reportWarning(message(problem));
+    };
+    auto reportError = [&](ASCIILiteral problem) {
+        protect(protect(m_viewBox->contextElement()->document())->svgExtensions())->reportError(message(problem));
+    };
+
+    return readCharactersForParsing(value, [&](auto buffer) -> std::optional<FloatRect> {
+        auto viewBox = parseViewBoxNumbers(buffer);
+        if (!viewBox) {
+            switch (viewBox.error()) {
+            case ViewBoxProblem::ExpectedFourNumbers:
+                reportWarning("expected four numbers"_s);
+                break;
+            case ViewBoxProblem::NegativeWidth:
+                reportError("width must not be negative"_s);
+                break;
+            case ViewBoxProblem::NegativeHeight:
+                reportError("height must not be negative"_s);
+                break;
+            }
             return std::nullopt;
         }
 
-        // Check that width is positive.
-        if (*width < 0.0) {
-            protect(document->svgExtensions())->reportError("A negative value for ViewBox width is not allowed"_s);
-            return std::nullopt;
-        }
-
-        // Check that height is positive.
-        if (*height < 0.0) {
-            protect(document->svgExtensions())->reportError("A negative value for ViewBox height is not allowed"_s);
-            return std::nullopt;
-        }
-
-        // Nothing should come after the last, fourth number.
         skipOptionalSVGSpaces(buffer);
         if (buffer.hasCharactersRemaining()) {
-            protect(document->svgExtensions())->reportWarning(makeString("Problem parsing viewBox=\""_s, stringToParse, "\""_s));
+            reportWarning("unexpected content after the fourth number"_s);
             return std::nullopt;
         }
-    }
 
-    return FloatRect { x.value_or(0), y.value_or(0), width.value_or(0), height.value_or(0) };
+        return *viewBox;
+    });
 }
 
 AffineTransform SVGFitToViewBox::viewBoxToViewTransform(const FloatRect& viewBoxRect, const SVGPreserveAspectRatioValue& preserveAspectRatio, float viewWidth, float viewHeight)

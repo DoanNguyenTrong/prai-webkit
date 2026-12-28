@@ -28,7 +28,6 @@
 #include <wtf/Threading.h>
 
 #include <bmalloc/BPlatform.h>
-#include <bmalloc/pas_process.h>
 #include <cstring>
 #include <wtf/DateMath.h>
 #include <wtf/FastMalloc.h>
@@ -38,8 +37,11 @@
 #include <wtf/ThreadGroup.h>
 #include <wtf/ThreadingPrimitives.h>
 #include <wtf/WTFConfig.h>
-#include <wtf/text/AtomString.h>
 #include <wtf/threads/Signals.h>
+
+#if USE(OPENSSL)
+#include <openssl/crypto.h>
+#endif
 
 #if PLATFORM(COCOA)
 #include <wtf/cocoa/Entitlements.h>
@@ -95,7 +97,7 @@ ThreadSuspendLocker::~ThreadSuspendLocker()
 }
 #endif
 
-static std::optional<size_t> NODELETE stackSize(ThreadType threadType)
+NODELETE static std::optional<size_t> stackSize(ThreadType threadType)
 {
     // Return the stack size for the created thread based on its type.
     // If the stack size is not specified, then use the system default. Platforms can tune the values here.
@@ -215,15 +217,6 @@ void Thread::initializeInThread()
         allThreads().add(*this); // Must have stack bounds before adding to allThreads()
 #endif
 
-    m_currentAtomStringTable = &m_defaultAtomStringTable;
-#if USE(WEB_THREAD)
-    // On iOS, one AtomStringTable is shared between the main UI thread and the WebThread.
-    if (isWebThread() || isUIThread()) {
-        static NeverDestroyed<AtomStringTable> sharedStringTable;
-        m_currentAtomStringTable = &sharedStringTable.get();
-    }
-#endif
-
 #if OS(LINUX)
     m_id = currentID();
 #endif
@@ -233,7 +226,7 @@ void Thread::entryPoint(NewThreadContext* newThreadContext)
 {
     Function<void()> function;
     {
-        // Ref is already incremented by Thread::create.
+        // Ref is already incremented by Thread::tryCreate.
         Ref context = adoptRef(*newThreadContext);
         // Block until our creating thread has completed any extra setup work, including establishing ThreadIdentifier.
         MutexLocker locker(context->mutex);
@@ -264,6 +257,13 @@ void Thread::entryPoint(NewThreadContext* newThreadContext)
 
 Ref<Thread> Thread::create(ASCIILiteral name, Function<void()>&& entryPoint, ThreadType threadType, QOS qos, SchedulingPolicy schedulingPolicy, StackAllocationSpecification stackSpec)
 {
+    RefPtr thread = tryCreate(name, WTF::move(entryPoint), threadType, qos, schedulingPolicy, stackSpec);
+    RELEASE_ASSERT(thread);
+    return thread.releaseNonNull();
+}
+
+RefPtr<Thread> Thread::tryCreate(ASCIILiteral name, Function<void()>&& entryPoint, ThreadType threadType, QOS qos, SchedulingPolicy schedulingPolicy, StackAllocationSpecification stackSpec)
+{
     WTF::initialize();
 
     Ref thread = adoptRef(*new Thread(qos, schedulingPolicy, Thread::IsMain::No));
@@ -278,7 +278,10 @@ Ref<Thread> Thread::create(ASCIILiteral name, Function<void()>&& entryPoint, Thr
                 stackSpec = StackAllocationSpecification::RequestSize(maybeSize.value());
         }
         bool success = thread->establishHandle(context.get(), stackSpec, qos, schedulingPolicy);
-        RELEASE_ASSERT(success);
+        if (!success) {
+            context->deref();
+            return nullptr;
+        }
 
 #if HAVE(STACK_BOUNDS_FOR_NEW_THREAD)
         thread->m_stack = StackBounds::newThreadStackBounds(thread->m_handle);
@@ -299,9 +302,16 @@ Ref<Thread> Thread::create(ASCIILiteral name, Function<void()>&& entryPoint, Thr
     return thread;
 }
 
+#if !OS(WINDOWS)
+bool processIsShuttingDown()
+{
+    return false;
+}
+#endif
+
 void Thread::didExit()
 {
-    if (pas_process_is_shutting_down())
+    if (processIsShuttingDown())
         return;
 
     allThreads().remove(*this);
@@ -362,8 +372,7 @@ void Thread::registerGCThread(GCThreadType gcThreadType)
 
 bool Thread::mayBeGCThread()
 {
-    // TODO: FIX THIS
-    return Thread::currentSingleton().gcThreadType() != GCThreadType::None || Thread::currentSingleton().m_isCompilationThread;
+    return Thread::currentSingleton().gcThreadType() != GCThreadType::None;
 }
 
 void Thread::registerJSThread(Thread& thread)
@@ -396,15 +405,32 @@ void Thread::setCurrentThreadIsUserInitiated(int relativePriority)
 #endif
 }
 
+void Thread::setCurrentHelperThreadQOS(QOS qos)
+{
+    Thread& thread = currentSingleton();
+    if (thread.m_qos == qos)
+        return;
+    thread.m_qos = qos;
+#if HAVE(QOS_CLASSES)
+    pthread_set_qos_class_self_np(dispatchQOSClass(qos), 0);
+#else
+    thread.updateSchedulingAttributes(SchedulingState::Full);
+#endif
+}
+
 void Thread::setCurrentThreadQOS(QOS qos)
 {
     Thread& thread = currentSingleton();
+#if OS(LINUX)
+    // Only secondary helper threads can run with non-default priority.
+    qos = defaultQOS;
+#endif
     thread.m_qos = qos;
     thread.initializeSchedulingAttributes();
 }
 
 #if HAVE(QOS_CLASSES)
-static Thread::QOS NODELETE toQOS(qos_class_t qosClass)
+NODELETE static Thread::QOS toQOS(qos_class_t qosClass)
 {
     switch (qosClass) {
     case QOS_CLASS_USER_INTERACTIVE:
@@ -423,12 +449,13 @@ static Thread::QOS NODELETE toQOS(qos_class_t qosClass)
 }
 #endif
 
-auto Thread::currentThreadQOS() -> QOS
+auto Thread::currentThreadQOS() -> std::optional<QOS>
 {
 #if HAVE(QOS_CLASSES)
-    qos_class_t qos = QOS_CLASS_DEFAULT;
-    int relativePriority;
-    pthread_get_qos_class_np(pthread_self(), &qos, &relativePriority);
+    qos_class_t qos = QOS_CLASS_UNSPECIFIED;
+    pthread_get_qos_class_np(pthread_self(), &qos, nullptr);
+    if (qos == QOS_CLASS_UNSPECIFIED)
+        return std::nullopt;
     return toQOS(qos);
 #else
     return currentSingleton().qos();
@@ -470,6 +497,10 @@ void initialize()
 {
     static std::once_flag onceKey;
     std::call_once(onceKey, [] {
+#if USE(OPENSSL) && defined(OPENSSL_INIT_NO_ATEXIT)
+        // Keep OpenSSL usable until the process ends to prevent race with JSC JIT workers.
+        OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr);
+#endif
 #if ENABLE(CONJECTURE_ASSERT)
         wtfConjectureAssertIsEnabled = !!getenv("ENABLE_WEBKIT_CONJECTURE_ASSERT");
 #endif

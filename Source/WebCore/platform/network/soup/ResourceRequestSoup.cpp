@@ -32,6 +32,7 @@
 #include "SharedBuffer.h"
 #include "URLSoup.h"
 #include "WebKitFormDataInputStream.h"
+#include <wtf/glib/GLibExtras.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/WTFString.h>
 
@@ -69,7 +70,7 @@ static GRefPtr<GUri> soupFirstPartyForCookies(const URL& firstPartyForCookies)
             return urlToSoupURI(originURL);
     }
 
-    return adoptGRef(g_uri_build(G_URI_FLAGS_NONE, firstPartyForCookies.protocol().utf8().data(), nullptr, nullptr, -1, "", nullptr, nullptr));
+    return adoptGRef(g_uri_build(G_URI_FLAGS_NONE, makeUTF8CString(firstPartyForCookies.protocol()).legacyCStringPointer(), nullptr, nullptr, -1, "", nullptr, nullptr));
 }
 
 GRefPtr<SoupMessage> ResourceRequest::createSoupMessage(BlobRegistryImpl& blobRegistry) const
@@ -82,9 +83,9 @@ GRefPtr<SoupMessage> ResourceRequest::createSoupMessage(BlobRegistryImpl& blobRe
     if (!isValidHTTPToken(method))
         return nullptr;
 
-    GRefPtr soupMessage = adoptGRef(soup_message_new_from_uri(method.ascii().data(), uri.get()));
+    GRefPtr soupMessage = adoptGRef(soup_message_new_from_uri(byteCast<char>(makeLatin1CString(method).data()), uri.get()));
 
-    soup_message_set_priority(soupMessage.get(), toSoupMessagePriority(priority()));
+    soup_message_set_priority(soupMessage.get(), toSoupMessagePriority(internalPriority()));
 
     updateSoupMessageHeaders(soup_message_get_request_headers(soupMessage.get()));
 
@@ -119,7 +120,7 @@ void ResourceRequest::updateSoupMessageBody(SoupMessage* soupMessage, BlobRegist
     auto& elements = formData->elements();
     if (elements.size() == 1 && !formData->alwaysStream()) {
         if (auto* vector = std::get_if<Vector<uint8_t>>(&elements[0].data)) {
-            GRefPtr<GBytes> bytes = adoptGRef(g_bytes_new_static(vector->span().data(), vector->size()));
+            GRefPtr bytes = gBytesNewStatic(vector->span());
             soup_message_set_request_body_from_bytes(soupMessage, nullptr, bytes.get());
             return;
         }
@@ -161,7 +162,7 @@ void ResourceRequest::updateSoupMessageHeaders(SoupMessageHeaders* soupHeaders) 
     if (!headers.isEmpty()) {
         HTTPHeaderMap::const_iterator end = headers.end();
         for (HTTPHeaderMap::const_iterator it = headers.begin(); it != end; ++it)
-            soup_message_headers_append(soupHeaders, it->key.utf8().data(), it->value.utf8().data());
+            soup_message_headers_append(soupHeaders, makeUTF8CString(it->key).legacyCStringPointer(), makeUTF8CString(it->value).legacyCStringPointer());
     }
 }
 
@@ -192,7 +193,7 @@ GRefPtr<GUri> ResourceRequest::createSoupURI() const
 void ResourceRequest::updateFromDelegatePreservingOldProperties(const ResourceRequest& delegateProvidedRequest)
 {
     // These are things we don't want willSendRequest delegate to mutate or reset.
-    ResourceLoadPriority oldPriority = priority();
+    auto oldPriority = internalPriority();
     RefPtr<FormData> oldHTTPBody = httpBody();
     bool isHiddenFromInspector = hiddenFromInspector();
     auto oldRequester = requester();
@@ -201,7 +202,7 @@ void ResourceRequest::updateFromDelegatePreservingOldProperties(const ResourceRe
 
     *this = delegateProvidedRequest;
 
-    setPriority(oldPriority);
+    setInternalPriority(oldPriority);
     setHTTPBody(WTF::move(oldHTTPBody));
     setHiddenFromInspector(isHiddenFromInspector);
     setRequester(oldRequester);
@@ -210,11 +211,14 @@ void ResourceRequest::updateFromDelegatePreservingOldProperties(const ResourceRe
         setInspectorInitiatorNodeIdentifier(*oldInspectorInitiatorNodeIdentifier);
 }
 
-ResourceRequest ResourceRequest::fromResourceRequestData(ResourceRequestData&& requestData)
+ResourceRequest ResourceRequest::fromResourceRequestData(ResourceRequestData&& requestData, bool shouldBlockThirdPartyStorage, bool hiddenFromInspector)
 {
-    if (std::holds_alternative<ResourceRequestBase::RequestData>(requestData))
-        return ResourceRequest(WTF::move(std::get<ResourceRequestBase::RequestData>(requestData)));
-    return ResourceRequest(WTF::move(std::get<ResourceRequestPlatformData>(requestData)));
+    ResourceRequest request = std::holds_alternative<ResourceRequestBase::RequestData>(requestData)
+        ? ResourceRequest(WTF::move(std::get<ResourceRequestBase::RequestData>(requestData)))
+        : ResourceRequest(WTF::move(std::get<ResourceRequestPlatformData>(requestData)));
+    request.setShouldBlockThirdPartyStorage(shouldBlockThirdPartyStorage);
+    request.setHiddenFromInspector(hiddenFromInspector);
+    return request;
 }
 
 ResourceRequestData ResourceRequest::getRequestDataToSerialize() const

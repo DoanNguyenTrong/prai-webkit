@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <WebCore/AffineTransform.h>
 #include <WebCore/FloatPoint3D.h>
 #include <WebCore/PaintPhase.h>
 #include <WebCore/RenderElement.h>
@@ -40,6 +41,8 @@ class RenderSVGResourceMarker;
 class RenderSVGResourceMasker;
 class RenderSVGResourcePaintServer;
 class SVGGraphicsElement;
+class SVGPaintServerCache;
+enum class SVGPaintType : bool;
 
 namespace Style {
 struct SVGMarkerResource;
@@ -59,8 +62,6 @@ enum class ContentChangeType : uint8_t {
     Model
 };
 
-enum class SVGPaintType : bool { Fill, Stroke };
-
 class RenderLayerModelObject : public RenderElement {
     WTF_MAKE_TZONE_ALLOCATED(RenderLayerModelObject);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(RenderLayerModelObject);
@@ -69,45 +70,40 @@ public:
 
     void destroyLayer();
 
-    bool NODELETE hasSelfPaintingLayer() const;
+    NODELETE bool hasSelfPaintingLayer() const;
     RenderLayer* layer() const LIFETIME_BOUND { return m_layer.get(); }
-
-    void styleWillChange(Style::Difference, const Style::ComputedStyle& newStyle) override;
-    void styleDidChange(Style::Difference, const Style::ComputedStyle* oldStyle) override;
 
     virtual bool requiresLayer() const = 0;
     bool requiresLayerForSVGIntrinsicReasons() const;
+    bool hasSVGGroupingWillChangeProperty() const;
+    bool hasSVG3DTransformRelatedProperty() const;
 
     // Returns false if the rect has no intersection with the applied clip rect. When the context specifies edge-inclusive
     // intersection, this return value allows distinguishing between no intersection and zero-area intersection.
-    virtual bool applyCachedClipAndScrollPosition(RepaintRects&, const RenderLayerModelObject*, VisibleRectContext) const;
+    virtual bool applyCachedClipAndScrollPosition(RepaintRects&, const RenderLayerModelObject*, const VisibleRectContext&) const;
 
     virtual bool isScrollableOrRubberbandableBox() const { return false; }
 
-    bool NODELETE shouldPlaceVerticalScrollbarOnLeft() const;
+    NODELETE bool shouldPlaceVerticalScrollbarOnLeft() const;
 
-    std::optional<LayoutRect> NODELETE cachedLayerClippedOverflowRect() const;
-
-    bool startAnimation(double timeOffset, const GraphicsLayerAnimation&, const BlendingKeyframes&) override;
+    bool startAnimation(double timeOffset, const GraphicsLayerAnimation&, const BlendingKeyframes&, const IntOutsets& filterAnimationOutsets) override;
     void animationPaused(double timeOffset, const BlendingKeyframes&) override;
     void animationFinished(const BlendingKeyframes&) override;
     void transformRelatedPropertyDidChange() override;
 
-    void suspendAnimations(MonotonicTime = MonotonicTime()) override;
-
-    // Single source of truth deciding if a SVG renderer should be painted. All SVG renderers
-    // use this method to test if they should continue processing in the paint() function or stop.
-    bool shouldPaintSVGRenderer(const PaintInfo&, const OptionSet<PaintPhase> relevantPaintPhases = OptionSet<PaintPhase>()) const;
+    bool shouldPaintSVGLeafRenderer(const PaintInfo&, const OptionSet<PaintPhase> relevantPaintPhases) const;
+    bool shouldPaintSVGContainerRenderer(const PaintInfo&, const OptionSet<PaintPhase> relevantPaintPhases) const;
 
     // Provides the SVG implementation for computeVisibleRectsInContainer().
     // This lives in RenderLayerModelObject, which is the common base-class for all SVG renderers.
-    std::optional<RepaintRects> computeVisibleRectsInSVGContainer(const RepaintRects&, const RenderLayerModelObject* container, VisibleRectContext) const;
+    std::optional<RepaintRects> computeVisibleRectsInSVGContainer(const RepaintRects&, const RenderLayerModelObject* container, const VisibleRectContext&, VisibleRectState) const;
 
     // Provides the SVG implementation for mapLocalToContainer().
     // This lives in RenderLayerModelObject, which is the common base-class for all SVG renderers.
     void mapLocalToSVGContainer(const RenderLayerModelObject* ancestorContainer, TransformState&, OptionSet<MapCoordinatesMode>, bool* wasFixed) const;
 
-    void applySVGTransform(TransformationMatrix&, const SVGGraphicsElement&, const Style::ComputedStyle&, const FloatRect& boundingBox, const std::optional<AffineTransform>& preApplySVGTransformMatrix, const std::optional<AffineTransform>& postApplySVGTransformMatrix, OptionSet<Style::TransformResolverOption>) const;
+    void applySVGTransform(TransformationMatrix&, const SVGGraphicsElement&, const Style::ComputedStyle&, const FloatRect& boundingBox, const std::optional<AffineTransform>& preApplyTransform, const std::optional<AffineTransform>& postApplyTransform, OptionSet<Style::TransformResolverOption>) const;
+    void applySVGTransform(TransformationMatrix&, const AffineTransform& svgTransform, const AffineTransform* motionTransform, const Style::ComputedStyle&, const FloatRect& boundingBox, const std::optional<AffineTransform>& preApplyTransform, const std::optional<AffineTransform>& postApplyTransform, OptionSet<Style::TransformResolverOption>) const;
     void updateHasSVGTransformFlags();
     virtual bool needsHasSVGTransformFlags() const { ASSERT_NOT_REACHED(); return false; }
 
@@ -123,7 +119,7 @@ public:
     void updateTransformAndRepaintForSVGAfterAttributeChange(SVGAttributeChangeRepaintMode = SVGAttributeChangeRepaintMode::Issue);
     bool svgTransformAttributeChangeInducesLayerComposition();
 
-    LayoutPoint nominalSVGLayoutLocation() const { return flooredLayoutPoint(objectBoundingBoxWithoutTransformations().minXMinYCorner()); }
+    LayoutPoint nominalSVGLayoutLocation() const { return flooredLayoutPoint(objectBoundingBoxWithoutTransforms().minXMinYCorner()); }
     LayoutPoint objectBoundingBoxLocation() const { return flooredLayoutPoint(objectBoundingBox().minXMinYCorner()); }
     virtual LayoutPoint currentSVGLayoutLocation() const { ASSERT_NOT_REACHED(); return { }; }
     virtual void setCurrentSVGLayoutLocation(const LayoutPoint&) { ASSERT_NOT_REACHED(); }
@@ -148,9 +144,10 @@ public:
     void paintSVGMask(PaintInfo&, const LayoutPoint& adjustedPaintOffset) const;
     void paintSVGEventRegion(PaintInfo&, const LayoutPoint& paintOffset);
 
-    TransformationMatrix* NODELETE layerTransform() const;
+    NODELETE TransformationMatrix* layerTransform() const;
 
     virtual void updateLayerTransform();
+    void updateTransform();
     virtual void applyTransform(TransformationMatrix&, const Style::ComputedStyle&, const FloatRect& boundingBox, OptionSet<Style::TransformResolverOption>) const = 0;
     void applyTransform(TransformationMatrix&, const Style::ComputedStyle&, const FloatRect& boundingBox) const;
 
@@ -162,46 +159,59 @@ public:
     // a renderer whose transform changed without a layout. No-op otherwise.
     virtual void invalidateCachedSVGTransformDependentBoundingBoxes() { }
 
+    void invalidateCachedSVGBoundingBoxesOfAncestors() const;
+    void invalidateNonScalingStrokeCachesInSubtreeForSVG(const std::optional<AffineTransform>& oldTransform, const AffineTransform& newTransform);
+
+    NODELETE bool transformReferenceBoxIsSVGViewport() const;
     inline bool shouldUsePositionedClipping() const;
 
 #if ASSERT_ENABLED
     bool layerAccessPreventedSlow() const;
 #endif
 
-    AffineTransform computeRendererTransform() const;
+    // Nominal transform: the element's transform relative to nominalSVGLayoutLocation(), used for painting and layers.
+    // User-space transform: the same transform relative to the user space origin (0, 0), where the geometry lives.
+    AffineTransform computeNominalTransform() const;
+    AffineTransform computeUserSpaceTransform() const;
+    AffineTransform nominalTransform() const;
+    AffineTransform userSpaceTransform() const;
+    virtual void updateCachedNominalTransform() { }
 
     void contentChanged(ContentChangeType, const std::optional<FloatRect>& = std::nullopt);
 
     bool hasAcceleratedCompositing() const;
 
+    bool createLayerIfAllowed();
+    void removeOnlyThisLayer();
+    void removeOnlyThisLayerWithRepaint();
+
+    std::optional<AffineTransform> nominalTransformBeforeStyleChange(const Style::ComputedStyle& oldStyle) const;
+    bool markSVGTextForRelayoutIfScaleChanged(const AffineTransform& previousTransform, const AffineTransform& currentTransform);
+
 protected:
-    RenderLayerModelObject(Type, Element&, Style::ComputedStyle&&, OptionSet<TypeFlag>, TypeSpecificFlags);
-    RenderLayerModelObject(Type, Document&, Style::ComputedStyle&&, OptionSet<TypeFlag>, TypeSpecificFlags);
+    RenderLayerModelObject(Type, Element&, UniqueRef<Style::ComputedStyle>&&, OptionSet<TypeFlag>, TypeSpecificFlags);
+    RenderLayerModelObject(Type, Document&, UniqueRef<Style::ComputedStyle>&&, OptionSet<TypeFlag>, TypeSpecificFlags);
 
     void createLayer();
     void willBeDestroyed() override;
 
-    virtual void updateFromStyle() { }
+    virtual std::optional<AffineTransform> cachedNominalTransform() const { return std::nullopt; }
+    virtual void updateSupplementalTransform() { }
 
 private:
-    bool createLayerIfAllowed();
-    void removeOnlyThisLayerWithRepaint();
+    AffineTransform convertToUserSpaceTransform(const AffineTransform& nominalTransform) const;
 
     RenderSVGResourceMarker* svgMarkerResourceFromStyle(const Style::SVGMarkerResource&) const;
 
     RenderSVGResourcePaintServer* svgPaintServerResourceFromStyle(const Style::SVGPaint&, const Style::ComputedStyle&, SVGPaintType) const;
 
-    UniquelyOwnedPtr<RenderLayer> m_layer;
+    virtual SVGPaintServerCache* svgPaintServerCache() const { return nullptr; }
 
-    // Used to store state between styleWillChange and styleDidChange
-    static bool s_wasFloating;
-    static bool s_hadLayer;
-    static bool s_wasTransformed;
-    static bool s_layerWasSelfPainting;
+    UniquelyOwnedPtr<RenderLayer> m_layer;
 };
 
 // Pixel-snapping (== 'device pixel alignment') helpers.
-bool NODELETE rendererNeedsPixelSnapping(const RenderLayerModelObject&);
+NODELETE bool rendererNeedsPixelSnapping(const RenderLayerModelObject&);
 FloatRect snapRectToDevicePixelsIfNeeded(const LayoutRect&, const RenderLayerModelObject&);
 FloatRect snapRectToDevicePixelsIfNeeded(const FloatRect&, const RenderLayerModelObject&);
 

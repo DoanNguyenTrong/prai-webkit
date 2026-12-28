@@ -84,6 +84,12 @@ void WebInspectorUI::establishConnection(WebPageProxyIdentifier inspectedPageIde
     didEstablishConnection();
 }
 
+void WebInspectorUI::disconnectFrontend()
+{
+    if (RefPtr frontendHost = m_frontendHost)
+        frontendHost->disconnectClient();
+}
+
 void WebInspectorUI::updateConnection()
 {
     RefPtr backendConnection = m_backendConnection;
@@ -108,7 +114,7 @@ void WebInspectorUI::windowObjectCleared()
     if (frontendHost)
         frontendHost->disconnectClient();
 
-    frontendHost = InspectorFrontendHost::create(this, protect(RefPtr { m_page.get() }->corePage()).get());
+    frontendHost = InspectorFrontendHost::create(this, protect(protect(m_page)->corePage()).get());
     m_frontendHost = frontendHost.copyRef();
     frontendHost->addSelfToGlobalObjectInWorld(mainThreadNormalWorldSingleton());
 }
@@ -247,7 +253,7 @@ void WebInspectorUI::setDockSide(DockSide dockSide)
 
     m_dockSide = dockSide;
 
-    m_frontendAPIDispatcher->dispatchCommandWithResultAsync("setDockSide"_s, { JSON::Value::create(String(dockSideString)) });
+    m_frontendAPIDispatcher->dispatchCommandWithResultAsync("setDockSide"_s, { JSON::Value::create(String(dockSideString).releaseImpl()) });
 }
 
 void WebInspectorUI::setDockingUnavailable(bool unavailable)
@@ -266,7 +272,7 @@ void WebInspectorUI::setIsVisible(bool visible)
 
 void WebInspectorUI::updateFindString(const String& findString)
 {
-    m_frontendAPIDispatcher->dispatchCommandWithResultAsync("updateFindString"_s, { JSON::Value::create(findString) });
+    m_frontendAPIDispatcher->dispatchCommandWithResultAsync("updateFindString"_s, { JSON::Value::create(findString.impl()) });
 }
 
 void WebInspectorUI::changeAttachedWindowHeight(unsigned height)
@@ -294,9 +300,19 @@ void WebInspectorUI::revealFileExternally(const String& path)
     sendToParentProcess(Messages::WebInspectorUIProxy::RevealFileExternally(path));
 }
 
-void WebInspectorUI::save(Vector<InspectorFrontendClient::SaveData>&& saveDatas, bool forceSaveAs)
+void WebInspectorUI::requestDisableSiteIsolation()
 {
-    sendToParentProcess(Messages::WebInspectorUIProxy::Save(WTF::move(saveDatas), forceSaveAs));
+    sendToParentProcess(Messages::WebInspectorUIProxy::RequestDisableSiteIsolation());
+}
+
+void WebInspectorUI::setSiteIsolationDisablingAvailable(bool available)
+{
+    m_frontendAPIDispatcher->dispatchCommandWithResultAsync("setSiteIsolationDisablingAvailable"_s, { JSON::Value::create(available) });
+}
+
+void WebInspectorUI::save(SaveMode mode, Vector<InspectorFrontendClient::SaveData>&& saveDatas, bool forceSaveAs)
+{
+    sendToParentProcess(Messages::WebInspectorUIProxy::Save(mode, WTF::move(saveDatas), forceSaveAs));
 }
 
 void WebInspectorUI::load(const WTF::String& path, CompletionHandler<void(const String&)>&& completionHandler)
@@ -344,7 +360,7 @@ bool WebInspectorUI::supportsDiagnosticLogging()
 
 void WebInspectorUI::logDiagnosticEvent(const String& eventName, const DiagnosticLoggingClient::ValueDictionary& dictionary)
 {
-    protect(protect(RefPtr { m_page.get() }->corePage())->diagnosticLoggingClient())->logDiagnosticMessageWithValueDictionary(eventName, "Web Inspector Frontend Diagnostics"_s, dictionary, ShouldSample::No);
+    protect(protect(protect(m_page)->corePage())->diagnosticLoggingClient())->logDiagnosticMessageWithValueDictionary(eventName, "Web Inspector Frontend Diagnostics"_s, dictionary, ShouldSample::No);
 }
 
 void WebInspectorUI::setDiagnosticLoggingAvailable(bool available)
@@ -405,7 +421,7 @@ void WebInspectorUI::showResources()
 
 void WebInspectorUI::showMainResourceForFrame(const String& frameIdentifier)
 {
-    m_frontendAPIDispatcher->dispatchCommandWithResultAsync("showMainResourceForFrame"_s, { JSON::Value::create(frameIdentifier) });
+    m_frontendAPIDispatcher->dispatchCommandWithResultAsync("showMainResourceForFrame"_s, { JSON::Value::create(frameIdentifier.impl()) });
 }
 
 void WebInspectorUI::startPageProfiling()

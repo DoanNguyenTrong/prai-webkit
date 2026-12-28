@@ -27,9 +27,11 @@
 #import "CommandBuffer.h"
 
 #import "APIConversions.h"
+#import "Instance.h"
+#import <wtf/Borrow.h>
 #import <wtf/TZoneMallocInlines.h>
 
-namespace WebGPU {
+namespace WebGPU::Metal {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(CommandBuffer);
 
@@ -58,9 +60,28 @@ void CommandBuffer::retainTimestampsForOneUpdateLoop()
 CommandBuffer::~CommandBuffer()
 {
     retainTimestampsForOneUpdateLoop();
+    releasePriorCommandBuffers();
     m_device->getQueue()->removeMTLCommandBuffer(m_commandBuffer);
     m_commandBuffer = nil;
     m_cachedCommandBuffer = nil;
+}
+
+void CommandBuffer::setPriorCommandBuffers(Vector<RetainPtr<id<MTLCommandBuffer>>>&& commandBuffers)
+{
+    m_priorCommandBuffers = WTF::move(commandBuffers);
+}
+
+Vector<RetainPtr<id<MTLCommandBuffer>>> CommandBuffer::takePriorCommandBuffers()
+{
+    return std::exchange(m_priorCommandBuffers, { });
+}
+
+void CommandBuffer::releasePriorCommandBuffers()
+{
+    auto commandBuffers = takePriorCommandBuffers();
+    Ref queue = m_device->getQueue();
+    for (auto& commandBuffer : borrow(commandBuffers))
+        queue->removeMTLCommandBuffer(commandBuffer.get());
 }
 
 void CommandBuffer::setLabel(String&& label)
@@ -70,16 +91,19 @@ void CommandBuffer::setLabel(String&& label)
 
 void CommandBuffer::makeInvalid(NSString* lastError)
 {
-    if (!m_commandBuffer || m_commandBuffer.status >= MTLCommandBufferStatusCommitted)
+    if (!m_commandBuffer || m_commandBuffer.status >= MTLCommandBufferStatusEnqueued)
         return;
 
     m_lastErrorString = lastError;
     m_device->getQueue()->removeMTLCommandBuffer(m_commandBuffer);
     retainTimestampsForOneUpdateLoop();
+    releasePriorCommandBuffers();
     m_commandBuffer = nil;
     m_cachedCommandBuffer = nil;
-    if (RefPtr commandEncoder = m_commandEncoder)
+    if (RefPtr commandEncoder = m_commandEncoder) {
         commandEncoder->clearTracking();
+        m_device->getQueue()->discardProvisionalTextureClears(commandEncoder->uniqueId());
+    }
     m_commandEncoder = nullptr;
     m_preCommitHandlers.clear();
     m_postCommitHandlers.clear();
@@ -90,9 +114,11 @@ bool CommandBuffer::preCommitHandler()
     bool result = true;
     if (RefPtr commandEncoder = m_commandEncoder) {
         auto& commandEncoderRef = *commandEncoder;
-        for (auto& function : m_preCommitHandlers)
+        m_device->getQueue()->resolveProvisionalTextureClears(commandEncoderRef.uniqueId());
+        for (auto& function : borrow(m_preCommitHandlers))
             result = function(*this, commandEncoderRef) && result;
-    }
+    } else
+        m_device->getQueue()->resolveProvisionalTextureClears();
 
     m_preCommitHandlers.clear();
     return result;
@@ -100,7 +126,7 @@ bool CommandBuffer::preCommitHandler()
 
 void CommandBuffer::postCommitHandler()
 {
-    for (auto& function : m_postCommitHandlers)
+    for (auto& function : borrow(m_postCommitHandlers))
         function(m_cachedCommandBuffer);
 
     m_postCommitHandlers.clear();
@@ -117,14 +143,28 @@ void CommandBuffer::makeInvalidDueToCommit(NSString* lastError)
         [m_commandBuffer encodeSignalEvent:m_sharedEvent value:m_sharedEventSignalValue];
 
     m_cachedCommandBuffer = m_commandBuffer;
-    [m_commandBuffer addCompletedHandler:[protectedThis = protect(*this)](id<MTLCommandBuffer>) {
+    if (RefPtr instance = m_device->weakInstance())
+        instance->retainCommandBuffer(*this, m_commandBuffer);
+    [m_commandBuffer addCompletedHandler:[protectedThis = protect(*this)](id<MTLCommandBuffer> completedCommandBuffer) {
+        // GPUStartTime/GPUEndTime bracket execution on the GPU; kernelStartTime/kernelEndTime only bracket the driver scheduling it.
+        double gpuStartTime = completedCommandBuffer.GPUStartTime;
+        double gpuEndTime = completedCommandBuffer.GPUEndTime;
+        protectedThis->m_gpuExecutionDurationSeconds.store(gpuEndTime - gpuStartTime, std::memory_order_relaxed);
         protectedThis->m_commandBufferComplete.signal();
-        protectedThis->m_device->getQueue()->scheduleWork([protectedThis]() mutable {
+        protectedThis->m_device->getQueue()->scheduleWork([weakThis = ThreadSafeWeakPtr { protectedThis.get() }, gpuStartTime, gpuEndTime]() mutable {
+            RefPtr protectedThis { weakThis.get() };
+            if (!protectedThis)
+                return;
             protectedThis->m_cachedCommandBuffer = nil;
-            if (RefPtr commandEncoder = protectedThis->m_commandEncoder)
+            if (RefPtr commandEncoder = protectedThis->m_commandEncoder) {
+                commandEncoder->recordGPUExecutionWindowOnCanvasTextures(gpuStartTime, gpuEndTime);
                 commandEncoder->clearTracking();
+            }
 
             protectedThis->m_commandEncoder = nullptr;
+
+            if (RefPtr instance = protectedThis->m_device->weakInstance())
+                instance->releaseCompletedCommandBuffers();
         });
     }];
     m_lastErrorString = lastError;
@@ -138,29 +178,13 @@ NSString* CommandBuffer::lastError() const
 
 bool CommandBuffer::waitForCompletion()
 {
+    m_device->getQueue()->flushDeferredCommits();
     auto status = [m_cachedCommandBuffer status];
     constexpr auto commandBufferSubmissionTimeout = 500_ms;
-    if (status == MTLCommandBufferStatusCommitted || status == MTLCommandBufferStatusScheduled)
+    if (status == MTLCommandBufferStatusEnqueued || status == MTLCommandBufferStatusCommitted || status == MTLCommandBufferStatusScheduled)
         return m_commandBufferComplete.waitFor(commandBufferSubmissionTimeout);
 
     return true;
 }
 
-} // namespace WebGPU
-
-#pragma mark WGPU Stubs
-
-void NODELETE wgpuCommandBufferReference(WGPUCommandBuffer commandBuffer)
-{
-    WebGPU::fromAPI(commandBuffer).ref();
-}
-
-void wgpuCommandBufferRelease(WGPUCommandBuffer commandBuffer)
-{
-    WebGPU::fromAPI(commandBuffer).deref();
-}
-
-void wgpuCommandBufferSetLabel(WGPUCommandBuffer commandBuffer, const char* label)
-{
-    protect(WebGPU::fromAPI(commandBuffer))->setLabel(WebGPU::fromAPI(label));
-}
+} // namespace WebGPU::Metal

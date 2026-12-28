@@ -10,8 +10,6 @@ Do NOT modify or remove this file.
 ------------------------------------------------------------------------
 Properties requiring vendor prefixes:
 None
-Property values requiring vendor prefixes:
-None
 ------------------------------------------------------------------------
 List of files:
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/OWNERS
@@ -19,6 +17,13 @@ List of files:
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/animated-dashoffset-odd-dasharray-expected.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/animated-dashoffset-odd-dasharray-ref.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/animated-dashoffset-odd-dasharray.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/clip-path-dynamic-update-ref.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/clip-path-non-scaling-stroke-shrink-expected.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/clip-path-non-scaling-stroke-shrink.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/clip-path-use-dynamic-update-expected.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/clip-path-use-dynamic-update-line-expected.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/clip-path-use-dynamic-update-line.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/clip-path-use-dynamic-update.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/color-interpolation-001-expected.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/color-interpolation-001.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/color-interpolation-animation.html
@@ -39,7 +44,12 @@ List of files:
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/foreignObject-overflow-expected.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/foreignObject-overflow-ref.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/foreignObject-overflow.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/foreignObject-visible-overflow-negative-position-expected.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/foreignObject-visible-overflow-negative-position.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/inheritance.svg
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/inline-svg-resize-viewport-dependent-mask-expected.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/inline-svg-resize-viewport-dependent-mask-ref.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/inline-svg-resize-viewport-dependent-mask.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/inner-outer-svg-overflow-auto-expected.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/inner-outer-svg-overflow-auto-ref.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/inner-outer-svg-overflow-auto.html
@@ -73,12 +83,14 @@ List of files:
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/marker-orient-001-expected.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/marker-orient-001-ref.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/marker-orient-001.svg
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/marker-with-clip-path-cycle-crash.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/marker-with-mask-cycle-crash.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/mask-containing-image-with-clip-path-expected.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/mask-containing-image-with-clip-path.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/negative-dashoffset-odd-dasharray-expected.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/negative-dashoffset-odd-dasharray-ref.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/negative-dashoffset-odd-dasharray.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/painting/paint-stroke.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/subpixel-clip-path-transform-expected.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/subpixel-clip-path-transform-ref.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/painting/subpixel-clip-path-transform.html

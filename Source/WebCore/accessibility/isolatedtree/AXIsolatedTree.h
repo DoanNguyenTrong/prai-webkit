@@ -40,7 +40,10 @@
 #include <WebCore/RenderStyleConstants.h>
 #include <WebCore/StyleSpeakAs.h>
 #include <wtf/HashMap.h>
+#include <wtf/HashSet.h>
+#include <wtf/ListHashSet.h>
 #include <wtf/Lock.h>
+#include <wtf/OrderedHashSet.h>
 #include <wtf/RefPtr.h>
 #include <wtf/RetainPtr.h>
 #include <wtf/RuntimeApplicationChecks.h>
@@ -177,7 +180,6 @@ enum class AXProperty : uint16_t {
     ElementName,
     EmbeddedImageDescription,
     ExplicitAutoCompleteValue,
-    ExplicitInvalidStatus,
     ExplicitLiveRegionRelevant,
     ExplicitLiveRegionStatus,
     ExplicitOrientation,
@@ -193,6 +195,7 @@ enum class AXProperty : uint16_t {
     HasRemoteFrameChild,
     HeadingLevel,
     InputType,
+    InvalidStatus,
     IsEditableWebArea,
     IsSubscript,
     IsSuperscript,
@@ -200,7 +203,7 @@ enum class AXProperty : uint16_t {
     HorizontalScrollBar,
     IdentifierAttribute,
     IncrementButton,
-    InitialLocalRect,
+    InitialRelativeFrame,
     InnerHTML,
     InternalLinkElement,
     IsARIAGridRow,
@@ -214,6 +217,8 @@ enum class AXProperty : uint16_t {
     IsExposableTable,
     IsFieldset,
     IsIndeterminate,
+    IsInsideNativeTextControl,
+    IsInUserAgentShadowTree,
     IsMathElement,
     IsMathFraction,
     IsMathFenced,
@@ -231,6 +236,7 @@ enum class AXProperty : uint16_t {
     IsPlugin,
     IsPressed,
     IsRequired,
+    IsReplacedElementForTextEmission,
     IsRowHeader,
     IsSecureField,
     IsSelected,
@@ -244,12 +250,12 @@ enum class AXProperty : uint16_t {
     KeyShortcuts,
     Language,
     LinethroughColor,
-    ListMarkerLineID,
     ListMarkerText,
     LiveRegionAtomic,
     LocalizedActionVerb,
     MathFencedOpenString,
     MathFencedCloseString,
+    MathEncloseNotation,
     MathLineThickness,
     MathPrescripts,
     MathPostscripts,
@@ -289,6 +295,7 @@ enum class AXProperty : uint16_t {
     RowIndex,
     RowIndexRange,
     ScreenRelativePosition,
+    SelectedOptionCheckmark,
     SelectedTextRange,
     SetSize,
     SortDirection,
@@ -310,13 +317,12 @@ enum class AXProperty : uint16_t {
     ValueDescription,
     ValueForRange,
     VerticalScrollBar,
-    VisibleChildren,
     VisibleRows,
     WebAreaTitle
 };
 WTF::TextStream& operator<<(WTF::TextStream&, AXProperty);
 
-using AXPropertySet = HashSet<AXProperty, IntHash<AXProperty>, WTF::StrongEnumHashTraits<AXProperty>>;
+using AXPropertySet = HashSet<AXProperty, IntHash<AXProperty>>;
 
 struct AXIDAndCharacterRange {
     WTF_MAKE_TZONE_ALLOCATED(AXIDAndCharacterRange);
@@ -340,7 +346,6 @@ using AXPropertyValueVariant = Variant<std::nullptr_t, Markable<AXID>, String, b
     , RetainPtr<CTFontRef>
     , FontOrientation
     , std::unique_ptr<AXTextRuns>
-    , AXTextRunLineID
     , FrameIdentifier
 >;
 using AXPropertyVector = Vector<std::pair<AXProperty, AXPropertyValueVariant>>;
@@ -388,6 +393,10 @@ void setPropertyIn(AXProperty, AXPropertyValueVariant&&, AXPropertyVector&, Opti
 struct NodeAndParentID {
     AXID nodeID;
     Markable<AXID> parentID;
+    // Monotonic ID of when the main thread decided on this removal, used by
+    // removeStaleAppends to tell a leftover append apart from a re-add queued afterwards.
+    // See AXIsolatedTree::nextChangeSequence.
+    uint64_t sequence { 0 };
 };
 
 struct IsolatedObjectData {
@@ -437,7 +446,7 @@ public:
     // Creates a tree consisting of only the Scrollview and the WebArea objects. This tree is used as a temporary placeholder while the whole tree is being built.
     static Ref<AXIsolatedTree> createEmpty(AXObjectCache&);
     constexpr bool isEmptyContentTree() const { return m_isEmptyContentTree; }
-    unsigned nodeMapSize() const { return m_nodeMap.size(); }
+    unsigned nodeMapSize() const { assertIsMainThread(); return m_nodeMap.size(); }
     virtual ~AXIsolatedTree();
 
     static void removeTreeForFrameID(FrameIdentifier);
@@ -445,7 +454,7 @@ public:
     // Retrieve the tree for the frame ID of any LocalFrame
     WEBCORE_EXPORT static RefPtr<AXIsolatedTree> treeForFrameID(FrameIdentifier);
     AXObjectCache* axObjectCache() const;
-    constexpr AXGeometryManager* geometryManager() const { return m_geometryManager.get(); }
+    constexpr AXGeometryManager* geometryManager() const LIFETIME_BOUND { return m_geometryManager.get(); }
 
 #if ENABLE(ACCESSIBILITY_LOCAL_FRAME)
     AXFrameGeometry frameGeometry() const { return m_frameGeometry; }
@@ -456,7 +465,7 @@ public:
 #endif
 
     AXIsolatedObject* rootNode() { AX_ASSERT(!isMainThread()); return objectForID(m_rootNodeID); }
-    std::optional<AXID> pendingRootNodeID();
+    NODELETE std::optional<AXID> pendingRootNodeID();
     RefPtr<AXIsolatedObject> rootWebArea();
     std::optional<AXID> focusedNodeID();
     WEBCORE_EXPORT RefPtr<AXIsolatedObject> focusedNode();
@@ -479,7 +488,8 @@ public:
     {
         return axID ? objectForID(*axID) : nullptr;
     }
-    template<typename U> Vector<Ref<AXCoreObject>> objectsForIDs(const U&);
+    Vector<Ref<AXCoreObject>> objectsForIDs(const Vector<AXID>&);
+    Vector<Ref<AXCoreObject>> objectsForIDs(const OrderedHashSet<AXID>&);
 
     struct CachedUnignoredChildren {
         Vector<Ref<AXCoreObject>> children;
@@ -487,23 +497,28 @@ public:
         // true if any child hosts a cross-frame subtree (i.e. a LocalFrame).
         bool hasCrossFrameChild { false };
     };
-    HashMap<AXID, CachedUnignoredChildren>& cachedUnignoredChildrenMap() { AX_ASSERT(!isMainThread()); return m_cachedUnignoredChildren; }
+    HashMap<AXID, CachedUnignoredChildren>& cachedUnignoredChildrenMap() LIFETIME_BOUND { AX_ASSERT(!isMainThread()); return m_cachedUnignoredChildren; }
 
     void generateSubtree(AccessibilityObject&);
     bool shouldCreateNodeChange(AccessibilityObject&);
     enum class ResolveNodeChanges : bool { No, Yes };
-    void updateChildrenForObjects(const ListHashSet<Ref<AccessibilityObject>>&);
+    void updateChildrenForObjects(const OrderedHashSet<Ref<AccessibilityObject>>&);
     void updateDependentProperties(AccessibilityObject&);
     void updatePropertiesForSelfAndDescendants(AccessibilityObject&, const AXPropertySet&);
     void updateFrame(AXID, IntRect&&);
     void updateRootScreenRelativePosition();
     void overrideNodeProperties(AXID, AXPropertyVector&&);
 
-    double NODELETE loadingProgress();
-    void NODELETE updateLoadingProgress(double);
+    NODELETE double loadingProgress();
+    NODELETE void updateLoadingProgress(double);
+
+#if ENABLE(WRITING_TOOLS)
+    bool writingToolsAvailable() const { return m_writingToolsAvailable; }
+    NODELETE void setWritingToolsAvailable(bool);
+#endif // ENABLE(WRITING_TOOLS)
 
     void addUnconnectedNode(Ref<AccessibilityObject>);
-    bool isUnconnectedNode(std::optional<AXID> axID) const { return axID && m_unconnectedNodes.contains(*axID); }
+    bool isUnconnectedNode(std::optional<AXID> axID) const { assertIsMainThread(); return axID && m_unconnectedNodes.contains(*axID); }
     // Removes the corresponding isolated object and all descendants from the m_nodeMap and queues their removal from the tree.
     void removeNode(AXID, std::optional<AXID> /* parentID */);
     // Removes the given node and all its descendants from m_nodeMap.
@@ -521,22 +536,30 @@ public:
         objectChangedIgnoredState(object);
     }
 
-    // Both setPendingRootNodeLocked and setFocusedNodeID are called during the generation
-    // of the IsolatedTree.
-    // Focused node updates in AXObjectCache use setFocusNodeID.
+    // Main-thread setters that route writes through m_workingChanges.
+    // Published to the AX thread on the next commitWorkingChanges().
     void setPendingRootNodeID(AXID);
-    void NODELETE setPendingRootNodeIDLocked(AXID) WTF_REQUIRES_LOCK(m_changeLogLock);
     void setFocusedNodeID(std::optional<AXID>);
 
     // Relationships between objects.
-    std::optional<ListHashSet<AXID>> relatedObjectIDsFor(const AXIsolatedObject&, AXRelation);
-    void markRelationsDirty() { m_relationsNeedUpdate = true; }
+    std::optional<OrderedHashSet<AXID>> relatedObjectIDsFor(const AXIsolatedObject&, AXRelation);
+    void markRelationsDirty()
+    {
+        assertIsMainThread();
+        m_relationsNeedUpdate = true;
+        scheduleQueuedNodeUpdateProcessing();
+    }
     void updateRelations(HashMap<AXID, AXRelations>&&);
 
     AXCoreObject::AccessibilityChildrenVector sortedLiveRegions();
     AXCoreObject::AccessibilityChildrenVector sortedNonRootWebAreas();
 
-    void markMostRecentlyPaintedTextDirty() { m_mostRecentlyPaintedTextIsDirty = true; }
+    void markMostRecentlyPaintedTextDirty()
+    {
+        assertIsMainThread();
+        m_mostRecentlyPaintedTextIsDirty = true;
+        scheduleQueuedNodeUpdateProcessing();
+    }
     const HashMap<AXID, LineRange>& mostRecentlyPaintedText() const LIFETIME_BOUND { return m_mostRecentlyPaintedText; }
 
     // Called on AX thread from WebAccessibilityObjectWrapper methods.
@@ -577,8 +600,8 @@ public:
     constexpr ProcessID processID() const { return m_processID; }
     constexpr bool isMainFrame() const { return m_isMainFrame; }
     constexpr bool siteIsolationEnabled() const { return m_siteIsolationEnabled; }
-    void setPageActivityState(OptionSet<ActivityState>);
-    WEBCORE_EXPORT OptionSet<ActivityState> pageActivityState() const;
+    NODELETE void setPageActivityState(OptionSet<ActivityState>);
+    NODELETE WEBCORE_EXPORT OptionSet<ActivityState> pageActivityState() const;
 
     AXTextMarkerRange selectedTextMarkerRange() { return m_selectedTextMarkerRange; }
     void setSelectedTextMarkerRange(AXTextMarkerRange&&);
@@ -619,7 +642,7 @@ private:
     static std::atomic<bool> s_anyTreeNeedsTearDown;
 
     // rdar://161259641 (Figure out a way to enforce WTF_REQUIRES_LOCK when we might need to access it while already holding the lock)
-    static HashMap<FrameIdentifier, Ref<AXIsolatedTree>>& NODELETE treeFrameCache(); // WTF_REQUIRES_LOCK(s_storeLock);
+    NODELETE static HashMap<FrameIdentifier, Ref<AXIsolatedTree>>& treeFrameCache(); // WTF_REQUIRES_LOCK(s_storeLock);
 
     void createEmptyContent(AccessibilityObject&);
     constexpr bool isUpdatingSubtree() const { return m_rootOfSubtreeBeingUpdated; }
@@ -632,9 +655,14 @@ private:
 #elif USE(ATSPI)
         RefPtr<AccessibilityObjectWrapper> wrapper;
 #endif
-        explicit NodeChange(IsolatedObjectData&& isolatedData, RetainPtr<AccessibilityObjectWrapper> wrapper)
+        // Monotonic ID of when the main thread decided on this append. Compared against
+        // NodeAndParentID::sequence in removeStaleAppends. See nextChangeSequence.
+        uint64_t sequence { 0 };
+
+        explicit NodeChange(IsolatedObjectData&& isolatedData, RetainPtr<AccessibilityObjectWrapper> wrapper, uint64_t sequence = 0)
             : data(WTF::move(isolatedData))
             , wrapper(WTF::move(wrapper))
+            , sequence(sequence)
         { }
 
         NodeChange(const NodeChange&) = delete;
@@ -642,9 +670,19 @@ private:
     };
 
     struct PendingChanges {
-        Markable<AXID> focusedNodeID;
+        // std::nullopt means "focus wasn't written this cycle", so the destination's existing
+        // value is preserved by merge(). A non-std::nullopt + empty Markable means "focus was
+        // explicitly cleared" and propagates the null Markable.
+        std::optional<Markable<AXID>> focusedNodeID;
+        // A plain Markable rather than an optional like focusedNodeID above, because the root is
+        // never cleared. setPendingRootNodeID takes an AXID, not an optional one, so "cleared" is
+        // unrepresentable. If a clearing setter is ever added, this needs the same optional treatment
+        // as focusedNodeID, or the clear would look like "not written" and be dropped by merge().
         Markable<AXID> rootNodeID;
         Vector<NodeChange> appends;
+#if ASSERT_ENABLED
+        Vector<AXID> unconnectedNodeIDs;
+#endif
         Vector<AXPropertyChange> propertyChanges;
         Vector<NodeAndParentID> subtreeRemovals;
         Vector<std::pair<AXID, Vector<AXID>>> childrenUpdates;
@@ -659,55 +697,58 @@ private:
         std::optional<AXFrameGeometry> frameGeometry;
         std::optional<IntPoint> frameViewOriginScrollPosition;
 #endif
+
+        // Merges source's per-field state into this one, using field-specific semantics
+        // derived from how applyCommittedChanges consumes each field.
+        void merge(PendingChanges&& source);
     };
 
-    class PendingChangesAccessor {
-        WTF_MAKE_NONCOPYABLE(PendingChangesAccessor);
-    public:
-        PendingChangesAccessor(PendingChanges& data, std::atomic<bool>& flagToSetOnCompletion)
-            : m_data(data), m_flagToSetOnCompletion(flagToSetOnCompletion) { }
-        ~PendingChangesAccessor()
-        {
-            // Don't create a PendingChangesAccessor without using it — the destructor
-            // unconditionally sets m_hasPendingChanges, so unused accessors cause
-            // false-positive dirty flags.
-            AX_ASSERT(m_wasAccessed);
-            m_flagToSetOnCompletion.store(true);
-        }
-        PendingChanges* operator->()
-        {
-#if ASSERT_ENABLED
-            m_wasAccessed = true;
-#endif
-            return &m_data;
-        }
-    private:
-        PendingChanges& m_data;
-        std::atomic<bool>& m_flagToSetOnCompletion;
-#if ASSERT_ENABLED
-        bool m_wasAccessed { false };
-#endif
-    };
-
-    PendingChangesAccessor mutablePendingChanges() WTF_REQUIRES_LOCK(m_changeLogLock)
+    // Returns a direct reference to m_workingChanges, the main-thread-only buffer that
+    // accumulates writes between AX thread handoff points. As the name says, this marks the
+    // buffer dirty, so only call it when you actually intend to write to the buffer.
+    PendingChanges& markDirtyAndGetWorkingChanges() LIFETIME_BOUND WTF_REQUIRES_CAPABILITY(mainThread)
     {
-        return { m_pendingChanges, m_hasPendingChanges };
+        AX_ASSERT(isMainThread());
+        m_workingChangesDirty = true;
+        // Any change to m_workingChanges needs processing in processQueuedNodeUpdates(), so
+        // make sure a cycle is scheduled if we aren't already in the middle of doing one.
+        // Without this flag, we would reschedule processQueuedNodeUpdates() infinitely.
+        if (!m_isProcessingQueuedNodeUpdates)
+            scheduleQueuedNodeUpdateProcessing();
+        return m_workingChanges;
     }
 
-    PendingChanges takePendingChangesLocked() WTF_REQUIRES_LOCK(m_changeLogLock);
-    void applyPendingChangesFromSnapshot(PendingChanges&&);
+    // Marks that processQueuedNodeUpdates() has work to do and schedules a tick to run it.
+    void scheduleQueuedNodeUpdateProcessing();
+
+    enum class ShouldEagerlyApply : bool { No, Yes };
+    // Atomically publishes m_workingChanges into m_committedChanges so the AX thread sees a
+    // single logical work-cycle as an indivisible state change. Returns whether the caller
+    // should dispatch an eager apply to the AX thread (i.e. whether the AX thread isn't
+    // already applying, or queued to apply, the committed changes). Always No when
+    // ACCESSIBILITY_THREAD_DISPATCHING is disabled.
+    [[nodiscard]] ShouldEagerlyApply commitWorkingChanges();
+
+    // The publish half of commitWorkingChanges(), for callers that already hold the lock.
+    void commitWorkingChangesLocked() WTF_REQUIRES_LOCK(m_changeLogLock);
+
+    // Eagerly applies the committed changes on the AX thread so we don't have to do it prior to
+    // serving a client request, providing improved responsiveness.
+    NODELETE void dispatchEagerApplyIfNeeded(ShouldEagerlyApply);
+
+    PendingChanges takeCommittedChangesLocked() WTF_REQUIRES_LOCK(m_changeLogLock);
+    void applyCommittedChanges(PendingChanges&&);
     void removeStaleAppends(const Vector<NodeAndParentID>&, Vector<NodeChange>&);
 
     void updateChildren(AccessibilityObject&, ResolveNodeChanges = ResolveNodeChanges::Yes);
     void updateNode(AccessibilityObject&);
     void updateNodeProperties(AccessibilityObject&, const AXPropertySet&);
 
-    std::optional<NodeChange> nodeChangeForObject(Ref<AccessibilityObject>);
+    std::optional<NodeChange> nodeChangeForObject(Ref<AccessibilityObject>, std::optional<uint64_t> sequence = std::nullopt);
     void collectNodeChangesForSubtree(AccessibilityObject&);
-    bool isCollectingNodeChanges() const { return m_isCollectingNodeChanges; }
-    void queueChange(NodeChange&&) WTF_REQUIRES_LOCK(m_changeLogLock);
+    bool isCollectingNodeChanges() const { assertIsMainThread(); return m_isCollectingNodeChanges; }
+    void queueChange(NodeChange&&);
     void queueRemovals(Vector<NodeAndParentID>&&);
-    void queueRemovalsLocked(Vector<NodeAndParentID>&&) WTF_REQUIRES_LOCK(m_changeLogLock);
     void queueRemovalsAndUnresolvedChanges();
     Vector<NodeChange> resolveAppends();
     void queueAppendsAndRemovals(Vector<NodeChange>&&, Vector<NodeAndParentID>&&);
@@ -729,51 +770,96 @@ private:
     // A representation of the tree's parent-child relationships. Each
     // IsolatedObject must have one and only one entry in this map, that maps
     // its ObjectID to its ParentChildrenIDs struct.
-    HashMap<AXID, ParentChildrenIDs> m_nodeMap;
+    HashMap<AXID, ParentChildrenIDs> m_nodeMap WTF_GUARDED_BY_CAPABILITY(mainThread);
 
     // Only accessed on the main thread.
     // Stores all nodes that are added via addUnconnectedNode, which do not get stored in m_nodeMap.
-    HashSet<AXID> m_unconnectedNodes;
+    HashSet<AXID> m_unconnectedNodes WTF_GUARDED_BY_CAPABILITY(mainThread);
 
     // Only accessed on the main thread.
     // The key is the ID of the object that will be resolved into an m_pendingAppends NodeChange.
-    HashSet<AXID> m_unresolvedPendingAppends;
+    // The value is the sequence ID created when the append was decided, carried into the resulting
+    // NodeChange so removeStaleAppends can order it against removals.
+    HashMap<AXID, uint64_t> m_unresolvedPendingAppends WTF_GUARDED_BY_CAPABILITY(mainThread);
     // Only accessed on the main thread.
     // While performing tree updates, we append nodes to this list that are no longer connected
     // in the tree and should be removed. This list turns into m_pendingSubtreeRemovals when
     // handed off to the secondary thread.
-    Vector<NodeAndParentID> m_subtreesToRemove;
+    Vector<NodeAndParentID> m_subtreesToRemove WTF_GUARDED_BY_CAPABILITY(mainThread);
     // Only accessed on the main thread.
     // This is used when updating the isolated tree in response to dynamic children changes.
     // It is required to protect objects from being incorrectly deleted when they are re-parented,
     // as the original parent will want to queue it for removal, but we need to keep the object around
     // for the new parent.
-    HashSet<AXID> m_protectedFromDeletionIDs;
+    //
+    // See the comment above AXIsolatedTree::removeStaleAppends for a detailed explanation and specific
+    // scenarios where this member variable is relevant.
+    HashSet<AXID> m_protectedFromDeletionIDs WTF_GUARDED_BY_CAPABILITY(mainThread);
     // Only accessed on the main thread.
     // Objects whose parent has changed, and said change needs to be synced to the secondary thread.
-    HashSet<AXID> m_needsParentUpdate;
+    HashSet<AXID> m_needsParentUpdate WTF_GUARDED_BY_CAPABILITY(mainThread);
 
     // Only accessed on AX thread.
     HashMap<AXID, Ref<AXIsolatedObject>> m_readerThreadNodeMap;
+#if ASSERT_ENABLED
+    HashSet<AXID> m_readerThreadUnconnectedNodes;
+#endif
     Markable<AXID> m_rootNodeID;
 
     // Written to by main thread under lock, accessed and applied by AX thread.
-    PendingChanges m_pendingChanges WTF_GUARDED_BY_LOCK(m_changeLogLock);
+    PendingChanges m_committedChanges WTF_GUARDED_BY_LOCK(m_changeLogLock);
 
-    // These are placed here to fit in padding that would otherwise be between m_pendingSortedLiveRegionIDs and m_pendingSortedNonRootWebAreaIDs.
+    // Main-thread-only buffer that accumulates writes between commit points.
+    // commitWorkingChanges() merges it into m_committedChanges under lock.
+    PendingChanges m_workingChanges WTF_GUARDED_BY_CAPABILITY(mainThread);
+
+    // Main thread only. True when m_workingChanges holds writes that haven't been merged into
+    // m_committedChanges yet. Cleared by commitWorkingChanges().
+    bool m_workingChangesDirty WTF_GUARDED_BY_CAPABILITY(mainThread) { false };
+
+    // Main thread only. True when there is work for processQueuedNodeUpdates() to do, i.e.
+    // a working-buffer write, an entry in one of the m_needs* queues, or a relations /
+    // painted-text dirty mark.
+    bool m_hasQueuedNodeUpdates WTF_GUARDED_BY_CAPABILITY(mainThread) { false };
+
+    // Main thread only. True while inside processQueuedNodeUpdates().
+    bool m_isProcessingQueuedNodeUpdates WTF_GUARDED_BY_CAPABILITY(mainThread) { false };
+
+    // Main thread only. Marks appends and subtree removals with the order in which the main
+    // thread decided on them. applyCommittedChanges replays appends and removals from separate
+    // vectors, so their relative order isn't otherwise recoverable, and removeStaleAppends needs
+    // it to tell a leftover append apart from a re-add that happened after the removal.
+    uint64_t nextChangeSequence()
+    {
+        assertIsMainThread();
+        return ++m_lastChangeSequence;
+    }
+    uint64_t m_lastChangeSequence WTF_GUARDED_BY_CAPABILITY(mainThread) { 0 };
+
+    // These small members are grouped here to fit into padding gaps in the layout.
     OptionSet<ActivityState> m_pageActivityState;
     bool m_isEmptyContentTree { false };
     bool m_queuedForDestruction WTF_GUARDED_BY_LOCK(m_changeLogLock) { false };
     bool m_isMainFrame { false };
     bool m_siteIsolationEnabled { false };
+#if ENABLE(ACCESSIBILITY_THREAD_DISPATCHING)
+    // Dispatch-dedup hint for the eager applyPendingChanges in dispatchEagerApplyIfNeeded. True
+    // means no dispatch is outstanding. Claimed (set false) by commitWorkingChanges on the main
+    // thread and released (set true) by takeCommittedChangesLocked on the AX thread, both under
+    // m_changeLogLock. Mutating it under the lock, alongside its accompanying m_hasPendingChanges
+    // state-change, is what keeps the main thread's "commit + claim the dispatch" atomic against
+    // the AX thread's "take + release the dispatch".
+    bool m_appliedOrApplyingCommittedChanges WTF_GUARDED_BY_LOCK(m_changeLogLock) { true };
+#endif
 
     Markable<AXID> m_focusedNodeID;
     std::atomic<double> m_loadingProgress { 0 };
     std::atomic<double> m_processingProgress { 1 };
+    // Written only under m_changeLogLock, but read without it, so it can't be WTF_GUARDED_BY_LOCK.
     std::atomic<bool> m_hasPendingChanges { false };
-#if ENABLE(ACCESSIBILITY_THREAD_DISPATCHING)
-    std::atomic<bool> m_appliedOrApplyingMainThreadSnapshot { true };
-#endif
+#if ENABLE(WRITING_TOOLS)
+    std::atomic<bool> m_writingToolsAvailable { false };
+#endif // ENABLE(WRITING_TOOLS)
 
     // Only accessed on the accessibility thread.
     Vector<AXID> m_sortedLiveRegionIDs;
@@ -781,9 +867,9 @@ private:
     HashMap<AXID, LineRange> m_mostRecentlyPaintedText;
     HashMap<AXID, AXRelations> m_relations;
     // Cache of unignoredChildren() results for AXIsolatedObjects. Populated lazily
-    // on cache miss; cleared in applyPendingChangesFromSnapshot when the incoming snapshot
-    // carries a change that could affect any unignored-children list (tree structure change,
-    // or IsIgnored / IsExposableTable / StitchGroups property update).
+    // on cache miss; cleared in applyCommittedChanges when the incoming committed
+    // changes carry a change that could affect any unignored-children list (tree
+    // structure change, or IsIgnored / IsExposableTable / StitchGroups property update).
     HashMap<AXID, CachedUnignoredChildren> m_cachedUnignoredChildren;
 #if ENABLE(ACCESSIBILITY_LOCAL_FRAME)
     AXFrameGeometry m_frameGeometry;
@@ -793,47 +879,32 @@ private:
 
     // Set to true by the AXObjectCache and false by AXIsolatedTree.
     // Both are only to be used on the main-thread.
-    bool m_relationsNeedUpdate { true };
-    bool m_mostRecentlyPaintedTextIsDirty { true };
+    bool m_relationsNeedUpdate WTF_GUARDED_BY_CAPABILITY(mainThread) { true };
+    bool m_mostRecentlyPaintedTextIsDirty WTF_GUARDED_BY_CAPABILITY(mainThread) { true };
 
     Lock m_changeLogLock;
 
     // Only accessed on the main thread.
-    bool m_isCollectingNodeChanges;
+    bool m_isCollectingNodeChanges WTF_GUARDED_BY_CAPABILITY(mainThread);
 
     AXTextMarkerRange m_selectedTextMarkerRange;
     const ProcessID m_processID { legacyPresentingApplicationPID() };
 
     // Queued node updates used for building a new tree snapshot.
     ListHashSet<AXID> m_needsUpdateChildren;
-    ListHashSet<AXID> m_needsUpdateNode;
+    HashSet<AXID> m_needsUpdateNode;
     HashMap<AXID, AXPropertySet> m_needsPropertyUpdates;
     // The key is the ID of the node being removed. The value is the ID of the parent in the core tree (if it exists).
     HashMap<AXID, std::optional<AXID>> m_needsNodeRemoval;
 };
 
 IsolatedObjectData createIsolatedObjectData(const Ref<AccessibilityObject>&, Ref<AXIsolatedTree>);
-std::optional<AXPropertyFlag> NODELETE convertToPropertyFlag(AXProperty);
+NODELETE std::optional<AXPropertyFlag> convertToPropertyFlag(AXProperty);
 
 inline AXObjectCache* AXIsolatedTree::axObjectCache() const
 {
     AX_ASSERT(isMainThread());
     return m_axObjectCache.get();
-}
-
-template<typename U>
-inline Vector<Ref<AXCoreObject>> AXIsolatedTree::objectsForIDs(const U& axIDs)
-{
-    AX_ASSERT(!isMainThread());
-
-    Vector<Ref<AXCoreObject>> result;
-    result.reserveInitialCapacity(axIDs.size());
-    for (const auto& axID : axIDs) {
-        if (RefPtr object = objectForID(axID))
-            result.append(object.releaseNonNull());
-    }
-    result.shrinkToFit();
-    return result;
 }
 
 } // namespace WebCore

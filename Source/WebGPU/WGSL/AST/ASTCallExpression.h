@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "ASTElaboratedTypeExpression.h"
 #include "ASTExpression.h"
 #include "Overload.h"
 #include "Types.h"
@@ -32,6 +33,7 @@
 
 namespace WGSL {
 class BoundsCheckVisitor;
+class EvaluationOrderRewriter;
 class RewriteGlobalVariables;
 class TypeChecker;
 
@@ -45,6 +47,7 @@ class CallExpression final : public Expression {
     WGSL_AST_BUILDER_NODE(CallExpression);
 
     friend BoundsCheckVisitor;
+    friend EvaluationOrderRewriter;
     friend RewriteGlobalVariables;
     friend TypeChecker;
 
@@ -95,7 +98,23 @@ public:
 
     const OptionSet<ShaderStage>& visibility() const LIFETIME_BOUND { return m_visibility; }
 
-    const String& resolvedTarget() const LIFETIME_BOUND { return m_resolvedTarget; }
+    StringImpl* resolvedTarget() const LIFETIME_BOUND { return m_resolvedTarget.get(); }
+
+    bool isBufferArrayViewCall() const
+    {
+        if (m_resolvedTarget)
+            return equal(m_resolvedTarget, "bufferArrayView"_s);
+        auto* expr = dynamicDowncast<ElaboratedTypeExpression>(target());
+        return expr && expr->base() == "bufferArrayView"_s;
+    }
+
+    bool isBufferViewCall() const
+    {
+        if (m_resolvedTarget)
+            return equal(m_resolvedTarget, "bufferView"_s) || equal(m_resolvedTarget, "bufferArrayView"_s);
+        auto* expr = dynamicDowncast<ElaboratedTypeExpression>(target());
+        return expr && (expr->base() == "bufferView"_s || expr->base() == "bufferArrayView"_s);
+    }
 
     ValidationFunction validationFunction() const { return m_validationFunction; }
 
@@ -112,7 +131,7 @@ private:
     //   * Identifier that refers to a function.
     Expression::Ref m_target;
     Expression::List m_arguments;
-    String m_resolvedTarget;
+    RefPtr<StringImpl> m_resolvedTarget;
 
     bool m_isConstructor { false };
     OptionSet<ShaderStage> m_visibility { ShaderStage::Compute, ShaderStage::Vertex, ShaderStage::Fragment };

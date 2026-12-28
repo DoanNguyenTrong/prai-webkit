@@ -62,6 +62,10 @@ struct ResourceLoadInfo {
     WallTime eventTimestamp;
     bool loadedFromCache { false };
     Type type { Type::Other };
+    bool parentFrameIsMainFrame { false };
+#if ENABLE(WK_WEB_EXTENSIONS)
+    String remoteIPAddress { };
+#endif
 };
 
 } // namespace WebKit

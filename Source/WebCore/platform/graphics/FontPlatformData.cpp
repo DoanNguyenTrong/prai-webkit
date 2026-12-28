@@ -22,11 +22,11 @@
 #include "FontPlatformData.h"
 
 
+#include "Font.h"
 #include "FontCache.h"
 #include "FontCustomPlatformData.h"
 #include "FontDescription.h"
 #include "RenderStyleConstants.h"
-#include "StyleFontSizeFunctions.h"
 
 #include <wtf/SortedArrayMap.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -43,8 +43,8 @@ FontPlatformData::FontPlatformData(WTF::HashTableDeletedValueType)
 
 FontPlatformData::FontPlatformData() = default;
 
-FontPlatformData::FontPlatformData(float size, bool syntheticBold, bool syntheticOblique, FontOrientation orientation, FontWidthVariant widthVariant, TextRenderingMode textRenderingMode, const FontCustomPlatformData* customPlatformData)
-: m_metadata { size, orientation, widthVariant, textRenderingMode, syntheticBold, syntheticOblique }
+FontPlatformData::FontPlatformData(float size, bool syntheticBold, bool syntheticOblique, FontOrientation orientation, FontWidthVariant widthVariant, const FontMetricsOverrides& metricsOverrides, const FontCustomPlatformData* customPlatformData)
+: m_metadata { size, orientation, widthVariant, syntheticBold, syntheticOblique, metricsOverrides }
 , m_customPlatformData(customPlatformData)
 {
 }
@@ -67,6 +67,15 @@ FontPlatformData FontPlatformData::cloneWithOrientation(const FontPlatformData& 
 {
     FontPlatformData copy(source);
     copy.m_metadata.orientation = orientation;
+    return copy;
+}
+#endif
+
+#if USE(CORE_TEXT)
+FontPlatformData FontPlatformData::cloneWithSyntheticBold(const FontPlatformData& source, bool syntheticBold)
+{
+    FontPlatformData copy(source);
+    copy.m_metadata.isSyntheticBold = syntheticBold;
     return copy;
 }
 #endif
@@ -99,7 +108,7 @@ void FontPlatformData::updateSizeWithFontSizeAdjust(const FontSizeAdjust& fontSi
     }
 
     auto tmpFont = protect(FontCache::forCurrentThread())->fontForPlatformData(*this);
-    auto adjustedFontSize = Style::adjustedFontSize(computedSize, fontSizeAdjust, tmpFont->fontMetrics());
+    auto adjustedFontSize = fontSizeAdjust.adjustedFontSize(computedSize, tmpFont->fontMetrics());
 
     if (adjustedFontSize == size())
         return;

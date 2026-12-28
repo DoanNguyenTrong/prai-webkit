@@ -37,10 +37,11 @@
 #include <WebCore/PlatformDisplay.h>
 #include <WebCore/SystemSettings.h>
 #include <wtf/FileSystem.h>
+#include <wtf/Language.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/glib/Application.h>
 #include <wtf/glib/Sandbox.h>
-#include <wtf/text/CStringView.h>
+#include <wtf/text/UTF8CStringView.h>
 
 #if USE(ATSPI)
 #include <wtf/UUID.h>
@@ -144,11 +145,11 @@ static void seatDevicesChangedCallback(GdkSeat* seat, GdkDevice*, WebProcessPool
 
 void WebProcessPool::platformInitialize(NeedsGlobalStaticInitialization)
 {
-    if (const auto forceComplexText = CStringView::unsafeFromUTF8(getenv("WEBKIT_FORCE_COMPLEX_TEXT")))
+    if (const auto forceComplexText = UTF8CStringView::unsafeFromUTF8(getenv("WEBKIT_FORCE_COMPLEX_TEXT")))
         m_alwaysUsesComplexTextCodePath = forceComplexText == "1"_s;
 
 #if !ENABLE(2022_GLIB_API)
-    if (const auto forceSandbox = CStringView::unsafeFromUTF8(getenv("WEBKIT_FORCE_SANDBOX"))) {
+    if (const auto forceSandbox = UTF8CStringView::unsafeFromUTF8(getenv("WEBKIT_FORCE_SANDBOX"))) {
         if (forceSandbox == "1"_s)
             setSandboxEnabled(true);
         else {
@@ -213,9 +214,16 @@ void WebProcessPool::platformInitializeWebProcess(const WebProcessProxy& process
 
     if (!parameters.isServiceWorkerProcess && parameters.rendererBufferTransportMode.isEmpty()) {
         parameters.hostClientFileDescriptor = UnixFileDescriptor { wpe_renderer_host_create_client(), UnixFileDescriptor::Adopt };
-        parameters.implementationLibraryName = FileSystem::fileSystemRepresentation(String::fromLatin1(wpe_loader_get_loaded_implementation_library_name()));
+        parameters.implementationLibraryName = FileSystem::fileSystemRepresentation(String::fromLatin1(wpe_loader_get_loaded_implementation_library_name()).impl());
     }
 #endif
+
+    if (parameters.overrideLanguages.isEmpty()) {
+        const auto languages = userPreferredLanguages();
+        parameters.overrideLanguages = WTF::map(languages, [](const RefPtr<StringImpl>& language) -> String {
+            return language.get();
+        });
+    }
 
     parameters.availableInputDevices = availableInputDevices();
     parameters.memoryCacheDisabled = m_memoryCacheDisabled || LegacyGlobalSettings::singleton().cacheModel() == CacheModel::DocumentViewer;
@@ -302,17 +310,17 @@ void WebProcessPool::setSandboxEnabledInternal(bool enabled, bool ignoreEnvironm
 
     if (!enabled) {
 #if !ENABLE(2022_GLIB_API)
-            if (!ignoreEnvironmentForTesting) {
-                if (const auto forceSandbox = CStringView::unsafeFromUTF8(getenv("WEBKIT_FORCE_SANDBOX"))) {
-                    if (forceSandbox == "1"_s)
-                        return;
-                }
+        if (!ignoreEnvironmentForTesting) {
+            if (const auto forceSandbox = UTF8CStringView::unsafeFromUTF8(getenv("WEBKIT_FORCE_SANDBOX"))) {
+                if (forceSandbox == "1"_s)
+                    return;
             }
-    #endif
+        }
+#endif
         m_sandboxEnabled = false;
 #if USE(ATSPI)
-            m_sandboxedAccessibilityBusAddress = String();
-    #endif
+        m_sandboxedAccessibilityBusAddress = String();
+#endif
         return;
     }
 
@@ -324,7 +332,7 @@ void WebProcessPool::setSandboxEnabledInternal(bool enabled, bool ignoreEnvironm
 #endif
 
     if (!ignoreEnvironmentForTesting) {
-        if (const auto disableSandbox = CStringView::unsafeFromUTF8(getenv("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS"))) {
+        if (const auto disableSandbox = UTF8CStringView::unsafeFromUTF8(getenv("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS"))) {
             if (disableSandbox != "0"_s)
                 return;
         }
@@ -333,7 +341,7 @@ void WebProcessPool::setSandboxEnabledInternal(bool enabled, bool ignoreEnvironm
     m_sandboxEnabled = true;
 #if USE(ATSPI)
     if (shouldUseBubblewrap())
-        m_sandboxedAccessibilityBusAddress = makeString("unix:path="_s, FileSystem::pathByAppendingComponent(FileSystem::stringFromFileSystemRepresentation(sandboxedUserRuntimeDirectory().data()), "at-spi-bus"_s));
+        m_sandboxedAccessibilityBusAddress = makeString("unix:path="_s, FileSystem::pathByAppendingComponent(String { sandboxedUserRuntimeDirectory() }, "at-spi-bus"_s));
 #endif
 }
 
@@ -396,8 +404,8 @@ const String& WebProcessPool::sandboxedAccessibilityBusAddress() const
 const String& WebProcessPool::generateNextAccessibilityBusName()
 {
     m_accessibilityBusName = makeString(String::fromUTF8(WTF::applicationID().span()), ".Sandboxed.WebProcess-"_s, WTF::UUID::createVersion4());
-    RELEASE_ASSERT(g_dbus_is_name(m_accessibilityBusName.value().utf8().data()));
-    RELEASE_ASSERT(!g_dbus_is_unique_name(m_accessibilityBusName.value().utf8().data()));
+    RELEASE_ASSERT(g_dbus_is_name(makeUTF8CString(m_accessibilityBusName.value()).legacyCStringPointer()));
+    RELEASE_ASSERT(!g_dbus_is_unique_name(makeUTF8CString(m_accessibilityBusName.value()).legacyCStringPointer()));
 
     return accessibilityBusName();
 }

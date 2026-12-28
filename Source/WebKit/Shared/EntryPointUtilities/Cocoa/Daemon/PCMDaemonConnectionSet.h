@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "WebKitSharedExportMacros.h"
 #include <wtf/HashMap.h>
 #include <wtf/RetainPtr.h>
 #include <wtf/darwin/XPCObjectPtr.h>
@@ -40,21 +41,27 @@ class Connection;
 }
 namespace PCM {
 
-class DaemonConnectionSet {
+class WEBKIT_SHARED_EXPORT DaemonConnectionSet {
 public:
-    static DaemonConnectionSet& NODELETE singleton();
+    NODELETE static DaemonConnectionSet& singleton();
     
     void add(xpc_connection_t);
     void remove(xpc_connection_t);
 
     void setConnectedNetworkProcessHasDebugModeEnabled(const Daemon::Connection&, bool);
-    bool NODELETE debugModeEnabled() const;
+    NODELETE bool debugModeEnabled() const;
+    void setConnectedNetworkProcessHasPrivateRelayEnforcementEnabled(const Daemon::Connection&, bool);
+    NODELETE bool privateRelayEnforcementEnabled() const;
     void broadcastConsoleMessage(JSC::MessageLevel, const String&);
     
 private:
-    enum class DebugModeEnabled : bool { No, Yes };
-    HashMap<OSObjectPtr<xpc_connection_t>, DebugModeEnabled> m_connections;
+    struct ConnectionState {
+        bool debugModeEnabled { false };
+        bool privateRelayEnforcementEnabled { false };
+    };
+    HashMap<OSObjectPtr<xpc_connection_t>, ConnectionState> m_connections;
     size_t m_connectionsWithDebugModeEnabled { 0 };
+    size_t m_connectionsWithPrivateRelayEnforcementEnabled { 0 };
 };
 
 } // namespace PCM

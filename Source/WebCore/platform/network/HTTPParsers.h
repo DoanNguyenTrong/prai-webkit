@@ -38,6 +38,8 @@ namespace WebCore {
 
 using HTTPHeaderSet = HashSet<String, ASCIICaseInsensitiveHash>;
 
+class HTTPHeaderMap;
+class MIMEType;
 class ResourceResponse;
 enum class HTTPHeaderName : uint16_t;
 
@@ -80,22 +82,23 @@ enum class ClearSiteDataValue : uint8_t {
 
 enum class RangeAllowWhitespace : bool { No, Yes };
 
-bool NODELETE isValidReasonPhrase(const String&);
-bool NODELETE isValidHTTPHeaderValue(const String&);
-bool NODELETE isValidAcceptHeaderValue(const String&);
-bool NODELETE isValidLanguageHeaderValue(const String&);
+NODELETE bool isValidReasonPhrase(const String&);
+NODELETE WEBCORE_EXPORT bool isValidHTTPHeaderValue(const String&);
+NODELETE bool isValidAcceptHeaderValue(const String&);
+NODELETE bool isValidLanguageHeaderValue(const String&);
 #if USE(GLIB)
 WEBCORE_EXPORT bool isValidUserAgentHeaderValue(const String&);
 #endif
-bool NODELETE isValidHTTPToken(const String&);
-bool isValidHTTPToken(StringView);
+NODELETE WEBCORE_EXPORT bool isValidHTTPToken(const String&);
+NODELETE bool isValidHTTPToken(StringView);
 std::optional<WallTime> parseHTTPDate(const String&);
 StringView filenameFromHTTPContentDisposition(StringView value LIFETIME_BOUND);
 WEBCORE_EXPORT String extractMIMETypeFromMediaType(const String&);
 WEBCORE_EXPORT StringView extractCharsetFromMediaType(StringView mediaType LIFETIME_BOUND);
+std::optional<MIMEType> extractMIMEType(const HTTPHeaderMap&);
 XSSProtectionDisposition parseXSSProtectionHeader(const String& header, String& failureReason, unsigned& failurePosition, String& reportURL);
 AtomString extractReasonPhraseFromHTTPStatusLine(const String&);
-WEBCORE_EXPORT XFrameOptionsDisposition parseXFrameOptionsHeader(StringView);
+WEBCORE_EXPORT XFrameOptionsDisposition parseXFrameOptionsHeader(NOESCAPE_FOR_SWIFT StringView);
 WEBCORE_EXPORT OptionSet<ClearSiteDataValue> parseClearSiteDataHeader(const ResourceResponse&);
 
 // One of the HTTPRange bounds could be set to std::nullopt but not both of them.
@@ -114,11 +117,11 @@ size_t parseHTTPRequestBody(std::span<const uint8_t> data, Vector<uint8_t>& body
 std::optional<uint64_t> parseContentLength(StringView);
 
 // HTTP Header routine as per https://fetch.spec.whatwg.org/#terminology-headers
-bool isForbiddenHeader(const String& name, StringView value);
+WEBCORE_EXPORT bool isForbiddenHeader(const String& name, StringView value);
 bool isForbiddenHeaderName(const String&);
 bool isNoCORSSafelistedRequestHeaderName(const String&);
 bool isPriviledgedNoCORSRequestHeaderName(const String&);
-bool isForbiddenResponseHeaderName(const String&);
+WEBCORE_EXPORT bool isForbiddenResponseHeaderName(const String&);
 bool isForbiddenMethod(StringView);
 bool isSimpleHeader(const String& name, const String& value);
 bool isCrossOriginSafeHeader(HTTPHeaderName, const HTTPHeaderSet&);
@@ -129,6 +132,12 @@ String normalizeHTTPMethod(const String&);
 bool isSafeMethod(const String&);
 
 WEBCORE_EXPORT CrossOriginResourcePolicy parseCrossOriginResourcePolicyHeader(StringView);
+
+// The delimiter placed between values when appending to a request header, or nullopt if appending isn't supported.
+WEBCORE_EXPORT std::optional<ASCIILiteral> requestHeaderAppendDelimiter(const String& header);
+
+// Request headers, and header values, that an extension can't set or append to, because the network stack manages them.
+WEBCORE_EXPORT bool isRequestHeaderUnsafeToModify(const String& header, StringView value);
 
 template<class HashType>
 bool addToAccessControlAllowList(const String& string, unsigned start, unsigned end, HashSet<String, HashType>& set)

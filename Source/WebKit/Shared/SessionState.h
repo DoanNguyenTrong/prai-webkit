@@ -25,7 +25,9 @@
 
 #pragma once
 
+#include "ProcessCrossOriginIsolation.h"
 #include "ViewSnapshotStore.h"
+#include "WebKitSharedExportMacros.h"
 #include <WebCore/BackForwardFrameItemIdentifier.h>
 #include <WebCore/BackForwardItemIdentifier.h>
 #include <WebCore/FloatRect.h>
@@ -33,6 +35,7 @@
 #include <WebCore/FrameLoaderTypes.h>
 #include <WebCore/IntRect.h>
 #include <WebCore/PolicyContainer.h>
+#include <WebCore/Site.h>
 #include <wtf/ArgumentCoder.h>
 #include <wtf/RefCounted.h>
 #include <wtf/RunLoop.h>
@@ -70,7 +73,12 @@ struct HTTPBody {
     Vector<Element> elements;
 };
 
-class FrameState : public RefCounted<FrameState> {
+struct InheritedSite {
+    WebCore::Site site;
+    ProcessCrossOriginIsolation crossOriginIsolation { ProcessCrossOriginIsolation::None };
+};
+
+class WEBKIT_SHARED_EXPORT FrameState : public RefCounted<FrameState> {
 public:
     template<typename... Args>
     static Ref<FrameState> create(Args&&... args)
@@ -83,12 +91,15 @@ public:
 
     Ref<FrameState> copy();
 
+    // Only for frames the receiving process doesn't host, so copy a new member here only if WebContent needs it to match entries and frames.
+    Ref<FrameState> copyIdentifiersOnly() const;
+
     void replacePayloadFrom(Ref<FrameState>&& other);
 
     const Vector<AtomString>& documentState() const LIFETIME_BOUND { return m_documentState; }
     enum class ShouldValidate : bool { No, Yes };
     void setDocumentState(const Vector<AtomString>&, ShouldValidate = ShouldValidate::No);
-    static bool NODELETE validateDocumentState(const Vector<AtomString>&);
+    NODELETE static bool validateDocumentState(const Vector<AtomString>&);
     void replaceChildFrameState(Ref<FrameState>&&);
 
     String urlString;
@@ -119,6 +130,9 @@ public:
     bool wasRestoredFromSession { false };
     WebCore::IsInitialAboutBlank isInitialAboutBlank { WebCore::IsInitialAboutBlank::No };
     std::optional<WebCore::PolicyContainer> policyContainer;
+    std::optional<InheritedSite> inheritedSite;
+    // The site of the process that hosted this frame when it saved this state. The UI process sets it, see WebBackForwardListFrameItem::setHostingSite().
+    std::optional<WebCore::Site> hostingSite;
 
     // FIXME: These should not be per frame.
 #if PLATFORM(IOS_FAMILY)
@@ -132,7 +146,7 @@ public:
 
     Vector<Ref<FrameState>> children;
 
-    bool NODELETE isEqualForTesting(const FrameState&) const;
+    NODELETE bool isEqualForTesting(const FrameState&) const;
 
 private:
     // This is used to help debug <rdar://problem/48634553>.
@@ -145,7 +159,7 @@ private:
         Vector<Ref<FrameState>>&& children, Vector<AtomString>&& documentState
     );
 
-    FrameState(const String& urlString, const String& originalURLString, const String& referrer, const AtomString& target, std::optional<WebCore::FrameIdentifier>, std::optional<Vector<uint8_t>> stateObjectData, int64_t documentSequenceNumber, int64_t itemSequenceNumber, std::optional<WTF::UUID> navigationAPIKey, WebCore::IntPoint scrollPosition, bool shouldRestoreScrollPosition, float pageScaleFactor, const std::optional<HTTPBody>&, std::optional<WebCore::BackForwardItemIdentifier>, std::optional<WebCore::BackForwardFrameItemIdentifier>, const String& title, WebCore::ShouldOpenExternalURLsPolicy, RefPtr<WebCore::SerializedScriptValue>&& sessionStateObject, bool wasCreatedByJSWithoutUserInteraction, bool wasRestoredFromSession, WebCore::IsInitialAboutBlank, const std::optional<WebCore::PolicyContainer>&,
+    FrameState(const String& urlString, const String& originalURLString, const String& referrer, const AtomString& target, std::optional<WebCore::FrameIdentifier>, const std::optional<Vector<uint8_t>>& stateObjectData, int64_t documentSequenceNumber, int64_t itemSequenceNumber, std::optional<WTF::UUID> navigationAPIKey, WebCore::IntPoint scrollPosition, bool shouldRestoreScrollPosition, float pageScaleFactor, const std::optional<HTTPBody>&, std::optional<WebCore::BackForwardItemIdentifier>, std::optional<WebCore::BackForwardFrameItemIdentifier>, const String& title, WebCore::ShouldOpenExternalURLsPolicy, RefPtr<WebCore::SerializedScriptValue>&& sessionStateObject, bool wasCreatedByJSWithoutUserInteraction, bool wasRestoredFromSession, WebCore::IsInitialAboutBlank, const std::optional<WebCore::PolicyContainer>&, const std::optional<InheritedSite>&, const std::optional<WebCore::Site>& hostingSite,
 #if PLATFORM(IOS_FAMILY)
         WebCore::FloatRect exposedContentRect, WebCore::IntRect unobscuredContentRect, WebCore::FloatSize minimumLayoutSizeInScrollViewCoordinates, WebCore::IntSize contentSize, bool scaleIsInitial, WebCore::FloatBoxExtent obscuredInsets,
 #endif
@@ -153,17 +167,24 @@ private:
     );
 
     Vector<AtomString> m_documentState;
-} SWIFT_SHARED_REFERENCE(refFrameState, derefFrameState);
+} DERIVED_CLASS_SWIFT_SHARED_REFERENCE(refFrameState, derefFrameState);
 
-// FIXME(rdar://171785683): see if this SWIFT_ESCAPABLE can be avoided
+// FIXME(rdar://171785683): see if this SWIFT_SELF_CONTAINED can be avoided
 struct BackForwardListItemState {
     Ref<FrameState> frameState;
     std::optional<WebCore::FrameIdentifier> navigatedFrameID;
 
     bool isEqualForTesting(const BackForwardListItemState&) const;
-} SWIFT_ESCAPABLE;
+} SWIFT_SELF_CONTAINED;
 
 using VectorBackForwardListItemState = Vector<BackForwardListItemState>;
+
+struct BackForwardItemIdentifiers {
+    WebCore::BackForwardItemIdentifier itemID;
+    WebCore::BackForwardFrameItemIdentifier mainFrameItemID;
+};
+
+enum class DidCacheOutgoingDocument : bool { No, Yes };
 
 struct BackForwardListState {
     Vector<BackForwardListItemState> items;
@@ -178,15 +199,13 @@ struct SessionState {
     URL provisionalURL;
     bool isAppInitiated { true };
 
-    bool isEqualForTesting(const SessionState&) const;
+    WEBKIT_SHARED_EXPORT bool isEqualForTesting(const SessionState&) const;
 };
 
-using RefFrameState = Ref<FrameState>;
-using RefPtrFrameState = RefPtr<FrameState>;
-using VectorRefFrameState = Vector<Ref<FrameState>>;
 
 } // namespace WebKit
 
+#if !ENABLE(SWIFT_BASE_CLASS_ANNOTATIONS)
 inline void refFrameState(WebKit::FrameState* obj)
 {
     obj->ref();
@@ -196,3 +215,4 @@ inline void derefFrameState(WebKit::FrameState* obj)
 {
     obj->deref();
 }
+#endif

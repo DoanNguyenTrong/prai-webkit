@@ -31,8 +31,7 @@
 
 #import "ARKitBadgeSystemImage.h"
 #import "AttachmentLayout.h"
-#import "BitmapImage.h"
-#import "BorderShape.h"
+#import "BorderShapePainter.h"
 #import "CSSToLengthConversionData.h"
 #import "CSSValueKey.h"
 #import "CSSValueKeywords.h"
@@ -66,14 +65,15 @@
 #import "LocalCurrentTraitCollection.h"
 #import "LocalFrame.h"
 #import "LocalFrameView.h"
-#import "LocalizedDateCache.h"
+#import "LocalizedDateWidthCache.h"
+#import "NativeImage.h"
 #import "NodeRenderStyle.h"
 #import "PaintInfo.h"
 #import "PathUtilities.h"
 #import "PlatformLocale.h"
 #import "RenderAttachment.h"
 #import "RenderBoxInlines.h"
-#import "RenderButton.h"
+#import "RenderElementInlines.h"
 #import "RenderMenuList.h"
 #import "RenderMeter.h"
 #import "RenderObject.h"
@@ -86,7 +86,6 @@
 #import "StylePadding.h"
 #import "Theme.h"
 #import "TypedElementDescendantIteratorInlines.h"
-#import "UTIUtilities.h"
 #import "WebCoreThreadRun.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreImage/CoreImage.h>
@@ -100,6 +99,7 @@
 #import <wtf/ObjCRuntimeExtras.h>
 #import <wtf/StdLibExtras.h>
 #import <wtf/cocoa/TypeCastsCocoa.h>
+#import <wtf/text/MakeString.h>
 
 #import <pal/ios/UIKitSoftLink.h>
 
@@ -139,7 +139,8 @@ void RenderThemeIOS::adjustCheckboxStyle(Style::ComputedStyle& style, const Elem
     if (!style.width().isSizingKeywordOrAuto() && !style.height().isAuto())
         return;
 
-    auto size = Style::PreferredSize::Fixed { std::max(style.computedFontSize(), 10.f) };
+    // FIXME: usedFontSize() includes zoom, if it is used, zoom will applied twice to width and height, once now, and once at layout / use time. Likely this should use `Style::emToPx<float>(1, style)`.
+    auto size = Style::PreferredSize::Fixed { std::max(style.usedFontSize(), 10.f) };
     style.setWidth(size);
     style.setHeight(size);
 }
@@ -161,7 +162,7 @@ bool RenderThemeIOS::isControlStyled(const Style::ComputedStyle& style) const
 {
     // Buttons and MenulistButtons are styled if they contain a background image.
     if (style.usedAppearance() == StyleAppearance::PushButton || style.usedAppearance() == StyleAppearance::MenulistButton)
-        return !style.visitedDependentBackgroundColor().isVisible() || Style::hasImageInAnyLayer(style.backgroundLayers());
+        return !style.visitedDependentUsedBackgroundColor().isVisible() || Style::hasImageInAnyLayer(style.backgroundLayers());
 
     if (style.usedAppearance() == StyleAppearance::TextField || style.usedAppearance() == StyleAppearance::TextArea || style.usedAppearance() == StyleAppearance::SearchField)
         return style.nativeAppearanceDisabled();
@@ -240,12 +241,13 @@ void RenderThemeIOS::adjustRadioStyle(Style::ComputedStyle& style, const Element
     if (!style.width().isSizingKeywordOrAuto() && !style.height().isAuto())
         return;
 
-    auto size = std::max(style.computedFontSize(), 10.0f);
+    // FIXME: usedFontSize() includes zoom meaning zoom will applied twice to width and height, once now, and once at layout / use time. Likely this should use `Style::emToPx<float>(1, style)`.
+    auto size = std::max(style.usedFontSize(), 10.0f);
     style.setWidth(Style::PreferredSize::Fixed { size });
     style.setHeight(Style::PreferredSize::Fixed { size });
 
     auto usedZoom = style.usedZoomForLength();
-    auto radius = Style::LengthPercentage<CSS::NonnegativeUnzoomed>::Dimension { std::trunc(size / 2 / usedZoom.value) };
+    auto radius = Style::LengthPercentage<CSS::Nonnegative>::Dimension { std::trunc(size / 2 / usedZoom.value) };
     style.setBorderRadius({ radius, radius });
 }
 
@@ -282,11 +284,11 @@ void RenderThemeIOS::adjustTextFieldStyle(Style::ComputedStyle& style, const Ele
     }
 
     auto adjustBackgroundColor = [&] {
-        auto styleColorOptions = protect(element->document())->styleColorOptions(&style);
-        if (style.backgroundColor() != systemColor(CSSValueAppleSystemOpaqueTertiaryFill, styleColorOptions))
+        auto styleColorOptions = protect(element->document())->styleColorOptions(&style, StyleColorOptionsPurpose::Rendering);
+        if (style.backgroundColor() != systemColor(CSSValueID::AppleSystemOpaqueTertiaryFill, styleColorOptions))
             return;
 
-        style.setBackgroundColor(systemColor(CSSValueWebkitControlBackground, styleColorOptions));
+        style.setBackgroundColor(systemColor(CSSValueID::WebkitControlBackground, styleColorOptions));
     };
 
     if (PAL::currentUserInterfaceIdiomIsVision()) {
@@ -333,21 +335,15 @@ void RenderThemeIOS::paintTextFieldDecorations(const RenderBox& box, const Paint
     auto& context = paintInfo.context();
     GraphicsContextStateSaver stateSaver(context);
 
-    auto shouldPaintFillAndInnerShadow = false;
-    RefPtr element = box.element();
-    if (RefPtr input = dynamicDowncast<HTMLInputElement>(*element)) {
-        if (input->isTextField() && !input->isSearchField())
-            shouldPaintFillAndInnerShadow = true;
-    } else if (is<HTMLTextAreaElement>(*element))
-        shouldPaintFillAndInnerShadow = true;
+    auto shouldPaintFillAndInnerShadow = box.layoutBox().formControlKind() == Layout::Box::FormControlKind::TextField || box.elementName() == ElementName::HTML_textarea;
 
     if (PAL::currentUserInterfaceIdiomIsVision() && shouldPaintFillAndInnerShadow) {
-        auto borderShape = BorderShape::shapeForBorderRect(box.style(), LayoutRect(rect));
-        auto path = borderShape.pathForOuterShape(protect(box.document())->deviceScaleFactor());
+        auto borderShape = Paint::BorderShapePainter::shapeForBorderRect(box.usedStyle(), LayoutRect(rect));
+        auto path = borderShape.pathForOuterShape(box.documentState().deviceScaleFactor);
         context.setFillColor(Color::black.colorWithAlphaByte(10));
         context.drawPath(path);
         context.clipPath(path);
-        paintTextFieldInnerShadow(paintInfo,  borderShape.deprecatedPixelSnappedRoundedRect(protect(box.document())->deviceScaleFactor()));
+        paintTextFieldInnerShadow(paintInfo,  borderShape.deprecatedPixelSnappedRoundedRect(box.documentState().deviceScaleFactor));
     }
 }
 
@@ -378,7 +374,7 @@ void RenderThemeIOS::paintTextAreaDecorations(const RenderBox& box, const PaintI
 
 // These values are taken from the UIKit button system.
 constexpr auto largeButtonSize = 45;
-constexpr auto largeButtonBorderRadiusRatio = 0.35f / 2;
+constexpr auto largeButtonBorderRadiusRatio = 0.35 / 2;
 
 const int MenuListMinHeight = 15;
 
@@ -390,13 +386,13 @@ static Style::PaddingEdge toTruncatedPaddingEdge(auto value)
     return Style::PaddingEdge::Fixed { static_cast<float>(std::trunc(value)) };
 }
 
-Style::PaddingBox RenderThemeIOS::platformPopupInternalPaddingBox(const Style::ComputedStyle& style) const
+Style::PaddingBox RenderThemeIOS::platformPopupInternalPaddingBox(const Style::ComputedStyle& style, float deviceScaleFactor) const
 {
-    const auto padding = Style::emToPx<float>(1, style);
+    const auto padding = Style::emToPxZoomed<float>(1, style);
 
     if (style.usedAppearance() == StyleAppearance::MenulistButton) {
         // FIXME: Reduce code duplication with toTruncatedPaddingEdge.
-        auto value = Style::PaddingEdge::Fixed { static_cast<float>(std::trunc(padding + Style::evaluate<float>(style.usedBorderTopWidth(), style.usedZoomForLength(), style.deviceScaleFactor()))) / style.usedZoom() };
+        auto value = Style::PaddingEdge::Fixed { static_cast<float>(std::trunc(padding + Style::evaluate<float>(Style::effectiveBorderWidths(style).top(), style.usedZoomForLength(), deviceScaleFactor))) / style.usedZoom() };
 
         // Return in horizontal-tb LTR; popupInternalPaddingBox() handles conversion.
         // The chevron is always on the logical end, so pad the end to prevent text from overlapping with it.
@@ -405,9 +401,9 @@ Style::PaddingBox RenderThemeIOS::platformPopupInternalPaddingBox(const Style::C
     return { 0_css_px };
 }
 
-static inline bool canAdjustBorderRadiusForAppearance(StyleAppearance appearance, const RenderBox& box)
+static bool canAdjustBorderRadiusForAppearance(const Style::ComputedStyle& style)
 {
-    switch (appearance) {
+    switch (style.usedAppearance()) {
 #if ENABLE(APPLE_PAY)
     case StyleAppearance::ApplePayButton:
 #endif
@@ -416,45 +412,77 @@ static inline bool canAdjustBorderRadiusForAppearance(StyleAppearance appearance
     case StyleAppearance::SearchField:
         return false;
     case StyleAppearance::MenulistButton:
-        return !box.style().hasExplicitlySetBorderRadius();
+        return !style.hasExplicitlySetBorderRadius();
     default:
         return true;
     };
 }
 
-void RenderThemeIOS::adjustRoundBorderRadius(Style::ComputedStyle& style, RenderBox& box)
+static bool isButtonAppearance(StyleAppearance appearance)
 {
-    if (!canAdjustBorderRadiusForAppearance(style.usedAppearance(), box) || Style::hasImageInAnyLayer(style.backgroundLayers()))
-        return;
-
-    auto usedZoom = style.usedZoomForLength();
-
-    auto boxLogicalHeight = box.logicalHeight();
-    auto unzoomedBoxLogicalHeight = box.logicalHeight() / usedZoom.value;
-
-    auto minDimension = std::min(box.borderBoxWidth(), box.borderBoxHeight());
-    auto unzoomedMinDimension = minDimension / usedZoom.value;
-
-    if ((isAnyOf<RenderButton, RenderMenuList>(box)) && boxLogicalHeight >= largeButtonSize) {
-        auto largeButtonBorderRadius = Style::LengthPercentage<CSS::NonnegativeUnzoomed>::Dimension { unzoomedMinDimension * largeButtonBorderRadiusRatio };
-        style.setBorderRadius({ largeButtonBorderRadius, largeButtonBorderRadius });
-        return;
+    switch (appearance) {
+    case StyleAppearance::PushButton:
+    case StyleAppearance::SquareButton:
+    case StyleAppearance::DefaultButton:
+    case StyleAppearance::Button:
+        return true;
+    default:
+        return false;
     }
+}
 
-    // FIXME: We should not be relying on border radius for the appearance of our controls <rdar://problem/7675493>.
-    auto borderRadius = Style::BorderRadiusValue {
-        Style::LengthPercentage<CSS::NonnegativeUnzoomed>::Dimension { unzoomedMinDimension / 2 },
-        Style::LengthPercentage<CSS::NonnegativeUnzoomed>::Dimension { unzoomedBoxLogicalHeight / 2 },
+// FIXME: We should not be relying on border radius for the appearance of our controls <rdar://problem/7675493>.
+void RenderThemeIOS::adjustControlBorderRadius(Style::ComputedStyle& style, const Element& element) const
+{
+    if (!canAdjustBorderRadiusForAppearance(style) || Style::hasImageInAnyLayer(style.backgroundLayers()))
+        return;
+
+    auto usesLargeButtonRadius = [&] {
+        if (is<HTMLButtonElement>(element))
+            return true;
+        if (RefPtr select = dynamicDowncast<HTMLSelectElement>(element))
+            return select->boxType(&style) == HTMLSelectElement::BoxType::DropdownBox;
+        if (RefPtr input = dynamicDowncast<HTMLInputElement>(element))
+            return input->isTextButton();
+        return false;
     };
-    if (!style.writingMode().isHorizontal())
-        borderRadius.transpose();
 
-    style.setBorderRadius(WTF::move(borderRadius));
+    auto isPill = [&] {
+        if (RefPtr input = dynamicDowncast<HTMLInputElement>(element); input && input->isSearchField())
+            return true;
+#if ENABLE(FORM_CONTROL_REFRESH)
+        if (element.document().settings().formControlRefreshEnabled())
+            return false;
+#endif
+        return isButtonAppearance(style.usedAppearance());
+    };
+
+    auto radius = [&] -> std::optional<Style::LengthPercentage<CSS::Nonnegative>> {
+        if (usesLargeButtonRadius()) {
+            // calc(50% - (32.5% * clamp(0, sign(100% - 45px) + 1, 1)))
+            namespace Calculation = Style::Calculation;
+            auto isLarge = Calculation::makeChild(Calculation::Clamp {
+                Calculation::number(0),
+                Calculation::add(Calculation::makeChild(Calculation::Sign { Calculation::subtract(Calculation::percentage(100), Calculation::dimension(largeButtonSize)) }), Calculation::number(1)),
+                Calculation::number(1),
+            });
+            return Style::LengthPercentage<CSS::Nonnegative>::Calc { Calculation::subtract(Calculation::percentage(50), Calculation::multiply(Calculation::percentage(50 - 100 * largeButtonBorderRadiusRatio), WTF::move(isLarge))) };
+        }
+        if (isPill())
+            return Style::LengthPercentage<CSS::Nonnegative>::Percentage { 50 };
+        return std::nullopt;
+    }();
+    if (!radius)
+        return;
+
+    style.setBorderRadiusPercentageBasis(BorderRadiusPercentageBasis::BlockSize);
+    style.setBorderRadius(Style::BorderRadiusValue { *radius, *radius });
 }
 
 static void applyCommonButtonPaddingToStyle(Style::ComputedStyle& style)
 {
-    auto edge = toTruncatedPaddingEdge(Style::emToPx<int>(0.5, style));
+    // FIXME: This should probably use the unzoomed Style::emToPx conversion. Like this, zoom is being applied twice. Once now, once at use time.
+    auto edge = toTruncatedPaddingEdge(Style::emToPxZoomed<int>(0.5, style));
 
     auto paddingBox = Style::PaddingBox { 0_css_px, edge, 0_css_px, edge };
     if (!style.writingMode().isHorizontal())
@@ -468,25 +496,9 @@ static void adjustSelectListButtonStyle(Style::ComputedStyle& style)
     // Enforce "padding: 0 0.5em".
     applyCommonButtonPaddingToStyle(style);
 
-    style.setLineHeight(CSS::Keyword::Normal { });
+    style.setLineHeight(Style::ComputedStyle::initialLineHeight());
+    style.setTextAutosizingAdjustedLineHeight(Style::ComputedStyle::initialLineHeight());
 }
-
-class RenderThemeMeasureTextClient : public MeasureTextClient {
-public:
-    RenderThemeMeasureTextClient(const FontCascade& font, const Style::ComputedStyle& style)
-        : m_font(font)
-        , m_style(style)
-    {
-    }
-    float measureText(const String& string) const override
-    {
-        TextRun run = RenderBlock::constructTextRun(string, m_style);
-        return m_font.width(run);
-    }
-private:
-    const FontCascade& m_font;
-    const Style::ComputedStyle& m_style;
-};
 
 static void adjustInputElementButtonStyle(Style::ComputedStyle& style, const HTMLInputElement& inputElement)
 {
@@ -510,9 +522,7 @@ static void adjustInputElementButtonStyle(Style::ComputedStyle& style, const HTM
 #endif
 
     // Enforce the width and set the box-sizing to content-box to not conflict with the padding.
-    FontCascade font = style.fontCascade();
-
-    float maximumWidth = localizedDateCache().estimatedMaximumWidthForDateType(dateType, font, RenderThemeMeasureTextClient(font, style));
+    float maximumWidth = LocalizedDateWidthCache::singleton().estimatedMaximumWidthForDateType(dateType, style);
 
     ASSERT(maximumWidth >= 0);
 
@@ -531,9 +541,11 @@ void RenderThemeIOS::adjustMenuListButtonStyle(Style::ComputedStyle& style, cons
     }
 #endif
 
+    // FIXME: fontDescription().usedSize() includes zoom meaning zoom will applied twice to logical min-height, once now, and once at layout / use time. Likely this should use `Style::emToPx<int>(MenuListBaseHeight / MenuListBaseFontSize, style)`.
+
     // Set the min-height to be at least MenuListMinHeight.
     if (style.logicalHeight().isAuto())
-        style.setLogicalMinHeight(Style::MinimumSize::Fixed { static_cast<float>(std::max(MenuListMinHeight, static_cast<int>(MenuListBaseHeight / MenuListBaseFontSize * style.fontDescription().computedSize()))) });
+        style.setLogicalMinHeight(Style::MinimumSize::Fixed { static_cast<float>(std::max(MenuListMinHeight, static_cast<int>(MenuListBaseHeight / MenuListBaseFontSize * style.fontDescription().usedSize()))) });
     else
         style.setLogicalMinHeight(Style::MinimumSize::Fixed { static_cast<float>(MenuListMinHeight) });
 
@@ -554,11 +566,11 @@ void RenderThemeIOS::adjustMenuListButtonStyle(Style::ComputedStyle& style, cons
 void RenderThemeIOS::paintMenuListButtonDecorations(const RenderBox& box, const PaintInfo& paintInfo, const FloatRect& rect)
 {
 #if ENABLE(FORM_CONTROL_REFRESH)
-    if (box.settings().formControlRefreshEnabled())
+    if (box.pageSettings().formControlRefreshEnabled)
         return RenderThemeCocoa::paintMenuListButtonDecorations(box, paintInfo, rect);
 #endif
 
-    if (is<HTMLInputElement>(box.element()))
+    if (box.elementName() == ElementName::HTML_input)
         return;
 
     auto& context = paintInfo.context();
@@ -569,7 +581,7 @@ void RenderThemeIOS::paintMenuListButtonDecorations(const RenderBox& box, const 
     Path glyphPath;
     FloatSize glyphSize;
 
-    if (box.isRenderMenuList() && downcast<HTMLSelectElement>(box.element())->multiple()) {
+    if (CheckedPtr menuList = dynamicDowncast<RenderMenuList>(box); menuList && menuList->isMultiple()) {
         constexpr int length = 18;
         constexpr int count = 3;
         constexpr int padding = 12;
@@ -615,7 +627,7 @@ void RenderThemeIOS::paintMenuListButtonDecorations(const RenderBox& box, const 
         glyphPath.addBezierCurveTo({ 29.4179f, 71.8f }, { 30.541f, 72.3867f }, { 31.8593f, 72.3867 });
     }
 
-    auto emPixels = Style::emToPx<float>(1, style);
+    auto emPixels = Style::emToPxZoomed<float>(1, style);
     auto glyphScale = 0.65f * emPixels / glyphSize.width();
     glyphSize = glyphScale * glyphSize;
 
@@ -626,14 +638,14 @@ void RenderThemeIOS::paintMenuListButtonDecorations(const RenderBox& box, const 
     auto glyphBlockSize = isHorizontalWritingMode ? glyphSize.height() : glyphSize.width();
 
     auto zoom = style->usedZoomForLength();
-    auto deviceScaleFactor = style->deviceScaleFactor();
+    auto deviceScaleFactor = box.documentState().deviceScaleFactor;
 
     FloatPoint glyphOrigin;
     glyphOrigin.setY(logicalRect.center().y() - glyphBlockSize / 2.0f);
     if (!style->writingMode().isInlineFlipped())
-        glyphOrigin.setX(logicalRect.maxX() - glyphInlineSize - Style::evaluate<float>(style->usedBorderWidthEnd(), zoom, deviceScaleFactor) - Style::evaluate<float>(style->paddingEnd(), logicalRect.width(), zoom));
+        glyphOrigin.setX(logicalRect.maxX() - glyphInlineSize - Style::evaluate<float>(Style::effectiveBorderWidths(style.get()).end(style->writingMode()), zoom, deviceScaleFactor) - Style::evaluate<float>(style->paddingEnd(), logicalRect.width(), zoom));
     else
-        glyphOrigin.setX(logicalRect.x() + Style::evaluate<float>(style->usedBorderWidthEnd(), zoom, deviceScaleFactor) + Style::evaluate<float>(style->paddingEnd(), logicalRect.width(), zoom));
+        glyphOrigin.setX(logicalRect.x() + Style::evaluate<float>(Style::effectiveBorderWidths(style.get()).end(style->writingMode()), zoom, deviceScaleFactor) + Style::evaluate<float>(style->paddingEnd(), logicalRect.width(), zoom));
 
     if (!isHorizontalWritingMode)
         glyphOrigin = glyphOrigin.transposedPoint();
@@ -646,7 +658,7 @@ void RenderThemeIOS::paintMenuListButtonDecorations(const RenderBox& box, const 
     if (isEnabled(box))
         context.setFillColor(style->color());
     else
-        context.setFillColor(systemColor(CSSValueAppleSystemTertiaryLabel, box.styleColorOptions()));
+        context.setFillColor(systemColor(CSSValueID::AppleSystemTertiaryLabel, box.styleColorOptions(StyleColorOptionsPurpose::Rendering)));
 
     context.fillPath(glyphPath);
 }
@@ -667,7 +679,7 @@ void RenderThemeIOS::adjustSliderTrackStyle(Style::ComputedStyle& style, const E
     RenderTheme::adjustSliderTrackStyle(style, element);
 
     // FIXME: We should not be relying on border radius for the appearance of our controls <rdar://problem/7675493>.
-    constexpr auto radius = Style::LengthPercentage<CSS::NonnegativeUnzoomed>::Dimension { defaultTrackRadius };
+    constexpr auto radius = Style::LengthPercentage<CSS::Nonnegative>::Dimension { defaultTrackRadius };
     style.setBorderRadius({ radius, radius });
 }
 
@@ -676,7 +688,7 @@ constexpr auto nativeControlBorderInlineSize = 1.0f;
 bool RenderThemeIOS::paintSliderTrack(const RenderElement& box, const PaintInfo& paintInfo, const FloatRect& rect)
 {
 #if ENABLE(FORM_CONTROL_REFRESH)
-    if (box.settings().formControlRefreshEnabled())
+    if (box.pageSettings().formControlRefreshEnabled)
         return RenderThemeCocoa::paintSliderTrack(box, paintInfo, rect);
 #endif
 
@@ -714,7 +726,7 @@ bool RenderThemeIOS::paintSliderTrack(const RenderElement& box, const PaintInfo&
         ASSERT_NOT_REACHED();
     }
 
-    auto styleColorOptions = box.styleColorOptions();
+    auto styleColorOptions = box.styleColorOptions(StyleColorOptionsPurpose::Rendering);
 
     auto cornerWidth = trackClip.width() < defaultTrackThickness ? trackClip.width() / 2.0f : defaultTrackRadius;
     auto cornerHeight = trackClip.height() < defaultTrackThickness ? trackClip.height() / 2.0f : defaultTrackRadius;
@@ -724,9 +736,9 @@ bool RenderThemeIOS::paintSliderTrack(const RenderElement& box, const PaintInfo&
 
     FloatRoundedRect outerBorder(innerBorder);
     outerBorder.inflateWithRadii(nativeControlBorderInlineSize);
-    context.fillRoundedRect(outerBorder, systemColor(CSSValueWebkitControlBackground, styleColorOptions));
+    context.fillRoundedRect(outerBorder, systemColor(CSSValueID::WebkitControlBackground, styleColorOptions));
 
-    context.fillRoundedRect(innerBorder, systemColor(CSSValueAppleSystemOpaqueFill, styleColorOptions));
+    context.fillRoundedRect(innerBorder, systemColor(CSSValueID::AppleSystemOpaqueFill, styleColorOptions));
 
     paintSliderTicks(box, paintInfo, trackClip);
 
@@ -747,7 +759,7 @@ bool RenderThemeIOS::paintSliderTrack(const RenderElement& box, const PaintInfo&
     }
 
     FloatRoundedRect fillRect(trackClip, cornerRadii);
-    context.fillRoundedRect(fillRect, controlTintColor(box.style(), styleColorOptions));
+    context.fillRoundedRect(fillRect, controlTintColor(protect(box.style()), styleColorOptions));
 
     return false;
 }
@@ -782,7 +794,7 @@ constexpr auto reducedMotionProgressAnimationMaxOpacity = 0.6f;
 bool RenderThemeIOS::paintProgressBar(const RenderElement& renderer, const PaintInfo& paintInfo, const FloatRect& rect)
 {
 #if ENABLE(FORM_CONTROL_REFRESH)
-    if (renderer.settings().formControlRefreshEnabled())
+    if (renderer.pageSettings().formControlRefreshEnabled)
         return RenderThemeCocoa::paintProgressBar(renderer, paintInfo, rect);
 #endif
 
@@ -793,7 +805,7 @@ bool RenderThemeIOS::paintProgressBar(const RenderElement& renderer, const Paint
     auto& context = paintInfo.context();
     GraphicsContextStateSaver stateSaver(context);
 
-    auto styleColorOptions = renderer.styleColorOptions();
+    auto styleColorOptions = renderer.styleColorOptions(StyleColorOptionsPurpose::Rendering);
     auto isHorizontalWritingMode = renderer.writingMode().isHorizontal();
 
     constexpr auto barBlockSize = 4.0f;
@@ -828,9 +840,9 @@ bool RenderThemeIOS::paintProgressBar(const RenderElement& renderer, const Paint
 
     FloatRoundedRect roundedTrackBorderRect(roundedTrackRect);
     roundedTrackBorderRect.inflateWithRadii(nativeControlBorderInlineSize);
-    context.fillRoundedRect(roundedTrackBorderRect, systemColor(CSSValueWebkitControlBackground, styleColorOptions));
+    context.fillRoundedRect(roundedTrackBorderRect, systemColor(CSSValueID::WebkitControlBackground, styleColorOptions));
 
-    context.fillRoundedRect(roundedTrackRect, systemColor(CSSValueAppleSystemOpaqueFill, styleColorOptions));
+    context.fillRoundedRect(roundedTrackRect, systemColor(CSSValueID::AppleSystemOpaqueFill, styleColorOptions));
 
     float barInlineSize;
     float barInlineStart = trackInlineStart;
@@ -869,7 +881,7 @@ bool RenderThemeIOS::paintProgressBar(const RenderElement& renderer, const Paint
     }
 
     FloatRect barRect(barInlineStart, barBlockStart, barInlineSize, barBlockSize);
-    context.fillRoundedRect(FloatRoundedRect(isHorizontalWritingMode ? barRect : barRect.transposedRect(), barCornerRadii), controlTintColor(renderer.style(), styleColorOptions).colorWithAlphaMultipliedBy(alpha));
+    context.fillRoundedRect(FloatRoundedRect(isHorizontalWritingMode ? barRect : barRect.transposedRect(), barCornerRadii), controlTintColor(protect(renderer.style()), styleColorOptions).colorWithAlphaMultipliedBy(alpha));
 
     return false;
 }
@@ -898,18 +910,6 @@ void RenderThemeIOS::adjustSearchFieldStyle(Style::ComputedStyle& style, const E
     RenderTheme::adjustSearchFieldStyle(style, element);
 
     applyCommonNonCapsuleBorderRadiusToStyle(style);
-
-    if (!element)
-        return;
-
-    if (!style.border().hasBorder())
-        return;
-
-    RenderBox* box = element->renderBox();
-    if (!box)
-        return;
-
-    adjustRoundBorderRadius(style, *box);
 }
 
 void RenderThemeIOS::paintSearchFieldDecorations(const RenderBox& box, const PaintInfo& paintInfo, const FloatRect& rect)
@@ -929,9 +929,9 @@ void RenderThemeIOS::adjustButtonLikeControlStyle(Style::ComputedStyle& style, c
         return;
 
     if (!style.accentColor().isAuto()) {
-        auto tintColor = style.usedAccentColor(protect(element.document())->styleColorOptions(&style));
+        auto tintColor = style.usedAccentColor(protect(element.document())->styleColorOptions(&style, StyleColorOptionsPurpose::Rendering));
         if (isSubmitStyleButton(&element))
-            style.setBackgroundColor(WTF::move(tintColor));
+            style.setOverrideBackgroundColor(WTF::move(tintColor));
         else
             style.setColor(WTF::move(tintColor));
     }
@@ -943,7 +943,7 @@ void RenderThemeIOS::adjustButtonLikeControlStyle(Style::ComputedStyle& style, c
     if (textColor.isValid())
         style.setColor(textColor.colorWithAlphaMultipliedBy(pressedStateOpacity));
 
-    auto backgroundColor = style.backgroundColorResolvingCurrentColor();
+    auto backgroundColor = style.usedBackgroundColorResolvingCurrentColor();
     if (backgroundColor.isValid())
         style.setBackgroundColor(backgroundColor.colorWithAlphaMultipliedBy(pressedStateOpacity));
 }
@@ -957,11 +957,13 @@ void RenderThemeIOS::adjustButtonStyle(Style::ComputedStyle& style, const Elemen
     }
 #endif
 
+    // FIXME: fontDescription().usedSize() includes zoom meaning zoom will applied twice to logical min-height, once now, and once at layout / use time. Likely this should use `Style::emToPx<int>(ControlBaseHeight / ControlBaseFontSize, style)`.
+
     // If no size is specified, ensure the height of the button matches ControlBaseHeight scaled
     // with the font size. min-height is used rather than height to avoid clipping the contents of
     // the button in cases where the button contains more than one line of text.
     if (style.logicalWidth().isSizingKeywordOrAuto() || style.logicalHeight().isAuto()) {
-        auto minimumHeight = ControlBaseHeight / ControlBaseFontSize * style.fontDescription().computedSize();
+        auto minimumHeight = ControlBaseHeight / ControlBaseFontSize * style.fontDescription().usedSize();
         if (auto fixedLogicalMinHeight = style.logicalMinHeight().tryFixed())
             minimumHeight = std::max(minimumHeight, fixedLogicalMinHeight->resolveZoom(style.usedZoomForLength()));
         // FIXME: This may need to be a layout time adjustment to support various values like fit-content etc.
@@ -973,7 +975,8 @@ void RenderThemeIOS::adjustButtonStyle(Style::ComputedStyle& style, const Elemen
 
     // Set padding: 0 1.0em; on buttons.
 
-    auto edge = toTruncatedPaddingEdge(Style::emToPx<int>(1, style));
+    // FIXME: This should probably use the unzoomed Style::emToPx conversion. Like this, zoom is being applied twice. Once now, once at use time.
+    auto edge = toTruncatedPaddingEdge(Style::emToPxZoomed<int>(1, style));
 
     auto paddingBox = Style::PaddingBox { 0_css_px, edge, 0_css_px, edge };
     if (!style.writingMode().isHorizontal())
@@ -985,12 +988,6 @@ void RenderThemeIOS::adjustButtonStyle(Style::ComputedStyle& style, const Elemen
         return;
 
     adjustButtonLikeControlStyle(style, *element);
-
-    RenderBox* box = element->renderBox();
-    if (!box)
-        return;
-
-    adjustRoundBorderRadius(style, *box);
 }
 
 Color RenderThemeIOS::platformActiveSelectionBackgroundColor(OptionSet<StyleColorOptions>) const
@@ -1038,14 +1035,14 @@ Color RenderThemeIOS::insertionPointColor()
 
 Color RenderThemeIOS::autocorrectionReplacementMarkerColor(const RenderText& renderer) const
 {
-    auto caretColor = CaretBase::computeCaretColor(renderer.style(), protect(renderer.textNode()));
+    auto caretColor = CaretBase::computeCaretColor(protect(renderer.style()), protect(renderer.textNode()));
     if (!caretColor.isValid())
         caretColor = insertionPointColor();
 
     auto hsla = caretColor.toColorTypeLossy<HSLA<float>>().resolved();
     if (hsla.hue) {
         hsla.saturation = 100;
-        if (renderer.styleColorOptions().contains(StyleColorOptions::UseDarkAppearance)) {
+        if (renderer.styleColorOptions(StyleColorOptionsPurpose::Rendering).contains(StyleColorOptions::UseDarkAppearance)) {
             hsla.lightness = 50;
             hsla.alpha = 0.5f;
         } else {
@@ -1078,7 +1075,7 @@ bool RenderThemeIOS::shouldHaveSpinButton(const HTMLInputElement&) const
 bool RenderThemeIOS::supportsFocusRing(const RenderElement& renderer, const Style::ComputedStyle& style) const
 {
 #if ENABLE(FORM_CONTROL_REFRESH)
-    if (renderer.settings().formControlRefreshEnabled())
+    if (renderer.pageSettings().formControlRefreshEnabled)
         return RenderThemeCocoa::supportsFocusRing(renderer, style);
 #else
     UNUSED_PARAM(renderer);
@@ -1115,50 +1112,50 @@ static const Vector<CSSValueSystemColorInformation>& cssValueSystemColorInformat
         initializeOnce,
         [] {
         cssValueSystemColorInformationList.get() = Vector(std::initializer_list<CSSValueSystemColorInformation> {
-            { CSSValueCanvas, @selector(systemBackgroundColor) },
-            { CSSValueCanvastext, @selector(labelColor) },
-            { CSSValueText, @selector(labelColor) },
-            { CSSValueWebkitControlBackground, @selector(systemBackgroundColor) },
-            { CSSValueAppleSystemBlue, @selector(systemBlueColor) },
-            { CSSValueAppleSystemBrown, @selector(systemBrownColor) },
-            { CSSValueAppleSystemGray, @selector(systemGrayColor) },
-            { CSSValueAppleSystemGreen, @selector(systemGreenColor) },
-            { CSSValueAppleSystemIndigo, @selector(systemIndigoColor) },
-            { CSSValueAppleSystemOrange, @selector(systemOrangeColor) },
-            { CSSValueAppleSystemPink, @selector(systemPinkColor) },
-            { CSSValueAppleSystemPurple, @selector(systemPurpleColor) },
-            { CSSValueAppleSystemRed, @selector(systemRedColor) },
-            { CSSValueAppleSystemTeal, @selector(systemTealColor) },
-            { CSSValueAppleSystemYellow, @selector(systemYellowColor) },
-            { CSSValueAppleSystemBackground, @selector(systemBackgroundColor) },
-            { CSSValueAppleSystemSecondaryBackground, @selector(secondarySystemBackgroundColor) },
-            { CSSValueAppleSystemTertiaryBackground, @selector(tertiarySystemBackgroundColor) },
-            { CSSValueAppleSystemOpaqueFill, @selector(systemFillColor), true },
-            { CSSValueAppleSystemOpaqueSecondaryFill, @selector(secondarySystemFillColor), true },
+            { CSSValueID::Canvas, @selector(systemBackgroundColor) },
+            { CSSValueID::Canvastext, @selector(labelColor) },
+            { CSSValueID::Text, @selector(labelColor) },
+            { CSSValueID::WebkitControlBackground, @selector(systemBackgroundColor) },
+            { CSSValueID::AppleSystemBlue, @selector(systemBlueColor) },
+            { CSSValueID::AppleSystemBrown, @selector(systemBrownColor) },
+            { CSSValueID::AppleSystemGray, @selector(systemGrayColor) },
+            { CSSValueID::AppleSystemGreen, @selector(systemGreenColor) },
+            { CSSValueID::AppleSystemIndigo, @selector(systemIndigoColor) },
+            { CSSValueID::AppleSystemOrange, @selector(systemOrangeColor) },
+            { CSSValueID::AppleSystemPink, @selector(systemPinkColor) },
+            { CSSValueID::AppleSystemPurple, @selector(systemPurpleColor) },
+            { CSSValueID::AppleSystemRed, @selector(systemRedColor) },
+            { CSSValueID::AppleSystemTeal, @selector(systemTealColor) },
+            { CSSValueID::AppleSystemYellow, @selector(systemYellowColor) },
+            { CSSValueID::AppleSystemBackground, @selector(systemBackgroundColor) },
+            { CSSValueID::AppleSystemSecondaryBackground, @selector(secondarySystemBackgroundColor) },
+            { CSSValueID::AppleSystemTertiaryBackground, @selector(tertiarySystemBackgroundColor) },
+            { CSSValueID::AppleSystemOpaqueFill, @selector(systemFillColor), true },
+            { CSSValueID::AppleSystemOpaqueSecondaryFill, @selector(secondarySystemFillColor), true },
             // FIXME: <rdar://problem/75538507> UIKit should expose this color so that we maintain parity with system buttons.
-            { CSSValueAppleSystemOpaqueSecondaryFillDisabled, @selector(secondarySystemFillColor), true, 0.75f },
-            { CSSValueAppleSystemOpaqueTertiaryFill, @selector(tertiarySystemFillColor), true },
-            { CSSValueAppleSystemTertiaryFill, @selector(tertiarySystemFillColor) },
-            { CSSValueAppleSystemQuaternaryFill, @selector(quaternarySystemFillColor) },
-            { CSSValueAppleSystemGroupedBackground, @selector(systemGroupedBackgroundColor) },
-            { CSSValueAppleSystemSecondaryGroupedBackground, @selector(secondarySystemGroupedBackgroundColor) },
-            { CSSValueAppleSystemTertiaryGroupedBackground, @selector(tertiarySystemGroupedBackgroundColor) },
-            { CSSValueAppleSystemLabel, @selector(labelColor) },
-            { CSSValueAppleSystemSecondaryLabel, @selector(secondaryLabelColor) },
-            { CSSValueAppleSystemTertiaryLabel, @selector(tertiaryLabelColor) },
-            { CSSValueAppleSystemQuaternaryLabel, @selector(quaternaryLabelColor) },
-            { CSSValueAppleSystemPlaceholderText, @selector(placeholderTextColor) },
-            { CSSValueAppleSystemSeparator, @selector(separatorColor) },
+            { CSSValueID::AppleSystemOpaqueSecondaryFillDisabled, @selector(secondarySystemFillColor), true, 0.75f },
+            { CSSValueID::AppleSystemOpaqueTertiaryFill, @selector(tertiarySystemFillColor), true },
+            { CSSValueID::AppleSystemTertiaryFill, @selector(tertiarySystemFillColor) },
+            { CSSValueID::AppleSystemQuaternaryFill, @selector(quaternarySystemFillColor) },
+            { CSSValueID::AppleSystemGroupedBackground, @selector(systemGroupedBackgroundColor) },
+            { CSSValueID::AppleSystemSecondaryGroupedBackground, @selector(secondarySystemGroupedBackgroundColor) },
+            { CSSValueID::AppleSystemTertiaryGroupedBackground, @selector(tertiarySystemGroupedBackgroundColor) },
+            { CSSValueID::AppleSystemLabel, @selector(labelColor) },
+            { CSSValueID::AppleSystemSecondaryLabel, @selector(secondaryLabelColor) },
+            { CSSValueID::AppleSystemTertiaryLabel, @selector(tertiaryLabelColor) },
+            { CSSValueID::AppleSystemQuaternaryLabel, @selector(quaternaryLabelColor) },
+            { CSSValueID::AppleSystemPlaceholderText, @selector(placeholderTextColor) },
+            { CSSValueID::AppleSystemSeparator, @selector(separatorColor) },
             // FIXME: <rdar://problem/79471528> Adopt [UIColor opaqueSeparatorColor] once it has a high contrast variant.
-            { CSSValueAppleSystemOpaqueSeparator, @selector(separatorColor), true },
-            { CSSValueAppleSystemContainerBorder, @selector(separatorColor) },
-            { CSSValueAppleSystemControlBackground, @selector(systemBackgroundColor) },
-            { CSSValueAppleSystemGrid, @selector(separatorColor) },
-            { CSSValueAppleSystemHeaderText, @selector(labelColor) },
-            { CSSValueAppleSystemSelectedContentBackground, @selector(tableCellDefaultSelectionTintColor) },
-            { CSSValueAppleSystemTextBackground, @selector(systemBackgroundColor) },
-            { CSSValueAppleSystemUnemphasizedSelectedContentBackground, @selector(tableCellDefaultSelectionTintColor) },
-            { CSSValueAppleWirelessPlaybackTargetActive, @selector(systemBlueColor) },
+            { CSSValueID::AppleSystemOpaqueSeparator, @selector(separatorColor), true },
+            { CSSValueID::AppleSystemContainerBorder, @selector(separatorColor) },
+            { CSSValueID::AppleSystemControlBackground, @selector(systemBackgroundColor) },
+            { CSSValueID::AppleSystemGrid, @selector(separatorColor) },
+            { CSSValueID::AppleSystemHeaderText, @selector(labelColor) },
+            { CSSValueID::AppleSystemSelectedContentBackground, @selector(tableCellDefaultSelectionTintColor) },
+            { CSSValueID::AppleSystemTextBackground, @selector(systemBackgroundColor) },
+            { CSSValueID::AppleSystemUnemphasizedSelectedContentBackground, @selector(tableCellDefaultSelectionTintColor) },
+            { CSSValueID::AppleWirelessPlaybackTargetActive, @selector(systemBlueColor) },
         });
     });
 
@@ -1167,11 +1164,11 @@ static const Vector<CSSValueSystemColorInformation>& cssValueSystemColorInformat
 
 static inline std::optional<Color> systemColorFromCSSValueSystemColorInformation(CSSValueSystemColorInformation systemColorInformation, bool useDarkAppearance)
 {
-    UIColor *color = wtfObjCMsgSend<UIColor *>(PAL::getUIColorClassSingleton(), systemColorInformation.selector);
+    RetainPtr color = wtfObjCMsgSend<UIColor *>(PAL::getUIColorClassSingleton(), systemColorInformation.selector);
     if (!color)
         return std::nullopt;
 
-    Color systemColor(roundAndClampToSRGBALossy(color.CGColor), Color::Flags::Semantic);
+    Color systemColor(roundAndClampToSRGBALossy(protect(color.get().CGColor)), Color::Flags::Semantic);
 
     if (systemColorInformation.opacity < 1.0f)
         systemColor = systemColor.colorWithAlphaMultipliedBy(systemColorInformation.opacity);
@@ -1239,9 +1236,9 @@ Color RenderThemeIOS::systemColor(CSSValueID cssValueID, OptionSet<StyleColorOpt
     const bool forVisitedLink = options.contains(StyleColorOptions::ForVisitedLink);
 
     // The system color cache below can't handle visited links. The only color value
-    // that cares about visited links is CSSValueWebkitLink, so handle it here by
+    // that cares about visited links is CSSValueID::WebkitLink, so handle it here by
     // calling through to RenderTheme's base implementation.
-    if (forVisitedLink && cssValueID == CSSValueWebkitLink)
+    if (forVisitedLink && cssValueID == CSSValueID::WebkitLink)
         return RenderTheme::systemColor(cssValueID, options);
 
     ASSERT(!forVisitedLink);
@@ -1272,60 +1269,10 @@ Color RenderThemeIOS::systemColor(CSSValueID cssValueID, OptionSet<StyleColorOpt
 
 Color RenderThemeIOS::pictureFrameColor(const RenderElement& buttonRenderer)
 {
-    return buttonRenderer.style().visitedDependentBorderTopColor();
+    return protect(buttonRenderer.style())->visitedDependentBorderTopColor();
 }
 
 #if ENABLE(ATTACHMENT_ELEMENT)
-
-RenderThemeCocoa::IconAndSize RenderThemeIOS::iconForAttachment(const String& fileName, const String& attachmentType, const String& title)
-{
-ALLOW_DEPRECATED_DECLARATIONS_BEGIN
-    auto documentInteractionController = adoptNS([PAL::allocUIDocumentInteractionControllerInstance() init]);
-ALLOW_DEPRECATED_DECLARATIONS_END
-
-    [documentInteractionController setName:fileName.isEmpty() ? title.createNSString().get() : fileName.createNSString().get()];
-
-    if (!attachmentType.isEmpty()) {
-        String UTI;
-        if (isDeclaredUTI(attachmentType))
-            UTI = attachmentType;
-        else
-            UTI = UTIFromMIMEType(attachmentType);
-
-#if PLATFORM(IOS) || PLATFORM(VISION)
-        [documentInteractionController setUTI:UTI.createNSString().get()];
-#endif
-    }
-
-    RetainPtr<UIImage> result;
-#if PLATFORM(IOS) || PLATFORM(VISION)
-    NSArray *icons = [documentInteractionController icons];
-    if (!icons.count)
-        return IconAndSize { nil, FloatSize() };
-
-    result = icons.lastObject;
-
-    BOOL useHeightForClosestMatch = [result size].height > [result size].width;
-    CGFloat bestMatchRatio = -1;
-
-    for (UIImage *icon in icons) {
-        CGFloat iconSize = useHeightForClosestMatch ? icon.size.height : icon.size.width;
-
-        CGFloat matchRatio = (attachmentIconSize / iconSize) - 1.0f;
-        if (matchRatio < 0.3f) {
-            matchRatio = CGFAbs(matchRatio);
-            if ((bestMatchRatio == -1) || (matchRatio < bestMatchRatio)) {
-                result = icon;
-                bestMatchRatio = matchRatio;
-            }
-        }
-    }
-#endif
-    CGFloat iconAspect = [result size].width / [result size].height;
-    auto size = largestRectWithAspectRatioInsideRect(iconAspect, FloatRect(0, 0, attachmentIconSize, attachmentIconSize)).size();
-
-    return IconAndSize { result, size };
-}
 
 LayoutSize RenderThemeIOS::attachmentIntrinsicSize(const RenderAttachment&) const
 {
@@ -1334,13 +1281,7 @@ LayoutSize RenderThemeIOS::attachmentIntrinsicSize(const RenderAttachment&) cons
 
 static void paintAttachmentIcon(GraphicsContext& context, AttachmentLayout& info)
 {
-    RefPtr<Image> iconImage;
-    if (info.thumbnailIcon)
-        iconImage = info.thumbnailIcon;
-    else if (info.icon)
-        iconImage = info.icon;
-    
-    context.drawImage(*iconImage, info.iconRect);
+    context.drawNativeImage(protect(*info.icon), info.iconRect);
 }
 
 static void paintAttachmentProgress(GraphicsContext& context, AttachmentLayout& info)
@@ -1405,7 +1346,7 @@ bool RenderThemeIOS::paintAttachment(const RenderElement& renderer, const PaintI
 
     if (info.hasProgress)
         paintAttachmentProgress(context, info);
-    else if (info.icon || info.thumbnailIcon)
+    else if (info.icon)
         paintAttachmentIcon(context, info);
 
     paintAttachmentText(context, &info);
@@ -1431,9 +1372,9 @@ String RenderThemeIOS::extraDefaultStyleSheet()
 #endif
 
 #if USE(SYSTEM_PREVIEW)
-void RenderThemeIOS::paintSystemPreviewBadge(Image& image, const PaintInfo& paintInfo, const FloatRect& rect)
+void RenderThemeIOS::paintSystemPreviewBadge(RefPtr<NativeImage>&& image, const PaintInfo& paintInfo, const FloatRect& rect)
 {
-    paintInfo.context().drawSystemImage(ARKitBadgeSystemImage::create(image), rect);
+    paintInfo.context().drawSystemImage(ARKitBadgeSystemImage::create(WTF::move(image)), rect);
 }
 
 void RenderThemeIOS::paintSystemPreviewBadge(const PaintInfo& paintInfo, const FloatRect& rect)
@@ -1447,7 +1388,7 @@ constexpr auto checkboxRadioBorderDisabledOpacity = 0.3f;
 
 Color RenderThemeIOS::checkboxRadioBorderColor(OptionSet<ControlStyle::State> states, OptionSet<StyleColorOptions> styleColorOptions)
 {
-    auto defaultBorderColor = systemColor(CSSValueAppleSystemSecondaryLabel, styleColorOptions);
+    auto defaultBorderColor = systemColor(CSSValueID::AppleSystemSecondaryLabel, styleColorOptions);
 
     if (!states.contains(ControlStyle::State::Enabled))
         return defaultBorderColor.colorWithAlphaMultipliedBy(checkboxRadioBorderDisabledOpacity);
@@ -1466,7 +1407,7 @@ Color RenderThemeIOS::checkboxRadioBackgroundColor(const Style::ComputedStyle& s
 
     if (PAL::currentUserInterfaceIdiomIsVision()) {
         if (!isEnabled)
-            return systemColor(isEmpty ? CSSValueWebkitControlBackground : CSSValueAppleSystemOpaqueTertiaryFill, styleColorOptions);
+            return systemColor(isEmpty ? CSSValueID::WebkitControlBackground : CSSValueID::AppleSystemOpaqueTertiaryFill, styleColorOptions);
 
         if (isPressed)
             return isEmpty ? Color(DisplayP3<float> { 0.773, 0.773, 0.773 }) : Color(DisplayP3<float> { 0.067, 0.38, 0.953 });
@@ -1475,34 +1416,35 @@ Color RenderThemeIOS::checkboxRadioBackgroundColor(const Style::ComputedStyle& s
     }
 
     if (!isEnabled)
-        return systemColor(isEmpty ? CSSValueWebkitControlBackground : CSSValueAppleSystemOpaqueTertiaryFill, styleColorOptions);
+        return systemColor(isEmpty ? CSSValueID::WebkitControlBackground : CSSValueID::AppleSystemOpaqueTertiaryFill, styleColorOptions);
 
-    auto enabledBackgroundColor = isEmpty ? systemColor(CSSValueWebkitControlBackground, styleColorOptions) : controlTintColor(style, styleColorOptions);
+    auto enabledBackgroundColor = isEmpty ? systemColor(CSSValueID::WebkitControlBackground, styleColorOptions) : controlTintColor(style, styleColorOptions);
     if (isPressed)
         return enabledBackgroundColor.colorWithAlphaMultipliedBy(pressedStateOpacity);
 
     return enabledBackgroundColor;
 }
 
-RefPtr<Gradient> RenderThemeIOS::checkboxRadioBackgroundGradient(const FloatRect& rect, OptionSet<ControlStyle::State> states)
+RefPtr<const Gradient> RenderThemeIOS::checkboxRadioBackgroundGradient(const FloatRect& rect, OptionSet<ControlStyle::State> states)
 {
     bool isPressed = states.contains(ControlStyle::State::Pressed);
     if (isPressed)
         return nullptr;
 
     bool isEmpty = !states.containsAny({ ControlStyle::State::Checked, ControlStyle::State::Indeterminate });
-    auto gradient = Gradient::create(Gradient::LinearData { rect.minXMinYCorner(), rect.maxXMaxYCorner() }, { ColorInterpolationMethod::SRGB { }, AlphaPremultiplication::Unpremultiplied });
-    gradient->addColorStop({ 0.0f, DisplayP3<float> { 0, 0, 0, isEmpty ? 0.05f : 0.125f }});
-    gradient->addColorStop({ 1.0f, DisplayP3<float> { 0, 0, 0, 0 }});
-    return gradient;
+    GradientColorStops stops { std::array {
+        DisplayP3<float> { 0, 0, 0, isEmpty ? 0.05f : 0.125f },
+        DisplayP3<float> { 0, 0, 0, 0 },
+    } };
+    return Gradient::create(Gradient::LinearData { rect.minXMinYCorner(), rect.maxXMaxYCorner() }, { ColorInterpolationMethod::SRGB { }, AlphaPremultiplication::Unpremultiplied }, GradientSpreadMethod::Pad, WTF::move(stops));
 }
 
 Color RenderThemeIOS::checkboxRadioIndicatorColor(OptionSet<ControlStyle::State> states, OptionSet<StyleColorOptions> styleColorOptions)
 {
     if (!states.contains(ControlStyle::State::Enabled))
-        return systemColor(CSSValueAppleSystemTertiaryLabel, styleColorOptions);
+        return systemColor(CSSValueID::AppleSystemTertiaryLabel, styleColorOptions);
 
-    Color enabledIndicatorColor = systemColor(CSSValueAppleSystemLabel, styleColorOptions | StyleColorOptions::UseDarkAppearance);
+    Color enabledIndicatorColor = systemColor(CSSValueID::AppleSystemLabel, styleColorOptions | StyleColorOptions::UseDarkAppearance);
     if (states.contains(ControlStyle::State::Pressed))
         return enabledIndicatorColor.colorWithAlphaMultipliedBy(pressedStateOpacity);
 
@@ -1552,7 +1494,7 @@ void RenderThemeIOS::paintCheckboxRadioInnerShadow(const PaintInfo& paintInfo, c
 bool RenderThemeIOS::paintCheckbox(const RenderElement& box, const PaintInfo& paintInfo, const FloatRect& rect)
 {
 #if ENABLE(FORM_CONTROL_REFRESH)
-    if (box.settings().formControlRefreshEnabled())
+    if (box.pageSettings().formControlRefreshEnabled)
         return RenderThemeCocoa::paintCheckbox(box, paintInfo, rect);
 #endif
 
@@ -1567,9 +1509,9 @@ bool RenderThemeIOS::paintCheckbox(const RenderElement& box, const PaintInfo& pa
     FloatRoundedRect checkboxRect(rect, CornerRadii(checkboxCornerRadius * rect.height() / checkboxHeight));
 
     auto controlStates = extractControlStyleStatesForRenderer(box);
-    auto styleColorOptions = box.styleColorOptions();
+    auto styleColorOptions = box.styleColorOptions(StyleColorOptionsPurpose::Rendering);
 
-    auto backgroundColor = checkboxRadioBackgroundColor(box.style(), controlStates, styleColorOptions);
+    auto backgroundColor = checkboxRadioBackgroundColor(protect(box.style()), controlStates, styleColorOptions);
 
     bool checked = controlStates.contains(ControlStyle::State::Checked);
     bool indeterminate = controlStates.contains(ControlStyle::State::Indeterminate);
@@ -1642,7 +1584,7 @@ bool RenderThemeIOS::paintCheckbox(const RenderElement& box, const PaintInfo& pa
 bool RenderThemeIOS::paintRadio(const RenderElement& box, const PaintInfo& paintInfo, const FloatRect& rect)
 {
 #if ENABLE(FORM_CONTROL_REFRESH)
-    if (box.settings().formControlRefreshEnabled())
+    if (box.pageSettings().formControlRefreshEnabled)
         return RenderThemeCocoa::paintRadio(box, paintInfo, rect);
 #endif
 
@@ -1652,9 +1594,9 @@ bool RenderThemeIOS::paintRadio(const RenderElement& box, const PaintInfo& paint
     GraphicsContextStateSaver stateSaver(context);
 
     auto controlStates = extractControlStyleStatesForRenderer(box);
-    auto styleColorOptions = box.styleColorOptions();
+    auto styleColorOptions = box.styleColorOptions(StyleColorOptionsPurpose::Rendering);
 
-    auto backgroundColor = checkboxRadioBackgroundColor(box.style(), controlStates, styleColorOptions);
+    auto backgroundColor = checkboxRadioBackgroundColor(protect(box.style()), controlStates, styleColorOptions);
 
     FloatRoundedRect radioRect { rect, CornerRadii(rect.width() / 2, rect.height() / 2) };
 
@@ -1704,7 +1646,7 @@ bool RenderThemeIOS::supportsMeter(StyleAppearance appearance) const
 bool RenderThemeIOS::paintMeter(const RenderElement& renderer, const PaintInfo& paintInfo, const FloatRect& rect)
 {
 #if ENABLE(FORM_CONTROL_REFRESH)
-    if (renderer.settings().formControlRefreshEnabled())
+    if (renderer.pageSettings().formControlRefreshEnabled)
         return RenderThemeCocoa::paintMeter(renderer, paintInfo, rect);
 #endif
 
@@ -1712,27 +1654,27 @@ bool RenderThemeIOS::paintMeter(const RenderElement& renderer, const PaintInfo& 
     if (!renderMeter)
         return true;
 
-    RefPtr element = renderMeter->meterElement();
+    auto& meterValues = renderMeter->values();
 
     auto& context = paintInfo.context();
     GraphicsContextStateSaver stateSaver(context);
 
-    auto styleColorOptions = renderer.styleColorOptions();
+    auto styleColorOptions = renderer.styleColorOptions(StyleColorOptionsPurpose::Rendering);
     auto isHorizontalWritingMode = renderer.writingMode().isHorizontal();
 
     float cornerRadius = std::min(rect.width(), rect.height()) / 2.0f;
     FloatRoundedRect roundedFillRect(rect, CornerRadii(cornerRadius));
-    context.fillRoundedRect(roundedFillRect, systemColor(CSSValueWebkitControlBackground, styleColorOptions));
+    context.fillRoundedRect(roundedFillRect, systemColor(CSSValueID::WebkitControlBackground, styleColorOptions));
 
     roundedFillRect.inflateWithRadii(-nativeControlBorderInlineSize);
-    context.fillRoundedRect(roundedFillRect, systemColor(CSSValueAppleSystemOpaqueTertiaryFill, styleColorOptions));
+    context.fillRoundedRect(roundedFillRect, systemColor(CSSValueID::AppleSystemOpaqueTertiaryFill, styleColorOptions));
 
     context.clipRoundedRect(roundedFillRect);
 
     FloatRect fillRect(roundedFillRect.rect());
 
     auto fillRectInlineSize = isHorizontalWritingMode ? fillRect.width() : fillRect.height();
-    FloatSize gaugeRegionPosition(fillRectInlineSize * (element->valueRatio() - 1), 0);
+    FloatSize gaugeRegionPosition(fillRectInlineSize * (meterValues.valueRatio - 1), 0);
 
     if (!isHorizontalWritingMode)
         gaugeRegionPosition = gaugeRegionPosition.transposedSize();
@@ -1743,15 +1685,15 @@ bool RenderThemeIOS::paintMeter(const RenderElement& renderer, const PaintInfo& 
     fillRect.move(gaugeRegionPosition);
     roundedFillRect.setRect(fillRect);
 
-    switch (element->gaugeRegion()) {
-    case HTMLMeterElement::GaugeRegion::Optimum:
-        context.fillRoundedRect(roundedFillRect, systemColor(CSSValueAppleSystemGreen, styleColorOptions));
+    switch (meterValues.gaugeRegion) {
+    case MeterPart::GaugeRegion::Optimum:
+        context.fillRoundedRect(roundedFillRect, systemColor(CSSValueID::AppleSystemGreen, styleColorOptions));
         break;
-    case HTMLMeterElement::GaugeRegion::Suboptimal:
-        context.fillRoundedRect(roundedFillRect, systemColor(CSSValueAppleSystemYellow, styleColorOptions));
+    case MeterPart::GaugeRegion::Suboptimal:
+        context.fillRoundedRect(roundedFillRect, systemColor(CSSValueID::AppleSystemYellow, styleColorOptions));
         break;
-    case HTMLMeterElement::GaugeRegion::EvenLessGood:
-        context.fillRoundedRect(roundedFillRect, systemColor(CSSValueAppleSystemRed, styleColorOptions));
+    case MeterPart::GaugeRegion::EvenLessGood:
+        context.fillRoundedRect(roundedFillRect, systemColor(CSSValueID::AppleSystemRed, styleColorOptions));
         break;
     }
 
@@ -1761,22 +1703,22 @@ bool RenderThemeIOS::paintMeter(const RenderElement& renderer, const PaintInfo& 
 bool RenderThemeIOS::paintListButton(const RenderElement& box, const PaintInfo& paintInfo, const FloatRect& rect)
 {
 #if ENABLE(FORM_CONTROL_REFRESH)
-    if (box.settings().formControlRefreshEnabled())
+    if (box.pageSettings().formControlRefreshEnabled)
         return RenderThemeCocoa::paintListButton(box, paintInfo, rect);
 #endif
 
-    auto& style = box.style();
-    if (style.content().isData() || style.hasUsedContentNone())
+    CheckedRef style = box.style();
+    if (style->content().isData() || style->hasUsedContentNone())
         return false;
 
     auto& context = paintInfo.context();
     GraphicsContextStateSaver stateSaver(context);
 
-    const auto& zoomFactor = style.usedZoomForLength();
-    auto paddingTop = Style::evaluate<float>(style.paddingTop(), rect.height(), zoomFactor);
-    auto paddingRight = Style::evaluate<float>(style.paddingRight(), rect.width(), zoomFactor);
-    auto paddingBottom = Style::evaluate<float>(style.paddingBottom(), rect.height(), zoomFactor);
-    auto paddingLeft = Style::evaluate<float>(style.paddingLeft(), rect.width(), zoomFactor);
+    const auto& zoomFactor = style->usedZoomForLength();
+    auto paddingTop = Style::evaluate<float>(style->paddingTop(), rect.height(), zoomFactor);
+    auto paddingRight = Style::evaluate<float>(style->paddingRight(), rect.width(), zoomFactor);
+    auto paddingBottom = Style::evaluate<float>(style->paddingBottom(), rect.height(), zoomFactor);
+    auto paddingLeft = Style::evaluate<float>(style->paddingLeft(), rect.width(), zoomFactor);
 
     FloatRect indicatorRect = rect;
     indicatorRect.move(paddingLeft, paddingTop);
@@ -1805,7 +1747,7 @@ bool RenderThemeIOS::paintListButton(const RenderElement& box, const PaintInfo& 
     transform.scale(scale);
     path.transform(transform);
 
-    context.setFillColor(controlTintColor(style, box.styleColorOptions()));
+    context.setFillColor(controlTintColor(style, box.styleColorOptions(StyleColorOptionsPurpose::Rendering)));
     context.fillPath(path);
 
     return false;
@@ -1813,16 +1755,13 @@ bool RenderThemeIOS::paintListButton(const RenderElement& box, const PaintInfo& 
 
 void RenderThemeIOS::paintSliderTicks(const RenderElement& box, const PaintInfo& paintInfo, const FloatRect& rect)
 {
-    RefPtr input = dynamicDowncast<HTMLInputElement>(box.element());
-    if (!input || !input->isRangeControl())
+    CheckedPtr slider = dynamicDowncast<RenderSlider>(box);
+    if (!slider || !slider->values().hasDataList)
         return;
 
-    auto dataList = input->dataList();
-    if (!dataList)
-        return;
-
-    double min = input->minimum();
-    double max = input->maximum();
+    auto& values = slider->values();
+    double min = values.minimum;
+    double max = values.maximum;
     if (min >= max)
         return;
 
@@ -1847,30 +1786,28 @@ void RenderThemeIOS::paintSliderTicks(const RenderElement& box, const PaintInfo&
     auto& context = paintInfo.context();
     GraphicsContextStateSaver stateSaver(context);
 
-    auto value = input->valueAsNumber();
-    auto deviceScaleFactor = protect(box.document())->deviceScaleFactor();
-    auto styleColorOptions = box.styleColorOptions();
+    auto value = values.value;
+    auto deviceScaleFactor = box.documentState().deviceScaleFactor;
+    auto styleColorOptions = box.styleColorOptions(StyleColorOptionsPurpose::Rendering);
 
     bool isInlineFlipped = (!isHorizontal && box.writingMode().isHorizontal()) || box.writingMode().isInlineFlipped();
-    for (Ref optionElement : dataList->suggestions()) {
-        if (auto optionValue = input->listOptionValueAsDouble(optionElement)) {
-            auto tickFraction = (*optionValue - min) / (max - min);
-            auto tickRatio = isInlineFlipped ? 1.0 - tickFraction : tickFraction;
-            if (isHorizontal)
-                tickRect.setX(rect.x() + tickRatio * (rect.width() - tickRect.width()));
-            else
-                tickRect.setY(rect.y() + tickRatio * (rect.height() - tickRect.height()));
+    for (auto optionValue : values.dataListValues) {
+        auto tickFraction = (optionValue - min) / (max - min);
+        auto tickRatio = isInlineFlipped ? 1.0 - tickFraction : tickFraction;
+        if (isHorizontal)
+            tickRect.setX(rect.x() + tickRatio * (rect.width() - tickRect.width()));
+        else
+            tickRect.setY(rect.y() + tickRatio * (rect.height() - tickRect.height()));
 
-            FloatRoundedRect roundedTickRect(snapRectToDevicePixels(LayoutRect(tickRect), deviceScaleFactor), tickCornerRadii);
-            context.fillRoundedRect(roundedTickRect, (value >= *optionValue) ? controlTintColor(box.style(), styleColorOptions) : systemColor(CSSValueAppleSystemOpaqueSeparator, styleColorOptions));
-        }
+        FloatRoundedRect roundedTickRect(snapRectToDevicePixels(LayoutRect(tickRect), deviceScaleFactor), tickCornerRadii);
+        context.fillRoundedRect(roundedTickRect, (value >= optionValue) ? controlTintColor(protect(box.style()), styleColorOptions) : systemColor(CSSValueID::AppleSystemOpaqueSeparator, styleColorOptions));
     }
 }
 
 void RenderThemeIOS::paintColorWellDecorations(const RenderElement& renderer, const PaintInfo& paintInfo, const FloatRect& rect)
 {
 #if ENABLE(FORM_CONTROL_REFRESH)
-    if (renderer.settings().formControlRefreshEnabled()) {
+    if (renderer.pageSettings().formControlRefreshEnabled) {
         RenderThemeCocoa::paintColorWellDecorations(renderer, paintInfo, rect);
         return;
     }
@@ -1890,11 +1827,8 @@ void RenderThemeIOS::paintColorWellDecorations(const RenderElement& renderer, co
         DisplayP3<float> { 0.63, 0.88, 0.03, 1 },
         DisplayP3<float> { 1, 1, 0, 1 }
     };
-    constexpr int numColorStops = std::size(colorStops);
 
-    auto gradient = Gradient::create(Gradient::ConicData { rect.center(), 0 }, { ColorInterpolationMethod::SRGB { }, AlphaPremultiplication::Unpremultiplied });
-    for (int i = 0; i < numColorStops; ++i)
-        gradient->addColorStop({ i * 1.0f / (numColorStops - 1), colorStops[i] });
+    auto gradient = Gradient::create(Gradient::ConicData { rect.center(), 0 }, { ColorInterpolationMethod::SRGB { }, AlphaPremultiplication::Unpremultiplied }, GradientSpreadMethod::Pad, GradientColorStops { colorStops });
 
     auto& context = paintInfo.context();
     GraphicsContextStateSaver stateSaver(context);
@@ -1923,7 +1857,8 @@ void RenderThemeIOS::adjustSearchFieldDecorationPartStyle(Style::ComputedStyle& 
     constexpr auto searchFieldDecorationEmSize = 1.0f;
     constexpr auto searchFieldDecorationMargin = 4_css_px;
 
-    auto size = Style::PreferredSize::Fixed { Style::emToPx<float>(searchFieldDecorationEmSize, style) };
+    // FIXME: This should probably use the unzoomed Style::emToPx conversion. Like this, zoom is being applied twice. Once now, once at use time.
+    auto size = Style::PreferredSize::Fixed { Style::emToPxZoomed<float>(searchFieldDecorationEmSize, style) };
 
     style.setWidth(size);
     style.setHeight(size);
@@ -1933,7 +1868,7 @@ void RenderThemeIOS::adjustSearchFieldDecorationPartStyle(Style::ComputedStyle& 
 bool RenderThemeIOS::paintSearchFieldDecorationPart(const RenderElement& box, const PaintInfo& paintInfo, const FloatRect& rect)
 {
 #if ENABLE(FORM_CONTROL_REFRESH)
-    if (box.settings().formControlRefreshEnabled())
+    if (box.pageSettings().formControlRefreshEnabled)
         return RenderThemeCocoa::paintSearchFieldDecorationPart(box, paintInfo, rect);
 #endif
 
@@ -1968,7 +1903,7 @@ bool RenderThemeIOS::paintSearchFieldDecorationPart(const RenderElement& box, co
     transform.scale(scale);
     glyphPath.transform(transform);
 
-    context.setFillColor(systemColor(CSSValueAppleSystemSecondaryLabel, box.styleColorOptions()));
+    context.setFillColor(systemColor(CSSValueID::AppleSystemSecondaryLabel, box.styleColorOptions(StyleColorOptionsPurpose::Rendering)));
     context.fillPath(glyphPath);
 
     return false;

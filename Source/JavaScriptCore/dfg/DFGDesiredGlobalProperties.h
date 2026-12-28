@@ -38,7 +38,6 @@ class VM;
 namespace DFG {
 
 class CommonData;
-class DesiredIdentifiers;
 class WatchpointCollector;
 
 class DesiredGlobalProperties {
@@ -48,12 +47,12 @@ public:
         m_set.add(WTF::move(property));
     }
 
-    bool isStillValidOnMainThread(VM&, DesiredIdentifiers&);
+    bool isStillValidOnMainThread(VM&, CodeBlock*);
 
-    bool reallyAdd(CodeBlock*, DesiredIdentifiers&, WatchpointCollector&);
+    bool reallyAdd(CodeBlock*, WatchpointCollector&);
 
 private:
-    UncheckedKeyHashSet<DesiredGlobalProperty> m_set;
+    HashSet<DesiredGlobalProperty> m_set;
 };
 
 } } // namespace JSC::DFG

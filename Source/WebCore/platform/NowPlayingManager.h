@@ -34,7 +34,6 @@
 
 namespace WebCore {
 
-class Image;
 struct NowPlayingInfo;
 
 class NowPlayingManagerClient : public AbstractRefCountedAndCanMakeWeakPtr<NowPlayingManagerClient> {
@@ -46,7 +45,7 @@ public:
 class WEBCORE_EXPORT NowPlayingManager : public RemoteCommandListenerClient {
     WTF_MAKE_TZONE_ALLOCATED_EXPORT(NowPlayingManager, WEBCORE_EXPORT);
 public:
-    NowPlayingManager();
+    NODELETE NowPlayingManager();
     ~NowPlayingManager();
 
     void didReceiveRemoteControlCommand(PlatformMediaSession::RemoteControlCommandType, const PlatformMediaSession::RemoteCommandArgument&) final;
@@ -58,25 +57,29 @@ public:
     void addClient(NowPlayingManagerClient&);
     void removeClient(NowPlayingManagerClient&);
 
-    void clearNowPlayingInfo();
-    bool setNowPlayingInfo(const NowPlayingInfo&);
+    void clearNowPlayingInfoForPage(std::optional<PageIdentifier>);
+    bool setNowPlayingInfo(const NowPlayingInfo&, std::optional<PageIdentifier> = std::nullopt);
+    void updateNowPlayingCandidateState(const NowPlayingCandidateState&);
     void setSupportsSeeking(bool);
     void setSupportedRemoteCommands(const RemoteCommandListener::RemoteCommandsSet&);
     void updateSupportedCommands();
 
 private:
-    virtual void clearNowPlayingInfoPrivate();
-    virtual void setNowPlayingInfoPrivate(const NowPlayingInfo&, bool shouldUpdateNowPlayingSuppression);
+    virtual void clearNowPlayingInfoPrivate(std::optional<PageIdentifier>);
+    virtual void setNowPlayingInfoPrivate(const NowPlayingInfo&, bool shouldUpdateNowPlayingSuppression, std::optional<PageIdentifier>);
+    virtual void updateNowPlayingCandidateStatePrivate(const NowPlayingCandidateState&);
     void ensureRemoteCommandListenerCreated();
     RefPtr<RemoteCommandListener> m_remoteCommandListener;
     WeakPtr<NowPlayingManagerClient> m_client;
     std::optional<NowPlayingInfo> m_nowPlayingInfo;
     struct ArtworkCache {
         String src;
-        RefPtr<Image> image;
+        RefPtr<NativeImage> image;
     };
     std::optional<ArtworkCache> m_nowPlayingInfoArtwork;
     bool m_setAsNowPlayingApplication { false };
 };
+
+inline void NowPlayingManager::updateNowPlayingCandidateStatePrivate(const NowPlayingCandidateState&) { }
 
 }

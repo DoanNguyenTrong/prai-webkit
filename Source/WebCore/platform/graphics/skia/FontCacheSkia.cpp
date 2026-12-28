@@ -29,7 +29,6 @@
 #include "Font.h"
 #include "FontCustomPlatformData.h"
 #include "FontDescription.h"
-#include "StyleFontSizeFunctions.h"
 #include <wtf/Assertions.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/CharacterProperties.h>
@@ -141,7 +140,7 @@ RefPtr<Font> FontCache::systemFallbackForCharacterCluster(const FontDescription&
         bcp47.append("und-Zsye");
     auto typeface = fontManager().matchFamilyStyleCharacter(nullptr, { }, bcp47.mutableSpan().data(), bcp47.size(), baseCharacter);
 #else
-    auto typeface = m_skiaSystemFallbackFontCache.fontForCharacterCluster(isEmoji ? "und-Zsye"_s : description.computedLocale(), stringView);
+    auto typeface = m_skiaSystemFallbackFontCache.fontForCharacterCluster(isEmoji ? "und-Zsye"_s : description.usedLocale(), stringView);
 #endif
     if (!typeface)
         return nullptr;
@@ -151,8 +150,8 @@ RefPtr<Font> FontCache::systemFallbackForCharacterCluster(const FontDescription&
 
     // @font-face size-adjust does not affect fallback font sizes, but font-size-adjust does.
     // We initialize FontPlatformData with the computed size, then apply font-size-adjust if required.
-    auto size = description.computedSize();
-    FontPlatformData alternateFontData(WTF::move(typeface), size, syntheticBold, syntheticOblique, description.orientation(), description.widthVariant(), description.textRenderingMode(), WTF::move(features));
+    auto size = description.usedSize();
+    FontPlatformData alternateFontData(WTF::move(typeface), size, syntheticBold, syntheticOblique, description.orientation(), description.widthVariant(), WTF::move(features));
     alternateFontData.updateSizeWithFontSizeAdjust(description.fontSizeAdjust(), size);
 
     return fontForPlatformData(alternateFontData);
@@ -162,8 +161,7 @@ Vector<String> FontCache::systemFontFamilies()
 {
     auto& manager = fontManager();
     int count = manager.countFamilies();
-    Vector<String> fontFamilies;
-    fontFamilies.reserveInitialCapacity(count);
+    Vector<String> fontFamilies(ReserveCapacityTag { }, count);
     for (int i = 0; i < count; ++i) {
         SkString familyName;
         manager.getFamilyName(i, &familyName);
@@ -195,8 +193,8 @@ Ref<Font> FontCache::lastResortFallbackFont(const FontDescription& fontDescripti
     }
 
     auto [syntheticBold, syntheticOblique] = computeSynthesisProperties(*typeface, fontDescription, { });
-    FontPlatformData platformData(WTF::move(typeface), fontDescription.computedSize(), syntheticBold, syntheticOblique,
-        fontDescription.orientation(), fontDescription.widthVariant(), fontDescription.textRenderingMode(), computeFeatures(fontDescription, { }));
+    FontPlatformData platformData(WTF::move(typeface), fontDescription.usedSize(), syntheticBold, syntheticOblique,
+        fontDescription.orientation(), fontDescription.widthVariant(), computeFeatures(fontDescription, { }));
     return fontForPlatformData(platformData);
 }
 
@@ -216,11 +214,11 @@ static bool isSystemUIFamilyFont(const String& family)
 }
 #endif
 
-static String getFamilyNameStringFromFamily(const String& family)
+static AtomString getFamilyNameStringFromFamily(const AtomString& family)
 {
 #if PLATFORM(GTK) || (PLATFORM(WPE) && ENABLE(WPE_PLATFORM))
     if (isSystemUIFamilyFont(family))
-        return SystemSettings::singleton().defaultSystemFont();
+        return AtomString { SystemSettings::singleton().defaultSystemFont() };
 #endif
 
     // If we're creating a fallback font (e.g. "-webkit-monospace"), convert the name into
@@ -228,178 +226,70 @@ static String getFamilyNameStringFromFamily(const String& family)
     if (family.length() && !family.startsWith("-webkit-"_s))
         return family;
 
-    if (family == *familyNamesData->at(FamilyNamesIndex::StandardFamily) || family == *familyNamesData->at(FamilyNamesIndex::SerifFamily))
+    if (family == standardFamily.get() || family == serifFamily.get())
         return "serif"_s;
-    if (family == *familyNamesData->at(FamilyNamesIndex::SansSerifFamily))
+    if (family == sansSerifFamily.get())
         return "sans-serif"_s;
-    if (family == *familyNamesData->at(FamilyNamesIndex::MonospaceFamily))
+    if (family == monospaceFamily.get())
         return "monospace"_s;
-    if (family == *familyNamesData->at(FamilyNamesIndex::CursiveFamily))
+    if (family == cursiveFamily.get())
         return "cursive"_s;
-    if (family == *familyNamesData->at(FamilyNamesIndex::FantasyFamily))
+    if (family == fantasyFamily.get())
         return "fantasy"_s;
-    if (family == *familyNamesData->at(FamilyNamesIndex::MathFamily))
+    if (family == mathFamily.get())
         return "math"_s;
 
-    return emptyString();
+    return emptyAtom();
 }
 
 Vector<hb_feature_t> FontCache::computeFeatures(const FontDescription& fontDescription, const FontCreationContext& fontCreationContext)
 {
-    FeaturesMap featuresToBeApplied;
-
-    // 7.2. Feature precedence
-    // https://www.w3.org/TR/css-fonts-3/#feature-precedence
-
-    // 1. Font features enabled by default, including features required for a given script.
+    FontFeatureSettings featuresToBeApplied;
 
     // FIXME: optical sizing.
 
-    // 2. If the font is defined via an @font-face rule, the font features implied by the
-    //    font-feature-settings descriptor in the @font-face rule.
-    if (fontCreationContext.fontFaceFeatures()) {
-        for (auto& fontFaceFeature : *fontCreationContext.fontFaceFeatures())
-            featuresToBeApplied.set(fontFaceFeature.tag(), fontFaceFeature.value());
-    }
-
-    // 3. Font features implied by the value of the ‘font-variant’ property, the related ‘font-variant’
-    //    subproperties and any other CSS property that uses OpenType features.
-    for (auto& newFeature : computeFeatureSettingsFromVariants(fontDescription.variantSettings(), fontCreationContext.fontFeatureValues()))
-        featuresToBeApplied.set(newFeature.key, newFeature.value);
-
-    // 4. Feature settings determined by properties other than ‘font-variant’ or ‘font-feature-settings’.
-    bool optimizeSpeed = fontDescription.textRenderingMode() == TextRenderingMode::OptimizeSpeed;
-    bool shouldDisableLigaturesForSpacing = fontDescription.shouldDisableLigaturesForSpacing();
-
-    // clig and liga are on by default in HarfBuzz.
-    auto commonLigatures = fontDescription.variantCommonLigatures();
-    if (shouldDisableLigaturesForSpacing || (commonLigatures == FontVariantLigatures::No || (commonLigatures == FontVariantLigatures::Normal && optimizeSpeed))) {
-        featuresToBeApplied.set(fontFeatureTag("liga"), 0);
-        featuresToBeApplied.set(fontFeatureTag("clig"), 0);
-    }
-
-    // dlig is off by default in HarfBuzz.
-    auto discretionaryLigatures = fontDescription.variantDiscretionaryLigatures();
-    if (!shouldDisableLigaturesForSpacing && discretionaryLigatures == FontVariantLigatures::Yes)
-        featuresToBeApplied.set(fontFeatureTag("dlig"), 1);
-
-    // hlig is off by default in HarfBuzz.
-    auto historicalLigatures = fontDescription.variantHistoricalLigatures();
-    if (!shouldDisableLigaturesForSpacing && historicalLigatures == FontVariantLigatures::Yes)
-        featuresToBeApplied.set(fontFeatureTag("hlig"), 1);
-
-    // calt is on by default in HarfBuzz.
-    auto contextualAlternates = fontDescription.variantContextualAlternates();
-    if (shouldDisableLigaturesForSpacing || (contextualAlternates == FontVariantLigatures::No || (contextualAlternates == FontVariantLigatures::Normal && optimizeSpeed)))
-        featuresToBeApplied.set(fontFeatureTag("calt"), 0);
+    if (auto* contextFeatures = fontCreationContext.features())
+        featuresToBeApplied.insert(*contextFeatures);
 
     switch (fontDescription.widthVariant()) {
     case FontWidthVariant::RegularWidth:
         break;
     case FontWidthVariant::HalfWidth:
-        featuresToBeApplied.set(fontFeatureTag("hwid"), 1);
+        featuresToBeApplied.insert({ fontFeatureTag("hwid"), 1 });
         break;
     case FontWidthVariant::ThirdWidth:
-        featuresToBeApplied.set(fontFeatureTag("twid"), 1);
+        featuresToBeApplied.insert({ fontFeatureTag("twid"), 1 });
         break;
     case FontWidthVariant::QuarterWidth:
-        featuresToBeApplied.set(fontFeatureTag("qwid"), 1);
+        featuresToBeApplied.insert({ fontFeatureTag("qwid"), 1 });
         break;
     }
 
-    switch (fontDescription.variantEastAsianVariant()) {
-    case FontVariantEastAsianVariant::Normal:
-        break;
-    case FontVariantEastAsianVariant::Jis78:
-        featuresToBeApplied.set(fontFeatureTag("jp78"), 1);
-        break;
-    case FontVariantEastAsianVariant::Jis83:
-        featuresToBeApplied.set(fontFeatureTag("jp83"), 1);
-        break;
-    case FontVariantEastAsianVariant::Jis90:
-        featuresToBeApplied.set(fontFeatureTag("jp90"), 1);
-        break;
-    case FontVariantEastAsianVariant::Jis04:
-        featuresToBeApplied.set(fontFeatureTag("jp04"), 1);
-        break;
-    case FontVariantEastAsianVariant::Simplified:
-        featuresToBeApplied.set(fontFeatureTag("smpl"), 1);
-        break;
-    case FontVariantEastAsianVariant::Traditional:
-        featuresToBeApplied.set(fontFeatureTag("trad"), 1);
-        break;
-    }
-
-    switch (fontDescription.variantEastAsianWidth()) {
-    case FontVariantEastAsianWidth::Normal:
-        break;
-    case FontVariantEastAsianWidth::Full:
-        featuresToBeApplied.set(fontFeatureTag("fwid"), 1);
-        break;
-    case FontVariantEastAsianWidth::Proportional:
-        featuresToBeApplied.set(fontFeatureTag("pwid"), 1);
-        break;
-    }
-
-    switch (fontDescription.variantEastAsianRuby()) {
-    case FontVariantEastAsianRuby::Normal:
-        break;
-    case FontVariantEastAsianRuby::Yes:
-        featuresToBeApplied.set(fontFeatureTag("ruby"), 1);
-        break;
-    }
-
-    switch (fontDescription.variantNumericFigure()) {
-    case FontVariantNumericFigure::Normal:
-        break;
-    case FontVariantNumericFigure::LiningNumbers:
-        featuresToBeApplied.set(fontFeatureTag("lnum"), 1);
-        break;
-    case FontVariantNumericFigure::OldStyleNumbers:
-        featuresToBeApplied.set(fontFeatureTag("onum"), 1);
-        break;
-    }
-
-    switch (fontDescription.variantNumericSpacing()) {
-    case FontVariantNumericSpacing::Normal:
-        break;
-    case FontVariantNumericSpacing::ProportionalNumbers:
-        featuresToBeApplied.set(fontFeatureTag("pnum"), 1);
-        break;
-    case FontVariantNumericSpacing::TabularNumbers:
-        featuresToBeApplied.set(fontFeatureTag("tnum"), 1);
-        break;
-    }
-
-    switch (fontDescription.variantNumericFraction()) {
-    case FontVariantNumericFraction::Normal:
-        break;
-    case FontVariantNumericFraction::DiagonalFractions:
-        featuresToBeApplied.set(fontFeatureTag("frac"), 1);
-        break;
-    case FontVariantNumericFraction::StackedFractions:
-        featuresToBeApplied.set(fontFeatureTag("afrc"), 1);
-        break;
-    }
-
-    if (fontDescription.variantNumericOrdinal() == FontVariantNumericOrdinal::Yes)
-        featuresToBeApplied.set(fontFeatureTag("ordn"), 1);
-
-    if (fontDescription.variantNumericSlashedZero() == FontVariantNumericSlashedZero::Yes)
-        featuresToBeApplied.set(fontFeatureTag("zero"), 1);
-
-    // 5. Font features implied by the value of ‘font-feature-settings’ property.
-    for (auto& newFeature : fontDescription.featureSettings())
-        featuresToBeApplied.set(newFeature.tag(), newFeature.value());
+    featuresToBeApplied.insert(fontDescription.features());
 
     if (featuresToBeApplied.isEmpty())
         return { };
 
-    Vector<hb_feature_t> features;
-    features.reserveInitialCapacity(featuresToBeApplied.size());
-    for (const auto& iter : featuresToBeApplied)
-        features.append({ HB_TAG(iter.key[0], iter.key[1], iter.key[2], iter.key[3]), static_cast<uint32_t>(iter.value), 0, static_cast<unsigned>(-1) });
+    Vector<hb_feature_t> features(ReserveCapacityTag { }, featuresToBeApplied.size());
+    for (auto& feature : featuresToBeApplied) {
+        auto tag = feature.tag();
+        features.append({ HB_TAG(tag[0], tag[1], tag[2], tag[3]), static_cast<uint32_t>(feature.value()), 0, static_cast<unsigned>(-1) });
+    }
     return features;
+}
+
+sk_sp<SkTypeface> FontCache::matchFamilyStyle(const AtomString& familyName, const SkFontStyle& style)
+{
+    return m_typefaceCache.ensure({ familyName, style }, [&] {
+        auto typeface = fontManager().matchFamilyStyle(makeUTF8CString(familyName.string()).legacyCStringPointer(), style);
+#if PLATFORM(WIN)
+        if (!typeface) {
+            if (auto substitute = fontSubstituteForFamily(familyName); !substitute.isNull())
+                typeface = fontManager().matchFamilyStyle(makeUTF8CString(substitute.string()).legacyCStringPointer(), style);
+        }
+#endif
+        return typeface;
+    }).iterator->value;
 }
 
 static bool isUnsupportedFamilyFont(const AtomString& family)
@@ -414,16 +304,16 @@ std::unique_ptr<FontPlatformData> FontCache::createFontPlatformData(const FontDe
         return nullptr;
     auto familyName = getFamilyNameStringFromFamily(family);
     auto skFontStyle = skiaFontStyle(fontDescription);
-    auto typeface = fontManager().matchFamilyStyle(familyName.utf8().data(), skFontStyle);
+    auto typeface = matchFamilyStyle(familyName, skFontStyle);
     if (!typeface)
         return nullptr;
 
     auto size = fontDescription.adjustedSizeForFontFace(fontCreationContext.sizeAdjust());
     auto features = computeFeatures(fontDescription, fontCreationContext);
     auto [syntheticBold, syntheticOblique] = computeSynthesisProperties(*typeface, fontDescription, options);
-    FontPlatformData platformData(WTF::move(typeface), size, syntheticBold, syntheticOblique, fontDescription.orientation(), fontDescription.widthVariant(), fontDescription.textRenderingMode(), WTF::move(features));
+    FontPlatformData platformData(WTF::move(typeface), size, syntheticBold, syntheticOblique, fontDescription.orientation(), fontDescription.widthVariant(), WTF::move(features), fontCreationContext.metricsOverrides());
 
-    platformData.updateSizeWithFontSizeAdjust(fontDescription.fontSizeAdjust(), fontDescription.computedSize());
+    platformData.updateSizeWithFontSizeAdjust(fontDescription.fontSizeAdjust(), fontDescription.usedSize());
     auto platformDataUniquePtr = makeUnique<FontPlatformData>(platformData);
 
     return platformDataUniquePtr;
@@ -436,12 +326,6 @@ ASCIILiteral FontCache::platformAlternateFamilyName(const String&)
 
 void FontCache::platformReleaseNoncriticalMemory()
 {
-    for (auto& entry : m_fontCascadeCache.m_entries.values()) {
-        entry->fonts->forEachRealizedFont([](const Font& font) {
-            if (const auto* customPlatformData = font.platformData().customPlatformData())
-                customPlatformData->clearVariationTypefacesCache();
-        });
-    }
 }
 
 void FontCache::platformInvalidate()
@@ -450,6 +334,7 @@ void FontCache::platformInvalidate()
 
 void FontCache::platformPurgeInactiveFontData()
 {
+    m_typefaceCache.clear();
     m_harfBuzzFontCache.clear();
 #if !OS(ANDROID) && !PLATFORM(WIN)
     m_skiaSystemFallbackFontCache.clear();

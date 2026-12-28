@@ -19,27 +19,39 @@ class BuilderFunctions {
 public:
     static void applyInitialBackgroundCoordinatedValueListPropertyTestDiscrete(BuilderState& builderState)
     {
-        applyInitialCoordinatedValueListProperty<CSSPropertyID::CSSPropertyBackgroundCoordinatedValueListPropertyTestDiscrete, &ComputedStyle::ensureBackgroundLayers, BackgroundLayers>(builderState);
+        applyInitialCoordinatedValueListProperty<CSSPropertyID::BackgroundCoordinatedValueListPropertyTestDiscrete, &ComputedStyle::ensureBackgroundLayers, BackgroundLayers>(builderState);
     }
     static void applyInheritBackgroundCoordinatedValueListPropertyTestDiscrete(BuilderState& builderState)
     {
-        applyInheritCoordinatedValueListProperty<CSSPropertyID::CSSPropertyBackgroundCoordinatedValueListPropertyTestDiscrete, &ComputedStyle::ensureBackgroundLayers, &ComputedStyle::backgroundLayers, BackgroundLayers>(builderState);
+        applyInheritCoordinatedValueListProperty<CSSPropertyID::BackgroundCoordinatedValueListPropertyTestDiscrete, &ComputedStyle::ensureBackgroundLayers, &ComputedStyle::backgroundLayers, BackgroundLayers>(builderState);
     }
     static void applyValueBackgroundCoordinatedValueListPropertyTestDiscrete(BuilderState& builderState, CSSValue& value)
     {
-        applyValueCoordinatedValueListProperty<CSSPropertyID::CSSPropertyBackgroundCoordinatedValueListPropertyTestDiscrete, &ComputedStyle::ensureBackgroundLayers, WebCore::Style::Number<>, BackgroundLayers>(builderState, value);
+        applyValueCoordinatedValueListProperty<CSSPropertyID::BackgroundCoordinatedValueListPropertyTestDiscrete, &ComputedStyle::ensureBackgroundLayers, WebCore::Style::Number<>, BackgroundLayers>(builderState, value);
+    }
+    static void applyInitialBackgroundCoordinatedValueListPropertyTestSettingsFlag(BuilderState& builderState)
+    {
+        applyInitialCoordinatedValueListProperty<CSSPropertyID::BackgroundCoordinatedValueListPropertyTestSettingsFlag, &ComputedStyle::ensureBackgroundLayers, BackgroundLayers>(builderState);
+    }
+    static void applyInheritBackgroundCoordinatedValueListPropertyTestSettingsFlag(BuilderState& builderState)
+    {
+        applyInheritCoordinatedValueListProperty<CSSPropertyID::BackgroundCoordinatedValueListPropertyTestSettingsFlag, &ComputedStyle::ensureBackgroundLayers, &ComputedStyle::backgroundLayers, BackgroundLayers>(builderState);
+    }
+    static void applyValueBackgroundCoordinatedValueListPropertyTestSettingsFlag(BuilderState& builderState, CSSValue& value)
+    {
+        applyValueCoordinatedValueListProperty<CSSPropertyID::BackgroundCoordinatedValueListPropertyTestSettingsFlag, &ComputedStyle::ensureBackgroundLayers, WebCore::Style::Number<>, BackgroundLayers>(builderState, value);
     }
     static void applyInitialBackgroundCoordinatedValueListPropertyTestTwo(BuilderState& builderState)
     {
-        applyInitialCoordinatedValueListProperty<CSSPropertyID::CSSPropertyBackgroundCoordinatedValueListPropertyTestTwo, &ComputedStyle::ensureBackgroundLayers, BackgroundLayers>(builderState);
+        applyInitialCoordinatedValueListProperty<CSSPropertyID::BackgroundCoordinatedValueListPropertyTestTwo, &ComputedStyle::ensureBackgroundLayers, BackgroundLayers>(builderState);
     }
     static void applyInheritBackgroundCoordinatedValueListPropertyTestTwo(BuilderState& builderState)
     {
-        applyInheritCoordinatedValueListProperty<CSSPropertyID::CSSPropertyBackgroundCoordinatedValueListPropertyTestTwo, &ComputedStyle::ensureBackgroundLayers, &ComputedStyle::backgroundLayers, BackgroundLayers>(builderState);
+        applyInheritCoordinatedValueListProperty<CSSPropertyID::BackgroundCoordinatedValueListPropertyTestTwo, &ComputedStyle::ensureBackgroundLayers, &ComputedStyle::backgroundLayers, BackgroundLayers>(builderState);
     }
     static void applyValueBackgroundCoordinatedValueListPropertyTestTwo(BuilderState& builderState, CSSValue& value)
     {
-        applyValueCoordinatedValueListProperty<CSSPropertyID::CSSPropertyBackgroundCoordinatedValueListPropertyTestTwo, &ComputedStyle::ensureBackgroundLayers, WebCore::Style::Number<>, BackgroundLayers>(builderState, value);
+        applyValueCoordinatedValueListProperty<CSSPropertyID::BackgroundCoordinatedValueListPropertyTestTwo, &ComputedStyle::ensureBackgroundLayers, WebCore::Style::Number<>, BackgroundLayers>(builderState, value);
     }
     static void applyInitialTestAnimationWrapper(BuilderState& builderState)
     {
@@ -76,6 +88,54 @@ public:
     static void applyValueTestAnimationWrapperAccelerationThreadedOnly(BuilderState& builderState, CSSValue& value)
     {
         builderState.style().setTestAnimationWrapperAccelerationThreadedOnly(toStyleFromCSSValue<Style::Number<>>(builderState, value));
+    }
+    static void applyInitialTestCodegenGroupVariantFirst(BuilderState& builderState)
+    {
+        builderState.style().setTestCodegenGroupVariantFirst(Style::ComputedStyle::initialTestCodegenGroupVariantFirst());
+    }
+    static void applyInheritTestCodegenGroupVariantFirst(BuilderState& builderState)
+    {
+        builderState.style().setTestCodegenGroupVariantFirst(forwardInheritedValue(builderState.parentStyle().testCodegenGroupVariantFirst()));
+    }
+    static void applyValueTestCodegenGroupVariantFirst(BuilderState& builderState, CSSValue& value)
+    {
+        builderState.style().setTestCodegenGroupVariantFirst(toStyleFromCSSValue<Style::TestEnumeration>(builderState, value));
+    }
+    static void applyInitialTestCodegenGroupVariantSecond(BuilderState& builderState)
+    {
+        builderState.style().setTestCodegenGroupVariantSecond(Style::ComputedStyle::initialTestCodegenGroupVariantSecond());
+    }
+    static void applyInheritTestCodegenGroupVariantSecond(BuilderState& builderState)
+    {
+        builderState.style().setTestCodegenGroupVariantSecond(forwardInheritedValue(builderState.parentStyle().testCodegenGroupVariantSecond()));
+    }
+    static void applyValueTestCodegenGroupVariantSecond(BuilderState& builderState, CSSValue& value)
+    {
+        builderState.style().setTestCodegenGroupVariantSecond(toStyleFromCSSValue<Style::TestEnumeration>(builderState, value));
+    }
+    static void applyInitialTestCodegenSubgroupVariantFirst(BuilderState& builderState)
+    {
+        builderState.style().setTestCodegenSubgroupVariantFirst(Style::ComputedStyle::initialTestCodegenSubgroupVariantFirst());
+    }
+    static void applyInheritTestCodegenSubgroupVariantFirst(BuilderState& builderState)
+    {
+        builderState.style().setTestCodegenSubgroupVariantFirst(forwardInheritedValue(builderState.parentStyle().testCodegenSubgroupVariantFirst()));
+    }
+    static void applyValueTestCodegenSubgroupVariantFirst(BuilderState& builderState, CSSValue& value)
+    {
+        builderState.style().setTestCodegenSubgroupVariantFirst(toStyleFromCSSValue<Style::TestEnumeration>(builderState, value));
+    }
+    static void applyInitialTestCodegenSubgroupVariantSecond(BuilderState& builderState)
+    {
+        builderState.style().setTestCodegenSubgroupVariantSecond(Style::ComputedStyle::initialTestCodegenSubgroupVariantSecond());
+    }
+    static void applyInheritTestCodegenSubgroupVariantSecond(BuilderState& builderState)
+    {
+        builderState.style().setTestCodegenSubgroupVariantSecond(forwardInheritedValue(builderState.parentStyle().testCodegenSubgroupVariantSecond()));
+    }
+    static void applyValueTestCodegenSubgroupVariantSecond(BuilderState& builderState, CSSValue& value)
+    {
+        builderState.style().setTestCodegenSubgroupVariantSecond(toStyleFromCSSValue<Style::TestEnumeration>(builderState, value));
     }
     static void applyInitialTestColor(BuilderState& builderState)
     {
@@ -115,12 +175,62 @@ public:
         if (builderState.applyPropertyToVisitedLinkStyle())
             builderState.style().setVisitedLinkTestColorPropertyWithVisitedLinkSupport(forwardInheritedValue(builderState.parentStyle().testColorPropertyWithVisitedLinkSupport()));
     }
+    static void applyHighlightInheritTestColorPropertyWithVisitedLinkSupport(BuilderState& builderState)
+    {
+        if (!builderState.parentHighlightStyle()) {
+            applyInitialTestColorPropertyWithVisitedLinkSupport(builderState);
+            return;
+        }
+
+        if (builderState.applyPropertyToRegularStyle())
+            builderState.style().setTestColorPropertyWithVisitedLinkSupport(forwardInheritedValue(builderState.parentHighlightStyle()->testColorPropertyWithVisitedLinkSupport()));
+        if (builderState.applyPropertyToVisitedLinkStyle())
+            builderState.style().setVisitedLinkTestColorPropertyWithVisitedLinkSupport(forwardInheritedValue(builderState.parentHighlightStyle()->testColorPropertyWithVisitedLinkSupport()));
+    }
     static void applyValueTestColorPropertyWithVisitedLinkSupport(BuilderState& builderState, CSSValue& value)
     {
         if (builderState.applyPropertyToRegularStyle())
             builderState.style().setTestColorPropertyWithVisitedLinkSupport(toStyleFromCSSValue<Style::Color>(builderState, value, ForVisitedLink::No));
         if (builderState.applyPropertyToVisitedLinkStyle())
             builderState.style().setVisitedLinkTestColorPropertyWithVisitedLinkSupport(toStyleFromCSSValue<Style::Color>(builderState, value, ForVisitedLink::Yes));
+    }
+    static void applyInitialTestFontProperty(BuilderState& builderState)
+    {
+        builderState.setFontDescriptionTestFontProperty(Style::ComputedStyle::initialTestFontProperty());
+    }
+    static void applyInheritTestFontProperty(BuilderState& builderState)
+    {
+        auto inheritedValue = builderState.parentStyle().testFontProperty();
+        builderState.setFontDescriptionTestFontProperty(WTF::move(inheritedValue));
+    }
+    static void applyValueTestFontProperty(BuilderState& builderState, CSSValue& value)
+    {
+        builderState.setFontDescriptionTestFontProperty(toStyleFromCSSValue<Style::TestEnumeration>(builderState, value));
+    }
+    static void applyInitialTestFontPropertyGetterNodeleteFalse(BuilderState& builderState)
+    {
+        builderState.setFontDescriptionTestFontPropertyGetterNodeleteFalse(Style::ComputedStyle::initialTestFontPropertyGetterNodeleteFalse());
+    }
+    static void applyInheritTestFontPropertyGetterNodeleteFalse(BuilderState& builderState)
+    {
+        auto inheritedValue = protect(builderState.parentStyle())->testFontPropertyGetterNodeleteFalse();
+        builderState.setFontDescriptionTestFontPropertyGetterNodeleteFalse(WTF::move(inheritedValue));
+    }
+    static void applyValueTestFontPropertyGetterNodeleteFalse(BuilderState& builderState, CSSValue& value)
+    {
+        builderState.setFontDescriptionTestFontPropertyGetterNodeleteFalse(toStyleFromCSSValue<Style::TestEnumeration>(builderState, value));
+    }
+    static void applyInitialTestRenderStyleGetterNodeleteFalse(BuilderState& builderState)
+    {
+        builderState.style().setTestRenderStyleGetterNodeleteFalse(Style::ComputedStyle::initialTestRenderStyleGetterNodeleteFalse());
+    }
+    static void applyInheritTestRenderStyleGetterNodeleteFalse(BuilderState& builderState)
+    {
+        builderState.style().setTestRenderStyleGetterNodeleteFalse(forwardInheritedValue(builderState.parentStyle().testRenderStyleGetterNodeleteFalse()));
+    }
+    static void applyValueTestRenderStyleGetterNodeleteFalse(BuilderState& builderState, CSSValue& value)
+    {
+        builderState.style().setTestRenderStyleGetterNodeleteFalse(toStyleFromCSSValue<Style::TestEnumeration>(builderState, value));
     }
     static void applyInitialTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin(BuilderState& builderState)
     {
@@ -131,6 +241,16 @@ public:
     {
         builderState.style().setTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin(forwardInheritedValue(builderState.parentStyle().testRenderStyleHasExplicitlySetPolicyAllAuthorOrigin()));
         builderState.style().setHasExplicitlySetTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin(builderState.isAuthorOrigin());
+    }
+    static void applyHighlightInheritTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin(BuilderState& builderState)
+    {
+        if (!builderState.parentHighlightStyle()) {
+            applyInitialTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin(builderState);
+            return;
+        }
+
+        builderState.style().setTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin(forwardInheritedValue(builderState.parentHighlightStyle()->testRenderStyleHasExplicitlySetPolicyAllAuthorOrigin()));
+        builderState.style().setHasExplicitlySetTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin(builderState.parentHighlightStyle()->hasExplicitlySetTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin());
     }
     static void applyValueTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin(BuilderState& builderState, CSSValue& value)
     {
@@ -200,6 +320,18 @@ public:
     static void applyValueTestRenderStyleStorageOneLevelReference(BuilderState& builderState, CSSValue& value)
     {
         builderState.style().setTestRenderStyleStorageOneLevelReference(toStyleFromCSSValue<Style::Number<>>(builderState, value));
+    }
+    static void applyInitialTestRenderStyleStorageOneLevelSettingsFlag(BuilderState& builderState)
+    {
+        builderState.style().setTestRenderStyleStorageOneLevelSettingsFlag(Style::ComputedStyle::initialTestRenderStyleStorageOneLevelSettingsFlag());
+    }
+    static void applyInheritTestRenderStyleStorageOneLevelSettingsFlag(BuilderState& builderState)
+    {
+        builderState.style().setTestRenderStyleStorageOneLevelSettingsFlag(forwardInheritedValue(builderState.parentStyle().testRenderStyleStorageOneLevelSettingsFlag()));
+    }
+    static void applyValueTestRenderStyleStorageOneLevelSettingsFlag(BuilderState& builderState, CSSValue& value)
+    {
+        builderState.style().setTestRenderStyleStorageOneLevelSettingsFlag(toStyleFromCSSValue<Style::Number<>>(builderState, value));
     }
     static void applyInitialTestRenderStyleStorageOneLevelValue(BuilderState& builderState)
     {
@@ -290,18 +422,18 @@ public:
 void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderState, CSSValue& value, ApplyValueType valueType)
 {
     switch (id) {
-    case CSSPropertyID::CSSPropertyInvalid:
+    case CSSPropertyID::Invalid:
         break;
-    case CSSPropertyID::CSSPropertyCustom:
+    case CSSPropertyID::Custom:
         ASSERT_NOT_REACHED();
         break;
-    case CSSPropertyID::CSSPropertyTestTopPriority:
+    case CSSPropertyID::TestTopPriority:
         break;
-    case CSSPropertyID::CSSPropertyTestHighPriority:
+    case CSSPropertyID::TestHighPriority:
         break;
-    case CSSPropertyID::CSSPropertyTestMediumPriority:
+    case CSSPropertyID::TestMediumPriority:
         break;
-    case CSSPropertyID::CSSPropertyBackgroundCoordinatedValueListPropertyTestDiscrete:
+    case CSSPropertyID::BackgroundCoordinatedValueListPropertyTestDiscrete:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialBackgroundCoordinatedValueListPropertyTestDiscrete(builderState);
@@ -314,7 +446,20 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyBackgroundCoordinatedValueListPropertyTestTwo:
+    case CSSPropertyID::BackgroundCoordinatedValueListPropertyTestSettingsFlag:
+        switch (valueType) {
+        case ApplyValueType::Initial:
+            BuilderFunctions::applyInitialBackgroundCoordinatedValueListPropertyTestSettingsFlag(builderState);
+            break;
+        case ApplyValueType::Inherit:
+            BuilderFunctions::applyInheritBackgroundCoordinatedValueListPropertyTestSettingsFlag(builderState);
+            break;
+        case ApplyValueType::Value:
+            BuilderFunctions::applyValueBackgroundCoordinatedValueListPropertyTestSettingsFlag(builderState, value);
+            break;
+        }
+        break;
+    case CSSPropertyID::BackgroundCoordinatedValueListPropertyTestTwo:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialBackgroundCoordinatedValueListPropertyTestTwo(builderState);
@@ -327,11 +472,11 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyFirstTestDescriptorForFirstDescriptor:
+    case CSSPropertyID::FirstTestDescriptorForFirstDescriptor:
         break;
-    case CSSPropertyID::CSSPropertyFirstTestDescriptorForSecondDescriptor:
+    case CSSPropertyID::FirstTestDescriptorForSecondDescriptor:
         break;
-    case CSSPropertyID::CSSPropertyTestAnimationWrapper:
+    case CSSPropertyID::TestAnimationWrapper:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestAnimationWrapper(builderState);
@@ -344,7 +489,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestAnimationWrapperAccelerationAlways:
+    case CSSPropertyID::TestAnimationWrapperAccelerationAlways:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestAnimationWrapperAccelerationAlways(builderState);
@@ -357,7 +502,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestAnimationWrapperAccelerationThreadedOnly:
+    case CSSPropertyID::TestAnimationWrapperAccelerationThreadedOnly:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestAnimationWrapperAccelerationThreadedOnly(builderState);
@@ -370,31 +515,83 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestBoundedRepetitionWithCommas:
+    case CSSPropertyID::TestBoundedRepetitionWithCommas:
         break;
-    case CSSPropertyID::CSSPropertyTestBoundedRepetitionWithCommasFixed:
+    case CSSPropertyID::TestBoundedRepetitionWithCommasFixed:
         break;
-    case CSSPropertyID::CSSPropertyTestBoundedRepetitionWithCommasNoSingleItemOpt:
+    case CSSPropertyID::TestBoundedRepetitionWithCommasNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestBoundedRepetitionWithCommasSingleItemOpt:
+    case CSSPropertyID::TestBoundedRepetitionWithCommasSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestBoundedRepetitionWithSpaces:
+    case CSSPropertyID::TestBoundedRepetitionWithSpaces:
         break;
-    case CSSPropertyID::CSSPropertyTestBoundedRepetitionWithSpacesFixed:
+    case CSSPropertyID::TestBoundedRepetitionWithSpacesFixed:
         break;
-    case CSSPropertyID::CSSPropertyTestBoundedRepetitionWithSpacesNoSingleItemOpt:
+    case CSSPropertyID::TestBoundedRepetitionWithSpacesNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestBoundedRepetitionWithSpacesSingleItemOpt:
+    case CSSPropertyID::TestBoundedRepetitionWithSpacesSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestBoundedRepetitionWithSpacesWithType:
+    case CSSPropertyID::TestBoundedRepetitionWithSpacesWithType:
         break;
-    case CSSPropertyID::CSSPropertyTestBoundedRepetitionWithSpacesWithTypeNoSingleItemOpt:
+    case CSSPropertyID::TestBoundedRepetitionWithSpacesWithTypeNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestBoundedRepetitionWithSpacesWithTypeWithDefaultPrevious:
+    case CSSPropertyID::TestBoundedRepetitionWithSpacesWithTypeWithDefaultPrevious:
         break;
-    case CSSPropertyID::CSSPropertyTestBoundedRepetitionWithSpacesWithTypeWithDefaultPreviousTwo:
+    case CSSPropertyID::TestBoundedRepetitionWithSpacesWithTypeWithDefaultPreviousTwo:
         break;
-    case CSSPropertyID::CSSPropertyTestColor:
+    case CSSPropertyID::TestCodegenGroupVariantFirst:
+        switch (valueType) {
+        case ApplyValueType::Initial:
+            BuilderFunctions::applyInitialTestCodegenGroupVariantFirst(builderState);
+            break;
+        case ApplyValueType::Inherit:
+            BuilderFunctions::applyInheritTestCodegenGroupVariantFirst(builderState);
+            break;
+        case ApplyValueType::Value:
+            BuilderFunctions::applyValueTestCodegenGroupVariantFirst(builderState, value);
+            break;
+        }
+        break;
+    case CSSPropertyID::TestCodegenGroupVariantSecond:
+        switch (valueType) {
+        case ApplyValueType::Initial:
+            BuilderFunctions::applyInitialTestCodegenGroupVariantSecond(builderState);
+            break;
+        case ApplyValueType::Inherit:
+            BuilderFunctions::applyInheritTestCodegenGroupVariantSecond(builderState);
+            break;
+        case ApplyValueType::Value:
+            BuilderFunctions::applyValueTestCodegenGroupVariantSecond(builderState, value);
+            break;
+        }
+        break;
+    case CSSPropertyID::TestCodegenSubgroupVariantFirst:
+        switch (valueType) {
+        case ApplyValueType::Initial:
+            BuilderFunctions::applyInitialTestCodegenSubgroupVariantFirst(builderState);
+            break;
+        case ApplyValueType::Inherit:
+            BuilderFunctions::applyInheritTestCodegenSubgroupVariantFirst(builderState);
+            break;
+        case ApplyValueType::Value:
+            BuilderFunctions::applyValueTestCodegenSubgroupVariantFirst(builderState, value);
+            break;
+        }
+        break;
+    case CSSPropertyID::TestCodegenSubgroupVariantSecond:
+        switch (valueType) {
+        case ApplyValueType::Initial:
+            BuilderFunctions::applyInitialTestCodegenSubgroupVariantSecond(builderState);
+            break;
+        case ApplyValueType::Inherit:
+            BuilderFunctions::applyInheritTestCodegenSubgroupVariantSecond(builderState);
+            break;
+        case ApplyValueType::Value:
+            BuilderFunctions::applyValueTestCodegenSubgroupVariantSecond(builderState, value);
+            break;
+        }
+        break;
+    case CSSPropertyID::TestColor:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestColor(builderState);
@@ -407,7 +604,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestColorAllowsTypesAbsolute:
+    case CSSPropertyID::TestColorAllowsTypesAbsolute:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestColorAllowsTypesAbsolute(builderState);
@@ -420,7 +617,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestColorPropertyWithVisitedLinkSupport:
+    case CSSPropertyID::TestColorPropertyWithVisitedLinkSupport:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestColorPropertyWithVisitedLinkSupport(builderState);
@@ -433,125 +630,166 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestCustomExtractor:
+    case CSSPropertyID::TestCustomExtractor:
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionBoundedParameters:
+    case CSSPropertyID::TestFontProperty:
+        switch (valueType) {
+        case ApplyValueType::Initial:
+            BuilderFunctions::applyInitialTestFontProperty(builderState);
+            break;
+        case ApplyValueType::Inherit:
+            BuilderFunctions::applyInheritTestFontProperty(builderState);
+            break;
+        case ApplyValueType::Value:
+            BuilderFunctions::applyValueTestFontProperty(builderState, value);
+            break;
+        }
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionFixedParameters:
+    case CSSPropertyID::TestFontPropertyGetterNodeleteFalse:
+        switch (valueType) {
+        case ApplyValueType::Initial:
+            BuilderFunctions::applyInitialTestFontPropertyGetterNodeleteFalse(builderState);
+            break;
+        case ApplyValueType::Inherit:
+            BuilderFunctions::applyInheritTestFontPropertyGetterNodeleteFalse(builderState);
+            break;
+        case ApplyValueType::Value:
+            BuilderFunctions::applyValueTestFontPropertyGetterNodeleteFalse(builderState, value);
+            break;
+        }
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionNoParameters:
+    case CSSPropertyID::TestFunctionBoundedParameters:
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionParametersMatchAllAnyOrder:
+    case CSSPropertyID::TestFunctionFixedParameters:
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionParametersMatchAllAnyOrderWithOptional:
+    case CSSPropertyID::TestFunctionNoParameters:
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionParametersMatchAllOrdered:
+    case CSSPropertyID::TestFunctionParametersMatchAllAnyOrder:
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionParametersMatchAllOrderedWithOptional:
+    case CSSPropertyID::TestFunctionParametersMatchAllAnyOrderWithOptional:
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionParametersMatchOneOrMoreAnyOrder:
+    case CSSPropertyID::TestFunctionParametersMatchAllOrdered:
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionSingleParameter:
+    case CSSPropertyID::TestFunctionParametersMatchAllOrderedWithOptional:
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionSingleParameterMatchOne:
+    case CSSPropertyID::TestFunctionParametersMatchOneOrMoreAnyOrder:
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionSingleParameterOptional:
+    case CSSPropertyID::TestFunctionSingleParameter:
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionUnboundedParametersNoMin:
+    case CSSPropertyID::TestFunctionSingleParameterMatchOne:
         break;
-    case CSSPropertyID::CSSPropertyTestFunctionUnboundedParametersWithMinimum:
+    case CSSPropertyID::TestFunctionSingleParameterOptional:
         break;
-    case CSSPropertyID::CSSPropertyTestImage:
+    case CSSPropertyID::TestFunctionUnboundedParametersNoMin:
         break;
-    case CSSPropertyID::CSSPropertyTestImageNoImageSet:
+    case CSSPropertyID::TestFunctionUnboundedParametersWithMinimum:
         break;
-    case CSSPropertyID::CSSPropertyTestKeyword:
+    case CSSPropertyID::TestImage:
         break;
-    case CSSPropertyID::CSSPropertyTestKeywordWithAliasedTo:
+    case CSSPropertyID::TestImageNoImageSet:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrder:
+    case CSSPropertyID::TestKeyword:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithCustomType:
+    case CSSPropertyID::TestKeywordWithAliasedTo:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithOptional:
+    case CSSPropertyID::TestMatchAllAnyOrder:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithOptionalAndCustomType:
+    case CSSPropertyID::TestMatchAllAnyOrderWithCustomType:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndCustomType:
+    case CSSPropertyID::TestMatchAllAnyOrderWithOptional:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndCustomTypeNoSingleItemOpt:
+    case CSSPropertyID::TestMatchAllAnyOrderWithOptionalAndCustomType:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndPreserveOrderAndCustomType:
+    case CSSPropertyID::TestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndCustomType:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndPreserveOrderAndCustomTypeNoSingleItemOpt:
+    case CSSPropertyID::TestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndCustomTypeNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithOptionalAndPreserveOrderAndCustomType:
+    case CSSPropertyID::TestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndPreserveOrderAndCustomType:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithOptionalNoSingleItemOpt:
+    case CSSPropertyID::TestMatchAllAnyOrderWithOptionalAndMultipleRequiredAndPreserveOrderAndCustomTypeNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithOptionalSingleItemOpt:
+    case CSSPropertyID::TestMatchAllAnyOrderWithOptionalAndPreserveOrderAndCustomType:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithOptionalWithPreserveOrder:
+    case CSSPropertyID::TestMatchAllAnyOrderWithOptionalNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithOptionalWithPreserveOrderNoSingleItemOpt:
+    case CSSPropertyID::TestMatchAllAnyOrderWithOptionalSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithPreserveOrder:
+    case CSSPropertyID::TestMatchAllAnyOrderWithOptionalWithPreserveOrder:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithPreserveOrderAndCustomType:
+    case CSSPropertyID::TestMatchAllAnyOrderWithOptionalWithPreserveOrderNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllAnyOrderWithPreserveOrderNoSingleItemOpt:
+    case CSSPropertyID::TestMatchAllAnyOrderWithPreserveOrder:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllOrdered:
+    case CSSPropertyID::TestMatchAllAnyOrderWithPreserveOrderAndCustomType:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllOrderedWithCustomType:
+    case CSSPropertyID::TestMatchAllAnyOrderWithPreserveOrderNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllOrderedWithOptional:
+    case CSSPropertyID::TestMatchAllOrdered:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllOrderedWithOptionalAndCustomType:
+    case CSSPropertyID::TestMatchAllOrderedWithCustomType:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllOrderedWithOptionalAndCustomTypeAndNoSingleItemOpt:
+    case CSSPropertyID::TestMatchAllOrderedWithOptional:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllOrderedWithOptionalAndMultipleRequired:
+    case CSSPropertyID::TestMatchAllOrderedWithOptionalAndCustomType:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllOrderedWithOptionalAndMultipleRequiredAndCustomType:
+    case CSSPropertyID::TestMatchAllOrderedWithOptionalAndCustomTypeAndNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllOrderedWithOptionalNoSingleItemOpt:
+    case CSSPropertyID::TestMatchAllOrderedWithOptionalAndMultipleRequired:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchAllOrderedWithOptionalSingleItemOpt:
+    case CSSPropertyID::TestMatchAllOrderedWithOptionalAndMultipleRequiredAndCustomType:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOne:
+    case CSSPropertyID::TestMatchAllOrderedWithOptionalNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneOrMoreAnyOrder:
+    case CSSPropertyID::TestMatchAllOrderedWithOptionalSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneOrMoreAnyOrderNoSingleItemOpt:
+    case CSSPropertyID::TestMatchOne:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneOrMoreAnyOrderWithCustomType:
+    case CSSPropertyID::TestMatchOneOrMoreAnyOrder:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneOrMoreAnyOrderWithCustomTypeNoSingleItemOpt:
+    case CSSPropertyID::TestMatchOneOrMoreAnyOrderNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneOrMoreAnyOrderWithPreserveOrder:
+    case CSSPropertyID::TestMatchOneOrMoreAnyOrderWithCustomType:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneOrMoreAnyOrderWithPreserveOrderAndCustomType:
+    case CSSPropertyID::TestMatchOneOrMoreAnyOrderWithCustomTypeNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneOrMoreAnyOrderWithPreserveOrderAndCustomTypeNoSingleItemOpt:
+    case CSSPropertyID::TestMatchOneOrMoreAnyOrderWithPreserveOrder:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneOrMoreAnyOrderWithPreserveOrderNoSingleItemOpt:
+    case CSSPropertyID::TestMatchOneOrMoreAnyOrderWithPreserveOrderAndCustomType:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneWithGroupWithSettingsFlag:
+    case CSSPropertyID::TestMatchOneOrMoreAnyOrderWithPreserveOrderAndCustomTypeNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneWithKeywordWithSettingsFlag:
+    case CSSPropertyID::TestMatchOneOrMoreAnyOrderWithPreserveOrderNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneWithMultipleKeywords:
+    case CSSPropertyID::TestMatchOneWithGroupWithSettingsFlag:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneWithReferenceWithSettingsFlag:
+    case CSSPropertyID::TestMatchOneWithKeywordWithSettingsFlag:
         break;
-    case CSSPropertyID::CSSPropertyTestMatchOneWithSettingsFlag:
+    case CSSPropertyID::TestMatchOneWithMultipleKeywords:
         break;
-    case CSSPropertyID::CSSPropertyTestNumericValueRange:
+    case CSSPropertyID::TestMatchOneWithReferenceWithSettingsFlag:
         break;
-    case CSSPropertyID::CSSPropertyTestProperty:
+    case CSSPropertyID::TestMatchOneWithSettingsFlag:
         break;
-    case CSSPropertyID::CSSPropertyTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin:
+    case CSSPropertyID::TestNumericValueRange:
+        break;
+    case CSSPropertyID::TestPrefixedValues:
+        break;
+    case CSSPropertyID::TestProperty:
+        break;
+    case CSSPropertyID::TestRenderStyleGetterNodeleteFalse:
+        switch (valueType) {
+        case ApplyValueType::Initial:
+            BuilderFunctions::applyInitialTestRenderStyleGetterNodeleteFalse(builderState);
+            break;
+        case ApplyValueType::Inherit:
+            BuilderFunctions::applyInheritTestRenderStyleGetterNodeleteFalse(builderState);
+            break;
+        case ApplyValueType::Value:
+            BuilderFunctions::applyValueTestRenderStyleGetterNodeleteFalse(builderState, value);
+            break;
+        }
+        break;
+    case CSSPropertyID::TestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin(builderState);
@@ -564,7 +802,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestRenderStyleHasExplicitlySetPolicyAllBorderRadius:
+    case CSSPropertyID::TestRenderStyleHasExplicitlySetPolicyAllBorderRadius:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestRenderStyleHasExplicitlySetPolicyAllBorderRadius(builderState);
@@ -577,7 +815,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestRenderStyleHasExplicitlySetPolicyValueOnly:
+    case CSSPropertyID::TestRenderStyleHasExplicitlySetPolicyValueOnly:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestRenderStyleHasExplicitlySetPolicyValueOnly(builderState);
@@ -590,7 +828,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestRenderStyleStorageOneLevelEnum:
+    case CSSPropertyID::TestRenderStyleStorageOneLevelEnum:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestRenderStyleStorageOneLevelEnum(builderState);
@@ -603,7 +841,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestRenderStyleStorageOneLevelRaw:
+    case CSSPropertyID::TestRenderStyleStorageOneLevelRaw:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestRenderStyleStorageOneLevelRaw(builderState);
@@ -616,7 +854,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestRenderStyleStorageOneLevelReference:
+    case CSSPropertyID::TestRenderStyleStorageOneLevelReference:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestRenderStyleStorageOneLevelReference(builderState);
@@ -629,7 +867,20 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestRenderStyleStorageOneLevelValue:
+    case CSSPropertyID::TestRenderStyleStorageOneLevelSettingsFlag:
+        switch (valueType) {
+        case ApplyValueType::Initial:
+            BuilderFunctions::applyInitialTestRenderStyleStorageOneLevelSettingsFlag(builderState);
+            break;
+        case ApplyValueType::Inherit:
+            BuilderFunctions::applyInheritTestRenderStyleStorageOneLevelSettingsFlag(builderState);
+            break;
+        case ApplyValueType::Value:
+            BuilderFunctions::applyValueTestRenderStyleStorageOneLevelSettingsFlag(builderState, value);
+            break;
+        }
+        break;
+    case CSSPropertyID::TestRenderStyleStorageOneLevelValue:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestRenderStyleStorageOneLevelValue(builderState);
@@ -642,7 +893,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestRenderStyleStorageTwoLevelEnum:
+    case CSSPropertyID::TestRenderStyleStorageTwoLevelEnum:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestRenderStyleStorageTwoLevelEnum(builderState);
@@ -655,7 +906,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestRenderStyleStorageTwoLevelRaw:
+    case CSSPropertyID::TestRenderStyleStorageTwoLevelRaw:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestRenderStyleStorageTwoLevelRaw(builderState);
@@ -668,7 +919,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestRenderStyleStorageTwoLevelReference:
+    case CSSPropertyID::TestRenderStyleStorageTwoLevelReference:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestRenderStyleStorageTwoLevelReference(builderState);
@@ -681,7 +932,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestRenderStyleStorageTwoLevelValue:
+    case CSSPropertyID::TestRenderStyleStorageTwoLevelValue:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestRenderStyleStorageTwoLevelValue(builderState);
@@ -694,7 +945,7 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestSettingsOne:
+    case CSSPropertyID::TestSettingsOne:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestSettingsOne(builderState);
@@ -707,37 +958,39 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestUnboundedRepetitionWithCommasWithMin:
+    case CSSPropertyID::TestUnboundedRepetitionWithCommasWithMin:
         break;
-    case CSSPropertyID::CSSPropertyTestUnboundedRepetitionWithCommasWithMinNoSingleItemOpt:
+    case CSSPropertyID::TestUnboundedRepetitionWithCommasWithMinNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestUnboundedRepetitionWithCommasWithMinSingleItemOpt:
+    case CSSPropertyID::TestUnboundedRepetitionWithCommasWithMinSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestUnboundedRepetitionWithSpacesNoMin:
+    case CSSPropertyID::TestUnboundedRepetitionWithSpacesNoMin:
         break;
-    case CSSPropertyID::CSSPropertyTestUnboundedRepetitionWithSpacesNoMinNoSingleItemOpt:
+    case CSSPropertyID::TestUnboundedRepetitionWithSpacesNoMinNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestUnboundedRepetitionWithSpacesWithMin:
+    case CSSPropertyID::TestUnboundedRepetitionWithSpacesWithMin:
         break;
-    case CSSPropertyID::CSSPropertyTestUnboundedRepetitionWithSpacesWithMinNoSingleItemOpt:
+    case CSSPropertyID::TestUnboundedRepetitionWithSpacesWithMinNoSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestUnboundedRepetitionWithSpacesWithMinSingleItemOpt:
+    case CSSPropertyID::TestUnboundedRepetitionWithSpacesWithMinSingleItemOpt:
         break;
-    case CSSPropertyID::CSSPropertyTestUrlWithModifiers:
+    case CSSPropertyID::TestUrlWithModifiers:
         break;
-    case CSSPropertyID::CSSPropertyTestUrlWithNoModifiers:
+    case CSSPropertyID::TestUrlWithNoModifiers:
         break;
-    case CSSPropertyID::CSSPropertyTestUsingSharedRule:
+    case CSSPropertyID::TestUsingSharedRule:
         break;
-    case CSSPropertyID::CSSPropertyTestUsingSharedRuleExported:
+    case CSSPropertyID::TestUsingSharedRuleExported:
         break;
-    case CSSPropertyID::CSSPropertyTestUsingSharedRuleWithOverrideFunction:
+    case CSSPropertyID::TestUsingSharedRuleWithOverrideFunction:
         break;
-    case CSSPropertyID::CSSPropertyTestSinkPriority:
+    case CSSPropertyID::WebkitTestPrefixedValues:
         break;
-    case CSSPropertyID::CSSPropertyTestLogicalPropertyGroupPhysicalHorizontal:
+    case CSSPropertyID::TestSinkPriority:
         break;
-    case CSSPropertyID::CSSPropertyTestLogicalPropertyGroupPhysicalVertical:
+    case CSSPropertyID::TestLogicalPropertyGroupPhysicalHorizontal:
+        break;
+    case CSSPropertyID::TestLogicalPropertyGroupPhysicalVertical:
         switch (valueType) {
         case ApplyValueType::Initial:
             BuilderFunctions::applyInitialTestLogicalPropertyGroupPhysicalVertical(builderState);
@@ -750,27 +1003,61 @@ void BuilderGenerated::applyProperty(CSSPropertyID id, BuilderState& builderStat
             break;
         }
         break;
-    case CSSPropertyID::CSSPropertyTestLogicalPropertyGroupLogicalBlock:
+    case CSSPropertyID::TestLogicalPropertyGroupLogicalBlock:
         break;
-    case CSSPropertyID::CSSPropertyTestLogicalPropertyGroupLogicalInline:
+    case CSSPropertyID::TestLogicalPropertyGroupLogicalInline:
         break;
-    case CSSPropertyID::CSSPropertyAll:
+    case CSSPropertyID::All:
         ASSERT(isShorthand(id));
         ASSERT_NOT_REACHED();
         break;
-    case CSSPropertyID::CSSPropertyFont:
+    case CSSPropertyID::Font:
         ASSERT(isShorthand(id));
         ASSERT_NOT_REACHED();
         break;
-    case CSSPropertyID::CSSPropertyTestShorthandOne:
+    case CSSPropertyID::TestShorthandOne:
         ASSERT(isShorthand(id));
         ASSERT_NOT_REACHED();
         break;
-    case CSSPropertyID::CSSPropertyTestShorthandTwo:
+    case CSSPropertyID::TestShorthandTwo:
         ASSERT(isShorthand(id));
         ASSERT_NOT_REACHED();
         break;
     }
+}
+
+void BuilderGenerated::applyHighlightInheritAllProperties(BuilderState& builderState)
+{
+    ASSERT(builderState.isBuildingHighlightStyle());
+
+    BuilderFunctions::applyHighlightInheritTestColorPropertyWithVisitedLinkSupport(builderState);
+    BuilderFunctions::applyHighlightInheritTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin(builderState);
+}
+
+void BuilderGenerated::applyHighlightProperty(CSSPropertyID id, BuilderState& builderState, CSSValue& value, ApplyValueType valueType)
+{
+    ASSERT(builderState.isBuildingHighlightStyle());
+    ASSERT(CSSProperty::appliesToHighlightPseudoElements(id));
+
+    switch (id) {
+    case CSSPropertyID::TestColorPropertyWithVisitedLinkSupport:
+        if (valueType == ApplyValueType::Inherit) {
+            BuilderFunctions::applyHighlightInheritTestColorPropertyWithVisitedLinkSupport(builderState);
+            return;
+        }
+        break;
+    case CSSPropertyID::TestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin:
+        if (valueType == ApplyValueType::Inherit) {
+            BuilderFunctions::applyHighlightInheritTestRenderStyleHasExplicitlySetPolicyAllAuthorOrigin(builderState);
+            return;
+        }
+        break;
+    default:
+        break;
+    }
+
+    // Everything else is not specific to highlight pseudo-elements.
+    applyProperty(id, builderState, value, valueType);
 }
 
 } // namespace WebCore

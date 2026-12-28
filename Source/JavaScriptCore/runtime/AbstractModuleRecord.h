@@ -43,6 +43,8 @@ class JSModuleNamespaceObject;
 class JSMap;
 class JSPromise;
 
+enum class SourceProviderSourceType : uint8_t;
+
 // Based on the Source Text Module Record
 // http://www.ecma-international.org/ecma-262/6.0/#sec-source-text-module-records
 class AbstractModuleRecord : public JSInternalFieldObjectImpl<2> {
@@ -58,7 +60,16 @@ public:
         RELEASE_ASSERT_NOT_REACHED();
     }
 
-    using Argument = JSGenerator::Argument;
+    enum class Argument : int32_t {
+        ThisValue = static_cast<int32_t>(JSGenerator::Argument::ThisValue),
+        Generator = static_cast<int32_t>(JSGenerator::Argument::Generator),
+        State = static_cast<int32_t>(JSGenerator::Argument::State),
+        Value = static_cast<int32_t>(JSGenerator::Argument::Value),
+        ResumeMode = static_cast<int32_t>(JSGenerator::Argument::ResumeMode),
+        Frame,
+        NumberOfArguments = Frame,
+    };
+
     using State = JSGenerator::State;
     using ResumeMode = JSGenerator::ResumeMode;
 
@@ -84,11 +95,12 @@ public:
             Namespace,
         };
 
-        static ExportEntry NODELETE createLocal(const Identifier& exportName, const Identifier& localName);
-        static ExportEntry NODELETE createIndirect(const Identifier& exportName, const Identifier& importName, const Identifier& moduleName);
-        static ExportEntry NODELETE createNamespace(const Identifier& exportName, const Identifier& moduleName);
+        NODELETE static ExportEntry createLocal(const Identifier& exportName, const Identifier& localName);
+        NODELETE static ExportEntry createIndirect(const Identifier& exportName, const Identifier& importName, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType);
+        NODELETE static ExportEntry createNamespace(const Identifier& exportName, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType);
 
         Type type;
+        ScriptFetchParameters::Type moduleRequestType { ScriptFetchParameters::Type::JavaScript };
         Identifier exportName;
         Identifier moduleName;
         Identifier importName;
@@ -101,12 +113,31 @@ public:
     struct ImportEntry {
         ImportEntryType type;
         ModulePhase phase { ModulePhase::Evaluation };
+        ScriptFetchParameters::Type moduleRequestType { ScriptFetchParameters::Type::JavaScript };
         Identifier moduleRequest;
         Identifier importName;
         Identifier localName;
     };
 
-    using OrderedIdentifierSet = OrderedHashSet<RefPtr<UniquedStringImpl>, IdentifierRepHash>;
+    using StarExportEntry = std::pair<RefPtr<UniquedStringImpl>, ScriptFetchParameters::Type>;
+
+    struct StarExportEntryHash {
+        static unsigned hash(const StarExportEntry& entry)
+        {
+            unsigned identifierHash = entry.first ? entry.first->existingSymbolAwareHash() : 0;
+            unsigned enumHash(entry.second);
+            return WTF::pairIntHash(identifierHash, enumHash);
+        }
+
+        static bool equal(const StarExportEntry& a, const StarExportEntry& b)
+        {
+            return a == b;
+        }
+
+        static constexpr bool safeToCompareToEmptyOrDeleted = false;
+    };
+    using StarExportEntries = OrderedHashSet<StarExportEntry, StarExportEntryHash>;
+
     using ImportEntries = OrderedHashMap<RefPtr<UniquedStringImpl>, ImportEntry, IdentifierRepHash, HashTraits<RefPtr<UniquedStringImpl>>>;
     using ExportEntries = OrderedHashMap<RefPtr<UniquedStringImpl>, ExportEntry, IdentifierRepHash, HashTraits<RefPtr<UniquedStringImpl>>>;
 
@@ -128,7 +159,7 @@ public:
     DECLARE_EXPORT_INFO;
 
     void appendRequestedModule(const Identifier&, RefPtr<ScriptFetchParameters>&&, ModulePhase = ModulePhase::Evaluation);
-    void addStarExportEntry(const Identifier&);
+    void addStarExportEntry(const Identifier&, ScriptFetchParameters::Type);
     void addImportEntry(const ImportEntry&);
     void addExportEntry(const ExportEntry&);
 
@@ -156,14 +187,14 @@ public:
         int64_t m_order { Unset };
     };
 
-    const Identifier& moduleKey() const { return m_moduleKey; }
+    const Identifier& moduleKey() const LIFETIME_BOUND { return m_moduleKey; }
     ScriptFetchParameters::Type moduleType() const;
     const Vector<ModuleRequest>& requestedModules() const LIFETIME_BOUND { return m_requestedModules; }
     ModuleMap<LoadedModuleRequest>& loadedModules() LIFETIME_BOUND { return m_loadedModules; }
     const ModuleMap<LoadedModuleRequest>& loadedModules() const LIFETIME_BOUND { return m_loadedModules; }
     const ExportEntries& exportEntries() const LIFETIME_BOUND { return m_exportEntries; }
     const ImportEntries& importEntries() const LIFETIME_BOUND { return m_importEntries; }
-    const OrderedIdentifierSet& starExportEntries() const LIFETIME_BOUND { return m_starExportEntries; }
+    const StarExportEntries& starExportEntries() const LIFETIME_BOUND { return m_starExportEntries; }
     const Vector<WriteBarrier<AbstractModuleRecord>>& asyncParentModules() const LIFETIME_BOUND { return m_asyncParentModules; }
     CyclicModuleRecord* cycleRoot() const { return m_cycleRoot.get(); }
     AsyncEvaluationOrder asyncEvaluationOrder() const { return m_asyncEvaluationOrder; }
@@ -184,9 +215,9 @@ public:
     struct Resolution {
         enum class Type { Resolved, NotFound, Ambiguous, Error };
 
-        static Resolution NODELETE notFound();
-        static Resolution NODELETE error();
-        static Resolution NODELETE ambiguous();
+        NODELETE static Resolution notFound();
+        NODELETE static Resolution error();
+        NODELETE static Resolution ambiguous();
 
         bool isSameBinding(const Resolution& other) const { return moduleRecord == other.moduleRecord && localName == other.localName; }
 
@@ -198,11 +229,11 @@ public:
     Resolution resolveExport(JSGlobalObject*, const Identifier& exportName);
     Resolution resolveImport(JSGlobalObject*, const Identifier& localName);
 
-    AbstractModuleRecord* hostResolveImportedModule(JSGlobalObject*, const Identifier& moduleName);
+    AbstractModuleRecord* hostResolveImportedModule(JSGlobalObject*, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType);
 
     JSModuleNamespaceObject* getModuleNamespace(JSGlobalObject*, ModulePhase = ModulePhase::Evaluation);
 
-    void gatherAsynchronousTransitiveDependencies(OrderedHashSet<AbstractModuleRecord*>& result, UncheckedKeyHashSet<AbstractModuleRecord*>& seen);
+    void gatherAsynchronousTransitiveDependencies(OrderedHashSet<AbstractModuleRecord*>& result, HashSet<AbstractModuleRecord*>& seen);
     bool readyForSyncExecution();
     void evaluateSync(JSGlobalObject*);
 
@@ -222,7 +253,7 @@ public:
 
     void link(JSGlobalObject*, RefPtr<ScriptFetcher> = nullptr);
     JS_EXPORT_PRIVATE JSValue evaluate(JSGlobalObject*, JSValue sentValue, JSValue resumeMode);
-    WriteBarrier<Unknown>& internalField(Field field) { return Base::internalField(static_cast<uint32_t>(field)); }
+    WriteBarrier<Unknown>& internalField(Field field) LIFETIME_BOUND { return Base::internalField(static_cast<uint32_t>(field)); }
     WriteBarrier<Unknown> internalField(Field field) const { return Base::internalField(static_cast<uint32_t>(field)); }
 
     void evaluateModuleSync(JSGlobalObject*);
@@ -234,7 +265,7 @@ public:
     JSPromise* evaluate(JSGlobalObject*);
 
 protected:
-    AbstractModuleRecord(VM&, Structure*, Identifier);
+    AbstractModuleRecord(VM&, Structure*, Identifier, SourceProviderSourceType);
     void finishCreation(JSGlobalObject*, VM&);
 
     void setModuleEnvironment(JSGlobalObject*, JSModuleEnvironment*);
@@ -242,7 +273,7 @@ protected:
 private:
     struct ResolveQuery;
     static Resolution resolveExportImpl(JSGlobalObject*, const ResolveQuery&);
-    std::optional<Resolution> NODELETE tryGetCachedResolution(UniquedStringImpl* exportName);
+    NODELETE std::optional<Resolution> tryGetCachedResolution(UniquedStringImpl* exportName);
     void cacheResolution(UniquedStringImpl* exportName, const Resolution&);
 
     // The loader resolves the given module name to the module key. The module key is the unique value to represent this module.
@@ -255,7 +286,7 @@ private:
     ExportEntries m_exportEntries;
 
     // Save the occurrence order since resolveExport requires it.
-    OrderedIdentifierSet m_starExportEntries;
+    StarExportEntries m_starExportEntries;
 
     // Save the occurrence order since the module loader loads and runs the modules in this order.
     // http://www.ecma-international.org/ecma-262/6.0/#sec-moduleevaluation
@@ -270,7 +301,7 @@ private:
     // So here, we don't visit each object for GC. The resolution cache map caches the once
     // looked up correctly resolved resolution, since (1) we rarely looked up the non-resolved one,
     // and (2) if we cache all the attempts the size of the map becomes infinitely large.
-    typedef UncheckedKeyHashMap<RefPtr<UniquedStringImpl>, Resolution, IdentifierRepHash, HashTraits<RefPtr<UniquedStringImpl>>> Resolutions;
+    typedef HashMap<RefPtr<UniquedStringImpl>, Resolution, IdentifierRepHash, HashTraits<RefPtr<UniquedStringImpl>>> Resolutions;
     Resolutions m_resolutionCache;
 
 protected:
@@ -284,13 +315,12 @@ protected:
 
     AsyncEvaluationOrder m_asyncEvaluationOrder { };
 
-    UncheckedKeyHashMap<String, WriteBarrier<AbstractModuleRecord>> m_dependencies;
-
     WriteBarrier<JSPromise> m_topLevelCapability;
 
     std::optional<int> m_pendingAsyncDependencies;
 
     bool m_hasTLA { false };
+    SourceProviderSourceType m_sourceType;
 };
 
 } // namespace JSC

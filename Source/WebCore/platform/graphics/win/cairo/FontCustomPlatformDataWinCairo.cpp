@@ -33,10 +33,10 @@ cairo_font_face_t* createCairoDWriteFontFace(HFONT);
 
 FontPlatformData FontCustomPlatformData::fontPlatformData(const FontDescription& fontDescription, const FontCreationContext& fontCreationContext)
 {
-    auto size = fontDescription.computedSize();
+    auto size = fontDescription.usedSize();
 
-    bool syntheticBold = computeSyntheticBold(false, fontDescription, fontCreationContext);
-    bool syntheticItalic = computeSyntheticItalic(false, fontDescription, fontCreationContext);
+    bool syntheticBold = shouldSynthesize(fontCreationContext.synthesisValues().bold, false);
+    bool syntheticItalic = shouldSynthesize(fontCreationContext.synthesisValues().italic, false);
 
     LOGFONT logFont;
     memset(&logFont, 0, sizeof(LOGFONT));
@@ -59,7 +59,7 @@ FontPlatformData FontCustomPlatformData::fontPlatformData(const FontDescription&
 
     cairo_font_face_t* fontFace = createCairoDWriteFontFace(hfont.get());
 
-    FontPlatformData fontPlatformData(WTF::move(hfont), fontFace, size, syntheticBold, syntheticItalic, this);
+    FontPlatformData fontPlatformData(WTF::move(hfont), fontFace, size, syntheticBold, syntheticItalic, fontCreationContext.metricsOverrides(), this);
 
     cairo_font_face_destroy(fontFace);
 

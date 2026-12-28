@@ -41,3 +41,10 @@ template<> struct WrapperTraits<WebBackForwardListItem> {
 @property (readonly) WebKit::WebBackForwardListItem& _item;
 
 @end
+
+@interface WKBackForwardListItem (NonCpp)
+
+@property (nonatomic, readonly) uint64_t _identifier;
+@property (nonatomic, readonly) uint64_t _identifierProcess;
+
+@end

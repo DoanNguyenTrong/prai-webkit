@@ -26,6 +26,7 @@
 #include "config.h"
 #include "PageLoadState.h"
 
+#include "FrameLoadState.h"
 #include "WebPageProxy.h"
 
 namespace WebKit {
@@ -42,7 +43,7 @@ PageLoadState::PageLoadState(WebPageProxy& webPageProxy)
 
 PageLoadState::~PageLoadState()
 {
-    ASSERT(m_observers.isEmptyIgnoringNullReferences());
+    ASSERT(m_observers.computeIsEmpty());
 }
 
 PageLoadState::Transaction::Transaction(PageLoadState& pageLoadState)
@@ -112,6 +113,7 @@ void PageLoadState::commitChanges()
     bool estimatedProgressChanged = estimatedProgress(m_committedState) != estimatedProgress(m_uncommittedState);
     bool networkRequestsInProgressChanged = m_committedState.networkRequestsInProgress != m_uncommittedState.networkRequestsInProgress;
     bool certificateInfoChanged = m_committedState.certificateInfo != m_uncommittedState.certificateInfo;
+    bool qualifiedServerTrustChanged = m_committedState.qualifiedServerTrust != m_uncommittedState.qualifiedServerTrust;
 
     if (canGoBackChanged)
         callObserverCallback(&Observer::willChangeCanGoBack);
@@ -135,12 +137,16 @@ void PageLoadState::commitChanges()
         callObserverCallback(&Observer::willChangeNetworkRequestsInProgress);
     if (certificateInfoChanged)
         callObserverCallback(&Observer::willChangeCertificateInfo);
+    if (qualifiedServerTrustChanged)
+        callObserverCallback(&Observer::willChangeQualifiedServerTrust);
 
     m_committedState = m_uncommittedState;
 
     protect(page())->isLoadingChanged();
 
     // The "did" ordering is the reverse of the "will". This is a requirement of Cocoa Key-Value Observing.
+    if (qualifiedServerTrustChanged)
+        callObserverCallback(&Observer::didChangeQualifiedServerTrust);
     if (certificateInfoChanged)
         callObserverCallback(&Observer::didChangeCertificateInfo);
     if (networkRequestsInProgressChanged)
@@ -179,6 +185,7 @@ void PageLoadState::reset(const Transaction::Token& token)
 
     m_uncommittedState.unreachableURL = { };
     m_lastUnreachableURL = { };
+    m_uncommittedState.baseURL = { };
 
     m_uncommittedState.title = String();
     m_uncommittedState.titleFromBrowsingWarning = { };
@@ -269,12 +276,13 @@ void PageLoadState::setHadSafeBrowsingWarning(const Transaction::Token& token)
     m_uncommittedState.hadSafeBrowsingWarning = true;
 }
 
-void PageLoadState::didExplicitOpen(const Transaction::Token& token, const URL& url)
+void PageLoadState::didExplicitOpen(const Transaction::Token& token, const URL& url, ShouldClearProvisionalURL shouldClearProvisionalURL)
 {
     ASSERT_UNUSED(token, &token.m_pageLoadState == this);
 
     m_uncommittedState.url = url;
-    m_uncommittedState.provisionalURL = { };
+    if (shouldClearProvisionalURL == ShouldClearProvisionalURL::Yes)
+        m_uncommittedState.provisionalURL = { };
 }
 
 void PageLoadState::didStartProvisionalLoad(const Transaction::Token& token, const URL& url, const URL& unreachableURL)
@@ -308,7 +316,7 @@ void PageLoadState::didFailProvisionalLoad(const Transaction::Token& token)
     m_uncommittedState.unreachableURL = m_lastUnreachableURL;
 }
 
-void PageLoadState::didCommitLoad(const Transaction::Token& token, const WebCore::CertificateInfo& certificateInfo, bool hasInsecureContent, bool usedLegacyTLS, bool wasPrivateRelayed, const String& proxyName, const WebCore::ResourceResponseSource source, const WebCore::SecurityOriginData& origin)
+void PageLoadState::didCommitLoad(const Transaction::Token& token, const WebCore::CertificateInfo& certificateInfo, bool hasInsecureContent, bool usedLegacyTLS, bool wasPrivateRelayed, const String& proxyName, const WebCore::ResourceResponseSource source, const WebCore::SecurityOriginData& origin, ProvisionalURLIsRejected provisionalURLIsRejected)
 {
     ASSERT_UNUSED(token, &token.m_pageLoadState == this);
     // State might be set to Finished in didFailProvisionalLoad with content filter error,
@@ -319,7 +327,8 @@ void PageLoadState::didCommitLoad(const Transaction::Token& token, const WebCore
     m_uncommittedState.hasInsecureContent = hasInsecureContent;
     m_uncommittedState.certificateInfo = certificateInfo;
 
-    m_uncommittedState.url = m_uncommittedState.provisionalURL.isNull() ? aboutBlankURL() : std::exchange(m_uncommittedState.provisionalURL, { });
+    URL provisionalURL = std::exchange(m_uncommittedState.provisionalURL, { });
+    m_uncommittedState.url = provisionalURL.isNull() || provisionalURLIsRejected == ProvisionalURLIsRejected::Yes ? aboutBlankURL() : WTF::move(provisionalURL);
     m_uncommittedState.negotiatedLegacyTLS = usedLegacyTLS;
     m_uncommittedState.wasPrivateRelayed = wasPrivateRelayed;
     m_uncommittedState.origin = origin;
@@ -328,6 +337,7 @@ void PageLoadState::didCommitLoad(const Transaction::Token& token, const WebCore
     m_uncommittedState.titleFromBrowsingWarning = { };
     m_uncommittedState.proxyName = proxyName;
     m_uncommittedState.source = source;
+    m_uncommittedState.qualifiedServerTrust = { };
 }
 
 void PageLoadState::didFinishLoad(const Transaction::Token& token)
@@ -361,6 +371,13 @@ void PageLoadState::setUnreachableURL(const Transaction::Token& token, const URL
 
     m_lastUnreachableURL = m_uncommittedState.unreachableURL;
     m_uncommittedState.unreachableURL = unreachableURL;
+}
+
+void PageLoadState::setBaseURL(const Transaction::Token& token, const URL& baseURL)
+{
+    ASSERT_UNUSED(token, &token.m_pageLoadState == this);
+
+    m_uncommittedState.baseURL = baseURL;
 }
 
 const String& PageLoadState::title() const
@@ -477,14 +494,34 @@ void PageLoadState::callObserverCallback(void (Observer::*callback)())
 {
     Ref protectedPage { m_webPageProxy.get() };
 
-    for (auto& observer : copyToVector(m_observers)) {
+    for (auto& weakObserver : copyToVector(m_observers)) {
         // This appears potentially inefficient on the surface (searching in a Vector)
         // but in practice - using only API - there will only ever be (1) observer.
+        RefPtr observer = weakObserver;
         if (!observer || !m_observers.contains(*observer))
             continue;
 
         ((*observer).*callback)();
     }
+}
+
+void PageLoadState::receivedQualifiedServerTrust(const Transaction::Token& token, WebCore::CertificateInfo&& serverTrust, WebCore::CertificateInfo&& qualifiedServerTrust)
+{
+    ASSERT_UNUSED(token, &token.m_pageLoadState == this);
+
+#if PLATFORM(COCOA)
+    // QualifiedServerTrustFetch and IPC can take enough time that the page has navigated away.
+    // Make sure we are still exposing the server trust for which the qualifiedServerTrust is valid.
+    if (!WebCore::certificatesMatch(serverTrust.trust(), this->certificateInfo().trust()))
+        return;
+#endif
+
+    m_uncommittedState.qualifiedServerTrust = WTF::move(qualifiedServerTrust);
+}
+
+WebPageProxy& PageLoadState::page() const
+{
+    return m_webPageProxy.get();
 }
 
 } // namespace WebKit

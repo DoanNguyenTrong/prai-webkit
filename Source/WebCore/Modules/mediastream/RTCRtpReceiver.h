@@ -69,25 +69,25 @@ public:
     void stop();
 
     RTCRtpParameters getParameters() { return m_backend->getParameters(); }
-    Vector<RTCRtpContributingSource> getContributingSources() const { return m_backend->getContributingSources(); }
-    Vector<RTCRtpSynchronizationSource> getSynchronizationSources() const { return m_backend->getSynchronizationSources(); }
+    Vector<RTCRtpContributingSource> getContributingSources(ScriptExecutionContext&) const;
+    Vector<RTCRtpSynchronizationSource> getSynchronizationSources(ScriptExecutionContext&) const;
 
-    MediaStreamTrack& track() { return m_track.get(); }
+    MediaStreamTrack& track() LIFETIME_BOUND { return m_track.get(); }
+
+    RTCDtlsTransport* transport() LIFETIME_BOUND { return m_transport.get(); }
+    void setTransport(RefPtr<RTCDtlsTransport>&& transport) { m_transport = WTF::move(transport); }
 
     RTCRtpReceiverBackend& backend() LIFETIME_BOUND { return m_backend.get(); }
-
-    const Vector<WeakPtr<MediaStream>>& associatedStreams() const LIFETIME_BOUND { return m_associatedStreams; }
-
-    RTCDtlsTransport* transport() { return m_transport.get(); }
-    void setTransport(RefPtr<RTCDtlsTransport>&& transport) { m_transport = WTF::move(transport); }
     std::unique_ptr<RTCDtlsTransportBackend> dtlsTransportBackend();
     Ref<RTCRtpTransformBackend> rtcRtpTransformBackend();
     void getStats(Ref<DeferredPromise>&&);
 
-    RefPtr<RTCRtpScriptTransform> transform();
+    NODELETE RefPtr<RTCRtpScriptTransform> transform();
     ExceptionOr<void> setTransform(std::unique_ptr<RTCRtpTransform>&&);
 
     ExceptionOr<RTCEncodedStreams> createEncodedStreams(ScriptExecutionContext&);
+
+    const Vector<WeakPtr<MediaStream>>& associatedStreams() const LIFETIME_BOUND { return m_associatedStreams; }
     void setAssociatedStreams(Vector<WeakPtr<MediaStream>>&& streams) { m_associatedStreams = WTF::move(streams); }
 
     std::optional<double> jitterBufferTarget() const { return m_jitterBufferTarget; }
@@ -97,11 +97,11 @@ private:
     RTCRtpReceiver(PeerConnectionBackend&, Ref<MediaStreamTrack>&&, UniqueRef<RTCRtpReceiverBackend>&&);
 
 #if !RELEASE_LOG_DISABLED
-        const Logger& logger() const final { return m_logger.get(); }
-        uint64_t logIdentifier() const final { return m_logIdentifier; }
-        ASCIILiteral logClassName() const final { return "RTCRtpReceiver"_s; }
-        WTFLogChannel& NODELETE logChannel() const final;
-    #endif
+    const Logger& logger() const final { return m_logger.get(); }
+    uint64_t logIdentifier() const final { return m_logIdentifier; }
+    ASCIILiteral logClassName() const final { return "RTCRtpReceiver"_s; }
+    NODELETE WTFLogChannel& logChannel() const final;
+#endif
 
     bool m_isStopped { false };
     const Ref<MediaStreamTrack> m_track;
@@ -113,9 +113,9 @@ private:
     Vector<WeakPtr<MediaStream>> m_associatedStreams;
     std::optional<double> m_jitterBufferTarget;
 #if !RELEASE_LOG_DISABLED
-        const Ref<const Logger> m_logger;
-        uint64_t m_logIdentifier { 0 };
-    #endif
+    const Ref<const Logger> m_logger;
+    uint64_t m_logIdentifier { 0 };
+#endif
 };
 
 } // namespace WebCore

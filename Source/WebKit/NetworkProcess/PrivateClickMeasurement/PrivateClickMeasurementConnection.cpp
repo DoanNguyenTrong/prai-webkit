@@ -28,14 +28,18 @@
 
 #include "NetworkSession.h"
 
+#if !PLATFORM(COCOA)
+#include "DaemonConnectionInlines.h"
+#endif
+
 namespace WebKit::PCM {
 
-Ref<Connection> Connection::create(CString&& machServiceName, NetworkSession& networkSession)
+Ref<Connection> Connection::create(UTF8CString&& machServiceName, NetworkSession& networkSession)
 {
     return adoptRef(*new Connection(WTF::move(machServiceName), networkSession));
 }
 
-Connection::Connection(CString&& machServiceName, NetworkSession& networkSession)
+Connection::Connection(UTF8CString&& machServiceName, NetworkSession& networkSession)
     : Daemon::ConnectionToMachService<ConnectionTraits>(WTF::move(machServiceName))
     , m_networkSession(networkSession)
 {
@@ -48,3 +52,11 @@ void Connection::newConnectionWasInitialized() const
 #endif
 
 } // namespace WebKit::PCM
+
+#if !PLATFORM(COCOA)
+namespace WebKit::Daemon {
+
+template class ConnectionToMachService<PCM::ConnectionTraits>;
+
+} // namespace WebKit::Daemon
+#endif

@@ -30,7 +30,7 @@
 #include "AirPhaseStats.h"
 #include "B3Bank.h"
 
-namespace JSC { namespace B3 { namespace Air {
+namespace JSC::B3::Air {
 
 #define FOR_EACH_REGISTER_ALLOCATOR_STAT(macro) \
     macro(numTmpsIn)                            \
@@ -74,7 +74,7 @@ namespace JSC { namespace B3 { namespace Air {
 
 class AirAllocateRegistersStats {
 public:
-    AirAllocateRegistersStats(Bank bank, const String& label = { })
+    AirAllocateRegistersStats(Bank bank, StringImpl* label = nullptr)
         : m_bank(bank) { setLabel(label); }
 
     ASCIILiteral name() const
@@ -88,6 +88,6 @@ private:
     Bank m_bank;
 };
 
-} } } // namespace JSC::B3::Air
+} // namespace JSC::B3::Air
 
 #endif // ENABLE(B3_JIT)

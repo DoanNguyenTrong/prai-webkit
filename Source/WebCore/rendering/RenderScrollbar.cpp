@@ -55,9 +55,6 @@ RenderScrollbar::RenderScrollbar(ScrollableArea& scrollableArea, ScrollbarOrient
 {
     ASSERT(ownerElement || owningFrame);
 
-    // FIXME: We need to do this because RenderScrollbar::styleChanged is called as soon as the scrollbar is created.
-    relaxAdoptionRequirement();
-
     // Update the scrollbar size.
     int width = 0;
     int height = 0;
@@ -78,7 +75,7 @@ RenderScrollbar::~RenderScrollbar() = default;
 
 RenderBox* RenderScrollbar::owningRenderer() const
 {
-    if (RefPtr frame = m_owningFrame.get())
+    if (auto* frame = m_owningFrame.get())
         return frame->ownerRenderer();
 
     ASSERT(m_ownerElement);
@@ -200,7 +197,7 @@ void RenderScrollbar::updateScrollbarParts()
     }
 }
 
-static PseudoElementType NODELETE pseudoForScrollbarPart(ScrollbarPart part)
+NODELETE static PseudoElementType pseudoForScrollbarPart(ScrollbarPart part)
 {
     switch (part) {
         case BackButtonStartPart:
@@ -262,9 +259,9 @@ void RenderScrollbar::updateScrollbarPart(ScrollbarPart partType)
     }
 
     if (auto& partRendererSlot = m_parts.add(partType, nullptr).iterator->value)
-        partRendererSlot->setStyle(WTF::move(*partStyle));
+        partRendererSlot->setStyle(makeUniqueRefFromNonNullUniquePtr(WTF::move(partStyle)));
     else {
-        partRendererSlot = createRenderer<RenderScrollbarPart>(protect(owningRenderer()->document()), WTF::move(*partStyle), this, partType);
+        partRendererSlot = createRenderer<RenderScrollbarPart>(protect(owningRenderer()->document()), makeUniqueRefFromNonNullUniquePtr(WTF::move(partStyle)), this, partType);
         partRendererSlot->initializeStyle();
     }
 }

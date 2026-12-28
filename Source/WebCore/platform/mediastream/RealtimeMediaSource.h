@@ -37,7 +37,7 @@
 #if ENABLE(MEDIA_STREAM)
 
 #include <WebCore/CaptureDevice.h>
-#include <WebCore/Image.h>
+#include <WebCore/IntSize.h>
 #include <WebCore/MediaAccessDenialReason.h>
 #include <WebCore/MediaConstraints.h>
 #include <WebCore/MediaDeviceHashSalts.h>
@@ -134,10 +134,6 @@ public:
 
         // May be called on a background thread.
         virtual void videoFrameAvailable(VideoFrame&, VideoFrameTimeMetadata) = 0;
-
-#if USE(GSTREAMER_WEBRTC)
-        virtual /* transfer full */ GstStructure* queryAdditionalStats() { return nullptr; }
-#endif
     };
 
     virtual ~RealtimeMediaSource();
@@ -145,9 +141,9 @@ public:
     // Can be called in worker threads.
     virtual Ref<RealtimeMediaSource> clone() { return *this; }
 
-    const String& NODELETE hashedId() const LIFETIME_BOUND;
+    NODELETE const String& hashedId() const LIFETIME_BOUND;
     const String& hashedGroupId() const LIFETIME_BOUND;
-    const MediaDeviceHashSalts& NODELETE deviceIDHashSalts() const LIFETIME_BOUND;
+    NODELETE const MediaDeviceHashSalts& deviceIDHashSalts() const LIFETIME_BOUND;
 
     const String& persistentID() const LIFETIME_BOUND { return m_device.persistentId(); }
 
@@ -189,7 +185,7 @@ public:
     virtual const IntSize size() const;
     void setSize(const IntSize&);
 
-    IntSize NODELETE intrinsicSize() const;
+    NODELETE IntSize intrinsicSize() const;
     void setIntrinsicSize(const IntSize&, bool notifyObservers = true);
 
     double frameRate() const { return m_frameRate; }
@@ -238,7 +234,6 @@ public:
     struct ApplyConstraintsError {
         MediaConstraintType invalidConstraint;
         String message;
-        ApplyConstraintsError isolatedCopy() && { return { invalidConstraint, WTF::move(message).isolatedCopy() }; }
     };
     using ApplyConstraintsHandler = CompletionHandler<void(std::optional<ApplyConstraintsError>&&)>;
     virtual void applyConstraints(const MediaConstraints&, ApplyConstraintsHandler&&);
@@ -274,7 +269,7 @@ public:
 
 #if !RELEASE_LOG_DISABLED
     virtual void setLogger(const Logger&, uint64_t);
-    const Logger* loggerPtr() const { return m_logger.get(); }
+    const Logger* loggerPtr() const LIFETIME_BOUND { return m_logger.get(); }
     const Logger& logger() const final { ASSERT(m_logger); return *m_logger.get(); }
     uint64_t logIdentifier() const final { return m_logIdentifier; }
     ASCIILiteral logClassName() const override { return "RealtimeMediaSource"_s; }
@@ -286,7 +281,7 @@ public:
     virtual void setInterruptedForTesting(bool);
 
     virtual void setShouldApplyRotation();
-    bool NODELETE isApplyingRotation() const;
+    NODELETE bool isApplyingRotation() const;
 
     virtual void setIsInBackground(bool);
 
@@ -299,8 +294,6 @@ public:
 
     using OwnerCallback = std::function<void(RealtimeMediaSource&, bool isNewClonedSource)>;
     void registerOwnerCallback(OwnerCallback&&);
-
-    virtual bool isPowerEfficient() const { return false; }
 
 #if USE(GSTREAMER)
     virtual std::pair<GstClockTime, GstClockTime> queryCaptureLatency() const;
@@ -409,7 +402,7 @@ private:
     CaptureDevice m_device;
 
 #if PLATFORM(COCOA)
-    std::unique_ptr<ImageRotationSessionVT> m_rotationSession;
+    const std::unique_ptr<ImageRotationSessionVT> m_rotationSession;
     std::atomic<bool> m_canUseIOSurface { false };
 #endif
 
@@ -475,6 +468,7 @@ struct CaptureSourceOrError {
 };
 
 String convertEnumerationToString(RealtimeMediaSource::Type);
+DisplaySurfaceType toDisplaySurfaceType(CaptureDevice::DeviceType);
 
 inline void RealtimeMediaSource::setName(const String& name)
 {
@@ -526,12 +520,14 @@ struct LogArgument;
 
 template <>
 struct LogArgument<WebCore::RealtimeMediaSource::Type> {
-    static String toString(const WebCore::RealtimeMediaSource::Type type)
+    static RefPtr<StringImpl> toString(const WebCore::RealtimeMediaSource::Type type)
     {
-        return convertEnumerationToString(type);
+        return convertEnumerationToString(type).releaseImpl();
     }
 };
 
 }; // namespace WTF
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::RealtimeMediaSource::ApplyConstraintsError> = true;
 
 #endif // ENABLE(MEDIA_STREAM)

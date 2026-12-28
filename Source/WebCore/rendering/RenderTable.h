@@ -41,15 +41,23 @@ class RenderTableRow;
 class RenderTableSection;
 class TableLayout;
 
-enum SkipEmptySectionsValue { DoNotSkipEmptySections, SkipEmptySections };
+enum class SkipEmptySections : bool { No, Yes };
 enum class TableIntrinsics : uint8_t { ForLayout, ForKeyword };
+
+namespace Paint {
+class TableHitTester;
+class TablePainter;
+}
 
 class RenderTable : public RenderBlock {
     WTF_MAKE_TZONE_ALLOCATED(RenderTable);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(RenderTable);
+    friend class Paint::TableHitTester;
+    friend class Paint::TablePainter;
+    friend class StyleChangeInvalidation;
 public:
-    RenderTable(Type, Element&, Style::ComputedStyle&&);
-    RenderTable(Type, Document&, Style::ComputedStyle&&);
+    RenderTable(Type, Element&, UniqueRef<Style::ComputedStyle>&&);
+    RenderTable(Type, Document&, UniqueRef<Style::ComputedStyle>&&);
     virtual ~RenderTable();
 
     // Per CSS 3 writing-mode: "The first and second values of the 'border-spacing' property represent spacing between columns
@@ -57,10 +65,10 @@ public:
     LayoutUnit hBorderSpacing() const { return m_hSpacing; }
     LayoutUnit vBorderSpacing() const { return m_vSpacing; }
     
-    bool collapseBorders() const;
+    NODELETE bool collapseBorders() const;
 
-    LayoutUnit borderStart() const final { return m_borderStart; }
-    LayoutUnit borderEnd() const final { return m_borderEnd; }
+    LayoutUnit borderStart() const final;
+    LayoutUnit borderEnd() const final;
     LayoutUnit borderBefore() const final;
     LayoutUnit borderAfter() const final;
 
@@ -79,10 +87,6 @@ public:
     inline LayoutUnit outerBorderRight() const;
     inline LayoutUnit outerBorderTop() const;
     inline LayoutUnit outerBorderBottom() const;
-
-    LayoutUnit calcBorderStart() const;
-    LayoutUnit calcBorderEnd() const;
-    void recalcBordersInRowDirection();
 
     void forceSectionsRecalc()
     {
@@ -104,7 +108,7 @@ public:
     }
 
     // This function returns 0 if the table has no section.
-    RenderTableSection* NODELETE topSection() const;
+    NODELETE RenderTableSection* topSection() const;
     RenderTableSection* bottomSection() const;
 
     // This function returns 0 if the table has no non-empty sections.
@@ -156,9 +160,10 @@ public:
     inline LayoutUnit paddingEnd() const override;
 
     inline LayoutUnit bordersPaddingAndSpacingInRowDirection() const;
+    inline LayoutUnit borderAndPaddingLogicalWidthForContentBoxSizing() const;
 
     // Return the first column or column-group.
-    RenderTableCol* firstColumn() const;
+    NODELETE RenderTableCol* firstColumn() const;
 
     RenderTableCol* colElement(unsigned col, bool* startEdge = nullptr, bool* endEdge = nullptr) const
     {
@@ -171,8 +176,8 @@ public:
     bool needsSectionRecalc() const { return m_needsSectionRecalc; }
     void setNeedsSectionRecalc();
 
-    RenderTableSection* sectionAbove(const RenderTableSection*, SkipEmptySectionsValue = DoNotSkipEmptySections) const;
-    RenderTableSection* sectionBelow(const RenderTableSection*, SkipEmptySectionsValue = DoNotSkipEmptySections) const;
+    RenderTableSection* sectionAbove(const RenderTableSection*, SkipEmptySections = SkipEmptySections::No) const;
+    RenderTableSection* sectionBelow(const RenderTableSection*, SkipEmptySections = SkipEmptySections::No) const;
 
     RenderTableCell* cellAbove(const RenderTableCell*) const;
     RenderTableCell* cellBelow(const RenderTableCell*) const;
@@ -184,8 +189,9 @@ public:
     void invalidateCollapsedBorders(RenderTableCell* cellWithStyleChange = nullptr);
     void invalidateCollapsedBordersAfterStyleChangeIfNeeded(const Style::ComputedStyle& oldStyle, const Style::ComputedStyle& newStyle, RenderTableCell* cellWithStyleChange = nullptr);
     void collapsedEmptyBorderIsPresent() { m_collapsedEmptyBorderIsPresent = true; }
-    const CollapsedBorderValue* currentBorderValue() const LIFETIME_BOUND { return m_currentBorder; }
-    void paintCollapsedBordersForRow(PaintInfo&, RenderTableRow&, const LayoutPoint& paintOffset);
+
+    LayoutUnit maxCollapsedInnerBorderHalfForFirstColumn() const { recalcCollapsedBordersForPainting(); return m_maxCollapsedInnerBorderHalfFirstColumn; }
+    LayoutUnit maxCollapsedInnerBorderHalfForLastColumn() const { recalcCollapsedBordersForPainting(); return m_maxCollapsedInnerBorderHalfLastColumn; }
     
     bool hasSections() const { return m_head || m_foot || m_firstBody; }
 
@@ -207,7 +213,7 @@ public:
     
     void markForPaginationRelayoutIfNeeded() final;
 
-    void NODELETE willInsertTableColumn(RenderTableCol& child, RenderObject* beforeChild);
+    NODELETE void willInsertTableColumn(RenderTableCol& child, RenderObject* beforeChild);
     void willInsertTableSection(RenderTableSection& child, RenderObject* beforeChild);
 
     LayoutUnit sumCaptionsLogicalHeight() const;
@@ -217,21 +223,16 @@ public:
     bool foregroundIsKnownToBeOpaqueInRect(const LayoutRect&, unsigned) const override { return false; }
 
 protected:
-    void styleDidChange(Style::Difference, const Style::ComputedStyle* oldStyle) final;
     void simplifiedNormalFlowLayout() final;
 
     ASCIILiteral renderName() const override { return "RenderTable"_s; }
 
-    void paint(PaintInfo&, const LayoutPoint&) final;
-    void paintObject(PaintInfo&, const LayoutPoint&) final;
-    void paintBoxDecorations(PaintInfo&, const LayoutPoint&) final;
-    void paintMask(PaintInfo&, const LayoutPoint&) final;
     void layout() final;
     std::pair<LayoutUnit, LayoutUnit> computeIntrinsicLogicalWidths(TableIntrinsics) const;
     std::pair<LayoutUnit, LayoutUnit> computeIntrinsicLogicalWidths() const final;
     std::pair<LayoutUnit, LayoutUnit> computeIntrinsicKeywordLogicalWidths() const final;
-    void computeIntrinsicLogicalWidthContributions() override;
-    bool nodeAtPoint(const HitTestRequest&, HitTestResult&, const HitTestLocation& locationInContainer, const LayoutPoint& accumulatedOffset, HitTestAction) override;
+    std::pair<LayoutUnit, LayoutUnit> computeIntrinsicLogicalWidthContributions() override;
+    void constrainIntrinsicLogicalWidthContributionsByMinMax(LayoutUnit& minContentLogicalWidthContribution, LayoutUnit& maxContentLogicalWidthContribution) const final;
 
     std::optional<LayoutUnit> firstLineBaseline() const override;
     std::optional<LayoutUnit> lastLineBaseline() const override;
@@ -241,11 +242,11 @@ protected:
     void updateColumnCache() const;
     void invalidateCachedColumns();
 
-    void NODELETE invalidateCachedColumnOffsets();
+    NODELETE void invalidateCachedColumnOffsets();
     
     void updateLogicalWidth() final;
 
-    template<typename SizeType> LayoutUnit convertStyleLogicalWidthToComputedWidth(const SizeType& styleLogicalWidth, LayoutUnit availableWidth);
+    template<typename SizeType> LayoutUnit convertStyleLogicalWidthToComputedWidth(const SizeType& styleLogicalWidth, LayoutUnit availableWidth) const;
     template<typename SizeType> LayoutUnit convertStyleLogicalHeightToComputedHeight(const SizeType& styleLogicalHeight);
 
     LayoutRect overflowClipRect(const LayoutPoint& location, OverlayScrollbarSizeRelevancy = OverlayScrollbarSizeRelevancy::IgnoreOverlayScrollbarSize, PaintPhase = PaintPhase::BlockBackground) const final;
@@ -253,9 +254,9 @@ protected:
 
     void addOverflowFromInFlowChildren(OptionSet<ComputeOverflowOptions> = { }) final;
 
-    void adjustBorderBoxRectForPainting(LayoutRect&) override;
+    void adjustBorderBoxRectForPainting(LayoutRect&) const override;
 
-    void recalcCollapsedBorders();
+    void recalcCollapsedBordersForPainting() const;
     void recalcSections() const;
     enum class BottomCaptionLayoutPhase : bool { No, Yes };
     void layoutCaptions(BottomCaptionLayoutPhase = BottomCaptionLayoutPhase::No);
@@ -268,8 +269,13 @@ protected:
     mutable Vector<SingleThreadWeakPtr<RenderTableCaption>> m_captions;
     mutable Vector<SingleThreadWeakPtr<RenderTableCol>> m_columnRenderers;
 
+    struct EffectiveColumnRange {
+        unsigned firstEffectiveColumnIndex;
+        unsigned lastEffectiveColumnIndex;
+    };
+    EffectiveColumnRange effectiveColumnRange(const RenderTableCol&) const;
     unsigned effectiveIndexOfColumn(const RenderTableCol&) const;
-    using EffectiveColumnIndexMap = HashMap<SingleThreadWeakRef<const RenderTableCol>, unsigned>;
+    using EffectiveColumnIndexMap = HashMap<SingleThreadWeakRef<const RenderTableCol>, EffectiveColumnRange>;
     mutable EffectiveColumnIndexMap m_effectiveColumnIndexMap;
 
     mutable SingleThreadWeakPtr<RenderTableSection> m_head;
@@ -278,9 +284,10 @@ protected:
 
     std::unique_ptr<TableLayout> m_tableLayout;
 
-    CollapsedBorderValues m_collapsedBorders;
-    const CollapsedBorderValue* m_currentBorder { nullptr };
-    bool m_collapsedBordersValid : 1 { false };
+    mutable CollapsedBorderValues m_collapsedBorders;
+    mutable LayoutUnit m_maxCollapsedInnerBorderHalfFirstColumn;
+    mutable LayoutUnit m_maxCollapsedInnerBorderHalfLastColumn;
+    mutable bool m_collapsedBordersValid : 1 { false };
     bool m_collapsedEmptyBorderIsPresent : 1 { false };
 
     mutable bool m_hasColElements : 1 { false };
@@ -303,11 +310,20 @@ protected:
 
     LayoutUnit m_hSpacing;
     LayoutUnit m_vSpacing;
-    LayoutUnit m_borderStart;
-    LayoutUnit m_borderEnd;
     mutable LayoutUnit m_columnOffsetTop { -1 };
     mutable LayoutUnit m_columnOffsetHeight { -1 };
     unsigned m_recursiveSectionMovedWithPaginationLevel { 0 };
+
+private:
+    void setBorderSpacing(LayoutUnit horizontal, LayoutUnit vertical)
+    {
+        ASSERT(horizontal >= 0);
+        ASSERT(vertical >= 0);
+        m_hSpacing = horizontal;
+        m_vSpacing = vertical;
+    }
+    bool hasTableLayout() const { return !!m_tableLayout; }
+    void setTableLayout(std::unique_ptr<TableLayout>&&);
 };
 
 } // namespace WebCore

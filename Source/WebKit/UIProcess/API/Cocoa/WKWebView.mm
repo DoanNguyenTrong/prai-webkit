@@ -46,7 +46,7 @@
 #import "GlobalFindInPageState.h"
 #import "IconLoadingDelegate.h"
 #import "ImageAnalysisUtilities.h"
-#import "JavaScriptEvaluationResult.h"
+#import "JavaScriptEvaluationResultUIProcess.h"
 #import "LegacySessionStateCoding.h"
 #import "Logging.h"
 #import "MediaPlaybackState.h"
@@ -67,10 +67,13 @@
 #import "SafeBrowsingUtilities.h"
 #import "SessionStateCoding.h"
 #import "TextExtractionAssertionScope.h"
+#import "TextExtractionCache.h"
 #import "TextExtractionFilter.h"
 #import "TextExtractionURLCache.h"
 #import "UIDelegate.h"
 #import "UIKitUtilities.h"
+#import "UIRemoteObjectRegistry.h"
+#import "UserMediaPermissionRequestProxy.h"
 #import "VideoPresentationManagerProxy.h"
 #import "ViewGestureController.h"
 #import "WKAPICast.h"
@@ -146,6 +149,7 @@
 #import "_WKHitTestResultInternal.h"
 #import "_WKInputDelegate.h"
 #import "_WKInspectorInternal.h"
+#import "_WKMediaCapturePermissionPromptConfigurationInternal.h"
 #import "_WKPageLoadTimingInternal.h"
 #import "_WKRemoteObjectRegistryInternal.h"
 #import "_WKSessionStateInternal.h"
@@ -157,14 +161,17 @@
 #import "_WKTextManipulationDelegate.h"
 #import "_WKTextManipulationExclusionRule.h"
 #import "_WKTextManipulationItem.h"
+#import "_WKTextManipulationItemInternal.h"
 #import "_WKTextManipulationToken.h"
 #import "_WKTextPreview.h"
 #import "_WKTextRunInternal.h"
+#import "_WKTranslationDelegate.h"
 #import "_WKVisitedLinkStoreInternal.h"
 #import "_WKWarningView.h"
 #import <WebCore/AppHighlight.h>
 #import <WebCore/ArchiveError.h>
 #import <WebCore/AttributedString.h>
+#import <WebCore/CFDataSegment.h>
 #import <WebCore/ColorCocoa.h>
 #import <WebCore/ColorSerialization.h>
 #import <WebCore/ContentExtensionsBackend.h>
@@ -173,6 +180,7 @@
 #import <WebCore/ElementContext.h>
 #import <WebCore/ElementTargetingTypes.h>
 #import <WebCore/ExceptionCode.h>
+#import <WebCore/FontAttributes.h>
 #import <WebCore/ICUSearcher.h>
 #import <WebCore/ImageUtilities.h>
 #import <WebCore/JSDOMBinding.h>
@@ -180,6 +188,7 @@
 #import <WebCore/LegacySchemeRegistry.h>
 #import <WebCore/MIMETypeRegistry.h>
 #import <WebCore/MarkupExclusionRule.h>
+#import <WebCore/NodeHTMLConverter.h>
 #import <WebCore/PageColorSampler.h>
 #import <WebCore/Pagination.h>
 #import <WebCore/Permissions.h>
@@ -194,11 +203,13 @@
 #import <WebCore/TextManipulationController.h>
 #import <WebCore/TextManipulationItem.h>
 #import <WebCore/ViewportArguments.h>
+#import <WebCore/ViewportProximityInfo.h>
 #import <WebCore/WebCoreObjCExtras.h>
 #import <WebCore/WebCorePersistentCoders.h>
 #import <WebCore/WebViewVisualIdentificationOverlay.h>
 #import <WebCore/WritingMode.h>
 #import <wtf/BlockPtr.h>
+#import <wtf/Borrow.h>
 #import <wtf/Box.h>
 #import <wtf/CallbackAggregator.h>
 #import <wtf/HashMap.h>
@@ -240,8 +251,8 @@
 #import <WebCore/ExceptionData.h>
 #endif
 
-#if ENABLE(SCREEN_TIME)
-#import <pal/cocoa/ScreenTimeSoftLink.h>
+#if ENABLE(IMAGE_ELEMENT_IMMERSIVE) && HAVE(PANORAMA_ENVIRONMENT)
+#import "WKPanoramaEnvironmentView.h"
 #endif
 
 #if PLATFORM(IOS_FAMILY)
@@ -250,6 +261,7 @@
 #import "RemoteScrollingCoordinatorProxy.h"
 #import "UIKitSPI.h"
 #import "WKContentViewInteraction.h"
+#import "WKFormSelectPicker.h"
 #import "WKScrollView.h"
 #import "WKWebViewContentProviderRegistry.h"
 #import "WKWebViewIOS.h"
@@ -272,6 +284,10 @@
 #import "WKViewInternal.h"
 #import <WebCore/ColorMac.h>
 #import <pal/spi/mac/NSViewSPI.h>
+#endif
+
+#if ENABLE(SCREEN_TIME)
+#import <pal/cocoa/ScreenTimeSoftLink.h>
 #endif
 
 #import "WebKitSwiftSoftLink.h"
@@ -300,12 +316,30 @@ static RetainPtr<NSError> unknownError()
     return adoptNS([[NSError alloc] initWithDomain:WKErrorDomain code:WKErrorUnknown userInfo:nil]);
 }
 
+#if PLATFORM(MAC) || HAVE(UIKIT_WITH_MOUSE_SUPPORT)
+static RetainPtr<NSError> nsErrorFromHitTestAtPointError(WebKit::HitTestAtPointError error)
+{
+    switch (error) {
+    case WebKit::HitTestAtPointError::FrameNotFound:
+        return createNSError(WKErrorJavaScriptInvalidFrameTarget);
+    case WebKit::HitTestAtPointError::WebViewInvalidated:
+        return createNSError(WKErrorWebViewInvalidated);
+    case WebKit::HitTestAtPointError::WebContentProcessTerminated:
+        return createNSError(WKErrorWebContentProcessTerminated);
+    case WebKit::HitTestAtPointError::Unknown:
+        return createNSError(WKErrorUnknown);
+    }
+    ASSERT_NOT_REACHED();
+    return createNSError(WKErrorUnknown);
+}
+#endif
+
 RetainPtr<NSError> nsErrorFromExceptionDetails(const std::optional<WebCore::ExceptionDetails>& details)
 {
     if (!details)
         return createNSError(WKErrorJavaScriptResultTypeIsUnsupported);
 
-    auto userInfo = adoptNS([[NSMutableDictionary alloc] init]);
+    RetainPtr userInfo = adoptNS([[NSMutableDictionary alloc] init]);
 
     WKErrorCode errorCode;
     switch (details->type) {
@@ -326,7 +360,7 @@ RetainPtr<NSError> nsErrorFromExceptionDetails(const std::optional<WebCore::Exce
     [userInfo setObject:RetainPtr { @(details->columnNumber) }.get() forKey:_WKJavaScriptExceptionColumnNumberErrorKey];
 
     if (!details->sourceURL.isEmpty()) {
-        if (RetainPtr url = URL(details->sourceURL).createNSURL())
+        if (RetainPtr url = URL(details->sourceURL.impl()).createNSURL())
             [userInfo setObject:url.get() forKey:_WKJavaScriptExceptionSourceURLErrorKey];
     }
 
@@ -345,7 +379,7 @@ RetainPtr<NSError> nsErrorFromExceptionDetails(const std::optional<WebCore::Exce
 WK_OBJECT_DISABLE_DISABLE_KVC_IVAR_ACCESS;
 
 #if ENABLE(WEB_AUTHN)
-- (void)_showDigitalCredentialsChooser:(const WebCore::DigitalCredentialsRequestData&)requestData completionHandler:(WTF::CompletionHandler<void(Expected<WebCore::DigitalCredentialsResponseData, WebCore::ExceptionData>&&)>&&)completionHandler
+- (void)_showDigitalCredentialsChooser:(const WebCore::DigitalCredentialsRequestData&)requestData completionHandler:(WTF::CompletionHandler<void(std::expected<WebCore::DigitalCredentialsResponseData, WebCore::ExceptionData>&&)>&&)completionHandler
 {
     LOG(DigitalCredentials, "Did not show digital credentials chooser because it is not implemented.");
     completionHandler(makeUnexpected(WebCore::ExceptionData { WebCore::ExceptionCode::NotSupportedError, "Digital credentials chooser not implemented."_s }));
@@ -378,7 +412,7 @@ static bool shouldAllowPictureInPictureMediaPlayback()
 
 #endif // PLATFORM(IOS_FAMILY)
 
-SUPPRESS_NODELETE static bool NODELETE shouldRequireUserGestureToLoadVideo()
+NODELETE SUPPRESS_NODELETE static bool shouldRequireUserGestureToLoadVideo()
 {
 #if PLATFORM(IOS_FAMILY)
     static bool shouldRequireUserGestureToLoadVideo = linkedOnOrAfterSDKWithBehavior(SDKAlignedBehavior::RequiresUserGestureToLoadVideo);
@@ -394,7 +428,7 @@ static bool shouldRestrictBaseURLSchemes()
     return shouldRestrictBaseURLSchemes;
 }
 
-static WebCore::RectEdges<bool> NODELETE toRectEdges(_WKRectEdge edges)
+NODELETE static WebCore::RectEdges<bool> toRectEdges(_WKRectEdge edges)
 {
     return {
         static_cast<bool>(edges & _WKRectEdgeTop),
@@ -405,7 +439,7 @@ static WebCore::RectEdges<bool> NODELETE toRectEdges(_WKRectEdge edges)
 }
 
 #if PLATFORM(MAC)
-static uint32_t NODELETE convertUserInterfaceDirectionPolicy(WKUserInterfaceDirectionPolicy policy)
+NODELETE static uint32_t convertUserInterfaceDirectionPolicy(WKUserInterfaceDirectionPolicy policy)
 {
     switch (policy) {
     case WKUserInterfaceDirectionPolicyContent:
@@ -416,7 +450,7 @@ static uint32_t NODELETE convertUserInterfaceDirectionPolicy(WKUserInterfaceDire
     return static_cast<uint32_t>(WebCore::UserInterfaceDirectionPolicy::Content);
 }
 
-static uint32_t NODELETE convertSystemLayoutDirection(NSUserInterfaceLayoutDirection direction)
+NODELETE static uint32_t convertSystemLayoutDirection(NSUserInterfaceLayoutDirection direction)
 {
     switch (direction) {
     case NSUserInterfaceLayoutDirectionLeftToRight:
@@ -439,7 +473,7 @@ static uint32_t NODELETE convertSystemLayoutDirection(NSUserInterfaceLayoutDirec
     if (!PAL::isScreenTimeFrameworkAvailable())
         return;
 
-    if (!_page->preferences().screenTimeEnabled() || !_page->mainFrame() || !_page->mainFrame()->url().protocolIsInHTTPFamily())
+    if (!protect(_page->preferences())->screenTimeEnabled() || !_page->mainFrame() || !_page->mainFrame()->url().protocolIsInHTTPFamily())
         return;
 
     if (!_screenTimeConfigurationObserver) {
@@ -641,6 +675,7 @@ static void addBrowsingContextControllerMethodStubsIfNeeded()
     [self _setupPageConfiguration:pageConfiguration withPool:processPool.get()];
 
     _usePlatformFindUI = YES;
+    _enabledSystemBackgroundColorExtensionEdges = _WKRectEdgeLeft | _WKRectEdgeRight;
 
 #if ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS)
     _adjustedColorExtensionsForBannerViewOverlaysEnablement = WebKit::AdjustedColorExtensionsForBannerViewOverlaysEnablement::EnabledIfHorizontalBannerViewPresent;
@@ -653,7 +688,6 @@ static void addBrowsingContextControllerMethodStubsIfNeeded()
     _findInteractionEnabled = NO;
     _needsToPresentLockdownModeMessage = YES;
     _allowsMagnification = YES;
-    _avoidsUnsafeArea = YES;
 
     auto fastClickingEnabled = []() {
         if (NSNumber *enabledValue = [[NSUserDefaults standardUserDefaults] objectForKey:@"WebKitFastClickingDisabled"])
@@ -739,6 +773,7 @@ static void addBrowsingContextControllerMethodStubsIfNeeded()
 #endif
 
 #if HAVE(APPKIT_GESTURES_SUPPORT)
+    _impl->setUpGestureController();
     _impl->addTextSelectionManager();
 #endif
 }
@@ -832,7 +867,7 @@ static void addBrowsingContextControllerMethodStubsIfNeeded()
     preferences->setAttachmentElementEnabled(!![_configuration _attachmentElementEnabled]);
     preferences->setAttachmentWideLayoutEnabled(!![_configuration _attachmentWideLayoutEnabled]);
 
-#if ENABLE(DATA_DETECTION) && PLATFORM(IOS_FAMILY)
+#if ENABLE(DATA_DETECTION)
     preferences->setDataDetectorTypes(fromWKDataDetectorTypes([_configuration dataDetectorTypes]).toRaw());
 #endif
 #if ENABLE(WIRELESS_PLAYBACK_TARGET)
@@ -882,6 +917,10 @@ static void addBrowsingContextControllerMethodStubsIfNeeded()
     preferences->setAllowTestOnlyIPC(!![_configuration _allowTestOnlyIPC]);
     preferences->setUsesSingleWebProcess(pool.usesSingleWebProcess());
 
+#if PLATFORM(IOS)
+    preferences->setFullscreenSafeAreaQuirkEnabled(PAL::currentUserInterfaceIdiomIsSmallScreen() && WTF::processHasEntitlement("com.apple.developer.web-browser"_s));
+#endif
+
     preferences->endBatchingUpdates();
 
 #if PLATFORM(APPLETV)
@@ -907,7 +946,7 @@ static void addBrowsingContextControllerMethodStubsIfNeeded()
     if (!(self = [super initWithCoder:coder]))
         return nil;
 
-    RetainPtr configuration = [coder decodeObjectOfClass:[WKWebViewConfiguration class] forKey:@"configuration"];
+    RetainPtr configuration = checked_objc_cast<WKWebViewConfiguration>([coder decodeObjectOfClass:[WKWebViewConfiguration class] forKey:@"configuration"]);
     [self _initializeWithConfiguration:configuration.get()];
 
     self.allowsBackForwardNavigationGestures = [coder decodeBoolForKey:@"allowsBackForwardNavigationGestures"];
@@ -995,6 +1034,9 @@ static void addBrowsingContextControllerMethodStubsIfNeeded()
 {
     if ([key isEqualToString:@"serverTrust"])
         return (__bridge id)[self serverTrust];
+
+    if ([key isEqualToString:@"qualifiedServerTrust"])
+        return (__bridge id)[self qualifiedServerTrust];
 
     return [super valueForUndefinedKey:key];
 }
@@ -1141,7 +1183,7 @@ static void addBrowsingContextControllerMethodStubsIfNeeded()
     [unarchiver setDecodingFailurePolicy:NSDecodingFailurePolicyRaiseException];
     RetainPtr dictionary = [unarchiver decodeObjectOfClasses:[NSSet setWithObjects:[NSDictionary class], [NSArray class], [NSString class], [NSNumber class], [NSData class], [NSURL class], [NSURLRequest class], nil] forKey:@"NSKeyedArchiveRootObjectKey"];
     [unarchiver finishDecoding];
-    RetainPtr path = [dictionary objectForKey:@"NSURLSessionResumeInfoLocalPath"];
+    RetainPtr path = dynamic_objc_cast<NSString>([dictionary objectForKey:@"NSURLSessionResumeInfoLocalPath"]);
 
     if (!path)
         [NSException raise:NSInvalidArgumentException format:@"Invalid resume data"];
@@ -1200,6 +1242,11 @@ static void addBrowsingContextControllerMethodStubsIfNeeded()
     return _page->pageLoadState().certificateInfo().trust().get();
 }
 
+- (SecTrustRef)qualifiedServerTrust
+{
+    return _page->pageLoadState().qualifiedServerTrust().trust();
+}
+
 - (void)_didAccessBackForwardList
 {
     BOOL oldValue = _didAccessBackForwardList;
@@ -1229,8 +1276,6 @@ static void addBrowsingContextControllerMethodStubsIfNeeded()
 {
     THROW_IF_SUSPENDED;
     [self _didAccessBackForwardList];
-    if (self._safeBrowsingWarning)
-        return [self reload];
     return wrapper(_page->goBack()).autorelease();
 }
 
@@ -1279,6 +1324,29 @@ static void addBrowsingContextControllerMethodStubsIfNeeded()
 {
     THROW_IF_SUSPENDED;
     [self _evaluateJavaScript:javaScriptString asAsyncFunction:YES withSourceURL:nil withArguments:arguments forceUserGesture:YES inFrame:frame inWorld:contentWorld completionHandler:completionHandler];
+}
+
+- (void)hitTestAtPoint:(CGPoint)point inCoordinateSpaceOfFrame:(WKFrameInfo *)frame inContentWorld:(WKContentWorld *)contentWorld completionHandler:(void (^)(WKHitTestResult *, NSError *))completionHandler
+{
+    THROW_IF_SUSPENDED;
+#if PLATFORM(MAC) || HAVE(UIKIT_WITH_MOUSE_SUPPORT)
+    RefPtr mainFrame = _page->mainFrame();
+    if (!frame && !mainFrame)
+        return completionHandler(nil, nsErrorFromHitTestAtPointError(WebKit::HitTestAtPointError::FrameNotFound).get());
+    _page->hitTestAtPoint(frame ? frame->_frameInfo->frameInfoData().frameID : mainFrame->frameID(), point, protect(contentWorld ? *contentWorld->_contentWorld : API::ContentWorld::pageContentWorldSingleton()), [completionHandler = makeBlockPtr(completionHandler), page = WeakPtr { _page.get() }](auto&& jsHandleInfo, auto&& hitTestResultData) mutable {
+        if (!jsHandleInfo)
+            return completionHandler(nil, nsErrorFromHitTestAtPointError(jsHandleInfo.error()).get());
+        if (!*jsHandleInfo)
+            return completionHandler(nil, nil);
+        RefPtr protectedPage = page.get();
+        completionHandler(wrapper(API::HitTestResult::create(hitTestResultData, protectedPage.get(), API::JSHandle::create(WTF::move(**jsHandleInfo)))).get(), nil);
+    });
+#else
+    UNUSED_PARAM(point);
+    UNUSED_PARAM(frame);
+    UNUSED_PARAM(contentWorld);
+    completionHandler(nil, unknownError().get());
+#endif
 }
 
 static bool validateArgument(id argument)
@@ -1384,7 +1452,7 @@ static bool validateArgument(id argument)
     _page->resumeAllMediaPlayback(makeBlockPtr(completionHandler));
 }
 
-static WKMediaPlaybackState NODELETE toWKMediaPlaybackState(WebKit::MediaPlaybackState mediaPlaybackState)
+NODELETE static WKMediaPlaybackState toWKMediaPlaybackState(WebKit::MediaPlaybackState mediaPlaybackState)
 {
     switch (mediaPlaybackState) {
     case WebKit::MediaPlaybackState::NoMediaPlayback:
@@ -1438,6 +1506,20 @@ static WKMediaPlaybackState NODELETE toWKMediaPlaybackState(WebKit::MediaPlaybac
     return WKMediaCaptureStateNone;
 }
 
+- (WKGeolocationUsageState)geolocationUsageState
+{
+    switch (_page->geolocationUsageState()) {
+    case WebKit::GeolocationUsageState::None:
+        return WKGeolocationUsageStateNone;
+    case WebKit::GeolocationUsageState::Active:
+        return WKGeolocationUsageStateActive;
+    case WebKit::GeolocationUsageState::Recent:
+        return WKGeolocationUsageStateRecent;
+    }
+    ASSERT_NOT_REACHED();
+    return WKGeolocationUsageStateNone;
+}
+
 - (void)setMicrophoneCaptureState:(WKMediaCaptureState)state completionHandler:(void (^)(void))completionHandler
 {
     THROW_IF_SUSPENDED;
@@ -1457,7 +1539,7 @@ static WKMediaPlaybackState NODELETE toWKMediaPlaybackState(WebKit::MediaPlaybac
         mutedState.add(WebCore::MediaProducerMutedState::AudioCaptureIsMuted);
     _page->setMuted(mutedState, WebKit::WebPageProxy::FromApplication::Yes, [completionHandler = makeBlockPtr(completionHandler)] {
         completionHandler();
-    });
+    }, WebCore::MediaProducerMutedState::AudioCaptureIsMuted);
 }
 
 - (void)setCameraCaptureState:(WKMediaCaptureState)state completionHandler:(void (^)(void))completionHandler
@@ -1479,13 +1561,29 @@ static WKMediaPlaybackState NODELETE toWKMediaPlaybackState(WebKit::MediaPlaybac
         mutedState.add(WebCore::MediaProducerMutedState::VideoCaptureIsMuted);
     _page->setMuted(mutedState, WebKit::WebPageProxy::FromApplication::Yes, [completionHandler = makeBlockPtr(completionHandler)] {
         completionHandler();
-    });
+    }, WebCore::MediaProducerMutedState::VideoCaptureIsMuted);
 }
 
 - (void)_evaluateJavaScript:(NSString *)javaScriptString asAsyncFunction:(BOOL)asAsyncFunction withSourceURL:(NSURL *)sourceURL withArguments:(NSDictionary<NSString *, id> *)arguments forceUserGesture:(BOOL)forceUserGesture inFrame:(WKFrameInfo *)frame inWorld:(WKContentWorld *)world completionHandler:(void (^)(id, NSError *))completionHandler
 {
     THROW_IF_SUSPENDED;
     auto handler = adoptNS([completionHandler copy]);
+
+    std::optional<WebCore::FrameIdentifier> frameID;
+    if (frame && frame._handle && frame._handle._frameHandle.frameID())
+        frameID = frame._handle._frameHandle.frameID();
+
+    // Skip walking the arguments when the target frame is already gone.
+    if (frameID && !WebKit::WebFrameProxy::webFrame(frameID)) {
+        if (handler) {
+            auto error = nsErrorFromExceptionDetails(WebCore::ExceptionDetails { "Unable to execute JavaScript: Target frame could not be found in the page"_s, 0, 0, WebCore::ExceptionDetails::Type::InvalidTargetFrame });
+            RunLoop::mainSingleton().dispatch([handler, error] {
+                auto rawHandler = (void (^)(id, NSError *))handler.get();
+                rawHandler(nil, error.get());
+            });
+        }
+        return;
+    }
 
     std::optional<Vector<std::pair<String, WebKit::JavaScriptEvaluationResult>>> argumentsMap;
     if (asAsyncFunction)
@@ -1500,7 +1598,7 @@ static WKMediaPlaybackState NODELETE toWKMediaPlaybackState(WebKit::MediaPlaybac
         }
 
         RetainPtr<id> value = [arguments objectForKey:keyString.get()];
-        auto serializedValue = WebKit::JavaScriptEvaluationResult::extract(value.get());
+        auto serializedValue = WebKit::extractJavaScriptEvaluationResult(value.get());
         if (!serializedValue) {
             errorMessage = @"Function argument values must be one of the following types, or contain only the following types: NSNumber, NSNull, NSDate, NSString, NSArray, and NSDictionary";
             break;
@@ -1524,10 +1622,6 @@ static WKMediaPlaybackState NODELETE toWKMediaPlaybackState(WebKit::MediaPlaybac
         return;
     }
     
-    std::optional<WebCore::FrameIdentifier> frameID;
-    if (frame && frame._handle && frame._handle->_frameHandle->frameID())
-        frameID = frame._handle->_frameHandle->frameID();
-
     auto removeTransientActivation = !_dontResetTransientActivationAfterRunJavaScript && WebKit::shouldEvaluateJavaScriptWithoutTransientActivation() ? WebCore::RemoveTransientActivation::Yes : WebCore::RemoveTransientActivation::No;
 
     std::optional<IPC::TransferString> scriptString;
@@ -1561,7 +1655,7 @@ static WKMediaPlaybackState NODELETE toWKMediaPlaybackState(WebKit::MediaPlaybac
         auto rawHandler = (void (^)(id, NSError *))handler.get();
         if (!result)
             return rawHandler(nil, nsErrorFromExceptionDetails(result.error()).get());
-        rawHandler(result->toID().get(), nil);
+        rawHandler(WebKit::toID(WTF::move(*result)).get(), nil);
     });
 }
 
@@ -1948,15 +2042,34 @@ inline OptionSet<WebKit::FindOptions> toFindOptions(WKFindConfiguration *configu
 
 #endif // PLATFORM(MAC)
 
-#if USE(APPLE_INTERNAL_SDK)
-#import <WebKitAdditions/WKWebViewAdditions.mm>
-#endif
-
 #pragma mark - macOS/iOS internal
 
 - (NSString *)_nameForVisualIdentificationOverlay
 {
     return @"WKWebView";
+}
+
+- (void)_translateAccessibilityAnnouncementStrings:(NSArray<NSString *> *)strings targetLocaleIdentifier:(NSString *)targetLocaleIdentifier completionHandler:(CompletionHandler<void(Vector<String>&&)>&&)completionHandler
+{
+    RetainPtr delegate = [self _translationDelegate];
+    if (![delegate respondsToSelector:@selector(_webView:translateAccessibilityAnnouncementStrings:targetLocaleIdentifier:completionHandler:)])
+        return completionHandler({ });
+
+    auto checker = WebKit::CompletionHandlerCallChecker::create(delegate.get(), @selector(_webView:translateAccessibilityAnnouncementStrings:targetLocaleIdentifier:completionHandler:));
+
+    // A client that releases the handler without calling it must not be fatal here. If that happens,
+    // rather than crashing, use a finalizer to reply as if no translation were available.
+    auto handler = CompletionHandlerWithFinalizer<void(Vector<String>&&)>(WTF::move(completionHandler), [checker = checker.copyRef()](Function<void(Vector<String>&&)>& function) mutable {
+        checker->didCallCompletionHandler();
+        function({ });
+    });
+
+    [delegate _webView:self translateAccessibilityAnnouncementStrings:strings targetLocaleIdentifier:targetLocaleIdentifier completionHandler:makeBlockPtr([handler = WTF::move(handler), checker = WTF::move(checker)](NSArray<NSString *> *translatedStrings) mutable {
+        if (checker->completionHandlerHasBeenCalled())
+            return;
+        checker->didCallCompletionHandler();
+        handler(makeVector<String>(translatedStrings));
+    }).get()];
 }
 
 - (void)_showWarningView:(const WebKit::BrowsingWarning&)warning completionHandler:(CompletionHandler<void(Variant<WebKit::ContinueUnsafeLoad, URL>&&)>&&)completionHandler
@@ -2121,10 +2234,13 @@ inline OptionSet<WebKit::FindOptions> toFindOptions(WKFindConfiguration *configu
 #if PLATFORM(IOS_FAMILY)
     if (_overriddenLayoutParameters)
         return;
-#endif
 
+    [self _dispatchSetMinimumUnobscuredSize:minimumUnobscuredSize];
+    [self _dispatchSetMaximumUnobscuredSize:maximumUnobscuredSize];
+#else
     _page->setMinimumUnobscuredSize(minimumUnobscuredSize);
     _page->setMaximumUnobscuredSize(maximumUnobscuredSize);
+#endif
 }
 
 #if PLATFORM(MAC) && HAVE(NSWINDOW_SNAPSHOT_READINESS_HANDLER)
@@ -2165,23 +2281,88 @@ inline OptionSet<WebKit::FindOptions> toFindOptions(WKFindConfiguration *configu
 
 - (void)_presentImmersiveElement:(const WebCore::LayerHostingContextIdentifier)contextID frameInfo:(WKFrameInfo *)frameInfo completion:(CompletionHandler<void(bool)>&&)completion
 {
+    RetainPtr environment = adoptNS([[WKImmersiveEnvironment alloc] _initWithContextID:contextID processIdentifier:[self _webProcessIdentifier] frameInfo:frameInfo]);
+    [self _presentImmersiveEnvironment:environment.get() completion:WTF::move(completion)];
+}
+
+#if ENABLE(IMAGE_ELEMENT_IMMERSIVE)
+- (void)_presentImmersiveImageElement:(CGImageRef)image focalLengthIn35mm:(NSNumber *)focalLengthIn35mm frameInfo:(WKFrameInfo *)frameInfo completion:(CompletionHandler<void(bool)>&&)completion
+{
+    RetainPtr environment = adoptNS([[WKImmersiveEnvironment alloc] _initWithImage:image focalLengthIn35mm:focalLengthIn35mm frameInfo:frameInfo]);
+    [self _presentImmersiveEnvironment:environment.get() completion:WTF::move(completion)];
+}
+#endif
+
+- (void)_setCurrentImmersiveEnvironment:(WKImmersiveEnvironment *)environment
+{
+    RetainPtr previous = std::exchange(_currentImmersiveEnvironment, environment);
+#if ENABLE(IMAGE_ELEMENT_IMMERSIVE) && HAVE(PANORAMA_ENVIRONMENT)
+    if (previous != environment)
+        [previous _cancelPanoramaPreparation];
+#endif
+}
+
+- (void)_presentImmersiveEnvironment:(WKImmersiveEnvironment *)environment completion:(CompletionHandler<void(bool)>&&)completion
+{
     id<WKImmersiveEnvironmentDelegate> immersiveEnvironmentDelegate = self.immersiveEnvironmentDelegate;
     if (!immersiveEnvironmentDelegate) {
         completion(false);
         return;
     }
 
-    RetainPtr environment = adoptNS([[WKImmersiveEnvironment alloc] _initWithContextID:contextID processIdentifier:[self _webProcessIdentifier] frameInfo:frameInfo]);
-    _currentImmersiveEnvironment = environment;
+    [self _setCurrentImmersiveEnvironment:environment];
 
-    [immersiveEnvironmentDelegate webView:self presentImmersiveEnvironment:environment.get() completionHandler:makeBlockPtr([weakSelf = WeakObjCPtr<WKWebView>(self), completion = WTF::move(completion)](NSError *error) mutable {
-        if (error) {
-            if (RetainPtr retainedSelf = weakSelf.get())
-                retainedSelf->_currentImmersiveEnvironment = nil;
+#if ENABLE(IMAGE_ELEMENT_IMMERSIVE) && HAVE(PANORAMA_ENVIRONMENT)
+    if (environment._immersiveImage)
+        [environment _startPanoramaPreparation];
+#endif
+
+    [immersiveEnvironmentDelegate webView:self presentImmersiveEnvironment:environment completionHandler:makeBlockPtr([weakSelf = WeakObjCPtr<WKWebView>(self), weakEnvironment = WeakObjCPtr<WKImmersiveEnvironment>(environment), completion = WTF::move(completion)](NSError *error) mutable {
+        RetainPtr strongSelf = weakSelf.get();
+        RetainPtr strongEnvironment = weakEnvironment.get();
+        if (!strongSelf || !strongEnvironment || strongSelf->_currentImmersiveEnvironment != strongEnvironment) {
+            completion(!error && strongSelf && strongSelf->_currentImmersiveEnvironment);
+            return;
         }
-        completion(!error);
+
+        if (error) {
+            [strongSelf _setCurrentImmersiveEnvironment:nil];
+            completion(false);
+            return;
+        }
+
+#if ENABLE(IMAGE_ELEMENT_IMMERSIVE) && HAVE(PANORAMA_ENVIRONMENT)
+        if (strongEnvironment.get()._immersiveImage) {
+            [strongSelf _completeImmersivePanoramaPresentation:strongEnvironment.get() completion:WTF::move(completion)];
+            return;
+        }
+#endif
+        completion(true);
     }).get()];
 }
+
+#if ENABLE(IMAGE_ELEMENT_IMMERSIVE) && HAVE(PANORAMA_ENVIRONMENT)
+- (void)_completeImmersivePanoramaPresentation:(WKImmersiveEnvironment *)environment completion:(CompletionHandler<void(bool)>&&)completion
+{
+    [environment _preparePanoramaWithCompletionHandler:makeBlockPtr([weakSelf = WeakObjCPtr<WKWebView>(self), weakEnvironment = WeakObjCPtr<WKImmersiveEnvironment>(environment), completion = WTF::move(completion)](BOOL isReady) mutable {
+        RetainPtr strongSelf = weakSelf.get();
+        RetainPtr strongEnvironment = weakEnvironment.get();
+        if (!strongSelf || !strongEnvironment || strongSelf->_currentImmersiveEnvironment != strongEnvironment) {
+            completion(strongSelf && strongSelf->_currentImmersiveEnvironment);
+            return;
+        }
+
+        if (isReady) {
+            completion(true);
+            return;
+        }
+
+        [strongSelf _dismissImmersiveElement:[completion = WTF::move(completion)] mutable {
+            completion(false);
+        }];
+    }).get()];
+}
+#endif
 
 - (void)_dismissImmersiveElement:(CompletionHandler<void()>&&)completion
 {
@@ -2191,13 +2372,15 @@ inline OptionSet<WebKit::FindOptions> toFindOptions(WKFindConfiguration *configu
         return;
     }
 
-    RetainPtr environment = std::exchange(_currentImmersiveEnvironment, nil);
+    RetainPtr environment = _currentImmersiveEnvironment;
     if (!environment) {
         completion();
         return;
     }
 
-    [immersiveEnvironmentDelegate webView:self dismissImmersiveEnvironment:environment.get() completionHandler:makeBlockPtr([completion = WTF::move(completion)]() mutable {
+    [self _setCurrentImmersiveEnvironment:nil];
+
+    [immersiveEnvironmentDelegate webView:self dismissImmersiveEnvironment:environment.get() completionHandler:makeBlockPtr([completion = WTF::move(completion)] mutable {
         completion();
     }).get()];
 }
@@ -2227,6 +2410,22 @@ inline OptionSet<WebKit::FindOptions> toFindOptions(WKFindConfiguration *configu
 }
 
 #endif // ENABLE(ATTACHMENT_ELEMENT)
+
+- (void)_insertAttachmentWithFileWrapperAsync:(NSFileWrapper *)fileWrapper contentType:(NSString *)contentType completion:(void(^)(_WKAttachment *))completionHandler
+{
+    THROW_IF_SUSPENDED;
+#if ENABLE(ATTACHMENT_ELEMENT)
+    String identifier = createVersion4UUIDString();
+    auto attachment = API::Attachment::create(identifier, *_page);
+    attachment->setFileWrapperAndUpdateContentType(fileWrapper, contentType);
+    _page->insertAttachment(attachment.copyRef(), [attachment, capturedHandler = makeBlockPtr(completionHandler)] {
+        if (capturedHandler)
+            capturedHandler(wrapper(attachment));
+    });
+#else
+    capturedHandler(nil);
+#endif
+}
 
 - (id <_WKAppHighlightDelegate>)_appHighlightDelegate
 {
@@ -2271,7 +2470,7 @@ inline OptionSet<WebKit::FindOptions> toFindOptions(WKFindConfiguration *configu
     return toAPI(_page.get());
 }
 
-- (NakedPtr<WebKit::WebPageProxy>)_page
+- (WebKit::WebPageProxy*)_page
 {
     return _page.get();
 }
@@ -2307,7 +2506,8 @@ inline OptionSet<WebKit::FindOptions> toFindOptions(WKFindConfiguration *configu
 
     bool allowTransparentBackground = pdfConfiguration && pdfConfiguration.allowTransparentBackground;
 
-    _page->drawToPDF(floatRect, allowTransparentBackground, [handler = makeBlockPtr(completionHandler)](RefPtr<WebCore::SharedBuffer>&& pdfData) {
+    _page->drawToPDF(floatRect, allowTransparentBackground, [handler = makeBlockPtr(completionHandler)](RefPtr<WebCore::SharedBuffer>&& pdfDataMoveIn) {
+        const RefPtr pdfData = WTF::move(pdfDataMoveIn);
         if (!pdfData || pdfData->isEmpty()) {
             handler(nil, createNSError(WKErrorUnknown).get());
             return;
@@ -2349,7 +2549,7 @@ static RetainPtr<NSDictionary> dictionaryRepresentationForEditorState(const WebK
     };
 }
 
-static NSTextAlignment NODELETE nsTextAlignment(WebKit::TextAlignment alignment)
+NODELETE static NSTextAlignment nsTextAlignment(WebKit::TextAlignment alignment)
 {
     switch (alignment) {
     case WebKit::TextAlignment::Natural:
@@ -2367,7 +2567,7 @@ static NSTextAlignment NODELETE nsTextAlignment(WebKit::TextAlignment alignment)
     return NSTextAlignmentNatural;
 }
 
-static _WKSelectionAttributes NODELETE selectionAttributes(const WebKit::EditorState& editorState, _WKSelectionAttributes previousAttributes)
+NODELETE static _WKSelectionAttributes selectionAttributes(const WebKit::EditorState& editorState, _WKSelectionAttributes previousAttributes)
 {
     switch (editorState.selectionType) {
     case WebCore::SelectionType::None:
@@ -2596,8 +2796,6 @@ static _WKSelectionAttributes NODELETE selectionAttributes(const WebKit::EditorS
 }
 #endif
 
-#if (USE(APPLE_INTERNAL_SDK) || (!PLATFORM(WATCHOS) && !PLATFORM(APPLETV))) || ENABLE(WRITING_TOOLS)
-
 std::optional<WebCore::JSHandleIdentifier> WebKit::jsHandleIdentifierInFrame(const WebKit::WebFrameProxy& frame, _WKJSHandle *nodeHandle)
 {
     if (!nodeHandle)
@@ -2611,8 +2809,6 @@ std::optional<WebCore::JSHandleIdentifier> WebKit::jsHandleIdentifierInFrame(con
 
     return std::nullopt;
 }
-
-#endif // (USE(APPLE_INTERNAL_SDK) || (!PLATFORM(WATCHOS) && !PLATFORM(APPLETV))) || ENABLE(WRITING_TOOLS)
 
 #if ENABLE(WRITING_TOOLS)
 
@@ -2664,21 +2860,25 @@ std::optional<WebCore::JSHandleIdentifier> WebKit::jsHandleIdentifierInFrame(con
         webSession->isForProofreadingReview = WebCore::WritingTools::IsForProofreadingReview::Yes;
 
     Vector<WebCore::JSHandleIdentifier> preservedNodeIdentifiers;
-    if (RefPtr mainFrame = _page->mainFrame()) {
-        for (_WKJSHandle *handle in _writingToolsPreservedNodes.get()) {
-            if (auto identifier = WebKit::jsHandleIdentifierInFrame(*mainFrame, handle))
+    RefPtr sessionFrame = _page->focusedOrMainFrame();
+    if (sessionFrame) {
+        // FIXME: Remove the suppression once https://github.com/llvm/llvm-project/pull/230818 is deployed (rdar://189710680).
+        for (SUPPRESS_UNRETAINED_LOCAL _WKJSHandle *handle in _writingToolsPreservedNodes.get()) {
+            if (auto identifier = WebKit::jsHandleIdentifierInFrame(*sessionFrame, handle))
                 preservedNodeIdentifiers.append(WTF::move(*identifier));
         }
     }
 
     _page->willBeginWritingToolsSession(webSession, WTF::move(preservedNodeIdentifiers), [completion = makeBlockPtr(completion)](const auto& contextData) {
         auto contexts = [NSMutableArray arrayWithCapacity:contextData.size()];
-        for (auto& context : contextData) {
+        for (auto& context : borrow(contextData)) {
             auto platformContext = WebKit::convertToPlatformContext(context);
             [contexts addObject:platformContext.get()];
         }
         completion(contexts);
     });
+
+    ASSERT(!webSession || _page->writingToolsSessionFrame() == sessionFrame.get());
 }
 
 - (void)willBeginWritingToolsSession:(WTSession *)session requestContexts:(void (^)(NSArray<WTContext *> *))completion
@@ -2826,8 +3026,9 @@ std::optional<WebCore::JSHandleIdentifier> WebKit::jsHandleIdentifierInFrame(con
         return;
     }
     if (!_intelligenceTextEffectCoordinator) {
+        bool hasPendingTextAnimations = _writingToolsTextReplacementsFinished && _partialIntelligenceTextAnimationCount;
         _page->setWritingToolsActive(false);
-        _page->didEndWritingToolsSession(*webSession, accepted);
+        _page->didEndWritingToolsSession(*webSession, accepted, hasPendingTextAnimations);
         return;
     }
 
@@ -3002,20 +3203,14 @@ std::optional<WebCore::JSHandleIdentifier> WebKit::jsHandleIdentifierInFrame(con
 - (void)intelligenceTextEffectCoordinator:(id<WKIntelligenceTextEffectCoordinating>)coordinator textPreviewsForRange:(NSRange)range completion:(void (^)(NSArray<_WKTextPreview *> *))completion
 {
     // FIXME: This logic is currently duplicated in a bunch of places; it should be unified.
-    _page->textPreviewDataForActiveWritingToolsSession(range, [completion = makeBlockPtr(completion)](RefPtr<WebCore::TextIndicator>&& textIndicator) {
+    _page->textPreviewDataForActiveWritingToolsSession(range, [completion = makeBlockPtr(completion)](RefPtr<WebCore::TextIndicator>&& textIndicatorMoveIn) {
+        const RefPtr textIndicator = WTF::move(textIndicatorMoveIn);
         if (!textIndicator) {
             completion(@[ ]);
             return;
         }
 
-        RefPtr contentImage = textIndicator->contentImage();
-        if (!contentImage) {
-            ASSERT_NOT_REACHED();
-            completion(@[ ]);
-            return;
-        }
-
-        RefPtr nativeImage = contentImage->nativeImage();
+        RefPtr nativeImage = textIndicator->contentImage();
         if (!nativeImage) {
             ASSERT_NOT_REACHED();
             completion(@[ ]);
@@ -3049,20 +3244,14 @@ std::optional<WebCore::JSHandleIdentifier> WebKit::jsHandleIdentifierInFrame(con
 - (void)intelligenceTextEffectCoordinator:(id<WKIntelligenceTextEffectCoordinating>)coordinator contentPreviewForRange:(NSRange)range completion:(void (^)(_WKTextPreview *))completion
 {
     // FIXME: This logic is currently duplicated in a bunch of places; it should be unified.
-    _page->textPreviewDataForActiveWritingToolsSession(range, [completion = makeBlockPtr(completion)](RefPtr<WebCore::TextIndicator>&& textIndicator) {
+    _page->textPreviewDataForActiveWritingToolsSession(range, [completion = makeBlockPtr(completion)](RefPtr<WebCore::TextIndicator>&& textIndicatorMoveIn) {
+        const RefPtr textIndicator = WTF::move(textIndicatorMoveIn);
         if (!textIndicator) {
             completion(nil);
             return;
         }
 
-        RefPtr contentImage = textIndicator->contentImage();
-        if (!contentImage) {
-            ASSERT_NOT_REACHED();
-            completion(nil);
-            return;
-        }
-
-        RefPtr nativeImage = contentImage->nativeImage();
+        RefPtr nativeImage = textIndicator->contentImage();
         if (!nativeImage) {
             ASSERT_NOT_REACHED();
             completion(nil);
@@ -3137,10 +3326,8 @@ std::optional<WebCore::JSHandleIdentifier> WebKit::jsHandleIdentifierInFrame(con
 
 - (void)_didEndPartialIntelligenceTextAnimation
 {
-    if (!_partialIntelligenceTextAnimationCount) {
-        ASSERT_NOT_REACHED();
+    if (!_partialIntelligenceTextAnimationCount)
         return;
-    }
 
     _partialIntelligenceTextAnimationCount -= 1;
 
@@ -3310,7 +3497,7 @@ WebCore::CocoaColor *sampledFixedPositionContentColor(const WebCore::FixedContai
     CGSize containerSize = self.frame.size;
     auto contentInsets = _page->obscuredContentInsets();
 #if PLATFORM(IOS_FAMILY)
-    UIEdgeInsets cocoaInsets = UIEdgeInsetsMake(contentInsets.top(), contentInsets.left(), contentInsets.bottom(), contentInsets.right());
+    UIEdgeInsets cocoaInsets = WebKit::uiEdgeInsets(contentInsets);
 #else
     NSEdgeInsets cocoaInsets = NSEdgeInsetsMake(contentInsets.top(), contentInsets.left(), contentInsets.bottom(), contentInsets.right());
 #endif
@@ -3367,7 +3554,7 @@ WebCore::CocoaColor *sampledFixedPositionContentColor(const WebCore::FixedContai
 
     if (isTopColorChanging) {
         [self didChangeValueForKey:RetainPtr { NSStringFromSelector(@selector(_sampledTopFixedPositionContentColor)) }.get()];
-#if ENABLE(MANAGED_UIREFRESHCONTROL_APPEARANCE)
+#if ENABLE(MANAGED_REFRESHCONTROL_APPEARANCE)
         [self _updateRefreshControlAppearance];
 #endif
     }
@@ -3568,13 +3755,22 @@ WebCore::CocoaColor *sampledFixedPositionContentColor(const WebCore::FixedContai
 
 #if ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS)
     auto createSystemBackgroundExtensionViewIfNeeded = [&](WebCore::BoxSide side) {
-        if (_systemBackgroundColorExtensionViews.at(side))
+        if (_systemBackgroundColorExtensionViews.at(side) || ![self _isSystemBackgroundColorExtensionEnabledForSide:side])
             return;
 
         RetainPtr view = adoptNS([[WKColorExtensionView alloc] initWithFrame:CGRectZero delegate:self]);
+#if PLATFORM(MAC)
         [view setWantsLayer:YES];
+#endif
         [view layer].name = [NSString stringWithFormat:@"%s system background color extension", WebCore::nameForBoxSide(side).characters()];
+#if PLATFORM(MAC)
         addColorExtensionView(view.get());
+#else
+        // Parent the system background color extensions to the web view itself so that it
+        // paints over any scroll edge effect.
+        [view setUserInteractionEnabled:NO];
+        [self insertSubview:view aboveSubview:_scrollView];
+#endif
         _systemBackgroundColorExtensionViews.setAt(side, view);
     };
 
@@ -3600,11 +3796,16 @@ WebCore::CocoaColor *sampledFixedPositionContentColor(const WebCore::FixedContai
     auto contentWidth = [_scrollView contentSize].width;
     if (_perProcessState.liveResizeParameters)
         contentWidth *= self.bounds.size.width / _perProcessState.liveResizeParameters->viewWidth;
+
+    auto horizontalContentInsets = [_scrollView adjustedContentInset];
+    auto minimumContentOffsetX = -horizontalContentInsets.left;
+    auto maximumContentOffsetX = std::max<CGFloat>(minimumContentOffsetX, contentWidth + horizontalContentInsets.right - bounds.width());
+    auto boundedContentOffsetX = std::clamp<CGFloat>(contentOffset.x, minimumContentOffsetX, maximumContentOffsetX);
 #endif
 
     if (RetainPtr view = _fixedColorExtensionViews.top(); view && ![view isHidden]) {
 #if PLATFORM(IOS_FAMILY)
-        auto targetRect = CGRectMake(-contentOffset.x, 0, contentWidth, insets.top());
+        auto targetRect = CGRectMake(-boundedContentOffsetX, 0, contentWidth, insets.top());
 #else
         auto targetRect = NSMakeRect(insets.left(), 0, bounds.width() - insets.left() - insets.right(), insets.top());
 #endif
@@ -3613,8 +3814,8 @@ WebCore::CocoaColor *sampledFixedPositionContentColor(const WebCore::FixedContai
 
     auto leftExtensionFrame = [&] {
 #if ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS)
-        if ([self _shouldAdjustColorExtensionsForHorizontalBannerViewOverlays]) {
-            auto distanceFromLeftEdge = _impl->webContentDistanceFromLeftEdge();
+        if ([self _shouldAdjustColorExtensionsForHorizontalBannerViewOverlays] && [self _isSystemBackgroundColorExtensionEnabledForSide:WebCore::BoxSide::Left]) {
+            auto distanceFromLeftEdge = [self _webContentDistanceFromLeftEdge];
             auto colorExtensionWidth = std::clamp<CGFloat>(insets.left() - distanceFromLeftEdge, 0, insets.left());
             auto xPosition = insets.left() - colorExtensionWidth;
             return [parentView convertRect:CGRectMake(xPosition, 0, colorExtensionWidth, bounds.height()) fromView:self];
@@ -3625,8 +3826,8 @@ WebCore::CocoaColor *sampledFixedPositionContentColor(const WebCore::FixedContai
 
     auto rightExtensionFrame = [&] {
 #if ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS)
-        if ([self _shouldAdjustColorExtensionsForHorizontalBannerViewOverlays]) {
-            auto distanceFromRightEdge = _impl->webContentDistanceFromRightEdge();
+        if ([self _shouldAdjustColorExtensionsForHorizontalBannerViewOverlays] && [self _isSystemBackgroundColorExtensionEnabledForSide:WebCore::BoxSide::Right]) {
+            auto distanceFromRightEdge = [self _webContentDistanceFromRightEdge];
             auto colorExtensionWidth = std::clamp<CGFloat>(insets.right() - distanceFromRightEdge, 0, insets.right());
             auto xPosition = bounds.width() - insets.right();
             return [parentView convertRect:CGRectMake(xPosition, 0, colorExtensionWidth, bounds.height()) fromView:self];
@@ -3655,17 +3856,15 @@ WebCore::CocoaColor *sampledFixedPositionContentColor(const WebCore::FixedContai
         return;
 
     if (RetainPtr view = _systemBackgroundColorExtensionViews.left(); view && ![view isHidden]) {
-        auto distanceFromLeftEdge = _impl->webContentDistanceFromLeftEdge();
+        auto distanceFromLeftEdge = [self _webContentDistanceFromLeftEdge];
         auto xPosition = std::min<CGFloat>(distanceFromLeftEdge - insets.left(), 0);
-        auto rect = CGRectMake(xPosition, 0, insets.left(), bounds.height());
-        [view setFrame:[parentView convertRect:rect fromView:self]];
+        [view setFrame:CGRectMake(xPosition, 0, insets.left(), bounds.height())];
     }
 
     if (RetainPtr view = _systemBackgroundColorExtensionViews.right(); view && ![view isHidden]) {
-        auto distanceFromRightEdge = _impl->webContentDistanceFromRightEdge();
+        auto distanceFromRightEdge = [self _webContentDistanceFromRightEdge];
         auto xPosition = bounds.width() - insets.right() + std::max<CGFloat>(insets.right() - distanceFromRightEdge, 0);
-        auto rect = CGRectMake(xPosition, 0, insets.right(), bounds.height());
-        [view setFrame:[parentView convertRect:rect fromView:self]];
+        [view setFrame:CGRectMake(xPosition, 0, insets.right(), bounds.height())];
     }
 #endif
 }
@@ -3679,6 +3878,13 @@ WebCore::CocoaColor *sampledFixedPositionContentColor(const WebCore::FixedContai
     [_scrollView _setPrefersSolidColorHardPocket:useSolidColor forEdge:UIRectEdgeTop];
 #endif
 }
+
+#if PLATFORM(MAC) && HAVE(LIQUID_GLASS_ADJUSTMENTS)
+- (void)_updateAllowsSeparatorForScrollPocket
+{
+    _impl->updateAllowsSeparatorForScrollPocket();
+}
+#endif
 
 - (void)_updateHiddenScrollPocketEdges
 {
@@ -3755,42 +3961,76 @@ WebCore::CocoaColor *sampledFixedPositionContentColor(const WebCore::FixedContai
         _impl->updatePrefersSolidColorHardPocket();
 }
 
-#if ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS) && !USE(APPLE_INTERNAL_SDK)
-- (BOOL)_hasDetectedHorizontalBannerViewOverlays
-{
-    return NO;
-}
-#endif
+#endif // PLATFORM(MAC)
 
 #if ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS)
+
+- (CGFloat)_webContentDistanceFromLeftEdge
+{
+#if PLATFORM(MAC)
+    return _impl->webContentDistanceFromLeftEdge();
+#else
+    return -[_scrollView contentOffset].x;
+#endif
+}
+
+- (CGFloat)_webContentDistanceFromRightEdge
+{
+#if PLATFORM(MAC)
+    return _impl->webContentDistanceFromRightEdge();
+#else
+    auto contentWidth = [_scrollView contentSize].width;
+    if (_perProcessState.liveResizeParameters)
+        contentWidth *= self.bounds.size.width / _perProcessState.liveResizeParameters->viewWidth;
+    return self.bounds.size.width + [_scrollView contentOffset].x - contentWidth;
+#endif
+}
+
+- (BOOL)_isSystemBackgroundColorExtensionEnabledForSide:(WebCore::BoxSide)side
+{
+    switch (side) {
+    case WebCore::BoxSide::Left:
+        return !!(_enabledSystemBackgroundColorExtensionEdges & _WKRectEdgeLeft);
+    case WebCore::BoxSide::Right:
+        return !!(_enabledSystemBackgroundColorExtensionEdges & _WKRectEdgeRight);
+    case WebCore::BoxSide::Top:
+    case WebCore::BoxSide::Bottom:
+        return NO;
+    }
+    ASSERT_NOT_REACHED();
+    return NO;
+}
 
 - (void)_updateAppearanceForSystemBackgroundColorExtensionViews
 {
     if (![self _shouldAdjustColorExtensionsForHorizontalBannerViewOverlays])
         return;
 
-    RetainPtr<NSColor> systemBackgroundColor;
+    RetainPtr<WebCore::CocoaColor> systemBackgroundColor;
     auto fadeOrSetColorIfNeeded = [&](WebCore::BoxSide side, CGFloat inset) {
         RetainPtr view = _systemBackgroundColorExtensionViews.at(side);
         if (!view)
             return;
 
-        if (inset <= 0) {
+        if (inset <= 0 || ![self _isSystemBackgroundColorExtensionEnabledForSide:side]) {
             [view fadeOut];
             return;
         }
 
         if (!systemBackgroundColor) {
+#if PLATFORM(MAC)
             __block RetainPtr<NSColor> resolvedColor;
             [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
                 RetainPtr<CGColorRef> windowBackgroundCGColor = [NSColor windowBackgroundColor].CGColor;
                 resolvedColor = [NSColor colorWithCGColor:windowBackgroundCGColor];
             }];
             systemBackgroundColor = WTF::move(resolvedColor);
+#else
+            systemBackgroundColor = [UIColor.systemBackgroundColor resolvedColorWithTraitCollection:self.traitCollection];
+#endif
         }
         [view updateColor:systemBackgroundColor];
     };
-
 
     auto insets = [self _obscuredInsetsForFixedColorExtension];
     fadeOrSetColorIfNeeded(WebCore::BoxSide::Left, insets.left());
@@ -3798,8 +4038,6 @@ WebCore::CocoaColor *sampledFixedPositionContentColor(const WebCore::FixedContai
 }
 
 #endif // ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS)
-
-#endif // PLATFORM(MAC)
 
 - (BOOL)_hasVisibleColorExtensionView:(WebCore::BoxSide)side
 {
@@ -3826,7 +4064,7 @@ static ASCIILiteral descriptionForReason(WebKit::HideScrollPocketReason reason)
     if (_reasonsToHideTopScrollPocket.contains(reason))
         return;
 
-    WKWEBVIEW_RELEASE_LOG("%p Hide top scroll pocket (%s)", self, descriptionForReason(reason).characters());
+    WKWEBVIEW_RELEASE_LOG("%p Hide top scroll pocket (%s)", self, descriptionForReason(reason));
     _reasonsToHideTopScrollPocket.add(reason);
 
     [self _updateHiddenScrollPocketEdges];
@@ -3837,7 +4075,7 @@ static ASCIILiteral descriptionForReason(WebKit::HideScrollPocketReason reason)
     if (!_reasonsToHideTopScrollPocket.contains(reason))
         return;
 
-    WKWEBVIEW_RELEASE_LOG("%p Unhide top scroll pocket (%s)", self, descriptionForReason(reason).characters());
+    WKWEBVIEW_RELEASE_LOG("%p Unhide top scroll pocket (%s)", self, descriptionForReason(reason));
     _reasonsToHideTopScrollPocket.remove(reason);
 
     [self _updateHiddenScrollPocketEdges];
@@ -3852,6 +4090,8 @@ static ASCIILiteral descriptionForReason(WebKit::HideScrollPocketReason reason)
 
 #if PLATFORM(IOS_FAMILY)
     [self _updateHiddenScrollPocketEdges];
+#elif PLATFORM(MAC) && HAVE(LIQUID_GLASS_ADJUSTMENTS)
+    [self _updateAllowsSeparatorForScrollPocket];
 #endif
 }
 
@@ -3862,6 +4102,8 @@ static ASCIILiteral descriptionForReason(WebKit::HideScrollPocketReason reason)
 
 #if PLATFORM(IOS_FAMILY)
     [self _updateHiddenScrollPocketEdges];
+#elif PLATFORM(MAC) && HAVE(LIQUID_GLASS_ADJUSTMENTS)
+    [self _updateAllowsSeparatorForScrollPocket];
 #endif
 }
 
@@ -3878,7 +4120,9 @@ static ASCIILiteral descriptionForReason(WebKit::HideScrollPocketReason reason)
 
 - (BOOL)_shouldAdjustColorExtensionsForHorizontalBannerViewOverlays
 {
-#if ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS)
+#if !ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS)
+    return NO;
+#else
     switch (_adjustedColorExtensionsForBannerViewOverlaysEnablement) {
     case WebKit::AdjustedColorExtensionsForBannerViewOverlaysEnablement::ForcedOnForTesting:
         return YES;
@@ -3888,13 +4132,15 @@ static ASCIILiteral descriptionForReason(WebKit::HideScrollPocketReason reason)
         break;
     }
 
-    if (_page
-        && linkedOnOrAfterSDKWithBehavior(SDKAlignedBehavior::AdjustColorExtensionsForHorizontalBannerViewOverlays)
-        && protect(_page->preferences())->horizontalBannerViewOverlaysEnabled()
-        && protect(_page->preferences())->contentInsetBackgroundFillEnabled())
-        return [self _hasDetectedHorizontalBannerViewOverlays];
-#endif
+#if PLATFORM(MAC) && __MAC_OS_X_VERSION_MIN_REQUIRED < 270000
     return NO;
+#else
+    return linkedOnOrAfterSDKWithBehavior(SDKAlignedBehavior::AdjustColorExtensionsForHorizontalBannerViewOverlays)
+        && _page
+        && protect(_page->preferences())->horizontalBannerViewOverlaysEnabled()
+        && protect(_page->preferences())->contentInsetBackgroundFillEnabled();
+#endif
+#endif
 }
 
 - (CocoaEdgeInsets)obscuredContentInsets
@@ -3967,7 +4213,7 @@ struct WKWebViewData {
         encoder << currentWKWebViewDataSerializationVersion;
         encoder << dataTypesToEncode;
 
-        for (auto& dataTypeToEncode : dataTypesToEncode) {
+        for (auto& dataTypeToEncode : borrow(dataTypesToEncode)) {
             switch (dataTypeToEncode) {
             case WebKit::WebViewDataType::SessionStorage:
                 if (!data->sessionStorage) {
@@ -4028,7 +4274,7 @@ struct WKWebViewData {
             completionHandler(nullptr);
     });
 
-    for (auto& encodedDataType : *encodedDataTypes) {
+    for (auto& encodedDataType : borrow(*encodedDataTypes)) {
         switch (encodedDataType) {
         case WebKit::WebViewDataType::SessionStorage: {
             std::optional<HashMap<WebCore::ClientOrigin, HashMap<String, String>>> sessionStorage;
@@ -4100,6 +4346,11 @@ struct WKWebViewData {
 - (CGFloat)_refreshControlVisibleHeight
 {
     return _impl->topScrollStretchForRefreshController();
+}
+
+- (BOOL)_refreshControlHostIsTracking
+{
+    return _impl->refreshControllerIsTracking();
 }
 
 #endif
@@ -4364,19 +4615,9 @@ FOR_EACH_PRIVATE_WKCONTENTVIEW_ACTION(FORWARD_ACTION_TO_WKCONTENTVIEW)
 
 - (void)_frameTrees:(void (^)(NSSet<_WKFrameTreeNode *> *))completionHandler
 {
-    _page->getAllFrameTrees([completionHandler = makeBlockPtr(completionHandler), page = protect(*_page)] (Vector<WebKit::FrameTreeNodeData>&& vector) {
+    _page->getAllFrameTreesForSiteIsolationTesting([completionHandler = makeBlockPtr(completionHandler), page = protect(*_page)] (Vector<WebKit::FrameTreeNodeData>&& vector) {
         auto set = adoptNS([[NSMutableSet alloc] initWithCapacity:vector.size()]);
-        for (auto& data : vector)
-            [set addObject:wrapper(API::FrameTreeNode::create(WTF::move(data), page.get())).get()];
-        completionHandler(set.get());
-    });
-}
-
-- (void)_frameTreesInBackForwardCacheAtIndex:(NSInteger)relativeIndex completionHandler:(void (^)(NSSet<_WKFrameTreeNode *> *))completionHandler
-{
-    _page->getFrameTreesForBackForwardItem(static_cast<int>(relativeIndex), [completionHandler = makeBlockPtr(completionHandler), page = protect(*_page)] (Vector<WebKit::FrameTreeNodeData>&& vector) {
-        RetainPtr set = adoptNS([[NSMutableSet alloc] initWithCapacity:vector.size()]);
-        for (auto& data : vector)
+        for (auto& data : borrow(vector))
             [set addObject:wrapper(API::FrameTreeNode::create(WTF::move(data), page.get())).get()];
         completionHandler(set.get());
     });
@@ -4384,7 +4625,7 @@ FOR_EACH_PRIVATE_WKCONTENTVIEW_ACTION(FORWARD_ACTION_TO_WKCONTENTVIEW)
 
 - (void)_frameInfoFromHandle:(_WKFrameHandle *)handle completionHandler:(void (^)(WKFrameInfo *))completionHandler
 {
-    auto frameID = handle->_frameHandle->frameID();
+    auto frameID = handle._frameHandle.frameID();
     if (!frameID)
         return completionHandler(nil);
     RefPtr frame = WebKit::WebFrameProxy::webFrame(*frameID);
@@ -4415,6 +4656,10 @@ FOR_EACH_PRIVATE_WKCONTENTVIEW_ACTION(FORWARD_ACTION_TO_WKCONTENTVIEW)
     if (wasEditable == editable)
         return;
 
+#if PLATFORM(MAC) && ENABLE(CONTENT_INSET_BACKGROUND_FILL)
+    _impl->updateScrollPocketVisibilityWhenScrolledToTopAndNonEditable();
+#endif
+
 #if PLATFORM(IOS_FAMILY)
     [_contentView _didChangeWebViewEditability];
 #endif
@@ -4429,6 +4674,18 @@ FOR_EACH_PRIVATE_WKCONTENTVIEW_ACTION(FORWARD_ACTION_TO_WKCONTENTVIEW)
     });
 }
 
+- (void)_applyBlockPresentationIntent:(NSPresentationIntent *)intent
+{
+    THROW_IF_SUSPENDED;
+    if (auto blockIntent = WebCore::BlockPresentationIntent::fromPresentationIntent(intent))
+        _page->applyBlockPresentationIntent(*blockIntent);
+}
+
++ (BOOL)_presentationIntentHTMLInterchangeEnabled
+{
+    return WebCore::presentationIntentHTMLInterchangeEnabled();
+}
+
 - (id <_WKTextManipulationDelegate>)_textManipulationDelegate
 {
     return _textManipulationDelegate.getAutoreleased();
@@ -4437,6 +4694,33 @@ FOR_EACH_PRIVATE_WKCONTENTVIEW_ACTION(FORWARD_ACTION_TO_WKCONTENTVIEW)
 - (void)_setTextManipulationDelegate:(id <_WKTextManipulationDelegate>)delegate
 {
     _textManipulationDelegate = delegate;
+}
+
+- (id<_WKTranslationDelegate>)_translationDelegate
+{
+    return _translationDelegate.getAutoreleased();
+}
+
+- (void)_setTranslationDelegate:(id<_WKTranslationDelegate>)delegate
+{
+    _translationDelegate = delegate;
+}
+
+- (NSString *)_displayedTranslationLocaleIdentifier
+{
+    THROW_IF_SUSPENDED;
+    if (!_page)
+        return nil;
+
+    auto& localeIdentifier = _page->displayedTranslationLocaleIdentifier();
+    return localeIdentifier.isEmpty() ? nil : localeIdentifier.createNSString().autorelease();
+}
+
+- (void)_setDisplayedTranslationLocaleIdentifier:(NSString *)localeIdentifier
+{
+    THROW_IF_SUSPENDED;
+    if (_page)
+        _page->setDisplayedTranslationLocaleIdentifier(localeIdentifier);
 }
 
 static RetainPtr<NSDictionary<NSString *, id>> createUserInfo(const std::optional<WebCore::TextManipulationTokenInfo>& info)
@@ -4454,6 +4738,46 @@ static RetainPtr<NSDictionary<NSString *, id>> createUserInfo(const std::optiona
     [result setObject:RetainPtr { @(info->isVisible) }.get() forKey:_WKTextManipulationTokenUserInfoVisibilityKey];
 
     return result;
+}
+
+static _WKTextManipulationViewportRelation createViewportRelation(WebCore::ViewportRelation relation)
+{
+    switch (relation) {
+    case WebCore::ViewportRelation::Intersecting:
+        return _WKTextManipulationViewportRelationIntersecting;
+    case WebCore::ViewportRelation::Offscreen:
+        return _WKTextManipulationViewportRelationOffscreen;
+    case WebCore::ViewportRelation::ClippedByAncestor:
+        return _WKTextManipulationViewportRelationClippedByAncestor;
+    }
+    ASSERT_NOT_REACHED();
+    return _WKTextManipulationViewportRelationIntersecting;
+}
+
+static RetainPtr<_WKTextManipulationViewportProximityInfo> createViewportProximityInfo(const std::optional<WebCore::ViewportProximityInfo>& info)
+{
+    if (!info)
+        return { };
+
+    return adoptNS([[_WKTextManipulationViewportProximityInfo alloc] initWithRelation:createViewportRelation(info->relation) viewportSizedDistance:info->viewportSizedDistance viewportCoverage:info->viewportCoverage]);
+}
+
+static CGRect webViewRectForMainFrameRect(WebKit::WebPageProxy& page, const std::optional<WebCore::FloatRect>& mainFrameBoundingRect)
+{
+    if (!mainFrameBoundingRect)
+        return CGRectNull;
+
+    RefPtr pageClient = page.pageClient();
+    if (!pageClient)
+        return CGRectNull;
+
+    auto rectInRootView = *mainFrameBoundingRect;
+#if PLATFORM(MAC)
+    rectInRootView.moveBy(-page.mainFrameScrollPosition());
+    auto& obscuredContentInsets = page.obscuredContentInsets();
+    rectInRootView.move(obscuredContentInsets.left(), obscuredContentInsets.top());
+#endif
+    return pageClient->rootViewToWebView(rectInRootView);
 }
 
 - (void)_startTextManipulationsWithConfiguration:(_WKTextManipulationConfiguration *)configuration completion:(void(^)())completionHandler
@@ -4495,7 +4819,7 @@ static RetainPtr<NSDictionary<NSString *, id>> createUserInfo(const std::optiona
         if (!delegate)
             return;
 
-        auto createWKItem = [] (const WebCore::TextManipulationItem& item) {
+        auto createWKItem = [retainedSelf](const WebCore::TextManipulationItem& item) {
             auto tokens = createNSArray(item.tokens, [] (auto& token) {
                 auto wkToken = adoptNS([[_WKTextManipulationToken alloc] init]);
                 [wkToken setIdentifier:String::number(token.identifier.toUInt64()).createNSString().get()];
@@ -4505,13 +4829,16 @@ static RetainPtr<NSDictionary<NSString *, id>> createUserInfo(const std::optiona
                 return wkToken;
             });
             auto identifier = makeString(item.frameID ? item.frameID->toUInt64() : 0, '-', item.identifier ? item.identifier->toUInt64() : 0);
-            return adoptNS([[_WKTextManipulationItem alloc] initWithIdentifier:identifier.createNSString().get() tokens:tokens.get() isSubframe:item.isSubframe isCrossSiteSubframe:item.isCrossSiteSubframe]);
+            RetainPtr wkItem = adoptNS([[_WKTextManipulationItem alloc] initWithIdentifier:identifier.createNSString() tokens:tokens isSubframe:item.isSubframe isCrossSiteSubframe:item.isCrossSiteSubframe viewportProximityInfo:createViewportProximityInfo(item.viewportProximityInfo)]);
+            [wkItem _setWebView:retainedSelf];
+            [wkItem _setMainFrameBoundingRect:item.mainFrameBoundingRect ? static_cast<CGRect>(*item.mainFrameBoundingRect) : CGRectNull];
+            return wkItem;
         };
 
         if ([delegate respondsToSelector:@selector(_webView:didFindTextManipulationItems:)])
             [delegate _webView:retainedSelf.get() didFindTextManipulationItems:createNSArray(itemReferences, createWKItem).get()];
         else {
-            for (auto& item : itemReferences)
+            for (auto& item : borrow(itemReferences))
                 [delegate _webView:retainedSelf.get() didFindTextManipulationItem:createWKItem(item).get()];
         }
     }, [capturedCompletionBlock = makeBlockPtr(completionHandler)] () {
@@ -4636,8 +4963,7 @@ static RetainPtr<NSArray> wkTextManipulationErrors(NSArray<_WKTextManipulationIt
         return;
     }
 
-    Vector<WebCore::TextManipulationItem> coreItems;
-    coreItems.reserveInitialCapacity(items.count);
+    Vector<WebCore::TextManipulationItem> coreItems(ReserveCapacityTag { }, items.count);
     for (_WKTextManipulationItem *wkItem in items) {
         Vector<WebCore::TextManipulationToken> coreTokens(wkItem.tokens.count, [&](size_t i) {
             RetainPtr<_WKTextManipulationToken> wkToken = wkItem.tokens[i];
@@ -4708,8 +5034,11 @@ static RetainPtr<NSArray> wkTextManipulationErrors(NSArray<_WKTextManipulationIt
 #if PLATFORM(MAC)
     return _impl->remoteObjectRegistry();
 #else
-    if (!_remoteObjectRegistry)
-        _remoteObjectRegistry = adoptNS([[_WKRemoteObjectRegistry alloc] _initWithWebPageProxy:*_page]);
+    if (!_remoteObjectRegistry) {
+        RetainPtr remoteObjectRegistry = adoptNS([[_WKRemoteObjectRegistry alloc] init]);
+        [remoteObjectRegistry _setRemoteObjectRegistry:WebKit::UIRemoteObjectRegistry::create(remoteObjectRegistry.get(), Ref { *_page })];
+        _remoteObjectRegistry = WTF::move(remoteObjectRegistry);
+    }
 
     return _remoteObjectRegistry.get();
 #endif
@@ -4808,41 +5137,38 @@ static RetainPtr<NSArray> wkTextManipulationErrors(NSArray<_WKTextManipulationIt
 #endif
 }
 
-- (void)_convertPoint:(CGPoint)point fromFrame:(WKFrameInfo *)frame toMainFrameCoordinates:(void (^)(CGPoint, NSError *error))completionHandler
-{
-    if (!frame)
-        [NSException raise:NSInternalInconsistencyException format:@"frame must be non-null"];
-
-    _page->convertPointToMainFrameCoordinates(point, frame->_frameInfo->frameInfoData().frameID, [completionHandler = makeBlockPtr(completionHandler)] (std::optional<WebCore::FloatPoint> result) {
-        if (result)
-            completionHandler(*result, nil);
-        else
-            completionHandler({ }, unknownError().get());
-    });
-}
-
 - (void)_convertRect:(CGRect)rect fromFrame:(WKFrameInfo *)frame toMainFrameCoordinates:(void (^)(CGRect, NSError *error))completionHandler
 {
-    if (!frame)
-        [NSException raise:NSInternalInconsistencyException format:@"frame must be non-null"];
-
-    _page->convertRectToMainFrameCoordinates(rect, frame->_frameInfo->frameInfoData().frameID, [completionHandler = makeBlockPtr(completionHandler)] (std::optional<WebCore::FloatRect> result) {
-        if (result)
-            completionHandler(*result, nil);
-        else
-            completionHandler({ }, unknownError().get());
-    });
+    completionHandler(CGRectZero, adoptNS([[NSError alloc] initWithDomain:NSCocoaErrorDomain code:NSFeatureUnsupportedError userInfo:nil]).get());
 }
 
 - (void)_hitTestAtPoint:(CGPoint)point inFrameCoordinateSpace:(WKFrameInfo *)frame completionHandler:(void (^)(_WKJSHandle *, NSError *))completionHandler
 {
+    [self _hitTestAtPoint:point inFrameCoordinateSpace:frame inContentWorld:WKContentWorld.pageWorld completionHandler:completionHandler];
+}
+
+- (void)_hitTestAtPoint:(CGPoint)point inFrameCoordinateSpace:(WKFrameInfo *)frame inContentWorld:(WKContentWorld *)contentWorld completionHandler:(void (^)(_WKJSHandle *, NSError *))completionHandler
+{
     RefPtr mainFrame = _page->mainFrame();
     if (!frame && !mainFrame)
         return completionHandler(nil, unknownError().get());
-    _page->hitTestAtPoint(frame ? frame->_frameInfo->frameInfoData().frameID : mainFrame->frameID(), point, [completionHandler = makeBlockPtr(completionHandler)] (auto&& result) mutable {
-        if (!result)
+    _page->hitTestAtPoint(frame ? frame->_frameInfo->frameInfoData().frameID : mainFrame->frameID(), point, protect(*contentWorld->_contentWorld), [completionHandler = makeBlockPtr(completionHandler)](auto&& jsHandleInfo, auto&&) mutable {
+        if (!jsHandleInfo || !*jsHandleInfo)
             return completionHandler(nil, unknownError().get());
-        completionHandler(wrapper(API::JSHandle::create(WTF::move(*result))).get(), nil);
+        completionHandler(wrapper(API::JSHandle::create(WTF::move(**jsHandleInfo))).get(), nil);
+    });
+}
+
+- (void)_requestHandlesForOutOfFlowElementsInFrame:(WKFrameInfo *)frameInfo inContentWorld:(WKContentWorld *)contentWorld completionHandler:(void (^)(NSArray<WKJSHandle *> *))completionHandler
+{
+    RefPtr frame = frameInfo ? WebKit::WebFrameProxy::webFrame(frameInfo->_frameInfo->frameInfoData().frameID) : _page->mainFrame();
+    if (!frame)
+        return completionHandler(@[ ]);
+
+    frame->requestJSHandlesForOutOfFlowElements(protect(*contentWorld->_contentWorld), [completionHandler = makeBlockPtr(completionHandler)](Vector<WebKit::JSHandleInfo>&& handleInfos) {
+        completionHandler(createNSArray(WTF::move(handleInfos), [](WebKit::JSHandleInfo&& info) {
+            return wrapper(API::JSHandle::create(WTF::move(info)));
+        }).get());
     });
 }
 
@@ -4969,7 +5295,7 @@ static RetainPtr<NSArray> wkTextManipulationErrors(NSArray<_WKTextManipulationIt
 - (void)_setStatisticsCrossSiteLoadWithLinkDecorationForTesting:(NSString *)fromHost withToHost:(NSString *)toHost withWasFiltered:(BOOL)wasFiltered withCompletionHandler:(void(^)(void))completionHandler
 {
     if (RefPtr pageForTesting = _page->pageForTesting())
-        pageForTesting->setCrossSiteLoadWithLinkDecorationForTesting(URL { fromHost }, URL { toHost }, wasFiltered, makeBlockPtr(completionHandler));
+        pageForTesting->setCrossSiteLoadWithLinkDecorationForTesting(URL { StringImpl::create(fromHost) }, URL { StringImpl::create(toHost) }, wasFiltered, makeBlockPtr(completionHandler));
 }
 
 - (_WKMediaMutedState)_mediaMutedState
@@ -5120,7 +5446,7 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
 {
     THROW_IF_SUSPENDED;
     RetainPtr data = bridge_cast([string dataUsingEncoding:NSUTF8StringEncoding] ?: NSData.data);
-    _page->loadAlternateHTML(WebCore::DataSegment::create(WTF::move(data)), "UTF-8"_s, baseURL, unreachableURL, preferences ? preferences->_websitePolicies.get() : nullptr);
+    _page->loadAlternateHTML(WebCore::CFDataSegment::create(WTF::move(data)), "UTF-8"_s, baseURL, unreachableURL, preferences ? preferences->_websitePolicies.get() : nullptr);
 }
 
 - (WKNavigation *)_loadData:(NSData *)data MIMEType:(NSString *)MIMEType characterEncodingName:(NSString *)characterEncodingName baseURL:(NSURL *)baseURL userData:(id)userData
@@ -5160,7 +5486,7 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
     auto url = resourceRequest.url();
     auto sizeConstraint = (maxSize.height || maxSize.width) ? std::optional(WebCore::FloatSize(maxSize)) : std::nullopt;
 
-    _page->loadAndDecodeImage(request, sizeConstraint, maximumBytesFromNetwork, [completionHandler = makeBlockPtr(completionHandler), url](Expected<Ref<WebCore::ShareableBitmap>, WebCore::ResourceError>&& result) mutable {
+    _page->loadAndDecodeImage(request, sizeConstraint, maximumBytesFromNetwork, [completionHandler = makeBlockPtr(completionHandler), url](std::expected<Ref<WebCore::ShareableBitmap>, WebCore::ResourceError>&& result) mutable {
         if (!result) {
             if (result.error().isNull())
                 return completionHandler(nil, protect(WebCore::internalError(url).nsError()).get()); // This can happen if IPC fails.
@@ -5192,7 +5518,7 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
             return [NSValue valueWithCGSize:cgSize];
 #endif
         });
-        return completionHandler(typeIdentifier.createNSString().get(), availableSizes.autorelease(), nil);
+        return completionHandler(typeIdentifier.createNSString().get(), availableSizes.get(), nil);
     });
 }
 
@@ -5204,20 +5530,19 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
             return completionHandler(nil, error.get());
         }
 
-        auto metadata = result.value();
+        const Vector metadata = result.value();
         RetainPtr valueMap = adoptNS([[NSMutableDictionary alloc] initWithCapacity:metadata.size()]);
 
         for (const auto& pair : metadata)
             [valueMap setObject:@(pair.second) forKey:pair.first.createNSString().get()];
 
-        return completionHandler(valueMap.autorelease(), nil);
+        return completionHandler(valueMap.get(), nil);
     });
 }
 
 - (void)_createIconDataFromImageData:(NSData *)imageData withLengths:(NSArray<NSNumber *> *)lengths completionHandler:(void (^)(NSData *, NSError *))completionHandler
 {
-    Vector<unsigned> targetLengths;
-    targetLengths.reserveInitialCapacity(lengths.count);
+    Vector<unsigned> targetLengths(ReserveCapacityTag { }, lengths.count);
     for (NSNumber *length in lengths) {
         if (unsigned lengthValue = length.unsignedIntValue)
             targetLengths.append(lengthValue);
@@ -5230,7 +5555,7 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
             return completionHandler(nil, error.get());
         }
 
-        completionHandler(result->createNSData().autorelease(), nil);
+        completionHandler(result->createNSData().get(), nil);
     });
 }
 
@@ -5246,7 +5571,8 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
     }
 
     auto buffer = WebCore::SharedBuffer::create(imageData);
-    _page->decodeImageData(WTF::move(buffer), size, [completionHandler = makeBlockPtr(completionHandler)](RefPtr<WebCore::ShareableBitmap>&& bitmap) mutable {
+    _page->decodeImageData(WTF::move(buffer), size, [completionHandler = makeBlockPtr(completionHandler)](RefPtr<WebCore::ShareableBitmap>&& bitmapMoveIn) mutable {
+        const RefPtr bitmap = WTF::move(bitmapMoveIn);
         if (!bitmap) {
             RetainPtr error = adoptNS([[NSError alloc] initWithDomain:WKErrorDomain code:WKErrorUnknown userInfo:@{ NSLocalizedDescriptionKey: @"Failed to decode data" }]);
             return completionHandler(nil, error.get());
@@ -5392,12 +5718,10 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
 
 - (void)_setUserContentExtensionsEnabled:(BOOL)userContentExtensionsEnabled
 {
-    // This is kept for binary compatibility with iOS 9.
 }
 
 - (BOOL)_userContentExtensionsEnabled
 {
-    // This is kept for binary compatibility with iOS 9.
     return true;
 }
 
@@ -5488,7 +5812,7 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
 - (void)_getPDFFirstPageSizeInFrame:(_WKFrameHandle *)frame completionHandler:(void(^)(CGSize))completionHandler
 {
     THROW_IF_SUSPENDED;
-    auto frameID = frame->_frameHandle->frameID();
+    auto frameID = frame._frameHandle.frameID();
     if (!frameID)
         return completionHandler({ });
     _page->getPDFFirstPageSize(*frameID, [completionHandler = makeBlockPtr(completionHandler)](WebCore::FloatSize size) {
@@ -5574,7 +5898,7 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
 {
     THROW_IF_SUSPENDED;
 #if ENABLE(ATTACHMENT_ELEMENT)
-    auto identifier = createVersion4UUIDString();
+    String identifier = createVersion4UUIDString();
     auto attachment = API::Attachment::create(identifier, *_page);
     attachment->setFileWrapperAndUpdateContentType(fileWrapper, contentType);
     _page->insertAttachment(attachment.copyRef(), [capturedHandler = makeBlockPtr(completionHandler)] {
@@ -5618,7 +5942,7 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
 - (void)_clearBackForwardCache
 {
     THROW_IF_SUSPENDED;
-    _page->configuration().processPool().backForwardCache().removeEntriesForPage(*_page);
+    protect(_page->configuration().processPool().backForwardCache())->removeEntriesForPage(*_page);
 }
 
 + (BOOL)_handlesSafeBrowsing
@@ -5675,7 +5999,7 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
             case WebKit::ContinueUnsafeLoad::No:
                 return completionHandler(NO, nil);
             }
-        }, [&] (URL url) {
+        }, [&](const URL& url) {
             completionHandler(NO, url.createNSURL().get());
         });
     };
@@ -5689,6 +6013,55 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
 - (void)_showSafeBrowsingWarningWithURL:(NSURL *)url title:(NSString *)title warning:(NSString *)warning detailsWithLinks:(NSAttributedString *)details completionHandler:(void(^)(BOOL, NSURL *))completionHandler
 {
     [self _showWarningViewWithURL:url title:title warning:warning detailsWithLinks:details completionHandler:completionHandler];
+}
+
+- (void)_showMediaCapturePermissionPromptWithConfiguration:(_WKMediaCapturePermissionPromptConfiguration *)configuration completionHandler:(void (^)(_WKMediaCapturePermissionPromptResult *))completionHandler
+{
+    THROW_IF_SUSPENDED;
+#if ENABLE(MEDIA_STREAM)
+    protect(*_page)->showMediaCapturePermissionPrompt(WebKit::customizationFromConfiguration(configuration), [completionHandler = makeBlockPtr(completionHandler)](WebKit::MediaPermissionPromptResult&& promptResult) {
+        auto outcome = !promptResult.wasAnswered ? _WKMediaCapturePermissionPromptOutcomeDismissed : promptResult.granted ? _WKMediaCapturePermissionPromptOutcomeAllowed : _WKMediaCapturePermissionPromptOutcomeDenied;
+        RetainPtr chosenAction = WTF::move(promptResult.chosenAction);
+        RetainPtr result = adoptNS([[_WKMediaCapturePermissionPromptResult alloc] _initWithOutcome:outcome
+            chosenAction:chosenAction
+            cameraDeviceID:nsStringNilIfEmpty(promptResult.selectedVideoDeviceUID)
+            microphoneDeviceID:nsStringNilIfEmpty(promptResult.selectedAudioDeviceUID)]);
+        completionHandler(result.get());
+    });
+#else
+    UNUSED_PARAM(configuration);
+    completionHandler(adoptNS([[_WKMediaCapturePermissionPromptResult alloc] _initWithOutcome:_WKMediaCapturePermissionPromptOutcomeDismissed chosenAction:nil cameraDeviceID:nil microphoneDeviceID:nil]).get());
+#endif
+}
+
+- (void)_showScreenCapturePermissionPrompt:(void (^)(WKDisplayCapturePermissionDecision))completionHandler
+{
+    THROW_IF_SUSPENDED;
+#if ENABLE(MEDIA_STREAM)
+    protect(*_page)->showScreenCapturePermissionPrompt([completionHandler = makeBlockPtr(completionHandler)](std::optional<WebKit::UserMediaDisplayCapturePromptType> promptType) {
+        completionHandler([&promptType] {
+            if (!promptType)
+                return WKDisplayCapturePermissionDecisionDeny;
+
+            switch (*promptType) {
+            case WebKit::UserMediaDisplayCapturePromptType::Window:
+                return WKDisplayCapturePermissionDecisionWindowPrompt;
+            case WebKit::UserMediaDisplayCapturePromptType::Screen:
+                return WKDisplayCapturePermissionDecisionScreenPrompt;
+            case WebKit::UserMediaDisplayCapturePromptType::WindowOrScreen:
+                return WKDisplayCapturePermissionDecisionWindowOrScreenPrompt;
+            case WebKit::UserMediaDisplayCapturePromptType::UserChoose:
+                return WKDisplayCapturePermissionDecisionUserChoosePrompt;
+            case WebKit::UserMediaDisplayCapturePromptType::Tab:
+                return WKDisplayCapturePermissionDecisionTabPrompt;
+            }
+            ASSERT_NOT_REACHED();
+            return WKDisplayCapturePermissionDecisionDeny;
+        }());
+    });
+#else
+    completionHandler(WKDisplayCapturePermissionDecisionDeny);
+#endif
 }
 
 + (NSURL *)_confirmMalwareSentinel
@@ -5852,7 +6225,7 @@ static void convertAndAddHighlight(Vector<Ref<WebCore::SharedMemory>>& buffers, 
     return _page->shouldUseBackForwardCache();
 }
 
-static inline OptionSet<WebCore::LayoutMilestone> NODELETE layoutMilestones(_WKRenderingProgressEvents events)
+NODELETE static inline OptionSet<WebCore::LayoutMilestone> layoutMilestones(_WKRenderingProgressEvents events)
 {
     OptionSet<WebCore::LayoutMilestone> milestones;
 
@@ -5892,7 +6265,7 @@ static inline OptionSet<WebCore::LayoutMilestone> NODELETE layoutMilestones(_WKR
 - (void)_saveResources:(NSURL *)directory suggestedFileName:(NSString *)name completionHandler:(void (^)(NSError *error))completionHandler
 {
     THROW_IF_SUSPENDED;
-    _page->saveResources(protect(_page->mainFrame()), { }, directory.path, name, [completionHandler = makeBlockPtr(completionHandler)](auto result) mutable {
+    _page->saveResources(protect(_page->mainFrame()), { }, directory.path, name, { }, [completionHandler = makeBlockPtr(completionHandler)](auto result) mutable {
         if (!result)
             return completionHandler(adoptNS([[NSError alloc] initWithDomain:WKErrorDomain code:WKErrorUnknown userInfo:@{ NSLocalizedDescriptionKey: WebCore::errorDescription(result.error()).createNSString().get() }]).get());
 
@@ -5921,7 +6294,7 @@ static inline OptionSet<WebCore::LayoutMilestone> NODELETE layoutMilestones(_WKR
         markupExclusionRules.append(WebCore::MarkupExclusionRule { AtomString { rule.elementLocalName }, WTF::move(attibutes) });
     }
 
-    _page->saveResources(protect(_page->mainFrame()), WTF::move(markupExclusionRules), configuration.directory.path, configuration.suggestedFileName, [completionHandler = makeBlockPtr(completionHandler)](auto result) mutable {
+    _page->saveResources(protect(_page->mainFrame()), WTF::move(markupExclusionRules), configuration.directory.path, configuration.suggestedFileName, configuration.originalURLsFileName, [completionHandler = makeBlockPtr(completionHandler)](auto result) mutable {
         if (!result)
             return completionHandler(adoptNS([[NSError alloc] initWithDomain:WKErrorDomain code:WKErrorUnknown userInfo:@{ NSLocalizedDescriptionKey: WebCore::errorDescription(result.error()).createNSString().get() }]).get());
 
@@ -5948,8 +6321,8 @@ static inline OptionSet<WebCore::LayoutMilestone> NODELETE layoutMilestones(_WKR
     THROW_IF_SUSPENDED;
 
     std::optional<WebCore::FrameIdentifier> frameID;
-    if (frame && frame._handle && frame._handle->_frameHandle->frameID())
-        frameID = frame._handle->_frameHandle->frameID();
+    if (frame && frame._handle && frame._handle._frameHandle.frameID())
+        frameID = frame._handle._frameHandle.frameID();
 
     if (!frameID) {
         NSDictionary *userInfo = @{ NSLocalizedDescriptionKey : @"Frame no longer exists." };
@@ -5977,8 +6350,8 @@ static inline OptionSet<WebCore::LayoutMilestone> NODELETE layoutMilestones(_WKR
     THROW_IF_SUSPENDED;
 
     std::optional<WebCore::FrameIdentifier> rootFrameID;
-    if (rootFrame && rootFrame._handle && rootFrame._handle->_frameHandle->frameID())
-        rootFrameID = rootFrame._handle->_frameHandle->frameID();
+    if (rootFrame && rootFrame._handle && rootFrame._handle._frameHandle.frameID())
+        rootFrameID = rootFrame._handle._frameHandle.frameID();
 
     if (!rootFrameID) {
         NSDictionary *userInfo = @{ NSLocalizedDescriptionKey : @"Root frame no longer exists." };
@@ -6002,7 +6375,7 @@ static inline OptionSet<WebCore::LayoutMilestone> NODELETE layoutMilestones(_WKR
         if (!handle)
             continue;
 
-        if (auto frameID = handle->_frameHandle->frameID())
+        if (auto frameID = [handle _frameHandle].frameID())
             targetFrameIDs.add(*frameID);
     }
 
@@ -6017,7 +6390,7 @@ static inline OptionSet<WebCore::LayoutMilestone> NODELETE layoutMilestones(_WKR
 - (void)_getContentsAsStringWithCompletionHandler:(void (^)(NSString *, NSError *))completionHandler
 {
     THROW_IF_SUSPENDED;
-    _page->getContentsAsString(WebKit::ContentAsStringIncludesChildFrames::No, [handler = makeBlockPtr(completionHandler)](String string) {
+    _page->getContentsAsString(WebKit::ContentAsStringIncludesChildFrames::No, [handler = makeBlockPtr(completionHandler)](const String& string) {
         handler(string.createNSString().get(), nil);
     });
 }
@@ -6025,7 +6398,7 @@ static inline OptionSet<WebCore::LayoutMilestone> NODELETE layoutMilestones(_WKR
 - (void)_getContentsAsStringWithCompletionHandlerKeepIPCConnectionAliveForTesting:(void (^)(NSString *, NSError *))completionHandler
 {
     THROW_IF_SUSPENDED;
-    _page->getContentsAsString(WebKit::ContentAsStringIncludesChildFrames::No, [handler = makeBlockPtr(completionHandler), connection = protect(_page->legacyMainFrameProcess().connection())](String string) {
+    _page->getContentsAsString(WebKit::ContentAsStringIncludesChildFrames::No, [handler = makeBlockPtr(completionHandler), connection = protect(_page->legacyMainFrameProcess().connection())](const String& string) {
         handler(string.createNSString().get(), nil);
     });
 }
@@ -6033,7 +6406,7 @@ static inline OptionSet<WebCore::LayoutMilestone> NODELETE layoutMilestones(_WKR
 - (void)_getContentsOfAllFramesAsStringWithCompletionHandler:(void (^)(NSString *))completionHandler
 {
     THROW_IF_SUSPENDED;
-    _page->getContentsAsString(WebKit::ContentAsStringIncludesChildFrames::Yes, [handler = makeBlockPtr(completionHandler)](String string) {
+    _page->getContentsAsString(WebKit::ContentAsStringIncludesChildFrames::Yes, [handler = makeBlockPtr(completionHandler)](const String& string) {
         handler(string.createNSString().get());
     });
 }
@@ -6222,7 +6595,7 @@ static inline OptionSet<WebCore::LayoutMilestone> NODELETE layoutMilestones(_WKR
     downcast<WebKit::FindClient>(_page->findClient()).setDelegate(findDelegate);
 }
 
-static inline OptionSet<WebKit::FindOptions> NODELETE toFindOptions(_WKFindOptions wkFindOptions)
+NODELETE static inline OptionSet<WebKit::FindOptions> toFindOptions(_WKFindOptions wkFindOptions)
 {
     OptionSet<WebKit::FindOptions> findOptions;
 
@@ -6387,7 +6760,7 @@ static inline OptionSet<WebKit::FindOptions> NODELETE toFindOptions(_WKFindOptio
             }
 
             auto valueMap = adoptNS([[NSMutableDictionary alloc] initWithCapacity:textFieldValues.size()]);
-            for (const auto& pair : textFieldValues)
+            for (const auto& pair : borrow(textFieldValues))
                 [valueMap setObject:pair.second.createNSString().get() forKey:pair.first.createNSString().get()];
 
             auto checker = [&] {
@@ -6711,8 +7084,8 @@ static inline OptionSet<WebKit::FindOptions> NODELETE toFindOptions(_WKFindOptio
 {
     THROW_IF_SUSPENDED;
 #if ENABLE(DATA_DETECTION)
-    _page->removeDataDetectedLinks([completion = makeBlockPtr(completion), page = WeakPtr { _page.get() }] (auto&& result) {
-        if (page)
+    _page->removeDataDetectedLinks([completion = makeBlockPtr(completion), weakPage = WeakPtr { _page.get() }] (auto&& result) {
+        if (RefPtr page = weakPage.get())
             page->setDataDetectionResult(WTF::move(result));
         if (completion)
             completion();
@@ -6799,7 +7172,7 @@ static inline OptionSet<WebKit::FindOptions> NODELETE toFindOptions(_WKFindOptio
         mutedState.add(displayMutedFlags);
     _page->setMuted(mutedState, WebKit::WebPageProxy::FromApplication::Yes, [completionHandler = makeBlockPtr(completionHandler)] {
         completionHandler();
-    });
+    }, displayMutedFlags);
 }
 
 - (void)_setSystemAudioCaptureState:(WKSystemAudioCaptureState)state completionHandler:(void (^)(void))completionHandler
@@ -6821,7 +7194,7 @@ static inline OptionSet<WebKit::FindOptions> NODELETE toFindOptions(_WKFindOptio
         mutedState.add(WebCore::MediaProducerMutedState::WindowCaptureIsMuted);
     _page->setMuted(mutedState, WebKit::WebPageProxy::FromApplication::Yes, [completionHandler = makeBlockPtr(completionHandler)] {
         completionHandler();
-    });
+    }, WebCore::MediaProducerMutedState::WindowCaptureIsMuted);
 }
 
 - (void)_setOverrideDeviceScaleFactor:(CGFloat)deviceScaleFactor
@@ -6840,7 +7213,7 @@ static inline OptionSet<WebKit::FindOptions> NODELETE toFindOptions(_WKFindOptio
     if (!name)
         return;
 
-    WebKit::WebProcessProxy::permissionChanged(*name, origin->_securityOrigin->securityOrigin());
+    WebKit::WebProcessProxy::permissionChanged(*name, origin._securityOrigin.securityOrigin());
 }
 
 - (NSURL *)_requiredWebExtensionBaseURL
@@ -6850,8 +7223,7 @@ static inline OptionSet<WebKit::FindOptions> NODELETE toFindOptions(_WKFindOptio
 
 static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKTargetedElementInfo *> *wkElements)
 {
-    Vector<Ref<API::TargetedElementInfo>> elements;
-    elements.reserveInitialCapacity(wkElements.count);
+    Vector<Ref<API::TargetedElementInfo>> elements(ReserveCapacityTag { }, wkElements.count);
     for (_WKTargetedElementInfo *element in wkElements)
         elements.append(protect(*element->_info));
     return elements;
@@ -6930,20 +7302,14 @@ static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKT
 #elif PLATFORM(MAC)
 - (void)_textPreviewsForElementWithID:(NSString *)elementID completionHandler:(void (^)(NSArray<_WKTextPreview *> *))completionHandler
 {
-    _page->createTextIndicatorForElementWithID(elementID, [completionHandler = makeBlockPtr(completionHandler)](RefPtr<WebCore::TextIndicator>&& textIndicator) {
+    _page->createTextIndicatorForElementWithID(elementID, [completionHandler = makeBlockPtr(completionHandler)](RefPtr<WebCore::TextIndicator>&& textIndicatorMoveIn) {
+        const RefPtr textIndicator = WTF::move(textIndicatorMoveIn);
         if (!textIndicator) {
             completionHandler(@[ ]);
             return;
         }
 
-        RefPtr contentImage = textIndicator->contentImage();
-        if (!contentImage) {
-            ASSERT_NOT_REACHED();
-            completionHandler(@[ ]);
-            return;
-        }
-
-        RefPtr nativeImage = contentImage->nativeImage();
+        RefPtr nativeImage = textIndicator->contentImage();
         if (!nativeImage) {
             ASSERT_NOT_REACHED();
             completionHandler(@[ ]);
@@ -7040,6 +7406,27 @@ static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKT
 #endif
 }
 
+- (_WKRectEdge)_systemBackgroundColorExtensionEnabledEdges
+{
+    return _enabledSystemBackgroundColorExtensionEdges;
+}
+
+- (void)_setSystemBackgroundColorExtensionEnabledEdges:(_WKRectEdge)edges
+{
+    // System background color extensions are only supported on the left and right edges.
+    edges &= _WKRectEdgeLeft | _WKRectEdgeRight;
+    if (_enabledSystemBackgroundColorExtensionEdges == edges)
+        return;
+
+    _enabledSystemBackgroundColorExtensionEdges = edges;
+
+#if ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS)
+    [self _doAfterAdjustingColorForTopContentInsetFromUIDelegate:[strongSelf = RetainPtr { self }] {
+        [strongSelf _updateFixedColorExtensionViews];
+    }];
+#endif
+}
+
 - (BOOL)_shouldSuppressFormValidationBubble
 {
     return _shouldSuppressFormValidationBubble;
@@ -7090,12 +7477,22 @@ static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKT
 
 #endif // PLATFORM(MAC)
 
+- (BOOL)_hasActiveNativeMenu
+{
+#if PLATFORM(MAC)
+    return !![self _activePopupButtonCell];
+#elif PLATFORM(IOS_FAMILY)
+    return !![_contentView visibleSelectPicker];
+#else
+    return NO;
+#endif
+}
+
 - (Vector<String>)_activeNativeMenuItemTitles
 {
 #if PLATFORM(MAC)
     RetainPtr allItems = [[self _activePopupButtonCell] itemArray];
-    Vector<String> itemTitles;
-    itemTitles.reserveInitialCapacity([allItems count]);
+    Vector<String> itemTitles(ReserveCapacityTag { }, [allItems count]);
     for (NSMenuItem *item in allItems.get()) {
         if (!item.enabled)
             continue;
@@ -7105,9 +7502,27 @@ static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKT
     }
 
     return itemTitles;
+#elif PLATFORM(IOS_FAMILY)
+    return makeVector<String>([[_contentView visibleSelectPicker] enabledMenuItemTitles]);
 #else
-    // FIXME: Bridge this into UIKit's context menu interaction.
     return { };
+#endif
+}
+
+- (BOOL)_selectActiveNativeMenuItemWithTitle:(NSString *)title
+{
+#if PLATFORM(MAC)
+    RetainPtr nativePopup = [self _activePopupButtonCell];
+    if (!nativePopup || [nativePopup indexOfItemWithTitle:title] == -1)
+        return NO;
+
+    [nativePopup selectItemWithTitle:title];
+    [retainPtr([nativePopup menu]) cancelTrackingWithoutAnimation];
+    return YES;
+#elif PLATFORM(IOS_FAMILY)
+    return [[_contentView visibleSelectPicker] selectEnabledMenuItemWithTitle:title];
+#else
+    return NO;
 #endif
 }
 
@@ -7147,9 +7562,8 @@ static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKT
         return completionHandler(WebKit::createEmptyTextExtractionResult().get());
 
     UniqueRef assertionScope = _page->createTextExtractionAssertionScope();
-#if USE(APPLE_INTERNAL_SDK) || (!PLATFORM(WATCHOS) && !PLATFORM(APPLETV))
     if (protect(_page->preferences())->textExtractionFilterEnabled() && (configuration.filterOptions & _WKTextExtractionFilterRules)) {
-        [self _ensureTextExtractionFilterRulesWithCompletionHandler:[weakSelf = WeakObjCPtr<WKWebView>(self), assertionScope = WTF::move(assertionScope), configuration = RetainPtr { configuration }, completionHandler = makeBlockPtr(completionHandler)]() mutable {
+        [self _fetchTextExtractionFilterRulesIfNeededWithCompletionHandler:[weakSelf = WeakObjCPtr<WKWebView>(self), assertionScope = WTF::move(assertionScope), configuration = RetainPtr { configuration }, completionHandler = makeBlockPtr(completionHandler)] mutable {
             RetainPtr strongSelf = weakSelf.get();
             if (!strongSelf)
                 return completionHandler(WebKit::createEmptyTextExtractionResult().get());
@@ -7157,7 +7571,6 @@ static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKT
         }];
         return;
     }
-#endif // USE(APPLE_INTERNAL_SDK) || (!PLATFORM(WATCHOS) && !PLATFORM(APPLETV))
 
     [self _extractDebugTextWithConfigurationWithoutUpdatingFilterRules:configuration assertionScope:WTF::move(assertionScope) completionHandler:completionHandler];
 }
@@ -7166,7 +7579,6 @@ static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKT
 {
     auto actionType = wkInteraction.action;
     RELEASE_LOG(TextExtraction, "<%@: %p> Performing %@", [self class], self, WebKit::nameForTextExtractionAction(actionType));
-#if USE(APPLE_INTERNAL_SDK) || (!PLATFORM(WATCHOS) && !PLATFORM(APPLETV))
     if (!self._isValid)
         return completionHandler(adoptNS([[_WKTextExtractionInteractionResult alloc] initWithErrorDescription:@"Web view is invalid" summary:nil interactedElementBounds:CGRectNull]).get());
 
@@ -7186,15 +7598,9 @@ static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKT
         return completionHandler(adoptNS([[_WKTextExtractionInteractionResult alloc] initWithErrorDescription:@"Browsing context is invalid" summary:nil interactedElementBounds:CGRectNull]).get());
     }
 
-#if PLATFORM(MAC)
-    RetainPtr nativePopup = [self _activePopupButtonCell];
-    if (nativePopup && interaction.action == WebCore::TextExtraction::Action::SelectMenuItem && !interaction.text.isEmpty()) {
+    if ([self _hasActiveNativeMenu] && interaction.action == WebCore::TextExtraction::Action::SelectMenuItem && !interaction.text.isEmpty()) {
         RetainPtr title = interaction.text.createNSString();
-        BOOL foundItem = [nativePopup indexOfItemWithTitle:title.get()] != -1;
-        if (foundItem) {
-            [nativePopup selectItemWithTitle:title.get()];
-            [retainPtr([nativePopup menu]) cancelTrackingWithoutAnimation];
-        }
+        BOOL foundItem = [self _selectActiveNativeMenuItemWithTitle:title];
         page->callAfterNextPresentationUpdate([title, foundItem, completionHandler = makeBlockPtr(WTF::move(completionHandler))] {
             RetainPtr errorDescription = foundItem ? nil : [NSString stringWithFormat:@"No popup menu item with title '%@'", title.get()];
             RetainPtr summary = foundItem ? [NSString stringWithFormat:@"Successfully updated option in select element"] : nil;
@@ -7203,10 +7609,8 @@ static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKT
         });
         return;
     }
-#endif // PLATFORM(MAC)
 
-    [self _performInteraction:WTF::move(interaction) inFrame:targetFrame actionType:actionType nodeIdentifier:nodeIdentifierString staleNodeNote:emptyString() shouldResolveStaleNodeIdentifier:YES completionHandler:completionHandler];
-#endif // USE(APPLE_INTERNAL_SDK) || (!PLATFORM(WATCHOS) && !PLATFORM(APPLETV))
+    [self _performInteraction:WTF::move(interaction) inFrame:targetFrame actionType:actionType staleNodeResolution:WebKit::StaleNodeResolutionState { .requestedIdentifier = nodeIdentifierString } completionHandler:completionHandler];
 }
 
 - (void)_addWritingToolsPreservedNodes:(NSArray<_WKJSHandle *> *)nodes
@@ -7233,9 +7637,8 @@ static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKT
     if (filterUsingClassifier)
         WebKit::TextExtractionFilter::singleton().prewarm();
 
-#if USE(APPLE_INTERNAL_SDK) || (!PLATFORM(WATCHOS) && !PLATFORM(APPLETV))
     if (filterUsingRules) {
-        [self _ensureTextExtractionFilterRulesWithCompletionHandler:[weakSelf = WeakObjCPtr<WKWebView>(self), string = adoptNS([string copy]), completionHandler = makeBlockPtr(completionHandler), options]() mutable {
+        [self _fetchTextExtractionFilterRulesIfNeededWithCompletionHandler:[weakSelf = WeakObjCPtr<WKWebView>(self), string = checked_objc_cast<NSString>(adoptNS([string copy])), completionHandler = makeBlockPtr(completionHandler), options]() mutable {
             RetainPtr strongSelf = weakSelf.get();
             if (!strongSelf)
                 return completionHandler(string.get());
@@ -7243,12 +7646,23 @@ static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKT
         }];
         return;
     }
-#endif // USE(APPLE_INTERNAL_SDK) || (!PLATFORM(WATCHOS) && !PLATFORM(APPLETV))
 
     [self _filterExtractedStringWithoutUpdatingFilterRules:string options:options completionHandler:completionHandler];
 #else
     completionHandler(string);
 #endif // ENABLE(TEXT_EXTRACTION_FILTER)
+}
+
+@end
+
+@implementation WKWebView (WKTextManipulationInternal)
+
+- (CGRect)_webViewRectForTextManipulationMainFrameRect:(CGRect)mainFrameBoundingRect
+{
+    if (!_page || CGRectIsNull(mainFrameBoundingRect))
+        return CGRectNull;
+
+    return webViewRectForMainFrameRect(*_page, mainFrameBoundingRect);
 }
 
 @end
@@ -7275,5 +7689,9 @@ static Vector<Ref<API::TargetedElementInfo>> elementsFromWKElements(NSArray<_WKT
 }
 
 @end
+
+#if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/WKWebViewAdditionsAfter.mm>)
+#import <WebKitAdditions/WKWebViewAdditionsAfter.mm>
+#endif
 
 #undef WKWEBVIEW_RELEASE_LOG

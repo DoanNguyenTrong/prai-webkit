@@ -30,11 +30,12 @@
 #include "IDBKeyRangeData.h"
 #include "Logging.h"
 #include "MemoryIndex.h"
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/StringBuilder.h>
+#include <wtf/text/TextStream.h>
 
-namespace WebCore {
-namespace IDBServer {
+namespace WebCore::IDBServer {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(IndexValueStore);
 
@@ -43,18 +44,22 @@ IndexValueStore::IndexValueStore(bool unique)
 {
 }
 
-const IDBKeyData* IndexValueStore::lowestValueForKey(const IDBKeyData& key) const
+std::optional<IDBKeyData> IndexValueStore::lowestValueForKey(const IDBKeyData& key) const
 {
-    const auto& entry = m_records.get(key);
+    Borrow records { m_records };
+    const auto& entry = records->get(key);
     if (!entry)
-        return nullptr;
+        return std::nullopt;
 
-    return entry->getLowest();
+    if (auto* lowest = entry->getLowest())
+        return *lowest;
+    return std::nullopt;
 }
 
 Vector<IDBKeyData> IndexValueStore::allValuesForKey(const IDBKeyData& key, uint32_t limit) const
 {
-    const auto& entry = m_records.get(key);
+    Borrow records { m_records };
+    const auto& entry = records->get(key);
     if (!entry)
         return { };
 
@@ -67,7 +72,8 @@ Vector<IDBKeyData> IndexValueStore::allValuesForKey(const IDBKeyData& key, uint3
 
 uint64_t IndexValueStore::countForKey(const IDBKeyData& key) const
 {
-    const auto& entry = m_records.get(key);
+    Borrow records { m_records };
+    const auto& entry = records->get(key);
     if (!entry)
         return 0;
 
@@ -76,7 +82,8 @@ uint64_t IndexValueStore::countForKey(const IDBKeyData& key) const
 
 bool IndexValueStore::contains(const IDBKeyData& key) const
 {
-    const auto& entry = m_records.get(key);
+    Borrow records { m_records };
+    const auto& entry = records->get(key);
     if (!entry)
         return false;
 
@@ -87,7 +94,8 @@ bool IndexValueStore::contains(const IDBKeyData& key) const
 
 std::optional<Vector<IDBKeyData>> IndexValueStore::valueKeys(const IDBKeyData& key) const
 {
-    auto* entry = m_records.get(key);
+    Borrow records { m_records };
+    auto* entry = records->get(key);
     if (!entry)
         return std::nullopt;
 
@@ -97,7 +105,7 @@ std::optional<Vector<IDBKeyData>> IndexValueStore::valueKeys(const IDBKeyData& k
 Vector<IDBKeyData> IndexValueStore::allKeys() const
 {
     Vector<IDBKeyData> result;
-    for (auto& key : m_records.keys())
+    for (auto& key : borrow(m_records).keys())
         result.append(key);
 
     return result;
@@ -105,15 +113,16 @@ Vector<IDBKeyData> IndexValueStore::allKeys() const
 
 IDBError IndexValueStore::addRecord(const IDBKeyData& indexKey, const IDBKeyData& valueKey)
 {
-    auto result = m_records.add(indexKey, nullptr);
+    bool isNewEntry = false;
+    auto* entry = m_records.ensure(indexKey, [&] {
+        isNewEntry = true;
+        return makeUnique<IndexValueEntry>(m_unique);
+    }).iterator->value.get();
 
-    if (!result.isNewEntry && m_unique)
+    if (!isNewEntry && m_unique)
         return IDBError(ExceptionCode::ConstraintError);
 
-    if (result.isNewEntry)
-        result.iterator->value = makeUnique<IndexValueEntry>(m_unique);
-
-    result.iterator->value->addKey(valueKey);
+    entry->addKey(valueKey);
     m_orderedKeys.insert(indexKey);
 
     return IDBError { };
@@ -142,26 +151,20 @@ void IndexValueStore::removeRecord(const IDBKeyData& indexKey)
 
 void IndexValueStore::removeEntriesWithValueKey(MemoryIndex& index, const IDBKeyData& valueKey)
 {
-    Vector<IDBKeyData> entryKeysToRemove;
-    entryKeysToRemove.reserveInitialCapacity(m_records.size());
-
-    for (auto& entry : m_records) {
+    m_records.removeIf([&](auto& entry) {
         if (entry.value->removeKey(valueKey))
             index.notifyCursorsOfValueChange(entry.key, valueKey);
-        if (!entry.value->getCount())
-            entryKeysToRemove.append(entry.key);
-    }
-
-    for (auto& entry : entryKeysToRemove) {
-        m_orderedKeys.erase(entry);
-        m_records.remove(entry);
-    }
+        if (entry.value->getCount())
+            return false;
+        m_orderedKeys.erase(entry.key);
+        return true;
+    });
 }
 
 Vector<IDBKeyData> IndexValueStore::findKeysWithValueKey(const IDBKeyData& valueKey)
 {
     Vector<IDBKeyData> keys;
-    for (auto& [key, entry] : m_records) {
+    for (auto& [key, entry] : borrow(m_records)) {
         if (entry->contains(valueKey))
             keys.append(key);
     }
@@ -171,7 +174,7 @@ Vector<IDBKeyData> IndexValueStore::findKeysWithValueKey(const IDBKeyData& value
 
 IDBKeyData IndexValueStore::lowestKeyWithRecordInRange(const IDBKeyRangeData& range) const
 {
-    LOG(IndexedDB, "IndexValueStore::lowestKeyWithRecordInRange - %s", range.loggingString().utf8().data());
+    LOG_WITH_STREAM(IndexedDB, stream << "IndexValueStore::lowestKeyWithRecordInRange - "_s << range.loggingString());
 
     if (range.isExactlyOneKey())
         return m_records.contains(range.lowerKey) ? range.lowerKey : IDBKeyData();
@@ -244,7 +247,8 @@ IndexValueStore::Iterator IndexValueStore::find(const IDBKeyData& key, bool open
     if (iterator == m_orderedKeys.end())
         return { };
 
-    auto record = m_records.get(*iterator);
+    Borrow records { m_records };
+    auto record = records->get(*iterator);
     ASSERT(record);
 
     auto primaryIterator = record->begin();
@@ -265,7 +269,8 @@ IndexValueStore::Iterator IndexValueStore::find(const IDBKeyData& key, const IDB
     if (iterator == m_orderedKeys.end())
         return { };
 
-    auto record = m_records.get(*iterator);
+    Borrow records { m_records };
+    auto record = records->get(*iterator);
     ASSERT(record);
 
     // If the main record iterator is not equal to the key we were looking for,
@@ -287,7 +292,7 @@ IndexValueStore::Iterator IndexValueStore::find(const IDBKeyData& key, const IDB
     if (iterator == m_orderedKeys.end())
         return { };
 
-    record = m_records.get(*iterator);
+    record = records->get(*iterator);
     ASSERT(record);
 
     primaryIterator = record->begin();
@@ -309,7 +314,8 @@ IndexValueStore::Iterator IndexValueStore::reverseFind(const IDBKeyData& key, Cu
     if (iterator == m_orderedKeys.rend())
         return { };
 
-    auto record = m_records.get(*iterator);
+    Borrow records { m_records };
+    auto record = records->get(*iterator);
     ASSERT(record);
 
     auto primaryIterator = record->reverseBegin(duplicity);
@@ -330,7 +336,8 @@ IndexValueStore::Iterator IndexValueStore::reverseFind(const IDBKeyData& key, co
     if (iterator == m_orderedKeys.rend())
         return { };
 
-    auto record = m_records.get(*iterator);
+    Borrow records { m_records };
+    auto record = records->get(*iterator);
     ASSERT(record);
 
     auto primaryIterator = record->reverseFind(primaryKey, duplicity);
@@ -343,7 +350,7 @@ IndexValueStore::Iterator IndexValueStore::reverseFind(const IDBKeyData& key, co
     if (iterator == m_orderedKeys.rend())
         return { };
 
-    record = m_records.get(*iterator);
+    record = records->get(*iterator);
     ASSERT(record);
 
     primaryIterator = record->reverseBegin(duplicity);
@@ -381,7 +388,8 @@ IndexValueStore::Iterator& IndexValueStore::Iterator::nextIndexEntry()
             return *this;
         }
 
-        auto* entry = m_store->m_records.get(*m_forwardIterator);
+        Borrow records { m_store->m_records };
+        auto* entry = records->get(*m_forwardIterator);
         ASSERT(entry);
 
         m_primaryKeyIterator = entry->begin();
@@ -393,7 +401,8 @@ IndexValueStore::Iterator& IndexValueStore::Iterator::nextIndexEntry()
             return *this;
         }
 
-        auto* entry = m_store->m_records.get(*m_reverseIterator);
+        Borrow records { m_store->m_records };
+        auto* entry = records->get(*m_reverseIterator);
         ASSERT(entry);
 
         m_primaryKeyIterator = entry->reverseBegin(m_duplicity);
@@ -449,5 +458,4 @@ String IndexValueStore::loggingString() const
 }
 #endif
 
-} // namespace IDBServer
-} // namespace WebCore
+} // namespace WebCore::IDBServer

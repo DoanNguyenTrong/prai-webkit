@@ -31,6 +31,7 @@
 #include <wayland-server.h>
 #include <wpe/wayland/text-input-unstable-v1-client-protocol.h>
 #include <wpe/wayland/wpe-wayland.h>
+#include <wtf/Lock.h>
 #include <wtf/Threading.h>
 
 namespace TestWebKitAPI {
@@ -253,6 +254,48 @@ private:
     Vector<Function<void()>> m_tasks WTF_GUARDED_BY_LOCK(m_tasksLock);
 };
 
+static void waitForAvailableInputDevices(WPEDisplay* display, WPEAvailableInputDevices expected)
+{
+    bool timedOut = false;
+    auto timeoutID = g_timeout_add_seconds(5, [](gpointer data) -> gboolean {
+        *static_cast<bool*>(data) = true;
+        return G_SOURCE_REMOVE;
+    }, &timedOut);
+    while (wpe_display_get_available_input_devices(display) != expected && !timedOut)
+        g_main_context_iteration(nullptr, TRUE);
+    if (!timedOut)
+        g_source_remove(timeoutID);
+    g_assert_cmpuint(wpe_display_get_available_input_devices(display), ==, expected);
+}
+
+static void testDisplayWaylandSeatAddedAndRemoved(WPEWaylandPlatformTest* test, gconstpointer)
+{
+    TestCompositor compositor;
+    if (!compositor.socketName()) {
+        g_test_skip("Could not create a Wayland socket");
+        return;
+    }
+
+    GUniqueOutPtr<GError> error;
+    g_assert_true(wpe_display_wayland_connect(WPE_DISPLAY_WAYLAND(test->display()), compositor.socketName(), &error.outPtr()));
+    g_assert_no_error(error.get());
+    g_assert_cmpuint(wpe_display_get_available_input_devices(test->display()), ==, WPE_AVAILABLE_INPUT_DEVICE_NONE);
+    g_assert_true(WPE_IS_CLIPBOARD_WAYLAND(wpe_display_get_clipboard(test->display())));
+
+    compositor.addSeat(WL_SEAT_CAPABILITY_TOUCH);
+    waitForAvailableInputDevices(test->display(), WPE_AVAILABLE_INPUT_DEVICE_TOUCHSCREEN);
+
+    compositor.removeFirstSeat();
+    waitForAvailableInputDevices(test->display(), WPE_AVAILABLE_INPUT_DEVICE_NONE);
+
+    compositor.addSeat(WL_SEAT_CAPABILITY_TOUCH);
+    waitForAvailableInputDevices(test->display(), WPE_AVAILABLE_INPUT_DEVICE_TOUCHSCREEN);
+
+    compositor.addSeat(WL_SEAT_CAPABILITY_POINTER);
+    compositor.removeFirstSeat();
+    waitForAvailableInputDevices(test->display(), WPE_AVAILABLE_INPUT_DEVICE_MOUSE);
+}
+
 static void testDisplayWaylandInputMethodContextV1Reset(WPEWaylandPlatformTest* test, gconstpointer)
 {
     TestCompositor compositor;
@@ -310,6 +353,7 @@ void beforeAll()
     WPEWaylandPlatformTest::add("DisplayWayland", "screens", testDisplayWaylandScreens);
     WPEWaylandPlatformTest::add("DisplayWayland", "available-input-devices", testDisplayWaylandAvailableInputDevices);
     WPEWaylandPlatformTest::add("DisplayWayland", "create-view", testDisplayWaylandCreateView);
+    WPEWaylandPlatformTest::add("DisplayWayland", "seat-added-and-removed", testDisplayWaylandSeatAddedAndRemoved);
     WPEWaylandPlatformTest::add("DisplayWayland", "input-method-context-v1-reset", testDisplayWaylandInputMethodContextV1Reset);
 }
 

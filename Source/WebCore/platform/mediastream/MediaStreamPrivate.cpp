@@ -54,8 +54,7 @@ Ref<MediaStreamPrivate> MediaStreamPrivate::create(Ref<const Logger>&& logger, R
 
 Ref<MediaStreamPrivate> MediaStreamPrivate::create(Ref<const Logger>&& logger, RefPtr<RealtimeMediaSource>&& audioSource, RefPtr<RealtimeMediaSource>&& videoSource)
 {
-    MediaStreamTrackPrivateVector tracks;
-    tracks.reserveInitialCapacity(2);
+    MediaStreamTrackPrivateVector tracks(ReserveCapacityTag { }, 2);
 
     if (audioSource)
         tracks.append(MediaStreamTrackPrivate::create(logger.copyRef(), audioSource.releaseNonNull()));
@@ -67,7 +66,7 @@ Ref<MediaStreamPrivate> MediaStreamPrivate::create(Ref<const Logger>&& logger, R
 
 MediaStreamPrivate::MediaStreamPrivate(Ref<const Logger>&& logger, MediaStreamTrackPrivateVector&& tracks, String&& id)
     : m_id(WTF::move(id))
-    , m_tracks(tracks)
+    , m_tracks(WTF::move(tracks))
 #if !RELEASE_LOG_DISABLED
     , m_logger(WTF::move(logger))
     , m_logIdentifier(uniqueLogIdentifier())
@@ -96,19 +95,19 @@ MediaStreamPrivate::~MediaStreamPrivate()
 
 void MediaStreamPrivate::addObserver(MediaStreamPrivateObserver& observer)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     m_observers.add(observer);
 }
 
 void MediaStreamPrivate::removeObserver(MediaStreamPrivateObserver& observer)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     m_observers.remove(observer);
 }
 
 void MediaStreamPrivate::forEachObserver(NOESCAPE const Function<void(MediaStreamPrivateObserver&)>& apply)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     Ref protectedThis { *this };
     m_observers.forEach(apply);
 }
@@ -152,8 +151,9 @@ void MediaStreamPrivate::updateActiveState()
     });
 }
 
-void MediaStreamPrivate::addTrack(Ref<MediaStreamTrackPrivate>&& track)
+void MediaStreamPrivate::addTrack(Ref<MediaStreamTrackPrivate>&& trackMoveIn)
 {
+    Ref track = WTF::move(trackMoveIn);
     bool isAlreadyAdded = std::ranges::any_of(m_tracks, [&](auto& current) { return current->id() == track->id(); });
     if (isAlreadyAdded)
         return;

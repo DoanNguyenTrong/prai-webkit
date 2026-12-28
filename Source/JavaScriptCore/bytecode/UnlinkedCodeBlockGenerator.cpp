@@ -28,10 +28,8 @@
 
 #include "BytecodeRewriter.h"
 #include "ExpressionInfoInlines.h"
-#include "IdentifierInlines.h"
 #include "InstructionStream.h"
 #include "JSCJSValueInlines.h"
-#include "PreciseJumpTargets.h"
 #include "StrongInlines.h"
 #include "UnlinkedMetadataTableInlines.h"
 #include <wtf/TZoneMallocInlines.h>
@@ -46,9 +44,9 @@ UnlinkedCodeBlockGenerator::UnlinkedCodeBlockGenerator(VM& vm, UnlinkedCodeBlock
 {
 }
 
-void UnlinkedCodeBlockGenerator::addExpressionInfo(unsigned instructionOffset, unsigned divot, unsigned startOffset, unsigned endOffset, LineColumn lineColumn)
+void UnlinkedCodeBlockGenerator::addExpressionInfo(unsigned instructionOffset, unsigned divot, unsigned startOffset, unsigned endOffset)
 {
-    m_expressionInfoEncoder.encode(instructionOffset, divot, startOffset, endOffset, lineColumn);
+    m_expressionInfoEncoder.encode(instructionOffset, divot, startOffset, endOffset);
 }
 
 void UnlinkedCodeBlockGenerator::addTypeProfilerExpressionInfo(unsigned instructionOffset, unsigned startDivot, unsigned endDivot)
@@ -67,9 +65,8 @@ bool UnlinkedCodeBlockGenerator::finalize(std::unique_ptr<JSInstructionStream> i
         Locker locker { m_codeBlock->cellLock() };
         m_codeBlock->m_instructions = WTF::move(instructions);
         m_codeBlock->allocateSharedProfiles(m_numBinaryArithProfiles, m_numUnaryArithProfiles);
-        metadataOK = m_codeBlock->m_metadata->finalize();
+        metadataOK = protect(m_codeBlock->m_metadata)->finalize();
 
-        m_codeBlock->m_jumpTargets = WTF::move(m_jumpTargets);
         m_codeBlock->m_identifiers = WTF::move(m_identifiers);
         m_codeBlock->m_constantRegisters = WTF::move(m_constantRegisters);
         m_codeBlock->m_constantsSourceCodeRepresentation = WTF::move(m_constantsSourceCodeRepresentation);
@@ -117,7 +114,7 @@ UnlinkedHandlerInfo* UnlinkedCodeBlockGenerator::handlerForIndex(unsigned index,
     return UnlinkedHandlerInfo::handlerForIndex<UnlinkedHandlerInfo>(m_exceptionHandlers, index, requiredHandler);
 }
 
-void UnlinkedCodeBlockGenerator::applyModification(BytecodeRewriter& rewriter, JSInstructionStreamWriter& instructions)
+void UnlinkedCodeBlockGenerator::applyModification(BytecodeRewriter& rewriter)
 {
     // Before applying the changes, we adjust the jumps based on the original bytecode offset, the offset to the jump target, and
     // the insertion information.
@@ -135,7 +132,7 @@ void UnlinkedCodeBlockGenerator::applyModification(BytecodeRewriter& rewriter, J
         m_opProfileControlFlowBytecodeOffsets[i] = rewriter.adjustAbsoluteOffset(m_opProfileControlFlowBytecodeOffsets[i]);
 
     if (!m_typeProfilerInfoMap.isEmpty()) {
-        UncheckedKeyHashMap<unsigned, UnlinkedCodeBlock::RareData::TypeProfilerExpressionRange> adjustedTypeProfilerInfoMap;
+        HashMap<unsigned, UnlinkedCodeBlock::RareData::TypeProfilerExpressionRange> adjustedTypeProfilerInfoMap;
         for (auto& entry : m_typeProfilerInfoMap)
             adjustedTypeProfilerInfoMap.set(rewriter.adjustAbsoluteOffset(entry.key), entry.value);
         m_typeProfilerInfoMap.swap(adjustedTypeProfilerInfoMap);
@@ -151,10 +148,6 @@ void UnlinkedCodeBlockGenerator::applyModification(BytecodeRewriter& rewriter, J
 
     // Then, modify the unlinked instructions.
     rewriter.applyModification();
-
-    // And recompute the jump target based on the modified unlinked instructions.
-    m_jumpTargets.clear();
-    recomputePreciseJumpTargets(this, instructions, m_jumpTargets);
 }
 
 void UnlinkedCodeBlockGenerator::addOutOfLineJumpTarget(JSInstructionStream::Offset bytecodeOffset, int target)

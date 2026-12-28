@@ -21,42 +21,23 @@
 
 #pragma once
 
+#include <JavaScriptCore/ArrayBufferView.h>
 #include <WebCore/JSDOMGlobalObject.h>
+#include <wtf/TZoneMalloc.h>
 #include <wtf/WeakHashSet.h>
+
+namespace JSC {
+class JSArrayBufferView;
+}
 
 namespace WebCore {
 
 class JSEventListener;
 class WindowProxy;
 
-#if PLATFORM(COCOA)
-// Diagnostic (rdar://157587352): allocate the m_wrappers hash-table backing in its own page(s)
-// so it can be kept read-only except during the world's own mutating operations. Any stray write
-// that corrupts the map (the bug we are hunting) then faults immediately with the writer's stack.
-// To keep the cost off Speedometer, guarding is sampled per-process: gGuardWrapperMaps is decided
-// once at startup, and when false the allocator falls back to FastMalloc and the scopes are no-ops.
-// The whole facility relies on mmap/mprotect and is only built on Cocoa; elsewhere m_wrappers is a
-// plain HashMap and none of this code exists.
-WEBCORE_EXPORT extern bool gGuardWrapperMaps;
-
-struct WrapperMapTableMalloc {
-    WEBCORE_EXPORT static void* malloc(size_t);
-    WEBCORE_EXPORT static void* zeroedMalloc(size_t);
-    WEBCORE_EXPORT static void free(void*);
-private:
-    static void* allocate(size_t);
-};
-
-using DOMObjectWrapperMap = HashMap<void*, JSC::Weak<JSC::JSObject>, WTF::DefaultHash<void*>, WTF::HashTraits<void*>, WTF::HashTraits<JSC::Weak<JSC::JSObject>>, WTF::HashTableTraits, WTF::ShouldValidateKey::Yes, WrapperMapTableMalloc>;
-#else
-using DOMObjectWrapperMap = HashMap<void*, JSC::Weak<JSC::JSObject>>;
-#endif
+typedef HashMap<void*, JSC::Weak<JSC::JSObject>> DOMObjectWrapperMap;
 
 class DOMWrapperWorld : public RefCounted<DOMWrapperWorld>, public CanMakeSingleThreadWeakPtr<DOMWrapperWorld> {
-#if PLATFORM(COCOA)
-    friend struct WrapperMapTableMalloc;
-    friend class WrapperMutationScope;
-#endif
 public:
     enum class Type {
         Normal,   // Main (e.g. Page)
@@ -73,6 +54,10 @@ public:
     // Free as much memory held onto by this world as possible.
     WEBCORE_EXPORT void clearWrappers();
 
+    // Called once the world's owner no longer uses it. A retired world never gets a new JSWindowProxy.
+    WEBCORE_EXPORT void retire();
+    bool isRetired() const { return m_isRetired; }
+
     void didCreateWindowProxy(WindowProxy* controller) { m_jsWindowProxies.add(controller); }
     void didDestroyWindowProxy(WindowProxy* controller) { m_jsWindowProxies.remove(controller); }
 
@@ -87,8 +72,6 @@ public:
 
     void setAllowElementUserInfo() { m_allowElementUserInfo = true; }
     bool allowElementUserInfo() const { return m_allowElementUserInfo; }
-
-    bool canAccessAnyShadowRoot() const { return shadowRootIsAlwaysOpen() || closedShadowRootIsExposedForExtensions(); }
 
     void setShadowRootIsAlwaysOpen() { m_shadowRootIsAlwaysOpen = true; }
     bool shadowRootIsAlwaysOpen() const { return m_shadowRootIsAlwaysOpen; }
@@ -119,26 +102,25 @@ public:
     void addEventListener(JSEventListener&);
     void removeEventListener(JSEventListener&);
 
+    JSC::JSArrayBufferView* arrayBufferViewWrapper(JSC::ArrayBufferView&) const;
+    void cacheArrayBufferViewWrapper(JSC::ArrayBufferView&, JSC::JSArrayBufferView&);
+
 protected:
     DOMWrapperWorld(JSC::VM&, Type, const String& name);
 
 private:
+    struct ArrayBufferViewWrapper;
+    class ArrayBufferViewWrapperOwner;
+
+    // Delete out of line so code that sees only the forward declaration, such as Swift's C++ importer, can destroy the map.
+    struct ArrayBufferViewWrapperDeleter {
+        void operator()(ArrayBufferViewWrapper*) const;
+    };
+
     JSC::VM& m_vm;
     HashSet<WindowProxy*> m_jsWindowProxies;
     DOMObjectWrapperMap m_wrappers;
-
-#if PLATFORM(COCOA)
-    // Diagnostic page-protection state for m_wrappers (rdar://157587352). The backing is kept
-    // read-only except inside a WrapperMutationScope; WrapperMapTableMalloc reports each (re)allocated
-    // backing here so the scope can re-protect the current (possibly grown/shrunk) table. The whole
-    // facility relies on mmap/mprotect and is only built on Cocoa.
-    void noteTableBacking(void* base, size_t size) { m_wrappersTableBase = base; m_wrappersTableSize = size; }
-    void forgetTableBacking(void* base) { if (m_wrappersTableBase == base) { m_wrappersTableBase = nullptr; m_wrappersTableSize = 0; } }
-    SUPPRESS_NODELETE void NODELETE setWrappersTableWritable(bool);
-    void* m_wrappersTableBase { nullptr };
-    size_t m_wrappersTableSize { 0 };
-    unsigned m_wrappersTableWritableDepth { 0 };
-#endif
+    HashMap<void*, std::unique_ptr<ArrayBufferViewWrapper, ArrayBufferViewWrapperDeleter>> m_arrayBufferViewWrappers;
 
     WeakHashSet<JSEventListener> m_eventListeners;
 
@@ -154,49 +136,26 @@ private:
     bool m_allowNodeSnapshotCreation : 1 { false };
     bool m_allowPostLegacySynchronousMessage : 1 { false };
     bool m_isMediaControls : 1 { false };
+    bool m_isRetired : 1 { false };
 };
 
-// RAII guard bracketing a mutating operation on a world's m_wrappers. On Cocoa it makes the
-// page-protected backing writable for the duration and read-only again afterwards (re-reading the
-// current backing, which may have been reallocated by a rehash during the operation); it is a cheap
-// branch on gGuardWrapperMaps when this process does not guard its wrapper maps. Off Cocoa the
-// diagnostic does not exist and the scope is an empty no-op, so call sites can construct it
-// unconditionally on every platform. rdar://157587352.
-class WrapperMutationScope {
-public:
-#if PLATFORM(COCOA)
-    explicit WrapperMutationScope(DOMWrapperWorld& world)
-        : m_world(world)
+// The wrapper is not what keeps the view alive, so the view's address, which is its key, could be reused
+// for another view while the wrapper is alive. Keeping a reference to the view prevents that.
+struct DOMWrapperWorld::ArrayBufferViewWrapper {
+    WTF_MAKE_STRUCT_TZONE_ALLOCATED(ArrayBufferViewWrapper);
+
+    ArrayBufferViewWrapper(DOMWrapperWorld& world, JSC::ArrayBufferView& view)
+        : world(world)
+        , view(view)
     {
-        if (gGuardWrapperMaps) [[unlikely]]
-            enter();
-    }
-    ~WrapperMutationScope()
-    {
-        if (gGuardWrapperMaps) [[unlikely]]
-            leave();
     }
 
-    // The world whose m_wrappers backing is currently being mutated on this thread (so the backing
-    // allocator can record each (re)allocated table on it), or nullptr when no scope is active.
-    static DOMWrapperWorld* currentlyMutatedWorld() { return s_active ? s_active->m_world.ptr() : nullptr; }
-#else
-    explicit WrapperMutationScope(DOMWrapperWorld&) { }
-#endif
-    WrapperMutationScope(const WrapperMutationScope&) = delete;
-    WrapperMutationScope& operator=(const WrapperMutationScope&) = delete;
-
-#if PLATFORM(COCOA)
-private:
-    WEBCORE_EXPORT void enter();
-    WEBCORE_EXPORT void leave();
-    static thread_local WrapperMutationScope* s_active;
-    SingleThreadWeakRef<DOMWrapperWorld> m_world;
-    WrapperMutationScope* m_previous { nullptr };
-#endif
+    SingleThreadWeakPtr<DOMWrapperWorld> world;
+    const Ref<JSC::ArrayBufferView> view;
+    JSC::Weak<JSC::JSArrayBufferView> wrapper;
 };
 
-DOMWrapperWorld& NODELETE normalWorld(JSC::VM&);
+NODELETE DOMWrapperWorld& normalWorld(JSC::VM&);
 WEBCORE_EXPORT DOMWrapperWorld& mainThreadNormalWorldSingleton();
 
 inline DOMWrapperWorld& debuggerWorldSingleton() { return mainThreadNormalWorldSingleton(); }

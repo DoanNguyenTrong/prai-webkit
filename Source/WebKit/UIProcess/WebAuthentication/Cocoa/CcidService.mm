@@ -25,6 +25,7 @@
 
 #import "config.h"
 #import "CcidService.h"
+#import <wtf/Borrow.h>
 
 #if ENABLE(WEB_AUTHN)
 
@@ -32,9 +33,11 @@
 #import "CtapCcidDriver.h"
 #import "Logging.h"
 #import <CryptoTokenKit/TKSmartCard.h>
+#import <WebCore/AuthenticatorGetInfoResponse.h>
 #import <WebCore/AuthenticatorTransport.h>
 #import <wtf/BlockPtr.h>
 #import <wtf/RunLoop.h>
+#import <wtf/cocoa/TypeCastsCocoa.h>
 
 #define CCID_SERVICE_RELEASE_LOG(fmt, ...) RELEASE_LOG(WebAuthn, "%p - CcidService::" fmt, this, ##__VA_ARGS__)
 
@@ -82,6 +85,21 @@ void CcidService::didConnectTag()
     getInfo(CtapCcidDriver::create(connection.releaseNonNull(), m_connection->contactless() ? WebCore::AuthenticatorTransport::Nfc : WebCore::AuthenticatorTransport::SmartCard));
 }
 
+// A USB security key can also expose its FIDO applet over its own CCID interface. HidService finds the same key,
+// and commands sent over both interfaces at once collide.
+bool CcidService::shouldIgnoreAuthenticator(CtapDriver& driver, const fido::AuthenticatorGetInfoResponse& info)
+{
+    if (driver.transport() != WebCore::AuthenticatorTransport::SmartCard || !info.transports() || !info.transports()->contains(WebCore::AuthenticatorTransport::Usb))
+        return false;
+    RefPtr observer = this->observer();
+    if (!observer || !observer->isDiscovering(WebCore::AuthenticatorTransport::Usb))
+        return false;
+    CCID_SERVICE_RELEASE_LOG("shouldIgnoreAuthenticator: Using this security key over USB HID instead");
+    if (RefPtr connection = m_connection)
+        connection->stop();
+    return true;
+}
+
 void CcidService::startDiscoveryInternal()
 {
     platformStartDiscovery();
@@ -95,7 +113,7 @@ void CcidService::restartDiscoveryInternal()
 void CcidService::removeObservers()
 {
     if (m_slotsObserver) {
-        [[TKSmartCardSlotManager defaultManager] removeObserver:m_slotsObserver.get() forKeyPath:@"slotNames"];
+        [[TKSmartCardSlotManager defaultManager] removeObserver:protect(m_slotsObserver) forKeyPath:@"slotNames"];
         m_slotsObserver.clear();
     }
     for (auto observer : m_slotObservers.values())
@@ -111,7 +129,7 @@ void CcidService::platformStartDiscovery()
     m_connection = nullptr;
     removeObservers();
     m_slotsObserver = adoptNS([[_WKSmartCardSlotObserver alloc] initWithService:this]);
-    [[TKSmartCardSlotManager defaultManager] addObserver:m_slotsObserver.get() forKeyPath:@"slotNames" options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionInitial context:nil];
+    [[TKSmartCardSlotManager defaultManager] addObserver:protect(m_slotsObserver) forKeyPath:@"slotNames" options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionInitial context:nil];
 }
 
 void CcidService::onValidCard(RetainPtr<TKSmartCard>&& smartCard, RetainPtr<TKSmartCardSlot>&& slot)
@@ -134,8 +152,7 @@ void CcidService::updateSlots(NSArray *slots)
     for (NSString *nsName : slots) {
         auto name = String(nsName);
         slotsSet.add(name);
-        auto it = m_slotObservers.find(name);
-        if (it == m_slotObservers.end()) {
+        if (!m_slotObservers.contains(name)) {
             [[TKSmartCardSlotManager defaultManager] getSlotWithName:nsName reply:makeBlockPtr([this, protectedThis = Ref { *this }, name](TKSmartCardSlot * _Nullable slot) mutable {
                 auto slotObserver = adoptNS([[_WKSmartCardSlotStateObserver alloc] initWithService:this slot:WTF::move(slot)]);
                 [slot addObserver:slotObserver.get() forKeyPath:@"state" options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionInitial context:nil];
@@ -146,10 +163,10 @@ void CcidService::updateSlots(NSArray *slots)
         }
     }
     HashSet<String> staleSlots;
-    for (auto& slotPair : m_slotObservers) {
+    for (auto& slotPair : borrow(m_slotObservers)) {
         if (!slotsSet.contains(slotPair.key)) {
             staleSlots.add(slotPair.key);
-            [slotPair.value removeObserver];
+            [protect(slotPair.value) removeObserver];
         }
     }
     for (const String& slot : staleSlots)
@@ -179,7 +196,7 @@ void CcidService::updateSlots(NSArray *slots)
         if (!service)
             return;
         Ref protectedService = *service;
-        protectedService->updateSlots(retainPtr(change.get()[NSKeyValueChangeNewKey]).get());
+        protectedService->updateSlots(protect(checked_objc_cast<NSArray>(change.get()[NSKeyValueChangeNewKey])));
     });
 }
 @end
@@ -203,7 +220,7 @@ void CcidService::updateSlots(NSArray *slots)
 
     if (!m_service)
         return;
-    int state = [change[NSKeyValueChangeNewKey] intValue];
+    int state = [protect(change[NSKeyValueChangeNewKey]) intValue];
     switch (state) {
     case TKSmartCardSlotStateMissing:
         RELEASE_LOG(WebAuthn, "_WKSmartCardSlotStateObserver: state=Missing");
@@ -239,7 +256,7 @@ void CcidService::updateSlots(NSArray *slots)
 - (void)removeObserver
 {
     if (m_slot) {
-        [m_slot removeObserver:self forKeyPath:@"state"];
+        [protect(m_slot) removeObserver:self forKeyPath:@"state"];
         m_slot.clear();
     }
 }

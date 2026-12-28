@@ -26,6 +26,8 @@
 #pragma once
 
 #include "LayerHostingContext.h"
+#include "WebKitSharedExportMacros.h"
+#include <WebCore/FloatRect.h>
 #include <WebCore/FloatSize.h>
 #include <WebCore/PlatformLayer.h>
 #include <wtf/CompletionHandler.h>
@@ -37,7 +39,7 @@ namespace WebKit {
 
 class LayerHostingContext;
 
-class LayerHostingContextManager {
+class WEBKIT_SHARED_EXPORT LayerHostingContextManager {
     WTF_MAKE_TZONE_ALLOCATED(LayerHostingContextManager);
     WTF_MAKE_NONCOPYABLE(LayerHostingContextManager);
 public:
@@ -53,7 +55,9 @@ public:
     void setVideoLayerSizeFenced(const WebCore::FloatSize&, WTF::MachSendRightAnnotated&&, NOESCAPE CompletionHandler<void()>&& postCommitAction);
     WebCore::FloatSize videoLayerSize() const { return m_videoLayerSize; }
     void setVideoLayerSizeIfPossible();
-    void NODELETE setInitialVideoLayerSize(const WebCore::FloatSize&);
+    NODELETE void setInitialVideoLayerSize(const WebCore::FloatSize&);
+
+    std::optional<WebCore::FloatRect> rootLayerBoundsForTesting() const;
 
 private:
     Vector<HostingContextPromise::AutoRejectProducer> m_layerHostingContextRequests;

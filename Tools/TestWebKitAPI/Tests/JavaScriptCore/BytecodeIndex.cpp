@@ -27,7 +27,6 @@
 
 #include <JavaScriptCore/BytecodeIndex.h>
 
-
 namespace TestWebKitAPI {
 
 using JSC::BytecodeIndex;
@@ -79,4 +78,3 @@ TEST(JavaScriptCore_BytecodeIndex, ReservedBitsAreNotValid)
 }
 
 } // namespace TestWebKitAPI
-

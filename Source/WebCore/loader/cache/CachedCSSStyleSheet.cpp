@@ -31,8 +31,8 @@
 #include "CommonAtomStrings.h"
 #include "HTTPHeaderNames.h"
 #include "HTTPParsers.h"
+#include "MIMEType.h"
 #include "MemoryCache.h"
-#include "ParsedContentType.h"
 #include "SharedBuffer.h"
 #include "StyleSheetContents.h"
 #include "TextResourceDecoder.h"
@@ -45,7 +45,7 @@ namespace WebCore {
 
 CachedCSSStyleSheet::CachedCSSStyleSheet(CachedResourceRequest&& request, PAL::SessionID sessionID, const CookieJar* cookieJar)
     : CachedResource(WTF::move(request), Type::CSSStyleSheet, sessionID, cookieJar)
-    , m_decoder(TextResourceDecoder::create(cssContentTypeAtom(), request.charset()))
+    , m_decoder(TextResourceDecoder::create(TextResourceDecoder::ContentType::CSS, request.charset()))
 {
 }
 
@@ -57,19 +57,22 @@ CachedCSSStyleSheet::~CachedCSSStyleSheet()
 
 void CachedCSSStyleSheet::didAddClient(CachedResourceClient& client)
 {
-    ASSERT(client.resourceClientType() == CachedStyleSheetClient::expectedType());
-    // CachedResource::didAddClient() must be before setCSSStyleSheet(),
-    // because setCSSStyleSheet() may cause scripts to be executed, which could destroy 'c' if it is an instance of HTMLLinkElement.
-    // see the comment of HTMLLinkElement::setCSSStyleSheet.
-    CachedResource::didAddClient(client);
+    Ref protectedClient = client;
 
-    if (!isLoading())
-        downcast<CachedStyleSheetClient>(client).setCSSStyleSheet(m_resourceRequest.url().string(), response().url(), m_decoder->encoding().name(), this);
+    ASSERT(protectedClient->resourceClientType() == CachedStyleSheetClient::expectedType());
+    // CachedResource::didAddClient() must be before setCSSStyleSheet(),
+    // because setCSSStyleSheet() may cause scripts to be executed, which could destroy the client if it is an instance of HTMLLinkElement.
+    // see the comment of HTMLLinkElement::setCSSStyleSheet.
+    CachedResource::didAddClient(protectedClient);
+
+    // didAddClient calls client.notifyFinished, and the client might have removed itself, so check if it's still a client.
+    if (!isLoading() && hasClient(protectedClient))
+        downcast<CachedStyleSheetClient>(protectedClient).setCSSStyleSheet(m_resourceRequest.url().string(), response().url(), m_decoder->encoding().name(), *this);
 }
 
 void CachedCSSStyleSheet::setEncoding(const String& chs)
 {
-    protect(m_decoder)->setEncoding(chs, TextResourceDecoder::EncodingFromHTTPHeader);
+    protect(m_decoder)->setEncoding(chs, TextResourceDecoder::EncodingSource::HTTPHeader);
 }
 
 ASCIILiteral CachedCSSStyleSheet::encoding() const
@@ -77,23 +80,29 @@ ASCIILiteral CachedCSSStyleSheet::encoding() const
     return m_decoder->encoding().name();
 }
 
-const String CachedCSSStyleSheet::sheetText(MIMETypeCheckHint mimeTypeCheckHint, bool* hasValidMIMEType, bool* hasHTTPStatusOK) const
+std::expected<String, CachedCSSStyleSheet::Error> CachedCSSStyleSheet::sheetText(MIMETypeCheckHint mimeTypeCheckHint, ForceUTF8Encoding forceUTF8Encoding) const
 {
     // Ensure hasValidMIMEType and hasHTTPStatusOK always get set (even if m_data is null or empty) — which in turn
     // ensures that if the MIME type isn't text/css or the HTTP status isn't an OK status, we never load the resource.
     // https://html.spec.whatwg.org/#link-type-stylesheet:process-the-linked-resource
-    if (!canUseSheet(mimeTypeCheckHint, hasValidMIMEType, hasHTTPStatusOK))
-        return String();
+    if (auto err = canUseSheet(mimeTypeCheckHint))
+        return std::unexpected(*err);
 
-    RefPtr data = resourceBuffer();
+    RefPtr data = m_data;
     if (!data || data->isEmpty())
         return String();
 
-    if (!m_decodedSheetText.isNull())
-        return m_decodedSheetText;
+    switch (forceUTF8Encoding) {
+    case ForceUTF8Encoding::No:
+        if (!m_decodedSheetText.isNull())
+            return m_decodedSheetText;
 
-    // Don't cache the decoded text, regenerating is cheap and it can use quite a bit of memory.
-    return protect(m_decoder)->decodeAndFlush(data->makeContiguous()->span());
+        // Don't cache the decoded text, regenerating is cheap and it can use quite a bit of memory.
+        return protect(m_decoder)->decodeAndFlush(data->makeContiguous()->span());
+
+    case ForceUTF8Encoding::Yes:
+        return TextResourceDecoder::textFromUTF8(data->makeContiguous()->span());
+    }
 }
 
 void CachedCSSStyleSheet::setBodyDataFrom(const CachedResource& resource)
@@ -116,9 +125,9 @@ void CachedCSSStyleSheet::finishLoading(const FragmentedSharedBuffer* data, cons
         setEncodedSize(data->size());
         // Decode the data to find out the encoding and keep the sheet text around during checkNotify()
         m_decodedSheetText = protect(m_decoder)->decodeAndFlush(contiguousData->span());
-        setResourceBuffer(WTF::move(contiguousData));
+        m_data = WTF::move(contiguousData);
     } else {
-        setResourceBuffer(nullptr);
+        m_data = nullptr;
         setEncodedSize(0);
     }
     setLoading(false);
@@ -134,23 +143,31 @@ void CachedCSSStyleSheet::checkNotify(const NetworkLoadMetrics&, LoadWillContinu
 
     CachedResourceClientWalker<CachedStyleSheetClient> walker(*this);
     while (RefPtr client = walker.next())
-        client->setCSSStyleSheet(m_resourceRequest.url().string(), response().url(), m_decoder->encoding().name(), this);
+        client->setCSSStyleSheet(m_resourceRequest.url().string(), response().url(), m_decoder->encoding().name(), *this);
 }
 
-String CachedCSSStyleSheet::responseMIMEType() const
+std::optional<MIMEType> CachedCSSStyleSheet::responseMIMEType() const
 {
-    return extractMIMETypeFromMediaType(response().httpHeaderField(HTTPHeaderName::ContentType));
+    return extractMIMEType(response().httpHeaderFields());
 }
 
 bool CachedCSSStyleSheet::mimeTypeAllowedByNosniff() const
 {
-    return parseContentTypeOptionsHeader(response().httpHeaderField(HTTPHeaderName::XContentTypeOptions)) != ContentTypeOptionsDisposition::Nosniff || equalLettersIgnoringASCIICase(responseMIMEType(), "text/css"_s);
+    if (parseContentTypeOptionsHeader(response().httpHeaderField(HTTPHeaderName::XContentTypeOptions)) != ContentTypeOptionsDisposition::Nosniff)
+        return true;
+    auto mimeType = responseMIMEType();
+    return mimeType && mimeType->essence() == "text/css"_s;
 }
 
-bool CachedCSSStyleSheet::canUseSheet(MIMETypeCheckHint mimeTypeCheckHint, bool* hasValidMIMEType, bool* hasHTTPStatusOK) const
+ReferrerPolicy CachedCSSStyleSheet::referrerPolicy() const
+{
+    return parseReferrerPolicy(response().httpHeaderField(HTTPHeaderName::ReferrerPolicy), ReferrerPolicySource::HTTPHeader).value_or(ReferrerPolicy::EmptyString);
+}
+
+std::optional<CachedCSSStyleSheet::Error> CachedCSSStyleSheet::canUseSheet(MIMETypeCheckHint mimeTypeCheckHint) const
 {
     if (errorOccurred())
-        return false;
+        return CachedCSSStyleSheet::Error::UnsuccessfulRequest;
 
     // https://html.spec.whatwg.org/#fetching-and-processing-a-resource-from-a-link-element:processresponseconsumebody
     auto shouldAvoidUsingStyleSheetDueToUnsuccessfulRequest = [&] {
@@ -161,20 +178,14 @@ bool CachedCSSStyleSheet::canUseSheet(MIMETypeCheckHint mimeTypeCheckHint, bool*
         return response().url().protocolIsInHTTPFamily() && !response().isSuccessful();
     }();
 
-    if (shouldAvoidUsingStyleSheetDueToUnsuccessfulRequest) {
-        if (hasHTTPStatusOK)
-            *hasHTTPStatusOK = false;
-        return false;
-    }
+    if (shouldAvoidUsingStyleSheetDueToUnsuccessfulRequest)
+        return CachedCSSStyleSheet::Error::UnsuccessfulRequest;
 
-    if (!mimeTypeAllowedByNosniff()) {
-        if (hasValidMIMEType)
-            *hasValidMIMEType = false;
-        return false;
-    }
+    if (!mimeTypeAllowedByNosniff())
+        return CachedCSSStyleSheet::Error::InvalidMIMEType;
 
     if (mimeTypeCheckHint == MIMETypeCheckHint::Lax)
-        return true;
+        return std::nullopt;
 
     // This check exactly matches Firefox.  Note that we grab the Content-Type
     // header directly because we want to see what the value is BEFORE content
@@ -183,11 +194,12 @@ bool CachedCSSStyleSheet::canUseSheet(MIMETypeCheckHint mimeTypeCheckHint, bool*
     //
     // This code defaults to allowing the stylesheet for non-HTTP protocols so
     // folks can use standards mode for local HTML documents.
-    String mimeType = responseMIMEType();
-    bool typeOK = mimeType.isEmpty() || equalLettersIgnoringASCIICase(mimeType, "text/css"_s) || equalLettersIgnoringASCIICase(mimeType, "application/x-unknown-content-type"_s) || !isValidContentType(mimeType);
-    if (hasValidMIMEType)
-        *hasValidMIMEType = typeOK;
-    return typeOK;
+    auto mimeType = responseMIMEType();
+    bool typeOK = !mimeType || mimeType->essence() == "text/css"_s || mimeType->essence() == "application/x-unknown-content-type"_s;
+    if (!typeOK)
+        return Error::InvalidMIMEType;
+
+    return { };
 }
 
 void CachedCSSStyleSheet::destroyDecodedData()

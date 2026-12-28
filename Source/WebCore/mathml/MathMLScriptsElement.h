@@ -39,22 +39,34 @@ public:
 
     enum class ScriptType { Sub, Super, SubSup, Multiscripts, Under, Over, UnderOver };
     ScriptType scriptType() const { return m_scriptType; }
-    const Length& subscriptShift() LIFETIME_BOUND;
-    const Length& superscriptShift() LIFETIME_BOUND;
+    Length subscriptShift() const;
+    Length superscriptShift() const;
 
 protected:
     MathMLScriptsElement(const QualifiedName& tagName, Document&);
 
 private:
-    RenderPtr<RenderElement> createElementRenderer(Style::ComputedStyle&&, const RenderTreePosition&) override;
+    RenderPtr<RenderElement> createElementRenderer(UniqueRef<Style::ComputedStyle>&&, const RenderTreePosition&) override;
     bool acceptsLegacyMathVariantAttribute() override { return false; };
     void attributeChanged(const QualifiedName&, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason) override;
 
     const ScriptType m_scriptType;
-    std::optional<Length> m_subscriptShift;
-    std::optional<Length> m_superscriptShift;
 };
 
 }
+
+SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::MathMLScriptsElement)
+    static bool isType(const WebCore::MathMLElement& element)
+    {
+        return element.hasTagName(WebCore::MathMLNames::msubTag) || element.hasTagName(WebCore::MathMLNames::msupTag) || element.hasTagName(WebCore::MathMLNames::msubsupTag)
+            || element.hasTagName(WebCore::MathMLNames::mmultiscriptsTag) || element.hasTagName(WebCore::MathMLNames::munderTag) || element.hasTagName(WebCore::MathMLNames::moverTag)
+            || element.hasTagName(WebCore::MathMLNames::munderoverTag);
+    }
+    static bool isType(const WebCore::Node& node)
+    {
+        auto* mathMLElement = dynamicDowncast<WebCore::MathMLElement>(node);
+        return mathMLElement && isType(*mathMLElement);
+    }
+SPECIALIZE_TYPE_TRAITS_END()
 
 #endif // ENABLE(MATHML)

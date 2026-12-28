@@ -41,6 +41,8 @@ class LayerHostingContext;
 
 // PlatformCALayerRemoteCustom is used for CALayers that live in the web process and are hosted into the UI process via remote context.
 class PlatformCALayerRemoteCustom final : public PlatformCALayerRemote {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(PlatformCALayerRemoteCustom);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(PlatformCALayerRemoteCustom);
     friend class PlatformCALayerRemote;
 public:
     static Ref<PlatformCALayerRemote> create(PlatformLayer *, WebCore::PlatformCALayerClient*, RemoteLayerTreeContext&);
@@ -53,7 +55,7 @@ public:
 
     virtual ~PlatformCALayerRemoteCustom();
 
-    PlatformLayer* platformLayer() const override { return m_platformLayer.get(); }
+    PlatformLayer* platformLayer() const LIFETIME_BOUND override { return m_platformLayer.get(); }
 
     uint32_t hostingContextID() override;
 
@@ -80,10 +82,10 @@ private:
     void setContents(CFTypeRef) override;
 
     bool m_hasVideo { false };
-    std::unique_ptr<LayerHostingContext> m_layerHostingContext;
+    const std::unique_ptr<LayerHostingContext> m_layerHostingContext;
     const RetainPtr<PlatformLayer> m_platformLayer;
 #if ENABLE(MODEL_PROCESS)
-    RefPtr<WebCore::ModelContext> m_modelContext;
+    const RefPtr<WebCore::ModelContext> m_modelContext;
 #endif
 };
 

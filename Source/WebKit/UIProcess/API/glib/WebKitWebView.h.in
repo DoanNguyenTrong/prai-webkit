@@ -27,7 +27,9 @@
 #define WebKitWebView_h
 
 #include <@API_INCLUDE_PREFIX@/WebKitAuthenticationRequest.h>
+#include <@API_INCLUDE_PREFIX@/WebKitApplicationManifest.h>
 #include <@API_INCLUDE_PREFIX@/WebKitBackForwardList.h>
+#include <@API_INCLUDE_PREFIX@/WebKitColorChooserRequest.h>
 #include <@API_INCLUDE_PREFIX@/WebKitContextMenu.h>
 #include <@API_INCLUDE_PREFIX@/WebKitDefines.h>
 #include <@API_INCLUDE_PREFIX@/WebKitEditorState.h>
@@ -67,7 +69,6 @@
 #if !ENABLE(2022_GLIB_API)
 #include <JavaScriptCore/JSBase.h>
 #endif
-#include <webkit/WebKitColorChooserRequest.h>
 #include <webkit/WebKitWebInspector.h>
 #include <webkit/WebKitWebViewBase.h>
 #elif PLATFORM(WPE)
@@ -339,12 +340,8 @@ struct _WebKitWebViewClass {
 
     gboolean   (* context_menu)                (WebKitWebView               *web_view,
                                                 WebKitContextMenu           *context_menu,
-#if !ENABLE(2022_GLIB_API)
-#if PLATFORM(GTK)
+#if PLATFORM(GTK) && !ENABLE(2022_GLIB_API)
                                                 GdkEvent                    *event,
-#elif PLATFORM(WPE)
-                                                void                        *event,
-#endif
 #endif
                                                 WebKitHitTestResult         *hit_test_result);
 
@@ -388,14 +385,9 @@ struct _WebKitWebViewClass {
 
     gboolean   (* query_permission_state)      (WebKitWebView               *web_view,
                                                 WebKitPermissionStateQuery  *query);
-
-#if PLATFORM(WPE) && !ENABLE(2022_GLIB_API)
-    /*< private >*/
-    void (*_webkit_reserved0) (void);
-    void (*_webkit_reserved1) (void);
-    void (*_webkit_reserved2) (void);
-    void (*_webkit_reserved3) (void);
-    void (*_webkit_reserved4) (void);
+#if PLATFORM(WPE)
+    gboolean   (* run_color_chooser)           (WebKitWebView               *web_view,
+                                                WebKitColorChooserRequest   *request);
 #endif
 
 #if ENABLE(2022_GLIB_API)
@@ -430,7 +422,10 @@ struct _WebKitWebViewClass {
     void (*_webkit_reserved27) (void);
     void (*_webkit_reserved28) (void);
     void (*_webkit_reserved29) (void);
+#if PLATFORM(GTK)
+    /* WPE has one fewer slot, used by run_color_chooser */
     void (*_webkit_reserved30) (void);
+#endif
 #endif
 };
 
@@ -455,28 +450,10 @@ webkit_web_view_new_with_user_content_manager        (WebKitUserContentManager  
 
 #if PLATFORM(WPE)
 #if USE(LIBWPE)
-WEBKIT_API WebKitWebView *
+WEBKIT_DEPRECATED WebKitWebView *
 webkit_web_view_new                                  (WebKitWebViewBackend      *backend);
 
-#if !ENABLE(2022_GLIB_API)
-WEBKIT_API WebKitWebView *
-webkit_web_view_new_with_related_view                (WebKitWebViewBackend      *backend,
-                                                      WebKitWebView             *web_view);
-
-WEBKIT_API WebKitWebView *
-webkit_web_view_new_with_context                     (WebKitWebViewBackend      *backend,
-                                                      WebKitWebContext          *context);
-
-WEBKIT_API WebKitWebView *
-webkit_web_view_new_with_settings                    (WebKitWebViewBackend      *backend,
-                                                      WebKitSettings            *settings);
-
-WEBKIT_API WebKitWebView *
-webkit_web_view_new_with_user_content_manager        (WebKitWebViewBackend      *backend,
-                                                      WebKitUserContentManager  *user_content_manager);
-#endif
-
-WEBKIT_API WebKitWebViewBackend *
+WEBKIT_DEPRECATED WebKitWebViewBackend *
 webkit_web_view_get_backend                          (WebKitWebView             *web_view);
 #endif
 
@@ -554,6 +531,9 @@ webkit_web_view_is_loading                           (WebKitWebView             
 WEBKIT_API gboolean
 webkit_web_view_is_playing_audio                     (WebKitWebView             *web_view);
 
+WEBKIT_API gboolean
+webkit_web_view_has_protected_media                  (WebKitWebView             *web_view);
+
 WEBKIT_API void
 webkit_web_view_set_is_muted                         (WebKitWebView             *web_view,
                                                       gboolean                   muted);
@@ -610,6 +590,17 @@ webkit_web_view_get_favicon                          (WebKitWebView             
 #if ENABLE(2022_GLIB_API)
 WEBKIT_API WebKitImageList *
 webkit_web_view_get_page_icons                       (WebKitWebView             *web_view);
+
+WEBKIT_API void
+webkit_web_view_get_application_manifest             (WebKitWebView             *web_view,
+                                                      GCancellable              *cancellable,
+                                                      GAsyncReadyCallback        callback,
+                                                      gpointer                   user_data);
+
+WEBKIT_API WebKitApplicationManifest *
+webkit_web_view_get_application_manifest_finish      (WebKitWebView             *web_view,
+                                                      GAsyncResult              *result,
+                                                      GError                   **error);
 #endif
 
 WEBKIT_API const gchar *
@@ -680,6 +671,16 @@ webkit_web_view_evaluate_javascript                  (WebKitWebView             
                                                       GAsyncReadyCallback        callback,
                                                       gpointer                   user_data);
 
+WEBKIT_API void
+webkit_web_view_evaluate_javascript_without_user_gesture(WebKitWebView             *web_view,
+                                                         const char                *script,
+                                                         gssize                     length,
+                                                         const char                *world_name,
+                                                         const char                *source_uri,
+                                                         GCancellable              *cancellable,
+                                                         GAsyncReadyCallback        callback,
+                                                         gpointer                   user_data);
+
 WEBKIT_API JSCValue *
 webkit_web_view_evaluate_javascript_finish           (WebKitWebView             *web_view,
                                                       GAsyncResult              *result,
@@ -695,6 +696,17 @@ webkit_web_view_call_async_javascript_function       (WebKitWebView             
                                                       GCancellable              *cancellable,
                                                       GAsyncReadyCallback        callback,
                                                       gpointer                   user_data);
+
+WEBKIT_API void
+webkit_web_view_call_async_javascript_function_without_user_gesture(WebKitWebView             *web_view,
+                                                                    const char                *body,
+                                                                    gssize                     length,
+                                                                    GVariant                  *arguments,
+                                                                    const char                *world_name,
+                                                                    const char                *source_uri,
+                                                                    GCancellable              *cancellable,
+                                                                    GAsyncReadyCallback        callback,
+                                                                    gpointer                   user_data);
 
 WEBKIT_API JSCValue *
 webkit_web_view_call_async_javascript_function_finish(WebKitWebView             *web_view,
@@ -872,14 +884,14 @@ webkit_web_view_remove_frame_displayed_callback      (WebKitWebView             
                                                       guint                        id);
 #endif
 
-WEBKIT_API void
+WEBKIT_DEPRECATED void
 webkit_web_view_send_message_to_page                 (WebKitWebView             *web_view,
                                                       WebKitUserMessage         *message,
                                                       GCancellable              *cancellable,
                                                       GAsyncReadyCallback        callback,
                                                       gpointer                   user_data);
 
-WEBKIT_API WebKitUserMessage *
+WEBKIT_DEPRECATED WebKitUserMessage *
 webkit_web_view_send_message_to_page_finish          (WebKitWebView             *web_view,
                                                       GAsyncResult              *result,
                                                       GError                   **error);
@@ -1086,6 +1098,96 @@ webkit_web_view_leave_immersive_mode                 (WebKitWebView             
  * Since: 2.38
  *
  * Deprecated: 2.40: Use webkit_web_view_call_async_javascript_function() instead.
+ */
+#endif
+
+#if USE(GI_FINISH_FUNC_ANNOTATION)
+/**
+ * webkit_web_view_evaluate_javascript_without_user_gesture: (finish-func evaluate_javascript_finish)
+ * @web_view: a #WebKitWebView
+ * @script: the script to evaluate
+ * @length: length of @script, or -1 if @script is a nul-terminated string
+ * @world_name: (nullable): the name of a #WebKitScriptWorld or %NULL to use the default
+ * @source_uri: (nullable): the source URI
+ * @cancellable: (nullable): a #GCancellable or %NULL to ignore
+ * @callback: (scope async): a #GAsyncReadyCallback to call when the script finished
+ * @user_data: the data to pass to callback function
+ *
+ * Asynchronously evaluate @script as webkit_web_view_evaluate_javascript() does, but without a user gesture.
+ *
+ * webkit_web_view_evaluate_javascript() runs @script as if the user had interacted with the page: while it runs, the
+ * script may do what only a user gesture allows, such as opening a window, and afterwards the page counts as one the
+ * user has interacted with, so it may ask for confirmation before the user leaves it. This function runs @script as
+ * the page's own scripts run, so that a script the application runs on its own, such as a check after every load,
+ * grants the page neither.
+ *
+ * Call webkit_web_view_evaluate_javascript_finish() to get the result of the operation.
+ *
+ * Since: 2.56
+ */
+
+/**
+ * webkit_web_view_call_async_javascript_function_without_user_gesture: (finish-func call_async_javascript_function_finish)
+ * @web_view: a #WebKitWebView
+ * @body: the function body
+ * @length: length of @body, or -1 if @body is a nul-terminated string
+ * @arguments: (nullable): a #GVariant with format `a{sv}` storing the function arguments, or %NULL
+ * @world_name: (nullable): the name of a #WebKitScriptWorld or %NULL to use the default
+ * @source_uri: (nullable): the source URI
+ * @cancellable: (nullable): a #GCancellable or %NULL to ignore
+ * @callback: (scope async): a #GAsyncReadyCallback to call when the script finished
+ * @user_data: the data to pass to callback function
+ *
+ * Asynchronously call @body as webkit_web_view_call_async_javascript_function() does, but without a user gesture,
+ * as webkit_web_view_evaluate_javascript_without_user_gesture() explains.
+ *
+ * Call webkit_web_view_call_async_javascript_function_finish() to get the result of the operation.
+ *
+ * Since: 2.56
+ */
+#else
+/**
+ * webkit_web_view_evaluate_javascript_without_user_gesture:
+ * @web_view: a #WebKitWebView
+ * @script: the script to evaluate
+ * @length: length of @script, or -1 if @script is a nul-terminated string
+ * @world_name: (nullable): the name of a #WebKitScriptWorld or %NULL to use the default
+ * @source_uri: (nullable): the source URI
+ * @cancellable: (nullable): a #GCancellable or %NULL to ignore
+ * @callback: (scope async): a #GAsyncReadyCallback to call when the script finished
+ * @user_data: the data to pass to callback function
+ *
+ * Asynchronously evaluate @script as webkit_web_view_evaluate_javascript() does, but without a user gesture.
+ *
+ * webkit_web_view_evaluate_javascript() runs @script as if the user had interacted with the page: while it runs, the
+ * script may do what only a user gesture allows, such as opening a window, and afterwards the page counts as one the
+ * user has interacted with, so it may ask for confirmation before the user leaves it. This function runs @script as
+ * the page's own scripts run, so that a script the application runs on its own, such as a check after every load,
+ * grants the page neither.
+ *
+ * Call webkit_web_view_evaluate_javascript_finish() to get the result of the operation.
+ *
+ * Since: 2.56
+ */
+
+/**
+ * webkit_web_view_call_async_javascript_function_without_user_gesture:
+ * @web_view: a #WebKitWebView
+ * @body: the function body
+ * @length: length of @body, or -1 if @body is a nul-terminated string
+ * @arguments: (nullable): a #GVariant with format `a{sv}` storing the function arguments, or %NULL
+ * @world_name: (nullable): the name of a #WebKitScriptWorld or %NULL to use the default
+ * @source_uri: (nullable): the source URI
+ * @cancellable: (nullable): a #GCancellable or %NULL to ignore
+ * @callback: (scope async): a #GAsyncReadyCallback to call when the script finished
+ * @user_data: the data to pass to callback function
+ *
+ * Asynchronously call @body as webkit_web_view_call_async_javascript_function() does, but without a user gesture,
+ * as webkit_web_view_evaluate_javascript_without_user_gesture() explains.
+ *
+ * Call webkit_web_view_call_async_javascript_function_finish() to get the result of the operation.
+ *
+ * Since: 2.56
  */
 #endif
 

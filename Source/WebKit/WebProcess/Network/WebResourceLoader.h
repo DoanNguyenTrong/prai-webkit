@@ -27,6 +27,7 @@
 
 #include "Connection.h"
 #include "MessageSender.h"
+#include "SandboxExtension.h"
 #include "ServiceWorkerTimingInfo.h"
 #include "WebPageProxyIdentifier.h"
 #include "WebResourceInterceptController.h"
@@ -37,6 +38,7 @@
 #include <wtf/MonotonicTime.h>
 #include <wtf/RefCounted.h>
 #include <wtf/RefPtr.h>
+#include <wtf/WeakPtr.h>
 
 namespace IPC {
 class FormDataReference;
@@ -46,6 +48,7 @@ class SharedBufferReference;
 namespace WebCore {
 class ContentFilterUnblockHandler;
 class NetworkLoadMetrics;
+class PendingStreamState;
 class ResourceError;
 class ResourceLoader;
 class ResourceRequest;
@@ -58,7 +61,7 @@ namespace WebKit {
 
 enum class PrivateRelayed : bool;
 
-class WebResourceLoader : public RefCounted<WebResourceLoader>, public IPC::MessageSender {
+class WebResourceLoader : public RefCounted<WebResourceLoader>, public IPC::MessageSender, public CanMakeWeakPtr<WebResourceLoader> {
 public:
     struct TrackingParameters {
         WebPageProxyIdentifier webPageProxyID;
@@ -67,18 +70,20 @@ public:
         WebCore::ResourceLoaderIdentifier resourceID;
     };
 
-    static Ref<WebResourceLoader> create(Ref<WebCore::ResourceLoader>&&, const std::optional<TrackingParameters>&);
+    static Ref<WebResourceLoader> create(Ref<WebCore::ResourceLoader>&&, const std::optional<TrackingParameters>&, RefPtr<WebCore::PendingStreamState>&& = { });
 
     ~WebResourceLoader();
 
     void didReceiveMessage(IPC::Connection&, IPC::Decoder&);
 
-    WebCore::ResourceLoader* resourceLoader() const { return m_coreLoader.get(); }
+    WebCore::ResourceLoader* resourceLoader() const LIFETIME_BOUND { return m_coreLoader.get(); }
 
     void detachFromCoreLoader();
 
 private:
-    WebResourceLoader(Ref<WebCore::ResourceLoader>&&, const std::optional<TrackingParameters>&);
+    WebResourceLoader(Ref<WebCore::ResourceLoader>&&, const std::optional<TrackingParameters>&, RefPtr<WebCore::PendingStreamState>&&);
+
+    void initPendingStreamState();
 
     // IPC::MessageSender
     IPC::Connection* messageSenderConnection() const override;
@@ -89,15 +94,22 @@ private:
     void didReceiveResponse(WebCore::ResourceResponse&&, PrivateRelayed, bool needsContinueDidReceiveResponseMessage, std::optional<WebCore::NetworkLoadMetrics>&&);
     void didReceiveData(IPC::SharedBufferReference&& data, uint64_t bytesTransferredOverNetwork);
     void didFinishResourceLoad(WebCore::NetworkLoadMetrics&&);
+#if USE(QUICK_LOOK)
+    void didFinishQuickLookResourceLoad(URL&& temporaryQuickLookFileURL, SandboxExtension::Handle&&);
+#endif
     void didFailResourceLoad(const WebCore::ResourceError&);
     void didFailServiceWorkerLoad(const WebCore::ResourceError&);
     void serviceWorkerDidNotHandle();
     void updateResultingClientIdentifier(WTF::UUID currentIdentifier, WTF::UUID newIdentifier);
+    void cancelPendingStreamUpload();
+    void serviceWorkerPendingStreamForwardingNeedData();
 
     void didBlockAuthenticationChallenge();
     void setServiceWorkerTimingInfo(ServiceWorkerTimingInfo&& info) { m_serviceWorkerTimingInfo = WTF::move(info); }
 
     void stopLoadingAfterXFrameOptionsOrContentSecurityPolicyDenied(const WebCore::ResourceResponse&);
+
+    void drainPendingStreamIfPossible();
 
     WebCore::MainFrameMainResource mainFrameMainResource() const;
     
@@ -109,12 +121,15 @@ private:
     void contentFilterDidBlockLoad(WebCore::ContentFilterUnblockHandler&&, String&& unblockRequestDeniedScript, const WebCore::ResourceError&, const URL& blockedPageURL, WebCore::SubstituteData&&);
 #endif
 
-    size_t NODELETE calculateBytesTransferredOverNetworkDelta(size_t bytesTransferredOverNetwork);
+    NODELETE size_t calculateBytesTransferredOverNetworkDelta(size_t bytesTransferredOverNetwork);
     void updateNetworkLoadMetrics(WebCore::NetworkLoadMetrics&);
 
     RefPtr<WebCore::ResourceLoader> m_coreLoader;
     const std::optional<TrackingParameters> m_trackingParameters;
     WebResourceInterceptController m_interceptController;
+    RefPtr<WebCore::PendingStreamState> m_pendingStreamState;
+    uint64_t m_pendingStreamBytesForwardedToNetworkProcess { 0 };
+    uint64_t m_pendingStreamBytesSentByNetwork { 0 };
     size_t m_numBytesReceived { 0 };
     size_t m_bytesTransferredOverNetwork { 0 };
 

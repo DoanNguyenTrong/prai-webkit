@@ -48,6 +48,8 @@ class GLibPort(Port):
     def __init__(self, *args, **kwargs):
         super(GLibPort, self).__init__(*args, **kwargs)
         self._display_server = self.get_option("display_server")
+        self._gl_rendering_backend = self.get_option("gl_rendering_backend")
+        self._skia_rendering_backend = self.get_option("skia_rendering_backend")
 
         if self.get_option("leaks"):
             self._leakdetector = LeakDetectorValgrind(self._executive, self._filesystem, self.results_directory())
@@ -110,12 +112,27 @@ class GLibPort(Port):
         if self.get_option("leaks"):
             self._leakdetector.clean_leaks_files_from_results_directory()
 
+    def prepare_test_driver_cache_directory(self, environment):
+        # GStreamer keeps its registry in XDG_CACHE_HOME, which is empty for every driver, so the first web
+        # process of every driver would scan all the GStreamer plugins. That can take several seconds, making
+        # the first test of the driver time out, so scan them here, before the driver starts.
+        if 'GST_REGISTRY' in environment or self._filesystem.exists(self._filesystem.join(environment['XDG_CACHE_HOME'], 'gstreamer-1.0')):
+            return
+        command = ['gst-inspect-1.0', '--version']
+        if self._should_use_jhbuild():
+            command = self._jhbuild_wrapper + command
+        try:
+            self._executive.run_command(command, env=environment, return_exit_code=True)
+        except OSError as error:
+            _log.debug('Could not create the GStreamer registry: %s' % error)
+
     def setup_environ_for_server(self, server_name=None):
         environment = super(GLibPort, self).setup_environ_for_server(server_name)
         self._copy_value_from_environ_if_set(environment, 'G_DEBUG')
         if 'G_DEBUG' not in environment.keys():
             environment['G_DEBUG'] = 'fatal-criticals'
         environment['GSETTINGS_BACKEND'] = 'memory'
+        environment['WEBKIT_DISABLE_CONFIG_FILE'] = '1'
 
         environment['TEST_RUNNER_INJECTED_BUNDLE_FILENAME'] = self._build_path('lib', 'libTestRunnerInjectedBundle.so')
         environment['WEBKIT_EXEC_PATH'] = self._build_path('bin')
@@ -129,7 +146,7 @@ class GLibPort(Port):
 
         # Copy all GStreamer related env vars
         self._copy_values_from_environ_with_prefix(environment, 'GST_')
-        self._copy_value_from_environ_if_set(environment, 'WEBKIT_GST_DISABLE_WEBRTC_NETWORK_SANDBOX')
+        self._copy_values_from_environ_with_prefix(environment, 'WEBKIT_GST_')
 
         gst_feature_rank_override = os.environ.get('GST_PLUGIN_FEATURE_RANK')
         # Disable hardware-accelerated device providers, encoders and decoders. Depending on the underlying platform
@@ -152,18 +169,10 @@ class GLibPort(Port):
             environment['GST_DEBUG_NO_COLOR'] = '1'
 
         environment['WEBKIT_GST_ALLOW_PLAYBACK_OF_INVISIBLE_VIDEOS'] = '1'
-        environment['WEBKIT_GST_WEBRTC_FORCE_EARLY_VIDEO_DECODING'] = '1'
-
-        # Match our WebRTC stats cache expiration time with LibWebRTC, since some tests actually expect this.
-        environment['WEBKIT_GST_WEBRTC_STATS_CACHE_EXPIRATION_TIME_MS'] = '50'
 
         # Fake a sound card with 2 output channels. Apparently we cannot assume test bots have an
         # actual sound card.
         environment['WEBKIT_GST_MAX_NUMBER_OF_AUDIO_OUTPUT_CHANNELS'] = '2'
-
-        # LibRice logging, example: RICE_LOG=trace. If unspecified, silence all errors because they might appear in tests output.
-        if 'RICE_LOG' not in os.environ.keys():
-            environment['RICE_LOG'] = 'none'
 
         # For GDB debuginfod support.
         self._copy_values_from_environ_with_prefix(environment, 'DEBUGINFOD_')

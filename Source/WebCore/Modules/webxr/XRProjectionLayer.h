@@ -33,6 +33,10 @@
 #include <WebCore/IntRect.h>
 #include <wtf/RefPtr.h>
 
+#if ENABLE(WEBGPU)
+#include "GPUTextureFormat.h"
+#endif
+
 #if PLATFORM(COCOA)
 #include <wtf/MachSendRight.h>
 #endif
@@ -58,9 +62,19 @@ public:
     bool ignoreDepthValues() const;
     void setIgnoreDepthValues(bool ignoreDepthValues) { m_ignoreDepthValues = ignoreDepthValues; }
 
+#if ENABLE(WEBGPU)
+    GPUTextureFormat colorFormat() const { return m_colorFormat; }
+    void setColorFormat(GPUTextureFormat format) { m_colorFormat = format; }
+
+    // The depthStencilFormat this layer was created with, if any. std::nullopt is what makes this
+    // layer's sub-images report a null depthStencilTexture.
+    std::optional<GPUTextureFormat> depthStencilFormat() const { return m_depthStencilFormat; }
+    void setDepthStencilFormat(std::optional<GPUTextureFormat> format) { m_depthStencilFormat = format; }
+#endif
+
     std::optional<float> fixedFoveation() const;
     void setFixedFoveation(std::optional<float>);
-    WebXRRigidTransform* NODELETE deltaPose() const;
+    NODELETE WebXRRigidTransform* deltaPose() const;
     void setDeltaPose(WebXRRigidTransform*);
 
     void setViewport(size_t viewIndex, const IntRect&);
@@ -84,7 +98,10 @@ private:
     Vector<IntRect> computeViewports();
 
     bool m_ignoreDepthValues { false };
+    std::optional<float> m_fixedFoveation;
 #if ENABLE(WEBGPU)
+    GPUTextureFormat m_colorFormat { GPUTextureFormat::Bgra8unorm };
+    std::optional<GPUTextureFormat> m_depthStencilFormat;
     std::optional<PlatformXR::FrameData::LayerData> m_layerData;
 #endif
     RefPtr<WebXRRigidTransform> m_deltaPose;

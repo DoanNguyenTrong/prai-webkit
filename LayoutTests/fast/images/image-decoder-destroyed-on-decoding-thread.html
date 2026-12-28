@@ -37,7 +37,7 @@
             const urls = [];
             for (let index = 0; index < imageCount; ++index) {
                 // A distinct URL per image ensures a distinct ImageDecoder per image.
-                urls.push(`../../fast/images/resources/animated-red-green-blue.mp4?index=${index}`);
+                urls.push(`resources/animated-red-green-blue.mp4?index=${index}`);
             }
 
             images = (await Promise.all(urls.map(loadImage))).filter(image => image);

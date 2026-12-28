@@ -66,7 +66,7 @@ public:
     virtual RefPtr<StyleRuleWithNesting> prepareChildStyleRuleForNesting(StyleRule&);
     virtual void getChildStyleSheets(HashSet<Ref<CSSStyleSheet>>&) { }
 
-    Lock& opaqueRootLockForGC() const { return m_opaqueRootLockForGC; }
+    Lock& opaqueRootLockForGC() const LIFETIME_BOUND { return m_opaqueRootLockForGC; }
 
     // Computes the opaque root of this rule for the JS garbage collector. Called from the
     // parallel GC marker threads as well as from the mutator, so it walks the parent links
@@ -75,7 +75,7 @@ public:
     // create CSSOM wrappers and are main-thread only.
     WEBCORE_EXPORT WebCoreOpaqueRoot opaqueRootForGCThread();
 
-    WEBCORE_EXPORT ExceptionOr<void> NODELETE setCssText(const String&);
+    NODELETE WEBCORE_EXPORT ExceptionOr<void> setCssText(const String&);
 
 protected:
     explicit CSSRule(CSSStyleSheet*);
@@ -89,9 +89,10 @@ private:
     mutable unsigned char m_hasCachedSelectorText : 1;
     unsigned char m_parentIsRule : 1;
     mutable Lock m_opaqueRootLockForGC;
+    // FIXME: These are raw back pointers to the parent, selected by m_parentIsRule. Use WeakPtr instead.
     union {
-        CSSRule* m_parentRule;
-        CSSStyleSheet* m_parentStyleSheet;
+        SUPPRESS_UNCOUNTED_MEMBER CSSRule* m_parentRule;
+        SUPPRESS_UNCOUNTED_MEMBER CSSStyleSheet* m_parentStyleSheet;
     };
 };
 

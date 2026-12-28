@@ -28,11 +28,13 @@
 
 #if ENABLE(LEGACY_ENCRYPTED_MEDIA)
 
+#include "DocumentQuirks.h"
 #include "HTMLMediaElement.h"
 #include "JSDOMPromiseDeferred.h"
 #include "MediaKeySystemRequest.h"
 #include "WebKitMediaKeySession.h"
 #include <JavaScriptCore/Uint8Array.h>
+#include <wtf/Borrow.h>
 
 namespace WebCore {
 
@@ -70,7 +72,7 @@ WebKitMediaKeys::~WebKitMediaKeys()
 {
     // From <http://dvcs.w3.org/hg/html-media/raw-file/tip/encrypted-media/encrypted-media.html#dom-media-keys-constructor>:
     // When destroying a MediaKeys object, follow the steps in close().
-    for (auto& session : m_sessions) {
+    for (Ref session : borrow(m_sessions)) {
         session->close();
         session->detachKeys();
     }
@@ -115,12 +117,21 @@ ExceptionOr<Ref<WebKitMediaKeySession>> WebKitMediaKeys::createSession(Document&
     return session;
 }
 
-bool WebKitMediaKeys::isTypeSupported(const String& keySystem, const String& mimeType)
+bool WebKitMediaKeys::isTypeSupported(const Document& document, const String& keySystem, const String& mimeType)
 {
     // 1. If keySystem contains an unrecognized or unsupported Key System, return false and abort these steps.
     // Key system string comparison is case-sensitive.
     if (keySystem.isEmpty() || !LegacyCDM::supportsKeySystem(keySystem))
         return false;
+
+#if PLATFORM(COCOA)
+    if (document.quirks().needsWebKitMediaKeysTransportStreamIsTypeSupportedQuirk()
+        && keySystem == "com.apple.fps.1_0"_s
+        && mimeType.startsWithIgnoringASCIICase("video/mp2t"_s))
+        return true;
+#else
+    UNUSED_PARAM(document);
+#endif
 
     // 2. If type is null or an empty string, return true and abort these steps.
     if (mimeType.isEmpty())
@@ -166,7 +177,7 @@ void WebKitMediaKeys::keyAdded()
 
 RefPtr<ArrayBuffer> WebKitMediaKeys::cachedKeyForKeyId(const String& keyId) const
 {
-    for (auto& session : m_sessions) {
+    for (Ref session : borrow(m_sessions)) {
         if (auto key = session->cachedKeyForKeyId(keyId))
             return key;
     }

@@ -47,7 +47,7 @@ private:
     void initialize(Ref<RealtimeMediaSource>&& source)
     {
         ensureOnMainThread([protectedThis = Ref { *this }, source = WTF::move(source)] () mutable {
-            protectedThis->m_observer = makeUnique<PreventSourceFromEndingObserver>(WTF::move(source));
+            lazyInitialize(protectedThis->m_observer, makeUnique<PreventSourceFromEndingObserver>(WTF::move(source)));
         });
     }
 
@@ -79,7 +79,7 @@ private:
         const Ref<RealtimeMediaSource> m_source;
     };
 
-    std::unique_ptr<PreventSourceFromEndingObserver> m_observer;
+    const std::unique_ptr<PreventSourceFromEndingObserver> m_observer;
 };
 
 MediaStreamTrackDataHolder::MediaStreamTrackDataHolder(MediaStreamTrackData&& data, Ref<RealtimeMediaSource>&& source)
@@ -91,11 +91,11 @@ MediaStreamTrackDataHolder::MediaStreamTrackDataHolder(MediaStreamTrackData&& da
 
 MediaStreamTrackDataHolder::~MediaStreamTrackDataHolder() = default;
 
-MediaStreamTrackData MediaStreamTrackData::isolatedCopy(ShouldUpdateId shouldUpdateId) const
+MediaStreamTrackData MediaStreamTrackData::clone(ShouldUpdateId shouldUpdateId) const
 {
     return {
-        .trackId = shouldUpdateId == ShouldUpdateId::Yes ? createVersion4UUIDString() : trackId.isolatedCopy(),
-        .label = label.isolatedCopy(),
+        .trackId = shouldUpdateId == ShouldUpdateId::Yes ? createVersion4UUIDString() : trackId,
+        .label = label,
         .type = type,
         .deviceType = deviceType,
         .isEnabled = isEnabled,
@@ -104,15 +104,15 @@ MediaStreamTrackData MediaStreamTrackData::isolatedCopy(ShouldUpdateId shouldUpd
         .isProducingData = isProducingData,
         .isMuted = isMuted,
         .isInterrupted = isInterrupted,
-        .settings = settings.isolatedCopy(),
-        .capabilities = capabilities.isolatedCopy(),
+        .settings = settings,
+        .capabilities = capabilities,
         .settingsCapabilitiesUpdateCount = settingsCapabilitiesUpdateCount
     };
 }
 
 std::unique_ptr<MediaStreamTrackDataHolder> MediaStreamTrackDataHolder::copy() const
 {
-    return makeUnique<MediaStreamTrackDataHolder>(m_data.isolatedCopy(MediaStreamTrackData::ShouldUpdateId::No), m_source.copyRef());
+    return makeUnique<MediaStreamTrackDataHolder>(m_data.clone(MediaStreamTrackData::ShouldUpdateId::No), m_source.copyRef());
 }
 
 } // namespace WebCore

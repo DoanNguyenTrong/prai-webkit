@@ -32,6 +32,8 @@
 namespace WebKit {
 
 class PlatformCALayerRemoteModelHosting final : public PlatformCALayerRemote {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(PlatformCALayerRemoteModelHosting);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(PlatformCALayerRemoteModelHosting);
     friend class PlatformCALayerRemote;
 public:
     static Ref<PlatformCALayerRemote> create(Ref<WebCore::Model>, WebCore::PlatformCALayerClient*, RemoteLayerTreeContext&);
@@ -49,7 +51,7 @@ private:
     
     void dumpAdditionalProperties(TextStream&, OptionSet<WebCore::PlatformLayerTreeAsTextFlags>) final;
 
-    Ref<WebCore::Model> m_model;
+    const Ref<WebCore::Model> m_model;
 };
 
 } // namespace WebKit

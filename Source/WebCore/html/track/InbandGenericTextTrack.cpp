@@ -33,6 +33,7 @@
 #include "InbandTextTrackPrivate.h"
 #include "Logging.h"
 #include "ScriptExecutionContext.h"
+#include "StyleSheetContents.h"
 #include "TextTrackCueList.h"
 #include "TextTrackList.h"
 #include "VTTRegionList.h"
@@ -47,7 +48,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(InbandGenericTextTrack);
 void GenericTextTrackCueMap::add(InbandGenericCueIdentifier inbandCueIdentifier, TextTrackCueGeneric& publicCue)
 {
     m_dataToCueMap.add(inbandCueIdentifier, publicCue);
-    m_cueToDataMap.add(&publicCue, inbandCueIdentifier);
+    m_cueToDataMap.add(publicCue, inbandCueIdentifier);
 }
 
 TextTrackCueGeneric* GenericTextTrackCueMap::find(InbandGenericCueIdentifier inbandCueIdentifier)
@@ -63,7 +64,7 @@ void GenericTextTrackCueMap::remove(InbandGenericCueIdentifier inbandCueIdentifi
 
 void GenericTextTrackCueMap::remove(TextTrackCue& publicCue)
 {
-    if (auto cueIdentifier = m_cueToDataMap.takeOptional(&publicCue))
+    if (auto cueIdentifier = m_cueToDataMap.takeOptional(Ref { publicCue }))
         m_dataToCueMap.remove(*cueIdentifier);
 }
 
@@ -191,7 +192,7 @@ WebVTTParser& InbandGenericTextTrack::parser()
 {
     ASSERT(is<Document>(scriptExecutionContext()));
     if (!m_webVTTParser)
-        m_webVTTParser = makeUnique<WebVTTParser>(static_cast<WebVTTParserClient&>(*this), Ref { downcast<Document>(*scriptExecutionContext()) });
+        lazyInitialize(m_webVTTParser, makeUnique<WebVTTParser>(static_cast<WebVTTParserClient&>(*this), Ref { downcast<Document>(*scriptExecutionContext()) }));
     return *m_webVTTParser;
 }
 
@@ -270,7 +271,7 @@ void InbandGenericTextTrack::newRegionsParsed()
 
 void InbandGenericTextTrack::newStyleSheetsParsed()
 {
-    m_styleSheets = parser().takeStyleSheets();
+    addStyleSheets(parser().takeStyleSheets());
 }
 
 void InbandGenericTextTrack::fileFailedToParse()

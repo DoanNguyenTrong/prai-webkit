@@ -45,7 +45,6 @@
 #include "WebXRViewport.h"
 #include "XRWebGLLayerInit.h"
 #include <JavaScriptCore/ConsoleMessage.h>
-#include <wtf/Scope.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
@@ -162,7 +161,7 @@ ExceptionOr<Ref<WebXRWebGLLayer>> WebXRWebGLLayer::create(WebXRSession& session,
 }
 
 WebXRWebGLLayer::WebXRWebGLLayer(WebXRSession& session, WebXRRenderingContext&& context, std::unique_ptr<WebXROpaqueFramebuffer>&& framebuffer, bool antialias, bool ignoreDepthValues, bool isCompositionEnabled)
-    : WebXRLayer(session.scriptExecutionContext())
+    : WebXRLayer(protect(session.scriptExecutionContext()).get())
     , m_session(session)
     , m_context(WTF::move(context))
     , m_leftViewport(WebXRViewport::create({ }))
@@ -177,7 +176,7 @@ WebXRWebGLLayer::WebXRWebGLLayer(WebXRSession& session, WebXRRenderingContext&& 
 
 WebXRWebGLLayer::~WebXRWebGLLayer()
 {
-    auto canvasElement = canvas();
+    RefPtr canvasElement = canvas();
     if (canvasElement)
         canvasElement->removeObserver(*this);
 }
@@ -303,7 +302,7 @@ void WebXRWebGLLayer::sessionEnded()
     ASSERT(m_session);
 
     if (m_framebuffer) {
-        auto device = m_session->device();
+        auto device = protect(m_session)->device();
         if (device)
             device->deleteLayer(m_framebuffer->handle());
         m_framebuffer = nullptr;
@@ -333,6 +332,12 @@ PlatformXR::LayerHandle WebXRWebGLLayer::layerHandle() const
     return m_framebuffer->handle();
 }
 
+void WebXRWebGLLayer::abortFrame()
+{
+    if (m_framebuffer)
+        m_framebuffer->abortFrame();
+}
+
 PlatformXR::DeviceLayer WebXRWebGLLayer::endFrame()
 {
     ASSERT(m_framebuffer);
@@ -349,6 +354,7 @@ PlatformXR::DeviceLayer WebXRWebGLLayer::endFrame()
         .views = WTF::move(views),
 #if USE(OPENXR)
         .fenceFD = m_framebuffer->takeFenceFD(),
+#endif
 #if ENABLE(WEBXR_LAYERS)
         .blendTextureSourceAlpha = false,
         .forceMonoPresentation = false,
@@ -356,7 +362,6 @@ PlatformXR::DeviceLayer WebXRWebGLLayer::endFrame()
         .equirectLayerData = std::nullopt,
         .cylinderLayerData = std::nullopt,
         .cubeLayerData = std::nullopt,
-#endif
 #endif
     };
 }
@@ -411,11 +416,11 @@ void WebXRWebGLLayer::updateViewports()
 
 void WebXRWebGLLayer::addConsoleMessage(MessageLevel level, String&& message) const
 {
-    auto* scriptExecutionContext = this->scriptExecutionContext();
+    RefPtr scriptExecutionContext = this->scriptExecutionContext();
     if (!scriptExecutionContext)
         return;
 
-    auto consoleMessage = makeUnique<Inspector::ConsoleMessage>(MessageSource::Rendering, MessageType::Log, level, WTF::move(message));
+    auto consoleMessage = makeUnique<Inspector::ConsoleMessage>(MessageSource::Rendering, MessageType::Log, level, message.releaseImpl());
     scriptExecutionContext->addConsoleMessage(WTF::move(consoleMessage));
 }
 

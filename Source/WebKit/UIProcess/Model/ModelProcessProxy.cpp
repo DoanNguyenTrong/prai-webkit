@@ -29,6 +29,9 @@
 #if ENABLE(MODEL_PROCESS)
 
 #include "DrawingAreaProxy.h"
+#if ENABLE(GPU_PROCESS)
+#include "GPUProcessProxy.h"
+#endif
 #include "Logging.h"
 #include "ModelProcessConnectionParameters.h"
 #include "ModelProcessCreationParameters.h"
@@ -36,6 +39,7 @@
 #include "ModelProcessProxyMessages.h"
 #include "ProcessTerminationReason.h"
 #include "ProvisionalPageProxy.h"
+#include "SecurityFlags.h"
 #include "WebPageGroup.h"
 #include "WebPageMessages.h"
 #include "WebPageProxy.h"
@@ -66,7 +70,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(ModelProcessProxy);
 
 Ref<ModelProcessProxy> ModelProcessProxy::getOrCreate()
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
     if (auto& existingModelProcess = singleton()) {
         ASSERT(existingModelProcess->state() != State::Terminated);
         return *existingModelProcess;
@@ -88,6 +92,7 @@ ModelProcessProxy::ModelProcessProxy()
 
     ModelProcessCreationParameters parameters;
     parameters.auxiliaryProcessParameters = auxiliaryProcessParameters();
+    parameters.securityFlags.replaceWith(securityFlags());
     parameters.parentPID = getCurrentProcessID();
 
 #if PLATFORM(COCOA)
@@ -102,12 +107,12 @@ ModelProcessProxy::ModelProcessProxy()
 
 ModelProcessProxy::~ModelProcessProxy() = default;
 
-void ModelProcessProxy::terminateWebProcess(WebCore::ProcessIdentifier webProcessIdentifier)
+void ModelProcessProxy::terminateWebProcess(WebCore::ProcessIdentifier webProcessIdentifier, IPC::MessageName invalidMessageName)
 {
     if (auto process = WebProcessProxy::processForIdentifier(webProcessIdentifier)) {
         MESSAGE_CHECK(process->sharedPreferencesForWebProcessValue().modelElementEnabled);
         MESSAGE_CHECK(process->sharedPreferencesForWebProcessValue().modelProcessEnabled);
-        process->requestTermination(ProcessTerminationReason::RequestedByModelProcess);
+        process->requestTermination(ProcessTerminationReason::RequestedByModelProcess, invalidMessageName);
     }
 }
 
@@ -125,6 +130,7 @@ void ModelProcessProxy::processWillShutDown(IPC::Connection& connection)
 {
     ASSERT_UNUSED(connection, &this->connection() == &connection);
 
+    m_connectedWebProcesses.clear();
 #if PLATFORM(VISION) && ENABLE(GPU_PROCESS)
     m_didInitializeSharedSimulationConnection = false;
 #endif
@@ -132,6 +138,8 @@ void ModelProcessProxy::processWillShutDown(IPC::Connection& connection)
 
 void ModelProcessProxy::createModelProcessConnection(WebProcessProxy& webProcessProxy, IPC::Connection::Handle&& connectionIdentifier, ModelProcessConnectionParameters&& parameters)
 {
+    m_connectedWebProcesses.add(webProcessProxy);
+
     auto createConnectionBlock = [this, &webProcessProxy](
         IPC::Connection::Handle&& connectionIdentifier,
         ModelProcessConnectionParameters&& parameters,
@@ -172,9 +180,20 @@ void ModelProcessProxy::sharedPreferencesForWebProcessDidChange(WebProcessProxy&
     sendWithAsyncReply(Messages::ModelProcess::SharedPreferencesForWebProcessDidChange { webProcessProxy.coreProcessIdentifier(), WTF::move(sharedPreferencesForWebProcess) }, WTF::move(completionHandler));
 }
 
+void ModelProcessProxy::securityFlagsDidChange(const SecurityFlags::Storage& securityFlags)
+{
+    send(Messages::ModelProcess::SecurityFlagsDidChange { securityFlags }, 0);
+}
+
 void ModelProcessProxy::modelProcessExited(ProcessTerminationReason reason)
 {
     Ref protectedThis { *this };
+
+#if ENABLE(LOGD_BLOCKING_IN_WEBCONTENT)
+    // Tear down the log stream promptly on process exit rather than waiting for this proxy to be
+    // destroyed, mirroring WebProcessProxy::shutDown(). See rdar://182244946.
+    stopLogStream();
+#endif
 
     switch (reason) {
     case ProcessTerminationReason::ExceededMemoryLimit:
@@ -183,13 +202,14 @@ void ModelProcessProxy::modelProcessExited(ProcessTerminationReason reason)
     case ProcessTerminationReason::IdleExit:
     case ProcessTerminationReason::Unresponsive:
     case ProcessTerminationReason::Crash:
-        RELEASE_LOG_ERROR(Process, "%p - ModelProcessProxy::modelProcessExited: reason=%" PUBLIC_LOG_STRING, this, processTerminationReasonToString(reason).characters());
+        RELEASE_LOG_ERROR(Process, "%p - ModelProcessProxy::modelProcessExited: reason=%" PUBLIC_LOG_STRING, this, processTerminationReasonToString(reason));
         break;
     case ProcessTerminationReason::ExceededProcessCountLimit:
     case ProcessTerminationReason::NavigationSwap:
     case ProcessTerminationReason::RequestedByNetworkProcess:
     case ProcessTerminationReason::RequestedByGPUProcess:
     case ProcessTerminationReason::RequestedByModelProcess:
+    case ProcessTerminationReason::InvalidMessageToUIProcess:
     case ProcessTerminationReason::GPUProcessCrashedTooManyTimes:
     case ProcessTerminationReason::ModelProcessCrashedTooManyTimes:
     case ProcessTerminationReason::NonMainFrameWebContentProcessCrash:
@@ -201,7 +221,7 @@ void ModelProcessProxy::modelProcessExited(ProcessTerminationReason reason)
         singleton() = nullptr;
 
     for (auto& processPool : WebProcessPool::allProcessPools())
-        processPool->modelProcessExited(processID(), reason);
+        processPool->modelProcessExited(lastProcessID(), reason);
 }
 
 void ModelProcessProxy::processIsReadyToExit()
@@ -232,6 +252,18 @@ void ModelProcessProxy::removeSession(PAL::SessionID sessionID)
         send(Messages::ModelProcess::RemoveSession { sessionID }, 0);
 }
 
+void ModelProcessProxy::terminateForInvalidMessage(IPC::MessageName invalidMessageName)
+{
+    Ref protectedThis { *this };
+
+    WebProcessPool::didReceiveInvalidMessage(invalidMessageName);
+
+    // Terminate the model process.
+    terminate(invalidMessageName);
+    shutDownProcess();
+    modelProcessExited(ProcessTerminationReason::Crash);
+}
+
 void ModelProcessProxy::terminateForTesting()
 {
     processIsReadyToExit();
@@ -260,7 +292,7 @@ void ModelProcessProxy::didReceiveInvalidMessage(IPC::Connection& connection, IP
     WebProcessPool::didReceiveInvalidMessage(messageName);
 
     // Terminate the model process.
-    terminate();
+    terminate(messageName);
 
     // Since we've invalidated the connection we'll never get a IPC::Connection::Client::didClose
     // callback so we'll explicitly call it here instead.
@@ -279,7 +311,7 @@ void ModelProcessProxy::didFinishLaunching(ProcessLauncher* launcher, IPC::Conne
     }
 
 #if PLATFORM(COCOA)
-    if (auto networkProcess = NetworkProcessProxy::defaultNetworkProcess())
+    if (RefPtr networkProcess = NetworkProcessProxy::defaultNetworkProcess())
         networkProcess->sendXPCEndpointToProcess(*this);
 #endif
 
@@ -353,6 +385,26 @@ void ModelProcessProxy::didCreateContextForVisibilityPropagation(WebPageProxyIde
         return;
     }
     RELEASE_LOG(Process, "ModelProcessProxy::didCreateContextForVisibilityPropagation() There was a WebPageProxy for this identifier, but it had the wrong WebPage identifier.");
+}
+#endif
+
+#if ENABLE(GPU_PROCESS)
+void ModelProcessProxy::createGPUProcessConnectionForWebProcess(WebCore::ProcessIdentifier webProcessIdentifier, IPC::Connection::Handle&& connectionIdentifier)
+{
+#if ENABLE(SPATIAL_PORTAL)
+    RefPtr webProcessProxy = WebProcessProxy::processForIdentifier(webProcessIdentifier);
+    if (!webProcessProxy)
+        return;
+
+    MESSAGE_CHECK(m_connectedWebProcesses.contains(*webProcessProxy));
+    const auto& preferences = webProcessProxy->sharedPreferencesForWebProcessValue();
+    MESSAGE_CHECK(preferences.modelElementEnabled && preferences.modelProcessEnabled && preferences.spatialPortalEnabled);
+
+    GPUProcessProxy::getOrCreate()->createGPUConnectionToModelProcess(webProcessIdentifier, WTF::move(connectionIdentifier));
+#else
+    UNUSED_PARAM(webProcessIdentifier);
+    UNUSED_PARAM(connectionIdentifier);
+#endif
 }
 #endif
 

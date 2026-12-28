@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# Copyright (C) 2018-2022 Apple Inc. All rights reserved.
+# Copyright (C) 2018-2026 Apple Inc. All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
 # modification, are permitted provided that the following conditions
@@ -26,6 +26,7 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 from datetime import datetime, timedelta, timezone
 from twisted.internet import defer
@@ -34,12 +35,7 @@ from . import loadConfig
 
 
 class ConfigDotJSONTest(unittest.TestCase):
-    DUPLICATED_TRIGGERS = ['try', 'pull_request']
-
-    def get_config(self):
-        cwd = os.path.dirname(os.path.abspath(__file__))
-        with open(os.path.join(cwd, 'config.json'), 'r') as config:
-            return json.load(config)
+    DUPLICATED_TRIGGERS = ['pull_request']
 
     def get_builder_from_config(self, config, builder_name):
         for builder in config['builders']:
@@ -55,7 +51,7 @@ class ConfigDotJSONTest(unittest.TestCase):
         c = {}
         loadConfig.loadBuilderConfig(c, is_test_mode_enabled=True, master_prefix_path=cwd)
 
-        config = self.get_config()
+        config = loadConfig.render_config()
         builders_with_triggers = [b for b in config['builders'] if b.get('triggers')]
         self.assertTrue(builders_with_triggers,
                         'config.json has no builders with triggers; the force-retry registration is no longer exercised')
@@ -88,11 +84,11 @@ class ConfigDotJSONTest(unittest.TestCase):
 
     def test_tab_character(self):
         cwd = os.path.dirname(os.path.abspath(__file__))
-        with open(os.path.join(cwd, 'config.json'), 'r') as config:
+        with open(os.path.join(cwd, 'config-template.yaml'), 'r') as config:
             self.assertTrue('\t' not in config.read(), 'Tab character found in config.json, please use spaces instead of tabs.')
 
     def test_builder_keys(self):
-        config = self.get_config()
+        config = loadConfig.render_config()
         valid_builder_keys = ['additionalArguments', 'architectures', 'builddir', 'configuration', 'description',
                               'defaultProperties', 'deployment_target', 'env', 'factory', 'icon', 'locks', 'name',
                               'platform', 'properties', 'rebuild_without_change_on_builder', 'remotes', 'runTests',
@@ -102,7 +98,7 @@ class ConfigDotJSONTest(unittest.TestCase):
                 self.assertTrue(key in valid_builder_keys, 'Unexpected key "{}" for builder {}'.format(key, builder.get('name')))
 
     def test_multiple_scheduers_for_builder(self):
-        config = self.get_config()
+        config = loadConfig.render_config()
         builder_to_schduler_map = {}
         triggered_by_schedulers = []
         for builder in config['builders']:
@@ -121,20 +117,20 @@ class ConfigDotJSONTest(unittest.TestCase):
                 builder_to_schduler_map[buildername] = scheduler.get('name')
 
     def test_schduler_contains_valid_builder_name(self):
-        config = self.get_config()
+        config = loadConfig.render_config()
         builder_name_list = [builder['name'] for builder in config['builders']]
         for scheduler in config.get('schedulers'):
             for buildername in scheduler.get('builderNames'):
                 self.assertTrue(buildername in builder_name_list, 'builder "{}" in scheduler "{}" is invalid.'.format(buildername, scheduler['name']))
 
     def test_single_builder_for_triggerable_scheduler(self):
-        config = self.get_config()
+        config = loadConfig.render_config()
         for scheduler in config['schedulers']:
             if scheduler.get('type') == 'Triggerable':
                 self.assertTrue(len(scheduler.get('builderNames')) == 1, 'scheduler "{}" triggers multiple builders.'.format(scheduler['name']))
 
     def test_incorrect_triggered_by(self):
-        config = self.get_config()
+        config = loadConfig.render_config()
         schedulers_to_buildername_map = {}
         for scheduler in config['schedulers']:
             schedulers_to_buildername_map[scheduler['name']] = scheduler['builderNames']
@@ -158,17 +154,93 @@ class ConfigDotJSONTest(unittest.TestCase):
                                     .format(triggered_by, builder['name'], triggering_builder_triggers_buildernames))
 
     def test_rebuild_without_change_only_on_builder_queues(self):
-        config = self.get_config()
+        config = loadConfig.render_config()
         for builder in config['builders']:
             if builder.get('rebuild_without_change_on_builder'):
                 self.assertTrue(builder.get('triggers'), f'rebuild_without_change_on_builder should only be set on builders with triggers, but found on: {builder["name"]}')
 
     def test_deployment_target_on_intended_queues(self):
-        config = self.get_config()
+        config = loadConfig.render_config()
         for builder in config['builders']:
             if builder.get('deployment_target'):
                 self.assertTrue(builder.get('factory') == 'macOSBuildFactory',
                                 f'custom deployment target only implemented for macOS builders, but found on "{builder["name"]}" with factory "{builder["factory"]}"')
+
+
+class FastSkipSchedulersTest(unittest.TestCase):
+    SUFFIX = loadConfig.FAST_SKIP_SCHEDULER_SUFFIX
+
+    def setUp(self):
+        self.cwd = os.path.dirname(os.path.abspath(__file__))
+        self.c = {}
+        loadConfig.loadBuilderConfig(self.c, is_test_mode_enabled=True, master_prefix_path=self.cwd)
+        self.triggerables = {scheduler.name: scheduler for scheduler in self.c['schedulers'] if isinstance(scheduler, loadConfig.Triggerable)}
+        self.config = loadConfig.render_config()
+
+    def fast_skip_schedulers(self):
+        return {name: scheduler for name, scheduler in self.triggerables.items() if name.endswith(self.SUFFIX)}
+
+    def test_priority(self):
+        self.assertTrue(self.fast_skip_schedulers())
+        for name, scheduler in self.triggerables.items():
+            expected = loadConfig.FAST_SKIP_SCHEDULER_PRIORITY if name.endswith(self.SUFFIX) else None
+            self.assertEqual(scheduler._config_kwargs.get('priority'), expected, name)
+        self.assertGreater(loadConfig.FAST_SKIP_SCHEDULER_PRIORITY, 0)
+
+    def test_fast_skip_scheduler_starts_the_same_builder(self):
+        for name, scheduler in self.fast_skip_schedulers().items():
+            original = self.triggerables[name[:-len(self.SUFFIX)]]
+            self.assertEqual(scheduler._config_kwargs['builderNames'], original._config_kwargs['builderNames'], name)
+
+    def test_only_testers_with_a_relevance_rule(self):
+        builders_with_rule = {
+            builder['name'] for builder in self.c['builders']
+            if getattr(builder['factory'], 'changeRelevance', None)
+        }
+        triggered = {trigger for builder in self.config['builders'] for trigger in builder.get('triggers') or []}
+
+        expected = [
+            scheduler['name'] for scheduler in self.config['schedulers']
+            if scheduler['type'] == 'Triggerable' and scheduler['name'] in triggered and scheduler['builderNames'][0] in builders_with_rule
+        ]
+
+        self.assertEqual(sorted(name[:-len(self.SUFFIX)] for name in self.fast_skip_schedulers()), sorted(expected))
+
+    def test_no_fast_skip_scheduler_for_testers_without_a_relevance_rule(self):
+        c = {}
+        with patch.object(loadConfig.WebDriverTestsFactory, 'changeRelevance', None):
+            loadConfig.loadBuilderConfig(c, is_test_mode_enabled=True, master_prefix_path=self.cwd)
+        triggerables = {scheduler.name for scheduler in c['schedulers'] if isinstance(scheduler, loadConfig.Triggerable)}
+        self.assertIn('macos-golden-gate-debug-webdriver-tests-ews', triggerables)
+        self.assertNotIn('macos-golden-gate-debug-webdriver-tests-ews' + self.SUFFIX, triggerables)
+
+    def test_no_fast_skip_scheduler_for_builders(self):
+        # Testers trigger their builder again to retry; builders don't skip ahead of other builds.
+        for name in ['macos-sequoia-release-build-ews', 'ios-27-sim-build-ews', 'wpe-build-ews']:
+            self.assertIn(name, self.triggerables)
+            self.assertNotIn(name + self.SUFFIX, self.triggerables)
+
+    def test_config_json_does_not_list_fast_skip_schedulers(self):
+        # ews-app reads the schedulers from config.json to find which builder triggers each tester.
+        with open(os.path.join(self.cwd, 'config.json')) as config_json:
+            schedulers = json.load(config_json)['schedulers']
+        self.assertEqual([scheduler['name'] for scheduler in schedulers], [scheduler['name'] for scheduler in self.config['schedulers']])
+        for scheduler in schedulers:
+            self.assertFalse(scheduler['name'].endswith(self.SUFFIX), scheduler['name'])
+
+    def test_no_main_schedulers(self):
+        c = {}
+        loadConfig.loadBuilderConfig(c, is_test_mode_enabled=True, setup_main_schedulers=False, master_prefix_path=self.cwd)
+        self.assertEqual([scheduler.name for scheduler in c['schedulers'] if scheduler.name.endswith(self.SUFFIX)], [])
+
+    def test_reserved_suffix(self):
+        config = {
+            'builders': [{'name': 'Tests-EWS', 'triggers': ['tests-ews-fast']}],
+            'schedulers': [{'type': 'Triggerable', 'name': 'tests-ews-fast', 'builderNames': ['Tests-EWS']}],
+        }
+        with self.assertRaises(Exception) as context:
+            loadConfig.checkValidSchedulers(config, config['schedulers'])
+        self.assertEqual(context.exception.args, ('Scheduler: tests-ews-fast ends with -fast, which is reserved for the schedulers of testers that will skip a change.',))
 
 
 class TagsForBuilderTest(unittest.TestCase):
@@ -220,6 +292,19 @@ class TestcheckValidWorker(unittest.TestCase):
 
     def test_valid_worker(self):
         loadConfig.checkValidWorker({'name': 'ews101', 'platform': 'mac-sierra'})
+
+    def test_valid_worker_with_machine_and_no_fleet(self):
+        loadConfig.checkValidWorker({'name': 'ews2000', 'platform': 'ios-26', 'os': 'macOS Tahoe 26.6-25G72', 'device': 'Mac16', 'xcode': 'Xcode 26.5-17F42'})
+
+    def test_worker_with_machine_and_invalid_fleet(self):
+        for fleet in ['AWS', 'aircloud', '']:
+            with self.assertRaises(Exception) as context:
+                loadConfig.checkValidWorker({'name': 'bot10000', 'platform': 'mac-tahoe', 'os': 'macOS Tahoe 26.5-25F71', 'fleet': fleet})
+            self.assertEqual(context.exception.args, ('Worker bot10000 has fleet "{}", which must be one of aws, air-cloud, hetzner.'.format(fleet),))
+
+    def test_valid_worker_with_machine_and_fleet(self):
+        for fleet in ['aws', 'air-cloud', 'hetzner']:
+            loadConfig.checkValidWorker({'name': 'bot10000', 'platform': 'mac-tahoe', 'os': 'macOS Tahoe 26.5-25F71', 'device': 'Mac16,11', 'xcode': 'Xcode 26.5-17F42', 'fleet': fleet})
 
 
 class TestcheckValidBuilder(unittest.TestCase):
@@ -333,25 +418,12 @@ class TestPrioritizeBuilders(unittest.TestCase):
 
     def test_starvation(self):
         builders = [
-            self.MockBuilder('Commit-Queue', oldestRequestTime=datetime.now(timezone.utc) - timedelta(seconds=30)),
             self.MockBuilder('Merge-Queue', oldestRequestTime=datetime.now(timezone.utc) - timedelta(seconds=10)),
             self.MockBuilder('Unsafe-Merge-Queue', oldestRequestTime=datetime.now(timezone.utc) - timedelta(seconds=60)),
         ]
         sorted_builders = loadConfig.prioritizeBuilders(None, builders)
         self.assertEqual(
-            ['Unsafe-Merge-Queue', 'Commit-Queue', 'Merge-Queue'],
-            [builder.name for builder in sorted_builders],
-        )
-
-    def test_starvation_prioritize_commit_queue(self):
-        builders = [
-            self.MockBuilder('Commit-Queue', oldestRequestTime=datetime.now(timezone.utc) - timedelta(seconds=10)),
-            self.MockBuilder('Merge-Queue', oldestRequestTime=datetime.now(timezone.utc) - timedelta(seconds=60)),
-            self.MockBuilder('Unsafe-Merge-Queue', oldestRequestTime=datetime.now(timezone.utc) - timedelta(seconds=20)),
-        ]
-        sorted_builders = loadConfig.prioritizeBuilders(None, builders)
-        self.assertEqual(
-            ['Unsafe-Merge-Queue', 'Commit-Queue', 'Merge-Queue'],
+            ['Unsafe-Merge-Queue', 'Merge-Queue'],
             [builder.name for builder in sorted_builders],
         )
 

@@ -29,23 +29,25 @@
 #import "Logging.h"
 #import "NetworkProcess.h"
 #import "NetworkSession.h"
+#import "NetworkStorageSession.h"
 #import "WebPrivacyHelpers.h"
 #import <WebCore/DNS.h>
-#import <WebCore/NetworkStorageSession.h>
 #import <WebCore/Quirks.h>
 #import <WebCore/RegistrableDomain.h>
 #import <pal/spi/cf/CFNetworkSPI.h>
+#import <pal/spi/cocoa/NetworkSPI.h>
 #import <wtf/BlockPtr.h>
 #import <wtf/ProcessPrivilege.h>
 #import <wtf/WeakObjCPtr.h>
 #import <wtf/text/MakeString.h>
+#import <wtf/text/TextStream.h>
 
 namespace WebKit {
 using namespace WebCore;
 
-static inline bool NODELETE computeIsAlwaysOnLoggingAllowed(NetworkSession& session)
+static inline bool computeIsAlwaysOnLoggingAllowed(NetworkSession& session)
 {
-    if (session.networkProcess().sessionIsControlledByAutomation(session.sessionID()))
+    if (protect(NetworkProcess::singleton())->sessionIsControlledByAutomation(session.sessionID()))
         return true;
 
     return session.sessionID().isAlwaysOnLoggingAllowed();
@@ -82,17 +84,23 @@ NSHTTPCookieStorage *NetworkTaskCocoa::statelessCookieStorage()
     return statelessCookieStorage.get().get();
 }
 
-NSString *NetworkTaskCocoa::lastRemoteIPAddress(NSURLSessionTask *task)
+NSString *NetworkTaskCocoa::lastRemoteIPAddress(NSURLSessionTask *task, DirectOnly directOnly)
 {
-    // FIXME (246428): In a future patch, this should adopt CFNetwork API that retrieves the original
-    // IP address of the proxied response, rather than the proxy itself.
-    return task._incompleteTaskMetrics.transactionMetrics.lastObject.remoteAddress;
+    RetainPtr<NSURLSessionTaskTransactionMetrics> metrics = task._incompleteTaskMetrics.transactionMetrics.lastObject;
+    return lastRemoteIPAddress(metrics.get(), directOnly);
 }
 
-WebCore::RegistrableDomain NetworkTaskCocoa::lastCNAMEDomain(String cname)
+NSString *NetworkTaskCocoa::lastRemoteIPAddress(NSURLSessionTaskTransactionMetrics *metrics, DirectOnly directOnly)
+{
+    if (directOnly == DirectOnly::Yes && (metrics.proxyConnection || metrics.resourceFetchType == NSURLSessionTaskMetricsResourceFetchTypeLocalCache || metrics._privacyStance == nw_connection_privacy_stance_proxied))
+        return nil;
+    return metrics.remoteAddress;
+}
+
+WebCore::RegistrableDomain NetworkTaskCocoa::lastCNAMEDomain(const String& cname)
 {
     if (cname.endsWith('.'))
-        cname = cname.left(cname.length() - 1);
+        return WebCore::RegistrableDomain::uncheckedCreateFromHost(cname.left(cname.length() - 1));
     return WebCore::RegistrableDomain::uncheckedCreateFromHost(cname);
 }
 
@@ -100,7 +108,7 @@ static RetainPtr<NSArray<NSHTTPCookie *>> cookiesByCappingExpiry(NSArray<NSHTTPC
 {
     RetainPtr cappedCookies = [NSMutableArray arrayWithCapacity:cookies.count];
     for (NSHTTPCookie *cookie in cookies)
-        [cappedCookies addObject:WebCore::NetworkStorageSession::capExpiryOfPersistentCookie(cookie, ageCap).get()];
+        [cappedCookies addObject:NetworkStorageSession::capExpiryOfPersistentCookie(cookie, ageCap).get()];
     return cappedCookies;
 }
 
@@ -109,7 +117,7 @@ static RetainPtr<NSArray<NSHTTPCookie *>> cookiesBySettingPartition(NSArray<NSHT
 {
     RetainPtr<NSMutableArray> partitionedCookies = [NSMutableArray arrayWithCapacity:cookies.count];
     for (NSHTTPCookie *cookie in cookies) {
-        RetainPtr partitionedCookie = WebCore::NetworkStorageSession::setCookiePartition(cookie, partition);
+        RetainPtr partitionedCookie = NetworkStorageSession::setCookiePartition(cookie, partition);
         if (partitionedCookie)
             [partitionedCookies addObject:partitionedCookie.get()];
     }
@@ -117,29 +125,9 @@ static RetainPtr<NSArray<NSHTTPCookie *>> cookiesBySettingPartition(NSArray<NSHT
 }
 #endif
 
-// FIXME: Temporary fix for <rdar://60089022> and <rdar://100500464> until content can be updated.
 bool NetworkTaskCocoa::needsFirstPartyCookieBlockingLatchModeQuirk(const URL& firstPartyURL, const URL& requestURL, const URL& redirectingURL) const
 {
-    using RegistrableDomain = WebCore::RegistrableDomain;
-    static NeverDestroyed<HashMap<RegistrableDomain, RegistrableDomain>> quirkPairs = [] {
-        HashMap<RegistrableDomain, RegistrableDomain> map;
-        map.add(RegistrableDomain::uncheckedCreateFromRegistrableDomainString("ymail.com"_s), RegistrableDomain::uncheckedCreateFromRegistrableDomainString("yahoo.com"_s));
-        map.add(RegistrableDomain::uncheckedCreateFromRegistrableDomainString("aolmail.com"_s), RegistrableDomain::uncheckedCreateFromRegistrableDomainString("aol.com"_s));
-        map.add(RegistrableDomain::uncheckedCreateFromRegistrableDomainString("googleusercontent.com"_s), RegistrableDomain::uncheckedCreateFromRegistrableDomainString("google.com"_s));
-        return map;
-    }();
-
-    RegistrableDomain firstPartyDomain { firstPartyURL };
-    RegistrableDomain requestDomain { requestURL };
-    if (firstPartyDomain != requestDomain)
-        return false;
-
-    RegistrableDomain redirectingDomain { redirectingURL };
-    auto quirk = quirkPairs.get().find(redirectingDomain);
-    if (quirk == quirkPairs.get().end())
-        return false;
-
-    return quirk->value == requestDomain;
+    return Quirks::needsFirstPartyCookieBlockingLatchModeQuirk(firstPartyURL, requestURL, redirectingURL);
 }
 
 #if ENABLE(OPT_IN_PARTITIONED_COOKIES) && defined(CFN_COOKIE_ACCEPTS_POLICY_PARTITION) && CFN_COOKIE_ACCEPTS_POLICY_PARTITION
@@ -165,9 +153,9 @@ void NetworkTaskCocoa::setCookieTransformForThirdPartyRequest(const WebCore::Res
     String cookiePartition = networkStorageSession->cookiePartitionIdentifier(request);
 
     protect(task()).get()._cookieTransformCallback = makeBlockPtr([
-        requestURL = crossThreadCopy(request.url())
-        , weakTask = WeakObjCPtr<NSURLSessionTask>(task())
-        , cookiePartition = crossThreadCopy(cookiePartition)]
+        requestURL = request.url()
+        , weakTask = WeakObjCPtr<NSURLSessionTask>(protect(task()).get())
+        , cookiePartition]
         (NSArray<NSHTTPCookie*> *cookiesSetInResponse) -> NSArray<NSHTTPCookie*> * {
         auto task = weakTask.get();
         RetainPtr protectedCookiesSetInResponse = cookiesSetInResponse;
@@ -176,12 +164,20 @@ void NetworkTaskCocoa::setCookieTransformForThirdPartyRequest(const WebCore::Res
 
         // FIXME: Consider making these session cookies, as well.
         if (!cookiePartition.isEmpty())
-            cookiesSetInResponse = protect(cookiesBySettingPartition(protect(cookiesSetInResponse), cookiePartition.createNSString().get()).autorelease()).get();
+            protectedCookiesSetInResponse = cookiesBySettingPartition(protectedCookiesSetInResponse.get(), cookiePartition.createNSString().get());
 
-        return cookiesSetInResponse;
+        return protectedCookiesSetInResponse.autorelease();
     }).get();
 }
 #endif
+
+static const Vector<String>& cnameCloakingExemptTargetPatterns(const URL& firstPartyURL)
+{
+    static MainRunLoopNeverDestroyed<HashMap<String, Vector<String>>> patternsByFirstPartyHost;
+    return patternsByFirstPartyHost.get().ensure(firstPartyURL.host().toString(), [&] {
+        return Quirks::cnameCloakingCookieCapExemptTargetPatterns(firstPartyURL);
+    }).iterator->value;
+}
 
 void NetworkTaskCocoa::setCookieTransformForFirstPartyRequest(const WebCore::ResourceRequest& request)
 {
@@ -194,6 +190,11 @@ void NetworkTaskCocoa::setCookieTransformForFirstPartyRequest(const WebCore::Res
         return;
     }
 
+    if (request.isTopSite()) {
+        protect(task()).get()._cookieTransformCallback = nil;
+        return;
+    }
+
     // Cap expiry of incoming cookies in response if it is a same-site subresource but
     // it resolves to a different CNAME or IP address range than the top site request,
     // i.e. third-party CNAME or IP address cloaking.
@@ -202,14 +203,14 @@ void NetworkTaskCocoa::setCookieTransformForFirstPartyRequest(const WebCore::Res
     CheckedPtr networkSession = m_networkSession.get();
 
     protect(task()).get()._cookieTransformCallback = makeBlockPtr([
-        requestURL = crossThreadCopy(request.url())
-        , firstPartyURL = crossThreadCopy(firstPartyURL)
-        , firstPartyHostCNAME = crossThreadCopy(networkSession->firstPartyHostCNAMEDomain(firstPartyHostName))
-        , firstPartyAddress = crossThreadCopy(networkSession->firstPartyHostIPAddress(firstPartyHostName))
-        , thirdPartyCNAMEDomainForTesting = crossThreadCopy(m_networkSession->thirdPartyCNAMEDomainForTesting())
-        , ageCapForCNAMECloakedCookies = crossThreadCopy(m_ageCapForCNAMECloakedCookies)
-        , weakTask = WeakObjCPtr<NSURLSessionTask>(task())
-        , firstPartyRegistrableDomainName = crossThreadCopy(RegistrableDomain { firstPartyURL }.string())
+        requestURL = request.url()
+        , firstPartyURL
+        , exemptCNAMETargetPatterns = cnameCloakingExemptTargetPatterns(firstPartyURL)
+        , firstPartyHostCNAME = networkSession->firstPartyHostCNAMEDomain(firstPartyHostName)
+        , firstPartyAddress = networkSession->firstPartyHostIPAddress(firstPartyHostName)
+        , thirdPartyCNAMEDomainForTesting = m_networkSession->thirdPartyCNAMEDomainForTesting()
+        , ageCapForCNAMECloakedCookies = m_ageCapForCNAMECloakedCookies
+        , weakTask = WeakObjCPtr<NSURLSessionTask>(protect(task()).get())
         , debugLoggingEnabled = networkSession->networkStorageSession()->trackingPreventionDebugLoggingEnabled()]
         (NSArray<NSHTTPCookie*> *cookiesSetInResponse) -> NSArray<NSHTTPCookie*> * {
         auto task = weakTask.get();
@@ -232,19 +233,7 @@ void NetworkTaskCocoa::setCookieTransformForFirstPartyRequest(const WebCore::Res
             if (!remoteAddress)
                 return cookiesSetInResponse;
 
-            auto needsThirdPartyIPAddressQuirk = [] (const URL& requestURL, const String& firstPartyRegistrableDomainName) {
-                // We only apply this quirk if we're already on Google or youtube.com;
-                // otherwise, we would've already bailed at the top of this method, due to
-                // the request being third party.
-                auto hostName = requestURL.host();
-                if (hostName == "accounts.google.com"_s)
-                    return true;
-
-                return (firstPartyRegistrableDomainName.startsWith("google."_s) || firstPartyRegistrableDomainName == "youtube.com"_s)
-                    && hostName == makeString("consent."_s, firstPartyRegistrableDomainName);
-            };
-
-            if (shouldCapCookieExpiryForThirdPartyIPAddress(*remoteAddress, *firstPartyAddress) && !needsThirdPartyIPAddressQuirk(requestURL, firstPartyRegistrableDomainName)) {
+            if (shouldCapCookieExpiryForThirdPartyIPAddress(*remoteAddress, *firstPartyAddress) && !Quirks::needsSameOwnerThirdPartyIPAddressQuirk(firstPartyURL, requestURL)) {
                 RetainPtr cappedCookies = cookiesByCappingExpiry(cookiesSetInResponse, ageCapForCNAMECloakedCookies);
                 if (debugLoggingEnabled) {
                     for (NSHTTPCookie *cookie in cappedCookies.get())
@@ -256,10 +245,21 @@ void NetworkTaskCocoa::setCookieTransformForFirstPartyRequest(const WebCore::Res
             return cookiesSetInResponse;
         }
 
+        auto isExemptCNAMETarget = [&] {
+            if (exemptCNAMETargetPatterns.isEmpty())
+                return false;
+            String cnameHostName;
+            if (RetainPtr lastResolvedCNAMEInChain = [[task _resolvedCNAMEChain] lastObject])
+                cnameHostName = lastResolvedCNAMEInChain.get();
+            if (cnameHostName.isEmpty())
+                cnameHostName = cnameDomain.string();
+            return Quirks::anyPatternMatchesCNAMETarget(exemptCNAMETargetPatterns, cnameHostName);
+        };
+
         // CNAME cloaking is a first-party sub resource that resolves
         // through a CNAME that differs from the first-party domain and
         // also differs from the top frame host's CNAME, if one exists.
-        if (!cnameDomain.matches(firstPartyURL) && (!firstPartyHostCNAME || cnameDomain != *firstPartyHostCNAME)) {
+        if (!cnameDomain.matches(firstPartyURL) && (!firstPartyHostCNAME || cnameDomain != *firstPartyHostCNAME) && !isExemptCNAMETarget()) {
             // Don't use RetainPtr here. This array has to be retained and
             // auto released to not be released before returned to the code
             // executing the block.
@@ -315,8 +315,16 @@ WebCore::ThirdPartyCookieBlockingDecision NetworkTaskCocoa::requestThirdPartyCoo
     auto thirdPartyCookieBlockingDecision = storedCredentialsPolicy() == WebCore::StoredCredentialsPolicy::EphemeralStateless ? WebCore::ThirdPartyCookieBlockingDecision::All : WebCore::ThirdPartyCookieBlockingDecision::None;
     if (CheckedPtr networkStorageSession = protect(m_networkSession)->networkStorageSession()) {
         if (!NetworkStorageSession::shouldBlockCookies(thirdPartyCookieBlockingDecision))
-            thirdPartyCookieBlockingDecision = networkStorageSession->thirdPartyCookieBlockingDecisionForRequest(request, frameID(), pageID(), shouldRelaxThirdPartyCookieBlocking(), NetworkSession::isRequestToKnownCrossSiteTracker(request), isInitiatedByDedicatedWorker(), navigationLosesFrameSpecificStorageAccess());
+            thirdPartyCookieBlockingDecision = networkStorageSession->thirdPartyCookieBlockingDecisionForRequest(request, frameID(), webPageProxyID(), shouldRelaxThirdPartyCookieBlocking(), NetworkSession::isRequestToKnownCrossSiteTracker(request), isInitiatedByWorker(), navigationLosesFrameSpecificStorageAccess());
     }
+
+    auto latchedDecision = request.latchedThirdPartyCookieBlockingDecision();
+    if (latchedDecision == WebCore::ThirdPartyCookieBlockingDecision::All)
+        return WebCore::ThirdPartyCookieBlockingDecision::All;
+#if ENABLE(OPT_IN_PARTITIONED_COOKIES)
+    if (latchedDecision == WebCore::ThirdPartyCookieBlockingDecision::AllExceptPartitioned && thirdPartyCookieBlockingDecision == WebCore::ThirdPartyCookieBlockingDecision::None)
+        return WebCore::ThirdPartyCookieBlockingDecision::AllExceptPartitioned;
+#endif
 
     return thirdPartyCookieBlockingDecision;
 }
@@ -369,22 +377,24 @@ void NetworkTaskCocoa::willPerformHTTPRedirection(WebCore::ResourceResponse&& re
         if (NetworkStorageSession::shouldBlockCookies(thirdPartyCookieBlockingDecision))
             blockCookies();
 #if ENABLE(OPT_IN_PARTITIONED_COOKIES) && defined(CFN_COOKIE_ACCEPTS_POLICY_PARTITION) && CFN_COOKIE_ACCEPTS_POLICY_PARTITION
-        else {
-            RetainPtr<NSMutableURLRequest> mutableRequest = adoptNS([request.nsURLRequest(WebCore::HTTPBodyUpdatePolicy::UpdateHTTPBody) mutableCopy]);
-            if (isOptInCookiePartitioningEnabled() && [mutableRequest respondsToSelector:@selector(_setAllowOnlyPartitionedCookies:)]) {
-                auto shouldAllowOnlyPartitioned = thirdPartyCookieBlockingDecision == WebCore::ThirdPartyCookieBlockingDecision::AllExceptPartitioned ? YES : NO;
-                [mutableRequest _setAllowOnlyPartitionedCookies:shouldAllowOnlyPartitioned];
-                request = mutableRequest.get();
-            }
-        }
+        else if (isOptInCookiePartitioningEnabled())
+            shouldAllowOnlyPartitionedCookies(request);
 #endif
     } else if (storedCredentialsPolicy() != WebCore::StoredCredentialsPolicy::EphemeralStateless && needsFirstPartyCookieBlockingLatchModeQuirk(request.firstPartyForCookies(), request.url(), redirectResponse.url()))
         unblockCookies();
+
+    if (m_hasBeenSetToUseStatelessCookieStorage)
+        request.setLatchedThirdPartyCookieBlockingDecision(WebCore::ThirdPartyCookieBlockingDecision::All);
+#if ENABLE(OPT_IN_PARTITIONED_COOKIES)
+    else if (m_hasBeenSetToAllowOnlyPartitionedCookies)
+        request.setLatchedThirdPartyCookieBlockingDecision(WebCore::ThirdPartyCookieBlockingDecision::AllExceptPartitioned);
+#endif
+
 #if !RELEASE_LOG_DISABLED
     if (protect(m_networkSession)->shouldLogCookieInformation())
-        RELEASE_LOG_IF(isAlwaysOnLoggingAllowed(), Network, "%p - NetworkTaskCocoa::willPerformHTTPRedirection::logCookieInformation: pageID=%" PRIu64 ", frameID=%" PRIu64 ", taskID=%lu: %s cookies for redirect URL %s", this, pageID() ? pageID()->toUInt64() : 0, frameID() ? frameID()->toUInt64() : 0, (unsigned long)[task() taskIdentifier], (m_hasBeenSetToUseStatelessCookieStorage ? "Blocking" : "Not blocking"), request.url().string().utf8().data());
+        RELEASE_LOG_IF(isAlwaysOnLoggingAllowed(), Network, "%p - NetworkTaskCocoa::willPerformHTTPRedirection::logCookieInformation: pageID=%" PRIu64 ", frameID=%" PRIu64 ", taskID=%lu: %s cookies for redirect URL %s", this, pageID() ? pageID()->toUInt64() : 0, frameID() ? frameID()->toUInt64() : 0, (unsigned long)[task() taskIdentifier], (m_hasBeenSetToUseStatelessCookieStorage ? "Blocking" : "Not blocking"), request.url());
 #else
-    LOG(NetworkSession, "%lu %s cookies for redirect URL %s", (unsigned long)[task() taskIdentifier], (m_hasBeenSetToUseStatelessCookieStorage ? "Blocking" : "Not blocking"), request.url().string().utf8().data());
+    LOG_WITH_STREAM(NetworkSession, stream << (unsigned long)[task() taskIdentifier] << " "_s << (m_hasBeenSetToUseStatelessCookieStorage ? "Blocking" : "Not blocking") << " cookies for redirect URL "_s << request.url().string());
 #endif
 
     updateTaskWithFirstPartyForSameSiteCookies(protect(task()).get(), request);
@@ -394,9 +404,18 @@ void NetworkTaskCocoa::willPerformHTTPRedirection(WebCore::ResourceResponse&& re
     completionHandler(WTF::move(request));
 }
 
+#if ENABLE(OPT_IN_PARTITIONED_COOKIES)
+bool NetworkTaskCocoa::shouldAllowOnlyPartitionedCookies(const WebCore::ResourceRequest& request)
+{
+    if (requestThirdPartyCookieBlockingDecision(request) == WebCore::ThirdPartyCookieBlockingDecision::AllExceptPartitioned)
+        m_hasBeenSetToAllowOnlyPartitionedCookies = true;
+    return m_hasBeenSetToAllowOnlyPartitionedCookies;
+}
+#endif
+
 ShouldRelaxThirdPartyCookieBlocking NetworkTaskCocoa::shouldRelaxThirdPartyCookieBlocking() const
 {
-    return m_networkSession->networkProcess().shouldRelaxThirdPartyCookieBlockingForPage(webPageProxyID());
+    return protect(NetworkProcess::singleton())->shouldRelaxThirdPartyCookieBlockingForPage(webPageProxyID());
 }
 
 } // namespace WebKit

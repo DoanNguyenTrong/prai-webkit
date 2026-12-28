@@ -28,7 +28,6 @@
 
 #include <atomic>
 #include <ctime>
-#include <wtf/CanMakeWeakPtr.h>
 #include <wtf/FastMalloc.h>
 #include <wtf/Forward.h>
 #include <wtf/Function.h>
@@ -74,7 +73,7 @@ typedef WTF::Function<void(Critical, Synchronous)> LowMemoryHandler;
 struct MemoryPressureHandlerConfiguration {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(MemoryPressureHandlerConfiguration);
     WTF_EXPORT_PRIVATE MemoryPressureHandlerConfiguration();
-    WTF_EXPORT_PRIVATE MemoryPressureHandlerConfiguration(uint64_t, double, double, std::optional<double>, Seconds);
+    NODELETE WTF_EXPORT_PRIVATE MemoryPressureHandlerConfiguration(uint64_t, double, double, std::optional<double>, Seconds);
 
     uint64_t baseThreshold;
     double conservativeThresholdFraction;
@@ -83,19 +82,15 @@ struct MemoryPressureHandlerConfiguration {
     Seconds pollInterval;
 };
 
-class MemoryPressureHandler : public CanMakeWeakPtr<MemoryPressureHandler> {
+class MemoryPressureHandler {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(MemoryPressureHandler);
     friend class WTF::NeverDestroyed<MemoryPressureHandler>;
 public:
     WTF_EXPORT_PRIVATE static MemoryPressureHandler& singleton();
 
-    // Do nothing since this is a singleton.
-    void ref() const { }
-    void deref() const { }
-
     WTF_EXPORT_PRIVATE void install();
 
-    WTF_EXPORT_PRIVATE void NODELETE setMemoryFootprintPollIntervalForTesting(Seconds);
+    NODELETE WTF_EXPORT_PRIVATE void setMemoryFootprintPollIntervalForTesting(Seconds);
     WTF_EXPORT_PRIVATE void setShouldUsePeriodicMemoryMonitor(bool);
 
 #if OS(LINUX) || OS(FREEBSD) || OS(HAIKU) || OS(QNX)
@@ -143,6 +138,8 @@ public:
         RELEASE_ASSERT(!m_installed);
         m_dispatchQueue = WTF::move(queue);
     }
+
+    WTF_EXPORT_PRIVATE void setDispatchQueueWithLabel(ASCIILiteral);
 #endif
 
     class ReliefLogger {
@@ -200,12 +197,13 @@ public:
     WTF_EXPORT_PRIVATE void beginSimulatedMemoryPressure();
     WTF_EXPORT_PRIVATE void endSimulatedMemoryPressure();
 
-    WTF_EXPORT_PRIVATE void NODELETE setProcessState(WebsamProcessState);
+    NODELETE WTF_EXPORT_PRIVATE void setProcessState(WebsamProcessState);
     WebsamProcessState processState() const { return m_processState; }
 
     WTF_EXPORT_PRIVATE static ASCIILiteral processStateDescription();
 
     WTF_EXPORT_PRIVATE static void setPageCount(unsigned);
+    WTF_EXPORT_PRIVATE static size_t thresholdForMemoryKillOfActiveProcess(unsigned tabCount);
 
     void setShouldLogMemoryMemoryPressureEvents(bool shouldLog) { m_shouldLogMemoryMemoryPressureEvents = shouldLog; }
 
@@ -215,8 +213,8 @@ public:
 
 private:
     std::optional<size_t> thresholdForMemoryKill();
-    size_t NODELETE thresholdForPolicy(MemoryUsagePolicy);
-    MemoryUsagePolicy NODELETE policyForFootprint(size_t);
+    NODELETE size_t thresholdForPolicy(MemoryUsagePolicy);
+    NODELETE MemoryUsagePolicy policyForFootprint(size_t);
 
     void memoryPressureStatusChanged();
 
@@ -230,7 +228,7 @@ private:
     void didExceedProcessMemoryLimit(ProcessMemoryLimit);
     void respondToMemoryPressure(Critical, Synchronous = Synchronous::No);
     void platformReleaseMemory(Critical);
-    void NODELETE platformInitialize();
+    NODELETE void platformInitialize();
 
     void measurementTimerFired();
     void shrinkOrDie(size_t killThreshold);
@@ -283,6 +281,7 @@ private:
 
 using WTF::Critical;
 using WTF::MemoryPressureHandler;
+using WTF::MemoryPressureHandlerConfiguration;
 using WTF::Synchronous;
 using WTF::SystemMemoryPressureStatus;
 using WTF::WebsamProcessState;

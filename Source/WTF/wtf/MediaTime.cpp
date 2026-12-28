@@ -43,7 +43,7 @@ namespace WTF {
 
 static_assert(std::is_trivially_destructible_v<MediaTime>, "MediaTime should be trivially destructible.");
 
-static uint32_t NODELETE greatestCommonDivisor(uint32_t a, uint32_t b)
+NODELETE static uint32_t greatestCommonDivisor(uint32_t a, uint32_t b)
 {
     ASSERT(a);
     ASSERT(b);
@@ -59,7 +59,7 @@ static uint32_t NODELETE greatestCommonDivisor(uint32_t a, uint32_t b)
     return a;
 }
 
-static bool NODELETE leastCommonMultiple(uint32_t a, uint32_t b, uint32_t& result)
+NODELETE static bool leastCommonMultiple(uint32_t a, uint32_t b, uint32_t& result)
 {
     if (a == b) {
         result = a;
@@ -68,7 +68,7 @@ static bool NODELETE leastCommonMultiple(uint32_t a, uint32_t b, uint32_t& resul
     return safeMultiply(a, b / greatestCommonDivisor(a, b), result);
 }
 
-static int64_t NODELETE signum(int64_t val)
+NODELETE static int64_t signum(int64_t val)
 {
     return (0 < val) - (val < 0);
 }
@@ -377,7 +377,7 @@ std::partial_ordering operator<=>(const MediaTime& a, const MediaTime& b)
         return a.m_timeValue <=> b.m_timeValue;
 
     if (a.m_timeValue == b.m_timeValue)
-        return b.m_timeScale <=> a.m_timeScale;
+        return a.m_timeValue < 0 ? a.m_timeScale <=> b.m_timeScale : b.m_timeScale <=> a.m_timeScale;
 
     if (a.m_timeValue >= 0) {
         if (a.m_timeValue < b.m_timeValue && a.m_timeScale > b.m_timeScale)
@@ -534,12 +534,12 @@ void MediaTime::dump(PrintStream& out) const
     out.print(toDouble(), "}");
 }
 
-String MediaTime::toString() const
+RefPtr<StringImpl> MediaTime::toString() const
 {
     auto invalid = isInvalid() ? ", invalid"_s : ""_s;
     if (hasDoubleValue())
-        return makeString('{', toDouble(), invalid, '}');
-    return makeString('{', m_timeValue, '/', m_timeScale, " = "_s, toDouble(), invalid, '}');
+        return makeString('{', toDouble(), invalid, '}').releaseImpl();
+    return makeString('{', m_timeValue, '/', m_timeScale, " = "_s, toDouble(), invalid, '}').releaseImpl();
 }
 
 Ref<JSON::Object> MediaTime::toJSONObject() const
@@ -569,9 +569,9 @@ Ref<JSON::Object> MediaTime::toJSONObject() const
     return object;
 }
 
-String MediaTime::toJSONString() const
+RefPtr<StringImpl> MediaTime::toJSONString() const
 {
-    return toJSONObject()->toJSONString();
+    return toJSONObject()->toJSONString().releaseImpl();
 }
 
 MediaTime abs(const MediaTime& rhs)
@@ -588,19 +588,14 @@ MediaTime abs(const MediaTime& rhs)
     return val;
 }
 
-String MediaTimeRange::toJSONString() const
+RefPtr<StringImpl> MediaTimeRange::toJSONString() const
 {
     auto object = JSON::Object::create();
 
     object->setObject("start"_s, start.toJSONObject());
     object->setObject("end"_s, end.toJSONObject());
 
-    return object->toJSONString();
-}
-
-MediaTime MediaTime::isolatedCopy() const
-{
-    return *this;
+    return object->toJSONString().releaseImpl();
 }
 
 }

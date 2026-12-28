@@ -297,19 +297,6 @@ class _MaxErrorsException(Exception):
     pass
 
 
-def _skipped_or_glmark2(test, test_status):
-    if test_status == SKIP:
-        logging.info('Test skipped by suite: %s' % test)
-        return True
-
-    # GLMark2Benchmark logs .fps/.score instead of our perf metrics.
-    if test.startswith('GLMark2Benchmark.Run/'):
-        logging.info('GLMark2Benchmark missing metrics (as expected, skipping): %s' % test)
-        return True
-
-    return False
-
-
 def _sleep_until_temps_below(limit_temp):
     while True:
         max_temp = max(android_helper.GetTemps())
@@ -354,7 +341,9 @@ def _run_tests(tests, args, extra_flags, env):
 
         if angle_test_util.IsAndroid():
             trace = android_helper.GetTraceFromTestName(test)
-            if trace and trace not in prepared_traces:
+            # Trace APKs are uninstalled when the next trace is prepared, so a trace that comes
+            # up again is prepared again. Preparing the current trace does nothing
+            if trace and (android_helper.IsTracePerApkMode() or trace not in prepared_traces):
                 android_helper.PrepareRestrictedTraces([trace])
                 prepared_traces.add(trace)
 
@@ -387,7 +376,8 @@ def _run_tests(tests, args, extra_flags, env):
                 total_errors += 1
                 break
 
-            if _skipped_or_glmark2(test, test_status):
+            if test_status == SKIP:
+                logging.info('Test skipped by suite: %s' % test)
                 results.result_skip(test)
                 break
 
@@ -512,6 +502,16 @@ def main():
         action='store_true')
     parser.add_argument('--xvfb', help='Use xvfb.', action='store_true')
     parser.add_argument(
+        '--trace-per-apk',
+        help='Android: run angle_trace_tests from the trace APKs of a build with '
+        'angle_trace_per_apk = true.',
+        action='store_true')
+    parser.add_argument(
+        '--keep-trace-apks',
+        help='With --trace-per-apk: keep each trace APK installed after its tests, instead of '
+        'uninstalling it before the next trace and at the end of the run.',
+        action='store_true')
+    parser.add_argument(
         '--shard-count',
         help='Number of shards for test splitting. Default is 1.',
         type=int,
@@ -596,7 +596,8 @@ def main():
         else:
             os.chdir(test_suite_dir)
 
-    angle_test_util.Initialize(args.test_suite)
+    angle_test_util.Initialize(args.test_suite, args.trace_per_apk)
+    android_helper.SetKeepTraceApks(args.keep_trace_apks)
 
     # Get test list
     exit_code, output, _ = _run_test_suite(args, ['--list-tests', '--verbose'] + extra_flags, env)
@@ -629,6 +630,8 @@ def main():
     except _MaxErrorsException:
         logging.error('Error count exceeded max errors (%d). Aborting.' % args.max_errors)
         return EXIT_FAILURE
+    finally:
+        android_helper.UninstallCurrentTraceApk()
 
     for test in tests:
         assert results.has_result(test)

@@ -116,8 +116,8 @@ static void setCairoFontOptionsFromFontConfigPattern(cairo_font_options_t* optio
 #endif
 }
 
-FontPlatformData::FontPlatformData(cairo_font_face_t* fontFace, RefPtr<FcPattern>&& pattern, float size, bool fixedWidth, bool syntheticBold, bool syntheticOblique, FontOrientation orientation, const FontCustomPlatformData* customPlatformData)
-    : FontPlatformData(size, syntheticBold, syntheticOblique, orientation, FontWidthVariant::RegularWidth, TextRenderingMode::Auto, customPlatformData)
+FontPlatformData::FontPlatformData(cairo_font_face_t* fontFace, RefPtr<FcPattern>&& pattern, float size, bool fixedWidth, bool syntheticBold, bool syntheticOblique, FontOrientation orientation, const FontMetricsOverrides& metricsOverrides, const FontCustomPlatformData* customPlatformData)
+    : FontPlatformData(size, syntheticBold, syntheticOblique, orientation, FontWidthVariant::RegularWidth, metricsOverrides, customPlatformData)
 {
     m_pattern = WTF::move(pattern);
     m_fixedWidth = fixedWidth;
@@ -160,6 +160,22 @@ void FontPlatformData::updateSize(float size)
 FcPattern* FontPlatformData::fcPattern() const
 {
     return m_pattern.get();
+}
+
+bool FontPlatformData::hasBoldTrait() const
+{
+    int weight = FC_WEIGHT_REGULAR;
+    if (auto* pattern = fcPattern())
+        FcPatternGetInteger(pattern, FC_WEIGHT, 0, &weight);
+    return weight >= FC_WEIGHT_BOLD;
+}
+
+bool FontPlatformData::hasItalicTrait() const
+{
+    int slant = FC_SLANT_ROMAN;
+    if (auto* pattern = fcPattern())
+        FcPatternGetInteger(pattern, FC_SLANT, 0, &slant);
+    return slant != FC_SLANT_ROMAN;
 }
 
 bool FontPlatformData::isFixedPitch() const
@@ -207,7 +223,7 @@ Vector<FontPlatformData::FontVariationAxis> FontPlatformData::variationAxes(Shou
 
     return WTF::map(defaultVariationValues(ftFace, shouldLocalizeAxisNames), [](auto&& entry) {
         auto& [tag, values] = entry;
-        return FontPlatformData::FontVariationAxis { values.axisName, String(tag), values.defaultValue, values.minimumValue, values.maximumValue };
+        return FontPlatformData::FontVariationAxis { values.axisName, String::fromLatin1(tag), values.defaultValue, values.minimumValue, values.maximumValue };
     });
 #else
     UNUSED_PARAM(shouldLocalizeAxisNames);
@@ -311,7 +327,7 @@ HbUniquePtr<hb_font_t> FontPlatformData::createOpenTypeMathHarfBuzzFont() const
 }
 #endif
 
-FontPlatformData FontPlatformData::create(const Attributes& data, const FontCustomPlatformData* custom)
+FontPlatformData FontPlatformData::create(const Attributes& data, FontCustomPlatformData* custom)
 {
     static FcPattern* pattern = nullptr;
     static bool fixedWidth = false;
@@ -340,7 +356,7 @@ FontPlatformData FontPlatformData::create(const Attributes& data, const FontCust
         fontFace = adoptRef(cairo_ft_font_face_create_for_pattern(pattern));
     }
 
-    return FontPlatformData(fontFace.get(), pattern, data.m_metadata.pointSize, fixedWidth, data.m_metadata.isSyntheticBold, data.m_metadata.isSyntheticOblique, data.m_metadata.orientation, custom);
+    return FontPlatformData(fontFace.get(), pattern, data.m_metadata.pointSize, fixedWidth, data.m_metadata.isSyntheticBold, data.m_metadata.isSyntheticOblique, data.m_metadata.orientation, data.m_metadata.metricsOverrides, custom);
 }
 
 FontPlatformData::Attributes FontPlatformData::attributes() const

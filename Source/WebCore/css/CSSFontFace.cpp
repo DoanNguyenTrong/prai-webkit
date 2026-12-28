@@ -40,6 +40,7 @@
 #include "CachedFont.h"
 #include "ContextDestructionObserverInlines.h"
 #include "Document.h"
+#include "FloatConversion.h"
 #include "Font.h"
 #include "FontCache.h"
 #include "FontDescription.h"
@@ -49,13 +50,16 @@
 #include "ScriptDisallowedScope.h"
 #include "Settings.h"
 #include "SharedBuffer.h"
+#include "StyleFontMetricsOverride.h"
 #include "StyleKeyword+Mappings.h"
 #include "StylePrimitiveNumericTypes+Conversions.h"
 #include "StylePrimitiveNumericTypes+DeprecatedCSSValueConversion.h"
 #include "StylePrimitiveNumericTypes+DeprecatedConversions.h"
 #include "StyleProperties.h"
+#include "StylePropertiesInlines.h"
 #include "StyleResolveForFont.h"
 #include "StyleRule.h"
+#include <wtf/Borrow.h>
 
 namespace WebCore {
 
@@ -145,6 +149,24 @@ MutableStyleProperties& CSSFontFace::mutableProperties()
     );
 }
 
+FontFaceLoadStatus CSSFontFace::fontFaceLoadStatus() const
+{
+    switch (m_status) {
+    case Status::Pending:
+        return FontFaceLoadStatus::Unloaded;
+    case Status::Loading:
+        return FontFaceLoadStatus::Loading;
+    case Status::TimedOut:
+        return FontFaceLoadStatus::Error;
+    case Status::Success:
+        return FontFaceLoadStatus::Loaded;
+    case Status::Failure:
+        return FontFaceLoadStatus::Error;
+    }
+    ASSERT_NOT_REACHED();
+    return FontFaceLoadStatus::Error;
+}
+
 StyleRuleFontFace* CSSFontFace::cssConnection() const
 {
     return WTF::switchOn(m_propertiesOrCSSConnection,
@@ -160,7 +182,7 @@ StyleRuleFontFace* CSSFontFace::cssConnection() const
 void CSSFontFace::setFamily(CSSValue& family)
 {
     RefPtr oldFamily = std::exchange(m_family, &family);
-    protect(mutableProperties())->setProperty(CSSPropertyFontFamily, family);
+    protect(mutableProperties())->setProperty(CSSPropertyID::FontFamily, family);
 
     iterateClients(m_clients, [&](CSSFontFaceClient& client) {
         client.fontPropertyChanged(*this, oldFamily.get());
@@ -186,7 +208,7 @@ static FontSelectionRange calculateWeightRange(CSSValue& value)
 
 void CSSFontFace::setWeight(CSSValue& weight)
 {
-    protect(mutableProperties())->setProperty(CSSPropertyFontWeight, weight);
+    protect(mutableProperties())->setProperty(CSSPropertyID::FontWeight, weight);
 
     auto range = calculateWeightRange(weight);
     if (m_fontSelectionCapabilities.weight == range)
@@ -202,18 +224,18 @@ void CSSFontFace::setWeight(CSSValue& weight)
 static FontSelectionRange calculateWidthRange(CSSValue& value)
 {
     if (auto* pair = dynamicDowncast<CSSValuePair>(value)) {
-        auto result0 = Style::fontStretchFromCSSValueDeprecated(pair->first());
-        auto result1 = Style::fontStretchFromCSSValueDeprecated(pair->second());
+        auto result0 = Style::fontWidthFromCSSValueDeprecated(pair->first());
+        auto result1 = Style::fontWidthFromCSSValueDeprecated(pair->second());
         return { result0, result1 };
     }
 
-    FontSelectionValue result = Style::fontStretchFromCSSValueDeprecated(value);
+    auto result = Style::fontWidthFromCSSValueDeprecated(value);
     return { result, result };
 }
 
 void CSSFontFace::setWidth(CSSValue& style)
 {
-    protect(mutableProperties())->setProperty(CSSPropertyFontWidth, style);
+    protect(mutableProperties())->setProperty(CSSPropertyID::FontWidth, style);
 
     auto range = calculateWidthRange(style);
     if (m_fontSelectionCapabilities.width == range)
@@ -233,12 +255,12 @@ struct FontFaceStyleInfo {
 
 static FontFaceStyleInfo calculateFontFaceStyleInfo(CSSValue& value)
 {
-    auto* rangeValue = dynamicDowncast<CSSFontStyleRangeValue>(value);
+    RefPtr rangeValue = dynamicDowncast<CSSFontStyleRangeValue>(value);
     if (!rangeValue) {
         auto slope = Style::fontStyleFromCSSValueDeprecated(value);
         if (!slope)
             return { FontSelectionRange { normalItalicValue() }, FontStyleAxis::normal };
-        auto axis = isValueID(value, CSSValueItalic) ? FontStyleAxis::ital : FontStyleAxis::slnt;
+        auto axis = isValueID(value, CSSValueID::Italic) ? FontStyleAxis::ital : FontStyleAxis::slnt;
         return { FontSelectionRange { *slope }, axis };
     }
 
@@ -265,7 +287,7 @@ static FontFaceStyleInfo calculateFontFaceStyleInfo(CSSValue& value)
 
 void CSSFontFace::setStyle(CSSValue& style)
 {
-    protect(mutableProperties())->setProperty(CSSPropertyFontStyle, style);
+    protect(mutableProperties())->setProperty(CSSPropertyID::FontStyle, style);
 
     auto [range, axis] = calculateFontFaceStyleInfo(style);
     if (m_fontSelectionCapabilities.slope == range && m_fontSelectionCapabilities.faceAxis == axis)
@@ -281,7 +303,7 @@ void CSSFontFace::setStyle(CSSValue& style)
 
 void CSSFontFace::setUnicodeRange(CSSValueList& list)
 {
-    protect(mutableProperties())->setProperty(CSSPropertyUnicodeRange, list);
+    protect(mutableProperties())->setProperty(CSSPropertyID::UnicodeRange, list);
 
     auto ranges = WTF::map(list, [](auto& rangeValue) {
         auto& range = downcast<CSSUnicodeRangeValue>(rangeValue);
@@ -303,7 +325,7 @@ void CSSFontFace::setFeatureSettings(CSSValue& featureSettings)
     // Can only call this with a primitive value of normal, or a value list containing font feature values.
     ASSERT(is<CSSKeywordValue>(featureSettings) || is<CSSValueList>(featureSettings));
 
-    protect(mutableProperties())->setProperty(CSSPropertyFontFeatureSettings, featureSettings);
+    protect(mutableProperties())->setProperty(CSSPropertyID::FontFeatureSettings, featureSettings);
 
     FontFeatureSettings settings;
 
@@ -329,7 +351,7 @@ void CSSFontFace::setFeatureSettings(CSSValue& featureSettings)
 
 void CSSFontFace::setSizeAdjust(CSSValue& value)
 {
-    protect(mutableProperties())->setProperty(CSSPropertySizeAdjust, value);
+    protect(mutableProperties())->setProperty(CSSPropertyID::SizeAdjust, value);
 
     auto& sizeAdjustValue = downcast<CSSPrimitiveValue>(value);
     auto sizeAdjust = Style::deprecatedToStyleFromCSSValue<Style::Percentage<CSS::Nonnegative, float>>(sizeAdjustValue)->value / 100;
@@ -346,7 +368,7 @@ void CSSFontFace::setSizeAdjust(CSSValue& value)
 
 void CSSFontFace::setDisplay(CSSValue& loadingBehaviorValue)
 {
-    protect(mutableProperties())->setProperty(CSSPropertyFontDisplay, loadingBehaviorValue);
+    protect(mutableProperties())->setProperty(CSSPropertyID::FontDisplay, loadingBehaviorValue);
 
     auto loadingBehavior = fromCSSValue<FontLoadingBehavior>(loadingBehaviorValue);
 
@@ -362,7 +384,16 @@ void CSSFontFace::setDisplay(CSSValue& loadingBehaviorValue)
 
 void CSSFontFace::setAscentOverride(CSSValue& value)
 {
-    protect(mutableProperties())->setProperty(CSSPropertyAscentOverride, value);
+    protect(mutableProperties())->setProperty(CSSPropertyID::AscentOverride, value);
+
+    FontMetricsOverride ascentOverride;
+    if (auto percentage = Style::deprecatedToStyleFromCSSValue<Style::FontMetricsOverride>(value)->tryValue())
+        ascentOverride = { percentage->value / 100 };
+
+    if (m_metricsOverrides.ascentOverride == ascentOverride)
+        return;
+
+    m_metricsOverrides.ascentOverride = ascentOverride;
 
     iterateClients(m_clients, [&](CSSFontFaceClient& client) {
         client.fontPropertyChanged(*this);
@@ -371,7 +402,16 @@ void CSSFontFace::setAscentOverride(CSSValue& value)
 
 void CSSFontFace::setDescentOverride(CSSValue& value)
 {
-    protect(mutableProperties())->setProperty(CSSPropertyDescentOverride, value);
+    protect(mutableProperties())->setProperty(CSSPropertyID::DescentOverride, value);
+
+    FontMetricsOverride descentOverride;
+    if (auto percentage = Style::deprecatedToStyleFromCSSValue<Style::FontMetricsOverride>(value)->tryValue())
+        descentOverride = { percentage->value / 100 };
+
+    if (m_metricsOverrides.descentOverride == descentOverride)
+        return;
+
+    m_metricsOverrides.descentOverride = descentOverride;
 
     iterateClients(m_clients, [&](CSSFontFaceClient& client) {
         client.fontPropertyChanged(*this);
@@ -380,7 +420,16 @@ void CSSFontFace::setDescentOverride(CSSValue& value)
 
 void CSSFontFace::setLineGapOverride(CSSValue& value)
 {
-    protect(mutableProperties())->setProperty(CSSPropertyLineGapOverride, value);
+    protect(mutableProperties())->setProperty(CSSPropertyID::LineGapOverride, value);
+
+    FontMetricsOverride lineGapOverride;
+    if (auto percentage = Style::deprecatedToStyleFromCSSValue<Style::FontMetricsOverride>(value)->tryValue())
+        lineGapOverride = { percentage->value / 100 };
+
+    if (m_metricsOverrides.lineGapOverride == lineGapOverride)
+        return;
+
+    m_metricsOverrides.lineGapOverride = lineGapOverride;
 
     iterateClients(m_clients, [&](CSSFontFaceClient& client) {
         client.fontPropertyChanged(*this);
@@ -389,7 +438,7 @@ void CSSFontFace::setLineGapOverride(CSSValue& value)
 
 AtomString CSSFontFace::family() const
 {
-    RefPtr value = dynamicDowncast<CSSFontFamilyNameValue>(properties().getPropertyCSSValue(CSSPropertyFontFamily));
+    RefPtr value = dynamicDowncast<CSSFontFamilyNameValue>(protect(properties())->getPropertyCSSValue(CSSPropertyID::FontFamily));
     if (!value)
         return { };
     return AtomString(serializeFontFamily(value->fontFamilyName().value));
@@ -397,52 +446,52 @@ AtomString CSSFontFace::family() const
 
 String CSSFontFace::style() const
 {
-    return properties().getPropertyValue(CSSPropertyFontStyle);
+    return protect(properties())->getPropertyValue(CSSPropertyID::FontStyle);
 }
 
 String CSSFontFace::weight() const
 {
-    return properties().getPropertyValue(CSSPropertyFontWeight);
+    return protect(properties())->getPropertyValue(CSSPropertyID::FontWeight);
 }
 
 String CSSFontFace::width() const
 {
-    return properties().getPropertyValue(CSSPropertyFontWidth);
+    return protect(properties())->getPropertyValue(CSSPropertyID::FontWidth);
 }
 
 String CSSFontFace::unicodeRange() const
 {
-    return properties().getPropertyValue(CSSPropertyUnicodeRange);
+    return protect(properties())->getPropertyValue(CSSPropertyID::UnicodeRange);
 }
 
 String CSSFontFace::featureSettings() const
 {
-    return properties().getPropertyValue(CSSPropertyFontFeatureSettings);
+    return protect(properties())->getPropertyValue(CSSPropertyID::FontFeatureSettings);
 }
 
 String CSSFontFace::sizeAdjust() const
 {
-    return properties().getPropertyValue(CSSPropertySizeAdjust);
+    return protect(properties())->getPropertyValue(CSSPropertyID::SizeAdjust);
 }
 
 String CSSFontFace::ascentOverride() const
 {
-    return properties().getPropertyValue(CSSPropertyAscentOverride);
+    return protect(properties())->getPropertyValue(CSSPropertyID::AscentOverride);
 }
 
 String CSSFontFace::descentOverride() const
 {
-    return properties().getPropertyValue(CSSPropertyDescentOverride);
+    return protect(properties())->getPropertyValue(CSSPropertyID::DescentOverride);
 }
 
 String CSSFontFace::lineGapOverride() const
 {
-    return properties().getPropertyValue(CSSPropertyLineGapOverride);
+    return protect(properties())->getPropertyValue(CSSPropertyID::LineGapOverride);
 }
 
 String CSSFontFace::display() const
 {
-    return properties().getPropertyValue(CSSPropertyFontDisplay);
+    return protect(properties())->getPropertyValue(CSSPropertyID::FontDisplay);
 }
 
 RefPtr<CSSValue> CSSFontFace::familyCSSValue() const
@@ -624,11 +673,11 @@ void CSSFontFace::setStatus(Status newStatus)
         break;
     }
 
-    iterateClients(m_clients, [&](CSSFontFaceClient& client) {
-        client.fontStateChanged(*this, m_status, newStatus);
-    });
+    auto oldStatus = std::exchange(m_status, newStatus);
 
-    m_status = newStatus;
+    iterateClients(m_clients, [&](CSSFontFaceClient& client) {
+        client.fontStateChanged(*this, oldStatus, newStatus);
+    });
 
     Seconds blockPeriodTimeout;
     Seconds swapPeriodTimeout;
@@ -674,7 +723,7 @@ void CSSFontFace::opportunisticallyStartFontDataURLLoading(DownloadableBinaryFon
 {
     // We don't want to go crazy here and blow the cache. Usually these data URLs are the first item in the src: list, so let's just check that one.
     if (!m_sources.isEmpty())
-        protect(*m_sources[0])->opportunisticallyStartFontDataURLLoading(trustedType);
+        protect(*borrow(m_sources)[0])->opportunisticallyStartFontDataURLLoading(trustedType);
 }
 
 size_t CSSFontFace::pump(ExternalResourceDownloadPolicy policy)
@@ -682,9 +731,10 @@ size_t CSSFontFace::pump(ExternalResourceDownloadPolicy policy)
     if (status() == Status::Failure)
         return 0;
 
+    Borrow sources { m_sources };
     size_t i;
-    for (i = 0; i < m_sources.size(); ++i) {
-        auto& source = m_sources[i];
+    for (i = 0; i < sources->size(); ++i) {
+        auto& source = sources[i];
 
         if (source->status() == CSSFontFaceSource::Status::Pending) {
             ASSERT(m_status == Status::Pending || m_status == Status::Loading || m_status == Status::TimedOut);
@@ -699,7 +749,7 @@ size_t CSSFontFace::pump(ExternalResourceDownloadPolicy policy)
             // but it seems that this behavior is a requirement of the design of FontRanges. FIXME: Perhaps rethink
             // this design.
             if (policy == ExternalResourceDownloadPolicy::Allow || !source->requiresExternalResource()) {
-                if (m_status == Status::Pending)
+                if (policy == ExternalResourceDownloadPolicy::Allow && m_status == Status::Pending)
                     setStatus(Status::Loading);
                 source->load(m_trustedType, protect(document()).get());
             }
@@ -722,12 +772,13 @@ size_t CSSFontFace::pump(ExternalResourceDownloadPolicy policy)
                 setStatus(Status::Success);
             return i;
         case CSSFontFaceSource::Status::Failure:
-            if ((policy == ExternalResourceDownloadPolicy::Allow || !source->requiresExternalResource()) && m_status == Status::Pending)
+            if (policy == ExternalResourceDownloadPolicy::Allow && m_status == Status::Pending)
                 setStatus(Status::Loading);
             break;
         }
     }
-    if (m_sources.isEmpty() && m_status == Status::Pending)
+    // All sources failed, possibly synchronously under the Forbid policy (local() only).
+    if (m_status == Status::Pending)
         setStatus(Status::Loading);
     if (m_status == Status::Loading || m_status == Status::TimedOut)
         setStatus(Status::Failure);
@@ -739,7 +790,7 @@ void CSSFontFace::load()
     pump(ExternalResourceDownloadPolicy::Allow);
 }
 
-static Font::Visibility NODELETE visibility(CSSFontFace::Status status, CSSFontFace::FontLoadTiming timing)
+NODELETE static Font::Visibility visibility(CSSFontFace::Status status, CSSFontFace::FontLoadTiming timing)
 {
     switch (status) {
     case CSSFontFace::Status::Pending:
@@ -754,7 +805,61 @@ static Font::Visibility NODELETE visibility(CSSFontFace::Status status, CSSFontF
     }
 }
 
-RefPtr<Font> CSSFontFace::font(const FontDescription& fontDescription, bool syntheticBold, bool syntheticItalic, ExternalResourceDownloadPolicy policy, const FontPaletteValues& fontPaletteValues, RefPtr<FontFeatureValues> fontFeatureValues)
+// The slnt variation implements oblique values and ital=1 implements italic values. WebKit treats italic as a synonym
+// for oblique, which css-fonts-4 permits ("User agents may treat italic as a synonym for oblique"),
+// so when italic is requested against a face that exposes its slope on the 'slnt' axis (an
+// oblique-angle @font-face, no 'ital' axis) and no synthetic oblique applies, drive the 'slnt' axis
+// rather than the absent 'ital' axis.
+static FontStyleAxis resolveSlopeAxis(const FontDescription& fontDescription, const FontSelectionSpecifiedCapabilities& capabilities)
+{
+    auto axis = fontDescription.fontStyleAxis();
+    if (axis != FontStyleAxis::ital || capabilities.faceAxis != FontStyleAxis::slnt)
+        return axis;
+    bool willSynthesizeOblique = fontDescription.allowsItalicOrObliqueFontSynthesisStyle()
+        && capabilities.slope && !isItalic(capabilities.slope->maximum);
+    return willSynthesizeOblique ? axis : FontStyleAxis::slnt;
+}
+
+// https://drafts.csswg.org/css-fonts-4/#apply-font-matching-variations
+static FontAxisValues resolveAxisValues(const FontDescription& fontDescription, const FontSelectionSpecifiedCapabilities& capabilities)
+{
+    auto clamp = [](FontSelectionValue value, const std::optional<FontSelectionRange>& range) {
+        return range ? std::clamp(value, range->minimum, range->maximum) : value;
+    };
+
+    auto values = fontDescription.axisValues();
+    return {
+        .weight = clamp(values.weight, capabilities.weight),
+        .width = clamp(values.width, capabilities.width),
+        .slope = clamp(values.slope, capabilities.slope),
+        .slopeAxis = resolveSlopeAxis(fontDescription, capabilities),
+    };
+}
+
+// Without an explicit descriptor (auto), a variable font's own axis provides the style, so only synthesize it for fonts without one.
+static FontSynthesis resolveSyntheticBold(const FontDescription& fontDescription, const FontSelectionSpecifiedCapabilities& capabilities)
+{
+    if (!fontDescription.hasAutoFontSynthesisWeight() || !isFontWeightBold(fontDescription.weight()) || isFontWeightBold(capabilities.computeWeight().maximum))
+        return FontSynthesis::No;
+    return capabilities.weight ? FontSynthesis::Yes : FontSynthesis::IfNoAxis;
+}
+
+static FontSynthesis resolveSyntheticItalic(const FontDescription& fontDescription, const FontSelectionSpecifiedCapabilities& capabilities)
+{
+    if (!fontDescription.allowsItalicOrObliqueFontSynthesisStyle() || !isItalic(fontDescription.fontStyleSlope()) || isItalic(capabilities.computeSlope().maximum))
+        return FontSynthesis::No;
+    return capabilities.slope ? FontSynthesis::Yes : FontSynthesis::IfNoAxis;
+}
+
+static FontSynthesisValues resolveSynthesisValues(const FontDescription& fontDescription, const FontSelectionSpecifiedCapabilities& capabilities)
+{
+    return {
+        .bold = resolveSyntheticBold(fontDescription, capabilities),
+        .italic = resolveSyntheticItalic(fontDescription, capabilities),
+    };
+}
+
+RefPtr<Font> CSSFontFace::font(const FontDescription& fontDescription, ExternalResourceDownloadPolicy policy, const FontPaletteValues& fontPaletteValues, const FontFeatureSettings& alternatesFeatures)
 {
     if (computeFailureState())
         return nullptr;
@@ -770,8 +875,9 @@ RefPtr<Font> CSSFontFace::font(const FontDescription& fontDescription, bool synt
     if (computeFailureState())
         return nullptr;
 
-    for (size_t i = startIndex; i < m_sources.size(); ++i) {
-        auto& source = m_sources[i];
+    Borrow sources { m_sources };
+    for (size_t i = startIndex; i < sources->size(); ++i) {
+        auto& source = sources[i];
         if (source->status() == CSSFontFaceSource::Status::Pending && (policy == ExternalResourceDownloadPolicy::Allow || !source->requiresExternalResource()))
             source->load(m_trustedType, protect(document()).get());
 
@@ -782,8 +888,18 @@ RefPtr<Font> CSSFontFace::font(const FontDescription& fontDescription, bool synt
             return Font::create(protect(FontCache::forCurrentThread())->lastResortFallbackFont(fontDescription)->platformData(), Font::Origin::Local, Font::IsInterstitial::Yes, visibility);
         }
         case CSSFontFaceSource::Status::Success: {
-            FontCreationContext fontCreationContext { m_featureSettings, m_fontSelectionCapabilities, fontPaletteValues, fontFeatureValues, m_sizeAdjust };
-            if (auto result = source->font(fontDescription, syntheticBold, syntheticItalic, fontCreationContext))
+            auto features = m_featureSettings;
+            features.insert(alternatesFeatures);
+            // FIXME: Implement the font-named-instance and font-variation-settings descriptors.
+            FontCreationContext fontCreationContext {
+                WTF::move(features),
+                resolveAxisValues(fontDescription, m_fontSelectionCapabilities),
+                resolveSynthesisValues(fontDescription, m_fontSelectionCapabilities),
+                fontPaletteValues,
+                m_sizeAdjust,
+                m_metricsOverrides,
+            };
+            if (auto result = source->font(fontDescription, fontCreationContext))
                 return result;
             break;
         }
@@ -807,10 +923,11 @@ void CSSFontFace::updateStyleIfNeeded()
     });
 }
 
-bool CSSFontFace::hasSVGFontFaceSource() const
+bool CSSFontFace::supportsSVGVariantCaps(FontVariantCaps variantCaps) const
 {
-    return m_sources.containsIf([](auto& source) {
-        return protect(*source)->isSVGFontFaceSource();
+    return std::ranges::all_of(m_sources, [&](auto& source) {
+        RefPtr element = source->svgFontFaceElement();
+        return !element || element->supportsVariantCaps(variantCaps);
     });
 }
 

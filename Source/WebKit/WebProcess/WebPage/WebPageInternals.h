@@ -34,6 +34,10 @@
 #include <WebCore/UserActivity.h>
 #include <WebCore/VisibleSelection.h>
 
+#if PLATFORM(IOS_FAMILY) && ENABLE(UNIFIED_PDF)
+#include "PDFDisplayMode.h"
+#endif
+
 #if ENABLE(APP_HIGHLIGHTS)
 #include <WebCore/AppHighlight.h>
 #endif
@@ -45,14 +49,20 @@ struct WebPage::Internals {
 #if PLATFORM(IOS_FAMILY)
     WebCore::VisibleSelection storedSelectionForAccessibility { WebCore::VisibleSelection() };
     FocusedElementInformationIdentifier lastFocusedElementInformationIdentifier;
+#endif
+#if ENABLE(UI_SIDE_COMPOSITING)
     std::optional<TransactionID> lastTransactionIDWithScaleChange;
     std::optional<std::pair<TransactionID, double>> lastLayerTreeTransactionIdAndPageScaleBeforeScalingPage;
+#endif
+#if PLATFORM(IOS_FAMILY) && ENABLE(UNIFIED_PDF)
+    PDFPluginDisplayMode initialPDFDisplayMode { PDFPluginDisplayMode::SinglePageContinuous };
 #endif
 #if ENABLE(APP_HIGHLIGHTS)
     WebCore::CreateNewGroupForHighlight highlightIsNewGroup { WebCore::CreateNewGroupForHighlight::No };
     WebCore::HighlightRequestOriginatedInApp highlightRequestOriginatedInApp { WebCore::HighlightRequestOriginatedInApp::No };
 #endif
     std::optional<WebsitePoliciesData> pendingWebsitePolicies;
+    bool pendingContentExtensionsDisabledByReload { false };
     WebCore::ScrollPinningBehavior scrollPinningBehavior { WebCore::ScrollPinningBehavior::DoNotPin };
     mutable EditorStateIdentifier lastEditorStateIdentifier;
     HashMap<WebCore::RegistrableDomain, HashSet<WebCore::RegistrableDomain>> domainsWithPageLevelStorageAccess;
@@ -67,6 +77,7 @@ struct WebPage::Internals {
     };
     HashMap<String, LinkDecorationFilteringConditionals> linkDecorationFilteringData;
     HashMap<WebCore::RegistrableDomain, HashSet<String>> allowedQueryParametersForAdvancedPrivacyProtections;
+    Vector<WebCore::DocumentURLMutationData> documentURLMutationData;
 #endif
 };
 

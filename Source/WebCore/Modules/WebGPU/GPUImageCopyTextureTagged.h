@@ -25,6 +25,8 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUImageCopyTexture.h"
 #include "PredefinedColorSpace.h"
 #include "WebGPUImageCopyTextureTagged.h"
@@ -32,22 +34,23 @@
 namespace WebCore {
 
 struct GPUImageCopyTextureTagged : public GPUImageCopyTexture {
-    WebGPU::ImageCopyTextureTagged convertToBacking() const
+    WebGPUImageCopyTextureTagged convertToBacking() const
     {
         return {
-            {
-                texture->backing(),
-                mipLevel,
-                origin ? std::optional { WebCore::convertToBacking(*origin) } : std::nullopt,
-                WebCore::convertToBacking(aspect),
-            },
+            GPUImageCopyTexture::convertToBacking(),
             colorSpace,
             premultipliedAlpha,
+            linearHDRHeadroom,
         };
     }
 
+    Ref<JSON::Object> toJSON() const;
+
     PredefinedColorSpace colorSpace { PredefinedColorSpace::SRGB };
     bool premultipliedAlpha { false };
+    float linearHDRHeadroom { ::WebGPU::unspecifiedLinearHDRHeadroom };
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

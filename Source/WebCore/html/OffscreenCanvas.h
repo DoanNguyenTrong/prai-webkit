@@ -30,6 +30,7 @@
 #include <WebCore/ActiveDOMObject.h>
 #include <WebCore/AffineTransform.h>
 #include <WebCore/CanvasBase.h>
+#include <WebCore/CanvasElementImage.h>
 #include <WebCore/ContextDestructionObserver.h>
 #include <WebCore/EventTarget.h>
 #include <WebCore/EventTargetInterfaces.h>
@@ -37,7 +38,7 @@
 #include <WebCore/ImageBuffer.h>
 #include <WebCore/IntSize.h>
 #include <WebCore/ScriptWrappable.h>
-#include <wtf/FixedVector.h>
+#include <WebCore/WritingMode.h>
 #include <wtf/Forward.h>
 #include <wtf/RefCounted.h>
 #include <wtf/TZoneMalloc.h>
@@ -52,6 +53,7 @@
 namespace WebCore {
 
 class CanvasRenderingContext;
+class DOMMatrix;
 class DeferredPromise;
 class GPU;
 class GPUCanvasContext;
@@ -60,18 +62,24 @@ class ImageBitmap;
 class ImageBitmapRenderingContext;
 class ImageData;
 class OffscreenCanvasRenderingContext2D;
+class VideoFrame;
 class WebGL2RenderingContext;
 class WebGLRenderingContext;
 class WebGLRenderingContextBase;
 
 template<typename> class ExceptionOr;
 
+struct UpdateElementGeometryOptions;
+
 using OffscreenRenderingContext = Variant<
 #if ENABLE(WEBGL)
     Ref<WebGLRenderingContext>,
     Ref<WebGL2RenderingContext>,
 #endif
+#if ENABLE(WEBGPU)
     Ref<GPUCanvasContext>,
+#endif
+
     Ref<ImageBitmapRenderingContext>,
     Ref<OffscreenCanvasRenderingContext2D>
 >;
@@ -85,17 +93,24 @@ class DetachedOffscreenCanvas {
     friend class OffscreenCanvas;
 
 public:
-    DetachedOffscreenCanvas(const IntSize&, bool originClean, RefPtr<PlaceholderRenderingContextSource>&&);
+    DetachedOffscreenCanvas(const IntSize&, bool originClean, RefPtr<PlaceholderRenderingContextSource>&&, String&& inheritedLanguage, TextDirection inheritedDirection);
     WEBCORE_EXPORT ~DetachedOffscreenCanvas();
+
+    std::unique_ptr<DetachedOffscreenCanvas> clone() const;
+
     const IntSize& size() const LIFETIME_BOUND { return m_size; }
     bool originClean() const { return m_originClean; }
-    const RefPtr<PlaceholderRenderingContextSource>& placeholderSource() const LIFETIME_BOUND { return m_placeholderSource; }
-    RefPtr<PlaceholderRenderingContextSource> NODELETE takePlaceholderSource();
+    const String& inheritedLanguage() const LIFETIME_BOUND { return m_inheritedLanguage; }
+    TextDirection inheritedDirection() const { return m_inheritedDirection; }
 
 private:
+    RefPtr<PlaceholderRenderingContextSource> takePlaceholderSource();
+
     RefPtr<PlaceholderRenderingContextSource> m_placeholderSource;
     IntSize m_size;
     bool m_originClean;
+    String m_inheritedLanguage;
+    TextDirection m_inheritedDirection;
 };
 
 class OffscreenCanvas final : public ActiveDOMObject, public CanvasBase, public RefCounted<OffscreenCanvas>, public EventTarget {
@@ -130,22 +145,26 @@ public:
     void setHeight(unsigned);
     void setSizeForControllingContext(IntSize) final;
 
-    CanvasRenderingContext* renderingContext() const final { return m_context.get(); }
+    ExceptionOr<void> updateElementGeometry(const CanvasElementImageSource&, std::optional<UpdateElementGeometryOptions>);
+    ExceptionOr<void> clearElementGeometry(const CanvasElementImageSource&);
+
+    CanvasRenderingContext* renderingContext() const LIFETIME_BOUND final { return m_context.get(); }
 
     std::unique_ptr<CSSParserContext> createCSSParserContext() const final;
 
-    ExceptionOr<std::optional<OffscreenRenderingContext>> getContext(JSC::JSGlobalObject&, RenderingContextType, FixedVector<JSC::Strong<JSC::Unknown>>&& arguments);
-    ExceptionOr<RefPtr<ImageBitmap>> transferToImageBitmap();
+    ExceptionOr<std::optional<OffscreenRenderingContext>> getContext(JSC::JSGlobalObject&, RenderingContextType, JSC::JSValue options);
+    ExceptionOr<Ref<ImageBitmap>> transferToImageBitmap();
     void convertToBlob(ImageEncodeOptions&&, Ref<DeferredPromise>&&);
+#if ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
+    // Returns the context drawing buffer as a VideoFrame.
+    RefPtr<VideoFrame> toVideoFrame();
+#endif
 
-    void didDraw(const std::optional<FloatRect>&, ShouldApplyPostProcessingToDirtyRect) final;
-
-    Image* copiedImage() const final;
-    void clearCopiedImage() const final;
+    void willUpdateContents(const std::optional<FloatRect>&, ShouldApplyPostProcessingToDirtyRect) final;
 
     SecurityOrigin* securityOrigin() const final;
 
-    bool NODELETE canDetach() const;
+    NODELETE bool canDetach() const;
     std::unique_ptr<DetachedOffscreenCanvas> detach();
 
     void commitToPlaceholderCanvas();
@@ -153,6 +172,11 @@ public:
     void queueTaskKeepingObjectAlive(TaskSource, Function<void(CanvasBase&)>&&) final;
     void dispatchEvent(Event&) final;
     bool isDetached() const { return m_detached; };
+
+    // https://html.spec.whatwg.org/multipage/canvas.html#offscreencanvas-inherited-lang
+    const AtomString& inheritedLanguage() const LIFETIME_BOUND { return m_inheritedLanguage; }
+    // https://html.spec.whatwg.org/multipage/canvas.html#offscreencanvas-inherited-direction
+    TextDirection inheritedDirection() const { return m_inheritedDirection; }
 
 private:
     OffscreenCanvas(ScriptExecutionContext&, IntSize, RefPtr<PlaceholderRenderingContextSource>&&);
@@ -178,9 +202,13 @@ private:
 
     std::unique_ptr<CanvasRenderingContext> m_context;
     RefPtr<PlaceholderRenderingContextSource> m_placeholderSource;
-    mutable RefPtr<Image> m_copiedImage;
+    AtomString m_inheritedLanguage;
+    TextDirection m_inheritedDirection { TextDirection::LTR };
     bool m_detached { false };
     bool m_hasScheduledCommit { false };
+#if USE(COORDINATED_GRAPHICS)
+    std::optional<IntRect> m_dirtyRectSinceCommit;
+#endif
 #if ENABLE(WEBGL)
     bool m_hasRelevantWebGLEventListener { false };
 #endif

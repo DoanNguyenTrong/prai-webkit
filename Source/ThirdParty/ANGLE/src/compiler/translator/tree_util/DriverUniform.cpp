@@ -367,7 +367,7 @@ TIntermTyped *DriverUniform::getNegFlipXY(TSymbolTable *symbolTable, DriverUnifo
     TIntermTyped *flipXY = getFlipXY(symbolTable, stage);
 
     constexpr std::array<float, 2> kMultiplier = {1, -1};
-    return new TIntermBinary(EOpMul, flipXY, CreateVecNode(kMultiplier.data(), 2, EbpLow));
+    return new TIntermBinary(EOpMul, flipXY, CreateVecNode(kMultiplier, EbpLow));
 }
 
 TIntermTyped *DriverUniform::getSwapXY() const
@@ -422,6 +422,19 @@ TIntermTyped *DriverUniform::getClipDistancesEnabled() const
     return enabledMask;
 }
 
+TIntermTyped *DriverUniform::getLastPreRasterizationStage() const
+{
+    TIntermTyped *miscRef = createDriverUniformRef(kMisc);
+    TIntermTyped *lastStage =
+        new TIntermBinary(EOpBitShiftRight, miscRef,
+                          CreateUIntNode(vk::kDriverUniformsMiscLastPreRasterizationStageOffset));
+    lastStage =
+        new TIntermBinary(EOpBitwiseAnd, lastStage,
+                          CreateUIntNode(vk::kDriverUniformsMiscLastPreRasterizationStageMask));
+
+    return lastStage;
+}
+
 TIntermTyped *DriverUniform::getTransformDepth() const
 {
     TIntermTyped *miscRef        = createDriverUniformRef(kMisc);
@@ -450,6 +463,16 @@ TIntermTyped *DriverUniform::getAlphaToCoverage() const
     };
     return TIntermAggregate::CreateConstructor(*StaticType::GetBasic<EbtBool, EbpUndefined>(),
                                                &args);
+}
+
+// The samples that GL_SAMPLE_COVERAGE leaves covered, as a uint. Only the WebGPU backend fills it.
+TIntermTyped *DriverUniform::getSampleCoverageMask() const
+{
+    TIntermTyped *miscRef      = createDriverUniformRef(kMisc);
+    TIntermTyped *coverageMask = new TIntermBinary(
+        EOpBitShiftRight, miscRef, CreateUIntNode(vk::kDriverUniformsMiscSampleCoverageMaskOffset));
+    return new TIntermBinary(EOpBitwiseAnd, coverageMask,
+                             CreateUIntNode(vk::kDriverUniformsMiscSampleCoverageMaskMask));
 }
 
 TIntermTyped *DriverUniform::getLayeredFramebuffer() const

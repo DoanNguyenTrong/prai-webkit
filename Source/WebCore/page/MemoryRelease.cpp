@@ -57,7 +57,6 @@
 #include "RenderView.h"
 #include "SVGPathElement.h"
 #include "ScrollingThread.h"
-#include "SelectorChecker.h"
 #include "SelectorQuery.h"
 #include "StyleDocumentScope.h"
 #include "StyleSheetContentsCache.h"
@@ -65,8 +64,10 @@
 #include "TextBreakingPositionCache.h"
 #include "TextPainter.h"
 #include "WorkerGlobalScope.h"
+#include "WorkerOrWorkletThread.h"
 #include "WorkerThread.h"
 #include <JavaScriptCore/VM.h>
+#include <wtf/Borrow.h>
 #include <wtf/ResourceUsage.h>
 #include <wtf/SystemTracing.h>
 #include <wtf/text/MakeString.h>
@@ -86,7 +87,10 @@ static void releaseNoncriticalMemory(MaintainMemoryCache maintainMemoryCache)
 {
     RenderTheme::singleton().purgeCaches();
 
-    FontCache::releaseNoncriticalMemoryInAllFontCaches();
+    onMainThenDispatchToAllWorkerOrWorkletThreads([] {
+        if (CheckedPtr fontCache = FontCache::forCurrentThreadIfExists())
+            fontCache->releaseNoncriticalMemory();
+    });
 
     GlyphDisplayListCache::singleton().clear();
     SelectorQueryCache::singleton().clear();
@@ -96,14 +100,17 @@ static void releaseNoncriticalMemory(MaintainMemoryCache maintainMemoryCache)
         return document.get();
     });
 
-    for (auto& document : protectedDocuments) {
+    for (auto& document : borrow(protectedDocuments)) {
         document->asyncNodeDeletionQueue().deleteNodesNow();
         if (CheckedPtr renderView = document->renderView()) {
             LayoutIntegration::LineLayout::releaseCaches(*renderView);
             Layout::TextBreakingPositionCache::singleton().clear();
-            renderView->layoutContext().deleteDetachedRenderersNow();
-            renderView->layoutContext().deleteDetachedInlineContentNow();
+            CheckedRef layoutContext = renderView->layoutContext();
+            layoutContext->deleteDetachedRenderersNow();
+            layoutContext->deleteDetachedInlineContentNow();
         }
+        if (maintainMemoryCache == MaintainMemoryCache::No)
+            protect(document->cachedResourceLoader())->garbageCollectDocumentResources();
     }
 
     if (maintainMemoryCache == MaintainMemoryCache::No)
@@ -112,7 +119,6 @@ static void releaseNoncriticalMemory(MaintainMemoryCache maintainMemoryCache)
     Style::StyleSheetContentsCache::singleton().clear();
     HTMLNameCache::clear();
     ImmutableStyleProperties::clearDeduplicationMap();
-    SelectorChecker::clearCompiledHasArgumentSelectors();
     SVGPathElement::clearCache();
 #if ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
     InteractionRegion::clearCache();
@@ -133,7 +139,10 @@ static void releaseCriticalMemory(Synchronous synchronous, MaintainBackForwardCa
     }
 
     CSSValuePool::singleton().drain();
-    FontCache::releaseCriticalMemoryInAllFontCaches();
+    onMainThenDispatchToAllWorkerOrWorkletThreads([] {
+        if (CheckedPtr fontCache = FontCache::forCurrentThreadIfExists())
+            fontCache->releaseCriticalMemory();
+    });
 #if ENABLE(WEB_AUDIO)
     HRTFElevation::clearCache();
 #endif
@@ -142,22 +151,26 @@ static void releaseCriticalMemory(Synchronous synchronous, MaintainBackForwardCa
         page.cookieJar().clearCache();
     });
 
-    auto allDocuments = Document::allDocuments();
-    auto protectedDocuments = WTF::map(allDocuments, [](auto& document) -> Ref<Document> {
-        return document.get();
-    });
-    for (auto& document : protectedDocuments) {
-        document->clearQuerySelectorAllResults();
-        document->styleScope().releaseMemory();
-        if (RefPtr fontSelector = document->fontSelectorIfExists())
-            fontSelector->emptyCaches();
-        protect(document->cachedResourceLoader())->garbageCollectDocumentResources();
+    {
+        // Iterate the documents in a scope so that we don't leave a pointer to them on the stack
+        // when we call GC later in this function.
+        auto allDocuments = Document::allDocuments();
+        auto protectedDocuments = WTF::map(allDocuments, [](auto& document) -> Ref<Document> {
+            return document.get();
+        });
+        for (auto& document : borrow(protectedDocuments)) {
+            document->clearQuerySelectorResults();
+            document->styleScope().releaseMemory();
+            if (RefPtr fontSelector = document->fontSelectorIfExists())
+                fontSelector->emptyCaches();
+            protect(document->cachedResourceLoader())->garbageCollectDocumentResources();
 
-        if (RefPtr pluginDocument = dynamicDowncast<PluginDocument>(document))
-            pluginDocument->releaseMemory();
+            if (RefPtr pluginDocument = dynamicDowncast<PluginDocument>(document))
+                pluginDocument->releaseMemory();
 
-        if (RefPtr localFrame = document->frame())
-            protect(localFrame->editor())->releaseMemory();
+            if (RefPtr editor = document->editorIfExists())
+                editor->releaseMemory();
+        }
     }
 
     if (synchronous == Synchronous::Yes)
@@ -249,17 +262,17 @@ void logMemoryStatistics(LogMemoryStatisticsReason reason)
 {
     const auto description = logMemoryStatisticsReasonDescription(reason);
 
-    RELEASE_LOG(MemoryPressure, "WebKit memory usage statistics at time of %" PUBLIC_LOG_STRING ":", description.characters());
-    RELEASE_LOG(MemoryPressure, "Websam state: %" PUBLIC_LOG_STRING, MemoryPressureHandler::processStateDescription().characters());
+    RELEASE_LOG(MemoryPressure, "WebKit memory usage statistics at time of %" PUBLIC_LOG_STRING ":", description);
+    RELEASE_LOG(MemoryPressure, "Websam state: %" PUBLIC_LOG_STRING, MemoryPressureHandler::processStateDescription());
     auto stats = PerformanceLogging::memoryUsageStatistics(ShouldIncludeExpensiveComputations::Yes);
-    for (auto& [key, val] : stats)
-        RELEASE_LOG(MemoryPressure, "%" PUBLIC_LOG_STRING ": %zu", key.characters(), val);
+    for (auto& [key, val] : borrow(stats))
+        RELEASE_LOG(MemoryPressure, "%" PUBLIC_LOG_STRING ": %zu", key, val);
 
 #if PLATFORM(COCOA)
     auto pageSize = vmPageSize();
     auto pages = pagesPerVMTag();
 
-    RELEASE_LOG(MemoryPressure, "Dirty memory per VM tag at time of %" PUBLIC_LOG_STRING ":", description.characters());
+    RELEASE_LOG(MemoryPressure, "Dirty memory per VM tag at time of %" PUBLIC_LOG_STRING ":", description);
     for (unsigned i = 0; i < 256; ++i) {
         size_t dirty = pages[i].dirty * pageSize;
         if (!dirty)
@@ -267,7 +280,7 @@ void logMemoryStatistics(LogMemoryStatisticsReason reason)
         String tagName = displayNameForVMTag(i);
         if (!tagName)
             tagName = makeString("Tag "_s, i);
-        RELEASE_LOG(MemoryPressure, "  %" PUBLIC_LOG_STRING ": %lu MB in %zu regions", tagName.latin1().data(), dirty / MB, pages[i].regionCount);
+        RELEASE_LOG(MemoryPressure, "  %" PUBLIC_LOG_STRING ": %lu MB in %zu regions", tagName, dirty / MB, pages[i].regionCount);
     }
 
     bool shouldLogJavaScriptObjectCounts = os_variant_allows_internal_security_policies("com.apple.WebKit");
@@ -277,9 +290,9 @@ void logMemoryStatistics(LogMemoryStatisticsReason reason)
 
     auto& vm = commonVM();
     JSC::JSLockHolder locker(vm);
-    RELEASE_LOG(MemoryPressure, "Live JavaScript objects at time of %" PUBLIC_LOG_STRING ":", description.characters());
+    RELEASE_LOG(MemoryPressure, "Live JavaScript objects at time of %" PUBLIC_LOG_STRING ":", description);
     for (auto& it : vm.heap.objectTypeCounts())
-        RELEASE_LOG(MemoryPressure, "  %" PUBLIC_LOG_STRING ": %d", it.key.characters(), it.value);
+        RELEASE_LOG(MemoryPressure, "  %" PUBLIC_LOG_STRING ": %d", it.key, it.value);
 }
 #endif
 

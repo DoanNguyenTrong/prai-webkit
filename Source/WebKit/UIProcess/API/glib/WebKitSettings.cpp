@@ -31,6 +31,7 @@
 #include "config.h"
 #include "WebKitSettings.h"
 
+#include "ConfigFile.h"
 #include "WebKitEnumTypes.h"
 #include "WebKitFeaturePrivate.h"
 #include "WebKitInitialize.h"
@@ -43,9 +44,10 @@
 #include <cmath>
 #include <glib/gi18n-lib.h>
 #include <pal/text/TextEncodingRegistry.h>
+#include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GSpanExtras.h>
 #include <wtf/glib/WTFGType.h>
-#include <wtf/text/CStringView.h>
+#include <wtf/text/UTF8CStringView.h>
 
 #if PLATFORM(GTK)
 #include "HardwareAccelerationManager.h"
@@ -55,7 +57,7 @@
 #include <WebCore/PlatformDisplay.h>
 #endif
 
-#define FEATURE_DEFAULT(featureName) ((DEFAULT_VALUE_FOR_ ## featureName) ? TRUE : FALSE)
+#define FEATURE_DEFAULT(featureName) ConfigFile::singleton().defaultValue(#featureName ""_s)
 
 using namespace WebKit;
 
@@ -63,34 +65,34 @@ struct _WebKitSettingsPrivate {
     _WebKitSettingsPrivate()
         : preferences(WebPreferences::create(String(), "WebKit2."_s, "WebKit2."_s))
     {
-        defaultFontFamily = preferences->standardFontFamily().utf8();
-        monospaceFontFamily = preferences->fixedFontFamily().utf8();
-        serifFontFamily = preferences->serifFontFamily().utf8();
-        sansSerifFontFamily = preferences->sansSerifFontFamily().utf8();
-        cursiveFontFamily = preferences->cursiveFontFamily().utf8();
-        fantasyFontFamily = preferences->fantasyFontFamily().utf8();
-        pictographFontFamily = preferences->pictographFontFamily().utf8();
-        mathFontFamily = preferences->mathFontFamily().utf8();
-        defaultCharset = preferences->defaultTextEncodingName().utf8();
+        defaultFontFamily = makeUTF8CString(preferences->standardFontFamily());
+        monospaceFontFamily = makeUTF8CString(preferences->fixedFontFamily());
+        serifFontFamily = makeUTF8CString(preferences->serifFontFamily());
+        sansSerifFontFamily = makeUTF8CString(preferences->sansSerifFontFamily());
+        cursiveFontFamily = makeUTF8CString(preferences->cursiveFontFamily());
+        fantasyFontFamily = makeUTF8CString(preferences->fantasyFontFamily());
+        pictographFontFamily = makeUTF8CString(preferences->pictographFontFamily());
+        mathFontFamily = makeUTF8CString(preferences->mathFontFamily());
+        defaultCharset = makeUTF8CString(preferences->defaultTextEncodingName());
 #if ENABLE(WEB_RTC)
-        webrtcUDPPortsRange = preferences->webRTCUDPPortRange().utf8();
+        webrtcUDPPortsRange = makeUTF8CString(preferences->webRTCUDPPortRange());
 #endif
     }
 
     RefPtr<WebPreferences> preferences;
-    CString defaultFontFamily;
-    CString monospaceFontFamily;
-    CString serifFontFamily;
-    CString sansSerifFontFamily;
-    CString cursiveFontFamily;
-    CString fantasyFontFamily;
-    CString pictographFontFamily;
-    CString mathFontFamily;
-    CString defaultCharset;
-    CString userAgent;
-    CString mediaContentTypesRequiringHardwareSupport;
+    UTF8CString defaultFontFamily;
+    UTF8CString monospaceFontFamily;
+    UTF8CString serifFontFamily;
+    UTF8CString sansSerifFontFamily;
+    UTF8CString cursiveFontFamily;
+    UTF8CString fantasyFontFamily;
+    UTF8CString pictographFontFamily;
+    UTF8CString mathFontFamily;
+    UTF8CString defaultCharset;
+    UTF8CString userAgent;
+    UTF8CString mediaContentTypesRequiringHardwareSupport;
 #if ENABLE(WEB_RTC)
-    CString webrtcUDPPortsRange;
+    UTF8CString webrtcUDPPortsRange;
 #endif
     bool allowModalDialogs { false };
     bool zoomTextOnly { false };
@@ -192,6 +194,7 @@ enum {
     PROP_ENABLE_WEBRTC,
     PROP_DISABLE_WEB_SECURITY,
     PROP_WEBRTC_UDP_PORTS_RANGE,
+    PROP_SHOW_ON_SCREEN_KEYBOARD_ON_VIEW_FOCUS,
     N_PROPERTIES,
 };
 
@@ -427,6 +430,9 @@ ALLOW_DEPRECATED_DECLARATIONS_BEGIN
     case PROP_WEBRTC_UDP_PORTS_RANGE:
         webkit_settings_set_webrtc_udp_ports_range(settings, g_value_get_string(value));
         break;
+    case PROP_SHOW_ON_SCREEN_KEYBOARD_ON_VIEW_FOCUS:
+        webkit_settings_set_show_on_screen_keyboard_on_view_focus(settings, g_value_get_boolean(value));
+        break;
     default:
         G_OBJECT_WARN_INVALID_PROPERTY_ID(object, propId, paramSpec);
         break;
@@ -643,6 +649,9 @@ ALLOW_DEPRECATED_DECLARATIONS_BEGIN
         break;
     case PROP_WEBRTC_UDP_PORTS_RANGE:
         g_value_set_string(value, webkit_settings_get_webrtc_udp_ports_range(settings));
+        break;
+    case PROP_SHOW_ON_SCREEN_KEYBOARD_ON_VIEW_FOCUS:
+        g_value_set_boolean(value, webkit_settings_get_show_on_screen_keyboard_on_view_focus(settings));
         break;
     default:
         G_OBJECT_WARN_INVALID_PROPERTY_ID(object, propId, paramSpec);
@@ -1311,7 +1320,7 @@ static void webkit_settings_class_init(WebKitSettingsClass* klass)
      * content to render incorrectly or fail to run, as many web pages are written to
      * parse the user-agent strings of only the most popular browsers. Therefore, it's
      * typically better to not completely override the standard user-agent, but to use
-     * webkit_settings_set_user_agent_with_application_details() instead.
+     * #WebKitUserAgent and webkit_settings_set_user_agent() instead.
      *
      * If this property is set to the empty string or %NULL, it will revert to the standard
      * user-agent.
@@ -1602,7 +1611,7 @@ static void webkit_settings_class_init(WebKitSettingsClass* klass)
             _("Hardware Acceleration Policy"),
             _("The policy to decide how to enable and disable hardware acceleration"),
             WEBKIT_TYPE_HARDWARE_ACCELERATION_POLICY,
-            WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS,
+            FEATURE_DEFAULT(HardwareAccelerationEnabled) ? WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS : WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER,
             readWriteConstructParamFlags);
 
     /**
@@ -1735,6 +1744,25 @@ static void webkit_settings_class_init(WebKitSettingsClass* klass)
         _("WebRTC UDP ports range"),
         _("WebRTC UDP ports range, the format is min-port:max-port"),
         nullptr, // A null string forces the default value.
+        readWriteConstructParamFlags);
+
+    /**
+     * WebKitSettings:show-on-screen-keyboard-on-view-focus: (getter get_show_on_screen_keyboard_on_view_focus) (setter set_show_on_screen_keyboard_on_view_focus):
+     *
+     * Whether to show the on-screen keyboard again when the view gets the focus back, for example after
+     * switching back from another tab, and a text field still has the focus.
+     *
+     * When this setting is disabled, the input method gets the focus again, but the on-screen keyboard is
+     * inhibited until the user taps or clicks the field. When it is enabled, the on-screen keyboard is
+     * shown again, even if a script focused the field.
+     *
+     * Since: 2.56
+     */
+    sObjProperties[PROP_SHOW_ON_SCREEN_KEYBOARD_ON_VIEW_FOCUS] = g_param_spec_boolean(
+        "show-on-screen-keyboard-on-view-focus",
+        _("Show on-screen keyboard on view focus"),
+        _("Whether to show the on-screen keyboard again when the view gets the focus back"),
+        FEATURE_DEFAULT(ShowOnScreenKeyboardOnViewFocus),
         readWriteConstructParamFlags);
 
     g_object_class_install_properties(gObjectClass, N_PROPERTIES, sObjProperties.data());
@@ -2210,7 +2238,7 @@ const gchar* webkit_settings_get_default_font_family(WebKitSettings* settings)
 {
     g_return_val_if_fail(WEBKIT_IS_SETTINGS(settings), 0);
 
-    return settings->priv->defaultFontFamily.data();
+    return settings->priv->defaultFontFamily.legacyCStringPointer();
 }
 
 /**
@@ -2226,12 +2254,12 @@ void webkit_settings_set_default_font_family(WebKitSettings* settings, const gch
     g_return_if_fail(defaultFontFamily);
 
     WebKitSettingsPrivate* priv = settings->priv;
-    if (!g_strcmp0(priv->defaultFontFamily.data(), defaultFontFamily))
+    if (priv->defaultFontFamily == UTF8CStringView::unsafeFromUTF8(defaultFontFamily))
         return;
 
     String standardFontFamily = String::fromUTF8(defaultFontFamily);
     priv->preferences->setStandardFontFamily(standardFontFamily);
-    priv->defaultFontFamily = standardFontFamily.utf8();
+    priv->defaultFontFamily = makeUTF8CString(standardFontFamily);
     g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_DEFAULT_FONT_FAMILY]);
 }
 
@@ -2247,7 +2275,7 @@ const gchar* webkit_settings_get_monospace_font_family(WebKitSettings* settings)
 {
     g_return_val_if_fail(WEBKIT_IS_SETTINGS(settings), 0);
 
-    return settings->priv->monospaceFontFamily.data();
+    return settings->priv->monospaceFontFamily.legacyCStringPointer();
 }
 
 /**
@@ -2263,12 +2291,12 @@ void webkit_settings_set_monospace_font_family(WebKitSettings* settings, const g
     g_return_if_fail(monospaceFontFamily);
 
     WebKitSettingsPrivate* priv = settings->priv;
-    if (!g_strcmp0(priv->monospaceFontFamily.data(), monospaceFontFamily))
+    if (priv->monospaceFontFamily == UTF8CStringView::unsafeFromUTF8(monospaceFontFamily))
         return;
 
     String fixedFontFamily = String::fromUTF8(monospaceFontFamily);
     priv->preferences->setFixedFontFamily(fixedFontFamily);
-    priv->monospaceFontFamily = fixedFontFamily.utf8();
+    priv->monospaceFontFamily = makeUTF8CString(fixedFontFamily);
     g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_MONOSPACE_FONT_FAMILY]);
 }
 
@@ -2284,7 +2312,7 @@ const gchar* webkit_settings_get_serif_font_family(WebKitSettings* settings)
 {
     g_return_val_if_fail(WEBKIT_IS_SETTINGS(settings), 0);
 
-    return settings->priv->serifFontFamily.data();
+    return settings->priv->serifFontFamily.legacyCStringPointer();
 }
 
 /**
@@ -2300,12 +2328,12 @@ void webkit_settings_set_serif_font_family(WebKitSettings* settings, const gchar
     g_return_if_fail(serifFontFamily);
 
     WebKitSettingsPrivate* priv = settings->priv;
-    if (!g_strcmp0(priv->serifFontFamily.data(), serifFontFamily))
+    if (priv->serifFontFamily == UTF8CStringView::unsafeFromUTF8(serifFontFamily))
         return;
 
     String serifFontFamilyString = String::fromUTF8(serifFontFamily);
     priv->preferences->setSerifFontFamily(serifFontFamilyString);
-    priv->serifFontFamily = serifFontFamilyString.utf8();
+    priv->serifFontFamily = makeUTF8CString(serifFontFamilyString);
     g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_SERIF_FONT_FAMILY]);
 }
 
@@ -2321,7 +2349,7 @@ const gchar* webkit_settings_get_sans_serif_font_family(WebKitSettings* settings
 {
     g_return_val_if_fail(WEBKIT_IS_SETTINGS(settings), 0);
 
-    return settings->priv->sansSerifFontFamily.data();
+    return settings->priv->sansSerifFontFamily.legacyCStringPointer();
 }
 
 /**
@@ -2337,12 +2365,12 @@ void webkit_settings_set_sans_serif_font_family(WebKitSettings* settings, const 
     g_return_if_fail(sansSerifFontFamily);
 
     WebKitSettingsPrivate* priv = settings->priv;
-    if (!g_strcmp0(priv->sansSerifFontFamily.data(), sansSerifFontFamily))
+    if (priv->sansSerifFontFamily == UTF8CStringView::unsafeFromUTF8(sansSerifFontFamily))
         return;
 
     String sansSerifFontFamilyString = String::fromUTF8(sansSerifFontFamily);
     priv->preferences->setSansSerifFontFamily(sansSerifFontFamilyString);
-    priv->sansSerifFontFamily = sansSerifFontFamilyString.utf8();
+    priv->sansSerifFontFamily = makeUTF8CString(sansSerifFontFamilyString);
     g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_SANS_SERIF_FONT_FAMILY]);
 }
 
@@ -2358,7 +2386,7 @@ const gchar* webkit_settings_get_cursive_font_family(WebKitSettings* settings)
 {
     g_return_val_if_fail(WEBKIT_IS_SETTINGS(settings), 0);
 
-    return settings->priv->cursiveFontFamily.data();
+    return settings->priv->cursiveFontFamily.legacyCStringPointer();
 }
 
 /**
@@ -2374,12 +2402,12 @@ void webkit_settings_set_cursive_font_family(WebKitSettings* settings, const gch
     g_return_if_fail(cursiveFontFamily);
 
     WebKitSettingsPrivate* priv = settings->priv;
-    if (!g_strcmp0(priv->cursiveFontFamily.data(), cursiveFontFamily))
+    if (priv->cursiveFontFamily == UTF8CStringView::unsafeFromUTF8(cursiveFontFamily))
         return;
 
     String cursiveFontFamilyString = String::fromUTF8(cursiveFontFamily);
     priv->preferences->setCursiveFontFamily(cursiveFontFamilyString);
-    priv->cursiveFontFamily = cursiveFontFamilyString.utf8();
+    priv->cursiveFontFamily = makeUTF8CString(cursiveFontFamilyString);
     g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_CURSIVE_FONT_FAMILY]);
 }
 
@@ -2395,7 +2423,7 @@ const gchar* webkit_settings_get_fantasy_font_family(WebKitSettings* settings)
 {
     g_return_val_if_fail(WEBKIT_IS_SETTINGS(settings), 0);
 
-    return settings->priv->fantasyFontFamily.data();
+    return settings->priv->fantasyFontFamily.legacyCStringPointer();
 }
 
 /**
@@ -2411,12 +2439,12 @@ void webkit_settings_set_fantasy_font_family(WebKitSettings* settings, const gch
     g_return_if_fail(fantasyFontFamily);
 
     WebKitSettingsPrivate* priv = settings->priv;
-    if (!g_strcmp0(priv->fantasyFontFamily.data(), fantasyFontFamily))
+    if (priv->fantasyFontFamily == UTF8CStringView::unsafeFromUTF8(fantasyFontFamily))
         return;
 
     String fantasyFontFamilyString = String::fromUTF8(fantasyFontFamily);
     priv->preferences->setFantasyFontFamily(fantasyFontFamilyString);
-    priv->fantasyFontFamily = fantasyFontFamilyString.utf8();
+    priv->fantasyFontFamily = makeUTF8CString(fantasyFontFamilyString);
     g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_FANTASY_FONT_FAMILY]);
 }
 
@@ -2432,7 +2460,7 @@ const gchar* webkit_settings_get_pictograph_font_family(WebKitSettings* settings
 {
     g_return_val_if_fail(WEBKIT_IS_SETTINGS(settings), 0);
 
-    return settings->priv->pictographFontFamily.data();
+    return settings->priv->pictographFontFamily.legacyCStringPointer();
 }
 
 /**
@@ -2448,12 +2476,12 @@ void webkit_settings_set_pictograph_font_family(WebKitSettings* settings, const 
     g_return_if_fail(pictographFontFamily);
 
     WebKitSettingsPrivate* priv = settings->priv;
-    if (!g_strcmp0(priv->pictographFontFamily.data(), pictographFontFamily))
+    if (priv->pictographFontFamily == UTF8CStringView::unsafeFromUTF8(pictographFontFamily))
         return;
 
     String pictographFontFamilyString = String::fromUTF8(pictographFontFamily);
     priv->preferences->setPictographFontFamily(pictographFontFamilyString);
-    priv->pictographFontFamily = pictographFontFamilyString.utf8();
+    priv->pictographFontFamily = makeUTF8CString(pictographFontFamilyString);
     g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_PICTOGRAPH_FONT_FAMILY]);
 }
 
@@ -2471,7 +2499,7 @@ const gchar* webkit_settings_get_math_font_family(WebKitSettings* settings)
 {
     g_return_val_if_fail(WEBKIT_IS_SETTINGS(settings), 0);
 
-    return settings->priv->mathFontFamily.data();
+    return settings->priv->mathFontFamily.legacyCStringPointer();
 }
 
 /**
@@ -2490,17 +2518,17 @@ void webkit_settings_set_math_font_family(WebKitSettings* settings, const gchar*
 
     if (!mathFontFamily) {
         priv->preferences->deleteMathFontFamily();
-        priv->mathFontFamily = CString();
+        priv->mathFontFamily = UTF8CString();
         g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_MATH_FONT_FAMILY]);
         return;
     }
 
-    if (!g_strcmp0(priv->mathFontFamily.data(), mathFontFamily))
+    if (priv->mathFontFamily == UTF8CStringView::unsafeFromUTF8(mathFontFamily))
         return;
 
     auto mathFontFamilyString = String::fromUTF8(mathFontFamily);
     priv->preferences->setMathFontFamily(mathFontFamilyString);
-    priv->mathFontFamily = mathFontFamilyString.utf8();
+    priv->mathFontFamily = makeUTF8CString(mathFontFamilyString);
     g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_MATH_FONT_FAMILY]);
 }
 
@@ -2621,7 +2649,7 @@ const gchar* webkit_settings_get_default_charset(WebKitSettings* settings)
 {
     g_return_val_if_fail(WEBKIT_IS_SETTINGS(settings), 0);
 
-    return settings->priv->defaultCharset.data();
+    return settings->priv->defaultCharset.legacyCStringPointer();
 }
 
 /**
@@ -2637,12 +2665,12 @@ void webkit_settings_set_default_charset(WebKitSettings* settings, const gchar* 
     g_return_if_fail(defaultCharset);
 
     WebKitSettingsPrivate* priv = settings->priv;
-    if (!g_strcmp0(priv->defaultCharset.data(), defaultCharset))
+    if (priv->defaultCharset == UTF8CStringView::unsafeFromUTF8(defaultCharset))
         return;
 
     String defaultCharsetString = String::fromUTF8(defaultCharset);
     priv->preferences->setDefaultTextEncodingName(defaultCharsetString);
-    priv->defaultCharset = defaultCharsetString.utf8();
+    priv->defaultCharset = makeUTF8CString(defaultCharsetString);
     g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_DEFAULT_CHARSET]);
 }
 
@@ -3294,7 +3322,7 @@ const char* webkit_settings_get_user_agent(WebKitSettings* settings)
 
     WebKitSettingsPrivate* priv = settings->priv;
     ASSERT(!priv->userAgent.isNull());
-    return priv->userAgent.data();
+    return priv->userAgent.legacyCStringPointer();
 }
 
 /**
@@ -3317,11 +3345,11 @@ void webkit_settings_set_user_agent(WebKitSettings* settings, const char* userAg
     } else
         userAgentString = WebCore::standardUserAgent(emptyString());
 
-    CString newUserAgent = userAgentString.utf8();
+    auto newUserAgent = makeUTF8CString(userAgentString);
     if (newUserAgent == priv->userAgent)
         return;
 
-    priv->userAgent = newUserAgent;
+    priv->userAgent = WTF::move(newUserAgent);
     g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_USER_AGENT]);
 }
 
@@ -3336,13 +3364,15 @@ void webkit_settings_set_user_agent(WebKitSettings* settings, const char* userAg
  * Set the #WebKitSettings:user-agent property by appending the application details to the default user
  * agent. If no application name is given, the default user agent will be used and @application_version
  * is ignored. If only the name is given, the default engine version is used with the given application name.
+ *
+ * Deprecated: 2.56: Use webkit_user_agent_to_string() and webkit_settings_set_user_agent() instead.
  */
 void webkit_settings_set_user_agent_with_application_details(WebKitSettings* settings, const char* applicationName, const char* applicationVersion)
 {
     g_return_if_fail(WEBKIT_IS_SETTINGS(settings));
 
-    CString newUserAgent = WebCore::standardUserAgent(String::fromUTF8(applicationName), String::fromUTF8(applicationVersion)).utf8();
-    webkit_settings_set_user_agent(settings, newUserAgent.data());
+    auto newUserAgent = makeUTF8CString(WebCore::standardUserAgent(String::fromUTF8(applicationName), String::fromUTF8(applicationVersion)));
+    webkit_settings_set_user_agent(settings, newUserAgent.legacyCStringPointer());
 }
 
 /**
@@ -4151,7 +4181,7 @@ const gchar* webkit_settings_get_media_content_types_requiring_hardware_support(
     const auto& mediaContentTypesRequiringHardwareSupport = settings->priv->mediaContentTypesRequiringHardwareSupport;
     if (!mediaContentTypesRequiringHardwareSupport.length())
         return nullptr;
-    return mediaContentTypesRequiringHardwareSupport.data();
+    return mediaContentTypesRequiringHardwareSupport.legacyCStringPointer();
 }
 
 /**
@@ -4168,12 +4198,12 @@ void webkit_settings_set_media_content_types_requiring_hardware_support(WebKitSe
     g_return_if_fail(WEBKIT_IS_SETTINGS(settings));
 
     WebKitSettingsPrivate* priv = settings->priv;
-    if (!g_strcmp0(priv->mediaContentTypesRequiringHardwareSupport.data(), mediaContentTypesRequiringHardwareSupport))
+    if (priv->mediaContentTypesRequiringHardwareSupport == UTF8CStringView::unsafeFromUTF8(mediaContentTypesRequiringHardwareSupport))
         return;
 
     String mediaContentTypesRequiringHardwareSupportString = String::fromUTF8(mediaContentTypesRequiringHardwareSupport);
     priv->preferences->setMediaContentTypesRequiringHardwareSupport(mediaContentTypesRequiringHardwareSupportString);
-    priv->mediaContentTypesRequiringHardwareSupport = mediaContentTypesRequiringHardwareSupportString.utf8();
+    priv->mediaContentTypesRequiringHardwareSupport = makeUTF8CString(mediaContentTypesRequiringHardwareSupportString);
     g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_MEDIA_CONTENT_TYPES_REQUIRING_HARDWARE_SUPPORT]);
 }
 
@@ -4418,7 +4448,7 @@ gboolean webkit_settings_apply_from_key_file(WebKitSettings* settings, GKeyFile*
     }
 
     GUniqueOutPtr<GError> getKeysError;
-    auto allKeys = gKeyFileGetKeys(keyFile, CStringView::unsafeFromUTF8(groupName));
+    auto allKeys = gKeyFileGetKeys(keyFile, UTF8CStringView::unsafeFromUTF8(groupName));
     if (!allKeys) [[unlikely]] {
         g_propagate_error(error, allKeys.error().release());
         return FALSE;
@@ -4450,7 +4480,7 @@ webkit_settings_get_webrtc_udp_ports_range(WebKitSettings* settings)
 {
     g_return_val_if_fail(WEBKIT_IS_SETTINGS(settings), nullptr);
 #if ENABLE(WEB_RTC)
-    return settings->priv->webrtcUDPPortsRange.data();
+    return settings->priv->webrtcUDPPortsRange.legacyCStringPointer();
 #else
     return nullptr;
 #endif
@@ -4471,14 +4501,53 @@ webkit_settings_set_webrtc_udp_ports_range(WebKitSettings* settings, const gchar
     g_return_if_fail(WEBKIT_IS_SETTINGS(settings));
 #if ENABLE(WEB_RTC)
     WebKitSettingsPrivate* priv = settings->priv;
-    if (!g_strcmp0(priv->webrtcUDPPortsRange.data(), udpPortsRange))
+    if (priv->webrtcUDPPortsRange == UTF8CStringView::unsafeFromUTF8(udpPortsRange))
         return;
 
     auto portRange = String::fromLatin1(udpPortsRange);
     priv->preferences->setWebRTCUDPPortRange(portRange);
-    priv->webrtcUDPPortsRange = portRange.utf8();
+    priv->webrtcUDPPortsRange = makeUTF8CString(portRange);
     g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_WEBRTC_UDP_PORTS_RANGE]);
 #else
     UNUSED_PARAM(udpPortsRange);
 #endif
+}
+
+/**
+ * webkit_settings_get_show_on_screen_keyboard_on_view_focus: (get-property show-on-screen-keyboard-on-view-focus):
+ * @settings: a #WebKitSettings
+ *
+ * Get the [property@Settings:show-on-screen-keyboard-on-view-focus] property.
+ *
+ * Returns: %TRUE if the on-screen keyboard is shown again when the view gets the focus back, or %FALSE otherwise.
+ *
+ * Since: 2.56
+ */
+gboolean webkit_settings_get_show_on_screen_keyboard_on_view_focus(WebKitSettings* settings)
+{
+    g_return_val_if_fail(WEBKIT_IS_SETTINGS(settings), FALSE);
+
+    return settings->priv->preferences->showOnScreenKeyboardOnViewFocus();
+}
+
+/**
+ * webkit_settings_set_show_on_screen_keyboard_on_view_focus: (set-property show-on-screen-keyboard-on-view-focus):
+ * @settings: a #WebKitSettings
+ * @enabled: Value to be set
+ *
+ * Set the [property@Settings:show-on-screen-keyboard-on-view-focus] property.
+ *
+ * Since: 2.56
+ */
+void webkit_settings_set_show_on_screen_keyboard_on_view_focus(WebKitSettings* settings, gboolean enabled)
+{
+    g_return_if_fail(WEBKIT_IS_SETTINGS(settings));
+
+    WebKitSettingsPrivate* priv = settings->priv;
+    bool currentValue = priv->preferences->showOnScreenKeyboardOnViewFocus();
+    if (currentValue == enabled)
+        return;
+
+    priv->preferences->setShowOnScreenKeyboardOnViewFocus(enabled);
+    g_object_notify_by_pspec(G_OBJECT(settings), sObjProperties[PROP_SHOW_ON_SCREEN_KEYBOARD_ON_VIEW_FOCUS]);
 }

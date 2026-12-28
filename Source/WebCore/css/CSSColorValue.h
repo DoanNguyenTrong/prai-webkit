@@ -35,12 +35,13 @@ class Color;
 class CSSColorValue final : public CSSValue {
 public:
     static Ref<CSSColorValue> create(CSS::Color);
-    static Ref<CSSColorValue> NODELETE create(WebCore::Color);
+    static Ref<CSSColorValue> create(WebCore::Color);
 
     const CSS::Color& color() const LIFETIME_BOUND { return m_color; }
 
     String customCSSText(const CSS::SerializationContext&) const;
     bool equals(const CSSColorValue&) const;
+    bool addDerivedHash(Hasher&) const;
     IterationStatus customVisitChildren(NOESCAPE const Function<IterationStatus(CSSValue&)>&) const;
 
     Ref<DeprecatedCSSOMValue> customCreateDeprecatedCSSOMWrapper(CSSStyleDeclaration&) const;

@@ -29,13 +29,16 @@
 #include "AST.h"
 #include "ConstantFunctions.h"
 #include "WGSL.h"
+#include <mutex>
+#include <wtf/Borrow.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WGSL {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(ShaderModule);
 
-Result<ConstantValue> ShaderModule::ensureOverrideValue(const AST::Expression& expression, const HashMap<String, ConstantValue>& overrideValues) const
+Result<ConstantValue> ShaderModule::ensureOverrideValue(const AST::Expression& expression, const HashMap<RefPtr<StringImpl>, ConstantValue>& overrideValues) const
 {
     auto maybeValue = evaluate(*this, expression, overrideValues);
     if (!maybeValue)
@@ -43,15 +46,15 @@ Result<ConstantValue> ShaderModule::ensureOverrideValue(const AST::Expression& e
     return { *maybeValue };
 }
 
-std::optional<Error> ShaderModule::validateOverrides(const PrepareResult& prepareResult, HashMap<String, ConstantValue>& overrideValues)
+std::optional<Error> ShaderModule::validateOverrides(const PrepareResult& prepareResult, HashMap<RefPtr<StringImpl>, ConstantValue>& overrideValues)
 {
-    for (auto* variable : m_overrides) {
-        String name = variable->id().has_value() ? String::number(*variable->id()) : variable->originalName();
+    for (auto* variable : borrow(m_overrides)) {
+        RefPtr<StringImpl> name = variable->id().has_value() ? String::number(*variable->id()).releaseImpl() : RefPtr<StringImpl> { variable->originalName().id() };
         auto userDefinedValue = overrideValues.find(name);
         if (userDefinedValue != overrideValues.end()) {
             auto value = userDefinedValue->value;
             overrideValues.remove(name);
-            overrideValues.add(variable->name(), value);
+            overrideValues.add(variable->name().id(), value);
             continue;
         }
 
@@ -69,7 +72,7 @@ std::optional<Error> ShaderModule::validateOverrides(const PrepareResult& prepar
         auto* initializer = variable->maybeInitializer();
         if (!initializer) {
             if (isUsed)
-                return { Error(makeString("override "_s, variable->originalName(), " is used in shader but not provided"_s), variable->span()) };
+                return { Error(makeString("override "_s, variable->originalName(), " is used in shader but not provided"_s).releaseImpl(), variable->span()) };
             continue;
         }
 
@@ -77,10 +80,10 @@ std::optional<Error> ShaderModule::validateOverrides(const PrepareResult& prepar
         if (!maybeValue)
             return maybeValue.error();
 
-        overrideValues.add(variable->name(), *maybeValue);
+        overrideValues.add(variable->name().id(), *maybeValue);
     }
 
-    for (const auto& validator : m_overrideValidations) {
+    for (const auto& validator : borrow(m_overrideValidations)) {
         if (auto maybeError = validator(overrideValues))
             return maybeError;
     }
@@ -88,28 +91,102 @@ std::optional<Error> ShaderModule::validateOverrides(const PrepareResult& prepar
     return std::nullopt;
 }
 
-bool ShaderModule::containsOverride(const String& key) const
+bool ShaderModule::containsOverride(StringImpl* key) const
 {
-    for (auto* variable : m_overrides) {
-        String name = variable->id().has_value() ? String::number(*variable->id()) : variable->originalName();
-        if (name == key)
+    for (auto* variable : borrow(m_overrides)) {
+        RefPtr<StringImpl> name = variable->id().has_value() ? String::number(*variable->id()).releaseImpl() : RefPtr<StringImpl> { variable->originalName().id() };
+        if (equal(name, key))
             return true;
     }
     return false;
 }
 
-void ShaderModule::initializeOverloads()
+static const HashMap<RefPtr<StringImpl>, OverloadedDeclaration>& sharedOverloadedOperations()
 {
-    // This file contains the overloads generated from `TypeDeclarations.rb`
-    #include "TypeOverloads.h" // NOLINT
+    static LazyNeverDestroyed<HashMap<RefPtr<StringImpl>, OverloadedDeclaration>> s_overloadedOperations;
+    static std::once_flag onceFlag;
+    std::call_once(onceFlag, [] {
+        HashMap<RefPtr<StringImpl>, OverloadedDeclaration> m_overloadedOperations;
+        // This file contains the overloads generated from `TypeDeclarations.rb`
+        #include "TypeOverloads.h" // NOLINT
+        auto& builtinTypes = TypeStore::sharedBuiltinTypes();
+        for (auto& entry : m_overloadedOperations) {
+            (void)hash(entry.key);
+            entry.value.overloads = entry.value.buildOverloads(builtinTypes);
+        }
+        s_overloadedOperations.construct(WTF::move(m_overloadedOperations));
+    });
+    return s_overloadedOperations.get();
 }
 
-const OverloadedDeclaration* ShaderModule::lookupOverload(const String& name) const
+const OverloadedDeclaration* ShaderModule::lookupOverload(StringImpl* name) const
 {
-    auto it = m_overloadedOperations.find(name);
-    if (it == m_overloadedOperations.end())
+    const auto& operations = sharedOverloadedOperations();
+    auto it = operations.find(name);
+    if (it == operations.end())
         return nullptr;
     return &it->value;
+}
+
+const Vector<OverloadCandidate>& ShaderModule::overloadCandidates(const OverloadedDeclaration& declaration) const
+{
+    return declaration.overloads;
+}
+
+std::optional<Error> ShaderModule::validateBufferViewBounds(const BufferViewCheck& check, std::optional<uint64_t> bufferSize, std::optional<int64_t> rawOffset, std::optional<int64_t> rawSize)
+{
+    if (check.minBytes > std::numeric_limits<uint32_t>::max()) [[unlikely]]
+        return Error("buffer view minimum type size overflows u32"_s, check.span);
+
+    if (bufferSize && *bufferSize < check.minBytes) [[unlikely]]
+        return Error(makeString("buffer size ("_s, *bufferSize, ") is smaller than minimum view size ("_s, check.minBytes, ')').releaseImpl(), check.span);
+
+    std::optional<uint64_t> validatedOffset;
+    if (rawOffset) {
+        if (*rawOffset < 0 || *rawOffset > std::numeric_limits<uint32_t>::max()) [[unlikely]]
+            return Error(makeString("buffer view offset ("_s, *rawOffset, ") is out of range"_s).releaseImpl(), check.span);
+        uint64_t uOffset = static_cast<uint64_t>(*rawOffset);
+        if (uOffset % check.requiredAlign) [[unlikely]]
+            return Error(makeString("buffer view offset ("_s, uOffset, ") must be a multiple of "_s, check.requiredAlign).releaseImpl(), check.span);
+        if (uOffset + check.minBytes > std::numeric_limits<uint32_t>::max()) [[unlikely]]
+            return Error("buffer view offset + type size overflows u32"_s, check.span);
+        if (bufferSize && uOffset + check.minBytes > *bufferSize) [[unlikely]]
+            return Error("buffer view offset + type size exceeds buffer size"_s, check.span);
+        validatedOffset = uOffset;
+    }
+
+    if (check.isArrayView && rawSize) {
+        if (*rawSize < static_cast<int64_t>(check.minBytes) || *rawSize > std::numeric_limits<uint32_t>::max()) [[unlikely]]
+            return Error(makeString("bufferArrayView size ("_s, *rawSize, ") is out of range"_s).releaseImpl(), check.span);
+        uint64_t uSize = static_cast<uint64_t>(*rawSize);
+        if ((uSize - check.arrayOffset) % check.arrayStride) [[unlikely]]
+            return Error(makeString("bufferArrayView trailing array byte size must be a multiple of stride ("_s, check.arrayStride, ')').releaseImpl(), check.span);
+        if (bufferSize && uSize > *bufferSize) [[unlikely]]
+            return Error("bufferArrayView size exceeds buffer size"_s, check.span);
+        if (validatedOffset) {
+            if (*validatedOffset + uSize > std::numeric_limits<uint32_t>::max()) [[unlikely]]
+                return Error("bufferArrayView offset + size overflows u32"_s, check.span);
+            if (bufferSize && *validatedOffset + uSize > *bufferSize) [[unlikely]]
+                return Error("bufferArrayView offset + size exceeds buffer size"_s, check.span);
+        }
+    }
+
+    return std::nullopt;
+}
+
+size_t ShaderModule::memoryFootprint() const
+{
+    size_t total = sizeof(ShaderModule);
+    total += m_astBuilder.memoryFootprint();
+    total += m_types.memoryFootprint();
+    total += m_declarations.capacity() * sizeof(void*);
+    total += m_directives.capacity() * sizeof(void*);
+    total += m_overrideValidations.capacity() * sizeof(OverrideValidator);
+    total += m_overrides.capacity() * sizeof(AST::Variable*);
+    total += m_pipelineOverrideIds.capacity() * sizeof(uint32_t);
+    if (m_callGraph)
+        total += m_callGraph->entrypoints().capacity() * sizeof(CallGraph::EntryPoint);
+    return total;
 }
 
 } // namespace WGSL

@@ -54,7 +54,7 @@ template<typename T> inline RetainPtr<typename NSTollFreeBridgingTraits<std::rem
     return adoptCF(WTF_NS_TO_CF_BRIDGE_TRANSFER(typename NSTollFreeBridgingTraits<std::remove_pointer_t<T>>::BridgedType, object.leakRef()));
 }
 
-template<typename T> inline typename CFTollFreeBridgingTraits<T>::BridgedType bridge_cast(T object)
+template<typename T> ARC_ABI_TAG inline typename CFTollFreeBridgingTraits<T>::BridgedType bridge_cast(T object)
 {
     return (__bridge typename CFTollFreeBridgingTraits<T>::BridgedType)object;
 }
@@ -76,12 +76,6 @@ inline RetainPtr<id> bridge_id_cast(RetainPtr<CFTypeRef>&& object)
 #undef WTF_CF_TO_NS_BRIDGE_TRANSFER
 
 // Use checked_objc_cast<> instead of dynamic_objc_cast<> when a specific NS type is required.
-
-// Because ARC enablement is a compile-time choice, and we compile this header
-// both ways, we need a separate copy of our code when ARC is enabled.
-#if __has_feature(objc_arc)
-#define checked_objc_cast checked_objc_castARC
-#endif
 
 template <typename ExpectedType>
 struct ObjCTypeCastTraits {
@@ -108,7 +102,7 @@ inline bool is_objc(ArgType * source)
     return source && ObjCTypeCastTraits<ExpectedType>::isType(source);
 }
 
-template<typename T> inline T *checked_objc_cast(id object)
+template<typename T> ARC_ABI_TAG inline T *checked_objc_cast(id object)
 {
     if (!object)
         return nullptr;
@@ -118,14 +112,27 @@ template<typename T> inline T *checked_objc_cast(id object)
     return reinterpret_cast<T*>(object);
 }
 
-template<typename T, typename U> inline T *checked_objc_cast(U *object)
+template<typename T, typename U> ARC_ABI_TAG inline T *checked_objc_cast(U *object)
 {
     if (!object)
         return nullptr;
 
     RELEASE_ASSERT_WITH_SECURITY_IMPLICATION(is_objc<T>(object));
 
-    return static_cast<T*>(object);
+    // The cast is safe because the type was checked above.
+    SUPPRESS_MEMORY_UNSAFE_CAST return static_cast<T*>(object);
+}
+
+template<typename T, typename U>
+    requires (std::is_same_v<U, id>)
+RetainPtr<T> checked_objc_cast(RetainPtr<U>&& object)
+{
+    if (!object)
+        return nullptr;
+
+    RELEASE_ASSERT_WITH_SECURITY_IMPLICATION(is_objc<T>(object.get()));
+
+    return adoptNS(reinterpret_cast<T*>(object.leakRef()));
 }
 
 // Use dynamic_objc_cast<> instead of checked_objc_cast<> when actively checking NS types,
@@ -167,14 +174,15 @@ template<typename T> RetainPtr<T> dynamic_objc_cast(const RetainPtr<id>& object)
     return reinterpret_cast<T*>(object.get());
 }
 
-template<typename T> T *dynamic_objc_cast(NSObject *object)
+template<typename T> ARC_ABI_TAG T *dynamic_objc_cast(NSObject *object)
 {
     if (!is_objc<T>(object))
         return nullptr;
-    return static_cast<T*>(object);
+    // The cast is safe because the type was checked above.
+    SUPPRESS_MEMORY_UNSAFE_CAST return static_cast<T*>(object);
 }
 
-template<typename T> T *dynamic_objc_cast(id object)
+template<typename T> ARC_ABI_TAG T *dynamic_objc_cast(id object)
 {
     if (!is_objc<T>(object))
         return nullptr;

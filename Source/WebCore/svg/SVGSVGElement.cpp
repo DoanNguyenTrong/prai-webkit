@@ -1,7 +1,7 @@
 /*
  * Copyright (C) 2004, 2005, 2006, 2019 Nikolas Zimmermann <zimmermann@kde.org>
  * Copyright (C) 2004, 2005, 2006, 2007, 2008, 2010 Rob Buis <buis@kde.org>
- * Copyright (C) 2007-2025 Apple Inc. All rights reserved.
+ * Copyright (C) 2007-2026 Apple Inc. All rights reserved.
  * Copyright (C) 2015-2022 Google Inc. All rights reserved.
  * Copyright (C) 2014 Adobe Systems Incorporated. All rights reserved.
  *
@@ -24,6 +24,9 @@
 #include "config.h"
 #include "SVGSVGElement.h"
 
+#include "CSSFunctionValue.h"
+#include "CSSPrimitiveValue.h"
+#include "CSSTransformListValue.h"
 #include "ContainerNodeInlines.h"
 #include "DOMMatrix2DInit.h"
 #include "DOMWrapperWorld.h"
@@ -35,6 +38,8 @@
 #include "LegacyRenderSVGRoot.h"
 #include "LegacyRenderSVGViewportContainer.h"
 #include "LocalFrame.h"
+#include "MutableStyleProperties.h"
+#include "NaturalDimensions.h"
 #include "NodeName.h"
 #include "RenderBoxInlines.h"
 #include "RenderObjectInlines.h"
@@ -46,6 +51,8 @@
 #include "SVGAngle.h"
 #include "SVGDocumentExtensions.h"
 #include "SVGElementTypeHelpers.h"
+#include "SVGFragmentIdentifier.h"
+#include "SVGFragmentIdentifierCandidates.h"
 #include "SVGImage.h"
 #include "SVGLength.h"
 #include "SVGMatrix.h"
@@ -68,7 +75,7 @@ namespace WebCore {
 WTF_MAKE_TZONE_ALLOCATED_IMPL(SVGSVGElement);
 
 inline SVGSVGElement::SVGSVGElement(const QualifiedName& tagName, Document& document)
-    : SVGGraphicsElement(tagName, document, makeUniqueRef<PropertyRegistry>(*this), TypeFlag::HasDidMoveToNewDocument)
+    : SVGGraphicsElement(tagName, document, PropertyRegistry::singleton(), TypeFlag::HasDidMoveToNewDocument)
     , SVGFitToViewBox(this)
     , m_timeContainer(SMILTimeContainer::create(*this))
 {
@@ -78,10 +85,10 @@ inline SVGSVGElement::SVGSVGElement(const QualifiedName& tagName, Document& docu
     static bool didRegistration = false;
     if (!didRegistration) [[unlikely]] {
         didRegistration = true;
-        PropertyRegistry::registerProperty<SVGNames::xAttr, &SVGSVGElement::m_x>();
-        PropertyRegistry::registerProperty<SVGNames::yAttr, &SVGSVGElement::m_y>();
-        PropertyRegistry::registerProperty<SVGNames::widthAttr, &SVGSVGElement::m_width>();
-        PropertyRegistry::registerProperty<SVGNames::heightAttr, &SVGSVGElement::m_height>();
+        PropertyRegistry::registerProperty<SVGNames::xAttr, &SVGSVGElement::m_x>(SVGLengthMode::Width);
+        PropertyRegistry::registerProperty<SVGNames::yAttr, &SVGSVGElement::m_y>(SVGLengthMode::Height);
+        PropertyRegistry::registerProperty<SVGNames::widthAttr, &SVGSVGElement::m_width>(SVGLengthMode::Width, SVGLengthNegativeValuesMode::Forbid, "100%"_s);
+        PropertyRegistry::registerProperty<SVGNames::heightAttr, &SVGSVGElement::m_height>(SVGLengthMode::Height, SVGLengthNegativeValuesMode::Forbid, "100%"_s);
     }
 }
 
@@ -114,7 +121,7 @@ void SVGSVGElement::didMoveToNewDocument(Document& oldDocument, Document& newDoc
 SVGViewSpec& SVGSVGElement::currentView()
 {
     if (!m_viewSpec)
-        m_viewSpec = SVGViewSpec::create(*this);
+        lazyInitialize(m_viewSpec, SVGViewSpec::create(*this));
     return *m_viewSpec;
 }
 
@@ -130,17 +137,24 @@ RefPtr<LocalFrame> SVGSVGElement::frameForCurrentScale() const
 
 float SVGSVGElement::currentScale() const
 {
-    // When asking from inside an embedded SVG document, a scale value of 1 seems reasonable, as it doesn't
-    // know anything about the parent scale.
-    auto frame = frameForCurrentScale();
-    return frame ? frame->pageZoomFactor() : 1;
+    // Only an outermost svg element has a currentScale (SVG 2, "Interface SVGSVGElement").
+    if (!isOutermostSVGSVGElement())
+        return 1;
+    if (RefPtr frame = frameForCurrentScale())
+        return frame->pageZoomFactor();
+    return m_currentScale;
 }
 
 void SVGSVGElement::setCurrentScale(float scale)
 {
     ASSERT(std::isfinite(scale));
-    if (auto frame = frameForCurrentScale())
+    if (!isOutermostSVGSVGElement())
+        return;
+    if (RefPtr frame = frameForCurrentScale()) {
         frame->setPageZoomFactor(scale);
+        return;
+    }
+    m_currentScale = scale;
 }
 
 void SVGSVGElement::setCurrentTranslate(const FloatPoint& translation)
@@ -227,6 +241,13 @@ void SVGSVGElement::attributeChanged(const QualifiedName& name, const AtomString
 
 void SVGSVGElement::svgAttributeChanged(const QualifiedName& attrName)
 {
+    if (attrName == SVGNames::transformAttr && isOutermostSVGSVGElement()) {
+        InstanceInvalidationGuard guard(*this);
+        invalidateConcatenatedTransformCache();
+        invalidatePresentationalHintStyle();
+        return;
+    }
+
     auto isEmbeddedThroughFrameContainingSVGDocument = [](const RenderElement& renderer) -> bool {
         if (CheckedPtr svgRoot = dynamicDowncast<LegacyRenderSVGRoot>(renderer))
             return svgRoot->isEmbeddedThroughFrameContainingSVGDocument();
@@ -239,13 +260,13 @@ void SVGSVGElement::svgAttributeChanged(const QualifiedName& attrName)
 
     if (PropertyRegistry::isKnownAttribute(attrName)) {
         InstanceInvalidationGuard guard(*this);
-        setPresentationalHintStyleIsDirty();
+        invalidatePresentationalHintStyle();
 
         if (attrName == SVGNames::widthAttr || attrName == SVGNames::heightAttr) {
             // FIXME: try to get rid of this custom handling of embedded SVG invalidation, maybe through abstraction.
             if (CheckedPtr renderer = this->renderer()) {
                 if (isEmbeddedThroughFrameContainingSVGDocument(*renderer)) {
-                    protect(renderer->view())->setNeedsLayout(MarkingBehavior::MarkOnlyThis);
+                    protect(renderer->view())->setNeedsLayout(MarkingBehavior::OnlyThis);
                     if (RefPtr frame = document().frame()) {
                         if (CheckedPtr ownerRenderer = frame->ownerRenderer())
                             ownerRenderer->setNeedsLayoutAndInvalidateContentLogicalWidths();
@@ -263,7 +284,7 @@ void SVGSVGElement::svgAttributeChanged(const QualifiedName& attrName)
             if (CheckedPtr svgRoot = dynamicDowncast<RenderSVGRoot>(renderer())) {
                 ASSERT(svgRoot->viewportContainer());
                 protect(svgRoot->viewportContainer())->updateHasSVGTransformFlags();
-                svgRoot->setNeedsLayoutIfNeededAfterIntrinsicSizeChange();
+                svgRoot->setNeedsLayoutIfNeededAfterNaturalSizeChange();
             } else if (CheckedPtr viewportContainer = dynamicDowncast<RenderSVGViewportContainer>(renderer()))
                 viewportContainer->updateHasSVGTransformFlags();
 
@@ -273,7 +294,7 @@ void SVGSVGElement::svgAttributeChanged(const QualifiedName& attrName)
             if (CheckedPtr renderer = this->renderer()) {
                 renderer->setNeedsTransformUpdate();
                 if (CheckedPtr svgRoot = dynamicDowncast<LegacyRenderSVGRoot>(*renderer))
-                    svgRoot->setNeedsLayoutIfNeededAfterIntrinsicSizeChange();
+                    svgRoot->setNeedsLayoutIfNeededAfterNaturalSizeChange();
             }
 
             invalidateResourceImageBuffersIfNeeded();
@@ -293,6 +314,65 @@ void SVGSVGElement::svgAttributeChanged(const QualifiedName& attrName)
     }
 
     SVGGraphicsElement::svgAttributeChanged(attrName);
+}
+
+void SVGSVGElement::collectExtraStyleForPresentationalHints(MutableStyleProperties& style)
+{
+    SVGGraphicsElement::collectExtraStyleForPresentationalHints(style);
+
+    if (!isOutermostSVGSVGElement() || transform().isEmpty())
+        return;
+
+    auto px = [](double value) {
+        return CSSPrimitiveValue::create(value, CSSUnitType::Px);
+    };
+    auto deg = [](double value) {
+        return CSSPrimitiveValue::create(value, CSSUnitType::Deg);
+    };
+
+    CSSValueListBuilder functions;
+    for (const auto& item : transform().items()) {
+        const auto& value = item->value();
+        auto matrix = value.matrix().value();
+        switch (value.type()) {
+        case SVGTransformValue::SVG_TRANSFORM_UNKNOWN:
+            break;
+        case SVGTransformValue::SVG_TRANSFORM_MATRIX: {
+            CSSValueListBuilder arguments;
+            for (double number : { matrix.a(), matrix.b(), matrix.c(), matrix.d(), matrix.e(), matrix.f() })
+                arguments.append(CSSPrimitiveValue::create(number));
+            functions.append(CSSFunctionValue::create(CSSValueID::Matrix, WTF::move(arguments)));
+            break;
+        }
+        case SVGTransformValue::SVG_TRANSFORM_TRANSLATE:
+            functions.append(CSSFunctionValue::create(CSSValueID::Translate, px(matrix.e()), px(matrix.f())));
+            break;
+        case SVGTransformValue::SVG_TRANSFORM_SCALE:
+            functions.append(CSSFunctionValue::create(CSSValueID::Scale, CSSPrimitiveValue::create(matrix.a()), CSSPrimitiveValue::create(matrix.d())));
+            break;
+        case SVGTransformValue::SVG_TRANSFORM_ROTATE: {
+            // CSS rotate() has no center argument, so rotate(a, cx, cy) becomes translate(cx, cy) rotate(a) translate(-cx, -cy).
+            auto center = value.rotationCenter();
+            bool hasCenter = !center.isZero();
+            if (hasCenter)
+                functions.append(CSSFunctionValue::create(CSSValueID::Translate, px(center.x()), px(center.y())));
+            functions.append(CSSFunctionValue::create(CSSValueID::Rotate, deg(value.angle())));
+            if (hasCenter)
+                functions.append(CSSFunctionValue::create(CSSValueID::Translate, px(-center.x()), px(-center.y())));
+            break;
+        }
+        case SVGTransformValue::SVG_TRANSFORM_SKEWX:
+            functions.append(CSSFunctionValue::create(CSSValueID::SkewX, deg(value.angle())));
+            break;
+        case SVGTransformValue::SVG_TRANSFORM_SKEWY:
+            functions.append(CSSFunctionValue::create(CSSValueID::SkewY, deg(value.angle())));
+            break;
+        }
+    }
+
+    if (functions.isEmpty())
+        return;
+    addPropertyToPresentationalHintStyle(style, CSSPropertyID::Transform, CSSTransformListValue::create(WTF::move(functions)));
 }
 
 Ref<NodeList> SVGSVGElement::collectIntersectionOrEnclosureList(SVGRect& rect, SVGElement* referenceElement, bool (*checkFunction)(SVGElement&, SVGRect&))
@@ -331,14 +411,16 @@ Ref<NodeList> SVGSVGElement::getEnclosureList(SVGRect& rect, SVGElement* referen
     return collectIntersectionOrEnclosureList(rect, referenceElement, checkEnclosureWithoutUpdatingLayout);
 }
 
-bool SVGSVGElement::checkIntersection(Ref<SVGElement>&& element, SVGRect& rect)
+bool SVGSVGElement::checkIntersection(Ref<SVGElement>&& elementMoveIn, SVGRect& rect)
 {
+    const Ref element = WTF::move(elementMoveIn);
     protect(element->document())->updateLayoutIgnorePendingStylesheets({ LayoutOptions::TreatContentVisibilityHiddenAsVisible, LayoutOptions::TreatContentVisibilityAutoAsVisible }, element.ptr());
     return checkIntersectionWithoutUpdatingLayout(element, rect);
 }
 
-bool SVGSVGElement::checkEnclosure(Ref<SVGElement>&& element, SVGRect& rect)
+bool SVGSVGElement::checkEnclosure(Ref<SVGElement>&& elementMoveIn, SVGRect& rect)
 {
+    const Ref element = WTF::move(elementMoveIn);
     protect(element->document())->updateLayoutIgnorePendingStylesheets({ LayoutOptions::TreatContentVisibilityHiddenAsVisible, LayoutOptions::TreatContentVisibilityAutoAsVisible }, element.ptr());
     return checkEnclosureWithoutUpdatingLayout(element, rect);
 }
@@ -436,7 +518,7 @@ AffineTransform SVGSVGElement::localCoordinateSpaceTransform(CTMScope mode) cons
                 // contributions on this element or its ancestors in the result to match
                 // the rendered transform (bug #96361).
                 float effectiveZoom = renderer->style().usedZoom();
-                pageZoomFactor = renderer->view().pageZoomFactor();
+                pageZoomFactor = renderer->frame().pageZoomFactor();
                 float cssZoomScale = effectiveZoom / pageZoomFactor;
 
                 TransformState transformState(TransformState::ApplyTransformDirection, FloatPoint());
@@ -500,7 +582,7 @@ bool SVGSVGElement::rendererIsNeeded(const Style::ComputedStyle& style)
     return StyledElement::rendererIsNeeded(style);
 }
 
-RenderPtr<RenderElement> SVGSVGElement::createElementRenderer(Style::ComputedStyle&& style, const RenderTreePosition&)
+RenderPtr<RenderElement> SVGSVGElement::createElementRenderer(UniqueRef<Style::ComputedStyle>&& style, const RenderTreePosition&)
 {
     if (isOutermostSVGSVGElement()) {
         if (document().settings().layerBasedSVGEngineEnabled()) {
@@ -535,6 +617,10 @@ Node::NeedsPostConnectionSteps SVGSVGElement::insertionSteps(InsertionType inser
         if (!document->parsing() && !document->processingLoadEvent() && document->loadEventFinished())
             m_timeContainer->begin();
     }
+
+    if (!transform().isEmpty())
+        invalidatePresentationalHintStyle();
+
     return SVGGraphicsElement::insertionSteps(insertionType, parentOfInsertedTree);
 }
 
@@ -545,6 +631,10 @@ void SVGSVGElement::removingSteps(RemovalType removalType, ContainerNode& oldPar
         protect(document->svgExtensions())->removeTimeContainer(*this);
         pauseAnimations();
     }
+
+    if (!transform().isEmpty())
+        invalidatePresentationalHintStyle();
+
     SVGGraphicsElement::removingSteps(removalType, oldParentOfRemovedTree);
 }
 
@@ -565,7 +655,7 @@ void SVGSVGElement::unpauseAnimations()
 bool SVGSVGElement::resumePausedAnimationsIfNeeded(const IntRect& visibleRect)
 {
     bool animationEnabled = document().page() ? document().page()->imageAnimationEnabled() : true;
-    if (!animationEnabled || !renderer() || !renderer()->isVisibleInDocumentRect(visibleRect))
+    if (!animationEnabled || !renderer() || !protect(renderer())->isVisibleInDocumentRect(visibleRect))
         return false;
 
     unpauseAnimations();
@@ -575,11 +665,6 @@ bool SVGSVGElement::resumePausedAnimationsIfNeeded(const IntRect& visibleRect)
 bool SVGSVGElement::animationsPaused() const
 {
     return timeContainer().isPaused();
-}
-
-bool SVGSVGElement::hasActiveAnimation() const
-{
-    return timeContainer().isActive();
 }
 
 float SVGSVGElement::getCurrentTime() const
@@ -604,11 +689,10 @@ bool SVGSVGElement::selfHasRelativeLengths() const
 
 bool SVGSVGElement::hasTransformRelatedAttributes() const
 {
-    if (SVGGraphicsElement::hasTransformRelatedAttributes())
+    if (isOutermostSVGSVGElement() ? !!supplementalTransform() : SVGGraphicsElement::hasTransformRelatedAttributes())
         return true;
 
-    // 'x' / 'y' / 'viewBox' lead to a non-identity supplementalLayerTransform in RenderSVGViewportContainer
-    return (hasAttribute(SVGNames::xAttr) || hasAttribute(SVGNames::yAttr)) || (hasAttribute(SVGNames::viewBoxAttr) && !hasEmptyViewBox());
+    return x().valueInSpecifiedUnits() || y().valueInSpecifiedUnits() || !viewBox().isEmpty();
 }
 
 static bool isEmbeddedThroughSVGImage(const SVGSVGElement& element)
@@ -616,24 +700,53 @@ static bool isEmbeddedThroughSVGImage(const SVGSVGElement& element)
     return element.document().documentElement() == &element && isInSVGImage(&element);
 }
 
+bool SVGSVGElement::hasSynthesizedViewBoxForSVGImage() const
+{
+    // An SVG document embedded through SVGImage is resized to the container size chosen by the
+    // embedder. Without an explicit viewBox the content has to stretch to that size, which is
+    // modeled by synthesizing a viewBox from the width and height, see synthesizedViewBoxForSVGImage().
+    // A view that sets no viewBox of its own keeps the synthesized one.
+    if (m_useCurrentView && m_viewSpec && m_viewSpec->hasValidViewBox())
+        return false;
+    return viewBox().isEmpty() && isEmbeddedThroughSVGImage(*this);
+}
+
+bool SVGSVGElement::viewBoxDisablesPainting() const
+{
+    if (m_useCurrentView)
+        return m_viewSpec && m_viewSpec->hasEmptyViewBox();
+    return hasEmptyViewBox();
+}
+
 FloatRect SVGSVGElement::currentViewBoxRect() const
 {
     if (m_useCurrentView) {
-        if (auto* viewSpec = m_viewSpec.get())
+        if (auto* viewSpec = m_viewSpec.get(); viewSpec && viewSpec->hasValidViewBox())
             return viewSpec->viewBox();
-        return { };
-    }
-
-    auto viewBox = this->viewBox();
-    if (!viewBox.isEmpty())
+    } else if (auto viewBox = this->viewBox(); !viewBox.isEmpty())
         return viewBox;
 
-    if (!isEmbeddedThroughSVGImage(*this))
+    if (!hasSynthesizedViewBoxForSVGImage())
         return { };
 
     // If no viewBox is specified but non-relative width/height values, then we
     // should always synthesize a viewBox if we're embedded through a SVGImage.
     return { 0, 0, intrinsicWidth(), intrinsicHeight() };
+}
+
+FloatRect SVGSVGElement::synthesizedViewBoxForSVGImage(float viewWidth, float viewHeight) const
+{
+    ASSERT(hasSynthesizedViewBoxForSVGImage());
+
+    // Unlike currentViewBoxRect(), which feeds intrinsic sizing, this depends on the viewport.
+    auto synthesizeAxis = [&](const SVGLengthValue& length, float viewportLength) -> float {
+        if (length.lengthType() == SVGLengthType::Percentage)
+            return viewportLength * length.valueInSpecifiedUnits() / 100;
+        SVGLengthContext lengthContext(this);
+        return length.value(lengthContext);
+    };
+
+    return { 0, 0, synthesizeAxis(width(), viewWidth), synthesizeAxis(height(), viewHeight) };
 }
 
 FloatSize SVGSVGElement::currentViewportSizeExcludingZoom() const
@@ -648,6 +761,26 @@ FloatSize SVGSVGElement::currentViewportSizeExcludingZoom() const
     return *m_cachedViewportSizeExcludingZoom;
 }
 
+FloatSize SVGSVGElement::viewportSizeForLengthResolution() const
+{
+    auto compute = [&]() -> FloatSize {
+        if (hasSynthesizedViewBoxForSVGImage()) {
+            auto viewportSize = currentViewportSizeExcludingZoom();
+            auto viewBoxSize = synthesizedViewBoxForSVGImage(viewportSize.width(), viewportSize.height()).size();
+            return viewBoxSize.isEmpty() ? viewportSize : viewBoxSize;
+        }
+        auto viewBoxSize = currentViewBoxRect().size();
+        return viewBoxSize.isEmpty() ? currentViewportSizeExcludingZoom() : viewBoxSize;
+    };
+
+    if (!document().settings().layerBasedSVGEngineEnabled())
+        return compute();
+
+    if (!m_cachedViewportSizeForLengthResolution)
+        m_cachedViewportSizeForLengthResolution = compute();
+    return *m_cachedViewportSizeForLengthResolution;
+}
+
 FloatSize SVGSVGElement::computeCurrentViewportSizeExcludingZoom() const
 {
     FloatSize viewportSize;
@@ -657,7 +790,7 @@ FloatSize SVGSVGElement::computeCurrentViewportSizeExcludingZoom() const
             viewportSize = svgRoot->contentBoxRect().size() / svgRoot->style().usedZoom();
         else if (auto* svgViewportContainer = dynamicDowncast<LegacyRenderSVGViewportContainer>(renderer()))
             viewportSize = svgViewportContainer->viewport().size();
-        else if (auto* svgRoot = dynamicDowncast<RenderSVGRoot>(renderer()))
+        else if (CheckedPtr svgRoot = dynamicDowncast<RenderSVGRoot>(renderer()))
             viewportSize = svgRoot->contentBoxRect().size() / svgRoot->style().usedZoom();
         else if (auto* svgViewportContainer = dynamicDowncast<RenderSVGViewportContainer>(renderer()))
             viewportSize = svgViewportContainer->viewport().size();
@@ -704,6 +837,47 @@ float SVGSVGElement::intrinsicHeight() const
     return height().value(lengthContext);
 }
 
+NaturalDimensions SVGSVGElement::naturalDimensions() const
+{
+    return naturalDimensions(viewBox());
+}
+
+NaturalDimensions SVGSVGElement::naturalDimensionsForFragment(const SVGFragmentIdentifierCandidates& candidates, AllowsSpatialMediaFragments allowsSpatialMediaFragments)
+{
+    // https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS
+    auto viewBox = viewBoxForFragment(candidates.asWritten(), allowsSpatialMediaFragments);
+    if (!viewBox && candidates.percentDecoded())
+        viewBox = viewBoxForFragment(*candidates.percentDecoded(), allowsSpatialMediaFragments);
+    return viewBox ? naturalDimensions(*viewBox) : naturalDimensions();
+}
+
+NaturalDimensions SVGSVGElement::naturalDimensionsInCurrentView() const
+{
+    // https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS
+    if (m_useCurrentView && m_viewSpec && m_viewSpec->hasValidViewBox())
+        return naturalDimensions(m_viewSpec->viewBox());
+    return naturalDimensions();
+}
+
+NaturalDimensions SVGSVGElement::naturalDimensions(const FloatRect& viewBox) const
+{
+    NaturalDimensions naturalDimensions;
+
+    if (hasIntrinsicWidth())
+        naturalDimensions.width = intrinsicWidth();
+    if (hasIntrinsicHeight())
+        naturalDimensions.height = intrinsicHeight();
+
+    // A ratio from a width or height of 0 would count as degenerate so the viewBox's size is used instead.
+    // See https://github.com/w3c/csswg-drafts/issues/6286#issuecomment-866986544.
+    if (naturalDimensions.width.value_or(0) > 0 && naturalDimensions.height.value_or(0) > 0)
+        naturalDimensions.aspectRatio = FloatSize { *naturalDimensions.width, *naturalDimensions.height };
+    else if (auto viewBoxSize = viewBox.size(); !viewBoxSize.isEmpty())
+        naturalDimensions.aspectRatio = viewBoxSize;
+
+    return naturalDimensions;
+}
+
 bool SVGSVGElement::hasIntrinsicDimensions() const
 {
     if (hasIntrinsicWidth() && hasIntrinsicHeight())
@@ -713,21 +887,27 @@ bool SVGSVGElement::hasIntrinsicDimensions() const
 
 AffineTransform SVGSVGElement::viewBoxToViewTransform(float viewWidth, float viewHeight) const
 {
-    if (!m_useCurrentView || !m_viewSpec) {
-        auto currentViewBox = currentViewBoxRect();
+    SVGPreserveAspectRatioValue none { SVGPreserveAspectRatioValue::SVG_PRESERVEASPECTRATIO_NONE, SVGPreserveAspectRatioValue::SVG_MEETORSLICE_MEET };
 
+    if (!m_useCurrentView || !m_viewSpec) {
         // If we synthesized a viewBox (no explicit viewBox but embedded through SVGImage),
         // we should also synthesize preserveAspectRatio="none" to allow stretching.
-        if (viewBox().isEmpty() && !currentViewBox.isEmpty() && isEmbeddedThroughSVGImage(*this)) {
-            auto preserveAspectRatio = SVGPreserveAspectRatioValue(SVGPreserveAspectRatioValue::SVG_PRESERVEASPECTRATIO_NONE, SVGPreserveAspectRatioValue::SVG_MEETORSLICE_MEET);
-            return SVGFitToViewBox::viewBoxToViewTransform(currentViewBox, preserveAspectRatio, viewWidth, viewHeight);
-        }
+        if (hasSynthesizedViewBoxForSVGImage())
+            return SVGFitToViewBox::viewBoxToViewTransform(synthesizedViewBoxForSVGImage(viewWidth, viewHeight), none, viewWidth, viewHeight);
+
+        auto currentViewBox = currentViewBoxRect();
+        if (m_ignoresPreserveAspectRatioForSVGImage)
+            return SVGFitToViewBox::viewBoxToViewTransform(currentViewBox, none, viewWidth, viewHeight);
 
         return SVGFitToViewBox::viewBoxToViewTransform(currentViewBox, preserveAspectRatio(), viewWidth, viewHeight);
     }
 
     RefPtr viewSpec = m_viewSpec;
-    AffineTransform transform = SVGFitToViewBox::viewBoxToViewTransform(currentViewBoxRect(), viewSpec->preserveAspectRatio(), viewWidth, viewHeight);
+    AffineTransform transform;
+    if (hasSynthesizedViewBoxForSVGImage())
+        transform = SVGFitToViewBox::viewBoxToViewTransform(synthesizedViewBoxForSVGImage(viewWidth, viewHeight), none, viewWidth, viewHeight);
+    else
+        transform = SVGFitToViewBox::viewBoxToViewTransform(currentViewBoxRect(), m_ignoresPreserveAspectRatioForSVGImage ? none : viewSpec->preserveAspectRatio(), viewWidth, viewHeight);
     transform *= protect(viewSpec->transform())->concatenate().value_or(identity);
     return transform;
 }
@@ -737,91 +917,113 @@ RefPtr<SVGViewElement> SVGSVGElement::findViewAnchor(StringView fragmentIdentifi
     return dynamicDowncast<SVGViewElement>(protect(document())->findAnchor(fragmentIdentifier));
 }
 
-SVGSVGElement* SVGSVGElement::findRootAnchor(const SVGViewElement* viewElement) const
-{
-    if (!viewElement)
-        return nullptr;
-
-    auto& document = viewElement->document();
-    return dynamicDowncast<SVGSVGElement>(document.documentElement());
-}
-
 SVGSVGElement* SVGSVGElement::findRootAnchor(StringView fragmentIdentifier) const
 {
-    if (RefPtr viewElement = findViewAnchor(fragmentIdentifier))
-        return findRootAnchor(viewElement.get());
-    return nullptr;
+    if (!findViewAnchor(fragmentIdentifier))
+        return nullptr;
+    return dynamicDowncast<SVGSVGElement>(document().documentElement());
 }
 
-bool SVGSVGElement::scrollToFragment(StringView fragmentIdentifier)
+void SVGSVGElement::invalidateCurrentView(RenderElement& renderer)
 {
-    CheckedPtr renderer = downcast<RenderLayerModelObject>(this->renderer());
+    if (renderer.document().settings().layerBasedSVGEngineEnabled()) {
+        if (CheckedPtr svgRoot = dynamicDowncast<RenderSVGRoot>(renderer)) {
+            ASSERT(svgRoot->viewportContainer());
+            protect(svgRoot->viewportContainer())->updateHasSVGTransformFlags();
+        }
+        updateSVGRendererForElementChange();
+        return;
+    }
 
-    RefPtr view = m_viewSpec;
-    if (view)
-        view->reset();
+    LegacyRenderSVGResource::markForLayoutAndParentResourceInvalidation(renderer);
+}
+
+auto SVGSVGElement::resolveViewForFragment(const SVGFragmentIdentifier& fragmentIdentifier, AllowsSpatialMediaFragments allowsSpatialMediaFragments, SVGViewSpec& view) const -> std::optional<SelectedView>
+{
+    // https://w3c.github.io/svgwg/svg2-draft/linking.html#SVGFragmentIdentifiersDefinitions
+
+    return WTF::switchOn(fragmentIdentifier.value(),
+        [](const SVGFragmentIdentifier::InvalidViewSpecification&) -> std::optional<SelectedView> {
+            return std::nullopt;
+        },
+        [&](const SVGFragmentIdentifier::ViewSpecification& viewSpecification) -> std::optional<SelectedView> {
+            // Spec: Unspecified parameters of the svgView specification don't reset the values defined on the root 'svg' element.
+            copyViewAttributesTo(view);
+            view.apply(viewSpecification);
+            return SelectedView { };
+        },
+        [&](const SVGFragmentIdentifier::IdentifierOrMediaFragment& identifierOrMediaFragment) -> std::optional<SelectedView> {
+            // Spec: If the SVG fragment identifier addresses a "view" element within an SVG document (e.g., MyDrawing.svg#MyView)
+            // then the root 'svg' element is displayed in the SVG viewport.
+            // Any view specification attributes included on the given "view" element override the corresponding view specification
+            // attributes on the root 'svg' element.
+            if (RefPtr viewElement = findViewAnchor(identifierOrMediaFragment.identifier)) {
+                copyViewAttributesTo(view, *viewElement);
+                return SelectedView { WTF::move(viewElement) };
+            }
+
+            if (allowsSpatialMediaFragments == AllowsSpatialMediaFragments::Yes && identifierOrMediaFragment.spatialMediaFragment) {
+                if (auto fragmentViewBox = identifierOrMediaFragment.spatialMediaFragment->viewBox(naturalDimensions())) {
+                    copyViewAttributesTo(view);
+                    view.setViewBox(*fragmentViewBox);
+                    return SelectedView { };
+                }
+            }
+
+            return std::nullopt;
+        }
+    );
+}
+
+std::optional<FloatRect> SVGSVGElement::viewBoxForFragment(const SVGFragmentIdentifier& fragmentIdentifier, AllowsSpatialMediaFragments allowsSpatialMediaFragments)
+{
+    Ref view = SVGViewSpec::create(*this);
+    if (!resolveViewForFragment(fragmentIdentifier, allowsSpatialMediaFragments, view) || !view->hasValidViewBox())
+        return std::nullopt;
+    return view->viewBox();
+}
+
+void SVGSVGElement::setCurrentViewElement(SVGViewElement& viewElement)
+{
+    if (m_currentViewElement == &viewElement)
+        return;
+
+    // Remove the link from the previous SVGViewElement to this element.
+    if (RefPtr previousViewElement = m_currentViewElement) {
+        ASSERT(previousViewElement->targetElement() == this);
+        previousViewElement->resetTargetElement();
+    }
+
+    m_currentViewElement = viewElement;
+    viewElement.setTargetElement(*this);
+}
+
+bool SVGSVGElement::setViewForFragment(StringView fragmentIdentifier)
+{
+    Ref view = currentView();
+    view->reset();
 
     bool hadUseCurrentView = m_useCurrentView;
-    m_useCurrentView = false;
+    auto allowsSpatialMediaFragments = document().settings().svgSpatialMediaFragmentsEnabled() ? AllowsSpatialMediaFragments::Yes : AllowsSpatialMediaFragments::No;
+    auto selectedView = resolveViewForFragment(SVGFragmentIdentifier { fragmentIdentifier }, allowsSpatialMediaFragments, view);
+    m_useCurrentView = selectedView.has_value();
 
-    auto invalidateView = [&](RenderElement& renderer) {
-        if (renderer.document().settings().layerBasedSVGEngineEnabled()) {
-            if (CheckedPtr svgRoot = dynamicDowncast<RenderSVGRoot>(renderer)) {
-                ASSERT(svgRoot->viewportContainer());
-                protect(svgRoot->viewportContainer())->updateHasSVGTransformFlags();
-            }
-            updateSVGRendererForElementChange();
-            return;
-        }
-
-        LegacyRenderSVGResource::markForLayoutAndParentResourceInvalidation(renderer);
-    };
-
-    if (fragmentIdentifier.startsWith("svgView("_s)) {
-        if (!view)
-            view = currentView(); // Create the SVGViewSpec.
-        if (view->parseViewSpec(fragmentIdentifier))
-            m_useCurrentView = true;
-        else
-            view->reset();
-        if (renderer && (hadUseCurrentView || m_useCurrentView))
-            invalidateView(*renderer);
-        return m_useCurrentView;
+    if (!selectedView)
+        view->reset();
+    else if (RefPtr viewElement = selectedView->viewElement) {
+        setCurrentViewElement(*viewElement);
+        m_currentViewFragmentIdentifier = fragmentIdentifier.toString();
     }
 
-    // Spec: If the SVG fragment identifier addresses a "view" element within an SVG document (e.g., MyDrawing.svg#MyView)
-    // then the root 'svg' element is displayed in the SVG viewport.
-    // Any view specification attributes included on the given "view" element override the corresponding view specification
-    // attributes on the root 'svg' element.
-    if (RefPtr viewElement = findViewAnchor(fragmentIdentifier)) {
-        if (RefPtr rootElement = findRootAnchor(viewElement.get())) {
-            if (rootElement->m_currentViewElement) {
-                ASSERT(rootElement->m_currentViewElement->targetElement() == rootElement);
-
-                // If the viewElement has changed, remove the link from the SVGViewElement to the previously selected SVGSVGElement.
-                if (rootElement->m_currentViewElement != viewElement)
-                    protect(rootElement->m_currentViewElement)->resetTargetElement();
-            }
-
-            if (rootElement->m_currentViewElement != viewElement) {
-                rootElement->m_currentViewElement = viewElement;
-                protect(rootElement->m_currentViewElement)->setTargetElement(*rootElement);
-            }
-
-            rootElement->inheritViewAttributes(*viewElement);
-            if (CheckedPtr renderer = rootElement->renderer())
-                invalidateView(*renderer);
-            m_currentViewFragmentIdentifier = fragmentIdentifier.toString();
-            return true;
-        }
-    }
+    if (CheckedPtr renderer = this->renderer(); renderer && (hadUseCurrentView || m_useCurrentView))
+        invalidateCurrentView(*renderer);
 
     // FIXME: We need to decide which <svg> to focus on, and zoom to it.
     // FIXME: We need to actually "highlight" the viewTarget(s).
-    return false;
+    return m_useCurrentView;
 }
 
-void SVGSVGElement::resetScrollAnchor()
+void SVGSVGElement::resetViewToDefault()
 {
     if (!m_useCurrentView && m_currentViewFragmentIdentifier.isEmpty())
         return;
@@ -853,25 +1055,34 @@ void SVGSVGElement::resetScrollAnchor()
     LegacyRenderSVGResource::markForLayoutAndParentResourceInvalidation(*renderer);
 }
 
-void SVGSVGElement::inheritViewAttributes(const SVGViewElement& viewElement)
+void SVGSVGElement::copyViewAttributesTo(SVGViewSpec& view) const
 {
-    Ref view = currentView();
-    m_useCurrentView = true;
-
-    if (viewElement.hasAttribute(SVGNames::viewBoxAttr))
-        view->setViewBox(viewElement.viewBox());
+    if (hasValidViewBox())
+        view.setViewBox(viewBox());
     else
-        view->setViewBox(viewBox());
+        view.resetViewBox();
+    view.setPreserveAspectRatio(preserveAspectRatio());
+    view.setZoomAndPan(zoomAndPan());
+}
+
+void SVGSVGElement::copyViewAttributesTo(SVGViewSpec& view, const SVGViewElement& viewElement) const
+{
+    copyViewAttributesTo(view);
+
+    if (viewElement.hasValidViewBox())
+        view.setViewBox(viewElement.viewBox());
 
     if (viewElement.hasAttribute(SVGNames::preserveAspectRatioAttr))
-        view->setPreserveAspectRatio(viewElement.preserveAspectRatio());
-    else
-        view->setPreserveAspectRatio(preserveAspectRatio());
+        view.setPreserveAspectRatio(viewElement.preserveAspectRatio());
 
     if (viewElement.hasAttribute(SVGNames::zoomAndPanAttr))
-        view->setZoomAndPan(viewElement.zoomAndPan());
-    else
-        view->setZoomAndPan(zoomAndPan());
+        view.setZoomAndPan(viewElement.zoomAndPan());
+}
+
+void SVGSVGElement::inheritViewAttributes(const SVGViewElement& viewElement)
+{
+    m_useCurrentView = true;
+    copyViewAttributesTo(protect(currentView()), viewElement);
 }
 
 void SVGSVGElement::prepareForDocumentSuspension()
@@ -899,11 +1110,12 @@ RefPtr<Element> SVGSVGElement::getElementById(const AtomString& id)
         return nullptr;
     }
 
-    RefPtr element = protect(treeScope())->getElementById(id);
+    Ref scope = treeScope();
+    RefPtr element = scope->getElementById(id);
     if (element && element->isDescendantOf(*this))
         return element;
-    if (protect(treeScope())->containsMultipleElementsWithId(id)) {
-        for (auto& element : *treeScope().getAllElementsById(id)) {
+    if (scope->containsMultipleElementsWithId(id)) {
+        for (auto& element : *scope->getAllElementsById(id)) {
             if (element->isDescendantOf(*this))
                 return element.ptr();
         }
@@ -915,6 +1127,17 @@ RefPtr<Element> SVGSVGElement::getElementById(const AtomString& id)
 bool SVGSVGElement::isValid() const
 {
     return SVGTests::isValid();
+}
+
+bool SVGSVGElement::supportsFocus() const
+{
+    // Per the SVG focus model, the document root element of an interactive document is
+    // focusable and has its tabindex focus flag set, even without an explicit tabindex
+    // attribute. SVG images are not interactive documents.
+    // https://w3c.github.io/svgwg/svg2-draft/interact.html#Focus
+    if (document().documentElement() == this && !isInSVGImage(this))
+        return true;
+    return SVGGraphicsElement::supportsFocus();
 }
 
 }

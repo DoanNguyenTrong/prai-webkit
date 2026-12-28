@@ -58,7 +58,7 @@ void InbandChapterTrackPrivateAVFObjC::processChapters(RetainPtr<NSArray<AVTimed
         return;
 
     auto identifier = LOGIDENTIFIER;
-    auto createChapterCue = ([this, identifier] (AVMetadataItem *item, int chapterNumber) mutable {
+    auto createChapterCue = ([this, protectedThis = Ref { *this }, identifier] (AVMetadataItem *item, int chapterNumber) mutable {
         if (!hasClients())
             return;
         ASSERT(hasOneClient());
@@ -69,7 +69,7 @@ void InbandChapterTrackPrivateAVFObjC::processChapters(RetainPtr<NSArray<AVTimed
 
         ISOWebVTTCue cueData = ISOWebVTTCue(PAL::toMediaTime([item time]), PAL::toMediaTime([item duration]), String::number(chapterNumber), [item stringValue]);
         INFO_LOG(identifier, "created cue ", cueData);
-        notifyMainThreadClient([cueData = crossThreadCopy(WTF::move(cueData))](TrackPrivateBaseClient& client) mutable {
+        notifyMainThreadClient([cueData = WTF::move(cueData)](TrackPrivateBaseClient& client) mutable {
             downcast<InbandTextTrackPrivateClient>(client).parseWebVTTCueData(WTF::move(cueData));
         });
     });

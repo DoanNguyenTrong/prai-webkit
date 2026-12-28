@@ -30,6 +30,7 @@
 #import "WKSecurityOriginInternal.h"
 #import "WKWebViewInternal.h"
 #import <WebKit/WKError.h>
+#import <wtf/Borrow.h>
 #import <wtf/HashSet.h>
 #import <wtf/RetainPtr.h>
 
@@ -48,6 +49,7 @@
 
     _dataDetectorTypes = _WKTextExtractionDataDetectorNone;
     _filterOptions = _WKTextExtractionFilterAll;
+    _textRecognitionPolicy = _WKTextExtractionTextRecognitionPolicyAllText;
     _includeURLs = YES;
     _includeRects = YES;
     _includeTagName = NO;
@@ -56,6 +58,8 @@
     _eventListenerCategories = _WKTextExtractionEventListenerCategoryAll;
     _includeAccessibilityAttributes = YES;
     _includeTextInAutoFilledControls = NO;
+    _includeSameOriginSubframes = YES;
+    _includeClippedContent = YES;
     _skipNearlyTransparentContent = YES;
     _targetRect = CGRectNull;
     _maxWordsPerParagraph = NSUIntegerMax;
@@ -184,13 +188,14 @@
     return self;
 }
 
-- (Expected<std::optional<WebKit::ExtractedNodeInfo>, String>)resolveContainerForSearchText:(NSString *)searchText
+- (std::expected<std::optional<WebKit::ExtractedNodeInfo>, String>)resolveContainerForSearchText:(NSString *)searchText
 {
     if (!searchText.length)
         return { std::nullopt };
 
-    auto iterator = _textToContainerMap.find(searchText);
-    if (iterator == _textToContainerMap.end())
+    Borrow textToContainerMap { _textToContainerMap };
+    auto iterator = textToContainerMap->find(searchText);
+    if (iterator == textToContainerMap->end())
         return { std::nullopt };
 
     auto& containers = iterator->value;
@@ -201,7 +206,7 @@
         return { containers.first() };
 
     std::optional<WebKit::ExtractedNodeInfo> interactiveContainer;
-    for (auto& container : containers) {
+    for (auto& container : borrow(containers)) {
         if (container.interactivity != WebKit::ExtractedNodeInfo::IsInteractive::Yes)
             continue;
 
@@ -280,6 +285,15 @@
     }];
 }
 
+- (void)requestFrameInfoForNodeIdentifier:(NSString *)nodeIdentifier completionHandler:(void (^)(WKFrameInfo *))completionHandler
+{
+    RetainPtr webView = _webView;
+    if (!webView)
+        return completionHandler(nil);
+
+    [webView _requestFrameInfoForNodeIdentifier:nodeIdentifier completionHandler:completionHandler];
+}
+
 @end
 
 @implementation _WKTextExtractionInteraction {
@@ -295,6 +309,7 @@
 @synthesize hasSetLocation = _hasSetLocation;
 @synthesize scrollToVisible = _scrollToVisible;
 @synthesize scrollDelta = _scrollDelta;
+@synthesize duration = _duration;
 
 - (instancetype)initWithAction:(_WKTextExtractionAction)action
 {

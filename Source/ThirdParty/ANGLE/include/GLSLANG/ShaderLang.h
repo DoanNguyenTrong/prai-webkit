@@ -26,7 +26,7 @@
 
 // Version number for shader translation API.
 // It is incremented every time the API changes.
-#define ANGLE_SH_VERSION 424
+#define ANGLE_SH_VERSION 448
 
 enum ShShaderSpec
 {
@@ -46,8 +46,12 @@ enum ShShaderOutput
     // NULL output for testing.
     SH_NULL_OUTPUT,
 
-    // ESSL output only supported in some configurations.
-    SH_ESSL_OUTPUT,
+    // ESSL outputs only supported in some configurations. Both the AST and IR
+    // translators keep ESSL 100 as ESSL 100 and promote ESSL 300+ to the
+    // requested output version.
+    SH_ESSL_300_OUTPUT,
+    SH_ESSL_310_OUTPUT,
+    SH_ESSL_320_OUTPUT,
 
     // GLSL output only supported in some configurations.
     SH_GLSL_150_CORE_OUTPUT,
@@ -70,6 +74,9 @@ enum ShShaderOutput
 
     // Output for WGSL
     SH_WGSL_OUTPUT,
+
+    // Temporary alias while external callers migrate to SH_ESSL_300_OUTPUT.
+    SH_ESSL_OUTPUT = SH_ESSL_300_OUTPUT,
 };
 
 struct ShCompileOptionsMetal
@@ -83,11 +90,24 @@ struct ShCompileOptionsMetal
     // Binding index for UBO's argument buffer
     int UBOArgumentBufferBindingIndex = 0;
 
-    bool generateShareableShaders = false;
+    // Emulate sample_compare with gradients in shadow textureGrad functions by converting the
+    // gradients to an explicit level of detail.
+    bool emulateSamplerCompareGradient = false;
 
-    // Insert asm("") instructions into loop bodies, telling the compiler that all loops have side
-    // effects and cannot be optimized out.
-    bool injectAsmStatementIntoLoopBodies = false;
+    // Write an all-enabled sample mask even for single-sampled rendering when the fragment shader
+    // uses derivatives.
+    bool writeHelperSampleMask = false;
+
+    // Read [[barycentric_coord]] in fragment shaders that use derivatives, so that the driver runs
+    // the helper invocations needed for correct derivatives.
+    bool useBarycentricCoordinatesForHelperInvocations = false;
+
+    // XOR dynamic indices with a runtime zero driver uniform before clamping to prevent Metal/LLVM
+    // from eliding bounds checks under fast math.
+    bool obscureIndirectIndices = false;
+
+    // Use metal::extract_bits(index, 0, 32) to obscure indirect indices before clamping.
+    bool obscureIndirectIndicesWithExtractBits = false;
 };
 
 // For ANGLE_shader_pixel_local_storage.
@@ -179,8 +199,9 @@ struct ShCompileOptions
     // If requested, validates the AST after every transformation.  Useful for debugging.
     uint64_t validateAST : 1;
 
-    // Limit the number of output varyings allowed in vertex shaders to work around driver bugs.
-    uint64_t limitOutputVaryingsTo256 : 1;
+    // Limit the number of varying components allowed in vertex shader outputs and fragment shader
+    // inputs to work around driver bugs.
+    uint64_t limitVaryingsAtCompileTime : 1;
 
     // Emits #line directives in HLSL.
     uint64_t lineDirectives : 1;
@@ -348,11 +369,13 @@ struct ShCompileOptions
     // Workaround for a driver bug with nested switches.
     uint64_t wrapSwitchInIfTrue : 1;
 
-    uint64_t unused4 : 1;
+    // Workaround for a driver bug with RelaxedPrecision on integers.  Integer values are emitted
+    // without the RelaxedPrecision decoration.
+    uint64_t avoidRelaxedPrecisionOnIntegers : 1;
 
     // This flag works around a inconsistent behavior in Mac AMD driver where gl_VertexID doesn't
-    // include base vertex value. It replaces gl_VertexID with (gl_VertexID + angle_BaseVertex) when
-    // angle_BaseVertex is available.
+    // include base vertex value. It replaces gl_VertexID with (gl_VertexID +
+    // AngleInternal_BaseVertex) when AngleInternal_BaseVertex is available.
     uint64_t addBaseVertexToVertexID : 1;
 
     // This works around the dynamic lvalue indexing of swizzled vectors on various platforms.
@@ -373,7 +396,11 @@ struct ShCompileOptions
     // in ESSL 3.00 and greater shaders.
     uint64_t rewriteRowMajorMatrices : 1;
 
-    // Drop any explicit precision qualifiers from shader.
+    // Ignore all precision qualifiers, whether explicit or implied by a default precision (such as
+    // the predeclared mediump int in fragment shaders), and generate code at full precision, i.e.
+    // as if everything were highp.  SPIR-V output never emits RelaxedPrecision, and ESSL output
+    // writes every precision qualifier as highp and makes the default float and int precisions
+    // highp.
     uint64_t ignorePrecisionQualifiers : 1;
 
     // Ask compiler to generate code for depth correction to conform to the Vulkan clip space.  If
@@ -467,7 +494,9 @@ struct ShCompileOptions
     // Ensure all loops execute side-effects or terminate.
     uint64_t ensureLoopForwardProgress : 1;
 
-    uint64_t unused2 : 1;
+    // Limit the total number of declared variables and expanded struct/interface-block fields per
+    // shader to work around driver bugs.
+    uint64_t limitShaderVariableFieldsAtCompileTime : 1;
 
     uint64_t transformFloatUniformTo16Bits : 1;
 
@@ -476,6 +505,29 @@ struct ShCompileOptions
 
     // Whether ESSL300 fragment outputs should be expanded to vec4s.
     uint64_t expandFragmentOutputsToVec4 : 1;
+
+    // Rewrite while(cond) loops as for(mediump uint s = 0u; cond; s++) to work around driver bugs.
+    uint64_t emitWhileAsForWithLatch : 1;
+
+    // Validate the number of resources used by the shader to work around GL driver bugs.  If
+    // disabled, the same check is done during link.
+    // Applies only to vertex and fragment shaders.
+    uint64_t validateResourceUseCount : 1;
+
+    // When a name is longer than 1022 characters, the translator is unable to prefix it so it won't
+    // collide with ANGLE's internal variables.  At the same time, ANGLE typically prefixes names
+    // with different prefixes that create namespaces for variables, blocks and structs; this
+    // namespacing doesn't happen without the prefix and triggers bugs in some drivers.
+    // This flag makes the translator reject the shader if there are two identical symbols (variable
+    // name, struct name, block name, etc) that are long (> 1022 characters).
+    uint64_t rejectCollidingLongNames : 1;
+
+    // Limit the number of declared vertex attribute locations in vertex shaders to work around
+    // driver bugs.
+    uint64_t limitVertexAttributesAtCompileTime : 1;
+
+    // Limit identifier lengths below the WebGL requirement of 1024
+    uint64_t limitIdentifierLength : 1;
 
     ShCompileOptionsMetal metal;
     ShPixelLocalStorageOptions pls;
@@ -569,10 +621,7 @@ struct ShBuiltInResources
     int ANDROID_extension_pack_es31a;
     int KHR_blend_equation_advanced;
 
-    // Set to 1 to enable replacing GL_EXT_draw_buffers #extension directives
-    // with GL_NV_draw_buffers in ESSL output. This flag can be used to emulate
-    // EXT_draw_buffers by using it in combination with GLES3.0 glDrawBuffers
-    // function. This applies to Tegra K1 devices.
+    // Unused, kept temporarily while Chromium's gles2_cmd_decoder still sets it.
     int NV_draw_buffers;
 
     // Unused, highp support is always assumed.
@@ -610,6 +659,10 @@ struct ShBuiltInResources
 
     // The maximum depth of certain nestable statements (while, switch);
     int MaxStatementDepth;
+
+    // The maximum number of control-flow branches targeting a single loop, switch, or function
+    // merge point.
+    unsigned int MaxControlFlowMergeBranches;
 
     // The maximum depth a call stack can be.
     int MaxCallStackDepth;
@@ -767,12 +820,15 @@ using BinaryBlob       = std::vector<uint32_t>;
 using ShaderBinaryBlob = std::vector<uint8_t>;
 
 //
-// Driver must call this first, once, before doing any other compiler operations.
+// Driver must call this first before doing any other compiler operations.
+// Thread-safe and reference-counted; each successful call should be matched by
+// a call to Finalize().
 // If the function succeeds, the return value is true, else false.
 //
 bool Initialize();
 //
-// Driver should call this at shutdown.
+// Driver should call this at shutdown to release its initialization reference.
+// Global state is freed when the last active reference is released.
 // If the function succeeds, the return value is true, else false.
 //
 bool Finalize();
@@ -935,6 +991,8 @@ const std::set<std::string> *GetUsedImage2DFunctionNames(const ShHandle handle);
 
 uint8_t GetClipDistanceArraySize(const ShHandle handle);
 uint8_t GetCullDistanceArraySize(const ShHandle handle);
+uint8_t GetInputClipDistanceArraySize(const ShHandle handle);
+uint8_t GetInputCullDistanceArraySize(const ShHandle handle);
 GLenum GetGeometryShaderInputPrimitiveType(const ShHandle handle);
 GLenum GetGeometryShaderOutputPrimitiveType(const ShHandle handle);
 int GetGeometryShaderInvocations(const ShHandle handle);
@@ -995,6 +1053,11 @@ enum class MetadataFlags
 // If samplers are extracted from structs, their names will be <prefix><N>, where <N> is a
 // zero-based index assigned in DFS-order of declaration.
 extern const char kExtractedSamplerNamePrefix[];
+
+// In GLSL and ESSL output, samplers extracted from structs are instead named after a hash of the
+// path to the sampler, given as the uniform and field names separated by '.' (such as
+// "uniformName.fieldName.samplerFieldName", without array subscripts).  Returns that name.
+std::string GetExtractedSamplerNameFromPath(const std::string &samplerPath);
 
 namespace vk
 {
@@ -1158,7 +1221,10 @@ enum ReservedIds
 // - 1 bit for whether depth should be transformed to Vulkan clip space
 // - 1 bit for whether alpha to coverage is enabled
 // - 1 bit for whether the framebuffer is layered
-// - 9 bits unused
+// - 2 bits for the last pre-rasterization shader stage
+// - 4 bits for the samples that sample coverage leaves covered, only filled by the WebGPU backend,
+//   which supports at most 4 samples
+// - 3 bits unused
 constexpr uint32_t kDriverUniformsMiscSwapXYMask                  = 0x1;
 constexpr uint32_t kDriverUniformsMiscAdvancedBlendEquationOffset = 1;
 constexpr uint32_t kDriverUniformsMiscAdvancedBlendEquationMask   = 0x1F;
@@ -1172,6 +1238,22 @@ constexpr uint32_t kDriverUniformsMiscAlphaToCoverageOffset       = 21;
 constexpr uint32_t kDriverUniformsMiscAlphaToCoverageMask         = 0x1;
 constexpr uint32_t kDriverUniformsMiscLayeredFramebufferOffset    = 22;
 constexpr uint32_t kDriverUniformsMiscLayeredFramebufferMask      = 0x1;
+constexpr uint32_t kDriverUniformsMiscLastPreRasterizationStageOffset = 23;
+constexpr uint32_t kDriverUniformsMiscLastPreRasterizationStageMask   = 0x3;
+constexpr uint32_t kDriverUniformsMiscSampleCoverageMaskOffset        = 25;
+constexpr uint32_t kDriverUniformsMiscSampleCoverageMaskMask          = 0xF;
+
+// Values of the last pre-rasterization stage field of the driver uniform's misc field.  Only the
+// gl_ClipDistance output of the last pre-rasterization stage is clipped against; the values written
+// by the earlier stages are only observable by the following stages (through gl_in).  The vertex
+// and tessellation evaluation shaders use this to zero out the disabled clip distances only when
+// they are the last stage.
+enum class LastPreRasterizationStage : uint32_t
+{
+    Vertex                 = 0,
+    TessellationEvaluation = 1,
+    Geometry               = 2,
+};
 }  // namespace vk
 
 namespace mtl
@@ -1185,15 +1267,8 @@ extern const char kRasterizerDiscardEnabledConstName[];
 // Specialization constant to enable depth write in fragment shaders.
 extern const char kDepthWriteEnabledConstName[];
 
-// Specialization constant to enable alpha to coverage.
-extern const char kEmulateAlphaToCoverageConstName[];
-
-// Specialization constant to write helper sample mask output.
-extern const char kWriteHelperSampleMaskConstName[];
-extern const char kUseBarycentricCoordinatesForHelperInvocationsConstName[];
-
 // Specialization constant to enable sample mask output.
-extern const char kSampleMaskWriteEnabledConstName[];
+extern const char kCoverageMaskEnabledConstName[];
 }  // namespace mtl
 
 }  // namespace sh

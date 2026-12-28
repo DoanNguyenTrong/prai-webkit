@@ -30,17 +30,17 @@
 #import "WKWebViewInternal.h"
 #import "_WKTextExtractionInternal.h"
 #import <WebCore/TextExtraction.h>
+#import <wtf/Borrow.h>
 #import <wtf/Box.h>
 #import <wtf/CallbackAggregator.h>
+#import <wtf/cf/VectorCF.h>
 #import <wtf/cocoa/TypeCastsCocoa.h>
 #import <wtf/cocoa/VectorCocoa.h>
 
 namespace WebKit {
 using namespace WebCore;
 
-#if USE(APPLE_INTERNAL_SDK) || (!PLATFORM(WATCHOS) && !PLATFORM(APPLETV))
-
-inline static WKTextExtractionContainer NODELETE containerType(TextExtraction::ContainerType type)
+NODELETE inline static WKTextExtractionContainer containerType(TextExtraction::ContainerType type)
 {
     switch (type) {
     case TextExtraction::ContainerType::ViewportConstrained:
@@ -67,12 +67,15 @@ inline static WKTextExtractionContainer NODELETE containerType(TextExtraction::C
         return WKTextExtractionContainerSuperscript;
     case TextExtraction::ContainerType::Strikethrough:
         return WKTextExtractionContainerStrikethrough;
+    case TextExtraction::ContainerType::Table:
+    case TextExtraction::ContainerType::TableCaption:
+    case TextExtraction::ContainerType::TableRow:
     case TextExtraction::ContainerType::Generic:
         return WKTextExtractionContainerGeneric;
     }
 }
 
-static WKTextExtractionEventListenerTypes NODELETE eventListenerTypes(OptionSet<TextExtraction::EventListenerCategory> eventListeners)
+NODELETE static WKTextExtractionEventListenerTypes eventListenerTypes(OptionSet<TextExtraction::EventListenerCategory> eventListeners)
 {
     WKTextExtractionEventListenerTypes result = WKTextExtractionEventListenerTypeNone;
     if (eventListeners.contains(TextExtraction::EventListenerCategory::Click))
@@ -107,7 +110,7 @@ inline static RetainPtr<WKTextExtractionItem> createItemWithChildren(const TextE
 
     RetainPtr accessibilityRole = item.accessibilityRole.createNSString();
     RetainPtr ariaAttributes = adoptNS([[NSMutableDictionary alloc] initWithCapacity:item.ariaAttributes.size()]);
-    for (auto& [attribute, value] : item.ariaAttributes)
+    for (auto& [attribute, value] : borrow(item.ariaAttributes))
         [ariaAttributes setObject:value.createNSString().get() forKey:attribute.createNSString().get()];
 
     return WTF::switchOn(item.data,
@@ -158,6 +161,10 @@ inline static RetainPtr<WKTextExtractionItem> createItemWithChildren(const TextE
             }
             return adoptNS([[WKTextExtractionScrollableItem alloc]
                 initWithContentSize:data.contentSize
+                visibleSize:data.visibleSize
+                contentOffset:data.scrollOffset
+                canScrollHorizontally:data.canScrollHorizontally
+                canScrollVertically:data.canScrollVertically
                 rectInWebView:rectInWebView
                 children:children
                 eventListeners:eventListeners
@@ -218,6 +225,8 @@ inline static RetainPtr<WKTextExtractionItem> createItemWithChildren(const TextE
                 isReadonly:data.isReadonly
                 isDisabled:data.isDisabled
                 isChecked:data.isChecked
+                isIndeterminate:data.isIndeterminate
+                isSwitch:data.isSwitch
                 rectInWebView:rectInWebView
                 children:children
                 eventListeners:eventListeners
@@ -243,6 +252,24 @@ inline static RetainPtr<WKTextExtractionItem> createItemWithChildren(const TextE
                 ariaAttributes:ariaAttributes.get()
                 accessibilityRole:accessibilityRole.get()
                 nodeIdentifier:nodeIdentifier.get()]);
+        }, [&](const TextExtraction::MediaItemData& data) -> RetainPtr<WKTextExtractionItem> {
+            return adoptNS([[WKTextExtractionContainerItem alloc]
+                initWithContainer:data.type == TextExtraction::MediaType::Video ? WKTextExtractionContainerVideo : WKTextExtractionContainerAudio
+                rectInWebView:rectInWebView
+                children:children
+                eventListeners:eventListeners
+                ariaAttributes:ariaAttributes.get()
+                accessibilityRole:accessibilityRole.get()
+                nodeIdentifier:nodeIdentifier.get()]);
+        }, [&](const TextExtraction::TableCellData&) -> RetainPtr<WKTextExtractionItem> {
+            return adoptNS([[WKTextExtractionContainerItem alloc]
+                initWithContainer:WKTextExtractionContainerGeneric
+                rectInWebView:rectInWebView
+                children:children
+                eventListeners:eventListeners
+                ariaAttributes:ariaAttributes
+                accessibilityRole:accessibilityRole
+                nodeIdentifier:nodeIdentifier]);
         }, [&](TextExtraction::ContainerType type) -> RetainPtr<WKTextExtractionItem> {
             return adoptNS([[WKTextExtractionContainerItem alloc]
                 initWithContainer:containerType(type)
@@ -285,7 +312,8 @@ void requestTextExtractionFilterRuleData(CompletionHandler<void(Vector<TextExtra
         }
 
         HashMap<String, TextExtraction::FilterRuleData> allData;
-        for (NSString *nsKeyIdentifier : data) {
+        // FIXME: Remove the suppression once https://github.com/llvm/llvm-project/pull/230818 is deployed (rdar://189710680).
+        for (SUPPRESS_UNRETAINED_LOCAL NSString *nsKeyIdentifier : data) {
             auto keyIdentifier = String { nsKeyIdentifier };
             auto keyIdentifierComponents = keyIdentifier.split('/');
             if (keyIdentifierComponents.size() != 2)
@@ -324,7 +352,7 @@ void requestTextExtractionFilterRuleData(CompletionHandler<void(Vector<TextExtra
             }
         }
 
-        for (auto& [ruleName, ruleData] : allData)
+        for (auto& [ruleName, ruleData] : borrow(allData))
             ruleData.name = ruleName;
 
         completion(copyToVector(allData.values()));
@@ -333,8 +361,6 @@ void requestTextExtractionFilterRuleData(CompletionHandler<void(Vector<TextExtra
     completion({ });
 #endif
 }
-
-#endif // USE(APPLE_INTERNAL_SDK) || (!PLATFORM(WATCHOS) && !PLATFORM(APPLETV))
 
 #if ENABLE(TEXT_EXTRACTION_FILTER)
 
@@ -355,29 +381,34 @@ std::optional<double> computeSimilarity(NSString *stringA, NSString *stringB, un
     if (!lengthA || !lengthB)
         return 0;
 
-    Vector<Vector<size_t>> matrix(FillWith { }, lengthA + 1, Vector<size_t>(FillWith { }, lengthB + 1, 0));
+    Vector<char16_t> charactersA(lengthA);
+    CFStringCopyCharactersSpan(bridge_cast(stringA), borrow(charactersA)->mutableSpan());
+    Vector<char16_t> charactersB(lengthB);
+    CFStringCopyCharactersSpan(bridge_cast(stringB), borrow(charactersB)->mutableSpan());
 
-    for (size_t i = 0; i <= lengthA; i++)
-        matrix[i][0] = i;
-
-    for (size_t j = 0; j <= lengthB; j++)
-        matrix[0][j] = j;
-
-    for (size_t i = 1; i <= lengthA; i++) {
-        auto characterA = [stringA characterAtIndex:i - 1];
-        for (size_t j = 1; j <= lengthB; j++) {
-            auto characterB = [stringB characterAtIndex:j - 1];
-
-            auto cost = (characterA == characterB) ? 0 : 1;
-            auto deletion = matrix[i - 1][j] + 1;
-            auto insertion = matrix[i][j - 1] + 1;
-            auto substitution = matrix[i - 1][j - 1] + cost;
-
-            matrix[i][j] = std::min({ deletion, insertion, substitution });
-        }
+    if (lengthA < lengthB) {
+        std::swap(charactersA, charactersB);
+        std::swap(lengthA, lengthB);
     }
 
-    return 1.0 - (matrix[lengthA][lengthB] / maxLength);
+    auto previousRow = std::views::iota(0uz, lengthB + 1) | rangeTo<Vector<size_t>>();
+    Vector<size_t> currentRow(lengthB + 1);
+
+    for (size_t i = 1; i <= lengthA; i++) {
+        currentRow[0] = i;
+        auto characterA = charactersA[i - 1];
+        for (size_t j = 1; j <= lengthB; j++) {
+            auto cost = (characterA == charactersB[j - 1]) ? 0 : 1;
+            auto deletion = previousRow[j] + 1;
+            auto insertion = currentRow[j - 1] + 1;
+            auto substitution = previousRow[j - 1] + cost;
+
+            currentRow[j] = std::min({ deletion, insertion, substitution });
+        }
+        std::swap(previousRow, currentRow);
+    }
+
+    return 1.0 - (previousRow[lengthB] / maxLength);
 }
 
 #endif // ENABLE(TEXT_EXTRACTION_FILTER)

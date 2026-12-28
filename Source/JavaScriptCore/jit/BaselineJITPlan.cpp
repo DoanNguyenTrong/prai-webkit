@@ -35,17 +35,14 @@ namespace JSC {
 
 BaselineJITPlan::BaselineJITPlan(CodeBlock* codeBlock)
     : JITPlan(JITCompilationMode::Baseline, codeBlock)
+    , m_predictedCodeSize(JIT::predictedCodeSizeToReserve(codeBlock))
 {
     JIT::doMainThreadPreparationBeforeCompile(codeBlock->vm());
 }
 
 auto BaselineJITPlan::compileInThreadImpl(JITCompilationEffort effort) -> CompilationPath
 {
-    {
-        ConcurrentJSLocker locker(m_codeBlock->valueProfileLock());
-        m_codeBlock->updateAllNonLazyValueProfilePredictions(locker);
-        m_codeBlock->updateAllLazyValueProfilePredictions(locker);
-    }
+    m_codeBlock->updatePredictionsConcurrently();
 
     // BaselineJITPlan can keep underlying CodeBlock alive while running.
     // So we do not need to suspend this compilation thread while running GC.
@@ -55,13 +52,9 @@ auto BaselineJITPlan::compileInThreadImpl(JITCompilationEffort effort) -> Compil
         safepoint.begin(false);
 
         if (Options::useLOLJIT()) {
-#if USE(JSVALUE64)
             LOL::LOLJIT jit(*m_vm, *this, m_codeBlock);
             auto jitCode = jit.compileAndLinkWithoutFinalizing(effort);
             m_jitCode = WTF::move(jitCode);
-#else
-            RELEASE_ASSERT_NOT_REACHED();
-#endif
         } else {
             JIT jit(*m_vm, *this, m_codeBlock);
             auto jitCode = jit.compileAndLinkWithoutFinalizing(effort);
@@ -88,6 +81,12 @@ size_t BaselineJITPlan::codeSize() const
     if (m_jitCode)
         return m_jitCode->size();
     return 0;
+}
+
+void BaselineJITPlan::notifyReady()
+{
+    Base::notifyReady();
+    m_codeBlock->unlinkedCodeBlock()->llintExecuteCounter().forceSlowPathConcurrently();
 }
 
 bool BaselineJITPlan::isKnownToBeLiveAfterGC()
@@ -118,7 +117,8 @@ CompilationResult BaselineJITPlan::finalize()
         WTF::crossModifyingCodeFence();
         dataLogLnIf(Options::verboseOSR(), "    JIT compilation successful.");
         m_codeBlock->ownerExecutable()->installCode(m_codeBlock);
-        m_codeBlock->jitSoon();
+        // Frames still in LLInt (entered before the install, or arriving via OSR exit) should switch at their next check.
+        m_codeBlock->jitNextInvocation();
         break;
     default:
         RELEASE_ASSERT_NOT_REACHED();

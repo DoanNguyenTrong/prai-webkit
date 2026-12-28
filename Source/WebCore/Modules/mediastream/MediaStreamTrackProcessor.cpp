@@ -38,6 +38,7 @@
 #include "OffscreenCanvas.h"
 #include "ReadableStream.h"
 #include "SVGImageElement.h"
+#include "Settings.h"
 #include <JavaScriptCore/HeapCellInlines.h>
 #include <wtf/Scope.h>
 #include <wtf/Seconds.h>
@@ -95,7 +96,7 @@ ExceptionOr<Ref<ReadableStream>> MediaStreamTrackProcessor::readable(JSC::JSGlob
             m_readableStreamSource->setAsCancelled();
             return readableOrException.releaseException();
         }
-        m_readable = readableOrException.releaseReturnValue();
+        lazyInitialize(m_readable, readableOrException.releaseReturnValue());
         if (!m_isTrackEnded)
             Ref { *m_videoFrameObserverWrapper }->start();
     }
@@ -145,8 +146,9 @@ void MediaStreamTrackProcessor::trackEnded()
         m_readableStreamSource->trackEnded();
 }
 
-Ref<MediaStreamTrackProcessor::VideoFrameObserverWrapper> MediaStreamTrackProcessor::VideoFrameObserverWrapper::create(ScriptExecutionContextIdentifier identifier, MediaStreamTrackProcessor& processor, Ref<RealtimeMediaSource>&& source, unsigned short maxVideoFramesCount)
+Ref<MediaStreamTrackProcessor::VideoFrameObserverWrapper> MediaStreamTrackProcessor::VideoFrameObserverWrapper::create(ScriptExecutionContextIdentifier identifier, MediaStreamTrackProcessor& processor, Ref<RealtimeMediaSource>&& sourceMoveIn, unsigned short maxVideoFramesCount)
 {
+    Ref source = WTF::move(sourceMoveIn);
 #if PLATFORM(COCOA)
     if (source->deviceType() == CaptureDevice::DeviceType::Camera)
         maxVideoFramesCount = 1;
@@ -182,14 +184,14 @@ void MediaStreamTrackProcessor::VideoFrameObserver::start()
 {
     assertIsMainThread();
     m_isStarted = true;
-    protect(m_realtimeVideoSource)->addVideoFrameObserver(*this);
+    m_realtimeVideoSource->addVideoFrameObserver(*this);
 }
 
 MediaStreamTrackProcessor::VideoFrameObserver::~VideoFrameObserver()
 {
     assertIsMainThread();
     if (m_isStarted)
-        protect(m_realtimeVideoSource)->removeVideoFrameObserver(*this);
+        m_realtimeVideoSource->removeVideoFrameObserver(*this);
 }
 
 RefPtr<WebCodecsVideoFrame> MediaStreamTrackProcessor::VideoFrameObserver::takeVideoFrame(ScriptExecutionContext& context)
@@ -206,12 +208,17 @@ RefPtr<WebCodecsVideoFrame> MediaStreamTrackProcessor::VideoFrameObserver::takeV
     }
 
     WebCodecsVideoFrame::BufferInit init {
-        .format = convertVideoFramePixelFormat(videoFrame->pixelFormat()),
+        .format = WebCodecsVideoFrame::videoPixelFormatForContext(context, *videoFrame),
         .codedWidth = static_cast<size_t>(videoFrame->presentationSize().width()),
         .codedHeight = static_cast<size_t>(videoFrame->presentationSize().height()),
         .timestamp = Seconds(videoFrame->presentationTime().toDouble()).microsecondsAs<int64_t>(),
         .colorSpace = videoFrame->colorSpace()
     };
+
+    if (context.settingsValues().webCodecsVideoFrameRotationEnabled && videoFrame->has90DegreeRotation()) {
+        init.displayWidth = init.codedHeight;
+        init.displayHeight = init.codedWidth;
+    }
 
     return WebCodecsVideoFrame::create(context, videoFrame.releaseNonNull(), WTF::move(init));
 }

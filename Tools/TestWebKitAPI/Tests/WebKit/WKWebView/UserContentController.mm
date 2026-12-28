@@ -25,7 +25,6 @@
 
 #import "config.h"
 
-#import "Helpers/DeprecatedGlobalValues.h"
 #import "Helpers/PlatformUtilities.h"
 #import "Helpers/Test.h"
 #import "TestInputDelegate.h"
@@ -49,6 +48,7 @@
 #import <WebKit/WKWebViewConfigurationPrivate.h>
 #import <WebKit/WKWebViewPrivate.h>
 #import <WebKit/WKWebViewPrivateForTesting.h>
+#import <WebKit/WKWebsiteDataStorePrivate.h>
 #import <WebKit/WebKit.h>
 #import <WebKit/_WKContentWorldConfiguration.h>
 #import <WebKit/_WKFrameTreeNode.h>
@@ -56,9 +56,12 @@
 #import <WebKit/_WKProcessPoolConfiguration.h>
 #import <WebKit/_WKUserContentWorld.h>
 #import <WebKit/_WKUserStyleSheet.h>
+#import <WebKit/_WKWebsiteDataStoreConfiguration.h>
 #import <wtf/RetainPtr.h>
+#import <wtf/Scope.h>
 #import <wtf/Vector.h>
 #import <wtf/WeakObjCPtr.h>
+#import <wtf/cocoa/RuntimeApplicationChecksCocoa.h>
 
 #if PLATFORM(IOS)
 #import <WebKitLegacy/WebEvent.h>
@@ -98,14 +101,23 @@ static bool isDoneWithFormSubmission;
 static Vector<RetainPtr<WKScriptMessage>> scriptMessagesVector;
 
 @interface ScriptMessageHandler : NSObject <WKScriptMessageHandler>
+- (void)waitForReceivedMessage;
 @end
 
-@implementation ScriptMessageHandler
+@implementation ScriptMessageHandler {
+    bool _receivedScriptMessage;
+}
 
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message
 {
-    receivedScriptMessage = true;
+    _receivedScriptMessage = true;
     scriptMessagesVector.append(message);
+}
+
+- (void)waitForReceivedMessage
+{
+    TestWebKitAPI::Util::run(&_receivedScriptMessage);
+    _receivedScriptMessage = false;
 }
 
 @end
@@ -113,7 +125,6 @@ static Vector<RetainPtr<WKScriptMessage>> scriptMessagesVector;
 TEST(WKUserContentController, ScriptMessageHandlerBasicPost)
 {
     scriptMessagesVector.clear();
-    receivedScriptMessage = false;
 
     RetainPtr<ScriptMessageHandler> handler = adoptNS([[ScriptMessageHandler alloc] init]);
     RetainPtr<WKWebViewConfiguration> configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -128,8 +139,7 @@ TEST(WKUserContentController, ScriptMessageHandlerBasicPost)
 
     [webView evaluateJavaScript:@"window.webkit.messageHandlers.testHandler.postMessage('Hello')" completionHandler:nil];
 
-    TestWebKitAPI::Util::run(&receivedScriptMessage);
-    receivedScriptMessage = false;
+    [handler waitForReceivedMessage];
 
     EXPECT_WK_STREQ(@"Hello", (NSString *)[scriptMessagesVector[0] body]);
 }
@@ -137,7 +147,6 @@ TEST(WKUserContentController, ScriptMessageHandlerBasicPost)
 TEST(WKUserContentController, ScriptMessageHandlerBasicPostIsolatedWorld)
 {
     scriptMessagesVector.clear();
-    receivedScriptMessage = false;
 
     RetainPtr<WKContentWorld> world = [WKContentWorld worldWithName:@"TestWorld"];
 
@@ -158,8 +167,7 @@ TEST(WKUserContentController, ScriptMessageHandlerBasicPostIsolatedWorld)
     isDoneWithNavigation = false;
     [webView loadRequest:request];
 
-    TestWebKitAPI::Util::run(&receivedScriptMessage);
-    receivedScriptMessage = false;
+    [handler waitForReceivedMessage];
 
     EXPECT_WK_STREQ(@"Hello", (NSString *)[scriptMessagesVector[0] body]);
 
@@ -189,7 +197,6 @@ TEST(WKUserContentController, ScriptMessageHandlerBasicPostIsolatedWorld)
 TEST(WKUserContentController, ScriptMessageHandlerBasicRemove)
 {
     scriptMessagesVector.clear();
-    receivedScriptMessage = false;
 
     RetainPtr<ScriptMessageHandler> handler = adoptNS([[ScriptMessageHandler alloc] init]);
     RetainPtr<WKWebViewConfiguration> configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -212,8 +219,7 @@ TEST(WKUserContentController, ScriptMessageHandlerBasicRemove)
          "    window.webkit.messageHandlers.handlerToPost.postMessage('FAIL');"
          "}" completionHandler:nil];
 
-    TestWebKitAPI::Util::run(&receivedScriptMessage);
-    receivedScriptMessage = false;
+    [handler waitForReceivedMessage];
 
     EXPECT_WK_STREQ(@"PASS", (NSString *)[scriptMessagesVector[0] body]);
 
@@ -227,16 +233,13 @@ TEST(WKUserContentController, ScriptMessageHandlerBasicRemove)
          "    window.webkit.messageHandlers.handlerToPost.postMessage('PASS');"
          "}" completionHandler:nil];
 
-    TestWebKitAPI::Util::run(&receivedScriptMessage);
-    receivedScriptMessage = false;
+    [handler waitForReceivedMessage];
 
     EXPECT_WK_STREQ(@"PASS", (NSString *)[scriptMessagesVector[0] body]);
 }
 
 TEST(WKUserContentController, ScriptMessageHandlerCallRemovedHandler)
 {
-    receivedScriptMessage = false;
-
     RetainPtr<ScriptMessageHandler> handler = adoptNS([[ScriptMessageHandler alloc] init]);
     RetainPtr<WKWebViewConfiguration> configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
     RetainPtr<WKUserContentController> userContentController = [configuration userContentController];
@@ -264,18 +267,14 @@ TEST(WKUserContentController, ScriptMessageHandlerCallRemovedHandler)
     }];
 
     TestWebKitAPI::Util::run(&done);
-    receivedScriptMessage = false;
 }
 
-static RetainPtr<WKWebView> webViewForScriptMessageHandlerMultipleHandlerRemovalTest(WKWebViewConfiguration *configuration)
+static RetainPtr<WKWebView> webViewForScriptMessageHandlerMultipleHandlerRemovalTest(WKWebViewConfiguration *configuration, ScriptMessageHandler *handler)
 {
-    receivedScriptMessage = false;
-
-    RetainPtr<ScriptMessageHandler> handler = adoptNS([[ScriptMessageHandler alloc] init]);
     RetainPtr<WKWebViewConfiguration> configurationCopy = adoptNS([configuration copy]);
     [configurationCopy setUserContentController:adoptNS([[WKUserContentController alloc] init]).get()];
-    [[configurationCopy userContentController] addScriptMessageHandler:handler.get() name:@"handlerToRemove"];
-    [[configurationCopy userContentController] addScriptMessageHandler:handler.get() name:@"handlerToPost"];
+    [[configurationCopy userContentController] addScriptMessageHandler:handler name:@"handlerToRemove"];
+    [[configurationCopy userContentController] addScriptMessageHandler:handler name:@"handlerToPost"];
     RetainPtr<WKWebView> webView = adoptNS([[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configurationCopy.get()]);
     NSURLRequest *request = [NSURLRequest requestWithURL:[NSBundle.test_resourcesBundle URLForResource:@"simple" withExtension:@"html"]];
     [webView loadRequest:request];
@@ -287,14 +286,15 @@ static RetainPtr<WKWebView> webViewForScriptMessageHandlerMultipleHandlerRemoval
 TEST(WKUserContentController, ScriptMessageHandlerMultipleHandlerRemoval)
 {
     scriptMessagesVector.clear();
-    receivedScriptMessage = false;
 
     RetainPtr<WKWebViewConfiguration> configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
     RetainPtr<_WKProcessPoolConfiguration> processPoolConfiguration = adoptNS([[_WKProcessPoolConfiguration alloc] init]);
     [configuration setProcessPool:adoptNS([[WKProcessPool alloc] _initWithConfiguration:processPoolConfiguration.get()]).get()];
 
-    RetainPtr<WKWebView> webView = webViewForScriptMessageHandlerMultipleHandlerRemovalTest(configuration.get());
-    RetainPtr<WKWebView> webView2 = webViewForScriptMessageHandlerMultipleHandlerRemovalTest(configuration.get());
+    RetainPtr<ScriptMessageHandler> handler = adoptNS([[ScriptMessageHandler alloc] init]);
+    RetainPtr<ScriptMessageHandler> handler2 = adoptNS([[ScriptMessageHandler alloc] init]);
+    RetainPtr<WKWebView> webView = webViewForScriptMessageHandlerMultipleHandlerRemovalTest(configuration.get(), handler.get());
+    RetainPtr<WKWebView> webView2 = webViewForScriptMessageHandlerMultipleHandlerRemovalTest(configuration.get(), handler2.get());
 
     [[[webView configuration] userContentController] removeScriptMessageHandlerForName:@"handlerToRemove"];
     [[[webView2 configuration] userContentController] removeScriptMessageHandlerForName:@"handlerToRemove"];
@@ -306,8 +306,7 @@ TEST(WKUserContentController, ScriptMessageHandlerMultipleHandlerRemoval)
      "    window.webkit.messageHandlers.handlerToPost.postMessage('PASS');"
      "}" completionHandler:nil];
 
-    TestWebKitAPI::Util::run(&receivedScriptMessage);
-    receivedScriptMessage = false;
+    [handler waitForReceivedMessage];
 
     EXPECT_WK_STREQ(@"PASS", (NSString *)[scriptMessagesVector[0] body]);
 }
@@ -316,7 +315,6 @@ TEST(WKUserContentController, ScriptMessageHandlerMultipleHandlerRemoval)
 TEST(WKUserContentController, ScriptMessageHandlerWithNavigation)
 {
     scriptMessagesVector.clear();
-    receivedScriptMessage = false;
 
     RetainPtr<ScriptMessageHandler> handler = adoptNS([[ScriptMessageHandler alloc] init]);
     RetainPtr<WKWebViewConfiguration> configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -330,18 +328,16 @@ TEST(WKUserContentController, ScriptMessageHandlerWithNavigation)
 
     [webView evaluateJavaScript:@"window.webkit.messageHandlers.testHandler.postMessage('First Message')" completionHandler:nil];
 
-    TestWebKitAPI::Util::run(&receivedScriptMessage);
+    [handler waitForReceivedMessage];
 
     EXPECT_WK_STREQ(@"First Message", (NSString *)[scriptMessagesVector[0] body]);
-    
-    receivedScriptMessage = false;
 
     [webView loadRequest:request];
     [webView _test_waitForDidFinishNavigation];
 
     [webView evaluateJavaScript:@"window.webkit.messageHandlers.testHandler.postMessage('Second Message')" completionHandler:nil];
 
-    TestWebKitAPI::Util::run(&receivedScriptMessage);
+    [handler waitForReceivedMessage];
 
     EXPECT_WK_STREQ(@"Second Message", (NSString *)[scriptMessagesVector[1] body]);
 }
@@ -350,7 +346,6 @@ TEST(WKUserContentController, ScriptMessageHandlerWithNavigation)
 TEST(WKUserContentController, ScriptMessageHandlerReplaceWithSameName)
 {
     scriptMessagesVector.clear();
-    receivedScriptMessage = false;
 
     RetainPtr<ScriptMessageHandler> handler = adoptNS([[ScriptMessageHandler alloc] init]);
     RetainPtr<WKWebViewConfiguration> configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
@@ -367,8 +362,7 @@ TEST(WKUserContentController, ScriptMessageHandlerReplaceWithSameName)
     // Test that handlerToReplace was succesfully added.
     [webView evaluateJavaScript:@"window.webkit.messageHandlers.handlerToReplace.postMessage('PASS1');" completionHandler:nil];
 
-    TestWebKitAPI::Util::run(&receivedScriptMessage);
-    receivedScriptMessage = false;
+    [handler waitForReceivedMessage];
 
     EXPECT_WK_STREQ(@"PASS1", (NSString *)[scriptMessagesVector[0] body]);
 
@@ -378,8 +372,7 @@ TEST(WKUserContentController, ScriptMessageHandlerReplaceWithSameName)
     // Test that handlerToReplace still works.
     [webView evaluateJavaScript:@"window.webkit.messageHandlers.handlerToReplace.postMessage('PASS2');" completionHandler:nil];
 
-    TestWebKitAPI::Util::run(&receivedScriptMessage);
-    receivedScriptMessage = false;
+    [handler waitForReceivedMessage];
 
     EXPECT_WK_STREQ(@"PASS2", (NSString *)[scriptMessagesVector[1] body]);
 }
@@ -876,12 +869,10 @@ TEST(WKUserContentController, UserScriptRemoveAllByNormalWorld)
     EXPECT_EQ(userScriptAssociatedWithWorld2.get(), [userContentController userScripts][1]);
 }
 
-static void waitForMessages(size_t expectedCount)
+static void waitForMessages(ScriptMessageHandler *handler, size_t expectedCount)
 {
-    while (scriptMessagesVector.size() < expectedCount) {
-        TestWebKitAPI::Util::run(&receivedScriptMessage);
-        receivedScriptMessage = false;
-    }
+    while (scriptMessagesVector.size() < expectedCount)
+        [handler waitForReceivedMessage];
 }
 
 static void compareMessages(Vector<const char*>&& expectedMessages)
@@ -894,7 +885,6 @@ static void compareMessages(Vector<const char*>&& expectedMessages)
 TEST(WKUserContentController, InjectUserScriptImmediately)
 {
     scriptMessagesVector.clear();
-    receivedScriptMessage = false;
 
     RetainPtr handler = adoptNS([[ScriptMessageHandler alloc] init]);
     RetainPtr startAllFrames = adoptNS([[WKUserScript alloc] initWithSource:@"window.webkit.messageHandlers.testHandler.postMessage('start all')" injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]);
@@ -914,15 +904,75 @@ TEST(WKUserContentController, InjectUserScriptImmediately)
     [webView loadRequest:request];
     TestWebKitAPI::Util::run(&isDoneWithNavigation);
 
-    receivedScriptMessage = false;
     [[configuration userContentController] _addUserScriptImmediately:startAllFrames.get()];
     // simple-iframe.html has a main frame and one iframe.
-    waitForMessages(2);
+    waitForMessages(handler.get(), 2);
     [[configuration userContentController] _addUserScriptImmediately:endMainFrameOnly.get()];
-    waitForMessages(3);
+    waitForMessages(handler.get(), 3);
     [webView reload];
-    waitForMessages(6);
+    waitForMessages(handler.get(), 6);
     compareMessages({"start all", "start all", "end main", "start all", "end main", "start all"});
+}
+
+TEST(WKUserContentController, UserScriptWithNullSource)
+{
+    // TestWebKitAPI enables user script interning by default, which turns a null source into an empty one.
+    WTF::disableAllSDKAlignedBehaviors();
+    auto restoreBehaviors = makeScopeExit([] {
+        WTF::enableAllSDKAlignedBehaviors();
+    });
+
+    NSString *nullSource = nil;
+    RetainPtr nullSourceScript = adoptNS([[WKUserScript alloc] initWithSource:nullSource injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]);
+    RetainPtr emptySourceScript = adoptNS([[WKUserScript alloc] initWithSource:@"" injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]);
+    RetainPtr markerScript = adoptNS([[WKUserScript alloc] initWithSource:@"window.userScriptMarker = 'ran'" injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]);
+
+    RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    [configuration setProcessPool:adoptNS([[WKProcessPool alloc] init]).get()];
+    [[configuration userContentController] addUserScript:nullSourceScript.get()];
+    [[configuration userContentController] addUserScript:emptySourceScript.get()];
+    [[configuration userContentController] addUserScript:markerScript.get()];
+
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+
+    __block bool finishedOrTerminated = false;
+    __block bool terminated = false;
+    RetainPtr delegate = adoptNS([[TestNavigationDelegate alloc] init]);
+    delegate.get().didFinishNavigation = ^(WKWebView *, WKNavigation *) {
+        finishedOrTerminated = true;
+    };
+    delegate.get().webContentProcessDidTerminate = ^(WKWebView *, _WKProcessTerminationReason) {
+        terminated = true;
+        finishedOrTerminated = true;
+    };
+    [webView setNavigationDelegate:delegate.get()];
+
+    [webView loadHTMLString:@"<body>test</body>" baseURL:nil];
+    TestWebKitAPI::Util::run(&finishedOrTerminated);
+
+    EXPECT_FALSE(terminated);
+    EXPECT_WK_STREQ([webView stringByEvaluatingJavaScript:@"window.userScriptMarker"], "ran");
+}
+
+TEST(WKUserContentController, UserScriptWithSameURLAndSourceInjectedOnce)
+{
+    RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    NSURL *scriptURL = [NSURL URLWithString:@"https://example.com/content-script.js"];
+    NSString *source = @"window.injectionCount = (window.injectionCount || 0) + 1;";
+
+    RetainPtr firstScript = adoptNS([[WKUserScript alloc] _initWithSource:source injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO includeMatchPatternStrings:nil excludeMatchPatternStrings:nil associatedURL:scriptURL contentWorld:[WKContentWorld pageWorld]]);
+    RetainPtr duplicateScript = adoptNS([[WKUserScript alloc] _initWithSource:source injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO includeMatchPatternStrings:nil excludeMatchPatternStrings:nil associatedURL:scriptURL contentWorld:[WKContentWorld pageWorld]]);
+    RetainPtr differentSourceScript = adoptNS([[WKUserScript alloc] _initWithSource:@"window.differentSourceMarker = 'ran'" injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO includeMatchPatternStrings:nil excludeMatchPatternStrings:nil associatedURL:scriptURL contentWorld:[WKContentWorld pageWorld]]);
+
+    [[configuration userContentController] addUserScript:firstScript.get()];
+    [[configuration userContentController] addUserScript:duplicateScript.get()];
+    [[configuration userContentController] addUserScript:differentSourceScript.get()];
+
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+    [webView synchronouslyLoadHTMLString:@"<body>test</body>"];
+
+    EXPECT_EQ(1, [[webView objectByEvaluatingJavaScript:@"window.injectionCount"] intValue]);
+    EXPECT_WK_STREQ([webView stringByEvaluatingJavaScript:@"window.differentSourceMarker"], "ran");
 }
 
 TEST(WKUserContentController, AddUserScriptInWorldWithGlobalObjectAvailableInIframe)
@@ -1313,7 +1363,6 @@ TEST(WKUserContentController, AllowAutofill)
 {
     scriptMessagesVector.clear();
     isDoneWithNavigation = false;
-    receivedScriptMessage = false;
 
     RetainPtr contentWorldConfiguration = adoptNS([[_WKContentWorldConfiguration alloc] init]);
     [contentWorldConfiguration setName:@"TestWorldAllowingAutofill1"];
@@ -1338,8 +1387,7 @@ TEST(WKUserContentController, AllowAutofill)
     isDoneWithNavigation = false;
     [webView loadRequest:request.get()];
 
-    TestWebKitAPI::Util::run(&receivedScriptMessage);
-    receivedScriptMessage = false;
+    [handler waitForReceivedMessage];
     EXPECT_WK_STREQ(@"boolean", (NSString *)[scriptMessagesVector[0] body]);
 
     if (!isDoneWithNavigation)
@@ -1436,6 +1484,40 @@ TEST(WKUserContentController, BeforeFocusEvent)
     EXPECT_WK_STREQ([webView _test_waitForAlert], "focus-pass");
 }
 
+TEST(WKUserContentController, AutofillScriptingMarksSiteAsIsolated)
+{
+    RetainPtr storeConfiguration = adoptNS([[_WKWebsiteDataStoreConfiguration alloc] initNonPersistentConfiguration]);
+    storeConfiguration.get().isolatedSiteStoreUserSignalsEnabled = YES;
+    RetainPtr dataStore = adoptNS([[WKWebsiteDataStore alloc] _initWithConfiguration:storeConfiguration.get()]);
+    [dataStore _setHighValueFraudTargetDomainsForTesting:@[]];
+    RetainPtr webViewConfiguration = adoptNS([WKWebViewConfiguration new]);
+    [webViewConfiguration setWebsiteDataStore:dataStore.get()];
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:webViewConfiguration.get()]);
+    RetainPtr configuration = adoptNS([WKContentWorldConfiguration new]);
+    configuration.get().autofillScriptingEnabled = YES;
+    RetainPtr autofillWorld = [WKContentWorld worldWithConfiguration:configuration.get()];
+
+    NSURL *url = [NSURL URLWithString:@"https://example.com/"];
+    [webView synchronouslyLoadHTMLString:@"<input id='password' type='password'>" baseURL:url];
+
+    // Loading the page has already marked the site with Signal::FirstPartyVisit, so check for the
+    // autofill signal rather than mere membership.
+    constexpr NSUInteger autofillSignal = 1 << 0; // IsolatedSiteStore::Signal::Autofill.
+    EXPECT_FALSE([[dataStore _isolatedSiteSignalsForTesting:url] unsignedIntegerValue] & autofillSignal);
+
+    __block bool doneEvaluatingScript = false;
+    [webView evaluateJavaScript:@"document.getElementById('password').value = 'famos'; document.getElementById('password').autofilled = true" inFrame:nil inContentWorld:autofillWorld.get() completionHandler:^(id, NSError *) {
+        doneEvaluatingScript = true;
+    }];
+    TestWebKitAPI::Util::run(&doneEvaluatingScript);
+
+    EXPECT_WK_STREQ("famos", [webView stringByEvaluatingJavaScript:@"document.getElementById('password').value"]);
+
+    EXPECT_TRUE(TestWebKitAPI::Util::waitFor(^{
+        return (bool)([[dataStore _isolatedSiteSignalsForTesting:url] unsignedIntegerValue] & autofillSignal);
+    }));
+}
+
 #endif // PLATFORM(MAC)
 
 TEST(WKUserContentController, BeforeBlurEvent)
@@ -1500,7 +1582,6 @@ TEST(WKUserContentController, DisableAutofillSpellcheck)
 {
     scriptMessagesVector.clear();
     isDoneWithNavigation = false;
-    receivedScriptMessage = false;
 
     RetainPtr contentWorldConfiguration = adoptNS([[_WKContentWorldConfiguration alloc] init]);
     [contentWorldConfiguration setName:@"TestWorldAllowingAutofill2"];
@@ -1530,8 +1611,7 @@ TEST(WKUserContentController, DisableAutofillSpellcheck)
     isDoneWithNavigation = false;
     [webView loadRequest:request.get()];
 
-    TestWebKitAPI::Util::run(&receivedScriptMessage);
-    receivedScriptMessage = false;
+    [handler waitForReceivedMessage];
     EXPECT_WK_STREQ(@"true,false", (NSString *)[scriptMessagesVector[0] body]);
 
     EXPECT_FALSE([[webView objectByEvaluatingJavaScript:@"internals.isSpellcheckDisabledExceptTextReplacement(document.querySelectorAll('input')[0])"] boolValue]);
@@ -1541,12 +1621,13 @@ TEST(WKUserContentController, DisableAutofillSpellcheck)
 #endif
 
 #if PLATFORM(MAC)
-bool didCallDidClickAutoFillButtonWithUserInfo = NO;
-
 @interface AutoFillDelegateForElementUserInfo : NSObject <WKUIDelegatePrivate>
+- (void)waitForAutoFillButtonClick;
 @end
 
-@implementation AutoFillDelegateForElementUserInfo
+@implementation AutoFillDelegateForElementUserInfo {
+    bool _didClickAutoFillButton;
+}
 
 - (void)_webView:(WKWebView *)webView didClickAutoFillButtonWithUserInfo:(id<NSSecureCoding>)userInfo
 {
@@ -1560,7 +1641,12 @@ bool didCallDidClickAutoFillButtonWithUserInfo = NO;
     EXPECT_EQ(array.count, 2UL);
     EXPECT_EQ(((NSNumber *)array[0]).intValue, 1);
     EXPECT_WK_STREQ((NSString *)array[1], @"abc");
-    didCallDidClickAutoFillButtonWithUserInfo = YES;
+    _didClickAutoFillButton = true;
+}
+
+- (void)waitForAutoFillButtonClick
+{
+    TestWebKitAPI::Util::run(&_didClickAutoFillButton);
 }
 
 @end
@@ -1569,7 +1655,6 @@ TEST(WKUserContentController, AllowElementUserInfo)
 {
     scriptMessagesVector.clear();
     isDoneWithNavigation = false;
-    receivedScriptMessage = false;
 
     RetainPtr contentWorldConfiguration = adoptNS([[_WKContentWorldConfiguration alloc] init]);
     [contentWorldConfiguration setName:@"TestWorldAllowingAutofill3"];
@@ -1606,8 +1691,7 @@ TEST(WKUserContentController, AllowElementUserInfo)
     [webView sendClickAtPoint:point];
     [webView waitForNextPresentationUpdate];
 
-    TestWebKitAPI::Util::run(&didCallDidClickAutoFillButtonWithUserInfo);
-    EXPECT_TRUE(didCallDidClickAutoFillButtonWithUserInfo);
+    [uiUelegate waitForAutoFillButtonClick];
     EXPECT_WK_STREQ([webView stringByEvaluatingJavaScript:@"result.textContent"], @"true");
     EXPECT_FALSE([[webView stringByEvaluatingJavaScript:@"didCallMainWorldEventListener"] boolValue]);
     [webView stringByEvaluatingJavaScript:@"input.dispatchEvent(new Event('webkitautofillrequest'))"];
@@ -1618,7 +1702,6 @@ TEST(WKUserContentController, AllowElementUserInfoFromShadowTree)
 {
     scriptMessagesVector.clear();
     isDoneWithNavigation = false;
-    receivedScriptMessage = false;
 
     RetainPtr contentWorldConfiguration = adoptNS([[_WKContentWorldConfiguration alloc] init]);
     [contentWorldConfiguration setName:@"TestWorldAllowingAutofill4"];
@@ -1664,8 +1747,7 @@ TEST(WKUserContentController, AllowElementUserInfoFromShadowTree)
     [webView sendClickAtPoint:point];
     [webView waitForNextPresentationUpdate];
 
-    TestWebKitAPI::Util::run(&didCallDidClickAutoFillButtonWithUserInfo);
-    EXPECT_TRUE(didCallDidClickAutoFillButtonWithUserInfo);
+    [uiUelegate waitForAutoFillButtonClick];
     EXPECT_WK_STREQ([webView stringByEvaluatingJavaScript:@"result.textContent"], @"true");
     EXPECT_FALSE([[webView stringByEvaluatingJavaScript:@"didCallMainWorldEventListener"] boolValue]);
     [webView stringByEvaluatingJavaScript:@"input.dispatchEvent(new Event('webkitautofillrequest'))"];
@@ -1677,7 +1759,6 @@ TEST(WKUserContentController, LastChangeWasUserEdit)
 {
     scriptMessagesVector.clear();
     isDoneWithNavigation = false;
-    receivedScriptMessage = false;
 
     RetainPtr contentWorldConfiguration = adoptNS([[_WKContentWorldConfiguration alloc] init]);
     [contentWorldConfiguration setName:@"TestWorldAllowingAutofill5"];
@@ -1720,7 +1801,6 @@ TEST(WKUserContentController, LastChangeWasUserEditNonAutofillWorld)
 {
     scriptMessagesVector.clear();
     isDoneWithNavigation = false;
-    receivedScriptMessage = false;
 
     RetainPtr contentWorldConfiguration = adoptNS([[_WKContentWorldConfiguration alloc] init]);
     [contentWorldConfiguration setName:@"TestWorldNotAllowingAutofill"];
@@ -1765,7 +1845,6 @@ TEST(WKUserContentController, AllowAccessToClosedShadowRoots)
 {
     scriptMessagesVector.clear();
     isDoneWithNavigation = false;
-    receivedScriptMessage = false;
 
     RetainPtr contentWorldConfiguration = adoptNS([[_WKContentWorldConfiguration alloc] init]);
     [contentWorldConfiguration setName:@"TestWorldAllowingAccessToClosedShadowRoots"];
@@ -1868,7 +1947,6 @@ TEST(WKUserContentController, DisableLegacyBuiltinOverrides)
 {
     scriptMessagesVector.clear();
     isDoneWithNavigation = false;
-    receivedScriptMessage = false;
 
     RetainPtr contentWorldConfiguration = adoptNS([[_WKContentWorldConfiguration alloc] init]);
     [contentWorldConfiguration setName:@"TestWorldDisablingLegacyBuiltinOverrides"];
@@ -2138,6 +2216,7 @@ TEST(WKUserContentController, MessageHandlerInjectsWebKitNamespace)
     EXPECT_FALSE([[webView objectByEvaluatingJavaScript:@"window.webkit.evaluateScript"] boolValue]);
     EXPECT_FALSE([[webView objectByEvaluatingJavaScript:@"window.webkit.createJSHandle"] boolValue]);
     EXPECT_FALSE([[webView objectByEvaluatingJavaScript:@"window.webkit.createNodeSnapshot"] boolValue]);
+    EXPECT_FALSE([[webView objectByEvaluatingJavaScript:@"window.webkit.resolvedFontsForNode"] boolValue]);
 }
 
 TEST(WKUserContentController, PostMessageDuringPageClose)
@@ -2161,4 +2240,126 @@ TEST(WKUserContentController, PostMessageDuringPageClose)
         if (!i)
             [webView _close];
     }
+}
+
+TEST(WKUserContentController, ResolvedFontsAccess)
+{
+    RetainPtr<NSData> ahemData = [NSData dataWithContentsOfURL:[NSBundle.test_resourcesBundle URLForResource:@"Ahem" withExtension:@"ttf"]];
+    EXPECT_NOT_NULL(ahemData.get());
+    RetainPtr<NSString> ahemBase64 = [ahemData.get() base64EncodedStringWithOptions:0];
+
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600)]);
+    RetainPtr<NSString> html = [NSString stringWithFormat:
+        @"<style>"
+        @"@font-face { font-family: 'TestWebFont'; src: url('Ahem.ttf') format('truetype'); }"
+        @"@font-face { font-family: 'DataWebFont'; src: url('data:font/ttf;base64,%@') format('truetype'); }"
+        @"#webfont { font-family: 'TestWebFont'; }"
+        @"#datawebfont { font-family: 'DataWebFont'; }"
+        @"#installed { font-family: 'Helvetica'; }"
+        @"#system { font-family: system-ui; }"
+        @"</style>"
+        @"<h1 id='webfont'>Hello WebFont</h1>"
+        @"<h2 id='datawebfont'>Hello Data WebFont</h2>"
+        @"<p id='installed'>Hello Installed</p>"
+        @"<p id='system'>Hello System</p>",
+        ahemBase64.get()];
+    [webView synchronouslyLoadHTMLString:html.get()];
+
+    // Not exposed to the page world or to private worlds without autofillScriptingEnabled / allowAutofill.
+    EXPECT_FALSE([[webView objectByEvaluatingJavaScript:@"!!(window.webkit && window.webkit.resolvedFontsForNode)"] boolValue]);
+
+    RetainPtr disallowedConfig = adoptNS([WKContentWorldConfiguration new]);
+    RetainPtr<WKContentWorld> disallowedWorld = [WKContentWorld worldWithConfiguration:disallowedConfig.get()];
+    EXPECT_FALSE([[webView objectByEvaluatingJavaScript:@"!!(window.webkit && window.webkit.resolvedFontsForNode)" inFrame:nil inContentWorld:disallowedWorld.get()] boolValue]);
+
+    RetainPtr allowedConfig = adoptNS([WKContentWorldConfiguration new]);
+    allowedConfig.get().autofillScriptingEnabled = YES;
+    RetainPtr<WKContentWorld> allowedWorld = [WKContentWorld worldWithConfiguration:allowedConfig.get()];
+
+    __block bool done = false;
+    NSString *script =
+        @"await document.fonts.load('16px TestWebFont');"
+        @"await document.fonts.load('16px DataWebFont');"
+        @"await document.fonts.ready;"
+        @"const webInfo = window.webkit.resolvedFontsForNode(document.getElementById('webfont'));"
+        @"const dataWebInfo = window.webkit.resolvedFontsForNode(document.getElementById('datawebfont'));"
+        @"const installedInfo = window.webkit.resolvedFontsForNode(document.getElementById('installed'));"
+        @"const systemInfo = window.webkit.resolvedFontsForNode(document.getElementById('system'));"
+        @"const detachedInfo = window.webkit.resolvedFontsForNode(document.createElement('div'));"
+        @"const hasTrueTypeSFNTHeader = buffer => {"
+        @"    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 12)"
+        @"        return false;"
+        @"    const bytes = new Uint8Array(buffer, 0, 4);"
+        @"    return bytes[0] === 0x00 && bytes[1] === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00;"
+        @"};"
+        @"let reloadedWidth = 0;"
+        @"if (dataWebInfo[0]?.data instanceof ArrayBuffer && dataWebInfo[0].data.byteLength > 0) {"
+        @"    const face = new FontFace('ReloadedWebFont', dataWebInfo[0].data);"
+        @"    await face.load();"
+        @"    document.fonts.add(face);"
+        @"    const canvas = document.createElement('canvas');"
+        @"    const context = canvas.getContext('2d');"
+        @"    context.font = '100px ReloadedWebFont';"
+        @"    reloadedWidth = context.measureText('xxxx').width;"
+        @"}"
+        @"return {"
+        @"    webCount: webInfo.length,"
+        @"    webIsWebFont: webInfo[0]?.isWebFont,"
+        @"    webIsSystemFont: webInfo[0]?.isSystemFont,"
+        @"    webSourceURL: webInfo[0]?.sourceURL,"
+        @"    webByteLength: webInfo[0]?.data?.byteLength ?? 0,"
+        @"    webHasValidHeader: hasTrueTypeSFNTHeader(webInfo[0]?.data),"
+        @"    dataWebCount: dataWebInfo.length,"
+        @"    dataWebIsWebFont: dataWebInfo[0]?.isWebFont,"
+        @"    dataWebByteLength: dataWebInfo[0]?.data?.byteLength ?? 0,"
+        @"    dataWebHasValidHeader: hasTrueTypeSFNTHeader(dataWebInfo[0]?.data),"
+        @"    reloadedWidth,"
+        @"    installedCount: installedInfo.length,"
+        @"    installedIsWebFont: installedInfo[0]?.isWebFont,"
+        @"    installedIsSystemFont: installedInfo[0]?.isSystemFont,"
+        @"    installedFamily: installedInfo[0]?.familyName,"
+        @"    installedHasPostScript: typeof installedInfo[0]?.postScriptName === 'string' && installedInfo[0].postScriptName.length > 0,"
+        @"    installedDataIsNull: installedInfo[0]?.data === null,"
+        @"    installedURLIsNull: installedInfo[0]?.sourceURL === null,"
+        @"    systemIsWebFont: systemInfo[0]?.isWebFont,"
+        @"    systemIsSystemFont: systemInfo[0]?.isSystemFont,"
+        @"    systemDataIsNull: systemInfo[0]?.data === null,"
+        @"    detachedCount: detachedInfo.length,"
+        @"};";
+
+    NSUInteger expectedAhemLength = ahemData.get().length;
+    [webView callAsyncJavaScript:script arguments:nil inFrame:nil inContentWorld:allowedWorld.get() completionHandler:^(id result, NSError *error) {
+        EXPECT_NULL(error);
+        EXPECT_TRUE([result isKindOfClass:NSDictionary.class]);
+        NSDictionary *dict = (NSDictionary *)result;
+        EXPECT_EQ([dict[@"webCount"] integerValue], 1);
+        EXPECT_TRUE([dict[@"webIsWebFont"] boolValue]);
+        EXPECT_FALSE([dict[@"webIsSystemFont"] boolValue]);
+        EXPECT_TRUE([dict[@"webSourceURL"] isKindOfClass:NSString.class]);
+        EXPECT_TRUE([(NSString *)dict[@"webSourceURL"] hasSuffix:@"/Ahem.ttf"]);
+        EXPECT_TRUE([dict[@"webHasValidHeader"] boolValue]);
+        EXPECT_GT([dict[@"webByteLength"] unsignedIntegerValue], expectedAhemLength / 2);
+
+        EXPECT_EQ([dict[@"dataWebCount"] integerValue], 1);
+        EXPECT_TRUE([dict[@"dataWebIsWebFont"] boolValue]);
+        EXPECT_TRUE([dict[@"dataWebHasValidHeader"] boolValue]);
+        EXPECT_EQ([dict[@"dataWebByteLength"] unsignedIntegerValue], [dict[@"webByteLength"] unsignedIntegerValue]);
+        EXPECT_EQ([dict[@"reloadedWidth"] integerValue], 400);
+
+        EXPECT_EQ([dict[@"installedCount"] integerValue], 1);
+        EXPECT_FALSE([dict[@"installedIsWebFont"] boolValue]);
+        EXPECT_FALSE([dict[@"installedIsSystemFont"] boolValue]);
+        EXPECT_WK_STREQ(dict[@"installedFamily"], "Helvetica");
+        EXPECT_TRUE([dict[@"installedHasPostScript"] boolValue]);
+        EXPECT_TRUE([dict[@"installedDataIsNull"] boolValue]);
+        EXPECT_TRUE([dict[@"installedURLIsNull"] boolValue]);
+
+        EXPECT_FALSE([dict[@"systemIsWebFont"] boolValue]);
+        EXPECT_TRUE([dict[@"systemIsSystemFont"] boolValue]);
+        EXPECT_TRUE([dict[@"systemDataIsNull"] boolValue]);
+
+        EXPECT_EQ([dict[@"detachedCount"] integerValue], 0);
+        done = true;
+    }];
+    TestWebKitAPI::Util::run(&done);
 }

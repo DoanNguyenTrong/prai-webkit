@@ -1,18 +1,17 @@
 -- texttree
 
 root
-    role=banner
+    banner
         label='Main Page Title' 'Welcome to Test Page'
     navigation label='Main navigation'
-        list
-            link 'Section 1'
-            link 'Section 2'
-    role=main
+        link 'Section 1'
+        link 'Section 2'
+    main
         section label='Interactive Elements'
             button describedby='This button does nothing' label='Test button' 'Click Me'
             'This button does nothing'
             input uid=… placeholder='Enter text here'
-            role=button title='Test action' 'Clickable Div'
+            button title='Test action' 'Clickable Div'
         section label='Content with Roles'
             article
                 'Article Title'
@@ -20,11 +19,10 @@ root
                 'This is some article content with highlighted text.'
             label='Related information'
                 'Related Links'
-                list
-                    link 'Example Link'
-                    link 'Test Link'
-            role=region
-                role=status 'Ready'
+                link 'Example Link'
+                link 'Test Link'
+            region
+                status 'Ready'
                 button 'Update Status'
             textarea uid=… 'This is a text box'
             contentEditable uid=… role=textbox
@@ -39,6 +37,12 @@ root
                 input range uid=… name=volume value=42
                 input button uid=… name=cancel value=Cancel
                 input uid=… name=submit value='Sign Up Now'
+            button 'Change'
+            button 'Add passkey'
+            form autocomplete=on name=two-step
+                button 'Turn on'
+            form label='Delete account' autocomplete=on
+                button 'Delete'
             select uid=…
                 option value=one 'Number 1'
                 option value=two 'Number 2'
@@ -48,7 +52,7 @@ root
                 option selected value=pear
                 option value=apple
     'Footer content with'
-    role=img label='copyright symbol' '©'
+    image label='copyright symbol' '©'
     '2024'
 
 -- html
@@ -110,6 +114,14 @@ root
                 <input type='range' uid=… name='volume' value='42'>
                 <input type='button' uid=… name='cancel' value='Cancel'>
                 <input type='submit' uid=… name='submit' value='Sign Up Now'>
+            </form>
+            <button>Change</button>
+            <button>Add passkey</button>
+            <form autocomplete='on' name='two-step'>
+                <button>Turn on</button>
+            </form>
+            <form aria-label='Delete account' autocomplete='on'>
+                <button>Delete</button>
             </form>
             <select uid=…>
                 <option value='one'>Number 1</option>
@@ -472,6 +484,62 @@ root
                   "controlType": "submit",
                   "name": "submit",
                   "value": "Sign Up Now"
+                }
+              ]
+            },
+            {
+              "type": "button",
+              "nodeName": "button",
+              "children": [
+                {
+                  "type": "text",
+                  "content": "Change"
+                }
+              ]
+            },
+            {
+              "type": "button",
+              "nodeName": "button",
+              "children": [
+                {
+                  "type": "text",
+                  "content": "Add passkey"
+                }
+              ]
+            },
+            {
+              "type": "form",
+              "nodeName": "form",
+              "autocomplete": "on",
+              "name": "two-step",
+              "children": [
+                {
+                  "type": "button",
+                  "nodeName": "button",
+                  "children": [
+                    {
+                      "type": "text",
+                      "content": "Turn on"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "form",
+              "nodeName": "form",
+              "aria-label": "Delete account",
+              "autocomplete": "on",
+              "children": [
+                {
+                  "type": "button",
+                  "nodeName": "button",
+                  "children": [
+                    {
+                      "type": "text",
+                      "content": "Delete"
+                    }
+                  ]
                 }
               ]
             },

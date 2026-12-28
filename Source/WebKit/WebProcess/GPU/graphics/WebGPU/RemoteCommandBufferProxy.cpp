@@ -26,19 +26,17 @@
 #include "config.h"
 #include "RemoteCommandBufferProxy.h"
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
 #include "RemoteCommandBufferMessages.h"
-#include "WebGPUConvertToBackingContext.h"
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebKit::WebGPU {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(RemoteCommandBufferProxy);
 
-RemoteCommandBufferProxy::RemoteCommandBufferProxy(RemoteGPUProxy& root, ConvertToBackingContext& convertToBackingContext, WebGPUIdentifier identifier)
+RemoteCommandBufferProxy::RemoteCommandBufferProxy(RemoteGPUProxy& root, WebGPUCommandBufferIdentifier identifier)
     : m_backing(identifier)
-    , m_convertToBackingContext(convertToBackingContext)
     , m_root(root)
 {
 }
@@ -49,12 +47,18 @@ RemoteCommandBufferProxy::~RemoteCommandBufferProxy()
     UNUSED_VARIABLE(sendResult);
 }
 
-void RemoteCommandBufferProxy::setLabelInternal(const String& label)
+void RemoteCommandBufferProxy::setLabel(String&& label)
 {
-    auto sendResult = send(Messages::RemoteCommandBuffer::SetLabel(label));
+    auto sendResult = send(Messages::RemoteCommandBuffer::SetLabel(WTF::move(label)));
     UNUSED_VARIABLE(sendResult);
+}
+
+bool RemoteCommandBufferProxy::isValid() const
+{
+    // The Web Process cannot know. RemoteGPU::isValid() answers it for tests.
+    RELEASE_ASSERT_NOT_REACHED();
 }
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

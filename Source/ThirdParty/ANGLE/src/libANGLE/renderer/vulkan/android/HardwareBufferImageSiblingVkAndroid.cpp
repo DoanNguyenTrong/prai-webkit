@@ -9,6 +9,7 @@
 #include "libANGLE/renderer/vulkan/android/HardwareBufferImageSiblingVkAndroid.h"
 
 #include "common/android_util.h"
+#include "common/span.h"
 
 #include "libANGLE/Display.h"
 #include "libANGLE/renderer/vulkan/DisplayVk.h"
@@ -553,7 +554,7 @@ angle::Result HardwareBufferImageSiblingVkAndroid::initImpl(DisplayVk *displayVk
     const uint32_t layerCount = mSize.depth;
     vkExtents.depth           = 1;
 
-    mImage = new vk::ImageHelper();
+    mImage = new vk::ImageHelper(VK_IMAGE_TYPE_2D);
 
     // disable robust init for this external image.
     bool robustInitEnabled = false;
@@ -676,9 +677,9 @@ angle::Result HardwareBufferImageSiblingVkAndroid::initImpl(DisplayVk *displayVk
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
         (hasProtectedContent() ? VK_MEMORY_PROPERTY_PROTECTED_BIT : 0);
 
-    ANGLE_TRY(mImage->initExternalMemory(displayVk, renderer->getMemoryProperties(),
-                                         externalMemoryRequirements, 1, &dedicatedAllocInfoPtr,
-                                         vk::kForeignDeviceQueueIndex, flags));
+    ANGLE_TRY(mImage->initExternalMemory(
+        displayVk, renderer->getMemoryProperties(), externalMemoryRequirements,
+        angle::span_from_ref(dedicatedAllocInfoPtr), vk::kForeignDeviceQueueIndex, flags));
 
     if (isExternal)
     {
@@ -710,7 +711,7 @@ angle::Result HardwareBufferImageSiblingVkAndroid::initImpl(DisplayVk *displayVk
     return angle::Result::Continue;
 }
 
-void HardwareBufferImageSiblingVkAndroid::onDestroy(const egl::Display *display)
+void HardwareBufferImageSiblingVkAndroid::onDestroy(const egl::ThreadSafeDisplay *display)
 {
     const AHBFunctions &functions = GetImplAs<DisplayVkAndroid>(display)->getAHBFunctions();
     ASSERT(functions.valid());

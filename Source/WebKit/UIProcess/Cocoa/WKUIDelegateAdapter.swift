@@ -27,7 +27,7 @@ import Foundation
 import WebKit_Private
 import WebKit_Internal
 
-#if os(macOS) && !targetEnvironment(macCatalyst)
+#if WTF_PLATFORM_MAC
 @_spiOnly import WebKit_Private._WKContextMenuElementInfo
 @_spiOnly import WebKit_Private._WKHitTestResult
 #endif
@@ -43,7 +43,7 @@ final class WKUIDelegateAdapter: NSObject, WKUIDelegatePrivate {
 
     weak var owner: WebPage? = nil
 
-    #if os(macOS) && !targetEnvironment(macCatalyst)
+    #if WTF_PLATFORM_MAC
     var menuBuilder: ((WKContextMenuElementInfoAdapter) -> NSMenu)? = nil
     #endif
 
@@ -95,6 +95,20 @@ final class WKUIDelegateAdapter: NSObject, WKUIDelegatePrivate {
         }
     }
 
+    @available(TBA, *)
+    func webView(
+        _ webView: WKWebView,
+        runBeforeUnloadConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo
+    ) async -> WKBeforeUnloadConfirmResult {
+        let result = await dialogPresenter.handleBeforeUnloadPrompt(message: message, initiatedBy: .init(frame))
+
+        return switch result {
+        case .leave: .leave
+        case .stay: .stay
+        }
+    }
+
     // MARK: Permissions
 
     func webView(
@@ -124,7 +138,7 @@ final class WKUIDelegateAdapter: NSObject, WKUIDelegatePrivate {
 
     // MARK: Context menu support
 
-    #if os(macOS)
+    #if WTF_PLATFORM_MAC
     // swift-format-ignore: NoLeadingUnderscores
     @objc(_webView:getContextMenuFromProposedMenu:forElement:userInfo:completionHandler:)
     func _webView(
@@ -152,6 +166,24 @@ final class WKUIDelegateAdapter: NSObject, WKUIDelegatePrivate {
     @objc(_webView:editorStateDidChange:)
     func _webView(_ webView: WKWebView, editorStateDidChange editorState: [AnyHashable: Any]) {
         owner?.addEditorStateUpdate(editorState)
+    }
+
+    // swift-format-ignore: NoLeadingUnderscores
+    @objc(_webView:didRemoveAttachment:)
+    func _webView(_ webView: WKWebView, didRemove attachment: _WKAttachment) {
+        owner?.attachmentLifecycleListeners.didRemoveAttachment?(attachment)
+    }
+
+    // swift-format-ignore: NoLeadingUnderscores
+    @objc(_webView:didInsertAttachment:withSource:)
+    func _webView(_ webView: WKWebView, didInsert attachment: _WKAttachment, withSource source: String) {
+        owner?.attachmentLifecycleListeners.didInsertAttachment?(attachment, source)
+    }
+
+    // swift-format-ignore: NoLeadingUnderscores
+    @objc(_webView:didInvalidateDataForAttachment:)
+    func _webView(_ webView: WKWebView, didInvalidateDataFor attachment: _WKAttachment) {
+        owner?.attachmentLifecycleListeners.didInvalidateDataForAttachment?(attachment)
     }
 }
 

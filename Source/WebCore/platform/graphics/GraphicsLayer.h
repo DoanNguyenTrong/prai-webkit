@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include <WebCore/BoxExtents.h>
 #include <WebCore/Color.h>
 #include <WebCore/EventRegion.h>
 #include <WebCore/FilterOperations.h>
@@ -38,6 +39,7 @@
 #include <WebCore/HTMLMediaElementIdentifier.h>
 #include <WebCore/LayerHostingContextIdentifier.h>
 #include <WebCore/MediaPlayerEnums.h>
+#include <WebCore/NodeIdentifier.h>
 #include <WebCore/Path.h>
 #include <WebCore/PlatformLayer.h>
 #include <WebCore/PlatformLayerIdentifier.h>
@@ -77,8 +79,9 @@ class GraphicsLayerContentsDisplayDelegate;
 class GraphicsLayerFactory;
 class GraphicsLayerKeyframeValueList;
 class HTMLVideoElement;
-class Image;
 class ImageBuffer;
+class NativeImage;
+class MediaPlayer;
 class Model;
 class Settings;
 class TiledBacking;
@@ -89,6 +92,10 @@ typedef unsigned TileCoverage;
 
 #if ENABLE(MODEL_CONTEXT)
 class ModelContext;
+#endif
+
+#if ENABLE(SPATIAL_PORTAL) && ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+struct PortalInteractionLayer;
 #endif
 
 #if ENABLE(THREADED_ANIMATIONS)
@@ -131,14 +138,15 @@ public:
     // Clear the client, and clear the RefPtr, but leave parented.
     WEBCORE_EXPORT static void clear(RefPtr<GraphicsLayer>&);
 
-    WEBCORE_EXPORT void NODELETE clearClient();
-    WEBCORE_EXPORT void NODELETE setClient(GraphicsLayerClient&);
+    NODELETE WEBCORE_EXPORT void clearClient();
+    NODELETE WEBCORE_EXPORT void setClient(GraphicsLayerClient&);
 
     Type type() const { return m_type; }
 
     virtual void initialize(Type) { }
 
-    virtual std::optional<PlatformLayerIdentifier> primaryLayerID() const { return std::nullopt; }
+    NODELETE virtual std::optional<PlatformLayerIdentifier> primaryLayerID() const { return std::nullopt; }
+    virtual std::optional<PlatformLayerIdentifier> backdropLayerID() const { return std::nullopt; }
     virtual std::optional<PlatformLayerIdentifier> layerIDIgnoringStructuralLayer() const { return primaryLayerID(); }
 
     GraphicsLayerClient& client() const { return *m_client; }
@@ -149,10 +157,10 @@ public:
     WEBCORE_EXPORT virtual String debugName() const;
 
     GraphicsLayer* parent() const { return m_parent; }
-    void NODELETE setParent(GraphicsLayer*); // Internal use only.
+    NODELETE void setParent(GraphicsLayer*); // Internal use only.
     
     // Returns true if the layer has the given layer as an ancestor (excluding self).
-    bool NODELETE hasAncestor(GraphicsLayer*) const;
+    NODELETE bool hasAncestor(GraphicsLayer*) const;
     
     const Vector<Ref<GraphicsLayer>>& children() const LIFETIME_BOUND { return m_children; }
     Vector<Ref<GraphicsLayer>>& children() LIFETIME_BOUND { return m_children; }
@@ -171,7 +179,7 @@ public:
     WEBCORE_EXPORT void removeFromParent();
 
     // The parent() of a maskLayer is set to the layer being masked.
-    GraphicsLayer* maskLayer() const { return m_maskLayer.get(); }
+    GraphicsLayer* maskLayer() const LIFETIME_BOUND { return m_maskLayer.get(); }
     WEBCORE_EXPORT virtual void setMaskLayer(RefPtr<GraphicsLayer>&&);
 
     void setIsMaskLayer(bool isMask) { m_isMaskLayer = isMask; }
@@ -185,7 +193,7 @@ public:
     // Whether this layer is being replicated by another layer.
     bool isReplicated() const { return m_replicaLayer; }
     // The layer that replicates this layer (if any).
-    GraphicsLayer* replicaLayer() const { return m_replicaLayer.get(); }
+    GraphicsLayer* replicaLayer() const LIFETIME_BOUND { return m_replicaLayer.get(); }
 
     const FloatPoint& replicatedLayerPosition() const LIFETIME_BOUND { return m_replicatedLayerPosition; }
     void setReplicatedLayerPosition(const FloatPoint& p) { m_replicatedLayerPosition = p; }
@@ -230,11 +238,11 @@ public:
     // For platforms that move underlying platform layers on a different thread for scrolling; just update the GraphicsLayer state.
     virtual void syncBoundsOrigin(const FloatPoint& origin) { m_boundsOrigin = origin; }
 
-    WEBCORE_EXPORT const TransformationMatrix& NODELETE transform() const;
+    NODELETE WEBCORE_EXPORT const TransformationMatrix& transform() const;
     WEBCORE_EXPORT virtual void setTransform(const TransformationMatrix&);
     bool hasNonIdentityTransform() const { return m_transform && !m_transform->isIdentity(); }
 
-    WEBCORE_EXPORT const TransformationMatrix& NODELETE childrenTransform() const;
+    NODELETE WEBCORE_EXPORT const TransformationMatrix& childrenTransform() const;
     WEBCORE_EXPORT virtual void setChildrenTransform(const TransformationMatrix&);
     bool hasNonIdentityChildrenTransform() const { return m_childrenTransform && !m_childrenTransform->isIdentity(); }
 
@@ -282,12 +290,16 @@ public:
 #endif
 #endif
 
+#if ENABLE(SPATIAL_PORTAL) && ENABLE(INTERACTION_REGIONS_IN_EVENT_REGION)
+    virtual void setPortalInteractionLayers(const Vector<PortalInteractionLayer>&, Markable<NodeIdentifier>) { }
+#endif
+
 #if HAVE(CORE_MATERIAL)
     AppleVisualEffectData appleVisualEffectData() const { return m_appleVisualEffectData; }
     virtual void setAppleVisualEffectData(AppleVisualEffectData effectData) { m_appleVisualEffectData = effectData; }
 #endif
 
-    bool NODELETE needsBackdrop() const;
+    NODELETE bool needsBackdrop() const;
 
     // The color used to paint the layer background. Pass an invalid color to remove it.
     // Note that this covers the entire layer. Use setContentsToSolidColor() if the color should
@@ -314,6 +326,9 @@ public:
 
     virtual void setBackdropFiltersRect(const FloatRoundedRect& backdropFiltersRect) { m_backdropFiltersRect = backdropFiltersRect; }
     const FloatRoundedRect& backdropFiltersRect() const LIFETIME_BOUND { return m_backdropFiltersRect; }
+
+    Path backdropFiltersShapePath() const { return m_backdropFiltersShapePath; }
+    virtual void setBackdropFiltersShapePath(const Path& path) { m_backdropFiltersShapePath = path; }
 
     BlendMode blendMode() const { return m_blendMode; }
     virtual void setBlendMode(BlendMode blendMode) { m_blendMode = blendMode; }
@@ -344,19 +359,22 @@ public:
     // Set a rounded rect that will be used to clip the layer contents.
     FloatRoundedRect contentsClippingRect() const { return m_contentsClippingRect; }
     virtual void setContentsClippingRect(const FloatRoundedRect& roundedRect) { m_contentsClippingRect = roundedRect; }
+
+    const Path& contentsClipShapePath() const LIFETIME_BOUND { return m_contentsClipShapePath; }
+    virtual void setContentsClipShapePath(const Path& path) { m_contentsClipShapePath = path; }
     
     // If true, contentsClippingRect is used to clip child GraphicsLayers.
     bool contentsRectClipsDescendants() const { return m_contentsRectClipsDescendants; }
     virtual void setContentsRectClipsDescendants(bool b) { m_contentsRectClipsDescendants = b; }
 
     // Used to lay out video contents within a video layer.
-    MediaPlayerVideoGravity NODELETE videoGravity() const;
+    NODELETE MediaPlayerVideoGravity videoGravity() const;
     WEBCORE_EXPORT virtual void setVideoGravity(MediaPlayerVideoGravity);
 
     Path shapeLayerPath() const;
     WEBCORE_EXPORT virtual void setShapeLayerPath(const Path&);
 
-    WindRule NODELETE shapeLayerWindRule() const;
+    NODELETE WindRule shapeLayerWindRule() const;
     WEBCORE_EXPORT virtual void setShapeLayerWindRule(WindRule);
 
     const EventRegion& eventRegion() const LIFETIME_BOUND { return m_eventRegion; }
@@ -370,22 +388,19 @@ public:
     virtual void pauseAnimation(const String& /*animationName*/, double /*timeOffset*/) { }
     virtual void removeAnimation(const String& /*animationName*/, std::optional<AnimatedProperty>) { }
     virtual void transformRelatedPropertyDidChange() { }
-    WEBCORE_EXPORT virtual void suspendAnimations(MonotonicTime);
-    WEBCORE_EXPORT virtual void resumeAnimations();
 
     struct AcceleratedAnimationForTesting {
         String property;
         double speed;
         bool isThreaded;
-        bool hasHighImpact;
     };
     virtual Vector<AcceleratedAnimationForTesting> acceleratedAnimationsForTesting() const { return { }; }
 
     // Layer contents
-    virtual void setContentsToImage(Image*) { }
-    virtual bool shouldDirectlyCompositeImage(Image*) const { return true; }
+    virtual void setContentsToNativeImage(NativeImage*) { }
+    virtual bool canDirectlyCompositeNativeImage() const { return true; }
 
-    // FIXME: Merge this with setContentsToImage once we can efficiently convert an
+    // FIXME: Merge this with setContentsToNativeImage once we can efficiently convert an
     // ImageBuffer to NativeImage without GPUP readback.
     virtual void setContentsToImageBuffer(ImageBuffer*) { }
     virtual bool shouldDirectlyCompositeImageBuffer(ImageBuffer*) const { return false; }
@@ -400,10 +415,13 @@ public:
 #if ENABLE(MODEL_CONTEXT)
     virtual void setContentsToModelContext(Ref<ModelContext>, ContentsLayerPurpose) { }
 #endif
-#if ENABLE(MODEL_ELEMENT_IMMERSIVE)
+#if ENABLE(MODEL_ELEMENT_IMMERSIVE) || ENABLE(SPATIAL_PORTAL)
     virtual void removeModelContents() { }
 #endif
     virtual void setContentsToVideoElement(HTMLVideoElement&, ContentsLayerPurpose) { }
+#if ENABLE(VIDEO)
+    WEBCORE_EXPORT virtual void setContentsToMediaPlayer(MediaPlayer*, ContentsLayerPurpose);
+#endif
     virtual void setContentsDisplayDelegate(RefPtr<GraphicsLayerContentsDisplayDelegate>&&, ContentsLayerPurpose);
     WEBCORE_EXPORT virtual RefPtr<GraphicsLayerAsyncContentsDisplayDelegate> createAsyncContentsDisplayDelegate(GraphicsLayerAsyncContentsDisplayDelegate* existing);
 #if ENABLE(MODEL_ELEMENT)
@@ -411,7 +429,9 @@ public:
     virtual void setContentsToModel(RefPtr<Model>&&, ModelInteraction) { }
     virtual std::optional<PlatformLayerIdentifier> contentsLayerIDForModel() const { return std::nullopt; }
 #endif
+    virtual std::optional<PlatformLayerIdentifier> contentsLayerIDForCanvas() const { return std::nullopt; }
     virtual bool usesContentsLayer() const { return false; }
+    virtual bool hasContentsDisplayDelegate() const { return false; }
 
     // Callback from the underlying graphics system to draw layer contents.
     WEBCORE_EXPORT void paintGraphicsLayerContents(GraphicsContext&, const FloatRect& clip, OptionSet<GraphicsLayerPaintBehavior> = { }) const;
@@ -436,8 +456,10 @@ public:
     virtual void setShowRepaintCounter(bool show) { m_showRepaintCounter = show; }
     bool isShowingRepaintCounter() const { return m_showRepaintCounter; }
 
-    virtual void setShowFrameProcessBorders(bool show) { m_showFrameProcessBorders = show; }
+    virtual void setShowFrameProcessBorders(bool show, unsigned frameDepth, FrameIdentifier frameID) { m_showFrameProcessBorders = show; m_frameProcessIndicatorDepth = frameDepth; m_frameID = frameID; }
     bool isShowingFrameProcessBorders() const { return m_showFrameProcessBorders; }
+    unsigned frameProcessIndicatorDepth() const { return m_frameProcessIndicatorDepth; }
+    Markable<FrameIdentifier> frameID() const { return m_frameID; }
 
     // FIXME: this is really a paint count.
     int repaintCount() const { return m_repaintCount; }
@@ -455,7 +477,7 @@ public:
 
     virtual FloatSize pixelAlignmentOffset() const { return FloatSize(); }
     
-    virtual void setAppliesPageScale(bool appliesScale = true) { m_appliesPageScale = appliesScale; }
+    NODELETE virtual void setAppliesPageScale(bool appliesScale = true) { m_appliesPageScale = appliesScale; }
     virtual bool appliesPageScale() const { return m_appliesPageScale; }
 
     void setAppliesDeviceScale(bool appliesScale = true) { m_appliesDeviceScale = appliesScale; }
@@ -488,7 +510,7 @@ public:
     // for example to allocate new tiles.
     virtual bool visibleRectChangeRequiresFlush(const FloatRect& /* clipRect */) const { return false; }
 
-    static FloatRect adjustCoverageRectForMovement(const FloatRect& coverageRect, const FloatRect& previousVisibleRect, const FloatRect& currentVisibleRect);
+    NODELETE static FloatRect adjustCoverageRectForMovement(const FloatRect& coverageRect, const FloatRect& previousVisibleRect, const FloatRect& currentVisibleRect);
 
     // Return a string with a human readable form of the layer tree, If debug is true
     // pointers for the layers and timing data will be included in the returned string.
@@ -515,8 +537,8 @@ public:
     void resetTrackedRepaints();
     WEBCORE_EXPORT void addRepaintRect(const FloatRect&);
 
-    static bool NODELETE supportsLayerType(Type);
-    static bool NODELETE supportsContentsTiling();
+    NODELETE static bool supportsLayerType(Type);
+    NODELETE static bool supportsContentsTiling();
 
     WEBCORE_EXPORT void updateDebugIndicators();
 
@@ -532,14 +554,17 @@ public:
     void setRenderingIsSuppressedIncludingDescendants(bool suppressed) { m_renderingIsSuppressedIncludingDescendants = suppressed; }
 
     const std::optional<FloatRect>& animationExtent() const LIFETIME_BOUND { return m_animationExtent; }
-    void setAnimationExtent(std::optional<FloatRect> animationExtent) { m_animationExtent = animationExtent; }
+    virtual void setAnimationExtent(std::optional<FloatRect> animationExtent) { m_animationExtent = animationExtent; }
+
+    const IntOutsets& filterSamplingOutsets() const LIFETIME_BOUND { return m_filterSamplingOutsets; }
+    virtual void setFilterSamplingOutsets(const IntOutsets& outsets) { m_filterSamplingOutsets = outsets; }
 
     static void traverse(GraphicsLayer&, NOESCAPE const Function<void(GraphicsLayer&)>&);
 
     virtual void markFrontBufferVolatileForTesting() { }
 
 #if ENABLE(THREADED_ANIMATIONS)
-    const AcceleratedEffectStack* acceleratedEffectStack() const { return m_effectStack.get(); }
+    const AcceleratedEffectStack* acceleratedEffectStack() const LIFETIME_BOUND { return m_effectStack.get(); }
     WEBCORE_EXPORT virtual void setAcceleratedEffectsAndBaseValues(AcceleratedEffects&&, AcceleratedEffectValues&&);
 #endif
 
@@ -547,6 +572,21 @@ public:
     virtual void purgeBackBufferForTesting() { }
 
     virtual void setShadowPath(const Path&);
+
+    virtual void setHidesFromScreenCapture(bool hides) { m_hidesFromScreenCapture = hides; }
+    bool hidesFromScreenCapture() const { return m_hidesFromScreenCapture; }
+
+    GraphicsLayer* portalSourceLayer() const { return m_portalSourceLayer.get(); }
+    virtual void setPortalSourceLayer(GraphicsLayer* layer) { m_portalSourceLayer = layer; }
+    virtual void portalSourcePlatformLayerDidChange() { }
+
+    bool isPortalSourceLayer() const { return m_isPortalSourceLayer; }
+    virtual void setIsPortalSourceLayer(bool isPortalSourceLayer) { m_isPortalSourceLayer = isPortalSourceLayer; }
+
+#if ENABLE(SPATIAL_PORTAL)
+    virtual void setIsHostedInSpatialPortalScene(bool hosted) { m_isHostedInSpatialPortalScene = hosted; }
+    bool isHostedInSpatialPortalScene() const { return m_isHostedInSpatialPortalScene; }
+#endif
 
 protected:
     WEBCORE_EXPORT explicit GraphicsLayer(Type, GraphicsLayerClient&);
@@ -609,8 +649,8 @@ protected:
     FloatSize m_size;
     FloatPoint m_boundsOrigin;
 
-    std::unique_ptr<TransformationMatrix> m_transform;
-    std::unique_ptr<TransformationMatrix> m_childrenTransform;
+    const std::unique_ptr<TransformationMatrix> m_transform;
+    const std::unique_ptr<TransformationMatrix> m_childrenTransform;
 
     Color m_backgroundColor;
     float m_opacity { 1 };
@@ -657,11 +697,16 @@ protected:
     bool m_showFrameProcessBorders : 1;
     bool m_isMaskLayer : 1;
     bool m_isBackdropRoot : 1;
+    bool m_hidesFromScreenCapture : 1;
+    bool m_isPortalSourceLayer : 1;
     bool m_isTrackingDisplayListReplay : 1;
     bool m_userInteractionEnabled : 1;
     bool m_canDetachBackingStore : 1;
     bool m_shouldPaintUsingCompositeCopy : 1;
     bool m_renderingIsSuppressedIncludingDescendants : 1 { false };
+#if ENABLE(SPATIAL_PORTAL)
+    bool m_isHostedInSpatialPortalScene : 1 { false };
+#endif
 #if HAVE(CORE_ANIMATION_SEPARATED_LAYERS)
     bool m_isSeparated : 1;
     bool m_isSeparatedImage : 1;
@@ -672,7 +717,8 @@ protected:
 #endif
 
     int m_repaintCount { 0 };
-
+    unsigned m_frameProcessIndicatorDepth { 0 };
+    Markable<FrameIdentifier> m_frameID;
     Vector<Ref<GraphicsLayer>> m_children;
     WeakPtr<GraphicsLayer> m_parent;
 
@@ -681,16 +727,20 @@ protected:
     RefPtr<GraphicsLayer> m_replicaLayer; // A layer that replicates this layer. We only allow one, for now.
                                    // The replica is not parented; this is the primary reference to it.
     WeakPtr<GraphicsLayer> m_replicatedLayer; // For a replica layer, a reference to the original layer.
+    WeakPtr<GraphicsLayer> m_portalSourceLayer; // For a portal layer, the layer it draws.
     FloatPoint m_replicatedLayerPosition; // For a replica layer, the position of the replica.
 
     FloatRect m_contentsRect;
     FloatRoundedRect m_contentsClippingRect;
+    Path m_contentsClipShapePath;
     FloatSize m_contentsTilePhase;
     FloatSize m_contentsTileSize;
     ScalingFilter m_contentsMinificationFilter = ScalingFilter::Linear;
     ScalingFilter m_contentsMagnificationFilter = ScalingFilter::Linear;
     FloatRoundedRect m_backdropFiltersRect;
+    Path m_backdropFiltersShapePath;
     std::optional<FloatRect> m_animationExtent;
+    IntOutsets m_filterSamplingOutsets;
 
     EventRegion m_eventRegion;
 #if USE(CA)

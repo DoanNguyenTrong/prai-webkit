@@ -27,7 +27,7 @@
 
 #if ENABLE(GPU_PROCESS) && ENABLE(VIDEO)
 #include "Connection.h"
-#include "RemoteVideoFrameProxy.h"
+#include "RemoteVideoFrameIdentifier.h"
 #include "ThreadSafeObjectHeap.h"
 #include "WorkQueueMessageReceiver.h"
 
@@ -36,7 +36,8 @@
 #endif
 
 namespace WebCore {
-class DestinationColorSpace;
+class ColorSpace;
+class ImageRotationSessionVT;
 class PixelBufferConformerCV;
 class VideoFrame;
 }
@@ -44,7 +45,11 @@ class VideoFrame;
 namespace WebKit {
 
 // Holds references to all VideoFrame instances that are mapped from GPU process to Web process.
-class RemoteVideoFrameObjectHeap final : public IPC::WorkQueueMessageReceiver<WTF::DestructionThread::Any> {
+class RemoteVideoFrameObjectHeap final : public IPC::WorkQueueMessageReceiver<WTF::DestructionThread::Any>
+#if PLATFORM(COCOA)
+    , public SharedVideoFrameObjectHeap
+#endif
+{
 public:
     static Ref<RemoteVideoFrameObjectHeap> create(Ref<IPC::Connection>&&);
     ~RemoteVideoFrameObjectHeap();
@@ -53,8 +58,13 @@ public:
     void deref() const final { IPC::WorkQueueMessageReceiver<WTF::DestructionThread::Any>::deref(); }
 
     void close();
-    RemoteVideoFrameProxy::Properties add(Ref<WebCore::VideoFrame>&&);
-    RefPtr<WebCore::VideoFrame> get(RemoteVideoFrameReadReference&&);
+    // Adds `frame` under a newly generated reference.
+    RemoteVideoFrameReference add(Ref<WebCore::VideoFrame>&&);
+    // Adds `frame` under `reference`.
+    void add(RemoteVideoFrameReference, Ref<WebCore::VideoFrame>&&);
+#if PLATFORM(COCOA)
+    RefPtr<WebCore::VideoFrame> get(RemoteVideoFrameReadReference&&) final;
+#endif
 
     void stopListeningForIPC(Ref<RemoteVideoFrameObjectHeap>&&) { close(); }
     void lowMemoryHandler();
@@ -69,9 +79,8 @@ private:
     // Messages.
     void releaseVideoFrame(RemoteVideoFrameWriteReference&&);
 #if PLATFORM(COCOA)
-    void getVideoFrameBuffer(RemoteVideoFrameReadReference&&, bool canSendIOSurface);
-    void pixelBuffer(RemoteVideoFrameReadReference&&, CompletionHandler<void(RetainPtr<CVPixelBufferRef>)>&&);
-    void convertFrameBuffer(SharedVideoFrame&&, CompletionHandler<void(WebCore::DestinationColorSpace)>&&);
+    void getVideoFrameBuffer(RemoteVideoFrameReadReference&&);
+    void convertFrameBuffer(SharedVideoFrame&&, bool shouldApplyRotation, uint64_t conversionIdentifier, CompletionHandler<void(WebCore::ColorSpace)>&&);
     void setSharedVideoFrameSemaphore(IPC::Semaphore&&);
     void setSharedVideoFrameMemory(WebCore::SharedMemory::Handle&&);
 
@@ -85,6 +94,7 @@ private:
     SharedVideoFrameReader m_sharedVideoFrameReader;
     Lock m_pixelBufferConformerLock;
     std::unique_ptr<WebCore::PixelBufferConformerCV> m_pixelBufferConformer WTF_GUARDED_BY_LOCK(m_pixelBufferConformerLock);
+    std::unique_ptr<WebCore::ImageRotationSessionVT> m_imageRotationSession WTF_GUARDED_BY_LOCK(m_pixelBufferConformerLock);
 #endif
     bool m_isClosed { false };
 };

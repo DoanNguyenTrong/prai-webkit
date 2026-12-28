@@ -49,13 +49,17 @@ promise_test(async t => {
     const startDownloadName = IPC.messages.NetworkConnectionToWebProcess_StartDownload.name;
     const headerLength = 16;
     let captured = null;
-    IPC.addOutgoingMessageListener("Networking", message => {
-        if (message.name === startDownloadName && !captured)
-            captured = new Uint8Array(message.buffer.slice(headerLength));
+    const gotFirst = new Promise(resolve => {
+        IPC.addOutgoingMessageListener("Networking", message => {
+            if (message.name === startDownloadName && !captured) {
+                captured = new Uint8Array(message.buffer.slice(headerLength));
+                resolve();
+            }
+        });
     });
 
     download("legit-download.bin", "legitimate contents");
-    await asyncFlush("Networking");
+    await gotFirst;
     assert_true(!!captured, "should observe a NetworkConnectionToWebProcess::StartDownload message");
 
     assert_equals(patchAscii(captured, "legit-download.bin", "hijacked-bytes.bin"), 1,
@@ -64,12 +68,16 @@ promise_test(async t => {
     await asyncFlush("Networking");
 
     let captured2 = null;
-    IPC.addOutgoingMessageListener("Networking", message => {
-        if (message.name === startDownloadName)
-            captured2 = new Uint8Array(message.buffer.slice(headerLength));
+    const gotSecond = new Promise(resolve => {
+        IPC.addOutgoingMessageListener("Networking", message => {
+            if (message.name === startDownloadName) {
+                captured2 = new Uint8Array(message.buffer.slice(headerLength));
+                resolve();
+            }
+        });
     });
     download("second-download.bin", "more legitimate contents");
-    await asyncFlush("Networking");
+    await gotSecond;
     assert_true(!!captured2, "should observe a StartDownload message for the second download");
 }, "NetworkProcess must refuse a StartDownload with an unauthorized DownloadID");
 </script>

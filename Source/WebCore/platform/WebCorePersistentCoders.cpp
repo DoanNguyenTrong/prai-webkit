@@ -226,7 +226,7 @@ void Coder<WebCore::ResourceRequest>::encodeForPersistence(Encoder& encoder, con
     ASSERT(!instance.platformRequestUpdated());
     encoder << instance.url();
     encoder << instance.timeoutInterval();
-    encoder << instance.firstPartyForCookies().string();
+    encoder << String { instance.firstPartyForCookies().string() };
     encoder << instance.httpMethod();
     encoder << instance.httpHeaderFields();
     encoder << instance.responseContentDispositionEncodingFallbackArray();
@@ -234,7 +234,7 @@ void Coder<WebCore::ResourceRequest>::encodeForPersistence(Encoder& encoder, con
     encoder << instance.allowCookies();
     encoder << instance.sameSiteDisposition();
     encoder << instance.isTopSite();
-    encoder << instance.priority();
+    encoder << instance.internalPriority();
     encoder << instance.requester();
     encoder << instance.isAppInitiated();
 }
@@ -309,7 +309,7 @@ std::optional<WebCore::ResourceRequest> Coder<WebCore::ResourceRequest>::decodeF
     WebCore::ResourceRequest request;
     request.setURL(WTF::move(*url));
     request.setTimeoutInterval(WTF::move(*timeoutInterval));
-    request.setFirstPartyForCookies(URL({ }, *firstPartyForCookies));
+    request.setFirstPartyForCookies(URL({ }, firstPartyForCookies->impl()));
     request.setHTTPMethod(WTF::move(*httpMethod));
     request.setHTTPHeaderFields(WTF::move(*fields));
     request.setResponseContentDispositionEncodingFallbackArray(WTF::move(*array));
@@ -317,7 +317,7 @@ std::optional<WebCore::ResourceRequest> Coder<WebCore::ResourceRequest>::decodeF
     request.setAllowCookies(*allowCookies);
     request.setSameSiteDisposition(*sameSiteDisposition);
     request.setIsTopSite(*isTopSite);
-    request.setPriority(*priority);
+    request.setInternalPriority(*priority);
     request.setRequester(*requester);
     request.setIsAppInitiated(*isAppInitiated);
     return { request };
@@ -675,6 +675,7 @@ std::optional<WebCore::SecurityOriginData> Coder<WebCore::SecurityOriginData>::d
 
 void Coder<WebCore::ResourceResponse>::encodeForPersistence(Encoder& encoder, const WebCore::ResourceResponse& instance)
 {
+    // Changing this encoding requires bumping NetworkCache::Storage::version and backgroundFetchCurrentVersion, or existing entries become unreadable.
     encoder << instance.m_isNull;
     if (instance.m_isNull)
         return;
@@ -699,6 +700,7 @@ void Coder<WebCore::ResourceResponse>::encodeForPersistence(Encoder& encoder, co
     WebCore::WasPrivateRelayed wasPrivateRelayed = instance.m_wasPrivateRelayed;
     encoder << wasPrivateRelayed;
     encoder << instance.m_isRangeRequested;
+    encoder << static_cast<WebCore::IPAddressSpace>(instance.m_ipAddressSpace);
 }
 
 std::optional<WebCore::ResourceResponse> Coder<WebCore::ResourceResponse>::decodeForPersistence(Decoder& decoder)
@@ -809,6 +811,12 @@ std::optional<WebCore::ResourceResponse> Coder<WebCore::ResourceResponse>::decod
     if (!isRangeRequested)
         return std::nullopt;
     response.m_isRangeRequested = WTF::move(*isRangeRequested);
+
+    std::optional<WebCore::IPAddressSpace> ipAddressSpace;
+    decoder >> ipAddressSpace;
+    if (!ipAddressSpace)
+        return std::nullopt;
+    response.m_ipAddressSpace = WTF::move(*ipAddressSpace);
 
     return { WTF::move(response) };
 }

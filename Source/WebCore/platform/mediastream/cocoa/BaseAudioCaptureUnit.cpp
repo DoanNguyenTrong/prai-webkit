@@ -63,7 +63,7 @@ void BaseAudioCaptureUnit::setEnableEchoCancellation(bool enableEchoCancellation
 
 void BaseAudioCaptureUnit::addClient(CoreAudioCaptureSource& client)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     m_clients.add(client);
     Locker locker { m_audioThreadClientsLock };
     m_audioThreadClients = m_clients.weakValues();
@@ -71,7 +71,7 @@ void BaseAudioCaptureUnit::addClient(CoreAudioCaptureSource& client)
 
 void BaseAudioCaptureUnit::removeClient(CoreAudioCaptureSource& client)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     m_clients.remove(client);
     {
         Locker locker { m_audioThreadClientsLock };
@@ -84,7 +84,7 @@ void BaseAudioCaptureUnit::removeClient(CoreAudioCaptureSource& client)
 
 void BaseAudioCaptureUnit::clearClients()
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     m_clients.clear();
     Locker locker { m_audioThreadClientsLock };
     m_audioThreadClients.clear();
@@ -92,7 +92,7 @@ void BaseAudioCaptureUnit::clearClients()
 
 void BaseAudioCaptureUnit::forEachClient(NOESCAPE const Function<void(CoreAudioCaptureSource&)>& apply) const
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     m_clients.forEach(apply);
 }
 
@@ -133,10 +133,19 @@ void BaseAudioCaptureUnit::startProducingData()
 
 void BaseAudioCaptureUnit::continueStartProducingData()
 {
-    if (!m_producingCount || m_clients.isEmptyIgnoringNullReferences())
+    if (!m_producingCount || m_clients.computeIsEmpty())
         return;
 
     if (isProducingData())
+        return;
+
+    // The IO unit start is deferred (prewarmAudioUnitCreation on macOS), so the unit
+    // may have been suspended (e.g. an audio session interruption arrived) after
+    // startProducingData() checked m_suspended up front. Do not start the IO unit while
+    // suspended: it would leave the unit suspended-but-producing and trip resume()'s
+    // ASSERT(!isProducingData()) when the interruption ends. resume() drives the restart
+    // of capture that should resume after the interruption. rdar://97612254.
+    if (m_suspended)
         return;
 
     if (hasAudioUnit()) {
@@ -279,6 +288,17 @@ void BaseAudioCaptureUnit::setIsRenderingAudio(bool value)
         stopRunning();
 }
 
+void BaseAudioCaptureUnit::audioSessionWasDeactivated()
+{
+    ASSERT(isMainThread());
+    bool isRunningWithoutProducingClients = isProducingData() && !m_producingCount;
+    if (!isRunningWithoutProducingClients)
+        return;
+
+    RELEASE_LOG_INFO(WebRTC, "BaseAudioCaptureUnit::audioSessionWasDeactivated, stopping unit that has no producing client");
+    stopRunning();
+}
+
 void BaseAudioCaptureUnit::stopRunning()
 {
     stopInternal();
@@ -372,7 +392,7 @@ void BaseAudioCaptureUnit::handleNewCurrentMicrophoneDevice(const CaptureDevice&
 void BaseAudioCaptureUnit::voiceActivityDetected()
 {
     if (!m_voiceActivityThrottleTimer)
-        m_voiceActivityThrottleTimer = makeUnique<Timer>([] { });
+        lazyInitialize(m_voiceActivityThrottleTimer, makeUnique<Timer>([] { }));
 
     if (m_voiceActivityThrottleTimer->isActive() || !m_voiceActivityCallback)
         return;

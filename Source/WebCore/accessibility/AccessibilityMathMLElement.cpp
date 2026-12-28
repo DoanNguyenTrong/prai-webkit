@@ -30,11 +30,14 @@
 #if ENABLE(MATHML)
 #include "AccessibilityMathMLElement.h"
 
-#include "AccessibilityNodeObjectInlines.h"
+#include "AXChildIterator.h"
 #include "AXObjectCacheInlines.h"
 #include "AXUtilities.h"
+#include "AccessibilityNodeObjectInlines.h"
 #include "AccessibilityObjectInlines.h"
 #include "FrameDestructionObserverInlines.h"
+#include "MathMLElement.h"
+#include "MathMLMencloseElement.h"
 #include "MathMLNames.h"
 #include "NodeInlines.h"
 #include "Settings.h"
@@ -63,8 +66,12 @@ AccessibilityRole AccessibilityMathMLElement::determineAccessibilityRole()
     if (m_ariaRole != AccessibilityRole::Unknown)
         return m_ariaRole;
 
-    if (WebCore::elementName(m_renderer->node()) == ElementName::MathML_math)
+    if (elementName() == ElementName::MathML_math)
         return AccessibilityRole::DocumentMath;
+
+    RefPtr element = this->element();
+    if (element && (element->isLink() || (HTMLNames::aTag->hasLocalName(element->localName()) && hasClickHandler())))
+        return AccessibilityRole::Link;
 
     // It's not clear which role a platform should choose for a math element.
     // Declaring a math element role should give flexibility to platforms to choose.
@@ -97,7 +104,7 @@ void AccessibilityMathMLElement::addChildren()
 String AccessibilityMathMLElement::textUnderElement(TextUnderElementMode mode) const
 {
     if (m_isAnonymousOperator && !mode.isHidden()) {
-        char16_t operatorChar = downcast<RenderMathMLOperator>(*m_renderer).singleCharCodePoint();
+        char16_t operatorChar = protect(downcast<RenderMathMLOperator>(*m_renderer))->singleCharCodePoint();
         return operatorChar ? String(span(operatorChar)) : String();
     }
 
@@ -112,17 +119,28 @@ String AccessibilityMathMLElement::stringValue() const
     return AccessibilityRenderObject::stringValue();
 }
 
+URL AccessibilityMathMLElement::url() const
+{
+    if (RefPtr element = dynamicDowncast<MathMLElement>(node()); element && element->isLink())
+        return element->getURLAttribute(MathMLNames::hrefAttr);
+
+    return AccessibilityRenderObject::url();
+}
+
 bool AccessibilityMathMLElement::isIgnoredElementWithinMathTree() const
 {
     if (m_isAnonymousOperator)
         return false;
 
-    // Only math elements that we explicitly recognize should be included
-    // We don't want things like <mstyle> to appear in the tree.
+    RefPtr element = this->element();
+    if (element && element->isLink())
+        return false;
+
     if (isMathFraction() || isMathFenced() || isMathSubscriptSuperscript() || isMathRow()
         || isMathUnderOver() || isMathRoot() || isMathText() || isMathNumber()
         || isMathOperator() || isMathFenceOperator() || isMathSeparatorOperator()
-        || isMathIdentifier() || isMathTable() || isMathTableRow() || isMathTableCell() || isMathMultiscript())
+        || isMathIdentifier() || isMathTable() || isMathTableRow() || isMathTableCell()
+        || isMathMultiscript() || isMathEmpty())
         return false;
 
     return true;
@@ -140,12 +158,24 @@ bool AccessibilityMathMLElement::isMathFenced() const
 
 bool AccessibilityMathMLElement::isMathSubscriptSuperscript() const
 {
-    return m_renderer && m_renderer->isRenderMathMLScripts() && !isMathMultiscript();
+    return m_renderer && m_renderer->isRenderMathMLScripts() && !isMathUnderOver() && !isMathMultiscript();
 }
 
 bool AccessibilityMathMLElement::isMathRow() const
 {
-    return m_renderer && m_renderer->isRenderMathMLRow() && !isMathRoot() && !isMathUnderOver() && !isMathMultiscript() && !isMathFraction();
+    if (m_renderer && m_renderer->isRenderMathMLRow() && !isMathRoot() && !isMathUnderOver() && !isMathMultiscript() && !isMathFraction())
+        return true;
+
+    auto elementName = this->elementName();
+    return elementName == ElementName::MathML_annotation_xml;
+}
+
+bool AccessibilityMathMLElement::isMathEmpty() const
+{
+    auto elementName = this->elementName();
+    return elementName == ElementName::MathML_none
+        || elementName == ElementName::MathML_mprescripts
+        || elementName == ElementName::MathML_mspace;
 }
 
 bool AccessibilityMathMLElement::isMathUnderOver() const
@@ -155,12 +185,12 @@ bool AccessibilityMathMLElement::isMathUnderOver() const
 
 bool AccessibilityMathMLElement::isMathSquareRoot() const
 {
-    return m_renderer && m_renderer->isRenderMathMLSquareRoot();
+    return m_renderer && protect(m_renderer)->isRenderMathMLSquareRoot();
 }
 
 bool AccessibilityMathMLElement::isMathToken() const
 {
-    return m_renderer && m_renderer->isRenderMathMLToken();
+    return m_renderer && protect(m_renderer)->isRenderMathMLToken();
 }
 
 bool AccessibilityMathMLElement::isMathRoot() const
@@ -170,7 +200,7 @@ bool AccessibilityMathMLElement::isMathRoot() const
 
 bool AccessibilityMathMLElement::isMathOperator() const
 {
-    return m_renderer && m_renderer->isRenderMathMLOperator();
+    return m_renderer && protect(m_renderer)->isRenderMathMLOperator();
 }
 
 bool AccessibilityMathMLElement::isMathFenceOperator() const
@@ -188,7 +218,9 @@ bool AccessibilityMathMLElement::isMathSeparatorOperator() const
 bool AccessibilityMathMLElement::isMathText() const
 {
     auto elementName = this->elementName();
-    return elementName == ElementName::MathML_mtext || elementName == ElementName::MathML_ms;
+    return elementName == ElementName::MathML_mtext
+        || elementName == ElementName::MathML_ms
+        || elementName == ElementName::MathML_annotation;
 }
 
 bool AccessibilityMathMLElement::isMathNumber() const
@@ -272,7 +304,7 @@ std::optional<AXCoreObject::AccessibilityChildrenVector> AccessibilityMathMLElem
     return { { children[0] } };
 }
 
-AXCoreObject* AccessibilityMathMLElement::mathRootIndexObject()
+RefPtr<AXCoreObject> AccessibilityMathMLElement::mathRootIndexObject()
 {
     if (!isMathRoot() || isMathSquareRoot())
         return nullptr;
@@ -281,10 +313,10 @@ AXCoreObject* AccessibilityMathMLElement::mathRootIndexObject()
     if (children.size() < 2)
         return nullptr;
 
-    return children[1].unsafePtr();
+    return children[1].ptr();
 }
 
-AXCoreObject* AccessibilityMathMLElement::mathNumeratorObject()
+RefPtr<AXCoreObject> AccessibilityMathMLElement::mathNumeratorObject()
 {
     if (!isMathFraction())
         return nullptr;
@@ -293,10 +325,10 @@ AXCoreObject* AccessibilityMathMLElement::mathNumeratorObject()
     if (children.size() != 2)
         return nullptr;
 
-    return children[0].unsafePtr();
+    return children[0].ptr();
 }
 
-AXCoreObject* AccessibilityMathMLElement::mathDenominatorObject()
+RefPtr<AXCoreObject> AccessibilityMathMLElement::mathDenominatorObject()
 {
     if (!isMathFraction())
         return nullptr;
@@ -305,10 +337,10 @@ AXCoreObject* AccessibilityMathMLElement::mathDenominatorObject()
     if (children.size() != 2)
         return nullptr;
 
-    return children[1].unsafePtr();
+    return children[1].ptr();
 }
 
-AXCoreObject* AccessibilityMathMLElement::mathUnderObject()
+RefPtr<AXCoreObject> AccessibilityMathMLElement::mathUnderObject()
 {
     if (!isMathUnderOver() || !element())
         return nullptr;
@@ -319,12 +351,12 @@ AXCoreObject* AccessibilityMathMLElement::mathUnderObject()
 
     auto elementName = this->elementName();
     if (elementName == ElementName::MathML_munder || elementName == ElementName::MathML_munderover)
-        return children[1].unsafePtr();
+        return children[1].ptr();
 
     return nullptr;
 }
 
-AXCoreObject* AccessibilityMathMLElement::mathOverObject()
+RefPtr<AXCoreObject> AccessibilityMathMLElement::mathOverObject()
 {
     if (!isMathUnderOver() || !node())
         return nullptr;
@@ -332,15 +364,15 @@ AXCoreObject* AccessibilityMathMLElement::mathOverObject()
     const auto& children = unignoredChildren();
     auto elementName = this->elementName();
     if (children.size() >= 2 && elementName == ElementName::MathML_mover)
-        return children[1].unsafePtr();
+        return children[1].ptr();
 
     if (children.size() >= 3 && elementName == ElementName::MathML_munderover)
-        return children[2].unsafePtr();
+        return children[2].ptr();
 
     return nullptr;
 }
 
-AXCoreObject* AccessibilityMathMLElement::mathBaseObject()
+RefPtr<AXCoreObject> AccessibilityMathMLElement::mathBaseObject()
 {
     if (!isMathSubscriptSuperscript() && !isMathUnderOver() && !isMathMultiscript())
         return nullptr;
@@ -348,12 +380,12 @@ AXCoreObject* AccessibilityMathMLElement::mathBaseObject()
     const auto& children = unignoredChildren();
     // The base object in question is always the first child.
     if (children.size() > 0)
-        return children[0].unsafePtr();
+        return children[0].ptr();
 
     return nullptr;
 }
 
-AXCoreObject* AccessibilityMathMLElement::mathSubscriptObject()
+RefPtr<AXCoreObject> AccessibilityMathMLElement::mathSubscriptObject()
 {
     if (!isMathSubscriptSuperscript() || !node())
         return nullptr;
@@ -364,12 +396,12 @@ AXCoreObject* AccessibilityMathMLElement::mathSubscriptObject()
 
     auto elementName = this->elementName();
     if (elementName == ElementName::MathML_msub || elementName == ElementName::MathML_msubsup)
-        return children[1].unsafePtr();
+        return children[1].ptr();
 
     return nullptr;
 }
 
-AXCoreObject* AccessibilityMathMLElement::mathSuperscriptObject()
+RefPtr<AXCoreObject> AccessibilityMathMLElement::mathSuperscriptObject()
 {
     if (!isMathSubscriptSuperscript() || !node())
         return nullptr;
@@ -379,10 +411,10 @@ AXCoreObject* AccessibilityMathMLElement::mathSuperscriptObject()
 
     auto elementName = this->elementName();
     if (count >= 2 && elementName == ElementName::MathML_msup)
-        return children[1].unsafePtr();
+        return children[1].ptr();
 
     if (count >= 3 && elementName == ElementName::MathML_msubsup)
-        return children[2].unsafePtr();
+        return children[2].ptr();
 
     return nullptr;
 }
@@ -403,6 +435,13 @@ String AccessibilityMathMLElement::mathFencedCloseString() const
     return getAttribute(MathMLNames::closeAttr);
 }
 
+String AccessibilityMathMLElement::mathEncloseNotation() const
+{
+    if (RefPtr menclose = dynamicDowncast<MathMLMencloseElement>(node()))
+        return menclose->supportedNotations();
+    return String();
+}
+
 void AccessibilityMathMLElement::mathPrescripts(AccessibilityMathMultiscriptPairs& prescripts)
 {
     if (!isMathMultiscript() || !node())
@@ -412,7 +451,7 @@ void AccessibilityMathMLElement::mathPrescripts(AccessibilityMathMultiscriptPair
     std::pair<AccessibilityObject*, AccessibilityObject*> prescriptPair;
     for (RefPtr child = node()->firstChild(); child; child = child->nextSibling()) {
         if (foundPrescript) {
-            RefPtr axChild = axObjectCache()->getOrCreate(*child);
+            RefPtr axChild = protect(axObjectCache())->getOrCreate(*child);
             if (axChild && axChild->isMathElement()) {
                 if (!prescriptPair.first)
                     prescriptPair.first = axChild.get();
@@ -445,7 +484,7 @@ void AccessibilityMathMLElement::mathPostscripts(AccessibilityMathMultiscriptPai
         if (WebCore::elementName(*child) == ElementName::MathML_mprescripts)
             break;
 
-        RefPtr axChild = axObjectCache()->getOrCreate(*child);
+        RefPtr axChild = protect(axObjectCache())->getOrCreate(*child);
         if (axChild && axChild->isMathElement()) {
             if (!foundBaseElement)
                 foundBaseElement = true;

@@ -117,6 +117,19 @@ class MockRequestsGet:
 
 
 class ResultsFetcherTest(unittest.TestCase):
+    def test_platform_name_for_bot(self):
+        for bot_name, platform_name in [
+            ("mac-wk2", "mac-wk2"),
+            ("mac-cmake-debug-wk2", "mac-wk2"),
+            ("mac-cmake-debug", "mac-wk1"),
+            ("ios-cmake-wk2", "ios-wk2"),
+            ("ios-cmake-wk2-wpt", "ios"),
+            ("ios-wk2", "ios-wk2"),
+            ("ios-wk2-wpt", "ios"),
+            ("win", "win"),
+        ]:
+            self.assertEqual(results_fetcher._platform_name_for_bot(bot_name), platform_name, bot_name)
+
     def test_is_relevant_results(self):
         # Incomplete.
         self.assertFalse(
@@ -224,20 +237,6 @@ class ResultsFetcherTest(unittest.TestCase):
                 },
             )
         )
-
-    def test_lookup_ews_results_from_bugzilla(self):
-        with mock.patch("requests.Session.get", MockRequestsGet), mock.patch("requests.get", MockRequestsGet):
-            actual = results_fetcher.lookup_ews_results_from_bugzilla("123456", True, MockBugzilla())
-            expected = {
-                "mac-wk1": [
-                    "https://ews-build.webkit.org/results/mac-wk1/r12345.zip",
-                    "https://ews-build.webkit.org/results/mac-debug-wk1/r12345.zip",
-                ],
-                "mac-wk2": ["https://ews-build.webkit.org/results/mac-wk2/r12345.zip"],
-                "ios": ["https://ews-build.webkit.org/results/ios/r12345.zip"],
-                "win": ["https://ews-build.webkit.org/results/win/r12345.zip"],
-            }
-            self.assertEqual(expected, actual)
 
 
 class ResultsFetcherGitHubTest(PathTestCase):

@@ -56,10 +56,9 @@ bool HTMLFrameElement::rendererIsNeeded(const Style::ComputedStyle& style)
     return HTMLFrameElementBase::rendererIsNeeded(style) && canLoad();
 }
 
-RenderPtr<RenderElement> HTMLFrameElement::createElementRenderer(Style::ComputedStyle&& style, const RenderTreePosition&)
+RenderPtr<RenderElement> HTMLFrameElement::createElementRenderer(UniqueRef<Style::ComputedStyle>&& style, const RenderTreePosition&)
 {
-    // FIXME: https://github.com/llvm/llvm-project/pull/142471 Moving style is not unsafe.
-    SUPPRESS_UNCOUNTED_ARG return createRenderer<RenderFrame>(*this, WTF::move(style));
+    return createRenderer<RenderFrame>(*this, WTF::move(style));
 }
 
 bool HTMLFrameElement::noResize() const
@@ -89,8 +88,7 @@ void HTMLFrameElement::attributeChanged(const QualifiedName& name, const AtomStr
         m_frameBorderSet = !newValue.isNull();
         // FIXME: If we are already attached, this has no effect.
     } else if (name == noresizeAttr) {
-        if (CheckedPtr renderer = this->renderer())
-            renderer->updateFromElement();
+        invalidateRendererState();
     } else
         HTMLFrameElementBase::attributeChanged(name, oldValue, newValue, attributeModificationReason);
 }

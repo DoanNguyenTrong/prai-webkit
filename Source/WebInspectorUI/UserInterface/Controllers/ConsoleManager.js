@@ -34,10 +34,15 @@ WI.ConsoleManager = class ConsoleManager extends WI.Object
         this._errorCount = 0;
         this._issues = [];
 
-        this._lastMessageLevel = null;
+        this._lastMessageLevelForTarget = new WeakMap;
+        this._pendingPropagatedClearCountForTarget = new WeakMap;
         this._clearMessagesRequested = false;
-        this._isNewPageOrReload = false;
+        this._legacyPendingMainFrameNavigationClear = false;
         this._remoteObjectsToRelease = null;
+
+        // Images of `console.screenshot()` messages that arrive apart from them, in either order.
+        this._screenshotMessageForIdentifier = new Map;
+        this._screenshotImageForIdentifier = new Map;
 
         this._customLoggingChannels = [];
 
@@ -163,10 +168,8 @@ WI.ConsoleManager = class ConsoleManager extends WI.Object
 
     // ConsoleObserver
 
-    messageWasAdded(target, source, level, text, type, url, line, column, repeatCount, parameters, stackTrace, requestId, timestamp)
+    messageWasAdded(target, source, level, text, type, url, line, column, repeatCount, parameters, stackTrace, requestId, timestamp, screenshotId)
     {
-        // FIXME: Get a request from request ID.
-
         if (parameters)
             parameters = parameters.map((x) => WI.RemoteObject.fromPayload(x, target));
 
@@ -174,34 +177,56 @@ WI.ConsoleManager = class ConsoleManager extends WI.Object
         if (Array.isArray(stackTrace))
             stackTrace = {callFrames: stackTrace};
 
-        if (stackTrace) {
-            let supportedTarget = target;
-            if (!target.hasDomain("Debugger")) {
-                // FIXME: <https://webkit.org/b/298909> Add Debugger support for FrameTarget.
-                supportedTarget = WI.assumingMainTarget();
-            }
-            stackTrace = WI.StackTrace.fromPayload(supportedTarget, stackTrace);
+        if (stackTrace)
+            stackTrace = WI.StackTrace.fromPayload(target, stackTrace, {deliveredOnTarget: true});
+
+        let request = requestId ? WI.networkManager.resourceForConsoleMessage(requestId) : null;
+        let message = new WI.ConsoleMessage(target, source, level, text, type, url, line, column, repeatCount, parameters, stackTrace, request, timestamp, screenshotId);
+
+        if (message.screenshotId) {
+            this._screenshotMessageForIdentifier.set(message.screenshotId, message);
+            if (this._screenshotImageForIdentifier.has(message.screenshotId))
+                message.screenshotWasCaptured(this._screenshotImageForIdentifier.get(message.screenshotId));
         }
 
-        const request = null;
-        let message = new WI.ConsoleMessage(target, source, level, text, type, url, line, column, repeatCount, parameters, stackTrace, request, timestamp);
-
-        this._incrementMessageLevelCount(message.level, message.repeatCount);
+        this._incrementMessageLevelCount(target, message.level, message.repeatCount);
 
         this.dispatchEventToListeners(WI.ConsoleManager.Event.MessageAdded, {message});
 
         if (message.level === WI.ConsoleMessage.MessageLevel.Warning || message.level === WI.ConsoleMessage.MessageLevel.Error) {
-            let issue = new WI.IssueMessage(message);
-            this._issues.push(issue);
-
-            this.dispatchEventToListeners(WI.ConsoleManager.Event.IssueAdded, {issue});
+            this._addIssue(message);
 
             this._collectFailedSourceMapConsoleMessage(message);
         }
     }
 
-    messagesCleared(reason)
+    screenshotWasCaptured(screenshotId, imageData)
     {
+        // The image is kept in case its message arrives later, or again.
+        this._screenshotImageForIdentifier.set(screenshotId, imageData);
+
+        let message = this._screenshotMessageForIdentifier.get(screenshotId);
+        if (!message)
+            return;
+
+        let previousLevel = message.level;
+        message.screenshotWasCaptured(imageData);
+
+        // A failure makes the message an error after `messageWasAdded` counted it.
+        if (message.level !== previousLevel) {
+            this._errorCount += message.repeatCount;
+            this.dispatchEventToListeners(WI.ConsoleManager.Event.MessageLevelChanged, {message});
+            this._addIssue(message);
+        }
+    }
+
+    messagesCleared(target, reason)
+    {
+        // The log was already cleared when the `console.clear()` that caused this arrived. Clearing it
+        // again would also remove any message logged since then.
+        if (reason === WI.ConsoleManager.ClearReason.Frontend && this._pendingPropagatedClearCountForTarget.get(target))
+            return;
+
         if (this._remoteObjectsToRelease) {
             for (let remoteObject of this._remoteObjectsToRelease)
                 remoteObject.release();
@@ -211,7 +236,7 @@ WI.ConsoleManager = class ConsoleManager extends WI.Object
         WI.ConsoleCommandResultMessage.clearMaximumSavedResultIndex();
         WI.javaScriptRuntimeCompletionProvider.clearCachedPropertyNames();
 
-        // COMPATIBILITY (iOS 16.4, macOS 13.3): `Console.ClearReason` did not exist.
+        // COMPATIBILITY (iOS 16.4, macOS 13.3): `Console.messagesCleared` did not have a `reason` parameter yet.
         if (!reason) {
             if (this._clearMessagesRequested) {
                 // Frontend requested "clear console" and Backend successfully completed the request.
@@ -240,24 +265,22 @@ WI.ConsoleManager = class ConsoleManager extends WI.Object
         case WI.ConsoleManager.ClearReason.ConsoleAPI:
             console.assert(WI.settings.consoleClearAPIEnabled.value);
             this._clearMessages();
+            this._clearMessagesForOtherTargets(target);
             return;
 
         case WI.ConsoleManager.ClearReason.MainFrameNavigation:
-            console.assert(this._isNewPageOrReload);
-            this._isNewPageOrReload = false;
-
             if (WI.settings.clearLogOnNavigate.value)
                 this._clearMessages();
 
             return;
         }
 
-        console.assert(false, "not reached");
+        console.assert(false, reason);
     }
 
     messageRepeatCountUpdated(target, count, timestamp)
     {
-        this._incrementMessageLevelCount(this._lastMessageLevel, 1);
+        this._incrementMessageLevelCount(target, this._lastMessageLevelForTarget.get(target), 1);
 
         this.dispatchEventToListeners(WI.ConsoleManager.Event.PreviousMessageRepeatCountUpdated, {target, count, timestamp});
     }
@@ -292,7 +315,27 @@ WI.ConsoleManager = class ConsoleManager extends WI.Object
 
     // Private
 
-    _incrementMessageLevelCount(level, count)
+    _clearMessagesForOtherTargets(target)
+    {
+        for (let otherTarget of WI.targets) {
+            if (otherTarget === target)
+                continue;
+
+            // COMPATIBILITY (macOS 14.4, iOS 17.4): `Console.clearMessages` reported `Console.ClearReason.ConsoleAPI`
+            // instead of `Console.ClearReason.Frontend`, so its `Console.messagesCleared` would look like another
+            // `console.clear()` and clear every target again, endlessly.
+            if (!otherTarget.hasCommand("Console.setConsoleClearAPIEnabled"))
+                continue;
+
+            // The backend sends `Console.messagesCleared` before replying, so the count is still nonzero when it arrives.
+            this._pendingPropagatedClearCountForTarget.set(otherTarget, (this._pendingPropagatedClearCountForTarget.get(otherTarget) || 0) + 1);
+            otherTarget.ConsoleAgent.clearMessages(() => {
+                this._pendingPropagatedClearCountForTarget.set(otherTarget, this._pendingPropagatedClearCountForTarget.get(otherTarget) - 1);
+            });
+        }
+    }
+
+    _incrementMessageLevelCount(target, level, count)
     {
         switch (level) {
         case WI.ConsoleMessage.MessageLevel.Warning:
@@ -303,7 +346,15 @@ WI.ConsoleManager = class ConsoleManager extends WI.Object
             break;
         }
 
-        this._lastMessageLevel = level;
+        this._lastMessageLevelForTarget.set(target, level);
+    }
+
+    _addIssue(message)
+    {
+        let issue = new WI.IssueMessage(message);
+        this._issues.push(issue);
+
+        this.dispatchEventToListeners(WI.ConsoleManager.Event.IssueAdded, {issue});
     }
 
     _clearMessages()
@@ -312,7 +363,9 @@ WI.ConsoleManager = class ConsoleManager extends WI.Object
         this._errorCount = 0;
         this._issues = [];
 
-        this._lastMessageLevel = null;
+        this._lastMessageLevelForTarget = new WeakMap;
+        this._screenshotMessageForIdentifier.clear();
+        this._screenshotImageForIdentifier.clear();
 
         this.dispatchEventToListeners(WI.ConsoleManager.Event.Cleared);
     }
@@ -338,8 +391,8 @@ WI.ConsoleManager = class ConsoleManager extends WI.Object
 
     _delayedMessagesCleared()
     {
-        if (this._isNewPageOrReload) {
-            this._isNewPageOrReload = false;
+        if (this._legacyPendingMainFrameNavigationClear) {
+            this._legacyPendingMainFrameNavigationClear = false;
 
             if (!WI.settings.clearLogOnNavigate.value)
                 return;
@@ -370,7 +423,9 @@ WI.ConsoleManager = class ConsoleManager extends WI.Object
         if (!event.target.isMainFrame())
             return;
 
-        this._isNewPageOrReload = true;
+        // COMPATIBILITY (iOS 16.4, macOS 13.3): `Console.messagesCleared` did not have a `reason` parameter yet.
+        if (!InspectorBackend.hasEvent("Console.messagesCleared", "reason"))
+            this._legacyPendingMainFrameNavigationClear = true;
 
         let timestamp = Date.now();
         let wasReloaded = event.data.oldMainResource && event.data.oldMainResource.url === event.target.mainResource.url;
@@ -384,6 +439,7 @@ WI.ConsoleManager.Event = {
     SessionStarted: "console-manager-session-was-started",
     Cleared: "console-manager-cleared",
     MessageAdded: "console-manager-message-added",
+    MessageLevelChanged: "console-manager-message-level-changed",
     IssueAdded: "console-manager-issue-added",
     PreviousMessageRepeatCountUpdated: "console-manager-previous-message-repeat-count-updated",
     SnippetAdded: "console-manager-snippet-added",

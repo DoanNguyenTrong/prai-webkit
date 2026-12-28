@@ -48,6 +48,7 @@ class GraphicsContext;
 class Image;
 class ImageBuffer;
 class IntRect;
+class NativeImage;
 class ScriptExecutionContext;
 class SecurityOrigin;
 class WebCoreOpaqueRoot;
@@ -75,6 +76,9 @@ public:
     virtual void setSizeForControllingContext(IntSize) = 0;
 
     WEBCORE_EXPORT RefPtr<ImageBuffer> makeRenderingResultsAvailable(ShouldApplyPostProcessingToDirtyRect = ShouldApplyPostProcessingToDirtyRect::Yes);
+    RefPtr<ImageBuffer> createTransparentBlackImageBuffer() const;
+
+    WEBCORE_EXPORT RefPtr<NativeImage> copyNativeImage() const;
 
     void setOriginClean() { m_originClean = true; }
     void setOriginTainted() { m_originClean = false; }
@@ -89,41 +93,49 @@ public:
 
     void addObserver(CanvasObserver&);
     void removeObserver(CanvasObserver&);
-    bool NODELETE hasObserver(CanvasObserver&) const;
-    void notifyObserversCanvasChanged(const FloatRect&);
+    NODELETE bool hasObserver(CanvasObserver&) const;
+    void notifyObserversContentsWillChange(const FloatRect&);
     void notifyObserversCanvasResized();
     void notifyObserversCanvasDestroyed(); // Must be called in destruction before clearing m_context.
     void addDisplayBufferObserver(CanvasDisplayBufferObserver&);
     void removeDisplayBufferObserver(CanvasDisplayBufferObserver&);
     void notifyObserversCanvasDisplayBufferPrepared();
-    bool hasDisplayBufferObservers() const { return !m_displayBufferObservers.isEmptyIgnoringNullReferences(); }
+    bool hasDisplayBufferObservers() const { return !m_displayBufferObservers.computeIsEmpty(); }
+    bool hasObservers() const { return !m_observers.computeIsEmpty(); }
 
-    HashSet<Element*> cssCanvasClients() const;
+    HashSet<Ref<Element>> cssCanvasClients() const;
 
+    // Called before the canvas contents are updated, so that the observers and the pending
+    // readback post-processing are notified of the area that is about to change.
     // !rect means caller knows the full canvas is invalidated previously.
-    void didDraw(const std::optional<FloatRect>& rect) { return didDraw(rect, ShouldApplyPostProcessingToDirtyRect::Yes); }
-    virtual void didDraw(const std::optional<FloatRect>&, ShouldApplyPostProcessingToDirtyRect);
+    void willUpdateContents(const std::optional<FloatRect>& rect) { return willUpdateContents(rect, ShouldApplyPostProcessingToDirtyRect::Yes); }
+    virtual void willUpdateContents(const std::optional<FloatRect>&, ShouldApplyPostProcessingToDirtyRect);
 
-    virtual Image* copiedImage() const = 0;
-    virtual void clearCopiedImage() const = 0;
+    // Whether a whole-canvas update with this option was notified and repeating it is a no-op until the canvas is next prepared for display.
+    bool hasPendingEntireContentsUpdate(ShouldApplyPostProcessingToDirtyRect option) const { return m_pendingEntireContentsUpdate == option; }
+    // Const because HTMLCanvasElement::copiedImage() const invalidates it when it creates the copied image.
+    void clearPendingEntireContentsUpdate() const { m_pendingEntireContentsUpdate = std::nullopt; }
 
     bool hasActiveInspectorCanvasCallTracer() const;
 
     bool shouldAccelerate() const;
 
-    WEBCORE_EXPORT static void NODELETE setMaxCanvasAreaForTesting(std::optional<size_t>);
+    NODELETE WEBCORE_EXPORT static void setMaxCanvasAreaForTesting(std::optional<size_t>);
+    // The largest canvas area, in device pixels, that the platform allows.
+    NODELETE WEBCORE_EXPORT static size_t maxCanvasArea();
     [[nodiscard]] bool validateArea() const;
 
     virtual void queueTaskKeepingObjectAlive(TaskSource, Function<void(CanvasBase&)>&&) = 0;
     virtual void dispatchEvent(Event&) = 0;
 
-    bool postProcessPixelBufferResults(Ref<PixelBuffer>&&) const;
+    bool postProcessPixelBufferResults(PixelBuffer&) const;
     void recordLastFillText(const String&);
 
     void setNoiseInjectionSalt(NoiseInjectionHashSalt salt) { m_canvasNoiseHashSalt = salt; }
     bool havePendingCanvasNoiseInjection() const { return m_canvasNoiseInjection.haveDirtyRects(); }
 
     RefPtr<ImageBuffer> createImageForNoiseInjection() const;
+    NODELETE bool shouldInjectNoiseBeforeReadback() const;
 
 protected:
     explicit CanvasBase(IntSize, ScriptExecutionContext&);
@@ -136,10 +148,10 @@ protected:
     String lastFillText() const { return m_lastFillText; }
     void addCanvasNeedingPreparationForDisplayOrFlush();
     void removeCanvasNeedingPreparationForDisplayOrFlush();
+    void setPendingEntireContentsUpdate(ShouldApplyPostProcessingToDirtyRect);
+    virtual void didChangeObservers() { }
 
 private:
-    bool NODELETE shouldInjectNoiseBeforeReadback() const;
-
     mutable IntSize m_size;
     mutable std::unique_ptr<CSSParserContext> m_cssParserContext;
 
@@ -153,12 +165,13 @@ private:
 
     bool m_originClean { true };
     mutable bool m_hasWarnedExceedsArea { false };
+    mutable std::optional<ShouldApplyPostProcessingToDirtyRect> m_pendingEntireContentsUpdate;
 #if ASSERT_ENABLED
     bool m_didNotifyObserversCanvasDestroyed { false };
 #endif
 };
 
-WebCoreOpaqueRoot NODELETE root(CanvasBase*);
+NODELETE WebCoreOpaqueRoot root(CanvasBase*);
 
 
 inline const CSSParserContext& CanvasBase::cssParserContext() const LIFETIME_BOUND

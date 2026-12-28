@@ -16,8 +16,11 @@
 #include <tuple>
 #include <vector>
 
+#include "absl/container/inlined_vector.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/string_view.h"
+#include "api/media_types.h"
 #include "api/rtc_error.h"
 #include "api/rtp_header_extension_id.h"
 #include "api/rtp_transceiver_direction.h"
@@ -34,13 +37,17 @@ constexpr char kSdpDelimiterEqualChar = '=';
 constexpr char kSdpDelimiterEqual[] = "=";
 constexpr char kSdpDelimiterSemicolonChar = ';';
 
+// The parameters of an fmtp line, as views into it. Lines rarely have more
+// than a few, so these are stored without a heap allocation.
+using FmtpParams = absl::InlinedVector<absl::string_view, 4>;
+
 void ParseFmtpParam(absl::string_view line,
-                    std::string* parameter,
-                    std::string* value) {
+                    absl::string_view* parameter,
+                    absl::string_view* value) {
   if (!tokenize_first(line, kSdpDelimiterEqualChar, parameter, value)) {
     // Support for non-key-value lines like RFC 2198 or RFC 4733.
     *parameter = "";
-    *value = std::string(line);
+    *value = line;
   }
   // a=fmtp:<payload_type> <param1>=<value1>; <param2>=<value2>; ...
 }
@@ -108,15 +115,16 @@ RTCError ParseFmtpParameterSet(absl::string_view line_params,
                                CodecParameterMap& codec_params) {
   // Parse out format specific parameters.
   for (absl::string_view param :
-       split(line_params, kSdpDelimiterSemicolonChar)) {
-    std::string name;
-    std::string value;
+       split<FmtpParams>(line_params, kSdpDelimiterSemicolonChar)) {
+    absl::string_view name;
+    absl::string_view value;
     ParseFmtpParam(absl::StripAsciiWhitespace(param), &name, &value);
-    if (codec_params.find(name) != codec_params.end()) {
+    auto [it, inserted] = codec_params.try_emplace(std::string(name), value);
+    if (!inserted) {
       RTC_LOG(LS_INFO) << "Overwriting duplicate fmtp parameter with key \""
                        << name << "\".";
+      it->second = value;
     }
-    codec_params[name] = value;
   }
   return RTCError::OK();
 }
@@ -139,6 +147,9 @@ bool RtpCodec::IsResiliencyCodec() const {
 bool RtpCodec::IsMediaCodec() const {
   return !IsResiliencyCodec() && name != kComfortNoiseCodecName;
 }
+std::string RtpCodec::mime_type() const {
+  return (StringBuilder() << MediaTypeToString(kind) << "/" << name).Release();
+}
 RtpCodecCapability::RtpCodecCapability() = default;
 RtpCodecCapability::~RtpCodecCapability() = default;
 
@@ -148,20 +159,33 @@ RtpHeaderExtensionCapability::RtpHeaderExtensionCapability(
     : uri(uri) {}
 RtpHeaderExtensionCapability::RtpHeaderExtensionCapability(
     absl::string_view uri,
+    RtpTransceiverDirection direction)
+    : uri(uri), direction(direction) {}
+RtpHeaderExtensionCapability::RtpHeaderExtensionCapability(
+    absl::string_view uri,
+    bool preferred_encrypt,
+    RtpTransceiverDirection direction)
+    : uri(uri), preferred_encrypt(preferred_encrypt), direction(direction) {}
+RtpHeaderExtensionCapability::RtpHeaderExtensionCapability(
+    absl::string_view uri,
     RtpHeaderExtensionId preferred_id)
     : uri(uri), preferred_id(preferred_id) {}
 RtpHeaderExtensionCapability::RtpHeaderExtensionCapability(
     absl::string_view uri,
     RtpHeaderExtensionId preferred_id,
     RtpTransceiverDirection direction)
-    : uri(uri), preferred_id(preferred_id), direction(direction) {}
+    : uri(uri),
+      preferred_id(preferred_id.IsSet() ? std::optional(preferred_id)
+                                        : std::nullopt),
+      direction(direction) {}
 RtpHeaderExtensionCapability::RtpHeaderExtensionCapability(
     absl::string_view uri,
     RtpHeaderExtensionId preferred_id,
     bool preferred_encrypt,
     RtpTransceiverDirection direction)
     : uri(uri),
-      preferred_id(preferred_id),
+      preferred_id(preferred_id.IsSet() ? std::optional(preferred_id)
+                                        : std::nullopt),
       preferred_encrypt(preferred_encrypt),
       direction(direction) {}
 
@@ -216,13 +240,17 @@ RtpParameters::~RtpParameters() = default;
 
 std::string RtpExtension::ToString() const {
   StringBuilder sb;
-  sb << "{uri: " << uri;
+  sb << "{uri: " << SanitizedUriForLogging();
   sb << ", id: " << id;
   if (encrypt) {
     sb << ", encrypt";
   }
   sb << "}";
   return sb.Release();
+}
+
+std::string RtpExtension::SanitizedUriForLogging() const {
+  return absl::CEscape(uri);
 }
 
 bool RtpExtension::IsSupportedForAudio(absl::string_view uri) {
@@ -358,6 +386,8 @@ const std::vector<RtpExtension> RtpExtension::DeduplicateHeaderExtensions(
 
   // Sort the returned vector to make comparisons of header extensions reliable.
   // In order of priority, we sort by uri first, then encrypt and id last.
+  // .value() has to be used because tie compares using the <=> operator,
+  // which is defined for int, but not for RtpHeaderExtensionId.
   std::sort(filtered.begin(), filtered.end(),
             [](const RtpExtension& a, const RtpExtension& b) {
               return std::tie(a.uri, a.encrypt, a.id) <

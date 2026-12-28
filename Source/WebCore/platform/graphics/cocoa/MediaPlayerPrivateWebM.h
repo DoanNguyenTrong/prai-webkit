@@ -92,7 +92,7 @@ private:
     void setPreload(MediaPlayer::Preload) final;
     void doPreload();
     void load(const URL&, const LoadOptions&) final;
-    bool NODELETE needsResourceClient() const;
+    NODELETE bool needsResourceClient() const;
     bool createResourceClientIfNeeded();
 
 #if ENABLE(MEDIA_SOURCE)
@@ -113,7 +113,7 @@ private:
 
     void cancelLoad() final;
 
-    PlatformLayer* platformLayer() const final;
+    PlatformLayer* platformLayer() final;
 
     bool supportsPictureInPicture() const final { return true; }
     bool supportsFullscreen() const final { return true; }
@@ -124,6 +124,7 @@ private:
     bool paused() const final;
     bool timeIsProgressing() const final;
     void playInternal(std::optional<MonotonicTime> = std::nullopt);
+    void pauseInternal(std::optional<MonotonicTime> = std::nullopt);
 
     bool supportsPlayAtHostTime() const final { return true; }
     bool supportsPauseAtHostTime() const final { return true; }
@@ -136,6 +137,7 @@ private:
     void audioOutputDeviceChanged() final;
 
     bool hasVideo() const final { return m_hasVideo.load(std::memory_order_relaxed); }
+    bool videoFrameHasAlpha() const final { return m_videoFrameHasAlpha.load(std::memory_order_relaxed); }
     bool hasAudio() const final { return m_hasAudio.load(std::memory_order_relaxed); }
 
     void setPageIsVisible(bool) final;
@@ -173,7 +175,7 @@ private:
     void paint(GraphicsContext&, const FloatRect&) final;
     void paintCurrentFrameInContext(GraphicsContext&, const FloatRect&) final;
     RefPtr<VideoFrame> videoFrameForCurrentTime() final;
-    DestinationColorSpace colorSpace() final;
+    ColorSpace colorSpace() final;
     Ref<BitmapImagePromise> bitmapImageForCurrentTime() final;
 
     void setNaturalSize(FloatSize);
@@ -183,6 +185,7 @@ private:
     void setHasAvailableVideoFrame(bool);
     bool hasAvailableVideoFrame() const final;
     void setDuration(MediaTime);
+    void durationReachedActionIfNeeded();
     void setNetworkState(MediaPlayer::NetworkState);
     void setReadyState(MediaPlayer::ReadyState);
     void characteristicsChanged();
@@ -267,7 +270,7 @@ private:
     void updateSpatialTrackingLabel();
 #endif
 
-#if ENABLE(LINEAR_MEDIA_PLAYER)
+#if ENABLE(VIDEO_TARGET)
     void setVideoTarget(const PlatformVideoTarget&) final;
 #endif
 
@@ -284,12 +287,12 @@ private:
 #endif
 
     using TrackIdentifier = TracksRendererManager::TrackIdentifier;
-    TrackIdentifier NODELETE trackIdentifierFor(TrackID) const;
-    std::optional<TrackIdentifier> NODELETE maybeTrackIdentifierFor(TrackID) const;
+    NODELETE TrackIdentifier trackIdentifierFor(TrackID) const;
+    NODELETE std::optional<TrackIdentifier> maybeTrackIdentifierFor(TrackID) const;
 
     void setLayerRequiresFlush();
-    void NODELETE setAllTracksForReenqueuing();
-    void NODELETE setTrackForReenqueuing(TrackID);
+    NODELETE void setAllTracksForReenqueuing();
+    NODELETE void setTrackForReenqueuing(TrackID);
 
     // Remote layer support
     WebCore::HostingContext hostingContext() const final;
@@ -353,8 +356,8 @@ private:
     MediaTime m_durationMainThread WTF_GUARDED_BY_CAPABILITY(mainThread) { MediaTime::indefiniteTime() };
     double m_rate WTF_GUARDED_BY_CAPABILITY(mainThread) { 1 };
 
-    bool NODELETE isEnabledVideoTrackID(TrackID) const;
-    bool NODELETE hasSelectedVideo() const;
+    NODELETE bool isEnabledVideoTrackID(TrackID) const;
+    NODELETE bool hasSelectedVideo() const;
     std::optional<TrackID> m_enabledVideoTrackID WTF_GUARDED_BY_CAPABILITY(runningQueue());
     size_t m_contentLength WTF_GUARDED_BY_CAPABILITY(mainThread) { 0 };
     size_t m_contentReceived WTF_GUARDED_BY_CAPABILITY(mainThread) { 0 };
@@ -365,6 +368,7 @@ private:
 #endif
     std::atomic<bool> m_hasAudio { false };
     std::atomic<bool> m_hasVideo { false };
+    std::atomic<bool> m_videoFrameHasAlpha { false };
     bool m_hasAvailableVideoFrame WTF_GUARDED_BY_CAPABILITY(mainThread) { false };
     bool m_readyStateIsWaitingForAvailableFrame WTF_GUARDED_BY_CAPABILITY(mainThread) { true };
     bool m_visible WTF_GUARDED_BY_CAPABILITY(mainThread) { false };
@@ -379,7 +383,7 @@ private:
 
     // Seek logic support
     Ref<MediaTimePromise> seekToTarget(const SeekTarget&) final;
-    bool seeking() const;
+    NODELETE bool seeking() const;
     void seekInternal();
     void cancelPendingSeek(); // Called from destructor or running queue
     void completeSeek(const MediaTime&);
@@ -388,9 +392,9 @@ private:
     bool shouldBePlaying() const;
 
     // WorkQueue on which the player is running.
-    WorkQueue& runningQueue() const { return m_runningQueue.get(); }
+    WorkQueue& runningQueue() const LIFETIME_BOUND { return m_runningQueue.get(); }
     void ensureOnRunningQueue(Function<void()>&&);
-    MediaTime NODELETE durationOnRunningQueue() const;
+    NODELETE MediaTime durationOnRunningQueue() const;
 
     Timer m_seekTimer WTF_GUARDED_BY_CAPABILITY(mainThread);
     MediaTime m_lastSeekTime WTF_GUARDED_BY_CAPABILITY(runningQueue());
@@ -400,6 +404,7 @@ private:
     Ref<NativePromiseRequest> m_rendererSeekRequest;
     Ref<NativePromiseRequest> m_stallRequest;
     std::atomic<bool> m_seeking { false };
+    std::atomic<bool> m_isPlaying { false };
     std::optional<MediaTimePromise::AutoRejectProducer> m_seekPromise WTF_GUARDED_BY_CAPABILITY(mainThread);
 #if HAVE(SPATIAL_TRACKING_LABEL)
     String m_defaultSpatialTrackingLabel WTF_GUARDED_BY_CAPABILITY(mainThread);

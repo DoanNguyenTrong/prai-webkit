@@ -68,7 +68,7 @@ void UIScriptControllerWPE::copyText(JSStringRef text)
     if (!TestController::singleton().useWPELegacyAPI()) {
         auto* clipboard = wpe_display_get_clipboard(wpe_display_get_primary());
         auto* content = wpe_clipboard_content_new();
-        wpe_clipboard_content_set_text(content, text->string().utf8().data());
+        wpe_clipboard_content_set_text(content, makeUTF8CString(text->string()).legacyCStringPointer());
         wpe_clipboard_set_content(clipboard, content);
         wpe_clipboard_content_unref(content);
     }
@@ -207,9 +207,9 @@ void UIScriptControllerWPE::sendEventStream(JSStringRef eventsJSON, JSValueRef c
             break;
         }
 
-        auto eventTypeString = eventObject->getString("type"_s);
+        String eventTypeString = eventObject->getString("type"_s);
         if (!eventTypeString) {
-            WTFLogAlways("Failed to find type key in %s", eventTypeString.utf8().data());
+            SAFE_WTFLOGALWAYS("Failed to find type key in %s", eventTypeString);
             break;
         }
 
@@ -217,15 +217,15 @@ void UIScriptControllerWPE::sendEventStream(JSStringRef eventsJSON, JSValueRef c
             auto phase = EventSenderProxy::WheelEventPhase::None;
             auto momentumPhase = EventSenderProxy::WheelEventPhase::None;
 
-            auto phaseString = eventObject->getString("phase"_s);
+            String phaseString = eventObject->getString("phase"_s);
             if (!phaseString.isNull())
                 phase = wheelEventPhaseFromString(phaseString);
 
-            auto momentumPhaseString = eventObject->getString("momentumPhase"_s);
+            String momentumPhaseString = eventObject->getString("momentumPhase"_s);
             if (!momentumPhaseString.isNull()) {
                 momentumPhase = wheelEventPhaseFromString(momentumPhaseString);
                 if (momentumPhase == EventSenderProxy::WheelEventPhase::Cancelled || momentumPhase == EventSenderProxy::WheelEventPhase::MayBegin) {
-                    WTFLogAlways("Invalid value %s for momentumPhase", momentumPhaseString.utf8().data());
+                    SAFE_WTFLOGALWAYS("Invalid value %s for momentumPhase", momentumPhaseString);
                     break;
                 }
             }

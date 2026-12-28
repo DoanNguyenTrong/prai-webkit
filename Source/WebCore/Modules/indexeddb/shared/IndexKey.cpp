@@ -26,6 +26,7 @@
 #include "config.h"
 #include "IndexKey.h"
 
+#include <wtf/Borrow.h>
 #include <wtf/CrossThreadCopier.h>
 
 namespace WebCore {
@@ -35,16 +36,6 @@ IndexKey::IndexKey() = default;
 IndexKey::IndexKey(Data&& keys)
     : m_keys(WTF::move(keys))
 {
-}
-
-IndexKey IndexKey::isolatedCopy() const &
-{
-    return { crossThreadCopy(m_keys) };
-}
-
-IndexKey IndexKey::isolatedCopy() &&
-{
-    return { crossThreadCopy(WTF::move(m_keys)) };
 }
 
 IDBKeyData IndexKey::asOneKey() const
@@ -69,12 +60,12 @@ Vector<IDBKeyData> IndexKey::multiEntry() const
         if (keyData.isValid())
             multiEntry.append(keyData);
     }, [&](const Vector<IDBKeyData>& keyDataVector) {
-        for (auto& key : keyDataVector) {
+        for (auto& key : borrow(keyDataVector)) {
             if (!key.isValid())
                 continue;
 
             bool skip = false;
-            for (auto& otherKey : multiEntry) {
+            for (auto& otherKey : borrow(multiEntry)) {
                 if (key == otherKey) {
                     skip = true;
                     break;
@@ -98,7 +89,7 @@ void IndexKey::updatePlaceholderKeys(const IDBKeyData& newKeyData)
         if (!keyData.isValid() && keyData.isPlaceholder())
             keyData = newKeyData;
     }, [&](Vector<IDBKeyData>& keyDataVector) {
-        for (auto& keyData : keyDataVector) {
+        for (auto& keyData : borrow(keyDataVector)) {
             if (!keyData.isValid() && keyData.isPlaceholder())
                 keyData = newKeyData;
         }

@@ -31,7 +31,7 @@ DMA_BUF_TARGET = "//src/libANGLE/renderer/vulkan:angle_android_vulkan_dma_buf"
 BLUEPRINT_COMMENT_PROPERTY = '__android_bp_comment'
 
 CURRENT_SDK_VERSION = 'current'
-MIN_SDK_VERSION = '28'
+MIN_SDK_VERSION = '35'
 TARGET_SDK_VERSION = '37'
 STL = 'libc++_static'
 
@@ -243,6 +243,9 @@ target_blockist = [
     '//build/config:shared_library_deps',
     '//third_party/zlib:zlib',
     '//third_party/zlib/google:compression_utils_portable',
+    # Replaced by Android's zstd
+    '//third_party/zstd:compress',
+    '//third_party/zstd:decompress',
 
     # end2end tests: -> platform libgtest, libgmock
     '//testing/gtest:gtest',
@@ -282,6 +285,8 @@ include_blocklist = [
     '//out/Android/gen/third_party/glslang/src/include/',
     '//third_party/zlib/',
     '//third_party/zlib/google/',
+    # Resolved by Android's libzstd_ndk
+    '//third_party/zstd/src/lib/',
     # end2end tests: -> platform libgtest, libgmock
     '//third_party/googletest/custom/',
     '//third_party/googletest/src/googletest/include/',
@@ -388,6 +393,10 @@ def gn_deps_to_blueprint_deps(abi, target, build_info):
             # Replace zlib by Android's zlib, compression_utils_portable is the root dependency
             shared_libs.append('libz')
             static_libs.extend(['zlib_google_compression_utils_portable'])
+        elif dep in ('//third_party/zstd:compress', '//third_party/zstd:decompress'):
+            # Replace zstd by Android's zstd, built against the NDK for ANGLE
+            if 'libzstd_ndk' not in static_libs:
+                static_libs.append('libzstd_ndk')
         elif dep == '//testing/gtest:gtest':
             static_libs.append('libgtest_ndk_c++')
         elif dep == '//testing/gmock:gmock':
@@ -585,6 +594,7 @@ def library_target_to_blueprint(target, build_info) -> list[tuple[str, dict]]:
             bp['defaults'].append('angle_vendor_cc_defaults')
             bp['defaults'].append('angle_dma_buf_cc_defaults')
             bp['afdo'] = True
+            bp['required'] = ['angle_feature_config']
         bps_for_abis[abi] = bp
 
     common_bp = merge_bps(bps_for_abis)
@@ -1148,11 +1158,11 @@ def main():
         ],
         'license_text': [
             'LICENSE',
-            'src/common/third_party/xxhash/LICENSE',
-            'src/libANGLE/renderer/vulkan/shaders/src/third_party/ffx_spd/LICENSE',
+            'src/common/third_party/xxhash/src/LICENSE',
+            'src/libANGLE/renderer/vulkan/shaders/src/third_party/ffx_spd/src/LICENSE',
             'src/tests/test_utils/third_party/LICENSE',
-            'src/third_party/libXNVCtrl/LICENSE',
-            'src/third_party/volk/LICENSE.md',
+            'src/third_party/libxnvctrl/LICENSE',
+            'src/third_party/volk/src/LICENSE.md',
             'third_party/abseil-cpp/LICENSE',
             'third_party/glslang/LICENSE',
             'third_party/glslang/src/LICENSE.txt',
@@ -1197,31 +1207,6 @@ def main():
         'sub_dir': 'permissions',
     }))
 
-    blueprint_targets.append((
-        'java_defaults',
-        {
-            'name': 'ANGLE_java_defaults',
-            'sdk_version': 'system_current',
-            'target_sdk_version': TARGET_SDK_VERSION,
-            'min_sdk_version': MIN_SDK_VERSION,
-            'compile_multilib': 'both',
-            'use_embedded_native_libs': True,
-            'jni_libs': [
-                # hack: assume ABI_ARM
-                gn_target_to_blueprint_target(target, build_info[ABI_ARM][target])
-                for target in ROOT_TARGETS
-            ],
-            'aaptflags': [
-                '-0 .json',  # Don't compress *.json files
-                "--extra-packages com.android.angle.common",
-            ],
-            'srcs': [':ANGLE_srcs'],
-            'privileged': True,
-            'product_specific': True,
-            'owner': 'google',
-            'required': ['android.software.angle.xml'],
-        }))
-
     blueprint_targets.append(('android_library', {
         'name': 'ANGLE_library',
         'sdk_version': 'system_current',
@@ -1232,18 +1217,6 @@ def main():
         'aaptflags': ['-0 .json',],
         'manifest': 'src/android_system_settings/src/com/android/angle/AndroidManifest.xml',
         'static_libs': ['androidx.preference_preference',],
-    }))
-
-    blueprint_targets.append(('android_app', {
-        'name': 'ANGLE',
-        'defaults': ['ANGLE_java_defaults'],
-        'manifest': 'src/android_system_settings/src/com/android/angle/AndroidManifest.xml',
-        'static_libs': ['ANGLE_library'],
-        'optimize': {
-            'enabled': True,
-            'shrink': True,
-        },
-        'asset_dirs': ['src/android_system_settings/assets',],
     }))
 
     blueprint_targets.append((

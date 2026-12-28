@@ -101,7 +101,9 @@ Storage::Record Entry::encodeAsStorageRecord() const
         encoder << m_redirectRequest;
 
     encoder << m_maxAgeCap;
-    
+
+    encoder << m_response.resolvedCNAMEChain();
+
     encoder.encodeChecksum();
 
     Data header(encoder.span());
@@ -126,6 +128,7 @@ std::unique_ptr<Entry> Entry::decodeStorageRecord(const Storage::Record& storage
         return nullptr;
     entry->m_response = WTF::move(*response);
     entry->m_response.setSource(WebCore::ResourceResponse::Source::DiskCache);
+    ASSERT(entry->m_response.isNull() || decodeStorageRecordResponseURL(storageEntry) == entry->m_response.url());
 
     std::optional<bool> hasVaryingRequestHeaders;
     decoder >> hasVaryingRequestHeaders;
@@ -163,12 +166,32 @@ std::unique_ptr<Entry> Entry::decodeStorageRecord(const Storage::Record& storage
         return nullptr;
     entry->m_maxAgeCap = WTF::move(*maxAgeCap);
 
+    std::optional<Vector<String>> resolvedCNAMEChain;
+    decoder >> resolvedCNAMEChain;
+    if (!resolvedCNAMEChain)
+        return nullptr;
+    entry->m_response.setResolvedCNAMEChain(WTF::move(*resolvedCNAMEChain));
+
     if (!decoder.verifyChecksum()) {
         LOG(NetworkCache, "(NetworkProcess) checksum verification failure\n");
         return nullptr;
     }
 
     return entry;
+}
+
+std::optional<URL> Entry::decodeStorageRecordResponseURL(const Storage::Record& storageEntry)
+{
+    WTF::Persistence::Decoder decoder(storageEntry.header.span());
+
+    std::optional<bool> responseIsNull;
+    decoder >> responseIsNull;
+    if (!responseIsNull || *responseIsNull)
+        return std::nullopt;
+
+    std::optional<URL> url;
+    decoder >> url;
+    return url;
 }
 
 bool Entry::hasReachedPrevalentResourceAgeCap() const

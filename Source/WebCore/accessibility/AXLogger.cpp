@@ -45,6 +45,7 @@
 #include "LogInitialization.h"
 #include "Logging.h"
 #include <algorithm>
+#include <wtf/Borrow.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/OptionSet.h>
 #include <wtf/text/MakeString.h>
@@ -116,7 +117,7 @@ AXLogger::~AXLogger()
 void AXLogger::log(const String& message)
 {
     if (shouldLog())
-        LOG(Accessibility, "%s", message.utf8().data());
+        LOG_WITH_STREAM(Accessibility, stream << message);
 }
 
 void AXLogger::log(const char* message)
@@ -140,7 +141,7 @@ void AXLogger::log(RefPtr<AXCoreObject> object)
         else
             stream << "null";
 
-        LOG(Accessibility, "%s", stream.release().utf8().data());
+        LOG(Accessibility, "%s", stream.release());
     }
 }
 
@@ -154,7 +155,7 @@ void AXLogger::log(const Vector<Ref<AXCoreObject>>& objects)
             stream << object.get();
         stream << "]";
 
-        LOG(Accessibility, "%s", stream.release().utf8().data());
+        LOG(Accessibility, "%s", stream.release());
     }
 }
 
@@ -164,7 +165,7 @@ void AXLogger::log(const std::pair<Ref<AccessibilityObject>, AXNotificationWithD
         TextStream stream(TextStream::LineMode::MultipleLine);
         stream << "Notification " << notification.second.notification << " for object ";
         stream << notification.first.get();
-        LOG(Accessibility, "%s", stream.release().utf8().data());
+        LOG(Accessibility, "%s", stream.release());
     }
 }
 
@@ -177,7 +178,7 @@ void AXLogger::log(const std::pair<RefPtr<AXCoreObject>, AXNotification>& notifi
             stream << *notification.first;
         else
             stream << "null";
-        LOG(Accessibility, "%s", stream.release().utf8().data());
+        LOG(Accessibility, "%s", stream.release());
     }
 }
 
@@ -188,7 +189,7 @@ void AXLogger::log(const AccessibilitySearchCriteria& criteria)
 
     TextStream stream(TextStream::LineMode::MultipleLine);
     stream << criteria;
-    LOG(Accessibility, "%s", stream.release().utf8().data());
+    LOG(Accessibility, "%s", stream.release());
 }
 
 void AXLogger::log(AccessibilityObjectInclusion inclusion)
@@ -198,7 +199,7 @@ void AXLogger::log(AccessibilityObjectInclusion inclusion)
 
     TextStream stream(TextStream::LineMode::SingleLine);
     stream.dumpProperty("ObjectInclusion"_s, inclusion);
-    LOG(Accessibility, "%s", stream.release().utf8().data());
+    LOG(Accessibility, "%s", stream.release());
 }
 
 void AXLogger::log(AXRelation relation)
@@ -208,7 +209,7 @@ void AXLogger::log(AXRelation relation)
 
     TextStream stream(TextStream::LineMode::SingleLine);
     stream.dumpProperty("RelationType"_s, relation);
-    LOG(Accessibility, "%s", stream.release().utf8().data());
+    LOG(Accessibility, "%s", stream.release());
 }
 
 #if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
@@ -217,7 +218,7 @@ void AXLogger::log(AXIsolatedTree& tree)
     if (shouldLog()) {
         TextStream stream(TextStream::LineMode::MultipleLine);
         stream << tree;
-        LOG(Accessibility, "%s", stream.release().utf8().data());
+        LOG(Accessibility, "%s", stream.release());
     }
 }
 #endif
@@ -227,7 +228,7 @@ void AXLogger::log(AXObjectCache& axObjectCache)
     if (shouldLog()) {
         TextStream stream(TextStream::LineMode::MultipleLine);
         stream << axObjectCache;
-        LOG(Accessibility, "%s", stream.release().utf8().data());
+        LOG(Accessibility, "%s", stream.release());
     }
 }
 
@@ -237,8 +238,7 @@ void AXLogger::log(const String& collectionName, const AXObjectCache::DeferredCo
     WTF::switchOn(collection,
         [&size] (const HashMap<Element*, String>& typedCollection) { size = typedCollection.size(); },
         [&size] (const HashSet<AXID>& typedCollection) { size = typedCollection.size(); },
-        [&size] (const ListHashSet<Node*>& typedCollection) { size = typedCollection.size(); },
-        [&size] (const ListHashSet<Ref<AccessibilityObject>>& typedCollection) { size = typedCollection.size(); },
+        [&size](const OrderedHashSet<Ref<AccessibilityObject>>& typedCollection) { size = typedCollection.size(); },
         [&size] (const Vector<AXObjectCache::AttributeChange>& typedCollection) { size = typedCollection.size(); },
         [&size] (const Vector<AXObjectCache::CanvasFocusPathBoundsChange>& typedCollection) { size = typedCollection.size(); },
         [&size] (const Vector<std::pair<Node*, Node*>>& typedCollection) { size = typedCollection.size(); },
@@ -404,6 +404,9 @@ TextStream& operator<<(TextStream& stream, AccessibilitySearchKey searchKey)
         break;
     case AccessibilitySearchKey::VisitedLink:
         stream << "VisitedLink";
+        break;
+    case AccessibilitySearchKey::FormFieldWithError:
+        stream << "FormFieldWithError";
         break;
     };
 
@@ -807,9 +810,6 @@ TextStream& operator<<(WTF::TextStream& stream, AXProperty property)
     case AXProperty::ExplicitAutoCompleteValue:
         stream << "ExplicitAutoCompleteValue";
         break;
-    case AXProperty::ExplicitInvalidStatus:
-        stream << "ExplicitInvalidStatus";
-        break;
     case AXProperty::ExplicitLiveRegionRelevant:
         stream << "ExplicitLiveRegionRelevant";
         break;
@@ -866,6 +866,9 @@ TextStream& operator<<(WTF::TextStream& stream, AXProperty property)
     case AXProperty::HasExplicitGroupRole:
         stream << "HasExplicitGroupRole";
         break;
+    case AXProperty::InvalidStatus:
+        stream << "InvalidStatus";
+        break;
     case AXProperty::IsARIAHidden:
         stream << "IsARIAHidden";
         break;
@@ -896,8 +899,8 @@ TextStream& operator<<(WTF::TextStream& stream, AXProperty property)
     case AXProperty::IncrementButton:
         stream << "IncrementButton";
         break;
-    case AXProperty::InitialLocalRect:
-        stream << "InitialLocalRect";
+    case AXProperty::InitialRelativeFrame:
+        stream << "InitialRelativeFrame";
         break;
     case AXProperty::InnerHTML:
         stream << "InnerHTML";
@@ -941,17 +944,23 @@ TextStream& operator<<(WTF::TextStream& stream, AXProperty property)
     case AXProperty::IsExposableTable:
         stream << "IsExposableTable";
         break;
-    case AXProperty::IsExposedTableCell:
-        stream << "IsExposedTableCell";
-        break;
     case AXProperty::IsFieldset:
         stream << "IsFieldset";
+        break;
+    case AXProperty::IsExposedTableCell:
+        stream << "IsExposedTableCell";
         break;
     case AXProperty::IsIgnored:
         stream << "IsIgnored";
         break;
     case AXProperty::IsIndeterminate:
         stream << "IsIndeterminate";
+        break;
+    case AXProperty::IsInsideNativeTextControl:
+        stream << "IsInsideNativeTextControl";
+        break;
+    case AXProperty::IsInUserAgentShadowTree:
+        stream << "IsInUserAgentShadowTree";
         break;
     case AXProperty::IsInlineText:
         stream << "IsInlineText";
@@ -1010,6 +1019,9 @@ TextStream& operator<<(WTF::TextStream& stream, AXProperty property)
     case AXProperty::IsPressed:
         stream << "IsPressed";
         break;
+    case AXProperty::IsReplacedElementForTextEmission:
+        stream << "IsReplacedElementForTextEmission";
+        break;
     case AXProperty::IsRequired:
         stream << "IsRequired";
         break;
@@ -1067,9 +1079,6 @@ TextStream& operator<<(WTF::TextStream& stream, AXProperty property)
     case AXProperty::LinethroughColor:
         stream << "LinethroughColor";
         break;
-    case AXProperty::ListMarkerLineID:
-        stream << "ListMarkerLineID";
-        break;
     case AXProperty::ListMarkerText:
         stream << "ListMarkerText";
         break;
@@ -1084,6 +1093,9 @@ TextStream& operator<<(WTF::TextStream& stream, AXProperty property)
         break;
     case AXProperty::MathFencedCloseString:
         stream << "MathFencedCloseString";
+        break;
+    case AXProperty::MathEncloseNotation:
+        stream << "MathEncloseNotation";
         break;
     case AXProperty::MathLineThickness:
         stream << "MathLineThickness";
@@ -1191,6 +1203,9 @@ TextStream& operator<<(WTF::TextStream& stream, AXProperty property)
     case AXProperty::ScreenRelativePosition:
         stream << "ScreenRelativePosition";
         break;
+    case AXProperty::SelectedOptionCheckmark:
+        stream << "SelectedOptionCheckmark";
+        break;
     case AXProperty::SelectedTextRange:
         stream << "SelectedTextRange";
         break;
@@ -1275,9 +1290,6 @@ TextStream& operator<<(WTF::TextStream& stream, AXProperty property)
     case AXProperty::VerticalScrollBar:
         stream << "VerticalScrollBar";
         break;
-    case AXProperty::VisibleChildren:
-        stream << "VisibleChildren";
-        break;
     case AXProperty::VisibleRows:
         stream << "VisibleRows";
         break;
@@ -1315,7 +1327,7 @@ TextStream& operator<<(TextStream& stream, AXIsolatedTree& tree)
 
 void streamIsolatedSubtreeOnMainThread(TextStream& stream, const AXIsolatedTree& tree, AXID objectID, const OptionSet<AXStreamOptions>& options)
 {
-    AX_ASSERT(isMainThread());
+    assertIsMainThread();
 
     stream.increaseIndent();
     TextStream::GroupScope groupScope(stream);
@@ -1327,7 +1339,7 @@ void streamIsolatedSubtreeOnMainThread(TextStream& stream, const AXIsolatedTree&
     if (options & AXStreamOptions::ParentID)
         stream.dumpProperty("parentObject"_s, ids.parentID);
 
-    for (auto& childID : ids.childrenIDs)
+    for (auto& childID : borrow(ids.childrenIDs))
         streamIsolatedSubtreeOnMainThread(stream, tree, childID, options);
 
     stream.decreaseIndent();

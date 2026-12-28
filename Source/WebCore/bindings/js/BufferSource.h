@@ -71,14 +71,19 @@ public:
     {
     }
 
-    const VariantType& variant() const
+    template<typename... F> decltype(auto) switchOn(NOESCAPE F&&... f) const
     {
-        return m_variant;
+        return WTF::switchOn(m_variant, std::forward<F>(f)...);
     }
 
     size_t byteLength() const
     {
         return WTF::switchOn(m_variant, [](auto& buffer) { return buffer->byteLength(); });
+    }
+
+    bool isShared() const
+    {
+        return WTF::switchOn(m_variant, [](auto& buffer) { return buffer->isShared(); });
     }
 
     std::span<const uint8_t> span() const LIFETIME_BOUND

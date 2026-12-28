@@ -121,7 +121,6 @@ extension WKSeparatedImageView {
 
     /// Unavailable.
     @objc
-    @available(*, unavailable)
     public required dynamic init?(coder aDecoder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
@@ -231,7 +230,7 @@ extension WKSeparatedImageView {
 
 // MARK: - Extensions
 
-extension Logger {
+extension os.Logger {
     static let separatedImage = Logger(subsystem: "com.apple.WebKit", category: "SeparatedImage")
 }
 

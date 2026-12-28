@@ -43,6 +43,7 @@
 #include "TextIterator.h"
 #include "TextListParser.h"
 #include "VisibleUnits.h"
+#include <wtf/Borrow.h>
 #include <wtf/text/StringToIntegerConversion.h>
 
 namespace WebCore {
@@ -147,7 +148,7 @@ bool InsertTextCommand::applySmartListsIfNeeded()
 
     // Get the start of the current line
 
-    auto lineStart = logicalStartOfLine(endingSelection().visibleBase());
+    auto lineStart = startOfParagraph(endingSelection().visibleBase());
     if (lineStart.isNull() || lineStart.isOrphan()) {
         ASSERT_NOT_REACHED();
         return false;
@@ -176,7 +177,7 @@ bool InsertTextCommand::applySmartListsIfNeeded()
         return false;
     }
 
-    auto lineEnd = logicalEndOfLine(endingSelection().visibleBase());
+    auto lineEnd = endOfParagraph(endingSelection().visibleBase());
     if (lineEnd.isNull() || lineEnd.isOrphan())
         return false;
 
@@ -192,11 +193,11 @@ bool InsertTextCommand::applySmartListsIfNeeded()
 
     auto smartListRangeForPreviousLine = [&] -> std::optional<SimpleRange> {
         auto positionBeforeStartOfCurrentLine = lineStart.previous();
-        auto previousLineStart = logicalStartOfLine(positionBeforeStartOfCurrentLine);
+        auto previousLineStart = startOfParagraph(positionBeforeStartOfCurrentLine);
         if (previousLineStart.isNull() || previousLineStart.isOrphan())
             return std::nullopt;
 
-        auto previousLineEnd = logicalEndOfLine(positionBeforeStartOfCurrentLine);
+        auto previousLineEnd = endOfParagraph(positionBeforeStartOfCurrentLine);
         if (previousLineEnd.isNull() || previousLineEnd.isOrphan())
             return std::nullopt;
 
@@ -248,7 +249,7 @@ bool InsertTextCommand::applySmartListsIfNeeded()
     // Apply the relevant attributes to the current list element
 
     auto attributes = nodeAttributesForSmartList(*listElement, *previousSmartList);
-    for (const auto& [attribute, value] : attributes)
+    for (const auto& [attribute, value] : borrow(attributes))
         setNodeAttribute(*listElement, attribute, value);
 
     // Insert a list for the current line, which will get merged into the prior line.
@@ -370,7 +371,7 @@ void InsertTextCommand::doApply()
         insertTextIntoNode(*textNode, offset, m_text, m_allowPasswordEcho);
         endPosition = Position(textNode.get(), offset + m_text.length());
         if (m_markerSupplier)
-            protect(m_markerSupplier)->addMarkersToTextNode(*textNode, offset, m_text);
+            m_markerSupplier->addMarkersToTextNode(*textNode, offset, m_text);
 
         if (m_rebalanceType == RebalanceLeadingAndTrailingWhitespaces) {
             // The insertion may require adjusting adjacent whitespace, if it is present.

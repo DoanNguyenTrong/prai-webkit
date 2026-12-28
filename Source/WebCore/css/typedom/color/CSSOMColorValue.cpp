@@ -56,7 +56,7 @@ ExceptionOr<RectifiedCSSColorPercent> CSSOMColorValue::rectifyCSSColorPercent(CS
 {
     return switchOn(WTF::move(colorPercent),
         [](double value) -> ExceptionOr<RectifiedCSSColorPercent> {
-            return { Ref<CSSNumericValue> { CSSUnitValue::create(value * 100, CSSUnitType::CSS_PERCENTAGE) } };
+            return { Ref<CSSNumericValue> { CSSUnitValue::create(value * 100, CSSUnitType::Percentage) } };
         },
         [](Ref<CSSNumericValue>&& numericValue) -> ExceptionOr<RectifiedCSSColorPercent> {
             if (numericValue->type().matches<CSSNumericBaseType::Percent>())
@@ -66,7 +66,8 @@ ExceptionOr<RectifiedCSSColorPercent> CSSOMColorValue::rectifyCSSColorPercent(CS
         [](String&& string) -> ExceptionOr<RectifiedCSSColorPercent> {
             return { CSSOMKeywordValue::rectifyKeywordish(WTF::move(string)) };
         },
-        [](Ref<CSSOMKeywordValue>&& keywordValue) -> ExceptionOr<RectifiedCSSColorPercent> {
+        [](Ref<CSSOMKeywordValue>&& keywordValueMoveIn) -> ExceptionOr<RectifiedCSSColorPercent> {
+            Ref keywordValue = WTF::move(keywordValueMoveIn);
             if (equalIgnoringASCIICase(keywordValue->value(), "none"_s))
                 return { WTF::move(keywordValue) };
             return Exception { ExceptionCode::SyntaxError, "Invalid CSSColorPercent"_s };
@@ -79,7 +80,7 @@ ExceptionOr<RectifiedCSSColorAngle> CSSOMColorValue::rectifyCSSColorAngle(CSSCol
 {
     return switchOn(WTF::move(colorAngle),
         [](double value) -> ExceptionOr<RectifiedCSSColorAngle> {
-            return { Ref<CSSNumericValue> { CSSUnitValue::create(value, CSSUnitType::CSS_DEG) } };
+            return { Ref<CSSNumericValue> { CSSUnitValue::create(value, CSSUnitType::Deg) } };
         },
         [](Ref<CSSNumericValue>&& numericValue) -> ExceptionOr<RectifiedCSSColorAngle> {
             if (numericValue->type().matches<CSSNumericBaseType::Angle>())
@@ -89,7 +90,8 @@ ExceptionOr<RectifiedCSSColorAngle> CSSOMColorValue::rectifyCSSColorAngle(CSSCol
         [](String&& string) -> ExceptionOr<RectifiedCSSColorAngle> {
             return { CSSOMKeywordValue::rectifyKeywordish(WTF::move(string)) };
         },
-        [](Ref<CSSOMKeywordValue>&& keywordValue) -> ExceptionOr<RectifiedCSSColorAngle> {
+        [](Ref<CSSOMKeywordValue>&& keywordValueMoveIn) -> ExceptionOr<RectifiedCSSColorAngle> {
+            Ref keywordValue = WTF::move(keywordValueMoveIn);
             if (equalIgnoringASCIICase(keywordValue->value(), "none"_s))
                 return { WTF::move(keywordValue) };
             return Exception { ExceptionCode::SyntaxError, "Invalid CSSColorAngle"_s };
@@ -102,7 +104,7 @@ ExceptionOr<RectifiedCSSColorNumber> CSSOMColorValue::rectifyCSSColorNumber(CSSC
 {
     return switchOn(WTF::move(colorNumber),
         [](double value) -> ExceptionOr<RectifiedCSSColorNumber> {
-            return { Ref<CSSNumericValue> { CSSUnitValue::create(value, CSSUnitType::CSS_NUMBER) } };
+            return { Ref<CSSNumericValue> { CSSUnitValue::create(value, CSSUnitType::Number) } };
         },
         [](Ref<CSSNumericValue>&& numericValue) -> ExceptionOr<RectifiedCSSColorNumber> {
             if (numericValue->type().matchesNumber())
@@ -112,7 +114,8 @@ ExceptionOr<RectifiedCSSColorNumber> CSSOMColorValue::rectifyCSSColorNumber(CSSC
         [](String&& string) -> ExceptionOr<RectifiedCSSColorNumber> {
             return { CSSOMKeywordValue::rectifyKeywordish(WTF::move(string)) };
         },
-        [](Ref<CSSOMKeywordValue>&& keywordValue) -> ExceptionOr<RectifiedCSSColorNumber> {
+        [](Ref<CSSOMKeywordValue>&& keywordValueMoveIn) -> ExceptionOr<RectifiedCSSColorNumber> {
+            Ref keywordValue = WTF::move(keywordValueMoveIn);
             if (equalIgnoringASCIICase(keywordValue->value(), "none"_s))
                 return { WTF::move(keywordValue) };
             return Exception { ExceptionCode::SyntaxError, "Invalid CSSColorNumber"_s };

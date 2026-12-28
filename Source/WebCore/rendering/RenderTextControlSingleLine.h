@@ -28,21 +28,38 @@
 namespace WebCore {
 class RenderTextControlInnerBlock;
 
+namespace Paint {
+class FormControlHitTester;
+}
+
 class RenderTextControlSingleLine : public RenderTextControl {
     WTF_MAKE_TZONE_ALLOCATED(RenderTextControlSingleLine);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(RenderTextControlSingleLine);
+    friend class Paint::FormControlHitTester;
 public:
-    RenderTextControlSingleLine(Type, HTMLInputElement&, Style::ComputedStyle&&);
+    RenderTextControlSingleLine(Type, HTMLInputElement&, UniqueRef<Style::ComputedStyle>&&);
     virtual ~RenderTextControlSingleLine();
-
-    RenderTextControlInnerBlock* innerTextRenderer() const;
 
     bool innerTextElementHasNonVisibleOverflow() const;
 
+    void setSizeInCharacters(size_t, bool sizeIncludesDecoration);
+    void setIsNumberField(bool isNumberField) { m_isNumberField = isNumberField; }
+    bool isNumberField() const { return m_isNumberField; }
+    void setHasAutofillStrongPasswordButton(bool);
+
+    RenderBox* containerRenderer() const;
+    RenderBox* innerBlockRenderer() const;
+    RenderBox* autoFillButtonRenderer() const;
+    RenderBox* spinButtonRenderer() const;
+    void setContainerRenderer(RenderBox&);
+    void setInnerBlockRenderer(RenderBox&);
+    void setAutoFillButtonRenderer(RenderBox&);
+    void setSpinButtonRenderer(RenderBox&);
+
+    virtual LayoutUnit decorationWidth(LayoutUnit inputWidth) const;
+
 protected:
-    HTMLElement* containerElement() const;
-    HTMLElement* innerBlockElement() const;
-    HTMLInputElement& NODELETE inputElement() const;
+    NODELETE HTMLInputElement& inputElement() const;
 
 private:
     void textFormControlElement() const = delete;
@@ -51,8 +68,6 @@ private:
     LayoutRect controlClipRect(const LayoutPoint&) const override;
 
     void layout() override;
-
-    bool nodeAtPoint(const HitTestRequest&, HitTestResult&, const HitTestLocation& locationInContainer, const LayoutPoint& accumulatedOffset, HitTestAction) override;
 
     void autoscroll(const IntPoint&) override;
 
@@ -67,25 +82,20 @@ private:
     bool scroll(ScrollDirection, ScrollGranularity, unsigned stepCount = 1, Element** stopElement = nullptr, RenderBox* startBox = nullptr, const IntPoint& wheelEventAbsolutePoint = IntPoint()) final;
     bool logicalScroll(ScrollLogicalDirection, ScrollGranularity, unsigned stepCount = 1, Element** stopElement = nullptr) final;
 
-    int textBlockWidth() const;
     float getAverageCharWidth() override;
     LayoutUnit preferredContentLogicalWidth(float charWidth) const override;
     LayoutUnit computeControlLogicalHeight(LayoutUnit lineHeight, LayoutUnit nonContentHeight) const override;
-    
-    void styleDidChange(Style::Difference, const Style::ComputedStyle* oldStyle) override;
 
-    HTMLElement* innerSpinButtonElement() const;
+    SingleThreadWeakPtr<RenderBox> m_containerRenderer;
+    SingleThreadWeakPtr<RenderBox> m_innerBlockRenderer;
+    SingleThreadWeakPtr<RenderBox> m_autoFillButtonRenderer;
+    SingleThreadWeakPtr<RenderBox> m_spinButtonRenderer;
+
+    size_t m_sizeInCharacters { 0 };
+    bool m_sizeIncludesDecoration { false };
+    bool m_isNumberField { false };
+    bool m_hasAutofillStrongPasswordButton { false };
 };
-
-inline HTMLElement* RenderTextControlSingleLine::containerElement() const
-{
-    return inputElement().containerElement();
-}
-
-inline HTMLElement* RenderTextControlSingleLine::innerBlockElement() const
-{
-    return inputElement().innerBlockElement();
-}
 
 // ----------------------------
 
@@ -93,12 +103,21 @@ class RenderTextControlInnerBlock final : public RenderBlockFlow {
     WTF_MAKE_TZONE_ALLOCATED(RenderTextControlInnerBlock);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(RenderTextControlInnerBlock);
 public:
-    RenderTextControlInnerBlock(Element&, Style::ComputedStyle&&);
+    RenderTextControlInnerBlock(Element&, UniqueRef<Style::ComputedStyle>&&);
     virtual ~RenderTextControlInnerBlock();
+
+    bool requiresLayerForScreenCaptureProtection() const { return m_requiresLayerForScreenCaptureProtection; }
+    bool shouldHideFromScreenCapture() const { return m_shouldHideFromScreenCapture; }
+    void setScreenCaptureProtection(bool requiresLayer, bool shouldHide);
+    void setIsInStrongPasswordField(bool isInStrongPasswordField) { m_isInStrongPasswordField = isInStrongPasswordField; }
 
 private:
     bool hasLineIfEmpty() const override { return true; }
-    bool canBeProgramaticallyScrolled() const override;
+    bool canBeProgramaticallyScrolled() const override { return !m_isInStrongPasswordField; }
+
+    bool m_requiresLayerForScreenCaptureProtection { false };
+    bool m_shouldHideFromScreenCapture { false };
+    bool m_isInStrongPasswordField { false };
 };
 
 } // namespace WebCore

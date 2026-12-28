@@ -70,8 +70,6 @@ public:
             , bodyHash(bodyHash)
         {
         }
-        Record isolatedCopy() const & { return { crossThreadCopy(key), timeStamp, header, body, bodyHash }; }
-        Record isolatedCopy() && { return { crossThreadCopy(WTF::move(key)), timeStamp, WTF::move(header), WTF::move(body), WTF::move(bodyHash) }; }
         bool isNull() const { return key.isNull(); }
 
         Key key;
@@ -101,6 +99,7 @@ public:
     // This may call completion handler synchronously on failure.
     using RetrieveCompletionHandler = CompletionHandler<bool(Record&&, const Timings&)>;
     void retrieve(const Key&, unsigned priority, RetrieveCompletionHandler&&);
+    NODELETE bool mayContain(const Key&) const;
 
     using MappedBodyHandler = Function<void (const Data& mappedBody)>;
     void store(const Record&, MappedBodyHandler&&, bool storeBlobInMemoryCache = false);
@@ -108,6 +107,7 @@ public:
     void remove(const Key&);
     void remove(const Vector<Key>&, CompletionHandler<void()>&&);
     void clear(String&& type, WallTime modifiedSinceTime, CompletionHandler<void()>&&);
+    Vector<Key> pendingWriteKeys(const String& type, const std::optional<String>& partition) const;
 
     struct RecordInfo {
         size_t bodySize;
@@ -128,14 +128,14 @@ public:
 
     void setCapacity(size_t);
     size_t capacity() const { return m_capacity; }
-    size_t NODELETE approximateSize() const;
+    NODELETE size_t approximateSize() const;
 
     // Incrementing this number will delete all existing cache content for everyone. Do you really need to do it?
-    static const unsigned version = 17;
+    static const unsigned version = 19;
 
-    String basePathIsolatedCopy() const;
+    const String& basePath() const LIFETIME_BOUND { return m_basePath; }
     String versionPath() const;
-    String recordsPathIsolatedCopy() const;
+    const String& recordsPath() const LIFETIME_BOUND { return m_recordsPath; }
 
     const Salt& salt() const LIFETIME_BOUND { return m_salt; }
 
@@ -150,7 +150,7 @@ private:
     String recordPathForKey(const Key&) const;
     String blobPathForKey(const Key&) const;
 
-    void traverseWithinRootPath(const String& rootPath, const String& type, OptionSet<TraverseFlag>, TraverseHandler&&);
+    void traverseInternal(const String& partitionName, const String& type, OptionSet<TraverseFlag>, TraverseHandler&&);
 
     void synchronize();
     void deleteOldVersions();
@@ -180,17 +180,18 @@ private:
     void updateFileModificationTime(String&& path);
     void removeFromPendingWriteOperations(const Key&);
 
-    ConcurrentWorkQueue& ioQueue() { return m_ioQueue.get(); }
-    ConcurrentWorkQueue& backgroundIOQueue() { return m_backgroundIOQueue.get(); }
-    WorkQueue& serialBackgroundIOQueue() { return m_serialBackgroundIOQueue.get(); }
+    ConcurrentWorkQueue& ioQueue() LIFETIME_BOUND { return m_ioQueue.get(); }
+    ConcurrentWorkQueue& backgroundIOQueue() LIFETIME_BOUND { return m_backgroundIOQueue.get(); }
+    WorkQueue& serialBackgroundIOQueue() LIFETIME_BOUND { return m_serialBackgroundIOQueue.get(); }
 
-    bool NODELETE mayContain(const Key&) const;
-    bool NODELETE mayContainBlob(const Key&) const;
+    NODELETE bool mayContainBlob(const Key&) const;
 
     void addToRecordFilter(const Key&);
     void deleteFiles(const Key&);
 
-    static bool NODELETE isHigherPriority(const std::unique_ptr<ReadOperation>&, const std::unique_ptr<ReadOperation>&);
+    struct ReadOperationIsLowerPriority {
+        NODELETE bool operator()(const std::unique_ptr<ReadOperation>&, const std::unique_ptr<ReadOperation>&) const;
+    };
 
     size_t estimateRecordsSize(unsigned recordCount, unsigned blobCount) const;
     uint32_t volumeBlockSize() const;
@@ -217,7 +218,7 @@ private:
     Vector<Key::HashType> m_recordFilterHashesAddedDuringSynchronization;
     Vector<Key::HashType> m_blobFilterHashesAddedDuringSynchronization;
 
-    PriorityQueue<std::unique_ptr<ReadOperation>, &isHigherPriority> m_pendingReadOperations;
+    PriorityQueue<std::unique_ptr<ReadOperation>, ReadOperationIsLowerPriority> m_pendingReadOperations;
     HashMap<ReadOperationIdentifier, std::unique_ptr<ReadOperation>> m_activeReadOperations;
     WebCore::Timer m_readOperationTimeoutTimer;
 
@@ -240,3 +241,5 @@ private:
 
 }
 }
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebKit::NetworkCache::Storage::Record> = true;

@@ -33,8 +33,7 @@
 #include "StylePrimitiveNumericTypes+Conversions.h"
 #include "StylePrimitiveNumericTypes+Evaluation.h"
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 using namespace CSS::Literals;
 
@@ -78,8 +77,8 @@ auto CSSValueConversion<BorderRadiusValue>::operator()(BuilderState& state, cons
         return { 0_css_px, 0_css_px };
 
     return {
-        toStyleFromCSSValue<LengthPercentage<CSS::NonnegativeUnzoomed>>(state, pair->first),
-        toStyleFromCSSValue<LengthPercentage<CSS::NonnegativeUnzoomed>>(state, pair->second)
+        toStyleFromCSSValue<LengthPercentage<CSS::Nonnegative>>(state, pair->first),
+        toStyleFromCSSValue<LengthPercentage<CSS::Nonnegative>>(state, pair->second)
     };
 }
 
@@ -105,5 +104,4 @@ auto Evaluation<BorderRadius, LayoutRoundedRect::Radii>::operator()(const Border
     };
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

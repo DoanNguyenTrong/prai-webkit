@@ -34,6 +34,7 @@
 #import "ProcessStateMonitor.h"
 #import "RunningBoardServicesSPI.h"
 #import "WebProcessPool.h"
+#import <pal/cocoa/SPIConstants.h>
 #import <wtf/HashMap.h>
 #import <wtf/OSObjectPtr.h>
 #import <wtf/RunLoop.h>
@@ -70,7 +71,7 @@ static const Seconds releaseBackgroundTaskAfterExpirationDelay { 2_s };
 
 static bool processHasActiveRunTimeLimitation()
 {
-    return [RBSProcessHandle currentProcess].activeLimitations.runTime != RBSProcessTimeLimitationNone;
+    return [RBSProcessHandle currentProcess].activeLimitations.runTime != PAL::RBSProcessTimeLimitationNone;
 }
 
 @interface WKProcessAssertionBackgroundTaskManager
@@ -147,7 +148,7 @@ static bool processHasActiveRunTimeLimitation()
 
 - (void)_notifyAssertionsOfImminentSuspension
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
 
     // Note that we don't expect clients to register new assertions when getting notified that the UI assertion will expire imminently.
     // If clients were to do so, then those new assertions would not get notified of the imminent suspension.
@@ -188,7 +189,7 @@ static bool processHasActiveRunTimeLimitation()
 
 - (void)_updateBackgroundTask
 {
-    if (!_assertionsNeedingBackgroundTask.isEmptyIgnoringNullReferences() && (![self _hasBackgroundTask] || _backgroundTaskWasInvalidated)) {
+    if (!_assertionsNeedingBackgroundTask.computeIsEmpty() && (![self _hasBackgroundTask] || _backgroundTaskWasInvalidated)) {
         if (processHasActiveRunTimeLimitation()) {
             RELEASE_LOG(ProcessSuspension, "%p - WKProcessAssertionBackgroundTaskManager: Ignored request to start a new background task because RunningBoard has already started the expiration timer", self);
             return;
@@ -203,11 +204,11 @@ static bool processHasActiveRunTimeLimitation()
         _backgroundTaskWasInvalidated = false;
         [_backgroundTask acquireWithInvalidationHandler:nil];
         RELEASE_LOG(ProcessSuspension, "WKProcessAssertionBackgroundTaskManager: Took a FinishTaskInterruptable assertion for own process");
-    } else if (_assertionsNeedingBackgroundTask.isEmptyIgnoringNullReferences()) {
+    } else if (_assertionsNeedingBackgroundTask.computeIsEmpty()) {
         // Release the background task asynchronously because releasing the background task may destroy the ProcessThrottler and we don't
         // want it to get destroyed while in the middle of updating its assertion.
         RunLoop::mainSingleton().dispatch([self, strongSelf = retainPtr(self)] {
-            if (_assertionsNeedingBackgroundTask.isEmptyIgnoringNullReferences())
+            if (_assertionsNeedingBackgroundTask.computeIsEmpty())
                 [self _releaseBackgroundTask];
         });
     }
@@ -238,7 +239,7 @@ static bool processHasActiveRunTimeLimitation()
 
 - (void)_handleBackgroundTaskExpirationOnMainThread
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
 
     auto remainingTime = [RBSProcessHandle currentProcess].activeLimitations.runTime;
     RELEASE_LOG(ProcessSuspension, "WKProcessAssertionBackgroundTaskManager: _handleBackgroundTaskExpirationOnMainThread (remainingTime=%g).", remainingTime);
@@ -246,7 +247,7 @@ static bool processHasActiveRunTimeLimitation()
     // If there is no time limitation, then it means that the process is now allowed to run again and the expiration notification
     // is outdated (e.g. we did not have time to process the expiration notification before suspending and thus only process it
     // upon resuming, or the user reactivated the app shortly after expiration).
-    if (remainingTime == RBSProcessTimeLimitationNone) {
+    if (remainingTime == PAL::RBSProcessTimeLimitationNone) {
         [self _releaseBackgroundTask];
         RunLoop::mainSingleton().dispatch([self, strongSelf = retainPtr(self)] {
             [self _updateBackgroundTask];
@@ -338,8 +339,6 @@ namespace WebKit {
 static ASCIILiteral runningBoardNameForAssertionType(ProcessAssertionType assertionType)
 {
     switch (assertionType) {
-    case ProcessAssertionType::NearSuspended:
-        return "Suspended"_s; // FIXME: This name is confusing since it doesn't cause suspension.
     case ProcessAssertionType::Background:
 #if PLATFORM(MAC)
         // The background assertions time out after 30 seconds on iOS but not macOS.
@@ -347,6 +346,12 @@ static ASCIILiteral runningBoardNameForAssertionType(ProcessAssertionType assert
 #else
         return "Background"_s;
 #endif
+    case ProcessAssertionType::NearSuspended:
+    case ProcessAssertionType::BackgroundIdleJetsam:
+        // FIXME: We should rename this assertion in the SDK, as the name doesn't make sense.
+        // Despite being called "suspended", this assertion type *does* allow the process to run.
+        // However, it runs at the idle jetsam band.
+        return "Suspended"_s;
     case ProcessAssertionType::UnboundedNetworking:
         return "UnboundedNetworking"_s;
     case ProcessAssertionType::Foreground:
@@ -371,6 +376,7 @@ static ASCIILiteral runningBoardDomainForAssertionType(ProcessAssertionType asse
     case ProcessAssertionType::Foreground:
     case ProcessAssertionType::MediaPlayback:
     case ProcessAssertionType::BoostedJetsam:
+    case ProcessAssertionType::BackgroundIdleJetsam:
         return "com.apple.webkit"_s;
     case ProcessAssertionType::FinishTaskCanSleep:
     case ProcessAssertionType::FinishTaskInterruptable:
@@ -403,7 +409,7 @@ ProcessAssertion::ProcessAssertion(pid_t pid, const String& reason, ProcessAsser
         auto didInvalidateBlock = [weakThis = ThreadSafeWeakPtr { *this }, runningBoardAssertionName]() mutable {
             RunLoop::mainSingleton().dispatch([weakThis = WTF::move(weakThis), runningBoardAssertionName = WTF::move(runningBoardAssertionName)] {
                 auto strongThis = weakThis.get();
-                RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion: RBS %{public}s assertion for process with PID=%d was invalidated", strongThis.get(), runningBoardAssertionName.characters(), strongThis ? strongThis->m_pid : 0);
+                RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion: RBS %{public}s assertion for process with PID=%d was invalidated", strongThis.get(), runningBoardAssertionName, strongThis ? strongThis->m_pid : 0);
                 if (strongThis)
                     strongThis->processAssertionWasInvalidated();
             });
@@ -411,16 +417,16 @@ ProcessAssertion::ProcessAssertion(pid_t pid, const String& reason, ProcessAsser
         auto willInvalidateBlock = [weakThis = ThreadSafeWeakPtr { *this }, runningBoardAssertionName]() mutable {
             RunLoop::mainSingleton().dispatch([weakThis = WTF::move(weakThis), runningBoardAssertionName = WTF::move(runningBoardAssertionName)] {
                 auto strongThis = weakThis.get();
-                RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion() RBS %{public}s assertion for process with PID=%d will be invalidated", strongThis.get(), runningBoardAssertionName.characters(), strongThis ? strongThis->m_pid : 0);
+                RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion() RBS %{public}s assertion for process with PID=%d will be invalidated", strongThis.get(), runningBoardAssertionName, strongThis ? strongThis->m_pid : 0);
                 if (strongThis)
                     strongThis->processAssertionWillBeInvalidated();
             });
         };
-        m_capability = AssertionCapability { environmentIdentifier, runningBoardDomain, runningBoardAssertionName, WTF::move(willInvalidateBlock), WTF::move(didInvalidateBlock) };
+        m_capability = AssertionCapability { String { environmentIdentifier }, runningBoardDomain, runningBoardAssertionName, WTF::move(willInvalidateBlock), WTF::move(didInvalidateBlock) };
         m_process = WTF::move(extensionProcess);
         if (m_capability && m_capability->hasPlatformCapability())
             return;
-        RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion() Failed to create capability %s", this, runningBoardAssertionName.characters());
+        RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion() Failed to create capability %s", this, runningBoardAssertionName);
     }
     init(environmentIdentifier);
 }
@@ -432,7 +438,7 @@ void ProcessAssertion::init(const String& environmentIdentifier)
     ASCIILiteral runningBoardAssertionName = runningBoardNameForAssertionType(m_assertionType);
     ASSERT(!runningBoardAssertionName.isEmpty());
     if (m_pid <= 0) {
-        RELEASE_LOG_ERROR(ProcessSuspension, "%p - ProcessAssertion: Failed to acquire RBS %{public}s assertion '%{public}s' for process because PID %d is invalid", this, runningBoardAssertionName.characters(), m_reason.utf8().data(), m_pid);
+        RELEASE_LOG_ERROR(ProcessSuspension, "%p - ProcessAssertion: Failed to acquire RBS %{public}s assertion '%{public}s' for process because PID %d is invalid", this, runningBoardAssertionName, m_reason, m_pid);
         m_wasInvalidated = true;
         return;
     }
@@ -444,16 +450,16 @@ void ProcessAssertion::init(const String& environmentIdentifier)
         target = [RBSTarget targetWithPid:m_pid environmentIdentifier:environmentIdentifier.createNSString().get()];
 
     RetainPtr domainAttribute = [RBSDomainAttribute attributeWithDomain:runningBoardDomainForAssertionType(m_assertionType).createNSString().get() name:runningBoardAssertionName.createNSString().get()];
-    m_rbsAssertion = adoptNS([[RBSAssertion alloc] initWithExplanation:m_reason.createNSString().get() target:target attributes:@[domainAttribute.get()]]);
+    lazyInitialize(m_rbsAssertion, adoptNS([[RBSAssertion alloc] initWithExplanation:m_reason.createNSString().get() target:target attributes:@[domainAttribute.get()]]));
 
     m_delegate = adoptNS([[WKRBSAssertionDelegate alloc] init]);
     [m_rbsAssertion addObserver:m_delegate.get()];
     m_delegate.get().invalidationCallback = ^{
-        RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion: RBS %{public}s assertion for process with PID=%d was invalidated", this, runningBoardAssertionName.characters(), m_pid);
+        RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion: RBS %{public}s assertion for process with PID=%d was invalidated", this, runningBoardAssertionName, m_pid);
         processAssertionWasInvalidated();
     };
     m_delegate.get().prepareForInvalidationCallback = ^{
-        RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion() RBS %{public}s assertion for process with PID=%d will be invalidated", this, runningBoardAssertionName.characters(), m_pid);
+        RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion() RBS %{public}s assertion for process with PID=%d will be invalidated", this, runningBoardAssertionName, m_pid);
         processAssertionWillBeInvalidated();
     };
 }
@@ -489,7 +495,7 @@ void ProcessAssertion::acquireAsync(CompletionHandler<void()>&& completionHandle
 
 void ProcessAssertion::acquireSync()
 {
-    RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion::acquireSync Trying to take RBS assertion '%{public}s' for process with PID=%d", this, m_reason.utf8().data(), m_pid);
+    RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion::acquireSync Trying to take RBS assertion '%{public}s' for process with PID=%d", this, m_reason, m_pid);
 #if USE(EXTENSIONKIT)
     if (m_process && m_capability && m_capability->hasPlatformCapability()) {
         Locker locker { s_capabilityLock };
@@ -500,23 +506,23 @@ void ProcessAssertion::acquireSync()
             return;
         }
         ASCIILiteral runningBoardAssertionName = runningBoardNameForAssertionType(m_assertionType);
-        RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion() Failed to grant capability %s", this, runningBoardAssertionName.characters());
+        RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion() Failed to grant capability %s", this, runningBoardAssertionName);
     }
 #endif
     NSError *acquisitionError = nil;
     if (![m_rbsAssertion acquireWithError:&acquisitionError]) {
-        RELEASE_LOG_ERROR(ProcessSuspension, "%p - ProcessAssertion::acquireSync Failed to acquire RBS assertion '%{public}s' for process with PID=%d, error: %{public}@", this, m_reason.utf8().data(), m_pid, acquisitionError);
+        RELEASE_LOG_ERROR(ProcessSuspension, "%p - ProcessAssertion::acquireSync Failed to acquire RBS assertion '%{public}s' for process with PID=%d, error: %{public}@", this, m_reason, m_pid, acquisitionError);
         RunLoop::mainSingleton().dispatch([weakThis = ThreadSafeWeakPtr { *this }] {
             if (auto protectedThis = weakThis.get())
                 protectedThis->processAssertionWasInvalidated();
         });
     } else
-        RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion::acquireSync Successfully took RBS assertion '%{public}s' for process with PID=%d", this, m_reason.utf8().data(), m_pid);
+        RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion::acquireSync Successfully took RBS assertion '%{public}s' for process with PID=%d", this, m_reason, m_pid);
 }
 
 ProcessAssertion::~ProcessAssertion()
 {
-    RELEASE_LOG(ProcessSuspension, "%p - ~ProcessAssertion: Releasing process assertion '%{public}s' for process with PID=%d", this, m_reason.utf8().data(), m_pid);
+    RELEASE_LOG(ProcessSuspension, "%p - ~ProcessAssertion: Releasing process assertion '%{public}s' for process with PID=%d", this, m_reason, m_pid);
 
     if (m_rbsAssertion) {
         m_delegate.get().invalidationCallback = nil;
@@ -543,7 +549,7 @@ void ProcessAssertion::processAssertionWillBeInvalidated()
 
 void ProcessAssertion::processAssertionWasInvalidated()
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
     RELEASE_LOG(ProcessSuspension, "%p - ProcessAssertion::processAssertionWasInvalidated() PID=%d", this, m_pid);
 
     m_wasInvalidated = true;
@@ -584,7 +590,7 @@ ProcessAndUIAssertion::~ProcessAndUIAssertion()
 #if PLATFORM(IOS_FAMILY)
 void ProcessAndUIAssertion::updateRunInBackgroundCount()
 {
-    bool shouldHoldBackgroundTask = isValid() && type() != ProcessAssertionType::NearSuspended;
+    bool shouldHoldBackgroundTask = isValid() && (type() != ProcessAssertionType::NearSuspended && type() != ProcessAssertionType::BackgroundIdleJetsam);
     if (m_isHoldingBackgroundTask == shouldHoldBackgroundTask)
         return;
 
@@ -611,7 +617,7 @@ void ProcessAndUIAssertion::uiAssertionWillExpireImminently()
 
 void ProcessAndUIAssertion::processAssertionWasInvalidated()
 {
-    ASSERT(RunLoop::isMain());
+    RELEASE_ASSERT(RunLoop::isMain());
 
     ThreadSafeWeakPtr weakThis { *this };
     ProcessAssertion::processAssertionWasInvalidated();

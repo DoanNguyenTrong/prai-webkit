@@ -73,9 +73,11 @@
 #include <wtf/RefPtr.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/URLParser.h>
+#include <wtf/glib/GLibExtras.h>
 #include <wtf/glib/GSpanExtras.h>
 #include <wtf/glib/WTFGType.h>
 #include <wtf/text/CString.h>
+#include <wtf/text/UTF8CStringView.h>
 
 #if PLATFORM(GTK)
 #include "WebKitRemoteInspectorProtocolHandler.h"
@@ -255,7 +257,7 @@ struct _WebKitWebContextPrivate {
 
 #if !ENABLE(2022_GLIB_API)
     GRefPtr<WebKitFaviconDatabase> faviconDatabase;
-    CString faviconDatabaseDirectory;
+    UTF8CString faviconDatabaseDirectory;
 #endif
     GRefPtr<WebKitSecurityManager> securityManager;
     URISchemeHandlerMap uriSchemeHandlers;
@@ -267,10 +269,10 @@ struct _WebKitWebContextPrivate {
 
     HashMap<WebPageProxyIdentifier, WebKitWebView*> webViews;
 
-    CString webProcessExtensionsDirectory;
+    UTF8CString webProcessExtensionsDirectory;
     GRefPtr<GVariant> webProcessExtensionsInitializationUserData;
 
-    CString localStorageDirectory;
+    UTF8CString localStorageDirectory;
 #if ENABLE(REMOTE_INSPECTOR)
 #if PLATFORM(GTK)
     std::unique_ptr<RemoteInspectorProtocolHandler> remoteInspectorProtocolHandler;
@@ -290,7 +292,7 @@ struct _WebKitWebContextPrivate {
 
     WebKitMemoryPressureSettings* memoryPressureSettings;
 
-    CString timeZoneOverride;
+    UTF8CString timeZoneOverride;
 };
 
 static std::array<unsigned, LAST_SIGNAL> signals;
@@ -320,7 +322,7 @@ void WebKitAutomationClient::requestAutomationSession(const String& sessionIdent
 {
     if (m_webContext->priv->automationSession)
         g_critical("WebKitWebContext already has an active automation session.");
-    m_webContext->priv->automationSession = adoptGRef(webkitAutomationSessionCreate(m_webContext, sessionIdentifier.utf8().data(), capabilities));
+    m_webContext->priv->automationSession = adoptGRef(webkitAutomationSessionCreate(m_webContext, sessionIdentifier, capabilities));
     g_signal_emit(m_webContext, signals[AUTOMATION_STARTED], 0, m_webContext->priv->automationSession.get());
     m_webContext->priv->processPool->setAutomationSession(&webkitAutomationSessionGetSession(m_webContext->priv->automationSession.get()));
 }
@@ -341,14 +343,13 @@ void webkitWebContextWillCloseAutomationSession(WebKitWebContext* webContext)
 #define INJECTED_BUNDLE_FILENAME "libWPEInjectedBundle.so"
 #endif
 
-static const char* injectedBundleDirectory()
+static UTF8CString injectedBundleDirectory()
 {
     const char* bundleDirectory = g_getenv("WEBKIT_INJECTED_BUNDLE_PATH");
     if (bundleDirectory && g_file_test(bundleDirectory, G_FILE_TEST_IS_DIR))
-        return bundleDirectory;
+        return UTF8CString::unsafeFromUTF8(bundleDirectory);
 
-    static const char* injectedBundlePath = PKGLIBDIR G_DIR_SEPARATOR_S "injected-bundle" G_DIR_SEPARATOR_S;
-    return injectedBundlePath;
+    return PKGLIBDIR G_DIR_SEPARATOR_S "injected-bundle"_s G_DIR_SEPARATOR_S;
 }
 
 static void webkitWebContextGetProperty(GObject* object, guint propID, GValue* value, GParamSpec* paramSpec)
@@ -358,7 +359,7 @@ static void webkitWebContextGetProperty(GObject* object, guint propID, GValue* v
     switch (propID) {
 #if PLATFORM(GTK) && !USE(GTK4)
     case PROP_LOCAL_STORAGE_DIRECTORY:
-        g_value_set_string(value, context->priv->localStorageDirectory.data());
+        gValueSetString(value, context->priv->localStorageDirectory);
         break;
 #endif
 #if !ENABLE(2022_GLIB_API)
@@ -391,7 +392,7 @@ static void webkitWebContextSetProperty(GObject* object, guint propID, const GVa
     switch (propID) {
 #if PLATFORM(GTK) && !USE(GTK4)
     case PROP_LOCAL_STORAGE_DIRECTORY:
-        context->priv->localStorageDirectory = g_value_get_string(value);
+        context->priv->localStorageDirectory = UTF8CString::unsafeFromUTF8(g_value_get_string(value));
         break;
 #endif
 #if !ENABLE(2022_GLIB_API)
@@ -419,7 +420,7 @@ static void webkitWebContextSetProperty(GObject* object, guint propID, const GVa
     case PROP_TIME_ZONE_OVERRIDE: {
         const auto* timeZone = g_value_get_string(value);
         if (isTimeZoneValid(StringView::fromLatin1(timeZone)))
-            context->priv->timeZoneOverride = timeZone;
+            context->priv->timeZoneOverride = UTF8CString::unsafeFromUTF8(timeZone);
         break;
     }
     default:
@@ -431,13 +432,13 @@ static void webkitWebContextConstructed(GObject* object)
 {
     G_OBJECT_CLASS(webkit_web_context_parent_class)->constructed(object);
 
-    GUniquePtr<char> bundleFilename(g_build_filename(injectedBundleDirectory(), INJECTED_BUNDLE_FILENAME, nullptr));
+    auto bundleFilename = gBuildFilename(injectedBundleDirectory(), INJECTED_BUNDLE_FILENAME);
 
     WebKitWebContext* webContext = WEBKIT_WEB_CONTEXT(object);
     WebKitWebContextPrivate* priv = webContext->priv;
 
     Ref configuration = API::ProcessPoolConfiguration::create();
-    configuration->setInjectedBundlePath(FileSystem::stringFromFileSystemRepresentation(bundleFilename.get()));
+    configuration->setInjectedBundlePath(FileSystem::stringFromFileSystemRepresentation(bundleFilename.utf8()));
     configuration->setUsesWebProcessCache(true);
 #if PLATFORM(GTK) && !USE(GTK4)
     configuration->setProcessSwapsOnNavigation(priv->psonEnabled);
@@ -449,11 +450,11 @@ static void webkitWebContextConstructed(GObject* object)
         // Once the settings have been passed to the ProcessPoolConfiguration, we don't need them anymore so we can free them.
         g_clear_pointer(&priv->memoryPressureSettings, webkit_memory_pressure_settings_free);
     }
-    configuration->setTimeZoneOverride(String::fromUTF8(priv->timeZoneOverride.span()));
+    configuration->setTimeZoneOverride(String { priv->timeZoneOverride });
 
 #if !ENABLE(2022_GLIB_API)
     if (!priv->websiteDataManager)
-        priv->websiteDataManager = adoptGRef(webkit_website_data_manager_new("local-storage-directory", priv->localStorageDirectory.data(), nullptr));
+        priv->websiteDataManager = adoptGRef(webkit_website_data_manager_new("local-storage-directory", priv->localStorageDirectory.legacyCStringPointer(), nullptr));
 #endif
 
     priv->processPool = WebProcessPool::create(configuration);
@@ -1190,14 +1191,13 @@ void webkit_web_context_set_favicon_database_directory(WebKitWebContext* context
         GUniquePtr<gchar> databaseDirectory(g_build_filename(g_get_user_cache_dir(), portDirectory, "icondatabase", nullptr));
         directoryPath = FileSystem::stringFromFileSystemRepresentation(databaseDirectory.get());
     }
-    priv->faviconDatabaseDirectory = directoryPath.utf8();
+    priv->faviconDatabaseDirectory = makeUTF8CString(directoryPath);
 
     // Build the full path to the icon database file on disk.
-    GUniquePtr<gchar> faviconDatabasePath(g_build_filename(priv->faviconDatabaseDirectory.data(),
-        "WebpageIcons.db", nullptr));
+    auto faviconDatabasePath = gBuildFilename(priv->faviconDatabaseDirectory, "WebpageIcons.db");
 
     // Setting the path will cause the icon database to be opened.
-    webkitFaviconDatabaseOpen(priv->faviconDatabase.get(), FileSystem::stringFromFileSystemRepresentation(faviconDatabasePath.get()), webkit_web_context_is_ephemeral(context));
+    webkitFaviconDatabaseOpen(priv->faviconDatabase.get(), FileSystem::stringFromFileSystemRepresentation(faviconDatabasePath.utf8()), webkit_web_context_is_ephemeral(context));
 }
 
 /**
@@ -1226,7 +1226,7 @@ const gchar* webkit_web_context_get_favicon_database_directory(WebKitWebContext 
     if (priv->faviconDatabaseDirectory.isNull())
         return 0;
 
-    return priv->faviconDatabaseDirectory.data();
+    return priv->faviconDatabaseDirectory.legacyCStringPointer();
 }
 
 /**
@@ -1381,7 +1381,7 @@ void webkit_web_context_register_uri_scheme(WebKitWebContext* context, const cha
     g_return_if_fail(scheme);
     g_return_if_fail(callback);
 
-    auto canonicalizedScheme = WTF::URLParser::maybeCanonicalizeScheme(StringView::fromLatin1(scheme));
+    std::optional<String> canonicalizedScheme = WTF::URLParser::maybeCanonicalizeScheme(StringView::fromLatin1(scheme));
     if (!canonicalizedScheme) {
         g_critical("Cannot register invalid URI scheme %s", scheme);
         return;
@@ -1455,10 +1455,10 @@ IGNORE_CLANG_WARNINGS_END
 
 static bool pathIsBlocked(const char* path)
 {
-    static const Vector<CString, 4> blockedPrefixes = {
+    static constexpr std::array blockedPrefixes {
         // These are recreated by bwrap and it doesn't make sense to try and rebind them.
-        "sys", "proc", "dev",
-        "", // All of `/` isn't acceptable.
+        "sys"_s, "proc"_s, "dev"_s,
+        ""_s, // All of `/` isn't acceptable.
     };
 
     if (!g_path_is_absolute(path))
@@ -1469,7 +1469,7 @@ static bool pathIsBlocked(const char* path)
 
     GUniquePtr<char*> splitPath(g_strsplit(path, G_DIR_SEPARATOR_S, 3));
     auto pathElements = unsafeMakeSpan(splitPath.get(), g_strv_length(splitPath.get()));
-    return (pathElements.size() < 2) || blockedPrefixes.contains(pathElements[1]);
+    return (pathElements.size() < 2) || std::ranges::find(blockedPrefixes, UTF8CStringView::unsafeFromUTF8(pathElements[1])) != blockedPrefixes.end();
 }
 
 /**
@@ -1487,8 +1487,6 @@ static bool pathIsBlocked(const char* path)
  * add all of `/` is not valid. Since 2.40, adding the user's entire
  * home directory or /home is also not valid.
  *
- * See also webkit_web_context_set_sandbox_enabled()
- *
  * Since: 2.26
  */
 void webkit_web_context_add_path_to_sandbox(WebKitWebContext* context, const char* path, gboolean readOnly)
@@ -1504,7 +1502,7 @@ void webkit_web_context_add_path_to_sandbox(WebKitWebContext* context, const cha
         g_error("Sandbox paths cannot be changed after subprocesses were spawned.");
 
     auto permission = readOnly ? SandboxPermission::ReadOnly : SandboxPermission::ReadWrite;
-    context->priv->processPool->addSandboxPath(path, permission);
+    context->priv->processPool->addSandboxPath(UTF8CString::unsafeFromUTF8(path), permission);
 }
 
 #if !ENABLE(2022_GLIB_API)
@@ -1588,7 +1586,7 @@ const gchar* const* webkit_web_context_get_spell_checking_languages(WebKitWebCon
     static GRefPtr<GPtrArray> languagesToReturn;
     languagesToReturn = adoptGRef(g_ptr_array_new_with_free_func(g_free));
     for (const auto& language : spellCheckingLanguages)
-        g_ptr_array_add(languagesToReturn.get(), g_strdup(language.utf8().data()));
+        g_ptr_array_add(languagesToReturn.get(), gStrdup(makeUTF8CString(language)));
     g_ptr_array_add(languagesToReturn.get(), nullptr);
 
     return reinterpret_cast<char**>(languagesToReturn->pdata);
@@ -1707,8 +1705,8 @@ void webkit_web_context_set_web_extensions_directory(WebKitWebContext* context, 
     g_return_if_fail(WEBKIT_IS_WEB_CONTEXT(context));
     g_return_if_fail(directory);
 
-    context->priv->webProcessExtensionsDirectory = directory;
-    context->priv->processPool->addSandboxPath(directory, SandboxPermission::ReadOnly);
+    context->priv->webProcessExtensionsDirectory = UTF8CString::unsafeFromUTF8(directory);
+    context->priv->processPool->addSandboxPath(context->priv->webProcessExtensionsDirectory, SandboxPermission::ReadOnly);
 }
 
 #if ENABLE(2022_GLIB_API)
@@ -2006,7 +2004,7 @@ const gchar* webkit_web_context_get_time_zone_override(WebKitWebContext* context
 {
     g_return_val_if_fail(WEBKIT_IS_WEB_CONTEXT(context), nullptr);
 
-    return context->priv->timeZoneOverride.data();
+    return context->priv->timeZoneOverride.legacyCStringPointer();
 }
 
 void webkitWebContextInitializeNotificationPermissions(WebKitWebContext* context)
@@ -2024,8 +2022,8 @@ void webkitWebContextDownloadStarted(WebKitWebContext* context, WebKitDownload* 
 GVariant* webkitWebContextInitializeWebProcessExtensions(WebKitWebContext* context)
 {
     g_signal_emit(context, signals[INITIALIZE_WEB_PROCESS_EXTENSIONS], 0);
-    return g_variant_new("(msmv)",
-        context->priv->webProcessExtensionsDirectory.data(),
+    return gVariantNew("(msmv)",
+        context->priv->webProcessExtensionsDirectory,
         context->priv->webProcessExtensionsInitializationUserData.get());
 }
 

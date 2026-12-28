@@ -29,7 +29,9 @@
 #if ENABLE(GEOLOCATION)
 
 #include "GeolocationPermissionRequestManager.h"
+#include "MessageSenderInlines.h"
 #include "WebGeolocationManager.h"
+#include "WebPageProxyMessages.h"
 #include "WebProcess.h"
 #include <WebCore/Geolocation.h>
 #include <WebCore/GeolocationPositionData.h>
@@ -79,19 +81,25 @@ std::optional<GeolocationPositionData> WebGeolocationClient::lastPosition()
 void WebGeolocationClient::requestPermission(Geolocation& geolocation)
 {
     if (m_page)
-        m_page->geolocationPermissionRequestManager().startRequestForGeolocation(geolocation);
+        protect(m_page->geolocationPermissionRequestManager())->startRequestForGeolocation(geolocation);
 }
 
 void WebGeolocationClient::revokeAuthorizationToken(const String& authorizationToken)
 {
     if (m_page)
-        m_page->geolocationPermissionRequestManager().revokeAuthorizationToken(authorizationToken);
+        protect(m_page->geolocationPermissionRequestManager())->revokeAuthorizationToken(authorizationToken);
 }
 
 void WebGeolocationClient::cancelPermissionRequest(Geolocation& geolocation)
 {
     if (m_page)
-        m_page->geolocationPermissionRequestManager().cancelRequestForGeolocation(geolocation);
+        protect(m_page->geolocationPermissionRequestManager())->cancelRequestForGeolocation(geolocation);
+}
+
+void WebGeolocationClient::activeRequestsDidChange(HasActiveGeolocationRequests hasActiveRequests)
+{
+    if (RefPtr page = m_page)
+        page->send(Messages::WebPageProxy::SetHasActiveGeolocationRequests(hasActiveRequests));
 }
 
 } // namespace WebKit

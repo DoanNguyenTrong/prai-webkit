@@ -30,6 +30,7 @@
 #include <wtf/CompletionHandler.h>
 #include <wtf/MainThread.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/text/TextStream.h>
 
 namespace WebCore {
 
@@ -44,26 +45,26 @@ MessagePortChannelRegistry::~MessagePortChannelRegistry()
 
 void MessagePortChannelRegistry::didCreateMessagePortChannel(const MessagePortIdentifier& port1, const MessagePortIdentifier& port2)
 {
-    LOG(MessagePorts, "Registry: Creating MessagePortChannel %p linking %s and %s", this, port1.logString().utf8().data(), port2.logString().utf8().data());
-    ASSERT(isMainThread());
+    LOG_WITH_STREAM(MessagePorts, stream << "Registry: Creating MessagePortChannel "_s << this << " linking "_s << port1.logString() << " and "_s << port2.logString());
+    RELEASE_ASSERT(isMainThread());
 
     MessagePortChannel::create(*this, port1, port2);
 }
 
 void MessagePortChannelRegistry::messagePortChannelCreated(MessagePortChannel& channel)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
 
-    auto result = m_openChannels.add(channel.port1(), channel);
-    ASSERT_UNUSED(result, result.isNewEntry);
+    bool isNewEntry1 = m_openChannels.add(channel.port1(), channel).isNewEntry;
+    ASSERT_UNUSED(isNewEntry1, isNewEntry1);
 
-    result = m_openChannels.add(channel.port2(), channel);
-    ASSERT_UNUSED(result, result.isNewEntry);
+    bool isNewEntry2 = m_openChannels.add(channel.port2(), channel).isNewEntry;
+    ASSERT_UNUSED(isNewEntry2, isNewEntry2);
 }
 
 void MessagePortChannelRegistry::messagePortChannelDestroyed(MessagePortChannel& channel)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
 
     ASSERT(m_openChannels.get(channel.port1()) == &channel);
     ASSERT(m_openChannels.get(channel.port2()) == &channel);
@@ -76,12 +77,12 @@ void MessagePortChannelRegistry::messagePortChannelDestroyed(MessagePortChannel&
     m_pendingTransferDestinations.remove(channel.port1());
     m_pendingTransferDestinations.remove(channel.port2());
 
-    LOG(MessagePorts, "Registry: After removing channel %s there are %u channels left in the registry:", channel.logString().utf8().data(), m_openChannels.size());
+    LOG_WITH_STREAM(MessagePorts, stream << "Registry: After removing channel "_s << channel.logString() << " there are "_s << m_openChannels.size() << " channels left in the registry:"_s);
 }
 
 void MessagePortChannelRegistry::didEntangleLocalToRemote(const MessagePortIdentifier& local, const MessagePortIdentifier& remote, ProcessIdentifier process)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
 
     // The channel might be gone if the remote side was closed.
     RefPtr channel = m_openChannels.get(local);
@@ -91,22 +92,26 @@ void MessagePortChannelRegistry::didEntangleLocalToRemote(const MessagePortIdent
     ASSERT_UNUSED(remote, channel->includesPort(remote));
 
     channel->entanglePortWithProcess(local, process);
+
+    // The transfer is complete, so neither end of it may claim the port anymore.
+    m_pendingTransferOrigins.remove(local);
+    m_pendingTransferDestinations.remove(local);
 }
 
 void MessagePortChannelRegistry::didDisentangleMessagePort(const MessagePortIdentifier& port)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
 
     // The channel might be gone if the remote side was closed.
     if (RefPtr channel = m_openChannels.get(port))
         channel->disentanglePort(port);
 }
 
-void MessagePortChannelRegistry::didCloseMessagePort(const MessagePortIdentifier& port)
+void MessagePortChannelRegistry::didCloseMessagePort(const MessagePortIdentifier& port, MessagePortStatus status)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
 
-    LOG(MessagePorts, "Registry: MessagePort %s closed in registry", port.logString().utf8().data());
+    LOG_WITH_STREAM(MessagePorts, stream << "Registry: MessagePort "_s << port.logString() << " closed in registry"_s);
 
     RefPtr channel = m_openChannels.get(port);
     if (!channel)
@@ -114,36 +119,72 @@ void MessagePortChannelRegistry::didCloseMessagePort(const MessagePortIdentifier
 
 #ifndef NDEBUG
     if (channel && channel->hasAnyMessagesPendingOrInFlight())
-        LOG(MessagePorts, "Registry: (Note) The channel closed for port %s had messages pending or in flight", port.logString().utf8().data());
+        LOG_WITH_STREAM(MessagePorts, stream << "Registry: (Note) The channel closed for port "_s << port.logString() << " had messages pending or in flight"_s);
 #endif
 
-    channel->closePort(port);
+    closeTransferredPorts(channel->closePort(port, status));
 
     // FIXME: When making message ports be multi-process, this should probably push a notification
     // to the remaining port to tell it this port closed.
 }
 
-bool MessagePortChannelRegistry::didPostMessageToRemote(MessageWithMessagePorts&& message, const MessagePortIdentifier& remoteTarget)
+bool MessagePortChannelRegistry::didPostMessageToRemote(MessageWithMessagePorts&& message, const MessagePortIdentifier& remoteTarget, CompletionHandlerCallingScope&& blobURLsInFlight)
 {
-    ASSERT(isMainThread());
+    ASSERT_WITH_SECURITY_IMPLICATION(isMainThread());
 
-    LOG(MessagePorts, "Registry: Posting message to MessagePort %s in registry", remoteTarget.logString().utf8().data());
+    LOG_WITH_STREAM(MessagePorts, stream << "Registry: Posting message to MessagePort "_s << remoteTarget.logString() << " in registry"_s);
 
     // The channel might be gone if the remote side was closed.
     RefPtr channel = m_openChannels.get(remoteTarget);
     if (!channel) {
-        LOG(MessagePorts, "Registry: Could not find MessagePortChannel for port %s; It was probably closed. Message will be dropped.", remoteTarget.logString().utf8().data());
+        LOG_WITH_STREAM(MessagePorts, stream << "Registry: Could not find MessagePortChannel for port "_s << remoteTarget.logString() << "; It was probably closed. Message will be dropped."_s);
+        closeTransferredPorts(WTF::move(message.transferredPorts));
         return false;
     }
 
-    return channel->postMessageToRemote(WTF::move(message), remoteTarget);
+    if (!channel->isPortOpen(remoteTarget)) {
+        LOG_WITH_STREAM(MessagePorts, stream << "Registry: MessagePort "_s << remoteTarget.logString() << " is not open. Message will be dropped."_s);
+        closeTransferredPorts(WTF::move(message.transferredPorts));
+        return false;
+    }
+
+    return channel->postMessageToRemote(WTF::move(message), remoteTarget, WTF::move(blobURLsInFlight));
+}
+
+void MessagePortChannelRegistry::didDropMessageFromProcess(Vector<TransferredMessagePort>&& transferredPorts, ProcessIdentifier origin)
+{
+    RELEASE_ASSERT(isMainThread());
+
+    // Only close the ports this process disentangled for transfer; it has no say over any others.
+    transferredPorts.removeAllMatching([&](auto& transferredPort) {
+        return !claimPendingTransferOrigin(transferredPort.first, origin);
+    });
+    closeTransferredPorts(WTF::move(transferredPorts));
+}
+
+void MessagePortChannelRegistry::closeTransferredPorts(Vector<TransferredMessagePort>&& worklist)
+{
+    // These ports were disentangled for transfer but will never be entangled, so nothing else would close them.
+    // Closing one can drop messages carrying more ports, so use a worklist rather than recursing.
+    while (!worklist.isEmpty()) {
+        auto port = worklist.takeLast().first;
+        RefPtr channel = m_openChannels.get(port);
+        if (!channel)
+            continue;
+
+        // A port that a process owns, or that is on its way to one, is not ours to close.
+        if (channel->processForPort(port) || m_pendingTransferDestinations.contains(port))
+            continue;
+
+        worklist.appendVector(channel->closePort(port, MessagePortStatus::Closed));
+    }
 }
 
 void MessagePortChannelRegistry::takeAllMessagesForPort(const MessagePortIdentifier& port, CompletionHandler<void(Vector<MessageWithMessagePorts>&&, CompletionHandler<void()>&&)>&& callback)
 {
-    ASSERT(isMainThread());
+    ASSERT_WITH_SECURITY_IMPLICATION(isMainThread());
 
-    LOG(MessagePorts, "Registry: Taking all messages for MessagePort %s", port.logString().utf8().data());
+    LOG_WITH_STREAM(MessagePorts, stream << "Registry: Taking all messages for MessagePort "_s << port.logString());
 
     // The channel might be gone if the remote side was closed.
     RefPtr channel = m_openChannels.get(port);
@@ -157,20 +198,20 @@ void MessagePortChannelRegistry::takeAllMessagesForPort(const MessagePortIdentif
 
 MessagePortChannel* MessagePortChannelRegistry::existingChannelContainingPort(const MessagePortIdentifier& port)
 {
-    ASSERT(isMainThread());
+    ASSERT_WITH_SECURITY_IMPLICATION(isMainThread());
 
     return m_openChannels.get(port);
 }
 
 void MessagePortChannelRegistry::recordPendingTransferOrigin(const MessagePortIdentifier& port, ProcessIdentifier origin)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     m_pendingTransferOrigins.set(port, origin);
 }
 
 bool MessagePortChannelRegistry::claimPendingTransferOrigin(const MessagePortIdentifier& port, ProcessIdentifier expected)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     auto it = m_pendingTransferOrigins.find(port);
     if (it == m_pendingTransferOrigins.end() || it->value != expected)
         return false;
@@ -180,13 +221,13 @@ bool MessagePortChannelRegistry::claimPendingTransferOrigin(const MessagePortIde
 
 void MessagePortChannelRegistry::recordPendingTransferDestination(const MessagePortIdentifier& port, ProcessIdentifier destination)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     m_pendingTransferDestinations.set(port, destination);
 }
 
 bool MessagePortChannelRegistry::claimPendingTransferDestination(const MessagePortIdentifier& port, ProcessIdentifier expected)
 {
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
     auto it = m_pendingTransferDestinations.find(port);
     if (it == m_pendingTransferDestinations.end() || it->value != expected)
         return false;

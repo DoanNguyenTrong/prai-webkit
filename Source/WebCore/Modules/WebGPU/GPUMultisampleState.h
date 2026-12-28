@@ -25,13 +25,16 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUIntegralTypes.h"
-#include "WebGPUMultisampleState.h"
+#include <WebCore/WebGPUCppAPI.h>
+#include <wtf/Forward.h>
 
 namespace WebCore {
 
 struct GPUMultisampleState {
-    WebGPU::MultisampleState convertToBacking() const
+    ::WebGPU::MultisampleState convertToBacking() const
     {
         return {
             count,
@@ -40,9 +43,13 @@ struct GPUMultisampleState {
         };
     }
 
+    Ref<JSON::Object> toJSON() const;
+
     GPUSize32 count { 1 };
     GPUSampleMask mask { 0xFFFFFFFF };
     bool alphaToCoverageEnabled { false };
 };
 
 }
+
+#endif // ENABLE(WEBGPU)

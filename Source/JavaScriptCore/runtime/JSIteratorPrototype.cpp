@@ -28,6 +28,7 @@
 #include "config.h"
 #include "JSIteratorPrototype.h"
 
+#include "ArrayConstructor.h"
 #include "BuiltinNames.h"
 #include "CachedCallInlines.h"
 #include "CallData.h"
@@ -64,54 +65,54 @@ void JSIteratorPrototype::finishCreation(VM& vm, JSGlobalObject* globalObject)
 {
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
-    putDirectWithoutTransition(vm, vm.propertyNames->iteratorSymbol, globalObject->iteratorProtoSymbolIteratorFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::iteratorSymbol(), globalObject->iteratorProtoSymbolIteratorFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
 
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.constructor
-    putDirectCustomGetterSetterWithoutTransition(vm, vm.propertyNames->constructor, CustomGetterSetter::create(vm, iteratorProtoConstructorGetter, iteratorProtoConstructorSetter), static_cast<unsigned>(PropertyAttribute::DontEnum | PropertyAttribute::CustomAccessor));
+    putDirectCustomGetterSetterWithoutTransition(vm, Identifiers::constructorAtom(), CustomGetterSetter::create(vm, iteratorProtoConstructorGetter, iteratorProtoConstructorSetter), static_cast<unsigned>(PropertyAttribute::DontEnum | PropertyAttribute::CustomAccessor));
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype-@@tostringtag
-    putDirectCustomGetterSetterWithoutTransition(vm, vm.propertyNames->toStringTagSymbol, CustomGetterSetter::create(vm, iteratorProtoToStringTagGetter, iteratorProtoToStringTagSetter), static_cast<unsigned>(PropertyAttribute::DontEnum | PropertyAttribute::CustomAccessor));
+    putDirectCustomGetterSetterWithoutTransition(vm, Identifiers::toStringTagSymbol(), CustomGetterSetter::create(vm, iteratorProtoToStringTagGetter, iteratorProtoToStringTagSetter), static_cast<unsigned>(PropertyAttribute::DontEnum | PropertyAttribute::CustomAccessor));
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.toarray
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->toArray, iteratorProtoFuncToArray, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Private);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::toArrayAtom(), iteratorProtoFuncToArray, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Private);
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.foreach
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->forEach, iteratorProtoFuncForEach, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Private);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::forEachAtom(), iteratorProtoFuncForEach, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Private);
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.some
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().somePublicName(), jsIteratorPrototypeSomeCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::someAtom(), jsIteratorPrototypeSomeCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.every
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().everyPublicName(), jsIteratorPrototypeEveryCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::everyAtom(), jsIteratorPrototypeEveryCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.find
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().findPublicName(), jsIteratorPrototypeFindCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::findAtom(), jsIteratorPrototypeFindCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.reduce
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().reducePublicName(), jsIteratorPrototypeReduceCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::reduceAtom(), jsIteratorPrototypeReduceCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.map
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().mapPublicName(), jsIteratorPrototypeMapCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::mapAtom(), jsIteratorPrototypeMapCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.filter
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().filterPublicName(), jsIteratorPrototypeFilterCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::filterAtom(), jsIteratorPrototypeFilterCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.take
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION("take"_s, jsIteratorPrototypeTakeCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::takeAtom(), jsIteratorPrototypeTakeCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.drop
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION("drop"_s, jsIteratorPrototypeDropCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::dropAtom(), jsIteratorPrototypeDropCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
     // https://tc39.es/proposal-iterator-helpers/#sec-iteratorprototype.flatmap
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().flatMapPublicName(), jsIteratorPrototypeFlatMapCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::flatMapAtom(), jsIteratorPrototypeFlatMapCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
     if (Options::useIteratorChunking()) {
         // https://tc39.es/proposal-iterator-chunking/#sec-iterator.prototype.chunks
-        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION("chunks"_s, jsIteratorPrototypeChunksCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::chunksAtom(), jsIteratorPrototypeChunksCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
         // https://tc39.es/proposal-iterator-chunking/#sec-iterator.prototype.windows
-        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION("windows"_s, jsIteratorPrototypeWindowsCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::windowsAtom(), jsIteratorPrototypeWindowsCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
     }
 
     if (Options::useIteratorIncludes()) {
         // https://tc39.es/proposal-iterator-includes/#sec-iterator.prototype.includes
-        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().includesPublicName(), iteratorProtoFuncIncludes, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::includesAtom(), iteratorProtoFuncIncludes, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
     }
 
     if (Options::useIteratorJoin()) {
         // https://tc39.es/proposal-iterator-join/
-        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->join, iteratorProtoFuncJoin, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::joinAtom(), iteratorProtoFuncJoin, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
     }
 
     if (Options::useExplicitResourceManagement())
-        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->disposeSymbol, jsIteratorPrototypeDisposeCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::disposeSymbol(), jsIteratorPrototypeDisposeCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
 }
 
 JSC_DEFINE_HOST_FUNCTION(iteratorProtoFuncIterator, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -157,6 +158,21 @@ JSC_DEFINE_HOST_FUNCTION(iteratorProtoFuncToArray, (JSGlobalObject* globalObject
     JSValue thisValue = callFrame->thisValue();
     if (!thisValue.isObject())
         return throwVMTypeError(globalObject, scope, "Iterator.prototype.toArray requires that |this| be an Object."_s);
+
+    JSArray* result = nullptr;
+    if (auto* mapIterator = dynamicDowncast<JSMapIterator>(thisValue)) {
+        if (mapIterator->kind() != IterationKind::Entries && mapIteratorProtocolIsFastAndNonObservable(vm, mapIterator)) {
+            result = tryCreateArrayFromMapIterator(globalObject, mapIterator);
+            RETURN_IF_EXCEPTION(scope, { });
+        }
+    } else if (auto* setIterator = dynamicDowncast<JSSetIterator>(thisValue)) {
+        if (setIterator->kind() != IterationKind::Entries && setIteratorProtocolIsFastAndNonObservable(vm, setIterator)) {
+            result = tryCreateArrayFromSetIterator(globalObject, setIterator);
+            RETURN_IF_EXCEPTION(scope, { });
+        }
+    }
+    if (result)
+        return JSValue::encode(result);
 
     MarkedArgumentBuffer value;
     forEachInIteratorProtocol(globalObject, thisValue, [&value, &scope](VM&, JSGlobalObject* globalObject, JSValue nextItem) {
@@ -204,12 +220,12 @@ JSC_DEFINE_HOST_FUNCTION(iteratorProtoFuncForEach, (JSGlobalObject* globalObject
 
     scope.release();
     forEachInIteratorProtocol(globalObject, thisValue, [&](VM&, JSGlobalObject*, JSValue nextItem) ALWAYS_INLINE_LAMBDA {
-        MarkedArgumentBuffer args;
-        args.append(nextItem);
-        args.append(jsNumber(counter++));
-        ASSERT(!args.hasOverflowed());
+        auto args = WTF::toArray<EncodedJSValue>({
+            JSValue::encode(nextItem),
+            JSValue::encode(jsNumber(counter++)),
+        });
 
-        call(globalObject, callbackArg, callData, jsUndefined(), args);
+        call(globalObject, callbackArg, callData, jsUndefined(), ArgList { args.data(), args.size() });
     });
 
     return JSValue::encode(jsUndefined());
@@ -319,7 +335,7 @@ JSC_DEFINE_HOST_FUNCTION(iteratorProtoFuncIncludes, (JSGlobalObject* globalObjec
     return { };
 }
 
-// https://tc39.es/proposal-iterator-join/
+// https://tc39.es/proposal-iterator-join/#sec-iterator.prototype.join
 JSC_DEFINE_HOST_FUNCTION(iteratorProtoFuncJoin, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
     VM& vm = globalObject->vm();
@@ -330,6 +346,12 @@ JSC_DEFINE_HOST_FUNCTION(iteratorProtoFuncJoin, (JSGlobalObject* globalObject, C
     if (!thisValue.isObject()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Iterator.prototype.join requires that |this| be an Object."_s);
 
+    auto abruptCloseIterator = [&] {
+        scope.release();
+        iteratorClose(globalObject, thisValue);
+        return JSValue::encode(jsUndefined());
+    };
+
     JSValue separatorValue = callFrame->argument(0);
     JSString* separatorString = nullptr;
     if (separatorValue.isUndefined()) {
@@ -337,14 +359,9 @@ JSC_DEFINE_HOST_FUNCTION(iteratorProtoFuncJoin, (JSGlobalObject* globalObject, C
         separatorString = jsSingleCharacterString(vm, comma);
         RETURN_IF_EXCEPTION(scope, { });
     } else {
-        separatorString = separatorValue.toStringOrNull(globalObject);
-        EXCEPTION_ASSERT(!!scope.exception() == !separatorString);
-        if (!separatorString) {
-            scope.release();
-            iteratorClose(globalObject, thisValue);
-            return { };
-        }
-        RETURN_IF_EXCEPTION(scope, { });
+        separatorString = separatorValue.toString(globalObject);
+        if (scope.exception()) [[unlikely]]
+            return abruptCloseIterator();
     }
 
     IterationRecord iterationRecord = iteratorDirect(globalObject, thisValue);
@@ -362,7 +379,8 @@ JSC_DEFINE_HOST_FUNCTION(iteratorProtoFuncJoin, (JSGlobalObject* globalObject, C
         cachedCall = &cachedCallHolder.value();
     }
 
-    JSString* result = nullptr;
+    bool first = true;
+    JSRopeString::RopeBuilder<RecordOverflow> ropeBuilder(vm);
     while (true) {
         JSValue next;
         if (cachedCall) [[likely]] {
@@ -373,39 +391,32 @@ JSC_DEFINE_HOST_FUNCTION(iteratorProtoFuncJoin, (JSGlobalObject* globalObject, C
         RETURN_IF_EXCEPTION(scope, { });
 
         if (next.isFalse())
-            break;
+            return JSValue::encode(ropeBuilder.release());
 
         JSValue nextValue = iteratorValue(globalObject, next);
         RETURN_IF_EXCEPTION(scope, { });
 
+        if (first)
+            first = false;
+        else {
+            if (!ropeBuilder.append(separatorString)) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, scope);
+                return abruptCloseIterator();
+            }
+        }
+
         if (nextValue.isUndefinedOrNull())
             continue;
 
-        JSString* nextString = nextValue.toStringOrNull(globalObject);
-        EXCEPTION_ASSERT(!!scope.exception() == !nextString);
-        if (!nextString) {
-            scope.release();
-            iteratorClose(globalObject, thisValue);
-            return { };
-        }
-        RETURN_IF_EXCEPTION(scope, { });
+        JSString* nextString = nextValue.toString(globalObject);
+        if (scope.exception()) [[unlikely]]
+            return abruptCloseIterator();
 
-        if (!result)
-            result = nextString;
-        else {
-            result = jsString(globalObject, result, separatorString, nextString);
-            EXCEPTION_ASSERT(!!scope.exception() == !result);
-            if (!result) {
-                scope.release();
-                iteratorClose(globalObject, thisValue);
-                return { };
-            }
-            RETURN_IF_EXCEPTION(scope, { });
+        if (!ropeBuilder.append(nextString)) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return abruptCloseIterator();
         }
     }
-    if (!result)
-        result = jsEmptyString(vm);
-    return JSValue::encode(result);
 }
 
 } // namespace JSC

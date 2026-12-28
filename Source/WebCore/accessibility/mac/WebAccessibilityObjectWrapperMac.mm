@@ -49,6 +49,7 @@
 #import "AccessibilityScrollView.h"
 #import "AccessibilitySpinButton.h"
 #import "AccessibilityTableColumn.h"
+#import "BoundaryPointInlines.h"
 #import "CGUtilities.h"
 #import "Chrome.h"
 #import "ChromeClient.h"
@@ -73,7 +74,6 @@
 #import "PluginDocument.h"
 #import "PluginViewBase.h"
 #import "Range.h"
-#import "RenderInline.h"
 #import "RenderObjectInlines.h"
 #import "RenderTextControl.h"
 #import "RenderView.h"
@@ -85,12 +85,15 @@
 #import "WebCoreFrameView.h"
 #import <AppKit/NSAccessibilityConstants.h>
 #import <pal/spi/cocoa/NSAccessibilitySPI.h>
+#import <wtf/Borrow.h>
+#import <wtf/HexNumber.h>
 #import <wtf/ObjCRuntimeExtras.h>
 #import <wtf/RuntimeApplicationChecks.h>
 #import <wtf/cocoa/TypeCastsCocoa.h>
 #import <wtf/cocoa/VectorCocoa.h>
 #import <wtf/text/MakeString.h>
 #import <wtf/text/WTFString.h>
+#import <wtf/unicode/CharacterNames.h>
 
 #if ENABLE(MODEL_ELEMENT_ACCESSIBILITY)
 #import "ModelPlayerAccessibilityChildren.h"
@@ -212,7 +215,7 @@ static inline NSInteger gmtToLocalTimeOffset(DateComponentsType type)
             return nil;
 
         RefPtr widget = backingObject->widgetForAttachmentView();
-        return widget ? NSAccessibilityUnignoredDescendant(widget->platformWidget()) : nil;
+        return widget ? NSAccessibilityUnignoredDescendant(protect(widget->platformWidget())) : nil;
     }, Accessibility::PluginTimeout);
 
     return result.value ? (*result.value).autorelease() : nil;
@@ -241,9 +244,7 @@ static IntRect screenToContents(AXCoreObject& axObject, IntRect&& rect)
     if (!frameView)
         return { };
 
-    IntPoint startPoint = frameView->screenToContents(rect.minXMaxYCorner());
-    IntPoint endPoint = frameView->screenToContents(rect.maxXMinYCorner());
-    return IntRect(startPoint.x(), startPoint.y(), endPoint.x() - startPoint.x(), endPoint.y() - startPoint.y());
+    return AXObjectCache::mapScreenRectToContentsRect(*frameView, rect);
 }
 
 #pragma mark Select text helpers
@@ -254,12 +255,12 @@ static std::pair<AccessibilitySearchTextCriteria, AccessibilityTextOperation> ac
     AccessibilitySearchTextCriteria criteria;
     AccessibilityTextOperation operation;
 
-    RetainPtr<NSString> activityParameter = [parameterizedAttribute objectForKey:NSAccessibilitySelectTextActivity];
-    RetainPtr<NSString> ambiguityResolutionParameter = [parameterizedAttribute objectForKey:NSAccessibilitySelectTextAmbiguityResolution];
-    RetainPtr<NSString> replacementStringParameter = [parameterizedAttribute objectForKey:NSAccessibilitySelectTextReplacementString];
-    RetainPtr<NSArray> searchStringsParameter = [parameterizedAttribute objectForKey:NSAccessibilitySelectTextSearchStrings];
+    RetainPtr activityParameter = dynamic_objc_cast<NSString>([parameterizedAttribute objectForKey:NSAccessibilitySelectTextActivity]);
+    RetainPtr ambiguityResolutionParameter = dynamic_objc_cast<NSString>([parameterizedAttribute objectForKey:NSAccessibilitySelectTextAmbiguityResolution]);
+    RetainPtr replacementStringParameter = dynamic_objc_cast<NSString>([parameterizedAttribute objectForKey:NSAccessibilitySelectTextReplacementString]);
+    RetainPtr searchStringsParameter = dynamic_objc_cast<NSArray>([parameterizedAttribute objectForKey:NSAccessibilitySelectTextSearchStrings]);
 
-    if ([activityParameter isKindOfClass:[NSString class]]) {
+    if (activityParameter) {
         if ([activityParameter isEqualToString:NSAccessibilitySelectTextActivityFindAndReplace])
             operation.type = AccessibilityTextOperationType::Replace;
         else if ([activityParameter isEqualToString:NSAccessibilitySelectTextActivityFindAndCapitalize])
@@ -271,17 +272,17 @@ static std::pair<AccessibilitySearchTextCriteria, AccessibilityTextOperation> ac
     }
 
     criteria.direction = AccessibilitySearchTextDirection::Closest;
-    if ([ambiguityResolutionParameter isKindOfClass:[NSString class]]) {
+    if (ambiguityResolutionParameter) {
         if ([ambiguityResolutionParameter isEqualToString:NSAccessibilitySelectTextAmbiguityResolutionClosestAfterSelection])
             criteria.direction = AccessibilitySearchTextDirection::Forward;
         else if ([ambiguityResolutionParameter isEqualToString:NSAccessibilitySelectTextAmbiguityResolutionClosestBeforeSelection])
             criteria.direction = AccessibilitySearchTextDirection::Backward;
     }
 
-    if ([replacementStringParameter isKindOfClass:[NSString class]])
+    if (replacementStringParameter)
         operation.replacementStrings = { String(replacementStringParameter.get()) };
 
-    if ([searchStringsParameter isKindOfClass:[NSArray class]])
+    if (searchStringsParameter)
         criteria.searchStrings = makeVector<String>(searchStringsParameter.get());
 
     return std::make_pair(criteria, operation);
@@ -291,21 +292,21 @@ static AccessibilitySearchTextCriteria accessibilitySearchTextCriteriaForParamet
 {
     AccessibilitySearchTextCriteria criteria;
 
-    RetainPtr<NSArray> searchStrings = [params objectForKey:NSAccessibilitySearchTextSearchStrings];
-    RetainPtr<NSString> start = [params objectForKey:NSAccessibilitySearchTextStartFrom];
-    RetainPtr<NSString> direction = [params objectForKey:NSAccessibilitySearchTextDirection];
+    RetainPtr searchStrings = dynamic_objc_cast<NSArray>([params objectForKey:NSAccessibilitySearchTextSearchStrings]);
+    RetainPtr start = dynamic_objc_cast<NSString>([params objectForKey:NSAccessibilitySearchTextStartFrom]);
+    RetainPtr direction = dynamic_objc_cast<NSString>([params objectForKey:NSAccessibilitySearchTextDirection]);
 
-    if ([searchStrings isKindOfClass:[NSArray class]])
+    if (searchStrings)
         criteria.searchStrings = makeVector<String>(searchStrings.get());
 
-    if ([start isKindOfClass:[NSString class]]) {
+    if (start) {
         if ([start isEqualToString:NSAccessibilitySearchTextStartFromBegin])
             criteria.start = AccessibilitySearchTextStartFrom::Begin;
         else if ([start isEqualToString:NSAccessibilitySearchTextStartFromEnd])
             criteria.start = AccessibilitySearchTextStartFrom::End;
     }
 
-    if ([direction isKindOfClass:[NSString class]]) {
+    if (direction) {
         if ([direction isEqualToString:NSAccessibilitySearchTextDirectionBackward])
             criteria.direction = AccessibilitySearchTextDirection::Backward;
         else if ([direction isEqualToString:NSAccessibilitySearchTextDirectionClosest])
@@ -321,20 +322,20 @@ static AccessibilityTextOperation accessibilityTextOperationForParameterizedAttr
 {
     AccessibilityTextOperation operation;
 
-    RetainPtr<NSArray> markerRanges = [parameterizedAttribute objectForKey:NSAccessibilityTextOperationMarkerRanges];
-    RetainPtr<NSString> operationType = [parameterizedAttribute objectForKey:NSAccessibilityTextOperationType];
-    RetainPtr<NSArray> individualReplacementStrings = [parameterizedAttribute objectForKey:NSAccessibilityTextOperationIndividualReplacementStrings];
-    RetainPtr<NSString> replacementString = [parameterizedAttribute objectForKey:NSAccessibilityTextOperationReplacementString];
-    RetainPtr<NSNumber> smartReplace = [parameterizedAttribute objectForKey:NSAccessibilityTextOperationSmartReplace];
+    RetainPtr markerRanges = dynamic_objc_cast<NSArray>([parameterizedAttribute objectForKey:NSAccessibilityTextOperationMarkerRanges]);
+    RetainPtr operationType = dynamic_objc_cast<NSString>([parameterizedAttribute objectForKey:NSAccessibilityTextOperationType]);
+    RetainPtr individualReplacementStrings = dynamic_objc_cast<NSArray>([parameterizedAttribute objectForKey:NSAccessibilityTextOperationIndividualReplacementStrings]);
+    RetainPtr replacementString = dynamic_objc_cast<NSString>([parameterizedAttribute objectForKey:NSAccessibilityTextOperationReplacementString]);
+    RetainPtr smartReplace = dynamic_objc_cast<NSNumber>([parameterizedAttribute objectForKey:NSAccessibilityTextOperationSmartReplace]);
 
-    if ([markerRanges isKindOfClass:[NSArray class]]) {
+    if (markerRanges) {
         operation.textRanges = makeVector(markerRanges.get(), [&axObjectCache] (id markerRange) {
             AX_ASSERT(AXObjectIsTextMarkerRange(markerRange));
             return rangeForTextMarkerRange(axObjectCache, (AXTextMarkerRangeRef)markerRange);
         });
     }
 
-    if ([operationType isKindOfClass:[NSString class]]) {
+    if (operationType) {
         if ([operationType isEqualToString:NSAccessibilityTextOperationReplace])
             operation.type = AccessibilityTextOperationType::Replace;
         else if ([operationType isEqualToString:NSAccessibilityTextOperationReplacePreserveCase])
@@ -347,12 +348,12 @@ static AccessibilityTextOperation accessibilityTextOperationForParameterizedAttr
             operation.type = AccessibilityTextOperationType::Uppercase;
     }
 
-    if ([individualReplacementStrings isKindOfClass:[NSArray class]]) {
+    if (individualReplacementStrings) {
         operation.replacementStrings = makeVector<String>(individualReplacementStrings.get());
-    } else if ([replacementString isKindOfClass:[NSString class]])
+    } else if (replacementString)
         operation.replacementStrings = { String(replacementString.get()) };
 
-    if ([smartReplace isKindOfClass:[NSNumber class]])
+    if (smartReplace)
         operation.smartReplace = [smartReplace boolValue] ? AccessibilityTextOperationSmartReplace::Yes : AccessibilityTextOperationSmartReplace::No;
 
     return operation;
@@ -367,8 +368,8 @@ static std::pair<AXTextMarkerRange, AccessibilitySearchDirection> misspellingSea
     std::pair<AXTextMarkerRange, AccessibilitySearchDirection> criteria;
     criteria.first = AXTextMarkerRange { (AXTextMarkerRangeRef)markerRangeRef.get() };
 
-    RetainPtr<NSNumber> forward = [params objectForKey:NSAccessibilitySearchTextDirection];
-    if ([forward isKindOfClass:[NSNumber class]])
+    RetainPtr forward = dynamic_objc_cast<NSNumber>([params objectForKey:NSAccessibilitySearchTextDirection]);
+    if (forward)
         criteria.second = [forward boolValue] ? AccessibilitySearchDirection::Next : AccessibilitySearchDirection::Previous;
     else
         criteria.second = AccessibilitySearchDirection::Next;
@@ -384,7 +385,7 @@ static RetainPtr<id> remoteElementFromToken(const AccessibilityRemoteToken& toke
 {
     if (token.bytes.isEmpty())
         return nil;
-    RetainPtr<NSData> tokenData = adoptNS([[NSData alloc] initWithBytes:token.bytes.span().data() length:token.bytes.size()]);
+    RetainPtr<NSData> tokenData = adoptNS([[NSData alloc] initWithBytes:borrow(token.bytes)->span().data() length:token.bytes.size()]);
     return adoptNS([[NSAccessibilityRemoteUIElement alloc] initWithRemoteToken:tokenData.get()]);
 }
 
@@ -393,7 +394,7 @@ static RetainPtr<id> remoteElementFromToken(const AccessibilityRemoteToken& toke
 static RetainPtr<NSArray> searchResultsToNSArray(const AccessibilitySearchResults& searchResults, unsigned limit)
 {
     RetainPtr<NSMutableArray> result = adoptNS([[NSMutableArray alloc] init]);
-    for (const auto& searchResult : searchResults) {
+    for (const auto& searchResult : borrow(searchResults)) {
         if ([result count] >= limit)
             break;
 
@@ -446,6 +447,13 @@ static NSAttributedString *attributedStringForTextMarkerRange(const AXCoreObject
     return object.attributedStringForTextMarkerRange({ textMarkerRangeRef }, spellCheck).autorelease();
 }
 
+#if ENABLE(WRITING_TOOLS)
+static bool isTextAreaOrEditableWebArea(AXCoreObject& backingObject)
+{
+    return backingObject.role() == AccessibilityRole::TextArea || backingObject.isEditableWebArea();
+}
+#endif // ENABLE(WRITING_TOOLS)
+
 ALLOW_DEPRECATED_IMPLEMENTATIONS_BEGIN
 - (NSArray*)accessibilityActionNames
 {
@@ -466,6 +474,11 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_BEGIN
 
     static NeverDestroyed<RetainPtr<NSArray>> incrementorActions = [defaultElementActions.get() arrayByAddingObjectsFromArray:@[NSAccessibilityIncrementAction, NSAccessibilityDecrementAction]];
 
+#if ENABLE(WRITING_TOOLS)
+    static NeverDestroyed<RetainPtr<NSArray>> actionElementActionsWithShowWritingTools = [actionElementActions.get() arrayByAddingObject:NSAccessibilityShowWritingToolsAction];
+    static NeverDestroyed<RetainPtr<NSArray>> defaultElementActionsWithShowWritingTools = [defaultElementActions.get() arrayByAddingObject:NSAccessibilityShowWritingToolsAction];
+#endif // ENABLE(WRITING_TOOLS)
+
     if (backingObject->isSlider() || (backingObject->isSpinButton() && backingObject->spinButtonType() == SpinButtonType::Standalone)) {
         // Non-standalone spinbuttons should not advertise the increment and decrement actions because they have separate increment and decrement controls.
         return incrementorActions.get().get();
@@ -475,8 +488,25 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_BEGIN
         return menuElementActions.get().get();
     if (backingObject->isAttachment())
         return [[self attachmentView] accessibilityActionNames];
-    if (backingObject->supportsPressAction())
+
+#if ENABLE(WRITING_TOOLS)
+    auto shouldExposeShowWritingTools = [&] {
+        return backingObject->writingToolsAvailable() && isTextAreaOrEditableWebArea(*backingObject);
+    };
+#endif // ENABLE(WRITING_TOOLS)
+
+    if (backingObject->supportsPressAction()) {
+#if ENABLE(WRITING_TOOLS)
+        if (shouldExposeShowWritingTools())
+            return actionElementActionsWithShowWritingTools.get().get();
+#endif // ENABLE(WRITING_TOOLS)
         return actionElementActions.get().get();
+    }
+
+#if ENABLE(WRITING_TOOLS)
+    if (shouldExposeShowWritingTools())
+        return defaultElementActionsWithShowWritingTools.get().get();
+#endif // ENABLE(WRITING_TOOLS)
 
     return defaultElementActions.get().get();
 }
@@ -585,7 +615,8 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
         [additional addObject:NSAccessibilityMathBaseAttribute];
         [additional addObject:NSAccessibilityMathPrescriptsAttribute];
         [additional addObject:NSAccessibilityMathPostscriptsAttribute];
-    }
+    } else if (!backingObject->mathEncloseNotation().isEmpty())
+        [additional addObject:NSAccessibilityMathEncloseNotationAttribute];
 
     // isStaticText() objects already include AXPath in their base attribute set above.
     if (!backingObject->isStaticText() && backingObject->supportsPath())
@@ -626,6 +657,10 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
         // Tree items normally do not support value, but should if they are checkable.
         [additional addObject:NSAccessibilityValueAttribute];
     }
+
+    // Menu items that are controls get controlAttrs instead of menuItemAttrs, so add the menu item mark they would otherwise lose.
+    if (backingObject->isMenuItem() && backingObject->isControl())
+        [additional addObject:(NSString *)kAXMenuItemMarkCharAttribute];
 
     return additional;
 }
@@ -1038,14 +1073,14 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_BEGIN
     if ([additionalAttributes count])
         objectAttributes = [objectAttributes arrayByAddingObjectsFromArray:additionalAttributes.get()];
 
-    return objectAttributes.unsafeGet();
+    return objectAttributes.autorelease();
 }
 ALLOW_DEPRECATED_IMPLEMENTATIONS_END
 
 - (id)remoteAccessibilityParentObject
 {
     RefPtr<AXCoreObject> backingObject = self.axBackingObject;
-    return backingObject ? backingObject->remoteParent().unsafeGet() : nil;
+    return backingObject ? backingObject->remoteParent().autorelease() : nil;
 }
 
 static void convertToVector(NSArray* array, AccessibilityObject::AccessibilityChildrenVector& vector)
@@ -1172,7 +1207,7 @@ static NSArray *transformSpecialChildrenCases(AXCoreObject& backingObject, const
 
     if (!unignoredChildren.size()) {
         if (RetainPtr widgetChildren = renderWidgetChildren(backingObject))
-            return widgetChildren.unsafeGet();
+            return widgetChildren.autorelease();
     }
     return nil;
 }
@@ -1182,7 +1217,7 @@ static NSArray *children(AXCoreObject& backingObject)
     const auto& unignoredChildren = backingObject.crossFrameUnignoredChildren();
     RetainPtr<NSArray> specialChildren = transformSpecialChildrenCases(backingObject, unignoredChildren);
     if ([specialChildren count])
-        return specialChildren.unsafeGet();
+        return specialChildren.autorelease();
 
     // The tree's (AXOutline) children are supposed to be its rows and columns.
     // The ARIA spec doesn't have columns, so we just need rows.
@@ -1238,7 +1273,7 @@ static id scrollViewParent(AXCoreObject& axObject)
 
 #if ENABLE_ACCESSIBILITY_LOCAL_FRAME
     if (RefPtr crossFrameParent = axObject.crossFrameParentObject())
-        return crossFrameParent->wrapper();
+        return protect(crossFrameParent->wrapper()).autorelease();
 #endif
 
     // If this scroll view provides it's parent object (because it's a sub-frame), then
@@ -1249,7 +1284,7 @@ static id scrollViewParent(AXCoreObject& axObject)
     if (RetainPtr platformWidget = axObject.platformWidget())
         return NSAccessibilityUnignoredAncestor(platformWidget.get());
 
-    return axObject.remoteParent().unsafeGet();
+    return axObject.remoteParent().autorelease();
 }
 
 - (id)windowElement:(NSString *)attributeName
@@ -1313,13 +1348,13 @@ static id handleRoleAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& back
 static id handleParentAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
     if (RetainPtr scrollView = scrollViewParent(backingObject))
-        return scrollView.unsafeGet();
+        return scrollView.autorelease();
 
     if (backingObject.isTreeItem()) {
         RefPtr ancestor = backingObject.parentObjectUnignored();
         while (ancestor) {
             if (ancestor->isTree())
-                return ancestor->wrapper();
+                return protect(ancestor->wrapper()).autorelease();
             ancestor = ancestor->parentObjectUnignored();
         }
     }
@@ -1333,7 +1368,7 @@ static id handleParentAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& ba
         return [protect(parent->wrapper()) attachmentView];
 #endif
 
-    return parent->wrapper();
+    return protect(parent->wrapper()).autorelease();
 }
 
 static id handleSubroleAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -1434,7 +1469,7 @@ static id handleEnabledAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& b
 static id handleTitleUIElementAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
     RefPtr object = backingObject.titleUIElement();
-    return object ? object->wrapper() : nil;
+    return object ? protect(object->wrapper()).autorelease() : nil;
 }
 
 static id handleValueDescriptionAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -1495,7 +1530,7 @@ static id handlePopupValueAttribute(WebAccessibilityObjectWrapper*, AXCoreObject
 
 static id handleInvalidAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
-    return backingObject.invalidStatus().createNSString().autorelease();
+    return backingObject.invalidStatusIncludingInferred().createNSString().autorelease();
 }
 
 static id handleHasPopupAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -1611,7 +1646,7 @@ static id handleDisclosingAttribute(WebAccessibilityObjectWrapper*, AXCoreObject
 static id handleActiveElementAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
     RefPtr activeDescendant = backingObject.activeDescendant();
-    return activeDescendant ? activeDescendant->wrapper() : nil;
+    return activeDescendant ? protect(activeDescendant->wrapper()).autorelease() : nil;
 }
 
 static id handleVisibleChildrenAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -1694,13 +1729,13 @@ static id handleVisibleCharacterRangeAttribute(WebAccessibilityObjectWrapper* wr
 static id handleIncrementButtonAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
     RefPtr incrementButton = backingObject.incrementButton();
-    return incrementButton ? incrementButton->wrapper() : nil;
+    return incrementButton ? protect(incrementButton->wrapper()).autorelease() : nil;
 }
 
 static id handleDecrementButtonAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
     RefPtr decrementButton = backingObject.decrementButton();
-    return decrementButton ? decrementButton->wrapper() : nil;
+    return decrementButton ? protect(decrementButton->wrapper()).autorelease() : nil;
 }
 
 static id handleDateTimeComponentsAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -1710,8 +1745,13 @@ static id handleDateTimeComponentsAttribute(WebAccessibilityObjectWrapper*, AXCo
 
 static id handleMenuItemMarkCharAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
-    const unichar ch = 0x2713;
-    return (backingObject.isChecked()) ? [NSString stringWithCharacters:&ch length:1] : nil;
+    if (backingObject.isChecked())
+        return String(span(checkMarkCharacter)).createNSString().autorelease();
+
+    // AppKit marks the selected item of a pop-up button's menu with a checkmark. Do the same for the selected
+    // option of a base-appearance select (exposed as a menu item), but only with the checkmark the page shows.
+    String checkmark = backingObject.selectedOptionCheckmark();
+    return checkmark.isEmpty() ? nil : checkmark.createNSString().autorelease();
 }
 
 static id handleMinValueAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -1810,7 +1850,7 @@ static id handleTableSelectedRowsAttribute(WebAccessibilityObjectWrapper*, AXCor
     return selectedChildren.size() ? makeNSArray(WTF::move(selectedChildren)) : nil;
 }
 
-static id handleSelectedColumnsAttribute(WebAccessibilityObjectWrapper*, AXCoreObject&)
+NODELETE static id handleSelectedColumnsAttribute(WebAccessibilityObjectWrapper*, AXCoreObject&)
 {
     return nil;
 }
@@ -1830,11 +1870,11 @@ static id handleHeaderAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& ba
 {
     if (backingObject.isTableColumn()) {
         RefPtr header = backingObject.columnHeader();
-        return header ? header->wrapper() : nil;
+        return header ? protect(header->wrapper()).autorelease() : nil;
     }
     // Table case
     RefPtr headerContainer = backingObject.tableHeaderContainer();
-    return headerContainer ? headerContainer->wrapper() : nil;
+    return headerContainer ? protect(headerContainer->wrapper()).autorelease() : nil;
 }
 
 static id handleRowHeaderUIElementsAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -1952,7 +1992,7 @@ static id handleDisclosedByRowAttribute(WebAccessibilityObjectWrapper*, AXCoreOb
         RefPtr<AXCoreObject> ancestor = backingObject.parentObject();
         while (ancestor) {
             if (ancestor->isTreeItem())
-                return ancestor->wrapper();
+                return protect(ancestor->wrapper()).autorelease();
             if (ancestor->isTree())
                 return nil;
             ancestor = ancestor->parentObject();
@@ -1962,7 +2002,7 @@ static id handleDisclosedByRowAttribute(WebAccessibilityObjectWrapper*, AXCoreOb
 
     // ARIATreeGridRow case
     RefPtr row = backingObject.disclosedByRow();
-    return row ? row->wrapper() : nil;
+    return row ? protect(row->wrapper()).autorelease() : nil;
 }
 
 static id handleStartTextMarkerAttribute(WebAccessibilityObjectWrapper* wrapper, AXCoreObject& backingObject)
@@ -2010,13 +2050,13 @@ static id handleTableLevelAttribute(WebAccessibilityObjectWrapper*, AXCoreObject
 static id handleHorizontalScrollBarAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
     RefPtr scrollBar = backingObject.scrollBar(AccessibilityOrientation::Horizontal);
-    return scrollBar ? scrollBar->wrapper() : nil;
+    return scrollBar ? protect(scrollBar->wrapper()).autorelease() : nil;
 }
 
 static id handleVerticalScrollBarAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
     RefPtr scrollBar = backingObject.scrollBar(AccessibilityOrientation::Vertical);
-    return scrollBar ? scrollBar->wrapper() : nil;
+    return scrollBar ? protect(scrollBar->wrapper()).autorelease() : nil;
 }
 
 static id handleSortDirectionAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -2101,7 +2141,7 @@ static id handleARIAAtomicAttribute(WebAccessibilityObjectWrapper*, AXCoreObject
 static id handleMathRootIndexAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
     RefPtr rootIndex = backingObject.mathRootIndexObject();
-    return rootIndex ? rootIndex->wrapper() : nil;
+    return rootIndex ? protect(rootIndex->wrapper()).autorelease() : nil;
 }
 
 static id handleMathRootRadicandAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -2112,37 +2152,44 @@ static id handleMathRootRadicandAttribute(WebAccessibilityObjectWrapper*, AXCore
 
 static id handleMathFractionNumeratorAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
-    return (backingObject.mathNumeratorObject()) ? backingObject.mathNumeratorObject()->wrapper() : 0;
+    RefPtr numerator = backingObject.mathNumeratorObject();
+    return numerator ? protect(numerator->wrapper()).autorelease() : nil;
 }
 
 static id handleMathFractionDenominatorAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
-    return (backingObject.mathDenominatorObject()) ? backingObject.mathDenominatorObject()->wrapper() : 0;
+    RefPtr denominator = backingObject.mathDenominatorObject();
+    return denominator ? protect(denominator->wrapper()).autorelease() : nil;
 }
 
 static id handleMathBaseAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
-    return (backingObject.mathBaseObject()) ? backingObject.mathBaseObject()->wrapper() : 0;
+    RefPtr base = backingObject.mathBaseObject();
+    return base ? protect(base->wrapper()).autorelease() : nil;
 }
 
 static id handleMathSubscriptAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
-    return (backingObject.mathSubscriptObject()) ? backingObject.mathSubscriptObject()->wrapper() : 0;
+    RefPtr subscript = backingObject.mathSubscriptObject();
+    return subscript ? protect(subscript->wrapper()).autorelease() : nil;
 }
 
 static id handleMathSuperscriptAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
-    return (backingObject.mathSuperscriptObject()) ? backingObject.mathSuperscriptObject()->wrapper() : 0;
+    RefPtr superscript = backingObject.mathSuperscriptObject();
+    return superscript ? protect(superscript->wrapper()).autorelease() : nil;
 }
 
 static id handleMathUnderAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
-    return (backingObject.mathUnderObject()) ? backingObject.mathUnderObject()->wrapper() : 0;
+    RefPtr under = backingObject.mathUnderObject();
+    return under ? protect(under->wrapper()).autorelease() : nil;
 }
 
 static id handleMathOverAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
-    return (backingObject.mathOverObject()) ? backingObject.mathOverObject()->wrapper() : 0;
+    RefPtr over = backingObject.mathOverObject();
+    return over ? protect(over->wrapper()).autorelease() : nil;
 }
 
 static id handleMathFencedOpenAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -2153,6 +2200,11 @@ static id handleMathFencedOpenAttribute(WebAccessibilityObjectWrapper*, AXCoreOb
 static id handleMathFencedCloseAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
     return backingObject.mathFencedCloseString().createNSString().autorelease();
+}
+
+static id handleMathEncloseNotationAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
+{
+    return backingObject.mathEncloseNotation().createNSString().autorelease();
 }
 
 static id handleMathLineThicknessAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -2194,7 +2246,7 @@ static id handleAssociatedPluginParentAttribute(WebAccessibilityObjectWrapper* w
 
 static id handleKeyShortcutsAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
-    return backingObject.keyShortcuts().createNSString().autorelease();
+    return backingObject.keyShortcutsPlatformString().createNSString().autorelease();
 }
 
 static id handleIsInDescriptionListTermAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -2219,7 +2271,7 @@ static id handleBrailleRoleDescriptionAttribute(WebAccessibilityObjectWrapper*, 
 
 static id handleErrorMessageElementsAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
-    if (backingObject.invalidStatus() == "false"_s)
+    if (backingObject.invalidStatusIncludingInferred() == "false"_s)
         return nil;
     return makeNSArray(backingObject.errorMessageObjects());
 }
@@ -2232,19 +2284,19 @@ static id handleServesAsTitleForUIElementsAttribute(WebAccessibilityObjectWrappe
 static id handleFocusableAncestorAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
     RefPtr object = backingObject.focusableAncestor();
-    return object ? object->wrapper() : nil;
+    return object ? protect(object->wrapper()).autorelease() : nil;
 }
 
 static id handleEditableAncestorAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
     RefPtr object = backingObject.editableAncestor();
-    return object ? object->wrapper() : nil;
+    return object ? protect(object->wrapper()).autorelease() : nil;
 }
 
 static id handleHighestEditableAncestorAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
 {
     RefPtr object = backingObject.highestEditableAncestor();
-    return object ? object->wrapper() : nil;
+    return object ? protect(object->wrapper()).autorelease() : nil;
 }
 
 static id handleTextInputMarkedRangeAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject)
@@ -2419,6 +2471,7 @@ static MemoryCompactLookupOnlyRobinHoodHashMap<String, AttributeHandlerEntry> cr
         { NSAccessibilityMathOverAttribute, { handleMathOverAttribute, mathElementPreconditions } },
         { NSAccessibilityMathFencedOpenAttribute, { handleMathFencedOpenAttribute, mathElementPreconditions } },
         { NSAccessibilityMathFencedCloseAttribute, { handleMathFencedCloseAttribute, mathElementPreconditions } },
+        { NSAccessibilityMathEncloseNotationAttribute, { handleMathEncloseNotationAttribute, mathElementPreconditions } },
         { NSAccessibilityMathLineThicknessAttribute, { handleMathLineThicknessAttribute, mathElementPreconditions } },
         { NSAccessibilityMathPostscriptsAttribute, { handleMathPostscriptsAttribute, mathElementPreconditions } },
         { NSAccessibilityMathPrescriptsAttribute, { handleMathPrescriptsAttribute, mathElementPreconditions } },
@@ -2736,7 +2789,17 @@ id attributeValueForTesting(const RefPtr<AXCoreObject>& backingObject, NSString 
     return [self _accessibilityHitTest:point returnPlatformElements:YES];
 }
 
+- (id)_accessibilityHitTestForScreenPoint:(NSPoint)point
+{
+    return [self _accessibilityHitTest:point returnPlatformElements:YES pointIsInScreenSpace:YES];
+}
+
 - (id)_accessibilityHitTest:(NSPoint)point returnPlatformElements:(BOOL)returnPlatformElements
+{
+    return [self _accessibilityHitTest:point returnPlatformElements:returnPlatformElements pointIsInScreenSpace:NO];
+}
+
+- (id)_accessibilityHitTest:(NSPoint)point returnPlatformElements:(BOOL)returnPlatformElements pointIsInScreenSpace:(BOOL)pointIsInScreenSpace
 {
     RefPtr<AXCoreObject> backingObject = self.updateObjectBackingStore;
     if (!backingObject)
@@ -2744,7 +2807,14 @@ id attributeValueForTesting(const RefPtr<AXCoreObject>& backingObject, NSString 
 
     if (RefPtr axObject = dynamicDowncast<AccessibilityObject>(backingObject))
         axObject->updateChildrenIfNecessary();
-    RefPtr axObject = backingObject->accessibilityHitTest(IntPoint(point));
+
+    RefPtr<AXCoreObject> axObject;
+#if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
+    if (RefPtr isolatedObject = pointIsInScreenSpace ? dynamicDowncast<AXIsolatedObject>(backingObject) : nullptr)
+        axObject = isolatedObject->accessibilityHitTestForScreenPoint(IntPoint(point));
+    else
+#endif
+        axObject = backingObject->accessibilityHitTest(IntPoint(point));
 
     RetainPtr<id> hit = nil;
     if (axObject) {
@@ -2799,7 +2869,7 @@ id attributeValueForTesting(const RefPtr<AXCoreObject>& backingObject, NSString 
             RefPtr page = backingObject ? backingObject->page() : nullptr;
             RefPtr axRemoteFrame = dynamicDowncast<AXRemoteFrame>(axObject);
             if (page && axRemoteFrame) {
-                auto clientCallback = [callback = makeBlockPtr(callback)] (String result) {
+                auto clientCallback = [callback = makeBlockPtr(callback)](String&& result) {
                     callback(nsStringNilIfEmpty(result).get());
                 };
 
@@ -2808,7 +2878,7 @@ id attributeValueForTesting(const RefPtr<AXCoreObject>& backingObject, NSString 
         }
     } else {
         ALLOW_DEPRECATED_DECLARATIONS_BEGIN
-        callback([hitTestResult accessibilityAttributeValue:NSAccessibilityInfoStringForTestingAttribute]);
+        callback(dynamic_objc_cast<NSString>([hitTestResult accessibilityAttributeValue:NSAccessibilityInfoStringForTestingAttribute]));
         ALLOW_DEPRECATED_DECLARATIONS_END
     }
 }
@@ -2925,7 +2995,8 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_BEGIN
         NSAccessibilityTextMarkerForIndexAttribute,
         NSAccessibilityTextMarkerIsValidAttribute,
         NSAccessibilityIndexForTextMarkerAttribute,
-        NSAccessibilityRelativeIndexForTextMarkerAttribute
+        NSAccessibilityRelativeIndexForTextMarkerAttribute,
+        NSAccessibilityTextMarkerForRelativeIndexAttribute
     ];
 
     static NeverDestroyed textParamAttrs = [] {
@@ -3137,6 +3208,13 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_BEGIN
         backingObject->performDismissActionIgnoringResult();
     else if (AXObjectCache::clientIsInTestMode() && [action isEqualToString:@"AXLogTrees"])
         [self _accessibilityPrintTrees];
+    else if ([action isEqualToString:NSAccessibilityShowWritingToolsAction]) {
+        Accessibility::performFunctionOnMainThread([protectedSelf = retainPtr(self)] {
+            RefPtr<AXCoreObject> backingObject = protectedSelf.get().updateObjectBackingStore;
+            if (RefPtr page = backingObject ? backingObject->page() : nullptr)
+                page->chrome().client().showWritingToolsAffordance();
+        });
+    }
 }
 ALLOW_DEPRECATED_IMPLEMENTATIONS_END
 
@@ -3160,6 +3238,10 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
 
 - (BOOL)accessibilityReplaceRange:(NSRange)range withText:(NSString *)string
 {
+    // AppKit passes {NSNotFound, 0} for an AXReplacementRange it can't read as a range.
+    if (range.location >= static_cast<NSUInteger>(NSNotFound))
+        return NO;
+
     RefPtr<AXCoreObject> backingObject = self.updateObjectBackingStore;
     return backingObject ? backingObject->replaceTextInRange(String(string), range) : NO;
 }
@@ -3272,7 +3354,7 @@ static RenderObject* rendererForView(NSView* view)
         return nullptr;
 
     NSView<WebCoreFrameView>* frameView = (NSView<WebCoreFrameView>*)view;
-    auto frame = [frameView _web_frame];
+    RefPtr frame = [frameView _web_frame];
     if (!frame)
         return nullptr;
 
@@ -3292,41 +3374,56 @@ static RenderObject* rendererForView(NSView* view)
     CheckedPtr cache = protect(renderer->document())->axObjectCache();
     RefPtr object = cache ? cache->getOrCreate(*renderer) : nil;
     RefPtr parent = object ? object->parentObjectUnignored() : nil;
-    return parent ? parent->wrapper() : nil;
+    return parent ? protect(parent->wrapper()).autorelease() : nil;
 }
 
 ALLOW_DEPRECATED_IMPLEMENTATIONS_BEGIN
 - (NSString*)accessibilityActionDescription:(NSString*)action
 {
-    // we have no custom actions
+#if ENABLE(WRITING_TOOLS)
+    if ([action isEqualToString:NSAccessibilityShowWritingToolsAction])
+        return AXShowWritingToolsLabel().createNSString().autorelease();
+#endif // ENABLE(WRITING_TOOLS)
     return NSAccessibilityActionDescription(action);
 }
 ALLOW_DEPRECATED_IMPLEMENTATIONS_END
 
-- (AXTextMarkerRef)_textMarkerForIndex:(NSInteger)textIndex
+- (AXTextMarkerRef)_textMarkerForOffset:(NSInteger)offset fromBoundaryPoint:(const BoundaryPoint&)start
 {
-    return Accessibility::retrieveAutoreleasedValueFromMainThread<AXTextMarkerRef>([&textIndex, protectedSelf = retainPtr(self)] () -> RetainPtr<AXTextMarkerRef> {
-        RefPtr backingObject = downcast<AccessibilityObject>(protectedSelf.get().axBackingObject);
-        if (!backingObject)
-            return nil;
+    AX_ASSERT(isMainThread());
 
-        CheckedPtr cache = backingObject->axObjectCache();
-        if (!cache)
-            return nil;
+    RefPtr backingObject = downcast<AccessibilityObject>(self.axBackingObject);
+    if (!backingObject)
+        return nil;
 
-        RefPtr document = backingObject->document();
-        if (!document)
-            return nil;
+    CheckedPtr cache = backingObject->axObjectCache();
+    if (!cache)
+        return nil;
 
-        RefPtr documentElement = document->documentElement();
-        if (!documentElement)
-            return nil;
+    RefPtr document = backingObject->document();
+    if (!document)
+        return nil;
 
-        auto boundary = resolveCharacterLocation(makeRangeSelectingNodeContents(*documentElement), textIndex);
+    RefPtr documentElement = document->documentElement();
+    if (!documentElement)
+        return nil;
+
+    SimpleRange scope = makeSimpleRange(start, makeBoundaryPointAfterNodeContents(*documentElement));
+    auto boundary = resolveCharacterLocation(scope, offset);
+
+    // FIXME: Remove this branch once we consider snapping to grapheme cluster boundaries.
+    // Currently several tests rely on returning a marker at each UTF16 code point inside Text nodes.
+    if (is<Text>(boundary.container)) {
         auto characterOffset = cache->startOrEndCharacterOffsetForRange(makeSimpleRange(boundary), true);
-
         return textMarkerForCharacterOffset(cache.get(), characterOffset);
-    });
+    }
+
+    // Converting to a VisiblePosition to handle offsets that fall inside emitted (virtual) characters,
+    // mirroring the implementation of AXTextMarker::nextMarkerFromOffset. As stated there:
+    // Positions that fall inside an emitted (virtual) character, e.g. a newline at a block boundary,
+    // have no marker of their own, so they snap back to the end of the preceding run; this is a
+    // bounded, non-accumulating snap (acceptable per VoiceOver's needs).
+    return textMarkerForVisiblePosition(cache.get(), VisiblePosition { makeDeprecatedLegacyPosition(boundary) });
 }
 
 #if ENABLE(TREE_DEBUGGING)
@@ -3444,7 +3541,16 @@ enum class TextUnit {
             AX_ASSERT_NOT_REACHED();
             break;
         }
-        return AXTextMarker { textMarker }.lineRange(rangeType, includeTrailingLineBreak).platformData().bridgingAutorelease();
+
+        auto lineRange = AXTextMarker { textMarker }.lineRange(rangeType, includeTrailingLineBreak);
+        if (textUnit == TextUnit::Line) {
+            // The range ends at the downstream start of the next line, rather than the upstream start of this
+            // one. This enables AT line-by-line navigation and matches the live tree.
+            auto endMarker = lineRange.end();
+            endMarker.setAffinity(Affinity::Downstream);
+            lineRange = { lineRange.start(), WTF::move(endMarker) };
+        }
+        return lineRange.platformData().bridgingAutorelease();
     }
 
     return (id)Accessibility::retrieveAutoreleasedValueFromMainThread<AXTextMarkerRangeRef>([textMarker = retainPtr(textMarker), &textUnit, protectedSelf = retainPtr(self)] () ->  RetainPtr<AXTextMarkerRangeRef> {
@@ -3554,6 +3660,13 @@ static bool isMatchingPlugin(AXCoreObject& axObject, const AccessibilitySearchCr
         return markerRange ? static_cast<CGRect>(markerRange->viewportRelativeFrame()) : CGRectZero;
     }
 
+    // For a representative, offsets can address text past its own node, so resolve them against
+    // simpleRange() (the whole stitched text). visiblePositionForIndex would clamp to its first run.
+    if (backingObject.stitchGroupIfRepresentative()) {
+        if (std::optional stitchScope = backingObject.simpleRange())
+            return FloatRect(backingObject.boundsForRange(resolveCharacterRange(*stitchScope, CharacterRange(range.location, range.length))));
+    }
+
     auto start = backingObject.visiblePositionForIndex(range.location);
     auto end = backingObject.visiblePositionForIndex(range.location + range.length);
     auto webRange = makeSimpleRange({ start, end });
@@ -3596,6 +3709,17 @@ struct ParameterizedAttributeHandlerEntry {
 static id handleUIElementsForSearchPredicateAttribute(WebAccessibilityObjectWrapper*, AXCoreObject& backingObject, const ParameterizedAttributeContext& context)
 {
     auto criteria = accessibilitySearchCriteriaForSearchPredicate(backingObject, context.dictionary);
+
+    // * Important site-isolation workaround for older OS versions *
+    //
+    // Due to a bug in AppKit in older OS versions, a client can't pass an element in another process
+    // as the start element, so VoiceOver passes its nearest ancestor in this process instead. For an element
+    // inside an out-of-process frame, that's the frame's host. If the host is also the element being
+    // searched, the frame is its only content, and returning it would return the element the client
+    // started from, leaving it stuck there. Return nothing so the client moves on to the host's container.
+    if (criteria.startObject == &backingObject && backingObject.hasRemoteFrameChild())
+        return @[];
+
     RetainPtr<NSArray> widgetChildren;
     if (isMatchingPlugin(backingObject, criteria)) {
         if (RetainPtr renderChildren = renderWidgetChildren(backingObject)) {
@@ -3632,10 +3756,7 @@ static id handleUIElementForTextMarkerAttribute(WebAccessibilityObjectWrapper*, 
     if (!object)
         return nil;
 
-    if (std::optional<AXID> representativeID = object->stitchedIntoID(); representativeID && *representativeID != object->objectID()) {
-        if (RefPtr representative = AXTextMarker { object->treeID(), *representativeID, 0 }.object())
-            object = WTF::move(representative);
-    }
+    object = object->stitchRepresentativeOrSelf();
 
     RetainPtr wrapper = object->wrapper();
     if (!wrapper)
@@ -3733,7 +3854,7 @@ static id handleSelectTextWithCriteriaAttribute(WebAccessibilityObjectWrapper* w
     }, Accessibility::InteractiveTimeout, Vector<String>());
     AX_ASSERT(result.size() <= 1);
     if (result.size() > 0)
-        return result[0].createNSString().autorelease();
+        return borrow(result)[0].createNSString().autorelease();
     return @"";
 }
 
@@ -3786,7 +3907,7 @@ static id handleRangesForSearchPredicateAttribute(WebAccessibilityObjectWrapper*
 
         RetainPtr result = adoptNS([[NSMutableDictionary alloc] initWithObjectsAndKeys:
             protect(object->wrapper()).get(), NSAccessibilitySearchResultElementKey,
-            textMarkerRange->platformData().bridgingAutorelease(), NSAccessibilitySearchResultRangeKey,
+            (__bridge id)textMarkerRange->platformData().get(), NSAccessibilitySearchResultRangeKey,
             nil]);
         return [[[NSArray alloc] initWithObjects:result.get(), nil] autorelease];
     }
@@ -3886,6 +4007,32 @@ static id handleTextMarkerIsValidAttribute(WebAccessibilityObjectWrapper*, AXCor
     return [NSNumber numberWithBool:AXTextMarker(context.textMarker).isValid()];
 }
 
+static id handleReplaceRangeWithTextAttribute(WebAccessibilityObjectWrapper* wrapper, AXCoreObject&, const ParameterizedAttributeContext& context)
+{
+    RetainPtr parameters = context.dictionary;
+    RetainPtr text = dynamic_objc_cast<NSString>([parameters.get() objectForKey:NSAccessibilityReplacementTextKey]);
+    if (!text)
+        text = dynamic_objc_cast<NSString>([parameters.get() objectForKey:NSAccessibilityReplacementStringKey]);
+    id range = [parameters.get() objectForKey:NSAccessibilityReplacementRangeKey];
+    if (!text || !range)
+        return nil;
+
+    if (AXObjectIsTextMarkerRange(range)) {
+        AXTextMarkerRange markerRange { (AXTextMarkerRangeRef)range };
+        bool replaced = Accessibility::retrieveValueFromMainThread<bool>([protectedSelf = retainPtr(wrapper), markerRange = WTF::move(markerRange), text = String(text.get())] {
+            RefPtr object = downcast<AccessibilityObject>(protectedSelf.get().axBackingObject);
+            std::optional simpleRange = markerRange.simpleRange();
+            return object && simpleRange && object->replaceTextInRange(text, *simpleRange);
+        });
+        return @(replaced);
+    }
+
+    RetainPtr rangeValue = dynamic_objc_cast<NSValue>(range);
+    if (!rangeValue || !nsValueHasObjCType<NSRange>(rangeValue.get()))
+        return @NO;
+    return @([wrapper accessibilityReplaceRange:[rangeValue rangeValue] withText:text.get()]);
+}
+
 static id handleIndexForTextMarkerAttribute(WebAccessibilityObjectWrapper*, AXCoreObject&, const ParameterizedAttributeContext& context)
 {
     auto marker = AXTextMarker { context.textMarker };
@@ -3904,6 +4051,29 @@ static id handleRelativeIndexForTextMarkerAttribute(WebAccessibilityObjectWrappe
     return offset.has_value() ? [NSNumber numberWithUnsignedInt:*offset] : @(NSNotFound);
 }
 
+static id handleTextMarkerForRelativeIndexAttribute(WebAccessibilityObjectWrapper* wrapper, AXCoreObject& backingObject, const ParameterizedAttributeContext& context)
+{
+    if (!context.number)
+        return nil;
+
+    NSInteger offset = [context.number integerValue];
+    if (offset < 0)
+        return nil;
+
+    AXTextMarker start = backingObject.textMarkerRange().start();
+    if (!start.isValid())
+        return nil;
+
+    if (AXObjectCache::useAXThreadTextApis())
+        return start.nextMarkerFromOffset(offset).platformData().bridgingAutorelease();
+
+    auto startPoint = start.boundaryPoint();
+    if (!startPoint)
+        return nil;
+
+    return (id)[wrapper _textMarkerForOffset:offset fromBoundaryPoint:*startPoint];
+}
+
 static id handleTextMarkerForIndexAttribute(WebAccessibilityObjectWrapper* wrapper, AXCoreObject& backingObject, const ParameterizedAttributeContext& context)
 {
     if (AXObjectCache::useAXThreadTextApis()) {
@@ -3918,7 +4088,15 @@ static id handleTextMarkerForIndexAttribute(WebAccessibilityObjectWrapper* wrapp
         }
         return nil;
     }
-    return (id)[wrapper _textMarkerForIndex:[context.number integerValue]];
+    RefPtr document = backingObject.document();
+    if (!document)
+        return nil;
+
+    RefPtr documentElement = document->documentElement();
+    if (!documentElement)
+        return nil;
+
+    return (id)[wrapper _textMarkerForOffset:[context.number integerValue] fromBoundaryPoint:makeBoundaryPointBeforeNodeContents(*documentElement)];
 }
 
 static id handleLineForTextMarkerAttribute(WebAccessibilityObjectWrapper* wrapper, AXCoreObject&, const ParameterizedAttributeContext& context)
@@ -3959,7 +4137,7 @@ static id handleTextMarkerRangeForLineAttribute(WebAccessibilityObjectWrapper* w
 
 static id handleStringForTextMarkerRangeAttribute(WebAccessibilityObjectWrapper*, AXCoreObject&, const ParameterizedAttributeContext& context)
 {
-    return AXTextMarkerRange { context.textMarkerRange }.toString().createNSString().autorelease();
+    return AXTextMarkerRange { context.textMarkerRange }.toString(IncludeListMarkerText::Yes, IncludeImageAltText::No, IncludeARIAHiddenText::No).createNSString().autorelease();
 }
 
 static id handleTextMarkerForPositionAttribute(WebAccessibilityObjectWrapper* wrapper, AXCoreObject& backingObject, const ParameterizedAttributeContext& context)
@@ -4194,7 +4372,7 @@ static id handleLengthForTextMarkerRangeAttribute(WebAccessibilityObjectWrapper*
 {
     if (!isMainThread()) {
         AXTextMarkerRange range = { context.textMarkerRange };
-        return @(range.toString().length());
+        return @(range.length());
     }
 
     RefPtr<AXCoreObject> backingObject = wrapper.axBackingObject;
@@ -4224,7 +4402,7 @@ static id handleCellForColumnAndRowParameterizedAttribute(WebAccessibilityObject
     if (!context.array || [context.array count] != 2)
         return nil;
     RefPtr cell = backingObject.cellForColumnAndRow([[context.array objectAtIndex:0] unsignedIntValue], [[context.array objectAtIndex:1] unsignedIntValue]);
-    return cell ? cell->wrapper() : nil;
+    return cell ? protect(cell->wrapper()).autorelease() : nil;
 }
 
 #if !ENABLE(ACCESSIBILITY_LOCAL_FRAME)
@@ -4280,7 +4458,9 @@ static MemoryCompactLookupOnlyRobinHoodHashMap<String, ParameterizedAttributeHan
         { NSAccessibilityMisspellingTextMarkerRangeAttribute, { handleMisspellingTextMarkerRangeAttribute } },
         { NSAccessibilityTextMarkerIsValidAttribute, { handleTextMarkerIsValidAttribute } },
         { NSAccessibilityIndexForTextMarkerAttribute, { handleIndexForTextMarkerAttribute } },
+        { NSAccessibilityReplaceRangeWithTextParameterizedAttribute, { handleReplaceRangeWithTextAttribute } },
         { NSAccessibilityRelativeIndexForTextMarkerAttribute, { handleRelativeIndexForTextMarkerAttribute } },
+        { NSAccessibilityTextMarkerForRelativeIndexAttribute, { handleTextMarkerForRelativeIndexAttribute } },
         { NSAccessibilityTextMarkerForIndexAttribute, { handleTextMarkerForIndexAttribute } },
         { NSAccessibilityLineForTextMarkerAttribute, { handleLineForTextMarkerAttribute } },
         { NSAccessibilityTextMarkerRangeForLineAttribute, { handleTextMarkerRangeForLineAttribute } },
@@ -4462,7 +4642,7 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
 
     size_t childCount = children.size();
     for (size_t i = 0; i < childCount; i++) {
-        const auto& child = children[i];
+        Ref child = children[i];
         RetainPtr childWrapper = child->wrapper();
         if (childWrapper == targetChild || (child->isAttachment() && [childWrapper attachmentView] == targetChild)
             || (child->isRemoteFrame() && child->remoteFramePlatformElement() == targetChild)) {
@@ -4485,7 +4665,7 @@ ALLOW_DEPRECATED_DECLARATIONS_BEGIN
         // Tree items object returns a different set of children than those that are in children()
         // because an AXOutline (the mac role is becomes) has some odd stipulations.
         if (backingObject->isTree() || backingObject->isTreeItem() || backingObject->isRemoteFrame())
-            return children(*backingObject).count;
+            return [protect(children(*backingObject)) count];
 
         // FIXME: this is duplicating the logic in children(AXCoreObject&) so it should be reworked.
         size_t childrenSize = backingObject->crossFrameUnignoredChildrenCount();
@@ -4549,7 +4729,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     }
 
     NSMutableArray *subarray = [NSMutableArray arrayWithCapacity:childrenInRange.size()];
-    for (auto& child : childrenInRange) {
+    for (auto& child : borrow(childrenInRange)) {
         RetainPtr<WebAccessibilityObjectWrapper> wrapper = child->wrapper();
         if (!wrapper)
             continue;
@@ -4578,10 +4758,10 @@ ALLOW_DEPRECATED_DECLARATIONS_END
         return nil;
 
     RetainPtr<NSMutableArray<NSAccessibilityCustomAction *>> actions = adoptNS([[NSMutableArray alloc] init]);
-    for (auto& actionData : actionsData) {
+    for (auto& actionData : borrow(actionsData)) {
         auto treeID = actionData.treeID;
         auto targetID = actionData.targetID;
-        auto action = adoptNS([[NSAccessibilityCustomAction alloc] initWithName:actionData.name.createNSString().autorelease() handler:^BOOL {
+        RetainPtr action = adoptNS([[NSAccessibilityCustomAction alloc] initWithName:actionData.name.createNSString() handler:^BOOL {
             return Accessibility::performCustomActionPress(treeID, targetID);
         }]);
         [actions addObject:action.get()];

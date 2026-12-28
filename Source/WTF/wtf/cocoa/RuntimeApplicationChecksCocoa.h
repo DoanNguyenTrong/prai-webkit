@@ -62,6 +62,7 @@ enum class SDKAlignedBehavior {
     ExceptionsForDuplicateCompletionHandlerCalls,
     ExceptionsForRelatedWebViewsUsingDifferentDataStores,
     ExpiredOnlyReloadBehavior,
+    ForbidCookieUseFromFileURLs,
     ForbidsDotPrefixedFonts,
     FullySuspendsBackgroundContent,
     FullySuspendsBackgroundContentImmediately,
@@ -148,32 +149,42 @@ enum class SDKAlignedBehavior {
     ScrollPocketInFullscreen,
     IgnorePageLocationDuringHardPocketEligibilityCheck,
     AdjustColorExtensionsForHorizontalBannerViewOverlays,
+    NoMediaLayerTeardownOnPageVisibilityChangeQuirk,
+    NetworkProcessInheritsNetworkAccessFromUIProcess,
+    UserSelectSupersedesWebkitUserSelect,
+    DeprecatedSystemColorsUseCSSColor4Mappings,
+    CheckPageLocationDuringHardPocketEligibilityCheck,
+    HideScrollPocketSeparatorAtTopOfPage,
+    NoUnloadEvent,
 
     NumberOfBehaviors
 };
 
 using SDKAlignedBehaviors = WTF::BitSet<static_cast<size_t>(SDKAlignedBehavior::NumberOfBehaviors), uint32_t>;
 
-WTF_EXPORT_PRIVATE const SDKAlignedBehaviors& sdkAlignedBehaviors();
-WTF_EXPORT_PRIVATE void NODELETE setSDKAlignedBehaviors(SDKAlignedBehaviors);
+NODELETE WTF_EXPORT_PRIVATE const SDKAlignedBehaviors& sdkAlignedBehaviors();
+NODELETE WTF_EXPORT_PRIVATE void setSDKAlignedBehaviors(SDKAlignedBehaviors);
 
 WTF_EXPORT_PRIVATE void enableAllSDKAlignedBehaviors();
-WTF_EXPORT_PRIVATE void NODELETE disableAllSDKAlignedBehaviors();
+NODELETE WTF_EXPORT_PRIVATE void disableAllSDKAlignedBehaviors();
 
-WTF_EXPORT_PRIVATE bool linkedOnOrAfterSDKWithBehavior(SDKAlignedBehavior);
+NODELETE WTF_EXPORT_PRIVATE bool linkedOnOrAfterSDKWithBehavior(SDKAlignedBehavior);
 
-WTF_EXPORT_PRIVATE bool NODELETE processIsExtension();
-WTF_EXPORT_PRIVATE void NODELETE setProcessIsExtension(bool);
+NODELETE WTF_EXPORT_PRIVATE bool processIsExtension();
+NODELETE WTF_EXPORT_PRIVATE void setProcessIsExtension(bool);
 
-WTF_EXPORT_PRIVATE void setApplicationBundleIdentifier(const String&);
-WTF_EXPORT_PRIVATE void setApplicationBundleIdentifierOverride(const String&);
-WTF_EXPORT_PRIVATE String applicationBundleIdentifier();
+WTF_EXPORT_PRIVATE void setApplicationBundleIdentifier(StringImpl*);
+WTF_EXPORT_PRIVATE void setApplicationBundleIdentifierOverride(StringImpl*);
+WTF_EXPORT_PRIVATE RefPtr<StringImpl> applicationBundleIdentifier();
+WTF_EXPORT_PRIVATE RefPtr<StringImpl> applicationBundleIdentifierForProcessLaunch();
 WTF_EXPORT_PRIVATE void clearApplicationBundleIdentifierTestingOverride();
 
 #if USE(SOURCE_APPLICATION_AUDIT_DATA)
 WTF_EXPORT_PRIVATE void setApplicationAuditToken(audit_token_t);
 WTF_EXPORT_PRIVATE std::optional<audit_token_t> applicationAuditToken();
 #endif
+
+WTF_EXPORT_PRIVATE bool isInBaseSystem();
 
 namespace CocoaApplication {
 
@@ -191,10 +202,12 @@ namespace MacApplication {
 
 WTF_EXPORT_PRIVATE bool isAdobeInstaller();
 WTF_EXPORT_PRIVATE bool isAppleMail();
+WTF_EXPORT_PRIVATE bool isCaptiveNetworkAssistant();
 WTF_EXPORT_PRIVATE bool isMiniBrowser();
 WTF_EXPORT_PRIVATE bool isQuickenEssentials();
 WTF_EXPORT_PRIVATE bool isSafari();
 WTF_EXPORT_PRIVATE bool isSafariTechnologyPreview();
+WTF_EXPORT_PRIVATE bool isSafariWebApp();
 WTF_EXPORT_PRIVATE bool isVersions();
 WTF_EXPORT_PRIVATE bool isHRBlock();
 WTF_EXPORT_PRIVATE bool isTurboTax();
@@ -215,6 +228,7 @@ WTF_EXPORT_PRIVATE bool isAppleWebApp();
 WTF_EXPORT_PRIVATE bool isDataActivation();
 WTF_EXPORT_PRIVATE bool isEssentialSkeleton();
 WTF_EXPORT_PRIVATE bool isFeedly();
+WTF_EXPORT_PRIVATE bool isGmail();
 WTF_EXPORT_PRIVATE bool isHimalaya();
 WTF_EXPORT_PRIVATE bool isHoYoLAB();
 WTF_EXPORT_PRIVATE bool isMailCompositionService();
@@ -230,6 +244,7 @@ WTF_EXPORT_PRIVATE bool isWebProcess();
 WTF_EXPORT_PRIVATE bool isMobileStore();
 WTF_EXPORT_PRIVATE bool isUNIQLOApp();
 WTF_EXPORT_PRIVATE bool isDOFUSTouch();
+WTF_EXPORT_PRIVATE bool isMoonPlayer();
 WTF_EXPORT_PRIVATE bool isMyRideK12();
 WTF_EXPORT_PRIVATE bool isTableau();
 WTF_EXPORT_PRIVATE bool isTubular();
@@ -242,6 +257,7 @@ WTF_EXPORT_PRIVATE bool isLensApp();
 } // namespace WTF
 
 using WTF::applicationBundleIdentifier;
+using WTF::applicationBundleIdentifierForProcessLaunch;
 using WTF::clearApplicationBundleIdentifierTestingOverride;
 using WTF::disableAllSDKAlignedBehaviors;
 using WTF::enableAllSDKAlignedBehaviors;
@@ -259,5 +275,7 @@ using WTF::setSDKAlignedBehaviors;
 using WTF::applicationAuditToken;
 using WTF::setApplicationAuditToken;
 #endif
+
+using WTF::isInBaseSystem;
 
 #endif // PLATFORM(COCOA)

@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "WebKitSharedExportMacros.h"
 #include <wtf/Forward.h>
 
 #if PLATFORM(IOS_FAMILY)
@@ -52,6 +53,12 @@
 #define Supporthdrdisplay_feature_status Testable
 #endif
 
+#if defined(ENABLE_HDR_2D_CANVAS_BY_DEFAULT) && ENABLE_HDR_2D_CANVAS_BY_DEFAULT && defined(HAVE_SUPPORT_HDR_DISPLAY) && HAVE_SUPPORT_HDR_DISPLAY
+#define Supporthdr2dcanvas_feature_status Stable
+#else
+#define Supporthdr2dcanvas_feature_status Testable
+#endif
+
 #if defined(ENABLE_WEBXR_LAYERS) && ENABLE_WEBXR_LAYERS && USE(OPENXR)
 #define Webxr_layers_feature_status Testable
 #else
@@ -60,8 +67,18 @@
 
 #if defined(ENABLE_WEBXR_WEBGPU) && ENABLE_WEBXR_WEBGPU && PLATFORM(VISION)
 #define Webgpu_webxr_feature_status Stable
+#elif defined(ENABLE_WEBXR_WEBGPU) && ENABLE_WEBXR_WEBGPU
+#define Webgpu_webxr_feature_status Testable
 #else
 #define Webgpu_webxr_feature_status Unstable
+#endif
+
+#if defined(ENABLE_WEBXR) && ENABLE_WEBXR && PLATFORM(MAC)
+#define Webxr_feature_status Preview
+#elif defined(ENABLE_WEBXR) && ENABLE_WEBXR
+#define Webxr_feature_status Stable
+#else
+#define Webxr_feature_status Unstable
 #endif
 
 #if defined(ENABLE_UNPREFIXED_BACKDROP_FILTER) && ENABLE_UNPREFIXED_BACKDROP_FILTER
@@ -70,17 +87,47 @@
 #define Backdropfilter_feature_status Testable
 #endif
 
+#if defined(ENABLE_LINK_TRACKING_PROTECTION) && ENABLE_LINK_TRACKING_PROTECTION
+#define Linktrackingprotection_feature_status Stable
+#else
+#define Linktrackingprotection_feature_status Preview
+#endif
+
 #if defined(ENABLE_MODEL_ELEMENT) && ENABLE_MODEL_ELEMENT && (PLATFORM(VISION) || ENABLE(GPU_PROCESS_MODEL))
 #define Modelelement_feature_status Stable
 #else
 #define Modelelement_feature_status Testable
 #endif
 
+#if HAVE(USD_STL)
+#define Modelelementstl_feature_status Stable
+#else
+#define Modelelementstl_feature_status Preview
+#endif
+
+#if HAVE(PANORAMA_ENVIRONMENT)
+#define Imageelementimmersive_feature_status Stable
+#else
+#define Imageelementimmersive_feature_status Unstable
+#endif
+
+#if defined(ENABLE_UNIFIED_MODEL_RENDERING) && ENABLE_UNIFIED_MODEL_RENDERING
+#define Unifiedmodelrendering_feature_status Internal
+#else
+#define Unifiedmodelrendering_feature_status Unstable
+#endif
+
+#if HAVE(ISIMAGEDESCRIPTOR_DOWNLOAD_VARIANT)
+#define Attachmentinlineprogress_feature_status Stable
+#else
+#define Attachmentinlineprogress_feature_status Unstable
+#endif
+
 namespace WebKit {
 
 #if HAVE(LIQUID_GLASS)
-bool isLiquidGlassEnabled();
-void setLiquidGlassEnabled(bool);
+WEBKIT_SHARED_EXPORT bool isLiquidGlassEnabled();
+WEBKIT_SHARED_EXPORT void setLiquidGlassEnabled(bool);
 #endif
 
 #if PLATFORM(IOS_FAMILY)
@@ -88,28 +135,25 @@ bool defaultPassiveTouchListenersAsDefaultOnDocument();
 bool defaultShouldPrintBackgrounds();
 bool defaultUseAsyncUIKitInteractions();
 bool defaultWriteRichTextDataWhenCopyingOrDragging();
-#if ENABLE(TEXT_AUTOSIZING)
 bool defaultTextAutosizingUsesIdempotentMode();
-#endif
 #endif
 
 #if ENABLE(FULLSCREEN_API)
-bool NODELETE defaultVideoFullscreenRequiresElementFullscreen();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultVideoFullscreenRequiresElementFullscreen();
 #endif
 
 #if PLATFORM(MAC)
-bool defaultScrollAnimatorEnabled();
-bool defaultPassiveWheelListenersAsDefaultOnDocument();
-bool defaultWheelEventGesturesBecomeNonBlocking();
-bool defaultAppleMailPaginationQuirkEnabled();
-bool defaultUseAppKitGestures();
-bool defaultTextInputClientSelectionUpdatesEnabled();
+WEBKIT_SHARED_EXPORT bool defaultScrollAnimatorEnabled();
+WEBKIT_SHARED_EXPORT bool defaultPassiveWheelListenersAsDefaultOnDocument();
+WEBKIT_SHARED_EXPORT bool defaultWheelEventGesturesBecomeNonBlocking();
+WEBKIT_SHARED_EXPORT bool defaultAppleMailPaginationQuirkEnabled();
+WEBKIT_SHARED_EXPORT bool defaultTextInputClientSelectionUpdatesEnabled();
 #endif
 
 #if ENABLE(MEDIA_STREAM)
-bool NODELETE defaultCaptureAudioInGPUProcessEnabled();
-bool NODELETE defaultManageCaptureStatusBarInGPUProcessEnabled();
-double NODELETE defaultInactiveMediaCaptureStreamRepromptWithoutUserGestureIntervalInMinutes();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultCaptureAudioInGPUProcessEnabled();
+NODELETE bool defaultManageCaptureStatusBarInGPUProcessEnabled();
+NODELETE WEBKIT_SHARED_EXPORT double defaultInactiveMediaCaptureStreamRepromptWithoutUserGestureIntervalInMinutes();
 #endif
 
 #if ENABLE(MEDIA_SOURCE) && PLATFORM(IOS_FAMILY)
@@ -117,131 +161,162 @@ bool defaultMediaSourceEnabled();
 #endif
 
 #if ENABLE(MEDIA_SOURCE)
-bool NODELETE defaultManagedMediaSourceEnabled();
-bool NODELETE defaultMediaSourcePrefersDecompressionSession();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultManagedMediaSourceEnabled();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultMediaSourcePrefersDecompressionSession();
 #if ENABLE(WIRELESS_PLAYBACK_TARGET)
-bool NODELETE defaultManagedMediaSourceNeedsAirPlay();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultManagedMediaSourceNeedsAirPlay();
 #endif
 #endif
 
 #if ENABLE(MEDIA_SESSION_COORDINATOR)
-bool defaultMediaSessionCoordinatorEnabled();
+WEBKIT_SHARED_EXPORT bool defaultMediaSessionCoordinatorEnabled();
 #endif
 
 #if ENABLE(IMAGE_ANALYSIS)
-bool defaultTextRecognitionInVideosEnabled();
-bool defaultVisualTranslationEnabled();
-bool defaultRemoveBackgroundEnabled();
+WEBKIT_SHARED_EXPORT bool defaultTextRecognitionInVideosEnabled();
+WEBKIT_SHARED_EXPORT bool defaultVisualTranslationEnabled();
+WEBKIT_SHARED_EXPORT bool defaultRemoveBackgroundEnabled();
 #endif
 
 #if ENABLE(GAMEPAD)
-bool NODELETE defaultGamepadVibrationActuatorEnabled();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultGamepadVibrationActuatorEnabled();
 #endif
 
 #if ENABLE(WEB_AUTHN)
-bool NODELETE defaultDigitalCredentialsEnabled();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultDigitalCredentialsEnabled();
+#endif
+
+#if ENABLE(WEB_AUTHN) && PLATFORM(COCOA)
+WEBKIT_SHARED_EXPORT bool uiProcessMayPresentDigitalCredentials();
+#endif
+
+#if ENABLE(APPLE_PAY) && PLATFORM(APPLETV)
+bool defaultApplePayEnabled();
+#endif
+
+#if HAVE(AVEXPERIENCECONTROLLER)
+bool defaultAVExperienceControllerFullscreenEnabled();
 #endif
 
 #if PLATFORM(IOS_FAMILY)
 bool defaultAutomaticLiveResizeEnabled();
+bool defaultAutomaticallyAdjustsViewScaleUsingMinimumEffectiveDeviceWidth();
+double defaultLayoutViewportHeightExpansionFactor();
 bool defaultVisuallyContiguousBidiTextSelectionEnabled();
 bool defaultBidiContentAwarePasteEnabled();
 #endif
 
 #if PLATFORM(COCOA)
-bool defaultExtendedProofreadingEnabled();
+WEBKIT_SHARED_EXPORT bool defaultExtendedProofreadingEnabled();
 #endif
 
-bool defaultRunningBoardThrottlingEnabled();
-bool defaultShouldDropNearSuspendedAssertionAfterDelay();
-bool defaultShouldTakeNearSuspendedAssertion();
-bool defaultShowModalDialogEnabled();
-bool NODELETE defaultLinearMediaPlayerEnabled();
+#if ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+WEBKIT_SHARED_EXPORT bool defaultApplePayDelegatedWebCheckoutEnabled();
+#endif
 
-bool NODELETE defaultShouldEnableScreenOrientationAPI();
-bool defaultPopoverAttributeEnabled();
+WEBKIT_SHARED_EXPORT bool defaultRunningBoardThrottlingEnabled();
+WEBKIT_SHARED_EXPORT bool defaultShouldDropNearSuspendedAssertionAfterDelay();
+WEBKIT_SHARED_EXPORT bool defaultShouldTakeNearSuspendedAssertion();
+WEBKIT_SHARED_EXPORT bool defaultShowModalDialogEnabled();
+NODELETE bool defaultLinearMediaPlayerEnabled();
+WEBKIT_SHARED_EXPORT bool defaultUnloadEventEnabled();
+
+NODELETE WEBKIT_SHARED_EXPORT bool defaultShouldEnableScreenOrientationAPI();
+WEBKIT_SHARED_EXPORT bool defaultPopoverAttributeEnabled();
 bool defaultUseGPUProcessForDOMRenderingEnabled();
+NODELETE WEBKIT_SHARED_EXPORT unsigned defaultMaximumNestedInlineFormattingContextCount();
 
 #if USE(LIBWEBRTC)
-bool defaultPeerConnectionEnabledAvailable();
+WEBKIT_SHARED_EXPORT bool defaultPeerConnectionEnabledAvailable();
 #endif
-bool NODELETE defaultWebRTCSocketsServiceClassEnabled();
-
-#if ENABLE(WEB_PUSH_NOTIFICATIONS)
-bool NODELETE defaultBuiltInNotificationsEnabled();
-#endif
+NODELETE WEBKIT_SHARED_EXPORT bool defaultWebRTCSocketsServiceClassEnabled();
 
 #if ENABLE(HORIZONTAL_BANNER_VIEW_OVERLAYS)
-bool defaultHorizontalBannerViewOverlaysEnabled();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultHorizontalBannerViewOverlaysEnabled();
 #endif
 
 #if ENABLE(DEVICE_ORIENTATION)
-bool NODELETE defaultDeviceOrientationPermissionAPIEnabled();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultDeviceOrientationPermissionAPIEnabled();
 #endif
 
-#if ENABLE(REQUIRES_PAGE_VISIBILITY_FOR_NOW_PLAYING)
+#if PLATFORM(APPLETV)
 bool defaultRequiresPageVisibilityForVideoToBeNowPlaying();
 #endif
 
-bool NODELETE defaultCookieStoreAPIEnabled();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultRequiresUserGestureToStartAudiblePlaybackWhenHidden();
 
-bool defaultContentInsetBackgroundFillEnabled();
-bool NODELETE defaultTopContentInsetBackgroundCanChangeAfterScrolling();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultCookieStoreAPIEnabled();
+
+WEBKIT_SHARED_EXPORT bool defaultCompressionDictionaryEnabled();
+
+WEBKIT_SHARED_EXPORT bool defaultContentInsetBackgroundFillEnabled();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultTopContentInsetBackgroundCanChangeAfterScrolling();
 
 #if ENABLE(SCREEN_TIME)
-bool defaultScreenTimeEnabled();
+WEBKIT_SHARED_EXPORT bool defaultScreenTimeEnabled();
 #endif
 
 #if ENABLE(CONTENT_EXTENSIONS)
-bool defaultIFrameResourceMonitoringEnabled();
+WEBKIT_SHARED_EXPORT bool defaultIFrameResourceMonitoringEnabled();
 #endif
 
-bool defaultSearchInputResultsAttributeEnabled();
+WEBKIT_SHARED_EXPORT bool defaultSearchInputResultsAttributeEnabled();
+WEBKIT_SHARED_EXPORT bool defaultSiteIsolationEnabled();
 
 #if HAVE(SPATIAL_AUDIO_EXPERIENCE)
 bool defaultPreferSpatialAudioExperience();
 #endif
 
-bool NODELETE defaultRTCEncodedStreamsQuirkEnabled();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultRTCEncodedStreamsQuirkEnabled();
 
-bool defaultMutationEventsEnabled();
+WEBKIT_SHARED_EXPORT bool defaultMutationEventsEnabled();
 
-bool defaultTrustedTypesEnabled();
+#if PLATFORM(COCOA)
+WEBKIT_SHARED_EXPORT bool isSafariOrWebApp();
+#endif
 
-bool NODELETE defaultGetBoundingClientRectZoomedEnabled();
-bool NODELETE defaultFacebookLiveRecordingQuirkEnabled();
-bool defaultFontFaceSetConstructorEnabled();
+WEBKIT_SHARED_EXPORT bool defaultTrustedTypesEnabled();
+
+NODELETE bool defaultGetBoundingClientRectZoomedEnabled();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultFacebookLiveRecordingQuirkEnabled();
+WEBKIT_SHARED_EXPORT bool defaultFontFaceSetConstructorEnabled();
 
 #if HAVE(MATERIAL_HOSTING)
-bool defaultHostedBlurMaterialInMediaControlsEnabled();
+WEBKIT_SHARED_EXPORT bool defaultHostedBlurMaterialInMediaControlsEnabled();
 #endif
 
-bool defaultIOSurfaceLosslessCompressionEnabled();
+WEBKIT_SHARED_EXPORT bool defaultIOSurfaceLosslessCompressionEnabled();
 
 #if ENABLE(UNIFIED_PDF)
-bool defaultUnifiedPDFEnabled();
+WEBKIT_SHARED_EXPORT bool defaultUnifiedPDFEnabled();
 #endif
 
-bool NODELETE defaultScrollbarColorEnabled();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultScrollbarColorEnabled();
 
-bool NODELETE defaultAllowMultipleCommitLayerTreePending();
+NODELETE bool defaultAllowMultipleCommitLayerTreePending();
 
 #if ENABLE(VIDEO)
-bool defaultCaptionDisplaySettingsEnabled();
+WEBKIT_SHARED_EXPORT bool defaultCaptionDisplaySettingsEnabled();
+#endif
+
+#if ENABLE(PHONE_NUMBER_POSSESSION)
+WEBKIT_SHARED_EXPORT bool defaultPhoneNumberPossessionEnabled();
 #endif
 
 #if ENABLE(MEDIA_STREAM)
-bool NODELETE defaultShouldEnableScreenCapture();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultShouldEnableScreenCapture();
 #endif
 
 #if ENABLE(CONTENT_CHANGE_OBSERVER)
-bool defaultContentChangeObserverEnabled();
+WEBKIT_SHARED_EXPORT bool defaultContentChangeObserverEnabled();
 #endif
 
 #if HAVE(WEBCONTENTRESTRICTIONS_ASK_TO)
-bool NODELETE defaultWebContentRestrictionsAskToEnabled();
+NODELETE WEBKIT_SHARED_EXPORT bool defaultWebContentRestrictionsAskToEnabled();
 #endif
 
-bool defaultWebTransportEnabled();
+WEBKIT_SHARED_EXPORT bool defaultWebTransportEnabled();
+
+WEBKIT_SHARED_EXPORT bool defaultExemptAllowlistedCookiesFromItp();
 
 } // namespace WebKit

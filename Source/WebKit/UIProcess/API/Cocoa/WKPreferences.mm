@@ -27,6 +27,7 @@
 #import "WKPreferencesInternal.h"
 
 #import "APIArray.h"
+#import "GlobalPreferenceOverridesController.h"
 #import "Logging.h"
 #import "WKNSArray.h"
 #import "WKTextExtractionUtilities.h"
@@ -268,7 +269,7 @@ ALLOW_DEPRECATED_DECLARATIONS_END
     protect(*_preferences)->setTelephoneNumberParsingEnabled(telephoneNumberDetectionIsEnabled);
 }
 
-static WebCore::StorageBlockingPolicy NODELETE toStorageBlockingPolicy(_WKStorageBlockingPolicy policy)
+NODELETE static WebCore::StorageBlockingPolicy toStorageBlockingPolicy(_WKStorageBlockingPolicy policy)
 {
     switch (policy) {
     case _WKStorageBlockingPolicyAllowAll:
@@ -283,7 +284,7 @@ static WebCore::StorageBlockingPolicy NODELETE toStorageBlockingPolicy(_WKStorag
     return WebCore::StorageBlockingPolicy::AllowAll;
 }
 
-static _WKStorageBlockingPolicy NODELETE toAPI(WebCore::StorageBlockingPolicy policy)
+NODELETE static _WKStorageBlockingPolicy toAPI(WebCore::StorageBlockingPolicy policy)
 {
     switch (policy) {
     case WebCore::StorageBlockingPolicy::AllowAll:
@@ -436,6 +437,16 @@ static _WKStorageBlockingPolicy NODELETE toAPI(WebCore::StorageBlockingPolicy po
 - (void)_setAnimatedImageAsyncDecodingEnabled:(BOOL)_animatedImageAsyncDecodingEnabled
 {
     protect(*_preferences)->setAnimatedImageAsyncDecodingEnabled(_animatedImageAsyncDecodingEnabled);
+}
+
+- (BOOL)_contentSizeCategoryTextScaleEnabled
+{
+    return protect(*_preferences)->contentSizeCategoryTextScaleEnabled();
+}
+
+- (void)_setContentSizeCategoryTextScaleEnabled:(BOOL)enabled
+{
+    protect(*_preferences)->setContentSizeCategoryTextScaleEnabled(enabled);
 }
 
 - (BOOL)_textAutosizingEnabled
@@ -652,6 +663,18 @@ static _WKStorageBlockingPolicy NODELETE toAPI(WebCore::StorageBlockingPolicy po
 #endif
 }
 
++ (void)_setGlobalPreferenceOverridesForTesting:(NSDictionary<NSString *, NSString *> *)overrides
+{
+#if defined(ENGINEERING_BUILD) && ENGINEERING_BUILD
+    HashMap<String, String> delivered;
+    for (NSString *key in overrides)
+        delivered.set(key, overrides[key]);
+    WebKit::GlobalPreferenceOverridesController::singleton().setOverrides(delivered);
+#else
+    UNUSED_PARAM(overrides);
+#endif
+}
+
 - (BOOL)_shouldSuppressKeyboardInputDuringProvisionalNavigation
 {
     return protect(*_preferences)->shouldSuppressTextInputFromEditingDuringProvisionalNavigation();
@@ -807,7 +830,7 @@ static _WKStorageBlockingPolicy NODELETE toAPI(WebCore::StorageBlockingPolicy po
     protect(*_preferences)->setShouldAllowUserInstalledFonts(_shouldAllowUserInstalledFonts);
 }
 
-static _WKEditableLinkBehavior NODELETE toAPI(WebCore::EditableLinkBehavior behavior)
+NODELETE static _WKEditableLinkBehavior toAPI(WebCore::EditableLinkBehavior behavior)
 {
     switch (behavior) {
     case WebCore::EditableLinkBehavior::Default:
@@ -826,7 +849,7 @@ static _WKEditableLinkBehavior NODELETE toAPI(WebCore::EditableLinkBehavior beha
     return _WKEditableLinkBehaviorNeverLive;
 }
 
-static WebCore::EditableLinkBehavior NODELETE toEditableLinkBehavior(_WKEditableLinkBehavior wkBehavior)
+NODELETE static WebCore::EditableLinkBehavior toEditableLinkBehavior(_WKEditableLinkBehavior wkBehavior)
 {
     switch (wkBehavior) {
     case _WKEditableLinkBehaviorDefault:
@@ -884,6 +907,48 @@ static WebCore::EditableLinkBehavior NODELETE toEditableLinkBehavior(_WKEditable
 {
     return protect(*_preferences)->colorFilterEnabled();
 }
+
+#if ENABLE(ADAPTIVE_DARK_MODE)
+- (void)_setAXCustomColorModeEnabled:(BOOL)enabled
+{
+    protect(*_preferences)->setAXCustomColorModeEnabled(enabled);
+}
+
+- (BOOL)_axCustomColorModeEnabled
+{
+    return protect(*_preferences)->axCustomColorModeEnabled();
+}
+
+- (void)_setShowAXCustomColorModeControls:(BOOL)show
+{
+    protect(*_preferences)->setShowAXCustomColorModeControls(show);
+}
+
+- (BOOL)_showAXCustomColorModeControls
+{
+    return protect(*_preferences)->showAXCustomColorModeControls();
+}
+
+#else
+- (void)_setAXCustomColorModeEnabled:(BOOL)enabled
+{
+}
+
+- (BOOL)_axCustomColorModeEnabled
+{
+    return NO;
+}
+
+- (void)_setShowAXCustomColorModeControls:(BOOL)show
+{
+}
+
+- (BOOL)_showAXCustomColorModeControls
+{
+    return NO;
+}
+
+#endif
 
 - (void)_setPunchOutWhiteBackgroundsInDarkMode:(BOOL)punches
 {
@@ -1385,18 +1450,12 @@ static WebCore::EditableLinkBehavior NODELETE toEditableLinkBehavior(_WKEditable
 
 - (void)_setShouldEnableTextAutosizingBoost:(BOOL)shouldEnableTextAutosizingBoost
 {
-#if ENABLE(TEXT_AUTOSIZING)
     protect(*_preferences)->setShouldEnableTextAutosizingBoost(shouldEnableTextAutosizingBoost);
-#endif
 }
 
 - (BOOL)_shouldEnableTextAutosizingBoost
 {
-#if ENABLE(TEXT_AUTOSIZING)
     return protect(*_preferences)->shouldEnableTextAutosizingBoost();
-#else
-    return NO;
-#endif
 }
 
 - (BOOL)_isSafeBrowsingEnabled
@@ -1767,28 +1826,18 @@ static WebCore::EditableLinkBehavior NODELETE toEditableLinkBehavior(_WKEditable
 
 - (void)_setRequiresPageVisibilityForVideoToBeNowPlayingForTesting:(BOOL)enabled
 {
-#if ENABLE(REQUIRES_PAGE_VISIBILITY_FOR_NOW_PLAYING)
+#if PLATFORM(APPLETV)
     protect(*_preferences)->setRequiresPageVisibilityForVideoToBeNowPlaying(enabled);
 #endif
 }
 
 - (BOOL)_requiresPageVisibilityForVideoToBeNowPlayingForTesting
 {
-#if ENABLE(REQUIRES_PAGE_VISIBILITY_FOR_NOW_PLAYING)
+#if PLATFORM(APPLETV)
     return protect(*_preferences)->requiresPageVisibilityForVideoToBeNowPlaying();
 #else
     return NO;
 #endif
-}
-
-- (BOOL)_siteIsolationEnabled
-{
-    return protect(*_preferences)->siteIsolationEnabled();
-}
-
-- (void)_setSiteIsolationEnabled:(BOOL)enabled
-{
-    protect(*_preferences)->setSiteIsolationEnabled(enabled);
 }
 
 @end
@@ -1974,9 +2023,28 @@ static WebCore::EditableLinkBehavior NODELETE toEditableLinkBehavior(_WKEditable
     return NO;
 }
 
+- (BOOL)_siteIsolationEnabled
+{
+    return protect(*_preferences)->siteIsolationEnabled();
+}
+
+- (void)_setSiteIsolationEnabled:(BOOL)enabled
+{
+    protect(*_preferences)->setSiteIsolationEnabled(enabled);
+}
+
 + (void)_forceSiteIsolationAlwaysOnForTesting
 {
-    WebKit::WebPreferences::forceSiteIsolationAlwaysOnForTesting();
+    WebKit::WebPreferences::setDefaultSiteIsolationEnabledOverrideForTesting(true);
+}
+
++ (void)_forceSiteIsolationAlwaysOffForTesting
+{
+    WebKit::WebPreferences::setDefaultSiteIsolationEnabledOverrideForTesting(false);
 }
 
 @end
+
+#if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/WKPreferencesAdditionsAfter.mm>)
+#import <WebKitAdditions/WKPreferencesAdditionsAfter.mm>
+#endif

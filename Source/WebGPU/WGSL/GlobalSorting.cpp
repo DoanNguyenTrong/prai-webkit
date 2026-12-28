@@ -26,15 +26,17 @@
 #include "config.h"
 #include "GlobalSorting.h"
 
+#include "ASTArrayTypeExpression.h"
+#include "ASTElaboratedTypeExpression.h"
 #include "ASTIdentifierExpression.h"
 #include "ASTScopedVisitorInlines.h"
 #include "ASTVariableStatement.h"
 #include "ContextProviderInlines.h"
 #include "WGSLShaderModule.h"
+#include <wtf/Borrow.h>
 #include <wtf/DataLog.h>
-#include <wtf/Deque.h>
 #include <wtf/HashMap.h>
-#include <wtf/ListHashSet.h>
+#include <wtf/OrderedHashSet.h>
 #include <wtf/SetForScope.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
@@ -43,9 +45,9 @@ namespace WGSL {
 
 constexpr bool shouldLogGlobalSorting = false;
 
-inline String nameForDeclaration(AST::Declaration& declaration)
+inline RefPtr<StringImpl> nameForDeclaration(AST::Declaration& declaration)
 {
-    return is<AST::ConstAssert>(declaration) ? "const_assert"_s : declaration.name().id();
+    return is<AST::ConstAssert>(declaration) ? "const_assert"_si : RefPtr<StringImpl> { declaration.name().id() };
 }
 
 class Graph {
@@ -54,7 +56,7 @@ public:
     class Node;
     struct EdgeHash;
     struct EdgeHashTraits;
-    using EdgeSet = ListHashSet<Edge, EdgeHash>;
+    using EdgeSet = OrderedHashSet<Edge, EdgeHash, EdgeHashTraits>;
 
     class Edge {
         friend EdgeHash;
@@ -72,23 +74,29 @@ public:
         {
         }
 
-        Node& NODELETE source() const { return *m_source; }
-        Node& NODELETE target() const { return *m_target; }
+        NODELETE Node& source() const { return *m_source; }
+        NODELETE Node& target() const { return *m_target; }
 
-        bool NODELETE operator==(const Edge& other) const
+        NODELETE bool operator==(const Edge& other) const
         {
             return m_source == other.m_source && m_target == other.m_target;
         }
 
     private:
+        explicit Edge(WTF::HashTableDeletedValueType)
+            : m_source(std::bit_cast<Node*>(static_cast<intptr_t>(-1)))
+            , m_target(nullptr)
+        {
+        }
+
         Node* m_source;
         Node* m_target;
     };
 
     struct EdgeHashTraits : HashTraits<Edge> {
         static constexpr bool emptyValueIsZero = true;
-        static void NODELETE constructDeletedValue(Edge& slot) { slot.m_source = std::bit_cast<Node*>(static_cast<intptr_t>(-1)); }
-        static bool NODELETE isDeletedValue(const Edge& edge) { return edge.m_source == std::bit_cast<Node*>(static_cast<intptr_t>(-1)); }
+        NODELETE static void constructDeletedValue(Edge& slot) { new (NotNull, std::addressof(slot)) Edge(WTF::HashTableDeletedValue); }
+        NODELETE static bool isDeletedValue(const Edge& edge) { return edge.m_source == std::bit_cast<Node*>(static_cast<intptr_t>(-1)); }
     };
 
     struct EdgeHash {
@@ -96,7 +104,7 @@ public:
         {
             return WTF::TupleHash<Node*, Node*>::hash(std::tuple(edge.m_source, edge.m_target));
         }
-        static bool NODELETE equal(const Edge& a, const Edge& b)
+        NODELETE static bool equal(const Edge& a, const Edge& b)
         {
             return a == b;
         }
@@ -116,10 +124,10 @@ public:
         {
         }
 
-        unsigned NODELETE index() const { return m_index; }
-        AST::Declaration& NODELETE astNode() const { return *m_astNode; }
-        EdgeSet& NODELETE incomingEdges() { return m_incomingEdges; }
-        EdgeSet& NODELETE outgoingEdges() { return m_outgoingEdges; }
+        NODELETE unsigned index() const { return m_index; }
+        NODELETE AST::Declaration& astNode() const { return *m_astNode; }
+        NODELETE EdgeSet& incomingEdges() { return m_incomingEdges; }
+        NODELETE EdgeSet& outgoingEdges() { return m_outgoingEdges; }
 
     private:
         unsigned m_index;
@@ -134,7 +142,7 @@ public:
     {
     }
 
-    FixedVector<Node>& NODELETE nodes() { return m_nodes; }
+    NODELETE FixedVector<Node>& nodes() { return m_nodes; }
     Node* addNode(unsigned index, AST::Declaration& astNode)
     {
         bool isConstAssert = is<AST::ConstAssert>(astNode);
@@ -144,7 +152,7 @@ public:
         m_nodes[index] = Node(index, astNode);
         auto* node = &m_nodes[index];
         if (!isConstAssert)
-            m_nodeMap.add(astNode.name(), node);
+            m_nodeMap.add(astNode.name().id(), node);
         return node;
     }
     Node* getNode(const AST::Identifier& identifier)
@@ -155,13 +163,15 @@ public:
         return it->value;
     }
 
-    EdgeSet& NODELETE edges() { return m_edges; }
+    NODELETE EdgeSet& edges() { return m_edges; }
     void addEdge(Node& source, Node& target)
     {
         if constexpr (shouldLogGlobalSorting)
             dataLogLn("addEdge: source: ", nameForDeclaration(source.astNode()), ", target: ", target.astNode().name());
         auto result = m_edges.add(Edge(source, target));
-        Edge& edge = *result.iterator;
+        if (!result.isNewEntry)
+            return;
+        const Edge& edge = *result.iterator;
         source.outgoingEdges().add(edge);
         target.incomingEdges().add(edge);
     }
@@ -170,7 +180,7 @@ public:
 
 private:
     FixedVector<Node> m_nodes;
-    HashMap<String, Node*> m_nodeMap;
+    HashMap<RefPtr<StringImpl>, Node*> m_nodeMap;
     EdgeSet m_edges;
 };
 
@@ -189,6 +199,8 @@ public:
     void visit(AST::VariableStatement&) override;
     void visit(AST::Expression&) override;
     void visit(AST::IdentifierExpression&) override;
+    void visit(AST::ElaboratedTypeExpression&) override;
+    void visit(AST::ArrayTypeExpression&) override;
 
 private:
     GraphBuilder(Graph&, Graph::Node&);
@@ -216,21 +228,21 @@ GraphBuilder::GraphBuilder(Graph& graph, Graph::Node& node)
 
 void GraphBuilder::visit(AST::Parameter& parameter)
 {
-    introduceVariable(parameter.name());
     Base::visit(parameter);
+    introduceVariable(parameter.name());
 }
 
 void GraphBuilder::visit(AST::VariableStatement& variable)
 {
-    introduceVariable(variable.variable().name());
     Base::visit(variable);
+    introduceVariable(variable.variable().name());
 }
 
 void GraphBuilder::visit(AST::Expression& expression)
 {
     SetForScope expressionDepthScope(m_expressionDepth, m_expressionDepth + 1);
     if (m_expressionDepth > s_maxExpressionDepth) [[unlikely]] {
-        setError({ makeString("reached maximum expression depth of "_s, String::number(s_maxExpressionDepth)), expression.span() });
+        setError({ makeString("reached maximum expression depth of "_s, String::number(s_maxExpressionDepth)).releaseImpl(), expression.span() });
         return;
     }
 
@@ -240,6 +252,19 @@ void GraphBuilder::visit(AST::Expression& expression)
 void GraphBuilder::visit(AST::IdentifierExpression& identifier)
 {
     readVariable(identifier.identifier());
+}
+
+void GraphBuilder::visit(AST::ElaboratedTypeExpression& elaborated)
+{
+    readVariable(elaborated.base());
+    Base::visit(elaborated);
+}
+
+void GraphBuilder::visit(AST::ArrayTypeExpression& array)
+{
+    auto arrayIdentifier = AST::Identifier::make("array"_si);
+    readVariable(arrayIdentifier);
+    Base::visit(array);
 }
 
 void GraphBuilder::introduceVariable(AST::Identifier& name)
@@ -270,19 +295,18 @@ static std::optional<FailedCheck> reorder(AST::Declaration::List& list)
             // variables with the same name), while the type checker will also identify
             // redeclarations of different types (e.g. a variable and a struct with the
             // same name)
-            return FailedCheck { Vector<Error> { Error(makeString("redeclaration of '"_s, node.name(), '\''), node.span()) }, { } };
+            return FailedCheck { Vector<Error> { Error(makeString("redeclaration of '"_s, node.name(), '\'').releaseImpl(), node.span()) }, { } };
         }
         graphNodeList.append(graphNode);
     }
 
-    for (auto* graphNode : graphNodeList) {
+    for (auto* graphNode : borrow(graphNodeList)) {
         auto result = GraphBuilder::visit(graph, *graphNode);
         if (!result)
             return FailedCheck { Vector<Error> { result.error() }, { } };
     }
 
     list.clear();
-    Deque<Graph::Node> queue;
 
     std::function<void(Graph::Node&, unsigned)> processNode;
     processNode = [&](Graph::Node& node, unsigned currentIndex) {
@@ -335,7 +359,7 @@ static std::optional<FailedCheck> reorder(AST::Declaration::List& list)
         node = &node->outgoingEdges().first().target();
         error.append(" -> "_s, node->astNode().name());
     } while (node != cycleNode);
-    return FailedCheck { Vector<Error> { Error(error.toString(), cycleNode->astNode().span()) }, { } };
+    return FailedCheck { Vector<Error> { Error(error.releaseStringImpl(), cycleNode->astNode().span()) }, { } };
 }
 
 std::optional<FailedCheck> reorderGlobals(ShaderModule& module)

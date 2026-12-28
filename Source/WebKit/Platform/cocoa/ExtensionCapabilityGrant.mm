@@ -31,7 +31,6 @@
 #import "ExtensionKitSPI.h"
 #import "Logging.h"
 #import <BrowserEngineKit/BrowserEngineKit.h>
-#import <wtf/CrossThreadCopier.h>
 
 namespace WebKit {
 
@@ -43,7 +42,7 @@ static void platformInvalidate(const PlatformGrant& platformGrant)
         RELEASE_LOG_ERROR(ProcessCapabilities, "Invalidating grant %{public}@ failed", platformGrant.get());
 }
 
-ExtensionCapabilityGrant::ExtensionCapabilityGrant(String environmentIdentifier)
+ExtensionCapabilityGrant::ExtensionCapabilityGrant(String&& environmentIdentifier)
     : m_environmentIdentifier { WTF::move(environmentIdentifier) }
 {
 }
@@ -57,14 +56,6 @@ ExtensionCapabilityGrant::ExtensionCapabilityGrant(String&& environmentIdentifie
 ExtensionCapabilityGrant::~ExtensionCapabilityGrant()
 {
     setPlatformGrant({ });
-}
-
-ExtensionCapabilityGrant ExtensionCapabilityGrant::isolatedCopy() &&
-{
-    return {
-        crossThreadCopy(WTF::move(m_environmentIdentifier)),
-        WTF::move(m_platformGrant)
-    };
 }
 
 bool ExtensionCapabilityGrant::isEmpty() const

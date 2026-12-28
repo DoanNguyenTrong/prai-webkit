@@ -29,6 +29,8 @@
 #include "ConstantValue.h"
 #include "Token.h"
 #include <charconv>
+#include <limits>
+#include <wtf/Borrow.h>
 #include <wtf/FastFloat.h>
 #include <wtf/SortedArrayMap.h>
 #include <wtf/dtoa.h>
@@ -85,6 +87,14 @@ static unsigned isIdentifierContinue(Latin1Character character, std::span<const 
 
 }
 
+// https://www.w3.org/TR/WGSL/#blankspace-and-line-breaks
+template <typename T>
+static bool isLineBreak(T character)
+{
+    return character == '\n' || character == '\v' || character == '\f' || character == '\r'
+        || character == u'\x85' || character == u'\U00002028' || character == u'\U00002029';
+}
+
 template<typename CharacterType>
 Token Lexer<CharacterType>::makeToken(TokenType type)
 {
@@ -104,7 +114,7 @@ Token Lexer<CharacterType>::makeIntegerToken(TokenType type, int64_t integerValu
 }
 
 template<typename CharacterType>
-Token Lexer<CharacterType>::makeIdentifierToken(String&& identifier)
+Token Lexer<CharacterType>::makeIdentifierToken(RefPtr<StringImpl>&& identifier)
 {
     return { WGSL::TokenType::Identifier, m_tokenStartingPosition, currentTokenLength(), WTF::move(identifier) };
 }
@@ -112,12 +122,15 @@ Token Lexer<CharacterType>::makeIdentifierToken(String&& identifier)
 template<typename T>
 Vector<Token> Lexer<T>::lex()
 {
+    static constexpr size_t maxInitialTokenCapacity = 65536;
     Vector<Token> tokens;
+    tokens.reserveInitialCapacity(std::clamp<size_t>(m_code.lengthRemaining() / 4, 32, maxInitialTokenCapacity));
 
     while (true) {
         auto token = nextToken();
-        tokens.append(token);
-        switch (token.type) {
+        auto tokenType = token.type;
+        tokens.append(WTF::move(token));
+        switch (tokenType) {
         case TokenType::GtGtEq:
             tokens.append(makeToken(TokenType::Placeholder));
             [[fallthrough]];
@@ -130,11 +143,187 @@ Vector<Token> Lexer<T>::lex()
             break;
         }
 
-        if (token.type == TokenType::EndOfFile || token.type == TokenType::Invalid)
+        if (tokenType == TokenType::EndOfFile || tokenType == TokenType::Invalid)
             break;
     }
 
     return tokens;
+}
+
+static consteval auto makeKeywordEntries()
+{
+    return WTF::toArray<std::pair<ComparableASCIILiteral, TokenType>>({
+        { "_"_s, TokenType::Underbar },
+
+#define MAPPING_ENTRY(lexeme, name)\
+        { #lexeme##_s, TokenType::Keyword##name },
+FOREACH_KEYWORD(MAPPING_ENTRY)
+#undef MAPPING_ENTRY
+
+    });
+}
+
+// https://www.w3.org/TR/WGSL/#reserved-words
+static consteval auto makeReservedWords()
+{
+    return WTF::toArray<ComparableASCIILiteral>({
+        "NULL"_s,
+        "Self"_s,
+        "abstract"_s,
+        "active"_s,
+        "alignas"_s,
+        "alignof"_s,
+        "as"_s,
+        "asm"_s,
+        "asm_fragment"_s,
+        "async"_s,
+        "attribute"_s,
+        "auto"_s,
+        "await"_s,
+        "become"_s,
+        "cast"_s,
+        "catch"_s,
+        "class"_s,
+        "co_await"_s,
+        "co_return"_s,
+        "co_yield"_s,
+        "coherent"_s,
+        "column_major"_s,
+        "common"_s,
+        "compile"_s,
+        "compile_fragment"_s,
+        "concept"_s,
+        "const_cast"_s,
+        "consteval"_s,
+        "constexpr"_s,
+        "constinit"_s,
+        "crate"_s,
+        "debugger"_s,
+        "decltype"_s,
+        "delete"_s,
+        "demote"_s,
+        "demote_to_helper"_s,
+        "do"_s,
+        "dynamic_cast"_s,
+        "enum"_s,
+        "explicit"_s,
+        "export"_s,
+        "extends"_s,
+        "extern"_s,
+        "external"_s,
+        "fallthrough"_s,
+        "filter"_s,
+        "final"_s,
+        "finally"_s,
+        "friend"_s,
+        "from"_s,
+        "fxgroup"_s,
+        "get"_s,
+        "goto"_s,
+        "groupshared"_s,
+        "highp"_s,
+        "impl"_s,
+        "implements"_s,
+        "import"_s,
+        "inline"_s,
+        "instanceof"_s,
+        "interface"_s,
+        "layout"_s,
+        "lowp"_s,
+        "macro"_s,
+        "macro_rules"_s,
+        "match"_s,
+        "mediump"_s,
+        "meta"_s,
+        "mod"_s,
+        "module"_s,
+        "move"_s,
+        "mut"_s,
+        "mutable"_s,
+        "namespace"_s,
+        "new"_s,
+        "nil"_s,
+        "noexcept"_s,
+        "noinline"_s,
+        "nointerpolation"_s,
+        "non_coherent"_s,
+        "noncoherent"_s,
+        "noperspective"_s,
+        "null"_s,
+        "nullptr"_s,
+        "of"_s,
+        "operator"_s,
+        "package"_s,
+        "packoffset"_s,
+        "partition"_s,
+        "pass"_s,
+        "patch"_s,
+        "pixelfragment"_s,
+        "precise"_s,
+        "precision"_s,
+        "premerge"_s,
+        "priv"_s,
+        "protected"_s,
+        "pub"_s,
+        "public"_s,
+        "readonly"_s,
+        "ref"_s,
+        "regardless"_s,
+        "register"_s,
+        "reinterpret_cast"_s,
+        "require"_s,
+        "resource"_s,
+        "restrict"_s,
+        "self"_s,
+        "set"_s,
+        "shared"_s,
+        "sizeof"_s,
+        "smooth"_s,
+        "snorm"_s,
+        "static"_s,
+        "static_assert"_s,
+        "static_cast"_s,
+        "std"_s,
+        "subroutine"_s,
+        "super"_s,
+        "target"_s,
+        "template"_s,
+        "this"_s,
+        "thread_local"_s,
+        "throw"_s,
+        "trait"_s,
+        "try"_s,
+        "type"_s,
+        "typedef"_s,
+        "typeid"_s,
+        "typename"_s,
+        "typeof"_s,
+        "union"_s,
+        "unless"_s,
+        "unorm"_s,
+        "unsafe"_s,
+        "unsized"_s,
+        "use"_s,
+        "using"_s,
+        "varying"_s,
+        "virtual"_s,
+        "volatile"_s,
+        "wgsl"_s,
+        "where"_s,
+        "with"_s,
+        "writeonly"_s,
+        "yield"_s,
+    });
+}
+
+static consteval unsigned computeMaxKeywordOrReservedWordLength()
+{
+    size_t maxLength = 0;
+    for (const auto& entry : makeKeywordEntries())
+        maxLength = std::max(maxLength, entry.first.literal.length());
+    for (const auto& word : makeReservedWords())
+        maxLength = std::max(maxLength, word.literal.length());
+    return static_cast<unsigned>(maxLength);
 }
 
 template <typename T>
@@ -334,181 +523,26 @@ Token Lexer<T>::nextToken()
                 shift(consumed);
             }
 
-            String view(StringImpl::createWithoutCopying(startOfToken.subspan(0, currentTokenLength())));
+            static constexpr SortedArrayMap keywords { makeKeywordEntries() };
+            static constexpr SortedArraySet reservedWordSet { makeReservedWords() };
+            static constexpr unsigned maxKeywordOrReservedWordLength = computeMaxKeywordOrReservedWordLength();
 
-            static constexpr SortedArrayMap keywords { WTF::toArray<std::pair<ComparableASCIILiteral, TokenType>>({
-                { "_"_s, TokenType::Underbar },
+            auto tokenLength = currentTokenLength();
+            auto tokenSpan = startOfToken.first(tokenLength);
+            if (tokenLength <= maxKeywordOrReservedWordLength && (isASCIIAlpha(tokenSpan[0]) || tokenSpan[0] == '_')) {
+                StringView tokenView { tokenSpan };
+                auto tokenType = keywords.get(tokenView);
+                if (tokenType != TokenType::Invalid)
+                    return makeToken(tokenType);
 
-#define MAPPING_ENTRY(lexeme, name)\
-                { #lexeme##_s, TokenType::Keyword##name },
-FOREACH_KEYWORD(MAPPING_ENTRY)
-#undef MAPPING_ENTRY
+                if (reservedWordSet.contains(tokenView)) [[unlikely]]
+                    return makeToken(TokenType::ReservedWord);
+            }
 
-            }) };
-
-            // https://www.w3.org/TR/WGSL/#reserved-words
-            static constexpr SortedArraySet reservedWordSet { WTF::toArray<ComparableASCIILiteral>({
-                "NULL"_s,
-                "Self"_s,
-                "abstract"_s,
-                "active"_s,
-                "alignas"_s,
-                "alignof"_s,
-                "as"_s,
-                "asm"_s,
-                "asm_fragment"_s,
-                "async"_s,
-                "attribute"_s,
-                "auto"_s,
-                "await"_s,
-                "become"_s,
-                "cast"_s,
-                "catch"_s,
-                "class"_s,
-                "co_await"_s,
-                "co_return"_s,
-                "co_yield"_s,
-                "coherent"_s,
-                "column_major"_s,
-                "common"_s,
-                "compile"_s,
-                "compile_fragment"_s,
-                "concept"_s,
-                "const_cast"_s,
-                "consteval"_s,
-                "constexpr"_s,
-                "constinit"_s,
-                "crate"_s,
-                "debugger"_s,
-                "decltype"_s,
-                "delete"_s,
-                "demote"_s,
-                "demote_to_helper"_s,
-                "do"_s,
-                "dynamic_cast"_s,
-                "enum"_s,
-                "explicit"_s,
-                "export"_s,
-                "extends"_s,
-                "extern"_s,
-                "external"_s,
-                "fallthrough"_s,
-                "filter"_s,
-                "final"_s,
-                "finally"_s,
-                "friend"_s,
-                "from"_s,
-                "fxgroup"_s,
-                "get"_s,
-                "goto"_s,
-                "groupshared"_s,
-                "highp"_s,
-                "impl"_s,
-                "implements"_s,
-                "import"_s,
-                "inline"_s,
-                "instanceof"_s,
-                "interface"_s,
-                "layout"_s,
-                "lowp"_s,
-                "macro"_s,
-                "macro_rules"_s,
-                "match"_s,
-                "mediump"_s,
-                "meta"_s,
-                "mod"_s,
-                "module"_s,
-                "move"_s,
-                "mut"_s,
-                "mutable"_s,
-                "namespace"_s,
-                "new"_s,
-                "nil"_s,
-                "noexcept"_s,
-                "noinline"_s,
-                "nointerpolation"_s,
-                "non_coherent"_s,
-                "noncoherent"_s,
-                "noperspective"_s,
-                "null"_s,
-                "nullptr"_s,
-                "of"_s,
-                "operator"_s,
-                "package"_s,
-                "packoffset"_s,
-                "partition"_s,
-                "pass"_s,
-                "patch"_s,
-                "pixelfragment"_s,
-                "precise"_s,
-                "precision"_s,
-                "premerge"_s,
-                "priv"_s,
-                "protected"_s,
-                "pub"_s,
-                "public"_s,
-                "readonly"_s,
-                "ref"_s,
-                "regardless"_s,
-                "register"_s,
-                "reinterpret_cast"_s,
-                "require"_s,
-                "resource"_s,
-                "restrict"_s,
-                "self"_s,
-                "set"_s,
-                "shared"_s,
-                "sizeof"_s,
-                "smooth"_s,
-                "snorm"_s,
-                "static"_s,
-                "static_assert"_s,
-                "static_cast"_s,
-                "std"_s,
-                "subroutine"_s,
-                "super"_s,
-                "target"_s,
-                "template"_s,
-                "this"_s,
-                "thread_local"_s,
-                "throw"_s,
-                "trait"_s,
-                "try"_s,
-                "type"_s,
-                "typedef"_s,
-                "typeid"_s,
-                "typename"_s,
-                "typeof"_s,
-                "union"_s,
-                "unless"_s,
-                "unorm"_s,
-                "unsafe"_s,
-                "unsized"_s,
-                "use"_s,
-                "using"_s,
-                "varying"_s,
-                "virtual"_s,
-                "volatile"_s,
-                "wgsl"_s,
-                "where"_s,
-                "with"_s,
-                "writeonly"_s,
-                "yield"_s,
-            }) };
-
-            auto tokenType = keywords.get(view);
-            if (tokenType != TokenType::Invalid)
-                return makeToken(tokenType);
-
-            if (reservedWordSet.contains(view)) [[unlikely]]
-                return makeToken(TokenType::ReservedWord);
-
-
-            if (length >= 2 && startOfToken[0] == '_' && startOfToken[1] == '_') [[unlikely]]
+            if (length >= 2 && tokenSpan[0] == '_' && tokenSpan[1] == '_') [[unlikely]]
                 return makeToken(TokenType::Invalid);
 
-
-            return makeIdentifierToken(WTF::move(view));
+            return makeIdentifierToken(StringImpl::create(tokenSpan));
         }
         break;
     }
@@ -583,7 +617,7 @@ bool Lexer<T>::skipLineComment()
     ASSERT(peek(0) == '/' && peek(1) == '/');
     // Note that in the case of \r\n this makes the comment end on the \r. It is
     // fine, as the \n after that is simple whitespace.
-    while (!isAtEndOfFile() && peek() != '\n') {
+    while (!isAtEndOfFile() && !isLineBreak(peek())) {
         if (peek() == '\0')
             return false;
         shift();
@@ -629,6 +663,43 @@ bool Lexer<T>::isAtEndOfFile() const
         return true;
     }
     return false;
+}
+
+// https://www.w3.org/TR/WGSL/#numeric-literals
+// stringToDouble rounds hex float significands wider than 53 bits, which can mask inexact f32/f16
+// literals (e.g. 0x1.00000000000001p0f rounds to 1.0 in double). Reject significands that cannot
+// be represented exactly in double so the round-trip check in convert() is exact.
+enum class HexFloatSignificandPrecision : uint8_t { Zero, ExactInDouble, InexactInDouble };
+
+static HexFloatSignificandPrecision hexFloatSignificandPrecision(std::span<const char> literal)
+{
+    ASSERT(literal.size() >= 2 && literal[0] == '0' && (literal[1] == 'x' || literal[1] == 'X'));
+    int64_t bitIndex = 0;
+    std::optional<int64_t> firstOneBit;
+    int64_t lastOneBit = 0;
+
+    for (char c : literal.subspan(2)) {
+        if (c == 'p' || c == 'P')
+            break;
+        if (c == '.')
+            continue;
+        if (uint8_t nibble = toASCIIHexValue(c)) {
+            for (int bit = 0; bit < 4; ++bit) {
+                if (nibble & (8 >> bit)) {
+                    if (!firstOneBit)
+                        firstOneBit = bitIndex + bit;
+                    lastOneBit = bitIndex + bit;
+                }
+            }
+        }
+        bitIndex += 4;
+    }
+
+    if (!firstOneBit)
+        return HexFloatSignificandPrecision::Zero;
+    if (lastOneBit - *firstOneBit + 1 > std::numeric_limits<double>::digits)
+        return HexFloatSignificandPrecision::InexactInDouble;
+    return HexFloatSignificandPrecision::ExactInDouble;
 }
 
 template <typename T>
@@ -1038,13 +1109,23 @@ Token Lexer<T>::lexNumber()
             break;
         }
         case 'f': {
-            if (auto result = convertFloat<float>(value))
+            if (auto result = convertFloat<float>(value)) {
+                if constexpr (std::is_floating_point_v<decltype(value)>) {
+                    if (isHex && static_cast<double>(*result) != value)
+                        break;
+                }
                 return makeFloatToken(TokenType::FloatLiteral, *result);
+            }
             break;
         }
         case 'h':
-            if (auto result = convertFloat<half>(value))
+            if (auto result = convertFloat<half>(value)) {
+                if constexpr (std::is_floating_point_v<decltype(value)>) {
+                    if (isHex && static_cast<double>(*result) != value)
+                        break;
+                }
                 return makeFloatToken(TokenType::HalfLiteral, *result);
+            }
             break;
         default:
             if constexpr (std::is_floating_point_v<decltype(value)>) {
@@ -1079,9 +1160,17 @@ Token Lexer<T>::lexNumber()
     for (unsigned i = 0; i < length; ++i)
         buffer[i] = start[i];
     buffer[length] = '\0';
+    auto significandPrecision = HexFloatSignificandPrecision::Zero;
+    if (suffix == 'f' || suffix == 'h') {
+        significandPrecision = hexFloatSignificandPrecision(borrow(buffer)->span().first(length));
+        if (significandPrecision == HexFloatSignificandPrecision::InexactInDouble)
+            return makeToken(TokenType::Invalid);
+    }
     size_t parsedLength;
-    auto maybeResult = stringToDouble(buffer.span(), parsedLength);
+    auto maybeResult = stringToDouble(borrow(buffer)->span(), parsedLength);
     if (!maybeResult || parsedLength != length)
+        return makeToken(TokenType::Invalid);
+    if ((suffix == 'f' || suffix == 'h') && significandPrecision != HexFloatSignificandPrecision::Zero && !*maybeResult)
         return makeToken(TokenType::Invalid);
     return convert(*maybeResult);
 }

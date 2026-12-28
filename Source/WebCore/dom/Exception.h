@@ -33,21 +33,18 @@ namespace WebCore {
 
 class Exception {
 public:
-    explicit Exception(ExceptionCode, String = { });
+    explicit Exception(ExceptionCode, String&& = { });
 
     ExceptionCode code() const { return m_code; }
     const String& message() const LIFETIME_BOUND { return m_message; }
     String&& releaseMessage() { return WTF::move(m_message); }
 
-    Exception isolatedCopy() const & { return Exception { m_code, m_message.isolatedCopy() }; }
-    Exception isolatedCopy() && { return Exception { m_code, WTF::move(m_message).isolatedCopy() }; }
-    
 private:
     ExceptionCode m_code;
     String m_message;
 };
 
-inline Exception::Exception(ExceptionCode code, String message)
+inline Exception::Exception(ExceptionCode code, String&& message)
     : m_code { code }
     , m_message { WTF::move(message) }
 {
@@ -55,3 +52,5 @@ inline Exception::Exception(ExceptionCode code, String message)
 
 
 } // namespace WebCore
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::Exception> = true;

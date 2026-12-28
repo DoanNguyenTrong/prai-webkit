@@ -34,7 +34,7 @@ class RenderTableCell;
 class AutoTableLayout final : public TableLayout {
 public:
     explicit AutoTableLayout(RenderTable*);
-    virtual ~AutoTableLayout();
+    NODELETE virtual ~AutoTableLayout();
 
     std::pair<LayoutUnit, LayoutUnit> computeIntrinsicLogicalWidths(TableIntrinsics) override;
     LayoutUnit scaledWidthFromPercentColumns() const override { return m_scaledWidthFromPercentColumns; }
@@ -46,9 +46,7 @@ private:
     void recalcColumn(unsigned effCol);
 
     float calcEffectiveLogicalWidth();
-    template<typename> float NODELETE shrinkCellWidthForType(float available);
-
-    void insertSpanCell(RenderTableCell*);
+    template<typename> NODELETE float shrinkCellWidthForType(float available);
 
     bool isColumnCollapsed(unsigned effCol) const;
 

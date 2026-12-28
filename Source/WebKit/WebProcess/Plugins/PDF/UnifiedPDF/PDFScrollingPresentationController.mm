@@ -37,6 +37,7 @@
 #include <WebCore/ScrollAnimator.h>
 #include <WebCore/TiledBacking.h>
 #include <WebCore/TransformationMatrix.h>
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebKit {
@@ -154,7 +155,7 @@ void PDFScrollingPresentationController::setupLayers(GraphicsLayer& scrolledCont
         m_contentsLayer = contentsLayer.copyRef();
         contentsLayer->setAnchorPoint({ });
         contentsLayer->setDrawsContent(true);
-        contentsLayer->setAcceleratesDrawing(!shouldUseInProcessBackingStore());
+        contentsLayer->setAcceleratesDrawing(true);
         scrolledContentsLayer.addChild(*contentsLayer);
 
         // This is the call that enables async rendering.
@@ -169,7 +170,7 @@ void PDFScrollingPresentationController::setupLayers(GraphicsLayer& scrolledCont
         selectionLayer->setAnchorPoint({ });
         selectionLayer->setDrawsContent(true);
         selectionLayer->setAcceleratesDrawing(true);
-        selectionLayer->setBlendMode(BlendMode::Multiply);
+        selectionLayer->setBlendMode(pdfSelectionBlendMode(accessibilityDisplayMode()));
 
         // m_selectionLayer will be parented on-demand in `setSelectionLayerEnabled`.
     }
@@ -303,15 +304,43 @@ void PDFScrollingPresentationController::updateDebugBorders(bool showDebugBorder
 #endif
 
     if (m_pageBackgroundsContainerLayer) {
-        for (auto& pageLayer : m_pageBackgroundsContainerLayer->children()) {
+        for (Ref pageLayer : m_pageBackgroundsContainerLayer->children()) {
             propagateSettingsToLayer(pageLayer);
             if (pageLayer->children().size())
-                propagateSettingsToLayer(pageLayer->children()[0]);
+                propagateSettingsToLayer(protect(pageLayer->children()[0]));
         }
     }
 
     if (RefPtr asyncRenderer = asyncRendererIfExists())
         asyncRenderer->setShowDebugBorders(showDebugBorders);
+}
+
+void PDFScrollingPresentationController::updateLayersForAccessibilityDisplayModeChange()
+{
+    auto displayMode = accessibilityDisplayMode();
+
+    if (RefPtr contentsLayer = m_contentsLayer)
+        contentsLayer->setNeedsDisplay();
+
+#if ENABLE(PDFKIT_PAINTED_SELECTIONS)
+    if (RefPtr selectionLayer = m_selectionLayer) {
+        selectionLayer->setBlendMode(pdfSelectionBlendMode(displayMode));
+        selectionLayer->setNeedsDisplay();
+    }
+#endif
+
+    RefPtr pageBackgroundsContainerLayer = m_pageBackgroundsContainerLayer;
+    if (!pageBackgroundsContainerLayer)
+        return;
+
+    auto backgroundColor = pdfPageBackgroundColor(displayMode);
+    for (auto& pageContainerLayer : pageBackgroundsContainerLayer->children()) {
+        if (!pageContainerLayer->children().size())
+            continue;
+        Ref pageBackgroundLayer = pageBackgroundLayerForPageContainerLayer(pageContainerLayer);
+        pageBackgroundLayer->setBackgroundColor(backgroundColor);
+        pageBackgroundLayer->setNeedsDisplay();
+    }
 }
 
 void PDFScrollingPresentationController::updateForCurrentScrollability(OptionSet<TiledBackingScrollability> scrollability)
@@ -332,7 +361,7 @@ auto PDFScrollingPresentationController::layerCoveragesForRepaintPageCoverage(Re
 {
     Vector<LayerCoverage> result;
     FloatRect contentsRect;
-    for (auto& perPage : pageCoverage)
+    for (auto& perPage : borrow(pageCoverage))
         contentsRect.unite(m_plugin->convertUp(UnifiedPDFPlugin::CoordinateSpace::PDFPage, UnifiedPDFPlugin::CoordinateSpace::Contents, perPage.rectInPageLayoutCoordinates, perPage.pageIndex));
 
 #if ENABLE(PDFKIT_PAINTED_SELECTIONS)
@@ -396,11 +425,6 @@ std::optional<float> PDFScrollingPresentationController::customContentsScale(con
         return scaleForPagePreviews();
 
     return { };
-}
-
-bool PDFScrollingPresentationController::layerNeedsPlatformContext(const GraphicsLayer& layer) const
-{
-    return shouldUseInProcessBackingStore() && (&layer == m_contentsLayer || pageIndexForPageBackgroundLayer(layer));
 }
 
 #if ENABLE(RE_DYNAMIC_CONTENT_SCALING)

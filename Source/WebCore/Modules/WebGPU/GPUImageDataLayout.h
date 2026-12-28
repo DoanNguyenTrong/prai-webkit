@@ -25,14 +25,17 @@
 
 #pragma once
 
+#if ENABLE(WEBGPU)
+
 #include "GPUIntegralTypes.h"
-#include "WebGPUImageDataLayout.h"
+#include <WebCore/WebGPUCppAPI.h>
 #include <optional>
+#include <wtf/Forward.h>
 
 namespace WebCore {
 
 struct GPUImageDataLayout {
-    WebGPU::ImageDataLayout convertToBacking() const
+    ::WebGPU::TexelCopyBufferLayout convertToBacking() const
     {
         return {
             offset,
@@ -41,8 +44,12 @@ struct GPUImageDataLayout {
         };
     }
 
+    Ref<JSON::Object> toJSON() const;
+
     GPUSize64 offset { 0 };
     std::optional<GPUSize32> bytesPerRow;
     std::optional<GPUSize32> rowsPerImage;
 };
 }
+
+#endif // ENABLE(WEBGPU)

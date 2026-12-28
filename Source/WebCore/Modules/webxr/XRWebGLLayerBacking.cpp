@@ -33,7 +33,6 @@
 #include "PlatformXR.h"
 #include "WebGLOpaqueTexture.h"
 #include "WebGLRenderingContextBase.h"
-#include "WebXROpaqueFramebuffer.h"
 #include "WebXRSession.h"
 #include "WebXRWebGLSwapchain.h"
 #include "XRLayerInit.h"
@@ -146,7 +145,7 @@ RefPtr<WebGLOpaqueTexture> XRWebGLLayerBacking::currentColorTexture(uint32_t ind
 void XRWebGLLayerBacking::invalidateTextures()
 {
     auto invalidate = [](WebGLOpaqueTextureCache& cache) {
-        for (auto& texture : cache.values()) {
+        for (Ref texture : cache.values()) {
             if (RefPtr context = texture->context())
                 context->deleteTexture(texture.ptr());
         }
@@ -154,6 +153,13 @@ void XRWebGLLayerBacking::invalidateTextures()
     };
     invalidate(m_colorTextureCache);
     invalidate(m_depthTextureCache);
+}
+
+void XRWebGLLayerBacking::releaseResources()
+{
+    m_colorSwapchain->releaseResources();
+    if (m_depthSwapchain)
+        m_depthSwapchain->releaseResources();
 }
 
 bool XRWebGLLayerBacking::requiresPerViewColorTextures() const

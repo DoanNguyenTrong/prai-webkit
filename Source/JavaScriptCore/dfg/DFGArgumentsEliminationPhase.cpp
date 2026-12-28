@@ -45,12 +45,38 @@
 #include <wtf/ListDump.h>
 #include <wtf/RecursableLambda.h>
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 namespace {
 
 namespace DFGArgumentsEliminationPhaseInternal {
 static constexpr bool verbose = false;
+}
+
+bool isCandidateRootAllocation(Graph& graph, Node* node)
+{
+    switch (node->op()) {
+    case CreateDirectArguments:
+    case CreateClonedArguments:
+        return true;
+
+    case CreateRest:
+        // If we're watching the HavingABadTime watchpoint it means that we will be invalidated
+        // when it fires (it may or may not have actually fired yet). We don't try to eliminate
+        // this allocation when we're not watching the watchpoint because it could entail calling
+        // indexed accessors (and probably more crazy things) on out of bound accesses to the
+        // rest parameter. It's also much easier to reason about this way.
+        return graph.isWatchingHavingABadTimeWatchpoint(node);
+
+    case NewArrayWithSpread:
+        return graph.isWatchingHavingABadTimeWatchpoint(node);
+
+    case NewArrayBuffer:
+        return graph.isWatchingHavingABadTimeWatchpoint(node) && !hasAnyArrayStorage(node->indexingMode());
+
+    default:
+        return false;
+    }
 }
 
 class ArgumentsEliminationPhase : public Phase {
@@ -98,22 +124,6 @@ private:
         for (BasicBlock* block : m_graph.blocksInPreOrder()) {
             for (Node* node : *block) {
                 switch (node->op()) {
-                case CreateDirectArguments:
-                case CreateClonedArguments:
-                    m_candidates.add(node, AvailabilityMap { });
-                    break;
-
-                case CreateRest:
-                    if (m_graph.isWatchingHavingABadTimeWatchpoint(node)) {
-                        // If we're watching the HavingABadTime watchpoint it means that we will be invalidated
-                        // when it fires (it may or may not have actually fired yet). We don't try to eliminate
-                        // this allocation when we're not watching the watchpoint because it could entail calling
-                        // indexed accessors (and probably more crazy things) on out of bound accesses to the
-                        // rest parameter. It's also much easier to reason about this way.
-                        m_candidates.add(node, AvailabilityMap { });
-                    }
-                    break;
-
                 case Spread:
                     if (m_graph.isWatchingHavingABadTimeWatchpoint(node)) {
                         // In order to eliminate the Spread we have to know the iteration protocol is
@@ -134,7 +144,7 @@ private:
                     break;
 
                 case NewArrayWithSpread: {
-                    if (m_graph.isWatchingHavingABadTimeWatchpoint(node)) {
+                    if (isCandidateRootAllocation(m_graph, node)) {
                         BitVector* bitVector = node->bitVector();
                         // We only allow for Spreads to be of CreateRest or NewArrayBuffer nodes for now.
                         bool isOK = true;
@@ -155,20 +165,16 @@ private:
                     break;
                 }
 
-                case NewArrayBuffer: {
-                    if (m_graph.isWatchingHavingABadTimeWatchpoint(node) && !hasAnyArrayStorage(node->indexingMode()))
-                        m_candidates.add(node, AvailabilityMap { });
-                    break;
-                }
-                    
                 case CreateScopedArguments:
                     // FIXME: We could handle this if it wasn't for the fact that scoped arguments are
                     // always stored into the activation.
                     // https://bugs.webkit.org/show_bug.cgi?id=143072 and
                     // https://bugs.webkit.org/show_bug.cgi?id=143073
                     break;
-                    
+
                 default:
+                    if (isCandidateRootAllocation(m_graph, node))
+                        m_candidates.add(node, AvailabilityMap { });
                     break;
                 }
                 if (node->isPseudoTerminal())
@@ -324,6 +330,29 @@ private:
             }
         };
 
+        // Each spread operand is decided on its own, so a call can mix eliminated and materialized
+        // spreads; the backends handle the mix. A candidacy revoked later in the pass just leaves that
+        // operand materialized, so no fixpoint is needed.
+        auto escapeSpreadOperands = [&](Node* node, unsigned base) {
+            for (unsigned i = 0; i < base; ++i)
+                escape(m_graph.varArgChild(node, i), node);
+
+            BitVector* bitVector = node->bitVector();
+            unsigned numElems = node->numChildren() - base;
+            for (unsigned i = 0; i < numElems; ++i) {
+                Edge child = m_graph.varArgChild(node, base + i);
+                bool dontEscape = false;
+                if (bitVector->get(i)) {
+                    Node* spread = child.node();
+                    dontEscape = spread->op() == Spread
+                        && (spread->child1()->op() == CreateRest || spread->child1()->op() == NewArrayBuffer)
+                        && m_candidates.contains(spread);
+                }
+                if (!dontEscape)
+                    escape(child, node);
+            }
+        };
+
         for (BasicBlock* block : m_graph.blocksInNaturalOrder()) {
             for (Node* node : *block) {
                 switch (node->op()) {
@@ -402,7 +431,12 @@ private:
                     if (node->loadVarargsData()->offset && (node->argumentsChild()->op() == NewArrayWithSpread || node->argumentsChild()->op() == Spread || node->argumentsChild()->op() == NewArrayBuffer))
                         escape(node->argumentsChild(), node);
                     break;
-                    
+
+                case VarargsLengthWithSpread:
+                case LoadVarargsWithSpread:
+                    escapeSpreadOperands(node, node->op() == LoadVarargsWithSpread ? 1 : 0);
+                    break;
+
                 case CallVarargs:
                 case ConstructVarargs:
                 case TailCallVarargs:
@@ -411,6 +445,10 @@ private:
                     escape(node->child2(), node);
                     if (node->callVarargsData()->firstVarArgOffset && (node->child3()->op() == NewArrayWithSpread || node->child3()->op() == Spread || node->child3()->op() == NewArrayBuffer))
                         escape(node->child3(), node);
+                    break;
+
+                case CallVarargsWithSpread:
+                    escapeSpreadOperands(node, 2);
                     break;
 
                 case Check:
@@ -564,8 +602,8 @@ private:
             return IterationStatus::Continue;
         });
 
-        using InlineCallFrames = UncheckedKeyHashSet<InlineCallFrame*, WTF::DefaultHash<InlineCallFrame*>, WTF::NullableHashTraits<InlineCallFrame*>>;
-        using InlineCallFramesForCanditates = UncheckedKeyHashMap<Node*, InlineCallFrames>;
+        using InlineCallFrames = HashSet<InlineCallFrame*>;
+        using InlineCallFramesForCanditates = HashMap<Node*, InlineCallFrames>;
         InlineCallFramesForCanditates inlineCallFramesForCandidate;
         for (auto& [candidate, availability] : m_candidates) {
             auto& set = inlineCallFramesForCandidate.add(candidate, InlineCallFrames()).iterator->value;
@@ -811,6 +849,25 @@ private:
                     return true;
                 };
 
+                // The operands of a *WithSpread node from base on, as an eliminated array that the cases for
+                // the plain varargs nodes know how to lower. Null unless every spread operand was eliminated.
+                auto phantomArrayForSpreadOperands = [&](unsigned base) -> Node* {
+                    BitVector* bitVector = node->bitVector();
+                    unsigned numElems = node->numChildren() - base;
+                    for (unsigned e = 0; e < numElems; ++e) {
+                        if (bitVector->get(e) && !isEliminatedAllocation(m_graph.varArgChild(node, base + e).node()))
+                            return nullptr;
+                    }
+                    unsigned firstChild = m_graph.m_varArgChildren.size();
+                    for (unsigned e = 0; e < numElems; ++e)
+                        m_graph.m_varArgChildren.append(m_graph.varArgChild(node, base + e));
+                    Node* phantomArray = insertionSet.insertNode(
+                        nodeIndex, SpecNone, Node::VarArg, PhantomNewArrayWithSpread,
+                        node->origin.withExitOK(true), OpInfo(bitVector), OpInfo(), firstChild, numElems);
+                    m_candidates.add(phantomArray, AvailabilityMap { });
+                    return phantomArray;
+                };
+
                 switch (node->op()) {
                 case CreateDirectArguments:
                     if (!m_candidates.contains(node))
@@ -970,6 +1027,18 @@ private:
 
                     node->convertToIdentityOn(emitCodeToGetArgumentsArrayLength(insertionSet, candidate, nodeIndex, origin, /* addThis = */ true));
                     break;
+                }
+
+                case LoadVarargsWithSpread: {
+                    Node* phantomArray = phantomArrayForSpreadOperands(1);
+                    if (!phantomArray)
+                        break;
+
+                    DFG_ASSERT(m_graph, node, node->origin.exitOK);
+                    Edge countEdge = m_graph.varArgChild(node, 0);
+                    node->setOpAndDefaultFlags(LoadVarargs);
+                    node->children = AdjacencyList(AdjacencyList::Fixed, countEdge, Edge(phantomArray));
+                    [[fallthrough]];
                 }
 
                 case LoadVarargs: {
@@ -1203,7 +1272,29 @@ private:
                     node->setOpAndDefaultFlags(ForwardVarargs);
                     break;
                 }
-                    
+
+                case VarargsLengthWithSpread: {
+                    Node* phantomArray = phantomArrayForSpreadOperands(0);
+                    if (!phantomArray)
+                        break;
+
+                    DFG_ASSERT(m_graph, node, node->origin.exitOK);
+                    node->convertToIdentityOn(emitCodeToGetArgumentsArrayLength(insertionSet, phantomArray, nodeIndex, node->origin.withExitOK(true), /* addThis */ true));
+                    break;
+                }
+
+                case CallVarargsWithSpread: {
+                    Node* phantomArray = phantomArrayForSpreadOperands(2);
+                    if (!phantomArray)
+                        break;
+
+                    Edge callee = m_graph.varArgChild(node, 0);
+                    Edge thisArgument = m_graph.varArgChild(node, 1);
+                    node->setOpAndDefaultFlags(CallVarargs);
+                    node->children = AdjacencyList(AdjacencyList::Fixed, callee, thisArgument, Edge(phantomArray));
+                    [[fallthrough]];
+                }
+
                 case CallVarargs:
                 case ConstructVarargs:
                 case TailCallVarargs:
@@ -1365,7 +1456,7 @@ private:
 
                     break;
                 }
-                    
+
                 case CheckArrayOrEmpty:
                 case CheckArray:
                 case GetButterfly:
@@ -1422,17 +1513,30 @@ private:
         }
     }
     
-    UncheckedKeyHashMap<Node*, AvailabilityMap> m_candidates;
+    HashMap<Node*, AvailabilityMap> m_candidates;
 };
 
 } // anonymous namespace
+
+bool hasArgumentsEliminationCandidates(Graph& graph)
+{
+    for (BasicBlock* block : graph.blocksInNaturalOrder()) {
+        for (Node* node : *block) {
+            if (isCandidateRootAllocation(graph, node))
+                return true;
+            if (node->isPseudoTerminal())
+                break;
+        }
+    }
+    return false;
+}
 
 bool performArgumentsElimination(Graph& graph)
 {
     return runPhase<ArgumentsEliminationPhase>(graph);
 }
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 #endif // ENABLE(DFG_JIT)
 

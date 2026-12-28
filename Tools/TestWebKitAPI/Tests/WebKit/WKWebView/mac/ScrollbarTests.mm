@@ -27,16 +27,22 @@
 
 #if PLATFORM(MAC)
 
+#import "ClassMethodSwizzler.h"
 #import "Helpers/mac/AppKitSPI.h"
 #import "Helpers/cocoa/CGImagePixelReader.h"
 #import "Helpers/PlatformUtilities.h"
 #import "Helpers/Test.h"
+#import "Helpers/Utilities.h"
 #import "Helpers/cocoa/TestWKWebView.h"
 #import "Helpers/cocoa/WKWebViewConfigurationExtras.h"
 #import <WebCore/Color.h>
 #import <WebCore/CornerRadii.h>
+#import <WebKit/WKSnapshotConfigurationPrivate.h>
+#import <WebKit/WKWebViewConfigurationPrivate.h>
 #import <WebKit/WKWebViewPrivate.h>
+#import <WebKit/WKWebViewPrivateForTesting.h>
 #import <wtf/RetainPtr.h>
+#import <wtf/Vector.h>
 
 #if HAVE(NSVIEW_CORNER_CONFIGURATION)
 
@@ -55,9 +61,23 @@
     _topRightRadius = cornerRadii.topRight().width();
     _bottomLeftRadius = cornerRadii.bottomLeft().width();
     _bottomRightRadius = cornerRadii.bottomRight().width();
+#if HAVE(NSVIEW_CORNER_CONFIGURATION_API)
+    [self invalidateCornerConfiguration];
+#else
     [self _invalidateCornerConfiguration];
+#endif
 }
 
+#if HAVE(NSVIEW_CORNER_CONFIGURATION_API)
+- (NSViewCornerConfiguration *)cornerConfiguration
+{
+    return [NSViewCornerConfiguration
+        configurationWithTopLeftRadius:[NSViewCornerRadius fixedRadius:self.topLeftRadius]
+        topRightRadius:[NSViewCornerRadius fixedRadius:self.topRightRadius]
+        bottomLeftRadius:[NSViewCornerRadius fixedRadius:self.bottomLeftRadius]
+        bottomRightRadius:[NSViewCornerRadius fixedRadius:self.bottomRightRadius]];
+}
+#else
 ALLOW_NEW_API_WITHOUT_GUARDS_BEGIN
 - (NSViewCornerConfiguration *)_cornerConfiguration
 {
@@ -68,6 +88,7 @@ ALLOW_NEW_API_WITHOUT_GUARDS_BEGIN
         bottomRightRadius:(id)[_NSCornerRadius fixedRadius:self.bottomRightRadius]];
 }
 ALLOW_NEW_API_WITHOUT_GUARDS_END
+#endif
 
 @end
 
@@ -80,13 +101,24 @@ enum class ScrollbarType : uint8_t {
     Horizontal,
     Vertical
 };
+
+ALLOW_NEW_API_WITHOUT_GUARDS_BEGIN
+static NSViewCornerRadii *effectiveCornerRadii(NSView *view)
+{
+#if HAVE(NSVIEW_CORNER_CONFIGURATION_API)
+    return view.effectiveCornerRadii;
+#else
+    return view._effectiveCornerRadii;
+#endif
+}
+ALLOW_NEW_API_WITHOUT_GUARDS_END
 #endif
 
 static double scrollbarLuminanceForWebView(WKWebView *webView)
 {
     RetainPtr snapshotImage = adoptNS([webView _windowSnapshotInRect:CGRectNull withOptions:0]);
     RetainPtr snapshotCGImage = [snapshotImage CGImageForProposedRect:NULL context:nil hints:nil];
-    CGImagePixelReader reader { snapshotCGImage.get()  };
+    CGImagePixelReader reader { snapshotCGImage  };
 
     auto scrollbarTrackColor = reader.at(reader.width() - 10, reader.height() - 10);
     return scrollbarTrackColor.luminance();
@@ -95,7 +127,7 @@ static double scrollbarLuminanceForWebView(WKWebView *webView)
 TEST(ScrollbarTests, AppearanceChangeAfterSystemAppearanceChange)
 {
     RetainPtr configuration = [WKWebViewConfiguration _test_configurationWithTestPlugInClassName:@"WebProcessPlugInWithInternals" configureJSCForTesting:YES];
-    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration.get()]);
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:configuration]);
 
     [webView setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameAqua]];
     [webView synchronouslyLoadHTMLString:@"<head><meta name='color-scheme' content='dark light'></head><body style='height: 2000px;'></body>"];
@@ -103,13 +135,111 @@ TEST(ScrollbarTests, AppearanceChangeAfterSystemAppearanceChange)
     [webView waitForNextPresentationUpdate];
     [webView waitForNextPresentationUpdate];
 
-    EXPECT_GT(scrollbarLuminanceForWebView(webView.get()), 0.5f);
+    EXPECT_GT(scrollbarLuminanceForWebView(webView), 0.5f);
 
     [webView setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
     [webView waitForNextPresentationUpdate];
     [webView waitForNextPresentationUpdate];
 
-    EXPECT_LT(scrollbarLuminanceForWebView(webView.get()), 0.5f);
+    EXPECT_LT(scrollbarLuminanceForWebView(webView), 0.5f);
+}
+
+enum class FrameScrollbarsSnapshot : bool { ViewRect, ContentsRect };
+
+// The page and the iframe have vertical scroll bars, and both are green where they do not have scroll bars.
+static RetainPtr<TestWKWebView> frameScrollbarsWebView(bool usesOverlayScrollbars)
+{
+    RetainPtr configuration = [WKWebViewConfiguration _test_configurationWithTestPlugInClassName:@"WebProcessPlugInWithInternals" configureJSCForTesting:YES];
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 400, 400) configuration:configuration]);
+    [webView synchronouslyLoadHTMLString:@""];
+    [webView stringByEvaluatingJavaScript:usesOverlayScrollbars ? @"internals.setUsesOverlayScrollbars(true)" : @"internals.setUsesOverlayScrollbars(false)"];
+    [webView synchronouslyLoadHTMLString:@"<body style='margin: 0; height: 2000px; background-color: rgb(0, 255, 0)'>"
+        "<iframe style='display: block; width: 200px; height: 200px; border: none' srcdoc=\"<body style='margin: 0; height: 2000px; background-color: rgb(0, 255, 0)'></body>\"></iframe></body>"];
+    [webView waitForNextPresentationUpdate];
+    return webView;
+}
+
+static int clientWidthOfPage(TestWKWebView *webView)
+{
+    return [webView stringByEvaluatingJavaScript:@"document.documentElement.clientWidth"].intValue;
+}
+
+static int clientWidthOfIFrame(TestWKWebView *webView)
+{
+    return [webView stringByEvaluatingJavaScript:@"document.querySelector('iframe').contentDocument.documentElement.clientWidth"].intValue;
+}
+
+static RetainPtr<CGImageRef> snapshotOfFrameScrollbars(TestWKWebView *webView, FrameScrollbarsSnapshot snapshot)
+{
+    RetainPtr configuration = adoptNS([[WKSnapshotConfiguration alloc] init]);
+    [configuration _setUsesContentsRect:snapshot == FrameScrollbarsSnapshot::ContentsRect];
+
+    __block RetainPtr<CGImageRef> image;
+    __block bool done = false;
+    [webView takeSnapshotWithConfiguration:configuration completionHandler:^(NSImage *snapshotImage, NSError *error) {
+        EXPECT_NULL(error);
+        image = Util::convertToCGImage(snapshotImage);
+        done = true;
+    }];
+    Util::run(&done);
+    return image;
+}
+
+static void testSnapshotIncludesFrameScrollbars(FrameScrollbarsSnapshot snapshot)
+{
+    RetainPtr webView = frameScrollbarsWebView(false);
+
+    // Legacy scroll bars take up space. The scroll bar tracks start where the client area ends.
+    int pageClientWidth = clientWidthOfPage(webView);
+    int iframeClientWidth = clientWidthOfIFrame(webView);
+    ASSERT_GT(pageClientWidth, 0);
+    ASSERT_GT(iframeClientWidth, 0);
+    EXPECT_LT(pageClientWidth, 400);
+    EXPECT_LT(iframeClientWidth, 200);
+
+    RetainPtr image = snapshotOfFrameScrollbars(webView, snapshot);
+    ASSERT_NOT_NULL(image.get());
+    CGImagePixelReader reader { image };
+    unsigned scale = reader.width() / (snapshot == FrameScrollbarsSnapshot::ContentsRect ? pageClientWidth : 400);
+    EXPECT_GE(scale, 1u);
+
+    EXPECT_WK_STREQ("rgb(0, 255, 0)", reader.cssColorAt(50 * scale, 100 * scale));
+    EXPECT_WK_STRNE("rgb(0, 255, 0)", reader.cssColorAt((iframeClientWidth + 200) / 2 * scale, 100 * scale));
+    EXPECT_WK_STREQ("rgb(0, 255, 0)", reader.cssColorAt(300 * scale, 300 * scale));
+
+    // The snapshot of the contents of the page has no room for the page's scroll bar.
+    if (snapshot == FrameScrollbarsSnapshot::ViewRect)
+        EXPECT_WK_STRNE("rgb(0, 255, 0)", reader.cssColorAt((pageClientWidth + 400) / 2 * scale, 300 * scale));
+}
+
+TEST(ScrollbarTests, SnapshotIncludesFrameScrollbars)
+{
+    testSnapshotIncludesFrameScrollbars(FrameScrollbarsSnapshot::ViewRect);
+}
+
+TEST(ScrollbarTests, SnapshotOfContentsIncludesIFrameScrollbars)
+{
+    testSnapshotIncludesFrameScrollbars(FrameScrollbarsSnapshot::ContentsRect);
+}
+
+// Overlay scroll bars are hidden until the frame scrolls, so a snapshot does not show them. This test
+// checks that snapshots keep leaving them out.
+TEST(ScrollbarTests, SnapshotDoesNotIncludeHiddenOverlayFrameScrollbars)
+{
+    RetainPtr webView = frameScrollbarsWebView(true);
+    EXPECT_EQ(clientWidthOfPage(webView), 400);
+    EXPECT_EQ(clientWidthOfIFrame(webView), 200);
+
+    RetainPtr image = snapshotOfFrameScrollbars(webView, FrameScrollbarsSnapshot::ViewRect);
+    ASSERT_NOT_NULL(image.get());
+    CGImagePixelReader reader { image };
+    unsigned scale = reader.width() / 400;
+    EXPECT_GE(scale, 1u);
+
+    for (unsigned x = 185; x < 200; ++x)
+        EXPECT_WK_STREQ("rgb(0, 255, 0)", reader.cssColorAt(x * scale, 10 * scale));
+    for (unsigned x = 385; x < 400; ++x)
+        EXPECT_WK_STREQ("rgb(0, 255, 0)", reader.cssColorAt(x * scale, 10 * scale));
 }
 
 #if HAVE(NSVIEW_CORNER_CONFIGURATION)
@@ -126,7 +256,7 @@ static std::optional<CGRect> scrollbarFrameRect(TestWKWebView *webView, Scrollba
         "return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }; "
         "})()", frameRect.get()];
 
-    id result = [webView objectByEvaluatingJavaScript:script.get()];
+    id result = [webView objectByEvaluatingJavaScript:script];
     if (RetainPtr<NSDictionary> dictionary = result) {
         return CGRectMake(
             [[dictionary objectForKey:@"x"] doubleValue],
@@ -142,10 +272,11 @@ static std::optional<CGRect> scrollbarFrameRect(TestWKWebView *webView, Scrollba
 static void verifyVerticalScrollbarFrameRectIsCorrect(RetainPtr<TestWKWebView> webView)
 {
 ALLOW_NEW_API_WITHOUT_GUARDS_BEGIN
-    auto topLeftRadius = [webView _effectiveCornerRadii].topLeft;
-    auto topRightRadius = [webView _effectiveCornerRadii].topRight;
-    auto bottomLeftRadius = [webView _effectiveCornerRadii].bottomLeft;
-    auto bottomRightRadius = [webView _effectiveCornerRadii].bottomRight;
+    RetainPtr radii = effectiveCornerRadii(webView);
+    auto topLeftRadius = [radii topLeft];
+    auto topRightRadius = [radii topRight];
+    auto bottomLeftRadius = [radii bottomLeft];
+    auto bottomRightRadius = [radii bottomRight];
 ALLOW_NEW_API_WITHOUT_GUARDS_END
 
     auto topObscuredContentInset = [webView obscuredContentInsets].top;
@@ -155,7 +286,7 @@ ALLOW_NEW_API_WITHOUT_GUARDS_END
     [webView stringByEvaluatingJavaScript:@"internals.setUsesOverlayScrollbars(false)"];
     [webView waitForNextPresentationUpdate];
 
-    auto verticalFrameRect = scrollbarFrameRect(webView.get(), ScrollbarType::Vertical);
+    auto verticalFrameRect = scrollbarFrameRect(webView, ScrollbarType::Vertical);
     EXPECT_TRUE(verticalFrameRect.has_value());
     if (!verticalFrameRect.has_value())
         return;
@@ -181,7 +312,7 @@ ALLOW_NEW_API_WITHOUT_GUARDS_END
     [webView stringByEvaluatingJavaScript:@"internals.setUsesOverlayScrollbars(false)"];
     [webView waitForNextPresentationUpdate];
 
-    verticalFrameRect = scrollbarFrameRect(webView.get(), ScrollbarType::Vertical);
+    verticalFrameRect = scrollbarFrameRect(webView, ScrollbarType::Vertical);
     EXPECT_TRUE(verticalFrameRect.has_value());
     if (!verticalFrameRect.has_value())
         return;
@@ -204,8 +335,9 @@ ALLOW_NEW_API_WITHOUT_GUARDS_END
 static void verifyHorizontalScrollbarFrameRectIsCorrect(RetainPtr<TestWKWebView> webView)
 {
 ALLOW_NEW_API_WITHOUT_GUARDS_BEGIN
-    auto bottomLeftRadius = [webView _effectiveCornerRadii].bottomLeft;
-    auto bottomRightRadius = [webView _effectiveCornerRadii].bottomRight;
+    RetainPtr radii = effectiveCornerRadii(webView);
+    auto bottomLeftRadius = [radii bottomLeft];
+    auto bottomRightRadius = [radii bottomRight];
 ALLOW_NEW_API_WITHOUT_GUARDS_END
 
     auto leftObscuredContentInset = webView.get().obscuredContentInsets.left;
@@ -215,7 +347,7 @@ ALLOW_NEW_API_WITHOUT_GUARDS_END
     [webView stringByEvaluatingJavaScript:@"internals.setUsesOverlayScrollbars(false)"];
     [webView waitForNextPresentationUpdate];
 
-    auto horizontalFrameRect = scrollbarFrameRect(webView.get(), ScrollbarType::Horizontal);
+    auto horizontalFrameRect = scrollbarFrameRect(webView, ScrollbarType::Horizontal);
     EXPECT_TRUE(horizontalFrameRect.has_value());
     if (!horizontalFrameRect.has_value())
         return;
@@ -247,10 +379,11 @@ static void verifyScrollbarFrameRectsAreCorrect(RetainPtr<TestWKWebView> webView
 ALLOW_NEW_API_WITHOUT_GUARDS_BEGIN
 static void verifyWebViewHasExpectedCornerRadii(RetainPtr<TestWKWebView> webView, WebCore::CornerRadii cornerRadii)
 {
-    auto topLeftRadius = [webView _effectiveCornerRadii].topLeft;
-    auto topRightRadius = [webView _effectiveCornerRadii].topRight;
-    auto bottomLeftRadius = [webView _effectiveCornerRadii].bottomLeft;
-    auto bottomRightRadius = [webView _effectiveCornerRadii].bottomRight;
+    RetainPtr radii = effectiveCornerRadii(webView);
+    auto topLeftRadius = [radii topLeft];
+    auto topRightRadius = [radii topRight];
+    auto bottomLeftRadius = [radii bottomLeft];
+    auto bottomRightRadius = [radii bottomRight];
 
     EXPECT_EQ(topLeftRadius, cornerRadii.topLeft().width());
     EXPECT_EQ(topRightRadius, cornerRadii.topRight().width());
@@ -262,7 +395,7 @@ ALLOW_NEW_API_WITHOUT_GUARDS_END
 static RetainPtr<TestWKWebView> scrollbarAvoidanceTestWebView()
 {
     RetainPtr configuration = [WKWebViewConfiguration _test_configurationWithTestPlugInClassName:@"WebProcessPlugInWithInternals" configureJSCForTesting:YES];
-    return adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 500, 400) configuration:configuration.get()]);
+    return adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 500, 400) configuration:configuration]);
 }
 
 static RetainPtr<NSWindow> scrollbarAvoidanceTestWindow()
@@ -277,10 +410,10 @@ TEST(ScrollbarTests, ScrollbarAvoidanceForTitledWindow)
 {
     RetainPtr webView = scrollbarAvoidanceTestWebView();
     RetainPtr window = scrollbarAvoidanceTestWindow();
-    [[window contentView] addSubview:webView.get()];
+    [[window contentView] addSubview:webView];
 
 ALLOW_NEW_API_WITHOUT_GUARDS_BEGIN
-    EXPECT_TRUE([webView _effectiveCornerRadii].bottomRight);
+    EXPECT_TRUE(effectiveCornerRadii(webView).bottomRight);
 ALLOW_NEW_API_WITHOUT_GUARDS_END
     verifyScrollbarFrameRectsAreCorrect(webView);
 }
@@ -291,12 +424,12 @@ TEST(ScrollbarTests, ScrollbarAvoidanceForWindowWithUnifiedCompactToolbar)
     RetainPtr window = scrollbarAvoidanceTestWindow();
     RetainPtr toolbar = adoptNS([[NSToolbar alloc] initWithIdentifier:@"TestToolbar"]);
 
-    [window setToolbar:toolbar.get()];
+    [window setToolbar:toolbar];
     [window setToolbarStyle:NSWindowToolbarStyleUnifiedCompact];
-    [[window contentView] addSubview:webView.get()];
+    [[window contentView] addSubview:webView];
 
 ALLOW_NEW_API_WITHOUT_GUARDS_BEGIN
-    EXPECT_TRUE([webView _effectiveCornerRadii].bottomRight);
+    EXPECT_TRUE(effectiveCornerRadii(webView).bottomRight);
 ALLOW_NEW_API_WITHOUT_GUARDS_END
     verifyScrollbarFrameRectsAreCorrect(webView);
 }
@@ -307,12 +440,12 @@ TEST(ScrollbarTests, ScrollbarAvoidanceForWindowWithUnifiedToolbar)
     RetainPtr window = scrollbarAvoidanceTestWindow();
 
     RetainPtr toolbar = adoptNS([[NSToolbar alloc] initWithIdentifier:@"TestToolbar"]);
-    [window setToolbar:toolbar.get()];
+    [window setToolbar:toolbar];
     [window setToolbarStyle:NSWindowToolbarStyleUnified];
-    [[window contentView] addSubview:webView.get()];
+    [[window contentView] addSubview:webView];
 
 ALLOW_NEW_API_WITHOUT_GUARDS_BEGIN
-    EXPECT_TRUE([webView _effectiveCornerRadii].bottomRight);
+    EXPECT_TRUE(effectiveCornerRadii(webView).bottomRight);
 ALLOW_NEW_API_WITHOUT_GUARDS_END
     verifyScrollbarFrameRectsAreCorrect(webView);
 }
@@ -325,7 +458,7 @@ TEST(ScrollbarTests, ScrollbarAvoidanceNoCornerRadii)
     [webView stringByEvaluatingJavaScript:@"internals.setUsesOverlayScrollbars(false)"];
     [webView waitForNextPresentationUpdate];
 
-    auto horizontalFrameRect = scrollbarFrameRect(webView.get(), ScrollbarType::Horizontal);
+    auto horizontalFrameRect = scrollbarFrameRect(webView, ScrollbarType::Horizontal);
     EXPECT_TRUE(horizontalFrameRect.has_value());
     if (!horizontalFrameRect.has_value())
         return;
@@ -343,7 +476,7 @@ TEST(ScrollbarTests, ScrollbarAvoidanceNoCornerRadii)
     [webView stringByEvaluatingJavaScript:@"internals.setUsesOverlayScrollbars(false)"];
     [webView waitForNextPresentationUpdate];
 
-    auto verticalFrameRect = scrollbarFrameRect(webView.get(), ScrollbarType::Vertical);
+    auto verticalFrameRect = scrollbarFrameRect(webView, ScrollbarType::Vertical);
     EXPECT_TRUE(verticalFrameRect.has_value());
     if (!verticalFrameRect.has_value())
         return;
@@ -384,14 +517,14 @@ TEST(ScrollbarTests, ScrollbarAvoidanceInConcentricContainerWithUniformCornerRad
     RetainPtr window = scrollbarAvoidanceTestWindow();
     RetainPtr container = adoptNS([[ContainerView alloc] initWithFrame:NSMakeRect(0, 0, 500, 400)]);
 
-    [[window contentView] addSubview:container.get()];
+    [[window contentView] addSubview:container];
 
     WebCore::CornerRadii caseOne { 50 };
     WebCore::CornerRadii caseTwo { 10 };
     WebCore::CornerRadii caseThree { 0 };
 
     [container setCustomCornerRadius:caseOne];
-    [container addSubview:webView.get()];
+    [container addSubview:webView];
 
     runTestCaseWithCornerRadii(container, webView, caseOne);
 
@@ -410,13 +543,13 @@ TEST(ScrollbarTests, ScrollbarAvoidanceInConcentricContainerWithNonUniformCorner
     RetainPtr window = scrollbarAvoidanceTestWindow();
     RetainPtr container = adoptNS([[ContainerView alloc] initWithFrame:NSMakeRect(0, 0, 500, 400)]);
 
-    [[window contentView] addSubview:container.get()];
+    [[window contentView] addSubview:container];
 
     WebCore::CornerRadii caseOne { 50, 0, 16, 4 };
     WebCore::CornerRadii caseTwo { 20, 8, 2, 10 };
 
     [container setCustomCornerRadius:caseOne];
-    [container addSubview:webView.get()];
+    [container addSubview:webView];
 
     runTestCaseWithCornerRadii(container, webView, caseOne);
 
@@ -435,7 +568,7 @@ TEST(ScrollbarTests, VerticalScrollbarXPositionAccountsForObscuredContentInsets)
 
     auto frameWidth = [webView frame].size.width;
 
-    auto verticalFrameRect = scrollbarFrameRect(webView.get(), ScrollbarType::Vertical);
+    auto verticalFrameRect = scrollbarFrameRect(webView, ScrollbarType::Vertical);
     ASSERT_TRUE(verticalFrameRect);
 
     auto scrollbarWidth = verticalFrameRect->size.width;
@@ -444,7 +577,7 @@ TEST(ScrollbarTests, VerticalScrollbarXPositionAccountsForObscuredContentInsets)
     [webView setObscuredContentInsets:NSEdgeInsetsMake(0, 0, 0, 50)];
     [webView waitForNextPresentationUpdate];
 
-    verticalFrameRect = scrollbarFrameRect(webView.get(), ScrollbarType::Vertical);
+    verticalFrameRect = scrollbarFrameRect(webView, ScrollbarType::Vertical);
     ASSERT_TRUE(verticalFrameRect);
 
     EXPECT_EQ(verticalFrameRect->origin.x, frameWidth - scrollbarWidth - 50);
@@ -455,7 +588,7 @@ TEST(ScrollbarTests, VerticalScrollbarXPositionAccountsForObscuredContentInsets)
     [webView stringByEvaluatingJavaScript:@"internals.setUsesOverlayScrollbars(false)"];
     [webView waitForNextPresentationUpdate];
 
-    verticalFrameRect = scrollbarFrameRect(webView.get(), ScrollbarType::Vertical);
+    verticalFrameRect = scrollbarFrameRect(webView, ScrollbarType::Vertical);
     ASSERT_TRUE(verticalFrameRect);
 
     EXPECT_EQ(verticalFrameRect->origin.x, 0);
@@ -463,7 +596,7 @@ TEST(ScrollbarTests, VerticalScrollbarXPositionAccountsForObscuredContentInsets)
     [webView setObscuredContentInsets:NSEdgeInsetsMake(0, 50, 0, 0)];
     [webView waitForNextPresentationUpdate];
 
-    verticalFrameRect = scrollbarFrameRect(webView.get(), ScrollbarType::Vertical);
+    verticalFrameRect = scrollbarFrameRect(webView, ScrollbarType::Vertical);
     ASSERT_TRUE(verticalFrameRect);
 
     EXPECT_EQ(verticalFrameRect->origin.x, 50);
@@ -481,7 +614,7 @@ TEST(ScrollbarTests, HorizontalScrollbarYPositionAccountsForObscuredContentInset
 
     auto frameHeight = [webView frame].size.height;
 
-    auto horizontalFrameRect = scrollbarFrameRect(webView.get(), ScrollbarType::Horizontal);
+    auto horizontalFrameRect = scrollbarFrameRect(webView, ScrollbarType::Horizontal);
     EXPECT_TRUE(horizontalFrameRect.has_value());
     if (!horizontalFrameRect.has_value())
         return;
@@ -492,7 +625,7 @@ TEST(ScrollbarTests, HorizontalScrollbarYPositionAccountsForObscuredContentInset
     [webView setObscuredContentInsets:NSEdgeInsetsMake(0, 0, 50, 0)];
     [webView waitForNextPresentationUpdate];
 
-    horizontalFrameRect = scrollbarFrameRect(webView.get(), ScrollbarType::Horizontal);
+    horizontalFrameRect = scrollbarFrameRect(webView, ScrollbarType::Horizontal);
     EXPECT_TRUE(horizontalFrameRect.has_value());
     if (!horizontalFrameRect.has_value())
         return;
@@ -510,7 +643,7 @@ static std::optional<CGRect> scrollCornerRectForWebView(TestWKWebView *webView)
         "return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }; "
         "})()";
 
-    id result = [webView objectByEvaluatingJavaScript:script.get()];
+    id result = [webView objectByEvaluatingJavaScript:script];
     if (RetainPtr<NSDictionary> dictionary = result) {
         return CGRectMake(
             [[dictionary objectForKey:@"x"] doubleValue],
@@ -552,14 +685,14 @@ TEST(ScrollbarTests, CustomScrollbarSizesNoCornerRadii)
     auto frameWidth = [webView frame].size.width;
     auto frameHeight = [webView frame].size.height;
 
-    auto verticalRect = scrollbarFrameRect(webView.get(), ScrollbarType::Vertical);
+    auto verticalRect = scrollbarFrameRect(webView, ScrollbarType::Vertical);
     ASSERT_TRUE(verticalRect);
     EXPECT_EQ(verticalRect->size.width, 10);
     EXPECT_EQ(verticalRect->origin.x, frameWidth - 10);
     EXPECT_EQ(verticalRect->origin.y, 0);
     EXPECT_EQ(verticalRect->size.height, frameHeight - 18);
 
-    auto horizontalRect = scrollbarFrameRect(webView.get(), ScrollbarType::Horizontal);
+    auto horizontalRect = scrollbarFrameRect(webView, ScrollbarType::Horizontal);
     ASSERT_TRUE(horizontalRect);
     EXPECT_EQ(horizontalRect->size.height, 18);
     EXPECT_EQ(horizontalRect->origin.x, 0);
@@ -578,7 +711,7 @@ TEST(ScrollbarTests, CustomScrollbarScrollCornerRectNoCornerRadii)
     auto frameWidth = [webView frame].size.width;
     auto frameHeight = [webView frame].size.height;
 
-    auto cornerRect = scrollCornerRectForWebView(webView.get());
+    auto cornerRect = scrollCornerRectForWebView(webView);
     ASSERT_TRUE(cornerRect);
     EXPECT_EQ(cornerRect->origin.x, frameWidth - 10);
     EXPECT_EQ(cornerRect->origin.y, frameHeight - 18);
@@ -598,15 +731,15 @@ TEST(ScrollbarTests, CustomScrollbarScrollCornerRectWithObscuredContentInsets)
     auto frameWidth = [webView frame].size.width;
     auto frameHeight = [webView frame].size.height;
 
-    auto verticalRect = scrollbarFrameRect(webView.get(), ScrollbarType::Vertical);
+    auto verticalRect = scrollbarFrameRect(webView, ScrollbarType::Vertical);
     ASSERT_TRUE(verticalRect);
     EXPECT_EQ(verticalRect->origin.x, frameWidth - 10 - 20);
 
-    auto horizontalRect = scrollbarFrameRect(webView.get(), ScrollbarType::Horizontal);
+    auto horizontalRect = scrollbarFrameRect(webView, ScrollbarType::Horizontal);
     ASSERT_TRUE(horizontalRect);
     EXPECT_EQ(horizontalRect->origin.y, frameHeight - 18 - 15);
 
-    auto cornerRect = scrollCornerRectForWebView(webView.get());
+    auto cornerRect = scrollCornerRectForWebView(webView);
     ASSERT_TRUE(cornerRect);
     EXPECT_EQ(cornerRect->origin.x, frameWidth - 10 - 20);
     EXPECT_EQ(cornerRect->origin.y, frameHeight - 18 - 15);
@@ -622,11 +755,11 @@ TEST(ScrollbarTests, CustomScrollbarCornerRadiusAvoidanceAccountsForScrollCorner
     RetainPtr window = scrollbarAvoidanceTestWindow();
     RetainPtr container = adoptNS([[ContainerView alloc] initWithFrame:NSMakeRect(0, 0, 500, 400)]);
 
-    [[window contentView] addSubview:container.get()];
+    [[window contentView] addSubview:container];
 
     WebCore::CornerRadii radii { 30 };
     [container setCustomCornerRadius:radii];
-    [container addSubview:webView.get()];
+    [container addSubview:webView];
 
     [webView synchronouslyLoadHTMLString:customScrollbarHTMLWithBothScrollbars()];
     [webView stringByEvaluatingJavaScript:@"internals.setUsesOverlayScrollbars(false)"];
@@ -635,9 +768,9 @@ TEST(ScrollbarTests, CustomScrollbarCornerRadiusAvoidanceAccountsForScrollCorner
     auto frameWidth = [webView frame].size.width;
     auto frameHeight = [webView frame].size.height;
 
-    auto verticalRect = scrollbarFrameRect(webView.get(), ScrollbarType::Vertical);
+    auto verticalRect = scrollbarFrameRect(webView, ScrollbarType::Vertical);
     ASSERT_TRUE(verticalRect);
-    auto horizontalRect = scrollbarFrameRect(webView.get(), ScrollbarType::Horizontal);
+    auto horizontalRect = scrollbarFrameRect(webView, ScrollbarType::Horizontal);
     ASSERT_TRUE(horizontalRect);
 
     auto cornerRadius = 30.0;
@@ -658,7 +791,7 @@ TEST(ScrollbarTests, CustomScrollbarCornerRadiusAvoidanceAccountsForScrollCorner
     EXPECT_NEAR(horizontalRect->origin.x, expectedLeftOffset, 0.5);
     EXPECT_NEAR(horizontalRect->size.width, expectedHorizontalWidth, 0.5);
 
-    auto cornerRect = scrollCornerRectForWebView(webView.get());
+    auto cornerRect = scrollCornerRectForWebView(webView);
     ASSERT_TRUE(cornerRect);
     EXPECT_NEAR(cornerRect->origin.x, verticalRect->origin.x, 0.5);
     EXPECT_NEAR(cornerRect->origin.y, horizontalRect->origin.y, 0.5);
@@ -672,11 +805,11 @@ TEST(ScrollbarTests, CustomScrollbarCornerRadiusAvoidanceWithObscuredContentInse
     RetainPtr window = scrollbarAvoidanceTestWindow();
     RetainPtr container = adoptNS([[ContainerView alloc] initWithFrame:NSMakeRect(0, 0, 500, 400)]);
 
-    [[window contentView] addSubview:container.get()];
+    [[window contentView] addSubview:container];
 
     WebCore::CornerRadii radii { 30 };
     [container setCustomCornerRadius:radii];
-    [container addSubview:webView.get()];
+    [container addSubview:webView];
 
     [webView synchronouslyLoadHTMLString:customScrollbarHTMLWithBothScrollbars()];
     [webView stringByEvaluatingJavaScript:@"internals.setUsesOverlayScrollbars(false)"];
@@ -686,9 +819,9 @@ TEST(ScrollbarTests, CustomScrollbarCornerRadiusAvoidanceWithObscuredContentInse
     auto frameWidth = [webView frame].size.width;
     auto frameHeight = [webView frame].size.height;
 
-    auto verticalRect = scrollbarFrameRect(webView.get(), ScrollbarType::Vertical);
+    auto verticalRect = scrollbarFrameRect(webView, ScrollbarType::Vertical);
     ASSERT_TRUE(verticalRect);
-    auto horizontalRect = scrollbarFrameRect(webView.get(), ScrollbarType::Horizontal);
+    auto horizontalRect = scrollbarFrameRect(webView, ScrollbarType::Horizontal);
     ASSERT_TRUE(horizontalRect);
 
     auto cornerRadius = 30.0;
@@ -711,7 +844,7 @@ TEST(ScrollbarTests, CustomScrollbarCornerRadiusAvoidanceWithObscuredContentInse
     EXPECT_NEAR(horizontalRect->size.width, expectedHorizontalWidth, 0.5);
     EXPECT_NEAR(horizontalRect->origin.y, frameHeight - horizontalScrollbarHeight - 10, 0.5);
 
-    auto cornerRect = scrollCornerRectForWebView(webView.get());
+    auto cornerRect = scrollCornerRectForWebView(webView);
     ASSERT_TRUE(cornerRect);
     EXPECT_NEAR(cornerRect->origin.x, verticalRect->origin.x, 0.5);
     EXPECT_NEAR(cornerRect->origin.y, horizontalRect->origin.y, 0.5);
@@ -727,11 +860,11 @@ TEST(ScrollbarTests, CustomScrollbarScrollCornerSmallCornerRadius)
     RetainPtr window = scrollbarAvoidanceTestWindow();
     RetainPtr container = adoptNS([[ContainerView alloc] initWithFrame:NSMakeRect(0, 0, 500, 400)]);
 
-    [[window contentView] addSubview:container.get()];
+    [[window contentView] addSubview:container];
 
     WebCore::CornerRadii radii { 8 };
     [container setCustomCornerRadius:radii];
-    [container addSubview:webView.get()];
+    [container addSubview:webView];
 
     [webView synchronouslyLoadHTMLString:customScrollbarHTMLWithBothScrollbars()];
     [webView stringByEvaluatingJavaScript:@"internals.setUsesOverlayScrollbars(false)"];
@@ -740,9 +873,9 @@ TEST(ScrollbarTests, CustomScrollbarScrollCornerSmallCornerRadius)
     auto frameWidth = [webView frame].size.width;
     auto frameHeight = [webView frame].size.height;
 
-    auto verticalRect = scrollbarFrameRect(webView.get(), ScrollbarType::Vertical);
+    auto verticalRect = scrollbarFrameRect(webView, ScrollbarType::Vertical);
     ASSERT_TRUE(verticalRect);
-    auto horizontalRect = scrollbarFrameRect(webView.get(), ScrollbarType::Horizontal);
+    auto horizontalRect = scrollbarFrameRect(webView, ScrollbarType::Horizontal);
     ASSERT_TRUE(horizontalRect);
 
     auto cornerRadius = 8.0;
@@ -763,7 +896,7 @@ TEST(ScrollbarTests, CustomScrollbarScrollCornerSmallCornerRadius)
     EXPECT_NEAR(horizontalRect->origin.x, expectedLeftOffset, 0.5);
     EXPECT_NEAR(horizontalRect->size.width, expectedHorizontalWidth, 0.5);
 
-    auto cornerRect = scrollCornerRectForWebView(webView.get());
+    auto cornerRect = scrollCornerRectForWebView(webView);
     ASSERT_TRUE(cornerRect);
     EXPECT_NEAR(cornerRect->origin.x, verticalRect->origin.x, 0.5);
     EXPECT_NEAR(cornerRect->origin.y, horizontalRect->origin.y, 0.5);
@@ -772,6 +905,252 @@ TEST(ScrollbarTests, CustomScrollbarScrollCornerSmallCornerRadius)
 }
 
 #endif // HAVE(NSVIEW_CORNER_CONFIGURATION)
+
+static NSScrollerStyle scrollbarTestsScrollerStyle;
+
+static NSScrollerStyle scrollbarTestsPreferredScrollerStyle(id, SEL)
+{
+    return scrollbarTestsScrollerStyle;
+}
+
+// The right edge, the top and the height of the vertical scroll bar of the node, which don't depend on the scroll bar style.
+static NSString *verticalScrollbarGeometry(TestWKWebView *webView, NSString *node)
+{
+    return [webView stringByEvaluatingJavaScript:[NSString stringWithFormat:@"(() => { const r = internals.verticalScrollbarFrameRect(%@); return [r.x + r.width, r.y, r.height].join(','); })()", node]];
+}
+
+// Its own suite, so that it runs in its own process: it changes the scroller style of the process.
+TEST(ScrollerStyleChange, UpdatesIFrameAndOverflowScrollbars)
+{
+    {
+        // Web processes take their scroller style from the UI process.
+        scrollbarTestsScrollerStyle = NSScrollerStyleLegacy;
+        ClassMethodSwizzler swizzler(NSScroller.class, @selector(preferredScrollerStyle), reinterpret_cast<IMP>(scrollbarTestsPreferredScrollerStyle));
+
+        RetainPtr configuration = [WKWebViewConfiguration _test_configurationWithTestPlugInClassName:@"WebProcessPlugInWithInternals" configureJSCForTesting:YES];
+        RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 400, 400) configuration:configuration]);
+        [webView synchronouslyLoadHTMLString:@"<body style='margin: 0'>"
+            "<iframe style='display: block; width: 200px; height: 200px; border: none' srcdoc=\"<body style='margin: 0; height: 2000px'></body>\"></iframe>"
+            "<div id='scroller' style='width: 200px; height: 200px; overflow-y: scroll'><div style='height: 2000px'></div></div></body>"];
+        [webView waitForNextPresentationUpdate];
+
+        static NSString *iframeDocument = @"document.querySelector('iframe').contentDocument";
+        static NSString *scroller = @"document.getElementById('scroller')";
+        NSString *iframeClientWidthScript = [iframeDocument stringByAppendingString:@".documentElement.clientWidth"];
+        NSString *scrollerClientWidthScript = [scroller stringByAppendingString:@".clientWidth"];
+
+        auto expectScrollbars = [&](NSString *description) {
+            SCOPED_TRACE(description.UTF8String);
+            // The iframe's scroll bar spans its right edge, and the scroller's spans the scroller's right edge below the iframe.
+            EXPECT_WK_STREQ("200,0,200", verticalScrollbarGeometry(webView, iframeDocument));
+            EXPECT_WK_STREQ("200,200,200", verticalScrollbarGeometry(webView, scroller));
+        };
+
+        auto changeScrollerStyle = [&](NSScrollerStyle style) {
+            scrollbarTestsScrollerStyle = style;
+            [NSNotificationCenter.defaultCenter postNotificationName:NSPreferredScrollerStyleDidChangeNotification object:nil];
+            // Legacy scroll bars take up space, and overlay scroll bars don't.
+            EXPECT_TRUE(Util::waitFor([&] {
+                bool isOverlay = style == NSScrollerStyleOverlay;
+                int iframeClientWidth = [webView stringByEvaluatingJavaScript:iframeClientWidthScript].intValue;
+                int scrollerClientWidth = [webView stringByEvaluatingJavaScript:scrollerClientWidthScript].intValue;
+                return isOverlay ? iframeClientWidth == 200 && scrollerClientWidth == 200 : iframeClientWidth < 200 && scrollerClientWidth < 200;
+            }));
+        };
+
+        EXPECT_LT([webView stringByEvaluatingJavaScript:iframeClientWidthScript].intValue, 200);
+        EXPECT_LT([webView stringByEvaluatingJavaScript:scrollerClientWidthScript].intValue, 200);
+        expectScrollbars(@"Legacy");
+
+        changeScrollerStyle(NSScrollerStyleOverlay);
+        expectScrollbars(@"Overlay");
+
+        changeScrollerStyle(NSScrollerStyleLegacy);
+        expectScrollbars(@"Legacy again");
+    }
+
+    // Put anything that observed the swizzled style back on the real one.
+    [NSNotificationCenter.defaultCenter postNotificationName:NSPreferredScrollerStyleDidChangeNotification object:nil];
+}
+
+// Elements that can't scroll aren't in their frame's scrollable areas, and with overlay scroll bars they have no scroll bars.
+TEST(ScrollerStyleChange, UpdatesElementsThatCannotScroll)
+{
+    {
+        scrollbarTestsScrollerStyle = NSScrollerStyleOverlay;
+        ClassMethodSwizzler swizzler(NSScroller.class, @selector(preferredScrollerStyle), reinterpret_cast<IMP>(scrollbarTestsPreferredScrollerStyle));
+
+        RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 400, 400)]);
+        [webView synchronouslyLoadHTMLString:@"<body style='margin: 0'>"
+            "<div id='scrollable' style='width: 200px; height: 200px; overflow-y: scroll'><div style='height: 2000px'></div></div>"
+            "<div id='notScrollable' style='width: 200px; height: 100px; overflow-y: scroll'><div id='content'></div></div></body>"];
+        [webView waitForNextPresentationUpdate];
+
+        auto clientWidth = [&](NSString *elementID) {
+            return [webView stringByEvaluatingJavaScript:[NSString stringWithFormat:@"document.getElementById('%@').clientWidth", elementID]].intValue;
+        };
+
+        auto changeScrollerStyle = [&](NSScrollerStyle style) {
+            bool isOverlay = style == NSScrollerStyleOverlay;
+            SCOPED_TRACE(isOverlay ? "Overlay" : "Legacy");
+            scrollbarTestsScrollerStyle = style;
+            [NSNotificationCenter.defaultCenter postNotificationName:NSPreferredScrollerStyleDidChangeNotification object:nil];
+            // The element that can scroll is in the scrollable areas, so it shows when the change has arrived.
+            EXPECT_TRUE(Util::waitFor([&] {
+                return isOverlay ? clientWidth(@"scrollable") == 200 : clientWidth(@"scrollable") < 200;
+            }));
+            if (isOverlay)
+                EXPECT_EQ(clientWidth(@"notScrollable"), 200);
+            else
+                EXPECT_LT(clientWidth(@"notScrollable"), 200);
+            EXPECT_EQ([webView stringByEvaluatingJavaScript:@"document.getElementById('content').getBoundingClientRect().width"].intValue, clientWidth(@"notScrollable"));
+        };
+
+        EXPECT_EQ(clientWidth(@"notScrollable"), 200);
+        changeScrollerStyle(NSScrollerStyleLegacy);
+        changeScrollerStyle(NSScrollerStyleOverlay);
+    }
+
+    // Put anything that observed the swizzled style back on the real one.
+    [NSNotificationCenter.defaultCenter postNotificationName:NSPreferredScrollerStyleDidChangeNotification object:nil];
+}
+
+static void collectScrollerStyles(CALayer *layer, Vector<NSInteger>& styles)
+{
+    // AppKit's scroller implementations draw the scroller layers that the UI process hosts, and are their delegates.
+    NSObject *delegate = (NSObject *)layer.delegate;
+    if ([delegate isKindOfClass:NSClassFromString(@"NSScrollerImp")])
+        styles.append([[delegate valueForKey:@"scrollerStyle"] integerValue]);
+
+    for (CALayer *sublayer in layer.sublayers)
+        collectScrollerStyles(sublayer, styles);
+}
+
+// The style of the scroll bars that the UI process draws for the web view, or -1 if they don't all have the same one.
+static NSInteger drawnScrollerStyle(TestWKWebView *webView)
+{
+    [webView waitForNextPresentationUpdate];
+    Vector<NSInteger> styles;
+    collectScrollerStyles(webView.layer, styles);
+    if (styles.isEmpty())
+        return -1;
+    for (auto style : styles) {
+        if (style != styles.first())
+            return -1;
+    }
+    return styles.first();
+}
+
+static void setScrollerStyleOverride(TestWKWebView *webView, NSNumber *scrollerStyle)
+{
+    __block bool done = false;
+    [webView _setScrollerStyleOverrideForTesting:scrollerStyle completionHandler:^{
+        done = true;
+    }];
+    Util::run(&done);
+}
+
+static int pageScrollbarWidth(TestWKWebView *webView)
+{
+    return [[webView stringByEvaluatingJavaScript:@"window.innerWidth - document.documentElement.clientWidth"] intValue];
+}
+
+TEST(ScrollbarTests, ScrollbarStyleOverrideIsPerPage)
+{
+    RetainPtr configuration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300) configuration:configuration]);
+    [configuration _setRelatedWebView:webView];
+    RetainPtr otherWebView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300) configuration:configuration]);
+    for (TestWKWebView *view : { webView.get(), otherWebView.get() }) {
+        [view synchronouslyLoadHTMLString:@"<body style='height: 2000px'></body>"];
+        [view waitForNextPresentationUpdate];
+    }
+    EXPECT_EQ([webView _webProcessIdentifier], [otherWebView _webProcessIdentifier]);
+
+    // TestWebKitAPI uses classic scroll bars.
+    EXPECT_EQ(drawnScrollerStyle(webView), NSScrollerStyleLegacy);
+    EXPECT_EQ(drawnScrollerStyle(otherWebView), NSScrollerStyleLegacy);
+
+    setScrollerStyleOverride(webView, @(NSScrollerStyleOverlay));
+    // Layers left from the replaced classic scrollers would make this -1.
+    EXPECT_EQ(drawnScrollerStyle(webView), NSScrollerStyleOverlay);
+    EXPECT_EQ(drawnScrollerStyle(otherWebView), NSScrollerStyleLegacy);
+    EXPECT_EQ(pageScrollbarWidth(webView), 0);
+    EXPECT_GT(pageScrollbarWidth(otherWebView), 0);
+
+    setScrollerStyleOverride(otherWebView, @(NSScrollerStyleOverlay));
+    setScrollerStyleOverride(webView, @(NSScrollerStyleLegacy));
+    EXPECT_EQ(drawnScrollerStyle(webView), NSScrollerStyleLegacy);
+    EXPECT_EQ(drawnScrollerStyle(otherWebView), NSScrollerStyleOverlay);
+    EXPECT_GT(pageScrollbarWidth(webView), 0);
+    EXPECT_EQ(pageScrollbarWidth(otherWebView), 0);
+
+    setScrollerStyleOverride(otherWebView, nil);
+    EXPECT_EQ(drawnScrollerStyle(otherWebView), NSScrollerStyleLegacy);
+    EXPECT_GT(pageScrollbarWidth(otherWebView), 0);
+}
+
+TEST(ScrollbarTests, SnapshotFollowsScrollbarStyleOverride)
+{
+    // Overlay page, classic system setting.
+    {
+        RetainPtr webView = frameScrollbarsWebView(false);
+        setScrollerStyleOverride(webView, @(NSScrollerStyleOverlay));
+        EXPECT_EQ(clientWidthOfPage(webView), 400);
+        EXPECT_EQ(clientWidthOfIFrame(webView), 200);
+
+        RetainPtr image = snapshotOfFrameScrollbars(webView, FrameScrollbarsSnapshot::ViewRect);
+        ASSERT_NOT_NULL(image.get());
+        CGImagePixelReader reader { image };
+        unsigned scale = reader.width() / 400;
+        EXPECT_GE(scale, 1u);
+        for (unsigned x = 185; x < 200; ++x)
+            EXPECT_WK_STREQ("rgb(0, 255, 0)", reader.cssColorAt(x * scale, 10 * scale));
+        for (unsigned x = 385; x < 400; ++x)
+            EXPECT_WK_STREQ("rgb(0, 255, 0)", reader.cssColorAt(x * scale, 10 * scale));
+    }
+
+    // Classic page, overlay system setting.
+    {
+        RetainPtr webView = frameScrollbarsWebView(true);
+        setScrollerStyleOverride(webView, @(NSScrollerStyleLegacy));
+        int pageClientWidth = clientWidthOfPage(webView);
+        int iframeClientWidth = clientWidthOfIFrame(webView);
+        EXPECT_LT(pageClientWidth, 400);
+        EXPECT_LT(iframeClientWidth, 200);
+
+        RetainPtr image = snapshotOfFrameScrollbars(webView, FrameScrollbarsSnapshot::ViewRect);
+        ASSERT_NOT_NULL(image.get());
+        CGImagePixelReader reader { image };
+        unsigned scale = reader.width() / 400;
+        EXPECT_GE(scale, 1u);
+        EXPECT_WK_STRNE("rgb(0, 255, 0)", reader.cssColorAt((iframeClientWidth + 200) / 2 * scale, 100 * scale));
+        EXPECT_WK_STRNE("rgb(0, 255, 0)", reader.cssColorAt((pageClientWidth + 400) / 2 * scale, 300 * scale));
+    }
+}
+
+static size_t layerCount(CALayer *layer)
+{
+    size_t count = 1;
+    for (CALayer *sublayer in layer.sublayers)
+        count += layerCount(sublayer);
+    return count;
+}
+
+TEST(ScrollbarTests, ScrollerLayersDoNotAccumulate)
+{
+    RetainPtr webView = adoptNS([[TestWKWebView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)]);
+    [webView synchronouslyLoadHTMLString:@"<div id=scroller style='width: 200px; height: 200px; overflow: scroll'><div style='width: 1000px; height: 1000px'></div></div>"];
+    EXPECT_EQ(drawnScrollerStyle(webView), NSScrollerStyleLegacy);
+    auto initialLayerCount = layerCount([webView layer]);
+
+    // Each change of the scrolling parameters replaces the scrollers that the UI process draws.
+    for (NSString *overscrollBehavior in @[ @"contain", @"auto", @"contain", @"auto" ]) {
+        [webView objectByEvaluatingJavaScript:[NSString stringWithFormat:@"scroller.style.overscrollBehavior = '%@'", overscrollBehavior]];
+        [webView waitForNextPresentationUpdate];
+        EXPECT_EQ(layerCount([webView layer]), initialLayerCount);
+    }
+}
 
 } // namespace TestWebKitAPI
 

@@ -42,14 +42,13 @@ class HTMLSlotElement;
 class MutationObserver;
 class Page;
 class ScriptExecutionContext;
-class SecurityOrigin;
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#window-event-loop
 class WindowEventLoop final : public EventLoop, public CanMakeCheckedPtr<WindowEventLoop> {
     WTF_MAKE_TZONE_ALLOCATED(WindowEventLoop);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(WindowEventLoop);
 public:
-    static Ref<WindowEventLoop> eventLoopForSecurityOrigin(const SecurityOrigin&);
+    static Ref<WindowEventLoop> eventLoopForAgentCluster(const String& agentClusterID);
 
     virtual ~WindowEventLoop();
 
@@ -59,25 +58,30 @@ public:
     HashSet<Ref<MutationObserver>>& suspendedMutationObservers() LIFETIME_BOUND { return m_suspendedObservers; }
     void removeMutationObserversForContext(ScriptExecutionContext&);
 
+    void addAssociatedContext(ScriptExecutionContext&) final;
+    void removeAssociatedContext(ScriptExecutionContext&) final;
+
     CustomElementQueue& backupElementQueue();
 
     void scheduleIdlePeriod();
-    void opportunisticallyRunIdleCallbacks(std::optional<MonotonicTime> deadline = std::nullopt);
+    void opportunisticallyRunIdleCallbacks(MonotonicTime deadline);
     MonotonicTime computeIdleDeadline();
 
     WEBCORE_EXPORT static void breakToAllowRenderingUpdate();
 
 private:
-    static Ref<WindowEventLoop> create(const String&);
+    NODELETE static Ref<WindowEventLoop> create(const String&);
     WindowEventLoop(const String&);
 
     void scheduleToRun() final;
     bool isContextThread() const final;
-    MicrotaskQueue& microtaskQueue() final;
+    MicrotaskQueue& microtaskQueue() LIFETIME_BOUND final;
 
     void startIdlePeriod(MonotonicTime);
+    bool hasPendingIdleCallbacks();
     bool shouldEndIdlePeriod();
     std::optional<MonotonicTime> nextScheduledWorkTime() const;
+    std::optional<MonotonicTime> earliestScheduledWorkTimeBefore(MonotonicTime) const;
     std::optional<MonotonicTime> nextRenderingTime() const;
     void didReachTimeToRun();
     void didFireIdleTimer();
@@ -87,7 +91,7 @@ private:
     String m_agentClusterKey;
     Timer m_timer;
     Timer m_idleTimer;
-    RefPtr<MicrotaskQueue> m_microtaskQueue;
+    const RefPtr<MicrotaskQueue> m_microtaskQueue;
     // Each task scheduled in event loop is associated with a document so that it can be suspened or stopped
     // when the associated document is suspened or stopped. This task group is used to schedule a task
     // which is not scheduled to a specific document, and should only be used when it's absolutely required.
@@ -99,11 +103,13 @@ private:
     HashSet<Ref<MutationObserver>> m_activeObservers;
     HashSet<Ref<MutationObserver>> m_suspendedObservers;
 
-    std::unique_ptr<CustomElementQueue> m_customElementQueue;
+    const std::unique_ptr<CustomElementQueue> m_customElementQueue;
     bool m_processingBackupElementQueue { false };
 
     MonotonicTime m_lastIdlePeriodStartTime;
     Seconds m_expectedIdleCallbackDuration { 4_ms };
+    bool m_firingIdleTimer { false };
+    mutable Markable<MonotonicTime> m_nextRenderingTimeCache;
 };
 
 } // namespace WebCore

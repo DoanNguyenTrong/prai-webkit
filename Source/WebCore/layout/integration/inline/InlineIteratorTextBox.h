@@ -27,14 +27,17 @@
 
 #include <WebCore/InlineIteratorBox.h>
 #include <WebCore/RenderText.h>
+#include <WebCore/TextRun.h>
 
-namespace WebCore {
+namespace WebCore::InlineIterator {
 
-namespace InlineIterator {
+class TextBoxIterator;
+
+enum class TextRunMode { Painting, Editing };
 
 class TextBox : public Box {
 public:
-    TextBox(PathVariant&&);
+    TextBox(const LayoutIntegration::InlineContent&, size_t boxIndex);
 
     bool hasHyphen() const;
     StringView originalText() const;
@@ -44,104 +47,108 @@ public:
     unsigned length() const;
 
     TextBoxSelectableRange selectableRange() const;
+    // The part of truncated text (see text-overflow) that is hidden.
+    std::optional<TextBoxSelectableRange> hiddenRange() const;
 
-    const FontCascade& fontCascade() const;
+    NODELETE const FontCascade& fontCascade() const;
 
-    inline TextRun textRun(TextRunMode = TextRunMode::Painting) const;
+    TextRun textRun(TextRunMode = TextRunMode::Painting) const;
+
+    // The content that is visible, with the run, the selectable range and the rect that measure it together: all of it,
+    // or only the visible part of truncated text (see text-overflow). In editing mode, the run leaves out the hyphen.
+    struct VisibleContent {
+        TextRun textRun;
+        TextBoxSelectableRange selectableRange;
+        FloatRect logicalRect; // Ignoring inline direction, like logicalRectIgnoringInlineDirection().
+    };
+    VisibleContent visibleContent(TextRunMode = TextRunMode::Painting) const;
 
     const RenderText& renderer() const { return downcast<RenderText>(Box::renderer()); }
 
-    // FIXME: Remove. For intermediate porting steps only.
-    const LegacyInlineTextBox* legacyInlineBox() const { return downcast<LegacyInlineTextBox>(Box::legacyInlineBox()); }
-
     // This returns the next text box generated for the same RenderText/Layout::InlineTextBox.
-    TextBoxIterator nextTextBox() const;
+    NODELETE TextBoxIterator nextTextBox() const;
 };
 
-class TextBoxIterator : public LeafBoxIterator {
+// Text boxes generated for one RenderText, in display order.
+class TextBoxIterator : public BasicBoxIterator<TextBoxIterator, TextBox, BoxFilter::SameLayoutBox> {
 public:
-    TextBoxIterator() = default;
-    TextBoxIterator(Box::PathVariant&&);
-    TextBoxIterator(const Box&);
+    using BasicBoxIterator::BasicBoxIterator;
 
-    TextBoxIterator& operator++() { return traverseNextTextBox(); }
-
-    const TextBox& operator*() const LIFETIME_BOUND { return get(); }
-    const TextBox* operator->() const LIFETIME_BOUND { return &get(); }
-
-    // This traverses to the next text box generated for the same RenderText/Layout::InlineTextBox.
-    TextBoxIterator& traverseNextTextBox();
-
-private:
-    BoxIterator& traverseLineRightwardOnLine() = delete;
-    BoxIterator& traverseLineLeftwardOnLine() = delete;
-    BoxIterator& traverseLineRightwardOnLineIgnoringLineBreak() = delete;
-    BoxIterator& traverseLineLeftwardOnLineIgnoringLineBreak() = delete;
-
-    const TextBox& get() const LIFETIME_BOUND { return downcast<TextBox>(m_box); }
+    TextBoxIterator& traverseNextTextBox() { return ++*this; }
 };
+
+using TextBoxRange = BoxRange<TextBoxIterator>;
 
 TextBoxIterator lineLeftmostTextBoxFor(const RenderText&);
-TextBoxIterator textBoxFor(const LegacyInlineTextBox*);
-TextBoxIterator textBoxFor(const LayoutIntegration::InlineContent&, const InlineDisplay::Box&);
-TextBoxIterator textBoxFor(const LayoutIntegration::InlineContent&, size_t boxIndex);
-BoxRange<TextBoxIterator> textBoxesFor(const RenderText&);
+TextBox textBoxFor(const LayoutIntegration::InlineContent&, const InlineDisplay::Box&);
+TextBox textBoxFor(const LayoutIntegration::InlineContent&, size_t boxIndex);
+
+TextBoxRange textBoxesFor(const RenderText&);
+
+inline TextBox::TextBox(const LayoutIntegration::InlineContent& inlineContent, size_t boxIndex)
+    : Box(inlineContent, boxIndex)
+{
+}
 
 inline bool TextBox::hasHyphen() const
 {
-    return WTF::switchOn(m_pathVariant, [](auto& path) {
-        return path.hasHyphen();
-    });
-}
-
-inline TextBox::TextBox(PathVariant&& path)
-    : Box(WTF::move(path))
-{
+    return displayBox().text().hasHyphen();
 }
 
 inline StringView TextBox::originalText() const
 {
-    return WTF::switchOn(m_pathVariant, [](auto& path) {
-        return path.originalText();
-    });
+    return displayBox().text().originalContent();
 }
 
 inline unsigned TextBox::start() const
 {
-    return WTF::switchOn(m_pathVariant, [](auto& path) {
-        return path.start();
-    });
+    return displayBox().text().start();
 }
 
 inline unsigned TextBox::end() const
 {
-    return WTF::switchOn(m_pathVariant, [](auto& path) {
-        return path.end();
-    });
+    return displayBox().text().end();
 }
 
 inline unsigned TextBox::length() const
 {
-    return WTF::switchOn(m_pathVariant, [](auto& path) {
-        return path.length();
-    });
+    return displayBox().text().length();
 }
 
 inline TextBoxSelectableRange TextBox::selectableRange() const
 {
-    return WTF::switchOn(m_pathVariant, [&](auto& path) {
-        return path.selectableRange();
-    });
+    auto& box = displayBox();
+    auto& textContent = box.text();
+    // Truncated text is rendered (and selected) as its visible part, without the hyphen, which is at the end of the content.
+    if (textContent.isPartiallyVisible())
+        return { start() + static_cast<unsigned>(textContent.visibleContentStart()), static_cast<unsigned>(textContent.visibleContentLength()) };
+    auto extraTrailingLength = [&] -> unsigned {
+        if (textContent.hasHyphen())
+            return protect(box.style())->hyphenString().length();
+        return 0;
+    };
+    return {
+        start(),
+        length(),
+        extraTrailingLength(),
+        box.isLineBreak()
+    };
 }
 
+inline std::optional<TextBoxSelectableRange> TextBox::hiddenRange() const
+{
+    auto& textContent = displayBox().text();
+    if (!textContent.isPartiallyVisible())
+        return { };
+    auto hiddenLength = length() - static_cast<unsigned>(textContent.visibleContentLength());
+    if (textContent.visibleContentStart())
+        return TextBoxSelectableRange { start(), hiddenLength };
+    return TextBoxSelectableRange { end() - hiddenLength, hiddenLength };
 }
+
 }
 
 SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::InlineIterator::TextBox)
 static bool isType(const WebCore::InlineIterator::Box& box) { return box.isText(); }
-SPECIALIZE_TYPE_TRAITS_END()
-
-SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::InlineIterator::TextBoxIterator)
-static bool isType(const WebCore::InlineIterator::BoxIterator& box) { return !box || box->isText(); }
 SPECIALIZE_TYPE_TRAITS_END()
 

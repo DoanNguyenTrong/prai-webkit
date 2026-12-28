@@ -1,0 +1,9 @@
+
+PASS this test runs in quirks mode
+PASS sanity check: a regular class selector matches case-insensitively in quirks mode
+PASS class="foo-bar" matches .foo-*, .FOO-* and .Foo-* in quirks mode
+PASS class="FOO-bar" matches .foo-*, .FOO-* and .Foo-* in quirks mode
+PASS case-insensitive matching in quirks mode does not change which class names a class prefix selector matches
+PASS querySelectorAll() with a class prefix selector matches case-insensitively in quirks mode
+PASS a class prefix selector in a style sheet matches case-insensitively in quirks mode
+

@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "common/SimpleMutex.h"
 #include "libANGLE/renderer/gl/DisplayGL.h"
 #include "libANGLE/renderer/gl/egl/egl_utils.h"
 
@@ -23,6 +24,33 @@ class FunctionsEGL;
 class FunctionsEGLDL;
 class RendererEGL;
 
+// DRM formats supported by the native display, lazily queried on first use.  ThreadSafeDisplayEGL
+// reaches this from eglQueryDmaBufFormatsEXT() and eglQueryDmaBufModifiersEXT() on any thread
+// without the display lock, so the formats are only accessible through these methods, which lock
+// mMutex.
+class DrmFormatCache final : angle::NonCopyable
+{
+  public:
+    DrmFormatCache()  = default;
+    ~DrmFormatCache() = default;
+
+    // Returns whether |format| is one of the formats.
+    bool contains(const FunctionsEGL *egl, EGLint format);
+    // Returns the number of formats in |numFormats|, and copies as many of them as fit to
+    // |formats|.
+    void query(const FunctionsEGL *egl, angle::Span<EGLint> formats, EGLint *numFormats);
+    // Drops the formats, so that they are queried again on next use.
+    void reset();
+
+  private:
+    // Queries the formats from |egl|, unless they are already cached.  mMutex must be held.
+    void ensureInitialized(const FunctionsEGL *egl);
+
+    angle::SimpleMutex mMutex;
+    std::vector<EGLint> mFormats;
+    bool mInitialized = false;
+};
+
 // The native EGL function table is loaded during DisplayEGL::initialize() and is immutable
 // afterwards, so creating sync objects out of it does not require the display lock.
 class ThreadSafeDisplayEGL : public ThreadSafeDisplayGL
@@ -31,10 +59,51 @@ class ThreadSafeDisplayEGL : public ThreadSafeDisplayGL
     ThreadSafeDisplayEGL()           = default;
     ~ThreadSafeDisplayEGL() override = default;
 
+    egl::Error makeCurrent(egl::Surface *drawSurface,
+                           egl::Surface *readSurface,
+                           gl::Context *context) override;
+    egl::Error beforeDestroyContext(const gl::Context *context) override;
+    egl::Error afterDestroyContext() override;
+
     EGLSyncImpl *createSync() override;
 
+    egl::Error validateImageClientBuffer(const gl::Context *context,
+                                         EGLenum target,
+                                         EGLClientBuffer clientBuffer,
+                                         const egl::AttributeMap &attribs) const override;
+
+    bool supportsDmaBufFormat(EGLint format) override;
+    egl::Error queryDmaBufFormats(angle::Span<EGLint> formats, EGLint *numFormats) override;
+    egl::Error queryDmaBufModifiers(EGLint format,
+                                    EGLint maxModifiers,
+                                    EGLuint64KHR *modifiers,
+                                    EGLBoolean *externalOnly,
+                                    EGLint *numModifiers) override;
+
   protected:
-    FunctionsEGLDL *mEGL = nullptr;
+    struct CurrentNativeContext
+    {
+        EGLSurface surface = EGL_NO_SURFACE;
+        EGLContext context = EGL_NO_CONTEXT;
+        // True if the current context is an external context.  In that case, |context| is the
+        // application's native context, which ANGLE never makes current itself, and |surface| is
+        // unset, since ANGLE does not know the application's native surfaces.
+        bool isExternalContext = false;
+        bool needsRestore      = false;
+    };
+    angle::SimpleMutex mCurrentNativeContextsMutex;
+    angle::HashMap<uint64_t, CurrentNativeContext> mCurrentNativeContexts;
+
+    FunctionsEGLDL *mEGL    = nullptr;
+    EGLSurface mMockPbuffer = EGL_NO_SURFACE;
+
+    // Only written in DisplayEGL::initialize(), so it can be read without a lock.  If true, DMA-buf
+    // formats and modifiers are not queried from the native display.
+    bool mNoOpDmaBufImportModifiers = false;
+    DrmFormatCache mDrmFormats;
+
+  private:
+    egl::Error makeCurrentSurfaceless(gl::Context *context) override;
 };
 
 class DisplayEGL : public DisplayGL, public ThreadSafeDisplayEGL
@@ -85,11 +154,6 @@ class DisplayEGL : public DisplayGL, public ThreadSafeDisplayEGL
     egl::Error waitClient(const gl::Context *context) override;
     egl::Error waitNative(const gl::Context *context, EGLint engine) override;
 
-    egl::Error makeCurrent(egl::Display *display,
-                           egl::Surface *drawSurface,
-                           egl::Surface *readSurface,
-                           gl::Context *context) override;
-
     gl::Version getMaxSupportedESVersion() const override;
 
     void initializeFrontendFeatures(angle::FrontendFeatures *features) const override;
@@ -97,11 +161,6 @@ class DisplayEGL : public DisplayGL, public ThreadSafeDisplayEGL
     void populateFeatureList(angle::FeatureList *features) override;
 
     RendererGL *getRenderer() const override;
-
-    egl::Error validateImageClientBuffer(const gl::Context *context,
-                                         EGLenum target,
-                                         EGLClientBuffer clientBuffer,
-                                         const egl::AttributeMap &attribs) const override;
 
     ExternalImageSiblingImpl *createExternalImageSibling(const gl::Context *context,
                                                          EGLenum target,
@@ -111,14 +170,6 @@ class DisplayEGL : public DisplayGL, public ThreadSafeDisplayEGL
     const FunctionsEGL *getFunctionsEGL() const;
 
     DeviceImpl *createDevice() override;
-
-    bool supportsDmaBufFormat(EGLint format) override;
-    egl::Error queryDmaBufFormats(EGLint maxFormats, EGLint *formats, EGLint *numFormats) override;
-    egl::Error queryDmaBufModifiers(EGLint format,
-                                    EGLint maxModifiers,
-                                    EGLuint64KHR *modifiers,
-                                    EGLBoolean *externalOnly,
-                                    EGLint *numModifiers) override;
 
     ThreadSafeDisplayImpl *getThreadSafeDisplayImpl() override { return this; }
 
@@ -138,8 +189,6 @@ class DisplayEGL : public DisplayGL, public ThreadSafeDisplayEGL
                               bool makeNewContextCurrent,
                               bool isExternalContext,
                               std::shared_ptr<RendererEGL> *outRenderer);
-
-    egl::Error makeCurrentSurfaceless(gl::Context *context) override;
 
     template <typename T>
     void getConfigAttrib(EGLConfig config, EGLint attribute, T *value) const;
@@ -163,16 +212,6 @@ class DisplayEGL : public DisplayGL, public ThreadSafeDisplayEGL
     egl::AttributeMap mDisplayAttributes;
     std::vector<EGLint> mConfigAttribList;
 
-    struct CurrentNativeContext
-    {
-        EGLSurface surface = EGL_NO_SURFACE;
-        EGLContext context = EGL_NO_CONTEXT;
-        // True if the current context is an external context. and both surface and context will be
-        // unset when an external context is current.
-        bool isExternalContext = false;
-    };
-    angle::HashMap<uint64_t, CurrentNativeContext> mCurrentNativeContexts;
-
     void generateCaps(egl::Caps *outCaps) const override;
 
     std::map<EGLint, EGLint> mConfigIds;
@@ -183,13 +222,7 @@ class DisplayEGL : public DisplayGL, public ThreadSafeDisplayEGL
     bool mSupportsSurfaceless      = false;
     bool mSupportsNoConfigContexts = false;
 
-    EGLSurface mMockPbuffer = EGL_NO_SURFACE;
-
-    // Supported DRM formats
     bool mSupportsDmaBufImportModifiers = false;
-    bool mNoOpDmaBufImportModifiers     = false;
-    std::vector<EGLint> mDrmFormats;
-    bool mDrmFormatsInitialized = false;
 };
 
 }  // namespace rx

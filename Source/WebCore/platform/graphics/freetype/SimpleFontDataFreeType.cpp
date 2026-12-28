@@ -104,10 +104,15 @@ static float heightOfCharacter(cairo_scaled_font_t* scaledFont, const char* char
     return narrowPrecisionToFloat(orientation == FontOrientation::Horizontal ? textExtents.height : textExtents.width);
 }
 
-void Font::platformInit()
+void FontBase::platformInit()
 {
     if (!m_platformData.size())
         return;
+
+    if (m_platformData.isColorBitmapFont())
+        m_emojiType = AllEmojiGlyphs { };
+    else
+        m_emojiType = NoEmojiGlyphs { };
 
     ASSERT(m_platformData.scaledFont());
     // Temporarily create a clone that doesn't have metrics hinting in order to avoid incorrect
@@ -207,6 +212,7 @@ RefPtr<Font> Font::platformCreateScaledFont(const FontDescription& fontDescripti
         m_platformData.syntheticBold(),
         m_platformData.syntheticOblique(),
         fontDescription.orientation(),
+        m_platformData.metricsOverrides(),
         m_platformData.customPlatformData()),
         origin(), IsInterstitial::No);
 }
@@ -221,20 +227,6 @@ RefPtr<Font> Font::platformCreateHalfWidthFont() const
 void Font::determinePitch()
 {
     m_treatAsFixedPitch = m_platformData.isFixedPitch();
-}
-
-bool Font::variantCapsSupportedForSynthesis(FontVariantCaps fontVariantCaps) const
-{
-    switch (fontVariantCaps) {
-    case FontVariantCaps::Small:
-    case FontVariantCaps::Petite:
-    case FontVariantCaps::AllSmall:
-    case FontVariantCaps::AllPetite:
-        return false;
-    default:
-        // Synthesis only supports the variant-caps values listed above.
-        return true;
-    }
 }
 
 bool Font::platformSupportsCodePoint(char32_t character, std::optional<char32_t> variation) const

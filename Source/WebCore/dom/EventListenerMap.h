@@ -60,25 +60,22 @@ using EventListenerVector = Vector<Ref<RegisteredEventListener>, 1, CrashOnOverf
 
 class EventListenerMap {
 public:
-    WEBCORE_EXPORT EventListenerMap();
+    NODELETE WEBCORE_EXPORT EventListenerMap();
 
     bool isEmpty() const { return m_entries.isEmpty(); }
+    auto begin() const { return m_entries.begin(); }
+    auto end() const { return m_entries.end(); }
     bool contains(const AtomString& eventType) const { return find(eventType); }
-    bool NODELETE containsCapturing(const AtomString& eventType) const;
-    bool NODELETE containsActive(const AtomString& eventType) const;
+    NODELETE bool containsCapturing(const AtomString& eventType) const;
+    NODELETE bool containsActive(const AtomString& eventType) const;
 
     void clear();
-    void clearEntriesForTearDown()
-    {
-        releaseAssertOrSetThreadUID();
-        Locker locker { m_lock };
-        m_entries.clear();
-    }
+    void clearEntriesForTearDown(const EventTarget& owner);
 
     void replacePreservingOptions(const AtomString& eventType, EventListener& oldListener, Ref<EventListener>&& newListener, bool useCapture = false);
-    bool add(const AtomString& eventType, Ref<EventListener>&&, const RegisteredEventListener::Options&);
+    RefPtr<RegisteredEventListener> add(const AtomString& eventType, Ref<EventListener>&&, const RegisteredEventListener::Options&);
     bool remove(const AtomString& eventType, EventListener&, bool useCapture);
-    WEBCORE_EXPORT EventListenerVector* NODELETE find(const AtomString& eventType);
+    NODELETE WEBCORE_EXPORT EventListenerVector* find(const AtomString& eventType);
     const EventListenerVector* find(const AtomString& eventType) const { return const_cast<EventListenerMap*>(this)->find(eventType); }
     Vector<AtomString> eventTypes() const;
 
@@ -140,9 +137,11 @@ template<typename Visitor>
 void EventListenerMap::visitJSEventListenersInGCThread(Visitor& visitor)
 {
     Locker locker { m_lock };
+    // Why required: this runs on a GC thread, so it can't take a ref, because the object's refcounting isn't thread-safe.
+    // Why safe: m_lock is held and guards writes, so the RefPtr can't be destroyed or reassigned.
     for (auto& entry : m_entries) {
         for (auto& eventListener : entry.second)
-            eventListener->callback().visitJSFunctionInGCThread(visitor);
+            SUPPRESS_UNCOUNTED_ARG eventListener->callback().visitJSFunctionInGCThread(visitor);
     }
 }
 

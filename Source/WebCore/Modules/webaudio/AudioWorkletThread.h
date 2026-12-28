@@ -45,13 +45,13 @@ public:
     }
     ~AudioWorkletThread();
 
-    AudioWorkletGlobalScope* NODELETE globalScope() const;
+    NODELETE AudioWorkletGlobalScope* globalScope() const;
 
     void clearProxies() final;
 
     // WorkerOrWorkletThread.
-    WorkerLoaderProxy* NODELETE workerLoaderProxy() const final;
-    WorkerDebuggerProxy* NODELETE workerDebuggerProxy() const final;
+    NODELETE WorkerLoaderProxy* workerLoaderProxy() const final;
+    NODELETE WorkerDebuggerProxy* workerDebuggerProxy() const final;
 
     RefPtr<AudioWorkletMessagingProxy> messagingProxy() const;
 

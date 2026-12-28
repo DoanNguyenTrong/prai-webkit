@@ -25,23 +25,14 @@
 
 #pragma once
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
-#include <optional>
-#include <wtf/Vector.h>
-#include <wtf/text/WTFString.h>
+#include <WebCore/WebGPUCppAPI.h>
 
 namespace WebKit::WebGPU {
 
-struct ColorDict {
-    double r { 0 };
-    double g { 0 };
-    double b { 0 };
-    double a { 0 };
-};
-
-using Color = Variant<Vector<double>, ColorDict>;
+using Color = ::WebGPU::Color;
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

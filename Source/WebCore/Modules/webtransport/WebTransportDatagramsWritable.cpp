@@ -36,8 +36,9 @@
 
 namespace WebCore {
 
-ExceptionOr<Ref<WebTransportDatagramsWritable>> WebTransportDatagramsWritable::create(ScriptExecutionContext& context, RefPtr<WebTransport>&& transport, WebTransportSendOptions&& options)
+ExceptionOr<Ref<WebTransportDatagramsWritable>> WebTransportDatagramsWritable::create(ScriptExecutionContext& context, RefPtr<WebTransport>&& transportMoveIn, WebTransportSendOptions&& options)
 {
+    const RefPtr transport = WTF::move(transportMoveIn);
     RefPtr sendGroup = options.sendGroup;
     if (sendGroup && sendGroup->transport().get() != transport.get())
         return Exception { ExceptionCode::InvalidStateError };
@@ -49,7 +50,8 @@ ExceptionOr<Ref<WebTransportDatagramsWritable>> WebTransportDatagramsWritable::c
     }
     auto& domGlobalObject = *downcast<JSDOMGlobalObject>(globalObject);
 
-    Ref datagramSink = DatagramSink::create(transport ? transport->session().get() : nullptr);
+    // FIXME: Reject if transport is nullptr and pass a reference instead of a pointer here.
+    Ref datagramSink = DatagramSink::create(transport.get());
     auto internal = createInternalWritableStream(domGlobalObject, datagramSink.copyRef());
     if (internal.hasException())
         return internal.releaseException();

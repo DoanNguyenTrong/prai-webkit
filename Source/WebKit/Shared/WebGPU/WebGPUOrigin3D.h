@@ -25,22 +25,14 @@
 
 #pragma once
 
-#if ENABLE(GPU_PROCESS)
+#if ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)
 
-#include <WebCore/WebGPUIntegralTypes.h>
-#include <optional>
-#include <wtf/Vector.h>
+#include <WebCore/WebGPUCppAPI.h>
 
 namespace WebKit::WebGPU {
 
-struct Origin3DDict {
-    WebCore::WebGPU::IntegerCoordinate x { 0 };
-    WebCore::WebGPU::IntegerCoordinate y { 0 };
-    WebCore::WebGPU::IntegerCoordinate z { 0 };
-};
-
-using Origin3D = Variant<Vector<WebCore::WebGPU::IntegerCoordinate>, Origin3DDict>;
+using Origin3D = ::WebGPU::Origin3D;
 
 } // namespace WebKit::WebGPU
 
-#endif // ENABLE(GPU_PROCESS)
+#endif // ENABLE(GPU_PROCESS) && ENABLE(WEBGPU)

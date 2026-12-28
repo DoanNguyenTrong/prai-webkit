@@ -49,12 +49,12 @@ namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(NavigationHistoryEntry);
 
-NavigationHistoryEntry::NavigationHistoryEntry(Navigation& navigation, const DocumentState& originalDocumentState, Ref<HistoryItem>&& historyItem, String urlString, RefPtr<SerializedScriptValue>&& state, WTF::UUID id)
+NavigationHistoryEntry::NavigationHistoryEntry(Navigation& navigation, const DocumentState& originalDocumentState, Ref<HistoryItem>&& historyItem, const String& urlString, RefPtr<SerializedScriptValue>&& state, WTF::UUID id)
     : ActiveDOMObject(protect(navigation.scriptExecutionContext()).get())
     , m_navigation(navigation)
     , m_urlString(urlString)
     , m_id(id)
-    , m_state(state)
+    , m_state(WTF::move(state))
     , m_associatedHistoryItem(WTF::move(historyItem))
     , m_originalDocumentState(originalDocumentState)
 {
@@ -98,30 +98,34 @@ void NavigationHistoryEntry::eventListenersDidChange()
 const String& NavigationHistoryEntry::url() const
 {
     RefPtr document = dynamicDowncast<Document>(scriptExecutionContext());
+    // https://html.spec.whatwg.org/#dom-navigationhistoryentry-url (Step 2)
     if (!document || !document->isFullyActive())
-        return nullString();
+        return emptyString();
     // https://html.spec.whatwg.org/#dom-navigationhistoryentry-url (Step 4)
     if (document->identifier() != m_originalDocumentState.identifier && (m_originalDocumentState.referrerPolicy == ReferrerPolicy::NoReferrer || m_originalDocumentState.referrerPolicy == ReferrerPolicy::Origin))
         return nullString();
     return m_urlString;
 }
 
+// https://html.spec.whatwg.org/#concept-navigationhistoryentry-key
 String NavigationHistoryEntry::key() const
 {
     RefPtr document = dynamicDowncast<Document>(scriptExecutionContext());
     if (!document || !document->isFullyActive())
-        return nullString();
+        return emptyString();
     return m_associatedHistoryItem->navigationAPIKey().toString();
 }
 
+// https://html.spec.whatwg.org/#concept-navigationhistoryentry-id
 String NavigationHistoryEntry::id() const
 {
     RefPtr document = dynamicDowncast<Document>(scriptExecutionContext());
     if (!document || !document->isFullyActive())
-        return nullString();
+        return emptyString();
     return m_id.toString();
 }
 
+// https://html.spec.whatwg.org/#concept-navigationhistoryentry-index
 uint64_t NavigationHistoryEntry::index() const
 {
     RefPtr document = dynamicDowncast<Document>(scriptExecutionContext());

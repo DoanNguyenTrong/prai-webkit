@@ -81,11 +81,11 @@ auto InlineStylePropertyMap::entries(ScriptExecutionContext* context) const -> V
     if (!inlineStyle)
         return { };
 
-    auto& document = downcast<Document>(*context);
+    Ref document = downcast<Document>(*context);
     return map(*inlineStyle, [&document](auto propertyReference) {
         return StylePropertyMapEntry {
             propertyReference.cssName(),
-            propertyReference.id() == CSSPropertyCustom
+            propertyReference.id() == CSSPropertyID::Custom
                 ? reifyValueToVector(document, RefPtr<CSSValue> { propertyReference.value() }, AtomString { propertyReference.cssName() })
                 : reifyValueToVector(document, RefPtr<CSSValue> { propertyReference.value() }, propertyReference.id()),
         };
@@ -113,8 +113,9 @@ bool InlineStylePropertyMap::setShorthandProperty(CSSPropertyID propertyID, cons
     return !didFailParsing;
 }
 
-bool InlineStylePropertyMap::setProperty(CSSPropertyID propertyID, Ref<CSSValue>&& value)
+bool InlineStylePropertyMap::setProperty(CSSPropertyID propertyID, Ref<CSSValue>&& valueMoveIn)
 {
+    Ref value = WTF::move(valueMoveIn);
     if (!m_element)
         return false;
     StyleAttributeMutationScope mutationScope { m_element.get() };

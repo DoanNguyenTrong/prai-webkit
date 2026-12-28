@@ -50,7 +50,7 @@ class AudioSampleDataSource : public ThreadSafeRefCounted<AudioSampleDataSource,
 #endif
     {
 public:
-    static Ref<AudioSampleDataSource> create(size_t, LoggerHelper&, size_t waitToStartForPushCount = 2);
+    NODELETE static Ref<AudioSampleDataSource> create(size_t, LoggerHelper&, size_t waitToStartForPushCount = 2);
 
     ~AudioSampleDataSource();
 
@@ -64,7 +64,7 @@ public:
     enum PullMode { Copy, Mix };
     bool pullSamples(AudioBufferList&, size_t, uint64_t, double, PullMode);
 
-    bool pullAvailableSamplesAsChunks(AudioBufferList&, size_t frameCount, uint64_t timeStamp, Function<void()>&&);
+    bool pullAvailableSamplesAsChunks(AudioBufferList&, size_t frameCount, uint64_t timeStamp, NOESCAPE const Function<void()>&);
     bool pullAvailableSampleChunk(AudioBufferList&, size_t frameCount, uint64_t timeStamp, PullMode);
 
     void setVolume(float volume) { m_volume = volume; }
@@ -126,6 +126,7 @@ private:
     bool m_shouldComputeOutputSampleOffset { true };
 
     uint64_t m_readCount { 0 };
+    uint64_t m_lastReadFrame { 0 };
     enum { NoSeek = std::numeric_limits<uint64_t>::max() };
     std::atomic<uint64_t> m_seekTo { NoSeek };
 

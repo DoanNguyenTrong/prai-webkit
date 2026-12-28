@@ -10,17 +10,19 @@ Do NOT modify or remove this file.
 ------------------------------------------------------------------------
 Properties requiring vendor prefixes:
 None
-Property values requiring vendor prefixes:
-None
 ------------------------------------------------------------------------
 List of files:
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/WEB_FEATURES.yml
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/conditional-processing-never-rendered-resources-expected.svg
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/conditional-processing-never-rendered-resources.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/currentScale-change-repaint-expected.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/currentScale-change-repaint.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/currentScale-expected.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/currentScale.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/gradient-in-symbol-expected.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/gradient-in-symbol.svg
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/image-symbol-expected.svg
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/image-symbol.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/inner-svg-css-transform-expected.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/inner-svg-css-transform.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/inner-svg-rotate-transform-expected.svg
@@ -31,7 +33,13 @@ List of files:
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/inner-svg-transform.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/nested-svg-through-display-contents-expected.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/nested-svg-through-display-contents.svg
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/outer-svg-css-transform-in-html-scale-expected.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/outer-svg-css-transform-in-html-scale.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/outer-svg-transform-expected.svg
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/outer-svg-transform-in-html-expected.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/outer-svg-transform-in-html-scale-expected.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/outer-svg-transform-in-html-scale.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/outer-svg-transform-in-html.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/outer-svg-transform.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/requiredextensions-empty-string-expected.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/requiredextensions-empty-string.svg
@@ -56,9 +64,7 @@ List of files:
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-data-url.tentative.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-encoding-expected.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-encoding.svg
-/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-event-handler-no-loss-of-events-expected.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-event-handler-no-loss-of-events-ref.html
-/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-event-handler-no-loss-of-events.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-external-html-resource-expected.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-external-html-resource-with-content-type-svg-expected.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-external-html-resource-with-content-type-svg.html
@@ -79,8 +85,15 @@ List of files:
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-external-resource-with-revalidation.tentative.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-external-svg-resource-no-fragment-id-expected.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-external-svg-resource-no-fragment-id.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-external-then-data-url-href-expected.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-external-then-data-url-href.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-external-use-expected.svg
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-external-use.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-foreignObject-expected.html
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-foreignObject.html
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-image-href-mutating-expected.svg
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-image-href-mutating-expected.svg
+/LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-image-href-mutating.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-inheritance-001-expected.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-inheritance-001.svg
 /LayoutTests/imported/w3c/web-platform-tests/svg/struct/reftests/use-inheritance-nth-child-of-expected.svg

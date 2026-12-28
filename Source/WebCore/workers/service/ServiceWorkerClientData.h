@@ -57,9 +57,7 @@ struct ServiceWorkerClientData {
     bool isFocused { false };
     uint64_t focusOrder { 0 };
     Vector<String> ancestorOrigins;
-
-    WEBCORE_EXPORT ServiceWorkerClientData isolatedCopy() const &;
-    WEBCORE_EXPORT ServiceWorkerClientData isolatedCopy() &&;
+    std::optional<bool> globalPrivacyControlEnabled;
 
     WEBCORE_EXPORT static ServiceWorkerClientData from(ScriptExecutionContext&);
 };
@@ -67,3 +65,5 @@ struct ServiceWorkerClientData {
 using ServiceWorkerClientsMatchAllCallback = CompletionHandler<void(Vector<ServiceWorkerClientData>&&)>;
 
 } // namespace WebCore
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::ServiceWorkerClientData> = true;

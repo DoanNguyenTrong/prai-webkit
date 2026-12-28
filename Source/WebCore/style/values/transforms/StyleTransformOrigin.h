@@ -27,12 +27,11 @@
 #include <WebCore/StylePosition.h>
 #include <WebCore/StylePrimitiveNumeric.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 using TransformOriginX = PositionX;
 using TransformOriginY = PositionY;
-using TransformOriginZ = Length<CSS::AllUnzoomed>;
+using TransformOriginZ = Length<>;
 using TransformOriginXY = Position;
 
 // https://www.w3.org/TR/css-transforms-1/#propdef-transform-origin
@@ -51,7 +50,7 @@ struct TransformOrigin {
     bool operator==(const TransformOrigin&) const = default;
 };
 
-template<size_t I> const auto& get(const TransformOrigin& value)
+template<size_t I> const auto& get(const TransformOrigin& value LIFETIME_BOUND)
 {
     if constexpr (!I)
         return value.x;
@@ -61,7 +60,6 @@ template<size_t I> const auto& get(const TransformOrigin& value)
         return value.z;
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style
 
 DEFINE_SPACE_SEPARATED_TUPLE_LIKE_CONFORMANCE(WebCore::Style::TransformOrigin, 3);

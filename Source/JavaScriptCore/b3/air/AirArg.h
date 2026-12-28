@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2015-2019 Apple Inc. All rights reserved.
+ * Copyright (C) 2026 Igalia S.L.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -41,7 +42,7 @@
 IGNORE_RETURN_TYPE_WARNINGS_BEGIN
 #endif
 
-namespace JSC { namespace B3 {
+namespace JSC::B3 {
 
 class Value;
 
@@ -336,7 +337,7 @@ public:
     }
     
     template<typename Func>
-    static void forEachPhase(Timing timing, const Func& func)
+    static void forEachPhase(Timing timing, NOESCAPE const Func& func)
     {
         if (activeAt(timing, Early))
             func(Early);
@@ -345,7 +346,7 @@ public:
     }
     
     template<typename Func>
-    static void forEachPhase(Role role, const Func& func)
+    static void forEachPhase(Role role, NOESCAPE const Func& func)
     {
         if (activeAt(role, Early))
             func(Early);
@@ -519,8 +520,6 @@ public:
 
     static Arg imm(int64_t value)
     {
-        if constexpr (is32Bit())
-            RELEASE_ASSERT((Fits<int64_t, Wide32>::check(value) || Fits<uint64_t, Wide32>::check(value)));
         Arg result;
         result.m_kind = Imm;
         result.m_value = value;
@@ -529,8 +528,6 @@ public:
 
     static Arg bigImm(int64_t value)
     {
-        if constexpr (is32Bit())
-            RELEASE_ASSERT((Fits<int64_t, Wide32>::check(value) || Fits<uint64_t, Wide32>::check(value)));
         Arg result;
         result.m_kind = BigImm;
         result.m_value = value;
@@ -549,8 +546,6 @@ public:
 
     static Arg bitImm(int64_t value)
     {
-        if constexpr (is32Bit())
-            RELEASE_ASSERT((Fits<int64_t, Wide32>::check(value)));
         Arg result;
         result.m_kind = BitImm;
         result.m_value = value;
@@ -559,8 +554,6 @@ public:
 
     static Arg bitImm64(int64_t value)
     {
-        if constexpr (is32Bit())
-            UNREACHABLE_FOR_PLATFORM();
         Arg result;
         result.m_kind = BitImm64;
         result.m_value = value;
@@ -569,8 +562,6 @@ public:
 
     static Arg fpImm32(int64_t value)
     {
-        if constexpr (is32Bit())
-            RELEASE_ASSERT((Fits<int64_t, Wide32>::check(value)));
         Arg result;
         result.m_kind = FPImm32;
         result.m_value = value;
@@ -579,8 +570,6 @@ public:
 
     static Arg fpImm64(int64_t value)
     {
-        if constexpr (is32Bit())
-            UNREACHABLE_FOR_PLATFORM();
         Arg result;
         result.m_kind = FPImm64;
         result.m_value = value;
@@ -589,8 +578,6 @@ public:
 
     static Arg fpImm128(v128_t value)
     {
-        if constexpr (is32Bit())
-            UNREACHABLE_FOR_PLATFORM();
         Arg result;
         result.m_kind = FPImm128;
         result.m_value = value.u64x2[0];
@@ -667,13 +654,13 @@ public:
     {
         switch (scale) {
         case 1:
-            if (isX86() || isARM64() || isARM_THUMB2())
+            if (isX86() || isARM64())
                 return true;
             return false;
         case 2:
         case 4:
         case 8:
-            if (isX86() || isARM_THUMB2())
+            if (isX86())
                 return true;
             if (isARM64()) {
                 if (!width)
@@ -963,7 +950,7 @@ public:
     // - the Addr kind with the base being either SP or FP
     // Callers of this function are allowed to expect that if it returns true, then it must be one of
     // these easy-to-recognize kinds. So, making this function recognize more kinds could break things.
-    bool NODELETE isStackMemory() const;
+    NODELETE bool isStackMemory() const;
 
     bool isRelCond() const
     {
@@ -1031,7 +1018,7 @@ public:
     }
 
     template<typename T>
-    bool NODELETE isRepresentableAs() const
+    NODELETE bool isRepresentableAs() const
     {
         return WTF::isRepresentableAs<T>(value());
     }
@@ -1292,10 +1279,10 @@ public:
         ASSERT_NOT_REACHED();
     }
 
-    bool NODELETE canRepresent(Type) const;
+    NODELETE bool canRepresent(Type) const;
     bool canRepresent(Value* value) const;
 
-    bool NODELETE isCompatibleBank(const Arg& other) const;
+    NODELETE bool isCompatibleBank(const Arg& other) const;
 
     bool isGPR() const
     {
@@ -1354,8 +1341,6 @@ public:
                 return isUInt12(shifted) || isUInt12(toTwosComplement(shifted));
             return false;
         }
-        if (isARM_THUMB2())
-            return isValidARMThumb2Immediate(value);
         return false;
     }
 
@@ -1365,8 +1350,6 @@ public:
             return WTF::isRepresentableAs<int32_t>(value);
         if (isARM64())
             return ARM64LogicalImmediate::create32(value).isValid();
-        if (isARM_THUMB2())
-            return isValidARMThumb2Immediate(value);
         return false;
     }
 
@@ -1476,17 +1459,16 @@ public:
         if (!isARM64() && !isX86_64())
             return false;
 
+        uint64_t u64 = static_cast<uint64_t>(value);
+
 #if CPU(ARM64)
         if (ARM64Assembler::canEncodeFPImm<64>(value))
             return true;
 
-        uint64_t u64 = static_cast<uint64_t>(value);
         if (ARM64FPImmediate::create64(u64).isValid())
             return true;
 
 #elif CPU(X86_64)
-        uint64_t u64 = static_cast<uint64_t>(value);
-
         if (u64 == 0xFFFFFFFFFFFFFFFFULL)
             return true;
 
@@ -1522,9 +1504,7 @@ public:
     template<IsLegalOffset Int>
     static bool isValidAddrForm(Air::Opcode opcode, Int offset, std::optional<Width> width = std::nullopt)
     {
-#if !CPU(ARM_THUMB2)
         UNUSED_PARAM(opcode);
-#endif
         if (isX86())
             return true;
 
@@ -1549,26 +1529,11 @@ public:
             }
         }
 
-#if CPU(ARM_THUMB2)
-        switch (opcode) {
-        case Move:
-        case Move32:
-            return MacroAssemblerARMv7::BoundsNonDoubleWordOffset::within(offset);
-        case MoveDouble:
-        case MoveFloat:
-            if constexpr (!std::is_signed_v<Int>)
-                return !((offset & 3) || (offset > (255 * 4)));
-            else
-                return !((offset & 3) || (offset > (255 * 4)) || (static_cast<typename std::make_signed<Int>::type>(offset) < -(255 * 4)));
-        default:
-            return false;
-        }
-#endif
         return false;
     }
 
     template<IsLegalOffset Int>
-    static bool isValidIndexForm(Air::Opcode opcode, unsigned scale, Int offset, std::optional<Width> width = std::nullopt)
+    static bool isValidIndexForm(unsigned scale, Int offset, std::optional<Width> width = std::nullopt)
     {
         if (!isValidScale(scale, width))
             return false;
@@ -1576,15 +1541,6 @@ public:
             return true;
         if (isARM64())
             return !offset;
-        if (isARM_THUMB2()) {
-            switch (opcode) {
-            case MoveFloat:
-            case MoveDouble:
-                return false;
-            default:
-                return !offset;
-            }
-        }
         return false;
     }
 
@@ -1630,7 +1586,7 @@ public:
         case CallArg:
             return isValidAddrForm(opcode, offset(), width);
         case Index:
-            return isValidIndexForm(opcode, scale(), offset(), width);
+            return isValidIndexForm(scale(), offset(), width);
         case PreIndex:
         case PostIndex:
             return isValidIncrementIndexForm(offset());
@@ -1646,7 +1602,7 @@ public:
     }
 
     template<typename Functor>
-    void forEachTmpFast(const Functor& functor)
+    void forEachTmpFast(NOESCAPE const Functor& functor)
     {
         switch (m_kind) {
         case Tmp:
@@ -1675,10 +1631,10 @@ public:
     Thing as() const;
 
     template<typename Thing, typename Functor>
-    void forEachFast(const Functor&);
+    void forEachFast(NOESCAPE const Functor&);
 
     template<typename Thing, typename Functor>
-    void forEach(Role, Bank, Width, const Functor&);
+    void forEach(Role, Bank, Width, NOESCAPE const Functor&);
 
     // This is smart enough to know that an address arg in a Def or UseDef rule will use its
     // tmps and never def them. For example, this:
@@ -1687,7 +1643,7 @@ public:
     //
     // This defs (%rcx) but uses %rcx.
     template<typename Functor>
-    void forEachTmp(Role argRole, Bank argBank, Width argWidth, const Functor& functor)
+    void forEachTmp(Role argRole, Bank argBank, Width argWidth, NOESCAPE const Functor& functor)
     {
         switch (m_kind) {
         case Tmp:
@@ -1720,16 +1676,12 @@ public:
 
     MacroAssembler::TrustedImm64 asTrustedImm64() const
     {
-        if constexpr (is32Bit())
-            UNREACHABLE_FOR_PLATFORM();
         ASSERT(isBigImm() || isBitImm64() || isFPImm64());
         return MacroAssembler::TrustedImm64(value());
     }
 
     v128_t asV128() const
     {
-        if constexpr (is32Bit())
-            UNREACHABLE_FOR_PLATFORM();
         ASSERT(isFPImm128());
         return v128_t(m_value, m_value);
     }
@@ -1737,10 +1689,7 @@ public:
     decltype(auto) asTrustedBigImm() const
     {
         ASSERT(isBigImm());
-        if constexpr (is32Bit())
-            return MacroAssembler::TrustedImm32(value());
-        else
-            return MacroAssembler::TrustedImm64(value());
+        return MacroAssembler::TrustedImm64(value());
     }
 
 #if CPU(ARM64)
@@ -1752,10 +1701,7 @@ public:
 
     MacroAssembler::TrustedImmPtr asTrustedImmPtr() const
     {
-        if (is64Bit())
-            ASSERT(isBigImm());
-        else
-            ASSERT(isImm());
+        ASSERT(isBigImm());
         return MacroAssembler::TrustedImmPtr(pointerValue());
     }
     
@@ -1877,7 +1823,7 @@ public:
     }
 
     // This computes a hash for comparing this to JSAir's Arg.
-    unsigned NODELETE jsHash() const;
+    NODELETE unsigned jsHash() const;
     
     void dump(PrintStream&) const;
 
@@ -1915,17 +1861,14 @@ private:
     Kind m_kind { Invalid };
     uint8_t m_logScale { 0 }; // Only meaningful for Index: scale() == 1u << m_logScale.
     MacroAssembler::Extend m_extend { MacroAssembler::Extend::None };
-#if USE(JSVALUE32_64)
-    Air::Tmp m_baseHi;
-    Air::Tmp m_baseLo;
-#endif
 };
 
-#if USE(JSVALUE64) && !OS(WINDOWS)
-static_assert(sizeof(Arg) == 16, "Arg is expected to stay 16 bytes on JSVALUE64.");
+#if !OS(WINDOWS)
+static_assert(sizeof(Arg) == 16, "Arg is expected to stay 16 bytes.");
 #endif
 
-} } } // namespace JSC::B3::Air
+} // namespace Air
+} // namespace JSC::B3
 
 namespace WTF {
 

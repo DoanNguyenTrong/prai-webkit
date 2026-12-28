@@ -151,7 +151,7 @@ IntlDateTimeFormat::DateTimeValueRecord IntlDateTimeFormat::handleDateTimeValue(
         bool iso8601Exempt = (kind == Kind::PlainDate || kind == Kind::PlainDateTime);
         if (!dtf || (calendarId == iso8601CalendarID() && iso8601Exempt))
             return false;
-        if (!IntlDateTimeFormat::calendarMatchesICU(TemporalCore::calendarIDToString(calendarId), dtf->ensureCalendar())) [[unlikely]] {
+        if (!IntlDateTimeFormat::calendarMatchesICU(TemporalCore::calendarIDToString(calendarId), protect(dtf->ensureCalendar()))) [[unlikely]] {
             throwRangeError(globalObject, scope, "Temporal object's calendar does not match DateTimeFormat calendar"_s);
             return true;
         }
@@ -275,11 +275,11 @@ JSC_DEFINE_CUSTOM_GETTER(intlDateTimeFormatPrototypeGetterFormat, (JSGlobalObjec
         // b. The value of F's length property is 1. (Note: F's length property was 0 in ECMA-402 1.0)
         JSFunction* targetObject = JSFunction::create(vm, globalObject, 1, "format"_s, intlDateTimeFormatFuncFormatDateTime, ImplementationVisibility::Public);
         // c. Let bf be BoundFunctionCreate(F, «this value»).
-        boundFormat = JSBoundFunction::create(vm, globalObject, targetObject, dtf, { }, 1, jsEmptyString(vm), makeSource("format"_s, SourceOrigin(), SourceTaintedOrigin::Untainted));
+        boundFormat = JSBoundFunction::create(vm, globalObject, targetObject, dtf, { }, 1, jsEmptyString(vm), SourceTaintedOrigin::Untainted);
         RETURN_IF_EXCEPTION(scope, { });
-        boundFormat->reifyLazyPropertyIfNeeded<>(vm, globalObject, vm.propertyNames->name);
+        boundFormat->reifyLazyPropertyIfNeeded<>(vm, globalObject, Identifiers::nameAtom());
         RETURN_IF_EXCEPTION(scope, { });
-        boundFormat->putDirect(vm, vm.propertyNames->name, jsEmptyString(vm), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+        boundFormat->putDirect(vm, Identifiers::nameAtom(), jsEmptyString(vm), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
         // d. Set dtf.[[boundFormat]] to bf.
         dtf->setBoundFormat(vm, boundFormat);
     }

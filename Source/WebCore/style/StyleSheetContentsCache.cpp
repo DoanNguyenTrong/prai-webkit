@@ -28,8 +28,7 @@
 
 #include "StyleSheetContents.h"
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 StyleSheetContentsCache::StyleSheetContentsCache() = default;
 
@@ -48,7 +47,9 @@ void StyleSheetContentsCache::add(Key&& key, Ref<StyleSheetContents> contents)
 {
     ASSERT(contents->isCacheable());
 
-    m_cache.add(WTF::move(key), contents);
+    if (!m_cache.add(WTF::move(key), contents).isNewEntry)
+        return;
+
     contents->addedToMemoryCache();
 
     static constexpr auto maximumCacheSize = 256;
@@ -61,8 +62,9 @@ void StyleSheetContentsCache::add(Key&& key, Ref<StyleSheetContents> contents)
 
 void StyleSheetContentsCache::clear()
 {
+    for (auto& contents : m_cache.values())
+        contents->removedFromMemoryCache();
     m_cache.clear();
 }
 
-}
 }

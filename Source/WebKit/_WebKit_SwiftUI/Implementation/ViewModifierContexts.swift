@@ -27,14 +27,14 @@ import SwiftUI
 @_spi(Private) import WebKit
 
 struct ContextMenuContext {
-    #if os(macOS)
+    #if WTF_PLATFORM_MAC
     let menu: @MainActor (WebView.ActivatedElementInfo) -> NSMenu
     #endif
 }
 
 struct OnScrollGeometryChangeContext {
-    let transform: (ScrollGeometry) -> AnyHashable
-    let action: (AnyHashable, AnyHashable) -> Void
+    // Runs the modifier's action if the transformed old and new scroll geometries differ.
+    let geometryDidChange: (_ oldGeometry: ScrollGeometry, _ newGeometry: ScrollGeometry) -> Void
 }
 
 struct ScrollPositionContext {
@@ -58,5 +58,9 @@ struct ImmersiveEnvironmentRequestContext {
     let dismiss: @MainActor (_ environment: WebPage.ImmersiveEnvironment) async -> Void
 }
 #endif
+
+struct OnAttachmentActivityPhaseContext {
+    let action: @MainActor (_ phase: WebView.AttachmentActivityPhase) -> Void
+}
 
 #endif

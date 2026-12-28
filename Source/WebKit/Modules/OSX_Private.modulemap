@@ -4,6 +4,11 @@ framework module WebKit_Private [system] {
 
   module * { export * }
 
+  explicit module CocoaObjectForKeyHelpers {
+    header "CocoaObjectForKeyHelpers.h"
+    export *
+  }
+
   explicit module DOMDocumentFragmentPrivate {
     header "DOMDocumentFragmentPrivate.h"
     export *
@@ -194,23 +199,8 @@ framework module WebKit_Private [system] {
     export *
   }
 
-  explicit module WKBundleBackForwardList {
-    header "WKBundleBackForwardList.h"
-    export *
-  }
-
-  explicit module WKBundleBackForwardListItem {
-    header "WKBundleBackForwardListItem.h"
-    export *
-  }
-
   explicit module WKBundleDOMWindowExtension {
     header "WKBundleDOMWindowExtension.h"
-    export *
-  }
-
-  explicit module WKBundleFileHandleRef {
-    header "WKBundleFileHandleRef.h"
     export *
   }
 
@@ -241,11 +231,6 @@ framework module WebKit_Private [system] {
 
   explicit module WKBundleNavigationAction {
     header "WKBundleNavigationAction.h"
-    export *
-  }
-
-  explicit module WKBundleNavigationActionPrivate {
-    header "WKBundleNavigationActionPrivate.h"
     export *
   }
 
@@ -349,11 +334,6 @@ framework module WebKit_Private [system] {
     export *
   }
 
-  explicit module WKCertificateInfo {
-    header "WKCertificateInfo.h"
-    export *
-  }
-
   explicit module WKCertificateInfoMac {
     header "WKCertificateInfoMac.h"
     export *
@@ -414,11 +394,6 @@ framework module WebKit_Private [system] {
     export *
   }
 
-  explicit module WKContextMenuListener {
-    header "WKContextMenuListener.h"
-    export *
-  }
-
   explicit module WKContextPrivate {
     header "WKContextPrivate.h"
     export *
@@ -431,11 +406,6 @@ framework module WebKit_Private [system] {
 
   explicit module WKCookieManager {
     header "WKCookieManager.h"
-    export *
-  }
-
-  explicit module WKCrashReporter {
-    header "WKCrashReporter.h"
     export *
   }
 
@@ -609,8 +579,8 @@ framework module WebKit_Private [system] {
     export *
   }
 
-  explicit module WKHitTestResult {
-    header "WKHitTestResult.h"
+  explicit module WKHitTestResultRef {
+    header "WKHitTestResultRef.h"
     export *
   }
 
@@ -651,11 +621,6 @@ framework module WebKit_Private [system] {
 
   explicit module WKJSHandleRef {
     header "WKJSHandleRef.h"
-    export *
-  }
-
-  explicit module WKKeyValueStorageManager {
-    header "WKKeyValueStorageManager.h"
     export *
   }
 
@@ -726,11 +691,6 @@ framework module WebKit_Private [system] {
 
   explicit module WKNavigationDelegatePrivate {
     header "WKNavigationDelegatePrivate.h"
-    export *
-  }
-
-  explicit module WKNavigationRef {
-    header "WKNavigationRef.h"
     export *
   }
 
@@ -839,11 +799,6 @@ framework module WebKit_Private [system] {
     export *
   }
 
-  explicit module WKPageGroup {
-    header "WKPageGroup.h"
-    export *
-  }
-
   explicit module WKPageInjectedBundleClient {
     header "WKPageInjectedBundleClient.h"
     export *
@@ -939,11 +894,6 @@ framework module WebKit_Private [system] {
     export *
   }
 
-  explicit module WKProtectionSpaceNS {
-    header "WKProtectionSpaceNS.h"
-    export *
-  }
-
   explicit module WKProtectionSpaceTypes {
     header "WKProtectionSpaceTypes.h"
     export *
@@ -951,16 +901,6 @@ framework module WebKit_Private [system] {
 
   explicit module WKQueryPermissionResultCallback {
     header "WKQueryPermissionResultCallback.h"
-    export *
-  }
-
-  explicit module WKRenderLayer {
-    header "WKRenderLayer.h"
-    export *
-  }
-
-  explicit module WKRenderObject {
-    header "WKRenderObject.h"
     export *
   }
 
@@ -1169,11 +1109,6 @@ framework module WebKit_Private [system] {
     export *
   }
 
-  explicit module WKWebProcessPlugInFormDelegatePrivate {
-    header "WKWebProcessPlugInFormDelegatePrivate.h"
-    export *
-  }
-
   explicit module WKWebProcessPlugInFrame {
     header "WKWebProcessPlugInFrame.h"
     export *
@@ -1196,11 +1131,6 @@ framework module WebKit_Private [system] {
 
   explicit module WKWebProcessPlugInNodeHandle {
     header "WKWebProcessPlugInNodeHandle.h"
-    export *
-  }
-
-  explicit module WKWebProcessPlugInNodeHandlePrivate {
-    header "WKWebProcessPlugInNodeHandlePrivate.h"
     export *
   }
 
@@ -1264,11 +1194,6 @@ framework module WebKit_Private [system] {
     export *
   }
 
-  explicit module WKWebsiteDataStoreRefPrivateMac {
-    header "WKWebsiteDataStoreRefPrivateMac.h"
-    export *
-  }
-
   explicit module WKWebsitePolicies {
     header "WKWebsitePolicies.h"
     export *
@@ -1276,11 +1201,6 @@ framework module WebKit_Private [system] {
 
   explicit module WKWindowFeaturesPrivate {
     header "WKWindowFeaturesPrivate.h"
-    export *
-  }
-
-  explicit module WKWindowFeaturesRef {
-    header "WKWindowFeaturesRef.h"
     export *
   }
 
@@ -1884,6 +1804,11 @@ framework module WebKit_Private [system] {
     export *
   }
 
+  explicit module _WKMediaCapturePermissionPromptConfiguration {
+    header "_WKMediaCapturePermissionPromptConfiguration.h"
+    export *
+  }
+
   explicit module _WKModalContainerInfo {
     header "_WKModalContainerInfo.h"
     export *
@@ -2044,6 +1969,11 @@ framework module WebKit_Private [system] {
     export *
   }
 
+  explicit module _WKTranslationDelegate {
+    header "_WKTranslationDelegate.h"
+    export *
+  }
+
   explicit module _WKUserContentExtensionStore {
     header "_WKUserContentExtensionStore.h"
     export *
@@ -2084,6 +2014,11 @@ framework module WebKit_Private [system] {
     export *
   }
 
+  explicit module _WKViewportFitEdges {
+    header "_WKViewportFitEdges.h"
+    export *
+  }
+
   explicit module _WKWebAuthenticationAssertionResponse {
     header "_WKWebAuthenticationAssertionResponse.h"
     export *
@@ -2101,6 +2036,11 @@ framework module WebKit_Private [system] {
 
   explicit module _WKWebExtensionBookmark {
     header "_WKWebExtensionBookmarks.h"
+    export *
+  }
+
+  explicit module _WKWebExtensionBookmarkConfiguration {
+    header "_WKWebExtensionBookmarkConfiguration.h"
     export *
   }
 
@@ -2246,6 +2186,11 @@ framework module WebKit_Private [system] {
 
   explicit module _WKWebExtensionMessagePortPrivate {
     header "_WKWebExtensionMessagePortPrivate.h"
+    export *
+  }
+
+  explicit module _WKWebExtensionNotification {
+    header "_WKWebExtensionNotification.h"
     export *
   }
 

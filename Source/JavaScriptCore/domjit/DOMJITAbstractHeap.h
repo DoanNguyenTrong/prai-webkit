@@ -31,11 +31,11 @@
 
 #if ENABLE(JIT)
 
-namespace JSC { namespace DOMJIT {
+namespace JSC::DOMJIT {
 
 class AbstractHeap {
 public:
-    AbstractHeap(const String& name)
+    AbstractHeap(StringImpl* name)
         : m_name(name)
     {
     }
@@ -49,7 +49,7 @@ public:
 
     bool isRoot() const { return !m_parent; }
 
-    JS_EXPORT_PRIVATE void NODELETE compute(unsigned begin);
+    NODELETE JS_EXPORT_PRIVATE void compute(unsigned begin);
 
     bool isComputed() const { return !!m_range; }
     HeapRange range() const { return m_range; }
@@ -59,12 +59,12 @@ public:
     JS_EXPORT_PRIVATE void deepDump(PrintStream&, unsigned indent = 0) const;
 
 private:
-    String m_name;
+    RefPtr<StringImpl> m_name;
     AbstractHeap* m_parent { nullptr };
     Vector<AbstractHeap*> m_children { };
     HeapRange m_range;
 };
 
-} }
+}
 
 #endif

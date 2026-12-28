@@ -25,23 +25,41 @@
 
 #include "config.h"
 #include "GPUQuerySet.h"
+
+#if ENABLE(WEBGPU)
+
+#include "GPUDevice.h"
 #include "GPUQuerySetDescriptor.h"
 
 namespace WebCore {
 
-GPUQuerySet::GPUQuerySet(Ref<WebGPU::QuerySet>&& backing, const GPUQuerySetDescriptor& descriptor)
+GPUQuerySet::GPUQuerySet(Ref<WebGPU::QuerySet>&& backing, const GPUQuerySetDescriptor& descriptor, GPUDevice& device)
     : m_backing(WTF::move(backing))
     , m_descriptor(descriptor)
+    , m_label(descriptor.label)
+    , m_device(device)
 {
+}
+
+bool GPUQuerySet::hasActiveInspectorCanvasCallTracer() const
+{
+    RefPtr device = m_device;
+    return device && device->hasActiveInspectorCanvasCallTracer();
+}
+
+GPUDevice* GPUQuerySet::device() const
+{
+    return m_device;
 }
 
 String GPUQuerySet::label() const
 {
-    return m_backing->label();
+    return m_label;
 }
 
 void GPUQuerySet::setLabel(String&& label)
 {
+    m_label = label;
     m_backing->setLabel(WTF::move(label));
 }
 
@@ -61,3 +79,5 @@ GPUSize32Out GPUQuerySet::count() const
 }
 
 }
+
+#endif // ENABLE(WEBGPU)

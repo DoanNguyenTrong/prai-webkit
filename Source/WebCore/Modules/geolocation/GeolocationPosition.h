@@ -39,13 +39,8 @@ public:
         return adoptRef(*new GeolocationPosition(WTF::move(coordinates), timestamp));
     }
 
-    Ref<GeolocationPosition> isolatedCopy() const
-    {
-        return create(m_coordinates->isolatedCopy(), m_timestamp);
-    }
-
     EpochTimeStamp timestamp() const { return m_timestamp; }
-    const GeolocationCoordinates& coords() const { return m_coordinates.get(); }
+    const GeolocationCoordinates& coords() const LIFETIME_BOUND { return m_coordinates.get(); }
     
 private:
     GeolocationPosition(Ref<GeolocationCoordinates>&& coordinates, EpochTimeStamp timestamp)

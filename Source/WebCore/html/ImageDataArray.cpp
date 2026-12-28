@@ -36,13 +36,13 @@
 namespace WebCore {
 
 template<typename F>
-static auto visitArrayBufferView(JSC::ArrayBufferView& bufferView, F&& f)
+static auto visitArrayBufferView(JSC::ArrayBufferView& bufferView, NOESCAPE const F& f)
 {
     // Always try Uint8ClampedArray first, as it should be the most frequent.
     if (auto* array = dynamicDowncast<JSC::Uint8ClampedArray>(bufferView))
-        return std::forward<F>(f)(*array);
+        return f(*array);
     if (auto* array = dynamicDowncast<JSC::Float16Array>(bufferView))
-        return std::forward<F>(f)(*array);
+        return f(*array);
     RELEASE_ASSERT_NOT_REACHED("Unexpected ArrayBufferView type");
 }
 
@@ -51,14 +51,6 @@ ImageDataArray::ImageDataArray(Ref<JSC::ArrayBufferView>&& arrayBufferView)
 {
     ASSERT(isSupported(m_arrayBufferView.get()));
 }
-
-ImageDataArray::ImageDataArray(Ref<JSC::Uint8ClampedArray>&& data)
-    : ImageDataArray(Ref<JSC::ArrayBufferView>(WTF::move(data)))
-{ }
-
-ImageDataArray::ImageDataArray(Ref<JSC::Float16Array>&& data)
-    : ImageDataArray(Ref<JSC::ArrayBufferView>(WTF::move(data)))
-{ }
 
 ImageDataArray::ImageDataArray(ImageDataArray&& original, std::optional<ImageDataPixelFormat> overridingPixelFormat)
     : m_arrayBufferView(WTF::move(original).extractBufferViewWithPixelFormat(overridingPixelFormat))
@@ -84,12 +76,14 @@ std::optional<ImageDataArray> ImageDataArray::tryCreate(size_t length, ImageData
             array.emplace(typedArray.releaseNonNull());
         }
         break;
+#if ENABLE(PIXEL_FORMAT_RGBA16F)
     case ImageDataPixelFormat::RgbaFloat16:
         if (RefPtr typedArray = JSC::Float16Array::tryCreateUninitialized(length)) {
             fillTypedArray(*typedArray, optionalBytes);
             array.emplace(typedArray.releaseNonNull());
         }
         break;
+#endif
     }
     return array;
 }
@@ -111,7 +105,7 @@ struct TypedArrayItemConverter;
 
 template <>
 struct TypedArrayItemConverter<JSC::Uint8ClampedArray, JSC::Float16Array> {
-    static constexpr JSC::Float16Adaptor::Type NODELETE convert(JSC::Uint8ClampedAdaptor::Type value)
+    NODELETE static constexpr JSC::Float16Adaptor::Type convert(JSC::Uint8ClampedAdaptor::Type value)
     {
         return double(value) / 255.0;
     }
@@ -119,7 +113,7 @@ struct TypedArrayItemConverter<JSC::Uint8ClampedArray, JSC::Float16Array> {
 
 template <>
 struct TypedArrayItemConverter<JSC::Float16Array, JSC::Uint8ClampedArray> {
-    static constexpr JSC::Uint8ClampedAdaptor::Type NODELETE convert(JSC::Float16Adaptor::Type value)
+    NODELETE static constexpr JSC::Uint8ClampedAdaptor::Type convert(JSC::Float16Adaptor::Type value)
     {
         auto d = double(value);
         if (d <= 0)
@@ -169,7 +163,7 @@ size_t ImageDataArray::length() const
 
 Ref<JSON::Value> ImageDataArray::copyToJSONArray() const
 {
-    return visitArrayBufferView(m_arrayBufferView.get(),
+    return visitArrayBufferView(protect(m_arrayBufferView).get(),
         []<typename T>(const T& array) -> Ref<JSON::Value> {
             static_assert(std::is_same_v<T, JSC::Uint8ClampedArray> || std::is_same_v<T, JSC::Float16Array>);
             using CType = std::conditional_t<std::is_same_v<T, JSC::Uint8ClampedArray>, int, double>;
@@ -188,14 +182,16 @@ Ref<ArrayBufferView> ImageDataArray::extractBufferViewWithPixelFormat(std::optio
 
     switch (*overridingPixelFormat) {
     case ImageDataPixelFormat::RgbaUnorm8: return asUint8ClampedArray();
+#if ENABLE(PIXEL_FORMAT_RGBA16F)
     case ImageDataPixelFormat::RgbaFloat16: return asFloat16Array();
-    }
+#endif
+}
     RELEASE_ASSERT_NOT_REACHED("Unexpected ImageDataPixelFormat value");
 }
 
 ImageDataArray::operator DataVariant() const
 {
-    return visitArrayBufferView(m_arrayBufferView.get(), [](auto& array) {
+    return visitArrayBufferView(protect(m_arrayBufferView).get(), [](auto& array) {
         return DataVariant(Ref { array });
     });
 }

@@ -93,10 +93,7 @@ class JSGlobalObject;
     v(isArray, nullptr) \
     v(Set, nullptr) \
     v(Map, nullptr) \
-    v(importInRealm, nullptr) \
     v(evalFunction, nullptr) \
-    v(evalInRealm, nullptr) \
-    v(moveFunctionToRealm, nullptr) \
     v(isConstructor, nullptr) \
     v(sameValue, nullptr) \
     v(regExpProtoFlagsGetter, nullptr) \
@@ -127,11 +124,11 @@ class JSGlobalObject;
     v(applyFunction, nullptr) \
     v(callFunction, nullptr) \
     v(hasOwnPropertyFunction, nullptr) \
+    v(functionProtoToString, nullptr) \
+    v(reflectConstructFunction, nullptr) \
     v(createPrivateSymbol, nullptr) \
     v(emptyPropertyNameEnumerator, nullptr) \
     v(sentinelString, nullptr) \
-    v(createRemoteFunction, nullptr) \
-    v(isRemoteFunction, nullptr) \
     v(arrayFromFastWithoutMapFn, nullptr) \
     v(jsonParse, nullptr) \
     v(jsonStringify, nullptr) \
@@ -152,6 +149,7 @@ class JSGlobalObject;
     v(asyncFromSyncIteratorCreate, nullptr) \
     v(regExpStringIteratorCreate, nullptr) \
     v(iteratorHelperCreate, nullptr) \
+    v(ownKeys, nullptr) \
     v(ReferenceError, nullptr) \
     v(SuppressedError, nullptr) \
     v(DisposableStack, nullptr) \

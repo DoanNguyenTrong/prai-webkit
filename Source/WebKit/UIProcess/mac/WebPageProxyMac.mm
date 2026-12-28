@@ -24,12 +24,14 @@
  */
 
 #import "config.h"
+#import "WebFrameProxy.h"
 #import "WebPageProxy.h"
 
 #if PLATFORM(MAC)
 
 #import "APIUIClient.h"
 #import "APIWebsitePolicies.h"
+#import "AppKitSPI.h"
 #import "CocoaImage.h"
 #import "Connection.h"
 #import "FrameInfoData.h"
@@ -52,22 +54,28 @@
 #import "WKQuickLookPreviewController.h"
 #import "WKSharingServicePickerDelegate.h"
 #import "WebContextMenuProxyMac.h"
+#import "WebPageInspectorController.h"
+#import <WebCore/ColorSpace.h>
 #import "WebPageMessages.h"
 #import "WebPageProxyInternals.h"
 #import "WebPageProxyMessages.h"
+#import "WebPasteboardProxy.h"
 #import "WebPreferencesKeys.h"
 #import "WebProcessProxy.h"
 #import <WebCore/AXObjectCache.h>
 #import <WebCore/AttributedString.h>
 #import <WebCore/CornerRadii.h>
-#import <WebCore/DestinationColorSpace.h>
 #import <WebCore/DictionaryLookup.h>
 #import <WebCore/DragItem.h>
 #import <WebCore/GraphicsLayer.h>
 #import <WebCore/LegacyNSPasteboardTypes.h>
 #import <WebCore/LocalizedStrings.h>
+#import <WebCore/NullGraphicsContext.h>
 #import <WebCore/Pasteboard.h>
+#import <WebCore/PathElement.h>
+#import <WebCore/PlatformEventFactoryMac.h>
 #import <WebCore/Quirks.h>
+#import <WebCore/RemoteUserInputEventData.h>
 #import <WebCore/SharedBuffer.h>
 #import <WebCore/TextAlternativeWithRange.h>
 #import <WebCore/UniversalAccessZoom.h>
@@ -79,6 +87,8 @@
 #import <pal/spi/mac/NSApplicationSPI.h>
 #import <pal/spi/mac/NSMenuSPI.h>
 #import <pal/spi/mac/NSPasteboardSPI.h>
+#import <wtf/BlockPtr.h>
+#import <wtf/Borrow.h>
 #import <wtf/FileHandle.h>
 #import <wtf/FileSystem.h>
 #import <wtf/ProcessPrivilege.h>
@@ -86,10 +96,6 @@
 #import <wtf/cocoa/RuntimeApplicationChecksCocoa.h>
 #import <wtf/cocoa/SpanCocoa.h>
 #import <wtf/text/cf/StringConcatenateCF.h>
-
-#if HAVE(APPKIT_GESTURES_SUPPORT)
-#import <WebKitAdditions/AppKitUtilities.h>
-#endif
 
 #define MESSAGE_CHECK(assertion, connection) MESSAGE_CHECK_BASE(assertion, connection)
 #define MESSAGE_CHECK_COMPLETION(assertion, connection, completion) MESSAGE_CHECK_COMPLETION_BASE(assertion, connection, completion)
@@ -205,11 +211,12 @@ void WebPageProxy::searchTheWeb(const String& string)
 void WebPageProxy::windowAndViewFramesChanged(const FloatRect& viewFrameInWindowCoordinates, const FloatPoint& accessibilityViewCoordinates)
 {
     // In case the UI client overrides getWindowFrame(), we call it here to make sure we send the appropriate window frame.
-    m_uiClient->windowFrame(*this, [this, protectedThis = Ref { *this }, viewFrameInWindowCoordinates, accessibilityViewCoordinates] (FloatRect windowFrameInScreenCoordinates) {
+    m_uiClient->windowFrame(*this, [this, protectedThis = Ref { *this }, viewFrameInWindowCoordinates, accessibilityViewCoordinates] (std::optional<FloatRect> frameFromUIClient) {
         RefPtr pageClient = this->pageClient();
         if (!pageClient)
             return;
 
+        FloatRect windowFrameInScreenCoordinates = windowFrameRespectingHostingWindow(*pageClient, frameFromUIClient);
         FloatRect windowFrameInUnflippedScreenCoordinates = pageClient->convertToUserSpace(windowFrameInScreenCoordinates);
 
         m_viewWindowCoordinates = makeUnique<ViewWindowCoordinates>();
@@ -222,28 +229,35 @@ void WebPageProxy::windowAndViewFramesChanged(const FloatRect& viewFrameInWindow
         if (!hasRunningProcess())
             return;
 
-        protect(legacyMainFrameProcess())->sendWithAsyncReply(
-            Messages::WebPage::WindowAndViewFramesChanged(*m_viewWindowCoordinates),
-            [this, protectedThis, viewFrameInWindowCoordinates]() {
-                updateMouseEventTargetAfterWindowAndViewFramesChanged(viewFrameInWindowCoordinates);
-            },
-            webPageIDInMainFrameProcess()
-        );
+        forEachWebContentProcess([&](auto& webProcess, auto pageID) {
+            if (&webProcess == &legacyMainFrameProcess()) {
+                webProcess.sendWithAsyncReply(Messages::WebPage::WindowAndViewFramesChanged(*m_viewWindowCoordinates), [this, protectedThis] {
+                    updateMouseEventTargetAfterWindowAndViewFramesChanged();
+                }, pageID);
+                return;
+            }
+            webProcess.sendWithAsyncReply(Messages::WebPage::WindowAndViewFramesChanged(*m_viewWindowCoordinates), [] { }, pageID);
+        });
     });
 }
 
-void WebPageProxy::updateMouseEventTargetAfterWindowAndViewFramesChanged(const FloatRect& viewFrameInWindowCoordinates)
+void WebPageProxy::updateMouseEventTargetAfterWindowAndViewFramesChanged()
 {
     RetainPtr window = platformWindow();
+    // Only report global cursor location when the window is focused and the cursor is within the view
+    RefPtr pageClient = this->pageClient();
+    if (!pageClient || ![window isKeyWindow])
+        return;
 
+    NSPoint macMouseLocationInWindow = [window mouseLocationOutsideOfEventStream];
+    NSPoint macMouseLocationInScreen = [window convertPointToScreen:macMouseLocationInWindow];
+    if (!pageClient->rootViewToScreen(WebCore::IntRect({ }, viewSize())).contains(WebCore::IntPoint(macMouseLocationInScreen)))
+        return;
     // The origin of mac coordinate system is the bottom left corner. We need to convert
     // the point to the web coordinate system which has an origin of the top left corner.
-    auto macMouseLocationInWindow = [window mouseLocationOutsideOfEventStream];
-
     auto webMouseLocationInWindow = DoublePoint(macMouseLocationInWindow.x, [window frame].size.height - macMouseLocationInWindow.y);
 
-    // do same conversion as above
-    auto macMouseLocationInScreen = [NSEvent mouseLocation];
+    // do same coordinate system conversion from bottom left corner to top left corner origin
     auto webMouseLocationInScreen = DoublePoint(macMouseLocationInScreen.x, [[NSScreen mainScreen] frame].size.height - macMouseLocationInScreen.y);
     protect(legacyMainFrameProcess())->send(Messages::WebPage::UpdateMouseEventTargetAfterWindowAndViewFramesChanged(webMouseLocationInWindow, webMouseLocationInScreen), webPageIDInMainFrameProcess());
 }
@@ -263,7 +277,7 @@ void WebPageProxy::attributedSubstringForCharacterRangeAsync(const EditingRange&
         return;
     }
 
-    protect(legacyMainFrameProcess())->sendWithAsyncReply(Messages::WebPage::AttributedSubstringForCharacterRangeAsync(range), WTF::move(callbackFunction), webPageIDInMainFrameProcess());
+    sendWithAsyncReplyToFocusedOrMainFrameProcess(Messages::WebPage::AttributedSubstringForCharacterRangeAsync(range), Messages::WebPage::AttributedSubstringForCharacterRangeAsync::Reply { WTF::move(callbackFunction) });
 }
 
 static constexpr auto timeoutForPasteboardSyncIPC = 5_s;
@@ -276,7 +290,7 @@ String WebPageProxy::stringSelectionForPasteboard()
     if (editorState().selectionType != WebCore::SelectionType::Range)
         return { };
 
-    auto sendResult = protect(legacyMainFrameProcess())->sendSync(Messages::WebPage::GetStringSelectionForPasteboard(), webPageIDInMainFrameProcess(), timeoutForPasteboardSyncIPC);
+    auto sendResult = sendSyncToFocusedOrMainFrameProcess(Messages::WebPage::GetStringSelectionForPasteboard(), timeoutForPasteboardSyncIPC);
     auto [value] = sendResult.takeReplyOr(String { });
     return value;
 }
@@ -289,7 +303,7 @@ RefPtr<WebCore::SharedBuffer> WebPageProxy::dataSelectionForPasteboard(const Str
     if (editorState().selectionType != WebCore::SelectionType::Range)
         return nullptr;
 
-    auto sendResult = protect(legacyMainFrameProcess())->sendSync(Messages::WebPage::GetDataSelectionForPasteboard(pasteboardType), webPageIDInMainFrameProcess(), timeoutForPasteboardSyncIPC);
+    auto sendResult = sendSyncToFocusedOrMainFrameProcess(Messages::WebPage::GetDataSelectionForPasteboard(pasteboardType), timeoutForPasteboardSyncIPC);
     auto [buffer] = sendResult.takeReplyOr(nullptr);
     return buffer;
 }
@@ -299,40 +313,56 @@ bool WebPageProxy::readSelectionFromPasteboard(const String& pasteboardName)
     if (!hasRunningProcess())
         return false;
 
-    if (auto replyID = grantAccessToCurrentPasteboardData(pasteboardName, [] () { }))
+    // The focused frame's process reads the pasteboard, so that's the process that needs access to it.
+    RefPtr frame = focusedOrMainFrame();
+    auto frameID = frame ? std::optional(frame->frameID()) : std::nullopt;
+    if (auto replyID = grantAccessToCurrentPasteboardData(pasteboardName, [] () { }, frameID))
         protect(protect(protect(websiteDataStore())->networkProcess())->connection())->waitForAsyncReplyAndDispatchImmediately<Messages::NetworkProcess::AllowFilesAccessFromWebProcess>(*replyID, 100_ms);
 
     const Seconds messageTimeout(20);
-    auto sendResult = protect(legacyMainFrameProcess())->sendSync(Messages::WebPage::ReadSelectionFromPasteboard(pasteboardName), webPageIDInMainFrameProcess(), messageTimeout);
+    auto sendResult = sendSyncToProcessContainingFrame(frameID, Messages::WebPage::ReadSelectionFromPasteboard(pasteboardName), messageTimeout);
     auto [result] = sendResult.takeReplyOr(false);
     return result;
 }
 
 #if ENABLE(DRAG_SUPPORT)
 
-void WebPageProxy::setPromisedDataForImage(IPC::Connection& connection, const String& pasteboardName, SharedMemory::Handle&& imageHandle, const String& filename, const String& extension,
-    const String& title, const String& url, const String& visibleURL, SharedMemory::Handle&& archiveHandle, const String& originIdentifier)
+static bool isPromisedImageDragExtension(const String& extension)
+{
+    if (extension.isEmpty())
+        return false;
+
+    RetainPtr type = [UTType typeWithFilenameExtension:extension.createNSString()];
+
+    return [type conformsToType:UTTypeImage] || [type conformsToType:UTTypePDF];
+}
+
+void WebPageProxy::setPromisedDataForImage(IPC::Connection& connection, const String& pasteboardName, Ref<SharedBuffer>&& imageData, const String& imageUTI, RefPtr<SharedBuffer>&& tiffData, const String& filename, const String& extension,
+    const String& title, const String& url, const String& visibleURL, RefPtr<SharedBuffer>&& archiveData, const String& originIdentifier)
 {
     Ref process = WebProcessProxy::fromConnection(connection);
     MESSAGE_CHECK_URL(url);
     MESSAGE_CHECK_URL(visibleURL);
-    MESSAGE_CHECK(extension == FileSystem::lastComponentOfPathIgnoringTrailingSlash(extension), connection);
+    MESSAGE_CHECK(equal(extension.impl(), FileSystem::lastComponentOfPathIgnoringTrailingSlash(extension.impl())), connection);
+    MESSAGE_CHECK(isPromisedImageDragExtension(extension), connection);
+    MESSAGE_CHECK(imageUTI.isEmpty() || [[UTType typeWithIdentifier:imageUTI.createNSString().get()] conformsToType:UTTypeImage], connection);
 
-    auto sharedMemoryImage = SharedMemory::map(WTF::move(imageHandle), SharedMemory::Protection::ReadOnly);
-    if (!sharedMemoryImage)
-        return;
-    auto imageBuffer = sharedMemoryImage->createSharedBuffer(sharedMemoryImage->size());
-
-    RefPtr<FragmentedSharedBuffer> archiveBuffer;
-    auto sharedMemoryArchive = SharedMemory::map(WTF::move(archiveHandle), SharedMemory::Protection::ReadOnly);
-    if (!sharedMemoryArchive)
-        return;
-    archiveBuffer = sharedMemoryArchive->createSharedBuffer(sharedMemoryArchive->size());
     if (RefPtr pageClient = this->pageClient())
-        pageClient->setPromisedDataForImage(pasteboardName, WTF::move(imageBuffer), ResourceResponseBase::sanitizeSuggestedFilename(filename), extension, title, url, visibleURL, WTF::move(archiveBuffer), originIdentifier);
+        pageClient->setPromisedDataForImage(pasteboardName, WTF::move(imageData), imageUTI, WTF::move(tiffData), ResourceResponseBase::sanitizeSuggestedFilename(filename), extension, title, url, visibleURL, WTF::move(archiveData), originIdentifier);
 }
 
 #endif
+
+void WebPageProxy::setWantsSelectionGeometryUpdates(bool wantsUpdates)
+{
+    if (m_wantsSelectionGeometryUpdates == wantsUpdates)
+        return;
+
+    m_wantsSelectionGeometryUpdates = wantsUpdates;
+    forEachWebContentProcess([&](auto& process, auto pageID) {
+        process.send(Messages::WebPage::SetWantsSelectionGeometryUpdates(wantsUpdates), pageID);
+    });
+}
 
 void WebPageProxy::setSmartInsertDeleteEnabled(bool isSmartInsertDeleteEnabled)
 {
@@ -341,11 +371,16 @@ void WebPageProxy::setSmartInsertDeleteEnabled(bool isSmartInsertDeleteEnabled)
 
     TextChecker::setSmartInsertDeleteEnabled(isSmartInsertDeleteEnabled);
     m_isSmartInsertDeleteEnabled = isSmartInsertDeleteEnabled;
-    protect(legacyMainFrameProcess())->send(Messages::WebPage::SetSmartInsertDeleteEnabled(isSmartInsertDeleteEnabled), webPageIDInMainFrameProcess());
+    forEachWebContentProcess([&](auto& process, auto pageID) {
+        process.send(Messages::WebPage::SetSmartInsertDeleteEnabled(isSmartInsertDeleteEnabled), pageID);
+    });
 }
 
 void WebPageProxy::didPerformDictionaryLookup(const DictionaryPopupInfo& dictionaryPopupInfo)
 {
+    if (m_didPerformDictionaryLookupCallbackForTesting)
+        m_didPerformDictionaryLookupCallbackForTesting(dictionaryPopupInfo);
+
     if (RefPtr pageClient = this->pageClient()) {
         pageClient->didPerformDictionaryLookup(dictionaryPopupInfo);
 
@@ -412,43 +447,88 @@ void WebPageProxy::executeSavedCommandBySelector(IPC::Connection& connection, co
     completionHandler(pageClient->executeSavedCommandBySelector(selector));
 }
 
-bool WebPageProxy::shouldDelayWindowOrderingForEvent(const WebKit::WebMouseEvent& event)
+bool WebPageProxy::shouldDelayWindowOrderingForEvent(Ref<WebKit::WebMouseEvent>&& eventMoveIn)
 {
+    const Ref event = WTF::move(eventMoveIn);
     if (legacyMainFrameProcess().state() != WebProcessProxy::State::Running)
         return false;
 
     const Seconds messageTimeout(3);
-    auto sendResult = protect(legacyMainFrameProcess())->sendSync(Messages::WebPage::ShouldDelayWindowOrderingEvent(event), webPageIDInMainFrameProcess(), messageTimeout);
-    auto [result] = sendResult.takeReplyOr(false);
-    return result;
+    return askFramesUnderMouseEvent(event, Messages::WebPage::ShouldDelayWindowOrderingEvent::name(), [&](WebProcessProxy& process, std::optional<FrameIdentifier> frameID) -> std::optional<Variant<bool, RemoteUserInputEventData>> {
+        auto sendResult = process.sendSync(Messages::WebPage::ShouldDelayWindowOrderingEvent(frameID, event), webPageIDInProcessForFrame(frameID), messageTimeout);
+        auto [result] = sendResult.takeReplyOr(false);
+        return WTF::move(result);
+    });
 }
 
-bool WebPageProxy::acceptsFirstMouse(int eventNumber, const WebKit::WebMouseEvent& event)
+bool WebPageProxy::acceptsFirstMouse(int eventNumber, Ref<WebKit::WebMouseEvent>&& eventMoveIn)
 {
+    const Ref event = WTF::move(eventMoveIn);
     if (!hasRunningProcess())
-        return false;
-
-    Ref legacyMainFrameProcess = m_legacyMainFrameProcess;
-    if (!legacyMainFrameProcess->hasConnection())
         return false;
 
     if (shouldAvoidSynchronouslyWaitingToPreventDeadlock())
         return false;
 
-    legacyMainFrameProcess->send(Messages::WebPage::RequestAcceptsFirstMouse(eventNumber, event), webPageIDInMainFrameProcess(), IPC::SendOption::DispatchMessageEvenWhenWaitingForUnboundedSyncReply);
-    bool receivedReply = protect(legacyMainFrameProcess->connection())->waitForAndDispatchImmediately<Messages::WebPageProxy::HandleAcceptsFirstMouse>(webPageIDInMainFrameProcess(), 250_ms, IPC::WaitForOption::InterruptWaitingIfSyncMessageArrives) == IPC::Error::NoError;
+    return askFramesUnderMouseEvent(event, Messages::WebPageProxy::HandleAcceptsFirstMouse::name(), [&](WebProcessProxy& process, std::optional<FrameIdentifier> frameID) -> std::optional<Variant<bool, RemoteUserInputEventData>> {
+        if (!process.hasConnection())
+            return std::nullopt;
 
-    if (!receivedReply) {
-        WEBPAGEPROXY_RELEASE_LOG_ERROR(MouseHandling, "acceptsFirstMouse: associated WebContent failed to process RequestAcceptsFirstMouse within 250 ms");
-        return false;
-    }
+        auto pageID = webPageIDInProcessForFrame(frameID);
+        internals().acceptsFirstMouseRemoteUserInputEventData = std::nullopt;
+        process.send(Messages::WebPage::RequestAcceptsFirstMouse(frameID, eventNumber, event), pageID, IPC::SendOption::DispatchMessageEvenWhenWaitingForUnboundedSyncReply);
+        if (protect(process.connection())->waitForAndDispatchImmediately<Messages::WebPageProxy::HandleAcceptsFirstMouse>(pageID, 250_ms, IPC::WaitForOption::InterruptWaitingIfSyncMessageArrives) != IPC::Error::NoError) {
+            WEBPAGEPROXY_RELEASE_LOG_ERROR(MouseHandling, "acceptsFirstMouse: associated WebContent failed to process RequestAcceptsFirstMouse within 250 ms");
+            return std::nullopt;
+        }
 
-    return m_acceptsFirstMouse;
+        if (auto remoteUserInputEventData = std::exchange(internals().acceptsFirstMouseRemoteUserInputEventData, std::nullopt))
+            return Variant<bool, RemoteUserInputEventData> { WTF::move(*remoteUserInputEventData) };
+        return Variant<bool, RemoteUserInputEventData> { m_acceptsFirstMouse };
+    });
 }
 
-void WebPageProxy::handleAcceptsFirstMouse(bool acceptsFirstMouse)
+// Asks the main frame's process, then each cross-site frame a reply hands the event to, until one of them answers.
+// `ask` returns std::nullopt if a process doesn't answer at all.
+bool WebPageProxy::askFramesUnderMouseEvent(WebMouseEvent& event, IPC::MessageName messageName, NOESCAPE const Function<std::optional<Variant<bool, RemoteUserInputEventData>>(WebProcessProxy&, std::optional<FrameIdentifier>)>& ask)
 {
-    m_acceptsFirstMouse = acceptsFirstMouse;
+    std::optional<FrameIdentifier> frameID;
+    while (true) {
+        Ref process = processContainingFrame(frameID);
+        auto reply = ask(process, frameID);
+        if (!reply)
+            return false;
+
+        auto* remoteUserInputEventData = std::get_if<RemoteUserInputEventData>(&*reply);
+        if (!remoteUserInputEventData)
+            return std::get<bool>(*reply);
+
+        // These replies aren't dispatched as messages, so give the message checks a scope to report to.
+        Ref connection = process->connection();
+        RefPtr<WebFrameProxy> targetFrame;
+        bool replyIsInvalid = false;
+        {
+            IPC::Connection::MessageDispatchScope dispatchScope { connection };
+            targetFrame = frameForRemoteUserInputEventRedispatch(connection.ptr(), frameID, remoteUserInputEventData->targetFrameID);
+            replyIsInvalid = dispatchScope.didReceiveInvalidMessage();
+        }
+        if (replyIsInvalid)
+            connection->dispatchDidReceiveInvalidMessage(messageName, { });
+        if (!targetFrame)
+            return false;
+
+        event.setPosition(remoteUserInputEventData->transformedPoint);
+        frameID = targetFrame->frameID();
+    }
+}
+
+void WebPageProxy::handleAcceptsFirstMouse(Variant<bool, RemoteUserInputEventData>&& result)
+{
+    WTF::switchOn(WTF::move(result), [&](bool acceptsFirstMouse) {
+        m_acceptsFirstMouse = acceptsFirstMouse;
+    }, [&](RemoteUserInputEventData&& remoteUserInputEventData) {
+        internals().acceptsFirstMouseRemoteUserInputEventData = WTF::move(remoteUserInputEventData);
+    });
 }
 
 void WebPageProxy::setAutomaticallyAdjustsContentInsets(bool automaticallyAdjustsContentInsets)
@@ -604,9 +684,9 @@ static NSString *temporaryPDFDirectoryPath()
     static NeverDestroyed path = [] {
         RetainPtr temporaryDirectory = NSTemporaryDirectory();
         RetainPtr temporaryDirectoryTemplate = [temporaryDirectory stringByAppendingPathComponent:@"WebKitPDFs-XXXXXX"];
-        CString templateRepresentation = [temporaryDirectoryTemplate fileSystemRepresentation];
-        if (mkdtemp(templateRepresentation.mutableSpanIncludingNullTerminator().data()))
-            return adoptNS((NSString *)[[[NSFileManager defaultManager] stringWithFileSystemRepresentation:templateRepresentation.data() length:templateRepresentation.length()] copy]);
+        auto templateRepresentation = UTF8CString::unsafeFromUTF8([temporaryDirectoryTemplate fileSystemRepresentation]);
+        if (mkdtemp(byteCast<char>(templateRepresentation.mutableSpanIncludingNullTerminator()).data()))
+            return adoptNS((NSString *)[[[NSFileManager defaultManager] stringWithFileSystemRepresentation:templateRepresentation.legacyCStringPointer() length:templateRepresentation.length()] copy]);
         return RetainPtr<NSString> { };
     }();
     return path.get().get();
@@ -624,14 +704,14 @@ static RetainPtr<NSString> pathToPDFOnDisk(const String& suggestedFilename)
 
     RetainPtr fileManager = [NSFileManager defaultManager];
     if ([fileManager fileExistsAtPath:path.get()]) {
-        auto [fileHandle, pathTemplateRepresentation] = FileSystem::createTemporaryFileInDirectory(pdfDirectoryPath.get(), makeString('-', suggestedFilename));
+        auto [fileHandle, temporaryFilePath] = FileSystem::createTemporaryFileInDirectory(StringImpl::create(pdfDirectoryPath.get()).get(), makeString('-', suggestedFilename).impl());
         if (!fileHandle) {
-            WTFLogAlways("Cannot create PDF file in the temporary directory (%s).", suggestedFilename.utf8().data());
+            SAFE_WTFLOGALWAYS("Cannot create PDF file in the temporary directory (%s).", suggestedFilename);
             return nil;
         }
 
         fileHandle = { };
-        path = [fileManager stringWithFileSystemRepresentation:pathTemplateRepresentation.data() length:pathTemplateRepresentation.length()];
+        path = createNSString(temporaryFilePath);
     }
 
     // Reject any path that resolves outside the temporary PDF directory.
@@ -660,7 +740,7 @@ void WebPageProxy::savePDFToTemporaryFolderAndOpenWithNativeApplication(const St
         return;
     }
 
-    if (sanitizedFilename != FileSystem::lastComponentOfPathIgnoringTrailingSlash(sanitizedFilename)) {
+    if (!equal(sanitizedFilename.impl(), FileSystem::lastComponentOfPathIgnoringTrailingSlash(sanitizedFilename.impl()))) {
         RELEASE_LOG(PDF, "Cannot save PDF whose sanitized filename is not a single path component.");
         return;
     }
@@ -675,11 +755,12 @@ void WebPageProxy::savePDFToTemporaryFolderAndOpenWithNativeApplication(const St
     RetainPtr nsData = toNSDataNoCopy(data, FreeWhenDone::No);
 
     if (![[NSFileManager defaultManager] createFileAtPath:nsPath.get() contents:nsData.get() attributes:fileAttributes.get()]) {
-        WTFLogAlways("Cannot create PDF file in the temporary directory (%s).", sanitizedFilename.utf8().data());
+        SAFE_WTFLOGALWAYS("Cannot create PDF file in the temporary directory (%s).", sanitizedFilename);
         return;
     }
-    auto originatingURLString = frameInfo.request.url().string();
-    FileSystem::setMetadataURL(nsPath.get(), originatingURLString);
+    RefPtr originatingFrame = WebFrameProxy::webFrame(frameInfo.frameID);
+    auto originatingURLString = originatingFrame ? originatingFrame->url().string() : String { };
+    FileSystem::setMetadataURL(StringImpl::create(nsPath.get()).get(), originatingURLString.impl());
 
     auto pdfFileURL = URL::fileURLWithFileSystemPath(String(nsPath.get()));
     m_uiClient->confirmPDFOpening(*this, pdfFileURL, WTF::move(frameInfo), [pdfFileURL] (bool allowed) {
@@ -692,7 +773,19 @@ void WebPageProxy::savePDFToTemporaryFolderAndOpenWithNativeApplication(const St
 #if ENABLE(PDF_PLUGIN)
 void WebPageProxy::showPDFContextMenu(const WebKit::PDFContextMenu& contextMenu, PDFPluginIdentifier identifier, WebCore::FrameIdentifier frameID, CompletionHandler<void(std::optional<int32_t>&&)>&& completionHandler)
 {
-    if (!contextMenu.items.size())
+    const Vector items = [&] {
+        auto items = contextMenu.items;
+#if HAVE(TRANSLATION_UI_SERVICES) && ENABLE(CONTEXT_MENUS)
+        if (!canHandleContextMenuTranslation()) {
+            items.removeAllMatching([](auto& item) {
+                return item.action == WebCore::ContextMenuItemTagTranslate;
+            });
+        }
+#endif
+        return items;
+    }();
+
+    if (items.isEmpty())
         return completionHandler(std::nullopt);
 
     RefPtr pageClient = this->pageClient();
@@ -702,8 +795,8 @@ void WebPageProxy::showPDFContextMenu(const WebKit::PDFContextMenu& contextMenu,
     RetainPtr menuTarget = adoptNS([[WKPDFMenuTarget alloc] init]);
     RetainPtr nsMenu = adoptNS([[NSMenu alloc] init]);
     [nsMenu setAllowsContextMenuPlugIns:false];
-    for (unsigned i = 0; i < contextMenu.items.size(); i++) {
-        auto& item = contextMenu.items[i];
+    for (unsigned i = 0; i < items.size(); i++) {
+        auto& item = items[i];
         auto isOpenWithDefaultViewerItem = item.action == WebCore::ContextMenuItemTagOpenWithDefaultApplication;
 
         if (item.separator == ContextMenuItemIsSeparator::Yes) {
@@ -758,10 +851,10 @@ void WebPageProxy::showPDFContextMenu(const WebKit::PDFContextMenu& contextMenu,
         completionHandler(std::nullopt);
     };
 
-    if (contextMenu.inputSource == WebEventInputSource::Automation) {
+    if (contextMenu.inputSource == WebEventInputSource::Touch) {
 #if HAVE(APPKIT_GESTURES_SUPPORT)
         NSPoint locationInScreenCoordinates = [window convertPointToScreen:locationInWindowCoordinates];
-        RetainPtr screenRelativeContext = [_NSViewMenuContext menuContextWithLocation:locationInScreenCoordinates source:ContextMenuRequestSourceForAutomation];
+        RetainPtr screenRelativeContext = [_NSViewMenuContext menuContextWithLocation:locationInScreenCoordinates source:_NSViewMenuRequestSourceTouch];
         [NSMenu _popUpContextMenu:nsMenu.get() withContext:screenRelativeContext.get() forView:view.get() completionBlock:makeBlockPtr(WTF::move(handleSelectedMenuItem)).get()];
 #else
         RELEASE_ASSERT_NOT_REACHED();
@@ -795,6 +888,16 @@ CGRect WebPageProxy::boundsOfLayerInLayerBackedWindowCoordinates(CALayer *layer)
 void WebPageProxy::didUpdateEditorState(const EditorState& oldEditorState, const EditorState& newEditorState)
 {
     bool couldChangeSecureInputState = newEditorState.isInPasswordField != oldEditorState.isInPasswordField || oldEditorState.selectionType == WebCore::SelectionType::None;
+
+    // FIXME: <rdar://175390893> WebPageProxy::didUpdateEditorState only updates
+    // the secure input state if `isInPasswordField` changed across EditorStates, or
+    // if the select type is `None`. If a frame autofocuses a password input,
+    // `isInPasswordField` may be true for both the old and new state and the selection
+    // type may be `None` and thus fail to update the state even though we just reset it.
+    // We force a reevaluation as a workaround.
+    if (std::exchange(internals().forceNeedsSecureInputReevaluation, false))
+        couldChangeSecureInputState = true;
+
     // Selection being none is a temporary state when editing. Flipping secure input state too quickly was causing trouble (not fully understood).
     if (couldChangeSecureInputState && newEditorState.selectionType != WebCore::SelectionType::None) {
         if (RefPtr pageClient = this->pageClient())
@@ -804,7 +907,8 @@ void WebPageProxy::didUpdateEditorState(const EditorState& oldEditorState, const
     if (newEditorState.shouldIgnoreSelectionChanges)
         return;
 
-    updateFontAttributesAfterEditorStateChange();
+    if (!newEditorState.triggeredBySelectionGeometryChange)
+        updateFontAttributesAfterEditorStateChange();
     if (RefPtr pageClient = this->pageClient())
         pageClient->selectionDidChange();
 }
@@ -814,6 +918,14 @@ void WebPageProxy::startWindowDrag()
     if (RefPtr pageClient = this->pageClient())
         pageClient->startWindowDrag();
 }
+
+#if ENABLE(DOCUMENT_PIP)
+void WebPageProxy::startDocumentPictureInPictureWindowDrag(IPC::Connection& connection)
+{
+    MESSAGE_CHECK_BASE(isDocumentPictureInPicture(), connection);
+    startWindowDrag();
+}
+#endif
 
 NSWindow *WebPageProxy::platformWindow()
 {
@@ -854,15 +966,86 @@ RetainPtr<NSEvent> WebPageProxy::createSyntheticEventForContextMenu(FloatPoint l
     return [NSEvent mouseEventWithType:NSEventTypeRightMouseUp location:location modifierFlags:0 timestamp:0 windowNumber:[window windowNumber] context:nil eventNumber:0 clickCount:0 pressure:0];
 }
 
-void WebPageProxy::platformDidSelectItemFromActiveContextMenu(const WebContextMenuItemData& item, CompletionHandler<void()>&& completionHandler)
+void WebPageProxy::platformDidSelectItemFromActiveContextMenu(const WebContextMenuItemData& item, std::optional<FrameIdentifier> frameID, CompletionHandler<void()>&& completionHandler)
 {
     if (item.action() == ContextMenuItemTagPaste)
-        grantAccessToCurrentPasteboardData(NSPasteboardNameGeneral, WTF::move(completionHandler));
+        grantAccessToCurrentPasteboardData(NSPasteboardNameGeneral, WTF::move(completionHandler), frameID);
     else
         completionHandler();
 }
 
+#if HAVE(APPKIT_GESTURES_SUPPORT)
+
+void WebPageProxy::requestContextMenuForDrag(const IntPoint& locationInRootView, CompletionHandler<void(RetainPtr<NSMenu>)>&& completionHandler)
+{
+    auto frameID = m_dragSourceFrameID;
+    Ref process = processContainingFrame(frameID);
+
+    RefPtr pageClient = this->pageClient();
+    bool hasDragSource = frameID || m_dragSourceProcess;
+    if (!hasRunningProcess() || !pageClient || (hasDragSource && process.ptr() != m_dragSourceProcess.get()))
+        return completionHandler(nullptr);
+
+    // AppKit only asks again once it's done with the earlier menu.
+    internals().contextMenuProxyForDrag = nullptr;
+
+    // A newer request answers one that no menu has taken yet with nil.
+    auto previousRequest = std::exchange(internals().contextMenuForDragRequest, std::nullopt);
+
+    auto requestID = ContextMenuForDragRequestIdentifier::generate();
+    auto locationInWindow = pageClient->rootViewToWindow(IntRect { locationInRootView, { } }).location();
+    RetainPtr window = pageClient->platformWindow();
+    IntPoint locationInScreen { globalPoint(locationInWindow, window.get()) };
+    internals().contextMenuForDragRequest.emplace(requestID, WeakPtr { process }, WTF::move(completionHandler));
+    sendWithAsyncReplyToProcessContainingFrame(frameID, Messages::WebPage::RequestContextMenuForDrag(frameID, locationInRootView, locationInScreen, requestID), Messages::WebPage::RequestContextMenuForDrag::Reply { [weakThis = WeakPtr { *this }, requestID] {
+        RefPtr protectedThis = weakThis;
+        if (!protectedThis)
+            return;
+
+        // A menu for this request arrives before the reply and takes the handler, so a handler still here got no menu.
+        auto& request = protectedThis->internals().contextMenuForDragRequest;
+        if (request && request->identifier == requestID)
+            std::exchange(request, std::nullopt)->completionHandler(nullptr);
+    } });
+
+    if (previousRequest)
+        previousRequest->completionHandler(nullptr);
+}
+
+CompletionHandler<void(RetainPtr<NSMenu>)> WebPageProxy::takeContextMenuForDragCompletionHandler(WebContextMenuProxy& proxy)
+{
+    // showContextMenuFromFrame has checked that the menu is for this request.
+    auto& request = internals().contextMenuForDragRequest;
+    if (!request)
+        return { };
+
+    internals().contextMenuProxyForDrag = proxy;
+    auto takenRequest = std::exchange(request, std::nullopt);
+    return WTF::move(takenRequest->completionHandler);
+}
+
+#endif // HAVE(APPKIT_GESTURES_SUPPORT)
+
 #endif
+
+void WebPageProxy::executeUserInitiatedCopyCommand()
+{
+    if (!hasRunningProcess())
+        return;
+
+    RefPtr focusedFrame = focusedOrMainFrame();
+    auto frameID = focusedFrame ? std::optional(focusedFrame->frameID()) : std::nullopt;
+    executeEditCommand("copy"_s, { }, grantUserInitiatedCopy(frameID));
+}
+
+CompletionHandler<void()> WebPageProxy::grantUserInitiatedCopy(std::optional<FrameIdentifier> frameID)
+{
+    Ref process = processContainingFrame(frameID);
+    auto grantID = WebPasteboardProxy::singleton().grantUserInitiatedCopy(process, identifier());
+    return [process = WTF::move(process), grantID] {
+        WebPasteboardProxy::singleton().revokeUserInitiatedCopy(process, grantID);
+    };
+}
 
 std::optional<IPC::AsyncReplyID> WebPageProxy::willPerformPasteCommand(DOMPasteAccessCategory pasteAccessCategory, CompletionHandler<void()>&& completionHandler, std::optional<FrameIdentifier> frameID)
 {
@@ -903,6 +1086,16 @@ void WebPageProxy::updatePDFHUDLocation(PDFPluginIdentifier identifier, const We
         pageClient->updatePDFHUDLocation(identifier, rect);
 }
 
+#if ENABLE(AX_PDF_SUPPORT)
+
+void WebPageProxy::updatePDFHUDAccessibilityDisplayMode(PDFPluginIdentifier identifier, PDFAccessibilityDisplayModeState accessibilityDisplayModeState)
+{
+    if (RefPtr pageClient = this->pageClient())
+        pageClient->updatePDFHUDAccessibilityDisplayMode(identifier, accessibilityDisplayModeState);
+}
+
+#endif // ENABLE(AX_PDF_SUPPORT)
+
 void WebPageProxy::showPDFHUD(PDFPluginIdentifier identifier)
 {
     if (RefPtr pageClient = this->pageClient())
@@ -918,6 +1111,15 @@ void WebPageProxy::pdfZoomOut(PDFPluginIdentifier identifier, WebCore::FrameIden
 {
     sendToProcessContainingFrame(frameID, Messages::WebPage::ZoomPDFOut(identifier));
 }
+
+#if ENABLE(AX_PDF_SUPPORT)
+
+void WebPageProxy::pdfToggleAccessibilityDisplayMode(PDFPluginIdentifier identifier, WebCore::FrameIdentifier frameID)
+{
+    sendToProcessContainingFrame(frameID, Messages::WebPage::TogglePDFAccessibilityDisplayMode(identifier));
+}
+
+#endif // ENABLE(AX_PDF_SUPPORT)
 
 void WebPageProxy::pdfSaveToPDF(PDFPluginIdentifier identifier, WebCore::FrameIdentifier frameID)
 {
@@ -964,6 +1166,11 @@ void WebPageProxy::showColorPanel()
 
 Color WebPageProxy::platformUnderPageBackgroundColor() const
 {
+#if ENABLE(ADAPTIVE_DARK_MODE)
+    if (auto color = axCustomColorModeUnderPageBackgroundColor(); color.isValid())
+        return color;
+#endif
+
 #if ENABLE(DARK_MODE_CSS)
     return WebCore::roundAndClampToSRGBALossy(RetainPtr { NSColor.controlBackgroundColor.CGColor }.get());
 #else
@@ -1002,7 +1209,7 @@ void WebPageProxy::handleContextMenuLookUpImage()
     if (!imageBitmap)
         return;
 
-    showImageInQuickLookPreviewPanel(*imageBitmap, result.tooltipText, URL { result.absoluteImageURL }, QuickLookPreviewActivity::VisualSearch);
+    showImageInQuickLookPreviewPanel(*imageBitmap, result.tooltipText, URL { result.absoluteImageURL.impl() }, QuickLookPreviewActivity::VisualSearch);
 }
 
 void WebPageProxy::showImageInQuickLookPreviewPanel(ShareableBitmap& imageBitmap, const String& tooltip, const URL& imageURL, QuickLookPreviewActivity activity)
@@ -1194,25 +1401,270 @@ void WebPageProxy::platformUnlockPointer()
 void WebPageProxy::interruptSyntheticMomentumScrolling()
 {
     auto timestamp = MonotonicTime::now();
-    WebWheelEvent cancelEvent {
-        { WebEventType::Wheel, { }, timestamp, WTF::UUID::createVersion4() },
-        WebCore::IntPoint { },
-        WebCore::IntPoint { },
-        WebCore::FloatSize { },
-        WebCore::FloatSize { },
-        WebWheelEvent::Granularity::ScrollByPixelWheelEvent,
-        false,
-        WebWheelEvent::Phase::Cancelled,
-        WebWheelEvent::Phase::None,
-        true,
-        1,
-        WebCore::FloatSize { },
-        timestamp,
-        std::nullopt,
-        WebWheelEvent::MomentumEndType::Interrupted,
-        WebEventInputSource::Automation
+    Ref cancelEvent = WebWheelEvent::create({ WebEventType::Wheel, { }, timestamp }, {
+        .granularity = WebWheelEvent::Granularity::ScrollByPixelWheelEvent,
+        .directionInvertedFromDevice = false,
+        .phase = WebWheelEvent::Phase::Cancelled,
+        .momentumPhase = WebWheelEvent::Phase::None,
+        .hasPreciseScrollingDeltas = true,
+        .scrollCount = 1,
+        .ioHIDEventTimestamp = timestamp,
+        .rawPlatformDelta = std::nullopt,
+        .momentumEndType = WebWheelEvent::MomentumEndType::Interrupted,
+        // This is tagged as coming from a touch even when a trackpad swipe ends it, which also keeps
+        // WebCore from taking the event's empty position as the mouse location.
+        .inputSource = WebEventInputSource::Touch,
+    });
+    handleNativeWheelEvent(NativeWebWheelEvent::create(cancelEvent));
+}
+
+void WebPageProxy::dispatchTrackedPointerEvent(std::optional<FrameIdentifier> frameID, WebEventPhase phase, const FloatPoint& locationInRootView, OptionSet<WebEventModifier> modifiers, CompletionHandler<void(bool)>&& completionHandler)
+{
+    sendWithAsyncReplyToProcessContainingFrame(frameID, Messages::WebPage::DispatchTrackedPointerEvent(frameID, phase, locationInRootView, modifiers), Messages::WebPage::DispatchTrackedPointerEvent::Reply { [weakThis = WeakPtr { *this }, phase, modifiers, completionHandler = WTF::move(completionHandler)](bool wasCanceled, std::optional<RemoteUserInputEventData> remoteUserInputEventData) mutable {
+        RefPtr protectedThis = weakThis.get();
+        if (!protectedThis || !remoteUserInputEventData)
+            return completionHandler(wasCanceled);
+
+        protectedThis->dispatchTrackedPointerEvent(remoteUserInputEventData->targetFrameID, phase, FloatPoint { remoteUserInputEventData->transformedPoint }, modifiers, WTF::move(completionHandler));
+    } });
+}
+
+// A frame's process, which its page can compromise, sends highlights that the UI process draws over the page on every
+// redraw, so they are limited. A highlight of a real page needs far less, but an extreme transform or a huge node list
+// can exceed these, so a highlight past them is dropped like one that cannot apply, rather than failing a MESSAGE_CHECK.
+// The drawing code also expects finite geometry, and geometry this far off the page is never visible.
+static constexpr float maximumFrameHighlightCoordinate { 1e9 };
+static constexpr size_t maximumFrameHighlightItemCount { 50000 };
+static constexpr size_t maximumFrameHighlightStringLength { 1000 };
+static constexpr size_t maximumFrameHighlightTextLength { 1000000 };
+
+struct FrameHighlightSize {
+    size_t itemCount { 0 };
+    size_t textLength { 0 };
+};
+
+static bool isWithinLimits(const FloatPoint& point, FrameHighlightSize&)
+{
+    return std::abs(point.x()) <= maximumFrameHighlightCoordinate && std::abs(point.y()) <= maximumFrameHighlightCoordinate;
+}
+
+static bool isWithinLimits(const FloatQuad& quad, FrameHighlightSize& size)
+{
+    return isWithinLimits(quad.p1(), size) && isWithinLimits(quad.p2(), size) && isWithinLimits(quad.p3(), size) && isWithinLimits(quad.p4(), size);
+}
+
+static bool isWithinLimits(const FloatLine& line, FrameHighlightSize& size)
+{
+    return isWithinLimits(line.start(), size) && isWithinLimits(line.end(), size);
+}
+
+static bool isWithinLimits(const String& string, FrameHighlightSize& size)
+{
+    size.textLength += string.length();
+    return string.length() <= maximumFrameHighlightStringLength && size.textLength <= maximumFrameHighlightTextLength;
+}
+
+static bool isWithinLimits(const InspectorOverlayLabel::Content& content, FrameHighlightSize& size)
+{
+    return isWithinLimits(content.text, size);
+}
+
+static bool isWithinLimits(const InspectorOverlayHighlight::GridHighlightOverlay::Area& area, FrameHighlightSize& size)
+{
+    return isWithinLimits(area.name, size) && isWithinLimits(area.quad, size);
+}
+
+static bool isWithinLimits(const Path& path, FrameHighlightSize& size)
+{
+    bool allPointsAreWithinLimits { true };
+    path.applyElements([&](const PathElement& element) {
+        ++size.itemCount;
+        std::span<const FloatPoint> points { element.points };
+        switch (element.type) {
+        case PathElement::Type::MoveToPoint:
+        case PathElement::Type::AddLineToPoint:
+            points = points.first(1);
+            break;
+        case PathElement::Type::AddQuadCurveToPoint:
+            points = points.first(2);
+            break;
+        case PathElement::Type::AddCurveToPoint:
+            break;
+        case PathElement::Type::CloseSubpath:
+            points = { };
+            break;
+        }
+        for (auto& point : points)
+            allPointsAreWithinLimits = allPointsAreWithinLimits && isWithinLimits(point, size);
+    });
+    return allPointsAreWithinLimits && size.itemCount <= maximumFrameHighlightItemCount;
+}
+
+static bool isWithinLimits(const InspectorOverlayLabel&, FrameHighlightSize&);
+static bool isWithinLimits(const InspectorOverlayHighlight::GridHighlightOverlay&, FrameHighlightSize&);
+static bool isWithinLimits(const InspectorOverlayHighlight::FlexHighlightOverlay&, FrameHighlightSize&);
+static bool isWithinLimits(const InspectorOverlayHighlight::NodeInfo&, FrameHighlightSize&);
+
+template<typename T> static bool isWithinLimits(const Vector<T>& values, FrameHighlightSize& size)
+{
+    size.itemCount += values.size();
+    return size.itemCount <= maximumFrameHighlightItemCount && std::ranges::all_of(values, [&](auto& value) {
+        return isWithinLimits(value, size);
+    });
+}
+
+static bool isWithinLimits(const InspectorOverlayLabel& label, FrameHighlightSize& size)
+{
+    return isWithinLimits(label.location(), size) && isWithinLimits(label.contents(), size);
+}
+
+static bool isWithinLimits(const InspectorOverlayHighlight::GridHighlightOverlay& overlay, FrameHighlightSize& size)
+{
+    return isWithinLimits(overlay.gridLines, size) && isWithinLimits(overlay.gaps, size) && isWithinLimits(overlay.areas, size) && isWithinLimits(overlay.labels, size);
+}
+
+static bool isWithinLimits(const InspectorOverlayHighlight::FlexHighlightOverlay& overlay, FrameHighlightSize& size)
+{
+    return isWithinLimits(overlay.containerBounds, size) && isWithinLimits(overlay.itemBounds, size) && isWithinLimits(overlay.mainAxisGaps, size) && isWithinLimits(overlay.mainAxisSpaceBetweenItemsAndGaps, size)
+        && isWithinLimits(overlay.spaceBetweenItemsAndCrossAxisSpace, size) && isWithinLimits(overlay.crossAxisGaps, size) && isWithinLimits(overlay.labels, size);
+}
+
+static bool isWithinLimits(const InspectorOverlayHighlight::NodeInfo& nodeInfo, FrameHighlightSize& size)
+{
+    if (auto& shape { nodeInfo.shapeOutside }) {
+        if ((shape->boundingQuad && !isWithinLimits(*shape->boundingQuad, size)) || (shape->marginPath && !isWithinLimits(*shape->marginPath, size)) || !isWithinLimits(shape->shapePath, size))
+            return false;
+    }
+    return isWithinLimits(nodeInfo.quads, size) && isWithinLimits(nodeInfo.titleContents, size)
+        && (!nodeInfo.gridHighlightOverlay || isWithinLimits(*nodeInfo.gridHighlightOverlay, size)) && (!nodeInfo.flexHighlightOverlay || isWithinLimits(*nodeInfo.flexHighlightOverlay, size));
+}
+
+static bool isWithinLimits(const InspectorOverlayHighlight& highlight)
+{
+    FrameHighlightSize size;
+    return isWithinLimits(highlight.quads, size) && isWithinLimits(highlight.gridHighlightOverlays, size) && isWithinLimits(highlight.flexHighlightOverlays, size) && isWithinLimits(highlight.nodeInfos, size);
+}
+
+// A highlight can race with its frame leaving the sender's process, so drop a message that cannot
+// apply rather than failing a MESSAGE_CHECK, which would terminate a web process that did nothing wrong.
+void WebPageProxy::showFrameInspectorHighlight(IPC::Connection& connection, FrameIdentifier frameID, InspectorOverlayHighlight&& highlight)
+{
+    if (m_isClosed || !protect(preferences())->siteIsolationEnabled() || !m_inspectorController->hasFrontends())
+        return;
+
+    RefPtr frame { WebFrameProxy::webFrame(frameID) };
+    Ref process { WebProcessProxy::fromConnection(connection) };
+    if (!frame || frame->page() != this || &frame->process() != process.ptr())
+        return;
+
+    if (!isWithinLimits(highlight)) {
+        m_inspectorController->clearFrameHighlight(frameID);
+        return;
+    }
+
+    // The UI process builds frame rulers itself from showRulers, so drop rulerData rather than store it unchecked.
+    highlight.rulerData = std::nullopt;
+    m_inspectorController->setFrameHighlight(frameID, process->coreProcessIdentifier(), WTF::move(highlight));
+}
+
+void WebPageProxy::hideFrameInspectorHighlight(IPC::Connection& connection, FrameIdentifier frameID)
+{
+    RefPtr frame { WebFrameProxy::webFrame(frameID) };
+    Ref process { WebProcessProxy::fromConnection(connection) };
+    if (!frame || frame->page() != this || &frame->process() != process.ptr())
+        return;
+
+    m_inspectorController->clearFrameHighlight(frameID);
+}
+
+RetainPtr<NSDictionary> WebPageProxy::frameInspectorHighlightsForTesting() const
+{
+    auto dictionaryForRect = [](const FloatRect& rect) {
+        return adoptNS([@{ @"x": @(rect.x()), @"y": @(rect.y()), @"width": @(rect.width()), @"height": @(rect.height()) } mutableCopy]);
     };
-    handleNativeWheelEvent(NativeWebWheelEvent { cancelEvent });
+
+    auto pageGeometry { m_inspectorController->frameHighlightPageGeometry() };
+    auto highlights { m_inspectorController->frameHighlightsForDrawing() };
+    NullGraphicsContext context;
+    auto geometry { InspectorOverlay::drawFrameHighlights(context, highlights, pageGeometry, m_inspectorController->showRulers()) };
+
+    RetainPtr frames { adoptNS([[NSMutableArray alloc] init]) };
+    for (size_t frameIndex = 0; frameIndex < highlights.size(); ++frameIndex) {
+        auto& highlight { highlights[frameIndex].get() };
+        auto& frameGeometry { geometry.frames[frameIndex] };
+
+        RetainPtr nodes { adoptNS([[NSMutableArray alloc] init]) };
+        for (size_t i = 0; i < frameGeometry.nodes.size(); ++i) {
+            auto& nodeGeometry { frameGeometry.nodes[i] };
+            RetainPtr node { adoptNS([[NSMutableDictionary alloc] init]) };
+            [node setObject:dictionaryForRect(nodeGeometry.bounds).get() forKey:@"bounds"];
+            if (!nodeGeometry.guidesBounds.isEmpty())
+                [node setObject:dictionaryForRect(nodeGeometry.guidesBounds).get() forKey:@"guides"];
+
+            if (!nodeGeometry.titleBounds.isEmpty()) {
+                StringBuilder titleText;
+                for (auto& content : borrow(highlight.nodeInfos[i].titleContents))
+                    titleText.append(content.text);
+
+                RetainPtr title { dictionaryForRect(nodeGeometry.titleBounds) };
+                [title setObject:titleText.toString().createNSString().get() forKey:@"text"];
+                [node setObject:title.get() forKey:@"title"];
+            }
+
+            [nodes addObject:node.get()];
+        }
+
+        RetainPtr quads { adoptNS([[NSMutableArray alloc] init]) };
+        for (auto& quad : borrow(highlight.quads))
+            [quads addObject:dictionaryForRect(quad.boundingBox()).get()];
+
+        FloatRect gridLinesBounds { FloatRect::smallestRect() };
+        RetainPtr gridLabels { adoptNS([[NSMutableArray alloc] init]) };
+        auto addGridOverlay = [&](const InspectorOverlayHighlight::GridHighlightOverlay& gridOverlay) {
+            for (auto& gridLine : gridOverlay.gridLines) {
+                gridLinesBounds.extend(gridLine.start());
+                gridLinesBounds.extend(gridLine.end());
+            }
+            for (auto label : gridOverlay.labels) {
+                auto labelBounds { label.draw(context).boundingRect() };
+                labelBounds.moveBy(label.location());
+                [gridLabels addObject:dictionaryForRect(labelBounds).get()];
+            }
+        };
+        for (auto& nodeInfo : borrow(highlight.nodeInfos)) {
+            if (nodeInfo.gridHighlightOverlay)
+                addGridOverlay(*nodeInfo.gridHighlightOverlay);
+        }
+        for (auto& gridOverlay : borrow(highlight.gridHighlightOverlays))
+            addGridOverlay(gridOverlay);
+
+        RetainPtr frame { adoptNS([@{ @"nodes": nodes.get(), @"quads": quads.get(), @"gridLabels": gridLabels.get() } mutableCopy]) };
+        if (!gridLinesBounds.isSmallest()) {
+            // As drawn, under the view's clip.
+            gridLinesBounds.intersect({ { }, pageGeometry.viewportSize });
+            [frame setObject:dictionaryForRect(gridLinesBounds).get() forKey:@"gridLines"];
+        }
+        [frames addObject:frame.get()];
+    }
+
+    RetainPtr result { adoptNS([@{
+        @"frames": frames.get(),
+        @"viewport": @{ @"width": @(pageGeometry.viewportSize.width()), @"height": @(pageGeometry.viewportSize.height()) },
+    } mutableCopy]) };
+
+    if (auto& rulers { geometry.rulers }) {
+        [result setObject:@{
+            @"top": @(rulers->drawTopEdge),
+            @"left": @(rulers->drawLeftEdge),
+            @"viewportLabel": rulers->viewportSizeText.createNSString().get(),
+        } forKey:@"rulers"];
+    }
+
+    // What the view last drew against, rather than what this recomputes, so tests can check that it redraws.
+    if (auto& drawnPageGeometry { m_inspectorController->drawnFrameHighlightPageGeometry() })
+        [result setObject:@{ @"x": @(drawnPageGeometry->scrollOffset.x()), @"y": @(drawnPageGeometry->scrollOffset.y()) } forKey:@"drawnScrollOffset"];
+
+    return result;
 }
 
 } // namespace WebKit

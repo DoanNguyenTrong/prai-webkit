@@ -34,6 +34,7 @@
 #import <WebCore/HTTPStatusCodes.h>
 #import <WebCore/NetscapePlugInStreamLoader.h>
 #import <WebCore/SharedBuffer.h>
+#import <pal/cocoa/SPIConstants.h>
 #import <pal/spi/cg/CoreGraphicsSPI.h>
 #import <wtf/Borrow.h>
 #import <wtf/CallbackAggregator.h>
@@ -46,7 +47,7 @@
 #import <wtf/TZoneMallocInlines.h>
 #import <wtf/text/MakeString.h>
 
-#import "PDFKitSoftLink.h"
+#import <pal/cocoa/PDFKitSoftLink.h>
 
 namespace WebKit {
 using namespace WebCore;
@@ -67,8 +68,8 @@ public:
     {
     }
 
-    NetscapePlugInStreamLoader* NODELETE streamLoader() { return m_streamLoader; }
-    void NODELETE setStreamLoader(NetscapePlugInStreamLoader& loader) { m_streamLoader = loader; }
+    NODELETE NetscapePlugInStreamLoader* streamLoader() { return m_streamLoader; }
+    NODELETE void setStreamLoader(NetscapePlugInStreamLoader& loader) { m_streamLoader = loader; }
     void clearStreamLoader();
     void addData(std::span<const uint8_t> data) { m_accumulatedData.append(data); }
 
@@ -77,10 +78,10 @@ public:
     bool completeIfPossible(PDFIncrementalLoader&);
     void completeUnconditionally(PDFIncrementalLoader&);
 
-    uint64_t NODELETE position() const { return m_position; }
-    size_t NODELETE count() const { return m_count; }
+    NODELETE uint64_t position() const { return m_position; }
+    NODELETE size_t count() const { return m_count; }
 
-    const Vector<uint8_t>& NODELETE accumulatedData() const { return m_accumulatedData; };
+    NODELETE const Vector<uint8_t>& accumulatedData() const { return m_accumulatedData; };
 
 private:
     uint64_t m_position { 0 };
@@ -113,15 +114,19 @@ void ByteRangeRequest::completeWithAccumulatedData(PDFIncrementalLoader& loader)
 {
     ASSERT(isMainRunLoop());
 
-    Borrow accumulatedData = m_accumulatedData;
-    auto data = accumulatedData->span();
-    if (data.size() > m_count) {
-        RELEASE_LOG_ERROR(IncrementalPDF, "PDF byte range request got more bytes back from the server than requested. This is likely due to a misconfigured server. Capping result at the requested number of bytes.");
-        data = data.first(m_count);
-    }
+    size_t completionSize;
+    {
+        Borrow accumulatedData = m_accumulatedData;
+        auto data = accumulatedData->span();
+        if (data.size() > m_count) {
+            RELEASE_LOG_ERROR(IncrementalPDF, "PDF byte range request got more bytes back from the server than requested. This is likely due to a misconfigured server. Capping result at the requested number of bytes.");
+            data = data.first(m_count);
+        }
 
-    m_completionHandler(data);
-    loader.requestDidCompleteWithAccumulatedData(*this, data.size());
+        m_completionHandler(data);
+        completionSize = data.size();
+    }
+    loader.requestDidCompleteWithAccumulatedData(*this, completionSize);
 }
 
 bool ByteRangeRequest::completeIfPossible(PDFIncrementalLoader& loader)
@@ -326,9 +331,10 @@ void PDFIncrementalLoader::receivedNonLinearizedPDFSentinel()
     incrementalLoaderLog(makeString("Cancelling all "_s, m_requestData->streamLoaderMap.size(), " range request loaders"_s));
 #endif
 
-    for (auto iterator = m_requestData->streamLoaderMap.begin(); iterator != m_requestData->streamLoaderMap.end(); iterator = m_requestData->streamLoaderMap.begin()) {
-        removeOutstandingByteRangeRequest(iterator->value);
-        cancelAndForgetStreamLoader(protect(iterator->key));
+    while (!m_requestData->streamLoaderMap.isEmpty()) {
+        auto [streamLoader, identifier] = *borrow(m_requestData->streamLoaderMap).begin();
+        removeOutstandingByteRangeRequest(identifier);
+        cancelAndForgetStreamLoader(streamLoader);
     }
 }
 
@@ -398,7 +404,7 @@ void PDFIncrementalLoader::incrementalPDFStreamDidReceiveData(const SharedBuffer
         return;
 
     HashSet<ByteRangeRequestIdentifier> handledRequests;
-    for (auto& request : m_requestData->outstandingByteRangeRequests.values()) {
+    for (auto& request : borrow(m_requestData->outstandingByteRangeRequests).values()) {
         if (request.completeIfPossible(*this))
             handledRequests.add(request.identifier());
     }
@@ -421,7 +427,7 @@ void PDFIncrementalLoader::unconditionalCompleteOutstandingRangeRequests()
 {
     ASSERT(isMainRunLoop());
 
-    for (auto& request : m_requestData->outstandingByteRangeRequests.values())
+    for (auto& request : borrow(m_requestData->outstandingByteRangeRequests).values())
         request.completeUnconditionally(*this);
 
     m_requestData->outstandingByteRangeRequests.clear();
@@ -440,7 +446,7 @@ size_t PDFIncrementalLoader::getResourceBytesAtPositionAfterLoadingComplete(std:
 
 void PDFIncrementalLoader::getResourceBytesAtPosition(size_t count, off_t position, DataRequestCompletionHandler&& completionHandler)
 {
-    ASSERT(isMainRunLoop());
+    RELEASE_ASSERT(isMainRunLoop());
     ASSERT(position >= 0);
 
     RefPtr plugin = m_plugin.get();
@@ -466,18 +472,26 @@ void PDFIncrementalLoader::getResourceBytesAtPosition(size_t count, off_t positi
     plugin->startByteRangeRequest(m_streamLoaderClient.get(), identifier, position, count);
 }
 
-void PDFIncrementalLoader::streamLoaderDidStart(ByteRangeRequestIdentifier requestIdentifier, RefPtr<NetscapePlugInStreamLoader>&& streamLoader)
+void PDFIncrementalLoader::streamLoaderDidStart(ByteRangeRequestIdentifier requestIdentifier, RefPtr<NetscapePlugInStreamLoader>&& streamLoaderMoveIn)
 {
+    RefPtr streamLoader = WTF::move(streamLoaderMoveIn);
     if (!streamLoader)
         return;
 
-    auto iterator = m_requestData->outstandingByteRangeRequests.find(requestIdentifier);
-    if (iterator == m_requestData->outstandingByteRangeRequests.end()) {
+    bool foundRequest = false;
+    {
+        Borrow outstandingByteRangeRequests { m_requestData->outstandingByteRangeRequests };
+        auto iterator = outstandingByteRangeRequests->find(requestIdentifier);
+        if (iterator != outstandingByteRangeRequests->end()) {
+            iterator->value.setStreamLoader(*streamLoader);
+            foundRequest = true;
+        }
+    }
+    if (!foundRequest) {
         streamLoader->cancel(streamLoader->cancelledError());
         return;
     }
 
-    iterator->value.setStreamLoader(*streamLoader);
     m_requestData->streamLoaderMap.set(streamLoader.releaseNonNull(), requestIdentifier);
 
 #if !LOG_DISABLED
@@ -735,7 +749,7 @@ void PDFIncrementalLoader::dataProviderGetByteRanges(CFMutableArrayRef buffers, 
             protectedLoader->getResourceBytesAtPosition(ranges[i].length, ranges[i].location, [i, &dataResults, dataSemaphore, callbackAggregator](std::span<const uint8_t> bytes) {
                 if (dataSemaphore->wasSignaled())
                     return;
-                dataResults[i] = adoptCF(CFDataCreate(kCFAllocatorDefault, bytes.data(), bytes.size()));
+                borrow(dataResults)[i] = adoptCF(CFDataCreate(kCFAllocatorDefault, bytes.data(), bytes.size()));
             });
         }
     });
@@ -747,7 +761,7 @@ void PDFIncrementalLoader::dataProviderGetByteRanges(CFMutableArrayRef buffers, 
     incrementalLoaderLog(makeString("PDF data provider finished receiving the requested "_s, ranges.size(), " byte ranges"_s));
 #endif
 
-    for (auto& result : dataResults) {
+    for (auto& result : borrow(dataResults)) {
         if (!result)
             result = adoptCF(CFDataCreate(kCFAllocatorDefault, 0, 0));
         CFArrayAppendValue(buffers, result.get());
@@ -793,9 +807,9 @@ void PDFIncrementalLoader::threadEntry(Ref<PDFIncrementalLoader>&& loader)
     // Balanced by a deref inside of the dataProviderReleaseInfoCallback
     ref();
 
-    RetainPtr dataProvider = adoptCF(CGDataProviderCreateMultiRangeDirectAccess(this, kCGDataProviderIndeterminateSize, &dataProviderCallbacks));
-    CGDataProviderSetProperty(dataProvider.get(), kCGDataProviderHasHighLatency, kCFBooleanTrue);
-    m_backgroundThreadDocument = adoptNS([allocPDFDocumentInstance() initWithProvider:dataProvider.get()]);
+    RetainPtr dataProvider = adoptCF(CGDataProviderCreateMultiRangeDirectAccess(this, PAL::kCGDataProviderIndeterminateSize, &dataProviderCallbacks));
+    CGDataProviderSetProperty(dataProvider.get(), PAL::kCGDataProviderHasHighLatency, kCFBooleanTrue);
+    m_backgroundThreadDocument = adoptNS([PAL::allocPDFDocumentInstance() initWithProvider:dataProvider.get()]);
 
     // [PDFDocument initWithProvider:] will return nil in cases where the PDF is non-linearized.
     // In those cases we'll just keep buffering the entire PDF on the main thread.
@@ -837,7 +851,7 @@ void PDFIncrementalLoader::incrementalLoaderLog(const String& message)
         return;
 
     if (!isMainRunLoop()) {
-        callOnMainRunLoop([protectedPlugin = plugin, message = message.isolatedCopy()] {
+        callOnMainRunLoop([protectedPlugin = plugin, message] {
             protectedPlugin->incrementalLoaderLog(message);
         });
         return;

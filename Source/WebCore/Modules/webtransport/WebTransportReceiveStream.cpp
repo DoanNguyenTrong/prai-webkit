@@ -41,13 +41,16 @@
 
 namespace WebCore {
 
-ExceptionOr<Ref<WebTransportReceiveStream>> WebTransportReceiveStream::create(WebTransportStreamIdentifier identifier, WebTransportSession& session, JSDOMGlobalObject& globalObject, Ref<WebTransportReceiveStreamByteSource>&& source)
+ExceptionOr<Ref<WebTransportReceiveStream>> WebTransportReceiveStream::create(WebTransportStreamIdentifier identifier, WebTransportSession& session, JSDOMGlobalObject& globalObject, Ref<WebTransportReceiveStreamByteSource>&& sourceMoveIn)
 {
+    const Ref source = WTF::move(sourceMoveIn);
     Ref stream = adoptRef(*new WebTransportReceiveStream(protect(globalObject.scriptExecutionContext()).get(), identifier, session));
     stream->suspendIfNeeded();
 
-    ReadableByteStreamController::PullAlgorithm pullAlgorithm = [source](auto& globalObject, auto&) {
-        return source->pull(globalObject);
+    ReadableByteStreamController::PullAlgorithm pullAlgorithm = [source](auto& globalObject, auto& controller) {
+        auto [promise, deferred] = createPromiseAndWrapper(globalObject);
+        source->pull(globalObject, controller, WTF::move(deferred));
+        return promise;
     };
 
     ReadableByteStreamController::CancelAlgorithm cancelAlgorithm = [source](auto& globalObject, auto&, auto&& reason) {
@@ -68,8 +71,9 @@ WebTransportReceiveStream::WebTransportReceiveStream(ScriptExecutionContext* con
 
 WebTransportReceiveStream::~WebTransportReceiveStream() = default;
 
-void WebTransportReceiveStream::getStats(ScriptExecutionContext& context, Ref<DeferredPromise>&& promise)
+void WebTransportReceiveStream::getStats(ScriptExecutionContext& context, Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     RefPtr session = m_session.get();
     if (!session)
         return promise->reject(ExceptionCode::InvalidStateError);

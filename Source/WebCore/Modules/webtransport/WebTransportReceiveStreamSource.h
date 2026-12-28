@@ -37,12 +37,14 @@ class WebTransportReceiveStream;
 
 struct WebTransportStreamIdentifierType;
 
-using WebTransportStreamIdentifier = ObjectIdentifier<WebTransportStreamIdentifierType>;
+using WebTransportStreamIdentifier = AtomicObjectIdentifier<WebTransportStreamIdentifierType>;
 
 class WebTransportReceiveStreamSource : public RefCountedReadableStreamSource {
 public:
     static Ref<WebTransportReceiveStreamSource> createIncomingStreamsSource() { return adoptRef(*new WebTransportReceiveStreamSource()); }
     bool receiveIncomingStream(JSC::JSGlobalObject&, Ref<WebTransportReceiveStream>&);
+
+    void stopReceivingIncomingStreams() { m_isCancelled = true; }
 
 private:
     WebTransportReceiveStreamSource() = default;

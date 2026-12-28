@@ -101,6 +101,8 @@ HeapSnapshot = class HeapSnapshot
         this._title = title;
 
         let json = JSON.parse(snapshotDataString);
+        // Allow the large snapshot string to be collected before initialization finishes.
+        // eslint-disable-next-line no-useless-assignment
         snapshotDataString = null;
 
         let {version, type, nodes, nodeClassNames, edges, edgeTypes, edgeNames, roots, labels} = json;
@@ -150,11 +152,15 @@ HeapSnapshot = class HeapSnapshot
         this._nodeOrdinalIsGCRoot = new Uint8Array(this._nodeCount);
         this._buildDominatorIndexes(nodeOrdinalToPostOrderIndex, postOrderIndexToNodeOrdinal);
 
+        // Allow the large temporary index to be collected before initialization finishes.
+        // eslint-disable-next-line no-useless-assignment
         nodeOrdinalToPostOrderIndex = null;
 
         this._nodeOrdinalToRetainedSizes = new Uint32Array(this._nodeCount);
         this._buildRetainedSizes(postOrderIndexToNodeOrdinal);
 
+        // Allow the large temporary index to be collected before initialization finishes.
+        // eslint-disable-next-line no-useless-assignment
         postOrderIndexToNodeOrdinal = null;
 
         this._nodeOrdinalIsDead = new Uint8Array(this._nodeCount);
@@ -378,8 +384,9 @@ HeapSnapshot = class HeapSnapshot
         console.assert(this._targetId, "Should never use an imported snapshot to modify snapshots");
         console.assert(snapshots.every((x) => x._targetId), "Should never modify nodes of imported snapshots");
 
-        let previousSnapshotIndex = snapshots.indexOf(this) - 1;
-        let previousSnapshot = snapshots[previousSnapshotIndex];
+        // Snapshots of other targets contain other objects, so compare only with this target's previous snapshot.
+        let index = snapshots.indexOf(this);
+        let previousSnapshot = snapshots.findLast((snapshot, snapshotIndex) => snapshotIndex < index && snapshot._targetId === this._targetId);
         if (!previousSnapshot)
             return null;
 
@@ -424,6 +431,7 @@ HeapSnapshot = class HeapSnapshot
             collectedNodes[collectedNodesList[i]] = true;
 
         return {
+            targetId: this._targetId,
             collectedNodes,
             affectedSnapshots,
         };
@@ -494,7 +502,7 @@ HeapSnapshot = class HeapSnapshot
             // edgeData is the index.
             break;
         default:
-            console.error("Unexpected edge type: " + edgeType);
+            console.assert(false, edgeType, edgeData);
             break;
         }
 
@@ -863,7 +871,7 @@ HeapSnapshotDiff = class HeapSnapshotDiff
             }
         }
 
-        let {liveSize, categories} = HeapSnapshot.updateCategoriesAndMetadata(this._snapshot2, (nodeIdentifier) => this._addedNodeIdentifiers.has(nodeIdentifier));
+        let {categories} = HeapSnapshot.updateCategoriesAndMetadata(this._snapshot2, (nodeIdentifier) => this._addedNodeIdentifiers.has(nodeIdentifier));
         this._categories = categories;
     }
 

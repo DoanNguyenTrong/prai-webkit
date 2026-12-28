@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2005-2025 Apple Inc. All rights reserved.
+ * Copyright (C) 2005-2026 Apple Inc. All rights reserved.
  * Copyright (C) 2006 Alexey Proskuryakov
  *
  * Redistribution and use in source and binary forms, with or without
@@ -31,17 +31,18 @@
 #include "DoublePoint.h"
 #include "FloatRect.h"
 #include "FontCache.h"
-#include "FontCascade.h"
 #include "FontCustomPlatformData.h"
 #include "FontDescription.h"
+#include "GraphicsContext.h"
 #include "LocaleCocoa.h"
 #include "Logging.h"
 #include "OpenTypeCG.h"
 #include "PathCG.h"
 #include "SharedBuffer.h"
+#include "TextMatrixCoreText.h"
 #include <CoreText/CoreText.h>
 #include <float.h>
-#include <pal/cf/CoreTextSoftLink.h>
+#include <pal/cocoa/SPIConstants.h>
 #include <pal/spi/cf/CoreTextSPI.h>
 #include <pal/spi/cg/CoreGraphicsSPI.h>
 #include <unicode/uchar.h>
@@ -49,8 +50,11 @@
 #include <wtf/HexNumber.h>
 #include <wtf/MathExtras.h>
 #include <wtf/RetainPtr.h>
+#include <wtf/RuntimeApplicationChecks.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/cf/VectorCF.h>
+
+#include <pal/cf/CoreTextSoftLink.h>
 
 #if ENABLE(MULTI_REPRESENTATION_HEIC)
 #include "MultiRepresentationHEICMetrics.h"
@@ -61,6 +65,11 @@ namespace WebCore {
 static inline bool caseInsensitiveCompare(CFStringRef a, CFStringRef b)
 {
     return a && CFStringCompare(a, b, kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+}
+
+static bool fontHasEitherTable(CTFontRef ctFont, unsigned tableTag1, unsigned tableTag2)
+{
+    return CTFontHasTable(ctFont, tableTag1) || CTFontHasTable(ctFont, tableTag2);
 }
 
 static bool fontHasVerticalGlyphs(CTFontRef font)
@@ -79,22 +88,7 @@ bool fontFamilyShouldNotBeUsedForArabic(CFStringRef fontFamilyName)
     return (CFStringCompare(CFSTR("Times New Roman"), fontFamilyName, 0) == kCFCompareEqualTo)
         || (CFStringCompare(CFSTR("Arial"), fontFamilyName, 0) == kCFCompareEqualTo);
 }
-
-static const float kLineHeightAdjustment = 0.15f;
-
-static bool shouldUseAdjustment(CTFontRef font)
-{
-    RetainPtr<CFStringRef> familyName = adoptCF(CTFontCopyFamilyName(font));
-
-    if (!familyName || !CFStringGetLength(familyName.get()))
-        return false;
-
-    return caseInsensitiveCompare(familyName.get(), CFSTR("Times"))
-        || caseInsensitiveCompare(familyName.get(), CFSTR("Helvetica"))
-        || caseInsensitiveCompare(familyName.get(), CFSTR(".Helvetica NeueUI"));
-}
-
-#else
+#endif
 
 static bool needsAscentAdjustment(CFStringRef familyName)
 {
@@ -103,19 +97,12 @@ static bool needsAscentAdjustment(CFStringRef familyName)
         || caseInsensitiveCompare(familyName, CFSTR("Courier")));
 }
 
-#endif
-
 static bool isAhemFont(CFStringRef familyName)
 {
     return familyName && caseInsensitiveCompare(familyName, CFSTR("Ahem"));
 }
 
-bool fontHasEitherTable(CTFontRef ctFont, unsigned tableTag1, unsigned tableTag2)
-{
-    return CTFontHasTable(ctFont, tableTag1) || CTFontHasTable(ctFont, tableTag2);
-}
-
-void Font::platformInit()
+void FontBase::platformInit()
 {
     auto constexpr syntheticBoldScaleFactor = 36.0f;
     m_syntheticBoldOffset = m_platformData.syntheticBold() ? (m_platformData.size() / syntheticBoldScaleFactor) : 0.f;
@@ -146,7 +133,6 @@ void Font::platformInit()
     if (isAhemFont(familyName.get()))
         m_allowsAntialiasing = false;
 
-#if PLATFORM(MAC)
     // We need to adjust Times, Helvetica, and Courier to closely match the
     // vertical metrics of their Microsoft counterparts that are the de facto
     // web standard. The AppKit adjustment of 20% is too big and is
@@ -154,7 +140,6 @@ void Font::platformInit()
     // and add it to the ascent.
     if (origin() == Origin::Local && needsAscentAdjustment(familyName.get()))
         ascent += std::round((ascent + descent) * 0.15f);
-#endif
 
     if (isAhemFont(familyName.get())) {
         auto tolerance = [&] (auto a, auto b) {
@@ -169,46 +154,21 @@ void Font::platformInit()
     }
 
     // Compute line spacing before the line metrics hacks are applied.
-#if !PLATFORM(IOS_FAMILY)
     float lineSpacing = std::lround(ascent) + std::lround(descent) + std::lround(lineGap);
-#endif
 
-#if PLATFORM(MAC)
     // Hack Hiragino line metrics to allow room for marked text underlines.
     // <rdar://problem/5386183>
     if (descent < 3 && lineGap >= 3 && familyName && CFStringHasPrefix(familyName.get(), CFSTR("Hiragino"))) {
         lineGap -= 3 - descent;
         descent = 3;
     }
-#endif
-    
+
     if (platformData().orientation() == FontOrientation::Vertical && !isTextOrientationFallback())
         m_hasVerticalGlyphs = fontHasVerticalGlyphs(ctFont.get());
 
 #if PLATFORM(IOS_FAMILY)
-    CGFloat adjustment = shouldUseAdjustment(ctFont.get()) ? ceil((ascent + descent) * kLineHeightAdjustment) : 0;
-
-    lineGap = ceilf(lineGap);
-    float lineSpacing = std::ceil(ascent) + adjustment + std::ceil(descent) + lineGap;
-    ascent = ceilf(ascent + adjustment);
-    descent = ceilf(descent);
-
     m_shouldNotBeUsedForArabic = fontFamilyShouldNotBeUsedForArabic(familyName.get());
 #endif
-
-    CGFloat xHeight = 0;
-    if (m_platformData.size()) {
-        if (platformData().orientation() == FontOrientation::Horizontal) {
-            // Measure the actual character "x", since it's possible for it to extend below the baseline, and we need the
-            // reported x-height to only include the portion of the glyph that is above the baseline.
-            Glyph xGlyph = glyphForCharacter('x');
-            if (xGlyph)
-                xHeight = -CGRectGetMinY(platformBoundsForGlyph(xGlyph));
-            else
-                xHeight = CTFontGetXHeight(ctFont.get());
-        } else
-            xHeight = verticalRightOrientationFont().fontMetrics().xHeight().value_or(0);
-    }
 
     if (CTFontGetSymbolicTraits(ctFont.get()) & kCTFontTraitColorGlyphs) {
         if (RetainPtr cfBitVector = adoptCF(CTFontCopyColorGlyphCoverage(ctFont.get())))
@@ -223,7 +183,6 @@ void Font::platformInit()
     m_fontMetrics.setDescent(descent);
     m_fontMetrics.setCapHeight(capHeight);
     m_fontMetrics.setLineGap(lineGap);
-    m_fontMetrics.setXHeight(xHeight);
     m_fontMetrics.setLineSpacing(lineSpacing);
     m_fontMetrics.setUnderlinePosition(-CTFontGetUnderlinePosition(ctFont.get()));
     m_fontMetrics.setUnderlineThickness(CTFontGetUnderlineThickness(ctFont.get()));
@@ -257,21 +216,25 @@ void Font::platformCharWidthInit()
     initCharWidths();
 }
 
-bool Font::variantCapsSupportedForSynthesis(FontVariantCaps fontVariantCaps) const
+void Font::platformCharHeightInit()
 {
-    switch (fontVariantCaps) {
-    case FontVariantCaps::Small:
-        return supportsSmallCaps();
-    case FontVariantCaps::Petite:
-        return supportsPetiteCaps();
-    case FontVariantCaps::AllSmall:
-        return supportsAllSmallCaps();
-    case FontVariantCaps::AllPetite:
-        return supportsAllPetiteCaps();
-    default:
-        // Synthesis only supports the variant-caps values listed above.
-        return true;
+    CGFloat xHeight = 0;
+    if (m_platformData.size()) {
+        if (platformData().orientation() == FontOrientation::Horizontal) {
+            // Measure the actual character "x", since it's possible for it to extend below the baseline, and we need the
+            // reported x-height to only include the portion of the glyph that is above the baseline.
+            Glyph xGlyph = glyphForCharacter('x');
+            if (xGlyph)
+                xHeight = -CGRectGetMinY(platformBoundsForGlyph(xGlyph));
+            else {
+                RetainPtr ctFont = this->ctFont();
+                xHeight = CTFontGetXHeight(ctFont);
+            }
+        } else
+            xHeight = verticalRightOrientationFont().fontMetrics().xHeight().value_or(0);
     }
+
+    m_fontMetrics.setXHeight(xHeight);
 }
 
 static RetainPtr<CFDictionaryRef> smallCapsOpenTypeDictionary(CFStringRef key, int rawValue)
@@ -317,14 +280,45 @@ static void injectTrueTypeCoverage(int type, int selector, CTFontRef font, BitVe
     unionBitVectors(result, source.get());
 }
 
-bool Font::supportsOpenTypeAlternateHalfWidths() const
+static bool supportsOpenTypeFeature(CTFontRef font, CFStringRef featureTag)
+{
+    RetainPtr<CFArrayRef> features = adoptCF(CTFontCopyFeatures(font));
+    CFIndex featureCount = CFArrayGetCount(features.get());
+    for (CFIndex featureIndex = 0; featureIndex < featureCount; ++featureIndex) {
+        RetainPtr feature = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(features.get(), featureIndex));
+        RetainPtr featureTypeIdentifier = static_cast<CFNumberRef>(CFDictionaryGetValue(feature.get(), kCTFontFeatureTypeIdentifierKey));
+        if (!featureTypeIdentifier)
+            continue;
+
+        int rawFeatureTypeIdentifier;
+        CFNumberGetValue(featureTypeIdentifier.get(), kCFNumberIntType, &rawFeatureTypeIdentifier);
+        if (rawFeatureTypeIdentifier != kTextSpacingType)
+            continue;
+
+        RetainPtr featureSelectors = static_cast<CFArrayRef>(CFDictionaryGetValue(feature.get(), kCTFontFeatureTypeSelectorsKey));
+        if (!featureSelectors)
+            continue;
+        auto selectorsCount = CFArrayGetCount(featureSelectors.get());
+        for (CFIndex selectorIndex = 0; selectorIndex < selectorsCount; ++selectorIndex) {
+            RetainPtr featureSelector = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(featureSelectors.get(), selectorIndex));
+            RetainPtr openTypeTag = static_cast<CFStringRef>(CFDictionaryGetValue(featureSelector.get(), kCTFontOpenTypeFeatureTag));
+            if (!openTypeTag)
+                continue;
+            if (CFStringCompare(openTypeTag.get(), featureTag, 0) == kCFCompareEqualTo)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool FontBase::supportsOpenTypeAlternateHalfWidths() const
 {
     if (m_supportsOpenTypeAlternateHalfWidths == SupportsFeature::Unknown)
         m_supportsOpenTypeAlternateHalfWidths = supportsOpenTypeFeature(protect(ctFont()).get(), CFSTR("halt")) ? SupportsFeature::Yes : SupportsFeature::No;
     return m_supportsOpenTypeAlternateHalfWidths == SupportsFeature::Yes;
 }
 
-bool Font::supportsSmallCaps() const
+bool FontBase::supportsSmallCaps() const
 {
     if (m_supportsSmallCaps == SupportsFeature::Unknown) {
         BitVector glyphsSupportedBySmallCaps;
@@ -336,7 +330,7 @@ bool Font::supportsSmallCaps() const
     return m_supportsSmallCaps == SupportsFeature::Yes;
 }
 
-bool Font::supportsAllSmallCaps() const
+bool FontBase::supportsAllSmallCaps() const
 {
     if (m_supportsAllSmallCaps == SupportsFeature::Unknown) {
         BitVector glyphsSupportedByAllSmallCaps;
@@ -350,7 +344,7 @@ bool Font::supportsAllSmallCaps() const
     return m_supportsAllSmallCaps == SupportsFeature::Yes;
 }
 
-bool Font::supportsPetiteCaps() const
+bool FontBase::supportsPetiteCaps() const
 {
     if (m_supportsPetiteCaps == SupportsFeature::Unknown) {
         BitVector glyphsSupportedByPetiteCaps;
@@ -362,7 +356,7 @@ bool Font::supportsPetiteCaps() const
     return m_supportsPetiteCaps == SupportsFeature::Yes;
 }
 
-bool Font::supportsAllPetiteCaps() const
+bool FontBase::supportsAllPetiteCaps() const
 {
     if (m_supportsAllPetiteCaps == SupportsFeature::Unknown) {
         BitVector glyphsSupportedByAllPetiteCaps;
@@ -376,7 +370,7 @@ bool Font::supportsAllPetiteCaps() const
     return m_supportsAllPetiteCaps == SupportsFeature::Yes;
 }
 
-static RefPtr<Font> createDerivativeFont(CTFontRef font, float size, FontOrientation orientation, CTFontSymbolicTraits fontTraits, bool syntheticBold, bool syntheticItalic, FontWidthVariant fontWidthVariant, TextRenderingMode textRenderingMode, const FontCustomPlatformData* customPlatformData)
+static RefPtr<Font> createDerivativeFont(CTFontRef font, float size, FontOrientation orientation, CTFontSymbolicTraits fontTraits, bool syntheticBold, bool syntheticItalic, FontWidthVariant fontWidthVariant, const FontCustomPlatformData* customPlatformData, const FontMetricsOverrides& metricsOverrides)
 {
     if (!font)
         return nullptr;
@@ -390,7 +384,7 @@ static RefPtr<Font> createDerivativeFont(CTFontRef font, float size, FontOrienta
 
     bool usedSyntheticBold = (fontTraits & kCTFontBoldTrait) && !(scaledFontTraits & kCTFontTraitBold);
     bool usedSyntheticOblique = (fontTraits & kCTFontItalicTrait) && !(scaledFontTraits & kCTFontTraitItalic);
-    FontPlatformData scaledFontData(font, size, usedSyntheticBold, usedSyntheticOblique, orientation, fontWidthVariant, textRenderingMode, customPlatformData);
+    FontPlatformData scaledFontData(font, size, usedSyntheticBold, usedSyntheticOblique, orientation, fontWidthVariant, metricsOverrides, customPlatformData);
 
     return Font::create(scaledFontData);
 }
@@ -531,7 +525,18 @@ RefPtr<Font> Font::createFontWithoutSynthesizableFeatures() const
     RetainPtr ctFont = this->ctFont();
     CTFontSymbolicTraits fontTraits = CTFontGetSymbolicTraits(ctFont.get());
     RetainPtr newCTFont = createCTFontWithoutSynthesizableFeatures(ctFont.get());
-    return createDerivativeFont(newCTFont.get(), size, m_platformData.orientation(), fontTraits, m_platformData.syntheticBold(), m_platformData.syntheticOblique(), m_platformData.widthVariant(), m_platformData.textRenderingMode(), protect(m_platformData.customPlatformData()).get());
+    return createDerivativeFont(newCTFont.get(), size, m_platformData.orientation(), fontTraits, m_platformData.syntheticBold(), m_platformData.syntheticOblique(), m_platformData.widthVariant(), protect(m_platformData.customPlatformData()).get(), m_platformData.metricsOverrides());
+}
+
+const Font& Font::nonSyntheticBoldFont() const
+{
+    if (!m_platformData.syntheticBold())
+        return *this;
+    DerivedFonts& derivedFontData = ensureDerivedFontData();
+    if (!derivedFontData.nonSyntheticBoldFont)
+        derivedFontData.nonSyntheticBoldFont = create(FontPlatformData::cloneWithSyntheticBold(m_platformData, false), origin(), isInterstitial() ? IsInterstitial::Yes : IsInterstitial::No, visibility(), isTextOrientationFallback() ? IsOrientationFallback::Yes : IsOrientationFallback::No);
+    ASSERT(derivedFontData.nonSyntheticBoldFont != this);
+    return *derivedFontData.nonSyntheticBoldFont;
 }
 
 RefPtr<Font> Font::platformCreateScaledFont(const FontDescription&, float scaleFactor) const
@@ -542,38 +547,7 @@ RefPtr<Font> Font::platformCreateScaledFont(const FontDescription&, float scaleF
     RetainPtr<CTFontDescriptorRef> fontDescriptor = adoptCF(CTFontCopyFontDescriptor(ctFont.get()));
     RetainPtr<CTFontRef> scaledFont = adoptCF(CTFontCreateWithFontDescriptor(fontDescriptor.get(), size, nullptr));
 
-    return createDerivativeFont(scaledFont.get(), size, m_platformData.orientation(), fontTraits, m_platformData.syntheticBold(), m_platformData.syntheticOblique(), m_platformData.widthVariant(), m_platformData.textRenderingMode(), protect(m_platformData.customPlatformData()).get());
-}
-
-bool supportsOpenTypeFeature(CTFontRef font, CFStringRef featureTag)
-{
-    RetainPtr<CFArrayRef> features = adoptCF(CTFontCopyFeatures(font));
-    CFIndex featureCount = CFArrayGetCount(features.get());
-    for (CFIndex featureIndex = 0; featureIndex < featureCount; ++featureIndex) {
-        RetainPtr feature = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(features.get(), featureIndex));
-        RetainPtr featureTypeIdentifier = static_cast<CFNumberRef>(CFDictionaryGetValue(feature.get(), kCTFontFeatureTypeIdentifierKey));
-        if (!featureTypeIdentifier)
-            continue;
-
-        int rawFeatureTypeIdentifier;
-        CFNumberGetValue(featureTypeIdentifier.get(), kCFNumberIntType, &rawFeatureTypeIdentifier);
-        if (rawFeatureTypeIdentifier != kTextSpacingType)
-            continue;
-
-        RetainPtr featureSelectors = static_cast<CFArrayRef>(CFDictionaryGetValue(feature.get(), kCTFontFeatureTypeSelectorsKey));
-        if (!featureSelectors)
-            continue;
-        auto selectorsCount = CFArrayGetCount(featureSelectors.get());
-        for (CFIndex selectorIndex = 0; selectorIndex < selectorsCount; ++selectorIndex) {
-            RetainPtr featureSelector = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(featureSelectors.get(), selectorIndex));
-            RetainPtr openTypeTag = static_cast<CFStringRef>(CFDictionaryGetValue(featureSelector.get(), kCTFontOpenTypeFeatureTag));
-            if (!openTypeTag)
-                continue;
-            if (CFStringCompare(openTypeTag.get(), featureTag, 0) == kCFCompareEqualTo)
-                return true;
-        }
-    }
-    return false;
+    return createDerivativeFont(scaledFont.get(), size, m_platformData.orientation(), fontTraits, m_platformData.syntheticBold(), m_platformData.syntheticOblique(), m_platformData.widthVariant(), protect(m_platformData.customPlatformData()).get(), m_platformData.metricsOverrides());
 }
 
 RefPtr<Font> Font::platformCreateHalfWidthFont() const
@@ -599,7 +573,7 @@ RefPtr<Font> Font::platformCreateHalfWidthFont() const
     auto attributesDescriptor = adoptCF(CTFontDescriptorCreateWithAttributes(attributes.get()));
     auto halfWidthFont = adoptCF(CTFontCreateCopyWithAttributes(ctFont.get(), size, nullptr, attributesDescriptor.get()));
 
-    return createDerivativeFont(halfWidthFont.get(), size, m_platformData.orientation(), fontTraits, m_platformData.syntheticBold(), m_platformData.syntheticOblique(), m_platformData.widthVariant(), m_platformData.textRenderingMode(), protect(m_platformData.customPlatformData()).get());
+    return createDerivativeFont(halfWidthFont.get(), size, m_platformData.orientation(), fontTraits, m_platformData.syntheticBold(), m_platformData.syntheticOblique(), m_platformData.widthVariant(), protect(m_platformData.customPlatformData()).get(), m_platformData.metricsOverrides());
 }
 
 float Font::platformWidthForGlyph(Glyph glyph) const
@@ -612,6 +586,29 @@ float Font::platformWidthForGlyph(Glyph glyph) const
         CTFontGetAdvancesForGlyphs(protect(ctFont()).get(), orientation, &glyph, &advance, 1);
     }
     return advance.width;
+}
+
+bool Font::canApplyTransforms(const FontTransformsRequest&) const
+{
+    return true;
+}
+
+bool Font::hasOnlyAATSubstitutions() const
+{
+    if (!m_hasOnlyAATSubstitutions) {
+        RetainPtr ctFont = this->ctFont();
+        m_hasOnlyAATSubstitutions = CTFontHasTable(ctFont.get(), kCTFontTableMorx) && !CTFontHasTable(ctFont.get(), kCTFontTableGSUB);
+    }
+    return *m_hasOnlyAATSubstitutions;
+}
+
+static bool mayContainCombiningMarksOrInvisibleCharacters(StringView text)
+{
+    return text.contains([](char16_t character) {
+        if (character < space || (character > '~' && character < noBreakSpace) || character == softHyphen)
+            return true;
+        return character >= 0x300 && !(character >= 0x2010 && character <= 0x2027);
+    });
 }
 
 GlyphBufferAdvance Font::applyTransforms(GlyphBuffer& glyphBuffer, unsigned beginningGlyphIndex, unsigned beginningStringIndex, bool enableKerning, bool requiresShaping, const AtomString& locale, StringView text, TextDirection textDirection) const
@@ -645,8 +642,12 @@ GlyphBufferAdvance Font::applyTransforms(GlyphBuffer& glyphBuffer, unsigned begi
     auto upconvertedCharacters = substring.upconvertedCharacters<bufferSize>();
     auto localeString = locale.isNull() ? nullptr : LocaleCocoa::canonicalLanguageIdentifierFromString(locale);
     auto numberOfInputGlyphs = glyphBuffer.size() - beginningGlyphIndex;
+    // In AAT fonts, cluster composition only affects combining marks, control characters and invisible characters, but can take most of the shaping time.
+    // FIXME: This works around a Core Text performance issue. Remove it once CTFontShapeGlyphs() skips cluster composition when the text does not need it.
+    // Always use it for right-to-left text, because CTFontShapeGlyphs() can crash without it (seen on macOS 15).
+    bool needsClusterComposition = textDirection == TextDirection::RTL || !hasOnlyAATSubstitutions() || mayContainCombiningMarksOrInvisibleCharacters(substring.left(numberOfInputGlyphs));
     // FIXME: Enable kerning for single glyphs when rdar://82195405 is fixed
-    CTFontShapeOptions options = kCTFontShapeWithClusterComposition
+    CTFontShapeOptions options = (needsClusterComposition ? kCTFontShapeWithClusterComposition : 0)
         | (enableKerning && numberOfInputGlyphs ? kCTFontShapeWithKerning : 0)
         | (textDirection == TextDirection::RTL ? kCTFontShapeRightToLeft : 0);
 
@@ -729,6 +730,13 @@ GlyphBufferAdvance Font::applyTransforms(GlyphBuffer& glyphBuffer, unsigned begi
     for (unsigned i = 0; i < glyphBuffer.size() - beginningGlyphIndex; ++i)
         glyphBuffer.offsetsInString(beginningGlyphIndex)[i] += beginningStringIndex;
 
+    // GlyphBuffer's y-axis needs to be the opposite of Core Text's, so flip it here.
+    for (auto& advance : glyphBuffer.advances(beginningGlyphIndex))
+        setHeight(advance, -height(advance));
+    for (auto& origin : glyphBuffer.origins(beginningGlyphIndex))
+        setY(origin, -y(origin));
+    setHeight(initialAdvance, -height(initialAdvance));
+
     if (textDirection == TextDirection::RTL)
         glyphBuffer.reverse(beginningGlyphIndex, glyphBuffer.size() - beginningGlyphIndex);
 
@@ -771,7 +779,7 @@ void Font::determinePitch()
     auto familyName = adoptCF(CTFontCopyFamilyName(ctFont.get()));
 
     int fixedPitch = extractNumber(adoptCF(static_cast<CFNumberRef>(CTFontCopyAttribute(ctFont.get(), kCTFontFixedAdvanceAttribute))).get());
-    bool userInstalled = extractBoolean(adoptCF(static_cast<CFBooleanRef>(CTFontCopyAttribute(ctFont.get(), kCTFontUserInstalledAttribute))).get());
+    bool userInstalled = extractBoolean(adoptCF(static_cast<CFBooleanRef>(CTFontCopyAttribute(ctFont.get(), PAL::kCTFontUserInstalledAttribute))).get());
     m_treatAsFixedPitch = (CTFontGetSymbolicTraits(ctFont.get()) & kCTFontMonoSpaceTrait) || fixedPitch || (caseInsensitiveCompare(fullName.get(), CFSTR("Osaka-Mono")) || caseInsensitiveCompare(fullName.get(), CFSTR("MS-PGothic")) || caseInsensitiveCompare(fullName.get(), CFSTR("MonotypeCorsiva")));
     if (familyName && caseInsensitiveCompare(familyName.get(), CFSTR("Courier New"))) {
 #if PLATFORM(IOS_FAMILY)
@@ -810,7 +818,9 @@ Vector<FloatRect, Font::inlineGlyphRunCapacity> Font::platformBoundsForGlyphs(co
 
 Path Font::platformPathForGlyph(Glyph glyph) const
 {
-    auto result = adoptCF(CTFontCreatePathForGlyph(protect(ctFont()).get(), glyph, nullptr));
+    // Core Text returns paths with y pointing up, but callers expect y to be pointing down.
+    auto flipY = CGAffineTransformMakeScale(1, -1);
+    RetainPtr result = adoptCF(CTFontCreatePathForGlyph(protect(ctFont()).get(), glyph, &flipY));
     if (!result)
         return { };
 
@@ -885,7 +895,7 @@ bool Font::isProbablyOnlyUsedToRenderIcons() const
     return !hasGlyphsForCharacterRange(platformFont.get(), ' ', '~', false) && !hasGlyphsForCharacterRange(platformFont.get(), 0x0600, 0x06FF, true);
 }
 
-const PAL::OTSVGTable& Font::otSVGTable() const
+const PAL::OTSVGTable& FontBase::otSVGTable() const
 {
     if (!m_otSVGTable) {
         if (auto tableData = adoptCF(CTFontCopyTable(protect(ctFont()).get(), kCTFontTableSVG, kCTFontTableOptionNoOptions)))
@@ -906,12 +916,12 @@ Font::ComplexColorFormatGlyphs Font::ComplexColorFormatGlyphs::createWithRelevan
     return { true, glyphCount };
 }
 
-bool NODELETE Font::ComplexColorFormatGlyphs::hasValueFor(Glyph glyph) const
+NODELETE bool Font::ComplexColorFormatGlyphs::hasValueFor(Glyph glyph) const
 {
     return m_bits.contains(bitForInitialized(glyph));
 }
 
-bool NODELETE Font::ComplexColorFormatGlyphs::get(Glyph glyph) const
+NODELETE bool Font::ComplexColorFormatGlyphs::get(Glyph glyph) const
 {
     ASSERT(hasValueFor(glyph));
     return m_bits.contains(bitForValue(glyph));
@@ -926,7 +936,7 @@ void Font::ComplexColorFormatGlyphs::set(Glyph glyph, bool value)
         m_bits.set(bitForValue(glyph));
 }
 
-bool Font::hasComplexColorFormatTables() const
+bool FontBase::hasComplexColorFormatTables() const
 {
     if (otSVGTable().table)
         return true;
@@ -939,7 +949,7 @@ bool Font::hasComplexColorFormatTables() const
     return false;
 }
 
-Font::ComplexColorFormatGlyphs& Font::glyphsWithComplexColorFormat() const
+Font::ComplexColorFormatGlyphs& FontBase::glyphsWithComplexColorFormat() const
 {
     if (!m_glyphsWithComplexColorFormat) {
         if (hasComplexColorFormatTables()) {
@@ -954,7 +964,7 @@ Font::ComplexColorFormatGlyphs& Font::glyphsWithComplexColorFormat() const
     return m_glyphsWithComplexColorFormat.value();
 }
 
-bool Font::glyphHasComplexColorFormat(Glyph glyphID) const
+bool FontBase::glyphHasComplexColorFormat(Glyph glyphID) const
 {
 #if HAVE(CORE_TEXT_GLYPHHASCOMPLEXCOLOR_FUNCTION)
     if (PAL::canLoad_CoreText_CTFontHasComplexColorFormatForGlyph())
@@ -975,7 +985,7 @@ bool Font::glyphHasComplexColorFormat(Glyph glyphID) const
     return false;
 }
 
-std::optional<BitVector> Font::findOTSVGGlyphs(std::span<const GlyphBufferGlyph> glyphs) const
+std::optional<BitVector> FontBase::findOTSVGGlyphs(std::span<const GlyphBufferGlyph> glyphs) const
 {
     auto table = otSVGTable().table;
     if (!table)
@@ -992,7 +1002,7 @@ std::optional<BitVector> Font::findOTSVGGlyphs(std::span<const GlyphBufferGlyph>
     return result;
 }
 
-bool Font::hasAnyComplexColorFormatGlyphs(std::span<const GlyphBufferGlyph> glyphs) const
+bool FontBase::hasAnyComplexColorFormatGlyphs(std::span<const GlyphBufferGlyph> glyphs) const
 {
     auto& complexGlyphs = glyphsWithComplexColorFormat();
     if (!complexGlyphs.hasRelevantTables())
@@ -1074,12 +1084,12 @@ IPCFontData Font::toSerializableFont() const
     RetainPtr attributes = adoptCF(CTFontDescriptorCopyAttributes(fontDescriptor.get()));
 
     const auto& data = m_platformData.creationData();
-    return { CustomFontCreationData { platformData().metadata(), { data->fontFaceData->span() }, FontPlatformSerializedAttributes::fromCF(attributes.get()), data->itemInCollection } };
+    return { CustomFontCreationData { platformData().metadata(), { protect(data->fontFaceData)->span() }, FontPlatformSerializedAttributes::fromCF(attributes.get()), data->itemInCollection } };
 }
 
 #if ENABLE(MULTI_REPRESENTATION_HEIC)
 
-MultiRepresentationHEICMetrics Font::metricsForMultiRepresentationHEIC() const
+MultiRepresentationHEICMetrics FontBase::metricsForMultiRepresentationHEIC() const
 {
     CGRect bounds = CTFontGetTypographicBoundsForAdaptiveImageProvider(ctFont(), nullptr);
 
@@ -1091,5 +1101,288 @@ MultiRepresentationHEICMetrics Font::metricsForMultiRepresentationHEIC() const
 }
 
 #endif
+
+static void fillVectorWithHorizontalGlyphPositions(Vector<CGPoint, 256>& positions, std::span<const CGSize> advances, const FloatPoint& point, CGAffineTransform textMatrix)
+{
+    // Keep this in sync as the inverse of `DrawGlyphsRecorder::recordDrawGlyphs`.
+    // The input positions are in the context's coordinate system, without the text matrix.
+    // However, the positions that CT/CG accept are in the text matrix's coordinate system.
+    // The text matrix maps from text's coordinate system to the context's (non-text) coordinate system.
+    // We need to figure out what to deliver CT, inside the text's coordinate system, such that it ends up coincident with the input in the context's coordinate system.
+    //
+    // CTM * text matrix * positions we need to deliver to CT = CTM * input positions
+    // Solving for the positions we need to deliver to CT, we get
+    // positions we need to deliver to CT = inverse(text matrix) * input positions
+    CGAffineTransform matrix = CGAffineTransformInvert(textMatrix);
+    positions[0] = CGPointApplyAffineTransform(point, matrix);
+    for (size_t i = 1; i < advances.size(); ++i) {
+        CGSize advance = CGSizeApplyAffineTransform(advances[i - 1], matrix);
+        positions[i].x = positions[i - 1].x + advance.width;
+        positions[i].y = positions[i - 1].y + advance.height;
+    }
+}
+
+static void fillVectorWithVerticalGlyphPositions(Vector<CGPoint, 256>& positions, std::span<const CGSize> translations, std::span<const CGSize> advances, const FloatPoint& point, float ascentDelta, CGAffineTransform textMatrix)
+{
+    // Keep this function in sync as the inverse of `DrawGlyphsRecorder::recordDrawGlyphs`.
+
+    // It's important to realize we're dealing with 4 coordinate systems here:
+    // 1. Physical coordinate system. This is what the user sees.
+    // 2. User coordinate system. This is the coordinate system of just the CTM. For vertical text, this is just like the normal WebKit increasing-Y-down
+    //        coordinate system, except we're rotated right, so logical right is physical down. (We do this so logical inline progression proceeds in the
+    //        logically increasing-X dimension, just as it would if we weren't doing vertical stuff.)
+    // 3. Text coordinate system. This is the coordinate of the text matrix concatenated with the CTM. For vertical text, this is rotated such that
+    //        increasing Y goes physically up, and increasing X goes physically right. The control points in font contours are authored according to this
+    //        increasing-Y-up coordinate system.
+    // 4. Synthetic-oblique-less text coordinate system. This would be identical to the text coordinate system if synthetic oblique was not in effect. This
+    //        is useful because, when we're moving glyphs around, we usually don't want to consider synthetic oblique. Instead, synthetic oblique is just
+    //        a rasterization-time effect, and not used for glyph positioning/layout.
+    //        FIXME: Does this mean that synthetic oblique should always be applied on the result of rotateLeftTransform() in computeTextMatrix(),
+    //        rather than the other way around?
+
+    // Imagine an vertical upright glyph:
+    // +--------------------------+
+    // |      ___       ___       |
+    // |      \  \     /  /       |
+    // |       \  \   /  /        |
+    // |        \  \ /  /         |
+    // |         \  V  /          |
+    // |          \   /           |
+    // |          |   |           |
+    // |          |   |           |
+    // |          |   |           |
+    // |          |   |           |
+    // |          |___|           |
+    // |                          |
+    // +--------------------------+
+    //
+    // The ideographic baseline lies in the center of the glyph, and the alphabetic baseline lies to the left of it:
+    //     |        |
+    // +---|--------|-------------+
+    // |   |  ___   |   ___       |
+    // |   |  \  \  |  /  /       |
+    // |   |   \  \ | /  /        |
+    // |   |    \  \|/  /         |
+    // |   |     \  |  /          |
+    // |   |      \ | /           |
+    // |   |      | | |           |
+    // |   |      | | |           |
+    // |   |      | | |           |
+    // |   |      | | |           |
+    // |   |      |_|_|           |
+    // |   |        |             |
+    // +---|--------|-------------+
+    //     |        | <== ideographic baseline
+    //     | <== alphabetic baseline
+    //
+    // The glyph itself has a local origin, which is the position sent to Core Text. The control points of the contours are defined relative to this point.
+    // +--------------------------+
+    // |      ___       ___       |
+    // |      \  \     /  /       |
+    // |       \  \   /  /        |
+    // |        \  \ /  /         |
+    // |         \  V  /          |
+    // |          \   /           |
+    // |          |   |           |
+    // |          |   |           |
+    // |          |   |           |
+    // * <= here  |   |           |
+    // |          |___|           |
+    // |                          |
+    // +--------------------------+
+    //
+    // Now, for horizontal text, we can do the simple thing of just:
+    // 1. Place the pen at a position. Record this position as the local origin of the first glyph
+    // 2. Move the pen according to the glyph's advance
+    // 3. Record a new position as the local origin of the next glyph
+    // 4. Go to 2
+    // However, for vertical text, we can't get away with this because the glyph origins are not on the baseline.
+    // This is what the "vertical translation for a glyph" is for. It contains this vector:
+    // +---A--------B-------------+
+    // |           /              |
+    // |          /               |
+    // |        --                |
+    // |       /                  |
+    // |      /                   |
+    // |    --                    |
+    // |   /                      |
+    // |  /                       |
+    // ||_                        |
+    // C                          |
+    // |                          |
+    // |                          |
+    // +--------------------------+
+    // It points from the pen position on the ideographic baseline to the glyph's local origin. This is (usually) physically
+    // down-and-to-the-left. Core Text gives us these vectors in the text coordinate system, and so therefore these vectors (usually) have
+    // both X and Y components negative.
+
+    // The goal of this function is to produce glyph origins in the text coordinate system, because that's what Core Text expects. The "advances"
+    // and "point" parameters to this function are in the user coordinate system. The "translations" parameter is in the "synthetic-oblique-less
+    // text coordinate system."
+
+    // The text matrix transforms points from text coordinates to user coordinates. However, we're trying to produce text coordinates from
+    // user coordinates, so we invert it.
+    CGAffineTransform transform = CGAffineTransformInvert(textMatrix);
+
+    // Because the "vertical translation for a glyph" vector starts at the ideographic baseline (the point B in the above diagram), we have to
+    // adjust the pen position to start there. WebKit's text routines start out using the alphabetic baseline (point A in the diagram above) so we
+    // adjust the start position here, which has the effect of shifting the whole run altogether.
+    //
+    // ascentDelta is (usually) a negative number, and represents the distance between the ideographic baseline to the alphabetic baseline.
+    // In user coordinates, we want to adjust the Y component to make a horizontal physical change. And, because the user coordinate system is
+    // logically increasing-Y-down, we add the value, which is negative, to move us logically up, which is physically to the right. Now our position
+    // is at the point labeled B in the above diagram, in user coordinates.
+    auto position = CGPointMake(point.x(), point.y() + ascentDelta);
+
+    static const auto constantSyntheticTextMatrixOmittingOblique = computeBaseVerticalTextMatrix(computeBaseOverallTextMatrix(std::nullopt)); // See fillVectorWithVerticalGlyphPositions(), which describes what this is.
+
+    for (unsigned i = 0; i < translations.size(); ++i) {
+        // The "translations" parameter is in the "synthetic-oblique-less text coordinate system" and we want to add it to the position in the user
+        // coordinate system. Luckily, the text matrix (or, at least the version of the text matrix that doesn't include synthetic oblique) does exactly
+        // this. So, we just create the synthetic-oblique-less text matrix, and run the translation through it. This gives us the translation in user
+        // coordinates.
+        auto translationInUserCoordinates = CGSizeApplyAffineTransform(translations[i], constantSyntheticTextMatrixOmittingOblique);
+
+        // Now we can add the position in user coordinates with the translation in user coordinates.
+        auto positionInUserCoordinates = CGPointMake(position.x + translationInUserCoordinates.width, position.y + translationInUserCoordinates.height);
+
+        // And then put it back in font coordinates for submission to Core Text. Yay!
+        positions[i] = CGPointApplyAffineTransform(positionInUserCoordinates, transform);
+
+        // Advance the position to the next position in user coordinates. Both the advances and position are in user coordinates.
+        position.x += advances[i].width;
+        position.y += advances[i].height;
+    }
+}
+
+namespace {
+// CTFontDrawGlyphs state holder for invocations that call with same data but different points.
+class RepeatedDrawGlyphs {
+    WTF_MAKE_NONCOPYABLE(RepeatedDrawGlyphs);
+public:
+    RepeatedDrawGlyphs(const FontBase& font, std::span<const CGGlyph> glyphs, std::span<const CGSize> advances, const AffineTransform& textMatrix)
+        : m_ctFont(font.platformData().ctFont())
+        , m_glyphs(glyphs)
+        , m_advances(advances)
+        , m_textMatrix(textMatrix)
+        , m_positions(glyphs.size())
+    {
+        if (font.platformData().orientation() != FontOrientation::Vertical || m_glyphs.empty())
+            return;
+
+        m_translations = Vector<CGSize, 256>(m_glyphs.size());
+        CTFontGetVerticalTranslationsForGlyphs(m_ctFont.get(), m_glyphs.data(), m_translations->mutableSpan().data(), m_glyphs.size());
+        m_ascentDelta = font.fontMetrics().ascent(FontBaseline::Ideographic) - font.fontMetrics().ascent();
+    }
+
+    void showGlyphsWithAdvances(const FloatPoint& point, CGContextRef context)
+    {
+        if (m_glyphs.empty())
+            return;
+
+        if (m_translations)
+            fillVectorWithVerticalGlyphPositions(m_positions, m_translations->span(), m_advances, point, m_ascentDelta, m_textMatrix);
+        else
+            fillVectorWithHorizontalGlyphPositions(m_positions, m_advances, point, m_textMatrix);
+
+        CTFontDrawGlyphs(m_ctFont.get(), m_glyphs.data(), m_positions.span().data(), m_glyphs.size(), context);
+    }
+
+private:
+    const RetainPtr<CTFontRef> m_ctFont;
+    const std::span<const CGGlyph> m_glyphs;
+    std::span<const CGSize> m_advances;
+    CGAffineTransform m_textMatrix;
+    float m_ascentDelta { 0 };
+    Vector<CGPoint, 256> m_positions;
+    std::optional<Vector<CGSize, 256>> m_translations;
+};
+}
+
+void FontBase::drawGlyphs(GraphicsContext& context, std::span<const GlyphBufferGlyph> glyphs, std::span<const GlyphBufferAdvance> advances, const FloatPoint& anchorPoint, FontSmoothingMode smoothingMode) const
+{
+    const auto& platformData = this->platformData();
+    if (!platformData.size())
+        return;
+
+    if (isInGPUProcess() && hasAnyComplexColorFormatGlyphs(glyphs)) {
+        ASSERT_NOT_REACHED();
+        return;
+    }
+
+    if (!allowsAntialiasing())
+        smoothingMode = FontSmoothingMode::None;
+
+    auto textMatrix = computeTextMatrix(*this);
+    auto shadow = context.dropShadow();
+    bool shouldSubpixelQuantizeFonts = context.shouldSubpixelQuantizeFonts();
+    bool shadowsIgnoreTransforms = context.shadowsIgnoreTransforms();
+    AffineTransform contextCTM = context.getCTM();
+
+    float syntheticBoldOffset = this->syntheticBoldOffset();
+    if (syntheticBoldOffset && !contextCTM.isIdentityOrTranslationOrFlipped()) {
+        FloatSize horizontalUnitSizeInDevicePixels = contextCTM.mapSize(FloatSize(1, 0));
+        float horizontalUnitLengthInDevicePixels = sqrtf(horizontalUnitSizeInDevicePixels.width() * horizontalUnitSizeInDevicePixels.width() + horizontalUnitSizeInDevicePixels.height() * horizontalUnitSizeInDevicePixels.height());
+        if (horizontalUnitLengthInDevicePixels) {
+            // Make sure that a scaled down context won't blow up the gap between the glyphs.
+            syntheticBoldOffset = std::min(syntheticBoldOffset, syntheticBoldOffset / horizontalUnitLengthInDevicePixels);
+        }
+    }
+
+    bool hasSimpleShadow = context.textDrawingMode() == TextDrawingMode::Fill && shadow && shadow->color.isValid() && !shadow->radius && !platformData.isColorBitmapFont() && (!shadowsIgnoreTransforms || contextCTM.isIdentityOrTranslationOrFlipped()) && !context.isInTransparencyLayer();
+
+    RetainPtr<CGContextRef> cgContext = context.platformContext();
+
+#if !PLATFORM(IOS_FAMILY)
+    bool shouldSmoothFonts = smoothingMode != FontSmoothingMode::Antialiased && smoothingMode != FontSmoothingMode::None;
+    if (shouldSmoothFonts != context.shouldSmoothFonts()) {
+        context.didInvalidatePlatformState(GraphicsContextState::Change::ShouldSmoothFonts);
+        CGContextSetShouldSmoothFonts(cgContext.get(), shouldSmoothFonts);
+    }
+#endif
+
+    bool shouldAntialias = smoothingMode != FontSmoothingMode::None;
+    if (shouldAntialias != context.shouldAntialias()) {
+        context.didInvalidatePlatformState(GraphicsContextState::Change::ShouldAntialias);
+        CGContextSetShouldAntialias(cgContext.get(), shouldAntialias);
+    }
+
+    CGContextSetTextMatrix(cgContext.get(), textMatrix);
+    CGContextSetFontSize(cgContext.get(), platformData.size());
+    CGContextSetShouldAntialiasFonts(cgContext.get(), true);
+    CGContextSetShouldSubpixelPositionFonts(cgContext.get(), true);
+
+    CGAffineTransform contextTransform = CGContextGetCTM(cgContext.get());
+    bool isTranslationOrIntegralScale = WTF::isIntegral(contextTransform.a) && WTF::isIntegral(contextTransform.d) && contextTransform.b == 0.f && contextTransform.c == 0.f;
+    bool isRotated = ((contextTransform.b || contextTransform.c) && (contextTransform.a || contextTransform.d));
+    CGContextSetShouldSubpixelQuantizeFonts(cgContext.get(), isTranslationOrIntegralScale || (!isRotated && shouldSubpixelQuantizeFonts));
+
+    RepeatedDrawGlyphs repeatedDrawGlyphs { *this, glyphs, advances, textMatrix };
+
+    if (hasSimpleShadow) {
+        // Paint simple shadows ourselves instead of relying on CG shadows, to avoid losing subpixel antialiasing.
+        context.didInvalidatePlatformState(GraphicsContextState::Change::DropShadow);
+        auto shadowTextOffset = anchorPoint + context.platformShadowOffset(shadow->offset);
+        RetainPtr shadowFillCGColor = cachedCGColorInDestinationStandardRange(shadow->color.colorWithAlphaMultipliedBy(context.fillColor().alphaAsFloat()), context.colorSpace());
+        RetainPtr originalFillColor = CGContextGetFillColorAsColor(cgContext.get());
+        CGContextSetStyle(cgContext.get(), nullptr);
+        CGContextSetFillColorWithColor(cgContext.get(), shadowFillCGColor.get());
+        repeatedDrawGlyphs.showGlyphsWithAdvances(shadowTextOffset, cgContext.get());
+        if (syntheticBoldOffset)
+            repeatedDrawGlyphs.showGlyphsWithAdvances(shadowTextOffset + FloatSize(syntheticBoldOffset, 0), cgContext.get());
+        CGContextSetFillColorWithColor(cgContext.get(), originalFillColor.get());
+    }
+
+    repeatedDrawGlyphs.showGlyphsWithAdvances(anchorPoint, cgContext.get());
+
+    if (syntheticBoldOffset)
+        repeatedDrawGlyphs.showGlyphsWithAdvances(anchorPoint + FloatSize(syntheticBoldOffset, 0), cgContext.get());
+
+    // For now, reset to identity: safe guard for platform draws that assume identity
+    // text matrix.
+    CGContextSetTextMatrix(cgContext.get(), CGAffineTransformIdentity);
+
+    context.updatePlatformContextState();
+}
 
 } // namespace WebCore

@@ -39,19 +39,20 @@ class VideoPresentationInterfaceAVKit final : public WebCore::VideoPresentationI
     WTF_MAKE_TZONE_ALLOCATED(VideoPresentationInterfaceAVKit);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(VideoPresentationInterfaceAVKit);
 public:
-    static Ref<VideoPresentationInterfaceAVKit> create(WebCore::PlaybackSessionInterfaceIOS&);
+    static Ref<VideoPresentationInterfaceAVKit> create(WebCore::PlaybackSessionInterfaceCocoa&);
     ~VideoPresentationInterfaceAVKit();
 
     void didToggleCaptionStylePreviewID(const String&);
 
 #if !RELEASE_LOG_DISABLED
-    ASCIILiteral logClassName() const { return "VideoPresentationInterfaceAVKit"_s; };
+    ASCIILiteral logClassName() const final { return "VideoPresentationInterfaceAVKit"_s; };
 #endif
 
 private:
-    VideoPresentationInterfaceAVKit(WebCore::PlaybackSessionInterfaceIOS&);
+    VideoPresentationInterfaceAVKit(WebCore::PlaybackSessionInterfaceCocoa&);
 
-    WebAVPlayerLayer *fullscreenPlayerLayer();
+    WebAVPlayerLayer *fullscreenPlayerLayer() const final;
+    bool supportsProjectionSubstitution() const final { return true; }
 
     // VideoPresentationInterfaceIOS overrides
     bool pictureInPictureWasStartedWhenEnteringBackground() const final { return false; }
@@ -84,7 +85,7 @@ private:
     bool shouldCreateWindow() const final { return false; }
 
     RetainPtr<WKSExperienceController> m_experienceController;
-    RetainPtr<WKExperienceControllerDelegate> m_experienceControllerDelegate;
+    const RetainPtr<WKExperienceControllerDelegate> m_experienceControllerDelegate;
     RetainPtr<WebAVPlayerLayerView> m_fullscreenPlayerLayerView;
 };
 

@@ -38,11 +38,11 @@
 #include "StylePrimitiveNumericTypes+CSSValueCreation.h"
 #include "StylePrimitiveNumericTypes+DeprecatedCSSOMValueCreation.h"
 #include "StylePrimitiveNumericTypes+Serialization.h"
+#include <wtf/Borrow.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/NeverDestroyed.h>
 
-namespace WebCore {
-namespace Style {
+namespace WebCore::Style {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(CustomProperty);
 
@@ -97,11 +97,11 @@ Ref<CSSValue> CustomProperty::propertyValue(CSSValuePool& pool, const Style::Com
             for (auto& value : valueList.values)
                 builder.append(convertValue(value));
             switch (valueList.separator) {
-            case CSSValue::SpaceSeparator:
+            case CSSValue::ValueSeparator::Space:
                 return CSSValueList::createSpaceSeparated(WTF::move(builder));
-            case CSSValue::CommaSeparator:
+                case CSSValue::ValueSeparator::Comma:
                 return CSSValueList::createCommaSeparated(WTF::move(builder));
-            case CSSValue::SlashSeparator:
+                case CSSValue::ValueSeparator::Slash:
                 return CSSValueList::createSlashSeparated(WTF::move(builder));
             }
             RELEASE_ASSERT_NOT_REACHED();
@@ -170,7 +170,7 @@ void CustomProperty::propertyValueSerialization(StringBuilder& builder, const CS
             serializeValue(builder, value);
         },
         [&](const ValueList& valueList) {
-            builder.append(interleave(valueList.values, [&](auto& builder, const auto& value) {
+            builder.append(interleave(borrow(valueList.values), [&](auto& builder, const auto& value) {
                 serializeValue(builder, value);
             }, CSSValue::separatorCSSText(valueList.separator)));
         }
@@ -216,7 +216,7 @@ void CustomProperty::propertyValueSerializationForTokenization(StringBuilder& bu
             serializeValue(builder, value);
         },
         [&](const ValueList& valueList) {
-            builder.append(interleave(valueList.values, [&](auto& builder, const auto& value) {
+            builder.append(interleave(borrow(valueList.values), [&](auto& builder, const auto& value) {
                 serializeValue(builder, value);
             }, CSSValue::separatorCSSText(valueList.separator)));
         }
@@ -233,13 +233,13 @@ const Vector<CSSParserToken>& CustomProperty::tokens() const
         },
         [&](auto&) -> const Vector<CSSParserToken>& {
             if (!m_cachedTokens) {
-                CSSTokenizer tokenizer { propertyValueSerializationForTokenization(CSS::defaultSerializationContext(), Style::ComputedStyle::defaultStyleSingleton()) };
-                m_cachedTokens = CSSVariableData::create(tokenizer.tokenRange(), m_isAttrTainted);
+                auto serialization = propertyValueSerializationForTokenization(CSS::defaultSerializationContext(), Style::ComputedStyle::defaultStyleSingleton());
+                CSSTokenizer tokenizer { serialization };
+                lazyInitialize(m_cachedTokens, CSSVariableData::create(tokenizer.tokenRange(), m_isAttrTainted));
             }
             return m_cachedTokens->tokens();
         }
     );
 }
 
-} // namespace Style
-} // namespace WebCore
+} // namespace WebCore::Style

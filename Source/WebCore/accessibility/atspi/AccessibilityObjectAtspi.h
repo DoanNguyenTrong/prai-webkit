@@ -37,7 +37,7 @@ namespace WebCore {
 
 class AXCoreObject;
 
-using RelationMap = HashMap<Atspi::Relation, Vector<Ref<AccessibilityObjectAtspi>>, IntHash<Atspi::Relation>, WTF::StrongEnumHashTraits<Atspi::Relation>>;
+using RelationMap = HashMap<Atspi::Relation, Vector<Ref<AccessibilityObjectAtspi>>, IntHash<Atspi::Relation>>;
 
 class AccessibilityObjectAtspi final : public RefCounted<AccessibilityObjectAtspi> {
 public:
@@ -84,20 +84,20 @@ public:
     void serialize(GVariantBuilder*) const;
 
     WEBCORE_EXPORT String id() const;
-    WEBCORE_EXPORT CString name() const;
-    WEBCORE_EXPORT CString description() const;
+    WEBCORE_EXPORT UTF8CString name() const;
+    WEBCORE_EXPORT UTF8CString description() const;
     WEBCORE_EXPORT String locale() const;
     WEBCORE_EXPORT Atspi::Role role() const;
     WEBCORE_EXPORT unsigned childCount() const;
     WEBCORE_EXPORT Vector<Ref<AccessibilityObjectAtspi>> children() const;
-    WEBCORE_EXPORT AccessibilityObjectAtspi* childAt(unsigned) const;
+    WEBCORE_EXPORT RefPtr<AccessibilityObjectAtspi> childAt(unsigned) const;
     WEBCORE_EXPORT OptionSet<Atspi::State> states() const;
     bool isDefunct() const;
     void stateChanged(const char*, bool);
     WEBCORE_EXPORT HashMap<String, String> attributes() const;
     WEBCORE_EXPORT RelationMap relationMap() const;
 
-    WEBCORE_EXPORT AccessibilityObjectAtspi* hitTest(const IntPoint&, Atspi::CoordinateType) const;
+    WEBCORE_EXPORT RefPtr<AccessibilityObjectAtspi> hitTest(const IntPoint&, Atspi::CoordinateType) const;
     WEBCORE_EXPORT IntRect elementRect(Atspi::CoordinateType) const;
     WEBCORE_EXPORT void scrollToMakeVisible(Atspi::ScrollType) const;
     WEBCORE_EXPORT void scrollToPoint(const IntPoint&, Atspi::CoordinateType) const;
@@ -133,6 +133,9 @@ public:
     WEBCORE_EXPORT double minimumValue() const;
     WEBCORE_EXPORT double maximumValue() const;
     WEBCORE_EXPORT double minimumIncrement() const;
+    WEBCORE_EXPORT void increment();
+    WEBCORE_EXPORT void decrement();
+    WEBCORE_EXPORT bool dismiss();
     void valueChanged(double);
 
     WEBCORE_EXPORT URL url() const;
@@ -141,19 +144,19 @@ public:
     WEBCORE_EXPORT bool doAction() const;
 
     WEBCORE_EXPORT String documentAttribute(const String&) const;
-    void loadEvent(const char*);
+    void loadEvent(ASCIILiteral);
 
-    WEBCORE_EXPORT AccessibilityObjectAtspi* activeDescendant() const;
+    WEBCORE_EXPORT RefPtr<AccessibilityObjectAtspi> activeDescendant() const;
     void activeDescendantChanged();
 
     WEBCORE_EXPORT unsigned selectionCount() const;
     WEBCORE_EXPORT Vector<Ref<AccessibilityObjectAtspi>> selectedChildren() const;
-    WEBCORE_EXPORT AccessibilityObjectAtspi* selectedChild(unsigned) const;
+    WEBCORE_EXPORT RefPtr<AccessibilityObjectAtspi> selectedChild(unsigned) const;
     WEBCORE_EXPORT bool setChildSelected(unsigned, bool) const;
     WEBCORE_EXPORT bool clearSelection() const;
     void selectionChanged();
 
-    WEBCORE_EXPORT AccessibilityObjectAtspi* cell(unsigned row, unsigned column) const;
+    WEBCORE_EXPORT RefPtr<AccessibilityObjectAtspi> cell(unsigned row, unsigned column) const;
     WEBCORE_EXPORT unsigned rowCount() const;
     WEBCORE_EXPORT unsigned columnCount() const;
     WEBCORE_EXPORT Vector<Ref<AccessibilityObjectAtspi>> cells() const;
@@ -166,6 +169,12 @@ public:
     WEBCORE_EXPORT unsigned rowSpan() const;
     WEBCORE_EXPORT unsigned columnSpan() const;
     WEBCORE_EXPORT std::pair<std::optional<unsigned>, std::optional<unsigned>> cellPosition() const;
+
+    WEBCORE_EXPORT bool focus() const;
+
+    WEBCORE_EXPORT RefPtr<AccessibilityObjectAtspi> focusableAncestor() const;
+    WEBCORE_EXPORT RefPtr<AccessibilityObjectAtspi> editableAncestor() const;
+    WEBCORE_EXPORT RefPtr<AccessibilityObjectAtspi> highestEditableAncestor() const;
 
 private:
     AccessibilityObjectAtspi(AXCoreObject*, AccessibilityRootAtspi*);
@@ -184,13 +193,12 @@ private:
     void buildInterfaces(GVariantBuilder*) const;
     void buildStates(GVariantBuilder*) const;
 
-    bool focus() const;
     float opacity() const;
 
     static TextGranularity atspiBoundaryToTextGranularity(Atspi::TextBoundaryType);
     static TextGranularity atspiGranularityToTextGranularity(Atspi::TextGranularityType);
-    CString text(int, int) const;
-    CString textAtOffset(int, TextGranularity, int&, int&) const;
+    UTF8CString text(int, int) const;
+    UTF8CString textAtOffset(int, TextGranularity, int&, int&) const;
     int characterAtOffset(int) const;
     std::optional<unsigned> characterOffset(char16_t, int) const;
     std::optional<unsigned> characterIndex(char16_t, unsigned) const;
@@ -206,7 +214,7 @@ private:
     unsigned offsetInParent() const;
 
     unsigned hyperlinkCount() const;
-    AccessibilityObjectAtspi* hyperlink(unsigned) const;
+    RefPtr<AccessibilityObjectAtspi> hyperlink(unsigned) const;
     std::optional<unsigned> hyperlinkIndex(unsigned) const;
 
     String localizedActionName() const;
@@ -221,12 +229,12 @@ private:
     bool isChildSelected(unsigned) const;
     bool selectAll() const;
 
-    AccessibilityObjectAtspi* rowHeader(unsigned) const;
-    AccessibilityObjectAtspi* columnHeader(unsigned) const;
+    RefPtr<AccessibilityObjectAtspi> rowHeader(unsigned) const;
+    RefPtr<AccessibilityObjectAtspi> columnHeader(unsigned) const;
     unsigned rowExtent(unsigned row, unsigned column) const;
     unsigned columnExtent(unsigned row, unsigned column) const;
 
-    AccessibilityObjectAtspi* tableCaption() const;
+    RefPtr<AccessibilityObjectAtspi> tableCaption() const;
     std::optional<unsigned> cellIndex(unsigned row, unsigned column) const;
     std::optional<unsigned> rowAtIndex(unsigned) const;
     std::optional<unsigned> columnAtIndex(unsigned) const;
@@ -283,7 +291,7 @@ private:
 
     RefPtr<AXCoreObject> m_coreObject;
     OptionSet<Interface> m_interfaces;
-    RefPtr<AccessibilityRootAtspi> m_root;
+    const RefPtr<AccessibilityRootAtspi> m_root;
     std::optional<RefPtr<AccessibilityObjectAtspi>> m_parent;
     bool m_isRegistered { false };
     String m_path;

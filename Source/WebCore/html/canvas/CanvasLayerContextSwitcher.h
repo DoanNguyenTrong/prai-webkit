@@ -42,6 +42,7 @@ public:
 
     ~CanvasLayerContextSwitcher();
 
+    const Filter* filter() const;
     GraphicsContext* drawingContext() const;
     FloatRect expandedBounds() const { return m_bounds + outsets(); }
 
@@ -54,7 +55,7 @@ private:
     WeakRef<CanvasRenderingContext2DBase> m_context;
     GraphicsContext* m_effectiveDrawingContext;
     FloatRect m_bounds;
-    std::unique_ptr<GraphicsContextSwitcher> m_targetSwitcher;
+    const std::unique_ptr<GraphicsContextSwitcher> m_targetSwitcher;
 };
 
 } // namespace WebCore

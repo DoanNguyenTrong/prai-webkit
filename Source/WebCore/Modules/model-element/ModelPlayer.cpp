@@ -54,17 +54,21 @@ bool ModelPlayer::isWebModelPlayerInstance() const
     return false;
 }
 
-std::optional<ModelPlayerAnimationState> ModelPlayer::currentAnimationState() const
+std::optional<ModelPlayerAnimationState> ModelPlayer::currentAnimationState(NodeIdentifier) const
 {
     return std::nullopt;
 }
 
-std::optional<std::unique_ptr<ModelPlayerTransformState>> ModelPlayer::currentTransformState() const
+std::optional<std::unique_ptr<ModelPlayerTransformState>> ModelPlayer::currentTransformState(NodeIdentifier) const
 {
     return std::nullopt;
 }
 
-void ModelPlayer::reload(Model&, LayoutSize, ModelPlayerAnimationState&, std::unique_ptr<ModelPlayerTransformState>&&)
+void ModelPlayer::reload(NodeIdentifier, Model&, LayoutSize, ModelPlayerAnimationState&, std::unique_ptr<ModelPlayerTransformState>&&)
+{
+}
+
+void ModelPlayer::unload(NodeIdentifier)
 {
 }
 
@@ -76,19 +80,19 @@ void ModelPlayer::visibilityStateDidChange()
 {
 }
 
-RefPtr<ImageBuffer> ModelPlayer::snapshotCurrentFrame(const FloatSize&, const DestinationColorSpace&)
+RefPtr<ImageBuffer> ModelPlayer::snapshotCurrentFrame(const FloatSize&, const ColorSpace&)
 {
     return nullptr;
 }
 
 #if ENABLE(MODEL_ELEMENT_BOUNDING_BOX)
 
-std::optional<FloatPoint3D> ModelPlayer::boundingBoxCenter() const
+std::optional<FloatPoint3D> ModelPlayer::boundingBoxCenter(NodeIdentifier) const
 {
     return std::nullopt;
 }
 
-std::optional<FloatPoint3D> ModelPlayer::boundingBoxExtents() const
+std::optional<FloatPoint3D> ModelPlayer::boundingBoxExtents(NodeIdentifier) const
 {
     return std::nullopt;
 }
@@ -97,12 +101,12 @@ std::optional<FloatPoint3D> ModelPlayer::boundingBoxExtents() const
 
 #if ENABLE(MODEL_ELEMENT_ENTITY_TRANSFORM)
 
-std::optional<TransformationMatrix> ModelPlayer::entityTransform() const
+std::optional<TransformationMatrix> ModelPlayer::entityTransform(NodeIdentifier) const
 {
     return std::nullopt;
 }
 
-void ModelPlayer::setEntityTransform(TransformationMatrix)
+void ModelPlayer::setEntityTransform(NodeIdentifier, TransformationMatrix)
 {
 }
 
@@ -129,40 +133,40 @@ void ModelPlayer::setInteractionEnabled(bool)
 
 #if ENABLE(MODEL_ELEMENT_ANIMATIONS_CONTROL)
 
-void ModelPlayer::setAutoplay(bool)
+void ModelPlayer::setAutoplay(NodeIdentifier, bool)
 {
 }
 
-void ModelPlayer::setLoop(bool)
+void ModelPlayer::setLoop(NodeIdentifier, bool)
 {
 }
 
-void ModelPlayer::setPlaybackRate(double, CompletionHandler<void(double effectivePlaybackRate)>&& completionHandler)
+void ModelPlayer::setPlaybackRate(NodeIdentifier, double, CompletionHandler<void(double effectivePlaybackRate)>&& completionHandler)
 {
     completionHandler(1.0);
 }
 
-double ModelPlayer::duration() const
+double ModelPlayer::duration(NodeIdentifier) const
 {
     return 0;
 }
 
-bool ModelPlayer::paused() const
+bool ModelPlayer::paused(NodeIdentifier) const
 {
     return true;
 }
 
-void ModelPlayer::setPaused(bool, CompletionHandler<void(bool succeeded)>&& completionHandler)
+void ModelPlayer::setPaused(NodeIdentifier, bool, CompletionHandler<void(bool succeeded)>&& completionHandler)
 {
     completionHandler(false);
 }
 
-Seconds ModelPlayer::currentTime() const
+Seconds ModelPlayer::currentTime(NodeIdentifier) const
 {
     return 0_s;
 }
 
-void ModelPlayer::setCurrentTime(Seconds, CompletionHandler<void()>&& completionHandler)
+void ModelPlayer::setCurrentTime(NodeIdentifier, Seconds, CompletionHandler<void()>&& completionHandler)
 {
     completionHandler();
 }
@@ -171,8 +175,21 @@ void ModelPlayer::setCurrentTime(Seconds, CompletionHandler<void()>&& completion
 
 #if ENABLE(MODEL_ELEMENT_ENVIRONMENT_MAP)
 
-void ModelPlayer::setEnvironmentMap(Ref<SharedBuffer>&&)
+void ModelPlayer::setEnvironmentMap(Ref<SharedBuffer>&&, const URL&)
 {
+}
+
+void ModelPlayer::disableEnvironmentMap()
+{
+}
+
+void ModelPlayer::enableSystemEnvironmentMap()
+{
+}
+
+String ModelPlayer::environmentMapForTesting() const
+{
+    return "auto"_s;
 }
 
 #endif
@@ -181,6 +198,65 @@ void ModelPlayer::setEnvironmentMap(Ref<SharedBuffer>&&)
 
 void ModelPlayer::setHasPortal(bool)
 {
+}
+
+#endif
+
+#if ENABLE(SPATIAL_PORTAL)
+
+void ModelPlayer::configurePortalSelectionLayers(GraphicsLayer*, GraphicsLayer*)
+{
+}
+
+void ModelPlayer::setSelectedPortalPromotedChild(std::optional<NodeIdentifier>)
+{
+}
+
+void ModelPlayer::setPortalHostedLayerSelections(Vector<PortalHostedLayerSelection>&&)
+{
+}
+
+void ModelPlayer::setPortalTransform(const UsedPortalTransform&)
+{
+}
+
+void ModelPlayer::setPortalAction(PortalActionKind)
+{
+}
+
+std::optional<FloatPoint> ModelPlayer::portalOrbitRotation() const
+{
+    return std::nullopt;
+}
+
+void ModelPlayer::setPortalOrbitRotation(FloatPoint)
+{
+}
+
+void ModelPlayer::setAnchor(NodeIdentifier, std::optional<NodeIdentifier>, const String&)
+{
+}
+
+void ModelPlayer::setPortalPromotedChildren(const Vector<PortalPromotedChild>&)
+{
+}
+
+void ModelPlayer::portalPromotedChildDidPaint()
+{
+}
+
+bool ModelPlayer::hostsPortalPromotedChild(NodeIdentifier) const
+{
+    return false;
+}
+
+void ModelPlayer::setPromotedChildAnchor(NodeIdentifier, std::optional<NodeIdentifier>, const String&)
+{
+}
+
+std::optional<TransformationMatrix> ModelPlayer::anchoredPromotedChildTransform(NodeIdentifier) const
+{
+    return std::nullopt;
 }
 
 #endif
@@ -234,6 +310,26 @@ void ModelPlayer::exitImmersivePresentation(CompletionHandler<void()>&& completi
 
 #endif
 
+#if ENABLE(CONNECTED_VOLUMETRIC_SCENE)
+
+void ModelPlayer::enterVolumetricPresentation(CompletionHandler<void(std::optional<LayerHostingContextIdentifier>)>&& completion)
+{
+    ASSERT_NOT_REACHED("ModelPlayer cannot provide a layer context identifier");
+    completion(std::nullopt);
+}
+
+void ModelPlayer::exitVolumetricPresentation()
+{
+    ASSERT_NOT_REACHED("ModelPlayer cannot exit a volumetric presentation");
+}
+
+void ModelPlayer::updateVolumetricPresentationSize(const FloatSize&)
+{
+    ASSERT_NOT_REACHED("ModelPlayer cannot be presented in a volumetric scene");
+}
+
+#endif
+
 #if HAVE(SUPPORT_HDR_DISPLAY) && ENABLE(PIXEL_FORMAT_RGBA16F)
 void ModelPlayer::setDynamicRangeLimit(PlatformDynamicRangeLimit, float, bool)
 {
@@ -242,6 +338,18 @@ void ModelPlayer::setDynamicRangeLimit(PlatformDynamicRangeLimit, float, bool)
 std::optional<double> ModelPlayer::getEffectiveDynamicRangeLimitValue() const
 {
     return std::nullopt;
+}
+#endif
+
+#if ENABLE(MODEL_PROCESS)
+void ModelPlayer::sceneGraphAsTextForTesting(std::optional<NodeIdentifier>, Vector<std::pair<NodeIdentifier, String>>&&, const ModelSceneGraphAsTextOptions&, CompletionHandler<void(String&&)>&& completionHandler)
+{
+    completionHandler({ });
+}
+
+void ModelPlayer::layerTreeAsTextForTesting(uint64_t, CompletionHandler<void(String&&)>&& completionHandler)
+{
+    completionHandler({ });
 }
 #endif
 

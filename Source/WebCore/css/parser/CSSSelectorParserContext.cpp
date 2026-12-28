@@ -39,11 +39,12 @@ CSSSelectorParserContext::CSSSelectorParserContext(const CSSParserContext& conte
     , imageControlsEnabled(context.imageControlsEnabled)
 #endif
     , popoverAttributeEnabled(context.popoverAttributeEnabled)
+    , cssClassPrefixSelectorEnabled(context.cssClassPrefixSelectorEnabled)
     , cssPickerPseudoElementEnabled(context.cssPickerPseudoElementEnabled)
     , htmlEnhancedSelectEnabled(context.htmlEnhancedSelectEnabled)
     , targetTextPseudoElementEnabled(context.targetTextPseudoElementEnabled)
+    , scopedViewTransitionsEnabled(context.propertySettings.scopedViewTransitionsEnabled)
     , cssAppearanceBaseEnabled(context.cssAppearanceBaseEnabled)
-    , webkitMediaTextTrackDisplayQuirkEnabled(context.webkitMediaTextTrackDisplayQuirkEnabled)
     , openPseudoClassEnabled(context.openPseudoClassEnabled)
 {
 }
@@ -54,11 +55,12 @@ CSSSelectorParserContext::CSSSelectorParserContext(const Document& document)
     , imageControlsEnabled(document.settings().imageControlsEnabled())
 #endif
     , popoverAttributeEnabled(document.settings().popoverAttributeEnabled())
+    , cssClassPrefixSelectorEnabled(document.settings().cssClassPrefixSelectorEnabled())
     , cssPickerPseudoElementEnabled(document.settings().cssPickerPseudoElementEnabled())
     , htmlEnhancedSelectEnabled(document.settings().htmlEnhancedSelectEnabled())
     , targetTextPseudoElementEnabled(document.settings().targetTextPseudoElementEnabled())
+    , scopedViewTransitionsEnabled(document.settings().scopedViewTransitionsEnabled())
     , cssAppearanceBaseEnabled(document.settings().cssAppearanceBaseEnabled())
-    , webkitMediaTextTrackDisplayQuirkEnabled(document.quirks().needsWebKitMediaTextTrackDisplayQuirk())
     , openPseudoClassEnabled(document.settings().openPseudoClassEnabled())
 {
 }
@@ -70,11 +72,12 @@ void add(Hasher& hasher, const CSSSelectorParserContext& context)
         context.imageControlsEnabled,
 #endif
         context.popoverAttributeEnabled,
+        context.cssClassPrefixSelectorEnabled,
         context.cssPickerPseudoElementEnabled,
         context.htmlEnhancedSelectEnabled,
         context.targetTextPseudoElementEnabled,
+        context.scopedViewTransitionsEnabled,
         context.cssAppearanceBaseEnabled,
-        context.webkitMediaTextTrackDisplayQuirkEnabled,
         context.openPseudoClassEnabled
     );
     add(hasher, context.mode, bits);

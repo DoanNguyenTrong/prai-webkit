@@ -30,6 +30,7 @@
 #include "MessageReceiverMap.h"
 #include "MessageSender.h"
 #include "SandboxExtension.h"
+#include "WebKitSharedExportMacros.h"
 #include <JavaScriptCore/LLVMProfiling.h>
 #include <WebCore/LLVMProfiling.h>
 #include <WebCore/ProcessIdentifier.h>
@@ -38,8 +39,13 @@
 #include <wtf/HashMap.h>
 #include <wtf/RunLoop.h>
 #include <wtf/RuntimeApplicationChecks.h>
+#include <wtf/Threading.h>
 #include <wtf/text/StringHash.h>
 #include <wtf/text/WTFString.h>
+
+#if ENABLE(LOGD_BLOCKING_IN_WEBCONTENT)
+#include "LogStreamIdentifier.h"
+#endif
 
 #if PLATFORM(COCOA)
 #include <wtf/RetainPtr.h>
@@ -50,6 +56,11 @@ OBJC_CLASS NSDictionary;
 
 namespace IPC {
 class SharedBufferReference;
+struct MessageTable;
+#if ENABLE(LOGD_BLOCKING_IN_WEBCONTENT)
+class Semaphore;
+struct StreamServerConnectionHandle;
+#endif
 }
 
 namespace WebKit {
@@ -58,16 +69,19 @@ class SandboxInitializationParameters;
 struct AuxiliaryProcessInitializationParameters;
 struct AuxiliaryProcessCreationParameters;
 
-class AuxiliaryProcess : public IPC::Connection::Client, public IPC::MessageSender {
+class WEBKIT_SHARED_EXPORT AuxiliaryProcess : public IPC::Connection::Client, public IPC::MessageSender {
     WTF_MAKE_NONCOPYABLE(AuxiliaryProcess);
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(AuxiliaryProcess);
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(AuxiliaryProcess);
 public:
+    // The process's WebProcess, NetworkProcess, GPUProcess or ModelProcess; the UI process has none.
+    static AuxiliaryProcess& singleton();
+
     void initialize(AuxiliaryProcessInitializationParameters&&);
 
     // disable and enable termination of the process. when disableTermination is called, the
     // process won't terminate unless a corresponding enableTermination call is made.
-    void NODELETE disableTermination();
+    NODELETE void disableTermination();
     void enableTermination();
 
     void addMessageReceiver(IPC::ReceiverName, IPC::MessageReceiver&);
@@ -76,20 +90,19 @@ public:
     void removeMessageReceiver(IPC::ReceiverName);
     void removeMessageReceiver(IPC::MessageReceiver&);
     
-    template<typename RawValue>
-    void addMessageReceiver(IPC::ReceiverName messageReceiverName, const ObjectIdentifierGenericBase<RawValue>& destinationID, IPC::MessageReceiver& receiver)
+    void addMessageReceiver(IPC::ReceiverName messageReceiverName, const ObjectIdentifierGenericBase& destinationID, IPC::MessageReceiver& receiver)
     {
         addMessageReceiver(messageReceiverName, destinationID.toUInt64(), receiver);
     }
     
-    template<typename RawValue>
-    void removeMessageReceiver(IPC::ReceiverName messageReceiverName, const ObjectIdentifierGenericBase<RawValue>& destinationID)
+    void removeMessageReceiver(IPC::ReceiverName messageReceiverName, const ObjectIdentifierGenericBase& destinationID)
     {
         removeMessageReceiver(messageReceiverName, destinationID.toUInt64());
     }
 
     void mainThreadPing(CompletionHandler<void()>&&);
     void setProcessSuppressionEnabled(bool);
+    void enableIPCSendOnCallingThread();
 
 #if PLATFORM(COCOA)
     void setApplicationIsDaemon();
@@ -99,7 +112,7 @@ public:
 
     static void applySandboxProfileForDaemon(const String& profilePath, const String& userDirectorySuffix);
 
-    IPC::Connection* parentProcessConnection() const { return m_connection.get(); }
+    IPC::Connection* parentProcessConnection() const LIFETIME_BOUND { return m_connection.get(); }
 
     IPC::MessageReceiverMap& messageReceiverMap() LIFETIME_BOUND { return m_messageReceiverMap; }
 
@@ -109,16 +122,15 @@ public:
     
 #if PLATFORM(COCOA)
     bool parentProcessHasEntitlement(ASCIILiteral entitlement);
+
+    // Called on the main thread. Takes id, not xpc_object_t, which is a different type in C++ and Objective-C++.
+    virtual void handleXPCEndpointMessage(id, const String& messageName) { }
 #endif
 
 #if ENABLE(CFPREFS_DIRECT_MODE)
     virtual void preferenceDidUpdate(const String& domain, const String& key, const std::optional<String>& encodedValue);
 #endif
     static void setNotifyOptions();
-
-#if PLATFORM(MAC) || PLATFORM(MACCATALYST)
-    static String getHomeDirectory();
-#endif
 
 protected:
     explicit AuxiliaryProcess();
@@ -128,6 +140,22 @@ protected:
     virtual void initializeProcessName(const AuxiliaryProcessInitializationParameters&);
     virtual void initializeSandbox(const AuxiliaryProcessInitializationParameters&, SandboxInitializationParameters&);
     virtual void initializeConnection(IPC::Connection*);
+
+    // Should match the QoS this process gives its main thread, so that the IPC receive queue is
+    // not demoted below the thread it delivers messages to.
+    virtual Thread::QOS connectionReceiveQueueQOS() const { return Thread::QOS::UserInitiated; }
+
+    // The IPC messages that this process sends or receives.
+    virtual const IPC::MessageTable& messageTable() const = 0;
+
+#if ENABLE(LOGD_BLOCKING_IN_WEBCONTENT)
+    void initializeLogForwarding(bool isDebugLoggingEnabled);
+#if ENABLE(STREAMING_IPC_IN_LOG_FORWARDING)
+    virtual void sendCreateLogStreamToParent(IPC::Connection&, IPC::StreamServerConnectionHandle&&, LogStreamIdentifier, CompletionHandler<void()>&&) { ASSERT_NOT_REACHED(); }
+#else
+    virtual void sendCreateLogStreamToParent(IPC::Connection&, LogStreamIdentifier, CompletionHandler<void()>&&) { ASSERT_NOT_REACHED(); }
+#endif
+#endif
 
     virtual bool shouldTerminate() = 0;
     virtual void terminate();
@@ -152,6 +180,7 @@ protected:
 #if OS(LINUX) && !OS(ANDROID)
     void didReceiveMemoryPressureEvent(bool isCritical);
 #endif
+    void setSimulatedMemoryPressureForTesting(bool isUnderMemoryPressure);
 
 #if ENABLE(CFPREFS_DIRECT_MODE)
     static RetainPtr<id> decodePreferenceValue(const std::optional<String>& encodedValue);

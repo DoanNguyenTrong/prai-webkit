@@ -35,7 +35,7 @@
 #include "JSCJSValueInlines.h"
 #include <wtf/HashMap.h>
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 enum CheckBallot { VoteOther, VoteStructureCheck = 1, VoteCheckArray = 1 };
 
@@ -70,7 +70,7 @@ struct CheckData {
     {
     }
 
-    void NODELETE disableCheckArrayHoisting()
+    NODELETE void disableCheckArrayHoisting()
     {
         m_arrayModeIsValid = false;
         m_arrayModeHoistingOkay = false;
@@ -98,6 +98,8 @@ public:
 
         disableHoistingAcrossOSREntries<StructureTypeCheck>();
         disableHoistingAcrossOSREntries<ArrayTypeCheck>();
+
+        disableArrayHoistingContravenedByOtherChecks();
 
         bool changed = false;
 
@@ -127,7 +129,7 @@ public:
                     // If the basic block previously only had the SetArgumentDefinitely as its
                     // variable-at-tail, then replace it with this GetLocal.
                     VariableAccessData* variable = node->variableAccessData();
-                    UncheckedKeyHashMap<VariableAccessData*, CheckData>::iterator iter = m_map.find(variable);
+                    HashMap<VariableAccessData*, CheckData>::iterator iter = m_map.find(variable);
                     if (iter == m_map.end())
                         break;
                     if (!iter->value.m_structure && !iter->value.m_arrayModeIsValid)
@@ -187,7 +189,7 @@ public:
                     
                 case SetLocal: {
                     VariableAccessData* variable = node->variableAccessData();
-                    UncheckedKeyHashMap<VariableAccessData*, CheckData>::iterator iter = m_map.find(variable);
+                    HashMap<VariableAccessData*, CheckData>::iterator iter = m_map.find(variable);
                     if (iter == m_map.end())
                         break;
                     if (!iter->value.m_structure && !iter->value.m_arrayModeIsValid)
@@ -231,7 +233,7 @@ public:
     }
 
 private:
-    void NODELETE clearVariableVotes()
+    NODELETE void clearVariableVotes()
     { 
         for (unsigned i = m_graph.m_variableAccessData.size(); i--;) {
             VariableAccessData* variable = &m_graph.m_variableAccessData[i];
@@ -264,6 +266,34 @@ private:
                     break;
                 }
 
+                case MultiGetByOffset:
+                case MultiPutByOffset:
+                case MultiDeleteByOffset: {
+                    // Don't count these uses, but do not hoist a check that would contravene the
+                    // structures they were profiled with.
+                    Node* child = node->child1().node();
+                    if (child->op() != GetLocal)
+                        break;
+                    VariableAccessData* variable = child->variableAccessData();
+                    if (!shouldConsiderForHoisting<StructureTypeCheck>(variable))
+                        break;
+                    noticeStructuresAccessedBy(variable, node);
+                    break;
+                }
+
+                case MultiGetByVal:
+                case MultiPutByVal: {
+                    Node* child = m_graph.varArgChild(node, 0).node();
+                    if (child->op() != GetLocal)
+                        break;
+                    VariableAccessData* variable = child->variableAccessData();
+                    if (!shouldConsiderForHoisting<StructureTypeCheck>(variable))
+                        break;
+                    if (std::popcount(node->observedArrayModes()) > 1)
+                        noticeStructureCheck(variable, RegisteredStructure());
+                    break;
+                }
+
                 case ArrayifyToStructure:
                 case Arrayify:
                 case GetByOffset:
@@ -275,12 +305,10 @@ private:
                 case GetButterfly:
                 case EnumeratorGetByVal:
                 case GetByVal:
-                case MultiGetByVal:
                 case PutByValDirect:
                 case PutByVal:
                 case PutByValDirectResolved:
                 case PutByValMegamorphic:
-                case MultiPutByVal:
                 case EnumeratorPutByVal:
                 case GetArrayLength:
                 case GetUndetachedTypeArrayLength:
@@ -293,12 +321,9 @@ private:
                 case GetTypedArrayByteOffsetAsInt52:
                 case Phantom:
                 case MovHint:
-                case MultiGetByOffset:
-                case MultiPutByOffset:
-                case MultiDeleteByOffset:
                     // Don't count these uses.
                     break;
-                    
+
                 case SetLocal: {
                     // Find all uses of the source of the SetLocal. If any of them are a
                     // kind of CheckStructure, then we should notice them to ensure that
@@ -315,6 +340,23 @@ private:
                                 break;
                             
                             noticeStructureCheck(variable, subNode->structureSet());
+                            break;
+                        }
+                        case MultiGetByOffset:
+                        case MultiPutByOffset:
+                        case MultiDeleteByOffset: {
+                            if (subNode->child1() != source)
+                                break;
+
+                            noticeStructuresAccessedBy(variable, subNode);
+                            break;
+                        }
+                        case MultiGetByVal:
+                        case MultiPutByVal: {
+                            if (m_graph.varArgChild(subNode, 0).node() != source)
+                                break;
+                            if (std::popcount(subNode->observedArrayModes()) > 1)
+                                noticeStructureCheck(variable, RegisteredStructure());
                             break;
                         }
                         default:
@@ -368,6 +410,7 @@ private:
                 case PutByVal:
                 case PutByValDirectResolved:
                 case PutByValMegamorphic:
+                case MultiPutByVal:
                 case EnumeratorPutByVal:
                 case GetArrayLength:
                 case GetUndetachedTypeArrayLength:
@@ -381,7 +424,7 @@ private:
                 case MultiDeleteByOffset:
                     // Don't count these uses.
                     break;
-                    
+
                 case AllocatePropertyStorage:
                 case ArrayifyToStructure:
                 case Arrayify: {
@@ -399,38 +442,27 @@ private:
                 }
                     
                 case SetLocal: {
-                    // Find all uses of the source of the SetLocal. If any of them are a
-                    // kind of CheckStructure, then we should notice them to ensure that
-                    // we're not hoisting a check that would contravene checks that are
-                    // already being performed.
+                    // Notice any CheckArray on the source of the SetLocal so we do not
+                    // hoist a conflicting CheckArray. Structure and polymorphic array
+                    // checks on the source are handled in
+                    // disableArrayHoistingContravenedByOtherChecks() once all
+                    // CheckArray candidates have been collected.
                     VariableAccessData* variable = node->variableAccessData();
                     if (!shouldConsiderForHoisting<ArrayTypeCheck>(variable))
                         break;
                     Node* source = node->child1().node();
                     for (auto subNode : *block) {
-                        switch (subNode->op()) {
-                        case CheckStructure: {
-                            if (subNode->child1() != source)
-                                break;
-                            
-                            noticeStructureCheckAccountingForArrayMode(variable, subNode->structureSet());
-                            break;
-                        }
-                        case CheckArray: {
-                            if (subNode->child1() != source)
-                                break;
-                            noticeCheckArray(variable, subNode->arrayMode());
-                            break;
-                        }
-                        default:
-                            break;
-                        }
+                        if (subNode->op() != CheckArray)
+                            continue;
+                        if (subNode->child1() != source)
+                            continue;
+                        noticeCheckArray(variable, subNode->arrayMode());
                     }
-                    
+
                     m_graph.voteChildren(node, VoteOther);
                     break;
                 }
-                    
+
                 default:
                     m_graph.voteChildren(node, VoteOther);
                     break;
@@ -439,18 +471,112 @@ private:
         }
     }
 
+    Node* baseForArrayHoistingContraventionCheck(Node* node)
+    {
+        switch (node->op()) {
+        case CheckStructure:
+        case CheckStructureOrEmpty:
+        case MultiGetByOffset:
+        case MultiPutByOffset:
+        case MultiDeleteByOffset:
+        case MatchStructure:
+            return node->child1().node();
+        case MultiGetByVal:
+        case MultiPutByVal:
+            return m_graph.varArgChild(node, 0).node();
+        default:
+            return nullptr;
+        }
+    }
+
+    // Disable CheckArray hoisting for a variable when any structure check or polymorphic
+    // array check on that variable (via GetLocal or via the source value of a SetLocal)
+    // admits a structure or array mode that the candidate ArrayMode would reject.
+    //
+    // Hoisting places CheckArray / CheckArrayOrEmpty at every SetLocal and
+    // SetArgumentDefinitely of the variable, which can run before control flow dispatches
+    // on the value's type. For example, after inlining a polymorphic call `receiver.get(i)`
+    // where `receiver` is either an Array subclass (Rows, Contiguous) or a plain object
+    // (Wrapper, NonArray):
+    //
+    // Block #0
+    //  0: GetByVal(...)                        // receiver (Rows or Wrapper)
+    //  -: SetLocal(@0, loc1)
+    //  1: MultiGetByOffset(@0, {Rows, Wrapper}, get)
+    //  -: Branch / Switch on @1 -> #1, #2
+    //
+    // Block #1 (inlined Rows.prototype.get)
+    //  2: GetLocal(loc1)
+    //  -: CheckStructure(@2, {Rows})
+    //  -: CheckArray(@2, Contiguous)           // nominates CheckArray(Contiguous) for loc1
+    //  3: GetByVal(@2, ...)
+    //
+    // Block #2 (inlined Wrapper.prototype.get)
+    //  4: GetLocal(loc1)
+    //  -: CheckStructure(@4, {Wrapper})        // admits a NonArray structure
+    //  5: GetByOffset(@4, data)
+    //
+    // Checking here after all CheckArray candidates across blocks have been collected
+    // avoids block-ordering misses (such as visiting Block #0's SetLocal before Block #1's
+    // CheckArray) and prevents hoisting Block #1's CheckArray(Contiguous) onto Block #0's
+    // SetLocal(@0, loc1).
+    void disableArrayHoistingContravenedByOtherChecks()
+    {
+        unsigned remainingCandidates = 0;
+        for (const auto& entry : m_map) {
+            if (entry.value.m_arrayModeIsValid && !entry.value.m_structure)
+                ++remainingCandidates;
+        }
+        if (!remainingCandidates)
+            return;
+
+        for (BasicBlock* block : m_graph.blocksInNaturalOrder()) {
+            for (Node* node : *block) {
+                if (node->op() == SetLocal) {
+                    auto iter = m_map.find(node->variableAccessData());
+                    if (iter == m_map.end() || !iter->value.m_arrayModeIsValid || iter->value.m_structure)
+                        continue;
+                    Node* source = node->child1().node();
+                    for (Node* subNode : *block) {
+                        if (baseForArrayHoistingContraventionCheck(subNode) != source)
+                            continue;
+                        if (!isArrayModeContravenedByNode(iter->value.m_arrayMode, subNode))
+                            continue;
+                        iter->value.disableCheckArrayHoisting();
+                        if (!--remainingCandidates)
+                            return;
+                        break;
+                    }
+                    continue;
+                }
+
+                Node* child = baseForArrayHoistingContraventionCheck(node);
+                if (!child || child->op() != GetLocal)
+                    continue;
+                auto iter = m_map.find(child->variableAccessData());
+                if (iter == m_map.end() || !iter->value.m_arrayModeIsValid || iter->value.m_structure)
+                    continue;
+                if (!isArrayModeContravenedByNode(iter->value.m_arrayMode, node))
+                    continue;
+                iter->value.disableCheckArrayHoisting();
+                if (!--remainingCandidates)
+                    return;
+            }
+        }
+    }
+
     // Disable hoisting on variables that appear to mostly be used in
     // contexts where it doesn't make sense.
     template <typename TypeCheck>
     void disableHoistingForVariablesWithInsufficientVotes()
-    {    
+    {
         for (unsigned i = m_graph.m_variableAccessData.size(); i--;) {
             VariableAccessData* variable = &m_graph.m_variableAccessData[i];
             if (!variable->isRoot())
                 continue;
             if (TypeCheck::hasEnoughVotesToHoist(variable))
                 continue;
-            UncheckedKeyHashMap<VariableAccessData*, CheckData>::iterator iter = m_map.find(variable);
+            HashMap<VariableAccessData*, CheckData>::iterator iter = m_map.find(variable);
             if (iter == m_map.end())
                 continue;
             TypeCheck::disableHoisting(iter->value);
@@ -479,7 +605,7 @@ private:
                 if (!node)
                     continue;
                 VariableAccessData* variable = node->variableAccessData();
-                UncheckedKeyHashMap<VariableAccessData*, CheckData>::iterator iter = m_map.find(variable);
+                HashMap<VariableAccessData*, CheckData>::iterator iter = m_map.find(variable);
                 if (iter == m_map.end())
                     continue;
                 if (!TypeCheck::isValidToHoist(iter->value))
@@ -495,12 +621,12 @@ private:
 
     void disableCheckArrayHoisting(VariableAccessData* variable)
     {
-        UncheckedKeyHashMap<VariableAccessData*, CheckData>::AddResult result = m_map.add(variable, CheckData());
+        HashMap<VariableAccessData*, CheckData>::AddResult result = m_map.add(variable, CheckData());
         result.iterator->value.disableCheckArrayHoisting();
     }
 
     template <typename TypeCheck>
-    bool NODELETE shouldConsiderForHoisting(VariableAccessData* variable)
+    NODELETE bool shouldConsiderForHoisting(VariableAccessData* variable)
     {
         if (!variable->shouldUnboxIfPossible())
             return false;
@@ -511,9 +637,20 @@ private:
         return true;
     }
     
+    // We try to hoist checks to where the variable is set, however that set could be above some
+    // control flow that limits the value. If the predicted type of the variable is wider than what
+    // the check accepts we shouldn't hoist.
+    static bool isPredictionAcceptedByCheck(VariableAccessData* variable, SpeculatedType acceptedTypes)
+    {
+        ASSERT(!speculationContains(variable->prediction(), SpecEmpty));
+        return isSubtypeSpeculation(variable->prediction(), acceptedTypes);
+    }
+
     void noticeStructureCheck(VariableAccessData* variable, RegisteredStructure structure)
     {
-        UncheckedKeyHashMap<VariableAccessData*, CheckData>::AddResult result = m_map.add(variable, CheckData(structure.get()));
+        if (structure && !isPredictionAcceptedByCheck(variable, speculationFromStructure(structure.get())))
+            structure = RegisteredStructure();
+        HashMap<VariableAccessData*, CheckData>::AddResult result = m_map.add(variable, CheckData(structure.get()));
         if (result.isNewEntry)
             return;
         if (result.iterator->value.m_structure == structure.get())
@@ -530,9 +667,111 @@ private:
         noticeStructureCheck(variable, set.at(0));
     }
 
+    void noticeStructuresAccessedBy(VariableAccessData* variable, Node* node)
+    {
+        StructureSet structures;
+        switch (node->op()) {
+        case MultiGetByOffset:
+            for (const MultiGetByOffsetCase& getCase : node->multiGetByOffsetData().cases)
+                structures.merge(getCase.set().toStructureSet());
+            break;
+        case MultiPutByOffset:
+            for (const PutByVariant& variant : node->multiPutByOffsetData().variants)
+                structures.merge(variant.oldStructure());
+            break;
+        case MultiDeleteByOffset:
+            for (const DeleteByVariant& variant : node->multiDeleteByOffsetData().variants)
+                structures.add(variant.oldStructure());
+            break;
+        default:
+            RELEASE_ASSERT_NOT_REACHED();
+            break;
+        }
+
+        if (structures.size() != 1) {
+            noticeStructureCheck(variable, RegisteredStructure());
+            return;
+        }
+        noticeStructureCheck(variable, m_graph.registerStructure(structures.onlyStructure()));
+    }
+
+    static SpeculatedType acceptedTypesForArrayMode(ArrayMode arrayMode)
+    {
+        switch (arrayMode.type()) {
+        case Array::String:
+            return SpecString;
+        case Array::DirectArguments:
+            return SpecDirectArguments;
+        case Array::ScopedArguments:
+            return SpecScopedArguments;
+        case Array::Int8Array:
+            return SpecInt8Array;
+        case Array::Int16Array:
+            return SpecInt16Array;
+        case Array::Int32Array:
+            return SpecInt32Array;
+        case Array::Uint8Array:
+            return SpecUint8Array;
+        case Array::Uint8ClampedArray:
+            return SpecUint8ClampedArray;
+        case Array::Uint16Array:
+            return SpecUint16Array;
+        case Array::Uint32Array:
+            return SpecUint32Array;
+        case Array::Float16Array:
+            return SpecFloat16Array;
+        case Array::Float32Array:
+            return SpecFloat32Array;
+        case Array::Float64Array:
+            return SpecFloat64Array;
+        case Array::BigInt64Array:
+            return SpecBigInt64Array;
+        case Array::BigUint64Array:
+            return SpecBigUint64Array;
+        case Array::AnyTypedArray:
+            return SpecTypedArrayView;
+        case Array::Int32:
+        case Array::Double:
+        case Array::Contiguous:
+        case Array::Undecided:
+        case Array::ArrayStorage:
+        case Array::SlowPutArrayStorage: {
+            SpeculatedType excludedObjects = SpecTypedArrayView | SpecProxyObject;
+            if (arrayMode.type() != Array::ArrayStorage && arrayMode.type() != Array::SlowPutArrayStorage)
+                excludedObjects |= SpecDirectArguments | SpecScopedArguments;
+            switch (arrayMode.arrayClass()) {
+            case Array::OriginalArray:
+            case Array::OriginalNonCopyOnWriteArray:
+            case Array::OriginalCopyOnWriteArray:
+                return SpecArray;
+            case Array::Array:
+                return SpecArray | SpecDerivedArray;
+            case Array::NonArray:
+            case Array::OriginalNonArray:
+                return SpecObject & ~(SpecArray | SpecDerivedArray | excludedObjects);
+            case Array::PossiblyArray:
+                return SpecObject & ~excludedObjects;
+            }
+            RELEASE_ASSERT_NOT_REACHED();
+        }
+        case Array::Generic:
+            return SpecCell;
+        case Array::ForceExit:
+        case Array::SelectUsingPredictions:
+        case Array::SelectUsingArguments:
+        case Array::Unprofiled:
+            return SpecNone;
+        }
+        RELEASE_ASSERT_NOT_REACHED();
+    }
+
     void noticeCheckArray(VariableAccessData* variable, ArrayMode arrayMode)
     {
-        UncheckedKeyHashMap<VariableAccessData*, CheckData>::AddResult result = m_map.add(variable, CheckData(arrayMode));
+        if (!isPredictionAcceptedByCheck(variable, acceptedTypesForArrayMode(arrayMode))) {
+            disableCheckArrayHoisting(variable);
+            return;
+        }
+        HashMap<VariableAccessData*, CheckData>::AddResult result = m_map.add(variable, CheckData(arrayMode));
         if (result.isNewEntry)
             return;
         if (!result.iterator->value.m_arrayModeHoistingOkay)
@@ -547,25 +786,67 @@ private:
         result.iterator->value.disableCheckArrayHoisting();
     }
 
-    void noticeStructureCheckAccountingForArrayMode(VariableAccessData* variable, RegisteredStructure structure)
+    static bool isArrayModeContravenedByStructureSet(ArrayMode arrayMode, const RegisteredStructureSet& set)
     {
-        UncheckedKeyHashMap<VariableAccessData*, CheckData>::iterator result = m_map.find(variable);
-        if (result == m_map.end())
-            return;
-        if (!result->value.m_arrayModeHoistingOkay || !result->value.m_arrayModeIsValid)
-            return;
-        if (result->value.m_arrayMode.structureWouldPassArrayModeFiltering(structure.get()))
-            return;
-        result->value.disableCheckArrayHoisting();
+        for (RegisteredStructure structure : set) {
+            if (!arrayMode.structureWouldPassArrayModeFiltering(structure.get()))
+                return true;
+        }
+        return false;
     }
 
-    void noticeStructureCheckAccountingForArrayMode(VariableAccessData* variable, RegisteredStructureSet set)
+    static bool isArrayModeContravenedByStructureSet(ArrayMode arrayMode, const StructureSet& set)
     {
-        for (unsigned i = 0; i < set.size(); i++)
-            noticeStructureCheckAccountingForArrayMode(variable, set.at(i));
+        for (Structure* structure : set) {
+            if (!arrayMode.structureWouldPassArrayModeFiltering(structure))
+                return true;
+        }
+        return false;
     }
 
-    UncheckedKeyHashMap<VariableAccessData*, CheckData> m_map;
+    static bool isArrayModeContravenedByNode(ArrayMode arrayMode, Node* node)
+    {
+        switch (node->op()) {
+        case CheckStructure:
+        case CheckStructureOrEmpty:
+            return isArrayModeContravenedByStructureSet(arrayMode, node->structureSet());
+        case MultiGetByOffset:
+            for (const MultiGetByOffsetCase& getCase : node->multiGetByOffsetData().cases) {
+                if (isArrayModeContravenedByStructureSet(arrayMode, getCase.set()))
+                    return true;
+            }
+            return false;
+        case MultiPutByOffset:
+            for (const PutByVariant& variant : node->multiPutByOffsetData().variants) {
+                if (isArrayModeContravenedByStructureSet(arrayMode, variant.oldStructure()))
+                    return true;
+            }
+            return false;
+        case MultiDeleteByOffset:
+            for (const DeleteByVariant& variant : node->multiDeleteByOffsetData().variants) {
+                if (!arrayMode.structureWouldPassArrayModeFiltering(variant.oldStructure()))
+                    return true;
+            }
+            return false;
+        case MatchStructure:
+            for (const MatchStructureVariant& variant : node->matchStructureData().variants) {
+                if (!arrayMode.structureWouldPassArrayModeFiltering(variant.structure.get()))
+                    return true;
+            }
+            return false;
+        case MultiGetByVal:
+        case MultiPutByVal:
+            if (arrayMode.isSomeTypedArrayView() && !arrayMode.mayBeResizableOrGrowableSharedTypedArray()
+                && node->arrayMode().mayBeResizableOrGrowableSharedTypedArray())
+                return true;
+            return !arrayModesAlreadyChecked(node->observedArrayModes(), arrayMode.arrayModesThatPassFiltering());
+        default:
+            RELEASE_ASSERT_NOT_REACHED();
+            return false;
+        }
+    }
+
+    HashMap<VariableAccessData*, CheckData> m_map;
 };
 
 bool performTypeCheckHoisting(Graph& graph)
@@ -574,12 +855,12 @@ bool performTypeCheckHoisting(Graph& graph)
 }
 
 struct ArrayTypeCheck {
-    static bool NODELETE isValidToHoist(CheckData& checkData)
+    NODELETE static bool isValidToHoist(CheckData& checkData)
     {
         return checkData.m_arrayModeIsValid;
     }
 
-    static void NODELETE disableHoisting(CheckData& checkData)
+    NODELETE static void disableHoisting(CheckData& checkData)
     {
         checkData.disableCheckArrayHoisting();
     }
@@ -590,46 +871,46 @@ struct ArrayTypeCheck {
         return !checkData.m_arrayMode.structureWouldPassArrayModeFiltering(value.asCell()->structure());
     }
 
-    static bool NODELETE hasEnoughVotesToHoist(VariableAccessData* variable)
+    NODELETE static bool hasEnoughVotesToHoist(VariableAccessData* variable)
     {
         return variable->voteRatio() >= Options::checkArrayVoteRatioForHoisting();
     }
 
-    static bool NODELETE hoistingPreviouslyFailed(VariableAccessData* variable)
+    NODELETE static bool hoistingPreviouslyFailed(VariableAccessData* variable)
     {
         return variable->checkArrayHoistingFailed();
     }
 };
 
 struct StructureTypeCheck {
-    static bool NODELETE isValidToHoist(CheckData& checkData)
+    NODELETE static bool isValidToHoist(CheckData& checkData)
     {
         return checkData.m_structure;
     }
 
-    static void NODELETE disableHoisting(CheckData& checkData)
+    NODELETE static void disableHoisting(CheckData& checkData)
     {
         checkData.m_structure = nullptr;
     }
 
-    static bool NODELETE isContravenedByValue(CheckData& checkData, JSValue value)
+    NODELETE static bool isContravenedByValue(CheckData& checkData, JSValue value)
     {
         ASSERT(value.isCell());
         return checkData.m_structure != value.asCell()->structure();
     }
 
-    static bool NODELETE hasEnoughVotesToHoist(VariableAccessData* variable)
+    NODELETE static bool hasEnoughVotesToHoist(VariableAccessData* variable)
     {
         return variable->voteRatio() >= Options::structureCheckVoteRatioForHoisting();
     }
 
-    static bool NODELETE hoistingPreviouslyFailed(VariableAccessData* variable)
+    NODELETE static bool hoistingPreviouslyFailed(VariableAccessData* variable)
     {
         return variable->structureCheckHoistingFailed();
     }
 };
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 #endif // ENABLE(DFG_JIT)
 

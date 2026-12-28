@@ -39,18 +39,22 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
         this._matchedRules = [];
         this._inheritedRules = [];
         this._pseudoElements = new Map;
+        this._keyframes = [];
         this._inlineStyle = null;
         this._attributesStyle = null;
         this._computedStyle = null;
         this._orderedStyles = [];
 
         this._computedPrimaryFont = null;
+        this._renderedFonts = [];
+        this._missingCharacterRanges = [];
 
         this._propertyNameToEffectivePropertyMap = {};
         this._usedCSSVariables = new Set;
         this._allCSSVariables = new Set;
 
         this._pendingRefreshTask = null;
+        this._fetchFontDataForPendingRefresh = null;
         this.refresh();
 
         this._trackedStyleSheets = new WeakSet;
@@ -137,12 +141,15 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
     get node() { return this._node; }
     get matchedRules() { return this._matchedRules; }
     get inheritedRules() { return this._inheritedRules; }
+    get keyframes() { return this._keyframes; }
     get inlineStyle() { return this._inlineStyle; }
     get attributesStyle() { return this._attributesStyle; }
     get pseudoElements() { return this._pseudoElements; }
     get computedStyle() { return this._computedStyle; }
     get orderedStyles() { return this._orderedStyles; }
     get computedPrimaryFont() { return this._computedPrimaryFont; }
+    get renderedFonts() { return this._renderedFonts; }
+    get missingCharacterRanges() { return this._missingCharacterRanges; }
     get usedCSSVariables() { return this._usedCSSVariables; }
     get allCSSVariables() { return this._allCSSVariables; }
 
@@ -167,17 +174,20 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
         return this.refresh();
     }
 
-    refresh()
+    refresh({includeFontData} = {})
     {
-        if (this._pendingRefreshTask)
+        if (this._pendingRefreshTask) {
+            if (includeFontData)
+                this._fetchFontDataForPendingRefresh();
             return this._pendingRefreshTask;
+        }
 
         this._needsRefresh = false;
 
         let fetchedMatchedStylesPromise = Promise.withResolvers();
         let fetchedInlineStylesPromise = Promise.withResolvers();
         let fetchedComputedStylesPromise = Promise.withResolvers();
-        let fetchedFontDataPromise = Promise.withResolvers();
+        let fetchedFontDataPromise = null;
 
         // Ensure we resolve these promises even in the case of an error.
         function wrap(func, promise) {
@@ -185,19 +195,37 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
                 try {
                     func.apply(this, args);
                 } catch (e) {
-                    console.error(e);
+                    WI.reportInternalError(e);
                     promise.resolve();
                 }
             };
         }
 
         let parseRuleMatchArrayPayload = (matchArray, node, inherited, pseudoId) => {
-            var result = [];
+            let ruleKeyForPayload = (rulePayload) => WI.CSSStyleDeclaration.stringIdForStyleId(rulePayload?.ruleId || rulePayload?.style?.styleId);
+
+            // The backend reports one RuleMatch per matching selector in cascade order, with only that
+            // selector's index in `matchingSelectors`. Aggregate indices per rule so the deduplicated
+            // Styles sidebar section highlights every matching selector.
+            let matchingSelectorsForRuleKey = new Map;
+            for (let match of matchArray) {
+                let ruleKey = ruleKeyForPayload(match.rule);
+                if (!ruleKey || !match.matchingSelectors)
+                    continue;
+
+                matchingSelectorsForRuleKey.getOrInsert(ruleKey, new Set).addAll(match.matchingSelectors);
+            }
+
+            let result = [];
 
             // Iterate in reverse order to match the cascade order.
-            var ruleOccurrences = {};
-            for (var i = matchArray.length - 1; i >= 0; --i) {
-                var rule = this._parseRulePayload(matchArray[i].rule, matchArray[i].matchingSelectors, node, inherited, pseudoId, ruleOccurrences);
+            let ruleOccurrences = {};
+            for (let i = matchArray.length - 1; i >= 0; --i) {
+                let match = matchArray[i];
+                let ruleKey = ruleKeyForPayload(match.rule);
+                let indices = ruleKey ? matchingSelectorsForRuleKey.get(ruleKey) : null;
+                let matchingSelectors = indices ? Array.from(indices).sort((a, b) => a - b) : match.matchingSelectors;
+                let rule = this._parseRulePayload(match.rule, node, matchingSelectors, inherited, pseudoId, ruleOccurrences);
                 if (!rule)
                     continue;
                 result.push(rule);
@@ -206,7 +234,7 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
             return result;
         };
 
-        function fetchedMatchedStyles(error, matchedRulesPayload, pseudoElementRulesPayload, inheritedRulesPayload)
+        function fetchedMatchedStyles(error, matchedRulesPayload, pseudoElementRulesPayload, inheritedRulesPayload, keyframesPayload)
         {
             matchedRulesPayload = matchedRulesPayload || [];
             pseudoElementRulesPayload = pseudoElementRulesPayload || [];
@@ -219,10 +247,13 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
             this._matchedRules = parseRuleMatchArrayPayload(matchedRulesPayload, this._node);
 
             this._pseudoElements.clear();
-            for (let {pseudoId, matches} of pseudoElementRulesPayload) {
+            for (let {pseudoId, matches, keyframes} of pseudoElementRulesPayload) {
                 let pseudoElementRules = parseRuleMatchArrayPayload(matches, this._node, false, pseudoId);
                 let pseudoElementOrderedStyles = this._collectStylesInCascadeOrder(pseudoElementRules, null, null);
-                this._pseudoElements.set(pseudoId, WI.DOMNodeStyles.uniqueOrderedStyles(pseudoElementOrderedStyles));
+                this._pseudoElements.set(pseudoId, {
+                    uniqueOrderedStyles: WI.DOMNodeStyles.uniqueOrderedStyles(pseudoElementOrderedStyles),
+                    keyframes: (keyframes || []).map((keyframePayload) => this._parseRulePayload(keyframePayload, this._node)),
+                });
             }
 
             this._inheritedRules = [];
@@ -231,6 +262,12 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
             var currentNode = this._node.parentNode;
             while (currentNode && i < inheritedRulesPayload.length) {
                 var inheritedRulePayload = inheritedRulesPayload[i];
+
+                // COMPATIBILITY (macOS 27.3, iOS 27.3): CSS.InheritedStyleEntry.nodeId did not exist yet, so entries paired with the node's DOM ancestors in order.
+                if (inheritedRulePayload.nodeId)
+                    currentNode = WI.domManager.nodeForIdInTarget(inheritedRulePayload.nodeId, this._node.owningTarget);
+                if (!currentNode)
+                    break;
 
                 var inheritedRuleInfo = {node: currentNode};
                 inheritedRuleInfo.inlineStyle = inheritedRulePayload.inlineStyle ? this._parseStyleDeclarationPayload(inheritedRulePayload.inlineStyle, currentNode, true, null, WI.CSSStyleDeclaration.Type.Inline) : null;
@@ -242,6 +279,8 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
                 currentNode = currentNode.parentNode;
                 ++i;
             }
+
+            this._keyframes = (keyframesPayload || []).map((keyframePayload) => this._parseRulePayload(keyframePayload, this._node));
 
             fetchedMatchedStylesPromise.resolve();
         }
@@ -337,31 +376,55 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
             fetchedComputedStylesPromise.resolve({significantChange});
         }
 
-        function fetchedFontData(error, fontDataPayload)
+        function fetchedFontData(error, primaryFontPayload, renderedFontPayloads, missingCharacterRanges)
         {
-            if (fontDataPayload)
-                this._computedPrimaryFont = WI.Font.fromPayload(fontDataPayload);
-            else
+            if (error) {
                 this._computedPrimaryFont = null;
+                this._renderedFonts = [];
+                this._missingCharacterRanges = [];
+                fetchedFontDataPromise.resolve();
+                return;
+            }
+
+            this._computedPrimaryFont = WI.Font.fromPayload(primaryFontPayload);
+            this._renderedFonts = renderedFontPayloads?.map((payload) => WI.Font.fromPayload(payload)) || [];
+            this._missingCharacterRanges = missingCharacterRanges || [];
 
             fetchedFontDataPromise.resolve();
         }
 
         let target = this._node.owningTarget || WI.assumingMainTarget();
         let nodeId = this._node.backendNodeId;
-        target.CSSAgent.getMatchedStylesForNode.invoke({nodeId, includePseudo: true, includeInherited: true}, wrap.call(this, fetchedMatchedStyles, fetchedMatchedStylesPromise));
+        target.CSSAgent.getMatchedStylesForNode.invoke({nodeId, includePseudo: true, includeInherited: true, includeKeyframes: true}, wrap.call(this, fetchedMatchedStyles, fetchedMatchedStylesPromise));
         target.CSSAgent.getInlineStylesForNode.invoke({nodeId}, wrap.call(this, fetchedInlineStyles, fetchedInlineStylesPromise));
         target.CSSAgent.getComputedStyleForNode.invoke({nodeId}, wrap.call(this, fetchedComputedStyle, fetchedComputedStylesPromise));
 
-        // COMPATIBILITY (iOS 14.0): `CSS.getFontDataForNode` did not exist yet.
-        if (InspectorBackend.hasCommand("CSS.getFontDataForNode"))
-            target.CSSAgent.getFontDataForNode.invoke({nodeId}, wrap.call(this, fetchedFontData, fetchedFontDataPromise));
-        else
-            fetchedFontDataPromise.resolve();
+        this._fetchFontDataForPendingRefresh = () => {
+            if (fetchedFontDataPromise)
+                return;
 
-        this._pendingRefreshTask = Promise.all([fetchedComputedStylesPromise.promise, fetchedMatchedStylesPromise.promise, fetchedInlineStylesPromise.promise, fetchedFontDataPromise.promise])
-        .then(([fetchComputedStylesResult]) => {
+            fetchedFontDataPromise = Promise.withResolvers();
+
+            // COMPATIBILITY (iOS 14.0): `CSS.getFontDataForNode` did not exist yet.
+            if (InspectorBackend.hasCommand("CSS.getFontDataForNode"))
+                target.CSSAgent.getFontDataForNode.invoke({nodeId}, wrap.call(this, fetchedFontData, fetchedFontDataPromise));
+            else
+                fetchedFontDataPromise.resolve();
+        };
+
+        if (includeFontData)
+            this._fetchFontDataForPendingRefresh();
+
+        this._pendingRefreshTask = Promise.all([
+            fetchedComputedStylesPromise.promise,
+            fetchedMatchedStylesPromise.promise,
+            fetchedInlineStylesPromise.promise,
+        ]).then(async ([fetchComputedStylesResult]) => {
+            if (fetchedFontDataPromise)
+                await fetchedFontDataPromise.promise;
+
             this._pendingRefreshTask = null;
+            this._fetchFontDataForPendingRefresh = null;
             this.dispatchEventToListeners(WI.DOMNodeStyles.Event.Refreshed, {
                 significantChange: fetchComputedStylesResult.significantChange,
             });
@@ -449,6 +512,11 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
         this._markAsNeedsRefresh();
     }
 
+    fontDataChanged()
+    {
+        this._markAsNeedsRefresh();
+    }
+
     pseudoClassesDidChange(node)
     {
         this._includeUserAgentRulesOnNextRefresh = true;
@@ -469,6 +537,7 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
         function ruleSelectorChanged(error, rulePayload)
         {
             if (error) {
+                this._ignoreNextContentDidChangeForStyleSheet = null;
                 result.reject(error);
                 return;
             }
@@ -514,6 +583,7 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
         };
 
         let target = this._node.owningTarget || WI.assumingMainTarget();
+        WI.domUndoCoordinator.recordUnmarkedEdit(target);
         target.CSSAgent.setStyleText(style.id, text, didSetStyleText);
     }
 
@@ -675,7 +745,7 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
         return style;
     }
 
-    _parseRulePayload(payload, matchedSelectorIndices, node, inherited, pseudoId, ruleOccurrences)
+    _parseRulePayload(payload, node, matchedSelectorIndices, inherited, pseudoId, ruleOccurrences)
     {
         if (!payload)
             return null;
@@ -691,7 +761,7 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
         // Rules can match multiple times if they have multiple selectors or because of inheritance. We keep a count
         // of occurrences so we have unique rules per occurrence, that way properties will be correctly marked as overridden.
         var occurrence = 0;
-        if (mapKey) {
+        if (mapKey && ruleOccurrences) {
             if (mapKey in ruleOccurrences)
                 occurrence = ++ruleOccurrences[mapKey];
             else
@@ -713,7 +783,7 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
         let selectors = DOMNodeStyles.parseSelectorListPayload(payload.selectorList);
         var type = WI.CSSManager.protocolStyleSheetOriginToEnum(payload.origin);
 
-        var sourceCodeLocation = null;
+        let sourceCodeLocation;
         var sourceRange = payload.selectorList.range;
         if (sourceRange) {
             sourceCodeLocation = DOMNodeStyles.createSourceCodeLocation(payload.sourceURL, {
@@ -832,14 +902,19 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
         this._orderedStyles = cascadeOrderedStyleDeclarations;
 
         this._propertyNameToEffectivePropertyMap = {};
+        this._processStyleProperties(cascadeOrderedStyleDeclarations, this._propertyNameToEffectivePropertyMap);
 
-        this._associateRelatedProperties(cascadeOrderedStyleDeclarations, this._propertyNameToEffectivePropertyMap);
-        this._markOverriddenProperties(cascadeOrderedStyleDeclarations, this._propertyNameToEffectivePropertyMap);
-        this._collectCSSVariables(cascadeOrderedStyleDeclarations);
+        this._processKeyframeProperties(this._keyframes);
 
-        for (let pseudoElementOrderedStyles of this._pseudoElements.values()) {
-            this._associateRelatedProperties(pseudoElementOrderedStyles);
-            this._markOverriddenProperties(pseudoElementOrderedStyles);
+        this._collectCSSVariables([
+            ...this._keyframes.map((keyframe) => keyframe.style),
+            ...this._orderedStyles,
+        ]);
+
+        for (let {uniqueOrderedStyles, keyframes} of this._pseudoElements.values()) {
+            this._processStyleProperties(uniqueOrderedStyles);
+
+            this._processKeyframeProperties(keyframes);
         }
     }
 
@@ -904,6 +979,15 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
             return shorthandStyleIndex > propertyStyleIndex;
         }
 
+        function isImportantInDifferentLayer(effectiveProperty, property) {
+            if (!effectiveProperty.important || !property.important || effectiveProperty.ownerStyle.node !== property.ownerStyle.node)
+                return false;
+
+            let effectiveLayers = effectiveProperty.ownerStyle.groupings.filter((grouping) => grouping.isLayer);
+            let propertyLayers = property.ownerStyle.groupings.filter((grouping) => grouping.isLayer);
+            return effectiveLayers.length !== propertyLayers.length || effectiveLayers.some((effectiveLayer, i) => effectiveLayer.text !== propertyLayers[i].text);
+        }
+
         for (var i = 0; i < styles.length; ++i) {
             var style = styles[i];
             var properties = style.enabledProperties;
@@ -947,7 +1031,7 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
                             continue;
                         }
 
-                        if (effectiveProperty.important || !property.important || effectiveProperty.ownerStyle.node !== property.ownerStyle.node) {
+                        if ((effectiveProperty.important || !property.important || effectiveProperty.ownerStyle.node !== property.ownerStyle.node) && !isImportantInDifferentLayer(effectiveProperty, property)) {
                             property.overridden = true;
                             property.overridingProperty = effectiveProperty;
                             continue;
@@ -971,12 +1055,48 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
         }
     }
 
+    _processStyleProperties(styles, propertyNameToEffectiveProperty)
+    {
+        this._associateRelatedProperties(styles, propertyNameToEffectiveProperty);
+        this._markOverriddenProperties(styles, propertyNameToEffectiveProperty);
+    }
+
+    _processKeyframeProperties(keyframes)
+    {
+        let keyframesForName = new Map;
+        for (let keyframe of keyframes) {
+            let grouping = keyframe.groupings.find((grouping) => grouping.type === WI.CSSGrouping.Type.KeyframesRule);
+            keyframesForName.getOrInsert(grouping.text, []).push({
+                keyframe,
+                id: WI.CSSStyleDeclaration.stringIdForStyleId(grouping.id),
+            });
+        }
+
+        for (let keyframesWithName of keyframesForName.values()) {
+            let stylesForKey = new Map;
+            for (let {keyframe, id} of keyframesWithName) {
+                if (id !== keyframesWithName.lastValue.id) {
+                    for (let property of keyframe.style.enabledProperties)
+                        property.overridden = true;
+                    continue;
+                }
+
+                stylesForKey.getOrInsert(keyframe.selectorText, []).push(keyframe.style);
+            }
+
+            for (let styles of stylesForKey.values()) {
+                styles.reverse(); // Put the winning the winning style first.
+                this._processStyleProperties(styles);
+            }
+        }
+    }
+
     _associateRelatedProperties(styles, propertyNameToEffectiveProperty)
     {
         for (var i = 0; i < styles.length; ++i) {
             var properties = styles[i].enabledProperties;
 
-            var knownShorthands = {};
+            let propertyForShorthandPropertyName = new Map;
 
             for (var j = 0; j < properties.length; ++j) {
                 var property = properties[j];
@@ -984,15 +1104,16 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
                 if (!property.valid)
                     continue;
 
-                if (!WI.CSSKeywordCompletions.LonghandNamesForShorthandProperty.has(property.name))
+                if (!WI.CSSKeywordCompletions.LonghandPropertyNamesForShorthandPropertyName.has(property.name))
                     continue;
 
-                if (knownShorthands[property.canonicalName] && !knownShorthands[property.canonicalName].overridden) {
+                let shorthandProperty = propertyForShorthandPropertyName.get(property.canonicalName);
+                if (shorthandProperty && !shorthandProperty.overridden) {
                     console.assert(property.overridden);
                     continue;
                 }
 
-                knownShorthands[property.canonicalName] = property;
+                propertyForShorthandPropertyName.set(property.canonicalName, property);
             }
 
             for (var j = 0; j < properties.length; ++j) {
@@ -1003,13 +1124,11 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
 
                 var shorthandProperty = null;
 
-                if (!isEmptyObject(knownShorthands)) {
-                    var possibleShorthands = WI.CSSKeywordCompletions.ShorthandNamesForLongHandProperty.get(property.canonicalName) || [];
-                    for (var k = 0; k < possibleShorthands.length; ++k) {
-                        if (possibleShorthands[k] in knownShorthands) {
-                            shorthandProperty = knownShorthands[possibleShorthands[k]];
+                if (propertyForShorthandPropertyName.size) {
+                    for (let shorthandPropertyName of (WI.CSSKeywordCompletions.ShorthandPropertyNamesForLonghandPropertyName.get(property.canonicalName) || [])) {
+                        shorthandProperty = propertyForShorthandPropertyName.get(shorthandPropertyName);
+                        if (shorthandProperty)
                             break;
-                        }
                     }
                 }
 
@@ -1033,6 +1152,8 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
         this._allCSSVariables = new Set;
         this._usedCSSVariables = new Set;
 
+        let dependenciesForInheritedVariable = new Map;
+
         for (let style of styles) {
             for (let property of style.enabledProperties) {
                 if (property.isVariable)
@@ -1047,18 +1168,18 @@ WI.DOMNodeStyles = class DOMNodeStyles extends WI.Object
                 }
 
                 // Always collect variables used in values of inheritable properties.
-                if (WI.CSSKeywordCompletions.InheritedProperties.has(property.name)) {
+                if (WI.CSSKeywordCompletions.InheritedPropertyNames.has(property.name)) {
                     this._usedCSSVariables.addAll(variables);
                     continue;
                 }
 
-                // For variables from inherited styles, leverage the fact that styles are already sorted in cascade order to support inherited variables referencing other variables.
-                // If the variable was found to be used before, collect any variables used in its declaration value
-                // (if any variables are found, this isn't the end of the variable reference chain in the inheritance stack).
-                if (property.isVariable && this._usedCSSVariables.has(property.name))
-                    this._usedCSSVariables.addAll(variables);
+                if (property.isVariable && variables.length)
+                    dependenciesForInheritedVariable.getOrInsert(property.name, new Set).addAll(variables);
             }
         }
+
+        for (let variableName of this._usedCSSVariables)
+            this._usedCSSVariables.addAll(dependenciesForInheritedVariable.get(variableName) || []);
     }
 
     _isPropertyFoundInMatchingRules(propertyName)

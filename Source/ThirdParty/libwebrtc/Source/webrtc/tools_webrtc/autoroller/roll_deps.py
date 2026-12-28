@@ -13,11 +13,14 @@
 import argparse
 import base64
 import collections
+import collections.abc
 import logging
 import os
 import re
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
 
 
@@ -29,7 +32,8 @@ def FindRootPath():
     webrtc/src repo root.
     """
     root_dir = os.path.dirname(os.path.abspath(__file__))
-    while os.path.basename(root_dir) not in ('src', 'chromium'):
+    while not (os.path.exists(os.path.join(root_dir, 'DEPS'))
+               and os.path.exists(os.path.join(root_dir, '.git'))):
         par_dir = os.path.normpath(os.path.join(root_dir, os.pardir))
         if par_dir == root_dir:
             raise RuntimeError('Could not find the repo root.')
@@ -56,9 +60,8 @@ WEBRTC_ONLY_DEPS = [
     'src/ios',
     'src/testing',
     'src/third_party',
-    'src/third_party/grpc/src',
     'src/third_party/gtest-parallel',
-    'src/third_party/pipewire/linux-amd64',
+    'src/third_party/wireplumber/linux-amd64',
     'src/tools',
 ]
 
@@ -96,6 +99,7 @@ sys.path.append(os.path.join(CHECKOUT_ROOT_DIR, 'build'))
 import find_depot_tools
 
 find_depot_tools.add_depot_tools_to_path()
+import gclient_eval
 
 DepsEntry = collections.namedtuple('DepsEntry', 'path url revision')
 ChangedDep = collections.namedtuple('ChangedDep',
@@ -119,29 +123,37 @@ class RollError(Exception):
     pass
 
 
-def StrExpansion():
-    return lambda str_value: str_value
+def _ToPlainTypes(value):
+    """Converts values returned by gclient_eval to plain Python types.
+
+    gclient_eval returns dict-like objects and wraps Str() values in
+    gclient_eval.ConstantString; the rest of this script expects plain dicts
+    and strings.
+    """
+    if isinstance(value, gclient_eval.ConstantString):
+        return value.value
+    if isinstance(value, collections.abc.Mapping):
+        return {key: _ToPlainTypes(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_ToPlainTypes(val) for val in value)
+    return value
 
 
-def VarLookup(local_scope):
-    return lambda var_name: local_scope['vars'][var_name]
+def ParseDepsDict(deps_content, filename='<unknown>'):
+    """Parses the content of a DEPS file into a dict.
 
-
-def ParseDepsDict(deps_content):
-    local_scope = {}
-    global_scope = {
-        'Str': StrExpansion(),
-        'Var': VarLookup(local_scope),
-        'deps_os': {},
-    }
-    exec(deps_content, global_scope, local_scope)
-    return local_scope
+    The content may come from the network (e.g. Chromium's DEPS file), so it
+    must never be executed. gclient_eval only accepts the restricted subset of
+    Python that DEPS files are allowed to use (assignments of literals, Str()
+    and Var()) and raises an error for anything else.
+    """
+    return _ToPlainTypes(gclient_eval.Exec(deps_content, filename))
 
 
 def ParseLocalDepsFile(filename):
     with open(filename, 'rb') as f:
         deps_content = f.read().decode('utf-8')
-    return ParseDepsDict(deps_content)
+    return ParseDepsDict(deps_content, filename)
 
 
 def ParseCommitPosition(commit_message):
@@ -244,22 +256,28 @@ def ReadRemoteCrCommit(revision):
     return _ReadGitilesContent(CHROMIUM_COMMIT_TEMPLATE % revision)
 
 
-def ReadUrlContent(url):
-    """Connect to a remote host and read the contents.
+def ReadUrlContent(url, retry_limit=3, retry_delay_seconds=5):
+    """Connect to a remote host and read the contents with retries.
 
     Args:
       url: URL to connect to.
+      retry_limit: Number of retry attempts.
+      retry_delay_seconds: Delay between retries in seconds.
     Returns:
       A list of lines.
     """
-    conn = urllib.request.urlopen(url)
-    try:
-        return conn.readlines()
-    except IOError as e:
-        logging.exception('Error connecting to %s. Error: %s', url, e)
-        raise
-    finally:
-        conn.close()
+    for _ in range(retry_limit):
+        conn = None
+        try:
+            conn = urllib.request.urlopen(url)
+            return conn.readlines()
+        except (urllib.error.URLError, IOError) as e:
+            logging.warning('Error connecting to %s: %s.', url, e)
+            time.sleep(retry_delay_seconds)
+        finally:
+            if conn:
+                conn.close()
+    raise RollError('Failed to read %s after %d retries.' % (url, retry_limit))
 
 
 def GetMatchingDepsEntries(depsentry_dict, dir_path):
@@ -627,8 +645,7 @@ def UpdateDepsFile(deps_filename, rev_update, changed_deps, new_cr_content):
                 'target_os = ["android", "unix", "mac", "ios", "win"];\n'
                 'Then run "gclient sync" again.' % local_dep_dir)
         if isinstance(dep, ChangedCipdPackage):
-            package = dep.package.format()  # Eliminate double curly brackets
-            update = '%s:%s@%s' % (dep.path, package, dep.new_version)
+            update = '%s:%s@%s' % (dep.path, dep.package, dep.new_version)
         elif isinstance(dep, ChangedGcsPackage):
             update = dep.setdep_arg
         else:
@@ -813,7 +830,9 @@ def main():
         ReadRemoteCrCommit(rev_update.new_chromium_rev))
 
     new_cr_content = ReadRemoteCrFile('DEPS', rev_update.new_chromium_rev)
-    new_cr_deps = ParseDepsDict(new_cr_content)
+    new_cr_deps = ParseDepsDict(
+        new_cr_content,
+        CHROMIUM_FILE_TEMPLATE % (rev_update.new_chromium_rev, 'DEPS'))
     changed_deps = CalculateChangedDeps(webrtc_deps, new_cr_deps)
     # Discard other deps, assumed to be chromium-only dependencies.
     new_generated_android_deps, _ = FindAddedDeps(webrtc_deps, new_cr_deps)

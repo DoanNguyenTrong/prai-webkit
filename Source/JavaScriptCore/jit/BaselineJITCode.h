@@ -93,11 +93,22 @@ public:
     PCToCodeOriginMap* pcToCodeOriginMap() LIFETIME_BOUND override { return m_pcToCodeOriginMap.get(); }
 
     CodeLocationLabel<JSInternalPtrTag> getCallLinkDoneLocationForBytecodeIndex(BytecodeIndex) const;
+    CodeLocationLabel<JSInternalPtrTag> getPropertyInlineCacheDoneLocationForBytecodeIndex(BytecodeIndex) const;
 
     double livenessRate() const { return m_livenessRate; }
     void setLivenessRate(double rate) { m_livenessRate = rate; }
     double fullnessRate() const { return m_fullnessRate; }
     void setFullnessRate(double rate) { m_fullnessRate = rate; }
+    unsigned checksWithoutProfileGrowth() const { return m_checksWithoutProfileGrowth; }
+    void noteCheckWithoutProfileGrowth()
+    {
+        if (m_checksWithoutProfileGrowth < std::numeric_limits<uint8_t>::max())
+            m_checksWithoutProfileGrowth++;
+    }
+    void resetChecksWithoutProfileGrowth() { m_checksWithoutProfileGrowth = 0; }
+
+    unsigned numberOfCompiledFTLNodes() const { return m_numberOfCompiledFTLNodes.load(std::memory_order_relaxed); }
+    void setNumberOfCompiledFTLNodes(unsigned count) { m_numberOfCompiledFTLNodes.store(count, std::memory_order_relaxed); }
 
     FixedVector<BaselineUnlinkedCallLinkInfo> m_unlinkedCalls;
     FixedVector<BaselineUnlinkedPropertyInlineCache> m_unlinkedPropertyInlineCaches;
@@ -111,6 +122,8 @@ private:
     double m_livenessRate { 0 };
     // The percentage of ValueProfile buckets that had a value in them.
     double m_fullnessRate { 0 };
+    std::atomic<unsigned> m_numberOfCompiledFTLNodes { 0 };
+    uint8_t m_checksWithoutProfileGrowth { 0 };
 public:
     bool m_isShareable { true };
 };

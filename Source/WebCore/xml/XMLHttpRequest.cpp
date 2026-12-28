@@ -42,9 +42,9 @@
 #include "InspectorInstrumentation.h"
 #include "JSDOMBinding.h"
 #include "LocalDOMWindow.h"
+#include "MIMEType.h"
 #include "MIMETypeRegistry.h"
 #include "MemoryCache.h"
-#include "ParsedContentType.h"
 #include "ResourceError.h"
 #include "ResourceRequest.h"
 #include "ScriptExecutionContext.h"
@@ -66,7 +66,7 @@
 #include <JavaScriptCore/ArrayBufferView.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSLock.h>
-#include <pal/text/TextCodecUTF8.h>
+#include <wtf/Borrow.h>
 #include <wtf/RuntimeApplicationChecks.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -86,21 +86,21 @@ enum XMLHttpRequestSendArrayBufferOrView {
 
 static void replaceCharsetInMediaTypeIfNeeded(String& mediaType)
 {
-    auto parsedContentType = ParsedContentType::create(mediaType);
-    if (!parsedContentType || parsedContentType->charset().isEmpty() || equalIgnoringASCIICase(parsedContentType->charset(), "UTF-8"_s))
+    auto mimeType = MIMEType::parse(mediaType);
+    if (!mimeType || mimeType->charset().isEmpty() || equalIgnoringASCIICase(mimeType->charset(), "UTF-8"_s))
         return;
 
-    parsedContentType->setCharset("UTF-8"_s);
-    mediaType = parsedContentType->serialize();
+    mimeType->setCharset("UTF-8"_s);
+    mediaType = mimeType->serialize();
 }
 
-static void logConsoleError(ScriptExecutionContext* context, const String& message)
+static void logConsoleError(ScriptExecutionContext* context, const String& message, MessageSource source = MessageSource::JS)
 {
     if (!context)
         return;
     // FIXME: It's not good to report the bad usage without indicating what source line it came from.
     // We should pass additional parameters so we can tell the console where the mistake occurred.
-    context->addConsoleMessage(MessageSource::JS, MessageLevel::Error, message);
+    context->addConsoleMessage(source, MessageLevel::Error, message);
 }
 
 Ref<XMLHttpRequest> XMLHttpRequest::create(ScriptExecutionContext& context)
@@ -112,16 +112,6 @@ Ref<XMLHttpRequest> XMLHttpRequest::create(ScriptExecutionContext& context)
 
 XMLHttpRequest::XMLHttpRequest(ScriptExecutionContext& context)
     : ActiveDOMObject(&context)
-    , m_async(true)
-    , m_includeCredentials(false)
-    , m_sendFlag(false)
-    , m_createdDocument(false)
-    , m_error(false)
-    , m_uploadListenerFlag(false)
-    , m_uploadComplete(false)
-    , m_responseCacheIsValid(false)
-    , m_readyState(static_cast<unsigned>(UNSENT))
-    , m_responseType(static_cast<unsigned>(ResponseType::EmptyString))
     , m_progressEventThrottle(makeUniqueRef<XMLHttpRequestProgressEventThrottle>(*this))
     , m_timeoutTimer(*this, &XMLHttpRequest::timeoutTimerFired)
 {
@@ -172,7 +162,7 @@ ExceptionOr<Document*> XMLHttpRequest::responseXML()
         Ref document = downcast<Document>(*scriptExecutionContext());
 
         auto mimeType = responseMIMEType();
-        bool isHTML = equalLettersIgnoringASCIICase(mimeType, "text/html"_s);
+        bool isHTML = mimeType == "text/html"_s;
         bool isXML = MIMETypeRegistry::isXMLMIMEType(mimeType);
 
         // The W3C spec requires the final MIME type to be some valid XML type, or text/html.
@@ -184,12 +174,10 @@ ExceptionOr<Document*> XMLHttpRequest::responseXML()
         } else {
             RefPtr<Document> responseDocument;
             if (isHTML)
-                responseDocument = HTMLDocument::create(nullptr, document->settings(), m_response.url(), { });
+                responseDocument = HTMLDocument::create(document, m_response.url(), document->securityOriginPolicy());
             else
-                responseDocument = XMLDocument::create(nullptr, document->settings(), m_response.url());
+                responseDocument = XMLDocument::create(document, m_response.url(), document->securityOriginPolicy());
             responseDocument->overrideLastModified(m_response.lastModified());
-            responseDocument->setContextDocument(document.get());
-            responseDocument->setSecurityOriginPolicy(document->securityOriginPolicy());
             responseDocument->overrideMIMEType(mimeType);
             responseDocument->setMarkupUnsafe(m_responseBuilder.toStringPreserveCapacity(), { });
             if (m_decoder)
@@ -262,7 +250,7 @@ ExceptionOr<void> XMLHttpRequest::setResponseType(ResponseType type)
         return Exception { ExceptionCode::InvalidAccessError };
     }
 
-    m_responseType = static_cast<unsigned>(type);
+    m_responseType = type;
     return { };
 }
 
@@ -290,7 +278,7 @@ void XMLHttpRequest::changeState(State newState)
         // of this scope.
         auto eventFiringActivity = makePendingActivity(*this);
 
-        m_readyState = static_cast<State>(newState);
+        m_readyState = newState;
         if (readyState() == DONE) {
             // The XHR object itself holds on to the responseText, and
             // thus has extra cost even independent of any
@@ -423,7 +411,7 @@ std::optional<ExceptionOr<void>> XMLHttpRequest::prepareToSend()
     Ref context = *scriptExecutionContext();
     RefPtr contextDocument = dynamicDowncast<Document>(context);
     if (contextDocument && contextDocument->shouldIgnoreSyncXHRs()) {
-        logConsoleError(contextDocument.get(), makeString("Ignoring XMLHttpRequest.send() call for '"_s, m_url.url().string(), "' because the maximum number of synchronous failures was reached."_s));
+        logConsoleError(contextDocument.get(), makeString("Ignoring XMLHttpRequest.send() call for '"_s, protect(m_url.url().string()), "' because the maximum number of synchronous failures was reached."_s));
         return ExceptionOr<void> { };
     }
 
@@ -439,10 +427,8 @@ std::optional<ExceptionOr<void>> XMLHttpRequest::prepareToSend()
     if (!context->shouldBypassMainWorldContentSecurityPolicy() && !protect(context->contentSecurityPolicy())->allowConnectToSource(m_url, WTF::move(sourcePosition))) {
         if (!m_async)
             return ExceptionOr<void> { Exception { ExceptionCode::NetworkError } };
-        m_timeoutTimer.stop();
-        queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [](auto& xhr) {
-            xhr.networkError();
-        });
+        m_sendFlag = true;
+        queueNetworkError();
         return ExceptionOr<void> { };
     }
 
@@ -463,8 +449,9 @@ ExceptionOr<void> XMLHttpRequest::send(std::optional<SendTypes>&& sendType)
     );
 }
 
-ExceptionOr<void> XMLHttpRequest::send(Ref<Document>&& document)
+ExceptionOr<void> XMLHttpRequest::send(Ref<Document>&& documentMoveIn)
 {
+    const Ref document = WTF::move(documentMoveIn);
     if (auto result = prepareToSend())
         return WTF::move(result.value());
 
@@ -482,8 +469,7 @@ ExceptionOr<void> XMLHttpRequest::send(Ref<Document>&& document)
 
         // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send Step 4.2.
         auto serialized = serializeFragment(document, SerializedNodes::SubtreeIncludingNode);
-        auto converted = replaceUnpairedSurrogatesWithReplacementCharacter(WTF::move(serialized));
-        auto encoded = PAL::TextCodecUTF8::encodeUTF8(WTF::move(converted));
+        auto encoded = utf8Bytes(serialized);
         m_requestEntityBody = FormData::create(WTF::move(encoded));
         Locker locker { m_gcLock };
         if (m_upload)
@@ -498,26 +484,15 @@ ExceptionOr<void> XMLHttpRequest::send(String&& body)
     if (auto result = prepareToSend())
         return WTF::move(result.value());
 
-    if (!body.isNull() && m_method != "GET"_s && m_method != "HEAD"_s) {
-        String contentType = m_requestHeaders.get(HTTPHeaderName::ContentType);
-        if (contentType.isNull()) {
-            m_requestHeaders.set(HTTPHeaderName::ContentType, HTTPHeaderValues::textPlainContentType());
-        } else {
-            replaceCharsetInMediaTypeIfNeeded(contentType);
-            m_requestHeaders.set(HTTPHeaderName::ContentType, contentType);
-        }
+    if (body.isNull())
+        return createRequest();
 
-        m_requestEntityBody = FormData::create(PAL::TextCodecUTF8::encodeUTF8(body));
-        Locker locker { m_gcLock };
-        if (m_upload)
-            m_requestEntityBody->setAlwaysStream(true);
-    }
-
-    return createRequest();
+    return sendStringData(WTF::move(body), HTTPHeaderValues::textPlainContentType());
 }
 
-ExceptionOr<void> XMLHttpRequest::send(Ref<Blob>&& body)
+ExceptionOr<void> XMLHttpRequest::send(Ref<Blob>&& bodyMoveIn)
 {
+    const Ref body = WTF::move(bodyMoveIn);
     if (auto result = prepareToSend())
         return WTF::move(result.value());
 
@@ -534,7 +509,7 @@ ExceptionOr<void> XMLHttpRequest::send(Ref<Blob>&& body)
 
         if (!m_requestHeaders.contains(HTTPHeaderName::ContentType)) {
             const String& blobType = body->type();
-            if (!blobType.isEmpty() && isValidContentType(blobType))
+            if (!blobType.isEmpty() && MIMEType::parse(blobType))
                 m_requestHeaders.set(HTTPHeaderName::ContentType, blobType);
         }
 
@@ -547,13 +522,36 @@ ExceptionOr<void> XMLHttpRequest::send(Ref<Blob>&& body)
 
 ExceptionOr<void> XMLHttpRequest::send(Ref<URLSearchParams>&& params)
 {
-    if (!m_requestHeaders.contains(HTTPHeaderName::ContentType))
-        m_requestHeaders.set(HTTPHeaderName::ContentType, "application/x-www-form-urlencoded;charset=UTF-8"_s);
-    return send(params->toString());
+    if (auto result = prepareToSend())
+        return WTF::move(result.value());
+
+    return sendStringData(Ref { WTF::move(params) }->toString(), HTTPHeaderValues::formURLEncodedContentType());
 }
 
-ExceptionOr<void> XMLHttpRequest::send(Ref<DOMFormData>&& body)
+// https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send steps 3 and 4, for bodies that are serialized to a UTF-8 string.
+ExceptionOr<void> XMLHttpRequest::sendStringData(String&& body, const String& defaultContentType)
 {
+    if (m_method != "GET"_s && m_method != "HEAD"_s) {
+        String contentType = m_requestHeaders.get(HTTPHeaderName::ContentType);
+        if (contentType.isNull())
+            m_requestHeaders.set(HTTPHeaderName::ContentType, defaultContentType);
+        else {
+            replaceCharsetInMediaTypeIfNeeded(contentType);
+            m_requestHeaders.set(HTTPHeaderName::ContentType, contentType);
+        }
+
+        m_requestEntityBody = FormData::create(utf8Bytes(body));
+        Locker locker { m_gcLock };
+        if (m_upload)
+            m_requestEntityBody->setAlwaysStream(true);
+    }
+
+    return createRequest();
+}
+
+ExceptionOr<void> XMLHttpRequest::send(Ref<DOMFormData>&& bodyMoveIn)
+{
+    const Ref body = WTF::move(bodyMoveIn);
     if (auto result = prepareToSend())
         return WTF::move(result.value());
 
@@ -566,8 +564,9 @@ ExceptionOr<void> XMLHttpRequest::send(Ref<DOMFormData>&& body)
     return createRequest();
 }
 
-ExceptionOr<void> XMLHttpRequest::send(Ref<ArrayBuffer>&& body)
+ExceptionOr<void> XMLHttpRequest::send(Ref<ArrayBuffer>&& bodyMoveIn)
 {
+    const Ref body = WTF::move(bodyMoveIn);
     ASCIILiteral consoleMessage { "ArrayBuffer is deprecated in XMLHttpRequest.send(). Use ArrayBufferView instead."_s };
     protect(scriptExecutionContext())->addConsoleMessage(MessageSource::JS, MessageLevel::Warning, consoleMessage);
     return sendBytesData(body->span());
@@ -603,7 +602,7 @@ ExceptionOr<void> XMLHttpRequest::createRequest()
 
     {
         Locker locker { m_gcLock };
-        if (m_async && m_upload && m_upload->hasEventListeners())
+        if (m_async && m_requestEntityBody && m_upload && m_upload->hasEventListeners())
             m_uploadListenerFlag = true;
     }
     ResourceRequest request(URL { m_url });
@@ -658,7 +657,7 @@ ExceptionOr<void> XMLHttpRequest::createRequest()
             }();
             upload->dispatchProgressEvent(eventNames().loadstartEvent, 0, protect(request.httpBody())->lengthInBytes());
         }
-        if (readyState() != OPENED || !m_sendFlag || m_loadingActivity)
+        if (readyState() != OPENED || !m_sendFlag || m_loadingActivity || m_errorTaskCancellationGroup.hasPendingTask())
             return { };
 
         // ThreadableLoader::create can return null here, for example if we're no longer attached to a page or if a content blocker blocks the load.
@@ -669,7 +668,7 @@ ExceptionOr<void> XMLHttpRequest::createRequest()
             m_loadingActivity = LoadingActivity { Ref { *this }, loader.releaseNonNull() };
 
         // Either loader is null or some error was synchronously sent to us.
-        ASSERT(m_loadingActivity || !m_sendFlag);
+        ASSERT(m_loadingActivity || m_errorTaskCancellationGroup.hasPendingTask() || !m_sendFlag);
     } else {
         if (RefPtr document = dynamicDowncast<Document>(context)) {
             if (!PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::SyncXHR, *document))
@@ -696,7 +695,7 @@ void XMLHttpRequest::abort()
     if (!internalAbort())
         return;
 
-    clearResponseBuffers();
+    clearResponse();
 
     m_requestHeaders.clear();
     if ((readyState() == OPENED && m_sendFlag) || readyState() == HEADERS_RECEIVED || readyState() == LOADING) {
@@ -706,7 +705,7 @@ void XMLHttpRequest::abort()
         dispatchErrorEvents(eventNames().abortEvent);
     }
     if (readyState() == DONE)
-        m_readyState = static_cast<State>(UNSENT);
+        m_readyState = UNSENT;
 }
 
 bool XMLHttpRequest::internalAbort()
@@ -716,7 +715,7 @@ bool XMLHttpRequest::internalAbort()
     m_receivedLength = 0;
 
     m_decoder = nullptr;
-    m_abortErrorGroup.cancel();
+    m_errorTaskCancellationGroup.cancel();
 
     m_timeoutTimer.stop();
 
@@ -729,11 +728,12 @@ bool XMLHttpRequest::internalAbort()
     auto loadingActivity = std::exchange(m_loadingActivity, std::nullopt);
     protect(loadingActivity->loader)->cancel();
 
-    // If window.onload callback calls open() and send() on the same xhr, m_loadingActivity is now set to a new value.
+    // If window.onload callback calls open() and send() on the same xhr, m_loadingActivity is now set to a new value,
+    // or a network error is queued for the new request if it failed right away.
     // The function calling internalAbort() should abort to let the open() and send() calls continue properly.
     // We ask the function calling internalAbort() to exit by returning false.
     // Save this information to a local variable since we are going to drop protection.
-    bool newLoadStarted = !!m_loadingActivity;
+    bool newLoadStarted = m_loadingActivity || m_errorTaskCancellationGroup.hasPendingTask();
 
     return !newLoadStarted;
 }
@@ -747,7 +747,6 @@ void XMLHttpRequest::clearResponse()
 void XMLHttpRequest::clearResponseBuffers()
 {
     m_responseBuilder.clear();
-    m_responseEncoding = String();
     m_createdDocument = false;
     {
         Locker locker { m_gcLock };
@@ -755,6 +754,7 @@ void XMLHttpRequest::clearResponseBuffers()
     }
     m_binaryResponseBuilder.reset();
     m_responseCacheIsValid = false;
+    m_allResponseHeaders = { };
 }
 
 void XMLHttpRequest::clearRequest()
@@ -776,9 +776,22 @@ void XMLHttpRequest::genericError()
 
 void XMLHttpRequest::networkError()
 {
+    bool wasAsync = m_async;
     genericError();
     dispatchErrorEvents(eventNames().errorEvent);
-    internalAbort();
+    if (!wasAsync || !m_sendFlag)
+        internalAbort();
+}
+
+void XMLHttpRequest::queueNetworkError()
+{
+    ASSERT(m_async);
+    ASSERT(m_sendFlag);
+
+    m_timeoutTimer.stop();
+    queueCancellableTaskKeepingObjectAlive(*this, TaskSource::Networking, m_errorTaskCancellationGroup, [](auto& xhr) {
+        xhr.networkError();
+    });
 }
 
 void XMLHttpRequest::abortError()
@@ -789,9 +802,13 @@ void XMLHttpRequest::abortError()
 
 size_t XMLHttpRequest::memoryCost() const
 {
-    if (readyState() == DONE)
-        return m_responseBuilder.length() * 2;
-    return 0;
+    if (readyState() != DONE)
+        return 0;
+
+    // Text responses are decoded into m_responseBuilder, binary ones (arraybuffer / blob) are
+    // accumulated in m_binaryResponseBuilder. Only one of the two is populated for a given
+    // response type.
+    return m_responseBuilder.length() * 2 + m_binaryResponseBuilder.size();
 }
 
 ExceptionOr<void> XMLHttpRequest::overrideMimeType(const String& mimeType)
@@ -800,7 +817,7 @@ ExceptionOr<void> XMLHttpRequest::overrideMimeType(const String& mimeType)
         return Exception { ExceptionCode::InvalidStateError };
 
     m_mimeTypeOverride = "application/octet-stream"_s;
-    if (isValidContentType(mimeType))
+    if (MIMEType::parse(mimeType))
         m_mimeTypeOverride = mimeType;
 
     return { };
@@ -816,7 +833,7 @@ ExceptionOr<void> XMLHttpRequest::setRequestHeader(const String& name, const Str
         return Exception { ExceptionCode::SyntaxError };
 
     if (isForbiddenHeader(name, normalizedValue)) {
-        logConsoleError(protect(scriptExecutionContext()).get(), makeString("Refused to set unsafe header \""_s, name, '"'));
+        logConsoleError(protect(scriptExecutionContext()).get(), makeString("Refused to set unsafe header \""_s, name, '"'), MessageSource::Security);
         return { };
     }
 
@@ -848,7 +865,7 @@ String XMLHttpRequest::getAllResponseHeaders() const
         });
 
         StringBuilder stringBuilder;
-        for (auto& header : headers)
+        for (auto& header : borrow(headers))
             stringBuilder.append(asASCIILowercase(header.first), ": "_s, header.second, "\r\n"_s);
 
         m_allResponseHeaders = stringBuilder.toString();
@@ -875,8 +892,8 @@ String XMLHttpRequest::responseMIMEType(FinalMIMEType finalMIMEType) const
         else
             contentType = m_response.mimeType();
     }
-    if (auto parsedContentType = ParsedContentType::create(contentType))
-        return finalMIMEType == FinalMIMEType::Yes ? parsedContentType->serialize() : parsedContentType->mimeType();
+    if (auto mimeType = MIMEType::parse(contentType))
+        return finalMIMEType == FinalMIMEType::Yes ? mimeType->serialize() : mimeType->essence();
     return "text/xml"_s;
 }
 
@@ -899,7 +916,7 @@ String XMLHttpRequest::statusText() const
 void XMLHttpRequest::handleCancellation()
 {
     m_exceptionCode = ExceptionCode::AbortError;
-    queueCancellableTaskKeepingObjectAlive(*this, TaskSource::Networking, m_abortErrorGroup, [](auto& xhr) {
+    queueCancellableTaskKeepingObjectAlive(*this, TaskSource::Networking, m_errorTaskCancellationGroup, [](auto& xhr) {
         xhr.abortError();
     });
 }
@@ -930,11 +947,7 @@ void XMLHttpRequest::didFail(std::optional<ScriptExecutionContextIdentifier>, co
 
     // In case didFail is called synchronously on an asynchronous XHR call, let's dispatch network error asynchronously
     if (m_async && m_sendFlag && !m_loadingActivity) {
-        m_sendFlag = false;
-        m_timeoutTimer.stop();
-        queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [](auto& xhr) {
-            xhr.networkError();
-        });
+        queueNetworkError();
         return;
     }
     m_exceptionCode = ExceptionCode::NetworkError;
@@ -970,7 +983,6 @@ void XMLHttpRequest::didFinishLoading(ScriptExecutionContextIdentifier, std::opt
 
     m_sendFlag = false;
     changeState(DONE);
-    m_responseEncoding = String();
     m_decoder = nullptr;
 
     m_timeoutTimer.stop();
@@ -1003,7 +1015,7 @@ void XMLHttpRequest::didReceiveResponse(ScriptExecutionContextIdentifier, std::o
     m_response = response;
 }
 
-static inline bool NODELETE shouldDecodeResponse(XMLHttpRequest::ResponseType type)
+NODELETE static inline bool shouldDecodeResponse(XMLHttpRequest::ResponseType type)
 {
     switch (type) {
     case XMLHttpRequest::ResponseType::EmptyString:
@@ -1022,51 +1034,53 @@ static inline bool NODELETE shouldDecodeResponse(XMLHttpRequest::ResponseType ty
 // https://xhr.spec.whatwg.org/#final-charset
 PAL::TextEncoding XMLHttpRequest::finalResponseCharset() const
 {
-    StringView label = m_responseEncoding;
+    // The charset of the response MIME type, if any, is overridden by the charset of the override MIME type.
+    StringView label = m_response.textEncodingName();
 
-    StringView overrideResponseCharset = extractCharsetFromMediaType(label);
-    if (!overrideResponseCharset.isEmpty())
-        label = overrideResponseCharset;
+    if (!m_mimeTypeOverride.isEmpty()) {
+        StringView overrideResponseCharset = extractCharsetFromMediaType(m_mimeTypeOverride);
+        if (!overrideResponseCharset.isEmpty())
+            label = overrideResponseCharset;
+    }
 
     return PAL::TextEncoding(label);
 }
 
 Ref<TextResourceDecoder> XMLHttpRequest::createDecoder() const
 {
+    if (responseType() == ResponseType::Json)
+        return TextResourceDecoder::createUTF8();
+
     PAL::TextEncoding finalResponseCharset = this->finalResponseCharset();
     if (finalResponseCharset.isValid())
-        return TextResourceDecoder::create("text/plain"_s, finalResponseCharset);
+        return TextResourceDecoder::create(TextResourceDecoder::ContentType::PlainText, finalResponseCharset);
 
     switch (responseType()) {
     case ResponseType::EmptyString:
         if (MIMETypeRegistry::isXMLMIMEType(responseMIMEType())) {
-            auto decoder = TextResourceDecoder::create("application/xml"_s);
+            Ref decoder = TextResourceDecoder::create(TextResourceDecoder::ContentType::XML);
             // Don't stop on encoding errors, unlike it is done for other kinds of XML resources. This matches the behavior of previous WebKit versions, Firefox and Opera.
             decoder->useLenientXMLDecoding();
             return decoder;
         }
         [[fallthrough]];
     case ResponseType::Text:
-    case ResponseType::Json: {
-        auto decoder = TextResourceDecoder::create("text/plain"_s, "UTF-8"_s);
-        if (responseType() == ResponseType::Json)
-            decoder->setAlwaysUseUTF8();
-        return decoder;
-    }
+        return TextResourceDecoder::create(TextResourceDecoder::ContentType::PlainText, PAL::UTF8Encoding());
     case ResponseType::Document: {
-        if (equalLettersIgnoringASCIICase(responseMIMEType(), "text/html"_s))
-            return TextResourceDecoder::create("text/html"_s, "UTF-8"_s);
-        auto decoder = TextResourceDecoder::create("application/xml"_s);
+        if (responseMIMEType() == "text/html"_s)
+            return TextResourceDecoder::create(TextResourceDecoder::ContentType::HTML, PAL::UTF8Encoding());
+        Ref decoder = TextResourceDecoder::create(TextResourceDecoder::ContentType::XML);
         // Don't stop on encoding errors, unlike it is done for other kinds of XML resources. This matches the behavior of previous WebKit versions, Firefox and Opera.
         decoder->useLenientXMLDecoding();
         return decoder;
     }
     case ResponseType::Arraybuffer:
     case ResponseType::Blob:
+    case ResponseType::Json:
         ASSERT_NOT_REACHED();
         break;
     }
-    return TextResourceDecoder::create("text/plain"_s, "UTF-8"_s);
+    return TextResourceDecoder::create(TextResourceDecoder::ContentType::PlainText, PAL::UTF8Encoding());
 }
 
 void XMLHttpRequest::didReceiveData(const SharedBuffer& buffer)
@@ -1076,11 +1090,6 @@ void XMLHttpRequest::didReceiveData(const SharedBuffer& buffer)
 
     if (readyState() < HEADERS_RECEIVED)
         changeState(HEADERS_RECEIVED);
-
-    if (!m_mimeTypeOverride.isEmpty())
-        m_responseEncoding = extractCharsetFromMediaType(m_mimeTypeOverride).toString();
-    if (m_responseEncoding.isEmpty())
-        m_responseEncoding = m_response.textEncodingName();
 
     bool useDecoder = shouldDecodeResponse(responseType());
 
@@ -1175,8 +1184,7 @@ void XMLHttpRequest::didReachTimeout()
     m_exceptionCode = ExceptionCode::TimeoutError;
 
     if (!m_async) {
-        m_readyState = static_cast<State>(DONE);
-        m_exceptionCode = ExceptionCode::TimeoutError;
+        m_readyState = DONE;
         return;
     }
 

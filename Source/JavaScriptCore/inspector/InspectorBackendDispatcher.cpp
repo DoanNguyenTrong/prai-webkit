@@ -66,8 +66,7 @@ void BackendDispatcher::CallbackBase::sendFailure(const ErrorString& error)
     m_alreadySent = true;
 
     // Immediately send an error message since this is an async response with a single error.
-    m_backendDispatcher->reportProtocolError(m_requestId, ServerError, error);
-    m_backendDispatcher->sendPendingErrors();
+    m_backendDispatcher->sendErrorResponse(m_requestId, ServerError, error);
 }
 
 void BackendDispatcher::CallbackBase::sendSuccess(Ref<JSON::Object>&& partialMessage)
@@ -160,7 +159,7 @@ void BackendDispatcher::dispatch(const String& message)
             return;
         }
 
-        auto methodString = methodValue->asString();
+        String methodString = methodValue->asString();
         if (!methodString) {
             reportProtocolError(InvalidRequest, "The type of 'method' property must be string"_s);
             sendPendingErrors();
@@ -227,7 +226,7 @@ void BackendDispatcher::sendResponse(long requestId, Ref<JSON::Object>&& result,
     m_frontendRouter->sendResponse(responseMessage->toJSONString());
 }
 
-void BackendDispatcher::sendPendingErrors()
+static String errorMessageForRequest(std::optional<long> requestId, const Vector<std::tuple<BackendDispatcher::CommonErrorCode, String>>& errors)
 {
     // These error codes are specified in JSON-RPC 2.0, Section 5.1.
     static constexpr auto errorCodes = WTF::toArray<int>({
@@ -242,11 +241,11 @@ void BackendDispatcher::sendPendingErrors()
     // To construct the error object, only use the last error's code and message.
     // Per JSON-RPC 2.0, Section 5.1, the 'data' member may contain nested errors,
     // but only one top-level Error object should be sent per request.
-    CommonErrorCode errorCode = InternalError;
+    auto errorCode = BackendDispatcher::InternalError;
     String errorMessage;
     Ref<JSON::Array> payload = JSON::Array::create();
     
-    for (auto& data : m_protocolErrors) {
+    for (auto& data : errors) {
         errorCode = std::get<0>(data);
         errorMessage = std::get<1>(data);
 
@@ -255,28 +254,42 @@ void BackendDispatcher::sendPendingErrors()
 
         Ref<JSON::Object> error = JSON::Object::create();
         error->setInteger("code"_s, errorCodes[errorCode]);
-        error->setString("message"_s, errorMessage);
+        error->setString("message"_s, errorMessage.impl());
         payload->pushObject(WTF::move(error));
     }
 
     Ref<JSON::Object> topLevelError = JSON::Object::create();
     topLevelError->setInteger("code"_s, errorCodes[errorCode]);
-    topLevelError->setString("message"_s, errorMessage);
+    topLevelError->setString("message"_s, errorMessage.impl());
     topLevelError->setArray("data"_s, WTF::move(payload));
 
     Ref<JSON::Object> message = JSON::Object::create();
     message->setObject("error"_s, WTF::move(topLevelError));
-    if (m_currentRequestId)
-        message->setInteger("id"_s, m_currentRequestId.value());
+    if (requestId)
+        message->setInteger("id"_s, requestId.value());
     else {
         // The 'null' value for an unknown id is specified in JSON-RPC 2.0, Section 5.
         message->setValue("id"_s, JSON::Value::null());
     }
 
-    m_frontendRouter->sendResponse(message->toJSONString());
+    return message->toJSONString();
+}
+
+void BackendDispatcher::sendPendingErrors()
+{
+    m_frontendRouter->sendResponse(errorMessageForRequest(m_currentRequestId, m_protocolErrors));
 
     m_protocolErrors.clear();
     m_currentRequestId = std::nullopt;
+}
+
+void BackendDispatcher::sendErrorResponse(long requestId, CommonErrorCode errorCode, const String& errorMessage)
+{
+    ASSERT_ARG(errorCode, errorCode >= 0);
+
+    // Unlike reportProtocolError(), this does not touch the errors of the request being processed:
+    // an async response can complete while another request is being dispatched.
+    m_frontendRouter->sendResponse(errorMessageForRequest(requestId, { { errorCode, errorMessage } }));
 }
     
 void BackendDispatcher::reportProtocolError(CommonErrorCode errorCode, const String& errorMessage)
@@ -313,7 +326,7 @@ T BackendDispatcher::getPropertyValue(JSON::Object* params, const String& name, 
         return result;
     }
 
-    result = converter(findResult->value);
+    result = converter(protect(findResult->value).get());
 
     if (!result)
         reportProtocolError(BackendDispatcher::InvalidParams, makeString("Parameter '"_s, name, "' has wrong type. It must be '"_s, typeName, "'."_s));
@@ -343,7 +356,7 @@ std::optional<double> BackendDispatcher::getDouble(JSON::Object* params, const S
 String BackendDispatcher::getString(JSON::Object* params, const String& name, bool required)
 {
     // FIXME: <http://webkit.org/b/179847> simplify this when legacy InspectorObject symbols are no longer needed.
-    const String& (JSON::Value::*asString)() const = &JSON::Value::asString;
+    StringImpl* (JSON::Value::*asString)() const = &JSON::Value::asString;
     return getPropertyValue<String>(params, name, required, asString, "String"_s);
 }
 

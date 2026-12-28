@@ -45,6 +45,7 @@
 #include "WorkerScriptLoaderClient.h"
 #include "WorkerThreadableLoader.h"
 #include <WebCore/HTTPStatusCodes.h>
+#include <wtf/Borrow.h>
 #include <wtf/Ref.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/MakeString.h>
@@ -81,14 +82,17 @@ std::optional<Exception> WorkerScriptLoader::loadSynchronously(ScriptExecutionCo
     m_source = source;
     m_destination = FetchOptions::Destination::Script;
     m_isCOEPEnabled = scriptExecutionContext->settingsValues().crossOriginEmbedderPolicyEnabled;
+    m_credentiallessSupport = credentiallessSupport(scriptExecutionContext->settingsValues());
+    m_isSecureContext = scriptExecutionContext->isSecureContext() ? IsSecureContext::Yes : IsSecureContext::No;
     m_advancedPrivacyProtections = scriptExecutionContext->advancedPrivacyProtections();
+    m_globalPrivacyControlEnabled = scriptExecutionContext->settingsValues().globalPrivacyControlEnabled;
 
     RefPtr serviceWorkerGlobalScope = dynamicDowncast<ServiceWorkerGlobalScope>(workerGlobalScope);
     if (serviceWorkerGlobalScope) {
-        if (auto* scriptResource = serviceWorkerGlobalScope->scriptResource(url)) {
-            m_script = scriptResource->script;
-            m_responseURL = scriptResource->responseURL;
-            m_responseMIMEType = scriptResource->mimeType;
+        if (auto scriptResource = serviceWorkerGlobalScope->scriptResource(url)) {
+            m_script = WTF::move(scriptResource->script);
+            m_responseURL = WTF::move(scriptResource->responseURL);
+            m_responseMIMEType = WTF::move(scriptResource->mimeType);
             return std::nullopt;
         }
         auto state = serviceWorkerGlobalScope->serviceWorker().state();
@@ -129,15 +133,19 @@ std::optional<Exception> WorkerScriptLoader::loadSynchronously(ScriptExecutionCo
     return std::nullopt;
 }
 
-void WorkerScriptLoader::loadAsynchronously(ScriptExecutionContext& scriptExecutionContext, ResourceRequest&& scriptRequest, Source source, FetchOptions&& fetchOptions, ContentSecurityPolicyEnforcement contentSecurityPolicyEnforcement, ServiceWorkersMode serviceWorkerMode, WorkerScriptLoaderClient& client, String&& taskMode, std::optional<ScriptExecutionContextIdentifier> clientIdentifier)
+void WorkerScriptLoader::loadAsynchronously(ScriptExecutionContext& scriptExecutionContext, ResourceRequest&& scriptRequest, Source source, FetchOptions&& fetchOptions, ContentSecurityPolicyEnforcement contentSecurityPolicyEnforcement, ServiceWorkersMode serviceWorkerMode, WorkerScriptLoaderClient& client, String&& taskMode, std::optional<ScriptExecutionContextIdentifier> clientIdentifier, String&& referrer)
 {
     m_client = client;
     m_url = scriptRequest.url();
     m_source = source;
     m_destination = fetchOptions.destination;
     m_isCOEPEnabled = scriptExecutionContext.settingsValues().crossOriginEmbedderPolicyEnabled;
+    m_credentiallessSupport = credentiallessSupport(scriptExecutionContext.settingsValues());
+    m_isSecureContext = scriptExecutionContext.isSecureContext() ? IsSecureContext::Yes : IsSecureContext::No;
+    m_ipAddressSpace = scriptExecutionContext.ipAddressSpace();
     m_clientIdentifier = clientIdentifier;
     m_advancedPrivacyProtections = scriptExecutionContext.advancedPrivacyProtections();
+    m_globalPrivacyControlEnabled = scriptExecutionContext.settingsValues().globalPrivacyControlEnabled;
 
     ASSERT(scriptRequest.httpMethod() == "GET"_s);
 
@@ -156,11 +164,11 @@ void WorkerScriptLoader::loadAsynchronously(ScriptExecutionContext& scriptExecut
     options.serviceWorkersMode = serviceWorkerMode;
     if (scriptExecutionContext.settingsValues().serviceWorkersEnabled && clientIdentifier) {
         ASSERT(m_destination == FetchOptions::Destination::Worker || m_destination == FetchOptions::Destination::Sharedworker);
-        m_topOriginForServiceWorkerRegistration = SecurityOriginData { scriptExecutionContext.topOrigin().data() };
+        m_topOriginForServiceWorkerRegistration = SecurityOriginData { scriptExecutionContext.storageTopOrigin().data() };
         options.clientIdentifier = scriptExecutionContext.identifier().object();
         options.resultingClientIdentifier = clientIdentifier->object();
         Ref serviceWorkerDataManager = ServiceWorkerDataManager::create(*clientIdentifier);
-        m_serviceWorkerDataManager = serviceWorkerDataManager.copyRef();
+        lazyInitialize(m_serviceWorkerDataManager, serviceWorkerDataManager.copyRef());
         m_context = scriptExecutionContext;
 
         // In case of blob URLs, we reuse the context controlling service worker.
@@ -175,12 +183,14 @@ void WorkerScriptLoader::loadAsynchronously(ScriptExecutionContext& scriptExecut
     } else if (auto* activeServiceWorker = scriptExecutionContext.activeServiceWorker())
         options.serviceWorkerRegistrationIdentifier = activeServiceWorker->registrationIdentifier();
 
-    if (m_destination == FetchOptions::Destination::Sharedworker)
+    if (m_destination == FetchOptions::Destination::Sharedworker) {
         m_userAgentForSharedWorker = scriptExecutionContext.userAgent(m_url);
+        m_navigatorPlatformForSharedWorker = scriptExecutionContext.navigatorPlatform();
+    }
 
     // During create, callbacks may happen which remove the last reference to this object.
     Ref<WorkerScriptLoader> protectedThis(*this);
-    m_threadableLoader = ThreadableLoader::create(scriptExecutionContext, *this, WTF::move(*request), options, { }, WTF::move(taskMode));
+    m_threadableLoader = ThreadableLoader::create(scriptExecutionContext, *this, WTF::move(*request), options, WTF::move(referrer), WTF::move(taskMode));
 }
 
 const URL& WorkerScriptLoader::responseURL() const
@@ -208,7 +218,9 @@ ResourceError WorkerScriptLoader::validateWorkerResponse(const ResourceResponse&
     if (!response.isSuccessful() && response.httpStatusCode())
         return { errorDomainWebKitInternal, 0, response.url(), "Response is not 2xx"_s, ResourceError::Type::General };
 
-    if (!isScriptAllowedByNosniff(response)) {
+    // https://fetch.spec.whatwg.org/#should-response-to-request-be-blocked-due-to-nosniff
+    // Only a script-like destination is blocked; a JSON or text module accepts any MIME type.
+    if (isScriptLikeDestination(destination) && !isScriptAllowedByNosniff(response)) {
         auto message = makeString("Refused to execute "_s, response.url().stringCenterEllipsizedToLength(), " as script because \"X-Content-Type-Options: nosniff\" was given and its Content-Type is not a script MIME type."_s);
         return { errorDomainWebKitInternal, 0, response.url(), WTF::move(message), ResourceError::Type::General };
     }
@@ -251,13 +263,15 @@ void WorkerScriptLoader::didReceiveResponse(ScriptExecutionContextIdentifier mai
     m_isRedirected = response.isRedirected();
     m_contentSecurityPolicy = ContentSecurityPolicyResponseHeaders { response };
     if (m_isCOEPEnabled)
-        m_crossOriginEmbedderPolicy = obtainCrossOriginEmbedderPolicy(response, nullptr);
+        m_crossOriginEmbedderPolicy = obtainCrossOriginEmbedderPolicy(response, m_isSecureContext, m_credentiallessSupport, nullptr);
+    if (auto ipAddressSpace = response.ipAddressSpace(); ipAddressSpace != IPAddressSpace::Unknown)
+        m_ipAddressSpace = ipAddressSpace;
     m_referrerPolicy = response.httpHeaderField(HTTPHeaderName::ReferrerPolicy);
 
     if (m_topOriginForServiceWorkerRegistration && response.source() == ResourceResponse::Source::MemoryCache && m_context) {
         m_isMatchingServiceWorkerRegistration = true;
         RefPtr worker = dynamicDowncast<WorkerGlobalScope>(*m_context);
-        Ref swConnection = worker ? static_cast<SWClientConnection&>(worker->swClientConnection()) : ServiceWorkerProvider::singleton().serviceWorkerConnection();
+        Ref swConnection = worker ? Ref { static_cast<SWClientConnection&>(worker->swClientConnection()) } : ServiceWorkerProvider::singleton().serviceWorkerConnection();
         swConnection->matchRegistration(WTF::move(*m_topOriginForServiceWorkerRegistration), response.url(), [this, protectedThis = Ref { *this }, response, mainContext, identifier](auto&& registrationData) mutable {
             m_isMatchingServiceWorkerRegistration = false;
             if (registrationData && registrationData->activeWorker)
@@ -287,12 +301,9 @@ void WorkerScriptLoader::didReceiveData(const SharedBuffer& buffer)
     }
 #endif
 
-    if (!m_decoder) {
-        // FIXME: Share more code with CachedScript / CachedScriptSourceProvider.
-        Ref decoder = TextResourceDecoder::create("text/javascript"_s, "UTF-8"_s);
-        decoder->setAlwaysUseUTF8();
-        lazyInitialize(m_decoder, WTF::move(decoder));
-    }
+    // FIXME: Share more code with CachedScript / CachedScriptSourceProvider.
+    if (!m_decoder)
+        lazyInitialize(m_decoder, TextResourceDecoder::createUTF8());
 
     if (buffer.isEmpty())
         return;
@@ -357,7 +368,7 @@ WorkerFetchResult WorkerScriptLoader::fetchResult() const
 {
     if (m_failed)
         return workerFetchError(error());
-    return { script(), responseURL(), certificateInfo(), contentSecurityPolicy(), crossOriginEmbedderPolicy(), referrerPolicy(), { } };
+    return { script(), responseURL(), certificateInfo(), contentSecurityPolicy(), crossOriginEmbedderPolicy(), ipAddressSpace(), referrerPolicy(), { } };
 }
 
 std::optional<ServiceWorkerData> WorkerScriptLoader::takeServiceWorkerData()
@@ -371,7 +382,7 @@ RefPtr<WorkerScriptLoader::ServiceWorkerDataManager> WorkerScriptLoader::service
 {
     RefPtr<ServiceWorkerDataManager> result;
     accessWorkerScriptLoaderMap([identifier, &result](auto& map) {
-        result = map.get(identifier);
+        result = borrow(map)->get(identifier);
     });
     return result;
 }
@@ -392,7 +403,7 @@ WorkerScriptLoader::ServiceWorkerDataManager::~ServiceWorkerDataManager()
 void WorkerScriptLoader::ServiceWorkerDataManager::setData(ServiceWorkerData&& data)
 {
     Locker lock(m_activeServiceWorkerDataLock);
-    m_activeServiceWorkerData = WTF::move(data).isolatedCopy();
+    m_activeServiceWorkerData = WTF::move(data);
 }
 
 std::optional<ServiceWorkerData> WorkerScriptLoader::ServiceWorkerDataManager::takeData()

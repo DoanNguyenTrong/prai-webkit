@@ -11,6 +11,7 @@
 // this.  It will also serve as basis for WGSL, MSL, and HLSL generation.
 //
 
+use super::utils;
 use crate::ir::*;
 use crate::*;
 
@@ -339,29 +340,38 @@ impl Generator {
         .to_string()
     }
 
+    fn field_built_in_str(built_in: BuiltIn) -> String {
+        (match built_in {
+            BuiltIn::Position => "gl_Position",
+            BuiltIn::PointSize => "gl_PointSize",
+            BuiltIn::ClipDistance => "gl_ClipDistance",
+            BuiltIn::CullDistance => "gl_CullDistance",
+            _ => panic!("Internal error: Invalid built-in field"),
+        })
+        .to_string()
+    }
+
     fn name_str(
         name: &Name,
-        temp_prefix: &'static str,
-        user_prefix: &'static str,
+        temp_prefix: &'static IrStr,
+        user_prefix: &'static IrStr,
         id: u32,
     ) -> String {
-        format!(
-            "{}{}{}",
-            match name.source {
-                // Make sure unnamed interface blocks remain unnamed.
-                NameSource::ShaderInterface if !name.name.is_empty() => user_prefix,
-                NameSource::Temporary => temp_prefix,
-                _ => "",
-            },
-            name.name,
-            if name.source == NameSource::Temporary {
-                format!("_{id}")
-            } else if let Some(suffix) = name.suffix {
-                format!("_{}", suffix)
-            } else {
-                "".to_string()
-            }
-        )
+        let prefix = match name.source {
+            // Make sure unnamed interface blocks remain unnamed.
+            NameSource::ShaderInterface if !name.name.is_empty() => user_prefix,
+            NameSource::Temporary => temp_prefix,
+            _ => b"",
+        };
+        let prefix = utils::display_name(prefix);
+        let base = utils::display_name(name.name);
+        if name.source == NameSource::Temporary {
+            format!("{prefix}{base}_{id}")
+        } else if let Some(suffix) = &name.suffix {
+            format!("{prefix}{base}_{}", utils::display_name(suffix))
+        } else {
+            format!("{prefix}{base}")
+        }
     }
 
     fn variable_declaration_str(
@@ -374,7 +384,7 @@ impl Generator {
         decorations: &Decorations,
         built_in: Option<BuiltIn>,
         initializer: Option<ConstantId>,
-        temp_prefix: &'static str,
+        temp_prefix: &'static IrStr,
         id: u32,
     ) -> (String, String) {
         let type_info = &self.types[&type_id];
@@ -553,20 +563,6 @@ impl Generator {
         });
     }
 
-    fn get_swizzle(index: u32) -> &'static str {
-        match index {
-            0 => "x",
-            1 => "y",
-            2 => "z",
-            3 => "w",
-            _ => panic!("Internal error: Unexpected swizzle index"),
-        }
-    }
-
-    fn get_swizzle_multi(indices: &[u32]) -> String {
-        indices.iter().map(|&index| Self::get_swizzle(index)).collect::<Vec<_>>().join("")
-    }
-
     fn get_constant_expression(&self, id: ConstantId) -> &String {
         &self.constants[&id].text
     }
@@ -742,7 +738,13 @@ impl ast::Target for Generator {
     fn new_constant(&mut self, _ir_meta: &IRMeta, id: ConstantId, constant: &Constant) {
         let type_info = &self.types[&constant.type_id];
         let constant_text = match &constant.value {
-            &ConstantValue::Float(f) => format!("{f:?}"),
+            &ConstantValue::Float(f) => {
+                if f.is_finite() {
+                    utils::format_finite_float(f, "")
+                } else {
+                    format!("{f:?}")
+                }
+            }
             &ConstantValue::Int(i) => i.to_string(),
             &ConstantValue::Uint(u) => format!("{u}u"),
             &ConstantValue::Bool(b) => b.to_string(),
@@ -905,7 +907,7 @@ impl ast::Target for Generator {
         id: TypedId,
         index: u32,
     ) {
-        let expr = format!("{}.{}", self.get_expression(id), Self::get_swizzle(index));
+        let expr = format!("{}.{}", self.get_expression(id), utils::get_swizzle(index));
         self.expressions.insert(result, expr);
     }
 
@@ -916,7 +918,7 @@ impl ast::Target for Generator {
         id: TypedId,
         indices: &[u32],
     ) {
-        let expr = format!("{}.{}", self.get_expression(id), Self::get_swizzle_multi(indices));
+        let expr = format!("{}.{}", self.get_expression(id), utils::get_swizzle_multi(indices));
         self.expressions.insert(result, expr);
     }
 
@@ -940,8 +942,11 @@ impl ast::Target for Generator {
         field: &Field,
     ) {
         let lhs = self.get_expression(id);
-        let field_name =
-            Self::name_str(&field.name, TEMP_STRUCT_FIELD_PREFIX, USER_VARIABLE_PREFIX, index);
+        let field_name = if let Some(built_in) = field.built_in {
+            Self::field_built_in_str(built_in)
+        } else {
+            Self::name_str(&field.name, TEMP_STRUCT_FIELD_PREFIX, USER_VARIABLE_PREFIX, index)
+        };
         // Note: if selecting the field of a nameless interface block, just use the field.
         let expr = if lhs.is_empty() { field_name } else { format!("{}.{}", lhs, field_name) };
         self.expressions.insert(result, expr);
@@ -1183,6 +1188,7 @@ impl ast::Target for Generator {
 
     fn built_in(
         &mut self,
+        _ir_meta: &IRMeta,
         block_result: &mut String,
         result: Option<RegisterId>,
         built_in_op: BuiltInOpCode,
@@ -1239,7 +1245,12 @@ impl ast::Target for Generator {
             | BuiltInOpCode::SamplePosition
             | BuiltInOpCode::InterpolateAtCenter
             | BuiltInOpCode::LoopForwardProgress
-            | BuiltInOpCode::Saturate => {
+            | BuiltInOpCode::Saturate
+            | BuiltInOpCode::ConvertFromUniformLayout
+            | BuiltInOpCode::ModfFract
+            | BuiltInOpCode::ModfWhole
+            | BuiltInOpCode::FrexpFract
+            | BuiltInOpCode::FrexpExp => {
                 panic!("Internal error: Unexpected non-GLSL opcode for GLSL generator")
             }
         };
@@ -1588,13 +1599,37 @@ impl ast::Target for Generator {
 pub fn generate(ir: &mut IR, options: &compile::Options) {
     {
         let transform_options = transform::monomorphize_unsupported_functions::Options {
-            struct_containing_samplers: false,
+            // rewrite_struct_samplers and rewrite_array_of_array_of_opaque_uniforms require that
+            // structs containing samplers, arrays of arrays of opaque uniforms and atomic counters
+            // are not passed to functions.
+            struct_containing_samplers: true,
             image: options.shader_version >= 310,
-            atomic_counter: false,
-            array_of_array_of_sampler_or_image: false,
+            atomic_counter: true,
+            array_of_array_of_sampler_or_image: true,
             // Already done by common code.
             pixel_local_storage: false,
+            sampler: false,
         };
         transform::run!(monomorphize_unsupported_functions, ir, &transform_options);
+    }
+
+    // Extract samplers out of structs to avoid driver bugs with samplers in structs.  The extracted
+    // samplers are named after a hash of their path, so that the same uniform has the same name in
+    // every shader stage.
+    transform::run!(
+        rewrite_struct_samplers,
+        ir,
+        &transform::rewrite_struct_samplers::Options { name_by_path: true }
+    );
+    // Flatten the arrays of arrays of opaque uniforms, which may have been produced by
+    // rewrite_struct_samplers for samplers in arrays of structs and are not supported by every GLSL
+    // version.
+    transform::run!(rewrite_array_of_array_of_opaque_uniforms, ir);
+
+    if options.rewrite_texel_fetch_offset {
+        let transform_options = transform::glsl::pass1::Options {
+            rewrite_texel_fetch_offset: options.rewrite_texel_fetch_offset,
+        };
+        transform::run!(glsl::pass1, ir, &transform_options);
     }
 }

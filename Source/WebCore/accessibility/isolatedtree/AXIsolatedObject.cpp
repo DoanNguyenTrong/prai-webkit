@@ -37,6 +37,7 @@
 #include "AXTextRun.h"
 #include "AXUtilities.h"
 #include "AccessibilityNodeObject.h"
+#include "AccessibilityObjectInlines.h"
 #include "DateComponents.h"
 #include "Element.h"
 #include "HTMLNames.h"
@@ -45,6 +46,7 @@
 #include "RenderObject.h"
 #include "SharedBuffer.h"
 #include "WebAnimation.h"
+#include <wtf/Borrow.h>
 #include <wtf/text/MakeString.h>
 
 #if ENABLE(MODEL_ELEMENT_ACCESSIBILITY)
@@ -134,6 +136,10 @@ bool isDefaultValue(AXProperty property, AXPropertyValueVariant& value)
         [](std::nullptr_t&) { return true; },
         [](Markable<AXID> typedValue) { return !typedValue; },
         [&](String& typedValue) {
+            // An absent invalid status reads back as "false", so as an optimization don't cache
+            // anything in that case.
+            if (property == AXProperty::InvalidStatus)
+                return typedValue.isEmpty() || typedValue == "false"_s;
             return typedValue.isEmpty(); // null or empty
         },
         [](bool typedValue) { return !typedValue; },
@@ -180,7 +186,6 @@ bool isDefaultValue(AXProperty property, AXPropertyValueVariant& value)
         [](std::unique_ptr<AXTextRuns>& typedValue) { return !typedValue || !typedValue->size(); },
         [](RetainPtr<CTFontRef>& typedValue) { return !typedValue; },
         [](FontOrientation typedValue) { return typedValue == FontOrientation::Horizontal; },
-        [](AXTextRunLineID typedValue) { return !typedValue; },
         [](WallTime& time) { return !time; },
         [](ElementName& name) { return name == ElementName::Unknown; },
         [](DateComponentsType& typedValue) { return typedValue == DateComponentsType::Invalid; },
@@ -258,7 +263,7 @@ void AXIsolatedObject::detachRemoteParts(AccessibilityDetachmentType)
 {
     AX_ASSERT(!isMainThread());
 
-    for (const auto& child : m_children)
+    for (Ref child : borrow(m_children))
         child->detachFromParent();
 
     for (const auto& childID : m_unresolvedChildrenIDs) {
@@ -326,7 +331,7 @@ const AXCoreObject::AccessibilityChildrenVector& AXIsolatedObject::children(bool
 AXIsolatedTree::CachedUnignoredChildren& AXIsolatedObject::ensureCachedUnignoredChildren()
 {
     auto& cache = tree().cachedUnignoredChildrenMap();
-    auto result = cache.ensure(objectID(), [&] {
+    return cache.ensure(objectID(), [&] {
         auto children = AXCoreObject::unignoredChildren();
         bool hasPotentialStitchable = false;
         bool hasCrossFrameChild = false;
@@ -344,8 +349,7 @@ AXIsolatedTree::CachedUnignoredChildren& AXIsolatedObject::ensureCachedUnignored
 #endif
         }
         return AXIsolatedTree::CachedUnignoredChildren { WTF::move(children), hasPotentialStitchable, hasCrossFrameChild };
-    });
-    return result.iterator->value;
+    }).iterator->value;
 }
 
 #if ENABLE(INCLUDE_IGNORED_IN_CORE_AX_TREE)
@@ -379,12 +383,12 @@ size_t AXIsolatedObject::stitchedUnignoredChildrenCount()
     if (!entry.hasPotentialStitchable)
         return entry.children.size();
     size_t count = 0;
-    for (const auto& child : entry.children) {
+    for (const auto& child : borrow(entry.children)) {
         if (!child->hasStitchableRole()) {
             ++count;
             continue;
         }
-        std::optional stitchedIntoID = child->stitchedIntoID();
+        std::optional stitchedIntoID = protect(child)->stitchedIntoID();
         if (!stitchedIntoID || *stitchedIntoID == child->objectID())
             ++count;
     }
@@ -446,9 +450,9 @@ AXCoreObject::AccessibilityChildrenVector AXIsolatedObject::crossFrameUnignoredC
     // while computing the range relative to the stitched result.
     AccessibilityChildrenVector result;
     size_t stitchedIndex = 0;
-    for (const auto& child : entry.children) {
+    for (const auto& child : borrow(entry.children)) {
         if (child->hasStitchableRole()) {
-            std::optional stitchedIntoID = child->stitchedIntoID();
+            std::optional stitchedIntoID = protect(child)->stitchedIntoID();
             if (stitchedIntoID && *stitchedIntoID != child->objectID())
                 continue;
         }
@@ -466,13 +470,13 @@ void AXIsolatedObject::setSelectedChildren(const AccessibilityChildrenVector& se
     AX_ASSERT(selectedChildren.isEmpty() || selectedChildren[0]->isAXIsolatedObjectInstance());
 
     auto childrenIDs = axIDs(selectedChildren);
-    performFunctionOnMainThread([selectedChildrenIDs = WTF::move(childrenIDs), protectedThis = Ref { *this }] (auto* object) {
+    performFunctionOnMainThread([selectedChildrenIDs = WTF::move(childrenIDs)](auto* object) {
         if (selectedChildrenIDs.isEmpty()) {
             object->setSelectedChildren({ });
             return;
         }
 
-        CheckedPtr axObjectCache = protectedThis->axObjectCache();
+        CheckedPtr axObjectCache = object->axObjectCache();
         if (!axObjectCache)
             return;
 
@@ -535,7 +539,7 @@ std::optional<AXStitchGroup> AXIsolatedObject::stitchGroup(IncludeGroupMembers i
 
 void AXIsolatedObject::insertMathPairs(Vector<std::pair<Markable<AXID>, Markable<AXID>>>& isolatedPairs, AccessibilityMathMultiscriptPairs& pairs)
 {
-    for (const auto& pair : isolatedPairs) {
+    for (const auto& pair : borrow(isolatedPairs)) {
         AccessibilityMathMultiscriptPair prescriptPair;
         if (auto* object = tree().objectForID(pair.first))
             prescriptPair.first = object;
@@ -668,7 +672,7 @@ bool AXIsolatedObject::setValue(const String& value)
 
 void AXIsolatedObject::setValueIgnoringResult(const String& value)
 {
-    performFunctionOnMainThread([value = value.isolatedCopy()] (auto* object) {
+    performFunctionOnMainThread([value](auto* object) {
         object->setValueIgnoringResult(value);
     });
 }
@@ -683,13 +687,13 @@ void AXIsolatedObject::setSelected(bool value)
 void AXIsolatedObject::setSelectedRows(AccessibilityChildrenVector&& selectedRows)
 {
     auto rowIDs = axIDs(selectedRows);
-    performFunctionOnMainThread([selectedRowIDs = WTF::move(rowIDs), protectedThis = Ref { *this }] (auto* object) {
+    performFunctionOnMainThread([selectedRowIDs = WTF::move(rowIDs)](auto* object) {
         if (selectedRowIDs.isEmpty()) {
             object->setSelectedRows({ });
             return;
         }
 
-        CheckedPtr axObjectCache = protectedThis->axObjectCache();
+        CheckedPtr axObjectCache = object->axObjectCache();
         if (!axObjectCache)
             return;
 
@@ -712,7 +716,7 @@ String AXIsolatedObject::selectedText() const
 
 void AXIsolatedObject::setSelectedText(const String& value)
 {
-    performFunctionOnMainThread([value = value.isolatedCopy()] (auto* object) {
+    performFunctionOnMainThread([value](auto* object) {
         object->setSelectedText(value);
     });
 }
@@ -744,8 +748,8 @@ SRGBA<uint8_t> AXIsolatedObject::colorValue() const
 
 RefPtr<AXCoreObject> AXIsolatedObject::accessibilityHitTest(const IntPoint& point) const
 {
-    // For layout tests, we want to exercise hit testing using the accessibility thread, so don't
-    // use any caching or main-thread calls in testing contexts.
+    // For layout tests that hit-test directly (not through the page object, see accessibilityHitTestForScreenPoint),
+    // we want to exercise hit testing using the accessibility thread, so don't use any caching or main-thread calls.
     if (AXObjectCache::clientIsInTestMode()) [[unlikely]] {
         // In layout tests, we pass page-relative coordinates. Convert to screen for approximateHitTest, which works in screen-space.
 #if ENABLE(ACCESSIBILITY_LOCAL_FRAME)
@@ -764,6 +768,11 @@ RefPtr<AXCoreObject> AXIsolatedObject::accessibilityHitTest(const IntPoint& poin
         return approximateHitTest(point);
     }
 
+    return accessibilityHitTestForScreenPoint(point);
+}
+
+RefPtr<AXCoreObject> AXIsolatedObject::accessibilityHitTestForScreenPoint(const IntPoint& point) const
+{
     // Check if we have a cached result for this point.
     RefPtr geometryManager = tree().geometryManager();
     if (auto cachedID = geometryManager ? geometryManager->cachedHitTestResult(point) : std::nullopt)
@@ -771,10 +780,12 @@ RefPtr<AXCoreObject> AXIsolatedObject::accessibilityHitTest(const IntPoint& poin
 
     struct HitTestResult {
         AXID resultID;
+        // With ENABLE(ACCESSIBILITY_LOCAL_FRAME), a hit in a same-process iframe belongs to that frame's tree.
+        std::optional<AXTreeID> resultTreeID;
         bool shouldCache;
     };
     auto hitTestOnMainThread = [axID = objectID(), treeID = treeID(), point] -> std::optional<HitTestResult> {
-        if (WeakPtr<AXObjectCache> cache = AXTreeStore<AXObjectCache>::axObjectCacheForID(treeID)) {
+        if (CheckedPtr cache = AXTreeStore<AXObjectCache>::axObjectCacheForID(treeID)) {
             RefPtr object = cache->objectForID(axID);
             auto pageRelativePoint = cache->mapScreenPointToPagePoint(point);
             if (RefPtr hitTestResult = object ? object->accessibilityHitTest(pageRelativePoint) : nullptr) {
@@ -782,7 +793,7 @@ RefPtr<AXCoreObject> AXIsolatedObject::accessibilityHitTest(const IntPoint& poin
                 bool shouldCache = true;
                 if (RefPtr element = hitTestResult->element()) {
                     if (auto* animations = element->animations(std::nullopt)) {
-                        for (auto& animation : *animations) {
+                        for (Ref animation : *animations) {
                             if (animation->playState() == WebAnimation::PlayState::Running) {
                                 shouldCache = false;
                                 break;
@@ -793,7 +804,7 @@ RefPtr<AXCoreObject> AXIsolatedObject::accessibilityHitTest(const IntPoint& poin
                         shouldCache = false;
                 }
 
-                return HitTestResult { hitTestResult->objectID(), shouldCache };
+                return HitTestResult { hitTestResult->objectID(), hitTestResult->treeID(), shouldCache };
             }
         }
         return std::nullopt;
@@ -803,6 +814,11 @@ RefPtr<AXCoreObject> AXIsolatedObject::accessibilityHitTest(const IntPoint& poin
     if (std::optional<std::optional<HitTestResult>> optionalResult = mainThreadValue.value) {
         if (*optionalResult) {
             HitTestResult result = **optionalResult;
+            if (result.resultTreeID != treeID()) {
+                // The cache is per tree, so don't cache hits from another frame's tree.
+                RefPtr resultTree = AXTreeStore<AXIsolatedTree>::isolatedTreeForID(result.resultTreeID);
+                return resultTree ? resultTree->objectForID(result.resultID) : nullptr;
+            }
             if (geometryManager) {
                 if (result.shouldCache) {
                     geometryManager->cacheHitTestResult(result.resultID, point);
@@ -841,7 +857,8 @@ RefPtr<AXIsolatedObject> AXIsolatedObject::approximateHitTest(const IntPoint& po
     adjustedPoint.moveBy(-remoteFrameOffset());
 #endif
 
-    if (!bounds.contains(adjustedPoint) && !bounds.isEmpty()) {
+    bool containsPoint = bounds.contains(adjustedPoint);
+    if (!containsPoint && !bounds.isEmpty() && !isExpanded()) {
         // If our bounds are empty, we cannot possibly contain the hit-point. However, this may happen
         // because we haven't got geometry for |this| yet, but maybe our children contain the hit-point,
         // so check them before exiting. If our bounds are not empty and we don't contain the hit-point,
@@ -849,7 +866,8 @@ RefPtr<AXIsolatedObject> AXIsolatedObject::approximateHitTest(const IntPoint& po
         //
         // This early-exit makes the assumption that parents always contain their children's bounds, which
         // is generally true, but not always. This is OK since it's an approximate hit-test, but maybe we
-        // can improve this heuristic in the future.
+        // can improve this heuristic in the future. An expanded object can have a popup outside its
+        // bounds, such as the picker of a select, so check its children.
         return nullptr;
     }
 
@@ -874,7 +892,7 @@ RefPtr<AXIsolatedObject> AXIsolatedObject::approximateHitTest(const IntPoint& po
             // RemoteFrames don't have this problem since they have a wrapper that points to the remote accessibility
             // object, and the frameworks recursively hit test in the bridged process.
             // This also helps guard against potential frame wrapper issues, like the one noted in
-            // AXIsolatedTree::applyPendingChangesLocked.
+            // AXIsolatedTree::applyCommittedChanges.
             if (RefPtr crossFrameChild = child->crossFrameChildObject()) {
                 if (RefPtr hitChild = crossFrameChild->approximateHitTest(point))
                     return hitChild;
@@ -887,7 +905,7 @@ RefPtr<AXIsolatedObject> AXIsolatedObject::approximateHitTest(const IntPoint& po
             return hitChild;
     }
 
-    if (bounds.isEmpty())
+    if (!containsPoint)
         return nullptr;
 
     RefPtr result = mutableThis;
@@ -1006,6 +1024,24 @@ std::optional<T> AXIsolatedObject::optionalAttributeValue(AXProperty property) c
             return std::nullopt;
         }
     );
+}
+
+int AXIsolatedObject::setSize() const
+{
+    if (auto setSize = optionalAttributeValue<int>(AXProperty::SetSize))
+        return *setSize;
+    if (auto position = implicitSetPosition())
+        return position->size;
+    return 0;
+}
+
+int AXIsolatedObject::posInSet() const
+{
+    if (auto posInSet = optionalAttributeValue<int>(AXProperty::PosInSet))
+        return *posInSet;
+    if (auto position = implicitSetPosition())
+        return position->position;
+    return 0;
 }
 
 uint64_t AXIsolatedObject::uint64AttributeValue(AXProperty property) const
@@ -1212,8 +1248,9 @@ Path AXIsolatedObject::elementPath() const
             return path;
     }
 
-    // Multi-line text objects compute their path on-demand from text runs.
-    if (const auto* runs = textRuns(); runs && runs->size() >= 2) {
+    // Multi-line text objects compute their path on-demand from text runs. Text that doesn't support a path,
+    // e.g. visually hidden text that uses the geometry of its parent, keeps its rect.
+    if (const auto* runs = textRuns(); runs && runs->size() >= 2 && supportsPath()) {
         bool isMultiLine = false;
         for (size_t i = 1; i < runs->size(); ++i) {
             if (runs->lineID(i) != runs->lineID(i - 1)) {
@@ -1449,10 +1486,10 @@ T AXIsolatedObject::getOrRetrievePropertyValue(AXProperty property)
 
         switch (property) {
         case AXProperty::InnerHTML:
-            value = axObject->innerHTML().isolatedCopy();
+            value = axObject->innerHTML();
             break;
         case AXProperty::OuterHTML:
-            value = axObject->outerHTML().isolatedCopy();
+            value = axObject->outerHTML();
             break;
         default:
             break;
@@ -1468,7 +1505,7 @@ void AXIsolatedObject::fillChildrenVectorForProperty(AXProperty property, Access
 {
     Vector<AXID> childIDs = vectorAttributeValue<AXID>(property);
     children.reserveCapacity(childIDs.size());
-    for (const auto& childID : childIDs) {
+    for (const auto& childID : borrow(childIDs)) {
         if (RefPtr object = tree().objectForID(childID))
             children.append(object.releaseNonNull());
     }
@@ -1626,7 +1663,7 @@ AffineTransform AXIsolatedObject::frameScreenTransform() const
 }
 #endif
 
-static Seconds NODELETE relativeFrameTimeout(bool shouldServeInitialFrame)
+NODELETE static Seconds relativeFrameTimeout(bool shouldServeInitialFrame)
 {
     // If the request demands that we don't serve the (probably somewhat inaccurate) initial frame, use a much
     // longer timeout (5 seconds). In practice, at the time of writing, this should only be true for tests.
@@ -1685,7 +1722,7 @@ FloatRect AXIsolatedObject::relativeFrame() const
         // our row(s) have cached geometry we can use. For tables, this will probably be more accurate
         // than the ancestor bounding-box fallback below.
         for (const auto& child : const_cast<AXIsolatedObject*>(this)->unignoredChildren()) {
-            if (std::optional cachedFrame = downcast<AXIsolatedObject>(child)->cachedRelativeFrame())
+            if (std::optional cachedFrame = downcast<AXIsolatedObject>(child).cachedRelativeFrame())
                 relativeFrame.unite(*cachedFrame);
         }
     }
@@ -1711,8 +1748,8 @@ FloatRect AXIsolatedObject::relativeFrame() const
             // For controls, we can try to use the frame of any associated labels.
             // Prefer ARIA labels first, fall back to native labels if none provide geometry.
             auto uniteLabelsIntoRect = [&rectFromLabels](const AccessibilityChildrenVector& labels) {
-                for (const auto& label : labels) {
-                    std::optional frame = downcast<AXIsolatedObject>(label)->cachedRelativeFrame();
+                for (Ref label : borrow(labels)) {
+                    std::optional frame = downcast<AXIsolatedObject>(label).cachedRelativeFrame();
                     if (!frame)
                         continue;
                     if (!rectFromLabels)
@@ -1729,25 +1766,20 @@ FloatRect AXIsolatedObject::relativeFrame() const
         if (rectFromLabels && !rectFromLabels->isEmpty())
             relativeFrame = *rectFromLabels;
         else {
-            // InitialLocalRect stores the correct size, but not position, of the element before it is painted.
-            // We find the position of the nearest painted ancestor to use as the position until the object's frame
-            // is cached during painting.
-            relativeFrame = rectAttributeValue<FloatRect>(AXProperty::InitialLocalRect);
+            // InitialRelativeFrame is the element's frame at the time its isolated object was created, which we
+            // use until the object's frame is cached during painting.
+            relativeFrame = rectAttributeValue<FloatRect>(AXProperty::InitialRelativeFrame);
 
-            std::optional<IntRect> ancestorRelativeFrame;
-            Accessibility::findAncestor<AXIsolatedObject>(*this, false, [&] (const auto& object) {
-                ancestorRelativeFrame = object.cachedRelativeFrame();
-                return ancestorRelativeFrame;
-            });
-
-            if (ancestorRelativeFrame) {
-                if (relativeFrame.isEmpty() && !isIgnored()) {
-                    // It's possible our initial frame rect was empty too. For things exposed in the accessibility
-                    // tree (i.e. they aren't ignored), it's important to expose a non-empty frame, as some ATs
-                    // like VoiceOver will ignore elements with empty frames.
+            if (relativeFrame.isEmpty() && !isIgnored()) {
+                // For things exposed in the accessibility tree (i.e. they aren't ignored), it's important to expose
+                // a non-empty frame, as some ATs like VoiceOver will ignore elements with empty frames.
+                std::optional<IntRect> ancestorRelativeFrame;
+                Accessibility::findAncestor<AXIsolatedObject>(*this, false, [&](const auto& object) {
+                    ancestorRelativeFrame = object.cachedRelativeFrame();
+                    return ancestorRelativeFrame;
+                });
+                if (ancestorRelativeFrame)
                     relativeFrame = *ancestorRelativeFrame;
-                } else
-                    relativeFrame.setLocation(ancestorRelativeFrame->location());
             }
         }
 
@@ -1786,9 +1818,10 @@ FloatRect AXIsolatedObject::convertFrameToSpace(const FloatRect& rect, Accessibi
         // screenPosition tracks the document origin, which moves with scroll.
         // The viewport is fixed on screen, so subtract the scroll and content
         // inset offsets that contentsToView baked into screenPosition.
+        // The y coordinate is negated due to the bottom-left origin on macOS.
         if (isScrollArea() && !parent()) {
             auto viewOriginScrollPosition = screenTransform.mapPoint(FloatPoint(tree().frameViewOriginScrollPosition()));
-            screenPosition.move(-roundToInt(viewOriginScrollPosition.x()), -roundToInt(viewOriginScrollPosition.y()));
+            screenPosition.move(roundToInt(viewOriginScrollPosition.x()), -roundToInt(viewOriginScrollPosition.y()));
         }
 
         // Screen coordinates use bottom-left origin (on macOS).
@@ -1817,7 +1850,7 @@ FloatRect AXIsolatedObject::convertFrameToSpace(const FloatRect& rect, Accessibi
 
 bool AXIsolatedObject::replaceTextInRange(const String& replacementText, const CharacterRange& textRange)
 {
-    return Accessibility::retrieveValueFromMainThreadWithTimeoutAndDefault([text = replacementText.isolatedCopy(), &textRange, context = mainThreadContext()] () -> bool {
+    return Accessibility::retrieveValueFromMainThreadWithTimeoutAndDefault([text = replacementText, &textRange, context = mainThreadContext()] -> bool {
         if (RefPtr axObject = context.axObjectOnMainThread())
             return axObject->replaceTextInRange(text, textRange);
         return false;
@@ -1830,7 +1863,7 @@ bool AXIsolatedObject::insertText(const String& text)
 
     // Dispatch to the main thread without waiting since AXObject::insertText waits for the UI process that can be waiting resulting in a deadlock. That is the case when running LayoutTests.
     // The return value of insertText is not used, so not waiting does not result in any loss of functionality.
-    performFunctionOnMainThread([text = text.isolatedCopy()] (auto* axObject) {
+    performFunctionOnMainThread([text](auto* axObject) {
         axObject->insertText(text);
     });
     return true;
@@ -1910,15 +1943,23 @@ int AXIsolatedObject::insertionPointLineNumber() const
         return 0;
 
     auto selectedMarkerRange = selectedTextMarkerRange();
-    if (selectedMarkerRange.start().isNull() || !selectedMarkerRange.isCollapsed()) {
+    if (!selectedMarkerRange.isCollapsed()) {
         // If the selection is not collapsed, we don't know whether the insertion point is at the start or the end, so return -1.
         return -1;
     }
 
     if (isTextControl()) {
+        if (selectedMarkerRange.start().isNull()) {
+            // A control with no text has nothing for a marker to point at, and a single line for the
+            // caret to be on.
+            return AXTextMarker { *this, 0 }.toTextRunMarker(idOfNextSiblingIncludingIgnoredOrParent()).isValid() ? -1 : 0;
+        }
         RefPtr selectionObject = selectedMarkerRange.start().isolatedObject();
-        if (selectionObject && isAncestorOfObject(*selectionObject))
-            return selectedMarkerRange.start().lineIndex();
+        if (selectionObject && isAncestorOfObject(*selectionObject)) {
+            // Count lines from this control, not from the selection's own editable ancestor, which is a
+            // nested control when one contains the selection (e.g. a <textarea> inside a contenteditable).
+            return selectedMarkerRange.start().lineIndex(objectID());
+        }
     }
     return -1;
 }
@@ -1930,7 +1971,7 @@ String AXIsolatedObject::identifierAttribute() const
 
     return Accessibility::retrieveValueFromMainThreadWithTimeoutAndDefault([context = mainThreadContext()] () -> String {
         if (RefPtr object = context.axObjectOnMainThread())
-            return object->identifierAttribute().isolatedCopy();
+            return object->identifierAttribute();
         return { };
     }, Accessibility::GeneralPropertyTimeout, emptyString());
 }
@@ -1945,6 +1986,20 @@ String AXIsolatedObject::doAXStringForRange(const CharacterRange& range) const
 {
     AX_ASSERT(!isMainThread());
     return textMarkerRange().toString().substring(range.location, range.length);
+}
+
+AXCoreObject::AccessibilityChildrenVector AXIsolatedObject::visibleChildren()
+{
+    // Which children are visible depends on the scroll position, which isn't cached.
+    auto childIDs = Accessibility::retrieveValueFromMainThreadWithTimeoutAndDefault([context = mainThreadContext()] -> Vector<AXID> {
+        RefPtr object = context.axObjectOnMainThread();
+        if (!object)
+            return { };
+        return object->visibleChildren().map([](auto& child) {
+            return child->objectID();
+        });
+    }, Accessibility::GeneralPropertyTimeout, Vector<AXID> { });
+    return tree().objectsForIDs(childIDs);
 }
 
 CharacterRange AXIsolatedObject::characterRangeForPoint(const IntPoint& point) const
@@ -2233,7 +2288,7 @@ String AXIsolatedObject::linkRelValue() const
 {
     return Accessibility::retrieveValueFromMainThreadWithTimeoutAndDefault([context = mainThreadContext()] () -> String {
         if (RefPtr object = context.axObjectOnMainThread())
-            return object->linkRelValue().isolatedCopy();
+            return object->linkRelValue();
         return { };
     }, Accessibility::GeneralPropertyTimeout, String { });
 }
@@ -2288,7 +2343,7 @@ bool AXIsolatedObject::isFrameGeometryInitialized() const
 
 #endif // ENABLE_ACCESSIBILITY_LOCAL_FRAME
 
-AXIsolatedObject* AXIsolatedObject::focusedUIElementInAnyLocalFrame() const
+RefPtr<AXCoreObject> AXIsolatedObject::focusedUIElementInAnyLocalFrame() const
 {
 #if ENABLE_ACCESSIBILITY_LOCAL_FRAME
     // Each frame's isolated tree tracks focus independently in its own focusedNodeID. Follow the
@@ -2297,22 +2352,17 @@ AXIsolatedObject* AXIsolatedObject::focusedUIElementInAnyLocalFrame() const
     // inside that child frame, so descend into the child tree's focused node. Returning the deepest
     // focused node yields the actual focused element (e.g. a text field inside an iframe). This
     // mirrors the cross-frame walk in AccessibilityObject::focusedUIElementInAnyLocalFrame().
-    RefPtr<AXIsolatedTree> focusTree = &tree();
-    RefPtr focus = focusTree->focusedNode();
+    RefPtr focus = tree().focusedNode();
     while (focus) {
         RefPtr crossFrameChild = focus->crossFrameChildObject();
         if (!crossFrameChild)
             break;
-        RefPtr childTree = &crossFrameChild->tree();
-        RefPtr childFocus = childTree->focusedNode();
+        RefPtr childFocus = protect(crossFrameChild->tree())->focusedNode();
         if (!childFocus)
             break;
-        focusTree = WTF::move(childTree);
         focus = WTF::move(childFocus);
     }
-    // focusTree now holds the deepest focused node; return it via objectForID (a raw, non-lifetime-bound
-    // accessor, as parentObject() uses) so we neither leak an uncounted raw pointer nor need unsafeGet().
-    return focusTree->objectForID(focusTree->focusedNodeID());
+    return focus;
 #else
     return tree().objectForID(tree().focusedNodeID());
 #endif
@@ -2359,13 +2409,13 @@ bool AXIsolatedObject::isTableCell() const
     return false;
 }
 
-AXCoreObject* AXIsolatedObject::parentTableIfTableCell() const
+RefPtr<AXCoreObject> AXIsolatedObject::parentTableIfTableCell() const
 {
     AX_ASSERT_NOT_REACHED();
     return nullptr;
 }
 
-AXCoreObject* AXIsolatedObject::parentTable() const
+RefPtr<AXCoreObject> AXIsolatedObject::parentTable() const
 {
     AX_ASSERT_NOT_REACHED();
     return nullptr;
@@ -2377,7 +2427,7 @@ bool AXIsolatedObject::isTableRow() const
     return false;
 }
 
-AXCoreObject* AXIsolatedObject::parentTableIfExposedTableRow() const
+RefPtr<AXCoreObject> AXIsolatedObject::parentTableIfExposedTableRow() const
 {
     AX_ASSERT_NOT_REACHED();
     return nullptr;
@@ -2466,7 +2516,7 @@ AXObjectCache* AXIsolatedObject::axObjectCache() const
     return tree().axObjectCache();
 }
 
-Element* AXIsolatedObject::actionElement() const
+RefPtr<Element> AXIsolatedObject::actionElement() const
 {
     AX_ASSERT_NOT_REACHED();
     return nullptr;
@@ -2481,7 +2531,15 @@ Widget* AXIsolatedObject::widget() const
 PlatformWidget AXIsolatedObject::platformWidget() const
 {
 #if PLATFORM(COCOA)
-    return propertyValue<RetainPtr<NSView>>(AXProperty::PlatformWidget).unsafeGet();
+    size_t index = indexOfProperty(AXProperty::PlatformWidget);
+    if (index == notFound)
+        return nil;
+
+    // Return the view held in the property storage directly rather than a copy of the RetainPtr.
+    return WTF::switchOn(m_properties[index].second,
+        [](const RetainPtr<NSView>& typedValue) -> NSView * { return typedValue.get(); },
+        [](auto&) -> NSView * { return nil; }
+    );
 #else
     return m_platformWidget;
 #endif
@@ -2548,7 +2606,7 @@ AXCoreObject::AccessibilityChildrenVector AXIsolatedObject::rowHeaders()
     AccessibilityChildrenVector headers;
     if (isTable()) {
         auto rowsCopy = rows();
-        for (const auto& row : rowsCopy) {
+        for (const auto& row : borrow(rowsCopy)) {
             if (RefPtr header = row->rowHeader())
                 headers.append(header.releaseNonNull());
         }

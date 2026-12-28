@@ -51,9 +51,6 @@
 
 // From Source/WebKit/WebProcess/InjectedBundle/API/c/
 #include <WebKit/WKBundle.h>
-#include <WebKit/WKBundleBackForwardList.h>
-#include <WebKit/WKBundleBackForwardListItem.h>
-#include <WebKit/WKBundleFileHandleRef.h>
 #include <WebKit/WKBundleFrame.h>
 #include <WebKit/WKBundleHitTestResult.h>
 #include <WebKit/WKBundleInitialize.h>
@@ -82,20 +79,16 @@
 #include <WebKit/WKFrame.h>
 #include <WebKit/WKFrameInfoRef.h>
 #include <WebKit/WKFramePolicyListener.h>
-#include <WebKit/WKHitTestResult.h>
+#include <WebKit/WKHitTestResultRef.h>
 #include <WebKit/WKNavigationActionRef.h>
 #include <WebKit/WKNavigationDataRef.h>
-#include <WebKit/WKNavigationRef.h>
 #include <WebKit/WKNavigationResponseRef.h>
 #include <WebKit/WKPage.h>
 #include <WebKit/WKPageConfigurationRef.h>
-#include <WebKit/WKPageGroup.h>
 #include <WebKit/WKPreferencesRef.h>
 #include <WebKit/WKSessionStateRef.h>
 #include <WebKit/WKUserContentControllerRef.h>
 #include <WebKit/WKUserScriptRef.h>
 #include <WebKit/WKView.h>
-#include <WebKit/WKViewportAttributes.h>
-#include <WebKit/WKWindowFeaturesRef.h>
 
 #endif // WPE_WebKit_h

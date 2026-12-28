@@ -37,7 +37,7 @@
 #import <WebCore/FrameSelection.h>
 #import <WebCore/Position.h>
 #import <WebCore/Settings.h>
-#import <wtf/NakedPtr.h>
+#import <wtf/WeakPtr.h>
 
 @class DOMCSSStyleDeclaration;
 @class DOMDocumentFragment;
@@ -70,10 +70,10 @@ enum class WebRangeIsRelativeTo : uint8_t {
     Paragraph,
 };
 
-WebCore::LocalFrame* core(WebFrame *);
+NODELETE WebCore::LocalFrame* core(WebFrame *);
 WebFrame *kit(WebCore::LocalFrame *);
 
-WebCore::Page* core(WebView *);
+NODELETE WebCore::Page* core(WebView *);
 WebView *kit(WebCore::Page*);
 
 WebCore::EditableLinkBehavior core(WebKitEditableLinkBehavior);
@@ -87,7 +87,7 @@ WebView *getWebView(WebFrame *webFrame);
 
 @interface WebFramePrivate : NSObject {
 @public
-    NakedPtr<WebCore::LocalFrame> coreFrame;
+    WeakPtr<WebCore::LocalFrame> coreFrame;
     RetainPtr<WebFrameView> webFrameView;
     std::unique_ptr<WebScriptDebugger> scriptDebugger;
     std::unique_ptr<WebCore::CaptionUserPreferencesTestingModeToken> captionPreferencesTestingModeToken;
@@ -100,6 +100,12 @@ WebView *getWebView(WebFrame *webFrame);
     BOOL isCommitting;
 #endif
     WeakPtr<LegacyWebPageInspectorController> webPageInspectorController;
+}
+@end
+
+@interface WebFrame () {
+@package
+    RetainPtr<WebFramePrivate> _private;
 }
 @end
 

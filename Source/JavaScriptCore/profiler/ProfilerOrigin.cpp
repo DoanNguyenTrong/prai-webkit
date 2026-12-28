@@ -32,7 +32,7 @@
 #include "ProfilerDatabase.h"
 #include "ProfilerDumper.h"
 
-namespace JSC { namespace Profiler {
+namespace JSC::Profiler {
 
 Origin::Origin(Database& database, CodeBlock* codeBlock, BytecodeIndex bytecodeIndex)
     : m_bytecodes(database.ensureBytecodesFor(codeBlock))
@@ -48,10 +48,9 @@ void Origin::dump(PrintStream& out) const
 Ref<JSON::Value> Origin::toJSON(Dumper& dumper) const
 {
     auto result = JSON::Object::create();
-    result->setDouble(dumper.keys().m_bytecodesID, m_bytecodes->id());
-    result->setDouble(dumper.keys().m_bytecodeIndex, m_bytecodeIndex.offset());
+    result->setDouble(dumper.keys().m_bytecodesID.get(), m_bytecodes->id());
+    result->setDouble(dumper.keys().m_bytecodeIndex.get(), m_bytecodeIndex.offset());
     return result;
 }
 
-} } // namespace JSC::Profiler
-
+} // namespace JSC::Profiler

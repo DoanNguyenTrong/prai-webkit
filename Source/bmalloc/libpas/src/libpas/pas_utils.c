@@ -25,8 +25,6 @@
 
 #include "pas_config.h"
 
-#if LIBPAS_ENABLED
-
 #include "pas_utils.h"
 
 #include "pas_log.h"
@@ -67,29 +65,9 @@
 #define CRASH_GPR5 "x22"
 #define CRASH_GPR6 "x23"
 
-#elif PAS_ARM32
-
-#define PAS_FATAL_CRASH_INST "bkpt #0"
-
-#define CRASH_GPR0 "r4"
-#define CRASH_GPR1 "r5"
-#define CRASH_GPR2 "r6"
-#define CRASH_GPR3 "r8"
-#define CRASH_GPR4 "r9"
-#define CRASH_GPR5 "r10"
-#define CRASH_GPR6 "r11"
-
 #endif
 
-#if defined(PAS_BMALLOC) && PAS_BMALLOC
-#if defined(__has_include)
-#if __has_include(<WebKitAdditions/pas_utils_additions.c>) && !PAS_ENABLE_TESTING
-#include <WebKitAdditions/pas_utils_additions.c>
-#endif // __has_include(<WebKitAdditions/pas_utils_additions.c>) && !PAS_ENABLE_TESTING
-#endif // defined(__has_include)
-#endif // defined(PAS_BMALLOC) && PAS_BMALLOC
-
-#if PAS_X86_64 || PAS_ARM64 || PAS_ARM32
+#if PAS_X86_64 || PAS_ARM64
 
 #if (PAS_OS(DARWIN) || PAS_OS(LINUX)) && PAS_VA_OPT_SUPPORTED
 
@@ -283,5 +261,3 @@ void pas_set_reallocation_did_fail_callback(void (*callback)(const char* reason,
 {
     reallocation_did_fail_callback = callback;
 }
-
-#endif /* LIBPAS_ENABLED */

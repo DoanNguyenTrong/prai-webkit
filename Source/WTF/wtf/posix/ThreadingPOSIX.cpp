@@ -281,7 +281,7 @@ dispatch_qos_class_t Thread::dispatchQOSClass(QOS qos)
 #endif
 
 #if HAVE(SCHEDULING_POLICIES)
-static int NODELETE schedPolicy(Thread::SchedulingPolicy schedulingPolicy)
+NODELETE static int schedPolicy(Thread::SchedulingPolicy schedulingPolicy)
 {
     switch (schedulingPolicy) {
     case Thread::SchedulingPolicy::FIFO:
@@ -324,6 +324,32 @@ struct SchedulingAttributes {
 // The kernel's utilization scale, on which 1024 means a fully utilized CPU.
 static constexpr uint32_t s_utilizationScale = 1024;
 
+static bool canSetNegativeNiceLevel()
+{
+    errno = 0;
+    int niceLevel = getpriority(PRIO_PROCESS, 0);
+    if (errno || niceLevel <= -20)
+        return false;
+    if (setpriority(PRIO_PROCESS, 0, std::min(niceLevel, 0) - 1))
+        return false;
+    setpriority(PRIO_PROCESS, 0, niceLevel);
+    return true;
+}
+
+bool Thread::mayLowerNiceLevelToZero()
+{
+    struct rlimit limit;
+    if (!getrlimit(RLIMIT_NICE, &limit) && (limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur >= 20))
+        return true;
+
+    static std::once_flag onceFlag;
+    static bool isPrivileged;
+    std::call_once(onceFlag, [] {
+        isPrivileged = canSetNegativeNiceLevel();
+    });
+    return isPrivileged;
+}
+
 static SchedulingAttributes schedulingAttributesForQOS(Thread::QOS qos)
 {
     switch (qos) {
@@ -333,18 +359,23 @@ static SchedulingAttributes schedulingAttributesForQOS(Thread::QOS qos)
     case Thread::QOS::Default:
         return { SCHED_OTHER, 0, s_utilizationScale * 20 / 100 };
     case Thread::QOS::Utility:
-        return { SCHED_BATCH, 10, 0 };
+        // Unprivileged threads cannot go back from nice 10 to 0.
+        return { SCHED_BATCH, Thread::mayLowerNiceLevelToZero() ? 10 : 0, 0 };
     case Thread::QOS::Background:
         return { SCHED_IDLE, 19, 0 };
     }
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-static void logSchedulingAttributesFailure(ThreadIdentifier id)
+static void logSchedulingAttributesFailure(ThreadIdentifier id, int error)
 {
     // A thread that exited before its attributes were applied is expected, not a failure.
-    if (errno != ESRCH)
-        RELEASE_LOG_ERROR(Threading, "Failed to apply scheduling attributes to thread %d: %s", id, safeStrerror(errno).data());
+    if (error == ESRCH)
+        return;
+
+    static std::atomic<bool> reported { false };
+    if (!reported.exchange(true, std::memory_order_relaxed))
+        RELEASE_LOG_WITH_LEVEL(Threading, WTFLogLevel::Info, "Failed to apply scheduling attributes to thread %d: %s", id, safeStrerror(error));
     UNUSED_PARAM(id);
 }
 #endif
@@ -372,7 +403,7 @@ bool Thread::establishHandle(NewThreadContext& context, StackAllocationSpecifica
         int result = pthread_attr_setstack(&attr, bounds.data(), bounds.size_bytes());
         if (result) {
             LOG_ERROR("Failed to set custom stack at %p size %zu: %s",
-                bounds.data(), bounds.size_bytes(), safeStrerror(result).data());
+                bounds.data(), bounds.size_bytes(), safeStrerror(result));
             pthread_attr_destroy(&attr);
             return false;
         } } break;
@@ -412,8 +443,12 @@ void Thread::updateSchedulingAttributes(SchedulingState state) const
     schedAttr.flags = SCHED_FLAG_RESET_ON_FORK;
     schedAttr.nice = attributes.niceLevel;
 
+    int error = 0;
     auto setAttributes = [&] {
-        return !syscall(SYS_sched_setattr, m_id, &schedAttr, 0);
+        if (!syscall(SYS_sched_setattr, m_id, &schedAttr, 0))
+            return true;
+        error = errno;
+        return false;
     };
 
     if (utilizationClampSupported.load(std::memory_order_relaxed)) {
@@ -425,25 +460,27 @@ void Thread::updateSchedulingAttributes(SchedulingState state) const
         // Did we fail because uclamp was rejected?
         schedAttr.flags = SCHED_FLAG_RESET_ON_FORK;
         schedAttr.utilMin = 0;
+        int clampError = error;
         if (!setAttributes()) {
             // No
-            logSchedulingAttributesFailure(m_id);
+            logSchedulingAttributesFailure(m_id, error);
             return;
         }
 
         // Yes, don't try uclamp again.
         if (utilizationClampSupported.exchange(false, std::memory_order_relaxed))
-            RELEASE_LOG_WITH_LEVEL(Threading, WTFLogLevel::Info, "Utilization clamping is unavailable, scheduling every thread without it: %s", safeStrerror(errno).data());
+            RELEASE_LOG_WITH_LEVEL(Threading, WTFLogLevel::Info, "Utilization clamping is unavailable, scheduling every thread without it: %s", safeStrerror(clampError));
+        UNUSED_VARIABLE(clampError);
         return;
     }
 
     if (!setAttributes())
-        logSchedulingAttributesFailure(m_id);
+        logSchedulingAttributesFailure(m_id, error);
 #else
     struct sched_param param = { };
     if (sched_setscheduler(m_id, attributes.policy | SCHED_RESET_ON_FORK, &param)
         || setpriority(PRIO_PROCESS, m_id, attributes.niceLevel))
-        logSchedulingAttributesFailure(m_id);
+        logSchedulingAttributesFailure(m_id, errno);
 #endif // HAVE(SCHED_SETATTR)
 #else
     UNUSED_PARAM(state);
@@ -547,7 +584,7 @@ void Thread::detach()
         didBecomeDetached();
 }
 
-Thread& Thread::initializeCurrentTLS()
+SUPPRESS_NODELETE Thread& Thread::initializeCurrentTLS()
 {
     // Not a WTF-created thread, Thread is not established yet.
     WTF::initialize();
@@ -572,7 +609,7 @@ bool Thread::signal(int signalNumber)
     return !errNo; // A 0 errNo means success.
 }
 
-auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspendError>
+auto Thread::suspend(const ThreadSuspendLocker&) -> std::expected<void, PlatformSuspendError>
 {
     RELEASE_ASSERT_WITH_MESSAGE(this != &Thread::currentSingleton(), "We do not support suspending the current thread itself.");
 #if OS(DARWIN)
@@ -632,7 +669,7 @@ struct ThreadStateMetadata {
     thread_state_flavor_t flavor;
 };
 
-static ThreadStateMetadata NODELETE threadStateMetadata()
+NODELETE static ThreadStateMetadata threadStateMetadata()
 {
 #if CPU(X86)
     unsigned userCount = sizeof(PlatformRegisters) / sizeof(int);
@@ -674,6 +711,51 @@ size_t Thread::getRegisters(const ThreadSuspendLocker&, PlatformRegisters& regis
     ASSERT(m_platformRegisters);
     registers = *m_platformRegisters;
     return sizeof(PlatformRegisters);
+#endif
+}
+
+void Thread::barrierInstructionCache()
+{
+#if CPU(X86_64)
+    // x86-64 has a coherent instruction cache: instruction fetches on every core observe stores to
+    // code without any explicit synchronization, so there is nothing to publish.
+    return;
+#else
+    RELEASE_ASSERT_WITH_MESSAGE(this != &Thread::currentSingleton(), "We do not support synchronizing the current thread itself.");
+    // Every mechanism below synchronizes the core the target thread is running on at the time. It is
+    // therefore only sufficient because the kernel is responsible for instruction-cache maintenance
+    // when it migrates a thread to another core; nothing here can cover a core the thread has not run
+    // on yet.
+#if OS(DARWIN) && CPU(ARM64)
+    // Reading a thread's register state forces it through a context-synchronizing kernel round-trip
+    // (the ERET on the way back to user code is an ISB), so it re-fetches modified instructions
+    // without taking the thread-suspend lock. thread_get_state's count is an in/out argument, so
+    // restore the buffer capacity before each attempt.
+    auto metadata = threadStateMetadata();
+    const unsigned stateCapacity = metadata.userCount;
+    PlatformRegisters registers;
+    kern_return_t result;
+    do {
+        metadata.userCount = stateCapacity;
+        result = thread_get_state(m_platformThread, metadata.flavor, (thread_state_t)&registers, &metadata.userCount);
+    } while (result == KERN_ABORTED);
+    ASSERT(result == KERN_SUCCESS);
+#elif CPU(RISCV64)
+    // Not implemented on RISC-V, which means the wasm JITs cannot publish code there. Instruction
+    // fetch coherence on RISC-V requires FENCE.I to execute on the hart that will run the modified
+    // code, and neither suspend/resume nor returning from a signal is architecturally guaranteed to
+    // imply one. Publishing needs an explicit remote fence — on Linux,
+    // membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE) — rather than the mechanism below.
+    // Failing loudly is preferable to silently letting a hart execute stale instructions.
+    RELEASE_ASSERT_NOT_REACHED();
+#else
+    // Suspending and then resuming the thread makes the OS run a context-synchronizing exception
+    // return on it as it resumes, so it re-fetches modified instructions.
+    ThreadSuspendLocker locker;
+    if (!suspend(locker))
+        return;
+    resume(locker);
+#endif
 #endif
 }
 
@@ -727,7 +809,7 @@ void Thread::destructTLS(void* data)
     _pthread_setspecific_direct(WTF_THREAD_DATA_KEY, thread);
     pthread_key_init_np(WTF_THREAD_DATA_KEY, &destructTLS);
 #endif
-    // Destructor of ClientData can rely on Thread::currentSingleton() (e.g. AtomStringTable).
+    // Destructor of ClientData can rely on Thread::currentSingleton().
     // We destroy it after re-setting Thread::currentSingleton() so that we can ensure destruction
     // can still access to it.
     thread->m_clientData = nullptr;

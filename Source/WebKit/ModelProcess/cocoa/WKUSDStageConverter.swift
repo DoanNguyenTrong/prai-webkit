@@ -21,6 +21,7 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import CoreGraphics
 import Foundation
 import os
 
@@ -28,30 +29,30 @@ import os
 
 import WebKit_Internal
 
-#if canImport(_USDKit_RealityKit)
+#if canImport(USDKit)
 
-// FIXME: radar://141774327
-@_weakLinked @_spi(Eryx) import _USDKit_RealityKit
+@_weakLinked import USDKit
+import UniformTypeIdentifiers
 
-extension Logger {
+extension os.Logger {
     fileprivate static let usdStageConverter = Logger(subsystem: "com.apple.WebKit", category: "USDStageConverter")
 }
 
 @objc
 @implementation
 extension WKUSDStageConverter {
-    @objc(convert:)
-    class func convert(_ data: Data) -> Data? {
-        let stage: UsdStage
+    @objc(convert:mimeType:surfaceColor:)
+    class func convert(_ data: Data, mimeType: String, surfaceColor: CGColor?) -> Data? {
+        let stage: USDStage
         do {
-            stage = try UsdStage.open(buffer: data)
+            stage = try USDStage(modelData: data, mimeType: mimeType, surfaceColor: surfaceColor)
         } catch {
             Logger.usdStageConverter.error("WKUSDStageConverter: Failed to open stage: \(error)")
             return nil
         }
         do {
             // FIXME: radar://141774327
-            return try stage.export(options: .preferSmallMeshFiles)
+            return try stage.exportPackage(options: .preferSmallMeshFiles)
         } catch {
             Logger.usdStageConverter.error("WKUSDStageConverter: Failed to export to USDZ: \(error)")
             return nil
@@ -64,12 +65,12 @@ extension WKUSDStageConverter {
 @objc
 @implementation
 extension WKUSDStageConverter {
-    @objc(convert:)
-    class func convert(_ data: Data) -> Data? {
+    @objc(convert:mimeType:surfaceColor:)
+    class func convert(_ data: Data, mimeType: String, surfaceColor: CGColor?) -> Data? {
         nil
     }
 }
 
-#endif // canImport(_USDKit_RealityKit)
+#endif // canImport(USDKit)
 
 #endif // ENABLE_MODEL_PROCESS

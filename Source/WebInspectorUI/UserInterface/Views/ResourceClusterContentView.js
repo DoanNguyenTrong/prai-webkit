@@ -31,8 +31,10 @@ WI.ResourceClusterContentView = class ResourceClusterContentView extends WI.Clus
 
         this._resource = resource;
         this._resource.addEventListener(WI.Resource.Event.TypeDidChange, this._resourceTypeDidChange, this);
+        this._resource.addEventListener(WI.Resource.Event.MIMETypeDidChange, this._resourceTypeDidChange, this);
         this._resource.addEventListener(WI.Resource.Event.LoadingDidFinish, this._resourceLoadingDidFinish, this);
         this._disableDropZone = disableDropZone || false;
+        this._pendingRestoreFromCookie = null;
 
         this._responsePathComponent = this._createPathComponent({
             displayName: WI.UIString("Response"),
@@ -82,7 +84,14 @@ WI.ResourceClusterContentView = class ResourceClusterContentView extends WI.Clus
             contentViewIdentifier = this._getPreferredContentViewIdentifier();
         }
 
+        // An explicit request to show a specific content view made while waiting (e.g. `showRequest()`) takes precedence.
+        let restoreToken = Symbol("restore-from-cookie");
+        this._pendingRestoreFromCookie = restoreToken;
+
         this._enableCustomResponseContentViewsPromise.then(() => {
+            if (this._pendingRestoreFromCookie !== restoreToken)
+                return;
+
             let textRangeToSelect = null;
             if (!isNaN(cookie.startLine) && !isNaN(cookie.startColumn) && !isNaN(cookie.endLine) && !isNaN(cookie.endColumn))
                 textRangeToSelect = new WI.TextRange(cookie.startLine, cookie.startColumn, cookie.endLine, cookie.endColumn);
@@ -113,11 +122,15 @@ WI.ResourceClusterContentView = class ResourceClusterContentView extends WI.Clus
 
     showRequest()
     {
+        this._pendingRestoreFromCookie = null;
+
         return this._showContentViewForIdentifier(ResourceClusterContentView.Identifier.Request);
     }
 
     showResponse()
     {
+        this._pendingRestoreFromCookie = null;
+
         return this._showContentViewForIdentifier(ResourceClusterContentView.Identifier.Response);
     }
 
@@ -249,6 +262,8 @@ WI.ResourceClusterContentView = class ResourceClusterContentView extends WI.Clus
         case WI.Resource.Type.Document:
         case WI.Resource.Type.Script:
         case WI.Resource.Type.StyleSheet:
+            if (!WI.shouldTreatMIMETypeAsText(this._resource.mimeType))
+                return null;
             return new WI.TextResourceContentView(this._resource);
 
         case WI.Resource.Type.Image:
@@ -290,7 +305,7 @@ WI.ResourceClusterContentView = class ResourceClusterContentView extends WI.Clus
             return this._customResponseTextPathComponent;
         }
 
-        console.error("Unknown contentView", contentView);
+        console.assert(false, contentView);
         return null;
     }
 
@@ -321,13 +336,13 @@ WI.ResourceClusterContentView = class ResourceClusterContentView extends WI.Clus
             return ResourceClusterContentView.Identifier.ResponseText;
         }
 
-        console.error("Unknown contentView", contentView);
+        console.assert(false, contentView);
         return null;
     }
 
     _showContentViewForIdentifier(identifier, {saveAsPreference} = {})
     {
-        let contentViewToShow = null;
+        let contentViewToShow;
 
         // This is expected to fall through all the way to the `default`.
         switch (identifier) {
@@ -377,6 +392,8 @@ WI.ResourceClusterContentView = class ResourceClusterContentView extends WI.Clus
 
     _pathComponentSelected(event)
     {
+        this._pendingRestoreFromCookie = null;
+
         this._showContentViewForIdentifier(event.data.pathComponent.representedObject, {saveAsPreference: true});
     }
 

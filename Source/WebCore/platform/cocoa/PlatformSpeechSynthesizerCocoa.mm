@@ -142,6 +142,10 @@ static float getAVSpeechUtteranceMaximumSpeechRate()
     if (!m_synthesizer) {
         lazyInitialize(m_synthesizer, adoptNS([PAL::allocAVSpeechSynthesizerInstance() init]));
         [m_synthesizer setDelegate:self];
+#if PLATFORM(IOS)
+        // Speak on a separate, mixable audio session so speech doesn't interrupt media capture or playback.
+        [m_synthesizer setUsesApplicationAudioSession:NO];
+#endif
     }
     
     // Choose the best voice, by first looking at the utterance voice, then the utterance language,
@@ -163,7 +167,7 @@ static float getAVSpeechUtteranceMaximumSpeechRate()
     if (!avVoice)
         avVoice = [PAL::getAVSpeechSynthesisVoiceClassSingleton() voiceWithLanguage:voiceLanguage.get()];
 
-    RetainPtr<AVSpeechUtterance> avUtterance = [PAL::getAVSpeechUtteranceClassSingleton() speechUtteranceWithString:utterance->text().createNSString().get()];
+    RetainPtr avUtterance = checked_objc_cast<AVSpeechUtterance>([PAL::getAVSpeechUtteranceClassSingleton() speechUtteranceWithString:utterance->text().createNSString().get()]);
 
     [avUtterance setRate:[self mapSpeechRateToPlatformRate:utterance->rate()]];
     [avUtterance setVolume:utterance->volume()];
@@ -389,7 +393,7 @@ void PlatformSpeechSynthesizer::resume()
 void PlatformSpeechSynthesizer::speak(RefPtr<PlatformSpeechSynthesisUtterance>&& utterance)
 {
     if (!m_platformSpeechWrapper)
-        m_platformSpeechWrapper = adoptNS([[WebSpeechSynthesisWrapper alloc] initWithSpeechSynthesizer:this]);
+        lazyInitialize(m_platformSpeechWrapper, adoptNS([[WebSpeechSynthesisWrapper alloc] initWithSpeechSynthesizer:this]));
 
     [m_platformSpeechWrapper speakUtterance:utterance.get()];
 }

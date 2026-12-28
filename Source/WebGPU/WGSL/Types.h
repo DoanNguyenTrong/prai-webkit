@@ -26,6 +26,7 @@
 #pragma once
 
 #include "ASTForward.h"
+#include "ASTStructure.h"
 #include "CompilationMessage.h"
 #include "WGSLEnums.h"
 #include <array>
@@ -72,7 +73,7 @@ namespace Types {
     f(Void, "void") \
     f(Bool, "bool") \
     f(Sampler, "sampler") \
-    f(SamplerComparison, "sampler_comparion") \
+    f(SamplerComparison, "sampler_comparison") \
     f(TextureExternal, "texture_external") \
     f(AccessMode, "access_mode") \
     f(TexelFormat, "texel_format") \
@@ -157,7 +158,7 @@ struct Array {
 
 struct Struct {
     AST::Structure& structure;
-    HashMap<String, const Type*> fields { };
+    HashMap<RefPtr<StringImpl>, const Type*> fields { };
 };
 
 struct PrimitiveStruct {
@@ -208,7 +209,7 @@ public:
         AtomicCompareExchangeResult::map,
     });
 
-    String name;
+    ASCIILiteral name;
     Kind kind;
     FixedVector<const Type*> values;
 };
@@ -217,6 +218,8 @@ struct Function {
     WTF::Vector<const Type*> parameters;
     const Type* result;
     bool mustUse;
+    // An entry point may not be the target of a function call.
+    bool isEntryPoint;
 };
 
 struct Reference {
@@ -236,9 +239,18 @@ struct Atomic {
     const Type* element;
 };
 
+struct Buffer {
+    using Size = Variant<std::monostate, unsigned, AST::Expression*>;
+    Size size;
+
+    bool isUnsized() const { return std::holds_alternative<std::monostate>(size); }
+    bool isCreationFixed() const { return std::holds_alternative<unsigned>(size); }
+    bool isOverrideSized() const { return std::holds_alternative<AST::Expression*>(size); }
+};
+
 struct TypeConstructor {
     ASCIILiteral name;
-    std::function<Result<const Type*>(AST::ElaboratedTypeExpression&)> construct;
+    std::function<Result<const Type*>(TypeChecker&, AST::ElaboratedTypeExpression&)> construct;
 };
 
 } // namespace Types
@@ -257,6 +269,7 @@ struct Type : public Variant<
     Types::Reference,
     Types::Pointer,
     Types::Atomic,
+    Types::Buffer,
     Types::TypeConstructor
 > {
     using Variant<
@@ -273,10 +286,11 @@ struct Type : public Variant<
         Types::Reference,
         Types::Pointer,
         Types::Atomic,
+        Types::Buffer,
         Types::TypeConstructor
         >::variant;
     void dump(PrintStream&) const;
-    String toString() const;
+    RefPtr<StringImpl> toString() const;
     unsigned size() const;
     std::optional<unsigned> maybeSize() const;
     unsigned alignment() const;
@@ -288,6 +302,10 @@ struct Type : public Variant<
     bool hasCreationFixedFootprint() const;
     bool containsRuntimeArray() const;
     bool containsOverrideArray() const;
+    bool containsOverrideBuffer() const;
+    bool containsArray() const;
+    bool containsAtomic() const;
+    uint64_t minBufferViewSize() const;
     bool isSampler() const;
     bool isTexture() const;
 };
@@ -297,7 +315,7 @@ ConversionRank conversionRank(const Type* from, const Type* to);
 
 bool isPrimitive(const Type*, Types::Primitive::Kind);
 bool isPrimitiveReference(const Type*, Types::Primitive::Kind);
-const Type* NODELETE shaderTypeForTexelFormat(TexelFormat, const TypeStore&);
+NODELETE const Type* shaderTypeForTexelFormat(TexelFormat, const TypeStore&);
 
 } // namespace WGSL
 
@@ -310,8 +328,8 @@ public:
     {
     }
 
-    unsigned length() const { return m_string.length(); }
-    bool is8Bit() const { return m_string.is8Bit(); }
+    unsigned length() const { return WTF::length(m_string); }
+    bool is8Bit() const { return WTF::is8Bit(m_string); }
     template<typename CharacterType>
     void writeTo(std::span<CharacterType> destination) const
     {
@@ -320,7 +338,7 @@ public:
     }
 
 private:
-    String const m_string;
+    RefPtr<StringImpl> const m_string;
 };
 
 } // namespace WTF

@@ -77,19 +77,18 @@ std::pair<bool, Vector<Ref<AudioSampleDataSource>>> IncomingAudioMediaStreamTrac
     return std::make_pair(shouldStart, copyToVector(mixer.sources));
 }
 
-void IncomingAudioMediaStreamTrackRendererUnit::addSource(const String& identifier, Ref<AudioSampleDataSource>&& source)
+void IncomingAudioMediaStreamTrackRendererUnit::addSource(const String& identifier, Ref<AudioSampleDataSource>&& sourceMoveIn)
 {
-    AudioMediaStreamTrackRendererUnit::singleton().setLastDeviceUsed(identifier);
-
+    Ref source = WTF::move(sourceMoveIn);
     String deviceID = AudioMediaStreamTrackRendererUnit::supportsPerDeviceRendering() ? identifier : AudioMediaStreamTrackRenderer::defaultDeviceID();
 
 #if !RELEASE_LOG_DISABLED
     protect(source->logger())->logAlways(LogWebRTC, "IncomingAudioMediaStreamTrackRendererUnit::addSource ", source->logIdentifier());
 #endif
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
 #if !RELEASE_LOG_DISABLED
         if (!m_logger)
-            m_logger = source->logger();
+            lazyInitialize(m_logger, Ref { source->logger() });
 #endif
 
     auto sourceOutputDescription = source->outputDescription();
@@ -102,7 +101,7 @@ void IncomingAudioMediaStreamTrackRendererUnit::addSource(const String& identifi
     bool shouldStart = result.first;
     auto newSources = WTF::move(result.second);
 
-    postTask([this, newSources = WTF::move(newSources), shouldStart, deviceID = deviceID.isolatedCopy(), outputDescription]() mutable {
+    postTask([this, protectedThis = Ref { *this }, newSources = WTF::move(newSources), shouldStart, deviceID = String { deviceID }, outputDescription] mutable {
         assertIsCurrent(m_queue.get());
 
         m_renderMixers.ensure(deviceID, [] { return RenderMixer { }; }).iterator->value.inputSources = WTF::move(newSources);
@@ -123,7 +122,7 @@ void IncomingAudioMediaStreamTrackRendererUnit::addSource(const String& identifi
 
         m_renderMixers.ensure(deviceID, [] { return RenderMixer { }; }).iterator->value.mixedSource = mixedSource.ptr();
 
-        callOnMainThread([protectedThis = Ref { *this }, source = WTF::move(mixedSource), deviceID = deviceID.isolatedCopy()]() mutable {
+        callOnMainThread([protectedThis = Ref { *this }, source = WTF::move(mixedSource), deviceID = String { deviceID }] mutable {
             assertIsMainThread();
 
             auto& mixer = protectedThis->m_mixers.ensure(deviceID, [] { return Mixer { }; }).iterator->value;
@@ -154,20 +153,20 @@ void IncomingAudioMediaStreamTrackRendererUnit::removeSource(const String& ident
 #if !RELEASE_LOG_DISABLED
     protect(source.logger())->logAlways(LogWebRTC, "IncomingAudioMediaStreamTrackRendererUnit::removeSource ", source.logIdentifier());
 #endif
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
 
     auto result = removeSourceFromMixer(deviceID, source);
     bool shouldStop = result.first;
     auto newSources = WTF::move(result.second);
 
-    postTask([this, newSources = WTF::move(newSources), shouldStop, deviceID = deviceID.isolatedCopy()]() mutable {
+    postTask([this, protectedThis = Ref { *this }, newSources = WTF::move(newSources), shouldStop, deviceID = String { deviceID }] mutable {
         assertIsCurrent(m_queue.get());
 
         m_renderMixers.ensure(deviceID, [] { return RenderMixer { }; }).iterator->value.inputSources = WTF::move(newSources);
         if (!shouldStop)
             return;
 
-        callOnMainThread([protectedThis = Ref { *this }, deviceID = deviceID.isolatedCopy()]() mutable {
+        callOnMainThread([protectedThis = Ref { *this }, deviceID = String { deviceID }] mutable {
             assertIsMainThread();
 
             auto& mixer = protectedThis->m_mixers.ensure(deviceID, [] { return Mixer { }; }).iterator->value;
@@ -189,7 +188,7 @@ void IncomingAudioMediaStreamTrackRendererUnit::start(Mixer& mixer)
 void IncomingAudioMediaStreamTrackRendererUnit::stop(Mixer& mixer)
 {
     RELEASE_LOG(WebRTC, "IncomingAudioMediaStreamTrackRendererUnit::stop");
-    ASSERT(isMainThread());
+    RELEASE_ASSERT(isMainThread());
 
     AudioMediaStreamTrackRendererUnit::singleton().removeSource(mixer.deviceID, protect(*mixer.registeredMixedSource));
     mixer.registeredMixedSource = nullptr;
@@ -206,7 +205,7 @@ void IncomingAudioMediaStreamTrackRendererUnit::postTask(Function<void()>&& call
 void IncomingAudioMediaStreamTrackRendererUnit::newAudioChunkPushed(uint64_t currentAudioSampleCount)
 {
     DisableMallocRestrictionsForCurrentThreadScope disableMallocRestrictions;
-    postTask([this, currentAudioSampleCount] {
+    postTask([this, protectedThis = Ref { *this }, currentAudioSampleCount] {
         renderAudioChunk(currentAudioSampleCount);
     });
 }
@@ -220,7 +219,7 @@ void IncomingAudioMediaStreamTrackRendererUnit::renderAudioChunk(uint64_t curren
     for (auto& renderMixer : m_renderMixers.values()) {
         // Mix all sources.
         bool hasCopiedData = false;
-        for (auto& source : renderMixer.inputSources) {
+        for (Ref source : renderMixer.inputSources) {
             if (source->pullAvailableSampleChunk(*m_audioBufferList, m_sampleCount, timeStamp, hasCopiedData ? AudioSampleDataSource::Mix : AudioSampleDataSource::Copy))
                 hasCopiedData = true;
         }

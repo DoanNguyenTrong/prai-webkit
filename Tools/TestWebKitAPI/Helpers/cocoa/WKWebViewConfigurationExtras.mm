@@ -28,7 +28,12 @@
 
 #import "Helpers/PlatformUtilities.h"
 #import <WebKit/WKProcessPoolPrivate.h>
+#import <WebKit/WKRetainPtr.h>
+#import <WebKit/WKStringCF.h>
+#import <WebKit/WKWebsiteDataStoreConfigurationRef.h>
+#import <WebKit/WKWebsiteDataStorePrivate.h>
 #import <WebKit/_WKProcessPoolConfiguration.h>
+#import <WebKit/_WKWebsiteDataStoreConfiguration.h>
 #import <wtf/RetainPtr.h>
 
 @implementation WKWebViewConfiguration (TestWebKitAPIExtras)
@@ -41,7 +46,7 @@
 + (instancetype)_test_configurationWithTestPlugInClassName:(NSString *)className configureJSCForTesting:(BOOL)value
 {
     RetainPtr processPoolConfiguration = adoptNS([[_WKProcessPoolConfiguration alloc] init]);
-    [processPoolConfiguration setInjectedBundleURL:[[NSBundle mainBundle] URLForResource:@"TestWebKitAPI" withExtension:@"wkbundle"]];
+    [processPoolConfiguration setInjectedBundleURL:TestWebKitAPI::Util::testPlugInBundleURL()];
     [processPoolConfiguration setConfigureJSCForTesting:value];
     
     RetainPtr processPool = adoptNS([[WKProcessPool alloc] _initWithConfiguration:processPoolConfiguration.get()]);
@@ -49,6 +54,16 @@
 
     RetainPtr webViewConfiguration = adoptNS([[WKWebViewConfiguration alloc] init]);
     [webViewConfiguration setProcessPool:processPool.get()];
+
+    return webViewConfiguration.autorelease();
+}
+
++ (instancetype)_test_configurationWithWebsiteDataStoreConfiguration:(_WKWebsiteDataStoreConfiguration *)storeConfiguration ipAddressSpaceOverrides:(NSString *)overrides
+{
+    WKWebsiteDataStoreConfigurationSetIPAddressSpaceOverridesForTesting((__bridge WKWebsiteDataStoreConfigurationRef)storeConfiguration, adoptWK(WKStringCreateWithCFString((__bridge CFStringRef)overrides)).get());
+
+    RetainPtr webViewConfiguration = adoptNS([[WKWebViewConfiguration alloc] init]);
+    [webViewConfiguration setWebsiteDataStore:[WKWebsiteDataStore _storeWithConfiguration:storeConfiguration]];
 
     return webViewConfiguration.autorelease();
 }

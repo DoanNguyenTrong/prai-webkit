@@ -53,7 +53,7 @@ JSCallbackData::JSCallbackData(JSC::JSObject* callback, JSDOMGlobalObject* globa
 JSCallbackData::~JSCallbackData()
 {
 #if !PLATFORM(IOS_FAMILY)
-    ASSERT(m_threadID == currentThreadID());
+    ASSERT_WITH_SECURITY_IMPLICATION(m_threadID == currentThreadID());
 #endif
 }
 
@@ -118,7 +118,7 @@ JSValue JSCallbackData::invokeCallback(JSDOMGlobalObject& globalObject, JSObject
 
         callData = JSC::getCallData(function);
         if (callData.type == CallData::Type::None) {
-            returnedException = JSC::Exception::create(vm, createTypeError(lexicalGlobalObject, makeString('\'', String(functionName.uid()), "' property of callback interface should be callable"_s)));
+            returnedException = JSC::Exception::create(vm, createTypeError(lexicalGlobalObject, makeString('\'', String(functionName.uid()), "' property of callback interface should be callable"_s).impl()));
             return JSValue();
         }
 

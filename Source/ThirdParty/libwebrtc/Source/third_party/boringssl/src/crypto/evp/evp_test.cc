@@ -31,28 +31,47 @@
 #include <openssl/bn.h>
 #include <openssl/bytestring.h>
 #include <openssl/crypto.h>
+#include <openssl/curve25519.h>
 #include <openssl/dh.h>
 #include <openssl/digest.h>
 #include <openssl/dsa.h>
 #include <openssl/ec.h>
 #include <openssl/err.h>
+#include <openssl/hpke.h>
 #include <openssl/mlkem.h>
 #include <openssl/obj.h>
 #include <openssl/rsa.h>
+#include <openssl/sha.h>
 #include <openssl/xwing.h>
 
+#include "../bytestring/internal.h"
 #include "../test/der_trailing_data.h"
 #include "../test/file_test.h"
 #include "../test/test_util.h"
 #include "../test/wycheproof_util.h"
 
+
 BSSL_NAMESPACE_BEGIN
 namespace {
-// evp_test dispatches between multiple test types. PublicKey and PrivateKey
-// tests take a key name parameter and key information. If the test is
-// successful, the key is saved under that key name. Decrypt, Sign, and Verify
-// tests take a previously imported key name as parameter and test their
-// respective operations.
+
+// Each test in evp_test tests a different operation, based on the type of the
+// first attribute.
+//
+// A test of type "Key" tests key import and takes both key name parameter and
+// key information. The key information describes the key and activate the many
+// APIs we have for importing and exporting keys. These APIs are all expected to
+// import equivalent keys, except that some may or may not have the private half
+// available. If the test is successful, the key is saved in a "key set" under
+// the key name.
+//
+// Tests for individual operations, such as "Decrypt" or "Sign", may reference a
+// previously imported key as parameter. By default, the test will run with all
+// keys in the key set. A "/PublicOnly" suffix on the key name will limit to
+// only those without the private half. A "/Private" suffix will limit to only
+// those with the private half.
+//
+// A test that is expected to fail should have an "Error" attribute specifying
+// the expected error.
 
 const EVP_MD *GetDigest(std::string_view name) {
   if (name == "MD5") {
@@ -97,9 +116,7 @@ struct AlgorithmInfo {
 };
 
 const std::map<std::string, AlgorithmInfo> kAllAlgorithms = {
-    {"RSA",
-     {EVP_pkey_rsa(),
-      /*kem=*/nullptr, EVP_PKEY_RSA, true}},
+    {"RSA", {EVP_pkey_rsa(), /*kem=*/nullptr, EVP_PKEY_RSA, true}},
 
     {"RSA-PSS-SHA-256",
      {EVP_pkey_rsa_pss_sha256(), /*kem=*/nullptr, EVP_PKEY_RSA_PSS, false}},
@@ -133,11 +150,251 @@ const std::map<std::string, AlgorithmInfo> kAllAlgorithms = {
       true}},
 
     {"X-Wing", {EVP_pkey_xwing(), EVP_kem_xwing(), EVP_PKEY_XWING, false}},
+
+    {"SLH-DSA-SHA2-128s",
+     {EVP_pkey_slh_dsa_sha2_128s(), /*kem=*/nullptr, EVP_PKEY_SLH_DSA_SHA2_128S,
+      false}},
+    {"SLH-DSA-SHAKE-256f",
+     {EVP_pkey_slh_dsa_shake_256f(), /*kem=*/nullptr,
+      EVP_PKEY_SLH_DSA_SHAKE_256F, false}},
+    {"HashSLH-DSA-SHA2-128s-with-SHA256",
+     {EVP_pkey_slh_dsa_sha2_128s_with_sha256(), /*kem=*/nullptr,
+      EVP_PKEY_SLH_DSA_SHA2_128S_WITH_SHA256, false}},
 };
 
-using KeyMap = std::map<std::string, bssl::UniquePtr<EVP_PKEY>>;
-
 enum class KeyRole { kPublic, kPrivate };
+
+struct SourceAndKey {
+  KeyRole role = KeyRole::kPublic;
+  std::string source;
+  UniquePtr<EVP_PKEY> pkey;
+};
+
+using KeySet = std::vector<SourceAndKey>;
+using KeyMap = std::map<std::string, KeySet, std::less<>>;
+
+enum class KeyRoleSelect { kAny, kPublicOnly, kPrivate };
+
+bool KeyRoleMatches(KeyRoleSelect select, KeyRole role) {
+  switch (select) {
+    case KeyRoleSelect::kAny:
+      return true;
+    case KeyRoleSelect::kPublicOnly:
+      return role == KeyRole::kPublic;
+    case KeyRoleSelect::kPrivate:
+      return role == KeyRole::kPrivate;
+  }
+  abort();
+}
+
+std::vector<const SourceAndKey *> FindKeys(
+    const KeyMap *key_map, std::string_view name,
+    std::optional<KeyRoleSelect> override_select = std::nullopt) {
+  KeyRoleSelect select = KeyRoleSelect::kAny;
+  size_t slash = name.find('/');
+  if (slash != std::string_view::npos) {
+    std::string_view select_str = name.substr(slash + 1);
+    name = name.substr(0, slash);
+    if (select_str == "PublicOnly") {
+      select = KeyRoleSelect::kPublicOnly;
+    } else if (select_str == "Private") {
+      select = KeyRoleSelect::kPrivate;
+    } else {
+      ADD_FAILURE() << "Unknown selector " << select_str;
+      return {};
+    }
+  }
+
+  select = override_select.value_or(select);
+
+  auto it = key_map->find(name);
+  if (it == key_map->end()) {
+    ADD_FAILURE() << "Could not find key " << name;
+    return {};
+  }
+
+  std::vector<const SourceAndKey *> keys;
+  for (const auto &key : it->second) {
+    if (KeyRoleMatches(select, key.role)) {
+      keys.push_back(&key);
+    }
+  }
+
+  if (keys.empty()) {
+    ADD_FAILURE() << "Could not find keys of matching type in " << name;
+    return {};
+  }
+
+  return keys;
+}
+
+bool ImportSPKIOrPKCS8WithAllAlgs(FileTest *t, KeySet *key_set,
+                                  KeyRole key_role, std::string_view attr) {
+  SCOPED_TRACE(attr);
+  if (!t->HasAttribute(attr)) {
+    return true;  // Nothing to import.
+  }
+  std::vector<uint8_t> input;
+  if (!t->GetBytes(&input, attr)) {
+    return false;
+  }
+  std::vector<const EVP_PKEY_ALG *> algs;
+  for (const auto &[name, info] : kAllAlgorithms) {
+    algs.push_back(info.alg);
+  }
+  auto parse_func = key_role == KeyRole::kPublic
+                        ? &EVP_PKEY_from_subject_public_key_info
+                        : &EVP_PKEY_from_private_key_info;
+  UniquePtr<EVP_PKEY> key(
+      parse_func(input.data(), input.size(), algs.data(), algs.size()));
+  if (key == nullptr) {
+    return false;
+  }
+  key_set->push_back(
+      {key_role, std::string(attr) + " - all algs", std::move(key)});
+
+  return true;
+}
+
+bool ImportSPKIOrPKCS8WithAlg(FileTest *t, KeySet *key_set, KeyRole key_role,
+                              const AlgorithmInfo &alg_info,
+                              std::string_view attr) {
+  SCOPED_TRACE(attr);
+  if (!t->HasAttribute(attr)) {
+    return true;  // Nothing to import.
+  }
+  std::vector<uint8_t> input;
+  if (!t->GetBytes(&input, attr)) {
+    return false;
+  }
+  auto parse_func = key_role == KeyRole::kPublic
+                        ? &EVP_PKEY_from_subject_public_key_info
+                        : &EVP_PKEY_from_private_key_info;
+  UniquePtr<EVP_PKEY> key(
+      parse_func(input.data(), input.size(), &alg_info.alg, 1));
+  if (key == nullptr) {
+    return false;
+  }
+  key_set->push_back(
+      {key_role, std::string(attr) + " - specified alg", std::move(key)});
+
+  // Test that the parsers reject trailing data.
+  bool ok =
+      TestDERTrailingData(input, [&](Span<const uint8_t> rewritten, size_t n) {
+        // We currently intentionally ignore trailing data in the outermost
+        // PKCS#8 PrivateKeyInfo element because we don't parse the attributes.
+        if (n == 0 && key_role == KeyRole::kPrivate) {
+          return;
+        }
+        SCOPED_TRACE(n);
+        UniquePtr<EVP_PKEY> parsed(
+            parse_func(rewritten.data(), rewritten.size(), &alg_info.alg, 1));
+        EXPECT_FALSE(parsed);
+        EXPECT_TRUE(ErrorsAreAndClear({{std::nullopt, std::nullopt}}));
+      });
+  EXPECT_TRUE(ok);
+
+  // Also parse with the default algorithms.
+  auto parse_default_func = key_role == KeyRole::kPublic
+                                ? &EVP_parse_public_key
+                                : &EVP_parse_private_key;
+  CBS cbs(input);
+  key.reset(parse_default_func(&cbs));
+  if (key == nullptr || CBS_len(&cbs) != 0) {
+    EXPECT_FALSE(alg_info.is_default);
+    if (alg_info.is_default) {
+      ERR_clear_error();
+    } else {
+      EXPECT_TRUE(
+          ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM}}));
+    }
+  } else {
+    EXPECT_TRUE(alg_info.is_default);
+    key_set->push_back({key_role, std::string(attr) + " - default algorithms",
+                        std::move(key)});
+  }
+
+  return true;
+}
+
+// Many parsing functions have a similar type signature.
+bool ImportWithAlgCommon(FileTest *t, KeySet *key_set, KeyRole key_role,
+                         std::string_view attr, const AlgorithmInfo &alg_info,
+                         EVP_PKEY *(*parse_func)(const EVP_PKEY_ALG *,
+                                                 const uint8_t *, size_t)) {
+  SCOPED_TRACE(attr);
+  if (!t->HasAttribute(attr) ||
+      t->HasAttribute("SkipImport" + std::string(attr))) {
+    return true;  // Nothing to import.
+  }
+  std::vector<uint8_t> input;
+  if (!t->GetBytes(&input, attr)) {
+    return false;
+  }
+  UniquePtr<EVP_PKEY> key(parse_func(alg_info.alg, input.data(), input.size()));
+  if (key == nullptr) {
+    return false;
+  }
+  key_set->push_back({key_role, std::string(attr), std::move(key)});
+  return true;
+}
+
+bool ImportRSAPublicParams(FileTest *t, KeySet *key_set,
+                           const AlgorithmInfo &alg_info) {
+  if (alg_info.pkey_id != EVP_PKEY_RSA || !t->HasAttribute("RSAParamN") ||
+      !t->HasAttribute("RSAParamE")) {
+    return true;  // Nothing to import.
+  }
+  UniquePtr<BIGNUM> n = HexToBIGNUM(t->GetAttributeOrDie("RSAParamN").c_str());
+  UniquePtr<BIGNUM> e = HexToBIGNUM(t->GetAttributeOrDie("RSAParamE").c_str());
+  if (n == nullptr || e == nullptr) {
+    return false;
+  }
+  UniquePtr<RSA> rsa(RSA_new_public_key(n.get(), e.get()));
+  UniquePtr<EVP_PKEY> key(EVP_PKEY_new());
+  if (rsa == nullptr || key == nullptr ||
+      !EVP_PKEY_set1_RSA(key.get(), rsa.get())) {
+    return false;
+  }
+  key_set->push_back({KeyRole::kPublic, "RSA public params", std::move(key)});
+  return true;
+}
+
+bool ImportRSAPrivateParams(FileTest *t, KeySet *key_set,
+                            const AlgorithmInfo &alg_info) {
+  if (alg_info.pkey_id != EVP_PKEY_RSA || !t->HasAttribute("RSAParamN") ||
+      !t->HasAttribute("RSAParamE") || !t->HasAttribute("RSAParamD") ||
+      !t->HasAttribute("RSAParamP") || !t->HasAttribute("RSAParamQ") ||
+      !t->HasAttribute("RSAParamDMP1") || !t->HasAttribute("RSAParamDMQ1") ||
+      !t->HasAttribute("RSAParamIQMP")) {
+    return true;  // Nothing to import.
+  }
+  UniquePtr<BIGNUM> n = HexToBIGNUM(t->GetAttributeOrDie("RSAParamN").c_str());
+  UniquePtr<BIGNUM> e = HexToBIGNUM(t->GetAttributeOrDie("RSAParamE").c_str());
+  UniquePtr<BIGNUM> d = HexToBIGNUM(t->GetAttributeOrDie("RSAParamD").c_str());
+  UniquePtr<BIGNUM> p = HexToBIGNUM(t->GetAttributeOrDie("RSAParamP").c_str());
+  UniquePtr<BIGNUM> q = HexToBIGNUM(t->GetAttributeOrDie("RSAParamQ").c_str());
+  UniquePtr<BIGNUM> dmp1 =
+      HexToBIGNUM(t->GetAttributeOrDie("RSAParamDMP1").c_str());
+  UniquePtr<BIGNUM> dmq1 =
+      HexToBIGNUM(t->GetAttributeOrDie("RSAParamDMQ1").c_str());
+  UniquePtr<BIGNUM> iqmp =
+      HexToBIGNUM(t->GetAttributeOrDie("RSAParamIQMP").c_str());
+  if (n == nullptr || e == nullptr || d == nullptr || p == nullptr ||
+      q == nullptr || dmp1 == nullptr || dmq1 == nullptr || iqmp == nullptr) {
+    return false;
+  }
+  UniquePtr<RSA> rsa(RSA_new_private_key(n.get(), e.get(), d.get(), p.get(),
+                                         q.get(), dmp1.get(), dmq1.get(),
+                                         iqmp.get()));
+  UniquePtr<EVP_PKEY> key(EVP_PKEY_new());
+  if (rsa == nullptr || key == nullptr ||
+      !EVP_PKEY_set1_RSA(key.get(), rsa.get())) {
+    return false;
+  }
+  key_set->push_back({KeyRole::kPrivate, "RSA private params", std::move(key)});
+  return true;
+}
 
 void CheckRSAParam(FileTest *t, std::string_view attr_name,
                    const EVP_PKEY *pkey,
@@ -161,12 +418,42 @@ void CheckRSAParam(FileTest *t, std::string_view attr_name,
   // not currently assert that we omit them.
 }
 
-bool CheckRawKey(FileTest *t, std::string_view attr_name, const EVP_PKEY *pkey,
+template <typename Marshal>
+bool CheckMarshalCBB(FileTest *t, std::string_view attr_name,
+                     KeyRoleSelect role_select, const SourceAndKey &key,
+                     Marshal marshal_func) {
+  SCOPED_TRACE(attr_name);
+  ScopedCBB cbb;
+  if (!CBB_init(cbb.get(), 0)) {
+    return false;
+  }
+  if (!t->HasAttribute(attr_name) || !KeyRoleMatches(role_select, key.role)) {
+    EXPECT_FALSE(marshal_func(cbb.get(), key.pkey.get()))
+        << "Marshaling key unexpectedly succeeded with "
+        << Bytes(CBBAsSpan(cbb.get()));
+    ERR_clear_error();
+    return true;
+  }
+  std::vector<uint8_t> expected;
+  if (!t->GetBytes(&expected, attr_name)) {
+    return false;
+  }
+  if (!marshal_func(cbb.get(), key.pkey.get())) {
+    return false;
+  }
+  EXPECT_EQ(Bytes(CBBAsSpan(cbb.get())), Bytes(expected));
+  return true;
+}
+
+bool CheckRawKey(FileTest *t, std::string_view attr_name,
+                 KeyRoleSelect role_select, const SourceAndKey &key,
                  int (*getter)(const EVP_PKEY *pkey, uint8_t *out,
                                size_t *out_len)) {
-  if (!t->HasAttribute(attr_name)) {
+  SCOPED_TRACE(attr_name);
+  if (!t->HasAttribute(attr_name) || !KeyRoleMatches(role_select, key.role)) {
     size_t len;
-    EXPECT_FALSE(getter(pkey, nullptr, &len));
+    EXPECT_FALSE(getter(key.pkey.get(), nullptr, &len));
+    ERR_clear_error();
     return true;
   }
 
@@ -177,12 +464,12 @@ bool CheckRawKey(FileTest *t, std::string_view attr_name, const EVP_PKEY *pkey,
 
   std::vector<uint8_t> raw;
   size_t len;
-  if (!getter(pkey, nullptr, &len)) {
+  if (!getter(key.pkey.get(), nullptr, &len)) {
     return false;
   }
   const size_t expected_len = len;
   raw.resize(len);
-  if (!getter(pkey, raw.data(), &len)) {
+  if (!getter(key.pkey.get(), raw.data(), &len)) {
     return false;
   }
   EXPECT_EQ(len, expected_len);
@@ -192,120 +479,44 @@ bool CheckRawKey(FileTest *t, std::string_view attr_name, const EVP_PKEY *pkey,
   // Short buffers should be rejected.
   raw.resize(expected_len - 1);
   len = raw.size();
-  EXPECT_FALSE(getter(pkey, raw.data(), &len));
+  EXPECT_FALSE(getter(key.pkey.get(), raw.data(), &len));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_BUFFER_TOO_SMALL}}));
 
   // Long buffer should be accepted and the proper length written out.
   raw.resize(expected_len + 1);
   len = raw.size();
-  EXPECT_TRUE(getter(pkey, raw.data(), &len));
+  EXPECT_TRUE(getter(key.pkey.get(), raw.data(), &len));
   EXPECT_EQ(len, expected_len);
   raw.resize(len);
   EXPECT_EQ(Bytes(raw), Bytes(expected));
   return true;
 }
 
-bool ImportRawKey(FileTest *t, KeyMap *key_map, KeyRole key_role,
-                  bool use_seed) {
-  auto parse_func = key_role == KeyRole::kPublic
-                        ? &EVP_PKEY_from_raw_public_key
-                        : (use_seed ? &EVP_PKEY_from_private_seed
-                                    : &EVP_PKEY_from_raw_private_key);
-  auto getter = key_role == KeyRole::kPublic
-                    ? &EVP_PKEY_get_raw_public_key
-                    : (use_seed ? &EVP_PKEY_get_private_seed
-                                : &EVP_PKEY_get_raw_private_key);
-  std::string alg_name;
-  if (!t->GetAttribute(&alg_name, "Algorithm")) {
-    return false;
-  }
-  const auto it = kAllAlgorithms.find(alg_name);
-  if (it == kAllAlgorithms.end()) {
-    ADD_FAILURE() << "Unknown algorithm: " << alg_name;
-    return false;
-  }
-  const AlgorithmInfo &alg_info = it->second;
+bool ImportKey(FileTest *t, KeyMap *key_map) {
+  // Fill in `key_set` with every import method we have that matches `t`.
+  KeySet key_set;
 
-  std::vector<uint8_t> input;
-  if (!t->GetBytes(&input, "Input")) {
-    return false;
-  }
-  UniquePtr<EVP_PKEY> pkey(
-      parse_func(alg_info.alg, input.data(), input.size()));
-  if (pkey == nullptr) {
-    return false;
-  }
-  if (!CheckRawKey(t, "Input", pkey.get(), getter)) {
-    return false;
-  }
-  // Ensure the other raw getters are consistent with the input.
-  if ((t->HasAttribute("RawPrivate") &&
-       !CheckRawKey(t, "RawPrivate", pkey.get(),
-                    EVP_PKEY_get_raw_private_key)) ||
-      (t->HasAttribute("RawPublic") &&
-       !CheckRawKey(t, "RawPublic", pkey.get(), EVP_PKEY_get_raw_public_key)) ||
-      (t->HasAttribute("PrivateSeed") &&
-       !CheckRawKey(t, "PrivateSeed", pkey.get(), EVP_PKEY_get_private_seed))) {
-    return false;
+  const std::pair<KeyRole, std::string_view> kSPKIOrPKCS8[] = {
+      {KeyRole::kPublic, "SPKI"},
+      {KeyRole::kPublic, "SPKINonCanonical"},
+      {KeyRole::kPublic, "ECCompressedSPKI"},
+      {KeyRole::kPrivate, "PKCS8"},
+      {KeyRole::kPrivate, "PKCS8NonCanonical"},
+      // TODO(davidben): Give FileTest a better API for repeat attributes. For
+      // now, just manually loop up to the highest that exists.
+      {KeyRole::kPrivate, "PKCS8NonCanonical/2"},
+      {KeyRole::kPrivate, "PKCS8NonCanonical/3"},
+  };
+
+  // Parse the key with all algorithms active. Check this before extracting
+  // Algorithm, so that error cases do not need to specify an Algorithm key.
+  for (const auto &[role, attr] : kSPKIOrPKCS8) {
+    if (!ImportSPKIOrPKCS8WithAllAlgs(t, &key_set, role, attr)) {
+      return false;
+    }
   }
 
-  // Save the key for future tests.
-  const std::string &key_name = t->GetParameter();
-  EXPECT_EQ(0u, key_map->count(key_name)) << "Duplicate key: " << key_name;
-  (*key_map)[key_name] = std::move(pkey);
-  return true;
-}
-
-bool ImportKey(FileTest *t, KeyMap *key_map, KeyRole key_role) {
-  std::string format_name = key_role == KeyRole::kPublic ? "spki" : "pkcs8";
-  auto parse_func = key_role == KeyRole::kPublic
-                        ? &EVP_PKEY_from_subject_public_key_info
-                        : &EVP_PKEY_from_private_key_info;
-  auto parse_default_func = key_role == KeyRole::kPublic
-                                ? &EVP_parse_public_key
-                                : &EVP_parse_private_key;
-  auto marshal_func = key_role == KeyRole::kPublic ? &EVP_marshal_public_key
-                                                   : &EVP_marshal_private_key;
-
-  // This test will first import the key from all available methods, then check
-  // that all properties on all keys match.
-  std::vector<std::pair<std::string, bssl::UniquePtr<EVP_PKEY>>> keys;
-
-  // Parse from SPKI or PKCS#8.
-  std::vector<uint8_t> input;
-  if (!t->GetBytes(&input, "Input")) {
-    return false;
-  }
-
-  // First, parse the key with all algorithms active. Check this before
-  // specifying an individual algorithm, so that error cases do not need to
-  // specify an Algorithm key.
-  std::vector<const EVP_PKEY_ALG *> algs;
-  for (const auto &[name, info] : kAllAlgorithms) {
-    algs.push_back(info.alg);
-  }
-  bssl::UniquePtr<EVP_PKEY> new_key(
-      parse_func(input.data(), input.size(), algs.data(), algs.size()));
-  if (new_key == nullptr) {
-    return false;
-  }
-  keys.emplace_back(format_name + " - all algs", std::move(new_key));
-
-  // Test that the parsers reject trailing data.
-  bool ok = TestDERTrailingData(
-      input, [&](bssl::Span<const uint8_t> rewritten, size_t n) {
-        // We currently intentionally ignore trailing data in the outermost
-        // PKCS#8 PrivateKeyInfo element because we don't parse the attributes.
-        if (n == 0 && key_role == KeyRole::kPrivate) {
-          return;
-        }
-        SCOPED_TRACE(n);
-        bssl::UniquePtr<EVP_PKEY> parsed(parse_func(
-            rewritten.data(), rewritten.size(), algs.data(), algs.size()));
-        EXPECT_FALSE(parsed);
-      });
-  EXPECT_TRUE(ok);
-
-  // Parse with just the specific algorithm.
+  // All other methods depend on Algorithm.
   std::string alg_name;
   if (!t->GetAttribute(&alg_name, "Algorithm")) {
     return false;
@@ -316,214 +527,146 @@ bool ImportKey(FileTest *t, KeyMap *key_map, KeyRole key_role) {
     return false;
   }
   const AlgorithmInfo &alg_info = it->second;
-  new_key.reset(parse_func(input.data(), input.size(), &alg_info.alg, 1));
-  if (new_key == nullptr) {
+  for (const auto &[role, attr] : kSPKIOrPKCS8) {
+    if (!ImportSPKIOrPKCS8WithAlg(t, &key_set, role, alg_info, attr)) {
+      return false;
+    }
+  }
+
+
+  // Import various type-specific formats.
+  if (!ImportWithAlgCommon(t, &key_set, KeyRole::kPublic, "RawPublic", alg_info,
+                           &EVP_PKEY_from_raw_public_key) ||
+      !ImportWithAlgCommon(t, &key_set, KeyRole::kPrivate, "RawPrivate",
+                           alg_info, &EVP_PKEY_from_raw_private_key) ||
+      !ImportWithAlgCommon(t, &key_set, KeyRole::kPrivate, "PrivateSeed",
+                           alg_info, &EVP_PKEY_from_private_seed) ||
+      !ImportWithAlgCommon(t, &key_set, KeyRole::kPublic, "ECUncompressedPoint",
+                           alg_info, &EVP_PKEY_from_ec_uncompressed_point) ||
+      !ImportWithAlgCommon(t, &key_set, KeyRole::kPublic, "ECCompressedPoint",
+                           alg_info, &EVP_PKEY_from_ec_compressed_point) ||
+      !ImportWithAlgCommon(t, &key_set, KeyRole::kPrivate, "ECPrivateScalar",
+                           alg_info, &EVP_PKEY_from_ec_private_scalar) ||
+      !ImportWithAlgCommon(t, &key_set, KeyRole::kPublic, "RSAPublicKey",
+                           alg_info, &EVP_PKEY_from_rsa_public_key) ||
+      !ImportWithAlgCommon(t, &key_set, KeyRole::kPrivate, "RSAPrivateKey",
+                           alg_info, &EVP_PKEY_from_rsa_private_key) ||
+      !ImportRSAPublicParams(t, &key_set, alg_info) ||
+      !ImportRSAPrivateParams(t, &key_set, alg_info)) {
     return false;
   }
-  keys.emplace_back(format_name + " - " + alg_name + " only",
-                    std::move(new_key));
 
-  // Parsing with all other algorithms should fail. This currently assumes each
-  // key can only be parsed by one algorithm. Make the field a list of
-  // algorithms if this ever changes.
-  algs.clear();
-  for (const auto &[name, info] : kAllAlgorithms) {
-    if (name != alg_name) {
-      algs.push_back(info.alg);
-    }
-  }
-  new_key.reset(
-      parse_func(input.data(), input.size(), algs.data(), algs.size()));
-  EXPECT_FALSE(new_key);
-  ERR_clear_error();
-
-  // Parse with the default parser.
-  CBS cbs(input);
-  new_key.reset(parse_default_func(&cbs));
-  if (alg_info.is_default) {
-    if (new_key == nullptr) {
-      return false;
-    }
-    keys.emplace_back(format_name + " - default algorithms",
-                      std::move(new_key));
-  } else {
-    EXPECT_FALSE(new_key);
-    ERR_clear_error();
+  if (key_set.empty()) {
+    ADD_FAILURE() << "No keys imported";
+    return false;
   }
 
-  // Import as a raw key.
-  if (key_role == KeyRole::kPublic && t->HasAttribute("RawPublic")) {
-    std::vector<uint8_t> raw;
-    if (!t->GetBytes(&raw, "RawPublic")) {
-      return false;
+  // Add a key that went through `EVP_PKEY_copy_public` to the mix, one from
+  // each role.
+  for (KeyRole role : {KeyRole::kPublic, KeyRole::kPrivate}) {
+    auto found =
+        std::find_if(key_set.begin(), key_set.end(),
+                     [=](const SourceAndKey &key) { return key.role == role; });
+    if (found != key_set.end()) {
+      UniquePtr<EVP_PKEY> public_copy(EVP_PKEY_copy_public(found->pkey.get()));
+      if (!public_copy) {
+        return false;
+      }
+      key_set.push_back({KeyRole::kPublic,
+                         role == KeyRole::kPublic
+                             ? "public copied from public"
+                             : "public copied from private",
+                         std::move(public_copy)});
     }
-    new_key.reset(
-        EVP_PKEY_from_raw_public_key(alg_info.alg, raw.data(), raw.size()));
-    if (new_key == nullptr) {
-      return false;
-    }
-    keys.emplace_back("raw public", std::move(new_key));
-  }
-  if (key_role == KeyRole::kPrivate && t->HasAttribute("RawPrivate")) {
-    std::vector<uint8_t> raw;
-    if (!t->GetBytes(&raw, "RawPrivate")) {
-      return false;
-    }
-    new_key.reset(
-        EVP_PKEY_from_raw_private_key(alg_info.alg, raw.data(), raw.size()));
-    if (new_key == nullptr) {
-      return false;
-    }
-    keys.emplace_back("raw private", std::move(new_key));
-  }
-  if (key_role == KeyRole::kPrivate && t->HasAttribute("PrivateSeed")) {
-    std::vector<uint8_t> raw;
-    if (!t->GetBytes(&raw, "PrivateSeed")) {
-      return false;
-    }
-    new_key.reset(
-        EVP_PKEY_from_private_seed(alg_info.alg, raw.data(), raw.size()));
-    if (new_key == nullptr) {
-      return false;
-    }
-    keys.emplace_back("private seed", std::move(new_key));
   }
 
-  // Import RSA key from parameters.
-  if (alg_info.pkey_id == EVP_PKEY_RSA) {
-    if (key_role == KeyRole::kPublic && t->HasAttribute("RSAParamN") &&
-        t->HasAttribute("RSAParamE")) {
-      bssl::UniquePtr<BIGNUM> n =
-          HexToBIGNUM(t->GetAttributeOrDie("RSAParamN").c_str());
-      bssl::UniquePtr<BIGNUM> e =
-          HexToBIGNUM(t->GetAttributeOrDie("RSAParamE").c_str());
-      if (n == nullptr || e == nullptr) {
-        return false;
-      }
-      bssl::UniquePtr<RSA> rsa(RSA_new_public_key(n.get(), e.get()));
-      new_key.reset(EVP_PKEY_new());
-      if (rsa == nullptr || new_key == nullptr ||
-          !EVP_PKEY_set1_RSA(new_key.get(), rsa.get())) {
-        return false;
-      }
-      keys.emplace_back("RSA public params", std::move(new_key));
-    }
-    if (key_role == KeyRole::kPrivate && t->HasAttribute("RSAParamN") &&
-        t->HasAttribute("RSAParamE") && t->HasAttribute("RSAParamD") &&
-        t->HasAttribute("RSAParamP") && t->HasAttribute("RSAParamQ") &&
-        t->HasAttribute("RSAParamDMP1") && t->HasAttribute("RSAParamDMQ1") &&
-        t->HasAttribute("RSAParamIQMP")) {
-      bssl::UniquePtr<BIGNUM> n =
-          HexToBIGNUM(t->GetAttributeOrDie("RSAParamN").c_str());
-      bssl::UniquePtr<BIGNUM> e =
-          HexToBIGNUM(t->GetAttributeOrDie("RSAParamE").c_str());
-      bssl::UniquePtr<BIGNUM> d =
-          HexToBIGNUM(t->GetAttributeOrDie("RSAParamD").c_str());
-      bssl::UniquePtr<BIGNUM> p =
-          HexToBIGNUM(t->GetAttributeOrDie("RSAParamP").c_str());
-      bssl::UniquePtr<BIGNUM> q =
-          HexToBIGNUM(t->GetAttributeOrDie("RSAParamQ").c_str());
-      bssl::UniquePtr<BIGNUM> dmp1 =
-          HexToBIGNUM(t->GetAttributeOrDie("RSAParamDMP1").c_str());
-      bssl::UniquePtr<BIGNUM> dmq1 =
-          HexToBIGNUM(t->GetAttributeOrDie("RSAParamDMQ1").c_str());
-      bssl::UniquePtr<BIGNUM> iqmp =
-          HexToBIGNUM(t->GetAttributeOrDie("RSAParamIQMP").c_str());
-      if (n == nullptr || e == nullptr) {
-        return false;
-      }
-      bssl::UniquePtr<RSA> rsa(RSA_new_private_key(n.get(), e.get(), d.get(),
-                                                   p.get(), q.get(), dmp1.get(),
-                                                   dmq1.get(), iqmp.get()));
-      new_key.reset(EVP_PKEY_new());
-      if (rsa == nullptr || new_key == nullptr ||
-          !EVP_PKEY_set1_RSA(new_key.get(), rsa.get())) {
-        return false;
-      }
-      keys.emplace_back("RSA private params", std::move(new_key));
+  // All keys, public or private, must compare equal:
+  for (const auto &key1 : key_set) {
+    SCOPED_TRACE("source: " + key1.source);
+    for (const auto &key2 : key_set) {
+      SCOPED_TRACE("source: " + key2.source);
+      EXPECT_EQ(EVP_PKEY_eq(key1.pkey.get(), key2.pkey.get()), 1);
     }
   }
 
   // Check properties of the keys.
-  for (const auto &[name, pkey] : keys) {
-    SCOPED_TRACE(name);
+  for (const auto &key : key_set) {
+    SCOPED_TRACE("source: " + key.source);
 
-    EXPECT_EQ(alg_info.pkey_id, EVP_PKEY_id(pkey.get()));
+    EXPECT_EQ(alg_info.pkey_id, EVP_PKEY_id(key.pkey.get()));
 
     // In almost all cases, a non-empty key must have a public key. The only
     // exception is a private RSA key with (n, d) params only, which is tested
     // not here but elsewhere.
-    EXPECT_EQ(EVP_PKEY_has_public(pkey.get()), 1);
-    EXPECT_EQ(EVP_PKEY_has_private(pkey.get()), key_role == KeyRole::kPrivate);
+    EXPECT_EQ(EVP_PKEY_has_public(key.pkey.get()), 1);
+    EXPECT_EQ(EVP_PKEY_has_private(key.pkey.get()),
+              key.role == KeyRole::kPrivate);
 
     if (t->HasAttribute("Bits")) {
-      EXPECT_EQ(EVP_PKEY_bits(pkey.get()),
+      EXPECT_EQ(EVP_PKEY_bits(key.pkey.get()),
                 atoi(t->GetAttributeOrDie("Bits").c_str()));
     }
 
     if (t->HasAttribute("ECCurve")) {
-      EXPECT_EQ(OBJ_nid2sn(EVP_PKEY_get_ec_curve_nid(pkey.get())),
+      EXPECT_EQ(OBJ_nid2sn(EVP_PKEY_get_ec_curve_nid(key.pkey.get())),
                 t->GetAttributeOrDie("ECCurve"));
     } else {
-      EXPECT_EQ(EVP_PKEY_get_ec_curve_nid(pkey.get()), NID_undef);
+      EXPECT_EQ(EVP_PKEY_get_ec_curve_nid(key.pkey.get()), NID_undef);
+      EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_EVP, EVP_R_EXPECTING_A_EC_KEY}}));
     }
 
-    CheckRSAParam(t, "RSAParamN", pkey.get(), RSA_get0_n);
-    CheckRSAParam(t, "RSAParamE", pkey.get(), RSA_get0_e);
-    CheckRSAParam(t, "RSAParamD", pkey.get(), RSA_get0_d);
-    CheckRSAParam(t, "RSAParamP", pkey.get(), RSA_get0_p);
-    CheckRSAParam(t, "RSAParamQ", pkey.get(), RSA_get0_q);
-    CheckRSAParam(t, "RSAParamDMP1", pkey.get(), RSA_get0_dmp1);
-    CheckRSAParam(t, "RSAParamDMQ1", pkey.get(), RSA_get0_dmq1);
-    CheckRSAParam(t, "RSAParamIQMP", pkey.get(), RSA_get0_iqmp);
-
-    // All keys must compare equal.
-    EXPECT_EQ(EVP_PKEY_eq(pkey.get(), keys.front().second.get()), 1);
+    CheckRSAParam(t, "RSAParamN", key.pkey.get(), RSA_get0_n);
+    CheckRSAParam(t, "RSAParamE", key.pkey.get(), RSA_get0_e);
+    if (key.role == KeyRole::kPrivate) {
+      CheckRSAParam(t, "RSAParamD", key.pkey.get(), RSA_get0_d);
+      CheckRSAParam(t, "RSAParamP", key.pkey.get(), RSA_get0_p);
+      CheckRSAParam(t, "RSAParamQ", key.pkey.get(), RSA_get0_q);
+      CheckRSAParam(t, "RSAParamDMP1", key.pkey.get(), RSA_get0_dmp1);
+      CheckRSAParam(t, "RSAParamDMQ1", key.pkey.get(), RSA_get0_dmq1);
+      CheckRSAParam(t, "RSAParamIQMP", key.pkey.get(), RSA_get0_iqmp);
+    }
 
     // The key must re-encode correctly.
-    bssl::ScopedCBB cbb;
-    if (!CBB_init(cbb.get(), 0) || !marshal_func(cbb.get(), pkey.get())) {
-      return false;
-    }
-    std::vector<uint8_t> output = input;
-    if (t->HasAttribute("Output") && !t->GetBytes(&output, "Output")) {
-      return false;
-    }
-    EXPECT_EQ(Bytes(output), Bytes(CBB_data(cbb.get()), CBB_len(cbb.get())))
-        << "Re-encoding the key did not match.";
-
-    if (!CheckRawKey(t, "RawPrivate", pkey.get(),
+    if (!CheckMarshalCBB(t, "SPKI", KeyRoleSelect::kAny, key,
+                         EVP_marshal_public_key) ||
+        !CheckMarshalCBB(t, "PKCS8", KeyRoleSelect::kPrivate, key,
+                         EVP_marshal_private_key) ||
+        !CheckRawKey(t, "RawPrivate", KeyRoleSelect::kPrivate, key,
                      EVP_PKEY_get_raw_private_key) ||
-        !CheckRawKey(t, "RawPublic", pkey.get(), EVP_PKEY_get_raw_public_key) ||
-        !CheckRawKey(t, "PrivateSeed", pkey.get(), EVP_PKEY_get_private_seed)) {
+        !CheckRawKey(t, "RawPublic", KeyRoleSelect::kAny, key,
+                     EVP_PKEY_get_raw_public_key) ||
+        !CheckRawKey(t, "PrivateSeed", KeyRoleSelect::kPrivate, key,
+                     EVP_PKEY_get_private_seed) ||
+        !CheckMarshalCBB(t, "ECUncompressedPoint", KeyRoleSelect::kAny, key,
+                         EVP_PKEY_marshal_ec_uncompressed_point) ||
+        !CheckMarshalCBB(t, "ECCompressedPoint", KeyRoleSelect::kAny, key,
+                         EVP_PKEY_marshal_ec_compressed_point) ||
+        !CheckMarshalCBB(t,
+                         t->HasAttribute("ECUncompressedPoint") ? "SPKI" : "",
+                         KeyRoleSelect::kAny, key,
+                         [](CBB *cbb, const EVP_PKEY *pkey) {
+                           return EVP_marshal_public_key_with_ec_point_format(
+                               cbb, pkey, POINT_CONVERSION_UNCOMPRESSED);
+                         }) ||
+        !CheckMarshalCBB(t, "ECCompressedSPKI", KeyRoleSelect::kAny, key,
+                         [](CBB *cbb, const EVP_PKEY *pkey) {
+                           return EVP_marshal_public_key_with_ec_point_format(
+                               cbb, pkey, POINT_CONVERSION_COMPRESSED);
+                         }) ||
+        !CheckMarshalCBB(t, "ECPrivateScalar", KeyRoleSelect::kPrivate, key,
+                         EVP_PKEY_marshal_ec_private_scalar) ||
+        !CheckMarshalCBB(t, "RSAPublicKey", KeyRoleSelect::kAny, key,
+                         EVP_PKEY_marshal_rsa_public_key) ||
+        !CheckMarshalCBB(t, "RSAPrivateKey", KeyRoleSelect::kPrivate, key,
+                         EVP_PKEY_marshal_rsa_private_key)) {
       return false;
     }
-
-    // Test copying the public part of the key.
-    UniquePtr<EVP_PKEY> public_copy(EVP_PKEY_copy_public(pkey.get()));
-    EXPECT_TRUE(public_copy);
-    EXPECT_TRUE(EVP_PKEY_has_public(public_copy.get()));
-    EXPECT_FALSE(EVP_PKEY_has_private(public_copy.get()));
-    EXPECT_EQ(EVP_PKEY_eq(public_copy.get(), pkey.get()), 1);
-    EXPECT_EQ(EVP_PKEY_parameters_eq(public_copy.get(), pkey.get()), 1);
-    // Check that the copied public key serializes the same.
-    bssl::ScopedCBB cbb_public, cbb_public_copy;
-    if (!CBB_init(cbb_public.get(), 0) ||
-        !EVP_marshal_public_key(cbb_public.get(), pkey.get()) ||
-        !CBB_init(cbb_public_copy.get(), 0) ||
-        !EVP_marshal_public_key(cbb_public_copy.get(), public_copy.get())) {
-      return false;
-    }
-    EXPECT_EQ(
-        Bytes(CBB_data(cbb_public.get()), CBB_len(cbb_public.get())),
-        Bytes(CBB_data(cbb_public_copy.get()), CBB_len(cbb_public_copy.get())))
-        << "Public copy of the key did not match.";
   }
 
   // Save the key for future tests.
   const std::string &key_name = t->GetParameter();
   EXPECT_EQ(0u, key_map->count(key_name)) << "Duplicate key: " << key_name;
-  (*key_map)[key_name] = std::move(keys.front().second);
+  (*key_map)[key_name] = std::move(key_set);
   return true;
 }
 
@@ -543,6 +686,7 @@ bool GetOptionalBignum(FileTest *t, bssl::UniquePtr<BIGNUM> *out,
   return *out != nullptr;
 }
 
+// TODO(davidben): Integrate this into the ImportKey framework.
 bool ImportDHKey(FileTest *t, KeyMap *key_map) {
   bssl::UniquePtr<BIGNUM> p, q, g, pub_key, priv_key;
   if (!GetOptionalBignum(t, &p, "P") ||  //
@@ -557,7 +701,7 @@ bool ImportDHKey(FileTest *t, KeyMap *key_map) {
   if (dh == nullptr || !DH_set0_pqg(dh.get(), p.get(), q.get(), g.get())) {
     return false;
   }
-  // |DH_set0_pqg| takes ownership on success.
+  // `DH_set0_pqg` takes ownership on success.
   p.release();
   q.release();
   g.release();
@@ -565,7 +709,7 @@ bool ImportDHKey(FileTest *t, KeyMap *key_map) {
   if (!DH_set0_key(dh.get(), pub_key.get(), priv_key.get())) {
     return false;
   }
-  // |DH_set0_key| takes ownership on success.
+  // `DH_set0_key` takes ownership on success.
   pub_key.release();
   priv_key.release();
 
@@ -577,11 +721,13 @@ bool ImportDHKey(FileTest *t, KeyMap *key_map) {
   // Save the key for future tests.
   const std::string &key_name = t->GetParameter();
   EXPECT_EQ(0u, key_map->count(key_name)) << "Duplicate key: " << key_name;
-  (*key_map)[key_name] = std::move(pkey);
+  (*key_map)[key_name].push_back(
+      {priv_key != nullptr ? KeyRole::kPrivate : KeyRole::kPublic, "DH params",
+       std::move(pkey)});
   return true;
 }
 
-// SetupContext configures |ctx| based on attributes in |t|, with the exception
+// SetupContext configures `ctx` based on attributes in `t`, with the exception
 // of the signing digest which must be configured externally.
 bool SetupContext(FileTest *t, const KeyMap *key_map, EVP_PKEY_CTX *ctx) {
   if (t->HasAttribute("RSAPadding")) {
@@ -612,7 +758,7 @@ bool SetupContext(FileTest *t, const KeyMap *key_map, EVP_PKEY_CTX *ctx) {
     if (!t->GetBytes(&label, "OAEPLabel")) {
       return false;
     }
-    // For historical reasons, |EVP_PKEY_CTX_set0_rsa_oaep_label| expects to be
+    // For historical reasons, `EVP_PKEY_CTX_set0_rsa_oaep_label` expects to be
     // take ownership of the input.
     bssl::UniquePtr<uint8_t> buf(reinterpret_cast<uint8_t *>(
         OPENSSL_memdup(label.data(), label.size())));
@@ -623,13 +769,11 @@ bool SetupContext(FileTest *t, const KeyMap *key_map, EVP_PKEY_CTX *ctx) {
     buf.release();
   }
   if (t->HasAttribute("DerivePeer")) {
-    std::string derive_peer = t->GetAttributeOrDie("DerivePeer");
-    auto it = key_map->find(derive_peer);
-    if (it == key_map->end()) {
-      ADD_FAILURE() << "Could not find key " << derive_peer;
+    auto keys = FindKeys(key_map, t->GetAttributeOrDie("DerivePeer"));
+    if (keys.empty()) {
       return false;
     }
-    EVP_PKEY *derive_peer_key = it->second.get();
+    EVP_PKEY *derive_peer_key = keys.front()->pkey.get();
     if (!EVP_PKEY_derive_set_peer(ctx, derive_peer_key)) {
       return false;
     }
@@ -727,12 +871,222 @@ bool TestDerive(FileTest *t, const KeyMap *key_map, EVP_PKEY *key,
   return true;
 }
 
+// KemTestState holds the values read from a KEM test vector, along with the
+// output buffers for the operations under test.
+struct KemTestState {
+  size_t expected_ciphertext_len = 0;
+  size_t expected_secret_len = 0;
+  bool should_test_encapsulate = false;
+  bool should_test_decapsulate = false;
+
+  std::vector<uint8_t> ciphertext, secret, decapsulated_secret;
+  size_t ciphertext_size = 0;
+  size_t secret_size = 0;
+
+  // Fields populated for test vectors providing entropy for deterministic
+  // encapsulate.
+  bool has_encap_entropy = false;
+  std::vector<uint8_t> entropy, expected_ciphertext, expected_secret;
+
+  void ResizeOutputBuffers(std::optional<size_t> new_ciphertext_len,
+                           std::optional<size_t> new_secret_len,
+                           bool resize_decap_buffer_only = false) {
+    if (new_ciphertext_len) {
+      ciphertext_size = *new_ciphertext_len;
+      ciphertext.resize(ciphertext_size);
+    }
+    if (new_secret_len) {
+      secret_size = *new_secret_len;
+      if (!resize_decap_buffer_only) {
+        secret.resize(secret_size);
+      }
+      decapsulated_secret.resize(secret_size);
+    }
+  }
+
+  // Reset clears the output buffers and re-reads the values from the test
+  // vector file, so that the operation may be repeated.
+  bool Reset(FileTest *t) {
+    ResizeOutputBuffers(0, 0);
+
+    if (should_test_decapsulate && !should_test_encapsulate) {
+      if (!t->GetBytes(&ciphertext, "Input") ||
+          (!t->HasAttribute("DecapsulateFail") &&
+           !t->GetBytes(&secret, "Output"))) {
+        return false;
+      }
+    }
+    if (should_test_encapsulate && t->HasAttribute("Entropy")) {
+      has_encap_entropy = true;
+      if (!t->GetBytes(&entropy, "Entropy") ||
+          !t->GetBytes(&expected_ciphertext, "Ciphertext") ||
+          !t->GetBytes(&expected_secret, "Secret")) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void CheckDecapsulateResult(FileTest *t, int result) {
+    if (t->HasAttribute("DecapsulateFail")) {
+      EXPECT_EQ(result, 0);
+      ERR_clear_error();
+      return;
+    }
+    EXPECT_EQ(result, 1);
+    // The correct output size was written out.
+    EXPECT_EQ(secret_size, expected_secret_len);
+    decapsulated_secret.resize(secret_size);
+    EXPECT_EQ(Bytes(secret), Bytes(decapsulated_secret));
+  }
+};
+
+// TestEVPKem tests encapsulation and/or decapsulation using the `EVP_KEM`
+// interface. `expected_ciphertext_len` and `expected_secret_len` are `kem`'s
+// parameters, known to the caller independently of `kem` itself.
+bool TestEVPKem(FileTest *t, const EVP_KEM *kem, EVP_PKEY *pkey,
+                bool encapsulate, bool decapsulate,
+                size_t expected_ciphertext_len, size_t expected_secret_len) {
+  KemTestState state;
+  state.expected_ciphertext_len = expected_ciphertext_len;
+  state.expected_secret_len = expected_secret_len;
+  state.should_test_encapsulate = encapsulate;
+  state.should_test_decapsulate = decapsulate;
+  if (!state.Reset(t)) {
+    return false;
+  }
+
+  EXPECT_EQ(EVP_KEM_ciphertext_len(kem), expected_ciphertext_len);
+  EXPECT_EQ(EVP_KEM_secret_len(kem), expected_secret_len);
+
+  const auto test_kem_encap = [&](const auto invoke_encap,
+                                  bool check_encap_output) {
+    state.ciphertext.resize(state.ciphertext_size);
+
+    // Passing the wrong sizes fails (even if larger than required).
+    state.ResizeOutputBuffers(expected_ciphertext_len - 1, expected_secret_len);
+    EXPECT_EQ(invoke_encap(), 0);
+    EXPECT_TRUE(ErrorEquals(ERR_get_error(), ERR_LIB_EVP,
+                            EVP_R_INVALID_CIPHERTEXT_LENGTH));
+    ERR_clear_error();
+    state.ResizeOutputBuffers(expected_ciphertext_len + 1, expected_secret_len);
+    EXPECT_EQ(invoke_encap(), 0);
+    EXPECT_TRUE(ErrorEquals(ERR_get_error(), ERR_LIB_EVP,
+                            EVP_R_INVALID_CIPHERTEXT_LENGTH));
+    ERR_clear_error();
+    state.ResizeOutputBuffers(expected_ciphertext_len, expected_secret_len - 1);
+    EXPECT_EQ(invoke_encap(), 0);
+    EXPECT_TRUE(
+        ErrorEquals(ERR_get_error(), ERR_LIB_EVP, EVP_R_INVALID_SECRET_LENGTH));
+    ERR_clear_error();
+    state.ResizeOutputBuffers(expected_ciphertext_len, expected_secret_len + 1);
+    EXPECT_EQ(invoke_encap(), 0);
+    EXPECT_TRUE(
+        ErrorEquals(ERR_get_error(), ERR_LIB_EVP, EVP_R_INVALID_SECRET_LENGTH));
+    ERR_clear_error();
+
+    // Only the correct sizes are accepted.
+    state.ResizeOutputBuffers(expected_ciphertext_len, expected_secret_len);
+    EXPECT_EQ(invoke_encap(), 1);
+
+    if (check_encap_output) {
+      EXPECT_EQ(Bytes(state.ciphertext), Bytes(state.expected_ciphertext));
+      EXPECT_EQ(Bytes(state.secret), Bytes(state.expected_secret));
+    }
+  };
+
+  const auto test_kem_decap = [&]() {
+    // Passing the wrong sizes fails (even if larger than required).
+    state.ResizeOutputBuffers(std::nullopt, expected_secret_len - 1, true);
+    EXPECT_EQ(
+        EVP_KEM_decap(kem, state.decapsulated_secret.data(),
+                      state.decapsulated_secret.size(), state.ciphertext.data(),
+                      state.ciphertext.size(), pkey),
+        0);
+    EXPECT_TRUE(
+        ErrorEquals(ERR_get_error(), ERR_LIB_EVP, EVP_R_INVALID_SECRET_LENGTH));
+    ERR_clear_error();
+    state.ResizeOutputBuffers(std::nullopt, expected_secret_len + 1, true);
+    EXPECT_EQ(
+        EVP_KEM_decap(kem, state.decapsulated_secret.data(),
+                      state.decapsulated_secret.size(), state.ciphertext.data(),
+                      state.ciphertext.size(), pkey),
+        0);
+    EXPECT_TRUE(
+        ErrorEquals(ERR_get_error(), ERR_LIB_EVP, EVP_R_INVALID_SECRET_LENGTH));
+    ERR_clear_error();
+
+    state.ResizeOutputBuffers(std::nullopt, expected_secret_len, true);
+    state.CheckDecapsulateResult(
+        t,
+        EVP_KEM_decap(kem, state.decapsulated_secret.data(),
+                      state.decapsulated_secret.size(), state.ciphertext.data(),
+                      state.ciphertext.size(), pkey));
+  };
+
+  if (encapsulate) {
+    test_kem_encap(
+        [&]() {
+          return EVP_KEM_encap(kem, state.ciphertext.data(),
+                               state.ciphertext.size(), state.secret.data(),
+                               state.secret.size(), pkey);
+        },
+        /*check_encap_output=*/false);
+  }
+  if (decapsulate) {
+    test_kem_decap();
+  }
+
+  // Repeat the test using the provided external entropy.
+  if (state.has_encap_entropy) {
+    if (!state.Reset(t)) {
+      return false;
+    }
+    state.ResizeOutputBuffers(expected_ciphertext_len, expected_secret_len);
+
+    // Test that the entropy must be the right length.
+    const size_t original_entropy_len = state.entropy.size();
+    EXPECT_FALSE(EVP_KEM_encap_external_entropy_for_testing(
+        kem, state.ciphertext.data(), state.ciphertext.size(),
+        state.secret.data(), state.secret.size(), pkey, state.entropy.data(),
+        state.entropy.size() - 1));
+    EXPECT_TRUE(ErrorEquals(ERR_get_error(), ERR_LIB_EVP,
+                            EVP_R_INVALID_ENTROPY_LENGTH));
+    ERR_clear_error();
+    state.entropy.resize(original_entropy_len + 1);
+    EXPECT_FALSE(EVP_KEM_encap_external_entropy_for_testing(
+        kem, state.ciphertext.data(), state.ciphertext.size(),
+        state.secret.data(), state.secret.size(), pkey, state.entropy.data(),
+        state.entropy.size()));
+    EXPECT_TRUE(ErrorEquals(ERR_get_error(), ERR_LIB_EVP,
+                            EVP_R_INVALID_ENTROPY_LENGTH));
+    ERR_clear_error();
+    state.entropy.resize(original_entropy_len);
+
+    test_kem_encap(
+        [&]() {
+          return EVP_KEM_encap_external_entropy_for_testing(
+              kem, state.ciphertext.data(), state.ciphertext.size(),
+              state.secret.data(), state.secret.size(), pkey,
+              state.entropy.data(), state.entropy.size());
+        },
+        /*check_encap_output=*/true);
+    if (decapsulate) {
+      test_kem_decap();
+    }
+  }
+
+  return true;
+}
+
 // Tests encapsulation and/or decapsulation. If performing both, this checks
 // that the output of encapsulation is successfully decapsulated to the same
 // shared secret value. If only performing decapsulation, this reads ciphertext
 // input from the test vectors file and checks the decapsulation result against
-// known output. If only performing encapsulation, this only checks that the
-// operation succeeds.
+// known output. If performing encapsulation without external entropy, this only
+// checks that the operation succeeds. If an "Entropy" attribute is present on a
+// test vector that performs encapsulation, it is carried out both with and
+// without passing external entropy.
 bool TestKem(FileTest *t, EVP_PKEY *pkey, bool copy_ctx, bool encapsulate,
              bool decapsulate) {
   std::string alg_name;
@@ -767,44 +1121,21 @@ bool TestKem(FileTest *t, EVP_PKEY *pkey, bool copy_ctx, bool encapsulate,
     return false;
   }
 
+  KemTestState state;
+  state.expected_ciphertext_len = expected_ciphertext_len;
+  state.expected_secret_len = expected_secret_len;
+  state.should_test_encapsulate = encapsulate;
+  state.should_test_decapsulate = decapsulate;
+
   bssl::UniquePtr<EVP_PKEY_CTX> ctx;
-  std::vector<uint8_t> ciphertext, secret, decapsulated_secret;
-  size_t ciphertext_size, secret_size;
-
-  const auto resize_output_buffers =
-      [&](std::optional<size_t> new_ciphertext_len,
-          std::optional<size_t> new_secret_len,
-          bool resize_decap_buffer_only = false) {
-        if (new_ciphertext_len) {
-          ciphertext_size = *new_ciphertext_len;
-          ciphertext.resize(ciphertext_size);
-        }
-        if (new_secret_len) {
-          secret_size = *new_secret_len;
-          if (!resize_decap_buffer_only) {
-            secret.resize(secret_size);
-          }
-          decapsulated_secret.resize(secret_size);
-        }
-      };
-
-  const auto reset_test_state = [&]() {
+  const auto reset_test_state = [&]() -> bool {
     ctx.reset(EVP_PKEY_CTX_new(pkey, nullptr));
-    resize_output_buffers(0, 0);
-
-    // Read values from the test vector file.
-    if (decapsulate && !encapsulate) {
-      if (!t->GetBytes(&ciphertext, "Input")) {
-        ADD_FAILURE() << "Input not found.";
-      }
-      if (!t->HasAttribute("DecapsulateFail") &&
-          !t->GetBytes(&secret, "Output")) {
-        ADD_FAILURE() << "Output not found.";
-      }
-    }
+    return state.Reset(t);
   };
 
-  reset_test_state();
+  if (!reset_test_state()) {
+    return false;
+  }
 
   // Perform encapsulation.
   if (encapsulate) {
@@ -815,45 +1146,34 @@ bool TestKem(FileTest *t, EVP_PKEY *pkey, bool copy_ctx, bool encapsulate,
     }
 
     // Test the mode that writes the output size.
-    EXPECT_EQ(EVP_PKEY_encapsulate(ctx.get(), nullptr, &ciphertext_size,
-                                   nullptr, &secret_size),
+    EXPECT_EQ(EVP_PKEY_encapsulate(ctx.get(), nullptr, &state.ciphertext_size,
+                                   nullptr, &state.secret_size),
               1);
-    EXPECT_EQ(ciphertext_size, expected_ciphertext_len);
-    EXPECT_EQ(secret_size, expected_secret_len);
+    EXPECT_EQ(state.ciphertext_size, expected_ciphertext_len);
+    EXPECT_EQ(state.secret_size, expected_secret_len);
 
     // If insufficient space is supplied, the function will fail.
-    resize_output_buffers(ciphertext_size - 1, secret_size - 1);
-    EXPECT_EQ(
-        EVP_PKEY_encapsulate(ctx.get(), ciphertext.data(), &ciphertext_size,
-                             secret.data(), &secret_size),
-        0);
+    state.ResizeOutputBuffers(state.ciphertext_size - 1, state.secret_size - 1);
+    EXPECT_EQ(EVP_PKEY_encapsulate(ctx.get(), state.ciphertext.data(),
+                                   &state.ciphertext_size, state.secret.data(),
+                                   &state.secret_size),
+              0);
     EXPECT_TRUE(
         ErrorEquals(ERR_get_error(), ERR_LIB_EVP, EVP_R_BUFFER_TOO_SMALL));
     ERR_clear_error();
 
     // Test the mode that actually performs the operation.
-    resize_output_buffers(expected_ciphertext_len + 1, expected_secret_len + 1);
-    EXPECT_EQ(
-        EVP_PKEY_encapsulate(ctx.get(), ciphertext.data(), &ciphertext_size,
-                             secret.data(), &secret_size),
-        1);
+    state.ResizeOutputBuffers(expected_ciphertext_len + 1,
+                              expected_secret_len + 1);
+    EXPECT_EQ(EVP_PKEY_encapsulate(ctx.get(), state.ciphertext.data(),
+                                   &state.ciphertext_size, state.secret.data(),
+                                   &state.secret_size),
+              1);
     // The correct output sizes are written out.
-    EXPECT_EQ(ciphertext_size, expected_ciphertext_len);
-    EXPECT_EQ(secret_size, expected_secret_len);
-    resize_output_buffers(ciphertext_size, secret_size);
+    EXPECT_EQ(state.ciphertext_size, expected_ciphertext_len);
+    EXPECT_EQ(state.secret_size, expected_secret_len);
+    state.ResizeOutputBuffers(state.ciphertext_size, state.secret_size);
   }
-
-  const auto check_decapsulate_result = [&](int result) {
-    if (t->HasAttribute("DecapsulateFail")) {
-      EXPECT_EQ(result, 0);
-      return;
-    }
-    EXPECT_EQ(result, 1);
-    // The correct output size was writen out.
-    EXPECT_EQ(secret_size, expected_secret_len);
-    decapsulated_secret.resize(secret_size);
-    EXPECT_EQ(secret, decapsulated_secret);
-  };
 
   // Perform decapsulation.
   if (decapsulate) {
@@ -865,119 +1185,44 @@ bool TestKem(FileTest *t, EVP_PKEY *pkey, bool copy_ctx, bool encapsulate,
     }
 
     // Test the mode that writes the output size.
-    secret_size = 0;
-    EXPECT_EQ(EVP_PKEY_decapsulate(ctx.get(), nullptr, &secret_size,
-                                   ciphertext.data(), ciphertext.size()),
-              1);
-    EXPECT_EQ(secret_size, expected_secret_len);
+    state.secret_size = 0;
+    EXPECT_EQ(
+        EVP_PKEY_decapsulate(ctx.get(), nullptr, &state.secret_size,
+                             state.ciphertext.data(), state.ciphertext.size()),
+        1);
+    EXPECT_EQ(state.secret_size, expected_secret_len);
 
     // If insufficient space is supplied, the function will fail.
-    resize_output_buffers(std::nullopt, secret_size - 1, true);
-    EXPECT_EQ(EVP_PKEY_decapsulate(ctx.get(), decapsulated_secret.data(),
-                                   &secret_size, ciphertext.data(),
-                                   ciphertext.size()),
+    state.ResizeOutputBuffers(std::nullopt, state.secret_size - 1, true);
+    EXPECT_EQ(EVP_PKEY_decapsulate(ctx.get(), state.decapsulated_secret.data(),
+                                   &state.secret_size, state.ciphertext.data(),
+                                   state.ciphertext.size()),
               0);
     EXPECT_TRUE(
         ErrorEquals(ERR_get_error(), ERR_LIB_EVP, EVP_R_BUFFER_TOO_SMALL));
     ERR_clear_error();
 
     // Test the mode that actually performs the operation.
-    resize_output_buffers(std::nullopt, secret_size + 1, true);
-    check_decapsulate_result(EVP_PKEY_decapsulate(
-        ctx.get(), decapsulated_secret.data(), &secret_size, ciphertext.data(),
-        ciphertext.size()));
+    state.ResizeOutputBuffers(std::nullopt, state.secret_size + 1, true);
+    state.CheckDecapsulateResult(
+        t, EVP_PKEY_decapsulate(ctx.get(), state.decapsulated_secret.data(),
+                                &state.secret_size, state.ciphertext.data(),
+                                state.ciphertext.size()));
   }
 
   // Repeat everything the EVP_KEM way, which is simpler.
-  reset_test_state();
-
-  EXPECT_EQ(EVP_KEM_ciphertext_len(alg_info.kem), expected_ciphertext_len);
-  EXPECT_EQ(EVP_KEM_secret_len(alg_info.kem), expected_secret_len);
-
-  if (encapsulate) {
-    ciphertext.resize(ciphertext_size);
-
-    // Passing the wrong sizes fails (even if larger than required).
-    resize_output_buffers(expected_ciphertext_len - 1, expected_secret_len);
-    EXPECT_EQ(EVP_KEM_encap(alg_info.kem, ciphertext.data(), ciphertext.size(),
-                            secret.data(), secret.size(), pkey),
-              0);
-    EXPECT_TRUE(ErrorEquals(ERR_get_error(), ERR_LIB_EVP,
-                            EVP_R_INVALID_CIPHERTEXT_LENGTH));
-    ERR_clear_error();
-    resize_output_buffers(expected_ciphertext_len + 1, expected_secret_len);
-    EXPECT_EQ(EVP_KEM_encap(alg_info.kem, ciphertext.data(), ciphertext.size(),
-                            secret.data(), secret.size(), pkey),
-              0);
-    EXPECT_TRUE(ErrorEquals(ERR_get_error(), ERR_LIB_EVP,
-                            EVP_R_INVALID_CIPHERTEXT_LENGTH));
-    ERR_clear_error();
-    resize_output_buffers(expected_ciphertext_len, expected_secret_len - 1);
-    EXPECT_EQ(EVP_KEM_encap(alg_info.kem, ciphertext.data(), ciphertext.size(),
-                            secret.data(), secret.size(), pkey),
-              0);
-    EXPECT_TRUE(
-        ErrorEquals(ERR_get_error(), ERR_LIB_EVP, EVP_R_INVALID_SECRET_LENGTH));
-    ERR_clear_error();
-    resize_output_buffers(expected_ciphertext_len, expected_secret_len + 1);
-    EXPECT_EQ(EVP_KEM_encap(alg_info.kem, ciphertext.data(), ciphertext.size(),
-                            secret.data(), secret.size(), pkey),
-              0);
-    EXPECT_TRUE(
-        ErrorEquals(ERR_get_error(), ERR_LIB_EVP, EVP_R_INVALID_SECRET_LENGTH));
-    ERR_clear_error();
-
-    // Only the correct sizes are accepted.
-    resize_output_buffers(expected_ciphertext_len, expected_secret_len);
-    EXPECT_EQ(EVP_KEM_encap(alg_info.kem, ciphertext.data(), ciphertext.size(),
-                            secret.data(), secret.size(), pkey),
-              1);
-  }
-
-  if (decapsulate) {
-    // Passing the wrong sizes fails (even if larger than required).
-    resize_output_buffers(std::nullopt, expected_secret_len - 1, true);
-    EXPECT_EQ(EVP_KEM_decap(alg_info.kem, decapsulated_secret.data(),
-                            decapsulated_secret.size(), ciphertext.data(),
-                            ciphertext.size(), pkey),
-              0);
-    EXPECT_TRUE(
-        ErrorEquals(ERR_get_error(), ERR_LIB_EVP, EVP_R_INVALID_SECRET_LENGTH));
-    ERR_clear_error();
-    resize_output_buffers(std::nullopt, expected_secret_len + 1, true);
-    EXPECT_EQ(EVP_KEM_decap(alg_info.kem, decapsulated_secret.data(),
-                            decapsulated_secret.size(), ciphertext.data(),
-                            ciphertext.size(), pkey),
-              0);
-    EXPECT_TRUE(
-        ErrorEquals(ERR_get_error(), ERR_LIB_EVP, EVP_R_INVALID_SECRET_LENGTH));
-    ERR_clear_error();
-
-    resize_output_buffers(std::nullopt, expected_secret_len, true);
-    check_decapsulate_result(EVP_KEM_decap(
-        alg_info.kem, decapsulated_secret.data(), decapsulated_secret.size(),
-        ciphertext.data(), ciphertext.size(), pkey));
-  }
-
-  return true;
+  return TestEVPKem(t, alg_info.kem, pkey, encapsulate, decapsulate,
+                    expected_ciphertext_len, expected_secret_len);
 }
 
-bool TestEVPOperation(FileTest *t, const KeyMap *key_map, bool copy_ctx) {
+bool TestEVPOperation(FileTest *t, const KeyMap *key_map, EVP_PKEY *key,
+                      bool copy_ctx) {
   SCOPED_TRACE(copy_ctx);
-  // Load the key.
-  const std::string &key_name = t->GetParameter();
-  auto it = key_map->find(key_name);
-  if (it == key_map->end()) {
-    ADD_FAILURE() << "Could not find key " << key_name;
-    return false;
-  }
-  EVP_PKEY *key = it->second.get();
-
   int (*key_op_init)(EVP_PKEY_CTX *ctx) = nullptr;
   int (*key_op)(EVP_PKEY_CTX *ctx, uint8_t *out, size_t *out_len,
                 const uint8_t *in, size_t in_len) = nullptr;
   int (*md_op_init)(EVP_MD_CTX *ctx, EVP_PKEY_CTX **pctx, const EVP_MD *type,
-                    ENGINE *e, EVP_PKEY *pkey) = nullptr;
+                    ENGINE *e, const EVP_PKEY *pkey) = nullptr;
   bool is_verify = false;
   if (t->GetType() == "Decrypt") {
     key_op_init = EVP_PKEY_decrypt_init;
@@ -1103,9 +1348,16 @@ bool TestEVPOperation(FileTest *t, const KeyMap *key_map, bool copy_ctx) {
   }
 
   if (t->HasAttribute("CheckDecrypt")) {
-    // Encryption is non-deterministic, so we check by decrypting.
+    // Encryption is non-deterministic, so we check by decrypting. We may be
+    // testing a public key, so look for a corresponding private key to check.
+    auto private_keys =
+        FindKeys(key_map, t->GetParameter(), KeyRoleSelect::kPrivate);
+    if (private_keys.empty()) {
+      return false;
+    }
     size_t plaintext_len;
-    bssl::UniquePtr<EVP_PKEY_CTX> decrypt_ctx(EVP_PKEY_CTX_new(key, nullptr));
+    bssl::UniquePtr<EVP_PKEY_CTX> decrypt_ctx(
+        EVP_PKEY_CTX_new(private_keys.front()->pkey.get(), nullptr));
     if (!decrypt_ctx ||  //
         !EVP_PKEY_decrypt_init(decrypt_ctx.get()) ||
         !MaybeReplaceWithCopy(&decrypt_ctx, copy_ctx) ||
@@ -1159,35 +1411,93 @@ bool TestEVPOperation(FileTest *t, const KeyMap *key_map, bool copy_ctx) {
 }
 
 bool TestEVP(FileTest *t, KeyMap *key_map) {
-  if (t->GetType() == "PrivateKey") {
-    return ImportKey(t, key_map, KeyRole::kPrivate);
+  if (t->GetType() == "Key") {
+    return ImportKey(t, key_map);
   }
-
-  if (t->GetType() == "PrivateKeyFromSeed") {
-    return ImportRawKey(t, key_map, KeyRole::kPrivate, /*use_seed=*/true);
-  }
-
-  if (t->GetType() == "PublicKey") {
-    return ImportKey(t, key_map, KeyRole::kPublic);
-  }
-
-  if (t->GetType() == "PublicKeyFromRaw") {
-    return ImportRawKey(t, key_map, KeyRole::kPublic, /*use_seed=*/false);
-  }
-
   if (t->GetType() == "DHKey") {
     return ImportDHKey(t, key_map);
   }
 
-  // Run the test twice, once copying the context and once normally.
-  return TestEVPOperation(t, key_map, /*copy_ctx=*/false) &&
-         TestEVPOperation(t, key_map, /*copy_ctx=*/true);
+  auto keys = FindKeys(key_map, t->GetParameter());
+  if (keys.empty()) {
+    return false;
+  }
+  for (const SourceAndKey *key : keys) {
+    SCOPED_TRACE(key->source);
+    // Run the test twice, once copying the context and once normally.
+    if (!TestEVPOperation(t, key_map, key->pkey.get(), /*copy_ctx=*/false) ||
+        !TestEVPOperation(t, key_map, key->pkey.get(), /*copy_ctx=*/true)) {
+      return false;
+    }
+  }
+  return true;
 }
 
-void RunEVPTests(const char *path) {
+// The DHKEMs are only defined in the context of HPKE and are not natural KEMs
+// on the X25519 and P-256 key types, so they are tested here separately.
+bool TestDHKEM(FileTest *t, KeyMap *key_map) {
+  if (t->GetType() == "Key") {
+    return ImportKey(t, key_map);
+  }
+
+  bool encapsulate, decapsulate;
+  if (t->GetType() == "Encapsulate") {
+    encapsulate = true;
+    decapsulate = false;
+  } else if (t->GetType() == "EncapsulateDecapsulate") {
+    encapsulate = true;
+    decapsulate = true;
+  } else if (t->GetType() == "Decapsulate") {
+    encapsulate = false;
+    decapsulate = true;
+  } else {
+    ADD_FAILURE() << "Unknown test " << t->GetType();
+    return false;
+  }
+
+  std::string kem_name;
+  if (!t->GetAttribute(&kem_name, "KEM")) {
+    return false;
+  }
+  const EVP_KEM *kem;
+  size_t expected_ciphertext_len, expected_secret_len;
+  if (kem_name == "DHKEM-X25519-HKDF-SHA256") {
+    kem = EVP_kem_dhkem_x25519_hkdf_sha256();
+    // The encapsulated key is an X25519 public value and the shared secret is
+    // the output of HKDF-SHA256.
+    expected_ciphertext_len = X25519_PUBLIC_VALUE_LEN;
+    expected_secret_len = SHA256_DIGEST_LENGTH;
+  } else if (kem_name == "DHKEM-P256-HKDF-SHA256") {
+    kem = EVP_kem_dhkem_p256_hkdf_sha256();
+    // The encapsulated key is an uncompressed P-256 point: a one-byte prefix
+    // followed by two 32-byte coordinates. The shared secret is the output of
+    // HKDF-SHA256.
+    expected_ciphertext_len = 1 + 2 * 32;
+    expected_secret_len = SHA256_DIGEST_LENGTH;
+  } else {
+    ADD_FAILURE() << "Unknown KEM: " << kem_name;
+    return false;
+  }
+
+  auto keys = FindKeys(key_map, t->GetParameter());
+  if (keys.empty()) {
+    return false;
+  }
+  for (const SourceAndKey *key : keys) {
+    SCOPED_TRACE(key->source);
+    if (!TestEVPKem(t, kem, key->pkey.get(), encapsulate, decapsulate,
+                    expected_ciphertext_len, expected_secret_len)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void RunFileTests(const char *path,
+                  bool (*test_func)(FileTest *t, KeyMap *key_map)) {
   KeyMap key_map;
   FileTestGTest(path, [&](FileTest *t) {
-    bool result = TestEVP(t, &key_map);
+    bool result = test_func(t, &key_map);
     if (t->HasAttribute("Error")) {
       ASSERT_FALSE(result) << "Operation unexpectedly succeeded.";
       uint32_t err = ERR_peek_error();
@@ -1195,14 +1505,21 @@ void RunEVPTests(const char *path) {
     } else if (!result) {
       ADD_FAILURE() << "Operation unexpectedly failed.";
     }
+    ERR_clear_error();
   });
 }
+
+void RunEVPTests(const char *path) { RunFileTests(path, TestEVP); }
 
 TEST(EVPTest, GeneralTestVectors) {
   RunEVPTests("crypto/evp/test/evp_tests.txt");
 }
 
 TEST(EVPTest, DHTestVectors) { RunEVPTests("crypto/evp/test/dh_tests.txt"); }
+
+TEST(EVPTest, DHKEMTestVectors) {
+  RunFileTests("crypto/evp/test/dhkem_tests.txt", TestDHKEM);
+}
 
 TEST(EVPTest, ECTestVectors) { RunEVPTests("crypto/evp/test/ec_tests.txt"); }
 
@@ -1212,6 +1529,13 @@ TEST(EVPTest, Ed25519TestVectors) {
 
 TEST(EVPTest, MLDSATestVectors) {
   RunEVPTests("crypto/evp/test/mldsa_tests.txt");
+}
+
+// SLH-DSA is not fast. The combination of unoptimized builds and some Chromium
+// Windows 10 builder seems to cause the test to timeout. See
+// https://crbug.com/579259376.
+TEST(EVPTest, DISABLE_IF_NOT_OPTIMIZED(SLHDSATestVectors)) {
+  RunEVPTests("crypto/evp/test/slhdsa_tests.txt");
 }
 
 TEST(EVPTest, MLKEMTestVectors) {
@@ -1305,6 +1629,9 @@ void RunWycheproofVerifyTest(const char *path, const EVP_PKEY_ALG *alg) {
       int ret = EVP_DigestVerify(ctx.get(), sig.data(), sig.size(), msg.data(),
                                  msg.size());
       EXPECT_EQ(ret, expect_valid ? 1 : 0);
+      if (!expect_valid) {
+        ERR_clear_error();
+      }
     }
   });
 }
@@ -1361,7 +1688,7 @@ TEST(EVPTest, WycheproofEd25519) {
 //
 // * We can't yet run the signing tests with external entropy.
 //
-// When/if we add |EVP_PKEY|-based APIs for those, we may be able to remove the
+// When/if we add `EVP_PKEY`-based APIs for those, we may be able to remove the
 // low-level copy.
 
 TEST(EVPTest, WycheproofMLDSA44) {
@@ -1559,7 +1886,7 @@ void RunWycheproofOAEPTest(const char *path) {
     ASSERT_TRUE(label_copy || label.empty());
     ASSERT_TRUE(
         EVP_PKEY_CTX_set0_rsa_oaep_label(ctx, label_copy.get(), label.size()));
-    // |EVP_PKEY_CTX_set0_rsa_oaep_label| takes ownership on success.
+    // `EVP_PKEY_CTX_set0_rsa_oaep_label` takes ownership on success.
     label_copy.release();
   });
 }
@@ -1643,5 +1970,7 @@ TEST(EVPTest, WycheproofRSAPKCS1Decrypt) {
   RunWycheproofPKCS1DecryptTest(
       "third_party/wycheproof_testvectors/rsa_pkcs1_4096_test.txt");
 }
+
+
 }  // namespace
 BSSL_NAMESPACE_END

@@ -15,6 +15,7 @@
 #include "common/platform.h"
 
 #include "libANGLE/Display.h"
+#include "libANGLE/LoggingAnnotator.h"
 #include "libANGLE/renderer/wgpu/ContextWgpu.h"
 #include "libANGLE/renderer/wgpu/DeviceWgpu.h"
 #include "libANGLE/renderer/wgpu/DisplayWgpu_api.h"
@@ -37,6 +38,32 @@
 
 namespace rx
 {
+
+namespace
+{
+// The optional WebGPU features that the backend can use to implement GL extensions and ES 3.0
+// features. The backend requests the ones that the adapter supports.
+constexpr WGPUFeatureName kOptionalWgpuFeatures[] = {
+    WGPUFeatureName_CoreFeaturesAndLimits,
+    WGPUFeatureName_DepthClipControl,
+    WGPUFeatureName_Depth32FloatStencil8,
+    WGPUFeatureName_TextureCompressionBC,
+    WGPUFeatureName_TextureCompressionBCSliced3D,
+    WGPUFeatureName_TextureCompressionETC2,
+    WGPUFeatureName_TextureCompressionASTC,
+    WGPUFeatureName_TextureCompressionASTCSliced3D,
+    WGPUFeatureName_TimestampQuery,
+    WGPUFeatureName_IndirectFirstInstance,
+    WGPUFeatureName_ShaderF16,
+    WGPUFeatureName_RG11B10UfloatRenderable,
+    WGPUFeatureName_Float32Filterable,
+    WGPUFeatureName_Float32Blendable,
+    WGPUFeatureName_ClipDistances,
+    WGPUFeatureName_DualSourceBlending,
+    WGPUFeatureName_TextureFormatsTier1,
+    WGPUFeatureName_TextureComponentSwizzle,
+};
+}  // namespace
 
 #if !ANGLE_WEBGPU_HAS_WINDOW_SURFACE_TYPE
 WindowSurfaceWgpu *CreateWgpuWindowSurface(const egl::SurfaceState &surfaceState,
@@ -84,10 +111,18 @@ egl::Error DisplayWgpu::initialize(egl::Display *display)
     }
     else
     {
-        ANGLE_TRY(createWgpuDevice());
+        egl::Error err = createWgpuDevice();
+        if (err.isError())
+        {
+            terminate();
+            return err;
+        }
     }
 
     mQueue = webgpu::QueueHandle::Acquire(&mProcTable, mProcTable.deviceGetQueue(mDevice.get()));
+
+    mLostFuture = mProcTable.deviceGetLostFuture(mDevice.get());
+    mDeviceLost = false;
 
     mFormatTable.initialize();
 
@@ -119,28 +154,38 @@ egl::Error DisplayWgpu::initialize(egl::Display *display)
 
     initializeFeatures();
 
-    webgpu::GenerateCaps(mLimitsWgpu, &mGLCaps, &mGLTextureCaps, &mGLExtensions, &mGLLimitations,
-                         &mEGLCaps, &mEGLExtensions, &mMaxSupportedClientVersion);
+    const bool float32Filterable =
+        mProcTable.deviceHasFeature(mDevice.get(), WGPUFeatureName_Float32Filterable);
+    webgpu::GenerateCaps(mLimitsWgpu, float32Filterable, &mGLCaps, &mGLTextureCaps, &mGLExtensions,
+                         &mGLLimitations, &mEGLCaps, &mEGLExtensions, &mMaxSupportedClientVersion);
 
     return egl::NoError();
 }
 
 void DisplayWgpu::terminate()
 {
-    mAdapter  = nullptr;
-    mInstance = nullptr;
-    mDevice   = nullptr;
-    mQueue    = nullptr;
+    mQueue      = nullptr;
+    mDevice     = nullptr;
+    mAdapter    = nullptr;
+    mInstance   = nullptr;
+    mLostFuture = {};
+    mDeviceLost = false;
 }
 
-egl::Error DisplayWgpu::makeCurrent(egl::Display *display,
-                                    egl::Surface *drawSurface,
-                                    egl::Surface *readSurface,
-                                    gl::Context *context)
+bool DisplayWgpu::hasWgpuFeature(WGPUFeatureName feature) const
+{
+    // Query the device rather than remember what was requested, so that this works for a device
+    // that the embedder provides too.
+    return mProcTable.deviceHasFeature(mDevice.get(), feature);
+}
+
+egl::Error ThreadSafeDisplayWgpu::makeCurrent(egl::Surface *drawSurface,
+                                              egl::Surface *readSurface,
+                                              gl::Context *context)
 {
     // Ensure that the correct global DebugAnnotator is installed when the end2end tests change
     // the ANGLE back-end (done frequently).
-    display->setGlobalDebugAnnotator();
+    angle::SetGlobalDebugAnnotator();
 
     return egl::NoError();
 }
@@ -188,17 +233,58 @@ egl::ConfigSet DisplayWgpu::generateConfigs()
 
     egl::ConfigSet configSet;
     configSet.add(config);
+
+    // A multisampled config of the same buffers, which has a multisample buffer of 4 samples of
+    // color, depth and stencil (OpenGL ES 3.0 specification, section 3.3), as WebGPU multisamples
+    // only with 4 samples. WebGPU can multisample and resolve BGRA8.
+    egl::Config multisampledConfig   = config;
+    multisampledConfig.sampleBuffers = 1;
+    multisampledConfig.samples       = 4;
+    configSet.add(multisampledConfig);
+
     return configSet;
 }
 
-bool ThreadSafeDisplayWgpu::testDeviceLost()
+bool DisplayWgpu::testDeviceLost()
 {
-    return false;
+    return checkDeviceLost();
 }
 
-egl::Error ThreadSafeDisplayWgpu::restoreLostDevice(const egl::ThreadSafeDisplay *display)
+egl::Error DisplayWgpu::restoreLostDevice(const egl::ThreadSafeDisplay *display)
 {
+    return egl::Error(EGL_BAD_DISPLAY);
+}
+
+egl::Error DisplayWgpu::loseDevice()
+{
+    mProcTable.deviceDestroy(mDevice.get());
     return egl::NoError();
+}
+
+bool DisplayWgpu::checkDeviceLost()
+{
+    if (isDeviceLostDetected())
+    {
+        return true;
+    }
+    if (!mInstance)
+    {
+        return false;
+    }
+
+    WGPUFutureWaitInfo waitInfo = WGPU_FUTURE_WAIT_INFO_INIT;
+    waitInfo.future             = mLostFuture;
+    mProcTable.instanceWaitAny(mInstance.get(), 1, &waitInfo, 0);
+    if (!waitInfo.completed)
+    {
+        return false;
+    }
+
+    if (!mDeviceLost.exchange(true, std::memory_order_acq_rel))
+    {
+        WARN() << "The WebGPU device is lost.";
+    }
+    return true;
 }
 
 egl::Error DisplayWgpu::validateClientBuffer(const egl::Config *configuration,
@@ -225,7 +311,8 @@ egl::Error DisplayWgpu::validateImageClientBuffer(const gl::Context *context,
         case EGL_WEBGPU_TEXTURE_ANGLE:
             return validateExternalWebGPUTexture(clientBuffer, attribs);
         default:
-            return DisplayImpl::validateImageClientBuffer(context, target, clientBuffer, attribs);
+            return ThreadSafeDisplayImpl::validateImageClientBuffer(context, target, clientBuffer,
+                                                                    attribs);
     }
 }
 
@@ -371,14 +458,6 @@ rx::ContextImpl *DisplayWgpu::createContext(const gl::State &state,
     return new ContextWgpu(state, errorSet, this);
 }
 
-StreamProducerImpl *DisplayWgpu::createStreamProducerD3DTexture(
-    egl::Stream::ConsumerType consumerType,
-    const egl::AttributeMap &attribs)
-{
-    UNIMPLEMENTED();
-    return nullptr;
-}
-
 ShareGroupImpl *DisplayWgpu::createShareGroup(const egl::ShareGroupState &state)
 {
     return new ShareGroupWgpu(state);
@@ -457,9 +536,14 @@ egl::Error DisplayWgpu::createWgpuDevice()
                                                                                     mProcTable.createInstance(&instanceDescriptor));
     }
 
+    if (!mInstance)
+    {
+        return egl::Error(EGL_BAD_ALLOC, "Failed to create WebGPU instance");
+    }
+
     struct RequestAdapterResult
     {
-        WGPURequestAdapterStatus status;
+        WGPURequestAdapterStatus status = WGPURequestAdapterStatus_Error;
         webgpu::AdapterHandle adapter;
         std::string message;
     };
@@ -487,20 +571,42 @@ egl::Error DisplayWgpu::createWgpuDevice()
         mInstance.get(), &requestAdapterOptions, requestAdapterCallback);
 
     WGPUWaitStatus status = mProcTable.instanceWaitAny(mInstance.get(), 1, &futureWaitInfo, -1);
-    if (webgpu::IsWgpuError(status))
+    if (webgpu::IsWgpuError(status) || webgpu::IsWgpuError(adapterResult.status) ||
+        !adapterResult.adapter)
     {
         std::ostringstream err;
         err << "Failed to get WebGPU adapter: " << adapterResult.message;
         return egl::Error(EGL_BAD_ALLOC, err.str());
     }
 
-    mAdapter = adapterResult.adapter;
+    mAdapter = std::move(adapterResult.adapter);
 
-    std::vector<WGPUFeatureName> requiredFeatures;  // empty for now
+    // Request the optional features that the backend can use. Among them, r32float, rg32float and
+    // rgba32float textures are filterable with float32-filterable. The bind groups of the programs
+    // need it to sample them (GenerateCaps()).
+    std::vector<WGPUFeatureName> requiredFeatures;
+    for (WGPUFeatureName feature : kOptionalWgpuFeatures)
+    {
+        if (mProcTable.adapterHasFeature(mAdapter.get(), feature))
+        {
+            requiredFeatures.push_back(feature);
+        }
+    }
+
+    // Request everything the adapter supports instead of the WebGPU default limits, which are
+    // lower than what the hardware supports (e.g. 8192 for maxTextureDimension2D, 256 for
+    // maxTextureArrayLayers and 16 for maxInterStageShaderVariables). The GL caps are derived from
+    // the device's limits.
+    WGPULimits requiredLimits = WGPU_LIMITS_INIT;
+    if (mProcTable.adapterGetLimits(mAdapter.get(), &requiredLimits) != WGPUStatus_Success)
+    {
+        return egl::Error(EGL_BAD_ALLOC, "Failed to get WebGPU adapter limits");
+    }
 
     WGPUDeviceDescriptor deviceDesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     deviceDesc.requiredFeatureCount = requiredFeatures.size();
     deviceDesc.requiredFeatures     = requiredFeatures.data();
+    deviceDesc.requiredLimits       = &requiredLimits;
     deviceDesc.uncapturedErrorCallbackInfo.callback =
         [](WGPUDevice const *device, WGPUErrorType type, struct WGPUStringView message,
            void *userdata1, void *userdata2) {
@@ -512,7 +618,7 @@ egl::Error DisplayWgpu::createWgpuDevice()
 
     struct RequestDeviceResult
     {
-        WGPURequestDeviceStatus status;
+        WGPURequestDeviceStatus status = WGPURequestDeviceStatus_Error;
         webgpu::DeviceHandle device;
         std::string message;
     };
@@ -537,14 +643,15 @@ egl::Error DisplayWgpu::createWgpuDevice()
         mProcTable.adapterRequestDevice(mAdapter.get(), &deviceDesc, requestDeviceCallback);
 
     status = mProcTable.instanceWaitAny(mInstance.get(), 1, &futureWaitInfo, -1);
-    if (webgpu::IsWgpuError(status))
+    if (webgpu::IsWgpuError(status) || webgpu::IsWgpuError(deviceResult.status) ||
+        !deviceResult.device)
     {
         std::ostringstream err;
         err << "Failed to get WebGPU device: " << deviceResult.message;
         return egl::Error(EGL_BAD_ALLOC, err.str());
     }
 
-    mDevice = deviceResult.device;
+    mDevice = std::move(deviceResult.device);
 
     return egl::NoError();
 }

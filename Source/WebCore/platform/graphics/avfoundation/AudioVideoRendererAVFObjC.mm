@@ -51,8 +51,11 @@
 #import "VideoLayerManagerObjC.h"
 #import "VideoMediaSampleRenderer.h"
 #import "WebSampleBufferVideoRendering.h"
+#import <wtf/Borrow.h>
 
 #import <AVFoundation/AVFoundation.h>
+#import <cmath>
+#import <limits>
 #import <pal/avfoundation/MediaTimeAVFoundation.h>
 #import <pal/spi/cocoa/AVFoundationSPI.h>
 #import <pal/spi/cocoa/QuartzCoreSPI.h>
@@ -62,6 +65,7 @@
 #import <wtf/NeverDestroyed.h>
 #import <wtf/SoftLinking.h>
 #import <wtf/TZoneMallocInlines.h>
+#import <wtf/WeakObjCPtr.h>
 #import <wtf/WorkQueue.h>
 #import <wtf/cocoa/Entitlements.h>
 #import <wtf/darwin/DispatchExtras.h>
@@ -75,7 +79,7 @@
 #if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/AVSampleBufferRenderSynchronizerAdditions.mm>)
 #import <WebKitAdditions/AVSampleBufferRenderSynchronizerAdditions.mm>
 #else
-static void setSynchronizerScreenReserved(AVSampleBufferRenderSynchronizer *, bool) { }
+NODELETE static void setSynchronizerScreenReserved(AVSampleBufferRenderSynchronizer *, bool) { }
 #endif
 
 @interface AVSampleBufferDisplayLayer (Staging_100128644)
@@ -118,15 +122,18 @@ AudioVideoRendererAVFObjC::AudioVideoRendererAVFObjC(const Logger& originalLogge
     , m_sharedTimebase(WTF::move(sharedTimebase))
 #if ENABLE(ENCRYPTED_MEDIA) && HAVE(AVCONTENTKEYSESSION)
     , m_keyStatusesChangedObserver(Observer<void()>::create([weakThis = ThreadSafeWeakPtr { *this }] {
-        if (RefPtr protectedThis = weakThis.get())
-            protectedThis->tryToEnqueueBlockedSamples();
+        RefPtr protectedThis = weakThis;
+        if (!protectedThis)
+            return;
+        protectedThis->m_currentTrackIds.clear();
+        protectedThis->tryToEnqueueBlockedSamples();
     }))
 #endif
 {
     // addPeriodicTimeObserverForInterval: throws an exception if you pass a non-numeric CMTime, so just use
     // an arbitrarily large time value of once an hour:
     __block ThreadSafeWeakPtr weakThis { *this };
-    m_timeJumpedObserver = [m_synchronizer addPeriodicTimeObserverForInterval:PAL::toCMTime(MediaTime::createWithDouble(3600)) queue:mainDispatchQueueSingleton() usingBlock:^(CMTime time) {
+    lazyInitialize(m_timeJumpedObserver, retainPtr([m_synchronizer addPeriodicTimeObserverForInterval:PAL::toCMTime(MediaTime::createWithDouble(3600)) queue:mainDispatchQueueSingleton() usingBlock:^(CMTime time) {
 #if LOG_DISABLED
         UNUSED_PARAM(time);
 #endif
@@ -139,7 +146,7 @@ AudioVideoRendererAVFObjC::AudioVideoRendererAVFObjC(const Logger& originalLogge
 
         m_isSynchronizerSeeking = false;
         maybeCompleteSeek();
-    }];
+    }]));
     stall();
 }
 
@@ -169,8 +176,30 @@ AudioVideoRendererAVFObjC::~AudioVideoRendererAVFObjC()
 #endif
 }
 
+void AudioVideoRendererAVFObjC::shutdown()
+{
+    if (std::exchange(m_isShutdown, true))
+        return;
+    ALWAYS_LOG(LOGIDENTIFIER);
+
+    cancelSeekingPromiseIfNeeded();
+    cancelTimeReachedAction();
+
+    for (auto& renderer : borrow(m_audioRenderers).values()) {
+        removeRendererFromSynchronizerIfNeeded(renderer.get());
+        m_listener->stopObservingAudioRenderer(renderer.get());
+        [renderer stopRequestingMediaData];
+    }
+    m_audioRenderers.clear();
+    m_audioTracksMap.clear();
+
+    destroyVideoTrack();
+}
+
 void AudioVideoRendererAVFObjC::setPreferences(VideoRendererPreferences preferences)
 {
+    if (m_isShutdown)
+        return;
     m_preferences = preferences;
     if (auto* videoRenderer = m_videoRenderer.get())
         videoRenderer->setPreferences(preferences);
@@ -178,6 +207,8 @@ void AudioVideoRendererAVFObjC::setPreferences(VideoRendererPreferences preferen
 
 void AudioVideoRendererAVFObjC::setHasProtectedVideoContent(bool protectedContent)
 {
+    if (m_isShutdown)
+        return;
     ALWAYS_LOG(LOGIDENTIFIER, "protectedContent: ", protectedContent);
 
     if (std::exchange(m_hasProtectedVideoContent, protectedContent) != protectedContent)
@@ -186,16 +217,18 @@ void AudioVideoRendererAVFObjC::setHasProtectedVideoContent(bool protectedConten
 
 std::optional<TracksRendererManager::TrackIdentifier> AudioVideoRendererAVFObjC::addTrack(TrackType type)
 {
+    if (m_isShutdown)
+        return { };
     auto identifier = TrackIdentifier::generate();
     m_trackTypes.add(identifier, type);
     ALWAYS_LOG(LOGIDENTIFIER, toString(identifier));
 
     switch (type) {
     case TrackType::Video:
-        if (RefPtr videoRenderer = m_videoRenderer) {
-            videoRenderer->stopRequestingMediaData();
+        cancelVideoDataRequest();
+        m_requestVideoPromise.reset();
+        if (RefPtr videoRenderer = m_videoRenderer)
             videoRenderer->flush();
-        }
         m_enabledVideoTrackId = identifier;
         updateDisplayLayerIfNeeded();
         break;
@@ -210,6 +243,8 @@ std::optional<TracksRendererManager::TrackIdentifier> AudioVideoRendererAVFObjC:
 
 void AudioVideoRendererAVFObjC::removeTrack(TrackIdentifier trackId)
 {
+    if (m_isShutdown)
+        return;
     ALWAYS_LOG(LOGIDENTIFIER, toString(trackId));
     auto type = typeOf(trackId);
     if (!type)
@@ -231,8 +266,11 @@ void AudioVideoRendererAVFObjC::removeTrack(TrackIdentifier trackId)
     m_trackTypes.remove(trackId);
 }
 
-void AudioVideoRendererAVFObjC::enqueueSample(TrackIdentifier trackId, Ref<MediaSample>&& sample, std::optional<MediaTime> minimumUpcomingTime)
+void AudioVideoRendererAVFObjC::enqueueSample(TrackIdentifier trackId, Ref<MediaSample>&& sampleMoveIn, std::optional<MediaTime> minimumUpcomingTime)
 {
+    const Ref sample = WTF::move(sampleMoveIn);
+    if (m_isShutdown)
+        return;
     auto type = typeOf(trackId);
     if (!type)
         return;
@@ -285,7 +323,7 @@ void AudioVideoRendererAVFObjC::enqueueSample(TrackIdentifier trackId, Ref<Media
             videoRenderer->enqueueSample(sample, minimumUpcomingTime);
             if (!m_hasEverSubmittedVideoSample) {
                 m_hasEverSubmittedVideoSample = true;
-                m_previousRendererConfiguration.isRenderingCompressedVideo = !isUsingDecompressionSession();
+                m_previousRendererConfiguration.isRenderingCompressedVideo = !isUsingDecompressionSession() && !isReceivingDecodedSamples();
             }
         }
         break;
@@ -329,6 +367,8 @@ bool AudioVideoRendererAVFObjC::isReadyForMoreSamples(TrackIdentifier trackId)
 
 Ref<AudioVideoRenderer::RequestPromise> AudioVideoRendererAVFObjC::requestMediaDataWhenReady(TrackIdentifier trackId)
 {
+    if (m_isShutdown)
+        return RequestPromise::createAndReject(PlatformMediaError::Shutdown);
     auto type = typeOf(trackId);
     if (!type)
         return RequestPromise::createAndReject(PlatformMediaError::LogicError);
@@ -336,52 +376,33 @@ Ref<AudioVideoRenderer::RequestPromise> AudioVideoRendererAVFObjC::requestMediaD
     DEBUG_LOG(LOGIDENTIFIER, "trackId: ", toString(trackId), " isEnabledVideoTrackId: ", isEnabledVideoTrackId(trackId));
 
     switch (*type) {
-    case TrackType::Video:
+    case TrackType::Video: {
         ASSERT(m_videoRenderer);
-        if (RefPtr videoRenderer = m_videoRenderer) {
-            m_requestVideoPromise.emplace(PlatformMediaError::Cancelled);
-            videoRenderer->requestMediaDataWhenReady([trackId, weakThis = ThreadSafeWeakPtr { *this }] {
-                RefPtr protectedThis = weakThis.get();
-                if (!protectedThis)
-                    return;
-                if (!protectedThis->m_readyToRequestVideoData) {
-                    DEBUG_LOG_WITH_THIS(protectedThis, LOGIDENTIFIER_WITH_THIS(protectedThis), "Not ready to request video data, ignoring");
-                    return;
-                }
-                if (RefPtr videoRenderer = protectedThis->m_videoRenderer)
-                    videoRenderer->stopRequestingMediaData();
-                if (auto existingPromise = std::exchange(protectedThis->m_requestVideoPromise, std::nullopt))
-                    existingPromise->resolve(trackId);
-            });
-            return m_requestVideoPromise->promise();
-        }
-        break;
-    case TrackType::Audio:
-        if (RetainPtr audioRenderer = audioRendererFor(trackId)) {
-            auto& property = audioTrackPropertiesFor(trackId);
-            property.requestPromise = makeUnique<RequestPromise::AutoRejectProducer>(PlatformMediaError::Cancelled);
-            auto handler = makeBlockPtr([trackId, weakThis = ThreadSafeWeakPtr { *this }] {
-                RefPtr protectedThis = weakThis.get();
-                if (!protectedThis)
-                    return;
-
-                RetainPtr audioRenderer = protectedThis->audioRendererFor(trackId);
-                if (!audioRenderer)
-                    return;
-
-                auto& property = protectedThis->audioTrackPropertiesFor(trackId);
-                if (!property.readyToRequestAudioData) {
-                    DEBUG_LOG_WITH_THIS(protectedThis, LOGIDENTIFIER_WITH_THIS(protectedThis), "Not ready to request audio data, ignoring");
-                    return;
-                }
-                [audioRenderer stopRequestingMediaData];
-                if (auto existingPromise = std::exchange(property.requestPromise, nullptr))
-                    existingPromise->resolve(trackId);
-            });
-            [audioRenderer requestMediaDataWhenReadyOnQueue:mainDispatchQueueSingleton() usingBlock:handler.get()];
-            return property.requestPromise->promise();
-        }
-        break;
+        if (!m_videoRenderer)
+            break;
+        cancelVideoDataRequest();
+        m_requestVideoPromise.reset();
+        if (isReadyForMoreSamples(trackId))
+            return RequestPromise::createAndResolve(trackId);
+        m_requestVideoPromise.emplace(PlatformMediaError::Cancelled);
+        Ref promise = m_requestVideoPromise->promise();
+        if (m_readyToRequestVideoData)
+            requestVideoDataWhenReady(trackId);
+        return promise;
+    }
+    case TrackType::Audio: {
+        if (!audioRendererFor(trackId))
+            break;
+        auto& property = audioTrackPropertiesFor(trackId);
+        property.requestPromise = nullptr;
+        if (isReadyForMoreSamples(trackId))
+            return RequestPromise::createAndResolve(trackId);
+        property.requestPromise = makeUnique<RequestPromise::AutoRejectProducer>(PlatformMediaError::Cancelled);
+        Ref promise = property.requestPromise->promise();
+        if (property.readyToRequestAudioData)
+            requestAudioDataWhenReady(trackId);
+        return promise;
+    }
     default:
         ASSERT_NOT_REACHED();
         break;
@@ -389,8 +410,95 @@ Ref<AudioVideoRenderer::RequestPromise> AudioVideoRendererAVFObjC::requestMediaD
     return RequestPromise::createAndReject(PlatformMediaError::LogicError);
 }
 
+void AudioVideoRendererAVFObjC::requestVideoDataWhenReady(TrackIdentifier trackId)
+{
+    ASSERT(m_requestVideoPromise);
+    ASSERT(m_readyToRequestVideoData);
+    ASSERT(!m_videoDataRequest->hasCallback());
+
+    RefPtr videoRenderer = m_videoRenderer;
+    if (!videoRenderer)
+        return;
+
+    videoRenderer->requestMediaDataWhenReady()->whenSettled(RunLoop::mainSingleton(), [trackId, weakThis = ThreadSafeWeakPtr { *this }](auto&& result) {
+        RefPtr protectedThis = weakThis.get();
+        if (!protectedThis)
+            return;
+        protectedThis->m_videoDataRequest->complete();
+        if (!result)
+            return;
+        ASSERT(protectedThis->m_readyToRequestVideoData);
+        ASSERT(protectedThis->m_requestVideoPromise);
+        std::exchange(protectedThis->m_requestVideoPromise, std::nullopt)->resolve(trackId);
+    })->track(m_videoDataRequest);
+}
+
+void AudioVideoRendererAVFObjC::cancelVideoDataRequest()
+{
+    if (m_videoDataRequest->hasCallback())
+        m_videoDataRequest->disconnect();
+    if (RefPtr videoRenderer = m_videoRenderer)
+        videoRenderer->stopRequestingMediaData();
+}
+
+void AudioVideoRendererAVFObjC::clearReadyToRequestVideoData()
+{
+    m_readyToRequestVideoData = false;
+    cancelVideoDataRequest();
+}
+
+void AudioVideoRendererAVFObjC::requestAudioDataWhenReady(TrackIdentifier trackId)
+{
+    RetainPtr audioRenderer = audioRendererFor(trackId);
+    if (!audioRenderer)
+        return;
+
+    auto handler = makeBlockPtr([trackId, weakThis = ThreadSafeWeakPtr { *this }, weakAudioRenderer = WeakObjCPtr { audioRenderer.get() }] {
+        [protect(weakAudioRenderer) stopRequestingMediaData];
+
+        RefPtr protectedThis = weakThis.get();
+        if (!protectedThis || !protectedThis->audioRendererFor(trackId))
+            return;
+
+        auto& property = protectedThis->audioTrackPropertiesFor(trackId);
+        if (!property.readyToRequestAudioData) {
+            DEBUG_LOG_WITH_THIS(protectedThis, LOGIDENTIFIER_WITH_THIS(protectedThis), "Not ready to request audio data, deferring");
+            return;
+        }
+        if (auto existingPromise = std::exchange(property.requestPromise, nullptr))
+            existingPromise->resolve(trackId);
+    });
+    [audioRenderer requestMediaDataWhenReadyOnQueue:mainDispatchQueueSingleton() usingBlock:handler.get()];
+}
+
+void AudioVideoRendererAVFObjC::setReadyToRequestVideoData()
+{
+    m_readyToRequestVideoData = true;
+    if (!m_requestVideoPromise || m_videoDataRequest->hasCallback() || !m_enabledVideoTrackId)
+        return;
+    auto trackId = *m_enabledVideoTrackId;
+    if (isReadyForMoreSamples(trackId))
+        std::exchange(m_requestVideoPromise, std::nullopt)->resolve(trackId);
+    else
+        requestVideoDataWhenReady(trackId);
+}
+
+void AudioVideoRendererAVFObjC::setReadyToRequestAudioData(TrackIdentifier trackId)
+{
+    auto& property = audioTrackPropertiesFor(trackId);
+    property.readyToRequestAudioData = true;
+    if (!property.requestPromise)
+        return;
+    if (isReadyForMoreSamples(trackId))
+        std::exchange(property.requestPromise, nullptr)->resolve(trackId);
+    else
+        requestAudioDataWhenReady(trackId);
+}
+
 void AudioVideoRendererAVFObjC::notifyTrackNeedsReenqueuing(TrackIdentifier trackId, Function<void(TrackIdentifier, const MediaTime&)>&& callback)
 {
+    if (m_isShutdown)
+        return;
     auto type = typeOf(trackId);
     if (!type)
         return;
@@ -398,11 +506,13 @@ void AudioVideoRendererAVFObjC::notifyTrackNeedsReenqueuing(TrackIdentifier trac
     switch (*type) {
     case TrackType::Video:
         break;
-    case TrackType::Audio:
+    case TrackType::Audio: {
         ASSERT(m_audioTracksMap.contains(trackId));
-        if (auto it = m_audioTracksMap.find(trackId); it != m_audioTracksMap.end())
+        Borrow audioTracksMap { m_audioTracksMap };
+        if (auto it = audioTracksMap->find(trackId); it != audioTracksMap->end())
             it->value.callbackForReenqueuing = WTF::move(callback);
         break;
+    }
     default:
         ASSERT_NOT_REACHED();
         break;
@@ -411,6 +521,8 @@ void AudioVideoRendererAVFObjC::notifyTrackNeedsReenqueuing(TrackIdentifier trac
 
 void AudioVideoRendererAVFObjC::flush()
 {
+    if (m_isShutdown)
+        return;
     ALWAYS_LOG(LOGIDENTIFIER);
 
     cancelSeekingPromiseIfNeeded();
@@ -423,6 +535,8 @@ void AudioVideoRendererAVFObjC::flush()
 
 void AudioVideoRendererAVFObjC::flushTrack(TrackIdentifier trackId)
 {
+    if (m_isShutdown)
+        return;
     ALWAYS_LOG(LOGIDENTIFIER, toString(trackId));
 
     auto type = typeOf(trackId);
@@ -445,6 +559,8 @@ void AudioVideoRendererAVFObjC::flushTrack(TrackIdentifier trackId)
 
 void AudioVideoRendererAVFObjC::applicationWillResignActive()
 {
+    if (m_isShutdown)
+        return;
     RefPtr videoRenderer = m_videoRenderer;
     if (!videoRenderer || !videoRenderer->isUsingDecompressionSession())
         return;
@@ -460,12 +576,18 @@ void AudioVideoRendererAVFObjC::applicationWillResignActive()
 
 void AudioVideoRendererAVFObjC::notifyWhenErrorOccurs(Function<void(PlatformMediaError)>&& callback)
 {
+    if (m_isShutdown) {
+        callback(PlatformMediaError::Shutdown);
+        return;
+    }
     m_errorCallback = WTF::move(callback);
 }
 
 // Synchronizer interface
 void AudioVideoRendererAVFObjC::play(std::optional<MonotonicTime> hostTime)
 {
+    if (m_isShutdown)
+        return;
     ALWAYS_LOG(LOGIDENTIFIER, "m_rate: ", m_rate, " seeking: ", seeking());
     m_isPlaying = true;
     if (!seeking())
@@ -474,6 +596,8 @@ void AudioVideoRendererAVFObjC::play(std::optional<MonotonicTime> hostTime)
 
 void AudioVideoRendererAVFObjC::pause(std::optional<MonotonicTime> hostTime)
 {
+    if (m_isShutdown)
+        return;
     ALWAYS_LOG(LOGIDENTIFIER, "m_rate: ", m_rate);
     m_isPlaying = false;
     // Capture current time to prevent time going backwards after resume.
@@ -517,6 +641,12 @@ MediaTime AudioVideoRendererAVFObjC::currentTime() const
 
 void AudioVideoRendererAVFObjC::setRate(double rate)
 {
+    if (m_isShutdown)
+        return;
+
+    if (!std::isfinite(rate) || rate < 0 || rate > std::numeric_limits<float>::max())
+        rate = 0;
+
     ALWAYS_LOG(LOGIDENTIFIER, "m_rate: ", rate);
 
     if (m_rate == rate)
@@ -582,12 +712,16 @@ void AudioVideoRendererAVFObjC::publishSnapshot(MediaTime currentTime, double pl
 
 void AudioVideoRendererAVFObjC::stall()
 {
+    if (m_isShutdown)
+        return;
     ALWAYS_LOG(LOGIDENTIFIER, "playing: ", m_isPlaying, " rate: ", m_rate);
     setSynchronizerRate(0, { });
 }
 
 Ref<MediaTimePromise> AudioVideoRendererAVFObjC::notifyTimeReachedAndStall(const MediaTime& timeBoundary)
 {
+    if (m_isShutdown)
+        return MediaTimePromise::createAndReject(PlatformMediaError::Shutdown);
     cancelTimeReachedAction();
 
     if (timeBoundary <= currentTime()) {
@@ -647,6 +781,8 @@ void AudioVideoRendererAVFObjC::cancelTimeReachedAction()
 
 void AudioVideoRendererAVFObjC::performTaskAtTime(const MediaTime& time, Function<void(const MediaTime&)>&& task)
 {
+    if (m_isShutdown)
+        return;
     cancelPerformTaskAtTimeObserverIfNeeded();
 
     RetainPtr<NSArray> times = @[[NSValue valueWithCMTime:PAL::toCMTime(time)]];
@@ -672,6 +808,8 @@ void AudioVideoRendererAVFObjC::performTaskAtTime(const MediaTime& time, Functio
 
 void AudioVideoRendererAVFObjC::setTimeObserver(Seconds interval, Function<void(const MediaTime&)>&& callback)
 {
+    if (m_isShutdown)
+        return;
     cancelTimeObserver();
 
     if (!callback)
@@ -701,6 +839,8 @@ void AudioVideoRendererAVFObjC::cancelPerformTaskAtTimeObserverIfNeeded()
 
 Ref<MediaTimePromise> AudioVideoRendererAVFObjC::prepareToSeek(const MediaTime& seekTime)
 {
+    if (m_isShutdown)
+        return MediaTimePromise::createAndReject(PlatformMediaError::Shutdown);
     ALWAYS_LOG(LOGIDENTIFIER, "state: ", toString(m_seekState));
 
     cancelSeekingPromiseIfNeeded();
@@ -714,7 +854,7 @@ Ref<MediaTimePromise> AudioVideoRendererAVFObjC::prepareToSeek(const MediaTime& 
         // In cases where the destination seek time matches too closely the synchronizer's existing time
         // no time jumped notification will be issued. In this case, just notify the MediaPlayer that
         // the seek completed successfully.
-        setTimeFloor(synchronizerTime);
+        setTimeFloor(seekTime);
         m_seekState = SeekCompleted;
 
         auto shouldBePlaying = this->shouldBePlaying();
@@ -725,15 +865,16 @@ Ref<MediaTimePromise> AudioVideoRendererAVFObjC::prepareToSeek(const MediaTime& 
         else
             updateSharedTimebase();
 
-        return MediaTimePromise::createAndResolve(synchronizerTime);
+        return MediaTimePromise::createAndResolve(seekTime);
     }
 
     setHasAvailableVideoFrame(false);
-    m_readyToRequestVideoData = false;
+    clearReadyToRequestVideoData();
     for (auto& properties : m_audioTracksMap.values()) {
         properties.hasAudibleSample = false;
         properties.readyToRequestAudioData = false;
     }
+    removeBlockedSamples();
 
     setTimeFloor(seekTime);
     m_isSynchronizerSeeking = isSynchronizerSeeking;
@@ -745,6 +886,8 @@ Ref<MediaTimePromise> AudioVideoRendererAVFObjC::prepareToSeek(const MediaTime& 
 
 Ref<GenericPromise> AudioVideoRendererAVFObjC::finishSeek(const MediaTime& seekTime)
 {
+    if (m_isShutdown)
+        return GenericPromise::createAndReject();
     ALWAYS_LOG(LOGIDENTIFIER, seekTime, "state: ", toString(m_seekState), " m_isSynchronizerSeeking: ", m_isSynchronizerSeeking, " hasAvailableVideoFrame: ", m_videoRenderer && allRenderersHaveAvailableSamples());
 
     if (m_seekState != Seeking)
@@ -758,6 +901,8 @@ Ref<GenericPromise> AudioVideoRendererAVFObjC::finishSeek(const MediaTime& seekT
 
 void AudioVideoRendererAVFObjC::notifyEffectiveRateChanged(Function<void(double)>&& callback)
 {
+    if (m_isShutdown)
+        return;
     m_effectiveRateChangedCallback = WTF::move(callback);
     // False positive see webkit.org/b/298024
     SUPPRESS_UNRETAINED_ARG m_effectiveRateChangedListener = EffectiveRateChangedListener::create([weakThis = ThreadSafeWeakPtr { *this }](double rate) mutable {
@@ -830,6 +975,8 @@ void AudioVideoRendererAVFObjC::cancelStartupGateObserver()
 
 void AudioVideoRendererAVFObjC::setVolume(float volume)
 {
+    if (m_isShutdown)
+        return;
     m_volume = volume;
     applyOnAudioRenderers([&](auto* renderer) {
         [renderer setVolume:volume];
@@ -838,6 +985,8 @@ void AudioVideoRendererAVFObjC::setVolume(float volume)
 
 void AudioVideoRendererAVFObjC::setMuted(bool muted)
 {
+    if (m_isShutdown)
+        return;
     m_muted = muted;
     applyOnAudioRenderers([&](auto* renderer) {
         [renderer setMuted:muted];
@@ -846,6 +995,8 @@ void AudioVideoRendererAVFObjC::setMuted(bool muted)
 
 void AudioVideoRendererAVFObjC::setPreservesPitchAndCorrectionAlgorithm(bool preservesPitch, std::optional<PitchCorrectionAlgorithm> pitchCorrectionAlgorithm)
 {
+    if (m_isShutdown)
+        return;
     m_preservesPitch = preservesPitch;
     m_pitchCorrectionAlgorithm = pitchCorrectionAlgorithm;
     RetainPtr algorithm = MediaSessionManagerCocoa::audioTimePitchAlgorithmForMediaPlayerPitchCorrectionAlgorithm(pitchCorrectionAlgorithm.value_or(PitchCorrectionAlgorithm::BestAllAround), preservesPitch, m_rate).createNSString();
@@ -862,6 +1013,8 @@ void AudioVideoRendererAVFObjC::setAudioTimePitchAlgorithm(AVSampleBufferAudioRe
 #if HAVE(AUDIO_OUTPUT_DEVICE_UNIQUE_ID)
 void AudioVideoRendererAVFObjC::setOutputDeviceId(const String& outputDeviceId)
 {
+    if (m_isShutdown)
+        return;
     m_audioOutputDeviceId = outputDeviceId;
     if (!outputDeviceId)
         return;
@@ -886,6 +1039,8 @@ void AudioVideoRendererAVFObjC::setOutputDeviceIdOnRenderer(AVSampleBufferAudioR
 
 void AudioVideoRendererAVFObjC::setIsVisible(bool visible)
 {
+    if (m_isShutdown)
+        return;
     if (m_visible == visible)
         return;
     m_visible = visible;
@@ -896,11 +1051,15 @@ void AudioVideoRendererAVFObjC::setIsVisible(bool visible)
 
 void AudioVideoRendererAVFObjC::setPresentationSize(const IntSize& newSize)
 {
+    if (m_isShutdown)
+        return;
     m_presentationSize = newSize;
 }
 
 void AudioVideoRendererAVFObjC::setShouldMaintainAspectRatio(bool shouldMaintainAspectRatio)
 {
+    if (m_isShutdown)
+        return;
     if (m_shouldMaintainAspectRatio == shouldMaintainAspectRatio)
         return;
 
@@ -920,6 +1079,8 @@ void AudioVideoRendererAVFObjC::setShouldMaintainAspectRatio(bool shouldMaintain
 
 void AudioVideoRendererAVFObjC::renderingCanBeAcceleratedChanged(bool isAccelerated)
 {
+    if (m_isShutdown)
+        return;
     ALWAYS_LOG(LOGIDENTIFIER, isAccelerated);
     m_renderingCanBeAccelerated = isAccelerated;
     updateDisplayLayerIfNeeded();
@@ -927,33 +1088,45 @@ void AudioVideoRendererAVFObjC::renderingCanBeAcceleratedChanged(bool isAccelera
 
 void AudioVideoRendererAVFObjC::contentBoxRectChanged(const LayoutRect& newRect)
 {
+    if (m_isShutdown)
+        return;
     if (!layerOrVideoRenderer() && !newRect.isEmpty())
         updateDisplayLayerIfNeeded();
 }
 
 void AudioVideoRendererAVFObjC::notifyFirstFrameAvailable(Function<void()>&& callback)
 {
+    if (m_isShutdown)
+        return;
     m_firstFrameAvailableCallback = WTF::move(callback);
 }
 
 void AudioVideoRendererAVFObjC::notifyWhenHasAvailableVideoFrame(Function<void(const MediaTime&, double)>&& callback)
 {
+    if (m_isShutdown)
+        return;
     m_hasAvailableVideoFrameCallback = WTF::move(callback);
     configureHasAvailableVideoFrameCallbackIfNeeded();
 }
 
 void AudioVideoRendererAVFObjC::notifyWhenRequiresFlushToResume(Function<void()>&& callback)
 {
+    if (m_isShutdown)
+        return;
     m_notifyWhenRequiresFlushToResume = WTF::move(callback);
 }
 
 void AudioVideoRendererAVFObjC::notifyRenderingModeChanged(Function<void()>&& callback)
 {
+    if (m_isShutdown)
+        return;
     m_renderingModeChangedCallback = WTF::move(callback);
 }
 
 void AudioVideoRendererAVFObjC::expectMinimumUpcomingPresentationTime(const MediaTime& presentationTime)
 {
+    if (m_isShutdown)
+        return;
     if (!m_enabledVideoTrackId)
         return;
     if (RefPtr videoRenderer = m_videoRenderer)
@@ -962,11 +1135,15 @@ void AudioVideoRendererAVFObjC::expectMinimumUpcomingPresentationTime(const Medi
 
 void AudioVideoRendererAVFObjC::notifySizeChanged(Function<void(const MediaTime&, FloatSize)>&& callback)
 {
+    if (m_isShutdown)
+        return;
     m_sizeChangedCallback = WTF::move(callback);
 }
 
 void AudioVideoRendererAVFObjC::setShouldDisableHDR(bool shouldDisable)
 {
+    if (m_isShutdown)
+        return;
     m_shouldDisableHDR = shouldDisable;
     if (![m_sampleBufferDisplayLayer respondsToSelector:@selector(setToneMapToStandardDynamicRange:)])
         return;
@@ -977,12 +1154,21 @@ void AudioVideoRendererAVFObjC::setShouldDisableHDR(bool shouldDisable)
 
 void AudioVideoRendererAVFObjC::setPlatformDynamicRangeLimit(const PlatformDynamicRangeLimit& platformDynamicRangeLimit)
 {
+    if (m_isShutdown)
+        return;
     m_dynamicRangeLimit = platformDynamicRangeLimit;
 
     if (!m_sampleBufferDisplayLayer)
         return;
 
     setLayerDynamicRangeLimit(m_sampleBufferDisplayLayer.get(), platformDynamicRangeLimit);
+}
+
+void AudioVideoRendererAVFObjC::setResourceOwner(const ProcessIdentity& resourceOwner)
+{
+    if (m_isShutdown)
+        return;
+    m_resourceOwner = resourceOwner;
 }
 
 RefPtr<VideoFrame> AudioVideoRendererAVFObjC::currentVideoFrame() const
@@ -1000,7 +1186,7 @@ RefPtr<VideoFrame> AudioVideoRendererAVFObjC::currentVideoFrame() const
 
 void AudioVideoRendererAVFObjC::paintCurrentVideoFrameInContext(GraphicsContext& context, const FloatRect& outputRect)
 {
-    if (context.paintingDisabled())
+    if (m_isShutdown || context.paintingDisabled())
         return;
 
     auto image = currentNativeImage();
@@ -1030,6 +1216,8 @@ PlatformLayer* AudioVideoRendererAVFObjC::platformVideoLayer() const
 
 void AudioVideoRendererAVFObjC::setVideoLayerSize(const FloatSize& newSize)
 {
+    if (m_isShutdown)
+        return;
     if (!layerOrVideoRenderer() && !newSize.isEmpty())
         updateDisplayLayerIfNeeded();
 }
@@ -1041,33 +1229,54 @@ void AudioVideoRendererAVFObjC::setVideoLayerSizeFenced(const FloatSize& newSize
 
 void AudioVideoRendererAVFObjC::setVideoFullscreenLayer(PlatformLayer *videoFullscreenLayer, WTF::Function<void()>&& completionHandler)
 {
+    if (m_isShutdown) {
+        completionHandler();
+        return;
+    }
     RefPtr currentImage = currentNativeImage();
     m_videoLayerManager->setVideoFullscreenLayer(videoFullscreenLayer, WTF::move(completionHandler), currentImage ? currentImage->platformImage() : nullptr);
 }
 
 void AudioVideoRendererAVFObjC::setVideoFullscreenFrame(const FloatRect& frame)
 {
+    if (m_isShutdown)
+        return;
     m_videoLayerManager->setVideoFullscreenFrame(frame);
 }
 
 void AudioVideoRendererAVFObjC::setTextTrackRepresentation(TextTrackRepresentation* representation)
 {
+    if (m_isShutdown)
+        return;
     RetainPtr representationLayer = representation ? representation->platformLayer() : nil;
     m_videoLayerManager->setTextTrackRepresentationLayer(representationLayer.get());
 }
 
 void AudioVideoRendererAVFObjC::syncTextTrackBounds()
 {
+    if (m_isShutdown)
+        return;
     m_videoLayerManager->syncTextTrackBounds();
 }
 
 Ref<GenericPromise> AudioVideoRendererAVFObjC::setVideoTarget(const PlatformVideoTarget& videoTarget)
 {
-#if !ENABLE(LINEAR_MEDIA_PLAYER)
+#if !ENABLE(VIDEO_TARGET)
     UNUSED_PARAM(videoTarget);
     return GenericPromise::createAndReject();
 #else
+    if (m_isShutdown)
+        return GenericPromise::createAndReject();
+#if ENABLE(LINEAR_MEDIA_PLAYER)
     m_videoTarget = videoTarget;
+#else
+    bool targetChanged = m_videoTarget.get() != videoTarget.get();
+    if (targetChanged && m_videoTarget)
+        m_videoTarget->detach();
+    m_videoTarget = videoTarget;
+    if (targetChanged && m_videoTarget && m_sampleBufferVideoRenderer)
+        m_videoTarget->attach(m_sampleBufferVideoRenderer.get());
+#endif
     return updateDisplayLayerIfNeeded();
 #endif
 }
@@ -1075,6 +1284,8 @@ Ref<GenericPromise> AudioVideoRendererAVFObjC::setVideoTarget(const PlatformVide
 void AudioVideoRendererAVFObjC::isInFullscreenOrPictureInPictureChanged(bool isInFullscreenOrPictureInPicture)
 {
 #if ENABLE(LINEAR_MEDIA_PLAYER)
+    if (m_isShutdown)
+        return;
     ALWAYS_LOG(LOGIDENTIFIER, isInFullscreenOrPictureInPicture);
     destroyExpiringVideoRenderersIfNeeded();
 #else
@@ -1084,15 +1295,12 @@ void AudioVideoRendererAVFObjC::isInFullscreenOrPictureInPictureChanged(bool isI
 
 RetainPtr<AVSampleBufferAudioRenderer> AudioVideoRendererAVFObjC::audioRendererFor(TrackIdentifier trackId) const
 {
-    auto itRenderer = m_audioRenderers.find(trackId);
-    if (itRenderer == m_audioRenderers.end())
-        return nil;
-    return itRenderer->value;
+    return m_audioRenderers.get(trackId);
 }
 
-void AudioVideoRendererAVFObjC::applyOnAudioRenderers(NOESCAPE Function<void(AVSampleBufferAudioRenderer *)>&& function) const
+void AudioVideoRendererAVFObjC::applyOnAudioRenderers(NOESCAPE const Function<void(AVSampleBufferAudioRenderer *)>& function) const
 {
-    for (auto& pair : m_audioRenderers) {
+    for (auto& pair : borrow(m_audioRenderers)) {
         RetainPtr renderer = pair.value;
         function(renderer.get());
     }
@@ -1104,6 +1312,7 @@ void AudioVideoRendererAVFObjC::addAudioRenderer(TrackIdentifier trackId)
 
     if (!m_audioTracksMap.add(trackId, AudioTrackProperties()).isNewEntry)
         return;
+    updateAllRenderersHaveAvailableSamples();
 
     RetainPtr renderer = adoptNS([PAL::allocAVSampleBufferAudioRendererInstance() init]);
 
@@ -1146,6 +1355,7 @@ void AudioVideoRendererAVFObjC::removeAudioRenderer(TrackIdentifier trackId)
         m_audioRenderers.remove(trackId);
         ASSERT(m_audioTracksMap.contains(trackId));
         m_audioTracksMap.remove(trackId);
+        updateAllRenderersHaveAvailableSamples();
     }
 }
 
@@ -1159,7 +1369,7 @@ void AudioVideoRendererAVFObjC::destroyAudioRenderer(RetainPtr<AVSampleBufferAud
 
 void AudioVideoRendererAVFObjC::destroyAudioRenderers()
 {
-    for (auto& pair : m_audioRenderers) {
+    for (auto& pair : borrow(m_audioRenderers)) {
         auto renderer = pair.value;
         destroyAudioRenderer(renderer);
     }
@@ -1173,6 +1383,8 @@ bool AudioVideoRendererAVFObjC::seeking() const
 
 void AudioVideoRendererAVFObjC::setScreenReserved(bool reserved)
 {
+    if (m_isShutdown)
+        return;
     setSynchronizerScreenReserved(m_synchronizer, reserved);
 }
 
@@ -1232,14 +1444,17 @@ void AudioVideoRendererAVFObjC::setHasAvailableAudioSample(TrackIdentifier track
     if (flag && allRenderersHaveAvailableSamples())
         return;
 
-    auto it = m_audioTracksMap.find(trackId);
-    if (it == m_audioTracksMap.end())
-        return;
-    auto& properties = it->value;
-    if (properties.hasAudibleSample == flag)
-        return;
-    ALWAYS_LOG(LOGIDENTIFIER, flag);
-    properties.hasAudibleSample = flag;
+    {
+        Borrow audioTracksMap { m_audioTracksMap };
+        auto it = audioTracksMap->find(trackId);
+        if (it == audioTracksMap->end())
+            return;
+        auto& properties = it->value;
+        if (properties.hasAudibleSample == flag)
+            return;
+        ALWAYS_LOG(LOGIDENTIFIER, flag);
+        properties.hasAudibleSample = flag;
+    }
 
     updateAllRenderersHaveAvailableSamples();
 }
@@ -1319,7 +1534,7 @@ bool AudioVideoRendererAVFObjC::shouldEnsureLayerOrVideoRenderer() const
 
 WebSampleBufferVideoRendering *AudioVideoRendererAVFObjC::layerOrVideoRenderer() const
 {
-#if ENABLE(LINEAR_MEDIA_PLAYER)
+#if ENABLE(VIDEO_TARGET)
     switch (acceleratedVideoMode()) {
     case AcceleratedVideoMode::Layer:
         return m_sampleBufferDisplayLayer.get();
@@ -1407,7 +1622,7 @@ void AudioVideoRendererAVFObjC::destroyLayer()
 
 void AudioVideoRendererAVFObjC::ensureVideoRenderer()
 {
-#if ENABLE(LINEAR_MEDIA_PLAYER)
+#if ENABLE(VIDEO_TARGET)
     destroyExpiringVideoRenderersIfNeeded();
 
     if (m_sampleBufferVideoRenderer)
@@ -1423,15 +1638,16 @@ void AudioVideoRendererAVFObjC::ensureVideoRenderer()
         return;
     }
 
-    [m_sampleBufferVideoRenderer addVideoTarget:m_videoTarget.get()];
+    if (m_videoTarget)
+        m_videoTarget->attach(m_sampleBufferVideoRenderer.get());
 
     configureLayerOrVideoRenderer(m_sampleBufferVideoRenderer.get());
-#endif // ENABLE(LINEAR_MEDIA_PLAYER)
+#endif // ENABLE(VIDEO_TARGET)
 }
 
 void AudioVideoRendererAVFObjC::destroyVideoRenderer()
 {
-#if ENABLE(LINEAR_MEDIA_PLAYER)
+#if ENABLE(VIDEO_TARGET)
     if (!m_sampleBufferVideoRenderer)
         return;
 
@@ -1439,10 +1655,15 @@ void AudioVideoRendererAVFObjC::destroyVideoRenderer()
 
     removeRendererFromSynchronizerIfNeeded(m_sampleBufferVideoRenderer.get());
 
+#if ENABLE(LINEAR_MEDIA_PLAYER)
     if ([m_sampleBufferVideoRenderer respondsToSelector:@selector(removeAllVideoTargets)])
         [m_sampleBufferVideoRenderer removeAllVideoTargets];
+#else
+    if (m_videoTarget)
+        m_videoTarget->detach();
+#endif
     m_sampleBufferVideoRenderer = nullptr;
-#endif // ENABLE(LINEAR_MEDIA_PLAYER)
+#endif // ENABLE(VIDEO_TARGET)
 }
 
 void AudioVideoRendererAVFObjC::destroyExpiringVideoRenderersIfNeeded()
@@ -1450,6 +1671,9 @@ void AudioVideoRendererAVFObjC::destroyExpiringVideoRenderersIfNeeded()
 #if ENABLE(LINEAR_MEDIA_PLAYER)
     for (RetainPtr renderer : std::exchange(m_expiringSampleBufferVideoRenderers, { }))
         [renderer removeAllVideoTargets];
+#elif ENABLE(VIDEO_TARGET)
+    // setVideoTarget() has already detached the target from these renderers.
+    m_expiringSampleBufferVideoRenderers.clear();
 #endif
 }
 
@@ -1480,9 +1704,12 @@ Ref<GenericPromise> AudioVideoRendererAVFObjC::setVideoRenderer(WebSampleBufferV
                     cdmInstance->setHDCPStatus(obscured ? CDMInstance::HDCPStatus::OutputRestricted : CDMInstance::HDCPStatus::Valid);
                 return;
             }
-#else
-            UNUSED_PARAM(error);
 #endif
+            bool hardwareDecoderUnavailable = error.code == kVTCouldNotFindVideoDecoderErr || error.code == kVTVideoDecoderNotAvailableNowErr;
+            if (hardwareDecoderUnavailable && protectedThis->m_preferences.contains(VideoRendererPreference::RequiresHardwareDecoder)) {
+                protectedThis->notifyError(PlatformMediaError::HardwareDecoderUnavailable);
+                return;
+            }
             protectedThis->notifyError(PlatformMediaError::VideoDecodingError);
         }
     });
@@ -1616,6 +1843,11 @@ bool AudioVideoRendererAVFObjC::isUsingDecompressionSession() const
     return m_videoRenderer && m_videoRenderer->isUsingDecompressionSession();
 }
 
+bool AudioVideoRendererAVFObjC::isReceivingDecodedSamples() const
+{
+    return m_videoRenderer && m_videoRenderer->isReceivingDecodedSamples();
+}
+
 bool AudioVideoRendererAVFObjC::willUseDecompressionSessionIfNeeded() const
 {
     if (!canUseDecompressionSession())
@@ -1631,7 +1863,7 @@ Ref<GenericPromise> AudioVideoRendererAVFObjC::stageVideoRenderer(WebSampleBuffe
     RefPtr videoRenderer = m_videoRenderer;
 
     RendererConfiguration newConfiguration {
-        .isRenderingCompressedVideo = !!renderer && !willUseDecompressionSessionIfNeeded() && m_hasEverSubmittedVideoSample
+        .isRenderingCompressedVideo = !!renderer && !willUseDecompressionSessionIfNeeded() && !isReceivingDecodedSamples() && m_hasEverSubmittedVideoSample
     };
     if (renderer == videoRenderer->renderer()) {
         if (std::exchange(m_previousRendererConfiguration, newConfiguration) != newConfiguration && renderer)
@@ -1659,10 +1891,13 @@ Ref<GenericPromise> AudioVideoRendererAVFObjC::stageVideoRenderer(WebSampleBuffe
     }
 
     bool flushRequired = std::exchange(m_previousRendererConfiguration, newConfiguration) != newConfiguration && m_hasEverSubmittedVideoSample;
-    m_readyToRequestVideoData = !flushRequired;
+    if (flushRequired)
+        clearReadyToRequestVideoData();
+    else
+        m_readyToRequestVideoData = true;
     ALWAYS_LOG(LOGIDENTIFIER, "renderer: ", !!renderer, " flushRequired: ", flushRequired);
 
-    return videoRenderer->changeRenderer(renderer)->whenSettled(RunLoop::mainSingleton(), [weakThis = ThreadSafeWeakPtr { *this }, rendererToExpire = WTF::move(rendererToExpire), flushRequired]() {
+    return videoRenderer->changeRenderer(renderer)->whenSettled(RunLoop::mainSingleton(), [weakThis = ThreadSafeWeakPtr { *this }, rendererToExpire = WTF::move(rendererToExpire), flushRequired] {
         RefPtr protectedThis = weakThis.get();
         if (!protectedThis)
             return GenericPromise::createAndReject();
@@ -1670,12 +1905,16 @@ Ref<GenericPromise> AudioVideoRendererAVFObjC::stageVideoRenderer(WebSampleBuffe
             protectedThis->removeRendererFromSynchronizerIfNeeded(rendererToExpire.get());
         if (flushRequired)
             protectedThis->notifyRequiresFlushToResume();
+        else if (protectedThis->m_readyToRequestVideoData)
+            protectedThis->setReadyToRequestVideoData();
         return GenericPromise::createAndResolve();
     });
 }
 
 void AudioVideoRendererAVFObjC::destroyVideoTrack()
 {
+    cancelVideoDataRequest();
+    m_requestVideoPromise.reset();
     if (RefPtr videoRenderer = std::exchange(m_videoRenderer, { }))
         videoRenderer->shutdown();
     destroyLayer();
@@ -1697,10 +1936,10 @@ void AudioVideoRendererAVFObjC::removeRendererFromSynchronizerIfNeeded(id render
 
 AudioVideoRendererAVFObjC::AcceleratedVideoMode AudioVideoRendererAVFObjC::acceleratedVideoMode() const
 {
-#if ENABLE(LINEAR_MEDIA_PLAYER)
+#if ENABLE(VIDEO_TARGET)
     if (m_videoTarget)
         return AcceleratedVideoMode::VideoRenderer;
-#endif // ENABLE(LINEAR_MEDIA_PLAYER)
+#endif // ENABLE(VIDEO_TARGET)
 
     return AcceleratedVideoMode::Layer;
 }
@@ -1729,8 +1968,9 @@ void AudioVideoRendererAVFObjC::audioRendererWasAutomaticallyFlushed(AVSampleBuf
         ERROR_LOG(LOGIDENTIFIER, "Couldn't find track attached to Audio Renderer.");
         return;
     }
-    auto it = m_audioTracksMap.find(*trackId);
-    if (it == m_audioTracksMap.end())
+    Borrow audioTracksMap { m_audioTracksMap };
+    auto it = audioTracksMap->find(*trackId);
+    if (it == audioTracksMap->end())
         return;
     auto& properties = it->value;
     if (!properties.callbackForReenqueuing)
@@ -1741,6 +1981,8 @@ void AudioVideoRendererAVFObjC::audioRendererWasAutomaticallyFlushed(AVSampleBuf
 #if HAVE(SPATIAL_TRACKING_LABEL)
 void AudioVideoRendererAVFObjC::setSpatialTrackingInfo(bool prefersSpatialAudioExperience, SoundStageSize soundStage, const String& sceneIdentifier, const String& defaultLabel, const String& label)
 {
+    if (m_isShutdown)
+        return;
     if (m_prefersSpatialAudioExperience == prefersSpatialAudioExperience
         && m_soundStage == soundStage
         && m_sceneIdentifier == sceneIdentifier
@@ -1820,6 +2062,8 @@ void AudioVideoRendererAVFObjC::updateSpatialTrackingLabel()
 #if ENABLE(ENCRYPTED_MEDIA)
 void AudioVideoRendererAVFObjC::setCDMInstance(CDMInstance* instance)
 {
+    if (m_isShutdown)
+        return;
     RefPtr fpsInstance = dynamicDowncast<CDMInstanceFairPlayStreamingAVFObjC>(instance);
     if (fpsInstance == m_cdmInstance)
         return;
@@ -1837,6 +2081,8 @@ void AudioVideoRendererAVFObjC::setCDMInstance(CDMInstance* instance)
 
 Ref<MediaPromise> AudioVideoRendererAVFObjC::setInitData(Ref<SharedBuffer> initData)
 {
+    if (m_isShutdown)
+        return MediaPromise::createAndReject(PlatformMediaError::Shutdown);
 #if ENABLE(LEGACY_ENCRYPTED_MEDIA)
     m_initData = initData.copyRef();
     if (RefPtr session = m_session.get()) {
@@ -1863,6 +2109,8 @@ Ref<MediaPromise> AudioVideoRendererAVFObjC::setInitData(Ref<SharedBuffer> initD
 
 void AudioVideoRendererAVFObjC::attemptToDecrypt()
 {
+    if (m_isShutdown)
+        return;
     if (m_blockedSamples.isEmpty())
         return;
     if (m_cdmInstance && m_keyIDs.isEmpty()) {
@@ -1886,7 +2134,7 @@ void AudioVideoRendererAVFObjC::tryToEnqueueBlockedSamples()
         auto& firstPair = m_blockedSamples.first();
 
         // If we still can't enqueue the sample, bail.
-        if (!canEnqueueSample(firstPair.first, firstPair.second))
+        if (!canEnqueueSample(firstPair.first, protect(firstPair.second)))
             return;
 
         auto firstPairTaken = m_blockedSamples.takeFirst();
@@ -1910,8 +2158,11 @@ bool AudioVideoRendererAVFObjC::canEnqueueSample(TrackIdentifier trackId, const 
     Ref sampleAVFObjC = downcast<MediaSampleAVFObjC>(sample);
 
     // if sample is encrypted, and keyIDs match the current set of keyIDs: enqueue sample.
-    if (auto findResult = m_currentTrackIds.find(trackId); findResult != m_currentTrackIds.end() && findResult->value == sampleAVFObjC->keyIDs())
-        return true;
+    {
+        Borrow currentTrackIds { m_currentTrackIds };
+        if (auto findResult = currentTrackIds->find(trackId); findResult != currentTrackIds->end() && findResult->value == sampleAVFObjC->keyIDs())
+            return true;
+    }
 
     // if sample's set of keyIDs does not match the current set of keyIDs, consult with the CDM
     // to determine if the keyIDs are usable; if so, update the current set of keyIDs and enqueue sample.
@@ -1941,6 +2192,8 @@ void AudioVideoRendererAVFObjC::attachContentKeyToSampleIfNeeded(const MediaSamp
 #if ENABLE(LEGACY_ENCRYPTED_MEDIA)
 void AudioVideoRendererAVFObjC::setCDMSession(LegacyCDMSession* session)
 {
+    if (m_isShutdown)
+        return;
     RefPtr oldSession = m_session.get();
     if (session == oldSession)
         return;
@@ -2012,13 +2265,15 @@ RefPtr<NativeImage> AudioVideoRendererAVFObjC::currentNativeImage() const
             m_rgbConformer = makeUnique<PixelBufferConformerCV>((__bridge CFDictionaryRef)attributes);
         }
         RetainPtr pixelBuffer = videoFrame->pixelBuffer();
-        return NativeImage::create(m_rgbConformer->createImageFromPixelBuffer(pixelBuffer.get()));
+        return m_rgbConformer->createImageFromPixelBuffer(pixelBuffer.get());
     }
     return nullptr;
 }
 
 Ref<AudioVideoRenderer::BitmapImagePromise> AudioVideoRendererAVFObjC::currentBitmapImage() const
 {
+    if (m_isShutdown)
+        return BitmapImagePromise::createAndReject();
     RefPtr nativeImage = currentNativeImage();
     if (!nativeImage)
         return BitmapImagePromise::createAndReject();
@@ -2074,24 +2329,30 @@ void AudioVideoRendererAVFObjC::flushVideo()
 
     setHasAvailableVideoFrame(false);
     m_hasEverSubmittedVideoSample = false;
-    // Flush may call immediately requestMediaDataWhenReady. Must clear m_readyToRequestVideoData before flushing renderer.
-    m_readyToRequestVideoData = true;
+    // Flush may immediately call requestMediaDataWhenReady, so set m_readyToRequestVideoData before flushing the renderer.
+    setReadyToRequestVideoData();
     if (RefPtr videoRenderer = m_videoRenderer)
         videoRenderer->flush();
+    removeBlockedSamples([&](auto trackId) {
+        return typeOf(trackId) == TrackType::Video;
+    });
     flushPendingSizeChanges();
     m_keyframeNeeded = true;
 }
 
 void AudioVideoRendererAVFObjC::flushAudio()
 {
-    for (auto& properties : m_audioTracksMap.values()) {
+    for (auto& [trackId, properties] : borrow(m_audioTracksMap)) {
         properties.hasAudibleSample = false;
-        properties.readyToRequestAudioData = true;
+        setReadyToRequestAudioData(trackId);
     }
     updateAllRenderersHaveAvailableSamples();
 
     applyOnAudioRenderers([&](auto *renderer) {
         [renderer flush];
+    });
+    removeBlockedSamples([&](auto trackId) {
+        return typeOf(trackId) == TrackType::Audio;
     });
 }
 
@@ -2101,15 +2362,33 @@ void AudioVideoRendererAVFObjC::flushAudioTrack(TrackIdentifier trackId)
     RetainPtr audioRenderer = audioRendererFor(trackId);
     if (!audioRenderer)
         return;
-    audioTrackPropertiesFor(trackId).readyToRequestAudioData = true;
+    setReadyToRequestAudioData(trackId);
     [audioRenderer flush];
+    removeBlockedSamples([&](auto blockedTrackId) {
+        return blockedTrackId == trackId;
+    });
     setHasAvailableAudioSample(trackId, false);
+}
+
+void AudioVideoRendererAVFObjC::removeBlockedSamples(NOESCAPE const Function<bool(TrackIdentifier)>& predicate)
+{
+#if ENABLE(ENCRYPTED_MEDIA) && HAVE(AVCONTENTKEYSESSION)
+    if (!predicate) {
+        m_blockedSamples.clear();
+        return;
+    }
+    m_blockedSamples.removeAllMatching([&](auto& blockedSample) {
+        return predicate(blockedSample.first);
+    });
+#else
+    UNUSED_PARAM(predicate);
+#endif
 }
 
 void AudioVideoRendererAVFObjC::notifyRequiresFlushToResume()
 {
     ALWAYS_LOG(LOGIDENTIFIER);
-    m_readyToRequestVideoData = false;
+    clearReadyToRequestVideoData();
     setNeedsPlaceholderImage(true);
     if (m_notifyWhenRequiresFlushToResume)
         m_notifyWhenRequiresFlushToResume();

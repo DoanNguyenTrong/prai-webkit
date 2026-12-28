@@ -46,6 +46,7 @@
 #include "WorkerLoaderProxy.h"
 #include "WorkerThread.h"
 #include <JavaScriptCore/HeapCellInlines.h>
+#include <wtf/Borrow.h>
 #include <wtf/CompletionHandler.h>
 #include <wtf/RunLoop.h>
 #include <wtf/text/MakeString.h>
@@ -59,7 +60,7 @@ static std::optional<ClientOrigin> clientOriginFromContext(ScriptExecutionContex
     RefPtr origin = context->securityOrigin();
     if (!origin || origin->isOpaque())
         return std::nullopt;
-    return { { context->topOrigin().data(), origin->data() } };
+    return context->storageClientOrigin();
 }
 
 struct WebLockManager::LockRequest {
@@ -70,7 +71,7 @@ struct WebLockManager::LockRequest {
     RefPtr<AbortSignal> signal;
     std::optional<uint32_t> signalAlgorithmIdentifier;
 
-    bool NODELETE isValid() const { return !!lockIdentifier; }
+    NODELETE bool isValid() const { return !!lockIdentifier; }
 
     void removeSignalAlgorithm()
     {
@@ -105,19 +106,20 @@ private:
 
     const ScriptExecutionContextIdentifier m_clientID;
     const PAL::SessionID m_sessionID;
-    const ClientOrigin m_clientOrigin; // Main thread only.
+    const ClientOrigin m_clientOrigin WTF_GUARDED_BY_CAPABILITY(mainThread);
 };
 
 WebLockManager::MainThreadBridge::MainThreadBridge(ScriptExecutionContext& context, PAL::SessionID sessionID, ClientOrigin&& clientOrigin)
     : m_clientID(context.identifier())
     , m_sessionID(sessionID)
-    , m_clientOrigin(WTF::move(clientOrigin).isolatedCopy())
+    , m_clientOrigin(WTF::move(clientOrigin))
 {
 }
 
 void WebLockManager::MainThreadBridge::requestLock(WebLockIdentifier lockIdentifier, const String& name, const Options& options, Function<void(bool)>&& grantedHandler, Function<void()>&& lockStolenHandler)
 {
-    callOnMainThread([this, protectedThis = Ref { *this }, name = crossThreadCopy(name), mode = options.mode, steal = options.steal, ifAvailable = options.ifAvailable, lockIdentifier, grantedHandler = WTF::move(grantedHandler), lockStolenHandler = WTF::move(lockStolenHandler)]() mutable {
+    callOnMainThread([this, protectedThis = Ref { *this }, name, mode = options.mode, steal = options.steal, ifAvailable = options.ifAvailable, lockIdentifier, grantedHandler = WTF::move(grantedHandler), lockStolenHandler = WTF::move(lockStolenHandler)] mutable {
+        assertIsMainThread();
         WebLockRegistry::singleton().requestLock(m_sessionID, m_clientOrigin, lockIdentifier, m_clientID, name, mode, steal, ifAvailable, [clientID = m_clientID, grantedHandler = WTF::move(grantedHandler)] (bool success) mutable {
             ScriptExecutionContext::ensureOnContextThread(clientID, [grantedHandler = WTF::move(grantedHandler), success](auto&) mutable {
                 grantedHandler(success);
@@ -132,14 +134,16 @@ void WebLockManager::MainThreadBridge::requestLock(WebLockIdentifier lockIdentif
 
 void WebLockManager::MainThreadBridge::releaseLock(WebLockIdentifier lockIdentifier, const String& name)
 {
-    callOnMainThread([this, protectedThis = Ref { *this }, lockIdentifier, name = crossThreadCopy(name)] {
+    callOnMainThread([this, protectedThis = Ref { *this }, lockIdentifier, name] {
+        assertIsMainThread();
         WebLockRegistry::singleton().releaseLock(m_sessionID, m_clientOrigin, lockIdentifier, m_clientID, name);
     });
 }
 
 void WebLockManager::MainThreadBridge::abortLockRequest(WebLockIdentifier lockIdentifier, const String& name, Function<void(bool)>&& callback)
 {
-    callOnMainThread([this, protectedThis = Ref { *this }, lockIdentifier, name = crossThreadCopy(name), callback = WTF::move(callback)]() mutable {
+    callOnMainThread([this, protectedThis = Ref { *this }, lockIdentifier, name, callback = WTF::move(callback)] mutable {
+        assertIsMainThread();
         WebLockRegistry::singleton().abortLockRequest(m_sessionID, m_clientOrigin, lockIdentifier, m_clientID, name, [clientID = m_clientID, callback = WTF::move(callback)](bool wasAborted) mutable {
             ScriptExecutionContext::ensureOnContextThread(clientID, [callback = WTF::move(callback), wasAborted](auto&) mutable {
                 callback(wasAborted);
@@ -151,8 +155,9 @@ void WebLockManager::MainThreadBridge::abortLockRequest(WebLockIdentifier lockId
 void WebLockManager::MainThreadBridge::query(Function<void(Snapshot&&)>&& callback)
 {
     callOnMainThread([this, protectedThis = Ref { *this }, callback = WTF::move(callback)]() mutable {
+        assertIsMainThread();
         WebLockRegistry::singleton().snapshot(m_sessionID, m_clientOrigin, [clientID = m_clientID, callback = WTF::move(callback)](Snapshot&& snapshot) mutable {
-            ScriptExecutionContext::ensureOnContextThread(clientID, [callback = WTF::move(callback), snapshot = crossThreadCopy(snapshot)](auto&) mutable {
+            ScriptExecutionContext::ensureOnContextThread(clientID, [callback = WTF::move(callback), snapshot](auto&) mutable {
                 callback(WTF::move(snapshot));
             });
         });
@@ -162,6 +167,7 @@ void WebLockManager::MainThreadBridge::query(Function<void(Snapshot&&)>&& callba
 void WebLockManager::MainThreadBridge::clientIsGoingAway()
 {
     callOnMainThread([this, protectedThis = Ref { *this }] {
+        assertIsMainThread();
         WebLockRegistry::singleton().clientIsGoingAway(m_sessionID, m_clientOrigin, m_clientID);
     });
 }
@@ -174,7 +180,7 @@ Ref<WebLockManager> WebLockManager::create(NavigatorBase& navigator)
 }
 
 WebLockManager::WebLockManager(NavigatorBase& navigator)
-    : ActiveDOMObject(navigator.scriptExecutionContext())
+    : ActiveDOMObject(protect(navigator.scriptExecutionContext()))
     , m_mainThreadBridge(MainThreadBridge::create(protect(navigator.scriptExecutionContext()).get()))
 {
 }
@@ -189,9 +195,9 @@ void WebLockManager::request(const String& name, Ref<WebLockGrantedCallback>&& g
     request(name, { }, WTF::move(grantedCallback), WTF::move(promise));
 }
 
-void WebLockManager::request(const String& name, Options&& options, Ref<WebLockGrantedCallback>&& grantedCallback, Ref<DeferredPromise>&& releasePromise)
+void WebLockManager::request(const String& name, Options&& options, Ref<WebLockGrantedCallback>&& grantedCallback, Ref<DeferredPromise>&& releasePromiseMoveIn)
 {
-    UNUSED_PARAM(name);
+    Ref releasePromise = WTF::move(releasePromiseMoveIn);
     RefPtr context = scriptExecutionContext();
     if (!context) {
         releasePromise->reject(ExceptionCode::InvalidStateError, "Context is invalid"_s);
@@ -244,19 +250,19 @@ void WebLockManager::request(const String& name, Options&& options, Ref<WebLockG
     std::optional<uint32_t> signalAlgorithmIdentifier;
     if (RefPtr signal = options.signal) {
         signalAlgorithmIdentifier = signal->addAlgorithm([weakThis = WeakPtr { *this }, lockIdentifier](JSC::JSValue reason) mutable {
-            if (weakThis)
-                weakThis->signalToAbortTheRequest(lockIdentifier, reason);
+            if (RefPtr protectedThis = weakThis)
+                protectedThis->signalToAbortTheRequest(lockIdentifier, reason);
         });
     }
 
     m_pendingRequests.add(lockIdentifier, LockRequest { lockIdentifier, name, options.mode, WTF::move(grantedCallback), WTF::move(options.signal), signalAlgorithmIdentifier });
 
     m_mainThreadBridge->requestLock(lockIdentifier, name, options, [weakThis = WeakPtr { *this }, lockIdentifier](bool success) mutable {
-        if (weakThis)
-            weakThis->didCompleteLockRequest(lockIdentifier, success);
+        if (RefPtr protectedThis = weakThis)
+            protectedThis->didCompleteLockRequest(lockIdentifier, success);
     }, [weakThis = WeakPtr { *this }, lockIdentifier]() mutable {
-        if (weakThis)
-            weakThis->settleReleasePromise(lockIdentifier, Exception { ExceptionCode::AbortError, "Lock was stolen by another request"_s });
+        if (RefPtr protectedThis = weakThis)
+            protectedThis->settleReleasePromise(lockIdentifier, Exception { ExceptionCode::AbortError, "Lock was stolen by another request"_s });
     });
 }
 
@@ -276,7 +282,7 @@ void WebLockManager::didCompleteLockRequest(WebLockIdentifier lockIdentifier, bo
             }
 
             Ref lock = WebLock::create(*request.lockIdentifier, request.name, request.mode);
-            auto result = request.grantedCallback->invoke(lock.ptr());
+            auto result = protect(request.grantedCallback)->invoke(lock.ptr());
             if (result.type() != CallbackResultType::Success || result.returnValue()->isSuspended()) {
                 manager.m_mainThreadBridge->releaseLock(*request.lockIdentifier, request.name);
                 manager.settleReleasePromise(*request.lockIdentifier, Exception { ExceptionCode::ExistingExceptionError });
@@ -292,7 +298,7 @@ void WebLockManager::didCompleteLockRequest(WebLockIdentifier lockIdentifier, bo
                 protectedThis->settleReleasePromise(lockIdentifier, static_cast<JSC::JSValue>(waitingPromise->promise()));
             });
         } else {
-            auto result = request.grantedCallback->invoke(nullptr);
+            auto result = protect(request.grantedCallback)->invoke(nullptr);
             if (result.type() != CallbackResultType::Success || result.returnValue()->isSuspended()) {
                 manager.settleReleasePromise(*request.lockIdentifier, Exception { ExceptionCode::ExistingExceptionError });
                 return;
@@ -304,8 +310,9 @@ void WebLockManager::didCompleteLockRequest(WebLockIdentifier lockIdentifier, bo
     });
 }
 
-void WebLockManager::query(Ref<DeferredPromise>&& promise)
+void WebLockManager::query(Ref<DeferredPromise>&& promiseMoveIn)
 {
+    Ref promise = WTF::move(promiseMoveIn);
     RefPtr context = scriptExecutionContext();
     if (!context) {
         promise->reject(ExceptionCode::InvalidStateError, "Context is invalid"_s);
@@ -345,17 +352,20 @@ void WebLockManager::signalToAbortTheRequest(WebLockIdentifier lockIdentifier, J
     if (!scriptExecutionContext() || !m_mainThreadBridge)
         return;
 
-    auto requestsIterator = m_pendingRequests.find(lockIdentifier);
-    if (requestsIterator == m_pendingRequests.end())
-        return;
-    auto& request = requestsIterator->value;
+    {
+        Borrow pendingRequests { m_pendingRequests };
+        auto requestsIterator = pendingRequests->find(lockIdentifier);
+        if (requestsIterator == pendingRequests->end())
+            return;
+        auto& request = requestsIterator->value;
 
-    m_mainThreadBridge->abortLockRequest(*request.lockIdentifier, request.name, [weakThis = WeakPtr { *this }, lockIdentifier](bool wasAborted) {
-        if (wasAborted && weakThis) {
-            if (auto request = weakThis->m_pendingRequests.take(lockIdentifier); request.isValid())
-                request.removeSignalAlgorithm();
-        }
-    });
+        m_mainThreadBridge->abortLockRequest(*request.lockIdentifier, request.name, [weakThis = WeakPtr { *this }, lockIdentifier](bool wasAborted) {
+            if (wasAborted && weakThis) {
+                if (auto request = weakThis->m_pendingRequests.take(lockIdentifier); request.isValid())
+                    request.removeSignalAlgorithm();
+            }
+        });
+    }
     if (RefPtr releasePromise = m_releasePromises.take(lockIdentifier))
         releasePromise->reject<IDLAny>(reason);
 }
@@ -379,15 +389,15 @@ void WebLockManager::stop()
 
 void WebLockManager::clientIsGoingAway()
 {
-    for (auto& request : m_pendingRequests.values())
+    for (auto& request : borrow(m_pendingRequests).values())
         request.removeSignalAlgorithm();
 
     // Reject all pending promises before clearing.
     auto releasePromises = std::exchange(m_releasePromises, { });
-    for (auto& promise : releasePromises.values())
+    for (auto& promise : borrow(releasePromises).values())
         protect(promise)->reject(ExceptionCode::AbortError, "Promise was rejected because the browsing context is going away"_s);
     auto queryPromises = std::exchange(m_queryPromises, { });
-    for (auto& promise : queryPromises.values())
+    for (auto& promise : borrow(queryPromises).values())
         protect(promise)->reject(ExceptionCode::AbortError, "Promise was rejected because the browsing context is going away"_s);
     m_pendingRequests.clear();
     m_releasePromises.clear();

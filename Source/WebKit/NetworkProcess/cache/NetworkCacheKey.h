@@ -26,6 +26,7 @@
 #pragma once
 
 #include "NetworkCacheData.h"
+#include <WebCore/IncludesCredentials.h>
 #include <wtf/CrossThreadCopier.h>
 #include <wtf/SHA1.h>
 #include <wtf/StdLibExtras.h>
@@ -60,7 +61,7 @@ public:
     Key() { }
     Key(const Key&);
     Key(Key&&) = default;
-    Key(const String& partition, const String& type, const String& range, const String& identifier, const Salt&);
+    Key(const String& partition, const String& type, const String& range, const String& identifier, const Salt&, WebCore::IncludesCredentials = WebCore::IncludesCredentials::Yes);
     Key(const DataKey&, const Salt&);
 
     Key& operator=(const Key&);
@@ -79,7 +80,7 @@ public:
     const HashType& hash() const LIFETIME_BOUND { return m_hash; }
     const HashType& partitionHash() const LIFETIME_BOUND { return m_partitionHash; }
 
-    static bool NODELETE stringToHash(const String&, HashType&);
+    NODELETE static bool stringToHash(const String&, HashType&);
 
     static size_t hashStringLength() { return 2 * sizeof(m_hash); }
     String hashAsString() const { return hashAsString(m_hash); }
@@ -89,28 +90,10 @@ public:
 
     static String partitionToPartitionHashAsString(const String& partition, const Salt&);
 
-    Key isolatedCopy() && { return {
-        crossThreadCopy(WTF::move(m_partition)),
-        crossThreadCopy(WTF::move(m_type)),
-        crossThreadCopy(WTF::move(m_identifier)),
-        crossThreadCopy(WTF::move(m_range)),
-        m_hash,
-        m_partitionHash
-    }; }
-
-    Key isolatedCopy() const & { return {
-        crossThreadCopy(m_partition),
-        crossThreadCopy(m_type),
-        crossThreadCopy(m_identifier),
-        crossThreadCopy(m_range),
-        m_hash,
-        m_partitionHash
-    }; }
-
 private:
     friend struct WTF::Persistence::Coder<Key>;
     static String hashAsString(const HashType&);
-    HashType computeHash(const Salt&) const;
+    HashType computeHash(const Salt&, WebCore::IncludesCredentials) const;
     HashType computePartitionHash(const Salt&) const;
     static HashType partitionToPartitionHash(const String& partition, const Salt&);
     Key(String&& partition, String&& type, String&& identifier, String&& range, HashType hash, HashType partitionHash)
@@ -159,3 +142,5 @@ template<> struct HashTraits<WebKit::NetworkCache::Key> : SimpleClassHashTraits<
 };
 
 } // namespace WTF
+
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebKit::NetworkCache::Key> = true;

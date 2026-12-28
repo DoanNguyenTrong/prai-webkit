@@ -32,7 +32,7 @@
 #include "DFGGraph.h"
 #include "DFGNode.h"
 
-namespace JSC { namespace DFG {
+namespace JSC::DFG {
 
 bool doesGC(Graph& graph, Node* node)
 {
@@ -86,6 +86,7 @@ bool doesGC(Graph& graph, Node* node)
     case ArithNegate:
     case ArithIMul:
     case ArithAbs:
+    case ArithSign:
     case ArithMin:
     case ArithMax:
     case ArithPow:
@@ -142,7 +143,6 @@ bool doesGC(Graph& graph, Node* node)
     case IsUndefinedOrNull:
     case IsBoolean:
     case IsNumber:
-    case IsBigInt:
     case NumberIsInteger:
     case IsObject:
     case IsCallable:
@@ -158,7 +158,7 @@ bool doesGC(Graph& graph, Node* node)
     case SuperSamplerBegin:
     case SuperSamplerEnd:
     case CPUIntrinsic:
-    case NormalizeMapKey: // HeapBigInt => BigInt32 conversion does not involve GC.
+    case NormalizeMapKey:
     case MapGet:
     case LoadMapValue:
     case MapIteratorNext:
@@ -202,8 +202,6 @@ bool doesGC(Graph& graph, Node* node)
     case GetUndetachedTypeArrayLength:
     case GetTypedArrayLengthAsInt52:
     case GetVectorLength:
-    case StringCharCodeAt:
-    case StringCodePointAt:
     case GetTypedArrayByteOffset:
     case GetTypedArrayByteOffsetAsInt52:
     case GetPrototypeOf:
@@ -261,10 +259,13 @@ bool doesGC(Graph& graph, Node* node)
     case FilterDeleteByStatus:
     case FilterCheckPrivateBrandStatus:
     case FilterSetPrivateBrandStatus:
+    case DateGetStorage:
     case DateGetInt32OrNaN:
+    case DateGetMilliseconds:
     case DateGetTime:
     case DataViewGetFloat:
     case DataViewSet:
+    case TypedArraySet:
     case PutByOffset:
     case WeakMapGet:
     case MapOrSetSize:
@@ -301,6 +302,7 @@ bool doesGC(Graph& graph, Node* node)
     case CallForwardVarargs:
     case CallObjectConstructor:
     case CallVarargs:
+    case CallVarargsWithSpread:
     case CheckTierUpAndOSREnter:
     case CheckTierUpAtReturn:
     case CheckTierUpInLoop:
@@ -349,6 +351,8 @@ bool doesGC(Graph& graph, Node* node)
     case InstanceOfCustom:
     case VarargsLength:
     case LoadVarargs:
+    case VarargsLengthWithSpread:
+    case LoadVarargsWithSpread:
     case NumberToStringWithRadix:
     case NumberToStringWithValidRadixConstant:
     case ProfileType:
@@ -439,6 +443,7 @@ bool doesGC(Graph& graph, Node* node)
     case NewSet:
     case NewWeakMap:
     case NewWeakSet:
+    case NewProxyObject:
     case NewSymbol:
     case MakeRope:
     case MakeAtomString:
@@ -449,6 +454,7 @@ bool doesGC(Graph& graph, Node* node)
     case NewBoundFunction:
     case NewTypedArray:
     case NewTypedArrayBuffer:
+    case GetTypedArrayBuffer:
     case ThrowStaticError:
     case GetPropertyEnumerator:
     case EnumeratorInByVal:
@@ -539,12 +545,6 @@ bool doesGC(Graph& graph, Node* node)
         return node->dataViewData().byteSize == 8;
 
     case CallNumberConstructor:
-        switch (node->child1().useKind()) {
-        case BigInt32Use:
-            return false;
-        default:
-            break;
-        }
         return true;
 
     case CallStringConstructor:
@@ -570,11 +570,8 @@ bool doesGC(Graph& graph, Node* node)
     case CompareGreater:
     case CompareGreaterEq:
         if (node->isBinaryUseKind(Int32Use)
-#if USE(JSVALUE64)
             || node->isBinaryUseKind(Int52RepUse)
-#endif
             || node->isBinaryUseKind(DoubleRepUse)
-            || node->isBinaryUseKind(BigInt32Use)
             || node->isBinaryUseKind(HeapBigIntUse)
             || node->isBinaryUseKind(StringIdentUse)
             )
@@ -592,9 +589,7 @@ bool doesGC(Graph& graph, Node* node)
         if (node->isBinaryUseKind(BooleanUse)
             || node->isSymmetricBinaryUseKind(BooleanUse, UntypedUse)
             || node->isBinaryUseKind(Int32Use)
-#if USE(JSVALUE64)
             || node->isBinaryUseKind(Int52RepUse)
-#endif
             || node->isBinaryUseKind(DoubleRepUse)
             || node->isBinaryUseKind(SymbolUse)
             || node->isSymmetricBinaryUseKind(SymbolUse, UntypedUse)
@@ -628,6 +623,8 @@ bool doesGC(Graph& graph, Node* node)
         return true;
 
     case ResolveRope:
+    case StringCharCodeAt:
+    case StringCodePointAt:
         return true;
 
     case ExtractFromTuple:
@@ -662,9 +659,6 @@ bool doesGC(Graph& graph, Node* node)
         case Int32Use:
         case SymbolUse:
         case ObjectUse:
-#if USE(BIGINT32)
-        case BigInt32Use:
-#endif
         case HeapBigIntUse:
             return false;
         default:
@@ -729,6 +723,6 @@ bool doesGC(Graph& graph, Node* node)
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-} } // namespace JSC::DFG
+} // namespace JSC::DFG
 
 #endif // ENABLE(DFG_JIT)

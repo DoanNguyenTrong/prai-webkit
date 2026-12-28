@@ -10,8 +10,6 @@ Do NOT modify or remove this file.
 ------------------------------------------------------------------------
 Properties requiring vendor prefixes:
 None
-Property values requiring vendor prefixes:
-None
 ------------------------------------------------------------------------
 List of files:
 /LayoutTests/imported/w3c/web-platform-tests/mathml/presentation-markup/tokens/dynamic-mi-mozilla-409125-expected.xhtml
@@ -34,4 +32,5 @@ List of files:
 /LayoutTests/imported/w3c/web-platform-tests/mathml/presentation-markup/tokens/ms-001-expected.html
 /LayoutTests/imported/w3c/web-platform-tests/mathml/presentation-markup/tokens/ms-001-ref.html
 /LayoutTests/imported/w3c/web-platform-tests/mathml/presentation-markup/tokens/ms-001.html
+/LayoutTests/imported/w3c/web-platform-tests/mathml/presentation-markup/tokens/mtext-non-text-child-ink-overflow.html
 /LayoutTests/imported/w3c/web-platform-tests/mathml/presentation-markup/tokens/tokens-rendering-from-in-flow.html

@@ -60,6 +60,7 @@
         return nil;
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(routeDidChange:) name:PAL::get_AVFoundation_AVAudioSessionRouteChangeNotificationSingleton() object:session];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sessionMediaServicesWereReset:) name:AVAudioSessionMediaServicesWereResetNotification object:session];
 
     _callback = callback;
 
@@ -80,6 +81,17 @@
     callOnWebThreadOrDispatchAsyncOnMainThread([protectedSelf = retainPtr(self)]() mutable {
         if (auto* callback = protectedSelf->_callback)
             callback->scheduleUpdateCaptureDevices();
+    });
+}
+
+- (void)sessionMediaServicesWereReset:(NSNotification *)notification
+{
+    if (!_callback)
+        return;
+
+    callOnWebThreadOrDispatchAsyncOnMainThread([protectedSelf = retainPtr(self)]() mutable {
+        if (auto* callback = protectedSelf->_callback)
+            callback->scheduleMediaServicesWereReset();
     });
 }
 
@@ -203,11 +215,11 @@ bool AVAudioSessionCaptureDeviceManager::setPreferredAudioSessionDeviceIDs()
         }
     }
     {
-        RELEASE_LOG_INFO(WebRTC, "AVAudioSessionCaptureDeviceManager setting preferred input to '%{public}s'", m_preferredMicrophoneID.ascii().data());
+        RELEASE_LOG_INFO(WebRTC, "AVAudioSessionCaptureDeviceManager setting preferred input to '%{public}s'", m_preferredMicrophoneID);
 
         NSError *error = nil;
         if (![[PAL::getAVAudioSessionClassSingleton() sharedInstance] setPreferredInput:preferredInputPort error:&error]) {
-            RELEASE_LOG_ERROR(WebRTC, "AVAudioSessionCaptureDeviceManager failed to set preferred input to '%{public}s' with error: %@", m_preferredMicrophoneID.utf8().data(), error.localizedDescription);
+            RELEASE_LOG_ERROR(WebRTC, "AVAudioSessionCaptureDeviceManager failed to set preferred input to '%{public}s' with error: %@", m_preferredMicrophoneID, error.localizedDescription);
             return false;
         }
     }
@@ -223,20 +235,29 @@ void AVAudioSessionCaptureDeviceManager::scheduleUpdateCaptureDevices()
     computeCaptureDevices([] { });
 }
 
+void AVAudioSessionCaptureDeviceManager::scheduleMediaServicesWereReset()
+{
+    m_captureDevices = { };
+    m_dispatchQueue->dispatch([this] {
+        createAudioSession();
+    });
+    scheduleUpdateCaptureDevices();
+}
+
 void AVAudioSessionCaptureDeviceManager::refreshAudioCaptureDevices()
 {
     Vector<AVAudioSessionCaptureDevice> newAudioDevices;
     m_dispatchQueue->dispatchSync([&] {
         newAudioDevices = retrieveAudioSessionCaptureDevices();
     });
-    setAudioCaptureDevices(crossThreadCopy(WTF::move(newAudioDevices)));
+    setAudioCaptureDevices(WTF::move(newAudioDevices));
 }
 
 void AVAudioSessionCaptureDeviceManager::computeCaptureDevices(CompletionHandler<void()>&& completion)
 {
     m_dispatchQueue->dispatch([this, completion = WTF::move(completion)] () mutable {
         auto newAudioDevices = retrieveAudioSessionCaptureDevices();
-        callOnWebThreadOrDispatchAsyncOnMainThread(makeBlockPtr([this, completion = WTF::move(completion), newAudioDevices = crossThreadCopy(WTF::move(newAudioDevices))] () mutable {
+        callOnWebThreadOrDispatchAsyncOnMainThread(makeBlockPtr([this, completion = WTF::move(completion), newAudioDevices = WTF::move(newAudioDevices)] mutable {
             setAudioCaptureDevices(WTF::move(newAudioDevices));
             completion();
         }).get());
@@ -249,7 +270,7 @@ Vector<AVAudioSessionCaptureDevice> AVAudioSessionCaptureDeviceManager::retrieve
     if (currentInput) {
         if (currentInput != m_lastDefaultMicrophone.get()) {
             auto device = AVAudioSessionCaptureDevice::createInput(currentInput, currentInput);
-            callOnWebThreadOrDispatchAsyncOnMainThread(makeBlockPtr([device = crossThreadCopy(WTF::move(device))] () mutable {
+            callOnWebThreadOrDispatchAsyncOnMainThread(makeBlockPtr([device = WTF::move(device)] mutable {
                 CoreAudioCaptureUnit::forEach([&device](auto& unit) {
                     unit.handleNewCurrentMicrophoneDevice(device);
                 });
@@ -260,8 +281,7 @@ Vector<AVAudioSessionCaptureDevice> AVAudioSessionCaptureDeviceManager::retrieve
 
     auto availableInputs = [m_audioSession availableInputs];
 
-    Vector<AVAudioSessionCaptureDevice> newAudioDevices;
-    newAudioDevices.reserveInitialCapacity(availableInputs.count);
+    Vector<AVAudioSessionCaptureDevice> newAudioDevices(ReserveCapacityTag { }, availableInputs.count);
     for (AVAudioSessionPortDescription *portDescription in availableInputs) {
         auto device = AVAudioSessionCaptureDevice::createInput(portDescription, currentInput);
         newAudioDevices.append(WTF::move(device));

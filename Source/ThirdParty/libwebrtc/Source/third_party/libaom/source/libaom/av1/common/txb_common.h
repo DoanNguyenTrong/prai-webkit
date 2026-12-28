@@ -14,10 +14,18 @@
 
 #include "av1/common/av1_common_int.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 extern const int16_t av1_eob_group_start[12];
 extern const int16_t av1_eob_offset_bits[12];
 
-extern const int8_t *av1_nz_map_ctx_offset[TX_SIZES_ALL];
+extern const int8_t *const av1_nz_map_ctx_offset[TX_SIZES_ALL];
+
+// Indexed by [bhl - MIN_TX_SIZE_LOG2][coeff_idx].
+extern const int16_t *const
+    av1_txb_padded_idx[MAX_TX_SIZE_LOG2 - MIN_TX_SIZE_LOG2];
 
 typedef struct txb_ctx {
   int txb_skip_ctx;
@@ -67,7 +75,7 @@ static inline uint8_t *set_levels(uint8_t *const levels_buf, const int height) {
 }
 
 static inline int get_padded_idx(const int idx, const int bhl) {
-  return idx + ((idx >> bhl) << TX_PAD_HOR_LOG2);
+  return av1_txb_padded_idx[bhl - MIN_TX_SIZE_LOG2][idx];
 }
 
 static inline int get_br_ctx_2d(const uint8_t *const levels,
@@ -77,7 +85,7 @@ static inline int get_br_ctx_2d(const uint8_t *const levels,
   const int col = c >> bhl;
   const int row = c - (col << bhl);
   const int stride = (1 << bhl) + TX_PAD_HOR;
-  const int pos = col * stride + row;
+  const int pos = c + (col << TX_PAD_HOR_LOG2);
   int mag = AOMMIN(levels[pos + 1], MAX_BASE_BR_RANGE) +
             AOMMIN(levels[pos + stride], MAX_BASE_BR_RANGE) +
             AOMMIN(levels[pos + 1 + stride], MAX_BASE_BR_RANGE);
@@ -106,7 +114,7 @@ static AOM_FORCE_INLINE int get_br_ctx(const uint8_t *const levels,
   const int col = c >> bhl;
   const int row = c - (col << bhl);
   const int stride = (1 << bhl) + TX_PAD_HOR;
-  const int pos = col * stride + row;
+  const int pos = c + (col << TX_PAD_HOR_LOG2);
   int mag = levels[pos + 1];
   mag += levels[pos + stride];
   switch (tx_class) {
@@ -150,23 +158,24 @@ static const uint8_t clip_max3[256] = {
 static AOM_FORCE_INLINE int get_nz_mag(const uint8_t *const levels,
                                        const int bhl, const TX_CLASS tx_class) {
   int mag;
+  const ptrdiff_t stride = (1 << bhl) + TX_PAD_HOR;
 
   // Note: AOMMIN(level, 3) is useless for decoder since level < 3.
-  mag = clip_max3[levels[(1 << bhl) + TX_PAD_HOR]];  // { 0, 1 }
-  mag += clip_max3[levels[1]];                       // { 1, 0 }
+  mag = clip_max3[levels[stride]];  // { 0, 1 }
+  mag += clip_max3[levels[1]];      // { 1, 0 }
 
   if (tx_class == TX_CLASS_2D) {
-    mag += clip_max3[levels[(1 << bhl) + TX_PAD_HOR + 1]];          // { 1, 1 }
-    mag += clip_max3[levels[(2 << bhl) + (2 << TX_PAD_HOR_LOG2)]];  // { 0, 2 }
-    mag += clip_max3[levels[2]];                                    // { 2, 0 }
+    mag += clip_max3[levels[stride + 1]];  // { 1, 1 }
+    mag += clip_max3[levels[stride * 2]];  // { 0, 2 }
+    mag += clip_max3[levels[2]];           // { 2, 0 }
   } else if (tx_class == TX_CLASS_VERT) {
     mag += clip_max3[levels[2]];  // { 2, 0 }
     mag += clip_max3[levels[3]];  // { 3, 0 }
     mag += clip_max3[levels[4]];  // { 4, 0 }
   } else {
-    mag += clip_max3[levels[(2 << bhl) + (2 << TX_PAD_HOR_LOG2)]];  // { 0, 2 }
-    mag += clip_max3[levels[(3 << bhl) + (3 << TX_PAD_HOR_LOG2)]];  // { 0, 3 }
-    mag += clip_max3[levels[(4 << bhl) + (4 << TX_PAD_HOR_LOG2)]];  // { 0, 4 }
+    mag += clip_max3[levels[stride * 2]];  // { 0, 2 }
+    mag += clip_max3[levels[stride * 3]];  // { 0, 3 }
+    mag += clip_max3[levels[stride * 4]];  // { 0, 4 }
   }
 
   return mag;
@@ -252,8 +261,24 @@ static AOM_FORCE_INLINE int get_lower_levels_ctx(const uint8_t *levels,
                                                  int coeff_idx, int bhl,
                                                  TX_SIZE tx_size,
                                                  TX_CLASS tx_class) {
-  const int stats =
-      get_nz_mag(levels + get_padded_idx(coeff_idx, bhl), bhl, tx_class);
+  assert(bhl >= MIN_TX_SIZE_LOG2 && bhl <= MAX_TX_SIZE_LOG2 - 1);
+  const uint8_t *const nb = levels + get_padded_idx(coeff_idx, bhl);
+  const int stride = (1 << bhl) + TX_PAD_HOR;
+  // When all the neighbors read by get_nz_mag() are zero, stats is 0 and the
+  // context is the offset alone.
+  if (tx_class == TX_CLASS_2D) {
+    if (coeff_idx == 0) return 0;
+    if ((nb[1] | nb[2] | nb[stride] | nb[stride + 1] | nb[2 * stride]) == 0)
+      return av1_nz_map_ctx_offset[tx_size][coeff_idx];
+  } else if (tx_class == TX_CLASS_VERT) {
+    if ((nb[stride] | nb[1] | nb[2] | nb[3] | nb[4]) == 0)
+      return nz_map_ctx_offset_1d[coeff_idx & ((1 << bhl) - 1)];
+  } else {
+    if ((nb[stride] | nb[1] | nb[2 * stride] | nb[3 * stride] |
+         nb[4 * stride]) == 0)
+      return nz_map_ctx_offset_1d[coeff_idx >> bhl];
+  }
+  const int stats = get_nz_mag(nb, bhl, tx_class);
   return get_nz_map_ctx_from_stats(stats, coeff_idx, bhl, tx_size, tx_class);
 }
 
@@ -278,18 +303,38 @@ static inline void set_dc_sign(int *cul_level, int dc_val) {
     *cul_level += 2 << COEFF_CONTEXT_BITS;
 }
 
+#define MAX_TX_SIZE_UNIT 16
+static const int8_t kTxbCtxSigns[3] = { 0, -1, 1 };
+static const int8_t kTxbCtxDcSignContexts[4 * MAX_TX_SIZE_UNIT + 1] = {
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+  2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
+};
+
+// This is the algorithm to generate table kTxbCtxSkipContexts[top][left].
+//    const int max = AOMMIN(top | left, 4);
+//    const int min = AOMMIN(AOMMIN(top, left), 4);
+//    if (!max)
+//      txb_skip_ctx = 1;
+//    else if (!min)
+//      txb_skip_ctx = 2 + (max > 3);
+//    else if (max <= 3)
+//      txb_skip_ctx = 4;
+//    else if (min <= 3)
+//      txb_skip_ctx = 5;
+//    else
+//      txb_skip_ctx = 6;
+static const uint8_t kTxbCtxSkipContexts[5][5] = { { 1, 2, 2, 2, 3 },
+                                                   { 2, 4, 4, 4, 5 },
+                                                   { 2, 4, 4, 4, 5 },
+                                                   { 2, 4, 4, 4, 5 },
+                                                   { 3, 5, 5, 5, 6 } };
+
 static void get_txb_ctx_general(const BLOCK_SIZE plane_bsize,
                                 const TX_SIZE tx_size, const int plane,
                                 const ENTROPY_CONTEXT *const a,
                                 const ENTROPY_CONTEXT *const l,
                                 TXB_CTX *const txb_ctx) {
-#define MAX_TX_SIZE_UNIT 16
-  static const int8_t signs[3] = { 0, -1, 1 };
-  static const int8_t dc_sign_contexts[4 * MAX_TX_SIZE_UNIT + 1] = {
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
-  };
   const int txb_w_unit = tx_size_wide_unit[tx_size];
   const int txb_h_unit = tx_size_high_unit[tx_size];
   int dc_sign = 0;
@@ -298,40 +343,22 @@ static void get_txb_ctx_general(const BLOCK_SIZE plane_bsize,
   do {
     const unsigned int sign = ((uint8_t)a[k]) >> COEFF_CONTEXT_BITS;
     assert(sign <= 2);
-    dc_sign += signs[sign];
+    dc_sign += kTxbCtxSigns[sign];
   } while (++k < txb_w_unit);
 
   k = 0;
   do {
     const unsigned int sign = ((uint8_t)l[k]) >> COEFF_CONTEXT_BITS;
     assert(sign <= 2);
-    dc_sign += signs[sign];
+    dc_sign += kTxbCtxSigns[sign];
   } while (++k < txb_h_unit);
 
-  txb_ctx->dc_sign_ctx = dc_sign_contexts[dc_sign + 2 * MAX_TX_SIZE_UNIT];
+  txb_ctx->dc_sign_ctx = kTxbCtxDcSignContexts[dc_sign + 2 * MAX_TX_SIZE_UNIT];
 
   if (plane == 0) {
     if (plane_bsize == txsize_to_bsize[tx_size]) {
       txb_ctx->txb_skip_ctx = 0;
     } else {
-      // This is the algorithm to generate table skip_contexts[top][left].
-      //    const int max = AOMMIN(top | left, 4);
-      //    const int min = AOMMIN(AOMMIN(top, left), 4);
-      //    if (!max)
-      //      txb_skip_ctx = 1;
-      //    else if (!min)
-      //      txb_skip_ctx = 2 + (max > 3);
-      //    else if (max <= 3)
-      //      txb_skip_ctx = 4;
-      //    else if (min <= 3)
-      //      txb_skip_ctx = 5;
-      //    else
-      //      txb_skip_ctx = 6;
-      static const uint8_t skip_contexts[5][5] = { { 1, 2, 2, 2, 3 },
-                                                   { 2, 4, 4, 4, 5 },
-                                                   { 2, 4, 4, 4, 5 },
-                                                   { 2, 4, 4, 4, 5 },
-                                                   { 3, 5, 5, 5, 6 } };
       // For top and left, we only care about which of the following three
       // categories they belong to: { 0 }, { 1, 2, 3 }, or { 4, 5, ... }. The
       // spec calculates top and left with the Max() function. We can calculate
@@ -354,7 +381,7 @@ static void get_txb_ctx_general(const BLOCK_SIZE plane_bsize,
       left &= COEFF_CONTEXT_MASK;
       left = AOMMIN(left, 4);
 
-      txb_ctx->txb_skip_ctx = skip_contexts[top][left];
+      txb_ctx->txb_skip_ctx = kTxbCtxSkipContexts[top][left];
     }
   } else {
     const int ctx_base = get_entropy_context(tx_size, a, l);
@@ -371,12 +398,6 @@ static void get_txb_ctx_general(const BLOCK_SIZE plane_bsize,
       const BLOCK_SIZE plane_bsize, const int plane,                          \
       const ENTROPY_CONTEXT *const a, const ENTROPY_CONTEXT *const l,         \
       TXB_CTX *const txb_ctx) {                                               \
-    static const int8_t signs[3] = { 0, -1, 1 };                              \
-    static const int8_t dc_sign_contexts[4 * MAX_TX_SIZE_UNIT + 1] = {        \
-      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,       \
-      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,       \
-      2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2           \
-    };                                                                        \
     const TX_SIZE tx_size = TX_##w##X##h;                                     \
     const int txb_w_unit = tx_size_wide_unit[tx_size];                        \
     const int txb_h_unit = tx_size_high_unit[tx_size];                        \
@@ -386,27 +407,23 @@ static void get_txb_ctx_general(const BLOCK_SIZE plane_bsize,
     do {                                                                      \
       const unsigned int sign = ((uint8_t)a[k]) >> COEFF_CONTEXT_BITS;        \
       assert(sign <= 2);                                                      \
-      dc_sign += signs[sign];                                                 \
+      dc_sign += kTxbCtxSigns[sign];                                          \
     } while (++k < txb_w_unit);                                               \
                                                                               \
     k = 0;                                                                    \
     do {                                                                      \
       const unsigned int sign = ((uint8_t)l[k]) >> COEFF_CONTEXT_BITS;        \
       assert(sign <= 2);                                                      \
-      dc_sign += signs[sign];                                                 \
+      dc_sign += kTxbCtxSigns[sign];                                          \
     } while (++k < txb_h_unit);                                               \
                                                                               \
-    txb_ctx->dc_sign_ctx = dc_sign_contexts[dc_sign + 2 * MAX_TX_SIZE_UNIT];  \
+    txb_ctx->dc_sign_ctx =                                                    \
+        kTxbCtxDcSignContexts[dc_sign + 2 * MAX_TX_SIZE_UNIT];                \
                                                                               \
     if (plane == 0) {                                                         \
       if (plane_bsize == txsize_to_bsize[tx_size]) {                          \
         txb_ctx->txb_skip_ctx = 0;                                            \
       } else {                                                                \
-        static const uint8_t skip_contexts[5][5] = { { 1, 2, 2, 2, 3 },       \
-                                                     { 2, 4, 4, 4, 5 },       \
-                                                     { 2, 4, 4, 4, 5 },       \
-                                                     { 2, 4, 4, 4, 5 },       \
-                                                     { 3, 5, 5, 5, 6 } };     \
         int top = 0;                                                          \
         int left = 0;                                                         \
                                                                               \
@@ -424,7 +441,7 @@ static void get_txb_ctx_general(const BLOCK_SIZE plane_bsize,
         left &= COEFF_CONTEXT_MASK;                                           \
         left = AOMMIN(left, 4);                                               \
                                                                               \
-        txb_ctx->txb_skip_ctx = skip_contexts[top][left];                     \
+        txb_ctx->txb_skip_ctx = kTxbCtxSkipContexts[top][left];               \
       }                                                                       \
     } else {                                                                  \
       const int ctx_base = get_entropy_context(tx_size, a, l);                \
@@ -459,5 +476,9 @@ static inline void get_txb_ctx(const BLOCK_SIZE plane_bsize,
   }
 }
 #undef MAX_TX_SIZE_UNIT
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
 
 #endif  // AOM_AV1_COMMON_TXB_COMMON_H_

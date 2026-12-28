@@ -29,7 +29,6 @@
 namespace WebCore {
 
 class SVGTransformList final : public SVGValuePropertyList<SVGTransform> {
-    friend class SVGViewSpec;
     using Base = SVGValuePropertyList<SVGTransform>;
 
 public:
@@ -58,33 +57,40 @@ public:
     }
 
     ExceptionOr<RefPtr<SVGTransform>> consolidate();
-    std::optional<AffineTransform> NODELETE concatenate() const;
+    NODELETE std::optional<AffineTransform> concatenate() const;
+
+    // A transform function as read from the attribute, before it is written
+    // into an SVGTransform. Holds no SVGMatrix.
+    struct ParsedTransform {
+        SVGTransformValue::SVGTransformType type;
+        std::array<float, 6> values;
+        int valueCount;
+    };
+    using ParsedTransforms = Vector<ParsedTransform, 4>;
 
     bool parse(StringView);
     String valueAsString() const override;
 
+    // Stops at the first character that can't be parsed, such as the ')' that closes transform(...) in an svgView() fragment.
+    static void parsePrefix(StringParsingBuffer<Latin1Character>&, ParsedTransforms&);
+    static void parsePrefix(StringParsingBuffer<char16_t>&, ParsedTransforms&);
+    using Base::append;
+    void append(const ParsedTransforms&);
+
     static std::optional<SVGTransformValue::SVGTransformType> parseTransformType(StringView);
-    static std::optional<SVGTransformValue::SVGTransformType> parseTransformType(StringParsingBuffer<Latin1Character>&);
-    static std::optional<SVGTransformValue::SVGTransformType> parseTransformType(StringParsingBuffer<char16_t>&);
-
-    template<typename CharacterType>
-    static bool parseAndReplaceTransform(SVGTransformValue::SVGTransformType, StringParsingBuffer<CharacterType>&, SVGTransform&); // Defined in SVGTransformListInlines.h
-
-    template<typename CharacterType>
-    static RefPtr<SVGTransform> parseTransform(SVGTransformValue::SVGTransformType, StringParsingBuffer<CharacterType>&); // Defined in SVGTransformListInlines.h
+    NODELETE static std::optional<SVGTransformValue::SVGTransformType> parseTransformType(StringParsingBuffer<Latin1Character>&);
+    NODELETE static std::optional<SVGTransformValue::SVGTransformType> parseTransformType(StringParsingBuffer<char16_t>&);
 
 private:
     SVGTransformList();
     SVGTransformList(SVGPropertyOwner*, SVGPropertyAccess);
     SVGTransformList(const SVGTransformList&, SVGPropertyAccess);
 
-    enum class ListReplacement : bool {
-        Append,
-        Replace
-    };
-    template<typename CharacterType> bool parseGeneric(StringParsingBuffer<CharacterType>&, ListReplacement = ListReplacement::Append);
-    bool parse(StringParsingBuffer<Latin1Character>&);
-    bool parse(StringParsingBuffer<char16_t>&);
+    template<typename CharacterType>
+    static std::optional<ParsedTransform> parseTransform(SVGTransformValue::SVGTransformType, StringParsingBuffer<CharacterType>&); // Defined in SVGTransformListInlines.h
+    static void setTransformValue(SVGTransformValue&, const ParsedTransform&);
+
+    template<typename CharacterType> static bool parseGeneric(StringParsingBuffer<CharacterType>&, ParsedTransforms&);
 };
 
 } // namespace WebCore

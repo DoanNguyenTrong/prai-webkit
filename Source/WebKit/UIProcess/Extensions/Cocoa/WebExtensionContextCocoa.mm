@@ -37,6 +37,7 @@
 #import "APIContentRuleListStore.h"
 #import "APIData.h"
 #import "APIPageConfiguration.h"
+#import "APIWebsitePolicies.h"
 #import "CocoaHelpers.h"
 #import "ContextMenuContextData.h"
 #import "FormDataReference.h"
@@ -65,8 +66,10 @@
 #import "WKWebsiteDataStoreInternal.h"
 #import "WKWebsiteDataStorePrivate.h"
 #import "WKWindowFeaturesPrivate.h"
+#import "WebErrors.h"
 #import "WebExtensionAction.h"
 #import "WebExtensionConstants.h"
+#import "WebExtensionContentRuleListBlockedLoadInfo.h"
 #import "WebExtensionContextProxyMessages.h"
 #import "WebExtensionDataType.h"
 #import "WebExtensionDynamicScripts.h"
@@ -76,6 +79,7 @@
 #import "WebExtensionTab.h"
 #import "WebExtensionURLSchemeHandler.h"
 #import "WebExtensionWindow.h"
+#import "WebFrameProxy.h"
 #import "WebPageProxy.h"
 #import "WebPageProxyIdentifier.h"
 #import "WebPreferences.h"
@@ -84,6 +88,7 @@
 #import "WebsiteDataFetchOption.h"
 #import "WebsiteDataRecord.h"
 #import "WebsiteDataStore.h"
+#import "_WKWebExtensionContext.h"
 #import "_WKWebExtensionDeclarativeNetRequestRule.h"
 #import "_WKWebExtensionDeclarativeNetRequestTranslator.h"
 #import <UniformTypeIdentifiers/UTType.h>
@@ -92,11 +97,13 @@
 #import <WebCore/UserScript.h>
 #import <pal/spi/cocoa/NSKeyedUnarchiverSPI.h>
 #import <wtf/BlockPtr.h>
+#import <wtf/Borrow.h>
 #import <wtf/CallbackAggregator.h>
 #import <wtf/EnumTraits.h>
 #import <wtf/FileSystem.h>
 #import <wtf/TZoneMallocInlines.h>
 #import <wtf/URLParser.h>
+#import <wtf/cocoa/TypeCastsCocoa.h>
 #import <wtf/cocoa/VectorCocoa.h>
 #import <wtf/darwin/DispatchExtras.h>
 #import <wtf/text/MakeString.h>
@@ -120,13 +127,15 @@ static NSString * const lastSeenVersionStateKey = @"LastSeenVersion";
 static NSString * const lastSeenDisplayNameStateKey = @"LastSeenDisplayName";
 static NSString * const lastLoadedDeclarativeNetRequestHashStateKey = @"LastLoadedDeclarativeNetRequestHash";
 
+// Read-only, legacy key. Use storageAccessLevelsKey instead.
 static NSString * const sessionStorageAllowedInContentScriptsKey = @"SessionStorageAllowedInContentScripts";
+static NSString * const storageAccessLevelsKey = @"StorageAccessLevels";
 
 // Update this value when any changes are made to the WebExtensionEventListenerType enum.
-static constexpr NSInteger currentBackgroundContentListenerStateVersion = 4;
+static constexpr NSInteger currentBackgroundContentListenerStateVersion = 5;
 
 // Update this value when any changes are made to the rule translation logic in _WKWebExtensionDeclarativeNetRequestRule.
-static constexpr NSInteger currentDeclarativeNetRequestRuleTranslatorVersion = 6;
+static constexpr NSInteger currentDeclarativeNetRequestRuleTranslatorVersion = 8;
 
 @interface _WKWebExtensionContextDelegate : NSObject <WKNavigationDelegate, WKUIDelegate> {
     WeakPtr<WebKit::WebExtensionContext> _webExtensionContext;
@@ -168,7 +177,12 @@ static constexpr NSInteger currentDeclarativeNetRequestRuleTranslatorVersion = 6
     if (!extensionContext)
         return;
 
-    extensionContext->didFinishDocumentLoad(webView, navigation);
+    extensionContext->didFinishDocumentLoad(webView);
+}
+
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error
+{
+    [self webView:webView didFailNavigation:navigation withError:error];
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error
@@ -177,7 +191,7 @@ static constexpr NSInteger currentDeclarativeNetRequestRuleTranslatorVersion = 6
     if (!extensionContext)
         return;
 
-    extensionContext->didFailNavigation(webView, navigation, API::Error::create(error));
+    extensionContext->didFailNavigation(webView, API::Error::create(error));
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView
@@ -187,6 +201,15 @@ static constexpr NSInteger currentDeclarativeNetRequestRuleTranslatorVersion = 6
         return;
 
     extensionContext->webViewWebContentProcessDidTerminate(webView);
+}
+
+- (void)webViewDidClose:(WKWebView *)webView
+{
+    RefPtr extensionContext = _webExtensionContext.get();
+    if (!extensionContext)
+        return;
+
+    extensionContext->webViewDidClose(webView);
 }
 
 #if PLATFORM(MAC)
@@ -212,9 +235,9 @@ WebExtensionContext::WebExtensionContext(Ref<WebExtension>&& extension)
     : WebExtensionContext()
 {
     m_extension = extension.ptr();
-    m_baseURL = URL { makeString("webkit-extension://"_s, uniqueIdentifier(), '/') };
-    m_delegate = [[_WKWebExtensionContextDelegate alloc] initWithWebExtensionContext:*this];
-    m_tabDelegateToIdentifierMap = [NSMapTable weakToStrongObjectsMapTable];
+    m_baseURL = URL { makeString("webkit-extension://"_s, uniqueIdentifier(), '/').releaseImpl() };
+    lazyInitialize(m_delegate, adoptNS([[_WKWebExtensionContextDelegate alloc] initWithWebExtensionContext:*this]));
+    lazyInitialize(m_tabDelegateToIdentifierMap, retainPtr([NSMapTable weakToStrongObjectsMapTable]));
 }
 
 void WebExtensionContext::recordError(Ref<API::Error> error)
@@ -252,21 +275,7 @@ void WebExtensionContext::clearError(Error error)
     }).get());
 }
 
-void WebExtensionContext::didEncounterScriptError(const String& message, const String& sourceURL, uint32_t lineNumber, uint32_t columnNumber, WebExtensionContentWorldType)
-{
-    auto path = sourceURL.isEmpty() ? String() : URL(sourceURL).path().toString();
-    if (path.startsWith('/'))
-        path = path.substring(1);
-    auto location = !path.isEmpty() ? (columnNumber ? makeString(path, ':', lineNumber, ':', columnNumber) : makeString(path, ':', lineNumber)) : String();
-    String description;
-    if (message.isEmpty())
-        description = !location.isEmpty() ? makeString('(', location, ')') : String();
-    else
-        description = !location.isEmpty() ? makeString(message, " ("_s, location, ')') : message;
-    recordError(createError(Error::ScriptExecutionError, description));
-}
-
-Expected<bool, RefPtr<API::Error>> WebExtensionContext::load(WebExtensionController& controller, String storageDirectory)
+std::expected<bool, RefPtr<API::Error>> WebExtensionContext::load(WebExtensionController& controller, String&& storageDirectory)
 {
     if (isLoaded()) {
         RELEASE_LOG_ERROR(Extensions, "Extension context already loaded");
@@ -281,19 +290,19 @@ Expected<bool, RefPtr<API::Error>> WebExtensionContext::load(WebExtensionControl
     }
 #endif
 
-    m_storageDirectory = storageDirectory;
+    m_storageDirectory = WTF::move(storageDirectory);
     m_extensionController = controller;
     m_contentScriptWorld = API::ContentWorld::sharedWorldWithName(makeString("WebExtension-"_s, m_uniqueIdentifier));
 
     readStateFromStorage();
 
-    auto lastSeenBaseURL = URL { objectForKey<NSString>(m_state, lastSeenBaseURLStateKey) };
-    [m_state setObject:m_baseURL.string().createNSString().get() forKey:lastSeenBaseURLStateKey];
+    auto lastSeenBaseURL = URL { StringImpl::create(objectForKey<NSString>(m_state, lastSeenBaseURLStateKey)) };
+    [m_state setObject:createNSString(m_baseURL.string()).get() forKey:lastSeenBaseURLStateKey];
 
     if (RetainPtr displayName = protect(m_extension)->displayName().createNSString())
         [m_state setObject:displayName.get() forKey:lastSeenDisplayNameStateKey];
 
-    m_isSessionStorageAllowedInContentScripts = boolForKey(m_state.get(), sessionStorageAllowedInContentScriptsKey, false);
+    loadStorageAccessLevelsFromStorage();
 
     determineInstallReasonDuringLoad();
 
@@ -332,7 +341,7 @@ Expected<bool, RefPtr<API::Error>> WebExtensionContext::load(WebExtensionControl
     return true;
 }
 
-Expected<bool, RefPtr<API::Error>> WebExtensionContext::unload()
+std::expected<bool, RefPtr<API::Error>> WebExtensionContext::unload()
 {
     if (!isLoaded()) {
         RELEASE_LOG_ERROR(Extensions, "Extension context not loaded");
@@ -342,12 +351,20 @@ Expected<bool, RefPtr<API::Error>> WebExtensionContext::unload()
     writeStateToStorage();
 
     unloadBackgroundWebView();
-    removeInjectedContent();
+#if ENABLE(WK_WEB_EXTENSIONS_OFFSCREEN)
+    unloadOffscreenWebView();
+#endif
+
+    removeAllInjectedContent();
 
     invalidateStorage();
     unloadDeclarativeNetRequestState();
 
     m_privilegedIdentifier = std::nullopt;
+
+#if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/WebExtensionContextAdditions.h>)
+    additionsDidUnload();
+#endif
 
     m_actionsToPerformAfterBackgroundContentLoads.clear();
     m_backgroundContentEventListeners.clear();
@@ -379,6 +396,9 @@ Expected<bool, RefPtr<API::Error>> WebExtensionContext::unload()
     m_actionTabMap.clear();
     m_defaultAction = nullptr;
 #if ENABLE(WK_WEB_EXTENSIONS_SIDEBAR)
+    m_sidebarWindowMap.clear();
+    m_sidebarTabMap.clear();
+    m_sidebarPageMap.clear();
     m_defaultSidebar = nullptr;
 #endif
     m_popupPageActionMap.clear();
@@ -401,11 +421,12 @@ Expected<bool, RefPtr<API::Error>> WebExtensionContext::unload()
 #endif
 
     m_pendingPermissionRequests = 0;
+    m_pendingRuntimeMessageReplyDispatchTimes.clear();
 
     return true;
 }
 
-Expected<bool, RefPtr<API::Error>> WebExtensionContext::reload()
+std::expected<bool, RefPtr<API::Error>> WebExtensionContext::reload()
 {
     if (!isLoaded()) {
         RELEASE_LOG_ERROR(Extensions, "Extension context not loaded");
@@ -451,7 +472,7 @@ bool WebExtensionContext::readLastBaseURLFromState(const String& filePath, URL& 
     auto *state = readStateFromPath(filePath);
 
     if (auto *baseURL = objectForKey<NSString>(state, lastSeenBaseURLStateKey))
-        outLastBaseURL = URL { baseURL };
+        outLastBaseURL = URL { StringImpl::create(baseURL) };
 
     return outLastBaseURL.isValid();
 }
@@ -507,34 +528,12 @@ void WebExtensionContext::moveLocalStorageIfNeeded(const URL& previousBaseURL, C
     }
 
     static NSSet<NSString *> *dataTypes = [NSSet setWithObjects:WKWebsiteDataTypeIndexedDBDatabases, WKWebsiteDataTypeLocalStorage, nil];
-    [webViewConfiguration().websiteDataStore _renameOrigin:previousBaseURL.createNSURL().get() to:baseURL().createNSURL().get() forDataOfTypes:dataTypes completionHandler:makeBlockPtr([this, protectedThis = Ref { *this }, previousBaseURL, completionHandler = WTF::move(completionHandler)]() mutable {
-        removeWebsiteDataForOrigin(previousBaseURL, WTF::move(completionHandler));
-    }).get()];
+    [webViewConfiguration().websiteDataStore _renameOrigin:previousBaseURL.createNSURL().get() to:baseURL().createNSURL().get() forDataOfTypes:dataTypes completionHandler:makeBlockPtr(WTF::move(completionHandler)).get()];
 }
 
 static OptionSet<WebsiteDataType> allWebsiteDataTypes()
 {
     return toWebsiteDataTypes([WKWebsiteDataStore _allWebsiteDataTypesIncludingPrivate]);
-}
-
-void WebExtensionContext::removeWebsiteDataForOrigin(const URL& originURL, CompletionHandler<void()>&& completionHandler)
-{
-    if (!originURL.isValid())
-        return completionHandler();
-
-    RetainPtr<WKWebsiteDataStore> dataStore = webViewConfiguration().websiteDataStore;
-    RefPtr websiteDataStore = dataStore ? dataStore->_websiteDataStore.get() : nullptr;
-    if (!websiteDataStore)
-        return completionHandler();
-
-    auto origin = WebCore::SecurityOriginData::fromURLWithoutStrictOpaqueness(originURL);
-    auto dataTypes = allWebsiteDataTypes();
-
-    WebsiteDataRecord record;
-    for (auto type : dataTypes)
-        record.add(type, origin);
-
-    websiteDataStore->removeData(dataTypes, { record }, WTF::move(completionHandler));
 }
 
 void WebExtensionContext::removeStaleExtensionWebsiteData()
@@ -564,10 +563,10 @@ void WebExtensionContext::removeStaleExtensionWebsiteData()
         auto activeExtensionURLs = controller->activeExtensionURLs();
 
         Vector<WebsiteDataRecord> staleRecords;
-        for (auto& record : records) {
+        for (auto& record : borrow(records)) {
             WebsiteDataRecord staleRecord;
             for (auto& origin : record.origins) {
-                if (WebExtensionMatchPattern::isWebExtensionURL(origin.toURL()) && !activeExtensionURLs.contains(origin.toURL().protocolHostAndPort().convertToASCIILowercase()))
+                if (WebExtensionMatchPattern::isWebExtensionURL(origin.toURL()) && !activeExtensionURLs.contains(convertToASCIILowercase(origin.toURL().protocolHostAndPort())))
                     staleRecord.origins.add(origin);
             }
             if (!staleRecord.origins.isEmpty()) {
@@ -593,6 +592,7 @@ void WebExtensionContext::invalidateStorage()
     m_localStorageStore = nullptr;
     m_sessionStorageStore = nullptr;
     m_syncStorageStore = nullptr;
+    m_storageAccessLevels.clear();
 }
 
 void WebExtensionContext::setInspectable(bool inspectable)
@@ -652,7 +652,7 @@ void WebExtensionContext::permissionsDidChange(PermissionNotification notificati
             bool granted = hasPermission(WebExtensionPermission::clipboardWrite());
 
             enumerateExtensionPages([&](auto& page, bool&) {
-                page.preferences().setJavaScriptCanAccessClipboard(granted);
+                protect(page.preferences())->setJavaScriptCanAccessClipboard(granted);
             });
         }
 
@@ -665,6 +665,42 @@ void WebExtensionContext::permissionsDidChange(PermissionNotification notificati
     auto notificationName = permissionNotification(notification).createNSString();
     dispatch_async(mainDispatchQueueSingleton(), makeBlockPtr([this, protectedThis = Ref { *this }, notificationName, permissions] {
         [NSNotificationCenter.defaultCenter postNotificationName:notificationName.get() object:wrapper() userInfo:@{ WKWebExtensionContextNotificationUserInfoKeyPermissions: toAPI(permissions) }];
+    }).get());
+}
+
+void WebExtensionContext::temporaryPermissionMatchPatternsDidChange(PermissionNotification notification, const MatchPatternSet& matchPatterns, WebExtensionTab& tab)
+{
+    if (matchPatterns.isEmpty())
+        return;
+
+    clearCachedPermissionStates();
+
+    if (isLoaded()) {
+        // From within it's trusted contexts, an extension with activeTab can make requests to an origin that the grant covers.
+        updateCORSDisablingPatternsOnAllExtensionPages();
+
+        if (notification == PermissionNotification::PermissionMatchPatternsWereGranted)
+            firePermissionsEventListenerIfNecessary(WebExtensionEventListenerType::PermissionsOnAdded, { }, matchPatterns);
+        else if (notification == PermissionNotification::GrantedPermissionMatchPatternsWereRemoved)
+            firePermissionsEventListenerIfNecessary(WebExtensionEventListenerType::PermissionsOnRemoved, { }, matchPatterns);
+    }
+
+    postPermissionMatchPatternsNotification(notification, matchPatterns, &tab);
+}
+
+void WebExtensionContext::postPermissionMatchPatternsNotification(PermissionNotification notification, const MatchPatternSet& matchPatterns, WebExtensionTab* tab)
+{
+    auto notificationName = permissionNotification(notification).createNSString();
+    RetainPtr<WKWebExtensionTab> tabDelegate;
+    if (tab)
+        tabDelegate = tab->delegate();
+
+    dispatch_async(mainDispatchQueueSingleton(), makeBlockPtr([this, protectedThis = Ref { *this }, notificationName, matchPatterns, tabDelegate] {
+        RetainPtr userInfo = adoptNS([[NSMutableDictionary alloc] initWithObjectsAndKeys:toAPI(matchPatterns), WKWebExtensionContextNotificationUserInfoKeyMatchPatterns, nil]);
+        if (tabDelegate)
+            [userInfo setObject:tabDelegate.get() forKey:_WKWebExtensionContextNotificationUserInfoKeyTab];
+
+        [NSNotificationCenter.defaultCenter postNotificationName:notificationName.get() object:wrapper() userInfo:userInfo.get()];
     }).get());
 }
 
@@ -690,23 +726,20 @@ void WebExtensionContext::permissionsDidChange(PermissionNotification notificati
         // Fire the tab updated event for any tabs that match the changed patterns, now that the extension has / does not have permission to see the URL and title.
         constexpr auto changedProperties = OptionSet { WebExtensionTab::ChangedProperties::URL, WebExtensionTab::ChangedProperties::Title };
         for (Ref tab : openTabs()) {
-            for (auto& matchPattern : matchPatterns) {
+            for (Ref matchPattern : matchPatterns) {
                 if (matchPattern->matchesURL(tab->url()))
                     didChangeTabProperties(tab, changedProperties);
             }
         }
     }
 
-    auto notificationName = permissionNotification(notification).createNSString();
-    dispatch_async(mainDispatchQueueSingleton(), makeBlockPtr([this, protectedThis = Ref { *this }, notificationName, matchPatterns] {
-        [NSNotificationCenter.defaultCenter postNotificationName:notificationName.get() object:wrapper() userInfo:@{ WKWebExtensionContextNotificationUserInfoKeyMatchPatterns: toAPI(matchPatterns) }];
-    }).get());
+    postPermissionMatchPatternsNotification(notification, matchPatterns);
 }
 
 void WebExtensionContext::requestPermissionMatchPatterns(const MatchPatternSet& requestedMatchPatterns, RefPtr<WebExtensionTab> tab, CompletionHandler<void(MatchPatternSet&&, MatchPatternSet&&, WallTime expirationDate)>&& completionHandler, GrantOnCompletion grantOnCompletion, OptionSet<PermissionStateOptions> options)
 {
     MatchPatternSet neededMatchPatterns;
-    for (auto& pattern : requestedMatchPatterns) {
+    for (Ref pattern : requestedMatchPatterns) {
         if (needsPermission(pattern, tab.get(), options))
             neededMatchPatterns.addVoid(pattern);
     }
@@ -754,7 +787,7 @@ void WebExtensionContext::requestPermissionMatchPatterns(const MatchPatternSet& 
 
     ++m_pendingPermissionRequests;
 
-    Ref callbackAggregator = EagerCallbackAggregator<void(NSSet *, NSDate *)>::create(WTF::move(internalCompletionHandler), nil, nil);
+    Ref callbackAggregator = EagerCallbackAggregator<void(RetainPtr<NSSet>, RetainPtr<NSDate>)>::create(WTF::move(internalCompletionHandler), nil, nil);
 
     // Timeout the request after a delay, denying all the requested match patterns.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, permissionRequestTimeout.nanosecondsAs<int64_t>()), mainDispatchQueueSingleton(), makeBlockPtr([callbackAggregator] {
@@ -769,7 +802,7 @@ void WebExtensionContext::requestPermissionMatchPatterns(const MatchPatternSet& 
 void WebExtensionContext::requestPermissionToAccessURLs(const URLVector& requestedURLs, RefPtr<WebExtensionTab> tab, CompletionHandler<void(URLSet&&, URLSet&&, WallTime expirationDate)>&& completionHandler, GrantOnCompletion grantOnCompletion, OptionSet<PermissionStateOptions> options)
 {
     URLSet neededURLs;
-    for (auto& url : requestedURLs) {
+    for (auto& url : borrow(requestedURLs)) {
         // Only HTTP family URLs are really valid to request. This avoids requesting for
         // things like new tab pages, special tabs, other extensions, about:blank, etc.
         if (url.protocolIsInHTTPFamily() && needsPermission(url, tab.get(), options))
@@ -833,7 +866,7 @@ void WebExtensionContext::requestPermissionToAccessURLs(const URLVector& request
 
     ++m_pendingPermissionRequests;
 
-    Ref callbackAggregator = EagerCallbackAggregator<void(NSSet *, NSDate *)>::create(WTF::move(internalCompletionHandler), nil, nil);
+    Ref callbackAggregator = EagerCallbackAggregator<void(RetainPtr<NSSet>, RetainPtr<NSDate>)>::create(WTF::move(internalCompletionHandler), nil, nil);
 
     // Timeout the request after a delay, denying all the requested URLs.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, permissionRequestTimeout.nanosecondsAs<int64_t>()), mainDispatchQueueSingleton(), makeBlockPtr([callbackAggregator] {
@@ -893,7 +926,7 @@ void WebExtensionContext::requestPermissions(const PermissionsSet& requestedPerm
 
     ++m_pendingPermissionRequests;
 
-    Ref callbackAggregator = EagerCallbackAggregator<void(NSSet *, NSDate *)>::create(WTF::move(internalCompletionHandler), nil, nil);
+    Ref callbackAggregator = EagerCallbackAggregator<void(RetainPtr<NSSet>, RetainPtr<NSDate>)>::create(WTF::move(internalCompletionHandler), nil, nil);
 
     // Timeout the request after a delay, denying all the requested permissions.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, permissionRequestTimeout.nanosecondsAs<int64_t>()), mainDispatchQueueSingleton(), makeBlockPtr([callbackAggregator] {
@@ -943,7 +976,7 @@ RefPtr<WebExtensionWindow> WebExtensionContext::getWindow(WebExtensionWindowIden
         if (!result)
             result = frontmostWindow(ignoreExtensionAccess);
     } else
-        result = m_windowMap.get(identifier);
+        result = borrow(m_windowMap)->get(identifier);
 
     if (!result) [[unlikely]] {
         if (isCurrent(identifier)) {
@@ -1036,6 +1069,50 @@ RefPtr<WebExtensionTab> WebExtensionContext::getTab(WebPageProxyIdentifier webPa
     return getCurrentTab(webPageProxyIdentifier, includeExtensionViews, ignoreExtensionAccess);
 }
 
+std::optional<WebExtensionWindowIdentifier> WebExtensionContext::windowIdentifierForPage(WebPageProxyIdentifier webPageProxyIdentifier) const
+{
+    // A page in a tab uses the window of that tab, and has no window when the tab has none.
+    if (RefPtr tab = getTab(webPageProxyIdentifier)) {
+        RefPtr window = tab->window();
+        return window ? std::optional(window->identifier()) : std::nullopt;
+    }
+
+    // Action popups are bound to the window of their tab, or of the action when it has no tab.
+    for (auto entry : m_popupPageActionMap) {
+        if (entry.key.identifier() != webPageProxyIdentifier)
+            continue;
+
+        Ref action = entry.value;
+        RefPtr tab = action->tab();
+        RefPtr window = tab ? tab->window() : action->window();
+        return window ? std::optional(window->identifier()) : std::nullopt;
+    }
+
+#if ENABLE(WK_WEB_EXTENSIONS_SIDEBAR)
+    // Sidebars are bound to the window of their tab, or of the sidebar when it has no tab.
+    for (auto entry : m_sidebarPageMap) {
+        if (entry.key.identifier() != webPageProxyIdentifier)
+            continue;
+
+        RefPtr sidebar = entry.value.get();
+        if (!sidebar)
+            continue;
+
+        if (auto tab = sidebar->tab()) {
+            RefPtr window = tab.value()->window();
+            return window ? std::optional(window->identifier()) : std::nullopt;
+        }
+
+        if (auto window = sidebar->window())
+            return window.value()->identifier();
+
+        return std::nullopt;
+    }
+#endif // ENABLE(WK_WEB_EXTENSIONS_SIDEBAR)
+
+    return std::nullopt;
+}
+
 RefPtr<WebExtensionTab> WebExtensionContext::getCurrentTab(WebPageProxyIdentifier webPageProxyIdentifier, IncludeExtensionViews includeExtensionViews, IgnoreExtensionAccess ignoreExtensionAccess) const
 {
     RefPtr<WebExtensionTab> result;
@@ -1073,9 +1150,41 @@ RefPtr<WebExtensionTab> WebExtensionContext::getCurrentTab(WebPageProxyIdentifie
         if (entry.key.identifier() != webPageProxyIdentifier)
             continue;
 
-        result = m_tabMap.get(entry.value);
+        result = borrow(m_tabMap)->get(entry.value);
         goto finish;
     }
+
+#if ENABLE(WK_WEB_EXTENSIONS_SIDEBAR)
+    // Search sidebars for the page. A sidebar's web view may be shared by several tabs in a window, so the
+    // page maps to the sidebar's own tab when it has one, and otherwise to the active tab of its window.
+    for (auto entry : m_sidebarPageMap) {
+        if (entry.key.identifier() != webPageProxyIdentifier)
+            continue;
+
+        RefPtr sidebar = entry.value.get();
+        if (!sidebar)
+            continue;
+
+        if (includeExtensionViews == IncludeExtensionViews::No)
+            return nullptr;
+
+        RefPtr tab = sidebar->tab()
+            .transform([](auto const& tab) { return RefPtr { tab.ptr() }; })
+            .value_or(nullptr);
+
+        if (tab) {
+            result = tab;
+            goto finish;
+        }
+
+        RefPtr currentActiveTab = sidebar->window()
+            .transform([](auto const& window) { return window->activeTab(); })
+            .value_or(nullptr);
+
+        result = currentActiveTab;
+        goto finish;
+    }
+#endif // ENABLE(WK_WEB_EXTENSIONS_SIDEBAR)
 
     // Search open tabs for the page.
     for (Ref tab : openTabs()) {
@@ -1096,7 +1205,7 @@ RefPtr<WebExtensionTab> WebExtensionContext::getCurrentTab(WebPageProxyIdentifie
             if (includeExtensionViews == IncludeExtensionViews::No)
                 return nullptr;
 
-            result = m_tabMap.get(entry.value.tabIdentifier.value());
+            result = borrow(m_tabMap)->get(entry.value.tabIdentifier.value());
             goto finish;
         }
     }
@@ -1131,6 +1240,34 @@ finish:
     return result;
 }
 
+// Retrieves the specified tab, or the specified window's active tab, or the frontmost window's active tab if neither was specified.
+std::expected<Ref<WebExtensionTab>, WebExtensionError> WebExtensionContext::getTabFromIdentifiers(std::optional<WebExtensionWindowIdentifier> windowIdentifier, std::optional<WebExtensionTabIdentifier> tabIdentifier) const
+{
+    if (tabIdentifier) {
+        RefPtr tab = getTab(*tabIdentifier);
+        if (!tab)
+            return makeUnexpected(@"the tab was not found");
+        return tab.releaseNonNull();
+    }
+
+    RefPtr<WebExtensionWindow> window;
+    if (windowIdentifier) {
+        window = getWindow(*windowIdentifier);
+        if (!window)
+            return makeUnexpected(@"the window was not found");
+    } else
+        window = frontmostWindow();
+
+    if (!window)
+        return makeUnexpected(@"no windows are open");
+
+    RefPtr tab = window->activeTab();
+    if (!tab)
+        return makeUnexpected(@"an unknown error occurred");
+
+    return tab.releaseNonNull();
+}
+
 void WebExtensionContext::forgetTab(WebExtensionTabIdentifier identifier) const
 {
     RefPtr tab = m_tabMap.take(identifier);
@@ -1155,7 +1292,7 @@ void WebExtensionContext::openNewWindow(const WebExtensionWindowParameters& para
 {
     ASSERT(isLoaded());
 
-    windowsCreate(parameters, [this, protectedThis = Ref { *this }, completionHandler = WTF::move(completionHandler)](Expected<std::optional<WebExtensionWindowParameters>, WebExtensionError>&& result) mutable {
+    windowsCreate(parameters, [this, protectedThis = Ref { *this }, completionHandler = WTF::move(completionHandler)](std::expected<std::optional<WebExtensionWindowParameters>, WebExtensionError>&& result) mutable {
         if (!result || !result.value()) {
             completionHandler(nullptr);
             return;
@@ -1167,7 +1304,7 @@ void WebExtensionContext::openNewWindow(const WebExtensionWindowParameters& para
 
 void WebExtensionContext::openNewTab(const WebExtensionTabParameters& parameters, CompletionHandler<void(RefPtr<WebExtensionTab>)>&& completionHandler)
 {
-    tabsCreate(std::nullopt, parameters, [this, protectedThis = Ref { *this }, completionHandler = WTF::move(completionHandler)](Expected<std::optional<WebExtensionTabParameters>, WebExtensionError>&& result) mutable {
+    tabsCreate(std::nullopt, parameters, [this, protectedThis = Ref { *this }, completionHandler = WTF::move(completionHandler)](std::expected<std::optional<WebExtensionTabParameters>, WebExtensionError>&& result) mutable {
         if (!result || !result.value()) {
             completionHandler(nullptr);
             return;
@@ -1192,12 +1329,12 @@ void WebExtensionContext::populateWindowsAndTabs()
         THROW_UNLESS([openWindows isKindOfClass:NSArray.class], @"Object returned by webExtensionController:openWindowsForExtensionContext: is not an array");
 
         for (id windowDelegate in openWindows)
-            didOpenWindow(getOrCreateWindow(windowDelegate), UpdateWindowOrder::No, SuppressEvents::Yes);
+            didOpenWindow(getOrCreateWindow(checked_objc_cast<WKWebExtensionWindow>(windowDelegate)), UpdateWindowOrder::No, SuppressEvents::Yes);
     }
 
     if ([delegate respondsToSelector:@selector(webExtensionController:focusedWindowForExtensionContext:)]) {
         id focusedWindow = [delegate webExtensionController:extensionController->wrapper() focusedWindowForExtensionContext:wrapper()];
-        didFocusWindow(focusedWindow ? getOrCreateWindow(focusedWindow).ptr() : nullptr, SuppressEvents::Yes);
+        didFocusWindow(focusedWindow ? getOrCreateWindow(checked_objc_cast<WKWebExtensionWindow>(focusedWindow)).ptr() : nullptr, SuppressEvents::Yes);
     }
 }
 
@@ -1226,11 +1363,12 @@ WebExtensionContext::WindowVector WebExtensionContext::openWindows(IgnoreExtensi
 WebExtensionContext::TabVector WebExtensionContext::openTabs(IgnoreExtensionAccess ignoreExtensionAccess) const
 {
     return WTF::compactMap(m_tabMap, [&](auto& entry) -> std::optional<Ref<WebExtensionTab>> {
-        if (!entry.value->isOpen())
+        Ref tab = entry.value;
+        if (!tab->isOpen())
             return std::nullopt;
-        if (ignoreExtensionAccess == IgnoreExtensionAccess::No && !entry.value->extensionHasAccess())
+        if (ignoreExtensionAccess == IgnoreExtensionAccess::No && !tab->extensionHasAccess())
             return std::nullopt;
-        return entry.value;
+        return tab;
     });
 }
 
@@ -1244,7 +1382,8 @@ RefPtr<WebExtensionWindow> WebExtensionContext::focusedWindow(IgnoreExtensionAcc
 RefPtr<WebExtensionWindow> WebExtensionContext::frontmostWindow(IgnoreExtensionAccess ignoreExtensionAccess) const
 {
     // Return the first non-null window, skipping private windows if access is denied.
-    for (auto& windowIdentifier : m_windowOrderVector) {
+    for (size_t i = 0; i < m_windowOrderVector.size(); ++i) {
+        auto windowIdentifier = m_windowOrderVector[i];
         if (RefPtr window = getWindow(windowIdentifier, std::nullopt, ignoreExtensionAccess))
             return window;
     }
@@ -1369,6 +1508,11 @@ void WebExtensionContext::didCloseTab(WebExtensionTab& tab, WindowIsClosing wind
     tab.didClose();
     forgetTab(tab.identifier());
 
+#if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/WebExtensionContextAdditions.h>)
+    additionsDidCloseTab(tab);
+#endif
+    removeInjectedContent(tab);
+
     if (!isLoaded() || !tab.extensionHasAccess() || suppressEvents == SuppressEvents::Yes)
         return;
 
@@ -1437,7 +1581,7 @@ void WebExtensionContext::didSelectOrDeselectTabs(const TabSet& tabs)
     if (!isLoaded() || windowToTabs.isEmpty())
         return;
 
-    for (auto& entry : windowToTabs)
+    for (auto& entry : borrow(windowToTabs))
         fireTabsHighlightedEventIfNeeded(entry.value, entry.key);
 }
 
@@ -1462,6 +1606,28 @@ void WebExtensionContext::didMoveTab(WebExtensionTab& tab, size_t oldIndex, cons
         RELEASE_LOG_DEBUG(Extensions, "Moved tab %{public}llu out of window %{public}llu", tab.identifier().toUInt64(), oldWindow->identifier().toUInt64());
     else if (newWindow)
         RELEASE_LOG_DEBUG(Extensions, "Added tab %{public}llu to window %{public}llu at index %{public}zu", tab.identifier().toUInt64(), newWindow->identifier().toUInt64(), newIndex);
+
+#if ENABLE(WK_WEB_EXTENSIONS_SIDEBAR)
+    // A tab sidebar inherits from the sidebar of the window its tab is in, so it has to be re-linked when the
+    // tab changes windows. Without this it would keep inheriting from, and being updated by, the old window.
+    if (oldWindow != newWindow) {
+        if (RefPtr tabSidebar = m_sidebarTabMap.get(tab)) {
+            if (oldWindow) {
+                if (auto oldWindowSidebar = getSidebar(*oldWindow))
+                    oldWindowSidebar.value()->removeChild(*tabSidebar);
+            }
+
+            if (newWindow) {
+                if (auto newWindowSidebar = getOrCreateSidebar(*newWindow))
+                    newWindowSidebar.value()->addChild(*tabSidebar);
+            }
+
+            // The tab now inherits from a different window, so its title/panel/icon and the web view it
+            // shares may have changed; tell the browser to re-read it.
+            tabSidebar->propertiesDidChange();
+        }
+    }
+#endif // ENABLE(WK_WEB_EXTENSIONS_SIDEBAR)
 
     if (!oldWindow)
         didOpenTab(tab);
@@ -1529,6 +1695,10 @@ void WebExtensionContext::didChangeTabProperties(WebExtensionTab& tab, OptionSet
     if (!isLoaded() || !tab.extensionHasAccess())
         return;
 
+    // A property that changes again before the event fires is toggling, so report the earlier value now.
+    if (tab.changedProperties().containsAny(properties))
+        firePendingTabsUpdatedEvent(tab, WebExtensionTab::ValueSource::Snapshot);
+
     bool hasChangesPending = !tab.changedProperties().isEmpty();
     tab.addChangedProperties(properties);
 
@@ -1539,7 +1709,7 @@ void WebExtensionContext::didChangeTabProperties(WebExtensionTab& tab, OptionSet
     constexpr auto updatedEventDelay = 25_ms;
 
     // Fire the updated event after a small delay to coalesce relevant changes together.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, updatedEventDelay.nanosecondsAs<int64_t>()), mainDispatchQueueSingleton(), makeBlockPtr([this, protectedThis = Ref { *this }, tabIdentifier = tab.identifier()] {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, updatedEventDelay.nanosecondsAs<int64_t>()), mainDispatchQueueSingleton(), makeBlockPtr([this, protectedThis = Ref { *this }, tabIdentifier = tab.identifier(), batch = tab.changedPropertiesBatch()] {
         if (!isLoaded())
             return;
 
@@ -1548,10 +1718,23 @@ void WebExtensionContext::didChangeTabProperties(WebExtensionTab& tab, OptionSet
         if (!tab)
             return;
 
-        RELEASE_LOG_DEBUG(Extensions, "Firing updated tab properties (0x%{public}X) for tab %{public}llu", tab->changedProperties().toRaw(), tab->identifier().toUInt64());
-        fireTabsUpdatedEventIfNeeded(tab->parameters(), tab->changedParameters());
-        tab->clearChangedProperties();
+        if (tab->changedPropertiesBatch() != batch || tab->changedProperties().isEmpty())
+            return;
+
+        firePendingTabsUpdatedEvent(*tab, WebExtensionTab::ValueSource::Live);
     }).get());
+}
+
+void WebExtensionContext::firePendingTabsUpdatedEvent(WebExtensionTab& tab, WebExtensionTab::ValueSource valueSource)
+{
+    RELEASE_LOG_DEBUG(Extensions, "Firing updated tab properties (0x%{public}X) for tab %{public}llu", tab.changedProperties().toRaw(), tab.identifier().toUInt64());
+
+    auto changedParameters = tab.changedParameters(valueSource);
+    tab.clearChangedProperties();
+    if (tab.removeUnchangedParameters(changedParameters) == WebExtensionTab::HasChanges::No)
+        return;
+
+    fireTabsUpdatedEventIfNeeded(tab.parametersApplying(changedParameters), changedParameters);
 }
 
 void WebExtensionContext::didStartProvisionalLoadForFrame(WebPageProxyIdentifier pageID, const WebExtensionFrameParameters& frameParameters, WallTime timestamp)
@@ -1589,17 +1772,21 @@ void WebExtensionContext::didCommitLoadForFrame(WebPageProxyIdentifier pageID, c
         if (RefPtr tabAction = m_actionTabMap.get(*tab))
             tabAction->clearCustomizations();
 
-        // Clear activeTab permissions and user gesture if the site changed.
+#if USE(APPLE_INTERNAL_SDK) && __has_include(<WebKitAdditions/WebExtensionContextAdditions.h>)
+        additionsDidCommitLoad(*tab);
+#endif
+
+        // Clear activeTab permissions and user gesture if the origin changed (match patterns ignore ports).
         auto temporaryPattern = tab->temporaryPermissionMatchPattern();
-        if (temporaryPattern && !temporaryPattern->matchesURL(frameURL))
+        auto& temporaryOrigin = tab->temporaryPermissionOrigin();
+        if (temporaryPattern && (!temporaryPattern->matchesURL(frameURL) || (temporaryOrigin && *temporaryOrigin != WebCore::SecurityOriginData::fromURL(frameURL))))
             clearUserGesture(*tab);
 
         // Clear injected styles tied to this specific page.
         // FIXME: <https://webkit.org/b/262491> There is currently no way to inject CSS in specific frames based on ID's.
         Ref userContentController = page.get()->userContentController();
         m_dynamicallyInjectedUserStyleSheets.removeAllMatching([&](auto& styleSheet) {
-            auto styleSheetPageID = styleSheet->userStyleSheet().pageID();
-            if (!styleSheetPageID || styleSheetPageID.value() != page->webPageIDInMainFrameProcess())
+            if (styleSheet->page() != page.get())
                 return false;
 
             userContentController->removeUserStyleSheet(styleSheet);
@@ -1653,16 +1840,19 @@ void WebExtensionContext::didFailLoadForFrame(WebPageProxyIdentifier pageID, con
 
 // MARK: webRequest
 
-bool WebExtensionContext::hasPermissionToSendWebRequestEvent(WebExtensionTab* tab, const URL& resourceURL, const ResourceLoadInfo& loadInfo)
+bool WebExtensionContext::hasPermissionToSendWebRequestEvent(WebExtensionTab* tab, const URL& resourceURL, const ResourceLoadInfo& loadInfo, bool isRequestFromExtensionPage)
 {
-    if (!tab)
-        return false;
-
     if (!hasPermission(WebExtensionPermission::webRequest(), tab))
         return false;
 
-    if (!tab->extensionHasPermission())
-        return false;
+    if (!isRequestFromExtensionPage) {
+        if (!tab)
+            return false;
+
+        bool isMainFrameNavigation = loadInfo.type == ResourceLoadInfo::Type::Document && !loadInfo.parentFrameID;
+        if (!isMainFrameNavigation && !tab->extensionHasPermission())
+            return false;
+    }
 
     if (resourceURL.isValid() && !hasPermission(resourceURL, tab))
         return false;
@@ -1674,14 +1864,26 @@ bool WebExtensionContext::hasPermissionToSendWebRequestEvent(WebExtensionTab* ta
     return true;
 }
 
-void WebExtensionContext::resourceLoadDidSendRequest(WebPageProxyIdentifier pageID, const ResourceLoadInfo& loadInfo, const WebCore::ResourceRequest& request)
+std::optional<std::pair<WebExtensionTabIdentifier, WebExtensionWindowIdentifier>> WebExtensionContext::webRequestEventTabAndWindowIdentifiers(WebPageProxyIdentifier pageID, const URL& resourceURL, const ResourceLoadInfo& loadInfo)
 {
     RefPtr tab = getTab(pageID);
-    if (!hasPermissionToSendWebRequestEvent(tab.get(), request.url(), loadInfo))
+    if (!hasPermissionToSendWebRequestEvent(tab.get(), resourceURL, loadInfo, isExtensionPage(pageID)))
+        return std::nullopt;
+
+    RefPtr window = tab ? tab->window() : nullptr;
+    return { {
+        tab ? tab->identifier() : WebExtensionTabConstants::NoneIdentifier,
+        window ? window->identifier() : WebExtensionWindowConstants::NoneIdentifier
+    } };
+}
+
+void WebExtensionContext::resourceLoadDidSendRequest(WebPageProxyIdentifier pageID, const ResourceLoadInfo& loadInfo, const WebCore::ResourceRequest& request)
+{
+    auto identifiers = webRequestEventTabAndWindowIdentifiers(pageID, request.url(), loadInfo);
+    if (!identifiers)
         return;
 
-    RefPtr window = tab->window();
-    auto windowIdentifier = window ? window->identifier() : WebExtensionWindowConstants::NoneIdentifier;
+    auto [tabIdentifier, windowIdentifier] = *identifiers;
 
     std::optional<IPC::FormDataReference> formDataReference;
     if (RefPtr formData = request.httpBody()) {
@@ -1694,24 +1896,23 @@ void WebExtensionContext::resourceLoadDidSendRequest(WebPageProxyIdentifier page
     constexpr auto sendHeadersType = WebExtensionEventListenerType::WebRequestOnSendHeaders;
 
     wakeUpBackgroundContentIfNecessaryToFireEvents({ beforeRequestType, beforeSendHeadersType, sendHeadersType }, [=, this, protectedThis = Ref { *this }] {
-        sendToProcessesForEvents({ beforeRequestType, beforeSendHeadersType, sendHeadersType }, Messages::WebExtensionContextProxy::ResourceLoadDidSendRequest(tab->identifier(), windowIdentifier, request, loadInfo, formDataReference));
+        sendToProcessesForEvents({ beforeRequestType, beforeSendHeadersType, sendHeadersType }, Messages::WebExtensionContextProxy::ResourceLoadDidSendRequest(tabIdentifier, windowIdentifier, request, loadInfo, formDataReference));
     });
 }
 
 void WebExtensionContext::resourceLoadDidPerformHTTPRedirection(WebPageProxyIdentifier pageID, const ResourceLoadInfo& loadInfo, const WebCore::ResourceResponse& response, const WebCore::ResourceRequest& request)
 {
-    RefPtr tab = getTab(pageID);
-    if (!hasPermissionToSendWebRequestEvent(tab.get(), request.url(), loadInfo))
+    auto identifiers = webRequestEventTabAndWindowIdentifiers(pageID, request.url(), loadInfo);
+    if (!identifiers)
         return;
 
-    RefPtr window = tab->window();
-    auto windowIdentifier = window ? window->identifier() : WebExtensionWindowConstants::NoneIdentifier;
+    auto [tabIdentifier, windowIdentifier] = *identifiers;
 
     constexpr auto headersReceivedType = WebExtensionEventListenerType::WebRequestOnHeadersReceived;
     constexpr auto redirectType = WebExtensionEventListenerType::WebRequestOnBeforeRedirect;
 
     wakeUpBackgroundContentIfNecessaryToFireEvents({ headersReceivedType, redirectType }, [=, this, protectedThis = Ref { *this }] {
-        sendToProcessesForEvents({ headersReceivedType, redirectType }, Messages::WebExtensionContextProxy::ResourceLoadDidPerformHTTPRedirection(tab->identifier(), windowIdentifier, response, loadInfo, request));
+        sendToProcessesForEvents({ headersReceivedType, redirectType }, Messages::WebExtensionContextProxy::ResourceLoadDidPerformHTTPRedirection(tabIdentifier, windowIdentifier, response, loadInfo, request));
     });
 
     // After dispatching the redirect events, also dispatch the `didSendRequest` events for the redirection.
@@ -1720,41 +1921,37 @@ void WebExtensionContext::resourceLoadDidPerformHTTPRedirection(WebPageProxyIden
 
 void WebExtensionContext::resourceLoadDidReceiveChallenge(WebPageProxyIdentifier pageID, const ResourceLoadInfo& loadInfo, const WebCore::AuthenticationChallenge& challenge)
 {
-    RefPtr tab = getTab(pageID);
-    if (!hasPermissionToSendWebRequestEvent(tab.get(), URL { }, loadInfo))
+    auto identifiers = webRequestEventTabAndWindowIdentifiers(pageID, URL { }, loadInfo);
+    if (!identifiers)
         return;
 
-    RefPtr window = tab->window();
-    auto windowIdentifier = window ? window->identifier() : WebExtensionWindowConstants::NoneIdentifier;
+    auto [tabIdentifier, windowIdentifier] = *identifiers;
 
     constexpr auto authRequiredType = WebExtensionEventListenerType::WebRequestOnAuthRequired;
 
     wakeUpBackgroundContentIfNecessaryToFireEvents({ authRequiredType }, [=, this, protectedThis = Ref { *this }] {
-        sendToProcessesForEvent(authRequiredType, Messages::WebExtensionContextProxy::ResourceLoadDidReceiveChallenge(tab->identifier(), windowIdentifier, challenge, loadInfo));
+        sendToProcessesForEvent(authRequiredType, Messages::WebExtensionContextProxy::ResourceLoadDidReceiveChallenge(tabIdentifier, windowIdentifier, challenge, loadInfo));
     });
 }
 
 void WebExtensionContext::resourceLoadDidReceiveResponse(WebPageProxyIdentifier pageID, const ResourceLoadInfo& loadInfo, const WebCore::ResourceResponse& response)
 {
-    RefPtr tab = getTab(pageID);
-    if (!hasPermissionToSendWebRequestEvent(tab.get(), response.url(), loadInfo))
+    auto identifiers = webRequestEventTabAndWindowIdentifiers(pageID, response.url(), loadInfo);
+    if (!identifiers)
         return;
 
-    RefPtr window = tab->window();
-    auto windowIdentifier = window ? window->identifier() : WebExtensionWindowConstants::NoneIdentifier;
+    auto [tabIdentifier, windowIdentifier] = *identifiers;
 
     constexpr auto headersReceivedType = WebExtensionEventListenerType::WebRequestOnHeadersReceived;
     constexpr auto responseStartedType = WebExtensionEventListenerType::WebRequestOnResponseStarted;
 
     wakeUpBackgroundContentIfNecessaryToFireEvents({ headersReceivedType, responseStartedType }, [=, this, protectedThis = Ref { *this }] {
-        sendToProcessesForEvents({ headersReceivedType, responseStartedType }, Messages::WebExtensionContextProxy::ResourceLoadDidReceiveResponse(tab->identifier(), windowIdentifier, response, loadInfo));
+        sendToProcessesForEvents({ headersReceivedType, responseStartedType }, Messages::WebExtensionContextProxy::ResourceLoadDidReceiveResponse(tabIdentifier, windowIdentifier, response, loadInfo));
     });
 }
 
 void WebExtensionContext::resourceLoadDidCompleteWithError(WebPageProxyIdentifier pageID, const ResourceLoadInfo& loadInfo, const WebCore::ResourceResponse& response, const WebCore::ResourceError& error)
 {
-    RefPtr tab = getTab(pageID);
-
     // If a Fetch or XHR fails due to CORS, prompt the user for permission to the URL
     // if the URL of the frame where the request originated corresponds to this extension.
     // This won't help the failed request, but future requests might succeed if the user
@@ -1762,26 +1959,62 @@ void WebExtensionContext::resourceLoadDidCompleteWithError(WebPageProxyIdentifie
     if (error.isAccessControl() && (loadInfo.type == ResourceLoadInfo::Type::Fetch || loadInfo.type == ResourceLoadInfo::Type::XMLHTTPRequest)) {
         RefPtr<WebFrameProxy> originatingFrame = loadInfo.frameID ? WebFrameProxy::webFrame(*loadInfo.frameID) : nullptr;
         if (originatingFrame && isURLForThisExtension(originatingFrame->url())) {
-            RELEASE_LOG_ERROR(Extensions, "Requesting permission to access URL due to CORS failure: %{sensitive}s", loadInfo.originalURL.string().utf8().data());
-            requestPermissionToAccessURLs({ loadInfo.originalURL }, tab, nullptr, GrantOnCompletion::Yes, { PermissionStateOptions::RequestedWithTabsPermission, PermissionStateOptions::IncludeOptionalPermissions });
+            RELEASE_LOG_ERROR(Extensions, "Requesting permission to access URL due to CORS failure: %{sensitive}s", loadInfo.originalURL);
+            requestPermissionToAccessURLs({ loadInfo.originalURL }, getTab(pageID), nullptr, GrantOnCompletion::Yes, { PermissionStateOptions::RequestedWithTabsPermission, PermissionStateOptions::IncludeOptionalPermissions });
         }
     }
 
-    if (!hasPermissionToSendWebRequestEvent(tab.get(), response.url(), loadInfo))
+    auto identifiers = webRequestEventTabAndWindowIdentifiers(pageID, response.url(), loadInfo);
+    if (!identifiers)
         return;
 
-    RefPtr window = tab->window();
-    auto windowIdentifier = window ? window->identifier() : WebExtensionWindowConstants::NoneIdentifier;
+    auto [tabIdentifier, windowIdentifier] = *identifiers;
 
     constexpr auto errorOccurredType = WebExtensionEventListenerType::WebRequestOnErrorOccurred;
     constexpr auto completedType = WebExtensionEventListenerType::WebRequestOnCompleted;
 
     wakeUpBackgroundContentIfNecessaryToFireEvents({ errorOccurredType, completedType }, [=, this, protectedThis = Ref { *this }] mutable {
-        sendToProcessesForEvents({ errorOccurredType, completedType }, Messages::WebExtensionContextProxy::ResourceLoadDidCompleteWithError(tab->identifier(), windowIdentifier, response, error, loadInfo));
+        sendToProcessesForEvents({ errorOccurredType, completedType }, Messages::WebExtensionContextProxy::ResourceLoadDidCompleteWithError(tabIdentifier, windowIdentifier, response, error, loadInfo));
     });
 }
 
-WebExtensionAction& WebExtensionContext::defaultAction()
+#if ENABLE(CONTENT_EXTENSIONS)
+void WebExtensionContext::resourceLoadWasBlockedByDeclarativeNetRequest(WebPageProxyIdentifier pageID, const WebExtensionContentRuleListBlockedLoadInfo& info)
+{
+    RefPtr parentFrame = WebFrameProxy::webFrame(info.parentFrameID);
+
+    ResourceLoadInfo loadInfo {
+        NetworkResourceLoadIdentifier::generate(),
+        info.frameID,
+        info.parentFrameID,
+        { },
+        info.url,
+        info.httpMethod,
+        WallTime::now(),
+        false,
+        info.type,
+        parentFrame && parentFrame->isMainFrame()
+    };
+
+    auto identifiers = webRequestEventTabAndWindowIdentifiers(pageID, info.url, loadInfo);
+    if (!identifiers)
+        return;
+
+    auto [tabIdentifier, windowIdentifier] = *identifiers;
+
+    constexpr auto beforeRequestType = WebExtensionEventListenerType::WebRequestOnBeforeRequest;
+    constexpr auto errorOccurredType = WebExtensionEventListenerType::WebRequestOnErrorOccurred;
+
+    auto error = blockedByContentBlockerError(WebCore::ResourceRequest { URL { info.url } });
+
+    wakeUpBackgroundContentIfNecessaryToFireEvents({ beforeRequestType, errorOccurredType }, [=, this, protectedThis = Ref { *this }] mutable {
+        sendToProcessesForEvent(beforeRequestType, Messages::WebExtensionContextProxy::ResourceLoadDidBlockBeforeRequest(tabIdentifier, windowIdentifier, loadInfo));
+        sendToProcessesForEvent(errorOccurredType, Messages::WebExtensionContextProxy::ResourceLoadDidCompleteWithError(tabIdentifier, windowIdentifier, WebCore::ResourceResponse { }, error, loadInfo));
+    });
+}
+#endif
+
+WebExtensionAction& WebExtensionContext::defaultAction() LIFETIME_BOUND
 {
     if (!m_defaultAction)
         m_defaultAction = WebExtensionAction::create(*this);
@@ -1842,7 +2075,7 @@ void WebExtensionContext::performAction(WebExtensionTab* tab, UserTriggered user
 
 #if ENABLE(WK_WEB_EXTENSIONS_SIDEBAR)
     std::optional<Ref<WebExtensionSidebar>> sidebar;
-    if (m_actionClickBehavior == WebExtensionActionClickBehavior::OpenSidebar && (sidebar = getOrCreateSidebar(*tab)) && canProgrammaticallyOpenSidebar() && canProgrammaticallyCloseSidebar() && sidebar.value()->opensSidebar()) {
+    if (m_actionClickBehavior == WebExtensionActionClickBehavior::OpenSidebar && (sidebar = sidebarForTab(*tab)) && canProgrammaticallyOpenSidebar() && canProgrammaticallyCloseSidebar() && sidebar.value()->opensSidebar()) {
         if (!sidebar.value()->isOpen())
             openSidebar(sidebar.value());
         else
@@ -1861,7 +2094,7 @@ void WebExtensionContext::performAction(WebExtensionTab* tab, UserTriggered user
 }
 
 #if ENABLE(WK_WEB_EXTENSIONS_SIDEBAR)
-WebExtensionSidebar& WebExtensionContext::defaultSidebar()
+WebExtensionSidebar& WebExtensionContext::defaultSidebar() LIFETIME_BOUND
 {
     if (!m_defaultSidebar)
         m_defaultSidebar = WebExtensionSidebar::create(*this, WebExtensionSidebar::IsDefault::Yes);
@@ -1905,20 +2138,44 @@ std::optional<Ref<WebExtensionSidebar>> WebExtensionContext::getOrCreateSidebar(
     }).iterator->value;
 }
 
-RefPtr<WebExtensionSidebar> WebExtensionContext::getOrCreateSidebar(RefPtr<WebExtensionTab> tab)
+std::optional<Ref<WebExtensionSidebar>> WebExtensionContext::sidebarForTab(WebExtensionTab& tab)
 {
     if (!protect(extension())->hasAnySidebar())
-        return nil;
-    if (!tab)
-        return &defaultSidebar();
+        return std::nullopt;
 
-    return getOrCreateSidebar(*tab.get())
-        .and_then([](auto const& sidebar) { return std::optional(RefPtr<WebExtensionSidebar>(&sidebar.get())); })
-        .value_or(nil);
+    if (auto tabSidebar = getSidebar(tab))
+        return tabSidebar;
+
+    if (RefPtr window = tab.window())
+        return getOrCreateSidebar(*window);
+
+    return std::nullopt;
+}
+
+void WebExtensionContext::addSidebarPage(WebPageProxy& page, WebExtensionSidebar& sidebar)
+{
+    m_sidebarPageMap.set(page, sidebar);
+}
+
+bool WebExtensionContext::discardSidebarIfUnmodified(WebExtensionSidebar& sidebar)
+{
+    auto sidebarTab = sidebar.tab();
+    if (!sidebarTab || sidebar.hasOverriddenProperties())
+        return false;
+
+    Ref tab = sidebarTab.value();
+
+    if (auto parentSidebar = sidebar.parent())
+        parentSidebar.value()->removeChild(sidebar);
+
+    m_sidebarTabMap.remove(tab.get());
+
+    notifyDelegateOfSidebarInvalidation(sidebar);
+    return true;
 }
 #endif // ENABLE(WK_WEB_EXTENSIONS_SIDEBAR)
 
-const WebExtensionContext::CommandsVector& WebExtensionContext::commands()
+const WebExtensionContext::CommandsVector& WebExtensionContext::commands() LIFETIME_BOUND
 {
     if (m_populatedCommands)
         return m_commands;
@@ -1937,7 +2194,7 @@ WebExtensionCommand* WebExtensionContext::command(const String& commandIdentifie
     if (commandIdentifier.isEmpty())
         return nullptr;
 
-    for (auto& command : commands()) {
+    for (auto& command : borrow(commands())) {
         if (command->identifier() == commandIdentifier)
             return command.ptr();
     }
@@ -1979,7 +2236,7 @@ void WebExtensionContext::resetCommands()
 WebExtensionCommand* WebExtensionContext::commandMatchingKeyCommand(UIKeyCommand *keyCommand)
 {
     ASSERT(keyCommand);
-    for (auto& command : commands()) {
+    for (auto& command : borrow(commands())) {
         if (command->matchesKeyCommand(keyCommand))
             return command.ptr();
     }
@@ -2010,8 +2267,8 @@ WebExtensionCommand* WebExtensionContext::command(NSEvent *event)
     if (event.type != NSEventTypeKeyDown || event.isARepeat)
         return nullptr;
 
-    for (auto& command : commands()) {
-        if (command->matchesEvent(event))
+    for (auto& command : borrow(commands())) {
+        if (protect(command)->matchesEvent(event))
             return command.ptr();
     }
 
@@ -2124,8 +2381,11 @@ void WebExtensionContext::addItemsToContextMenu(WebPageProxy& page, const Contex
         return;
 
     auto& frameInfo = hitTestData.frameInfo.value();
-    contextParameters.frameIdentifier = toWebExtensionFrameIdentifier(frameInfo);
-    contextParameters.frameURL = frameInfo.request.url();
+    RefPtr frame = WebFrameProxy::webFrame(frameInfo.frameID);
+    bool isMainFrame = frame && frame->isMainFrame();
+
+    contextParameters.frameIdentifier = isMainFrame ? WebExtensionFrameConstants::MainFrameIdentifier : toWebExtensionFrameIdentifier(std::optional(frameInfo.frameID));
+    contextParameters.frameURL = frame ? frame->url() : URL { };
 
     RefPtr tab = getTab(page.identifier());
     if (tab)
@@ -2133,16 +2393,16 @@ void WebExtensionContext::addItemsToContextMenu(WebPageProxy& page, const Contex
 
     // Don't show context menu items unless the extension has permission, or can be granted permission
     // with an activeTab user gesture if the user interacts with one of the menu items.
-    if (!hasPermission(frameInfo.request.url(), tab.get()) && (!tab || !frameInfo.isMainFrame || !hasPermission(WebExtensionPermission::activeTab())))
+    if (!hasPermission(contextParameters.frameURL, tab.get()) && (!tab || !isMainFrame || !hasPermission(WebExtensionPermission::activeTab())))
         return;
 
     if (!hitTestData.absoluteImageURL.isEmpty()) {
         contextParameters.types.add(WebExtensionMenuItemContextType::Image);
-        contextParameters.sourceURL = URL { hitTestData.absoluteImageURL };
+        contextParameters.sourceURL = URL { hitTestData.absoluteImageURL.impl() };
     }
 
     if (!hitTestData.absoluteMediaURL.isEmpty() && hitTestData.elementType != WebHitTestResultData::ElementType::None) {
-        contextParameters.sourceURL = URL { hitTestData.absoluteMediaURL };
+        contextParameters.sourceURL = URL { hitTestData.absoluteMediaURL.impl() };
 
         switch (hitTestData.elementType) {
         case WebHitTestResultData::ElementType::None:
@@ -2175,23 +2435,51 @@ void WebExtensionContext::addItemsToContextMenu(WebPageProxy& page, const Contex
         contextParameters.types.remove(WebExtensionMenuItemContextType::Selection);
 
         contextParameters.types.add(WebExtensionMenuItemContextType::Link);
-        contextParameters.linkURL = URL { hitTestData.absoluteLinkURL };
+        contextParameters.linkURL = URL { hitTestData.absoluteLinkURL.impl() };
         contextParameters.linkText = hitTestData.linkLabel;
     }
 
     // The Page and Frame contexts only apply if there are no other contexts.
     if (contextParameters.types.isEmpty())
-        contextParameters.types.add(frameInfo.isMainFrame ? WebExtensionMenuItemContextType::Page : WebExtensionMenuItemContextType::Frame);
+        contextParameters.types.add(isMainFrame ? WebExtensionMenuItemContextType::Page : WebExtensionMenuItemContextType::Frame);
 
     if (auto *menuItem = singleMenuItemOrExtensionItemWithSubmenu(contextParameters))
         [menu addItem:menuItem];
 }
 #endif
 
+void WebExtensionContext::addInjectedContent(const InjectedContentVector& injectedContents, WebExtensionTab& tab, WebExtensionMatchPattern& pattern)
+{
+    RetainPtr webView = tab.webView();
+    if (!webView)
+        return;
+
+    RefPtr page = webView->_page;
+    if (!page)
+        return;
+
+    TabInjectionTarget injectionTarget { tab.identifier(), *page };
+    addInjectedContent(injectedContents, pattern, injectionTarget);
+}
+
+void WebExtensionContext::addTemporaryInjectedContent(const InjectedContentVector& injectedContents)
+{
+    // Registering or updating scripts only adds content for the granted patterns, which don't include a tab's temporary
+    // activeTab pattern, so add the content for each tab with a temporary grant.
+    for (Ref tab : openTabs()) {
+        if (RefPtr pattern = tab->temporaryPermissionMatchPattern())
+            addInjectedContent(injectedContents, tab, *pattern);
+    }
+}
+
 void WebExtensionContext::userGesturePerformed(WebExtensionTab& tab)
 {
     ASSERT(isLoaded());
     if (!isLoaded())
+        return;
+
+    // A private tab is hidden from the extension while it has no private access, so nothing can be granted for it.
+    if (!tab.extensionHasAccess())
         return;
 
     tab.setActiveUserGesture(true);
@@ -2226,13 +2514,18 @@ void WebExtensionContext::userGesturePerformed(WebExtensionTab& tab)
     // on any navigation between different hosts.
     ASSERT(!tab.temporaryPermissionMatchPattern());
 
-    // Grant the tab a temporary permission to access to a pattern matching the current URL.
-    RefPtr pattern = WebExtensionMatchPattern::getOrCreate(currentURL);
-    tab.setTemporaryPermissionMatchPattern(pattern.copyRef());
+    // Grant the tab a temporary permission to access to a pattern matching the current URL, excluding subdomains.
+    RefPtr pattern = WebExtensionMatchPattern::getOrCreate(currentURL, { WebExtensionMatchPattern::CreateOptions::MatchAllPaths });
+    if (!pattern)
+        return;
 
-    // FIXME: <https://webkit.org/b/279287> permissionsDidChange should include a tab parameter for this use-case
-    if (pattern)
-        permissionsDidChange(PermissionNotification::PermissionMatchPatternsWereGranted, MatchPatternSet { *pattern });
+    tab.setTemporaryPermissionMatchPattern(pattern.copyRef(), WebCore::SecurityOriginData::fromURL(currentURL));
+
+    // Notify the app that a temporary grant was given for the tab.
+    temporaryPermissionMatchPatternsDidChange(PermissionNotification::PermissionMatchPatternsWereGranted, MatchPatternSet { *pattern }, tab);
+
+    // Inject the content scripts into this tab only.
+    addInjectedContent(injectedContents(), tab, *pattern);
 
     // Fire the updated event now that the extension has permission to see the URL and title.
     didChangeTabProperties(tab, { WebExtensionTab::ChangedProperties::URL, WebExtensionTab::ChangedProperties::Title });
@@ -2258,17 +2551,33 @@ void WebExtensionContext::clearUserGesture(WebExtensionTab& tab)
     tab.setActiveUserGesture(false);
     tab.setTemporaryPermissionMatchPattern(nullptr);
 
-    // FIXME: <https://webkit.org/b/279287> permissionsDidChange should include a tab parameter for this use-case
+    removeInjectedContent(tab);
+
+    // Notify the app that the extension lost access to the tab.
     if (oldTemporaryPermissionMatchPattern)
-        permissionsDidChange(PermissionNotification::GrantedPermissionMatchPatternsWereRemoved, MatchPatternSet { *oldTemporaryPermissionMatchPattern });
+        temporaryPermissionMatchPatternsDidChange(PermissionNotification::GrantedPermissionMatchPatternsWereRemoved, MatchPatternSet { *oldTemporaryPermissionMatchPattern }, tab);
 }
 
-std::optional<WebCore::PageIdentifier> WebExtensionContext::backgroundPageIdentifier() const
+std::optional<WebCore::PageIdentifier> WebExtensionContext::backgroundPageIdentifier(WebProcessProxy& destinationProcess) const
 {
     if (!m_backgroundWebView || protect(extension())->backgroundContentIsServiceWorker())
         return std::nullopt;
 
-    return m_backgroundWebView.get()._page->webPageIDInMainFrameProcess();
+    Ref backgroundPage = *m_backgroundWebView.get()._page;
+    return backgroundPage->webPageIDInProcess(destinationProcess);
+}
+
+std::optional<WebCore::PageIdentifier> WebExtensionContext::backgroundPageIdentifierInOwnProcess() const
+{
+    if (!m_backgroundWebView || protect(extension())->backgroundContentIsServiceWorker())
+        return std::nullopt;
+
+    Ref backgroundPage = *m_backgroundWebView.get()._page;
+    RefPtr mainFrame = backgroundPage->mainFrame();
+    if (!mainFrame)
+        return std::nullopt;
+
+    return mainFrame->webPageIDInCurrentProcess();
 }
 
 #if ENABLE(INSPECTOR_EXTENSIONS)
@@ -2308,11 +2617,12 @@ Vector<WebExtensionContext::PageIdentifierTuple> WebExtensionContext::inspectorP
 }
 #endif // ENABLE(INSPECTOR_EXTENSIONS)
 
-Vector<WebExtensionContext::PageIdentifierTuple> WebExtensionContext::popupPageIdentifiers() const
+Vector<WebExtensionContext::PageIdentifierTuple> WebExtensionContext::popupPageIdentifiers(WebProcessProxy& destinationProcess) const
 {
     Vector<PageIdentifierTuple> result;
 
     for (auto entry : m_popupPageActionMap) {
+        Ref page = entry.key;
         Ref value = entry.value;
         RefPtr tab = value->tab();
         RefPtr window = tab ? tab->window() : value->window();
@@ -2320,13 +2630,13 @@ Vector<WebExtensionContext::PageIdentifierTuple> WebExtensionContext::popupPageI
         auto tabIdentifier = tab ? std::optional(tab->identifier()) : std::nullopt;
         auto windowIdentifier = window ? std::optional(window->identifier()) : std::nullopt;
 
-        result.append({ entry.key.webPageIDInMainFrameProcess(), tabIdentifier, windowIdentifier });
+        result.append({ page->webPageIDInProcess(destinationProcess), tabIdentifier, windowIdentifier });
     }
 
     return result;
 }
 
-Vector<WebExtensionContext::PageIdentifierTuple> WebExtensionContext::tabPageIdentifiers() const
+Vector<WebExtensionContext::PageIdentifierTuple> WebExtensionContext::tabPageIdentifiers(WebProcessProxy& destinationProcess) const
 {
     Vector<PageIdentifierTuple> result;
 
@@ -2335,10 +2645,11 @@ Vector<WebExtensionContext::PageIdentifierTuple> WebExtensionContext::tabPageIde
         if (!tab)
             continue;
 
+        Ref page = entry.key;
         RefPtr window = tab->window();
         auto windowIdentifier = window ? std::optional(window->identifier()) : std::nullopt;
 
-        result.append({ entry.key.webPageIDInMainFrameProcess(), tab->identifier(), windowIdentifier });
+        result.append({ page->webPageIDInProcess(destinationProcess), tab->identifier(), windowIdentifier });
     }
 
     return result;
@@ -2375,7 +2686,7 @@ void WebExtensionContext::addExtensionTabPage(WebPageProxy& page, WebExtensionTa
     });
 }
 
-void WebExtensionContext::enumerateExtensionPages(NOESCAPE Function<void(WebPageProxy&, bool&)>&& action)
+void WebExtensionContext::enumerateExtensionPages(NOESCAPE const Function<void(WebPageProxy&, bool&)>& action)
 {
     if (!isLoaded())
         return;
@@ -2439,7 +2750,7 @@ WKWebViewConfiguration *WebExtensionContext::webViewConfiguration(WebViewPurpose
     configuration._requiredWebExtensionBaseURL = baseURL().createNSURL().get();
     configuration._shouldRelaxThirdPartyCookieBlocking = YES;
 
-    if (!configuration.preferences._siteIsolationEnabled) {
+    if (!configuration.siteIsolationEnabled) {
         ALLOW_DEPRECATED_DECLARATIONS_BEGIN
         configuration._relatedWebView = relatedWebView();
         ALLOW_DEPRECATED_DECLARATIONS_END
@@ -2447,6 +2758,10 @@ WKWebViewConfiguration *WebExtensionContext::webViewConfiguration(WebViewPurpose
 
     // By default extension URLs are masked, for extension pages we can relax this.
     configuration._maskedURLSchemes = [NSSet set];
+
+    Ref pageConfiguration = *configuration->_pageConfiguration;
+    pageConfiguration->setDefaultWebsitePolicies(protect(pageConfiguration->defaultWebsitePolicies())->copy());
+    [configuration.defaultWebpagePreferences _setContentRuleListsEnabled:NO exceptions:[NSSet setWithObject:uniqueIdentifier().createNSString().get()]];
 
     configuration.defaultWebpagePreferences._autoplayPolicy = _WKWebsiteAutoplayPolicyAllow;
 
@@ -2467,7 +2782,11 @@ WKWebViewConfiguration *WebExtensionContext::webViewConfiguration(WebViewPurpose
     auto *preferences = configuration.preferences;
     preferences._javaScriptCanAccessClipboard = hasPermission(WebExtensionPermission::clipboardWrite());
 
-    if (purpose == WebViewPurpose::Background || purpose == WebViewPurpose::Inspector) {
+    bool shouldDisableThrottling = purpose == WebViewPurpose::Background || purpose == WebViewPurpose::Inspector;
+#if ENABLE(WK_WEB_EXTENSIONS_OFFSCREEN)
+    shouldDisableThrottling = shouldDisableThrottling || purpose == WebViewPurpose::Offscreen;
+#endif
+    if (shouldDisableThrottling) {
         // FIXME: <https://webkit.org/b/263286> Consider allowing the background page to throttle or be suspended.
         preferences._hiddenPageDOMTimerThrottlingEnabled = NO;
         preferences._pageVisibilityBasedProcessSuppressionEnabled = NO;
@@ -2507,7 +2826,73 @@ void WebExtensionContext::cookiesDidChange(API::HTTPCookieStore&)
 
 bool WebExtensionContext::isBackgroundPage(WebPageProxyIdentifier pageProxyIdentifier) const
 {
-    return m_backgroundWebView && m_backgroundWebView.get()._page->identifier() == pageProxyIdentifier;
+    if (!m_backgroundWebView)
+        return false;
+
+    RefPtr<WebPageProxy> page { m_backgroundWebView.get()._page };
+    return page && page->identifier() == pageProxyIdentifier;
+}
+
+bool WebExtensionContext::isOffscreenPage(WebPageProxyIdentifier pageProxyIdentifier) const
+{
+#if ENABLE(WK_WEB_EXTENSIONS_OFFSCREEN)
+    if (!m_offscreenWebView)
+        return false;
+
+    RefPtr<WebPageProxy> page { m_offscreenWebView.get()._page };
+    return page && page->identifier() == pageProxyIdentifier;
+#else
+    UNUSED_PARAM(pageProxyIdentifier);
+    return false;
+#endif
+}
+
+std::optional<WebExtensionContext::WebViewPurpose> WebExtensionContext::purposeOfExtensionPage(WebPageProxyIdentifier pageProxyIdentifier) const
+{
+    if (isBackgroundPage(pageProxyIdentifier))
+        return WebViewPurpose::Background;
+
+    for (auto entry : m_popupPageActionMap) {
+        if (entry.key.identifier() == pageProxyIdentifier)
+            return WebViewPurpose::Popup;
+    }
+
+    for (auto entry : m_extensionPageTabMap) {
+        if (entry.key.identifier() == pageProxyIdentifier)
+            return WebViewPurpose::Tab;
+    }
+
+#if ENABLE(WK_WEB_EXTENSIONS_SIDEBAR)
+    for (auto entry : m_sidebarPageMap) {
+        if (entry.key.identifier() == pageProxyIdentifier)
+            return WebViewPurpose::Sidebar;
+    }
+#endif
+
+#if ENABLE(WK_WEB_EXTENSIONS_OFFSCREEN)
+    if (isOffscreenPage(pageProxyIdentifier))
+        return WebViewPurpose::Offscreen;
+#endif
+
+#if ENABLE(INSPECTOR_EXTENSIONS)
+    for (auto entry : m_inspectorContextMap) {
+        WKWebView *backgroundWebView = entry.value.backgroundWebView.get();
+        if (backgroundWebView && backgroundWebView._page->identifier() == pageProxyIdentifier)
+            return WebViewPurpose::Inspector;
+    }
+
+    for (auto entry : openInspectors()) {
+        if (entry.first->inspectorPage()->identifier() == pageProxyIdentifier)
+            return WebViewPurpose::Inspector;
+    }
+#endif
+
+    return std::nullopt;
+}
+
+bool WebExtensionContext::isExtensionPage(WebPageProxyIdentifier pageProxyIdentifier) const
+{
+    return !!purposeOfExtensionPage(pageProxyIdentifier);
 }
 
 bool WebExtensionContext::backgroundContentIsLoaded() const
@@ -2542,6 +2927,7 @@ void WebExtensionContext::loadBackgroundWebView()
 
     ASSERT(!m_backgroundContentIsLoaded);
     m_backgroundContentIsLoaded = false;
+    m_backgroundContentLoadStartTime = MonotonicTime::now();
 
     ASSERT(!m_backgroundWebView);
     m_backgroundWebView = [[WKWebView alloc] initWithFrame:CGRectZero configuration:webViewConfiguration(WebViewPurpose::Background)];
@@ -2558,19 +2944,16 @@ void WebExtensionContext::loadBackgroundWebView()
     m_backgroundContentLoadError = nullptr;
 
     Ref backgroundPage = *m_backgroundWebView.get()._page;
-    Ref backgroundProcess = backgroundPage->siteIsolatedProcess();
 
-    bool siteIsolationEnabled = protect(backgroundPage->preferences())->siteIsolationEnabled();
     constexpr ASCIILiteral activityName = "Web Extension background content"_s;
 
     // Use foreground activity to keep background content responsive to events.
-    if (siteIsolationEnabled)
-        m_backgroundWebViewActivity = protect(backgroundPage->activityGroupContext())->foregroundProcessActivityGroup(activityName);
-    else
-        m_backgroundWebViewActivity = protect(backgroundProcess->throttler())->foregroundActivity(activityName);
+    m_backgroundWebViewActivity = protect(backgroundPage->activityGroupContext())->foregroundProcessActivityGroup(activityName);
 
     if (!protect(extension())->backgroundContentIsServiceWorker()) {
-        backgroundProcess->send(Messages::WebExtensionContextProxy::SetBackgroundPageIdentifier(backgroundPage->webPageIDInMainFrameProcess()), identifier());
+        backgroundPage->forEachWebContentProcess([&](auto& webProcess, auto pageID) {
+            webProcess.send(Messages::WebExtensionContextProxy::SetBackgroundPageIdentifier(pageID), identifier());
+        });
 
         [m_backgroundWebView loadRequest:[NSURLRequest requestWithURL:backgroundContentURL().createNSURL().get()]];
         return;
@@ -2606,29 +2989,32 @@ void WebExtensionContext::setBackgroundWebViewInspectionName(const String& name)
     m_backgroundWebView.get()._remoteInspectionNameOverride = name.createNSString().get();
 }
 
-static inline bool isNotRunningInTestRunner()
+bool WebExtensionContext::isNotRunningInTestRunner()
 {
     return applicationBundleIdentifier() != "com.apple.WebKit.TestWebKitAPI"_s;
 }
 
-void WebExtensionContext::scheduleBackgroundContentToUnload()
+uint64_t WebExtensionContext::beginPendingRuntimeMessageReply()
 {
-    if (!m_backgroundWebView || protect(extension())->backgroundContentIsPersistent())
-        return;
+    auto identifier = ++m_lastRuntimeMessageReplyIdentifier;
+    m_pendingRuntimeMessageReplyDispatchTimes.add(identifier, MonotonicTime::now());
+    return identifier;
+}
 
-#ifdef NDEBUG
-    static const auto testRunnerDelayBeforeUnloading = 3_s;
-#else
-    static const auto testRunnerDelayBeforeUnloading = 6_s;
-#endif
+void WebExtensionContext::endPendingRuntimeMessageReply(uint64_t identifier)
+{
+    m_pendingRuntimeMessageReplyDispatchTimes.remove(identifier);
+}
 
-    static const auto delayBeforeUnloading = isNotRunningInTestRunner() ? 30_s : testRunnerDelayBeforeUnloading;
+bool WebExtensionContext::hasUnexpiredPendingRuntimeMessageReply() const
+{
+    // This matches how long Chrome keeps an extension service worker alive for a single request.
+    static constexpr auto maximumDelayForReply = 5_min;
 
-    RELEASE_LOG_DEBUG(Extensions, "Scheduling background content to unload in %{public}.0f seconds", delayBeforeUnloading.seconds());
-
-    if (!m_unloadBackgroundWebViewTimer)
-        m_unloadBackgroundWebViewTimer = makeUnique<RunLoop::Timer>(RunLoop::currentSingleton(), "WebExtensionContext::UnloadBackgroundWebViewTimer"_s, this, &WebExtensionContext::unloadBackgroundContentIfPossible);
-    m_unloadBackgroundWebViewTimer->startOneShot(delayBeforeUnloading);
+    auto now = MonotonicTime::now();
+    return std::ranges::any_of(m_pendingRuntimeMessageReplyDispatchTimes.values(), [&](auto dispatchTime) {
+        return now - dispatchTime < maximumDelayForReply;
+    });
 }
 
 void WebExtensionContext::unloadBackgroundContentIfPossible()
@@ -2637,6 +3023,12 @@ void WebExtensionContext::unloadBackgroundContentIfPossible()
         return;
 
     static const auto delayForInactivePorts = isNotRunningInTestRunner() ? 2_min : 6_s;
+
+    if (backgroundContentIsStillLoading()) {
+        RELEASE_LOG_DEBUG(Extensions, "Not unloading background content because it is still loading");
+        scheduleBackgroundContentToUnload();
+        return;
+    }
 
     if (m_pendingPermissionRequests) {
         RELEASE_LOG_DEBUG(Extensions, "Not unloading background content because it has pending permission requests");
@@ -2651,6 +3043,12 @@ void WebExtensionContext::unloadBackgroundContentIfPossible()
         return;
     }
 
+    if (hasUnexpiredPendingRuntimeMessageReply()) {
+        RELEASE_LOG_DEBUG(Extensions, "Not unloading background content because it has pending message replies");
+        scheduleBackgroundContentToUnload();
+        return;
+    }
+
     if (m_backgroundWebView.get()._isBeingInspected) {
         RELEASE_LOG_DEBUG(Extensions, "Not unloading background content because it is being inspected");
         scheduleBackgroundContentToUnload();
@@ -2658,7 +3056,7 @@ void WebExtensionContext::unloadBackgroundContentIfPossible()
     }
 
 #if ENABLE(INSPECTOR_EXTENSIONS)
-    if (!m_inspectorContextMap.isEmptyIgnoringNullReferences()) {
+    if (!m_inspectorContextMap.computeIsEmpty()) {
         scheduleBackgroundContentToUnload();
         RELEASE_LOG_DEBUG(Extensions, "Not unloading background content because an inspector background page is open");
         return;
@@ -2777,7 +3175,7 @@ void WebExtensionContext::performTasksAfterBackgroundContentLoads()
 
     RELEASE_LOG_DEBUG(Extensions, "Performing %{public}zu task(s) after background content loaded", m_actionsToPerformAfterBackgroundContentLoads.size());
 
-    for (auto& action : m_actionsToPerformAfterBackgroundContentLoads)
+    for (auto& action : borrow(m_actionsToPerformAfterBackgroundContentLoads))
         action();
 
     m_backgroundContentIsLoaded = true;
@@ -2804,10 +3202,16 @@ void WebExtensionContext::reportWebViewConfigurationErrorIfNeeded(const WebExten
 
 bool WebExtensionContext::decidePolicyForNavigationAction(WKWebView *webView, WKNavigationAction *navigationAction)
 {
+#ifndef NDEBUG
+    bool isValidWebView = (webView == m_backgroundWebView);
 #if ENABLE(INSPECTOR_EXTENSIONS)
-    ASSERT(webView == m_backgroundWebView || isInspectorBackgroundPage(webView));
-#else
-    ASSERT(webView == m_backgroundWebView);
+    isValidWebView |= isInspectorBackgroundPage(webView);
+#endif
+#if ENABLE(WK_WEB_EXTENSIONS_OFFSCREEN)
+    isValidWebView |= isOffscreenWebView(webView);
+#endif
+
+    ASSERT(isValidWebView);
 #endif
 
     NSURL *url = navigationAction.request.URL;
@@ -2817,8 +3221,15 @@ bool WebExtensionContext::decidePolicyForNavigationAction(WKWebView *webView, WK
     return false;
 }
 
-void WebExtensionContext::didFinishDocumentLoad(WKWebView *webView, WKNavigation *)
+void WebExtensionContext::didFinishDocumentLoad(WKWebView *webView)
 {
+#if ENABLE(WK_WEB_EXTENSIONS_OFFSCREEN)
+    if (isOffscreenWebView(webView)) {
+        performTasksAfterOffscreenContentLoads();
+        return;
+    }
+#endif
+
     if (webView != m_backgroundWebView)
         return;
 
@@ -2829,8 +3240,15 @@ void WebExtensionContext::didFinishDocumentLoad(WKWebView *webView, WKNavigation
     performTasksAfterBackgroundContentLoads();
 }
 
-void WebExtensionContext::didFailNavigation(WKWebView *webView, WKNavigation *, RefPtr<API::Error> error)
+void WebExtensionContext::didFailNavigation(WKWebView *webView, RefPtr<API::Error> error)
 {
+#if ENABLE(WK_WEB_EXTENSIONS_OFFSCREEN)
+    if (isOffscreenWebView(webView)) {
+        unloadOffscreenWebView();
+        return;
+    }
+#endif
+
     if (webView != m_backgroundWebView)
         return;
 
@@ -2858,7 +3276,24 @@ void WebExtensionContext::webViewWebContentProcessDidTerminate(WKWebView *webVie
     }
 #endif
 
+#if ENABLE(WK_WEB_EXTENSIONS_OFFSCREEN)
+    if (isOffscreenWebView(webView)) {
+        unloadOffscreenWebView();
+        return;
+    }
+#endif
+
     ASSERT_NOT_REACHED();
+}
+
+void WebExtensionContext::webViewDidClose(WKWebView *webView)
+{
+#if ENABLE(WK_WEB_EXTENSIONS_OFFSCREEN)
+    if (isOffscreenWebView(webView)) {
+        unloadOffscreenWebView();
+        return;
+    }
+#endif
 }
 
 #if PLATFORM(MAC)
@@ -2880,7 +3315,7 @@ void WebExtensionContext::runOpenPanel(WKWebView *, WKOpenPanelParameters *param
 #endif // PLATFORM(MAC)
 
 #if ENABLE(INSPECTOR_EXTENSIONS)
-WebExtensionContext::InspectorTabVector WebExtensionContext::openInspectors(Function<bool(WebExtensionTab&, WebInspectorUIProxy&)>&& predicate) const
+WebExtensionContext::InspectorTabVector WebExtensionContext::openInspectors(NOESCAPE const Function<bool(WebExtensionTab&, WebInspectorUIProxy&)>& predicate) const
 {
     ASSERT(isLoaded());
 
@@ -2957,8 +3392,18 @@ HashSet<Ref<WebProcessProxy>> WebExtensionContext::processes(const API::Inspecto
     ASSERT(m_inspectorContextMap.contains(*inspectorProxy));
 
     const auto& inspectorContext = m_inspectorContextMap.get(*inspectorProxy);
-    if (auto *backgroundWebView = inspectorContext.backgroundWebView.get())
-        result.add(backgroundWebView._page->siteIsolatedProcess());
+    if (auto *backgroundWebView = inspectorContext.backgroundWebView.get()) {
+        Ref backgroundPage = *backgroundWebView._page;
+        backgroundPage->forEachWebContentProcess([&](auto& webProcess, auto) {
+            result.addVoid(webProcess);
+        });
+    }
+
+    if (RefPtr inspectorFrontendPage = inspectorProxy->inspectorPage()) {
+        inspectorFrontendPage->forEachWebContentProcess([&](auto& webProcess, auto) {
+            result.addVoid(webProcess);
+        });
+    }
 
     return result;
 }
@@ -3046,7 +3491,7 @@ void WebExtensionContext::loadInspectorBackgroundPage(WebInspectorUIProxy& inspe
         IGNORE_CLANG_WARNINGS_END
     public:
         explicit InspectorExtensionClient(API::InspectorExtension& inspectorExtension, WebExtensionContext& extensionContext)
-            : m_inspectorExtension(&inspectorExtension)
+            : m_inspectorExtension(inspectorExtension)
             , m_extensionContext(extensionContext)
         {
         }
@@ -3055,32 +3500,32 @@ void WebExtensionContext::loadInspectorBackgroundPage(WebInspectorUIProxy& inspe
         void didShowExtensionTab(const Inspector::ExtensionTabID& identifier, WebCore::FrameIdentifier frameIdentifier) override
         {
             if (RefPtr extensionContext = m_extensionContext.get())
-                extensionContext->didShowInspectorExtensionPanel(Ref { *m_inspectorExtension }, identifier, frameIdentifier);
+                extensionContext->didShowInspectorExtensionPanel(Ref { m_inspectorExtension }, identifier, frameIdentifier);
         }
 
         void didHideExtensionTab(const Inspector::ExtensionTabID& identifier) override
         {
             if (RefPtr extensionContext = m_extensionContext.get())
-                extensionContext->didHideInspectorExtensionPanel(Ref { *m_inspectorExtension }, identifier);
+                extensionContext->didHideInspectorExtensionPanel(Ref { m_inspectorExtension }, identifier);
         }
 
         void inspectedPageDidNavigate(const WTF::URL& url) override
         {
             if (RefPtr extensionContext = m_extensionContext.get())
-                extensionContext->inspectedPageDidNavigate(Ref { *m_inspectorExtension }, url);
+                extensionContext->inspectedPageDidNavigate(Ref { m_inspectorExtension }, url);
         }
 
         void effectiveAppearanceDidChange(Inspector::ExtensionAppearance appearance) override
         {
             if (RefPtr extensionContext = m_extensionContext.get())
-                extensionContext->inspectorEffectiveAppearanceDidChange(Ref { *m_inspectorExtension }, appearance);
+                extensionContext->inspectorEffectiveAppearanceDidChange(Ref { m_inspectorExtension }, appearance);
         }
 
-        NakedPtr<API::InspectorExtension> m_inspectorExtension;
+        const WeakRef<API::InspectorExtension> m_inspectorExtension;
         WeakPtr<WebExtensionContext> m_extensionContext;
     };
 
-    protect(inspector.extensionController())->registerExtension(uniqueIdentifier(), uniqueIdentifier(), protect(extension())->displayName(), [this, protectedThis = Ref { *this }, inspector = Ref { inspector }, tab = Ref { tab }](Expected<Ref<API::InspectorExtension>, Inspector::ExtensionError> result) {
+    protect(inspector.extensionController())->registerExtension(uniqueIdentifier(), uniqueIdentifier(), protect(extension())->displayName(), [this, protectedThis = Ref { *this }, inspector = Ref { inspector }, tab = Ref { tab }](std::expected<Ref<API::InspectorExtension>, Inspector::ExtensionError> result) {
         if (!result) {
             RELEASE_LOG_ERROR(Extensions, "Failed to register Inspector extension (error %{public}hhu)", std::to_underlying(result.error()));
             return;
@@ -3089,7 +3534,7 @@ void WebExtensionContext::loadInspectorBackgroundPage(WebInspectorUIProxy& inspe
         auto *inspectorWebView = protect(inspector->inspectorPage())->cocoaView().get();
         auto *configuration = webViewConfiguration(WebViewPurpose::Inspector);
 
-        bool siteIsolationEnabled = configuration.preferences._siteIsolationEnabled;
+        bool siteIsolationEnabled = configuration.siteIsolationEnabled;
         if (!siteIsolationEnabled) {
             // The devtools_page needs to load in the Inspector's process instead of the extension's web process.
             // Force this by relating the web view to the Inspector's web view and sharing the same process pool and data store.
@@ -3119,17 +3564,12 @@ void WebExtensionContext::loadInspectorBackgroundPage(WebInspectorUIProxy& inspe
         Ref inspectorExtension = result.value();
         inspectorExtension->setClient(makeUniqueRef<InspectorExtensionClient>(inspectorExtension, *this));
 
-        // Use foreground activity to keep background content responsive to events.
-        Ref inspectorPage = *inspectorBackgroundWebView._page;
-        Ref process = inspectorPage->legacyMainFrameProcess();
+        // Use foreground activity to keep background content responsive to events. A ProcessActivityGroup
+        // also covers processes the page later spreads to.
+        Ref inspectorBackgroundPage = *inspectorBackgroundWebView._page;
 
-        Variant<std::monostate, Ref<ProcessThrottlerActivity>, Ref<ProcessActivityGroup>> inspectorBackgroundWebViewActivity;
         constexpr ASCIILiteral activityName = "Web Extension Inspector background content"_s;
-
-        if (siteIsolationEnabled)
-            inspectorBackgroundWebViewActivity = protect(inspectorPage->activityGroupContext())->foregroundProcessActivityGroup(activityName);
-        else
-            inspectorBackgroundWebViewActivity = protect(process->throttler())->foregroundActivity(activityName);
+        Variant<std::monostate, Ref<ProcessThrottlerActivity>, Ref<ProcessActivityGroup>> inspectorBackgroundWebViewActivity = protect(inspectorBackgroundPage->activityGroupContext())->foregroundProcessActivityGroup(activityName);
 
         InspectorContext inspectorContext {
             tab->identifier(),
@@ -3145,10 +3585,16 @@ void WebExtensionContext::loadInspectorBackgroundPage(WebInspectorUIProxy& inspe
 
         auto appearance = protect(inspector->inspectorPage())->useDarkAppearance() ? Inspector::ExtensionAppearance::Dark : Inspector::ExtensionAppearance::Light;
 
-        ASSERT(siteIsolationEnabled || inspectorWebView._page->legacyMainFrameProcess() == process);
-        process->send(Messages::WebExtensionContextProxy::AddInspectorPageIdentifier(inspectorWebView._page->webPageIDInMainFrameProcess(), tab->identifier(), windowIdentifier), identifier());
-        process->send(Messages::WebExtensionContextProxy::AddInspectorBackgroundPageIdentifier(inspectorBackgroundWebView._page->webPageIDInMainFrameProcess(), tab->identifier(), windowIdentifier), identifier());
-        process->send(Messages::WebExtensionContextProxy::DispatchDevToolsPanelsThemeChangedEvent(appearance), identifier());
+        Ref inspectorFrontendPage = *inspectorWebView._page;
+        inspectorFrontendPage->forEachWebContentProcess([&](auto& webProcess, auto pageID) {
+            webProcess.send(Messages::WebExtensionContextProxy::AddInspectorPageIdentifier(pageID, tab->identifier(), windowIdentifier), identifier());
+        });
+
+        inspectorBackgroundPage->forEachWebContentProcess([&](auto& webProcess, auto pageID) {
+            webProcess.send(Messages::WebExtensionContextProxy::AddInspectorBackgroundPageIdentifier(pageID, tab->identifier(), windowIdentifier), identifier());
+        });
+
+        sendToProcesses(processes(inspectorExtension.get()), Messages::WebExtensionContextProxy::DispatchDevToolsPanelsThemeChangedEvent(appearance));
 
         [inspectorBackgroundWebView loadRequest:[NSURLRequest requestWithURL:inspectorBackgroundPageURL().createNSURL().get()]];
     });
@@ -3161,7 +3607,7 @@ void WebExtensionContext::unloadInspectorBackgroundPage(WebInspectorUIProxy& ins
     auto inspectorContext = m_inspectorContextMap.take(inspector);
     [inspectorContext.backgroundWebView _close];
 
-    protect(inspector.extensionController())->unregisterExtension(uniqueIdentifier(), [](Expected<void, Inspector::ExtensionError> result) {
+    protect(inspector.extensionController())->unregisterExtension(uniqueIdentifier(), [](std::expected<void, Inspector::ExtensionError> result) {
         if (!result)
             RELEASE_LOG_ERROR(Extensions, "Failed to unregister Inspector extension (error %{public}hhu)", std::to_underlying(result.error()));
     });
@@ -3258,8 +3704,7 @@ static NSString *computeStringHashForContentBlockerRules(NSString *rules)
     SHA1::Digest digest;
     sha1.computeHash(digest);
 
-    auto hashAsCString = SHA1::hexDigest(digest);
-    auto hashAsString = String::fromUTF8(hashAsCString.span()).createNSString();
+    RetainPtr hashAsString = SHA1::hexDigest(digest).createNSString();
     return [hashAsString stringByAppendingString:[NSString stringWithFormat:@"-%zu", currentDeclarativeNetRequestRuleTranslatorVersion]];
 }
 
@@ -3272,11 +3717,18 @@ void WebExtensionContext::compileDeclarativeNetRequestRules(NSDictionary *rulesD
         NSArray<NSString *> *parsingErrorStrings;
         auto *allConvertedRules = [_WKWebExtensionDeclarativeNetRequestTranslator translateRules:allJSONObjects errorStrings:&parsingErrorStrings];
 
+        NSArray<NSString *> *errorStringsToRecord = jsonDeserializationErrorStrings;
 #if ENABLE(DNR_ON_RULE_MATCHED_DEBUG)
-        RefPtr extension = m_extension;
-        for (NSString *errorString in parsingErrorStrings)
-            recordError(extension->createError(WebExtension::Error::InvalidDeclarativeNetRequest, errorString));
+        errorStringsToRecord = [errorStringsToRecord arrayByAddingObjectsFromArray:parsingErrorStrings];
 #endif
+
+        if (errorStringsToRecord.count) {
+            dispatch_async(mainDispatchQueueSingleton(), makeBlockPtr([this, protectedThis = Ref { *this }, errorStringsToRecord = RetainPtr { errorStringsToRecord }] {
+                RefPtr extension = m_extension;
+                for (NSString *errorString in errorStringsToRecord.get())
+                    recordError(extension->createError(WebExtension::Error::InvalidDeclarativeNetRequest, errorString));
+            }).get());
+        }
 
         auto *webKitRules = encodeJSONString(allConvertedRules, JSONOptions::FragmentsAllowed);
         if (!webKitRules) {
@@ -3290,7 +3742,7 @@ void WebExtensionContext::compileDeclarativeNetRequestRules(NSDictionary *rulesD
         RetainPtr hashOfWebKitRules = computeStringHashForContentBlockerRules(webKitRules);
 
         dispatch_async(mainDispatchQueueSingleton(), makeBlockPtr([this, protectedThis = Ref { *this }, completionHandler = WTF::move(completionHandler), previouslyLoadedHash = WTF::move(previouslyLoadedHash), hashOfWebKitRules = WTF::move(hashOfWebKitRules), webKitRules = String { webKitRules }]() mutable {
-            API::ContentRuleListStore::defaultStoreSingleton().lookupContentRuleListFile(declarativeNetRequestContentRuleListFilePath(), uniqueIdentifier().isolatedCopy(), [this, protectedThis = Ref { *this }, completionHandler = WTF::move(completionHandler), previouslyLoadedHash = WTF::move(previouslyLoadedHash), hashOfWebKitRules = WTF::move(hashOfWebKitRules), webKitRules](RefPtr<API::ContentRuleList> foundRuleList, std::error_code) mutable {
+            API::ContentRuleListStore::defaultStoreSingleton().lookupContentRuleListFile(declarativeNetRequestContentRuleListFilePath(), String { uniqueIdentifier() }, WebCore::ContentExtensions::CSSSelectorsAllowed::No, [this, protectedThis = Ref { *this }, completionHandler = WTF::move(completionHandler), previouslyLoadedHash = WTF::move(previouslyLoadedHash), hashOfWebKitRules = WTF::move(hashOfWebKitRules), webKitRules](RefPtr<API::ContentRuleList> foundRuleList, std::error_code) mutable {
                 // The extension could have been unloaded before this was called.
                 if (!isLoaded()) {
                     completionHandler(false);
@@ -3307,7 +3759,7 @@ void WebExtensionContext::compileDeclarativeNetRequestRules(NSDictionary *rulesD
                     }
                 }
 
-                API::ContentRuleListStore::defaultStoreSingleton().compileContentRuleListFile(declarativeNetRequestContentRuleListFilePath(), uniqueIdentifier().isolatedCopy(), String(webKitRules), WebCore::ContentExtensions::CSSSelectorsAllowed::No, [this, protectedThis = Ref { *this }, completionHandler = WTF::move(completionHandler), hashOfWebKitRules](RefPtr<API::ContentRuleList> ruleList, std::error_code error) mutable {
+                API::ContentRuleListStore::defaultStoreSingleton().compileContentRuleListFile(declarativeNetRequestContentRuleListFilePath(), String { uniqueIdentifier() }, String(webKitRules), WebCore::ContentExtensions::CSSSelectorsAllowed::No, [this, protectedThis = Ref { *this }, completionHandler = WTF::move(completionHandler), hashOfWebKitRules](RefPtr<API::ContentRuleList> ruleList, std::error_code error) mutable {
                     if (error) {
                         RELEASE_LOG_ERROR(Extensions, "Error compiling declarativeNetRequest rules: %{public}s", error.message().c_str());
                         completionHandler(false);
@@ -3356,7 +3808,7 @@ void WebExtensionContext::loadDeclarativeNetRequestRules(CompletionHandler<void(
 
     auto addStaticRulesets = [this, protectedThis = Ref { *this }, applyDeclarativeNetRequestRules = WTF::move(applyDeclarativeNetRequestRules), allJSONData = RetainPtr { allJSONData }] () mutable {
         RefPtr extension = m_extension;
-        for (auto& ruleset : extension->declarativeNetRequestRulesets()) {
+        for (auto& ruleset : borrow(extension->declarativeNetRequestRulesets())) {
             if (!m_enabledStaticRulesetIDs.contains(ruleset.rulesetID))
                 continue;
 
@@ -3382,14 +3834,14 @@ void WebExtensionContext::loadDeclarativeNetRequestRules(CompletionHandler<void(
             }
 
             NSError *serializationError;
-            NSData *dynamicRulesAsData = ::WebKit::wrapper(API::Data::create(rules->toJSONString().utf8().span())).autorelease();
+            NSData *dynamicRulesAsData = ::WebKit::wrapper(API::Data::create(utf8Bytes(rules->toJSONString()))).autorelease();
             if (serializationError)
                 RELEASE_LOG_ERROR(Extensions, "Unable to serialize dynamic declarativeNetRequest rules for extension with identifier %{private}@ with error: %{public}@", uniqueIdentifier().createNSString().get(), privacyPreservingDescription(serializationError));
             else
                 allJSONData.get()[dynamicRulesetID] = dynamicRulesAsData;
 
             HashSet<double> dynamicRuleIDs;
-            for (const auto& rule : *rules)
+            for (Ref rule : *rules)
                 dynamicRuleIDs.add(*(rule->asObject()->getDouble("id"_s)));
 
             m_dynamicRulesIDs = WTF::move(dynamicRuleIDs);
@@ -3406,14 +3858,14 @@ void WebExtensionContext::loadDeclarativeNetRequestRules(CompletionHandler<void(
         }
 
         NSError *serializationError;
-        NSData *sessionRulesAsData = ::WebKit::wrapper(API::Data::create(rules->toJSONString().utf8().span())).autorelease();
+        NSData *sessionRulesAsData = ::WebKit::wrapper(API::Data::create(utf8Bytes(rules->toJSONString()))).autorelease();
         if (serializationError)
             RELEASE_LOG_ERROR(Extensions, "Unable to serialize session declarativeNetRequest rules for extension with identifier %{private}@ with error: %{public}@", uniqueIdentifier().createNSString().get(), privacyPreservingDescription(serializationError));
         else
             allJSONData.get()[sessionRulesetID] = sessionRulesAsData;
 
         HashSet<double> sessionRuleIDs;
-        for (const auto& rule : *rules)
+        for (Ref rule : *rules)
             sessionRuleIDs.add(*(rule->asObject()->getDouble("id"_s)));
 
         m_sessionRulesIDs = WTF::move(sessionRuleIDs);
@@ -3422,157 +3874,41 @@ void WebExtensionContext::loadDeclarativeNetRequestRules(CompletionHandler<void(
     });
 }
 
-void WebExtensionContext::setSessionStorageAllowedInContentScripts(bool allowed)
+void WebExtensionContext::loadStorageAccessLevelsFromStorage()
 {
-    m_isSessionStorageAllowedInContentScripts = allowed;
+    auto *savedLevels = objectForKey<NSDictionary>(m_state.get(), storageAccessLevelsKey);
+    bool legacySessionStorageAllowed = boolForKey(m_state.get(), sessionStorageAllowedInContentScriptsKey, false);
 
-    [m_state setObject:@(allowed) forKey:sessionStorageAllowedInContentScriptsKey];
+    // Remove the legacy key.
+    [m_state removeObjectForKey:sessionStorageAllowedInContentScriptsKey];
 
+    if (savedLevels) {
+        for (auto dataType : allWebExtensionDataTypes()) {
+            auto *accessLevelString = objectForKey<NSString>(savedLevels, toAPIString(dataType).createNSString().get());
+            if (auto accessLevel = toWebExtensionStorageAccessLevel(String { accessLevelString }))
+                m_storageAccessLevels.set(dataType, *accessLevel);
+        }
+
+        return;
+    }
+
+    // Migrate the existing value.
+    if (legacySessionStorageAllowed) {
+        m_storageAccessLevels.set(WebExtensionDataType::Session, WebExtensionStorageAccessLevel::TrustedAndUntrustedContexts);
+
+        saveStorageAccessLevelsToStorage();
+    }
+}
+
+void WebExtensionContext::saveStorageAccessLevelsToStorage()
+{
+    auto *savedLevels = [NSMutableDictionary dictionaryWithCapacity:m_storageAccessLevels.size()];
+
+    for (auto [dataType, accessLevel] : m_storageAccessLevels)
+        [savedLevels setObject:toAPIString(accessLevel).createNSString().get() forKey:toAPIString(dataType).createNSString().get()];
+
+    [m_state setObject:savedLevels forKey:storageAccessLevelsKey];
     writeStateToStorage();
-
-    if (!isLoaded())
-        return;
-
-    if (RefPtr extensionController = this->extensionController())
-        extensionController->sendToAllProcesses(Messages::WebExtensionContextProxy::SetStorageAccessLevel(allowed), identifier());
-}
-
-void WebExtensionContext::sendTestMessage(const String& message, id argument)
-{
-    ASSERT(isLoaded() && inTestingMode());
-    if (!isLoaded() || !inTestingMode())
-        return;
-
-    constexpr auto eventType = WebExtensionEventListenerType::TestOnMessage;
-
-    if (!hasTestEventListeners(eventType)) {
-        addTestMessageToQueue(message, argument, eventType);
-        return;
-    }
-
-    String argumentJSON = encodeJSONString(argument, JSONOptions::FragmentsAllowed);
-
-    sendToProcesses(processes(eventType, WebExtensionContentWorldType::WebPage), Messages::WebExtensionContextProxy::DispatchTestMessageEvent(message, argumentJSON, WebExtensionContentWorldType::WebPage));
-
-    sendToContentScriptProcessesForEvent(eventType, Messages::WebExtensionContextProxy::DispatchTestMessageEvent(message, argumentJSON, WebExtensionContentWorldType::ContentScript));
-
-    wakeUpBackgroundContentIfNecessaryToFireEvents({ eventType }, [=, this, protectedThis = Ref { *this }] {
-        sendToProcessesForEvent(eventType, Messages::WebExtensionContextProxy::DispatchTestMessageEvent(message, argumentJSON, WebExtensionContentWorldType::Main));
-    });
-}
-
-void WebExtensionContext::sendTestStarted(id argument)
-{
-    ASSERT(isLoaded() && inTestingMode());
-    if (!isLoaded() || !inTestingMode())
-        return;
-
-    constexpr auto type = WebExtensionEventListenerType::TestOnTestStarted;
-
-    if (!hasTestEventListeners(type)) {
-        addTestMessageToQueue(nullString(), argument, type);
-        return;
-    }
-
-    String argumentJSON = encodeJSONString(argument, JSONOptions::FragmentsAllowed);
-
-    sendToProcesses(processes(type, WebExtensionContentWorldType::WebPage), Messages::WebExtensionContextProxy::DispatchTestStartedEvent(argumentJSON, WebExtensionContentWorldType::WebPage));
-
-    sendToContentScriptProcessesForEvent(type, Messages::WebExtensionContextProxy::DispatchTestStartedEvent(argumentJSON, WebExtensionContentWorldType::ContentScript));
-
-    wakeUpBackgroundContentIfNecessaryToFireEvents({ type }, [=, this, protectedThis = Ref { *this }] {
-        sendToProcessesForEvent(type, Messages::WebExtensionContextProxy::DispatchTestStartedEvent(argumentJSON, WebExtensionContentWorldType::Main));
-    });
-}
-
-void WebExtensionContext::sendTestFinished(id argument)
-{
-    ASSERT(isLoaded() && inTestingMode());
-    if (!isLoaded() || !inTestingMode())
-        return;
-
-    constexpr auto type = WebExtensionEventListenerType::TestOnTestFinished;
-
-    if (!hasTestEventListeners(type)) {
-        addTestMessageToQueue(nullString(), argument, type);
-        return;
-    }
-
-    String argumentJSON = encodeJSONString(argument, JSONOptions::FragmentsAllowed);
-
-    sendToProcesses(processes(type, WebExtensionContentWorldType::WebPage), Messages::WebExtensionContextProxy::DispatchTestFinishedEvent(argumentJSON, WebExtensionContentWorldType::WebPage));
-
-    sendToContentScriptProcessesForEvent(type, Messages::WebExtensionContextProxy::DispatchTestFinishedEvent(argumentJSON, WebExtensionContentWorldType::ContentScript));
-
-    wakeUpBackgroundContentIfNecessaryToFireEvents({ type }, [=, this, protectedThis = Ref { *this }] {
-        sendToProcessesForEvent(type, Messages::WebExtensionContextProxy::DispatchTestFinishedEvent(argumentJSON, WebExtensionContentWorldType::Main));
-    });
-}
-
-void WebExtensionContext::addTestMessageToQueue(const String& message, id argument, WebExtensionEventListenerType type)
-{
-    switch (type) {
-    case WebExtensionEventListenerType::TestOnMessage:
-        m_testMessageQueue.append({ message, argument });
-        break;
-
-    case WebExtensionEventListenerType::TestOnTestStarted:
-        m_testStartedQueue.append({ message, argument });
-        break;
-
-    case WebExtensionEventListenerType::TestOnTestFinished:
-        m_testFinishedQueue.append({ message, argument });
-        break;
-
-    default:
-        ASSERT_NOT_REACHED();
-        return;
-    }
-}
-
-void WebExtensionContext::sendQueuedTestMessagesIfNeeded(WebExtensionEventListenerType type)
-{
-    switch (type) {
-    case WebExtensionEventListenerType::TestOnMessage:
-        while (!m_testMessageQueue.isEmpty()) {
-            const auto& testMessage = m_testMessageQueue.takeFirst();
-            sendTestMessage(testMessage.message, testMessage.argument.get());
-        }
-        break;
-
-    case WebExtensionEventListenerType::TestOnTestStarted:
-        while (!m_testStartedQueue.isEmpty()) {
-            const auto& testMessage = m_testStartedQueue.takeFirst();
-            sendTestStarted(testMessage.argument.get());
-        }
-        break;
-
-    case WebExtensionEventListenerType::TestOnTestFinished:
-        while (!m_testFinishedQueue.isEmpty()) {
-            const auto& testMessage = m_testFinishedQueue.takeFirst();
-            sendTestFinished(testMessage.argument.get());
-        }
-        break;
-
-    default:
-        ASSERT_NOT_REACHED();
-        return;
-    }
-}
-
-bool WebExtensionContext::hasTestEventListeners(WebExtensionEventListenerType type)
-{
-    switch (type) {
-    case WebExtensionEventListenerType::TestOnMessage:
-        return m_testMessageListenersCount;
-    case WebExtensionEventListenerType::TestOnTestStarted:
-        return m_testStartedListenersCount;
-    case WebExtensionEventListenerType::TestOnTestFinished:
-        return m_testFinishedListenersCount;
-
-    default:
-        return false;
-    }
 }
 
 } // namespace WebKit

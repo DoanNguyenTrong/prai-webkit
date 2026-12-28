@@ -31,6 +31,7 @@
 #include "WebPreferences.h"
 #include <WebCore/IPAddressSpace.h>
 #include <WebCore/SecurityOrigin.h>
+#include <wtf/Borrow.h>
 #include <wtf/Condition.h>
 #include <wtf/Lock.h>
 
@@ -40,7 +41,7 @@ using namespace WebCore;
 
 using EnhancedSecuritySitesMap = HashMap<WebCore::RegistrableDomain, EnhancedSecurityReason>;
 
-static EnhancedSecuritySitesMap& NODELETE enabledSitesMap()
+NODELETE static EnhancedSecuritySitesMap& enabledSitesMap()
 {
     static MainRunLoopNeverDestroyed<EnhancedSecuritySitesMap> staticEnabledSites;
     return staticEnabledSites;
@@ -117,7 +118,7 @@ void EnhancedSecurityTracking::makeActive()
     m_activeState = ActivationState::Active;
 }
 
-static EnhancedSecurityReason NODELETE reasonForEnhancedSecurity(EnhancedSecurity state)
+NODELETE static EnhancedSecurityReason reasonForEnhancedSecurity(EnhancedSecurity state)
 {
     switch (state) {
     case EnhancedSecurity::Disabled:
@@ -151,7 +152,8 @@ void EnhancedSecurityTracking::trackChangingSiteNavigation()
     if (enhancedSecurityReason() == EnhancedSecurityReason::InsecureProvisional) {
         m_activeReason = EnhancedSecurityReason::InsecureLoad;
 
-        if (auto it = enabledSitesMap().find(m_initialProtectedDomain); it != enabledSitesMap().end()) {
+        Borrow sitesMap { enabledSitesMap() };
+        if (auto it = sitesMap->find(m_initialProtectedDomain); it != sitesMap->end()) {
             if (it->value == EnhancedSecurityReason::InsecureProvisional)
                 it->value = EnhancedSecurityReason::InsecureLoad;
         }
@@ -220,7 +222,10 @@ bool EnhancedSecurityTracking::enableIfRequired(const API::Navigation& navigatio
 
 void EnhancedSecurityTracking::handleBackForwardNavigation(const API::Navigation& navigation)
 {
-    EnhancedSecurity priorState = navigation.targetItem() ? navigation.targetItem()->enhancedSecurity() : EnhancedSecurity::Disabled;
+    // targetItem() and reloadItem() are both "the item being navigated to", and only one is ever set.
+    // Reading just targetItem() would treat a reload's missing target as Enhanced Security being off.
+    RefPtr item = navigation.targetItem() ? navigation.targetItem() : navigation.reloadItem();
+    EnhancedSecurity priorState = item ? item->enhancedSecurity() : EnhancedSecurity::Disabled;
 
     if (priorState == EnhancedSecurity::Disabled) {
         if (m_activeState != ActivationState::None)
@@ -248,7 +253,7 @@ void EnhancedSecurityTracking::trackNavigation(const API::Navigation& navigation
 
     bool isBackForward = lastNavigationAction && lastNavigationAction->navigationType == NavigationType::BackForward;
     bool isReload = lastNavigationAction && lastNavigationAction->navigationType == NavigationType::Reload;
-    bool isInitialUIDriven = navigation.isRequestFromClientOrUserInput() && !navigation.currentRequestIsRedirect();
+    bool isInitialUIDriven = lastNavigationAction && lastNavigationAction->isRequestFromClientOrUserInput && !navigation.currentRequestIsRedirect();
 
     if (isBackForward) {
         handleBackForwardNavigation(navigation);

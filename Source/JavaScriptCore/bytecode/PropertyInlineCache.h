@@ -32,7 +32,6 @@
 #include "JITStubRoutine.h"
 #include "MacroAssembler.h"
 #include "Options.h"
-#include "PropertyInlineCacheClearingWatchpoint.h"
 #include "PropertyInlineCacheSummary.h"
 #include "RegisterSet.h"
 #include "Structure.h"
@@ -135,8 +134,8 @@ public:
     ~PropertyInlineCache();
 
     void initGetByIdSelf(const ConcurrentJSLockerBase&, CodeBlock*, Structure* inlineAccessBaseStructure, PropertyOffset);
-    void NODELETE initArrayLength(const ConcurrentJSLockerBase&);
-    void NODELETE initStringLength(const ConcurrentJSLockerBase&);
+    NODELETE void initArrayLength(const ConcurrentJSLockerBase&);
+    NODELETE void initStringLength(const ConcurrentJSLockerBase&);
     void initPutByIdReplace(const ConcurrentJSLockerBase&, CodeBlock*, Structure* inlineAccessBaseStructure, PropertyOffset);
     void initInByIdSelf(const ConcurrentJSLockerBase&, CodeBlock*, Structure* inlineAccessBaseStructure, PropertyOffset);
 
@@ -147,13 +146,12 @@ public:
     void deref();
     void aboutToDie();
 
-    void NODELETE initializePredefinedRegisters();
-
     DECLARE_VISIT_AGGREGATE;
 
     // Check if the stub has weak references that are dead. If it does, then it resets itself,
     // either entirely or just enough to ensure that those dead pointers don't get used anymore.
-    void visitWeak(const ConcurrentJSLockerBase&, CodeBlock*);
+    void reconcileWeakReferencesAtGCEnd(const ConcurrentJSLockerBase&, CodeBlock*);
+    bool hasDeadWeakReferenceAtGCEnd(VM&) const;
 
     // This returns true if it has marked everything that it will ever mark.
     template<typename Visitor> void propagateTransitions(Visitor&);
@@ -164,34 +162,7 @@ public:
 
     CacheableIdentifier identifier() const { return m_identifier; }
 
-    bool NODELETE containsPC(void* pc) const;
-
-    JSValueRegs valueRegs() const
-    {
-        return JSValueRegs(
-#if USE(JSVALUE32_64)
-            m_valueTagGPR,
-#endif
-            m_valueGPR);
-    }
-
-    JSValueRegs propertyRegs() const
-    {
-        return JSValueRegs(
-#if USE(JSVALUE32_64)
-            propertyTagGPR(),
-#endif
-            propertyGPR());
-    }
-
-    JSValueRegs baseRegs() const
-    {
-        return JSValueRegs(
-#if USE(JSVALUE32_64)
-            m_baseTagGPR,
-#endif
-            m_baseGPR);
-    }
+    NODELETE bool containsPC(void* pc) const;
 
     bool thisValueIsInExtraGPR() const { return accessType == AccessType::GetByIdWithThis || accessType == AccessType::GetByValWithThis; }
 
@@ -244,122 +215,14 @@ public:
 private:
     AccessGenerationResult upgradeForPolyProtoIfNecessary(const GCSafeConcurrentJSLocker&, VM&, CodeBlock*, const Vector<AccessCase*, 16>&, AccessCase&);
 
-    ALWAYS_INLINE bool considerRepatchingCacheImpl(VM& vm, CodeBlock* codeBlock, Structure* structure, CacheableIdentifier impl)
-    {
-        AssertNoGC assertNoGC;
-
-
-        // This method is called from the Optimize variants of IC slow paths. The first part of this
-        // method tries to determine if the Optimize variant should really behave like the
-        // non-Optimize variant and leave the IC untouched.
-        //
-        // If we determine that we should do something to the IC then the next order of business is
-        // to determine if this Structure would impact the IC at all. We know that it won't, if we
-        // have already buffered something on its behalf. That's what the m_bufferedStructures set is
-        // for.
-
-        everConsidered = true;
-        if (!countdown) {
-            // Check if we have been doing repatching too frequently. If so, then we should cool off
-            // for a while.
-            WTF::incrementWithSaturation(repatchCount);
-            if (repatchCount > Options::repatchCountForCoolDown()) {
-                // We've been repatching too much, so don't do it now.
-                repatchCount = 0;
-                // The amount of time we require for cool-down depends on the number of times we've
-                // had to cool down in the past. The relationship is exponential. The max value we
-                // allow here is 2^256 - 2, since the slow paths may increment the count to indicate
-                // that they'd like to temporarily skip patching just this once.
-                countdown = WTF::leftShiftWithSaturation(
-                    static_cast<uint8_t>(Options::initialCoolDownCount()),
-                    numberOfCoolDowns,
-                    static_cast<uint8_t>(std::numeric_limits<uint8_t>::max() - 1));
-                WTF::incrementWithSaturation(numberOfCoolDowns);
-
-                // We may still have had something buffered. Trigger generation now.
-                bufferingCountdown = 0;
-                return true;
-            }
-
-            // We don't want to return false due to buffering indefinitely.
-            if (!bufferingCountdown) {
-                // Note that when this returns true, it's possible that we will not even get an
-                // AccessCase because this may cause Repatch.cpp to simply do an in-place
-                // repatching.
-                return true;
-            }
-
-            bufferingCountdown--;
-
-            if (!structure)
-                return true;
-
-            // Now protect the IC buffering. We want to proceed only if this is a structure that
-            // we don't already have a case buffered for. Note that if this returns true but the
-            // bufferingCountdown is not zero then we will buffer the access case for later without
-            // immediately generating code for it.
-            //
-            // NOTE: This will behave oddly for InstanceOf if the user varies the prototype but not
-            // the base's structure. That seems unlikely for the canonical use of instanceof, where
-            // the prototype is fixed.
-            bool isNewlyAdded = false;
-            StructureID structureID = structure->id();
-            {
-                Locker locker { m_bufferedStructuresLock };
-                if (std::holds_alternative<std::monostate>(m_bufferedStructures)) {
-                    if (m_identifier)
-                        m_bufferedStructures = Vector<StructureID>();
-                    else
-                        m_bufferedStructures = Vector<std::tuple<StructureID, CacheableIdentifier>>();
-                }
-                WTF::switchOn(m_bufferedStructures,
-                    [&](std::monostate) { },
-                    [&](Vector<StructureID>& structures) {
-                        for (auto bufferedStructureID : structures) {
-                            if (bufferedStructureID == structureID)
-                                return;
-                        }
-                        structures.append(structureID);
-                        isNewlyAdded = true;
-                    },
-                    [&](Vector<std::tuple<StructureID, CacheableIdentifier>>& structures) {
-                        ASSERT(!m_identifier);
-                        for (auto& [bufferedStructureID, bufferedCacheableIdentifier] : structures) {
-                            if (bufferedStructureID == structureID && bufferedCacheableIdentifier == impl)
-                                return;
-                        }
-                        structures.append(std::tuple { structureID, impl });
-                        isNewlyAdded = true;
-                    });
-            }
-            if (isNewlyAdded)
-                vm.writeBarrier(codeBlock);
-            return isNewlyAdded;
-        }
-        countdown--;
-        return false;
-    }
+    ALWAYS_INLINE bool considerRepatchingCacheImpl(VM&, CodeBlock*, Structure*, CacheableIdentifier);
 
     void setCacheType(const ConcurrentJSLockerBase&, CacheType);
-
-    void clearBufferedStructures()
-    {
-        Locker locker { m_bufferedStructuresLock };
-        WTF::switchOn(m_bufferedStructures,
-            [&](std::monostate) { },
-            [&](Vector<StructureID>& structures) {
-                structures.shrink(0);
-            },
-            [&](Vector<std::tuple<StructureID, CacheableIdentifier>>& structures) {
-                structures.shrink(0);
-            });
-    }
 
 protected:
     PropertyInlineCache(PropertyInlineCacheType icType, AccessType accessType, CodeOrigin codeOrigin)
         : codeOrigin(codeOrigin)
         , accessType(accessType)
-        , bufferingCountdown(Options::initialRepatchBufferingCountdown())
         , m_icType(icType)
     {
     }
@@ -370,16 +233,14 @@ protected:
 
     void initializeWithUnitHandler(CodeBlock*, Ref<InlineCacheHandler>&&);
     void prependHandler(CodeBlock*, Ref<InlineCacheHandler>&&, bool isMegamorphic);
-    void rewireStubAsJumpInAccess(CodeBlock*, Ref<InlineCacheHandler>&&);
+    void rewireStubAsCallInAccess(CodeBlock*, Ref<InlineCacheHandler>&&);
 
 public:
-    static constexpr ptrdiff_t offsetOfByIdSelfOffset() { return OBJECT_OFFSETOF(PropertyInlineCache, byIdSelfOffset); }
+    static constexpr ptrdiff_t offsetOfByIdSelfEncodedOffset() { return OBJECT_OFFSETOF(PropertyInlineCache, m_byIdSelfEncodedOffset); }
     static constexpr ptrdiff_t offsetOfInlineAccessBaseStructureID() { return OBJECT_OFFSETOF(PropertyInlineCache, m_inlineAccessBaseStructureID); }
     static constexpr ptrdiff_t offsetOfInlineHolder() { return OBJECT_OFFSETOF(PropertyInlineCache, m_inlineHolder); }
-    static constexpr ptrdiff_t offsetOfDoneLocation() { return OBJECT_OFFSETOF(PropertyInlineCache, doneLocation); }
     static constexpr ptrdiff_t offsetOfCountdown() { return OBJECT_OFFSETOF(PropertyInlineCache, countdown); }
     static constexpr ptrdiff_t offsetOfCallSiteIndex() { return OBJECT_OFFSETOF(PropertyInlineCache, callSiteIndex); }
-    static constexpr ptrdiff_t offsetOfSlowPathStartLocation() { return OBJECT_OFFSETOF(PropertyInlineCache, slowPathStartLocation); }
     static constexpr ptrdiff_t offsetOfHandler() { return OBJECT_OFFSETOF(PropertyInlineCache, m_handler); }
     static constexpr ptrdiff_t offsetOfGlobalObject() { return OBJECT_OFFSETOF(PropertyInlineCache, m_globalObject); }
 
@@ -388,76 +249,60 @@ public:
     JSGlobalObject* globalObject() const { return m_globalObject; }
 
     inline ScalarRegisterSet usedRegisters() const;
-    inline void setUsedRegisters(ScalarRegisterSet);
-    inline void removeUsedRegister(GPRReg);
+
+    struct Registers {
+        GPRReg baseGPR { InvalidGPRReg };
+        GPRReg valueGPR { InvalidGPRReg };
+        GPRReg extraGPR { InvalidGPRReg };
+        GPRReg extra2GPR { InvalidGPRReg };
+        GPRReg propertyCacheGPR { InvalidGPRReg };
+        GPRReg arrayProfileGPR { InvalidGPRReg };
+    };
+
+    Registers registers() const;
+
+    GPRReg baseGPR() const { return registers().baseGPR; }
+    GPRReg valueGPR() const { return registers().valueGPR; }
+    GPRReg extraGPR() const { return registers().extraGPR; }
+    GPRReg extra2GPR() const { return registers().extra2GPR; }
+    GPRReg propertyCacheGPR() const { return registers().propertyCacheGPR; }
+    GPRReg arrayProfileGPR() const { return registers().arrayProfileGPR; }
 
     void resetStubAsJumpInAccess(CodeBlock*);
 
-    GPRReg thisGPR() const { return m_extraGPR; }
-    GPRReg prototypeGPR() const { return m_extraGPR; }
-    GPRReg brandGPR() const { return m_extraGPR; }
+    GPRReg thisGPR() const { return extraGPR(); }
+    GPRReg prototypeGPR() const { return extraGPR(); }
+    GPRReg brandGPR() const { return extraGPR(); }
     GPRReg propertyGPR() const
     {
         switch (accessType) {
         case AccessType::GetByValWithThis:
-            return m_extra2GPR;
+            return extra2GPR();
         default:
-            return m_extraGPR;
+            return extraGPR();
         }
     }
-
-#if USE(JSVALUE32_64)
-    GPRReg thisTagGPR() const { return m_extraTagGPR; }
-    GPRReg prototypeTagGPR() const { return m_extraTagGPR; }
-    GPRReg propertyTagGPR() const
-    {
-        switch (accessType) {
-        case AccessType::GetByValWithThis:
-            return m_extra2TagGPR;
-        default:
-            return m_extraTagGPR;
-        }
-    }
-#endif
 
     CodeOrigin codeOrigin { };
-    PropertyOffset byIdSelfOffset;
+
+    PropertyOffset byIdSelfOffset() const { return m_byIdSelfEncodedOffset ? propertyOffsetFromIndexRelativeToBase(m_byIdSelfEncodedOffset) : invalidOffset; }
+    void setByIdSelfOffset(PropertyOffset offset) { m_byIdSelfEncodedOffset = isValidOffset(offset) ? indexRelativeToBase(offset) : 0; }
+
+    // Signed slot index relative to the object (non-negative, inline) or butterfly (negative, out-of-line); 0 means unset.
+    int32_t m_byIdSelfEncodedOffset { 0 };
     WriteBarrierStructureID m_inlineAccessBaseStructureID;
     JSCell* m_inlineHolder { nullptr };
     CacheableIdentifier m_identifier;
-    CodeLocationLabel<JSInternalPtrTag> doneLocation;
-    CodeLocationLabel<JITStubRoutinePtrTag> slowPathStartLocation;
 
     JSGlobalObject* m_globalObject { nullptr };
 private:
     // Handler chain: used by both modes. Handler IC uses this as the main dispatch chain
     // (accessed from JIT via offsetOfHandler()). Repatching IC uses it in
-    // rewireStubAsJumpInAccess() and initializeWithUnitHandler().
+    // rewireStubAsCallInAccess() and initializeWithUnitHandler().
     RefPtr<InlineCacheHandler> m_handler;
-    // Represents those structures that already have buffered AccessCases in the PolymorphicAccess.
-    // Note that it's always safe to clear this. If we clear it prematurely, then if we see the same
-    // structure again during this buffering countdown, we will create an AccessCase object for it.
-    // That's not so bad - we'll get rid of the redundant ones once we regenerate.
-    Variant<std::monostate, Vector<StructureID>, Vector<std::tuple<StructureID, CacheableIdentifier>>> m_bufferedStructures WTF_GUARDED_BY_LOCK(m_bufferedStructuresLock);
 public:
 
     CallSiteIndex callSiteIndex;
-
-    // FIXME: These should only be needed by the repatching ICs but it's slightly non-trivial to move them there as different AccessTypes use different pinned registers.
-    GPRReg m_baseGPR { InvalidGPRReg };
-    GPRReg m_valueGPR { InvalidGPRReg };
-    GPRReg m_extraGPR { InvalidGPRReg };
-    GPRReg m_extra2GPR { InvalidGPRReg };
-    GPRReg m_propertyCacheGPR { InvalidGPRReg };
-    GPRReg m_arrayProfileGPR { InvalidGPRReg };
-#if USE(JSVALUE32_64)
-    GPRReg m_valueTagGPR { InvalidGPRReg };
-    // FIXME: [32-bits] Check if PropertyInlineCache::m_baseTagGPR is used somewhere.
-    // https://bugs.webkit.org/show_bug.cgi?id=204726
-    GPRReg m_baseTagGPR { InvalidGPRReg };
-    GPRReg m_extraTagGPR { InvalidGPRReg };
-    GPRReg m_extra2TagGPR { InvalidGPRReg };
-#endif
 
     AccessType accessType { AccessType::GetById };
 protected:
@@ -469,10 +314,6 @@ public:
     uint8_t countdown { 1 };
     uint8_t repatchCount { 0 };
     uint8_t numberOfCoolDowns { 0 };
-    uint8_t bufferingCountdown;
-private:
-    Lock m_bufferedStructuresLock;
-public:
     bool resetByGC : 1 { false };
     bool tookSlowPath : 1 { false };
     bool everConsidered : 1 { false };
@@ -512,20 +353,20 @@ public:
 //
 // Most handler stubs follow a uniform pattern compiled by InlineCacheCompiler::compileHandler():
 //
-//     emitDataICPrologue()       // x86_64 pushes FP; ARM64E tags return address;
+//     emitICStubPrologue()       // x86_64 pushes FP; ARM64E tags return address;
 //                                //   other ISAs do nothing. callFrameRegister is NOT updated.
 //     check guard                // e.g. do a structure check: load from base, compare against
 //                                //   [handlerGPR + offsetOfStructureID]
 //     --- on match ---
 //     perform access             // load / store, depending on AccessCase kind
-//     emitDataICEpilogue()       // minimal inverse of prologue
+//     emitICStubEpilogue()       // minimal inverse of prologue
 //     return
 //
 //     --- on match (JS/C++ call needed, e.g. getter/setter/custom accessor) ---
-//     emitDataICPrepareForCall() // lazily save LR/FP now that we know we need a full frame
+//     emitICStubPrepareForCall() // lazily save LR/FP now that we know we need a full frame
 //     call into JS/C++
-//     emitDataICRestoreAfterCall() // restore LR/FP
-//     emitDataICEpilogue()
+//     emitICStubRestoreAfterCall() // restore LR/FP
+//     emitICStubEpilogue()
 //     return
 //
 //     --- on miss ---
@@ -546,7 +387,7 @@ public:
 // For simple access patterns (GetByIdSelf, PutByIdReplace, InByIdSelf, etc.) that match
 // preconfiguredCacheType, we also store the handler in m_inlinedHandler and write the
 // structure, offset, and holder into the IC's own fields (m_inlineAccessBaseStructureID,
-// byIdSelfOffset, m_inlineHolder). The JIT emits a structure check inline at the call
+// m_byIdSelfEncodedOffset, m_inlineHolder). The JIT emits a structure check inline at the call
 // site (before loading m_handler) that can succeed without touching the chain at all.
 // These fields are read from memory at runtime, so no constants are embedded in the
 // generated assembly.
@@ -615,43 +456,47 @@ public:
 // =============================
 // Implements slab-patching dispatch (used by FTL only). The call site owns a
 // fixed-size region of inline machine code embedded in the compiled function body.
-// When new cases are learned, we rewrite either that slab in place, or a
-// separately-allocated stub it jumps to.
+// When new cases are learned, we rewrite either that slab in place, or regenerate a
+// separately-allocated stub that the slab calls.
 //
 // Inline code region layout inside the JIT-compiled function body:
 //
 //   startLocation --> +--------------------------------------+
 //                     |  inline IC code (inlineCodeSize      |
-//                     |  bytes; initially: call to slow path)|
+//                     |  bytes; initially: jump to slow path)|
 //                     +--------------------------------------+
 //   doneLocation  --> (next instruction in the function)
 //
 // The IC evolves through the following states:
 //
-//   1. [slow path]: initial state; the slab contains a call to operationXyzOptimize.
+//   1. [slow path]: initial state; the slab jumps to the slow path, which calls operationXyzOptimize.
 //
 //   2. [inline access]: after the first hit. InlineAccess patches the slab in-place
 //      with a monomorphic structure check and access (e.g. a direct load at a known
 //      offset). No separate stub is needed yet.
 //
-//   3. [jump -> stub]: when a second structure is seen, rewireStubAsJumpInAccess()
-//      overwrites the slab with a direct jump to a PolymorphicAccess stub. The stub
+//   3. [call -> stub]: when a second structure is seen, rewireStubAsCallInAccess()
+//      writes a call to a PolymorphicAccess stub at the end of the slab, so the call
+//      returns to doneLocation, and makes the start of the slab jump to that call (or
+//      fills the bytes before it with nops when they are too few for a jump). The stub
 //      holds all accumulated AccessCases compiled together by InlineCacheCompiler::compile().
+//      Like a handler IC stub, it keeps callFrameRegister untouched and returns on a
+//      hit. On a miss it calls m_slowOperation itself and then returns.
 //
 // The stub uses one of two dispatch strategies, chosen when the stub is (re)generated:
 //
 //   Cascade (linear, newest-first):
-//       case N:   check guard --match--> perform access, jump to doneLocation
-//                              --miss --> fall through
-//       case N-1: check guard --match--> perform access, jump to doneLocation
-//                              --miss --> fall through
+//       case N   : check guard --match--> perform access, return
+//                               --miss --> fall through
+//       case N-1 : check guard --match--> perform access, return
+//                               --miss --> fall through
 //       ...
-//       slow path
+//       slow path operation call, return
 //
 //   BinarySwitch (O(log n)):  used when every case is guarded solely by a structure
 //       check (no proxies, no non-structure guards). A balanced binary tree of
-//       structureID comparisons is emitted; each leaf performs its access and jumps
-//       to doneLocation. We cannot use this form if any case involves a proxy, since
+//       structureID comparisons is emitted; each leaf performs its access and returns.
+//       We cannot use this form if any case involves a proxy, since
 //       proxies require additional checks beyond the structureID.
 //
 // Because compiling a new stub is expensive, new cases are buffered in the
@@ -678,27 +523,59 @@ public:
 // with a jump back to the slow path and drops the reference to the PolymorphicAccess
 // stub; the IC then begins accumulating cases from scratch.
 //
-// If a stub is mid-execution when the watchpoint fires (e.g. a polymorphic accessor
-// case calls JS), the machine code is protected by GCAwareJITStubRoutine (as described above),
-// this guarantees the code of the stub is still valid. No inline slabs can be at the
-// first instruction when this rewrite happens either.
+// A stub can be mid-execution when the watchpoint fires or when its own slow path call
+// regenerates or resets the IC (e.g. a polymorphic accessor case calls JS). The machine
+// code is protected by GCAwareJITStubRoutine (as described above), so the code of the
+// stub stays valid, and the stub returns to doneLocation, which is outside the slab, so
+// rewriting the slab cannot affect it.
 class RepatchingPropertyInlineCache final : public PropertyInlineCache {
     WTF_MAKE_NONCOPYABLE(RepatchingPropertyInlineCache);
 public:
-    RepatchingPropertyInlineCache()
-        : PropertyInlineCache(PropertyInlineCacheType::Repatching)
-    { }
+    RepatchingPropertyInlineCache();
+    RepatchingPropertyInlineCache(AccessType, CodeOrigin);
+    ~RepatchingPropertyInlineCache();
 
-    RepatchingPropertyInlineCache(AccessType accessType, CodeOrigin codeOrigin)
-        : PropertyInlineCache(PropertyInlineCacheType::Repatching, accessType, codeOrigin)
-    { }
+    ALWAYS_INLINE bool considerBufferingStructure(VM&, CodeBlock*, Structure*, CacheableIdentifier);
+    template<typename Visitor> void visitBufferedStructures(Visitor&);
+    void pruneDeadBufferedStructures(VM&);
+    bool hasDeadBufferedStructure(VM&) const;
 
-    // This is either the start of the inline IC for *byId caches, or the location of patchable jump for 'instanceof' caches.
+    void clearBufferedStructures()
+    {
+        Locker locker { m_bufferedStructuresLock };
+        WTF::switchOn(m_bufferedStructures,
+            [&](std::monostate) { },
+            [&](Vector<StructureID>& structures) {
+                structures.shrink(0);
+            },
+            [&](Vector<std::tuple<StructureID, CacheableIdentifier>>& structures) {
+                structures.shrink(0);
+            });
+    }
+
+    // This is either the start of the inline IC for *byId caches, or the location of the single patchable jump for other caches.
     CodeLocationLabel<JITStubRoutinePtrTag> startLocation;
+    CodeLocationLabel<JSInternalPtrTag> doneLocation;
+    CodeLocationLabel<JITStubRoutinePtrTag> slowPathStartLocation;
     CodeLocationCall<JSInternalPtrTag> m_slowPathCallLocation;
+    // Mirrors the target of m_slowPathCallLocation so that a stub can call it on a miss.
+    CodePtr<OperationPtrTag> m_slowOperation;
     std::unique_ptr<PolymorphicAccess> m_stub;
 
+private:
+    // Represents those structures that already have buffered AccessCases in the PolymorphicAccess.
+    // Note that it's always safe to clear this. If we clear it prematurely, then if we see the same
+    // structure again during this buffering countdown, we will create an AccessCase object for it.
+    // That's not so bad - we'll get rid of the redundant ones once we regenerate.
+    Variant<std::monostate, Vector<StructureID>, Vector<std::tuple<StructureID, CacheableIdentifier>>> m_bufferedStructures WTF_GUARDED_BY_LOCK(m_bufferedStructuresLock);
+public:
+
     ScalarRegisterSet m_usedRegisters;
+    Registers m_registers;
+    uint8_t bufferingCountdown;
+private:
+    mutable Lock m_bufferedStructuresLock;
+public:
 
     uint32_t inlineCodeSize() const
     {
@@ -708,23 +585,115 @@ public:
     }
 };
 
+ALWAYS_INLINE bool PropertyInlineCache::considerRepatchingCacheImpl(VM& vm, CodeBlock* codeBlock, Structure* structure, CacheableIdentifier impl)
+{
+    AssertNoGC assertNoGC;
+
+    // This method is called from the Optimize variants of IC slow paths. The first part of this
+    // method tries to determine if the Optimize variant should really behave like the
+    // non-Optimize variant and leave the IC untouched.
+    //
+    // If we determine that we should do something to the IC then the next order of business is
+    // to determine if this Structure would impact the IC at all. We know that it won't, if we
+    // have already buffered something on its behalf. That's what the m_bufferedStructures set is
+    // for.
+
+    everConsidered = true;
+    if (!countdown) {
+        auto* repatchingIC = dynamicDowncast<RepatchingPropertyInlineCache>(*this);
+        // Check if we have been doing repatching too frequently. If so, then we should cool off
+        // for a while.
+        WTF::incrementWithSaturation(repatchCount);
+        if (repatchCount > Options::repatchCountForCoolDown()) {
+            // We've been repatching too much, so don't do it now.
+            repatchCount = 0;
+            // The amount of time we require for cool-down depends on the number of times we've
+            // had to cool down in the past. The relationship is exponential. The max value we
+            // allow here is 2^256 - 2, since the slow paths may increment the count to indicate
+            // that they'd like to temporarily skip patching just this once.
+            countdown = WTF::leftShiftWithSaturation(
+                static_cast<uint8_t>(Options::initialCoolDownCount()),
+                numberOfCoolDowns,
+                static_cast<uint8_t>(std::numeric_limits<uint8_t>::max() - 1));
+            WTF::incrementWithSaturation(numberOfCoolDowns);
+
+            // We may still have had something buffered. Trigger generation now.
+            if (repatchingIC)
+                repatchingIC->bufferingCountdown = 0;
+            return true;
+        }
+
+        if (repatchingIC)
+            return repatchingIC->considerBufferingStructure(vm, codeBlock, structure, impl);
+        return true;
+    }
+    countdown--;
+    return false;
+}
+
+ALWAYS_INLINE bool RepatchingPropertyInlineCache::considerBufferingStructure(VM& vm, CodeBlock* codeBlock, Structure* structure, CacheableIdentifier impl)
+{
+    // We don't want to return false due to buffering indefinitely.
+    if (!bufferingCountdown) {
+        // Note that when this returns true, it's possible that we will not even get an
+        // AccessCase because this may cause Repatch.cpp to simply do an in-place
+        // repatching.
+        return true;
+    }
+
+    bufferingCountdown--;
+
+    if (!structure)
+        return true;
+
+    // Now protect the IC buffering. We want to proceed only if this is a structure that
+    // we don't already have a case buffered for. Note that if this returns true but the
+    // bufferingCountdown is not zero then we will buffer the access case for later without
+    // immediately generating code for it.
+    //
+    // NOTE: This will behave oddly for InstanceOf if the user varies the prototype but not
+    // the base's structure. That seems unlikely for the canonical use of instanceof, where
+    // the prototype is fixed.
+    bool isNewlyAdded = false;
+    StructureID structureID = structure->id();
+    {
+        Locker locker { m_bufferedStructuresLock };
+        if (std::holds_alternative<std::monostate>(m_bufferedStructures)) {
+            if (m_identifier)
+                m_bufferedStructures = Vector<StructureID>();
+            else
+                m_bufferedStructures = Vector<std::tuple<StructureID, CacheableIdentifier>>();
+        }
+        WTF::switchOn(m_bufferedStructures,
+            [&](std::monostate) { },
+            [&](Vector<StructureID>& structures) {
+                for (auto bufferedStructureID : structures) {
+                    if (bufferedStructureID == structureID)
+                        return;
+                }
+                structures.append(structureID);
+                isNewlyAdded = true;
+            },
+            [&](Vector<std::tuple<StructureID, CacheableIdentifier>>& structures) {
+                ASSERT(!m_identifier);
+                for (auto& [bufferedStructureID, bufferedCacheableIdentifier] : structures) {
+                    if (bufferedStructureID == structureID && bufferedCacheableIdentifier == impl)
+                        return;
+                }
+                structures.append(std::tuple { structureID, impl });
+                isNewlyAdded = true;
+            });
+    }
+    if (isNewlyAdded)
+        vm.writeBarrier(codeBlock);
+    return isNewlyAdded;
+}
+
 inline ScalarRegisterSet PropertyInlineCache::usedRegisters() const
 {
     if (auto* repatching = dynamicDowncast<RepatchingPropertyInlineCache>(*this))
         return repatching->m_usedRegisters;
     return RegisterSet::stubUnavailableRegisters().toScalarRegisterSet();
-}
-
-inline void PropertyInlineCache::setUsedRegisters(ScalarRegisterSet value)
-{
-    ASSERT(is<RepatchingPropertyInlineCache>(*this));
-    downcast<RepatchingPropertyInlineCache>(*this).m_usedRegisters = value;
-}
-
-inline void PropertyInlineCache::removeUsedRegister(GPRReg reg)
-{
-    ASSERT(is<RepatchingPropertyInlineCache>(*this));
-    downcast<RepatchingPropertyInlineCache>(*this).m_usedRegisters.remove(reg);
 }
 
 inline auto appropriateGetByIdOptimizeFunction(AccessType type) -> decltype(&operationGetByIdOptimize)
@@ -822,6 +791,7 @@ inline bool hasConstantIdentifier(AccessType accessType)
 }
 
 struct UnlinkedPropertyInlineCache {
+    CacheableIdentifier m_identifier; // This only comes from already marked one. Thus, we do not mark it via GC.
     AccessType accessType;
     CacheType preconfiguredCacheType { CacheType::Unset };
     bool propertyIsInt32 : 1 { false };
@@ -829,13 +799,11 @@ struct UnlinkedPropertyInlineCache {
     bool propertyIsSymbol : 1 { false };
     bool prototypeIsKnownObject : 1 { false };
     bool canBeMegamorphic : 1 { false };
-    CacheableIdentifier m_identifier; // This only comes from already marked one. Thus, we do not mark it via GC.
-    CodeLocationLabel<JSInternalPtrTag> doneLocation;
-    CodeLocationLabel<JITStubRoutinePtrTag> slowPathStartLocation;
 };
 
 struct BaselineUnlinkedPropertyInlineCache : JSC::UnlinkedPropertyInlineCache {
     BytecodeIndex bytecodeIndex;
+    CodeLocationLabel<JSInternalPtrTag> doneLocation;
 };
 
 } // namespace JSC

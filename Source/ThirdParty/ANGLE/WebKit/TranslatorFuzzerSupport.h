@@ -27,7 +27,7 @@
 
 #include "compiler/translator/Compiler.h"
 
-#if ANGLE_SH_VERSION != 424
+#if ANGLE_SH_VERSION != 448
 #    error Check if there are added options and update this check.
 #endif
 
@@ -41,7 +41,7 @@
     MACRO(sourcePath, 2, any, none)                                           \
     MACRO(intermediateTree, 3, any, none)                                     \
     MACRO(validateAST, 4, none, any)                                          \
-    MACRO(limitOutputVaryingsTo256, 5, glsl, none)                            \
+    MACRO(limitVaryingsAtCompileTime, 5, glsl, none)                          \
     MACRO(lineDirectives, 6, any, none)                                       \
     MACRO(removeInvariantAndCentroidForESSL3, 7, glsl, none)                  \
     MACRO(emulateAbsIntFunction, 8, glsl, none)                               \
@@ -77,14 +77,14 @@
     MACRO(forceDeferNonConstGlobalInitializers, 40, msl, none)                \
     MACRO(emulateGLBaseVertexBaseInstance, 41, any, none)                     \
     MACRO(wrapSwitchInIfTrue, 42, spirvVk, none)                              \
-    MACRO(unused4, 43, any, none)                                             \
+    MACRO(avoidRelaxedPrecisionOnIntegers, 43, spirvVk, none)                 \
     MACRO(addBaseVertexToVertexID, 44, any, none)                             \
     MACRO(removeDynamicIndexingOfSwizzledVector, 45, glsl, none)              \
     MACRO(allowTranslateUniformBlockToStructuredBuffer, 46, hlsl, none)       \
     MACRO(addVulkanYUVLayoutQualifier, 47, spirvVk, none)                     \
     MACRO(disableARBTextureRectangle, 48, glsl, none)                         \
     MACRO(rewriteRowMajorMatrices, 49, appleGLSL, none)                       \
-    MACRO(ignorePrecisionQualifiers, 50, spirvVk, none)                       \
+    MACRO(ignorePrecisionQualifiers, 50, glsl || spirvVk, none)               \
     MACRO(addVulkanDepthCorrection, 51, spirvVk, none)                        \
     MACRO(validatePerStageMaxUniformBlocks, 52, glsl, none)                   \
     MACRO(addVulkanXfbEmulationSupportCode, 54, spirvVk, none)                \
@@ -111,10 +111,15 @@
     MACRO(removeInactiveVariables, 75, any, spirvVk || msl)                   \
     MACRO(retainInactiveFragmentOutputs, 76, any, msl)                        \
     MACRO(ensureLoopForwardProgress, 77, none, msl)                           \
-    MACRO(unused2, 78, none, none)                                            \
+    MACRO(limitShaderVariableFieldsAtCompileTime, 78, glsl, none)             \
     MACRO(transformFloatUniformTo16Bits, 79, none, spirvVk)                   \
     MACRO(useIR, 80, none, none)                                              \
-    MACRO(expandFragmentOutputsToVec4, 81, any, glsl)
+    MACRO(expandFragmentOutputsToVec4, 81, any, glsl)                         \
+    MACRO(emitWhileAsForWithLatch, 82, glsl, none)                            \
+    MACRO(validateResourceUseCount, 83, glsl, none)                           \
+    MACRO(rejectCollidingLongNames, 84, any, none)                            \
+    MACRO(limitVertexAttributesAtCompileTime, 85, glsl, none)                 \
+    MACRO(limitIdentifierLength, 86, any, none)
 
 void filterOptions(ShShaderOutput output, ShCompileOptions &options);
 ShShaderOutput resolveShaderOutput(ShShaderOutput output);

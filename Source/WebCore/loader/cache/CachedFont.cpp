@@ -97,10 +97,10 @@ void CachedFont::finishLoading(const FragmentedSharedBuffer* data, const Network
             setErrorAndDeleteData();
             return;
         }
-        setResourceBuffer(WTF::move(dataContiguous));
-        setEncodedSize(resourceBuffer()->size());
+        m_data = WTF::move(dataContiguous);
+        setEncodedSize(m_data->size());
     } else {
-        setResourceBuffer(nullptr);
+        m_data = nullptr;
         setEncodedSize(0);
     }
     setLoading(false);
@@ -128,11 +128,11 @@ void CachedFont::beginLoadIfNeeded(CachedResourceLoader& loader)
 
 bool CachedFont::ensureCustomFontData()
 {
-    if (!resourceBuffer())
+    if (!m_data)
         return ensureCustomFontData(nullptr);
-    if (RefPtr data = resourceBuffer(); !data->isContiguous())
-        setResourceBuffer(data->makeContiguous());
-    return ensureCustomFontData(downcast<SharedBuffer>(resourceBuffer()));
+    if (RefPtr data = m_data; !data->isContiguous())
+        m_data = data->makeContiguous();
+    return ensureCustomFontData(protect(downcast<SharedBuffer>(m_data)).get());
 }
 
 String CachedFont::calculateItemInCollection() const
@@ -166,6 +166,13 @@ bool CachedFont::ensureCustomFontData(SharedBuffer* data)
             }
             break;
         }
+        }
+
+        if (RefPtr fontCustomPlatformData = m_fontCustomPlatformData) {
+            URL sourceURL = response().url();
+            if (sourceURL.isEmpty())
+                sourceURL = url();
+            fontCustomPlatformData->setSourceURL(WTF::move(sourceURL).string());
         }
 
         m_hasCreatedFontDataWrappingResource = m_fontCustomPlatformData && wrapping;

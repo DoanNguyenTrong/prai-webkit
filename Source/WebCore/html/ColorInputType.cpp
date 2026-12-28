@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010 Google Inc. All rights reserved.
+ * Copyright (C) 2010-2016 Google Inc. All rights reserved.
  * Copyright (C) 2015-2025 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -58,6 +58,7 @@
 #include "TypedElementDescendantIteratorInlines.h"
 #include "UserAgentParts.h"
 #include "UserGestureIndicator.h"
+#include <JavaScriptCore/ConsoleTypes.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
@@ -66,38 +67,13 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(ColorInputType);
 
 using namespace HTMLNames;
 
-// https://html.spec.whatwg.org/multipage/infrastructure.html#valid-simple-colour
-static bool NODELETE isValidSimpleColor(StringView string)
-{
-    if (string.length() != 7)
-        return false;
-    if (string[0] != '#')
-        return false;
-    for (unsigned i = 1; i < 7; ++i) {
-        if (!isASCIIHexDigit(string[i]))
-            return false;
-    }
-    return true;
-}
-
-// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-simple-colour-values
-static std::optional<SRGBA<uint8_t>> NODELETE parseSimpleColorValue(StringView string)
-{
-    if (!isValidSimpleColor(string))
-        return std::nullopt;
-    return { { toASCIIHexValue(string[1], string[2]), toASCIIHexValue(string[3], string[4]), toASCIIHexValue(string[5], string[6]) } };
-}
-
 static std::optional<Color> parseColorValue(StringView string, HTMLInputElement& context)
 {
-    if (context.colorSpace().isNull())
-        return parseSimpleColorValue(string);
     using namespace CSSPropertyParserHelpers;
     Ref document = context.document();
     auto parserContext = document->cssParserContext();
     parserContext.mode = HTMLStandardMode;
-    auto colorString = string.toString();
-    auto color = parseColorRawSimple(colorString, parserContext);
+    auto color = parseColorRawSimple(string, parserContext);
     if (color.isValid())
         return color;
 
@@ -105,7 +81,7 @@ static std::optional<Color> parseColorValue(StringView string, HTMLInputElement&
     CSS::PlatformColorResolutionState state {
         .resolvedCurrentColor = Color::black
     };
-    color = parseColorRawGeneral(colorString, parserContext, document, options, state);
+    color = parseColorRawGeneral(string, parserContext, document, options, state);
     if (color.isValid())
         return color;
 
@@ -120,7 +96,7 @@ static String serializeColorValue(Color input, HTMLInputElement& context)
     if (!alpha)
         input = input.opaqueColor();
 
-    if (colorSpace.isNull() || colorSpace == "limited-srgb"_s) {
+    if (colorSpace == "limited-srgb"_s) {
         auto inputAsRGBA = input.toColorTypeLossy<SRGBA<uint8_t>>();
         // When the alpha attribute is set the specification requires the modern color() serialization.
         if (alpha)
@@ -162,6 +138,7 @@ void ColorInputType::setPopupIsVisible(bool visible)
         return;
     Style::PseudoClassChangeInvalidation styleInvalidation(*protect(element()), CSSSelector::PseudoClass::Open, visible);
     m_popupIsVisible = visible;
+    protect(element())->invalidateRendererState();
 }
 
 const AtomString& ColorInputType::formControlType() const
@@ -236,6 +213,9 @@ void ColorInputType::setValue(const String& value, bool valueChanged, TextFieldE
 
 void ColorInputType::attributeChanged(const QualifiedName& name)
 {
+    if (name == alphaAttr || name == colorspaceAttr)
+        updateColorSwatch();
+
     if (name == valueAttr) {
         updateColorSwatch();
 
@@ -250,11 +230,13 @@ void ColorInputType::attributeChanged(const QualifiedName& name)
 void ColorInputType::handleDOMActivateEvent(Event& event)
 {
     ASSERT(element());
-    if (element()->isDisabledFormControl() || !element()->renderer())
+    if (element()->isDisabledFormControl())
         return;
 
-    if (!UserGestureIndicator::processingUserGesture())
+    if (!UserGestureIndicator::processingUserGesture()) {
+        protect(element()->document())->addConsoleMessage(MessageSource::Security, MessageLevel::Warning, "Color chooser dialog can only be shown with a user activation."_s);
         return;
+    }
 
     showPicker();
     event.setDefaultHandled();
@@ -323,6 +305,8 @@ void ColorInputType::endColorChooser()
 
 void ColorInputType::updateColorSwatch()
 {
+    protect(element())->invalidateRendererState();
+
     RefPtr colorSwatch = shadowColorSwatch();
     if (!colorSwatch)
         return;
@@ -341,14 +325,10 @@ HTMLElement* ColorInputType::shadowColorSwatch() const
     return wrapper ? downcast<HTMLElement>(wrapper->firstChild()) : nullptr;
 }
 
-IntRect ColorInputType::elementRectRelativeToRootView() const
+IntRect ColorInputType::elementRectRelativeToMainFrameView() const
 {
     ASSERT(element());
-    Ref element = *this->element();
-    CheckedPtr renderer = element->renderer();
-    if (!renderer)
-        return IntRect();
-    return protect(element->document().view())->contentsToRootView(renderer->absoluteBoundingBoxRect());
+    return protect(element())->boundingBoxInMainFrameViewCoordinates();
 }
 
 std::optional<FrameIdentifier> ColorInputType::rootFrameID() const

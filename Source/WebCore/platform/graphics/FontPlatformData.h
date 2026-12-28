@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <WebCore/FontMetricsOverrides.h>
 #include <WebCore/SharedBuffer.h>
 #include <WebCore/ShouldLocalizeAxisNames.h>
 #include <WebCore/TextFlags.h>
@@ -95,9 +96,9 @@ struct FontMetadata {
     float pointSize = { 0.0 };
     FontOrientation orientation = FontOrientation::Horizontal;
     FontWidthVariant widthVariant = FontWidthVariant::RegularWidth;
-    TextRenderingMode textRenderingMode = TextRenderingMode::Auto;
     bool isSyntheticBold = false;
     bool isSyntheticOblique = false;
+    FontMetricsOverrides metricsOverrides { };
 
     friend bool operator==(const FontMetadata&, const FontMetadata&) = default;
 };
@@ -129,11 +130,12 @@ struct FontPlatformDataAttributes {
 #endif
 
 #if USE(SKIA)
-    FontPlatformDataAttributes(const FontMetadata& metadata, SkString familyName, SkFontStyle style, Vector<hb_feature_t>&& features)
+    FontPlatformDataAttributes(const FontMetadata& metadata, SkString familyName, SkFontStyle style, Vector<hb_feature_t>&& features, Vector<SkFontArguments::VariationPosition::Coordinate>&& variations)
         : m_metadata(metadata)
         , m_familyName(familyName)
         , m_style(style)
         , m_features(WTF::move(features))
+        , m_variations(WTF::move(variations))
         { }
 #endif
 
@@ -150,6 +152,7 @@ struct FontPlatformDataAttributes {
     SkString m_familyName;
     SkFontStyle m_style;
     Vector<hb_feature_t> m_features;
+    Vector<SkFontArguments::VariationPosition::Coordinate> m_variations;
 #endif
 };
 
@@ -295,6 +298,8 @@ public:
         float minimumValue() const { return m_minimumValue; }
         float maximumValue() const { return m_maximumValue; }
 
+        friend bool operator==(const FontVariationAxis&, const FontVariationAxis&) = default;
+
     private:
         const String m_name;
         const String m_tag;
@@ -303,32 +308,32 @@ public:
         float m_maximumValue;
     };
 
-    FontPlatformData(WTF::HashTableDeletedValueType);
-    FontPlatformData();
+    NODELETE FontPlatformData(WTF::HashTableDeletedValueType);
+    NODELETE FontPlatformData();
 
-    FontPlatformData(float size, bool syntheticBold, bool syntheticOblique, FontOrientation = FontOrientation::Horizontal, FontWidthVariant = FontWidthVariant::RegularWidth, TextRenderingMode = TextRenderingMode::Auto, const FontCustomPlatformData* = nullptr);
-    FontPlatformData(const FontMetadata&, const FontCustomPlatformData* = nullptr);
+    NODELETE FontPlatformData(float size, bool syntheticBold, bool syntheticOblique, FontOrientation = FontOrientation::Horizontal, FontWidthVariant = FontWidthVariant::RegularWidth, const FontMetricsOverrides& = { }, const FontCustomPlatformData* = nullptr);
+    NODELETE FontPlatformData(const FontMetadata&, const FontCustomPlatformData* = nullptr);
 
 #if USE(CORE_TEXT)
-    WEBCORE_EXPORT FontPlatformData(RetainPtr<CTFontRef>&&, float size, bool syntheticBold = false, bool syntheticOblique = false, FontOrientation = FontOrientation::Horizontal, FontWidthVariant = FontWidthVariant::RegularWidth, TextRenderingMode = TextRenderingMode::Auto, const FontCustomPlatformData* = nullptr);
+    WEBCORE_EXPORT FontPlatformData(RetainPtr<CTFontRef>&&, float size, bool syntheticBold = false, bool syntheticOblique = false, FontOrientation = FontOrientation::Horizontal, FontWidthVariant = FontWidthVariant::RegularWidth, const FontMetricsOverrides& = { }, const FontCustomPlatformData* = nullptr);
     WEBCORE_EXPORT FontPlatformData(RetainPtr<CTFontRef>&&, const FontMetadata&, const FontCustomPlatformData* = nullptr);
 #endif
 
 #if PLATFORM(WIN) && USE(CAIRO)
-    WEBCORE_EXPORT FontPlatformData(GDIObject<HFONT>, float size, bool syntheticBold, bool syntheticOblique, const FontCustomPlatformData* = nullptr);
-    FontPlatformData(GDIObject<HFONT>, cairo_font_face_t*, float size, bool bold, bool italic, const FontCustomPlatformData* = nullptr);
+    WEBCORE_EXPORT FontPlatformData(GDIObject<HFONT>, float size, bool syntheticBold, bool syntheticOblique, const FontMetricsOverrides& = { }, const FontCustomPlatformData* = nullptr);
+    FontPlatformData(GDIObject<HFONT>, cairo_font_face_t*, float size, bool bold, bool italic, const FontMetricsOverrides& = { }, const FontCustomPlatformData* = nullptr);
 #endif
 
 #if USE(FREETYPE) && USE(CAIRO)
-    FontPlatformData(cairo_font_face_t*, RefPtr<FcPattern>&&, float size, bool fixedWidth, bool syntheticBold, bool syntheticOblique, FontOrientation, const FontCustomPlatformData* = nullptr);
+    FontPlatformData(cairo_font_face_t*, RefPtr<FcPattern>&&, float size, bool fixedWidth, bool syntheticBold, bool syntheticOblique, FontOrientation, const FontMetricsOverrides& = { }, const FontCustomPlatformData* = nullptr);
 #elif USE(SKIA)
-    WEBCORE_EXPORT FontPlatformData(sk_sp<SkTypeface>&&, float size, bool syntheticBold, bool syntheticOblique, FontOrientation, FontWidthVariant, TextRenderingMode, Vector<hb_feature_t>&&, const FontCustomPlatformData* = nullptr);
+    WEBCORE_EXPORT FontPlatformData(sk_sp<SkTypeface>&&, float size, bool syntheticBold, bool syntheticOblique, FontOrientation, FontWidthVariant, Vector<hb_feature_t>&&, const FontMetricsOverrides& = { }, const FontCustomPlatformData* = nullptr);
     WEBCORE_EXPORT FontPlatformData(sk_sp<SkTypeface>&&, const FontMetadata&, Vector<hb_feature_t>&&, const FontCustomPlatformData* = nullptr);
 #endif
 
     using Attributes = FontPlatformDataAttributes;
 
-    WEBCORE_EXPORT static FontPlatformData create(const Attributes&, const FontCustomPlatformData*);
+    WEBCORE_EXPORT static FontPlatformData create(const Attributes&, FontCustomPlatformData*);
 
     WEBCORE_EXPORT FontPlatformData(const FontPlatformData&);
     WEBCORE_EXPORT FontPlatformData& operator=(const FontPlatformData&);
@@ -337,6 +342,9 @@ public:
     static FontPlatformData cloneWithOrientation(const FontPlatformData&, FontOrientation);
 
     static FontPlatformData cloneWithSize(const FontPlatformData&, float);
+#if USE(CORE_TEXT)
+    static FontPlatformData cloneWithSyntheticBold(const FontPlatformData&, bool);
+#endif
     void updateSizeWithFontSizeAdjust(const FontSizeAdjust&, float);
 
 #if PLATFORM(WIN)
@@ -366,17 +374,23 @@ public:
 
 #if PLATFORM(COCOA)
     bool isSystemFont() const { return m_isSystemFont; }
+    // Internal fonts on macOS and iOS have an invalid entry in the table for avgCharWidth.
+    bool hasValidAverageCharWidth() const { return !isSystemFont(); }
+#else
+    bool hasValidAverageCharWidth() const { return true; }
 #endif
 
     bool isFixedPitch() const;
+    bool hasBoldTrait() const;
+    bool hasItalicTrait() const;
     float size() const { return m_metadata.pointSize; }
     bool syntheticBold() const { return m_metadata.isSyntheticBold; }
     bool syntheticOblique() const { return m_metadata.isSyntheticOblique; }
     bool isColorBitmapFont() const { return m_isColorBitmapFont; }
     FontOrientation orientation() const { return m_metadata.orientation; }
     FontWidthVariant widthVariant() const { return m_metadata.widthVariant; }
-    TextRenderingMode textRenderingMode() const { return m_metadata.textRenderingMode; }
-    const FontMetadata& metadata() const { return m_metadata; }
+    const FontMetricsOverrides& metricsOverrides() const LIFETIME_BOUND { return m_metadata.metricsOverrides; }
+    const FontMetadata& metadata() const LIFETIME_BOUND { return m_metadata; }
     bool isForTextCombine() const { return widthVariant() != FontWidthVariant::RegularWidth; } // Keep in sync with callers of FontDescription::setWidthVariant().
 
     String familyName() const;
@@ -386,6 +400,8 @@ public:
     cairo_scaled_font_t* scaledFont() const { return m_scaledFont.get(); }
 #elif USE(SKIA)
     const SkFont& skFont() const LIFETIME_BOUND { return m_font; }
+    // Below this size, metrics are not rounded to whole pixels.
+    static constexpr float tinyFontSize = 1;
     SkiaHarfBuzzFont* skiaHarfBuzzFont() const { return m_hbFont.get(); }
     hb_font_t* hbFont() const;
     const Vector<hb_feature_t>& features() const LIFETIME_BOUND { return m_features; }
@@ -419,7 +435,7 @@ public:
     static constexpr bool safeToCompareToHashTableEmptyOrDeletedValue = true;
 
     RefPtr<SharedBuffer> openTypeTable(uint32_t table) const;
-    RefPtr<SharedBuffer> NODELETE platformOpenTypeTable(uint32_t table) const;
+    NODELETE RefPtr<SharedBuffer> platformOpenTypeTable(uint32_t table) const;
 
     String description() const;
 
@@ -427,15 +443,17 @@ public:
         const Ref<SharedBuffer> fontFaceData;
         String itemInCollection;
 #if PLATFORM(WIN) && USE(CAIRO)
-        Ref<FontMemoryResource> m_fontResource;
+        const Ref<FontMemoryResource> m_fontResource;
 #endif
     };
 
-    WEBCORE_EXPORT const CreationData* NODELETE creationData() const;
-    const FontCustomPlatformData* customPlatformData() const
+    NODELETE WEBCORE_EXPORT const CreationData* creationData() const;
+    const FontCustomPlatformData* customPlatformData() const LIFETIME_BOUND
     {
         return m_customPlatformData.get();
     }
+
+    void releaseNoncriticalMemory() const;
 
     WEBCORE_EXPORT Attributes attributes() const;
 
@@ -499,38 +517,17 @@ private:
     // Adding any non-derived information to FontPlatformData needs a parallel change in WebCoreArgumentCodersCocoa.cpp.
 };
 
+#if !USE(SKIA)
+inline void FontPlatformData::releaseNoncriticalMemory() const
+{
+}
+#endif
+
 #if USE(CORE_TEXT)
 bool isSystemFont(CTFontRef);
 WEBCORE_EXPORT RetainPtr<CTFontRef> createCTFont(CFDictionaryRef attributes, float size, CTFontDescriptorOptions, CFStringRef referenceURL, CFStringRef desiredPostScriptName);
 #endif
 
-#if USE(CG)
-
-class ScopedTextMatrix {
-public:
-    ScopedTextMatrix(CGAffineTransform newMatrix, CGContextRef context)
-        : m_context(context)
-        , m_textMatrix(CGContextGetTextMatrix(context))
-    {
-        CGContextSetTextMatrix(m_context.get(), newMatrix);
-    }
-
-    ~ScopedTextMatrix()
-    {
-        CGContextSetTextMatrix(m_context.get(), m_textMatrix);
-    }
-
-    CGAffineTransform savedMatrix() const
-    {
-        return m_textMatrix;
-    }
-
-private:
-    RetainPtr<CGContextRef> m_context;
-    CGAffineTransform m_textMatrix;
-};
-
-#endif
 
 #if PLATFORM(WIN)
 // This is a scaling factor for Windows GDI fonts. We do this for

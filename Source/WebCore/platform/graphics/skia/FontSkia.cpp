@@ -27,9 +27,11 @@
 #include "Font.h"
 
 #include "GlyphBuffer.h"
+#include "GraphicsContextSkia.h"
 #include "NotImplemented.h"
 #include "PathSkia.h"
 #include "SkiaHarfBuzzFont.h"
+#include <algorithm>
 #include <skia/core/SkFont.h>
 #include <skia/core/SkFontMetrics.h>
 #include <wtf/StdLibExtras.h>
@@ -96,7 +98,7 @@ float Font::platformWidthForGlyph(Glyph glyph) const
     return SkScalarToFloat(width);
 }
 
-void Font::platformInit()
+void FontBase::platformInit()
 {
     if (!m_platformData.size())
         return;
@@ -105,8 +107,18 @@ void Font::platformInit()
     SkFontMetrics metrics;
     font.getMetrics(&metrics);
 
-    auto ascent = SkScalarRoundToScalar(-metrics.fAscent);
-    auto descent = SkScalarRoundToScalar(metrics.fDescent);
+    SkString familyName;
+    font.getTypeface()->getFamilyName(&familyName);
+    bool isAhem = equalIgnoringASCIICase(familyName.c_str(), "Ahem"_s);
+
+    float ascent = -metrics.fAscent;
+    float descent = metrics.fDescent;
+    // Many tests rely on whole pixels when using Ahem, see also FontCoreText.cpp.
+    // Rounding would make the ascent and descent of a tiny font zero.
+    if (isAhem && font.getSize() >= FontPlatformData::tinyFontSize) {
+        ascent = SkScalarRoundToScalar(ascent);
+        descent = SkScalarRoundToScalar(descent);
+    }
     m_fontMetrics.setAscent(ascent);
     m_fontMetrics.setDescent(descent);
 
@@ -139,9 +151,7 @@ void Font::platformInit()
     else
         m_emojiType = NoEmojiGlyphs { };
 
-    SkString familyName;
-    font.getTypeface()->getFamilyName(&familyName);
-    if (equalIgnoringASCIICase(familyName.c_str(), "Ahem"_s))
+    if (isAhem)
         m_allowsAntialiasing = false;
 }
 
@@ -159,8 +169,8 @@ RefPtr<Font> Font::platformCreateScaledFont(const FontDescription&, float scaleF
         m_platformData.syntheticOblique(),
         m_platformData.orientation(),
         m_platformData.widthVariant(),
-        m_platformData.textRenderingMode(),
         Vector<hb_feature_t> { m_platformData.features() },
+        m_platformData.metricsOverrides(),
         m_platformData.customPlatformData()),
         origin(), IsInterstitial::No);
 }
@@ -172,8 +182,8 @@ RefPtr<Font> Font::platformCreateHalfWidthFont() const
         m_platformData.syntheticOblique(),
         m_platformData.orientation(),
         FontWidthVariant::HalfWidth,
-        m_platformData.textRenderingMode(),
         Vector<hb_feature_t> { m_platformData.features() },
+        m_platformData.metricsOverrides(),
         m_platformData.customPlatformData()),
         origin(), IsInterstitial::No);
 }
@@ -181,20 +191,6 @@ RefPtr<Font> Font::platformCreateHalfWidthFont() const
 void Font::determinePitch()
 {
     m_treatAsFixedPitch = m_platformData.isFixedPitch();
-}
-
-bool Font::variantCapsSupportedForSynthesis(FontVariantCaps fontVariantCaps) const
-{
-    switch (fontVariantCaps) {
-    case FontVariantCaps::Small:
-    case FontVariantCaps::Petite:
-    case FontVariantCaps::AllSmall:
-    case FontVariantCaps::AllPetite:
-        return false;
-    default:
-        // Synthesis only supports the variant-caps values listed above.
-        return true;
-    }
 }
 
 bool Font::platformSupportsCodePoint(char32_t character, std::optional<char32_t> variation) const
@@ -221,7 +217,7 @@ static inline SkFont::Edging edgingForFontSmoothingMode(const SkFont& font, Font
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-sk_sp<SkTextBlob> Font::buildTextBlob(std::span<const GlyphBufferGlyph> glyphs, std::span<const GlyphBufferAdvance> advances, FontSmoothingMode smoothingMode) const
+sk_sp<SkTextBlob> FontBase::buildTextBlob(std::span<const GlyphBufferGlyph> glyphs, std::span<const GlyphBufferAdvance> advances, FontSmoothingMode smoothingMode) const
 {
     if (!m_platformData.size() || !glyphs.size())
         return nullptr;
@@ -229,19 +225,22 @@ sk_sp<SkTextBlob> Font::buildTextBlob(std::span<const GlyphBufferGlyph> glyphs, 
     const auto& font = m_platformData.skFont();
     auto edging = allowsAntialiasing() ? edgingForFontSmoothingMode(font, smoothingMode) : SkFont::Edging::kAlias;
     bool isVertical = m_platformData.orientation() == FontOrientation::Vertical;
+    bool needsYPositions = isVertical || std::ranges::any_of(advances, [](auto& advance) {
+        return !!advance.height();
+    });
 
     SkTextBlobBuilder builder;
     const auto& buffer = [&]() {
         if (font.getEdging() == edging)
-            return isVertical ? builder.allocRunPos(font, glyphs.size()) : builder.allocRunPosH(font, glyphs.size(), 0);
+            return needsYPositions ? builder.allocRunPos(font, glyphs.size()) : builder.allocRunPosH(font, glyphs.size(), 0);
 
         SkFont copiedFont = font;
         copiedFont.setEdging(edging);
-        return isVertical ? builder.allocRunPos(copiedFont, glyphs.size()) : builder.allocRunPosH(copiedFont, glyphs.size(), 0);
+        return needsYPositions ? builder.allocRunPos(copiedFont, glyphs.size()) : builder.allocRunPosH(copiedFont, glyphs.size(), 0);
     }();
 
     auto bufferGlyphs = unsafeMakeSpan<SkGlyphID>(buffer.glyphs, glyphs.size());
-    auto bufferPositions = unsafeMakeSpan<SkScalar>(buffer.pos, glyphs.size() * (isVertical ? 2 : 1));
+    auto bufferPositions = unsafeMakeSpan<SkScalar>(buffer.pos, glyphs.size() * (needsYPositions ? 2 : 1));
 
     FloatSize glyphPosition;
     for (size_t i = 0; i < glyphs.size(); ++i) {
@@ -252,7 +251,11 @@ sk_sp<SkTextBlob> Font::buildTextBlob(std::span<const GlyphBufferGlyph> glyphs, 
             bufferPositions[2 * i] = glyphPosition.height();
             bufferPositions[2 * i + 1] = glyphPosition.width();
         } else {
-            bufferPositions[i] = glyphPosition.width();
+            if (needsYPositions) {
+                bufferPositions[2 * i] = glyphPosition.width();
+                bufferPositions[2 * i + 1] = glyphPosition.height();
+            } else
+                bufferPositions[i] = glyphPosition.width();
             glyphPosition += advances[i];
         }
     }
@@ -260,9 +263,19 @@ sk_sp<SkTextBlob> Font::buildTextBlob(std::span<const GlyphBufferGlyph> glyphs, 
     return builder.make();
 }
 
-bool Font::enableAntialiasing(FontSmoothingMode smoothingMode) const
+bool FontBase::enableAntialiasing(FontSmoothingMode smoothingMode) const
 {
     return allowsAntialiasing() && edgingForFontSmoothingMode(m_platformData.skFont(), smoothingMode) != SkFont::Edging::kAlias;
+}
+
+void FontBase::drawGlyphs(GraphicsContext& graphicsContext, std::span<const GlyphBufferGlyph> glyphs, std::span<const GlyphBufferAdvance> advances, const FloatPoint& position, FontSmoothingMode smoothingMode) const
+{
+    auto blob = buildTextBlob(glyphs, advances, smoothingMode);
+    if (!blob)
+        return;
+
+    downcast<GraphicsContextSkia>(graphicsContext).drawSkiaText(blob, SkFloatToScalar(position.x()), SkFloatToScalar(position.y()),
+        enableAntialiasing(smoothingMode), platformData().orientation() == FontOrientation::Vertical);
 }
 
 } // namespace WebCore
